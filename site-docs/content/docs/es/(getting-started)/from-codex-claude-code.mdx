@@ -21,7 +21,7 @@ Conservas tus suscripciones actuales de Codex / Claude Code, claves de API, serv
 | Qué haces hoy en la CLI | Cómo funciona en Lody |
 | --- | --- |
 | Abrir una pestaña de terminal y ejecutar `claude` / `codex` | Iniciar una [Sesión](/es/docs/session) (o ejecutar `lody app .` desde tu terminal) |
-| Abrir 2 o 3 terminales en el mismo repo temiendo pisar archivos | Cada sesión Git obtiene automáticamente un [Worktree](/es/docs/worktrees) y una rama aislados |
+| Abrir 2 o 3 terminales en el mismo repo temiendo pisar archivos | Las sesiones de GitHub y GitLab obtienen automáticamente un [Worktree](/es/docs/worktrees) y una rama aislados; en proyectos locales, marca **Worktree** |
 | Desplazarte por la salida de terminal para ver qué cambió | Inspeccionar [Diffs y comentarios en línea](/es/docs/diff-viewer) estructurados por ronda |
 | Copiar y pegar registros o capturas a compañeros de equipo | [Traspasar la sesión en vivo](/es/docs/session-handoff) para que un compañero continúe en el mismo hilo y worktree |
 | Escribir `/model` o recordar flags por proyecto | Abrir el [Centro de comandos `/`](/es/docs/slash-commands) o guardar preajustes como [Roles de agente](/es/docs/agent-roles) |
@@ -55,6 +55,8 @@ Abre **Configuración → Proveedores de IA**, añade **Claude Code** y/o **Code
 ### 3. Añade tu proyecto y sincroniza el historial local de CLI
 
 Ejecuta `lody app .` dentro de un repositorio (o añádelo en **Configuración → Proyectos**). Lody puede importar tu historial local existente de sesiones de Codex y Claude Code para que no pierdas hilos en curso. Consulta [Proyectos locales](/es/docs/local-project#sincronizar-el-historial-existente-de-agentes).
+
+Para ver un ejemplo práctico, consulta [cómo cambiar entre Claude Code, Codex y Antigravity](/es/blog/guides/switch-claude-code-codex-antigravity/).
 
 </Step>
 <Step>

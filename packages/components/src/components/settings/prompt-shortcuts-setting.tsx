@@ -3,7 +3,7 @@ import { useGithubWorkspaceQuery } from '@/hooks/use-github-workspace';
 import { WorkspaceFeatureNotice } from '@/components/workspace-feature-notice';
 import { useWorkspaceFeature } from '@/hooks/use-workspace-feature';
 import { text as uiText } from '@lody/ui/tokens/scales.stylex';
-import React, { useEffect, useMemo, useState } from 'react';
+import React, { useEffect, useMemo, useRef, useState } from 'react';
 import * as stylex from '@stylexjs/stylex';
 import { dialog as dialogTokens } from '@lody/ui/dialog/dialog.tokens.stylex';
 import { SettingsPageActions, SettingsPageLead, useSettingsPane } from './settings-page-header';
@@ -26,9 +26,11 @@ import { getAllAgentConfigAtom } from '@/atoms/agents';
 import { cloudOperations } from '@/lib/cloud-api-operations';
 import { withClassName } from '@/lib/stylex';
 import { capturePostHogEvent } from '@/lib/posthog-analytics';
+import { runConfirmedAction } from '@/lib/run-confirmed-action';
 import { getPromptShortcutAnalyticsProperties } from '@/lib/prompt-shortcut-analytics';
 import { usePromptShortcuts } from '../../providers/prompt-shortcut-provider';
 import { useVisibleMachineMetas } from '@/hooks/use-visible-machine-metas';
+import { useConfirmedForm } from '@/hooks/use-confirmed-form';
 import { useDialogExitSnapshot } from '@/hooks/use-dialog-exit-snapshot';
 import { useVisibleLocalProjectsFromMachineIndex } from '@/hooks/use-visible-local-projects';
 import { useMachineFlockAgentConfigsForMachineIds } from '@/hooks/use-machine-flock-agent-configs';
@@ -290,6 +292,9 @@ function PromptShortcutsSettingContent({
   const settingsPane = useSettingsPane();
   const [removal, setRemoval] = useState<PromptShortcutIndexEntry | null>(null);
   const [busy, setBusy] = useState(false);
+  const saveForm = useConfirmedForm();
+  const editorRef = useRef(editor);
+  editorRef.current = editor;
   const edit = async (entry: PromptShortcutIndexEntry) => {
     if (!runtime) return;
     setBusy(true);
@@ -355,7 +360,7 @@ function PromptShortcutsSettingContent({
       <Dialog.Root
         open={!!editor && !!runtime}
         onOpenChange={(open) => {
-          if (!open && !busy) setEditor(null);
+          if (!open) setEditor(null);
         }}
         onOpenChangeComplete={onOpenChangeComplete}
       >
@@ -392,27 +397,38 @@ function PromptShortcutsSettingContent({
                 key={shownEditor.value.id}
                 initial={shownEditor.value}
                 isNew={!shownEditor.base}
-                saving={busy}
                 scope={scope}
                 onCancel={() => setEditor(null)}
                 onSave={async (value) => {
                   if (!canWrite) return;
-                  setBusy(true);
-                  try {
-                    await runtime.save({
-                      value: { ...value, revision: crypto.randomUUID(), updatedAt: getServerNow() },
-                      base: shownEditor.base,
-                      bodyDocId: shownEditor.base ? shownEditor.base.bodyDocId : value.id,
-                    });
-                    capturePostHogEvent(
-                      postHog,
-                      shownEditor.base ? 'prompt_shortcut/updated' : 'prompt_shortcut/created',
-                      getPromptShortcutAnalyticsProperties(value, value.mentions.length)
-                    );
-                    setEditor(null);
-                  } finally {
-                    setBusy(false);
-                  }
+                  const { base } = shownEditor;
+                  setEditor(null);
+                  void saveForm(
+                    async () => {
+                      await runtime.save({
+                        value: {
+                          ...value,
+                          revision: crypto.randomUUID(),
+                          updatedAt: getServerNow(),
+                        },
+                        base,
+                        bodyDocId: base ? base.bodyDocId : value.id,
+                      });
+                      capturePostHogEvent(
+                        postHog,
+                        base ? 'prompt_shortcut/updated' : 'prompt_shortcut/created',
+                        getPromptShortcutAnalyticsProperties(value, value.mentions.length)
+                      );
+                    },
+                    {
+                      failureTitle: t('common.saveNamedFailed', { name: value.name }),
+                      reopen: () => {
+                        if (editorRef.current) return false;
+                        setEditor({ value, base });
+                        return true;
+                      },
+                    }
+                  );
                 }}
               />
             ) : (
@@ -429,7 +445,7 @@ function PromptShortcutsSettingContent({
       <AlertDialog.Root
         open={!!removal}
         onOpenChange={(open) => {
-          if (!open && !busy) setRemoval(null);
+          if (!open) setRemoval(null);
         }}
       >
         <AlertDialog.Content>
@@ -446,17 +462,18 @@ function PromptShortcutsSettingContent({
             </AlertDialog.Description>
           </AlertDialog.Header>
           <AlertDialog.Footer>
-            <AlertDialog.Cancel disabled={busy}>{t('common.cancel', 'Cancel')}</AlertDialog.Cancel>
+            <AlertDialog.Cancel>{t('common.cancel', 'Cancel')}</AlertDialog.Cancel>
             <Button
-              disabled={busy || !canWrite}
+              disabled={!canWrite}
               variant="destructive"
               onClick={() => {
                 if (!runtime || !removal || !canWrite) return;
-                setBusy(true);
                 const deleted = removal;
-                void runtime
-                  .remove(deleted)
-                  .then(() => {
+                setRemoval(null);
+                void runConfirmedAction(
+                  t,
+                  async () => {
+                    await runtime.remove(deleted);
                     capturePostHogEvent(
                       postHog,
                       'prompt_shortcut/deleted',
@@ -465,13 +482,11 @@ function PromptShortcutsSettingContent({
                         deleted.dependencySummary.length
                       )
                     );
-                    setRemoval(null);
-                  })
-                  .catch((error) => console.warn('Failed to delete Prompt Shortcut', error))
-                  .finally(() => setBusy(false));
+                  },
+                  { failureTitle: t('common.removeNamedFailed', { name: deleted.name }) }
+                );
               }}
             >
-              {busy ? <Spinner size="small" aria-hidden="true" /> : null}
               {t('common.delete', 'Delete')}
             </Button>
           </AlertDialog.Footer>
@@ -829,7 +844,6 @@ function ShortcutEditor({
 }: {
   initial: PromptShortcut;
   isNew: boolean;
-  saving: boolean;
   scope: ShortcutScopeData;
   className?: string;
   onCancel(): void;
@@ -861,7 +875,7 @@ function ShortcutEditor({
       <ShortcutPromptField
         editor={editor}
         mentionSource={mentionSource}
-        disabled={props.saving}
+        disabled={false}
         skillAgent={
           config
             ? {

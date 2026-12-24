@@ -16,7 +16,7 @@ Inicia una nueva sesión desde el compositor de inicio eligiendo cuatro ajustes 
 - **Modelo:** modelo activo para el proveedor seleccionado.
 - **Alcance de permisos:** nivel de autonomía del agente (`Ask`, `Plan` o `Agent (full access)`).
 
-Cada nueva sesión recuerda automáticamente el último modelo y permiso que usaste con ese proveedor, incluidos los cambios hechos dentro de otra conversación. Si prefieres fijar un permiso inicial uniforme para todas las sesiones nuevas, abre el menú de permisos y elige **Establecer como predeterminado para nuevos chats** (o configura **Permiso predeterminado** en **Configuración → Proveedores de IA**). Esa preferencia se sincroniza en todos tus dispositivos.
+Cada nueva sesión recuerda automáticamente el último modelo y permiso que usaste con ese proveedor, incluidos los cambios hechos dentro de otra conversación. Si prefieres fijar un permiso inicial uniforme para todas las sesiones nuevas, abre el menú de permisos y elige **Usar en conversaciones nuevas** (o configura **Permiso predeterminado** en **Configuración → Proveedores de IA**). Esa preferencia se sincroniza en todos tus dispositivos.
 
 ## Elegir el modo de bifurcación o multisuperficie adecuado
 
@@ -24,8 +24,8 @@ Lody ofrece varias formas de ramificar trabajo, añadir vistas paralelas o incor
 
 | Modo | ¿Conserva el historial? | ¿Comparte archivos / worktree? | Ideal para |
 | --- | --- | --- | --- |
-| **Fork → Espacio de trabajo actual** | Sí (hasta esa respuesta) | Sí (mismos cambios sin confirmar) | Probar un prompt alternativo o seguimiento sobre las ediciones actuales |
-| **Fork → Nuevo worktree** | Sí (hasta esa respuesta) | No (worktree limpio desde `HEAD`) | Explorar una implementación divergente sin tocar los archivos actuales |
+| **Bifurcar en una nueva pestaña** | Sí (hasta esa respuesta) | Sí (mismos cambios sin confirmar) | Probar un prompt alternativo o seguimiento sobre las ediciones actuales |
+| **Bifurcar en un nuevo worktree** | Sí (hasta esa respuesta) | No (worktree limpio desde `HEAD`) | Explorar una implementación divergente sin tocar los archivos actuales |
 | **Editar en una pestaña nueva** | Sí (hasta la respuesta anterior) | Sí (mismos archivos actuales) | Reescribir un prompt anterior manteniendo intacto el hilo original |
 | **Chat secundario (Side Chat)** | Sí (última respuesta elegible) | Sí (mismo directorio) | Hacer una pregunta rápida de revisión o explicación junto al chat principal |
 | **Pestaña de chat hija (`+`)** | Conversación nueva | Sí (mismo worktree y archivos) | Ejecutar un segundo Rol de agente (p. ej., revisor) sobre las ediciones actuales |
@@ -38,9 +38,9 @@ Cuando el agente activo admite bifurcación nativa de sesiones, la última respu
 
 - **Bifurcar desde un turno anterior:** **Claude Code** y **Codex** también permiten bifurcar desde cualquier respuesta completada anterior del agente, no solo desde la última.
 - **Espacio de trabajo actual vs. Nuevo worktree:** En sesiones respaldadas por Git que anuncian compatibilidad con bifurcación de worktrees, **Fork session** ofrece dos destinos:
-  - **Espacio de trabajo actual:** abre una nueva pestaña que comparte el mismo directorio y los cambios sin confirmar de la sesión de origen.
-  - **Nuevo worktree:** crea una sesión independiente en un worktree limpio obtenido desde el último `HEAD` confirmado (los archivos sin confirmar o sin seguimiento permanecen en la sesión de origen).
-  - Si no se ofrece **Nuevo worktree**, la bifurcación se mantiene en el espacio de trabajo actual. El Chat secundario siempre usa el espacio de trabajo compartido.
+  - **Bifurcar en una nueva pestaña:** abre una nueva pestaña que comparte el mismo directorio y los cambios sin confirmar de la sesión de origen.
+  - **Bifurcar en un nuevo worktree:** crea una sesión independiente en un worktree limpio obtenido desde el último `HEAD` confirmado (los archivos sin confirmar o sin seguimiento permanecen en la sesión de origen).
+  - Si no se ofrece **Bifurcar en un nuevo worktree**, la bifurcación se mantiene en el espacio de trabajo actual. El Chat secundario siempre usa el espacio de trabajo compartido.
 - **Editar en una pestaña nueva:** En un prompt anterior de texto plano que hayas enviado, abre el menú de bifurcación y elige **Editar en una pestaña nueva** cuando esté disponible. La pestaña nueva conserva el historial hasta la respuesta previa y precarga tu prompt como borrador editable; al enviar, el hilo original queda intacto mientras ambas pestañas comparten los archivos actuales.
 
 ## Pestañas de sesión, paneles laterales y ventanas independientes
@@ -100,7 +100,7 @@ Cambia entre tres organizaciones de la barra lateral:
 - **Por actualización:** lista cronológica plana ordenada por actividad más reciente.
 - **Por estado:** clasificación orientada a la acción dividida en cuatro secciones:
   - **Fijadas y secciones fijadas personalizadas:** fija hilos prioritarios arriba y crea grupos personalizados con nombre (**Nueva sección…**) para organizar líneas de trabajo (por ejemplo, `Lanzamiento`, `Revisiones` o `Esperando CI`). Arrastra sesiones entre secciones u oculta las secciones que no necesites ahora.
-  - **En foco (Focus):** conversaciones activas actualmente en ejecución, esperando tu respuesta o actualizadas recientemente.
+  - **En foco (Focus):** todas las conversaciones que no has fijado, pospuesto, marcado como resueltas ni archivado. La inactividad por sí sola nunca saca una de aquí.
   - **Más tarde (Later):** sesiones pospuestas que se ocultan de **En foco** hasta que vuelvan a vencer. Haz clic derecho en una sesión → **Más tarde** y elige un preajuste —**1h**, **3h**, **Mañana por la mañana**, **Próxima semana** o **Personalizado**— y la sesión volverá automáticamente a **En foco** al vencer el temporizador.
   - **Resueltas (Settled):** conversaciones finalizadas. Pasa el cursor por el encabezado de la sección y abre **…** para **Marcar todo como leído** (respetando los filtros actuales, incluidos elementos contraídos) o **Archivar** en lote sesiones resueltas hace más de 30 días, hace más de 7 días o todas las de la sección.
 
@@ -131,7 +131,7 @@ Para buscar archivos o código fuente en todo el repositorio, usa el [Árbol de 
 - **Copiar contexto como Markdown:** abre el menú de bifurcación/contexto de una respuesta completada y elige **Copiar contexto como Markdown** para copiar el historial de la conversación hasta ese punto.
 - **Copiar como Markdown (sesión completa):** abre el menú `…` de la sesión → **Copiar** → **Copiar como Markdown** (o ejecuta `/copy-markdown`). En hilos largos, Lody recorta automáticamente detalles extensos de llamadas a herramientas, bloques de pensamiento, salida de terminal o resultados largos para ajustarse a un presupuesto práctico de tokens y muestra un aviso indicando exactamente qué se recortó.
 - **Copiar URL / Copiar rama / Copiar ruta del espacio de trabajo:** disponibles desde el menú `…` de la sesión o el menú contextual de la barra lateral para compartir rápido o pasar a la terminal.
-- **Compartir como imagen:** elige **Compartir como imagen…** en el menú de la sesión, selecciona los mensajes a incluir, escoge diseño **Conversación** o **Publicación**, elige un fondo y opcionalmente define un **ancho PNG** entero (escala la resolución de exportación/copiado sin alterar los saltos de línea; déjalo vacío para automático).
+- **Compartir como imagen:** elige **Compartir como imagen…** en el menú de la sesión, selecciona los mensajes a incluir, escoge diseño **Chat** o **Publicación**, elige un fondo y opcionalmente define un **ancho PNG** entero (escala la resolución de exportación/copiado sin alterar los saltos de línea; déjalo vacío para automático).
 
 <Callout type="info" title="Instantánea estática vs. colaboración en vivo">
   Copiar Markdown, exportar un PNG o pegar la URL de una sesión comparte una instantánea o un enlace: **no** concede acceso al espacio de trabajo ni invita a nadie al turno en vivo del agente. Para colaborar en el mismo hilo y worktree, consulta [Compartir y traspasar una sesión](/es/docs/session-handoff) y [Enlace compartido vs. traspaso en vivo](/es/docs/compare/share-link-vs-live-handoff).

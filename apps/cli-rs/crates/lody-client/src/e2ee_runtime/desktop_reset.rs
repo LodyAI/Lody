@@ -13,7 +13,7 @@ use super::desktop_lifecycle::{
 use super::lifecycle::WorkspaceE2eeSlot;
 use crate::util::{decode_hex_32, optional_str, require_str};
 use lody_ports::{PortError, PortErrorKind, PortResult, WorkspaceId, WorkspaceSecurityMode};
-use loro_e2ee::{CustodyContainer, NamespaceWiper};
+use loro_e2ee::CustodyContainer;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
@@ -309,6 +309,8 @@ impl LoroE2eeRuntimeEngine {
                     }
                 }
             }
+            self.desktop_rpc_originals.write().remove(ws);
+            self.desktop_local_pairings.write().remove(&ws.0);
         }
 
         if !target_creation_keys.is_empty() {

@@ -614,6 +614,11 @@ impl FlockSyncCache {
         }
     }
 
+    /// Forgets a closed namespace, whose subscriptions ended with it.
+    pub(crate) fn forget_namespace(&self, namespace: &str) {
+        self.inner.rooms.lock().retain(|key, _| key.0 != namespace);
+    }
+
     /// Lazily ensures an in-process `FlockSubscribeChanges` register watcher is attached for
     /// `(namespace, room)` whenever a Tokio runtime is available.
     pub(crate) fn ensure_watcher(&self, engine: &Arc<RepoEngine>, namespace: &str, room: &RoomKey) {

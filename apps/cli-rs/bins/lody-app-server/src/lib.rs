@@ -11,9 +11,13 @@ pub mod cli;
 #[cfg(feature = "connected")]
 mod connected_rpc;
 pub mod diagnostics;
+#[cfg(feature = "connected")]
+mod engine_rooms;
 pub mod lock;
 pub mod ports;
 pub mod queue;
+#[cfg(feature = "connected")]
+mod remote_automation_wiring;
 pub mod router;
 mod router_agent;
 mod router_dispatch;
@@ -39,8 +43,8 @@ use crate::queue::{OutboundQueueConfig, ReplayRegistry};
 use crate::router::{AppServerState, ConnectionDispatchConfig, ShutdownCoordinator};
 pub use assembly::{
     AgentSubsystemController, AgentSubsystemDisableParams, AgentSubsystemEnableParams,
-    AgentSubsystemStatusResult, AppServerAssemblyConfig, AssembledLodyClientPort,
-    DaemonAgentRunnerPort, DaemonSubsystemConfig, DaemonSubsystemFactory,
+    AgentSubsystemStatusResult, AgentSubsystemWorkspace, AppServerAssemblyConfig,
+    AssembledLodyClientPort, DaemonAgentRunnerPort, DaemonSubsystemConfig, DaemonSubsystemFactory,
     LocalAppServerControlBackend, LocalDaemonSubsystemFactory, METHOD_AGENT_SUBSYSTEM_DISABLE,
     METHOD_AGENT_SUBSYSTEM_ENABLE, METHOD_AGENT_SUBSYSTEM_STATUS, build_assembled_server_state,
     build_client_runtime_with_e2ee,

@@ -35,7 +35,7 @@ deinit，以保证 Agent 动态初始化的嵌套洁净子模块可正常清理�
   `{ step: 'submodules' }`，以兼容旧版 daemon 的在线协议解析。
 
 这一决定撤回了[项目子模块准备决定](../bug-fix/2026-10-26-project-submodule-preparation.zh.md)
-和原[项目组决定](../../proposed/architecture/2026-10-16-multi-repo-projects.zh.md)中针对未选为
+和原[项目组决定](../architecture/2026-10-16-multi-repo-projects.zh.md)中针对未选为
 成员的子模块执行迫切递归初始化和对象复用（`findProjectSubmoduleReference`）的路径。针对已配置
 子模块 Member 的部分克隆/浅克隆/linked worktree 引用检查（`canReferenceProjectRepository`）以及
 未物化子模块的归档与恢复保证保持有效。

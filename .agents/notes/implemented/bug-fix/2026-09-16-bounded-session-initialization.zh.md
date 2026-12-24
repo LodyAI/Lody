@@ -54,7 +54,7 @@ Translation: current
 249s 的 3.6 倍）；`git-clone` 1800s（无进度信号且输入无上界）。统一超时被否决：任何
 紧到能救通用阶段的值，都会杀死一次合法的克隆。
 
-由 `SessionActivePresenceController` 负责检测，因为它已经为 120s 慢阶段上报持有按阶段
+由 `SessionActivePresence` 负责检测，因为它已经为 120s 慢阶段上报持有按阶段
 计时，并且是唯一被允许发布 Session presence 的模块。它不自行清除 presence——
 `loro/AGENTS.md` 把这项职责保留给拥有该回合的 Effect 释放路径——但它会立即停掉自己的
 心跳，使每 10 秒唤醒所有 presence 订阅者的开销在检测时刻就终止，而不必等到拆除往返完成。
@@ -88,7 +88,7 @@ ACP 启动里的 create 永远不会清除它——于是本笔记宣称的恢�
 已经区分了这两者。
 
 `SessionManager.abandonPendingSessionCreate` 摘除该条目，使下一次 `createSession` 重新
-开始。底层工作无法取消——`createSessionFromPreparationOrCold` 没有中止信号——因此改为回收：
+开始。它会中止该 create 的信号，但底层工作仍可能完成，因此还会回收：
 被放弃的 create 一旦真的产出 Session，该 Session 会先被摘除监听、再被终止（顺序为何重要见
 下一节）。没有任何地方会去 await 那个挂死的 Promise。`requestSessionTerminate` 现在把等待与 300 秒期限竞速（观测到的最慢健康 ACP 启动
 为 249 秒），并且用哨兵值而非 reject 来表示超时，因此真正的 `terminate()` 失败仍会抛给
@@ -124,7 +124,7 @@ presence 条目，回收资格随之恢复。
 ## 验证
 
 `tests/session-execution-service.test.ts` 新增两个测试，把真实的
-`SessionActivePresenceController` 接入该服务，注入时钟并只伪造 `setInterval`，
+`SessionActivePresence` 接入该服务，注入时钟并只伪造 `setInterval`，
 使 Effect 调度器照常运行——没有真实 sleep，也不断言 mock 调用次数。断言的都是可观察状态：
 会话失败的原因与消息、用户回合状态、最终的 `idle` 状态、presence 的 clear 事件、
 无论时钟推进多远都不再发布心跳，以及 `hasActiveTurn` 回到 false。第二个测试让一次

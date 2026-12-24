@@ -49,7 +49,7 @@ Process ownership remains unchanged; agent selection frequency is unmeasured.
   those processes ([GC and native work](../bug-fix/2026-10-18-gc-respects-native-agent-work.md)).
 - Running the command through `ctx.exec` inside a condition was rejected: a check has
   a 30-second deadline and 128 KiB output bound and may run again after interruption
-  ([external checks](../../proposed/architecture/2026-10-28-automation-external-checks.md)).
+  ([external checks](../architecture/2026-10-28-automation-external-checks.md)).
 - Inheriting the Session's full shell environment would also pass provider
   credentials configured for the Agent; the explicit allowlist was kept instead.
 - Restarting interrupted runs was rejected for the side-effect reason above.

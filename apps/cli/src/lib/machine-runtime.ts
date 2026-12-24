@@ -5,6 +5,7 @@ import { ENCRYPTED_ORDINARY_HANDLER_WRITES } from '@lody/loro-streams-rpc';
 import type { EncryptedFeatureContext } from './e2ee/feature-rpc';
 import {
   isLocalOnlyMemoryProvider,
+  isMachineOwnerGitHubControlAction,
   type LocalSessionControlRequestValidated,
   type LocalSessionControlResponse,
   type LocalMachineRpcRequestValidated,
@@ -59,7 +60,9 @@ export class MachineRuntime {
     // Sorbet's credential/Provider stores and machine Git host stores are the
     // owner's: every method, read or write, needs the verified signer context.
     if (
-      (request.method.startsWith('sorbet/') || request.method === 'machine/git-host-control') &&
+      (request.method.startsWith('sorbet/') ||
+        request.method === 'machine/git-host-control' ||
+        request.method === 'machine/memory-repo') &&
       !context
     )
       throw new Error('e2ee_feature_unavailable');
@@ -67,6 +70,16 @@ export class MachineRuntime {
     // receiver already refuses members fast; this is the last gate before side effects.
     if (e2eeRpcPolicy(request.method)?.ownerOnly === true && context?.machineOwner !== true)
       throw new Error('Verified machine owner required');
+    if (
+      request.method === 'machine/git-host-control' &&
+      isMachineOwnerGitHubControlAction(request.params.action) &&
+      context?.machineOwner !== true
+    )
+      return {
+        ok: false as const,
+        code: 'e2ee_machine_not_owned',
+        error: 'Verified machine owner required',
+      };
     const config = this.options.handlerConfig;
     if (
       !config.encryptedWorkspace ||
@@ -175,7 +188,9 @@ export class MachineRuntime {
     // device, so account memory providers stay with the local channel.
     if (request.method === 'machine/memory' && isLocalOnlyMemoryProvider(request.params.providerId))
       throw new Error('e2ee_feature_unavailable');
-    return this.dispatchLocalMachineRpc(request, context?.signal);
+    return this.dispatchLocalMachineRpc(request, context?.signal, {
+      allowMachineOwnerGitHubCredentials: context?.machineOwner === true,
+    });
   }
   async workflowProjectExists(id: string) {
     return !!(await this.requireSessionManager().resolveLocalProjectRootPath(
@@ -512,7 +527,8 @@ export class MachineRuntime {
 
   async dispatchLocalMachineRpc(
     message: LocalMachineRpcRequestValidated,
-    signal?: AbortSignal
+    signal?: AbortSignal,
+    options?: { allowMachineOwnerGitHubCredentials?: boolean }
   ): Promise<LocalMachineRpcResponse> {
     if (
       this.options.handlerConfig.encryptedWorkspace &&
@@ -520,7 +536,35 @@ export class MachineRuntime {
     )
       throw new Error('e2ee_feature_unavailable');
     const handler = this.requireHandler();
-    return await handler.handleLocalMachineRpc(message, signal);
+    return await handler.handleLocalMachineRpc(message, signal, options);
+  }
+
+  setBotTriggers(
+    service: import('@/automations/connectors/service').BotTriggerService | undefined
+  ): void {
+    this.handler?.setBotTriggers(service);
+  }
+
+  setBotCollabRequests(
+    service: import('@/bot/bot-collab-request-service').BotCollabRequestService | undefined
+  ): void {
+    this.handler?.setBotCollabRequests(service);
+  }
+
+  enqueueSessionCheck(sessionId: SessionId): void {
+    this.handler?.enqueueSessionCheck(sessionId);
+  }
+
+  readBotStoreDiagnostics(sessionId: SessionId) {
+    const handler = this.handler;
+    if (!handler) return { cursors: [], operations: [] };
+    return handler.readBotStoreDiagnostics(sessionId);
+  }
+
+  getBotChannelMediaStore():
+    | import('@/automations/connectors/types').BotChannelMediaStore
+    | undefined {
+    return this.handler?.getBotChannelMediaStore();
   }
 
   async dispatchRemoteMachineRpcProxy(

@@ -1,36 +1,119 @@
 use super::{GitWorktreeManager, current_worktree_branch_name, resolve_common_git_repo_root};
 use lody_ports::backend::GithubRepository;
 use lody_ports::{LocalProjectId, PortError, PortErrorKind, PortResult, SessionId, WorktreeLease};
+use std::collections::BTreeMap;
 use std::fs::{self, File};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 
-fn unavailable(_: std::io::Error) -> PortError {
-    PortError::new(
-        PortErrorKind::Unavailable,
-        "GitHub worktree storage unavailable",
-    )
+const GITLAB_REPO_ID_PREFIX: &str = "gitlab---";
+
+#[derive(Clone, Copy)]
+enum OriginProvider {
+    GitHub,
+    GitLab,
 }
 
-fn git(dir: &Path, args: &[&str]) -> PortResult<String> {
-    run_git(dir, args, None)
+impl OriginProvider {
+    fn label(self) -> &'static str {
+        match self {
+            Self::GitHub => "GitHub",
+            Self::GitLab => "GitLab",
+        }
+    }
+
+    fn harden_env(self) -> bool {
+        matches!(self, Self::GitHub)
+    }
+}
+
+struct OriginCheckout<'a> {
+    provider: OriginProvider,
+    repo_id: &'a str,
+    origin: &'a str,
+    environment: Option<&'a BTreeMap<String, String>>,
+    local_fork_source: Option<&'a str>,
+    /// Project group members live in their group's directory instead of the cache's own.
+    worktree_path: Option<&'a Path>,
+}
+
+/// Matches `GITLAB_REPO_ID_RE = /^gitlab---[a-z0-9](?:[a-z0-9-]{0,31})---[0-9a-f]{12}$/`.
+pub fn is_valid_gitlab_repo_id(repo_id: &str) -> bool {
+    let Some(rest) = repo_id.strip_prefix(GITLAB_REPO_ID_PREFIX) else {
+        return false;
+    };
+    let Some((slug, hash)) = rest.split_once("---") else {
+        return false;
+    };
+    let slug_bytes = slug.as_bytes();
+    let slug_ok = (1..=32).contains(&slug_bytes.len())
+        && slug_bytes[0].is_ascii_alphanumeric()
+        && !slug_bytes[0].is_ascii_uppercase()
+        && slug_bytes
+            .iter()
+            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || *b == b'-');
+    let hash_ok = hash.len() == 12
+        && hash
+            .bytes()
+            .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b));
+    slug_ok && hash_ok
+}
+
+fn is_safe_gitlab_clone_url(raw: &str) -> bool {
+    let trimmed = raw.trim();
+    let Some((scheme, rest)) = trimmed.split_once("://") else {
+        return false;
+    };
+    if !scheme.eq_ignore_ascii_case("https") && !scheme.eq_ignore_ascii_case("http") {
+        return false;
+    }
+    let authority = rest.split(['/', '?', '#']).next().unwrap_or("");
+    if authority.is_empty() || authority.contains('@') {
+        return false;
+    }
+    !trimmed.chars().any(char::is_control)
+}
+
+fn is_safe_session_id(sid: &str) -> bool {
+    !sid.is_empty()
+        && sid.len() <= 128
+        && sid
+            .as_bytes()
+            .first()
+            .is_some_and(u8::is_ascii_alphanumeric)
+        && sid
+            .bytes()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, b'_' | b'-'))
+}
+
+fn unavailable(provider: OriginProvider) -> impl FnOnce(std::io::Error) -> PortError {
+    move |_| {
+        PortError::new(
+            PortErrorKind::Unavailable,
+            format!("{} worktree storage unavailable", provider.label()),
+        )
+    }
 }
 
 fn run_git(
     dir: &Path,
     args: &[&str],
-    environment: Option<&std::collections::BTreeMap<String, String>>,
+    environment: Option<&BTreeMap<String, String>>,
+    provider: OriginProvider,
 ) -> PortResult<String> {
     let mut command = Command::new("git");
     if let Some(env) = environment {
-        command.env_clear().envs(env).args([
-            "-c",
-            "credential.helper=",
-            "-c",
-            "http.followRedirects=false",
-            "-c",
-            "http.sslVerify=true",
-        ]);
+        command.env_clear().envs(env);
+        if provider.harden_env() {
+            command.args([
+                "-c",
+                "credential.helper=",
+                "-c",
+                "http.followRedirects=false",
+                "-c",
+                "http.sslVerify=true",
+            ]);
+        }
     }
     let out = command
         .current_dir(dir)
@@ -46,9 +129,10 @@ fn run_git(
         .args(args)
         .stdin(Stdio::null())
         .output()
-        .map_err(unavailable)?;
+        .map_err(unavailable(provider))?;
     if !out.status.success() {
-        // Never propagate raw stderr, which may include credential-bearing URLs.
+        // Never propagate raw stderr, which may include credential-bearing headers or URLs.
+        let label = provider.label();
         if matches!(args[0], "clone" | "fetch" | "ls-remote") {
             let err = String::from_utf8_lossy(&out.stderr).to_ascii_lowercase();
             if [
@@ -62,66 +146,80 @@ fn run_git(
             .iter()
             .any(|m| err.contains(m))
             {
-                return Err(PortError::new(
-                    PortErrorKind::Forbidden,
-                    "GitHub access denied. Check repository access for the workspace GitHub App.",
-                ));
+                let msg = match provider {
+                    OriginProvider::GitHub => {
+                        "GitHub access denied. Check repository access for the workspace GitHub App."
+                    }
+                    OriginProvider::GitLab => {
+                        "GitLab access denied. Check the configured GitLab token and repository access."
+                    }
+                };
+                return Err(PortError::new(PortErrorKind::Forbidden, msg));
             }
         }
         return Err(PortError::new(
             PortErrorKind::Unavailable,
-            format!("GitHub git {} failed", args[0]),
+            format!("{label} git {} failed", args[0]),
         ));
     }
     Ok(String::from_utf8_lossy(&out.stdout).trim().to_owned())
 }
 
-fn reject_symlink(path: &Path) -> PortResult<()> {
+fn reject_symlink(path: &Path, provider: OriginProvider) -> PortResult<()> {
     match fs::symlink_metadata(path) {
         Ok(meta) if meta.is_symlink() => Err(PortError::new(
             PortErrorKind::Conflict,
-            "Unsafe GitHub cache path",
+            format!("Unsafe {} cache path", provider.label()),
         )),
         Ok(_) => Ok(()),
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
-        Err(e) => Err(unavailable(e)),
+        Err(e) => Err(unavailable(provider)(e)),
     }
 }
 
-fn managed_dir(parent: &Path, name: &str) -> PortResult<PathBuf> {
+fn managed_dir(parent: &Path, name: &str, provider: OriginProvider) -> PortResult<PathBuf> {
     let dir = parent.join(name);
-    reject_symlink(&dir)?;
-    fs::create_dir_all(&dir).map_err(unavailable)?;
+    reject_symlink(&dir, provider)?;
+    fs::create_dir_all(&dir).map_err(unavailable(provider))?;
     Ok(dir)
 }
 
-fn allocate_branch(bare: &Path, sid: &str) -> PortResult<String> {
-    let branches = git(
+/// First free `<namespace>/<name>`; `branches` lists the existing names, one per line.
+pub(super) fn next_branch_name(branches: &str, namespace: &str, name: &str) -> Option<String> {
+    let blocked = branches.lines().any(|branch| branch == namespace);
+    (1..=1000)
+        .map(|n| match n {
+            1 => format!("{namespace}/{name}"),
+            n if blocked => format!("{namespace}-{n}/{name}"),
+            n => format!("{namespace}/{name}-{n}"),
+        })
+        .find(|candidate| {
+            !branches.lines().any(|branch| {
+                branch == candidate
+                    || branch.starts_with(&format!("{candidate}/"))
+                    || candidate.starts_with(&format!("{branch}/"))
+            })
+        })
+}
+
+fn allocate_branch(bare: &Path, sid: &str, provider: OriginProvider) -> PortResult<String> {
+    let branches = run_git(
         bare,
         &["for-each-ref", "--format=%(refname:lstrip=2)", "refs/heads"],
+        None,
+        provider,
     )?;
-    let short = &sid[..sid.len().min(8)];
-    let blocked = branches.lines().any(|name| name == "session");
-    for n in 1..=1000 {
-        let candidate = if n == 1 {
-            format!("session/{short}")
-        } else if blocked {
-            format!("session-{n}/{short}")
-        } else {
-            format!("session/{short}-{n}")
-        };
-        if !branches.lines().any(|name| {
-            name == candidate
-                || name.starts_with(&format!("{candidate}/"))
-                || candidate.starts_with(&format!("{name}/"))
-        }) {
-            return Ok(candidate);
-        }
+    if let Some(name) = next_branch_name(&branches, "session", &sid[..sid.len().min(8)]) {
+        return Ok(name);
     }
     Err(PortError::new(
         PortErrorKind::Conflict,
-        "No available GitHub session branch",
+        format!("No available {} session branch", provider.label()),
     ))
+}
+
+fn is_hex_commit_sha(raw: &str) -> bool {
+    (7..=64).contains(&raw.len()) && raw.bytes().all(|b| b.is_ascii_hexdigit())
 }
 
 impl GitWorktreeManager {
@@ -143,13 +241,26 @@ impl GitWorktreeManager {
         branch: Option<&str>,
         restore: Option<&str>,
     ) -> PortResult<WorktreeLease> {
+        if !GithubRepository::valid_full_name(repo) {
+            return Err(PortError::new(
+                PortErrorKind::InvalidInput,
+                "Invalid GitHub repository or session ID",
+            ));
+        }
+        let repo_id = format!("github---{}", repo.to_ascii_lowercase().replace('/', "---"));
+        let origin = format!("https://github.com/{repo}.git");
         self.prepare_from_origin(
-            repo,
+            OriginCheckout {
+                provider: OriginProvider::GitHub,
+                repo_id: &repo_id,
+                origin: &origin,
+                environment: None,
+                local_fork_source: None,
+                worktree_path: None,
+            },
             session,
             branch,
-            &format!("https://github.com/{repo}.git"),
             restore,
-            None,
         )
     }
 
@@ -161,46 +272,116 @@ impl GitWorktreeManager {
         restore: Option<&str>,
     ) -> PortResult<WorktreeLease> {
         let repo = checkout.repository;
-        self.prepare_from_origin(
-            &repo,
-            session,
-            branch,
-            &format!("https://github.com/{repo}.git"),
-            restore,
-            Some(&checkout.environment),
-        )
-    }
-
-    fn prepare_from_origin(
-        &self,
-        repo: &str,
-        session: &SessionId,
-        branch: Option<&str>,
-        origin: &str,
-        restore: Option<&str>,
-        environment: Option<&std::collections::BTreeMap<String, String>>,
-    ) -> PortResult<WorktreeLease> {
-        let remote_git = |dir: &Path, args: &[&str]| run_git(dir, args, environment);
-        let sid = &session.0;
-        if !GithubRepository::valid_full_name(repo)
-            || sid.len() > 128
-            || !sid
-                .as_bytes()
-                .first()
-                .is_some_and(u8::is_ascii_alphanumeric)
-            || !sid
-                .bytes()
-                .all(|c| c.is_ascii_alphanumeric() || matches!(c, b'_' | b'-'))
-        {
+        if !GithubRepository::valid_full_name(&repo) {
             return Err(PortError::new(
                 PortErrorKind::InvalidInput,
                 "Invalid GitHub repository or session ID",
             ));
         }
+        let repo_id = format!("github---{}", repo.to_ascii_lowercase().replace('/', "---"));
+        let origin = format!("https://github.com/{repo}.git");
+        self.prepare_from_origin(
+            OriginCheckout {
+                provider: OriginProvider::GitHub,
+                repo_id: &repo_id,
+                origin: &origin,
+                environment: Some(&checkout.environment),
+                local_fork_source: checkout.local_fork_source.as_deref(),
+                worktree_path: None,
+            },
+            session,
+            branch,
+            restore,
+        )
+    }
+
+    pub(super) fn prepare_github_group_member(
+        &self,
+        repository: &str,
+        environment: Option<&BTreeMap<String, String>>,
+        session: &SessionId,
+        branch: Option<&str>,
+        restore: Option<&str>,
+        path: &Path,
+    ) -> PortResult<WorktreeLease> {
+        if !GithubRepository::valid_full_name(repository) {
+            return Err(PortError::new(
+                PortErrorKind::InvalidInput,
+                "Invalid GitHub repository or session ID",
+            ));
+        }
+        let repository = repository.to_ascii_lowercase();
+        self.prepare_from_origin(
+            OriginCheckout {
+                provider: OriginProvider::GitHub,
+                repo_id: &format!("github---{}", repository.replace('/', "---")),
+                origin: &format!("https://github.com/{repository}.git"),
+                environment,
+                local_fork_source: None,
+                worktree_path: Some(path),
+            },
+            session,
+            branch,
+            restore,
+        )
+    }
+
+    pub(super) fn prepare_gitlab_worktree(
+        &self,
+        checkout: lody_ports::execution::GitLabCheckout,
+        session: &SessionId,
+        branch: Option<&str>,
+        restore: Option<&str>,
+    ) -> PortResult<WorktreeLease> {
+        self.prepare_from_origin(
+            OriginCheckout {
+                provider: OriginProvider::GitLab,
+                repo_id: &checkout.repo_id,
+                origin: &checkout.clone_url,
+                environment: Some(&checkout.environment),
+                local_fork_source: checkout.local_fork_source.as_deref(),
+                worktree_path: None,
+            },
+            session,
+            branch,
+            restore,
+        )
+    }
+
+    fn prepare_from_origin(
+        &self,
+        checkout: OriginCheckout<'_>,
+        session: &SessionId,
+        branch: Option<&str>,
+        restore: Option<&str>,
+    ) -> PortResult<WorktreeLease> {
+        let provider = checkout.provider;
+        let label = provider.label();
+        let local_git = |dir: &Path, args: &[&str]| run_git(dir, args, None, provider);
+        let remote_git =
+            |dir: &Path, args: &[&str]| run_git(dir, args, checkout.environment, provider);
+        let sid = &session.0;
+        let repo_id_ok = match provider {
+            OriginProvider::GitHub => checkout.repo_id.starts_with("github---"),
+            OriginProvider::GitLab => is_valid_gitlab_repo_id(checkout.repo_id),
+        };
+        if !repo_id_ok || !is_safe_session_id(sid) {
+            return Err(PortError::new(
+                PortErrorKind::InvalidInput,
+                format!("Invalid {label} repository or session ID"),
+            ));
+        }
+        if matches!(provider, OriginProvider::GitLab) && !is_safe_gitlab_clone_url(checkout.origin)
+        {
+            return Err(PortError::new(
+                PortErrorKind::InvalidInput,
+                "Invalid GitLab clone URL",
+            ));
+        }
         for name in branch.into_iter().chain(restore) {
             if name.starts_with('-')
                 || name == "HEAD"
-                || git(
+                || local_git(
                     Path::new("."),
                     &["check-ref-format", &format!("refs/heads/{name}")],
                 )
@@ -208,31 +389,46 @@ impl GitWorktreeManager {
             {
                 return Err(PortError::new(
                     PortErrorKind::InvalidInput,
-                    "Invalid GitHub branch",
+                    format!("Invalid {label} branch"),
                 ));
             }
         }
-        let project_id = LocalProjectId(format!(
-            "github---{}",
-            repo.to_ascii_lowercase().replace('/', "---")
-        ));
-        let dir = managed_dir(&self.repos_root, &project_id.0)?;
-        let dir = fs::canonicalize(dir).map_err(unavailable)?;
+        if let Some(source_ref) = checkout.local_fork_source
+            && (source_ref.starts_with('-')
+                || source_ref.chars().any(char::is_control)
+                || (!is_hex_commit_sha(source_ref)
+                    && local_git(
+                        Path::new("."),
+                        &["check-ref-format", &format!("refs/heads/{source_ref}")],
+                    )
+                    .is_err()))
+        {
+            return Err(PortError::new(
+                PortErrorKind::InvalidInput,
+                format!("Invalid {label} fork source"),
+            ));
+        }
+        let project_id = LocalProjectId(checkout.repo_id.to_owned());
+        let dir = managed_dir(&self.repos_root, &project_id.0, provider)?;
+        let dir = fs::canonicalize(dir).map_err(unavailable(provider))?;
         let lock_path = dir.join("worktree.lock");
-        reject_symlink(&lock_path)?;
+        reject_symlink(&lock_path, provider)?;
         let lock = File::options()
             .read(true)
             .write(true)
             .create(true)
             .truncate(false)
             .open(lock_path)
-            .map_err(unavailable)?;
+            .map_err(unavailable(provider))?;
         lock.try_lock()
-            .map_err(|_| PortError::retryable("GitHub cache busy", None))?;
+            .map_err(|_| PortError::retryable(format!("{label} cache busy"), None))?;
         let bare = dir.join("bare.git");
-        let wt = managed_dir(&dir, "worktrees")?.join(sid);
-        reject_symlink(&bare)?;
-        reject_symlink(&wt)?;
+        let wt = match checkout.worktree_path {
+            Some(path) => path.to_path_buf(),
+            None => managed_dir(&dir, "worktrees", provider)?.join(sid),
+        };
+        reject_symlink(&bare, provider)?;
+        reject_symlink(&wt, provider)?;
         let lease = |branch_name, base_branch| WorktreeLease {
             session_id: session.clone(),
             project_id,
@@ -241,16 +437,16 @@ impl GitWorktreeManager {
             worktree_path: wt.clone(),
         };
         if bare.exists() {
-            let actual = git(
+            let actual = local_git(
                 &bare,
                 &["config", "--local", "--get-all", "remote.origin.url"],
             )?;
-            if !actual.eq_ignore_ascii_case(origin)
-                || git(&bare, &["rev-parse", "--is-bare-repository"])? != "true"
+            if !actual.eq_ignore_ascii_case(checkout.origin)
+                || local_git(&bare, &["rev-parse", "--is-bare-repository"])? != "true"
             {
                 return Err(PortError::new(
                     PortErrorKind::Conflict,
-                    "Unexpected GitHub cache origin",
+                    format!("Unexpected {label} cache origin"),
                 ));
             }
         }
@@ -258,21 +454,31 @@ impl GitWorktreeManager {
             if resolve_common_git_repo_root(&wt).as_ref() != Some(&bare) {
                 return Err(PortError::new(
                     PortErrorKind::Conflict,
-                    "GitHub worktree belongs to another repository",
+                    format!("{label} worktree belongs to another repository"),
                 ));
             }
             let current = current_worktree_branch_name(&wt).ok_or_else(|| {
-                PortError::new(PortErrorKind::Conflict, "GitHub worktree has detached HEAD")
+                PortError::new(
+                    PortErrorKind::Conflict,
+                    format!("{label} worktree has detached HEAD"),
+                )
             })?;
             return Ok(lease(current, branch.map(str::to_owned)));
         }
-        managed_dir(&dir, "cache")?;
+        managed_dir(&dir, "cache", provider)?;
         if !bare.exists() {
             remote_git(
                 &dir,
-                &["clone", "--bare", "--no-local", "--", origin, "bare.git"],
+                &[
+                    "clone",
+                    "--bare",
+                    "--no-local",
+                    "--",
+                    checkout.origin,
+                    "bare.git",
+                ],
             )?;
-            git(
+            local_git(
                 &bare,
                 &[
                     "config",
@@ -293,11 +499,33 @@ impl GitWorktreeManager {
             let path = wt.to_str().ok_or_else(|| {
                 PortError::new(PortErrorKind::InvalidInput, "Invalid worktree path")
             })?;
-            git(&bare, &["worktree", "add", "--", path, saved])?;
+            local_git(&bare, &["worktree", "prune"])?;
+            local_git(&bare, &["worktree", "add", "--", path, saved])?;
             return Ok(lease(saved.to_owned(), branch.map(str::to_owned)));
         }
+        // Explicit fork requests branch from the caller's local commit/branch so
+        // unpushed work survives without requiring origin.
+        if let Some(source_ref) = checkout.local_fork_source {
+            let oid = local_git(
+                &bare,
+                &["rev-parse", "--verify", &format!("refs/heads/{source_ref}")],
+            )
+            .or_else(|_| {
+                local_git(
+                    &bare,
+                    &["rev-parse", "--verify", &format!("{source_ref}^{{commit}}")],
+                )
+            })
+            .map_err(|_| PortError::new(PortErrorKind::NotFound, "Fork source branch not found"))?;
+            let name = allocate_branch(&bare, sid, provider)?;
+            let path = wt.to_str().ok_or_else(|| {
+                PortError::new(PortErrorKind::InvalidInput, "Invalid worktree path")
+            })?;
+            local_git(&bare, &["worktree", "add", "-b", &name, "--", path, &oid])?;
+            return Ok(lease(name, branch.map(str::to_owned)));
+        }
         // Only refresh remote-tracking refs. An old cached branch cannot prove
-        // that a requested base still exists on origin.
+        // that a requested base still exists or is current on origin.
         remote_git(
             &bare,
             &[
@@ -328,7 +556,7 @@ impl GitWorktreeManager {
                 .to_owned(),
         };
         let remote_ref = format!("refs/remotes/origin/{base}");
-        let oid = git(
+        let oid = local_git(
             &bare,
             &[
                 "for-each-ref",
@@ -345,14 +573,14 @@ impl GitWorktreeManager {
         .ok_or_else(|| {
             PortError::new(
                 PortErrorKind::NotFound,
-                "BRANCH_NOT_FOUND: GitHub branch missing on origin",
+                format!("BRANCH_NOT_FOUND: {label} branch missing on origin"),
             )
         })?;
-        let name = allocate_branch(&bare, sid)?;
+        let name = allocate_branch(&bare, sid, provider)?;
         let path = wt
             .to_str()
             .ok_or_else(|| PortError::new(PortErrorKind::InvalidInput, "Invalid worktree path"))?;
-        git(&bare, &["worktree", "add", "-b", &name, "--", path, &oid])?;
+        local_git(&bare, &["worktree", "add", "-b", &name, "--", path, &oid])?;
         Ok(lease(name, Some(base)))
     }
 }
@@ -360,6 +588,10 @@ impl GitWorktreeManager {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn git(dir: &Path, args: &[&str]) -> PortResult<String> {
+        run_git(dir, args, None, OriginProvider::GitHub)
+    }
 
     #[test]
     fn fresh_worktrees_use_live_origin_and_reopen_without_network() {
@@ -396,11 +628,16 @@ mod tests {
         let manager = GitWorktreeManager::new(root.join("repos"));
         let prepare = |sid: &str, branch: Option<&str>| {
             manager.prepare_from_origin(
-                "Org/Repo",
+                OriginCheckout {
+                    provider: OriginProvider::GitHub,
+                    repo_id: "github---org---repo",
+                    origin: origin.to_str().unwrap(),
+                    environment: None,
+                    local_fork_source: None,
+                    worktree_path: None,
+                },
                 &SessionId(sid.into()),
                 branch,
-                origin.to_str().unwrap(),
-                None,
                 None,
             )
         };
@@ -425,19 +662,21 @@ mod tests {
         assert_eq!(missing.kind(), PortErrorKind::NotFound);
         assert!(missing.message().starts_with("BRANCH_NOT_FOUND"));
         assert!(!cache.join("worktrees/third").exists());
-        run(
-            &cache.join("bare.git"),
-            &["worktree", "remove", second.worktree_path.to_str().unwrap()],
-        );
+        fs::remove_dir_all(&second.worktree_path).unwrap();
         fs::rename(&origin, root.join("offline")).unwrap();
         let restored = manager
             .prepare_from_origin(
-                "Org/Repo",
+                OriginCheckout {
+                    provider: OriginProvider::GitHub,
+                    repo_id: "github---org---repo",
+                    origin: origin.to_str().unwrap(),
+                    environment: None,
+                    local_fork_source: None,
+                    worktree_path: None,
+                },
                 &second.session_id,
                 Some("feature/test"),
-                origin.to_str().unwrap(),
                 Some(&second.branch_name),
-                None,
             )
             .unwrap();
         assert_eq!(restored, second);
@@ -452,6 +691,43 @@ mod tests {
             fs::read_to_string(first.worktree_path.join("state")).unwrap(),
             "dirty"
         );
+
+        // Explicit local_fork_source keeps unpushed commits offline for GitHub too.
+        run(&first.worktree_path, &["add", "state"]);
+        run(
+            &first.worktree_path,
+            &[
+                "-c",
+                "user.name=Fixture",
+                "-c",
+                "user.email=test@example.invalid",
+                "-c",
+                "commit.gpgsign=false",
+                "commit",
+                "-m",
+                "local fork commit",
+            ],
+        );
+        let forked = manager
+            .prepare_from_origin(
+                OriginCheckout {
+                    provider: OriginProvider::GitHub,
+                    repo_id: "github---org---repo",
+                    origin: origin.to_str().unwrap(),
+                    environment: None,
+                    local_fork_source: Some(&first.branch_name),
+                    worktree_path: None,
+                },
+                &SessionId("forked-gh".into()),
+                Some(&first.branch_name),
+                None,
+            )
+            .unwrap();
+        assert_eq!(
+            fs::read_to_string(forked.worktree_path.join("state")).unwrap(),
+            "dirty"
+        );
+        assert_ne!(forked.branch_name, first.branch_name);
     }
 
     #[test]
@@ -469,10 +745,49 @@ mod tests {
             ("org/repo", "sid", Some("topic~1")),
         ] {
             let err = manager
-                .prepare_from_origin(repo, &SessionId(sid.into()), branch, "unused", None, None)
+                .prepare_or_restore_github_worktree(repo, &SessionId(sid.into()), branch, None)
                 .unwrap_err();
             assert_eq!(err.kind(), PortErrorKind::InvalidInput);
         }
+        assert!(!is_valid_gitlab_repo_id("gitlab---bad_slug---0123456789ab"));
+        assert!(!is_valid_gitlab_repo_id("gitlab---host---UPPERCASE123"));
+        assert!(is_valid_gitlab_repo_id(
+            "gitlab---example-com---0123456789ab"
+        ));
+        let bad_url = manager
+            .prepare_gitlab_worktree(
+                lody_ports::execution::GitLabCheckout {
+                    repo_id: "gitlab---example-com---0123456789ab".into(),
+                    clone_url: "https://oauth2:secret@gitlab.example.com/group/repo.git".into(),
+                    environment: BTreeMap::new(),
+                    local_fork_source: None,
+                },
+                &SessionId("sid-1".into()),
+                None,
+                None,
+            )
+            .unwrap_err();
+        assert_eq!(bad_url.kind(), PortErrorKind::InvalidInput);
+        let resolved = super::super::project_fs::resolve_session_worktree_path(
+            tmp.path(),
+            "gitlab---example-com---0123456789ab",
+            &SessionId("sid-gl-1".into()),
+        )
+        .expect("resolve_session_worktree_path accepts valid gitlab repo id");
+        assert_eq!(
+            resolved,
+            tmp.path()
+                .join("gitlab---example-com---0123456789ab")
+                .join("worktrees/sid-gl-1")
+        );
+        assert!(
+            super::super::project_fs::resolve_session_worktree_path(
+                tmp.path(),
+                "gitlab---bad_slug---0123456789ab",
+                &SessionId("sid-gl-1".into()),
+            )
+            .is_err()
+        );
         assert!(!manager.repos_root.exists());
     }
 }

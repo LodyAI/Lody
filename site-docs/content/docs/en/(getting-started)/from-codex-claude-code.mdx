@@ -21,7 +21,7 @@ You keep your existing Codex / Claude Code subscriptions, API keys, MCP servers,
 | What you do in CLI today | How it works in Lody |
 | --- | --- |
 | Open a terminal tab and run `claude` / `codex` | Start a [Session](/docs/session) (or run `lody app .` from your terminal) |
-| Run 2–3 terminals on the same repo and worry about clobbering files | Each Git session gets an isolated [Worktree](/docs/worktrees) and branch automatically |
+| Run 2–3 terminals on the same repo and worry about clobbering files | GitHub and GitLab sessions get an isolated [Worktree](/docs/worktrees) and branch automatically; turn on **Worktree** for local projects |
 | Scroll terminal output to see what changed | Inspect structured per-round [Diffs & Line Comments](/docs/diff-viewer) |
 | Copy-paste terminal logs or screenshots to teammates | [Hand off the live session](/docs/session-handoff) so a teammate continues in the same thread & worktree |
 | Type `/model` or remember flags per project | Open the [`/` Slash Command Hub](/docs/slash-commands) or save presets as [Agent Roles](/docs/agent-roles) |
@@ -55,6 +55,8 @@ Open **Settings → AI Providers**, add **Claude Code** and/or **Codex** (both a
 ### 3. Add your project and sync existing CLI history
 
 Run `lody app .` inside a repository (or add it in **Settings → Projects**). Lody can import your existing local Codex and Claude Code session history so you don't lose ongoing threads. See [Local Projects](/docs/local-project#sync-existing-agent-history).
+
+For a worked example, see [how to switch between Claude Code, Codex, and Antigravity](/blog/guides/switch-claude-code-codex-antigravity/).
 
 </Step>
 <Step>

@@ -1343,14 +1343,49 @@ impl InboxStorePort for SqliteStore {
         paused: bool,
     ) -> PortResult<()> {
         let conn = self.conn.lock();
-        conn.execute(
-            "INSERT INTO inbox_sessions (workspace_id, session_id, user_id, paused)
-             VALUES (?1, ?2, 'host', ?3)
-             ON CONFLICT(workspace_id, session_id, user_id) DO UPDATE SET paused = excluded.paused",
-            params![&workspace_id.0, &session_id.0, i64::from(paused)],
-        )
-        .map_err(map_sql_err)?;
+        if paused {
+            conn.execute(
+                "INSERT INTO inbox_sessions (workspace_id, session_id, user_id, paused)
+                 VALUES (?1, ?2, 'host', 1)
+                 ON CONFLICT(workspace_id, session_id, user_id) DO UPDATE SET paused = 1",
+                params![&workspace_id.0, &session_id.0],
+            )
+            .map_err(map_sql_err)?;
+        } else {
+            conn.execute(
+                "UPDATE inbox_sessions SET paused = 0
+                 WHERE workspace_id = ?1 AND session_id = ?2",
+                params![&workspace_id.0, &session_id.0],
+            )
+            .map_err(map_sql_err)?;
+            conn.execute(
+                "INSERT INTO inbox_sessions (workspace_id, session_id, user_id, paused)
+                 VALUES (?1, ?2, 'host', 0)
+                 ON CONFLICT(workspace_id, session_id, user_id) DO UPDATE SET paused = 0",
+                params![&workspace_id.0, &session_id.0],
+            )
+            .map_err(map_sql_err)?;
+        }
         Ok(())
+    }
+
+    fn is_inbox_paused(
+        &self,
+        workspace_id: &WorkspaceId,
+        session_id: &SessionId,
+    ) -> PortResult<bool> {
+        let conn = self.conn.lock();
+        let paused: Option<i64> = conn
+            .query_row(
+                "SELECT paused FROM inbox_sessions
+                 WHERE workspace_id = ?1 AND session_id = ?2 AND paused != 0
+                 LIMIT 1",
+                params![&workspace_id.0, &session_id.0],
+                |r| r.get(0),
+            )
+            .optional()
+            .map_err(map_sql_err)?;
+        Ok(paused.is_some())
     }
 
     fn is_input_ended(
@@ -2292,6 +2327,11 @@ impl InboxStorePort for SqliteStore {
     fn list_active_operations(&self) -> PortResult<Vec<lody_ports::StoredOperationRecord>> {
         let conn = self.conn.lock();
         operations::list_active_operations(&conn)
+    }
+
+    fn delete_requester_session_operations(&self, requester_session_id: &str) -> PortResult<usize> {
+        let mut conn = self.conn.lock();
+        operations::delete_requester_session_operations(&mut conn, requester_session_id)
     }
 
     fn find_session_workspace(&self, session_id: &SessionId) -> PortResult<Option<WorkspaceId>> {

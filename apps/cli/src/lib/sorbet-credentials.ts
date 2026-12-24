@@ -1,6 +1,11 @@
 import { join } from 'node:path';
 import '@/agent/sorbet-oauth-flows';
-import { openSorbetControl, type SorbetHostSettings } from '@sorbetai/control';
+import {
+  openSorbetControl,
+  type PluginScanDiagnostic,
+  type PluginScanResult,
+  type SorbetHostSettings,
+} from '@sorbetai/control';
 import type { AgentConfigId, MachineId } from '@lody/shared';
 import { getLodyDataDir } from '@lody/shared/node/installation-profile';
 import {
@@ -66,6 +71,84 @@ function settingsReply(
       : {}),
     ...(options.includeLocale && locale !== undefined ? { locale } : {}),
     ...(options.includeTools && tools !== undefined ? { tools } : {}),
+  };
+}
+
+function projectPluginDiagnostic(diagnostic: PluginScanDiagnostic) {
+  return {
+    severity: diagnostic.severity,
+    code: diagnostic.code,
+    message: diagnostic.message,
+    ...(diagnostic.sourceId !== undefined ? { sourceId: diagnostic.sourceId } : {}),
+    ...(diagnostic.entryId !== undefined ? { entryId: diagnostic.entryId } : {}),
+    ...(diagnostic.path !== undefined ? { path: diagnostic.path } : {}),
+  };
+}
+
+// Project Sorbet's plugin scan onto the strict wire schema. Legacy v1 clients
+// do not send `includeCompatibility` and reject `'degraded'` or `compatibility`,
+// so downgrade those fields unless the caller explicitly opts into v2.
+function projectPluginScanResult(
+  scan: PluginScanResult,
+  options?: { includeCompatibility?: boolean }
+) {
+  const includeCompatibility = options?.includeCompatibility === true;
+  return {
+    dataDirectory: scan.dataDirectory,
+    ...(scan.workspace !== undefined ? { workspace: scan.workspace } : {}),
+    config: scan.config,
+    sources: scan.sources.map((source) => ({
+      id: source.id,
+      kind: source.kind,
+      ecosystem: source.ecosystem,
+      entryPrefix: source.entryPrefix,
+      path: source.path,
+      canonicalPath: source.canonicalPath,
+      enabled: source.enabled,
+      exists: source.exists,
+      ...(source.deduplicatedBy !== undefined ? { deduplicatedBy: source.deduplicatedBy } : {}),
+    })),
+    entries: scan.entries.map((entry) => ({
+      entryId: entry.entryId,
+      sourceId: entry.sourceId,
+      ecosystem: entry.ecosystem,
+      format: entry.format,
+      name: entry.name,
+      version: entry.version,
+      ...(entry.description !== undefined ? { description: entry.description } : {}),
+      path: entry.path,
+      entrypoints: [...entry.entrypoints],
+      skillDirectories: [...entry.skillDirectories],
+      hasLocalNodeModules: entry.hasLocalNodeModules,
+      ...(entry.configuredEnabled !== undefined
+        ? { configuredEnabled: entry.configuredEnabled }
+        : {}),
+      effectiveEnabled: entry.effectiveEnabled,
+      ...(entry.config !== undefined ? { config: entry.config } : {}),
+      status: includeCompatibility
+        ? entry.status
+        : entry.status === 'invalid'
+          ? ('invalid' as const)
+          : ('ready' as const),
+      ...(includeCompatibility && entry.compatibility !== undefined
+        ? {
+            compatibility: {
+              source: entry.compatibility.source,
+              degradedSurfaces: entry.compatibility.degradedSurfaces.map((surface) => ({
+                namespace: surface.namespace,
+                member: surface.member,
+                surface: surface.surface,
+                code: surface.code,
+                message: surface.message,
+                ...(surface.filePath !== undefined ? { filePath: surface.filePath } : {}),
+              })),
+              unverifiedReasons: [...entry.compatibility.unverifiedReasons],
+            },
+          }
+        : {}),
+      diagnostics: entry.diagnostics.map(projectPluginDiagnostic),
+    })),
+    diagnostics: scan.diagnostics.map(projectPluginDiagnostic),
   };
 }
 
@@ -316,13 +399,17 @@ export function createSorbetCredentialsHandler(
     async scanPlugins(options?: SorbetPluginScanOptions, signal?: AbortSignal) {
       const control = await openSorbetControl({ dataDirectory, signal });
       try {
+        const scanOptions: Parameters<typeof control.plugins.scan>[0] & { locale?: string } = {
+          ...(options?.workspace !== undefined ? { workspace: options.workspace } : {}),
+          ...(options?.skipPiPreflight !== undefined
+            ? { skipPiPreflight: options.skipPiPreflight }
+            : {}),
+          ...(options?.locale !== undefined ? { locale: options.locale } : {}),
+          signal,
+        };
         return SorbetPluginScanResultSchema.parse(
-          await control.plugins.scan({
-            ...(options?.workspace !== undefined ? { workspace: options.workspace } : {}),
-            ...(options?.skipPiPreflight !== undefined
-              ? { skipPiPreflight: options.skipPiPreflight }
-              : {}),
-            signal,
+          projectPluginScanResult(await control.plugins.scan(scanOptions), {
+            includeCompatibility: options?.includeCompatibility === true,
           })
         );
       } finally {

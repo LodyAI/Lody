@@ -29,7 +29,7 @@ use loro_e2ee::loro_e2ee_core::protocol::ledger::types::{
 use loro_e2ee::loro_e2ee_core::{GroupId, ProtocolProfile};
 use loro_e2ee::{
     CustodyContainer, CustodyScope, E2eeBackend, E2eeRuntime, E2eeRuntimeConfig, GroupLocalState,
-    LedgerCheckpointPayload, RuntimeError, SimControlCloud, UpgradeHalt, WipeReason,
+    LedgerCheckpointPayload, RuntimeError, SimControlCloud, StoreError, UpgradeHalt, WipeReason,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -245,7 +245,7 @@ pub(super) fn wipe_reason_code(reason: WipeReason) -> &'static str {
     }
 }
 
-fn map_desktop_runtime_err(err: &RuntimeError) -> PortError {
+pub(super) fn map_desktop_runtime_err(err: &RuntimeError) -> PortError {
     match err {
         RuntimeError::PendingWipe { reason } => {
             PortError::new(PortErrorKind::Forbidden, wipe_reason_code(*reason))
@@ -265,6 +265,14 @@ fn is_transient_unwrap_err(err: &PortError) -> bool {
 }
 
 impl LoroE2eeRuntimeEngine {
+    pub(super) async fn resolve_desktop_runtime_for_command(
+        &self,
+        workspace_id: &WorkspaceId,
+        group_id: Option<GroupId>,
+    ) -> PortResult<Arc<E2eeRuntime>> {
+        super::lifecycle::resolve_runtime_for_command(self, workspace_id, group_id).await
+    }
+
     pub(super) fn desktop_creation_lock(&self, key: &str) -> Arc<AsyncMutex<()>> {
         let mut map = self.desktop_creation_locks.write();
         Arc::clone(
@@ -381,7 +389,7 @@ impl LoroE2eeRuntimeEngine {
         (BTreeMap::new(), cached_pos)
     }
 
-    fn persist_workspace_records(
+    pub(super) fn persist_workspace_records(
         &self,
         workspace_id: &WorkspaceId,
         records: BTreeMap<u64, String>,
@@ -468,7 +476,7 @@ impl LoroE2eeRuntimeEngine {
         Ok(res)
     }
 
-    fn verify_custody_owner_with_resolution(
+    pub(super) fn verify_custody_owner_with_resolution(
         &self,
         workspace_id: &WorkspaceId,
         container: &CustodyContainer,
@@ -496,6 +504,7 @@ impl LoroE2eeRuntimeEngine {
             AccountResolution::Confirmed(current) => {
                 if container.user_id != Self::account_user_id_bytes(current) {
                     self.desktop_readers.write().remove(workspace_id);
+                    self.open_key_rounds.cancel_workspace(workspace_id);
                     return Err(PortError::new(
                         PortErrorKind::NotFound,
                         "e2ee_missing-binding",
@@ -606,7 +615,7 @@ impl LoroE2eeRuntimeEngine {
         };
 
         let rt = self
-            .resolve_runtime_for_command(workspace_id, Some(gid))
+            .resolve_desktop_runtime_for_command(workspace_id, Some(gid))
             .await?;
         let snap = rt
             .status_snapshot()
@@ -835,7 +844,7 @@ impl LoroE2eeRuntimeEngine {
             Arc::clone(&setup_cloud) as Arc<dyn E2eeBackend>,
             Arc::clone(&self.store),
             Arc::new(self.kek_adapter(&temp_ws, "lody-host-kek")),
-            Arc::clone(&self.keyring_sync) as Arc<dyn loro_e2ee::KeyringSync>,
+            Arc::new(loro_e2ee::DirectKeyringSync::new()),
         );
         let rt_temp = Arc::new(E2eeRuntime::new(setup_cfg));
         let user_bytes = Self::account_user_id_bytes(&account_id);
@@ -1068,7 +1077,7 @@ impl LoroE2eeRuntimeEngine {
                 Arc::new(SimControlCloud::default()) as Arc<dyn E2eeBackend>,
                 Arc::clone(&self.store),
                 Arc::new(self.kek_adapter(&temp_ws, "lody-host-kek")),
-                Arc::clone(&self.keyring_sync) as Arc<dyn loro_e2ee::KeyringSync>,
+                Arc::new(loro_e2ee::DirectKeyringSync::new()),
             );
             let rt_temp = E2eeRuntime::for_group(temp_cfg, gid);
             Box::pin(rt_temp.unlock())
@@ -1116,7 +1125,7 @@ impl LoroE2eeRuntimeEngine {
 
         // Step 5: Idempotent unlock & finalize progress marker.
         let real_rt = self
-            .resolve_runtime_for_command(&real_ws, Some(gid))
+            .resolve_desktop_runtime_for_command(&real_ws, Some(gid))
             .await?;
         if real_rt.is_locked().await || !self.is_workspace_unlocked(&real_ws) {
             Box::pin(real_rt.unlock()).await.map_err(|e| {
@@ -1239,7 +1248,7 @@ impl LoroE2eeRuntimeEngine {
         }
 
         let rt = self
-            .resolve_runtime_for_command(workspace_id, Some(gid))
+            .resolve_desktop_runtime_for_command(workspace_id, Some(gid))
             .await?;
         if rt.is_locked().await || !self.is_workspace_unlocked(workspace_id) {
             Box::pin(rt.unlock()).await.map_err(|e| {
@@ -1267,15 +1276,18 @@ impl LoroE2eeRuntimeEngine {
             .write()
             .entry(workspace_id.clone())
             .or_default()
-            .insert(reader_owner.clone(), reader_account);
+            .insert(reader_owner.clone(), reader_account.clone());
 
-        self.build_desktop_runtime_status(
-            workspace_id,
-            Some(reader_owner),
-            expected_account,
-            Some(&acct_res),
-        )
-        .await
+        let status = self
+            .build_desktop_runtime_status(
+                workspace_id,
+                Some(reader_owner),
+                expected_account,
+                Some(&acct_res),
+            )
+            .await?;
+        self.maybe_spawn_open_key_round(workspace_id, reader_account.as_deref(), &status);
+        Ok(status)
     }
 
     pub(super) async fn handle_desktop_close(
@@ -1302,9 +1314,14 @@ impl LoroE2eeRuntimeEngine {
             }
             if entries.is_empty() {
                 readers_map.remove(workspace_id);
+                drop(readers_map);
+                self.open_key_rounds.cancel_workspace(workspace_id);
+            } else {
+                drop(readers_map);
             }
+        } else {
+            drop(readers_map);
         }
-        drop(readers_map);
 
         Ok(json!({ "workspaceId": workspace_id.0, "closed": true }))
     }
@@ -1330,6 +1347,7 @@ impl LoroE2eeRuntimeEngine {
                 let matched = !entries.is_empty();
                 if !matched {
                     readers_map.remove(workspace_id);
+                    self.open_key_rounds.cancel_workspace(workspace_id);
                 }
                 matched
             } else {
@@ -1371,7 +1389,7 @@ impl LoroE2eeRuntimeEngine {
         {
             let gid = decode_hex_32(&genesis_hash, "genesisHash")?;
             let rt = self
-                .resolve_runtime_for_command(workspace_id, Some(gid))
+                .resolve_desktop_runtime_for_command(workspace_id, Some(gid))
                 .await?;
             match rt.sync_ledger().await {
                 Ok(_) => {
@@ -1510,7 +1528,7 @@ impl LoroE2eeRuntimeEngine {
     ) -> PortResult<Value> {
         validate_workspace_id(&workspace_id.0)?;
         let ws_lock = self.desktop_workspace_lock(workspace_id);
-        let _ws_guard = ws_lock.lock().await;
+        let ws_guard = ws_lock.lock().await;
         let page = payload.get("page").unwrap_or(payload);
         let page_ws = require_str(page, "workspaceId")
             .map_err(|_| PortError::new(PortErrorKind::InvalidInput, "e2ee_invalid-input"))?;
@@ -1757,11 +1775,20 @@ impl LoroE2eeRuntimeEngine {
         stored.ledger_checkpoint_cbor = next_ckpt
             .encode()
             .map_err(|e| map_desktop_runtime_err(&e))?;
-        let _rev = self
+        match self
             .store
             .save_atomic(&scope, Some(expected_rev), &stored)
             .await
-            .map_err(|e| PortError::new(PortErrorKind::Internal, e.to_string()))?;
+        {
+            Ok(_rev) => {}
+            // A background key round synced the ledger meanwhile: apply the page to what it saved.
+            Err(StoreError::Conflict { .. }) => {
+                drop(ws_guard);
+                return Box::pin(self.handle_desktop_ingest_ledger_records(workspace_id, payload))
+                    .await;
+            }
+            Err(e) => return Err(PortError::new(PortErrorKind::Internal, e.to_string())),
+        }
 
         for (pos, rec_hex, _) in raw_records {
             known_records.insert(pos, rec_hex);
@@ -1769,7 +1796,7 @@ impl LoroE2eeRuntimeEngine {
         self.persist_workspace_records(workspace_id, known_records, Some(position_str))?;
 
         let rt = self
-            .resolve_runtime_for_command(workspace_id, Some(gid))
+            .resolve_desktop_runtime_for_command(workspace_id, Some(gid))
             .await?;
         drop(rt.unlock().await);
         self.build_desktop_runtime_status(workspace_id, None, None, None)
@@ -1812,8 +1839,257 @@ impl LoroE2eeRuntimeEngine {
             "recordPositions": record_positions,
         }))
     }
+
+    pub(super) async fn handle_desktop_e2ee_action(
+        &self,
+        workspace_id: &WorkspaceId,
+        action: &str,
+        payload: &Value,
+    ) -> PortResult<Value> {
+        match action {
+            "desktop_prepare_creation" => self.handle_desktop_prepare_creation(payload).await,
+            "desktop_record_created" => {
+                Box::pin(self.handle_desktop_record_created(workspace_id, payload)).await
+            }
+            "desktop_open" => self.handle_desktop_open(workspace_id, payload).await,
+            "desktop_close" => self.handle_desktop_close(workspace_id, payload).await,
+            "desktop_status" => self.handle_desktop_status(workspace_id, payload).await,
+            "desktop_refresh" => self.handle_desktop_refresh(workspace_id, payload).await,
+            "desktop_read_identity" => {
+                self.handle_desktop_read_identity(workspace_id, payload)
+                    .await
+            }
+            "desktop_upgrade_halt" => self.handle_desktop_upgrade_halt(workspace_id).await,
+            "desktop_ingest_ledger_records" => {
+                Box::pin(self.handle_desktop_ingest_ledger_records(workspace_id, payload)).await
+            }
+            "desktop_ledger_view" => self.handle_desktop_ledger_view(workspace_id).await,
+            "desktop_reset_identity" => {
+                self.handle_desktop_reset_identity(workspace_id, payload)
+                    .await
+            }
+            "desktop_content_streams_token" => {
+                self.handle_desktop_content_streams_token(workspace_id, payload)
+                    .await
+            }
+            "desktop_private" => Box::pin(self.desktop_private(workspace_id, payload)).await,
+            "desktop_seal" => self.handle_desktop_seal(workspace_id, payload).await,
+            "desktop_open_content" => {
+                self.handle_desktop_open_content(workspace_id, payload)
+                    .await
+            }
+            "desktop_prepare_dispatch" => {
+                self.handle_desktop_prepare_dispatch(workspace_id, payload)
+                    .await
+            }
+            "desktop_accept_dispatch_response" => {
+                self.handle_desktop_accept_dispatch_response(workspace_id, payload)
+                    .await
+            }
+            "desktop_prepare_feature_rpc" => {
+                self.handle_desktop_prepare_feature_rpc(workspace_id, payload)
+                    .await
+            }
+            "desktop_accept_feature_rpc_response" => {
+                self.handle_desktop_accept_feature_rpc_response(workspace_id, payload)
+                    .await
+            }
+            "desktop_sign_permission_response" => {
+                self.handle_desktop_sign_permission_response(workspace_id, payload)
+                    .await
+            }
+            "desktop_sign_schedule_declaration" => {
+                self.handle_desktop_sign_schedule_declaration(workspace_id, payload)
+                    .await
+            }
+            "desktop_sign_fork_claim_resolution" => {
+                self.handle_desktop_sign_fork_claim_resolution(workspace_id, payload)
+                    .await
+            }
+            "desktop_prepare_local_agent" => {
+                self.handle_desktop_prepare_local_agent(workspace_id).await
+            }
+            "desktop_admit_local_agent" => {
+                self.handle_desktop_admit_local_agent(workspace_id, payload)
+                    .await
+            }
+            "desktop_reset_local_agent" => {
+                self.handle_desktop_reset_local_agent(workspace_id, payload)
+                    .await
+            }
+            "desktop_request_account_pairing" => {
+                self.handle_desktop_request_account_pairing(payload).await
+            }
+            "desktop_account_pairing_request" => {
+                self.handle_desktop_account_pairing_request(payload).await
+            }
+            "desktop_cancel_account_pairing" => {
+                self.handle_desktop_cancel_account_pairing(payload).await
+            }
+            "desktop_account_pairing_code" => self.handle_desktop_account_pairing_code().await,
+            "desktop_inspect_account_pairing" => {
+                self.handle_desktop_inspect_account_pairing(payload).await
+            }
+            "desktop_approve_account_pairing" => {
+                self.handle_desktop_approve_account_pairing(payload).await
+            }
+            "desktop_decline_account_pairing" => {
+                self.handle_desktop_decline_account_pairing(payload).await
+            }
+            "desktop_management_state" => self.handle_desktop_management_state(workspace_id).await,
+            "desktop_update_keys" => self.handle_desktop_update_keys(workspace_id).await,
+            "desktop_revoke_device" => {
+                self.handle_desktop_revoke_device(workspace_id, payload)
+                    .await
+            }
+            "desktop_revoke_device_and_rotate" => {
+                self.handle_desktop_revoke_device_and_rotate(workspace_id, payload)
+                    .await
+            }
+            "desktop_create_member_invitation" => {
+                Box::pin(self.handle_desktop_create_member_invitation(workspace_id, payload)).await
+            }
+            "desktop_revoke_member_invitation" => {
+                Box::pin(self.handle_desktop_revoke_member_invitation(workspace_id, payload)).await
+            }
+            "desktop_prepare_member_join" => {
+                Box::pin(self.handle_desktop_prepare_member_join(workspace_id, payload)).await
+            }
+            "desktop_claim_member_join" => {
+                Box::pin(self.handle_desktop_claim_member_join(workspace_id, payload)).await
+            }
+            "desktop_cancel_pending_member_join" => {
+                Box::pin(self.handle_desktop_cancel_pending_member_join(workspace_id, payload))
+                    .await
+            }
+            "desktop_approve_member_join" => {
+                Box::pin(self.handle_desktop_approve_member_join(workspace_id, payload)).await
+            }
+            "desktop_reject_member_join" => {
+                Box::pin(self.handle_desktop_reject_member_join(workspace_id, payload)).await
+            }
+            "desktop_retry_member_key_delivery" => {
+                Box::pin(self.handle_desktop_retry_member_key_delivery(workspace_id, payload)).await
+            }
+            "desktop_remove_member" => {
+                Box::pin(self.handle_desktop_remove_member(workspace_id, payload)).await
+            }
+            "desktop_set_member_role" => {
+                Box::pin(self.handle_desktop_set_member_role(workspace_id, payload)).await
+            }
+            "desktop_transfer_ownership" => {
+                Box::pin(self.handle_desktop_transfer_ownership(workspace_id, payload)).await
+            }
+            "desktop_read_machine_sharing" => {
+                Box::pin(self.handle_desktop_read_machine_sharing(workspace_id, payload)).await
+            }
+            "desktop_update_machine_sharing" => {
+                Box::pin(self.handle_desktop_update_machine_sharing(workspace_id, payload)).await
+            }
+            "desktop_begin_remote_machine_pairing" => {
+                Box::pin(self.handle_desktop_begin_remote_machine_pairing(workspace_id, payload))
+                    .await
+            }
+            "desktop_inspect_remote_machine_pairing" => {
+                Box::pin(self.handle_desktop_inspect_remote_machine_pairing(workspace_id, payload))
+                    .await
+            }
+            "desktop_approve_remote_machine_pairing" => {
+                Box::pin(self.handle_desktop_approve_remote_machine_pairing(workspace_id, payload))
+                    .await
+            }
+            "desktop_cancel_remote_machine_pairing" => {
+                Box::pin(self.handle_desktop_cancel_remote_machine_pairing(workspace_id, payload))
+                    .await
+            }
+            "desktop_pending_member_join" => {
+                Box::pin(self.handle_desktop_pending_member_join(workspace_id)).await
+            }
+            "desktop_member_join_requests" => {
+                Box::pin(self.handle_desktop_member_join_requests(workspace_id)).await
+            }
+            "desktop_member_key_deliveries" => {
+                Box::pin(self.handle_desktop_member_key_deliveries(workspace_id)).await
+            }
+            "desktop_recovery_replacement_plan" => {
+                self.handle_desktop_recovery_replacement_plan().await
+            }
+            "desktop_recent_account_security_events" => {
+                self.handle_desktop_recent_account_security_events().await
+            }
+            "desktop_recovery_passkey_available" => {
+                self.handle_desktop_recovery_passkey_available().await
+            }
+            "desktop_recovery_passkey_default_label" => {
+                self.handle_desktop_recovery_passkey_default_label().await
+            }
+            "desktop_create_recovery_vault" => {
+                self.handle_desktop_create_recovery_vault(payload).await
+            }
+            "desktop_save_recovery_vault_file" => {
+                self.handle_desktop_save_recovery_vault_file(payload).await
+            }
+            "desktop_set_recovery_password" => {
+                self.handle_desktop_set_recovery_password(payload).await
+            }
+            "desktop_remove_recovery_password" => {
+                self.handle_desktop_remove_recovery_password(payload).await
+            }
+            "desktop_setup_workspace_recovery" => {
+                self.handle_desktop_setup_workspace_recovery(workspace_id, payload)
+                    .await
+            }
+            "desktop_setup_recovery_for_workspaces" => {
+                self.handle_desktop_setup_recovery_for_workspaces(payload)
+                    .await
+            }
+            "desktop_list_recovery_passkeys" => {
+                self.handle_desktop_list_recovery_passkeys(payload).await
+            }
+            "desktop_add_recovery_passkey" => {
+                self.handle_desktop_add_recovery_passkey(payload).await
+            }
+            "desktop_remove_recovery_passkey" => {
+                self.handle_desktop_remove_recovery_passkey(payload).await
+            }
+            "desktop_begin_recovery_replacement" => {
+                self.handle_desktop_begin_recovery_replacement().await
+            }
+            "desktop_replace_recovery_vault" => {
+                self.handle_desktop_replace_recovery_vault(payload).await
+            }
+            "desktop_continue_recovery_replacement" => {
+                self.handle_desktop_continue_recovery_replacement(payload)
+                    .await
+            }
+            "desktop_abandon_recovery_replacement" => {
+                self.handle_desktop_abandon_recovery_replacement().await
+            }
+            "desktop_inspect_recovery_file" => self.handle_desktop_inspect_recovery_file().await,
+            "desktop_restore_from_recovery_file" => {
+                self.handle_desktop_restore_from_recovery_file(payload)
+                    .await
+            }
+            other => Err(PortError::new(
+                PortErrorKind::InvalidInput,
+                format!("unsupported e2ee action '{other}'"),
+            )),
+        }
+    }
 }
 
 pub(super) fn desktop_readers_map() -> BTreeMap<WorkspaceId, BTreeMap<String, Option<String>>> {
     BTreeMap::new()
 }
+
+#[cfg(test)]
+#[path = "desktop_content_rpc_tests.rs"]
+mod desktop_content_rpc_tests;
+
+#[cfg(test)]
+#[path = "desktop_pairing_management_tests.rs"]
+mod desktop_pairing_management_tests;
+
+#[cfg(test)]
+#[path = "desktop_recovery_tests.rs"]
+mod desktop_recovery_tests;

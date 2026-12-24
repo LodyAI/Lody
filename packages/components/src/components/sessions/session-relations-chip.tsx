@@ -14,6 +14,7 @@ import { ScrollArea } from '@lody/ui/scroll-area';
 import { colors } from '@lody/ui/tokens/colors.stylex';
 import { space, text } from '@lody/ui/tokens/scales.stylex';
 import { useSessionActions } from '@/hooks/use-session-actions';
+import { toast } from '@/lib/toast';
 import { useAtomValue } from 'jotai';
 import { selectAtom } from 'jotai/utils';
 import { CircleStop, GitBranchPlus, MessagesSquare } from 'lucide-react';
@@ -24,10 +25,12 @@ import {
   type SessionId,
   type SessionMeta,
 } from '@lody/shared';
+import { useBotProfileForSession } from '@/hooks/use-workspace-bots-catalog';
 
 import { getAgentMetaByIdAtomFamily } from '@/atoms/agents';
 import { allActiveSessionsAtom } from '@/atoms/doc-meta';
 import { sessionLiveStatusAtomFamily } from '@/atoms/presence';
+import { BotAuthorAvatar } from '@/components/ai-gui/message-author-identity';
 import { AgentIcon } from '@/components/icons/agent-icon';
 import { SessionRowStatusIndicator } from '@/components/sidebar-row-shared';
 import { sessionHasUnreadMessages } from '@/lib/session-read-receipt';
@@ -291,11 +294,18 @@ export function SessionRelationsChip({
     inFlight.current = true;
     setPending(true);
     setError(false);
+    setConfirmOpen(false);
     try {
       await onSetCollaborationStopped(next);
-      setConfirmOpen(false);
     } catch {
       setError(true);
+      // The panel may be closed by now; the inline message only helps while it is open.
+      toast.error(
+        t(
+          'sessions.relations.controlFailed',
+          'Could not update the whole tree. Check the connection and update all machines, then retry.'
+        )
+      );
     } finally {
       inFlight.current = false;
       setPending(false);
@@ -337,14 +347,16 @@ export function SessionRelationsChip({
                     {t('sessions.relations.resumeCollaboration', 'Restore collaboration')}
                   </Button>
                 ) : (
-                  <Popover.Root
-                    open={confirmOpen}
-                    onOpenChange={(open) => {
-                      if (!pending) setConfirmOpen(open);
-                    }}
-                  >
+                  <Popover.Root open={confirmOpen} onOpenChange={setConfirmOpen}>
                     <Popover.Trigger
-                      render={<Button size="mini" variant="ghost" xstyle={styles.stop} />}
+                      render={
+                        <Button
+                          size="mini"
+                          variant="ghost"
+                          disabled={pending}
+                          xstyle={styles.stop}
+                        />
+                      }
                     >
                       <CircleStop aria-hidden="true" {...stylex.props(styles.stopIcon)} />
                       {t(
@@ -366,20 +378,11 @@ export function SessionRelationsChip({
                             'Execution stays blocked until you restore collaboration. Offline machines stop after reconnecting.'
                           )}
                         </Popover.Description>
-                        {error ? (
-                          <p role="alert" {...stylex.props(styles.error)}>
-                            {t(
-                              'sessions.relations.controlFailed',
-                              'Could not update the whole tree. Check the connection and update all machines, then retry.'
-                            )}
-                          </p>
-                        ) : null}
                         <div {...stylex.props(styles.actions)}>
                           <Button
                             ref={cancelRef}
                             size="small"
                             variant="secondary"
-                            disabled={pending}
                             onClick={() => setConfirmOpen(false)}
                           >
                             {t('sessions.relations.cancel', 'Cancel')}
@@ -387,7 +390,6 @@ export function SessionRelationsChip({
                           <Button
                             size="small"
                             variant="destructive"
-                            disabled={pending}
                             onClick={() => void apply(true)}
                           >
                             {t('sessions.relations.confirm', 'Confirm')}
@@ -408,7 +410,7 @@ export function SessionRelationsChip({
               )}
             </p>
           ) : null}
-          {error && !confirmOpen ? (
+          {error ? (
             <p role="alert" {...stylex.props(styles.error)}>
               {t(
                 'sessions.relations.controlFailed',
@@ -567,7 +569,9 @@ export function SessionRelationButton({
 }) {
   const { t } = useTranslation();
   const agentConfig = useAtomValue(getAgentMetaByIdAtomFamily(session.agentConfigId));
-  const title = session.title?.trim() || t('sessions.untitled', 'Untitled session');
+  const botProfile = useBotProfileForSession(session);
+  const title =
+    botProfile?.name || session.title?.trim() || t('sessions.untitled', 'Untitled session');
   const {
     isWaitingPermission: waiting,
     hasUnreadMessages: unread,
@@ -590,12 +594,16 @@ export function SessionRelationButton({
         panelRow === 'settled' && styles.settledRow
       )}
     >
-      <AgentIcon
-        cliType={session.cliType}
-        agentType={session.agentType}
-        env={agentConfig?.env ?? getSessionLaunchConfigLegacyFields(session)?.env}
-        {...stylex.props(styles.agent, panelRow === 'settled' && styles.settledAgent)}
-      />
+      {botProfile ? (
+        <BotAuthorAvatar avatarUrl={botProfile.avatarUrl} size="mini" />
+      ) : (
+        <AgentIcon
+          cliType={session.cliType}
+          agentType={session.agentType}
+          env={agentConfig?.env ?? getSessionLaunchConfigLegacyFields(session)?.env}
+          {...stylex.props(styles.agent, panelRow === 'settled' && styles.settledAgent)}
+        />
+      )}
       <span {...stylex.props(styles.title)}>{title}</span>
       {/* `waiting > working > failed > unread`, tested in that order. */}
       {panelRow && working && !waiting ? (

@@ -2048,7 +2048,8 @@ async fn native_loro_repo_multi_conn_receive_halted_recovery_and_drop_namespace_
         .await
         .expect("obs.next() must not hang after drop_namespace")
     {
-        assert!(matches!(ev, Observed::Invalidated));
+        // Releasing the hold resumes the observation, so its reload may already be queued.
+        assert!(matches!(ev, Observed::Invalidated | Observed::Snapshot(_)));
     }
 
     runtime.stop().await.expect("stop runtime");

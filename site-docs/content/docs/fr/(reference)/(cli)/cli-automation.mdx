@@ -98,17 +98,17 @@ lody mcp auth status
 
 ## lody today
 
-Lisez, recherchez, éditez et exportez vos notes quotidiennes [Today](/fr/docs/today). Les références de nœuds acceptent les liens canoniques `lody://today/<userId>/<YYYY-MM-DD>?workspace=<id>&focus=<treeId>`, les liens web cloud ou les `TreeID` bruts au sein d'une page, et suivent automatiquement les nœuds déplacés vers un autre jour.
+Lisez, recherchez, éditez et exportez vos notes quotidiennes [Today](/fr/docs/today-notes). Les références de nœuds acceptent les liens canoniques `lody://today/<userId>/<YYYY-MM-DD>?workspace=<id>&focus=<treeId>`, les liens web cloud ou les `TreeID` bruts au sein d'une page, et suivent automatiquement les nœuds déplacés vers un autre jour.
 
 | Sous-commande | Rôle |
 | --- | --- |
 | `lody today [date]` | Lire une page Today (`today`, `yesterday` ou `YYYY-MM-DD`) |
-| `lody today list` | Lister les pages Today non vides sur une plage de dates |
+| `lody today list` | Lister les pages Today sur une plage de dates |
 | `lody today search` | Rechercher des nœuds par texte, état de tâche ou mention |
 | `lody today add` | Ajouter ou insérer un nœud (`--todo`, `--outline`, `--kind code --lang <lang>`, `--markdown`) |
 | `lody today edit <ref>` | Remplacer le texte, le code ou le tableau GFM complet d'un nœud (`--expect-text`, `--kind text\|code`) |
 | `lody today cell <ref> <row> <col> <text>` | Mettre à jour une cellule de tableau (`row 0` est l'en-tête ; les éditions concurrentes fusionnent par cellule) |
-| `lody today todo <ref> <done\|open\|clear>` | Définir ou effacer l'état de la case à cocher |
+| `lody today todo <ref> [--done\|--open\|--clear]` | Définir ou effacer l'état de la case à cocher |
 | `lody today move` | Réordonner ou déplacer des nœuds sur la même page |
 | `lody today rm` | Supprimer des nœuds (`--recursive` pour les sous-arborescences) |
 | `lody today image <upload\|edit\|remove\|get>` | Joindre (fichier local ou URL `http(s)` publique jusqu'à 10 Mo), modifier `--alt` / `--display-width`, détacher ou télécharger l'image d'un nœud |
@@ -122,7 +122,7 @@ lody today add --kind code --lang ts "const ok = true;"
 lody today image upload <ref> ./screenshot.png --alt "Latency chart"
 lody today cell <ref> 1 2 "Shipped"
 lody today search --todo open --json
-lody today export --from 2026-12-01 --to 2026-12-07 ./notes
+lody today export --from 2026-12-01 --to 2026-12-07 -o ./notes
 ```
 
 ## lody schedule

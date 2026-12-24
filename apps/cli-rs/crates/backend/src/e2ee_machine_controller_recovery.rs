@@ -21,6 +21,7 @@ use lody_core::e2ee::encrypted_attachment::{
     AttachmentContext, EncryptedAttachmentKind, EncryptedAttachmentManifest,
 };
 use lody_core::e2ee::machine_custody::{MachineKekCustody, WrappedKekBlob as CoreWrappedKekBlob};
+use lody_core::e2ee::private_session::{BRANCH_ENVELOPE_BYTES, MachineBranch, PairScope};
 use lody_core::e2ee::retained_binding::{
     RetainedModeVerdict, classify_retained_e2ee_mode, identity_directory,
 };
@@ -47,6 +48,19 @@ use std::sync::Arc;
 use zeroize::Zeroizing;
 
 impl E2eeMachineLifecycleController {
+    pub(super) fn record_authority_confirmed(&self, workspace_id: &str, mono_ms: u64) {
+        self.last_authority_confirmed_mono
+            .lock()
+            .insert(workspace_id.to_string(), mono_ms);
+    }
+
+    pub(super) fn read_authority_confirmed(&self, workspace_id: &str) -> Option<u64> {
+        self.last_authority_confirmed_mono
+            .lock()
+            .get(workspace_id)
+            .copied()
+    }
+
     /// Restores persisted activated E2EE workspaces across daemon restarts.
     ///
     /// Executes [`Self::resume_pending_wipes`] first (Red Line 5), scans on-disk
@@ -54,6 +68,14 @@ impl E2eeMachineLifecycleController {
     /// (failing closed without ever downgrading to plaintext), and unlocks valid
     /// custody containers to re-push keyrings into `E2eeKeyringBridgePort`.
     pub async fn restore_persisted_workspaces(&self) -> PortResult<Vec<String>> {
+        self.restore_selected_workspaces(None).await
+    }
+
+    /// Restore only the explicitly selected account/workspace on a headless machine.
+    pub async fn restore_selected_workspaces(
+        &self,
+        selected: Option<(&str, &str)>,
+    ) -> PortResult<Vec<String>> {
         self.resume_pending_wipes().await?;
 
         self.scan_legacy_or_corrupt_directories().await;
@@ -61,7 +83,11 @@ impl E2eeMachineLifecycleController {
         let index = self.read_controller_index();
         let mut restored = Vec::new();
         for (ws_id, entry) in index.workspaces {
-            if !entry.activated {
+            if !entry.activated
+                || selected.is_some_and(|(account, workspace)| {
+                    account != entry.account_id || workspace != ws_id
+                })
+            {
                 continue;
             }
             let ws_lock = self.workspace_lock(&ws_id);
@@ -393,6 +419,7 @@ impl E2eeMachineLifecycleController {
                     derive_device_p384_key(&unsealed.signature_seed, &ProtocolProfile::lody_v1());
                 let p384_scalar = *p384_key.private_scalar();
                 let slot = Arc::new(parking_lot::Mutex::new(ManagedWorkspace {
+                    private_rooms: BTreeMap::new(),
                     workspace_id: ws_id.to_string(),
                     account_id: entry.account_id.clone(),
                     genesis_hash,
@@ -466,6 +493,7 @@ impl E2eeMachineLifecycleController {
         let p384_scalar = *p384_key.private_scalar();
 
         let managed = ManagedWorkspace {
+            private_rooms: BTreeMap::new(),
             workspace_id: ws_id.to_string(),
             account_id: entry.account_id.clone(),
             genesis_hash,
@@ -842,6 +870,142 @@ impl E2eeMachineLifecycleController {
         Ok(guard.epoch_keys.get(&epoch).cloned())
     }
 
+    /// Load one owner's branch on demand. The cache stores only a signed
+    /// envelope under the existing custody wipe boundary. No workspace permit
+    /// is held over the network, and normal Streams operations never call this.
+    pub async fn load_private_branch(
+        &self,
+        workspace_id: &str,
+        scope: PairScope,
+    ) -> PortResult<Option<MachineBranch>> {
+        let unavailable = || PortError::capability_unavailable("private branch unavailable");
+        let slot = self
+            .workspaces
+            .read()
+            .get(workspace_id)
+            .cloned()
+            .ok_or_else(unavailable)?;
+        let account = {
+            let guard = slot.lock();
+            if guard.mount_state.is_fail_closed()
+                || guard.device_id != scope.machine
+                || guard.genesis_hash != scope.genesis
+            {
+                return Err(unavailable());
+            }
+            guard.account_id.clone()
+        };
+        let dir = identity_directory(&self.cfg.data_dir, &account, workspace_id)?
+            .join(CUSTODY_SUBDIR_NAME);
+        let digest = Sha256::new()
+            .chain_update(scope.genesis)
+            .chain_update(scope.member)
+            .chain_update(scope.version)
+            .chain_update(scope.machine)
+            .finalize();
+        let path = dir.join(format!("private-{}.bin", hex::encode(digest)));
+        let open = |frame: &[u8], retained| {
+            let sender = frame
+                .get(1..33)
+                .and_then(|bytes| bytes.try_into().ok())
+                .ok_or_else(unavailable)?;
+            self.receive_private_branch(workspace_id, scope, sender, frame, retained)
+        };
+        // Reauthenticate cached bytes on every cold open. A corrupt copy is
+        // repairable by fetching the same immutable slot, never by changing scope.
+        if fs::symlink_metadata(&dir).is_ok_and(|m| m.is_dir())
+            && fs::symlink_metadata(&path)
+                .is_ok_and(|m| m.is_file() && m.len() == BRANCH_ENVELOPE_BYTES as u64)
+            && let Ok(bytes) = fs::read(&path)
+            && let Ok(branch) = open(&bytes, true)
+        {
+            return Ok(Some(branch));
+        }
+        let access = self.device_access_for_workspace(workspace_id)?;
+        let Some(original) = self
+            .machine_backend
+            .private_branch_original(&access, &scope.member, &scope.version)
+            .await?
+        else {
+            return Ok(None);
+        };
+        let ws_lock = self.workspace_lock(workspace_id);
+        let _gate = ws_lock.lock().await;
+        if !self
+            .workspaces
+            .read()
+            .get(workspace_id)
+            .is_some_and(|s| Arc::ptr_eq(s, &slot))
+        {
+            return Err(unavailable());
+        }
+        let branch = open(&original, false)?;
+        // Cache failure costs another fetch after restart. It never invalidates
+        // the signed envelope or blocks a currently usable writer.
+        atomic_write_private_file(&path, &original).log_debug_if_err("private_branch.cache");
+        Ok(Some(branch))
+    }
+
+    /// Open a signed private-session branch with the mounted machine identity.
+    /// Read the retained ledger outside the slot lock and never expose its encryption seed.
+    fn receive_private_branch(
+        &self,
+        workspace_id: &str,
+        scope: PairScope,
+        sender: &[u8; 32],
+        envelope: &[u8],
+        retained: bool,
+    ) -> PortResult<MachineBranch> {
+        let unavailable =
+            || PortError::capability_unavailable("private machine identity unavailable");
+        let slot = self
+            .workspaces
+            .read()
+            .get(workspace_id)
+            .cloned()
+            .ok_or_else(unavailable)?;
+        let snapshot = self
+            .verified_ledger_snapshot_sync(workspace_id)?
+            .ok_or_else(unavailable)?;
+        let view = snapshot.ledger_view.as_ref().ok_or_else(unavailable)?;
+        let local = snapshot.device_id.ok_or_else(unavailable)?;
+        let seed = {
+            let guard = slot.lock();
+            if guard.mount_state.is_fail_closed()
+                || guard.device_id != local
+                || guard.genesis_hash != scope.genesis
+            {
+                return Err(unavailable());
+            }
+            guard.encryption_seed.clone()
+        };
+        let open = if retained {
+            MachineBranch::reopen
+        } else {
+            MachineBranch::receive
+        };
+        let branch = open(view, scope, sender, &local, &seed, envelope)
+            .map_err(|_| PortError::new(PortErrorKind::Forbidden, "private branch rejected"))?;
+        let current = self
+            .verified_ledger_snapshot_sync(workspace_id)?
+            .ok_or_else(unavailable)?;
+        let latest = current.ledger_view.as_ref().ok_or_else(unavailable)?;
+        if !self
+            .workspaces
+            .read()
+            .get(workspace_id)
+            .is_some_and(|s| Arc::ptr_eq(s, &slot))
+            || current.device_id != Some(local)
+            || current.mount_state.is_fail_closed()
+            || view.require_continuation(latest).is_err()
+            || (!retained && !latest.content_permissions(sender).0)
+            || latest.active_device(&local).is_none()
+        {
+            return Err(unavailable());
+        }
+        Ok(branch)
+    }
+
     /// Returns the admitted local device ID for `workspace_id`, if mounted.
     #[must_use]
     pub fn workspace_device_id(&self, workspace_id: &str) -> Option<DeviceId> {
@@ -1005,7 +1169,10 @@ impl E2eeMachineLifecycleController {
         }
     }
 
-    fn device_access_for_workspace(&self, workspace_id: &str) -> PortResult<E2eeDeviceAccessArgs> {
+    pub(super) fn device_access_for_workspace(
+        &self,
+        workspace_id: &str,
+    ) -> PortResult<E2eeDeviceAccessArgs> {
         let slot = self
             .workspaces
             .read()
@@ -1260,7 +1427,7 @@ async fn unseal_container_materials(
     })
 }
 
-fn restore_ledger_view_from_cbor(checkpoint_cbor: &[u8]) -> Result<LedgerView, String> {
+pub(super) fn restore_ledger_view_from_cbor(checkpoint_cbor: &[u8]) -> Result<LedgerView, String> {
     let ckpt = LedgerCheckpointPayload::decode(checkpoint_cbor)
         .map_err(|err| format!("decode ledger checkpoint: {err}"))?;
     let expected =
@@ -1369,6 +1536,87 @@ impl E2eeMachineLifecycleController {
         atomic_write_private_file(&dir.join(CONTROLLER_INDEX_FILE), &bytes)
     }
 
+    /// Registers a runtime hook for stopping or erasing encrypted workspace plugin runtimes
+    /// when a workspace identity is locked, revoked, reset, or removed.
+    pub fn set_plugin_custody_hook(&self, hook: Arc<dyn E2eePluginCustodyHook>) {
+        *self.plugin_custody_hook.write() = Some(hook);
+    }
+
+    /// Returns `<identity.repositoryDirectory>/plugins` for an unlocked encrypted workspace,
+    /// or `Ok(None)` when locked, unpaired, revoked, reset, or missing a verified signing key.
+    pub fn active_encrypted_plugin_root(
+        &self,
+        workspace_id: &str,
+    ) -> PortResult<Option<std::path::PathBuf>> {
+        let Some(slot) = self.workspaces.read().get(workspace_id).cloned() else {
+            return Ok(None);
+        };
+        let (account_id, genesis_hash, signing_pk_hex) = {
+            let guard = slot.lock();
+            let E2eeWorkspaceMountState::Unlocked { genesis_hash, .. } = guard.mount_state else {
+                return Ok(None);
+            };
+            let Some(signing_pk_hex) = guard.signing_public_key_hex.clone() else {
+                return Ok(None);
+            };
+            (guard.account_id.clone(), genesis_hash, signing_pk_hex)
+        };
+        let id_dir =
+            lody_core::e2ee::identity_directory(&self.cfg.data_dir, &account_id, workspace_id)?;
+        Ok(Some(
+            id_dir
+                .join("content")
+                .join(hex::encode(genesis_hash))
+                .join(signing_pk_hex)
+                .join("plugins"),
+        ))
+    }
+
+    pub(super) async fn notify_plugin_workspace_stopped(&self, workspace_id: &str) {
+        let hook = self.plugin_custody_hook.read().clone();
+        if let Some(hook) = hook {
+            let ws_id = workspace_id.to_string();
+            drop(tokio::task::spawn_blocking(move || hook.on_workspace_stopped(&ws_id)).await);
+        }
+    }
+
+    pub(super) async fn erase_identity_plugins_in_dir(
+        &self,
+        workspace_id: &str,
+        id_dir: &std::path::Path,
+    ) {
+        self.notify_plugin_workspace_stopped(workspace_id).await;
+        let content_dir = id_dir.join("content");
+        let Ok(genesis_entries) = fs::read_dir(&content_dir) else {
+            return;
+        };
+        let hook = self.plugin_custody_hook.read().clone();
+        for genesis_entry in genesis_entries.flatten() {
+            let Ok(pk_entries) = fs::read_dir(genesis_entry.path()) else {
+                continue;
+            };
+            for pk_entry in pk_entries.flatten() {
+                let plugins_dir = pk_entry.path().join("plugins");
+                if !plugins_dir.exists() {
+                    continue;
+                }
+                if let Some(ref h) = hook {
+                    let h = Arc::clone(h);
+                    let ws_id = workspace_id.to_string();
+                    let root = plugins_dir.clone();
+                    drop(
+                        tokio::task::spawn_blocking(move || h.on_workspace_erased(&ws_id, &root))
+                            .await,
+                    );
+                }
+                if plugins_dir.exists() {
+                    fs::remove_dir_all(&plugins_dir)
+                        .log_debug_if_err("e2ee_machine_controller.erase_identity_plugins");
+                }
+            }
+        }
+    }
+
     pub(super) fn remove_workspace_index_entry(&self, workspace_id: &str) -> PortResult<()> {
         let mut idx = self.read_controller_index();
         if idx.workspaces.remove(workspace_id).is_some() {
@@ -1384,6 +1632,13 @@ impl E2eeMachineLifecycleController {
         }
         Ok(())
     }
+}
+
+/// Lifecycle callback invoked by [`E2eeMachineLifecycleController`] to stop or erase
+/// encrypted workspace plugin runtimes and their identity-bound plugin custody.
+pub trait E2eePluginCustodyHook: Send + Sync {
+    fn on_workspace_stopped(&self, workspace_id: &str);
+    fn on_workspace_erased(&self, workspace_id: &str, plugin_root: &std::path::Path);
 }
 
 #[cfg(test)]

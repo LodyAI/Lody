@@ -138,6 +138,7 @@ export const makePersonalDeviceHost = Effect.fnUntraced(function* () {
     custody: sourcePlatform.custody.bind(sourcePlatform),
     control: sourcePlatform.control.bind(sourcePlatform),
     keys: sourcePlatform.keys.bind(sourcePlatform),
+    privateKeys: sourcePlatform.privateKeys?.bind(sourcePlatform),
     evidence: sourcePlatform.evidence.bind(sourcePlatform),
     rpc: sourcePlatform.rpc?.bind(sourcePlatform),
     contentToken: sourcePlatform.contentToken?.bind(sourcePlatform),
@@ -648,7 +649,8 @@ export const makePersonalDeviceHost = Effect.fnUntraced(function* () {
     );
   const activateReplacement = (p: PreparedPersonalIdentity, approval: PersonalApproval) =>
     Effect.gen(function* () {
-      if (!p.replacing) return undefined;
+      const previous = p.replacing;
+      if (!previous) return undefined;
       if (
         !drainOld ||
         (approval.kind !== 'history' &&
@@ -657,7 +659,7 @@ export const makePersonalDeviceHost = Effect.fnUntraced(function* () {
       )
         return yield* fail('unsupported');
       // Qualify existing durable pins with the replacement's actual full signed history before draining any healthy owner.
-      yield* withIdentity(p, (identity) =>
+      const lost = yield* withIdentity(p, (identity) =>
         Effect.gen(function* () {
           const ctx = yield* Layer.build(
             platform.control(p.binding, identity.credential, approval)
@@ -683,17 +685,28 @@ export const makePersonalDeviceHost = Effect.fnUntraced(function* () {
           const view = yield* Context.get(checked, VerifiedLedger).current();
           yield* Effect.fromResult(requireLedgerContinuation(approval.view, view));
           yield* Effect.fromResult(assertPersonalAdmission(p.binding, identity.request, view));
+          return verifiedAccessLoss(view, deviceIdHex(previous.deviceId)) !== null;
         })
       );
-      yield* drainOld(p.replacing);
+      yield* drainOld(previous);
       yield* guard;
+      // The verified ledger holds both this device's admission and the signed removal of the
+      // identity it replaces, so that identity's protection key goes first: a restart before
+      // the switch below repeats both. A failed deletion never blocks the new pairing.
+      if (lost)
+        yield* Effect.scoped(
+          acquirePersonalCustody({ binding: previous, offer: p.offer, replacing: null }).pipe(
+            Effect.provide(base),
+            Effect.flatMap(({ custody }) => custody.delete())
+          )
+        ).pipe(Effect.ignore);
       yield* writer.run(
         Effect.uninterruptible(
           Effect.gen(function* () {
             let old = yield* installations.read();
             if (old && sameBinding(old.binding, p.binding) && old.phase === 'ready')
               return undefined;
-            if (!old || !sameBinding(old.binding, p.replacing!)) return yield* fail('conflict');
+            if (!old || !sameBinding(old.binding, previous)) return yield* fail('conflict');
             if (old.phase !== 'retired') {
               old = { ...old, revision: old.revision + 1, phase: 'retired' };
               yield* installations.compareAndSet(old.revision - 1, old);

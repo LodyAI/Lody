@@ -31,7 +31,17 @@ import { usePostHog } from '@/lib/posthog-context';
 import { capturePostHogEvent } from '@/lib/posthog-analytics';
 import { SessionWindowMenuItem } from './session-window-menu-item';
 import { SIDEBAR_ROW_LINE_CLASS, sidebarSurface } from './sidebar-surface';
-import { memo, useCallback, useEffect, useMemo, useRef, useState, type ReactNode } from 'react';
+import {
+  lazy,
+  memo,
+  Suspense,
+  useCallback,
+  useEffect,
+  useMemo,
+  useRef,
+  useState,
+  type ReactNode,
+} from 'react';
 import { startSessionMentionDrag } from '@/lib/session-mention-drag';
 import {
   closestCenter,
@@ -55,7 +65,10 @@ import { useAtom, useAtomValue, useSetAtom, useStore } from 'jotai';
 import { useOpenToday } from '@/components/today/use-open-today';
 import { getCommandKeybindings, useCommand } from '@/lib/commands';
 import {
+  DEFAULT_GITHUB_BASE_URL,
+  isBotSession,
   machineSupportsLocalProjectRemovalProtocol,
+  remoteRepoKey,
   resolveSessionHistoryBackendKind,
   type LocalProjectId,
   type LocalProjectMeta,
@@ -74,10 +87,7 @@ import {
   type StatusViewLayoutInput,
   type StatusViewSession,
 } from '@lody/shared';
-import {
-  resolveSessionRepoIdentity,
-  type SessionRepoNavigationTarget,
-} from '@/lib/session-repo';
+import { resolveSessionRepoIdentity, type SessionRepoNavigationTarget } from '@/lib/session-repo';
 import { useWorkspaceCatalog } from '@/hooks/use-workspace-catalog';
 import { useStatusViewWritable } from '@/hooks/use-status-view-writable';
 import {
@@ -396,7 +406,7 @@ import { formatSessionTabSearch } from '@/lib/session-tab-url';
 import { openExternalUrl } from '@/lib/native-browser';
 import { parsePrLinkTarget } from '@/components/ai-gui/pr-link-context';
 import { prTargetToSearchParams } from '@/components/sessions/pr-tab-target';
-import { getChangelogUrl, getSiteLocalizedUrl } from '@/lib/lody-urls';
+import { getSiteLocalizedUrl } from '@/lib/lody-urls';
 import { getCachedWorkspaceName } from '@/lib/local-storage-cache';
 import {
   languageAtom,
@@ -408,6 +418,7 @@ import {
   setMobileDrawerOpenAtom,
   userAtom,
   WORKSPACE_FOCUS_SCOPES,
+  botModeFeatureEnabledAtom,
 } from '@/atoms';
 import {
   activeWorkspaceRuntimeAtom,
@@ -419,6 +430,8 @@ import {
   setWorkspaceContextAtom,
 } from '@/atoms';
 import { archivedSessionListAtom, docMetaCacheScopeAtom } from '@/atoms/doc-meta';
+import { SidebarSpecialistBotsSection } from '@/components/bot/sidebar-specialist-bots-section';
+import { useWorkspaceBots } from '@/components/bot/use-workspace-bots';
 import { sessionHasUnreadMessages } from '@/lib/session-read-receipt';
 import { useWorkspaceRouteTargetSlug } from '../providers/workspace-route-target';
 import { resolveWorkspaceDataScope } from '@/lib/workspace-data-scope';
@@ -438,6 +451,7 @@ import { useEnableLocalAgent } from '@/hooks/use-enable-local-agent';
 import { importSidebarLocalProject } from '@/components/sidebar-local-project-import';
 import { sessionLiveStatusesAtom } from '@/atoms/presence';
 import { registerActiveStatusViewStateSource } from '@/atoms/status-view-state';
+import { runArchiveActionWithUndo, runStatusActionWithUndo } from '@/lib/session-action-undo';
 import {
   useArchiveSessionWithConfirmation,
   useMoveToFocusWithConfirmation,
@@ -478,14 +492,12 @@ import {
   type SidebarUpdatedItem,
 } from '@/components/sidebar-updated-session-list';
 import { SidebarPromoBannerHost } from '@/components/sidebar-promo-banner';
-import { SidebarUpdateBanner } from '@/components/sidebar-update-banner';
-import { UpdateChangelogDialog } from '@/components/update-changelog-dialog';
-import { pickLocalizedReleaseNotes, readUpdateBannerState } from '@/lib/electron-update-banner';
-import { useElectronUpdaterState } from '@/hooks/use-electron-updater-state';
+import { useSidebarDesktopUpdate } from '@/components/sidebar-update-banner';
 import { useIsMobile } from '@/hooks/use-mobile';
 import { useOpenSettings } from '@/hooks/use-open-settings';
 import { canManageWorkspaceProject, useWorkspaceProjects } from '@/hooks/use-workspace-projects';
 import { useOrganization } from '@/hooks/useOrganization';
+import { useLocalWorkspaceMenu } from './local-workspaces/use-local-workspace-menu';
 import { useVisibleSessionMetas } from '@/hooks/use-visible-session-metas';
 import { useReportVisibleSessionsForEagerSync } from '@/hooks/use-report-visible-sessions-for-eager-sync';
 import { SidebarVisibilityGate } from './sidebar-visibility-gate';
@@ -580,6 +592,7 @@ import {
   Users,
 } from 'lucide-react';
 import { Spinner } from '@lody/ui/spinner';
+import { runConfirmedAction } from '@/lib/run-confirmed-action';
 import { toast } from '@/lib/toast';
 import { useOnlineMachineIds } from '@/hooks/use-machine-online-status';
 import { useStableNow } from '@/hooks/use-stable-now';
@@ -627,6 +640,11 @@ import {
   type SidebarParentRecord,
 } from '@/lib/session-opened-by-tree';
 import { pinSectionKey } from '@/components/pinned-rows-dnd';
+import {
+  PinSectionNameDialog,
+  SessionRowPinSectionSubmenu,
+  type SidebarPinSectionMenu,
+} from '@/components/pin-section-menu';
 import { SessionInfoHoverCard } from '@/components/session-info-hover-card';
 import { SessionShareDialog } from '@/components/session-sharing';
 import type { SessionSharingState } from '@/lib/session-sharing';
@@ -645,6 +663,10 @@ import {
   useOpenParentConversationPicker,
 } from '@/components/sessions/parent-conversation-picker-dialog';
 import { copyTextToClipboard } from '@/lib/clipboard';
+
+const LazySpecialistBotDialog = lazy(() =>
+  import('@/components/bot/specialist-bot-dialog').then((m) => ({ default: m.SpecialistBotDialog }))
+);
 
 /** A machine's sidebar label: its name without the mDNS `.local` suffix. */
 const sidebarMachineLabel = (name: string): string => name.trim().replace(/\.local$/i, '');
@@ -712,14 +734,15 @@ function getDocsLinkOrigin(): string {
 }
 
 function getStableRepoFullNames(tasks: { repoFullName?: string | null }[]): string[] {
-  const seen = new Set<string>();
+  const seenLower = new Set<string>();
   const ordered: string[] = [];
 
   for (const task of tasks) {
     const repoFullName = typeof task.repoFullName === 'string' ? task.repoFullName.trim() : '';
     if (!repoFullName) continue;
-    if (seen.has(repoFullName)) continue;
-    seen.add(repoFullName);
+    const lower = repoFullName.toLowerCase();
+    if (seenLower.has(lower)) continue;
+    seenLower.add(lower);
     ordered.push(repoFullName);
   }
 
@@ -803,6 +826,7 @@ type LocalProjectSessionItemProps = {
   currentParentId?: string | null;
   foldedChildrenActivity?: SidebarGroupActivity | null;
   onTogglePinned?: (sessionId: string, nextPinned: boolean) => void;
+  pinSectionMenu?: SidebarPinSectionMenu;
   onCopyUrl?: (sessionId: string) => void;
   onShareWithTeam?: (sessionId: string) => void;
   /**
@@ -846,6 +870,7 @@ const LocalProjectSessionItem = memo(function LocalProjectSessionItem({
   currentParentId = null,
   foldedChildrenActivity,
   onTogglePinned,
+  pinSectionMenu,
   onCopyUrl,
   onShareWithTeam,
   openerSessionId,
@@ -904,6 +929,9 @@ const LocalProjectSessionItem = memo(function LocalProjectSessionItem({
   const canRename = !readOnly && typeof onRename === 'function';
   const canSetParent = !readOnly && typeof onSetParentConversation === 'function';
   const canTogglePinned = typeof onTogglePinned === 'function';
+  const canMoveToSection =
+    Boolean(pinSectionMenu) &&
+    (!readOnly || (session.snoozedUntil == null && session.settledAt == null));
   const canCopyUrl = typeof onCopyUrl === 'function';
   const canMarkUnread = typeof onMarkUnread === 'function' && !hasUnreadMessages;
   const hasContextMenuActions = !isMobile;
@@ -1108,6 +1136,13 @@ const LocalProjectSessionItem = memo(function LocalProjectSessionItem({
             {isPinned ? contextMenuLabels.unpin : contextMenuLabels.pin}
           </ContextMenu.Item>
         ) : null}
+        {canMoveToSection && pinSectionMenu ? (
+          <SessionRowPinSectionSubmenu
+            itemId={session.id}
+            menu={pinSectionMenu}
+            currentSectionId={isPinned ? pinSectionMenu.currentSectionId : undefined}
+          />
+        ) : null}
         {canMarkUnread ? (
           <ContextMenu.Item
             icon={MailOpen}
@@ -1146,7 +1181,12 @@ const LocalProjectSessionItem = memo(function LocalProjectSessionItem({
             }
           />
         ) : null}
-        {(openedByOpener || canTogglePinned || canMarkUnread || canRename || canSetParent) &&
+        {(openedByOpener ||
+          canTogglePinned ||
+          canMoveToSection ||
+          canMarkUnread ||
+          canRename ||
+          canSetParent) &&
         (canCopyUrl || shareMenuState) ? (
           <ContextMenu.Separator />
         ) : null}
@@ -1188,6 +1228,7 @@ const LocalProjectSessionItem = memo(function LocalProjectSessionItem({
         ) : null}
         {(openedByOpener ||
           canTogglePinned ||
+          canMoveToSection ||
           canMarkUnread ||
           canRename ||
           canSetParent ||
@@ -1208,6 +1249,7 @@ const LocalProjectSessionItem = memo(function LocalProjectSessionItem({
         <SessionWindowMenuItem sessionId={session.id} />
         {(openedByOpener ||
           canTogglePinned ||
+          canMoveToSection ||
           canMarkUnread ||
           canRename ||
           canSetParent ||
@@ -1355,6 +1397,7 @@ export type LocalProjectItemProps = {
     parentConversationId: string | null
   ) => void | Promise<void>;
   onToggleSessionPinned?: (sessionId: string, nextPinned: boolean) => void;
+  pinSectionMenu?: SidebarPinSectionMenu;
   onCopySessionUrl?: (sessionId: string) => void;
   onShareSessionWithTeam?: (sessionId: string) => void;
   sessionSharingById?: ReadonlyMap<string, SessionSharingState>;
@@ -1456,6 +1499,7 @@ export const LocalProjectItem = memo(function LocalProjectItem({
   onRenameSession,
   onSetSessionParentConversation,
   onToggleSessionPinned,
+  pinSectionMenu,
   onCopySessionUrl,
   onShareSessionWithTeam,
   sessionSharingById = EMPTY_SESSION_SHARING_BY_ID,
@@ -1926,6 +1970,7 @@ export const LocalProjectItem = memo(function LocalProjectItem({
                   onSetParentConversation={onSetSessionParentConversation}
                   currentParentId={resolveSidebarLogicalParentRowId(session, parentLookup)}
                   onTogglePinned={onToggleSessionPinned}
+                  pinSectionMenu={pinSectionMenu}
                   onCopyUrl={onCopySessionUrl}
                   onShareWithTeam={onShareSessionWithTeam}
                   openerSessionId={session.openedBySessionId ?? null}
@@ -2095,7 +2140,7 @@ export function LoroAppSidebar({
   overlay = false,
   pauseSidebarSourcesWhenHidden = false,
 }: LoroAppSidebarProps) {
-  const { t, i18n } = useTranslation();
+  const { t } = useTranslation();
   const router = useRouter();
   // Narrow subscription: the sidebar only derives state from pathname + search,
   // so hash/history-state-only navigations no longer re-render the whole tree.
@@ -2116,23 +2161,8 @@ export function LoroAppSidebar({
   const connectionUiState = useAtomValue(lodyConnectionUiStateAtom);
   const setMobileDrawerOpen = useSetAtom(setMobileDrawerOpenAtom);
   const language = useAtomValue(languageAtom);
-  const updaterState = useElectronUpdaterState();
+  const desktopUpdate = useSidebarDesktopUpdate();
   const isElectronFullscreen = useElectronFullscreen();
-  const [dismissedUpdaterVersion, setDismissedUpdaterVersion] = useState<string | null>(() => {
-    try {
-      return localStorage.getItem('lody:dismissedUpdaterVersion');
-    } catch {
-      return null;
-    }
-  });
-  // Dismissing a download only hides the banner for that download; the
-  // `downloaded` banner (the one that can actually restart) comes back on its
-  // own, so this stays in memory instead of the persisted dismissal key.
-  const [dismissedDownloadingVersion, setDismissedDownloadingVersion] = useState<string | null>(
-    null
-  );
-  const [isInstallingUpdate, setIsInstallingUpdate] = useState(false);
-  const [isChangelogOpen, setIsChangelogOpen] = useState(false);
 
   const defaultSessionTitle = t('sessions.untitled', 'Untitled session');
 
@@ -2140,15 +2170,6 @@ export function LoroAppSidebar({
     if (!isMobile) return;
     setMobileDrawerOpen(false);
   }, [isMobile, setMobileDrawerOpen]);
-
-  const updateBanner = useMemo(() => readUpdateBannerState(updaterState), [updaterState]);
-  // The changelog follows the language the UI actually rendered in, which is
-  // i18next's resolved language rather than the stored preference.
-  const resolvedLanguage = i18n.resolvedLanguage;
-  const updateReleaseNotes = useMemo(
-    () => pickLocalizedReleaseNotes(updaterState, resolvedLanguage),
-    [updaterState, resolvedLanguage]
-  );
 
   const {
     organizations,
@@ -2250,6 +2271,14 @@ export function LoroAppSidebar({
   const selectedSessionId = useMemo(() => {
     return getSelectedSessionId(location.pathname, workspaceSlug);
   }, [location.pathname, workspaceSlug]);
+  const selectedBotId = useMemo(() => {
+    const match = location.pathname.match(/\/bots\/([^/?#]+)/);
+    if (!match?.[1] || match[1] === 'new') return null;
+    return decodeURIComponent(match[1]);
+  }, [location.pathname]);
+  const isNewBotRoute = Boolean(
+    workspaceSlug && location.pathname === `/${workspaceSlug}/bots/new`
+  );
   // Row handlers read the selection at call time: depending on it would hand
   // every sidebar row a new callback on each switch and re-render all of them.
   const selectedSessionIdRef = useRef(selectedSessionId);
@@ -2288,11 +2317,29 @@ export function LoroAppSidebar({
       if (workspaceSlug) openToday({ workspaceSlug, sameWorkspace: true });
     },
   });
+  useCommand({
+    id: 'prs.open',
+    title: t('commands.prs.open', 'Open Pull Requests'),
+    titleKey: 'commands.prs.open',
+    category: 'Navigation',
+    keybindings: getCommandKeybindings('prs.open'),
+    when: () => Boolean(workspaceSlug),
+    run: () => {
+      if (!workspaceSlug) return;
+      closeMobileDrawer();
+      void router.navigate({
+        to: '/$workspaceName/prs',
+        params: { workspaceName: workspaceSlug },
+      });
+    },
+  });
   const activeNav = useMemo(() => {
     if (isArchiveRoute(location.pathname, workspaceSlug)) return 'archive';
     if (workspaceSlug && location.pathname.startsWith(`/${workspaceSlug}/schedules`))
       return 'schedules';
     if (workspaceSlug && location.pathname.startsWith(`/${workspaceSlug}/today`)) return 'today';
+    if (isNewBotRoute) return 'bot';
+    if (workspaceSlug && location.pathname.startsWith(`/${workspaceSlug}/prs`)) return 'prs';
     if (
       isHomeRoute(location.pathname, workspaceSlug) &&
       !selectedSessionId &&
@@ -2300,7 +2347,7 @@ export function LoroAppSidebar({
     )
       return 'home';
     return null;
-  }, [location.pathname, selectedSessionId, activeNewSessionGroup, workspaceSlug]);
+  }, [activeNewSessionGroup, isNewBotRoute, location.pathname, selectedSessionId, workspaceSlug]);
 
   const [taskOwnerSelection, setTaskOwnerSelection] = useAtom(taskOwnerSelectionAtom);
   const [taskMachineSelection, setTaskMachineSelection] = useAtom(taskMachineSelectionAtom);
@@ -2473,6 +2520,7 @@ export function LoroAppSidebar({
     archiveSession,
     archiveSessions,
     archiveSettledSessions,
+    restoreSession,
     markSessionRead,
     markSessionUnread,
     runStatusViewCommand,
@@ -2480,6 +2528,7 @@ export function LoroAppSidebar({
     settleSession,
     moveSessionToFocus,
     setSessionParentConversation,
+    updateSessionMetadata,
     updateSessionTitle,
   } = useSessionActions();
   const {
@@ -2492,8 +2541,28 @@ export function LoroAppSidebar({
   const { removeLocalProject } = useRemoveLocalProject();
   const liveSessionStatuses = useAtomValue(sessionLiveStatusesAtom);
 
-  const archiveSessionWithConfirmation = useArchiveSessionWithConfirmation(archiveSession);
-  const settleSessionWithConfirmation = useSettleSessionWithConfirmation(settleSession);
+  const archiveSessionWithConfirmation = useArchiveSessionWithConfirmation((sessionId, options) =>
+    runArchiveActionWithUndo({
+      store,
+      sessionId,
+      options,
+      archiveSession,
+      restoreSession,
+      notice: t('sessions.status.archivedToast', 'Session archived'),
+      undoLabel: t('common.undo', 'Undo'),
+    })
+  );
+  const settleSessionWithConfirmation = useSettleSessionWithConfirmation((sessionId, options) =>
+    runStatusActionWithUndo({
+      store,
+      sessionId,
+      includeOpenedSessions: options?.includeOpenedSessions === true,
+      run: () => settleSession(sessionId, options),
+      updateSessionMetadata,
+      notice: t('sessions.status.settledToast', 'Session settled'),
+      undoLabel: t('common.undo', 'Undo'),
+    })
+  );
   const snoozeSessionWithConfirmation = useSnoozeSessionWithConfirmation(snoozeSession);
   const moveToFocusWithConfirmation = useMoveToFocusWithConfirmation(moveSessionToFocus);
   const rejectHistoryWrite = useCallback(
@@ -2595,7 +2664,6 @@ export function LoroAppSidebar({
   );
 
   const [pendingSessionShare, setPendingSessionShare] = useState<PendingSessionShare | null>(null);
-  const [isSharingSession, setIsSharingSession] = useState(false);
 
   useEffect(() => {
     if (!showSessionSharing) setPendingSessionShare(null);
@@ -2636,41 +2704,26 @@ export function LoroAppSidebar({
     [defaultSessionTitle, sessionByIdRef, sessionSharingByIdRef, t]
   );
 
-  const handleConfirmSessionShare = useCallback(async () => {
+  const handleConfirmSessionShare = useCallback(() => {
     const pending = pendingSessionShare;
-    if (!showSessionSharing || !pending || isSharingSession) return;
-    setIsSharingSession(true);
-    try {
-      await shareSessionWithTeam(pending.sharing);
-    } catch (error) {
-      toast.error(t('sessions.sharing.shareFailed', "Couldn't share this conversation"), {
-        description: error instanceof Error ? error.message : String(error),
-      });
-      setIsSharingSession(false);
-      return;
-    }
-
-    try {
-      await copySessionUrl(
-        pending.sessionId,
-        t('sessions.sharing.sharedAndCopied', 'Shared with team and copied link')
-      );
-    } catch {
-      toast.warning(
-        t('sessions.sharing.sharedCopyFailed', "Shared with team, but couldn't copy the link")
-      );
-    } finally {
-      setIsSharingSession(false);
-      setPendingSessionShare(null);
-    }
-  }, [
-    copySessionUrl,
-    isSharingSession,
-    pendingSessionShare,
-    shareSessionWithTeam,
-    showSessionSharing,
-    t,
-  ]);
+    if (!showSessionSharing || !pending) return;
+    setPendingSessionShare(null);
+    void runConfirmedAction(
+      t,
+      async () => {
+        await shareSessionWithTeam(pending.sharing);
+        await copySessionUrl(
+          pending.sessionId,
+          t('sessions.sharing.sharedAndCopied', 'Shared with team and copied link')
+        ).catch(() =>
+          toast.warning(
+            t('sessions.sharing.sharedCopyFailed', "Shared with team, but couldn't copy the link")
+          )
+        );
+      },
+      { failureTitle: t('sessions.sharing.shareFailed', "Couldn't share this conversation") }
+    );
+  }, [copySessionUrl, pendingSessionShare, shareSessionWithTeam, showSessionSharing, t]);
 
   // `allActiveSessions` is the only view that still contains child Tabs, so it
   // is the only place an opener→sidebar-row mapping can be resolved. Shared by
@@ -2842,6 +2895,8 @@ export function LoroAppSidebar({
     [closeMobileDrawer, router, workspaceSlug]
   );
 
+  const botModeEnabled = useAtomValue(botModeFeatureEnabledAtom);
+
   const handleOpenProjectSettings = useCallback(
     (machineId: MachineId, localProjectId: string) => {
       closeMobileDrawer();
@@ -2985,6 +3040,7 @@ export function LoroAppSidebar({
     const sourceSessions = sessionsListLoading ? [] : sessions;
 
     for (const session of sourceSessions) {
+      if (isBotSession(session)) continue;
       const project = session.project;
       if (!project || project.kind !== 'local') continue;
       // A multi-repository Session belongs to its Project group, even though
@@ -3748,7 +3804,7 @@ export function LoroAppSidebar({
         if (!moveItemId || !created) return;
         // The written row may not have been read back yet.
         const base = statusViewInputRef.current;
-        await runStatusViewCommand(
+        const moveWrites = await runStatusViewCommand(
           {
             type: 'move',
             sessionId: moveItemId,
@@ -3760,6 +3816,9 @@ export function LoroAppSidebar({
             sections: [...base.sections.filter((section) => section.id !== created.id), created],
           }
         );
+        if (moveWrites.length === 0) {
+          throw new Error(t('sidebar.status.moveRefused'));
+        }
       },
       onRenameSection: async (sectionId, name) => {
         await runSidebarStatusViewCommand({ type: 'renameSection', sectionId, name });
@@ -3809,6 +3868,52 @@ export function LoroAppSidebar({
     },
     [setPinSectionsHidden]
   );
+  const [createSectionMoveItemId, setCreateSectionMoveItemId] = useState<string | null>(null);
+  const pinSectionsHiddenRef = useLatestRef(pinSectionsHidden);
+  const workspacePinSectionHeadsKey = pinSections
+    .map((section) => `${section.id}\u0000${section.name}`)
+    .join('\u0001');
+  const workspacePinSectionHeads = useMemo(
+    () =>
+      workspacePinSectionHeadsKey
+        ? workspacePinSectionHeadsKey.split('\u0001').map((entry) => {
+            const sep = entry.indexOf('\u0000');
+            return { id: entry.slice(0, sep), name: entry.slice(sep + 1) };
+          })
+        : [],
+    [workspacePinSectionHeadsKey]
+  );
+  const onDropWorkspacePinItem = pinSectionActions?.onDropItem;
+  const moveWorkspaceItemToSection = useCallback(
+    (itemId: string, sectionId: string | null) => {
+      const key = pinSectionKey(sectionId);
+      if (pinSectionsHiddenRef.current[key]) handleSetPinSectionHidden(key, false);
+      onDropWorkspacePinItem?.(itemId, sectionId, 0);
+    },
+    [handleSetPinSectionHidden, onDropWorkspacePinItem, pinSectionsHiddenRef]
+  );
+  const openCreateWorkspaceSectionForRow = useCallback((itemId: string) => {
+    setCreateSectionMoveItemId(itemId);
+  }, []);
+  const workspacePinSectionMenu = useMemo<SidebarPinSectionMenu | undefined>(() => {
+    if (!onDropWorkspacePinItem) return undefined;
+    return {
+      sections: [{ id: null, name: t('sidebar.pinned', 'Pinned') }, ...workspacePinSectionHeads],
+      currentSectionId: undefined,
+      onMove: moveWorkspaceItemToSection,
+      onCreate: openCreateWorkspaceSectionForRow,
+      labels: {
+        moveToSection: t('sidebar.pinSections.moveToSection', 'Move to Section'),
+        newSection: t('sidebar.pinSections.newSection', 'New Section…'),
+      },
+    };
+  }, [
+    moveWorkspaceItemToSection,
+    onDropWorkspacePinItem,
+    openCreateWorkspaceSectionForRow,
+    t,
+    workspacePinSectionHeads,
+  ]);
 
   const updatedItems = useMemo(
     () => allSidebarItems.filter((item) => !pinnedSessionIds.has(item.id)).map(withoutSectionFlag),
@@ -4284,6 +4389,46 @@ export function LoroAppSidebar({
       }),
     [catalogLocalProjectSections, projectGroupSessions, projectGroupStates, workspaceProjects]
   );
+  const {
+    primaryBot,
+    primaryBotBadgeCount: botBadgeCount,
+    specialistBots,
+    specialistBotItems,
+    sharedBotItems,
+  } = useWorkspaceBots({
+    enabled: botModeEnabled,
+    allActiveSessions,
+    childSessionsByParent,
+    currentUserId: myAccountId,
+    liveSessionStatuses,
+    sendStates,
+  });
+  const [specialistBotDialog, setSpecialistBotDialog] = useState<
+    { open: false } | { open: true; mode: 'create' } | { open: true; mode: 'edit'; botId: string }
+  >({ open: false });
+  const editingSpecialistBot = useMemo(
+    () =>
+      specialistBotDialog.open && specialistBotDialog.mode === 'edit'
+        ? (specialistBots.find((b) => b.id === specialistBotDialog.botId) ?? null)
+        : null,
+    [specialistBotDialog, specialistBots]
+  );
+  const handleBotClicked = useCallback(() => {
+    if (!workspaceSlug) return;
+    closeMobileDrawer();
+    if (primaryBot) {
+      void router.navigate({
+        to: '/$workspaceName/bots/$botId',
+        params: { workspaceName: workspaceSlug, botId: primaryBot.id },
+      });
+      return;
+    }
+    void router.navigate({
+      to: '/$workspaceName/bots/new',
+      params: { workspaceName: workspaceSlug },
+    });
+  }, [closeMobileDrawer, primaryBot, router, workspaceSlug]);
+
   // Filter after pinned trees and opened-by placement have assigned each row
   // its final group. Keep the catalog above for Updated/Pinned and saved order.
   // With "Hide Empty Projects" off, every catalog project stays listed.
@@ -4308,28 +4453,44 @@ export function LoroAppSidebar({
   );
   // Compute repos array from persisted state
   const repos = useMemo<SessionListRepoState[]>(() => {
-    const repoSet = new Set(repoFullNames);
+    const canonicalByLower = new Map<string, string>();
+    for (const repoFullName of repoFullNames) {
+      canonicalByLower.set(repoFullName.toLowerCase(), repoFullName);
+    }
+    const collapsedByLower = new Map<string, boolean>();
+    for (const [key, collapsed] of Object.entries(repoCollapseState)) {
+      if (collapsed) {
+        collapsedByLower.set(key.toLowerCase(), true);
+      }
+    }
     const result: SessionListRepoState[] = [];
-    const seen = new Set<string>();
+    const seenLower = new Set<string>();
 
     // First, add repos in persisted order (if they still exist)
-    for (const repoFullName of repoOrder) {
-      if (repoSet.has(repoFullName) && !seen.has(repoFullName)) {
-        seen.add(repoFullName);
+    for (const orderedName of repoOrder) {
+      const lower = orderedName.trim().toLowerCase();
+      const canonical = canonicalByLower.get(lower);
+      if (canonical && !seenLower.has(lower)) {
+        seenLower.add(lower);
         result.push({
-          repoFullName,
-          collapsed: repoCollapseState[repoFullName] ?? false,
+          repoFullName: canonical,
+          collapsed:
+            repoCollapseState[canonical] ??
+            repoCollapseState[orderedName] ??
+            collapsedByLower.get(lower) ??
+            false,
         });
       }
     }
 
     // Then, add any new repos not in the persisted order
     for (const repoFullName of repoFullNames) {
-      if (!seen.has(repoFullName)) {
-        seen.add(repoFullName);
+      const lower = repoFullName.toLowerCase();
+      if (!seenLower.has(lower)) {
+        seenLower.add(lower);
         result.push({
           repoFullName,
-          collapsed: repoCollapseState[repoFullName] ?? false,
+          collapsed: repoCollapseState[repoFullName] ?? collapsedByLower.get(lower) ?? false,
         });
       }
     }
@@ -4468,6 +4629,23 @@ export function LoroAppSidebar({
       }),
     [handleFolderReady, requestProjectEditor]
   );
+  const handleViewRepoPullRequests = useCallback(
+    (repoFullName: string) => {
+      if (!workspaceSlug) return;
+      closeMobileDrawer();
+      const repoKey = remoteRepoKey({
+        provider: 'github',
+        baseUrl: DEFAULT_GITHUB_BASE_URL,
+        repoPath: repoFullName,
+      });
+      void router.navigate({
+        to: '/$workspaceName/prs',
+        params: { workspaceName: workspaceSlug },
+        search: { repo: repoKey },
+      });
+    },
+    [closeMobileDrawer, router, workspaceSlug]
+  );
   const handleToggleProjectGroupCollapsed = useCallback(
     (groupKey: string) => {
       setRepoCollapseState((prev) => ({ ...prev, [groupKey]: !prev[groupKey] }));
@@ -4502,6 +4680,7 @@ export function LoroAppSidebar({
         onRenameSession={handleRenameSession}
         onSetSessionParentConversation={handleSetSessionParentConversation}
         onTogglePinSession={handleTogglePinSession}
+        pinSectionMenu={workspacePinSectionMenu}
         onCopySessionUrl={handleCopySessionUrl}
         onShareSessionWithTeam={handleRequestShareSession}
         onToggleProjectGroupCollapsed={handleToggleProjectGroupCollapsed}
@@ -4532,10 +4711,12 @@ export function LoroAppSidebar({
         onRenameSession={handleRenameSession}
         onSetSessionParentConversation={handleSetSessionParentConversation}
         onTogglePinSession={handleTogglePinSession}
+        pinSectionMenu={workspacePinSectionMenu}
         onCopySessionUrl={handleCopySessionUrl}
         onShareSessionWithTeam={handleRequestShareSession}
         onToggleRepoCollapsed={handleToggleRepoCollapsed}
         onEditRepoProject={handleEditRepoProject}
+        onViewRepoPullRequests={handleViewRepoPullRequests}
         onArchiveRepoChats={handleArchiveProjectChats}
         onMarkSectionRead={handleMarkRead}
         onOpenPullRequest={handleOpenTaskPullRequest}
@@ -4786,6 +4967,7 @@ export function LoroAppSidebar({
                               onRenameSession={handleRenameSession}
                               onSetSessionParentConversation={handleSetSessionParentConversation}
                               onToggleSessionPinned={handleTogglePinSession}
+                              pinSectionMenu={workspacePinSectionMenu}
                               onCopySessionUrl={handleCopySessionUrl}
                               onShareSessionWithTeam={handleRequestShareSession}
                               sessionSharingById={sidebarRowSharingById}
@@ -4824,11 +5006,12 @@ export function LoroAppSidebar({
     if (sessionsListLoading) return;
     if (repoFullNames.length === 0) return;
     const prevOrder = repoOrderRef.current;
-    const known = new Set(prevOrder);
+    const knownLower = new Set(prevOrder.map((entry) => entry.trim().toLowerCase()));
     const newRepos: string[] = [];
     for (const repoFullName of repoFullNames) {
-      if (!known.has(repoFullName)) {
-        known.add(repoFullName);
+      const lower = repoFullName.toLowerCase();
+      if (!knownLower.has(lower)) {
+        knownLower.add(lower);
         newRepos.push(repoFullName);
       }
     }
@@ -4855,7 +5038,8 @@ export function LoroAppSidebar({
     () => new Map((paidPlanTiers ?? []).map((entry) => [entry.workspaceId, entry.planTier])),
     [paidPlanTiers]
   );
-  const workspaces = useMemo<LoroSidebarWorkspace[]>(() => {
+  const resolvedWorkspaceId = expectedWorkspaceId ?? workspaceId ?? '';
+  const listedWorkspaces = useMemo<LoroSidebarWorkspace[]>(() => {
     return workspaceNavigation.workspaces
       .filter((org) => Boolean(org))
       .map((org) => ({
@@ -4874,6 +5058,11 @@ export function LoroAppSidebar({
     workspaceNavigation.workspaces,
     planTierByWorkspaceId,
   ]);
+  const localWorkspaceMenu = useLocalWorkspaceMenu({
+    currentWorkspaceId: resolvedWorkspaceId || null,
+    cloudWorkspaces: multiWorkspaceAvailable ? listedWorkspaces : null,
+  });
+  const workspaces = localWorkspaceMenu.enabled ? localWorkspaceMenu.workspaces : listedWorkspaces;
 
   const handleHomeClicked = useCallback(() => {
     if (!workspaceSlug) return;
@@ -4936,44 +5125,15 @@ export function LoroAppSidebar({
     setBugReportDialogOpen(true);
   }, [closeMobileDrawer, setBugReportDialogOpen]);
 
-  const handleDismissUpdateBanner = useCallback(() => {
-    if (!updateBanner) return;
-    if (updateBanner.stage === 'downloading') {
-      setDismissedDownloadingVersion(updateBanner.version);
-      return;
-    }
-    setDismissedUpdaterVersion(updateBanner.version);
-    try {
-      localStorage.setItem('lody:dismissedUpdaterVersion', updateBanner.version);
-    } catch {
-      // Ignore storage errors
-    }
-  }, [updateBanner]);
-
-  const handleOpenChangelogSite = useCallback(() => {
-    void openExternalUrl(getChangelogUrl(resolvedLanguage));
-  }, [resolvedLanguage]);
-
-  const handleApplyDownloadedUpdate = useCallback(async () => {
-    if (!isElectron || typeof window === 'undefined') return;
-    if (!getIpcServices()) {
-      return;
-    }
-
-    setIsInstallingUpdate(true);
-    const result = await getIpcServices()!.updater.quitAndInstall();
-    if (result.ok) {
-      return;
-    }
-
-    setIsInstallingUpdate(false);
-    toast.error(
-      result.error ??
-        t('sidebar.updateReady.installFailed', 'Failed to restart and install update.')
-    );
-  }, [t]);
-
-  const handleWorkspaceSelected = workspaceNavigation.select;
+  const { open: openOtherKindOfWorkspace } = localWorkspaceMenu;
+  const { select: selectWorkspace } = workspaceNavigation;
+  const handleWorkspaceSelected = useCallback(
+    (id: string) => {
+      if (openOtherKindOfWorkspace(id)) closeMobileDrawer();
+      else selectWorkspace(id);
+    },
+    [closeMobileDrawer, openOtherKindOfWorkspace, selectWorkspace]
+  );
 
   const labels: Partial<LoroSidebarLabels> = useMemo(() => {
     return {
@@ -5009,35 +5169,6 @@ export function LoroAppSidebar({
       },
     };
   }, [t, filterLabels]);
-
-  const sidebarBottomFloatingContent = useMemo(() => {
-    if (!isElectron) return null;
-    if (!updateBanner) return null;
-    const dismissedVersion =
-      updateBanner.stage === 'downloading' ? dismissedDownloadingVersion : dismissedUpdaterVersion;
-    if (dismissedVersion === updateBanner.version) return null;
-
-    return (
-      <SidebarUpdateBanner
-        stage={updateBanner.stage}
-        version={updateBanner.version}
-        percent={updateBanner.percent}
-        isRestarting={isInstallingUpdate}
-        onViewChangelog={() => setIsChangelogOpen(true)}
-        onRestart={() => {
-          void handleApplyDownloadedUpdate();
-        }}
-        onLater={handleDismissUpdateBanner}
-      />
-    );
-  }, [
-    dismissedDownloadingVersion,
-    dismissedUpdaterVersion,
-    handleApplyDownloadedUpdate,
-    handleDismissUpdateBanner,
-    isInstallingUpdate,
-    updateBanner,
-  ]);
 
   const githubWorktreesLabel = useMemo(() => t('sidebar.repositories', 'Repositories'), [t]);
   const githubWorktreesSessions = useMemo(
@@ -5118,6 +5249,7 @@ export function LoroAppSidebar({
       onRenameSession={handleRenameSession}
       onSetSessionParentConversation={handleSetSessionParentConversation}
       onTogglePinSession={handleTogglePinSession}
+      pinSectionMenu={workspacePinSectionMenu}
       onCopySessionUrl={handleCopySessionUrl}
       onShareSessionWithTeam={handleRequestShareSession}
       onToggleChatsCollapsed={handleToggleChatsCollapsed}
@@ -5151,6 +5283,7 @@ export function LoroAppSidebar({
       onArchiveProjectGroupChats: handleArchiveProjectChats,
       onMoveProjectGroup: isMobile ? undefined : handleMoveProjectGroup,
       onEditRepoProject: handleEditRepoProject,
+      onViewRepoPullRequests: handleViewRepoPullRequests,
       onArchiveRepoChats: handleArchiveProjectChats,
       isLoading: githubWorktreesSectionCollapsed ? false : sessionsListLoading,
       selectedSessionId: selectedSessionId,
@@ -5163,6 +5296,7 @@ export function LoroAppSidebar({
       onRenameSession: handleRenameSession,
       onSetSessionParentConversation: handleSetSessionParentConversation,
       onTogglePinSession: handleTogglePinSession,
+      pinSectionMenu: workspacePinSectionMenu,
       onCopySessionUrl: handleCopySessionUrl,
       onShareSessionWithTeam: handleRequestShareSession,
       onToggleRepoCollapsed: handleToggleRepoCollapsed,
@@ -5186,6 +5320,7 @@ export function LoroAppSidebar({
       handleSetSessionParentConversation,
       handleRequestShareSession,
       handleTogglePinSession,
+      workspacePinSectionMenu,
       handleMoveRepo,
       handleNavigateToNewSession,
       handleOpenTaskPullRequest,
@@ -5193,6 +5328,7 @@ export function LoroAppSidebar({
       handleToggleRepoCollapsed,
       handleArchiveProjectChats,
       handleEditRepoProject,
+      handleViewRepoPullRequests,
       handleMoveProjectGroup,
       handleNewInProjectGroup,
       handleOpenProjectGroupSettings,
@@ -5485,7 +5621,6 @@ export function LoroAppSidebar({
     workspaceSlug ??
     activeOrganization?.name ??
     t('organization.workspace', 'Workspace');
-  const resolvedWorkspaceId = expectedWorkspaceId ?? workspaceId ?? '';
   const handleOpenBillingFromPromo = useCallback(() => {
     closeMobileDrawer();
     openSettings('billing');
@@ -5519,11 +5654,13 @@ export function LoroAppSidebar({
           ).className
         )}
         workspaceName={resolvedWorkspaceName}
-        userEmail={user?.email ?? ''}
+        userEmail={localWorkspaceMenu.account ?? user?.email ?? ''}
         workspaces={workspaces}
         currentWorkspaceId={resolvedWorkspaceId}
         scrollStateKey={workspaceSlug}
-        workspaceSwitcherEnabled={multiWorkspaceAvailable}
+        workspaceSwitcherEnabled={multiWorkspaceAvailable || localWorkspaceMenu.enabled}
+        workspaceMenuItems={localWorkspaceMenu.menuItems}
+        workspaceCloudActionsEnabled={multiWorkspaceAvailable}
         connectionUiState={connectionUiState}
         offlineDetail={<E2eeOfflineSummary workspaceId={resolvedWorkspaceId} />}
         workspaceSyncing={sessionsListLoading}
@@ -5531,7 +5668,37 @@ export function LoroAppSidebar({
         // Traffic lights auto-hide in native fullscreen — drop the reserved
         // header inset so the sidebar's first row aligns with the top bar.
         isElectronMacOS={isElectronMacOS && !isElectronFullscreen}
-        activeNav={activeNav}
+        activeNav={
+          activeNav === 'bot' ||
+          (selectedBotId !== null &&
+            primaryBot !== null &&
+            (selectedBotId === primaryBot.id || selectedBotId === primaryBot.activeSessionId))
+            ? 'bot'
+            : activeNav
+        }
+        botBadge={botBadgeCount}
+        botName={primaryBot?.name ?? null}
+        botAvatarUrl={primaryBot?.avatarUrl ?? null}
+        hasBot={Boolean(primaryBot)}
+        specialistBotsSlot={
+          botModeEnabled ? (
+            <SidebarSpecialistBotsSection
+              items={specialistBotItems}
+              sharedItems={sharedBotItems}
+              selectedSessionId={selectedBotId}
+              onSelectBot={(botId) => {
+                if (!workspaceSlug) return;
+                closeMobileDrawer();
+                void router.navigate({
+                  to: '/$workspaceName/bots/$botId',
+                  params: { workspaceName: workspaceSlug, botId },
+                });
+              }}
+              onCreateBot={() => setSpecialistBotDialog({ open: true, mode: 'create' })}
+              onEditBot={(botId) => setSpecialistBotDialog({ open: true, mode: 'edit', botId })}
+            />
+          ) : undefined
+        }
         topContent={
           <>
             <E2eeDeviceRequestsButton {...stylex.props(themeStyles.glyph)} />
@@ -5541,7 +5708,8 @@ export function LoroAppSidebar({
         desktopFilterAction={sidebarFilterMenu ?? undefined}
         afterSessionListContent={sidebarChatsContent ?? undefined}
         bottomFloatingContent={
-          sidebarBottomFloatingContent ??
+          desktopUpdate.bottomFloatingBanner ??
+          localWorkspaceMenu.card ??
           (!isMobile && resolvedWorkspaceId ? (
             <SidebarPromoBannerHost
               workspaceId={resolvedWorkspaceId}
@@ -5549,6 +5717,7 @@ export function LoroAppSidebar({
             />
           ) : undefined)
         }
+        footerLeadingAction={desktopUpdate.footerAction}
         labels={labels}
         sessionListProps={sidebarSessionListProps}
         organizeMode={organizeMode}
@@ -5609,6 +5778,7 @@ export function LoroAppSidebar({
         onWorkspaceSelected={handleWorkspaceSelected}
         onCreateWorkspaceClicked={handleCreateWorkspaceClicked}
         onHomeClicked={handleHomeClicked}
+        onBotClicked={botModeEnabled ? handleBotClicked : undefined}
         onArchiveClicked={handleArchiveClicked}
         onSchedulesClicked={() => {
           if (workspaceSlug) {
@@ -5622,6 +5792,14 @@ export function LoroAppSidebar({
         onTodayClicked={() => {
           if (workspaceSlug) openToday({ workspaceSlug, sameWorkspace: true });
         }}
+        onPullRequestsClicked={() => {
+          if (!workspaceSlug) return;
+          closeMobileDrawer();
+          void router.navigate({
+            to: '/$workspaceName/prs',
+            params: { workspaceName: workspaceSlug },
+          });
+        }}
         onDocsClicked={handleDocsClicked}
         onGithubClicked={handleGithubClicked}
         onJoinCommunityClicked={handleJoinCommunityClicked}
@@ -5634,30 +5812,64 @@ export function LoroAppSidebar({
         onLinkRepoClicked={handleLinkRepoClicked}
         overlay={overlay}
       />
+      {localWorkspaceMenu.dialog}
 
       <SessionShareDialog
         open={showSessionSharing && pendingSessionShare != null}
         sessionTitle={pendingSessionShare?.title ?? defaultSessionTitle}
         state={showSessionSharing ? (pendingSessionShare?.sharing ?? null) : null}
-        isSharing={isSharingSession}
         onOpenChange={(open) => {
-          if (!open && !isSharingSession) setPendingSessionShare(null);
+          if (!open) setPendingSessionShare(null);
         }}
-        onConfirm={() => {
-          void handleConfirmSessionShare();
-        }}
+        onConfirm={handleConfirmSessionShare}
       />
 
-      {updateBanner ? (
-        <UpdateChangelogDialog
-          open={isChangelogOpen}
-          onOpenChange={setIsChangelogOpen}
-          version={updateBanner.version}
-          releaseDate={updaterState?.releaseDate}
-          notes={updateReleaseNotes}
-          onOpenChangelogSite={handleOpenChangelogSite}
+      {pinSectionActions ? (
+        <PinSectionNameDialog
+          target={
+            createSectionMoveItemId !== null
+              ? { kind: 'create', moveItemId: createSectionMoveItemId }
+              : null
+          }
+          onClose={() => setCreateSectionMoveItemId(null)}
+          onSubmit={async (name) => {
+            if (createSectionMoveItemId === null) return;
+            await pinSectionActions.onCreateSection(name, createSectionMoveItemId);
+          }}
         />
       ) : null}
+
+      {botModeEnabled && specialistBotDialog.open ? (
+        <Suspense fallback={null}>
+          <LazySpecialistBotDialog
+            open
+            onOpenChange={(nextOpen) => {
+              if (!nextOpen) setSpecialistBotDialog({ open: false });
+            }}
+            mode={specialistBotDialog.mode}
+            editBot={editingSpecialistBot}
+            preferredMachineId={primaryBot?.machineId ?? null}
+            onCreated={(newBotId) => {
+              if (!workspaceSlug) return;
+              closeMobileDrawer();
+              void router.navigate({
+                to: '/$workspaceName/bots/$botId',
+                params: { workspaceName: workspaceSlug, botId: newBotId },
+              });
+            }}
+            onArchived={(archivedBotId) => {
+              if (selectedBotId === archivedBotId && workspaceSlug) {
+                void router.navigate({
+                  to: '/$workspaceName/chat',
+                  params: { workspaceName: workspaceSlug },
+                });
+              }
+            }}
+          />
+        </Suspense>
+      ) : null}
+
+      {desktopUpdate.changelogDialog}
     </FocusScope>
   );
 }

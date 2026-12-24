@@ -42,11 +42,7 @@ import { useLatestRef } from '@/hooks/use-latest-ref';
 import { CSS as DndCss } from '@dnd-kit/utilities';
 import { useTranslation } from 'react-i18next';
 import { Eye, EyeOff, FolderPlus, Pencil, SquarePen, Trash2 } from 'lucide-react';
-import { Button } from '@lody/ui/button';
-import { Input } from '@lody/ui/input';
-import { PIN_SECTION_NAME_MAX_LENGTH } from '@lody/shared';
 import { createPortal } from 'react-dom';
-import { Dialog } from '@/ui/dialog';
 import {
   PINNED_DROP_FLIGHT_MS,
   PINNED_DROP_WAIT_MS,
@@ -75,13 +71,15 @@ import {
 } from './pinned-rows-dnd';
 import { Menu } from '@/ui/menu';
 import { Tooltip } from '@lody/ui/tooltip';
-import { toast } from '@/lib/toast';
-import { isImeComposingKeyboardEvent } from '@/lib/ime';
 import { resolveSidebarRowParentId } from '@/lib/session-opened-by-tree';
+import {
+  PinSectionNameDialog,
+  type PinSectionNameDialogTarget,
+  type SidebarPinSectionMenu,
+} from './pin-section-menu';
 import {
   pinnedDropIndexAt,
   SidebarUpdatedSessionList,
-  type SidebarPinSectionMenu,
   type SidebarUpdatedSessionListProps,
 } from './sidebar-updated-session-list';
 import type { SidebarUpdatedItem } from './sidebar-updated-session-list';
@@ -162,10 +160,6 @@ export type SidebarPinnedSectionsProps = {
   className?: string;
 };
 
-type NameDialogTarget =
-  | { kind: 'create'; moveItemId?: string }
-  | { kind: 'rename'; sectionId: string; initialName: string };
-
 /**
  * The pinned area: the default section, then the user's sections in their
  * stored order. Each section is one manually ordered list with its own fold.
@@ -190,7 +184,7 @@ export const SidebarPinnedSections = memo(function SidebarPinnedSections({
   className,
 }: SidebarPinnedSectionsProps) {
   const { t } = useTranslation();
-  const [nameDialog, setNameDialog] = useState<NameDialogTarget | null>(null);
+  const [nameDialog, setNameDialog] = useState<PinSectionNameDialogTarget | null>(null);
 
   // Section ids and names only: `sections` is rebuilt on every session update,
   // and anything handed to memoized rows must not change with it.
@@ -991,84 +985,6 @@ function PinSectionMenuItems({
   );
 }
 
-function PinSectionNameDialog({
-  target,
-  onClose,
-  onSubmit,
-}: {
-  target: NameDialogTarget | null;
-  onClose: () => void;
-  onSubmit: (name: string) => Promise<void>;
-}) {
-  const { t } = useTranslation();
-  const initialName = target?.kind === 'rename' ? target.initialName : '';
-  const [draft, setDraft] = useState(initialName);
-  const [saving, setSaving] = useState(false);
-  const [openFor, setOpenFor] = useState<NameDialogTarget | null>(null);
-  if (target !== openFor) {
-    // Reset the field whenever the dialog opens for a new target.
-    setOpenFor(target);
-    setDraft(initialName);
-    setSaving(false);
-  }
-  const name = draft.trim();
-  const submit = async () => {
-    if (!name || saving) return;
-    try {
-      setSaving(true);
-      await onSubmit(name);
-      onClose();
-    } catch (error: unknown) {
-      toast.error(error instanceof Error ? error.message : String(error));
-    } finally {
-      setSaving(false);
-    }
-  };
-  return (
-    <Dialog.Root
-      open={target !== null}
-      onOpenChange={(open) => {
-        if (!open && !saving) onClose();
-      }}
-    >
-      <Dialog.Content xstyle={sectionStyles.nameDialog}>
-        <Dialog.Header xstyle={sectionStyles.nameDialogHeader}>
-          <Dialog.Title>
-            {target?.kind === 'rename'
-              ? t('sidebar.pinSections.renameTitle', 'Rename Section')
-              : t('sidebar.pinSections.createTitle', 'New Section')}
-          </Dialog.Title>
-        </Dialog.Header>
-        <div {...stylex.props(sectionStyles.nameDialogBody)}>
-          <Input
-            autoFocus
-            value={draft}
-            disabled={saving}
-            maxLength={PIN_SECTION_NAME_MAX_LENGTH}
-            placeholder={t('sidebar.pinSections.namePlaceholder', 'Section name')}
-            aria-label={t('sidebar.pinSections.namePlaceholder', 'Section name')}
-            onChange={(event) => setDraft(event.target.value)}
-            onKeyDown={(event) => {
-              if (event.key === 'Enter' && !isImeComposingKeyboardEvent(event)) {
-                event.preventDefault();
-                void submit();
-              }
-            }}
-          />
-        </div>
-        <Dialog.Footer xstyle={sectionStyles.nameDialogFooter}>
-          <Button variant="secondary" size="small" onClick={onClose} disabled={saving}>
-            {t('common.cancel', 'Cancel')}
-          </Button>
-          <Button size="small" onClick={() => void submit()} disabled={saving || !name}>
-            {t('common.save', 'Save')}
-          </Button>
-        </Dialog.Footer>
-      </Dialog.Content>
-    </Dialog.Root>
-  );
-}
-
 const sectionStyles = stylex.create({
   hiddenRowsHint: {
     display: 'flex',
@@ -1098,28 +1014,6 @@ const sectionStyles = stylex.create({
     backgroundColor: uiColors.elevatedBackground,
   },
   visibilityMenu: { minWidth: '200px' },
-  nameDialog: {
-    maxWidth: '24rem',
-    gap: 0,
-    overflow: 'hidden',
-    padding: { default: 0, '@media (min-width: 640px)': 0 },
-  },
-  nameDialogHeader: {
-    paddingInline: { default: appSpace[4], '@media (min-width: 640px)': appSpace[5] },
-    paddingBlock: appSpace[4],
-    paddingRight: { default: appSpace[12], '@media (min-width: 640px)': appSpace[12] },
-    textAlign: 'start',
-  },
-  nameDialogTitle: { fontSize: uiText.bodySize, lineHeight: uiText.bodyLeading },
-  nameDialogBody: {
-    paddingInline: { default: appSpace[4], '@media (min-width: 640px)': appSpace[5] },
-    paddingBlock: appSpace[4],
-  },
-  nameDialogFooter: {
-    backgroundColor: uiColors.secondaryBackground,
-    paddingInline: { default: appSpace[4], '@media (min-width: 640px)': appSpace[5] },
-    paddingBlock: appSpace[3],
-  },
 });
 
 const pinStyles = stylex.create({

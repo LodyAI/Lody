@@ -11,6 +11,8 @@ export type ShortcutCommandId =
   | 'workspace.openSettings'
   | 'session.new'
   | 'today.open'
+  | 'inbox.toggle'
+  | 'prs.open'
   | 'session.archiveCurrent'
   | 'sidebar.toggle'
   | 'session.toggleCurrentPinned'
@@ -76,6 +78,8 @@ export const COMMAND_SHORTCUTS: Record<ShortcutCommandId, CommandKeybindings> = 
   // preventDefault), unlike ⌘D (bookmark; duplicate-line in editors) or ⌘⌥D (macOS
   // Dock toggle; AltGr+D on Windows layouts).
   'today.open': ['Mod+Shift+d'],
+  'inbox.toggle': ['Mod+Shift+a'],
+  'prs.open': [],
   'session.archiveCurrent': ['Mod+Alt+a'],
   'sidebar.toggle': ['Mod+b'],
   'session.toggleCurrentPinned': ['Mod+Alt+p'],

@@ -1,3 +1,4 @@
+import { useConfirmedForm } from '@/hooks/use-confirmed-form';
 import { control } from '@lody/ui/tokens/scales.stylex';
 import { useEffect, useRef, useState, type KeyboardEvent, type ReactNode } from 'react';
 import { useTranslation } from 'react-i18next';
@@ -33,7 +34,11 @@ import { MobileDeleteWorkspaceSheet } from '@/components/mobile/mobile-delete-wo
 import { AvatarEditor } from '../settings/avatar-editor';
 import { ChangePasswordButton } from '../settings/change-password-button';
 import { LinkedAccountsList } from '../settings/linked-accounts-list';
-import { InviteMemberDialog, type InviteMemberRole } from '../settings/invite-member-dialog';
+import {
+  InviteMemberDialog,
+  type InviteDraft,
+  type InviteMemberRole,
+} from '../settings/invite-member-dialog';
 import type { AccountSettingsPureProps } from '../settings/account-setting-pure';
 // The theme tokens are imported by path, not by the `@/` alias: the StyleX
 // compiler links a theme file on its own and does not follow bundler aliases.
@@ -440,9 +445,12 @@ export function MobileAccountSettings({
   const fold = settingsFold;
 
   const [inviteDialogOpen, setInviteDialogOpen] = useState(false);
+  const inviteDialogOpenRef = useRef(inviteDialogOpen);
+  inviteDialogOpenRef.current = inviteDialogOpen;
+  const [failedInvite, setFailedInvite] = useState<InviteDraft | null>(null);
+  const saveForm = useConfirmedForm();
   const [deleteUserDialogOpen, setDeleteUserDialogOpen] = useState(false);
   const [userToDelete, setUserToDelete] = useState<string | null>(null);
-  const [inviting, setInviting] = useState(false);
   const [pendingInvitations, setPendingInvitations] = useState(initialPendingInvitations);
   const [cancellingInvitationIds, setCancellingInvitationIds] = useState<Set<string>>(
     () => new Set()
@@ -455,8 +463,6 @@ export function MobileAccountSettings({
   const [deleteBlockedDialogOpen, setDeleteBlockedDialogOpen] = useState(false);
   const [deleteAccountDialogOpen, setDeleteAccountDialogOpen] = useState(false);
   const [deleteAccountConfirmText, setDeleteAccountConfirmText] = useState('');
-  const [isDeletingAccount, setIsDeletingAccount] = useState(false);
-  const [isLeaving, setIsLeaving] = useState(false);
   const [workspaceNameDraft, setWorkspaceNameDraft] = useState(organization.name);
   const [workspaceNameBaseline, setWorkspaceNameBaseline] = useState(organization.name);
   const [isEditingWorkspaceName, setIsEditingWorkspaceName] = useState(false);
@@ -702,17 +708,24 @@ export function MobileAccountSettings({
     }
   };
 
-  const handleInviteMember = async (email: string, invitedRole: InviteMemberRole) => {
-    setInviting(true);
-    try {
-      const result = await onInviteMember(email, invitedRole);
-      if (result) {
-        setPendingInvitations((prev) => [...prev, result]);
-        setInviteDialogOpen(false);
+  const handleInviteMember = (email: string, invitedRole: InviteMemberRole) => {
+    setInviteDialogOpen(false);
+    void saveForm(
+      async () => {
+        const result = await onInviteMember(email, invitedRole);
+        if (result) setPendingInvitations((prev) => [...prev, result]);
+      },
+      {
+        pendingTitle: t('common.inviting'),
+        failureTitle: t('workspace.invite.error'),
+        reopen: () => {
+          if (inviteDialogOpenRef.current) return false;
+          setFailedInvite({ email, role: invitedRole });
+          setInviteDialogOpen(true);
+          return true;
+        },
       }
-    } finally {
-      setInviting(false);
-    }
+    );
   };
 
   const handleRemoveMember = async () => {
@@ -1404,28 +1417,16 @@ export function MobileAccountSettings({
               </AlertDialog.Description>
             </AlertDialog.Header>
             <AlertDialog.Footer>
-              <AlertDialog.Cancel disabled={Boolean(revokingCliApiKeyId)}>
-                {t('common.cancel')}
-              </AlertDialog.Cancel>
+              <AlertDialog.Cancel>{t('common.cancel')}</AlertDialog.Cancel>
               <AlertDialog.Action
                 onClick={() => {
-                  void (async () => {
-                    if (!cliApiKeyToRevoke) return;
-                    await onRevokeCliApiKey?.(cliApiKeyToRevoke.id);
-                    setCliApiKeyToRevoke(null);
-                  })();
+                  setCliApiKeyToRevoke(null);
+                  if (cliApiKeyToRevoke) void onRevokeCliApiKey?.(cliApiKeyToRevoke.id);
                 }}
-                disabled={!cliApiKeyToRevoke || Boolean(revokingCliApiKeyId)}
+                disabled={!cliApiKeyToRevoke}
                 xstyle={[styles.destructiveConfirm, styles.dangerConfirmLabel]}
               >
-                {revokingCliApiKeyId ? (
-                  <Spinner
-                    diameter="calc(var(--spacing) * 3.5)"
-                    className={stylex.props(styles.pendingActionSpacing).className}
-                  />
-                ) : (
-                  <Trash2 {...stylex.props(styles.buttonIcon)} />
-                )}
+                <Trash2 {...stylex.props(styles.buttonIcon)} />
                 {t('settings.account.cliAuth.revokeConfirmButton')}
               </AlertDialog.Action>
             </AlertDialog.Footer>
@@ -1436,17 +1437,18 @@ export function MobileAccountSettings({
       {/* Invite Dialog.Root */}
       <InviteMemberDialog
         open={inviteDialogOpen}
-        onOpenChange={setInviteDialogOpen}
+        onOpenChange={(open) => {
+          setInviteDialogOpen(open);
+          if (!open) setFailedInvite(null);
+        }}
         workspaceName={organization.name}
         memberLimit={memberLimit}
         memberLimitReached={memberLimitReached}
         billingUiAvailable={billingUiAvailable}
         hasAdminPermission={hasAdminPermission}
         seatPreview={seatPreview}
-        inviting={inviting}
-        onInvite={(email, invitedRole) => {
-          void handleInviteMember(email, invitedRole);
-        }}
+        initial={failedInvite}
+        onInvite={handleInviteMember}
       />
 
       {/* Remove Member Dialog.Root */}
@@ -1488,33 +1490,15 @@ export function MobileAccountSettings({
             </AlertDialog.Description>
           </AlertDialog.Header>
           <AlertDialog.Footer>
-            <AlertDialog.Cancel disabled={isLeaving}>{t('common.cancel')}</AlertDialog.Cancel>
+            <AlertDialog.Cancel>{t('common.cancel')}</AlertDialog.Cancel>
             <AlertDialog.Action
               onClick={() => {
-                void (async () => {
-                  setIsLeaving(true);
-                  try {
-                    await onLeaveOrganization();
-                  } finally {
-                    setIsLeaving(false);
-                    setLeaveDialogOpen(false);
-                  }
-                })();
+                setLeaveDialogOpen(false);
+                void onLeaveOrganization();
               }}
-              disabled={isLeaving}
               xstyle={[styles.destructiveConfirm, styles.dangerConfirmLabel]}
             >
-              {isLeaving ? (
-                <>
-                  <Spinner
-                    diameter="calc(var(--spacing) * 4)"
-                    className={stylex.props(styles.pendingAccountDeletionSpacing).className}
-                  />
-                  {t('common.processing')}
-                </>
-              ) : (
-                t('workspace.danger.leaveWorkspace.confirmButton')
-              )}
+              {t('workspace.danger.leaveWorkspace.confirmButton')}
             </AlertDialog.Action>
           </AlertDialog.Footer>
         </AlertDialog.Content>
@@ -1553,9 +1537,6 @@ export function MobileAccountSettings({
       <Dialog.Root
         open={deleteAccountDialogOpen}
         onOpenChange={(open) => {
-          if (isDeletingAccount) {
-            return;
-          }
           setDeleteAccountDialogOpen(open);
           if (!open) {
             setDeleteAccountConfirmText('');
@@ -1599,42 +1580,20 @@ export function MobileAccountSettings({
                 setDeleteAccountDialogOpen(false);
                 setDeleteAccountConfirmText('');
               }}
-              disabled={isDeletingAccount}
             >
               {t('common.cancel')}
             </Button>
             <Button
               variant="destructive"
               onClick={() => {
-                void (async () => {
-                  if (deleteAccountConfirmText !== currentUser?.email) {
-                    return;
-                  }
-                  setIsDeletingAccount(true);
-                  try {
-                    await onDeleteAccount();
-                  } catch {
-                    setIsDeletingAccount(false);
-                  }
-                })();
+                if (deleteAccountConfirmText !== currentUser?.email) return;
+                setDeleteAccountDialogOpen(false);
+                setDeleteAccountConfirmText('');
+                void onDeleteAccount();
               }}
-              disabled={
-                isDeletingAccount ||
-                !currentUser?.email ||
-                deleteAccountConfirmText !== currentUser?.email
-              }
+              disabled={!currentUser?.email || deleteAccountConfirmText !== currentUser?.email}
             >
-              {isDeletingAccount ? (
-                <>
-                  <Spinner
-                    diameter="calc(var(--spacing) * 4)"
-                    className={stylex.props(styles.pendingAccountDeletionSpacing).className}
-                  />
-                  {t('common.processing')}
-                </>
-              ) : (
-                t('settings.account.accountDeletion.confirmButton')
-              )}
+              {t('settings.account.accountDeletion.confirmButton')}
             </Button>
           </Dialog.Footer>
         </Dialog.Content>

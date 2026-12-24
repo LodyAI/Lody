@@ -71,6 +71,7 @@ export function SessionRelationCard({
   actionLabel,
   onAction,
   icon: Icon = GitBranchPlus,
+  leading,
   actionIcon: ActionIcon = ArrowUpRight,
   className,
   xstyle,
@@ -83,6 +84,7 @@ export function SessionRelationCard({
   actionLabel: string;
   onAction?: () => void;
   icon?: ElementType<{ className?: string }>;
+  leading?: ReactNode;
   actionIcon?: ElementType<{ className?: string }>;
   className?: string;
   xstyle?: stylex.StyleXStyles;
@@ -104,7 +106,7 @@ export function SessionRelationCard({
         aria-label={`${actionLabel}: ${sessionTitle}`}
         {...stylex.props(styles.action)}
       >
-        <Icon {...stylex.props(styles.icon)} aria-hidden="true" />
+        {leading ?? <Icon {...stylex.props(styles.icon)} aria-hidden="true" />}
         <span {...stylex.props(styles.label)}>{label}</span>
         <span {...stylex.props(styles.title)}>{sessionTitle}</span>
         {detail ? <span {...stylex.props(styles.detail)}>· {detail}</span> : null}

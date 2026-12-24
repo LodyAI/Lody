@@ -38,5 +38,5 @@ Provider 配置页展示现有标题模型、推理和权限选项。非空的�
 
 ## 证据
 
-- [Core](../packages/acp-extension-core/README.md#automatic-session-titles)
+- [Core](../packages/acp-extension-core/README.md#agent-capabilities-lodyextensioncapabilities)
 - [CLI 实现](../apps/cli/src/agent/README.md#session-titles)

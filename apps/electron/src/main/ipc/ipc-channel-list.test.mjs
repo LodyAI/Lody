@@ -299,6 +299,7 @@ void test('privileged IPC rejects browser views, iframes and unknown windows bef
     ['e2ee', 'E2eeIpc', { installE2eePowerLifecycle: () => {} }],
     ['image', 'ImageIpc'],
     ['local-projects', 'LocalProjectsIpc'],
+    ['local-workspaces', 'LocalWorkspacesIpc'],
     ['loro', 'LoroIpc'],
     ['machine-rpc', 'MachineRpcIpc'],
     ['notifications', 'NotificationsIpc'],

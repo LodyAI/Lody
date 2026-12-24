@@ -34,6 +34,10 @@ import {
   type AgentRoleMentionItem,
 } from '@/components/mentions/mention-agent-role-source';
 import {
+  selectBotMentionCandidates,
+  type BotMentionItem,
+} from '@/components/mentions/mention-bot-source';
+import {
   formatAttachmentMentionToken,
   selectAttachmentMentionCandidates,
   type ComposerAttachmentMentionItem,
@@ -61,7 +65,8 @@ export type MentionCategoryId =
   | 'command'
   | 'prompt_shortcut'
   | 'session'
-  | 'agent_role';
+  | 'agent_role'
+  | 'bot';
 
 export type MentionIcon =
   | 'attachment'
@@ -73,7 +78,8 @@ export type MentionIcon =
   | 'command'
   | 'prompt_shortcut'
   | 'session'
-  | 'agent_role';
+  | 'agent_role'
+  | 'bot';
 
 export type MentionCategoryStatus = 'ready' | 'loading' | 'error' | 'disabled';
 
@@ -208,6 +214,11 @@ export type MentionCategory = {
   /** When true, bare `@` pins this in-memory category's top candidates above category rows. */
   pinOnRoot?: boolean;
   /**
+   * When true, this category renders a side detail column on desktop and keeps
+   * the split-frame width reserved during loading, empty, or filtered-empty states.
+   */
+  hasDetail?: boolean;
+  /**
    * Candidates for a term inside this category. Lazy on purpose: ranking the
    * file index is the expensive one, and a query aimed at another category
    * must not pay for it. `limit` is passed down to the source so the aggregate
@@ -254,6 +265,36 @@ export type MentionMenuView =
       term: string;
       candidates: MentionCandidate[];
     };
+
+function findEnabledFileCategory(
+  categories: readonly MentionCategory[]
+): MentionCategory | undefined {
+  return categories.find((entry) => entry.id === 'file' && entry.status !== 'disabled');
+}
+
+/**
+ * Resolve the parent step for a slash-containing `@` file query (`@src/a/b` ->
+ * `@src/a/` -> `@file:`, and `@file:src/a/b` -> `@src/a/` or `@file:`).
+ * Non-file namespaces such as `@issue:ui/mention` return `null`.
+ */
+export function resolveFilePathNavigateBack(
+  categories: readonly MentionCategory[],
+  trigger: string,
+  search: string
+): string | null {
+  if (trigger !== MENTION_TRIGGER) return null;
+  const fileCategory = findEnabledFileCategory(categories);
+  if (!fileCategory) return null;
+  const namespaced = parseMentionNamespaceSearch(search);
+  if (namespaced !== null && namespaced.namespace !== fileCategory.namespace) return null;
+  const pathTerm = namespaced ? namespaced.term : search;
+  if (!pathTerm.includes('/')) return null;
+  const trimmed = pathTerm.replace(/\/+$/, '');
+  const lastSlash = trimmed.lastIndexOf('/');
+  return lastSlash > 0
+    ? `${trigger}${trimmed.slice(0, lastSlash + 1)}`
+    : getCategoryNavigateText(fileCategory);
+}
 
 /** The drill-down text that opens a category's second level. */
 export function getCategoryNavigateText(category: Pick<MentionCategory, 'namespace'>): string {
@@ -323,6 +364,21 @@ export function selectMentionMenuView(
         category,
         term,
         candidates: category.status === 'disabled' ? [] : category.getCandidates(term),
+      };
+    }
+  }
+
+  // A slash-delimited query (`@src/components/mentions/` or `@src/foo`) is a
+  // file-path drill-down rather than a cross-category search: keep it in the
+  // Files level so the back header stays visible and rows drop redundant labels.
+  if (search.includes('/')) {
+    const fileCategory = findEnabledFileCategory(categories);
+    if (fileCategory) {
+      return {
+        level: 'category',
+        category: fileCategory,
+        term: search,
+        candidates: fileCategory.getCandidates(search),
       };
     }
   }
@@ -682,6 +738,57 @@ export function buildAgentRoleCandidates(
   );
 }
 
+export function buildBotCandidates(
+  items: readonly BotMentionItem[],
+  term: string,
+  labels: {
+    personalAssistantHint: (ownerName: string) => string;
+    teamBotHint: (ownerName?: string) => string;
+    myBotHint: string;
+    requiresApproval: string;
+    directChatAvailable: string;
+    ownerRowLabel: string;
+    botNameRowLabel: string;
+  },
+  limit?: number
+): MentionCandidate[] {
+  return selectBotMentionCandidates(items, term, limit).map((item) => {
+    const hint = item.isColleaguePrimary
+      ? labels.personalAssistantHint(item.ownerName ?? item.label)
+      : item.isSharedSpecialist
+        ? labels.teamBotHint(item.ownerName)
+        : labels.myBotHint;
+    const rows: Array<{ label: string; value: string }> = [];
+    if (item.ownerName) {
+      rows.push({ label: labels.ownerRowLabel, value: item.ownerName });
+    }
+    if (item.isColleaguePrimary && item.bot.name && item.bot.name !== item.label) {
+      rows.push({ label: labels.botNameRowLabel, value: item.bot.name });
+    }
+    return {
+      value: item.value,
+      label: item.slug,
+      insertText: `${MENTION_TRIGGER}${item.slug}`,
+      kind: 'bot',
+      icon: 'bot',
+      title: item.label,
+      hint,
+      detail: {
+        title: item.label,
+        meta: [
+          item.isColleaguePrimary
+            ? labels.requiresApproval
+            : item.isSharedSpecialist
+              ? labels.directChatAvailable
+              : labels.myBotHint,
+        ],
+        ...(item.bot.description ? { description: item.bot.description } : {}),
+        ...(rows.length > 0 ? { rows } : {}),
+      },
+    };
+  });
+}
+
 export function toCommandCandidate(
   command: AcpCommandSummary,
   slashRank?: SlashMatchRank
@@ -768,6 +875,9 @@ export type MentionCategorySources = {
   agentRole?: SourceState & {
     items: readonly AgentRoleMentionItem[];
   };
+  bot?: SourceState & {
+    items: readonly BotMentionItem[];
+  };
 };
 
 export type MentionSourceKey = keyof MentionCategorySources;
@@ -778,7 +888,7 @@ export type MentionSourceKey = keyof MentionCategorySources;
  */
 export function useMentionCategories(sources: MentionCategorySources): MentionCategory[] {
   const { t } = useTranslation();
-  const { attachment, file, issuePr, skill, command, promptShortcut, session, agentRole } =
+  const { attachment, file, issuePr, skill, command, promptShortcut, session, agentRole, bot } =
     sources;
 
   // Partitioned once: the cache holds both types, and re-splitting it inside
@@ -866,6 +976,7 @@ export function useMentionCategories(sources: MentionCategorySources): MentionCa
         directTrigger: SKILL_MENTION_TRIGGER,
         label: t('mention.category.skill.label', 'Skills'),
         icon: 'skill',
+        hasDetail: true,
         ...sourceCategoryFields('skill', skill),
         getCandidates: (term, limit) =>
           buildSkillCandidates(
@@ -915,6 +1026,7 @@ export function useMentionCategories(sources: MentionCategorySources): MentionCa
         namespace: 'role',
         label: t('mention.category.agentRole.label', 'Agent Roles'),
         icon: 'agent_role',
+        hasDetail: true,
         ...sourceCategoryFields('agentRole', agentRole),
         getCandidates: (term, limit) =>
           buildAgentRoleCandidates(agentRole.items, term, limit, (item) => {
@@ -924,6 +1036,39 @@ export function useMentionCategories(sources: MentionCategorySources): MentionCa
             const reason = t(AGENT_ROLE_UNAVAILABLE_REASON_KEYS[availability.reason]);
             return t('settings.agentRoles.unavailable.label', { reason });
           }),
+      });
+    }
+
+    if (bot?.enabled) {
+      categories.push({
+        id: 'bot',
+        namespace: 'bot',
+        label: t('mention.category.bot.label', 'Bots'),
+        icon: 'bot',
+        ...sourceCategoryFields('bot', bot),
+        getCandidates: (term, limit) =>
+          buildBotCandidates(
+            bot.items,
+            term,
+            {
+              personalAssistantHint: (ownerName) =>
+                t('mention.bot.personalAssistantHint', '{{name}}’s assistant', {
+                  name: ownerName,
+                }),
+              teamBotHint: (ownerName) =>
+                ownerName
+                  ? t('mention.bot.teamBotByOwnerHint', 'Team Bot · by {{name}}', {
+                      name: ownerName,
+                    })
+                  : t('mention.bot.teamBotHint', 'Team Bot'),
+              myBotHint: t('mention.bot.myBotHint', 'My Bot'),
+              requiresApproval: t('mention.bot.requiresApproval', 'Notify or request help'),
+              directChatAvailable: t('mention.bot.directChatAvailable', 'Team shared'),
+              ownerRowLabel: t('mention.bot.ownerLabel', 'Owner'),
+              botNameRowLabel: t('mention.bot.botNameLabel', 'Assistant'),
+            },
+            limit
+          ),
       });
     }
 
@@ -955,6 +1100,7 @@ export function useMentionCategories(sources: MentionCategorySources): MentionCa
   }, [
     attachment,
     agentRole,
+    bot,
     command,
     promptShortcut,
     file,

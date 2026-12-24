@@ -17,6 +17,7 @@ import {
   useHasSubConversations,
 } from '../src/components/sessions/sub-conversations-panel';
 import { sessionMetaCacheAtom } from '../src/atoms/doc-meta';
+import { toastManager } from '../src/lib/toast';
 import {
   CurrentSessionRelationsChip,
   SessionRelationsChip,
@@ -54,7 +55,7 @@ afterEach(async () => {
   cleanup = undefined;
 });
 
-it('requires confirmation, disables duplicate submits, and exposes restore only after the stop succeeds', async () => {
+it('requires confirmation, closes it at once, blocks duplicate submits, and exposes restore only after the stop succeeds', async () => {
   const container = document.createElement('div');
   document.body.append(container);
   const root = createRoot(container);
@@ -110,7 +111,11 @@ it('requires confirmation, disables duplicate submits, and exposes restore only 
   expect(accepted).toEqual([]);
   await act(async () => button('Stop all conversation collaboration').click());
   await act(async () => button('Confirm').click());
-  expect(button('Confirm').disabled).toBe(true);
+  // The confirmation is gone before the request settles; only its own trigger waits.
+  expect(
+    document.querySelector('[role="dialog"]:not([data-ending-style])')?.textContent
+  ).not.toContain('This will stop all conversations in the conversation tree.');
+  expect(button('Stop all conversation collaboration').disabled).toBe(true);
   expect(accepted).toEqual([]);
   await act(async () => {
     complete();
@@ -259,7 +264,7 @@ it('CurrentSessionRelationsChip hides the Parent… action in read-only views', 
   ).toBeDefined();
 });
 
-it('ParentConversationPickerDialog resolves root parent, filters invalid/search candidates, saves, and keeps errors visible', async () => {
+it('ParentConversationPickerDialog resolves root parent, filters invalid/search candidates, closes at once, and offers a failed save again', async () => {
   const container = document.createElement('div');
   document.body.append(container);
   const root = createRoot(container);
@@ -393,16 +398,23 @@ it('ParentConversationPickerDialog resolves root parent, filters invalid/search 
   });
   expect(candidateIds()).toEqual(['parent-b']);
 
-  // Failing save keeps dialog open and renders inline alert.
+  // A failing save closes too; its toast repeats the same choice.
+  const addToast = vi.spyOn(toastManager, 'add');
   shouldFail = true;
   await act(async () =>
     document.querySelector<HTMLButtonElement>('[data-parent-candidate-id="parent-b"]')!.click()
   );
-  expect(onClose).not.toHaveBeenCalled();
-  expect(document.querySelector('[role="alert"]')?.textContent).toContain('Permission denied');
+  expect(onClose).toHaveBeenCalledTimes(1);
+  const failure = addToast.mock.lastCall?.[0];
+  addToast.mockRestore();
+  expect(failure?.description).toBe('Permission denied');
+  shouldFail = false;
+  await act(async () => failure?.actionProps?.onClick?.({} as never));
+  expect(selections).toEqual([['target', 'parent-b']]);
+  selections.length = 0;
+  onClose.mockClear();
 
   // Successful detach and attach close the dialog with the expected target.
-  shouldFail = false;
   await act(async () => document.querySelector<HTMLButtonElement>('[data-parent-detach]')!.click());
   expect(selections).toEqual([['target', null]]);
   expect(onClose).toHaveBeenCalledTimes(1);

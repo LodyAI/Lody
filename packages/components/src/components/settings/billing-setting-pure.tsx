@@ -1,9 +1,4 @@
-import type {
-  MonthlyDiscount,
-  PromoCheckoutOffer,
-  ReferralCheckoutOffer,
-  ReferralPolicy,
-} from '@lody/cloud-api';
+import type { MonthlyDiscount, PromoCheckoutOffer } from '@lody/cloud-api';
 import { control, text as uiText } from '@lody/ui/tokens/scales.stylex';
 import { useState, type ReactNode } from 'react';
 import { useTranslation } from 'react-i18next';
@@ -24,12 +19,9 @@ import { PricingPageLink } from '../shared/pricing-page-link';
 import { FounderCallLink } from '../shared/founder-call-link';
 import { SubscribeConsentNotice } from '../shared/subscribe-consent-notice';
 import { CompactLinkRow, CompactRow, CompactSection } from './compact-layout';
+import { resolveCheckoutOffer, type CheckoutReferralOffer } from './checkout-offer';
 import { discountBadgeValues, resolvePromoCampaignName } from './discount-badge-values';
-import {
-  PromoOfferNotice,
-  ReferralCreditNotice,
-  ReferralOfferNotice,
-} from './referral-settings-pure';
+import { CheckoutOfferNotice, ReferralCreditNotice } from './referral-settings-pure';
 import { settingsSurface as surface } from './surface';
 import { settingContainerClass } from '.';
 import { settingsType as type } from './type.stylex';
@@ -446,15 +438,10 @@ export interface BillingSettingsViewProps {
   onViewInvoice?: (invoice: BillingInvoice) => void;
   onCancelExternalCheckout?: () => void;
   /**
-   * The server confirmed a first checkout now would get the referral discount.
-   * `onRemove` checks out at the regular price instead; absent once the
-   * workspace is bound to its referral.
+   * Normalized referral state for checkout confirmation (see `checkout-offer.ts`).
+   * Only `'eligible'` and `'bound'` variants grant a discount; bound variants never carry `onRemove`.
    */
-  referralOffer?: {
-    onRemove?: () => void;
-    policy?: ReferralPolicy;
-    retained?: ReferralCheckoutOffer['retained'];
-  } | null;
+  referralOffer?: CheckoutReferralOffer | null;
   /** The workspace's referral card, placed right under the plan. */
   referral?: ReactNode;
   /** Available referral credit (cents), spent on the first subscription payment. */
@@ -699,65 +686,31 @@ export function BillingSettingsView({
   const exchangePercent =
     interval === 'month' ? monthly?.exchangeOffer?.monthly : monthly?.exchangeOffer?.yearly;
   const monthlyPrice = formatUsd(overview.pricing.monthlyAmountCents);
-  const yearlyPerMonthPrice = formatUsd(Math.round(overview.pricing.yearlyAmountCents / 12));
   const selectedOfferLabel =
     interval === 'month' && overview.pricing.monthlyOfferKey ? t('billing.founderPrice') : null;
   const selectedOfferKey =
     interval === 'year' ? overview.pricing.yearlyOfferKey : overview.pricing.monthlyOfferKey;
   const promoOffer = overview.pricing.promo ?? null;
-  const promoPercent = !selectedOfferKey
-    ? interval === 'year'
-      ? (promoOffer?.yearlyDiscountPercent ?? 0)
-      : (promoOffer?.monthlyDiscountPercent ?? 0)
-    : 0;
-  const retainedPromoPercent =
-    !selectedOfferKey && promoOffer?.retained?.interval === interval
-      ? promoOffer.retained.discountPercent
-      : 0;
-  const effectivePromoPercent = promoPercent > 0 ? promoPercent : retainedPromoPercent;
-  const referralPercent =
-    referralOffer && !canScheduleAfterGift ? (referralOffer.policy?.discountPercent ?? 10) : 0;
-  const showPromoOffer =
-    effectivePromoPercent > 0 &&
-    (canScheduleAfterGift || !referralOffer || effectivePromoPercent > referralPercent);
-  const showReferralOffer =
-    !monthly &&
-    Boolean(referralOffer) &&
-    !selectedOfferKey &&
-    !canScheduleAfterGift &&
-    !showPromoOffer;
-  const activeFirstDiscountPercent = showPromoOffer
-    ? effectivePromoPercent
-    : showReferralOffer
-      ? (referralOffer?.policy?.discountPercent ?? 10)
-      : 0;
-  const regularPerSeatMonthPrice = interval === 'year' ? yearlyPerMonthPrice : monthlyPrice;
+  const checkoutOffer = resolveCheckoutOffer({
+    interval,
+    pricing: overview.pricing,
+    referralOffer,
+    blocksReferralDiscount: Boolean(monthly || canScheduleAfterGift),
+    blocksReferralNotice: canScheduleAfterGift,
+  });
+  const regularPerSeatMonthPrice = formatUsd(checkoutOffer.regularPerSeatMonthCents ?? 0);
   const discountedPerSeatMonthPrice =
-    activeFirstDiscountPercent > 0
-      ? formatUsd(
-          interval === 'year'
-            ? Math.round(
-                Math.round(
-                  (overview.pricing.yearlyAmountCents * (100 - activeFirstDiscountPercent)) / 100
-                ) / 12
-              )
-            : Math.round(
-                (overview.pricing.monthlyAmountCents * (100 - activeFirstDiscountPercent)) / 100
-              )
-        )
+    checkoutOffer.discountedPerSeatMonthCents !== null
+      ? formatUsd(checkoutOffer.discountedPerSeatMonthCents)
       : null;
   // Checkout takes one discount: credit pays toward a first payment with no other offer.
   // An open Checkout already holds its credit, so the notice is only for a new one.
-  const firstPaymentCents =
-    (interval === 'year'
-      ? overview.pricing.yearlyAmountCents
-      : overview.pricing.monthlyAmountCents) * Math.max(1, overview.seatCount);
+  const firstPaymentCents = checkoutOffer.regularCents * Math.max(1, overview.seatCount);
   const creditCents = Math.min(referralCreditCents, firstPaymentCents);
   const showReferralCredit =
     !monthly &&
     creditCents > 0 &&
-    !showPromoOffer &&
-    !showReferralOffer &&
+    checkoutOffer.discountPercent === 0 &&
     !selectedOfferKey &&
     !canScheduleAfterGift &&
     !checkoutInProgress;
@@ -1268,34 +1221,7 @@ export function BillingSettingsView({
               </Tabs.Panel>
             </Tabs.Root>
 
-            {showPromoOffer ? (
-              <PromoOfferNotice
-                interval={interval}
-                regularCents={
-                  interval === 'year'
-                    ? overview.pricing.yearlyAmountCents
-                    : overview.pricing.monthlyAmountCents
-                }
-                discountPercent={promoPercent}
-                policy={promoOffer?.policy}
-                retained={promoOffer?.retained}
-              />
-            ) : null}
-
-            {referralOffer && showReferralOffer ? (
-              <ReferralOfferNotice
-                interval={interval}
-                regularCents={
-                  interval === 'year'
-                    ? overview.pricing.yearlyAmountCents
-                    : overview.pricing.monthlyAmountCents
-                }
-                disabled={pendingAction !== null}
-                onRemove={referralOffer.onRemove}
-                policy={referralOffer.policy}
-                retained={referralOffer.retained}
-              />
-            ) : null}
+            <CheckoutOfferNotice notice={checkoutOffer.notice} disabled={pendingAction !== null} />
 
             {showReferralCredit ? (
               <ReferralCreditNotice
@@ -1340,7 +1266,6 @@ export function BillingSettingsView({
             <ul {...stylex.props(styles.perks)}>
               {[
                 t('billing.perkUnlimitedSessions'),
-                t('billing.perkUnlimitedTurns'),
                 t('billing.perkUnlimitedMembers'),
                 t('billing.perkSeatBilling'),
               ].map((perk) => (
@@ -1494,7 +1419,9 @@ export function BillingSettingsView({
                     event.key === 'Enter' &&
                     code.trim() &&
                     !redeemPending &&
-                    !checkoutInProgress
+                    !overview.subscriptionSetupPending &&
+                    !paymentProcessing &&
+                    !externalCheckoutPending
                   ) {
                     onRedeemCode(code.trim());
                   }
@@ -1507,7 +1434,13 @@ export function BillingSettingsView({
             <Button
               variant="secondary"
               size="small"
-              disabled={redeemPending || checkoutInProgress || !code.trim()}
+              disabled={
+                redeemPending ||
+                overview.subscriptionSetupPending ||
+                paymentProcessing ||
+                externalCheckoutPending ||
+                !code.trim()
+              }
               onClick={() => onRedeemCode(code.trim())}
             >
               {redeemPending ? <Spinner size="small" /> : null}

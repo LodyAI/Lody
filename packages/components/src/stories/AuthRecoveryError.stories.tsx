@@ -146,7 +146,6 @@ function RealWorkspace({ recovery }: { recovery?: ReactNode }) {
               <SidebarUpdateBanner
                 stage="downloaded"
                 version="1.4.2"
-                percent={null}
                 isRestarting={false}
                 onViewChangelog={fn()}
                 onRestart={fn()}

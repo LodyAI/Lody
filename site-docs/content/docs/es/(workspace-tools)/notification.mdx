@@ -1,6 +1,6 @@
 ---
 title: "Notificaciones"
-description: "Configura notificaciones de escritorio, navegador y push móvil en Lody para turnos finalizados, aprobaciones, preguntas y errores, además de la pausa automática de alertas en el teléfono mientras trabajas en el ordenador."
+description: "Configura notificaciones de escritorio, navegador y push móvil en Lody para turnos finalizados, aprobaciones, preguntas y errores, además de la pausa automática de alertas en el teléfono mientras Lody está abierto en el ordenador."
 ---
 
 # Notificaciones
@@ -14,7 +14,7 @@ Lody te avisa en escritorio, navegador y móvil cuando un agente de programació
 Tanto en la **App de escritorio** como en el **Navegador de escritorio**, abre **Configuración → Preferencias → Conversaciones**:
 
 - **Activar notificaciones:** Activa alertas de escritorio o navegador para actualizaciones de sesiones.
-- **Pausar notificaciones del teléfono mientras usas este ordenador:** Cuando está activada en escritorio, Lody silencia en tu teléfono las notificaciones push de tareas finalizadas mientras la app de escritorio de Lody tiene el foco, pero **sigue avisando en tu teléfono para solicitudes de aprobación y preguntas** que bloquean al agente.
+- **Pausar notificaciones en el teléfono mientras Lody esté abierto en este equipo:** Cuando está activada en escritorio, tu teléfono no recibe notificaciones push mientras la app de escritorio de Lody esté abierta, incluidas las solicitudes de aprobación y las preguntas. Se reanudan cuando el equipo entra en reposo, se bloquea o cierras Lody.
 
 En la **App móvil**, [instala Lody en iOS o Android](/es/docs/mobile) y activa las notificaciones push en **Configuración → Preferencias**.
 
@@ -22,9 +22,9 @@ En la **App móvil**, [instala Lody en iOS o Android](/es/docs/mobile) y activa 
 
 | Evento | Escritorio enfocado | Escritorio en segundo plano | Push móvil |
 | --- | --- | --- | --- |
-| **Turno finalizado** | Silencioso (visible en la ventana) | Notificación de escritorio / navegador | Alerta push (en pausa si **Pausar notificaciones del teléfono mientras usas este ordenador** está activo y el escritorio tiene el foco) |
-| **Aprobación necesaria** | Aviso de aprobación en la app | Notificación de escritorio / navegador | Alerta push (no se suprime por el foco del escritorio) |
-| **Pregunta del agente** | Aviso de pregunta en la app | Notificación de escritorio / navegador | Alerta push (no se suprime por el foco del escritorio) |
+| **Turno finalizado** | Silencioso (visible en la ventana) | Notificación de escritorio / navegador | Alerta push |
+| **Aprobación necesaria** | Aviso de aprobación en la app | Notificación de escritorio / navegador | Alerta push |
+| **Pregunta del agente** | Aviso de pregunta en la app | Notificación de escritorio / navegador | Alerta push |
 | **Fallo / error** | Aviso de error en la app | Notificación de escritorio / navegador | Alerta push |
 
 ## Configuración de permisos por plataforma

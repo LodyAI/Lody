@@ -18,7 +18,7 @@ Antes de empezar, completa el [Inicio rápido](/es/docs/quickstart) y prueba [Tu
 
 Mantén **una sesión = un cambio enfocado** (una corrección de bug, una refactorización o un PR/MR). Un alcance menor mantiene nítido el contexto del agente y acelera tus revisiones de diff.
 
-- **Captura en Today:** Anota ideas, pendientes y borradores en [Today](/es/docs/today) mientras trabajas. Cuando un elemento esté listo, selecciónalo y pulsa **Convertir en tarea**: Lody rellena el editor con el nodo y sus subnodos y reemplaza la nota por una mención de estado en vivo.
+- **Captura en Today:** Anota ideas, pendientes y borradores en [Today](/es/docs/today-notes) mientras trabajas. Cuando un elemento esté listo, selecciónalo y pulsa **Convertir en tarea**: Lody rellena el editor con el nodo y sus subnodos y reemplaza la nota por una mención de estado en vivo.
 - **Arranca en segundos con Atajos de prompt:** Para tareas recurrentes (triaje de bugs, auditorías de PR o listas de lanzamiento), escribe `/<slug>` en el editor para expandir un [Atajo de prompt](/es/docs/prompt-shortcuts) con referencias `@rol`, `$skill` y `@archivo` ya configuradas.
 
 </Step>
@@ -26,7 +26,7 @@ Mantén **una sesión = un cambio enfocado** (una corrección de bug, una refact
 
 ### 2. Paraleliza con Worktrees o delega a un Agent Team con `@rol`
 
-Lanza varias tareas independientes a la vez desde el inicio o mediante Sesión rápida (`Cmd/Ctrl+Shift+N`). Cada sesión Git obtiene su propio [worktree](/es/docs/worktrees) y rama aislados para que los agentes nunca se pisen los archivos.
+Lanza varias tareas independientes a la vez desde el inicio. Cada sesión de GitHub y GitLab obtiene su propio [worktree](/es/docs/worktrees) y rama aislados para que los agentes nunca se pisen los archivos. Un proyecto local usa su carpeta original de forma predeterminada: marca **Worktree** en el compositor antes de ejecutar tareas en paralelo.
 
 - **Funciona en todos tus entornos Git:** [GitHub](/es/docs/github), [GitLab](/es/docs/gitlab) y [Proyectos locales](/es/docs/local-project).
 - **Combina proveedores libremente:** ejecuta Claude Code en una refactorización, Codex en pruebas unitarias, Antigravity en ajustes de UI y Kimi Code en documentación, todo al mismo tiempo en el mismo espacio de trabajo.

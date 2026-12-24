@@ -552,6 +552,7 @@ async fn desktop_host_single_master_epoch_preemption_and_reverse_kek_passkey_aut
                 challenge_b64: "Y2hhbGxlbmdl".to_string(),
                 rp_id: "lody.ai".to_string(),
                 allow_credential_ids_b64: vec![],
+                ..Default::default()
             })
             .await
             .expect("passkey_assert");
@@ -1389,6 +1390,21 @@ async fn stdio_ndjson_duplex_and_binary_subprocess_roundtrip() {
     stdout.read_line(&mut buf).expect("read mcp resp");
     let mcp_resp: JsonRpcResponse = serde_json::from_str(buf.trim()).expect("parse mcp resp");
     assert!(mcp_resp.error.is_none());
+    let tools = mcp_resp.result.expect("mcp result")["tools"]
+        .as_array()
+        .expect("mcp tools array")
+        .clone();
+    let manage = tools
+        .iter()
+        .find(|t| t["name"] == "lody_session_manage")
+        .expect("lody_session_manage advertised");
+    assert!(
+        manage["description"]
+            .as_str()
+            .unwrap_or_default()
+            .contains("settle (only on explicit user request)"),
+        "app-server mcp/list-tools must gate settle on explicit user request"
+    );
 
     drop(stdin);
     let status = child.wait().expect("wait child");
@@ -2791,9 +2807,7 @@ async fn assembled_four_layer_agent_subsystem_toggle_and_t10_sorbet_gateway_e2e(
         encrypt_rpc_secret_v2,
     };
     use lody_engine::LoroEngineHub;
-    use lody_ports::{
-        DataPlaneDelta, DataPlaneRoom, DataPlaneSyncPort, MachineId, PortResult, UserId,
-    };
+    use lody_ports::{DataPlaneRoom, DataPlaneSyncPort, MachineId, PortResult, UserId};
     use lody_runtime::{
         E2eeLedgerDeviceRecord, E2eeWorkspaceTrustState, InMemoryE2eeWorkspaceTrust,
         sorbet_rpc_secret_context,
@@ -2973,7 +2987,7 @@ async fn assembled_four_layer_agent_subsystem_toggle_and_t10_sorbet_gateway_e2e(
 
     let workspace_id = WorkspaceId("ws-m1b-t10".to_string());
     let machine_id = MachineId("machine-m1b-1".to_string());
-    let hub = LoroEngineHub::in_memory(machine_id.clone());
+    let hub = LoroEngineHub::open_dir(dir.path(), machine_id.clone()).expect("open hub");
     let genesis = [0x11u8; 32];
     hub.configure_workspace_e2ee(&workspace_id, genesis, [0x09u8; 32], &[])
         .expect("configure workspace e2ee");
@@ -3442,31 +3456,27 @@ async fn assembled_four_layer_agent_subsystem_toggle_and_t10_sorbet_gateway_e2e(
     assert_eq!(file_resp.result.expect("res")["exists"], json!(true));
 
     // 8. Verify live T10 E2eeRemoteRpcGateway + rpc-secret v2 unseal inside AppServerState!
-    // Seed cfg-sorbet-1 directly into Machine Flock via `state.agent_subsystem.active_runtime()`.
-    let mut seed_flock =
-        flock::Flock::create(flock::FormatConfig::v1(), "seed-peer").expect("flock");
-    seed_flock
-        .put(
-            vec![json!("agentConfig"), json!("cfg-sorbet-1")],
+    // Save cfg-sorbet-1 into the encrypted workspace's private machine Agent store.
+    let saved_sorbet = hub
+        .control_machine_agents(
+            &workspace_id,
             json!({
-                "id": "cfg-sorbet-1",
-                "machineId": machine_id.0,
-                "cliType": "builtin",
-                "agentType": "sorbet",
-                "name": "Sorbet",
+                "action": "save",
+                "operationId": "00000000-0000-4000-8000-000000000901",
+                "expectedRevision": null,
+                "_now": 1_000,
+                "config": {
+                    "id": "cfg-sorbet-1",
+                    "machineId": machine_id.0,
+                    "cliType": "builtin",
+                    "agentType": "sorbet",
+                    "name": "Sorbet",
+                    "env": {},
+                },
             }),
-            None,
         )
-        .expect("put");
-    let bundle_val = serde_json::to_value(seed_flock.export_json(None, None, None)).expect("val");
-    hub.import_room_delta(
-        &workspace_id,
-        &DataPlaneRoom::FlockDoc {
-            flock_doc_id: format!("{}:mf:{}", workspace_id.0, machine_id.0),
-        },
-        DataPlaneDelta::FlockJson { bundle: bundle_val },
-    )
-    .expect("seed cfg-sorbet-1");
+        .expect("seed cfg-sorbet-1 in private store");
+    assert_eq!(saved_sorbet["ok"], json!(true), "{saved_sorbet}");
 
     let req_id = "req-m1b-sorbet-1";
     let method = "sorbet/providers-create";
@@ -7149,6 +7159,20 @@ async fn ui_client_authorizes_desktop_e2ee_lifecycle_actions_and_blocks_key_expo
         "desktop_ingest_ledger_records",
         "desktop_ledger_view",
         "desktop_reset_identity",
+        "desktop_content_streams_token",
+        "desktop_private",
+        "desktop_seal",
+        "desktop_open_content",
+        "desktop_prepare_dispatch",
+        "desktop_accept_dispatch_response",
+        "desktop_prepare_feature_rpc",
+        "desktop_accept_feature_rpc_response",
+        "desktop_sign_permission_response",
+        "desktop_sign_schedule_declaration",
+        "desktop_sign_fork_claim_resolution",
+        "desktop_prepare_local_agent",
+        "desktop_admit_local_agent",
+        "desktop_reset_local_agent",
     ];
     for (idx, action) in desktop_actions.iter().enumerate() {
         let req_id = (idx as i64) + 10;
@@ -7225,6 +7249,268 @@ async fn ui_client_authorizes_desktop_e2ee_lifecycle_actions_and_blocks_key_expo
     drop(cli_write);
     drop(lines);
     srv_task.await.expect("srv join").expect("srv ok");
+}
+
+#[tokio::test]
+async fn recovery_file_dialog_waits_without_fixed_timeout_and_does_not_block_other_host_calls() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let sock_path = dir.path().join("run").join("dialog-timeout.sock");
+    let clock = Arc::new(VirtualClock::new(1_760_000_000_000));
+    let ids = Arc::new(SequentialIdGenerator::new(200));
+    // Very short reverse_rpc_timeout so any ordinary host call expires immediately.
+    let state = build_default_server_state(
+        dir.path().to_path_buf(),
+        "host-dialog-sec".to_string(),
+        None,
+        clock,
+        ids,
+        Duration::from_millis(60),
+    )
+    .expect("build state");
+    let server = start_uds_server(&sock_path, Arc::clone(&state)).expect("start server");
+
+    let mut host = RawPipeClient::connect(&sock_path).await;
+    pipe_handshake(
+        &mut host,
+        ClientRole::DesktopHost,
+        "host-dialog-sec",
+        None,
+        "dialog-host",
+    )
+    .await;
+    host.send_json(&JsonRpcRequest::new(
+        RequestId::Number(2),
+        METHOD_DAEMON_STATUS,
+        Some(json!({})),
+    ))
+    .await;
+    let status_resp: JsonRpcResponse =
+        serde_json::from_value(host.recv_text_json().await).expect("status_resp");
+    assert!(status_resp.error.is_none());
+
+    let dialog_seen = Arc::new(tokio::sync::Notify::new());
+    let release_dialog = Arc::new(tokio::sync::Notify::new());
+    let dialog_seen_bg = Arc::clone(&dialog_seen);
+    let release_dialog_bg = Arc::clone(&release_dialog);
+    let (auth_release_tx, mut auth_release_rx) = tokio::sync::mpsc::unbounded_channel::<()>();
+
+    // Simulated DesktopHost loop:
+    // - holds `host/recovery-file-dialog` open until `release_dialog` is notified;
+    // - answers `host/auth-token` with `forceRefresh=false` immediately even while the dialog is open;
+    // - intentionally withholds `host/auth-token` with `forceRefresh=true` so ordinary reverse RPC timeout is exercised.
+    let host_task = tokio::spawn(async move {
+        let mut held_dialog_id: Option<RequestId> = None;
+        loop {
+            tokio::select! {
+                _ = release_dialog_bg.notified(), if held_dialog_id.is_some() => {
+                    let id = held_dialog_id.take().expect("held dialog id");
+                    host.send_json(&JsonRpcResponse::ok(
+                        id,
+                        json!({ "canceled": false, "filePath": "/tmp/chosen.lodyrecovery" }),
+                    ))
+                    .await;
+                    break;
+                }
+                _ = auth_release_rx.recv() => {}
+                msg = host.recv_text_json() => {
+                    let req: JsonRpcRequest = serde_json::from_value(msg).expect("host reverse request");
+                    match req.method.as_str() {
+                        lody_app_protocol::METHOD_HOST_RECOVERY_FILE_DIALOG => {
+                            held_dialog_id = Some(req.id);
+                            dialog_seen_bg.notify_one();
+                        }
+                        lody_app_protocol::METHOD_HOST_AUTH_TOKEN => {
+                            let force = req
+                                .params
+                                .as_ref()
+                                .and_then(|p| p.get("forceRefresh"))
+                                .and_then(Value::as_bool)
+                                .unwrap_or(false);
+                            if !force {
+                                host.send_json(&JsonRpcResponse::ok(
+                                    req.id,
+                                    json!({ "token": "live-token-while-dialog-open" }),
+                                ))
+                                .await;
+                            }
+                        }
+                        other => panic!("unexpected reverse method {other}"),
+                    }
+                }
+            }
+        }
+        host
+    });
+
+    let bridge = RemoteDesktopHostBridge::new(Arc::clone(&state.coordinator));
+    let dialog_bridge = RemoteDesktopHostBridge::new(Arc::clone(&state.coordinator));
+    let dialog_fut = tokio::spawn(async move {
+        dialog_bridge
+            .recovery_file_dialog(lody_app_protocol::HostRecoveryFileDialogParams {
+                mode: "save".to_string(),
+                default_path: Some("lody-recovery.lodyrecovery".to_string()),
+            })
+            .await
+    });
+
+    // Wait until DesktopHost has actually received and is holding the dialog open.
+    dialog_seen.notified().await;
+
+    // 1. Another host request (`host/auth-token`) is answered immediately while the dialog is open.
+    let token_res = bridge
+        .auth_token(HostAuthTokenParams {
+            server_id: "lody-cloud".to_string(),
+            force_refresh: false,
+            ..Default::default()
+        })
+        .await
+        .expect("auth-token must succeed while file dialog is open");
+    assert_eq!(
+        token_res.token.as_deref(),
+        Some("live-token-while-dialog-open")
+    );
+
+    // 2. An ordinary host call that is withheld still times out at `reverse_rpc_timeout` (60 ms).
+    //    This also deterministically advances wall time past `reverse_rpc_timeout` without sleeping.
+    let ordinary_err = bridge
+        .auth_token(HostAuthTokenParams {
+            server_id: "lody-cloud".to_string(),
+            force_refresh: true,
+            ..Default::default()
+        })
+        .await
+        .expect_err("ordinary host call must still time out");
+    assert_eq!(ordinary_err.kind, PortErrorKind::Timeout);
+
+    // 3. Releasing the dialog AFTER `reverse_rpc_timeout` has elapsed must still complete cleanly.
+    drop(auth_release_tx);
+    release_dialog.notify_one();
+    let dialog_res = dialog_fut
+        .await
+        .expect("dialog join")
+        .expect("recovery file dialog must not time out at reverse_rpc_timeout");
+    assert!(!dialog_res.canceled);
+    assert_eq!(
+        dialog_res.file_path.as_deref(),
+        Some("/tmp/chosen.lodyrecovery")
+    );
+
+    let _host = host_task.await.expect("host task join");
+    server.shutdown().await;
+}
+
+#[tokio::test]
+async fn passkey_assert_waits_without_fixed_timeout_while_availability_probe_times_out() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let sock_path = dir.path().join("run").join("passkey-timeout.sock");
+    let clock = Arc::new(VirtualClock::new(1_760_000_000_000));
+    let ids = Arc::new(SequentialIdGenerator::new(300));
+    let state = build_default_server_state(
+        dir.path().to_path_buf(),
+        "host-passkey-sec".to_string(),
+        None,
+        clock,
+        ids,
+        Duration::from_millis(60),
+    )
+    .expect("build state");
+    let server = start_uds_server(&sock_path, Arc::clone(&state)).expect("start server");
+
+    let mut host = RawPipeClient::connect(&sock_path).await;
+    pipe_handshake(
+        &mut host,
+        ClientRole::DesktopHost,
+        "host-passkey-sec",
+        None,
+        "passkey-host",
+    )
+    .await;
+    host.send_json(&JsonRpcRequest::new(
+        RequestId::Number(2),
+        METHOD_DAEMON_STATUS,
+        Some(json!({})),
+    ))
+    .await;
+    let status_resp: JsonRpcResponse =
+        serde_json::from_value(host.recv_text_json().await).expect("status_resp");
+    assert!(status_resp.error.is_none());
+
+    let prompt_seen = Arc::new(tokio::sync::Notify::new());
+    let release_prompt = Arc::new(tokio::sync::Notify::new());
+    let prompt_seen_bg = Arc::clone(&prompt_seen);
+    let release_prompt_bg = Arc::clone(&release_prompt);
+
+    let host_task = tokio::spawn(async move {
+        let mut held_prompt_id: Option<RequestId> = None;
+        loop {
+            tokio::select! {
+                _ = release_prompt_bg.notified(), if held_prompt_id.is_some() => {
+                    let id = held_prompt_id.take().expect("held prompt id");
+                    host.send_json(&JsonRpcResponse::ok(
+                        id,
+                        json!({
+                            "assertionB64": "",
+                            "credentialIdB64": "AQID",
+                            "prfOutputB64": "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA="
+                        }),
+                    ))
+                    .await;
+                    break;
+                }
+                msg = host.recv_text_json() => {
+                    let req: JsonRpcRequest = serde_json::from_value(msg).expect("host reverse request");
+                    assert_eq!(req.method, lody_app_protocol::METHOD_HOST_PASSKEY_ASSERT);
+                    let mode = req
+                        .params
+                        .as_ref()
+                        .and_then(|p| p.get("mode"))
+                        .and_then(Value::as_str)
+                        .unwrap_or("authenticate");
+                    if mode == "authenticate" {
+                        held_prompt_id = Some(req.id);
+                        prompt_seen_bg.notify_one();
+                    }
+                    // Intentionally withhold `mode: "available"` so the 60ms probe timeout triggers.
+                }
+            }
+        }
+        host
+    });
+
+    let prompt_bridge = RemoteDesktopHostBridge::new(Arc::clone(&state.coordinator));
+    let probe_bridge = RemoteDesktopHostBridge::new(Arc::clone(&state.coordinator));
+    let prompt_fut = tokio::spawn(async move {
+        prompt_bridge
+            .passkey_assert(lody_app_protocol::HostPasskeyAssertParams {
+                mode: Some("authenticate".to_string()),
+                rp_id: "lody.ai".to_string(),
+                ..Default::default()
+            })
+            .await
+    });
+
+    prompt_seen.notified().await;
+
+    // Non-interactive `mode: "available"` still obeys reverse_rpc_timeout (60ms) and advances wall time past it.
+    let probe_err = probe_bridge
+        .passkey_assert(lody_app_protocol::HostPasskeyAssertParams {
+            mode: Some("available".to_string()),
+            ..Default::default()
+        })
+        .await
+        .expect_err("availability probe must still time out");
+    assert_eq!(probe_err.kind, PortErrorKind::Timeout);
+
+    // Interactive prompt released after reverse_rpc_timeout still completes cleanly.
+    release_prompt.notify_one();
+    let prompt_res = prompt_fut
+        .await
+        .expect("prompt join")
+        .expect("interactive passkey prompt must not time out at reverse_rpc_timeout");
+    assert_eq!(prompt_res.credential_id_b64.as_deref(), Some("AQID"));
+
+    let _host = host_task.await.expect("host task join");
+    server.shutdown().await;
 }
 
 #[path = "app_server_e2e/reverse_rpc_dispatch.rs"]

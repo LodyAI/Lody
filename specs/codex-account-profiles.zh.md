@@ -54,7 +54,7 @@ API 密钥轮换先暂存新代次，以不执行工具的合成 Responses 请�
 
 实现归属：[账户存储](../apps/cli/src/agent/codex-profile-store.ts)、
 [凭据转发](../apps/cli/src/agent/codex-credential-broker.ts)、
-[决策及验证限制](../.agents/notes/proposed/architecture/2026-09-26-codex-account-profiles.zh.md)、
+[决策及验证限制](../.agents/notes/implemented/architecture/2026-09-26-codex-account-profiles.zh.md)、
 [限额隔离](../.agents/notes/implemented/bug-fix/2026-09-30-provider-rate-limit-isolation.zh.md)、
 [凭据失败恢复与消融](../.agents/notes/implemented/bug-fix/2026-10-07-codex-credential-failure-recovery.zh.md)。
 草案不表示全部生命周期或平台验收已经完成。

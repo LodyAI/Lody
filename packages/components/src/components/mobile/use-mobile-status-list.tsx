@@ -277,7 +277,10 @@ export function useMobileStatusList({
         onClick: () => rowActions.onTogglePin!(sessionId, !pinned),
         separatorBefore: actions.length > 0,
       });
-      if (namedSections.length > 0 || layout.canManageSections)
+      if (
+        (namedSections.length > 0 || layout.canManageSections) &&
+        (row.canManage || (area !== 'later' && area !== 'settled'))
+      )
         actions.push({
           id: 'move-to-section',
           icon: icon(FolderInput),
@@ -366,31 +369,38 @@ export function useMobileStatusList({
     });
   };
 
-  const sectionPickerActions = (sessionId: string): MobileSessionMenuAction[] => [
-    {
-      id: 'section:default',
-      icon: icon(Pin),
-      label: t('chat.mobileHome.groupLabels.pinned', 'Pinned'),
-      onClick: () => moveToSection(sessionId, null),
-    },
-    ...namedSections.map((section) => ({
-      id: `section:${section.sectionId}`,
-      icon: icon(FolderInput),
-      label: section.name ?? '',
-      onClick: () => moveToSection(sessionId, section.sectionId),
-    })),
-    ...(layout.canManageSections
-      ? [
-          {
-            id: 'section:new',
-            icon: icon(Plus),
-            label: t('sidebar.pinSections.newSection', 'New Section…'),
-            onClick: () => setNameSheet({ kind: 'create', moveSessionId: sessionId }),
-            separatorBefore: true,
-          },
-        ]
-      : []),
-  ];
+  const sectionPickerActions = (sessionId: string): MobileSessionMenuAction[] => {
+    const entry = findStatusViewEntry(layout, sessionId);
+    const currentSectionId =
+      entry?.place.area.area === 'pinned' ? entry.place.area.sectionId : undefined;
+    return [
+      {
+        id: 'section:default',
+        icon: icon(Pin),
+        label: t('chat.mobileHome.groupLabels.pinned', 'Pinned'),
+        disabled: currentSectionId === null,
+        onClick: () => moveToSection(sessionId, null),
+      },
+      ...namedSections.map((section) => ({
+        id: `section:${section.sectionId}`,
+        icon: icon(FolderInput),
+        label: section.name ?? '',
+        disabled: currentSectionId === section.sectionId,
+        onClick: () => moveToSection(sessionId, section.sectionId),
+      })),
+      ...(layout.canManageSections
+        ? [
+            {
+              id: 'section:new',
+              icon: icon(Plus),
+              label: t('sidebar.pinSections.newSection', 'New Section…'),
+              onClick: () => setNameSheet({ kind: 'create', moveSessionId: sessionId }),
+              separatorBefore: true,
+            },
+          ]
+        : []),
+    ];
+  };
 
   const sectionMenuActions = (sectionId: string | null): MobileSessionMenuAction[] => {
     const actions: MobileSessionMenuAction[] = [

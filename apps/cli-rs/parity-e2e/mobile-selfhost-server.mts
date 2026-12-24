@@ -347,6 +347,13 @@ async function resolveRustBinaryOrBuild(
     return p;
   }
 
+  // A binary already under target/ may have been built without the features this server needs
+  // (`cargo test` leaves a `lody` without `connected`), so when building is allowed, build it:
+  // cargo does nothing if it is up to date.
+  if (buildIfMissing) {
+    return await resolveRustDevBinary(name, undefined, signal);
+  }
+
   const candidates = [
     join(repoRoot, 'apps/cli-rs/target/e2ee-local/debug', name),
     join(repoRoot, 'apps/cli-rs/target/debug', name),
@@ -1533,6 +1540,10 @@ export async function startMobileSelfhostServer(
             promotionalEntitlementEndsAt: null,
             checkoutPending: false,
           };
+        }
+
+        if (path === 'billing:getWorkspaceCreationAvailability') {
+          return { canCreateFree: true, current: 1, limit: 2, pendingWorkspace: null };
         }
 
         if (path === 'pushSubscriptions:configuration') {
@@ -4378,6 +4389,7 @@ export async function startMobileSelfhostServer(
       dataDir: sandbox.dataDir,
       reset: resetServerState,
       getState: getDiagnosticState,
+      uploadedFiles: () => [...files.values()],
       close,
     };
   } catch (err) {

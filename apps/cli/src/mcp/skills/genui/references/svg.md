@@ -107,9 +107,9 @@ Reach for lowercase `<svg>` when drawing charts, gauges, geometric annotations, 
 
 ### Security & Namespace Contract
 
-- **Allowed elements**: `svg`, `g`, `rect`, `circle`, `ellipse`, `line`, `polyline`, `polygon`, `path`, `svg:text`, `svg:tspan`.
+- **Allowed elements**: `svg`, `defs`, `linearGradient`, `radialGradient`, `stop`, `clipPath`, `marker`, `g`, `rect`, `circle`, `ellipse`, `line`, `polyline`, `polygon`, `path`, `svg:text`, `svg:tspan`.
 - **Namespaced text**: Inside `<svg>`, always write `<svg:text>` and `<svg:tspan>` (unprefixed `<Text>` is the HTML paragraph component).
-- **Attribute whitelist**: Only geometry (`viewBox`, `width`, `height`, `preserveAspectRatio`, `x`, `y`, `dx`, `dy`, `cx`, `cy`, `r`, `rx`, `ry`, `x1`, `y1`, `x2`, `y2`, `points`, `d`, `rotate`), typography (`text-anchor`, `font-size`, `font-weight`, `font-style`, `font-family`, `letter-spacing`), paint (`fill`, `fill-opacity`, `fill-rule`, `stroke`, `stroke-width`, `stroke-opacity`, `stroke-dasharray`, `stroke-dashoffset`, `stroke-linecap`, `stroke-linejoin`, `stroke-miterlimit`, `opacity`, `transform`, `color`, `vector-effect`), and `role` / `aria-label` / `aria-hidden` are forwarded. Attributes outside this list (`style`, `class`, `href`, `on*`) and tags like `foreignObject`, `image`, `use`, or `script` are dropped.
+- **Local refs, transitions & pointer interactivity**: Gradients, clips, and arrow markers use local `id` + `url(#id)` references (`fill`, `stroke`, `clip-path`, `marker-end`); external URLs are dropped. Interactive shapes (`g`, `rect`, `circle`, `ellipse`, `line`, `polyline`, `polygon`, `path`, `svg:text`) accept `onClick`, `onMouseEnter`, `onMouseLeave`, `transition` (`true` | `'fast'` | `'normal'` | `'slow'` | ms), and `transformOrigin`. Both `<svg>` and interactive shapes also accept `onPointerDown`, `onPointerMove`, and `onPointerUp`, which receive `{ x, y, pressed }` already projected into the `<svg>` `viewBox` coordinate space (with pointer capture during drag). Tags like `foreignObject`, `image`, `use`, or `script` and attributes like `style`, `class`, `href` are dropped.
 
 ### Visual & Typographic Scale
 
@@ -154,42 +154,74 @@ Bars and markers need only `rect`, `circle`, and `line` — keep every coordinat
 `<svg>` attributes accept `{expr}` values and `{list.map(...)}` children, allowing controls to drive vector geometry directly:
 
 ```genui
-{@state const [networkMs, setNetworkMs] = useState(45)}
-{@state const [computeMs, setComputeMs] = useState(70)}
+const [networkMs, setNetworkMs] = useState(45)
+const [computeMs, setComputeMs] = useState(70)
+const totalMs = networkMs + computeMs
+const netW = Math.min(400, networkMs * 2)
+const compW = Math.max(0, Math.min(400 - netW, computeMs * 2))
+
 <Card>
   <Column gap={8}>
-    <Row>
+    <Row justify="between" align="center">
       <Heading level={4}>Turn Latency Budget (200 ms SLO)</Heading>
-      <Spacer />
-      <Badge tone={networkMs + computeMs > 200 ? 'danger' : 'success'}>
-        {networkMs + computeMs} ms
-      </Badge>
+      <Badge tone={totalMs > 200 ? 'danger' : 'success'}>{totalMs} ms</Badge>
     </Row>
     <svg viewBox="0 0 400 44" role="img" aria-label="Latency breakdown bar">
       <rect x="0" y="8" width="400" height="18" rx="4" fill="currentColor" fill-opacity="0.08" />
-      <rect x="0" y="8" width={Math.min(400, networkMs * 2)} height="18" rx="4" fill="currentColor" fill-opacity="0.28" />
+      <rect x="0" y="8" width={netW} height="18" rx="4" fill="currentColor" fill-opacity="0.28" transition="fast" />
       <rect
-        x={Math.min(400, networkMs * 2)}
+        x={netW}
         y="8"
-        width={Math.max(0, Math.min(400 - networkMs * 2, computeMs * 2))}
+        width={compW}
         height="18"
         rx="4"
-        fill={networkMs + computeMs > 200 ? '#dc2626' : 'currentColor'}
+        fill={totalMs > 200 ? '#dc2626' : 'currentColor'}
         fill-opacity="0.55"
+        transition="fast"
       />
       <line x1="400" y1="4" x2="400" y2="30" stroke="currentColor" stroke-opacity="0.4" stroke-dasharray="3 2" />
       <svg:text x="2" y="40" font-size="10">Network: {networkMs} ms</svg:text>
       <svg:text x="140" y="40" font-size="10">Compute: {computeMs} ms</svg:text>
       <svg:text x="396" y="40" font-size="10" text-anchor="end">200 ms SLO</svg:text>
     </svg>
-    <Row>
-      <Text muted>Network</Text>
-      <Slider value={networkMs} min={5} max={150} onChange={(n) => setNetworkMs(n)} />
-    </Row>
-    <Row>
-      <Text muted>Compute</Text>
-      <Slider value={computeMs} min={10} max={180} onChange={(n) => setComputeMs(n)} />
-    </Row>
+    <Slider label="Network" value={networkMs} min={5} max={150} unit=" ms" onChange={setNetworkMs} />
+    <Slider label="Compute" value={computeMs} min={10} max={180} unit=" ms" onChange={setComputeMs} />
+  </Column>
+</Card>
+```
+
+### Worked Exemplar: Continuous Pointer Drag in `viewBox` Coordinates
+
+Attach `onPointerDown`/`onPointerMove`/`onPointerUp` to `<svg>` to build draggable control handles, curves, or scrubbers directly in `viewBox` coordinates:
+
+```genui
+const [cx, setCx] = useState(140)
+const [cy, setCy] = useState(32)
+const [dragging, setDragging] = useState(false)
+const updatePoint = (pt) => {
+  setCx(Math.max(20, Math.min(260, Math.round(pt.x))))
+  setCy(Math.max(12, Math.min(108, Math.round(pt.y))))
+}
+
+<Card title="Quadratic Bézier Control Point" subtitle="Drag anywhere on the canvas to bend the curve.">
+  <Column gap={8}>
+    <svg
+      viewBox="0 0 280 120"
+      role="img"
+      aria-label="Interactive Bezier curve"
+      onPointerDown={(pt) => { setDragging(true); updatePoint(pt); }}
+      onPointerMove={(pt) => { if (dragging || pt.pressed) updatePoint(pt); }}
+      onPointerUp={() => setDragging(false)}
+    >
+      <rect x="0" y="0" width="280" height="120" rx="8" fill="currentColor" fill-opacity="0.04" />
+      <line x1="20" y1="96" x2={cx} y2={cy} stroke="currentColor" stroke-opacity="0.25" stroke-dasharray="3 3" />
+      <line x1="260" y1="96" x2={cx} y2={cy} stroke="currentColor" stroke-opacity="0.25" stroke-dasharray="3 3" />
+      <path d={`M 20 96 Q ${cx} ${cy} 260 96`} fill="none" stroke="#2563eb" stroke-width="2.5" />
+      <circle cx="20" cy="96" r="4" fill="currentColor" fill-opacity="0.5" />
+      <circle cx="260" cy="96" r="4" fill="currentColor" fill-opacity="0.5" />
+      <circle cx={cx} cy={cy} r="7" fill="#2563eb" />
+    </svg>
+    <Text muted tabular>Control point: ({cx}, {cy})</Text>
   </Column>
 </Card>
 ```

@@ -138,17 +138,6 @@ Mobile workspace creation and deletion use the Vaul-backed
 slotted-child styles keep precedence. The sheet still owns validation, pending
 state and keyboard handling.
 
-In the Project (Workspace) view the Details group adds a third switch, `Hide
-Empty Projects` (`sidebarHideEmptyProjectsAtom`, on by default). On, a project
-is listed only while it has Session rows after per-conversation section placement and opener
-placement, and an emptied machine section is hidden unless it still holds a
-multi-repository project with conversations; off, every registered project under
-each machine stays listed. The
-selection lives in `selectVisibleLocalProjectSections`
-(`lib/project-group-placement.ts`). Multi-repository projects that run anywhere
-sit with the GitHub repositories and stay listed only while they have
-conversations, whatever the switch says.
-
 Status organize mode lists the same rows as Updated below the Pinned area, in the
 Focus, Later and Settled tiers of the [Status view Spec](../../../../specs/sidebar-status-view.md).
 The shared Status view in `packages/shared/src/status-view/` decides each row's tier,
@@ -201,7 +190,9 @@ into the neighbor the planner takes, for the sidebar and the Storybook playgroun
   documentation, GitHub repository, community, GitHub Issues feedback, and bug-report menu.
   Desktop Help opens to the right of its button with bottom edges aligned; mobile Help opens upward.
   Archive is a direct
-  button and becomes the return action while open. Desktop controls are 28px and use
+  button and becomes the return action while open. On desktop, a downloaded update
+  replaces Help via `footerLeadingAction` with the persistent blue restart button
+  (even after dismissing the floating banner); mobile always keeps Help. Desktop controls are 28px and use
   the navigation rows' ink and fills (`sidebarSurface.iconButton`, shared with the
   header's icon buttons); mobile actions retain their touch targets. See the
   [footer Spec](../../../../specs/sidebar-footer.md).
@@ -258,9 +249,11 @@ into the neighbor the planner takes, for the sidebar and the Storybook playgroun
   keeps its sandbox intact. It is not an isolation boundary for hostile scripts.
   Manual link activation is recorded without opening external software; these
   states cover UI, not OS handoff.
-- Desktop update prompt: `sidebar-update-banner.tsx` and
-  `update-changelog-dialog.tsx`, driven by the pure selectors in
-  `lib/electron-update-banner.ts`.
+- Desktop update prompt: `sidebar-update-banner.tsx` owns
+  `SidebarUpdateBanner`, `SidebarUpdateReadyButton`, and
+  `useSidebarDesktopUpdate` alongside `update-changelog-dialog.tsx`, driven by
+  the discriminated-union selectors in `lib/electron-update-banner.ts` and the
+  shared `useElectronUpdater` room in `hooks/use-electron-updater-state.ts`.
 - Desktop safe areas: `web-workspace-layout.tsx` and
   `getWebWorkspaceLayoutRootClassName`. The iPad native shell renders the desktop
   layout (`detectAppDeviceClass()` is `tablet`, viewport >= 768) with
@@ -271,8 +264,6 @@ into the neighbor the planner takes, for the sidebar and the Storybook playgroun
   The root helper defaults to the page surface; the main workspace explicitly
   selects `surface: 'sidebar'`, choosing one background in the same StyleX
   composition. Settings and existing default callers keep the page surface.
-  Its retained `h-svh` hook also serves the old-browser fallback and Electron devbar;
-  it is not an unused utility.
   The persistent
   [`workspace inset browser suite`](../../tests/e2e/workspace-layout-insets.spec.ts)
   checks the real composer fixtures, local inset readers, natural keyboard-padding

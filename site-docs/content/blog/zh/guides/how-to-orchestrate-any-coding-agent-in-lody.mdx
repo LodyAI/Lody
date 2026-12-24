@@ -1,0 +1,87 @@
+---
+title: '如何在 Lody 中调度任意编程 Agent'
+date: 2026-12-24
+description: '让一个 Agent 在同一段对话里分派任务。可以搭配不同的编程 Agent，也可以让同一个角色在多个独立的 Git 工作树里并行工作。'
+tag: '指南'
+aiWritten: true
+---
+
+import { playGuideWhenVisible } from '@site/components/guide-video';
+
+<figure className="guide-media">
+  <video
+    ref={playGuideWhenVisible}
+    controls
+    muted
+    playsInline
+    preload="none"
+    width="1920"
+    height="1080"
+    poster="/_docs-assets/helium/children.webp"
+    src="https://media.lody.ai/guides/11157068382a/orchestrate-agents.mp4"
+    aria-label="在 Claude Code 对话里选择 Helium，启动三个子会话，查看购物车修复和汇总的测试结果"
+  />
+</figure>
+
+## 谁来分工，谁来执行
+
+打开你想让它负责分工的 Agent 的对话。它需要能调用 Lody 内置的 MCP 工具。在消息里输入 @，选择要委派任务的[Agent 角色](/zh/docs/agent-roles/)。
+
+可以让 **Codex** 把三个问题交给 **Helium**，也可以让 **Antigravity** 请 **Claude Code** 排查测试失败的原因。想让不同角色同时动手，一条消息就够了。
+
+> 请 @Claude 复现结账失败的问题，让 @Codex 查一下最近对优惠券校验做了哪些改动。两边同时查，先对照结果，再改代码。
+
+@ 后面的名字对应工作区里保存的角色，可以反复使用。
+
+## 一个角色，同时修三个问题
+
+视频里，Claude Code 已经发现了三个问题。购物车清空后总价没归零，过期的优惠券还能用，同一笔订单还会重复发送收据邮件。接下来只要说：
+
+> 并行修复这三个问题。每个问题开一个 @Helium 会话，各用一个独立的工作树。分别测试，完成后汇报结果。
+
+打开子会话就能看到分给它的具体任务和测试输出。每个子会话做完后，结果都会回到原对话。
+
+## 配置一个可以直接 @ 的角色
+
+要复现视频里的操作，可以把 Antigravity 保存成 @Helium。你也可以选本机已配置的其他 Agent 和模型。
+
+1. 在[设置 → AI 提供方](/zh/docs/ai-providers/)里，确认负责分工和执行任务的两个 Agent 都能在目标电脑上运行。
+2. 打开 **设置 → 角色 → +**，输入 **Helium**，在 **运行在** 中选择电脑。
+3. **Agent 配置** 选 **Antigravity**，**模型** 选 **Gemini Helium**。按任务需要设置权限，点击 **创建角色**。
+
+<figure className="guide-media">
+  <img
+    src="/_docs-assets/helium/role.webp"
+    width="1248"
+    height="656"
+    alt="在 MacBook Pro 上创建 Helium 角色，选用 Antigravity 和 Gemini Helium"
+  />
+</figure>
+
+如果你把示例粘贴到主对话里，请删掉纯文本 @Helium，重新输入 @ 并从 **Agent 角色** 中选中它。输入框里的主 Agent 保持不变。
+
+## Lody 如何通过 MCP 分派任务
+
+只需 @ 一次角色。要开几个会话，在消息里说清楚就行。
+
+Lody 通过 MCP 提供[会话调度工具](/zh/docs/session-orchestration/)。在这个例子里，主 Agent 调用一次 `lody_session_create`，提交三个任务。它们共用同一个角色和项目，各有自己的任务说明和 [Git 工作树](/zh/docs/worktrees/)。
+
+子会话不会自动继承主对话的历史。如果复现步骤和预期行为只在主对话里，记得让主 Agent 把这些信息写进任务说明。
+
+## 让原来的会话接着做
+
+比如你想补测优惠券过期前一秒的行为，可以直接说：
+
+> 让刚才修优惠券的会话再测一下过期前一秒，这时优惠券应该还能用。购物车和收据的修复都别动。
+
+主 Agent 会用 `lody_session_chat` 把要求发到原来的子会话。之前的文件改动和对话上下文都还在。
+
+每个修复都在自己的分支上。合并前，让主 Agent 把改动汇总到一个集成分支，跑一遍完整测试。
+
+如果任务之间有依赖，先完成大家都依赖的改动。如果只是想让另一个 Agent 接手做到一半的任务，可以[在当前对话里切换 Agent](/zh/blog/guides/switch-claude-code-codex-antigravity/)。
+
+[在 Lody 中试试](/zh/download/)
+
+<footer className="guide-note">
+  本文由 AI 撰写。演示使用示例结账项目，回复和代码改动由脚本预设。
+</footer>

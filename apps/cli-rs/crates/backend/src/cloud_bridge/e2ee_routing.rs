@@ -113,7 +113,7 @@ impl CloudCoordinator {
         }
     }
 
-    pub(super) fn seal_outbound_room_delta(
+    pub(super) async fn seal_outbound_room_delta(
         &self,
         workspace_id: &str,
         room: &DataPlaneRoom,
@@ -131,10 +131,13 @@ impl CloudCoordinator {
             ));
         }
         let target = Self::e2ee_target_for_room(room)?;
+        provider
+            .prepare_streams_target(workspace_id, &target)
+            .await?;
         provider.seal_streams_payload(workspace_id, &target, &[raw])
     }
 
-    pub(super) fn open_inbound_room_bootstrap(
+    pub(super) async fn open_inbound_room_bootstrap(
         &self,
         workspace_id: &str,
         room: &DataPlaneRoom,
@@ -154,6 +157,9 @@ impl CloudCoordinator {
             ));
         }
         let target = Self::e2ee_target_for_room(room)?;
+        provider
+            .prepare_streams_target(workspace_id, &target)
+            .await?;
         let opened_snapshot = match snapshot {
             Some(wire) => {
                 let mut parts = provider.open_streams_payload(
@@ -180,7 +186,7 @@ impl CloudCoordinator {
         Ok((opened_snapshot, opened_items))
     }
 
-    pub(super) fn open_inbound_room_items(
+    pub(super) async fn open_inbound_room_items(
         &self,
         workspace_id: &str,
         room: &DataPlaneRoom,
@@ -198,6 +204,9 @@ impl CloudCoordinator {
             ));
         }
         let target = Self::e2ee_target_for_room(room)?;
+        provider
+            .prepare_streams_target(workspace_id, &target)
+            .await?;
         let mut opened_items = Vec::with_capacity(items.len());
         for wire in items {
             opened_items.extend(provider.open_streams_payload(
@@ -263,5 +272,201 @@ impl CloudCoordinator {
                 _ => {}
             }
         }
+    }
+
+    pub(super) fn presence_url_for_workspace(
+        &self,
+        gateway_base_url: &str,
+        workspace_id: &str,
+    ) -> String {
+        format!(
+            "{}?ephemeral=presence",
+            self.meta_url_for_workspace(gateway_base_url, workspace_id)
+        )
+    }
+
+    pub(super) fn active_session_presence_for_heartbeat(
+        &self,
+        workspace_id: &str,
+        mode: WorkspaceStreamMode,
+    ) -> Vec<(String, serde_json::Value)> {
+        let map = self.active_session_presence.lock();
+        map.iter()
+            .filter(|((ws, sid), _)| {
+                ws == workspace_id
+                    && (mode == WorkspaceStreamMode::Plaintext || is_minimal_uuid_session_id(sid))
+            })
+            .filter_map(|((_, sid), st)| {
+                let out = match mode {
+                    WorkspaceStreamMode::Plaintext => st.clone(),
+                    WorkspaceStreamMode::Encrypted => sanitize_encrypted_session_status(st)?,
+                };
+                Some((sid.clone(), out))
+            })
+            .collect()
+    }
+
+    pub(super) fn push_session_presence_inner(
+        self: &std::sync::Arc<Self>,
+        rt: &tokio::runtime::Handle,
+        workspace_id: &str,
+        session_id: &str,
+        status: Option<serde_json::Value>,
+    ) {
+        use base64::Engine as _;
+        use lody_telemetry::ResultObserveExt as _;
+        if status
+            .as_ref()
+            .is_some_and(super::sync_bridge::is_working_session_presence_status)
+        {
+            self.notify_working_presence_heartbeat();
+        }
+        let mode = self.workspace_stream_mode(workspace_id);
+        if mode == WorkspaceStreamMode::Encrypted && !is_minimal_uuid_session_id(session_id) {
+            return;
+        }
+        let outbound = match (mode, status) {
+            (WorkspaceStreamMode::Encrypted, Some(v)) => sanitize_encrypted_session_status(&v),
+            (_, other) => other,
+        };
+        {
+            let mut active = self.active_session_presence.lock();
+            let key = (workspace_id.to_string(), session_id.to_string());
+            match &outbound {
+                Some(v) => {
+                    active.insert(key, v.clone());
+                }
+                None => {
+                    active.remove(&key);
+                }
+            }
+        }
+        let Some(link) = self.workspace_link_for(workspace_id) else {
+            return;
+        };
+        let Ok(snap) = link.auth.current() else {
+            return;
+        };
+        let now_ms = self.ctx.clock.now_epoch_ms().as_u64();
+        let Ok(Some(b64)) = self.ctx.sync_port.encode_session_presence(
+            &self.ctx.machine_id,
+            &self.presence_instance_id,
+            session_id,
+            outbound.as_ref(),
+            now_ms,
+        ) else {
+            return;
+        };
+        let Ok(raw) = base64::engine::general_purpose::STANDARD.decode(&b64) else {
+            return;
+        };
+        let url = self.presence_url_for_workspace(&snap.gateway_base_url, workspace_id);
+        let coord = std::sync::Arc::clone(self);
+        rt.spawn(async move {
+            coord
+                .post_with_auth_retry(&link, &url, raw)
+                .await
+                .log_warn_if_err("cloud_bridge.push_session_presence");
+        });
+    }
+}
+
+/// Strict allowlist matching `MinimalUuidIdSchema` in `packages/shared/src/presence.ts`.
+pub(super) fn is_minimal_uuid_session_id(session_id: &str) -> bool {
+    session_id.len() == 36
+        && session_id.bytes().enumerate().all(|(i, b)| match i {
+            8 | 13 | 18 | 23 => b == b'-',
+            _ => b.is_ascii_hexdigit(),
+        })
+}
+
+/// Strict allowlist matching `MinimalActiveSessionStatusSchema` in `packages/shared/src/presence.ts`.
+/// Never forwards arbitrary text, tool names, or detail strings on encrypted presence.
+pub(super) fn sanitize_encrypted_session_status(
+    status: &serde_json::Value,
+) -> Option<serde_json::Value> {
+    let obj = status.as_object()?;
+    match obj.get("type").and_then(serde_json::Value::as_str)? {
+        "running" => {
+            let mut out = serde_json::Map::new();
+            out.insert("type".to_string(), serde_json::json!("running"));
+            if obj.get("activity").and_then(serde_json::Value::as_str) == Some("image_generation") {
+                out.insert(
+                    "activity".to_string(),
+                    serde_json::json!("image_generation"),
+                );
+            }
+            if obj.get("phase").and_then(serde_json::Value::as_str) == Some("finalizing") {
+                out.insert("phase".to_string(), serde_json::json!("finalizing"));
+            }
+            Some(serde_json::Value::Object(out))
+        }
+        "requestPermission" => Some(serde_json::json!({ "type": "requestPermission" })),
+        "initializing" => {
+            let mut out = serde_json::Map::new();
+            out.insert("type".to_string(), serde_json::json!("initializing"));
+            if let Some(stage) = obj.get("stage").and_then(serde_json::Value::as_str)
+                && matches!(stage, "git-clone" | "managed-runtime" | "acp" | "resuming")
+            {
+                out.insert("stage".to_string(), serde_json::json!(stage));
+            }
+            Some(serde_json::Value::Object(out))
+        }
+        _ => None,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn encrypted_session_presence_allowlist_strips_plaintext_and_checks_uuid() {
+        assert!(is_minimal_uuid_session_id(
+            "12345678-1234-4123-8123-123456789abc"
+        ));
+        assert!(!is_minimal_uuid_session_id("secret-session-name"));
+
+        let running = sanitize_encrypted_session_status(&json!({
+            "type": "running",
+            "activity": "image_generation",
+            "phase": "finalizing",
+            "detail": "MUST NOT LEAK",
+            "toolName": "bash"
+        }))
+        .expect("running allowed");
+        assert_eq!(
+            running,
+            json!({ "type": "running", "activity": "image_generation", "phase": "finalizing" })
+        );
+
+        let running_unknown = sanitize_encrypted_session_status(&json!({
+            "type": "running",
+            "activity": "secret_activity",
+            "phase": "secret_phase"
+        }))
+        .expect("unknown optional enum stripped");
+        assert_eq!(running_unknown, json!({ "type": "running" }));
+
+        let init = sanitize_encrypted_session_status(&json!({
+            "type": "initializing",
+            "stage": "acp",
+            "detail": "/Users/alice/private-repo"
+        }))
+        .expect("initializing allowed");
+        assert_eq!(init, json!({ "type": "initializing", "stage": "acp" }));
+
+        assert_eq!(
+            sanitize_encrypted_session_status(&json!({
+                "type": "requestPermission",
+                "command": "rm -rf /secret"
+            })),
+            Some(json!({ "type": "requestPermission" }))
+        );
+        assert_eq!(
+            sanitize_encrypted_session_status(&json!({ "type": "idle" })),
+            None
+        );
     }
 }

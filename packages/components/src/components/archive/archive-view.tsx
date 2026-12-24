@@ -496,7 +496,7 @@ const styles = stylex.create({
     boxSizing: 'border-box',
     flexShrink: 0,
     width: '100%',
-    paddingTop: space[4],
+    paddingTop: { default: space[3], [WIDE]: space[1.5] },
     paddingInline: { default: space[4], [WIDE]: space[6] },
   },
   toolbar: {
@@ -1734,6 +1734,20 @@ export function ArchiveView() {
   const isMobile = useIsMobile();
   const user = useAtomValue(userAtom);
   const workspaceSlug = useAtomValue(currentWorkspaceSlugAtom);
+  const handleBack = () => {
+    if (router.history.canGoBack()) {
+      router.history.back();
+      return;
+    }
+    if (workspaceSlug) {
+      void router.navigate({
+        to: '/$workspaceName/chat',
+        params: { workspaceName: workspaceSlug },
+      });
+    } else {
+      void router.navigate({ to: '/' });
+    }
+  };
   const {
     archivedSessions,
     workspaceHistoryReadable,
@@ -2162,6 +2176,8 @@ export function ArchiveView() {
     if (sessionIds.length === 0) return;
     if (rejectHistoryWrite(sessionIds)) return;
 
+    setBulkDeleteConfirmOpen(false);
+    exitMultiSelect();
     setBulkActionInFlight('delete');
     try {
       const failedSessionIds: SessionId[] = [];
@@ -2178,14 +2194,10 @@ export function ArchiveView() {
 
       if (failedSessionIds.length > 0) {
         showPermanentDeleteError(firstError);
-        setSelectedIds(new Set(failedSessionIds));
+        // Offer the failed ones again, unless a new selection is already being made.
+        setSelectedIds((current) => (current.size > 0 ? current : new Set(failedSessionIds)));
         setIsMultiSelectMode(true);
-        setBulkDeleteConfirmOpen(false);
-        return;
       }
-
-      setBulkDeleteConfirmOpen(false);
-      exitMultiSelect();
     } finally {
       setBulkActionInFlight(null);
     }
@@ -2435,13 +2447,7 @@ export function ArchiveView() {
       </Dialog.Root>
 
       {/* Bulk delete confirm dialog */}
-      <Dialog.Root
-        open={bulkDeleteConfirmOpen}
-        onOpenChange={(open) => {
-          if (bulkActionInFlight === 'delete') return;
-          setBulkDeleteConfirmOpen(open);
-        }}
-      >
+      <Dialog.Root open={bulkDeleteConfirmOpen} onOpenChange={setBulkDeleteConfirmOpen}>
         <Dialog.Content>
           <Dialog.Header>
             <Dialog.Title>
@@ -2462,11 +2468,7 @@ export function ArchiveView() {
             </Dialog.Description>
           </Dialog.Header>
           <Dialog.Footer>
-            <Button
-              variant="secondary"
-              disabled={bulkActionInFlight === 'delete'}
-              onClick={() => setBulkDeleteConfirmOpen(false)}
-            >
+            <Button variant="secondary" onClick={() => setBulkDeleteConfirmOpen(false)}>
               {t('common.cancel', 'Cancel')}
             </Button>
             <Button
@@ -2514,6 +2516,7 @@ export function ArchiveView() {
       bulkRestoreDisabled={hasUnrestorableSessionInSelection}
       bulkRestoreDisabledReason={restoreUnavailableLabel}
       onArchiveScopeChange={setArchiveScope}
+      onBack={handleBack}
       onExitMultiSelect={exitMultiSelect}
       onBulkRestore={() => {
         void handleBulkRestore();

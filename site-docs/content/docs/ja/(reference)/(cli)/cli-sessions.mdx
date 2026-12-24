@@ -13,9 +13,9 @@ description: lody session、project、machine（restore-id を含む）、github
 
 | サブコマンド | 用途 | ローカルデーモン要否 |
 | --- | --- | --- |
-| `lody session create` | GitHub リポジトリまたはローカルプロジェクトで新規セッションを開始 | 必要 |
-| `lody session chat` | 追加ターンを送信（`queue` または `--steer`） | 必要 |
-| `lody session cancel` | 現在実行中のターンをキャンセル | 必要 |
+| `lody session create` | GitHub リポジトリまたはローカルプロジェクトで新規セッションを開始 | このマシンで実行する場合のみ |
+| `lody session chat` | 追加ターンを送信（`queue` または `--steer`） | このマシンで実行する場合のみ |
+| `lody session cancel` | 現在実行中のターンをキャンセル | このマシンで実行する場合のみ |
 | `lody session list` | ワークスペースのセッションを一覧表示・絞り込み | 不要 |
 | `lody session observe` | スナップショット出力、または JSONL ライフサイクルイベントのライブ配信 | 不要 *（クラウドログイン）* |
 | `lody session history` | ユーザー向け可視トランスクリプト履歴を読み取り | 不要 |
@@ -51,7 +51,7 @@ lody session cancel <sessionId>
 - `--mode <id>`、`--model <id>`、`--mcp-server-ids <json>`（`[]` ですべて無効化）、繰り返し指定可能な `--env KEY=VALUE`。
 - プロンプト入力は位置引数、`--prompt`、`--prompt-file <path|->`、または stdin から指定可能。
 - 繰り返し指定可能な `--attach <path>`：送信前にローカルファイルを読み込みます（最大 **8 個の非空ファイル**、各 **100 MiB** まで。上限内の対応画像は視覚入力として維持）。
-- `chat` 専用：`--delivery-mode <queue|steer>`（`--steer` は短縮指定であり、`--wait` とは併用不可）。
+- `chat` 専用：`--delivery-mode <queue|steer|interrupt>`（`--steer` は短縮指定であり、`--wait` とは併用不可）。
 - `--wait` と `--timeout <seconds>` でターン完了まで待機してから終了。
 
 ### 確認・監視・ライフサイクル管理

@@ -296,6 +296,22 @@ export class ScrollController {
       this.pendingEntryAnchor = null;
       return;
     }
+    if (request.mode === 'follow') {
+      if (this.rows.length > 0 && this.intent.kind === 'follow') {
+        this.completedEntryToken = request.token;
+        this.pendingEntryAnchor = null;
+        this.appliedEntryAnchor = null;
+      } else {
+        if (
+          this.pendingEntryAnchor?.token !== request.token ||
+          this.pendingEntryAnchor.mode !== 'follow'
+        ) {
+          this.tx = null;
+        }
+        this.pendingEntryAnchor = request;
+      }
+      return;
+    }
     if (request.rowKey === null) {
       if (request.synced && this.rows.length > 0) {
         this.completedEntryToken = request.token;
@@ -952,6 +968,7 @@ export class ScrollController {
   private hasApplicablePendingEntryAnchor(): boolean {
     const pending = this.pendingEntryAnchor;
     if (!pending || pending.token <= this.completedEntryToken) return false;
+    if (pending.mode === 'follow') return this.rows.length > 0;
     if (pending.rowKey === null) return pending.synced && this.rows.length > 0;
     return this.geometry.indexOfKey(pending.rowKey) >= 0;
   }
@@ -960,6 +977,20 @@ export class ScrollController {
     const pending = this.pendingEntryAnchor;
     if (!pending || pending.token <= this.completedEntryToken) {
       this.pendingEntryAnchor = null;
+      return false;
+    }
+    if (pending.mode === 'follow') {
+      if (this.rows.length === 0) return false;
+      this.completedEntryToken = pending.token;
+      this.pendingEntryAnchor = null;
+      this.appliedEntryAnchor = null;
+      if (this.intent.kind !== 'follow') {
+        this.cancelGlide();
+        this.resetReaderInput();
+        this.replyRoom = 0;
+        this.setIntent({ kind: 'follow' });
+        return true;
+      }
       return false;
     }
     if (pending.rowKey === null) {
@@ -1183,10 +1214,7 @@ export class ScrollController {
         const resolved = resolveAnchor(this.rows, this.intent.anchor, this.geometry);
         if (resolved) {
           const settledScreenY =
-            this.contentTop +
-            this.geometry.offset(resolved.index) +
-            resolved.offsetPx -
-            actual;
+            this.contentTop + this.geometry.offset(resolved.index) + resolved.offsetPx - actual;
           this.intent = {
             kind: 'read',
             anchor: this.intent.anchor,
@@ -1373,10 +1401,15 @@ export class ScrollController {
   private targetScrollTop(): number {
     const max = this.maxScrollTop();
     const clamp = (value: number) => Math.min(Math.max(0, value), max);
-    if (this.pendingEntryAnchor?.rowKey) {
-      const pendingIndex = this.geometry.indexOfKey(this.pendingEntryAnchor.rowKey);
-      if (pendingIndex >= 0) {
-        return clamp(this.geometry.offset(pendingIndex));
+    if (this.pendingEntryAnchor && this.pendingEntryAnchor.token > this.completedEntryToken) {
+      if (this.pendingEntryAnchor.mode === 'follow' && this.rows.length > 0) {
+        return max;
+      }
+      if (this.pendingEntryAnchor.rowKey) {
+        const pendingIndex = this.geometry.indexOfKey(this.pendingEntryAnchor.rowKey);
+        if (pendingIndex >= 0) {
+          return clamp(this.geometry.offset(pendingIndex));
+        }
       }
     }
     if (this.glide) {

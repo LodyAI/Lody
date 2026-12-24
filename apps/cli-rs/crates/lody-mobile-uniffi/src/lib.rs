@@ -8,6 +8,8 @@
 
 #![recursion_limit = "256"]
 
+#[cfg(target_os = "android")]
+mod android_tls;
 pub mod attachments_ffi;
 pub mod callbacks;
 pub mod command_json;

@@ -13,9 +13,9 @@ description: lody session, project, machine(restore-id 포함), github, git-host
 
 | 하위 명령어 | 용도 | 로컬 데몬 필요 |
 | --- | --- | --- |
-| `lody session create` | GitHub 저장소 또는 로컬 프로젝트에서 새 세션 시작 | 예 |
-| `lody session chat` | 후속 턴 전송 (`queue` 또는 `--steer`) | 예 |
-| `lody session cancel` | 현재 실행 중인 턴 취소 | 예 |
+| `lody session create` | GitHub 저장소 또는 로컬 프로젝트에서 새 세션 시작 | 이 머신에서 실행할 때만 |
+| `lody session chat` | 후속 턴 전송 (`queue` 또는 `--steer`) | 이 머신에서 실행할 때만 |
+| `lody session cancel` | 현재 실행 중인 턴 취소 | 이 머신에서 실행할 때만 |
 | `lody session list` | 워크스페이스 세션 목록 조회 및 필터링 | 아니요 |
 | `lody session observe` | 스냅샷 출력 또는 실시간 JSONL 수명 주기 이벤트 스트리밍 | 아니요 *(클라우드 로그인)* |
 | `lody session history` | 사용자에게 보이는 대화 기록 턴 읽기 | 아니요 |
@@ -51,7 +51,7 @@ lody session cancel <sessionId>
 - `--mode <id>`, `--model <id>`, `--mcp-server-ids <json>`(`[]`는 모두 비활성화), 반복 가능한 `--env KEY=VALUE`.
 - 프롬프트 입력은 위치 텍스트, `--prompt`, `--prompt-file <path|->` 또는 stdin으로 전달.
 - 반복 가능한 `--attach <path>`: 전송 전 로컬 파일을 읽음(비어 있지 않은 파일 최대 **8개**, 개당 **100 MiB**; 이미지 크기 한도 내 지원 이미지는 시각 입력 유지).
-- `chat` 전용: `--delivery-mode <queue|steer>`(`--steer`는 축약 플래그이며 `--wait`와 함께 사용할 수 없음).
+- `chat` 전용: `--delivery-mode <queue|steer|interrupt>`(`--steer`는 축약 플래그이며 `--wait`와 함께 사용할 수 없음).
 - `--wait` 및 `--timeout <seconds>`: 턴이 완료될 때까지 대기한 뒤 종료.
 
 ### 조회, 관찰 및 수명 주기 관리

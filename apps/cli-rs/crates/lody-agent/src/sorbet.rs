@@ -3,6 +3,7 @@
 use async_trait::async_trait;
 use lody_ports::{PortError, PortResult};
 use serde::{Deserialize, Deserializer, Serialize};
+use serde_json::Value;
 use std::collections::BTreeMap;
 use std::sync::Arc;
 use zeroize::Zeroizing;
@@ -166,17 +167,24 @@ pub struct SorbetHarnessFeedback {
 #[serde(rename_all = "camelCase")]
 pub struct SorbetHostSettings {
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub locale: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub sandbox_mode: Option<SorbetSandboxMode>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub permission_mode_ceiling: Option<SorbetPermissionModeCeiling>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub network: Option<SorbetHostSettingsNetwork>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub default_model: Option<SorbetHostSettingsModelRef>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub approval_reviewer: Option<SorbetHostSettingsModelRef>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub default_child_model: Option<SorbetHostSettingsModelRef>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub harness_feedback: Option<SorbetHarnessFeedback>,
+    /// Tool execution policy; Sorbet validates it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tools: Option<serde_json::Value>,
 }
 
 fn deserialize_double_option<'de, T, D>(deserializer: D) -> Result<Option<Option<T>>, D::Error>
@@ -189,12 +197,24 @@ where
 
 /// Merge patch for [`SorbetHostSettings`].
 ///
-/// For `approval_reviewer` and `default_child_model`, `None` leaves the stored
+/// For `locale`, `default_model`, `approval_reviewer` and `default_child_model`, `None` leaves the stored
 /// value unchanged, `Some(None)` (`null` on the wire) clears the override back
 /// to Sorbet's built-in fallback, and `Some(Some(ref))` sets it.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct SorbetHostSettingsUpdate {
+    #[serde(
+        default,
+        deserialize_with = "deserialize_double_option",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub locale: Option<Option<String>>,
+    #[serde(
+        default,
+        deserialize_with = "deserialize_double_option",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub default_model: Option<Option<SorbetHostSettingsModelRef>>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub sandbox_mode: Option<SorbetSandboxMode>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -215,6 +235,8 @@ pub struct SorbetHostSettingsUpdate {
     pub default_child_model: Option<Option<SorbetHostSettingsModelRef>>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub harness_feedback: Option<SorbetHarnessFeedback>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tools: Option<serde_json::Value>,
 }
 
 /// Closed set of 10 pure machine-level plaintext Sorbet management commands.
@@ -268,13 +290,47 @@ pub enum SorbetControlCommand {
     /// Reads the machine-wide Sorbet host settings.
     #[serde(rename = "sorbet/host-settings-get", rename_all = "camelCase")]
     HostSettingsGet {
-        #[serde(default)]
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
         include_harness_feedback: bool,
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        include_locale: bool,
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        include_tools: bool,
     },
 
     /// Applies a merge patch to the machine-wide Sorbet host settings.
     #[serde(rename = "sorbet/host-settings-update", rename_all = "camelCase")]
-    HostSettingsUpdate { patch: SorbetHostSettingsUpdate },
+    HostSettingsUpdate {
+        patch: SorbetHostSettingsUpdate,
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        include_locale: bool,
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        include_tools: bool,
+    },
+
+    /// Scans the external and Pi plugins this machine can load.
+    #[serde(rename = "sorbet/plugins-scan", rename_all = "camelCase")]
+    PluginsScan {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        workspace: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        skip_pi_preflight: Option<bool>,
+    },
+
+    /// Reads the machine-wide plugin configuration.
+    #[serde(rename = "sorbet/plugins-config-get")]
+    PluginsConfigGet,
+
+    /// Merges `patch` into the machine-wide plugin configuration. Sorbet owns its schema.
+    #[serde(rename = "sorbet/plugins-config-update")]
+    PluginsConfigUpdate { patch: Value },
+
+    /// Changes one plugin entry, machine-wide or for one workspace directory.
+    #[serde(rename = "sorbet/plugins-entry-configure")]
+    PluginsEntryConfigure {
+        #[serde(flatten)]
+        entry: serde_json::Map<String, Value>,
+    },
 }
 
 /// Typed result corresponding to each [`SorbetControlCommand`] variant.
@@ -326,6 +382,22 @@ pub enum SorbetControlResult {
     /// Result for [`SorbetControlCommand::HostSettingsUpdate`].
     #[serde(rename = "sorbet/host-settings-update", rename_all = "camelCase")]
     HostSettingsUpdate { settings: SorbetHostSettings },
+
+    /// Result for [`SorbetControlCommand::PluginsScan`].
+    #[serde(rename = "sorbet/plugins-scan")]
+    PluginsScan { scan: Value },
+
+    /// Result for [`SorbetControlCommand::PluginsConfigGet`].
+    #[serde(rename = "sorbet/plugins-config-get")]
+    PluginsConfigGet { config: Value },
+
+    /// Result for [`SorbetControlCommand::PluginsConfigUpdate`].
+    #[serde(rename = "sorbet/plugins-config-update")]
+    PluginsConfigUpdate { config: Value },
+
+    /// Result for [`SorbetControlCommand::PluginsEntryConfigure`].
+    #[serde(rename = "sorbet/plugins-entry-configure")]
+    PluginsEntryConfigure { config: Value },
 }
 
 /// Non-secret machine-level snapshot of Sorbet's store for Flock mirroring.
@@ -410,7 +482,8 @@ pub trait SorbetControlPort: Send + Sync {
     /// so an uninitialized host does not fabricate an empty store mirror.
     async fn read_store_mirror(&self) -> PortResult<Option<SorbetStoreMirror>>;
 
-    /// Registers `sink` to receive [`SorbetStoreMirror`] updates until the
+    /// Registers `sink` to receive the current [`SorbetStoreMirror`] in the background and
+    /// every later update until the
     /// returned [`StoreMirrorSubscription`] guard is dropped.
     async fn subscribe_store_mirror(
         &self,
@@ -546,7 +619,7 @@ mod tests {
                         settings: SorbetHostSettings::default(),
                     })
                 }
-                SorbetControlCommand::HostSettingsUpdate { patch } => {
+                SorbetControlCommand::HostSettingsUpdate { patch, .. } => {
                     let settings = SorbetHostSettings {
                         sandbox_mode: patch.sandbox_mode,
                         permission_mode_ceiling: patch.permission_mode_ceiling,
@@ -554,8 +627,25 @@ mod tests {
                         approval_reviewer: patch.approval_reviewer.flatten(),
                         default_child_model: patch.default_child_model.flatten(),
                         harness_feedback: patch.harness_feedback,
+                        ..SorbetHostSettings::default()
                     };
                     Ok(SorbetControlResult::HostSettingsUpdate { settings })
+                }
+                SorbetControlCommand::PluginsScan { .. } => {
+                    Ok(SorbetControlResult::PluginsScan { scan: Value::Null })
+                }
+                SorbetControlCommand::PluginsConfigGet => {
+                    Ok(SorbetControlResult::PluginsConfigGet {
+                        config: Value::Null,
+                    })
+                }
+                SorbetControlCommand::PluginsConfigUpdate { patch } => {
+                    Ok(SorbetControlResult::PluginsConfigUpdate { config: patch })
+                }
+                SorbetControlCommand::PluginsEntryConfigure { entry } => {
+                    Ok(SorbetControlResult::PluginsEntryConfigure {
+                        config: Value::Object(entry),
+                    })
                 }
             }
         }
@@ -609,6 +699,8 @@ mod tests {
             SorbetControlCommand::ModelsList { provider_id: None },
             SorbetControlCommand::HostSettingsGet {
                 include_harness_feedback: true,
+                include_locale: true,
+                include_tools: false,
             },
             SorbetControlCommand::HostSettingsUpdate {
                 patch: SorbetHostSettingsUpdate {
@@ -625,11 +717,30 @@ mod tests {
                         model_id: "gpt-5-mini".to_string(),
                     })),
                     harness_feedback: Some(SorbetHarnessFeedback { enabled: false }),
+                    locale: Some(None),
+                    default_model: None,
+                    tools: Some(serde_json::json!({ "read": {} })),
                 },
+                include_locale: true,
+                include_tools: true,
+            },
+            SorbetControlCommand::PluginsScan {
+                workspace: Some("/work".to_string()),
+                skip_pi_preflight: Some(true),
+            },
+            SorbetControlCommand::PluginsConfigGet,
+            SorbetControlCommand::PluginsConfigUpdate {
+                patch: serde_json::json!({ "discovery": { "piUser": true } }),
+            },
+            SorbetControlCommand::PluginsEntryConfigure {
+                entry: serde_json::Map::from_iter([
+                    ("entryId".to_string(), Value::from("directory:lint")),
+                    ("enabled".to_string(), Value::Null),
+                ]),
             },
         ];
 
-        assert_eq!(commands.len(), 10);
+        assert_eq!(commands.len(), 14);
         for cmd in commands {
             let raw = serde_json::to_string(&cmd).expect("serialize command");
             assert!(

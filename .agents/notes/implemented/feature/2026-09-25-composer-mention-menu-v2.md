@@ -157,10 +157,7 @@ This section supersedes the placement and detail-pane sizing described above.
 ## Verification
 
 - Storybook, light and dark, English and Chinese: every
-  `Mentions/MentionTwoLevelMenu` state, and a new `FloatingAtCaret` story that
-  mounts the real `MentionTwoLevelMenu` over a live textarea — typing `@`, `/`,
-  `$` and `@role:` exercised placement above and below the caret, the highlight,
-  the narrow-composer pane and the 390px docked mobile strip.
+  `Mentions/MentionTwoLevelMenu` state.
 - `tests/mention-registry.test.ts` covers the name/folder split (nested, root
   and directory) and the command `hint`; `tests/mention-two-level-menu.test.tsx`
   asserts the detail pane is beside the rows rather than one of them;

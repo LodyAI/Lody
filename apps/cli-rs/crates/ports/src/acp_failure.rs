@@ -169,7 +169,12 @@ pub enum AcpFailure {
     RuntimeMissing(MissingRuntime),
 
     #[error("failed to spawn ACP process '{command}': {detail}")]
-    ProcessSpawn { command: String, detail: String },
+    ProcessSpawn {
+        command: String,
+        detail: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        os_errno: Option<i32>,
+    },
 
     #[error("ACP process crashed during {phase} (exit={exit:?}): {stderr_tail}")]
     ProcessCrashed {
@@ -297,6 +302,16 @@ impl AcpFailure {
             message,
             data,
         }
+    }
+
+    pub fn is_codex_refresh_contention(&self) -> bool {
+        matches!(
+            self,
+            Self::AgentRpc {
+                data: Some(val),
+                ..
+            } if val.get("kind").and_then(Value::as_str) == Some("codex_refresh_contention")
+        )
     }
 
     pub fn port_kind(&self) -> PortErrorKind {

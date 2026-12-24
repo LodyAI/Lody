@@ -44,7 +44,7 @@ describe('buildHistoryReplayImport', () => {
     ]);
   });
 
-  it('drops tool images from imported history without dropping tool state or text', () => {
+  it('keeps only a marker for tool images in imported history, with tool state and text', () => {
     const result = buildHistoryReplayImport(
       [
         makeNotification({
@@ -93,6 +93,15 @@ describe('buildHistoryReplayImport', () => {
     );
     expect(result.droppedNotifications).toBe(0);
     expect(result.history).toHaveLength(2);
+    const omitted = {
+      type: 'content',
+      content: {
+        type: 'image',
+        data: '',
+        mimeType: 'image/png',
+        _meta: { lody: { imageOmitted: true } },
+      },
+    };
     expect(contentsOf(result.history[1]!)).toMatchObject([
       {
         type: 'tool_call',
@@ -100,6 +109,8 @@ describe('buildHistoryReplayImport', () => {
         title: 'Screenshot',
         status: 'completed',
         content: [
+          omitted,
+          omitted,
           { type: 'content', content: { type: 'text', text: 'Page inspected' } },
           { type: 'content', content: { type: 'audio', mimeType: 'audio/wav', data: 'AUDIO' } },
           {

@@ -469,3 +469,93 @@ void test('auth query store drops null organization items and degrades malformed
   assert.equal(malformedSessionStore.atom.get().data, null)
   assert.ok(malformedSessionStore.atom.get().error instanceof BoundaryDecodeError)
 })
+
+void test('auth query store stays pending across null-data refetches and pending resets without flashing idle', async () => {
+  const firstFetch = deferred()
+  const postLoginFetch = deferred()
+  const retryFetch = deferred()
+  const backgroundFetch = deferred()
+  const responses = [firstFetch, postLoginFetch, retryFetch, backgroundFetch]
+  let attempt = 0
+  const observed = []
+
+  const orgsStore = createAuthQueryStore(
+    'listOrganizations',
+    async () => await responses[attempt++].promise,
+    {
+      decode: (raw) => decodeBetterAuthOrganizations('test.listOrganizations', raw)
+    }
+  )
+  const stopListen = orgsStore.atom.listen((snapshot) => {
+    observed.push({
+      data: snapshot.data,
+      isPending: snapshot.isPending,
+      isRefetching: snapshot.isRefetching,
+      error: snapshot.error
+    })
+  })
+
+  // Stale pre-login request is superseded by a pending reset + fresh refetch after login.
+  orgsStore.reset(null, { pending: true })
+  assert.equal(orgsStore.atom.get().data, null)
+  assert.equal(orgsStore.atom.get().isPending, true)
+  assert.equal(orgsStore.atom.get().isRefetching, false)
+
+  const postLoginRun = orgsStore.refetch()
+  assert.equal(orgsStore.atom.get().data, null)
+  assert.equal(orgsStore.atom.get().isPending, true)
+  assert.equal(orgsStore.atom.get().isRefetching, true)
+
+  // Late response from the pre-reset request must be ignored.
+  firstFetch.resolve({ data: null, error: { status: 401, message: 'Unauthorized' } })
+  await Promise.resolve()
+  assert.equal(orgsStore.atom.get().isPending, true)
+  assert.equal(orgsStore.atom.get().error, null)
+
+  // A failed post-login fetch settles with error; retrying with null data must re-enter isPending.
+  postLoginFetch.resolve({ data: null, error: { status: 503, message: 'Unavailable' } })
+  await postLoginRun
+  assert.equal(orgsStore.atom.get().isPending, false)
+  assert.deepEqual(orgsStore.atom.get().error, { status: 503, message: 'Unavailable' })
+
+  const retryRun = orgsStore.refetch()
+  assert.equal(orgsStore.atom.get().data, null)
+  assert.equal(orgsStore.atom.get().isPending, true)
+  assert.equal(orgsStore.atom.get().isRefetching, true)
+  assert.equal(orgsStore.atom.get().error, null)
+
+  retryFetch.resolve({
+    data: [{ id: 'org-1', slug: 'alpha', name: 'Alpha' }],
+    error: null
+  })
+  await retryRun
+  assert.equal(orgsStore.atom.get().isPending, false)
+  assert.equal(orgsStore.atom.get().isRefetching, false)
+  assert.deepEqual(orgsStore.atom.get().data, [{ id: 'org-1', slug: 'alpha', name: 'Alpha' }])
+
+  // Once data exists, a background refetch keeps isPending false while signaling isRefetching.
+  const backgroundRun = orgsStore.refetch()
+  assert.equal(orgsStore.atom.get().isPending, false)
+  assert.equal(orgsStore.atom.get().isRefetching, true)
+  assert.deepEqual(orgsStore.atom.get().data, [{ id: 'org-1', slug: 'alpha', name: 'Alpha' }])
+
+  backgroundFetch.resolve({
+    data: [{ id: 'org-1', slug: 'alpha', name: 'Alpha' }],
+    error: null
+  })
+  await backgroundRun
+  assert.equal(orgsStore.atom.get().isPending, false)
+  assert.equal(orgsStore.atom.get().isRefetching, false)
+  assert.equal(
+    observed.some(
+      (entry) =>
+        entry.data === null &&
+        entry.isPending === false &&
+        entry.isRefetching === true &&
+        entry.error === null
+    ),
+    false
+  )
+
+  stopListen()
+})

@@ -98,17 +98,17 @@ lody mcp auth status
 
 ## lody today
 
-Lee, busca, edita y exporta notas diarias de esquema de [Today](/es/docs/today). Las referencias de nodos aceptan enlaces canónicos `lody://today/<userId>/<YYYY-MM-DD>?workspace=<id>&focus=<treeId>`, enlaces web en la nube o `TreeID` directos dentro de una misma página, y siguen automáticamente los nodos movidos a otro día.
+Lee, busca, edita y exporta notas diarias de esquema de [Today](/es/docs/today-notes). Las referencias de nodos aceptan enlaces canónicos `lody://today/<userId>/<YYYY-MM-DD>?workspace=<id>&focus=<treeId>`, enlaces web en la nube o `TreeID` directos dentro de una misma página, y siguen automáticamente los nodos movidos a otro día.
 
 | Subcomando | Propósito |
 | --- | --- |
 | `lody today [date]` | Lee una página de Today (`today`, `yesterday` o `YYYY-MM-DD`) |
-| `lody today list` | Lista páginas de Today no vacías en un rango de fechas |
+| `lody today list` | Lista páginas de Today en un rango de fechas |
 | `lody today search` | Busca nodos por texto, estado de tarea o mención |
 | `lody today add` | Añade o inserta un nodo (`--todo`, `--outline`, `--kind code --lang <lang>`, `--markdown`) |
 | `lody today edit <ref>` | Reemplaza texto de nodo, código o tabla GFM completa (`--expect-text`, `--kind text\|code`) |
 | `lody today cell <ref> <row> <col> <text>` | Actualiza una celda de tabla (`row 0` es el encabezado; las ediciones simultáneas se fusionan por celda) |
-| `lody today todo <ref> <done\|open\|clear>` | Define o limpia el estado de la casilla de tarea |
+| `lody today todo <ref> [--done\|--open\|--clear]` | Define o limpia el estado de la casilla de tarea |
 | `lody today move` | Reordena o cambia el padre de nodos en la misma página |
 | `lody today rm` | Elimina nodos (`--recursive` para subárboles) |
 | `lody today image <upload\|edit\|remove\|get>` | Adjunta (archivo local o URL pública `http(s)`, hasta 10 MB), actualiza `--alt` / `--display-width`, desvincula o descarga la imagen de un nodo |
@@ -122,7 +122,7 @@ lody today add --kind code --lang ts "const ok = true;"
 lody today image upload <ref> ./screenshot.png --alt "Latency chart"
 lody today cell <ref> 1 2 "Shipped"
 lody today search --todo open --json
-lody today export --from 2026-12-01 --to 2026-12-07 ./notes
+lody today export --from 2026-12-01 --to 2026-12-07 -o ./notes
 ```
 
 ## lody schedule

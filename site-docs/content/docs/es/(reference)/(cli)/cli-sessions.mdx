@@ -13,9 +13,9 @@ Los comandos que ejecutan un agente localmente (`create`, `chat`, `cancel`, `inb
 
 | Subcomando | Propósito | ¿Requiere daemon local? |
 | --- | --- | --- |
-| `lody session create` | Inicia una nueva sesión en un repositorio de GitHub o proyecto local | Sí |
-| `lody session chat` | Envía un turno de seguimiento (`queue` o `--steer`) | Sí |
-| `lody session cancel` | Cancela el turno actualmente en ejecución | Sí |
+| `lody session create` | Inicia una nueva sesión en un repositorio de GitHub o proyecto local | Solo si se ejecuta en esta máquina |
+| `lody session chat` | Envía un turno de seguimiento (`queue` o `--steer`) | Solo si se ejecuta en esta máquina |
+| `lody session cancel` | Cancela el turno actualmente en ejecución | Solo si se ejecuta en esta máquina |
 | `lody session list` | Lista y filtra sesiones del espacio de trabajo | No |
 | `lody session observe` | Imprime una instantánea o transmite eventos JSONL en vivo del ciclo de vida | No *(inicio de sesión en nube)* |
 | `lody session history` | Lee turnos visibles de la transcripción orientada al usuario | No |
@@ -51,7 +51,7 @@ Flags principales en `create` / `chat`:
 - `--mode <id>`, `--model <id>`, `--mcp-server-ids <json>` (`[]` deshabilita todos), `--env CLAVE=VALOR` repetible.
 - Entrada del prompt desde texto posicional, `--prompt`, `--prompt-file <ruta|->` o stdin.
 - `--attach <ruta>` repetible: lee archivos locales antes de enviar (hasta **8 archivos no vacíos**, **100 MiB cada uno**; las imágenes compatibles dentro del límite de imagen conservan la entrada visual).
-- En `chat`: `--delivery-mode <queue|steer>` (`--steer` es un atajo y no puede combinarse con `--wait`).
+- En `chat`: `--delivery-mode <queue|steer|interrupt>` (`--steer` es un atajo y no puede combinarse con `--wait`).
 - `--wait` y `--timeout <segundos>` esperan a que finalice el turno antes de salir.
 
 ### Inspeccionar, observar y gestionar el ciclo de vida

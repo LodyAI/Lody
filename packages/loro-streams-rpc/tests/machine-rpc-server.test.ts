@@ -3914,6 +3914,37 @@ describe('LoroStreamsMachineRpcServer', () => {
     server.stop();
   });
 
+  it('backs off rate-limited reads, resets on ordinary failures and cancels the wait on stop', async () => {
+    vi.useFakeTimers({ now: 0 });
+    const reads: number[] = [];
+    const server = new LoroStreamsMachineRpcServer({
+      logger: createSilentLogger(),
+      workspaceId: 'workspace-1' as WorkspaceId,
+      machineId: 'machine-1' as MachineId,
+      streamClient: {
+        ensureJsonStream: async () => {},
+        appendJson: async () => 'next-offset',
+        readJsonLive: async () => {
+          reads.push(Date.now());
+          if (reads.length === 3) throw new Error('connection reset');
+          throw new LoroStreamsGatewayError('rate limited', 429);
+        },
+      },
+      getMachineStatus: vi.fn(),
+      refreshMachineAcpCapabilities: vi.fn(),
+    });
+    try {
+      await server.start();
+      await vi.advanceTimersByTimeAsync(21_000);
+      expect(reads).toEqual([0, 5_000, 15_000, 16_000, 21_000]);
+      server.stop();
+      expect(vi.getTimerCount()).toBe(0);
+    } finally {
+      server.stop();
+      vi.useRealTimers();
+    }
+  });
+
   it('stops the request loop and notifies on a non-retriable token auth failure', async () => {
     const workspaceId = 'workspace-1' as WorkspaceId;
     const machineId = 'machine-1' as MachineId;

@@ -4,16 +4,16 @@
 
 ## Ownership
 
-| Area                | Source of truth                                                | Contract                                                                                                                    |
-| ------------------- | -------------------------------------------------------------- | --------------------------------------------------------------------------------------------------------------------------- |
-| Contributor prompts | `PULL_REQUEST_TEMPLATE.md`, Issue Forms                        | Ask only for public, actionable contribution context.                                                                       |
-| PR validation       | `scripts/check-pr-body.mjs`                                    | Validate the rendered template contract without GitHub mutations.                                                           |
-| PR reconciliation   | `scripts/pr-policy.mjs`                                        | Own disposition, findings, labels, comments, grace period, cleanup, and expiry.                                             |
-| Issue linking       | `scripts/pr-issue-link.mjs`                                    | Parse and normalize only `## Related issue`.                                                                                |
-| Event orchestration | `workflows/pr-policy.yml`, `workflows/pr-policy-reconcile.yml` | Route every PR event and audit through one concurrency group and one reconciler.                                            |
-| Scope labels        | `labeler.yml`, `workflows/pr-scope.yml`                        | Derive configured `scope:*` labels from changed paths.                                                                      |
+| Area                | Source of truth                                                | Contract                                                                                                                                                                                                                                                             |
+| ------------------- | -------------------------------------------------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| Contributor prompts | `PULL_REQUEST_TEMPLATE.md`, Issue Forms                        | Ask only for public, actionable contribution context.                                                                                                                                                                                                                |
+| PR validation       | `scripts/check-pr-body.mjs`                                    | Validate the rendered template contract without GitHub mutations.                                                                                                                                                                                                    |
+| PR reconciliation   | `scripts/pr-policy.mjs`                                        | Own disposition, findings, labels, comments, grace period, cleanup, and expiry.                                                                                                                                                                                      |
+| Issue linking       | `scripts/pr-issue-link.mjs`                                    | Parse and normalize only `## Related issue`.                                                                                                                                                                                                                         |
+| Event orchestration | `workflows/pr-policy.yml`, `workflows/pr-policy-reconcile.yml` | Route every PR event and audit through one concurrency group and one reconciler.                                                                                                                                                                                     |
+| Scope labels        | `labeler.yml`, `workflows/pr-scope.yml`                        | Derive configured `scope:*` labels from changed paths.                                                                                                                                                                                                               |
 | Code checks         | `workflows/ci.yml`, `scripts/select-ci-scope.mjs`              | Keep `Static checks`/`Tests` on PRs and merge groups. PR planning fails open. Never set workflow `paths`. Only main writes pnpm's store cache. PR Vitest runs [narrow to related files](../.agents/notes/implemented/testing/2026-11-17-ci-vitest-related-tests.md). |
-| Codex review        | root `AGENTS.md` `## Code Review Rules`, `codex-review.md`     | Report only P0/P1, security first; 👍 when the linked Issue is solved.                                                      |
+| Codex review        | root `AGENTS.md` `## Code Review Rules`, `codex-review.md`     | Report only P0/P1, security first; 👍 when the linked Issue is solved.                                                                                                                                                                                               |
 
 Do not duplicate a rule across these layers. Changes to required PR template
 headings must update the checker in the same commit and validate representative
@@ -116,15 +116,6 @@ their failures and perform expiry.
 - The advisory `E2EE browser suites` job in `ci.yml` (selection in
   `scripts/plan-e2ee-browser.mjs`) stays outside `Tests` and is not a required
   check until it has been stable on PRs.
-
-- `notify-desktop-nightly.yml` sends accepted main SHA notifications to the
-  designated release-PR maintenance workflow only. OSS pushes must not directly
-  authorize a desktop release: the receiving repository requires a merged release PR. It checks
-  out no source and receives no installer signing or storage credentials. Destination
-  configuration is operator-owned; its GitHub App token is scoped to one configured
-  repository with Actions write, and is revoked after the job. That permission can
-  control other Actions in the destination, so the App installation itself must be
-  limited to the intended repository. This does not publish the local-only desktop.
 
 - Issue Forms cover only components present in the public repository. Keep Bug/Feature title prefixes, issue types, and existing labels aligned; route
   product support and security reports out of public issues, and request only

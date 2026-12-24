@@ -5,14 +5,17 @@
 
 pub mod control_plane;
 pub mod e2ee;
+pub mod execution_approval;
 pub mod fs_util;
 pub mod profile;
 pub mod today;
 
 pub use control_plane::{
     AuthAndAccessPort, E2eeControlPort, EntitlementControlPort, LodyControlBackend,
-    NotificationPort, PreviewTunnelPort, PushDeviceRegistration, ScmControlPort,
-    SessionSharePublishRequest, SessionShareRecord, SessionSharingPort, StreamsTokenPort,
+    MachineSessionReadGrants, MemberReadSharedSession, NotificationPort, PreviewTunnelPort,
+    PushDeviceRegistration, ScmControlPort, SessionSharePublishRequest, SessionShareRecord,
+    SessionSharingPort, StreamsTokenPort, VisibleLocalProjectRecord, VisibleMachineRecord,
+    WorkspaceVisibilityFacts, WorkspaceVisibilityPort,
 };
 pub use e2ee::{
     AttachmentContext, CODE_COLLAB_V3_E2EE_METHODS,
@@ -46,7 +49,8 @@ pub use e2ee::{
     is_js_whitespace, is_member_signable_input, js_trim, js_trim_start, machine_sharing_resource,
     open_machine_sharing_frame_v1, open_xwing_sealed_box, permission_prompt_binding,
     permission_response_content, seal_machine_sharing_frame_v1_with_nonce, seal_xwing_sealed_box,
-    strip_mirror_metadata, turn_execution_content, update_machine_sharing_state,
+    strip_mirror_metadata, turn_execution_content, turn_execution_input_value,
+    update_machine_sharing_state,
 };
 pub use profile::{
     AuthIssuerUrl, BackendCapabilities, BackendNetworkPolicy, ControlApiUrl, MAX_SERVER_ID_LENGTH,

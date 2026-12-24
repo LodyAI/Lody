@@ -119,7 +119,7 @@ lody logout                        # このマシンのローカル認証情報�
 | --- | --- |
 | `lody daemon start` | バックグラウンドデーモンを起動（`--auth`、`--machine-name`、`--skip-auth-check`） |
 | `lody daemon stop` | 稼働中デーモンを安全にドレインして停止 |
-| `lody daemon status` | デーモン PID、マシン ID、バージョン、接続状態を表示 |
+| `lody daemon status` | デーモン PID、マシン ID、接続状態を表示 |
 | `lody daemon logs` | `~/.lody/logs` から直近のデーモンログを表示（`-n, --lines <count>`、デフォルト `50`） |
 | `lody daemon restart` | 保存された起動オプションを再利用してデーモンを再起動 |
 | `lody daemon install` | スタンドアロンバイナリを管理サービスとしてインストール（`--auth`、`--start`、`--autostart`、`--replace`、`--no-modify-path`） |
@@ -183,7 +183,6 @@ lody app reset-cache --cancel # 再起動前に予約済みリセットを取り
 | `lody workspace members` | ワークスペースメンバーを一覧表示（`lody today --member` 等に有用） |
 | `lody workspace export --out <file>` | 再インポート可能なワークスペースバンドルをエクスポート（Owner / Admin 向け、`--offline` 対応） |
 | `lody workspace import <file>` | ワークスペースバンドルをマージインポート（`--dry-run`、`--yes`） |
-| `lody workspace reset-identity` | ローカルのワークスペースアイデンティティをリセット（安全なリトライ用 `--reset-id <uuid>`） |
 
 ```bash
 lody workspace list

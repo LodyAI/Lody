@@ -808,3 +808,40 @@ fn long_path_data_plane_uds_enforces_s1_and_rejects_shared_tmp() {
         "fail-closed path must not touch shared tmp"
     );
 }
+
+#[tokio::test]
+async fn window_without_a_joined_room_can_subscribe_to_workspace_updates() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let shutdown = CancellationToken::new();
+    let (sock_path, server_task) = start_local_loro_data_plane_server(
+        dir.path(),
+        "test-subscribe",
+        "tok-dp-sub".to_string(),
+        Arc::new(StubDataPlaneSync::new()),
+        shutdown.clone(),
+    )
+    .await
+    .expect("start dp");
+    let (mut reader, mut writer) = connect_and_auth_dp(&sock_path, "tok-dp-sub").await;
+    for message in [
+        json!({
+            "type": "subscribe",
+            "protocolVersion": LOCAL_LORO_DATA_PLANE_PROTOCOL_VERSION,
+            "workspaceId": "ws-sub",
+            "peerId": "peer-sub",
+        }),
+        json!({
+            "type": "ping",
+            "protocolVersion": LOCAL_LORO_DATA_PLANE_PROTOCOL_VERSION,
+        }),
+    ] {
+        writer
+            .write_all(format!("{message}\n").as_bytes())
+            .await
+            .expect("write message");
+    }
+    let reply = read_dp_json(&mut reader).await;
+    assert_eq!(reply["type"], "pong", "subscribe was refused: {reply}");
+    shutdown.cancel();
+    server_task.await.expect("server stops");
+}

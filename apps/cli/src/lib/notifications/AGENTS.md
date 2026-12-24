@@ -59,7 +59,7 @@
   skips the terminal-outcome and permission/question mobile pushes. Live Activity
   sync, the permission Inbox record and the desktop projection are unchanged.
   Suppress only on positive evidence: an unreadable, unjoined or stale presence
-  sends. [Decision](../../../../../.agents/notes/proposed/architecture/2026-10-13-agent-native-attention.md#open-desktop-mobile-suppression-2026-11-17-widened-2026-12-22).
+  sends. [Decision](../../../../../.agents/notes/implemented/architecture/2026-10-13-agent-native-attention.md#open-desktop-mobile-suppression-2026-11-17-widened-2026-12-22).
 - Best-effort delivery is intentional. No notification database, outbox, pending
   TTL, notification-send retry, reconnect replay, lock-to-mobile handoff or exactly-once
   protocol. Existing execution/Operation persistence and recovery are unchanged.

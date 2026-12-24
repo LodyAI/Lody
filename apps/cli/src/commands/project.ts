@@ -27,6 +27,10 @@ import {
   promptWorkspaceSelection,
   sendLocalProjectControl,
 } from '@/lib/local-project-control-client';
+import {
+  resolveRustLocalControlTarget,
+  shouldRouteLocalWorkspaceToRustIpc,
+} from '@/lib/rust-local-session-ipc';
 import { renderTerminalTable } from '@/lib/terminal-table';
 import { getLogger, rootLogger } from '@/utils/logger';
 import { formatErrorMessage } from '@/utils/format-error';
@@ -66,6 +70,14 @@ function setDebugIfEnabled(options: CommonOptions): void {
   if (options.debug) {
     rootLogger.setDebug(true);
   }
+}
+
+async function resolveProjectMachineIdOrExit(workspace?: string): Promise<MachineId> {
+  const rustTarget = await resolveRustLocalControlTarget(workspace);
+  if (rustTarget?.machineId) {
+    return rustTarget.machineId as MachineId;
+  }
+  return resolveMachineIdOrExit();
 }
 
 function resolveMachineIdOrExit(): MachineId {
@@ -210,7 +222,7 @@ const projectAddCommand = new Command('add')
       process.exit(1);
     }
 
-    const machineId = resolveMachineIdOrExit();
+    const machineId = await resolveProjectMachineIdOrExit(options.workspace);
     const rootPath = path.resolve(projectPath ?? '.');
 
     let response = await sendLocalProjectControl(
@@ -370,15 +382,28 @@ const projectDeleteCommand = new Command('delete')
     }
   });
 
-async function listLocalProjects() {
-  const machineId =
-    getCliPlatformKind() === 'local'
-      ? ((await Effect.runPromise(makeLocalWorkspaceCatalog().read())).machine?.machineId as
-          | MachineId
-          | undefined)
-      : getAuthContextOrThrow('project').machineId;
+async function listLocalProjects(workspace?: string) {
+  const rustTarget = await resolveRustLocalControlTarget(workspace);
+  let machineId = rustTarget?.machineId as MachineId | undefined;
+  if (!machineId) {
+    if (getCliPlatformKind() === 'local') {
+      const catalog = await Effect.runPromise(makeLocalWorkspaceCatalog().read());
+      machineId = catalog.machine?.machineId as MachineId | undefined;
+    } else {
+      machineId = getAuthContextOrThrow('project').machineId;
+    }
+  }
   if (!machineId) throw new Error('No local machine found. Start the Lody daemon first.');
-  const response = await sendLocalProjectControl({ type: 'local-project/list', machineId });
+  const response = await sendLocalProjectControl({
+    type: 'local-project/list',
+    machineId,
+    // The TypeScript daemon's strict list schema accepts only type and machineId.
+    ...(rustTarget && workspace ? { workspace } : {}),
+  });
+  if (workspace !== undefined && response.ok && response.type === 'local-project/list') {
+    const workspaces = response.result.workspaces.filter((item) => item.workspaceId === workspace);
+    return { machineId, response: { ...response, result: { workspaces } } };
+  }
   return { machineId, response };
 }
 
@@ -391,6 +416,7 @@ const projectListCommand = addDiscoveryOptions(new Command('list'))
   .option('--json', 'Output machine-readable JSON')
   .option('-d, --debug', 'enable debug output')
   .action(async (options: ListProjectOptions & { catalog?: boolean }) => {
+    const isLocalWorkspace = shouldRouteLocalWorkspaceToRustIpc(options.workspace);
     if (
       options.catalog ||
       options.kind ||
@@ -398,7 +424,7 @@ const projectListCommand = addDiscoveryOptions(new Command('list'))
       options.limit ||
       options.cursor ||
       options.allPages ||
-      shouldUseRemoteProjectCatalog(options)
+      (!isLocalWorkspace && shouldUseRemoteProjectCatalog(options))
     ) {
       await runDiscoveryList('project', options);
       return;
@@ -407,7 +433,7 @@ const projectListCommand = addDiscoveryOptions(new Command('list'))
       'project',
       options,
       async () => {
-        const { response } = await listLocalProjects();
+        const { response } = await listLocalProjects(options.workspace);
         renderProjectListResponse(response, options);
       },
       { localOnly: true }
@@ -469,14 +495,12 @@ type WorktreeOptions = CommonOptions & {
 };
 
 async function resolveWorktreeProject(selector: string, workspace?: string) {
-  const { machineId, response } = await listLocalProjects();
+  const { machineId, response } = await listLocalProjects(workspace);
   if (!response.ok) throw new Error(response.message);
   if (response.type !== 'local-project/list') throw new Error('Unexpected project list response');
   const root = path.resolve(selector);
   const matches = collectSelectableProjects(response).filter(
-    (project) =>
-      (workspace === undefined || project.workspaceId === workspace) &&
-      (project.localProjectId === selector || project.rootPath === root)
+    (project) => project.localProjectId === selector || project.rootPath === root
   );
   const [project] = matches;
   if (!project || !selector.trim())

@@ -2,7 +2,7 @@
 
 `service.ts` adapts the legacy iOS wire contract to the shared
 [device preview core](../device-preview/README.md), which owns ephemeral operations
-and machine-wide platform-scoped leases. `devices.ts` is the simctl boundary. Lifecycle RPC
+and machine-wide platform-scoped leases. It is also the simctl boundary. Lifecycle RPC
 uses the shared `iosSimulator: 1` capability and `ios-simulator/control` command
 union. Browser owns a separate service and separate transport instances.
 
@@ -19,12 +19,12 @@ The pinned Baguette executable runs in an IPC-owned worker. Worker, native serve
 simctl and guest-helper processes start through `@lody/shared/node/process`;
 cancellation joins the shared whole-tree termination policy. The native HTTP API
 stays on loopback; only the bound device's MJPEG stream and validated one/two-finger
-input cross `gateway.ts`, along with typed device controls on the private preview
-connection. `device-controls.ts` maps these controls to fixed native endpoints;
+input cross `../device-preview/gateway.ts`, along with typed device controls on the private preview
+connection. `controls.ts` maps these controls to fixed native endpoints;
 text writes the simulator clipboard through the IPC worker, then sends Cmd-V.
-`host-controls.ts` owns fixed xcrun commands for pasteboard, appearance, shake and deep links,
+It also owns fixed xcrun commands for pasteboard, appearance, shake and deep links,
 joining their exit on cancellation. Baguette handles HID only; its Foundation subprocess
-paths are not used because killing the server does not reap their separate process groups. The gateway serves the fixed `viewer.ts` artifact. The
+paths are not used because killing the server does not reap their separate process groups. The gateway serves the fixed `../device-preview/viewer.ts` artifact. The
 React iframe validates source/origin/operation before accepting viewer state.
 Opaque (`file://`) desktop parents transfer a MessagePort to the exact viewer origin;
 the artifact binds it once after validating the parent and operation, and uses it for
@@ -90,7 +90,7 @@ checks cover the [historical WebSocket sleep crash](../../../../.agents/notes/im
 ## Verification
 
 Run the simulator tests plus the existing local-proxy and Quick Tunnel regressions.
-`baguette-process.test.ts` checks real worker/native-child reaping with an isolated
+`process.test.ts` checks real worker/native-child reaping with an isolated
 fixture; lifecycle and gateway tests cover cancellation, cross-workspace exclusion,
 stale stops, idle expiry, denied media access, input filtering and touch release.
 The frontend controller/facade tests cover routing and the exact-origin handshake.
@@ -101,74 +101,49 @@ The fixed viewer prefers Baguette AVCC/H.264 when WebCodecs is available. It pro
 support for the actual avcC configuration; unsupported configurations and decode/protocol failures
 reconnect once using MJPEG. Transport interruption retries H.264 with a bounded budget. Existing private capability, operation,
 origin and touch-release boundaries apply. No runtime rebuild/mirror or new dependency
-is required. Remote H.264 targets viewport resolution with scale at most 2, starts at
-600 kbps, and adapts between 150 kbps and 2 Mbps from sustained ACK queue delay; same-machine
+is required. Remote H.264 targets viewport resolution with scale at most 2, uses
+a fixed 600 kbps; same-machine
 video retains native resolution at 4 Mbps. These are encoder targets, not guarantees.
-Tiny static deltas do not count as evidence that a higher bitrate will fit the link.
 
-`h264-codec.ts` parses the pinned encoder's progressive SPS/PPS and slice reference
-numbers. A native backlog gap invalidates the chain. `h264-flow.ts` preserves encoded
+`service.ts` parses the pinned encoder's progressive SPS/PPS and slice reference
+numbers. A native backlog gap invalidates the chain. `DeviceH264Flow` in `../device-preview/gateway.ts` preserves encoded
 order, with at most 64 queued packets, 2 MiB, and one second of unsent age; overload
-abandons the chain until an IDR. Recovery requests are at most once a second, after
-outstanding credit drains. Every IDR carries its avcC. The outstanding window is
-bounded by 64 frames and 64–256 KiB remotely (2 MiB locally; an oversized IDR alone).
-Bitrate pacing and receiver credit are separate from JPEG's size/RTT estimator.
+abandons the chain until an IDR. Recovery requests are at most once a second, while
+outstanding credit remains. Every IDR carries its avcC. The outstanding window is
+bounded by 64 frames and 256 KiB remotely (2 MiB locally; an oversized IDR alone).
 The browser bounds configuration/decode work and coalesces only decoded VideoFrames;
 all discarded GPU frames close. At 16 pending decode requests or 32 pending outputs,
 submission waits for dequeue/output rather than resetting the reference chain. The
 encoded queue remains bounded to 32 packets / 2 MiB. Overflow or three seconds
 without decoded progress requests a fresh IDR; hiding cancels the watchdog.
 Three unsuccessful recoveries are allowed before MJPEG. Thirty decoded pictures
-spanning at least three seconds, with no output gap over one second, reset that
+with no output gap over one second reset that
 budget. A lone successful picture or an idle interval does not.
 Unexpected reference layouts fail to the known JPEG path rather than guessing.
 
-MJPEG fallback uses viewport/DPR-based integer downsampling (1–4, DPR capped at 2),
-then trade sharpness for responsiveness on slow links, aiming for 8 delivered FPS
-without promising that rate. Quality recovers no faster than every 10 seconds. The
+MJPEG fallback uses viewport/DPR-based integer downsampling (1–4, DPR capped at 2). The
 sending ceiling is 30 FPS; same-machine streams retain native resolution and a
 60 FPS ceiling. The native MJPEG encoder still runs on changed surfaces, so this is
 not an encoder FPS fix. No new runtime artifact or mirror is required.
 
 The gateway sends sequenced JPEG packets through the existing private proxy. A bounded
-receiver-confirmation window (2–8 frame cap, remote byte budget estimated from one
-base RTT plus 150 ms, clamped to 8–128 KiB; 2 MiB locally; one oversized frame alone) and a single replaceable pending frame prevent unlimited stale
+receiver-confirmation window (4 frames and 256 KiB remotely; 8 frames and
+2 MiB locally; one oversized frame alone) and a single replaceable pending frame prevent unlimited stale
 video from entering the tunnel. JPEG acknowledges a drawn frame; H.264 acknowledges decoded output independently of RAF and retains only one unpainted picture. Visible H.264 painting uses RAF with a 100 ms timer fallback. Recovery explicitly acknowledges discarded work before requesting an IDR. A 10-second receiver stall closes the stream;
-credits and timing probes never count as control activity. Remote sends are also
-byte-paced, with no accumulated idle credit. The minimum observed RTT prevents
-queue-inflated probes from increasing the budget; an initial probe precedes JPEGs.
+credits never count as control activity.
 Generic proxy behavior is unchanged.
 
-After two seconds without changed frames or input, and once receiver credit drains,
-`idle-refresh.ts` captures one viewport/DPR-sized JPEG at quality 0.85 through the
-bound device's fixed loopback screenshot route. MJPEG's native `snapshot` is a no-op,
-and changing scale alone cannot refresh a static screen. The still is capped at
-512 KiB, sent through the same private/ACK path, and never renews the lease. New
-frames, input or viewport changes cancel stale work; close aborts and joins the read.
-A failed read keeps the last live image and waits for new activity before retrying.
 Mobile init keeps the canvas and exterior upright; guest orientation still changes.
 Input coordinates and captured pixels follow the chosen display angle consistently.
 
 H.264 transport recovery retries twice per iframe (500/1500 ms), then leaves Restore
-visible. An eight-second absence of all socket messages also triggers recovery;
-receiving a timing probe alone does not prove that video is progressing. Hide
+visible. An eight-second absence of all socket messages also triggers recovery. Hide
 cancels pending retries. Every new socket revalidates the existing private capability.
-
-H.264 bitrate decisions use complete two-second feedback windows with at least
-eight ACKs. At least 75% must exceed minimum RTT + 350 ms before reducing the
-bitrate; a slow outlier is insufficient. Recovery requires at most 10% slow ACKs,
-a near-baseline minimum, actual payload demand, and five seconds since the last
-change. A two-second ACK gap resets the observation. The independent frame/byte/age
-limits still apply during sparse feedback or a stall.
 
 ### Input feedback latency
 
 Touch down/up are sent immediately on the established media WebSocket; only move
-events coalesce to one animation frame. Remote H.264 may replace an unsent chain
-older than 100 ms at a touch edge, but only when a replacement IDR can be requested
-immediately. The one-second request cooldown, pacing, byte/frame credit and oldest
-in-flight age all remain enforced. A quick release during cooldown preserves the
-replacement chain. Corrupted chains still reset unconditionally. Recovery can
+events coalesce to one animation frame. Recovery can
 pipeline an IDR behind acknowledged-or-in-flight pictures instead of waiting for
 all ACKs to drain; ordered delivery and cumulative credit remain unchanged.
 

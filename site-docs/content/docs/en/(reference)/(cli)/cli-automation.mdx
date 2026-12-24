@@ -98,17 +98,17 @@ lody mcp auth status
 
 ## lody today
 
-Read, search, edit, and export daily [Today](/docs/today) outline notes. Node references accept canonical `lody://today/<userId>/<YYYY-MM-DD>?workspace=<id>&focus=<treeId>` links, cloud web links, or bare `TreeID`s within one page, and automatically follow nodes moved to another day.
+Read, search, edit, and export daily [Today](/docs/today-notes) outline notes. Node references accept canonical `lody://today/<userId>/<YYYY-MM-DD>?workspace=<id>&focus=<treeId>` links, cloud web links, or bare `TreeID`s within one page, and automatically follow nodes moved to another day.
 
 | Subcommand | Purpose |
 | --- | --- |
 | `lody today [date]` | Read a Today page (`today`, `yesterday`, or `YYYY-MM-DD`) |
-| `lody today list` | List non-empty Today pages in a date range |
+| `lody today list` | List Today pages in a date range |
 | `lody today search` | Search nodes by text, todo state, or mention |
 | `lody today add` | Append or insert a node (`--todo`, `--outline`, `--kind code --lang <lang>`, `--markdown`) |
 | `lody today edit <ref>` | Replace node text, code, or whole GFM table (`--expect-text`, `--kind text\|code`) |
 | `lody today cell <ref> <row> <col> <text>` | Update one table cell (`row 0` is the header; concurrent edits merge per cell) |
-| `lody today todo <ref> <done\|open\|clear>` | Set or clear todo checkbox state |
+| `lody today todo <ref> [--done\|--open\|--clear]` | Set or clear todo checkbox state |
 | `lody today move` | Reorder or reparent nodes on the same page |
 | `lody today rm` | Delete nodes (`--recursive` for subtrees) |
 | `lody today image <upload\|edit\|remove\|get>` | Attach (local file or public `http(s)` URL, up to 10 MB), update `--alt` / `--display-width`, detach, or download a node's image |
@@ -122,7 +122,7 @@ lody today add --kind code --lang ts "const ok = true;"
 lody today image upload <ref> ./screenshot.png --alt "Latency chart"
 lody today cell <ref> 1 2 "Shipped"
 lody today search --todo open --json
-lody today export --from 2026-12-01 --to 2026-12-07 ./notes
+lody today export --from 2026-12-01 --to 2026-12-07 -o ./notes
 ```
 
 ## lody schedule

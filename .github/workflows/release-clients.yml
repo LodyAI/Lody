@@ -341,13 +341,17 @@ jobs:
           npm --version
           pnpm exec npm --version
           pnpm publish --access public --no-git-checks --tag "${NPM_DIST_TAG}"
+  # Staggered after verify-daemon-installation so macOS Electron builds do not compete with
+  # publish-daemon SEA macOS runners (bounding macOS concurrency to at most two jobs).
   build-electron:
     needs:
       - release
+      - verify-daemon-installation
     permissions:
       contents: read
     if: |-
       ${{ !cancelled() && needs.release.result == 'success' &&
+        needs.verify-daemon-installation.result == 'success' &&
         (
           (
             needs.release.outputs.publish_requested == 'true' &&
@@ -1400,16 +1404,20 @@ jobs:
           GOOGLE_PLAY_CHANGES_NOT_SENT_FOR_REVIEW: ${{ vars.GOOGLE_PLAY_CHANGES_NOT_SENT_FOR_REVIEW || 'false' }}
           GOOGLE_PLAY_IN_REVIEW_BEHAVIOR: ${{ vars.GOOGLE_PLAY_IN_REVIEW_BEHAVIOR || 'CANCEL_IN_REVIEW_AND_SUBMIT' }}
         run: node .github/scripts/publish-google-play.mjs
+  # Staggered after build-electron so iOS does not compete with Electron macOS runners, while
+  # still running when build-electron is skipped (e.g. iOS-only recovery) or fails.
   upload-mobile-ios-to-app-store-connect:
     needs:
       - release
       - verify-daemon-installation
+      - build-electron
     permissions:
       contents: read
       actions: read
     if: |-
       ${{ !cancelled() && needs.release.result == 'success' &&
         needs.verify-daemon-installation.result == 'success' &&
+        needs.build-electron.result != 'cancelled' &&
           ((github.event_name == 'push' || inputs.component == 'ios') &&
         needs.release.outputs.publish_requested == 'true' &&
         contains(fromJSON(needs.release.outputs.paths_released), 'apps/mobile-capacitor') &&

@@ -16,7 +16,7 @@ Start a new session from the Home composer by choosing four settings around the 
 - **Model:** active model for the selected provider
 - **Permission scope:** how much autonomy the agent has (`Ask`, `Plan`, or `Agent (full access)`)
 
-Each new session automatically remembers the model and permission you last used with that provider — including changes made inside another conversation. To pin a consistent starting permission for every new session instead, open the permission menu and choose **Set as default for new chats** (or configure **Default permission** under **Settings → AI Providers**). That preference syncs across your devices.
+Each new session automatically remembers the model and permission you last used with that provider — including changes made inside another conversation. To pin a consistent starting permission for every new session instead, open the permission menu and choose **Use for new conversations** (or configure **Default permission** under **Settings → AI Providers**). That preference syncs across your devices.
 
 ## Choosing the right branching or multi-surface mode
 
@@ -24,8 +24,9 @@ Lody offers several ways to branch work, add parallel views, or bring someone el
 
 | Mode | Keeps history? | Shares files / worktree? | Best for |
 | --- | --- | --- | --- |
-| **Fork → Current Workspace** | Yes (up to that reply) | Yes (same uncommitted changes) | Trying an alternative prompt or follow-up on the current edits |
-| **Fork → New Worktree** | Yes (up to that reply) | No (fresh worktree from `HEAD`) | Exploring a divergent implementation without touching current files |
+| **Fork to new tab** | Yes (up to that reply) | Yes (same uncommitted changes) | Trying an alternative prompt or follow-up on the current edits |
+| **Fork to new worktree** | Yes (up to that reply) | No (fresh worktree from `HEAD`) | Exploring a divergent implementation without touching current files |
+| **Fork as text** | Yes, as text (up to that message) | You choose the project | Continuing with a different Agent, project, or machine |
 | **Edit in a New Tab** | Yes (up to previous reply) | Yes (same current files) | Rewriting an earlier prompt while keeping the original thread intact |
 | **Side Chat** | Yes (latest eligible reply) | Yes (same directory) | Asking a quick review or explanation question beside the main chat |
 | **Child Chat Tab (`+`)** | Fresh conversation | Yes (same worktree & files) | Running a second Agent Role (e.g., reviewer) on the same live edits |
@@ -38,10 +39,11 @@ When the active Agent supports native session forking, the latest completed Agen
 
 - **Fork from an earlier turn:** **Claude Code** and **Codex** also let you fork from any earlier completed Agent reply, not only the latest one.
 - **Current Workspace vs New Worktree:** On Git-backed sessions that advertise worktree forking, **Fork session** offers two destinations:
-  - **Current workspace:** opens a new tab sharing the same directory and uncommitted changes as the source session.
-  - **New worktree:** creates an independent session in a fresh worktree checked out from the latest committed `HEAD` (uncommitted and untracked files remain on the source).
-  - If **New worktree** is not offered, forking stays on the current workspace. Side Chat always uses the shared workspace.
+  - **Fork to new tab:** opens a new tab sharing the same directory and uncommitted changes as the source session.
+  - **Fork to new worktree:** creates an independent session in a fresh worktree checked out from the latest committed `HEAD` (uncommitted and untracked files remain on the source).
+  - If **Fork to new worktree** is not offered, forking stays on the current workspace. Side Chat always uses the shared workspace.
 - **Edit in a new tab:** On an earlier plain-text prompt you sent, open the fork menu and choose **Edit in a new tab** when available. The new tab keeps history up to the preceding reply and preloads your prompt as an editable draft; sending leaves the original thread untouched while both tabs share current files.
+- **Fork as text (any Agent):** open the fork menu under any message and choose **Fork conversation as text**. The new-conversation page opens with the history up to that message attached as **Fork this conversation**, with its name and approximate token count. Pick a different project, machine, Agent, or model, add your own message and files, then send; remove the attachment to stop forking. The new session links back to its source. File changes are not carried over, and anyone who can read the new session can read the attached history.
 
 ## Session tabs, side panels & detached windows
 
@@ -77,7 +79,7 @@ On desktop, **`Cmd/Ctrl+Click`** any session in the sidebar — or right-click a
 
 On supported machines, you can switch to another Agent directly from the composer's run-config menu inside an existing session — useful when one provider's quota runs out or you want a second opinion in the same thread.
 
-Selecting another Agent stages the switch in the composer and takes effect when you send the next message. Switching back or clicking **Revert** before sending leaves the active session untouched. On iOS and Android, tap the Agent icon in the composer to pick another Agent on the same computer, and tap the warning icon to inspect or undo the staged switch.
+Selecting another Agent stages the switch in the composer and takes effect when you send the next message. Switching back or clicking **Revert** next to the Agent’s name before sending leaves the active session untouched. On iOS and Android, tap the Agent icon in the composer to pick another Agent on the same computer, and tap the warning icon to inspect or undo the staged switch.
 
 <Callout type="warn" title="Trade-offs of switching Agents in place">
   Switching Agents mid-session starts a fresh native runtime on the target Agent:
@@ -103,7 +105,7 @@ Switch between three sidebar organizations:
 - **By updated:** flat chronological stream sorted by latest activity.
 - **By status:** action-oriented triage divided into four sections:
   - **Pinned & custom Pinned Sections:** pin priority threads at the top, and create custom named groups (**New Section…**) to organize workstreams (for example, `Release`, `Reviews`, or `Waiting on CI`). Drag sessions between sections or hide sections you don't need right now.
-  - **Focus:** active conversations currently running, waiting on your reply, or recently updated.
+  - **Focus:** every conversation you have not pinned, snoozed, settled, or archived. Inactivity alone never moves one out.
   - **Later:** snoozed sessions hidden from **Focus** until they are due again. Right-click a session → **Later** and choose a preset — **1h**, **3h**, **Tomorrow morning**, **Next week**, or **Custom** — and the session automatically returns to **Focus** when the timer expires.
   - **Settled:** completed conversations. Hover the section header and open **…** to **Mark all as read** (respecting current filters, including collapsed items) or bulk **Archive** sessions settled more than 30 days ago, more than 7 days ago, or all in the section.
 
@@ -134,7 +136,7 @@ To search files or source code across the repository itself, use [File Tree & Co
 - **Copy context as Markdown:** open a completed reply's fork/context menu and choose **Copy context as Markdown** to copy conversation history up to that point.
 - **Copy as Markdown (full session):** open the session `…` menu → **Copy** → **Copy as Markdown** (or run `/copy-markdown`). For long threads, Lody automatically trims verbose tool call details, thinking blocks, terminal output, or long tool results to fit a practical token budget and shows a toast telling you exactly what was trimmed.
 - **Copy URL / Copy branch / Copy workspace path:** available from the session `…` menu or sidebar context menu for quick sharing and terminal handoff.
-- **Share as image:** choose **Share as image…** from the session menu, select the messages to include, pick **Conversation** or **Post** layout, choose a background, and optionally set an integer **PNG width** (scales export/copy resolution without altering line breaks; leave blank for auto).
+- **Share as image:** choose **Share as image…** from the session menu, select the messages to include, pick **Chat** or **Post** layout, choose a background, and optionally set an integer **PNG width** (scales export/copy resolution without altering line breaks; leave blank for auto).
 
 <Callout type="info" title="Static snapshot vs live collaboration">
   Copying Markdown, exporting a PNG, or pasting a session URL shares a snapshot or link — it does **not** grant workspace access or invite someone into the live agent turn. To collaborate in the same thread and worktree, see [Share & Hand Off a Session](/docs/session-handoff) and [Share Link vs Live Handoff](/docs/compare/share-link-vs-live-handoff).

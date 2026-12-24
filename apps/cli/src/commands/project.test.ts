@@ -12,7 +12,6 @@ import {
   readLocalProjectWorktreeCleanup,
   writeLocalProjectWorktreeCleanup,
 } from '@/session/worktree/worktree-setup-config-store';
-import { projectCommand } from './project';
 
 const fixture = vi.hoisted(() => ({
   output: undefined as unknown,
@@ -37,13 +36,20 @@ vi.mock('@/lib/local-workspace-catalog', () => ({
 }));
 vi.mock('@/lib/local-project-control-client', () => ({
   sendLocalProjectControl: async (request: LocalProjectControlRequest) => {
-    if (request.machineId !== 'this-machine') throw new Error('Wrong machine');
+    const rust = request.machineId === 'rust-machine';
+    if (!rust && request.machineId !== 'this-machine') throw new Error('Wrong machine');
     if (request.type === 'local-project/list') {
+      let workspaces = fixture.duplicate ? ['ws', 'lw_other'] : ['ws'];
+      if (rust && 'workspace' in request && request.workspace === 'lw_demo') {
+        workspaces = ['lw_demo'];
+      } else if ('workspace' in request) {
+        throw new Error('Unexpected workspace selector');
+      }
       return {
         ok: true,
         type: request.type,
         result: {
-          workspaces: (fixture.duplicate ? ['ws', 'other'] : ['ws']).map((workspaceId) => ({
+          workspaces: workspaces.map((workspaceId) => ({
             workspaceId,
             workspaceName: 'Workspace',
             projects: [{ localProjectId: projectId, name: 'demo', rootPath: fixture.root }],
@@ -53,7 +59,7 @@ vi.mock('@/lib/local-project-control-client', () => ({
     }
     if (
       !isLocalProjectWorktreeConfigRequest(request) ||
-      request.workspaceId !== 'ws' ||
+      request.workspaceId !== (rust ? 'lw_demo' : 'ws') ||
       request.localProjectId !== projectId ||
       request.requestedByUserId !== undefined
     )
@@ -70,6 +76,8 @@ vi.mock('@/lib/local-project-control-client', () => ({
   },
 }));
 
+let projectCommand: typeof import('./project').projectCommand;
+
 async function worktree(...args: string[]) {
   fixture.output = undefined;
   for (const command of projectCommand.commands) command.exitOverride();
@@ -77,11 +85,23 @@ async function worktree(...args: string[]) {
   return fixture.output;
 }
 
+async function listProjects(workspace: string) {
+  let output = '';
+  vi.spyOn(process.stdout, 'write').mockImplementation((chunk) => {
+    output += chunk;
+    return true;
+  });
+  await projectCommand.parseAsync(['list', '--workspace', workspace, '--json'], { from: 'user' });
+  return JSON.parse(output);
+}
+
 describe('project worktree', () => {
   beforeEach(async () => {
     fixture.root = await mkdtemp(path.join(tmpdir(), 'lody-project-'));
     vi.stubEnv('LODY_DATA_DIR', fixture.root);
     expect(getLodyDataDir()).toBe(fixture.root);
+    vi.resetModules(); // Commander keeps parsed workspace options on the command instance.
+    projectCommand = (await import('./project')).projectCommand;
   });
   afterEach(async () => {
     fixture.duplicate = false;
@@ -89,6 +109,29 @@ describe('project worktree', () => {
     vi.unstubAllEnvs();
     vi.restoreAllMocks();
     await rm(fixture.root, { recursive: true, force: true });
+  });
+
+  it('restricts the TypeScript daemon list to the requested local workspace', async () => {
+    fixture.duplicate = true;
+    expect(await listProjects('lw_other')).toMatchObject({
+      result: { workspaces: [{ workspaceId: 'lw_other' }] },
+    });
+  });
+
+  it('uses the Rust daemon machine and selected workspace for project listing and script lookup', async () => {
+    const rustIpc = await import('@/lib/rust-local-session-ipc');
+    vi.spyOn(rustIpc, 'resolveRustLocalControlTarget').mockImplementation(async (workspace) =>
+      workspace === 'lw_demo'
+        ? { machineId: 'rust-machine', workspaceId: workspace, controlSocketPath: '/test' }
+        : null
+    );
+    expect(await listProjects('lw_demo')).toMatchObject({
+      result: { workspaces: [{ workspaceId: 'lw_demo' }] },
+    });
+    await writeLocalProjectWorktreeCleanup(projectId, { scripts: { bash: 'echo done' } });
+    expect(
+      await worktree('get', projectId, 'cleanup', '--shell', 'bash', '--workspace', 'lw_demo')
+    ).toMatchObject({ workspaceId: 'lw_demo', script: 'echo done' });
   });
 
   it('reads only the selected local script through the daemon', async () => {

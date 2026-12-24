@@ -1,0 +1,88 @@
+---
+title: 'Lody에서 원하는 코딩 에이전트에 작업을 분배하는 방법'
+date: 2026-12-24
+description: '채팅 하나에서 에이전트 하나가 다른 에이전트에 일을 나눠 줍니다. 여러 에이전트를 조합하거나 같은 역할로 세션을 여러 개 열어 각자 별도의 Git 워크트리에서 동시에 작업할 수 있습니다.'
+tag: '가이드'
+aiWritten: true
+---
+
+import { playGuideWhenVisible } from '@site/components/guide-video';
+
+<figure className="guide-media">
+  <video
+    ref={playGuideWhenVisible}
+    controls
+    muted
+    playsInline
+    preload="none"
+    width="1920"
+    height="1080"
+    poster="/_docs-assets/helium/children.webp"
+    src="https://media.lody.ai/guides/11157068382a/orchestrate-agents.mp4"
+    aria-label="Claude Code에서 Helium을 선택해 하위 세션 세 개를 열고 장바구니 수정 내용과 전체 테스트 결과를 확인하는 과정"
+  />
+</figure>
+
+## 작업을 나눌 에이전트와 담당자 정하기
+
+조율을 맡길 에이전트와 채팅을 시작하세요. 이 에이전트는 Lody의 내장 MCP 도구를 사용할 수 있어야 합니다. 메시지에 @를 입력하고 작업을 맡길 [에이전트 역할](/ko/docs/agent-roles/)을 선택하세요.
+
+**Codex**가 **Helium**에 버그 세 개를 맡겨도 되고, **Antigravity**가 **Claude Code**에 테스트 실패 원인을 조사해 달라고 해도 됩니다. 메시지 하나로 여러 역할에 일을 나눠 줄 수도 있습니다.
+
+> @Claude는 결제 오류를 재현하고 @Codex는 쿠폰 검증 로직에 최근 어떤 변경이 있었는지 확인해 줘. 동시에 조사하고, 코드를 수정하기 전에 결과부터 비교해 줘.
+
+@ 뒤에 붙는 이름은 워크스페이스에 저장해 두고 다시 쓸 수 있는 역할입니다.
+
+## 역할 하나로 버그 세 개를 동시에 고치기
+
+영상에서 Claude Code는 버그 세 개를 찾아냈습니다. 장바구니를 비워도 합계가 남고, 만료된 쿠폰이 적용되며, 같은 주문의 영수증 메일이 중복 발송됩니다. 이제 이렇게 요청하세요.
+
+> 세 문제를 동시에 고쳐 줘. 버그마다 @Helium 세션을 하나씩 열고 각각 별도 워크트리를 사용해 줘. 수정한 내용을 각각 테스트하고 결과를 알려 줘.
+
+하위 세션을 열면 전달받은 작업 지시와 테스트 출력을 볼 수 있습니다. 각 작업이 끝나는 대로 원래 채팅에 결과가 도착합니다.
+
+## 호출할 역할 설정하기
+
+영상과 같은 환경을 쓰려면 Antigravity를 @Helium으로 저장하세요. 컴퓨터에 설정해 둔 다른 제공업체와 모델도 선택할 수 있습니다.
+
+1. [설정 → AI 프로바이더](/ko/docs/ai-providers/)에서 조율할 에이전트와 작업을 맡을 에이전트를 모두 대상 컴퓨터에서 사용할 수 있는지 확인하세요.
+2. **설정 → 역할 → +** 를 열고 이름으로 **Helium** 을 입력한 다음 **실행 대상** 에서 컴퓨터를 선택하세요.
+3. **에이전트 설정** 은 **Antigravity**, **모델** 은 **Gemini Helium** 으로 설정하세요. 필요한 권한을 지정하고 **역할 만들기** 를 누르세요.
+
+<figure className="guide-media">
+  <img
+    src="/_docs-assets/helium/role.webp"
+    width="1248"
+    height="656"
+    alt="MacBook Pro에서 Antigravity와 Gemini Helium을 선택한 새 Helium 역할 설정 화면"
+  />
+</figure>
+
+예시를 붙여넣었다면 일반 텍스트 @Helium을 지우고 @를 입력해 **에이전트 역할** 목록에서 다시 선택하세요. 입력창의 에이전트는 조율을 맡은 에이전트로 유지하세요.
+
+## MCP로 작업을 분배하는 방식
+
+역할은 한 번만 언급하면 됩니다. 몇 개의 세션을 열지는 메시지로 알려 주세요.
+
+Lody는 MCP를 통해 [세션 제어 도구](/ko/docs/session-orchestration/)를 제공합니다. 이 예에서는 조율을 맡은 에이전트가 `lody_session_create`를 한 번 호출해 세 작업을 전달합니다. 역할과 프로젝트는 같지만 작업 지시와 [Git 워크트리](/ko/docs/worktrees/)는 각각 다릅니다.
+
+하위 세션에는 상위 채팅 기록이 복사되지 않습니다. 재현 절차와 기대 동작이 원래 채팅에만 있다면 각 작업 지시에 포함해 달라고 하세요.
+
+## 기존 세션에 추가 작업 맡기기
+
+예를 들어 쿠폰이 만료되기 1초 전에도 테스트하려면 이렇게 요청하세요.
+
+> 아까 쿠폰을 고친 세션에서 만료 1초 전도 테스트해 줘. 이때는 쿠폰을 쓸 수 있어야 해. 장바구니와 영수증 수정은 그대로 둬.
+
+조율 담당이 `lody_session_chat`으로 기존 하위 세션에 요청을 전달합니다. 파일 변경 사항과 대화 맥락은 그대로 유지됩니다.
+
+수정 사항은 서로 다른 브랜치에 있습니다. 병합하기 전에 통합 브랜치에 모아 전체 테스트를 실행해 달라고 요청하세요.
+
+작업끼리 의존 관계가 있다면 공통으로 필요한 변경부터 마무리하세요. 하던 작업을 다른 에이전트에 넘기기만 하려면 [현재 채팅에서 에이전트를 전환하세요](/ko/blog/guides/switch-claude-code-codex-antigravity/).
+
+[Lody에서 해 보기](/ko/download/)
+
+<footer className="guide-note">
+  AI가 작성한 글입니다. 데모에서는 예제 결제 프로젝트를 사용하며 응답과 코드 변경은 스크립트로
+  재현했습니다.
+</footer>

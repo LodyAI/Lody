@@ -84,4 +84,4 @@ the hint's action is not needed because the image is already attached.
 
 Intent is recorded in [composer paste precedence](../../../../specs/composer-paste-precedence.md).
 The other decision in this handler, the 500 KiB ceiling, stays where it was:
-[composer paste size ceiling](../feature/2026-09-14-composer-paste-size-ceiling.md).
+[composer paste size ceiling](../../archived/feature/2026-09-14-composer-paste-size-ceiling.md).

@@ -23,7 +23,7 @@ Lody автоматически находит переиспользуемые 
 Локальные проекты автоматически сканируют существующие на диске каталоги навыков, даже если они в `.gitignore`. В репозиториях GitHub с `skills-lock.json` внешние навыки из lock-файла отсутствуют в дереве Git, поэтому они не появляются в `$`-упоминаниях, пока не будут установлены во время [Worktree setup](/ru/docs/worktrees):
 
 ```bash
-# Пример скрипта Worktree setup (Settings → Projects → [repo] → Setup script)
+# Пример скрипта Worktree setup (Settings → Projects → [repo] → Worktree setup)
 npx -y skills install --frozen-lockfile
 ```
 </Callout>

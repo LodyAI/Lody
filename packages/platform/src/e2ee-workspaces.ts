@@ -303,11 +303,13 @@ export interface E2eeWorkspaceRuntime
    * Grants nothing: callers still read `memberJoinRequests`, keep their poll as a
    * fallback, and release the subscription when unmounting or leaving the workspace. */
   subscribePendingMemberRequests?(workspaceId: string, changed: () => void): () => void;
-  /** Unattended automatic mode is disabled; only `'explicit'` administrator approval is permitted. */
+  /** Unattended automatic mode is disabled; only `'explicit'` administrator approval is permitted.
+   * `keyPackageHex` is the package the administrator reviewed: the host refuses any other one. */
   approveMemberJoin?(
     workspaceId: string,
     requestId: string,
-    mode: 'automatic' | 'explicit'
+    mode: 'automatic' | 'explicit',
+    keyPackageHex: string
   ): Promise<{ admitted: boolean; keyPending: boolean; keyDelivery?: E2eeMemberKeyDeliveryState }>;
   /** Main-owned key delivery after admission. Reason codes only; never key or token bytes. */
   memberKeyDeliveries?(workspaceId: string): Promise<{ items: E2eeMemberKeyDelivery[] }>;
@@ -422,6 +424,23 @@ export interface E2eeWorkspaceRuntime
     input: import('@lody/shared/e2ee-rpc').E2eeFeatureInput,
     frame: string
   ): Promise<import('@lody/shared/local-machine-rpc').LocalMachineRpcResponse | null>;
+  privateRole?(workspaceId: string, session: string): Promise<'owner' | 'reader'>;
+  privateDirectory?(workspaceId: string): Promise<{ member: string; sessions: string[] }>;
+  privateSharing?(
+    workspaceId: string,
+    session: string
+  ): Promise<{
+    request: string;
+    audience: string[];
+    members: { membershipId: string; cryptoUserId: string }[];
+  }>;
+  setPrivateSharing?(
+    workspaceId: string,
+    session: string,
+    expected: string,
+    audience: readonly string[]
+  ): Promise<string>;
+  preparePrivateConversation?(workspaceId: string, machineId: string): Promise<string>;
   prepareDispatch?(
     workspaceId: string,
     targetMachineId: string,

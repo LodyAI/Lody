@@ -4,7 +4,7 @@
 
 扩展由产品维护并静态编译。`builtins/catalog.ts` 直接导入客户端定义；manifest 和机器 catalog 不构成代码加载授权。不提供第三方包安装、npm 分发、机器包同步、动态模块执行或公共 SDK 兼容承诺。
 
-工作区宿主合并两类来源：编译进产品的客户端定义（Worktrees、Aqua、Inline Attachments 和 Pulse），以及经授权 RPC 读取的机器内部工作流 catalog（例如 Sorbet）。Manifest 可声明可选的 `author`（字符串或 `{ name, url?, official? }`）与 `stage`（`experimental | beta | internal | stable`）元数据。**设置 → 插件** 为每个客户端内置扩展提供按工作区持久化的宿主级 `Switch` 总开关（关闭即通过 `AbortSignal` 即时卸载），并通过详情弹窗承载各扩展的专属偏好与运行诊断。纯机器条目即使禁用也保留在设置中，但不执行客户端 registry。设置保留启用、禁用、配置、密钥及显式工作流授权。已启用且机主可见的条目向现有 Role 和 workflow catalog 提供提示词、provider 和 MCP 元数据。授权仍经所属机器的业务 RPC；声明本身不授予权限。
+工作区宿主合并两类来源：编译进产品的客户端定义（InstaBox、Worktrees、Aqua、Inline Attachments 和 Pulse），以及经授权 RPC 读取的机器内部工作流 catalog（例如 Sorbet）。Manifest 可声明可选的 `author`（字符串或 `{ name, url?, official? }`）与 `stage`（`experimental | beta | internal | stable`）元数据。**设置 → 插件** 为每个客户端内置扩展提供按工作区持久化的宿主级 `Switch` 总开关（关闭即通过 `AbortSignal` 即时卸载），并通过详情弹窗承载各扩展的专属偏好与运行诊断。纯机器条目即使禁用也保留在设置中，但不执行客户端 registry。设置保留启用、禁用、配置、密钥及显式工作流授权。已启用且机主可见的条目向现有 Role 和 workflow catalog 提供提示词、provider 和 MCP 元数据。授权仍经所属机器的业务 RPC；声明本身不授予权限。
 
 声明的 `config` 以设置行呈现：`settings-fields.tsx` 用 `@lody/ui` 控件在设置页的 `CompactSection`/`CompactRow` 语法中绘制每个字段，自定义页面同样如此。扩展页面因此不会成为一套由裸标签和浏览器原生控件组成的第二设计语言。
 

@@ -13,9 +13,9 @@ Les commandes qui exécutent un agent localement (`create`, `chat`, `cancel`, `i
 
 | Sous-commande | Rôle | Daemon local requis |
 | --- | --- | --- |
-| `lody session create` | Démarrer une nouvelle session sur un dépôt GitHub ou un projet local | Oui |
-| `lody session chat` | Envoyer un tour de suivi (`queue` ou `--steer`) | Oui |
-| `lody session cancel` | Annuler le tour actuellement en cours d'exécution | Oui |
+| `lody session create` | Démarrer une nouvelle session sur un dépôt GitHub ou un projet local | Uniquement si elle s'exécute sur cette machine |
+| `lody session chat` | Envoyer un tour de suivi (`queue` ou `--steer`) | Uniquement si elle s'exécute sur cette machine |
+| `lody session cancel` | Annuler le tour actuellement en cours d'exécution | Uniquement si elle s'exécute sur cette machine |
 | `lody session list` | Lister et filtrer les sessions de l'espace de travail | Non |
 | `lody session observe` | Afficher un instantané ou diffuser en direct des événements de cycle de vie JSONL | Non *(connexion cloud)* |
 | `lody session history` | Lire les tours visibles de la transcription utilisateur | Non |
@@ -51,7 +51,7 @@ Options principales de `create` / `chat` :
 - `--mode <id>`, `--model <id>`, `--mcp-server-ids <json>` (`[]` désactive tout), `--env KEY=VALUE` répétable.
 - Prompt fourni en texte positionnel, `--prompt`, `--prompt-file <path|->` ou stdin.
 - `--attach <path>` répétable : lit des fichiers locaux avant l'envoi (jusqu'à **8 fichiers non vides**, **100 Mio chacun** ; les images prises en charge dans la limite image conservent l'entrée visuelle).
-- Sur `chat` : `--delivery-mode <queue|steer>` (`--steer` est un raccourci incompatible avec `--wait`).
+- Sur `chat` : `--delivery-mode <queue|steer|interrupt>` (`--steer` est un raccourci incompatible avec `--wait`).
 - `--wait` et `--timeout <seconds>` attendent la fin du tour avant de rendre la main.
 
 ### Inspecter, observer et gérer le cycle de vie

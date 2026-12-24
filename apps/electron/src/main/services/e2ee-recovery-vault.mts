@@ -112,6 +112,7 @@ const publicCodes = new Set([
   'missing',
   'random-unavailable',
   'prf-unavailable',
+  'passkey-not-configured',
   'last-method'
 ])
 /** Only stable, non-secret reason codes cross IPC; storage/backend detail stays in main. */

@@ -174,6 +174,7 @@ impl PasskeyAssertionPort for MockPasskeyPort {
             .unwrap_or_else(|| challenge.to_vec());
         Ok(PasskeyAssertionOutcome {
             credential_id,
+            user_handle: None,
             user_verified: true,
             prf_enabled: true,
             prf_output: Some([0x7Au8; 32]),

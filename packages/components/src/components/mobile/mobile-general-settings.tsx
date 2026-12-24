@@ -7,9 +7,11 @@ import { Switch } from '@lody/ui/switch';
 import {
   iosLiveActivitiesEnabledAtom,
   mobileKeyboardActionAtom,
+  prLinkOpenDestinationAtom,
   queuedMessageBehaviorAtom,
   sessionSidebarCodeChangesOnlyAtom,
   steerForceInterruptAtom,
+  type PrLinkOpenDestination,
 } from '@/atoms';
 import {
   MobileSettingsRow,
@@ -71,6 +73,7 @@ export function MobileGeneralSettings() {
   );
   const [queuedMessageBehavior, setQueuedMessageBehavior] = useAtom(queuedMessageBehaviorAtom);
   const [steerForceInterrupt, setSteerForceInterrupt] = useAtom(steerForceInterruptAtom);
+  const [prLinkOpenDestination, setPrLinkOpenDestination] = useAtom(prLinkOpenDestinationAtom);
   const [preventSleepEnabled, setPreventSleepEnabled] = useState(true);
   const clearCache = useClearCache();
   const isMobile = useIsMobile();
@@ -160,6 +163,22 @@ export function MobileGeneralSettings() {
     selectedMobileKeyboardAction === 'send'
       ? t('settings.input.mobileKeyboardAction.send')
       : t('settings.input.mobileKeyboardAction.newline');
+  const prLinkDestinationOptions: MobileInlinePickerOption<PrLinkOpenDestination>[] = [
+    {
+      value: 'built-in',
+      label: t('settings.general.prLinkDestination.builtIn', 'PR panel'),
+      searchText: String(t('settings.general.prLinkDestination.builtIn', 'PR panel')),
+    },
+    {
+      value: 'browser',
+      label: t('settings.general.prLinkDestination.browser', 'Default browser'),
+      searchText: String(t('settings.general.prLinkDestination.browser', 'Default browser')),
+    },
+  ];
+  const selectedPrLinkDestinationLabel =
+    prLinkOpenDestination === 'browser'
+      ? t('settings.general.prLinkDestination.browser', 'Default browser')
+      : t('settings.general.prLinkDestination.builtIn', 'PR panel');
 
   return (
     <>
@@ -296,6 +315,32 @@ export function MobileGeneralSettings() {
                     />
                   </MobileSettingsRow>
                 ) : null}
+                <MobileInlinePickerCoordinator>
+                  <MobileInlinePickerRowSlot>
+                    <MobileSettingsRow
+                      label={t('settings.general.prLinkDestination.label', 'Pull request links')}
+                      helper={t(
+                        'settings.general.prLinkDestination.helper',
+                        'Where pull request links open by default.'
+                      )}
+                    >
+                      <MobileSettingsPickerTrigger
+                        id="settings-pr-link-destination"
+                        ariaLabel={String(
+                          t('settings.general.prLinkDestination.label', 'Pull request links')
+                        )}
+                        value={prLinkOpenDestination}
+                        options={prLinkDestinationOptions}
+                        onChange={(value) => {
+                          if (value === 'built-in' || value === 'browser') {
+                            setPrLinkOpenDestination(value);
+                          }
+                        }}
+                        triggerLabel={selectedPrLinkDestinationLabel}
+                      />
+                    </MobileSettingsRow>
+                  </MobileInlinePickerRowSlot>
+                </MobileInlinePickerCoordinator>
                 <MobileSettingsRow
                   label={t(
                     'settings.general.sessions.codeOnlyLineChanges.label',

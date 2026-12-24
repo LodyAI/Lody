@@ -1,6 +1,6 @@
 ---
 title: Local Projects
-description: Add local directories to Lody for offline-ready desktop sessions, automatic Git worktrees, Codex and Claude Code history sync, team sharing, and remote mobile/web access.
+description: Add local directories to Lody for offline-ready desktop sessions, optional Git worktrees, Codex and Claude Code history sync, team sharing, and remote mobile/web access.
 ---
 
 # Local Projects
@@ -53,7 +53,7 @@ Cloud-dependent operations — such as opening a project hosted on a different m
 
 ## Worktrees on local Git projects
 
-Git-backed local projects get the same isolated [worktree workflow](/docs/worktrees) as GitHub and GitLab repositories: each session receives an automatic per-session worktree that is reclaimed on archive without modifying your original checkout or branches.
+Git-backed local projects support the same isolated [worktree workflow](/docs/worktrees) as GitHub and GitLab repositories, but sessions work in your original folder by default. Turn on **Worktree** in the composer to give a session its own worktree, which is reclaimed on archive without modifying your original checkout or branches. Do this whenever several sessions run on the same project at once.
 
 When creating a worktree from a branch, Lody fetches the remote first and picks the starting commit cleanly:
 

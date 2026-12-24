@@ -26,7 +26,8 @@ Root `AGENTS.md` and `site-docs/AGENTS.md` also apply.
 - `generate-docs-faq.mjs` extracts localized MDX FAQ sections across all 8 locales into
   `lib/docs-faq.generated.ts` for FAQPage JSON-LD.
 - `generate-rss.mjs` writes `public/rss.xml` (en) and `public/rss-<locale>.xml` for each localized blog feed from the
-  same blog frontmatter, skipping drafts; all feeds are linked from every blog
+  top-level team post frontmatter, skipping drafts and both guide directories.
+  All feeds are linked from every blog
   `head()`.
 - `clean-output.mjs` runs in `prebuild`, before content generation. Keep it: stale
   Next/static prerender files in `out/` can create Vite preview redirect loops during

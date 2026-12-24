@@ -48,7 +48,7 @@ is removed and has no fallback; the layout is documented in
   long-poll fallback and its diagnostics.
 - `src/machine-rpc-server.ts` — CLI-side request loop and dispatch to machine/session
   handlers.
-- `README.md` — package smoke-test notes.
+- `README.md` — package front page: Code Collab v3, encrypted dispatch, deadlines and tests.
 
 ## Request scheduling
 
@@ -242,7 +242,7 @@ It never re-appends input, confirms delivery or needs a new daemon protocol. A
 slow owner still has to produce a real receipt. Two seconds is a recovery trigger,
 not a delivery bound or evidence that SSE caused a particular delay. A normal
 owner taking longer can also trigger long-poll and its CORS cost for the existing
-five-minute SSE cooldown. [Evidence and limits](../notes/proposed/bug-fix/2026-10-18-roost-remote-receipt-latency.md).
+five-minute SSE cooldown. [Evidence and limits](../notes/implemented/bug-fix/2026-10-18-roost-remote-receipt-latency.md).
 
 ## Why `file/preview` sits outside `code-collab/`
 
@@ -257,7 +257,8 @@ through `isOwnerScopedEncryptedRpcMethod`.
 folder of the session's own workspace, in the same envelope and owner check, so a
 listed file is always one `file/preview` can open. `local-project/list-dir` lists the
 project's original folder instead, which differs from a worktree conversation's
-workspace. Encrypted workspaces answer `unsupported_protocol` for now.
+workspace. Encrypted workspaces serve `file/list-dir` over the encrypted feature
+RPC as a machine read (`E2EE_RPC_POLICIES`).
 
 ## Project group member probing
 

@@ -153,15 +153,15 @@ describe('TonboHoldManager config helpers', () => {
       '/tmp/custom.sock'
     );
 
-    expect(resolveTonboHoldTtlSeconds({})).toBe(300);
+    expect(resolveTonboHoldTtlSeconds({})).toBe(600);
     expect(resolveTonboHoldTtlSeconds({ LODY_TONBO_HOLD_TTL_SECONDS: '15' })).toBe(60);
     expect(resolveTonboHoldTtlSeconds({ LODY_TONBO_HOLD_TTL_SECONDS: '9999' })).toBe(3600);
     expect(resolveTonboHoldTtlSeconds({ LODY_TONBO_HOLD_TTL_SECONDS: '450' })).toBe(450);
-    expect(resolveTonboHoldTtlSeconds({ LODY_TONBO_HOLD_TTL_SECONDS: 'not-a-number' })).toBe(300);
+    expect(resolveTonboHoldTtlSeconds({ LODY_TONBO_HOLD_TTL_SECONDS: 'not-a-number' })).toBe(600);
 
-    expect(resolveTonboHoldIdleWindowMs({})).toBe(300_000);
+    expect(resolveTonboHoldIdleWindowMs({})).toBe(600_000);
     expect(resolveTonboHoldIdleWindowMs({ LODY_TONBO_HOLD_IDLE_MS: '120000' })).toBe(120_000);
-    expect(resolveTonboHoldIdleWindowMs({ LODY_TONBO_HOLD_IDLE_MS: '-10' })).toBe(300_000);
+    expect(resolveTonboHoldIdleWindowMs({ LODY_TONBO_HOLD_IDLE_MS: '-10' })).toBe(600_000);
   });
 });
 
@@ -214,7 +214,7 @@ describe('TonboHoldManager (assumes Tonbo suspends idle machines when /holds/lod
         method: 'PUT',
         url: '/holds/lody-active',
         host: 'tonbo',
-        body: '{"seconds":300}',
+        body: '{"seconds":600}',
       },
     ]);
 
@@ -224,22 +224,22 @@ describe('TonboHoldManager (assumes Tonbo suspends idle machines when /holds/lod
     expect(server.requests).toHaveLength(5);
     expect(server.requests.every((r) => r.method === 'PUT')).toBe(true);
 
-    // New activity at t=240s resets the 300s idle window to t=540s without immediate duplicate PUT.
+    // New activity at t=240s resets the 600s idle window to t=840s without immediate duplicate PUT.
     manager.markActivity('machine-rpc');
     await manager.flush();
     expect(server.requests).toHaveLength(5);
 
-    // Advance 299s (t=539s): still inside idle window; renewals at 300s, 360s, 420s, 480s.
-    advanceBy(299_000);
+    // Advance 599s (t=839s): still inside idle window; renewals at 300s..780s (9 renewals).
+    advanceBy(599_000);
     await manager.flush();
-    expect(server.requests).toHaveLength(9);
+    expect(server.requests).toHaveLength(14);
     expect(server.requests.every((r) => r.method === 'PUT')).toBe(true);
 
-    // Advance 1s to t=540s: idle window expires cleanly and releases the hold without a spurious PUT.
+    // Advance 1s to t=840s: idle window expires cleanly and releases the hold without a spurious PUT.
     advanceBy(1_000);
     await manager.flush();
-    expect(server.requests).toHaveLength(10);
-    expect(server.requests[9]).toMatchObject({
+    expect(server.requests).toHaveLength(15);
+    expect(server.requests[14]).toMatchObject({
       method: 'DELETE',
       url: '/holds/lody-active',
       host: 'tonbo',
@@ -421,7 +421,8 @@ describe('TonboHoldManager (assumes Tonbo suspends idle machines when /holds/lod
       timers,
     });
     cleanups.push(() => defaultManager.stop());
-    expect(defaultManager.ttlSeconds).toBe(300);
+    expect(defaultManager.ttlSeconds).toBe(600);
+    expect(defaultManager.idleWindowMs).toBe(600_000);
     expect(defaultManager.renewIntervalMs).toBe(60_000);
   });
 

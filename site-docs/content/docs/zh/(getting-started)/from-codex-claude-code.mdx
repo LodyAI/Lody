@@ -21,7 +21,7 @@ description: 保留你原有的 Codex / Claude Code 订阅与 CLI 习惯，导�
 | 你现在在 CLI 里的做法 | 在 Lody 里对应的方式 |
 | --- | --- |
 | 开一个终端跑 `claude` / `codex` | 启动一个[会话（Session）](/zh/docs/session)（或在仓库目录执行 `lody app .`） |
-| 开 2–3 个终端怕互相覆盖文件 | 每个 Git 会话自动分配独立[工作树（Worktree）](/zh/docs/worktrees)与分支 |
+| 开 2–3 个终端怕互相覆盖文件 | GitHub 和 GitLab 会话自动分配独立[工作树（Worktree）](/zh/docs/worktrees)与分支；本地项目需勾选 **Worktree** |
 | 翻终端滚动条查改了哪些代码 | 逐轮查看结构化[代码差异与行评论](/zh/docs/diff-viewer) |
 | 给同事截屏或发聊天记录 | 直接[把活会话交接给同事](/zh/docs/session-handoff)，对方接着同一工作树继续 |
 | 反复切模型、权限或粘贴常用 Prompt | 用 [`/` Slash Command Hub](/zh/docs/slash-commands) 或保存为 [Agent 角色](/zh/docs/agent-roles) |
@@ -55,6 +55,8 @@ description: 保留你原有的 Codex / Claude Code 订阅与 CLI 习惯，导�
 ### 3. 添加项目并导入已有 CLI 历史
 
 在仓库目录运行 `lody app .`，或在 **设置 → 项目** 中添加本地目录。你可以把机器上已有的 Codex / Claude Code 本地对话记录同步进 Lody 继续推进。详见[本地项目：同步已有 Agent 历史](/zh/docs/local-project#同步已有-agent-历史)。
+
+具体示例见[如何在 Claude Code、Codex 与 Antigravity 之间切换](/zh/blog/guides/switch-claude-code-codex-antigravity/)。
 
 </Step>
 <Step>

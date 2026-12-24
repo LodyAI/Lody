@@ -2,6 +2,7 @@
 import { act } from 'react';
 import { createRoot } from 'react-dom/client';
 import { expect, it, vi } from 'vitest';
+import { toastManager } from '../src/lib/toast';
 import { createStore, Provider } from 'jotai';
 import {
   OFFICIAL_MCP_TEMPLATES,
@@ -16,6 +17,7 @@ import type { WorkspaceRuntime } from '../src/atoms/runtime';
 import { localProbeResultAtom } from '../src/atoms/local-probe';
 import { Tooltip } from '@lody/ui/tooltip';
 import { McpSetting } from '../src/components/settings/mcp-setting';
+import { McpConnectionForm } from '../src/components/settings/mcp-connection-form';
 import { SettingsPaneHeaderProvider } from '../src/components/settings/settings-page-header';
 import {
   deriveMcpAvailability,
@@ -761,7 +763,34 @@ it('puts what an official service needs first: the token, or sign-in', async () 
       'https://github.com/github/github-mcp-server'
     );
     expect(githubText).not.toContain('Manual credentials');
-    await close(github);
+    // Saving closes the form at once; a failure brings it back as it was typed.
+    const upload = Promise.withResolvers<void>();
+    catalog.upsert.mockImplementationOnce(() => upload.promise);
+    const nameInput = github.querySelector<HTMLInputElement>('input[id$="-name"]')!;
+    await act(async () => {
+      Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value')!.set!.call(
+        nameInput,
+        'GitHub work'
+      );
+      nameInput.dispatchEvent(new Event('input', { bubbles: true }));
+    });
+    const addToast = vi.spyOn(toastManager, 'add');
+    await act(async () =>
+      github
+        .querySelector('form')!
+        .dispatchEvent(new Event('submit', { bubbles: true, cancelable: true }))
+    );
+    expect(document.querySelector('[role="dialog"]')).toBeNull();
+    await act(async () => upload.reject(new Error('storage unavailable')));
+    const failure = addToast.mock.lastCall?.[0];
+    addToast.mockRestore();
+    await act(async () => failure?.actionProps?.onClick?.({} as never));
+    const reopened = document.querySelector('[role="dialog"]')!;
+    expect(reopened.textContent).toContain('storage unavailable');
+    expect(reopened.querySelector<HTMLInputElement>('input[id$="-name"]')?.value).toBe(
+      'GitHub work'
+    );
+    await close(reopened);
 
     const linear = await open('linear');
     const text = linear.textContent ?? '';
@@ -1327,5 +1356,110 @@ it('switches per-machine MCP defaults independently across Mac, Windows, and rea
     container.remove();
     vi.unstubAllGlobals();
     catalog.machineDefaults = new Map();
+  }
+});
+
+it('McpConnectionForm stays calm on open and reveals inline name error with auto-focus on blur or submit', async () => {
+  await initI18n('en');
+  const container = document.createElement('div');
+  document.body.appendChild(container);
+  const root = createRoot(container);
+  const onSubmit = vi.fn();
+
+  try {
+    await act(async () =>
+      root.render(<McpConnectionForm onSubmit={onSubmit} onCancel={() => {}} />)
+    );
+
+    const nameInput = container.querySelector<HTMLInputElement>('input[placeholder]')!;
+    const submitButton = container.querySelector<HTMLButtonElement>('button[type="submit"]')!;
+    expect(container.querySelectorAll('[aria-invalid="true"]')).toHaveLength(0);
+    expect(container.querySelectorAll('[role="alert"]')).toHaveLength(0);
+    expect(submitButton.disabled).toBe(false);
+
+    // Blurring an empty name shows the inline error.
+    await act(async () => {
+      nameInput.focus();
+      nameInput.blur();
+    });
+    expect(nameInput.getAttribute('aria-invalid')).toBe('true');
+    expect(container.querySelector('[role="alert"]')?.textContent).toContain(
+      'Give this server a name.'
+    );
+
+    // Submitting while empty blocks save and returns focus to the name field.
+    const form = container.querySelector('form')!;
+    await act(async () => {
+      form.dispatchEvent(new Event('submit', { bubbles: true, cancelable: true }));
+    });
+    expect(onSubmit).not.toHaveBeenCalled();
+    expect(document.activeElement).toBe(nameInput);
+
+    // Typing a name clears the error and submits cleanly.
+    const setter = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value')!.set!;
+    await act(async () => {
+      setter.call(nameInput, 'Workspace files');
+      nameInput.dispatchEvent(new Event('input', { bubbles: true }));
+    });
+    expect(nameInput.getAttribute('aria-invalid')).toBeNull();
+    expect(container.querySelector('[role="alert"]')).toBeNull();
+
+    await act(async () => {
+      form.dispatchEvent(new Event('submit', { bubbles: true, cancelable: true }));
+    });
+    expect(onSubmit).toHaveBeenCalledTimes(1);
+    expect(onSubmit.mock.calls[0]?.[0]?.name).toBe('Workspace files');
+  } finally {
+    await act(async () => root.unmount());
+    container.remove();
+  }
+});
+
+it('McpConnectionForm expands collapsed Shared configuration and focuses name on invalid submit in machineFirst mode', async () => {
+  await initI18n('en');
+  const container = document.createElement('div');
+  document.body.appendChild(container);
+  const root = createRoot(container);
+  const onSubmit = vi.fn();
+
+  try {
+    await act(async () =>
+      root.render(
+        <McpConnectionForm
+          machineFirst
+          initialEntry={{
+            id: 'srv-1' as McpServerId,
+            name: '',
+            transport: 'stdio',
+            createdAt: 1,
+            updatedAt: 1,
+          }}
+          onSubmit={onSubmit}
+          onCancel={() => {}}
+        />
+      )
+    );
+
+    // Shared configuration starts collapsed, so the name input is not mounted yet.
+    expect(container.querySelector('input[placeholder="Workspace files"]')).toBeNull();
+
+    const form = container.querySelector('form')!;
+    await act(async () => {
+      form.dispatchEvent(new Event('submit', { bubbles: true, cancelable: true }));
+    });
+    expect(onSubmit).not.toHaveBeenCalled();
+
+    const nameInput = container.querySelector<HTMLInputElement>(
+      'input[placeholder="Workspace files"]'
+    );
+    expect(nameInput).toBeTruthy();
+    expect(nameInput?.getAttribute('aria-invalid')).toBe('true');
+    expect(document.activeElement).toBe(nameInput);
+    expect(container.querySelector('[role="alert"]')?.textContent).toContain(
+      'Give this server a name.'
+    );
+  } finally {
+    await act(async () => root.unmount());
+    container.remove();
   }
 });

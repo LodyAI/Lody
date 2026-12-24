@@ -21,7 +21,7 @@ description: 保留你原有的 Codex / Claude Code 訂閱與 CLI 習慣，匯�
 | 你現在在 CLI 裡的做法 | 在 Lody 裡對應的方式 |
 | --- | --- |
 | 開一個終端機跑 `claude` / `codex` | 啟動一個[工作階段（Session）](/zh-hant/docs/session)（或在儲存庫目錄執行 `lody app .`） |
-| 開 2–3 個終端機怕互相覆蓋檔案 | 每個 Git 工作階段自動分配獨立[工作樹（Worktree）](/zh-hant/docs/worktrees)與分支 |
+| 開 2–3 個終端機怕互相覆蓋檔案 | GitHub 和 GitLab 工作階段自動分配獨立[工作樹（Worktree）](/zh-hant/docs/worktrees)與分支；本機專案需勾選 **Worktree** |
 | 翻終端機捲軸查改了哪些程式碼 | 逐輪檢視結構化[程式碼差異與行評論](/zh-hant/docs/diff-viewer) |
 | 給同事截圖或發聊天紀錄 | 直接[把進行中的工作階段交接給同事](/zh-hant/docs/session-handoff)，對方接著同一工作樹繼續 |
 | 反覆切模型、權限或貼上常用 Prompt | 用 [`/` Slash Command Hub](/zh-hant/docs/slash-commands) 或儲存為 [Agent 角色](/zh-hant/docs/agent-roles) |
@@ -55,6 +55,8 @@ description: 保留你原有的 Codex / Claude Code 訂閱與 CLI 習慣，匯�
 ### 3. 新增專案並匯入既有 CLI 歷史
 
 在儲存庫目錄執行 `lody app .`，或在 **設定 → 專案** 中新增本機目錄。你可以把機器上既有的 Codex / Claude Code 本機對話紀錄同步進 Lody 繼續推進。詳見[本機專案：同步既有 Agent 歷史](/zh-hant/docs/local-project#同步既有-agent-歷史)。
+
+完整範例請參閱[如何在 Claude Code、Codex 與 Antigravity 之間切換](/zh-hant/blog/guides/switch-claude-code-codex-antigravity/)。
 
 </Step>
 <Step>

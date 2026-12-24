@@ -2,8 +2,20 @@ import { cn } from '@lody/views/lib/cn';
 import { memo, useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import * as stylex from '@stylexjs/stylex';
 import { space, radius } from '@lody/ui/tokens/scales.stylex';
+import { themeColors } from '../../style/theme-colors.stylex';
 import { tabPillStyles } from '../shared/tab-pill-strip';
-import { Plus, X, History, Undo2, FileDiff, Hand, ArchiveRestore, CircleAlert } from 'lucide-react';
+import {
+  Plus,
+  X,
+  History,
+  Undo2,
+  FileDiff,
+  GitPullRequest,
+  Globe,
+  Hand,
+  ArchiveRestore,
+  CircleAlert,
+} from 'lucide-react';
 import { Spinner } from '@lody/ui/spinner';
 import { WINDOW_DRAG_EXEMPT_CLASS, useWindowDragRegionStyle } from '@/ui/window-drag-region';
 import {
@@ -59,7 +71,7 @@ import {
 /** A viewer tab item (file or diff) displayed in the tab bar. */
 export interface ViewerTabItem {
   id: string;
-  type: 'file' | 'diff';
+  type: 'file' | 'diff' | 'pr' | 'url';
   label: string;
   filePath?: string;
   dirty?: boolean;
@@ -131,12 +143,12 @@ const styles = stylex.create({
     fontSize: '0.9em',
     cursor: 'default',
     transitionProperty:
-      'color, background-color, border-color, outline-color, text-decoration-color, fill, stroke',
+      'color, background-color, border-color, box-shadow, outline-color, text-decoration-color, fill, stroke',
     transitionDuration: '150ms',
     transitionTimingFunction: 'cubic-bezier(0.4, 0, 0.2, 1)',
   },
   soloTab: {
-    color: 'hsl(var(--tab-active-foreground))',
+    color: themeColors.tabActiveForeground,
   },
   tabIconSlot: {
     display: 'inline-flex',
@@ -193,16 +205,13 @@ const styles = stylex.create({
   },
   tabInlineAction: {
     marginInlineStart: 'auto',
+    marginInlineEnd: '-3px',
+    display: 'inline-flex',
     flexShrink: 0,
+    alignItems: 'center',
+    justifyContent: 'center',
     borderRadius: 'var(--radius-sm)',
-    padding: '2px',
-    opacity: {
-      default: 0.7,
-      ':hover': {
-        default: null,
-        '@media (hover: hover)': 1,
-      },
-    },
+    padding: '3px',
     transitionProperty: 'opacity, background-color, color',
     transitionDuration: '150ms',
     transitionTimingFunction: 'cubic-bezier(0.4, 0, 0.2, 1)',
@@ -210,29 +219,48 @@ const styles = stylex.create({
       default: null,
       ':hover': {
         default: null,
-        '@media (hover: hover)': 'hsl(var(--muted-foreground) / 0.1)',
+        '@media (hover: hover)': 'hsl(var(--foreground) / 0.08)',
       },
+      ':active': 'hsl(var(--foreground) / 0.14)',
     },
     color: {
       default: null,
       ':hover': {
         default: null,
-        '@media (hover: hover)': 'hsl(var(--tab-hover-foreground))',
+        '@media (hover: hover)': themeColors.tabHoverForeground,
       },
+      ':active': themeColors.tabHoverForeground,
     },
   },
   hiddenAction: {
     opacity: {
       default: 0,
       ':focus-visible': 1,
-      [stylex.when.ancestor(':where([role="tab"]):hover')]: {
+      ':active': 1,
+      ':hover': {
         default: null,
         '@media (hover: hover)': 1,
+      },
+      [stylex.when.ancestor(':where([role="tab"]):hover')]: {
+        default: null,
+        '@media (hover: hover)': 0.7,
       },
     },
   },
   visibleAction: {
-    opacity: 1,
+    opacity: {
+      default: 0.55,
+      ':focus-visible': 1,
+      ':active': 1,
+      ':hover': {
+        default: null,
+        '@media (hover: hover)': 1,
+      },
+      [stylex.when.ancestor(':where([role="tab"]):hover')]: {
+        default: null,
+        '@media (hover: hover)': 0.85,
+      },
+    },
   },
   closeGlyph: {
     width: '12px',
@@ -575,7 +603,10 @@ function TabContent({
       {showClose && (
         <button
           type="button"
-          {...stylex.props(styles.tabInlineAction, styles.hiddenAction)}
+          {...stylex.props(
+            styles.tabInlineAction,
+            isActive ? styles.visibleAction : styles.hiddenAction
+          )}
           onClick={(e) => {
             e.stopPropagation();
             void onTabClose?.(session.id);
@@ -738,6 +769,10 @@ function ViewerTabContent({
       <span {...stylex.props(styles.iconContainer)}>
         {tab.type === 'file' && tab.filePath ? (
           <FileIcon filePath={tab.filePath} {...stylex.props(styles.compactIcon)} />
+        ) : tab.type === 'pr' ? (
+          <GitPullRequest {...stylex.props(styles.agentIcon)} />
+        ) : tab.type === 'url' ? (
+          <Globe {...stylex.props(styles.agentIcon)} />
         ) : (
           <FileDiff {...stylex.props(styles.agentIcon)} />
         )}

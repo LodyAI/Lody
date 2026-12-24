@@ -25,7 +25,7 @@ Linux Secret Service 写入失败。Codex 0.156.0 在未指定
 重试时采用原生默认存储。删除时先持久化解析出的后端，再清理凭据；清理中断后
 仍沿用同一后端。API Key 代次继续留在宿主系统凭据库，本次不增加 API Key 文件回退。
 
-此前的[账户配置决策](../../proposed/architecture/2026-09-26-codex-account-profiles.zh.md)
+此前的[账户配置决策](../architecture/2026-09-26-codex-account-profiles.zh.md)
 要求 ChatGPT 使用密钥库并排除文件存储。本决策只改变新账户的存储选择，保留账户
 隔离、不可变提供商绑定以及由 Codex 负责 OAuth 刷新。现行契约见[草案 Spec](../../../../specs/codex-account-profiles.zh.md)。
 

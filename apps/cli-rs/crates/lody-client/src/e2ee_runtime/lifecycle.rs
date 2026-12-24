@@ -64,7 +64,7 @@ pub(crate) enum WorkspaceE2eeSlot {
     Encrypted(Box<EncryptedWorkspaceSlot>),
 }
 
-pub(super) fn build_runtime_config(
+fn build_runtime_config(
     engine: &LoroE2eeRuntimeEngine,
     workspace_id: &WorkspaceId,
     key_id: &str,
@@ -84,11 +84,11 @@ pub(super) fn build_runtime_config(
         Arc::new(backend_adapter),
         Arc::clone(&engine.store),
         kek_adapter,
-        Arc::clone(&engine.keyring_sync) as Arc<dyn loro_e2ee::KeyringSync>,
+        Arc::clone(&engine.keyring_sync),
     );
     cfg.writer = writer.to_string();
     cfg.key_id = key_id.to_string();
-    cfg.wiper = Arc::clone(&engine.wiper) as Arc<dyn loro_e2ee::NamespaceWiper>;
+    cfg.wiper = Arc::clone(&engine.wiper);
     cfg.clock = Arc::new(ClockPortE2eeClock::new(Arc::clone(&engine.clock)));
     cfg.verifier = Arc::clone(&engine.verifier);
     cfg
@@ -798,7 +798,10 @@ impl LoroE2eeRuntimeEngine {
             // workspace unlocked=false, and fire the synchronous pre-logout hook (halting
             // session observers + purging decrypted caches & `local_owner_hex`).
             let logout_fence = LogoutFenceGuard::enter(self);
+            self.open_key_rounds.cancel_all();
             self.desktop_readers.write().clear();
+            self.desktop_rpc_originals.write().clear();
+            self.desktop_local_pairings.write().clear();
             *self.cached_recovery_vault.lock().await = None;
             let mounted: Vec<(WorkspaceId, Arc<E2eeRuntime>)> = self
                 .workspaces
@@ -850,7 +853,7 @@ impl LoroE2eeRuntimeEngine {
             }
 
             // Step 2: Acquire the short-held async `seed_lock` fence (never held across network
-            // I/O because `roost_writer_seed_b64` resolves account outside the lock and checks
+            // I/O because `roost_writer_owner_b64` resolves account outside the lock and checks
             // `logout_gen` on entry).
             let _seed_guard = self.seed_lock.lock().await;
 

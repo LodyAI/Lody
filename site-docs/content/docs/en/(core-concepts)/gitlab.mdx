@@ -51,7 +51,7 @@ Connected instances appear first under **GitLab instances**. Click any disconnec
 Click **Add instance** (or **Configure** on an existing row) to set:
 
 - **Base URL:** e.g. `https://gitlab.com`, `https://git.corp.internal:8443`, or `https://corp.example.com/gitlab`
-- **SSH hosts / aliases:** additional SSH hostnames or `~/.ssh/config` `Host` aliases mapping to the same server
+- **SSH host aliases:** additional SSH hostnames or `~/.ssh/config` `Host` aliases mapping to the same server
 - **Authentication mode:** `auto` (default), `pat`, `env`, or `cli`
 - **Custom environment variable:** optional variable name when using `env` or `auto`
 - **TLS options:** corporate CA PEM bundle path, or per-instance TLS verification skip for internal dev servers
@@ -136,11 +136,11 @@ Tokens live exclusively on the machine where the host is configured inside `~/.l
 
 ### My Git remote uses an SSH alias from `~/.ssh/config`. Will Lody match it?
 
-Yes. Auto-discovery reads `~/.ssh/config` `Host` and `HostName` mappings automatically, and you can add extra aliases under **SSH hosts** (or `--ssh-host` in the CLI) so remotes like `git@corp-gitlab:platform/team/app.git` map cleanly to your GitLab Base URL.
+Yes. Auto-discovery reads `~/.ssh/config` `Host` and `HostName` mappings automatically, and you can add extra aliases under **SSH host aliases** (or `--ssh-host` in the CLI) so remotes like `git@corp-gitlab:platform/team/app.git` map cleanly to your GitLab Base URL.
 
 ### What if our internal GitLab uses a private corporate CA certificate?
 
-Provide your PEM certificate bundle path in **CA certificate file** (or `--ca-file /path/to/ca.pem` in `lody git-host add`). Lody trusts that CA bundle strictly for that GitLab instance without disabling TLS verification globally.
+Provide your PEM certificate bundle path in **Custom CA certificate file (PEM)** (or `--ca-file /path/to/ca.pem` in `lody git-host add`). Lody trusts that CA bundle strictly for that GitLab instance without disabling TLS verification globally.
 
 ## Next
 

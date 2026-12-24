@@ -42,7 +42,7 @@ whole message list. The user loses the conversation over an optional affordance.
 ## Decision
 
 The feature's own decisions stay in the
-[sharing note](../feature/2026-09-09-session-sharing.md); this is only about where
+[sharing note](../../archived/feature/2026-09-09-session-sharing.md); this is only about where
 its failures land. `SessionShareRequestCards` wraps `RequestCards` in an inline
 `ErrorBoundary` (`resetKeys` on user, workspace and session, matching the existing
 remount key).

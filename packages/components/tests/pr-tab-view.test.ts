@@ -2,7 +2,7 @@
 import { createElement } from 'react';
 import { flushSync } from 'react-dom';
 import { createRoot, type Root } from 'react-dom/client';
-import { afterAll, afterEach, describe, expect, it, vi } from 'vitest';
+import { afterEach, describe, expect, it, vi } from 'vitest';
 import type {
   GitHubCheckRunsSummary,
   GitHubPullRequestDetails,
@@ -19,13 +19,6 @@ import { PrLinkProvider, type PrLinkTarget } from '../src/components/ai-gui/pr-l
 import { createTestI18n, withTestI18n } from './test-i18n';
 
 const testI18n = createTestI18n();
-
-// Markdown mounts start browser-only lazy imports (including KaTeX copy-tex).
-// Keep this suite's document alive until those imports finish, even when a
-// synchronous layout assertion immediately unmounts the rendered PR view.
-afterAll(async () => {
-  await vi.dynamicImportSettled();
-});
 
 const pullRequest: GitHubPullRequestDetails = {
   number: 42,
@@ -368,10 +361,14 @@ describe('PrTabView load failure', () => {
     state: PrTabViewState;
     data?: PrTabViewData | null;
     error?: string;
-
+    isAssociated?: boolean;
     isRefreshing?: boolean;
     onRefresh?: () => void | Promise<unknown>;
     onPostComment?: (body: string) => Promise<void> | void;
+    onPreferExternalBrowser?: () => void;
+    onOpenGitHostSettings?: () => void;
+    onOpenLinkSettings?: () => void;
+    onGrantChecksPermission?: () => void;
   }) => {
     if (!container) {
       container = document.createElement('div');
@@ -461,6 +458,72 @@ describe('PrTabView load failure', () => {
 
     render({ state: 'ready', data, onPostComment });
     expect(container?.querySelector('textarea')?.value).toBe('still reviewing this');
+  });
+
+  it('uses unassociated copy for clicked external PR links and offers recovery actions for GitHub settings, gh auth login, and link settings', () => {
+    const onPreferExternalBrowser = vi.fn();
+    const onOpenGitHostSettings = vi.fn();
+    const onOpenLinkSettings = vi.fn();
+    const writeText = vi.fn().mockResolvedValue(undefined);
+    const originalClipboard = globalThis.navigator.clipboard;
+    Object.defineProperty(globalThis.navigator, 'clipboard', {
+      value: { writeText },
+      configurable: true,
+    });
+    try {
+      render({
+        state: 'error',
+        data: null,
+        isAssociated: false,
+        error: 'Repository "recall-org/Recall" is not linked to your workspace.',
+        onPreferExternalBrowser,
+        onOpenGitHostSettings,
+        onOpenLinkSettings,
+      });
+
+      expect(panel()?.textContent).not.toContain('A pull request was found for this branch');
+      expect(panel()?.textContent).toContain(
+        'Lody can’t show this pull request’s details right now'
+      );
+
+      const guide = container?.querySelector<HTMLElement>('[data-pr-recovery-guide]');
+      expect(guide).not.toBeNull();
+      expect(guide?.textContent).toContain('Ways to avoid this error');
+      expect(guide?.textContent).toContain('gh auth login');
+
+      const githubSettingsBtn = [...(guide?.querySelectorAll('button') ?? [])].find((button) =>
+        button.textContent?.includes('GitHub settings')
+      );
+      expect(githubSettingsBtn).not.toBeUndefined();
+      flushSync(() => githubSettingsBtn?.click());
+      expect(onOpenGitHostSettings).toHaveBeenCalledTimes(1);
+
+      const copyGhBtn = guide?.querySelector<HTMLButtonElement>(
+        'button[aria-label="Copy gh auth login"]'
+      );
+      expect(copyGhBtn).not.toBeNull();
+      flushSync(() => copyGhBtn?.click());
+      expect(writeText).toHaveBeenCalledWith('gh auth login');
+
+      const alwaysBrowserBtn = [...(panel()?.querySelectorAll('button') ?? [])].find(
+        (button) => button.textContent === 'Always open in browser'
+      );
+      expect(alwaysBrowserBtn).not.toBeUndefined();
+      flushSync(() => alwaysBrowserBtn?.click());
+      expect(onPreferExternalBrowser).toHaveBeenCalledTimes(1);
+
+      const linkSettingsBtn = [...(guide?.querySelectorAll('button') ?? [])].find((button) =>
+        button.textContent?.includes('Link settings')
+      );
+      expect(linkSettingsBtn).not.toBeUndefined();
+      flushSync(() => linkSettingsBtn?.click());
+      expect(onOpenLinkSettings).toHaveBeenCalledTimes(1);
+    } finally {
+      Object.defineProperty(globalThis.navigator, 'clipboard', {
+        value: originalClipboard,
+        configurable: true,
+      });
+    }
   });
 });
 

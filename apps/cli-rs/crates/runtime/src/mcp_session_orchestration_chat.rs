@@ -753,27 +753,67 @@ impl DaemonRuntime {
             .has_ready_loro_mq_entry(&req.workspace_id, &target_sid)
             .unwrap_or(false);
 
+        let target_local_projects = crate::machine_input_intent::extract_touched_local_project_ids(
+            target_raw_fields,
+            Some(&input_config),
+        );
+        let local_derived_from = self
+            .resolve_encrypted_delegation_derived_from(
+                &data_plane,
+                &req.workspace_id,
+                &req.invoking_session_id.0,
+                trusted_source_turn_id.as_deref(),
+                &target_machine_id,
+                &target_local_projects,
+            )
+            .await;
+        let sign_local_turn_intent = || -> PortResult<(Option<String>, Option<Value>)> {
+            let derived_from = local_derived_from.as_ref().map_err(Clone::clone)?.clone();
+            let trust = self.e2ee_gateway.trust_port();
+            let intent = crate::machine_input_intent::maybe_sign_machine_turn_input(
+                self.deps.engine.as_ref(),
+                trust.as_ref(),
+                &req.workspace_id,
+                &self.deps.machine_id,
+                &target_machine_id,
+                &target_sid,
+                &user_turn_id,
+                &input_config,
+                derived_from.as_ref(),
+                None,
+                None,
+            )?;
+            Ok((intent, derived_from))
+        };
         let delivery_label: String;
         let persist_turn_ordinarily = |use_mq: bool| -> PortResult<()> {
+            let (e2ee_intent, derived_from) = sign_local_turn_intent()?;
             if use_mq {
+                let mut mq_item = json!({
+                    "task": effective_prompt,
+                    "userTurnId": user_turn_id,
+                    // Different requesters may choose the same operationId.
+                    "operationId": if is_remote && delivery_mode == "interrupt" { &user_turn_id } else { &operation_id },
+                    "userId": requester_uid.0,
+                    "author": author,
+                    "acpSessionConfig": input_config,
+                    "paused": false,
+                    "timestamp": now_iso,
+                    "createdAt": now_ms,
+                });
+                if let Some(obj) = mq_item.as_object_mut() {
+                    if let Some(intent) = e2ee_intent {
+                        obj.insert("e2eeIntent".to_string(), Value::String(intent));
+                    }
+                    if let Some(derived) = derived_from {
+                        obj.insert("derivedFrom".to_string(), derived);
+                    }
+                }
                 data_plane.mutate_loro_session_doc(
                     &req.workspace_id,
                     &target_sid,
                     is_roost,
-                    &LoroSessionDocMutation::EnqueueMqMessage {
-                        item: json!({
-                            "task": effective_prompt,
-                            "userTurnId": user_turn_id,
-                            // Different requesters may choose the same operationId.
-                            "operationId": if is_remote && delivery_mode == "interrupt" { &user_turn_id } else { &operation_id },
-                            "userId": requester_uid.0,
-                            "author": author,
-                            "acpSessionConfig": input_config,
-                            "paused": false,
-                            "timestamp": now_iso,
-                            "createdAt": now_ms,
-                        }),
-                    },
+                    &LoroSessionDocMutation::EnqueueMqMessage { item: mq_item },
                 )?;
                 let mut meta_patch = BTreeMap::new();
                 meta_patch.insert("messageQueueUpdatedAt".to_string(), Value::from(now_ms));
@@ -789,7 +829,7 @@ impl DaemonRuntime {
                     &req.workspace_id,
                     &target_sid,
                     is_roost,
-                    &LoroSessionDocMutation::AppendUserTurn {
+                    &LoroSessionDocMutation::AppendSignedUserTurn {
                         turn_id: user_turn_id.clone(),
                         user_id: requester_uid.0.clone(),
                         author: Some(author.clone()),
@@ -798,6 +838,8 @@ impl DaemonRuntime {
                         items: turn_items.clone(),
                         input_config: input_config.clone(),
                         timestamp: now_iso.clone(),
+                        e2ee_intent,
+                        derived_from,
                     },
                 )?;
                 let mut meta_patch = BTreeMap::new();
@@ -990,11 +1032,37 @@ impl DaemonRuntime {
             } else {
                 None
             };
+            let (steer_intent, steer_derived_from) = match sign_local_turn_intent() {
+                Ok(pair) => pair,
+                Err(err) => {
+                    let op_err = OperationItemError {
+                        code: "CHAT_WRITE_FAILED".to_string(),
+                        message: err.message().to_string(),
+                        retryable: true,
+                    };
+                    self.settle_failed_operation_async(super::FailedOperationSettlement {
+                        requester_session_id: &req.invoking_session_id.0,
+                        operation_id: &operation_id,
+                        target_sid: &target_sid,
+                        user_turn_id: &user_turn_id,
+                        op_err,
+                        standalone: false,
+                        now_ms,
+                        log_label: "mcp_orchestration.fail_steer_sign",
+                    })
+                    .await;
+                    return Ok(AppResponse::McpOrchestration(
+                        McpOrchestrationOutcome::Error {
+                            error: map_port_err(err),
+                        },
+                    ));
+                }
+            };
             if let Err(err) = data_plane.mutate_loro_session_doc(
                 &req.workspace_id,
                 &target_sid,
                 is_roost,
-                &LoroSessionDocMutation::AppendUserTurn {
+                &LoroSessionDocMutation::AppendSignedUserTurn {
                     turn_id: user_turn_id.clone(),
                     user_id: requester_uid.0.clone(),
                     author: Some(author.clone()),
@@ -1003,6 +1071,8 @@ impl DaemonRuntime {
                     items: turn_items.clone(),
                     input_config: input_config.clone(),
                     timestamp: now_iso.clone(),
+                    e2ee_intent: steer_intent,
+                    derived_from: steer_derived_from,
                 },
             ) {
                 let op_err = OperationItemError {
@@ -1173,30 +1243,206 @@ impl DaemonRuntime {
             && !has_ready_mq
             && !already_has_user_entry
         {
-            if let Err(err) = persist_turn_ordinarily(false) {
-                let op_err = OperationItemError {
-                    code: "CHAT_WRITE_FAILED".to_string(),
-                    message: err.message().to_string(),
-                    retryable: true,
-                };
-                self.settle_failed_operation_async(super::FailedOperationSettlement {
-                    requester_session_id: &req.invoking_session_id.0,
-                    operation_id: &operation_id,
-                    target_sid: &target_sid,
-                    user_turn_id: &user_turn_id,
-                    op_err,
-                    standalone: false,
-                    now_ms,
-                    log_label: "mcp_orchestration.fail_remote_steer_write",
-                })
-                .await;
-                return Ok(AppResponse::McpOrchestration(
-                    McpOrchestrationOutcome::Error {
-                        error: map_port_err(err),
+            // Attempt real remote `session/steer` only in plaintext workspaces when we have
+            // an active assistant turn id and a remote RPC handle. Never report "steered"
+            // unless the target machine actually confirms it.
+            let is_plaintext = matches!(
+                self.resolve_workspace_mode(&req.workspace_id),
+                Ok(lody_ports::WorkspaceSecurityMode::Plaintext)
+            );
+            let active_turn_id = if is_plaintext {
+                data_plane
+                    .read_session_doc_snapshot_fields(&req.workspace_id, &target_sid)
+                    .ok()
+                    .flatten()
+                    .and_then(|snap| {
+                        snap.history
+                            .iter()
+                            .rev()
+                            .find(|e| {
+                                e.get("role").and_then(Value::as_str) == Some("assistant")
+                                    && e.get("endedAt").is_none_or(Value::is_null)
+                            })
+                            .and_then(|e| e.get("id").and_then(Value::as_str))
+                            .map(ToOwned::to_owned)
+                    })
+            } else {
+                None
+            };
+            let remote_handle = if is_plaintext {
+                self.remote_sync_handle.read().clone()
+            } else {
+                None
+            };
+
+            if let (Some(rh), Some(expected_turn_id)) = (remote_handle, active_turn_id) {
+                if let Err(err) = data_plane.mutate_loro_session_doc(
+                    &req.workspace_id,
+                    &target_sid,
+                    false,
+                    &LoroSessionDocMutation::AppendUserTurn {
+                        turn_id: user_turn_id.clone(),
+                        user_id: requester_uid.0.clone(),
+                        author: Some(author.clone()),
+                        status: "pending_apply".to_string(),
+                        text: effective_prompt.clone(),
+                        items: turn_items.clone(),
+                        input_config: input_config.clone(),
+                        timestamp: now_iso.clone(),
                     },
-                ));
+                ) {
+                    let op_err = OperationItemError {
+                        code: "CHAT_WRITE_FAILED".to_string(),
+                        message: err.message().to_string(),
+                        retryable: true,
+                    };
+                    self.settle_failed_operation_async(super::FailedOperationSettlement {
+                        requester_session_id: &req.invoking_session_id.0,
+                        operation_id: &operation_id,
+                        target_sid: &target_sid,
+                        user_turn_id: &user_turn_id,
+                        op_err,
+                        standalone: false,
+                        now_ms,
+                        log_label: "mcp_orchestration.fail_remote_steer_write",
+                    })
+                    .await;
+                    return Ok(AppResponse::McpOrchestration(
+                        McpOrchestrationOutcome::Error {
+                            error: map_port_err(err),
+                        },
+                    ));
+                }
+                let mut activity_patch = BTreeMap::new();
+                activity_patch.insert("lastMessageAt".to_string(), json!(now_ms));
+                activity_patch.insert("lastActivityAt".to_string(), json!(now_ms));
+                data_plane
+                    .update_loro_session_meta_fields(
+                        &req.workspace_id,
+                        &target_sid,
+                        &activity_patch,
+                    )
+                    .log_warn_if_err("mcp_orchestration.remote_steer_activity");
+                // Queue outbound doc + Meta sync before sending the RPC so the target can
+                // observe the pending_apply row when it handles `session/steer`.
+                if let Some(sink) = self.push_sink_slot.read().clone() {
+                    sink.notify_room_updated(
+                        &req.workspace_id.0,
+                        DataPlaneRoom::Doc {
+                            doc_id: format!("session-{target_sid}"),
+                        },
+                    );
+                    sink.notify_room_updated(&req.workspace_id.0, DataPlaneRoom::Meta);
+                }
+                let rpc_input = lody_ports::RemoteMachineRpcProxyInput {
+                    workspace_id: req.workspace_id.0.clone(),
+                    target_machine_id: target_meta.machine_id.clone(),
+                    method: "session/steer".to_string(),
+                    params: json!({
+                        "sessionId": target_sid,
+                        "expectedTurnId": expected_turn_id,
+                        "userTurnId": user_turn_id,
+                        "userId": requester_uid.0,
+                        "timestamp": now_iso,
+                        "inputConfig": input_config,
+                    }),
+                    timeout_ms: 5_000,
+                    verified_session_control: true,
+                    requester_user_id: requester_uid.0.clone(),
+                };
+                let rpc_reply =
+                    tokio::task::spawn_blocking(move || rh.proxy_remote_machine_rpc(rpc_input))
+                        .await
+                        .ok()
+                        .and_then(Result::ok);
+                let result_obj = rpc_reply.as_ref().and_then(|v| v.get("result").or(Some(v)));
+                let applied = result_obj
+                    .and_then(|v| v.get("applied"))
+                    .and_then(Value::as_bool)
+                    == Some(true);
+                let recovery_owned = result_obj
+                    .and_then(|v| v.get("recoveryOwned"))
+                    .and_then(Value::as_bool)
+                    == Some(true);
+                let disposition = result_obj
+                    .and_then(|v| v.get("disposition"))
+                    .and_then(Value::as_str);
+                if applied {
+                    data_plane
+                        .mutate_loro_session_doc(
+                            &req.workspace_id,
+                            &target_sid,
+                            false,
+                            &LoroSessionDocMutation::SetUserTurnStatusIfPendingApply {
+                                turn_id: user_turn_id.clone(),
+                                status: "processing".to_string(),
+                            },
+                        )
+                        .log_warn_if_err("mcp_orchestration.remote_steer_status");
+                    delivery_label = "steered".to_string();
+                } else if recovery_owned {
+                    delivery_label = match disposition {
+                        Some("no-active-turn") => "dispatched".to_string(),
+                        Some("unsupported") => "queued".to_string(),
+                        _ => "unknown".to_string(),
+                    };
+                } else {
+                    // Remote steer was unconfirmed or unsupported: promote `pending_apply`
+                    // to ordinary `pending` and advance session meta so the owner machine
+                    // picks it up via `latestUserMsgId != lastHandledUserMsgId`.
+                    data_plane
+                        .mutate_loro_session_doc(
+                            &req.workspace_id,
+                            &target_sid,
+                            false,
+                            &LoroSessionDocMutation::PromotePendingApplyUserTurn {
+                                turn_id: user_turn_id.clone(),
+                            },
+                        )
+                        .log_warn_if_err("mcp_orchestration.remote_steer_fallback");
+                    let mut meta_patch = BTreeMap::new();
+                    meta_patch.insert("latestUserMsgId".to_string(), json!(user_turn_id));
+                    meta_patch.insert("lastMessageAt".to_string(), json!(now_ms));
+                    meta_patch.insert("lastActivityAt".to_string(), json!(now_ms));
+                    data_plane
+                        .update_loro_session_meta_fields(
+                            &req.workspace_id,
+                            &target_sid,
+                            &meta_patch,
+                        )
+                        .log_warn_if_err("mcp_orchestration.remote_steer_fallback_meta");
+                    delivery_label = if disposition == Some("no-active-turn") {
+                        "dispatched".to_string()
+                    } else {
+                        "queued".to_string()
+                    };
+                }
+            } else {
+                if let Err(err) = persist_turn_ordinarily(false) {
+                    let op_err = OperationItemError {
+                        code: "CHAT_WRITE_FAILED".to_string(),
+                        message: err.message().to_string(),
+                        retryable: true,
+                    };
+                    self.settle_failed_operation_async(super::FailedOperationSettlement {
+                        requester_session_id: &req.invoking_session_id.0,
+                        operation_id: &operation_id,
+                        target_sid: &target_sid,
+                        user_turn_id: &user_turn_id,
+                        op_err,
+                        standalone: false,
+                        now_ms,
+                        log_label: "mcp_orchestration.fail_remote_steer_write",
+                    })
+                    .await;
+                    return Ok(AppResponse::McpOrchestration(
+                        McpOrchestrationOutcome::Error {
+                            error: map_port_err(err),
+                        },
+                    ));
+                }
+                delivery_label = "queued".to_string();
             }
-            delivery_label = "steered".to_string();
         } else {
             let write_res = if !already_has_user_entry {
                 persist_turn_ordinarily(

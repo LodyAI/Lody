@@ -102,7 +102,7 @@ impl CloudAttachmentClient {
         })
     }
 
-    pub(crate) fn with_shared_convex(
+    pub fn with_shared_convex(
         mut self,
         shared_convex: Arc<RwLock<Arc<convex_client::ConvexAsyncClient>>>,
     ) -> Self {
@@ -1348,6 +1348,17 @@ impl lody_ports::BackendPort for CloudAttachmentBackendWrapper {
 
     fn capabilities(&self) -> &lody_ports::CapabilitySet {
         self.inner.capabilities()
+    }
+
+    fn github_worktree_script(
+        &self,
+        workspace: &WorkspaceId,
+        requester: &lody_ports::UserId,
+        repo: &str,
+        phase: &str,
+    ) -> PortResult<Option<serde_json::Value>> {
+        self.inner
+            .github_worktree_script(workspace, requester, repo, phase)
     }
 
     fn list_github_repositories(

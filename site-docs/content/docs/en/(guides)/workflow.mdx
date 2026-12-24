@@ -18,7 +18,7 @@ Before you start, finish [Quick Start](/docs/quickstart) and run through [Your F
 
 Keep **one session = one focused change** (a single bug fix, refactor, or PR/MR). Smaller scope keeps agent context sharp and diffs fast to read.
 
-- **Capture in Today:** Jot down rough ideas, follow-ups, and prompts in [Today](/docs/today) as you work. When an item is ready, select it and click **Convert to task** — Lody pre-fills the composer with the node and its subtree, then replaces the note with a live status mention.
+- **Capture in Today:** Jot down rough ideas, follow-ups, and prompts in [Today](/docs/today-notes) as you work. When an item is ready, select it and click **Convert to task** — Lody pre-fills the composer with the node and its subtree, then replaces the note with a live status mention.
 - **Start fast with Prompt Shortcuts:** For recurring tasks like bug triage, PR audits, or release checks, type `/<slug>` in the composer to expand a saved [Prompt Shortcut](/docs/prompt-shortcuts) with embedded `@role`, `$skill`, and `@file` references already wired up.
 
 </Step>
@@ -26,7 +26,7 @@ Keep **one session = one focused change** (a single bug fix, refactor, or PR/MR)
 
 ### 2. Parallelize with Worktrees — or delegate to an `@role` Agent Team
 
-Run independent tasks side by side from the Home composer or Quick Session (`Cmd/Ctrl+Shift+N`). Each Git session gets its own isolated [worktree](/docs/worktrees) and branch, so agents never overwrite each other's files.
+Run independent tasks side by side from the Home composer. Every GitHub and GitLab session gets its own isolated [worktree](/docs/worktrees) and branch, so agents never overwrite each other's files. A Local Project uses its original folder by default: turn on **Worktree** in the composer before running tasks in parallel.
 
 - **Works everywhere you host Git:** [GitHub](/docs/github), [GitLab](/docs/gitlab), and [Local Projects](/docs/local-project).
 - **Mix providers freely:** run Claude Code on an architectural refactor, Codex on unit tests, Antigravity on UI polish, and Kimi Code on docs — simultaneously in the same workspace.

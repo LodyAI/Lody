@@ -17,6 +17,8 @@ pub const MAX_ROOST_BATCH_BYTES: usize = 64 * 1024 * 1024;
 const EVENTS_PAGE_LIMIT: usize = 256;
 const ROOST_PENDING_TURNS_INDEX_TABLE: &str = "lody_streams_explicit_cursor_v1";
 const ROOST_PENDING_TURNS_INDEX_KEY: &[u8] = b"lody-roost-pending-turns-v1";
+const ROOST_MOVED_IN_INDEX_TABLE: &str = "lody_roost_moved_in_v1";
+const ROOST_MOVED_IN_INDEX_KEY: &[u8] = b"event-cursor";
 
 /// Builds the immutable local `RoomKind::RoostStream` key `session-{session_id}`.
 pub fn roost_session_room_key(session_id: &str) -> PortResult<RoomKey> {
@@ -84,7 +86,7 @@ fn read_varint(input: &mut &[u8]) -> PortResult<u64> {
     ))
 }
 
-/// Packs raw Roost v1 update frames into the official `RST1` batch container.
+/// Packs raw Roost update frames into the official `RST1` batch container.
 pub fn pack_rst1_frames(frames: &[Vec<u8>]) -> PortResult<Vec<u8>> {
     if frames.len() > MAX_ROOST_BATCH_UPDATES {
         return Err(PortError::new(
@@ -126,7 +128,7 @@ pub fn pack_rst1_frames(frames: &[Vec<u8>]) -> PortResult<Vec<u8>> {
     Ok(out)
 }
 
-/// Unpacks an `RST1` container into raw Roost v1 update frames.
+/// Unpacks an `RST1` container into raw Roost update frames.
 pub fn unpack_rst1_frames(bytes: &[u8]) -> PortResult<Vec<Vec<u8>>> {
     if bytes.len() > MAX_ROOST_BATCH_BYTES {
         return Err(PortError::new(
@@ -280,7 +282,7 @@ fn roost_events_head_cursor(
 }
 
 fn extract_roost_frame_turn_id_hex(frame: &[u8]) -> Option<String> {
-    if frame.len() < 17 || frame[0] != 1 {
+    if frame.len() < 17 || !matches!(frame[0], 1 | 2) {
         return None;
     }
     Some(hex::encode(&frame[1..17]))
@@ -499,24 +501,39 @@ pub fn roost_is_plaintext_sync_allowed(
     Ok(policy_plaintext && mode_plaintext)
 }
 
-fn require_plaintext_sync(hub: &LoroEngineHub, workspace_id: &WorkspaceId) -> PortResult<()> {
-    if !roost_is_plaintext_sync_allowed(hub, workspace_id)? {
-        return Err(PortError::capability_unavailable(
-            "plaintext roost stream sync is disabled for encrypted workspaces",
-        ));
+fn checked_workspace<'a>(
+    hub: &LoroEngineHub,
+    scope: lody_ports::RoostSyncScope<'a>,
+) -> PortResult<&'a WorkspaceId> {
+    use lody_ports::RoostSyncScope;
+    match scope {
+        RoostSyncScope::Plaintext(ws) if roost_is_plaintext_sync_allowed(hub, ws)? => Ok(ws),
+        RoostSyncScope::Encrypted(ws)
+            if hub.encryption_policy(ws) == EncryptionPolicy::Encrypted =>
+        {
+            let mount = hub.workspace_e2ee_lifecycle_state(ws);
+            if mount.receiving_held || mount.installed_epochs.is_empty() {
+                return Err(PortError::capability_unavailable(
+                    "Roost workspace keys are unavailable",
+                ));
+            }
+            Ok(ws)
+        }
+        _ => Err(PortError::capability_unavailable(
+            "Roost transport does not match the mounted workspace",
+        )),
     }
-    Ok(())
 }
 
 /// Reads an opaque cursor value from the Roost stream room's local index table.
 pub fn roost_read_sync_index(
     hub: &LoroEngineHub,
-    workspace_id: &WorkspaceId,
+    scope: lody_ports::RoostSyncScope<'_>,
     session_id: &str,
     table: &str,
     key: &[u8],
 ) -> PortResult<Option<Vec<u8>>> {
-    require_plaintext_sync(hub, workspace_id)?;
+    let workspace_id = checked_workspace(hub, scope)?;
     let room = crate::session_loro::resolve_roost_active_room(hub, workspace_id, session_id)?;
     roost_read_index_in_room(hub, workspace_id, &room, table, key)
 }
@@ -524,14 +541,14 @@ pub fn roost_read_sync_index(
 /// Atomically updates an opaque cursor value in the Roost stream room's local index table.
 pub fn roost_cas_sync_index(
     hub: &LoroEngineHub,
-    workspace_id: &WorkspaceId,
+    scope: lody_ports::RoostSyncScope<'_>,
     session_id: &str,
     table: &str,
     key: &[u8],
     expected: Option<&[u8]>,
     new_value: &[u8],
 ) -> PortResult<bool> {
-    require_plaintext_sync(hub, workspace_id)?;
+    let workspace_id = checked_workspace(hub, scope)?;
     let room = crate::session_loro::resolve_roost_active_room(hub, workspace_id, session_id)?;
     hub.ensure_room(workspace_id, &room, BTreeMap::new())?;
     let key_b64 = STANDARD.encode(key);
@@ -564,13 +581,97 @@ pub fn roost_cas_sync_index(
 /// Advances past `Origin::Remote` and index events so imported remote updates never echo back out.
 pub fn roost_export_local_frames(
     hub: &LoroEngineHub,
+    scope: lody_ports::RoostSyncScope<'_>,
+    session_id: &str,
+    after_cursor: u64,
+    max_bytes: usize,
+) -> PortResult<RoostExportFramesBatch> {
+    let workspace_id = checked_workspace(hub, scope)?;
+    let room = crate::session_loro::resolve_roost_active_room(hub, workspace_id, session_id)?;
+    let moved = read_moved_in_cursor(hub, workspace_id, &room)?;
+    export_frames(
+        hub,
+        workspace_id,
+        &room,
+        after_cursor,
+        max_bytes,
+        |cursor, origin| origin == "local" || cursor <= moved,
+    )
+}
+
+/// Exports every frame above `after_cursor`, whoever wrote it.
+pub(crate) fn roost_export_all_frames(
+    hub: &LoroEngineHub,
     workspace_id: &WorkspaceId,
     session_id: &str,
     after_cursor: u64,
     max_bytes: usize,
 ) -> PortResult<RoostExportFramesBatch> {
-    require_plaintext_sync(hub, workspace_id)?;
     let room = crate::session_loro::resolve_roost_active_room(hub, workspace_id, session_id)?;
+    export_frames(hub, workspace_id, &room, after_cursor, max_bytes, |_, _| {
+        true
+    })
+}
+
+/// Makes [`roost_export_local_frames`] upload the history the room has now, although it was
+/// imported. A moved conversation exists nowhere else on the server.
+pub(crate) fn roost_mark_history_as_local(
+    hub: &LoroEngineHub,
+    scope: lody_ports::RoostSyncScope<'_>,
+    session_id: &str,
+) -> PortResult<()> {
+    let workspace_id = checked_workspace(hub, scope)?;
+    let room = crate::session_loro::resolve_roost_active_room(hub, workspace_id, session_id)?;
+    let head = roost_events_head_cursor(hub, workspace_id, &room)?;
+    let current = roost_read_index_in_room(
+        hub,
+        workspace_id,
+        &room,
+        ROOST_MOVED_IN_INDEX_TABLE,
+        ROOST_MOVED_IN_INDEX_KEY,
+    )?;
+    let written = roost_cas_sync_index(
+        hub,
+        scope,
+        session_id,
+        ROOST_MOVED_IN_INDEX_TABLE,
+        ROOST_MOVED_IN_INDEX_KEY,
+        current.as_deref(),
+        head.to_string().as_bytes(),
+    )?;
+    if written {
+        Ok(())
+    } else {
+        Err(PortError::retryable("roost history mark contention", None))
+    }
+}
+
+fn read_moved_in_cursor(
+    hub: &LoroEngineHub,
+    workspace_id: &WorkspaceId,
+    room: &RoomKey,
+) -> PortResult<u64> {
+    let mark = roost_read_index_in_room(
+        hub,
+        workspace_id,
+        room,
+        ROOST_MOVED_IN_INDEX_TABLE,
+        ROOST_MOVED_IN_INDEX_KEY,
+    )?;
+    Ok(mark
+        .and_then(|raw| String::from_utf8(raw).ok())
+        .and_then(|raw| raw.parse().ok())
+        .unwrap_or(0))
+}
+
+fn export_frames(
+    hub: &LoroEngineHub,
+    workspace_id: &WorkspaceId,
+    room: &RoomKey,
+    after_cursor: u64,
+    max_bytes: usize,
+    include: impl Fn(u64, &str) -> bool,
+) -> PortResult<RoostExportFramesBatch> {
     let mut scan_cursor = after_cursor;
     let mut last_committed_cursor = after_cursor;
     let mut frames = Vec::new();
@@ -580,7 +681,7 @@ pub fn roost_export_local_frames(
         let Some(data) = roost_query_optional(
             hub,
             workspace_id,
-            &room,
+            room,
             RoostQuery::Events {
                 after: scan_cursor.to_string(),
                 limit: EVENTS_PAGE_LIMIT,
@@ -610,7 +711,7 @@ pub fn roost_export_local_frames(
             })?;
             let kind = change.get("kind").and_then(Value::as_str).unwrap_or("");
             let origin = change.get("origin").and_then(Value::as_str).unwrap_or("");
-            if kind == "changed" && origin == "local" {
+            if kind == "changed" && include(ev_cursor, origin) {
                 let turn_id = change
                     .get("turn_id")
                     .and_then(Value::as_str)
@@ -618,7 +719,7 @@ pub fn roost_export_local_frames(
                         PortError::new(PortErrorKind::Internal, "missing roost event turn_id")
                     })?;
                 let seq = parse_u64_field(change.get("seq"), "event.change.seq")?;
-                let frame = export_single_update_frame(hub, workspace_id, &room, turn_id, seq)?;
+                let frame = export_single_update_frame(hub, workspace_id, room, turn_id, seq)?;
                 let item_wire_bytes = 4usize.saturating_add(frame.len());
                 if !frames.is_empty()
                     && max_bytes > 0
@@ -655,11 +756,11 @@ pub fn roost_export_local_frames(
 /// events and are deduplicated idempotently by `loro-roost`.
 pub fn roost_import_remote_frames(
     hub: &LoroEngineHub,
-    workspace_id: &WorkspaceId,
+    scope: lody_ports::RoostSyncScope<'_>,
     session_id: &str,
     frames: &[Vec<u8>],
 ) -> PortResult<RoostImportFramesOutcome> {
-    require_plaintext_sync(hub, workspace_id)?;
+    let workspace_id = checked_workspace(hub, scope)?;
     let room = crate::session_loro::resolve_roost_active_room(hub, workspace_id, session_id)?;
     if frames.is_empty() {
         let latest_cursor = roost_events_head_cursor(hub, workspace_id, &room)?;

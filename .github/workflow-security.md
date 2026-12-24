@@ -53,34 +53,11 @@ blocks PR merges. Enabling the queue is a repository settings change, not a side
 effect of this workflow. Native, advisory browser and daily macOS product
 coverage remain independent from the required `Tests` check.
 
-## Private composition builds
-
-`build-private-composition.yml` runs the private Lody composition's own build on
-standard hosted runners. The [decision note](../.agents/notes/implemented/process/2026-11-11-private-composition-public-runners.md)
-explains why the build is not reproduced from public configuration.
-
-- It starts only by `workflow_dispatch` on `main`. Its credentials live in the
-  `private-build` environment, whose deployment branch policy allows only `main`;
-  pull requests and other branches never receive them.
-- The source credential is a GitHub App installation token with Contents: read on
-  `loro-dev/lody` only. Checkout uses `persist-credentials: false`, and no step
-  receives the token afterwards.
-- Build steps belong to the private repository's `public-runner-build` action at
-  the requested SHA. This workflow validates inputs, checks out, runs that action
-  and uploads; do not add build logic, source printing or environment dumps here.
-- The build output leaves the runner only encrypted, through the pinned Buildgraph
-  `upload` Action with `BUILDGRAPH_ARTIFACT_KEY`. The only plaintext artifact is the
-  per-target index of artifact ID, digest and source SHAs. Run logs stay public.
-- This legacy cross-repository build receives no signing, notarization, update-feed,
-  storage or registry credentials. New cloud release workflows use the isolated
-  environments described below.
-
 ## Cloud client releases
 
 - Client release entry points run only on trusted `main` or `release`, never on PR
   events or `pull_request_target`. Every remote Action is pinned to a full commit SHA.
 - `CLIENT_RELEASES_ENABLED` must equal `true` before any release admission proceeds.
-  Keep it disabled until Track A/B integration and owner cutover are complete.
 - Cloud Nightly uses `cloud-nightly` on `main`; Next uses `cloud-staging` on `main`;
   stable uses `cloud-production` on `release`, with owner-configured required reviewers.
   Manual production recovery also dispatches from `release` and pins its full SHA.
@@ -93,7 +70,6 @@ explains why the build is not reproduced from public configuration.
 - `release-runner-retry.yml` checks out only the default branch, holds `actions: write`
   and no release secret, and reruns only runs whose failed jobs never reached a runner.
 - Private and public publishers must never write the same channel concurrently.
-  Cutover disables the private writer first; rollback disables the public writer first.
 
-The [migration guide](client-releases.md) records entry points, A/B script contracts,
-configuration and validation limits.
+The [release guide](client-releases.md) records entry points, configuration and
+validation limits.

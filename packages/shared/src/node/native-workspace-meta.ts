@@ -240,8 +240,17 @@ function opsFor(
           const current = live(results[index + 1]);
           if (value === undefined) {
             if (current) ops.push({ op: 'delete', key: ['m', id, field] });
-          } else if (!current || JSON.stringify(current.value) !== JSON.stringify(value)) {
-            ops.push({ op: 'put', key: ['m', id, field], value: value as JsonValue });
+          } else {
+            // Top-level undefined deletes the register. Nested optional fields must
+            // follow JSON encoding before entering the native patch encoder.
+            const encoded = JSON.stringify(value);
+            if (!current || JSON.stringify(current.value) !== encoded) {
+              ops.push({
+                op: 'put',
+                key: ['m', id, field],
+                value: JSON.parse(encoded) as JsonValue,
+              });
+            }
           }
         });
         return ops;

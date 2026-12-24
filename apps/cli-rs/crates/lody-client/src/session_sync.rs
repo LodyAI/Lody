@@ -11,12 +11,12 @@ use lody_mobile_projection::session::session_presence_with_expiry;
 use lody_mobile_projection::{
     DEFAULT_ROOST_WINDOW, ItemDetailParams, ItemDetailResult, LoadOlderSessionParams,
     MachinePresence, OpenSessionParams, RestoreSessionSubscriptionsParams, RoostHistorySyncState,
-    SessionCacheEventPayload, SessionEventPayload, SessionLiveStatusBanner,
-    SessionLiveStatusParams, SessionLiveStatusResult, SessionProjectionInput,
-    SessionProjectionOutput, SessionProjectionTracker, SessionSubscriptionsEventPayload,
-    SteerReceipt, build_item_detail_with_options, inspect_session_live_status,
-    next_older_window_start, project_session_snapshot, resolve_session_presence_detail,
-    session_cache_event_envelope, session_event_envelope, session_subscriptions_envelope,
+    SessionCacheEventPayload, SessionEventPayload, SessionLiveStatusParams,
+    SessionLiveStatusResult, SessionProjectionInput, SessionProjectionOutput,
+    SessionProjectionTracker, SessionSubscriptionsEventPayload, SteerReceipt,
+    build_item_detail_with_options, inspect_session_live_status, next_older_window_start,
+    project_session_snapshot, resolve_session_presence_detail, session_cache_event_envelope,
+    session_event_envelope, session_subscriptions_envelope,
 };
 use lody_ports::{
     ClockPort, PortError, PortErrorKind, PortResult, SessionId, WorkspaceId, WorkspaceSecurityMode,
@@ -39,19 +39,17 @@ use crate::rooms::{
     wire_path_from_segments,
 };
 use crate::roost_index_client::read_roost_event_cursor;
-use crate::rpc::roost_access::{
-    CustodyVerdict, RoostReadSync, find_latest_roost_user_turn, is_roost_session,
-    resolve_e2ee_custody_state,
-};
+use crate::rpc::roost_access::{CustodyVerdict, is_roost_session, resolve_e2ee_custody_state};
 pub(crate) use crate::session_sync_recovery::SessionSyncHub;
 use crate::session_sync_recovery::{
-    HaltGateSnapshot, HaltSource, MAX_BACKGROUND_RECOVERY_PERMITS, RecoveryWaiterGuard,
-    RefreshPriority, RoostWindowMergeOutcome, SessionRefreshGate, SessionRoomPullOutcome,
-    WorkspaceE2eeHalt, doc_or_roost_is_working_quick, evaluate_session_recovery_trigger,
-    extract_context_window_usage, extract_mcp_server_ids_from_entry, merge_latest_roost_turns_into,
-    parse_roost_obs_cursor_value, prepend_older_roost_turns_into, pull_session_rooms_with_catchup,
-    refused_sync_state_for_auth_error, run_remote_status_observer,
-    try_drain_and_clear_unconfirmed_uploads,
+    EmissionEdgeSignature, HaltGateSnapshot, HaltSource, MAX_BACKGROUND_RECOVERY_PERMITS,
+    RecoveryWaiterGuard, RefreshPriority, RoostWindowMergeOutcome, SessionRefreshGate,
+    SessionRoomPullOutcome, WorkspaceE2eeHalt, doc_has_meaningful_data,
+    doc_or_roost_is_working_quick, evaluate_session_recovery_trigger, extract_context_window_usage,
+    merge_latest_roost_turns_into, parse_roost_obs_cursor_value, prepend_older_roost_turns_into,
+    pull_session_rooms_with_catchup, reconcile_post_pull_roost_recovery,
+    refused_sync_state_for_auth_error, resolve_fallback_user_mcp_ids, run_remote_status_observer,
+    session_recovery_backoff,
 };
 use crate::session_sync_roost::{
     RoostReadError, collect_roost_paging_seeds, e2ee_sealing_is_held, healthy_roost_sync_state,
@@ -61,32 +59,6 @@ use crate::session_sync_roost::{
 pub(crate) const MAX_BACKGROUND_SESSION_SYNCS: usize = 3;
 pub(crate) const STREAM_COALESCE_MS: u64 = 120;
 const BACKGROUND_COALESCE_MS: u64 = 500;
-
-/// Returns `true` only when a `:s:<sid>` snapshot contains at least one non-empty value or
-/// container, ignoring empty schema-initialized root maps/lists created by cold `ensure_room`.
-fn doc_has_meaningful_data(val: &Value) -> bool {
-    let Some(map) = val.as_object() else {
-        return !val.is_null();
-    };
-    map.values().any(|v| match v {
-        Value::Null => false,
-        Value::Array(arr) => !arr.is_empty(),
-        Value::Object(obj) => !obj.is_empty(),
-        _ => true,
-    })
-}
-
-#[derive(Debug, Clone, PartialEq, Eq)]
-struct EmissionEdgeSignature {
-    status: String,
-    send_ready: Option<bool>,
-    control_ready: Option<bool>,
-    awaiting_user_since: Option<i64>,
-    live_status: Option<SessionLiveStatusBanner>,
-    is_working: bool,
-    history_sync_phase: Option<String>,
-    history_sync_write_blocked: Option<bool>,
-}
 
 struct TrackedSession {
     tracker: SessionProjectionTracker,
@@ -121,7 +93,6 @@ struct TrackedSession {
     pending_since_ms: Option<u64>,
     last_publish_ms: Option<u64>,
     is_working: bool,
-    billable_turn_count: Option<usize>,
     steer_receipts: HashMap<String, SteerReceipt>,
     rpc_delivered_turns: HashSet<String>,
     uncertain_inputs: HashSet<String>,
@@ -131,6 +102,51 @@ struct TrackedSession {
 }
 
 impl TrackedSession {
+    // A refresh and the live observer can finish in either order. Check the
+    // cursor under the session lock before replacing any turns or index state.
+    fn merge_roost_head(
+        &mut self,
+        page: crate::session_sync_roost::RoostVisiblePage,
+        cursor: Option<u64>,
+    ) -> bool {
+        if !page.non_empty {
+            return false;
+        }
+        if let Some(cur) = cursor {
+            if self
+                .last_applied_roost_watermark
+                .is_some_and(|applied| cur < applied)
+            {
+                return false;
+            }
+            self.last_applied_roost_watermark = Some(cur);
+        }
+        let outcome = merge_latest_roost_turns_into(&mut self.roost_turns, page.turns);
+        match outcome {
+            RoostWindowMergeOutcome::Extended => {
+                if self.roost_oldest_cursor.is_none() {
+                    self.roost_has_more = Some(page.has_more);
+                    self.roost_oldest_cursor = page.oldest_cursor;
+                }
+                self.authoritative_primary_by_business_id
+                    .extend(page.authoritative_primary_by_business_id);
+            }
+            RoostWindowMergeOutcome::DiscontinuousReset | RoostWindowMergeOutcome::Subsumed => {
+                if matches!(outcome, RoostWindowMergeOutcome::DiscontinuousReset)
+                    || self.roost_oldest_cursor != page.oldest_cursor
+                {
+                    self.roost_window_gen = self.roost_window_gen.wrapping_add(1);
+                }
+                self.roost_has_more = Some(page.has_more);
+                self.roost_oldest_cursor = page.oldest_cursor;
+                self.authoritative_primary_by_business_id =
+                    page.authoritative_primary_by_business_id;
+            }
+        }
+        self.suppressed_turn_ids = page.suppressed_turn_ids;
+        true
+    }
+
     fn new(
         order_seq: u64,
         history_start: Option<u64>,
@@ -170,7 +186,6 @@ impl TrackedSession {
             pending_since_ms: None,
             last_publish_ms: None,
             is_working: false,
-            billable_turn_count: None,
             steer_receipts: HashMap::new(),
             rpc_delivered_turns: HashSet::new(),
             uncertain_inputs: HashSet::new(),
@@ -387,7 +402,6 @@ impl WorkspaceSessionCoordinator {
         }
     }
 
-    #[allow(dead_code)]
     pub(crate) fn mark_roost_upload_in_flight(
         &self,
         session_id: &SessionId,
@@ -402,7 +416,6 @@ impl WorkspaceSessionCoordinator {
         *entry = entry.saturating_add(1);
     }
 
-    #[allow(dead_code)]
     pub(crate) fn unmark_roost_upload_in_flight(
         &self,
         session_id: &SessionId,
@@ -467,7 +480,6 @@ impl WorkspaceSessionCoordinator {
         }
     }
 
-    #[allow(dead_code)]
     pub(crate) fn roost_projection_options_for(
         &self,
         session_id: &SessionId,
@@ -488,16 +500,16 @@ impl WorkspaceSessionCoordinator {
         if let Ok(reply) = self
             .e2ee_engine
             .execute_s5_rpc(
-                crate::e2ee_runtime::ROOST_WRITER_SEED,
+                crate::e2ee_runtime::ROOST_WRITER_OWNER,
                 serde_json::json!({}),
             )
             .await
-            && let Some(seed_b64) = reply
-                .get("seedB64")
+            && let Some(owner_b64) = reply
+                .get("ownerB64")
                 .and_then(Value::as_str)
                 .map(str::trim)
                 .filter(|s| !s.is_empty())
-            && let Ok(owner_hex) = crate::rpc::derive_owner_hex_from_seed(seed_b64)
+            && let Ok(owner_hex) = crate::rpc::roost_owner_hex(owner_b64)
         {
             // Fence against concurrent `halt_for_logout` / `halt_for_e2ee` so an in-flight
             // foreground refresh cannot write a stale/deleted owner key back after logout.
@@ -547,6 +559,28 @@ impl WorkspaceSessionCoordinator {
         }
     }
 
+    pub(crate) fn schedule_pending_dispatch_retry(self: &Arc<Self>, sid: &SessionId) {
+        if !self.remote_configured.load(Ordering::Acquire) {
+            return;
+        }
+        let delay = {
+            let mut store = self.store.lock();
+            if store.workspace_e2ee_halt.is_some() {
+                return;
+            }
+            let Some(st) = store.sessions.get_mut(sid) else {
+                return;
+            };
+            if st.e2ee_halted {
+                return;
+            }
+            let step = st.recovery_backoff_step.max(1);
+            st.recovery_backoff_step = step.saturating_add(1).min(5);
+            session_recovery_backoff(step)
+        };
+        self.spawn_recovery_task(sid.clone(), delay, self.current_namespace_cancel());
+    }
+
     pub(crate) fn spawn_recovery_task(
         self: &Arc<Self>,
         sid: SessionId,
@@ -557,7 +591,9 @@ impl WorkspaceSessionCoordinator {
             return;
         }
         let gate = self.session_refresh_gate(&sid);
-        gate.mark_dirty(true);
+        if delay.is_zero() {
+            gate.mark_dirty(true);
+        }
         let Some(waiter_token) = gate.try_claim_waiter() else {
             return;
         };
@@ -571,6 +607,10 @@ impl WorkspaceSessionCoordinator {
                     () = cancel.cancelled() => return,
                     () = tokio::time::sleep(delay) => {}
                 }
+                if cancel.is_cancelled() {
+                    return;
+                }
+                gate.mark_dirty(true);
             }
             if cancel.is_cancelled() {
                 return;
@@ -629,6 +669,11 @@ impl WorkspaceSessionCoordinator {
             .copied()
             .unwrap_or_else(|| *self.default_role_policy.read());
         policy == WorkspaceRolePolicy::ReadOnlyRole
+    }
+
+    pub(crate) fn local_namespace_for_cleanup(&self) -> Option<Namespace> {
+        let ns = self.namespace();
+        (!ns.is_receive_halted() && self.store.lock().workspace_e2ee_halt.is_none()).then_some(ns)
     }
 
     fn namespace(&self) -> Namespace {
@@ -870,7 +915,6 @@ impl WorkspaceSessionCoordinator {
         );
 
         st.is_working = output.is_working;
-        st.billable_turn_count = output.envelope.billable_turn_count;
         if st.history_anchor_id.is_none() {
             st.history_anchor_id = output.history_anchor_id.clone();
         }
@@ -1118,7 +1162,6 @@ impl WorkspaceSessionCoordinator {
             st.suppressed_turn_ids.clear();
             st.authoritative_primary_by_business_id.clear();
             st.roost_total_billable_user_turns = None;
-            st.billable_turn_count = None;
             st.last_known_user_mcp_server_ids = None;
             st.last_applied_roost_watermark = None;
             st.presence_entries.clear();
@@ -1367,12 +1410,12 @@ impl WorkspaceSessionCoordinator {
         pull_once: bool,
         immediate: bool,
     ) -> PortResult<()> {
-        self.refresh_session_with_priority(
+        Box::pin(self.refresh_session_with_priority(
             session_id,
             pull_once,
             immediate,
             RefreshPriority::Foreground,
-        )
+        ))
         .await
     }
 
@@ -1564,8 +1607,7 @@ impl WorkspaceSessionCoordinator {
         {
             Ok(doc) => doc,
             Err(RoostReadError::ReceiveHalted) => {
-                let err = self.handle_receive_halted(session_id, immediate).await;
-                return Err(err);
+                return Err(self.handle_receive_halted(session_id, immediate).await);
             }
             Err(RoostReadError::Port(err)) => {
                 self.record_refresh_failure(session_id, &err, immediate);
@@ -1573,6 +1615,16 @@ impl WorkspaceSessionCoordinator {
             }
         };
 
+        // Sample before Headers so an approval arriving during the read still
+        // triggers a refresh when the first observer snapshot arrives.
+        let roost = ns.roost(session_roost_id(&self.workspace_id, session_id));
+        let roost_cursor_watermark = match read_roost_event_cursor(&roost).await {
+            Ok(cursor) => Some(cursor),
+            Err(RoostReadError::ReceiveHalted) => {
+                return Err(self.handle_receive_halted(session_id, immediate).await);
+            }
+            Err(RoostReadError::Port(_)) => None, // Allow the observer to catch up.
+        };
         let empty_set = HashSet::new();
         let mut roost_page = match self
             .read_roost_page(
@@ -1587,8 +1639,7 @@ impl WorkspaceSessionCoordinator {
         {
             Ok(page) => page,
             Err(RoostReadError::ReceiveHalted) => {
-                let err = self.handle_receive_halted(session_id, immediate).await;
-                return Err(err);
+                return Err(self.handle_receive_halted(session_id, immediate).await);
             }
             Err(RoostReadError::Port(err)) => {
                 self.record_refresh_failure(session_id, &err, immediate);
@@ -1596,97 +1647,75 @@ impl WorkspaceSessionCoordinator {
             }
         };
 
-        // Reconcile `lody_mc_supp_v1` on healthy online sync drain (`REQ-E2EE-19`, `REQ-WRITE-14`):
-        // only triggers an extra push when this room actually has suppressed unconfirmed records.
-        if !roost_page.suppressed_turn_ids.is_empty()
-            && pull_once
-            && remote
-            && !read_only_role
-            && !sealing_held
-            && remote_sync_err.is_none()
-            && next_sync_state.phase == "ready"
+        let pre_sync_suppressed = roost_page.suppressed_turn_ids.clone();
+        let cat = self.catalog_coord.read().clone();
+        let owner_hex = self.local_owner_hex.read().clone();
+        let drain = reconcile_post_pull_roost_recovery(
+            &ns,
+            &self.workspace_id,
+            session_id,
+            cat.as_ref(),
+            &pre_sync_suppressed,
+            self.clock.now_epoch_ms().as_u64(),
+            encrypted,
+            owner_hex.as_deref(),
+            pull_once,
+            remote,
+            read_only_role,
+            sealing_held,
+            remote_sync_err.is_some(),
+            sync_had_zero_blocked_rooms,
+            &next_sync_state.phase,
+            || self.in_flight_uploads_for(session_id),
+        )
+        .await;
+        if drain.remote_recovered_to_ready {
+            remote_sync_err = None;
+            next_sync_state = healthy_roost_sync_state(true, write_blocked);
+        }
+        let retry_pending_dispatches = drain.has_remaining_dispatches;
+        let drained_meta = drain.published_meta;
+        for tid in &drain.cleared_turn_ids {
+            self.clear_uncertain_input(session_id, tid);
+        }
+        if drain.cleared_suppressed
+            && let Ok(refreshed) = self
+                .read_roost_page(
+                    session_id,
+                    None,
+                    DEFAULT_ROOST_WINDOW,
+                    ReadMode::LocalOnly,
+                    &empty_set,
+                    &empty_set,
+                )
+                .await
         {
-            let pre_sync_suppressed = roost_page.suppressed_turn_ids.clone();
-            if try_drain_and_clear_unconfirmed_uploads(
+            roost_page = refreshed;
+        }
+
+        let fallback_user_mcp_ids = if roost_page.non_empty {
+            match resolve_fallback_user_mcp_ids(
                 &ns,
                 &self.workspace_id,
                 session_id,
-                &pre_sync_suppressed,
-                || self.in_flight_uploads_for(session_id),
+                &roost_page.turns,
+                roost_page.has_more,
+                encrypted,
+                owner_hex,
+                roost_page.suppressed_turn_ids.clone(),
+                &roost_page.authoritative_primary_by_business_id,
             )
             .await
-                && let Ok(refreshed) = self
-                    .read_roost_page(
-                        session_id,
-                        None,
-                        DEFAULT_ROOST_WINDOW,
-                        ReadMode::LocalOnly,
-                        &empty_set,
-                        &empty_set,
-                    )
-                    .await
             {
-                roost_page = refreshed;
+                Ok(val) => val,
+                Err(RoostReadError::ReceiveHalted) => {
+                    return Err(self.handle_receive_halted(session_id, immediate).await);
+                }
+                Err(RoostReadError::Port(_)) => None,
             }
-        }
-
-        let latest_roost = roost_page.turns;
-        let latest_has_more = roost_page.has_more;
-        let oldest_in_head = roost_page.oldest_cursor;
-        let roost_non_empty = roost_page.non_empty;
-        let latest_suppressed = roost_page.suppressed_turn_ids;
-        let latest_authoritative = roost_page.authoritative_primary_by_business_id;
-        let roost_cursor_watermark = if roost_non_empty {
-            let roost = ns.roost(session_roost_id(&self.workspace_id, session_id));
-            read_roost_event_cursor(&roost).await.ok()
         } else {
             None
         };
-
-        // Backfill off-window `last_known_user_mcp_server_ids` when >40 non-user tail turns push
-        // the latest user turn out of the loaded window (`REQ-CONS-08`).
-        let mut fallback_user_mcp_ids: Option<Option<Vec<String>>> = None;
-        if roost_non_empty {
-            let proj_opts = RoostProjectionOptions {
-                encrypted,
-                local_owner_hex: self.local_owner_hex.read().clone(),
-                suppressed_turn_ids: latest_suppressed.clone(),
-                authoritative_primary_by_business_id: (!latest_authoritative.is_empty())
-                    .then(|| latest_authoritative.clone()),
-            };
-            let window_entries = reconstruct_roost_entries_with_options(&latest_roost, &proj_opts);
-            let has_user_in_window = window_entries
-                .iter()
-                .any(|e| e.get("role").and_then(Value::as_str) == Some("user"));
-            if has_user_in_window {
-                fallback_user_mcp_ids = Some(None);
-            } else if latest_has_more {
-                let local_owner_hex = self.local_owner_hex.read().clone();
-                match find_latest_roost_user_turn(
-                    &ns,
-                    &self.workspace_id,
-                    session_id,
-                    RoostReadSync::LocalOnly,
-                    encrypted,
-                    local_owner_hex,
-                )
-                .await
-                {
-                    Ok(Some(user_entry)) => {
-                        fallback_user_mcp_ids =
-                            Some(Some(extract_mcp_server_ids_from_entry(&user_entry)));
-                    }
-                    Ok(None) => {
-                        fallback_user_mcp_ids = Some(None);
-                    }
-                    Err(RoostReadError::ReceiveHalted) => {
-                        let err = self.handle_receive_halted(session_id, immediate).await;
-                        return Err(err);
-                    }
-                    Err(RoostReadError::Port(_)) => {}
-                }
-            }
-        }
 
         if let Some(reason) = halt_gate.commit_block_reason(
             remote_sync_err.is_some(),
@@ -1706,7 +1735,7 @@ impl WorkspaceSessionCoordinator {
             });
             in_mem
                 || doc_opt.as_ref().is_some_and(doc_has_meaningful_data)
-                || (roost_non_empty && !latest_roost.is_empty())
+                || (roost_page.non_empty && !roost_page.turns.is_empty())
         };
         if !has_local_data && let Some(err) = remote_sync_err {
             let should_retry_epoch = {
@@ -1814,41 +1843,10 @@ impl WorkspaceSessionCoordinator {
             } else if st.doc_value.is_none() {
                 st.doc_value = Some(Value::Object(Map::new()));
             }
-            if roost_non_empty {
-                match merge_latest_roost_turns_into(&mut st.roost_turns, latest_roost) {
-                    RoostWindowMergeOutcome::DiscontinuousReset => {
-                        st.roost_window_gen = st.roost_window_gen.wrapping_add(1);
-                        st.roost_has_more = Some(latest_has_more);
-                        st.roost_oldest_cursor = oldest_in_head;
-                        st.authoritative_primary_by_business_id = latest_authoritative;
-                    }
-                    RoostWindowMergeOutcome::Subsumed => {
-                        if st.roost_oldest_cursor != oldest_in_head {
-                            st.roost_window_gen = st.roost_window_gen.wrapping_add(1);
-                        }
-                        st.roost_has_more = Some(latest_has_more);
-                        st.roost_oldest_cursor = oldest_in_head;
-                        st.authoritative_primary_by_business_id = latest_authoritative;
-                    }
-                    RoostWindowMergeOutcome::Extended => {
-                        if st.roost_oldest_cursor.is_none() {
-                            st.roost_has_more = Some(latest_has_more);
-                            st.roost_oldest_cursor = oldest_in_head;
-                        }
-                        st.authoritative_primary_by_business_id
-                            .extend(latest_authoritative);
-                    }
-                }
-                st.suppressed_turn_ids = latest_suppressed;
-                if let Some(cur) = roost_cursor_watermark {
-                    st.last_applied_roost_watermark = Some(
-                        st.last_applied_roost_watermark
-                            .map_or(cur, |prev| prev.max(cur)),
-                    );
-                }
-                if let Some(mcp_override) = fallback_user_mcp_ids {
-                    st.last_known_user_mcp_server_ids = mcp_override;
-                }
+            if st.merge_roost_head(roost_page, roost_cursor_watermark)
+                && let Some(mcp_override) = fallback_user_mcp_ids
+            {
+                st.last_known_user_mcp_server_ids = mcp_override;
             }
             let prev_halted = st.e2ee_halted || ws_was_halted;
             st.e2ee_halted = false;
@@ -1860,7 +1858,7 @@ impl WorkspaceSessionCoordinator {
                 st.roost_sync_state.write_blocked =
                     (write_blocked || st.roost_sync_state.phase == "refused").then_some(true);
             } else {
-                if next_sync_state.phase == "ready" {
+                if next_sync_state.phase == "ready" && !retry_pending_dispatches {
                     st.recovery_backoff_step = 0;
                 }
                 st.roost_sync_state = next_sync_state;
@@ -1901,12 +1899,17 @@ impl WorkspaceSessionCoordinator {
                 self.spawn_recovery_task(sibling_sid, Duration::ZERO, cancel.clone());
             }
         }
+        if drained_meta && let Some(cat) = cat {
+            drop(cat.flush_after_mutation().await);
+        }
         if schedule_epoch_catchup {
             self.spawn_recovery_task(
                 session_id.clone(),
                 Duration::ZERO,
                 self.current_namespace_cancel(),
             );
+        } else if retry_pending_dispatches {
+            self.schedule_pending_dispatch_retry(session_id);
         }
         self.schedule_session_emit(session_id, immediate);
         Ok(())
@@ -2087,7 +2090,7 @@ impl WorkspaceSessionCoordinator {
                     )
                     .await
                 {
-                    Ok(page) if page.non_empty => {
+                    Ok(page) => {
                         let applied = {
                             let mut s = roost_coord.store.lock();
                             if s.workspace_e2ee_halt.is_none()
@@ -2096,43 +2099,9 @@ impl WorkspaceSessionCoordinator {
                                 && roost_coord.workspace_halt_gen.load(Ordering::Acquire)
                                     == obs_ws_gen
                                 && st.halt_gen == obs_st_gen
+                                && st.merge_roost_head(page, observed_cursor)
                             {
                                 let prev_working = st.is_working;
-                                match merge_latest_roost_turns_into(&mut st.roost_turns, page.turns)
-                                {
-                                    RoostWindowMergeOutcome::DiscontinuousReset => {
-                                        st.roost_window_gen = st.roost_window_gen.wrapping_add(1);
-                                        st.roost_has_more = Some(page.has_more);
-                                        st.roost_oldest_cursor = page.oldest_cursor;
-                                        st.authoritative_primary_by_business_id =
-                                            page.authoritative_primary_by_business_id;
-                                    }
-                                    RoostWindowMergeOutcome::Subsumed => {
-                                        if st.roost_oldest_cursor != page.oldest_cursor {
-                                            st.roost_window_gen =
-                                                st.roost_window_gen.wrapping_add(1);
-                                        }
-                                        st.roost_has_more = Some(page.has_more);
-                                        st.roost_oldest_cursor = page.oldest_cursor;
-                                        st.authoritative_primary_by_business_id =
-                                            page.authoritative_primary_by_business_id;
-                                    }
-                                    RoostWindowMergeOutcome::Extended => {
-                                        if st.roost_oldest_cursor.is_none() {
-                                            st.roost_has_more = Some(page.has_more);
-                                            st.roost_oldest_cursor = page.oldest_cursor;
-                                        }
-                                        st.authoritative_primary_by_business_id
-                                            .extend(page.authoritative_primary_by_business_id);
-                                    }
-                                }
-                                st.suppressed_turn_ids = page.suppressed_turn_ids;
-                                if let Some(cur) = observed_cursor {
-                                    st.last_applied_roost_watermark = Some(
-                                        st.last_applied_roost_watermark
-                                            .map_or(cur, |prev| prev.max(cur)),
-                                    );
-                                }
                                 let roost_opts = roost_coord.roost_projection_options_for_state(st);
                                 let next_working = doc_or_roost_is_working_quick(
                                     st.doc_value.as_ref(),
@@ -2152,7 +2121,7 @@ impl WorkspaceSessionCoordinator {
                         drop(roost_coord.handle_receive_halted(&roost_sid, true).await);
                         break;
                     }
-                    Ok(_) | Err(RoostReadError::Port(_)) => {}
+                    Err(RoostReadError::Port(_)) => {}
                 }
             }
         }));
@@ -2875,25 +2844,26 @@ impl WorkspaceSessionCoordinator {
         }
     }
 
+    pub(crate) fn is_uncertain_input(&self, session_id: &SessionId, input_id: &str) -> bool {
+        self.store
+            .lock()
+            .sessions
+            .get(session_id)
+            .is_some_and(|st| st.uncertain_inputs.contains(input_id))
+    }
+
+    pub(crate) fn mark_uncertain_input(&self, session_id: &SessionId, input_id: String) {
+        let mut store = self.store.lock();
+        if let Some(st) = store.sessions.get_mut(session_id) {
+            st.uncertain_inputs.insert(input_id);
+        }
+    }
+
     pub(crate) fn clear_uncertain_input(&self, session_id: &SessionId, input_id: &str) {
         let mut store = self.store.lock();
         if let Some(st) = store.sessions.get_mut(session_id) {
             st.uncertain_inputs.remove(input_id);
         }
-    }
-
-    pub(crate) fn billable_turn_count(&self, session_id: &SessionId) -> Option<usize> {
-        let remote = self.remote_configured.load(Ordering::Acquire);
-        self.store
-            .lock()
-            .sessions
-            .get(session_id)
-            .filter(|st| {
-                !st.e2ee_halted
-                    && (!remote || st.roost_sync_state.phase == "ready")
-                    && (st.synced || st.doc_value.is_some() || !st.roost_turns.is_empty())
-            })
-            .and_then(|st| st.billable_turn_count)
     }
 
     #[cfg(test)]

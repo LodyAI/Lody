@@ -1,10 +1,5 @@
 import { useReferralPolicyRefresh } from '@/hooks/use-referral-policy-refresh';
-import {
-  clearReferral,
-  readReferral,
-  attachStoredReferral,
-  REFERRAL_ERROR_KEYS,
-} from '@/lib/referral-attribution';
+import { REFERRAL_ERROR_KEYS } from '@/lib/referral-attribution';
 import { ConvexError } from 'convex/values';
 import { createFileRoute, Navigate, useNavigate } from '@tanstack/react-router';
 import { useCallback, useState, useEffect, useRef } from 'react';
@@ -38,10 +33,15 @@ import {
 import { isE2eeActionTimeoutError } from '../../providers/cloud-e2ee-workspaces';
 import { isLocalStorageFailure, localStorageFailureKey } from '../../lib/e2ee-actionable-failure';
 import { cloudOperations } from '@/lib/cloud-api-operations';
-import { useCloudMutation, useCloudQuery } from '@lody/platform/react';
+import { useCloudQuery } from '@lody/platform/react';
 import { useTranslation } from 'react-i18next';
 import { usePostHog } from '@/lib/posthog-context';
 import { CreateWorkspacePage } from '@/components/pages/create-workspace-page';
+import { useCheckoutReferralOffer } from '@/components/settings/use-checkout-referral-offer';
+import { isLocalWorkspaceId } from '@lody/shared/platform-kind';
+import { localWorkspacesSupported } from '@/lib/app-composition';
+import { startLocalWorkspaceMove } from '@/components/local-workspaces/start-move';
+import { useLocalWorkspaceListing } from '../../providers/local-platform-provider';
 import { useOrganization } from '../../hooks/useOrganization';
 import { useWorkspaceSlugField } from '../../hooks/useWorkspaceSlugField';
 import {
@@ -78,6 +78,8 @@ type WorkspaceCreateFailureReason =
 type CreateWorkspaceSearch = {
   redirect?: string;
   allowExisting?: boolean;
+  /** The local workspace whose content the new one receives. */
+  moveFrom?: string;
 };
 
 export const Route = createFileRoute('/workspace/create')({
@@ -93,6 +95,11 @@ export const Route = createFileRoute('/workspace/create')({
       allowExisting:
         search.allowExisting === true ||
         (typeof search.allowExisting === 'string' && search.allowExisting === 'true'),
+      ...(typeof search.moveFrom === 'string' &&
+      isLocalWorkspaceId(search.moveFrom) &&
+      localWorkspacesSupported()
+        ? { moveFrom: search.moveFrom }
+        : {}),
     };
   },
 });
@@ -105,7 +112,7 @@ export const Route = createFileRoute('/workspace/create')({
 function CreateWorkspace() {
   const { t } = useTranslation();
   const { data: session, isPending: sessionLoading, isRetrying, error } = useStableSession();
-  const { redirect, allowExisting } = Route.useSearch();
+  const { redirect, allowExisting, moveFrom } = Route.useSearch();
   const sessionReady = !sessionLoading && !isRetrying && !error && Boolean(session?.user);
   /** Stays true: a later session check must not discard what the user entered. */
   const [sessionSettled, setSessionSettled] = useState(sessionReady);
@@ -137,6 +144,7 @@ function CreateWorkspace() {
     <CreateWorkspaceAuthed
       redirect={redirect}
       allowExisting={allowExisting}
+      moveFrom={moveFrom}
       sessionCheckFailed={Boolean(error)}
     />
   );
@@ -154,10 +162,12 @@ function readPendingRequestLists(accountId: string | null): PendingE2eeRequestLi
 function CreateWorkspaceAuthed({
   redirect,
   allowExisting,
+  moveFrom,
   sessionCheckFailed,
 }: {
   redirect?: string;
   allowExisting?: boolean;
+  moveFrom?: string;
   sessionCheckFailed: boolean;
 }) {
   const { t, i18n } = useTranslation();
@@ -171,8 +181,10 @@ function CreateWorkspaceAuthed({
   if (platformSession.status !== 'loading')
     accountRef.current = accountConfirmed ? platformSession.user.id : null;
   const accountId = accountRef.current;
-  const creationEnabled = useAtomValue(e2eeWorkspaceCreationFeatureEnabledAtom);
-  const [encrypted, setEncrypted] = useState(false);
+  // Moving a local workspace always offers encryption, and proposes it.
+  const creationEnabled =
+    useAtomValue(e2eeWorkspaceCreationFeatureEnabledAtom) || moveFrom !== undefined;
+  const [encryptedChoice, setEncrypted] = useState<boolean | null>(null);
   const submitInFlight = useRef(false);
   const userEditedFormRef = useRef(false);
   const lastSubmittedIntentRef = useRef<PendingE2eeWorkspace | null>(null);
@@ -227,7 +239,6 @@ function CreateWorkspaceAuthed({
     cloudOperations.billing.getMyNewWorkspacePricing,
     promoRefreshKey > 0 ? { policyRefreshKey: promoRefreshKey } : {}
   );
-  const [referralCode, setReferralCode] = useState(() => readReferral());
   const createPaidWorkspaceCheckout = useCloudAction(
     cloudOperations.billing.createPaidWorkspaceCheckout
   );
@@ -240,7 +251,26 @@ function CreateWorkspaceAuthed({
     isAvailable: slugAvailable,
     error: slugErrorType,
   } = useWorkspaceSlugField(workspaceName);
-  const useEncryption = creationEnabled && encrypted;
+  const paidRequired = creationAvailability?.canCreateFree === false;
+  const useEncryption =
+    creationEnabled && (encryptedChoice ?? (moveFrom !== undefined && !paidRequired));
+  const movingWorkspace = useLocalWorkspaceListing()?.find((item) => item.workspaceId === moveFrom);
+  const suggestedName = movingWorkspace?.directory ? movingWorkspace.name : null;
+  useEffect(() => {
+    if (suggestedName && !userEditedFormRef.current) setWorkspaceName(suggestedName);
+  }, [suggestedName]);
+  /** Before the new workspace opens. It offers the move again if this fails. */
+  const startMove = useCallback(
+    async (workspaceId: string | null | undefined) => {
+      if (!moveFrom || !workspaceId) return;
+      try {
+        await startLocalWorkspaceMove(moveFrom, workspaceId);
+      } catch (error) {
+        console.error('Failed to start moving the local workspace', error);
+      }
+    },
+    [moveFrom]
+  );
 
   const refreshPendingLists = useCallback(() => {
     setPendingLists((previous) =>
@@ -250,7 +280,7 @@ function CreateWorkspaceAuthed({
 
   useEffect(() => {
     setCreating(false);
-    setEncrypted(false);
+    setEncrypted(null);
     setResumingRequestId(null);
     setDeletingRequestId(null);
     setSavedRequestError(null);
@@ -306,11 +336,13 @@ function CreateWorkspaceAuthed({
       lastSubmittedIntentRef.current = null;
       setError(null);
       setSavedRequestError(null);
-      void navigateRef.current({
-        to: '/$workspaceName/chat',
-        params: { workspaceName: result.slug },
-        replace: true,
-      });
+      void startMove(result.workspaceId).then(() =>
+        navigateRef.current({
+          to: '/$workspaceName/chat',
+          params: { workspaceName: result.slug },
+          replace: true,
+        })
+      );
     });
     return () => {
       active = false;
@@ -324,6 +356,7 @@ function CreateWorkspaceAuthed({
     isConvexAuthenticated,
     platform.e2eeWorkspaces,
     refreshPendingLists,
+    startMove,
   ]);
 
   const trimmedWorkspaceName = workspaceName.trim();
@@ -333,7 +366,6 @@ function CreateWorkspaceAuthed({
       (item) => item.name === trimmedWorkspaceName && item.slug === workspaceSlug
     ) ?? null;
   const resumableMatchingPending = useEncryption ? matchingPending : null;
-  const paidRequired = creationAvailability?.canCreateFree === false;
   const e2eeAvailability = e2eeCreationAvailability(resumableMatchingPending, creationAvailability);
   const effectivePaidRequired = paidRequired && !resumableMatchingPending;
   const effectiveSlugChecking = e2eeAvailability.slugCheckApplies ? slugChecking : false;
@@ -345,15 +377,8 @@ function CreateWorkspaceAuthed({
     : slugErrorType === 'unavailable'
       ? null
       : slugErrorType;
-  const dismissLead = useCloudMutation(cloudOperations.referrals.dismissLead);
-  const attachLead = useCloudMutation(cloudOperations.referrals.attachLead);
   // Preview account leads from other devices even without a browser referral code.
-  const [policyRefreshKey, refreshPolicy] = useState(0);
-  const referralOffer = useCloudQuery(
-    cloudOperations.referrals.getCheckoutOffer,
-    paidRequired ? { policyRefreshKey, ...(referralCode ? { code: referralCode } : {}) } : 'skip'
-  );
-  useReferralPolicyRefresh(referralOffer?.policy?.nextChangeAt, refreshPolicy);
+  const referral = useCheckoutReferralOffer({ enabled: paidRequired });
   useReferralPolicyRefresh(
     Math.min(
       newWorkspacePricing?.promo?.nextChangeAt ?? Infinity,
@@ -413,11 +438,13 @@ function CreateWorkspaceAuthed({
     'organization.unableToResolveWorkspace',
     'Unable to find a workspace to open. Please try again or contact support.'
   );
-  const workspaceReturnSlug = getPreferredOrdinaryWorkspaceSlug(
-    activeOrganization,
-    organizations,
-    readPreferredWorkspaceSlug()
-  );
+  const workspaceReturnSlug =
+    moveFrom ??
+    getPreferredOrdinaryWorkspaceSlug(
+      activeOrganization,
+      organizations,
+      readPreferredWorkspaceSlug()
+    );
 
   // 检查用户是否已有组织，如果有则重定向
   useEffect(() => {
@@ -496,6 +523,7 @@ function CreateWorkspaceAuthed({
       if (accountRef.current !== accountId) return;
       lastSubmittedIntentRef.current = null;
       refreshPendingLists();
+      await startMove(result.workspaceId);
       await navigate({
         to: '/$workspaceName/chat',
         params: { workspaceName: result.slug },
@@ -693,6 +721,7 @@ function CreateWorkspaceAuthed({
         if (accountRef.current !== accountId) return;
         lastSubmittedIntentRef.current = null;
         refreshPendingLists();
+        await startMove(result.workspaceId);
         await navigate({
           to: '/$workspaceName/chat',
           params: { workspaceName: result.slug },
@@ -701,14 +730,14 @@ function CreateWorkspaceAuthed({
         return;
       }
       if (paidRequired) {
-        await attachStoredReferral(attachLead);
+        const checkoutReferralCode = await referral.prepareCheckout(true);
         const isDesktop = isElectronRenderer();
         const billingUrl = `${window.location.origin}/${workspaceSlug}/settings/billing`;
         const result = await createPaidWorkspaceCheckout({
           name: workspaceName.trim(),
           slug: workspaceSlug,
           interval: billingInterval,
-          ...(referralCode && referralOffer?.sendCode ? { referralCode } : {}),
+          ...(checkoutReferralCode ? { referralCode: checkoutReferralCode } : {}),
           ...(isDesktop
             ? { returnTarget: 'desktop' as const }
             : { successUrl: billingUrl, cancelUrl: billingUrl }),
@@ -721,6 +750,8 @@ function CreateWorkspaceAuthed({
           checkout_started: Boolean(result.url),
           duration_ms: getDurationSinceMs(startMs),
         });
+        // Retried until the checkout is paid; the local workspace stays usable until then.
+        await startMove(result.workspaceId);
         if (result.url) {
           // Desktop pays in the system browser; land the app on the new
           // workspace's billing page, which tracks the pending checkout.
@@ -752,6 +783,7 @@ function CreateWorkspaceAuthed({
         is_first_workspace: !hasExistingWorkspaces,
         duration_ms: getDurationSinceMs(startMs),
       });
+      await startMove(createdWorkspaceId);
       // `creating` keeps the page blank until the new page opens.
       if (redirect) {
         await followRedirect(redirect);
@@ -831,6 +863,7 @@ function CreateWorkspaceAuthed({
             (!isElectronRenderer() && !isWebAssemblyCryptoAvailable())))
       }
       hasExistingWorkspaces={hasExistingWorkspaces}
+      movingLocalWorkspace={moveFrom !== undefined}
       paidRequired={paidRequired && !useEncryption}
       savedRequests={savedRequestsNode}
       creationOptions={
@@ -853,19 +886,7 @@ function CreateWorkspaceAuthed({
       }
       billingInterval={billingInterval}
       pricing={newWorkspacePricing}
-      referralOffer={
-        referralOffer?.discount
-          ? {
-              policy: referralOffer.policy,
-              onRemove: () => {
-                clearReferral();
-                // Also decline the link remembered on the account.
-                void dismissLead({}).catch(() => {});
-                setReferralCode(undefined);
-              },
-            }
-          : null
-      }
+      referralOffer={referral.offer}
       slugChecking={effectiveSlugChecking}
       slugAvailable={effectiveSlugAvailable}
       slugErrorType={effectiveSlugErrorType}

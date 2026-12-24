@@ -3,6 +3,7 @@ import { useTranslation } from 'react-i18next';
 import { usePlatform } from '@lody/platform/react';
 import { Switch } from '@lody/ui/switch';
 import {
+  botModeBetaEnabledAtom,
   cloudMachinesBetaEnabledAtom,
   developerModeEnabledAtom,
   internalExtensionsBetaEnabledAtom,
@@ -43,6 +44,7 @@ export function BetaFeaturesSection() {
   const [internalExtensions, setInternalExtensions] = useAtom(internalExtensionsBetaEnabledAtom);
   const developerModeEnabled = useAtomValue(developerModeEnabledAtom);
   const [lodyAgentEnabled, setLodyAgentEnabled] = useAtom(lodyAgentBetaEnabledAtom);
+  const [botModeEnabled, setBotModeEnabled] = useAtom(botModeBetaEnabledAtom);
   const [inboxBetaEnabled, setInboxBetaEnabled] = useAtom(inboxBetaEnabledAtom);
   const [e2eeCreationEnabled, setE2eeCreationEnabled] = useAtom(e2eeWorkspaceCreationEnabledAtom);
 
@@ -90,6 +92,21 @@ export function BetaFeaturesSection() {
             onClick={() => openSettings('lody-agent')}
           />
         ) : null}
+      </div>
+      <div>
+        <CompactRow
+          label={t('settings.beta.bot', 'Bot')}
+          info={t(
+            'settings.beta.botHelper',
+            'Standalone personal assistant, Bot Memory, and floating Inbox across all your machines and projects.'
+          )}
+        >
+          <Switch
+            checked={botModeEnabled}
+            onCheckedChange={setBotModeEnabled}
+            aria-label={t('settings.beta.bot', 'Bot')}
+          />
+        </CompactRow>
       </div>
       {e2eeWorkspacesAvailable ? (
         <CompactRow
@@ -149,16 +166,22 @@ export function BetaFeaturesSection() {
       </CompactRow>
 
       <CompactRow
-        label={t('settings.beta.rustDaemon', 'Rust daemon for new machines (experimental)')}
+        label={t(
+          'settings.beta.rustDaemon',
+          'Install the Rust version of Lody on new machines (experimental)'
+        )}
         info={t(
           'settings.beta.rustDaemonHelper',
-          'Install commands for new macOS and Linux machines use the experimental Rust daemon from the nightly channel. Windows commands are unchanged.'
+          'Install commands you copy for macOS and Linux machines install the experimental Rust version from the nightly channel. This does not change this computer, and Windows commands stay the same.'
         )}
       >
         <Switch
           checked={rustDaemonEnabled}
           onCheckedChange={setRustDaemonEnabled}
-          aria-label={t('settings.beta.rustDaemon', 'Rust daemon for new machines (experimental)')}
+          aria-label={t(
+            'settings.beta.rustDaemon',
+            'Install the Rust version of Lody on new machines (experimental)'
+          )}
         />
       </CompactRow>
 

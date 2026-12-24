@@ -23,7 +23,7 @@ Grok Bot、Muse、Claude Code、Codex などの外部エージェントやボッ
 ローカルプロジェクトでは、ディスク上に存在する gitignore 済みスキルディレクトリも自動でスキャンされます。一方 `skills-lock.json` を使う GitHub リポジトリでは、ロックされた外部スキルは Git ツリー内に実体が存在しないため、[Worktree セットアップ](/ja/docs/worktrees)中にインストールするまで `$` メンション候補から除外されます。
 
 ```bash
-# Worktree セットアップスクリプトの例（Settings → Projects → [repo] → Setup script）
+# Worktree セットアップスクリプトの例（Settings → Projects → [repo] → Worktree setup）
 npx -y skills install --frozen-lockfile
 ```
 </Callout>

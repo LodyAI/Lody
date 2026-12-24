@@ -116,6 +116,26 @@ pub trait ProjectStorePort: Send + Sync {
         self.register_project(name, root_path)
     }
 
+    /// Registers or refreshes a project row including synced git metadata fields.
+    fn register_project_with_git_summary(
+        &self,
+        name: &str,
+        root_path: &std::path::Path,
+        now_ms: u64,
+        _git_summary: Option<&LocalProjectGitSummary>,
+    ) -> PortResult<LocalProjectRecord> {
+        self.register_project_at(name, root_path, now_ms)
+    }
+
+    /// Updates only synced git metadata on an existing project row; returns `Ok(true)` if changed.
+    fn sync_project_git_summary(
+        &self,
+        _project_id: &LocalProjectId,
+        _git_summary: &LocalProjectGitSummary,
+    ) -> PortResult<bool> {
+        Ok(false)
+    }
+
     fn register_project(
         &self,
         name: &str,
@@ -171,6 +191,13 @@ pub trait InboxStorePort: Send + Sync {
         session_id: &SessionId,
         paused: bool,
     ) -> PortResult<()>;
+    fn is_inbox_paused(
+        &self,
+        _workspace_id: &WorkspaceId,
+        _session_id: &SessionId,
+    ) -> PortResult<bool> {
+        Ok(false)
+    }
     fn is_input_ended(
         &self,
         _workspace_id: &WorkspaceId,
@@ -377,6 +404,14 @@ pub trait InboxStorePort: Send + Sync {
     fn list_active_operations(&self) -> PortResult<Vec<crate::operations::StoredOperationRecord>> {
         Ok(Vec::new())
     }
+    /// Deletes all requester-private operation rows and retired IDs for a permanently
+    /// deleted session. Returns the number of operation rows removed.
+    fn delete_requester_session_operations(
+        &self,
+        _requester_session_id: &str,
+    ) -> PortResult<usize> {
+        Ok(0)
+    }
     /// Looks up the owning workspace for `session_id` if recorded in the inbox store.
     fn find_session_workspace(&self, _session_id: &SessionId) -> PortResult<Option<WorkspaceId>> {
         Ok(None)
@@ -424,6 +459,82 @@ pub struct TurnDiffSummary {
     pub session_id: SessionId,
     pub turn_id: TurnId,
     pub files: Vec<DiffFileEntry>,
+}
+
+/// One root directory scanned for per-turn file changes (`"main"` or `"member:<id>"`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TurnDiffRoot {
+    pub root_id: String,
+    pub path: PathBuf,
+}
+
+/// On-disk state of a file that was already dirty before a turn started.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum TurnDiffBaselineFile {
+    Text(String),
+    Missing,
+    Opaque,
+}
+
+/// Pre-turn Git baseline captured for a single root directory.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TurnDiffRootBaseline {
+    pub root_id: String,
+    pub dir: PathBuf,
+    pub is_git: bool,
+    pub show_prefix: String,
+    pub head_oid: Option<String>,
+    pub pre_dirty: BTreeMap<String, TurnDiffBaselineFile>,
+}
+
+/// Pre-turn baselines across all writable roots belonging to a session turn.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct TurnDiffBaseline {
+    pub roots: Vec<TurnDiffRootBaseline>,
+}
+
+/// Fragment-level replacement pair reported by an edit tool (`old_string`/`new_string`,
+/// `oldText`/`newText`, or inline content diff).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TurnFileReplacement {
+    pub old_text: String,
+    pub new_text: String,
+}
+
+/// File-change evidence reported by the Agent during a single turn.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum TurnFileEvidenceEvent {
+    /// Exact payload captured from an ACP `fs/write_text_file` request.
+    WriteTextFile {
+        path: String,
+        old_text: Option<String>,
+        new_text: String,
+    },
+    /// Standard ACP `diff` content block emitted on a tool call update.
+    StandardDiff {
+        path: String,
+        old_text: Option<String>,
+        new_text: String,
+    },
+    Add {
+        path: String,
+    },
+    Update {
+        path: String,
+        unified_diff: Option<String>,
+        content_diff: Option<TurnFileReplacement>,
+        replacement: Option<TurnFileReplacement>,
+    },
+    Delete {
+        path: String,
+        unified_diff: Option<String>,
+        deleted_text: Option<String>,
+    },
+    Move {
+        path: String,
+        move_path: String,
+        unified_diff: Option<String>,
+    },
 }
 
 /// One file's stored old/new texts for a turn.
@@ -647,8 +758,39 @@ pub trait DiffStorePort: Send + Sync {
     ) -> PortResult<DiffStoreOldSnapshot> {
         Ok(DiffStoreOldSnapshot::Unavailable)
     }
+    /// Releases the workspace's files. The next use opens them again.
+    fn close_workspace(&self, _workspace_id: &WorkspaceId) {}
+    /// Gives `target` a copy of the diffs of `source`, unless it has diffs of its own.
+    fn copy_workspace_diffs(&self, _source: &WorkspaceId, _target: &WorkspaceId) -> PortResult<()> {
+        Ok(())
+    }
     fn erase_workspace_diffs(&self, _workspace_id: &WorkspaceId) -> PortResult<()> {
         Ok(())
+    }
+    /// Captures a lightweight pre-turn Git baseline across `roots`.
+    fn capture_turn_baseline(&self, _roots: &[TurnDiffRoot]) -> TurnDiffBaseline {
+        TurnDiffBaseline::default()
+    }
+    /// Records and returns file changes only for paths reported in `evidence`.
+    /// When `baseline` is available and marks a root as Git, pre-turn content comes from it;
+    /// otherwise old text is reconstructed from `evidence`.
+    #[allow(clippy::too_many_arguments)]
+    fn capture_turn_snapshot_with_evidence(
+        &self,
+        _workspace_id: &WorkspaceId,
+        session_id: &SessionId,
+        turn_id: &TurnId,
+        _roots: &[TurnDiffRoot],
+        _baseline: Option<&TurnDiffBaseline>,
+        _evidence: &[TurnFileEvidenceEvent],
+        _scope: &DiffCaptureScope,
+        _now_ms: i64,
+    ) -> PortResult<TurnDiffSummary> {
+        Ok(TurnDiffSummary {
+            session_id: session_id.clone(),
+            turn_id: turn_id.clone(),
+            files: Vec::new(),
+        })
     }
 }
 
@@ -1277,6 +1419,13 @@ pub trait AutomationStorePort: Send + Sync {
         wait_id: &str,
         now_ms: i64,
     ) -> PortResult<()>;
+    fn prune_terminal_waits(
+        &self,
+        _scope: &AutomationWorkspaceScope,
+        _cutoff_ms: i64,
+    ) -> PortResult<usize> {
+        Ok(0)
+    }
     fn cancel_item(
         &self,
         scope: &AutomationWorkspaceScope,
@@ -1368,6 +1517,23 @@ pub trait AutomationStorePort: Send + Sync {
     ) -> PortResult<()> {
         Ok(())
     }
+    fn read_capacity_snapshot_for_model(
+        &self,
+        scope: &AutomationWorkspaceScope,
+        binding_id: &str,
+        _model_id: Option<&str>,
+    ) -> PortResult<Option<Value>> {
+        self.read_capacity_snapshot(scope, binding_id)
+    }
+    fn write_capacity_snapshot_for_model(
+        &self,
+        scope: &AutomationWorkspaceScope,
+        binding_id: &str,
+        _model_id: Option<&str>,
+        snapshot: &Value,
+    ) -> PortResult<()> {
+        self.write_capacity_snapshot(scope, binding_id, snapshot)
+    }
     fn read_session_events(
         &self,
         _scope: &AutomationWorkspaceScope,
@@ -1423,6 +1589,85 @@ pub trait AutomationStorePort: Send + Sync {
         _rule: &Value,
         _event: &Value,
         _prompt: &str,
+        _now_ms: i64,
+    ) -> PortResult<Option<AutomationReceiptRecord>> {
+        Ok(None)
+    }
+    fn publish_event_and_policy_receipt(
+        &self,
+        _scope: &AutomationWorkspaceScope,
+        _event: &Value,
+        _rule: Option<&Value>,
+        _intent: Option<&Value>,
+        _receipt_key: &str,
+        _now_ms: i64,
+    ) -> PortResult<Option<AutomationReceiptRecord>> {
+        Ok(None)
+    }
+    fn publish_compact_receipt(
+        &self,
+        _scope: &AutomationWorkspaceScope,
+        _rule: &Value,
+        _event: &Value,
+        _intent: &Value,
+        _not_before_ms: i64,
+        _now_ms: i64,
+    ) -> PortResult<Option<AutomationReceiptRecord>> {
+        Ok(None)
+    }
+    fn read_capacity_work(
+        &self,
+        _scope: &AutomationWorkspaceScope,
+        _work_id: &str,
+    ) -> PortResult<Option<Value>> {
+        Ok(None)
+    }
+    fn update_capacity_work_state(
+        &self,
+        _scope: &AutomationWorkspaceScope,
+        _work_id: &str,
+        _state: &str,
+        _now_ms: i64,
+    ) -> PortResult<()> {
+        Ok(())
+    }
+    fn supersede_capacity_work(
+        &self,
+        _scope: &AutomationWorkspaceScope,
+        _session_id: &str,
+        _turn_id: &str,
+        _invocation_id: Option<&str>,
+        _now_ms: i64,
+    ) -> PortResult<()> {
+        Ok(())
+    }
+    fn claim_capacity_work(
+        &self,
+        _scope: &AutomationWorkspaceScope,
+        _work_id: &str,
+        _invocation_id: &str,
+    ) -> PortResult<bool> {
+        Ok(true)
+    }
+    fn activate_current_capacity_failure(
+        &self,
+        _scope: &AutomationWorkspaceScope,
+        _session_id: &str,
+        _turn_id: &str,
+        _prompt: &str,
+        _now_ms: i64,
+    ) -> PortResult<Option<AutomationReceiptRecord>> {
+        Ok(None)
+    }
+    #[allow(clippy::too_many_arguments)]
+    fn record_pending_work_and_receipt(
+        &self,
+        _scope: &AutomationWorkspaceScope,
+        _work: &Value,
+        _rule: Option<&Value>,
+        _event: &Value,
+        _prompt: &str,
+        _not_before_ms: i64,
         _now_ms: i64,
     ) -> PortResult<Option<AutomationReceiptRecord>> {
         Ok(None)

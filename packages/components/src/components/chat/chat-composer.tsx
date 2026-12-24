@@ -104,6 +104,8 @@ import { colors, shadow, media } from '@lody/ui/tokens/colors.stylex';
 import { card } from '@lody/ui/card/card.tokens.stylex';
 import { field } from '@lody/ui/field/field.tokens.stylex';
 import { FileSheet } from '@/components/ai-gui/session-file-sheet';
+import type { ChatLandingFileDraftItem } from '@/hooks/use-chat-landing-file-draft';
+import { ForkedConversationCard } from './forked-conversation-card';
 import { getSessionFileKind } from '@/lib/session-file-presentation';
 import { themeFontWeight, themeRadius, themeSpace } from '../../style/theme-scale.stylex';
 import {
@@ -413,12 +415,12 @@ const styles = stylex.create({
   },
   bottomBar: { userSelect: 'none', paddingInline: themeSpace[4], paddingTop: themeSpace[1] },
 
-  /* The focus hint, hidden once the box takes focus. */
+  /* Anchor the shortcut to the prompt so it never covers a header action. */
   focusHint: {
     pointerEvents: 'none',
     position: 'absolute',
-    top: themeSpace[3],
-    right: themeSpace[3],
+    top: themeSpace[1],
+    insetInlineEnd: themeSpace[0.5],
     zIndex: 10,
     display: 'flex',
     alignItems: 'center',
@@ -427,6 +429,12 @@ const styles = stylex.create({
     transitionProperty: 'opacity',
     transitionDuration: duration.fast,
     transitionTimingFunction: ease.standard,
+  },
+
+  // The landing prompt has a larger inset than the session prompt.
+  focusHintLanding: {
+    top: `calc(-1 * ${themeSpace[1]})`,
+    insetInlineEnd: `calc(-1 * ${themeSpace[1]})`,
   },
 
   /* The composer's status line. */
@@ -724,6 +732,8 @@ export interface ChatComposerFileItem {
   status: 'draft' | 'preparing' | 'uploading' | 'verifying' | 'uploaded' | 'failed';
   progress: number;
   error?: string;
+  /** The conversation the next Session forks as text; drawn as a fork, not a file. */
+  forkedConversation?: ChatLandingFileDraftItem['forkedConversation'];
 }
 
 export interface ChatComposerProps {
@@ -741,6 +751,9 @@ export interface ChatComposerProps {
   skillAgent?: SkillMentionAgent;
   /** Dropped from the `@session:` category — a session never references itself. */
   currentSessionId?: string | null;
+  /** Controls which Bots appear in `@` mentions: `'direct'` (own + shared Team Bots) or `'all'` (also colleague Primary Bots). */
+  botMentionScope?: import('@lody/shared').BotMentionScope;
+  excludeBotId?: import('@lody/shared').BotId | null;
   promptId?: string;
   promptValue: string;
   onPromptChange: (value: string) => void;
@@ -817,6 +830,8 @@ export interface ChatComposerProps {
   visualAnnotationReferenceItems?: VisualAnnotationReferenceChipItem[];
   /** Remove a visual annotation reference by localId */
   onVisualAnnotationReferenceRemove?: (localId: string) => void;
+  /** Optional reply banner rendered at the top inside the composer container. */
+  replyBanner?: ReactNode;
   /** Selector node displayed above the textarea (e.g., repo, agent) */
   topSelector?: ReactNode;
   /**
@@ -890,6 +905,8 @@ export function ChatComposer({
   commandsEnabled = true,
   skillAgent,
   currentSessionId,
+  botMentionScope = 'none',
+  excludeBotId = null,
   promptId,
   promptValue,
   onPromptChange,
@@ -933,6 +950,7 @@ export function ChatComposer({
   revealCommentReferenceRemoveOnClick = false,
   visualAnnotationReferenceItems = [],
   onVisualAnnotationReferenceRemove,
+  replyBanner,
   topSelector,
   headerStrip,
   footerSelector,
@@ -1160,6 +1178,8 @@ export function ChatComposer({
     skillAgent,
     promptValue,
     currentSessionId,
+    botMentionScope,
+    excludeBotId,
   });
   // Drop stale ranges when the draft identity changes (session swap / remount).
   useEffect(() => {
@@ -1673,6 +1693,7 @@ export function ChatComposer({
     .join(' ');
 
   const composerHasAttachments =
+    Boolean(replyBanner) ||
     imageItems.length > 0 ||
     fileItems.length > 0 ||
     commentReferenceItems.length > 0 ||
@@ -1778,6 +1799,9 @@ export function ChatComposer({
             >
               {headerStrip ? (
                 <div {...stylex.props(isSheet && styles.sheetStripInset)}>{headerStrip}</div>
+              ) : null}
+              {replyBanner ? (
+                <div {...stylex.props(isSheet && styles.sheetStripInset)}>{replyBanner}</div>
               ) : null}
               {commentReferenceItems.length > 0 ? (
                 <div {...stylex.props(styles.referenceStrip, isSheet && styles.sheetStripInset)}>
@@ -1927,6 +1951,15 @@ export function ChatComposer({
                     </div>
                   ))}
                   {fileItems.map((file) => {
+                    if (file.forkedConversation) {
+                      return (
+                        <ForkedConversationCard
+                          key={file.id}
+                          item={{ ...file, forkedConversation: file.forkedConversation }}
+                          onRemove={onFileRemove && handleFileRemoveWithInlineCleanup}
+                        />
+                      );
+                    }
                     const fileType = getFileTypeLabel(file.name);
                     const isTransferring =
                       file.status === 'preparing' ||
@@ -2036,6 +2069,8 @@ export function ChatComposer({
                   commandsEnabled={commandsEnabled}
                   skillAgent={skillAgent}
                   currentSessionId={currentSessionId}
+                  botMentionScope={botMentionScope}
+                  excludeBotId={excludeBotId}
                   value={promptValue}
                   {...promptInputProps}
                   externalMentions={pastedTextMentions}
@@ -2119,20 +2154,20 @@ export function ChatComposer({
                     </span>
                   </div>
                 ) : null}
+                {showFocusHint ? (
+                  <div
+                    {...stylex.props(styles.focusHint, isLanding && styles.focusHintLanding)}
+                    data-testid="composer-focus-hint"
+                    title={t('chat.composer.focusHint', {
+                      defaultValue: 'Press {{shortcut}} to focus',
+                      shortcut: formatKeyBinding(focusHintBinding!),
+                    })}
+                    aria-hidden="true"
+                  >
+                    <Kbd binding={focusHintBinding!} />
+                  </div>
+                ) : null}
               </div>
-
-              {showFocusHint ? (
-                <div
-                  {...stylex.props(styles.focusHint)}
-                  title={t('chat.composer.focusHint', {
-                    defaultValue: 'Press {{shortcut}} to focus',
-                    shortcut: formatKeyBinding(focusHintBinding!),
-                  })}
-                  aria-hidden="true"
-                >
-                  <Kbd binding={focusHintBinding!} />
-                </div>
-              ) : null}
 
               {statusMessage ? (
                 <div
@@ -2233,6 +2268,8 @@ export function ChatComposer({
               commandsEnabled={commandsEnabled}
               skillAgent={skillAgent}
               currentSessionId={currentSessionId}
+              botMentionScope={botMentionScope}
+              excludeBotId={excludeBotId}
               value={promptValue}
               {...promptInputProps}
               externalMentions={pastedTextMentions}

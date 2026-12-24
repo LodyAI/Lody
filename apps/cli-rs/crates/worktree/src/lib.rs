@@ -1,24 +1,33 @@
 #![forbid(unsafe_code)]
 
+mod archive;
 mod bounded_git;
 pub mod code_collab;
 pub mod diff_stats;
 pub mod git_meta;
 mod github;
+mod local_files;
+pub use github::is_valid_gitlab_repo_id;
+mod magpie_skills;
 pub mod project_fs;
+mod project_group;
 pub mod scan;
 pub mod turn_diff;
+mod turn_file_diff;
 
 pub use git_meta::{
-    inspect_git_summary, list_branches, parse_github_repo_full_name, probe_local_project_member,
-    rank_project_file_paths, score_local_project_file_path, search_project_files,
+    extract_unmatched_remote_host, inspect_git_summary, inspect_git_summary_with_hosts,
+    list_branches, parse_github_repo_full_name, probe_local_project_member,
+    rank_project_file_paths, resolve_remote_repo_from_url, score_local_project_file_path,
+    search_project_files,
 };
 use lody_ports::{
     BranchListPage, BranchListQuery, BrowseDirectoryPage, BrowseDirectoryQuery, BrowseRootsInfo,
     CheckoutBranchOutcome, ClockPort, CodeCollabFileIndexSnapshot, CodeCollabFilesPort,
     CodeCollabListDirOk, CodeCollabOpenTextOk, CodeCollabRpcResult, CodeCollabSearchFilesOk,
     DiffStorePort, DirectoryListPage, FileSearchResult, LocalProjectGitSummary, LocalProjectId,
-    PortError, PortErrorKind, PortResult, ProjectFileReadResult, ProjectLocalMemberProbe,
+    PortError, PortErrorKind, PortResult, ProjectFileReadResult, ProjectGroupCheckout,
+    ProjectGroupLocalRoot, ProjectGroupMemberState, ProjectGroupWorktree, ProjectLocalMemberProbe,
     ProjectSkillsListing, ScannedFileIndex, SessionId, WorkspaceDiffGitResult,
     WorkspaceDiffSummary, WorkspaceDiffSummaryScope, WorkspaceId, WorktreeLease, WorktreePort,
 };
@@ -455,6 +464,16 @@ impl WorktreePort for GitWorktreeManager {
         self.prepare_private_github_worktree(checkout, session, base, restore)
     }
 
+    fn checkout_gitlab(
+        &self,
+        checkout: lody_ports::execution::GitLabCheckout,
+        session: &SessionId,
+        base: Option<&str>,
+        restore: Option<&str>,
+    ) -> PortResult<WorktreeLease> {
+        self.prepare_gitlab_worktree(checkout, session, base, restore)
+    }
+
     fn acquire_or_restore_worktree(
         &self,
         project_id: &LocalProjectId,
@@ -483,6 +502,55 @@ impl WorktreePort for GitWorktreeManager {
             base_branch,
             restore_branch_name,
         )
+    }
+
+    fn project_group_dir(
+        &self,
+        group_root: &str,
+        session: &SessionId,
+        create: bool,
+    ) -> PortResult<Option<PathBuf>> {
+        project_group::group_dir(&self.repos_root, group_root, session, create)
+    }
+
+    fn resolve_project_group_local_root(&self, root: &Path) -> PortResult<ProjectGroupLocalRoot> {
+        project_group::resolve_local_root(root)
+    }
+
+    fn inspect_project_group_member(
+        &self,
+        group_dir: &Path,
+        dir: &str,
+    ) -> PortResult<ProjectGroupMemberState> {
+        project_group::inspect_member(group_dir, dir)
+    }
+
+    fn checkout_project_group_member(
+        &self,
+        group_dir: &Path,
+        session: &SessionId,
+        checkout: ProjectGroupCheckout,
+    ) -> PortResult<ProjectGroupWorktree> {
+        self.checkout_group_member(group_dir, session, checkout)
+    }
+
+    fn link_project_group_member(
+        &self,
+        group_dir: &Path,
+        dir: &str,
+        target: &Path,
+    ) -> PortResult<()> {
+        project_group::link_member(group_dir, dir, target)
+    }
+
+    fn reconcile_project_group_member_link(
+        &self,
+        group_dir: &Path,
+        dir: &str,
+        target: &Path,
+        additional: bool,
+    ) -> PortResult<bool> {
+        project_group::reconcile_member_link(group_dir, dir, target, additional)
     }
 
     fn release_worktree(&self, lease: &WorktreeLease) -> PortResult<()> {
@@ -515,12 +583,68 @@ impl WorktreePort for GitWorktreeManager {
         Ok(())
     }
 
+    fn needs_setup_rerun(&self, worktree: &Path) -> bool {
+        local_files::needs_setup_rerun(worktree)
+    }
+
+    fn begin_setup_rerun(&self, worktree: &Path, now_ms: u64) -> PortResult<bool> {
+        local_files::begin_setup_rerun(worktree, now_ms)
+    }
+
+    fn finish_setup_rerun(&self, worktree: &Path, succeeded: bool, now_ms: u64) -> PortResult<()> {
+        local_files::finish_setup_rerun(worktree, succeeded, now_ms)
+    }
+
+    fn adopt_held_local_files(
+        &self,
+        worktree: &Path,
+        alternate_worktree: &Path,
+    ) -> PortResult<bool> {
+        local_files::adopt_held_local_files(worktree, alternate_worktree)
+    }
+
+    fn inspect_and_backup_worktree_for_archive(
+        &self,
+        worktree_path: &Path,
+        session_id: &str,
+    ) -> PortResult<lody_ports::ArchiveBackupOutcome> {
+        archive::inspect_and_backup_worktree_for_archive(
+            &self.repos_root,
+            worktree_path,
+            session_id,
+        )
+    }
+
+    fn remove_archived_worktree(
+        &self,
+        worktree_path: &Path,
+        session_id: &str,
+        branch_name: &str,
+    ) -> PortResult<()> {
+        archive::remove_archived_worktree(&self.repos_root, worktree_path, session_id, branch_name)
+    }
+
+    fn discard_worktree_local_artifacts(&self, worktree_path: &Path) -> PortResult<()> {
+        archive::discard_worktree_local_artifacts(&self.repos_root, worktree_path)
+    }
+
+    fn managed_repos_root(&self) -> Option<&Path> {
+        Some(&self.repos_root)
+    }
+
     fn is_git_workdir_dirty(&self, workdir: &Path) -> PortResult<bool> {
         Ok(is_worktree_dirty(workdir))
     }
 
     fn inspect_git_summary(&self, root: &Path) -> LocalProjectGitSummary {
         inspect_git_summary(root)
+    }
+    fn inspect_git_summary_with_hosts(
+        &self,
+        root: &Path,
+        git_hosts: &[lody_ports::GitHostInstanceDescriptor],
+    ) -> LocalProjectGitSummary {
+        inspect_git_summary_with_hosts(root, git_hosts)
     }
 
     fn probe_local_project_member(&self, root: &Path) -> ProjectLocalMemberProbe {
@@ -600,16 +724,26 @@ impl WorktreePort for GitWorktreeManager {
         root: &Path,
         skill_dirs: &[String],
         known_fingerprint: Option<&str>,
+        include_display_names: bool,
     ) -> PortResult<ProjectSkillsListing> {
-        list_project_skills(root, skill_dirs, known_fingerprint)
+        list_project_skills(root, skill_dirs, known_fingerprint, include_display_names)
     }
 
     fn list_global_skills(
         &self,
         home_dir: &Path,
         known_fingerprint: Option<&str>,
+        data_dir: Option<&Path>,
+        magpie_gateway_url: Option<&str>,
+        include_display_names: bool,
     ) -> PortResult<ProjectSkillsListing> {
-        list_global_skills(home_dir, known_fingerprint)
+        list_global_skills(
+            home_dir,
+            known_fingerprint,
+            data_dir,
+            magpie_gateway_url,
+            include_display_names,
+        )
     }
 
     fn resolve_session_worktree_path(

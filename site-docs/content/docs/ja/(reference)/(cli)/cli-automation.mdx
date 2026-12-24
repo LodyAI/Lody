@@ -98,17 +98,17 @@ lody mcp auth status
 
 ## lody today
 
-日次アウトラインノート [Today](/ja/docs/today) の読み取り・検索・編集・エクスポートを行います。ノード参照には正規の `lody://today/<userId>/<YYYY-MM-DD>?workspace=<id>&focus=<treeId>` リンク、クラウド Web リンク、または同一ページ内の素の `TreeID` を指定でき、別の日へ移動されたノードも自動で追跡します。
+日次アウトラインノート [Today](/ja/docs/today-notes) の読み取り・検索・編集・エクスポートを行います。ノード参照には正規の `lody://today/<userId>/<YYYY-MM-DD>?workspace=<id>&focus=<treeId>` リンク、クラウド Web リンク、または同一ページ内の素の `TreeID` を指定でき、別の日へ移動されたノードも自動で追跡します。
 
 | サブコマンド | 用途 |
 | --- | --- |
 | `lody today [date]` | Today ページを読み取り（`today`、`yesterday`、または `YYYY-MM-DD`） |
-| `lody today list` | 指定期間内の空でない Today ページ一覧を表示 |
+| `lody today list` | 指定期間内の Today ページ一覧を表示 |
 | `lody today search` | テキスト、To-do 状態、メンションでノードを検索 |
 | `lody today add` | ノードを追記または挿入（`--todo`、`--outline`、`--kind code --lang <lang>`、`--markdown`） |
 | `lody today edit <ref>` | ノードのテキスト、コード、または GFM テーブル全体を置換（`--expect-text`、`--kind text\|code`） |
 | `lody today cell <ref> <row> <col> <text>` | テーブルの 1 セルを更新（`row 0` はヘッダー。同時編集はセル単位でマージ） |
-| `lody today todo <ref> <done\|open\|clear>` | To-do チェックボックス状態を設定・解除 |
+| `lody today todo <ref> [--done\|--open\|--clear]` | To-do チェックボックス状態を設定・解除 |
 | `lody today move` | 同一ページ内でノードの順序や親を変更 |
 | `lody today rm` | ノードを削除（サブツリーを含める場合は `--recursive`） |
 | `lody today image <upload\|edit\|remove\|get>` | ノード画像の添付（ローカルファイルまたは公開 `http(s)` URL、最大 10 MB）、`--alt` / `--display-width` 更新、解除、ダウンロード |
@@ -122,7 +122,7 @@ lody today add --kind code --lang ts "const ok = true;"
 lody today image upload <ref> ./screenshot.png --alt "Latency chart"
 lody today cell <ref> 1 2 "Shipped"
 lody today search --todo open --json
-lody today export --from 2026-12-01 --to 2026-12-07 ./notes
+lody today export --from 2026-12-01 --to 2026-12-07 -o ./notes
 ```
 
 ## lody schedule

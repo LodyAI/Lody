@@ -32,12 +32,16 @@ jobs:
         include:
           - platform: darwin-arm64
             os: macos-15
+            app_server_target: mac-arm64
           - platform: darwin-x64
             os: macos-15-intel
+            app_server_target: mac-x64
           - platform: linux-x64
             os: ubuntu-latest
+            app_server_target: linux
           - platform: linux-arm64
             os: ubuntu-24.04-arm
+            app_server_target: linux-arm64
     runs-on: ${{ matrix.os }}
     defaults:
       run:
@@ -130,6 +134,33 @@ jobs:
           LODY_AUTH_SITE_URL: ${{ vars.LODY_AUTH_SITE_URL }}
           LODY_SERVER_URL: ${{ vars.LODY_SERVER_URL || vars.SERVER_URL }}
         run: node apps/cli/rust-daemon-release.mjs build
+      - name: Build and stage lody-app-server (--features connected,embedded-js)
+        id: build-app-server
+        continue-on-error: true
+        timeout-minutes: 25
+        # Reuse the warm Cargo workspace from the daemon build (same profile flags, offline, no signing
+        # secrets) so Nightly desktop macOS builds do not recompile apps/cli-rs from scratch.
+        env:
+          CARGO_NET_OFFLINE: 'true'
+          CARGO_PROFILE_RELEASE_DEBUG: '0'
+          CARGO_PROFILE_RELEASE_STRIP: debuginfo
+          APP_SERVER_TARGET: ${{ matrix.app_server_target }}
+          LODY_APP_SERVER_VERSION: ${{ inputs.version }}
+        run: |
+          set -euo pipefail
+          node apps/electron/scripts/app-server-packaging.mjs build-stage \
+            --target "${APP_SERVER_TARGET}" \
+            --stage-dir "${RUNNER_TEMP}/lody-app-server"
+      - name: Upload prebuilt lody-app-server artifact
+        if: steps.build-app-server.outcome == 'success'
+        continue-on-error: true
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          compression-level: 0
+          name: nightly-app-server-${{ github.run_id }}-${{ matrix.platform }}
+          path: ${{ runner.temp }}/lody-app-server/${{ matrix.platform }}/lody-app-server
+          if-no-files-found: error
+          retention-days: 7
       - name: Sign and notarize on macOS, check the glibc floor on Linux, and freeze the release
         env:
           CSC_NAME: ${{ startsWith(matrix.platform, 'darwin-') && secrets.MACOS_CERTIFICATE_NAME || '' }}

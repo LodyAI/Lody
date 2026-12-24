@@ -23,7 +23,7 @@ Grok Bot, Muse, Claude Code, Codex 같은 외부 에이전트나 봇에 Lody 사
 로컬 프로젝트는 디스크에 존재하는 gitignore된 스킬 디렉터리도 자동으로 스캔합니다. 반면 `skills-lock.json`을 사용하는 GitHub 저장소에서는 잠긴 외부 스킬이 Git 트리에 실체화되어 있지 않으므로 [워크트리 setup](/ko/docs/worktrees) 단계에서 설치되기 전까지 `$` 멘션에서 제외됩니다.
 
 ```bash
-# 워크트리 setup 스크립트 예시 (Settings → Projects → [repo] → Setup script)
+# 워크트리 setup 스크립트 예시 (Settings → Projects → [repo] → Worktree setup)
 npx -y skills install --frozen-lockfile
 ```
 </Callout>

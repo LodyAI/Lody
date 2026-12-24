@@ -55,6 +55,7 @@ import {
   type CloudE2eePort,
   type CloudAccessSnapshot,
   type CloudBillingPort,
+  type CloudMemoryStoragePort,
   type CloudPort,
   type CloudSessionSharingPort,
   type CloudStreamsTokenPort,
@@ -91,6 +92,7 @@ export interface CloudCliPortOptions {
   serverBaseUrl: string;
   /** Optional operator mirror; the public artifact channel is the default. */
   runtimeArtifactsBaseUrl?: string;
+  memoryStorage?: CloudMemoryStoragePort | null;
   logger: Logger;
 }
 
@@ -611,6 +613,21 @@ export function createCloudE2eePort(
       }
     },
     getContentToken: (input, signal) => getContentToken(input, withTimeoutSignal(30_000, signal)),
+    readPrivateDirectory: (input, signal) =>
+      client(withTimeoutSignal(30_000, signal)).query(api.e2eePrivateKeys.directory, {
+        ...input,
+        ...(options.token === undefined ? {} : { cliToken: options.token }),
+      }),
+    readPrivatePolicy: (input, signal) =>
+      client(withTimeoutSignal(30_000, signal)).query(api.e2eePrivateKeys.policy, {
+        ...input,
+        ...(options.token === undefined ? {} : { cliToken: options.token }),
+      }),
+    readPrivateBranch: (input, signal) =>
+      client(withTimeoutSignal(30_000, signal)).query(api.e2eePrivateKeys.read, {
+        ...input,
+        ...(options.token === undefined ? {} : { cliToken: options.token }),
+      }),
     readEpochGroup: (input, signal) =>
       client(withTimeoutSignal(30_000, signal)).query(api.e2eeEpochStaging.readGroup, {
         workspaceId: input.workspaceId,
@@ -1126,6 +1143,7 @@ export function createCloudCliPort(options: CloudCliPortOptions): CloudPort {
       logger: options.logger,
     }),
     attachmentUpload: { serverBaseUrl },
+    memoryStorage: options.memoryStorage ?? null,
     remoteAutomation: {
       verifyControl: async (input) => {
         const response = await getCliHttpFetch({ logger: options.logger })(
@@ -1294,6 +1312,9 @@ export function createCloudE2eeMachinePort(options: {
   ]);
   const e2ee = createCloudE2eePort({ authBaseUrl: options.authBaseUrl, logger: options.logger });
   const machineSharing = e2ee.machineSharing;
+  const readPrivateDirectory = e2ee.readPrivateDirectory;
+  const readPrivatePolicy = e2ee.readPrivatePolicy;
+  const readPrivateBranch = e2ee.readPrivateBranch;
   const readEpochGroup = e2ee.readEpochGroup;
   const readExecutionOriginPage = e2ee.readExecutionOriginPage;
   const completeMachinePairing = e2ee.completeMachinePairing;
@@ -1380,6 +1401,30 @@ export function createCloudE2eeMachinePort(options: {
         bound(input);
         return e2ee.getContentToken(input, signal);
       },
+      ...(readPrivateDirectory
+        ? {
+            readPrivateDirectory: (input, signal) => {
+              bound(input);
+              return readPrivateDirectory(input, signal);
+            },
+          }
+        : {}),
+      ...(readPrivatePolicy
+        ? {
+            readPrivatePolicy: (input, signal) => {
+              bound(input);
+              return readPrivatePolicy(input, signal);
+            },
+          }
+        : {}),
+      ...(readPrivateBranch
+        ? {
+            readPrivateBranch: (input, signal) => {
+              bound(input);
+              return readPrivateBranch(input, signal);
+            },
+          }
+        : {}),
       ...(readEpochGroup
         ? {
             readEpochGroup: (input, signal) => {

@@ -18,7 +18,7 @@ Lody 圍繞**平行、可審閱且可沉澱複用的 Agent 協作**設計：與�
 
 堅持**一個工作階段 = 一個聚焦改動**（單個 Bug 修復、一次重構或一個 PR/MR）。範圍清晰時，Agent 上下文更乾淨，你審閱 Diff 也更快。
 
-- **在 Today 中隨手捕捉：** 平時把想法、待辦與草稿記在 [Today 每日筆記](/zh-hant/docs/today)裡，準備執行時選取項目點擊**轉換為任務**——Lody 會將該節點及子節點預填進輸入框，傳送後替換為帶即時狀態的工作階段引用。
+- **在 Today 中隨手捕捉：** 平時把想法、待辦與草稿記在 [Today 每日筆記](/zh-hant/docs/today-notes)裡，準備執行時選取項目點擊**轉換為任務**——Lody 會將該節點及子節點預填進輸入框，傳送後替換為帶即時狀態的工作階段引用。
 - **用 Prompt 快捷指令一鍵起手：** 面對除錯、PR 梳理、發佈核查等高頻任務，直接在輸入框輸入 `/<slug>` 展開已儲存的 [Prompt 快捷指令](/zh-hant/docs/prompt-shortcuts)，內建的 `@角色`、`$技能` 與 `@檔案` 引用一步到位。
 
 </Step>
@@ -26,7 +26,7 @@ Lody 圍繞**平行、可審閱且可沉澱複用的 Agent 協作**設計：與�
 
 ### 2. 用 Worktree 平行推進，或 `@角色` 調度 Agent Team
 
-從首頁輸入框或桌面端快速工作階段（`Cmd/Ctrl+Shift+N`）同時發起多個獨立任務。每個 Git 工作階段都會擁有獨立的 [Worktree](/zh-hant/docs/worktrees) 和分支，平行改程式碼互不覆蓋。
+從首頁輸入框同時發起多個獨立任務。每個 GitHub 和 GitLab 工作階段都有獨立的 [Worktree](/zh-hant/docs/worktrees) 和分支，平行改程式碼互不覆蓋。本機專案預設直接使用原資料夾：平行執行任務前，請先在輸入框勾選 **Worktree**。
 
 - **全面支援主流程式碼託管與本機儲存庫：** 同時支援 [GitHub](/zh-hant/docs/github)、[GitLab](/zh-hant/docs/gitlab) 與[本機專案](/zh-hant/docs/local-project)。
 - **自由混用不同 Agent：** 同一個工作區裡可以一邊用 Claude Code 做核心重構，一邊讓 Codex 補單元測試、Antigravity 調介面、Kimi Code 寫文件。

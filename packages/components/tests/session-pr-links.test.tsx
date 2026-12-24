@@ -10,10 +10,15 @@ import {
 } from '@lody/shared';
 
 import { MarkdownRenderer } from '../src/components/ai-gui/markdown-renderer';
-import { PrLinkProvider, type PrLinkTarget } from '../src/components/ai-gui/pr-link-context';
+import {
+  PrLinkProvider,
+  usePrLinkPanelOpener,
+  type PrLinkTarget,
+} from '../src/components/ai-gui/pr-link-context';
 import { SessionReadonlyContext } from '../src/components/ai-gui/session-readonly-context';
 import { SessionInfoBar } from '../src/components/sessions/session-info-bar';
 import {
+  canOpenPrTargetInApp,
   matchesPrTabUrl,
   resolveActivePrTab,
 } from '../src/components/sessions/pr-tab-target';
@@ -468,5 +473,82 @@ describe('active PR tab resolution and session isolation', () => {
     expect(matchesPrTabUrl(gitlabTab!, 42, 'org/team/app', 'https://gitlab.com')).toBe(false);
     // A GitHub URL (`prRepo` without `prBaseUrl`) must never match a GitLab tab.
     expect(matchesPrTabUrl(gitlabTab!, 42, 'org/team/app', undefined)).toBe(false);
+  });
+
+  it('respects prLinkOpenDestination preference while keeping explicit in-app panel opening available', async () => {
+    const githubTarget: PrLinkTarget = {
+      provider: 'github',
+      repoFullName: 'recall-org/Recall',
+      prNumber: 661,
+    };
+    expect(
+      canOpenPrTargetInApp(githubTarget, {
+        hasHostedGitHub: true,
+        canUseGitLabMrRpc: false,
+        prLinkOpenDestination: 'built-in',
+      })
+    ).toBe(true);
+    expect(
+      canOpenPrTargetInApp(githubTarget, {
+        hasHostedGitHub: true,
+        canUseGitLabMrRpc: false,
+        prLinkOpenDestination: 'browser',
+      })
+    ).toBe(false);
+
+    // When default destination is browser, primary click is NOT intercepted,
+    // while explicit panel opener (context menu) still opens the PR panel.
+    await initI18n();
+    const opened: PrLinkTarget[] = [];
+    let explicitOpener: (() => void) | null = null;
+    function Probe() {
+      explicitOpener = usePrLinkPanelOpener('https://github.com/recall-org/Recall/pull/661');
+      return createElement(MarkdownRenderer, {
+        text: 'See https://github.com/recall-org/Recall/pull/661',
+      });
+    }
+    container = document.createElement('div');
+    document.body.append(container);
+    root = createRoot(container);
+    await act(async () => {
+      root!.render(
+        createElement(
+          PrLinkProvider,
+          {
+            onOpenPrTab: (target) => opened.push(target),
+            canOpenPrTab: (target) =>
+              canOpenPrTargetInApp(target, {
+                hasHostedGitHub: true,
+                canUseGitLabMrRpc: false,
+                prLinkOpenDestination: 'browser',
+              }),
+            canForceOpenPrTab: (target) =>
+              canOpenPrTargetInApp(target, {
+                hasHostedGitHub: true,
+                canUseGitLabMrRpc: false,
+              }),
+          },
+          createElement(Probe)
+        )
+      );
+    });
+
+    const anchor = container.querySelector<HTMLAnchorElement>('a[href]')!;
+    const primaryClick = new MouseEvent('click', {
+      bubbles: true,
+      cancelable: true,
+      button: 0,
+    });
+    act(() => {
+      anchor.dispatchEvent(primaryClick);
+    });
+    expect(primaryClick.defaultPrevented).toBe(false);
+    expect(opened).toEqual([]);
+
+    expect(explicitOpener).not.toBeNull();
+    act(() => {
+      explicitOpener!();
+    });
+    expect(opened).toEqual([githubTarget]);
   });
 });

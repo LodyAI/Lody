@@ -25,7 +25,7 @@ use tokio::io::{AsyncReadExt, AsyncWriteExt, duplex};
 
 use crate::ClientStartConfig;
 use crate::e2ee::{ClientE2eeEngine, E2eeStateV2, PlaintextStubE2eeEngine};
-use crate::e2ee_runtime::{ROOST_WRITER_SEED, SIGN_MEMBER_TURN, turn_execution_content};
+use crate::e2ee_runtime::{ROOST_WRITER_OWNER, SIGN_MEMBER_TURN, turn_execution_content};
 use crate::host_bridge::ClientHostBridge;
 use crate::port::LodyClientPort;
 use crate::rooms::{DEFAULT_REMOTE_ID, session_roost_id};
@@ -106,7 +106,7 @@ impl ClientHostBridge for TestHostBridge {
 struct ConfigurableE2eeEngine {
     modes: Mutex<BTreeMap<WorkspaceId, WorkspaceSecurityMode>>,
     states: Mutex<BTreeMap<WorkspaceId, E2eeStateV2>>,
-    writer_seed_b64: String,
+    owner_b64: String,
     refresh_calls: AtomicUsize,
 }
 
@@ -115,7 +115,7 @@ impl ConfigurableE2eeEngine {
         Self {
             modes: Mutex::new(BTreeMap::new()),
             states: Mutex::new(BTreeMap::new()),
-            writer_seed_b64: STANDARD.encode([0x42u8; 32]),
+            owner_b64: STANDARD.encode([0x42u8; 32]),
             refresh_calls: AtomicUsize::new(0),
         }
     }
@@ -186,7 +186,7 @@ impl ClientE2eeEngine for ConfigurableE2eeEngine {
 
     async fn execute_s5_rpc(&self, method: &str, params: Value) -> PortResult<Value> {
         match method {
-            ROOST_WRITER_SEED => Ok(json!({ "seedB64": self.writer_seed_b64 })),
+            ROOST_WRITER_OWNER => Ok(json!({ "ownerB64": self.owner_b64 })),
             SIGN_MEMBER_TURN => {
                 let ws = WorkspaceId(
                     params["workspaceId"]
@@ -261,6 +261,7 @@ fn make_temp_dir(label: &str) -> std::path::PathBuf {
 #[derive(Clone)]
 enum WireSyncScenario {
     ConfirmedClean,
+    UnretiredPrimary,
     PendingOutbox,
     PausedWithUnrelatedBlockedRoom,
     WriteDenied403,
@@ -314,11 +315,39 @@ async fn confirm_room_upload_bounded_classifies_outcomes_and_retries_e2ee_catchu
                 };
                 let req_id = env.req_id;
                 let reply = match env.request {
+                    ClientRequest::RoostRead {
+                        query: RoostQuery::IndexScan { .. },
+                        ..
+                    } => {
+                        let mut rows = Vec::new();
+                        if matches!(scenario_clone, WireSyncScenario::UnretiredPrimary) {
+                            let record = json!({
+                                "logical_turn_id": "rejected",
+                                "physical_turn_id": "11".repeat(16),
+                                "sealed_hash": "22".repeat(32),
+                                "supersession_sealed": false
+                            });
+                            rows.push(json!({
+                                "key_b64": STANDARD.encode(b"burn:rejected"),
+                                "value_b64": STANDARD.encode(record.to_string()),
+                            }));
+                        }
+                        ServerMessage::Ok {
+                            req_id,
+                            data: RpcResult::DocSnapshot {
+                                tx_id: TxId(tx),
+                                room_tx_id: TxId(tx),
+                                value: serde_json::from_value(json!({"data":{"rows":rows}}))
+                                    .unwrap(),
+                            },
+                        }
+                    }
                     ClientRequest::SyncRooms { .. } => {
                         sync_calls += 1;
                         tx += 1;
                         match &scenario_clone {
                             WireSyncScenario::ConfirmedClean
+                            | WireSyncScenario::UnretiredPrimary
                             | WireSyncScenario::PendingOutbox
                             | WireSyncScenario::Unauthorized401
                             | WireSyncScenario::Retrying5xx
@@ -400,6 +429,7 @@ async fn confirm_room_upload_bounded_classifies_outcomes_and_retries_e2ee_catchu
                         _ => {
                             let status = match &scenario_clone {
                                 WireSyncScenario::ConfirmedClean
+                                | WireSyncScenario::UnretiredPrimary
                                 | WireSyncScenario::UnattributedBlockedRooms
                                 | WireSyncScenario::DirectProtectionBlockedUnknownKey => {
                                     RemoteStatus {
@@ -702,6 +732,17 @@ async fn confirm_room_upload_bounded_classifies_outcomes_and_retries_e2ee_catchu
     .await;
     assert_eq!(confirmed, RoostUploadOutcome::Confirmed);
 
+    let (held, _) = run_scenario(
+        &ws,
+        &sid,
+        &roost_room,
+        WireSyncScenario::UnretiredPrimary,
+        false,
+        None,
+    )
+    .await;
+    assert!(matches!(held, RoostUploadOutcome::OfflineOrTimeout { .. }));
+
     let (pending, _) = run_scenario(
         &ws,
         &sid,
@@ -961,18 +1002,18 @@ async fn confirm_room_upload_bounded_classifies_outcomes_and_retries_e2ee_catchu
         "RepoError::CryptoAuthFailed must return WriteBlocked(403) even if remote_status is Retrying: {crypto_auth_err:?}"
     );
 
-    // Plaintext stub engine must also provide a stable Roost writer seed across calls.
+    // Plaintext stub engine must also provide a stable Roost owner across calls.
     let stub = PlaintextStubE2eeEngine::new();
     let s1 = stub
-        .execute_s5_rpc(ROOST_WRITER_SEED, json!({}))
+        .execute_s5_rpc(ROOST_WRITER_OWNER, json!({}))
         .await
-        .expect("seed 1");
+        .expect("owner 1");
     let s2 = stub
-        .execute_s5_rpc(ROOST_WRITER_SEED, json!({}))
+        .execute_s5_rpc(ROOST_WRITER_OWNER, json!({}))
         .await
-        .expect("seed 2");
-    assert_eq!(s1["seedB64"], s2["seedB64"]);
-    let owner = derive_owner_hex_from_seed(s1["seedB64"].as_str().expect("str")).expect("owner");
+        .expect("owner 2");
+    assert_eq!(s1["ownerB64"], s2["ownerB64"]);
+    let owner = roost_owner_hex(s1["ownerB64"].as_str().expect("str")).expect("owner");
     assert_eq!(owner.len(), 64);
 }
 
@@ -1591,10 +1632,10 @@ async fn atomic_write_and_seal_roost_turn_extracts_sealed_hash_fresh_replay_and_
             ClientOptions::default(),
         );
         let ns = repo_client.namespace(&ws.0, loro_repo_client::NamespaceConfig::default());
-        let seed_b64 = STANDARD.encode([0x42u8; 32]);
+        let owner_b64 = STANDARD.encode([0x42u8; 32]);
         let key_b64 = roost_binding_key_b64("message", "u-1", "primary");
         let env = build_lody_message_envelope("u-1", "primary", &json!({ "id": "u-1" }));
-        let res = atomic_write_and_seal_roost_turn(&ns, ws, sid, &seed_b64, &key_b64, &env).await;
+        let res = atomic_write_and_seal_roost_turn(&ns, ws, sid, &owner_b64, &key_b64, &env).await;
         srv.abort();
         res
     }

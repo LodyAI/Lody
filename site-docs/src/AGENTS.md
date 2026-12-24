@@ -10,7 +10,7 @@ Root `AGENTS.md` and `site-docs/AGENTS.md` also apply.
   file routes in `src/routes/**`, and shared route/page adapters in
   `src/site-pages/**`. Do not add new route logic under `app/`; `app/` is CSS-only.
   `__root.tsx` is on every URL — keep page-only CSS (`pricing.css`, `legal.css`)
-  and docs preview side effects (`pierre-diffs-web-components`) on the pages
+  and docs preview side effects (`pierre-diffs-element`) on the pages
   that need them. Shared-head gtag waits for `window.load`; do not preload the
   nav logo from this document (it is not the LCP element).
 - `src/routes/**` maps URLs to TanStack routes. Keep route files thin: define

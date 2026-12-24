@@ -27,7 +27,7 @@ Open **Settings → Git integrations → GitHub → Manage** to open the Lody Gi
 
 ### 2. Add repositories to your workspace
 
-Return to Lody. Authorized repositories appear under **Repositories available to add to workspace** — add the ones this workspace needs.
+Return to Lody. Authorized repositories appear under **Authorized Repositories** — add the ones this workspace needs.
 
 One repository can be shared across multiple Lody workspaces; once authorized by the GitHub App, other workspaces can add it directly without reinstalling.
 
@@ -80,7 +80,7 @@ Once a repository is selected, type `@` in the composer and choose **Issues** or
 <SessionActionSpotlightPreview locale="en" target="create-pr" />
 
 - **Create PR:** Use **Create PR** from the session action bar once your branch has commits. If you work on a branch that already has a GitHub PR, Lody detects and links it automatically.
-- **In-app PR Review panel:** Click the PR badge at the top of a linked session — or any GitHub PR link inside chat messages, PR descriptions, comments, or Markdown previews — to inspect the title, description, commits, diff, live CI checks, and reviews inside Lody. Opening a PR link from another repository views it without binding it to the current session.
+- **In-app PR Review panel:** Click the PR badge at the top of a linked session — or any GitHub PR link inside chat messages, PR descriptions, comments, or Markdown previews — to inspect the title, description, commits, diff, live CI checks, and reviews inside Lody. Opening a PR link from another repository views it without binding it to the current session, falling back to local `gh` credentials on your machine or public GitHub read access when the repository is not linked to your workspace. You can choose whether PR links open in the **PR panel** or your **Default browser** under **Settings → General → Pull request links**.
 - **PR lifecycle actions:** Mark drafts **Ready for review**, merge eligible PRs directly from Lody, and optionally delete the remote branch after merge.
 - **Commit & Push & Fix PR Comments:** After an agent turn on a PR-linked session, Lody checks for uncommitted changes or unpushed commits so you can trigger **Commit & Push** in one click, or click **Fix PR Comments** to send unresolved review feedback back to the agent.
 

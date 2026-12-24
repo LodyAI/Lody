@@ -1,9 +1,10 @@
-import { mkdirSync, readdirSync, readFileSync, statSync, writeFileSync } from 'node:fs';
+import { mkdirSync, readFileSync, statSync, writeFileSync } from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { parse as parseYaml } from 'yaml';
+import { isBlogGuideSource } from '../lib/site-url.mjs';
 import { LLMS_ANSWERS } from './llms-answers.mjs';
-import { absoluteSiteUrl, SITE_LOCALES, slugFromMdxFile } from './site-paths.mjs';
+import { absoluteSiteUrl, listMdxFiles, SITE_LOCALES, slugFromMdxFile } from './site-paths.mjs';
 
 const packageRoot = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 const publicDir = path.join(packageRoot, 'public');
@@ -12,19 +13,6 @@ const blogRoot = path.join(packageRoot, 'content', 'blog', 'en');
 
 const PRODUCT_DESCRIPTION =
   'Lody is a team workspace for running AI coding agents in parallel with isolated Git worktrees, live diff review, GitHub integration, and mobile access.';
-
-function listMdxFiles(dir) {
-  const files = [];
-  for (const entry of readdirSync(dir, { withFileTypes: true })) {
-    const entryPath = path.join(dir, entry.name);
-    if (entry.isDirectory()) {
-      files.push(...listMdxFiles(entryPath));
-    } else if (entry.isFile() && entry.name.endsWith('.mdx')) {
-      files.push(entryPath);
-    }
-  }
-  return files.sort((a, b) => a.localeCompare(b));
-}
 
 function parseMdxFile(file) {
   const source = readFileSync(file, 'utf8');
@@ -111,11 +99,12 @@ function blogEntries() {
     .map((file) => {
       const { frontmatter, body } = parseMdxFile(file);
       if (frontmatter.draft === true) return null;
-      const slug = path.basename(file, '.mdx');
+      const slug = slugFromMdxFile(file, blogRoot);
       return {
         title: requireString(frontmatter.title, 'title', file),
         description: requireString(frontmatter.description, 'description', file),
         sitePath: `/blog/${slug}`,
+        guide: isBlogGuideSource(path.relative(blogRoot, file).split(path.sep).join('/')),
         body,
       };
     })
@@ -129,7 +118,10 @@ function normalizeMdx(body) {
     .replace(/<Callout\b[^>]*>\s*/gu, '')
     .replace(/\s*<\/Callout>/gu, '')
     .replace(/\]\((\/[^)\s]+)\)/gu, (_match, href) => `](${absoluteSiteUrl(href)})`)
-    .replace(/src="(\/[^"]+)"/gu, (_match, href) => `src="${absoluteSiteUrl(href)}"`)
+    .replace(
+      /(src|poster)="(\/[^"]+)"/gu,
+      (_match, attr, href) => `${attr}="${absoluteSiteUrl(href)}"`
+    )
     .replace(/https:\/\/lody\.ai\/[A-Za-z0-9%_./#-]*/gu, (href) => {
       const url = new URL(href);
       return absoluteSiteUrl(`${url.pathname}${url.search}${url.hash}`);
@@ -168,6 +160,8 @@ function assertAnswerLinksExist(docs) {
 validateDocsMetadata();
 const docs = docsEntries();
 const blog = blogEntries();
+const guides = blog.filter((entry) => entry.guide);
+const teamPosts = blog.filter((entry) => !entry.guide);
 assertAnswerLinksExist(docs);
 
 const llms = `# Lody
@@ -197,7 +191,8 @@ ${LLMS_ANSWERS.map(renderAnswer).join('\n\n')}
 
 ## Blog Posts
 
-${blog.map(renderLink).join('\n')}
+${teamPosts.map(renderLink).join('\n')}
+${guides.length ? `\n## Guides\n\n${guides.map(renderLink).join('\n')}\n` : ''}
 
 ## External Links
 

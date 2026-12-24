@@ -3,8 +3,8 @@ import { CircleDot, GitPullRequest } from 'lucide-react';
 import { useTranslation } from 'react-i18next';
 import * as stylex from '@stylexjs/stylex';
 import { cn } from '@lody/views/lib/cn';
-import { visuallyHidden } from './surface';
 import { themeFontWeight } from '../../style/theme-scale.stylex';
+import { MARKDOWN_DOM } from './markdown-selection-copy';
 
 const styles = stylex.create({
   chip: {
@@ -87,38 +87,45 @@ export function markdownLinkText(children: ReactNode): string {
   return text;
 }
 
-/**
- * The inline body of a GitHub pull request / issue link: `[icon] owner/repo #123`.
- * The icon names the kind (pull request or issue); the kind is also spoken to
- * screen readers. The caller keeps the `<a>` (and its in-app PR interception)
- * and styles it as a link-blue chip (`markdown-reference-chip` in
- * `style/index.css`); this only replaces the link text.
- */
-export function GitHubReferenceChip({
+function GitHubReferenceChip({
   reference,
   className,
 }: {
   reference: GitHubReference;
   className?: string;
 }) {
+  const KindIcon = reference.kind === 'pull' ? GitPullRequest : CircleDot;
+  return (
+    <span
+      {...{ [MARKDOWN_DOM.githubReferenceAttr]: reference.kind }}
+      className={cn(stylex.props(styles.chip).className, className)}
+    >
+      {/* Keep the icon out of baseline alignment so the text supplies the inline baseline. */}
+      <KindIcon {...stylex.props(styles.glyph)} aria-hidden="true" />
+      <span {...stylex.props(styles.label)}>{`${reference.owner}/${reference.repo}`}</span>
+      <span {...stylex.props(styles.number)}>{`#${reference.number}`}</span>
+    </span>
+  );
+}
+
+/**
+ * Pair a GitHub reference chip's inline body (`[icon] owner/repo #123`) with
+ * the outer `<a>`'s accessible `aria-label` (`PR owner/repo#123` / `Issue owner/repo#123`).
+ * Keeping the chip body module-private prevents callers from rendering the icon-only
+ * chip without its accessible label, while avoiding hidden text nodes that leak into
+ * clipboard copies, quotes, and table exports.
+ */
+export function useGitHubReferenceChip(
+  reference: GitHubReference,
+  className?: string
+): { readonly ariaLabel: string; readonly content: ReactNode } {
   const { t } = useTranslation();
   const kindLabel =
     reference.kind === 'pull'
       ? t('sessions.githubReference.pullRequest', 'PR')
       : t('sessions.githubReference.issue', 'Issue');
-  const KindIcon = reference.kind === 'pull' ? GitPullRequest : CircleDot;
-  return (
-    <span
-      data-github-reference={reference.kind}
-      className={cn(stylex.props(styles.chip).className, className)}
-    >
-      {/* Keep the icon out of baseline alignment so the text supplies the inline baseline. */}
-      <KindIcon {...stylex.props(styles.glyph)} aria-hidden="true" />
-      <span {...stylex.props(visuallyHidden.hidden)}>{kindLabel} </span>
-      <span {...stylex.props(styles.label)}>
-        {reference.owner}/{reference.repo}
-      </span>
-      <span {...stylex.props(styles.number)}>#{reference.number}</span>
-    </span>
-  );
+  return {
+    ariaLabel: `${kindLabel} ${reference.owner}/${reference.repo}#${reference.number}`,
+    content: <GitHubReferenceChip reference={reference} className={className} />,
+  };
 }

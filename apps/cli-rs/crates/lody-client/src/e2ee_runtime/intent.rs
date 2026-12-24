@@ -33,8 +33,8 @@ use std::sync::atomic::Ordering;
 pub(crate) const SIGN_MEMBER_TURN: &str = "lodyInternal/signMemberTurn";
 /// Internal engine method: sign a permission answer.
 pub(crate) const SIGN_PERMISSION_RESPONSE: &str = "lodyInternal/signPermissionResponse";
-/// Internal engine method: this installation's Roost writer seed (base64, 32 bytes).
-pub(crate) const ROOST_WRITER_SEED: &str = "lodyInternal/roostWriterSeed";
+/// Internal engine method: this installation's public Roost owner ID (base64, 32 bytes).
+pub(crate) const ROOST_WRITER_OWNER: &str = "lodyInternal/roostWriterOwner";
 
 const LEGACY_ROOST_WRITER_SEED_FILE: &str = "roost_writer_seed.bin";
 const ROOST_WRITER_SEED_PREFIX: &str = "roost_writer_seed.";
@@ -114,7 +114,7 @@ impl Drop for TempFileGuard {
     }
 }
 
-/// RAII logout fence preventing any concurrent `ROOST_WRITER_SEED` (whether started before
+/// RAII logout fence preventing any concurrent `ROOST_WRITER_OWNER` (whether started before
 /// logout or mid-logout) from recreating a deleted writer seed or restoring `last_bound_account_id`.
 ///
 /// Uses `SeqCst` ordering on both atomics so ARM64/weak-memory targets observe a strict total order:
@@ -130,6 +130,7 @@ impl<'a> LogoutFenceGuard<'a> {
     pub(super) fn enter(engine: &'a LoroE2eeRuntimeEngine) -> Self {
         engine.logout_in_progress.fetch_add(1, Ordering::SeqCst);
         engine.logout_gen.fetch_add(1, Ordering::SeqCst);
+        engine.private_rings.lock().clear();
         Self { engine }
     }
 
@@ -244,10 +245,10 @@ impl LoroE2eeRuntimeEngine {
         let reply = match method {
             SIGN_MEMBER_TURN => self.internal_sign_turn(params).await,
             SIGN_PERMISSION_RESPONSE => self.internal_sign_permission(params).await,
-            ROOST_WRITER_SEED => self
-                .roost_writer_seed_b64()
+            ROOST_WRITER_OWNER => self
+                .roost_writer_owner_b64()
                 .await
-                .map(|seed| json!({ "seedB64": seed })),
+                .map(|owner| json!({ "ownerB64": owner })),
             _ => return None,
         };
         Some(reply)
@@ -324,7 +325,7 @@ impl LoroE2eeRuntimeEngine {
     }
 
     /// Best-effort non-blocking cache of the locally known account ID so a cold-started session
-    /// that unlocks or signs without invoking `ROOST_WRITER_SEED` still knows which scoped
+    /// that unlocks or signs without invoking `ROOST_WRITER_OWNER` still knows which scoped
     /// writer seed to delete if the host clears auth tokens before `e2ee.lock(logout)`.
     /// Strictly synchronous: never triggers network I/O or JWT exchange on offline-capable paths.
     pub(super) fn refresh_bound_account_id(&self) {
@@ -388,13 +389,17 @@ impl LoroE2eeRuntimeEngine {
         Ok(ANONYMOUS_ACCOUNT_SCOPE.to_string())
     }
 
-    /// One Ed25519 Roost writer seed per `(serverId, accountId)`, created atomically on first use
-    /// inside the client's scoped data directory under the async `seed_lock` fence.
+    /// The public Roost owner ID of this `(serverId, accountId)`.
+    ///
+    /// The scoped file still stores the 32-byte value that wire v1 used as an Ed25519 seed, and
+    /// the owner stays its public key, so turns written before wire v2 keep their owner. The
+    /// stored value itself must never be used as an owner: every frame publishes its owner.
+    /// The file is created atomically on first use under the async `seed_lock` fence.
     /// Account resolution runs strictly OUTSIDE `seed_lock` and is fenced against both
     /// `logout_in_progress` and `logout_gen` (`SeqCst`) so a slow/hung network lookup or a call
     /// entering mid-logout never blocks logout, recreates a deleted seed, or re-populates
     /// `last_bound_account_id`.
-    async fn roost_writer_seed_b64(&self) -> PortResult<String> {
+    async fn roost_writer_owner_b64(&self) -> PortResult<String> {
         let dir = self.seed_data_dir().ok_or_else(|| {
             PortError::new(
                 PortErrorKind::Unavailable,
@@ -421,7 +426,8 @@ impl LoroE2eeRuntimeEngine {
         *self.last_bound_account_id.write() = Some(account_id.clone());
         let server_id = self.control_backend.profile().server_id.as_str();
         let filename = scoped_roost_writer_seed_filename(server_id, &account_id);
-        load_or_create_seed(&dir.join(filename)).map(|seed| STANDARD.encode(seed))
+        load_or_create_seed(&dir.join(filename))
+            .map(|seed| STANDARD.encode(crate::rpc::legacy_roost_owner(&seed)))
     }
 
     /// Removes candidate per-`(serverId, accountId)` Roost writer seed files, legacy
@@ -578,6 +584,19 @@ fn remove_scoped_seed_files_in_dir(
     }
 }
 
+// Android's app sandbox denies hard links even within the app's private directory.
+// Preserve atomic, first-writer-wins publication without replacing a concurrent seed.
+#[cfg(target_os = "android")]
+fn publish_seed(tmp: &Path, path: &Path) -> std::io::Result<()> {
+    use rustix::fs::{CWD, RenameFlags, renameat_with};
+    renameat_with(CWD, tmp, CWD, path, RenameFlags::NOREPLACE).map_err(Into::into)
+}
+
+#[cfg(not(target_os = "android"))]
+fn publish_seed(tmp: &Path, path: &Path) -> std::io::Result<()> {
+    std::fs::hard_link(tmp, path)
+}
+
 fn load_or_create_seed(path: &Path) -> PortResult<[u8; 32]> {
     let io_err = |err: std::io::Error| {
         PortError::new(
@@ -632,8 +651,7 @@ fn load_or_create_seed(path: &Path) -> PortResult<[u8; 32]> {
             file.sync_all().map_err(io_err)?;
         }
 
-        // Atomic placement: a concurrent first use keeps whichever seed linked first.
-        match std::fs::hard_link(&tmp, path) {
+        match publish_seed(&tmp, path) {
             Ok(()) => {
                 #[cfg(unix)]
                 if let Some(parent) = path.parent()
@@ -756,6 +774,17 @@ mod tests {
             .filter(|e| e.file_name().to_string_lossy().ends_with(".tmp"))
             .collect();
         assert!(leftover_tmp.is_empty(), "no temp files may remain");
+
+        // A second publisher that already staged its seed must never replace the winner.
+        let staged = dir.join("loser.tmp");
+        let mut other = first;
+        other[0] ^= 1;
+        std::fs::write(&staged, other).unwrap();
+        assert_eq!(
+            publish_seed(&staged, &path).unwrap_err().kind(),
+            std::io::ErrorKind::AlreadyExists
+        );
+        assert_eq!(load_or_create_seed(&path).unwrap(), first);
 
         // Corrupt seed file (wrong length) must fail closed.
         let corrupt = dir.join("corrupt_seed.bin");

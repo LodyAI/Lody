@@ -5,7 +5,6 @@ import { PlatformContext } from '@lody/platform/react';
 import type { ConversationMessage, SessionMeta } from '@lody/shared';
 import { ChatShareImageDialog } from '@/components/sessions/chat-share-image-dialog';
 import { ForceMobileLayoutProvider } from '@/hooks/use-mobile';
-import { PlaintextCopyConfirmationView } from '@/hooks/use-plaintext-copy';
 import type { ShareCardImageRequest } from '@/lib/share-card-images';
 
 /**
@@ -35,11 +34,6 @@ const meta = {
 
 export default meta;
 type Story = StoryObj<typeof meta>;
-
-export const DecryptedCopyConfirmation: Story = {
-  args: { open: true, onOpenChange: () => {}, session: null, messages: [] },
-  render: () => <PlaintextCopyConfirmationView open onAnswer={() => {}} />,
-};
 
 // Synthetic fixtures only — never real transcripts.
 const multiTurnMessages: ConversationMessage[] = [

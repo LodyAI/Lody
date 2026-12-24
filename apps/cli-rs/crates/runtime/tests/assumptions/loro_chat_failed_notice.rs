@@ -532,6 +532,15 @@ async fn loro_config_rejections_persist_visible_chat_failed_without_secrets_or_c
     let secret_key_val = "sk-live-secret-99999999";
 
     let hub = LoroEngineHub::open_dir(&data_dir, mid.clone()).expect("open hub");
+    // The first Machine Flock sync has completed.
+    lody_ports::DataPlaneSyncPort::mark_remote_room_bootstrapped(
+        &*hub,
+        &ws,
+        &lody_ports::DataPlaneRoom::FlockDoc {
+            flock_doc_id: format!("{}:mf:{}", ws.0, mid.0),
+        },
+    )
+    .expect("mark first sync");
     let project = FlockProjectStore::local(Arc::clone(&hub))
         .register_project("chat-failed-proj", &project_dir)
         .expect("register project");
@@ -849,7 +858,7 @@ async fn loro_config_rejections_persist_visible_chat_failed_without_secrets_or_c
     hub.suspend_storage().await.expect("suspend hub");
     drop(hub);
 
-    let reopened_hub = LoroEngineHub::open_dir(&data_dir, mid.clone()).expect("reopen");
+    let reopened_hub = reopen_hub(&data_dir, mid.clone()).await;
     let reopened_acp = Arc::new(CapturingAcpState::default());
     let reopened_runtime = build_notice_runtime(
         &reopened_hub,
@@ -1273,14 +1282,8 @@ async fn create_history_replay_preserves_first_turn_queue_and_non_duplicate_boun
         .unwrap();
         runtime.notify_data_plane_room_changed(&ws, &DataPlaneRoom::Doc { doc_id });
     }
-    assert_eq!(
-        wait_for_loro_turn_terminal(&hub, &ws, sid_multi, "u_m1").await,
-        "handled"
-    );
-    assert_eq!(
-        wait_for_loro_turn_terminal(&hub, &ws, sid_multi, "u_m2").await,
-        "handled"
-    );
+    // The three turns run back to back, so only the last one is certain to be observed as the
+    // last handled turn; the earlier two are checked in the history below.
     assert_eq!(
         wait_for_loro_turn_terminal(&hub, &ws, sid_multi, "q3").await,
         "handled"
@@ -1297,6 +1300,14 @@ async fn create_history_replay_preserves_first_turn_queue_and_non_duplicate_boun
     let multi_entries = hub
         .read_loro_session_history_entries(&ws, sid_multi)
         .expect("read multi entries");
+    for turn_id in ["u_m1", "u_m2"] {
+        assert!(
+            multi_entries
+                .iter()
+                .any(|e| e["id"] == turn_id && e["status"] == "handled"),
+            "{turn_id} must be handled: {multi_entries:?}"
+        );
+    }
     assert!(
         !multi_entries.iter().any(|e| {
             matches!(
@@ -1578,7 +1589,7 @@ async fn loro_handover_replays_ts_visible_user_and_delivered_history_across_rest
     hub.suspend_storage().await.expect("suspend hub");
     drop(hub);
 
-    let hub2 = LoroEngineHub::open_dir(&data_dir, mid.clone()).expect("reopen 1");
+    let hub2 = reopen_hub(&data_dir, mid.clone()).await;
     let acp2 = Arc::new(CapturingAcpState::default());
     let rt2 = build_notice_runtime(
         &hub2,
@@ -1681,7 +1692,7 @@ async fn loro_handover_replays_ts_visible_user_and_delivered_history_across_rest
     hub2.suspend_storage().await.expect("suspend hub2");
     drop(hub2);
 
-    let hub3 = LoroEngineHub::open_dir(&data_dir, mid).expect("reopen 2");
+    let hub3 = reopen_hub(&data_dir, mid).await;
     let acp3 = Arc::new(CapturingAcpState::default());
     let rt3 = build_notice_runtime(
         &hub3,

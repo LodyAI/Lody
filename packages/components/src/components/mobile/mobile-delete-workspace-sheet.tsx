@@ -3,7 +3,6 @@ import { useKeyboardAwareSheet } from '@/hooks/use-keyboard-aware-scroll-into-vi
 import { useEffect, useState } from 'react';
 import { useTranslation } from 'react-i18next';
 import { AlertTriangle, X } from 'lucide-react';
-import { Spinner } from '@lody/ui/spinner';
 import * as stylex from '@stylexjs/stylex';
 
 import { Drawer, DrawerClose, DrawerContent, DrawerDescription, DrawerTitle } from '@/ui/drawer';
@@ -135,7 +134,6 @@ export function MobileDeleteWorkspaceSheet({
   const keyboard = useKeyboardAwareSheet({ chromeHeight: '9rem' });
   const maxHeight = useFoldAwareSheetHeight(92, true);
   const [confirmText, setConfirmText] = useState('');
-  const [isDeleting, setIsDeleting] = useState(false);
 
   /* Reset typed confirmation whenever the sheet closes — opening
      again on a different workspace shouldn't carry the old typed
@@ -143,22 +141,15 @@ export function MobileDeleteWorkspaceSheet({
   useEffect(() => {
     if (!open) {
       setConfirmText('');
-      setIsDeleting(false);
     }
   }, [open]);
 
-  const canDelete = confirmText === workspaceName && !isDeleting;
+  const canDelete = confirmText === workspaceName;
 
-  const handleDelete = async () => {
+  const handleDelete = () => {
     if (!canDelete) return;
-    setIsDeleting(true);
-    try {
-      await onConfirm();
-    } finally {
-      setIsDeleting(false);
-      onOpenChange(false);
-      setConfirmText('');
-    }
+    onOpenChange(false);
+    void onConfirm();
   };
 
   return (
@@ -191,7 +182,6 @@ export function MobileDeleteWorkspaceSheet({
               <button
                 type="button"
                 aria-label={t('common.close', 'Close')}
-                disabled={isDeleting}
                 {...stylex.props(
                   sheetSurface.iconButton,
                   sheetSurface.iconButtonRight,
@@ -233,7 +223,6 @@ export function MobileDeleteWorkspaceSheet({
                   'workspace.danger.deleteWorkspace.inputPlaceholder',
                   'Enter workspace name'
                 )}
-                disabled={isDeleting}
                 autoCapitalize="none"
                 autoCorrect="off"
                 spellCheck={false}
@@ -242,7 +231,7 @@ export function MobileDeleteWorkspaceSheet({
                 onKeyDown={(event) => {
                   if (event.key === 'Enter' && canDelete) {
                     event.preventDefault();
-                    void handleDelete();
+                    handleDelete();
                   }
                 }}
               />
@@ -255,7 +244,6 @@ export function MobileDeleteWorkspaceSheet({
               variant="secondary"
               {...stylex.props(styles.action)}
               onClick={() => onOpenChange(false)}
-              disabled={isDeleting}
             >
               {t('common.cancel', 'Cancel')}
             </Button>
@@ -263,20 +251,10 @@ export function MobileDeleteWorkspaceSheet({
               type="button"
               variant="destructive"
               {...stylex.props(styles.action)}
-              onClick={() => void handleDelete()}
+              onClick={handleDelete}
               disabled={!canDelete}
             >
-              {isDeleting ? (
-                <>
-                  <Spinner
-                    diameter="calc(var(--spacing) * 3.5)"
-                    {...stylex.props(styles.busyMark)}
-                  />
-                  {t('common.processing', 'Processing...')}
-                </>
-              ) : (
-                t('workspace.danger.deleteWorkspace.confirmButton', 'Delete')
-              )}
+              {t('workspace.danger.deleteWorkspace.confirmButton', 'Delete')}
             </Button>
           </div>
         </div>

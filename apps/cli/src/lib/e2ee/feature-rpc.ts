@@ -31,6 +31,7 @@ export function makeEncryptedFeatureAuthorization(options: {
   /** Every local project a session's execution can reach, resolved on this machine. */
   resolveSessionExecutionScope?: (sessionId: string) => Promise<readonly string[]>;
   /** The verified signer's account and execution identity, from the ledger. */
+  privateAccess?: (session: string, requester: string) => Effect.Effect<boolean, unknown>;
   requesterIdentity?: (
     requesterDevice: string
   ) => Effect.Effect<EncryptedFeatureRequester | undefined, unknown>;
@@ -46,6 +47,11 @@ export function makeEncryptedFeatureAuthorization(options: {
       boundProjectId?: string,
       requireFresh = false
     ) {
+      if (
+        sessionId.startsWith('ps1_') &&
+        (!options.privateAccess || !(yield* options.privateAccess(sessionId, requester)))
+      )
+        return { _tag: 'Denied' as const, reason: 'not-authorized' as const };
       if (!resolveSessionExecutionScope)
         return { _tag: 'Denied' as const, reason: 'not-authorized' as const };
       const scope = yield* Effect.tryPromise({
@@ -100,6 +106,13 @@ export function makeEncryptedFeatureAuthorization(options: {
         catch: (cause) => cause,
       }).pipe(Effect.orElseSucceed(() => undefined));
       if (!target) return { _tag: 'Denied' as const, reason: 'not-authorized' as const };
+      for (const id of [sessionId, target.rootSessionId]) {
+        if (
+          id.startsWith('ps1_') &&
+          (!options.privateAccess || !(yield* options.privateAccess(id, requester)))
+        )
+          return { _tag: 'Denied' as const, reason: 'not-authorized' as const };
+      }
       const editing = yield* authorization.authorizeExecution(
         workspaceId,
         requester,

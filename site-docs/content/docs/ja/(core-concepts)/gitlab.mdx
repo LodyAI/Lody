@@ -51,7 +51,7 @@ Lody は選択したマシン上の 4 つのローカルソースから GitLab �
 **Add instance**（または既存行の **Configure**）をクリックして以下を設定します。
 
 - **Base URL：** 例 `https://gitlab.com`、`https://git.corp.internal:8443`、`https://corp.example.com/gitlab`
-- **SSH hosts / aliases：** 同じサーバーにマッピングされる追加の SSH ホスト名または `~/.ssh/config` の `Host` エイリアス
+- **SSH host aliases：** 同じサーバーにマッピングされる追加の SSH ホスト名または `~/.ssh/config` の `Host` エイリアス
 - **Authentication mode：** `auto`（デフォルト）、`pat`、`env`、または `cli`
 - **Custom environment variable：** `env` または `auto` 使用時の任意の環境変数名
 - **TLS options：** 社内 CA PEM バンドルのパス、または社内開発サーバー向けのインスタンス単位 TLS 検証スキップ
@@ -136,11 +136,11 @@ lody git-host list --probe
 
 ### Git リモートで `~/.ssh/config` の SSH エイリアスを使っています。Lody は認識できますか？
 
-はい。自動検出機能が `~/.ssh/config` の `Host` と `HostName` の対応を自動で読み込みます。また **SSH hosts**（CLI では `--ssh-host`）で追加のエイリアスを指定すれば、`git@corp-gitlab:platform/team/app.git` のようなリモートも GitLab Base URL へ正確にマッピングされます。
+はい。自動検出機能が `~/.ssh/config` の `Host` と `HostName` の対応を自動で読み込みます。また **SSH host aliases**（CLI では `--ssh-host`）で追加のエイリアスを指定すれば、`git@corp-gitlab:platform/team/app.git` のようなリモートも GitLab Base URL へ正確にマッピングされます。
 
 ### 社内 GitLab がプライベート CA 証明書を使っている場合はどうすればよいですか？
 
-**CA certificate file**（`lody git-host add` では `--ca-file /path/to/ca.pem`）に PEM 証明書バンドルのパスを指定してください。TLS 検証をグローバルに無効化することなく、その GitLab インスタンスに限定して CA バンドルを信頼できます。
+**Custom CA certificate file (PEM)**（`lody git-host add` では `--ca-file /path/to/ca.pem`）に PEM 証明書バンドルのパスを指定してください。TLS 検証をグローバルに無効化することなく、その GitLab インスタンスに限定して CA バンドルを信頼できます。
 
 ## 次のステップ
 

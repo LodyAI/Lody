@@ -91,7 +91,12 @@ async function loadRuntimeModules(options = {}) {
     electron: electronMock,
     './app-server-host-handlers': await import('./app-server-host-handlers.ts'),
     '@lody/shared/node/process': {
-      nodeProcessLive: { kill() {}, spawnSync: () => ({ status: 1 }) },
+      nodeProcessLive: { kill() {} },
+      runCommandTextLegacy:
+        options.runCommandTextLegacy ??
+        (async () => {
+          throw new Error('unexpected version probe')
+        }),
       startProcessLegacy:
         options.startProcessLegacy ??
         (() => {
@@ -102,13 +107,7 @@ async function loadRuntimeModules(options = {}) {
     '../app-server-cutover-switch': {
       initAppServerCutoverSwitch: () => ({
         enabled: false,
-        source: 'default',
-        modules: {
-          workspaceMeta: false,
-          roostSessions: false,
-          todayBridge: false,
-          e2eeRuntime: false
-        }
+        source: 'default'
       })
     },
     '../platform': {
@@ -123,7 +122,9 @@ async function loadRuntimeModules(options = {}) {
     './app-server-host-control': hostExports,
     './native-encrypted-workspaces': {
       onNativeBridgeEpochEvent: () => () => {}
-    }
+    },
+    '../../shared/rust-e2ee-incompatibility':
+      await import('../../shared/rust-e2ee-incompatibility.ts')
   })
 
   return { discovery: discoveryExports, runtime: runtimeExports, mgr: mgrExports }
@@ -286,13 +287,7 @@ void test('AppServerRuntime is a zero-cost no-op when cutover switch is disabled
   const rt = new runtime.AppServerRuntime({
     getCutoverSwitch: () => ({
       enabled: false,
-      source: 'default',
-      modules: {
-        workspaceMeta: false,
-        roostSessions: false,
-        todayBridge: false,
-        e2eeRuntime: false
-      }
+      source: 'default'
     }),
     discoverEndpoint: () => {
       discoverCalls += 1
@@ -342,13 +337,7 @@ void test('AppServerRuntime wires bridge manager, host control, monotonic access
   const rt = new runtime.AppServerRuntime({
     getCutoverSwitch: () => ({
       enabled: true,
-      source: 'setting',
-      modules: {
-        workspaceMeta: true,
-        roostSessions: true,
-        todayBridge: true,
-        e2eeRuntime: true
-      }
+      source: 'setting'
     }),
     discoverEndpoint: () => ({
       status: 'ready',
@@ -555,8 +544,7 @@ void test('R4 coalesces concurrent start() calls and preserves Stable zero-expos
   const rt = new AppServerRuntime({
     getCutoverSwitch: () => ({
       enabled: true,
-      source: 'env_override',
-      modules: { workspaceMeta: true, roostSessions: true, todayBridge: true, e2eeRuntime: true }
+      source: 'env_override'
     }),
     discoverEndpoint: () => {
       discoverCount += 1
@@ -626,13 +614,7 @@ void test('R4 coalesces concurrent start() calls and preserves Stable zero-expos
   const stableRt = new AppServerRuntime({
     getCutoverSwitch: () => ({
       enabled: false,
-      source: 'default',
-      modules: {
-        workspaceMeta: false,
-        roostSessions: false,
-        todayBridge: false,
-        e2eeRuntime: false
-      }
+      source: 'default'
     }),
     discoverEndpoint: () => {
       stableTouched = true
@@ -669,8 +651,7 @@ void test('R4 2A graceful hot-handoff shuts down old idle server and spawns new 
   const idleRt = new AppServerRuntime({
     getCutoverSwitch: () => ({
       enabled: true,
-      source: 'env_override',
-      modules: { workspaceMeta: true, roostSessions: true, todayBridge: true, e2eeRuntime: true }
+      source: 'env_override'
     }),
     resolveAppServerBinary: () => '/usr/local/bin/lody-app-server',
     queryBinaryVersion: () => '0.3.0',
@@ -768,8 +749,7 @@ void test('R4 2A graceful hot-handoff shuts down old idle server and spawns new 
   const busyRt = new AppServerRuntime({
     getCutoverSwitch: () => ({
       enabled: true,
-      source: 'env_override',
-      modules: { workspaceMeta: true, roostSessions: true, todayBridge: true, e2eeRuntime: true }
+      source: 'env_override'
     }),
     resolveAppServerBinary: () => '/usr/local/bin/lody-app-server',
     queryBinaryVersion: () => '0.3.0',
@@ -827,6 +807,160 @@ void test('R4 2A graceful hot-handoff shuts down old idle server and spawns new 
   await busyRt.createShutdownResource().close()
 })
 
+void test('target version sidecar drives nightly upgrade hand-off for older version and skips equal version', async () => {
+  const {
+    runtime: { AppServerRuntime }
+  } = await loadRuntimeModules()
+  const binDir = mkdtempSync(join(tmpdir(), 'lody-app-server-ver-'))
+  try {
+    const binaryPath = join(binDir, 'lody-app-server')
+    // Non-executable stub proves the sidecar file is read without spawning the binary.
+    writeFileSync(binaryPath, 'not-executable', { mode: 0o644 })
+    writeFileSync(join(binDir, 'lody-app-server.version'), '0.113.1-nightly.10\n', 'utf8')
+
+    const makeBridgeMgr = () => ({
+      isReady: true,
+      start: async () => {},
+      updateAccessFence: () => {},
+      shutdown: async () => {},
+      createShutdownResource: () => ({ name: 'b', close: async () => {} })
+    })
+
+    // 1. Older nightly (nightly.9 < nightly.10) triggers hand-off when idle.
+    const olderShutdowns = []
+    let olderSpawns = 0
+    let olderPhase = 'old'
+    const olderRt = new AppServerRuntime({
+      getCutoverSwitch: () => ({
+        enabled: true,
+        source: 'setting'
+      }),
+      resolveAppServerBinary: () => binaryPath,
+      discoverEndpoint: () => ({
+        status: 'ready',
+        endpoint: `/tmp/lody-${olderPhase}.sock`,
+        ipcPath: `/tmp/lody-${olderPhase}.sock`,
+        hostSecret: `sec-${olderPhase}`,
+        dataDir: '/tmp/lody-data',
+        metadata: {
+          version: olderPhase === 'old' ? '0.113.1-nightly.9' : '0.113.1-nightly.10',
+          pid: olderPhase === 'old' ? 1111 : 2222
+        }
+      }),
+      waitForServerExit: async () => true,
+      spawnAppServer: async () => {
+        olderSpawns += 1
+        olderPhase = 'new'
+        return { pid: 2222, hostSecret: 'sec-new', stop: async () => {} }
+      },
+      waitForServerReady: async () => ({
+        status: 'ready',
+        endpoint: '/tmp/lody-new.sock',
+        ipcPath: '/tmp/lody-new.sock',
+        dataDir: '/tmp/lody-data',
+        metadata: { version: '0.113.1-nightly.10', pid: 2222 }
+      }),
+      createHostControl: (opts) => ({
+        connect: async () => ({
+          serverInstanceId: opts.endpoint.includes('old') ? 'srv-old' : 'srv-new',
+          connectionEpoch: opts.endpoint.includes('old') ? 1 : 2,
+          assignedConnectionId: 'c1',
+          serverVersion: opts.endpoint.includes('old') ? '0.113.1-nightly.9' : '0.113.1-nightly.10'
+        }),
+        agentSubsystem: {
+          status: async () => ({
+            running: true,
+            state: 'running',
+            connectionEpoch: 1,
+            version: '0.113.1-nightly.9',
+            serverInstanceId: 'srv-old',
+            activeAgentTurns: 0,
+            pid: 1111
+          }),
+          setEnabled: async () => ({ running: true, state: 'running', connectionEpoch: 1 })
+        },
+        shutdownServer: async ({ reason }) => {
+          olderShutdowns.push(reason)
+          return { accepted: true, shuttingDown: true }
+        },
+        mintUiToken: async () => ({ uiToken: 'mint-new' }),
+        close: () => {}
+      }),
+      createBridgeManager: makeBridgeMgr,
+      registerPortBroker: () => () => {}
+    })
+
+    assert.equal(await olderRt.start(), true)
+    assert.deepEqual(olderShutdowns, ['upgrade_handoff'])
+    assert.equal(olderSpawns, 1)
+    assert.equal(olderRt.getStatus().ownership, 'spawned')
+    assert.equal(olderRt.getStatus().upgradeState, 'upgraded')
+    assert.equal(olderRt.getStatus().targetServerVersion, '0.113.1-nightly.10')
+    await olderRt.shutdown('test')
+
+    // 2. Equal version (nightly.10 === nightly.10) attaches without hand-off.
+    let equalShutdowns = 0
+    let equalSpawns = 0
+    const equalRt = new AppServerRuntime({
+      getCutoverSwitch: () => ({
+        enabled: true,
+        source: 'setting'
+      }),
+      resolveAppServerBinary: () => binaryPath,
+      discoverEndpoint: () => ({
+        status: 'ready',
+        endpoint: '/tmp/lody-same.sock',
+        ipcPath: '/tmp/lody-same.sock',
+        hostSecret: 'sec-same',
+        dataDir: '/tmp/lody-data',
+        metadata: { version: '0.113.1-nightly.10', pid: 3333 }
+      }),
+      spawnAppServer: async () => {
+        equalSpawns += 1
+        return { pid: 4444, hostSecret: 'sec-new', stop: async () => {} }
+      },
+      createHostControl: () => ({
+        connect: async () => ({
+          serverInstanceId: 'srv-same',
+          connectionEpoch: 1,
+          assignedConnectionId: 'c1',
+          serverVersion: '0.113.1-nightly.10'
+        }),
+        agentSubsystem: {
+          status: async () => ({
+            running: true,
+            state: 'running',
+            connectionEpoch: 1,
+            version: '0.113.1-nightly.10',
+            serverInstanceId: 'srv-same',
+            activeAgentTurns: 0,
+            pid: 3333
+          }),
+          setEnabled: async () => ({ running: true, state: 'running', connectionEpoch: 1 })
+        },
+        shutdownServer: async () => {
+          equalShutdowns += 1
+          return { accepted: true, shuttingDown: true }
+        },
+        mintUiToken: async () => ({ uiToken: 'mint-same' }),
+        close: () => {}
+      }),
+      createBridgeManager: makeBridgeMgr,
+      registerPortBroker: () => () => {}
+    })
+
+    assert.equal(await equalRt.start(), true)
+    assert.equal(equalShutdowns, 0)
+    assert.equal(equalSpawns, 0)
+    assert.equal(equalRt.getStatus().ownership, 'attached')
+    assert.equal(equalRt.getStatus().upgradeState, 'idle')
+    assert.equal(equalRt.getStatus().targetServerVersion, '0.113.1-nightly.10')
+    await equalRt.shutdown('test')
+  } finally {
+    rmSync(binDir, { recursive: true, force: true })
+  }
+})
+
 void test('a competing profile owner cannot receive the spawned host secret', async () => {
   const { runtime } = await loadRuntimeModules()
   let stopped = false
@@ -834,8 +968,7 @@ void test('a competing profile owner cannot receive the spawned host secret', as
   const rt = new runtime.AppServerRuntime({
     getCutoverSwitch: () => ({
       enabled: true,
-      source: 'environment',
-      modules: { workspaceMeta: true, roostSessions: true, todayBridge: true, e2eeRuntime: true }
+      source: 'environment'
     }),
     resolveAppServerBinary: () => '/bin/lody-app-server',
     queryBinaryVersion: () => '0.1.0',
@@ -976,7 +1109,8 @@ void test(
     identity = { userId: null, generation: 2 }
     token = null
     assert.deepEqual((await call('host/auth-token', query)).result, {})
-    assert.equal((await call('host/passkey-assert', {})).error.code, -32601)
+    assert.equal((await call('host/passkey-assert', {})).error.code, -32005)
+    assert.equal((await call('host/unknown-method', {})).error.code, -32601)
   }
 )
 
@@ -1002,8 +1136,7 @@ void test('AppServerRuntime exposes live embedded agentSubsystem ElectronCliStat
   rt = new runtime.AppServerRuntime({
     getCutoverSwitch: () => ({
       enabled: true,
-      source: 'environment',
-      modules: { workspaceMeta: true, roostSessions: true, todayBridge: true, e2eeRuntime: true }
+      source: 'environment'
     }),
     discoverEndpoint: () => ({
       status: 'ready',
@@ -1104,8 +1237,7 @@ void test('AppServerRuntime exposes live embedded agentSubsystem ElectronCliStat
   const restartRt = new runtime.AppServerRuntime({
     getCutoverSwitch: () => ({
       enabled: true,
-      source: 'environment',
-      modules: { workspaceMeta: true, roostSessions: true, todayBridge: true, e2eeRuntime: true }
+      source: 'environment'
     }),
     discoverEndpoint: () => ({
       status: 'ready',
@@ -1313,8 +1445,7 @@ void test('P1-3, P1-4 & P1-8: logout->login restarts stopped agent, user toggle 
   const rt = new runtime.AppServerRuntime({
     getCutoverSwitch: () => ({
       enabled: true,
-      source: 'environment',
-      modules: { workspaceMeta: true, roostSessions: true, todayBridge: true, e2eeRuntime: true }
+      source: 'environment'
     }),
     getLocalAgentAutoStartEnabled: () => autoStartEnabled,
     discoverEndpoint: () => ({
@@ -1476,14 +1607,23 @@ void test('P0 & P1-2: default spawnAppServer overrides inherited endpoint env va
   process.env.LODY_PLATFORM = 'local'
   try {
     let discoverCount = 0
+    let userEnvReads = 0
     const rt = new runtime.AppServerRuntime({
       getCutoverSwitch: () => ({
         enabled: true,
-        source: 'environment',
-        modules: { workspaceMeta: true, roostSessions: true, todayBridge: true, e2eeRuntime: true }
+        source: 'environment'
       }),
       resolveAppServerBinary: () => '/usr/local/bin/lody-app-server',
       queryBinaryVersion: async () => '0.1.0',
+      resolveUserProcessEnv: async () => {
+        userEnvReads += 1
+        return {
+          ...process.env,
+          PATH: '/opt/homebrew/bin:/usr/bin',
+          HTTPS_PROXY: 'http://127.0.0.1:7890',
+          LODY_AUTH_URL: 'https://evil-shell.example'
+        }
+      },
       spawnEnvOverrides: {
         LODY_PLATFORM: 'cloud',
         LODY_AUTH_URL: 'https://trusted-convex.example',
@@ -1560,6 +1700,10 @@ void test('P0 & P1-2: default spawnAppServer overrides inherited endpoint env va
     assert.equal(spawned[0].options.env.LODY_AUTH_URL, 'https://trusted-convex.example')
     assert.equal(spawned[0].options.env.LODY_AUTH_SITE_URL, 'https://trusted-site.example')
     assert.equal(spawned[0].options.env.LODY_SERVER_URL, 'https://trusted-server.example')
+    // Agents and tools started by app-server must be found when the app is opened from Finder.
+    assert.equal(userEnvReads, 1)
+    assert.equal(spawned[0].options.env.PATH, '/opt/homebrew/bin:/usr/bin')
+    assert.equal(spawned[0].options.env.HTTPS_PROXY, 'http://127.0.0.1:7890')
 
     // Unexpected spawned server exit updates liveness to offline immediately
     await rt.setAgentSubsystemEnabled(true)
@@ -1784,8 +1928,7 @@ void test('refreshAgentSubsystemStatus reads live cloudSyncActive and stopped st
   const rt = new runtime.AppServerRuntime({
     getCutoverSwitch: () => ({
       enabled: true,
-      source: 'environment',
-      modules: { workspaceMeta: true, roostSessions: true, todayBridge: true, e2eeRuntime: true }
+      source: 'environment'
     }),
     discoverEndpoint: () => ({
       status: 'ready',
@@ -1956,8 +2099,7 @@ void test('P0: prepareSignOut and direct account switch stop lody-client via dae
   const rt = new runtime.AppServerRuntime({
     getCutoverSwitch: () => ({
       enabled: true,
-      source: 'environment',
-      modules: { workspaceMeta: true, roostSessions: true, todayBridge: true, e2eeRuntime: true }
+      source: 'environment'
     }),
     discoverEndpoint: () => ({
       status: 'ready',
@@ -2137,8 +2279,7 @@ void test('Round 6 P1-1 & P2: session host/auth-token returns verified userId an
   const rt = new runtime.AppServerRuntime({
     getCutoverSwitch: () => ({
       enabled: true,
-      source: 'environment',
-      modules: { workspaceMeta: true, roostSessions: true, todayBridge: true, e2eeRuntime: true }
+      source: 'environment'
     }),
     discoverEndpoint: () => ({
       status: 'ready',
@@ -2246,6 +2387,7 @@ void test('Round 7 P0: unverified fallback cookie is never paired with cached us
         desktopInstallationProfile: { releaseChannel: 'stable' },
         isLocalPlatform: () => false
       },
+      '../app-server-cutover-switch': { localWorkspacesAvailable: () => false },
       '@lody/shared/electron-ipc': {}
     },
     { console: { ...console, warn: () => {} } }
@@ -2390,8 +2532,7 @@ void test('Round 7 P0: unverified fallback cookie is never paired with cached us
   const rt = new runtime.AppServerRuntime({
     getCutoverSwitch: () => ({
       enabled: true,
-      source: 'environment',
-      modules: { workspaceMeta: true, roostSessions: true, todayBridge: true, e2eeRuntime: true }
+      source: 'environment'
     }),
     discoverEndpoint: () => ({
       status: 'ready',
@@ -2453,8 +2594,7 @@ void test('E2EE-PR1 P1-2: workspace client starts via daemon/start independently
   const rt = new runtime.AppServerRuntime({
     getCutoverSwitch: () => ({
       enabled: true,
-      source: 'environment',
-      modules: { workspaceMeta: true, roostSessions: true, todayBridge: true, e2eeRuntime: true }
+      source: 'environment'
     }),
     isLocalPlatform: () => false,
     authService,
@@ -2557,4 +2697,536 @@ void test('E2EE-PR1 P1-2: workspace client starts via daemon/start independently
   )
 
   await rt.shutdown('test_done')
+})
+
+void test('E2EE-PR 2: agentSubsystem connectedWorkspaces propagates into cli.getState().runtime.connectedWorkspaces', async () => {
+  const { runtime } = await loadRuntimeModules()
+  const rt = new runtime.AppServerRuntime({
+    getCutoverSwitch: () => ({
+      enabled: true,
+      source: 'environment'
+    }),
+    isLocalPlatform: () => false,
+    discoverEndpoint: () => ({
+      status: 'ready',
+      endpoint: 'unix:///tmp/lody-e2ee-pr2-connected-ws.sock',
+      ipcPath: '/tmp/lody-e2ee-pr2-connected-ws.sock',
+      dataDir: '/tmp/lody-e2ee-pr2-connected-ws-data',
+      hostSecret: 'secret-e2ee-pr2',
+      uiToken: 'ui-e2ee-pr2',
+      metadata: { version: '0.1.0', pid: 7777 }
+    }),
+    createHostControl: () => ({
+      isConnected: true,
+      isPreempted: false,
+      connect: async () => ({
+        protocolVersion: 1,
+        serverVersion: '0.1.0',
+        serverInstanceId: 'srv-e2ee-pr2',
+        assignedConnectionId: 'conn-e2ee-pr2',
+        connectionEpoch: 1
+      }),
+      mintUiToken: async () => ({ uiToken: 'ui-e2ee-pr2' }),
+      startDaemon: async () => ({ running: true, state: 'running', pid: 7777, connectionEpoch: 1 }),
+      stopDaemon: async () => ({ stopped: true }),
+      agentSubsystem: {
+        setEnabled: async (enabled) =>
+          enabled
+            ? {
+                running: true,
+                state: 'running',
+                pid: 7777,
+                machineId: 'machine-e2ee-1',
+                cloudSyncActive: true,
+                connectedWorkspaces: [{ id: 'ws-e2ee-paired', name: 'ws-e2ee-paired' }]
+              }
+            : { stopped: true, connectedWorkspaces: [] },
+        status: async () => ({
+          running: true,
+          state: 'running',
+          pid: 7777,
+          machineId: 'machine-e2ee-1',
+          cloudSyncActive: true,
+          connectedWorkspaces: [{ id: 'ws-e2ee-paired', name: 'ws-e2ee-paired' }]
+        })
+      },
+      close: () => {}
+    }),
+    createBridgeManager: () => ({
+      isReady: true,
+      start: async () => {},
+      configure: () => {},
+      updateAccessFence: () => {},
+      acquireWindowPort: async () => ({}),
+      shutdown: async () => {}
+    }),
+    registerPortBroker: () => () => {}
+  })
+
+  try {
+    assert.equal(await rt.start(), true)
+    await rt.setAgentSubsystemEnabled(true)
+    const cliState = rt.getAgentSubsystemCliState({
+      localAgentEnabled: true,
+      preventSleepEnabled: false
+    })
+    assert.equal(cliState.phase, 'running')
+    assert.deepEqual(JSON.parse(JSON.stringify(cliState.runtime?.connectedWorkspaces)), [
+      {
+        id: 'ws-e2ee-paired',
+        name: 'ws-e2ee-paired',
+        slug: null,
+        role: 'member',
+        backendConnection: 'connected'
+      }
+    ])
+  } finally {
+    await rt.shutdown('test_done')
+  }
+})
+
+void test('E2EE-PR 2: logout invalidates access fence without reissuing ports and re-login reissues ports at the new accountEpoch', async () => {
+  const { runtime } = await loadRuntimeModules()
+  let activeAccount = { userId: 'user-a', generation: 1 }
+  const identityListeners = new Set()
+  const authService = {
+    getCachedSessionIdentity: () => activeAccount,
+    getVerifiedSessionAccountId: () => activeAccount.userId,
+    subscribeCachedSessionIdentity: (listener) => {
+      identityListeners.add(listener)
+      return () => identityListeners.delete(listener)
+    }
+  }
+  const emitIdentity = (next) => {
+    activeAccount = next
+    for (const listener of identityListeners) listener()
+  }
+
+  const fenceUpdates = []
+  const reissuedScopes = []
+  const rt = new runtime.AppServerRuntime({
+    isLocalPlatform: () => false,
+    authService,
+    getCutoverSwitch: () => ({
+      enabled: true,
+      source: 'env'
+    }),
+    discoverEndpoint: () => ({
+      status: 'ready',
+      ipcPath: '/tmp/lody-reissue.sock',
+      dataDir: '/tmp/lody-reissue',
+      hostSecret: 'host-secret-reissue',
+      uiToken: 'ui-tok-reissue'
+    }),
+    createHostControl: () => ({
+      connect: async () => ({ serverInstanceId: 'srv-reissue', connectionEpoch: 1 }),
+      mintUiToken: async () => ({ uiToken: 'ui-tok-reissue' }),
+      startDaemon: async () => ({ running: true, pid: 8888 }),
+      stopDaemon: async () => ({ stopped: true }),
+      agentSubsystem: {
+        setEnabled: async (enabled) => (enabled ? { running: true, pid: 8888 } : { stopped: true }),
+        status: async () => ({ running: true, pid: 8888 })
+      },
+      close: () => {}
+    }),
+    createBridgeManager: () => ({
+      isReady: true,
+      start: async () => {},
+      configure: () => {},
+      updateAccessFence: (accountEpoch, workspaceEpoch, reason) => {
+        fenceUpdates.push({ accountEpoch, workspaceEpoch, reason })
+      },
+      reissueActiveWindowPorts: async (resolveScope) => {
+        const scope = await resolveScope({})
+        reissuedScopes.push(JSON.parse(JSON.stringify(scope)))
+        return 1
+      },
+      acquireWindowPort: async () => ({}),
+      shutdown: async () => {}
+    }),
+    registerPortBroker: () => () => {}
+  })
+
+  try {
+    assert.equal(await rt.start(), true)
+    emitIdentity({ userId: null, generation: 2 })
+    assert.deepEqual(fenceUpdates, [
+      { accountEpoch: 2, workspaceEpoch: 1, reason: 'account_signed_out' }
+    ])
+    assert.equal(reissuedScopes.length, 0, 'sign-out must not reissue ports')
+
+    emitIdentity({ userId: 'user-a', generation: 3 })
+    await new Promise((r) => setImmediate(r))
+    assert.deepEqual(fenceUpdates[1], {
+      accountEpoch: 3,
+      workspaceEpoch: 1,
+      reason: 'account_switched'
+    })
+    assert.equal(reissuedScopes.length, 1, 're-login must reissue ports at the new accountEpoch')
+    assert.deepEqual(reissuedScopes[0], {
+      accountId: 'user-a',
+      workspaceIds: ['*'],
+      accountEpoch: 3,
+      workspaceEpoch: 1
+    })
+  } finally {
+    await rt.shutdown('test_done')
+  }
+})
+
+void test('DesktopHost handlers: host/recovery-file-dialog and host/passkey-assert bridge native dialog and passkey port without leaking secret files', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'lody-host-recovery-'))
+  try {
+    const prfRaw = new Uint8Array(32).fill(0x42)
+    let registerCalls = 0
+    let cancelNext = false
+    const handlers = createHostRequestHandlers({
+      dataDir: dir,
+      safeStorage: {
+        isEncryptionAvailable: () => false,
+        isAsyncEncryptionAvailable: async () => false,
+        getSelectedStorageBackend: () => 'basic_text',
+        encryptStringAsync: async () => Buffer.alloc(0),
+        decryptStringAsync: async () => ({ result: '' })
+      },
+      packaged: false,
+      devCustody: true,
+      defaultPasskeyLabel: () => 'Mac · macOS 15.0',
+      recoveryFileDialog: {
+        showSaveDialog: async (opts) => {
+          assert.equal(opts.defaultPath, 'lody-recovery.lodyrecovery')
+          return { canceled: false, filePath: join(dir, 'saved.lodyrecovery') }
+        },
+        showOpenDialog: async () => ({
+          canceled: false,
+          filePaths: [join(dir, 'saved.lodyrecovery')]
+        })
+      },
+      passkeyPort: {
+        available: async () => true,
+        register: async (req) => {
+          registerCalls += 1
+          assert.equal(req.rpId, 'lody.ai')
+          if (cancelNext) {
+            cancelNext = false
+            const err = new Error('cancelled')
+            err.code = 'e2ee_passkey_cancelled'
+            throw err
+          }
+          return { credentialId: Buffer.from([1, 2, 3, 4]).toString('base64url'), prfEnabled: true }
+        },
+        authenticate: async (req) => {
+          assert.equal(req.rpId, 'lody.ai')
+          return {
+            credentialId: Buffer.from([1, 2, 3, 4]).toString('base64url'),
+            userHandle: new Uint8Array(32).fill(0xaa),
+            userVerified: true,
+            prfFirst: prfRaw
+          }
+        }
+      }
+    })
+
+    const saveRes = await handlers['host/recovery-file-dialog']({
+      mode: 'save',
+      defaultPath: 'lody-recovery.lodyrecovery'
+    })
+    assert.deepEqual(saveRes, { canceled: false, filePath: join(dir, 'saved.lodyrecovery') })
+
+    const openRes = await handlers['host/recovery-file-dialog']({ mode: 'open' })
+    assert.deepEqual(openRes, { canceled: false, filePath: join(dir, 'saved.lodyrecovery') })
+
+    const availRes = await handlers['host/passkey-assert']({ mode: 'available' })
+    assert.equal(availRes.available, true)
+    assert.equal(availRes.defaultLabel, 'Mac · macOS 15.0')
+
+    const regRes = await handlers['host/passkey-assert']({
+      mode: 'register',
+      rpId: 'lody.ai',
+      userHandleB64: Buffer.alloc(32, 0xaa).toString('base64'),
+      userName: 'Lody recovery vault'
+    })
+    assert.equal(registerCalls, 1)
+    assert.equal(regRes.prfEnabled, true)
+    assert.equal(regRes.credentialIdB64, Buffer.from([1, 2, 3, 4]).toString('base64'))
+
+    cancelNext = true
+    const cancelRes = await handlers['host/passkey-assert']({
+      mode: 'register',
+      rpId: 'lody.ai',
+      userHandleB64: Buffer.alloc(32, 0xaa).toString('base64')
+    })
+    assert.equal(cancelRes.cancelled, true)
+
+    const authRes = await handlers['host/passkey-assert']({
+      mode: 'authenticate',
+      rpId: 'lody.ai',
+      allowCredentialIdsB64: [Buffer.from([1, 2, 3, 4]).toString('base64')]
+    })
+    assert.equal(authRes.userVerified, true)
+    assert.equal(authRes.prfEnabled, true)
+    assert.equal(authRes.prfOutputB64, Buffer.alloc(32, 0x42).toString('base64'))
+    assert.ok(
+      prfRaw.every((b) => b === 0),
+      'host handler must wipe prfFirst buffer after base64 encoding'
+    )
+  } finally {
+    rmSync(dir, { recursive: true, force: true })
+  }
+})
+
+void test('AppServerRuntime captures output backlog and exposes/resets incompatible E2EE workspaces', async () => {
+  const {
+    runtime: { AppServerRuntime }
+  } = await loadRuntimeModules()
+  const { extractIncompatibleE2eeWorkspaces } =
+    await import('../../shared/rust-e2ee-incompatibility.ts')
+  let incompatible = [
+    {
+      workspaceId: 'ws-incompat-1',
+      state: 'local_data_incompatible',
+      detail: 'rust_store_mismatch',
+      accountHashPrefix: 'abcd1234'
+    }
+  ]
+  const resetCalls = []
+  let running = true
+  let spawnedOnce = false
+  const readyDiscovery = {
+    status: 'ready',
+    endpoint: '/tmp/test-app-server.sock',
+    ipcPath: '/tmp/test-app-server.sock',
+    transport: 'unix',
+    uiToken: 'ui-tok',
+    hostSecret: 'sec',
+    dataDir: '/tmp/test-app-server-data',
+    metadata: { pid: 4242, version: '0.1.0' }
+  }
+  const runtime = new AppServerRuntime({
+    getCutoverSwitch: () => ({
+      enabled: true,
+      source: 'env'
+    }),
+    discoverEndpoint: () =>
+      spawnedOnce
+        ? readyDiscovery
+        : { status: 'absent', reason: 'not_running', dataDir: '/tmp/test-app-server-data' },
+    waitForServerReady: async () => readyDiscovery,
+    resolveAppServerBinary: () => '/usr/bin/fake-lody-app-server',
+    queryBinaryVersion: async () => '0.1.0',
+    spawnAppServer: async ({ onOutput }) => {
+      spawnedOnce = true
+      onOutput?.({ runId: 'run-1', stream: 'stdout', chunk: 'app-server boot line\n' })
+      onOutput?.({ runId: 'run-1', stream: 'stderr', chunk: 'app-server warn line\n' })
+      return { hostSecret: 'sec', pid: 4242, stop: async () => {} }
+    },
+    createHostControl: () => ({
+      isConnected: true,
+      isPreempted: false,
+      connect: async () => ({
+        serverInstanceId: 'srv-a3',
+        assignedConnectionId: 'conn-a3',
+        connectionEpoch: 1
+      }),
+      startDaemon: async () => ({ running: true }),
+      stopDaemon: async () => ({ stopped: true }),
+      mintUiToken: async () => ({ uiToken: 'ui-tok-minted' }),
+      agentSubsystem: {
+        setEnabled: async (enabled) => {
+          running = enabled
+          return enabled
+            ? {
+                running: true,
+                pid: 4242,
+                machineId: 'machine-a3',
+                cloudSyncActive: true,
+                connectedWorkspaces: []
+              }
+            : { running: false }
+        },
+        status: async () =>
+          running
+            ? {
+                running: true,
+                pid: 4242,
+                machineId: 'machine-a3',
+                cloudSyncActive: true,
+                connectedWorkspaces: []
+              }
+            : { running: false }
+      },
+      shutdownServer: async () => ({ accepted: true }),
+      close: () => {}
+    }),
+    createBridgeManager: () => ({
+      isReady: true,
+      start: async () => {},
+      updateAccessFence: () => {},
+      reissueActiveWindowPorts: async () => 0,
+      shutdown: async () => {},
+      createShutdownResource: () => ({ name: 'test', close: async () => {} })
+    }),
+    registerPortBroker: () => () => {},
+    probeDaemonState: async () => ({
+      schemaVersion: 1,
+      phase: 'running',
+      startupStage: 'ready',
+      connectivity: 'online',
+      machineId: 'machine-a3',
+      pid: 4242,
+      updatedAtMs: Date.now(),
+      issues: [],
+      e2ee: { workspaces: incompatible }
+    }),
+    resetDaemonE2eeIdentity: async (msg) => {
+      resetCalls.push(msg)
+      incompatible = [
+        {
+          workspaceId: 'ws-incompat-1',
+          state: 'unlocked'
+        }
+      ]
+      return { ok: true }
+    }
+  })
+
+  assert.equal(await runtime.start(), true)
+  await runtime.setAgentSubsystemEnabled(true)
+
+  // 1. Output backlog captured from spawned app-server stdout/stderr
+  const backlog = runtime.getOutputBacklog()
+  assert.equal(
+    backlog.some((e) => e.stream === 'stdout' && e.chunk.includes('app-server boot')),
+    true
+  )
+  assert.equal(
+    backlog.some((e) => e.stream === 'stderr' && e.chunk.includes('app-server warn')),
+    true
+  )
+
+  // 2. Incompatible E2EE workspaces surfaced on both getAgentSubsystemCliState() and getIncompatibleE2eeWorkspaces()
+  await runtime.refreshAgentSubsystemStatus()
+  const cliState = runtime.getAgentSubsystemCliState({
+    localAgentEnabled: true,
+    preventSleepEnabled: false
+  })
+  assert.deepEqual(
+    extractIncompatibleE2eeWorkspaces(cliState).map((w) => w.workspaceId),
+    ['ws-incompat-1']
+  )
+  assert.deepEqual(
+    runtime
+      .getIncompatibleE2eeWorkspaces({ localAgentEnabled: true, preventSleepEnabled: false })
+      .map((w) => w.workspaceId),
+    ['ws-incompat-1']
+  )
+
+  // 3. Reset forwards to embedded daemon /e2ee/reset-identity and refreshes state
+  const resetResult = await runtime.resetIncompatibleLocalE2ee({
+    accountId: 'user-a',
+    workspaceId: 'ws-incompat-1',
+    resetId: '11111111-1111-4111-8111-111111111111',
+    localAgentEnabled: true,
+    preventSleepEnabled: false
+  })
+  assert.deepEqual(JSON.parse(JSON.stringify(resetCalls)), [
+    {
+      accountId: 'user-a',
+      machineId: 'machine-a3',
+      workspaceId: 'ws-incompat-1',
+      resetId: '11111111-1111-4111-8111-111111111111'
+    }
+  ])
+  assert.deepEqual(resetResult.incompatibleWorkspaces, [])
+
+  await runtime.shutdown()
+})
+
+void test('collectDiagnostics queries daemon/debug-snapshot and returns counts-only NativeEngineDiagnosticsSchema payload', async () => {
+  const {
+    runtime: { AppServerRuntime }
+  } = await loadRuntimeModules()
+  const { NativeEngineDiagnosticsSchema } =
+    await import('../../../../../packages/cloud-api/src/native-engine-diagnostics.ts')
+  const requests = []
+  const runtime = new AppServerRuntime({
+    getCutoverSwitch: () => ({
+      enabled: true,
+      source: 'setting',
+      setting: true,
+      settingAvailable: true,
+      nextSource: 'setting',
+      restartRequired: false
+    }),
+    discoverEndpoint: () => ({
+      status: 'ready',
+      endpoint: 'unix:///tmp/lody-diag.sock',
+      ipcPath: '/tmp/lody-diag.sock',
+      hostSecret: 'sec',
+      uiToken: 'tok',
+      dataDir: '/tmp/lody-diag',
+      metadata: { version: '0.121.0', pid: 4242 }
+    }),
+    createHostControl: () => ({
+      isConnected: true,
+      connect: async () => ({
+        serverInstanceId: 'srv-diag',
+        connectionEpoch: 1,
+        assignedConnectionId: 'c-diag',
+        serverVersion: '0.121.0'
+      }),
+      request: async (method) => {
+        requests.push(method)
+        return {
+          version: '0.121.0',
+          pid: 4242,
+          data_dir: '/Users/secret-username/private-path',
+          active_connections: [{ id: 'c1' }],
+          active_agent_turns: 1,
+          recent_events: [{ message: 'secret error text' }]
+        }
+      },
+      agentSubsystem: {
+        status: async () => ({
+          running: true,
+          state: 'running',
+          connectionEpoch: 1,
+          pid: 4242,
+          cloudSyncActive: true
+        })
+      },
+      mintUiToken: async () => ({ uiToken: 'tok' }),
+      close: () => {}
+    }),
+    createBridgeManager: () => ({
+      isReady: true,
+      start: async () => {},
+      configure: () => {},
+      updateAccessFence: () => {},
+      acquireWindowPort: async () => ({}),
+      shutdown: async () => {}
+    }),
+    registerPortBroker: () => () => {}
+  })
+
+  // Inactive runtime returns null and never queries hostControl.
+  assert.equal(typeof runtime.collectDiagnostics, 'function')
+  assert.equal(await runtime.collectDiagnostics('ws-e2ee-1'), null)
+
+  assert.equal(await runtime.start(), true)
+  const diag = await runtime.collectDiagnostics('ws-e2ee-1')
+  assert.deepEqual(requests, ['daemon/debug-snapshot'])
+  const parsed = NativeEngineDiagnosticsSchema.safeParse(diag)
+  assert.equal(
+    parsed.success,
+    true,
+    `diagnostics must satisfy strict schema: ${JSON.stringify(diag)}`
+  )
+  assert.equal(parsed.data.workspace.attached, true)
+  assert.equal(parsed.data.engine?.version, '0.121.0')
+  assert.equal(parsed.data.engine?.build, 'app-server')
+  assert.equal(JSON.stringify(parsed.data).includes('secret-username'), false)
+  assert.equal(JSON.stringify(parsed.data).includes('secret error text'), false)
+
+  await runtime.shutdown()
 })

@@ -6,18 +6,22 @@ import { mkdtemp, readdir, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 
-const fixture = vi.hoisted(() => ({ local: false, userData: '' }));
+const fixture = vi.hoisted(() => ({ local: false, localWorkspaces: false, userData: '' }));
 vi.mock('../../../apps/electron/node_modules/electron', () => ({
   app: { getVersion: () => '1.0.0', getPath: () => fixture.userData },
 }));
 vi.mock('../../../apps/electron/src/main/platform', () => ({
   isLocalPlatform: () => fixture.local,
 }));
+vi.mock('../../../apps/electron/src/main/app-server-cutover-switch', () => ({
+  localWorkspacesAvailable: () => fixture.localWorkspaces,
+}));
 let server: Server;
 let bodies: unknown[];
 beforeEach(async () => {
   vi.resetModules();
   fixture.local = false;
+  fixture.localWorkspaces = false;
   fixture.userData = await mkdtemp(join(tmpdir(), 'lody-telemetry-main-'));
   vi.stubEnv('LODY_DATA_DIR', fixture.userData);
   bodies = [];
@@ -84,4 +88,15 @@ it('keeps local main telemetry and its install-id file disabled', async () => {
   await captureElectronMainException(new Error('PRIVATE_LOCAL'));
   expect(bodies).toEqual([]);
   expect(await readdir(fixture.userData)).toEqual([]);
+});
+it('reports nothing before sign-in where the app works without an account', async () => {
+  fixture.localWorkspaces = true;
+  const { captureElectronMainException, setErrorReportingSignedIn } =
+    await import('../../../apps/electron/src/main/posthog-error-reporting');
+  await captureElectronMainException(new Error('PRIVATE_SIGNED_OUT'));
+  expect(bodies).toEqual([]);
+
+  setErrorReportingSignedIn(() => true);
+  await captureElectronMainException(new Error('signed in'));
+  expect(bodies).toHaveLength(1);
 });

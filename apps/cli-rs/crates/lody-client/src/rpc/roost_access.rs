@@ -18,8 +18,10 @@ use lody_ports::{
 };
 use loro_repo_client::loro_repo_types::{RoomKey, RoomKind, TxId};
 use loro_repo_client::{Namespace, ReadMode};
+#[cfg(test)]
 use parking_lot::Mutex;
 use serde_json::Value;
+#[cfg(test)]
 use sha2::{Digest, Sha256};
 
 use crate::catalog_sync::{map_to_flock_rows, scan_flock_room_all};
@@ -526,6 +528,34 @@ pub(crate) async fn resolve_canonical_forbidden_reason(
         return reason;
     }
     canonicalize_forbidden_code(raw_msg, is_http_403)
+}
+
+/// Re-checks live runtime stop, read-only offline, role policy, `ReceiveHalted`, and E2EE
+/// custody before committing a local SQLite write after an earlier async step.
+pub(crate) async fn check_mid_call_local_write_block_reason(
+    runtime: &LodyClientRuntime,
+    ws: &WorkspaceId,
+) -> Option<String> {
+    if !runtime.is_running() {
+        return Some("runtime_stopped".to_string());
+    }
+    resolve_e2ee_and_role_block_reason(runtime, ws, None).await
+}
+
+/// Resolves a canonical failure reason after a durable local write has already landed.
+pub(crate) async fn resolve_post_commit_error_reason(
+    runtime: &LodyClientRuntime,
+    ws: &WorkspaceId,
+    err: &PortError,
+) -> String {
+    if err.kind == PortErrorKind::Forbidden {
+        return resolve_canonical_forbidden_reason(runtime, ws, &err.message, false).await;
+    }
+    if let Some(reason) = resolve_e2ee_and_role_block_reason(runtime, ws, Some(&err.message)).await
+    {
+        return reason;
+    }
+    err.message.clone()
 }
 
 /// Resolves a read-path `Forbidden` / HTTP 403 reason: surfaces higher-precedence read-blocking
@@ -1634,6 +1664,7 @@ pub(crate) async fn find_roost_turn_by_id(
     }))
 }
 
+#[cfg(test)]
 #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub(crate) struct BillableCountCacheKey {
     session_id: String,
@@ -1644,16 +1675,19 @@ pub(crate) struct BillableCountCacheKey {
     suppressed_digest: [u8; 32],
 }
 
+#[cfg(test)]
 const MAX_BILLABLE_COUNT_CACHE_ENTRIES_PER_WS: usize = 256;
 
 /// Runtime-scoped, per-workspace billable-turn count cache cleared on `evict_workspace`,
 /// `detach_workspace`, and `stop()`, keyed by persistent `McIndexMeta::generation` so room
 /// resets and `drop_namespace` + re-pair can never return stale counts (`REQ-CONS-02`, `REQ-SYNC-07`).
+#[cfg(test)]
 #[derive(Default)]
 pub(crate) struct RoostBillableCountCache {
     by_workspace: Mutex<BTreeMap<WorkspaceId, BTreeMap<BillableCountCacheKey, usize>>>,
 }
 
+#[cfg(test)]
 impl RoostBillableCountCache {
     pub(crate) fn new() -> Self {
         Self::default()
@@ -1679,16 +1713,17 @@ impl RoostBillableCountCache {
         drop(self.by_workspace.lock().remove(ws));
     }
 
+    #[allow(dead_code)]
     pub(crate) fn clear_all(&self) {
         self.by_workspace.lock().clear();
     }
 
-    #[cfg(test)]
     pub(crate) fn workspace_entry_count(&self, ws: &WorkspaceId) -> usize {
         self.by_workspace.lock().get(ws).map_or(0, BTreeMap::len)
     }
 }
 
+#[cfg(test)]
 fn digest_suppressed_set(suppressed: &HashSet<String>) -> [u8; 32] {
     let mut sorted: Vec<&str> = suppressed.iter().map(String::as_str).collect();
     sorted.sort_unstable();
@@ -1705,6 +1740,7 @@ fn digest_suppressed_set(suppressed: &HashSet<String>) -> [u8; 32] {
 /// cached in the runtime-owned per-workspace [`RoostBillableCountCache`] keyed by
 /// `(sid, encrypted, local_owner_hex, index_generation, event_cursor, suppressed_digest)`
 /// (`REQ-CONS-02`, `REQ-SYNC-07`).
+#[cfg(test)]
 #[allow(clippy::too_many_arguments)]
 pub(crate) async fn count_roost_billable_user_turns(
     ns: &Namespace,

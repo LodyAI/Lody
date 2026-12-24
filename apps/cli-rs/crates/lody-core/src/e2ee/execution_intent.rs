@@ -14,6 +14,7 @@ pub use super::execution_intent_normalize::{
     canonicalize_permission_response_prompt, has_unsafe_proto_key, is_js_whitespace,
     is_member_signable_input, js_trim, js_trim_start, permission_prompt_binding,
     permission_response_content, strip_mirror_metadata, turn_execution_content,
+    turn_execution_input_value,
 };
 
 /// Wire format version for v2 execution intent records.
