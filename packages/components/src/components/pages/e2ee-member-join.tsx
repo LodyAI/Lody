@@ -22,6 +22,7 @@ import { Spinner } from '@lody/ui/spinner';
 import { radius, space, text } from '@lody/ui/tokens/scales.stylex';
 import { Check } from 'lucide-react';
 import { colors } from '@lody/ui/tokens/colors.stylex';
+import { useOptionalAuthenticatedConvex } from '@/hooks/use-authenticated-convex';
 import { useStableSession } from '@/hooks/useStableSession';
 import { E2eeMemberWaitingArt } from '../e2ee/e2ee-illustrations';
 import { cloudOperations } from '@/lib/cloud-api-operations';
@@ -41,10 +42,15 @@ const DESKTOP_DOWNLOAD_URL = 'https://lody.ai/download';
 
 const styles = stylex.create({
   page: {
-    minHeight: '100vh',
-    display: 'grid',
-    placeItems: 'center',
-    padding: space[4],
+    boxSizing: 'border-box',
+    minHeight: '100dvh',
+    display: 'flex',
+    flexDirection: 'column',
+    alignItems: 'center',
+    justifyContent: 'flex-start',
+    paddingTop: 'clamp(24px, 14dvh, 160px)',
+    paddingBottom: space[8],
+    paddingInline: space[4],
     backgroundColor: colors.background,
   },
   card: { width: '100%', maxWidth: 460 },
@@ -211,6 +217,7 @@ type Props = {
   previewError?: unknown;
   alreadyMember?: boolean;
   alreadyMemberSlug?: string | null;
+  workspacesLoading?: boolean;
   onRetryPreview?: () => void;
   onSignInRequested: () => void;
   onEmailVerificationRequested: () => void;
@@ -261,6 +268,7 @@ export function E2eeMemberJoinSurface(
   >
 ) {
   const platform = usePlatform();
+  const hasAuthenticatedConvex = useOptionalAuthenticatedConvex() !== null;
   const runtime = platform.e2eeWorkspaces?.runtime;
   const workspacesStore = platform.workspaces?.state;
   const workspaces = useSyncExternalStore(
@@ -341,6 +349,12 @@ export function E2eeMemberJoinSurface(
     loading: sessionLoading || haltState === 'checking',
     alreadyMember: Boolean(existingWorkspace),
     alreadyMemberSlug: existingWorkspace?.slug ?? null,
+    workspacesLoading: Boolean(
+      workspacesStore &&
+      accountId &&
+      (platform.kind !== 'cloud' || hasAuthenticatedConvex) &&
+      workspaces.status === 'loading'
+    ),
   };
   if (haltState !== 'clear') {
     return (
@@ -504,6 +518,7 @@ function JoinSession({
   previewError,
   alreadyMember,
   alreadyMemberSlug,
+  workspacesLoading,
   onRetryPreview,
   loading,
   onSignInRequested,
@@ -528,6 +543,10 @@ function JoinSession({
   // still runs to confirm it, and its answer replaces the hint.
   const [unconfirmed, setUnconfirmed] = useState(false);
   const [busy, setBusy] = useState(false);
+  const [submittedPreview, setSubmittedPreview] = useState<Extract<
+    E2eeMemberReplies['preview'],
+    { status: 'available' }
+  > | null>(null);
   const [recovering, setRecovering] = useState(Boolean(accountId && runtime?.pendingMemberJoin));
   const [error, setError] = useState<
     ReturnType<typeof memberJoinFailureKey> | 'e2ee.team.recoveryAnchorInvalid' | null
@@ -739,11 +758,14 @@ function JoinSession({
     working.current = true;
     setBusy(true);
     setError(null);
+    if (available && pinMatches) setSubmittedPreview(available);
     try {
       const result = await runtime.prepareMemberJoin(
         memberOfferWithGenesis(
           offer,
-          available?.genesisRecordHex ?? unsubmitted?.offer.genesisRecordHex
+          available?.genesisRecordHex ??
+            submittedPreview?.genesisRecordHex ??
+            unsubmitted?.offer.genesisRecordHex
         ),
         linkSecret ? { linkSecret } : undefined
       );
@@ -785,6 +807,7 @@ function JoinSession({
     working.current = true;
     setBusy(true);
     setError(null);
+    if (available && pinMatches) setSubmittedPreview(available);
     let proceed = false;
     try {
       const result = await runtime.cancelPendingMemberJoin(
@@ -806,13 +829,14 @@ function JoinSession({
   // The relay or a fresh membership check can report membership after submission.
   const memberAlready = alreadyMember || error === 'e2ee.team.alreadyMember';
   const available = preview?.status === 'available' ? preview : null;
+  const displayPreview = available ?? (busy || request || ready ? submittedPreview : null);
   const pinMatches = Boolean(available && sameMemberOffer(available.offer, offer));
   const hasSavedUnsubmitted = Boolean(unsubmitted);
   const native = Boolean(
     runtime?.prepareMemberJoin && runtime.pendingMemberJoin && runtime.claimMemberJoin
   );
   const terminal = requestTerminal;
-  const previewFailed = Boolean(previewError) && preview === undefined && !request;
+  const previewFailed = Boolean(previewError) && preview === undefined && !request && !busy;
   const previewFailure = previewFailed ? memberJoinFailureKey(previewError) : null;
   const canOpenDesktop = canAttemptDesktopInviteHandoff();
   const webDesktopOnly = !native && !runtime;
@@ -831,13 +855,27 @@ function JoinSession({
       if (current()) setVerifyState('failed');
     }
   };
+  const waitingWorkspaceMembership = Boolean(
+    workspacesLoading &&
+    preview?.status === 'unavailable' &&
+    !request &&
+    !hasSavedUnsubmitted &&
+    !ready &&
+    !busy
+  );
   let message = 'e2ee.team.joinHelp';
-  if (loading || recovering || (preview === undefined && !previewFailed && !request))
+  if (
+    loading ||
+    recovering ||
+    waitingWorkspaceMembership ||
+    (preview === undefined && !previewFailed && !request && !busy)
+  )
     message = 'e2ee.team.loading';
   else if (previewFailure)
     message =
       previewFailure === 'e2ee.team.error.network' ? 'invite.error.network' : previewFailure;
   else if (ready) message = 'e2ee.team.ready';
+  else if (busy) message = 'e2ee.team.joinHelp';
   else if (alreadyMember && !request && !hasSavedUnsubmitted) message = 'e2ee.team.alreadyMember';
   else if (!request && !hasSavedUnsubmitted && !available) message = 'e2ee.team.inviteExpired';
   else if (!request && !hasSavedUnsubmitted && !pinMatches) message = 'e2ee.team.pinMismatch';
@@ -893,8 +931,8 @@ function JoinSession({
               </div>
             )}
             <Card.Title as="h1">
-              {available?.workspaceName
-                ? t('e2ee.team.joinTitle', { workspace: available.workspaceName })
+              {displayPreview?.workspaceName
+                ? t('e2ee.team.joinTitle', { workspace: displayPreview.workspaceName })
                 : t('e2ee.team.join')}
             </Card.Title>
             {message !== 'e2ee.team.waitingKey' &&
@@ -907,7 +945,7 @@ function JoinSession({
               accountId &&
               emailVerified &&
               native &&
-              (pinMatches || request) &&
+              (pinMatches || request || busy) &&
               !terminal && (
                 <JoinProgress
                   current={ready ? 4 : request?.state === 'committed' ? 2 : request ? 1 : 0}
@@ -1106,9 +1144,11 @@ function JoinSession({
                 native &&
                 !recovering &&
                 !ready &&
-                (!memberAlready || (hasSavedUnsubmitted && error !== 'e2ee.team.alreadyMember')) &&
+                (!memberAlready ||
+                  busy ||
+                  (hasSavedUnsubmitted && error !== 'e2ee.team.alreadyMember')) &&
                 !terminal &&
-                (pinMatches || hasSavedUnsubmitted) &&
+                (pinMatches || hasSavedUnsubmitted || busy) &&
                 available?.matchesRecipient !== false &&
                 !request &&
                 !(otherPending && runtime?.cancelPendingMemberJoin) && (
@@ -1132,18 +1172,19 @@ function JoinSession({
                   {t('e2ee.team.checkStatus')}
                 </Button>
               )}
-              {!loading && (ready || (memberAlready && !request && !hasSavedUnsubmitted)) && (
-                <Button
-                  onClick={() =>
-                    onWorkspaceRequested(
-                      alreadyMemberSlug ?? available?.workspaceSlug ?? null,
-                      offer.workspaceId
-                    )
-                  }
-                >
-                  {t('e2ee.team.openWorkspace')}
-                </Button>
-              )}
+              {!loading &&
+                (ready || (memberAlready && !request && !hasSavedUnsubmitted && !busy)) && (
+                  <Button
+                    onClick={() =>
+                      onWorkspaceRequested(
+                        alreadyMemberSlug ?? displayPreview?.workspaceSlug ?? null,
+                        offer.workspaceId
+                      )
+                    }
+                  >
+                    {t('e2ee.team.openWorkspace')}
+                  </Button>
+                )}
               {!loading &&
                 !recovering &&
                 accountId &&
