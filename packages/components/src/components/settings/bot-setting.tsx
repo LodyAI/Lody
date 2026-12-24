@@ -21,7 +21,6 @@ import { useTranslation } from 'react-i18next';
 import {
   currentWorkspaceIdAtom,
   currentWorkspaceSlugAtom,
-  getAllAgentConfigAtom,
   settingsDialogOpenAtom,
 } from '@/atoms';
 import { localMachineIdAtom } from '@/atoms/local-probe';
@@ -31,6 +30,7 @@ import {
   saveBotProfileAndTitle,
   useResetBotConversation,
 } from '@/components/bot/bot-session-lifecycle';
+import { useBotRunConfigSummary } from '@/components/bot/bot-run-config';
 import { LodyBotMascot } from '@/components/bot/lody-bot-icon';
 import { MemoryBindingPicker } from '@/components/memory/memory-binding-picker';
 import { useMachineOnlineStatus, useOnlineMachineIds } from '@/hooks/use-machine-online-status';
@@ -157,6 +157,7 @@ interface BotSettingViewProps {
   readonly targetMachineId?: MachineId | null;
   readonly machineName?: string | null;
   readonly agentName?: string | null;
+  readonly modelSummary?: string | null;
   readonly saving?: boolean;
   readonly creatingNewConversation?: boolean;
   readonly onSave: (next: {
@@ -185,6 +186,7 @@ export function BotSettingView({
   targetMachineId,
   machineName,
   agentName,
+  modelSummary,
   saving = false,
   creatingNewConversation = false,
   onSave,
@@ -380,7 +382,7 @@ export function BotSettingView({
         </div>
       </CompactSection>
 
-      {machineName || agentName || onNewConversation ? (
+      {machineName || agentName || modelSummary || onNewConversation ? (
         <CompactSection title={t('settings.bot.runtimeSection', 'Runtime')}>
           {machineName ? (
             <CompactRow label={t('bot.onboarding.machineLabel', 'Machine')}>
@@ -391,8 +393,19 @@ export function BotSettingView({
             </CompactRow>
           ) : null}
           {agentName ? (
-            <CompactRow label={t('bot.onboarding.agentLabel', 'Agent (Lody Agent / Pi)')}>
+            <CompactRow label={t('bot.onboarding.agentLabel', 'Lody Agent')}>
               <span {...stylex.props(styles.metaValue)}>{agentName}</span>
+            </CompactRow>
+          ) : null}
+          {modelSummary ? (
+            <CompactRow
+              label={t('chat.runConfig.modelLabel', 'Model')}
+              helper={t(
+                'bot.runConfig.sharedHelper',
+                'Shared across main chat and all connected channels. Quick-switch it anytime from the chat bar.'
+              )}
+            >
+              <span {...stylex.props(styles.metaValue)}>{modelSummary}</span>
             </CompactRow>
           ) : null}
           {onNewConversation ? (
@@ -440,7 +453,6 @@ export function BotSetting() {
   const { repos: memoryRepos } = useMemoryRepos();
   const { readFile, writeFile } = useMemoryRepoActions();
   const { machines } = useVisibleMachineMetas({ includeMachineFlock: false });
-  const allAgentConfigs = useAtomValue(getAllAgentConfigAtom);
   const { updateSessionMetadata } = useSessionActions();
   const { resetBotConversation, creating: creatingNewConversation } = useResetBotConversation();
   const [saving, setSaving] = useState(false);
@@ -597,10 +609,12 @@ export function BotSetting() {
   const machineName = primaryBot
     ? machines.get(primaryBot.machineId)?.name?.trim() || primaryBot.machineId
     : null;
-  const agentName = useMemo(() => {
-    if (!primaryBot?.agentConfigId) return null;
-    return allAgentConfigs.find((cfg) => cfg.id === primaryBot.agentConfigId)?.name ?? null;
-  }, [allAgentConfigs, primaryBot?.agentConfigId]);
+  const { committedAgentConfig, summaryLabel: modelSummary } = useBotRunConfigSummary({
+    bot: primaryBot,
+    machineId: primaryBot?.machineId,
+    agentConfigId: primaryBot?.agentConfigId,
+  });
+  const agentName = committedAgentConfig?.name ?? null;
 
   const handleCreateMemory = async (repoName: string) => {
     if (!primaryBot || !runtime || !workspaceId || runtime.workspaceId !== workspaceId) {
@@ -742,6 +756,7 @@ export function BotSetting() {
       targetMachineId={primaryBotMachineId}
       machineName={machineName}
       agentName={agentName}
+      modelSummary={modelSummary}
       saving={saving}
       creatingNewConversation={creatingNewConversation}
       onSave={handleSave}

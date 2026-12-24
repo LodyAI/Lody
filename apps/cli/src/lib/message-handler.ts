@@ -139,6 +139,7 @@ import {
   formatHumanSenderHeader,
   isBotSession,
   readMessageAuthor,
+  verifyWorkspaceBot,
 } from '@lody/shared';
 import { HumanSpeakerTracker } from '@/session/human-speaker-tracker';
 import { resolveSessionMessageAuthor } from '@/session/message-author';
@@ -488,7 +489,7 @@ import { TARGET_CATCH_UP_TIMEOUT_MS } from '@/orchestration/coordinator-ports';
 import { LodyOperationCoordinator } from '@/orchestration/operation-coordinator';
 import { BotRuntimeService } from '@/bot/bot-runtime-service';
 import { MemoryRepoService } from '@/memory';
-import { readBotWorkItemsForSession } from '@/bot/bot-catalog';
+import { readBotWorkItemsForSession, readWorkspaceBotForSession } from '@/bot/bot-catalog';
 import {
   createLocalSessionCommandEnvironment,
   getSessionCommandEnvironment,
@@ -2219,27 +2220,38 @@ export class MessageHandler {
     sessionDoc: SessionDocument,
     agentConfigIdOverride?: AgentConfigId | null
   ): Promise<AcpSessionRunConfig> {
-    if (config.agentType !== 'sorbet') return config;
+    if (config.cliType !== 'builtin' || config.agentType !== 'sorbet') return config;
+    let resolved = config;
     try {
+      const sessionMeta = await sessionDoc.getMetaState();
+      if (isBotSession(sessionMeta)) {
+        const bot = await readWorkspaceBotForSession(
+          this.workspaceDocument.repo,
+          this.workspaceId,
+          sessionMeta
+        );
+        const verifiedBot = verifyWorkspaceBot(bot, this.workspaceId);
+        if (verifiedBot?.runConfig) {
+          resolved = withAgentSessionDefaults(resolved, verifiedBot.runConfig);
+        }
+      }
       const agentConfigId = resolveEffectiveAcpAgentConfigId({
         override: agentConfigIdOverride,
         metaAgentConfigId:
-          agentConfigIdOverride === undefined
-            ? (await sessionDoc.getMetaState())?.agentConfigId
-            : undefined,
+          agentConfigIdOverride === undefined ? sessionMeta?.agentConfigId : undefined,
       });
-      if (!agentConfigId) return config;
+      if (!agentConfigId) return resolved;
       const provider = await this.workspaceDocument.getAgentConfigById(
         agentConfigId,
         this.machineId
       );
-      return withAgentSessionDefaults(config, provider?.sessionDefaults);
+      return withAgentSessionDefaults(resolved, provider?.sessionDefaults);
     } catch (error) {
       // Defaults are a convenience: an unreadable Provider row must not stop the turn.
       this.logger.debug(
         `[${sessionDoc.sessionId}] Session defaults unavailable: ${formatErrorMessage(error)}`
       );
-      return config;
+      return resolved;
     }
   }
 

@@ -53,6 +53,7 @@ import {
   Bell,
   Check,
   ChevronRight,
+  Cpu,
   KeyRound,
   MessageSquare,
   Pencil,
@@ -104,6 +105,7 @@ import {
   type ConnectorItemStatusTone,
 } from './bot-connector-shared';
 import { ConnectorBrandLogo } from './connector-brand-logo';
+import { useBotRunConfigSummary } from './bot-run-config';
 import { useWorkspaceLocalAccountId } from '@/lib/e2ee-account';
 import { sendLocalSessionControl } from '@/lib/electron-ipc-client';
 import { formatLocalizedRelativeTime } from '@/lib/format-relative-time';
@@ -206,6 +208,43 @@ const styles = stylex.create({
     display: 'flex',
     flexDirection: 'column',
     gap: 10,
+  },
+  botModelBar: {
+    display: 'flex',
+    alignItems: 'center',
+    justifyContent: 'space-between',
+    gap: space[2],
+    paddingBlock: 7,
+    paddingInline: space[3],
+    borderRadius: radius.medium,
+    borderWidth: 1,
+    borderStyle: 'solid',
+    borderColor: colors.separator,
+    backgroundColor: colors.elevatedBackground,
+    fontSize: text.footnoteSize,
+    lineHeight: text.footnoteLeading,
+    color: colors.secondaryLabel,
+    minWidth: 0,
+  },
+  botModelBarLeft: {
+    display: 'inline-flex',
+    alignItems: 'center',
+    gap: 6,
+    minWidth: 0,
+    flex: 1,
+  },
+  botModelBarValue: {
+    color: colors.label,
+    fontWeight: 500,
+    overflow: 'hidden',
+    textOverflow: 'ellipsis',
+    whiteSpace: 'nowrap',
+  },
+  botModelBarHint: {
+    fontSize: 11,
+    color: colors.tertiaryLabel,
+    flexShrink: 0,
+    whiteSpace: 'nowrap',
   },
   connectorCard: {
     gap: space[2],
@@ -1615,6 +1654,11 @@ export function BotConnectorsPanel({
   const targetMachine = effectiveMachineId ? machines.get(effectiveMachineId) : undefined;
   const machineTimeZone = targetMachine?.timeZone ?? getDeviceTimeZone();
   const machineDisplayName = targetMachine?.name?.trim() || effectiveMachineId || 'Local';
+  const { summaryLabel: botModelSummary } = useBotRunConfigSummary({
+    bot: resolvedBot,
+    machineId: effectiveMachineId,
+    agentConfigId: resolvedBot?.agentConfigId ?? coordinatorSession?.agentConfigId,
+  });
 
   const mountedConnections = useMemo(() => {
     const merged = new Map<string, BotConnectionDoc>();
@@ -2255,6 +2299,20 @@ export function BotConnectorsPanel({
               </div>
             ) : (
               <div {...stylex.props(styles.mountedList)}>
+                {botModelSummary ? (
+                  <div
+                    {...stylex.props(styles.botModelBar)}
+                    data-testid="bot-connectors-model-summary"
+                  >
+                    <span {...stylex.props(styles.botModelBarLeft)}>
+                      <Cpu size={13} aria-hidden="true" />
+                      <span {...stylex.props(styles.botModelBarValue)}>{botModelSummary}</span>
+                    </span>
+                    <span {...stylex.props(styles.botModelBarHint)}>
+                      {t('bot.runConfig.sharedWithConnectors', 'Follows Bot model')}
+                    </span>
+                  </div>
+                ) : null}
                 {mountedConnections.map((conn) => {
                   const isBusy = busyId === conn.id;
                   const status = resolveConnectionStatus(conn, connectionRuntimeById[conn.id], t);

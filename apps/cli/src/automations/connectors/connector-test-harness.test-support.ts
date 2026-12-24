@@ -465,7 +465,7 @@ export async function createTriggerHarness(options: CreateTriggerHarnessOptions 
       userId,
       bot: targetBotId ? { version: 1, botId: targetBotId } : { version: 1 },
       cliType: 'builtin',
-      agentType: options.agentType ?? 'claude',
+      agentType: options.agentType ?? 'sorbet',
       ...(options.project ? { project: options.project } : {}),
       status: SessionStatusFactory.idle(),
       isArchived: false,

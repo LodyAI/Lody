@@ -1,7 +1,9 @@
 import * as stylex from '@stylexjs/stylex';
 import {
+  canManageWorkspaceBot,
   normalizeSessionInputBlocks,
   resolveActiveAssistantTurnId,
+  resolveSessionConversationConfig,
   toBotProfile,
   type BotCollabRequestKind,
   type BotId,
@@ -66,7 +68,6 @@ import {
   SessionChatInputArea,
   type SessionChatInputAreaHandle,
   type SessionSendMessageOptions,
-  type SessionTurnAgentRoleSelection,
 } from '@/components/sessions/session-chat-input-area';
 import { SessionConversationPage } from '@/components/sessions/session-conversation-page';
 import { SessionInfoBar } from '@/components/sessions/session-info-bar';
@@ -91,14 +92,17 @@ import { useSessionActions } from '@/hooks/use-session-actions';
 import { useSessionDoc } from '@/hooks/use-session-doc';
 import { useSessionMcpSelection } from '@/hooks/use-session-mcp-selection';
 import { useSessionReadReceipts } from '@/hooks/use-session-read-receipts';
-import { useSessionRunConfig } from '@/hooks/use-session-run-config';
 import { useSessionSendPipeline } from '@/hooks/use-session-send-pipeline';
 import { useWorkspaceCloudMachines } from '@/hooks/use-workspace-cloud-machines';
 import { useWorkspaceFeature } from '@/hooks/use-workspace-feature';
 import { useWorkspaceMembers } from '@/hooks/use-workspace-members';
 import { useWorkspaceSenderProfile } from '@/hooks/use-workspace-sender-profile';
 import { buildCloudMachineDisplayInfo } from '@/lib/cloud-machines';
-import type { ConversationView, TurnIndexRow } from '@/lib/conversation-view';
+import {
+  collectConversationConfigSources,
+  type ConversationView,
+  type TurnIndexRow,
+} from '@/lib/conversation-view';
 import { resolveHistoryLiveSync } from '@/components/ai-gui/assistant-turn-timing';
 import { useWorkspaceLocalAccountId } from '@/lib/e2ee-account';
 import { hasFileTransfer, readDroppedTransfer } from '@/lib/file-drop';
@@ -127,6 +131,9 @@ import {
   submitDirectColleagueBotRequest,
 } from './bot-collab-request-send';
 import { buildBotThreadDirectoryIndex, type BotThreadDirectoryIndex } from './bot-thread-model';
+import { useBotRunConfig } from './bot-run-config';
+
+const NOOP_CAPTURE_RUN_CONFIG = () => undefined;
 
 const LazyBotObservabilityHeaderButton = lazy(() =>
   import('./bot-observability-panel').then((m) => ({ default: m.BotObservabilityHeaderButton }))
@@ -318,7 +325,6 @@ export const BotChatSurface = memo(
       requestSessionDispatch,
       requestSessionSteer,
       requestSessionCancel,
-      updateSessionMetadata,
     } = useSessionActions();
 
     const conversationVersion = useConversationVersion(conversationView);
@@ -327,39 +333,42 @@ export const BotChatSurface = memo(
       { extendToLastUserTurn: true }
     );
 
+    const sessionHistoryLength = conversationView?.turnCount ?? 0;
+    const isEmptyConversation = sessionDocReady && sessionHistoryLength === 0;
+    const conversationConfigSources = useMemo(
+      () =>
+        conversationView ? collectConversationConfigSources(conversationView, sessionTailFrom) : [],
+      // eslint-disable-next-line react-hooks/exhaustive-deps
+      [conversationVersion, conversationView, sessionTailFrom]
+    );
+    const sessionConversationConfig = useMemo(
+      () => resolveSessionConversationConfig(conversationConfigSources, sessionDoc?.mq ?? []),
+      [conversationConfigSources, sessionDoc?.mq]
+    );
+
+    const canManageBot = Boolean(bot && canManageWorkspaceBot(bot, currentUserId));
     const {
-      agentSwitch,
       availableCommands,
-      captureRunConfigForSend,
+      committedAgentConfig,
+      composerAgent,
       configOptionSelectors,
       configOptionValues,
-      hasPendingConfig,
-      isEmptyConversation,
-      modeOptions,
       modelOptions,
       nativeSteerSupport,
+      prepareTurnSend,
       selectConfigOption: handleConfigOptionChange,
-      selectMode: handleModeChange,
-      selectModel: handleModelChange,
-      selectedModeId,
       selectedModelId,
-      sessionConversationConfig,
-      sessionConversationSourceFence,
-      sessionHistoryLength,
+      selectModel: handleModelChange,
       sessionMachine,
-      sessionRunConfigHasUserEdits,
-    } = useSessionRunConfig({
+    } = useBotRunConfig({
+      bot,
+      machineId: session.machineId,
+      agentConfigId: session.agentConfigId,
       session,
-      sessionDoc,
-      conversationView,
-      conversationVersion,
-      sessionTailFrom,
-      documentReady: sessionDocReady,
       runtime,
-      updateSessionMetadata,
-      allowEmptyAgentSelection: true,
+      canManage: canManageBot,
+      sessionCommands: sessionDoc?.acpRuntimeConfig?.availableCommands,
     });
-    const { committedAgentConfig } = agentSwitch;
     const isArchivedSession = session.isArchived === true;
 
     const thinkEffortSelector = useMemo(
@@ -374,11 +383,11 @@ export const BotChatSurface = memo(
       ? configOptionValues[thinkEffortSelector.configId]
       : undefined;
     useComposerCycleCommands({
-      enabled: isVisible && syncEnabled,
+      enabled: isVisible && syncEnabled && canManageBot && !isArchivedSession,
       mode: {
-        values: modeOptions.map((option) => option.value),
-        current: selectedModeId,
-        onSelect: handleModeChange,
+        values: [],
+        current: null,
+        onSelect: () => {},
       },
       model: {
         values: modelOptions.map((option) => option.value),
@@ -637,13 +646,13 @@ export const BotChatSurface = memo(
       project: session.project,
       senderUserId: currentUserId ?? session.userId,
       currentUser,
-      selectedModeId,
+      selectedModeId: null,
       selectedModelId,
       configOptionValues,
-      conversationMemory: sessionConversationConfig.memory,
+      conversationMemory: bot?.memory ?? sessionConversationConfig.memory,
       selectedMcpServerIds: mcpSelection.selectedIds,
-      prepareTurnSend: agentSwitch.prepareTurnSend,
-      captureRunConfigForSend,
+      prepareTurnSend,
+      captureRunConfigForSend: NOOP_CAPTURE_RUN_CONFIG,
       addSessionHistory,
       pushMessageQueue,
       waitUntilSynced,
@@ -663,7 +672,7 @@ export const BotChatSurface = memo(
     const dispatchInputBlocks = useCallback(
       async (
         inputBlocks: SessionInputBlock[],
-        options?: SessionSendMessageOptions & { agentRole?: SessionTurnAgentRoleSelection }
+        options?: SessionSendMessageOptions
       ): Promise<boolean> => {
         const normalized = normalizeSessionInputBlocks(inputBlocks, '');
         if (normalized.length === 0 && !options?.attachments?.length) return false;
@@ -682,7 +691,6 @@ export const BotChatSurface = memo(
         void ensureCloudMachineAwake(session.machineId, { reason: 'send' });
 
         const sharedOptions = {
-          agentRole: options?.agentRole,
           attachments: options?.attachments,
           mcpServerIds: options?.mcpServerIds,
           replyTo: options?.replyTo,
@@ -754,7 +762,7 @@ export const BotChatSurface = memo(
     const handleSendMessage = useCallback(
       async (
         inputBlocks: SessionInputBlock[],
-        agentRole: SessionTurnAgentRoleSelection,
+        _agentRole: unknown,
         options?: SessionSendMessageOptions
       ): Promise<boolean> => {
         const directCollabMatch = isOwnPrimaryBot
@@ -802,8 +810,7 @@ export const BotChatSurface = memo(
         return await mcpSelection.send(
           session.id,
           options,
-          (mcpServerIds) =>
-            dispatchInputBlocks(inputBlocks, { ...options, agentRole, mcpServerIds }),
+          (mcpServerIds) => dispatchInputBlocks(inputBlocks, { ...options, mcpServerIds }),
           (failed) => {
             reportMcpDefaultsBlocked(
               t,
@@ -812,7 +819,6 @@ export const BotChatSurface = memo(
               () => {
                 void dispatchInputBlocks(inputBlocks, {
                   ...options,
-                  agentRole,
                   mcpServerIds: [],
                   skipMcpOnce: true,
                 });
@@ -918,7 +924,10 @@ export const BotChatSurface = memo(
       onVisibleTurnRangeChange,
     } = useConversationStreamItems(conversationView ?? null, session.id);
 
-    const composerAgent = useMemo(() => agentSwitch.resolveComposerAgent(), [agentSwitch]);
+    const runConfigDisabledReason =
+      bot && !canManageBot
+        ? t('bot.runConfig.ownerOnly', 'Only the Bot owner can change model settings')
+        : undefined;
 
     const observabilityNode = developerModeEnabled ? (
       <Suspense fallback={null}>
@@ -1095,15 +1104,9 @@ export const BotChatSurface = memo(
                   canStopAgent={activeAssistantTurnId != null}
                   isDark={isDark}
                   isEmptyConversation={isEmptyConversation}
-                  selectedModeId={selectedModeId}
                   selectedModelId={selectedModelId}
-                  durableAgentRoleId={sessionConversationConfig.agentRoleId}
-                  durableAgentRoleRevision={sessionConversationConfig.agentRoleRevision}
-                  durableAgentRoleSourceTurnKey={sessionConversationSourceFence.currentTurnKey}
-                  durableAgentRoleKnownTurnKeys={sessionConversationSourceFence.knownTurnKeys}
-                  durableAgentRoleReady={sessionDocReady || hasPendingConfig}
-                  runConfigHasUserEdits={sessionRunConfigHasUserEdits}
-                  modeOptions={modeOptions}
+                  disableAgentRole
+                  runConfigDisabledReason={runConfigDisabledReason}
                   modelOptions={modelOptions}
                   quotaConfig={committedAgentConfig}
                   configOptionSelectors={configOptionSelectors}
@@ -1115,7 +1118,6 @@ export const BotChatSurface = memo(
                   mcpDefaultsFailed={mcpSelection.defaultsFailed}
                   onRetryMcpDefaults={mcpSelection.retryDefaults}
                   hideTopSpacer
-                  onModeChange={handleModeChange}
                   onModelChange={handleModelChange}
                   onConfigOptionChange={handleConfigOptionChange}
                   onSendMessage={handleSendMessage}

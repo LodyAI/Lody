@@ -33,6 +33,7 @@ import { createSessionBackend } from '@/session/session-backend';
 import { formatErrorMessage } from '@/utils/format-error';
 import type { Logger } from '@/utils/logger';
 import {
+  isBotRuntimeAgentAllowed,
   readBotWorkItemsForSession,
   readMergedBotWorkItems,
   resolveSessionBotIdFromRepo,
@@ -116,9 +117,17 @@ export class BotRuntimeService {
         return buildChildTurnWatchdogSnapshot(assistantTurn, meta);
       },
       dispatchWake: async ({ coordinator, payload, prompt }) => {
-        if (!coordinator.cliType || !coordinator.agentType || !coordinator.userId) return;
+        if (
+          !coordinator.cliType ||
+          !coordinator.agentType ||
+          !coordinator.userId ||
+          !isBotRuntimeAgentAllowed(coordinator)
+        ) {
+          return;
+        }
         await enqueueBotSessionTurn({
           manager: deps.workspaceDocument,
+          workspaceId: deps.workspaceId,
           sessionId: coordinator.id,
           machineId: deps.machineId,
           meta: coordinator,

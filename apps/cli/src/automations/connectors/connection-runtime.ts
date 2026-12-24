@@ -4,7 +4,7 @@ import {
   SESSION_IMAGE_MAX_SIZE_BYTES,
   formatBotChannelMessagePrompt,
   maskExternalId,
-  verifyWorkspaceBotOwnership,
+  verifyWorkspaceBot,
   type BotConnectionConfig,
   type BotConnectionRuntimeStatus,
   type BotId,
@@ -1270,12 +1270,8 @@ export class BotConnectionRuntime {
               effectiveBotId
             )
           : null);
-      const botMemory =
-        effectiveBot &&
-        !effectiveBot.isArchived &&
-        verifyWorkspaceBotOwnership(effectiveBot, this.deps.workspaceId)
-          ? effectiveBot.memory
-          : undefined;
+      const verifiedBot = verifyWorkspaceBot(effectiveBot, this.deps.workspaceId);
+      const botMemory = verifiedBot && !verifiedBot.isArchived ? verifiedBot.memory : undefined;
       const { ctxRow, contextMeta } = await this.ensureChannelContextSession({
         connectionRow: latestRow,
         primaryMeta: primary.meta,
@@ -1375,6 +1371,8 @@ export class BotConnectionRuntime {
 
       await enqueueBotSessionTurn({
         manager: this.deps.manager,
+        workspaceId: this.deps.workspaceId,
+        bot: verifiedBot,
         sessionId: contextSessionId,
         machineId: this.deps.machineId,
         meta: { ...contextMeta, cliType: primary.cliType, agentType: primary.agentType },

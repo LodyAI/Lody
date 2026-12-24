@@ -8991,7 +8991,11 @@ export class SessionExecutionService {
                 self.deps.workspaceDocument.repo,
                 message.workspaceId,
                 botAccessMeta,
-                userId
+                userId,
+                {
+                  cliType: acpSessionConfig.cliType ?? botAccessMeta?.cliType,
+                  agentType: acpSessionConfig.agentType ?? botAccessMeta?.agentType,
+                }
               )
             )
             .pipe(
@@ -9350,7 +9354,11 @@ export class SessionExecutionService {
       this.deps.workspaceDocument.repo,
       workspaceId,
       existingMeta,
-      message.userId
+      message.userId,
+      {
+        cliType: acpSessionConfig.cliType,
+        agentType: acpSessionConfig.agentType,
+      }
     );
     const createIsCollabRequest = readSessionBotContextKind(existingMeta) === 'collab_request';
     const createBotBootstrap = await resolveBotSessionBootstrap(

@@ -664,7 +664,9 @@ Adapter source at the pinned submodule commits (2026-11-12) advertises the capab
 for Claude (append and override), Codex (append only), DeepSeek Harness, Pi, and Kimi
 when its session runtime is bound. The Grok and Devin proxies forward the upstream
 CLI's capabilities, and the Lody Agent (Sorbet) ships outside this repository, so for
-them only the runtime probe decides. Rationale and scope:
+them only the runtime probe decides. While multiple adapters implement ACP
+`systemPrompt`, production Bot execution is restricted to Lody Agent (`builtin:sorbet`;
+see [Bot runtime contracts](../bot/AGENTS.md)). Rationale and scope:
 [project coordinator note](../../../../.agents/notes/proposed/feature/2026-11-11-project-coordinator-mode.md).
 
 ### Local project identity
