@@ -6,8 +6,8 @@ use lody_app::{
 };
 use lody_ports::{
     DataPlaneRoom, LocalProjectId, LoroSessionDocMutation, MachineAccessCheck,
-    MachineAccessDecision, PortError, PortErrorKind, PortResult, TurnId, UserId, VerifiedPrincipal,
-    WorkspaceId, WorkspaceSecurityMode,
+    MachineAccessDecision, PortError, PortErrorKind, PortResult, RemoteRoomConnectionSyncStatus,
+    TurnId, UserId, VerifiedPrincipal, WorkspaceId, WorkspaceSecurityMode,
 };
 use lody_telemetry::ResultObserveExt as _;
 use serde_json::{Map, Value, json};
@@ -155,8 +155,27 @@ impl DaemonRuntime {
         })
     }
 
+    /// A Session missing here may simply not have arrived while a mount is still syncing its list.
+    fn has_mount_waiting_for_first_sync(&self) -> bool {
+        let syncs = self.remote_sync_handle.read().is_some();
+        self.workspaces.read().list_views().iter().any(|mount| {
+            matches!(mount.security_mode, WorkspaceSecurityMode::Unknown)
+                || (syncs
+                    && !is_local_workspace(&mount.workspace_id)
+                    && self.data_plane.as_ref().is_some_and(|dp| {
+                        matches!(
+                            dp.remote_room_connection_sync_status(
+                                &mount.workspace_id,
+                                &DataPlaneRoom::Meta,
+                            ),
+                            Ok(RemoteRoomConnectionSyncStatus::Syncing { .. })
+                        )
+                    }))
+        })
+    }
+
     fn is_inbox_startup_sync_pending(&self) -> bool {
-        if self.workspaces.read().has_pending_initial_sync() {
+        if self.has_mount_waiting_for_first_sync() {
             return true;
         }
         if self.has_unattached_active_catalog_workspace() {
@@ -261,7 +280,7 @@ impl DaemonRuntime {
                 reason: "session_not_found".to_string(),
             });
         };
-        if self.workspaces.read().is_revoked(&ws) {
+        if crate::cloud_mounts::is_cloud_workspace_removed(self, &ws) {
             return Ok(SessionInboxDeliverOutcome::Unsubscribe {
                 reason: "workspace_unavailable".to_string(),
             });

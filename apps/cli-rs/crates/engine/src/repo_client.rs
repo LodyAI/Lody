@@ -7,12 +7,10 @@ use lody_ports::{
     DataPlaneRoom, EnginePort, EpochKeyMaterial, LocalProjectId, MachineId, MachineSignTurnRequest,
     MachineSignedTurnIntent, PortError, PortErrorKind, PortResult, QueuedDraftItem,
     SessionDocAutomationTurnProbe, SessionId, SessionMetaSnapshot, SessionRunStatus, TurnId,
-    WorkspaceId, WorkspaceRemoteSyncConfig, WorkspaceRemoteSyncOutcome, WorkspaceSecurityMode,
+    WorkspaceId, WorkspaceSecurityMode,
 };
 use loro_json_patch::{JsonOp, JsonPatch, JsonPath, JsonValue, PathSeg};
-use loro_repo_engine::{
-    ClientRequest, DocRootContainerKind, RemoteConfig, RepoError, RoomKey, RpcResult,
-};
+use loro_repo_engine::{ClientRequest, DocRootContainerKind, RepoError, RoomKey, RpcResult};
 use loro_repo_types::{WirePatch, WirePath};
 use serde_json::{Value, json};
 use std::collections::BTreeMap;
@@ -541,41 +539,8 @@ impl EnginePort for RepoEngineClient {
         )
     }
 
-    fn configure_workspace_remote(
-        &self,
-        workspace_id: &WorkspaceId,
-        config: &WorkspaceRemoteSyncConfig,
-    ) -> PortResult<()> {
-        let remote = RemoteConfig {
-            remote_id: config.remote_id.clone(),
-            base_url: config.sync_url.clone(),
-            encrypted: config.encrypted,
-            bucket: Some(crate::lody_routes::LODY_STREAMS_BUCKET_ID.to_string()),
-            space: None,
-            snapshot_zstd: true,
-            paused: false,
-            auth_token: Some(config.auth_token.clone()),
-            routes: crate::lody_routes::lody_workspace_routes(&workspace_id.0),
-            shard_urls: None,
-            aad_domain: config.aad_domain.clone(),
-        };
-        self.hub.configure_remote(workspace_id, remote)
-    }
-
-    fn sync_workspace_remote(
-        &self,
-        workspace_id: &WorkspaceId,
-        remote_id: &str,
-    ) -> PortResult<WorkspaceRemoteSyncOutcome> {
-        self.hub.sync_remote(workspace_id, remote_id)
-    }
-
-    fn remove_workspace_remote(
-        &self,
-        workspace_id: &WorkspaceId,
-        remote_id: &str,
-    ) -> PortResult<()> {
-        self.hub.remove_remote(workspace_id, remote_id)
+    fn remove_workspace_remotes(&self, workspace_id: &WorkspaceId) -> PortResult<()> {
+        self.hub.remove_remotes(workspace_id)
     }
 
     fn probe_session_doc_automation_turn(

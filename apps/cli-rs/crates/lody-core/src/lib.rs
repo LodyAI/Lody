@@ -9,6 +9,7 @@ pub mod execution_approval;
 pub mod fs_util;
 pub mod profile;
 pub mod today;
+pub mod workspace_rooms;
 
 pub use control_plane::{
     AuthAndAccessPort, E2eeControlPort, EntitlementControlPort, LodyControlBackend,
@@ -57,3 +58,4 @@ pub use profile::{
     OFFICIAL_CLOUD_SERVER_ID, ServerId, ServerProfile, SiteOrigin, StreamsSyncUrl,
     WELL_KNOWN_CONFIGURATION_PATH, WellKnownDiscoveryDoc, normalize_server_origin,
 };
+pub use workspace_rooms::{EngineRooms, WorkspaceRooms, WorkspaceToken, WorkspaceTokens};

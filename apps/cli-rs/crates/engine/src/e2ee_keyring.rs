@@ -5,7 +5,9 @@
 //! adding a `loro-e2ee` crate dependency to `lody-engine`.
 
 use crate::hub::{LoroEngineHub, WorkspaceE2eeLifecycleState, map_v2_err};
+use crate::workspace_bundle::open_flock_from_bytes;
 use lody_ports::{EpochKeyMaterial, PortError, PortErrorKind, PortResult, WorkspaceId};
+use loro_repo_engine::{ClientRequest, EncryptionPolicy, RepoError, RoomKey};
 use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
@@ -243,6 +245,9 @@ impl HubKeyringAdapter {
         let merged = merge_owner_states(&next_owners)?;
 
         self.install_merged_state(workspace_id, &merged, prev_merged.as_ref())?;
+        if prev_merged.is_none() {
+            self.encrypt_machine_room(workspace_id)?;
+        }
 
         self.hub.keyring_owners.lock().insert(
             workspace_id.clone(),
@@ -321,6 +326,32 @@ impl HubKeyringAdapter {
         self.hub
             .drop_workspace_fail_closed_async(workspace_id)
             .await
+    }
+
+    /// Older daemons created this machine's Flock room before they had the workspace's keys, so
+    /// the engine holds it as plaintext, and one such room keeps the whole workspace from syncing.
+    fn encrypt_machine_room(&self, workspace_id: &WorkspaceId) -> PortResult<()> {
+        let machine_id = &self.hub.machine_id().0;
+        let room = RoomKey::flock(format!("{}:mf:{machine_id}", workspace_id.0));
+        let created = self.hub.engine().execute(ClientRequest::CreateRoom {
+            namespace: workspace_id.0.clone(),
+            room: room.clone(),
+            encryption: EncryptionPolicy::Encrypted,
+            root_containers: BTreeMap::new(),
+            doc_schema: None,
+        });
+        match created {
+            Ok(_) => Ok(()),
+            Err(RepoError::EncryptionPolicyMismatch(_)) => {
+                let bytes = self.hub.export_flock_bytes_or_empty(workspace_id, &room)?;
+                let mut rows = open_flock_from_bytes(Some(&bytes), machine_id)?;
+                let rows = rows.export_json(None, None, None);
+                self.hub.delete_room(workspace_id, &room)?;
+                self.hub
+                    .import_flock_bundle_into_engine(workspace_id, &room, rows)
+            }
+            Err(err) => Err(map_v2_err(err)),
+        }
     }
 
     fn install_merged_state(

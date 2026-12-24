@@ -2694,9 +2694,9 @@ impl DaemonRuntime {
         if let Some(runner) = &self.loro_runner {
             runner.set_remote_sync(handle);
         }
-        crate::remote_sync_runner::reconcile_cloud_catalog_mounts(self);
+        crate::cloud_mounts::reconcile_cloud_catalog_mounts(self);
         self.remote_retry_state.bump_reconnect_epoch();
-        self.request_all_workspaces_remote_reconnect();
+        self.wake_mounts_after_cloud_attach();
         self.enable_attachment_backfill_for_mounted_workspaces();
         if let Ok(active) = self.deps.inbox.list_active_operations()
             && !active.is_empty()
@@ -2727,11 +2727,11 @@ impl DaemonRuntime {
         room: &DataPlaneRoom,
     ) {
         if workspace_id.0 == "*" && matches!(room, DataPlaneRoom::Meta) {
-            crate::remote_sync_runner::reconcile_cloud_catalog_mounts(self);
+            crate::cloud_mounts::reconcile_cloud_catalog_mounts(self);
         } else {
-            crate::remote_sync_runner::sync_cloud_workspace_mount_state(self, workspace_id);
+            crate::cloud_mounts::sync_cloud_workspace_mount_state(self, workspace_id);
             if matches!(room, DataPlaneRoom::Meta) {
-                crate::remote_sync_runner::reconcile_cloud_catalog_mounts(self);
+                crate::cloud_mounts::reconcile_cloud_catalog_mounts(self);
             }
         }
         if let DataPlaneRoom::RoostStream { session_id } = room {

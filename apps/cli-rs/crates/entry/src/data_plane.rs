@@ -1705,14 +1705,6 @@ fn encode_delta_payloads(
             }
             Ok(out)
         }
-        DataPlaneDelta::FlockBinary { data_base64 } => {
-            if data_base64.len() > max_payload_bytes {
-                return Err(LOCAL_LORO_DATA_PLANE_PAYLOAD_TOO_LARGE);
-            }
-            let encoded = serde_json::to_value(DataPlaneDelta::FlockBinary { data_base64 })
-                .map_err(|_| LOCAL_LORO_DATA_PLANE_PAYLOAD_TOO_LARGE)?;
-            Ok(vec![encoded])
-        }
     }
 }
 
@@ -2300,27 +2292,6 @@ async fn handle_client_line(
                         return;
                     }
                     DataPlaneDelta::FlockJson { bundle }
-                }
-                "flock-binary" => {
-                    let Some(b64) = payload_val.get("dataBase64").and_then(Value::as_str) else {
-                        return;
-                    };
-                    if b64.len() > hub.limits.max_payload_bytes {
-                        send_room_error(
-                            tx,
-                            workspace_id,
-                            peer_id,
-                            None,
-                            &room_val,
-                            LOCAL_LORO_DATA_PLANE_PAYLOAD_TOO_LARGE,
-                            "Flock binary payload exceeded local data-plane budget",
-                            true,
-                        );
-                        return;
-                    }
-                    DataPlaneDelta::FlockBinary {
-                        data_base64: b64.to_string(),
-                    }
                 }
                 _ => return,
             };
