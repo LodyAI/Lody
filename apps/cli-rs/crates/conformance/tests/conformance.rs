@@ -570,6 +570,9 @@ mod e2ee_sorbet_ipc_conformance {
                         name: provider.name,
                         protocol: provider.protocol,
                         base_url: provider.base_url,
+                        auth_mode: provider.auth_mode,
+                        kind: provider.kind,
+                        preset_id: provider.preset_id,
                         models: provider.models,
                     };
                     let snapshot = SorbetStoreMirror {

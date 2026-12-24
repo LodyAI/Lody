@@ -267,6 +267,9 @@ impl SorbetControlPort for RecordingSorbetControl {
                     name: provider.name,
                     protocol: provider.protocol,
                     base_url: provider.base_url,
+                    auth_mode: provider.auth_mode,
+                    kind: provider.kind,
+                    preset_id: provider.preset_id,
                     models: provider.models,
                 };
                 let snapshot = SorbetStoreMirror {
@@ -297,6 +300,9 @@ impl SorbetControlPort for RecordingSorbetControl {
                     name: provider.name,
                     protocol: provider.protocol,
                     base_url: provider.base_url,
+                    auth_mode: provider.auth_mode,
+                    kind: provider.kind,
+                    preset_id: provider.preset_id,
                     models: Vec::new(),
                 },
             }),
@@ -314,6 +320,22 @@ impl SorbetControlPort for RecordingSorbetControl {
                     display_name: "GPT-5".to_string(),
                 }],
             }),
+            SorbetControlCommand::ProviderEndpointsList => {
+                Ok(SorbetControlResult::ProviderEndpointsList {
+                    endpoints: Vec::new(),
+                })
+            }
+            SorbetControlCommand::ProviderEndpointsSet { .. } => {
+                Ok(SorbetControlResult::ProviderEndpointsSet)
+            }
+            SorbetControlCommand::ProviderEndpointsReset { .. } => {
+                Ok(SorbetControlResult::ProviderEndpointsReset)
+            }
+            SorbetControlCommand::LocalProvidersProbe => {
+                Ok(SorbetControlResult::LocalProvidersProbe {
+                    results: Vec::new(),
+                })
+            }
             SorbetControlCommand::HostSettingsGet { .. } => {
                 Ok(SorbetControlResult::HostSettingsGet {
                     settings: SorbetHostSettings {

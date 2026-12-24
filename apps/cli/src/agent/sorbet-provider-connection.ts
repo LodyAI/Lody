@@ -37,7 +37,11 @@ export async function createLocalSorbetProvider(
   ).provider;
 }
 export async function updateLocalSorbetProvider(
-  provider: SorbetCustomProviderUpdateRequest,
+  provider: SorbetCustomProviderUpdateRequest & {
+    authMode?: SorbetCustomProviderInput['authMode'];
+    kind?: SorbetCustomProviderInput['kind'];
+    presetId?: string;
+  },
   signal?: AbortSignal
 ) {
   return response.parse(

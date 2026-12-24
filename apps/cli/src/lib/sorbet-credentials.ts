@@ -11,13 +11,18 @@ import { getLodyDataDir } from '@lody/shared/node/installation-profile';
 import {
   SorbetPluginScanResultSchema,
   SorbetPluginsConfigSchema,
+  type SorbetConfigurableProvider,
   type SorbetConfigurePluginEntryInput,
+  type SorbetCustomProviderAuthMode,
   type SorbetCustomProviderEdit,
   type SorbetCustomProviderInput,
+  type SorbetCustomProviderKind,
   type SorbetHostSettingsUpdate,
+  type SorbetLocalGatewayProbeResult,
   type SorbetPluginScanOptions,
   type SorbetPluginsConfig,
 } from '@lody/shared/local-machine-rpc';
+import { probeLocalGatewaysFallback } from './sorbet-local-probe-fallback';
 
 import type { LoroDocumentManager } from '@/lib/loro/doc';
 
@@ -229,16 +234,26 @@ export function createSorbetCredentialsHandler(
       try {
         // Sorbet persists extra provider/model metadata (e.g. modelsSource, catalogRefs,
         // contextWindow) that the strict machine RPC wire contract omits.
-        return (await control.providers.listCustom({ signal })).map((provider) => ({
-          id: provider.id,
-          name: provider.name,
-          protocol: provider.protocol,
-          baseUrl: provider.baseUrl,
-          models: provider.models.map((model) => ({
-            id: model.id,
-            ...(model.name?.trim() ? { name: model.name } : {}),
-          })),
-        }));
+        return (await control.providers.listCustom({ signal })).map((provider) => {
+          const extended = provider as typeof provider & {
+            authMode?: SorbetCustomProviderAuthMode;
+            kind?: SorbetCustomProviderKind;
+            presetId?: string;
+          };
+          return {
+            id: provider.id,
+            name: provider.name,
+            protocol: provider.protocol,
+            baseUrl: provider.baseUrl,
+            ...(extended.authMode !== undefined ? { authMode: extended.authMode } : {}),
+            ...(extended.kind !== undefined ? { kind: extended.kind } : {}),
+            ...(extended.presetId !== undefined ? { presetId: extended.presetId } : {}),
+            models: provider.models.map((model) => ({
+              id: model.id,
+              ...(model.name?.trim() ? { name: model.name } : {}),
+            })),
+          };
+        });
       } finally {
         await control.close();
       }
@@ -269,10 +284,18 @@ export function createSorbetCredentialsHandler(
           (provider) => provider.id === providerId
         );
         if (!stored) throw new Error('Custom provider not found');
+        const storedExtended = stored as typeof stored & {
+          authMode?: SorbetCustomProviderAuthMode;
+          kind?: SorbetCustomProviderKind;
+          presetId?: string;
+        };
         const { updateLocalSorbetProvider } = await import('@/agent/sorbet-provider-connection');
         return await updateLocalSorbetProvider(
           {
             providerId,
+            ...(storedExtended.authMode !== undefined ? { authMode: storedExtended.authMode } : {}),
+            ...(storedExtended.kind !== undefined ? { kind: storedExtended.kind } : {}),
+            ...(storedExtended.presetId !== undefined ? { presetId: storedExtended.presetId } : {}),
             ...edit,
             models: stored.models,
             ...(stored.catalogRefs ? { catalogRefs: stored.catalogRefs } : {}),
@@ -320,6 +343,87 @@ export function createSorbetCredentialsHandler(
       } finally {
         await control.close();
       }
+    },
+    async listProviderEndpoints(
+      configId: AgentConfigId | undefined,
+      signal?: AbortSignal
+    ): Promise<SorbetConfigurableProvider[]> {
+      if (configId) await validate(configId);
+      const control = await openSorbetControl({ dataDirectory, signal });
+      try {
+        const list = await control.providers.listConfigurable({ signal });
+        return list.map((entry) => {
+          const extended = entry as typeof entry & {
+            defaultConfiguration?: { apiType: string; baseUrl: string };
+            overridden?: boolean;
+          };
+          return {
+            providerId: entry.providerId,
+            supported: [...entry.supported],
+            required: entry.required,
+            current: entry.current ? { ...entry.current } : null,
+            ...(extended.defaultConfiguration !== undefined
+              ? { defaultConfiguration: { ...extended.defaultConfiguration } }
+              : {}),
+            ...(extended.overridden !== undefined ? { overridden: extended.overridden } : {}),
+          };
+        });
+      } finally {
+        await control.close();
+      }
+    },
+    async setProviderEndpoint(
+      configId: AgentConfigId | undefined,
+      providerId: string,
+      apiType: string,
+      baseUrl: string,
+      signal?: AbortSignal
+    ) {
+      if (configId) await validate(configId);
+      const control = await openSorbetControl({ dataDirectory, signal });
+      try {
+        await control.providers.setEndpoint(providerId, { apiType, baseUrl }, { signal });
+      } finally {
+        await control.close();
+      }
+    },
+    async resetProviderEndpoint(
+      configId: AgentConfigId | undefined,
+      providerId: string,
+      signal?: AbortSignal
+    ) {
+      if (configId) await validate(configId);
+      const control = await openSorbetControl({ dataDirectory, signal });
+      try {
+        const providers = control.providers as typeof control.providers & {
+          resetEndpoint?: (id: string, options?: { signal?: AbortSignal }) => Promise<void>;
+        };
+        if (typeof providers.resetEndpoint === 'function') {
+          await providers.resetEndpoint(providerId, { signal });
+        } else {
+          // Ephemeral control handle fallback for older @sorbetai/control releases:
+          // deletes the persisted override from provider-endpoints.json before closing.
+          await control.providers.disableEndpoint(providerId, { signal });
+        }
+      } finally {
+        await control.close();
+      }
+    },
+    async probeLocalProviders(signal?: AbortSignal): Promise<SorbetLocalGatewayProbeResult[]> {
+      const control = await openSorbetControl({ dataDirectory, signal });
+      try {
+        const providers = control.providers as typeof control.providers & {
+          probeLocal?: (options?: {
+            signal?: AbortSignal;
+          }) => Promise<readonly SorbetLocalGatewayProbeResult[]>;
+        };
+        if (typeof providers.probeLocal === 'function') {
+          return [...(await providers.probeLocal({ signal }))];
+        }
+      } finally {
+        await control.close();
+      }
+      return probeLocalGatewaysFallback(signal);
     },
     /**
      * Host settings live in the machine's Sorbet data directory, not on any

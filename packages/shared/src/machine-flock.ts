@@ -223,6 +223,8 @@ export type SorbetMirrorProviderProtocol =
   | 'anthropic-messages'
   | 'openai-responses'
   | 'openai-completions';
+export type SorbetMirrorProviderAuthMode = 'api_key' | 'optional' | 'none';
+export type SorbetMirrorProviderKind = 'custom' | 'local';
 /**
  * A custom Provider as the machine holds it. Each model keeps its id and name
  * only: curated fields (context window, reasoning, catalog refs) stay Sorbet's,
@@ -233,6 +235,9 @@ export type SorbetMirrorProvider = {
   name: string;
   protocol: SorbetMirrorProviderProtocol;
   baseUrl: string;
+  authMode?: SorbetMirrorProviderAuthMode;
+  kind?: SorbetMirrorProviderKind;
+  presetId?: string;
   models: Array<{ id: string; name?: string }>;
 };
 /** One selectable model, by the `providerId/modelId` selector a session uses. */
@@ -2331,6 +2336,12 @@ const isAcpCapabilityCacheEntry = (value: unknown): value is AcpCapabilityCacheE
 const isSorbetMirrorProtocol = (value: unknown): value is SorbetMirrorProviderProtocol =>
   value === 'anthropic-messages' || value === 'openai-responses' || value === 'openai-completions';
 
+const isSorbetMirrorAuthMode = (value: unknown): value is SorbetMirrorProviderAuthMode =>
+  value === 'api_key' || value === 'optional' || value === 'none';
+
+const isSorbetMirrorKind = (value: unknown): value is SorbetMirrorProviderKind =>
+  value === 'custom' || value === 'local';
+
 /** A mirror row's shared half; every family carries the read it came from. */
 const isSorbetMirrorStamp = (value: Record<string, unknown>): boolean =>
   value.v === 1 && typeof value.mirroredAt === 'number' && Number.isFinite(value.mirroredAt);
@@ -2364,6 +2375,9 @@ const normalizeSorbetMirrorProvider = (value: unknown): SorbetMirrorProvider | u
     name: value.name,
     protocol: value.protocol,
     baseUrl: value.baseUrl,
+    ...(isSorbetMirrorAuthMode(value.authMode) ? { authMode: value.authMode } : {}),
+    ...(isSorbetMirrorKind(value.kind) ? { kind: value.kind } : {}),
+    ...(isNonEmptyString(value.presetId) ? { presetId: value.presetId } : {}),
     models,
   };
 };
