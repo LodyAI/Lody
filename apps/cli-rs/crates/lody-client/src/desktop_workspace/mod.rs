@@ -18,6 +18,8 @@ mod meta;
 mod roost;
 mod search;
 mod visibility;
+#[cfg(test)]
+mod test_support;
 
 use crate::runtime::LodyClientRuntime;
 use base64::Engine as _;
@@ -80,6 +82,8 @@ pub struct DesktopWindow {
     closed: CancellationToken,
     observations: Mutex<HashMap<String, CancellationToken>>,
     access: Arc<access::DesktopAccessState>,
+    #[cfg(test)]
+    test_access: Option<Arc<test_support::TestAccess>>,
 }
 
 #[derive(Deserialize)]
@@ -99,6 +103,23 @@ impl DesktopWindow {
             closed,
             observations: Mutex::new(HashMap::new()),
             access,
+            #[cfg(test)]
+            test_access: None,
+        }
+    }
+
+    #[cfg(test)]
+    fn with_test_access(
+        runtime: Arc<LodyClientRuntime>,
+        sink: DesktopEventSink,
+        test_access: Arc<test_support::TestAccess>,
+    ) -> Self {
+        Self {
+            runtime,
+            sink,
+            closed: CancellationToken::new(),
+            observations: Mutex::new(HashMap::new()),
+            test_access: Some(test_access),
         }
     }
 
@@ -184,6 +205,10 @@ impl DesktopWindow {
         &self.runtime
     }
 
+    fn is_closed(&self) -> bool {
+        self.closed.is_cancelled()
+    }
+
     /// Fails unless this workspace is attached. The payload's id is routing input only;
     /// attachment and [`access`] decide what the signed-in account may use.
     fn require_attached(&self, workspace_id: &WorkspaceId) -> PortResult<()> {
@@ -194,6 +219,52 @@ impl DesktopWindow {
             PortErrorKind::Unavailable,
             "app_server_workspace_not_attached",
         ))
+    }
+
+    async fn authorize_session_checked(
+        &self,
+        workspace_id: &WorkspaceId,
+        doc_id: &str,
+        access: access::SessionAccess,
+    ) -> PortResult<()> {
+        #[cfg(test)]
+        if let Some(hook) = &self.test_access {
+            self.require_attached(workspace_id)?;
+            return hook.authorize_session(doc_id, access);
+        }
+        self.authorize_session(workspace_id, doc_id, access).await
+    }
+
+    async fn readable_session_ids_checked(
+        &self,
+        workspace_id: &WorkspaceId,
+    ) -> PortResult<std::collections::HashSet<String>> {
+        #[cfg(test)]
+        if let Some(hook) = &self.test_access {
+            self.require_attached(workspace_id)?;
+            return Ok(hook.readable_session_ids());
+        }
+        self.readable_session_ids(workspace_id).await
+    }
+
+    async fn authorize_workspace_write_checked(
+        &self,
+        workspace_id: &WorkspaceId,
+    ) -> PortResult<()> {
+        #[cfg(test)]
+        if let Some(hook) = &self.test_access {
+            self.require_attached(workspace_id)?;
+            return hook.authorize_workspace_write();
+        }
+        self.authorize_workspace_write(workspace_id).await
+    }
+
+    async fn current_user_id_checked(&self) -> Option<String> {
+        #[cfg(test)]
+        if let Some(hook) = &self.test_access {
+            return hook.user_id();
+        }
+        self.runtime.resolved_user_id().await
     }
 }
 
