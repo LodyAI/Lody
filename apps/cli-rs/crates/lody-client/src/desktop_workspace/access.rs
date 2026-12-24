@@ -724,7 +724,7 @@ impl DesktopWindow {
             Err(_) => return Err(denied_error(access)),
         };
 
-        let (account_id, visibility, is_cloud, may_write, upgrade_required) = match &mode {
+        let (account_id, visibility) = match &mode {
             WorkspaceAccessMode::LocalOnly => return Ok(()),
             WorkspaceAccessMode::PlaintextCloud {
                 account_id,
@@ -736,7 +736,7 @@ impl DesktopWindow {
                 let Some(vis) = self.load_cloud_visibility(workspace_id, account_id).await else {
                     return Err(denied_error(access));
                 };
-                (account_id.as_str(), Some(vis), true, *may_write, false)
+                (account_id.as_str(), Some(vis))
             }
             WorkspaceAccessMode::Encrypted {
                 account_id,
@@ -749,16 +749,9 @@ impl DesktopWindow {
                 } else if *upgrade_required {
                     return Err(denied_error(access));
                 }
-                (
-                    account_id.as_str(),
-                    None,
-                    false,
-                    *may_write,
-                    *upgrade_required,
-                )
+                (account_id.as_str(), None)
             }
         };
-        let _ = (is_cloud, may_write, upgrade_required);
 
         let repo = self.runtime.repo_client();
         let Some(fields) = read_live_meta_doc(repo, workspace_id, &session_doc_id).await? else {
