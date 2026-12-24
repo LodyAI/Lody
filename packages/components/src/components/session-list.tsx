@@ -2132,6 +2132,66 @@ const SessionGroupRow = memo(function SessionGroupRow({
  * and the hover controls are the same ⋯ / new chat / drag handle in the same
  * places. The ⋯ opens the row's own context menu.
  */
+function GroupHoverControls({
+  showMenu,
+  moreActionsLabel,
+  showNewChat,
+  newChatLabel,
+  onNewChat,
+  dragHandle,
+}: {
+  showMenu: boolean;
+  moreActionsLabel: string;
+  showNewChat: boolean;
+  newChatLabel: string;
+  onNewChat?: () => void;
+  dragHandle?: ReactNode;
+}) {
+  if (!showMenu && !showNewChat && !dragHandle) return null;
+  return (
+    <div {...stylex.props(rowStyles.projectControls)}>
+      {showMenu ? (
+        <button
+          type="button"
+          className={cn(SIDEBAR_HOVER_ACTION_CLASS, SIDEBAR_MENU_TRIGGER_OPEN_CLASS)}
+          aria-label={moreActionsLabel}
+          onClick={(event) => {
+            // Open the row's own right-click menu from a left click.
+            event.preventDefault();
+            event.stopPropagation();
+            const rect = event.currentTarget.getBoundingClientRect();
+            event.currentTarget.dispatchEvent(
+              new MouseEvent('contextmenu', {
+                bubbles: true,
+                cancelable: true,
+                clientX: Math.round(rect.left),
+                clientY: Math.round(rect.bottom),
+              })
+            );
+          }}
+        >
+          <MoreHorizontal {...stylex.props(rowStyles.smallGlyph)} />
+        </button>
+      ) : null}
+      {showNewChat ? (
+        <button
+          type="button"
+          className={SIDEBAR_HOVER_ACTION_CLASS}
+          aria-label={newChatLabel}
+          onClick={(event) => {
+            event.preventDefault();
+            event.stopPropagation();
+            onNewChat?.();
+          }}
+        >
+          <SquarePen {...stylex.props(rowStyles.smallGlyph)} />
+        </button>
+      ) : null}
+      {dragHandle}
+    </div>
+  );
+}
+
 function ProjectGroupHeaderRow({
   group,
   selected,
@@ -2233,48 +2293,14 @@ function ProjectGroupHeaderRow({
         />
       </button>
       <span {...stylex.props(rowStyles.projectLabel)}>{group.label}</span>
-      {showMenu || showNew || dragHandle ? (
-        <div {...stylex.props(rowStyles.projectControls)}>
-          {showMenu ? (
-            <button
-              type="button"
-              className={cn(SIDEBAR_HOVER_ACTION_CLASS, SIDEBAR_MENU_TRIGGER_OPEN_CLASS)}
-              aria-label={t('sessions.moreActions', 'More actions')}
-              onClick={(event) => {
-                // Open the row's own right-click menu from a left click.
-                event.preventDefault();
-                event.stopPropagation();
-                const rect = event.currentTarget.getBoundingClientRect();
-                event.currentTarget.dispatchEvent(
-                  new MouseEvent('contextmenu', {
-                    bubbles: true,
-                    cancelable: true,
-                    clientX: Math.round(rect.left),
-                    clientY: Math.round(rect.bottom),
-                  })
-                );
-              }}
-            >
-              <MoreHorizontal {...stylex.props(rowStyles.projectSmallGlyph)} />
-            </button>
-          ) : null}
-          {showNew ? (
-            <button
-              type="button"
-              className={SIDEBAR_HOVER_ACTION_CLASS}
-              aria-label={t('sidebar.projectGroups.newChat', 'New chat in this project group')}
-              onClick={(event) => {
-                event.preventDefault();
-                event.stopPropagation();
-                onNew?.();
-              }}
-            >
-              <SquarePen {...stylex.props(rowStyles.projectSmallGlyph)} />
-            </button>
-          ) : null}
-          {dragHandle}
-        </div>
-      ) : null}
+      <GroupHoverControls
+        showMenu={showMenu}
+        moreActionsLabel={t('sessions.moreActions', 'More actions')}
+        showNewChat={showNew}
+        newChatLabel={t('sidebar.projectGroups.newChat', 'New chat in this project group')}
+        onNewChat={onNew}
+        dragHandle={dragHandle}
+      />
       {activity ? <SidebarGroupActivityMark activity={activity} /> : null}
     </div>
   );
@@ -2370,16 +2396,24 @@ const SessionGroupSection = memo(function SessionGroupSection({
 }: SessionGroupSectionProps) {
   const { t } = useTranslation();
   const moreActionsLabel = t('sessions.moreActions', 'More actions');
+  const repoNewChatLabel = t('sidebar.repo.newChat', 'New chat');
   const isProjectGroup = group.kind === 'projectGroup';
-  // A repository row offers the menu a folder row does; touch has no hover menu.
-  const repoMenuEnabled =
-    group.kind === 'repo' &&
-    Boolean(group.repoFullName) &&
-    !isMobile &&
-    (Boolean(onEditRepoProject) ||
-      Boolean(onViewRepoPullRequests) ||
-      Boolean(onArchiveRepoChats) ||
-      Boolean(onMarkSectionRead));
+  const isDesktopRepo = group.kind === 'repo' && Boolean(group.repoFullName) && !isMobile;
+  const hasRepoSecondaryMenuActions =
+    Boolean(onMarkSectionRead) ||
+    Boolean(onViewRepoPullRequests) ||
+    Boolean(onEditRepoProject) ||
+    Boolean(onArchiveRepoChats);
+  // A repository row offers the hover controls and menu a folder row does; touch has no hover controls.
+  const showRepoNewChatButton = isDesktopRepo && Boolean(onNavigateToNewSession || onNew);
+  const repoMenuEnabled = showRepoNewChatButton || (isDesktopRepo && hasRepoSecondaryMenuActions);
+  const handleRepoNewChat = () => {
+    if (onNavigateToNewSession) {
+      onNavigateToNewSession(group.repoNavigationTarget ?? undefined);
+    } else if (group.repoFullName) {
+      onNew?.(group.repoFullName);
+    }
+  };
   const [repoMenuOpen, setRepoMenuOpen] = useState(false);
   const showGroupHeaderIcon = group.kind === 'repo' || isProjectGroup;
   const [renameTarget, setRenameTarget] = useState<RenameSessionDialogTarget | null>(null);
@@ -2551,6 +2585,7 @@ const SessionGroupSection = memo(function SessionGroupSection({
                 data-sidebar-group-key={group.key}
                 data-menu-open={repoMenuOpen ? '' : undefined}
                 className={cn(
+                  'group',
                   stylex.props(
                     rowStyles.groupHeader,
                     isGroupLabel
@@ -2578,21 +2613,20 @@ const SessionGroupSection = memo(function SessionGroupSection({
                 )}
                 onClick={canNavigate ? handleNavigate : handleToggleGroup}
                 onKeyDown={
-                  canNavigate
+                  canNavigate || canToggle
                     ? (e) => {
+                        // Nested controls (toggle, More actions, New chat) own their keyboard activation.
+                        if (e.currentTarget !== e.target) return;
                         if (e.key === 'Enter' || e.key === ' ') {
                           e.preventDefault();
-                          handleNavigate();
-                        }
-                      }
-                    : canToggle
-                      ? (e) => {
-                          if (e.key === 'Enter' || e.key === ' ') {
-                            e.preventDefault();
+                          if (canNavigate) {
+                            handleNavigate();
+                          } else {
                             handleToggleGroup();
                           }
                         }
-                      : undefined
+                      }
+                    : undefined
                 }
               >
                 {showGroupHeaderIcon ? (
@@ -2646,29 +2680,13 @@ const SessionGroupSection = memo(function SessionGroupSection({
                   />
                 ) : null}
                 <span {...stylex.props(rowStyles.spacer)} aria-hidden="true" />
-                {repoMenuEnabled ? (
-                  <button
-                    type="button"
-                    className={cn(SIDEBAR_HOVER_ACTION_CLASS, SIDEBAR_MENU_TRIGGER_OPEN_CLASS)}
-                    aria-label={moreActionsLabel}
-                    onClick={(event) => {
-                      // Open the row's own right-click menu from a left click.
-                      event.preventDefault();
-                      event.stopPropagation();
-                      const rect = event.currentTarget.getBoundingClientRect();
-                      event.currentTarget.dispatchEvent(
-                        new MouseEvent('contextmenu', {
-                          bubbles: true,
-                          cancelable: true,
-                          clientX: Math.round(rect.left),
-                          clientY: Math.round(rect.bottom),
-                        })
-                      );
-                    }}
-                  >
-                    <MoreHorizontal {...stylex.props(rowStyles.smallGlyph)} />
-                  </button>
-                ) : null}
+                <GroupHoverControls
+                  showMenu={repoMenuEnabled}
+                  moreActionsLabel={moreActionsLabel}
+                  showNewChat={showRepoNewChatButton}
+                  newChatLabel={repoNewChatLabel}
+                  onNewChat={handleRepoNewChat}
+                />
                 {collapsedActivity && !showChatsMenu ? (
                   <SidebarGroupActivityMark activity={collapsedActivity} />
                 ) : null}
@@ -2680,6 +2698,14 @@ const SessionGroupSection = memo(function SessionGroupSection({
               <ContextMenu.Root onOpenChange={setRepoMenuOpen}>
                 <ContextMenu.Trigger render={headerRow} />
                 <ContextMenu.Content minWidth={180}>
+                  {showRepoNewChatButton ? (
+                    <>
+                      <ContextMenu.Item icon={SquarePen} onClick={handleRepoNewChat}>
+                        {repoNewChatLabel}
+                      </ContextMenu.Item>
+                      {hasRepoSecondaryMenuActions ? <ContextMenu.Separator /> : null}
+                    </>
+                  ) : null}
                   {onMarkSectionRead ? (
                     <SidebarSectionReadItem
                       contextMenu
@@ -2722,7 +2748,7 @@ const SessionGroupSection = memo(function SessionGroupSection({
 
           {resolvedTrailingContent}
 
-          {canCreateNew && (
+          {canCreateNew && !showRepoNewChatButton && (
             <button
               type="button"
               {...stylex.props(rowStyles.groupNewButton, rowStyles.groupControlReveal)}

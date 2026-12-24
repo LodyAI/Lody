@@ -236,14 +236,12 @@ await test('encrypted Live Activity keeps session navigation while removing HTTP
   await bridge.configurePermissionActions({
     authToken: 'synthetic',
     convexSiteUrl: 'https://example.invalid',
-    permissionActionsEnabled: false,
   });
   await bridge.syncConversationSummary(input);
   assert.equal(payloads[0].items[0].id, 'session');
   assert.equal(payloads[0].items[0].permissionRequestId, undefined);
   assert.equal(payloads[0].permissionAlert, undefined);
   assert.equal(item.permissionRequestId, 'request');
-  assert.equal(configurations[0].permissionActionsEnabled, false);
   assert.equal(configurations[0].authToken, 'synthetic');
   await bridge.syncConversationSummary({ ...input, contentMode: 'plaintext' });
   assert.equal(payloads[1].items[0].permissionRequestId, 'request');

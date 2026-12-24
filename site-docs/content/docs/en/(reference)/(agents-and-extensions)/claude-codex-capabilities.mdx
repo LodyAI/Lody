@@ -18,7 +18,7 @@ When an agent is mid-turn and heading down the wrong path—or you remember an e
 - **Automatic steering:** set **Settings → Preferences → Queued message behavior** to **Steer** so messages you send while the agent is busy steer the active turn automatically.
 - **On-demand steering:** if your default is **Queue**, click **Steer** on the first queued message to redirect the active turn immediately.
 - **Pending confirmation:** Lody keeps a steer marked **Pending** until the provider confirms it has committed the instruction, then streams the updated direction into the same turn.
-- **When steering is unavailable or settings differ:** enable **Force interrupt and send when steering isn't supported** in **Settings → Preferences** to fall back to interrupting automatically on providers that do not declare live steering. Even on steering-capable providers, if your queued message changes the model, mode, or config options, Lody leaves it pending so you can use **Interrupt & send** without losing those overrides.
+- **When steering is unavailable or settings differ:** enable **Force interrupt and send when steering isn't supported** in **Settings → Preferences** to fall back to interrupting automatically on providers that do not declare live steering. Even on steering-capable providers, if your queued message changes the model, mode, or config options, Lody leaves it pending so you can use **Send now** without losing those overrides.
 - **Background tasks preserved:** steering the main turn in Claude Code does not automatically cancel running background tasks—Claude Code decides whether they still fit the new direction.
 
 ## AskUserQuestion
