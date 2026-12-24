@@ -7,7 +7,7 @@ use lody_conformance::{
 use lody_scripted_acp::RecordedAcpEvent;
 use serde_json::{Value, json};
 use std::fs;
-use std::io::{BufRead, BufReader, Write};
+use std::io::{BufRead, BufReader, Read, Write};
 use std::path::PathBuf;
 use std::process::{Command, Stdio};
 use std::time::Duration;
@@ -243,19 +243,24 @@ fn local_ipc_client_speaks_http_and_ndjson_over_unix_socket() {
         let (mut stream, _) = control_listener.accept().unwrap();
         let mut reader = BufReader::new(&mut stream);
         let mut saw_token = false;
+        let mut body_len = 0;
         loop {
             let mut h = String::new();
             reader.read_line(&mut h).unwrap();
-            if h.to_ascii_lowercase()
-                .starts_with("x-lody-local-token: secret-token")
-            {
+            let h = h.to_ascii_lowercase();
+            if h.starts_with("x-lody-local-token: secret-token") {
                 saw_token = true;
+            }
+            if let Some(len) = h.strip_prefix("content-length:") {
+                body_len = len.trim().parse().unwrap();
             }
             if h.trim().is_empty() {
                 break;
             }
         }
         assert!(saw_token);
+        // Closing with the body unread would break the client's pipe while it is still sending.
+        reader.read_exact(&mut vec![0; body_len]).unwrap();
         let ndjson = concat!(
             "{\"kind\":\"response\",\"response\":{\"type\":\"session/create_ack\",\"sessionId\":\"s-1\"}}\n",
             "{\"kind\":\"response\",\"response\":{\"type\":\"session/create_response\",\"sessionId\":\"s-1\",\"success\":true}}\n",

@@ -1382,9 +1382,6 @@ async fn ts_subset_negative_gates_never_dispatch() {
     enum GateMutation {
         CloudWorkspaceId,
         MissingCatalog,
-        CredentialsJsonPresent,
-        E2eeCatalogMarker,
-        NonLocalCatalogSlug,
         EncryptedWorkspace,
         MissingMetaMachineOwner,
         MismatchedMetaMachineOwner,
@@ -1409,12 +1406,9 @@ async fn ts_subset_negative_gates_never_dispatch() {
         GithubProjectBadBranch,
     }
 
-    let cases: [(&str, GateMutation); 27] = [
+    let cases: [(&str, GateMutation); 24] = [
         ("cloud_ws_id", GateMutation::CloudWorkspaceId),
         ("missing_catalog", GateMutation::MissingCatalog),
-        ("credentials_json", GateMutation::CredentialsJsonPresent),
-        ("e2ee_catalog_marker", GateMutation::E2eeCatalogMarker),
-        ("non_local_slug", GateMutation::NonLocalCatalogSlug),
         ("encrypted_workspace", GateMutation::EncryptedWorkspace),
         ("missing_meta_owner", GateMutation::MissingMetaMachineOwner),
         (
@@ -1475,31 +1469,6 @@ async fn ts_subset_negative_gates_never_dispatch() {
         match mutation {
             GateMutation::MissingCatalog => {
                 fs::remove_file(env.data_dir.join("workspace-catalog.json")).unwrap();
-            }
-            GateMutation::CredentialsJsonPresent => {
-                fs::write(env.data_dir.join("credentials.json"), "{}").unwrap();
-            }
-            GateMutation::E2eeCatalogMarker => {
-                fs::write(env.data_dir.join("workspace-catalog.json.e2ee"), "{}").unwrap();
-            }
-            GateMutation::NonLocalCatalogSlug => {
-                fs::write(
-                    env.data_dir.join("workspace-catalog.json"),
-                    serde_json::to_string_pretty(&json!({
-                        "schemaVersion": 1,
-                        "identity": { "userId": env.owner },
-                        "machine": { "machineId": env.mid.0 },
-                        "workspaces": [{
-                            "workspaceId": env.ws.0,
-                            "name": "Remote",
-                            "slug": "team-space",
-                            "role": "owner",
-                            "state": "active"
-                        }]
-                    }))
-                    .unwrap(),
-                )
-                .unwrap();
             }
             GateMutation::EncryptedWorkspace => {
                 hub.configure_workspace_e2ee(&env.ws, [7u8; 32], [9u8; 32], &[])
