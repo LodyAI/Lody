@@ -5709,8 +5709,8 @@ export async function createWorkspaceRuntime(deps: RuntimeDeps): Promise<Workspa
   const ensureDocStream = async (roomId: string): Promise<void> => {
     // The protected Repo creates the stream from its encrypted room session in
     // the background. Local session acceptance never needs network or an empty
-    // standalone document writer.
-    if (protectedContent) return;
+    // standalone document writer. The native engine does the same.
+    if (protectedContent || nativeMeta) return;
     requirePlaintextWorkspaceStreamsContent(deps.content);
     if (electronLocalDataPlane) {
       const plane = await targetRouter.prepareDocTarget(roomId);

@@ -513,6 +513,7 @@ export async function createDesktop(appServer?: {
   return {
     transfers,
     launch,
+    close,
     setup,
     configure,
     restart,

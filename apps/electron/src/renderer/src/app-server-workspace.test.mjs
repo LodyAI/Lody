@@ -173,3 +173,26 @@ void test('the page has no older data to hand over, so it never starts an import
     'roost-replica-done'
   ])
 })
+
+void test('a missing chat field reads as undefined and a present one as its value', async () => {
+  const connection = fakeConnection(() => ({
+    len: 2,
+    start: 0,
+    roomTxId: 7,
+    rows: [
+      [['turn-1'], [], [null]],
+      [['turn-2'], [['item']], [false]]
+    ]
+  }))
+  const workspace = createAppServerWorkspace({ client: connection.client })
+  connection.ready()
+  assert.deepEqual(await call(workspace, 'readDocListFields', { workspaceId: 'ws' }), {
+    len: 2,
+    start: 0,
+    roomTxId: 7,
+    rows: [
+      ['turn-1', undefined, null],
+      ['turn-2', ['item'], false]
+    ]
+  })
+})

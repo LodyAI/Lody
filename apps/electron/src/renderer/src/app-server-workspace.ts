@@ -78,6 +78,12 @@ export function decodeBytes(value: unknown): unknown {
   return Object.fromEntries(Object.entries(value).map(([key, item]) => [key, decodeBytes(item)]))
 }
 
+/** JSON has no `undefined`, so a chat field arrives as `[value]`, or as `[]` when it is missing. */
+function readCells(reply: unknown): unknown {
+  const page = reply as { rows: unknown[][][] }
+  return { ...page, rows: page.rows.map((cells) => cells.map(([value]) => value)) }
+}
+
 const isDisconnect = (error: unknown): boolean =>
   error instanceof BridgePortClosedError ||
   (error instanceof BridgeRpcClientError && error.code === WINDOW_CONNECTION_LOST)
@@ -246,7 +252,7 @@ export function createAppServerWorkspace(options: {
         if (observationId && observations.get(observationId) !== observation) {
           await send('release', { observationId }).catch(() => {})
         }
-        return reply
+        return method === 'readDocListFields' ? readCells(reply) : reply
       } catch (error) {
         if (observationId) observations.delete(observationId)
         const message = String((error as Error | undefined)?.message ?? error)
