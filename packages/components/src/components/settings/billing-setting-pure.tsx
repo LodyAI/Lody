@@ -1,4 +1,4 @@
-import type { MonthlyDiscount, PromoCheckoutOffer } from '@lody/cloud-api';
+import type { BillingPendingUpdate, MonthlyDiscount, PromoCheckoutOffer } from '@lody/cloud-api';
 import { control, text as uiText } from '@lody/ui/tokens/scales.stylex';
 import { useState, type ReactNode } from 'react';
 import { useTranslation } from 'react-i18next';
@@ -183,6 +183,7 @@ const styles = stylex.create({
   },
   priceUnit: { fontSize: uiText.footnoteSize, color: colors.secondaryLabel },
   action: { display: 'flex', flexDirection: 'column', alignItems: 'flex-start', gap: space[2] },
+  actionRow: { display: 'flex', flexWrap: 'wrap', alignItems: 'center', gap: space[2] },
   perks: {
     display: 'grid',
     gridTemplateColumns: { default: 'minmax(0, 1fr)', [WIDE]: 'repeat(2, minmax(0, 1fr))' },
@@ -319,6 +320,8 @@ export interface BillingOverviewData {
   /** A setup Checkout is collecting a payment method for post-gift billing. */
   subscriptionSetupPending: boolean;
   checkoutPending: boolean;
+  /** True when Stripe has an open unpaid Checkout Session that can be canceled. */
+  hasOpenCheckout?: boolean;
   /** Interval chosen when the pending paid-workspace checkout was created. */
   checkoutInterval: BillingInterval | null;
   subscriptionStatus: string | null;
@@ -331,6 +334,7 @@ export interface BillingOverviewData {
   /** Backend has a dedicated billing-details-only Stripe Billing Portal configuration enabled. */
   billingDetailsPortalSupported?: boolean;
   referralRewardsSupported?: boolean;
+  pendingUpdate?: BillingPendingUpdate | null;
   pricing: {
     monthlyAmountCents: number;
     yearlyAmountCents: number;
@@ -437,6 +441,11 @@ export interface BillingSettingsViewProps {
   onRetryInvoices: () => void;
   onViewInvoice?: (invoice: BillingInvoice) => void;
   onCancelExternalCheckout?: () => void;
+  cancelCheckoutPending?: boolean;
+  onCancelCheckout?: () => void;
+  cancelPendingSwitchPending?: boolean;
+  onCancelPendingSwitch?: (invoiceId: string) => void;
+  onViewPendingSwitch?: (invoiceId: string) => void;
   /**
    * Normalized referral state for checkout confirmation (see `checkout-offer.ts`).
    * Only `'eligible'` and `'bound'` variants grant a discount; bound variants never carry `onRemove`.
@@ -602,6 +611,11 @@ export function BillingSettingsView({
   onRetryInvoices,
   onViewInvoice,
   onCancelExternalCheckout,
+  cancelCheckoutPending = false,
+  onCancelCheckout,
+  cancelPendingSwitchPending = false,
+  onCancelPendingSwitch,
+  onViewPendingSwitch,
   referralOffer = null,
   referral = null,
   referralCreditCents = 0,
@@ -622,6 +636,7 @@ export function BillingSettingsView({
   const isPaid =
     overview.effectivePlanTier === 'plus' || overview.effectivePlanTier === 'enterprise';
   const checkoutInProgress = overview.checkoutPending || overview.subscriptionSetupPending;
+  const hasCancelableCheckout = overview.hasOpenCheckout ?? checkoutInProgress;
   const paidCheckoutPending = overview.checkoutPending && !overview.subscriptionSetupPending;
   // A successful web checkout keeps the page on the pre-payment free overview
   // until the webhook/reconcile lands. Treat that window as the Plus plan being
@@ -640,8 +655,17 @@ export function BillingSettingsView({
   // owner never briefly reads "you can't upgrade this workspace".
   const permissionBlocked = !canManage && canManageBillingKnown;
   const isPastDue = overview.subscriptionStatus === 'past_due';
+  const livePendingUpdate =
+    overview.pendingUpdate && overview.pendingUpdate.expiresAt > Date.now()
+      ? overview.pendingUpdate
+      : null;
+  const showPendingSwitchBanner =
+    canManage && livePendingUpdate !== null && !externalCheckoutPending && !paymentProcessing;
   const openInvoices = (invoices ?? []).filter(
-    (invoice) => invoice.status === 'open' && (invoiceDisplayAmount(invoice) ?? 0) > 0
+    (invoice) =>
+      (invoice.status === 'open' || invoice.status === 'uncollectible') &&
+      (invoiceDisplayAmount(invoice) ?? 0) > 0 &&
+      !(showPendingSwitchBanner && livePendingUpdate?.invoiceId === invoice.id)
   );
   const primaryOpenInvoice = openInvoices[0] ?? null;
   const primaryOpenInvoicePayUrl = primaryOpenInvoice?.hostedInvoiceUrl?.startsWith('https://')
@@ -740,6 +764,7 @@ export function BillingSettingsView({
     canManage &&
     !overview.cancelAtPeriodEnd &&
     !checkoutInProgress &&
+    livePendingUpdate === null &&
     !!overview.billingInterval;
   const planStatusDetail = overview.subscriptionSetupPending
     ? t('billing.subscriptionSetupPendingDescription')
@@ -907,6 +932,53 @@ export function BillingSettingsView({
                   ? t('billing.subscriptionSetupProcessingDescription')
                   : t('billing.paymentProcessingDescription')}
               </p>
+            </div>
+          </div>
+        </CompactSection>
+      ) : null}
+
+      {/* Pending interval switch (pending_if_incomplete): active plan stays
+          unchanged until paid; users can pay or cancel directly from here. */}
+      {showPendingSwitchBanner && livePendingUpdate ? (
+        <CompactSection>
+          <div role="status" {...stylex.props(styles.banner)}>
+            <AlertCircle aria-hidden="true" {...stylex.props(styles.bannerMark)} />
+            <div {...stylex.props(styles.bannerText)}>
+              <p {...stylex.props(surface.rowLabel)}>
+                {livePendingUpdate.targetInterval === 'year'
+                  ? t('billing.pendingSwitchBannerTitleYear')
+                  : livePendingUpdate.targetInterval === 'month'
+                    ? t('billing.pendingSwitchBannerTitleMonth')
+                    : t('billing.pendingSwitchBannerTitle')}
+              </p>
+              <p {...stylex.props(surface.rowHelper)}>
+                {t('billing.pendingSwitchBannerDescription', {
+                  date: formatDate(livePendingUpdate.expiresAt),
+                })}
+              </p>
+            </div>
+            <div {...stylex.props(styles.bannerActions)}>
+              {livePendingUpdate.invoiceId && onCancelPendingSwitch ? (
+                <Button
+                  variant="secondary"
+                  size="small"
+                  disabled={cancelPendingSwitchPending}
+                  onClick={() => onCancelPendingSwitch(livePendingUpdate.invoiceId!)}
+                >
+                  {cancelPendingSwitchPending ? <Spinner size="small" /> : null}
+                  {t('billing.switchCancelPending')}
+                </Button>
+              ) : null}
+              {livePendingUpdate.invoiceId && onViewPendingSwitch ? (
+                <Button
+                  variant="primary"
+                  size="small"
+                  disabled={cancelPendingSwitchPending}
+                  onClick={() => onViewPendingSwitch(livePendingUpdate.invoiceId!)}
+                >
+                  {t('billing.pendingSwitchReviewPay')}
+                </Button>
+              ) : null}
             </div>
           </div>
         </CompactSection>
@@ -1243,22 +1315,37 @@ export function BillingSettingsView({
               </div>
             ) : (
               <div {...stylex.props(styles.action)}>
-                <Button
-                  disabled={
-                    !canManage ||
-                    pendingAction !== null ||
-                    paymentProcessing ||
-                    externalCheckoutPending
-                  }
-                  onClick={onUpgrade}
-                >
-                  {pendingAction === 'checkout' ? <Spinner size="small" /> : null}
-                  {checkoutInProgress
-                    ? t('billing.continueCheckout')
-                    : canScheduleAfterGift
-                      ? t('billing.subscribeAfterGift')
-                      : t('billing.upgrade')}
-                </Button>
+                <div {...stylex.props(styles.actionRow)}>
+                  <Button
+                    disabled={
+                      !canManage ||
+                      pendingAction !== null ||
+                      cancelCheckoutPending ||
+                      paymentProcessing ||
+                      externalCheckoutPending
+                    }
+                    onClick={onUpgrade}
+                  >
+                    {pendingAction === 'checkout' ? <Spinner size="small" /> : null}
+                    {checkoutInProgress
+                      ? t('billing.continueCheckout')
+                      : canScheduleAfterGift
+                        ? t('billing.subscribeAfterGift')
+                        : t('billing.upgrade')}
+                  </Button>
+                  {hasCancelableCheckout && canManage && onCancelCheckout ? (
+                    <Button
+                      variant="secondary"
+                      disabled={
+                        pendingAction !== null || cancelCheckoutPending || paymentProcessing
+                      }
+                      onClick={onCancelCheckout}
+                    >
+                      {cancelCheckoutPending ? <Spinner size="small" /> : null}
+                      {t('billing.cancelCheckout')}
+                    </Button>
+                  ) : null}
+                </div>
                 <SubscribeConsentNotice />
               </div>
             )}
@@ -1528,7 +1615,7 @@ export function BillingSettingsView({
           ) : (
             <button
               type="button"
-              disabled={cancelPending}
+              disabled={cancelPending || livePendingUpdate !== null}
               onClick={onCancelSubscription}
               {...stylex.props(styles.quietAction, styles.quietActionDanger)}
             >

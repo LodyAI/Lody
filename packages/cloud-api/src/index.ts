@@ -50,9 +50,25 @@ import type {
   E2eeAutomaticPairingCommand,
 } from './e2ee-automatic-pairing';
 export type * from './e2ee-automatic-pairing';
+export type BillingPendingUpdate = {
+  expiresAt: number;
+  targetInterval?: BillingInterval;
+  invoiceId?: string;
+};
+
+export type CancelableInvoiceKind =
+  | 'pending_update'
+  | 'incomplete_subscription'
+  | 'past_due_renewal'
+  | 'canceled_subscription';
+
 export type SubscriptionPaymentStatus = {
   billingInterval: BillingInterval;
   effectiveAt: number | null;
+  pending?: boolean;
+  pendingTargetInterval?: BillingInterval;
+  pendingInvoiceId?: string;
+  pendingExpiresAt?: number;
   payment?: {
     status: 'settled' | 'required' | 'checking';
     amountRemaining?: number;
@@ -471,6 +487,7 @@ type BillingOverview = {
     periodEnd: number | null;
   } | null;
   checkoutPending: boolean;
+  hasOpenCheckout?: boolean;
   checkoutInterval: BillingInterval | null;
   offerKey:
     | 'founder_monthly_500_forever'
@@ -497,6 +514,7 @@ type BillingOverview = {
   canManageBilling: boolean;
   billingDetailsPortalSupported?: boolean;
   referralRewardsSupported?: boolean;
+  pendingUpdate?: BillingPendingUpdate | null;
   pricing: Pricing;
 };
 
@@ -540,6 +558,8 @@ export type BillingInvoiceDetail = {
     periodEnd: number | null;
   }>;
   canCancel: boolean;
+  cancelKind?: CancelableInvoiceKind | null;
+  canCancelWithSubscriptionTermination?: boolean;
   cancellationPending?: boolean;
 };
 
@@ -959,6 +979,14 @@ export type CloudApi = {
     >;
     purchaseWorkspaceMemberSeat: Action<{ workspaceId: string }, { status: 'ready' }>;
     getBillingInvoice: Action<{ workspaceId: string; invoiceId: string }, BillingInvoiceDetail>;
+    cancelBillingInvoice: Action<
+      { workspaceId: string; invoiceId: string; confirmCancelSubscription?: boolean },
+      { status: 'canceled'; subscriptionCanceled: boolean; remainingAmountCents?: number }
+    >;
+    cancelOpenCheckoutSession: Action<
+      { workspaceId: string },
+      { status: 'canceled' | 'already_completed' | 'none' }
+    >;
     cancelPendingSeatInvoice: Action<
       { workspaceId: string; invoiceId: string },
       { status: 'canceled' }
@@ -1022,7 +1050,12 @@ export type CloudApi = {
     >;
     getSubscriptionPaymentStatus: Action<{ workspaceId: string }, SubscriptionPaymentStatus>;
     setSubscriptionInterval: Action<
-      { workspaceId: string; interval: BillingInterval; quoteId?: string },
+      {
+        workspaceId: string;
+        interval: BillingInterval;
+        quoteId?: string;
+        supportsPendingUpdate?: boolean;
+      },
       SubscriptionPaymentStatus
     >;
   };

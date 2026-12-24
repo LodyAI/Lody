@@ -252,7 +252,7 @@ it('shows only the concise blocker while seat admission is blocked, and restores
   await act(async () =>
     root.render(createElement(SeatCostNotice, { preview: basePreview, mode: 'approve' }))
   );
-  expect(container.textContent).toContain('Nothing is charged now');
-  expect(container.textContent).toContain('Covers service through');
-  expect(container.textContent).not.toContain('Invites are free');
+  expect(container.textContent).toContain('Prorated through');
+  expect(container.textContent).toContain('added to your next renewal');
+  expect(container.textContent).not.toContain('Sending an invitation is free');
 });

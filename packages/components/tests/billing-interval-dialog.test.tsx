@@ -270,3 +270,88 @@ it('discloses one-time upgrade discount on the net upgrade amount and standard r
   );
   expect(document.body.textContent).toContain('Thanksgiving Special (Extra 20% off yearly)');
 });
+
+it('shows pending-payment state instead of completed switch on pending_if_incomplete and lets the user cancel the switch', async () => {
+  const onCancelSwitch = vi.fn();
+  await act(async () =>
+    root.render(
+      createElement(BillingIntervalDialog, {
+        ...props,
+        interval: 'year',
+        onCancelSwitch,
+        result: {
+          billingInterval: 'month',
+          effectiveAt: null,
+          pending: true,
+          pendingTargetInterval: 'year',
+          pendingInvoiceId: 'in_pending_switch',
+          pendingExpiresAt: Date.UTC(2026, 11, 25),
+          payment: {
+            status: 'required',
+            amountRemaining: 9084,
+            currency: 'usd',
+            invoiceUrl: 'https://invoice.stripe.com/i/pending-switch',
+          },
+        },
+      })
+    )
+  );
+  expect(document.body.textContent).toContain('Complete payment to switch');
+  expect(document.body.textContent).not.toContain('Billing interval updated');
+  expect(document.body.textContent).toContain('$90.84');
+  // Keep pending-switch dialog focused on two actions (Cancel switch + Pay invoice).
+  expect(document.body.textContent).not.toContain('View invoices');
+  expect(document.body.textContent).not.toContain('Update payment method');
+  expect(document.body.textContent).not.toContain('Refresh payment status');
+  const cancelBtn = [...document.querySelectorAll('button')].find(
+    (b) => b.textContent === 'Cancel switch'
+  );
+  expect(cancelBtn).toBeDefined();
+  await act(async () => cancelBtn!.click());
+  expect(onCancelSwitch).toHaveBeenCalledOnce();
+});
+
+it('targets only pendingInvoiceId amount and link when multiple open invoices exist during a pending switch', async () => {
+  await act(async () =>
+    root.render(
+      createElement(BillingIntervalDialog, {
+        ...props,
+        interval: 'year',
+        onCancelSwitch: vi.fn(),
+        result: {
+          billingInterval: 'month',
+          effectiveAt: null,
+          pending: true,
+          pendingTargetInterval: 'year',
+          pendingInvoiceId: 'in_switch_70',
+          payment: {
+            status: 'required',
+            amountRemaining: 9000,
+            currency: 'usd',
+            invoiceUrl: null,
+            outstandingInvoices: [
+              {
+                id: 'in_old_20',
+                amountRemaining: 2000,
+                currency: 'usd',
+                invoiceUrl: 'https://invoice.stripe.com/i/old-20',
+              },
+              {
+                id: 'in_switch_70',
+                amountRemaining: 7000,
+                currency: 'usd',
+                invoiceUrl: 'https://invoice.stripe.com/i/switch-70',
+              },
+            ],
+          },
+        },
+      })
+    )
+  );
+  expect(document.body.textContent).toContain('$70.00');
+  expect(document.body.textContent).not.toContain('$90.00');
+  expect(document.body.textContent).not.toContain('$20.00');
+  expect(document.querySelector<HTMLAnchorElement>('a')?.href).toBe(
+    'https://invoice.stripe.com/i/switch-70'
+  );
+});

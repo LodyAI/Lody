@@ -135,9 +135,9 @@ function CloudBillingSettings() {
   const referral = useCheckoutReferralOffer({
     enabled: Boolean(
       workspaceId &&
-        overview?.referralRewardsSupported &&
-        overview.canManageBilling &&
-        overview.effectivePlanTier === 'free'
+      overview?.referralRewardsSupported &&
+      overview.canManageBilling &&
+      overview.effectivePlanTier === 'free'
     ),
     workspaceId: workspaceId ?? undefined,
   });
@@ -209,6 +209,10 @@ function CloudBillingSettings() {
   const setSubscriptionInterval = useCloudAction(cloudOperations.billing.setSubscriptionInterval);
   const getPaymentStatus = useCloudAction(cloudOperations.billing.getSubscriptionPaymentStatus);
   const getOutstandingInvoice = useCloudAction(cloudOperations.billing.getBillingInvoice);
+  const cancelBillingInvoice = useCloudAction(cloudOperations.billing.cancelBillingInvoice);
+  const cancelOpenCheckoutSession = useCloudAction(
+    cloudOperations.billing.cancelOpenCheckoutSession
+  );
   const getPaymentStatusRef = useRef(getPaymentStatus);
   getPaymentStatusRef.current = getPaymentStatus;
   const previewSubscriptionIntervalChange = useCloudAction(
@@ -216,6 +220,8 @@ function CloudBillingSettings() {
   );
 
   const [pendingAction, setPendingAction] = useState<BillingPendingAction>(null);
+  const [cancelCheckoutPending, setCancelCheckoutPending] = useState(false);
+  const [cancelPendingSwitchPending, setCancelPendingSwitchPending] = useState(false);
   const [pendingExchange, setExchange] = useState<{
     scope: string;
     text: string;
@@ -655,13 +661,16 @@ function CloudBillingSettings() {
         workspaceId,
         interval: targetInterval,
         quoteId: intervalPreview.quoteId,
+        supportsPendingUpdate: true,
       });
       setIntervalResult(result);
       trackBilling('billing/interval_change_result', {
         billing_interval: targetInterval,
-        outcome: 'success',
+        outcome: result.pending ? 'pending_payment' : 'success',
       });
-      toast.success(t('billing.switchIntervalSuccess'));
+      if (!result.pending) {
+        toast.success(t('billing.switchIntervalSuccess'));
+      }
       reloadInvoices();
     } catch (error) {
       console.error('Failed to switch billing interval:', error);
@@ -699,8 +708,10 @@ function CloudBillingSettings() {
       const status = await getPaymentStatus({ workspaceId });
       setIntervalResult(status);
       const outstanding = status.payment?.outstandingInvoices ?? [];
-      if (outstanding[0]) {
-        const detail = await getOutstandingInvoice({ workspaceId, invoiceId: outstanding[0].id });
+      const targetInvoiceId =
+        (status.pending ? status.pendingInvoiceId : undefined) ?? outstanding[0]?.id;
+      if (targetInvoiceId) {
+        const detail = await getOutstandingInvoice({ workspaceId, invoiceId: targetInvoiceId });
         setSelectedInvoice({ scope: overviewScope, invoice: detail.invoice });
         setSwitchIntervalDialogOpen(false);
       } else if (status.payment?.status === 'settled') {
@@ -712,6 +723,60 @@ function CloudBillingSettings() {
       setIntervalError('payment_status_unavailable');
     } finally {
       setSwitchIntervalPending(false);
+    }
+  };
+
+  const handleCancelPendingSwitch = async (invoiceId: string) => {
+    if (!workspaceId || cancelPendingSwitchPending) return;
+    setCancelPendingSwitchPending(true);
+    try {
+      await cancelBillingInvoice({ workspaceId, invoiceId });
+      toast.success(t('billing.pendingSwitchCanceled'));
+      setSwitchIntervalDialogOpen(false);
+      setIntervalResult(null);
+      setIntervalError(null);
+      reloadInvoices();
+    } catch (error) {
+      console.error('Failed to cancel pending interval switch:', error);
+      toast.error(t('billing.invoiceCancelError'));
+      reloadInvoices();
+    } finally {
+      setCancelPendingSwitchPending(false);
+    }
+  };
+
+  const handleViewPendingSwitch = async (invoiceId: string) => {
+    if (!workspaceId || !overviewScope) return;
+    const existing = invoices?.find((inv) => inv.id === invoiceId);
+    if (existing) {
+      setSelectedInvoice({ scope: overviewScope, invoice: existing });
+      return;
+    }
+    try {
+      const detail = await getOutstandingInvoice({ workspaceId, invoiceId });
+      setSelectedInvoice({ scope: overviewScope, invoice: detail.invoice });
+    } catch {
+      toast.error(t('billing.invoiceDetailsError'));
+    }
+  };
+
+  const handleCancelCheckout = async () => {
+    if (!workspaceId || cancelCheckoutPending) return;
+    setCancelCheckoutPending(true);
+    try {
+      const result = await cancelOpenCheckoutSession({ workspaceId });
+      setExternalCheckoutPending(false);
+      if (result.status === 'already_completed') {
+        toast.info(t('billing.checkoutProcessingError'));
+      } else if (result.status === 'canceled') {
+        toast.success(t('billing.checkoutCanceled'));
+      }
+      reloadInvoices();
+    } catch (error) {
+      console.error('Failed to cancel open checkout session:', error);
+      toast.error(t('billing.checkoutCancelError'));
+    } finally {
+      setCancelCheckoutPending(false);
     }
   };
 
@@ -736,7 +801,14 @@ function CloudBillingSettings() {
       reloadInvoices();
     } catch (error) {
       console.error('Failed to update subscription cancellation:', error);
-      toast.error(t('billing.cancelError'));
+      const code = getBillingErrorCode(error);
+      toast.error(
+        t(
+          code === 'billing_pending_update_exists'
+            ? 'billing.switchPendingExists'
+            : 'billing.cancelError'
+        )
+      );
     } finally {
       setCancelPending(false);
     }
@@ -927,6 +999,11 @@ function CloudBillingSettings() {
           if (overviewScope) setSelectedInvoice({ scope: overviewScope, invoice });
         }}
         onCancelExternalCheckout={() => setExternalCheckoutPending(false)}
+        cancelCheckoutPending={cancelCheckoutPending}
+        onCancelCheckout={() => void handleCancelCheckout()}
+        cancelPendingSwitchPending={cancelPendingSwitchPending}
+        onCancelPendingSwitch={(invoiceId) => void handleCancelPendingSwitch(invoiceId)}
+        onViewPendingSwitch={(invoiceId) => void handleViewPendingSwitch(invoiceId)}
         referralOffer={referral.offer}
         referralCreditCents={referralWallet?.available ?? 0}
         referral={
@@ -956,7 +1033,7 @@ function CloudBillingSettings() {
         onOpenChange={setSwitchIntervalDialogOpen}
         interval={targetInterval}
         preview={intervalPreview}
-        pending={switchIntervalPending}
+        pending={switchIntervalPending || cancelPendingSwitchPending}
         result={intervalResult}
         errorCode={intervalError}
         onConfirm={() => void handleSwitchInterval()}
@@ -966,6 +1043,11 @@ function CloudBillingSettings() {
         }}
         onPaymentMethod={() => void handlePaymentMethod()}
         onViewInvoices={() => void viewOutstandingInvoice()}
+        onCancelSwitch={
+          intervalResult?.pendingInvoiceId
+            ? () => void handleCancelPendingSwitch(intervalResult.pendingInvoiceId!)
+            : undefined
+        }
       />
       <AlertDialog.Root
         open={exchange !== null}
@@ -1037,7 +1119,7 @@ function ManagedBillingInvoiceDetails({
   onCanceled: () => void;
 }) {
   const getDetail = useCloudAction(cloudOperations.billing.getBillingInvoice);
-  const cancelInvoice = useCloudAction(cloudOperations.billing.cancelPendingSeatInvoice);
+  const cancelInvoice = useCloudAction(cloudOperations.billing.cancelBillingInvoice);
   const [detail, setDetail] = useState<BillingInvoiceDetail | null>(null);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState(false);
@@ -1069,12 +1151,16 @@ function ManagedBillingInvoiceDetails({
       current = false;
     };
   }, [workspaceId, invoice.id, getDetail, reload]);
-  const cancel = async () => {
+  const cancel = async (confirmCancelSubscription?: boolean) => {
     if (cancelPending) return;
     setCancelPending(true);
     setCancelError(false);
     try {
-      await cancelInvoice({ workspaceId, invoiceId: invoice.id });
+      await cancelInvoice({
+        workspaceId,
+        invoiceId: invoice.id,
+        ...(confirmCancelSubscription ? { confirmCancelSubscription: true } : {}),
+      });
       if (alive.current) {
         onCanceled();
         setReload((value) => value + 1);
@@ -1098,7 +1184,7 @@ function ManagedBillingInvoiceDetails({
       cancelError={cancelError}
       onClose={onClose}
       onRetry={() => setReload((value) => value + 1)}
-      onCancel={() => void cancel()}
+      onCancel={(confirmCancelSubscription) => void cancel(confirmCancelSubscription)}
     />
   );
 }

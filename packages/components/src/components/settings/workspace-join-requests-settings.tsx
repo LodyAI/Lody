@@ -399,7 +399,6 @@ export function WorkspaceJoinRequestsSettings({
         onApprove={() => {
           if (!approvalId || !isSeatAdmissionReady(seatPreview)) return;
           void run(`approve:${approvalId}`, async () => {
-            await refreshSeatTerms({ workspaceId });
             await reviewRequest({ requestId: approvalId, decision: 'approved' });
             if (!live.current) return;
             setApprovalId(null);
