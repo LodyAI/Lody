@@ -678,7 +678,7 @@ async fn confirm_room_upload_bounded_inner(
         let allow_e2ee_refresh = encrypted && attempt == 0;
         let sync_res = tokio::time::timeout(
             Duration::from_millis(timeout_ms.max(1)),
-            push_rooms(ns, target_rooms, DEFAULT_REMOTE_ID),
+            push_rooms(ns, target_rooms, Some(DEFAULT_REMOTE_ID)),
         )
         .await;
 

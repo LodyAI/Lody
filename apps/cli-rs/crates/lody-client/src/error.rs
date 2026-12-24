@@ -30,26 +30,37 @@ pub(crate) fn is_streams_http_403_client_err(err: &ClientError) -> bool {
 ///
 /// The engine isolates a refused or timed-out room so its siblings keep uploading, and then
 /// returns a successful report. Callers here wait for specific rooms, so for them it is an error.
+/// The report counts every room of the workspace, so failures of other rooms are taken out of it.
 pub(crate) async fn push_rooms(
     ns: &Namespace,
     rooms: &[RoomKey],
-    remote_id: &str,
+    remote_id: Option<&str>,
 ) -> Result<SyncReport, ClientError> {
-    let report = ns
-        .sync_rooms(rooms.to_vec(), Some(remote_id), false)
-        .await?;
+    let mut report = ns.sync_rooms(rooms.to_vec(), remote_id, false).await?;
     if report.blocked_rooms == 0 {
         return Ok(report);
     }
-    let statuses = ns.remote_status(Some(remote_id)).await?;
+    let statuses = ns.remote_status(remote_id).await?;
     let failure = statuses
         .iter()
         .flat_map(|status| &status.upload_failures)
         .find(|failure| rooms.contains(&failure.room));
-    match failure {
-        Some(failure) => Err(upload_failure_err(failure)),
-        None => Ok(report),
+    if let Some(failure) = failure {
+        return Err(upload_failure_err(failure));
     }
+    let others = statuses
+        .iter()
+        .flat_map(|status| {
+            status.upload_failures.iter().filter(|failure| {
+                status
+                    .blocked_rooms
+                    .iter()
+                    .all(|blocked| blocked.room != failure.room)
+            })
+        })
+        .count();
+    report.blocked_rooms = report.blocked_rooms.saturating_sub(others);
+    Ok(report)
 }
 
 /// Rebuilds the message the engine uses for the same failure of a whole remote, which the

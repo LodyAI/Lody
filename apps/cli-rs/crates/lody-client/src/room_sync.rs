@@ -493,7 +493,7 @@ async fn sync(ns: &Namespace, room: RoomKey, pull_only: bool) -> PortResult<()> 
         ns.sync_rooms(vec![room], Some(DEFAULT_REMOTE_ID), true)
             .await
     } else {
-        push_rooms(ns, &[room], DEFAULT_REMOTE_ID).await
+        push_rooms(ns, &[room], Some(DEFAULT_REMOTE_ID)).await
     }
     .map_err(map_client_err)?;
     if report.blocked_rooms > 0 {

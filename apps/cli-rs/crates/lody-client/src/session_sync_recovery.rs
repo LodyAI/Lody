@@ -361,7 +361,7 @@ async fn push_and_confirm_rooms_5point(
     }
     let report = match tokio::time::timeout(
         Duration::from_millis(SUPP_DRAIN_PUSH_TIMEOUT_MS),
-        push_rooms(ns, rooms, DEFAULT_REMOTE_ID),
+        push_rooms(ns, rooms, Some(DEFAULT_REMOTE_ID)),
     )
     .await
     {

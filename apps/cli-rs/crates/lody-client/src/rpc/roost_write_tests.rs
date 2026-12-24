@@ -281,6 +281,8 @@ enum WireSyncScenario {
     DirectCryptoAuthFailedWhileRetrying,
     /// The engine isolated the target room's upload while a sibling room is key-blocked.
     TargetUploadFailedPlusUnrelatedBlock(RoomUploadFailureKind),
+    /// Only another room was refused; the target room uploaded.
+    UnrelatedUploadRefused,
 }
 
 #[tokio::test]
@@ -378,6 +380,16 @@ async fn confirm_room_upload_bounded_classifies_outcomes_and_retries_e2ee_catchu
                                 data: RpcResult::SyncReport {
                                     tx_id: TxId(tx),
                                     pushed_frames: 0,
+                                    pulled_frames: 0,
+                                    blocked_rooms: 1,
+                                    receiving_held: false,
+                                },
+                            },
+                            WireSyncScenario::UnrelatedUploadRefused => ServerMessage::Ok {
+                                req_id,
+                                data: RpcResult::SyncReport {
+                                    tx_id: TxId(tx),
+                                    pushed_frames: 1,
                                     pulled_frames: 0,
                                     blocked_rooms: 1,
                                     receiving_held: false,
@@ -562,6 +574,24 @@ async fn confirm_room_upload_bounded_classifies_outcomes_and_retries_e2ee_catchu
                                         open_failures: 0,
                                     }],
                                     upload_failures: Vec::new(),
+                                },
+                                WireSyncScenario::UnrelatedUploadRefused => RemoteStatus {
+                                    namespace: ws_name.clone(),
+                                    remote_id: DEFAULT_REMOTE_ID.to_string(),
+                                    paused: false,
+                                    pending_outbox: 1,
+                                    unsealed_outbox: 0,
+                                    sealed_outbox: 0,
+                                    health: RemoteHealthState::Current,
+                                    last_error: None,
+                                    blocked_rooms: Vec::new(),
+                                    upload_failures: vec![RoomUploadFailure {
+                                        room: RoomKey::meta(),
+                                        kind: RoomUploadFailureKind::Forbidden,
+                                        terminal: false,
+                                        message: "injected failure".to_string(),
+                                        failures: 1,
+                                    }],
                                 },
                                 WireSyncScenario::TargetUploadFailedPlusUnrelatedBlock(kind) => RemoteStatus {
                                     namespace: ws_name.clone(),
@@ -877,6 +907,21 @@ async fn confirm_room_upload_bounded_classifies_outcomes_and_retries_e2ee_catchu
         unrelated,
         RoostUploadOutcome::Confirmed,
         "unrelated room ProtectionBlocked must not block healthy session upload"
+    );
+
+    let (unrelated_refused, _) = run_scenario(
+        &ws,
+        &sid,
+        &roost_room,
+        WireSyncScenario::UnrelatedUploadRefused,
+        true,
+        None,
+    )
+    .await;
+    assert_eq!(
+        unrelated_refused,
+        RoostUploadOutcome::Confirmed,
+        "another room's refused upload must not hide that this one succeeded"
     );
 
     let (unrelated_plus_403, _) = run_scenario(
