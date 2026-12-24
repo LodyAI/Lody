@@ -12,8 +12,10 @@ pub mod today;
 
 pub use control_plane::{
     AuthAndAccessPort, E2eeControlPort, EntitlementControlPort, LodyControlBackend,
-    NotificationPort, PreviewTunnelPort, PushDeviceRegistration, ScmControlPort,
-    SessionSharePublishRequest, SessionShareRecord, SessionSharingPort, StreamsTokenPort,
+    MachineSessionReadGrants, MemberReadSharedSession, NotificationPort, PreviewTunnelPort,
+    PushDeviceRegistration, ScmControlPort, SessionSharePublishRequest, SessionShareRecord,
+    SessionSharingPort, StreamsTokenPort, VisibleLocalProjectRecord, VisibleMachineRecord,
+    WorkspaceVisibilityFacts, WorkspaceVisibilityPort,
 };
 pub use e2ee::{
     AttachmentContext, CODE_COLLAB_V3_E2EE_METHODS,
