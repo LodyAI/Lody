@@ -229,12 +229,11 @@ await test('generated sitemap index and 8 locale sitemaps use canonical director
 
   assert.equal(seenUrls.size, allPaths.length);
 
-  // Both collections and the existing articles have translations. New guides may ship in English first.
+  // Both collections and all published guides stay in 1:1 parity across all 8 locales.
   const { stripLocalePrefix } = await import('./site-paths.mjs');
   const basePathsByLocale = new Map(SITE_LOCALES.map((locale) => [locale, new Set()]));
   for (const sitePath of allPaths) {
     const { locale, basePath } = stripLocalePrefix(sitePath);
-    if (basePath.startsWith('/blog/guides/')) continue;
     basePathsByLocale.get(locale).add(basePath);
   }
   const enBasePaths = [...basePathsByLocale.get('en')].sort();
