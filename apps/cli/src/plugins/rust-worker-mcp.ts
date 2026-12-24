@@ -150,12 +150,14 @@ export function createSessionMcpManager(
         const created: Promise<McpBinding> = bindPluginToolMcp(
           runtime,
           {
-            turnId: turn.turnId,
-            sourceTurnId: turn.sourceTurnId,
             userId: turn.userId,
             sessionId: frame.sessionId,
             projectId: frame.projectId,
             isCurrent,
+            // Running Lody commands from a plugin tool is not available in the Rust daemon yet.
+            executeHostCall: async () => {
+              throw Object.assign(new Error('Plugin tool forbidden'), { code: 'forbidden' });
+            },
           },
           async (toolCallId, signal) => ({
             documents: { pluginResultRepository: root },
