@@ -218,9 +218,12 @@ pub(super) async fn handle_healthz(
     }))
 }
 
+/// Takes the unused body so the reply is not sent, and the connection closed, while the client is
+/// still writing it.
 pub(super) async fn handle_daemon_shutdown(
     State(st): State<Arc<ServerState>>,
     headers: HeaderMap,
+    _body: axum::body::Bytes,
 ) -> Result<Json<lody_wire::DaemonShutdownResponse>, (StatusCode, Json<Value>)> {
     check_token(&headers, &st.token)?;
     lody_telemetry::tracing::info!("received /daemon-shutdown request; shutting down daemon");

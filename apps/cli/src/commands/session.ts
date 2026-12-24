@@ -7,6 +7,8 @@ import {
   isManagedRemoteProject,
   machineSupportsGitHostControl,
   normalizeRemoteRepoRef,
+  readSessionBotId,
+  type BotId,
   type GitLabRepoRef,
   type RemoteRepoRef,
 } from '@lody/shared';
@@ -114,11 +116,9 @@ import {
   SessionStatusFactory,
   readSessionOperationTargets,
   type BillingQuotaAdmission,
-  countBillableSessionTurns,
-  evaluateBillingQuota,
   evaluateSessionCreateQuota,
+  evaluateSessionTurnQuota,
   formatSessionQuotaRejection,
-  FREE_SESSION_TURN_LIMIT,
   isBillingQuotaExempt,
   getAcpCapabilityCacheKey,
   getBuiltinDefaultModeId,
@@ -200,6 +200,17 @@ import {
   type CommonCommandOptions,
 } from '@/lib/command-runtime';
 import { LoroDocumentManager, type SessionDocument } from '@/lib/loro/doc';
+import {
+  archiveLocalSessionViaRustIpc,
+  assertSupportedLocalIpcOptions,
+  cancelLocalSessionViaRustIpc,
+  chatLocalSessionViaRustIpc,
+  createLocalSessionViaRustIpc,
+  historyLocalSessionViaRustIpc,
+  listLocalSessionsViaRustIpc,
+  resolveRustLocalControlTarget,
+  statusLocalSessionViaRustIpc,
+} from '@/lib/rust-local-session-ipc';
 import { renderTerminalTable } from '@/lib/terminal-table';
 import {
   canDelegateMachineUseForCliToken,
@@ -519,6 +530,7 @@ type ResolvedCreateContext = {
   parentSessionId?: SessionId;
   openedBySessionId?: SessionId;
   openedByRootSessionId?: SessionId;
+  openedByBotId?: BotId;
 };
 
 type SessionActivityTimestampManager = {
@@ -1272,15 +1284,18 @@ async function assertSessionCreateQuota(args: {
   );
 }
 
-async function checkSessionTurnQuotaAndReadHistory(args: {
+export async function checkSessionTurnQuotaAndReadHistory(args: {
   manager: LoroDocumentManager;
   workspace: WorkspaceSummary;
   sessionDoc: SessionDocument;
   userTurnId?: string;
 }): Promise<Awaited<ReturnType<typeof readSessionHistoryMetadata>> | undefined> {
-  // Same ordering as session create: settle the plan before reading the doc.
+  // Settle the entitlement before reading the doc; only checkout-pending workspaces
+  // are blocked from sending turns.
   const entitlement = await getWorkspaceBillingEntitlementBestEffort(args.manager, args.workspace);
-  if (!entitlement || isBillingQuotaExempt(entitlement)) return undefined;
+  if (!entitlement) return undefined;
+  const admission = evaluateSessionTurnQuota(entitlement);
+  if (admission.allowed) return undefined;
   const backend = await createSessionBackend(args.sessionDoc, await args.sessionDoc.getMetaState());
   const [history, queue] = await Promise.all([
     readSessionHistoryMetadata(backend.history),
@@ -1293,14 +1308,7 @@ async function checkSessionTurnQuotaAndReadHistory(args: {
   ) {
     return history;
   }
-  assertQuotaAdmission(
-    evaluateBillingQuota({
-      ...entitlement,
-      current: countBillableSessionTurns({ history, queue }),
-      limit: FREE_SESSION_TURN_LIMIT,
-    }),
-    'session_turn'
-  );
+  assertQuotaAdmission(admission, 'session_turn');
   return history;
 }
 
@@ -4140,14 +4148,16 @@ export function resolveCreateCurrentSessionId(
 }
 
 export function resolveOpenedBySessionRelation(
-  currentSession: Pick<SessionMeta, 'id' | 'parentSessionId'> | undefined
-): { openedBySessionId?: SessionId; openedByRootSessionId?: SessionId } {
+  currentSession: Pick<SessionMeta, 'id' | 'parentSessionId' | 'bot'> | undefined
+): { openedBySessionId?: SessionId; openedByRootSessionId?: SessionId; openedByBotId?: BotId } {
   if (!currentSession) return {};
+  const openedByBotId = readSessionBotId(currentSession) ?? undefined;
   return {
     openedBySessionId: currentSession.id,
     ...(currentSession.parentSessionId
       ? { openedByRootSessionId: currentSession.parentSessionId }
       : {}),
+    ...(openedByBotId ? { openedByBotId } : {}),
   };
 }
 
@@ -4787,6 +4797,7 @@ export async function prepareSessionInput(
     parentSessionId,
     openedBySessionId,
     openedByRootSessionId,
+    openedByBotId,
   } = resolved;
   const authoredDispatchOverrides: Pick<
     ResolvedTurnDispatchConfig,
@@ -4954,6 +4965,7 @@ export async function prepareSessionInput(
     ...(parentSessionId ? { parentSessionId } : {}),
     ...(openedBySessionId ? { openedBySessionId } : {}),
     ...(openedByRootSessionId ? { openedByRootSessionId } : {}),
+    ...(openedByBotId ? { openedByBotId } : {}),
     ...(logicalParentConversationId !== undefined
       ? { parentConversationId: logicalParentConversationId }
       : {}),
@@ -6219,6 +6231,45 @@ const sessionCreateCommand = new Command('create')
       const createStartMs = Date.now();
       captureSessionCommandEvent('session_create_started', { output_mode: outputMode });
       try {
+        const rustTarget = await resolveRustLocalControlTarget(options.workspace);
+        if (rustTarget) {
+          assertSupportedLocalIpcOptions('session create', [
+            ['--wait', shouldWaitForSessionCompletion(options)],
+            ['--agent-role', Boolean(options.agentRole)],
+            ['--machine', Boolean(options.machine)],
+            ['--parent', Boolean(options.parent)],
+            ['--use-current-session-as-parent', options.useCurrentSessionAsParent === true],
+            ['--repo', Boolean(options.repo)],
+            ['--gitlab-repo', Boolean(options.gitlabRepo)],
+            ['--gitlab-base-url', Boolean(options.gitlabBaseUrl)],
+            ['--config-option', Boolean(options.configOption?.length)],
+            ['--env', Boolean(options.env?.length)],
+            ['--attach', Boolean(options.attach?.length)],
+            ['--history-backend', Boolean(options.historyBackend)],
+          ]);
+          const prompt = await readPromptText(options, promptArg);
+          const mcpServerIds =
+            options.mcpServerIds !== undefined
+              ? parseCliMcpServerIds(options.mcpServerIds)
+              : undefined;
+          const response = await createLocalSessionViaRustIpc(rustTarget, prompt, {
+            agent: normalizeCliValue(options.agent),
+            agentConfig: normalizeCliValue(options.agentConfig),
+            localProject: normalizeCliValue(options.localProject),
+            worktree: options.worktree,
+            branch: normalizeCliValue(options.branch),
+            mode: normalizeCliValue(options.mode),
+            model: normalizeCliValue(options.model),
+            mcpServerIds,
+            title: normalizeCliValue(options.title),
+          });
+          if (outputMode === 'human') {
+            console.log(response.sessionId);
+          } else {
+            printJson(response);
+          }
+          return;
+        }
         const auth = getAuthContextOrThrow();
         const workspace = await resolveWorkspaceOrThrow(auth, options.workspace);
         const prompt = await readPromptText(options, promptArg);
@@ -6422,7 +6473,6 @@ const sessionChatCommand = new Command('chat')
       await runSessionCommand(options, async () => {
         const outputMode = resolveStructuredOutputMode(options);
         const deliveryMode = resolveChatDeliveryMode(options);
-        const auth = getAuthContextOrThrow();
         const stdinState = shouldReadStdinForChatArgResolution({
           sessionIdArg,
           promptArg,
@@ -6446,7 +6496,39 @@ const sessionChatCommand = new Command('chat')
             }),
         });
         const { sessionId, linkWorkspaceId } = parseCliSessionTarget(rawSessionId);
+        const rustTarget = await resolveRustLocalControlTarget(options.workspace, {
+          linkWorkspaceId,
+        });
+        if (rustTarget) {
+          assertSupportedLocalIpcOptions('session chat', [
+            ['--wait', shouldWaitForSessionCompletion(options)],
+            ['--attach', Boolean(options.attach?.length)],
+            ['--config-option', Boolean(options.configOption?.length)],
+          ]);
+          const prompt = await readPromptText(options, positionalPrompt, stdinState);
+          const mcpServerIds =
+            options.mcpServerIds !== undefined
+              ? parseCliMcpServerIds(options.mcpServerIds)
+              : undefined;
+          const response = await chatLocalSessionViaRustIpc(rustTarget, sessionId, prompt, {
+            mode: normalizeCliValue(options.mode),
+            model: normalizeCliValue(options.model),
+            mcpServerIds,
+            deliveryMode,
+          });
+          if (outputMode === 'human') {
+            console.log(
+              response.delivery
+                ? `${response.userTurnId}\ndelivery: ${response.delivery}`
+                : response.userTurnId
+            );
+          } else {
+            printJson(response);
+          }
+          return;
+        }
 
+        const auth = getAuthContextOrThrow();
         const workspace = await resolveWorkspaceForSessionOrThrow(auth, sessionId, {
           workspace: options.workspace,
           linkWorkspaceId,
@@ -6664,12 +6746,30 @@ const sessionCancelCommand = new Command('cancel')
       options: CommonOptions & { turnId?: string; operationCancel?: boolean }
     ) => {
       await runSessionCommand(options, async () => {
-        const auth = getAuthContextOrThrow();
         const sessionId = (normalizeCliValue(sessionIdArg) ??
           normalizeCliValue(process.env.LODY_SESSION_ID)) as SessionId | undefined;
         if (!sessionId) {
           throw new Error('Missing session ID. Pass one explicitly or set LODY_SESSION_ID.');
         }
+        const rustTarget = await resolveRustLocalControlTarget(options.workspace);
+        if (rustTarget) {
+          const result = await cancelLocalSessionViaRustIpc(rustTarget, sessionId, {
+            turnId: options.turnId,
+          });
+          if (options.json) {
+            printJson(result);
+          } else if (result.response) {
+            console.log(`Cancelled ${sessionId}`);
+          } else if (result.expectedTurnId) {
+            console.log(
+              `Target turn ${result.expectedTurnId} is no longer active in ${sessionId}.`
+            );
+          } else {
+            console.log(`Session ${sessionId} has no active turn.`);
+          }
+          return;
+        }
+        const auth = getAuthContextOrThrow();
 
         const workspace = await resolveWorkspaceForSessionOrThrow(
           auth,
@@ -6716,10 +6816,6 @@ const sessionListCommand = new Command('list')
   .option('--debug', 'Enable debug output')
   .action(async (options: ListOptions) => {
     await runSessionCommand(options, async () => {
-      const auth = getAuthContextOrThrow();
-      const workspace = await resolveWorkspaceOrThrow(auth, options.workspace, {
-        offline: options.offline,
-      });
       if (options.openedBy && options.openedByCurrent === true) {
         throw new Error('Pass either --opened-by or --opened-by-current, not both.');
       }
@@ -6730,6 +6826,33 @@ const sessionListCommand = new Command('list')
       if (options.openedByCurrent === true && !openedBySessionId) {
         throw new Error('No current session is available for --opened-by-current.');
       }
+      const rustTarget = await resolveRustLocalControlTarget(options.workspace);
+      if (rustTarget) {
+        const { workspaceId, sessions } = await listLocalSessionsViaRustIpc(rustTarget, {
+          archived: options.archived,
+          all: options.all,
+          query: options.query,
+          machineId: options.machineId,
+          agentConfigId: options.agentConfigId,
+          agentRoleId: options.agentRoleId,
+          openedBySessionId,
+          limit: options.limit,
+        });
+        if (options.json) {
+          printJson({
+            ok: true,
+            workspaceId,
+            sessions,
+          });
+          return;
+        }
+        printHumanSessionList(sessions);
+        return;
+      }
+      const auth = getAuthContextOrThrow();
+      const workspace = await resolveWorkspaceOrThrow(auth, options.workspace, {
+        offline: options.offline,
+      });
 
       await withWorkspaceManager(
         auth,
@@ -6993,8 +7116,39 @@ const sessionHistoryCommand = new Command('history')
         throw new Error('Pass either --limit or --all, not both.');
       }
 
-      const auth = getAuthContextOrThrow();
       const { sessionId, linkWorkspaceId } = resolveCliSessionTarget(sessionIdArg);
+      const rustTarget = await resolveRustLocalControlTarget(options.workspace, {
+        linkWorkspaceId,
+      });
+      if (rustTarget) {
+        const { workspaceId, total, hasMore, entries } = await historyLocalSessionViaRustIpc(
+          rustTarget,
+          sessionId,
+          { all: options.all, limit: options.limit, reverse: options.reverse }
+        );
+        if (outputMode === 'json') {
+          printJson({
+            ok: true,
+            workspaceId,
+            sessionId,
+            ...(total === undefined ? {} : { total }),
+            hasMore,
+            returned: entries.length,
+            entries,
+          });
+          return;
+        }
+        if (outputMode === 'jsonl') {
+          for (const entry of entries) {
+            printJson({ workspaceId, sessionId, ...entry });
+          }
+          return;
+        }
+        console.log(renderSessionTranscript(entries));
+        return;
+      }
+
+      const auth = getAuthContextOrThrow();
 
       const workspace = await resolveWorkspaceForSessionOrThrow(auth, sessionId, {
         workspace: options.workspace,
@@ -7101,8 +7255,21 @@ const sessionStatusCommand = new Command('status')
   .argument('[sessionId]', 'Session ID; falls back to LODY_SESSION_ID')
   .action(async (sessionIdArg: string | undefined, options: CommonOptions) => {
     await runSessionCommand(options, async () => {
-      const auth = getAuthContextOrThrow();
       const { sessionId, linkWorkspaceId } = resolveCliSessionTarget(sessionIdArg);
+      const rustTarget = await resolveRustLocalControlTarget(options.workspace, {
+        linkWorkspaceId,
+      });
+      if (rustTarget) {
+        const result = await statusLocalSessionViaRustIpc(rustTarget, sessionId);
+        if (options.json) {
+          printJson({ ok: true, ...result });
+          return;
+        }
+        printHumanSessionStatus(result);
+        return;
+      }
+
+      const auth = getAuthContextOrThrow();
 
       const workspace = await resolveWorkspaceForSessionOrThrow(auth, sessionId, {
         workspace: options.workspace,
@@ -7189,12 +7356,22 @@ const sessionArchiveCommand = new Command('archive')
   .argument('[sessionId]', 'Session ID; falls back to LODY_SESSION_ID')
   .action(async (sessionIdArg: string | undefined, options: CommonOptions) => {
     await runSessionCommand(options, async () => {
-      const auth = getAuthContextOrThrow();
       const sessionId = (normalizeCliValue(sessionIdArg) ??
         normalizeCliValue(process.env.LODY_SESSION_ID)) as SessionId | undefined;
       if (!sessionId) {
         throw new Error('Missing session ID. Pass one explicitly or set LODY_SESSION_ID.');
       }
+      const rustTarget = await resolveRustLocalControlTarget(options.workspace);
+      if (rustTarget) {
+        const result = await archiveLocalSessionViaRustIpc(rustTarget, sessionId);
+        if (options.json) {
+          printJson(result);
+          return;
+        }
+        console.log(`Archived ${sessionId}`);
+        return;
+      }
+      const auth = getAuthContextOrThrow();
 
       const workspace = await resolveWorkspaceForSessionOrThrow(auth, sessionId, {
         workspace: options.workspace,
@@ -7379,4 +7556,28 @@ export async function readSessionMcpIdsForAuthoring(
     resolveSessionConversationConfig(await readSessionHistoryMetadata(backend.history))
       .mcpServerIds ?? []
   );
+}
+
+export async function readSessionEffectiveAgentRoleId(
+  manager: LoroDocumentManager,
+  target: Pick<SessionMeta, 'id' | 'agentRoleId'>,
+  authorityContext?: SessionDocReadAuthorityContext
+): Promise<string | undefined> {
+  await syncSessionDocUnlessLocalDaemon({
+    manager,
+    sessionId: target.id,
+    reason: 'session-role-check',
+    authorityContext,
+  });
+  const doc = await manager.getOrCreateSessionDoc(target.id);
+  const backend = await createSessionBackend(doc, await doc.getMetaState());
+  const history = await readSessionHistoryMetadata(backend.history);
+  const queue =
+    typeof backend.getMessageQueue === 'function' ? await backend.getMessageQueue() : [];
+  const conversationConfig = resolveSessionConversationConfig(history, queue);
+  if (conversationConfig.agentRoleId !== undefined) {
+    return conversationConfig.agentRoleId ?? undefined;
+  }
+  const metaRoleId = target.agentRoleId?.trim();
+  return metaRoleId || undefined;
 }

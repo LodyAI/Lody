@@ -2640,8 +2640,163 @@ describe('remote host settings and stale-while-revalidate remounts', () => {
       );
     });
     expect(container.textContent).toContain(
-      'Update Lody on MyMac to scan and configure external Sorbet and Pi plugins.'
+      'Update Lody on MyMac to scan and configure external Lody Agent and Pi plugins.'
     );
+  });
+
+  it('requests v2 plugin compatibility metadata and renders degraded Pi surfaces without Sorbet codename leaks', async () => {
+    const scanParams: Array<Record<string, unknown>> = [];
+    mounted.machine = machine({
+      id: machineId,
+      name: 'MyMac',
+      protocolCapabilities: {
+        sorbetRemoteRpc: 1,
+        sorbetPlugins: 2,
+      },
+    });
+    store.set(localMachineIdAtom, machineId);
+    store.set(activeWorkspaceRuntimeAtom, {
+      ...runtime,
+      workspaceId: 'external-plugins-v2-compat',
+      requestLocalSorbetPlugins: (
+        _id: string,
+        request: { method: string; params: Record<string, unknown> }
+      ) => {
+        if (request.method === 'sorbet/plugins-scan') {
+          scanParams.push(request.params);
+          return Promise.resolve({
+            type: 'sorbet/plugins-scan',
+            scan: {
+              dataDirectory: '/tmp/sorbet',
+              config: { discovery: { piUser: true, piWorkspace: true } },
+              sources: [
+                {
+                  id: 'primary',
+                  kind: 'primary',
+                  ecosystem: 'sorbet',
+                  entryPrefix: 'sorbet:',
+                  path: '/tmp/sorbet/plugins',
+                  canonicalPath: '/tmp/sorbet/plugins',
+                  enabled: true,
+                  exists: true,
+                },
+                {
+                  id: 'pi-user',
+                  kind: 'pi-user',
+                  ecosystem: 'pi',
+                  entryPrefix: 'pi:user:',
+                  path: '/home/user/.pi/agent/extensions',
+                  canonicalPath: '/home/user/.pi/agent/extensions',
+                  enabled: true,
+                  exists: true,
+                },
+              ],
+              entries: [
+                {
+                  entryId: 'sorbet:repo-lint',
+                  sourceId: 'primary',
+                  ecosystem: 'sorbet',
+                  format: 'sorbet-directory',
+                  name: 'repo-lint',
+                  version: '0.4.0',
+                  path: '/tmp/sorbet/plugins/repo-lint',
+                  entrypoints: ['index.js'],
+                  skillDirectories: [],
+                  hasLocalNodeModules: false,
+                  effectiveEnabled: true,
+                  status: 'ready',
+                  diagnostics: [],
+                },
+                {
+                  entryId: 'pi:user:status-bar',
+                  sourceId: 'pi-user',
+                  ecosystem: 'pi',
+                  format: 'pi-package',
+                  name: 'status-bar',
+                  version: '1.2.0',
+                  description: 'Shows custom TUI widgets during turns.',
+                  path: '/home/user/.pi/agent/extensions/status-bar',
+                  entrypoints: ['index.ts'],
+                  skillDirectories: [],
+                  hasLocalNodeModules: false,
+                  effectiveEnabled: true,
+                  status: 'degraded',
+                  compatibility: {
+                    source: 'observed',
+                    degradedSurfaces: [
+                      {
+                        namespace: 'ctx.ui',
+                        member: 'setWidget',
+                        surface: 'ctx.ui.setWidget',
+                        code: 'pi_degraded_ui',
+                        message: 'Custom TUI widgets are ignored in headless sessions.',
+                        filePath: '/home/user/.pi/agent/extensions/status-bar/index.ts',
+                      },
+                    ],
+                    unverifiedReasons: ['Dynamic member access could not be checked statically.'],
+                  },
+                  diagnostics: [
+                    {
+                      severity: 'warning',
+                      code: 'pi_degraded_ui',
+                      message: 'Custom TUI widgets are ignored in headless sessions.',
+                      sourceId: 'pi-user',
+                      entryId: 'pi:user:status-bar',
+                    },
+                  ],
+                },
+              ],
+              diagnostics: [],
+            },
+          });
+        }
+        return Promise.resolve({ type: 'sorbet/plugins-config-get', config: {} });
+      },
+    } as never);
+
+    await act(async () => {
+      root.render(
+        <QueryClientProvider client={queryClient}>
+          <Provider store={store}>
+            <SorbetBridge>
+              <PluginsPanel />
+            </SorbetBridge>
+          </Provider>
+        </QueryClientProvider>
+      );
+    });
+    for (let turn = 0; turn < 10 && !container.textContent?.includes('status-bar'); turn += 1) {
+      await act(async () => {
+        await Promise.resolve();
+      });
+    }
+
+    expect(scanParams).toEqual([{ includeCompatibility: true, locale: 'en' }]);
+    // Keeps the plugin card compact by default and reveals compatibility details
+    // inside the Degraded badge popover without toggling the plugin entry.
+    expect(container.textContent).toContain('Degraded');
+    expect(container.textContent).not.toContain('ctx.ui.setWidget');
+    expect(container.textContent).toContain('Lody Agent dir');
+    expect(container.textContent).toContain('Lody Agent directory plugin');
+    expect(container.textContent).not.toMatch(/\bSorbet\b/);
+
+    const degradedTrigger = Array.from(container.querySelectorAll('button')).find(
+      (button) => button.textContent?.trim() === 'Degraded'
+    );
+    expect(degradedTrigger).toBeDefined();
+    await act(async () => {
+      degradedTrigger?.click();
+      await Promise.resolve();
+    });
+
+    const pageText = document.body.textContent ?? '';
+    expect(pageText).toContain('Observed at runtime');
+    expect(pageText).toContain('ctx.ui.setWidget');
+    expect(pageText).toContain('Custom TUI widgets are ignored in headless sessions.');
+    expect(pageText).toContain('Dynamic member access could not be checked statically.');
+    // Duplicate warning diagnostic matching the degraded surface should not render twice.
+    const matches = pageText.match(/Custom TUI widgets are ignored in headless sessions\./g) ?? [];
+    expect(matches).toHaveLength(1);
   });
 
   it('re-reads local store queries after provider sign-in without triggering unfiltered network refresh or a duplicate capability probe', async () => {
@@ -2771,6 +2926,106 @@ describe('remote host settings and stale-while-revalidate remounts', () => {
     } finally {
       mounted.authPromise = null;
       mounted.probe = prevProbe;
+    }
+  });
+
+  it('stays in Settings instead of opening Setup when an already-configured machine fails a cold store read', async () => {
+    harness.reset();
+    mounted.machine = machine({
+      id: machineId,
+      name: 'MyMac',
+      protocolCapabilities: PLAINTEXT_DAEMON,
+    });
+    mounted.configs = [lodyAgent];
+    store.set(localMachineIdAtom, machineId);
+    store.set(activeWorkspaceRuntimeAtom, {
+      ...runtime,
+      workspaceId: 'cold-error-configured-machine',
+      requestLocalSorbetCredentials: async () => {
+        throw new Error('Daemon store RPC timed out');
+      },
+      requestLocalSorbetProviders: async () => {
+        throw new Error('Daemon store RPC timed out');
+      },
+    } as never);
+
+    await act(async () => {
+      root.render(
+        <QueryClientProvider client={queryClient}>
+          <Provider store={store}>
+            <Harness />
+          </Provider>
+        </QueryClientProvider>
+      );
+    });
+    for (let turn = 0; turn < 12; turn += 1) {
+      await act(async () => {
+        await Promise.resolve();
+      });
+    }
+
+    expect(container.querySelector('nav[aria-label="Lody Agent"]')).not.toBeNull();
+    expect(container.textContent).not.toContain('Connect a model provider');
+  });
+
+  it('excludes optional unsynced MCP checks from Review "N to fix" failures', async () => {
+    vi.useFakeTimers();
+    try {
+      harness.reset();
+      harness.step(4, machineId);
+      mounted.machine = machine({
+        id: machineId,
+        name: 'MyMac',
+        protocolCapabilities: PLAINTEXT_DAEMON,
+      });
+      mounted.configs = [lodyAgent];
+      store.set(localMachineIdAtom, machineId);
+      store.set(activeWorkspaceRuntimeAtom, {
+        ...runtime,
+        workspaceId: 'review-optional-mcp',
+        requestLocalSorbetCredentials: async () => ({
+          type: 'sorbet/credentials-list',
+          credentials: [{ providerId: 'anthropic', type: 'oauth' }],
+          authenticationMethods: [],
+        }),
+        requestLocalSorbetProviders: async (_id: string, req: { method: string }) =>
+          req.method === 'sorbet/models-list'
+            ? {
+                type: 'sorbet/models-list',
+                models: [
+                  {
+                    selector: 'anthropic/claude-opus-4-6',
+                    providerId: 'anthropic',
+                    modelId: 'claude-opus-4-6',
+                    displayName: 'Claude Opus 4.6',
+                  },
+                ],
+              }
+            : { type: 'sorbet/providers-list', providers: [] },
+      } as never);
+
+      await act(async () => {
+        root.render(
+          <QueryClientProvider client={queryClient}>
+            <Provider store={store}>
+              <Harness />
+            </Provider>
+          </QueryClientProvider>
+        );
+      });
+      for (let turn = 0; turn < 8; turn += 1) {
+        await act(async () => {
+          await Promise.resolve();
+        });
+      }
+      await act(async () => {
+        vi.advanceTimersByTime(5_000);
+        await Promise.resolve();
+      });
+
+      expect(container.textContent).not.toMatch(/\d+ to fix on/);
+    } finally {
+      vi.useRealTimers();
     }
   });
 });

@@ -37,6 +37,7 @@ vi.mock('jotai', async (original) => ({
 }));
 vi.mock('../src/atoms', () => ({
   navigateDesktopSettingsAtom: 'open',
+  botModeFeatureEnabledAtom: 'bot-mode-enabled',
   lodyAgentFeatureEnabledAtom: 'lody-agent-enabled',
   parseEncryptionSettingsSection: () => undefined,
 }));

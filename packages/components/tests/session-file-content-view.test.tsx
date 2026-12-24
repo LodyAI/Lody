@@ -2314,4 +2314,44 @@ describe('failed file preview recovery', () => {
     await flushMicrotasks();
     expect(saveText).toHaveBeenCalledWith('f:notes', 'Original line\nUnsaved paragraph');
   });
+
+  it('shows a Diff | File segmented toggle when onOpenDiff is provided and switches back to diff', async () => {
+    const onOpenDiff = vi.fn();
+    const provider = createFakeSessionFileProvider({
+      files: [{ path: 'src/auth.ts', kind: 'text', sourceState: 'live-collaborative' }],
+      snapshots: { 'src/auth.ts': { kind: 'text', text: 'export const ok = true;\n' } },
+    });
+    const view = await render(
+      <SessionFileContentView
+        sessionId={session.id}
+        session={session}
+        filePath="src/auth.ts"
+        fileProvider={provider}
+        onOpenDiff={onOpenDiff}
+        active
+      />
+    );
+    await flushMicrotasks();
+
+    const viewModeTabs = view.querySelector('[role="tablist"][aria-label="View mode"]');
+    expect(viewModeTabs).not.toBeNull();
+    const diffTab = [...viewModeTabs!.querySelectorAll<HTMLButtonElement>('[role="tab"]')].find(
+      (btn) => btn.textContent === 'Diff'
+    );
+    const fileTab = [...viewModeTabs!.querySelectorAll<HTMLButtonElement>('[role="tab"]')].find(
+      (btn) => btn.textContent === 'File'
+    );
+    expect(fileTab?.getAttribute('aria-selected')).toBe('true');
+    expect(diffTab?.getAttribute('aria-selected')).toBe('false');
+
+    await act(async () => {
+      fileTab?.click();
+    });
+    expect(onOpenDiff).not.toHaveBeenCalled();
+
+    await act(async () => {
+      diffTab?.click();
+    });
+    expect(onOpenDiff).toHaveBeenCalledWith('src/auth.ts');
+  });
 });

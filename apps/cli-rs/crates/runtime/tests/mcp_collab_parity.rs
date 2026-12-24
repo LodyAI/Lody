@@ -791,6 +791,8 @@ struct BridgedSync {
     remote_hub: Arc<LoroEngineHub>,
     presence: Mutex<BTreeMap<String, RemoteMachinePresence>>,
     link_gen: AtomicU64,
+    steer_rpc_calls: std::sync::atomic::AtomicUsize,
+    steer_saw_pending_apply: std::sync::atomic::AtomicBool,
 }
 
 impl BridgedSync {
@@ -800,6 +802,8 @@ impl BridgedSync {
             remote_hub,
             presence: Mutex::default(),
             link_gen: AtomicU64::new(1),
+            steer_rpc_calls: std::sync::atomic::AtomicUsize::new(0),
+            steer_saw_pending_apply: std::sync::atomic::AtomicBool::new(false),
         }
     }
     fn sync_room_to_remote(&self, ws: &WorkspaceId, room: &DataPlaneRoom) -> PortResult<()> {
@@ -820,7 +824,7 @@ impl BridgedSync {
 
 impl DataPlanePushSink for BridgedSync {
     fn notify_room_updated(&self, ws: &str, room: DataPlaneRoom) {
-        if matches!(room, DataPlaneRoom::Meta) {
+        if matches!(room, DataPlaneRoom::Meta | DataPlaneRoom::Doc { .. }) {
             drop(self.sync_room_to_remote(&WorkspaceId(ws.to_string()), &room));
         }
     }
@@ -843,6 +847,28 @@ impl DataPlanePushSink for BridgedSync {
 
 impl RemoteSyncHandle for BridgedSync {
     fn shutdown(&self) {}
+    fn proxy_remote_machine_rpc(
+        &self,
+        input: lody_ports::RemoteMachineRpcProxyInput,
+    ) -> PortResult<Value> {
+        if input.method == "session/steer" {
+            self.steer_rpc_calls.fetch_add(1, Ordering::SeqCst);
+            if let (Some(sid), Some(tid)) = (
+                input.params.get("sessionId").and_then(Value::as_str),
+                input.params.get("userTurnId").and_then(Value::as_str),
+            ) && let Ok(entries) = self
+                .remote_hub
+                .read_loro_session_history_entries(&WorkspaceId(input.workspace_id), sid)
+                && entries
+                    .iter()
+                    .any(|e| e["id"].as_str() == Some(tid) && e["status"] == "pending_apply")
+            {
+                self.steer_saw_pending_apply.store(true, Ordering::SeqCst);
+            }
+            return Err(PortError::retryable("steer RPC timeout", None));
+        }
+        Err(PortError::capability_unavailable("machineRpcProxy"))
+    }
     fn machine_presence(&self, _: &str, machine_id: &str) -> RemoteMachinePresence {
         self.presence
             .lock()
@@ -1156,6 +1182,9 @@ async fn setup_harness(encrypted: bool, with_backend: bool) -> CollabHarness {
                 custom_acp: None,
                 mcp_server_ids: Vec::new(),
                 prompt: "Seed parent session turn".to_string(),
+                title: None,
+                mode_id: None,
+                model_id: None,
             },
         )
         .await
@@ -1366,8 +1395,10 @@ async fn create_batch_merges_defaults_isolates_invalid_items_and_assigns_batch_i
         .caller_hub
         .read_loro_session_history_entries(&h.ws, first_sid)
         .expect("history");
-    assert_eq!(entries.len(), 1);
-    let icfg = &entries[0]["inputConfig"];
+    // The child session may already have started its assistant reply.
+    let user_turns: Vec<_> = entries.iter().filter(|e| e["role"] == "user").collect();
+    assert_eq!(user_turns.len(), 1, "{entries:?}");
+    let icfg = &user_turns[0]["inputConfig"];
     assert_eq!(icfg["modelId"], "gpt-5");
     assert_eq!(icfg["configOptionValues"]["reasoning_effort"], "high");
     assert_eq!(icfg["configOptionValues"]["plan_mode"], true);
@@ -1510,6 +1541,176 @@ async fn github_create_preserves_enabled_repo_and_base_for_local_and_remote_targ
 }
 
 #[tokio::test]
+async fn create_omitted_work_context_gitlab_local_branch_and_role_inheritance() {
+    let h = setup_harness(false, true).await;
+
+    // 1. Omitted workContext without agentRoleId defaults to chat.
+    let mut req = default_create_req(&h);
+    req.operation_id = Some("op-omitted-wc".into());
+    req.prompt = Some("Plain chat".into());
+    req.work_context = None;
+    let snap = unwrap_json(
+        h.runtime
+            .execute_async(&h.principal, AppCommand::McpSessionCreate { req })
+            .await
+            .unwrap(),
+    );
+    let chat_sid = snap["items"][0]["target"]["sessionId"].as_str().unwrap();
+    let chat_meta = h
+        .caller_hub
+        .read_session_meta_entry(&h.ws, chat_sid)
+        .unwrap()
+        .unwrap();
+    assert!(chat_meta.project_kind.is_none());
+
+    // 2. workContext.kind="gitlab" succeeds locally and on remote targets with gitHostControl >= 2.
+    let mut req = default_create_req(&h);
+    req.operation_id = Some("op-gitlab-local".into());
+    req.prompt = Some("GitLab local".into());
+    req.work_context = Some(json!({
+        "kind": "gitlab",
+        "repo": "team/sub/app.git",
+        "baseUrl": "https://git.example.com/",
+        "branch": "develop",
+    }));
+    let snap = unwrap_json(
+        h.runtime
+            .execute_async(&h.principal, AppCommand::McpSessionCreate { req })
+            .await
+            .unwrap(),
+    );
+    let gl_sid = snap["items"][0]["target"]["sessionId"].as_str().unwrap();
+    let gl_raw = h
+        .caller_hub
+        .read_session_meta_fields_map(&h.ws, gl_sid)
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        gl_raw.get("project"),
+        Some(&json!({
+            "kind": "gitlab",
+            "remoteRepo": {
+                "provider": "gitlab",
+                "baseUrl": "https://git.example.com",
+                "repoPath": "team/sub/app",
+            },
+            "branch": "develop",
+        }))
+    );
+    assert!(gl_raw.get("repoFullName").is_none());
+
+    // 3. workContext.kind="local" allows branch without worktree=true.
+    let mut req = default_create_req(&h);
+    req.operation_id = Some("op-local-branch-no-wt".into());
+    req.prompt = Some("Switch branch".into());
+    req.work_context = Some(json!({
+        "kind": "local",
+        "projectId": "proj-local-1",
+        "branch": "feature/no-wt",
+    }));
+    let snap = unwrap_json(
+        h.runtime
+            .execute_async(&h.principal, AppCommand::McpSessionCreate { req })
+            .await
+            .unwrap(),
+    );
+    let local_sid = snap["items"][0]["target"]["sessionId"].as_str().unwrap();
+    let local_raw = h
+        .caller_hub
+        .read_session_meta_fields_map(&h.ws, local_sid)
+        .unwrap()
+        .unwrap();
+    assert_eq!(local_raw["project"]["kind"], "local");
+    assert_eq!(local_raw["project"]["branch"], "feature/no-wt");
+    assert!(local_raw["project"].get("useWorktree").is_none());
+
+    // 4. Role inheritance: seed an agentRole on caller machine and verify GitLab + local Tab inheritance.
+    let wf_room = DataPlaneRoom::FlockDoc {
+        flock_doc_id: format!("{}:wf:workspace", h.ws.0),
+    };
+    let role_val = json!({
+        "id": "role-inherit",
+        "revision": 1,
+        "name": "Reviewer",
+        "emoji": "🔍",
+        "visibility": "workspace",
+        "ownerUserId": "user-1",
+        "machineId": h.caller_mid.0,
+        "agentConfigId": "cfg-local-1",
+        "runConfig": {},
+    });
+    h.caller_hub
+        .flock_put_batch(
+            &h.ws,
+            &wf_room,
+            &[(&["agentRole", "role-inherit"], &role_val)],
+        )
+        .unwrap();
+
+    // 4a. GitLab caller session + Role + omitted workContext inherits GitLab project.
+    let gl_proj_patch = BTreeMap::from([(
+        "project".to_string(),
+        gl_raw.get("project").cloned().unwrap(),
+    )]);
+    h.caller_hub
+        .update_loro_session_meta_fields(&h.ws, &h.seed_sid.0, &gl_proj_patch)
+        .unwrap();
+    let mut req = default_create_req(&h);
+    req.operation_id = Some("op-role-inherit-gl".into());
+    req.prompt = Some("Review MR".into());
+    req.work_context = None;
+    req.agent_role_id = Some("role-inherit".into());
+    req.agent_config_id = None;
+    let snap = unwrap_json(
+        h.runtime
+            .execute_async(&h.principal, AppCommand::McpSessionCreate { req })
+            .await
+            .unwrap(),
+    );
+    let gl_child_sid = snap["items"][0]["target"]["sessionId"].as_str().unwrap();
+    let gl_child_raw = h
+        .caller_hub
+        .read_session_meta_fields_map(&h.ws, gl_child_sid)
+        .unwrap()
+        .unwrap();
+    assert_eq!(gl_child_raw["project"]["kind"], "gitlab");
+    assert_eq!(
+        gl_child_raw["project"]["remoteRepo"]["repoPath"],
+        "team/sub/app"
+    );
+    assert_eq!(gl_child_raw["project"]["branch"], "develop");
+
+    // 4b. Local caller session + same-machine Role + omitted parent/workContext creates a Tab.
+    let local_proj_patch = BTreeMap::from([(
+        "project".to_string(),
+        local_raw.get("project").cloned().unwrap(),
+    )]);
+    h.caller_hub
+        .update_loro_session_meta_fields(&h.ws, &h.seed_sid.0, &local_proj_patch)
+        .unwrap();
+    let mut req = default_create_req(&h);
+    req.operation_id = Some("op-role-inherit-local-tab".into());
+    req.prompt = Some("Local Tab".into());
+    req.work_context = None;
+    req.agent_role_id = Some("role-inherit".into());
+    req.agent_config_id = None;
+    let snap = unwrap_json(
+        h.runtime
+            .execute_async(&h.principal, AppCommand::McpSessionCreate { req })
+            .await
+            .unwrap(),
+    );
+    let tab_child_sid = snap["items"][0]["target"]["sessionId"].as_str().unwrap();
+    let tab_child_raw = h
+        .caller_hub
+        .read_session_meta_fields_map(&h.ws, tab_child_sid)
+        .unwrap()
+        .unwrap();
+    assert_eq!(tab_child_raw["parentSessionId"], h.seed_sid.0);
+    assert!(tab_child_raw.get("project").is_none());
+}
+
+#[tokio::test]
 async fn create_and_chat_with_attachments_and_quotes_including_attachment_only_turn() {
     let h = setup_harness(false, false).await;
 
@@ -1621,7 +1822,11 @@ async fn create_and_chat_with_attachments_and_quotes_including_attachment_only_t
         .caller_hub
         .read_loro_session_history_entries(&h.ws, &target_sid)
         .expect("after chat history");
-    let chat_turn = after_chat.last().expect("chat user turn");
+    // The agent may already have started its reply.
+    let chat_turn = after_chat
+        .iter()
+        .rfind(|entry| entry["role"] == "user")
+        .expect("chat user turn");
     let chat_prompt = chat_turn["inputConfig"]["prompt"].as_str().unwrap_or("");
     assert!(chat_prompt.contains("[Lody] Quoted from human user user-1"));
     assert!(chat_prompt.contains("> Original human instruction"));
@@ -1832,7 +2037,8 @@ async fn remote_steer_and_operation_cancel_dispatch_remotely_and_keep_e2ee_gate(
         .ensure_remote_session_synced(&h.ws.0, remote_sid)
         .expect("sync remote doc");
 
-    // 1. Remote deliveryMode="steer" succeeds with delivery="steered".
+    // 1. Remote deliveryMode="steer" without an answering steer RPC falls back to
+    // ordinary queued delivery and reports "queued" honestly (never falsely "steered").
     let mut steer_req = default_chat_req(&h, remote_sid, "Steer focus to tests");
     steer_req.operation_id = Some("op-remote-steer-1".to_string());
     steer_req.delivery_mode = Some("steer".to_string());
@@ -1842,7 +2048,16 @@ async fn remote_steer_and_operation_cancel_dispatch_remotely_and_keep_e2ee_gate(
             .await
             .expect("remote steer"),
     );
-    assert_eq!(steer_snap["delivery"], "steered");
+    assert_eq!(steer_snap["delivery"], "queued");
+    assert_eq!(
+        h.bridge.steer_rpc_calls.load(Ordering::SeqCst),
+        1,
+        "remote steer RPC must be attempted when active turn and handle exist"
+    );
+    assert!(
+        h.bridge.steer_saw_pending_apply.load(Ordering::SeqCst),
+        "pending_apply row must be pushed before session/steer RPC"
+    );
     let steered_turn_id = steer_snap["items"][0]["target"]["userTurnId"]
         .as_str()
         .unwrap()
@@ -1857,7 +2072,27 @@ async fn remote_steer_and_operation_cancel_dispatch_remotely_and_keep_e2ee_gate(
         .find(|e| e["id"].as_str() == Some(steered_turn_id.as_str()))
         .expect("steered entry reached remote hub");
     assert_eq!(steered_entry["status"], "pending");
-    assert_eq!(steered_entry["inputConfig"]["deliveryMode"], "steer");
+    let steered_meta = h
+        .remote_hub
+        .read_session_meta_fields_map(&h.ws, remote_sid)
+        .expect("remote meta fields")
+        .unwrap();
+    assert_eq!(
+        steered_meta.get("latestUserMsgId").and_then(Value::as_str),
+        Some(steered_turn_id.as_str())
+    );
+    assert!(
+        steered_meta
+            .get("lastMessageAt")
+            .and_then(Value::as_i64)
+            .is_some()
+    );
+    assert!(
+        steered_meta
+            .get("lastActivityAt")
+            .and_then(Value::as_i64)
+            .is_some()
+    );
 
     // 2. Cancel the remote operation -> remote Meta receives lastCanceledTurn!
     let cancel_snap = unwrap_json(

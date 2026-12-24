@@ -4,6 +4,7 @@ import { Outlet, createFileRoute, useLocation, useNavigate } from '@tanstack/rea
 import { useTranslation } from 'react-i18next';
 import { useAtomValue, useSetAtom } from 'jotai';
 import {
+  botModeFeatureEnabledAtom,
   lodyAgentFeatureEnabledAtom,
   navigateDesktopSettingsAtom,
   parseEncryptionSettingsSection,
@@ -148,13 +149,15 @@ export function SettingsLayoutComponent() {
   // URL's tab and redirect the URL back to where settings was opened from (or chat) so
   // the workspace stays visible behind the dialog instead of a blank settings page.
   const lodyAgentEnabled = useAtomValue(lodyAgentFeatureEnabledAtom);
+  const botModeEnabled = useAtomValue(botModeFeatureEnabledAtom);
   const navigateDesktopSettings = useSetAtom(navigateDesktopSettingsAtom);
   useEffect(() => {
     if (isMobile || !isSettingsPath(location.pathname, workspaceName)) return;
     const plugin = location.pathname.match(/\/settings\/plugins\/([^/]+)\/?$/)?.[1];
     navigateDesktopSettings({
       tab:
-        activeTabId === 'lody-agent' && !lodyAgentEnabled
+        (activeTabId === 'lody-agent' && !lodyAgentEnabled) ||
+        (activeTabId === 'bot' && !botModeEnabled)
           ? 'agents'
           : (activeTabId ?? SETTINGS_DEFAULT_TAB),
       plugin: plugin
@@ -201,6 +204,7 @@ export function SettingsLayoutComponent() {
     isMobile,
     activeTabId,
     lodyAgentEnabled,
+    botModeEnabled,
     settingsFrom,
     navigate,
     workspaceName,

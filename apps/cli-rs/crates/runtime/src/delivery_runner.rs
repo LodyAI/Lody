@@ -490,7 +490,7 @@ pub(crate) async fn advance_workspace_delivery(
                     let prompt = build_delivery_request_prompt(
                         step,
                         &options,
-                        PrProvider::Github,
+                        step.pr().map(|p| p.provider).unwrap_or(PrProvider::Github),
                         project_group,
                     );
                     decision.progress.last_step = Some(last_step);
@@ -562,12 +562,15 @@ pub(crate) async fn configure_session_settings_with_delivery(
     now_ms: i64,
 ) -> PortResult<Value> {
     let delivery_lock = delivery_status_lock_for(runtime, &scope.workspace_id);
-    let (payload, cancel_event_id) = {
+    let settings_for_archive = settings.clone();
+    let ws_for_wake = scope.workspace_id.clone();
+    let activate_recovery = settings.get("recoverCapacity") == Some(&Value::Bool(true));
+    let (payload, cancel_event_id, activated_recovery) = {
         let _status_guard = delivery_lock.lock().await;
         let rt_clone = runtime.clone();
         let scope_c = scope.clone();
         let sid_c = session_id.clone();
-        tokio::task::spawn_blocking(move || -> PortResult<(Value, Option<String>)> {
+        tokio::task::spawn_blocking(move || -> PortResult<(Value, Option<String>, bool)> {
             let store = rt_clone.deps.automation_store.as_ref();
             let previous = store
                 .read_session_settings(&scope_c, &sid_c)
@@ -582,18 +585,51 @@ pub(crate) async fn configure_session_settings_with_delivery(
             let cancel_ev = apply_auto_deliver_configure_locked(
                 &rt_clone, &scope_c, &sid_c, &previous, &settings, now_ms,
             );
-            Ok((updated, cancel_ev))
+            let activated = activate_recovery
+                && crate::automation_capacity::activate_current_capacity_failure_if_enabled(
+                    &rt_clone.deps,
+                    &scope_c,
+                    &sid_c,
+                    now_ms,
+                );
+            Ok((updated, cancel_ev, activated))
         })
         .await
         .map_err(|e| PortError::new(PortErrorKind::Internal, e.to_string()))??
     };
+    let rt_arch = runtime.clone();
+    let scope_arch = scope.clone();
+    let sid_arch = session_id.clone();
+    let ws_arch = scope.workspace_id.clone();
+    let admitted_archive = tokio::task::spawn_blocking(move || {
+        crate::automation_pr_events::maybe_admit_merged_prs_on_configure(
+            &rt_arch,
+            &scope_arch,
+            &sid_arch,
+            &settings_for_archive,
+            now_ms,
+        )
+    })
+    .await
+    .unwrap_or(false);
+    if admitted_archive {
+        runtime.wake_workspace_supervisor(&ws_arch);
+    }
     if let Some(event_id) = cancel_event_id {
         let store = std::sync::Arc::clone(&runtime.deps.automation_store);
-        tokio::task::spawn_blocking(move || {
-            cancel_unsent_delivery_receipts(store.as_ref(), &scope, &event_id, now_ms);
+        let ws_id = scope.workspace_id.clone();
+        let needs_wake = tokio::task::spawn_blocking(move || {
+            cancel_unsent_delivery_receipts(store.as_ref(), &scope, &event_id, now_ms)
         })
         .await
-        .log_warn_if_err("delivery.cancel_receipts_join");
+        .warn_on_err("delivery.cancel_receipts_join")
+        .unwrap_or(false);
+        if needs_wake {
+            runtime.wake_workspace_supervisor(&ws_id);
+        }
+    }
+    if activated_recovery {
+        runtime.wake_workspace_supervisor(&ws_for_wake);
     }
     Ok(payload)
 }
@@ -643,37 +679,48 @@ fn apply_auto_deliver_configure_locked(
 }
 
 /// Cancels unsent delivery receipts via CAS (`update_receipt_if_state`). Must run outside `delivery_status_lock`.
+/// Receipts that may already be in the session queue (`Submitting`/`Queued`) transition to
+/// `Cancelling` so `drive_cancelling_receipt` withdraws them.
+/// Returns `true` if any receipt moved to `Cancelling` and the workspace supervisor should wake.
 fn cancel_unsent_delivery_receipts(
     store: &dyn AutomationStorePort,
     scope: &AutomationWorkspaceScope,
     event_id: &str,
     now_ms: i64,
-) {
+) -> bool {
+    let mut needs_wake = false;
     for receipt in store
         .find_event_receipts(scope, DELIVERY_EVENT_SOURCE, event_id)
         .unwrap_or_default()
     {
-        if matches!(
-            receipt.state,
+        let (target_state, retry_at) = match receipt.state {
             AutomationReceiptState::Accepted
-                | AutomationReceiptState::Waiting
-                | AutomationReceiptState::Blocked
-        ) {
-            store
-                .update_receipt_if_state(
-                    scope,
-                    &receipt.id,
-                    receipt.state,
-                    &AutomationReceiptPatch {
-                        state: AutomationReceiptState::Cancelled,
-                        reason: Some("delivery_option_disabled".to_string()),
-                        turn_id: receipt.turn_id,
-                        attempts: receipt.attempts,
-                        retry_at: None,
-                        now_ms,
-                    },
-                )
-                .log_warn_if_err("delivery.cancel_receipt_on_disable");
+            | AutomationReceiptState::Waiting
+            | AutomationReceiptState::Resolved
+            | AutomationReceiptState::Blocked => (AutomationReceiptState::Cancelled, None),
+            AutomationReceiptState::Submitting | AutomationReceiptState::Queued => {
+                (AutomationReceiptState::Cancelling, Some(now_ms))
+            }
+            _ => continue,
+        };
+        let updated = store
+            .update_receipt_if_state(
+                scope,
+                &receipt.id,
+                receipt.state,
+                &AutomationReceiptPatch {
+                    state: target_state,
+                    reason: Some("delivery_option_disabled".to_string()),
+                    turn_id: receipt.turn_id,
+                    attempts: receipt.attempts,
+                    retry_at,
+                    now_ms,
+                },
+            )
+            .warn_on_err("delivery.cancel_receipt_on_disable");
+        if target_state == AutomationReceiptState::Cancelling && updated == Some(true) {
+            needs_wake = true;
         }
     }
+    needs_wake
 }

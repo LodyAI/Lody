@@ -3,6 +3,7 @@ use crate::DaemonDependencies;
 use crate::tonbo_hold::test_support::{FakeClockAndTimers, FakeUnixHoldServer};
 use crate::tonbo_hold::{TonboHoldManager, TonboHoldOptions, TonboHoldSleep};
 use lody_app::AppCommand;
+use lody_core::e2ee::ledger_authority::{LatestReadOutcome, LedgerAuthority};
 use lody_engine::{
     EngineScheduleRepo, FlockProjectStore, LoroEngineHub, RepoEngineClient, RoostHistoryStore,
 };
@@ -1527,8 +1528,10 @@ struct E2eePreviewTrustFixture {
     machine_device: E2eeTestDevice,
     head_reply: parking_lot::RwLock<lody_core::MachineSharingReadHeadReply>,
     revoked_devices: Mutex<HashSet<[u8; 32]>>,
+    authority: Arc<LedgerAuthority>,
 }
 
+#[async_trait::async_trait]
 impl crate::e2ee_gateway::VerifiedLedgerSnapshotSource for E2eePreviewTrustFixture {
     fn read_verified_snapshot(
         &self,
@@ -1538,6 +1541,17 @@ impl crate::e2ee_gateway::VerifiedLedgerSnapshotSource for E2eePreviewTrustFixtu
             ledger: self.ledger.clone(),
             lifecycle: crate::e2ee_gateway::VerifiedWorkspaceLifecycle::Ready,
         }))
+    }
+
+    fn ledger_authority(&self) -> Arc<LedgerAuthority> {
+        Arc::clone(&self.authority)
+    }
+
+    async fn read_latest_ledger(&self, workspace_id: &WorkspaceId) {
+        let genesis = self.ledger.genesis();
+        let read = self.authority.begin_read(workspace_id, genesis);
+        self.authority
+            .finish_read(read, LatestReadOutcome::Confirmed);
     }
 }
 
@@ -1610,6 +1624,14 @@ struct RevocableE2eeTrust {
 
 #[async_trait::async_trait]
 impl crate::e2ee_gateway::E2eeWorkspaceTrustPort for RevocableE2eeTrust {
+    fn ledger_authority(&self) -> Option<Arc<LedgerAuthority>> {
+        self.inner.ledger_authority()
+    }
+
+    async fn read_latest_ledger(&self, workspace_id: &WorkspaceId) {
+        self.inner.read_latest_ledger(workspace_id).await;
+    }
+
     fn workspace_trust(
         &self,
         workspace_id: &WorkspaceId,
@@ -1977,6 +1999,7 @@ async fn real_worker_e2ee_preview_create_status_revoke_cross_member_and_no_plain
         machine_device: machine_dev.clone(),
         head_reply: parking_lot::RwLock::new(sharing_head),
         revoked_devices: Mutex::new(HashSet::from([carol_recovery_dev.key_set.device_id])),
+        authority: Arc::new(LedgerAuthority::new(Arc::new(crate::SystemClock::new()))),
     });
     let base_trust = Arc::new(LedgerE2eeWorkspaceTrust::new(
         machine.clone(),

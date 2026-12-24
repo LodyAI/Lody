@@ -12,7 +12,7 @@ import { describe, expect, it, vi } from 'vitest';
 import { MessageHandler } from '../src/lib/message-handler';
 import { RoostDispatchIndex } from '../src/session/roost-dispatch-index';
 import { RoostHistoryGeneration } from '../src/session/roost-history-generation';
-import { loadRoostOwnerSeedLegacy } from '../src/session/roost-writer-identity';
+import { loadRoostOwnerLegacy } from '../src/session/roost-writer-identity';
 import {
   invalidateGoalIndex,
   nativeAssistant,
@@ -81,11 +81,11 @@ describe('Production Roost history semantics (projections, patches and goals)', 
       turn: { ...nativeAssistant('newer-goal'), items: [goal('paused')] } as never,
     });
     const reference = resolveLatestSessionGoalFromHistory(await fixture.backend.readHistory());
-    const seed = await loadRoostOwnerSeedLegacy(join(nativeDirectory, 'history.db'));
+    const { ownerId: owner } = await loadRoostOwnerLegacy(join(nativeDirectory, 'history.db'));
     const client = new RoostNativeClient({
       dbPath: join(nativeDirectory, 'history.db'),
-      seed,
-      allowedOwners: [Identity.fromSeed(seed).owner()],
+      owner,
+      allowedOwners: [owner],
       maxQueuedRequests: 32,
       maxQueuedBytes: 8 * 1024 * 1024,
     });
@@ -300,8 +300,8 @@ describe('Production Roost history semantics (projections, patches and goals)', 
       objective: 'Keep active',
       status: 'active',
     };
-    const seed = await loadRoostOwnerSeedLegacy(join(nativeDirectory, 'history.db'));
-    const generation = new RoostHistoryGeneration(client, Identity.fromSeed(seed).owner(), id);
+    const { ownerId: owner } = await loadRoostOwnerLegacy(join(nativeDirectory, 'history.db'));
+    const generation = new RoostHistoryGeneration(client, owner, id);
     await generation.replace(
       [{ ...nativeAssistant('goal-pointer-new'), items: [goal] }],
       'goal-pointer-stage'

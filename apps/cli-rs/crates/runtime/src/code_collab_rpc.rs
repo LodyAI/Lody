@@ -1,5 +1,6 @@
 use crate::DaemonRuntime;
 use crate::loro_workdir::ts_local_repo_keys;
+use crate::project_group::ProjectRun;
 use crate::project_ops;
 use lody_app::{
     CODE_COLLAB_V3_CAPABILITY_GENERATION, CodeCollabCallContext, CodeCollabCheckPathsOk,
@@ -20,6 +21,7 @@ use lody_ports::{CodeCollabAllChangesScope, CodeCollabFilesPort, SessionRunStatu
 use serde_json::Value;
 use std::collections::BTreeMap;
 use std::path::PathBuf;
+use std::sync::Arc;
 
 impl DaemonRuntime {
     pub fn code_collab_v3_host_instance(&self) -> &str {
@@ -55,6 +57,7 @@ mod files_v3;
 #[cfg(test)]
 #[path = "code_collab_rpc/tests/files_v3_tests.rs"]
 mod files_v3_tests;
+mod project_group;
 mod remote_sensitive_path;
 
 pub(crate) use browse_v3::BrowseV3Registry;
@@ -75,6 +78,7 @@ pub(crate) struct ResolvedV3Session {
     pub(crate) root_id: String,
     pub(crate) root: PathBuf,
     pub(crate) default_scope: CodeCollabAllChangesScope,
+    group: Option<Arc<[project_group::GroupRepository]>>,
     pub(crate) is_remote: bool,
     pub(crate) e2ee_requires_exclusive_current: bool,
 }
@@ -93,6 +97,7 @@ pub(super) struct ResolvedCodeCollabSession {
     root: PathBuf,
     /// `Branch` for worktree and repository sessions, `Uncommitted` otherwise.
     default_scope: CodeCollabAllChangesScope,
+    group: Option<Arc<[project_group::GroupRepository]>>,
 }
 
 pub(crate) struct RuntimeCodeCollabRpc {
@@ -245,6 +250,7 @@ impl RuntimeCodeCollabRpc {
         let default_scope = if rid_is_main(&root_id)
             && (owner_meta.use_worktree
                 || owner_meta.is_worktree
+                || owner_meta.project_group.is_some()
                 || owner_meta.repo_full_name.is_some())
         {
             CodeCollabAllChangesScope::Branch
@@ -262,6 +268,7 @@ impl RuntimeCodeCollabRpc {
                         owner_session_id,
                         root,
                         default_scope,
+                        group: None,
                     })),
                     Err(err) => Ok(Err(err)),
                 };
@@ -276,6 +283,7 @@ impl RuntimeCodeCollabRpc {
                 owner_session_id,
                 root,
                 default_scope,
+                group: owner_meta.project_group.map(|group| group.repositories),
             })),
             Err(err) => Ok(Err(err)),
         }
@@ -462,6 +470,7 @@ impl RuntimeCodeCollabRpc {
         let default_scope = if root_id == "main"
             && (owner_meta.use_worktree
                 || owner_meta.is_worktree
+                || owner_meta.project_group.is_some()
                 || owner_meta.repo_full_name.is_some())
         {
             CodeCollabAllChangesScope::Branch
@@ -494,6 +503,10 @@ impl RuntimeCodeCollabRpc {
                     Err(_) => return Ok(Err(CodeCollabV3ErrorCode::Unavailable)),
                 },
                 default_scope,
+                group: owner_meta
+                    .project_group
+                    .filter(|_| root_id == "main")
+                    .map(|group| group.repositories),
                 is_remote,
                 e2ee_requires_exclusive_current: false,
             })),
@@ -727,6 +740,11 @@ impl RuntimeCodeCollabRpc {
     ) -> PortResult<bool> {
         let wants_worktree = owner_meta.use_worktree || owner_meta.is_worktree;
         let owner_sid = SessionId(owner_session_id.to_string());
+        if let Some(group) = &owner_meta.project_group {
+            return Ok(self
+                .project_group_dir(group, &owner_sid)
+                .is_some_and(|dir| dir == canonical_root));
+        }
 
         if owner_meta.project_kind.as_deref() == Some("local")
             || owner_meta.local_project_id.is_some()
@@ -887,6 +905,7 @@ impl RuntimeCodeCollabRpc {
             session_id,
             owner_session_id: &resolved.owner_session_id,
             root: &resolved.root,
+            group: resolved.group.as_deref(),
             default_scope: resolved.default_scope,
             now_ms: self.runtime.deps.clock.now_epoch_ms().as_i64(),
         }
@@ -930,6 +949,7 @@ impl RuntimeCodeCollabRpc {
             is_worktree: snap.base_branch.is_some(),
             repo_full_name: None,
             project_run_members: BTreeMap::new(),
+            project_group: None,
         }))
     }
 
@@ -966,6 +986,15 @@ impl RuntimeCodeCollabRpc {
         Ok(())
     }
 
+    fn project_group_dir(&self, group: &ProjectGroupMeta, owner: &SessionId) -> Option<PathBuf> {
+        self.runtime
+            .deps
+            .worktree
+            .project_group_dir(group.root.as_deref()?, owner, false)
+            .ok()
+            .flatten()
+    }
+
     fn resolve_owner_workspace_root(
         &self,
         workspace_id: &WorkspaceId,
@@ -974,6 +1003,14 @@ impl RuntimeCodeCollabRpc {
     ) -> PortResult<CodeCollabRpcResult<PathBuf>> {
         let wants_worktree = owner_meta.use_worktree || owner_meta.is_worktree;
         let owner_sid = SessionId(owner_session_id.to_string());
+        if let Some(group) = &owner_meta.project_group {
+            return Ok(self.project_group_dir(group, &owner_sid).ok_or_else(|| {
+                CodeCollabRpcError::new(
+                    CodeCollabErrorCode::WorkspaceRootUnavailable,
+                    "Project group directory is unavailable.",
+                )
+            }));
+        }
 
         if owner_meta.project_kind.as_deref() == Some("local")
             || owner_meta.local_project_id.is_some()
@@ -1616,6 +1653,11 @@ impl CodeCollabRpcPort for RuntimeCodeCollabRpc {
             };
             state.genesis == *genesis
                 && state.generation == generation
+                && self.runtime.e2ee_gateway().owner_write_still_admitted(
+                    ctx.workspace_id,
+                    *genesis,
+                    &device_id,
+                )
                 && matches!(trust.resolve_device(ctx.workspace_id, &device_id), Ok(Some(device))
                     if device.is_owner && !device.revoked && !device.is_recovery &&
                        device.membership_id == state.owner_membership_id && device.user_id == *account_id)
@@ -1746,6 +1788,13 @@ struct ReadonlySessionMeta {
     is_worktree: bool,
     repo_full_name: Option<String>,
     project_run_members: BTreeMap<String, ProjectRunMemberSpec>,
+    project_group: Option<ProjectGroupMeta>,
+}
+
+/// `root` is `None` for a group this version cannot read.
+struct ProjectGroupMeta {
+    root: Option<String>,
+    repositories: Arc<[project_group::GroupRepository]>,
 }
 
 fn non_empty_trimmed_str(value: Option<&Value>) -> Option<String> {
@@ -1841,6 +1890,18 @@ fn parse_readonly_meta(fields: serde_json::Map<String, Value>) -> ReadonlySessio
         }
     }
 
+    let project_group = match ProjectRun::from_fields(&fields) {
+        Ok(None) => None,
+        Ok(Some(run)) => Some(ProjectGroupMeta {
+            repositories: project_group::repositories(&run),
+            root: Some(run.root),
+        }),
+        Err(_) => Some(ProjectGroupMeta {
+            root: None,
+            repositories: Arc::new([]),
+        }),
+    };
+
     ReadonlySessionMeta {
         machine_id,
         is_archived,
@@ -1852,6 +1913,7 @@ fn parse_readonly_meta(fields: serde_json::Map<String, Value>) -> ReadonlySessio
         is_worktree,
         repo_full_name,
         project_run_members,
+        project_group,
     }
 }
 

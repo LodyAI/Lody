@@ -660,33 +660,11 @@ pub(super) async fn handle_edit_session(
                 .filter(|t| t.get("id").and_then(Value::as_str) == Some(expected_tid.as_str()))
                 .ok_or_else(|| PortError::new(PortErrorKind::NotFound, "turn_not_editable"))?;
 
-            let quota_reason = match resolve_turn_quota_reason(
-                runtime,
-                &ws,
-                &ns,
-                &sid,
-                &session_coord,
-                is_roost,
-                billing_entitlement.as_ref(),
-                (!is_roost).then_some(&root_val),
-            )
-            .await
-            {
-                Ok(reason) => reason,
-                Err(err) => {
-                    return encode_result(
-                        "editSession",
-                        EditSessionResult::NotSent {
-                            reason: err.message,
-                        },
-                    );
-                }
-            };
-            if let Some(reason) = quota_reason {
+            if let Some(reason) = resolve_turn_quota_reason(billing_entitlement.as_ref()) {
                 let reason_str = serde_json::to_value(reason)
                     .ok()
                     .and_then(|v| v.as_str().map(ToOwned::to_owned))
-                    .unwrap_or_else(|| "free_session_turn_limit_reached".to_string());
+                    .unwrap_or_else(|| "workspace_payment_required".to_string());
                 return encode_result(
                     "editSession",
                     EditSessionResult::NotSent { reason: reason_str },

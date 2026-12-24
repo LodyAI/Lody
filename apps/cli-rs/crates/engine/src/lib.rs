@@ -3,13 +3,16 @@
 
 mod agent_store;
 pub mod at_rest;
+mod content_protector;
 pub mod data_plane;
 pub mod e2ee_keyring;
+mod execution_approval_store;
 mod flock_sync_cache;
 pub mod history;
 pub mod hub;
 pub mod lody_routes;
 pub mod memory_budget;
+mod project_group_scope;
 pub mod projects;
 pub mod repo_client;
 pub mod roost_transport;

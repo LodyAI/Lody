@@ -8,6 +8,7 @@ import { useAtom } from 'jotai';
 import { Button } from '@lody/ui/button';
 import { Switch } from '@lody/ui/switch';
 import {
+  botModeBetaEnabledAtom,
   cloudMachinesBetaEnabledAtom,
   developerModeEnabledAtom,
   e2eeWorkspaceCreationEnabledAtom,
@@ -16,13 +17,12 @@ import {
   lodyAgentBetaEnabledAtom,
 } from '@/atoms/settings';
 import { CloudMachinesBetaPanel } from '@/components/settings/cloud-machines-beta-panel';
-import { useElectronUpdaterState } from '@/hooks/use-electron-updater-state';
+import { useElectronUpdater } from '@/hooks/use-electron-updater-state';
 import { OpenSourceAttributionsDialog } from '@/components/settings/open-source-attributions-dialog';
 import { JoinCommunityButton } from '@/components/settings/join-community-dialog';
 import { UsageSharingRow } from '@/components/settings/usage-sharing-row';
 import { SyncDiagnosticsRow } from '@/components/settings/sync-diagnostics-row';
 import { openExternalUrl } from '@/lib/native-browser';
-import { getIpcServices } from '@/lib/electron-ipc-client';
 import { getDownloadPageUrl, getWebsiteUrl } from '@/lib/lody-urls';
 import { LODY_APP_INFO_UPDATED_EVENT, readNativeAppInfo } from '@/lib/native-app-info';
 import { collectClientBuildInfo } from '@/lib/client-build-info';
@@ -155,14 +155,19 @@ export function MobileAboutSettings() {
   const [developerModeEnabled, setDeveloperModeEnabled] = useAtom(developerModeEnabledAtom);
   const [internalExtensions, setInternalExtensions] = useAtom(internalExtensionsBetaEnabledAtom);
   const [lodyAgentBetaEnabled, setLodyAgentBetaEnabled] = useAtom(lodyAgentBetaEnabledAtom);
+  const [botModeBetaEnabled, setBotModeBetaEnabled] = useAtom(botModeBetaEnabledAtom);
   const [inboxBetaEnabled, setInboxBetaEnabled] = useAtom(inboxBetaEnabledAtom);
   const [e2eeCreationEnabled, setE2eeCreationEnabled] = useAtom(e2eeWorkspaceCreationEnabledAtom);
   const [cloudMachinesBetaEnabled, setCloudMachinesBetaEnabled] = useAtom(
     cloudMachinesBetaEnabledAtom
   );
   const [revealTaps, setRevealTaps] = useState(0);
-  const updaterState = useElectronUpdaterState();
-  const [isInstalling, setIsInstalling] = useState(false);
+  const {
+    state: updaterState,
+    isInstalling,
+    checkForUpdates,
+    quitAndInstall,
+  } = useElectronUpdater();
   const [nativeAppVersion, setNativeAppVersion] = useState<string | null>(() =>
     readNativeAppVersion()
   );
@@ -190,19 +195,13 @@ export function MobileAboutSettings() {
     void openExternalUrl(url);
   }, [i18n.resolvedLanguage]);
 
-  const handleCheckForUpdates = useCallback(async () => {
-    if (!getIpcServices()) return;
-    await getIpcServices()!.updater.checkForUpdates();
-  }, []);
+  const handleCheckForUpdates = useCallback(() => {
+    void checkForUpdates();
+  }, [checkForUpdates]);
 
-  const handleQuitAndInstall = useCallback(async () => {
-    if (!getIpcServices()) return;
-    setIsInstalling(true);
-    const result = await getIpcServices()!.updater.quitAndInstall();
-    if (!result.ok) {
-      setIsInstalling(false);
-    }
-  }, []);
+  const handleQuitAndInstall = useCallback(() => {
+    void quitAndInstall();
+  }, [quitAndInstall]);
 
   const buildInfo = collectClientBuildInfo();
   const buildDate = buildInfo.buildDate ?? 'development';
@@ -380,6 +379,19 @@ export function MobileAboutSettings() {
                     checked={lodyAgentBetaEnabled}
                     onCheckedChange={setLodyAgentBetaEnabled}
                     aria-label={t('settings.beta.lodyAgent', 'Lody Agent')}
+                  />
+                </MobileSettingsRow>
+                <MobileSettingsRow
+                  label={t('settings.beta.bot', 'Bot')}
+                  helper={t(
+                    'settings.beta.botHelper',
+                    'Standalone personal assistant, Bot Memory, and floating Inbox across all your machines and projects.'
+                  )}
+                >
+                  <Switch
+                    checked={botModeBetaEnabled}
+                    onCheckedChange={setBotModeBetaEnabled}
+                    aria-label={t('settings.beta.bot', 'Bot')}
                   />
                 </MobileSettingsRow>
                 <MobileSettingsRow

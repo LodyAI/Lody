@@ -481,9 +481,16 @@ async fn automation_runner_reads_ts_checkpoints_and_prevents_duplicate_dispatch(
         2,
         "expected only matched w_check and unsubmitted external_event, got: {admitted:?}"
     );
-    let prompts: BTreeSet<String> = admitted.iter().map(|a| a.prompt_text.clone()).collect();
-    assert!(prompts.contains("ts checkpoint green"));
-    assert!(prompts.contains("resumed from ts event.data"));
+    // A wake prompt starts with a notice that no human wrote it, then the frozen text.
+    for text in ["ts checkpoint green", "resumed from ts event.data"] {
+        assert!(
+            admitted.iter().any(|a| {
+                a.prompt_text.contains("This input is an automation wake")
+                    && a.prompt_text.ends_with(text)
+            }),
+            "no wake prompt for {text:?}: {admitted:?}"
+        );
+    }
 
     let checked_wait = auto_store.get_wait(&scope, &w_check.id).unwrap().unwrap();
     assert_eq!(checked_wait.state, AutomationWaitState::Matched);
@@ -522,11 +529,11 @@ async fn automation_runner_reads_ts_checkpoints_and_prevents_duplicate_dispatch(
     let first_prompt = delivered_1[0].0.clone();
     let first_turn_id = admitted[0].turn_id.clone();
     let second_turn_id = admitted[1].turn_id.clone();
-    let (first_rcpt_id, second_rcpt_id) = if first_prompt == "ts checkpoint green" {
+    let (first_rcpt_id, second_rcpt_id) = if first_prompt.ends_with("ts checkpoint green") {
         assert_eq!(first_turn_id, matched_rcpt.turn_id.clone().unwrap());
         (matched_rcpt_id.as_str(), "rcpt_ts_external_event")
     } else {
-        assert_eq!(first_prompt, "resumed from ts event.data");
+        assert!(first_prompt.ends_with("resumed from ts event.data"));
         assert_eq!(first_turn_id.0, "turn_ts_external_1");
         ("rcpt_ts_external_event", matched_rcpt_id.as_str())
     };
@@ -2741,6 +2748,7 @@ async fn d23_cold_start_bootstrap_reconciles_ts_submitting_without_session_creat
         Duration::from_millis(50),
     )
     .with_data_plane(Arc::clone(&hub) as Arc<dyn DataPlaneSyncPort>);
+    runtime.set_offered_message_wait(std::time::Duration::ZERO);
 
     assert!(
         !runtime
@@ -2898,4 +2906,398 @@ async fn d23_cold_start_bootstrap_reconciles_ts_submitting_without_session_creat
     .expect("Loro turn settlement must wake mounted supervisor to reconcile receipt");
 
     runtime.shutdown().await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn cold_start_bootstrap_mounts_enabled_owned_schedules_and_runs_overdue_and_future() {
+    use lody_app::ApplicationService;
+    use lody_ports::{
+        ScheduleDestination, ScheduleMisfirePolicy, ScheduleOverlapPolicy, ScheduleRetryPolicy,
+        TsExecutableSchedule,
+    };
+
+    struct ExecScheduleRepo {
+        result: PortResult<Vec<TsExecutableSchedule>>,
+    }
+    impl ScheduleRepoPort for ExecScheduleRepo {
+        fn list_schedules(
+            &self,
+            _: &WorkspaceId,
+            _: Option<&str>,
+            _: usize,
+            _: usize,
+        ) -> PortResult<Vec<ScheduleRecord>> {
+            Ok(Vec::new())
+        }
+        fn get_schedule(&self, _: &WorkspaceId, _: &str) -> PortResult<Option<ScheduleRecord>> {
+            Ok(None)
+        }
+        fn list_ts_executable_schedules(
+            &self,
+            _: &WorkspaceId,
+            _: usize,
+            _: usize,
+        ) -> PortResult<Vec<TsExecutableSchedule>> {
+            self.result.clone()
+        }
+        fn get_ts_executable_schedule(
+            &self,
+            _: &WorkspaceId,
+            id: &str,
+        ) -> PortResult<Option<TsExecutableSchedule>> {
+            match &self.result {
+                Ok(rows) => Ok(rows.iter().find(|r| r.record.schedule_id == id).cloned()),
+                Err(err) => Err(err.clone()),
+            }
+        }
+        fn propose_schedule(
+            &self,
+            _: &ScheduleProposalInput,
+        ) -> PortResult<ScheduleProposalOutcome> {
+            Err(PortError::new(PortErrorKind::Unavailable, "unused"))
+        }
+        fn propose_schedule_edit(
+            &self,
+            _: &WorkspaceId,
+            _: &SessionId,
+            _: &UserId,
+            _: &str,
+            _: &str,
+            _: &ScheduleEditPatch,
+        ) -> PortResult<ScheduleProposalOutcome> {
+            Err(PortError::new(PortErrorKind::Unavailable, "unused"))
+        }
+        fn pause_schedule(
+            &self,
+            _: &WorkspaceId,
+            _: Option<&SessionId>,
+            _: &UserId,
+            _: &str,
+            _: &str,
+        ) -> PortResult<bool> {
+            Ok(false)
+        }
+    }
+
+    struct StubArtifacts;
+    impl lody_ports::ArtifactRegistryPort for StubArtifacts {
+        fn source(&self) -> &ManagedArtifactSource {
+            &ManagedArtifactSource::Disabled
+        }
+        fn resolve_acp_launch_spec(
+            &self,
+            cfg: &lody_ports::AgentConfigRecord,
+            cwd: &Path,
+            mcp_mounts: Vec<lody_ports::McpServerMount>,
+        ) -> PortResult<AcpSpawnSpec> {
+            Ok(AcpSpawnSpec {
+                adapter_id: cfg.agent_type.clone(),
+                command: PathBuf::from("true"),
+                args: Vec::new(),
+                cwd: cwd.to_path_buf(),
+                env: BTreeMap::new(),
+                mcp_mounts,
+                resume_session_id: None,
+                session_config: None,
+            })
+        }
+        fn ensure_installed(&self, _: &str, _: &str) -> PortResult<InstalledArtifact> {
+            Err(PortError::new(PortErrorKind::Unavailable, "stub"))
+        }
+    }
+
+    let mid = MachineId("m_cold_sched_1".to_string());
+    let uid = UserId("local:coldsched".to_string());
+    let uid_other = UserId("local:other".to_string());
+    let ws = WorkspaceId("lw_cold_sched".to_string());
+    let now_ms = 1_760_300_040_000i64; // multiple of 60_000
+    assert_eq!(now_ms % 60_000, 0);
+
+    let iso = |ms: i64| {
+        chrono::DateTime::from_timestamp_millis(ms)
+            .unwrap()
+            .to_rfc3339_opts(chrono::SecondsFormat::Millis, true)
+    };
+    let make_exec = |id: &str, owner: &UserId, enabled: bool, active_from: i64, prompt: &str| {
+        let rule = json!({
+            "kind": "interval",
+            "everyMs": 60_000,
+            "anchorAt": iso(active_from),
+        });
+        let raw_definition = json!({
+            "scheduleId": id,
+            "title": id,
+            "enabled": enabled,
+            "ownerId": owner.0,
+            "machineId": mid.0,
+            "activationId": "act_1",
+            "activeFrom": active_from,
+            "trigger": rule,
+            "misfirePolicy": { "kind": "run_once" },
+            "overlapPolicy": "skip",
+            "destination": { "kind": "new_session" },
+            "agent": { "agentConfigId": "cfg-cold" },
+            "mcpServerIds": [],
+            "retryPolicy": { "dispatchMaxAttempts": 2, "dispatchMaxAgeMs": 300_000 },
+            "createdAt": active_from,
+            "updatedAt": active_from,
+            "createdBy": owner.0,
+        });
+        TsExecutableSchedule {
+            record: ScheduleRecord {
+                schedule_id: id.to_string(),
+                workspace_id: ws.clone(),
+                session_id: None,
+                author_user_id: owner.clone(),
+                machine_id: mid.clone(),
+                title: id.to_string(),
+                rule,
+                prompt_text: prompt.to_string(),
+                enabled,
+                activation_id: "act_1".to_string(),
+                active_from,
+                misfire_policy: ScheduleMisfirePolicy::RunOnce,
+                overlap_policy: ScheduleOverlapPolicy::Skip,
+                destination: ScheduleDestination::NewSession,
+                retry_policy: ScheduleRetryPolicy::default(),
+                adapter_id: "cfg-cold".to_string(),
+                definition_fingerprint: format!("fp_{id}"),
+                content_revision: 1,
+            },
+            raw_definition,
+            message_payload: None,
+        }
+    };
+
+    let build_runtime = |repo: ExecScheduleRepo| {
+        let temp = tempfile::tempdir().unwrap();
+        let data_dir = temp.path().join("data");
+        std::fs::create_dir_all(&data_dir).unwrap();
+        std::fs::write(
+            data_dir.join("local-identity.json"),
+            serde_json::to_vec(&json!({ "userId": uid.0 })).unwrap(),
+        )
+        .unwrap();
+        std::fs::write(
+            data_dir.join("workspace-catalog.json"),
+            serde_json::to_vec(&json!({
+                "identity": { "userId": uid.0 },
+                "machine": { "machineId": mid.0 },
+                "workspaces": [{
+                    "workspaceId": ws.0,
+                    "slug": "local",
+                    "state": "active",
+                    "role": "owner",
+                    "contentMode": "plaintext",
+                }],
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+        let workdir = temp.path().join("work");
+        std::fs::create_dir_all(&workdir).unwrap();
+
+        let hub = LoroEngineHub::in_memory(mid.clone());
+        let machine_room = format!("machine-{}", mid.0);
+        hub.flock_put_batch(
+            &ws,
+            &DataPlaneRoom::Meta,
+            &[
+                (&["e", &machine_room], &json!(true)),
+                (&["m", &machine_room, "ownerUserId"], &json!(uid.0)),
+                (&["m", &machine_room, "hostType"], &json!("user")),
+            ],
+        )
+        .unwrap();
+        let mf_room = DataPlaneRoom::FlockDoc {
+            flock_doc_id: format!("{}:mf:{}", ws.0, mid.0),
+        };
+        hub.flock_put_batch(
+            &ws,
+            &mf_room,
+            &[(
+                &["agentConfig", "cfg-cold"],
+                &json!({
+                    "id": "cfg-cold",
+                    "machineId": mid.0,
+                    "cliType": "custom",
+                    "agentType": "ok",
+                    "name": "Ok",
+                }),
+            )],
+        )
+        .unwrap();
+
+        let clock = Arc::new(lody_ports::VirtualClock::new(now_ms as u64));
+        let acp_state = Arc::new(ControllableAcpState::default());
+        let runtime = DaemonRuntime::with_settling_timeout(
+            DaemonDependencies {
+                machine_id: mid.clone(),
+                identity: Arc::new(StaticMachineIdentity(mid.clone())),
+                default_cwd: workdir,
+                shell_command: ("/bin/sh".to_string(), Vec::new()),
+                agent_env_builder: Arc::new(|_| BTreeMap::new()),
+                terminal_env_builder: Arc::new(|_| BTreeMap::new()),
+                storage_lease_mode: StorageLeaseMode::OnlineHost,
+                storage_lease: None,
+                engine: Arc::new(RepoEngineClient::new(Arc::clone(&hub))),
+                history: Arc::new(MemoryHistory::default()),
+                inbox: Arc::new(MemoryInbox::default()),
+                projects: Arc::new(FixedProjects),
+                schedule_repo: Arc::new(repo),
+                schedule_ledger: Arc::new(MemoryScheduleLedger::default()),
+                automation_store: Arc::new(MemoryAutomationStore::with_logs_dir(
+                    temp.path().join("logs"),
+                )),
+                automation_sandbox: Arc::new(UnavailableAutomationSandbox),
+                pr_poller_store: Arc::new(UnavailablePrPollerStore),
+                github_poller: Arc::new(lody_ports::UnavailableGithubPollerClient),
+                diff_store: Arc::new(RecordingDiff::default()),
+                artifacts: Arc::new(StubArtifacts),
+                acp: Arc::new(ControllableAcpLauncher {
+                    state: Arc::clone(&acp_state),
+                }),
+                pty: Arc::new(lody_ports::UnavailablePtyPort),
+                worktree: Arc::new(RecordingWorktree::default()),
+                backend: None,
+                clock: Arc::clone(&clock) as Arc<dyn lody_app::ClockPort>,
+                ids: Arc::new(SystemIdGenerator::new()),
+            },
+            Duration::from_millis(50),
+        )
+        .with_data_dir(data_dir)
+        .with_data_plane(Arc::clone(&hub) as Arc<dyn DataPlaneSyncPort>);
+        runtime.set_offered_message_wait(Duration::ZERO);
+        (temp, runtime, clock, acp_state)
+    };
+
+    // 1. Foreign-owner enabled schedule does not mount.
+    let (_t1, rt_foreign, _, _) = build_runtime(ExecScheduleRepo {
+        result: Ok(vec![make_exec(
+            "sched_foreign",
+            &uid_other,
+            true,
+            now_ms - 60_000,
+            "foreign",
+        )]),
+    });
+    assert!(
+        !rt_foreign
+            .bootstrap_trusted_local_workspace_supervisor(&ws, &uid)
+            .unwrap(),
+        "foreign-owner schedule must not mount workspace"
+    );
+    rt_foreign.shutdown().await;
+
+    // 2. Disabled owned schedule does not mount.
+    let (_t2, rt_disabled, _, _) = build_runtime(ExecScheduleRepo {
+        result: Ok(vec![make_exec(
+            "sched_disabled",
+            &uid,
+            false,
+            now_ms - 60_000,
+            "disabled",
+        )]),
+    });
+    assert!(
+        !rt_disabled
+            .bootstrap_trusted_local_workspace_supervisor(&ws, &uid)
+            .unwrap(),
+        "disabled schedule must not mount workspace"
+    );
+    rt_disabled.shutdown().await;
+
+    // 3. Unavailable means not wired (does not mount); other errors mount rather than skip.
+    let (_t3, rt_unavail, _, _) = build_runtime(ExecScheduleRepo {
+        result: Err(PortError::new(PortErrorKind::Unavailable, "not wired")),
+    });
+    assert!(
+        !rt_unavail
+            .bootstrap_trusted_local_workspace_supervisor(&ws, &uid)
+            .unwrap(),
+        "Unavailable schedule list must not mount workspace"
+    );
+    rt_unavail.shutdown().await;
+
+    let (_t4, rt_err, _, _) = build_runtime(ExecScheduleRepo {
+        result: Err(PortError::new(PortErrorKind::Internal, "corrupt doc")),
+    });
+    assert!(
+        rt_err
+            .bootstrap_trusted_local_workspace_supervisor(&ws, &uid)
+            .unwrap(),
+        "failed schedule list read must mount workspace rather than skip"
+    );
+    rt_err.shutdown().await;
+
+    // 4. Overdue enabled owned schedule mounts on cold start and runs with no other mount.
+    let (_t5, rt_overdue, _, acp_overdue) = build_runtime(ExecScheduleRepo {
+        result: Ok(vec![make_exec(
+            "sched_overdue",
+            &uid,
+            true,
+            now_ms - 120_000,
+            "run overdue",
+        )]),
+    });
+    assert!(
+        rt_overdue
+            .bootstrap_trusted_local_workspace_supervisor(&ws, &uid)
+            .unwrap(),
+        "overdue owned enabled schedule must mount workspace"
+    );
+    let mut overdue_prompts = Vec::new();
+    for _ in 0..20 {
+        tokio::task::yield_now().await;
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        let g = acp_overdue.prompts.lock().unwrap();
+        if !g.is_empty() {
+            overdue_prompts = g.iter().map(|(p, _)| p.clone()).collect();
+            break;
+        }
+    }
+    assert_eq!(overdue_prompts.len(), 1, "overdue schedule did not run");
+    assert!(overdue_prompts[0].contains("run overdue"));
+    rt_overdue.shutdown().await;
+
+    // 5. Future enabled owned schedule (+3h) mounts on cold start and runs when clock reaches due.
+    let three_hours_ms = 3 * 60 * 60 * 1000;
+    let (_t6, rt_future, clock_future, acp_future) = build_runtime(ExecScheduleRepo {
+        result: Ok(vec![make_exec(
+            "sched_future",
+            &uid,
+            true,
+            now_ms + three_hours_ms,
+            "run future",
+        )]),
+    });
+    assert!(
+        rt_future
+            .bootstrap_trusted_local_workspace_supervisor(&ws, &uid)
+            .unwrap(),
+        "future owned enabled schedule must mount workspace"
+    );
+    for _ in 0..5 {
+        tokio::task::yield_now().await;
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    assert!(
+        acp_future.prompts.lock().unwrap().is_empty(),
+        "future schedule must not run before due time"
+    );
+
+    clock_future.advance_ms(three_hours_ms as u64);
+    let mut future_prompts = Vec::new();
+    for _ in 0..20 {
+        tokio::task::yield_now().await;
+        tokio::time::sleep(Duration::from_secs(16)).await;
+        let g = acp_future.prompts.lock().unwrap();
+        if !g.is_empty() {
+            future_prompts = g.iter().map(|(p, _)| p.clone()).collect();
+            break;
+        }
+    }
+    assert_eq!(future_prompts.len(), 1, "future schedule did not run");
+    assert!(future_prompts[0].contains("run future"));
+    rt_future.shutdown().await;
 }

@@ -336,6 +336,22 @@ impl SorbetControlPort for RecordingSorbetControl {
                     },
                 })
             }
+            SorbetControlCommand::PluginsScan { workspace, .. } => {
+                Ok(SorbetControlResult::PluginsScan {
+                    scan: json!({ "workspace": workspace, "entries": [] }),
+                })
+            }
+            SorbetControlCommand::PluginsConfigGet => {
+                Ok(SorbetControlResult::PluginsConfigGet { config: json!({}) })
+            }
+            SorbetControlCommand::PluginsConfigUpdate { patch } => {
+                Ok(SorbetControlResult::PluginsConfigUpdate { config: patch })
+            }
+            SorbetControlCommand::PluginsEntryConfigure { entry } => {
+                Ok(SorbetControlResult::PluginsEntryConfigure {
+                    config: json!({ "entries": { "echo": entry } }),
+                })
+            }
         }
     }
 
@@ -352,16 +368,16 @@ impl SorbetControlPort for RecordingSorbetControl {
     }
 }
 
-struct DeviceKeys {
-    seed: [u8; 32],
-    device_id: [u8; 32],
-    signing_pk: Vec<u8>,
+pub(super) struct DeviceKeys {
+    pub(super) seed: [u8; 32],
+    pub(super) device_id: [u8; 32],
+    pub(super) signing_pk: Vec<u8>,
     ctrl_pk: Vec<u8>,
     enc_pk: Vec<u8>,
     tr_pk: Vec<u8>,
 }
 
-fn derive_keys(base: u8) -> DeviceKeys {
+pub(super) fn derive_keys(base: u8) -> DeviceKeys {
     let profile = ProtocolProfile::lody_v1();
     let seed = [base; 32];
     let enc_seed = [base.wrapping_add(0x40); 32];
@@ -419,7 +435,7 @@ fn sign_intent_for_rpc(
         .expect("encode intent base64url")
 }
 
-fn build_signed_machine_sharing_version(
+pub(super) fn build_signed_machine_sharing_version(
     owner_keys: &DeviceKeys,
     scope: &MachineSharingScope,
     revision: u64,
@@ -505,6 +521,8 @@ struct E2eeTestHarness {
     ledger_position: u64,
     ledger_head: [u8; 32],
     recipient: RpcSecretRecipientV2,
+    /// Last, so the engine is dropped before its directory.
+    _data_dir: tempfile::TempDir,
 }
 
 fn build_harness() -> E2eeTestHarness {
@@ -512,7 +530,8 @@ fn build_harness() -> E2eeTestHarness {
     let workspace_id = WorkspaceId("ws-t10-e2ee".to_string());
     let clock = Arc::new(VirtualClock::new(1_760_000_000_000));
     let ids = Arc::new(SequentialIdGenerator::default());
-    let hub = LoroEngineHub::in_memory(machine_id.clone());
+    let data_dir = tempfile::tempdir().expect("data dir");
+    let hub = LoroEngineHub::open_dir(data_dir.path(), machine_id.clone()).expect("open engine");
 
     let genesis = [0x11u8; 32];
     let hub_seed = [0x09u8; 32];
@@ -591,7 +610,16 @@ fn build_harness() -> E2eeTestHarness {
         Zeroizing::new(recipient_seed),
     );
 
-    // Seed valid builtin sorbet config in Machine Flock (`{ws}:mf:{mid}`).
+    // Seed a valid builtin sorbet config. The store mirror also shares the Machine Flock
+    // (`{ws}:mf:{mid}`), where the same row must survive.
+    save_own_agent_config(
+        &hub,
+        &workspace_id,
+        &machine_id,
+        1,
+        "cfg-sorbet-1",
+        "sorbet",
+    );
     seed_agent_config_in_flock(
         &hub,
         &workspace_id,
@@ -655,7 +683,40 @@ fn build_harness() -> E2eeTestHarness {
         ledger_position,
         ledger_head,
         recipient,
+        _data_dir: data_dir,
     }
+}
+
+/// An encrypted workspace reads this machine's own agent configs from its private store, not from
+/// the synced Machine Flock.
+fn save_own_agent_config(
+    hub: &LoroEngineHub,
+    workspace_id: &WorkspaceId,
+    machine_id: &MachineId,
+    operation: u32,
+    config_id: &str,
+    agent_type: &str,
+) {
+    let saved = DataPlaneSyncPort::control_machine_agents_with_capabilities(
+        hub,
+        workspace_id,
+        json!({
+            "action": "save",
+            "operationId": format!("00000000-0000-4000-8000-{operation:012}"),
+            "expectedRevision": null,
+            "config": {
+                "id": config_id,
+                "machineId": machine_id.0,
+                "cliType": "builtin",
+                "agentType": agent_type,
+                "name": "Sorbet",
+                "env": {},
+            },
+        }),
+        &["machineAgentConfig"],
+    )
+    .expect("save agent config");
+    assert_eq!(saved["ok"], true, "{saved}");
 }
 
 fn seed_agent_config_in_flock(
@@ -830,6 +891,16 @@ async fn e2ee_sorbet_providers_create_full_loop_and_all_10_commands_execute_with
                 }
             }),
         ),
+        ("sorbet/plugins-scan", json!({ "workspace": "/work" })),
+        ("sorbet/plugins-config-get", json!({})),
+        (
+            "sorbet/plugins-config-update",
+            json!({ "patch": { "discovery": { "piUser": true } } }),
+        ),
+        (
+            "sorbet/plugins-entry-configure",
+            json!({ "entryId": "directory:lint", "enabled": null, "config": { "apiKey": "x" } }),
+        ),
     ];
 
     for (idx, (m, p)) in extra_cases.into_iter().enumerate() {
@@ -863,7 +934,15 @@ async fn e2ee_sorbet_providers_create_full_loop_and_all_10_commands_execute_with
     }
 
     let recorded = h.sorbet.recorded_commands();
-    assert_eq!(recorded.len(), 10);
+    assert_eq!(recorded.len(), 14);
+    // Clearing an override needs the explicit null, and plugin settings pass through unread.
+    assert_eq!(
+        serde_json::to_value(&recorded[13]).expect("plugin command"),
+        json!({
+            "method": "sorbet/plugins-entry-configure",
+            "entryId": "directory:lint", "enabled": null, "config": { "apiKey": "x" }
+        })
+    );
 
     // Verify StoreMirrorSink wrote sanitized sorbetStore rows to Machine Flock with zero secrets.
     let (mut flock, bundle_json) = read_sorbet_mirror_flock(&h.hub, &h.workspace_id, &h.machine_id);
@@ -927,18 +1006,18 @@ async fn negative_security_rejects_bad_config_tampered_intent_v1_secret_and_all_
         "builtin",
         "sorbet",
     );
-    seed_agent_config_in_flock(
+    save_own_agent_config(
         &h.hub,
         &h.workspace_id,
         &h.machine_id,
+        2,
         "cfg-claude",
-        &h.machine_id.0,
-        "builtin",
         "claude",
     );
     for (bad_cfg, expected_kind) in [
         ("cfg-missing", PortErrorKind::NotFound),
-        ("cfg-foreign", PortErrorKind::Forbidden),
+        // Only in the shared Machine Flock, which is never read for an encrypted workspace.
+        ("cfg-foreign", PortErrorKind::NotFound),
         ("cfg-claude", PortErrorKind::InvalidInput),
     ] {
         let params = json!({ "configId": bad_cfg });

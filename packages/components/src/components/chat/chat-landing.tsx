@@ -532,6 +532,7 @@ import {
 import {
   firstChatIntentAtom,
   draftAgentChoiceAtomFamily,
+  privateDraftAtomFamily,
   buildChatLandingDraftKey,
   buildChatLandingSurfaceDraftKey,
   chatLandingOpenRequestAtom,
@@ -1107,7 +1108,7 @@ function WorkspaceChatLanding({
     controlConnectionState === 'idle' ||
     controlConnectionState === 'connecting' ||
     controlConnectionState === 'syncing';
-  const executorConfigs = useAtomValue(getRunnableAgentConfigsAtom);
+  const allExecutorConfigs = useAtomValue(getRunnableAgentConfigsAtom);
   const { workspaceId } = useResolvedWorkspaceScope();
   const legacyQueryStatus = useLegacyWorkspaceQueryStatus(workspaceId);
   const notificationQueryStatus = useLegacyWorkspaceQueryStatus(workspaceId, true);
@@ -1129,6 +1130,7 @@ function WorkspaceChatLanding({
     isLoading: visibleMachinesLoading,
   } = visibleMachineIndex;
   const visibleMachineIds = useMemo(() => Array.from(machines.keys()), [machines]);
+  const executorConfigs = allExecutorConfigs;
   const pendingLocalProjectRemovals = usePendingLocalProjectRemovals(visibleMachineIds);
   useLocalProjectRemovalResultNotifications(visibleMachineIds);
   const visibleLocalProjects = useVisibleLocalProjectsFromMachineIndex(visibleMachineIndex);
@@ -1578,6 +1580,8 @@ function WorkspaceChatLanding({
   projectGroupPinnedMachineIdRef.current = projectGroupPinnedMachineId;
   // Workspace defaults restore independently of a one-draft target from setup.
   const [ordinaryAgent, setOrdinaryAgent] = useState<AgentSelection | null>(null);
+  const [reservingPrivate, setReservingPrivate] = useState(false);
+  const [privateDraft, setPrivateDraft] = useAtom(privateDraftAtomFamily(chatLandingDraftKey));
   const [draftChoice, setDraftChoice] = useAtom(draftAgentChoiceAtomFamily(chatLandingDraftKey));
   const draftAgent = draftChoice?.kind === 'setup' ? draftChoice.target : null;
   const selectedAgent = draftAgent ?? ordinaryAgent;
@@ -1956,6 +1960,7 @@ function WorkspaceChatLanding({
     sessionId: draftSessionId,
     ensureSessionId: ensureDraftSessionId,
     resetSessionId: resetDraftSessionId,
+    reserveSessionId: reservePrivateId,
   } = useChatLandingDraftSession(chatLandingDraftKey);
   const attachmentInputRef = useRef<HTMLInputElement>(null);
   const {
@@ -2007,6 +2012,7 @@ function WorkspaceChatLanding({
     clearPendingImages();
     clearPendingFiles();
     resetDraftSessionId();
+    setPrivateDraft(null);
     updateLandingRunConfigDraft({ type: 'clear-draft', draftKey: chatLandingDraftKey });
     setSessionState(RESET);
   });
@@ -3832,7 +3838,7 @@ function WorkspaceChatLanding({
     withoutMcp = false,
     mcpChoice: { acknowledged?: boolean; ids?: readonly McpServerId[] } = {}
   ) => {
-    if (submitting || preparingPrompt.current) return;
+    if (submitting || reservingPrivate || preparingPrompt.current) return;
     const submitStartedAtMs = getPerformanceNowMs();
     if (hasBlockingImages || hasBlockingFiles) {
       captureSessionInputBlocked('image_upload_in_progress');
@@ -3970,10 +3976,50 @@ function WorkspaceChatLanding({
       configOptionValues,
       configOptionSelectors,
     });
-    const sessionIdForStart = draftSessionId ?? ensureDraftSessionId();
     try {
       setSubmitting(true);
       setComposerStatus(null);
+      let sessionIdForStart: SessionId;
+      if (privateDraft) {
+        if (
+          !isE2eeWorkspace ||
+          !nativeE2ee?.preparePrivateConversation ||
+          !machine?.protocolCapabilities?.e2eePrivateSessions
+        ) {
+          setComposerError(
+            t('privateChat.unavailable', 'Private chat is unavailable here. Your draft is saved.')
+          );
+          return;
+        }
+        if (draftSessionId?.startsWith('ps1_') && privateDraft === selectedAgent.machineId) {
+          sessionIdForStart = draftSessionId;
+        } else if (attachments.length) {
+          setComposerError(
+            t(
+              'privateChat.attachments',
+              'Remove attachments before switching chat privacy. Your draft is saved.'
+            )
+          );
+          return;
+        } else
+          try {
+            const id = await nativeE2ee.preparePrivateConversation(
+              workspaceId,
+              selectedAgent.machineId
+            );
+            if (!reservePrivateId(id as SessionId, selectedAgent.machineId, draftSessionId))
+              throw new Error('private_route_unavailable');
+            sessionIdForStart = id as SessionId;
+          } catch {
+            setComposerError(
+              t(
+                'privateChat.pending',
+                'Private keys are not ready. Your draft is saved. Retry when connected.'
+              )
+            );
+            return;
+          }
+      } else sessionIdForStart = draftSessionId ?? ensureDraftSessionId();
 
       let project: ProjectRef | undefined;
       let repoFullNameForMentions: string | undefined;
@@ -4070,7 +4116,9 @@ function WorkspaceChatLanding({
       }
 
       // A fork sent without a message has nothing else to be named after.
-      const draftTitle = deriveDraftSessionTitle(promptText || forkContext?.sourceTitle || '');
+      const draftTitle = privateDraft
+        ? undefined
+        : deriveDraftSessionTitle(promptText || forkContext?.sourceTitle || '');
       const controller = new AbortController();
       preparingPrompt.current = controller;
       let promptPayload: string;
@@ -4187,6 +4235,7 @@ function WorkspaceChatLanding({
       clearPendingImages();
       clearPendingFiles();
       resetDraftSessionId();
+      setPrivateDraft(null);
       setDraftChoice(null);
       updateLandingRunConfigDraft({
         type: 'clear-draft',
@@ -4441,7 +4490,7 @@ function WorkspaceChatLanding({
               ? {}
               : {
                   action: {
-                    label: t('sessions.freeTurnLimitUpgrade'),
+                    label: t('billing.upgradeTitle'),
                     onClick: () => {
                       capturePaywallUpgradeClicked(postHog, 'free_session_limit');
                       openSettings('billing');
@@ -5334,7 +5383,7 @@ function WorkspaceChatLanding({
           }
         />
         {/* Embedded, the project label is the one that gives way first, but
-            never below its icon and a few characters. */}
+                never below its icon and a few characters. */}
         <div
           {...stylex.props(isEmbedded ? landingStyles.embeddedPinTarget : landingStyles.footerSlot)}
         >
@@ -6180,6 +6229,7 @@ function WorkspaceChatLanding({
     source: mentionSource,
     skillAgent,
     promptValue: prompt,
+    botMentionScope: 'direct',
   });
   const promptPlaceholder = t(
     getChatComposerPromptPlaceholderKey({ mentionSource, availableCommands, skillAgent })
@@ -8027,7 +8077,7 @@ function WorkspaceChatLanding({
       message={t(hidesBillingUi ? 'chat.sessionLimitNoticeMobile' : 'chat.sessionLimitNotice', {
         limit: FREE_SESSION_LIMIT_PER_WORKSPACE,
       })}
-      actionLabel={hidesBillingUi ? undefined : t('sessions.freeTurnLimitUpgrade')}
+      actionLabel={hidesBillingUi ? undefined : t('billing.upgradeTitle')}
       onUpgrade={() => {
         capturePaywallUpgradeClicked(postHog, 'free_session_limit');
         openSettings('billing');
@@ -8206,7 +8256,60 @@ function WorkspaceChatLanding({
   // Pi migration and the sharing review are page guidance; an embedded
   // landing keeps only the notices that concern the send itself.
   const landingSharingReviewNoticeNode = isEmbedded ? null : sharingReviewNoticeNode;
+  const togglePrivate = async () => {
+    if (imageItems.length || fileItems.length) {
+      setComposerError(
+        t(
+          'privateChat.attachments',
+          'Remove attachments before switching chat privacy. Your draft is saved.'
+        )
+      );
+      return;
+    }
+    resetDraftSessionId();
+    if (privateDraft) {
+      setPrivateDraft(null);
+      return;
+    }
+    if (!selectedAgent || !workspaceId || !nativeE2ee?.preparePrivateConversation) return;
+    setPrivateDraft(selectedAgent.machineId);
+    setReservingPrivate(true);
+    try {
+      const id = await nativeE2ee.preparePrivateConversation(workspaceId, selectedAgent.machineId);
+      if (!reservePrivateId(id as SessionId, selectedAgent.machineId))
+        throw new Error('private_route_unavailable');
+    } catch {
+      setComposerError(
+        t(
+          'privateChat.pending',
+          'Private keys are not ready. Your draft is saved. Retry when connected.'
+        )
+      );
+    } finally {
+      setReservingPrivate(false);
+    }
+  };
+  const privateOption =
+    privateDraft ||
+    (isE2eeWorkspace &&
+      nativeE2ee?.preparePrivateConversation &&
+      selectedMachine?.protocolCapabilities?.e2eePrivateSessions) ? (
+      <Button
+        type="button"
+        variant={privateDraft ? 'secondary' : 'ghost'}
+        size="small"
+        disabled={submitting || reservingPrivate}
+        aria-pressed={!!privateDraft}
+        onClick={() => void togglePrivate()}
+      >
+        <LockKeyhole {...stylex.props(composerSurface.glyph14)} aria-hidden="true" />
+        {privateDraft
+          ? t('privateChat.on', 'Private · You and this machine')
+          : t('privateChat.start', 'Start a private chat')}
+      </Button>
+    ) : null;
   const composerNoticeNode =
+    privateOption ||
     mcpSelection.defaultsFailed ||
     e2eeLocalAgentNode ||
     e2eeRecoveryNoticeNode ||
@@ -8230,6 +8333,7 @@ function WorkspaceChatLanding({
             disabled={submitting}
           />
         ) : null}
+        {privateOption}
         {/* Encrypted-workspace prompts are cards: keep them apart and off the composer's
             selectors. The stack collapses while every prompt is still deciding to show. */}
         {e2eeLocalAgentNode || e2eeRecoveryNoticeNode ? (
@@ -8538,6 +8642,7 @@ function WorkspaceChatLanding({
                   autoResize
                   xstyle={landingStyles.minHeightZero}
                   mentionSource={mentionSource}
+                  botMentionScope="direct"
                   availableCommands={availableCommands}
                   skillAgent={skillAgent}
                   promptId={embeddedSurface?.promptId ?? MOBILE_NEW_CHAT_PROMPT_ID}
@@ -9147,6 +9252,7 @@ function WorkspaceChatLanding({
             layout={isEmbedded ? 'dialog' : 'page'}
             promptId={embeddedSurface?.promptId}
             navRootRef={keyboardNavRef}
+            botMentionScope="direct"
             mentionSource={mentionSource}
             availableCommands={availableCommands}
             skillAgent={skillAgent}

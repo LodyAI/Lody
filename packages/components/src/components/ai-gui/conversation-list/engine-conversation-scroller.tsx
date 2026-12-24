@@ -79,7 +79,7 @@ function inputScrollsNestedElement(
   return false;
 }
 
-const prefersReducedMotion = (): boolean => {
+export const prefersReducedMotion = (): boolean => {
   try {
     return globalThis.matchMedia?.('(prefers-reduced-motion: reduce)').matches === true;
   } catch {
@@ -166,8 +166,8 @@ export function EngineConversationScroller({
   const widthRef = useRef(0);
   const [scrollElement, setScrollElement] = useState<HTMLDivElement | null>(null);
   const [isSticky, setIsSticky] = useState(() =>
-    entryAnchor && entryAnchor.token > 0 && entryAnchor.rowKey !== null
-      ? false
+    entryAnchor && entryAnchor.token > 0
+      ? entryAnchor.mode === 'follow' || entryAnchor.rowKey === null
       : getSavedScrollState(sessionId)?.intent.kind !== 'read'
   );
   const [revealed, setRevealed] = useState(false);
@@ -252,9 +252,7 @@ export function EngineConversationScroller({
     scrollDebug('engine-mount', {
       sessionId,
       restored:
-        entryAnchor && entryAnchor.token > 0
-          ? 'entry-anchor'
-          : (saved?.intent.kind ?? 'none'),
+        entryAnchor && entryAnchor.token > 0 ? 'entry-anchor' : (saved?.intent.kind ?? 'none'),
     });
   }
   const controller = controllerRef.current;

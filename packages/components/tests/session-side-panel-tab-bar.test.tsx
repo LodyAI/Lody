@@ -131,4 +131,44 @@ describe('SessionSidePanelTabBar motion projection boundary', () => {
     await settleLayout();
     for (const id of layoutIds) expect(projectionRoot.sharedNodes.has(id)).toBe(false);
   });
+
+  it('uses horizontal max-content overflow container so English and Chinese tabs keep readable width', async () => {
+    const tabs: SessionSidePanelTabItem[] = [
+      { id: 'changes', label: 'All Changes', kind: 'changes', closeable: true },
+      { id: 'files', label: 'Files', kind: 'files', closeable: true },
+      {
+        id: 'file:auth.ts',
+        label: 'auth.ts',
+        kind: 'file',
+        filePath: 'src/auth.ts',
+        closeable: true,
+      },
+      { id: 'diff:all-changes', label: '全部更改', kind: 'diff', closeable: true },
+    ];
+    container = document.createElement('div');
+    document.body.appendChild(container);
+    root = createRoot(container);
+    await act(async () =>
+      root?.render(
+        createElement(SessionSidePanelTabBar, {
+          tabs,
+          activeTabId: 'diff:all-changes',
+          onTabSelect: () => undefined,
+          onTabClose: () => undefined,
+          closeTabLabel: (label: string) => `Close ${label}`,
+        })
+      )
+    );
+
+    const tablist = container.querySelector('[role="tablist"]');
+    const scrollContent = tablist?.parentElement;
+    expect(scrollContent?.style.width).toBe('max-content');
+    expect(scrollContent?.style.minWidth).toBe('100%');
+    expect(Array.from(container.querySelectorAll('[role="tab"]'), (el) => el.textContent)).toEqual([
+      'All Changes',
+      'Files',
+      'auth.ts',
+      '全部更改',
+    ]);
+  });
 });

@@ -58,6 +58,10 @@ const styles = stylex.create({
     fontSize: themeFontSize.xs,
     lineHeight: themeSpace[5],
   },
+  contentDescription: {
+    marginTop: themeSpace[1],
+    textWrap: 'pretty',
+  },
   action: {
     marginTop: themeSpace[3],
   },
@@ -114,7 +118,11 @@ export function LoadingPlaceholder({
               <div data-testid="workspace-loading" className="lody-boot-shell__status-title">
                 {title}
               </div>
-              {description ? <div>{description}</div> : null}
+              {description ? (
+                <div {...stylex.props(styles.description, styles.contentDescription)}>
+                  {description}
+                </div>
+              ) : null}
               {action ? <div {...stylex.props(styles.action)}>{action}</div> : null}
             </>
           }

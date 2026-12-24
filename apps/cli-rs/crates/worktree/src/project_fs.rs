@@ -1502,13 +1502,14 @@ fn unquote_frontmatter_scalar(raw: &str) -> String {
     v.to_string()
 }
 
-type ParsedSkillMetadata = (
-    Option<String>,
-    Option<String>,
-    Option<String>,
-    Option<String>,
-    Option<String>,
-);
+struct ParsedSkillMetadata {
+    name: Option<String>,
+    display_name: Option<String>,
+    description: Option<String>,
+    version: Option<String>,
+    author: Option<String>,
+    content: Option<String>,
+}
 
 fn parse_skill_markdown(markdown: &str) -> Result<ParsedSkillMetadata, String> {
     let normalized = markdown.strip_prefix('\u{FEFF}').unwrap_or(markdown);
@@ -1522,13 +1523,14 @@ fn parse_skill_markdown(markdown: &str) -> Result<ParsedSkillMetadata, String> {
 
     let Some(nl) = newline else {
         let body = normalized.trim();
-        return Ok((
-            None,
-            None,
-            None,
-            None,
-            (!body.is_empty()).then(|| body.to_string()),
-        ));
+        return Ok(ParsedSkillMetadata {
+            name: None,
+            display_name: None,
+            description: None,
+            version: None,
+            author: None,
+            content: (!body.is_empty()).then(|| body.to_string()),
+        });
     };
 
     let start_len = 3 + nl.len();
@@ -1540,6 +1542,7 @@ fn parse_skill_markdown(markdown: &str) -> Result<ParsedSkillMetadata, String> {
     let frontmatter = &normalized[start_len..end_idx];
 
     let mut name: Option<String> = None;
+    let mut display_name: Option<String> = None;
     let mut description: Option<String> = None;
     let mut version: Option<String> = None;
     let mut author: Option<String> = None;
@@ -1599,6 +1602,7 @@ fn parse_skill_markdown(markdown: &str) -> Result<ParsedSkillMetadata, String> {
         }
         match key {
             "name" => name = Some(val),
+            "display_name" => display_name = Some(val),
             "description" => description = Some(val),
             "version" => version = Some(val),
             "author" => author = Some(val),
@@ -1614,19 +1618,21 @@ fn parse_skill_markdown(markdown: &str) -> Result<ParsedSkillMetadata, String> {
         None => "",
     };
 
-    Ok((
+    Ok(ParsedSkillMetadata {
         name,
+        display_name,
         description,
-        version.or(meta_version),
-        author.or(meta_author),
-        (!body.is_empty()).then(|| body.to_string()),
-    ))
+        version: version.or(meta_version),
+        author: author.or(meta_author),
+        content: (!body.is_empty()).then(|| body.to_string()),
+    })
 }
 
 fn materialize_skill_group(
     root_real: &Path,
     scanned: ScannedSkillGroup,
     home_prefixed: bool,
+    include_display_names: bool,
 ) -> ProjectSkillGroupEntry {
     let mut skills = Vec::new();
     for cand in &scanned.candidates {
@@ -1653,8 +1659,7 @@ fn materialize_skill_group(
         let Ok(markdown) = fs::read_to_string(&cand.real_path) else {
             continue;
         };
-        let (fm_name, description, version, author, content) = match parse_skill_markdown(&markdown)
-        {
+        let parsed = match parse_skill_markdown(&markdown) {
             Ok(parsed) => parsed,
             Err(err_msg) => {
                 return ProjectSkillGroupEntry {
@@ -1685,7 +1690,10 @@ fn materialize_skill_group(
             dir_basename
         };
         let raw_id = format!("{}/{id_segment}", scanned.dir);
-        let name = fm_name.unwrap_or_else(|| dir_basename.to_string());
+        let name = parsed.name.unwrap_or_else(|| dir_basename.to_string());
+        let display_name = include_display_names
+            .then_some(parsed.display_name)
+            .flatten();
         let symlink_target = if cand.is_symlink {
             cand.real_path
                 .parent()
@@ -1709,14 +1717,15 @@ fn materialize_skill_group(
         skills.push(ProjectSkillEntry {
             id: wire_id,
             name,
-            description,
-            version,
-            author,
+            display_name,
+            description: parsed.description,
+            version: parsed.version,
+            author: parsed.author,
             relative_path: wire_rel,
             absolute_path: wire_abs,
             is_symlink: cand.is_symlink,
             symlink_target: wire_sym,
-            content,
+            content: parsed.content,
         });
     }
 
@@ -1744,6 +1753,7 @@ fn materialize_skill_group(
 fn compute_skills_fingerprint(
     outcomes: &[ScannedGroupOutcome],
     fp_parts: &[SkillFingerprintPart],
+    include_display_names: bool,
 ) -> String {
     let mut group_items: Vec<(String, serde_json::Value)> = outcomes
         .iter()
@@ -1802,10 +1812,13 @@ fn compute_skills_fingerprint(
 
     let groups_json: Vec<serde_json::Value> = group_items.into_iter().map(|(_, v)| v).collect();
     let files_json: Vec<serde_json::Value> = file_items.into_iter().map(|(_, v)| v).collect();
-    let payload = json!({
+    let mut payload = json!({
         "groups": groups_json,
         "files": files_json,
     });
+    if include_display_names {
+        payload["includeDisplayNames"] = json!(true);
+    }
     sha256_hex(payload.to_string().as_bytes())
 }
 
@@ -1844,8 +1857,10 @@ fn finalize_skills_listing(
     fp_parts: &[SkillFingerprintPart],
     known_fingerprint: Option<&str>,
     home_prefixed: bool,
+    include_display_names: bool,
 ) -> ProjectSkillsListing {
-    let content_fingerprint = compute_skills_fingerprint(&outcomes, fp_parts);
+    let content_fingerprint =
+        compute_skills_fingerprint(&outcomes, fp_parts, include_display_names);
     if known_fingerprint.is_some_and(|known| known == content_fingerprint) {
         return ProjectSkillsListing {
             groups: Vec::new(),
@@ -1859,7 +1874,7 @@ fn finalize_skills_listing(
         .map(|entry| match entry {
             ScannedGroupOutcome::Error(g) => g,
             ScannedGroupOutcome::Scanned { root_real, group } => {
-                materialize_skill_group(&root_real, group, home_prefixed)
+                materialize_skill_group(&root_real, group, home_prefixed, include_display_names)
             }
         })
         .collect();
@@ -1875,6 +1890,7 @@ pub fn list_project_skills(
     root: &Path,
     skill_dirs: &[String],
     known_fingerprint: Option<&str>,
+    include_display_names: bool,
 ) -> PortResult<ProjectSkillsListing> {
     let (_, _, canonical_root) = prepare_project_root(root)?;
     let mut unique_dirs = BTreeSet::new();
@@ -1907,6 +1923,7 @@ pub fn list_project_skills(
         &fp_parts,
         known_fingerprint,
         false,
+        include_display_names,
     ))
 }
 
@@ -1915,6 +1932,7 @@ pub fn list_global_skills(
     known_fingerprint: Option<&str>,
     data_dir: Option<&Path>,
     magpie_gateway_url: Option<&str>,
+    include_display_names: bool,
 ) -> PortResult<ProjectSkillsListing> {
     let home_real = fs::canonicalize(home_dir)
         .map_err(|e| PortError::new(PortErrorKind::NotFound, e.to_string()))?;
@@ -1984,6 +2002,7 @@ pub fn list_global_skills(
         &fp_parts,
         known_fingerprint,
         true,
+        include_display_names,
     ))
 }
 
@@ -2087,7 +2106,7 @@ mod magpie_skills_tests {
         }
 
         // Without magpieGatewayUrl, none of ~/.codex/skills/* are returned.
-        let normal = list_global_skills(&home_dir, None, None, None).expect("normal");
+        let normal = list_global_skills(&home_dir, None, None, None, false).expect("normal");
         assert!(normal.groups.is_empty());
 
         // With magpieGatewayUrl, only magpie-setup and magpie-skills are returned (not personal).
@@ -2096,6 +2115,7 @@ mod magpie_skills_tests {
             normal.content_fingerprint.as_deref(),
             Some(&data_dir),
             Some(gateway),
+            false,
         )
         .expect("scoped");
         let abs_paths: Vec<String> = scoped
@@ -2131,6 +2151,7 @@ mod magpie_skills_tests {
             scoped.content_fingerprint.as_deref(),
             Some(&data_dir),
             Some(gateway),
+            false,
         )
         .expect("changed");
         assert_eq!(
@@ -2144,8 +2165,52 @@ mod magpie_skills_tests {
             None,
             Some(&data_dir),
             Some("https://evil.example.com"),
+            false,
         )
         .expect_err("non-loopback must fail");
         assert_eq!(err.kind, PortErrorKind::InvalidInput);
+    }
+
+    #[test]
+    fn list_skills_honors_include_display_names_and_fingerprint_v2() {
+        let tmp = tempfile::tempdir().unwrap();
+        let skill_dir = tmp.path().join(".agents/skills/hello");
+        fs::create_dir_all(&skill_dir).unwrap();
+        fs::write(
+            skill_dir.join("SKILL.md"),
+            "---\nname: hello\ndisplay_name: Hello World\ndescription: Greets\n---\nBody.\n",
+        )
+        .unwrap();
+
+        let without_dn =
+            list_project_skills(tmp.path(), &[".agents/skills".to_string()], None, false)
+                .expect("without display names");
+        assert_eq!(without_dn.groups.len(), 1);
+        assert_eq!(without_dn.groups[0].skills[0].name, "hello");
+        assert_eq!(without_dn.groups[0].skills[0].display_name, None);
+
+        let with_dn = list_project_skills(
+            tmp.path(),
+            &[".agents/skills".to_string()],
+            without_dn.content_fingerprint.as_deref(),
+            true,
+        )
+        .expect("with display names");
+        assert_eq!(with_dn.unchanged, None);
+        assert_ne!(with_dn.content_fingerprint, without_dn.content_fingerprint);
+        assert_eq!(
+            with_dn.groups[0].skills[0].display_name.as_deref(),
+            Some("Hello World")
+        );
+
+        let cached = list_project_skills(
+            tmp.path(),
+            &[".agents/skills".to_string()],
+            with_dn.content_fingerprint.as_deref(),
+            true,
+        )
+        .expect("cached with display names");
+        assert_eq!(cached.unchanged, Some(true));
+        assert!(cached.groups.is_empty());
     }
 }

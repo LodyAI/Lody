@@ -304,7 +304,7 @@ impl LoroE2eeRuntimeEngine {
             Arc::clone(&setup_cloud) as Arc<dyn E2eeBackend>,
             Arc::clone(&self.store),
             Arc::new(self.kek_adapter(&temp_ws, "lody-host-kek")),
-            Arc::clone(&self.keyring_sync) as Arc<dyn loro_e2ee::KeyringSync>,
+            Arc::clone(&self.keyring_sync),
         );
         let rt_temp = Arc::new(E2eeRuntime::new(setup_cfg));
         let user_bytes = Self::account_user_id_bytes(&account_id);

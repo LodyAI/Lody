@@ -347,6 +347,13 @@ async function resolveRustBinaryOrBuild(
     return p;
   }
 
+  // A binary already under target/ may have been built without the features this server needs
+  // (`cargo test` leaves a `lody` without `connected`), so when building is allowed, build it:
+  // cargo does nothing if it is up to date.
+  if (buildIfMissing) {
+    return await resolveRustDevBinary(name, undefined, signal);
+  }
+
   const candidates = [
     join(repoRoot, 'apps/cli-rs/target/e2ee-local/debug', name),
     join(repoRoot, 'apps/cli-rs/target/debug', name),

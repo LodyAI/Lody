@@ -49,6 +49,7 @@ import {
   Check,
   Copy,
   ExternalLink,
+  GitPullRequestArrow,
   Globe,
   MessagesSquare,
   NotebookPen,
@@ -86,11 +87,12 @@ import {
   useExternalLinkContextMenu,
   type ExternalLinkContextMenuState,
 } from './external-link-browser-context';
-import { usePrLinkInterceptor } from './pr-link-context';
+import { usePrLinkInterceptor, usePrLinkPanelOpener } from './pr-link-context';
 import {
   parseAppActionLinkHref,
   parseSessionLinkHref,
   useAppActionLinkNavigator,
+  useExternalLinkHandler,
   useSessionLinkNavigator,
   useTodayLinkNavigator,
 } from './session-link-context';
@@ -347,13 +349,13 @@ const markdownStyles = stylex.create({
     color: colors.secondaryLabel,
   },
   inlineCode: {
-    borderRadius: radius.mini,
+    borderRadius: themeRadius.sm,
     backgroundColor: `color-mix(in srgb, ${colors.label} 6%, transparent)`,
-    paddingInline: space[1],
-    paddingBlock: '1px',
+    paddingInline: '3px',
+    paddingBlock: '0.5px',
     fontFamily: 'var(--font-mono)',
-    fontSize: 'var(--markdown-code-font-size)',
-    lineHeight: 'var(--markdown-code-line-height)',
+    fontSize: 'var(--markdown-inline-code-font-size)',
+    lineHeight: 'var(--markdown-inline-code-line-height)',
     color: 'inherit',
   },
   /** The chip a session link wears inside prose. Its own colour lives in the
@@ -638,6 +640,8 @@ type MarkdownFontSizeStyle = CSSProperties & {
   '--markdown-small-heading-line-height': string;
   '--markdown-code-font-size': string;
   '--markdown-code-line-height': string;
+  '--markdown-inline-code-font-size': string;
+  '--markdown-inline-code-line-height': string;
   '--markdown-caption-font-size': string;
   '--markdown-caption-line-height': string;
 };
@@ -662,6 +666,11 @@ function markdownFontSizeStyle(
     ),
     '--markdown-code-font-size': conversationTextToken(textScale.subheadlineSize, fontSize),
     '--markdown-code-line-height': conversationTextToken(textScale.subheadlineLeading, fontSize),
+    '--markdown-inline-code-font-size': conversationTextToken(textScale.footnoteSize, fontSize),
+    '--markdown-inline-code-line-height': conversationTextToken(
+      textScale.footnoteLeading,
+      fontSize
+    ),
     '--markdown-caption-font-size': conversationTextToken(textScale.captionSize, fontSize),
     '--markdown-caption-line-height': conversationTextToken(textScale.captionLeading, fontSize),
   };
@@ -681,9 +690,11 @@ type MarkdownExternalLinkProps = ComponentPropsWithoutRef<'a'> & {
 function MarkdownExternalLinkMenuItems({
   menu,
   selectedText,
+  openInPrPanel,
 }: {
   readonly menu: ExternalLinkContextMenuState;
   readonly selectedText: string;
+  readonly openInPrPanel: (() => void) | null;
 }) {
   const { t } = useTranslation();
   const { writeTextToClipboard } = useWindowClipboard();
@@ -701,6 +712,11 @@ function MarkdownExternalLinkMenuItems({
         <ContextMenu.GroupLabel title={menu.url} xstyle={markdownStyles.menuHostLabel}>
           <span {...stylex.props(markdownStyles.menuHostText)}>{menu.displayHost}</span>
         </ContextMenu.GroupLabel>
+        {openInPrPanel ? (
+          <ContextMenu.Item icon={GitPullRequestArrow} onClick={openInPrPanel}>
+            {t('sessions.prTab.openInPanel', 'Open in PR panel')}
+          </ContextMenu.Item>
+        ) : null}
         {menu.openInBuiltInBrowser ? (
           <ContextMenu.Item icon={Globe} onClick={menu.openInBuiltInBrowser}>
             {t('sessions.browser.openInBuiltInBrowser', 'Open in Lody Browser')}
@@ -760,6 +776,8 @@ function MarkdownExternalLinkInner({
   } | null;
 }) {
   const prHandler = usePrLinkInterceptor(href);
+  const prPanelOpener = usePrLinkPanelOpener(href);
+  const handleExternalLink = useExternalLinkHandler();
   const navigateSession = useSessionLinkNavigator();
   const readonly = useContext(SessionReadonlyContext);
   const inMessageSelection = useContext(MessageSelectionContext) !== null;
@@ -777,6 +795,13 @@ function MarkdownExternalLinkInner({
       event.preventDefault();
       navigateSession(sameWorkspaceSession);
       return;
+    }
+    if (handleExternalLink && href) {
+      const label = markdownLinkText(children).trim() || undefined;
+      if (handleExternalLink(href, label)) {
+        event.preventDefault();
+        return;
+      }
     }
     if (readonly || !prHandler) return;
     event.preventDefault();
@@ -800,7 +825,11 @@ function MarkdownExternalLinkInner({
     <ContextMenu.Root disabled={inMessageSelection}>
       <ContextMenu.Trigger onContextMenu={handleContextMenu} render={anchor} />
       <ContextMenu.Content minWidth={200} maxWidth={280}>
-        <MarkdownExternalLinkMenuItems menu={externalLinkMenu} selectedText={selectedText} />
+        <MarkdownExternalLinkMenuItems
+          menu={externalLinkMenu}
+          selectedText={selectedText}
+          openInPrPanel={!readonly ? prPanelOpener : null}
+        />
       </ContextMenu.Content>
     </ContextMenu.Root>
   );

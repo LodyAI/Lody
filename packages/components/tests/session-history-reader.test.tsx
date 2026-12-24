@@ -285,7 +285,39 @@ it('opens published read-only encrypted Roost history with an offline owner', as
   expect(container.textContent).not.toContain('History from');
 });
 
-it('reads history without a composer or machine operation and requires explicit consent for copying', async () => {
+it('describes retained private messages without hiding a refusal or a failed initial read', async () => {
+  const renderHistory = async (id: SessionId, sync: RoostHistorySyncState, ready = true) =>
+    act(async () =>
+      root.render(
+        <PlatformContext.Provider value={platform}>
+          <Provider store={store}>
+            <SessionHistoryView
+              sessionId={id}
+              title="Prior conversation"
+              history={ready ? view : null}
+              ready={ready}
+              historySync={sync}
+            />
+          </Provider>
+        </PlatformContext.Provider>
+      )
+    );
+  const privateId = 'ps1_retained' as SessionId;
+  const retry = { source: 'streams', phase: 'retrying' } as const;
+  await renderHistory(privateId, retry);
+  expect(container.textContent).toContain('Only previously synced messages are shown.');
+  expect(container.textContent).not.toContain('History read failed');
+  await renderHistory(privateId, { source: 'streams', phase: 'ready' });
+  expect(container.textContent).not.toContain('Only previously synced');
+  await renderHistory(privateId, { source: 'streams', phase: 'refused', httpStatus: 403 });
+  expect(container.textContent).toContain('Cloud history access denied');
+  await renderHistory(privateId, retry, false);
+  expect(container.textContent).toContain('History read failed');
+  await renderHistory(sessionId, retry);
+  expect(container.textContent).toContain('History read failed');
+});
+
+it('reads and copies history in one action, without a composer or machine operation', async () => {
   await render();
   expect(container.textContent).toContain('Prior conversation');
   expect(container.querySelector('footer [role="status"]')?.textContent).toBe(
@@ -298,20 +330,13 @@ it('reads history without a composer or machine operation and requires explicit 
       ?.getAttribute('data-window-session-ready')
   ).toBe(sessionId);
   await selectCopy();
-  expect(document.querySelector('[role="alertdialog"]')).not.toBeNull();
-  expect(writes).toEqual([]);
-  await act(async () =>
-    [...document.querySelectorAll<HTMLButtonElement>('button')]
-      .find((x) => x.textContent === 'Create decrypted copy')!
-      .click()
-  );
   expect(writes).toHaveLength(1);
   expect(writes[0]).toContain('Original historical question.');
   expect(writes[0]).toContain('The complete historical answer.');
   expect(machineOperations).toBe(0);
 });
 
-it('keeps the history menu, export consent and back navigation working in an Electron window', async () => {
+it('keeps the history menu, copying and back navigation working in an Electron window', async () => {
   window.__LODY_ELECTRON__ = true;
   window.__LODY_PLATFORM__ = { os: 'darwin', homeDir: '/Users/test' };
   let returned = false;
@@ -319,12 +344,7 @@ it('keeps the history menu, export consent and back navigation working in an Ele
     returned = true;
   });
   await selectCopy();
-  expect(document.querySelector('[role="alertdialog"]')).not.toBeNull();
-  expect(writes).toEqual([]); // Opening the menu still grants no decrypted export.
-  const cancel = [...document.querySelectorAll<HTMLButtonElement>('button')].find(
-    (button) => button.textContent === 'Cancel'
-  )!;
-  await act(async () => cancel.click());
+  expect(writes).toHaveLength(1);
   await act(async () =>
     container.querySelector<HTMLButtonElement>('button[aria-label="Back"]')!.click()
   );
@@ -334,15 +354,18 @@ it('keeps the history menu, export consent and back navigation working in an Ele
 });
 
 it('does not display a view retained from another runtime or export after an account change', async () => {
+  const read = Promise.withResolvers<void>();
+  const readAll = view.readAll.bind(view);
+  view.readAll = async () => {
+    await read.promise;
+    return readAll();
+  };
   await render();
   await selectCopy();
   await act(async () => {
     store.set(userAtom, { id: 'other-member' } as never);
   });
-  const confirm = [...document.querySelectorAll<HTMLButtonElement>('button')].find(
-    (x) => x.textContent === 'Create decrypted copy'
-  );
-  if (confirm) await act(async () => confirm.click());
+  await act(async () => read.resolve());
   expect(writes).toEqual([]);
   await act(async () => {
     const host = store.get(runtimeAtom)!;

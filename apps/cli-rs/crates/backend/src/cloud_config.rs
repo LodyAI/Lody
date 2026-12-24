@@ -243,6 +243,39 @@ pub fn read_cloud_credentials(data_dir: &Path) -> Option<CloudCredentials> {
     read_cloud_credentials_with_binding(data_dir).map(|loaded| loaded.credentials)
 }
 
+/// Outcome of compare-and-clearing a rejected `credentials.json` file.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RejectedCredentialCleanupResult {
+    /// `credentials.json` still held the rejected token and was removed.
+    Cleared,
+    /// `credentials.json` was already absent or rotated to a different token.
+    NotCurrent,
+    /// Removing `credentials.json` failed due to an I/O error.
+    Failed,
+}
+
+/// Removes `data_dir/credentials.json` only if it still holds `rejected_token`,
+/// matching TS `clearRejectedToken` in `start-auth-recovery.ts`.
+pub fn clear_rejected_cloud_credentials(
+    data_dir: &Path,
+    rejected_token: &str,
+) -> RejectedCredentialCleanupResult {
+    let creds_path = data_dir.join("credentials.json");
+    let Some(current) = read_cloud_credentials(data_dir) else {
+        return RejectedCredentialCleanupResult::NotCurrent;
+    };
+    if current.token != rejected_token {
+        return RejectedCredentialCleanupResult::NotCurrent;
+    }
+    match fs::remove_file(&creds_path) {
+        Ok(()) => RejectedCredentialCleanupResult::Cleared,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+            RejectedCredentialCleanupResult::NotCurrent
+        }
+        Err(_) => RejectedCredentialCleanupResult::Failed,
+    }
+}
+
 /// Strictly verifies that `loaded` credentials match the active account, server URL/ID, and
 /// workspace binding before allowing credential reload.
 pub fn validate_reloaded_credentials(

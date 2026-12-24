@@ -1,6 +1,7 @@
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import {
   GIT_HOST_CONTROL_BASE_PROTOCOL_VERSION,
+  GIT_HOST_CONTROL_LIST_PROTOCOL_VERSION,
   GIT_HOST_CONTROL_MR_PROTOCOL_VERSION,
   GIT_HOST_CONTROL_PROTOCOL_VERSION,
   GitHubAuthError,
@@ -429,11 +430,7 @@ describe('filterPrOverviewItems, buildPrOverviewRepoOptions & groupAndSortPrOver
     const repoOptions = buildPrOverviewRepoOptions(items, [
       { provider: 'github', baseUrl: 'https://github.com', repoFullName: 'org/empty' },
     ]);
-    expect(repoOptions.map((r) => r.repoFullName)).toEqual([
-      'org/alpha',
-      'org/beta',
-      'org/empty',
-    ]);
+    expect(repoOptions.map((r) => r.repoFullName)).toEqual(['org/alpha', 'org/beta', 'org/empty']);
     expect(repoOptions[0]!.openCount).toBe(2);
     expect(repoOptions[0]!.attentionCount).toBe(2);
     expect(repoOptions[0]!.settledUnmergedCount).toBe(1);
@@ -674,22 +671,29 @@ describe('githubFetchRepoPullRequests', () => {
   });
 });
 
-describe('machine/git-host-control v3 protocol contracts', () => {
-  it('negotiates v3 capability for PR/MR listing while preserving v1 and v2 floors', () => {
+describe('machine/git-host-control v3/v4 protocol contracts', () => {
+  it('negotiates v3/v4 capabilities while preserving v1 and v2 floors', () => {
     expect(GIT_HOST_CONTROL_BASE_PROTOCOL_VERSION).toBe(1);
     expect(GIT_HOST_CONTROL_MR_PROTOCOL_VERSION).toBe(2);
-    expect(GIT_HOST_CONTROL_PROTOCOL_VERSION).toBe(3);
+    expect(GIT_HOST_CONTROL_LIST_PROTOCOL_VERSION).toBe(3);
+    expect(GIT_HOST_CONTROL_PROTOCOL_VERSION).toBe(4);
 
     expect(requiredGitHostControlVersion('list')).toBe(1);
     expect(requiredGitHostControlVersion('mr-get-details')).toBe(2);
     expect(requiredGitHostControlVersion('list-github-prs')).toBe(3);
     expect(requiredGitHostControlVersion('list-gitlab-mrs')).toBe(3);
+    expect(requiredGitHostControlVersion('github-pr-get-details')).toBe(4);
+    expect(requiredGitHostControlVersion('github-pr-get-changes')).toBe(4);
+    expect(requiredGitHostControlVersion('github-pr-get-file-content')).toBe(4);
 
     const v2Machine = { protocolCapabilities: { gitHostControl: 2 } };
     const v3Machine = { protocolCapabilities: { gitHostControl: 3 } };
+    const v4Machine = { protocolCapabilities: { gitHostControl: 4 } };
     expect(machineSupportsGitHostControl(v2Machine, 2)).toBe(true);
     expect(machineSupportsGitHostControl(v2Machine, 3)).toBe(false);
     expect(machineSupportsGitHostControl(v3Machine, 3)).toBe(true);
+    expect(machineSupportsGitHostControl(v3Machine, 4)).toBe(false);
+    expect(machineSupportsGitHostControl(v4Machine, 4)).toBe(true);
   });
 
   it('validates list-github-prs and list-gitlab-mrs operations and strict result payloads', () => {

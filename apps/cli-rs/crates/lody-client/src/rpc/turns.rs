@@ -8,8 +8,8 @@ use lody_mobile_projection::{
     CheckTurnQuotaParams, CheckTurnQuotaResult, ControlTurnAction, ControlTurnParams,
     ControlTurnResult, CreateSessionParams, CreateSessionRejectReason, CreateSessionResult,
     CreateTabParams, CreatedSession, ForgetPendingInputParams, ManageMessageQueueParams,
-    ManageMessageQueueResult, ManageMessageQueueResultState, OpenSessionParams, QuotaReason,
-    RawRoostTurn, RespondPermissionParams, RespondPermissionResult, RespondPermissionResultState,
+    ManageMessageQueueResult, ManageMessageQueueResultState, OpenSessionParams, RawRoostTurn,
+    RespondPermissionParams, RespondPermissionResult, RespondPermissionResultState,
     RetryPendingInputResult, RetryPendingInputState, RoostProjectionOptions, SendTurnParams,
     SendTurnResult, append_message_quotes, build_queue_task_preview, check_session_quota_reason,
     count_active_workspace_sessions, mq_item_matches_id, normalize_and_validate_attachments,
@@ -87,7 +87,7 @@ pub(super) async fn handle_check_turn_quota(
     params: Value,
 ) -> PortResult<Value> {
     let parsed: CheckTurnQuotaParams = decode_params("checkTurnQuota", params)?;
-    let sid = validate_non_empty_session_id(&parsed.session_id)?;
+    let _sid = validate_non_empty_session_id(&parsed.session_id)?;
     let Some(ref ws_for_gate) = effective_workspace else {
         return Err(PortError::new(
             PortErrorKind::InvalidInput,
@@ -96,46 +96,7 @@ pub(super) async fn handle_check_turn_quota(
     };
     check_workspace_e2ee_read_pregate(runtime, ws_for_gate).await?;
 
-    if parsed
-        .billing_entitlement
-        .as_ref()
-        .is_some_and(|e| e.checkout_pending)
-    {
-        return encode_result(
-            "checkTurnQuota",
-            CheckTurnQuotaResult::NotSent {
-                reason: QuotaReason::WorkspacePaymentRequired,
-            },
-        );
-    }
-    if parsed
-        .billing_entitlement
-        .as_ref()
-        .map(|e| e.effective_plan_tier.as_str())
-        != Some("free")
-    {
-        return encode_result("checkTurnQuota", CheckTurnQuotaResult::Allowed);
-    }
-
-    let (ws, ns, session_coord) = resolve_s2_ctx(runtime, effective_workspace).await?;
-    let is_roost = match load_session_meta_fields_strict(runtime, &ws, &sid).await {
-        Ok((_, meta_fields)) => is_roost_session(&meta_fields),
-        Err(err) if err.kind == PortErrorKind::NotFound => false,
-        Err(err) => return Err(err),
-    };
-    let reason = resolve_turn_quota_reason(
-        runtime,
-        &ws,
-        &ns,
-        &sid,
-        &session_coord,
-        is_roost,
-        parsed.billing_entitlement.as_ref(),
-        None,
-    )
-    .await?;
-
-    let result = match reason {
+    let result = match resolve_turn_quota_reason(parsed.billing_entitlement.as_ref()) {
         Some(reason) => CheckTurnQuotaResult::NotSent { reason },
         None => CheckTurnQuotaResult::Allowed,
     };
@@ -276,28 +237,14 @@ async fn preflight_send_turn(
     let user_id = require_user_id(runtime, parsed.user_id.as_deref())
         .await
         .map_err(SendTurnPreflightAbort::HardErr)?;
-    let quota_reason = resolve_turn_quota_reason(
-        runtime,
-        ws,
-        ns,
-        sid,
-        session_coord,
-        is_roost,
-        parsed.billing_entitlement.as_ref(),
-        None,
-    )
-    .await
-    .map_err(|err| SendTurnPreflightAbort::NotSentOrUnknown {
-        reason: sync_readiness_reason(err),
-        use_minted_id: false,
-    })?;
+    let quota_reason = resolve_turn_quota_reason(parsed.billing_entitlement.as_ref());
     if let Some(reason) = quota_reason
         && !is_turn_already_sealed_locally(runtime, ws, sid, Some(session_coord), caller_id).await
     {
         let reason_str = serde_json::to_value(reason)
             .ok()
             .and_then(|v| v.as_str().map(ToOwned::to_owned))
-            .unwrap_or_else(|| "free_session_turn_limit_reached".to_string());
+            .unwrap_or_else(|| "workspace_payment_required".to_string());
         return Err(SendTurnPreflightAbort::NotSentOrUnknown {
             reason: reason_str,
             use_minted_id: false,
@@ -2688,8 +2635,6 @@ pub(super) async fn handle_respond_permission(
             has_explicit_outcome,
             explicit_outcome: explicit_outcome.as_ref(),
             answers_val: answers_val.as_ref(),
-            writer_seed_b64: parsed.writer_seed_b64.as_deref(),
-            owner_hex: parsed.owner_hex.as_deref(),
         })
         .await?;
         return encode_result("respondPermission", RespondPermissionResult { state });

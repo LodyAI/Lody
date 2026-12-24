@@ -8,8 +8,7 @@ const lodyOnly = new Set([
   'pairing-vector.json',
   'execution-intent-v2-vector.json',
   'pq-boundary-vector.json',
-  // Extends the shared ledger-v2-vector.json; moves to the manifest once loro-repo copies it.
-  'ledger-rejections-v1-vector.json',
+  'private-session-vector.json',
 ]);
 
 describe('cross-implementation vectors stay byte-identical with loro-repo', () => {

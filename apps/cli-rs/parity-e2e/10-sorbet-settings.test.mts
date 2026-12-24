@@ -317,6 +317,49 @@ test('10.1 Sorbet provider saved in Settings signs in, lists its models and answ
   }
 });
 
+test('10.4 Sorbet plugins are scanned, configured and kept in the shared store', async () => {
+  const daemon = await startDaemon({ extraEnv });
+  try {
+    const workspace = path.join(daemon.tmpRoot, 'plugin-workspace');
+    fs.mkdirSync(path.join(workspace, '.pi/extensions'), { recursive: true });
+    fs.writeFileSync(path.join(workspace, '.pi/extensions/hello.ts'), 'export default () => {};');
+    const entryId = 'pi:workspace:hello.ts';
+    const patch = { discovery: { piWorkspace: true } };
+    assert.deepEqual((await sorbetOk(daemon, 'plugins-config-update', { patch })).config, patch);
+
+    const scanEntry = async () => {
+      const { scan } = await sorbetOk(daemon, 'plugins-scan', { workspace });
+      return scan.entries.find((entry: any) => entry.entryId === entryId);
+    };
+    assert.equal((await scanEntry())?.status, 'ready');
+    const override = { enabled: true, config: { greeting: 'hi' } };
+    await sorbetOk(daemon, 'plugins-entry-configure', { entryId, workspace, ...override });
+    const configured = await scanEntry();
+    assert.deepEqual(
+      [configured.configuredEnabled, configured.effectiveEnabled, configured.config],
+      [true, true, override.config]
+    );
+    const stored = JSON.parse(
+      fs.readFileSync(path.join(daemon.dataDir, 'sorbet/plugins.json'), 'utf8')
+    );
+    assert.deepEqual(Object.values(stored.workspaces ?? {}), [
+      { entries: { [entryId]: override } },
+    ]);
+
+    await sorbetOk(daemon, 'plugins-entry-configure', {
+      entryId,
+      workspace,
+      enabled: null,
+      clearConfig: true,
+    });
+    assert.deepEqual((await sorbetOk(daemon, 'plugins-config-get')).config, patch);
+    const rejected = await sorbet(daemon, 'plugins-entry-configure', { entryId: '' });
+    assert.deepEqual([rejected.ok, rejected.error], [false, 'Sorbet plugins operation failed']);
+  } finally {
+    await daemon.stop();
+  }
+});
+
 test('10.2 switching the engine keeps Sorbet providers, keys and settings', async (t) => {
   const first = getParityTarget();
   const second = first === 'rust' ? 'node' : 'rust';

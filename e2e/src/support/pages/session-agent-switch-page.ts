@@ -62,6 +62,16 @@ export class SessionAgentSwitchPage {
     await this.selectProvider(composerSelector, this.fixture.providerBName);
     const banner = this.page.locator('[data-agent-switch-banner]');
     await expect(banner).toBeVisible();
+    await expect(banner).toContainText(this.fixture.providerBName);
+    // The focus shortcut ignores pointer events, so a click alone would pass
+    // even when the shortcut is painted over Revert.
+    if (await this.page.evaluate(() => matchMedia('(pointer: fine)').matches)) {
+      const hint = this.page.getByTestId('composer-focus-hint');
+      await expect(hint).toBeVisible();
+      const bottom = await banner.evaluate((el) => el.getBoundingClientRect().bottom);
+      const top = await hint.evaluate((el) => el.getBoundingClientRect().top);
+      expect(top).toBeGreaterThanOrEqual(bottom);
+    }
     await this.page.locator('[data-agent-switch-revert]').click();
     await expect(banner).toBeHidden();
     expect(this.fixture.hasAnyProviderBTurnPrompt()).toBe(false);

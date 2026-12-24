@@ -65,6 +65,12 @@ const UNAVAILABLE_COMMANDS: BuiltInCommandDefinition[] = [
     category: 'Navigation',
   },
   {
+    id: 'inbox.toggle',
+    titleKey: 'commands.inbox.toggle',
+    title: 'Toggle Inbox',
+    category: 'Navigation',
+  },
+  {
     id: 'prs.open',
     titleKey: 'commands.prs.open',
     title: 'Open Pull Requests',

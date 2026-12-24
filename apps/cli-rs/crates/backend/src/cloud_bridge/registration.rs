@@ -203,8 +203,10 @@ impl CloudRegistrationTracker {
         );
     }
 
-    pub(super) fn record_presence_success(&self, workspace_id: &str, now_ms: u64) {
-        self.presence.lock().insert(
+    pub(super) fn record_presence_success(&self, workspace_id: &str, now_ms: u64) -> bool {
+        let mut guard = self.presence.lock();
+        let was_online = guard.get(workspace_id).is_some_and(|p| p.published);
+        guard.insert(
             workspace_id.to_string(),
             WorkspacePresenceState {
                 published: true,
@@ -214,6 +216,7 @@ impl CloudRegistrationTracker {
                 updated_at_ms: Some(now_ms),
             },
         );
+        !was_online
     }
 
     pub(super) fn record_presence_failure(
@@ -541,8 +544,9 @@ impl CloudCoordinator {
                 }
             }
             Err(err) => {
-                Err::<(), _>(err).log_warn_if_err("cloud_bridge.upsert_machine_registration");
-                Ok(InitialRegistrationVerdict::Registered)
+                // A failed encrypted bootstrap has no plaintext canUse fallback.
+                self.record_registration_failure(workspace_id, &err, true);
+                Err(err)
             }
         }
     }
@@ -627,7 +631,11 @@ impl CloudCoordinator {
             .notify_room_updated(workspace_id, DataPlaneRoom::Meta);
 
         let should_spawn = self.registration.reserve_spawned_tasks(link.link_id);
-        if should_spawn {
+        // The ephemeral machine monitor speaks only the plaintext meta protocol.
+        // Encrypted hosts publish their own authenticated presence below.
+        if should_spawn
+            && self.workspace_stream_mode(workspace_id) == WorkspaceStreamMode::Plaintext
+        {
             let refresher: Arc<dyn WorkspaceTokenRefresher> =
                 Arc::clone(self) as Arc<dyn WorkspaceTokenRefresher>;
             self.monitor
@@ -833,8 +841,12 @@ impl CloudCoordinator {
 
     pub(super) fn record_presence_publish_success(&self, workspace_id: &str) {
         let now_ms = self.ctx.clock.now_epoch_ms().as_u64();
-        self.registration
+        let became_online = self
+            .registration
             .record_presence_success(workspace_id, now_ms);
+        if became_online && let Some(hook) = self.session.workspace_online_hook() {
+            hook(WorkspaceId(workspace_id.to_string()));
+        }
     }
 
     pub(super) fn record_presence_publish_failure(&self, workspace_id: &str, err: &PortError) {

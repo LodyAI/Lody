@@ -138,11 +138,42 @@ pub trait E2eeWorkspaceAccessProvider: Send + Sync {
     /// Returns `Ok(true)` only when outbound sealed writes are allowed (`Unlocked` with `!sealing_held`).
     fn allows_remote_writes(&self, workspace_id: &str) -> PortResult<bool>;
 
+    /// Check the admitted machine before publishing its encrypted workspace presence.
+    async fn verify_machine_registration(
+        &self,
+        _workspace_id: &str,
+        _machine_id: &str,
+    ) -> PortResult<()> {
+        Err(PortError::capability_unavailable(
+            "encrypted machine authorization unavailable",
+        ))
+    }
+
+    /// Monotonic timestamp (ms) of the last confirmed encrypted ledger/authority check for
+    /// `workspace_id`, if tracked by the provider. Used during a prolonged control-plane
+    /// outage to enforce the 24-hour encrypted authority limit.
+    fn last_authority_confirmed_monotonic_ms(&self, _workspace_id: &str) -> Option<u64> {
+        None
+    }
+
     /// Mints an E2EE `lody-ec` streams token via `e2eeContent:contentStreamsToken`.
     async fn fetch_e2ee_content_streams_token(
         &self,
         workspace_id: &str,
     ) -> PortResult<LoroStreamsAuthToken>;
+
+    /// Initialize optional per-room crypto outside the synchronous frame path.
+    async fn prepare_streams_target(
+        &self,
+        _ws: &str,
+        _target: &E2eeStreamsTarget,
+    ) -> PortResult<()> {
+        Ok(())
+    }
+    /// A room update can arrive before the control-plane notification.
+    async fn refresh_private_history(&self, _ws: &str) -> PortResult<()> {
+        Ok(())
+    }
 
     /// Seals one or more plaintext CRDT/Roost items into an LSCE v2 `update_batch` envelope.
     fn seal_streams_payload(
@@ -311,7 +342,7 @@ impl AuthCell {
                 None,
             )));
         }
-        let issued_at = self.clock.now_epoch_ms().as_u64();
+        let issued_at = self.clock.now_server_epoch_ms().as_u64();
         let exp_ms = issued_at.saturating_add(fresh.expires_in_secs.saturating_mul(1_000));
         let next_token = SecretString::new(trimmed_token);
         let mut guard = self.inner.write();
@@ -383,7 +414,7 @@ impl AuthCell {
         refresher: &dyn WorkspaceTokenRefresher,
     ) -> PortResult<TokenSnapshot> {
         let snap = self.current()?;
-        let now_ms = self.clock.now_epoch_ms().as_u64();
+        let now_ms = self.clock.now_server_epoch_ms().as_u64();
         if now_ms.saturating_add(CLOUD_SYNC_TOKEN_REFRESH_LEAD_MS) < snap.exp_ms {
             return Ok(snap);
         }
@@ -397,7 +428,7 @@ impl AuthCell {
 
         let _gate = self.refresh_gate.lock().await;
         let current = self.current()?;
-        let now_after = self.clock.now_epoch_ms().as_u64();
+        let now_after = self.clock.now_server_epoch_ms().as_u64();
         if (current.generation != snap.generation && now_after < current.exp_ms)
             || now_after.saturating_add(CLOUD_SYNC_TOKEN_REFRESH_LEAD_MS) < current.exp_ms
         {
@@ -669,6 +700,11 @@ pub struct WorkspaceCloudLink {
     pub auth: Arc<AuthCell>,
     pub cancel: CancellationToken,
     tasks: TaskTracker,
+    // A queue marker covers one successful control-document pull on this link.
+    pub(crate) queue_bootstraps: RwLock<std::collections::BTreeMap<String, u64>>,
+    pub(crate) queue_pulls: tokio::sync::Semaphore,
+    push_retry_wake_tx: tokio::sync::watch::Sender<u64>,
+    _push_retry_wake_rx: tokio::sync::watch::Receiver<u64>,
 }
 
 impl WorkspaceCloudLink {
@@ -682,13 +718,27 @@ impl WorkspaceCloudLink {
         let link_id = NEXT_WORKSPACE_LINK_ID.fetch_add(1, Ordering::Relaxed);
         let cancel = parent_cancel.child_token();
         let auth = AuthCell::new(ws.clone(), initial, clock, cancel.clone());
+        let (push_retry_wake_tx, push_retry_wake_rx) = tokio::sync::watch::channel(0_u64);
         Arc::new(Self {
             workspace_id: ws,
             link_id,
             auth,
             cancel,
             tasks: TaskTracker::new(),
+            queue_bootstraps: RwLock::default(),
+            queue_pulls: tokio::sync::Semaphore::new(4),
+            push_retry_wake_tx,
+            _push_retry_wake_rx: push_retry_wake_rx,
         })
+    }
+
+    pub fn subscribe_push_retry_wake(&self) -> tokio::sync::watch::Receiver<u64> {
+        self.push_retry_wake_tx.subscribe()
+    }
+
+    pub fn wake_push_retries(&self) {
+        let next = self.push_retry_wake_tx.borrow().wrapping_add(1);
+        let _prev = self.push_retry_wake_tx.send_replace(next);
     }
 
     pub fn spawn<F>(&self, f: F)

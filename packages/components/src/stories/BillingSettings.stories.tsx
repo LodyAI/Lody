@@ -8,7 +8,9 @@ import {
   type BillingOverviewData,
   type BillingUpcomingInvoice,
 } from '@/components/settings/billing-setting-pure';
+import type { CheckoutReferralOffer } from '@/components/settings/checkout-offer';
 import { ReferralSettingsView } from '@/components/settings/referral-settings-pure';
+import referrerAvatar from './site-workspace/cat.webp';
 
 const DAY = 24 * 60 * 60 * 1000;
 
@@ -168,7 +170,7 @@ function Harness({
   switchIntervalPending?: boolean;
   canManageBillingKnown?: boolean;
   workspaceOwnerName?: string | null;
-  referralOffer?: { onRemove?: () => void } | null;
+  referralOffer?: CheckoutReferralOffer | null;
   referral?: ReactNode;
   referralCreditCents?: number;
 }) {
@@ -584,12 +586,52 @@ export const PendingSeatInvoice: Story = {
   },
 };
 
+const storyAvatarUrl = () =>
+  typeof window === 'undefined'
+    ? 'https://example.com/avatar.png'
+    : new URL(referrerAvatar, window.location.href).href;
+
 export const FreeWithReferralOffer: Story = {
-  args: { overview: freeOverview, referralOffer: { onRemove: () => {} } },
+  args: {
+    overview: freeOverview,
+    referralOffer: {
+      kind: 'eligible',
+      referrer: {
+        avatarUrl: storyAvatarUrl(),
+        maskedEmail: 'a***@lody.ai',
+      },
+      onRemove: () => {},
+    },
+  },
 };
 
 export const FreeWithBoundReferralOffer: Story = {
-  args: { overview: freeOverview, referralOffer: {} },
+  args: {
+    overview: freeOverview,
+    referralOffer: {
+      kind: 'bound',
+      ignoredDifferentCode: true,
+      referrer: {
+        avatarUrl: null,
+        maskedEmail: 'l***@example.com',
+      },
+    },
+  },
+};
+
+export const FreeWithExpiredReferralOffer: Story = {
+  args: {
+    overview: freeOverview,
+    referralOffer: {
+      kind: 'status',
+      bound: true,
+      status: 'expired',
+      referrer: {
+        avatarUrl: null,
+        maskedEmail: 'm***@example.com',
+      },
+    },
+  },
 };
 
 const referralCard = (

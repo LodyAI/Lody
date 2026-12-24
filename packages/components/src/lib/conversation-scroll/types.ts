@@ -56,6 +56,12 @@ export interface EntryAnchorRequest {
   token: number;
   rowKey: string | null;
   synced: boolean;
+  /**
+   * How an unread entry positions the viewport:
+   * - `'anchor-top'` (default): align `rowKey` to `contentTop` in `read` mode.
+   * - `'follow'`: supersede stale `read` state and follow the bottom.
+   */
+  mode?: 'anchor-top' | 'follow';
 }
 
 export type Intent =

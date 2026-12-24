@@ -135,6 +135,12 @@ pub struct MachineSignTurnRequest {
     pub turn_id: TurnId,
     pub prompt_text: String,
     pub adapter_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub input_config: Option<Value>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub derived_from: Option<Value>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub schedule_run: Option<Value>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -240,6 +246,16 @@ pub trait EnginePort: Send + Sync {
         workspace_id: &WorkspaceId,
         session_id: &SessionId,
     ) -> PortResult<Option<SessionMetaSnapshot>>;
+    /// Every local project of `machine_id` that a project group session can reach, including
+    /// through its parent. Empty for any other session.
+    fn read_project_group_local_projects(
+        &self,
+        _workspace_id: &WorkspaceId,
+        _session_id: &SessionId,
+        _machine_id: &MachineId,
+    ) -> PortResult<Vec<LocalProjectId>> {
+        Ok(Vec::new())
+    }
     /// Read-only PR linkage for a Session, including owner linkage for child Tabs.
     /// Writable `SessionMetaSnapshot` keeps only the Session's own links.
     fn read_effective_linked_pull_requests(
@@ -880,6 +896,14 @@ pub enum DataPlaneRoom {
     },
 }
 
+/// Selects the engine boundary for local frames. Encrypted frames are opened
+/// before import and must be sealed after export by the connected transport.
+#[derive(Debug, Clone, Copy)]
+pub enum RoostSyncScope<'a> {
+    Plaintext(&'a WorkspaceId),
+    Encrypted(&'a WorkspaceId),
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RoostExportFramesBatch {
     pub frames: Vec<Vec<u8>>,
@@ -1003,6 +1027,18 @@ pub struct MachineSessionLifecycleScan {
     pub tombstoned: Vec<LoroMetaSessionInfo>,
 }
 
+/// Repository + runtime branch eligible for PR/MR branch discovery.
+/// `branch` is ALWAYS the session's `branchName` (or member `branch` for Project groups), never `baseBranch`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MachinePrDiscoveryRepo {
+    #[serde(default)]
+    pub member_id: Option<String>,
+    pub provider: String,
+    pub base_url: String,
+    pub repo_path: String,
+    pub branch: String,
+}
+
 /// Slim PR-polling projection for one active, non-archived, machine-owned session in Meta.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct MachinePrPollSessionMeta {
@@ -1013,6 +1049,14 @@ pub struct MachinePrPollSessionMeta {
     pub linked_pull_requests: Vec<SessionPullRequestLink>,
     pub unlinked_pr_keys: std::collections::BTreeSet<String>,
     pub pr_link_raw_keys: Vec<String>,
+    #[serde(default)]
+    pub discovery_branch: Option<String>,
+    #[serde(default)]
+    pub local_project_id: Option<String>,
+    #[serde(default)]
+    pub discovery_repos: Vec<MachinePrDiscoveryRepo>,
+    #[serde(default)]
+    pub last_message_at_ms: Option<i64>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -1121,6 +1165,11 @@ pub enum LoroSessionDocMutation {
     PromotePendingApplyUserTurn {
         turn_id: String,
     },
+    /// Updates a user turn's status only when its current status is `pending_apply`.
+    SetUserTurnStatusIfPendingApply {
+        turn_id: String,
+        status: String,
+    },
     EnsureAssistantTurn {
         assistant_id: String,
         user_turn_id: String,
@@ -1135,6 +1184,35 @@ pub enum LoroSessionDocMutation {
     AppendAssistantThought {
         assistant_id: String,
         text: String,
+    },
+    /// Appends structured items (such as `image_group`) to an existing assistant turn.
+    /// Returns `Some("matched")` when the target assistant entry exists, `None` otherwise.
+    AppendAssistantItems {
+        assistant_id: String,
+        items: Vec<Value>,
+    },
+    /// Flips a local-transport `file` block to `r2`, adopting `relay_file_id`,
+    /// removing `machineId`, and attaching optional `encryption` metadata.
+    /// Returns `Some("flipped")` when at least one matching block was updated.
+    FlipLocalFileToR2 {
+        file_id: String,
+        relay_file_id: String,
+        machine_id: String,
+        #[serde(default)]
+        encryption: Option<Value>,
+    },
+    /// Promotes a local-transport `image` block to `r2` across history entries
+    /// and the message queue, updating `imageId`, `transport`, `sizeBytes`, and
+    /// optional `width`/`height`. Returns `Some("promoted")` when updated.
+    PromoteLocalImageToR2 {
+        local_image_id: String,
+        machine_id: String,
+        image_id: String,
+        size_bytes: u64,
+        #[serde(default)]
+        width: Option<u32>,
+        #[serde(default)]
+        height: Option<u32>,
     },
     UpsertAssistantToolCall {
         assistant_id: String,
@@ -1158,6 +1236,10 @@ pub enum LoroSessionDocMutation {
         assistant_id: String,
         entries: Vec<Value>,
     },
+    AddAssistantTokenUsage {
+        assistant_id: String,
+        add: Value,
+    },
     ApplySubagentEvent {
         assistant_id: Option<String>,
         event: Value,
@@ -1174,6 +1256,11 @@ pub enum LoroSessionDocMutation {
         assistant_id: String,
         acp_turn_id: String,
     },
+    /// Updates an assistant entry's `fileDiff` list in place without replacing `items`.
+    SetAssistantFileDiff {
+        assistant_id: String,
+        file_diff: Vec<Value>,
+    },
     /// Atomically replaces the history from user turn `from_turn_id` to the end with a
     /// new pending user turn.
     ReplaceEditableTail {
@@ -1183,6 +1270,8 @@ pub enum LoroSessionDocMutation {
         text: String,
         input_config: Value,
         timestamp: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        e2ee_intent: Option<String>,
     },
     PromoteFirstQueuedMessage {
         new_turn_id: String,
@@ -1202,6 +1291,11 @@ pub enum LoroSessionDocMutation {
         entry: Value,
         before_turn_id: Option<String>,
     },
+    /// Replaces the `worktree_script` entry with the same id, or inserts it.
+    UpsertWorktreeScript {
+        entry: Value,
+        before_turn_id: Option<String>,
+    },
     UpsertTurnSystemNotice {
         notice_id: String,
         #[serde(default)]
@@ -1209,6 +1303,17 @@ pub enum LoroSessionDocMutation {
         timestamp: String,
         name: String,
         meta: Value,
+    },
+    UpsertThreadGoal {
+        goal: Value,
+        #[serde(default)]
+        target_turn_id: Option<String>,
+        fallback_id: String,
+        timestamp: String,
+    },
+    ClearThreadGoal {
+        thread_id: String,
+        updated_at: u64,
     },
     AppendUserTurn {
         turn_id: String,
@@ -1221,6 +1326,22 @@ pub enum LoroSessionDocMutation {
         items: Option<Vec<Value>>,
         input_config: Value,
         timestamp: String,
+    },
+    AppendSignedUserTurn {
+        turn_id: String,
+        user_id: String,
+        #[serde(default)]
+        author: Option<Value>,
+        status: String,
+        text: String,
+        #[serde(default)]
+        items: Option<Vec<Value>>,
+        input_config: Value,
+        timestamp: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        e2ee_intent: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        derived_from: Option<Value>,
     },
     EnqueueMqMessage {
         item: Value,
@@ -1432,6 +1553,26 @@ pub trait DataPlanePushSink: Send + Sync {
     ) -> PortResult<()> {
         Ok(())
     }
+
+    /// Push local changes for `room` and wait up to `timeout_ms` for the remote write result.
+    fn push_room_blocking(
+        &self,
+        _workspace_id: &str,
+        _room: DataPlaneRoom,
+        _timeout_ms: u64,
+    ) -> PortResult<()> {
+        Err(PortError::capability_unavailable("push_room_blocking"))
+    }
+
+    /// Pulls a workspace-bundle room (`Meta`, `Doc`, or `FlockDoc`) from remote before export.
+    fn sync_bundle_room_for_read_blocking(
+        &self,
+        _workspace_id: &str,
+        _room: DataPlaneRoom,
+        _timeout_ms: u64,
+    ) -> PortResult<()> {
+        Ok(())
+    }
 }
 
 /// Atomic snapshot of a TS schedule document's authorization records and Loro causal fence.
@@ -1477,6 +1618,15 @@ pub fn is_empty_acp_capability_catalog(entry: &Value) -> bool {
 /// A writer owned by one active turn. Dropping it releases any private replica.
 pub type LoroSessionWriter =
     dyn Fn(&LoroSessionDocMutation) -> PortResult<Option<String>> + Send + Sync;
+
+/// Tracks disk-full storage write failures (`SQLITE_FULL` / `ENOSPC`) surfaced
+/// as the `storage_write_failed` runtime issue to Electron's storage guard.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct StorageWriteFailureSnapshot {
+    pub first_seen_at_ms: u64,
+    pub last_seen_at_ms: u64,
+    pub count: u64,
+}
 
 pub trait DataPlaneSyncPort: Send + Sync {
     /// Register the daemon's push sink so direct engine writes outside `runtime`
@@ -1592,6 +1742,10 @@ pub trait DataPlaneSyncPort: Send + Sync {
         Ok(())
     }
 
+    fn storage_write_failure(&self) -> Option<StorageWriteFailureSnapshot> {
+        None
+    }
+
     fn mark_remote_room_sync_pending(
         &self,
         _workspace_id: &WorkspaceId,
@@ -1696,6 +1850,21 @@ pub trait DataPlaneSyncPort: Send + Sync {
         _published_capabilities: &[&str],
     ) -> PortResult<Value> {
         self.control_machine_agents(workspace_id, operation)
+    }
+
+    /// Checks whether a shared execution item is approved for `workspace_id` on this machine.
+    /// Plaintext workspaces return `Ok(true)`. Encrypted workspaces check the private agent
+    /// store and record unapproved items in `awaiting`. Unknown mode or unreadable store fails
+    /// closed (`Err(Unavailable)`).
+    fn check_shared_execution_approved(
+        &self,
+        _workspace_id: &WorkspaceId,
+        _item: Value,
+    ) -> PortResult<bool> {
+        Err(PortError::new(
+            PortErrorKind::Unavailable,
+            "Execution approval store unavailable",
+        ))
     }
 
     /// Runs one-time private Agent store migration when a workspace opens so
@@ -1936,6 +2105,20 @@ pub trait DataPlaneSyncPort: Send + Sync {
         Ok(None)
     }
 
+    /// Returns `true` only when the workspace Meta room explicitly records `e[doc_id] == false`.
+    /// Absent `e` rows (even when `m[doc_id]` rows exist) and missing Meta rooms return `Ok(false)`.
+    fn is_meta_doc_deleted(&self, _workspace_id: &WorkspaceId, _doc_id: &str) -> PortResult<bool> {
+        Ok(false)
+    }
+
+    /// Deletes a non-Meta room via the underlying engine (`ClientRequest::DeleteRoom`).
+    fn delete_room(&self, _workspace_id: &WorkspaceId, _room: &DataPlaneRoom) -> PortResult<()> {
+        Err(PortError::new(
+            PortErrorKind::CapabilityUnavailable,
+            "delete_room not supported",
+        ))
+    }
+
     fn read_loro_session_history_entries(
         &self,
         _workspace_id: &WorkspaceId,
@@ -2009,6 +2192,26 @@ pub trait DataPlaneSyncPort: Send + Sync {
         Ok(None)
     }
 
+    /// Writes and commits the `notification` map on the session control document
+    /// (desktop terminal notification payload, before `SessionMeta.notificationId` is updated).
+    fn publish_terminal_notification(
+        &self,
+        _workspace_id: &WorkspaceId,
+        _session_id: &str,
+        _notification: &Value,
+    ) -> PortResult<()> {
+        Ok(())
+    }
+
+    /// Reads the `notification` map from the session control document, if present.
+    fn read_terminal_notification(
+        &self,
+        _workspace_id: &WorkspaceId,
+        _session_id: &str,
+    ) -> PortResult<Option<Value>> {
+        Ok(None)
+    }
+
     fn roost_read_raw_entries(
         &self,
         _workspace_id: &WorkspaceId,
@@ -2065,7 +2268,7 @@ pub trait DataPlaneSyncPort: Send + Sync {
 
     fn roost_read_sync_index(
         &self,
-        _workspace_id: &WorkspaceId,
+        _scope: RoostSyncScope<'_>,
         _session_id: &str,
         _index_name: &str,
         _key: &[u8],
@@ -2075,7 +2278,7 @@ pub trait DataPlaneSyncPort: Send + Sync {
 
     fn roost_cas_sync_index(
         &self,
-        _workspace_id: &WorkspaceId,
+        _scope: RoostSyncScope<'_>,
         _session_id: &str,
         _index_name: &str,
         _key: &[u8],
@@ -2087,7 +2290,7 @@ pub trait DataPlaneSyncPort: Send + Sync {
 
     fn roost_export_local_frames(
         &self,
-        _workspace_id: &WorkspaceId,
+        _scope: RoostSyncScope<'_>,
         _session_id: &str,
         after_cursor: u64,
         _max_bytes: usize,
@@ -2101,7 +2304,7 @@ pub trait DataPlaneSyncPort: Send + Sync {
 
     fn roost_import_remote_frames(
         &self,
-        _workspace_id: &WorkspaceId,
+        _scope: RoostSyncScope<'_>,
         _session_id: &str,
         _frames: &[Vec<u8>],
     ) -> PortResult<RoostImportFramesOutcome> {
@@ -2146,6 +2349,32 @@ pub trait DataPlaneSyncPort: Send + Sync {
         Ok(WorkspaceSecurityMode::Plaintext)
     }
 
+    /// Verifies the workspace is unlocked and readable enough to export a plaintext bundle.
+    fn check_workspace_bundle_export_ready(&self, workspace_id: &WorkspaceId) -> PortResult<()> {
+        match self.workspace_bundle_security_mode(workspace_id)? {
+            WorkspaceSecurityMode::Plaintext => Ok(()),
+            WorkspaceSecurityMode::Encrypted { .. } | WorkspaceSecurityMode::Unknown => {
+                Err(PortError::new(
+                    PortErrorKind::Forbidden,
+                    "workspace bundle export is only supported for plaintext workspaces in Rust daemon yet",
+                ))
+            }
+        }
+    }
+
+    /// Verifies the workspace is unlocked and writable enough to import a plaintext bundle.
+    fn check_workspace_bundle_import_ready(&self, workspace_id: &WorkspaceId) -> PortResult<()> {
+        match self.workspace_bundle_security_mode(workspace_id)? {
+            WorkspaceSecurityMode::Plaintext => Ok(()),
+            WorkspaceSecurityMode::Encrypted { .. } | WorkspaceSecurityMode::Unknown => {
+                Err(PortError::new(
+                    PortErrorKind::Forbidden,
+                    "workspace bundle import is only supported for plaintext workspaces in Rust daemon yet",
+                ))
+            }
+        }
+    }
+
     /// Exports raw CRDT room snapshots and metadata for a workspace bundle without mutating state.
     fn export_workspace_bundle_rooms(
         &self,
@@ -2155,6 +2384,13 @@ pub trait DataPlaneSyncPort: Send + Sync {
             PortErrorKind::Unavailable,
             "raw workspace bundle export is not supported by this data plane",
         ))
+    }
+
+    fn list_workspace_bundle_sync_rooms(
+        &self,
+        _workspace_id: &WorkspaceId,
+    ) -> PortResult<Vec<DataPlaneRoom>> {
+        Ok(Vec::new())
     }
 
     /// Plans a workspace bundle import on detached copies without mutating the target workspace.
@@ -2336,6 +2572,35 @@ pub trait DataPlaneSyncPort: Send + Sync {
     ) -> PortResult<Option<Vec<MachinePrPollSessionMeta>>> {
         Ok(None)
     }
+
+    /// Restores `machine-<machine_id>` in workspace Meta when its existence marker
+    /// (`["e", "machine-<machine_id>"]`) is missing or `false`. Returns `Ok(true)`
+    /// if restored, `Ok(false)` if already present (`true`).
+    fn restore_machine_document(
+        &self,
+        _workspace_id: &WorkspaceId,
+        _machine_id: &str,
+    ) -> PortResult<bool> {
+        Ok(false)
+    }
+
+    /// Re-publishes this machine's authoritative private Agent configs to its
+    /// shared `MachineFlock` document whenever another client modified or
+    /// removed published rows. Returns `Ok(true)` if any row changed.
+    fn republish_machine_agents(&self, _workspace_id: &WorkspaceId) -> PortResult<bool> {
+        Ok(false)
+    }
+    /// Removes a legacy `["sessionLaunchConfig", session_id]` row from this machine's
+    /// `MachineFlock` document when a session is permanently deleted. Returns `Ok(true)`
+    /// iff a row existed and was deleted.
+    fn delete_machine_flock_session_launch_config(
+        &self,
+        _workspace_id: &WorkspaceId,
+        _machine_id: &str,
+        _session_id: &str,
+    ) -> PortResult<bool> {
+        Ok(false)
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -2403,9 +2668,14 @@ pub fn classify_provider_setup_outcome(outcome: Option<&Value>) -> (&'static str
 pub type SessionControl =
     Arc<dyn Fn(&WorkspaceId, &str, &str, Value) -> PortResult<Value> + Send + Sync>;
 
+/// Invoked when remote access to a workspace is revoked or account auth is rejected so the
+/// runtime cancels active turns in that workspace (preserving pending input).
+pub type WorkspaceAccessRevokedHook = Arc<dyn Fn(&WorkspaceId) + Send + Sync>;
+
 pub struct RemoteSyncContext {
     pub host_type: MachineHostType,
     pub session_control: Option<SessionControl>,
+    pub on_workspace_access_revoked: Option<WorkspaceAccessRevokedHook>,
     pub preview_control: Option<PreviewControl>,
     pub provider_check: Option<ProviderCheck>,
     pub code_collab_rpc: Option<Arc<dyn crate::CodeCollabRpcPort>>,
@@ -2499,6 +2769,13 @@ pub trait RemoteSyncHandle: DataPlanePushSink {
         RemoteMachinePresence::Unknown
     }
 
+    /// True only on positive evidence of a fresh `desktop-foreground` presence entry for
+    /// `user_id` across any synced workspace hosted by this daemon (matching TS
+    /// `hasFreshDesktopForegroundPresence`).
+    fn is_recipient_desktop_open(&self, _user_id: &str) -> bool {
+        false
+    }
+
     /// Refreshes the workspace Meta stream from remote when possible.
     fn refresh_workspace_meta(&self, _workspace_id: &str) -> PortResult<()> {
         Ok(())
@@ -2550,6 +2827,11 @@ pub trait RemoteSyncHandle: DataPlanePushSink {
 }
 
 pub trait RemoteSyncBridge: Send + Sync {
+    /// Device-only sync has no authoritative account directory.
+    fn paired_workspace(&self) -> Option<&str> {
+        None
+    }
+
     /// Connected bridges may verify Session access. Writes require explicit Host opt-in.
     fn code_collab_streams_auth(
         &self,

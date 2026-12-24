@@ -40,11 +40,11 @@ export const DownloadingWithoutProgress: Story = {
 };
 
 export const Downloaded: Story = {
-  args: { stage: 'downloaded', percent: null },
+  args: { stage: 'downloaded' },
 };
 
 export const Restarting: Story = {
-  args: { stage: 'downloaded', percent: null, isRestarting: true },
+  args: { stage: 'downloaded', isRestarting: true },
 };
 
 function SpacingScope({ children, scope }: { children: ReactNode; scope: 'root' | 'subtree' }) {

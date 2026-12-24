@@ -149,7 +149,8 @@ pub struct MachineStatusSnapshot {
 }
 
 pub trait MachineMonitorSampler: Send + Sync {
-    fn sample(&self) -> PortResult<MachineMonitorSnapshot>;
+    /// The snapshot published to one Workspace. It lists only that Workspace's agents.
+    fn sample(&self, workspace_id: &str) -> PortResult<MachineMonitorSnapshot>;
 
     /// Samples host resources, optional data-dir volume usage, and lifecycle capabilities.
     fn sample_machine_status(

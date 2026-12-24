@@ -42,11 +42,11 @@ use super::turns::sign_member_turn;
 use super::turns_helpers::entries_have_in_flight;
 use super::{
     S3_S4_CAS_RETRIES, apply_doc_patch_cas, batch_session_meta_cas, best_effort_feature_rpc,
-    derive_owner_hex_from_seed, load_session_meta_fields_cas, now_iso, read_session_doc_root,
-    require_user_id, trimmed_str, wire_value_from_json,
+    load_session_meta_fields_cas, now_iso, read_session_doc_root, require_user_id, roost_owner_hex,
+    trimmed_str, wire_value_from_json,
 };
 use crate::catalog_sync::WorkspaceCatalogCoordinator;
-use crate::e2ee_runtime::{ROOST_WRITER_SEED, turn_execution_content};
+use crate::e2ee_runtime::{ROOST_WRITER_OWNER, turn_execution_content};
 use crate::error::map_client_err;
 use crate::rooms::{json_from_wire_value, session_doc_id, session_roost_id};
 use crate::roost_index_client::{
@@ -91,18 +91,18 @@ pub(crate) fn build_lody_message_envelope(
     })
 }
 
-/// Loads this installation's Ed25519 Roost writer seed and derives its lowercase 64-hex public key.
+/// Loads this installation's Roost owner ID as `(base64, lowercase hex)`.
 pub(crate) async fn load_roost_writer_identity(
     runtime: &LodyClientRuntime,
 ) -> PortResult<(String, String)> {
     let reply = runtime
         .e2ee_engine()
-        .execute_s5_rpc(ROOST_WRITER_SEED, json!({}))
+        .execute_s5_rpc(ROOST_WRITER_OWNER, json!({}))
         .await?;
-    let seed_b64 = trimmed_str(reply.get("seedB64"))
-        .ok_or_else(|| PortError::new(PortErrorKind::Internal, "roost_writer_seed_unavailable"))?;
-    let owner_hex = derive_owner_hex_from_seed(&seed_b64)?;
-    Ok((seed_b64, owner_hex))
+    let owner_b64 = trimmed_str(reply.get("ownerB64"))
+        .ok_or_else(|| PortError::new(PortErrorKind::Internal, "roost_writer_owner_unavailable"))?;
+    let owner_hex = roost_owner_hex(&owner_b64)?;
+    Ok((owner_b64, owner_hex))
 }
 
 /// Normalizes `inputConfig` for a client-authored Roost `primary` user turn so that
@@ -855,7 +855,7 @@ pub(crate) async fn atomic_write_and_seal_roost_turn_with_parents(
     ns: &Namespace,
     ws: &WorkspaceId,
     sid: &SessionId,
-    writer_seed_b64: &str,
+    owner_b64: &str,
     key_b64: &str,
     envelope: &Value,
     parents: Vec<RoostParentRef>,
@@ -881,7 +881,7 @@ pub(crate) async fn atomic_write_and_seal_roost_turn_with_parents(
         },
     ];
     let opts = RoostWriteBatchOpts {
-        writer_seed_b64: writer_seed_b64.to_string(),
+        owner_b64: owner_b64.to_string(),
         index_puts: vec![
             RoostIndexPut {
                 table: CLIENT_ONCE_RECEIPTS_TABLE.to_string(),
@@ -952,20 +952,14 @@ pub(crate) async fn atomic_write_and_seal_roost_turn(
     ns: &Namespace,
     ws: &WorkspaceId,
     sid: &SessionId,
-    writer_seed_b64: &str,
+    owner_b64: &str,
     key_b64: &str,
     envelope: &Value,
 ) -> PortResult<AtomicRoostWriteResult> {
     let roost = ns.roost(session_roost_id(ws, sid));
     let parents = latest_sealed_parent(&roost).await;
     atomic_write_and_seal_roost_turn_with_parents(
-        ns,
-        ws,
-        sid,
-        writer_seed_b64,
-        key_b64,
-        envelope,
-        parents,
+        ns, ws, sid, owner_b64, key_b64, envelope, parents,
     )
     .await
 }
@@ -1559,7 +1553,7 @@ pub(crate) async fn should_queue_roost_send_turn(
 pub(crate) async fn send_roost_direct_turn(
     ctx: RoostSendTurnContext<'_>,
 ) -> PortResult<SendTurnResult> {
-    let (writer_seed_b64, owner_hex) = load_roost_writer_identity(ctx.runtime).await?;
+    let (owner_b64, owner_hex) = load_roost_writer_identity(ctx.runtime).await?;
     let normalized_cfg =
         normalize_roost_input_config(ctx.input_config, ctx.composed_text, ctx.meta_fields);
     let roost_entry = build_roost_user_entry(RoostUserEntryInput {
@@ -1578,15 +1572,9 @@ pub(crate) async fn send_roost_direct_turn(
     });
     let envelope = build_lody_message_envelope(&ctx.turn_id, "primary", &roost_entry);
     let key_b64 = roost_binding_key_b64("message", &ctx.turn_id, "primary");
-    let write_res = atomic_write_and_seal_roost_turn(
-        ctx.ns,
-        ctx.ws,
-        ctx.sid,
-        &writer_seed_b64,
-        &key_b64,
-        &envelope,
-    )
-    .await?;
+    let write_res =
+        atomic_write_and_seal_roost_turn(ctx.ns, ctx.ws, ctx.sid, &owner_b64, &key_b64, &envelope)
+            .await?;
 
     // Immediately fence the sealed turn as uncertain before any secondary write so a post-seal
     // failure can never leak `NotSent` on retry (`INV-4`, `REQ-WRITE-08`).
@@ -1982,7 +1970,7 @@ pub(crate) async fn write_and_sync_roost_initial_turn(
         existing_intent,
     )
     .await?;
-    let (writer_seed_b64, _owner_hex) = load_roost_writer_identity(runtime).await?;
+    let (owner_b64, _owner_hex) = load_roost_writer_identity(runtime).await?;
     let roost_entry = build_roost_user_entry(RoostUserEntryInput {
         turn_id,
         user_id,
@@ -2000,8 +1988,7 @@ pub(crate) async fn write_and_sync_roost_initial_turn(
     let envelope = build_lody_message_envelope(turn_id, "primary", &roost_entry);
     let key_b64 = roost_binding_key_b64("message", turn_id, "primary");
     let write_res =
-        atomic_write_and_seal_roost_turn(ns, ws, sid, &writer_seed_b64, &key_b64, &envelope)
-            .await?;
+        atomic_write_and_seal_roost_turn(ns, ws, sid, &owner_b64, &key_b64, &envelope).await?;
 
     session_coord.mark_uncertain_input(sid, turn_id.to_string());
     let Ok(upload_tracker) = RoostPendingUploadTracker::begin(

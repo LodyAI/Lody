@@ -31,6 +31,16 @@ pub(crate) fn has_active_local_supervisor_work(
         Err(err) => ignore_unwired(Err(err))?,
     }
 
+    // Nothing ticks schedules for unmounted workspaces, so mount whenever this
+    // machine owns an enabled schedule (matching TS, which always starts the
+    // schedule engine). Mount on non-Unavailable read errors rather than skipping.
+    match has_enabled_owned_schedule(runtime, workspace_id, owner_user_id) {
+        Ok(true) => return Ok(true),
+        Ok(false) => {}
+        Err(err) if err.kind == PortErrorKind::Unavailable => {}
+        Err(_) => return Ok(true),
+    }
+
     match runtime
         .deps
         .inbox
@@ -42,6 +52,33 @@ pub(crate) fn has_active_local_supervisor_work(
     }
 
     Ok(false)
+}
+
+fn has_enabled_owned_schedule(
+    runtime: &DaemonRuntime,
+    workspace_id: &WorkspaceId,
+    owner_user_id: &UserId,
+) -> PortResult<bool> {
+    const PAGE_LIMIT: usize = 200;
+    let mut offset = 0usize;
+    loop {
+        let rows = runtime.deps.schedule_repo.list_ts_executable_schedules(
+            workspace_id,
+            PAGE_LIMIT,
+            offset,
+        )?;
+        if rows.iter().any(|s| {
+            s.record.enabled
+                && s.record.machine_id == runtime.deps.machine_id
+                && s.record.author_user_id == *owner_user_id
+        }) {
+            return Ok(true);
+        }
+        if rows.len() < PAGE_LIMIT {
+            return Ok(false);
+        }
+        offset = offset.saturating_add(rows.len());
+    }
 }
 
 pub(crate) fn bootstrap_trusted_local_workspace_supervisor(

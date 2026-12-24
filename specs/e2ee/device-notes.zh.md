@@ -1,6 +1,6 @@
 # 加密工作区的设备备注
 
-Status: draft
+Status: approved · [批准记录](../../.agents/notes/implemented/architecture/2026-10-28-e2ee-spec-approval.zh.md#2026-12-23-的已实现状态)
 Translation: current
 
 [English](device-notes.md)

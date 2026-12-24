@@ -423,7 +423,8 @@ pub fn parse_session_activity_update(
     }
     let background_task_count = params.get("backgroundTaskCount").and_then(Value::as_u64)?;
     match params.get("state").and_then(Value::as_str)? {
-        "running" | "requires_action" => Some(AcpNativeActivity::Running),
+        "running" => Some(AcpNativeActivity::Running),
+        "requires_action" => Some(AcpNativeActivity::RequiresAction),
         "idle" if background_task_count > 0 => Some(AcpNativeActivity::Background),
         "idle" => Some(AcpNativeActivity::Idle),
         _ => None,
@@ -682,6 +683,7 @@ mod tests {
             model_id: Some("gpt-5.4[low]".to_string()),
             mode_id: Some("workspace-write".to_string()),
             config_option_values: opts,
+            resolve_additional_directories: None,
         };
 
         let (raw_model, ordered) =

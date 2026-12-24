@@ -25,6 +25,28 @@ import type {
 } from './agent-execution';
 import type { LedgerClaimCheckResult } from './execution-authorization';
 
+import { PrivateSessions } from '@lody/e2ee-core';
+
+function privateSignerAllowed(
+  session: string,
+  state: LedgerState,
+  self: string | undefined,
+  device: LedgerDevice
+) {
+  if (!session.startsWith('ps1_')) return true;
+  const parsed = PrivateSessions.parseSessionId(session);
+  if (
+    Result.isFailure(parsed) ||
+    device.kind !== 'personal' ||
+    hex(device.membershipId.toBytes()) !== parsed.success.member
+  )
+    return false;
+  const machine = state.devices.get(parsed.success.machine);
+  return (
+    !!self && machine?.kind === 'machine' && hex(machine.keyBundle.transportPublicKey) === self
+  );
+}
+
 type LedgerDevice = {
   readonly machineId?: string;
   readonly kind?: string;
@@ -203,6 +225,8 @@ export function makeVerifiedExecutionIntent(options: {
         )
       )
         return refused('e2ee_signature_invalid');
+      if (!privateSignerAllowed(intent.sessionId, state, options.selfDevice, resolved.device))
+        return refused('e2ee_sender_not_authorized');
       const signer = hex(resolved.device.keyBundle.transportPublicKey);
       if (options.checkLedgerClaim) {
         const signerDeviceIdBytes = Bytes.deviceId(decoded.signerDeviceId);
@@ -336,6 +360,7 @@ export function scoreEncryptedUserPrimaryContent(input: {
     ) {
       return 0;
     }
+    if (!privateSignerAllowed(input.sessionId, input.state, input.selfDevice, device)) return 0;
     const selfMachineDevice = input.selfDevice
       ? deviceByTransportKey(input.state, input.selfDevice)
       : undefined;
@@ -484,6 +509,8 @@ export function makeVerifiedPermissionResponse(options: {
         signer = activeDevice(state);
         if (!signer) return { allowed: false, reason: 'e2ee_sender_not_authorized' } as const;
       }
+      if (!privateSignerAllowed(input.sessionId, state, options.selfDevice, signer))
+        return { allowed: false, reason: 'e2ee_sender_not_authorized' } as const;
       const intentPayload = {
         ...subject,
         genesis: options.genesis,

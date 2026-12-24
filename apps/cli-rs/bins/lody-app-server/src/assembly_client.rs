@@ -1,4 +1,5 @@
 use async_trait::async_trait;
+use lody_client::desktop_workspace::{DesktopEventSink, DesktopWindow};
 use lody_client::today::{TodayCommand, TodayManager};
 use lody_client::{
     ClientCommand, ClientE2eeEngine, ClientEvent, ClientReply, ClientStartConfig,
@@ -270,6 +271,13 @@ impl LodyClientPort for AssembledLodyClientPort {
             return execute_today_command(&self.runtime, &self.today, action, payload).await;
         }
         self.runtime.execute(command).await
+    }
+
+    fn open_desktop_window(&self, sink: DesktopEventSink) -> Option<Arc<DesktopWindow>> {
+        Some(Arc::new(DesktopWindow::new(
+            Arc::clone(&self.runtime),
+            sink,
+        )))
     }
 
     async fn subscribe_events(&self) -> PortResult<broadcast::Receiver<ClientEvent>> {

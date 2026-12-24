@@ -1332,6 +1332,8 @@ fn collect_e2ee_dispatch_turn_checks(
             .args(["pair", "--offer", &offer_payload, "--json"])
             .env("LODY_DATA_DIR", &pair_data)
             .env("HOME", &pair_home)
+            // Server URLs from the environment only count for a cloud installation.
+            .env("LODY_PLATFORM", "cloud")
             .env("LODY_SERVER_URL", &worker_url)
             .env("LODY_AUTH_URL", &convex_url)
             .env("LODY_AUTH_SITE_URL", &site_url)
@@ -1466,6 +1468,7 @@ fn collect_e2ee_dispatch_turn_checks(
         .args(["start", "--paired-workspace", &paired_ref])
         .env("LODY_DATA_DIR", &daemon_data)
         .env("HOME", &daemon_home)
+        .env("LODY_PLATFORM", "cloud")
         .env("LODY_SERVER_URL", h.url("workerUrl"))
         .env("LODY_AUTH_URL", h.url("convexUrl"))
         .env("LODY_AUTH_SITE_URL", h.url("siteUrl"))

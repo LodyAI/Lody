@@ -1274,6 +1274,10 @@ export async function resolveUserProcessEnv(): Promise<NodeJS.ProcessEnv> {
     hasProxyEnv(process.env) ? {} : resolveSystemProxyEnvCached(buildSystemProxyProbeUrls())
   ])
   const env = { ...process.env, ...shellEnv }
+  if (shellEnv !== null && env.LODY_DISABLE_SHELL_ENV === undefined) {
+    // Electron already merged the login-shell environment; prevent a second probe in lody-app-server.
+    env.LODY_DISABLE_SHELL_ENV = '1'
+  }
   applyProxyEnvFallback(env, proxyEnv)
   return env
 }

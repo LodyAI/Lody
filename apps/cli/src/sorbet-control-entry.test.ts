@@ -1,4 +1,4 @@
-import { mkdtemp, rm } from 'node:fs/promises';
+import { mkdir, mkdtemp, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, beforeEach, expect, it, vi } from 'vitest';
@@ -55,6 +55,28 @@ it('reads and writes the store the TypeScript daemon uses', async () => {
     credentials: [],
     providers: [{ id: provider.id, name: 'Gateway' }],
   });
+});
+
+it('scans plugins and changes their configuration', async () => {
+  const workspace = join(root, 'workspace');
+  await mkdir(join(workspace, '.pi/extensions'), { recursive: true });
+  await writeFile(join(workspace, '.pi/extensions/hello.ts'), 'export default () => {};');
+  const run = (method: string, params: Record<string, unknown> = {}) =>
+    runSorbetControlCommand({ method: `sorbet/plugins-${method}`, params });
+
+  const patch = { discovery: { piWorkspace: true } };
+  expect(await run('config-update', { patch })).toEqual({
+    type: 'sorbet/plugins-config-update',
+    config: patch,
+  });
+  const entryId = 'pi:workspace:hello.ts';
+  await run('entry-configure', { entryId, workspace, enabled: false, config: { greeting: 'hi' } });
+  expect(await run('scan', { workspace, skipPiPreflight: true })).toMatchObject({
+    type: 'sorbet/plugins-scan',
+    scan: { entries: [{ entryId, configuredEnabled: false, config: { greeting: 'hi' } }] },
+  });
+  await run('entry-configure', { entryId, workspace, enabled: null, clearConfig: true });
+  expect(await run('config-get')).toEqual({ type: 'sorbet/plugins-config-get', config: patch });
 });
 
 it('refuses Provider writes, which belong to the shared Sorbet service', async () => {

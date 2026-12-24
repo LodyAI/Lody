@@ -83,7 +83,7 @@ export class SidebarSearchPage {
     await this.expectNoSessionResults();
 
     await input.fill('');
-    await this.expectNoSessionResults();
+    await this.expectRecentSessionResults();
     await this.page.keyboard.press('Escape');
     await expect(this.paletteDialog()).toBeHidden();
   }
@@ -258,6 +258,12 @@ export class SidebarSearchPage {
     await expect(this.paletteSessionResult(TARGET_RENAMED_TITLE)).toHaveCount(0);
     await expect(this.paletteSessionResult(SIMILAR_SESSION_TITLE)).toHaveCount(0);
     await expect(this.paletteSessionResult(UNRELATED_SESSION_TITLE)).toHaveCount(0);
+  }
+
+  private async expectRecentSessionResults(): Promise<void> {
+    await expect(this.paletteSessionResult(TARGET_INITIAL_TITLE)).toBeVisible();
+    await expect(this.paletteSessionResult(SIMILAR_SESSION_TITLE)).toBeVisible();
+    await expect(this.paletteSessionResult(UNRELATED_SESSION_TITLE)).toBeVisible();
   }
 
   private async deleteArchivedSession(sessionId: string): Promise<void> {

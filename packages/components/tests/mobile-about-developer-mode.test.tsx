@@ -5,6 +5,8 @@ import { createStore, Provider } from 'jotai';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
 import {
+  botModeBetaEnabledAtom,
+  botModeFeatureEnabledAtom,
   developerModeEnabledAtom,
   inboxBetaEnabledAtom,
   inboxFeatureEnabledAtom,
@@ -282,6 +284,63 @@ it('requires both developer and internal-extension opt-ins for settings discover
   act(() => store.set(developerModeEnabledAtom, false));
   expect(container.textContent).not.toContain('plugins');
   expect(store.get(internalExtensionsBetaEnabledAtom)).toBe(true);
+});
+
+it('gates Bot beta independently behind Developer mode and defaults it to off', () => {
+  const store = createStore();
+  render(store);
+
+  expect(store.get(botModeBetaEnabledAtom)).toBe(false);
+  expect(store.get(botModeFeatureEnabledAtom)).toBe(false);
+  expect(switchLabelled('Bot')).toBeNull();
+
+  // Enabling Developer mode and Lody Agent alone does not enable Bot mode.
+  act(() => {
+    store.set(developerModeEnabledAtom, true);
+    store.set(lodyAgentBetaEnabledAtom, true);
+  });
+  expect(store.get(lodyAgentFeatureEnabledAtom)).toBe(true);
+  expect(store.get(botModeFeatureEnabledAtom)).toBe(false);
+
+  // Bot switch works independently even when Lody Agent is off.
+  act(() => store.set(lodyAgentBetaEnabledAtom, false));
+  const botSwitch = switchLabelled('Bot');
+  expect(botSwitch).not.toBeNull();
+  expect(botSwitch?.disabled).toBe(false);
+  expect(botSwitch?.getAttribute('aria-checked')).toBe('false');
+
+  act(() => botSwitch?.click());
+  expect(store.get(botModeBetaEnabledAtom)).toBe(true);
+  expect(store.get(botModeFeatureEnabledAtom)).toBe(true);
+  expect(botSwitch?.getAttribute('aria-checked')).toBe('true');
+
+  // Turning off Developer mode disables Bot immediately while preserving opt-in.
+  act(() => store.set(developerModeEnabledAtom, false));
+  expect(store.get(botModeBetaEnabledAtom)).toBe(true);
+  expect(store.get(botModeFeatureEnabledAtom)).toBe(false);
+
+  function Entries() {
+    return (
+      <>
+        {useVisibleSettingsTabs().map((tab) => (
+          <span key={tab.id}>{tab.id}</span>
+        ))}
+      </>
+    );
+  }
+  act(() =>
+    root.render(
+      <TestCloudPlatformProvider>
+        <Provider store={store}>
+          <Entries />
+        </Provider>
+      </TestCloudPlatformProvider>
+    )
+  );
+  expect(container.textContent).not.toContain('bot');
+
+  act(() => store.set(developerModeEnabledAtom, true));
+  expect(container.textContent).toContain('bot');
 });
 
 it('does not let extension deep links or retained workflow catalogs bypass the disabled master switch', async () => {

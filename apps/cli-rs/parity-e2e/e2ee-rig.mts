@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict';
-import { createCipheriv, createDecipheriv, createHash, randomBytes } from 'node:crypto';
+import { createCipheriv, createDecipheriv, createHash, randomBytes, randomUUID } from 'node:crypto';
 import { existsSync, mkdirSync } from 'node:fs';
 import http from 'node:http';
 import { join } from 'node:path';
@@ -618,49 +618,53 @@ async function setupMachineProjectAndScriptedAcp(input: {
   const localProjectId = projRes.data?.result?.localProjectId as string;
   assert.ok(localProjectId, `missing localProjectId: ${projRes.raw}`);
 
-  const dpSetup = new DataPlaneTestClient(run.dataPlaneSocketPath, run.token);
-  await dpSetup.connect();
+  // The shared catalog is a projection. The daemon launches encrypted Agents
+  // from its private machine store, which the save RPC updates alongside it.
+  const saved = await udsRequest(run, '/machine-rpc', {
+    body: {
+      workspaceId: rig.workspaceId,
+      machineId,
+      method: 'machine/agent-config',
+      params: {
+        action: 'save',
+        operationId: randomUUID(),
+        expectedRevision: null,
+        config: {
+          id: cfgId,
+          machineId,
+          cliType: 'custom',
+          agentType: 'scripted-acp',
+          name: 'Scripted ACP E2EE',
+          description: 'Real scripted ACP binary',
+          env: {},
+          customAcp: { command: rig.acpBin, args: [] },
+        },
+      },
+    },
+  });
+  assert.equal(saved.status, 200, 'machine/agent-config request failed');
+  assert.ok(saved.data?.ok && saved.data.result?.outcome?.ok, 'scripted Agent save failed');
+
+  const reader = new DataPlaneTestClient(run.dataPlaneSocketPath, run.token);
+  await reader.connect();
   try {
     const mfRoom = {
       scope: 'flock-doc' as const,
       flockDocId: `${rig.workspaceId}:mf:${machineId}`,
     };
-    const peer = `setup-${rig.rng.hex(4)}`;
-    await dpSetup.join(rig.workspaceId, peer, mfRoom);
-    const flock = new Flock(peer);
-    flock.set(['agentConfig', cfgId], {
-      id: cfgId,
-      machineId,
-      cliType: 'custom',
-      agentType: 'scripted-acp',
-      name: 'Scripted ACP E2EE',
-      description: 'Real scripted ACP binary',
-      env: {},
-      customAcp: { command: rig.acpBin, args: [] },
-    });
-    dpSetup.sendUpdate(rig.workspaceId, peer, mfRoom, {
-      kind: 'flock-json',
-      bundle: flock.exportJson(),
-    });
-    const reader = new DataPlaneTestClient(run.dataPlaneSocketPath, run.token);
-    await reader.connect();
-    try {
-      await waitFor(
-        async () => {
-          const snap = await reader.join(rig.workspaceId, `cfg-read-${rig.rng.hex(3)}`, mfRoom);
-          const catalog = new Flock('cfg-reader');
-          if (snap.payload?.bundle) catalog.importJson(snap.payload.bundle);
-          return catalog.get(['agentConfig', cfgId])?.id === cfgId ? true : null;
-        },
-        10_000,
-        100,
-        `agentConfig ${cfgId} visible in mfRoom`
-      );
-    } finally {
-      await reader.close();
-    }
+    await waitFor(
+      async () => {
+        const snap = await reader.join(rig.workspaceId, `cfg-read-${rig.rng.hex(3)}`, mfRoom);
+        const catalog = new Flock('cfg-reader');
+        if (snap.payload?.bundle) catalog.importJson(snap.payload.bundle);
+        return catalog.get(['agentConfig', cfgId])?.id === cfgId ? true : null;
+      },
+      10_000,
+      100,
+      `agentConfig ${cfgId} visible in mfRoom`
+    );
   } finally {
-    await dpSetup.close();
+    await reader.close();
   }
 
   return { repoDir, localProjectId, cfgId };

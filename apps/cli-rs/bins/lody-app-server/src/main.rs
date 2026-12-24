@@ -200,7 +200,9 @@ fn main() -> std::io::Result<ExitCode> {
         .enable_all()
         .thread_stack_size(WORKER_STACK_BYTES)
         .build()?;
-    Ok(runtime.block_on(run_command()))
+    let exit_code = runtime.block_on(run_command());
+    runtime.shutdown_timeout(std::time::Duration::from_secs(1));
+    Ok(exit_code)
 }
 
 async fn run_command() -> ExitCode {

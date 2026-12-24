@@ -281,14 +281,14 @@ impl LodyControlBackend for LocalTestBackend {
 
 struct PlaintextClientE2ee {
     modes: Mutex<BTreeMap<WorkspaceId, WorkspaceSecurityMode>>,
-    seed: [u8; 32],
+    owner: [u8; 32],
 }
 
 impl PlaintextClientE2ee {
-    fn new(seed: [u8; 32]) -> Self {
+    fn new(owner: [u8; 32]) -> Self {
         Self {
             modes: Mutex::new(BTreeMap::new()),
-            seed,
+            owner,
         }
     }
     fn set_plaintext(&self, ws: &WorkspaceId) {
@@ -333,8 +333,8 @@ impl ClientE2eeEngine for PlaintextClientE2ee {
         Ok(bytes.to_vec())
     }
     async fn execute_s5_rpc(&self, method: &str, _params: Value) -> PortResult<Value> {
-        if method == "lodyInternal/roostWriterSeed" {
-            return Ok(json!({ "seedB64": STANDARD.encode(self.seed) }));
+        if method == "lodyInternal/roostWriterOwner" {
+            return Ok(json!({ "ownerB64": STANDARD.encode(self.owner) }));
         }
         Err(PortError::capability_unavailable(method))
     }
@@ -505,9 +505,9 @@ async fn setup_client_and_real_daemon(
         recorded: Mutex::new(Vec::new()),
     });
 
-    let seed = [0x61u8; 32];
+    let owner = [0x61u8; 32];
     let repo_client = hub.engine().connect_in_process(ClientOptions::default());
-    let e2ee = Arc::new(PlaintextClientE2ee::new(seed));
+    let e2ee = Arc::new(PlaintextClientE2ee::new(owner));
     e2ee.set_plaintext(&ws);
     let profile = ServerProfile {
         server_id: ServerId::official_cloud(),
@@ -597,7 +597,7 @@ async fn setup_client_and_real_daemon(
         )
         .await
         .expect("seed agentConfig");
-    (tmp, hub, client_rt, rpc_bridge, ns, ws, machine_id, seed)
+    (tmp, hub, client_rt, rpc_bridge, ns, ws, machine_id, owner)
 }
 
 // ============================================================================
@@ -606,7 +606,7 @@ async fn setup_client_and_real_daemon(
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn real_daemon_honors_client_sealed_supersession_and_admits_replacement() {
-    let (_tmp, hub, client_rt, _rpc, ns, ws, mid, seed) =
+    let (_tmp, hub, client_rt, _rpc, ns, ws, mid, owner) =
         setup_client_and_real_daemon("supersession").await;
 
     let sid = SessionId("77777777-7777-4777-8777-777777777701".to_string());
@@ -683,7 +683,7 @@ async fn real_daemon_honors_client_sealed_supersession_and_admits_replacement() 
                 },
             ],
             RoostWriteBatchOpts {
-                writer_seed_b64: STANDARD.encode(seed),
+                owner_b64: STANDARD.encode(owner),
                 ..RoostWriteBatchOpts::default()
             },
         )
@@ -730,7 +730,7 @@ async fn real_daemon_honors_client_sealed_supersession_and_admits_replacement() 
         .write_batch(
             Vec::new(),
             RoostWriteBatchOpts {
-                writer_seed_b64: STANDARD.encode(seed),
+                owner_b64: STANDARD.encode(owner),
                 index_puts: vec![RoostIndexPut {
                     table: "lody_mc_supp_v1".to_string(),
                     key_b64: STANDARD.encode(&burn_key_bytes),
@@ -792,7 +792,7 @@ async fn real_daemon_honors_client_sealed_supersession_and_admits_replacement() 
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn real_daemon_interoperates_with_roost_mq_and_control_turn_steer() {
-    let (_tmp, hub, client_rt, rpc, ns, ws, mid, seed) =
+    let (_tmp, hub, client_rt, rpc, ns, ws, mid, owner) =
         setup_client_and_real_daemon("roost-mq-steer").await;
 
     let sid = SessionId("77777777-7777-4777-8777-777777777702".to_string());
@@ -834,7 +834,7 @@ async fn real_daemon_interoperates_with_roost_mq_and_control_turn_steer() {
                 },
             ],
             RoostWriteBatchOpts {
-                writer_seed_b64: STANDARD.encode(seed),
+                owner_b64: STANDARD.encode(owner),
                 ..RoostWriteBatchOpts::default()
             },
         )
@@ -1009,7 +1009,7 @@ async fn real_daemon_interoperates_with_roost_mq_and_control_turn_steer() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn loro_zero_regression_steer_and_mq_with_real_rust_daemon() {
-    let (_tmp, _hub, client_rt, _rpc, ns, ws, mid, _seed) =
+    let (_tmp, _hub, client_rt, _rpc, ns, ws, mid, _owner) =
         setup_client_and_real_daemon("loro-zero-reg").await;
 
     let sid = SessionId("77777777-7777-4777-8777-777777777703".to_string());

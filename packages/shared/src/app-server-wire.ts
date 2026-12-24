@@ -146,6 +146,7 @@ export const METHOD_CLIENT_EXECUTE = 'client/execute' as const;
 export const METHOD_CLIENT_SUBSCRIBE_EVENTS = 'client/subscribe-events' as const;
 export const METHOD_CLIENT_UNSUBSCRIBE_EVENTS = 'client/unsubscribe-events' as const;
 export const METHOD_CLIENT_EVENT = 'client/event' as const;
+export const METHOD_DESKTOP_WORKSPACE_EVENT = 'desktop-workspace/event' as const;
 export const METHOD_DOC_BRIDGE_OPEN = 'doc-bridge/open' as const;
 export const METHOD_DOC_BRIDGE_APPLY_LOCAL_UPDATE = 'doc-bridge/apply-local-update' as const;
 export const METHOD_DOC_BRIDGE_SUBSCRIBE_UPDATES = 'doc-bridge/subscribe-updates' as const;
@@ -207,6 +208,13 @@ export const JSONRPC_ERROR_CODES = {
   UNAVAILABLE: -32005,
   UNAUTHORIZED: -32006,
 } as const;
+
+/**
+ * The utility process answers this itself when a window's connection to the app server is gone.
+ * Unless the user signed out, a new connection follows, so the page waits for it. The app
+ * server never sends this code.
+ */
+export const WINDOW_CONNECTION_LOST = -32050;
 
 export type RequestId = number | string;
 export type JsonRpcRequestId = RequestId;
@@ -657,7 +665,9 @@ export function tryDecodeWireFramePrefix(raw: Uint8Array): DecodedWireFramePrefi
       throw new WireProtocolError('Invalid JSON wire frame header', { cause: error });
     }
     if (!isValidHybridHeaderShape(parsed) || parsed === undefined) {
-      throw new WireProtocolError('wire frame JSON header must be a valid HybridFrameHeader object');
+      throw new WireProtocolError(
+        'wire frame JSON header must be a valid HybridFrameHeader object'
+      );
     }
     header = parsed;
   }
@@ -1073,14 +1083,10 @@ export class WireOutboundScheduler {
     const resolvedPriority = resolveFramePriority(frame, priority);
     const bytes = estimateWireFrameBytes(frame);
     if (this.totalMessages + 1 > this.maxMessages) {
-      throw new WireProtocolError(
-        `outbound queue message budget exceeded (${this.maxMessages})`
-      );
+      throw new WireProtocolError(`outbound queue message budget exceeded (${this.maxMessages})`);
     }
     if (this.totalBytes + bytes > this.maxBytes) {
-      throw new WireProtocolError(
-        `outbound queue 16 MiB byte budget exceeded (${this.maxBytes})`
-      );
+      throw new WireProtocolError(`outbound queue 16 MiB byte budget exceeded (${this.maxBytes})`);
     }
     this.lanes[resolvedPriority].push({ frame, priority: resolvedPriority, bytes });
     this.totalBytes += bytes;
@@ -1099,14 +1105,10 @@ export class WireOutboundScheduler {
       batchBytes += bytes;
     }
     if (this.totalMessages + entries.length > this.maxMessages) {
-      throw new WireProtocolError(
-        `outbound queue message budget exceeded (${this.maxMessages})`
-      );
+      throw new WireProtocolError(`outbound queue message budget exceeded (${this.maxMessages})`);
     }
     if (this.totalBytes + batchBytes > this.maxBytes) {
-      throw new WireProtocolError(
-        `outbound queue 16 MiB byte budget exceeded (${this.maxBytes})`
-      );
+      throw new WireProtocolError(`outbound queue 16 MiB byte budget exceeded (${this.maxBytes})`);
     }
     for (const entry of entries) {
       this.lanes[entry.priority].push(entry);
@@ -1747,9 +1749,11 @@ export class CreditChannel<TQueued = unknown> {
       return { status: 'sent', chargeBytes, connectionEpoch: this.connectionEpochValue };
     }
     const normalizedRaw = Math.max(1, Math.trunc(rawBytes));
+    // One message larger than the whole budget still has to get through once it is next.
     if (
-      this.queue.length >= this.maxQueueMessages ||
-      this.queuedBytesValue + normalizedRaw > this.maxQueueBytes
+      this.queue.length > 0 &&
+      (this.queue.length >= this.maxQueueMessages ||
+        this.queuedBytesValue + normalizedRaw > this.maxQueueBytes)
     ) {
       this.queue.length = 0;
       this.queuedBytesValue = 0;

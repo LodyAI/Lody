@@ -30,6 +30,17 @@ it supplies no persistent protection or host admission. The IndexedDB adapter re
 ledger origins/suffixes, pins, submission results and pairing/approval/claim originals.
 A separate client database retains installation and key/snapshot journals; browser-custody supplies nonextractable AES-GCM protection. Approval verification and network orchestration remain host responsibilities.
 
+### Private conversations (opt in)
+
+A trusted host can bind an installed `PrivateSessions` keyring to a Streams
+document. Keep the borrowed reading keys alive until their bindings close,
+then dispose the keys. Publish only after explicit owner approval. Retain original
+envelopes before sending. Install a new cut only after verifying and persisting
+the change. Until then, existing writers continue using their local cut. An
+offline writer can still send data readable by a former recipient.
+This API does not enable private mode in existing clients or protect copies
+outside the bound stream. See the [wire format](src/internal/private-session/README.md).
+
 ## Start here
 
 | You want to… | Read |
@@ -240,9 +251,9 @@ Tests use fixed synthetic vectors, real SQLite, real P-384, ML-DSA-65 and X-Wing
 processes. The `test/generate-*.py` scripts regenerate synthetic vectors, except that
 `ledger-v2-vector.json` is never regenerated after the [ledger freeze](INVARIANTS.md).
 `ledger-rejections-v1-vector.json` extends that chain with records that each break one rule of
-formats-v1 §2–§4; add a case there when a ledger rule is added. `pq-boundary-vector.json` holds
-published ML-DSA-65, ML-KEM-768 and P-384 boundary cases chosen by
-`test/select-pq-boundary-vectors.py`.
+formats-v1 §2–§4; add a case there when a ledger rule is added, and copy the file to loro-repo,
+whose Rust tests run the same bytes. `pq-boundary-vector.json` holds published ML-DSA-65,
+ML-KEM-768 and P-384 boundary cases chosen by `test/select-pq-boundary-vectors.py`.
 
 
 Streams adapters and the Lab use the workspace catalog version. Node hosts can share

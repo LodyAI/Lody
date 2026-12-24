@@ -1067,7 +1067,121 @@ export type LocalSessionControlRequest =
   | PreviewCandidateReportRequest
   | SessionPreviewCreateRequest
   | SessionPreviewRevokeRequest
-  | SessionPreviewStatusRequest;
+  | SessionPreviewStatusRequest
+  | SessionBotDiagnosticsRequest
+  | SessionBotTriggersRequest
+  | SessionBotRequestsRequest;
+
+type SessionBotRequestsRequest = {
+  type: 'session/bot-requests';
+  machineId: MachineId;
+  workspaceId: WorkspaceId;
+  sessionId: SessionId;
+  action: import('./bot-requests').BotCollabRequestAction;
+};
+
+export type SessionBotRequestsResponse = {
+  type: 'session/bot-requests_response';
+  sessionId: SessionId;
+  ok: boolean;
+  error?: string;
+  requestId?: string;
+  status?: import('./bot-requests').BotCollabRequestStatus;
+  /** Private owner-only draft text fetched on demand for `read_draft`; never published to shared Flock until owner sends. */
+  draftReplyText?: string;
+};
+
+type SessionBotTriggersRequest = {
+  type: 'session/bot-triggers';
+  machineId: MachineId;
+  workspaceId: WorkspaceId;
+  sessionId: SessionId;
+  action: import('./bot-triggers').BotTriggerAction;
+};
+
+export type SessionBotTriggersResponse = {
+  type: 'session/bot-triggers_response';
+  sessionId: SessionId;
+  ok: boolean;
+  error?: string;
+  triggerId?: string;
+  connectionId?: string;
+  matchedCount?: number;
+  remoteBotName?: string;
+  remoteBotId?: string;
+  connectors?: import('./bot-triggers').BotConnectorStatusSummary;
+  /** Local SQLite poll timestamps keyed by triggerId, returned on demand without writing heartbeats to Workspace Flock. */
+  lastCheckAtByTriggerId?: Record<string, number>;
+  /** Non-sensitive snapshot of connections owned by the local daemon for this Bot. */
+  connections?: import('./bot-connectors').BotConnectionDoc[];
+  /** Live local runtime state for each persistent Connection (e.g. Feishu WebSocket state). */
+  connectionRuntimeById?: Record<string, import('./bot-connectors').BotConnectionRuntimeStatus>;
+  /** Pending owner pairing requests (codes withheld; owner enters code received in external IM). */
+  pendingPairings?: import('./bot-connectors').BotConnectionPendingPairing[];
+  /** Active persistent Channel conversations managed by this Bot. */
+  channelContexts?: import('./bot-connectors').BotChannelContextSummary[];
+  /** Discovered external group chats for per-group member authorization toggles. */
+  knownGroups?: import('./bot-connectors').BotConnectionGroupSummary[];
+};
+
+type SessionBotDiagnosticsRequest = {
+  type: 'session/bot-diagnostics';
+  machineId: MachineId;
+  workspaceId: WorkspaceId;
+  sessionId: SessionId;
+};
+
+export type BotDiagnosticsCursorEntry = {
+  targetSessionId: string;
+  latestUserMsgId?: string;
+  lastMessageAt: number;
+  statusSignature: string;
+  prSignature: string;
+  updatedAt: number;
+};
+
+export type BotDiagnosticsOperationEntry = {
+  operationId: string;
+  kind: string;
+  state: 'active' | 'finished';
+  createdAt: string;
+  finishedAt?: string;
+  targets: Array<{
+    sessionId?: string;
+    status: string;
+  }>;
+};
+
+export type BotDiagnosticsWaitEntry = {
+  id: string;
+  reason?: string;
+  program?: string;
+  state: string;
+  checks: number;
+  consecutiveErrors: number;
+  lastError?: string;
+  nextCheckAt: number;
+  expiresAt?: number;
+  reads?: string[];
+  continuation?: {
+    state: string;
+    reason?: string;
+  };
+};
+
+export type SessionBotDiagnosticsResponse = {
+  type: 'session/bot-diagnostics_response';
+  sessionId: SessionId;
+  observedAt: number;
+  cursors: BotDiagnosticsCursorEntry[];
+  lastTurnDelta?: {
+    userTurnId: string;
+    deltaText: string;
+    updatedAt: number;
+  };
+  operations: BotDiagnosticsOperationEntry[];
+  waits: BotDiagnosticsWaitEntry[];
+};
 
 export type LocalSessionControlResponse =
   | DshProvidersResponse
@@ -1103,7 +1217,10 @@ export type LocalSessionControlResponse =
   | PreviewCandidateReportResponse
   | SessionPreviewCreateResponse
   | SessionPreviewRevokeResponse
-  | SessionPreviewStatusResponse;
+  | SessionPreviewStatusResponse
+  | SessionBotDiagnosticsResponse
+  | SessionBotTriggersResponse
+  | SessionBotRequestsResponse;
 
 export type LocalProjectFileListResult = {
   paths: string[];

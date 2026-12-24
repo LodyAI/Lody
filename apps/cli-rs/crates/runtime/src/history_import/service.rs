@@ -5,6 +5,13 @@ use super::plan::{ImportCursor, LastImport, Refresh, plan_refresh, replace_block
 use super::{HASH_VERSION, HistoryProvider, ImportedReplay, js_text, list_project_history};
 use crate::DaemonRuntime;
 use crate::acp_helpers::{merge_agent_spawn_env, parse_agent_config_record};
+use crate::managed_profile::codex_broker::CodexCredentialBroker;
+use crate::managed_profile::codex_store::{CodexAuthProfileSpec, CodexProfileStore};
+use crate::managed_profile::process_lease::{ProfileProcessLease, register_profile_process};
+use crate::managed_profile::{
+    ResolvedManagedProfile, parse_provider_account_binding, prepare_managed_profile_env,
+    resolve_profile_data_dir, resolve_profile_for_provider, sync_claude_shared_assets,
+};
 use chrono::DateTime;
 use lody_ports::{
     AcpSpawnSpec, AgentConfigRecord, AgentHistorySession, DataPlaneRoom, DataPlaneSyncPort,
@@ -93,6 +100,17 @@ enum Imported {
     Conflicted,
 }
 
+struct ResolvedHistoryProvider {
+    config: AgentConfigRecord,
+    profile: Option<ResolvedManagedProfile>,
+}
+
+struct PreparedHistoryLaunch {
+    spec: AcpSpawnSpec,
+    _lease: Option<ProfileProcessLease>,
+    _broker: Option<CodexCredentialBroker>,
+}
+
 /// One request: its project, its provider and the storage it writes to.
 struct Import<'a> {
     runtime: &'a DaemonRuntime,
@@ -103,7 +121,7 @@ struct Import<'a> {
     root: PathBuf,
     provider: HistoryProvider,
     /// The Provider the user picked, or the only one configured for this agent.
-    config: Option<AgentConfigRecord>,
+    config: Option<ResolvedHistoryProvider>,
     picked_config_id: Option<&'a str>,
 }
 
@@ -150,6 +168,7 @@ impl ProjectHistoryPort for RuntimeProjectHistory {
         let import = Import {
             runtime: &self.runtime,
             config: provider_config(
+                &self.runtime,
                 store.as_ref(),
                 workspace_id,
                 machine_id,
@@ -175,27 +194,47 @@ impl ProjectHistoryPort for RuntimeProjectHistory {
     }
 }
 
-/// A Provider with its own account needs a separate agent home, which this engine cannot open
-/// yet. Starting it anyway would show the machine's default account's conversations.
-fn launchable(id: &str, config: &Value) -> PortResult<AgentConfigRecord> {
-    if ["codexAuth", "accountProfile"]
-        .iter()
-        .any(|key| !config[key].is_null())
+/// Resolves a provider config and its bound managed account profile (if any) via
+/// `managed_profile::resolve_profile_for_provider`, failing closed so a bound provider
+/// never falls back to the machine's default account.
+fn resolve_history_provider(
+    runtime: &DaemonRuntime,
+    workspace_id: &WorkspaceId,
+    id: &str,
+    raw: &Value,
+) -> PortResult<ResolvedHistoryProvider> {
+    let config = parse_agent_config_record(id, raw);
+    let binding = parse_provider_account_binding(raw)?;
+    let profile = if let Some(data_dir) =
+        resolve_profile_data_dir(runtime.project_catalog_data_dir.as_deref())
     {
-        return Err(failed(
-            "Conversations of a Provider with its own account cannot be imported yet.",
+        resolve_profile_for_provider(
+            &data_dir,
+            &workspace_id.0,
+            &runtime.deps.machine_id.0,
+            &config,
+            &binding,
+            false,
+        )?
+    } else if binding.account_profile.is_some() || binding.codex_auth.is_some() {
+        return Err(PortError::new(
+            PortErrorKind::Unavailable,
+            "Managed account profile data directory unavailable",
         ));
-    }
-    Ok(parse_agent_config_record(id, config))
+    } else {
+        None
+    };
+    Ok(ResolvedHistoryProvider { config, profile })
 }
 
 fn provider_config(
+    runtime: &DaemonRuntime,
     store: &dyn DataPlaneSyncPort,
     workspace_id: &WorkspaceId,
     machine_id: &str,
     provider: &HistoryProvider,
     picked: Option<&str>,
-) -> PortResult<Option<AgentConfigRecord>> {
+) -> PortResult<Option<ResolvedHistoryProvider>> {
     let matching = |config: &Value| {
         config["machineId"] == machine_id
             && config["cliType"] == provider.cli_type.as_str()
@@ -208,14 +247,14 @@ fn provider_config(
             .ok_or_else(|| {
                 failed("The selected history Provider is unavailable or does not match this machine and agent.")
             })
-            .and_then(|config| launchable(id, &config).map(Some));
+            .and_then(|config| resolve_history_provider(runtime, workspace_id, id, &config).map(Some));
     }
     let mut configs = store.list_machine_agent_configs(workspace_id, machine_id)?;
     configs.retain(matching);
     match configs.as_slice() {
         [only] => only["id"]
             .as_str()
-            .map(|id| launchable(id, only))
+            .map(|id| resolve_history_provider(runtime, workspace_id, id, only))
             .transpose(),
         _ => Ok(None),
     }
@@ -226,43 +265,95 @@ impl Import<'_> {
         self.runtime.deps.clock.now_epoch_ms().as_i64()
     }
 
-    fn launch_spec(&self, config: Option<&AgentConfigRecord>) -> PortResult<AcpSpawnSpec> {
-        let default;
-        let config = match config {
-            Some(config) => config,
-            None => {
-                default = parse_agent_config_record(
-                    &self.provider.key(),
-                    &json!({
-                        "cliType": self.provider.cli_type,
-                        "agentType": self.provider.agent_type,
-                    }),
-                );
-                &default
-            }
+    fn prepare_launch(
+        &self,
+        resolved: Option<&ResolvedHistoryProvider>,
+    ) -> PortResult<PreparedHistoryLaunch> {
+        let mut effective_cfg = match resolved {
+            Some(r) => r.config.clone(),
+            None => parse_agent_config_record(
+                &self.provider.key(),
+                &json!({
+                    "cliType": self.provider.cli_type,
+                    "agentType": self.provider.agent_type,
+                }),
+            ),
         };
+        let profile = resolved.and_then(|r| r.profile.as_ref());
+        let mut broker = None;
+        if let Some(p) = profile {
+            if let ResolvedManagedProfile::AgentOauth(agent) = p
+                && agent.agent_type == "claude"
+                && let Some(host_home) = lody_env::home_dir()
+            {
+                sync_claude_shared_assets(agent, &host_home);
+            }
+            if let ResolvedManagedProfile::Codex(codex) = p
+                && let CodexAuthProfileSpec::ApiKey { ref base_url, .. } = codex.profile
+            {
+                let data_dir =
+                    resolve_profile_data_dir(self.runtime.project_catalog_data_dir.as_deref())
+                        .ok_or_else(|| {
+                            PortError::new(
+                                PortErrorKind::Unavailable,
+                                "Managed Codex profile data directory unavailable",
+                            )
+                        })?;
+                let api_key = CodexProfileStore::from_data_dir(&data_dir).api_key(codex)?;
+                broker = Some(CodexCredentialBroker::start(base_url, &api_key)?);
+            }
+            p.apply_config_env(
+                &mut effective_cfg.env,
+                broker.as_ref().map(|b| b.base_url.as_str()),
+                broker.as_ref().map(|b| b.capability.as_str()),
+            );
+        }
         let deps = &self.runtime.deps;
-        let mut spec = deps
-            .artifacts
-            .resolve_acp_launch_spec(config, &self.root, Vec::new())?;
+        let mut spec =
+            deps.artifacts
+                .resolve_acp_launch_spec(&effective_cfg, &self.root, Vec::new())?;
         let host_env = (deps.agent_env_builder)(&spec.command);
-        spec.env = merge_agent_spawn_env(config, host_env, spec.env);
-        Ok(spec)
+        spec.env = merge_agent_spawn_env(&effective_cfg, host_env, spec.env);
+        let lease = if let Some(p) = profile {
+            spec.env = prepare_managed_profile_env(
+                p,
+                &spec.env,
+                broker.as_ref().map(|b| b.base_url.as_str()),
+                broker.as_ref().map(|b| b.capability.as_str()),
+            );
+            if p.uses_lease() {
+                Some(register_profile_process(
+                    p.profile_dir(),
+                    true,
+                    false,
+                    p.error_subject(),
+                )?)
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+        Ok(PreparedHistoryLaunch {
+            spec,
+            _lease: lease,
+            _broker: broker,
+        })
     }
 
     /// Reads one conversation with the Provider that will continue it.
     fn read(
         &self,
         acp_session_id: &str,
-        config: Option<&AgentConfigRecord>,
+        config: Option<&ResolvedHistoryProvider>,
     ) -> PortResult<ImportedReplay> {
         let replay = self
-            .launch_spec(config)
-            .and_then(|spec| {
+            .prepare_launch(config)
+            .and_then(|launch| {
                 self.runtime
                     .deps
                     .acp
-                    .read_history_session(&spec, acp_session_id)
+                    .read_history_session(&launch.spec, acp_session_id)
             })
             .map_err(|error| {
                 failed(format!(
@@ -282,14 +373,16 @@ impl Import<'_> {
     }
 
     fn list(&self, required_ids: &[String]) -> PortResult<Listing> {
+        let launch = self.prepare_launch(self.config.as_ref())?;
         let sessions = list_project_history(
             self.runtime.deps.acp.as_ref(),
-            &self.launch_spec(self.config.as_ref())?,
+            &launch.spec,
             &self.root,
             &self.provider,
             required_ids,
         )
         .map_err(|error| failed(error.message()))?;
+        drop(launch);
         let mut listing = Listing {
             existing: self.existing()?,
             sessions,
@@ -364,7 +457,7 @@ impl Import<'_> {
                 .get("agentConfigId")
                 .is_none_or(|id| id.as_str().is_none_or(str::is_empty));
             if unbound && self.source_id(&existing.meta) == Some(&info.session_id) {
-                self.update(existing, [("agentConfigId", json!(config.id))])?;
+                self.update(existing, [("agentConfigId", json!(config.config.id))])?;
             }
         }
         Ok(())
@@ -627,7 +720,7 @@ impl Import<'_> {
             "externalHistory": self.external_history(info, replay),
         });
         if let Some(config) = &self.config {
-            meta["agentConfigId"] = json!(config.id);
+            meta["agentConfigId"] = json!(config.config.id);
         }
         let meta = meta.as_object().cloned().unwrap_or_default();
         // The session appears with its Meta, so its turns are stored first.
@@ -642,7 +735,7 @@ impl Import<'_> {
     }
 
     /// The Provider an imported session continues with; another account must not read it.
-    fn bound_config(&self, existing: &Existing) -> PortResult<Option<AgentConfigRecord>> {
+    fn bound_config(&self, existing: &Existing) -> PortResult<Option<ResolvedHistoryProvider>> {
         let Some(id) = existing.meta.get("agentConfigId").and_then(Value::as_str) else {
             return Ok(None);
         };
@@ -651,7 +744,9 @@ impl Import<'_> {
             .ok_or_else(|| {
                 failed("The session’s bound provider is unavailable; history replay cannot use another account")
             })
-            .and_then(|config| launchable(id, &config).map(Some))
+            .and_then(|config| {
+                resolve_history_provider(self.runtime, self.workspace_id, id, &config).map(Some)
+            })
     }
 
     fn turns(&self, existing: &Existing) -> PortResult<Vec<Value>> {

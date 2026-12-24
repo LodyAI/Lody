@@ -82,8 +82,8 @@ pub struct SessionCreateArgs {
 
 #[derive(Args, Debug, Clone, PartialEq, Eq)]
 pub struct SessionChatArgs {
-    /// Queue normally, or interrupt the observed turn after accepting this input.
-    #[arg(long, default_value = "queue", value_parser = ["queue", "interrupt"])]
+    /// Queue normally, steer the active turn, or interrupt the observed turn after accepting this input.
+    #[arg(long, default_value = "queue", value_parser = ["queue", "interrupt", "steer"])]
     pub delivery_mode: String,
     #[arg(long, value_name = "ID")]
     pub workspace: Option<String>,
@@ -1212,10 +1212,41 @@ pub(crate) fn execute_live_create(
 /// accepts the new turn. Never retarget a successor or replay accepted input.
 fn submit_chat(
     req: &Value,
-    interrupt: bool,
+    delivery_mode: &str,
     mut post: impl FnMut(&Value) -> PortResult<Value>,
 ) -> PortResult<Option<&'static str>> {
-    if !interrupt {
+    if delivery_mode == "steer" {
+        let mut steer_req = Map::new();
+        steer_req.insert(
+            "type".to_string(),
+            Value::String("session/steer".to_string()),
+        );
+        steer_req.insert("workspaceId".to_string(), req["workspaceId"].clone());
+        steer_req.insert("sessionId".to_string(), req["sessionId"].clone());
+        steer_req.insert("userTurnId".to_string(), req["userTurnId"].clone());
+        if let Some(prompt) = req
+            .get("acpSessionConfig")
+            .and_then(|c| c.get("prompt"))
+            .and_then(Value::as_str)
+        {
+            steer_req.insert("prompt".to_string(), Value::String(prompt.to_string()));
+        }
+        if let Some(cfg) = req.get("acpSessionConfig").filter(|v| v.is_object()) {
+            steer_req.insert("inputConfig".to_string(), cfg.clone());
+        }
+        let reply = post(&Value::Object(steer_req))?;
+        if reply.get("applied").and_then(Value::as_bool) == Some(true) {
+            return Ok(Some("steered"));
+        }
+        let msg = reply
+            .get("error")
+            .and_then(Value::as_str)
+            .filter(|s| !s.trim().is_empty())
+            .or_else(|| reply.get("disposition").and_then(Value::as_str))
+            .unwrap_or("Session steer was not applied");
+        return Err(PortError::new(PortErrorKind::Conflict, msg));
+    }
+    if delivery_mode != "interrupt" {
         drop(post(req)?);
         return Ok(None);
     }
@@ -1326,7 +1357,7 @@ pub(crate) fn execute_live_chat(
 
     let delivery = submit_chat(
         &Value::Object(req),
-        args.delivery_mode == "interrupt",
+        args.delivery_mode.as_str(),
         |message| post_session_control(meta, message),
     )?;
 
@@ -1537,7 +1568,7 @@ mod tests {
             json!({"type":"session/chat","workspaceId":"w","sessionId":"s","userTurnId":"new"});
         for admitted in [false, true] {
             let mut calls = Vec::new();
-            let result = submit_chat(&req, true, |message| {
+            let result = submit_chat(&req, "interrupt", |message| {
                 calls.push(message.clone());
                 match message["type"].as_str() {
                     Some("session/status") => {
@@ -1631,5 +1662,73 @@ mod tests {
         let text_out = format_history_output("ws-cloud", "sess-1", &payload, false).expect("text");
         assert!(text_out.contains("[user] (t1) hello"));
         assert!(text_out.contains("[assistant] (t2) world"));
+    }
+
+    #[test]
+    fn steer_delivery_mode_parses_and_posts_session_steer() {
+        let plan = parse_cli_args(&[
+            "session".into(),
+            "chat".into(),
+            "s".into(),
+            "redirect now".into(),
+            "--delivery-mode".into(),
+            "steer".into(),
+            "--mode".into(),
+            "plan".into(),
+            "--model".into(),
+            "opus".into(),
+        ])
+        .expect("parse session chat --delivery-mode steer");
+        assert!(matches!(
+            plan,
+            DispatchPlan::OneShot(OneShotAction::SessionChat(ref args))
+                if args.delivery_mode == "steer"
+                    && args.mode.as_deref() == Some("plan")
+                    && args.model.as_deref() == Some("opus")
+        ));
+
+        let req = json!({
+            "type": "session/chat",
+            "workspaceId": "w",
+            "sessionId": "s",
+            "userTurnId": "turn-steer-1",
+            "acpSessionConfig": {
+                "prompt": "redirect now",
+                "modeId": "plan",
+                "modelId": "opus"
+            }
+        });
+        let mut posted = Vec::new();
+        let ok = submit_chat(&req, "steer", |message| {
+            posted.push(message.clone());
+            Ok(json!({
+                "type": "session/steer_response",
+                "sessionId": "s",
+                "userTurnId": "turn-steer-1",
+                "applied": true,
+                "disposition": "applied"
+            }))
+        })
+        .expect("steer applied");
+        assert_eq!(ok, Some("steered"));
+        assert_eq!(posted.len(), 1);
+        assert_eq!(posted[0]["type"], json!("session/steer"));
+        assert_eq!(posted[0]["prompt"], json!("redirect now"));
+        assert_eq!(posted[0]["inputConfig"]["modeId"], json!("plan"));
+        assert_eq!(posted[0]["inputConfig"]["modelId"], json!("opus"));
+
+        let err = submit_chat(&req, "steer", |_message| {
+            Ok(json!({
+                "type": "session/steer_response",
+                "sessionId": "s",
+                "userTurnId": "turn-steer-1",
+                "applied": false,
+                "disposition": "no-active-turn",
+                "error": "No active turn"
+            }))
+        })
+        .expect_err("unapplied steer must return error");
+        assert_eq!(err.kind, PortErrorKind::Conflict);
+        assert!(err.message.contains("No active turn"));
     }
 }

@@ -855,6 +855,87 @@ impl E2eeMachineBackend {
         })
     }
 
+    pub(super) async fn private_query(
+        &self,
+        access: &E2eeDeviceAccessArgs,
+        after_or_session: &str,
+        directory: bool,
+    ) -> PortResult<Value> {
+        let (name, extra) = if directory {
+            (
+                "e2eePrivateKeys:directory",
+                json!({"after":after_or_session}),
+            )
+        } else {
+            (
+                "e2eePrivateKeys:policy",
+                json!({"session":after_or_session}),
+            )
+        };
+        let args = self.build_access_args(access, extra)?;
+        self.call_convex_typed("query", name, args, &[access.credential.expose_secret()])
+            .await
+    }
+    /// Fetch one encrypted branch for an independently selected membership and
+    /// version. The controller must verify the original against its local ledger.
+    pub async fn private_branch_original(
+        &self,
+        access: &E2eeDeviceAccessArgs,
+        member: &[u8; 16],
+        version: &[u8; 16],
+    ) -> PortResult<Option<Vec<u8>>> {
+        use lody_core::e2ee::private_session::BRANCH_ENVELOPE_BYTES;
+        #[derive(Deserialize)]
+        #[serde(deny_unknown_fields, rename_all = "camelCase")]
+        struct Delivery {
+            sender: String,
+            frame_hex: String,
+        }
+        #[derive(Deserialize)]
+        #[serde(deny_unknown_fields)]
+        struct Reply {
+            version: String,
+            delivery: Delivery,
+        }
+        let version = hex::encode(version);
+        let args = self.build_access_args(
+            access,
+            json!({"membershipId":hex::encode(member),"version":version}),
+        )?;
+        let reply: Option<Reply> = self
+            .call_convex_typed(
+                "query",
+                "e2eePrivateKeys:read",
+                args,
+                &[access.credential.expose_secret()],
+            )
+            .await?;
+        let Some(Reply {
+            version: received,
+            delivery,
+        }) = reply
+        else {
+            return Ok(None);
+        };
+        let invalid = || PortError::new(PortErrorKind::Conflict, "private envelope route mismatch");
+        if received != version
+            || delivery.frame_hex.len() != 2 * BRANCH_ENVELOPE_BYTES
+            || delivery.sender.len() != 64
+            || !delivery
+                .frame_hex
+                .starts_with(&format!("02{}", delivery.sender))
+            || !delivery
+                .frame_hex
+                .bytes()
+                .all(|b| b.is_ascii_hexdigit() && !b.is_ascii_uppercase())
+        {
+            return Err(invalid());
+        }
+        Ok(Some(
+            hex::decode(delivery.frame_hex).map_err(|_| invalid())?,
+        ))
+    }
+
     /// `query` `e2eeMachinePairing:bootstrap`: queries device-authenticated workspace authorization.
     pub async fn pairing_bootstrap(
         &self,

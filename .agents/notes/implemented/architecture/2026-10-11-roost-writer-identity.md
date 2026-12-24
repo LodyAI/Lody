@@ -17,6 +17,10 @@ separate from human attribution and permissions. Previous Nightly keyrings are
 not migrated. Browser replicas that sync history independently were added later;
 enrolling and revoking individual writers is not implemented.
 
+> Partly superseded: since [unsigned Roost writers](../../implemented/architecture/2026-12-22-roost-unsigned-writer-ids.md),
+> the stored seed no longer signs anything and only derives the public owner ID. The
+> storage rules below still apply; statements about signing describe wire v1.
+
 ## Implemented execution-replica storage
 
 The [identity service](../../../../apps/cli/src/session/roost-writer-identity.ts)
@@ -47,7 +51,7 @@ using its own application-data root with no cloud enrollment or authenticated
 product-cloud calls.
 
 The finite persistence unit is Effect-native and owns its SQLite handle through
-`acquireUseRelease`. Its only Promise facade is `loadRoostOwnerSeedLegacy`,
+`acquireUseRelease`. Its only Promise facade is `loadRoostOwnerLegacy`,
 removed when the owner pool receives the service from the daemon runtime.
 SQLite lock waits are bounded to five seconds; transactions and handle closure
 are synchronous, with no detached work. The larger Worker pool and session

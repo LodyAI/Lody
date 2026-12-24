@@ -59,6 +59,27 @@ impl E2eeMachineLifecycleController {
     }
 }
 
+impl super::ManagedWorkspace {
+    pub(super) fn clear_secrets(&mut self) {
+        use zeroize::Zeroize as _;
+        self.device_credential.zeroize();
+        self.transport_seed.zeroize();
+        self.encryption_seed.zeroize();
+        self.signature_seed.zeroize();
+        self.p384_private_scalar.zeroize();
+        self.private_rooms.clear();
+        self.epoch_keys.clear();
+        self.cached_ledger_view = None;
+        self.installed_epochs.clear();
+    }
+}
+
+impl Drop for super::ManagedWorkspace {
+    fn drop(&mut self) {
+        self.clear_secrets();
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

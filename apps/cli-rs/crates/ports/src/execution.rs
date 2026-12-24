@@ -8,6 +8,9 @@ use crate::code_collab::{
 use crate::effects::ClockPort;
 use crate::error::{PortError, PortErrorKind, PortResult};
 use crate::identity::{LocalProjectId, SessionId, WorkspaceId};
+use crate::project_group::{
+    ProjectGroupCheckout, ProjectGroupLocalRoot, ProjectGroupMemberState, ProjectGroupWorktree,
+};
 use crate::session_title_goal::{AcpGoalCapability, AcpGoalControlResult, AcpGoalUpdate};
 use crate::storage::{
     AutomationEvidenceEntry, AutomationMatchResult, AutomationReadObservation, DiffStorePort,
@@ -223,6 +226,8 @@ pub struct AcpCapabilityRefreshOutcome {
     pub acknowledged_steer: bool,
     pub session_title: bool,
     pub goal_actions: Vec<String>,
+    #[serde(default)]
+    pub rate_limits_query: bool,
     pub source_version: String,
     pub auth_required: bool,
     pub auth_methods: Vec<AcpAuthMethodSummary>,
@@ -242,6 +247,8 @@ pub struct AcpObservedSessionCapabilities {
     pub acknowledged_steer: bool,
     pub session_title: bool,
     pub goal_actions: Vec<String>,
+    #[serde(default)]
+    pub rate_limits_query: bool,
     pub source_version: String,
     pub auth_methods: Vec<AcpAuthMethodSummary>,
 }
@@ -262,6 +269,7 @@ impl AcpObservedSessionCapabilities {
             acknowledged_steer: self.acknowledged_steer,
             session_title: self.session_title,
             goal_actions: self.goal_actions,
+            rate_limits_query: self.rate_limits_query,
             source_version: self.source_version,
             auth_required: false,
             auth_methods: self.auth_methods,
@@ -452,6 +460,13 @@ pub trait ArtifactRegistryPort: Send + Sync {
     ) -> PortResult<PiExtensionDiscovery> {
         Err(PortError::capability_unavailable("piExtensions"))
     }
+
+    fn query_acp_rate_limits(
+        &self,
+        _config: &AgentConfigRecord,
+    ) -> PortResult<Vec<serde_json::Value>> {
+        Err(PortError::capability_unavailable("acpRateLimits"))
+    }
 }
 
 #[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -497,6 +512,38 @@ pub struct CustomCommandSpec {
     pub args: Vec<String>,
 }
 
+/// Callback invoked after ACP `initialize` once `sessionCapabilities.additionalDirectories`
+/// is known, reconciling project-group directory members and returning extra directory paths
+/// to pass on `session/new`, `session/resume`, and `session/load`.
+#[derive(Clone)]
+pub struct AcpAdditionalDirectoriesResolver(
+    Arc<dyn Fn(bool) -> PortResult<Vec<String>> + Send + Sync>,
+);
+
+impl AcpAdditionalDirectoriesResolver {
+    pub fn new(resolver: impl Fn(bool) -> PortResult<Vec<String>> + Send + Sync + 'static) -> Self {
+        Self(Arc::new(resolver))
+    }
+
+    pub fn resolve(&self, supported: bool) -> PortResult<Vec<String>> {
+        (self.0)(supported)
+    }
+}
+
+impl std::fmt::Debug for AcpAdditionalDirectoriesResolver {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("AcpAdditionalDirectoriesResolver(..)")
+    }
+}
+
+impl PartialEq for AcpAdditionalDirectoriesResolver {
+    fn eq(&self, other: &Self) -> bool {
+        Arc::ptr_eq(&self.0, &other.0)
+    }
+}
+
+impl Eq for AcpAdditionalDirectoriesResolver {}
+
 #[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct AcpSessionStartupConfig {
@@ -506,6 +553,8 @@ pub struct AcpSessionStartupConfig {
     pub mode_id: Option<String>,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub config_option_values: BTreeMap<String, Value>,
+    #[serde(skip)]
+    pub resolve_additional_directories: Option<AcpAdditionalDirectoriesResolver>,
 }
 
 #[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -593,6 +642,7 @@ pub enum SteerVerdict {
 pub enum AcpNativeActivity {
     Idle,
     Running,
+    RequiresAction,
     Background,
 }
 
@@ -618,12 +668,43 @@ pub struct PermissionDecision {
     pub selected_option_id: Option<String>,
     pub cancelled: bool,
     pub notes: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub meta: Option<Value>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AcpInlineImage {
+    pub data: String,
+    #[serde(rename = "mimeType")]
+    pub mime_type: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub uri: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub enum AcpInboundEvent {
     MessageChunk {
         text: String,
+    },
+    PhasedMessageChunk {
+        text: String,
+        phase: String,
+    },
+    InlineImageChunk {
+        image: AcpInlineImage,
+    },
+    ImageGenerationBegin {
+        call_id: String,
+    },
+    ImageGenerationEnd {
+        call_id: String,
+        status: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        revised_prompt: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        saved_path: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        image: Option<AcpInlineImage>,
     },
     ThoughtChunk {
         text: String,
@@ -659,6 +740,8 @@ pub enum AcpInboundEvent {
         title: String,
         #[serde(default)]
         options: Vec<Value>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        meta: Option<Value>,
     },
     SessionActivity {
         activity: AcpNativeActivity,
@@ -677,8 +760,18 @@ pub enum AcpInboundEvent {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         source: Option<String>,
     },
+    RateLimitsUpdated {
+        rate_limits: Vec<Value>,
+    },
     SubagentEvent {
         event: Value,
+    },
+    ContextWindowUsageUpdated {
+        size: f64,
+        used: f64,
+    },
+    SessionUsageUpdated {
+        payload: Value,
     },
     PromptFinished {
         stop_reason: String,
@@ -731,6 +824,9 @@ pub trait AcpSessionPort: Send + Sync {
     fn goal_capability(&self) -> Option<AcpGoalCapability> {
         None
     }
+    fn latest_usage(&self) -> Option<Value> {
+        None
+    }
     fn control_goal(&self, _action: &str) -> PortResult<AcpGoalControlResult> {
         Err(PortError::capability_unavailable("goalControl"))
     }
@@ -761,6 +857,11 @@ pub trait AcpSessionPort: Send + Sync {
     fn cancel_turn(&self) -> PortResult<()>;
     fn cancel_subagent(&self, _task_id: &str) -> PortResult<()> {
         Err(PortError::capability_unavailable("subagentCancel"))
+    }
+    /// Deletes an ephemeral session (such as title generation) when the agent advertises
+    /// `sessionCapabilities.delete`. Returns `Ok(false)` without sending a request otherwise.
+    fn delete_session(&self) -> PortResult<bool> {
+        Ok(false)
     }
     fn terminate(&self) -> PortResult<()>;
     /// Returns the OS PID of the underlying ACP child process when still managed by this port.
@@ -847,6 +948,20 @@ pub struct WorktreeLease {
     pub branch_name: String,
     pub base_branch: Option<String>,
     pub worktree_path: PathBuf,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ArchiveBackupOutcome {
+    Missing,
+    Retained {
+        reason: &'static str,
+        branch_name: Option<String>,
+        backup_commit_created: bool,
+    },
+    ReadyToRemove {
+        branch_name: String,
+        backup_commit_created: bool,
+    },
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -1081,6 +1196,8 @@ pub struct ProjectSkillEntry {
     pub id: String,
     pub name: String,
     #[serde(skip_serializing_if = "Option::is_none")]
+    pub display_name: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub description: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub version: Option<String>,
@@ -1175,7 +1292,125 @@ pub trait WorktreePort: Send + Sync {
     ) -> PortResult<WorktreeLease> {
         Err(PortError::capability_unavailable("gitlabCheckout"))
     }
+    /// The real path of a group session's directory, or `None` when it does not exist and
+    /// `create` is false. A path that resolves outside its storage root is refused.
+    fn project_group_dir(
+        &self,
+        _group_root: &str,
+        _session: &SessionId,
+        _create: bool,
+    ) -> PortResult<Option<PathBuf>> {
+        Err(PortError::capability_unavailable("multiRepoProject"))
+    }
+    fn resolve_project_group_local_root(&self, _root: &Path) -> PortResult<ProjectGroupLocalRoot> {
+        Err(PortError::capability_unavailable("multiRepoProject"))
+    }
+    fn inspect_project_group_member(
+        &self,
+        _group_dir: &Path,
+        _dir: &str,
+    ) -> PortResult<ProjectGroupMemberState> {
+        Err(PortError::capability_unavailable("multiRepoProject"))
+    }
+    /// Reuses an existing checkout as it is. Never deletes a branch or a user's file.
+    fn checkout_project_group_member(
+        &self,
+        _group_dir: &Path,
+        _session: &SessionId,
+        _checkout: ProjectGroupCheckout,
+    ) -> PortResult<ProjectGroupWorktree> {
+        Err(PortError::capability_unavailable("multiRepoProject"))
+    }
+    /// Links a member that is not a repository; a real entry of that name is kept and refused.
+    fn link_project_group_member(
+        &self,
+        _group_dir: &Path,
+        _dir: &str,
+        _target: &Path,
+    ) -> PortResult<()> {
+        Err(PortError::capability_unavailable("multiRepoProject"))
+    }
+    /// Reconciles a non-Git project-group member directory link. Returns `true` when the
+    /// member is reachable through a symlink in `group_dir`, or `false` when it should be
+    /// passed as an additional directory instead.
+    fn reconcile_project_group_member_link(
+        &self,
+        group_dir: &Path,
+        dir: &str,
+        target: &Path,
+        additional: bool,
+    ) -> PortResult<bool> {
+        if additional {
+            Ok(false)
+        } else {
+            self.link_project_group_member(group_dir, dir, target)?;
+            Ok(true)
+        }
+    }
     fn release_worktree(&self, lease: &WorktreeLease) -> PortResult<()>;
+    /// Whether `worktree` has an `artifact-cleaned` marker or set-aside local files waiting.
+    fn needs_setup_rerun(&self, _worktree: &Path) -> bool {
+        false
+    }
+    /// Sets aside ignored local files and removes symlinks before a setup rerun.
+    /// Returns `false` when nothing needed to run.
+    fn begin_setup_rerun(&self, _worktree: &Path, _now_ms: u64) -> PortResult<bool> {
+        Ok(false)
+    }
+    /// Restores set-aside local files after a setup rerun; clears the artifact marker only on success.
+    fn finish_setup_rerun(
+        &self,
+        _worktree: &Path,
+        _succeeded: bool,
+        _now_ms: u64,
+    ) -> PortResult<()> {
+        Ok(())
+    }
+    /// Moves set-aside local files (and artifact marker) from an alternate repo-key folder
+    /// (such as TS's `local---<hash>`) into `worktree`'s own sibling folders if absent.
+    fn adopt_held_local_files(
+        &self,
+        _worktree: &Path,
+        _alternate_worktree: &Path,
+    ) -> PortResult<bool> {
+        Ok(false)
+    }
+    /// Verifies containment, repo availability, and named branch, commits any dirty changes
+    /// (keeping repository hooks enabled), and reports whether the worktree is clean and safe to
+    /// remove.
+    fn inspect_and_backup_worktree_for_archive(
+        &self,
+        _worktree: &Path,
+        _session_id: &str,
+    ) -> PortResult<ArchiveBackupOutcome> {
+        Ok(ArchiveBackupOutcome::Retained {
+            reason: "unsupported",
+            branch_name: None,
+            backup_commit_created: false,
+        })
+    }
+    /// Removes an archived session worktree directory after verifying it is still contained,
+    /// clean, and on `expected_branch`, preserving the branch and discarding sibling held/marker
+    /// artifacts.
+    fn remove_archived_worktree(
+        &self,
+        _worktree: &Path,
+        _session_id: &str,
+        _expected_branch: &str,
+    ) -> PortResult<()> {
+        Err(PortError::new(
+            PortErrorKind::CapabilityUnavailable,
+            "Archive worktree removal is not supported by this worktree port",
+        ))
+    }
+    /// Discards sibling `reclaimed/<session_id>*` and `artifact-cleaned/<session_id>` files.
+    fn discard_worktree_local_artifacts(&self, _worktree: &Path) -> PortResult<()> {
+        Ok(())
+    }
+    /// Root directory containing managed `<repo_id>/worktrees/<session_id>` trees, if supported.
+    fn managed_repos_root(&self) -> Option<&Path> {
+        None
+    }
     /// Whether `workdir` has uncommitted or untracked changes that a new fork worktree would not copy.
     fn is_git_workdir_dirty(&self, _workdir: &Path) -> PortResult<bool> {
         Ok(false)
@@ -1279,6 +1514,7 @@ pub trait WorktreePort: Send + Sync {
         _root: &Path,
         _skill_dirs: &[String],
         _known_fingerprint: Option<&str>,
+        _include_display_names: bool,
     ) -> PortResult<ProjectSkillsListing> {
         Ok(ProjectSkillsListing {
             groups: Vec::new(),
@@ -1292,6 +1528,7 @@ pub trait WorktreePort: Send + Sync {
         _known_fingerprint: Option<&str>,
         _data_dir: Option<&Path>,
         _magpie_gateway_url: Option<&str>,
+        _include_display_names: bool,
     ) -> PortResult<ProjectSkillsListing> {
         Ok(ProjectSkillsListing {
             groups: Vec::new(),
@@ -1705,6 +1942,32 @@ pub trait GithubPollerClientPort: Send + Sync {
         head_sha: &str,
         token: Option<&str>,
     ) -> Result<GithubWorkflowRunsSnapshot, GithubPollError>;
+    /// Discovers the newest open and newest merged/closed same-repo PRs for `branch`.
+    fn discover_pull_requests_by_branch(
+        &self,
+        _repository: &str,
+        _branch: &str,
+        _token: Option<&str>,
+    ) -> Result<Vec<GithubPullRequestSnapshot>, GithubPollError> {
+        Ok(Vec::new())
+    }
+    /// Batched branch discovery keyed by branch name. Defaults to sequential calls.
+    fn discover_pull_requests_by_branches(
+        &self,
+        repository: &str,
+        branches: &[String],
+        token: Option<&str>,
+    ) -> Result<std::collections::HashMap<String, Vec<GithubPullRequestSnapshot>>, GithubPollError>
+    {
+        let mut out = std::collections::HashMap::new();
+        for branch in branches {
+            out.insert(
+                branch.clone(),
+                self.discover_pull_requests_by_branch(repository, branch, token)?,
+            );
+        }
+        Ok(out)
+    }
 }
 
 #[derive(Default)]

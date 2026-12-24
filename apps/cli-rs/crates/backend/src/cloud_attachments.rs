@@ -1350,6 +1350,17 @@ impl lody_ports::BackendPort for CloudAttachmentBackendWrapper {
         self.inner.capabilities()
     }
 
+    fn github_worktree_script(
+        &self,
+        workspace: &WorkspaceId,
+        requester: &lody_ports::UserId,
+        repo: &str,
+        phase: &str,
+    ) -> PortResult<Option<serde_json::Value>> {
+        self.inner
+            .github_worktree_script(workspace, requester, repo, phase)
+    }
+
     fn list_github_repositories(
         &self,
         workspace: &WorkspaceId,

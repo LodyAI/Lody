@@ -28,7 +28,10 @@ import {
   getEffectiveSessionActivitySummary,
   resolveSidebarLogicalParentRowId,
 } from './session-list-rows';
-import { MobileLaterSheet } from '../mobile/mobile-later-sheet';
+import { MobileLaterSheet, MobileSectionNameSheet } from '../mobile/mobile-later-sheet';
+import { resolveSessionPinSectionId } from '@/components/pin-section-menu';
+import { useWorkspacePinSectionActions } from '@/hooks/use-pin-section-actions';
+import { useOrganization } from '@/hooks/useOrganization';
 import { isDefaultSessionPin } from '@/lib/sidebar-status-group';
 import {
   useCanManageSessionStatus,
@@ -42,6 +45,7 @@ import {
   Clock,
   Ellipsis,
   Focus,
+  FolderInput,
   FileText,
   Folder,
   GitBranch,
@@ -53,6 +57,8 @@ import {
   LockKeyhole,
   Monitor,
   Pencil,
+  Pin,
+  Plus,
   Search,
   Trash2,
   Unlink,
@@ -262,9 +268,10 @@ import {
   type ConversationTabEntry,
   type ViewerTabEntry,
 } from '@/components/mobile/mobile-session-tab-sheet';
-import type {
-  MobileSessionMenuAction,
-  MobileSessionMenuInfoRow,
+import {
+  MobileSessionMenuSheet,
+  type MobileSessionMenuAction,
+  type MobileSessionMenuInfoRow,
 } from '@/components/mobile/mobile-session-menu-sheet';
 import { SessionShareMobileMenu } from '@/components/sharing/session-share-mobile-menu';
 import { MobileFileViewerDrawer } from '@/components/mobile/mobile-file-viewer-drawer';
@@ -279,6 +286,7 @@ import { SessionFileContentView, type SessionFileSaveViewState } from './session
 import { SessionFileAttachmentPane } from '../ai-gui/session-file-attachment';
 import { SessionFileQuickOpen } from './session-file-quick-open';
 import { PrTabContainer } from './pr-tab-container';
+import { useMachineGitHubPrFallbackMachineId } from '@/hooks/use-machine-github-pr-fallback';
 import {
   canMachineHandleGitLabMrRpc,
   canOpenPrTargetInApp,
@@ -322,7 +330,7 @@ import { isPreviewFocusCaptured } from '@/lib/commands/preview-focus-capture';
 import { useDesktopTabCloser } from '@/lib/desktop-tab-or-window-close';
 import { useSemanticActionRouter } from '@/lib/commands/use-semantic-action-router';
 import type { SemanticActionRouter } from '@/lib/commands/semantic-action-router';
-import { semanticShortcutsFeatureEnabledAtom } from '@/atoms/settings';
+import { prLinkOpenDestinationAtom, semanticShortcutsFeatureEnabledAtom } from '@/atoms/settings';
 import { getBasename } from '@/lib';
 
 import {
@@ -331,6 +339,7 @@ import {
   type SessionFileOpenPathKind,
 } from '@/lib/session-file-open-target';
 import { isSessionMarkdownPath } from '@/lib/session-file-language';
+import { CollapsedSidebarShellFrame } from './collapsed-sidebar-shell-frame';
 import { SessionNotFound } from './session-not-found';
 import { SessionSyncingIndicator } from './session-syncing-indicator';
 import { SessionMobileDiffDrawer, type MobileDiffView } from './session-mobile-diff-drawer';
@@ -349,6 +358,7 @@ import { useOpenSettings } from '@/hooks/use-open-settings';
 import { areStringArraysEqual } from './session-diff-summary';
 import {
   areDiffCommentFocusTargetsEqual,
+  arePathsEquivalent,
   getDiffCommentFocusTargetFromReference,
   type DiffCommentFocusTarget,
 } from './session-conversation-diff-types';
@@ -747,6 +757,8 @@ const MOBILE_FILES_VIEWER_ID = 'mobile-viewer:files';
    conversation) is unreadably cramped at the default ~25% split. Honored only
    when the window is wide enough; see DesktopSessionDetailLayout. */
 const PR_SIDEBAR_MIN_WIDTH_PX = 500;
+/** Minimum readable width when opening code, files, or diff views in the right panel. */
+const CODE_DIFF_SIDEBAR_MIN_WIDTH_PX = 440;
 /** Two device screens side by side need roughly two portrait phones' width. */
 const DEVICE_SPLIT_SIDEBAR_MIN_WIDTH_PX = 720;
 
@@ -1369,9 +1381,6 @@ const SessionDetail = ({
     insideWorkspaceFrame: true,
     includeDesktopWeb: true,
   });
-  // Publish ephemeral "viewing this session" presence (drives the owning
-  // machine's PR poller priority); actively cleared on switch/hide/unmount.
-  usePublishSessionViewing(sessionId);
   const [desktopToolbarContainer, setDesktopToolbarContainer] = useState<HTMLElement | null>(null);
   const chatRefsMap = useRef<
     Map<string, SessionChatInterfaceHandle | DraftSessionChatInterfaceHandle | null>
@@ -1422,6 +1431,9 @@ const SessionDetail = ({
   );
   const [activeSideSessionId, setActiveSideSessionId] = useState<SessionId | null>(
     () => getSidePanelTabSelection(getInitialTabState().sidePanel.activeTabId).activeSideSessionId
+  );
+  usePublishSessionViewing(
+    isSidebarVisible && activeSideSessionId ? activeSideSessionId : sessionId
   );
   const [openedPanelInstances, setOpenedPanelInstances] = useState<SidePanelInstance[]>(
     () => getInitialTabState().sidePanel.instances
@@ -1512,6 +1524,16 @@ const SessionDetail = ({
   const ensureSidePanelTabOrderIncludes = useCallback((tabId: string) => {
     setSidePanelTabOrder((current) => (current.includes(tabId) ? current : [...current, tabId]));
   }, []);
+  const shouldExpandSidebarOnOpenRef = useRef(false);
+  shouldExpandSidebarOnOpenRef.current =
+    !isSidebarOpen ||
+    (activeSidebarTab === null && activeSideSessionId === null && activeViewerTabId === null);
+  const requestSidebarMinWidth = useCallback((minWidthPx: number) => {
+    setSidebarWidthRequest((current) => ({
+      seq: (current?.seq ?? 0) + 1,
+      minWidthPx,
+    }));
+  }, []);
   const activateSidebarTab = useCallback(
     (
       target: string,
@@ -1526,6 +1548,9 @@ const SessionDetail = ({
         ensureSidePanelTabOrderIncludes(tabId);
         selectSidePanelTab(tabId);
         if (reveal) {
+          if ((tabId === 'changes' || tabId === 'files') && shouldExpandSidebarOnOpenRef.current) {
+            requestSidebarMinWidth(CODE_DIFF_SIDEBAR_MIN_WIDTH_PX);
+          }
           revealRightSidebar();
           semanticRouterRef.current?.activate('side-panel');
         }
@@ -1581,6 +1606,7 @@ const SessionDetail = ({
       activeSidebarTab,
       detachedPanels,
       ensureSidePanelTabOrderIncludes,
+      requestSidebarMinWidth,
       revealRightSidebar,
       selectSidePanelTab,
     ]
@@ -1679,6 +1705,7 @@ const SessionDetail = ({
       ? activeOptimisticWorktreeFork.optimisticMeta
       : null);
   const hasHostedGitHub = usePlatformCapability('githubIntegration');
+  const prLinkOpenDestination = useAtomValue(prLinkOpenDestinationAtom);
   const legacyQueryStatus = useGithubWorkspaceStatus(currentWorkspaceId);
   const workspaceRepositories = useGithubWorkspaceQuery(
     cloudOperations.github.getWorkspaceRepositories,
@@ -1726,7 +1753,7 @@ const SessionDetail = ({
       viewerTabs.some(
         (tab) =>
           !workspaceDetachedTabIds.has(tab.id) &&
-          (tab.type === 'file' || tab.type === 'diff') &&
+          ((tab.type === 'file' && !tab.ownerSessionId) || tab.type === 'diff') &&
           (!isMobile || tab.id === activeViewerTabId)
       ),
     [activeViewerTabId, isMobile, viewerTabs, workspaceDetachedTabIds]
@@ -2282,7 +2309,7 @@ const SessionDetail = ({
       fileDiffsByTurn,
     },
   } = useSessionDiffSummary(activeSessionTabId ?? sessionId, {
-    enabled: activeSessionTabId !== null || isEmptyConversation,
+    enabled: activeSessionTabId !== null || activeDraftTab !== null || isEmptyConversation,
     fileProvider: activeSessionFileProvider,
     fileProviderPending: activeSessionDiffOrTreePending,
     refreshChanges: isChangesSidebarActive || mobileDiffState?.view === 'files',
@@ -2294,7 +2321,19 @@ const SessionDetail = ({
   );
 
   // A completed live Changes list supplies the same totals to the composer.
-  const changesDiffStat = liveDiffStat ?? activeSession?.diffStats?.allChange ?? null;
+  // Memoize by primitive counts so live refreshes do not invalidate memoized tabs.
+  const rawChangesDiffStat = liveDiffStat ?? activeSession?.diffStats?.allChange ?? null;
+  const changesDiffStat = useMemo(
+    () =>
+      rawChangesDiffStat
+        ? {
+            add: rawChangesDiffStat.add,
+            del: rawChangesDiffStat.del,
+            ...(rawChangesDiffStat.files !== undefined ? { files: rawChangesDiffStat.files } : {}),
+          }
+        : null,
+    [rawChangesDiffStat?.add, rawChangesDiffStat?.del, rawChangesDiffStat?.files]
+  );
   // Closing the conversation does not close workspace tools. Keep their owner
   // explicit without making the parent an active conversation again.
   const activeBrowserSession = activeDraftTab ? null : (activeTabSession ?? activeSession);
@@ -2539,14 +2578,34 @@ const SessionDetail = ({
       urlPrRepo,
     ]
   );
+  const githubFallbackMachineId = useMachineGitHubPrFallbackMachineId({
+    workspaceId: currentWorkspaceId ?? null,
+    preferredMachineId: activeSessionMachineId,
+  });
+  const canUseGitHubMachinePrRpc = Boolean(githubFallbackMachineId);
   const canUseGitLabMrRpc = canMachineHandleGitLabMrRpc(
     activeSessionMachineId,
     activeTabSessionMachineOnlineStatus,
     sessionMachine
   );
+  const canForceOpenPrTabTarget = useCallback(
+    (target: PrLinkTarget) =>
+      canOpenPrTargetInApp(target, {
+        hasHostedGitHub,
+        canUseGitHubMachinePrRpc,
+        canUseGitLabMrRpc,
+      }),
+    [canUseGitHubMachinePrRpc, canUseGitLabMrRpc, hasHostedGitHub]
+  );
   const canOpenPrTabTarget = useCallback(
-    (target: PrLinkTarget) => canOpenPrTargetInApp(target, { hasHostedGitHub, canUseGitLabMrRpc }),
-    [canUseGitLabMrRpc, hasHostedGitHub]
+    (target: PrLinkTarget) =>
+      canOpenPrTargetInApp(target, {
+        hasHostedGitHub,
+        canUseGitHubMachinePrRpc,
+        canUseGitLabMrRpc,
+        prLinkOpenDestination,
+      }),
+    [canUseGitHubMachinePrRpc, canUseGitLabMrRpc, hasHostedGitHub, prLinkOpenDestination]
   );
 
   const writeSessionUrlTab = useCallback(
@@ -3312,7 +3371,7 @@ const SessionDetail = ({
                 ? {}
                 : {
                     action: {
-                      label: t('sessions.freeTurnLimitUpgrade'),
+                      label: t('billing.upgradeTitle'),
                       onClick: () => {
                         capturePaywallUpgradeClicked(postHog, 'free_session_limit');
                         openSettings('billing');
@@ -4227,6 +4286,9 @@ const SessionDetail = ({
       } else {
         ensureSidePanelTabOrderIncludes(tab.id);
         selectSidePanelTab(tab.id);
+        if ((tab.type === 'diff' || tab.type === 'file') && shouldExpandSidebarOnOpenRef.current) {
+          requestSidebarMinWidth(CODE_DIFF_SIDEBAR_MIN_WIDTH_PX);
+        }
         revealRightSidebar();
         claimCloseTarget();
       }
@@ -4235,6 +4297,7 @@ const SessionDetail = ({
       detachedPanels,
       ensureSidePanelTabOrderIncludes,
       isMobile,
+      requestSidebarMinWidth,
       revealRightSidebar,
       selectSidePanelTab,
     ]
@@ -4578,6 +4641,27 @@ const SessionDetail = ({
     [openChangesDiffWithDestination]
   );
 
+  const handleOpenChangesDiffFromFile = useCallback(
+    (filePath: string, filePaths: string[]) => {
+      if (isMobile) {
+        setMobileFileViewerOpen(false);
+        setFileProviderRequestedByInteraction(true);
+        setMobileDiffState({
+          turnId: 'all-changes',
+          filePaths: getSortedUniqueDiffFilePaths(filePaths),
+          focusFilePath: filePath,
+          focusComment: null,
+          focusRequestSeq: nextFocusRequestSeq(),
+          mode: 'base',
+          view: 'diff',
+        });
+        return;
+      }
+      handleOpenChangesDiff(filePath, filePaths);
+    },
+    [handleOpenChangesDiff, isMobile, nextFocusRequestSeq]
+  );
+
   const handleOpenAllChanges = useCallback(() => {
     setFileProviderRequestedByInteraction(true);
     const filePaths = getSortedUniqueDiffFilePaths(changeFilePaths);
@@ -4612,6 +4696,7 @@ const SessionDetail = ({
     isMobile,
     nextFocusRequestSeq,
   ]);
+  const stableOpenAllChanges = useStableCallback(() => handleOpenAllChanges());
 
   const handleOpenPrTab = useCallback(
     (args: SelectedPrTab) => {
@@ -4633,10 +4718,7 @@ const SessionDetail = ({
           activeSidebarTab === null && activeSideSessionId === null && activeViewerTabId === null;
         const { detached } = activateSidebarTab('pr');
         if (!detached && (!isSidebarOpen || sidebarEmpty)) {
-          setSidebarWidthRequest((current) => ({
-            seq: (current?.seq ?? 0) + 1,
-            minWidthPx: PR_SIDEBAR_MIN_WIDTH_PX,
-          }));
+          requestSidebarMinWidth(PR_SIDEBAR_MIN_WIDTH_PX);
         }
       }
       captureSessionDetailEvent('session/pr_tab_opened', {
@@ -4653,6 +4735,7 @@ const SessionDetail = ({
       isMobile,
       isSidebarOpen,
       replaceSessionUrlPr,
+      requestSidebarMinWidth,
       sessionId,
     ]
   );
@@ -4957,7 +5040,7 @@ const SessionDetail = ({
     void (async () => {
       const resolutions = await Promise.all(
         viewerTabs.map(async (tab) => {
-          if (tab.type !== 'file') {
+          if (tab.type !== 'file' || tab.ownerSessionId) {
             return { tab, next: tab };
           }
 
@@ -5544,7 +5627,7 @@ const SessionDetail = ({
       })),
       ...viewerTabItems.map((tab): SessionSidePanelTabItem => ({
         ...tab,
-        kind: tab.type,
+        kind: tab.type === 'url' ? 'browser' : tab.type,
         closeable: true,
       })),
     ];
@@ -5621,15 +5704,13 @@ const SessionDetail = ({
         return alignSplitPairInTabOrder(reconciled, split);
       });
       handleSidebarTabSelect(draggedTabId);
-      setSidebarWidthRequest((current) => ({
-        seq: (current?.seq ?? 0) + 1,
-        minWidthPx: DEVICE_SPLIT_SIDEBAR_MIN_WIDTH_PX,
-      }));
+      requestSidebarMinWidth(DEVICE_SPLIT_SIDEBAR_MIN_WIDTH_PX);
     },
     [
       detachedPanels.detachedTabIds,
       effectiveSidePanelSplit,
       handleSidebarTabSelect,
+      requestSidebarMinWidth,
       sidePanelTabIds,
     ]
   );
@@ -5948,7 +6029,19 @@ const SessionDetail = ({
 
   const mobileStatusActions = useMobileStatusActions();
   const canManageActiveStatus = useCanManageSessionStatus(activeSession);
+  const workspaceRole = useOrganization().role;
+  const {
+    pinSections: mobilePinSections,
+    canManageSections: canManageMobilePinSections,
+    moveToSection: moveMobileSessionToSection,
+    createSectionAndMove: createMobileSectionAndMove,
+  } = useWorkspacePinSectionActions({
+    enabled: isMobile && Boolean(activeSession && !activeSession.isArchived),
+    workspaceRole,
+  });
   const [mobileLaterSheetOpen, setMobileLaterSheetOpen] = useState(false);
+  const [mobileSectionPickerOpen, setMobileSectionPickerOpen] = useState(false);
+  const [mobileNewSectionOpen, setMobileNewSectionOpen] = useState(false);
 
   // Drafts and pending children can resolve to the parent for display only.
   const canRenameCurrentSession =
@@ -6180,6 +6273,8 @@ const SessionDetail = ({
     const isPersistableViewerTab = (
       tab: ViewerTab
     ): tab is Exclude<ViewerTab, { type: 'attachment' }> =>
+      tab.type !== 'attachment' &&
+      !(tab.type === 'file' && Boolean(tab.ownerSessionId)) &&
       isPersistableSidePanelSelection(tab.type);
     const persistableViewerTabs = viewerTabs.filter(isPersistableViewerTab);
     const persistableActiveViewerTab =
@@ -6191,7 +6286,7 @@ const SessionDetail = ({
         : activeSidebarTab;
     writeStoredLastActiveTabState(sessionId, {
       sessionTabId: persistedSessionTabId,
-      // Attachment tabs are not restored: their payload is message data, not a path.
+      // Attachment and owned-session file tabs are not restored across reloads.
       viewerTab: persistableActiveViewerTab,
       viewerTabs: persistableViewerTabs,
       sidePanel: {
@@ -6409,6 +6504,7 @@ const SessionDetail = ({
     (effectiveActiveSideSessionId
       ? getSideSessionPanelTabId(effectiveActiveSideSessionId)
       : activeSidebarTab);
+
   const activeSidePanelTabIdRef = useRef(activeSidePanelTabId);
   activeSidePanelTabIdRef.current = activeSidePanelTabId;
 
@@ -6933,7 +7029,7 @@ const SessionDetail = ({
       list.push({
         id: v.id,
         label: v.label,
-        kind: v.type,
+        kind: v.type === 'url' ? 'browser' : v.type,
         active:
           v.type === 'file'
             ? mobileFileViewerOpen && mobileFileViewerTabId === v.id
@@ -7241,15 +7337,6 @@ const SessionDetail = ({
   }, [mobileSurfaceResolved, sessionId, onMobilePresented]);
   const detachedPanelBridgeRef = useRef<DetachedPanelWindowBridge | null>(null);
 
-  if (sessionPresenceState === 'loading') {
-    return (
-      <LoadingPlaceholder
-        title={t('sessions.route.loadingTitle', 'Loading session')}
-        description={t('sessions.route.loadingDescription', 'Preparing conversation history.')}
-      />
-    );
-  }
-
   if (sessionPresenceState === 'not-found') {
     return (
       <div {...stylex.props(detailStyles.rootFill)} data-window-session-ready={sessionId}>
@@ -7258,12 +7345,27 @@ const SessionDetail = ({
     );
   }
 
-  if (!activeSession) {
+  if (sessionPresenceState === 'loading' || !activeSession) {
+    const isReconnecting = controlConnectionState === 'reconnecting';
     return (
-      <LoadingPlaceholder
-        title={t('sessions.route.loadingTitle', 'Loading session')}
-        description={t('sessions.route.loadingDescription', 'Preparing conversation history.')}
-      />
+      <CollapsedSidebarShellFrame>
+        <LoadingPlaceholder
+          variant="content"
+          title={
+            isReconnecting
+              ? t('sessions.route.reconnectingTitle', 'Reconnecting…')
+              : t('sessions.route.loadingTitle', 'Loading session')
+          }
+          description={
+            isReconnecting
+              ? t(
+                  'sessions.route.reconnectingDescription',
+                  'Waiting for the workspace connection before loading this session.'
+                )
+              : t('sessions.route.loadingDescription', 'Preparing conversation history.')
+          }
+        />
+      </CollapsedSidebarShellFrame>
     );
   }
 
@@ -7375,6 +7477,7 @@ const SessionDetail = ({
     active = true,
     overrides?: {
       onOpenFile?: (filePath: string, options?: SessionDetailOpenFileOptions) => void;
+      onOpenChangesDiff?: (filePath: string, filePaths: string[]) => void;
     }
   ) =>
     tab.type === 'attachment' ? (
@@ -7431,6 +7534,15 @@ const SessionDetail = ({
         }
         onToggleVisualAnnotationInChat={(reference) =>
           handleTogglePreviewAnnotationInChat(activeSession.id, reference)
+        }
+        onOpenDiff={
+          changeFilePaths.some((changedPath) => arePathsEquivalent(changedPath, tab.filePath))
+            ? (targetPath) =>
+                (overrides?.onOpenChangesDiff ?? handleOpenChangesDiffFromFile)(
+                  targetPath,
+                  changeFilePaths
+                )
+            : undefined
         }
         onOpenFile={(target) => {
           const openOptions: SessionDetailOpenFileOptions = {
@@ -7669,6 +7781,23 @@ const SessionDetail = ({
           });
         }
       }
+      const canMoveMobileToSection = Boolean(
+        activeSession &&
+        !activeSession.isArchived &&
+        !activeSession.parentSessionId &&
+        canManageMobilePinSections &&
+        (canManageActiveStatus ||
+          (activeSession.settledAt == null && activeSession.snoozedUntil == null))
+      );
+      if (canMoveMobileToSection) {
+        mobileMenuActions.push({
+          id: 'move-to-section',
+          icon: <FolderInput {...stylex.props(detailStyles.icon14)} />,
+          label: t('sidebar.pinSections.moveToSection', 'Move to Section'),
+          onClick: () => setMobileSectionPickerOpen(true),
+          separatorBefore: !(activeStatusTier && canManageActiveStatus),
+        });
+      }
       if (canRenameCurrentSession) {
         mobileMenuActions.push({
           id: 'rename',
@@ -7846,8 +7975,13 @@ const SessionDetail = ({
       // `MobileWorkspaceStack` (this renders inside its Vaul right-drawer), so
       // here we only need the session's own flex column.
       <PrLinkProvider
-        onOpenPrTab={hasHostedGitHub || canUseGitLabMrRpc ? handleOpenPrTab : undefined}
+        onOpenPrTab={
+          hasHostedGitHub || canUseGitHubMachinePrRpc || canUseGitLabMrRpc
+            ? handleOpenPrTab
+            : undefined
+        }
         canOpenPrTab={canOpenPrTabTarget}
+        canForceOpenPrTab={canForceOpenPrTabTarget}
       >
         <div
           {...stylex.props(
@@ -7904,6 +8038,68 @@ const SessionDetail = ({
             nowMs={getServerNow()}
             onPick={(until) => mobileStatusActions.snooze(activeSession.id, until)}
           />
+          {!activeSession.isArchived ? (
+            <>
+              <MobileSessionMenuSheet
+                open={mobileSectionPickerOpen}
+                onOpenChange={setMobileSectionPickerOpen}
+                title={t('sidebar.pinSections.moveToSection', 'Move to Section')}
+                infoRows={[]}
+                actions={(() => {
+                  const currentSectionId = resolveSessionPinSectionId(
+                    activeSession,
+                    mobilePinSections
+                  );
+                  return [
+                    {
+                      id: 'section:default',
+                      icon: <Pin {...stylex.props(detailStyles.icon14)} />,
+                      label: t('chat.mobileHome.groupLabels.pinned', 'Pinned'),
+                      disabled: currentSectionId === null,
+                      onClick: () => {
+                        void moveMobileSessionToSection(activeSession.id, null).catch(
+                          mobileStatusActions.report
+                        );
+                      },
+                    },
+                    ...mobilePinSections.map((section) => ({
+                      id: `section:${section.id}`,
+                      icon: <FolderInput {...stylex.props(detailStyles.icon14)} />,
+                      label: section.name,
+                      disabled: currentSectionId === section.id,
+                      onClick: () => {
+                        void moveMobileSessionToSection(activeSession.id, section.id).catch(
+                          mobileStatusActions.report
+                        );
+                      },
+                    })),
+                    ...(canManageMobilePinSections
+                      ? [
+                          {
+                            id: 'section:new',
+                            icon: <Plus {...stylex.props(detailStyles.icon14)} />,
+                            label: t('sidebar.pinSections.newSection', 'New Section…'),
+                            onClick: () => setMobileNewSectionOpen(true),
+                            separatorBefore: true,
+                          },
+                        ]
+                      : []),
+                  ];
+                })()}
+              />
+              <MobileSectionNameSheet
+                open={mobileNewSectionOpen}
+                onOpenChange={setMobileNewSectionOpen}
+                heading={t('sidebar.pinSections.createTitle', 'New Section')}
+                initialName=""
+                onSubmit={(name) => {
+                  void createMobileSectionAndMove(activeSession.id, name).catch(
+                    mobileStatusActions.report
+                  );
+                }}
+              />
+            </>
+          ) : null}
           <SessionShareMobileMenu
             key={`${currentWorkspaceId}:${activeTabSessionId}`}
             workspaceId={currentWorkspaceId}
@@ -8025,6 +8221,8 @@ const SessionDetail = ({
                     parentSession={activeSession}
                     isRepoPublic={activeSessionLinkedRepo?.isPublic}
                     isRepoLinked={activeSessionIsRepoLinked}
+                    changesDiffStat={changesDiffStat}
+                    onOpenAllChanges={stableOpenAllChanges}
                     commandsEnabled={isActive}
                     onDraftChange={handleDraftChange}
                     onSendDraft={handleSendDraft}
@@ -8731,8 +8929,8 @@ const SessionDetail = ({
     </div>
   );
   const defaultSizes = showFixedSidePanelBody
-    ? { main: 75, sidebar: 25 }
-    : { main: 60, sidebar: 40 };
+    ? { main: 64, sidebar: 36 }
+    : { main: 56, sidebar: 44 };
 
   // The hidden sidebar's own header controls: Toggle, Back and Forward.
   const leftSidebarExpandButton = isLeftSidebarHidden ? (
@@ -8919,6 +9117,8 @@ const SessionDetail = ({
               parentSession={activeSession}
               isRepoPublic={activeSessionLinkedRepo?.isPublic}
               isRepoLinked={activeSessionIsRepoLinked}
+              changesDiffStat={changesDiffStat}
+              onOpenAllChanges={stableOpenAllChanges}
               commandsEnabled={isActive}
               onDraftChange={handleDraftChange}
               onSendDraft={handleSendDraft}
@@ -9030,7 +9230,10 @@ const SessionDetail = ({
           displayedViewerTab,
           stylex.props(detailStyles.rootFill).className,
           true,
-          { onOpenFile: handlers.openInThisWindow }
+          {
+            onOpenFile: handlers.openInThisWindow,
+            onOpenChangesDiff: handlers.openChangesDiffInThisWindow,
+          }
         );
       }
       const sideSessionId = parseSideSessionPanelTabId(entry.tabId);
@@ -9070,6 +9273,7 @@ const SessionDetail = ({
           activeSessionFileProviderPending,
           activeSessionFileProviderMessage,
           activeSessionCodeCollabFiles.role,
+          changeFilePaths,
           visualAnnotationReferenceKeysBySession[activeSession.id],
           closedConversationIds.has(activeSession.id),
         ];
@@ -9260,8 +9464,13 @@ const SessionDetail = ({
 
   return (
     <PrLinkProvider
-      onOpenPrTab={hasHostedGitHub || canUseGitLabMrRpc ? handleOpenPrTab : undefined}
+      onOpenPrTab={
+        hasHostedGitHub || canUseGitHubMachinePrRpc || canUseGitLabMrRpc
+          ? handleOpenPrTab
+          : undefined
+      }
       canOpenPrTab={canOpenPrTabTarget}
+      canForceOpenPrTab={canForceOpenPrTabTarget}
     >
       <div
         ref={desktopActionRootRef}

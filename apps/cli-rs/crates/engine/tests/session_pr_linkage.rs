@@ -147,3 +147,124 @@ fn child_tabs_inherit_owner_pr_linkage_without_writing_it_to_child_meta() {
         .expect("child fields");
     assert_eq!(child_fields.get("pullRequests"), Some(&json!([])));
 }
+
+#[test]
+fn pr_poll_projection_keeps_discovery_sessions_and_ignores_base_branch_only() {
+    let mid = MachineId("m1".into());
+    let uid = UserId("u1".into());
+    let hub = LoroEngineHub::in_memory(mid.clone());
+    let engine = RepoEngineClient::new(hub.clone());
+    let ws = WorkspaceId("ws-pr-discover".into());
+    let seed = |sid: &str, val: Value| {
+        engine
+            .upsert_session_meta(&snapshot(
+                &ws,
+                &SessionId(sid.into()),
+                &mid,
+                &uid,
+                Vec::new(),
+            ))
+            .unwrap();
+        let map: BTreeMap<String, Value> = val
+            .as_object()
+            .unwrap()
+            .iter()
+            .map(|(k, v)| (k.clone(), v.clone()))
+            .collect();
+        DataPlaneSyncPort::update_loro_session_meta_fields(&*hub, &ws, sid, &map).unwrap();
+    };
+
+    seed(
+        "gh-branch-only",
+        json!({
+            "machineId": "m1",
+            "userId": "u1",
+            "branchName": "feat/discover-gh",
+            "baseBranch": "main",
+            "project": { "kind": "github", "repoFullName": "acme/widget" }
+        }),
+    );
+    seed(
+        "proj-group",
+        json!({
+            "machineId": "m1",
+            "userId": "u1",
+            "baseBranch": "main",
+            "projectRun": {
+                "members": {
+                    "api": {
+                        "branch": "feat/api-mr",
+                        "remoteRepo": {
+                            "provider": "gitlab",
+                            "baseUrl": "https://gitlab.example.com/",
+                            "repoPath": "grp/api"
+                        }
+                    },
+                    "web": {
+                        "branch": "feat/web-pr",
+                        "src": { "kind": "github", "repoFullName": "acme/web" }
+                    },
+                    "no-branch": {
+                        "baseBranch": "main",
+                        "src": { "kind": "github", "repoFullName": "acme/skip" }
+                    }
+                }
+            }
+        }),
+    );
+    seed(
+        "base-only",
+        json!({
+            "machineId": "m1",
+            "userId": "u1",
+            "baseBranch": "main",
+            "project": { "kind": "github", "repoFullName": "acme/widget" }
+        }),
+    );
+    seed(
+        "local-branch",
+        json!({
+            "machineId": "m1",
+            "userId": "u1",
+            "branchName": "feat/local-mr",
+            "project": { "kind": "local", "localProjectId": "lp-1" }
+        }),
+    );
+
+    let rows = DataPlaneSyncPort::list_machine_pr_poll_sessions(&*hub, &ws, "m1")
+        .unwrap()
+        .expect("projection");
+    let ids: Vec<&str> = rows.iter().map(|r| r.session_id.0.as_str()).collect();
+    assert_eq!(ids, vec!["gh-branch-only", "local-branch", "proj-group"]);
+
+    let gh = rows
+        .iter()
+        .find(|r| r.session_id.0 == "gh-branch-only")
+        .unwrap();
+    assert_eq!(gh.discovery_repos.len(), 1);
+    assert_eq!(gh.discovery_repos[0].provider, "github");
+    assert_eq!(gh.discovery_repos[0].repo_path, "acme/widget");
+    assert_eq!(gh.discovery_repos[0].branch, "feat/discover-gh");
+
+    let grp = rows
+        .iter()
+        .find(|r| r.session_id.0 == "proj-group")
+        .unwrap();
+    assert_eq!(grp.discovery_repos.len(), 2);
+    let api = grp
+        .discovery_repos
+        .iter()
+        .find(|r| r.member_id.as_deref() == Some("api"))
+        .unwrap();
+    assert_eq!(api.provider, "gitlab");
+    assert_eq!(api.base_url, "https://gitlab.example.com");
+    assert_eq!(api.repo_path, "grp/api");
+    assert_eq!(api.branch, "feat/api-mr");
+
+    let local = rows
+        .iter()
+        .find(|r| r.session_id.0 == "local-branch")
+        .unwrap();
+    assert_eq!(local.local_project_id.as_deref(), Some("lp-1"));
+    assert_eq!(local.discovery_branch.as_deref(), Some("feat/local-mr"));
+}

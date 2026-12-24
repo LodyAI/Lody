@@ -20,6 +20,11 @@ export type ViewerTab =
       readonly endLine?: number;
       readonly focusRequestSeq?: number;
       readonly htmlPreviewRequestSeq?: number;
+      /**
+       * Project mode: opened from a conversation hosted in the panel, read from
+       * that conversation's own workspace. Never persisted.
+       */
+      readonly ownerSessionId?: SessionId;
     }
   | {
       readonly id: string;
@@ -79,9 +84,7 @@ export function groupSidePanelVisualSlots<T>(
   split: SidePanelTabSplit | null
 ): SidePanelVisualSlot<T>[] {
   const byId = new Map(items.map((item) => [getId(item), item]));
-  const effectiveSplit = split
-    ? getEffectiveSidePanelTabSplit(split, items.map(getId))
-    : null;
+  const effectiveSplit = split ? getEffectiveSidePanelTabSplit(split, items.map(getId)) : null;
   const slots: SidePanelVisualSlot<T>[] = [];
   let emittedSplit = false;
   for (const item of items) {
@@ -308,10 +311,7 @@ export function resolveSidePanelDropIntent(args: {
 
   if (detachable) {
     const outsideViewport =
-      pointerX < 0 ||
-      pointerY < 0 ||
-      pointerX > viewport.width ||
-      pointerY > viewport.height;
+      pointerX < 0 || pointerY < 0 || pointerX > viewport.width || pointerY > viewport.height;
     const verticalDistance =
       pointerY < barRect.top
         ? barRect.top - pointerY
@@ -359,7 +359,8 @@ export function resolveSidePanelDropIntent(args: {
         const middle = (slot.left + slot.right) / 2;
         return {
           kind: 'split',
-          split: pointerX < middle ? [draggedSplittableId, slot.id] : [slot.id, draggedSplittableId],
+          split:
+            pointerX < middle ? [draggedSplittableId, slot.id] : [slot.id, draggedSplittableId],
         };
       }
     }
@@ -396,13 +397,9 @@ export function isSameDropIntent(a: SidePanelTabDropIntent, b: SidePanelTabDropI
     case 'detach':
       return b.kind === 'detach' && a.tabId === b.tabId;
     case 'reorder':
-      return (
-        b.kind === 'reorder' && a.tabId === b.tabId && a.targetSlotIndex === b.targetSlotIndex
-      );
+      return b.kind === 'reorder' && a.tabId === b.tabId && a.targetSlotIndex === b.targetSlotIndex;
     case 'unsplit':
-      return (
-        b.kind === 'unsplit' && a.tabId === b.tabId && a.targetSlotIndex === b.targetSlotIndex
-      );
+      return b.kind === 'unsplit' && a.tabId === b.tabId && a.targetSlotIndex === b.targetSlotIndex;
     case 'split':
       return b.kind === 'split' && a.split[0] === b.split[0] && a.split[1] === b.split[1];
   }

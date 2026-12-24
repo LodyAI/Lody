@@ -535,7 +535,7 @@ function RowBody(props: MessageQueueRowProps & { imageBlocks: QueuedImageBlock[]
             (props.roomy || props.touch) && queueRowStyles.roomySender,
             dim
           )}
-          title={item.userName}
+          title={externalAuthor?.kind === 'agent' ? undefined : item.userName}
         >
           {senderAvatar}
         </span>

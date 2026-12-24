@@ -427,8 +427,8 @@ pub(crate) async fn authorize_e2ee_ts_schedule_run(
         if gateway
             .authorize_schedule_signer(
                 workspace_id,
-                &trust_state,
-                &device,
+                expected_genesis_hex,
+                &record.signer_device_id,
                 local_project_id.as_ref(),
             )
             .await

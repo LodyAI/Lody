@@ -24,6 +24,8 @@ import type {
 } from '@lody/shared';
 import type { FileDownloadRequest, FileDownloadResponse } from '@lody/shared';
 import type {
+  MachineMemoryRepoRequest,
+  MachineMemoryRepoResponse,
   MemoryProviderRequest,
   MemoryProviderResponse,
   ProjectProbeLocalMemberResult,
@@ -938,6 +940,10 @@ export type WorkspaceRuntime = {
     machineId: MachineId,
     request: MemoryProviderRequest
   ) => Promise<MemoryProviderResponse>;
+  requestMemoryRepo: (
+    machineId: MachineId,
+    request: MachineMemoryRepoRequest
+  ) => Promise<MachineMemoryRepoResponse>;
   requestMachineAgentConfig: (
     machineId: MachineId,
     operation: import('@lody/shared').AgentConfigControlOperation

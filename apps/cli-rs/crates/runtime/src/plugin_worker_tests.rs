@@ -484,6 +484,7 @@ rl.on('line', (line) => {{
                 true,
                 &plaintext_root,
                 None,
+                None,
                 "plugin/catalog",
                 &json!({}),
             )
@@ -511,6 +512,7 @@ rl.on('line', (line) => {{
                 "u-1",
                 true,
                 &enc_root,
+                None,
                 None,
                 "plugin/control",
                 &json!({ "action": "enable", "pluginId": "instabox" }),

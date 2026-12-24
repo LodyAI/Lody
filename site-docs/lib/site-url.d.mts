@@ -1,5 +1,7 @@
 export const SITE_URL: string;
 export const APP_OWNED_PATHS: readonly string[];
+export function mdxSlug(relative: string): string;
+export function isBlogGuideSource(relative: string): boolean;
 export function pageHref(href: string): string;
 export function isAppOwnedHref(href: string | undefined): boolean;
 export function appOwnedRel(href: string | undefined, rel?: string): string | undefined;

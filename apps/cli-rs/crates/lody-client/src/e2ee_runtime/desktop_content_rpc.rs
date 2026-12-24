@@ -10,12 +10,14 @@
 //!   `epoch`, and `targetSigner` (re-sealing automatically on epoch mismatch).
 
 use super::desktop_lifecycle::{map_desktop_runtime_err, validate_workspace_id};
+use super::desktop_private::pending;
 use super::{LoroE2eeRuntimeEngine, REPLY_SCHEMA_VERSION};
 use crate::e2ee::ClientE2eeEngine;
 use crate::e2ee_endpoints::E2eeConvexEndpoint;
 use crate::util::{decode_hex_32, optional_str, random_bytes, require_str};
 use base64::Engine as _;
 use base64::engine::general_purpose::{STANDARD as B64_STD, URL_SAFE_NO_PAD};
+use lody_core::e2ee::private_session::{FrameScope, Keyring, PrivateError, private_resource};
 use lody_core::e2ee::rpc_secret::{
     E2EE_CODE_COLLAB_V3_MAX_ENVELOPE_BYTES, E2EE_CODE_COLLAB_V3_MAX_SEALED_FRAME_BYTES,
     E2eeRpcLane, e2ee_code_collab_v3_sealed_envelope_bytes, e2ee_rpc_policy,
@@ -582,6 +584,29 @@ impl LoroE2eeRuntimeEngine {
         let (signer, _) = parse_p384_signing_key(p384.private_scalar())
             .map_err(|_| PortError::new(PortErrorKind::Internal, "e2ee_crypto-failed"))?;
         let nonce = random_bytes::<24>()?;
+        let plaintext = if let Some((id, control)) = private_resource(&resource) {
+            let view = self
+                .load_verified_ledger_view_for_desktop(workspace_id, genesis)
+                .await?;
+            let keys = self.private_ring(workspace_id, &custody, &view, id, control, true)?;
+            keys.authorize_author(&view, &custody.device_id)
+                .map_err(|_| pending())?;
+            Zeroizing::new(
+                keys.seal(
+                    FrameScope {
+                        genesis: &genesis,
+                        epoch,
+                        resource: &resource,
+                        purpose,
+                    },
+                    &epoch_key,
+                    &plaintext,
+                )
+                .map_err(|_| pending())?,
+            )
+        } else {
+            plaintext
+        };
         let sealed = seal_content_v1_with_nonce(
             &content_key,
             &genesis,
@@ -645,14 +670,23 @@ impl LoroE2eeRuntimeEngine {
         let additional_data = decode_b64_field(payload, "additionalDataB64")?;
 
         let custody = self
-            .unseal_workspace_custody_checked(workspace_id, None, false)
+            .unseal_workspace_custody_checked(
+                workspace_id,
+                None,
+                private_resource(&resource).is_some(),
+            )
             .await?;
         let genesis = custody.scope.group_id;
         let ledger_view = self
             .load_verified_ledger_view_for_desktop(workspace_id, genesis)
             .await?;
 
-        let (plaintext, _meta) = open_content_v1(
+        let private = private_resource(&resource)
+            .map(|(id, control)| {
+                self.private_ring(workspace_id, &custody, &ledger_view, id, control, false)
+            })
+            .transpose()?;
+        let (plaintext, meta) = open_content_v1(
             &sealed,
             &genesis,
             &resource,
@@ -664,6 +698,17 @@ impl LoroE2eeRuntimeEngine {
             },
             &additional_data,
             |_epoch, signer_device_id| {
+                if let Some(keys) = &private
+                    && (keys
+                        .authorize_author(&ledger_view, signer_device_id)
+                        .is_err()
+                        || is_snapshot && !ledger_view.content_permissions(signer_device_id).0)
+                {
+                    return Err(ContentError {
+                        kind: ContentErrorKind::Unauthorized,
+                        message: "unauthorized private author".into(),
+                    });
+                }
                 let signing_pk = ledger_view
                     .historical_device_signing_key(signer_device_id)
                     .ok_or_else(|| ContentError {
@@ -690,7 +735,37 @@ impl LoroE2eeRuntimeEngine {
             },
         )
         .map_err(map_content_open_err)?;
-        let plaintext = Zeroizing::new(plaintext);
+        let plaintext = if let Some(keys) = private {
+            let epoch_key = custody
+                .open_epoch_by_number(meta.epoch)?
+                .ok_or_else(pending)?;
+            let open = |keys: &Keyring| {
+                keys.open(
+                    FrameScope {
+                        genesis: &genesis,
+                        epoch: meta.epoch,
+                        resource: &resource,
+                        purpose,
+                    },
+                    &epoch_key,
+                    &plaintext,
+                )
+            };
+            match open(&keys) {
+                Err(PrivateError::MissingKey) => {
+                    let Some((id, false)) = private_resource(&resource) else {
+                        return Err(pending());
+                    };
+                    let refreshed = self
+                        .refresh_private_ring(workspace_id, &custody, &ledger_view, id)
+                        .await?;
+                    open(&refreshed).map_err(|_| pending())?
+                }
+                result => result.map_err(|_| pending())?,
+            }
+        } else {
+            Zeroizing::new(plaintext)
+        };
         Ok(json!({
             "plaintextB64": B64_STD.encode(&*plaintext),
         }))

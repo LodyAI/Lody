@@ -49,6 +49,10 @@ pub(crate) fn is_sorbet_rpc_method(method: &str) -> bool {
             | "sorbet/models-list"
             | "sorbet/host-settings-get"
             | "sorbet/host-settings-update"
+            | "sorbet/plugins-scan"
+            | "sorbet/plugins-config-get"
+            | "sorbet/plugins-config-update"
+            | "sorbet/plugins-entry-configure"
     )
 }
 
@@ -1061,12 +1065,20 @@ pub(crate) fn dispatch_plaintext_streams_rpc(
                 success: bool,
             }
             verify_optional_requested_by_user_id(params, &rpc_host.local_user_id)?;
-            let config_id = params.get("configId").and_then(Value::as_str).unwrap_or("");
+            let config_id = params
+                .get("configId")
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .trim();
+            let success = rpc_host
+                .service
+                .refresh_provider_rate_limits(&caller, ws, config_id)
+                .unwrap_or(false);
             serialize_wire_value(ProviderRateLimitsRefreshResponse {
                 kind: "machine/provider-rate-limits-refresh_response",
                 machine_id: &rpc_host.machine_id,
                 config_id,
-                success: true,
+                success,
             })
         }
         "machine/git-host-control" => {

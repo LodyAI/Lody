@@ -204,6 +204,34 @@ pub struct CloudScheduleAlarmDeleteRequest {
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
+pub struct WorkspaceUserProfile {
+    pub id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub name: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub email: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub github_login: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub github_account_id: Option<String>,
+}
+
+/// Result of a per-command managed GitHub credential candidate lookup.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum GithubCredentialCandidate {
+    Available {
+        token: String,
+        token_source: String,
+        expires_at_ms: Option<u64>,
+    },
+    Unavailable {
+        reason: String,
+    },
+    RepoNotLinked,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
 pub struct CloudScheduleAlarmDeleteResult {
     pub deleted: bool,
 }
@@ -248,6 +276,27 @@ pub trait ControlPlanePort: Send + Sync {
         machine_id: &MachineId,
     ) -> PortResult<()>;
     fn mint_streams_sync_token(&self, workspace_id: &WorkspaceId) -> PortResult<StreamsSyncToken>;
+    /// Requests a per-command managed GitHub credential candidate (`personal` or `app`).
+    #[allow(clippy::too_many_arguments)]
+    fn issue_github_credential_candidate(
+        &self,
+        _workspace_id: &WorkspaceId,
+        _repo_full_name: &str,
+        _requester_user_id: &UserId,
+        _machine_id: &MachineId,
+        _credential_source: &str,
+        _invalidated_personal_token: Option<&str>,
+    ) -> PortResult<GithubCredentialCandidate> {
+        Err(PortError::capability_unavailable("scm_integration"))
+    }
+    /// Resolves a workspace member's profile (name, email, GitHub login/account ID) for commit identity.
+    fn resolve_workspace_user_profile(
+        &self,
+        _workspace_id: &WorkspaceId,
+        _user_id: &UserId,
+    ) -> PortResult<Option<WorkspaceUserProfile>> {
+        Ok(None)
+    }
     fn verify_session_history_read(
         &self,
         workspace_id: &WorkspaceId,
@@ -265,6 +314,11 @@ pub trait ControlPlanePort: Send + Sync {
     /// Reports whether a locally verifiable login credential is active without forcing
     /// network discovery I/O (`None` when unspecified by the backend adapter).
     fn has_authenticated_session(&self) -> Option<bool> {
+        None
+    }
+    /// Returns the locally cached authenticated login account user ID without network I/O,
+    /// or `None` when unknown / unauthenticated.
+    fn cached_authenticated_user_id(&self) -> Option<UserId> {
         None
     }
     /// Returns the currently authenticated login account user ID from the control-plane
@@ -411,6 +465,23 @@ pub struct GithubReadCredential {
     pub token: String,
 }
 
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SessionUsageReport {
+    pub workspace_id: String,
+    pub session_id: String,
+    pub acp_session_id: String,
+    pub user_id: String,
+    pub machine_id: String,
+    pub cli_type: String,
+    pub usage: serde_json::Value,
+    pub model_usage: serde_json::Map<String, serde_json::Value>,
+}
+
+pub trait UsageReportingPort: Send + Sync {
+    fn upsert_session_usage(&self, report: &SessionUsageReport) -> PortResult<bool>;
+}
+
 pub trait BackendPort: Send + Sync {
     /// Check membership and the exact enabled repository before preparing a new checkout.
     /// Catalog-only backends retain their existing host Git transport.
@@ -446,6 +517,18 @@ pub trait BackendPort: Send + Sync {
         Err(PortError::capability_unavailable("githubRepositoryCatalog"))
     }
 
+    /// The shared `setup` or `cleanup` script configuration of an enabled repository. Only the
+    /// worktree script runner may ask; discovery never exposes scripts.
+    fn github_worktree_script(
+        &self,
+        _workspace: &WorkspaceId,
+        _requester: &UserId,
+        _repo: &str,
+        _phase: &str,
+    ) -> PortResult<Option<serde_json::Value>> {
+        Err(PortError::capability_unavailable("githubRepositoryCatalog"))
+    }
+
     fn profile(&self) -> &BackendProfile;
     fn capabilities(&self) -> &CapabilitySet {
         &self.profile().discovery.capabilities
@@ -466,6 +549,12 @@ pub trait BackendPort: Send + Sync {
     fn cloud_attachment_upload(
         &self,
     ) -> Option<&dyn crate::attachments::CloudAttachmentUploadPort> {
+        None
+    }
+    fn notifications(&self) -> Option<&dyn crate::notifications::CloudNotificationPort> {
+        None
+    }
+    fn usage_reporting(&self) -> Option<&dyn UsageReportingPort> {
         None
     }
 }

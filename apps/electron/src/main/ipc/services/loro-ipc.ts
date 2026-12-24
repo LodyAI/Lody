@@ -7,6 +7,8 @@ export class LoroIpc extends ProductWindowIpcService {
 
   @IpcMethod()
   async isConnected() {
-    return getIpcServiceDeps().loroDataPlaneRelay.isConnected()
+    const deps = getIpcServiceDeps()
+    if (deps.appServerRuntime?.isActive) return false
+    return deps.loroDataPlaneRelay.isConnected()
   }
 }

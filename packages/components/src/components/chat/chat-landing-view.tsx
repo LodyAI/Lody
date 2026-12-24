@@ -219,6 +219,8 @@ export interface ChatLandingViewProps {
   navRootRef?: Ref<HTMLDivElement>;
   /** Mention source for @ / # input enhancement */
   mentionSource?: MentionProjectSource;
+  /** Controls which Bots appear in `@` mentions on this landing composer. */
+  botMentionScope?: import('@lody/shared').BotMentionScope;
   /** Available slash commands for / mention */
   availableCommands?: AcpCommandSummary[];
   /** Selected ACP provider — filters the `$` skill mention to its skill dirs.
@@ -390,6 +392,7 @@ export function ChatLandingView({
   promptId: promptIdProp,
   navRootRef,
   mentionSource,
+  botMentionScope = 'none',
   availableCommands,
   skillAgent,
   title,
@@ -682,6 +685,7 @@ export function ChatLandingView({
         tone={tone}
         variant={isMobile ? 'landing' : isDialogLayout ? 'modal' : 'session'}
         mentionSource={mentionSource}
+        botMentionScope={botMentionScope}
         availableCommands={availableCommands}
         skillAgent={skillAgent}
         promptId={promptId}

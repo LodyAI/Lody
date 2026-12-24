@@ -97,6 +97,9 @@ fn spawn_remote_catalog_refresh(
     cancel: CancellationToken,
     tracker: &TaskTracker,
 ) {
+    if context.bridge.paired_workspace().is_some() {
+        return;
+    }
     drop(tracker.spawn(async move {
         let mut ticker = tokio::time::interval(REMOTE_CATALOG_REFRESH_INTERVAL);
         ticker.tick().await;
@@ -170,6 +173,8 @@ pub struct DaemonRunMetadata {
     pub data_plane_socket_path: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub terminal_socket_path: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub paired_workspace: Option<String>,
 }
 
 impl DaemonRunMetadata {
@@ -386,6 +391,25 @@ async fn handle_session_control(
                 .and_then(Value::as_bool)
                 .unwrap_or(false);
 
+            let title = payload
+                .get("title")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(ToOwned::to_owned);
+            let mode_id = acp_cfg
+                .and_then(|c| c.get("modeId"))
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(ToOwned::to_owned);
+            let model_id = acp_cfg
+                .and_then(|c| c.get("modelId"))
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(ToOwned::to_owned);
+
             let cmd = AppCommand::CreateSession {
                 workspace_id,
                 session_id,
@@ -397,6 +421,9 @@ async fn handle_session_control(
                 custom_acp,
                 mcp_server_ids: lody_ports::read_turn_mcp_server_ids(acp_cfg),
                 prompt,
+                title,
+                mode_id,
+                model_id,
             };
             let res = tokio::task::spawn_blocking(move || service.execute(&caller, cmd)).await;
             match res {
@@ -559,6 +586,7 @@ async fn handle_session_control(
                     selected_option_id,
                     cancelled,
                     notes: None,
+                    meta: outcome_obj.and_then(|o| o.get("_meta")).cloned(),
                 },
             };
             let res = tokio::task::spawn_blocking(move || service.execute(&caller, cmd)).await;
@@ -820,14 +848,24 @@ async fn handle_session_control(
                 .get("configId")
                 .and_then(Value::as_str)
                 .unwrap_or("")
+                .trim()
                 .to_string();
+            let cid = config_id.clone();
+            let ws = workspace_id.clone();
+            let success = tokio::task::spawn_blocking(move || {
+                service
+                    .refresh_provider_rate_limits(&caller, &ws, &cid)
+                    .unwrap_or(false)
+            })
+            .await
+            .unwrap_or(false);
             session_control_ok(
                 &headers,
                 &[json!({
                     "type": "machine/provider-rate-limits-refresh_response",
                     "machineId": st.machine_id,
                     "configId": config_id,
-                    "success": true,
+                    "success": success,
                 })],
             )
         }
@@ -1723,6 +1761,9 @@ async fn serve_local_daemon_inner(
     let default_machine_name = resolve_local_machine_name(&machine_id);
     let catalog_path = data_dir.join("workspace-catalog.json");
 
+    let paired_workspace = remote_sync
+        .as_ref()
+        .and_then(|bridge| bridge.paired_workspace().map(str::to_owned));
     let remote_bootstrap_result = if let Some(bridge) = remote_sync.as_ref() {
         let bridge_owned = Arc::clone(bridge);
         let dd = data_dir.to_path_buf();
@@ -1776,7 +1817,8 @@ async fn serve_local_daemon_inner(
 
     let now_ms = service.clock().now_epoch_ms().as_u64();
     let default_user_id = if let Some(ref boot) = remote_bootstrap {
-        if !bootstrap_failed_offline {
+        // A device grant says nothing about account membership. Never rewrite the account cache.
+        if !bootstrap_failed_offline && paired_workspace.is_none() {
             crate::data_plane::write_remote_workspace_catalog(
                 &catalog_path,
                 &machine_id,
@@ -1817,6 +1859,9 @@ async fn serve_local_daemon_inner(
         service.clock(),
         service.ids(),
     );
+    if paired_workspace.is_some() {
+        local_machine_cfg.workspace_owners.clear();
+    }
     let local_user_id = if let Some(ref boot) = remote_bootstrap {
         boot.user_id.clone()
     } else if let Some(cred_uid) = effective_credential_user_id(data_dir) {
@@ -1898,6 +1943,7 @@ async fn serve_local_daemon_inner(
                     local_user_id.clone(),
                     host,
                 );
+                let revoke_svc = controls.clone();
                 let ctx = RemoteSyncContext {
                     host_type,
                     session_control: Some(Arc::new(move |ws, user, method, params| {
@@ -1911,6 +1957,11 @@ async fn serve_local_daemon_inner(
                                 PortError::new(PortErrorKind::Unavailable, "daemon stopping")
                             })?
                             .verified_session_control(&caller, ws, method, params)
+                    })),
+                    on_workspace_access_revoked: Some(Arc::new(move |ws| {
+                        if let Some(service) = revoke_svc.upgrade() {
+                            service.cancel_active_turns_for_workspace(ws);
+                        }
                     })),
                     preview_control: Some(Arc::new(move |ws, method, params| {
                         let caller_user_id = if method == "machine/preview-control" {
@@ -2088,6 +2139,7 @@ async fn serve_local_daemon_inner(
         started_at: lody_telemetry::format_iso_utc_timestamp(now_ms as i64),
         token: Some(token.clone()),
         data_plane_socket_path: dp_path.as_ref().map(|p| p.to_string_lossy().into_owned()),
+        paired_workspace,
         terminal_socket_path: Some(term_sock.to_string_lossy().into_owned()),
     };
     let run_file = DaemonRunMetadata::file_path(data_dir);
@@ -2253,6 +2305,7 @@ async fn serve_local_daemon_inner(
                 resolved_uid.clone(),
                 host,
             );
+            let revoke_svc = Arc::downgrade(&svc);
             let ctx = RemoteSyncContext {
                 host_type,
                 session_control: Some(Arc::new(move |ws, user, method, params| {
@@ -2266,6 +2319,11 @@ async fn serve_local_daemon_inner(
                             PortError::new(PortErrorKind::Unavailable, "daemon stopping")
                         })?
                         .verified_session_control(&caller, ws, method, params)
+                })),
+                on_workspace_access_revoked: Some(Arc::new(move |ws| {
+                    if let Some(service) = revoke_svc.upgrade() {
+                        service.cancel_active_turns_for_workspace(ws);
+                    }
                 })),
                 preview_control: Some(Arc::new(move |ws, method, params| {
                     let caller_user_id = if method == "machine/preview-control" {
@@ -2536,6 +2594,10 @@ pub(crate) fn build_control_router(shared: Arc<ServerState>) -> Router {
             "/workspace-bundle",
             post(crate::controls_ipc::handle_workspace_bundle),
         )
+        .route(
+            "/session-inbox-deliver",
+            post(crate::session_inbox_ipc::handle_session_inbox_deliver),
+        )
         .merge(crate::e2ee_pairing_ipc::routes())
         .layer(DefaultBodyLimit::disable())
         .with_state(shared)
@@ -2545,6 +2607,7 @@ pub(crate) fn build_control_router(shared: Arc<ServerState>) -> Router {
 mod ipc_client;
 pub use ipc_client::{
     probe_live_daemon, query_live_daemon_machine_id, send_unix_http, send_unix_http_with_headers,
+    send_unix_http_with_timeout,
 };
 
 #[derive(Serialize)]

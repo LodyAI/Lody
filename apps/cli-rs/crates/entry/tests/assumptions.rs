@@ -672,7 +672,23 @@ fn cli_dispatch_and_runner_upgrade_verify_sha256_and_rollback_failing_candidate(
 
     assert_eq!(
         parse_cli_args(&["daemon".to_string(), "runner".to_string()]).unwrap(),
-        DispatchPlan::RunDaemonRunner
+        DispatchPlan::RunDaemonRunner {
+            resume: false,
+            paired_workspace: None
+        }
+    );
+    assert_eq!(
+        parse_cli_args(&[
+            "daemon".into(),
+            "runner".into(),
+            "--paired-workspace".into(),
+            "acct/ws_1".into()
+        ])
+        .unwrap(),
+        DispatchPlan::RunDaemonRunner {
+            resume: false,
+            paired_workspace: Some("acct/ws_1".into())
+        }
     );
     use lody_entry::AuthCredentialSource;
     assert_eq!(
@@ -800,6 +816,7 @@ fn cli_dispatch_and_runner_upgrade_verify_sha256_and_rollback_failing_candidate(
         }),
         last_outcome: None,
         supervisor_pid: None,
+        paired_workspace: None,
     };
     save_runner_state(&data_dir, &state).unwrap();
 
@@ -1017,6 +1034,18 @@ fn live_daemon_status_and_doctor_authenticate_with_local_token_and_reject_unauth
             .starts_with(b"PK\x03\x04"),
         "exported bundle must be a ZIP archive"
     );
+
+    // Only owners and admins may import, and the daemon reads the role from its cached catalog.
+    let catalog_path = data_dir.join("workspace-catalog.json");
+    let mut catalog: Value = fs::read_to_string(&catalog_path)
+        .ok()
+        .and_then(|raw| serde_json::from_str(&raw).ok())
+        .unwrap_or_else(|| json!({ "workspaces": [] }));
+    catalog["workspaces"]
+        .as_array_mut()
+        .expect("catalog workspaces")
+        .push(json!({ "workspaceId": "ws-target", "role": "admin" }));
+    fs::write(&catalog_path, catalog.to_string()).expect("seed workspace catalog");
 
     let dry_body = json!({
         "operation": "import",
@@ -1286,6 +1315,7 @@ fn live_daemon_machine_rpc_status_steer_and_local_project_control_parity_and_gua
                 recorded_at_ms: 1_760_000_000_000,
             }),
             supervisor_pid: None,
+            paired_workspace: None,
         },
     )
     .unwrap();
@@ -3876,7 +3906,18 @@ fn cli_help_version_status_json_project_control_http400_and_session_subcommands(
 
     // 5. `lody session create`, `list`, `status`, `chat`, `stop` end-to-end against live daemon.
     let create_out = Command::new(&lody_bin)
-        .args(["session", "create", "--json", "hello from cli"])
+        .args([
+            "session",
+            "create",
+            "--title",
+            "CLI Create Title",
+            "--mode",
+            "plan",
+            "--model",
+            "claude-sonnet-4-5",
+            "--json",
+            "hello from cli",
+        ])
         .env("LODY_DATA_DIR", &data_dir)
         .env("HOME", &home_dir)
         .env("LODY_PLATFORM", "local")
@@ -3910,10 +3951,10 @@ fn cli_help_version_status_json_project_control_http400_and_session_subcommands(
     let list_json: Value = serde_json::from_slice(&list_out.stdout).expect("session list json");
     assert_eq!(list_json["ok"], true);
     assert!(
-        list_json["sessions"]
-            .as_array()
-            .is_some_and(|arr| arr.iter().any(|s| s["id"] == session_id)),
-        "created session missing from list: {list_json}"
+        list_json["sessions"].as_array().is_some_and(|arr| arr
+            .iter()
+            .any(|s| s["id"] == session_id && s["title"] == "CLI Create Title")),
+        "created session with title missing from list: {list_json}"
     );
 
     let status_out = Command::new(&lody_bin)

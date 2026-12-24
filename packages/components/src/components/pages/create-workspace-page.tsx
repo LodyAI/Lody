@@ -9,7 +9,7 @@ import {
   themeSpace,
 } from '../../style/theme-scale.stylex';
 import { pageSurface as surface } from './surface';
-import type { PromoCheckoutOffer, ReferralPolicy } from '@lody/cloud-api';
+import type { PromoCheckoutOffer } from '@lody/cloud-api';
 import { colors } from '@lody/ui/tokens/colors.stylex';
 import { space } from '@lody/ui/tokens/scales.stylex';
 import { useTranslation } from 'react-i18next';
@@ -24,7 +24,8 @@ import { Field as UiField } from '@lody/ui/field';
 import { PricingPageLink } from '../shared/pricing-page-link';
 import { SubscribeConsentNotice } from '../shared/subscribe-consent-notice';
 import { formatUsd } from '../settings/billing-setting-pure';
-import { PromoOfferNotice, ReferralOfferNotice } from '../settings/referral-settings-pure';
+import { resolveCheckoutOffer, type CheckoutReferralOffer } from '../settings/checkout-offer';
+import { CheckoutOfferNotice } from '../settings/referral-settings-pure';
 
 const layoutStyles = stylex.create({
   page: {
@@ -71,8 +72,8 @@ export interface CreateWorkspacePageProps {
   billingInterval?: 'month' | 'year';
   /** Per-seat Plus pricing; `undefined`/`null` = not loaded, prices hidden. */
   pricing?: CreateWorkspacePricing | null;
-  /** The server confirmed this checkout would get the referral discount. */
-  referralOffer?: { onRemove: () => void; policy?: ReferralPolicy } | null;
+  /** Normalized referral state for this paid workspace checkout. */
+  referralOffer?: CheckoutReferralOffer | null;
   onWorkspaceNameChange: (value: string) => void;
   onWorkspaceSlugChange: (value: string) => void;
   onResetWorkspaceSlug: () => void;
@@ -235,37 +236,11 @@ export function CreateWorkspacePage({
                   </div>
                   <div {...stylex.props(styles.intervals)}>
                     {(['year', 'month'] as const).map((value) => {
-                      const regularOptionMonthCents = pricing
-                        ? value === 'year'
-                          ? Math.round(pricing.yearlyAmountCents / 12)
-                          : pricing.monthlyAmountCents
-                        : 0;
-                      const optionPromoPercent =
-                        pricing && !(value === 'year' && pricing.yearlyOfferKey)
-                          ? value === 'year'
-                            ? (pricing.promo?.yearlyDiscountPercent ?? 0)
-                            : (pricing.promo?.monthlyDiscountPercent ?? 0)
-                          : 0;
-                      const optionReferralPercent =
-                        referralOffer && !(value === 'year' && pricing?.yearlyOfferKey)
-                          ? (referralOffer.policy?.discountPercent ?? 10)
-                          : 0;
-                      const optionDiscountPercent = Math.max(
-                        optionPromoPercent,
-                        optionReferralPercent
-                      );
-                      const discountedOptionMonthCents =
-                        pricing && optionDiscountPercent > 0
-                          ? value === 'year'
-                            ? Math.round(
-                                Math.round(
-                                  (pricing.yearlyAmountCents * (100 - optionDiscountPercent)) / 100
-                                ) / 12
-                              )
-                            : Math.round(
-                                (pricing.monthlyAmountCents * (100 - optionDiscountPercent)) / 100
-                              )
-                          : null;
+                      const option = resolveCheckoutOffer({
+                        interval: value,
+                        pricing,
+                        referralOffer,
+                      });
                       return (
                         <button
                           key={value}
@@ -282,16 +257,17 @@ export function CreateWorkspacePage({
                           {value === 'year'
                             ? `${t('billing.yearly', 'Yearly')} (${t('billing.yearlySaveBadge', 'Save 20%')})`
                             : t('billing.monthly', 'Monthly')}
-                          {pricing ? (
+                          {option.regularPerSeatMonthCents !== null ? (
                             <span {...stylex.props(styles.intervalPrice)}>
-                              {discountedOptionMonthCents !== null ? (
+                              {option.discountedPerSeatMonthCents !== null ? (
                                 <>
-                                  <s>{formatUsd(regularOptionMonthCents)}</s>{' '}
+                                  <s>{formatUsd(option.regularPerSeatMonthCents)}</s>{' '}
                                 </>
                               ) : null}
                               {t('organization.plusPricePerSeatMonth', {
                                 price: formatUsd(
-                                  discountedOptionMonthCents ?? regularOptionMonthCents
+                                  option.discountedPerSeatMonthCents ??
+                                    option.regularPerSeatMonthCents
                                 ),
                               })}
                               {value === 'year' ? (
@@ -306,44 +282,16 @@ export function CreateWorkspacePage({
                       );
                     })}
                   </div>
-                  {(() => {
-                    if (!pricing || (billingInterval === 'year' && pricing.yearlyOfferKey)) {
-                      return null;
+                  <CheckoutOfferNotice
+                    notice={
+                      resolveCheckoutOffer({
+                        interval: billingInterval,
+                        pricing,
+                        referralOffer,
+                      }).notice
                     }
-                    const regularCents =
-                      billingInterval === 'year'
-                        ? pricing.yearlyAmountCents
-                        : pricing.monthlyAmountCents;
-                    const promoPercent =
-                      billingInterval === 'year'
-                        ? (pricing.promo?.yearlyDiscountPercent ?? 0)
-                        : (pricing.promo?.monthlyDiscountPercent ?? 0);
-                    const referralPercent = referralOffer
-                      ? (referralOffer.policy?.discountPercent ?? 10)
-                      : 0;
-                    if (promoPercent > 0 && (!referralOffer || promoPercent > referralPercent)) {
-                      return (
-                        <PromoOfferNotice
-                          interval={billingInterval}
-                          regularCents={regularCents}
-                          discountPercent={promoPercent}
-                          policy={pricing.promo?.policy}
-                        />
-                      );
-                    }
-                    if (referralOffer) {
-                      return (
-                        <ReferralOfferNotice
-                          interval={billingInterval}
-                          regularCents={regularCents}
-                          disabled={creating}
-                          onRemove={referralOffer.onRemove}
-                          policy={referralOffer.policy}
-                        />
-                      );
-                    }
-                    return null;
-                  })()}
+                    disabled={creating}
+                  />
                   <p {...stylex.props(surface.hint)}>
                     {t(
                       'organization.plusBillingHelp',

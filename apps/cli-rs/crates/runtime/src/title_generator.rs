@@ -487,7 +487,8 @@ pub fn sanitize_generated_title(candidate: &str) -> Option<String> {
 }
 
 struct TitleCollectorSink {
-    collected: Mutex<String>,
+    final_answer: Mutex<String>,
+    unphased: Mutex<String>,
     done_tx: Mutex<Option<mpsc::Sender<Result<(), String>>>>,
 }
 
@@ -496,11 +497,17 @@ impl TitleCollectorSink {
         let (tx, rx) = mpsc::channel();
         (
             Arc::new(Self {
-                collected: Mutex::new(String::new()),
+                final_answer: Mutex::new(String::new()),
+                unphased: Mutex::new(String::new()),
                 done_tx: Mutex::new(Some(tx)),
             }),
             rx,
         )
+    }
+
+    fn reset(&self) {
+        self.final_answer.lock().clear();
+        self.unphased.lock().clear();
     }
 
     fn finish(&self, outcome: Result<(), String>) {
@@ -511,7 +518,12 @@ impl TitleCollectorSink {
     }
 
     fn take_text(&self) -> String {
-        self.collected.lock().clone()
+        let final_answer = self.final_answer.lock();
+        if !final_answer.is_empty() {
+            final_answer.clone()
+        } else {
+            self.unphased.lock().clone()
+        }
     }
 }
 
@@ -519,7 +531,12 @@ impl AcpEventSink for TitleCollectorSink {
     fn on_acp_event(&self, event: AcpInboundEvent) {
         match event {
             AcpInboundEvent::MessageChunk { text } => {
-                self.collected.lock().push_str(&text);
+                self.unphased.lock().push_str(&text);
+            }
+            AcpInboundEvent::PhasedMessageChunk { text, phase } => {
+                if phase == "final_answer" {
+                    self.final_answer.lock().push_str(&text);
+                }
             }
             AcpInboundEvent::PromptFinished { .. } => {
                 self.finish(Ok(()));
@@ -549,13 +566,20 @@ impl AcpEventSink for TitleCollectorSink {
             | AcpInboundEvent::ConfigOptionsUpdated { .. }
             | AcpInboundEvent::GoalUpdated { .. }
             | AcpInboundEvent::SessionTitleUpdated { .. }
-            | AcpInboundEvent::SubagentEvent { .. } => {}
+            | AcpInboundEvent::SubagentEvent { .. }
+            | AcpInboundEvent::ContextWindowUsageUpdated { .. }
+            | AcpInboundEvent::SessionUsageUpdated { .. }
+            | AcpInboundEvent::ImageGenerationBegin { .. }
+            | AcpInboundEvent::ImageGenerationEnd { .. }
+            | AcpInboundEvent::InlineImageChunk { .. }
+            | AcpInboundEvent::RateLimitsUpdated { .. } => {}
         }
     }
 }
 
 struct AsyncTitleCollectorSink {
-    collected: Mutex<String>,
+    final_answer: Mutex<String>,
+    unphased: Mutex<String>,
     done_tx: Mutex<Option<tokio::sync::oneshot::Sender<Result<(), String>>>>,
 }
 
@@ -567,11 +591,17 @@ impl AsyncTitleCollectorSink {
         let (tx, rx) = tokio::sync::oneshot::channel();
         (
             Arc::new(Self {
-                collected: Mutex::new(String::new()),
+                final_answer: Mutex::new(String::new()),
+                unphased: Mutex::new(String::new()),
                 done_tx: Mutex::new(Some(tx)),
             }),
             rx,
         )
+    }
+
+    fn reset(&self) {
+        self.final_answer.lock().clear();
+        self.unphased.lock().clear();
     }
 
     fn finish(&self, outcome: Result<(), String>) {
@@ -581,7 +611,12 @@ impl AsyncTitleCollectorSink {
     }
 
     fn take_text(&self) -> String {
-        self.collected.lock().clone()
+        let final_answer = self.final_answer.lock();
+        if !final_answer.is_empty() {
+            final_answer.clone()
+        } else {
+            self.unphased.lock().clone()
+        }
     }
 }
 
@@ -589,7 +624,12 @@ impl AcpEventSink for AsyncTitleCollectorSink {
     fn on_acp_event(&self, event: AcpInboundEvent) {
         match event {
             AcpInboundEvent::MessageChunk { text } => {
-                self.collected.lock().push_str(&text);
+                self.unphased.lock().push_str(&text);
+            }
+            AcpInboundEvent::PhasedMessageChunk { text, phase } => {
+                if phase == "final_answer" {
+                    self.final_answer.lock().push_str(&text);
+                }
             }
             AcpInboundEvent::PromptFinished { .. } => {
                 self.finish(Ok(()));
@@ -619,9 +659,162 @@ impl AcpEventSink for AsyncTitleCollectorSink {
             | AcpInboundEvent::ConfigOptionsUpdated { .. }
             | AcpInboundEvent::GoalUpdated { .. }
             | AcpInboundEvent::SessionTitleUpdated { .. }
-            | AcpInboundEvent::SubagentEvent { .. } => {}
+            | AcpInboundEvent::SubagentEvent { .. }
+            | AcpInboundEvent::ContextWindowUsageUpdated { .. }
+            | AcpInboundEvent::SessionUsageUpdated { .. }
+            | AcpInboundEvent::ImageGenerationBegin { .. }
+            | AcpInboundEvent::ImageGenerationEnd { .. }
+            | AcpInboundEvent::InlineImageChunk { .. }
+            | AcpInboundEvent::RateLimitsUpdated { .. } => {}
         }
     }
+}
+
+fn ensure_codex_title_workdir_is_git_repo(workdir: &std::path::Path) -> Result<(), String> {
+    let status = std::process::Command::new("git")
+        .args(["init", "--quiet"])
+        .current_dir(workdir)
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .status()
+        .map_err(|_| {
+            "Failed to initialize temporary Git repository for Codex title generation.".to_string()
+        })?;
+    if !status.success() {
+        return Err(
+            "Failed to initialize temporary Git repository for Codex title generation.".to_string(),
+        );
+    }
+    Ok(())
+}
+
+fn extract_title_config_option_values(raw: &Value) -> BTreeMap<String, Value> {
+    let Some(map) = raw
+        .get("titleGeneration")
+        .and_then(|v| v.get("configOptionValues"))
+        .and_then(Value::as_object)
+    else {
+        return BTreeMap::new();
+    };
+    map.iter()
+        .filter(|(_, v)| v.is_string() || v.is_boolean())
+        .map(|(k, v)| (k.clone(), v.clone()))
+        .collect()
+}
+
+fn compute_title_generation_defaults(
+    cfg: &AgentConfigRecord,
+    observed: Option<&lody_ports::AcpObservedSessionCapabilities>,
+) -> BTreeMap<String, Value> {
+    let mut defaults = BTreeMap::new();
+    if cfg.cli_type == "builtin" && cfg.agent_type == "codex" {
+        defaults.insert("model".to_string(), json!("gpt-5.6-luna"));
+        defaults.insert("reasoning_effort".to_string(), json!("low"));
+        defaults.insert("mode".to_string(), json!("agent-full-access"));
+        return defaults;
+    }
+    let Some(obs) = observed else {
+        return defaults;
+    };
+    for opt in &obs.config_options {
+        if opt.option_type != "select" {
+            continue;
+        }
+        let cat = opt.category.as_deref().unwrap_or("");
+        if cat == "mode" || cat == "_permission" {
+            let best = opt
+                .options
+                .iter()
+                .min_by_key(|c| match c.value.to_ascii_lowercase().as_str() {
+                    "plan" | "read-only" | "readonly" | "ask" => 0,
+                    "default" | "auto" | "workspace-write" => 1,
+                    _ => 2,
+                })
+                .map(|c| c.value.clone())
+                .or_else(|| opt.current_value.as_str().map(ToOwned::to_owned));
+            if let Some(val) = best {
+                defaults.insert(opt.id.clone(), json!(val));
+            }
+        } else if opt.id == "reasoning_effort" || cat == "thought_level" {
+            let best = opt
+                .options
+                .iter()
+                .min_by_key(|c| match c.value.to_ascii_lowercase().as_str() {
+                    "none" | "minimal" | "off" => 0,
+                    "low" => 1,
+                    "medium" => 2,
+                    "high" => 3,
+                    _ => 4,
+                })
+                .map(|c| c.value.clone())
+                .or_else(|| opt.current_value.as_str().map(ToOwned::to_owned));
+            if let Some(val) = best {
+                defaults.insert(opt.id.clone(), json!(val));
+            }
+        }
+    }
+    defaults
+}
+
+fn apply_title_config_options(
+    session: &dyn AcpSessionPort,
+    cfg: &AgentConfigRecord,
+    configured: &BTreeMap<String, Value>,
+) -> Result<(), String> {
+    let observed = session.observed_capabilities();
+    let effective = if !configured.is_empty() {
+        configured.clone()
+    } else {
+        compute_title_generation_defaults(cfg, observed.as_ref())
+    };
+    if effective.is_empty() {
+        return Ok(());
+    }
+    let model_key = observed
+        .as_ref()
+        .and_then(|o| {
+            o.config_options
+                .iter()
+                .find(|opt| opt.category.as_deref() == Some("model"))
+                .map(|opt| opt.id.clone())
+        })
+        .unwrap_or_else(|| "model".to_string());
+    let mut entries: Vec<(&String, &Value)> = effective.iter().collect();
+    entries.sort_by_key(|(k, _)| if *k == &model_key { 0 } else { 1 });
+
+    let require_available = cfg.cli_type == "builtin" && cfg.agent_type == "codex";
+    for (key, value) in entries {
+        if let Some(ref obs) = observed
+            && !obs.config_options.is_empty()
+        {
+            let matching = obs.config_options.iter().find(|opt| opt.id == *key);
+            let available = matching.is_some_and(|opt| {
+                if opt.option_type == "boolean" {
+                    value.is_boolean()
+                } else {
+                    value
+                        .as_str()
+                        .is_some_and(|s| opt.options.iter().any(|c| c.value == s))
+                }
+            });
+            if !available {
+                if require_available {
+                    return Err(format!("Unavailable title config option {key}={value}"));
+                }
+                continue;
+            }
+        }
+        if let Err(err) = session.set_config_option(key, value)
+            && require_available
+        {
+            return Err(format!(
+                "Failed to apply title config option {key}={value}: {}",
+                err.message
+            ));
+        }
+    }
+    Ok(())
 }
 
 fn has_builtin_runtime_override_values(overrides: Option<&Value>) -> bool {
@@ -667,19 +860,19 @@ fn acp_owns_session_title_generation(
         && matches!(cfg.agent_type.as_str(), "claude" | "grok")
 }
 
+type ResolvedTitleAgentConfig = (
+    AgentConfigRecord,
+    Option<crate::managed_profile::ResolvedManagedProfile>,
+    BTreeMap<String, Value>,
+);
+
 fn resolve_session_agent_config(
     deps: &DaemonDependencies,
     dp: &Arc<dyn DataPlaneSyncPort>,
     data_dir: Option<&std::path::Path>,
     workspace_id: &WorkspaceId,
     meta_fields: &serde_json::Map<String, Value>,
-) -> Result<
-    (
-        AgentConfigRecord,
-        Option<crate::managed_profile::ResolvedAgentProfile>,
-    ),
-    String,
-> {
+) -> Result<ResolvedTitleAgentConfig, String> {
     if let Some(config_id) = meta_fields
         .get("agentConfigId")
         .and_then(Value::as_str)
@@ -689,14 +882,13 @@ fn resolve_session_agent_config(
         return match dp.read_agent_config(workspace_id, &deps.machine_id.0, config_id) {
             Ok(Some(raw)) => {
                 let mut cfg = parse_agent_config_record(config_id, &raw);
+                let title_config_options = extract_title_config_option_values(&raw);
                 let binding = crate::managed_profile::parse_provider_account_binding(&raw)
                     .map_err(|e| e.message)?;
                 let profile = if let Some(data_dir) =
                     crate::managed_profile::resolve_profile_data_dir(data_dir)
                 {
-                    if let Some(crate::managed_profile::ResolvedManagedProfile::AgentOauth(
-                        profile,
-                    )) = crate::managed_profile::resolve_profile_for_provider(
+                    let resolved = crate::managed_profile::resolve_profile_for_provider(
                         &data_dir,
                         &workspace_id.0,
                         &deps.machine_id.0,
@@ -704,20 +896,17 @@ fn resolve_session_agent_config(
                         &binding,
                         false,
                     )
-                    .map_err(|e| e.message)?
-                    {
-                        cfg.env
-                            .insert(profile.home_env_key().to_string(), profile.home_string());
-                        Some(profile)
-                    } else {
-                        None
+                    .map_err(|e| e.message)?;
+                    if let Some(ref profile) = resolved {
+                        profile.apply_config_env(&mut cfg.env, None, None);
                     }
+                    resolved
                 } else if binding.account_profile.is_some() || binding.codex_auth.is_some() {
                     return Err("Managed account profile data directory unavailable".to_string());
                 } else {
                     None
                 };
-                Ok((cfg, profile))
+                Ok((cfg, profile, title_config_options))
             }
             Ok(None) => Err(
                 "The session provider configuration is unavailable on this machine.".to_string(),
@@ -748,6 +937,7 @@ fn resolve_session_agent_config(
             runtime_overrides: None,
         },
         None,
+        BTreeMap::new(),
     ))
 }
 
@@ -794,7 +984,8 @@ fn can_auto_title_overwrite(meta_fields: &serde_json::Map<String, Value>) -> boo
 fn run_isolated_title_prompt(
     runtime: &DaemonRuntime,
     cfg: &AgentConfigRecord,
-    managed_profile: Option<&crate::managed_profile::ResolvedAgentProfile>,
+    managed_profile: Option<&crate::managed_profile::ResolvedManagedProfile>,
+    title_config_options: &BTreeMap<String, Value>,
     prompt_text: &str,
     timeout: Duration,
 ) -> Result<Option<String>, (SessionGenerateTitleErrorCode, String)> {
@@ -815,6 +1006,11 @@ fn run_isolated_title_prompt(
     let _workdir_guard = TempWorkdirGuard {
         path: workdir.clone(),
     };
+    if cfg.agent_type == "codex"
+        && let Err(msg) = ensure_codex_title_workdir_is_git_repo(&workdir)
+    {
+        return Err((SessionGenerateTitleErrorCode::GenerationFailed, msg));
+    }
 
     let (sink, done_rx) = TitleCollectorSink::new();
     let cancel_watcher = if let Ok(handle) = tokio::runtime::Handle::try_current() {
@@ -839,6 +1035,7 @@ fn run_isolated_title_prompt(
             spec.mcp_mounts.clear();
             spec.env
                 .insert("LODY_TITLE_AGENT".to_string(), "1".to_string());
+            Ok(())
         },
         |spec| runtime.deps.acp.launch_session(spec, sink.clone()),
     )
@@ -849,14 +1046,27 @@ fn run_isolated_title_prompt(
         (SessionGenerateTitleErrorCode::GenerationFailed, err.message)
     })?;
 
+    if let Err(msg) = apply_title_config_options(session.as_ref(), cfg, title_config_options) {
+        if let Some(w) = &cancel_watcher {
+            w.abort();
+        }
+        cleanup_ephemeral_title_session(
+            session.as_ref(),
+            "title_generator.terminate_after_config_err",
+        );
+        return Err((SessionGenerateTitleErrorCode::GenerationFailed, msg));
+    }
+    sink.reset();
+
     let send_res = session.send_prompt(prompt_text);
     if let Err(err) = send_res {
         if let Some(w) = cancel_watcher {
             w.abort();
         }
-        session
-            .terminate()
-            .log_debug_if_err("title_generator.terminate_after_send_err");
+        cleanup_ephemeral_title_session(
+            session.as_ref(),
+            "title_generator.terminate_after_send_err",
+        );
         return Err((SessionGenerateTitleErrorCode::GenerationFailed, err.message));
     }
 
@@ -878,10 +1088,16 @@ fn run_isolated_title_prompt(
         w.abort();
     }
 
-    session
-        .terminate()
-        .log_debug_if_err("title_generator.terminate_after_prompt");
+    cleanup_ephemeral_title_session(session.as_ref(), "title_generator.terminate_after_prompt");
     outcome
+}
+
+fn cleanup_ephemeral_title_session(session: &dyn AcpSessionPort, terminate_label: &'static str) {
+    // Best-effort: failing to delete the scratch session must never affect the title result.
+    session
+        .delete_session()
+        .log_debug_if_err("title_generator.delete_session");
+    session.terminate().log_debug_if_err(terminate_label);
 }
 
 /// Executes on-demand `session/generate-title` RPC over recent conversation history.
@@ -935,14 +1151,14 @@ pub(crate) fn generate_session_title_rpc(
         ));
     }
 
-    let (cfg, managed_profile) = match resolve_session_agent_config(
+    let (cfg, managed_profile, title_config_options) = match resolve_session_agent_config(
         &runtime.deps,
         dp,
         runtime.project_catalog_data_dir.as_deref(),
         &request.workspace_id,
         &meta_fields,
     ) {
-        Ok(pair) => pair,
+        Ok(tuple) => tuple,
         Err(msg) => {
             return Ok(SessionGenerateTitleOutcome::err(
                 sid,
@@ -966,6 +1182,7 @@ pub(crate) fn generate_session_title_rpc(
         runtime,
         &cfg,
         managed_profile.as_ref(),
+        &title_config_options,
         &prompt,
         TITLE_REGENERATION_TIMEOUT,
     ) {
@@ -988,6 +1205,9 @@ pub(crate) fn persist_agent_pushed_title(
     raw_title: &str,
     source: Option<&str>,
 ) {
+    if session_id.starts_with("ps1_") {
+        return;
+    }
     let is_authoritative = matches!(source, Some("generated" | "explicit"));
     if !is_authoritative {
         return;
@@ -1024,7 +1244,8 @@ pub(crate) fn persist_agent_pushed_title(
 async fn run_isolated_title_prompt_async(
     deps: Arc<DaemonDependencies>,
     cfg: AgentConfigRecord,
-    managed_profile: Option<crate::managed_profile::ResolvedAgentProfile>,
+    managed_profile: Option<crate::managed_profile::ResolvedManagedProfile>,
+    title_config_options: BTreeMap<String, Value>,
     prompt_text: String,
     timeout: Duration,
     cancel: CancellationToken,
@@ -1043,6 +1264,11 @@ async fn run_isolated_title_prompt_async(
     let _workdir_guard = TempWorkdirGuard {
         path: workdir.clone(),
     };
+    if cfg.agent_type == "codex"
+        && let Err(msg) = ensure_codex_title_workdir_is_git_repo(&workdir)
+    {
+        return Some(Err((SessionGenerateTitleErrorCode::GenerationFailed, msg)));
+    }
 
     let (sink, done_rx) = AsyncTitleCollectorSink::new();
     let launch_deps = Arc::clone(&deps);
@@ -1060,10 +1286,19 @@ async fn run_isolated_title_prompt_async(
                 spec.mcp_mounts.clear();
                 spec.env
                     .insert("LODY_TITLE_AGENT".to_string(), "1".to_string());
+                Ok(())
             },
-            |spec| launch_deps.acp.launch_session(spec, launch_sink),
+            |spec| launch_deps.acp.launch_session(spec, launch_sink.clone()),
         )
         .map_err(|err| (SessionGenerateTitleErrorCode::GenerationFailed, err.message))?;
+        if let Err(msg) = apply_title_config_options(session.as_ref(), &cfg, &title_config_options)
+        {
+            session
+                .terminate()
+                .log_debug_if_err("title_generator.terminate_after_config_err");
+            return Err((SessionGenerateTitleErrorCode::GenerationFailed, msg));
+        }
+        launch_sink.reset();
         if let Err(err) = session.send_prompt(&prompt_text) {
             session
                 .terminate()
@@ -1166,14 +1401,14 @@ async fn run_auto_title_async(
             }
             extract_title_history_turn_text(entry).map(|(_, text)| text)
         })?;
-        let (cfg, managed_profile) = match resolve_session_agent_config(
+        let (cfg, managed_profile, title_config_options) = match resolve_session_agent_config(
             &prep_deps,
             &prep_dp,
             prep_data_dir.as_deref(),
             &prep_ws,
             &meta_fields,
         ) {
-            Ok(pair) => pair,
+            Ok(tuple) => tuple,
             Err(msg) => {
                 lody_telemetry::tracing::debug!(
                     session_id = %prep_sid,
@@ -1186,13 +1421,18 @@ async fn run_auto_title_async(
         if acp_owns_session_title_generation(&cfg, &prep_dp, &prep_ws, &prep_deps.machine_id.0) {
             return None;
         }
-        Some((cfg, managed_profile, first_user_prompt))
+        Some((
+            cfg,
+            managed_profile,
+            title_config_options,
+            first_user_prompt,
+        ))
     })
     .await
     .ok()
     .flatten();
 
-    let Some((cfg, managed_profile, task_prompt)) = prepared else {
+    let Some((cfg, managed_profile, title_config_options, task_prompt)) = prepared else {
         return;
     };
     if cancel.is_cancelled() {
@@ -1209,6 +1449,7 @@ async fn run_auto_title_async(
         Arc::clone(&ctx.deps),
         cfg,
         managed_profile,
+        title_config_options,
         prompt,
         timeout,
         cancel.clone(),
@@ -1272,7 +1513,10 @@ pub(crate) fn maybe_spawn_auto_title_with_ctx(
     ctx: &AutoTitleContext,
     settlement: &LoroTurnSettlement,
 ) {
-    if !settlement.succeeded || ctx.shutdown_token.is_cancelled() {
+    if settlement.session_id.starts_with("ps1_")
+        || !settlement.succeeded
+        || ctx.shutdown_token.is_cancelled()
+    {
         return;
     }
     let key = (
@@ -1367,6 +1611,7 @@ mod tests {
     struct TestDataPlane {
         meta: Mutex<BTreeMap<(String, String), BTreeMap<String, Value>>>,
         history: Mutex<BTreeMap<(String, String), Vec<Value>>>,
+        agent_configs: Mutex<BTreeMap<String, Value>>,
     }
 
     impl DataPlaneSyncPort for TestDataPlane {
@@ -1388,6 +1633,14 @@ mod tests {
             _: DataPlaneDelta,
         ) -> PortResult<Option<String>> {
             Ok(None)
+        }
+        fn read_agent_config(
+            &self,
+            _: &WorkspaceId,
+            _: &str,
+            config_id: &str,
+        ) -> PortResult<Option<Value>> {
+            Ok(self.agent_configs.lock().get(config_id).cloned())
         }
         fn read_session_meta_fields_map(
             &self,
@@ -1841,6 +2094,7 @@ mod tests {
                 cancelled: false,
                 user_stop: false,
                 error_message: None,
+                latest_usage: None,
             },
         );
         maybe_spawn_auto_title(
@@ -1854,6 +2108,7 @@ mod tests {
                 cancelled: false,
                 user_stop: false,
                 error_message: None,
+                latest_usage: None,
             },
         );
 
@@ -2078,6 +2333,7 @@ mod tests {
                 cancelled: false,
                 user_stop: false,
                 error_message: None,
+                latest_usage: None,
             },
         );
         tokio::time::timeout(Duration::from_secs(2), started_rx)
@@ -2101,5 +2357,271 @@ mod tests {
             !dp.meta.lock()[&(ws.0, "sess-hang".to_string())].contains_key("title"),
             "cancelled shutdown must not write a fallback title"
         );
+    }
+
+    #[test]
+    fn title_generation_applies_config_inits_git_for_codex_and_discards_startup_and_commentary() {
+        struct RecordingTitleSession {
+            sink: Arc<dyn AcpEventSink>,
+            applied: Arc<Mutex<Vec<(String, Value)>>>,
+        }
+        impl AcpSessionPort for RecordingTitleSession {
+            fn acp_session_id(&self) -> &str {
+                "acp-title-1"
+            }
+            fn set_config_option(&self, config_id: &str, value: &Value) -> PortResult<()> {
+                self.applied
+                    .lock()
+                    .push((config_id.to_string(), value.clone()));
+                Ok(())
+            }
+            fn send_prompt(&self, _prompt_text: &str) -> PortResult<()> {
+                // Commentary must be ignored; final_answer must win over unphased text.
+                self.sink.on_acp_event(AcpInboundEvent::PhasedMessageChunk {
+                    text: "Let me think about a title...".to_string(),
+                    phase: "commentary".to_string(),
+                });
+                self.sink.on_acp_event(AcpInboundEvent::MessageChunk {
+                    text: "Unphased fallback".to_string(),
+                });
+                self.sink.on_acp_event(AcpInboundEvent::PhasedMessageChunk {
+                    text: "Fix Codex title".to_string(),
+                    phase: "final_answer".to_string(),
+                });
+                self.sink.on_acp_event(AcpInboundEvent::PromptFinished {
+                    stop_reason: "end_turn".to_string(),
+                });
+                Ok(())
+            }
+            fn steer(&self, _: &str) -> PortResult<lody_ports::SteerVerdict> {
+                Ok(lody_ports::SteerVerdict::Applied)
+            }
+            fn reply_permission(&self, _: &lody_ports::PermissionDecision) -> PortResult<()> {
+                Ok(())
+            }
+            fn cancel_turn(&self) -> PortResult<()> {
+                Ok(())
+            }
+            fn terminate(&self) -> PortResult<()> {
+                Ok(())
+            }
+        }
+
+        struct RecordingTitleLauncher {
+            applied: Arc<Mutex<Vec<(String, Value)>>>,
+            saw_git_dir: Arc<std::sync::atomic::AtomicBool>,
+        }
+        impl AcpLauncherPort for RecordingTitleLauncher {
+            fn max_concurrent_starts(&self) -> usize {
+                1
+            }
+            fn launch_session(
+                &self,
+                spec: &AcpSpawnSpec,
+                sink: Arc<dyn AcpEventSink>,
+            ) -> PortResult<Box<dyn AcpSessionPort>> {
+                if spec.cwd.join(".git").exists() {
+                    self.saw_git_dir
+                        .store(true, std::sync::atomic::Ordering::SeqCst);
+                }
+                // Emit a pre-prompt startup banner (like pi-acp) before send_prompt runs.
+                sink.on_acp_event(AcpInboundEvent::MessageChunk {
+                    text: "Startup banner noise that must be discarded".to_string(),
+                });
+                Ok(Box::new(RecordingTitleSession {
+                    sink,
+                    applied: Arc::clone(&self.applied),
+                }))
+            }
+        }
+
+        let dp = Arc::new(TestDataPlane::default());
+        let ws = WorkspaceId("local".to_string());
+        let sid = "sess-codex-title".to_string();
+        let mut meta = BTreeMap::new();
+        meta.insert("agentConfigId".to_string(), json!("cfg-codex-title"));
+        meta.insert("cliType".to_string(), json!("builtin"));
+        meta.insert("agentType".to_string(), json!("codex"));
+        dp.meta.lock().insert((ws.0.clone(), sid.clone()), meta);
+        dp.agent_configs.lock().insert(
+            "cfg-codex-title".to_string(),
+            json!({
+                "id": "cfg-codex-title",
+                "machineId": "m1",
+                "name": "Codex",
+                "cliType": "builtin",
+                "agentType": "codex",
+                "env": {},
+                "titleGeneration": {
+                    "configOptionValues": {
+                        "model": "gpt-5.4-mini",
+                        "reasoning_effort": "low"
+                    }
+                }
+            }),
+        );
+        dp.history.lock().insert(
+            (ws.0.clone(), sid.clone()),
+            vec![json!({
+                "role": "user",
+                "items": [{ "type": "text", "text": "Fix Codex title generation" }]
+            })],
+        );
+
+        let applied = Arc::new(Mutex::new(Vec::new()));
+        let saw_git_dir = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let launcher = Arc::new(RecordingTitleLauncher {
+            applied: Arc::clone(&applied),
+            saw_git_dir: Arc::clone(&saw_git_dir),
+        });
+        let (notify_tx, _notify_rx) = mpsc::channel();
+        let push_sink = Arc::new(StubPushSink {
+            events: Mutex::new(Vec::new()),
+            notify_tx,
+        });
+        let runtime = build_runtime(
+            Arc::clone(&dp),
+            launcher as Arc<dyn AcpLauncherPort>,
+            push_sink,
+        );
+
+        let outcome = generate_session_title_rpc(
+            &runtime,
+            SessionGenerateTitleRequest {
+                workspace_id: ws,
+                session_id: SessionId(sid.clone()),
+                requested_by_user_id: "u-1".to_string(),
+            },
+        )
+        .expect("rpc ok");
+        assert_eq!(
+            outcome,
+            SessionGenerateTitleOutcome::ok(sid, "Fix Codex title")
+        );
+        assert!(
+            saw_git_dir.load(std::sync::atomic::Ordering::SeqCst),
+            "Codex title workdir must have .git initialized before launch"
+        );
+        let applied_opts = applied.lock().clone();
+        assert_eq!(
+            applied_opts,
+            vec![
+                ("model".to_string(), json!("gpt-5.4-mini")),
+                ("reasoning_effort".to_string(), json!("low")),
+            ]
+        );
+    }
+
+    #[test]
+    fn title_generation_deletes_ephemeral_session_before_terminate_and_ignores_delete_error() {
+        struct DeleteFailingTitleSession {
+            sink: Arc<dyn AcpEventSink>,
+            events: Arc<Mutex<Vec<&'static str>>>,
+        }
+        impl AcpSessionPort for DeleteFailingTitleSession {
+            fn acp_session_id(&self) -> &str {
+                "acp-delete-fail-title"
+            }
+            fn send_prompt(&self, _prompt: &str) -> PortResult<()> {
+                self.sink.on_acp_event(AcpInboundEvent::MessageChunk {
+                    text: "Clean title".to_string(),
+                });
+                self.sink.on_acp_event(AcpInboundEvent::PromptFinished {
+                    stop_reason: "end_turn".to_string(),
+                });
+                Ok(())
+            }
+            fn steer(&self, _: &str) -> PortResult<SteerVerdict> {
+                Ok(SteerVerdict::NotApplied)
+            }
+            fn reply_permission(&self, _: &PermissionDecision) -> PortResult<()> {
+                Ok(())
+            }
+            fn cancel_turn(&self) -> PortResult<()> {
+                Ok(())
+            }
+            fn delete_session(&self) -> PortResult<bool> {
+                self.events.lock().push("delete");
+                Err(PortError::new(
+                    PortErrorKind::Internal,
+                    "session/delete failed",
+                ))
+            }
+            fn terminate(&self) -> PortResult<()> {
+                self.events.lock().push("terminate");
+                Ok(())
+            }
+        }
+        struct DeleteFailingLauncher {
+            events: Arc<Mutex<Vec<&'static str>>>,
+        }
+        impl AcpLauncherPort for DeleteFailingLauncher {
+            fn max_concurrent_starts(&self) -> usize {
+                1
+            }
+            fn launch_session(
+                &self,
+                _spec: &AcpSpawnSpec,
+                sink: Arc<dyn AcpEventSink>,
+            ) -> PortResult<Box<dyn AcpSessionPort>> {
+                Ok(Box::new(DeleteFailingTitleSession {
+                    sink,
+                    events: Arc::clone(&self.events),
+                }))
+            }
+        }
+
+        let dp = Arc::new(TestDataPlane::default());
+        let ws = WorkspaceId("local".to_string());
+        let sid = "sess-delete-title".to_string();
+        let mut meta = BTreeMap::new();
+        meta.insert("agentConfigId".to_string(), json!("cfg-del-title"));
+        meta.insert("cliType".to_string(), json!("custom"));
+        meta.insert("agentType".to_string(), json!("scripted"));
+        dp.meta.lock().insert((ws.0.clone(), sid.clone()), meta);
+        dp.agent_configs.lock().insert(
+            "cfg-del-title".to_string(),
+            json!({
+                "id": "cfg-del-title",
+                "machineId": "m1",
+                "name": "Scripted",
+                "cliType": "custom",
+                "agentType": "scripted",
+                "env": {}
+            }),
+        );
+        dp.history.lock().insert(
+            (ws.0.clone(), sid.clone()),
+            vec![json!({
+                "role": "user",
+                "items": [{ "type": "text", "text": "Delete ephemeral session" }]
+            })],
+        );
+
+        let events = Arc::new(Mutex::new(Vec::new()));
+        let (notify_tx, _notify_rx) = mpsc::channel();
+        let push_sink = Arc::new(StubPushSink {
+            events: Mutex::new(Vec::new()),
+            notify_tx,
+        });
+        let runtime = build_runtime(
+            Arc::clone(&dp),
+            Arc::new(DeleteFailingLauncher {
+                events: Arc::clone(&events),
+            }) as Arc<dyn AcpLauncherPort>,
+            push_sink,
+        );
+
+        let outcome = generate_session_title_rpc(
+            &runtime,
+            SessionGenerateTitleRequest {
+                workspace_id: ws,
+                session_id: SessionId(sid.clone()),
+                requested_by_user_id: "u-1".to_string(),
+            },
+        )
+        .expect("delete failure must not fail title generation");
+        assert_eq!(outcome, SessionGenerateTitleOutcome::ok(sid, "Clean title"));
+        assert_eq!(*events.lock(), vec!["delete", "terminate"]);
     }
 }

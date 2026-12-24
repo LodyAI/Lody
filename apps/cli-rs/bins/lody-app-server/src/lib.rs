@@ -11,9 +11,13 @@ pub mod cli;
 #[cfg(feature = "connected")]
 mod connected_rpc;
 pub mod diagnostics;
+#[cfg(feature = "connected")]
+mod engine_rooms;
 pub mod lock;
 pub mod ports;
 pub mod queue;
+#[cfg(feature = "connected")]
+mod remote_automation_wiring;
 pub mod router;
 mod router_agent;
 mod router_dispatch;

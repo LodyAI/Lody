@@ -5,11 +5,13 @@ mod capabilities_probe;
 pub mod extensions;
 mod history_replay;
 pub mod launch;
+pub mod login_shell_env;
 mod managed_runtime;
 pub mod node_runtime;
 pub mod protocol;
 pub mod protocol_fsm;
 pub mod quirks;
+mod rate_limits;
 pub mod runtime_port;
 pub mod session;
 pub mod sorbet;
@@ -17,7 +19,7 @@ pub mod sorbet_control;
 mod subagent_events;
 mod v2_subagents;
 
-pub use managed_runtime::pi_extensions_supported;
+pub use managed_runtime::{detect_node_version_for_env, pi_extensions_supported};
 pub use protocol::{ProtocolVersionCache, RpcId};
 pub use protocol_fsm::{AcpProtocolMachine, AcpProtocolPhase, AcpSessionOpenMethod};
 pub use quirks::{OpenPreference, ProviderId};
@@ -74,6 +76,7 @@ pub struct ManagedArtifactInstaller {
     install_root: PathBuf,
     launch_paths: BTreeMap<String, String>,
     proxy_url: Option<String>,
+    gh_shim_session_bin_root: Option<PathBuf>,
     in_flight: managed_runtime::InFlightRegistry,
     version_cache: Arc<protocol::ProtocolVersionCache>,
     auth_coordinator: authentication::AcpAuthCoordinator,
@@ -93,6 +96,7 @@ impl ManagedArtifactInstaller {
             install_root: install_root.into(),
             launch_paths: BTreeMap::new(),
             proxy_url: None,
+            gh_shim_session_bin_root: None,
             in_flight: managed_runtime::InFlightRegistry::default(),
             version_cache: Arc::new(protocol::ProtocolVersionCache::default()),
             auth_coordinator: authentication::AcpAuthCoordinator::default(),
@@ -117,6 +121,11 @@ impl ManagedArtifactInstaller {
 
     pub fn with_proxy_url(mut self, proxy_url: Option<String>) -> Self {
         self.proxy_url = proxy_url;
+        self
+    }
+
+    pub fn with_gh_shim_session_bin_root(mut self, root: impl Into<PathBuf>) -> Self {
+        self.gh_shim_session_bin_root = Some(root.into());
         self
     }
 
@@ -414,6 +423,7 @@ impl ArtifactRegistryPort for ManagedArtifactInstaller {
             &noop,
         );
         launch_req.cwd = Some(cwd);
+        launch_req.gh_shim_session_bin_root = self.gh_shim_session_bin_root.as_deref();
         let launch = launch::resolve(&launch_req).map_err(PortError::from)?;
         Ok(AcpSpawnSpec {
             adapter_id: format!("{}:{}", config.cli_type, config.agent_type),
@@ -443,6 +453,23 @@ impl ArtifactRegistryPort for ManagedArtifactInstaller {
             &self.launch_paths,
             provider_env,
         )
+    }
+
+    fn query_acp_rate_limits(
+        &self,
+        config: &AgentConfigRecord,
+    ) -> PortResult<Vec<serde_json::Value>> {
+        let launch_paths = self.merged_launch_paths(config);
+        rate_limits::query_acp_rate_limits(
+            &self.in_flight,
+            &self.version_cache,
+            &self.source,
+            &self.install_root,
+            self.proxy_url.as_deref(),
+            config,
+            &launch_paths,
+        )
+        .map_err(PortError::from)
     }
 }
 
@@ -1039,6 +1066,7 @@ rl.on("line", (line) => {
             selected_option_id: None,
             cancelled: false,
             notes: None,
+            meta: None,
         };
         assert_eq!(
             AcpSessionPort::reply_permission(&session2, &bad)
