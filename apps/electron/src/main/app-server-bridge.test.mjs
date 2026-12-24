@@ -19,6 +19,7 @@ import {
   METHOD_CLIENT_UNSUBSCRIBE_EVENTS,
   METHOD_DAEMON_START,
   METHOD_DAEMON_STOP,
+  METHOD_DESKTOP_WORKSPACE_EVENT,
   METHOD_DOC_BRIDGE_CLOSE,
   METHOD_DOC_BRIDGE_OPEN,
   METHOD_DOC_BRIDGE_SUBSCRIBE_UPDATES,
@@ -1294,7 +1295,7 @@ void test('two windows own independent sockets: failing or closing one leaves th
   client1.onError((ev) => errors1.push(ev))
   client2.onError((ev) => errors2.push(ev))
 
-  server.sendNotification(sock2, 'desktop-workspace/event', {
+  server.sendNotification(sock2, METHOD_DESKTOP_WORKSPACE_EVENT, {
     workspaceId: 'ws-2',
     kind: 'meta_changed',
     seq: 7
@@ -1307,7 +1308,7 @@ void test('two windows own independent sockets: failing or closing one leaves th
   }
   await waitUntil(() => notes2.length === 1)
   assert.deepEqual(notes2[0], {
-    method: 'desktop-workspace/event',
+    method: METHOD_DESKTOP_WORKSPACE_EVENT,
     params: { workspaceId: 'ws-2', kind: 'meta_changed', seq: 7 }
   })
   assert.equal(notes1.length, 0, 'window 2 push must not leak to window 1')
@@ -1335,7 +1336,7 @@ void test('two windows own independent sockets: failing or closing one leaves th
   })
   assert.equal(stillAliveRes.echoMethod, METHOD_CLIENT_EXECUTE)
 
-  server.sendNotification(sock2, 'desktop-workspace/event', {
+  server.sendNotification(sock2, METHOD_DESKTOP_WORKSPACE_EVENT, {
     workspaceId: 'ws-2',
     kind: 'session_updated',
     seq: 8
