@@ -10,7 +10,10 @@ use super::ops::{
     seal_sharing_policy,
 };
 use super::pairing::verify_machine_claim_mac;
-use crate::e2ee::E2eeCloudRpcPort;
+use crate::e2ee::{
+    DesktopEncryptedMachineSharing, DesktopEncryptedSessionGrant, DesktopEncryptedWorkspaceState,
+    E2eeCloudRpcPort,
+};
 use crate::e2ee_endpoints::E2eeConvexEndpoint;
 use crate::util::require_str;
 use lody_core::e2ee::machine_pairing::{LocalE2eePrepareResponseV2, remote_machine_summary_v2};
@@ -25,6 +28,14 @@ use loro_e2ee::loro_e2ee_core::protocol::ledger::types::{DeviceKind, Role};
 use loro_e2ee::loro_e2ee_core::protocol::ledger::{ActiveDevice, LedgerStateSnapshot};
 use serde_json::{Value, json};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
+
+static SHARING_POLICY_EPOCH: AtomicU64 = AtomicU64::new(0);
+
+/// Monotonic counter bumped whenever a local desktop machine-sharing policy commit lands.
+pub(crate) fn desktop_sharing_policy_epoch() -> u64 {
+    SHARING_POLICY_EPOCH.load(Ordering::SeqCst)
+}
 
 fn invalid_input() -> PortError {
     PortError::new(PortErrorKind::InvalidInput, "e2ee_invalid-input")
@@ -120,6 +131,37 @@ impl SharedMachine {
         }
         view
     }
+
+    fn to_desktop_sharing(&self) -> DesktopEncryptedMachineSharing {
+        let policy = self.opened.as_ref().map(|opened| &opened.policy);
+        let shared_with_team = policy.is_some_and(|p| p.shared_with_team);
+        let denied_reason = (!self.owned && !(shared_with_team && self.can_use_shared))
+            .then(|| "e2ee_machine_not_shared".to_string());
+        let sessions = policy
+            .map(|p| {
+                p.sessions
+                    .iter()
+                    .map(|grant| DesktopEncryptedSessionGrant {
+                        session_id: grant.session_id.0.clone(),
+                        member_user_id: match &grant.audience {
+                            MachineSharingAudience::Team => None,
+                            MachineSharingAudience::Member { user_id } => Some(user_id.0.clone()),
+                        },
+                    })
+                    .collect()
+            })
+            .unwrap_or_default();
+        DesktopEncryptedMachineSharing {
+            machine_id: self.scope.machine_id.0.clone(),
+            owner_membership_id: self.scope.owner_membership_id.clone(),
+            shared_with_team,
+            projects: policy.map(|p| p.projects.clone()).unwrap_or_default(),
+            sessions,
+            denied_reason,
+            removed: self.removed,
+            unavailable: false,
+        }
+    }
 }
 
 impl LoroE2eeRuntimeEngine {
@@ -128,16 +170,27 @@ impl LoroE2eeRuntimeEngine {
         ws: &WorkspaceId,
         machine_id: &str,
     ) -> PortResult<SharedMachine> {
+        self.load_shared_machine_inner(ws, machine_id, true).await
+    }
+
+    async fn load_shared_machine_inner(
+        &self,
+        ws: &WorkspaceId,
+        machine_id: &str,
+        sync_ledger: bool,
+    ) -> PortResult<SharedMachine> {
         let cloud = self.require_cloud_rpc()?;
         let gid = self
             .unseal_workspace_custody_checked(ws, None, false)
             .await?
             .scope
             .group_id;
-        let rt = self
-            .resolve_desktop_runtime_for_command(ws, Some(gid))
-            .await?;
-        drop(rt.sync_ledger().await.map_err(|e| map_runtime_err(&e))?);
+        if sync_ledger {
+            let rt = self
+                .resolve_desktop_runtime_for_command(ws, Some(gid))
+                .await?;
+            drop(rt.sync_ledger().await.map_err(|e| map_runtime_err(&e))?);
+        }
         let ledger = self.load_verified_ledger_view_for_desktop(ws, gid).await?;
         let snap = ledger.inspect_state();
         // Read after the sync, so an epoch key it installed is here. A save signs with it.
@@ -191,6 +244,76 @@ impl LoroE2eeRuntimeEngine {
             can_manage,
             can_use_shared: writes,
         })
+    }
+
+    pub(super) async fn desktop_encrypted_workspace_state_impl(
+        &self,
+        ws: &WorkspaceId,
+    ) -> PortResult<DesktopEncryptedWorkspaceState> {
+        validate_workspace_id(&ws.0)?;
+        let custody = self
+            .unseal_workspace_custody_checked(ws, None, false)
+            .await?;
+        let gid = custody.scope.group_id;
+        let ledger = match self.load_verified_ledger_view_for_desktop(ws, gid).await {
+            Ok(ledger) => ledger,
+            Err(err) if err.message == "e2ee_upgrade-required" => {
+                return Ok(DesktopEncryptedWorkspaceState {
+                    membership_id: None,
+                    may_write: false,
+                    upgrade_required: true,
+                    ledger_head_hex: None,
+                });
+            }
+            Err(err) => return Err(err),
+        };
+        let snap = ledger.inspect_state();
+        let viewer_member = snap
+            .devices
+            .get(&custody.device_id)
+            .map(|device| device.membership_id);
+        let may_write = viewer_member
+            .and_then(|member| snap.members.get(&member))
+            .is_some_and(|member| member.role != Role::Guest);
+        let scope = self.custody_scope(gid);
+        let ledger_head_hex = self
+            .store
+            .load(&scope)
+            .await
+            .ok()
+            .flatten()
+            .and_then(|stored| {
+                loro_e2ee::LedgerCheckpointPayload::decode(&stored.ledger_checkpoint_cbor).ok()
+            })
+            .map(|ckpt| hex::encode(ckpt.head));
+        Ok(DesktopEncryptedWorkspaceState {
+            membership_id: viewer_member.map(hex::encode),
+            may_write,
+            upgrade_required: false,
+            ledger_head_hex,
+        })
+    }
+
+    pub(super) async fn desktop_read_machine_sharing_cached_impl(
+        &self,
+        ws: &WorkspaceId,
+        machine_id: &str,
+    ) -> PortResult<DesktopEncryptedMachineSharing> {
+        validate_workspace_id(&ws.0)?;
+        match self.load_shared_machine_inner(ws, machine_id, false).await {
+            Ok(machine) => Ok(machine.to_desktop_sharing()),
+            Err(err) if err.kind == PortErrorKind::NotFound => Ok(DesktopEncryptedMachineSharing {
+                machine_id: machine_id.to_string(),
+                owner_membership_id: String::new(),
+                shared_with_team: false,
+                projects: Vec::new(),
+                sessions: Vec::new(),
+                denied_reason: Some("e2ee_sharing_unavailable".to_string()),
+                removed: false,
+                unavailable: true,
+            }),
+            Err(err) => Err(err),
+        }
     }
 
     pub(super) async fn handle_desktop_read_machine_sharing(
@@ -284,11 +407,17 @@ impl LoroE2eeRuntimeEngine {
             })
             .await;
         match committed {
-            Ok(done) => reply(match done["status"].as_str().unwrap_or("committed") {
-                "committed" => "saved",
-                "removed" => "removed",
-                _ => "conflict",
-            }),
+            Ok(done) => {
+                let status = match done["status"].as_str().unwrap_or("committed") {
+                    "committed" => "saved",
+                    "removed" => "removed",
+                    _ => "conflict",
+                };
+                if status == "saved" || status == "removed" {
+                    SHARING_POLICY_EPOCH.fetch_add(1, Ordering::SeqCst);
+                }
+                reply(status)
+            }
             // The commit may have landed; the same request reconciles it.
             Err(err)
                 if matches!(

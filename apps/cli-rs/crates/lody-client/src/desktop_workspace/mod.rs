@@ -17,6 +17,7 @@ mod flock;
 mod meta;
 mod roost;
 mod search;
+mod visibility;
 
 use crate::runtime::LodyClientRuntime;
 use base64::Engine as _;
@@ -78,6 +79,7 @@ pub struct DesktopWindow {
     sink: DesktopEventSink,
     closed: CancellationToken,
     observations: Mutex<HashMap<String, CancellationToken>>,
+    access: Arc<access::DesktopAccessState>,
 }
 
 #[derive(Deserialize)]
@@ -88,11 +90,15 @@ struct ReleaseParams {
 
 impl DesktopWindow {
     pub fn new(runtime: Arc<LodyClientRuntime>, sink: DesktopEventSink) -> Self {
+        let closed = CancellationToken::new();
+        let access = Arc::new(access::DesktopAccessState::new());
+        access::spawn_access_event_watcher(&runtime, Arc::clone(&access), closed.clone());
         Self {
             runtime,
             sink,
-            closed: CancellationToken::new(),
+            closed,
             observations: Mutex::new(HashMap::new()),
+            access,
         }
     }
 
