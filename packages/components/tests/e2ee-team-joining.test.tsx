@@ -294,6 +294,53 @@ describe('encrypted team joining', () => {
       }
     }
   );
+  it('keeps Check status steady while it polls in the background and shows progress only for a click', async () => {
+    const answers: ((result: { state: string; ready: boolean }) => void)[] = [];
+    const runtime = {
+      pendingMemberJoin: async () => ({ offer, requestId: 'original' }),
+      prepareMemberJoin: async () => {
+        throw new Error('must not submit another request');
+      },
+      claimMemberJoin: () =>
+        new Promise<{ state: string; ready: boolean }>((resolve) => {
+          answers.push(resolve);
+        }),
+    };
+    await render(
+      <E2eeMemberJoin
+        offer={offer}
+        runtime={runtime}
+        accountId="account"
+        emailVerified
+        preview={{ status: 'unavailable' }}
+        onSignInRequested={() => {}}
+        onEmailVerificationRequested={() => {}}
+        onWorkspaceRequested={() => {}}
+        onHomeRequested={() => {}}
+      />
+    );
+    await settle();
+    const check = () => button('e2ee.team.checkStatus');
+    // The first automatic check is in flight: the button neither spins nor locks.
+    expect(answers).toHaveLength(1);
+    expect(check()).toBeDefined();
+    expect(check().disabled).toBe(false);
+    await act(async () => answers[0]!({ state: 'pending', ready: false }));
+    await settle();
+    // The next automatic check starts on its own and still leaves the button alone.
+    await act(async () => vi.advanceTimersByTimeAsync(30_000));
+    expect(answers.length).toBeGreaterThan(1);
+    expect(check().disabled).toBe(false);
+    // A click waits for the check in flight, and only then shows its own progress.
+    await act(async () => check().click());
+    expect(check().disabled).toBe(true);
+    await act(async () => answers.at(-1)!({ state: 'pending', ready: false }));
+    await settle();
+    expect(check().disabled).toBe(true);
+    await act(async () => answers.at(-1)!({ state: 'pending', ready: false }));
+    await settle();
+    expect(check().disabled).toBe(false);
+  });
   it('shows saved request progress after a lost submit response without another consent request', async () => {
     let saved = false;
     // The link carries only the genesis hash; the join uses the preview's verified record.
@@ -519,8 +566,8 @@ describe('encrypted team joining', () => {
               { ...offer, mode: 'email', needsReissue: true, email: 'legacy@synthetic.test' },
             ],
           }),
-          approveMemberJoin: async (workspace, id, mode) => {
-            approvals.push([workspace, id, mode]);
+          approveMemberJoin: async (workspace, id, mode, keyPackageHex) => {
+            approvals.push([workspace, id, mode, keyPackageHex]);
             return { admitted: true, keyPending: true };
           },
           rejectMemberJoin: async () => ({ state: 'rejected' }),
@@ -547,7 +594,9 @@ describe('encrypted team joining', () => {
     // Clicking approve on the email request sends explicit mode.
     await act(async () => action('email-req').click());
     await settle();
-    expect(approvals).toEqual([['refused-team', 'email-req', 'explicit']]);
+    expect(approvals).toEqual([
+      ['refused-team', 'email-req', 'explicit', application('email-req', 'email').keyPackageHex],
+    ]);
     // Inviting while that email's earlier applicant is still waiting says what to do.
     const input = container.querySelector('input[type="email"]') as HTMLInputElement;
     await act(async () => {

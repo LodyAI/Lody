@@ -436,6 +436,80 @@ const ADMITTED_E2EE_ACTIONS: &[&str] = &[
     "unlock",
     "complete_pending_wipe",
     "security_code",
+    "desktop_prepare_creation",
+    "desktop_record_created",
+    "desktop_open",
+    "desktop_close",
+    "desktop_status",
+    "desktop_refresh",
+    "desktop_read_identity",
+    "desktop_upgrade_halt",
+    "desktop_ingest_ledger_records",
+    "desktop_ledger_view",
+    "desktop_reset_identity",
+    "desktop_content_streams_token",
+    "desktop_seal",
+    "desktop_open_content",
+    "desktop_prepare_dispatch",
+    "desktop_accept_dispatch_response",
+    "desktop_prepare_feature_rpc",
+    "desktop_accept_feature_rpc_response",
+    "desktop_sign_permission_response",
+    "desktop_sign_schedule_declaration",
+    "desktop_sign_fork_claim_resolution",
+    "desktop_prepare_local_agent",
+    "desktop_admit_local_agent",
+    "desktop_reset_local_agent",
+    "desktop_request_account_pairing",
+    "desktop_account_pairing_request",
+    "desktop_cancel_account_pairing",
+    "desktop_account_pairing_code",
+    "desktop_inspect_account_pairing",
+    "desktop_approve_account_pairing",
+    "desktop_decline_account_pairing",
+    "desktop_management_state",
+    "desktop_update_keys",
+    "desktop_revoke_device",
+    "desktop_revoke_device_and_rotate",
+    "desktop_create_member_invitation",
+    "desktop_revoke_member_invitation",
+    "desktop_prepare_member_join",
+    "desktop_claim_member_join",
+    "desktop_pending_member_join",
+    "desktop_cancel_pending_member_join",
+    "desktop_member_join_requests",
+    "desktop_approve_member_join",
+    "desktop_reject_member_join",
+    "desktop_member_key_deliveries",
+    "desktop_retry_member_key_delivery",
+    "desktop_remove_member",
+    "desktop_set_member_role",
+    "desktop_transfer_ownership",
+    "desktop_recovery_replacement_plan",
+    "desktop_recent_account_security_events",
+    "desktop_recovery_passkey_available",
+    "desktop_recovery_passkey_default_label",
+    "desktop_create_recovery_vault",
+    "desktop_save_recovery_vault_file",
+    "desktop_set_recovery_password",
+    "desktop_remove_recovery_password",
+    "desktop_setup_workspace_recovery",
+    "desktop_setup_recovery_for_workspaces",
+    "desktop_list_recovery_passkeys",
+    "desktop_add_recovery_passkey",
+    "desktop_remove_recovery_passkey",
+    "desktop_begin_recovery_replacement",
+    "desktop_replace_recovery_vault",
+    "desktop_continue_recovery_replacement",
+    "desktop_abandon_recovery_replacement",
+    "desktop_inspect_recovery_file",
+    "desktop_restore_from_recovery_file",
+    "desktop_read_machine_sharing",
+    "desktop_update_machine_sharing",
+    "desktop_begin_remote_machine_pairing",
+    "desktop_inspect_remote_machine_pairing",
+    "desktop_approve_remote_machine_pairing",
+    "desktop_cancel_remote_machine_pairing",
 ];
 
 fn authorize_zero_key_action(surface: &str, action: &str, allowlist: &[&str]) -> PortResult<()> {
@@ -609,6 +683,8 @@ async fn execute_workspace(
             json_reply(json!({
                 "workspaceId": ws_id.0,
                 "securityMode": mode,
+                "attached": runtime.is_workspace_attached(&ws_id),
+                "attachedWorkspaces": runtime.attached_workspaces(),
                 "activeWorkspace": runtime.active_workspace(),
                 "readOnlyOffline": runtime.read_only_offline(),
                 "stale": stale,
@@ -1371,7 +1447,7 @@ async fn execute_history(
             }))
         }
         "append_turn" | "create_turn" => {
-            let writer_seed_b64 = require_str(&payload, "writerSeedB64")?.to_string();
+            let owner_b64 = require_str(&payload, "ownerB64")?.to_string();
             let content = payload.get("content").ok_or_else(|| {
                 PortError::new(PortErrorKind::InvalidInput, "payload.content is required")
             })?;
@@ -1393,7 +1469,7 @@ async fn execute_history(
                 .write_batch(
                     vec![write],
                     RoostWriteBatchOpts {
-                        writer_seed_b64,
+                        owner_b64,
                         ..RoostWriteBatchOpts::default()
                     },
                 )
@@ -1414,7 +1490,7 @@ async fn execute_history(
             }))
         }
         "seal_turn" => {
-            let writer_seed_b64 = require_str(&payload, "writerSeedB64")?.to_string();
+            let owner_b64 = require_str(&payload, "ownerB64")?.to_string();
             let turn_id_hex = require_str(&payload, "turnIdHex")?.to_string();
             let expected_next_seq = payload
                 .get("expectedNextSeq")
@@ -1432,7 +1508,7 @@ async fn execute_history(
                         expected_next_seq,
                     }],
                     RoostWriteBatchOpts {
-                        writer_seed_b64,
+                        owner_b64,
                         ..RoostWriteBatchOpts::default()
                     },
                 )
@@ -2479,6 +2555,7 @@ async fn execute_client_meta(
             "readOnlyOffline": runtime.read_only_offline(),
             "active": runtime.is_foreground_active(),
             "activeWorkspace": runtime.active_workspace(),
+            "attachedWorkspaces": runtime.attached_workspaces(),
             "ready": runtime.is_started(),
             "e2eeMode": runtime.e2ee_engine().engine_mode_name(),
         })),

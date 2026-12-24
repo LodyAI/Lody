@@ -31,7 +31,17 @@ import { usePostHog } from '@/lib/posthog-context';
 import { capturePostHogEvent } from '@/lib/posthog-analytics';
 import { SessionWindowMenuItem } from './session-window-menu-item';
 import { SIDEBAR_ROW_LINE_CLASS, sidebarSurface } from './sidebar-surface';
-import { memo, useCallback, useEffect, useMemo, useRef, useState, type ReactNode } from 'react';
+import {
+  lazy,
+  memo,
+  Suspense,
+  useCallback,
+  useEffect,
+  useMemo,
+  useRef,
+  useState,
+  type ReactNode,
+} from 'react';
 import { startSessionMentionDrag } from '@/lib/session-mention-drag';
 import {
   closestCenter,
@@ -55,7 +65,10 @@ import { useAtom, useAtomValue, useSetAtom, useStore } from 'jotai';
 import { useOpenToday } from '@/components/today/use-open-today';
 import { getCommandKeybindings, useCommand } from '@/lib/commands';
 import {
+  DEFAULT_GITHUB_BASE_URL,
+  isBotSession,
   machineSupportsLocalProjectRemovalProtocol,
+  remoteRepoKey,
   resolveSessionHistoryBackendKind,
   type LocalProjectId,
   type LocalProjectMeta,
@@ -74,7 +87,7 @@ import {
   type StatusViewLayoutInput,
   type StatusViewSession,
 } from '@lody/shared';
-import { resolveSessionRepoIdentity } from '@/lib/session-repo';
+import { resolveSessionRepoIdentity, type SessionRepoNavigationTarget } from '@/lib/session-repo';
 import { useWorkspaceCatalog } from '@/hooks/use-workspace-catalog';
 import { useStatusViewWritable } from '@/hooks/use-status-view-writable';
 import {
@@ -405,6 +418,7 @@ import {
   setMobileDrawerOpenAtom,
   userAtom,
   WORKSPACE_FOCUS_SCOPES,
+  botModeFeatureEnabledAtom,
 } from '@/atoms';
 import {
   activeWorkspaceRuntimeAtom,
@@ -416,6 +430,8 @@ import {
   setWorkspaceContextAtom,
 } from '@/atoms';
 import { archivedSessionListAtom, docMetaCacheScopeAtom } from '@/atoms/doc-meta';
+import { SidebarSpecialistBotsSection } from '@/components/bot/sidebar-specialist-bots-section';
+import { useWorkspaceBots } from '@/components/bot/use-workspace-bots';
 import { sessionHasUnreadMessages } from '@/lib/session-read-receipt';
 import { useWorkspaceRouteTargetSlug } from '../providers/workspace-route-target';
 import { resolveWorkspaceDataScope } from '@/lib/workspace-data-scope';
@@ -435,6 +451,7 @@ import { useEnableLocalAgent } from '@/hooks/use-enable-local-agent';
 import { importSidebarLocalProject } from '@/components/sidebar-local-project-import';
 import { sessionLiveStatusesAtom } from '@/atoms/presence';
 import { registerActiveStatusViewStateSource } from '@/atoms/status-view-state';
+import { runArchiveActionWithUndo, runStatusActionWithUndo } from '@/lib/session-action-undo';
 import {
   useArchiveSessionWithConfirmation,
   useMoveToFocusWithConfirmation,
@@ -534,6 +551,7 @@ import {
   getEffectiveSessionActivitySummary,
   getEffectiveLatestMessageAt,
   getLatestPullRequestInfo,
+  partitionRepoSessionsByMachine,
   placeWorkspaceSessionsWithOpeners,
   planSidebarMarkAllRead,
   resolveSidebarLogicalParentRowId,
@@ -541,7 +559,12 @@ import {
   type EffectiveSessionActivitySummary,
   type SessionListScope,
 } from './sessions/session-list-rows';
-import { getSelectedLocalProjectKey, parseChatLandingSearch } from './chat/chat-landing-derived';
+import {
+  getSelectedLocalProjectKey,
+  parseChatLandingSearch,
+  pickChatLandingSelectionParams,
+  type ChatLandingSearch,
+} from './chat/chat-landing-derived';
 import { useSessionActions } from '@/hooks/use-session-actions';
 import {
   useLocalProjectRemovalResultNotifications,
@@ -637,15 +660,19 @@ import {
 } from '@/components/sessions/parent-conversation-picker-dialog';
 import { copyTextToClipboard } from '@/lib/clipboard';
 
+const LazySpecialistBotDialog = lazy(() =>
+  import('@/components/bot/specialist-bot-dialog').then((m) => ({ default: m.SpecialistBotDialog }))
+);
+
 /** A machine's sidebar label: its name without the mDNS `.local` suffix. */
 const sidebarMachineLabel = (name: string): string => name.trim().replace(/\.local$/i, '');
 
 /**
- * Space below a top-level group (a machine, GitHub Worktrees): 16px when open,
+ * Space below a top-level group (a machine, Repositories): 16px when open,
  * wider than the 12px between repo groups inside a section and far wider than
  * the 2px from a header to its first row, so each header binds to its rows.
  */
-// No `last:mb-0`: the last machine group is followed by GitHub Worktrees and
+// No `last:mb-0`: the last machine group is followed by Repositories and
 // Chats, which need the same gap as between machines.
 const SIDEBAR_TOP_GROUP_SPACING = (collapsed: boolean) =>
   stylex.props(collapsed ? appStyles.groupCollapsedSpacing : appStyles.groupOpenSpacing).className;
@@ -703,14 +730,15 @@ function getDocsLinkOrigin(): string {
 }
 
 function getStableRepoFullNames(tasks: { repoFullName?: string | null }[]): string[] {
-  const seen = new Set<string>();
+  const seenLower = new Set<string>();
   const ordered: string[] = [];
 
   for (const task of tasks) {
     const repoFullName = typeof task.repoFullName === 'string' ? task.repoFullName.trim() : '';
     if (!repoFullName) continue;
-    if (seen.has(repoFullName)) continue;
-    seen.add(repoFullName);
+    const lower = repoFullName.toLowerCase();
+    if (seenLower.has(lower)) continue;
+    seenLower.add(lower);
     ordered.push(repoFullName);
   }
 
@@ -2241,6 +2269,14 @@ export function LoroAppSidebar({
   const selectedSessionId = useMemo(() => {
     return getSelectedSessionId(location.pathname, workspaceSlug);
   }, [location.pathname, workspaceSlug]);
+  const selectedBotId = useMemo(() => {
+    const match = location.pathname.match(/\/bots\/([^/?#]+)/);
+    if (!match?.[1] || match[1] === 'new') return null;
+    return decodeURIComponent(match[1]);
+  }, [location.pathname]);
+  const isNewBotRoute = Boolean(
+    workspaceSlug && location.pathname === `/${workspaceSlug}/bots/new`
+  );
   // Row handlers read the selection at call time: depending on it would hand
   // every sidebar row a new callback on each switch and re-render all of them.
   const selectedSessionIdRef = useRef(selectedSessionId);
@@ -2258,7 +2294,8 @@ export function LoroAppSidebar({
     const search = location.search as Record<string, unknown>;
     const context = search?.context;
     if (context === 'chat') return ONLY_CHATS_KEY;
-    if (context === 'github' && typeof search?.repo === 'string') return search.repo;
+    if ((context === 'github' || context === 'gitlab') && typeof search?.repo === 'string')
+      return search.repo;
     // Local project selection is handled by selectedLocalProjectKey, but we still need
     // to suppress the "home" nav highlight when a local project is selected via search params.
     if (context === 'local') return '__local_project__';
@@ -2278,11 +2315,29 @@ export function LoroAppSidebar({
       if (workspaceSlug) openToday({ workspaceSlug, sameWorkspace: true });
     },
   });
+  useCommand({
+    id: 'prs.open',
+    title: t('commands.prs.open', 'Open Pull Requests'),
+    titleKey: 'commands.prs.open',
+    category: 'Navigation',
+    keybindings: getCommandKeybindings('prs.open'),
+    when: () => Boolean(workspaceSlug),
+    run: () => {
+      if (!workspaceSlug) return;
+      closeMobileDrawer();
+      void router.navigate({
+        to: '/$workspaceName/prs',
+        params: { workspaceName: workspaceSlug },
+      });
+    },
+  });
   const activeNav = useMemo(() => {
     if (isArchiveRoute(location.pathname, workspaceSlug)) return 'archive';
     if (workspaceSlug && location.pathname.startsWith(`/${workspaceSlug}/schedules`))
       return 'schedules';
     if (workspaceSlug && location.pathname.startsWith(`/${workspaceSlug}/today`)) return 'today';
+    if (isNewBotRoute) return 'bot';
+    if (workspaceSlug && location.pathname.startsWith(`/${workspaceSlug}/prs`)) return 'prs';
     if (
       isHomeRoute(location.pathname, workspaceSlug) &&
       !selectedSessionId &&
@@ -2290,7 +2345,7 @@ export function LoroAppSidebar({
     )
       return 'home';
     return null;
-  }, [location.pathname, selectedSessionId, activeNewSessionGroup, workspaceSlug]);
+  }, [activeNewSessionGroup, isNewBotRoute, location.pathname, selectedSessionId, workspaceSlug]);
 
   const [taskOwnerSelection, setTaskOwnerSelection] = useAtom(taskOwnerSelectionAtom);
   const [taskMachineSelection, setTaskMachineSelection] = useAtom(taskMachineSelectionAtom);
@@ -2463,6 +2518,7 @@ export function LoroAppSidebar({
     archiveSession,
     archiveSessions,
     archiveSettledSessions,
+    restoreSession,
     markSessionRead,
     markSessionUnread,
     runStatusViewCommand,
@@ -2470,6 +2526,7 @@ export function LoroAppSidebar({
     settleSession,
     moveSessionToFocus,
     setSessionParentConversation,
+    updateSessionMetadata,
     updateSessionTitle,
   } = useSessionActions();
   const {
@@ -2482,8 +2539,28 @@ export function LoroAppSidebar({
   const { removeLocalProject } = useRemoveLocalProject();
   const liveSessionStatuses = useAtomValue(sessionLiveStatusesAtom);
 
-  const archiveSessionWithConfirmation = useArchiveSessionWithConfirmation(archiveSession);
-  const settleSessionWithConfirmation = useSettleSessionWithConfirmation(settleSession);
+  const archiveSessionWithConfirmation = useArchiveSessionWithConfirmation((sessionId, options) =>
+    runArchiveActionWithUndo({
+      store,
+      sessionId,
+      options,
+      archiveSession,
+      restoreSession,
+      notice: t('sessions.status.archivedToast', 'Session archived'),
+      undoLabel: t('common.undo', 'Undo'),
+    })
+  );
+  const settleSessionWithConfirmation = useSettleSessionWithConfirmation((sessionId, options) =>
+    runStatusActionWithUndo({
+      store,
+      sessionId,
+      includeOpenedSessions: options?.includeOpenedSessions === true,
+      run: () => settleSession(sessionId, options),
+      updateSessionMetadata,
+      notice: t('sessions.status.settledToast', 'Session settled'),
+      undoLabel: t('common.undo', 'Undo'),
+    })
+  );
   const snoozeSessionWithConfirmation = useSnoozeSessionWithConfirmation(snoozeSession);
   const moveToFocusWithConfirmation = useMoveToFocusWithConfirmation(moveSessionToFocus);
   const rejectHistoryWrite = useCallback(
@@ -2832,6 +2909,8 @@ export function LoroAppSidebar({
     [closeMobileDrawer, router, workspaceSlug]
   );
 
+  const botModeEnabled = useAtomValue(botModeFeatureEnabledAtom);
+
   const handleOpenProjectSettings = useCallback(
     (machineId: MachineId, localProjectId: string) => {
       closeMobileDrawer();
@@ -2975,6 +3054,7 @@ export function LoroAppSidebar({
     const sourceSessions = sessionsListLoading ? [] : sessions;
 
     for (const session of sourceSessions) {
+      if (isBotSession(session)) continue;
       const project = session.project;
       if (!project || project.kind !== 'local') continue;
       // A multi-repository Session belongs to its Project group, even though
@@ -3026,15 +3106,23 @@ export function LoroAppSidebar({
   );
 
   const handleNavigateToNewSession = useCallback(
-    (repoFullName?: string) => {
+    (target?: SessionRepoNavigationTarget) => {
       if (!workspaceSlug) return;
       closeMobileDrawer();
+      const search: ChatLandingSearch = !target
+        ? { context: 'chat' }
+        : target.provider === 'gitlab'
+          ? {
+              context: 'gitlab',
+              repo: target.remoteRepo.repoPath,
+              baseUrl: target.remoteRepo.baseUrl,
+              ...(target.machineId ? { machine: target.machineId } : {}),
+            }
+          : { context: 'github', repo: target.repoFullName };
       void router.navigate({
         to: '/$workspaceName/chat',
         params: { workspaceName: workspaceSlug },
-        search: repoFullName
-          ? { context: 'github' as const, repo: repoFullName }
-          : { context: 'chat' as const },
+        search,
       });
     },
     [closeMobileDrawer, router, workspaceSlug]
@@ -3290,7 +3378,7 @@ export function LoroAppSidebar({
         id: task.sessionId,
         kind: isGitlab ? 'gitlab' : 'github',
         title: task.title,
-        sectionLabel: repoName || (isGitlab ? 'GitLab' : 'GitHub Worktrees'),
+        sectionLabel: repoName || (isGitlab ? 'GitLab' : 'GitHub'),
         subtitle: repoName || null,
         repoFullName: repoName || null,
         repoProvider,
@@ -3476,7 +3564,7 @@ export function LoroAppSidebar({
     t,
   ]);
   previousSidebarItemsRef.current = allSidebarItems;
-  // `allSidebarItems` covers Chats, GitHub Worktrees, Project groups, and Local
+  // `allSidebarItems` covers Chats, Repositories, Project groups, and Local
   // Projects in the active task-owner scope, matching every organize mode.
   const unreadSidebarItems = useMemo(
     () => allSidebarItems.filter((item) => item.hasUnreadMessages),
@@ -3754,12 +3842,14 @@ export function LoroAppSidebar({
       onNewChat: (sectionId) => {
         if (!workspaceSlug) return;
         const { pathname, search } = router.state.location;
-        const { context, machine, project, repo, group } =
-          pathname === `/${workspaceSlug}/chat` ? parseChatLandingSearch(search) : {};
+        const selection =
+          pathname === `/${workspaceSlug}/chat`
+            ? pickChatLandingSelectionParams(parseChatLandingSearch(search))
+            : {};
         void router.navigate({
           to: '/$workspaceName/chat',
           params: { workspaceName: workspaceSlug },
-          search: { context, machine, project, repo, group, pinSection: sectionId },
+          search: { ...selection, pinSection: sectionId },
         });
       },
     };
@@ -4264,10 +4354,50 @@ export function LoroAppSidebar({
       }),
     [catalogLocalProjectSections, projectGroupSessions, projectGroupStates, workspaceProjects]
   );
+  const {
+    primaryBot,
+    primaryBotBadgeCount: botBadgeCount,
+    specialistBots,
+    specialistBotItems,
+    sharedBotItems,
+  } = useWorkspaceBots({
+    enabled: botModeEnabled,
+    allActiveSessions,
+    childSessionsByParent,
+    currentUserId: myAccountId,
+    liveSessionStatuses,
+    sendStates,
+  });
+  const [specialistBotDialog, setSpecialistBotDialog] = useState<
+    { open: false } | { open: true; mode: 'create' } | { open: true; mode: 'edit'; botId: string }
+  >({ open: false });
+  const editingSpecialistBot = useMemo(
+    () =>
+      specialistBotDialog.open && specialistBotDialog.mode === 'edit'
+        ? (specialistBots.find((b) => b.id === specialistBotDialog.botId) ?? null)
+        : null,
+    [specialistBotDialog, specialistBots]
+  );
+  const handleBotClicked = useCallback(() => {
+    if (!workspaceSlug) return;
+    closeMobileDrawer();
+    if (primaryBot) {
+      void router.navigate({
+        to: '/$workspaceName/bots/$botId',
+        params: { workspaceName: workspaceSlug, botId: primaryBot.id },
+      });
+      return;
+    }
+    void router.navigate({
+      to: '/$workspaceName/bots/new',
+      params: { workspaceName: workspaceSlug },
+    });
+  }, [closeMobileDrawer, primaryBot, router, workspaceSlug]);
+
   // Filter after pinned trees and opened-by placement have assigned each row
   // its final group. Keep the catalog above for Updated/Pinned and saved order.
   // With "Hide Empty Projects" off, every catalog project stays listed.
-  const localProjectSections = useMemo(
+  const registeredMachineSections = useMemo(
     () =>
       selectVisibleLocalProjectSections({
         sections: catalogLocalProjectSections,
@@ -4286,9 +4416,141 @@ export function LoroAppSidebar({
       workspaceLocalProjectSessionsByKey,
     ]
   );
+  // Compute repos array from persisted state
+  const repos = useMemo<SessionListRepoState[]>(() => {
+    const canonicalByLower = new Map<string, string>();
+    for (const repoFullName of repoFullNames) {
+      canonicalByLower.set(repoFullName.toLowerCase(), repoFullName);
+    }
+    const collapsedByLower = new Map<string, boolean>();
+    for (const [key, collapsed] of Object.entries(repoCollapseState)) {
+      if (collapsed) {
+        collapsedByLower.set(key.toLowerCase(), true);
+      }
+    }
+    const result: SessionListRepoState[] = [];
+    const seenLower = new Set<string>();
+
+    // First, add repos in persisted order (if they still exist)
+    for (const orderedName of repoOrder) {
+      const lower = orderedName.trim().toLowerCase();
+      const canonical = canonicalByLower.get(lower);
+      if (canonical && !seenLower.has(lower)) {
+        seenLower.add(lower);
+        result.push({
+          repoFullName: canonical,
+          collapsed:
+            repoCollapseState[canonical] ??
+            repoCollapseState[orderedName] ??
+            collapsedByLower.get(lower) ??
+            false,
+        });
+      }
+    }
+
+    // Then, add any new repos not in the persisted order
+    for (const repoFullName of repoFullNames) {
+      const lower = repoFullName.toLowerCase();
+      if (!seenLower.has(lower)) {
+        seenLower.add(lower);
+        result.push({
+          repoFullName,
+          collapsed: repoCollapseState[repoFullName] ?? collapsedByLower.get(lower) ?? false,
+        });
+      }
+    }
+
+    return result;
+  }, [repoFullNames, repoOrder, repoCollapseState]);
+
+  // A machine with no registered folder still gets a group when conversations
+  // run there from a repository, so a Cloud Machine is listed by name. Registered
+  // folders, not "Hide Empty Projects", decide which machines already have a
+  // group, so flipping the filter never moves a conversation.
+  const repoSessionPlacement = useMemo(() => {
+    const registered = new Set(
+      catalogLocalProjectSections.flatMap((section) =>
+        section.machineId ? [section.machineId] : []
+      )
+    );
+    return partitionRepoSessionsByMachine(
+      workspaceRepoSessions,
+      (machineId) => !registered.has(machineId) && machineMetaMap.has(machineId)
+    );
+  }, [catalogLocalProjectSections, machineMetaMap, workspaceRepoSessions]);
+  const reposOnMachine = useCallback(
+    (machineId: MachineId | null | undefined): SessionListRepoState[] => {
+      const rows = machineId ? repoSessionPlacement.byMachine.get(machineId) : undefined;
+      if (!rows?.length) return EMPTY_REPO_STATES;
+      const names = new Set(rows.map((row) => (row.repoFullName ?? '').trim()));
+      return repos.filter((repo) => names.has(repo.repoFullName));
+    },
+    [repoSessionPlacement, repos]
+  );
+  const repositoriesSectionRepos = useMemo(() => {
+    const names = new Set(repoSessionPlacement.rest.map((row) => (row.repoFullName ?? '').trim()));
+    return repos.filter((repo) => names.has(repo.repoFullName));
+  }, [repoSessionPlacement, repos]);
+  type MachineSection = (typeof registeredMachineSections)[number];
+  const localProjectSections = useMemo<MachineSection[]>(() => {
+    if (repoSessionPlacement.byMachine.size === 0) return registeredMachineSections;
+    const repoOnly: MachineSection[] = [];
+    for (const machineId of repoSessionPlacement.byMachine.keys()) {
+      const machine = machineMetaMap.get(machineId);
+      if (!machine) continue;
+      const isLocal = machineId === localMachineId;
+      const access = resolveMachineAccess({
+        machineId,
+        machineOwnerUserId: machine.ownerUserId,
+        currentUserId: userId,
+        localMachineId,
+        security: workspaceSecurity,
+        shareEvidence: { kind: 'visibility_row', access: machineAccessByMachineId.get(machineId) },
+      });
+      const name = typeof machine.name === 'string' ? machine.name.trim() : '';
+      repoOnly.push({
+        kind: isLocal ? 'local' : 'remote',
+        sectionKey: machineId,
+        machineId,
+        sectionLabel: name ? sidebarMachineLabel(name) : machineId,
+        machineDisplayName: name || null,
+        canImport: isLocal && isElectron,
+        canRemoveProject: false,
+        defaultCollapsed: !isLocal && access.isTeammateForGrouping,
+        projects: [],
+      });
+    }
+    const machineOf = (section: MachineSection) =>
+      section.machineId ? machineMetaMap.get(section.machineId) : undefined;
+    return [...registeredMachineSections, ...repoOnly].sort((left, right) => {
+      if (left.kind !== right.kind) return left.kind === 'local' ? -1 : 1;
+      const leftMachine = machineOf(left);
+      const rightMachine = machineOf(right);
+      if (!leftMachine || !rightMachine) return 0;
+      return compareSidebarMachineOrder(
+        leftMachine,
+        rightMachine,
+        lastKnownLocalMachineId,
+        userId,
+        {
+          security: workspaceSecurity,
+          accessByMachineId: machineAccessByMachineId,
+        }
+      );
+    });
+  }, [
+    lastKnownLocalMachineId,
+    localMachineId,
+    machineAccessByMachineId,
+    machineMetaMap,
+    registeredMachineSections,
+    repoSessionPlacement,
+    userId,
+    workspaceSecurity,
+  ]);
   const showGithubWorktrees =
     sessionsListLoading ||
-    workspaceRepoSessions.length > 0 ||
+    repoSessionPlacement.rest.length > 0 ||
     projectGroupPlacement.anywhere.states.length > 0 ||
     projectGroupPlacement.anywhere.sessions.length > 0;
   const requestProjectEditor = useSetAtom(projectEditorRequestAtom);
@@ -4332,9 +4594,35 @@ export function LoroAppSidebar({
       }),
     [handleFolderReady, requestProjectEditor]
   );
+  const handleViewRepoPullRequests = useCallback(
+    (repoFullName: string) => {
+      if (!workspaceSlug) return;
+      closeMobileDrawer();
+      const repoKey = remoteRepoKey({
+        provider: 'github',
+        baseUrl: DEFAULT_GITHUB_BASE_URL,
+        repoPath: repoFullName,
+      });
+      void router.navigate({
+        to: '/$workspaceName/prs',
+        params: { workspaceName: workspaceSlug },
+        search: { repo: repoKey },
+      });
+    },
+    [closeMobileDrawer, router, workspaceSlug]
+  );
   const handleToggleProjectGroupCollapsed = useCallback(
     (groupKey: string) => {
       setRepoCollapseState((prev) => ({ ...prev, [groupKey]: !prev[groupKey] }));
+    },
+    [setRepoCollapseState]
+  );
+  const handleToggleRepoCollapsed = useCallback(
+    (repoFullName: string) => {
+      setRepoCollapseState((prev) => ({
+        ...prev,
+        [repoFullName]: !prev[repoFullName],
+      }));
     },
     [setRepoCollapseState]
   );
@@ -4370,6 +4658,36 @@ export function LoroAppSidebar({
         getSessionHref={getSessionHref}
       />
     ) : null;
+  const renderMachineRepoList = (machineId: MachineId | null | undefined) => {
+    const rows = machineId ? repoSessionPlacement.byMachine.get(machineId) : undefined;
+    return rows?.length ? (
+      <SessionList
+        sessions={rows}
+        repos={reposOnMachine(machineId)}
+        isLoading={false}
+        selectedSessionId={selectedSessionId}
+        activeGroupKey={activeNewSessionGroup}
+        onSelectSession={handleNavigateToSession}
+        onNavigateSessionTab={handleNavigateToSession}
+        onArchiveSession={handleArchiveSession}
+        onSettleSession={statusViewWritable ? handleSettleSession : undefined}
+        onMarkSessionUnread={handleMarkSessionUnread}
+        onRenameSession={handleRenameSession}
+        onSetSessionParentConversation={handleSetSessionParentConversation}
+        onTogglePinSession={handleTogglePinSession}
+        onCopySessionUrl={handleCopySessionUrl}
+        onShareSessionWithTeam={handleRequestShareSession}
+        onToggleRepoCollapsed={handleToggleRepoCollapsed}
+        onEditRepoProject={handleEditRepoProject}
+        onViewRepoPullRequests={handleViewRepoPullRequests}
+        onArchiveRepoChats={handleArchiveProjectChats}
+        onMarkSectionRead={handleMarkRead}
+        onOpenPullRequest={handleOpenTaskPullRequest}
+        onNavigateToNewSession={handleNavigateToNewSession}
+        getSessionHref={getSessionHref}
+      />
+    ) : null;
+  };
   // The pinned area takes the filter whenever it renders, including when it only
   // holds empty pin sections.
   const firstSectionFilterAction =
@@ -4394,6 +4712,9 @@ export function LoroAppSidebar({
             : undefined;
           const projectSessions = () =>
             sectionProjectKeys.flatMap((key) => workspaceLocalProjectSessionsByKey.get(key) ?? []);
+          const machineRepoRows = section.machineId
+            ? (repoSessionPlacement.byMachine.get(section.machineId) ?? [])
+            : [];
           const machineMeta = section.machineId ? machineMetaMap.get(section.machineId) : undefined;
           const sectionMachine: SidebarMachineInfo | null =
             section.machineId && machineMeta
@@ -4428,7 +4749,7 @@ export function LoroAppSidebar({
                     sendStates
                   ),
                   summarizeSidebarGroupActivity(
-                    machineGroups?.sessions ?? [],
+                    [...(machineGroups?.sessions ?? []), ...machineRepoRows],
                     sendStates,
                     (row) => row.sessionId
                   )
@@ -4466,7 +4787,7 @@ export function LoroAppSidebar({
                   SIDEBAR_STICKY_SECTION_HEADER_CLASS
                 )}
               >
-                {/* No icon: a machine group reads like GitHub Worktrees and
+                {/* No icon: a machine group reads like Repositories and
                     Chats. "Offline" marks the exception, and hovering the
                     header tells what the group is (owner, status, OS). */}
                 <SidebarSectionHeader
@@ -4514,6 +4835,7 @@ export function LoroAppSidebar({
                             sidebarItemById.get(id)?.hasUnreadMessages ? [id] : []
                           ),
                           ...unreadSessionRowIds(machineGroups?.sessions ?? []),
+                          ...unreadSessionRowIds(machineRepoRows),
                         ]}
                       />
                     ) : null
@@ -4627,6 +4949,7 @@ export function LoroAppSidebar({
                     </SortableContext>
                   </DndContext>
                   {renderProjectGroupList(machineGroups)}
+                  {renderMachineRepoList(section.machineId)}
                 </>
               )}
             </div>
@@ -4634,37 +4957,6 @@ export function LoroAppSidebar({
         })}
       </div>
     );
-
-  // Compute repos array from persisted state
-  const repos = useMemo<SessionListRepoState[]>(() => {
-    const repoSet = new Set(repoFullNames);
-    const result: SessionListRepoState[] = [];
-    const seen = new Set<string>();
-
-    // First, add repos in persisted order (if they still exist)
-    for (const repoFullName of repoOrder) {
-      if (repoSet.has(repoFullName) && !seen.has(repoFullName)) {
-        seen.add(repoFullName);
-        result.push({
-          repoFullName,
-          collapsed: repoCollapseState[repoFullName] ?? false,
-        });
-      }
-    }
-
-    // Then, add any new repos not in the persisted order
-    for (const repoFullName of repoFullNames) {
-      if (!seen.has(repoFullName)) {
-        seen.add(repoFullName);
-        result.push({
-          repoFullName,
-          collapsed: repoCollapseState[repoFullName] ?? false,
-        });
-      }
-    }
-
-    return result;
-  }, [repoFullNames, repoOrder, repoCollapseState]);
 
   // Append-only sync: register newly discovered repos into `repoOrder`, but
   // never remove. Removing on transient disappearance (scope/visibility/sync
@@ -4676,11 +4968,12 @@ export function LoroAppSidebar({
     if (sessionsListLoading) return;
     if (repoFullNames.length === 0) return;
     const prevOrder = repoOrderRef.current;
-    const known = new Set(prevOrder);
+    const knownLower = new Set(prevOrder.map((entry) => entry.trim().toLowerCase()));
     const newRepos: string[] = [];
     for (const repoFullName of repoFullNames) {
-      if (!known.has(repoFullName)) {
-        known.add(repoFullName);
+      const lower = repoFullName.toLowerCase();
+      if (!knownLower.has(lower)) {
+        knownLower.add(lower);
         newRepos.push(repoFullName);
       }
     }
@@ -4851,6 +5144,14 @@ export function LoroAppSidebar({
       connectionOffline: t('chat.mobileHome.connectionBanner.offline', 'Offline'),
       workspaceSyncing: t('sidebar.workspace.syncing', 'Syncing workspace…'),
       filter: filterLabels,
+      updated: {
+        heading: t('sidebar.updated.heading', 'Chats'),
+        emptyTitle: t('sidebar.updated.empty.title', 'Nothing yet'),
+        emptyDescription: t(
+          'sidebar.updated.empty.description',
+          'Start a chat or open a worktree to see it here.'
+        ),
+      },
     };
   }, [t, filterLabels]);
 
@@ -4883,10 +5184,10 @@ export function LoroAppSidebar({
     updateBanner,
   ]);
 
-  const githubWorktreesLabel = useMemo(() => t('sidebar.githubWorktrees', 'GitHub Worktrees'), [t]);
+  const githubWorktreesLabel = useMemo(() => t('sidebar.repositories', 'Repositories'), [t]);
   const githubWorktreesSessions = useMemo(
-    () => [...workspaceRepoSessions, ...projectGroupPlacement.anywhere.sessions],
-    [workspaceRepoSessions, projectGroupPlacement.anywhere.sessions]
+    () => [...repoSessionPlacement.rest, ...projectGroupPlacement.anywhere.sessions],
+    [repoSessionPlacement, projectGroupPlacement.anywhere.sessions]
   );
   const githubWorktreesCollapsedActivity = useMemo(
     () =>
@@ -4934,7 +5235,7 @@ export function LoroAppSidebar({
     ]
   );
 
-  // Chats renders after the GitHub Worktrees list so it reads as the last
+  // Chats renders after the Repositories list so it reads as the last
   // section in Workspace mode.
   const sidebarChatsContent = showChats ? (
     <SessionList
@@ -4969,16 +5270,6 @@ export function LoroAppSidebar({
     />
   ) : null;
 
-  const handleToggleRepoCollapsed = useCallback(
-    (repoFullName: string) => {
-      setRepoCollapseState((prev) => ({
-        ...prev,
-        [repoFullName]: !prev[repoFullName],
-      }));
-    },
-    [setRepoCollapseState]
-  );
-
   const handleMoveRepo = useCallback(
     (move: SessionListRepoMove) => {
       // Drag reorders only currently-visible repos. Preserve repos that exist
@@ -4996,7 +5287,7 @@ export function LoroAppSidebar({
   const sidebarSessionListProps = useMemo(
     () => ({
       sessions: githubWorktreesSectionCollapsed ? [] : githubWorktreesSessions,
-      repos: githubWorktreesSectionCollapsed ? [] : repos,
+      repos: githubWorktreesSectionCollapsed ? [] : repositoriesSectionRepos,
       projectGroups: githubWorktreesSectionCollapsed ? [] : projectGroupPlacement.anywhere.states,
       onToggleProjectGroupCollapsed: handleToggleProjectGroupCollapsed,
       onNewInProjectGroup: handleNewInProjectGroup,
@@ -5005,6 +5296,7 @@ export function LoroAppSidebar({
       onArchiveProjectGroupChats: handleArchiveProjectChats,
       onMoveProjectGroup: isMobile ? undefined : handleMoveProjectGroup,
       onEditRepoProject: handleEditRepoProject,
+      onViewRepoPullRequests: handleViewRepoPullRequests,
       onArchiveRepoChats: handleArchiveProjectChats,
       isLoading: githubWorktreesSectionCollapsed ? false : sessionsListLoading,
       selectedSessionId: selectedSessionId,
@@ -5047,6 +5339,7 @@ export function LoroAppSidebar({
       handleToggleRepoCollapsed,
       handleArchiveProjectChats,
       handleEditRepoProject,
+      handleViewRepoPullRequests,
       handleMoveProjectGroup,
       handleNewInProjectGroup,
       handleOpenProjectGroupSettings,
@@ -5055,7 +5348,7 @@ export function LoroAppSidebar({
       isMobile,
       projectGroupPlacement.anywhere.states,
       githubWorktreesSessions,
-      repos,
+      repositoriesSectionRepos,
       selectedSessionId,
       sessionsListLoading,
     ]
@@ -5182,6 +5475,8 @@ export function LoroAppSidebar({
         projects,
         projectGroups: groups?.states,
         projectGroupSessions: groups?.sessions,
+        repos: reposOnMachine(machineId),
+        repoSessions: repoSessionPlacement.byMachine.get(machineId),
       });
     }
     return result;
@@ -5192,6 +5487,8 @@ export function LoroAppSidebar({
     localProjectsSectionCollapseState,
     projectGroupPlacement,
     parentLookup,
+    reposOnMachine,
+    repoSessionPlacement,
     revealedRowsByGroup,
     workspaceLocalProjectSessionsByKey,
   ]);
@@ -5281,7 +5578,7 @@ export function LoroAppSidebar({
           githubSectionCollapsed: githubWorktreesSectionCollapsed,
           repoSessions: githubWorktreesSessions,
           projectGroups: projectGroupPlacement.anywhere.states,
-          repos,
+          repos: repositoriesSectionRepos,
           chatSessions: workspaceChatSessions,
           chatsCollapsed,
         },
@@ -5304,7 +5601,7 @@ export function LoroAppSidebar({
       pinnedSectionCollapsed,
       pinSectionsCollapsed,
       pinSectionsHidden,
-      repos,
+      repositoriesSectionRepos,
       revealedRowsByGroup,
       statusTiers,
       updatedBucketCollapseState,
@@ -5381,7 +5678,37 @@ export function LoroAppSidebar({
         // Traffic lights auto-hide in native fullscreen — drop the reserved
         // header inset so the sidebar's first row aligns with the top bar.
         isElectronMacOS={isElectronMacOS && !isElectronFullscreen}
-        activeNav={activeNav}
+        activeNav={
+          activeNav === 'bot' ||
+          (selectedBotId !== null &&
+            primaryBot !== null &&
+            (selectedBotId === primaryBot.id || selectedBotId === primaryBot.activeSessionId))
+            ? 'bot'
+            : activeNav
+        }
+        botBadge={botBadgeCount}
+        botName={primaryBot?.name ?? null}
+        botAvatarUrl={primaryBot?.avatarUrl ?? null}
+        hasBot={Boolean(primaryBot)}
+        specialistBotsSlot={
+          botModeEnabled ? (
+            <SidebarSpecialistBotsSection
+              items={specialistBotItems}
+              sharedItems={sharedBotItems}
+              selectedSessionId={selectedBotId}
+              onSelectBot={(botId) => {
+                if (!workspaceSlug) return;
+                closeMobileDrawer();
+                void router.navigate({
+                  to: '/$workspaceName/bots/$botId',
+                  params: { workspaceName: workspaceSlug, botId },
+                });
+              }}
+              onCreateBot={() => setSpecialistBotDialog({ open: true, mode: 'create' })}
+              onEditBot={(botId) => setSpecialistBotDialog({ open: true, mode: 'edit', botId })}
+            />
+          ) : undefined
+        }
         topContent={
           <>
             <E2eeDeviceRequestsButton {...stylex.props(themeStyles.glyph)} />
@@ -5459,6 +5786,7 @@ export function LoroAppSidebar({
         onWorkspaceSelected={handleWorkspaceSelected}
         onCreateWorkspaceClicked={handleCreateWorkspaceClicked}
         onHomeClicked={handleHomeClicked}
+        onBotClicked={botModeEnabled ? handleBotClicked : undefined}
         onArchiveClicked={handleArchiveClicked}
         onSchedulesClicked={() => {
           if (workspaceSlug) {
@@ -5471,6 +5799,14 @@ export function LoroAppSidebar({
         }}
         onTodayClicked={() => {
           if (workspaceSlug) openToday({ workspaceSlug, sameWorkspace: true });
+        }}
+        onPullRequestsClicked={() => {
+          if (!workspaceSlug) return;
+          closeMobileDrawer();
+          void router.navigate({
+            to: '/$workspaceName/prs',
+            params: { workspaceName: workspaceSlug },
+          });
         }}
         onDocsClicked={handleDocsClicked}
         onGithubClicked={handleGithubClicked}
@@ -5497,6 +5833,36 @@ export function LoroAppSidebar({
           void handleConfirmSessionShare();
         }}
       />
+
+      {botModeEnabled && specialistBotDialog.open ? (
+        <Suspense fallback={null}>
+          <LazySpecialistBotDialog
+            open
+            onOpenChange={(nextOpen) => {
+              if (!nextOpen) setSpecialistBotDialog({ open: false });
+            }}
+            mode={specialistBotDialog.mode}
+            editBot={editingSpecialistBot}
+            preferredMachineId={primaryBot?.machineId ?? null}
+            onCreated={(newBotId) => {
+              if (!workspaceSlug) return;
+              closeMobileDrawer();
+              void router.navigate({
+                to: '/$workspaceName/bots/$botId',
+                params: { workspaceName: workspaceSlug, botId: newBotId },
+              });
+            }}
+            onArchived={(archivedBotId) => {
+              if (selectedBotId === archivedBotId && workspaceSlug) {
+                void router.navigate({
+                  to: '/$workspaceName/chat',
+                  params: { workspaceName: workspaceSlug },
+                });
+              }
+            }}
+          />
+        </Suspense>
+      ) : null}
 
       {updateBanner ? (
         <UpdateChangelogDialog

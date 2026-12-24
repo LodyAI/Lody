@@ -733,8 +733,8 @@ export class AppIpc extends ProductWindowIpcService {
   }
 
   // Hands a workspace file to the OS default handler — the same thing a
-  // double-click in Finder/Explorer does. Limit this to known documents and
-  // ordinary folders; unsupported types can still use `revealLocalPath`.
+  // double-click in Finder/Explorer does, except for types that double-click
+  // would run; those can still use `revealLocalPath`.
   @IpcMethod()
   async openLocalPath(pathRaw: unknown) {
     if (typeof pathRaw !== 'string') {
@@ -849,7 +849,14 @@ export class AppIpc extends ProductWindowIpcService {
   async collectNativeDiagnostics(workspaceId: unknown) {
     assertProductWindowSender(getIpcContext().event)
     if (typeof workspaceId !== 'string' || !workspaceId) throw new Error('Invalid workspace')
-    return collectDesktopNativeDiagnostics(workspaceId)
+    const appServerRuntime = (() => {
+      try {
+        return getIpcServiceDeps().appServerRuntime
+      } catch {
+        return undefined
+      }
+    })()
+    return collectDesktopNativeDiagnostics(workspaceId, appServerRuntime)
   }
 
   /** Applies a changed native engine switch through the normal quit barrier. */

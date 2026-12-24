@@ -7,7 +7,7 @@ Translation: current
 
 ## 摘要
 
-Owner Zixuan Chen（zxch3n）于 2026-10-28 批准所列 E2EE Spec 修订，并于 2026-10-29 批准下述 client custody Spec 确切修订。权限账本仅批准已确认或已实现部分；账本 v1 冻结前，未定格式细节须单独审查。桌面保管在产品启用前须完成真机验收。Client custody 批准确立意图，不代表平台验收。2026-10-31 owner 批准了下述恢复保险库 Spec 修订，2026-11-01 批准了账号级个人设备配对增量，2026-11-02 批准了机器共享 Spec。[2026-12-03 提案](../../proposed/architecture/2026-12-03-e2ee-pq-signatures-and-checkpoints.zh.md)拟改变下文若干已批准的决定：快照加入、保留 `possess/v2` 与恢复包格式、client custody 的纯 JavaScript 私钥、iroh EndpointId 规则和六位数自动配对；修订后的 Spec 获批前，这些批准仍然有效。
+Owner Zixuan Chen（zxch3n）于 2026-10-28 批准所列 E2EE Spec 修订，并于 2026-10-29 批准下述 client custody Spec 确切修订。权限账本仅批准已确认或已实现部分；账本 v1 冻结前，未定格式细节须单独审查。桌面保管在产品启用前须完成真机验收。Client custody 批准确立意图，不代表平台验收。2026-10-31 owner 批准了下述恢复保险库 Spec 修订，2026-11-01 批准了账号级个人设备配对增量，2026-11-02 批准了机器共享 Spec。[2026-12-03 提案](2026-12-03-e2ee-pq-signatures-and-checkpoints.zh.md)拟改变下文若干已批准的决定：快照加入、保留 `possess/v2` 与恢复包格式、client custody 的纯 JavaScript 私钥、iroh EndpointId 规则和六位数自动配对；修订后的 Spec 获批前，这些批准仍然有效。
 
 ## 决定
 
@@ -236,7 +236,7 @@ Owner 批准了[原子移除](../../../../specs/e2ee/atomic-removal.zh.md)、[�
 
 批准范围包括：
 
-1. **白皮书 0.21**（[白皮书](../../../../specs/e2ee/whitepaper.zh.md)，接续 0.20 的 X-Wing 修订）及[后量子提案](../../proposed/architecture/2026-12-03-e2ee-pq-signatures-and-checkpoints.zh.md)中的决定：ML-DSA-65 + ECDSA-P384 复合控制签名、独立的 ECDSA-P384 设备签名、deviceId 指纹、持有证据移出账本、位置为 129 倍数的检查点与按加入路径的锚点、自动配对只用配对码、执行意图携带分叉声明、私钥运算不再有 JavaScript 回退、原生引擎只拿派生出的设备 P-384 私钥，以及新工作区声明能力 2、在其下 Guest 可准入自己的恢复设备 R 但不能准入机器。
+1. **白皮书 0.21**（[白皮书](../../../../specs/e2ee/whitepaper.zh.md)，接续 0.20 的 X-Wing 修订）及[后量子提案](2026-12-03-e2ee-pq-signatures-and-checkpoints.zh.md)中的决定：ML-DSA-65 + ECDSA-P384 复合控制签名、独立的 ECDSA-P384 设备签名、deviceId 指纹、持有证据移出账本、位置为 129 倍数的检查点与按加入路径的锚点、自动配对只用配对码、执行意图携带分叉声明、私钥运算不再有 JavaScript 回退、原生引擎只拿派生出的设备 P-384 私钥，以及新工作区声明能力 2、在其下 Guest 可准入自己的恢复设备 R 但不能准入机器。
 2. **配套 Spec 修订**：[基础边界](../../../../specs/e2ee-foundations.zh.md)、[检查点加入](../../../../specs/e2ee/snapshot-join.zh.md)、[邀请信任](../../../../specs/e2ee/invitation-trust.zh.md)（仍延后至 Post-GA）、[恢复保险库](../../../../specs/e2ee/recovery-vault.zh.md)、[客户端保管](../../../../specs/e2ee/client-custody.zh.md)、[桌面密钥保管](../../../../specs/e2ee/desktop-custody.zh.md)、[机器共享](../../../../specs/e2ee/machine-sharing.zh.md)、[原子移除](../../../../specs/e2ee/atomic-removal.zh.md)、[控制面可用性](../../../../specs/e2ee/control-plane-availability.zh.md)、[权限账本](../../../../specs/e2ee/permission-ledger.zh.md)、[原生引擎](../../../../specs/native-engine-cloud-e2ee.zh.md)、[Roost 流格式](../../../../specs/roost-streams-format.zh.md)和[主机身份密钥](../../../../specs/host-identity-keys.zh.md)。
 
 同一条消息要求本计划后续步骤不再请求审批，除非出现新的、未决定的重大决策。第 1 阶段的精确字节布局另行起草。批准只记录意图，不代表已实现、已部署、已完成外部审计或真机验收。
@@ -269,3 +269,26 @@ Owner 批准了[原子移除](../../../../specs/e2ee/atomic-removal.zh.md)、[�
 1. **[原生引擎 Spec](../../../../specs/native-engine-cloud-e2ee.zh.md) 第 6 节**与**[对话内容搜索 Spec](../../../../specs/conversation-search.zh.md)**：本地存储与搜索索引（含加密工作区）均保留在 Time Machine 等系统备份中，不做排除。
 2. **代码与路线图清理**：移除 PR #3885 中新增的 macOS Time Machine 排除机制（保留 PR #3885 中独立的 `session/file-send-local` 明文传递拦截），并取消为备份排除设立的目录拆分后续项（`loro-dev/loro-repo` 的 `M6.20` 及定时任务/自动化目录拆分）。
 
+## 2026-12-23 的已实现状态
+
+2026-12-23，owner（以 zxch3n 身份）在[来源会话](lody://session/25c32936-7ad5-4bf6-971e-1aadd8078b05)批准了当前已实现的 E2EE 设计。在被问及仍待确认的记录时，owner 答复：“就按照最新的吧，反正现在实现的就都是审批了”。对话分享是另外问的，owner 答复已经上线。
+
+批准范围是 `main` 在 `1fa79d4bd2679963dc2ec848bd9abde352534dfa` 已经实现、并由当时的 Spec 描述的内容：
+
+1. **[白皮书](../../../../specs/e2ee/whitepaper.zh.md)**：此前仍待确认的 2026-11-11、2026-12-03 和 2026-12-22 三次修订。
+2. **[格式规范](../../../../specs/e2ee/formats-v1.zh.md)**：字节布局，包括云机器（账本 tag 14–16，§4.8）。
+3. **[检查点加入](../../../../specs/e2ee/snapshot-join.zh.md)**、**[设备备注](../../../../specs/e2ee/device-notes.zh.md)**和**[对话分享](../../../../specs/session-sharing.zh.md)**。
+4. **[恢复保险库](../../../../specs/e2ee/recovery-vault.zh.md)**：密钥派生和换新流程按代码更正后，2026-10-31 的批准继续有效。
+5. **[一行安装机器](../../../../specs/e2ee/one-line-machine-install.zh.md)**和**[原生引擎 Spec](../../../../specs/native-engine-cloud-e2ee.zh.md)**：仅限已实现的部分。两篇还描述了未完成的工作，所以仍是草案。
+
+| Spec | 英文 blob | 中文 blob |
+| --- | --- | --- |
+| `specs/e2ee/formats-v1.md` | `2b4ddbae` | `c2939df0` |
+| `specs/e2ee/snapshot-join.md` | `852847e2` | `3478d76d` |
+| `specs/e2ee/device-notes.md` | `97439b2b` | `e45816e3` |
+| `specs/e2ee/recovery-vault.md` | `edd714ba` | `7bf9178b` |
+| `specs/e2ee/one-line-machine-install.md` | `03718458` | `d534f74a` |
+| `specs/native-engine-cloud-e2ee.md` | `4a672000` | `f49417ba` |
+| `specs/session-sharing.md` | `b253fb58` | `bf524455` |
+
+不包括：未实现的步骤、未决问题，以及 Spec 中标为已知缺口的内容。已知缺口仍是不符合 Spec 的缺陷，不会因此成为已批准的行为。[控制面可用性](../../../../specs/e2ee/control-plane-availability.zh.md)中“这项保证涵盖 Member 和 Guest，不涵盖 Admin”这句话也不包括在内：它是 2026-12-22 为描述代码加上的，是否限制 Admin 的记录仍未决定。本次批准不代表做过内部安全评审、外部审计或真机验收。

@@ -689,7 +689,8 @@ function TeamSession({
                           const result = await runtime.approveMemberJoin!(
                             workspaceId,
                             request.requestId,
-                            'explicit'
+                            'explicit',
+                            request.keyPackageHex
                           );
                           admitted = result.admitted;
                           if (current()) {

@@ -1,0 +1,189 @@
+import {
+  DEFAULT_BOT_NAME,
+  getSessionRoomId,
+  type BotReplyRef,
+  type GitHubMergeMethod,
+  type SessionId,
+  type SessionPullRequestView,
+} from '@lody/shared';
+import { useBotProfileForSession } from '@/hooks/use-workspace-bots-catalog';
+import { useAtomValue } from 'jotai';
+import { createContext, useContext, useMemo, type ReactNode } from 'react';
+import { sessionMetaAtomFamily } from '@/atoms/doc-meta';
+import { ExternalLinkHandlerProvider } from '@/components/ai-gui/session-link-context';
+import { useAcceptBotTasks, useBotTasksData } from './bot-task-board';
+import type { BotTaskBoardRow } from './bot-task-board-model';
+import {
+  useBotActionExecutor,
+  type BotBubbleActionExecutionRequest,
+  type BotCardDismissRequest,
+  type BotCardFeedbackRequest,
+} from './use-bot-action-executor';
+import type { BotPreviewChildAttentionItem } from './bot-child-attention-cards';
+import { useBotReadBubbles } from './bot-read-bubbles';
+
+/**
+ * Project mode: the coordinator's conversation shows people what changed, not
+ * the machinery. Receipts and creation cards collapse into one "changes" line
+ * whose task states come from the tasks themselves (including accepted/archived
+ * tasks, so their titles, numbers and Accepted state stay intact).
+ *
+ * Presentation only: history, model input and receipts are untouched, so the
+ * full rows are one click away and copy/export still see everything.
+ */
+type BotConversationValue = {
+  tasks: ReadonlyMap<string, BotTaskBoardRow>;
+  botName?: string;
+  botAvatarUrl?: string | null;
+  openTask: (sessionId: string) => void;
+  openPr?: (sessionId: string, pr: SessionPullRequestView) => void;
+  acceptTasks?: (sessionIds: readonly string[]) => void;
+  openExternalLink?: (href: string, label?: string) => boolean;
+  replyCountByRootId?: ReadonlyMap<string, number>;
+  activeThreadRootId?: string | null;
+  onReplyToBubble?: (reply: BotReplyRef) => void;
+  onOpenThread?: (threadRootId: string, previewHint?: string) => void;
+  preferredMergeMethod?: GitHubMergeMethod;
+  supportedActionCommands?: ReadonlySet<string>;
+  onExecuteBubbleAction?: (req: BotBubbleActionExecutionRequest) => Promise<void> | void;
+  onSubmitCardFeedback?: (req: BotCardFeedbackRequest) => Promise<boolean> | boolean;
+  onDismissBubbleCard?: (req: BotCardDismissRequest) => Promise<void> | void;
+  readBubbleKeys?: ReadonlySet<string>;
+  onToggleBubbleRead?: (bubbleKey: string) => void;
+  previewChildAttention?: readonly BotPreviewChildAttentionItem[];
+};
+
+const CoordinatorConversationContext = createContext<BotConversationValue | null>(null);
+
+/** `null` outside a project coordinator's own conversation. */
+export const useBotConversation = (): BotConversationValue | null =>
+  useContext(CoordinatorConversationContext);
+
+const noopAsyncFalse = async () => false;
+const noopVoid = () => {};
+
+export function BotConversationProvider({
+  coordinatorSessionId,
+  onOpenTask,
+  onOpenPr,
+  onOpenExternalLink,
+  replyCountByRootId,
+  activeThreadRootId = null,
+  onReplyToBubble,
+  onOpenThread,
+  onSendCoordinatorPrompt,
+  onPrefillCoordinatorPrompt,
+  onPrefillChildSession,
+  children,
+}: {
+  coordinatorSessionId: string;
+  onOpenTask: (sessionId: string) => void;
+  onOpenPr?: (sessionId: string, pr: SessionPullRequestView) => void;
+  onOpenExternalLink?: (href: string, label?: string) => boolean;
+  replyCountByRootId?: ReadonlyMap<string, number>;
+  activeThreadRootId?: string | null;
+  onReplyToBubble?: (reply: BotReplyRef) => void;
+  onOpenThread?: (threadRootId: string, previewHint?: string) => void;
+  onSendCoordinatorPrompt?: (prompt: string, replyTo: BotReplyRef) => Promise<boolean>;
+  onPrefillCoordinatorPrompt?: (
+    prompt: string,
+    replyTo: BotReplyRef,
+    activeThreadRootId?: string | null
+  ) => void;
+  onPrefillChildSession?: (sessionId: SessionId, prompt: string) => void;
+  children: ReactNode;
+}) {
+  const sessionMeta = useAtomValue(
+    sessionMetaAtomFamily(getSessionRoomId(coordinatorSessionId as SessionId))
+  );
+  const botProfile = useBotProfileForSession(sessionMeta, coordinatorSessionId);
+  const botName = botProfile?.name ?? DEFAULT_BOT_NAME;
+  const botAvatarUrl = botProfile?.avatarUrl ?? null;
+  const tasks = useBotTasksData(coordinatorSessionId);
+  const acceptTasks = useAcceptBotTasks();
+  const { readBubbleKeys, toggleBubbleRead } = useBotReadBubbles(coordinatorSessionId);
+  const {
+    executeBubbleAction,
+    submitCardFeedback,
+    dismissCard,
+    supportedCommands,
+    preferredMergeMethod,
+  } = useBotActionExecutor({
+    coordinatorSessionId: coordinatorSessionId as SessionId,
+    tasks,
+    onOpenTask,
+    onOpenPr: onOpenPr ?? noopVoid,
+    onOpenExternalLink,
+    onSendCoordinatorPrompt: onSendCoordinatorPrompt ?? noopAsyncFalse,
+    onPrefillCoordinatorPrompt: onPrefillCoordinatorPrompt ?? noopVoid,
+    onPrefillChildSession: onPrefillChildSession ?? noopVoid,
+  });
+  const value = useMemo<BotConversationValue>(
+    () => ({
+      tasks,
+      botName,
+      botAvatarUrl,
+      openTask: onOpenTask,
+      openPr: onOpenPr,
+      acceptTasks,
+      openExternalLink: onOpenExternalLink,
+      replyCountByRootId,
+      activeThreadRootId,
+      onReplyToBubble,
+      onOpenThread,
+      preferredMergeMethod,
+      supportedActionCommands: supportedCommands,
+      onExecuteBubbleAction: executeBubbleAction,
+      onSubmitCardFeedback: submitCardFeedback,
+      onDismissBubbleCard: dismissCard,
+      readBubbleKeys,
+      onToggleBubbleRead: toggleBubbleRead,
+    }),
+    [
+      acceptTasks,
+      activeThreadRootId,
+      botAvatarUrl,
+      botName,
+      dismissCard,
+      executeBubbleAction,
+      onOpenExternalLink,
+      onOpenPr,
+      onOpenTask,
+      onOpenThread,
+      onReplyToBubble,
+      preferredMergeMethod,
+      readBubbleKeys,
+      replyCountByRootId,
+      submitCardFeedback,
+      supportedCommands,
+      tasks,
+      toggleBubbleRead,
+    ]
+  );
+  return (
+    <CoordinatorConversationContext.Provider value={value}>
+      <ExternalLinkHandlerProvider handler={onOpenExternalLink}>
+        {children}
+      </ExternalLinkHandlerProvider>
+    </CoordinatorConversationContext.Provider>
+  );
+}
+
+export type { BotConversationValue };
+
+/** Supplies the value directly, for stories that render without a workspace. */
+export function BotConversationPreviewProvider({
+  value,
+  children,
+}: {
+  value: BotConversationValue;
+  children: ReactNode;
+}) {
+  return (
+    <CoordinatorConversationContext.Provider value={value}>
+      <ExternalLinkHandlerProvider handler={value.openExternalLink}>
+        {children}
+      </ExternalLinkHandlerProvider>
+    </CoordinatorConversationContext.Provider>
+  );
+}

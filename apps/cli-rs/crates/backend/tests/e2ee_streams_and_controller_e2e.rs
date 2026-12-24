@@ -20,6 +20,7 @@ use lody_backend::{
     LocalFsE2eeWipeFence, SecretString, WorkspaceAccessRpcTokenSource, WorkspaceCloudLink,
     WorkspaceStreamMode, e2ee_rpc_req_stream_id, e2ee_rpc_req_stream_url, e2ee_rpc_res_stream_id,
 };
+use lody_core::e2ee::ledger_authority::{AuthorityAccess, AuthorityBasis};
 use lody_core::e2ee::machine_pairing::{
     E2eeMachineBootstrapReply, E2eeMachineBootstrapWorkspace, E2eeMachinePairingCompleteReply,
     LocalE2eePrepareResponseV2, MachineBootstrapV2, REMOTE_MACHINE_OFFER_V2_VERSION,
@@ -87,6 +88,12 @@ struct MockCloudState {
     stream_requests: Vec<(String, String, String)>,
     reject_plaintext_bucket: bool,
     sse_scripted_events: VecDeque<(String, String)>,
+    /// Answers ledger reads with this status and body instead of the ledger.
+    history_failure: Option<(StatusCode, Value)>,
+    /// Pages the ledger by this many records.
+    history_page_records: Option<usize>,
+    /// Records that land one at a time while a read is between two pages.
+    appended_between_pages: VecDeque<(Vec<u8>, String)>,
 }
 
 struct MockPairingSession {
@@ -172,7 +179,13 @@ async fn handle_convex_rpc(
             if ws_id != guard.workspace_id {
                 return convex_err(StatusCode::NOT_FOUND, "NOT_FOUND", "unknown workspace");
             }
-            let start = args.get("fromIndex").and_then(Value::as_u64).unwrap_or(0) as usize;
+            if let Some((status, body)) = guard.history_failure.clone() {
+                return (status, Json(body));
+            }
+            let start = match args.get("cursor").and_then(Value::as_str) {
+                Some(cursor) => cursor.parse().unwrap(),
+                None => args.get("fromIndex").and_then(Value::as_u64).unwrap_or(0) as usize,
+            };
             let total = guard.records.len();
             let head_hash = guard.record_hashes.last().cloned().unwrap_or_default();
             if start >= total {
@@ -186,10 +199,19 @@ async fn handle_convex_rpc(
                     "nextCursor": null,
                 }));
             }
-            let records_hex: Vec<String> = guard.records[start..]
+            let end = guard
+                .history_page_records
+                .map_or(total, |page| total.min(start + page));
+            let records_hex: Vec<String> = guard.records[start..end]
                 .iter()
                 .map(|r| to_lower_hex(r))
                 .collect();
+            if end < total
+                && let Some((record, hash)) = guard.appended_between_pages.pop_front()
+            {
+                guard.records.push(record);
+                guard.record_hashes.push(hash);
+            }
             convex_ok(json!({
                 "workspaceId": ws_id,
                 "genesisHash": guard.genesis_hash,
@@ -197,7 +219,7 @@ async fn handle_convex_rpc(
                 "startIndex": start,
                 "recordsHex": records_hex,
                 "position": format!("p1:{ws_id}:{total}:{head_hash}"),
-                "nextCursor": null,
+                "nextCursor": (end < total).then(|| end.to_string()),
             }))
         }
         "e2eeMailbox:fetch" => {
@@ -1050,6 +1072,16 @@ async fn e2ee_controller_local_pairing_grace_upgrade_revocation_and_reset() {
             ..
         }
     ));
+    controller
+        .verify_machine_registration(ws_id, machine_id)
+        .await
+        .unwrap();
+    assert!(
+        controller
+            .verify_machine_registration(ws_id, "other-host")
+            .await
+            .is_err()
+    );
     let retained = read_retained_binding(tmp.path(), account_id, ws_id)
         .unwrap()
         .expect("binding.json persisted");
@@ -1131,6 +1163,12 @@ async fn e2ee_controller_local_pairing_grace_upgrade_revocation_and_reset() {
         E2eeWorkspaceMountState::LocalDataIncompatible { .. }
     ));
     assert!(!controller.allows_remote_pulls(ws_id).unwrap());
+    assert!(
+        controller
+            .verify_machine_registration(ws_id, machine_id)
+            .await
+            .is_err()
+    );
 
     let reset_id = "11111111-2222-4333-8444-555566667777";
     let reset_res = controller
@@ -1301,6 +1339,253 @@ async fn e2ee_controller_local_pairing_grace_upgrade_revocation_and_reset() {
         ctrl_rev.mount_state(ws_revoke),
         E2eeWorkspaceMountState::Removed
     );
+}
+
+/// A paired machine whose ledger reads can be made to fail.
+struct LedgerReadFixture {
+    tmp: tempfile::TempDir,
+    clock: Arc<VirtualClock>,
+    cloud: Arc<Mutex<MockCloudState>>,
+    origin: String,
+    owner: OwnerGroupFixture,
+    controller: Arc<E2eeMachineLifecycleController>,
+}
+
+const LEDGER_READ_WS: &str = "ws_e2ee_reads";
+
+impl LedgerReadFixture {
+    async fn new() -> Self {
+        let account_id = "acc-e2ee-reads";
+        let machine_id = "machine-e2ee-reads";
+        let tmp = tempfile::tempdir().unwrap();
+        let clock = Arc::new(VirtualClock::new(1_700_000_000_000));
+        let mut owner = new_owner_group(account_id);
+        let cloud = Arc::new(Mutex::new(MockCloudState {
+            expected_auth_token: "clerk-tok-1".to_string(),
+            workspace_id: LEDGER_READ_WS.to_string(),
+            account_id: account_id.to_string(),
+            genesis_hash: to_lower_hex(&owner.genesis_hash),
+            ..Default::default()
+        }));
+        owner.sync_into_cloud(&mut cloud.lock());
+        let (origin, _srv) = spawn_mock_cloud(Arc::clone(&cloud)).await;
+        let controller = Self::start_controller(&tmp, &clock, &origin);
+        let psid = [0x44u8; 16];
+        let prepared = controller
+            .handle_local_pairing(prepare_request_json(
+                machine_id,
+                account_id,
+                LEDGER_READ_WS,
+                &owner,
+                psid,
+            ))
+            .await
+            .unwrap();
+        let prepared: LocalE2eePrepareResponseV2 = serde_json::from_value(prepared).unwrap();
+        {
+            let mut cloud = cloud.lock();
+            owner.admit_prepared_machine(&prepared, &mut cloud);
+            owner.sync_into_cloud(&mut cloud);
+            cloud
+                .mailboxes
+                .push(owner.mail_epoch_to_machine(0, &prepared));
+        }
+        controller
+            .handle_local_pairing(activate_request_json(
+                machine_id,
+                account_id,
+                LEDGER_READ_WS,
+                &owner,
+                psid,
+                prepared.device_id,
+            ))
+            .await
+            .unwrap();
+        controller
+            .sync_workspace_e2ee(LEDGER_READ_WS)
+            .await
+            .unwrap();
+        Self {
+            tmp,
+            clock,
+            cloud,
+            origin,
+            owner,
+            controller,
+        }
+    }
+
+    fn start_controller(
+        tmp: &tempfile::TempDir,
+        clock: &Arc<VirtualClock>,
+        origin: &str,
+    ) -> Arc<E2eeMachineLifecycleController> {
+        let mut cfg = E2eeMachineControllerConfig::new(
+            build_test_profile(origin),
+            tmp.path().to_path_buf(),
+            "machine-e2ee-reads",
+            Arc::clone(clock) as Arc<dyn ClockPort>,
+        );
+        cfg.custody_mode = ControllerCustodyMode::DeterministicDev;
+        cfg.auth_token = Some("clerk-tok-1".to_string());
+        Arc::new(E2eeMachineLifecycleController::new(cfg).unwrap())
+    }
+
+    fn finished_reads(&self) -> u64 {
+        self.controller
+            .ledger_authority()
+            .finished_reads(&WorkspaceId(LEDGER_READ_WS.into()), self.owner.genesis_hash)
+    }
+
+    fn basis(&self) -> Option<AuthorityBasis> {
+        self.controller
+            .ledger_authority()
+            .basis_after_read(&WorkspaceId(LEDGER_READ_WS.into()), self.owner.genesis_hash)
+    }
+
+    /// Reads the latest ledger. `Some(true)` means work goes on under the old ledger.
+    async fn read(&self) -> Option<bool> {
+        self.controller.read_latest_ledger(LEDGER_READ_WS).await;
+        self.basis().map(|basis| basis.is_relaxed())
+    }
+
+    fn fail_history(&self, status: StatusCode, body: Value) {
+        self.cloud.lock().history_failure = Some((status, body));
+    }
+
+    fn outage(&self) {
+        self.fail_history(StatusCode::SERVICE_UNAVAILABLE, json!("upstream down"));
+    }
+}
+
+#[tokio::test]
+async fn e2ee_controller_tells_an_unanswered_ledger_read_from_a_refused_one() {
+    let mut fx = LedgerReadFixture::new().await;
+    assert_eq!(fx.read().await, Some(false), "the ledger was read in full");
+
+    fx.outage();
+    assert_eq!(fx.read().await, Some(true));
+    let ws = WorkspaceId(LEDGER_READ_WS.into());
+    let unconfirmed = |fx: &LedgerReadFixture| {
+        fx.controller.doctor_summary()["workspaces"][0]["accessUnconfirmed"] == true
+    };
+    assert!(!unconfirmed(&fx), "nobody has used the window yet");
+    let owner_grant = fx.controller.ledger_authority().admit(
+        &ws,
+        fx.owner.genesis_hash,
+        &fx.owner.owner_device_id,
+        fx.basis().unwrap(),
+        true,
+        AuthorityAccess::Execute,
+    );
+    assert!(owner_grant.is_some() && unconfirmed(&fx));
+
+    // The regular sync cycle confirms access too, and picks up new records.
+    fx.cloud.lock().history_failure = None;
+    fx.owner.rotate_epoch(1);
+    fx.owner.sync_into_cloud(&mut fx.cloud.lock());
+    fx.controller
+        .sync_workspace_e2ee(LEDGER_READ_WS)
+        .await
+        .unwrap();
+    assert_eq!(fx.basis().map(|basis| basis.is_relaxed()), Some(false));
+    assert!(!unconfirmed(&fx));
+
+    let refusal = json!({ "status": "error", "errorMessage": "no", "errorData": { "code": "e2ee_unauthorized" } });
+    fx.fail_history(StatusCode::OK, refusal);
+    assert_eq!(fx.read().await, None);
+    fx.outage();
+    assert_eq!(fx.read().await, None, "an outage cannot follow a refusal");
+}
+
+#[tokio::test]
+async fn e2ee_controller_does_not_confirm_a_ledger_that_moved_back_or_forked() {
+    for head_only in [false, true] {
+        let fx = LedgerReadFixture::new().await;
+        assert_eq!(fx.read().await, Some(false));
+        {
+            let mut cloud = fx.cloud.lock();
+            cloud.record_hashes.pop();
+            if head_only {
+                cloud.record_hashes.push("ab".repeat(32));
+            } else {
+                cloud.records.pop();
+            }
+        }
+        assert_eq!(fx.read().await, None, "head_only={head_only}");
+    }
+}
+
+#[tokio::test]
+async fn e2ee_controller_restarts_a_ledger_read_that_new_records_interrupt() {
+    let mut fx = LedgerReadFixture::new().await;
+    let known = fx.owner.records.len();
+    for epoch in 1..=20 {
+        fx.owner.rotate_epoch(epoch);
+    }
+    let appended = |fx: &LedgerReadFixture, range: std::ops::Range<usize>| {
+        range
+            .map(|i| {
+                (
+                    fx.owner.records[i].clone(),
+                    to_lower_hex(&fx.owner.record_hashes[i]),
+                )
+            })
+            .collect::<VecDeque<_>>()
+    };
+    let start = |fx: &LedgerReadFixture, visible: usize, end: usize| {
+        let later = appended(fx, visible..end);
+        let mut cloud = fx.cloud.lock();
+        fx.owner.sync_into_cloud(&mut cloud);
+        cloud.records.truncate(visible);
+        cloud.record_hashes.truncate(visible);
+        cloud.history_page_records = Some(1);
+        cloud.appended_between_pages = later;
+    };
+
+    // It grows at every page of every attempt: the read fails, but says nothing about access.
+    start(&fx, known + 2, known + 20);
+    assert_eq!(fx.read().await, None);
+    fx.outage();
+    assert_eq!(fx.read().await, Some(true), "the window did not end");
+
+    // It grows once: the second attempt reads it in full.
+    fx.cloud.lock().history_failure = None;
+    start(&fx, known + 2, known + 3);
+    assert_eq!(fx.read().await, Some(false));
+}
+
+#[tokio::test]
+async fn e2ee_controller_joins_concurrent_ledger_reads_and_forgets_them_on_restart() {
+    let fx = LedgerReadFixture::new().await;
+    let before = fx.finished_reads();
+    tokio::join!(
+        fx.controller.read_latest_ledger(LEDGER_READ_WS),
+        fx.controller.read_latest_ledger(LEDGER_READ_WS),
+    );
+    assert_eq!(fx.finished_reads(), before + 1);
+
+    fx.outage();
+    let restarted = LedgerReadFixture {
+        controller: LedgerReadFixture::start_controller(&fx.tmp, &fx.clock, &fx.origin),
+        ..fx
+    };
+    restarted
+        .controller
+        .restore_persisted_workspaces()
+        .await
+        .unwrap();
+    assert!(
+        restarted
+            .controller
+            .verified_ledger_snapshot_sync(LEDGER_READ_WS)
+            .unwrap()
+            .is_some(),
+        "the verified ledger is still on disk"
+    );
+    assert_eq!(restarted.read().await, None);
+    restarted.cloud.lock().history_failure = None;
+    assert_eq!(restarted.read().await, Some(false));
 }
 
 #[tokio::test]
@@ -1527,11 +1812,12 @@ impl DataPlaneSyncPort for MockRoostSyncPort {
 
     fn roost_export_local_frames(
         &self,
-        _ws: &WorkspaceId,
+        scope: lody_ports::RoostSyncScope<'_>,
         _sid: &str,
         after_cursor: u64,
         _max_bytes: usize,
     ) -> PortResult<RoostExportFramesBatch> {
+        assert!(matches!(scope, lody_ports::RoostSyncScope::Encrypted(_)));
         let local = self.local_frames.lock();
         let idx = after_cursor as usize;
         if idx >= local.len() {
@@ -1550,10 +1836,11 @@ impl DataPlaneSyncPort for MockRoostSyncPort {
 
     fn roost_import_remote_frames(
         &self,
-        _ws: &WorkspaceId,
+        scope: lody_ports::RoostSyncScope<'_>,
         _sid: &str,
         frames: &[Vec<u8>],
     ) -> PortResult<RoostImportFramesOutcome> {
+        assert!(matches!(scope, lody_ports::RoostSyncScope::Encrypted(_)));
         let mut guard = self.imported_frames.lock();
         guard.extend(frames.iter().cloned());
         Ok(RoostImportFramesOutcome {
@@ -1566,11 +1853,12 @@ impl DataPlaneSyncPort for MockRoostSyncPort {
 
     fn roost_read_sync_index(
         &self,
-        _ws: &WorkspaceId,
+        scope: lody_ports::RoostSyncScope<'_>,
         sid: &str,
         table: &str,
         key: &[u8],
     ) -> PortResult<Option<Vec<u8>>> {
+        assert!(matches!(scope, lody_ports::RoostSyncScope::Encrypted(_)));
         Ok(self
             .indexes
             .lock()
@@ -1580,13 +1868,14 @@ impl DataPlaneSyncPort for MockRoostSyncPort {
 
     fn roost_cas_sync_index(
         &self,
-        _ws: &WorkspaceId,
+        scope: lody_ports::RoostSyncScope<'_>,
         sid: &str,
         table: &str,
         key: &[u8],
         expected: Option<&[u8]>,
         new_value: &[u8],
     ) -> PortResult<bool> {
+        assert!(matches!(scope, lody_ports::RoostSyncScope::Encrypted(_)));
         let mut guard = self.indexes.lock();
         let k = (sid.to_string(), table.to_string(), key.to_vec());
         if guard.get(&k).map(Vec::as_slice) != expected {

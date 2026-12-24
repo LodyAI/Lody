@@ -86,6 +86,7 @@ impl HostControlPort for ReverseRpcHostControlPort {
             .auth_token(HostAuthTokenParams {
                 server_id: params.server_id.clone(),
                 force_refresh: false,
+                ..Default::default()
             })
             .await?;
         Ok(ProfileSwitchResult {
@@ -155,6 +156,7 @@ impl HostControlPort for ReverseRpcHostControlPort {
             .auth_token(HostAuthTokenParams {
                 server_id: "status-check".to_string(),
                 force_refresh: false,
+                ..Default::default()
             })
             .await?;
 
@@ -303,7 +305,7 @@ async fn same_connection_reverse_rpc_resolves_without_deadlock_over_socket() {
             reverse_req.id,
             serde_json::to_value(HostAuthTokenResult {
                 token: Some("uds-same-conn-tok".to_string()),
-                expires_at_epoch_ms: None,
+                ..Default::default()
             })
             .expect("ser token"),
         ))
@@ -394,7 +396,7 @@ async fn same_connection_reverse_rpc_resolves_without_deadlock_over_stdio() {
         reverse_req.id,
         serde_json::to_value(HostAuthTokenResult {
             token: Some("stdio-same-conn-tok".to_string()),
-            expires_at_epoch_ms: None,
+            ..Default::default()
         })
         .expect("ser token"),
     ))
@@ -509,6 +511,7 @@ async fn pre_handshake_out_of_order_business_frames_rejected_over_socket() {
                 serde_json::to_value(DaemonStartParams {
                     workspace_id: None,
                     read_only_offline: false,
+                    ..Default::default()
                 })
                 .expect("ser"),
             ),
@@ -571,6 +574,7 @@ async fn pre_handshake_out_of_order_business_frames_rejected_over_stdio() {
             serde_json::to_value(DaemonStartParams {
                 workspace_id: None,
                 read_only_offline: false,
+                ..Default::default()
             })
             .expect("ser"),
         ),
@@ -714,7 +718,7 @@ async fn bounded_concurrency_burst_rejects_excess_without_starving_reverse_rpc_o
                 req.id,
                 serde_json::to_value(HostAuthTokenResult {
                     token: Some(format!("tok-{idx}")),
-                    expires_at_epoch_ms: None,
+                    ..Default::default()
                 })
                 .expect("ser"),
             ))
@@ -746,7 +750,7 @@ async fn bounded_concurrency_burst_rejects_excess_without_starving_reverse_rpc_o
             follow_rev.id,
             serde_json::to_value(HostAuthTokenResult {
                 token: Some("tok-followup".to_string()),
-                expires_at_epoch_ms: None,
+                ..Default::default()
             })
             .expect("ser"),
         ))
@@ -853,7 +857,7 @@ async fn bounded_concurrency_burst_rejects_excess_without_starving_reverse_rpc_o
             req.id,
             serde_json::to_value(HostAuthTokenResult {
                 token: Some(format!("stdio-tok-{idx}")),
-                expires_at_epoch_ms: None,
+                ..Default::default()
             })
             .expect("ser"),
         ))

@@ -1,43 +1,39 @@
 ---
-title: "簡介"
-description: "Lody 文件導覽——了解如何安裝 Lody、執行第一個工作階段、從 Codex 或 Claude Code 遷移，以及尋找各類指南與功能頁面。"
+title: 簡介
+description: 3 分鐘上手 Lody——完成安裝、跑通第一個工作階段、從 Codex 或 Claude Code 遷移，或直接探索實戰工作流程與功能參考。
 ---
 
 # Lody
 
-Lody.ai 讓你在桌面端、行動裝置和任何瀏覽器上並行執行 Coding Agents，並與團隊共享上下文。你可以執行所有 Lody 內建的 Provider：Claude Code、Codex、Grok、Kimi Code、Devin、Pi、DeepSeek Harness、Bub 和 Dimcode；也可以執行自訂 ACP Agent 以及 [ACP Registry](https://agentclientprotocol.com/get-started/registry) 中的任何 CLI。
+Lody 是一個面向個人與團隊的 local-first 工作區，讓你在桌面端、瀏覽器、手機以及遠端伺服器上並行執行 Coding Agent，並隨時審查程式碼 Diff、即時預覽頁面、把進行中的工作階段直接交接給同事。
 
-## 從這裡開始
+## 依你的身份從這裡開始
 
 <Cards>
-  <Card href="/zh-hant/docs/quickstart" title="安裝並登入">
-    設定桌面應用程式、行動裝置 App、瀏覽器，或在遠端機器上使用 CLI。
+  <Card href="/zh-hant/docs/quickstart" title="安裝並起步（3 分鐘）">
+    在 macOS、Windows、Linux 桌面端啟動，或一鍵接入遠端伺服器。
   </Card>
-  <Card href="/zh-hant/docs/first-session" title="執行第一個工作階段">
-    透過一個小任務，完整走過從下達提示詞到檢閱結果的流程——無需 GitHub，也無需並行 Agent。
-  </Card>
-  <Card href="/zh-hant/docs/concepts" title="建立心智模型">
-    了解每個 Lody 畫面背後的幾個核心物件，並附帶淺顯易懂的術語表。
+  <Card href="/zh-hant/docs/first-session" title="跑通第一個工作階段">
+    用一個本機小任務走完「提問 → 審 Diff → 追問 → 建立 PR / 封存」完整閉環。
   </Card>
   <Card href="/zh-hant/docs/from-codex-claude-code" title="從 Codex 或 Claude Code 轉來">
-    哪些習慣可以沿用、Lody 額外提供了什麼，以及一份遷移檢查清單。
+    保留原有訂閱與習慣、一鍵匯入本機歷史，馬上獲得多任務隔離與視覺化審查。
+  </Card>
+  <Card href="/zh-hant/docs/team" title="搭建團隊工作區">
+    邀請同事、按需共享機器，直接把進行中的 Agent 工作階段交接給隊友接著做。
   </Card>
 </Cards>
 
-## Lody 的核心優勢
+## 一圖看懂 Lody 核心結構
 
-- **並行推進任務。** 每個工作階段都有獨立的 Git worktree，Agent 之間不會互相覆蓋檔案。請參閱[並行 Coding Agents](/zh-hant/docs/parallel-agents)。
-- **使用你原本信賴的 Agent。** Lody 內建多種 Provider，不僅限於 Claude Code 和 Codex；所有 ACP Registry 執行環境與自訂 ACP 指令也都能運作。請參閱 [Agent Config](/zh-hant/docs/quickstart) 與 [CLI 執行環境類型](/zh-hant/docs/cli-runtimes)。
-- **邊執行邊檢閱。** 支援回合層級的 diff、行內評論，以及 GitHub PR review 同步。請參閱 [Diff 檢視器](/zh-hant/docs/diff-viewer)與 [Diff 評論](/zh-hant/docs/diff-comments)。
-- **讓一個 Agent 協調其他 Agent。** 透過 [Agent 工作階段控制](/zh-hant/docs/session-orchestration)與[多 Agent 協作](/zh-hant/docs/agent-collaboration)拆分任務、委派工作並彙整結果。
-- **讓團隊隨時掌握進度。** 透過[工作階段交接](/zh-hant/docs/session-handoff)直接分享即時工作階段而非靜態對話紀錄，並在[團隊功能](/zh-hant/docs/team)中保持工作透明可見。
-- **離開座位也能持續工作。** 透過 iOS、Android 或任何瀏覽器檢視並引導工作階段，請參閱[行動端存取](/zh-hant/docs/mobile)。
-- **讓 CLI 持續在背景運行。** 將長時間執行的任務放至背景，並透過[守護行程模式](/zh-hant/docs/cli#daemon-模式)隨時恢復連線。
+點擊下方任意模組，快速了解它在 Lody 中的職責並直達對應指南。
 
-## 下一步
+<ConceptMapPreview locale="zh-hant" />
 
-<Cards>
-  <Card href="/zh-hant/docs/quickstart" title="安裝 Lody" />
-  <Card href="/zh-hant/docs/first-session" title="執行第一個工作階段" />
-  <Card href="/zh-hant/docs/concepts" title="閱讀核心概念與術語表" />
-</Cards>
+## Lody 開箱即用的核心能力
+
+- **真正隔離的並行開發。** GitHub 和 GitLab 工作階段各自使用獨立的[工作樹（Worktree）](/zh-hant/docs/worktrees)，本機 Git 專案也可以開啟，多個 Agent 同時改同一個儲存庫也互不覆蓋。
+- **接入你信任的任意 Agent。** 支援 11 個內建 [AI Providers](/zh-hant/docs/ai-providers)（Claude Code、Codex、Antigravity、Kimi Code、Pi、DeepSeek Harness、Grok、Devin、MiniMax Code 等）、38+ ACP Registry 執行環境與自訂 ACP 指令。
+- **邊跑邊審，所見即所得。** 逐輪檢視[程式碼差異與行評論](/zh-hant/docs/diff-viewer)，在 [Lody Preview](/zh-hant/docs/preview) 中即時標註網頁或手機模擬器，並與 [GitHub](/zh-hant/docs/github) / [GitLab](/zh-hant/docs/gitlab) 雙向同步。
+- **鍵盤效率與背景自動化。** 用 [`/` Slash Command Hub](/zh-hant/docs/slash-commands) 一鍵控設定，用 [Today](/zh-hant/docs/today) 記錄每日大綱並一鍵轉任務，搭配 [Agent 角色](/zh-hant/docs/agent-roles)、[Automations](/zh-hant/docs/automations) 與[排程任務](/zh-hant/docs/scheduled-tasks)實現持續交付。
+- **隨時隨地在線。** 在本機或遠端伺服器透過 [Daemon 模式](/zh-hant/docs/cli#daemon-模式)保持背景常駐，出門在外用 [iOS / Android 行動端](/zh-hant/docs/mobile)審查和核准。

@@ -1,0 +1,101 @@
+---
+title: 高级会话能力
+description: 深入使用运行中 Steer 引导、AskUserQuestion 结构化提问、Fast / Ultrafast 加速档位、持久 Goal 目标、后台与定时任务面板及后续建议。
+---
+
+# 高级会话能力
+
+Lody 会在会话初始化时自动探测当前运行时的能力声明，并把对应的高级交互直接呈现在对话界面中。这些旗舰能力由 **Claude Code** 与 **Codex** 率先支持，同时也有多项已被 Kimi Code、DeepSeek Harness、Grok、Pi、Dimcode、MiniMax Code 等内置 Provider 实现；完整支持对照请见 [ACP 能力支持矩阵](/zh/docs/acp-feature-support)。
+
+<Callout type="idea" title="升级后看不到某项新能力？">
+打开 **设置 → AI Providers** 对该配置点击 **Refresh（刷新）**，或在所属机器终端执行 `lody agent-config refresh-capabilities <idOrName>`。
+</Callout>
+
+## Steer 运行中的任务
+
+当 Agent 正在执行且方向跑偏，或者你临时想起要补充一条约束时，使用 **Steer（引导）** 可以在不取消当前进度的前提下，把新指令直接注入到运行中的这一轮：
+
+- **自动引导**：在 **设置 → 偏好设置 → 排队消息行为** 中选择 **引导（Steer）**，Agent 忙碌时发送的新消息会自动尝试引导当前轮次。
+- **按需引导**：默认使用 **Queue（排队）** 时，可对队列中的第一条消息点击 **Steer** 立即切入引导。
+- **确认前保持 Pending**：Lody 会将引导消息标记为 **Pending**，直到 Provider 确认已吸收新指令后，才在同一轮中按新方向继续流式输出。
+- **不支持引导或参数变更时的兜底**：可在 **设置 → 偏好设置** 中开启 **不支持引导时强制中断并发送（Force interrupt and send when steering isn't supported）**，在不支持 Steer 的 Provider 上自动改为中断后发送。即便在支持 Steer 的 Provider 上，如果排队消息切换了模型、模式或运行参数，Lody 也会保留它为排队状态，方便你通过 **中断并发送** 让新配置生效。
+- **保留后台任务**：在 Claude Code 中 Steer 主任务不会自动取消正在跑的后台任务，由 Claude Code 自行判断是否继续保留这些并行进度。
+
+## AskUserQuestion 结构化提问
+
+当 Agent 在运行途中需要你做决策时，不再只在纯文本里列一堆编号问题，而是弹出交互式 **AskUserQuestion** 卡片，支持单选、多选与自由填写答案。提交后，当前轮次会立刻带着你的结构化回答继续执行。
+
+<AskQuestionPreview locale="zh" />
+
+## Fast 与 Ultrafast 加速模式
+
+当所选 Provider 与模型声明了加速推理档位时，输入框下方的运行配置栏会出现闪电图标（⚡），点击可在三档之间循环切换：
+
+**`关闭（Off）` → `Fast` → `Ultrafast（2.5×）`**
+
+- 更高档位显著降低单轮响应延迟，同时单位 Token 消耗更高。
+- 所选档位会按会话记住，并应用到你发送的下一条消息。
+- 仅当当前配置声明支持加速档位时才会显示该按钮。
+
+<FastModePreview locale="zh" />
+
+## Goal 持久目标模式
+
+**Goal 模式** 会在会话顶部固定展示一个跨轮次的持久目标横幅，持续追踪已用时间与 Token 预算，帮助 Agent 围绕清晰目标多轮推进：
+
+- 随时在横幅上点击 **暂停（Pause）**、**继续（Resume）** 或 **清除（Clear）** 控制目标状态。
+- 支持 Claude Code、Codex、DeepSeek Harness、Dimcode 与 MiniMax Code。
+- 使用 **Codex** 时，如本机尚未开启 Goals 功能，请先在终端启用：
+
+```bash
+codex features enable goals
+```
+
+<GoalPreview locale="zh" />
+
+## 后台任务与后续建议
+
+### 后台任务面板与定时任务面板
+
+Lody 会根据各 Provider 在 ACP 中声明的任务类型，在对话中展示对应的只读进度面板（每个内置 Provider 仅声明其中一种）：
+
+| 面板类型 | 支持的 Provider | 界面展示内容 |
+| --- | --- | --- |
+| **后台任务（Background tasks）** | Claude Code、Codex、Kimi Code、DeepSeek Harness | 对话内展开面板（`Waiting on N background tasks`），列出运行中的子 Agent 或后台 Shell 命令、当前工具；完成后折叠为摘要，可展开查看各任务的 Token 与工具调用统计。 |
+| **定时任务（Scheduled tasks）** | Grok | 输入框上方横幅（`Session will continue · N scheduled tasks pending`），展示倒计时、**Wakeup** / **Scheduled** / **Recurring** 徽章及任务摘要。 |
+
+这两个面板均为只读进度视图，不提供单个子任务的取消操作。
+
+### 后续建议（Codex）
+
+在非 Plan 模式下完成一轮正常回复后，Codex 可在空白输入框中预测你的下一条指令：
+
+- 桌面端按 **Tab**、移动端点击 **应用（Apply）**，即可将建议填入输入框并编辑后发送。
+- 后续建议默认开启，每次生成会额外调用一次当前会话模型并计入用量。
+- 如需关闭，打开 **设置 → AI Providers → [Codex] → 环境变量**，添加：
+
+```text
+CODEX_ACP_PROMPT_SUGGESTIONS=false
+```
+
+## Slash 命令、附件与生成图片
+
+- **Slash 命令**（包括 `/review`、`/compact`、`/model`、`/mcp` 与各 Agent 提供的 ACP 命令）统一收口在 [Slash Command Hub](/zh/docs/slash-commands)。
+- **文件与图片附件**（以及 Codex 生成图片自动回传对话的能力）详见 [文件与图片附件](/zh/docs/file-attachments)。
+
+## 下一步
+
+<Cards>
+  <Card href="/zh/docs/acp-feature-support" title="ACP 能力支持矩阵">
+    并排勾选并对比全部内置 Provider 的标准 ACP 与扩展能力。
+  </Card>
+  <Card href="/zh/docs/slash-commands" title="Slash Command Hub">
+    用 `/` 统一调度模型、角色、MCP 服务器、Prompt 与 Agent 命令。
+  </Card>
+  <Card href="/zh/docs/file-attachments" title="文件与图片附件">
+    了解截图、表格附件上传及 Agent 生成图片回传展示。
+  </Card>
+  <Card href="/zh/docs/ai-providers" title="AI Providers">
+    配置环境变量、刷新运行时能力并管理多账号 Profile。
+  </Card>
+</Cards>

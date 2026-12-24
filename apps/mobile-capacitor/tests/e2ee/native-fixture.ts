@@ -54,6 +54,7 @@ export class NativeFixture implements NativeKekBridge {
   version = 1;
   fail = '';
   failAfterWrap = false;
+  failDelete = false;
   async status(a: NativeBinding) {
     if (this.fail) throw { code: this.fail };
     return {
@@ -98,6 +99,7 @@ export class NativeFixture implements NativeKekBridge {
     };
   }
   async delete(a: NativeBinding) {
+    if (this.failDelete) throw { code: 'PROTECTION_UNAVAILABLE' };
     this.keys.delete(record(a));
     return { state: 'deleted' };
   }

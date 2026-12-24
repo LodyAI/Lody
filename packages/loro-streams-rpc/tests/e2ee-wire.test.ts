@@ -1,5 +1,5 @@
 import { describe, expect, it, vi } from 'vitest';
-import { Effect, ManagedRuntime, Result, Scope } from 'effect';
+import { Deferred, Effect, ManagedRuntime, Result, Scope } from 'effect';
 import { TestClock } from 'effect/testing';
 import {
   decodeE2eePresenceBody,
@@ -979,6 +979,221 @@ describe('encrypted streams WebSocket autoCreate and delivery', () => {
       expect(appendFrames.map((frame) => frame.stream)).toEqual([
         'ec-bucket/ws-1:e2ee-rpc:req:bWFjaGluZS0x',
         `ec-bucket/ws-1:e2ee-rpc:res:${requesterDeviceId}`,
+      ]);
+    } finally {
+      await Effect.runPromise(Scope.close(scope, Effect.void as never));
+    }
+  });
+
+  it('resets saved offset and cursor after 404 stream expiry and 410 offset eviction so encrypted readers resume intake', async () => {
+    const runtime = ManagedRuntime.make(TestClock.layer({ warningDelay: '1 hour' }));
+    try {
+      await runtime.context();
+      const requesterDevice = 'aa'.repeat(32);
+      const requesterDeviceId = 'bb'.repeat(32);
+      const requestId = '12'.repeat(16);
+      const frameHex = 'cd'.repeat(150);
+
+      const reqReadStates: Array<{ nextOffset?: string; cursor?: string }> = [];
+      const resReadStates: Array<{ nextOffset?: string; cursor?: string }> = [];
+      const ensuredStreams: string[] = [];
+      const receivedByListener: string[] = [];
+      const receivedSignal = await runtime.runPromise(Deferred.make<string>());
+      let reqAttempt = 0;
+      let resAttempt = 0;
+
+      const client = {
+        webSocketEnabled: true,
+        ensureJsonStream: async (stream: string) => {
+          ensuredStreams.push(stream);
+        },
+        appendJson: async () => '1',
+        readJsonLive: async (
+          stream: string,
+          state: { nextOffset?: string; cursor?: string },
+          onBatch: (batch: { messages: unknown[]; nextOffset?: string; upToDate: boolean }) => void,
+          options?: { signal?: AbortSignal }
+        ) => {
+          if (stream.includes(':req:')) {
+            reqReadStates.push({ nextOffset: state.nextOffset, cursor: state.cursor });
+            reqAttempt += 1;
+            if (reqAttempt === 1) {
+              state.nextOffset = '42';
+              state.cursor = 'cursor-42';
+              throw Object.assign(new Error('stream_not_found'), { status: 404 });
+            }
+            if (reqAttempt === 2) {
+              onBatch({
+                messages: [{ id: requestId, frame: frameHex }],
+                nextOffset: '1',
+                upToDate: true,
+              });
+            }
+          } else {
+            resReadStates.push({ nextOffset: state.nextOffset, cursor: state.cursor });
+            resAttempt += 1;
+            if (resAttempt === 1) {
+              state.nextOffset = '99';
+              state.cursor = 'cursor-99';
+              throw Object.assign(new Error('offset_gone'), { status: 410 });
+            }
+            if (resAttempt === 2) {
+              onBatch({
+                messages: [{ id: requestId, frame: frameHex }],
+                nextOffset: '1',
+                upToDate: true,
+              });
+            }
+          }
+          await new Promise<void>((resolve) => {
+            options?.signal?.addEventListener('abort', () => resolve(), { once: true });
+          });
+        },
+      } as unknown as LoroStreamsJsonStreamClient;
+
+      const scope = await runtime.runPromise(Scope.make());
+      try {
+        await runtime.runPromise(
+          Scope.provide(scope)(
+            makeEncryptedRpcListener({
+              workspaceId: 'ws-1',
+              machineId: 'machine-1',
+              client,
+              receive: (envelope) =>
+                Effect.gen(function* () {
+                  receivedByListener.push(envelope.id);
+                  yield* Deferred.succeed(receivedSignal, envelope.id);
+                }),
+            })
+          )
+        );
+        const channel = await runtime.runPromise(
+          Scope.provide(scope)(
+            makeEncryptedStreamsChannel<{ tag: string }, string>({
+              workspaceId: 'ws-1',
+              requesterDevice,
+              requesterDeviceId,
+              client,
+              acceptResponse: async (_prepared, _input, frame) => `recovered:${frame.slice(0, 4)}`,
+            })
+          )
+        );
+
+        const pendingSend = runtime.runPromise(
+          channel.send(
+            {
+              requestId,
+              requesterDevice,
+              requesterDeviceId,
+              targetMachineId: 'machine-1',
+              frameHex,
+            } as never,
+            { tag: 'after-410' },
+            5_000
+          )
+        );
+
+        await runtime.runPromise(TestClock.adjust(0));
+        expect(reqReadStates).toEqual([{ nextOffset: '-1', cursor: undefined }]);
+        expect(resReadStates).toEqual([{ nextOffset: '-1', cursor: undefined }]);
+
+        // Advance past the first reconnect backoff so both readers recover.
+        await runtime.runPromise(TestClock.adjust(1_000));
+        expect(await runtime.runPromise(Deferred.await(receivedSignal))).toBe(requestId);
+        expect(ensuredStreams).toEqual(['ws-1:e2ee-rpc:req:bWFjaGluZS0x']);
+        expect(reqReadStates).toEqual([
+          { nextOffset: '-1', cursor: undefined },
+          { nextOffset: '-1', cursor: undefined },
+        ]);
+        expect(resReadStates).toEqual([
+          { nextOffset: '-1', cursor: undefined },
+          { nextOffset: '-1', cursor: undefined },
+        ]);
+        expect(receivedByListener).toEqual([requestId]);
+        expect(await pendingSend).toBe('recovered:cdcd');
+      } finally {
+        await runtime.runPromise(Scope.close(scope, Effect.void as never));
+      }
+    } finally {
+      await runtime.dispose();
+    }
+  });
+
+  it('re-ensures expired request stream on 404 and re-checks admit before retrying encrypted channel send', async () => {
+    const requesterDevice = 'aa'.repeat(32);
+    const requesterDeviceId = 'bb'.repeat(32);
+    const requestId = '34'.repeat(16);
+    const frameHex = 'ef'.repeat(150);
+    const ops: string[] = [];
+    let fail404Once = true;
+    let deliverReply: ((batch: { messages: unknown[]; upToDate: boolean }) => void) | undefined;
+
+    const client = {
+      webSocketEnabled: true,
+      ensureJsonStream: async (stream: string, retentionSeconds?: number) => {
+        ops.push(`ensure:${stream}:${retentionSeconds}`);
+      },
+      appendJson: async (stream: string, value: { id: string; frame: string }) => {
+        ops.push(`append:${stream}`);
+        if (fail404Once) {
+          fail404Once = false;
+          throw Object.assign(new Error('stream_not_found'), { status: 404 });
+        }
+        deliverReply?.({ messages: [value], upToDate: true });
+        return '1';
+      },
+      readJsonLive: async (
+        _stream: string,
+        _state: unknown,
+        onBatch: (batch: { messages: unknown[]; upToDate: boolean }) => void,
+        options?: { signal?: AbortSignal }
+      ) => {
+        deliverReply = onBatch;
+        await new Promise<void>((resolve) => {
+          options?.signal?.addEventListener('abort', () => resolve(), { once: true });
+        });
+      },
+    } as unknown as LoroStreamsJsonStreamClient;
+
+    const scope = await Effect.runPromise(Scope.make());
+    try {
+      let admitCalls = 0;
+      const channel = await Effect.runPromise(
+        Scope.provide(scope)(
+          makeEncryptedStreamsChannel<{ tag: string }, string>({
+            workspaceId: 'ws-1',
+            requesterDevice,
+            requesterDeviceId,
+            client,
+            admit: async () => {
+              admitCalls += 1;
+            },
+            acceptResponse: async (_prepared, _input, frame) => `ok:${frame.slice(0, 4)}`,
+          })
+        )
+      );
+
+      await vi.waitFor(() => expect(deliverReply).toBeDefined());
+      const reply = await Effect.runPromise(
+        channel.send(
+          {
+            requestId,
+            requesterDevice,
+            requesterDeviceId,
+            targetMachineId: 'machine-1',
+            frameHex,
+          } as never,
+          { tag: 'retry-404' },
+          5_000
+        )
+      );
+
+      expect(reply).toBe('ok:efef');
+      expect(admitCalls).toBe(2);
+      expect(ops).toEqual([
+        'append:ws-1:e2ee-rpc:req:bWFjaGluZS0x',
+        'ensure:ws-1:e2ee-rpc:req:bWFjaGluZS0x:86400',
+        'append:ws-1:e2ee-rpc:req:bWFjaGluZS0x',
       ]);
     } finally {
       await Effect.runPromise(Scope.close(scope, Effect.void as never));

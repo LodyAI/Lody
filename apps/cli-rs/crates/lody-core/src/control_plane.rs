@@ -180,11 +180,56 @@ pub trait SessionSharingPort: Send + Sync {
     ) -> PortResult<()>;
 }
 
-/// Push-notification device registration port.
+/// Push-notification device registration and cloud alert delivery port.
 #[async_trait]
 pub trait NotificationPort: Send + Sync {
     /// Registers a mobile or desktop push token with the control plane.
     async fn register_push_device(&self, req: &PushDeviceRegistration) -> PortResult<()>;
+
+    async fn notify_session_completed(
+        &self,
+        _req: &lody_ports::TurnOutcomeNotificationRequest,
+    ) -> PortResult<()> {
+        Err(PortError::capability_unavailable(
+            "notifications.notify_session_completed",
+        ))
+    }
+
+    async fn notify_permission_requested(
+        &self,
+        _req: &lody_ports::PermissionNotificationRequest,
+    ) -> PortResult<()> {
+        Err(PortError::capability_unavailable(
+            "notifications.notify_permission_requested",
+        ))
+    }
+
+    async fn record_permission_requested(
+        &self,
+        _req: &lody_ports::PermissionNotificationRequest,
+    ) -> PortResult<()> {
+        Err(PortError::capability_unavailable(
+            "notifications.record_permission_requested",
+        ))
+    }
+
+    async fn resolve_permission_requested(
+        &self,
+        _req: &lody_ports::PermissionResolutionRequest,
+    ) -> PortResult<()> {
+        Err(PortError::capability_unavailable(
+            "notifications.resolve_permission_requested",
+        ))
+    }
+
+    async fn sync_live_activity_summary(
+        &self,
+        _req: &lody_ports::LiveActivitySummaryRequest,
+    ) -> PortResult<lody_ports::LiveActivitySyncResult> {
+        Err(PortError::capability_unavailable(
+            "notifications.sync_live_activity_summary",
+        ))
+    }
 }
 
 /// Workspace billing and entitlement status port.
@@ -195,6 +240,11 @@ pub trait EntitlementControlPort: Send + Sync {
         &self,
         workspace_id: &WorkspaceId,
     ) -> PortResult<EntitlementStatus>;
+
+    /// Returns true only when the workspace has an active, non-pending paid plan.
+    async fn allows_large_file_download(&self, _workspace_id: &WorkspaceId) -> PortResult<bool> {
+        Ok(false)
+    }
 }
 
 /// Vendor-neutral control-plane root port consumed by `lody-client` and `lody-daemon`.

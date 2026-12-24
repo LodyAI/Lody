@@ -82,6 +82,10 @@ import {
   type LocalCliHostLease,
 } from '@lody/shared/node/local-cli-host-lease';
 import {
+  detectRunningRustDaemon,
+  formatRustDaemonOwnershipMessage,
+} from '@/lib/rust-daemon-detect';
+import {
   acquireLocalCliWorkerLease,
   type LocalCliWorkerLease,
 } from '@lody/shared/node/local-cli-worker-lease';
@@ -228,6 +232,11 @@ export const startCommand = new Command('start')
 
     let foregroundHostLease: LocalCliHostLease | null = null;
     if (!supervisorIdentity) {
+      const rustDaemon = await detectRunningRustDaemon();
+      if (rustDaemon) {
+        logger.error(`Cannot start: ${formatRustDaemonOwnershipMessage(rustDaemon)}`);
+        process.exit(EXIT_CODE_ALREADY_RUNNING);
+      }
       const leaseResult = await acquireLocalCliHostLease({
         instanceId: randomUUID(),
         mode: 'foreground',

@@ -49,4 +49,4 @@
   chunk free of `loro-mirror`. No notification activity heartbeat or OS arbitration.
 - Behavioral coverage: `../../tests/notifications.test.ts`, CLI terminal/provenance
   and schedule preparation suites, desktop consumer and legacy observer suites.
-- Broader design remains [proposed](../../../../.agents/notes/proposed/architecture/2026-10-13-agent-native-attention.md).
+- Broader design: [implemented note](../../../../.agents/notes/implemented/architecture/2026-10-13-agent-native-attention.md).

@@ -5,19 +5,26 @@ import {
   machineFlockKeys,
   normalizeMcpDefaultSelection,
   normalizeMemberGitIdentityPreference,
+  normalizeBotCollabRequestDoc,
+  normalizeBotWorkItemDoc,
   normalizePinSection,
   serializeAgentRoleRow,
   serializeMemberGitIdentityRow,
+  serializeWorkspaceBotRow,
   assertPublicMcpServer,
   workspaceFlockKeys,
   type AgentRole,
   type AgentRoleId,
+  type BotCollabRequestDoc,
+  type BotId,
+  type BotWorkItemDoc,
   type MachineId,
   type McpServerId,
   type MemberGitIdentityPreference,
   type PinSection,
   type ProjectId,
   type ProjectRef,
+  type WorkspaceBot,
   type WorkspaceId,
   type WorkspaceMcpServerMeta,
   type WorkspaceProject,
@@ -130,6 +137,33 @@ export const deleteWorkspaceAgentRole = (
   deps: WorkspaceCatalogWriteDeps,
   id: AgentRoleId
 ): Promise<void> => deleteRow(deps, workspaceFlockKeys.agentRole(id));
+
+/** Write a first-class Bot entity — created, edited, reset (`activeSessionId`), or archived. */
+export const writeWorkspaceBot = (
+  deps: WorkspaceCatalogWriteDeps,
+  bot: WorkspaceBot
+): Promise<void> => putRow(deps, workspaceFlockKeys.bot(bot.id), serializeWorkspaceBotRow(bot));
+
+/** Write a Bot-owned WorkItem row (`['botWorkItem', botId, workItemId]`) in Workspace Flock. */
+export const writeWorkspaceBotWorkItem = (
+  deps: WorkspaceCatalogWriteDeps,
+  botId: BotId,
+  workItem: BotWorkItemDoc
+): Promise<void> => {
+  const normalized = normalizeBotWorkItemDoc(workItem, workItem.id);
+  if (!normalized) throw new Error('Invalid Bot WorkItem');
+  return putRow(deps, workspaceFlockKeys.botWorkItem(botId, normalized.id), normalized);
+};
+
+/** Write a cross-member Bot collaboration request (`['botRequest', toBotId, requestId]`) in Workspace Flock. */
+export const writeWorkspaceBotCollabRequest = (
+  deps: WorkspaceCatalogWriteDeps,
+  request: BotCollabRequestDoc
+): Promise<void> => {
+  const normalized = normalizeBotCollabRequestDoc(request, request.id);
+  if (!normalized) throw new Error('Invalid Bot collaboration request');
+  return putRow(deps, workspaceFlockKeys.botRequest(normalized.toBotId, normalized.id), normalized);
+};
 
 /** Write a Project group — created or edited. Each content change bumps `revision`. */
 export const writeWorkspaceProject = (

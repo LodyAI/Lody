@@ -6,8 +6,7 @@ use crate::socket_paths::{
 use lody_app::{
     ClockPort, DataPlaneDelta, DataPlanePushSink, DataPlaneRoom, DataPlaneSyncPort,
     IdGeneratorPort, LocalMachineRegistration, MachineMonitorSampler, PortError, PortErrorKind,
-    PortResult, RemoteCatalogBootstrap, RoomObserverGeneration, SequentialIdGenerator,
-    VirtualClock, WorkspaceId,
+    PortResult, RemoteCatalogBootstrap, SequentialIdGenerator, VirtualClock, WorkspaceId,
 };
 use lody_telemetry::{ParityTraceEvent, ResultObserveExt as _, data_plane_span, emit_parity_event};
 use parking_lot::Mutex;
@@ -453,11 +452,14 @@ type RoomPushLockMap = BTreeMap<(String, DataPlaneRoom), Arc<tokio::sync::Mutex<
 
 struct DataPlaneHub {
     sync_port: Arc<dyn DataPlaneSyncPort>,
-    local_machine: Option<LocalMachineDataPlaneConfig>,
+    local_machine: Mutex<Option<LocalMachineDataPlaneConfig>>,
     limits: DataPlaneLimits,
     clock: Arc<dyn ClockPort>,
     presence_instance_id: Option<String>,
     registered_workspaces: Mutex<BTreeSet<String>>,
+    known_workspaces: Mutex<BTreeSet<String>>,
+    identity_generation: AtomicU64,
+    registration_lock: tokio::sync::Mutex<()>,
     presence_receivers: Mutex<BTreeMap<(u64, String), ConnectionSender>>,
     active_session_presence: Mutex<BTreeMap<(String, String), Value>>,
     on_room_changed: Mutex<Option<RoomChangedCallback>>,
@@ -493,11 +495,14 @@ impl DataPlaneHub {
         });
         let hub = Arc::new(Self {
             sync_port,
-            local_machine,
+            local_machine: Mutex::new(local_machine),
             limits,
             clock: Arc::clone(&clock),
             presence_instance_id,
             registered_workspaces: Mutex::new(BTreeSet::new()),
+            known_workspaces: Mutex::new(BTreeSet::new()),
+            identity_generation: AtomicU64::new(0),
+            registration_lock: tokio::sync::Mutex::new(()),
             presence_receivers: Mutex::new(BTreeMap::new()),
             active_session_presence: Mutex::new(BTreeMap::new()),
             on_room_changed: Mutex::new(None),
@@ -557,8 +562,12 @@ impl DataPlaneHub {
     }
 
     fn push_session_presence(&self, workspace_id: &str, session_id: &str, status: Option<Value>) {
-        let (Some(cfg), Some(instance_id)) = (&self.local_machine, &self.presence_instance_id)
-        else {
+        let machine_id = self
+            .local_machine
+            .lock()
+            .as_ref()
+            .map(|cfg| cfg.registration.machine_id.clone());
+        let (Some(machine_id), Some(instance_id)) = (machine_id, &self.presence_instance_id) else {
             return;
         };
         {
@@ -574,7 +583,7 @@ impl DataPlaneHub {
             }
         }
         let Ok(Some(data_b64)) = self.sync_port.encode_session_presence(
-            &cfg.registration.machine_id,
+            &machine_id,
             instance_id,
             session_id,
             status.as_ref(),
@@ -607,7 +616,8 @@ impl DataPlaneHub {
     }
 
     fn registration_for_workspace(&self, workspace_id: &str) -> Option<LocalMachineRegistration> {
-        let cfg = self.local_machine.as_ref()?;
+        let guard = self.local_machine.lock();
+        let cfg = guard.as_ref()?;
         let mut reg = cfg.registration.clone();
         if let Some(owner) = cfg.workspace_owners.get(workspace_id) {
             reg.owner_user_id = owner.clone();
@@ -616,10 +626,14 @@ impl DataPlaneHub {
     }
 
     async fn ensure_workspace_registered(&self, workspace_id: &str) {
-        let already = self.registered_workspaces.lock().contains(workspace_id);
-        if already {
+        self.known_workspaces
+            .lock()
+            .insert(workspace_id.to_string());
+        let _reg_guard = self.registration_lock.lock().await;
+        if self.registered_workspaces.lock().contains(workspace_id) {
             return;
         }
+        let identity_gen = self.identity_generation.load(Ordering::SeqCst);
         let Some(reg) = self.registration_for_workspace(workspace_id) else {
             return;
         };
@@ -631,7 +645,7 @@ impl DataPlaneHub {
             .await
             .map(|r| r.is_ok())
             .unwrap_or(false);
-        if ok {
+        if ok && self.identity_generation.load(Ordering::SeqCst) == identity_gen {
             self.registered_workspaces
                 .lock()
                 .insert(workspace_id.to_string());
@@ -646,12 +660,16 @@ impl DataPlaneHub {
     }
 
     fn send_presence_now(&self, workspace_id: &str, tx: &ConnectionSender) {
-        let (Some(cfg), Some(instance_id)) = (&self.local_machine, &self.presence_instance_id)
-        else {
+        let machine_id = self
+            .local_machine
+            .lock()
+            .as_ref()
+            .map(|cfg| cfg.registration.machine_id.clone());
+        let (Some(machine_id), Some(instance_id)) = (machine_id, &self.presence_instance_id) else {
             return;
         };
         if let Ok(Some(data_b64)) = self.sync_port.encode_local_machine_presence(
-            &cfg.registration.machine_id,
+            &machine_id,
             instance_id,
             self.clock.now_epoch_ms().as_u64(),
         ) {
@@ -668,7 +686,7 @@ impl DataPlaneHub {
             if outcome == SendOutcome::Enqueued {
                 emit_parity_event(&ParityTraceEvent::PresencePublished {
                     workspace_id: workspace_id.to_string(),
-                    machine_id: cfg.registration.machine_id.clone(),
+                    machine_id,
                     online: true,
                 });
             }
@@ -682,7 +700,7 @@ impl DataPlaneHub {
         tx: &ConnectionSender,
         force_push: bool,
     ) {
-        if self.local_machine.is_none() || self.presence_instance_id.is_none() {
+        if self.local_machine.lock().is_none() || self.presence_instance_id.is_none() {
             return;
         }
         let key = (conn_id, workspace_id.to_string());
@@ -701,8 +719,12 @@ impl DataPlaneHub {
     }
 
     fn broadcast_presence_heartbeat(&self) {
-        let (Some(cfg), Some(instance_id)) = (&self.local_machine, &self.presence_instance_id)
-        else {
+        let machine_id = self
+            .local_machine
+            .lock()
+            .as_ref()
+            .map(|cfg| cfg.registration.machine_id.clone());
+        let (Some(machine_id), Some(instance_id)) = (machine_id, &self.presence_instance_id) else {
             return;
         };
         let targets: Vec<(u64, String, ConnectionSender)> = {
@@ -715,7 +737,7 @@ impl DataPlaneHub {
             return;
         }
         let Ok(Some(data_b64)) = self.sync_port.encode_local_machine_presence(
-            &cfg.registration.machine_id,
+            &machine_id,
             instance_id,
             self.clock.now_epoch_ms().as_u64(),
         ) else {
@@ -747,7 +769,7 @@ impl DataPlaneHub {
         let now_ms = self.clock.now_epoch_ms().as_u64();
         for (ws_id, sid, st) in active_sessions {
             if let Ok(Some(sess_b64)) = self.sync_port.encode_session_presence(
-                &cfg.registration.machine_id,
+                &machine_id,
                 instance_id,
                 &sid,
                 Some(&st),
@@ -977,6 +999,72 @@ impl DataPlaneBroadcaster {
         *self.hub.on_observer_changed.lock() = Some(cb);
     }
 
+    pub fn clear_callbacks(&self) {
+        *self.hub.on_room_changed.lock() = None;
+        *self.hub.on_observer_changed.lock() = None;
+    }
+
+    pub async fn update_local_machine_identity(
+        &self,
+        owner_user_id: String,
+        machine_name: String,
+        workspace_owners: BTreeMap<String, String>,
+    ) {
+        let reregistered_workspaces = {
+            let _reg_guard = self.hub.registration_lock.lock().await;
+            let identity_gen = self.hub.identity_generation.fetch_add(1, Ordering::SeqCst) + 1;
+            if let Some(cfg) = self.hub.local_machine.lock().as_mut() {
+                cfg.registration.owner_user_id = owner_user_id;
+                cfg.registration.machine_name = machine_name;
+                cfg.workspace_owners = workspace_owners;
+            }
+            let mut targets: BTreeSet<String> = self.hub.registered_workspaces.lock().clone();
+            targets.extend(self.hub.known_workspaces.lock().iter().cloned());
+            targets.extend(self.hub.rooms.lock().keys().map(|(ws, _)| ws.clone()));
+            targets.extend(
+                self.hub
+                    .presence_receivers
+                    .lock()
+                    .keys()
+                    .map(|(_, ws)| ws.clone()),
+            );
+            self.hub.registered_workspaces.lock().clear();
+
+            let mut updated = Vec::new();
+            for ws_id in targets {
+                let Some(reg) = self.hub.registration_for_workspace(&ws_id) else {
+                    continue;
+                };
+                let reg_mid = reg.machine_id.clone();
+                let reg_name = reg.machine_name.clone();
+                let sync_port = Arc::clone(&self.hub.sync_port);
+                let ws = WorkspaceId(ws_id.clone());
+                let ok = tokio::task::spawn_blocking(move || {
+                    sync_port.register_local_machine(&ws, &reg)
+                })
+                .await
+                .map(|r| r.is_ok())
+                .unwrap_or(false);
+                if ok && self.hub.identity_generation.load(Ordering::SeqCst) == identity_gen {
+                    self.hub.registered_workspaces.lock().insert(ws_id.clone());
+                    data_plane_span("register_local_machine", &ws_id, "meta").in_scope(|| {
+                        emit_parity_event(&ParityTraceEvent::MachineRegistered {
+                            workspace_id: ws_id.clone(),
+                            machine_id: reg_mid,
+                            machine_name: reg_name,
+                        });
+                    });
+                    updated.push(ws_id);
+                }
+            }
+            updated
+        };
+        for ws_id in reregistered_workspaces {
+            self.hub.fire_room_changed(&ws_id, &DataPlaneRoom::Meta);
+            self.notify_room_updated(&ws_id, DataPlaneRoom::Meta).await;
+        }
+    }
+
     #[cfg(test)]
     pub(crate) fn active_connection_count(&self) -> usize {
         self.hub.connections.lock().len()
@@ -1136,60 +1224,9 @@ impl DataPlanePushSink for DataPlaneBroadcaster {
     }
 }
 
-pub(crate) struct CompositePushSink {
-    local: Arc<dyn DataPlanePushSink>,
-    remote: Arc<dyn DataPlanePushSink>,
-}
-
-impl CompositePushSink {
-    pub(crate) fn new(
-        local: Arc<dyn DataPlanePushSink>,
-        remote: Arc<dyn DataPlanePushSink>,
-    ) -> Self {
-        Self { local, remote }
-    }
-}
-
-impl DataPlanePushSink for CompositePushSink {
-    fn notify_room_updated(&self, workspace_id: &str, room: DataPlaneRoom) {
-        self.local.notify_room_updated(workspace_id, room.clone());
-        self.remote.notify_room_updated(workspace_id, room);
-    }
-
-    fn push_session_presence(&self, workspace_id: &str, session_id: &str, status: Option<Value>) {
-        self.local
-            .push_session_presence(workspace_id, session_id, status.clone());
-        self.remote
-            .push_session_presence(workspace_id, session_id, status);
-    }
-
-    fn retain_room_observer(&self, workspace_id: &str, room: DataPlaneRoom) {
-        self.remote.retain_room_observer(workspace_id, room);
-    }
-
-    fn release_room_observer(&self, workspace_id: &str, room: DataPlaneRoom) {
-        self.remote.release_room_observer(workspace_id, room);
-    }
-
-    fn room_observer_generation(
-        &self,
-        workspace_id: &str,
-        room: &DataPlaneRoom,
-    ) -> RoomObserverGeneration {
-        self.remote.room_observer_generation(workspace_id, room)
-    }
-
-    fn sync_room_for_read_blocking(
-        &self,
-        workspace_id: &str,
-        room: DataPlaneRoom,
-        timeout_ms: u64,
-        retain_ms: u64,
-    ) -> PortResult<()> {
-        self.remote
-            .sync_room_for_read_blocking(workspace_id, room, timeout_ms, retain_ms)
-    }
-}
+#[path = "data_plane_composite.rs"]
+mod data_plane_composite;
+pub(crate) use data_plane_composite::CompositePushSink;
 
 pub(crate) fn write_remote_workspace_catalog(
     catalog_path: &Path,

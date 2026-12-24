@@ -6,6 +6,9 @@ use crate::convex_auth::{ConvexAuthProvider, port_err_to_backend_err};
 use crate::convex_client::{
     ConvexEnvelope, build_async_http_client, build_convex_rpc_url, extract_convex_error_code,
 };
+use crate::e2ee_ledger_read::{
+    LedgerReadError, LedgerReadFailure, LedgerReadReport, classify_ledger_read_reply,
+};
 use crate::parse_retry_after_ms;
 use async_trait::async_trait;
 use lody_core::ServerProfile;
@@ -128,6 +131,7 @@ pub struct ConvexE2eeBackend {
     protocol_profile: ProtocolProfile,
     known_max_epoch: Mutex<Option<u32>>,
     history_cursors: Mutex<BTreeMap<u64, CachedHistoryCursor>>,
+    ledger_read: Mutex<LedgerReadReport>,
     pairing_evidence: Mutex<BTreeMap<[u8; 32], CachedDeviceEvidence>>,
     staged_groups: Mutex<BTreeMap<String, CachedStagedGroup>>,
 }
@@ -189,6 +193,7 @@ impl ConvexE2eeBackend {
             protocol_profile: ProtocolProfile::LODY_V1,
             known_max_epoch: Mutex::new(None),
             history_cursors: Mutex::new(BTreeMap::new()),
+            ledger_read: Mutex::new(LedgerReadReport::default()),
             pairing_evidence: Mutex::new(BTreeMap::new()),
             staged_groups: Mutex::new(BTreeMap::new()),
         })
@@ -546,11 +551,27 @@ impl ConvexE2eeBackend {
         bearer: Option<SecretString>,
         redacted_secrets: &[SecretString],
     ) -> Result<Value, BackendError> {
+        self.call_convex_classified(kind, path, args, bearer, redacted_secrets)
+            .await
+            .map_err(|failure| failure.error)
+    }
+
+    async fn call_convex_classified(
+        &self,
+        kind: &str,
+        path: &str,
+        args: Value,
+        bearer: Option<SecretString>,
+        redacted_secrets: &[SecretString],
+    ) -> Result<Value, LedgerReadError> {
         let rejected = bearer.clone();
         let result = self
             .send_convex_once(kind, path, &args, bearer, redacted_secrets)
             .await;
-        if let Err(BackendError::Unauthorized(ref reason)) = result
+        if let Err(LedgerReadError {
+            error: BackendError::Unauthorized(ref reason),
+            ..
+        }) = result
             && let (Some(provider), Some(rejected)) = (&self.auth_provider, rejected)
             && provider.invalidate(rejected.expose_secret())
         {
@@ -574,7 +595,7 @@ impl ConvexE2eeBackend {
         args: &Value,
         bearer: Option<SecretString>,
         redacted_secrets: &[SecretString],
-    ) -> Result<Value, BackendError> {
+    ) -> Result<Value, LedgerReadError> {
         let url = build_convex_rpc_url(&self.convex_base_url, kind);
         let mut req = self.http.post(&url).json(&json!({
             "path": path,
@@ -584,40 +605,20 @@ impl ConvexE2eeBackend {
         if let Some(ref tok) = bearer {
             req = req.bearer_auth(tok.expose_secret());
         }
-        let resp = req
-            .send()
-            .await
-            .map_err(|e| BackendError::Network(format!("convex {kind} {path}: {e}")))?;
+        let resp = req.send().await.map_err(|e| {
+            LedgerReadError::unanswered(BackendError::Network(format!("convex {kind} {path}: {e}")))
+        })?;
         let status = resp.status();
         let retry_after_ms = parse_retry_after_ms(resp.headers());
         let mut extra: Vec<SecretString> = redacted_secrets.to_vec();
         extra.extend(bearer);
-        let body = self.redact_known_secrets(resp.text().await.unwrap_or_default(), &extra);
-
-        if status.as_u16() == 560 {
-            let env: ConvexEnvelope = serde_json::from_str(&body)
-                .map_err(|e| BackendError::Protocol(format!("convex 560 decode {path}: {e}")))?;
-            return Err(classify_convex_envelope(path, Some(status), &env));
-        }
-
-        if !status.is_success() {
-            if let Ok(env) = serde_json::from_str::<ConvexEnvelope>(&body)
-                && (env.error_code.is_some()
-                    || env.code.is_some()
-                    || env.error_data.is_some()
-                    || env.error_message.is_some())
-            {
-                return Err(classify_convex_envelope(path, Some(status), &env));
-            }
-            return Err(classify_http_status(path, status, &body, retry_after_ms));
-        }
-
-        let env: ConvexEnvelope = serde_json::from_str(&body)
-            .map_err(|e| BackendError::Protocol(format!("convex json decode {path}: {e}")))?;
-        if env.status != "success" {
-            return Err(classify_convex_envelope(path, None, &env));
-        }
-        Ok(env.value.unwrap_or(Value::Null))
+        let text = resp.text().await;
+        let interrupted = text.is_err();
+        let body = self.redact_known_secrets(text.unwrap_or_default(), &extra);
+        decode_convex_reply(path, status, &body, retry_after_ms).map_err(|error| LedgerReadError {
+            failure: classify_ledger_read_reply(status.as_u16(), &body, interrupted),
+            error,
+        })
     }
 
     async fn call_typed<Resp: DeserializeOwned>(
@@ -930,17 +931,29 @@ impl ConvexE2eeBackend {
             next_cursor,
         })
     }
-}
 
-#[async_trait]
-impl E2eeBackend for ConvexE2eeBackend {
-    async fn fetch_ledger_events(
+    /// Starts a new report; see [`Self::ledger_read_report`].
+    pub(crate) fn begin_ledger_read(&self) {
+        *self.ledger_read.lock() = LedgerReadReport::default();
+    }
+
+    /// What the server said about the ledger since [`Self::begin_ledger_read`].
+    pub(crate) fn ledger_read_report(&self) -> LedgerReadReport {
+        self.ledger_read.lock().clone()
+    }
+
+    async fn fetch_history_page(
         &self,
         group: &GroupId,
         after_seq: u64,
         limit: u32,
-    ) -> Result<LedgerPage, BackendError> {
-        let auth = self.auth_token().await?;
+    ) -> Result<LedgerPage, LedgerReadError> {
+        let auth = self.auth_token().await.map_err(|error| match error {
+            BackendError::Network(_) | BackendError::RateLimited => {
+                LedgerReadError::unanswered(error)
+            }
+            other => other.into(),
+        })?;
         let expected_genesis = to_lower_hex(group);
         let cred = self
             .resolve_optional_credential(&self.workspace_id, Some(&expected_genesis))
@@ -949,7 +962,8 @@ impl E2eeBackend for ConvexE2eeBackend {
         if auth.is_none() && cred.is_none() && cli_tok.is_none() {
             return Err(BackendError::Unauthorized(
                 "missing authentication for e2eeWorkspaces:history".into(),
-            ));
+            )
+            .into());
         }
 
         let effective_limit = if limit == 0 {
@@ -977,27 +991,40 @@ impl E2eeBackend for ConvexE2eeBackend {
         }
 
         let redacted: Vec<SecretString> = cred.into_iter().collect();
-        let page: E2eeWorkspaceHistoryPageDto = self
-            .call_typed_with_redactions("action", "e2eeWorkspaces:history", args, auth, &redacted)
+        let page = self
+            .call_convex_classified("action", "e2eeWorkspaces:history", args, auth, &redacted)
             .await?;
+        let page: E2eeWorkspaceHistoryPageDto = serde_json::from_value(page).map_err(|e| {
+            BackendError::Protocol(format!("e2eeWorkspaces:history response decode error: {e}"))
+        })?;
 
         if page.workspace_id != self.workspace_id || page.genesis_hash != expected_genesis {
             return Err(BackendError::Protocol(
                 "history page workspace or genesis mismatch".into(),
-            ));
+            )
+            .into());
         }
         if let Some(ref cached) = cached_cursor
             && (page.checkpoint.head_hash != cached.checkpoint.head_hash
                 || page.checkpoint.length != cached.checkpoint.length)
         {
-            return Err(BackendError::Conflict);
+            return Err(LedgerReadError {
+                failure: if page.checkpoint.length > cached.checkpoint.length {
+                    LedgerReadFailure::HeadAdvanced
+                } else {
+                    LedgerReadFailure::Refused
+                },
+                error: BackendError::Conflict,
+            });
         }
+        self.ledger_read.lock().checkpoint = Some(page.checkpoint.clone());
 
         if page.records_hex.is_empty() {
             if page.next_cursor.is_some() {
                 return Err(BackendError::Protocol(
                     "history page returned nextCursor with empty recordsHex".into(),
-                ));
+                )
+                .into());
             }
             return Ok(LedgerPage {
                 events: Vec::new(),
@@ -1010,7 +1037,8 @@ impl E2eeBackend for ConvexE2eeBackend {
             return Err(BackendError::Protocol(format!(
                 "history page startIndex mismatch: expected {after_seq}, got {}",
                 page.start_index
-            )));
+            ))
+            .into());
         }
         let end_index = page
             .start_index
@@ -1019,12 +1047,14 @@ impl E2eeBackend for ConvexE2eeBackend {
         if end_index > page.checkpoint.length {
             return Err(BackendError::Protocol(
                 "history page exceeds advertised checkpoint length".into(),
-            ));
+            )
+            .into());
         }
         if page.next_cursor.is_none() && end_index != page.checkpoint.length {
             return Err(BackendError::Protocol(
                 "history terminal page stopped before checkpoint length".into(),
-            ));
+            )
+            .into());
         }
 
         let mut events = Vec::with_capacity(page.records_hex.len());
@@ -1051,6 +1081,20 @@ impl E2eeBackend for ConvexE2eeBackend {
             head_seq: page.checkpoint.length,
             has_more,
         })
+    }
+}
+
+#[async_trait]
+impl E2eeBackend for ConvexE2eeBackend {
+    async fn fetch_ledger_events(
+        &self,
+        group: &GroupId,
+        after_seq: u64,
+        limit: u32,
+    ) -> Result<LedgerPage, BackendError> {
+        let result = self.fetch_history_page(group, after_seq, limit).await;
+        self.ledger_read.lock().failure = result.as_ref().err().map(|failed| failed.failure);
+        result.map_err(|failed| failed.error)
     }
 
     async fn append_ledger_event(
@@ -1859,6 +1903,38 @@ fn compute_epoch_delivery_id(
     .map_err(|e| BackendError::Protocol(format!("encode delivery id: {e}")))?;
     let digest: [u8; 32] = Sha256::digest(&cbor).into();
     Ok(to_lower_hex(&digest[..16]))
+}
+
+fn decode_convex_reply(
+    path: &str,
+    status: StatusCode,
+    body: &str,
+    retry_after_ms: Option<u64>,
+) -> Result<Value, BackendError> {
+    if status.as_u16() == 560 {
+        let env: ConvexEnvelope = serde_json::from_str(body)
+            .map_err(|e| BackendError::Protocol(format!("convex 560 decode {path}: {e}")))?;
+        return Err(classify_convex_envelope(path, Some(status), &env));
+    }
+
+    if !status.is_success() {
+        if let Ok(env) = serde_json::from_str::<ConvexEnvelope>(body)
+            && (env.error_code.is_some()
+                || env.code.is_some()
+                || env.error_data.is_some()
+                || env.error_message.is_some())
+        {
+            return Err(classify_convex_envelope(path, Some(status), &env));
+        }
+        return Err(classify_http_status(path, status, body, retry_after_ms));
+    }
+
+    let env: ConvexEnvelope = serde_json::from_str(body)
+        .map_err(|e| BackendError::Protocol(format!("convex json decode {path}: {e}")))?;
+    if env.status != "success" {
+        return Err(classify_convex_envelope(path, None, &env));
+    }
+    Ok(env.value.unwrap_or(Value::Null))
 }
 
 fn classify_convex_envelope(

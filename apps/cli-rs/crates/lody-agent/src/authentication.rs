@@ -893,6 +893,7 @@ fn run_builtin_cli_auth(
     let mut child = cmd.spawn().map_err(|e| AcpFailure::ProcessSpawn {
         command: launch.command.to_string_lossy().into_owned(),
         detail: format!("Failed to launch {agent_type} login: {e}"),
+        os_errno: e.raw_os_error(),
     })?;
     let child_pid = child.id();
     *handle.stdin.lock().expect("auth stdin lock") = child.stdin.take();
@@ -1265,6 +1266,7 @@ fn run_protocol_auth(
         ReaderCallbacks {
             on_elicitation: Some(on_elicitation),
             on_remote_cancel: Some(on_remote_cancel),
+            on_history_update: None,
         },
     ));
 

@@ -317,6 +317,13 @@ pub(crate) async fn promote_first_queued_loro(
             let mut guard = slot.lock();
             guard.queued_inputs = guard.queued_inputs.saturating_sub(1);
         }
+        if let Ok(Some(entry)) =
+            data_plane.read_loro_session_history_entry(workspace_id, session_id, &promoted_id)
+            && crate::loro_cancel::is_human_history_entry(&entry)
+        {
+            slot.lock().state.inbox.paused = false;
+            crate::loro_cancel::clear_pause_inbox_and_mq(deps, workspace_id, session_id);
+        }
         if is_roost && let Some(cb) = roost_mutated.read().clone() {
             cb(workspace_id, session_id);
         }
@@ -380,7 +387,8 @@ pub(crate) fn evict_archived_idle_slot(
     let mut map = slots.lock();
     let should_evict = map.get(&key).is_some_and(|slot| {
         let guard = slot.lock();
-        !guard.ownership_lost && guard.state.is_archived() && !guard.drain_active
+        // A stopping slot belongs to its stopper, which schedules what arrives meanwhile.
+        !guard.ownership_lost && !guard.stopping && guard.state.is_archived() && !guard.drain_active
     });
     if should_evict {
         map.remove(&key);

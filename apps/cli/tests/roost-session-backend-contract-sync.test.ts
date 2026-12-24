@@ -22,7 +22,7 @@ import { readGoalProjection } from '../src/session/roost-goal-projection';
 import { RoostHistoryGeneration } from '../src/session/roost-history-generation';
 import { RoostHistoryHead } from '../src/session/roost-history-head';
 import { encodeRoostContent } from '../src/session/roost-history-port';
-import { loadRoostOwnerSeedLegacy } from '../src/session/roost-writer-identity';
+import { loadRoostOwnerLegacy } from '../src/session/roost-writer-identity';
 import { getDefaultLogger } from '../src/utils/logger';
 import {
   coldHistoryHandlerFixture,
@@ -764,11 +764,11 @@ describe('Production Roost history semantics (projections, patches and goals)', 
     });
     const updates = async () => {
       const dbPath = join(nativeDirectory, 'history.db');
-      const seed = await loadRoostOwnerSeedLegacy(dbPath);
+      const { ownerId: owner } = await loadRoostOwnerLegacy(dbPath);
       const reader = new RoostNativeClient({
         dbPath,
-        seed,
-        allowedOwners: [Identity.fromSeed(seed).owner()],
+        owner,
+        allowedOwners: [owner],
         maxQueuedRequests: 32,
         maxQueuedBytes: 8 * 1024 * 1024,
       });
@@ -974,10 +974,10 @@ describe('Production Roost history semantics (projections, patches and goals)', 
 
   it('allows concurrent readers to follow an atomic generation and fences the old writer', async () => {
     const seed = new Uint8Array(32).fill(39);
-    const owner = Identity.fromSeed(seed).owner();
+    const owner = Identity.fromLegacySeed(seed).owner();
     const client = new RoostNativeClient({
       dbPath: join(nativeDirectory, 'generation.db'),
-      seed,
+      owner: Identity.fromLegacySeed(seed).owner(),
       allowedOwners: [owner],
       maxQueuedRequests: 32,
       maxQueuedBytes: 8 * 1024 * 1024,
@@ -1017,11 +1017,10 @@ describe('Production Roost history semantics (projections, patches and goals)', 
 
   it('copies opaque stored values into an empty target without validating them as newly authored items', async () => {
     const id = `opaque-${nextOrdinal()}` as SessionId;
-    const seed = await loadRoostOwnerSeedLegacy(join(nativeDirectory, 'history.db'));
-    const owner = Identity.fromSeed(seed).owner();
+    const { ownerId: owner } = await loadRoostOwnerLegacy(join(nativeDirectory, 'history.db'));
     const client = new RoostNativeClient({
       dbPath: join(nativeDirectory, 'history.db'),
-      seed,
+      owner,
       allowedOwners: [owner],
       maxQueuedRequests: 32,
       maxQueuedBytes: 8 * 1024 * 1024,
@@ -1323,11 +1322,11 @@ describe('Production Roost history semantics (projections, patches and goals)', 
     } finally {
       full.mockRestore();
     }
-    const seed = await loadRoostOwnerSeedLegacy(join(nativeDirectory, 'history.db'));
+    const { ownerId: owner } = await loadRoostOwnerLegacy(join(nativeDirectory, 'history.db'));
     const client = new RoostNativeClient({
       dbPath: join(nativeDirectory, 'history.db'),
-      seed,
-      allowedOwners: [Identity.fromSeed(seed).owner()],
+      owner,
+      allowedOwners: [owner],
       maxQueuedRequests: 32,
       maxQueuedBytes: 8 * 1024 * 1024,
     });
@@ -1357,19 +1356,19 @@ describe('Production Roost history semantics (projections, patches and goals)', 
     const sessionId = `native-init-race-${nextOrdinal()}` as SessionId;
     const canonicalStreamId = getLoroSessionHistoryStreamId(workspaceId, sessionId);
     const foreignSeed = new Uint8Array(32).fill(77);
-    const foreignOwner = Identity.fromSeed(foreignSeed).owner();
-    const ownerSeed = await loadRoostOwnerSeedLegacy(join(nativeDirectory, 'history.db'));
+    const foreignOwner = Identity.fromLegacySeed(foreignSeed).owner();
+    const { ownerId: localOwner } = await loadRoostOwnerLegacy(join(nativeDirectory, 'history.db'));
 
     const foreignClient = new RoostNativeClient({
       dbPath: join(nativeDirectory, `foreign-${sessionId}.db`),
-      seed: foreignSeed,
+      owner: Identity.fromLegacySeed(foreignSeed).owner(),
       allowedOwners: 'any',
       maxQueuedRequests: 32,
       maxQueuedBytes: 8 * 1024 * 1024,
     });
     const importerClient = new RoostNativeClient({
       dbPath: join(nativeDirectory, 'history.db'),
-      seed: ownerSeed,
+      owner: localOwner,
       allowedOwners: 'any',
       maxQueuedRequests: 32,
       maxQueuedBytes: 8 * 1024 * 1024,

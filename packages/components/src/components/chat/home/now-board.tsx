@@ -37,6 +37,7 @@ import {
 } from '@/lib/home-now-layout';
 import { ScrollArea } from '@lody/ui/scroll-area';
 import { WorkingGrid } from '@/ui/working-grid';
+import { AttentionHand } from './attention-hand';
 import { FocusMotion, canAnimateFocus } from './focus-motion';
 import {
   Tile,
@@ -773,13 +774,20 @@ export function NowBoard({
  * segment changes with the state — a phrase is shorter than three counters, and the line is
  * centred under the heading, so nothing else moves.
  */
-export function NowSummary({ model }: { model: HomeNowModel }) {
+export function NowSummary({
+  model,
+  animate = true,
+}: {
+  model: HomeNowModel;
+  /** Wave the attention hand once when something needs the person. Off for tests and still frames. */
+  animate?: boolean;
+}) {
   const { t } = useTranslation();
   const parts = [
     {
       key: 'attention',
       count: model.attention.total,
-      mark: <Hand aria-hidden="true" {...stylex.props(styles.glyph, styles.waiting)} />,
+      mark: <AttentionHand active={model.attention.total > 0} animate={animate} />,
       label: t('home.now.attention', 'Needs you'),
     },
     {

@@ -69,6 +69,7 @@ import type { E2eeMemberRequests, E2eeMemberReplies } from './e2ee-members';
 import type { E2eeMachineSharingRequests, E2eeMachineSharingReplies } from './e2ee-machine-sharing';
 export type * from './e2ee-machine-sharing';
 export type * from './cloud-machines';
+export type * from './memory-storage';
 import type {
   CloudMachinePowerState,
   CloudMachineShape,
@@ -425,6 +426,13 @@ type GitHubProfile = {
   avatarUrl?: string;
   htmlUrl?: string;
 };
+
+export type RedemptionNotEligibleReason =
+  | 'yearly_early_bird'
+  | 'founder_offer'
+  | 'monthly_discount_active'
+  | 'gift_subscription'
+  | 'existing_discount';
 
 export type MonthlyDiscount = {
   startsAt: number;
@@ -956,12 +964,12 @@ export type CloudApi = {
         }
       | { status: 'gift_redeemed'; endsAt: number; durationMonths: number }
       | { status: 'checkout_required'; url: string }
+      | { status: 'subscription_not_eligible'; reason?: RedemptionNotEligibleReason }
       | {
           status:
             | 'invalid_code'
             | 'rate_limited'
             | 'workspace_already_plus'
-            | 'subscription_not_eligible'
             | 'checkout_in_progress'
             | 'redemption_in_progress'
             | 'transfer_in_progress';
@@ -1773,9 +1781,31 @@ export interface ReferralOverview {
   adjustment: number;
   newcomerDiscount: boolean;
 }
+/** Privacy-safe referrer display fields resolved server-side. */
+export interface ReferrerIdentity {
+  avatarUrl: string | null;
+  maskedEmail: string | null;
+}
+
+export type ReferralCheckoutOfferStatus =
+  | 'eligible'
+  | 'bound'
+  | 'already_paid'
+  | 'ineligible'
+  | 'expired'
+  | 'self'
+  | 'invalid'
+  | 'unavailable'
+  | 'checkout_in_progress'
+  | 'none';
+
 /**
- * Whether a first checkout now would get the newcomer discount. `sendCode`: pass the
- * stored referral code to checkout. `bound`: the workspace already holds a referral.
+ * Whether a first checkout now would get the newcomer discount. `discount` is the
+ * sole server authority for applying a referral discount; `sendCode` gates whether
+ * the client forwards its local hint to checkout; `bound` means the workspace
+ * already holds a referral. Older backends may omit `status`, `referrer`, and
+ * `ignoredDifferentCode`, and `status: 'unavailable'` may be returned even without
+ * a referral when the coupon is unconfigured or the account is transferring/deleting.
  */
 export interface ReferralCheckoutOffer {
   policy?: ReferralPolicy;
@@ -1784,6 +1814,9 @@ export interface ReferralCheckoutOffer {
   discount: boolean;
   sendCode: boolean;
   bound: boolean;
+  referrer?: ReferrerIdentity;
+  ignoredDifferentCode?: boolean;
+  status?: ReferralCheckoutOfferStatus;
 }
 export interface ReferralLedgerEntry {
   id: string;

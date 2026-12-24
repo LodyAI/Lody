@@ -4,6 +4,7 @@ import { getLatestPullRequestInfo } from '@/components/sessions/session-list-row
 import { useCallback, useEffect, useId, useMemo, useRef, useState } from 'react';
 import { useAtom, useAtomValue, useSetAtom } from 'jotai';
 import { useTranslation } from 'react-i18next';
+import type { TFunction } from 'i18next';
 import { useRouter } from '@tanstack/react-router';
 import { toast } from '@/lib/toast';
 import {
@@ -97,7 +98,7 @@ export type ArchivedSessionGroup = {
 type PrStatusMeta = {
   icon: PrStatusIcon;
   tone: PrDisplayStatus;
-  label: string;
+  label: (t: TFunction) => string;
 };
 
 const WIDE = '@media (min-width: 640px)';
@@ -495,7 +496,7 @@ const styles = stylex.create({
     boxSizing: 'border-box',
     flexShrink: 0,
     width: '100%',
-    paddingTop: space[4],
+    paddingTop: { default: space[3], [WIDE]: space[1.5] },
     paddingInline: { default: space[4], [WIDE]: space[6] },
   },
   toolbar: {
@@ -587,27 +588,27 @@ const PR_STATUS_META: Record<PrDisplayStatus, PrStatusMeta> = {
   open: {
     icon: GitPullRequest,
     tone: 'open',
-    label: 'Open',
+    label: (t) => t('archive.prStatus.open', 'Open'),
   },
   merged: {
     icon: GitMerge,
     tone: 'merged',
-    label: 'Merged',
+    label: (t) => t('archive.prStatus.merged', 'Merged'),
   },
   closed: {
     icon: GitPullRequestClosed,
     tone: 'closed',
-    label: 'Closed',
+    label: (t) => t('archive.prStatus.closed', 'Closed'),
   },
   draft: {
     icon: GitPullRequestDraft,
     tone: 'draft',
-    label: 'Draft',
+    label: (t) => t('archive.prStatus.draft', 'Draft'),
   },
   queued: {
     icon: GitMergeQueueIcon,
     tone: 'queued',
-    label: 'Queued',
+    label: (t) => t('archive.prStatus.queued', 'Queued'),
   },
 };
 
@@ -670,6 +671,7 @@ function groupSessionsForArchive({
   groupMode,
   sortMode,
   flatLabel,
+  localProjectFallbackLabel,
 }: {
   sessions: SessionMeta[];
   localProjectLabelByKey: Map<
@@ -679,6 +681,7 @@ function groupSessionsForArchive({
   groupMode: ArchiveGroupMode;
   sortMode: ArchiveSortMode;
   flatLabel: string;
+  localProjectFallbackLabel: string;
 }): Omit<ArchivedSessionGroup, 'collapsed'>[] {
   if (groupMode === 'flat') {
     return [
@@ -730,8 +733,8 @@ function groupSessionsForArchive({
     result.push({
       key,
       kind: 'local',
-      label: localLabel?.path?.trim() || localLabel?.name || 'Local project',
-      local: localLabel ?? { name: 'Local project', available: false },
+      label: localLabel?.path?.trim() || localLabel?.name || localProjectFallbackLabel,
+      local: localLabel ?? { name: localProjectFallbackLabel, available: false },
       sessions: sortArchivedSessions(groupSessions, sortMode),
     });
   }
@@ -774,7 +777,8 @@ type ArchivedSessionItemViewModel = {
 
 function getArchivedSessionItemViewModel(
   session: SessionMeta,
-  now: Date
+  now: Date,
+  t: TFunction
 ): ArchivedSessionItemViewModel {
   const title = sessionTitle(session);
   const relativeTime = formatCompactRelativeTime(session.lastMessageAt, now);
@@ -788,10 +792,14 @@ function getArchivedSessionItemViewModel(
   const prNumber = latestPr.number;
   const prStatusMeta = prUrl ? PR_STATUS_META[prStatus] : null;
   const PrIcon = prStatusMeta?.icon ?? null;
+  const prStatusLabel = prStatusMeta ? prStatusMeta.label(t) : '';
   const prTooltipLabel = prNumber
-    ? `${prStatusMeta?.label} PR #${prNumber}`
-    : prStatusMeta?.label
-      ? `${prStatusMeta.label} PR`
+    ? t('archive.prTooltipNumbered', '{{status}} PR #{{number}}', {
+        status: prStatusLabel,
+        number: prNumber,
+      })
+    : prStatusLabel
+      ? t('archive.prTooltip', '{{status}} PR', { status: prStatusLabel })
       : '';
 
   return {
@@ -857,6 +865,7 @@ function DesktopArchivedSessionItem({
   isFirstInGroup,
   isLastInGroup,
 }: DesktopArchivedSessionItemProps) {
+  const { t } = useTranslation();
   const {
     title,
     relativeTime,
@@ -867,7 +876,7 @@ function DesktopArchivedSessionItem({
     prStatusMeta,
     PrIcon,
     prTooltipLabel,
-  } = getArchivedSessionItemViewModel(session, now);
+  } = getArchivedSessionItemViewModel(session, now, t);
 
   const handleRowClick = useCallback(() => {
     if (isMultiSelectMode) {
@@ -900,7 +909,7 @@ function DesktopArchivedSessionItem({
             checked={isSelected}
             onCheckedChange={() => onToggleSelect(session.id)}
             onClick={(e) => e.stopPropagation()}
-            aria-label={`Select ${title}`}
+            aria-label={t('archive.selectSession', 'Select {{title}}', { title })}
           />
         </div>
       ) : (
@@ -909,7 +918,7 @@ function DesktopArchivedSessionItem({
             checked={false}
             onCheckedChange={() => onEnterMultiSelect(session.id)}
             onClick={(e) => e.stopPropagation()}
-            aria-label={`Select ${title}`}
+            aria-label={t('archive.selectSession', 'Select {{title}}', { title })}
           />
         </div>
       )}
@@ -1083,6 +1092,7 @@ function MobileArchivedSessionItem({
   onEnterMultiSelect,
   owner,
 }: MobileArchivedSessionItemProps) {
+  const { t } = useTranslation();
   const {
     title,
     relativeTime,
@@ -1093,7 +1103,7 @@ function MobileArchivedSessionItem({
     prStatusMeta,
     PrIcon,
     prTooltipLabel,
-  } = getArchivedSessionItemViewModel(session, now);
+  } = getArchivedSessionItemViewModel(session, now, t);
 
   const longPressTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const longPressFiredRef = useRef(false);
@@ -1143,7 +1153,7 @@ function MobileArchivedSessionItem({
             checked={isSelected}
             onCheckedChange={() => onToggleSelect(session.id)}
             onClick={(e) => e.stopPropagation()}
-            aria-label={`Select ${title}`}
+            aria-label={t('archive.selectSession', 'Select {{title}}', { title })}
           />
         </div>
       )}
@@ -1296,6 +1306,7 @@ function ArchivedSessionGroupHeader({
   onToggleCollapse,
   onToggleGroupSelect,
 }: ArchivedSessionGroupHeaderProps) {
+  const { t } = useTranslation();
   const isChat = group.kind === 'chat';
   const isLocal = group.kind === 'local';
   const restoreAvailable = !isLocal || group.local?.available === true;
@@ -1331,7 +1342,7 @@ function ArchivedSessionGroupHeader({
               checked={allSelected}
               indeterminate={someSelected}
               onCheckedChange={() => onToggleGroupSelect(groupKey, groupSessionIds)}
-              aria-label={`Select all in ${label}`}
+              aria-label={t('archive.selectAllInGroup', 'Select all in {{label}}', { label })}
             />
           </div>
         )}
@@ -1723,6 +1734,20 @@ export function ArchiveView() {
   const isMobile = useIsMobile();
   const user = useAtomValue(userAtom);
   const workspaceSlug = useAtomValue(currentWorkspaceSlugAtom);
+  const handleBack = () => {
+    if (router.history.canGoBack()) {
+      router.history.back();
+      return;
+    }
+    if (workspaceSlug) {
+      void router.navigate({
+        to: '/$workspaceName/chat',
+        params: { workspaceName: workspaceSlug },
+      });
+    } else {
+      void router.navigate({ to: '/' });
+    }
+  };
   const {
     archivedSessions,
     workspaceHistoryReadable,
@@ -1933,6 +1958,7 @@ export function ArchiveView() {
       groupMode,
       sortMode,
       flatLabel: t('archive.allSessions', 'All sessions'),
+      localProjectFallbackLabel: t('archive.localProject.fallback', 'Local project'),
     }).map((group) => {
       if (groupMode === 'flat') return group;
       if (group.kind !== 'chat') return group;
@@ -2502,6 +2528,7 @@ export function ArchiveView() {
       bulkRestoreDisabled={hasUnrestorableSessionInSelection}
       bulkRestoreDisabledReason={restoreUnavailableLabel}
       onArchiveScopeChange={setArchiveScope}
+      onBack={handleBack}
       onExitMultiSelect={exitMultiSelect}
       onBulkRestore={() => {
         void handleBulkRestore();

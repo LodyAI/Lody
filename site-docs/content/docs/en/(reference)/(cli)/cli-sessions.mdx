@@ -1,0 +1,200 @@
+---
+title: "CLI: Sessions, Projects & Git"
+description: Reference for lody session, project, machine (including restore-id), github, git-host, and git-identity commands.
+---
+
+# CLI: Sessions, Projects & Git
+
+This page covers day-to-day session execution, local project registration, machine inspection and ID recovery, and Git/GitHub/GitLab commands. For installation, Daemon Mode, and workspace utilities, see [CLI Reference](/docs/cli).
+
+## lody session
+
+Commands that run an agent locally (`create`, `chat`, `cancel`, `inbox deliver`) require `lody daemon start` or `lody start` on the current machine. Read and lifecycle commands (`list`, `observe`, `history`, `show`, `status`, `rename`, `archive`, `restore`, `delete`) only require login and workspace access. `sessionId` can be passed positionally or via `LODY_SESSION_ID`.
+
+| Subcommand | Purpose | Local Daemon Required |
+| --- | --- | --- |
+| `lody session create` | Start a new session on a GitHub repo or local project | Only when it runs on this machine |
+| `lody session chat` | Send a follow-up turn (`queue` or `--steer`) | Only when it runs on this machine |
+| `lody session cancel` | Cancel the currently running turn | Only when it runs on this machine |
+| `lody session list` | List and filter workspace sessions | No |
+| `lody session observe` | Print a snapshot or stream live JSONL lifecycle events | No *(cloud login)* |
+| `lody session history` | Read visible user-facing transcript turns | No |
+| `lody session show` | Show session metadata, workspace binding, and counts | No |
+| `lody session status` | Show current session execution status | No |
+| `lody session rename` | Rename a session (`--title` recommended with `LODY_SESSION_ID`) | No |
+| `lody session archive` | Move a session out of the active list | No |
+| `lody session restore` | Restore an archived session | No |
+| `lody session delete` | Permanently delete an archived session and queue worktree cleanup | No |
+| `lody session inbox deliver` | Deliver an external host event into a Session Inbox as queued input | Yes |
+
+### Create, chat, and attachments
+
+```bash
+# Start a session on a linked GitHub repository
+lody session create --workspace my-team --agent-config codex \
+  --repo owner/repo --branch main "Fix the failing OAuth tests"
+
+# Start from an Agent Role on a local project with an isolated worktree
+lody session create --workspace my-team --agent-role reviewer \
+  --local-project . --worktree --attach ./error.log "Investigate this crash"
+
+# Continue or steer an existing session
+lody session chat <sessionId> "Add regression tests for the fix"
+lody session chat <sessionId> --steer "Prioritize the token-refresh race first"
+lody session cancel <sessionId>
+```
+
+Key flags on `create` / `chat`:
+
+- `--agent-config <idOrName>` or `--agent-role <idOrName>` (a Role's machine, provider, and run settings take precedence over individual overrides).
+- `--repo <owner/repo>` or `--local-project <id|name|path>` (mutually exclusive); add `--worktree` for an isolated local Git worktree and `--branch <name>` for a starting branch.
+- `--mode <id>`, `--model <id>`, `--mcp-server-ids <json>` (`[]` disables all), repeatable `--env KEY=VALUE`.
+- Prompt input from positional text, `--prompt`, `--prompt-file <path|->`, or stdin.
+- Repeatable `--attach <path>`: reads local files before sending (up to **8 non-empty files**, **100 MiB each**; supported images within the image limit keep visual input).
+- On `chat`: `--delivery-mode <queue|steer|interrupt>` (`--steer` is shorthand and cannot combine with `--wait`).
+- `--wait` and `--timeout <seconds>` wait for turn completion before exiting.
+
+### Inspect, observe, and manage lifecycle
+
+```bash
+# Filter workspace sessions
+lody session list --workspace my-team --query parser --agent-role-id ROLE_ID --json
+lody session list --workspace my-team --archived
+
+# Read visible transcript (excludes internal reasoning/tool noise)
+lody session history <sessionId> --limit 20 --reverse
+lody session history <sessionId> --all --jsonl
+
+# Stream live turn lifecycle events without sending input or changing unread state
+lody session observe <sessionId> --jsonl --follow
+lody session observe --workspace my-team --all --jsonl --follow
+
+# Inspect metadata, rename, archive, restore, or delete
+lody session show <sessionId> --json
+lody session status <sessionId> --json
+lody session rename <sessionId> "Fix OAuth refresh race"
+lody session archive <sessionId>
+lody session restore <sessionId>
+lody session delete <sessionId>
+```
+
+- `session observe --jsonl --follow` emits versioned `snapshot`, `ready`, `session.changed`, `turn.started`, `turn.finished`, and `session.removed` events (Ctrl+C stops observing without cancelling the agent).
+
+### External events (`session inbox deliver`)
+
+Pipe an external host event (for example from a webhook or CI hook) into a session's queued inbox:
+
+```bash
+echo '{"text":"CI build #412 failed on linux-x64"}' | \
+  lody session inbox deliver --session <sessionId> --source ci --label "GitHub Actions"
+```
+
+Supports `--source <slug>`, `--label <text>`, `--session <id>` (falls back to payload or `LODY_SESSION_ID`), and `--socket <path>`.
+
+## lody project
+
+Register and list local project directories, or browse the workspace project catalog remotely:
+
+| Subcommand | Purpose |
+| --- | --- |
+| `lody project add [path]` | Register a local project directory on this machine |
+| `lody project list` | List local projects via the local daemon, or query the cloud workspace catalog |
+| `lody project delete` | Remove registered local projects |
+
+```bash
+lody project add .
+lody project list
+lody project list --workspace my-team --kind local --machine build-box --json
+lody project list --workspace my-team --kind github --all-pages --json
+```
+
+Workspace lists return 20 items per page by default; use `--limit` (1–100), `--query`, `--cursor`, or `--all-pages`.
+
+## lody machine
+
+Inspect workspace machines or restore a previous local machine ID offline:
+
+| Subcommand | Purpose |
+| --- | --- |
+| `lody machine list` | List machines in a workspace with online status (`--online-only`, `--online-status online\|offline\|unknown`, `--include-acp-capabilities`, `--include-agents`, `--json`) |
+| `lody machine restore-id <machineId>` | Restore a previous local machine ID offline after reinstall or local state loss |
+
+```bash
+lody machine list --workspace my-team --online-only
+lody machine restore-id <previous-machine-id>
+# Then restart Lody desktop or run `lody daemon start` to reconnect with the restored ID
+```
+
+## lody github
+
+List GitHub repositories already linked to a workspace under **Settings → Git integrations → GitHub**:
+
+```bash
+lody github list --workspace my-team
+lody github list --workspace my-team --json
+```
+
+## lody git-host
+
+Discover and manage machine-scoped GitLab and self-hosted GitLab instances (stored locally in `~/.lody/git-hosts.json` and `0600` `~/.lody/git-host-credentials.json`; see [GitLab & Self-Hosted Git](/docs/gitlab)):
+
+| Subcommand | Purpose |
+| --- | --- |
+| `lody git-host discover` | Scan local repos, `glab`, `~/.ssh/config`, and `GITLAB_HOST` (`--no-probe`, `--json`) |
+| `lody git-host list` | List configured and discovered Git hosts on this machine (`--probe`) |
+| `lody git-host add --url <url>` | Add or update a GitLab host (supports subpath, custom CA, SSH aliases, stdin token) |
+| `lody git-host test <target>` | Verify connectivity, identity, GitLab version, and API mode |
+| `lody git-host remove <instanceId>` | Remove a manually configured host and delete its stored token |
+
+```bash
+lody git-host discover
+printf '%s' "$MY_GITLAB_TOKEN" | lody git-host add \
+  --url https://git.corp.internal/gitlab \
+  --name "Corp GitLab" \
+  --ssh-host corp-gitlab \
+  --auth-mode auto \
+  --ca-file /etc/ssl/certs/corp-root-ca.pem \
+  --token-stdin
+lody git-host test https://git.corp.internal/gitlab
+lody git-host remove gitlab:git.corp.internal/gitlab
+```
+
+Other flags on `git-host add`: `--auth-mode <auto|pat|env|cli>`, `--env-var <name>`, `--insecure-skip-verify`, and `--clear-token`.
+
+## lody git-identity
+
+Configure the Git author/committer identity applied to sessions you start in a workspace (also available in **Settings → Preferences → Advanced → Git commit identity**):
+
+```bash
+# Inspect saved preference and effective identity in the current directory
+lody git-identity show --workspace my-team
+
+# Use your GitHub noreply email and always override local Git config on your own machines
+lody git-identity set --workspace my-team --mode github-noreply --override
+
+# Use a custom name and email (fallback on own machines; always applied on shared machines)
+lody git-identity set --workspace my-team --mode custom \
+  --name "Alice Work" --email "alice@company.com" --no-override
+
+# Reset back to auto (machine/repo Git config -> GitHub noreply -> Lody account)
+lody git-identity reset --workspace my-team
+```
+
+On shared or another member's machines, Lody never inherits that machine's local Git config and always applies your configured identity.
+
+## Next
+
+<Cards>
+  <Card href="/docs/cli" title="CLI Reference">
+    Back to installation, Daemon Mode, upgrades, workspaces, and the 28-command overview.
+  </Card>
+  <Card href="/docs/cli-automation" title="CLI: Agents, MCP, Today & Automations">
+    Manage AI Providers, Agent Roles, MCP servers, Today notes, schedules, and automations.
+  </Card>
+  <Card href="/docs/session" title="Sessions & Tabs">
+    Learn how branching, side chats, tabs, and archiving work in the app.
+  </Card>
+  <Card href="/docs/gitlab" title="GitLab & Self-Hosted Git">
+    Full setup guide for GitLab.com and enterprise self-hosted GitLab instances.
+  </Card>
+</Cards>

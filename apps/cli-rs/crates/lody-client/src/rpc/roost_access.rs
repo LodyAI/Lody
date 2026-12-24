@@ -24,8 +24,9 @@ use sha2::{Digest, Sha256};
 
 use crate::catalog_sync::{map_to_flock_rows, scan_flock_room_all};
 use crate::e2ee::{
-    ClientE2eeEngine, E2EE_REASON_PENDING_WIPE, E2EE_REASON_REVOKED, E2EE_REASON_UPGRADE_REQUIRED,
-    E2eeStateV2,
+    ClientE2eeEngine, E2EE_REASON_AWAITING_APPROVAL, E2EE_REASON_AWAITING_KEYS,
+    E2EE_REASON_PAIRING, E2EE_REASON_PENDING_WIPE, E2EE_REASON_REVOKED, E2EE_REASON_SEALING_HELD,
+    E2EE_REASON_UPGRADE_REQUIRED, E2eeStateV2,
 };
 use crate::port::WorkspaceRolePolicy;
 use crate::rooms::{machine_flock_id, session_doc, session_doc_id, session_roost_id};
@@ -253,26 +254,53 @@ fn refused_sync_state(http_status: Option<u16>) -> RoostHistorySyncState {
     }
 }
 
+/// Recognizes explicit canonical E2EE custody codes and `E2EE_REASON_*` prefixes without
+/// touching `PortError.message` directly (preserving `I-6 = 0`).
+pub(crate) fn canonical_e2ee_prefix_reason(raw: &str) -> Option<&'static str> {
+    let trimmed = raw.trim();
+    if trimmed == "e2ee_upgrade_required" || trimmed.starts_with(E2EE_REASON_UPGRADE_REQUIRED) {
+        return Some("e2ee_upgrade_required");
+    }
+    if trimmed == "e2ee_device_revoked"
+        || trimmed.starts_with(E2EE_REASON_PENDING_WIPE)
+        || trimmed.starts_with(E2EE_REASON_REVOKED)
+    {
+        return Some("e2ee_device_revoked");
+    }
+    if trimmed == "e2ee_sealing_held" || trimmed.starts_with(E2EE_REASON_SEALING_HELD) {
+        return Some("e2ee_sealing_held");
+    }
+    if trimmed == "e2ee_workspace_locked"
+        || trimmed.starts_with(E2EE_REASON_AWAITING_KEYS)
+        || trimmed.starts_with(E2EE_REASON_PAIRING)
+        || trimmed.starts_with(E2EE_REASON_AWAITING_APPROVAL)
+    {
+        return Some("e2ee_workspace_locked");
+    }
+    None
+}
+
 /// Classifies a canonical `E2EE_REASON_*` or E2EE error detail string into
 /// `(canonical_reason, http_status, purge_cache)` (`REQ-E2EE-26`) without matching
 /// directly on `PortError.message` (strictly preserving `I-6 = 0`).
 pub(crate) fn classify_e2ee_reason_str(raw: &str) -> (&'static str, Option<u16>, bool) {
-    let trimmed = raw.trim();
-    if trimmed.starts_with(E2EE_REASON_UPGRADE_REQUIRED) || trimmed == "e2ee_upgrade_required" {
-        return ("e2ee_upgrade_required", None, false);
+    if let Some(reason) = canonical_e2ee_prefix_reason(raw) {
+        return match reason {
+            "e2ee_upgrade_required" => ("e2ee_upgrade_required", None, false),
+            "e2ee_device_revoked" => ("e2ee_device_revoked", Some(403), true),
+            "e2ee_sealing_held" => ("e2ee_sealing_held", None, false),
+            "e2ee_workspace_locked" => ("e2ee_workspace_locked", None, true),
+            _ => ("e2ee_workspace_locked", None, true),
+        };
     }
-    if trimmed.starts_with(E2EE_REASON_PENDING_WIPE)
-        || trimmed.starts_with(E2EE_REASON_REVOKED)
-        || trimmed == "e2ee_device_revoked"
-    {
-        return ("e2ee_device_revoked", Some(403), true);
-    }
-    let lower = trimmed.to_ascii_lowercase();
+    let lower = raw.trim().to_ascii_lowercase();
     if lower.contains("upgrade_required") || lower.contains("upgrade required") {
         ("e2ee_upgrade_required", None, false)
     } else if lower.contains("pending_wipe") || lower.contains("revoked") || lower.contains("wiped")
     {
         ("e2ee_device_revoked", Some(403), true)
+    } else if lower.contains("sealing_held") {
+        ("e2ee_sealing_held", None, false)
     } else {
         ("e2ee_workspace_locked", None, true)
     }
@@ -367,6 +395,190 @@ pub(crate) async fn resolve_e2ee_custody_state(
                 }
             }
         },
+    }
+}
+
+/// Canonicalizes a `Forbidden` / HTTP 403 reason strictly via an exact-match allowlist
+/// (`I-6 = 0`; zero substring matching), ensuring raw `loro-repo` protocol strings never leak
+/// into user-facing RPC results (`REQ-WRITE-01`).
+pub(crate) fn canonicalize_forbidden_code(raw: &str, is_http_403_or_read_only: bool) -> String {
+    match raw.trim() {
+        "workspace_read_only"
+        | "e2ee_upgrade_required"
+        | "e2ee_device_revoked"
+        | "e2ee_workspace_locked"
+        | "e2ee_sealing_held"
+        | "roost_input_unsupported"
+        | "e2ee_rpc_denied"
+        | "remote_rpc_authority_invalid"
+        | "permission_denied"
+        | "unauthenticated"
+        | "unauthorized"
+        | "forbidden" => raw.trim().to_string(),
+        _ if is_http_403_or_read_only => "workspace_read_only".to_string(),
+        _ => "forbidden".to_string(),
+    }
+}
+
+/// Resolves the canonical reason when a workspace is receive-halted, preserving higher-precedence
+/// `CustodyVerdict::Terminal` reasons ahead of `"e2ee_upgrade_required"`.
+pub(crate) async fn resolve_terminal_receive_halted_reason(
+    runtime: &LodyClientRuntime,
+    ws: &WorkspaceId,
+) -> String {
+    match resolve_e2ee_custody_state(runtime.e2ee_engine().as_ref(), ws).await {
+        CustodyVerdict::Terminal { reason, .. } => reason,
+        _ => "e2ee_upgrade_required".to_string(),
+    }
+}
+
+fn canonical_block_precedence(code: &str) -> u8 {
+    match code {
+        "e2ee_upgrade_required" => 5,
+        "e2ee_device_revoked" => 4,
+        "e2ee_workspace_locked" => 3,
+        "workspace_read_only" => 2,
+        "e2ee_sealing_held" => 1,
+        _ => 0,
+    }
+}
+
+fn pick_higher_precedence_reason<'a>(a: &'a str, b: &'a str) -> &'a str {
+    if canonical_block_precedence(b) > canonical_block_precedence(a) {
+        b
+    } else {
+        a
+    }
+}
+
+/// Unified post-`.await` precedence resolver for `ReceiveHalted`, E2EE custody, role/offline
+/// policy, and optional E2EE prefix strings:
+/// `ReceiveHalted` (`CustodyVerdict::Terminal` > `e2ee_upgrade_required`)
+/// > `e2ee_upgrade_required` > `e2ee_device_revoked` > `e2ee_workspace_locked`
+/// > `workspace_read_only` > `e2ee_sealing_held`.
+pub(crate) async fn resolve_e2ee_and_role_block_reason(
+    runtime: &LodyClientRuntime,
+    ws: &WorkspaceId,
+    raw_prefix_source: Option<&str>,
+) -> Option<String> {
+    let verdict = resolve_e2ee_custody_state(runtime.e2ee_engine().as_ref(), ws).await;
+    if runtime.is_workspace_receive_halted(ws) {
+        return Some(match verdict {
+            CustodyVerdict::Terminal { reason, .. } => reason,
+            _ => "e2ee_upgrade_required".to_string(),
+        });
+    }
+    let read_only = runtime.read_only_offline()
+        || runtime.role_policy_for(ws) == WorkspaceRolePolicy::ReadOnlyRole;
+    let custody_reason: Option<String> = match verdict {
+        CustodyVerdict::Terminal { reason, .. } => Some(reason),
+        CustodyVerdict::Active(E2eeStateV2::AwaitingKeys { .. }) => {
+            Some("e2ee_workspace_locked".to_string())
+        }
+        CustodyVerdict::Active(E2eeStateV2::SealingHeld { .. }) => Some(
+            if read_only {
+                "workspace_read_only"
+            } else {
+                "e2ee_sealing_held"
+            }
+            .to_string(),
+        ),
+        CustodyVerdict::Active(E2eeStateV2::Unlocked {
+            can_seal_writes: false,
+            ..
+        }) => Some(
+            if read_only {
+                "workspace_read_only"
+            } else {
+                "e2ee_workspace_locked"
+            }
+            .to_string(),
+        ),
+        CustodyVerdict::Plaintext | CustodyVerdict::Active(_) => {
+            read_only.then(|| "workspace_read_only".to_string())
+        }
+    };
+    let prefix_reason = raw_prefix_source
+        .and_then(canonical_e2ee_prefix_reason)
+        .map(|reason| {
+            if reason == "e2ee_sealing_held" && read_only {
+                "workspace_read_only"
+            } else {
+                reason
+            }
+        });
+    match (custody_reason, prefix_reason) {
+        (Some(c), Some(p)) => Some(pick_higher_precedence_reason(&c, p).to_string()),
+        (Some(c), None) => Some(c),
+        (None, Some(p)) => Some(p.to_string()),
+        (None, None) => None,
+    }
+}
+
+/// Resolves the canonical error code for a `Forbidden` / HTTP 403 upload error.
+pub(crate) async fn resolve_canonical_forbidden_reason(
+    runtime: &LodyClientRuntime,
+    ws: &WorkspaceId,
+    raw_msg: &str,
+    is_http_403: bool,
+) -> String {
+    if let Some(reason) = resolve_e2ee_and_role_block_reason(runtime, ws, Some(raw_msg)).await {
+        return reason;
+    }
+    canonicalize_forbidden_code(raw_msg, is_http_403)
+}
+
+/// Re-checks live runtime stop, read-only offline, role policy, `ReceiveHalted`, and E2EE
+/// custody before committing a local SQLite write after an earlier async step.
+pub(crate) async fn check_mid_call_local_write_block_reason(
+    runtime: &LodyClientRuntime,
+    ws: &WorkspaceId,
+) -> Option<String> {
+    if !runtime.is_running() {
+        return Some("runtime_stopped".to_string());
+    }
+    resolve_e2ee_and_role_block_reason(runtime, ws, None).await
+}
+
+/// Resolves a canonical failure reason after a durable local write has already landed.
+pub(crate) async fn resolve_post_commit_error_reason(
+    runtime: &LodyClientRuntime,
+    ws: &WorkspaceId,
+    err: &PortError,
+) -> String {
+    if err.kind == PortErrorKind::Forbidden {
+        return resolve_canonical_forbidden_reason(runtime, ws, &err.message, false).await;
+    }
+    if let Some(reason) = resolve_e2ee_and_role_block_reason(runtime, ws, Some(&err.message)).await
+    {
+        return reason;
+    }
+    err.message.clone()
+}
+
+/// Resolves a read-path `Forbidden` / HTTP 403 reason: surfaces higher-precedence read-blocking
+/// E2EE custody (`Terminal` / `AwaitingKeys` / explicit `E2EE_REASON_*` prefix excluding
+/// writer-only `e2ee_sealing_held`) when present, and otherwise preserves the upstream `raw_msg`
+/// (e.g. for `editSession(read)` while proposal consumers map generic 403 to `workspace_read_only`).
+pub(crate) async fn resolve_read_forbidden_reason(
+    runtime: &LodyClientRuntime,
+    ws: &WorkspaceId,
+    raw_msg: &str,
+) -> String {
+    let custody_reason = match resolve_e2ee_custody_state(runtime.e2ee_engine().as_ref(), ws).await
+    {
+        CustodyVerdict::Terminal { reason, .. } => Some(reason),
+        CustodyVerdict::Active(E2eeStateV2::AwaitingKeys { .. }) => {
+            Some("e2ee_workspace_locked".to_string())
+        }
+        CustodyVerdict::Plaintext | CustodyVerdict::Active(_) => None,
+    };
+    let prefix_reason = canonical_e2ee_prefix_reason(raw_msg).filter(|r| *r != "e2ee_sealing_held");
+    match (custody_reason, prefix_reason) {
+        (Some(c), Some(p)) => pick_higher_precedence_reason(&c, p).to_string(),
+        (Some(c), None) => c,
+        (None, Some(p)) => p.to_string(),
+        (None, None) => raw_msg.to_string(),
     }
 }
 
@@ -667,49 +879,48 @@ pub(crate) async fn check_encrypted_e2ee_write_gate(
     check_e2ee_write_pregate_for_policy(e2ee.as_ref(), ws, role_policy).await
 }
 
-/// Pre-gate for write RPCs invoked BEFORE `resolve_s1_ctx` / `open_namespace` so production
-/// `LoroE2eeRuntimeEngine::open_inbound_bytes` errors never leak unnormalized ahead of canonical
-/// `e2ee_upgrade_required` / `e2ee_device_revoked` / `e2ee_workspace_locked` / `workspace_read_only`.
-pub(crate) async fn check_workspace_e2ee_write_pregate(
+/// Unified workspace write pre-gate (`REQ-WRITE-24`): checks `ReceiveHalted` and E2EE custody
+/// write readiness first, then per-workspace `require_writable(runtime, ws)`
+/// (`read_only_offline` / `ReadOnlyRole`).
+pub async fn pregate_workspace_write(
     runtime: &LodyClientRuntime,
     ws: &WorkspaceId,
 ) -> PortResult<()> {
-    match runtime.e2ee_engine().workspace_security_mode(ws) {
-        WorkspaceSecurityMode::Unknown => Err(PortError::new(
-            PortErrorKind::Forbidden,
-            "e2ee_workspace_locked",
-        )),
-        WorkspaceSecurityMode::Encrypted { .. } => {
-            check_encrypted_e2ee_write_gate(runtime, ws).await
-        }
-        WorkspaceSecurityMode::Plaintext => Ok(()),
+    if runtime.is_workspace_receive_halted(ws) {
+        let reason = resolve_terminal_receive_halted_reason(runtime, ws).await;
+        return Err(PortError::new(PortErrorKind::Forbidden, reason));
     }
-}
-
-/// Unified workspace write pre-gate (`REQ-WRITE-24`): checks E2EE custody write readiness first,
-/// then per-workspace `require_writable(runtime, ws)` (`read_only_offline` / `ReadOnlyRole`).
-pub(crate) async fn pregate_workspace_write(
-    runtime: &LodyClientRuntime,
-    ws: &WorkspaceId,
-) -> PortResult<()> {
     let role_policy = if runtime.read_only_offline() {
         WorkspaceRolePolicy::ReadOnlyRole
     } else {
         runtime.role_policy_for(ws)
     };
     check_e2ee_write_pregate_for_policy(runtime.e2ee_engine().as_ref(), ws, role_policy).await?;
+    if runtime.is_workspace_receive_halted(ws) {
+        let reason = resolve_terminal_receive_halted_reason(runtime, ws).await;
+        return Err(PortError::new(PortErrorKind::Forbidden, reason));
+    }
     crate::rpc::require_writable(runtime, ws)
 }
 
 /// Pre-gate for read RPCs invoked BEFORE `resolve_s1_ctx` / `open_namespace` so canonical
-/// E2EE custody codes (`e2ee_upgrade_required` / `e2ee_device_revoked` / `e2ee_workspace_locked`)
-/// are returned instead of raw `open_inbound_bytes` errors (while still allowing unlocked
-/// `SealingHeld` / guest readers).
-pub(crate) async fn check_workspace_e2ee_read_pregate(
+/// E2EE custody codes (`e2ee_upgrade_required` including `ReceiveHalted` /
+/// `e2ee_device_revoked` / `e2ee_workspace_locked`) are returned instead of raw
+/// `open_inbound_bytes` errors (while still allowing unlocked `SealingHeld` / guest readers).
+pub async fn check_workspace_e2ee_read_pregate(
     runtime: &LodyClientRuntime,
     ws: &WorkspaceId,
 ) -> PortResult<()> {
-    check_e2ee_read_pregate_for_engine(runtime.e2ee_engine().as_ref(), ws).await
+    if runtime.is_workspace_receive_halted(ws) {
+        let reason = resolve_terminal_receive_halted_reason(runtime, ws).await;
+        return Err(PortError::new(PortErrorKind::Forbidden, reason));
+    }
+    check_e2ee_read_pregate_for_engine(runtime.e2ee_engine().as_ref(), ws).await?;
+    if runtime.is_workspace_receive_halted(ws) {
+        let reason = resolve_terminal_receive_halted_reason(runtime, ws).await;
+        return Err(PortError::new(PortErrorKind::Forbidden, reason));
+    }
+    Ok(())
 }
 
 const META_CAPABILITY_SYNC_TIMEOUT_MS: u64 = 2_500;

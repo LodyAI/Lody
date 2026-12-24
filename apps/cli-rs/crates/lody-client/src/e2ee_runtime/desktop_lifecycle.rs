@@ -1,0 +1,2117 @@
+//! Desktop full-mode E2EE custody, status projection, and lifecycle handlers.
+//!
+//! Bridges the Electron Desktop `E2eeWorkspaceRuntime` lifecycle contract
+//! (`prepareCreation`, `recordCreated`, `open`, `close`, `status`, `refresh`,
+//! `readIdentity`, `upgradeHalt`, `ingestLedgerRecords`, `ledgerView`,
+//! `resetIdentity`) directly onto [`LoroE2eeRuntimeEngine`]'s `e2ee.sqlite3`
+//! custody store and host KEK custody (`host/kek-wrap` / `host/kek-unwrap`).
+//!
+//! Owner decisions enforced here:
+//! - App-server custody (`e2ee.sqlite3`) is isolated from legacy Desktop TS
+//!   custody (`<dataDir>/e2ee/`). Missing `e2ee.sqlite3` custody returns
+//!   `e2ee_missing-binding` (never `local_data_incompatible`) so the UI offers
+//!   clean Account Pairing / Recovery Restore for fresh devices.
+//! - Zero private key material crosses the JSON-RPC boundary.
+
+use super::custody::unseal_custody_blob;
+use super::lifecycle::map_runtime_err;
+use super::pins::VerifiedPinProof;
+use super::{DEFAULT_KEK_ID, LoroE2eeRuntimeEngine};
+use crate::e2ee::ClientE2eeEngine;
+use crate::util::{decode_hex_32, optional_str, random_bytes, random_uuid_v4, require_str};
+use lody_core::GenesisHash;
+use lody_ports::{PortError, PortErrorKind, PortResult, WorkspaceId, WorkspaceSecurityMode};
+use loro_e2ee::loro_e2ee_core::protocol::ledger::hash_record_bytes;
+use loro_e2ee::loro_e2ee_core::protocol::ledger::state_v7::RetainedStateExpectation;
+use loro_e2ee::loro_e2ee_core::protocol::ledger::types::{
+    DeviceKind, LedgerErrorCode, LedgerTip, Role,
+};
+use loro_e2ee::loro_e2ee_core::{GroupId, ProtocolProfile};
+use loro_e2ee::{
+    CustodyContainer, CustodyScope, E2eeBackend, E2eeRuntime, E2eeRuntimeConfig, GroupLocalState,
+    LedgerCheckpointPayload, RuntimeError, SimControlCloud, UpgradeHalt, WipeReason,
+};
+use serde::{Deserialize, Serialize};
+use serde_json::{Value, json};
+use sha2::{Digest, Sha256};
+use std::collections::BTreeMap;
+use std::fs::{self, OpenOptions};
+use std::io::Write;
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
+use tokio::sync::Mutex as AsyncMutex;
+
+const DESKTOP_CREATIONS_FILE: &str = "e2ee_desktop_creations.json";
+
+/// No-op keyring/wiper used when Desktop personal E2EE custody shares a process with an
+/// embedded machine daemon that owns `LoroEngineHub`'s namespace keyrings exclusively.
+pub(super) struct DetachedKeyringSync;
+
+#[async_trait::async_trait]
+impl loro_e2ee::KeyringSync for DetachedKeyringSync {
+    async fn apply(
+        &self,
+        _namespace: &str,
+        _state: &loro_e2ee::NamespaceKeyringState,
+    ) -> Result<(), loro_e2ee::KeyringError> {
+        Ok(())
+    }
+
+    async fn clear(&self, _namespace: &str) -> Result<(), loro_e2ee::KeyringError> {
+        Ok(())
+    }
+}
+
+#[async_trait::async_trait]
+impl loro_e2ee::NamespaceWiper for DetachedKeyringSync {
+    async fn drop_namespace(&self, _namespace: &str) -> Result<(), loro_e2ee::RuntimeError> {
+        Ok(())
+    }
+}
+const DESKTOP_RECORDS_DIR: &str = "e2ee_ledger_records";
+const MAX_HISTORY_PAGE_RECORDS: usize = 512;
+const MAX_RECORD_HEX_CHARS: usize = 16_384;
+pub(super) static TEMP_FILE_SEQ: AtomicU64 = AtomicU64::new(1);
+
+/// Durable progress stage of a Desktop workspace creation across crashes/restarts.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub(super) enum DesktopCreationStage {
+    #[default]
+    Prepared,
+    Rebinding,
+    Rebound,
+    Completed,
+}
+
+/// Public durable record of a Desktop `prepareCreation` intent.
+///
+/// Holds zero private keys; private device/epoch keys remain KEK-wrapped inside `e2ee.sqlite3`.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub(super) struct PendingDesktopCreation {
+    pub(super) account_id: String,
+    pub(super) request_id: String,
+    pub(super) name: String,
+    pub(super) slug: String,
+    pub(super) genesis_record_hex: String,
+    pub(super) genesis_hash_hex: String,
+    pub(super) device_credential_hash: String,
+    pub(super) temp_workspace_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(super) bound_workspace_id: Option<String>,
+    #[serde(default)]
+    pub(super) stage: DesktopCreationStage,
+}
+
+pub(super) enum AccountResolution {
+    Confirmed(String),
+    OfflineCached(String),
+    OfflineUnknown,
+    SignedOut,
+}
+
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+struct PersistedDesktopCreations {
+    v: u32,
+    entries: BTreeMap<String, PendingDesktopCreation>,
+}
+
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+pub(super) struct PersistedLedgerRecords {
+    pub(super) v: u32,
+    pub(super) records: BTreeMap<u64, String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(super) position: Option<String>,
+}
+
+fn creation_key(account_id: &str, request_id: &str) -> String {
+    format!("{account_id}\0{request_id}")
+}
+
+pub(super) fn validate_workspace_id(raw: &str) -> PortResult<()> {
+    if (1..=128).contains(&raw.len())
+        && raw
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
+    {
+        return Ok(());
+    }
+    Err(PortError::new(
+        PortErrorKind::InvalidInput,
+        "e2ee_invalid-input",
+    ))
+}
+
+fn validate_request_id(raw: &str) -> PortResult<()> {
+    if (16..=128).contains(&raw.len())
+        && raw
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
+    {
+        return Ok(());
+    }
+    Err(PortError::new(
+        PortErrorKind::InvalidInput,
+        "e2ee_invalid-input",
+    ))
+}
+
+fn validate_slug(raw: &str) -> PortResult<()> {
+    let bytes = raw.as_bytes();
+    if bytes.is_empty() || bytes.len() > 100 {
+        return Err(PortError::new(
+            PortErrorKind::InvalidInput,
+            "e2ee_invalid-input",
+        ));
+    }
+    let valid_edge = |b: u8| b.is_ascii_lowercase() || b.is_ascii_digit();
+    if !valid_edge(bytes[0]) || !valid_edge(bytes[bytes.len() - 1]) {
+        return Err(PortError::new(
+            PortErrorKind::InvalidInput,
+            "e2ee_invalid-input",
+        ));
+    }
+    if !bytes
+        .iter()
+        .all(|&b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
+    {
+        return Err(PortError::new(
+            PortErrorKind::InvalidInput,
+            "e2ee_invalid-input",
+        ));
+    }
+    Ok(())
+}
+
+pub(super) fn validate_uuid_v4_like(raw: &str) -> PortResult<()> {
+    if raw.len() == 36
+        && raw
+            .bytes()
+            .all(|b| b.is_ascii_hexdigit() && !b.is_ascii_uppercase() || b == b'-')
+    {
+        return Ok(());
+    }
+    Err(PortError::new(
+        PortErrorKind::InvalidInput,
+        "e2ee_invalid-input",
+    ))
+}
+
+pub(super) fn write_private_json_atomic<T: Serialize>(path: &Path, value: &T) -> PortResult<()> {
+    let parent = path.parent().ok_or_else(|| {
+        PortError::new(
+            PortErrorKind::Internal,
+            format!("invalid path: {}", path.display()),
+        )
+    })?;
+    fs::create_dir_all(parent)
+        .map_err(|e| PortError::new(PortErrorKind::Internal, format!("mkdir failed: {e}")))?;
+    let bytes = serde_json::to_vec(value)
+        .map_err(|e| PortError::new(PortErrorKind::Internal, format!("serialize failed: {e}")))?;
+    let seq = TEMP_FILE_SEQ.fetch_add(1, Ordering::Relaxed);
+    let tmp = parent.join(format!(
+        ".{}.tmp.{}.{}",
+        path.file_name().and_then(|n| n.to_str()).unwrap_or("e2ee"),
+        std::process::id(),
+        seq
+    ));
+    let write_res = (|| -> std::io::Result<()> {
+        let mut opts = OpenOptions::new();
+        opts.write(true).create_new(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            opts.mode(0o600);
+        }
+        let mut file = opts.open(&tmp)?;
+        file.write_all(&bytes)?;
+        file.sync_all()?;
+        fs::rename(&tmp, path)?;
+        Ok(())
+    })();
+    if let Err(err) = write_res {
+        drop(fs::remove_file(&tmp));
+        return Err(PortError::new(
+            PortErrorKind::Internal,
+            format!("write {} failed: {err}", path.display()),
+        ));
+    }
+    Ok(())
+}
+
+pub(super) fn workspace_records_path(scoped_dir: &Path, workspace_id: &WorkspaceId) -> PathBuf {
+    scoped_dir
+        .join(DESKTOP_RECORDS_DIR)
+        .join(format!("{}.json", hex::encode(workspace_id.0.as_bytes())))
+}
+
+fn role_str(role: Role) -> &'static str {
+    match role {
+        Role::Owner => "owner",
+        Role::Admin => "admin",
+        Role::Member => "member",
+        Role::Guest => "guest",
+    }
+}
+
+fn device_kind_str(kind: DeviceKind) -> &'static str {
+    match kind {
+        DeviceKind::Personal => "personal",
+        DeviceKind::Machine => "machine",
+        DeviceKind::Recovery => "recovery",
+    }
+}
+
+pub(super) fn wipe_reason_code(reason: WipeReason) -> &'static str {
+    match reason {
+        WipeReason::DeviceRevoked => "e2ee_device_revoked",
+        WipeReason::MemberRemoved => "e2ee_member_removed",
+    }
+}
+
+pub(super) fn map_desktop_runtime_err(err: &RuntimeError) -> PortError {
+    match err {
+        RuntimeError::PendingWipe { reason } => {
+            PortError::new(PortErrorKind::Forbidden, wipe_reason_code(*reason))
+        }
+        RuntimeError::UpgradeRequired { .. } => {
+            PortError::new(PortErrorKind::Forbidden, "e2ee_upgrade-required")
+        }
+        other => map_runtime_err(other),
+    }
+}
+
+fn is_transient_unwrap_err(err: &PortError) -> bool {
+    matches!(
+        err.kind,
+        PortErrorKind::Unavailable | PortErrorKind::Timeout
+    ) || err.disposition.is_retryable()
+}
+
+impl LoroE2eeRuntimeEngine {
+    pub(super) async fn resolve_desktop_runtime_for_command(
+        &self,
+        workspace_id: &WorkspaceId,
+        group_id: Option<GroupId>,
+    ) -> PortResult<Arc<E2eeRuntime>> {
+        super::lifecycle::resolve_runtime_for_command_with_keyring(
+            self,
+            workspace_id,
+            group_id,
+            true,
+        )
+        .await
+    }
+
+    pub(super) fn desktop_creation_lock(&self, key: &str) -> Arc<AsyncMutex<()>> {
+        let mut map = self.desktop_creation_locks.write();
+        Arc::clone(
+            map.entry(key.to_string())
+                .or_insert_with(|| Arc::new(AsyncMutex::new(()))),
+        )
+    }
+
+    pub(super) fn desktop_workspace_lock(&self, workspace_id: &WorkspaceId) -> Arc<AsyncMutex<()>> {
+        let mut map = self.desktop_workspace_locks.write();
+        Arc::clone(
+            map.entry(workspace_id.clone())
+                .or_insert_with(|| Arc::new(AsyncMutex::new(()))),
+        )
+    }
+
+    pub(super) fn desktop_reset_lock(&self, account_id: &str) -> Arc<AsyncMutex<()>> {
+        let mut map = self.desktop_reset_locks.write();
+        Arc::clone(
+            map.entry(account_id.to_string())
+                .or_insert_with(|| Arc::new(AsyncMutex::new(()))),
+        )
+    }
+
+    fn ensure_creations_loaded_locked(
+        &self,
+        mem: &mut BTreeMap<String, PendingDesktopCreation>,
+    ) -> PortResult<()> {
+        if mem.is_empty()
+            && let Some(dir) = self.pins.scoped_dir()
+        {
+            let path = dir.join(DESKTOP_CREATIONS_FILE);
+            if path.exists() {
+                let raw = fs::read(&path).map_err(|err| {
+                    PortError::new(
+                        PortErrorKind::Internal,
+                        format!("e2ee_creations_unreadable: {err}"),
+                    )
+                })?;
+                if let Ok(parsed) = serde_json::from_slice::<PersistedDesktopCreations>(&raw) {
+                    *mem = parsed.entries;
+                }
+            }
+        }
+        Ok(())
+    }
+
+    pub(super) async fn load_creations_map(
+        &self,
+    ) -> PortResult<BTreeMap<String, PendingDesktopCreation>> {
+        let mut mem = self.pending_desktop_creations.lock().await;
+        self.ensure_creations_loaded_locked(&mut mem)?;
+        Ok(mem.clone())
+    }
+
+    /// Atomic read-modify-write over the creations journal under a single lock so
+    /// concurrent requests never clobber each other from stale snapshots.
+    pub(super) async fn mutate_creations_map<F, R>(&self, mutate: F) -> PortResult<R>
+    where
+        F: FnOnce(&mut BTreeMap<String, PendingDesktopCreation>) -> PortResult<R>,
+    {
+        let mut mem = self.pending_desktop_creations.lock().await;
+        self.ensure_creations_loaded_locked(&mut mem)?;
+        let mut next = mem.clone();
+        let output = mutate(&mut next)?;
+        if let Some(dir) = self.pins.scoped_dir() {
+            let path = dir.join(DESKTOP_CREATIONS_FILE);
+            write_private_json_atomic(
+                &path,
+                &PersistedDesktopCreations {
+                    v: 1,
+                    entries: next.clone(),
+                },
+            )?;
+        }
+        *mem = next;
+        Ok(output)
+    }
+
+    pub(super) fn load_workspace_records_and_position(
+        &self,
+        workspace_id: &WorkspaceId,
+    ) -> (BTreeMap<u64, String>, Option<String>) {
+        let cached = self
+            .desktop_ledger_records
+            .read()
+            .get(workspace_id)
+            .cloned();
+        let cached_pos = self
+            .desktop_ledger_positions
+            .read()
+            .get(workspace_id)
+            .cloned();
+        if let Some(recs) = cached {
+            return (recs, cached_pos);
+        }
+        if let Some(dir) = self.pins.scoped_dir() {
+            let path = workspace_records_path(&dir, workspace_id);
+            if path.exists()
+                && let Ok(raw) = fs::read(&path)
+                && let Ok(parsed) = serde_json::from_slice::<PersistedLedgerRecords>(&raw)
+            {
+                self.desktop_ledger_records
+                    .write()
+                    .insert(workspace_id.clone(), parsed.records.clone());
+                if let Some(ref pos) = parsed.position {
+                    self.desktop_ledger_positions
+                        .write()
+                        .insert(workspace_id.clone(), pos.clone());
+                }
+                return (parsed.records, parsed.position);
+            }
+        }
+        (BTreeMap::new(), cached_pos)
+    }
+
+    pub(super) fn persist_workspace_records(
+        &self,
+        workspace_id: &WorkspaceId,
+        records: BTreeMap<u64, String>,
+        position: Option<String>,
+    ) -> PortResult<()> {
+        if let Some(dir) = self.pins.scoped_dir() {
+            let path = workspace_records_path(&dir, workspace_id);
+            write_private_json_atomic(
+                &path,
+                &PersistedLedgerRecords {
+                    v: 1,
+                    records: records.clone(),
+                    position: position.clone(),
+                },
+            )?;
+        }
+        self.desktop_ledger_records
+            .write()
+            .insert(workspace_id.clone(), records);
+        if let Some(pos) = position {
+            self.desktop_ledger_positions
+                .write()
+                .insert(workspace_id.clone(), pos);
+        }
+        Ok(())
+    }
+
+    pub(super) async fn resolve_account(&self) -> AccountResolution {
+        match self
+            .control_backend
+            .auth_and_access()
+            .current_user_id()
+            .await
+        {
+            Ok(Some(uid)) => {
+                let trimmed = uid.0.trim();
+                if !trimmed.is_empty() {
+                    let acct = trimmed.to_string();
+                    *self.last_bound_account_id.write() = Some(acct.clone());
+                    return AccountResolution::Confirmed(acct);
+                }
+                return AccountResolution::SignedOut;
+            }
+            Ok(None) => {
+                // Explicitly signed out: never fall back to a stale cached account.
+                return AccountResolution::SignedOut;
+            }
+            Err(err) => {
+                lody_telemetry::tracing::debug!(
+                    error = %err,
+                    "resolve_account falling back to offline identity"
+                );
+            }
+        }
+        if let Some(uid) = self.control_backend.auth_and_access().cached_user_id() {
+            let trimmed = uid.0.trim();
+            if !trimmed.is_empty() {
+                return AccountResolution::OfflineCached(trimmed.to_string());
+            }
+        }
+        if let Some(last) = self.last_bound_account_id.read().clone() {
+            let trimmed = last.trim();
+            if !trimmed.is_empty() {
+                return AccountResolution::OfflineCached(trimmed.to_string());
+            }
+        }
+        AccountResolution::OfflineUnknown
+    }
+
+    async fn check_expected_account(
+        &self,
+        expected: Option<&str>,
+    ) -> PortResult<AccountResolution> {
+        let res = self.resolve_account().await;
+        if let Some(expected) = expected.map(str::trim).filter(|s| !s.is_empty())
+            && let AccountResolution::Confirmed(ref current) = res
+            && current != expected
+        {
+            return Err(PortError::new(
+                PortErrorKind::Forbidden,
+                "e2ee_account_mismatch",
+            ));
+        }
+        Ok(res)
+    }
+
+    pub(super) fn verify_custody_owner_with_resolution(
+        &self,
+        workspace_id: &WorkspaceId,
+        container: &CustodyContainer,
+        expected_account: Option<&str>,
+        resolution: &AccountResolution,
+    ) -> PortResult<()> {
+        if let Some(exp) = expected_account.map(str::trim).filter(|s| !s.is_empty()) {
+            if let AccountResolution::Confirmed(current) = resolution
+                && current != exp
+            {
+                return Err(PortError::new(
+                    PortErrorKind::Forbidden,
+                    "e2ee_account_mismatch",
+                ));
+            }
+            if container.user_id != Self::account_user_id_bytes(exp) {
+                return Err(PortError::new(
+                    PortErrorKind::NotFound,
+                    "e2ee_missing-binding",
+                ));
+            }
+            return Ok(());
+        }
+        match resolution {
+            AccountResolution::Confirmed(current) => {
+                if container.user_id != Self::account_user_id_bytes(current) {
+                    self.desktop_readers.write().remove(workspace_id);
+                    self.open_key_rounds.cancel_workspace(workspace_id);
+                    return Err(PortError::new(
+                        PortErrorKind::NotFound,
+                        "e2ee_missing-binding",
+                    ));
+                }
+            }
+            AccountResolution::OfflineCached(cached) => {
+                let reader_matches_custody = self
+                    .desktop_readers
+                    .read()
+                    .get(workspace_id)
+                    .is_some_and(|entries| {
+                        entries.values().any(|acct| {
+                            acct.as_deref().is_some_and(|a| {
+                                Self::account_user_id_bytes(a) == container.user_id
+                            })
+                        })
+                    });
+                if !reader_matches_custody
+                    && container.user_id != Self::account_user_id_bytes(cached)
+                {
+                    return Err(PortError::new(
+                        PortErrorKind::NotFound,
+                        "e2ee_missing-binding",
+                    ));
+                }
+            }
+            AccountResolution::OfflineUnknown | AccountResolution::SignedOut => {}
+        }
+        Ok(())
+    }
+
+    pub(super) fn custody_scope(&self, group_id: GroupId) -> CustodyScope {
+        CustodyScope {
+            server_id: self
+                .control_backend
+                .profile()
+                .server_id
+                .as_str()
+                .to_string(),
+            group_id,
+        }
+    }
+
+    async fn build_desktop_runtime_status(
+        &self,
+        workspace_id: &WorkspaceId,
+        reader_owner: Option<String>,
+        expected_account: Option<&str>,
+        resolution: Option<&AccountResolution>,
+    ) -> PortResult<Value> {
+        let genesis_hash = match self.pinned_mode(workspace_id) {
+            Some(WorkspaceSecurityMode::Encrypted { genesis_hash }) => genesis_hash,
+            _ => {
+                return Err(PortError::new(
+                    PortErrorKind::NotFound,
+                    "e2ee_missing-binding",
+                ));
+            }
+        };
+        let gid = decode_hex_32(&genesis_hash, "genesisHash")?;
+        let scope = self.custody_scope(gid);
+        let stored = self
+            .store
+            .load(&scope)
+            .await
+            .map_err(|e| PortError::new(PortErrorKind::Internal, e.to_string()))?
+            .ok_or_else(|| PortError::new(PortErrorKind::NotFound, "e2ee_missing-binding"))?;
+        if let Some(wipe) = stored.safety_flags.effective_wipe_reason() {
+            return Err(PortError::new(
+                PortErrorKind::Forbidden,
+                wipe_reason_code(wipe),
+            ));
+        }
+        if stored.custody_blob.is_empty() {
+            return Err(PortError::new(
+                PortErrorKind::NotFound,
+                "e2ee_missing-binding",
+            ));
+        }
+
+        let container = CustodyContainer::decode(&stored.custody_blob)
+            .map_err(|e| PortError::new(PortErrorKind::Internal, e.to_string()))?;
+        if container.wiped {
+            return Err(PortError::new(
+                PortErrorKind::Forbidden,
+                "e2ee_device_revoked",
+            ));
+        }
+        let owned_res;
+        let acct_res = match resolution {
+            Some(r) => r,
+            None => {
+                owned_res = self.resolve_account().await;
+                &owned_res
+            }
+        };
+        self.verify_custody_owner_with_resolution(
+            workspace_id,
+            &container,
+            expected_account,
+            acct_res,
+        )?;
+        let ckpt = if stored.ledger_checkpoint_cbor.is_empty() {
+            None
+        } else {
+            LedgerCheckpointPayload::decode(&stored.ledger_checkpoint_cbor).ok()
+        };
+
+        let rt = self
+            .resolve_desktop_runtime_for_command(workspace_id, Some(gid))
+            .await?;
+        let snap = rt
+            .status_snapshot()
+            .await
+            .map_err(|e| map_desktop_runtime_err(&e))?;
+        if let Some(wipe) = snap.wiped_reason.or(snap.pending_wipe) {
+            return Err(PortError::new(
+                PortErrorKind::Forbidden,
+                wipe_reason_code(wipe),
+            ));
+        }
+
+        let ledger_snap = rt.inspect_verified_ledger().await.ok().or_else(|| {
+            ckpt.as_ref().and_then(|c| {
+                let expected = RetainedStateExpectation {
+                    genesis: c.genesis,
+                    position: c.length.saturating_sub(1),
+                    head: c.head,
+                    state_digest: Some(c.state_digest),
+                    supported_capabilities: None,
+                };
+                self.verifier
+                    .restore_retained_state(
+                        &c.retained_state_v7,
+                        &expected,
+                        &ProtocolProfile::LODY_V1,
+                    )
+                    .ok()
+                    .map(|view| view.inspect_state())
+            })
+        });
+
+        let device_id_bytes = rt.device_id().await.unwrap_or(container.device_id);
+        let device_id_hex = hex::encode(device_id_bytes);
+        let own_device = ledger_snap
+            .as_ref()
+            .and_then(|s| s.devices.get(&device_id_bytes));
+        let signing_public_key = own_device
+            .map(|d| hex::encode(d.key_bundle.transport_public_key()))
+            .filter(|s| s.len() == 64);
+        let membership_id_bytes = own_device
+            .map(|d| d.membership_id)
+            .or(Some(container.member_id));
+        let membership_id = membership_id_bytes.map(hex::encode);
+        let member_role = membership_id_bytes.and_then(|mid| {
+            ledger_snap
+                .as_ref()
+                .and_then(|s| s.members.get(&mid))
+                .map(|m| role_str(m.role))
+        });
+        let device_kind = own_device.map(|d| device_kind_str(d.kind));
+
+        let epoch = ledger_snap
+            .as_ref()
+            .map(|s| s.epoch)
+            .or(snap.active_epoch)
+            .unwrap_or(0);
+        let rotation_required = ledger_snap.as_ref().is_some_and(|s| s.rotation_required);
+        let installed_epochs = if !snap.installed_epochs.is_empty() {
+            snap.installed_epochs.clone()
+        } else {
+            container
+                .installed_epochs
+                .iter()
+                .map(|e| e.epoch)
+                .collect::<Vec<_>>()
+        };
+        let has_current_key = installed_epochs.contains(&epoch);
+        let write_epoch = if has_current_key {
+            Some(epoch)
+        } else {
+            installed_epochs.iter().copied().max()
+        };
+        let has_device_credential = container.encrypted_credential_blob.is_some();
+        let upgrade_required_at =
+            snap.upgrade_required
+                .as_ref()
+                .map(|h| h.position)
+                .or_else(|| {
+                    stored
+                        .safety_flags
+                        .upgrade_halts
+                        .first()
+                        .map(|h| h.position)
+                });
+
+        let length = ckpt.as_ref().map_or(1, |c| c.length);
+        let head_hash = ckpt
+            .as_ref()
+            .map(|c| hex::encode(c.head))
+            .unwrap_or_else(|| genesis_hash.clone());
+        let state_digest = ckpt
+            .as_ref()
+            .map(|c| hex::encode(c.state_digest))
+            .unwrap_or_else(|| genesis_hash.clone());
+        let (_, position) = self.load_workspace_records_and_position(workspace_id);
+
+        let mut obj = json!({
+            "workspaceId": workspace_id.0,
+            "genesisHash": genesis_hash,
+            "length": length,
+            "headHash": head_hash,
+            "stateDigest": state_digest,
+            "position": position,
+            "epoch": epoch,
+            "rotationRequired": rotation_required,
+            "deviceId": device_id_hex,
+            "membershipId": membership_id,
+            "memberRole": member_role,
+            "deviceKind": device_kind,
+            "hasCurrentKey": has_current_key,
+            "writeEpoch": write_epoch,
+            "hasDeviceCredential": has_device_credential,
+            "continuityPending": false,
+        });
+        if let Some(spk) = signing_public_key {
+            obj["signingPublicKey"] = json!(spk);
+        }
+        if let Some(owner) = reader_owner {
+            obj["readerOwner"] = json!(owner);
+        }
+        if let Some(pos) = upgrade_required_at {
+            obj["upgradeRequiredAt"] = json!(pos);
+        }
+        Ok(obj)
+    }
+
+    pub(super) async fn handle_desktop_prepare_creation(
+        &self,
+        payload: &Value,
+    ) -> PortResult<Value> {
+        let account_id = require_str(payload, "accountId")
+            .map_err(|_| PortError::new(PortErrorKind::InvalidInput, "e2ee_invalid-input"))?
+            .to_string();
+        let request_id = require_str(payload, "requestId")
+            .map_err(|_| PortError::new(PortErrorKind::InvalidInput, "e2ee_invalid-input"))?
+            .to_string();
+        let name = require_str(payload, "name")
+            .map_err(|_| PortError::new(PortErrorKind::InvalidInput, "e2ee_invalid-input"))?
+            .to_string();
+        let slug = require_str(payload, "slug")
+            .map_err(|_| PortError::new(PortErrorKind::InvalidInput, "e2ee_invalid-input"))?
+            .to_string();
+
+        if account_id.is_empty()
+            || account_id.len() > 256
+            || name.trim().is_empty()
+            || name.len() > 200
+        {
+            return Err(PortError::new(
+                PortErrorKind::InvalidInput,
+                "e2ee_invalid-input",
+            ));
+        }
+        validate_request_id(&request_id)?;
+        validate_slug(&slug)?;
+        let _acct_res = self.check_expected_account(Some(&account_id)).await?;
+
+        let key = creation_key(&account_id, &request_id);
+        let op_lock = self.desktop_creation_lock(&key);
+        let _op_guard = op_lock.lock().await;
+
+        let entries = self.load_creations_map().await?;
+        if let Some(existing) = entries.get(&key).cloned() {
+            if existing.name != name || existing.slug != slug {
+                return Err(PortError::new(PortErrorKind::Conflict, "e2ee_conflict"));
+            }
+            let gid = decode_hex_32(&existing.genesis_hash_hex, "genesisHashHex")?;
+            let scope = self.custody_scope(gid);
+            let loaded = self
+                .store
+                .load(&scope)
+                .await
+                .map_err(|e| PortError::new(PortErrorKind::Internal, e.to_string()))?
+                .ok_or_else(|| PortError::new(PortErrorKind::Internal, "e2ee_incomplete-local"))?;
+            let temp_ws = WorkspaceId(existing.temp_workspace_id.clone());
+            let mut unwrap_ok = false;
+            let mut transient_err: Option<PortError> = None;
+            if let Some(bound_ws_str) = existing.bound_workspace_id.as_deref() {
+                let bound_ws = WorkspaceId(bound_ws_str.to_string());
+                match unseal_custody_blob(self, &bound_ws, &scope, &loaded, false).await {
+                    Ok(_) => unwrap_ok = true,
+                    Err(err) => {
+                        if is_transient_unwrap_err(&err) {
+                            transient_err = Some(err);
+                        }
+                    }
+                }
+            }
+            if !unwrap_ok {
+                match unseal_custody_blob(self, &temp_ws, &scope, &loaded, false).await {
+                    Ok(_) => unwrap_ok = true,
+                    Err(err) => {
+                        if is_transient_unwrap_err(&err) {
+                            transient_err = Some(err);
+                        }
+                    }
+                }
+            }
+            if !unwrap_ok {
+                if let Some(err) = transient_err {
+                    return Err(err);
+                }
+                return Err(PortError::new(
+                    PortErrorKind::Internal,
+                    "e2ee_incomplete-local",
+                ));
+            }
+            return Ok(json!({
+                "accountId": existing.account_id,
+                "requestId": existing.request_id,
+                "name": existing.name,
+                "slug": existing.slug,
+                "genesisRecordHex": existing.genesis_record_hex,
+                "genesisHashHex": existing.genesis_hash_hex,
+                "deviceCredentialHash": existing.device_credential_hash,
+            }));
+        }
+
+        let temp_nonce = hex::encode(random_bytes::<8>()?);
+        let temp_ws = WorkspaceId(format!("create-{request_id}-{temp_nonce}"));
+        let setup_cloud = Arc::new(SimControlCloud::default());
+        let setup_cfg = E2eeRuntimeConfig::new(
+            self.control_backend.profile().server_id.as_str(),
+            temp_ws.0.clone(),
+            Arc::clone(&setup_cloud) as Arc<dyn E2eeBackend>,
+            Arc::clone(&self.store),
+            Arc::new(self.kek_adapter(&temp_ws, "lody-host-kek")),
+            self.active_keyring_sync(),
+        );
+        let rt_temp = Arc::new(E2eeRuntime::new(setup_cfg));
+        let user_bytes = Self::account_user_id_bytes(&account_id);
+        let membership_id = random_bytes::<16>()?;
+        let gid: GroupId = Box::pin(rt_temp.create_group(user_bytes, membership_id))
+            .await
+            .map_err(|e| map_desktop_runtime_err(&e))?;
+        let genesis_hash_hex = hex::encode(gid);
+
+        let ledger_page = setup_cloud
+            .fetch_ledger_events(&gid, 0, 4)
+            .await
+            .map_err(|e| {
+                PortError::new(PortErrorKind::Internal, format!("read genesis cbor: {e}"))
+            })?;
+        let genesis_bytes = ledger_page
+            .events
+            .first()
+            .map(|ev| ev.signed_event_cbor.clone())
+            .ok_or_else(|| {
+                PortError::new(
+                    PortErrorKind::Internal,
+                    "missing genesis record after create",
+                )
+            })?;
+        let genesis_record_hex = hex::encode(&genesis_bytes);
+
+        // Align persisted ledger checkpoint to the genesis-only record (length = 1) that
+        // Desktop submits to `e2eeWorkspaces:create`, so local history matches the server 1:1.
+        let genesis_view = self
+            .verifier
+            .verify_ledger(
+                gid,
+                &[genesis_bytes.as_slice()],
+                LedgerTip {
+                    head: gid,
+                    length: 1,
+                },
+                &ProtocolProfile::LODY_V1,
+            )
+            .map_err(|e| PortError::new(PortErrorKind::Internal, e.to_string()))?;
+        let retained = genesis_view
+            .export_retained_state(None)
+            .map_err(|e| PortError::new(PortErrorKind::Internal, e.to_string()))?;
+        let genesis_ckpt = LedgerCheckpointPayload {
+            genesis: gid,
+            head: retained.head,
+            length: retained.length,
+            state_digest: retained.state_digest,
+            retained_state_v7: retained.bytes,
+        };
+        let genesis_ckpt_cbor = genesis_ckpt
+            .encode()
+            .map_err(|e| map_desktop_runtime_err(&e))?;
+
+        let scope = self.custody_scope(gid);
+        let mut stored = self
+            .store
+            .load(&scope)
+            .await
+            .map_err(|e| PortError::new(PortErrorKind::Internal, e.to_string()))?
+            .ok_or_else(|| PortError::new(PortErrorKind::Internal, "e2ee_incomplete-local"))?;
+        let expected_rev = stored.rev;
+        stored.ledger_checkpoint_cbor = genesis_ckpt_cbor;
+        let _rev = self
+            .store
+            .save_atomic(&scope, Some(expected_rev), &stored)
+            .await
+            .map_err(|e| PortError::new(PortErrorKind::Internal, e.to_string()))?;
+
+        // Readback verification through host KEK unwrap before reporting ready.
+        let reloaded = self
+            .store
+            .load(&scope)
+            .await
+            .map_err(|e| PortError::new(PortErrorKind::Internal, e.to_string()))?
+            .ok_or_else(|| PortError::new(PortErrorKind::Internal, "e2ee_incomplete-local"))?;
+        let raw_custody = unseal_custody_blob(self, &temp_ws, &scope, &reloaded, false).await?;
+        let cred_hex = raw_custody
+            .credential_hex
+            .as_ref()
+            .ok_or_else(|| PortError::new(PortErrorKind::Internal, "e2ee_incomplete-local"))?;
+        let cred_bytes = decode_hex_32(cred_hex.as_str(), "credentialHex")?;
+        let device_credential_hash = hex::encode(Sha256::digest(cred_bytes));
+
+        let entry = PendingDesktopCreation {
+            account_id: account_id.clone(),
+            request_id: request_id.clone(),
+            name: name.clone(),
+            slug: slug.clone(),
+            genesis_record_hex: genesis_record_hex.clone(),
+            genesis_hash_hex: genesis_hash_hex.clone(),
+            device_credential_hash: device_credential_hash.clone(),
+            temp_workspace_id: temp_ws.0,
+            bound_workspace_id: None,
+            stage: DesktopCreationStage::Prepared,
+        };
+        let key_for_save = key.clone();
+        self.mutate_creations_map(|map| {
+            map.insert(key_for_save, entry);
+            Ok(())
+        })
+        .await?;
+
+        Ok(json!({
+            "accountId": account_id,
+            "requestId": request_id,
+            "name": name,
+            "slug": slug,
+            "genesisRecordHex": genesis_record_hex,
+            "genesisHashHex": genesis_hash_hex,
+            "deviceCredentialHash": device_credential_hash,
+        }))
+    }
+
+    pub(super) async fn handle_desktop_record_created(
+        &self,
+        workspace_id: &WorkspaceId,
+        payload: &Value,
+    ) -> PortResult<Value> {
+        let ws_raw = optional_str(payload, "workspaceId").unwrap_or(&workspace_id.0);
+        validate_workspace_id(ws_raw)?;
+        let real_ws = WorkspaceId(ws_raw.to_string());
+        let genesis_hash = require_str(payload, "genesisHash")
+            .map_err(|_| PortError::new(PortErrorKind::InvalidInput, "e2ee_invalid-input"))?
+            .to_string();
+        let gid = decode_hex_32(&genesis_hash, "genesisHash")
+            .map_err(|_| PortError::new(PortErrorKind::InvalidInput, "e2ee_invalid-input"))?;
+        let request_id = optional_str(payload, "requestId").map(ToOwned::to_owned);
+
+        let scope = self.custody_scope(gid);
+        let existing_pin_matches = match self.pinned_mode(&real_ws) {
+            Some(WorkspaceSecurityMode::Encrypted {
+                genesis_hash: ref pinned,
+            }) if pinned == &genesis_hash => true,
+            Some(_) => {
+                return Err(PortError::new(PortErrorKind::Conflict, "e2ee_conflict"));
+            }
+            None => false,
+        };
+
+        let entries = self.load_creations_map().await?;
+        let matched_key = entries
+            .iter()
+            .find(|(_, entry)| {
+                if let Some(ref rid) = request_id {
+                    entry.request_id == *rid
+                } else {
+                    entry.genesis_hash_hex == genesis_hash
+                }
+            })
+            .map(|(k, _)| k.clone());
+
+        let Some(entry_key) = matched_key else {
+            if existing_pin_matches
+                && let Ok(Some(loaded)) = self.store.load(&scope).await
+                && !loaded.custody_blob.is_empty()
+            {
+                return Ok(json!({
+                    "workspaceId": real_ws.0,
+                    "genesisHash": genesis_hash,
+                    "recorded": true,
+                }));
+            }
+            return Err(PortError::new(
+                PortErrorKind::NotFound,
+                "e2ee_missing-binding",
+            ));
+        };
+
+        let op_lock = self.desktop_creation_lock(&entry_key);
+        let _op_guard = op_lock.lock().await;
+        let ws_lock = self.desktop_workspace_lock(&real_ws);
+        let _ws_guard = ws_lock.lock().await;
+        let fresh_entries = self.load_creations_map().await?;
+        let entry = fresh_entries
+            .get(&entry_key)
+            .cloned()
+            .ok_or_else(|| PortError::new(PortErrorKind::NotFound, "e2ee_missing-binding"))?;
+        if entry.genesis_hash_hex != genesis_hash {
+            return Err(PortError::new(PortErrorKind::Conflict, "e2ee_conflict"));
+        }
+        if let Some(ref bound) = entry.bound_workspace_id
+            && bound != &real_ws.0
+        {
+            return Err(PortError::new(PortErrorKind::Conflict, "e2ee_conflict"));
+        }
+
+        // Step 1: Persist target workspace ID and progress marker BEFORE rebinding KEK so
+        // any crash or failure during rebind/pin/record write can resume cleanly on retry.
+        let initial_stage = entry.stage;
+        if entry.bound_workspace_id.as_deref() != Some(real_ws.0.as_str())
+            || entry.stage == DesktopCreationStage::Prepared
+        {
+            let key_for_save = entry_key.clone();
+            let ws_for_save = real_ws.0.clone();
+            self.mutate_creations_map(|map| {
+                if let Some(slot) = map.get_mut(&key_for_save) {
+                    slot.bound_workspace_id = Some(ws_for_save);
+                    if slot.stage == DesktopCreationStage::Prepared {
+                        slot.stage = DesktopCreationStage::Rebinding;
+                    }
+                }
+                Ok(())
+            })
+            .await?;
+        }
+
+        // Step 2: Idempotent KEK rebind — on retry (stage != Prepared), detect if the custody
+        // blob is already wrapped under `real_ws`. Any mismatch error falls through to `temp_ws`
+        // rewrap (Electron `host/kek-unwrap` returns `-32005` on namespace mismatch).
+        let stored_before_rebind = self
+            .store
+            .load(&scope)
+            .await
+            .map_err(|e| PortError::new(PortErrorKind::Internal, e.to_string()))?
+            .ok_or_else(|| PortError::new(PortErrorKind::Internal, "e2ee_incomplete-local"))?;
+        let already_rebound = if initial_stage == DesktopCreationStage::Prepared {
+            false
+        } else {
+            unseal_custody_blob(self, &real_ws, &scope, &stored_before_rebind, false)
+                .await
+                .is_ok()
+        };
+        if !already_rebound {
+            let temp_ws = WorkspaceId(entry.temp_workspace_id.clone());
+            let temp_cfg = E2eeRuntimeConfig::new(
+                self.control_backend.profile().server_id.as_str(),
+                temp_ws.0.clone(),
+                Arc::new(SimControlCloud::default()) as Arc<dyn E2eeBackend>,
+                Arc::clone(&self.store),
+                Arc::new(self.kek_adapter(&temp_ws, "lody-host-kek")),
+                self.active_keyring_sync(),
+            );
+            let rt_temp = E2eeRuntime::for_group(temp_cfg, gid);
+            Box::pin(rt_temp.unlock())
+                .await
+                .map_err(|e| map_desktop_runtime_err(&e))?;
+            let real_kek = self.kek_adapter(&real_ws, "lody-host-kek");
+            rt_temp
+                .rewrap_kek(&real_kek, DEFAULT_KEK_ID)
+                .await
+                .map_err(|e| map_desktop_runtime_err(&e))?;
+        }
+        if matches!(
+            initial_stage,
+            DesktopCreationStage::Prepared | DesktopCreationStage::Rebinding
+        ) {
+            let key_for_save = entry_key.clone();
+            self.mutate_creations_map(|map| {
+                if let Some(slot) = map.get_mut(&key_for_save)
+                    && matches!(
+                        slot.stage,
+                        DesktopCreationStage::Prepared | DesktopCreationStage::Rebinding
+                    )
+                {
+                    slot.stage = DesktopCreationStage::Rebound;
+                }
+                Ok(())
+            })
+            .await?;
+        }
+
+        // Step 3: Idempotent pin commit.
+        if !existing_pin_matches {
+            self.commit_verified_pin(VerifiedPinProof::from_verified_workspace_create(
+                real_ws.clone(),
+                GenesisHash::from_bytes(gid),
+            ))?;
+        }
+
+        // Step 4: Idempotent genesis ledger record persistence.
+        let (mut records, existing_pos) = self.load_workspace_records_and_position(&real_ws);
+        if let std::collections::btree_map::Entry::Vacant(vacant) = records.entry(0) {
+            vacant.insert(entry.genesis_record_hex.clone());
+            self.persist_workspace_records(&real_ws, records, existing_pos)?;
+        }
+
+        // Step 5: Idempotent unlock & finalize progress marker.
+        let real_rt = self
+            .resolve_desktop_runtime_for_command(&real_ws, Some(gid))
+            .await?;
+        if real_rt.is_locked().await || !self.is_workspace_unlocked(&real_ws) {
+            Box::pin(real_rt.unlock()).await.map_err(|e| {
+                let mapped = map_desktop_runtime_err(&e);
+                drop(self.handle_runtime_err(&real_ws, e));
+                mapped
+            })?;
+            self.finish_workspace_unlock(&real_ws).await?;
+            self.refresh_bound_account_id();
+        }
+
+        let key_for_save = entry_key.clone();
+        let ws_for_save = real_ws.0.clone();
+        self.mutate_creations_map(|map| {
+            if let Some(slot) = map.get_mut(&key_for_save) {
+                slot.bound_workspace_id = Some(ws_for_save);
+                slot.stage = DesktopCreationStage::Completed;
+            }
+            Ok(())
+        })
+        .await?;
+        drop(self.refresh_and_emit_status(&real_ws).await);
+
+        Ok(json!({
+            "workspaceId": real_ws.0,
+            "genesisHash": genesis_hash,
+            "recorded": true,
+        }))
+    }
+
+    pub(super) async fn handle_desktop_open(
+        &self,
+        workspace_id: &WorkspaceId,
+        payload: &Value,
+    ) -> PortResult<Value> {
+        validate_workspace_id(&workspace_id.0)?;
+        let ws_lock = self.desktop_workspace_lock(workspace_id);
+        let _ws_guard = ws_lock.lock().await;
+        let expected_account = optional_str(payload, "expectedAccountId");
+        let acct_res = self.check_expected_account(expected_account).await?;
+
+        let observed = payload.get("observed").filter(|v| v.is_object());
+        let observed_genesis = observed
+            .and_then(|o| optional_str(o, "genesisHash"))
+            .map(ToOwned::to_owned);
+
+        let genesis_hash = match self.pinned_mode(workspace_id) {
+            Some(WorkspaceSecurityMode::Encrypted { genesis_hash }) => {
+                if let Some(ref obs_gh) = observed_genesis
+                    && obs_gh != &genesis_hash
+                {
+                    return Err(PortError::new(PortErrorKind::Conflict, "e2ee_conflict"));
+                }
+                genesis_hash
+            }
+            Some(WorkspaceSecurityMode::Plaintext) => {
+                return Err(PortError::new(
+                    PortErrorKind::NotFound,
+                    "e2ee_missing-binding",
+                ));
+            }
+            Some(WorkspaceSecurityMode::Unknown) | None => {
+                // Never treat legacy TS `<dataDir>/e2ee/` markers as `local_data_incompatible`
+                // on desktop full mode; missing app-server custody is a fresh device (`missing-binding`).
+                return Err(PortError::new(
+                    PortErrorKind::NotFound,
+                    "e2ee_missing-binding",
+                ));
+            }
+        };
+
+        let gid = decode_hex_32(&genesis_hash, "genesisHash")?;
+        let scope = self.custody_scope(gid);
+        let stored = self
+            .store
+            .load(&scope)
+            .await
+            .map_err(|e| PortError::new(PortErrorKind::Internal, e.to_string()))?
+            .ok_or_else(|| PortError::new(PortErrorKind::NotFound, "e2ee_missing-binding"))?;
+        if let Some(wipe) = stored.safety_flags.effective_wipe_reason() {
+            return Err(PortError::new(
+                PortErrorKind::Forbidden,
+                wipe_reason_code(wipe),
+            ));
+        }
+        if stored.custody_blob.is_empty() {
+            return Err(PortError::new(
+                PortErrorKind::NotFound,
+                "e2ee_missing-binding",
+            ));
+        }
+
+        let container = CustodyContainer::decode(&stored.custody_blob)
+            .map_err(|e| PortError::new(PortErrorKind::Internal, e.to_string()))?;
+        if container.wiped {
+            return Err(PortError::new(
+                PortErrorKind::Forbidden,
+                "e2ee_device_revoked",
+            ));
+        }
+        self.verify_custody_owner_with_resolution(
+            workspace_id,
+            &container,
+            expected_account,
+            &acct_res,
+        )?;
+
+        if let Some(obs) = observed
+            && !stored.ledger_checkpoint_cbor.is_empty()
+            && let Ok(ckpt) = LedgerCheckpointPayload::decode(&stored.ledger_checkpoint_cbor)
+            && let Some(obs_len) = obs.get("length").and_then(Value::as_u64)
+            && let Some(obs_head) = optional_str(obs, "headHash")
+            && obs_len == ckpt.length
+            && obs_head != hex::encode(ckpt.head)
+        {
+            return Err(PortError::new(
+                PortErrorKind::Conflict,
+                "e2ee_local-evidence-conflict",
+            ));
+        }
+
+        let rt = self
+            .resolve_desktop_runtime_for_command(workspace_id, Some(gid))
+            .await?;
+        if rt.is_locked().await || !self.is_workspace_unlocked(workspace_id) {
+            Box::pin(rt.unlock()).await.map_err(|e| {
+                let mapped = map_desktop_runtime_err(&e);
+                drop(self.handle_runtime_err(workspace_id, e));
+                mapped
+            })?;
+            self.finish_workspace_unlock(workspace_id).await?;
+            self.refresh_bound_account_id();
+        }
+
+        let reader_owner = match optional_str(payload, "readerOwner") {
+            Some(owner) => owner.to_owned(),
+            None => random_uuid_v4()?,
+        };
+        let reader_account = expected_account
+            .map(ToOwned::to_owned)
+            .or_else(|| match &acct_res {
+                AccountResolution::Confirmed(a) | AccountResolution::OfflineCached(a) => {
+                    Some(a.clone())
+                }
+                AccountResolution::OfflineUnknown | AccountResolution::SignedOut => None,
+            });
+        self.desktop_readers
+            .write()
+            .entry(workspace_id.clone())
+            .or_default()
+            .insert(reader_owner.clone(), reader_account.clone());
+
+        let status = self
+            .build_desktop_runtime_status(
+                workspace_id,
+                Some(reader_owner),
+                expected_account,
+                Some(&acct_res),
+            )
+            .await?;
+        self.maybe_spawn_open_key_round(workspace_id, reader_account.as_deref(), &status);
+        Ok(status)
+    }
+
+    pub(super) async fn handle_desktop_close(
+        &self,
+        workspace_id: &WorkspaceId,
+        payload: &Value,
+    ) -> PortResult<Value> {
+        validate_workspace_id(&workspace_id.0)?;
+        let expected_account = optional_str(payload, "expectedAccountId");
+        if let Some(exp) = expected_account
+            && let AccountResolution::Confirmed(current) = self.resolve_account().await
+            && current != exp
+        {
+            return Ok(json!({ "workspaceId": workspace_id.0, "closed": false }));
+        }
+
+        let reader_owner = optional_str(payload, "readerOwner");
+        let mut readers_map = self.desktop_readers.write();
+        if let Some(entries) = readers_map.get_mut(workspace_id) {
+            if let Some(owner) = reader_owner {
+                entries.remove(owner);
+            } else {
+                entries.clear();
+            }
+            if entries.is_empty() {
+                readers_map.remove(workspace_id);
+                drop(readers_map);
+                self.open_key_rounds.cancel_workspace(workspace_id);
+            } else {
+                drop(readers_map);
+            }
+        } else {
+            drop(readers_map);
+        }
+
+        Ok(json!({ "workspaceId": workspace_id.0, "closed": true }))
+    }
+
+    pub(super) async fn handle_desktop_status(
+        &self,
+        workspace_id: &WorkspaceId,
+        payload: &Value,
+    ) -> PortResult<Value> {
+        validate_workspace_id(&workspace_id.0)?;
+        let expected_account = optional_str(payload, "expectedAccountId");
+        let acct_res = self.check_expected_account(expected_account).await?;
+
+        let has_matching_reader = {
+            let mut readers_map = self.desktop_readers.write();
+            if let Some(entries) = readers_map.get_mut(workspace_id) {
+                if let AccountResolution::Confirmed(ref curr) = acct_res {
+                    entries.retain(|_, acct| acct.as_deref().is_none_or(|a| a == curr));
+                }
+                if let Some(exp) = expected_account.map(str::trim).filter(|s| !s.is_empty()) {
+                    entries.retain(|_, acct| acct.as_deref().is_none_or(|a| a == exp));
+                }
+                let matched = !entries.is_empty();
+                if !matched {
+                    readers_map.remove(workspace_id);
+                    self.open_key_rounds.cancel_workspace(workspace_id);
+                }
+                matched
+            } else {
+                false
+            }
+        };
+        if !has_matching_reader && !self.is_workspace_unlocked(workspace_id) {
+            return match self.pinned_mode(workspace_id) {
+                Some(WorkspaceSecurityMode::Encrypted { .. }) => {
+                    Err(PortError::new(PortErrorKind::Unavailable, "e2ee_not_open"))
+                }
+                _ => Err(PortError::new(
+                    PortErrorKind::NotFound,
+                    "e2ee_missing-binding",
+                )),
+            };
+        }
+        let reader_owner = optional_str(payload, "readerOwner").map(ToOwned::to_owned);
+        self.build_desktop_runtime_status(
+            workspace_id,
+            reader_owner,
+            expected_account,
+            Some(&acct_res),
+        )
+        .await
+    }
+
+    pub(super) async fn handle_desktop_refresh(
+        &self,
+        workspace_id: &WorkspaceId,
+        payload: &Value,
+    ) -> PortResult<Value> {
+        validate_workspace_id(&workspace_id.0)?;
+        let ws_lock = self.desktop_workspace_lock(workspace_id);
+        let _ws_guard = ws_lock.lock().await;
+        let key_mode = optional_str(payload, "keyMode").unwrap_or("full");
+        if let Some(WorkspaceSecurityMode::Encrypted { genesis_hash }) =
+            self.pinned_mode(workspace_id)
+        {
+            let gid = decode_hex_32(&genesis_hash, "genesisHash")?;
+            let rt = self
+                .resolve_desktop_runtime_for_command(workspace_id, Some(gid))
+                .await?;
+            match rt.sync_ledger().await {
+                Ok(_) => {
+                    drop(self.refresh_and_emit_status(workspace_id).await);
+                }
+                Err(
+                    err @ (RuntimeError::PendingWipe { .. } | RuntimeError::UpgradeRequired { .. }),
+                ) => {
+                    let mapped = map_desktop_runtime_err(&err);
+                    drop(self.handle_runtime_err(workspace_id, err));
+                    return Err(mapped);
+                }
+                Err(err) => {
+                    // Availability first: transient offline/sync errors preserve local status.
+                    lody_telemetry::tracing::debug!(
+                        workspace_id = %workspace_id.0,
+                        error = %err,
+                        "desktop_refresh transient ledger sync error"
+                    );
+                }
+            }
+            if key_mode != "none" {
+                match rt.sync_envelopes().await {
+                    Ok(_) => {
+                        drop(self.refresh_and_emit_status(workspace_id).await);
+                    }
+                    Err(err @ RuntimeError::PendingWipe { .. }) => {
+                        let mapped = map_desktop_runtime_err(&err);
+                        drop(self.handle_runtime_err(workspace_id, err));
+                        return Err(mapped);
+                    }
+                    Err(err) => {
+                        lody_telemetry::tracing::debug!(
+                            workspace_id = %workspace_id.0,
+                            error = %err,
+                            "desktop_refresh transient envelope sync error"
+                        );
+                    }
+                }
+            }
+        }
+        self.build_desktop_runtime_status(workspace_id, None, None, None)
+            .await
+    }
+
+    pub(super) async fn handle_desktop_read_identity(
+        &self,
+        workspace_id: &WorkspaceId,
+        payload: &Value,
+    ) -> PortResult<Value> {
+        let account_id = require_str(payload, "accountId")
+            .map_err(|_| PortError::new(PortErrorKind::InvalidInput, "e2ee_invalid-input"))?;
+        let ws_raw = optional_str(payload, "workspaceId").unwrap_or(&workspace_id.0);
+        validate_workspace_id(ws_raw)?;
+        let ws = WorkspaceId(ws_raw.to_string());
+        let _acct_res = self.check_expected_account(Some(account_id)).await?;
+
+        let genesis_hash = match self.pinned_mode(&ws) {
+            Some(WorkspaceSecurityMode::Encrypted { genesis_hash }) => genesis_hash,
+            _ => {
+                return Err(PortError::new(
+                    PortErrorKind::NotFound,
+                    "e2ee_missing-binding",
+                ));
+            }
+        };
+        let gid = decode_hex_32(&genesis_hash, "genesisHash")?;
+        let scope = self.custody_scope(gid);
+        let stored = self
+            .store
+            .load(&scope)
+            .await
+            .map_err(|e| PortError::new(PortErrorKind::Internal, e.to_string()))?
+            .ok_or_else(|| PortError::new(PortErrorKind::NotFound, "e2ee_missing-binding"))?;
+        if stored.custody_blob.is_empty() || stored.safety_flags.effective_wipe_reason().is_some() {
+            return Err(PortError::new(
+                PortErrorKind::NotFound,
+                "e2ee_missing-binding",
+            ));
+        }
+        let container = CustodyContainer::decode(&stored.custody_blob)
+            .map_err(|e| PortError::new(PortErrorKind::Internal, e.to_string()))?;
+        if container.wiped || container.user_id != Self::account_user_id_bytes(account_id) {
+            return Err(PortError::new(
+                PortErrorKind::NotFound,
+                "e2ee_missing-binding",
+            ));
+        }
+
+        Ok(json!({
+            "workspaceId": ws.0,
+            "genesisHash": genesis_hash,
+        }))
+    }
+
+    pub(super) async fn handle_desktop_upgrade_halt(
+        &self,
+        workspace_id: &WorkspaceId,
+    ) -> PortResult<Value> {
+        validate_workspace_id(&workspace_id.0)?;
+        let genesis_hash = match self.pinned_mode(workspace_id) {
+            Some(WorkspaceSecurityMode::Encrypted { genesis_hash }) => genesis_hash,
+            _ => {
+                return Err(PortError::new(
+                    PortErrorKind::NotFound,
+                    "e2ee_missing-binding",
+                ));
+            }
+        };
+        let gid = decode_hex_32(&genesis_hash, "genesisHash")?;
+        let scope = self.custody_scope(gid);
+        let stored = self
+            .store
+            .load(&scope)
+            .await
+            .map_err(|e| PortError::new(PortErrorKind::Internal, e.to_string()))?
+            .ok_or_else(|| PortError::new(PortErrorKind::NotFound, "e2ee_missing-binding"))?;
+        if !stored.custody_blob.is_empty()
+            && let Ok(container) = CustodyContainer::decode(&stored.custody_blob)
+        {
+            let acct_res = self.resolve_account().await;
+            self.verify_custody_owner_with_resolution(workspace_id, &container, None, &acct_res)?;
+        }
+        let upgrade_required_at = stored
+            .safety_flags
+            .upgrade_halts
+            .first()
+            .map(|h| h.position);
+        Ok(json!({ "upgradeRequiredAt": upgrade_required_at }))
+    }
+
+    pub(super) async fn handle_desktop_ingest_ledger_records(
+        &self,
+        workspace_id: &WorkspaceId,
+        payload: &Value,
+    ) -> PortResult<Value> {
+        validate_workspace_id(&workspace_id.0)?;
+        let ws_lock = self.desktop_workspace_lock(workspace_id);
+        let _ws_guard = ws_lock.lock().await;
+        let page = payload.get("page").unwrap_or(payload);
+        let page_ws = require_str(page, "workspaceId")
+            .map_err(|_| PortError::new(PortErrorKind::InvalidInput, "e2ee_invalid-input"))?;
+        let page_genesis = require_str(page, "genesisHash")
+            .map_err(|_| PortError::new(PortErrorKind::InvalidInput, "e2ee_invalid-input"))?;
+        let start_index = page
+            .get("startIndex")
+            .and_then(Value::as_u64)
+            .ok_or_else(|| PortError::new(PortErrorKind::InvalidInput, "e2ee_invalid-input"))?;
+        let records_arr = page
+            .get("recordsHex")
+            .and_then(Value::as_array)
+            .ok_or_else(|| PortError::new(PortErrorKind::InvalidInput, "e2ee_invalid-input"))?;
+        if records_arr.len() > MAX_HISTORY_PAGE_RECORDS {
+            return Err(PortError::new(
+                PortErrorKind::InvalidInput,
+                "e2ee_invalid-input",
+            ));
+        }
+        let ckpt_obj = page
+            .get("checkpoint")
+            .filter(|v| v.is_object())
+            .ok_or_else(|| PortError::new(PortErrorKind::InvalidInput, "e2ee_invalid-input"))?;
+        let ckpt_length = ckpt_obj
+            .get("length")
+            .and_then(Value::as_u64)
+            .ok_or_else(|| PortError::new(PortErrorKind::InvalidInput, "e2ee_invalid-input"))?;
+        let ckpt_head_hex = require_str(ckpt_obj, "headHash")
+            .map_err(|_| PortError::new(PortErrorKind::InvalidInput, "e2ee_invalid-input"))?;
+        let ckpt_head = decode_hex_32(ckpt_head_hex, "checkpoint.headHash")
+            .map_err(|_| PortError::new(PortErrorKind::InvalidInput, "e2ee_invalid-input"))?;
+        let position_str = require_str(page, "position")
+            .map_err(|_| PortError::new(PortErrorKind::InvalidInput, "e2ee_invalid-input"))?
+            .to_string();
+
+        let pinned_genesis = match self.pinned_mode(workspace_id) {
+            Some(WorkspaceSecurityMode::Encrypted { genesis_hash }) => genesis_hash,
+            _ => {
+                return Err(PortError::new(
+                    PortErrorKind::NotFound,
+                    "e2ee_missing-binding",
+                ));
+            }
+        };
+        if page_ws != workspace_id.0 || page_genesis != pinned_genesis {
+            return Err(PortError::new(
+                PortErrorKind::InvalidInput,
+                "e2ee_invalid-input",
+            ));
+        }
+        let page_end = start_index
+            .checked_add(records_arr.len() as u64)
+            .ok_or_else(|| PortError::new(PortErrorKind::InvalidInput, "e2ee_invalid-input"))?;
+        if page_end > ckpt_length {
+            return Err(PortError::new(
+                PortErrorKind::InvalidInput,
+                "e2ee_invalid-input",
+            ));
+        }
+        let expected_prefix = format!("p1:{}:{page_end}:", workspace_id.0);
+        if !position_str.starts_with(&expected_prefix) {
+            return Err(PortError::new(
+                PortErrorKind::InvalidInput,
+                "e2ee_invalid-input",
+            ));
+        }
+
+        let mut raw_records: Vec<(u64, String, Vec<u8>)> = Vec::with_capacity(records_arr.len());
+        for (idx, item) in records_arr.iter().enumerate() {
+            let Some(rec_hex) = item.as_str() else {
+                return Err(PortError::new(
+                    PortErrorKind::InvalidInput,
+                    "e2ee_invalid-input",
+                ));
+            };
+            if rec_hex.is_empty() || rec_hex.len() > MAX_RECORD_HEX_CHARS {
+                return Err(PortError::new(
+                    PortErrorKind::InvalidInput,
+                    "e2ee_invalid-input",
+                ));
+            }
+            let bytes = hex::decode(rec_hex)
+                .map_err(|_| PortError::new(PortErrorKind::InvalidInput, "e2ee_invalid-input"))?;
+            raw_records.push((start_index + idx as u64, rec_hex.to_string(), bytes));
+        }
+
+        if page_end == ckpt_length
+            && let Some((_, _, last_bytes)) = raw_records.last()
+        {
+            let computed = hash_record_bytes(last_bytes, &ProtocolProfile::LODY_V1)
+                .map_err(|_| PortError::new(PortErrorKind::InvalidInput, "e2ee_invalid-ledger"))?;
+            if computed != ckpt_head {
+                return Err(PortError::new(
+                    PortErrorKind::InvalidInput,
+                    "e2ee_invalid-ledger",
+                ));
+            }
+        }
+
+        let gid = decode_hex_32(&pinned_genesis, "genesisHash")?;
+        let scope = self.custody_scope(gid);
+        let mut stored: GroupLocalState = self
+            .store
+            .load(&scope)
+            .await
+            .map_err(|e| PortError::new(PortErrorKind::Internal, e.to_string()))?
+            .ok_or_else(|| PortError::new(PortErrorKind::NotFound, "e2ee_missing-binding"))?;
+        if stored.ledger_checkpoint_cbor.is_empty() {
+            return Err(PortError::new(
+                PortErrorKind::NotFound,
+                "e2ee_missing-binding",
+            ));
+        }
+        let ckpt = LedgerCheckpointPayload::decode(&stored.ledger_checkpoint_cbor)
+            .map_err(|e| map_desktop_runtime_err(&e))?;
+        if start_index > ckpt.length {
+            return Err(PortError::new(
+                PortErrorKind::InvalidInput,
+                "e2ee_invalid-input",
+            ));
+        }
+
+        let expected = RetainedStateExpectation {
+            genesis: ckpt.genesis,
+            position: ckpt.length.saturating_sub(1),
+            head: ckpt.head,
+            state_digest: Some(ckpt.state_digest),
+            supported_capabilities: None,
+        };
+        let current_view = self
+            .verifier
+            .restore_retained_state(
+                &ckpt.retained_state_v7,
+                &expected,
+                &ProtocolProfile::LODY_V1,
+            )
+            .map_err(|e| PortError::new(PortErrorKind::Internal, e.to_string()))?;
+
+        let (mut known_records, existing_pos) =
+            self.load_workspace_records_and_position(workspace_id);
+        for (pos, rec_hex, _) in &raw_records {
+            if let Some(prev) = known_records.get(pos)
+                && prev != rec_hex
+            {
+                return Err(PortError::new(
+                    PortErrorKind::Conflict,
+                    "e2ee_local-evidence-conflict",
+                ));
+            }
+        }
+
+        if ckpt_length <= ckpt.length
+            && !current_view.has_verified_tip(LedgerTip {
+                head: ckpt_head,
+                length: ckpt_length,
+            })
+        {
+            return Err(PortError::new(
+                PortErrorKind::Conflict,
+                "e2ee_local-evidence-conflict",
+            ));
+        }
+
+        if page_end <= ckpt.length {
+            let mut updated_any = false;
+            for (pos, rec_hex, _) in raw_records {
+                if let std::collections::btree_map::Entry::Vacant(entry) = known_records.entry(pos)
+                {
+                    entry.insert(rec_hex);
+                    updated_any = true;
+                }
+            }
+            if updated_any || existing_pos.is_none() {
+                self.persist_workspace_records(workspace_id, known_records, Some(position_str))?;
+            }
+            return self
+                .build_desktop_runtime_status(workspace_id, None, None, None)
+                .await;
+        }
+
+        let suffix: Vec<&[u8]> = raw_records
+            .iter()
+            .filter(|(pos, _, _)| *pos >= ckpt.length)
+            .map(|(_, _, bytes)| bytes.as_slice())
+            .collect();
+        let last_suffix_bytes = suffix
+            .last()
+            .ok_or_else(|| PortError::new(PortErrorKind::InvalidInput, "e2ee_invalid-input"))?;
+        let page_head = hash_record_bytes(last_suffix_bytes, &ProtocolProfile::LODY_V1)
+            .map_err(|_| PortError::new(PortErrorKind::InvalidInput, "e2ee_invalid-ledger"))?;
+        let new_view = match self.verifier.extend_ledger(
+            &current_view,
+            &suffix,
+            LedgerTip {
+                head: page_head,
+                length: page_end,
+            },
+        ) {
+            Ok(v) => v,
+            Err(err) if err.code == LedgerErrorCode::UpgradeRequired => {
+                let halt_pos = err.position.unwrap_or(ckpt.length);
+                let halt_head = raw_records
+                    .iter()
+                    .find(|(pos, _, _)| *pos == halt_pos)
+                    .and_then(|(_, _, b)| hash_record_bytes(b, &ProtocolProfile::LODY_V1).ok())
+                    .unwrap_or(page_head);
+                let expected_rev = stored.rev;
+                stored.upgrade_required = true;
+                stored.safety_flags.upgrade_halts.push(UpgradeHalt {
+                    position: halt_pos,
+                    head: halt_head,
+                    required_version: err.required_version,
+                    required_capabilities: err.required_capabilities.clone(),
+                    detail: err.to_string(),
+                });
+                let _rev = self
+                    .store
+                    .save_atomic(&scope, Some(expected_rev), &stored)
+                    .await
+                    .map_err(|e| PortError::new(PortErrorKind::Internal, e.to_string()))?;
+                return self
+                    .build_desktop_runtime_status(workspace_id, None, None, None)
+                    .await;
+            }
+            Err(_) => {
+                return Err(PortError::new(
+                    PortErrorKind::InvalidInput,
+                    "e2ee_invalid-ledger",
+                ));
+            }
+        };
+
+        let retained = new_view
+            .export_retained_state(None)
+            .map_err(|e| PortError::new(PortErrorKind::Internal, e.to_string()))?;
+        let next_ckpt = LedgerCheckpointPayload {
+            genesis: gid,
+            head: retained.head,
+            length: retained.length,
+            state_digest: retained.state_digest,
+            retained_state_v7: retained.bytes,
+        };
+        let expected_rev = stored.rev;
+        stored.ledger_checkpoint_cbor = next_ckpt
+            .encode()
+            .map_err(|e| map_desktop_runtime_err(&e))?;
+        let _rev = self
+            .store
+            .save_atomic(&scope, Some(expected_rev), &stored)
+            .await
+            .map_err(|e| PortError::new(PortErrorKind::Internal, e.to_string()))?;
+
+        for (pos, rec_hex, _) in raw_records {
+            known_records.insert(pos, rec_hex);
+        }
+        self.persist_workspace_records(workspace_id, known_records, Some(position_str))?;
+
+        let rt = self
+            .resolve_desktop_runtime_for_command(workspace_id, Some(gid))
+            .await?;
+        drop(rt.unlock().await);
+        self.build_desktop_runtime_status(workspace_id, None, None, None)
+            .await
+    }
+
+    pub(super) async fn handle_desktop_ledger_view(
+        &self,
+        workspace_id: &WorkspaceId,
+    ) -> PortResult<Value> {
+        validate_workspace_id(&workspace_id.0)?;
+        let status = self
+            .build_desktop_runtime_status(workspace_id, None, None, None)
+            .await?;
+        let genesis_hash = status["genesisHash"]
+            .as_str()
+            .ok_or_else(|| PortError::new(PortErrorKind::NotFound, "e2ee_missing-binding"))?;
+        let gid = decode_hex_32(genesis_hash, "genesisHash")?;
+        let scope = self.custody_scope(gid);
+        let stored = self
+            .store
+            .load(&scope)
+            .await
+            .map_err(|e| PortError::new(PortErrorKind::Internal, e.to_string()))?
+            .ok_or_else(|| PortError::new(PortErrorKind::NotFound, "e2ee_missing-binding"))?;
+        let ckpt = LedgerCheckpointPayload::decode(&stored.ledger_checkpoint_cbor)
+            .map_err(|e| map_desktop_runtime_err(&e))?;
+        let (records, _) = self.load_workspace_records_and_position(workspace_id);
+        let mut records_hex = Vec::with_capacity(records.len());
+        let mut record_positions = Vec::with_capacity(records.len());
+        for (pos, rec_hex) in records {
+            record_positions.push(pos);
+            records_hex.push(rec_hex);
+        }
+
+        Ok(json!({
+            "status": status,
+            "stateHex": hex::encode(&ckpt.retained_state_v7),
+            "recordsHex": records_hex,
+            "recordPositions": record_positions,
+        }))
+    }
+
+    pub(super) async fn handle_desktop_e2ee_action(
+        &self,
+        workspace_id: &WorkspaceId,
+        action: &str,
+        payload: &Value,
+    ) -> PortResult<Value> {
+        match action {
+            "desktop_prepare_creation" => self.handle_desktop_prepare_creation(payload).await,
+            "desktop_record_created" => {
+                Box::pin(self.handle_desktop_record_created(workspace_id, payload)).await
+            }
+            "desktop_open" => self.handle_desktop_open(workspace_id, payload).await,
+            "desktop_close" => self.handle_desktop_close(workspace_id, payload).await,
+            "desktop_status" => self.handle_desktop_status(workspace_id, payload).await,
+            "desktop_refresh" => self.handle_desktop_refresh(workspace_id, payload).await,
+            "desktop_read_identity" => {
+                self.handle_desktop_read_identity(workspace_id, payload)
+                    .await
+            }
+            "desktop_upgrade_halt" => self.handle_desktop_upgrade_halt(workspace_id).await,
+            "desktop_ingest_ledger_records" => {
+                Box::pin(self.handle_desktop_ingest_ledger_records(workspace_id, payload)).await
+            }
+            "desktop_ledger_view" => self.handle_desktop_ledger_view(workspace_id).await,
+            "desktop_reset_identity" => {
+                self.handle_desktop_reset_identity(workspace_id, payload)
+                    .await
+            }
+            "desktop_content_streams_token" => {
+                self.handle_desktop_content_streams_token(workspace_id, payload)
+                    .await
+            }
+            "desktop_seal" => self.handle_desktop_seal(workspace_id, payload).await,
+            "desktop_open_content" => {
+                self.handle_desktop_open_content(workspace_id, payload)
+                    .await
+            }
+            "desktop_prepare_dispatch" => {
+                self.handle_desktop_prepare_dispatch(workspace_id, payload)
+                    .await
+            }
+            "desktop_accept_dispatch_response" => {
+                self.handle_desktop_accept_dispatch_response(workspace_id, payload)
+                    .await
+            }
+            "desktop_prepare_feature_rpc" => {
+                self.handle_desktop_prepare_feature_rpc(workspace_id, payload)
+                    .await
+            }
+            "desktop_accept_feature_rpc_response" => {
+                self.handle_desktop_accept_feature_rpc_response(workspace_id, payload)
+                    .await
+            }
+            "desktop_sign_permission_response" => {
+                self.handle_desktop_sign_permission_response(workspace_id, payload)
+                    .await
+            }
+            "desktop_sign_schedule_declaration" => {
+                self.handle_desktop_sign_schedule_declaration(workspace_id, payload)
+                    .await
+            }
+            "desktop_sign_fork_claim_resolution" => {
+                self.handle_desktop_sign_fork_claim_resolution(workspace_id, payload)
+                    .await
+            }
+            "desktop_prepare_local_agent" => {
+                self.handle_desktop_prepare_local_agent(workspace_id).await
+            }
+            "desktop_admit_local_agent" => {
+                self.handle_desktop_admit_local_agent(workspace_id, payload)
+                    .await
+            }
+            "desktop_reset_local_agent" => {
+                self.handle_desktop_reset_local_agent(workspace_id, payload)
+                    .await
+            }
+            "desktop_request_account_pairing" => {
+                self.handle_desktop_request_account_pairing(payload).await
+            }
+            "desktop_account_pairing_request" => {
+                self.handle_desktop_account_pairing_request(payload).await
+            }
+            "desktop_cancel_account_pairing" => {
+                self.handle_desktop_cancel_account_pairing(payload).await
+            }
+            "desktop_account_pairing_code" => self.handle_desktop_account_pairing_code().await,
+            "desktop_inspect_account_pairing" => {
+                self.handle_desktop_inspect_account_pairing(payload).await
+            }
+            "desktop_approve_account_pairing" => {
+                self.handle_desktop_approve_account_pairing(payload).await
+            }
+            "desktop_decline_account_pairing" => {
+                self.handle_desktop_decline_account_pairing(payload).await
+            }
+            "desktop_management_state" => self.handle_desktop_management_state(workspace_id).await,
+            "desktop_update_keys" => self.handle_desktop_update_keys(workspace_id).await,
+            "desktop_revoke_device" => {
+                self.handle_desktop_revoke_device(workspace_id, payload)
+                    .await
+            }
+            "desktop_revoke_device_and_rotate" => {
+                self.handle_desktop_revoke_device_and_rotate(workspace_id, payload)
+                    .await
+            }
+            "desktop_create_member_invitation" => {
+                Box::pin(self.handle_desktop_create_member_invitation(workspace_id, payload)).await
+            }
+            "desktop_revoke_member_invitation" => {
+                Box::pin(self.handle_desktop_revoke_member_invitation(workspace_id, payload)).await
+            }
+            "desktop_prepare_member_join" => {
+                Box::pin(self.handle_desktop_prepare_member_join(workspace_id, payload)).await
+            }
+            "desktop_claim_member_join" => {
+                Box::pin(self.handle_desktop_claim_member_join(workspace_id, payload)).await
+            }
+            "desktop_cancel_pending_member_join" => {
+                Box::pin(self.handle_desktop_cancel_pending_member_join(workspace_id, payload))
+                    .await
+            }
+            "desktop_approve_member_join" => {
+                Box::pin(self.handle_desktop_approve_member_join(workspace_id, payload)).await
+            }
+            "desktop_reject_member_join" => {
+                Box::pin(self.handle_desktop_reject_member_join(workspace_id, payload)).await
+            }
+            "desktop_retry_member_key_delivery" => {
+                Box::pin(self.handle_desktop_retry_member_key_delivery(workspace_id, payload)).await
+            }
+            "desktop_remove_member" => {
+                Box::pin(self.handle_desktop_remove_member(workspace_id, payload)).await
+            }
+            "desktop_set_member_role" => {
+                Box::pin(self.handle_desktop_set_member_role(workspace_id, payload)).await
+            }
+            "desktop_transfer_ownership" => {
+                Box::pin(self.handle_desktop_transfer_ownership(workspace_id, payload)).await
+            }
+            "desktop_read_machine_sharing" => {
+                Box::pin(self.handle_desktop_read_machine_sharing(workspace_id, payload)).await
+            }
+            "desktop_update_machine_sharing" => {
+                Box::pin(self.handle_desktop_update_machine_sharing(workspace_id, payload)).await
+            }
+            "desktop_begin_remote_machine_pairing" => {
+                Box::pin(self.handle_desktop_begin_remote_machine_pairing(workspace_id, payload))
+                    .await
+            }
+            "desktop_inspect_remote_machine_pairing" => {
+                Box::pin(self.handle_desktop_inspect_remote_machine_pairing(workspace_id, payload))
+                    .await
+            }
+            "desktop_approve_remote_machine_pairing" => {
+                Box::pin(self.handle_desktop_approve_remote_machine_pairing(workspace_id, payload))
+                    .await
+            }
+            "desktop_cancel_remote_machine_pairing" => {
+                Box::pin(self.handle_desktop_cancel_remote_machine_pairing(workspace_id, payload))
+                    .await
+            }
+            "desktop_pending_member_join" => {
+                Box::pin(self.handle_desktop_pending_member_join(workspace_id)).await
+            }
+            "desktop_member_join_requests" => {
+                Box::pin(self.handle_desktop_member_join_requests(workspace_id)).await
+            }
+            "desktop_member_key_deliveries" => {
+                Box::pin(self.handle_desktop_member_key_deliveries(workspace_id)).await
+            }
+            "desktop_recovery_replacement_plan" => {
+                self.handle_desktop_recovery_replacement_plan().await
+            }
+            "desktop_recent_account_security_events" => {
+                self.handle_desktop_recent_account_security_events().await
+            }
+            "desktop_recovery_passkey_available" => {
+                self.handle_desktop_recovery_passkey_available().await
+            }
+            "desktop_recovery_passkey_default_label" => {
+                self.handle_desktop_recovery_passkey_default_label().await
+            }
+            "desktop_create_recovery_vault" => {
+                self.handle_desktop_create_recovery_vault(payload).await
+            }
+            "desktop_save_recovery_vault_file" => {
+                self.handle_desktop_save_recovery_vault_file(payload).await
+            }
+            "desktop_set_recovery_password" => {
+                self.handle_desktop_set_recovery_password(payload).await
+            }
+            "desktop_remove_recovery_password" => {
+                self.handle_desktop_remove_recovery_password(payload).await
+            }
+            "desktop_setup_workspace_recovery" => {
+                self.handle_desktop_setup_workspace_recovery(workspace_id, payload)
+                    .await
+            }
+            "desktop_setup_recovery_for_workspaces" => {
+                self.handle_desktop_setup_recovery_for_workspaces(payload)
+                    .await
+            }
+            "desktop_list_recovery_passkeys" => {
+                self.handle_desktop_list_recovery_passkeys(payload).await
+            }
+            "desktop_add_recovery_passkey" => {
+                self.handle_desktop_add_recovery_passkey(payload).await
+            }
+            "desktop_remove_recovery_passkey" => {
+                self.handle_desktop_remove_recovery_passkey(payload).await
+            }
+            "desktop_begin_recovery_replacement" => {
+                self.handle_desktop_begin_recovery_replacement().await
+            }
+            "desktop_replace_recovery_vault" => {
+                self.handle_desktop_replace_recovery_vault(payload).await
+            }
+            "desktop_continue_recovery_replacement" => {
+                self.handle_desktop_continue_recovery_replacement(payload)
+                    .await
+            }
+            "desktop_abandon_recovery_replacement" => {
+                self.handle_desktop_abandon_recovery_replacement().await
+            }
+            "desktop_inspect_recovery_file" => self.handle_desktop_inspect_recovery_file().await,
+            "desktop_restore_from_recovery_file" => {
+                self.handle_desktop_restore_from_recovery_file(payload)
+                    .await
+            }
+            other => Err(PortError::new(
+                PortErrorKind::InvalidInput,
+                format!("unsupported e2ee action '{other}'"),
+            )),
+        }
+    }
+}
+
+pub(super) fn desktop_readers_map() -> BTreeMap<WorkspaceId, BTreeMap<String, Option<String>>> {
+    BTreeMap::new()
+}
+
+#[cfg(test)]
+#[path = "desktop_content_rpc_tests.rs"]
+mod desktop_content_rpc_tests;
+
+#[cfg(test)]
+#[path = "desktop_pairing_management_tests.rs"]
+mod desktop_pairing_management_tests;
+
+#[cfg(test)]
+#[path = "desktop_recovery_tests.rs"]
+mod desktop_recovery_tests;

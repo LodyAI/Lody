@@ -85,7 +85,7 @@ while the rest steps back (`home/focus-motion.ts`). [Why](../../../../../.agents
   alone. Select individual servers again to add them back.
 - **The 20-row picker cap.** The complete option set is unbounded; the cap keeps
   the menu mountable while search still ranks over everything. The project
-  picker uses `DropdownMenuSearchInput` for mount-owned autofocus and to route
+  picker uses `MenuSearchInput` for mount-owned autofocus and to route
   typing back to search after pointer movement focuses a project row.
 - **Composer and queue typography.** Queued-message text matches the session
   prompt's size and line height; peer context selectors use regular-weight subheadline text.

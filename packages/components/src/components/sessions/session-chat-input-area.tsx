@@ -50,7 +50,7 @@ import { useLatestRef } from '@/hooks/use-latest-ref';
 import type { ConversationView } from '@/lib/conversation-view/types';
 import { useComposerMessageRecall } from './composer-message-recall';
 import { ScheduledMessageTimeDialog } from '../schedules/scheduled-message-time';
-import { formatUpcoming } from '../schedules/schedule-format';
+import { describeScheduledSend } from '../schedules/schedule-format';
 import type { AgentConfigMeta } from '@lody/shared';
 import {
   resolveRunConfigAgentLock,
@@ -116,6 +116,7 @@ import {
   memo,
   forwardRef,
   useImperativeHandle,
+  type ReactNode,
 } from 'react';
 import { useAtomValue } from 'jotai';
 import {
@@ -185,6 +186,7 @@ import type {
   AgentRole,
   AgentRoleId,
   CommentReferencePayload,
+  BotReplyRef,
   SessionMeta,
   SessionId,
   SessionInputBlock,
@@ -218,12 +220,15 @@ import { getAgentConfigsByMachineAtomFamily } from '@/atoms/agents';
 import { getDroppedFileLocalPath, toPathMentionInsertion } from '@/lib/dropped-local-path';
 import { isImeComposingKeyboardEvent } from '@/lib/ime';
 import { toast } from '@/lib/toast';
-import { validateSessionImageFile } from '@/lib/session-image-upload';
+import {
+  validateSessionImageDraftFile,
+  validateSessionImageFile,
+} from '@/lib/session-image-upload';
 import { formatDocumentSelection, type DocumentSelection } from '@/lib/document-selection';
 import { PendingImageMarkupDialog } from './pending-image-markup-dialog';
 import { SESSION_FILE_MAX_SIZE_MB, validateSessionFile } from '@/lib/session-file-upload';
 import { formatFileSize } from '@/lib/session-file-presentation';
-import { SESSION_FILE_MAX_COUNT, SESSION_IMAGE_MAX_SIZE_BYTES } from '@lody/shared';
+import { getSessionImageDraftMaxBytes, SESSION_FILE_MAX_COUNT } from '@lody/shared';
 import type { McpServerId, SessionFilePayload } from '@lody/shared';
 import {
   arePastedTextDraftsEqual,
@@ -749,6 +754,14 @@ export const restorePendingSendDraftToSessionCaches = (
   }
 };
 
+/** Evict only in-memory composer draft caches in tests to simulate a cold reload. */
+export const evictSessionChatInputMemoryDraftsForTest = (sessionId: SessionId): void => {
+  sessionQuoteDraftKeys.delete(sessionId);
+  sessionDraftsCache.delete(sessionId);
+  sessionPastedTextDraftsCache.delete(sessionId);
+  sessionMentionRangesCache.delete(sessionId);
+};
+
 /**
  * The draft a composer held when a queued-message edit took it over. Same
  * lifetime as the draft caches: it survives leaving the Session and returns
@@ -974,6 +987,15 @@ export interface SessionChatInputAreaProps {
   onVisualAnnotationReferencesSubmitted?: (
     references: VisualAnnotationReferencePayload[]
   ) => void | Promise<void>;
+  /** Optional banner rendered above the prompt input (e.g. a reply target chip). */
+  replyBanner?: ReactNode;
+  /** Optional reply reference forwarded into the submitted turn options. */
+  replyTo?: BotReplyRef | null;
+  /** Called after an immediate send carrying `replyTo` is accepted. */
+  onReplySubmitted?: (submittedReplyTo: BotReplyRef) => void;
+  /** Controls which Bots appear in `@` mentions: `'direct'` (own + shared Team Bots) or `'all'` (also colleague Primary Bots). */
+  botMentionScope?: import('@lody/shared').BotMentionScope;
+  excludeBotId?: import('@lody/shared').BotId | null;
   slashHubSessionActions?: SlashHubSessionActions;
   slashHubCloudMachine?: SlashHubCloudMachinePower;
 }
@@ -992,6 +1014,7 @@ export type SessionSendMessageOptions = {
   mcpServerIds?: readonly McpServerId[];
   /** Local UI intent; never part of the durable input config. */
   skipMcpOnce?: boolean;
+  replyTo?: BotReplyRef;
   /** The user already saw which selected MCP servers cannot load and chose to continue. */
   mcpAttentionAcknowledged?: boolean;
 };
@@ -1101,6 +1124,11 @@ export const SessionChatInputArea = memo(
       onCommentReferencesChange,
       onVisualAnnotationReferencesChange,
       onVisualAnnotationReferencesSubmitted,
+      replyBanner = null,
+      replyTo = null,
+      onReplySubmitted,
+      botMentionScope = 'none',
+      excludeBotId = null,
       slashHubSessionActions,
       slashHubCloudMachine,
     }: SessionChatInputAreaProps,
@@ -1109,6 +1137,8 @@ export const SessionChatInputArea = memo(
     const { t, i18n } = useTranslation();
     const [restoring, setRestoring] = useState(false);
     const restoringRef = useRef(false);
+    const replyToRef = useRef(replyTo);
+    replyToRef.current = replyTo;
     const handleRestore = useCallback(async () => {
       if (!onRestoreSession || restoringRef.current) return;
       restoringRef.current = true;
@@ -1137,6 +1167,7 @@ export const SessionChatInputArea = memo(
     const numberFormatter = useMemo(() => new Intl.NumberFormat(intlLocale), [intlLocale]);
     const workspaceId = useAtomValue(currentWorkspaceIdAtom) as WorkspaceId | null;
     const workspaceSlug = useAtomValue(currentWorkspaceSlugAtom);
+    const storageDraftKey = workspaceId ? conversationQuoteDraftKey(workspaceId, session.id) : null;
     useMemo(() => {
       if (workspaceId) hydrateSessionDraft(workspaceId, session.id);
     }, [workspaceId, session.id]);
@@ -1478,10 +1509,11 @@ export const SessionChatInputArea = memo(
         });
     }, [session.id, submissionPending]);
 
-    // Load new session's draft when session changes (during-render state adjustment)
     const [prevSessionId, setPrevSessionId] = useState(session.id);
+    const [hydratedDraftKey, setHydratedDraftKey] = useState<string | null>(storageDraftKey);
     if (prevSessionId !== session.id) {
       setPrevSessionId(session.id);
+      setHydratedDraftKey(storageDraftKey);
       const cached = sessionDraftsCache.get(session.id) ?? initialInputText ?? '';
       setUserInputState(cached);
       setPendingImages(getSessionImageDrafts(session.id));
@@ -1489,13 +1521,23 @@ export const SessionChatInputArea = memo(
       setPastedTextDrafts(getSessionPastedTextDrafts(session.id));
       setPersistedMentionRanges(getSessionMentionRanges(session.id));
       setDraftMentionRevision(0);
-      // Cleared with the rest of the draft: the incoming session's own ranges
-      // arrive from its hydrators, and until they do there must be none.
       mentionRangesRef.current = [];
       commentReferencesRef.current = [];
       setCommentReferences([]);
       visualAnnotationReferencesRef.current = [];
       setVisualAnnotationReferences([]);
+    } else if (storageDraftKey && hydratedDraftKey !== storageDraftKey) {
+      setHydratedDraftKey(storageDraftKey);
+      if (
+        (userInput === '' || userInput === (initialInputText ?? '')) &&
+        pastedTextDrafts.length === 0 &&
+        sessionDraftsCache.has(session.id)
+      ) {
+        setUserInputState(sessionDraftsCache.get(session.id) ?? '');
+        setPastedTextDrafts(getSessionPastedTextDrafts(session.id));
+        setPersistedMentionRanges(getSessionMentionRanges(session.id));
+        setDraftMentionRevision((revision) => revision + 1);
+      }
     }
 
     useEffect(() => {
@@ -1765,13 +1807,14 @@ export const SessionChatInputArea = memo(
             continue;
           }
 
-          const isImage = file.type.startsWith('image/');
-          if (isImage && file.size > SESSION_IMAGE_MAX_SIZE_BYTES) {
+          const mimeType = file.type.trim().toLowerCase();
+          const isImage = mimeType.startsWith('image/');
+          if (isImage && file.size > getSessionImageDraftMaxBytes(mimeType)) {
             oversizeImageFiles.push(file);
             continue;
           }
 
-          const validationError = validateSessionImageFile(file);
+          const validationError = validateSessionImageDraftFile(file);
           if (validationError) {
             invalidCount += 1;
             issues.push(validationError);
@@ -2877,6 +2920,7 @@ export const SessionChatInputArea = memo(
           // Use the committed callback and Role after waiting: routing and run
           // config must come from the same current composer state.
           const role = agentRoleTurnSelectionRef.current;
+          const submittedReplyTo = replyToRef.current ?? undefined;
           accepted = scheduledAt
             ? await scheduledSaveRef.current({
                 inputBlocks,
@@ -2905,8 +2949,12 @@ export const SessionChatInputArea = memo(
                 effectivePrompt,
                 attachments,
                 ...(mcpServerIds ? { mcpServerIds } : {}),
+                ...(submittedReplyTo ? { replyTo: submittedReplyTo } : {}),
               });
           if (accepted) {
+            if (!scheduled.at && submittedReplyTo && replyToRef.current === submittedReplyTo) {
+              onReplySubmitted?.(submittedReplyTo);
+            }
             if (scheduledAt && composerAgentModeRef.current.kind === 'switch-only') {
               composerAgentModeRef.current.pendingSwitch?.onRevert();
             }
@@ -3015,6 +3063,7 @@ export const SessionChatInputArea = memo(
         isExternalHistoryRefreshing,
         isMachineRemoved,
         isVisible,
+        onReplySubmitted,
         onVisualAnnotationReferencesSubmitted,
         pendingFiles,
         pendingImages,
@@ -3132,6 +3181,8 @@ export const SessionChatInputArea = memo(
       skillAgent,
       promptValue: userInput,
       currentSessionId: session.id,
+      botMentionScope,
+      excludeBotId,
     });
     expandPromptMentionsRef.current = expandPromptMentions;
 
@@ -3588,14 +3639,13 @@ export const SessionChatInputArea = memo(
     const scheduledAction =
       scheduled.at && scheduled.available && !isArchived && !submissionPending && !queueEdit
         ? {
-            label: t('scheduledMessage.composerAction', {
-              time: formatUpcoming(
-                Date.parse(scheduled.at),
-                scheduled.timeZone,
-                Date.now(),
-                i18n.language
-              ),
-            }),
+            label: describeScheduledSend(
+              { at: scheduled.at, repeat: scheduled.repeat },
+              scheduled.timeZone,
+              Date.now(),
+              t,
+              i18n.language
+            ),
             onClick: scheduled.openPicker,
             disabled: scheduled.saving,
           }
@@ -3786,6 +3836,8 @@ export const SessionChatInputArea = memo(
         commandsEnabled={commandsEnabled}
         skillAgent={skillAgent}
         currentSessionId={session.id}
+        botMentionScope={botMentionScope}
+        excludeBotId={excludeBotId}
         promptRef={textareaRef}
         promptValue={submissionPending ? '' : userInput}
         onPromptChange={handleInputChange}
@@ -3806,6 +3858,7 @@ export const SessionChatInputArea = memo(
         preservePromptFocus={usesMobileKeyboardAction && submissionPending && !isArchived}
         promptRows={2}
         promptEnterKeyHint={promptEnterKeyHint}
+        replyBanner={!submissionPending ? replyBanner : null}
         commentReferenceItems={submissionPending ? [] : commentReferences}
         onCommentReferenceRemove={
           submissionPending || isArchived ? undefined : removeCommentReference
@@ -3917,6 +3970,9 @@ export const SessionChatInputArea = memo(
         {isVisible && scheduled.pickerOpen && !submissionPending ? (
           <ScheduledMessageTimeDialog
             at={scheduled.at}
+            repeat={scheduled.repeat}
+            allowRepeat
+            targetIsCloudMachine={scheduled.targetIsCloudMachine}
             timeZone={scheduled.timeZone}
             onApply={scheduled.apply}
             onClose={scheduled.closePicker}

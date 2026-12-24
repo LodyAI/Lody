@@ -4,10 +4,10 @@ use crate::session_loro::{
     resolve_session_pull_request_links, write_session_meta_entry,
 };
 use lody_ports::{
-    DataPlaneRoom, EnginePort, EpochKeyMaterial, MachineSignTurnRequest, MachineSignedTurnIntent,
-    PortError, PortErrorKind, PortResult, QueuedDraftItem, SessionDocAutomationTurnProbe,
-    SessionId, SessionMetaSnapshot, SessionRunStatus, TurnId, WorkspaceId,
-    WorkspaceRemoteSyncConfig, WorkspaceRemoteSyncOutcome, WorkspaceSecurityMode,
+    DataPlaneRoom, EnginePort, EpochKeyMaterial, LocalProjectId, MachineId, MachineSignTurnRequest,
+    MachineSignedTurnIntent, PortError, PortErrorKind, PortResult, QueuedDraftItem,
+    SessionDocAutomationTurnProbe, SessionId, SessionMetaSnapshot, SessionRunStatus, TurnId,
+    WorkspaceId, WorkspaceRemoteSyncConfig, WorkspaceRemoteSyncOutcome, WorkspaceSecurityMode,
 };
 use loro_json_patch::{JsonOp, JsonPatch, JsonPath, JsonValue, PathSeg};
 use loro_repo_engine::{
@@ -242,6 +242,15 @@ impl EnginePort for RepoEngineClient {
         )))
     }
 
+    fn read_project_group_local_projects(
+        &self,
+        workspace_id: &WorkspaceId,
+        session_id: &SessionId,
+        machine_id: &MachineId,
+    ) -> PortResult<Vec<LocalProjectId>> {
+        crate::project_group_scope::local_projects(&self.hub, workspace_id, session_id, machine_id)
+    }
+
     fn read_effective_linked_pull_requests(
         &self,
         workspace_id: &WorkspaceId,
@@ -394,6 +403,34 @@ impl EnginePort for RepoEngineClient {
         _session_id: &SessionId,
     ) -> PortResult<Option<QueuedDraftItem>> {
         Err(PortError::capability_unavailable("promoteNextQueuedDraft"))
+    }
+
+    fn is_message_queue_paused(
+        &self,
+        workspace_id: &WorkspaceId,
+        session_id: &SessionId,
+    ) -> PortResult<bool> {
+        if self
+            .read_session_meta(workspace_id, session_id)?
+            .is_some_and(|meta| meta.queue_paused)
+        {
+            return Ok(true);
+        }
+        let room = session_doc_room(session_id);
+        match self.hub.engine().execute(ClientRequest::DocRead {
+            namespace: workspace_id.0.clone(),
+            room,
+            path: WirePath(JsonPath::from(vec![
+                PathSeg::Key("meta".to_string()),
+                PathSeg::Key("queuePaused".to_string()),
+            ])),
+        }) {
+            Ok(RpcResult::DocSnapshot { value, .. }) => {
+                Ok(wire_to_value(&value)?.as_bool() == Some(true))
+            }
+            Ok(_) | Err(RepoError::RoomNotFound(_) | RepoError::InvalidPatch(_)) => Ok(false),
+            Err(err) => Err(map_v2_err(err)),
+        }
     }
 
     fn set_message_queue_paused(

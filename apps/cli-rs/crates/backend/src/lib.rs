@@ -10,14 +10,18 @@ pub mod control_backend;
 pub mod convex_auth;
 pub mod convex_client;
 pub mod e2ee_backend;
+mod e2ee_ledger_read;
 pub mod e2ee_machine_backend;
 pub mod e2ee_machine_controller;
 pub mod e2ee_mount_fsm;
 mod e2ee_streams_crypto;
 pub mod e2ee_streams_rpc;
 mod github_catalog;
+pub mod identity_restore;
 pub mod loro_streams;
+mod notifications;
 pub mod roost_transport;
+pub mod server_clock;
 pub mod sync_fsm;
 
 pub use cloud_attachments::{
@@ -25,16 +29,23 @@ pub use cloud_attachments::{
     resolve_file_mime_type,
 };
 pub use cloud_auth::{
-    CloudAuthEndpoints, DaemonStartAuthPreflight, MACHINE_PAIRING_TOKEN_PREFIX,
+    CloudAuthEndpoints, DaemonStartAuthPreflight, LogoutOutcome, MACHINE_PAIRING_TOKEN_PREFIX,
     StandaloneAuthOutcome, ValidateCliTokenOutcome, ValidatedUser,
     check_daemon_start_auth_preflight, exchange_machine_pairing_token_blocking,
-    is_machine_pairing_credential, login_with_credential_blocking, resolve_cloud_auth_endpoints,
-    validate_cli_token_blocking, write_credentials_v3,
+    is_machine_pairing_credential, login_with_credential_blocking, logout_credentials,
+    resolve_cloud_auth_endpoints, validate_cli_token_blocking, write_credentials_v3,
 };
-pub use cloud_bridge::CloudSyncBridge;
+pub use cloud_bridge::{
+    AuthRevokedHook, CloudSyncBridge, InMemoryCredentialReloader, PrepareManagedUpgradeHook,
+    PreparedManagedUpgrade, ReadDaemonUpdateStatusHook, RecordUpgradePhaseHook,
+    RemoteAutomationControlHook, WorkspaceOnlineHook, current_rust_daemon_platform,
+};
 pub use cloud_config::{
-    CloudEnvConfig, ElectronSessionBootstrap, bootstrap_credentials_from_electron_session_blocking,
-    read_cloud_credentials,
+    CloudCredentials, CloudEnvConfig, CloudSessionConfig, ElectronSessionBootstrap,
+    RejectedCredentialCleanupResult, bootstrap_credentials_from_electron_session_blocking,
+    canonical_http_origin, clear_rejected_cloud_credentials,
+    mint_in_memory_credentials_from_electron_session_blocking, read_cloud_credentials,
+    validate_in_memory_cli_api_key_blocking,
 };
 pub use cloud_link::{
     AuthCell, AuthState, E2eeWorkspaceAccessProvider, SecretString, StreamBackoff, TokenSnapshot,
@@ -60,9 +71,9 @@ pub use e2ee_machine_backend::{
 };
 pub use e2ee_machine_controller::{
     ControllerCustodyMode, E2eeKeyringBridgePort, E2eeMachineControllerConfig,
-    E2eeMachineLifecycleController, E2eePendingWipeRecord, E2eeRemovedTombstone, E2eeWipeFencePort,
-    LocalFsE2eeWipeFence, NoopE2eeKeyringBridge, PairingConfirmation, PairingEvent,
-    VerifiedWorkspaceLedgerSnapshot,
+    E2eeMachineLifecycleController, E2eePendingWipeRecord, E2eePluginCustodyHook,
+    E2eeRemovedTombstone, E2eeWipeFencePort, LocalFsE2eeWipeFence, NoopE2eeKeyringBridge,
+    PairingConfirmation, PairingEvent, VerifiedWorkspaceLedgerSnapshot,
 };
 pub use e2ee_mount_fsm::{
     E2eeMountEffect, E2eeMountEvent, E2eeWorkspaceMountState, transition as transition_e2ee_mount,
@@ -72,6 +83,12 @@ pub use e2ee_streams_rpc::{
     E2eeRpcRequestHandler, E2eeRpcTokenSource, E2eeStreamsRpcTransport, MonotonicStreamCursor,
     WorkspaceAccessRpcTokenSource, e2ee_rpc_req_stream_id, e2ee_rpc_req_stream_url,
     e2ee_rpc_res_stream_id, e2ee_rpc_res_stream_url, validate_e2ee_rpc_stream_url,
+};
+pub use identity_restore::{
+    CLI_EXIT_CODE_AUTH_FAILURE, CLI_EXIT_CODE_RETRYABLE_STARTUP,
+    MACHINE_IDENTITY_RESTORE_INTENT_FILE, MachineIdentityRestoreError,
+    MachineIdentityRestoreIntent, apply_pending_machine_identity_restore,
+    cancel_prepared_machine_identity_restore, prepare_machine_identity_restore,
 };
 pub use lody_core::ServerProfile;
 pub use lody_core::profile::{

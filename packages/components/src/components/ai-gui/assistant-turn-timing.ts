@@ -1,10 +1,31 @@
 import type { SessionHistoryParsed } from '@lody/shared';
-import type { DurationUnitLabels } from '@/lib/format-duration';
+import type { SessionTurnTokenUsage } from '@lody/shared/session-data';
+import { formatDurationCompact, type DurationUnitLabels } from '@/lib/format-duration';
 import { isSyncingRoomSyncState, type RoomSyncState } from '@/lib/room-sync-state';
 import {
   resolveLiveSessionHistoryDurationMs,
   resolveSessionHistoryDurationMs,
 } from '@/lib/session-history-duration';
+
+/**
+ * Elapsed durations shorter than one second would print as `0s` ("Worked for
+ * 0s"), which reads as a timing glitch on newly started or instantaneous turns.
+ */
+export const MIN_WORKED_DURATION_MS = 1_000;
+
+/**
+ * Formats an assistant turn's "Worked for …" duration, suppressing sub-second
+ * spans (`< 1s`) so live and finished labels never render `Worked for 0s`.
+ */
+export const formatWorkedDuration = (
+  durationMs: number | null,
+  units: DurationUnitLabels
+): string => {
+  if (durationMs === null || !Number.isFinite(durationMs) || durationMs < MIN_WORKED_DURATION_MS) {
+    return '';
+  }
+  return formatDurationCompact(durationMs, units);
+};
 
 /**
  * Silence on a live turn after which its "Last update" reads as a weak
@@ -270,4 +291,55 @@ export const formatTurnClockTime = (
     short: clockFormatter(locale, sameYear ? 'monthDayTime' : 'fullDateTime', timeZone).format(ms),
     full,
   };
+};
+
+/**
+ * Minimum effective turn duration required before displaying an average output
+ * token rate. Below one second the Duration row reads `0s` and sub-second
+ * clock or permission-wait jitter can fabricate absurdly high rates.
+ */
+export const MIN_TURN_TPS_DURATION_MS = 1_000;
+
+const MIN_DISPLAY_TURN_TPS = 0.1;
+
+/**
+ * Average output tokens (including reasoning) per second over the turn's
+ * effective duration (`resolveSessionHistoryDurationMs`). Returns `null` when
+ * there are no output tokens or the duration is missing or below 1s.
+ */
+export const resolveAssistantTurnOutputTps = (
+  usage: Pick<SessionTurnTokenUsage, 'outputTokens' | 'reasoningOutputTokens'>,
+  durationMs: number | null | undefined
+): number | null => {
+  if (
+    typeof durationMs !== 'number' ||
+    !Number.isFinite(durationMs) ||
+    durationMs < MIN_TURN_TPS_DURATION_MS
+  ) {
+    return null;
+  }
+  const outputTokens = usage.outputTokens + usage.reasoningOutputTokens;
+  if (!Number.isFinite(outputTokens) || outputTokens <= 0) return null;
+  return (outputTokens * 1_000) / durationMs;
+};
+
+/**
+ * Format an output rate in the product locale: `<0.1` for positive sub-0.1
+ * rates so slow multi-tool turns never read as `0 tok/s`, one decimal below
+ * 1,000, and whole numbers from 1,000 upward.
+ */
+export const formatAssistantTurnOutputTpsNumber = (
+  tps: number,
+  locale: string | undefined
+): string => {
+  if (!Number.isFinite(tps) || tps <= 0) return '';
+  if (tps < MIN_DISPLAY_TURN_TPS) {
+    const floor = new Intl.NumberFormat(locale ?? 'en', {
+      maximumFractionDigits: 1,
+    }).format(MIN_DISPLAY_TURN_TPS);
+    return `<${floor}`;
+  }
+  return new Intl.NumberFormat(locale ?? 'en', {
+    maximumFractionDigits: tps >= 1_000 ? 0 : 1,
+  }).format(tps);
 };

@@ -39,6 +39,7 @@ import {
   sealXWingHpkeBase,
 } from '../src/internal/crypto/xwing';
 import vector from './hpke-vector.json';
+import boundary from './pq-boundary-vector.json';
 
 const fromHex = (value: string) => new Uint8Array(Buffer.from(value, 'hex'));
 const packagedWasm = new URL('../wasm/xwing-hpke/xwing_hpke.wasm', import.meta.url);
@@ -111,6 +112,17 @@ describe('WebAssembly X-Wing HPKE', () => {
     lowEnc.fill(0, 1088, 1120);
     expect(wasmXWingOpen(sk, lowEnc, info, aad, sealedWasm.ct)).toBeNull();
   });
+
+  it.each(boundary.mlkem768PublicKeys)(
+    'checks the ML-KEM-768 half of a public key, $name: valid = $valid',
+    (v) => {
+      const x25519BasePoint = new Uint8Array(32);
+      x25519BasePoint[0] = 9;
+      const key = new Uint8Array([...fromHex(v.ek), ...x25519BasePoint]);
+      expect(wasmXWingPublicKeyValid(key)).toBe(v.valid);
+      expect(Result.isSuccess(encryptionPublicKey(key))).toBe(v.valid);
+    }
+  );
 
   it('fails closed when compiling WASM from bytes is forbidden, and accepts an injected module', () => {
     const compiled = new WebAssembly.Module(readFileSync(packagedWasm));

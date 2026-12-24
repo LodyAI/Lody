@@ -15,6 +15,14 @@ use std::time::{Duration, Instant};
 #[path = "assumptions/machine_agent_config.rs"]
 mod machine_agent_config;
 
+#[cfg(unix)]
+#[path = "assumptions/machine_memory.rs"]
+mod machine_memory;
+
+#[cfg(unix)]
+#[path = "assumptions/plugin_worker.rs"]
+mod plugin_worker;
+
 fn binary_is_fresh(bin_path: &Path, stamp_path: &Path) -> bool {
     let Ok(bin_mtime) = fs::metadata(bin_path).and_then(|m| m.modified()) else {
         return false;
@@ -504,6 +512,27 @@ fn live_daemon_mounts_mcp_stdio_fallback_and_serves_desktop_project_control_rout
         "global-helper"
     );
 
+    for request in [
+        json!({ "type": "local-project/sync-history" }),
+        json!({ "type": "local-project/import-history", "acpSessionIds": ["a"] }),
+        json!({ "type": "local-project/resolve-history-conflict",
+                "sessionId": "s", "acpSessionId": "a" }),
+    ] {
+        let send = |request: &Value| {
+            send_unix_http(control_sock, "POST", "/project-control", tok, Some(request)).unwrap()
+        };
+        assert_eq!(send(&request).0, 400, "the project is missing: {request}");
+        let mut request = request;
+        request["workspaceId"] = json!("local");
+        request["localProjectId"] = json!("local-project-unknown");
+        request["provider"] = json!({ "cliType": "builtin", "agentType": "codex" });
+        let (code, body) = send(&request);
+        let answer: Value = serde_json::from_str(&body).unwrap();
+        assert_eq!(code, 200, "{body}");
+        assert_eq!(answer["type"], request["type"]);
+        assert_eq!(answer["error"], "local_project_not_found", "{body}");
+    }
+
     let (status, sess_body) = send_unix_http(
         control_sock,
         "POST",
@@ -770,6 +799,7 @@ fn cli_dispatch_and_runner_upgrade_verify_sha256_and_rollback_failing_candidate(
             switch_policy: SwitchPolicy::Immediate,
         }),
         last_outcome: None,
+        supervisor_pid: None,
     };
     save_runner_state(&data_dir, &state).unwrap();
 
@@ -779,6 +809,8 @@ fn cli_dispatch_and_runner_upgrade_verify_sha256_and_rollback_failing_candidate(
         extra_env: Vec::new(),
         drain_timeout: Duration::from_millis(100),
         health_timeout: Duration::from_millis(150),
+        stable_bin_path: None,
+        releases_dir: None,
     };
     let mut child: Option<Child> = None;
     let clock = lody_app::VirtualClock::new(1_700_000_000_000);
@@ -986,6 +1018,18 @@ fn live_daemon_status_and_doctor_authenticate_with_local_token_and_reject_unauth
         "exported bundle must be a ZIP archive"
     );
 
+    // Only owners and admins may import, and the daemon reads the role from its cached catalog.
+    let catalog_path = data_dir.join("workspace-catalog.json");
+    let mut catalog: Value = fs::read_to_string(&catalog_path)
+        .ok()
+        .and_then(|raw| serde_json::from_str(&raw).ok())
+        .unwrap_or_else(|| json!({ "workspaces": [] }));
+    catalog["workspaces"]
+        .as_array_mut()
+        .expect("catalog workspaces")
+        .push(json!({ "workspaceId": "ws-target", "role": "admin" }));
+    fs::write(&catalog_path, catalog.to_string()).expect("seed workspace catalog");
+
     let dry_body = json!({
         "operation": "import",
         "machineId": "machine-status-token-test",
@@ -1191,7 +1235,7 @@ fn live_daemon_machine_rpc_status_steer_and_local_project_control_parity_and_gua
     assert!(base_res["resources"]["totalMemoryGB"].as_f64().unwrap() > 0.0);
     assert!(base_res["resources"]["totalCpus"].as_u64().unwrap() >= 1);
     assert_eq!(base_res["lifecycle"]["launchMode"], "daemon");
-    assert_eq!(base_res["lifecycle"]["canRemoteRestart"], false);
+    assert_eq!(base_res["lifecycle"]["canRemoteRestart"], true);
     assert_eq!(base_res["lifecycle"]["canRemoteUpgrade"], false);
     assert_eq!(base_res["lifecycle"]["reason"], "unsupported_install");
     assert!(base_res.get("disk").is_none());
@@ -1253,6 +1297,7 @@ fn live_daemon_machine_rpc_status_steer_and_local_project_control_parity_and_gua
                 reason: None,
                 recorded_at_ms: 1_760_000_000_000,
             }),
+            supervisor_pid: None,
         },
     )
     .unwrap();
@@ -1483,7 +1528,10 @@ fn live_daemon_machine_rpc_status_steer_and_local_project_control_parity_and_gua
         .to_string();
 
     for (method, params) in [
-        ("sorbet/credentials-list", json!({})),
+        (
+            "sorbet/credentials-logout",
+            json!({ "configId": "cfg-1", "providerId": "p" }),
+        ),
         ("sorbet/providers-list", json!({ "configId": "cfg-1" })),
     ] {
         let (owner_forbid_code, _) = send_unix_http(
@@ -1518,7 +1566,10 @@ fn live_daemon_machine_rpc_status_steer_and_local_project_control_parity_and_gua
         assert_eq!(code, 200, "{method}: {body}");
         let v: Value = serde_json::from_str(&body).unwrap();
         assert_eq!(v["ok"], false);
-        assert_eq!(v["error"], "Sorbet credentials unsupported");
+        assert_eq!(
+            v["error"], "Sorbet credentials configuration unavailable",
+            "{method}"
+        );
     }
 
     let (ac_missing_ex_code, ac_missing_ex_body) = send_unix_http(
@@ -2739,6 +2790,240 @@ fn live_daemon_code_collab_machine_rpc_reads_session_workspace_and_enforces_boun
         "export function greet() {\n  return 'hello';\n}\n"
     );
 
+    // 1a. Local /machine-rpc file routes: file/preview, file/resolve-local, file/list-dir.
+    let (fp_code, fp_body) = post_rpc(
+        token,
+        "file/preview",
+        fixed_machine_id,
+        json!({ "v": 3, "sessionId": sid, "path": "src/hello.ts" }),
+    );
+    assert_eq!(fp_code, 200, "file/preview over /machine-rpc: {fp_body}");
+    let fp_json: Value = serde_json::from_str(&fp_body).unwrap();
+    assert_eq!(fp_json["ok"], true, "{fp_json}");
+    assert_eq!(fp_json["result"]["status"], "ok", "{fp_json}");
+    assert_eq!(fp_json["result"]["kind"], "text", "{fp_json}");
+    assert_eq!(fp_json["result"]["path"], "src/hello.ts", "{fp_json}");
+    assert_eq!(
+        fp_json["result"]["content"]["text"],
+        "export function greet() {\n  return 'hello';\n}\n"
+    );
+
+    let (fld_code, fld_body) = post_rpc(
+        token,
+        "file/list-dir",
+        fixed_machine_id,
+        json!({ "v": 3, "sessionId": sid, "path": "src" }),
+    );
+    assert_eq!(fld_code, 200, "file/list-dir over /machine-rpc: {fld_body}");
+    let fld_json: Value = serde_json::from_str(&fld_body).unwrap();
+    assert_eq!(fld_json["ok"], true, "{fld_json}");
+    assert_eq!(fld_json["result"]["status"], "ok", "{fld_json}");
+    assert!(
+        fld_json["result"]["entries"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|e| e["name"] == "hello.ts" && e["type"] == "file"),
+        "{fld_json}"
+    );
+
+    // file/resolve-local: internal file, external file, missing file, directory, and owner mismatch.
+    let (res_in_code, res_in_body) = post_rpc(
+        token,
+        "file/resolve-local",
+        fixed_machine_id,
+        json!({ "v": 3, "sessionId": sid, "path": "src/hello.ts" }),
+    );
+    assert_eq!(
+        res_in_code, 200,
+        "file/resolve-local internal: {res_in_body}"
+    );
+    let res_in_json: Value = serde_json::from_str(&res_in_body).unwrap();
+    assert_eq!(res_in_json["ok"], true, "{res_in_json}");
+    assert_eq!(
+        res_in_json["result"]["status"], "local-file",
+        "{res_in_json}"
+    );
+    assert_eq!(
+        res_in_json["result"]["path"], "src/hello.ts",
+        "{res_in_json}"
+    );
+    assert_eq!(res_in_json["result"]["external"], false, "{res_in_json}");
+    assert_eq!(
+        res_in_json["result"]["absolutePath"].as_str().unwrap(),
+        project_dir
+            .join("src/hello.ts")
+            .canonicalize()
+            .unwrap()
+            .to_string_lossy()
+    );
+
+    let ext_file = outside_dir.join("external-note.txt");
+    fs::write(&ext_file, "outside repo\n").unwrap();
+    let (res_ext_code, res_ext_body) = post_rpc(
+        token,
+        "file/resolve-local",
+        fixed_machine_id,
+        json!({ "v": 3, "sessionId": sid, "path": ext_file.to_string_lossy() }),
+    );
+    assert_eq!(
+        res_ext_code, 200,
+        "file/resolve-local external: {res_ext_body}"
+    );
+    let res_ext_json: Value = serde_json::from_str(&res_ext_body).unwrap();
+    assert_eq!(
+        res_ext_json["result"]["status"], "local-file",
+        "{res_ext_json}"
+    );
+    assert_eq!(res_ext_json["result"]["external"], true, "{res_ext_json}");
+    assert_eq!(
+        res_ext_json["result"]["absolutePath"].as_str().unwrap(),
+        ext_file.canonicalize().unwrap().to_string_lossy()
+    );
+
+    let (_, res_dir_body) = post_rpc(
+        token,
+        "file/resolve-local",
+        fixed_machine_id,
+        json!({ "v": 3, "sessionId": sid, "path": "src" }),
+    );
+    let res_dir_json: Value = serde_json::from_str(&res_dir_body).unwrap();
+    assert_eq!(res_dir_json["result"]["status"], "error", "{res_dir_json}");
+    assert_eq!(
+        res_dir_json["result"]["code"], "not_a_file",
+        "{res_dir_json}"
+    );
+
+    let (_, res_missing_body) = post_rpc(
+        token,
+        "file/resolve-local",
+        fixed_machine_id,
+        json!({ "v": 3, "sessionId": sid, "path": "src/does-not-exist.ts" }),
+    );
+    let res_missing_json: Value = serde_json::from_str(&res_missing_body).unwrap();
+    assert_eq!(
+        res_missing_json["result"]["status"], "error",
+        "{res_missing_json}"
+    );
+    assert_eq!(
+        res_missing_json["result"]["code"], "file_not_found",
+        "{res_missing_json}"
+    );
+
+    let (_, res_owner_body) = post_rpc_envelope(
+        token,
+        "file/resolve-local",
+        fixed_machine_id,
+        Some("wrong-owner-session"),
+        json!({ "v": 3, "sessionId": sid, "path": "src/hello.ts" }),
+    );
+    let res_owner_json: Value = serde_json::from_str(&res_owner_body).unwrap();
+    assert_eq!(
+        res_owner_json["result"]["status"], "error",
+        "{res_owner_json}"
+    );
+    assert_eq!(
+        res_owner_json["result"]["code"], "permission_denied",
+        "{res_owner_json}"
+    );
+
+    // Local /machine-rpc routes file/download-chunk, markdown link resolution, and open-*-diff.
+    let (dl_code, dl_body) = post_rpc(
+        token,
+        "file/download-chunk",
+        fixed_machine_id,
+        json!({ "sessionId": sid, "path": "src/hello.ts", "offset": 0 }),
+    );
+    assert_eq!(
+        dl_code, 200,
+        "file/download-chunk over /machine-rpc: {dl_body}"
+    );
+    let dl_json: Value = serde_json::from_str(&dl_body).unwrap();
+    assert_eq!(dl_json["ok"], true, "{dl_json}");
+    assert_eq!(dl_json["result"]["status"], "error", "{dl_json}");
+    assert_eq!(dl_json["result"]["code"], "paid_plan_required", "{dl_json}");
+
+    let (att_code, att_body) = post_rpc(
+        token,
+        "file/download-chunk",
+        fixed_machine_id,
+        json!({
+            "sessionId": sid,
+            "path": "external-note.txt",
+            "offset": 0,
+            "attachment": {
+                "type": "local_attachment",
+                "machineId": fixed_machine_id,
+                "path": ext_file.canonicalize().unwrap().to_string_lossy(),
+                "kind": "file",
+                "fileName": "external-note.txt",
+                "mimeType": "text/plain",
+                "sizeBytes": 13,
+            },
+        }),
+    );
+    assert_eq!(
+        att_code, 200,
+        "attachment download over /machine-rpc: {att_body}"
+    );
+    let att_json: Value = serde_json::from_str(&att_body).unwrap();
+    assert_eq!(att_json["ok"], true, "{att_json}");
+    assert_eq!(att_json["result"]["status"], "ok", "{att_json}");
+    assert_eq!(
+        att_json["result"]["path"], "external-note.txt",
+        "{att_json}"
+    );
+
+    let (md_code, md_body) = post_rpc(
+        token,
+        "file/preview",
+        fixed_machine_id,
+        json!({
+            "v": 3,
+            "sessionId": sid,
+            "path": "src/hello.ts",
+            "resolveMarkdownLink": true,
+        }),
+    );
+    assert_eq!(
+        md_code, 200,
+        "markdown link preview over /machine-rpc: {md_body}"
+    );
+    let md_json: Value = serde_json::from_str(&md_body).unwrap();
+    assert_eq!(md_json["ok"], true, "{md_json}");
+    assert_eq!(md_json["result"]["status"], "resolved-link", "{md_json}");
+    assert_eq!(
+        md_json["result"]["candidates"][0]["path"], "src/hello.ts",
+        "{md_json}"
+    );
+
+    for (method, params) in [
+        (
+            "code-collab/open-current-diff",
+            json!({ "sessionId": sid, "path": "src/hello.ts" }),
+        ),
+        (
+            "code-collab/open-all-changes-diff",
+            json!({ "sessionId": sid }),
+        ),
+        (
+            "code-collab/open-turn-diff",
+            json!({ "sessionId": sid, "turnId": "missing-turn", "path": "src/hello.ts" }),
+        ),
+    ] {
+        let (code, body) = post_rpc(token, method, fixed_machine_id, params);
+        assert_eq!(code, 200, "{method} over /machine-rpc: {body}");
+        let parsed: Value = serde_json::from_str(&body).unwrap();
+        assert_eq!(parsed["ok"], true, "{method}: {parsed}");
+        assert!(
+            matches!(
+                parsed["result"]["status"].as_str(),
+                Some("ok" | "unavailable")
+            ),
+            "{method}: {parsed}"
+        );
+    }
+
     // 1b. Modern write and content-addressed diff methods route through /machine-rpc.
     let hello_digest = open_json["result"]["digest"].as_str().unwrap().to_string();
     let (save_code, save_body) = post_rpc(
@@ -3603,7 +3888,18 @@ fn cli_help_version_status_json_project_control_http400_and_session_subcommands(
 
     // 5. `lody session create`, `list`, `status`, `chat`, `stop` end-to-end against live daemon.
     let create_out = Command::new(&lody_bin)
-        .args(["session", "create", "--json", "hello from cli"])
+        .args([
+            "session",
+            "create",
+            "--title",
+            "CLI Create Title",
+            "--mode",
+            "plan",
+            "--model",
+            "claude-sonnet-4-5",
+            "--json",
+            "hello from cli",
+        ])
         .env("LODY_DATA_DIR", &data_dir)
         .env("HOME", &home_dir)
         .env("LODY_PLATFORM", "local")
@@ -3637,10 +3933,10 @@ fn cli_help_version_status_json_project_control_http400_and_session_subcommands(
     let list_json: Value = serde_json::from_slice(&list_out.stdout).expect("session list json");
     assert_eq!(list_json["ok"], true);
     assert!(
-        list_json["sessions"]
-            .as_array()
-            .is_some_and(|arr| arr.iter().any(|s| s["id"] == session_id)),
-        "created session missing from list: {list_json}"
+        list_json["sessions"].as_array().is_some_and(|arr| arr
+            .iter()
+            .any(|s| s["id"] == session_id && s["title"] == "CLI Create Title")),
+        "created session with title missing from list: {list_json}"
     );
 
     let status_out = Command::new(&lody_bin)

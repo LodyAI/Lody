@@ -48,7 +48,7 @@ use loro_repo_engine::RepoEngine;
 use serde_json::{Value, json};
 
 const SIGN_PERMISSION_RESPONSE: &str = "lodyInternal/signPermissionResponse";
-const ROOST_WRITER_SEED: &str = "lodyInternal/roostWriterSeed";
+const ROOST_WRITER_OWNER: &str = "lodyInternal/roostWriterOwner";
 
 static DIR_SEQ: AtomicU64 = AtomicU64::new(1);
 
@@ -280,6 +280,9 @@ impl RemoteMachineRpcPort for RecordingRpcPort {
                 result: json!({ "accepted": true }),
                 responder_device_id: "dev-machine".to_string(),
             }),
+            "session/edit-and-resend" if params["replacementUserTurnId"] == "u-lost" => {
+                Err(PortError::new(PortErrorKind::Timeout, "reply lost"))
+            }
             "session/edit-and-resend" => Ok(RemoteFeatureRpcReply {
                 result: json!({
                     "type": "session/edit-and-resend_response",
@@ -314,20 +317,20 @@ impl ClientHostBridge for TestHostBridge {
 struct ConfigurableE2eeEngine {
     modes: Mutex<BTreeMap<WorkspaceId, WorkspaceSecurityMode>>,
     states: Mutex<BTreeMap<WorkspaceId, E2eeStateV2>>,
-    writer_seed: [u8; 32],
+    owner: [u8; 32],
 }
 
 impl ConfigurableE2eeEngine {
-    fn new(seed: [u8; 32]) -> Self {
+    fn new(owner: [u8; 32]) -> Self {
         Self {
             modes: Mutex::new(BTreeMap::new()),
             states: Mutex::new(BTreeMap::new()),
-            writer_seed: seed,
+            owner,
         }
     }
 
-    fn writer_seed_b64(&self) -> String {
-        STANDARD.encode(self.writer_seed)
+    fn owner_b64(&self) -> String {
+        STANDARD.encode(self.owner)
     }
 
     fn set_plaintext(&self, ws: &WorkspaceId) {
@@ -463,7 +466,7 @@ impl ClientE2eeEngine for ConfigurableE2eeEngine {
     }
     async fn execute_s5_rpc(&self, method: &str, params: Value) -> PortResult<Value> {
         match method {
-            ROOST_WRITER_SEED => Ok(json!({ "seedB64": self.writer_seed_b64() })),
+            ROOST_WRITER_OWNER => Ok(json!({ "ownerB64": self.owner_b64() })),
             SIGN_PERMISSION_RESPONSE => {
                 let req_id = params["requestId"].as_str().unwrap_or_default();
                 let opt = params["outcome"]["optionId"]
@@ -684,7 +687,7 @@ async fn seal_roost_envelope(
     ns: &Namespace,
     ws: &WorkspaceId,
     sid: &SessionId,
-    writer_seed_b64: &str,
+    owner_b64: &str,
     key_b64: &str,
     parents: Vec<RoostParentRef>,
     envelope: &Value,
@@ -704,7 +707,7 @@ async fn seal_roost_envelope(
                 },
             ],
             RoostWriteBatchOpts {
-                writer_seed_b64: writer_seed_b64.to_string(),
+                owner_b64: owner_b64.to_string(),
                 ..RoostWriteBatchOpts::default()
             },
         )
@@ -813,7 +816,7 @@ async fn seal_primary(
     ns: &Namespace,
     ws: &WorkspaceId,
     sid: &SessionId,
-    writer_seed_b64: &str,
+    owner_b64: &str,
     business_id: &str,
     content: Value,
 ) -> (String, String) {
@@ -821,7 +824,7 @@ async fn seal_primary(
         ns,
         ws,
         sid,
-        writer_seed_b64,
+        owner_b64,
         &STANDARD.encode(json!(["message", business_id, "primary"]).to_string()),
         Vec::new(),
         &msg_envelope(business_id, content),
@@ -1517,9 +1520,9 @@ fn edit_session_roost_cold_read_and_send_write_gates() {
     seed_roost_session_meta(&ns, &sid, "m-1", "cfg-1").await;
 
     // Seed a handled Roost user turn + assistant reply (cold session, never opened!).
-    let seed_b64 = e2ee.writer_seed_b64();
+    let owner_b64 = e2ee.owner_b64();
     seal_primary(
-        &ns, &ws, &sid, &seed_b64, "u-edit-1",
+        &ns, &ws, &sid, &owner_b64, "u-edit-1",
         json!({
             "id": "u-edit-1", "role": "user", "status": "handled", "userId": "user-1",
             "timestamp": "2026-12-18T00:00:00.000Z",
@@ -1626,32 +1629,15 @@ fn edit_session_roost_cold_read_and_send_write_gates() {
     // 4. Writable send dispatches strict `session/edit-and-resend` with NO `e2eeIntent`.
     runtime.set_role_policy(WorkspaceRolePolicy::ReadWrite);
     e2ee.set_state(&ws, unlocked_state(&ws));
-    let ok_res: EditSessionResult = serde_json::from_value(
-        runtime
-            .runtime_call(
-                Some(&ws),
-                "editSession",
-                json!({
-                    "action": "send",
-                    "sessionId": sid.0,
-                    "expectedUserTurnId": "u-edit-1",
-                    "id": "u-edit-2",
-                    "userId": "user-1",
-                    "text": "updated prompt",
-                }),
-            )
-            .await
-            .expect("writable editSession(send)"),
-    )
-    .expect("decode ok_res");
-    assert_eq!(
-        ok_res,
-        EditSessionResult::Accepted {
-            id: "u-edit-2".to_string()
-        }
-    );
+    let send = |id: &str| runtime.runtime_call(Some(&ws), "editSession", json!({
+        "action": "send", "sessionId": sid.0, "expectedUserTurnId": "u-edit-1",
+        "id": id, "userId": "user-1", "text": "updated prompt",
+    }));
+    let lost: EditSessionResult = serde_json::from_value(send("u-lost").await.unwrap()).unwrap();
+    assert!(matches!(lost, EditSessionResult::Unknown { .. }));
+    let ok_res: EditSessionResult = serde_json::from_value(send("u-edit-2").await.unwrap()).unwrap();
+    assert_eq!(ok_res, EditSessionResult::Accepted { id: "u-edit-2".to_string() });
     let calls = rpc.take_calls();
-    assert_eq!(calls.len(), 1);
     assert_eq!(calls[0].method, "session/edit-and-resend");
     assert!(
         calls[0].params.get("e2eeIntent").is_none(),
@@ -1686,7 +1672,7 @@ fn retry_pending_input_and_forget_pending_input_roost_all_six_states() {
     .await;
     seed_roost_session_meta(&ns, &sid, "m-1", "cfg-1").await;
 
-    let seed_b64 = e2ee.writer_seed_b64();
+    let owner_b64 = e2ee.owner_b64();
     let daemon_seed = STANDARD.encode([0x7bu8; 32]);
 
     // Seed turns in Roost:
@@ -1695,7 +1681,7 @@ fn retry_pending_input_and_forget_pending_input_roost_all_six_states() {
         &ns,
         &ws,
         &sid,
-        &seed_b64,
+        &owner_b64,
         &STANDARD.encode(json!(["message", "u-sup", "primary"]).to_string()),
         Vec::new(),
         &msg_envelope(
@@ -1735,7 +1721,7 @@ fn retry_pending_input_and_forget_pending_input_roost_all_six_states() {
 
     // (b) `u-settled`: pending user turn with matching assistant reply -> Settled
     seal_primary(
-        &ns, &ws, &sid, &seed_b64, "u-settled",
+        &ns, &ws, &sid, &owner_b64, "u-settled",
         json!({ "id": "u-settled", "role": "user", "status": "pending", "timestamp": "2026-12-18T00:00:00.500Z", "items": [{ "type": "text", "text": "settled" }] }),
     )
     .await;
@@ -1748,19 +1734,19 @@ fn retry_pending_input_and_forget_pending_input_roost_all_six_states() {
     // (c) `u-old-pending`: pending user turn followed by newer `u-newer-pending` -> Accepted,
     //     and MUST NOT regress `:meta` `latestUserMsgId` backwards from `u-newer-pending`!
     seal_primary(
-        &ns, &ws, &sid, &seed_b64, "u-old-pending",
+        &ns, &ws, &sid, &owner_b64, "u-old-pending",
         json!({ "id": "u-old-pending", "role": "user", "status": "pending", "userId": "user-1", "timestamp": "2026-12-18T00:00:01.000Z", "inputConfig": { "prompt": "old" } }),
     )
     .await;
     seal_primary(
-        &ns, &ws, &sid, &seed_b64, "u-newer-pending",
+        &ns, &ws, &sid, &owner_b64, "u-newer-pending",
         json!({ "id": "u-newer-pending", "role": "user", "status": "pending", "userId": "user-1", "timestamp": "2026-12-18T00:00:02.000Z", "inputConfig": { "prompt": "newer" } }),
     )
     .await;
 
     // (d) `u-steer`: `pending_apply` steer turn -> Accepted WITHOUT overwriting `:meta` `latestUserMsgId`.
     seal_primary(
-        &ns, &ws, &sid, &seed_b64, "u-steer",
+        &ns, &ws, &sid, &owner_b64, "u-steer",
         json!({ "id": "u-steer", "role": "user", "status": "pending_apply", "userId": "user-1", "timestamp": "2026-12-18T00:00:03.000Z" }),
     )
     .await;
@@ -1779,19 +1765,13 @@ fn retry_pending_input_and_forget_pending_input_roost_all_six_states() {
     )
     .await;
 
-    // (f) Mark `u-missing-meta` in `:meta` `missingHistoryUserMsgIds` -> Terminal.
+    // (f) Mark `u-missing-meta` missingHistory -> Terminal; `u-steer` daemon-owned pending -> Accepted.
     let doc_id = session_doc_id(&sid);
-    ns.meta()
-        .batch(
-            vec![set_doc_meta_field(
-                &doc_id,
-                "missingHistoryUserMsgIds",
-                wire_val(&json!({ "u-missing-meta": true })),
-            )],
-            None,
-        )
-        .await
-        .expect("mark missingHistoryUserMsgIds");
+    let meta_ops = vec![
+        set_doc_meta_field(&doc_id, "missingHistoryUserMsgIds", wire_val(&json!({ "u-missing-meta": true }))),
+        set_doc_meta_field(&doc_id, "steerTurnStatuses", wire_val(&json!({ "u-steer": "pending" }))),
+    ];
+    ns.meta().batch(meta_ops, None).await.expect("mark meta retry fields");
 
     let retry = |id: &str| {
         let rt = Arc::clone(&runtime);
@@ -1915,7 +1895,7 @@ fn retry_pending_input_and_forget_pending_input_roost_all_six_states() {
         &ns5,
         &ws5,
         &sid5,
-        &e2ee5.writer_seed_b64(),
+        &e2ee5.owner_b64(),
         &STANDARD.encode(json!(["message", "u-local-outbox", "primary"]).to_string()),
         Vec::new(),
         &msg_envelope(
@@ -1978,7 +1958,7 @@ fn workspace_revocation_drop_namespace_wipes_roost_sqlite_and_preserves_seed() {
     e2ee.set_encrypted(&ws, unlocked_state(&ws));
     let ns = client.namespace(&ws.0, encrypted_ns_config(&ws));
     seal_primary(
-        &ns, &ws, &sid, &e2ee.writer_seed_b64(), "u-secret",
+        &ns, &ws, &sid, &e2ee.owner_b64(), "u-secret",
         json!({ "id": "u-secret", "role": "user", "status": "pending", "items": [{ "type": "text", "text": "CANARY_SECRET_REVOKED" }] }),
     )
     .await;

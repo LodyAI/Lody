@@ -6,6 +6,7 @@ import {
 } from '@lody/shared';
 import type { ConversationRange, ConversationView } from '@/lib/conversation-view';
 import { getTextSearchBlockId } from '@/lib/session-chat-search';
+import { MARKDOWN_DOM } from './markdown-selection-copy';
 import { extractMarkdownPlainText } from './message-quote-markdown';
 
 export type QuoteSourceCandidate = {
@@ -375,7 +376,11 @@ function nearestBlockAncestor(node: Node, root: HTMLElement): Element {
   let current: Element | null =
     node.nodeType === Node.ELEMENT_NODE ? (node as Element) : node.parentElement;
   while (current && current !== root) {
-    if (BLOCK_TAGS.has(current.tagName) || current.hasAttribute('data-markdown-code-line')) {
+    if (
+      BLOCK_TAGS.has(current.tagName) ||
+      current.hasAttribute(MARKDOWN_DOM.codeLineAttr) ||
+      current.hasAttribute(MARKDOWN_DOM.diffLineAttr)
+    ) {
       return current;
     }
     current = current.parentElement;

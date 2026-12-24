@@ -1,6 +1,6 @@
 # 静态对话分享
 
-Status: draft
+Status: approved · [批准记录](../.agents/notes/implemented/architecture/2026-10-28-e2ee-spec-approval.zh.md#2026-12-23-的已实现状态)
 Translation: current
 
 [English](session-sharing.md)
@@ -154,13 +154,13 @@ Agent 访问最多 24 小时，且不超过版本可读期或分享撤销/重置
 
 ## 实现状态与证据
 
-当前仍是未发布、未完全验收的破坏性切换。可移植包、导出器、客户端及管理界面已在本地实现。
+可移植包、导出器、客户端及管理界面已实现。
 匿名读取器固定部署，不订阅 Loro，展示 opened-by 树、子 Tab 和侧对话；Markdown 按需生成，
 应用和访客共享省略提示。原始远程图片不加载；类型明确的附件使用 manifest，未映射资源引用无下载权限。
 MCP 经可空 cloud port 提交意图，应用显示规范请求并在最终确认时锁定选择集合；未完成部署可见且可放弃。
 类型明确的资源会复制，任意 Markdown/ACP URI 保留为文本，确认前披露，绝不用工作区权限读取。
 生产构建浏览器检查覆盖布局、固定版本、凭据变化、撤销和惰性媒体；服务集成独立验证，
-此处不声称完成托管部署或原生设备验收。
+托管分享已在生产环境上线（owner 于 2026-12-23 确认），此处不声称完成原生设备验收。
 
 对话头部以只读方式读取同一条管理记录来说明发布状态；该读取受能力开关约束，
 本地构建不会发出这个请求。
@@ -169,4 +169,6 @@ MCP 经可空 cloud port 提交意图，应用显示规范请求并在最终确�
 [导出器](../packages/shared/src/session-share-export.ts)、
 [管理 DTO](../packages/cloud-api/src/session-sharing.ts)、
 [设置界面](../packages/components/src/components/settings/share-management-setting.tsx)。
-仅凭本公开仓库无法证明服务授权和部署验收。本修订尚无已链接的人类 Spec 批准。
+分享是静态副本，不是对源数据流的授权
+（[决策](../.agents/notes/implemented/architecture/2026-09-12-static-session-sharing.zh.md)）。
+仅凭本公开仓库无法验证服务授权。

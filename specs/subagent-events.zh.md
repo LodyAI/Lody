@@ -7,7 +7,7 @@ Translation: current
 
 Agent 委派任务后，用户应能看到子 agent 的状态，以及 provider 实际提供的执行细节。
 没有文本通道的运行中任务，不应显示得像流式输出故障。本草案描述目标契约；
-Codex 已经用户实测确认，正在接入其余 builtin 扩展，不承诺所有 provider 都有相同输出能力。
+Codex 已经用户实测确认，其余 builtin 扩展的源码也已接入，不承诺所有 provider 都有相同输出能力。
 
 ## 职责与传输
 
@@ -130,7 +130,7 @@ unknown，不把新执行并入旧执行。映射持久化是后续实现工作�
 
 宿主在首次将执行绑定到发起它的父工具/turn 时捕获归属，不在 flush 时读取当前 turn。
 无法确认归属时保持待解析/不完整，不随意挂靠。父 prompt 返回不代表子执行完成。
-保留各 provider 现有 prompt 完成契约，本提案不新增后台调度器。
+保留各 provider 现有 prompt 完成契约，本契约不新增后台调度器。
 
 接收的任务状态和内容通过现有 SessionMirror / HistoryWriter 唯一写入者保存。
 与根会话工具历史一致，丢弃子工具内容中的 ACP 图片块和内嵌图片 blob resource；
@@ -169,7 +169,8 @@ provider metadata 不再作为另一份 transcript 保存。模式切换的 raw 
 UI 消费者，离线仍可阅读已存 transcript。旧历史不重写。Claude、Grok、DSH、
 Kimi、Pi 在 Codex 验证后复用该载体；每个 run 按原生可观察能力声明支持程度。
 Kimi、Pi 仍是隔离的托管 runtime，源码接入不等于发布并更新带校验和的产物。
-规范 run 的取消和补拉控制仍不启用。
+Agent 声明 Core `subagents.cancel`（如 DSH），或以原生 ACP v2 子会话提供该执行（如 Claude）时，
+任务弹窗可以取消单个 run；其他 agent 不提供单个 run 取消。
 
 重点审阅：是否接受 Core envelope，而非宿主直接消费原生子会话；是否接受一个 Lody
 会话内的多 run transcript；是否接受按真实能力降级，而不承诺所有 provider 输出一致。
@@ -186,7 +187,7 @@ fork 或派发控件。
 ## 证据与验证限制
 
 Provider 事件清单与理由见
-[提案 Note](../.agents/notes/proposed/architecture/2026-09-26-subagent-events.zh.md)。
+[决策 Note](../.agents/notes/implemented/architecture/2026-09-26-subagent-events.zh.md)。
 Codex 合成测试覆盖路由、授权、嵌套/复用执行、终态竞态和跨轮次持久化，用户已
 确认 Codex 可用；其他 provider 仍需在源码及 runtime 上线后各自实测。
 首版存储保留文本、思考、工具和计划；非文本消息块会将

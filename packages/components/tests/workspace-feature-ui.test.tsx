@@ -305,11 +305,11 @@ it('shares a scheduled draft through observer replacement and preserves it after
     return (
       <div data-observer={label}>
         <output>
-          {state.at ?? 'empty'}:{String(state.saving)}
+          {state.at ?? 'empty'}:{String(state.saving)}:{state.repeat?.every ?? 'once'}
         </output>
         <button
           onClick={() => {
-            state.apply(at);
+            state.apply({ at, repeat: { every: 3, unit: 'days' } });
             state.setSaving(true);
           }}
         >
@@ -334,18 +334,18 @@ it('shares a scheduled draft through observer replacement and preserves it after
     container.querySelector<HTMLButtonElement>('[data-observer="first"] button')!.click()
   );
   expect([...container.querySelectorAll('output')].map((node) => node.textContent)).toEqual([
-    `${at}:true`,
-    `${at}:true`,
+    `${at}:true:3`,
+    `${at}:true:3`,
   ]);
   await renderObservers(false, true);
   await renderObservers(true, true);
   expect([...container.querySelectorAll('output')].map((node) => node.textContent)).toEqual([
-    `${at}:true`,
-    `${at}:true`,
+    `${at}:true:3`,
+    `${at}:true:3`,
   ]);
   await renderObservers(false, false);
   await renderObservers(true, false);
-  expect(container.querySelector('output')!.textContent).toBe(`${at}:false`);
+  expect(container.querySelector('output')!.textContent).toBe(`${at}:false:3`);
 });
 
 it('enables scheduled messages on a hosted Cloud Machine owned by a workspace service account while blocking unowned private machines', async () => {

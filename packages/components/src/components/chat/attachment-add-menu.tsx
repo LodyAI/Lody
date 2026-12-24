@@ -1,5 +1,3 @@
-import { colors } from '@lody/ui/tokens/colors.stylex';
-import { popup } from '@lody/ui/popup/popup.tokens.stylex';
 import { WorkspaceFeatureReasonText } from '@/components/workspace-feature-notice';
 import { useWorkspaceFeatureReason } from '@/hooks/use-workspace-feature';
 import { useRef, useState } from 'react';
@@ -12,10 +10,11 @@ import {
   type McpServerId,
   type WorkspaceMcpServerMeta,
 } from '@lody/shared';
-import { Button } from '@lody/ui/button';
 import { button } from '@lody/ui/button/button.tokens.stylex';
 import { Tooltip } from '@lody/ui/tooltip';
 import { Menu } from '@/ui/menu';
+import { ComposerFooterTrigger } from '@/components/shared/composer-footer-trigger';
+import { composerSurface } from '@/components/shared/composer-surface';
 import { MCP_TRANSPORT_LABELS } from '@/components/shared/mcp-transport';
 import { McpAvailabilityDot, mcpAvailabilityTone } from '@/components/settings/mcp-machine-access';
 import { summarizeMcpSelection, type McpAvailability } from '@/components/settings/mcp-row-state';
@@ -86,15 +85,6 @@ const enterFromLeft = stylex.keyframes({
 });
 
 const styles = stylex.create({
-  trigger: {
-    [button.ghostHover]: popup.highlight,
-    backgroundColor: {
-      default: null,
-      ':is([data-popup-open], [data-state="open"])': popup.highlight,
-    },
-    color: { default: null, ':is([data-popup-open], [data-state="open"])': colors.label },
-  },
-  sheetTrigger: { borderRadius: 'calc(infinity * 1px)' },
   item: { cursor: 'pointer' },
   itemMobile: {
     gap: 'calc(var(--spacing) * 2.5)',
@@ -123,8 +113,8 @@ const styles = stylex.create({
     animationDirection: 'normal',
     animationFillMode: 'none',
   },
-  plusLarge: { width: themeSpace[6], height: themeSpace[6] },
-  plusSmall: { width: themeSpace[4], height: themeSpace[4] },
+  largeTrigger: { [button.iconSize]: themeSpace[6] },
+  plusLarge: { width: themeSpace[6], height: themeSpace[6], flexShrink: 0 },
   chevron: {
     width: themeSpace[4],
     height: themeSpace[4],
@@ -270,9 +260,11 @@ export function AttachmentAddMenu({
     return null;
   }
 
-  const triggerSize =
-    !isLanding && isMobile ? 'calc(var(--spacing) * 9)' : 'calc(var(--spacing) * 7)';
-  const plusClassName = stylex.props(isMobile ? styles.plusLarge : styles.plusSmall).className;
+  const triggerSize = !isLanding && isMobile ? 'large' : 'small';
+  const plusGlyphProps = stylex.props(
+    triggerSize === 'large' ? styles.plusLarge : composerSurface.glyph16
+  );
+  const menuGlyphProps = stylex.props(composerSurface.glyph16);
   const selectedCount = mcp
     ? mcp.selectedIds.filter((id) => mcpServers.some((server) => server.id === id)).length
     : 0;
@@ -285,7 +277,7 @@ export function AttachmentAddMenu({
   const scheduleDisabled = Boolean(scheduleFeatureReason || scheduleDisabledReason);
   const scheduleItem = onScheduleSend ? (
     <Menu.Item
-      icon={Clock}
+      icon={<Clock {...menuGlyphProps} strokeWidth={1.5} aria-hidden="true" />}
       onClick={onScheduleSend}
       disabled={scheduleDisabled}
       xstyle={[styles.item, isMobile && styles.itemMobile]}
@@ -326,33 +318,19 @@ export function AttachmentAddMenu({
       }}
     >
       <Menu.Trigger
+        disabled={disabled}
+        aria-label={triggerLabel}
         render={
-          <Button
-            type="button"
+          <ComposerFooterTrigger
             variant={isSheet ? 'secondary' : 'ghost'}
+            size={triggerSize}
+            shape={isSheet ? 'pill' : 'default'}
             icon
-            disabled={disabled}
-            aria-label={triggerLabel}
-            width={triggerSize}
-            height={triggerSize}
-            xstyle={[styles.trigger, isSheet && styles.sheetTrigger]}
-          >
-            <Plus strokeWidth={1.5} className={plusClassName} />
-          </Button>
+            xstyle={triggerSize === 'large' && styles.largeTrigger}
+          />
         }
       >
-        <Button
-          type="button"
-          variant={isSheet ? 'secondary' : 'ghost'}
-          icon
-          disabled={disabled}
-          aria-label={triggerLabel}
-          width={triggerSize}
-          height={triggerSize}
-          xstyle={[styles.trigger, isSheet && styles.sheetTrigger]}
-        >
-          <Plus strokeWidth={1.5} className={plusClassName} />
-        </Button>
+        <Plus strokeWidth={1.5} {...plusGlyphProps} aria-hidden="true" />
       </Menu.Trigger>
       <Menu.Content
         align="start"
@@ -373,7 +351,7 @@ export function AttachmentAddMenu({
               xstyle={[styles.item, isMobile && styles.itemMobile, styles.back]}
               closeOnClick={false}
               onClick={() => setView('root')}
-              icon={ChevronLeft}
+              icon={<ChevronLeft {...menuGlyphProps} strokeWidth={1.5} aria-hidden="true" />}
             >
               {t('session.mcp.title')}
             </Menu.Item>
@@ -391,7 +369,7 @@ export function AttachmentAddMenu({
                 disabled={attachmentDisabled || !!attachmentFeatureReason}
                 title={attachmentFeatureReason}
                 xstyle={[styles.item, isMobile && styles.itemMobile]}
-                icon={Paperclip}
+                icon={<Paperclip {...menuGlyphProps} strokeWidth={1.5} aria-hidden="true" />}
               >
                 {attachmentFeatureReason ? (
                   <WorkspaceFeatureReasonText reason={attachmentFeatureReason} />
@@ -410,9 +388,13 @@ export function AttachmentAddMenu({
                     disabled={mcp.disabled}
                     closeOnClick={false}
                     onClick={() => setView('mcp')}
-                    icon={Plug}
+                    icon={<Plug {...menuGlyphProps} strokeWidth={1.5} aria-hidden="true" />}
                     endContent={
-                      <ChevronRight {...stylex.props(styles.chevron)} aria-hidden="true" />
+                      <ChevronRight
+                        {...stylex.props(styles.chevron)}
+                        strokeWidth={1.5}
+                        aria-hidden="true"
+                      />
                     }
                   >
                     {mcpLabel}
@@ -422,7 +404,7 @@ export function AttachmentAddMenu({
                     <Menu.SubmenuTrigger
                       xstyle={[styles.item, isMobile && styles.itemMobile]}
                       disabled={mcp.disabled}
-                      icon={Plug}
+                      icon={<Plug {...menuGlyphProps} strokeWidth={1.5} aria-hidden="true" />}
                     >
                       {mcpLabel}
                     </Menu.SubmenuTrigger>
@@ -619,7 +601,13 @@ function McpServerItems({ mcp, isMobile }: { mcp: AttachmentAddMenuMcp; isMobile
         <>
           <Menu.Separator />
           <Menu.Item
-            icon={Settings2}
+            icon={
+              <Settings2
+                {...stylex.props(composerSurface.glyph16)}
+                strokeWidth={1.5}
+                aria-hidden="true"
+              />
+            }
             xstyle={[styles.item, isMobile && styles.itemMobile]}
             onClick={mcp.onManageMcp}
           >

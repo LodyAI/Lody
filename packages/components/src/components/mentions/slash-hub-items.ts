@@ -35,7 +35,10 @@ import {
   User,
   Zap,
 } from 'lucide-react';
-import type { MentionCandidate, MentionCategorySources } from '@/components/mentions/mention-registry';
+import type {
+  MentionCandidate,
+  MentionCategorySources,
+} from '@/components/mentions/mention-registry';
 import type { AcpSessionSelectOption } from '@/components/shared/acp-session-select';
 import { summarizeMachineResources } from '@/components/shared/machine-resource-summary';
 import {
@@ -61,10 +64,8 @@ import {
   type QuotaTone,
 } from '@/lib/session-usage';
 import type { SlashHubScope, StaticSlashHubScope } from '@/lib/slash-hub-trigger';
-import {
-  buildSessionActionCatalog,
-  type SessionActionCatalog,
-} from './slash-hub-session-actions';
+import { getSlashHubUsageKey, type SlashHubUsageScores } from '@/lib/slash-hub-usage';
+import { buildSessionActionCatalog, type SessionActionCatalog } from './slash-hub-session-actions';
 import type {
   SlashHubAgentOption,
   SlashHubCloudMachinePower,
@@ -185,7 +186,9 @@ function formatCompactMachineHeaderResources(
       parts.push(`RAM ${summary.memText}`);
     }
     if (summary.disk) {
-      parts.push(`Disk ${summary.disk.freeText} ${t('chat.machineSelector.diskFreeSuffix', 'free')}`);
+      parts.push(
+        `Disk ${summary.disk.freeText} ${t('chat.machineSelector.diskFreeSuffix', 'free')}`
+      );
     }
   }
   return parts.length > 0 ? parts.join(' · ') : null;
@@ -246,10 +249,7 @@ function formatAgentRowDesc(
   return { text: plan ?? undefined, tone: 'normal' };
 }
 
-function formatMcpSummaryDesc(
-  mcp: NonNullable<SlashHubController['mcp']>,
-  t: TFunction
-): string {
+function formatMcpSummaryDesc(mcp: NonNullable<SlashHubController['mcp']>, t: TFunction): string {
   if (mcp.followDefault?.active) {
     return mcp.followDefault.detail
       ? `${t('slashHub.mcp.followDefault', 'Follow default')} · ${mcp.followDefault.detail}`
@@ -434,10 +434,35 @@ function rankMenuItem(item: SlashHubMenuItem, rawQuery: string): SlashMatchRank 
   return compareSlashMatchRanks(base, keywordRank) <= 0 ? base : keywordRank;
 }
 
+/**
+ * Pick frequency reorders rows only within one match tier, so the strict tier
+ * order of `rankSlashMatch` (exact, prefix, word prefix, substring, fuzzy,
+ * description) still holds. Among exact matches an ACP command leads however
+ * often a same-named local item is picked: a typed `/status` stays the agent's.
+ */
+function compareRanksWithUsage(
+  a: { item: SlashHubMenuItem; rank: SlashMatchRank },
+  b: { item: SlashHubMenuItem; rank: SlashMatchRank },
+  usageScores: SlashHubUsageScores | undefined
+): number {
+  if (a.rank.tier !== b.rank.tier) return a.rank.tier - b.rank.tier;
+  if (a.rank.tier === 0) {
+    const commandOrder = Number(b.item.kind === 'command') - Number(a.item.kind === 'command');
+    if (commandOrder !== 0) return commandOrder;
+  }
+  if (usageScores) {
+    const usageOrder =
+      (usageScores.get(getSlashHubUsageKey(b.item.id)) ?? 0) -
+      (usageScores.get(getSlashHubUsageKey(a.item.id)) ?? 0);
+    if (usageOrder !== 0) return usageOrder;
+  }
+  return compareSlashMatchRanks(a.rank, b.rank);
+}
+
 function filterAndRankItems(
   items: readonly SlashHubMenuItem[],
   rawQuery: string,
-  options?: { disabledLast?: 'always' | 'on-search' }
+  options?: { disabledLast?: 'always' | 'on-search'; usageScores?: SlashHubUsageScores }
 ): SlashHubMenuItem[] {
   const disabledLast = options?.disabledLast;
   const term = normalizeSlashSearchTerm(rawQuery);
@@ -457,7 +482,7 @@ function filterAndRankItems(
         const disabledOrder = Number(Boolean(a.item.disabled)) - Number(Boolean(b.item.disabled));
         if (disabledOrder !== 0) return disabledOrder;
       }
-      return compareSlashMatchRanks(a.rank, b.rank) || a.idx - b.idx;
+      return compareRanksWithUsage(a, b, options?.usageScores) || a.idx - b.idx;
     })
     .map((entry) => entry.item);
 }
@@ -471,11 +496,15 @@ function buildScopeView(
     headerRight?: string | null;
     disabledLast?: 'always' | 'on-search';
     skipFilter?: boolean;
+    usageScores?: SlashHubUsageScores;
   }
 ): SlashHubViewResult {
   const items = options?.skipFilter
     ? [...rawItems]
-    : filterAndRankItems(rawItems, rawQuery, { disabledLast: options?.disabledLast });
+    : filterAndRankItems(rawItems, rawQuery, {
+        disabledLast: options?.disabledLast,
+        usageScores: options?.usageScores,
+      });
   return {
     scope,
     title,
@@ -702,7 +731,8 @@ const SCOPE_RESOLVERS: Record<StaticSlashHubScope, ScopeResolver> = {
     },
     rootValueSearch: {
       label: ({ t }) => t('slashHub.root.machine', 'Machine'),
-      enabled: ({ controller }) => controller.surface === 'new-chat' && Boolean(controller.machines),
+      enabled: ({ controller }) =>
+        controller.surface === 'new-chat' && Boolean(controller.machines),
     },
     getItems: ({ controller, t }) => {
       const opts = controller.surface === 'new-chat' ? (controller.machines?.options ?? []) : [];
@@ -816,7 +846,8 @@ const SCOPE_RESOLVERS: Record<StaticSlashHubScope, ScopeResolver> = {
     title: ({ t }) => t('slashHub.root.permission', 'Permission'),
     rootValueSearch: {
       label: ({ t }) => t('slashHub.root.permission', 'Permission'),
-      enabled: ({ controller }) => Boolean(controller.permission && !controller.permission.lockedByRole),
+      enabled: ({ controller }) =>
+        Boolean(controller.permission && !controller.permission.lockedByRole),
     },
     getItems: ({ controller }) =>
       buildAcpSelectOptionItems({
@@ -899,7 +930,11 @@ const SCOPE_RESOLVERS: Record<StaticSlashHubScope, ScopeResolver> = {
   fork: {
     title: ({ t }) => t('sessions.forkSession', 'Fork session'),
     onEnter: (controller) => {
-      if (controller.surface === 'session' && controller.sessionActions && !controller.sessionActions.isArchived) {
+      if (
+        controller.surface === 'session' &&
+        controller.sessionActions &&
+        !controller.sessionActions.isArchived
+      ) {
         controller.sessionActions.fork?.onPrepare?.();
       }
     },
@@ -1000,7 +1035,9 @@ const SCOPE_RESOLVERS: Record<StaticSlashHubScope, ScopeResolver> = {
           description: detail || undefined,
           icon: Plug,
           selected: isSelected,
-          trailingText: isSelected ? t('slashHub.toggle.on', 'On') : t('slashHub.toggle.off', 'Off'),
+          trailingText: isSelected
+            ? t('slashHub.toggle.on', 'On')
+            : t('slashHub.toggle.off', 'Off'),
           keepOpenOnEnter: true,
           isConfigMutation: true,
           onExecute: () => {
@@ -1079,7 +1116,10 @@ function buildRootItems({
   };
 
   const pushAgentItem = () => {
-    if (controller.agent && (controller.agent.options.length > 0 || controller.agent.currentConfig)) {
+    if (
+      controller.agent &&
+      (controller.agent.options.length > 0 || controller.agent.currentConfig)
+    ) {
       const selectedAgentOpt = controller.agent.options.find((opt) => opt.selected);
       const weekly = selectedAgentOpt?.quotaSummary?.weekly ?? controller.usage?.summary?.weekly;
       items.push({
@@ -1437,6 +1477,7 @@ export function resolveSlashHubView({
   availableCommands,
   promptShortcutSource,
   hasBodyText,
+  usageScores,
   t,
 }: {
   scope: SlashHubScope | null;
@@ -1445,6 +1486,8 @@ export function resolveSlashHubView({
   availableCommands?: readonly AcpCommandSummary[];
   promptShortcutSource?: MentionCategorySources['promptShortcut'];
   hasBodyText: boolean;
+  /** Decayed pick counts from `lib/slash-hub-usage.ts`; typed queries rank by them within a match tier. */
+  usageScores?: SlashHubUsageScores;
   t: TFunction;
 }): SlashHubViewResult {
   const term = normalizeSlashSearchTerm(query);
@@ -1476,7 +1519,7 @@ export function resolveSlashHubView({
         locked: Boolean(dyn?.locked),
         onSelect: (value) => dyn?.onSelect(value),
       });
-      return buildScopeView(scope, dyn?.label ?? configId, rawItems, query);
+      return buildScopeView(scope, dyn?.label ?? configId, rawItems, query, { usageScores });
     }
 
     const resolver = SCOPE_RESOLVERS[scope as StaticSlashHubScope];
@@ -1484,6 +1527,7 @@ export function resolveSlashHubView({
       headerRight: resolver.headerRight?.(ctx),
       disabledLast: resolver.disabledLast,
       skipFilter: resolver.skipFilter,
+      usageScores,
     });
   }
 
@@ -1567,7 +1611,7 @@ export function resolveSlashHubView({
   scored.sort(
     (a, b) =>
       Number(Boolean(a.item.disabled)) - Number(Boolean(b.item.disabled)) ||
-      compareSlashMatchRanks(a.rank, b.rank) ||
+      compareRanksWithUsage(a, b, usageScores) ||
       a.order - b.order
   );
 

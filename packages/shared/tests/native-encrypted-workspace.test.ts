@@ -48,14 +48,17 @@ import { Flock } from '@loro-dev/flock-wasm';
 import { nativeFlockDocIds } from '../src/native-workspace-meta-ipc';
 import {
   attachNativeEncryptedWorkspace,
+  finishNativeWipe,
   NATIVE_CONTENT_REMOTE_ID,
   nativeEncryptedPendingUpload,
   nativeLocalIdentities,
   nativePendingWipeMarker,
   removeNativeLocalIdentity,
+  wipeNativeNamespace,
   type NativeEncryptedWorkspace,
   type NativePendingWipe,
 } from '../src/node/native-encrypted-workspace';
+import { snapshotNativeNamespace } from './fixtures/native-namespace-file';
 import { createLoroStreamUrl, getLoroStreamIdForDocId, type WorkspaceId } from '../src';
 import { isNativeLoroStreamsWebSocketEnabled } from '../src/loro-streams-websocket';
 import { ExternalMetadataNotCommittedError, LoroRepo, type JsonObject } from 'loro-repo';
@@ -667,6 +670,7 @@ describe('native encrypted workspace', () => {
     const nsFile = join(a.dataDir, 'namespaces', `ns_${Buffer.from(ws).toString('hex')}.sqlite3`);
     expect(existsSync(nsFile)).toBe(true);
 
+    const expectWiped = snapshotNativeNamespace(a.dataDir, ws);
     hostBlocked = true;
     process.kill(await hostPid(a.dataDir), 'SIGKILL');
     await expect.poll(() => a.client.connectionState, { timeout: 30_000 }).not.toBe('connected');
@@ -675,7 +679,7 @@ describe('native encrypted workspace', () => {
 
     hostBlocked = false;
     await expect.poll(() => marker.read(), { timeout: 60_000 }).toBe(false);
-    expect(existsSync(nsFile)).toBe(false);
+    expectWiped();
   }, 90_000);
 
   it('revoking the personal device while the machine stays current retires only its writer; the daemon keeps uploading', async () => {
@@ -714,8 +718,9 @@ describe('native encrypted workspace', () => {
     await write(daemon.client, 'before-revocation');
     await daemon.client.keyringSetSealEpoch(ws, 0);
 
+    const expectWiped = snapshotNativeNamespace(daemon.dataDir, ws);
     await revoke(daemon, wd, new Set());
-    expect(existsSync(namespaceFile(daemon.dataDir))).toBe(false);
+    expectWiped();
     await expect(daemon.client.keyringSetSealEpoch(ws, 0)).rejects.toThrow();
     expect(await nativeLocalIdentities(daemon.dataDir, ws).list()).toEqual([]);
     expect(await nativePendingWipeMarker(daemon.dataDir, ws).read()).toBe(false);
@@ -731,6 +736,7 @@ describe('native encrypted workspace', () => {
     await write(daemon.client, 'before-removal');
     expect(existsSync(namespaceFile(daemon.dataDir))).toBe(true);
 
+    const expectWiped = snapshotNativeNamespace(daemon.dataDir, ws);
     await removeNativeLocalIdentity({
       workspaceId: ws,
       reason: 'member_removed',
@@ -740,7 +746,7 @@ describe('native encrypted workspace', () => {
       connect: async () => ({ client: main.client }),
     });
     expect(await nativePendingWipeMarker(daemon.dataDir, ws).read()).toBe(false);
-    expect(existsSync(namespaceFile(daemon.dataDir))).toBe(false);
+    expectWiped();
   }, 60_000);
 
   it('attach waits for initial live-room setup so a subsequent cross-connection wipe cannot be resurrected by in-flight createRoom', async () => {
@@ -792,6 +798,7 @@ describe('native encrypted workspace', () => {
       await write(daemon.client, 'before-removal');
       expect(existsSync(namespaceFile(daemon.dataDir))).toBe(true);
 
+      const expectWiped = snapshotNativeNamespace(daemon.dataDir, ws);
       await removeNativeLocalIdentity({
         workspaceId: ws,
         reason: 'member_removed',
@@ -802,7 +809,7 @@ describe('native encrypted workspace', () => {
       });
       expect(createRoomAfterAttach).toBe(0);
       expect(await nativePendingWipeMarker(daemon.dataDir, ws).read()).toBe(false);
-      expect(existsSync(namespaceFile(daemon.dataDir))).toBe(false);
+      expectWiped();
     } finally {
       releaseDelayedRoom();
       (
@@ -822,6 +829,7 @@ describe('native encrypted workspace', () => {
     await write(main.client, 'before-revocation');
     expect(existsSync(namespaceFile(main.dataDir))).toBe(true);
 
+    const expectWiped = snapshotNativeNamespace(main.dataDir, ws);
     hostBlocked = true;
     process.kill(await hostPid(main.dataDir), 'SIGKILL');
     await expect.poll(() => main.client.connectionState, { timeout: 30_000 }).not.toBe('connected');
@@ -831,7 +839,7 @@ describe('native encrypted workspace', () => {
 
     hostBlocked = false;
     await expect.poll(() => marker.read(), { timeout: 60_000 }).toBe(false);
-    expect(existsSync(namespaceFile(main.dataDir))).toBe(false);
+    expectWiped();
   }, 90_000);
 
   it('reinstalls keys after the host restarts, and finishes a pending wipe before reopening', async () => {
@@ -1680,12 +1688,12 @@ describe("a desktop's legacy backlog on the native engine", () => {
     expect(await nativeSupportsRoost(clientA)).toBe(true);
 
     const roostRoom = { kind: 'roost_stream' as const, id: `${ws}:sh:sess-enc-roost-1` };
-    const roostSeed = new Uint8Array(32).fill(0x52);
+    const roostOwner = { ownerId: new Uint8Array(32).fill(0x52) };
     await clientA.createRoom(ws, roostRoom, 'encrypted');
     const first = await clientA.roostWriteBatch(
       ws,
       roostRoom,
-      roostSeed,
+      roostOwner,
       [{ kind: 'create', contentJson: JSON.stringify({ msg: 'enc-before-ipc-drop' }) }],
       nativeWriteOptions(clientA, ws)
     );
@@ -1720,7 +1728,7 @@ describe("a desktop's legacy backlog on the native engine", () => {
     const second = await clientA.roostWriteBatch(
       ws,
       roostRoom,
-      roostSeed,
+      roostOwner,
       [{ kind: 'create', contentJson: JSON.stringify({ msg: 'enc-after-ipc-recovery' }) }],
       nativeWriteOptions(clientA, ws)
     );
@@ -2045,7 +2053,7 @@ describe("a desktop's legacy backlog on the native engine", () => {
     const created = await rc.roostWriteBatch(
       offlineWs,
       localRoom,
-      new Uint8Array(32).fill(0x55),
+      { ownerId: new Uint8Array(32).fill(0x55) },
       [{ kind: 'create', contentJson: JSON.stringify({ msg: 'offline-encrypted-write' }) }],
       nativeWriteOptions(d.client, offlineWs)
     );
@@ -2771,5 +2779,130 @@ describe("a desktop's legacy backlog on the native engine", () => {
     } finally {
       vi.useRealTimers();
     }
+  });
+});
+
+/**
+ * The engine answers `NAMESPACE_DROP_BUSY` only after its own ten-second limit, so
+ * these script that reply on a connection that stays up.
+ */
+describe('a wipe the engine cannot finish yet', () => {
+  function busyWipe() {
+    const drops: { succeed: () => void; refuse: () => void }[] = [];
+    let dropSent = () => {};
+    const stateListeners = new Set<(state: string) => void>();
+    let finisherStopped!: () => void;
+    const stopped = new Promise<void>((resolve) => (finisherStopped = resolve));
+    const client = {
+      connectionState: 'connected',
+      removeRemote: async () => {},
+      dropNamespace: () =>
+        new Promise<void>((resolve, reject) => {
+          drops.push({
+            succeed: resolve,
+            refuse: () =>
+              reject(new RepoRpcError('storage', 'NAMESPACE_DROP_BUSY: namespace is still in use')),
+          });
+          dropSent();
+        }),
+      onConnectionStateChange: (listener: (state: string) => void) => {
+        stateListeners.add(listener);
+        return () => {
+          stateListeners.delete(listener);
+          finisherStopped();
+        };
+      },
+    };
+    const retries: (() => void)[] = [];
+    let retryScheduled = () => {};
+    const pendingWipe = memoryWipe();
+    const options = {
+      client: client as unknown as RepoClient,
+      workspaceId: ws,
+      pendingWipe,
+      identities: nativeLocalIdentities(join(tmpdir(), 'lody-never-created'), ws),
+      scheduleRetry: (retry: () => void) => {
+        retries.push(retry);
+        retryScheduled();
+        return () => {};
+      },
+    };
+    const nextDrop = () => new Promise<void>((resolve) => (dropSent = resolve));
+    /** The first attempt, refused. */
+    const startRefused = async () => {
+      const sent = nextDrop();
+      const wipe = wipeNativeNamespace(options);
+      await sent;
+      drops[0]!.refuse();
+      await expect(wipe).rejects.toThrow('NAMESPACE_DROP_BUSY');
+    };
+    return {
+      options,
+      client,
+      drops,
+      retries,
+      pendingWipe,
+      stopped,
+      nextDrop,
+      nextRetry: () => new Promise<void>((resolve) => (retryScheduled = resolve)),
+      startRefused,
+    };
+  }
+
+  it('is retried until the drop succeeds, without waiting for a reconnect', async () => {
+    const w = busyWipe();
+    await w.startRefused();
+    expect(w.retries).toHaveLength(1);
+
+    let sent = w.nextDrop();
+    w.retries[0]!();
+    await sent;
+    const rescheduled = w.nextRetry();
+    w.drops[1]!.refuse();
+    await rescheduled;
+    expect(w.pendingWipe.pending).toBe(true);
+
+    sent = w.nextDrop();
+    w.retries[1]!();
+    await sent;
+    w.drops[2]!.succeed();
+    await w.stopped;
+    expect(w.pendingWipe.pending).toBe(false);
+    expect(w.retries).toHaveLength(2);
+  });
+
+  it('runs one attempt at a time, and leaves a namespace alone once another attempt wiped it', async () => {
+    const w = busyWipe();
+    await w.startRefused();
+    let sent = w.nextDrop();
+    w.retries[0]!();
+    await sent;
+
+    /** A new pairing attaches while the retry is under way: attach finishes the wipe first. */
+    const attaching = finishNativeWipe(w.options);
+    await new Promise((resolve) => setImmediate(resolve));
+    expect(w.drops).toHaveLength(2);
+    sent = w.nextDrop();
+    const rescheduled = w.nextRetry();
+    w.drops[1]!.refuse();
+    await Promise.all([sent, rescheduled]);
+    w.drops[2]!.succeed();
+    await attaching;
+
+    /** What the new pairing writes from here on must survive the still scheduled retry. */
+    w.retries[1]!();
+    await new Promise((resolve) => setImmediate(resolve));
+    expect(w.drops).toHaveLength(3);
+    await w.stopped;
+  });
+
+  it('stops retrying once the client is closed', async () => {
+    const w = busyWipe();
+    await w.startRefused();
+    w.client.connectionState = 'closed';
+    w.retries[0]!();
+    await w.stopped;
+    expect(w.drops).toHaveLength(1);
+    expect(w.pendingWipe.pending).toBe(true);
   });
 });

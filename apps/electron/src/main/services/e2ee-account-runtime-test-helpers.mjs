@@ -294,7 +294,9 @@ function loadSync(relative, dependencies, console = globalThis.console, env = {}
                                                     )
                                                   : id === '../../services/e2ee-open-key-round.mjs'
                                                     ? { makeDesktopOpenKeyRound }
-                                                    : requireFromSource(id)
+                                                    : id === '../../app-language'
+                                                      ? { translateAppText: (key) => key }
+                                                      : requireFromSource(id)
   })
   return exports
 }
@@ -344,7 +346,8 @@ async function account(options = {}) {
       },
       '../ipc/ipc-service-deps': {
         getIpcServiceDeps: () => ({
-          authService: auth
+          authService: auth,
+          ...(options.appServerRuntime ? { appServerRuntime: options.appServerRuntime } : {})
         })
       },
       ...(options.nativeWorkspaces
@@ -1931,7 +1934,12 @@ async function rotatedTeam(t, latency, { beforeRotate } = {}) {
   await f.approver.open('team')
   const joined = async (joiner, submitted, accountId) => {
     await f.approver.memberJoinRequests('team')
-    await f.approver.approveMemberJoin('team', submitted.requestId, 'explicit')
+    await f.approver.approveMemberJoin(
+      'team',
+      submitted.requestId,
+      'explicit',
+      submitted.keyPackageHex
+    )
     await f.approver.keyDeliveryIdle('acc1', 'team')
     let claimed = await joiner.claimMemberJoin('team', submitted.requestId)
     for (let attempt = 0; !claimed.ready && attempt < 3; attempt++)

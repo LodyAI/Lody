@@ -758,13 +758,13 @@ function buildDemoUpdatedItems(
 export const Default: Story = {
   render: (args) => <WithProjectsLayout {...args} />,
   args: {
-    workspaceName: 'Loro',
+    workspaceName: 'Lody',
     userEmail: 'zixuan@loro.dev',
     repoSections: [],
     chats: [],
     workspaces: [
-      { id: 'ws-1', name: 'Loro', planTier: 'plus', memberCount: 3 },
-      { id: 'ws-2', name: 'Lody' },
+      { id: 'ws-1', name: 'Lody', planTier: 'plus', memberCount: 3 },
+      { id: 'ws-2', name: 'Acme Studio' },
       { id: 'ws-3', name: 'Demo', planTier: 'enterprise' },
     ],
     currentWorkspaceId: 'ws-1',
@@ -784,8 +784,8 @@ export const EncryptedWorkspace: Story = {
     workspaceName: 'Cipher Lab',
     workspaces: [
       { id: 'ws-e2ee', name: 'Cipher Lab', memberCount: 3, encrypted: true },
-      { id: 'ws-1', name: 'Loro', planTier: 'plus' },
-      { id: 'ws-2', name: 'Lody' },
+      { id: 'ws-1', name: 'Lody', planTier: 'plus' },
+      { id: 'ws-2', name: 'Acme Studio' },
     ],
     currentWorkspaceId: 'ws-e2ee',
   },
@@ -1879,7 +1879,7 @@ export function WorkspaceSidebarHarness({
         sectionHeader:
           repos.length > 0 ? (
             <SidebarSectionHeader
-              label="GitHub Worktrees"
+              label="Repositories"
               collapsed={githubCollapsed}
               isMobile={isMobile}
               toggleLabel="Toggle"
@@ -2123,7 +2123,7 @@ const stickyStoryProjectSessions: MachineProjectSessions = Object.fromEntries(
 
 /**
  * Scroll the sidebar: the header of the section owning the topmost visible row
- * stays pinned at the top (machines, Chats, GitHub Worktrees) with its current
+ * stays pinned at the top (machines, Chats, Repositories) with its current
  * project folder or repository pinned below it, and the next section's header
  * pushes it out when that section reaches the top.
  */

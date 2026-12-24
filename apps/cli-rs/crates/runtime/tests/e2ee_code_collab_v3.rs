@@ -285,14 +285,37 @@ fn build_sharing_reply(
     previous_digest: Option<String>,
     sessions: Vec<MachineSharingSessionGrant>,
 ) -> (MachineSharingReadHeadReply, String) {
+    build_project_sharing_reply(
+        owner,
+        scope,
+        epoch,
+        epoch_key,
+        revision,
+        previous_digest,
+        &[],
+        sessions,
+    )
+}
+
+#[expect(clippy::too_many_arguments, reason = "mirrors the signed policy body")]
+fn build_project_sharing_reply(
+    owner: &TestDeviceKeys,
+    scope: &MachineSharingScope,
+    epoch: u32,
+    epoch_key: &[u8; 32],
+    revision: u64,
+    previous_digest: Option<String>,
+    projects: &[&str],
+    sessions: Vec<MachineSharingSessionGrant>,
+) -> (MachineSharingReadHeadReply, String) {
     let profile = ProtocolProfile::lody_v1();
     let req_id = hex::encode([revision as u8; 16]);
     let body = MachineSharingPolicyBody {
         scope: scope.clone(),
         revision,
         previous_digest: previous_digest.clone(),
-        shared_with_team: false,
-        projects: vec![],
+        shared_with_team: !projects.is_empty(),
+        projects: projects.iter().map(|id| (*id).to_string()).collect(),
         signer: hex::encode(owner.device_id),
         issued_at: 1_700_000_000_000 + revision,
         request_id: req_id.clone(),
@@ -1449,10 +1472,11 @@ fn publish_e2ee_v3_context_requires_encrypted_workspace_and_survives_registratio
     let h = TestHarness::new();
     let snap = h.runtime.e2ee_code_collab_v3_context_snapshot();
 
-    // Encrypted workspace: publish succeeds and survives register_local_machine.
+    // Encrypted workspace with business executor/remote control wired: publish succeeds and
+    // advertises `e2eeRemoteControl: 1`, surviving register_local_machine.
     let lease = h
         .hub
-        .publish_e2ee_code_collab_v3_context(&h.ws, &h.machine_id, &snap)
+        .publish_e2ee_code_collab_v3_context(&h.ws, &h.machine_id, &snap, true)
         .expect("publish on encrypted workspace");
     let registration = LocalMachineRegistration {
         machine_id: h.machine_id.clone(),
@@ -1474,6 +1498,7 @@ fn publish_e2ee_v3_context_requires_encrypted_workspace_and_survives_registratio
     let published_caps = published_caps.expect("protocolCapabilities present");
     assert_eq!(published_caps["codeCollabV3E2eeBrowse"], 1);
     assert_eq!(published_caps["codeCollabV3E2eeDiffList"], 1);
+    assert_eq!(published_caps["e2eeRemoteControl"], 1);
     assert!(published_caps.get("codeCollabV3E2eeSave").is_none());
 
     drop(lease);
@@ -1485,12 +1510,102 @@ fn publish_e2ee_v3_context_requires_encrypted_workspace_and_survives_registratio
     let caps = caps.unwrap();
     assert!(caps.get("codeCollabV3E2eeBrowse").is_none());
     assert!(caps.get("codeCollabV3E2eeDiffList").is_none());
+    assert!(caps.get("e2eeRemoteControl").is_none());
+
+    // Without business executor / remote control, `e2eeRemoteControl` must NOT be advertised.
+    let lease_no_rc = h
+        .hub
+        .publish_e2ee_code_collab_v3_context(&h.ws, &h.machine_id, &snap, false)
+        .expect("publish without remote control");
+    let (_, caps_no_rc) = h
+        .hub
+        .read_e2ee_code_collab_v3_context(&h.ws, &h.machine_id)
+        .unwrap();
+    let caps_no_rc = caps_no_rc.unwrap();
+    assert_eq!(caps_no_rc["codeCollabV3E2eeBrowse"], 1);
+    assert!(caps_no_rc.get("e2eeRemoteControl").is_none());
+    drop(lease_no_rc);
 
     // Ordinary (non-encrypted) workspace: publish MUST be refused.
     let plain_ws = WorkspaceId("ws-plain".to_string());
     let err = h
         .hub
-        .publish_e2ee_code_collab_v3_context(&plain_ws, &h.machine_id, &snap)
+        .publish_e2ee_code_collab_v3_context(&plain_ws, &h.machine_id, &snap, true)
         .expect_err("plain workspace must refuse E2EE v3 context publication");
     assert_eq!(err.kind, PortErrorKind::Forbidden);
+}
+
+/// A group holds several projects; sharing one of them must not open the others.
+#[tokio::test]
+async fn project_group_session_needs_every_project_shared() {
+    let h = TestHarness::new();
+    let snap = h.runtime.e2ee_code_collab_v3_context_snapshot();
+    let session = "sess-group";
+    let member = |order: u32, dir: &str, project: &str| {
+        json!({
+            "o": order,
+            "src": { "kind": "local", "machineId": h.machine_id, "localProjectId": project },
+            "placement": { "kind": "root", "dir": dir },
+            "path": dir,
+            "base": "main",
+        })
+    };
+    let mut meta = meta_fields(&h.machine_id, "local-project-shared", true);
+    meta.insert(
+        "projectRun".to_string(),
+        json!({
+            "id": "7d3f1c2a-0000-4000-8000-000000000001",
+            "name": "Shop",
+            "root": "project-shop-7d3f1c2a-0000-4000-8000-000000000001",
+            "members": {
+                "web": member(0, "web", "local-project-shared"),
+                "api": member(1, "api", "local-project-private"),
+            },
+        }),
+    );
+    h.hub
+        .create_loro_session_meta(&h.ws, session, &meta)
+        .unwrap();
+    let request = json!({
+        "sessionId": session,
+        "rootId": "main",
+        "hostInstance": snap.host_instance,
+        "capabilityGeneration": 1,
+        "source": { "kind": "current" },
+    });
+
+    let mut previous = h.initial_sharing_digest.clone();
+    for (revision, projects, allowed) in [
+        (2, &["local-project-shared"][..], false),
+        (
+            3,
+            &["local-project-private", "local-project-shared"][..],
+            true,
+        ),
+    ] {
+        let (reply, digest) = build_project_sharing_reply(
+            &h.owner,
+            &h.scope,
+            0,
+            &h.epoch_key,
+            revision,
+            Some(previous),
+            projects,
+            vec![],
+        );
+        previous = digest;
+        h.trust.set_machine_sharing_head(&h.scope, reply).unwrap();
+        h.clock
+            .advance_ms(lody_core::MACHINE_SHARING_FRESHNESS_TTL_MS + 1);
+        let answer = h
+            .call_feature(&h.member, "code-collab/v3-diff", request.clone())
+            .await;
+        if allowed {
+            answer.expect("every project of the group is shared");
+        } else {
+            let denied = answer.expect_err("a private project keeps the group closed");
+            assert_eq!(denied.kind, PortErrorKind::Forbidden);
+            assert!(denied.message().contains("ProjectNotShared"), "{denied:?}");
+        }
+    }
 }

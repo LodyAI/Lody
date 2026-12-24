@@ -9,7 +9,7 @@ Translation: current
 
 A user and an agent agree on a fix in a conversation. From then on the user wants
 the routine to run without them: open the pull request, wait for CI, fix failing
-checks, resolve conflicts and, when they choose, merge once checks pass. Today each
+checks, resolve conflicts and, when they choose, merge once checks pass. Without it, each
 step needs a button click or a typed message, and waits between steps are spent
 watching CI.
 
@@ -83,8 +83,8 @@ owner Session while the enablement, progress, and delivery target stay its own.
   status line it cleared does not reappear, and withdraws a request not yet sent.
 - Session Stop blocks pending requests under the existing rule; only the user
   restores it.
-- A Session with pull requests in several repositories, and encrypted workspaces
-  (which run no PR poller), are not supported. Encrypted workspaces reject the
+- Pull requests in several repositories are delivered one after another.
+- Encrypted workspaces run no PR poller and are not supported. They reject the
   setting rather than accept one that cannot act.
 
 ## Open questions
@@ -103,7 +103,7 @@ owner Session while the enablement, progress, and delivery target stay its own.
   `session-info-action-state.ts`, covered by
   `packages/components/tests/session-info-action-state.test.ts` and
   `packages/components/tests/session-info-context-actions.test.tsx`.
-- Rationale: [decision note](../.agents/notes/proposed/feature/2026-11-16-session-auto-delivery.md).
+- Rationale: [decision note](../.agents/notes/implemented/feature/2026-11-16-session-auto-delivery.md).
 - Validation: synthetic ledger tests in `apps/cli/src/automations/automations.test.ts`
   cover the request sequence, limits, guard and request text, plus a property test that
   checks limits, request preconditions and stop rules over generated observation and

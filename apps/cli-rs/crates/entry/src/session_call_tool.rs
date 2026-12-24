@@ -298,7 +298,8 @@ pub(crate) async fn handle_machine_rpc_session_call_tool(
             ));
         }
         SessionToolAccountBinding::LocalOnly => {
-            let trimmed_local_uid = st.local_user_id.trim();
+            let local_uid = st.current_local_user_id();
+            let trimmed_local_uid = local_uid.trim();
             if trimmed_local_uid.is_empty() {
                 return Err(PortError::new(
                     PortErrorKind::Unauthorized,

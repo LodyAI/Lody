@@ -1,58 +1,81 @@
 import { expect, test } from '@playwright/test';
 
 const frame = '[data-testid="side-panel-story-frame"]';
+const unifiedStory = '/iframe.html?id=sessions-sessionsidepaneltabbar--unified-tabs&viewMode=story';
 
-test('compresses side panel tabs before scrolling and keeps close buttons visible', async ({
+test('keeps readable tabs and scrolls overflow with close buttons visible without hover', async ({
   page,
 }) => {
-  await page.goto('/iframe.html?id=sessions-sessionsidepaneltabbar--unified-tabs&viewMode=story');
-  const tabs = page.getByRole('tab');
-  const list = page.getByRole('tablist');
-  await expect(tabs).toHaveCount(6);
-  const layout = () =>
-    list.evaluate((element) => {
-      const viewport = element.parentElement!.parentElement!;
-      const labels = [
-        ...element.querySelectorAll<HTMLElement>('[role="tab"] > span > span:last-child'),
-      ];
-      return {
-        overflow: viewport.scrollWidth - viewport.clientWidth,
-        truncated: labels.some((label) => label.scrollWidth > label.clientWidth),
-      };
-    });
-
-  const compressed = await layout();
-  expect(compressed.overflow).toBeLessThanOrEqual(1);
-  expect(compressed.truncated).toBe(true);
-  const active = page.getByRole('tab', { selected: true });
-  expect((await active.boundingBox())!.width).toBeGreaterThanOrEqual(100);
-  await expect(active.getByRole('button', { name: 'Close app.tsx' })).toBeVisible();
-  await expect(page.getByRole('tab', { name: '(fork) Fix login race' })).toHaveAttribute(
+  await page.goto(unifiedStory);
+  const list = page.locator('[data-lody-side-panel-tab-list="true"]');
+  const tabs = list.getByRole('tab');
+  const viewport = page.locator(frame).locator('[data-scroll-area-viewport]');
+  await expect(tabs).toHaveCount(6, { timeout: 60_000 });
+  await page.locator(frame).evaluate((element) => {
+    (element as HTMLElement).style.width = '360px';
+  });
+  await expect
+    .poll(() =>
+      list.evaluate((el) =>
+        Math.min(
+          ...Array.from(
+            el.querySelectorAll('[role="tab"]'),
+            (tab) => tab.getBoundingClientRect().width
+          )
+        )
+      )
+    )
+    .toBeGreaterThanOrEqual(72);
+  await expect
+    .poll(() => viewport.evaluate((el) => el.scrollWidth - el.clientWidth))
+    .toBeGreaterThan(0);
+  const first = list.getByRole('tab', { name: 'Files', exact: true });
+  await first.scrollIntoViewIfNeeded();
+  await page.mouse.move(0, 0);
+  await expect(first).toHaveAttribute('aria-selected', 'false');
+  const close = first.getByRole('button', { name: 'Close Files' });
+  await expect
+    .poll(async () => Number(await close.evaluate((el) => getComputedStyle(el).opacity)))
+    .toBeGreaterThan(0);
+  await expect(list.getByRole('tab', { name: '(fork) Fix login race' })).toHaveAttribute(
     'title',
     '(fork) Fix login race'
   );
+  await expect
+    .poll(() => viewport.evaluate((el) => getComputedStyle(el).maskImage))
+    .not.toBe('none');
+});
 
-  await page.locator(frame).evaluate((element) => {
-    (element as HTMLElement).style.width = '320px';
+test('keeps the All Changes close button inside a 59px strip after narrowing', async ({ page }) => {
+  await page.goto(unifiedStory);
+  const list = page.locator('[data-lody-side-panel-tab-list="true"]');
+  const tabs = list.getByRole('tab');
+  const viewport = page.locator(frame).locator('[data-scroll-area-viewport]');
+  const changes = list.getByRole('tab', { name: 'All Changes', exact: true });
+  await changes.click();
+  await expect(changes).toHaveAttribute('aria-selected', 'true');
+  // Reproduce the viewport left by native Windows caption and panel controls.
+  await viewport.evaluate((el) => {
+    const root = el.parentElement!;
+    root.style.flex = '0 0 59px';
+    root.style.width = '59px';
   });
-  expect((await layout()).overflow).toBeGreaterThan(0);
-  const first = page.getByRole('tab', { name: 'Files', exact: true });
-  const close = first.getByRole('button', { name: 'Close Files' });
-  await expect(first).toHaveAttribute('aria-selected', 'false');
-  await expect(close).toHaveCSS('opacity', '1');
-  await first.click();
-  await expect(first).toHaveAttribute('aria-selected', 'true');
-  // Leave less than 100px for tabs after the add and panel-toggle buttons.
-  await page.locator(frame).evaluate((element) => {
-    (element as HTMLElement).style.width = '150px';
-  });
-  await expect(first).toBeInViewport({ ratio: 1 });
+  await expect.poll(() => viewport.evaluate((el) => el.clientWidth)).toBe(59);
+  await page.mouse.move(0, 0);
+  const close = changes.getByRole('button', { name: 'Close All Changes' });
+  await expect(changes).toBeInViewport({ ratio: 1 });
   await expect(close).toBeInViewport({ ratio: 1 });
+  await expect.poll(() => viewport.evaluate((el) => getComputedStyle(el).maskImage)).toBe('none');
   await close.click();
   await expect(tabs).toHaveCount(5);
-  await expect(page.getByRole('tab', { selected: true })).toHaveAccessibleName(
-    '(fork) Fix login race'
+  await expect(list.getByRole('tab', { selected: true })).toHaveAccessibleName(
+    '(fork) Review tests'
   );
+  // Select a file tab with a dirty indicator; its close target must also fit.
+  const dirty = list.getByRole('tab', { name: 'app.tsx', exact: true });
+  await dirty.click();
+  await expect(dirty).toHaveAttribute('aria-selected', 'true');
+  await expect(dirty.getByRole('button', { name: 'Close app.tsx' })).toBeInViewport({ ratio: 1 });
 });
 
 test('keeps both members of a compressed device split selectable', async ({ page }) => {

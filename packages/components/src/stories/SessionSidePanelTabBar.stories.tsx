@@ -45,6 +45,23 @@ const storyLayoutStylesStyles = stylex.create({
     borderColor: 'color-mix(in oklab, hsl(var(--border) / 1) 70%, transparent)',
     backgroundColor: 'hsl(var(--background) / 1)',
   },
+  narrowPair: {
+    display: 'flex',
+    flexWrap: 'wrap',
+    gap: '24px',
+  },
+  narrowFrame: {
+    display: 'flex',
+    height: '220px',
+    width: '360px',
+    flexDirection: 'column',
+    overflow: 'hidden',
+    borderStyle: 'solid',
+    borderWidth: '1px',
+    borderColor: 'color-mix(in oklab, hsl(var(--border) / 1) 70%, transparent)',
+    borderRadius: 'var(--radius-md)',
+    backgroundColor: 'hsl(var(--background) / 1)',
+  },
 });
 
 const storyOverrides = stylex.create({
@@ -129,6 +146,7 @@ const ALL_PANELS: SessionSidePanelOption[] = [
   { id: 'changes', label: 'All Changes', kind: 'changes' },
   { id: 'browser', label: 'Browser', kind: 'browser' },
   { id: 'ios-simulator', label: 'iOS Simulator', kind: 'ios-simulator' },
+  { id: 'android-emulator', label: 'Android Emulator', kind: 'android-emulator' },
   { id: 'pr', label: 'PR', kind: 'pr' },
 ];
 const INITIAL_TABS: SessionSidePanelTabItem[] = [
@@ -320,6 +338,79 @@ type Story = StoryObj<typeof meta>;
 
 export const UnifiedTabs: Story = {
   render: () => <SidePanelTabBarStory />,
+};
+
+const NARROW_EN_TABS: SessionSidePanelTabItem[] = [
+  { id: 'changes', label: 'All Changes', kind: 'changes', closeable: true },
+  { id: 'files', label: 'Files', kind: 'files', closeable: true },
+  {
+    id: 'file:src/auth.ts',
+    label: 'auth.ts',
+    kind: 'file',
+    filePath: 'src/auth.ts',
+    closeable: true,
+  },
+  { id: 'diff:all-changes', label: 'Conversation Diff', kind: 'diff', closeable: true },
+];
+
+const NARROW_ZH_TABS: SessionSidePanelTabItem[] = [
+  { id: 'changes', label: '全部更改', kind: 'changes', closeable: true },
+  { id: 'files', label: '文件', kind: 'files', closeable: true },
+  {
+    id: 'file:src/auth.ts',
+    label: 'auth.ts',
+    kind: 'file',
+    filePath: 'src/auth.ts',
+    closeable: true,
+  },
+  { id: 'diff:all-changes', label: '全部变更', kind: 'diff', closeable: true },
+];
+
+export const NarrowEnglishAndChinese: Story = {
+  render: () => (
+    <div {...stylex.props(storyLayout.frame)}>
+      <div {...stylex.props(storyLayoutStylesStyles.narrowPair)}>
+        <div data-testid="narrow-en-frame" {...stylex.props(storyLayoutStylesStyles.narrowFrame)}>
+          <SessionSidePanelTabBar
+            tabs={NARROW_EN_TABS}
+            activeTabId="changes"
+            availablePanels={ALL_PANELS}
+            onTabSelect={() => {}}
+            onTabClose={() => {}}
+            onPanelOpen={() => {}}
+            addPanelLabel="Add panel"
+            closeTabLabel={(label) => `Close ${label}`}
+            endSlot={
+              <Button variant="ghost" size="small" icon>
+                <PanelRight {...stylex.props(storyLayoutStyles.frame)} />
+              </Button>
+            }
+            xstyle={storyOverrides.border}
+          />
+          <div {...stylex.props(storyLayoutStylesStyles.row)}>English (360px right panel)</div>
+        </div>
+        <div data-testid="narrow-zh-frame" {...stylex.props(storyLayoutStylesStyles.narrowFrame)}>
+          <SessionSidePanelTabBar
+            tabs={NARROW_ZH_TABS}
+            activeTabId="changes"
+            availablePanels={ALL_PANELS}
+            onTabSelect={() => {}}
+            onTabClose={() => {}}
+            onPanelOpen={() => {}}
+            addPanelLabel="添加面板"
+            closeTabLabel={(label) => `关闭 ${label}`}
+            endSlot={
+              <Button variant="ghost" size="small" icon>
+                <PanelRight {...stylex.props(storyLayoutStyles.frame)} />
+              </Button>
+            }
+            xstyle={storyOverrides.border}
+          />
+          <div {...stylex.props(storyLayoutStylesStyles.row)}>中文（360px 右栏）</div>
+        </div>
+      </div>
+    </div>
+  ),
 };
 
 export const PendingTab: Story = { render: () => <SidePanelTabBarStory pending /> };

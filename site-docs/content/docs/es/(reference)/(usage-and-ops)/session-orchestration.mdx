@@ -1,0 +1,80 @@
+---
+title: "Control de sesiones de agente"
+description: "Referencia de las herramientas MCP integradas de Lody para orquestación entre sesiones, modos de entrega (queue, steer, interrupt), jerarquía padre-hijo y límite de delegación de 16 saltos."
+---
+
+# Control de sesiones de agente
+
+Cada agente de Lody recibe automáticamente un conjunto de **herramientas MCP integradas de Lody** que le permiten crear, inspeccionar, redirigir y recopilar resultados de otras sesiones de Lody.
+
+<Callout type="info" title="¿Qué página necesito?">
+
+- Ejecutar tú mismo varias sesiones independientes en paralelo → [Flujo de trabajo recomendado](/es/docs/workflow)
+- Guiones paso a paso de colaboración multiagente (coordinador + menciones `@sesión` + roles entre máquinas) → [Colaboración multiagente](/es/docs/agent-collaboration)
+- Traspasar una sesión en vivo a un compañero humano → [Traspaso de sesión](/es/docs/session-handoff)
+- Referencia técnica de las herramientas MCP integradas de control de sesiones, modos de entrega, jerarquía y límites → **esta página**
+
+</Callout>
+
+<Callout type="idea" title="Las herramientas MCP las invocan los agentes, no las escriben las personas">
+No hace falta escribir `lody_session_create` ni `lody_session_chat` en el compositor. Simplemente describe en lenguaje natural cómo quieres dividir el trabajo (incluyendo Roles de agente, modelos o esfuerzo de razonamiento preferidos), y el agente coordinador invocará las herramientas MCP de abajo en tu nombre.
+</Callout>
+
+## Herramientas MCP integradas de control de sesiones
+
+| Herramienta MCP | Propósito |
+| --- | --- |
+| `lody_session_create` | Crea una o un lote de sesiones hijas o independientes en una máquina/proyecto autorizados, opcionalmente usando un Rol de agente u opciones explícitas de modelo/modo/configuración |
+| `lody_session_create_options` | Descubre modos, modelos y opciones de configuración válidos disponibles en una máquina/proveedor destino antes de crear una sesión |
+| `lody_session_chat` | Envía un mensaje de seguimiento (o un lote de mensajes) a sesiones existentes con entrega `queue`, `steer` o `interrupt` |
+| `lody_session_history` | Lee un historial visible acotado de la transcripción de otra sesión accesible |
+| `lody_session_list` | Lista y filtra sesiones del espacio de trabajo (por consulta, máquina, proveedor, rol, estado de archivo o creador) |
+| `lody_session_status_many` | Comprueba el estado de ejecución de múltiples sesiones en una sola llamada |
+| `lody_session_manage` | Gestiona metadatos y ciclo de vida de sesiones: renombrar, archivar, `set_parent`, `settle` y acciones de PR de la sesión invocante |
+| `lody_session_queue` | Inspecciona o gestiona entradas pendientes encoladas de una sesión |
+| `lody_session_cancel` | Cancela un turno en ejecución activa en una sesión destino |
+| `lody_operation` | Rastrea y espera lotes coordinados multisesión y operaciones delegadas (también inspeccionables mediante [`lody operation list`](/es/docs/cli-automation#lody-operation)) |
+
+Los agentes también cuentan con descubrimiento en solo lectura del espacio de trabajo mediante `lody_catalog` (`machines`, `projects`, `agent_configs`, `agent_roles`, `mcp_servers`) y `lody_help` para inspeccionar esquemas exactos de herramientas bajo demanda.
+
+## Modos de entrega de mensajes (`lody_session_chat`)
+
+Cuando un agente envía un mensaje a otra sesión, `deliveryMode` controla qué ocurre si esa sesión destino está ocupada en ese momento:
+
+| Modo | Comportamiento cuando la sesión destino está ocupada | Confirmación / Orden |
+| --- | --- | --- |
+| **`queue`** *(predeterminado)* | Añade el mensaje a la cola de entrada de la sesión destino para ejecutarse tras finalizar el turno activo | Devuelve `queued` sin confirmación de detención; preserva el orden de la cola |
+| **`steer`** | Pide al agente en ejecución que redirija su turno activo sobre la marcha | Se integra en el turno activo si es compatible; recurre a `queue` cuando el proveedor no admite redirección o cambian los ajustes |
+| **`interrupt`** | Encola primero el mensaje y luego solicita detener **únicamente** el turno activo concreto observado (requiere permiso para detener esa sesión) | Devuelve `interrupt_requested` (el turno puede seguir vaciándose); los mensajes encolados antes conservan su sitio por delante del nuevo |
+
+## Jerarquía padre-hijo, `standalone: true` y `settle`
+
+Lody mantiene ordenadas en tu barra lateral las sesiones orquestadas para que las subtareas delegadas no inunden tu lista de no leídos:
+
+- **Finalización silenciosa de hijas:** las sesiones hijas delegadas devuelven su recibo de finalización al agente coordinador **sin** encender un punto humano de no leído. Las solicitudes de permisos y los turnos fallidos sí te avisan de inmediato.
+- **Derivaciones independientes (`standalone: true`):** crear una sesión con `standalone: true` la desvincula de esperar un recibo hacia la sesión padre y la marca como no leída para ti al terminar.
+- **Reasignación flexible de padre (`set_parent`):** tanto tú (desde el menú `⋯` de la barra lateral, el encabezado de la conversación o el panel de relaciones de la barra de información) como los agentes (`lody_session_manage` → `set_parent`) podéis anidar una sesión independiente bajo un padre, moverla a otro padre o desvincularla sin perder la procedencia de creación.
+- **Indicadores plegados en el padre y `settle`:** contraer una fila padre agrega los estados de atención de las hijas ocultas (`waiting`, `working`, `failed`, `unread`) sobre la fila padre. Una vez integrado el trabajo de una hija, tú o el agente coordinador podéis marcarla con **`settle`** (o archivarla) para despejarla de la atención activa.
+
+## Salvaguardas y límites de delegación
+
+- **Límite de cadena de delegación de 16 saltos:** cada turno delegado consume un salto (máximo **16 saltos**). A partir del salto **8**, Lody adjunta un aviso de presupuesto restante de cadena a las instantáneas de operación. Un turno que llega al salto **16** todavía puede leer resultados completados e informarte, pero no puede crear nuevas sesiones ni enviar más mensajes de chat; enviar tú un nuevo mensaje inicia una cadena nueva.
+- **Alcance acotado:** los agentes solo pueden inspeccionar registros de conversación propiedad de Lody y catálogos del espacio de trabajo que estén autorizados a ver.
+- **No es un programador infinito en segundo plano:** las esperas delegadas están acotadas por tiempos límite; si una hija termina tras el vencimiento, su salida queda guardada en esa sesión hija. Para programaciones recurrentes o esperas basadas en condiciones, usa [Tareas programadas](/es/docs/scheduled-tasks) y [Automatizaciones](/es/docs/automations).
+
+## Siguiente paso
+
+<Cards>
+  <Card href="/es/docs/agent-collaboration" title="Colaboración multiagente">
+    Guiones prácticos de coordinación, correcciones entre repositorios y ciclos de revisión usando múltiples agentes.
+  </Card>
+  <Card href="/es/docs/agent-roles" title="Roles de agente">
+    Define preajustes reutilizables de máquina + proveedor + modelo + prompt a los que puedan delegar los coordinadores.
+  </Card>
+  <Card href="/es/docs/automations" title="Automatizaciones">
+    Registra condiciones JavaScript, comandos de larga duración y reglas de Auto Delivery.
+  </Card>
+  <Card href="/es/docs/mcp" title="Servidores MCP">
+    Conecta servidores MCP externos oficiales y personalizados junto con las herramientas integradas de Lody.
+  </Card>
+</Cards>

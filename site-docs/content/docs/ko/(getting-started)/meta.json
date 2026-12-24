@@ -2,6 +2,7 @@
   "title": "시작하기",
   "pages": [
     "quickstart",
-    "first-session"
+    "first-session",
+    "from-codex-claude-code"
   ]
 }

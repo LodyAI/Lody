@@ -1985,7 +1985,7 @@ fn count_lines(text: &str) -> u32 {
     }
 }
 
-fn read_utf8_if_text(path: &Path) -> Option<String> {
+pub(crate) fn read_utf8_if_text(path: &Path) -> Option<String> {
     let meta = fs::metadata(path).ok()?;
     if !meta.is_file() || meta.len() > MAX_TRACKED_CAPTURE_FILE_BYTES {
         return None;
@@ -1997,7 +1997,7 @@ fn read_utf8_if_text(path: &Path) -> Option<String> {
     String::from_utf8(bytes).ok()
 }
 
-fn read_git_revision_file(workdir: &Path, rev: &str, rel_path: &str) -> Option<String> {
+pub(crate) fn read_git_revision_file(workdir: &Path, rev: &str, rel_path: &str) -> Option<String> {
     let spec = format!("{rev}:{rel_path}");
     let out = Command::new("git")
         .args(["show", &spec])
@@ -2095,7 +2095,14 @@ fn collect_candidate_changed_paths(
             if !raw_path.contains('\u{FFFD}') && !raw_path.is_empty() {
                 paths.insert(raw_path);
             }
-            if status.contains(&b'R') || status.contains(&b'C') {
+            if status.contains(&b'R') {
+                if let Some(old_raw) = iter.next() {
+                    let old_path = String::from_utf8_lossy(old_raw).into_owned();
+                    if !old_path.contains('\u{FFFD}') && !old_path.is_empty() {
+                        paths.insert(old_path);
+                    }
+                }
+            } else if status.contains(&b'C') {
                 iter.next();
             }
         }
@@ -2108,7 +2115,7 @@ fn collect_candidate_changed_paths(
                 {
                     let range = format!("{merge_base}..HEAD");
                     if let Ok(diff_out) = Command::new("git")
-                        .args(["diff", "--name-only", "-z", &range])
+                        .args(["diff", "--name-only", "-z", "--no-renames", &range])
                         .current_dir(workdir)
                         .stdin(Stdio::null())
                         .stderr(Stdio::null())
@@ -2161,7 +2168,7 @@ impl LocalTurnDiffStore {
         }
     }
 
-    fn get_or_open_workspace_store(
+    pub(crate) fn get_or_open_workspace_store(
         &self,
         workspace_id: &str,
     ) -> PortResult<Arc<SqliteTurnDiffStore>> {
@@ -2366,7 +2373,32 @@ impl DiffStorePort for LocalTurnDiffStore {
             });
         }
 
-        let (candidates, baseline_rev) = collect_candidate_changed_paths(workdir, scope);
+        // Each repository of a project group is compared on its own.
+        let repositories = crate::project_group::member_repositories(workdir);
+        let mut candidates = Vec::new();
+        if repositories.is_empty() {
+            let (paths, baseline_rev) = collect_candidate_changed_paths(workdir, scope);
+            candidates.extend(paths.into_iter().map(|path| {
+                (
+                    path.clone(),
+                    workdir.to_path_buf(),
+                    path,
+                    baseline_rev.clone(),
+                )
+            }));
+        }
+        for repository in repositories {
+            let dir = workdir.join(&repository);
+            let (paths, baseline_rev) = collect_candidate_changed_paths(&dir, scope);
+            candidates.extend(paths.into_iter().map(|path| {
+                (
+                    format!("{repository}/{path}"),
+                    dir.clone(),
+                    path,
+                    baseline_rev.clone(),
+                )
+            }));
+        }
         if candidates.is_empty() {
             return Ok(TurnDiffSummary {
                 session_id: session_id.clone(),
@@ -2379,7 +2411,7 @@ impl DiffStorePort for LocalTurnDiffStore {
         let head_proof = store.allocate_head_proof()?;
         let mut events = Vec::new();
 
-        for rel_path in candidates {
+        for (rel_path, git_dir, git_path, baseline_rev) in candidates {
             let disk_path = workdir.join(&rel_path);
             let new_text = if disk_path.exists() {
                 let Some(txt) = read_utf8_if_text(&disk_path) else {
@@ -2394,7 +2426,7 @@ impl DiffStorePort for LocalTurnDiffStore {
                 TrackedLatestText::Tracked { text } => text,
                 TrackedLatestText::TooLarge { .. } => continue,
                 TrackedLatestText::Untracked => {
-                    read_git_revision_file(workdir, &baseline_rev, &rel_path)
+                    read_git_revision_file(&git_dir, &baseline_rev, &git_path)
                 }
             };
 
@@ -2429,6 +2461,36 @@ impl DiffStorePort for LocalTurnDiffStore {
             turn_id: turn_id.clone(),
             files,
         })
+    }
+
+    fn capture_turn_baseline(
+        &self,
+        roots: &[lody_ports::TurnDiffRoot],
+    ) -> lody_ports::TurnDiffBaseline {
+        crate::turn_file_diff::capture_turn_baseline(roots)
+    }
+
+    fn capture_turn_snapshot_with_evidence(
+        &self,
+        workspace_id: &WorkspaceId,
+        session_id: &SessionId,
+        turn_id: &TurnId,
+        roots: &[lody_ports::TurnDiffRoot],
+        baseline: Option<&lody_ports::TurnDiffBaseline>,
+        evidence: &[lody_ports::TurnFileEvidenceEvent],
+        _scope: &DiffCaptureScope,
+        now_ms: i64,
+    ) -> PortResult<TurnDiffSummary> {
+        crate::turn_file_diff::capture_turn_snapshot_with_evidence(
+            self,
+            workspace_id,
+            session_id,
+            turn_id,
+            roots,
+            baseline,
+            evidence,
+            now_ms,
+        )
     }
 
     fn read_turn_diff(

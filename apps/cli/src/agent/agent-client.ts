@@ -62,7 +62,13 @@ import {
   type SubmissionOutcome,
 } from '@lody/shared/agent-domain';
 import { getLodyMcpHttpEndpoint } from '@/mcp/lody-mcp-http-server';
-import { buildLodyMcpHttpHeaders, type LodyMcpHttpEndpoint } from '@/mcp/lody-mcp-http-protocol';
+import {
+  buildLodyMcpHttpHeaders,
+  encodeBotToolsHeaderValue,
+  encodeMemoryToolsHeaderValue,
+  type BotToolsExposure,
+  type LodyMcpHttpEndpoint,
+} from '@/mcp/lody-mcp-http-protocol';
 import { TerminalManager, TerminalSpawnError } from '@/session/terminal-manager';
 import { reportError } from 'src/utils/telemetry';
 import { formatErrorMessage } from '@/utils/format-error';
@@ -457,6 +463,17 @@ export type ImageGenerationEndEvent = {
 
 const IMAGE_GENERATION_REVISED_PROMPT_PREFIX = 'Revised prompt: ';
 
+/**
+ * Unstable ACP `sessionCapabilities.systemPrompt`: an object (`{}`) means the agent
+ * accepts an `append` client system prompt; omitted or `null` means it does not.
+ * The pinned SDK types predate the field, so it is read structurally.
+ */
+export function readSystemPromptCapability(sessionCapabilities: unknown): boolean {
+  if (!isRecord(sessionCapabilities)) return false;
+  const capability = sessionCapabilities.systemPrompt;
+  return isRecord(capability) && !Array.isArray(capability);
+}
+
 function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === 'object' && value !== null;
 }
@@ -557,7 +574,7 @@ function extractImageGenerationContentFields(content: unknown): {
  */
 export interface AgentClientOptions {
   /** Resolve logical project identity only after worktreeProject capability negotiation. */
-  resolveWorktreeProject?: () => Promise<LodyWorktreeProject>;
+  resolveWorktreeProject?: () => Promise<LodyWorktreeProject | undefined>;
   resolveAdditionalDirectories?: (supported: boolean) => Promise<string[]>;
   sessionId: SessionId;
   workspaceId?: WorkspaceId;
@@ -573,6 +590,17 @@ export interface AgentClientOptions {
   configOptionValues?: SessionTurnInputConfig['configOptionValues'];
   /** Launcher family (npx/uvx/local) for ACP startup analytics; non-PII. */
   launcher?: AcpLauncher;
+  /**
+   * Client system prompt sent as standard ACP `systemPrompt` (append mode) on every
+   * session establishment: new, load, resume and fork. Requires the agent to
+   * advertise `sessionCapabilities.systemPrompt`; startup fails otherwise, and the
+   * text is never moved into a user message.
+   */
+  systemPrompt?: string;
+  /** Controls Bot-only MCP tool exposure (`true` = full interactive chat, `'trigger'` = lean headless trigger). */
+  botTools?: BotToolsExposure;
+  /** Exposes built-in `lody_memory_*` MCP tools when the session is bound to a Lody Memory repository. */
+  memoryTools?: boolean;
   /**
    * Overrides terminal capability advertisement. Builtin Grok defaults to false so its
    * adapter uses the native local runner; other agents default to true.
@@ -620,37 +648,45 @@ export interface AgentClientOptions {
 }
 
 /** See {@link AgentClient.getNativeWork}. */
-export type NativeAgentWork = 'running' | 'background' | null;
+export type NativeAgentWork = 'running' | 'requires_action' | 'background' | null;
 
-const hasRunningBackgroundSubagent = (
+const classifyBackgroundSubagents = (
   background: readonly BackgroundEntityRef[],
   childSnapshots: ReadonlyMap<string, SessionActivitySnapshot>,
   visited: Set<string>
-): boolean => {
+): 'running' | 'requires_action' | null => {
+  let requiresAction = false;
   for (const entry of background) {
     if (entry.kind !== 'subagent' || visited.has(entry.id)) continue;
     visited.add(entry.id);
     const child = childSnapshots.get(entry.id);
-    if (!child || child.state === 'running' || child.state === 'requires_action') {
-      return true;
+    if (!child || child.state === 'running') {
+      return 'running';
     }
-    if (hasRunningBackgroundSubagent(child.background, childSnapshots, visited)) {
-      return true;
+    if (child.state === 'requires_action') {
+      requiresAction = true;
+    }
+    const nested = classifyBackgroundSubagents(child.background, childSnapshots, visited);
+    if (nested === 'running') {
+      return 'running';
+    }
+    if (nested === 'requires_action') {
+      requiresAction = true;
     }
   }
-  return false;
+  return requiresAction ? 'requires_action' : null;
 };
 
 const deriveNativeWork = (
   snapshot: SessionActivitySnapshot,
   childSnapshots: ReadonlyMap<string, SessionActivitySnapshot>
 ): NativeAgentWork => {
-  if (
-    snapshot.state === 'running' ||
-    snapshot.state === 'requires_action' ||
-    hasRunningBackgroundSubagent(snapshot.background, childSnapshots, new Set())
-  ) {
+  const subagentState = classifyBackgroundSubagents(snapshot.background, childSnapshots, new Set());
+  if (snapshot.state === 'running' || subagentState === 'running') {
     return 'running';
+  }
+  if (snapshot.state === 'requires_action' || subagentState === 'requires_action') {
+    return 'requires_action';
   }
   return snapshot.background.length > 0 ? 'background' : null;
 };
@@ -671,6 +707,7 @@ export class AgentClient {
   private readonly terminalManager: TerminalManager;
   private readonly terminalEnabled: boolean;
   private acpSessionId: string | null = null;
+  private systemPromptSupported = false;
   /** `realpath` of the workdir, negotiated with Antigravity as the ACP `cwd`. */
   private antigravitySessionCwd: string | null = null;
   private readonly subagentSnapshots = new Map<string, LodySubagentSnapshot>();
@@ -842,6 +879,8 @@ export class AgentClient {
               workspaceId: this.options.workspaceId,
               machineId: this.options.machineId,
               workdir,
+              botTools: this.options.botTools,
+              memoryTools: this.options.memoryTools,
             }),
           },
         ];
@@ -852,11 +891,15 @@ export class AgentClient {
     if (!cliEntrypoint) {
       return [];
     }
+    const botToolsEnvValue = encodeBotToolsHeaderValue(this.options.botTools);
+    const memoryToolsEnvValue = encodeMemoryToolsHeaderValue(this.options.memoryTools);
     const env = [
       { name: 'LODY_MCP_SESSION_ID', value: this.options.sessionId },
       { name: 'LODY_MCP_WORKSPACE_ID', value: this.options.workspaceId },
       { name: 'LODY_MCP_MACHINE_ID', value: this.options.machineId },
       { name: 'LODY_MCP_WORKDIR', value: workdir },
+      ...(botToolsEnvValue ? [{ name: 'LODY_MCP_BOT', value: botToolsEnvValue }] : []),
+      ...(memoryToolsEnvValue ? [{ name: 'LODY_MCP_MEMORY', value: memoryToolsEnvValue }] : []),
     ];
 
     // ACP MCP config is an explicit environment allowlist. The MCP subprocess
@@ -2527,6 +2570,9 @@ export class AgentClient {
         capabilities,
         lodyCapabilities,
         clientIdentifier: grokClientIdentifier,
+        supportsSystemPrompt: readSystemPromptCapability(
+          initResponse.agentCapabilities?.sessionCapabilities
+        ),
       });
       this.transport = {
         kind: 'v1',
@@ -2550,7 +2596,17 @@ export class AgentClient {
       };
     }
 
+    this.systemPromptSupported =
+      handshake.protocolVersion === 2
+        ? handshake.initResponse.capabilities?.session?.systemPrompt != null
+        : readSystemPromptCapability(handshake.initResponse.agentCapabilities?.sessionCapabilities);
+
     const transport = this.transport;
+    if (this.options.agentConfig?.agentType === 'sorbet' && transport.agentInfo) {
+      this.logger.info(
+        `[AgentClient] Sorbet ACP service initialized: ${transport.agentInfo.name}@${transport.agentInfo.version ?? 'unknown'}`
+      );
+    }
     captureAcpProtocolInitCompleted({
       ...startupAnalyticsProps,
       initDurationMs,
@@ -2568,6 +2624,16 @@ export class AgentClient {
       this.additionalDirectories = await withAbort(
         this.options.resolveAdditionalDirectories(transport.supportsAdditionalDirectories),
         startupAbort
+      );
+    }
+    if (this.options.systemPrompt !== undefined && !this.systemPromptSupported) {
+      captureAcpSessionEstablishFailed({
+        ...startupAnalyticsProps,
+        sessionPath: forkSessionId ? 'fork' : resumeSessionId ? 'resume' : 'new',
+        reason: 'protocol_error',
+      });
+      throw new Error(
+        '[ACP_SYSTEM_PROMPT_UNSUPPORTED] This agent does not accept a system prompt, so it cannot run a Bot conversation. Choose an agent that supports system prompts.'
       );
     }
 
@@ -2731,6 +2797,14 @@ export class AgentClient {
       worktreeProject: this.worktreeProject,
       ...(this.additionalDirectories.length > 0
         ? { additionalDirectories: this.additionalDirectories }
+        : {}),
+      ...(this.options.systemPrompt !== undefined
+        ? {
+            systemPrompt: {
+              mode: 'append' as const,
+              content: this.options.systemPrompt,
+            },
+          }
         : {}),
     };
 
@@ -2903,6 +2977,14 @@ export class AgentClient {
       ...(this.additionalDirectories.length > 0
         ? { additionalDirectories: this.additionalDirectories }
         : {}),
+      ...(this.options.systemPrompt !== undefined
+        ? {
+            systemPrompt: {
+              mode: 'append' as const,
+              content: this.options.systemPrompt,
+            },
+          }
+        : {}),
     };
 
     const prepared = (established: EstablishedAgentSession): acp.NewSessionResponse => {
@@ -2986,6 +3068,11 @@ export class AgentClient {
 
   supportsSessionFork(): boolean {
     return this.transport.kind !== 'disconnected' && this.transport.supportsFork;
+  }
+
+  /** The agent advertised standard ACP `sessionCapabilities.systemPrompt` in `initialize`. */
+  supportsSystemPrompt(): boolean {
+    return this.systemPromptSupported;
   }
 
   supportsActiveTurnFork(): boolean {

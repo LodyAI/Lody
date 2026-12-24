@@ -36,6 +36,8 @@ use super::roost_ops::{
     FoundRoostNotice, confirm_roost_notice_upload, find_roost_notice_in_stream,
     map_roost_read_error, roost_stream_has_pending_outbox_or_block, write_roost_notice_meta,
 };
+use super::roost_upload_confirm::{RoostUploadOutcome, confirm_room_upload_bounded};
+use super::roost_write::ROOST_UPLOAD_ACK_TIMEOUT_MS;
 use super::settings::{
     ScheduleDocument, ScheduleSave, canonical_schedule, read_schedule_document, registry_get,
     save_schedule, schedule_machine, schedule_project_ref, schedule_trigger_of, text_of,
@@ -52,7 +54,7 @@ use super::{
 use crate::catalog_sync::{map_to_flock_rows, scan_flock_room_all};
 use crate::error::map_client_err;
 use crate::port::WorkspaceRolePolicy;
-use crate::rooms::schedule_registry_flock_id;
+use crate::rooms::{schedule_doc_id, schedule_registry_flock_id, workspace_flock_id};
 use crate::rooms::{session_doc_id, wire_value_from_json};
 use crate::runtime::LodyClientRuntime;
 use crate::session_sync::WorkspaceSessionCoordinator;
@@ -528,6 +530,7 @@ pub(super) async fn handle_edit_session(
                 .await
                 {
                     Ok(Some(_)) => {
+                        session_coord.mark_rpc_delivered(&sid, req_id.to_owned());
                         return encode_result(
                             "editSession",
                             EditSessionResult::Accepted {
@@ -721,12 +724,40 @@ pub(super) async fn handle_edit_session(
                     "timestamp":now_iso(now_epoch_ms(runtime)), "inputConfig":new_cfg
                 }),
             )
-            .await?;
+            .await;
+            let unknown = || {
+                session_coord.mark_uncertain_input(&sid, new_turn_id.clone());
+                session_coord.flush_session_now(&sid);
+                encode_result(
+                    "editSession",
+                    EditSessionResult::Unknown {
+                        reason: Some("edit_outcome_unknown".to_string()),
+                    },
+                )
+            };
+            let reply = match reply {
+                Ok(reply) => reply,
+                Err(err)
+                    if is_roost
+                        && matches!(
+                            err.kind,
+                            PortErrorKind::Unavailable
+                                | PortErrorKind::Timeout
+                                | PortErrorKind::Internal
+                        ) =>
+                {
+                    return unknown();
+                }
+                Err(err) => return Err(err),
+            };
             if reply["type"] != "session/edit-and-resend_response"
                 || reply["sessionId"] != sid.0
                 || reply["replacementUserTurnId"] != new_turn_id
                 || !reply["success"].is_boolean()
             {
+                if is_roost {
+                    return unknown();
+                }
                 return Err(PortError::new(
                     PortErrorKind::Unavailable,
                     "invalid_edit_response",
@@ -744,6 +775,9 @@ pub(super) async fn handle_edit_session(
                 );
             }
 
+            if is_roost {
+                session_coord.mark_rpc_delivered(&sid, new_turn_id.clone());
+            }
             drop(session_coord.refresh_session(&sid, false, true).await);
 
             encode_result(
@@ -1778,6 +1812,49 @@ async fn write_notice_meta(
             found,
             encrypted,
         } => {
+            // Confirm the dependent product write before publishing its decision.
+            // A retry can find the role/schedule locally even if the first push failed.
+            let rooms = match patch["outcome"].as_str() {
+                Some("saved") => vec![RoomKey::flock(workspace_flock_id(ws))],
+                Some("created" | "applied") => {
+                    let schedule_id = patch
+                        .get("scheduleId")
+                        .unwrap_or(&notice.meta["scheduleId"]);
+                    vec![
+                        RoomKey::flock(schedule_registry_flock_id(ws)),
+                        RoomKey::doc(schedule_doc_id(text_of(schedule_id))),
+                    ]
+                }
+                _ => Vec::new(),
+            };
+            if !rooms.is_empty() {
+                match confirm_room_upload_bounded(
+                    runtime,
+                    ns,
+                    ws,
+                    sid,
+                    &rooms,
+                    session_coord.is_remote_configured(),
+                    ROOST_UPLOAD_ACK_TIMEOUT_MS,
+                )
+                .await
+                {
+                    RoostUploadOutcome::Confirmed => {}
+                    RoostUploadOutcome::Terminal { reason }
+                    | RoostUploadOutcome::WriteBlocked { reason, .. } => {
+                        return Err(PortError::new(
+                            PortErrorKind::Forbidden,
+                            super::roost_ops::normalize_proposal_forbidden_reason(reason),
+                        ));
+                    }
+                    RoostUploadOutcome::OfflineOrTimeout { .. } => {
+                        return Err(PortError::new(
+                            PortErrorKind::Unavailable,
+                            "proposal_write_unknown",
+                        ));
+                    }
+                }
+            }
             write_roost_notice_meta(
                 runtime,
                 ns,
@@ -1810,7 +1887,7 @@ async fn confirm_existing_notice_if_pending(
         && session_coord.is_remote_configured()
         && roost_stream_has_pending_outbox_or_block(ns, ws, sid).await
     {
-        confirm_roost_notice_upload(runtime, ns, ws, sid, session_coord).await?;
+        confirm_roost_notice_upload(runtime, ns, ws, sid, session_coord, None).await?;
     }
     Ok(())
 }

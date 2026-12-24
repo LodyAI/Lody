@@ -182,7 +182,7 @@ export function ComposerAgentRolePanel({
               if (!compact) setPreviewRoleId(null);
             }}
             onClick={() => onSelect(null)}
-            icon={Ban}
+            icon={<Ban {...stylex.props(surface.glyph16)} strokeWidth={1.5} aria-hidden="true" />}
             endContent={
               selectedRoleId === null ? (
                 <Check {...stylex.props(surface.glyph14)} aria-hidden="true" />

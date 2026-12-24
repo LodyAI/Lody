@@ -17,7 +17,7 @@ use lody_app::{
 use lody_wire::SessionDispatchTurnResponse;
 use lody_wire::{LocalMachineRpcErrResponse, LocalMachineRpcOkResponse};
 use serde::Serialize;
-use serde_json::Value;
+use serde_json::{Value, json};
 use std::sync::Arc;
 
 pub(crate) async fn execute_dispatch_turn(
@@ -174,7 +174,7 @@ pub(crate) async fn handle_machine_rpc(
         return err.into_response();
     }
     let raw_request_bytes = body.len();
-    let payload: Value = match serde_json::from_slice(&body) {
+    let payload: Value = match serde_json::from_slice::<Value>(&body) {
         Ok(val) => val,
         Err(err) => {
             return rpc_port_err(&PortError::new(
@@ -183,6 +183,148 @@ pub(crate) async fn handle_machine_rpc(
             ));
         }
     };
+    dispatch_local_machine_rpc_payload(st, payload, raw_request_bytes).await
+}
+
+pub(crate) async fn handle_machine_rpc_proxy(
+    State(st): State<Arc<ServerState>>,
+    headers: HeaderMap,
+    body: axum::body::Bytes,
+) -> impl IntoResponse {
+    if let Err(err) = check_token(&headers, &st.token) {
+        return err.into_response();
+    }
+    let err_json = |status: StatusCode, body: Value| (status, Json(body)).into_response();
+    if headers
+        .get(crate::ipc::LOCAL_CONTROL_HEADER)
+        .is_none_or(|v| v != "1")
+    {
+        return err_json(
+            StatusCode::FORBIDDEN,
+            json!({ "ok": false, "error": "forbidden" }),
+        );
+    }
+    fn req_str<'a>(obj: &'a Value, key: &str) -> Option<&'a str> {
+        obj.get(key)
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+    }
+    let Ok(payload) = serde_json::from_slice::<Value>(&body) else {
+        return err_json(
+            StatusCode::BAD_REQUEST,
+            json!({ "ok": false, "error": "invalid_request" }),
+        );
+    };
+    let (Some(requester_machine_id), Some(requester_user_id), Some(request)) = (
+        req_str(&payload, "requesterMachineId"),
+        req_str(&payload, "requesterUserId"),
+        payload.get("request").filter(|v| v.is_object()),
+    ) else {
+        return err_json(
+            StatusCode::BAD_REQUEST,
+            json!({ "ok": false, "error": "invalid_request" }),
+        );
+    };
+    let (Some(target_machine_id), Some(workspace_id), Some(method)) = (
+        req_str(request, "machineId"),
+        req_str(request, "workspaceId"),
+        req_str(request, "method"),
+    ) else {
+        return err_json(
+            StatusCode::BAD_REQUEST,
+            json!({ "ok": false, "error": "invalid_request" }),
+        );
+    };
+
+    if requester_machine_id != st.machine_id || requester_user_id != st.current_local_user_id() {
+        return err_json(
+            StatusCode::OK,
+            json!({ "ok": false, "code": "daemon_identity_mismatch", "error": "Daemon identity mismatch" }),
+        );
+    }
+    if method.starts_with("code-collab/v3-") {
+        return err_json(
+            StatusCode::NOT_IMPLEMENTED,
+            json!({ "ok": false, "code": "method_unavailable", "error": "method_unavailable" }),
+        );
+    }
+
+    let verified_session_control = payload["verifiedSessionControl"].as_bool().unwrap_or(false);
+    let is_local_target = target_machine_id == st.machine_id;
+    let params = request
+        .get("params")
+        .filter(|v| v.is_object())
+        .cloned()
+        .unwrap_or_else(|| json!({}));
+
+    if verified_session_control {
+        let owner_sid = request.get("ownerSessionId").filter(|v| !v.is_null());
+        let steer_uid_mismatch = method == "session/steer"
+            && params.get("userId").and_then(Value::as_str) != Some(requester_user_id);
+        if is_local_target
+            || !matches!(method, "session/cancel" | "session/steer")
+            || owner_sid.is_some()
+            || steer_uid_mismatch
+        {
+            return err_json(
+                StatusCode::OK,
+                json!({ "ok": false, "error": "session_control_denied" }),
+            );
+        }
+    }
+
+    let now_ms = st.service.clock().now_epoch_ms().as_u64();
+    let timeout_ms = if let Some(deadline_ms) = payload.get("deadlineAtMs").and_then(Value::as_u64)
+    {
+        if now_ms >= deadline_ms {
+            return err_json(
+                StatusCode::OK,
+                json!({ "ok": false, "code": "timeout", "error": "RPC deadline expired before dispatch" }),
+            );
+        }
+        deadline_ms.saturating_sub(now_ms)
+    } else {
+        request["timeoutMs"].as_u64().unwrap_or(30_000)
+    };
+
+    if is_local_target {
+        let raw_len = serde_json::to_vec(request).map(|v| v.len()).unwrap_or(0);
+        return dispatch_local_machine_rpc_payload(st, request.clone(), raw_len).await;
+    }
+
+    let service = Arc::clone(&st.service);
+    let input = lody_ports::RemoteMachineRpcProxyInput {
+        workspace_id: workspace_id.to_string(),
+        target_machine_id: target_machine_id.to_string(),
+        requester_user_id: requester_user_id.to_string(),
+        verified_session_control,
+        method: method.to_string(),
+        params,
+        timeout_ms,
+    };
+    match tokio::task::spawn_blocking(move || service.proxy_remote_machine_rpc(input)).await {
+        Ok(Ok(val)) => err_json(StatusCode::OK, val),
+        Ok(Err(_)) if verified_session_control => err_json(
+            StatusCode::OK,
+            json!({ "ok": false, "error": "session_control_unconfirmed" }),
+        ),
+        Ok(Err(err)) => err_json(
+            StatusCode::OK,
+            json!({ "ok": false, "code": "remote_rpc_unavailable", "error": err.message }),
+        ),
+        Err(err) => err_json(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            json!({ "ok": false, "error": format!("proxy task failed: {err}") }),
+        ),
+    }
+}
+
+async fn dispatch_local_machine_rpc_payload(
+    st: Arc<ServerState>,
+    payload: Value,
+    raw_request_bytes: usize,
+) -> axum::response::Response {
     if !payload.is_object() {
         return rpc_port_err(&PortError::new(
             PortErrorKind::InvalidInput,
@@ -233,13 +375,13 @@ pub(crate) async fn handle_machine_rpc(
             .unwrap_or("local")
             .to_string(),
     );
+    let local_uid = st.current_local_user_id();
     let caller = if method == "session/get-active-invocation-context"
         || method.starts_with("code-collab/v3-")
     {
         VerifiedPrincipal::LocalHost {
             caller_pid: None,
-            account_id: (!st.local_user_id.trim().is_empty())
-                .then(|| UserId(st.local_user_id.clone())),
+            account_id: (!local_uid.trim().is_empty()).then_some(UserId(local_uid)),
         }
     } else {
         let user_id = params
@@ -248,7 +390,7 @@ pub(crate) async fn handle_machine_rpc(
             .map(str::trim)
             .filter(|s| !s.is_empty())
             .map(|s| UserId(s.to_string()))
-            .or_else(|| Some(UserId(st.local_user_id.clone())));
+            .or(Some(UserId(local_uid)));
         VerifiedPrincipal::LocalHost {
             caller_pid: None,
             account_id: user_id,
@@ -266,11 +408,129 @@ pub(crate) async fn handle_machine_rpc(
             )
             .await
         }
+        "machine/git-host-control" => {
+            let service = Arc::clone(&st.service);
+            let params_owned = params.clone();
+            match tokio::task::spawn_blocking(move || {
+                service.control_machine_git_host(&caller, &workspace_id, params_owned)
+            })
+            .await
+            {
+                Ok(Ok(val)) => rpc_ok(val),
+                Ok(Err(err)) => rpc_port_err(&err),
+                Err(err) => rpc_port_err(&PortError::new(PortErrorKind::Internal, err.to_string())),
+            }
+        }
+        "machine/memory" => {
+            let service = Arc::clone(&st.service);
+            let params_owned = params.clone();
+            match tokio::task::spawn_blocking(move || {
+                service.memory_provider_rpc(&caller, &workspace_id, false, &params_owned)
+            })
+            .await
+            {
+                Ok(Ok(val)) => rpc_ok(val),
+                Ok(Err(err)) => rpc_port_err(&err),
+                Err(err) => rpc_port_err(&PortError::new(PortErrorKind::Internal, err.to_string())),
+            }
+        }
+        "plugin/session-create" => rpc_err_200("plugin_session_create_unavailable"),
+        "plugin/catalog"
+        | "plugin/control"
+        | "plugin/query"
+        | "plugin/mutate"
+        | "plugin/attachment-search"
+        | "plugin/attachment-resolve" => {
+            match crate::machine_rpc_ops::workspace_is_encrypted(
+                &st.service,
+                &caller,
+                &workspace_id,
+            )
+            .await
+            {
+                Ok(true) => return rpc_err_200("e2ee_feature_unavailable"),
+                Ok(false) => {}
+                Err(err) => return rpc_port_err(&err),
+            }
+            if serde_json::to_vec(&payload).is_ok_and(|bytes| bytes.len() > 262_144) {
+                return rpc_port_err(&PortError::new(
+                    PortErrorKind::InvalidInput,
+                    "Plugin request exceeds 256 KiB",
+                ));
+            }
+            let scope_grant = match params.get("scope").and_then(Value::as_str) {
+                Some("project") => {
+                    let pid = params
+                        .get("target")
+                        .and_then(|t| t.get("projectId"))
+                        .and_then(Value::as_str)
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty());
+                    let Some(pid) = pid else {
+                        return rpc_port_err(&PortError::new(
+                            PortErrorKind::Forbidden,
+                            "Unknown plugin target",
+                        ));
+                    };
+                    Some(serde_json::json!({ "projectId": pid }))
+                }
+                Some("session") => {
+                    let sid = params
+                        .get("target")
+                        .and_then(|t| t.get("sessionId"))
+                        .and_then(Value::as_str)
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty());
+                    let Some(sid) = sid else {
+                        return rpc_port_err(&PortError::new(
+                            PortErrorKind::Forbidden,
+                            "Unknown plugin target",
+                        ));
+                    };
+                    let mut obj = serde_json::Map::new();
+                    obj.insert("sessionId".to_string(), Value::String(sid.to_string()));
+                    if let Some(pid) = params
+                        .get("target")
+                        .and_then(|t| t.get("projectId"))
+                        .and_then(Value::as_str)
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                    {
+                        obj.insert("projectId".to_string(), Value::String(pid.to_string()));
+                    }
+                    Some(Value::Object(obj))
+                }
+                _ => None,
+            };
+            let service = Arc::clone(&st.service);
+            let method_owned = method.clone();
+            let params_owned = params.clone();
+            match tokio::task::spawn_blocking(move || {
+                service.plugin_machine_rpc(
+                    &caller,
+                    &workspace_id,
+                    scope_grant,
+                    &method_owned,
+                    &params_owned,
+                )
+            })
+            .await
+            {
+                Ok(Ok(val)) => rpc_ok(val),
+                Ok(Err(err)) if err.kind == PortErrorKind::CapabilityUnavailable => {
+                    rpc_err_200(err.message().to_string())
+                }
+                Ok(Err(err)) => rpc_port_err(&err),
+                Err(err) => rpc_port_err(&PortError::new(PortErrorKind::Internal, err.to_string())),
+            }
+        }
         "machine/status"
         | "session/live-status"
         | "session/dispatch-turn"
         | "session/cancel"
         | "session/steer"
+        | "session/terminate"
+        | "session/edit-and-resend"
         | "session/get-active-invocation-context"
         | "machine/ping"
         | "machine/acp-binary-status" => {
@@ -439,6 +699,82 @@ pub(crate) async fn handle_machine_rpc(
             )
             .await
         }
+        "mcp/list-tools" | "mcp/authentication" => {
+            if owner_session_id.is_some() {
+                return rpc_port_err(&PortError::new(
+                    PortErrorKind::Forbidden,
+                    "MCP local authentication scope mismatch.",
+                ));
+            }
+            let local_uid = st.current_local_user_id();
+            let requester = match parse_optional_nonempty_str(&params, "requesterUserId") {
+                Ok(r) => r,
+                Err(err) => return rpc_port_err(&err),
+            };
+            if method == "mcp/authentication" && requester.is_none() {
+                return rpc_port_err(&PortError::new(
+                    PortErrorKind::InvalidInput,
+                    "missing params.requesterUserId",
+                ));
+            }
+            if let Some(ref req_uid) = requester
+                && req_uid != &local_uid
+            {
+                return rpc_port_err(&PortError::new(
+                    PortErrorKind::Forbidden,
+                    "MCP authentication account mismatch.",
+                ));
+            }
+            let service = Arc::clone(&st.service);
+            let method_owned = method.clone();
+            let params_owned = params.clone();
+            let req_user = requester.map(UserId);
+            match tokio::task::spawn_blocking(move || {
+                if method_owned == "mcp/list-tools" {
+                    service.mcp_list_tools(&caller, &workspace_id, req_user.as_ref(), &params_owned)
+                } else {
+                    let uid = req_user.ok_or_else(|| {
+                        PortError::new(
+                            PortErrorKind::InvalidInput,
+                            "missing params.requesterUserId",
+                        )
+                    })?;
+                    service.mcp_authentication(&caller, &workspace_id, &uid, &params_owned)
+                }
+            })
+            .await
+            {
+                Ok(Ok(val)) => rpc_ok(val),
+                Ok(Err(err)) => rpc_port_err(&err),
+                Err(err) => rpc_port_err(&PortError::new(PortErrorKind::Internal, err.to_string())),
+            }
+        }
+        "file/preview"
+        | "file/resolve-local"
+        | "file/list-dir"
+        | "file/download-chunk"
+        | "code-collab/open-current-diff"
+        | "code-collab/open-all-changes-diff"
+        | "code-collab/open-turn-diff" => {
+            let service = Arc::clone(&st.service);
+            let method_owned = method.clone();
+            let params_owned = params.clone();
+            match tokio::task::spawn_blocking(move || {
+                service.code_collab_extended_rpc(
+                    &caller,
+                    &workspace_id,
+                    owner_session_id.as_deref(),
+                    &method_owned,
+                    &params_owned,
+                )
+            })
+            .await
+            {
+                Ok(Ok(val)) => rpc_ok(val),
+                Ok(Err(err)) => rpc_port_err(&err),
+                Err(err) => rpc_port_err(&PortError::new(PortErrorKind::Internal, err.to_string())),
+            }
+        }
         "code-collab/get-file-index"
         | "code-collab/list-dir"
         | "code-collab/search-files"
@@ -481,6 +817,59 @@ pub(crate) async fn handle_machine_rpc(
                 PortErrorKind::InvalidInput,
                 format!("unsupported machine-rpc method '{other}'"),
             ))
+        }
+    }
+}
+
+pub(crate) async fn handle_plugin_control(
+    State(st): State<Arc<ServerState>>,
+    headers: HeaderMap,
+    Json(body): Json<Value>,
+) -> impl IntoResponse {
+    if let Err(err) = check_token(&headers, &st.token) {
+        return err.into_response();
+    }
+    let local_uid = st.current_local_user_id();
+    let caller = VerifiedPrincipal::LocalHost {
+        caller_pid: None,
+        account_id: (!local_uid.trim().is_empty()).then_some(UserId(local_uid)),
+    };
+    let workspace_id = WorkspaceId("local".to_string());
+    let service = Arc::clone(&st.service);
+    let res = tokio::task::spawn_blocking(move || {
+        service.plugin_control_http(&caller, &workspace_id, &body)
+    })
+    .await;
+    match res {
+        Ok(Ok(mut val)) => {
+            if let Some(obj) = val.as_object_mut() {
+                obj.insert("ok".to_string(), Value::Bool(true));
+                (StatusCode::OK, Json(val)).into_response()
+            } else {
+                rpc_ok(val).into_response()
+            }
+        }
+        Ok(Err(err)) => {
+            let status = match err.kind {
+                PortErrorKind::Forbidden => StatusCode::FORBIDDEN,
+                PortErrorKind::Unavailable | PortErrorKind::CapabilityUnavailable => {
+                    StatusCode::SERVICE_UNAVAILABLE
+                }
+                _ => StatusCode::BAD_REQUEST,
+            };
+            let mut map = serde_json::Map::new();
+            map.insert("ok".to_string(), Value::Bool(false));
+            map.insert(
+                "error".to_string(),
+                Value::String(err.message().to_string()),
+            );
+            (status, Json(Value::Object(map))).into_response()
+        }
+        Err(err) => {
+            let mut map = serde_json::Map::new();
+            map.insert("ok".to_string(), Value::Bool(false));
+            map.insert("error".to_string(), Value::String(err.to_string()));
+            (StatusCode::INTERNAL_SERVER_ERROR, Json(Value::Object(map))).into_response()
         }
     }
 }
@@ -550,5 +939,99 @@ mod tests {
         assert_eq!(val["accepted"], true);
         assert_eq!(val["disposition"], "accepted");
         assert!(val.get("error").is_none());
+    }
+
+    #[tokio::test]
+    async fn local_plugin_rpc_refuses_encrypted_workspace() {
+        use axum::body::to_bytes;
+        use lody_app::{
+            AppCommand, AppQuery, AppResponse, ApplicationService, AttachedWorkspaceView,
+            WorkspaceSecurityMode,
+        };
+        use std::sync::atomic::{AtomicBool, Ordering};
+
+        struct EncryptedWorkspaceService {
+            plugin_called: AtomicBool,
+        }
+
+        impl ApplicationService for EncryptedWorkspaceService {
+            fn query(
+                &self,
+                _caller: &VerifiedPrincipal,
+                query: AppQuery,
+            ) -> PortResult<AppResponse> {
+                match query {
+                    AppQuery::ListAttachedWorkspaces => Ok(AppResponse::AttachedWorkspacesListed {
+                        workspaces: vec![AttachedWorkspaceView {
+                            workspace_id: WorkspaceId("ws-enc".to_string()),
+                            security_mode: WorkspaceSecurityMode::Encrypted {
+                                genesis_hash: "gen-1".to_string(),
+                            },
+                            active_session_count: 0,
+                        }],
+                    }),
+                    _ => unreachable!(),
+                }
+            }
+
+            fn execute(
+                &self,
+                _caller: &VerifiedPrincipal,
+                _command: AppCommand,
+            ) -> PortResult<AppResponse> {
+                unreachable!()
+            }
+
+            fn plugin_machine_rpc(
+                &self,
+                _caller: &VerifiedPrincipal,
+                _workspace_id: &WorkspaceId,
+                _scope_grant: Option<Value>,
+                _method: &str,
+                _params: &Value,
+            ) -> PortResult<Value> {
+                self.plugin_called.store(true, Ordering::SeqCst);
+                Ok(json!({ "type": "plugin/catalog", "installations": [] }))
+            }
+        }
+
+        let svc = Arc::new(EncryptedWorkspaceService {
+            plugin_called: AtomicBool::new(false),
+        });
+        let mcp_dispatcher = Arc::new(crate::mcp_http::McpDispatcher::new(
+            Arc::clone(&svc) as Arc<dyn ApplicationService>,
+            "0.0.0-test",
+        ));
+        let st = Arc::new(ServerState {
+            service: Arc::clone(&svc) as Arc<dyn ApplicationService>,
+            mcp_dispatcher,
+            data_plane: None,
+            machine_id: "m-enc".to_string(),
+            local_user_id: Arc::new(parking_lot::RwLock::new("u-1".to_string())),
+            data_dir: std::env::temp_dir(),
+            home_dir: String::new(),
+            version: "0.0.0-test".to_string(),
+            token: "tok".to_string(),
+            supervisor: None,
+            shutdown: tokio_util::sync::CancellationToken::new(),
+            task_tracker: tokio_util::task::TaskTracker::new(),
+        });
+
+        let payload = json!({
+            "machineId": "m-enc",
+            "workspaceId": "ws-enc",
+            "method": "plugin/catalog",
+            "params": {}
+        });
+        let resp = dispatch_local_machine_rpc_payload(st, payload, 128).await;
+        assert_eq!(resp.status(), StatusCode::OK);
+        let bytes = to_bytes(resp.into_body(), 64 * 1024).await.unwrap();
+        let body: Value = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(body["ok"], false, "{body}");
+        assert_eq!(body["error"], "e2ee_feature_unavailable", "{body}");
+        assert!(
+            !svc.plugin_called.load(Ordering::SeqCst),
+            "encrypted workspace plugin request must not dispatch to plaintext worker"
+        );
     }
 }

@@ -4,9 +4,8 @@
 Root `AGENTS.md`, `apps/cli/AGENTS.md`, and `../AGENTS.md` also apply.
 
 `history.ts` owns `handleACPUpdateMessage`, per-toolCallId enrichment, and
-edit-evidence extraction; `history-apply.ts` owns the CRDT history writes. Protocol
-reference: `context/acp-protocol.md`; per-agent payload quirks:
-`context/acp-agent-edit-evidence.md`.
+edit-evidence extraction; `packages/shared/src/acp/history-apply.ts` (re-exported
+here) owns the CRDT history writes.
 
 Tool updates are sparse per-toolCallId patches. Preserve omitted fields; present
 content/locations lists replace the previous list, including empty-list clears.

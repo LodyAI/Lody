@@ -28,6 +28,7 @@ import {
 import {
   CLOUD_PLATFORM_CAPABILITIES,
   accountPairingErrorCode,
+  createCapabilitySet,
   createStore,
   type PlatformProvider,
   type MutableStore,
@@ -93,6 +94,11 @@ function toWorkspaceSummary(
   };
 }
 
+/** Cloud capabilities before a private cloud composition opts into managed Lody Memory storage. */
+const DEFAULT_CLOUD_PLATFORM_CAPABILITIES = createCapabilitySet(
+  CLOUD_PLATFORM_CAPABILITIES.list().filter((capability) => capability !== 'cloudMemory')
+);
+
 /**
  * Cloud assembly for the shared frontend platform contract. Better Auth and
  * Convex remain behind this component in Phase 0; Phase 1 moves this file to
@@ -102,10 +108,12 @@ export function CloudPlatformProvider({
   children,
   createE2eeRuntime,
   prepareE2eeCreation,
+  enableCloudMemory = false,
 }: {
   children: ReactNode;
   createE2eeRuntime?: E2eeRuntimeFactory;
   prepareE2eeCreation?: PlatformE2eeWorkspaces['prepareCreation'];
+  enableCloudMemory?: boolean;
 }) {
   const electron = isElectronRenderer();
   const cloudClient = useCloudPlatformClient();
@@ -272,8 +280,8 @@ export function CloudPlatformProvider({
               cancelPendingMemberJoin: (workspaceId, expectedRequestId) =>
                 native.cancelPendingMemberJoin(workspaceId, expectedRequestId),
               memberJoinRequests: (workspaceId) => native.memberJoinRequests(workspaceId),
-              approveMemberJoin: (workspaceId, requestId, mode) =>
-                native.approveMemberJoin(workspaceId, requestId, mode),
+              approveMemberJoin: (workspaceId, requestId, mode, keyPackageHex) =>
+                native.approveMemberJoin(workspaceId, requestId, mode, keyPackageHex),
               memberKeyDeliveries: (workspaceId) => native.memberKeyDeliveries(workspaceId),
               retryMemberKeyDelivery: (workspaceId, requestId) =>
                 native.retryMemberKeyDelivery(workspaceId, requestId),
@@ -394,7 +402,15 @@ export function CloudPlatformProvider({
               seal: (workspaceId, input) => native.seal(workspaceId, input),
               openContent: (workspaceId, input) => native.openContent(workspaceId, input),
               account: (options) => native.account(options),
-              resetIdentity: (request) => native.resetIdentity(request),
+              resetIdentity: (request) => {
+                const liveSession = sessionStore.get();
+                const expectedAccountId =
+                  request.expectedAccountId ??
+                  (liveSession.status === 'authenticated' ? liveSession.user.id : undefined);
+                return native.resetIdentity(
+                  expectedAccountId ? { ...request, expectedAccountId } : request
+                );
+              },
               resetLocalAgent: (request) => native.resetLocalAgent(request),
               recordCreated: (request) => native.recordCreated(request),
               open: (workspaceId, observed, expectedAccountId) =>
@@ -685,7 +701,9 @@ export function CloudPlatformProvider({
           return toWorkspaceSummary(created, 'owner');
         },
       },
-      capabilities: CLOUD_PLATFORM_CAPABILITIES,
+      capabilities: enableCloudMemory
+        ? CLOUD_PLATFORM_CAPABILITIES
+        : DEFAULT_CLOUD_PLATFORM_CAPABILITIES,
       cloudApi: cloudPlatformApi,
       sync: {
         mode: localAgentSyncMode,
@@ -693,6 +711,7 @@ export function CloudPlatformProvider({
     }),
     [
       e2eeWorkspaces,
+      enableCloudMemory,
       sessionAccess,
       localAgentSyncMode,
       readOrganization,

@@ -1,5 +1,6 @@
 #![forbid(unsafe_code)]
 
+use crate::agent_history::{AgentHistoryListQuery, AgentHistoryReplay, AgentHistorySession};
 use crate::code_collab::{
     CodeCollabErrorCode, CodeCollabFileIndexSnapshot, CodeCollabFilesPort, CodeCollabListDirOk,
     CodeCollabOpenTextOk, CodeCollabRpcError, CodeCollabRpcResult, CodeCollabSearchFilesOk,
@@ -7,6 +8,9 @@ use crate::code_collab::{
 use crate::effects::ClockPort;
 use crate::error::{PortError, PortErrorKind, PortResult};
 use crate::identity::{LocalProjectId, SessionId, WorkspaceId};
+use crate::project_group::{
+    ProjectGroupCheckout, ProjectGroupLocalRoot, ProjectGroupMemberState, ProjectGroupWorktree,
+};
 use crate::session_title_goal::{AcpGoalCapability, AcpGoalControlResult, AcpGoalUpdate};
 use crate::storage::{
     AutomationEvidenceEntry, AutomationMatchResult, AutomationReadObservation, DiffStorePort,
@@ -38,6 +42,15 @@ pub struct InstalledArtifact {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AcpRuntimeUpdate {
+    pub target_version: String,
+    pub phase: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub percent: Option<u8>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct AcpBinaryStatus {
     pub agent_type: String,
     pub status: String,
@@ -45,6 +58,8 @@ pub struct AcpBinaryStatus {
     pub install_path: Option<String>,
     pub platform_arch: Option<String>,
     pub version: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub runtime_update: Option<AcpRuntimeUpdate>,
     pub current: Option<String>,
     pub required: Option<String>,
     pub error: Option<String>,
@@ -211,6 +226,8 @@ pub struct AcpCapabilityRefreshOutcome {
     pub acknowledged_steer: bool,
     pub session_title: bool,
     pub goal_actions: Vec<String>,
+    #[serde(default)]
+    pub rate_limits_query: bool,
     pub source_version: String,
     pub auth_required: bool,
     pub auth_methods: Vec<AcpAuthMethodSummary>,
@@ -230,6 +247,8 @@ pub struct AcpObservedSessionCapabilities {
     pub acknowledged_steer: bool,
     pub session_title: bool,
     pub goal_actions: Vec<String>,
+    #[serde(default)]
+    pub rate_limits_query: bool,
     pub source_version: String,
     pub auth_methods: Vec<AcpAuthMethodSummary>,
 }
@@ -250,6 +269,7 @@ impl AcpObservedSessionCapabilities {
             acknowledged_steer: self.acknowledged_steer,
             session_title: self.session_title,
             goal_actions: self.goal_actions,
+            rate_limits_query: self.rate_limits_query,
             source_version: self.source_version,
             auth_required: false,
             auth_methods: self.auth_methods,
@@ -321,6 +341,23 @@ pub struct AcpAuthenticateOutcome {
     pub error: Option<String>,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PiExtensionEntry {
+    pub path: String,
+    pub name: String,
+    pub source: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PiExtensionDiscovery {
+    pub version: u32,
+    pub agent_dir: String,
+    pub extensions: Vec<PiExtensionEntry>,
+    pub warnings: Vec<String>,
+}
+
 pub trait ArtifactRegistryPort: Send + Sync {
     /// Only accept remote launches present in the bundled launch catalog.
     fn is_builtin(&self, _agent: &str) -> bool {
@@ -337,6 +374,7 @@ pub trait ArtifactRegistryPort: Send + Sync {
             install_path: None,
             platform_arch: None,
             version: None,
+            runtime_update: None,
             current: None,
             required: None,
             error: Some("managed runtime artifacts unavailable".to_string()),
@@ -356,6 +394,33 @@ pub trait ArtifactRegistryPort: Send + Sync {
             version: None,
             error: Some("managed runtime artifacts unavailable".to_string()),
         })
+    }
+
+    fn acp_binary_install_cancellable(
+        &self,
+        agent_type: &str,
+        _cancel: &std::sync::atomic::AtomicBool,
+        on_progress: &(dyn Fn(AcpBinaryProgress) + Send + Sync),
+    ) -> PortResult<AcpBinaryInstallOutcome> {
+        self.acp_binary_install(agent_type, on_progress)
+    }
+
+    /// Returns `(runtime_name, target_version)` for each already-installed
+    /// managed runtime whose pinned manifest version is newer and host-compatible.
+    fn list_available_managed_runtime_updates(&self) -> Vec<(String, String)> {
+        Vec::new()
+    }
+
+    /// Removes superseded cached versions for a managed runtime while keeping
+    /// the pinned target, current installation, most-recent reusable fallback,
+    /// repair trees (`.gen-*`), and unreadable directories intact.
+    fn prune_superseded_managed_runtime_versions(&self, _agent_type: &str) -> PortResult<()> {
+        Ok(())
+    }
+
+    /// Best-effort startup cache cleanup across all managed runtimes.
+    fn prepare_managed_runtime_cache(&self) -> PortResult<()> {
+        Ok(())
     }
 
     fn probe_acp_capabilities(
@@ -383,6 +448,24 @@ pub trait ArtifactRegistryPort: Send + Sync {
         _mcp_mounts: Vec<McpServerMount>,
     ) -> PortResult<AcpSpawnSpec> {
         Err(PortError::capability_unavailable("acpLaunchResolver"))
+    }
+
+    fn pi_extensions_supported(&self) -> bool {
+        false
+    }
+
+    fn discover_pi_extensions(
+        &self,
+        _provider_env: Option<&BTreeMap<String, String>>,
+    ) -> PortResult<PiExtensionDiscovery> {
+        Err(PortError::capability_unavailable("piExtensions"))
+    }
+
+    fn query_acp_rate_limits(
+        &self,
+        _config: &AgentConfigRecord,
+    ) -> PortResult<Vec<serde_json::Value>> {
+        Err(PortError::capability_unavailable("acpRateLimits"))
     }
 }
 
@@ -429,6 +512,38 @@ pub struct CustomCommandSpec {
     pub args: Vec<String>,
 }
 
+/// Callback invoked after ACP `initialize` once `sessionCapabilities.additionalDirectories`
+/// is known, reconciling project-group directory members and returning extra directory paths
+/// to pass on `session/new`, `session/resume`, and `session/load`.
+#[derive(Clone)]
+pub struct AcpAdditionalDirectoriesResolver(
+    Arc<dyn Fn(bool) -> PortResult<Vec<String>> + Send + Sync>,
+);
+
+impl AcpAdditionalDirectoriesResolver {
+    pub fn new(resolver: impl Fn(bool) -> PortResult<Vec<String>> + Send + Sync + 'static) -> Self {
+        Self(Arc::new(resolver))
+    }
+
+    pub fn resolve(&self, supported: bool) -> PortResult<Vec<String>> {
+        (self.0)(supported)
+    }
+}
+
+impl std::fmt::Debug for AcpAdditionalDirectoriesResolver {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("AcpAdditionalDirectoriesResolver(..)")
+    }
+}
+
+impl PartialEq for AcpAdditionalDirectoriesResolver {
+    fn eq(&self, other: &Self) -> bool {
+        Arc::ptr_eq(&self.0, &other.0)
+    }
+}
+
+impl Eq for AcpAdditionalDirectoriesResolver {}
+
 #[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct AcpSessionStartupConfig {
@@ -438,6 +553,8 @@ pub struct AcpSessionStartupConfig {
     pub mode_id: Option<String>,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub config_option_values: BTreeMap<String, Value>,
+    #[serde(skip)]
+    pub resolve_additional_directories: Option<AcpAdditionalDirectoriesResolver>,
 }
 
 #[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -525,6 +642,7 @@ pub enum SteerVerdict {
 pub enum AcpNativeActivity {
     Idle,
     Running,
+    RequiresAction,
     Background,
 }
 
@@ -550,12 +668,43 @@ pub struct PermissionDecision {
     pub selected_option_id: Option<String>,
     pub cancelled: bool,
     pub notes: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub meta: Option<Value>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AcpInlineImage {
+    pub data: String,
+    #[serde(rename = "mimeType")]
+    pub mime_type: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub uri: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub enum AcpInboundEvent {
     MessageChunk {
         text: String,
+    },
+    PhasedMessageChunk {
+        text: String,
+        phase: String,
+    },
+    InlineImageChunk {
+        image: AcpInlineImage,
+    },
+    ImageGenerationBegin {
+        call_id: String,
+    },
+    ImageGenerationEnd {
+        call_id: String,
+        status: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        revised_prompt: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        saved_path: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        image: Option<AcpInlineImage>,
     },
     ThoughtChunk {
         text: String,
@@ -591,6 +740,8 @@ pub enum AcpInboundEvent {
         title: String,
         #[serde(default)]
         options: Vec<Value>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        meta: Option<Value>,
     },
     SessionActivity {
         activity: AcpNativeActivity,
@@ -608,6 +759,19 @@ pub enum AcpInboundEvent {
         title: String,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         source: Option<String>,
+    },
+    RateLimitsUpdated {
+        rate_limits: Vec<Value>,
+    },
+    SubagentEvent {
+        event: Value,
+    },
+    ContextWindowUsageUpdated {
+        size: f64,
+        used: f64,
+    },
+    SessionUsageUpdated {
+        payload: Value,
     },
     PromptFinished {
         stop_reason: String,
@@ -660,6 +824,9 @@ pub trait AcpSessionPort: Send + Sync {
     fn goal_capability(&self) -> Option<AcpGoalCapability> {
         None
     }
+    fn latest_usage(&self) -> Option<Value> {
+        None
+    }
     fn control_goal(&self, _action: &str) -> PortResult<AcpGoalControlResult> {
         Err(PortError::capability_unavailable("goalControl"))
     }
@@ -690,6 +857,11 @@ pub trait AcpSessionPort: Send + Sync {
     fn cancel_turn(&self) -> PortResult<()>;
     fn cancel_subagent(&self, _task_id: &str) -> PortResult<()> {
         Err(PortError::capability_unavailable("subagentCancel"))
+    }
+    /// Deletes an ephemeral session (such as title generation) when the agent advertises
+    /// `sessionCapabilities.delete`. Returns `Ok(false)` without sending a request otherwise.
+    fn delete_session(&self) -> PortResult<bool> {
+        Ok(false)
     }
     fn terminate(&self) -> PortResult<()>;
     /// Returns the OS PID of the underlying ACP child process when still managed by this port.
@@ -751,6 +923,22 @@ pub trait AcpLauncherPort: Send + Sync {
     ) -> PortResult<AcpSessionArchiveOutcome> {
         Ok(AcpSessionArchiveOutcome::Unsupported)
     }
+    /// Lists the conversations the agent stored for `spec.cwd`.
+    fn list_history_sessions(
+        &self,
+        _spec: &AcpSpawnSpec,
+        _query: &AgentHistoryListQuery,
+    ) -> PortResult<Vec<AgentHistorySession>> {
+        Err(PortError::capability_unavailable("agentHistory"))
+    }
+    /// Replays one stored conversation without continuing it.
+    fn read_history_session(
+        &self,
+        _spec: &AcpSpawnSpec,
+        _session_id: &str,
+    ) -> PortResult<AgentHistoryReplay> {
+        Err(PortError::capability_unavailable("agentHistory"))
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -762,6 +950,38 @@ pub struct WorktreeLease {
     pub worktree_path: PathBuf,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ArchiveBackupOutcome {
+    Missing,
+    Retained {
+        reason: &'static str,
+        branch_name: Option<String>,
+        backup_commit_created: bool,
+    },
+    ReadyToRemove {
+        branch_name: String,
+        backup_commit_created: bool,
+    },
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct GitHostInstanceDescriptor {
+    pub id: String,
+    pub kind: String,
+    pub base_url: String,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub ssh_hosts: Vec<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RemoteRepoRef {
+    pub provider: String,
+    pub base_url: String,
+    pub repo_path: String,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct LocalProjectGitSummary {
@@ -769,6 +989,10 @@ pub struct LocalProjectGitSummary {
     pub current_branch: Option<String>,
     pub default_branch: Option<String>,
     pub github_repo_full_name: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub remote_repo: Option<RemoteRepoRef>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub unmatched_remote_host: Option<String>,
 }
 
 impl LocalProjectGitSummary {
@@ -778,6 +1002,8 @@ impl LocalProjectGitSummary {
             current_branch: None,
             default_branch: None,
             github_repo_full_name: None,
+            remote_repo: None,
+            unmatched_remote_host: None,
         }
     }
 }
@@ -970,6 +1196,8 @@ pub struct ProjectSkillEntry {
     pub id: String,
     pub name: String,
     #[serde(skip_serializing_if = "Option::is_none")]
+    pub display_name: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub description: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub version: Option<String>,
@@ -1012,6 +1240,17 @@ pub struct ProjectSkillsListing {
 pub struct GithubCheckout {
     pub repository: String,
     pub environment: std::collections::BTreeMap<String, String>,
+    /// Explicit local branch or commit ref to branch from without fetching origin (fork only).
+    pub local_fork_source: Option<String>,
+}
+
+/// Secret-free origin URL plus an isolated git environment scoped to one GitLab instance.
+pub struct GitLabCheckout {
+    pub repo_id: String,
+    pub clone_url: String,
+    pub environment: std::collections::BTreeMap<String, String>,
+    /// Explicit local branch or commit ref to branch from without fetching origin (fork only).
+    pub local_fork_source: Option<String>,
 }
 
 pub trait WorktreePort: Send + Sync {
@@ -1043,13 +1282,148 @@ pub trait WorktreePort: Send + Sync {
     ) -> PortResult<WorktreeLease> {
         Err(PortError::capability_unavailable("githubPrivateCheckout"))
     }
+    /// Managed GitLab checkout with host-scoped env config entries and a secret-free origin URL.
+    fn checkout_gitlab(
+        &self,
+        _checkout: GitLabCheckout,
+        _session: &SessionId,
+        _base: Option<&str>,
+        _restore: Option<&str>,
+    ) -> PortResult<WorktreeLease> {
+        Err(PortError::capability_unavailable("gitlabCheckout"))
+    }
+    /// The real path of a group session's directory, or `None` when it does not exist and
+    /// `create` is false. A path that resolves outside its storage root is refused.
+    fn project_group_dir(
+        &self,
+        _group_root: &str,
+        _session: &SessionId,
+        _create: bool,
+    ) -> PortResult<Option<PathBuf>> {
+        Err(PortError::capability_unavailable("multiRepoProject"))
+    }
+    fn resolve_project_group_local_root(&self, _root: &Path) -> PortResult<ProjectGroupLocalRoot> {
+        Err(PortError::capability_unavailable("multiRepoProject"))
+    }
+    fn inspect_project_group_member(
+        &self,
+        _group_dir: &Path,
+        _dir: &str,
+    ) -> PortResult<ProjectGroupMemberState> {
+        Err(PortError::capability_unavailable("multiRepoProject"))
+    }
+    /// Reuses an existing checkout as it is. Never deletes a branch or a user's file.
+    fn checkout_project_group_member(
+        &self,
+        _group_dir: &Path,
+        _session: &SessionId,
+        _checkout: ProjectGroupCheckout,
+    ) -> PortResult<ProjectGroupWorktree> {
+        Err(PortError::capability_unavailable("multiRepoProject"))
+    }
+    /// Links a member that is not a repository; a real entry of that name is kept and refused.
+    fn link_project_group_member(
+        &self,
+        _group_dir: &Path,
+        _dir: &str,
+        _target: &Path,
+    ) -> PortResult<()> {
+        Err(PortError::capability_unavailable("multiRepoProject"))
+    }
+    /// Reconciles a non-Git project-group member directory link. Returns `true` when the
+    /// member is reachable through a symlink in `group_dir`, or `false` when it should be
+    /// passed as an additional directory instead.
+    fn reconcile_project_group_member_link(
+        &self,
+        group_dir: &Path,
+        dir: &str,
+        target: &Path,
+        additional: bool,
+    ) -> PortResult<bool> {
+        if additional {
+            Ok(false)
+        } else {
+            self.link_project_group_member(group_dir, dir, target)?;
+            Ok(true)
+        }
+    }
     fn release_worktree(&self, lease: &WorktreeLease) -> PortResult<()>;
+    /// Whether `worktree` has an `artifact-cleaned` marker or set-aside local files waiting.
+    fn needs_setup_rerun(&self, _worktree: &Path) -> bool {
+        false
+    }
+    /// Sets aside ignored local files and removes symlinks before a setup rerun.
+    /// Returns `false` when nothing needed to run.
+    fn begin_setup_rerun(&self, _worktree: &Path, _now_ms: u64) -> PortResult<bool> {
+        Ok(false)
+    }
+    /// Restores set-aside local files after a setup rerun; clears the artifact marker only on success.
+    fn finish_setup_rerun(
+        &self,
+        _worktree: &Path,
+        _succeeded: bool,
+        _now_ms: u64,
+    ) -> PortResult<()> {
+        Ok(())
+    }
+    /// Moves set-aside local files (and artifact marker) from an alternate repo-key folder
+    /// (such as TS's `local---<hash>`) into `worktree`'s own sibling folders if absent.
+    fn adopt_held_local_files(
+        &self,
+        _worktree: &Path,
+        _alternate_worktree: &Path,
+    ) -> PortResult<bool> {
+        Ok(false)
+    }
+    /// Verifies containment, repo availability, and named branch, commits any dirty changes
+    /// (keeping repository hooks enabled), and reports whether the worktree is clean and safe to
+    /// remove.
+    fn inspect_and_backup_worktree_for_archive(
+        &self,
+        _worktree: &Path,
+        _session_id: &str,
+    ) -> PortResult<ArchiveBackupOutcome> {
+        Ok(ArchiveBackupOutcome::Retained {
+            reason: "unsupported",
+            branch_name: None,
+            backup_commit_created: false,
+        })
+    }
+    /// Removes an archived session worktree directory after verifying it is still contained,
+    /// clean, and on `expected_branch`, preserving the branch and discarding sibling held/marker
+    /// artifacts.
+    fn remove_archived_worktree(
+        &self,
+        _worktree: &Path,
+        _session_id: &str,
+        _expected_branch: &str,
+    ) -> PortResult<()> {
+        Err(PortError::new(
+            PortErrorKind::CapabilityUnavailable,
+            "Archive worktree removal is not supported by this worktree port",
+        ))
+    }
+    /// Discards sibling `reclaimed/<session_id>*` and `artifact-cleaned/<session_id>` files.
+    fn discard_worktree_local_artifacts(&self, _worktree: &Path) -> PortResult<()> {
+        Ok(())
+    }
+    /// Root directory containing managed `<repo_id>/worktrees/<session_id>` trees, if supported.
+    fn managed_repos_root(&self) -> Option<&Path> {
+        None
+    }
     /// Whether `workdir` has uncommitted or untracked changes that a new fork worktree would not copy.
     fn is_git_workdir_dirty(&self, _workdir: &Path) -> PortResult<bool> {
         Ok(false)
     }
     fn inspect_git_summary(&self, _root: &Path) -> LocalProjectGitSummary {
         LocalProjectGitSummary::non_git()
+    }
+    fn inspect_git_summary_with_hosts(
+        &self,
+        root: &Path,
+        _git_hosts: &[GitHostInstanceDescriptor],
+    ) -> LocalProjectGitSummary {
+        self.inspect_git_summary(root)
     }
     fn probe_local_project_member(&self, _root: &Path) -> ProjectLocalMemberProbe {
         ProjectLocalMemberProbe::non_git()
@@ -1140,6 +1514,7 @@ pub trait WorktreePort: Send + Sync {
         _root: &Path,
         _skill_dirs: &[String],
         _known_fingerprint: Option<&str>,
+        _include_display_names: bool,
     ) -> PortResult<ProjectSkillsListing> {
         Ok(ProjectSkillsListing {
             groups: Vec::new(),
@@ -1151,6 +1526,9 @@ pub trait WorktreePort: Send + Sync {
         &self,
         _home_dir: &Path,
         _known_fingerprint: Option<&str>,
+        _data_dir: Option<&Path>,
+        _magpie_gateway_url: Option<&str>,
+        _include_display_names: bool,
     ) -> PortResult<ProjectSkillsListing> {
         Ok(ProjectSkillsListing {
             groups: Vec::new(),
@@ -1564,6 +1942,32 @@ pub trait GithubPollerClientPort: Send + Sync {
         head_sha: &str,
         token: Option<&str>,
     ) -> Result<GithubWorkflowRunsSnapshot, GithubPollError>;
+    /// Discovers the newest open and newest merged/closed same-repo PRs for `branch`.
+    fn discover_pull_requests_by_branch(
+        &self,
+        _repository: &str,
+        _branch: &str,
+        _token: Option<&str>,
+    ) -> Result<Vec<GithubPullRequestSnapshot>, GithubPollError> {
+        Ok(Vec::new())
+    }
+    /// Batched branch discovery keyed by branch name. Defaults to sequential calls.
+    fn discover_pull_requests_by_branches(
+        &self,
+        repository: &str,
+        branches: &[String],
+        token: Option<&str>,
+    ) -> Result<std::collections::HashMap<String, Vec<GithubPullRequestSnapshot>>, GithubPollError>
+    {
+        let mut out = std::collections::HashMap::new();
+        for branch in branches {
+            out.insert(
+                branch.clone(),
+                self.discover_pull_requests_by_branch(repository, branch, token)?,
+            );
+        }
+        Ok(out)
+    }
 }
 
 #[derive(Default)]
@@ -1648,3 +2052,106 @@ pub const CHILD_CREDENTIAL_ENV_BLOCKLIST: [&str; 14] = [
     "GH_TOKEN",
     "GITHUB_TOKEN",
 ];
+
+/// Legacy launch guard sentinels matching `packages/shared/src/agent-account-profile.ts`
+/// and `packages/shared/src/codex-auth-profile.ts`.
+pub const AGENT_ACCOUNT_PROFILE_LEGACY_LAUNCH_GUARD: &str = "\0lody-account-profile-v1";
+pub const CODEX_PROFILE_LEGACY_LAUNCH_GUARD: &str = "\0lody-codex-profile-v1";
+
+enum LegacyGuardKind {
+    RuntimeOverride(&'static str, &'static str),
+    Env(&'static str, &'static str),
+}
+
+fn managed_profile_legacy_guard(raw: &Value) -> Option<LegacyGuardKind> {
+    if raw.get("codexAuth").is_some_and(|v| !v.is_null()) {
+        return Some(LegacyGuardKind::RuntimeOverride(
+            "codexPath",
+            CODEX_PROFILE_LEGACY_LAUNCH_GUARD,
+        ));
+    }
+    if raw.get("accountProfile").is_some_and(|v| !v.is_null()) {
+        return match raw.get("agentType").and_then(Value::as_str) {
+            Some("claude") => Some(LegacyGuardKind::RuntimeOverride(
+                "claudeCodeExecutable",
+                AGENT_ACCOUNT_PROFILE_LEGACY_LAUNCH_GUARD,
+            )),
+            Some("grok") => Some(LegacyGuardKind::RuntimeOverride(
+                "grokPath",
+                AGENT_ACCOUNT_PROFILE_LEGACY_LAUNCH_GUARD,
+            )),
+            Some("minimax") => Some(LegacyGuardKind::Env(
+                "MINIMAX_CODE_PATH",
+                AGENT_ACCOUNT_PROFILE_LEGACY_LAUNCH_GUARD,
+            )),
+            _ => None,
+        };
+    }
+    None
+}
+
+/// Strips TS `encodeAgentAccountProfileConfig` legacy launch guards when reading a raw
+/// provider config row, matching `stripManagedProfileLegacyGuards`.
+pub fn strip_managed_profile_legacy_guards(raw: &Value) -> Value {
+    let Some(guard) = managed_profile_legacy_guard(raw) else {
+        return raw.clone();
+    };
+    let mut out = raw.clone();
+    let Some(obj) = out.as_object_mut() else {
+        return out;
+    };
+    match guard {
+        LegacyGuardKind::RuntimeOverride(key, sentinel) => {
+            if let Some(ro) = obj
+                .get_mut("runtimeOverrides")
+                .and_then(Value::as_object_mut)
+                && ro.get(key).and_then(Value::as_str) == Some(sentinel)
+            {
+                ro.remove(key);
+                if ro.is_empty() {
+                    obj.remove("runtimeOverrides");
+                }
+            }
+        }
+        LegacyGuardKind::Env(key, sentinel) => {
+            if let Some(env) = obj.get_mut("env").and_then(Value::as_object_mut)
+                && env.get(key).and_then(Value::as_str) == Some(sentinel)
+            {
+                env.remove(key);
+            }
+        }
+    }
+    out
+}
+
+/// Encodes legacy launch guards onto a persisted provider config row so older clients
+/// refuse to launch an isolated account on the default account, matching
+/// `encodeAgentAccountProfileConfig`.
+pub fn encode_managed_profile_legacy_guards(raw: &Value) -> Value {
+    let Some(guard) = managed_profile_legacy_guard(raw) else {
+        return raw.clone();
+    };
+    let mut out = raw.clone();
+    let Some(obj) = out.as_object_mut() else {
+        return out;
+    };
+    match guard {
+        LegacyGuardKind::RuntimeOverride(key, sentinel) => {
+            let ro = obj
+                .entry("runtimeOverrides")
+                .or_insert_with(|| Value::Object(serde_json::Map::new()));
+            if let Some(map) = ro.as_object_mut() {
+                map.insert(key.to_string(), Value::String(sentinel.to_string()));
+            }
+        }
+        LegacyGuardKind::Env(key, sentinel) => {
+            let env = obj
+                .entry("env")
+                .or_insert_with(|| Value::Object(serde_json::Map::new()));
+            if let Some(map) = env.as_object_mut() {
+                map.insert(key.to_string(), Value::String(sentinel.to_string()));
+            }
+        }
+    }
+    out
+}

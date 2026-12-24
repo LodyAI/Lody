@@ -35,10 +35,9 @@ as the four obligations.
 The invariant is repeated deliberately, at decreasing distance from the code: the Spec
 holds intent; `apps/cli/src/lib/loro/AGENTS.md` holds the binding one-paragraph rule;
 `.agents/docs/cli-lib-loro-presence.md` holds the routed-out detail and the diagnosis
-procedure; and the write boundaries themselves — `LODY_PRESENCE_CHANNEL`,
-`CliPresenceRuntime.writeLocalOrigin`, `SessionActivePresenceController.setPhase` —
-carry the constraint in their own doc comments, because that is what an agent editing
-those files sees first. A new `.claude/skills/lody-loro-sync-stack/SKILL.md` covers the
+procedure; and the channel definition itself, `LODY_PRESENCE_CHANNEL`
+(`packages/shared/src/presence.ts`), carries the constraint in its own doc comment,
+because that is what an agent editing that file sees first. A new `.claude/skills/lody-loro-sync-stack/SKILL.md` covers the
 channel topology for work that starts outside any of those files.
 
 Routing was required, not stylistic: that `AGENTS.md` sat 123 bytes under the 8 KiB gate,
@@ -84,7 +83,7 @@ needs its own measurement and a separate scope:
 - `workspace-presence-transport.ts` publishes session-viewing on mount and on session
   change with no debounce, and a switch costs a delete plus a set. Rapid keyboard
   navigation can drive it far above a human's switching rate.
-- `CliPresenceRuntime.republishLocalState()` loops over every active session on each
+- `PresenceReplica.republish()` loops over every active session on each
   `joined` edge, so a reconnect flap on a many-session machine emits bursts in front of
   the heartbeat it also rewrites.
 - `message-handler.ts` publishes an image-generation phase from an ACP-event promise

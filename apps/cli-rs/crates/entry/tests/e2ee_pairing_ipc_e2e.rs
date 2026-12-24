@@ -5,8 +5,8 @@ use lody_app::{
     VerifiedPrincipal,
 };
 use lody_entry::{
-    DaemonRunMetadata, DispatchPlan, LocalDaemonOptions, execute_offline_oneshot, parse_cli_args,
-    serve_local_daemon_with_options,
+    DaemonRunMetadata, DispatchPlan, LocalDaemonOptions, OneShotAction, execute_offline_oneshot,
+    parse_cli_args, serve_local_daemon_with_options,
 };
 use lody_ports::MachineId;
 use serde_json::{Value, json};
@@ -342,6 +342,47 @@ fn e2ee_pair_confirmation_preserves_all_groups_and_escapes_machine_controls() {
             "protection": "os-keystore", "confirmationSummary": summary,
         })
     );
+}
+
+/// `--start` rides on the same one-shot pairing plan. The library path never starts a daemon
+/// itself (the one-shot runtime still holds the storage lease), so it refuses the flag instead of
+/// pairing and silently skipping the start.
+#[test]
+fn pair_start_parses_to_the_pairing_plan_and_is_not_honored_by_the_library_path() {
+    let plain = parse(&["pair", "--offer", SYNTHETIC_SECRET, "--json"]).unwrap();
+    let started = parse(&["pair", "--offer", SYNTHETIC_SECRET, "--start", "--json"]).unwrap();
+    assert_ne!(plain, started);
+    assert_eq!(
+        started,
+        parse(&[
+            "machine",
+            "pair",
+            "--e2ee-offer",
+            SYNTHETIC_SECRET,
+            "--json",
+            "--start"
+        ])
+        .unwrap()
+    );
+    assert!(!format!("{started:?}").contains(SYNTHETIC_SECRET));
+    let DispatchPlan::OneShot(OneShotAction::Pair(args)) = started else {
+        panic!("expected the pairing one-shot")
+    };
+    assert!(args.start_requested());
+    let DispatchPlan::OneShot(OneShotAction::Pair(args)) = plain else {
+        panic!("expected the pairing one-shot")
+    };
+    assert!(!args.start_requested());
+    assert!(parse(&["pair", "--offer", SYNTHETIC_SECRET, "--start=yes"]).is_err());
+
+    let DispatchPlan::OneShot(action) =
+        parse(&["pair", "--offer", SYNTHETIC_SECRET, "--start"]).unwrap()
+    else {
+        panic!("expected a one-shot command")
+    };
+    let err = execute_offline_oneshot(&PairingService, action).unwrap_err();
+    assert!(err.message().contains("--start"));
+    assert!(!err.message().contains(SYNTHETIC_SECRET));
 }
 
 #[test]

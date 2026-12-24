@@ -17,6 +17,10 @@ import { useAtomValue, useSetAtom } from 'jotai';
 import type { AgentCreateLinkTarget } from '@lody/shared/session-link';
 import { v4 as uuidv4 } from 'uuid';
 import { toast } from '@/lib/toast';
+import {
+  localizeAcpConfigOptionSelectors,
+  localizeAcpSelectorOptions,
+} from '@/lib/acp-selector-i18n';
 import { usePostHog } from '@/lib/posthog-context';
 import {
   computeTitleGenerationDefaults,
@@ -153,6 +157,7 @@ import { settingsCatalog as catalog, settingsSurface as surface } from './surfac
 import { BubInstallGuide } from './bub-install-guide';
 import { PiExtensionsField } from './pi-extensions-field';
 import { ProviderSetupRow } from './provider-setup-row';
+import { localMachineIdAtom } from '@/atoms/local-probe';
 import {
   getAgentConfigsByMachineAtomFamily,
   getAgentMetaByIdAtomFamily,
@@ -2271,15 +2276,17 @@ function SupportedAgentConfigDialog(props: AgentConfigDialogProps) {
       : null;
   const titleSelectors = useMemo<AcpConfigOptionSelector[]>(() => {
     if (!capabilitiesReady || acpProvidesSessionTitle) return [];
-    return buildAllConfigOptionSelectors({
+    const target = {
       configId: agentConfigId,
       cliType: formData.cliType,
       agentType: formData.agentType,
       selectedModelId: selectedTitleModelId,
       runtimeOverrides: formData.runtimeOverrides,
       machine,
-    });
+    };
+    return localizeAcpConfigOptionSelectors(buildAllConfigOptionSelectors(target), t, target);
   }, [
+    t,
     machine,
     agentConfigId,
     formData.cliType,
@@ -2292,13 +2299,14 @@ function SupportedAgentConfigDialog(props: AgentConfigDialogProps) {
 
   const permissionDefaultField = useMemo(() => {
     if (!capabilitiesReady || mode.kind !== 'edit') return null;
-    const selectorOptions = buildAcpSelectorOptions({
+    const target = {
       configId: agentConfigId,
       cliType: formData.cliType,
       agentType: formData.agentType,
       runtimeOverrides: formData.runtimeOverrides,
       machine,
-    });
+    };
+    const selectorOptions = localizeAcpSelectorOptions(buildAcpSelectorOptions(target), t, target);
     const face = resolvePermissionModeFace({
       modeOptions: selectorOptions.modeOptions,
       selectedModeId: null,
@@ -2533,6 +2541,7 @@ function SupportedAgentConfigDialog(props: AgentConfigDialogProps) {
     });
   }, [isPreset, titleSelectors, formData.titleGeneration?.configOptionValues]);
 
+  const localMachineId = useAtomValue(localMachineIdAtom);
   const envTextareaRef = useRef<EnvVarsTextareaHandle>(null);
   const additionalEnv = isDeepSeekBuiltin ? omitDeepSeekProtectedEnv(formData.env) : formData.env;
   const isDialogManagedDeepSeekKey = (name: string) =>
@@ -3688,6 +3697,9 @@ function SupportedAgentConfigDialog(props: AgentConfigDialogProps) {
                     setVerifiedBuiltinContext(builtinVerificationContext);
                   }
                 }}
+                onAuthenticatedWithoutCapabilities={() => {
+                  setAccountsRefreshVersion((version) => version + 1);
+                }}
               />
             </Field>
           ) : null}
@@ -3701,7 +3713,8 @@ function SupportedAgentConfigDialog(props: AgentConfigDialogProps) {
                 machineId={machine.id}
                 configId={agentConfigId}
                 supported={
-                  machineSupportsProtocolCapability(machine, 'sorbetCredentials', 1) ||
+                  (machine.id === localMachineId &&
+                    machineSupportsProtocolCapability(machine, 'sorbetCredentials', 1)) ||
                   machineSupportsProtocolCapability(machine, 'sorbetCredentialsRemote', 1) ||
                   machineSupportsProtocolCapability(
                     machine,

@@ -5,7 +5,7 @@ import type { CodeCollabAllChangesScope, MachineId, SupportedLanguage } from '@l
 import type { AppActionLink } from '@lody/shared/session-link';
 import type { MobileKeyboardAction } from '@/lib/mobile-keyboard-action';
 import { isSymbolFontFamily } from '@/lib/local-fonts';
-import { SETTINGS_DEFAULT_TAB, type SettingsTabId } from '@/components/settings/settings-tabs';
+import { SETTINGS_DEFAULT_TAB, type SettingsTabId } from '@/components/settings/settings-tab-ids';
 
 /** Automatically load external HTTPS images in GitHub review content on this device. */
 export const prRemoteImagesEnabledAtom = atomWithStorage<boolean>(
@@ -262,8 +262,8 @@ export const electronSessionCompletionNotificationsEnabledAtom = atomWithStorage
   true
 );
 
-// Desktop app, per computer: while this window is focused, the Host that finishes
-// one of your turns skips the mobile push (published as `desktop-foreground` presence).
+// Desktop app, per computer: while the app is open (computer awake and unlocked), Hosts
+// skip your mobile pushes (published as `desktop-foreground` presence).
 export const electronSuppressMobilePushWhenFocusedAtom = atomWithStorage<boolean>(
   'lody-electron-suppress-mobile-push-when-focused',
   true
@@ -432,6 +432,24 @@ export const lodyAgentFeatureEnabledAtom = atom(
   (get) => get(developerModeEnabledAtom) && get(lodyAgentBetaEnabledAtom)
 );
 
+export const BOT_MODE_BETA_STORAGE_KEY = 'lody-bot-mode-beta-enabled';
+
+/**
+ * Developer-only opt-in for Bot mode (Bots, connectors, Bot Memory, `@Bot`
+ * mentions, and the floating Inbox island). Defaults to off and requires
+ * Developer mode + this switch together, matching every other hidden beta.
+ */
+export const botModeBetaEnabledAtom = atomWithStorage<boolean>(
+  BOT_MODE_BETA_STORAGE_KEY,
+  false,
+  undefined,
+  { getOnInit: true }
+);
+
+export const botModeFeatureEnabledAtom = atom(
+  (get) => get(developerModeEnabledAtom) && get(botModeBetaEnabledAtom)
+);
+
 /**
  * The Lody Agent Spotlight modal is strictly an opt-in Beta announcement.
  * Requiring both the feature gate and the explicit Beta opt-in guarantees that
@@ -450,7 +468,6 @@ export const lodyAgentSpotlightSeenAtom = atomWithStorage<boolean>(
   undefined,
   { getOnInit: true }
 );
-
 export const internalExtensionsBetaEnabledAtom = atomWithStorage<boolean>(
   'lody-internal-extensions-beta-enabled',
   false,
@@ -473,6 +490,20 @@ export const cloudMachinesBetaEnabledAtom = atomWithStorage<boolean>(
 
 export const cloudMachinesDeveloperGateAtom = atom(
   (get) => get(developerModeEnabledAtom) && get(cloudMachinesBetaEnabledAtom)
+);
+
+export const RUST_DAEMON_BETA_STORAGE_KEY = 'lody-rust-daemon-beta-enabled';
+
+/** Install commands for new machines use the experimental Rust daemon while this is on. */
+export const rustDaemonBetaEnabledAtom = atomWithStorage<boolean>(
+  RUST_DAEMON_BETA_STORAGE_KEY,
+  false,
+  undefined,
+  { getOnInit: true }
+);
+
+export const rustDaemonDeveloperGateAtom = atom(
+  (get) => get(developerModeEnabledAtom) && get(rustDaemonBetaEnabledAtom)
 );
 
 export type MachinePairingDialogRequest =

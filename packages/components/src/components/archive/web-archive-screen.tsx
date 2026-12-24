@@ -1,6 +1,6 @@
 import type { ReactNode } from 'react';
 import { useAtomValue, useSetAtom } from 'jotai';
-import { Archive, ChevronDown, Trash2, Undo2, X } from 'lucide-react';
+import { ArrowLeft, ChevronDown, Trash2, Undo2, X } from 'lucide-react';
 import { useTranslation } from 'react-i18next';
 import * as stylex from '@stylexjs/stylex';
 import { colors } from '@lody/ui/tokens/colors.stylex';
@@ -23,8 +23,11 @@ import { SidebarHistoryControls } from '../sidebar-history-controls';
 
 type ArchiveScope = 'my' | 'team';
 
+const WIDE = '@media (min-width: 640px)';
+
 const styles = stylex.create({
   screen: {
+    '--archive-gutter': { default: space[4], [WIDE]: space[6] },
     display: 'flex',
     flexDirection: 'column',
     width: '100%',
@@ -33,43 +36,59 @@ const styles = stylex.create({
     overflow: 'hidden',
     backgroundColor: colors.background,
   },
-  /* The session tab bar's 44px row, so the sidebar toggle sits at the same spot
-     across views. The page is flat: no rule under the header. */
+  /* Full-page header matching ScheduleList's 52px rhythm and the 24px
+     horizontal rail of the search toolbar and list cards below. Kept as
+     single padding declarations so Windows caption / macOS traffic-light
+     insets replace them cleanly. The page stays flat: no rule under the header. */
   header: {
     boxSizing: 'border-box',
     display: 'flex',
     flexShrink: 0,
     alignItems: 'center',
-    gap: space[3],
+    gap: space[2],
     width: '100%',
-    height: 'calc(2.75rem + var(--safe-area-top))',
+    height: 'calc(52px + var(--safe-area-top))',
     paddingTop: 'var(--safe-area-top)',
-    paddingLeft: 'calc(16px + var(--safe-area-left))',
-    paddingRight: 'calc(16px + var(--safe-area-right))',
+    paddingLeft: 'calc(var(--archive-gutter) + var(--safe-area-left))',
+    paddingRight: 'calc(var(--archive-gutter) + var(--safe-area-right))',
     backgroundColor: colors.background,
   },
   // The show-sidebar button's -4px lands its left edge at 96px, matching Chat
   // Landing and clearing the traffic lights by 24px.
   headerBesideTrafficLights: { paddingLeft: '100px' },
   sidebarToggle: { marginInlineStart: '-4px' },
+  /* Align the leading 28px icon button's 16px glyph edge onto the page's
+     gutter rail (6px inset per side) when no sidebar controls precede it. */
+  leadingActionFlush: { marginInlineStart: '-6px' },
   glyph: { width: '16px', height: '16px' },
   glyphSmall: { width: '14px', height: '14px' },
   selectedCount: {
     fontSize: text.subheadlineSize,
+    fontWeight: 500,
     lineHeight: text.subheadlineLeading,
-    color: colors.secondaryLabel,
-  },
-  spacer: { flexGrow: 1 },
-  titleGroup: { display: 'flex', alignItems: 'center', gap: space[2] },
-  titleGlyph: { flexShrink: 0, width: '16px', height: '16px', color: colors.secondaryLabel },
-  title: {
-    margin: 0,
-    fontSize: text.bodySize,
-    fontWeight: 600,
-    lineHeight: text.bodyLeading,
+    fontVariantNumeric: 'tabular-nums',
     color: colors.label,
   },
-  scope: { minWidth: 0, marginInlineStart: space[2] },
+  spacer: { flexGrow: 1, minWidth: space[2] },
+  title: {
+    margin: 0,
+    minWidth: 0,
+    overflow: 'hidden',
+    textOverflow: 'ellipsis',
+    whiteSpace: 'nowrap',
+    fontSize: text.headlineSize,
+    fontWeight: 600,
+    lineHeight: text.headlineLeading,
+    letterSpacing: '-0.015em',
+    color: colors.label,
+  },
+  bulkActions: {
+    display: 'flex',
+    flexShrink: 0,
+    alignItems: 'center',
+    gap: space[2],
+  },
+  scope: { flexShrink: 0, minWidth: 0 },
   scopeLabel: {
     minWidth: 0,
     overflow: 'hidden',
@@ -98,6 +117,7 @@ export type WebArchiveScreenProps = {
   bulkRestoreDisabled?: boolean;
   bulkRestoreDisabledReason?: string;
   onArchiveScopeChange: (scope: ArchiveScope) => void;
+  onBack?: () => void;
   onExitMultiSelect: () => void;
   onBulkRestore: () => void;
   onRequestBulkDelete: () => void;
@@ -113,6 +133,7 @@ export function WebArchiveScreen({
   bulkRestoreDisabled = false,
   bulkRestoreDisabledReason,
   onArchiveScopeChange,
+  onBack,
   onExitMultiSelect,
   onBulkRestore,
   onRequestBulkDelete,
@@ -164,14 +185,16 @@ export function WebArchiveScreen({
           {isMultiSelectMode ? (
             <>
               <Button
+                type="button"
                 variant="ghost"
                 size="small"
                 icon
                 aria-label={t('archive.multiSelect.exit', 'Exit selection')}
+                xstyle={!isLeftSidebarHidden && styles.leadingActionFlush}
                 className={dragExemptClassName}
                 onClick={onExitMultiSelect}
               >
-                <X {...stylex.props(styles.glyph)} />
+                <X {...stylex.props(styles.glyph)} strokeWidth={1.5} aria-hidden="true" />
               </Button>
               <span {...stylex.props(styles.selectedCount)}>
                 {t('archive.multiSelect.selected', '{{count}} selected', {
@@ -179,34 +202,50 @@ export function WebArchiveScreen({
                 })}
               </span>
               <div {...stylex.props(styles.spacer)} />
-              <Button
-                variant="secondary"
-                size="small"
-                disabled={selectedCount === 0 || isBulkActionBusy || bulkRestoreDisabled}
-                title={bulkRestoreDisabled ? bulkRestoreDisabledReason : undefined}
-                className={dragExemptClassName}
-                onClick={onBulkRestore}
-              >
-                <Undo2 {...stylex.props(styles.glyphSmall)} />
-                {t('archive.multiSelect.restore', 'Restore')}
-              </Button>
-              <Button
-                variant="destructive"
-                size="small"
-                disabled={selectedCount === 0 || isBulkActionBusy}
-                className={dragExemptClassName}
-                onClick={onRequestBulkDelete}
-              >
-                <Trash2 {...stylex.props(styles.glyphSmall)} />
-                {t('archive.multiSelect.delete', 'Delete')}
-              </Button>
+              <div {...stylex.props(styles.bulkActions)}>
+                <Button
+                  type="button"
+                  variant="secondary"
+                  size="small"
+                  disabled={selectedCount === 0 || isBulkActionBusy || bulkRestoreDisabled}
+                  title={bulkRestoreDisabled ? bulkRestoreDisabledReason : undefined}
+                  className={dragExemptClassName}
+                  onClick={onBulkRestore}
+                >
+                  <Undo2 {...stylex.props(styles.glyphSmall)} aria-hidden="true" />
+                  {t('archive.multiSelect.restore', 'Restore')}
+                </Button>
+                <Button
+                  type="button"
+                  variant="destructive"
+                  size="small"
+                  disabled={selectedCount === 0 || isBulkActionBusy}
+                  className={dragExemptClassName}
+                  onClick={onRequestBulkDelete}
+                >
+                  <Trash2 {...stylex.props(styles.glyphSmall)} aria-hidden="true" />
+                  {t('archive.multiSelect.delete', 'Delete')}
+                </Button>
+              </div>
             </>
           ) : (
             <>
-              <div {...stylex.props(styles.titleGroup)}>
-                <Archive {...stylex.props(styles.titleGlyph)} />
-                <h1 {...stylex.props(styles.title)}>{t('archive.title', 'Archive')}</h1>
-              </div>
+              {onBack ? (
+                <Button
+                  type="button"
+                  variant="ghost"
+                  size="small"
+                  icon
+                  aria-label={t('archive.leave', 'Leave Archive')}
+                  xstyle={!isLeftSidebarHidden && styles.leadingActionFlush}
+                  className={dragExemptClassName}
+                  onClick={onBack}
+                >
+                  <ArrowLeft {...stylex.props(styles.glyph)} strokeWidth={1.5} aria-hidden="true" />
+                </Button>
+              ) : null}
+              <h1 {...stylex.props(styles.title)}>{t('archive.title', 'Archive')}</h1>
+              <div {...stylex.props(styles.spacer)} />
               <div {...stylex.props(styles.scope)}>
                 <Menu.Root>
                   <Menu.Trigger
@@ -215,14 +254,15 @@ export function WebArchiveScreen({
                         type="button"
                         variant="ghost"
                         size="small"
+                        data-popup-trigger
                         className={dragExemptClassName}
                       >
                         <span {...stylex.props(styles.scopeLabel)}>{scopeLabel}</span>
-                        <ChevronDown {...stylex.props(styles.chevron)} />
+                        <ChevronDown {...stylex.props(styles.chevron)} aria-hidden="true" />
                       </Button>
                     }
                   />
-                  <Menu.Content align="start">
+                  <Menu.Content align="end">
                     <Menu.RadioGroup
                       value={archiveScope}
                       onValueChange={(value) => {

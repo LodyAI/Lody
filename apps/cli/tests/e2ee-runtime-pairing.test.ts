@@ -16,7 +16,7 @@ import * as fs from 'node:fs/promises';
 import { mkdtemp, readFile, readdir, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { DatabaseSync } from 'node:sqlite';
-import { join } from 'node:path';
+import { dirname, join } from 'node:path';
 import {
   Clock,
   Context,
@@ -2115,7 +2115,7 @@ it('records an exact device revocation so the next offer uses a fresh identity o
       JSON.stringify({ genesisHash: binding.genesisHash, signingPublicKey: key })
     );
     let revoked = false;
-    let confirmed = false;
+    let refusal: Error = new Error('unauthorized');
     const removed: string[] = [];
     host = await openCliE2eeWorkspaceLegacy({
       accountId,
@@ -2130,8 +2130,7 @@ it('records an exact device revocation so the next offer uses a fresh identity o
           return page(fixture.records);
         },
         getContentToken: async () => {
-          if (confirmed) throw new CloudE2eeDeviceRevoked();
-          throw new Error('unauthorized');
+          throw refusal;
         },
         mailboxCall: async (method: string) => {
           if (method === 'fetch') return { items: [], next: null };
@@ -2176,15 +2175,32 @@ it('records an exact device revocation so the next offer uses a fresh identity o
     ])
       await fs.writeFile(join(history, name), 'synthetic');
     await fs.writeFile(join(sibling, 'history.sqlite3'), 'sibling history');
+    // The epoch keys this identity installed live with its runtime.
+    const keys = join(root, 'runtime', key);
+    const otherKeys = join(root, 'runtime', 'aa'.repeat(32));
+    await fs.mkdir(otherKeys, { recursive: true });
+    await fs.access(keys);
     revoked = true;
-    await host.settleRejectedMachineAccess();
+    // None of these is the service's typed answer about this device's credential.
+    for (const unproven of [
+      new Error('unauthorized'),
+      Object.assign(new Error('expired login'), { status: 401 }),
+      Object.assign(new Error('timed out'), { name: 'TimeoutError' }),
+      new Error('e2ee_device_revoked'),
+    ]) {
+      refusal = unproven;
+      await host.settleRejectedMachineAccess().catch(() => undefined);
+      await fs.access(keys);
+    }
     expect(await fs.readFile(join(history, 'history.sqlite3'), 'utf8')).toBe('synthetic');
     await expect(fs.access(join(root, 'revoked-device.json'))).rejects.toMatchObject({
       code: 'ENOENT',
     });
-    confirmed = true;
+    refusal = new CloudE2eeDeviceRevoked();
     await host.settleRejectedMachineAccess();
     await expect(fs.stat(history)).rejects.toMatchObject({ code: 'ENOENT' });
+    await expect(fs.stat(keys)).rejects.toMatchObject({ code: 'ENOENT' });
+    await fs.access(otherKeys);
     expect(await fs.readFile(join(sibling, 'history.sqlite3'), 'utf8')).toBe('sibling history');
     expect(credentials).toEqual(
       new Set(otherRoots.map((owner) => JSON.stringify(['encrypted-plugin-config', owner])))
@@ -2203,6 +2219,7 @@ it('records an exact device revocation so the next offer uses a fresh identity o
     host = undefined;
     await fs.mkdir(history, { recursive: true });
     await fs.writeFile(join(history, 'history.sqlite3-wal'), 'pending');
+    await fs.mkdir(keys, { recursive: true });
     await expect(
       openCliE2eeWorkspaceLegacy({
         accountId,
@@ -2212,6 +2229,7 @@ it('records an exact device revocation so the next offer uses a fresh identity o
       })
     ).rejects.toThrow('e2ee_device_revoked');
     await expect(fs.stat(history)).rejects.toMatchObject({ code: 'ENOENT' });
+    await expect(fs.stat(keys)).rejects.toMatchObject({ code: 'ENOENT' });
     const next = await prepareCliE2eeMachineLegacy({
       accountId,
       ...binding,
@@ -2222,11 +2240,19 @@ it('records an exact device revocation so the next offer uses a fresh identity o
     });
     if ('superseded' in next) throw new Error('unexpected supersession');
     expect(materialTransport(next)).not.toBe(key);
-    expect(
-      await fs.readFile(
-        join(root, 'custody', `${binding.genesisHash}-${key}.machine-revoked.device`)
-      )
-    ).toBeInstanceOf(Buffer);
+    // Requesting a new pairing sets the old identity aside, named so that activating the
+    // new one can delete its key file and its credential. Until then both stay.
+    const custodyFiles = await fs.readdir(join(root, 'custody'));
+    const archived = custodyFiles.flatMap((name) => {
+      const match = new RegExp(
+        `^${binding.genesisHash}-${key}-([0-9a-f]{64})\\.machine-revoked\\.device$`
+      ).exec(name);
+      return match ? [match[1]!] : [];
+    });
+    expect(archived).toHaveLength(1);
+    expect(custodyFiles).toContain(
+      `device-credential-${binding.genesisHash}-${archived[0]}.sealed`
+    );
   } finally {
     await host?.close().catch(() => undefined);
     erase.mockRestore();
@@ -4577,6 +4603,44 @@ describe('5C-3a machine pairing and local handoff checkpoint join', () => {
                 cloud,
                 onUnavailable: () => undefined,
               };
+              const root = join(
+                getLodyDataDir(),
+                'e2ee',
+                createHash('sha256').update('account').digest('hex'),
+                'workspace'
+              );
+              /** Which of these synthetic originals of earlier identities still exist. */
+              const remaining = (paths: readonly string[]) =>
+                Effect.promise(async () => {
+                  const found = await Promise.all(
+                    paths.map((path) =>
+                      fs.access(join(root, path)).then(
+                        () => [path],
+                        () => []
+                      )
+                    )
+                  );
+                  return found.flat();
+                });
+              const seed = (paths: readonly string[]) =>
+                Effect.promise(async () => {
+                  for (const path of paths) {
+                    await fs.mkdir(dirname(join(root, path)), { recursive: true });
+                    await fs.writeFile(join(root, path), 'synthetic');
+                  }
+                });
+              const [oldKey, oldId, legacyKey] = ['a7', 'b7', 'c7'].map((v) => v.repeat(32));
+              const replaced = [
+                `custody/${fx.genesisHex}-${oldKey}-${oldId}.machine-revoked.device`,
+                `custody/device-credential-${fx.genesisHex}-${oldId}.sealed`,
+                `runtime/${oldKey}/installed-keys.sqlite`,
+              ];
+              const unrelated = [
+                `custody/${'d7'.repeat(32)}-${oldKey}-${oldId}.machine-revoked.device`,
+                `custody/device-credential-${fx.genesisHex}-${'e7'.repeat(32)}.sealed`,
+                `runtime/${'e7'.repeat(32)}/installed-keys.sqlite`,
+              ];
+              yield* seed([...replaced, ...unrelated]);
               if (mode === 'remote') {
                 yield* Effect.promise(() =>
                   retainCliE2eeMachineBootstrapLegacy(
@@ -4601,6 +4665,20 @@ describe('5C-3a machine pairing and local handoff checkpoint join', () => {
                   checkpointPosition: fx.checkpointPosition,
                 });
                 if (!pendingActivation) throw new Error('expected a pending activation');
+                const offline = yield* Effect.promise(() =>
+                  activateCliE2eeWorkspaceLegacy({
+                    ...activationOpts,
+                    cloud: {
+                      ...cloud,
+                      getHistory: async () => {
+                        throw new Error('offline');
+                      },
+                    },
+                  }).catch((error: unknown) => error)
+                );
+                expect(offline).toBeInstanceOf(Error);
+                expect(yield* remaining(replaced)).toEqual(replaced);
+                historyFromIndexes.length = 0;
                 expect(
                   yield* Effect.promise(() =>
                     finishRemoteMachineActivation({
@@ -4626,6 +4704,14 @@ describe('5C-3a machine pairing and local handoff checkpoint join', () => {
                 yield* Effect.promise(() => promoted!.close());
                 promoted = undefined;
               }
+              // The new identity is active: only the replaced one's key material goes.
+              expect(yield* remaining([...replaced, ...unrelated])).toEqual(unrelated);
+              // An earlier version named no device, and a deletion may have been cut short.
+              const interrupted = [
+                `custody/${fx.genesisHex}-${legacyKey}.machine-revoked.device`,
+                `runtime/${legacyKey}/installed-keys.sqlite`,
+              ];
+              yield* seed(interrupted);
               expect(historyFromIndexes).not.toContain(0);
               expect(historyFromIndexes[0]).toBe(129);
               expect(seenPaths.some((p) => p.endsWith('/manifest'))).toBe(true);
@@ -4651,6 +4737,7 @@ describe('5C-3a machine pairing and local handoff checkpoint join', () => {
               });
               yield* Effect.promise(() => reopened!.close());
               reopened = undefined;
+              expect(yield* remaining([...interrupted, ...unrelated])).toEqual(unrelated);
             } finally {
               yield* Effect.promise(async () => {
                 await promoted?.close();

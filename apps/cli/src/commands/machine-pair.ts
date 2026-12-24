@@ -9,6 +9,7 @@ import {
   formatPairingErrorBlock,
   formatPairingLocation,
   formatPairingStatusLine,
+  formatPairingTarget,
   shouldUsePairingColor,
   type PairingErrorDisplay,
 } from './machine-pair-format';
@@ -150,6 +151,19 @@ export async function pairMachineWithOffer(
       claim: createCloudRemoteMachinePairingClaim({ ingressUrl: offer.ingressUrl, logger }),
       describe: createCloudRemoteMachinePairingDescribe({ ingressUrl: offer.ingressUrl, logger }),
       show: (value) => {
+        // Emitted once, before the claim, so a wrong command can still be stopped.
+        if (value.status === 'connecting') {
+          stopSpinner();
+          console.log(
+            formatPairingTarget({
+              workspaceId: offer.workspaceId,
+              accountId: offer.accountId,
+              workspaceName: value.workspaceName,
+              accountEmail: value.accountEmail,
+              color,
+            })
+          );
+        }
         const locationText = formatPairingLocation(value.location) ?? '';
         const shouldRenderCard =
           !cardShown && (value.status === 'claimed' || value.status === 'retrying');

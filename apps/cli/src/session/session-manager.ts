@@ -1,11 +1,13 @@
 import { Effect } from 'effect';
 import { applyMachineAgentLaunch } from '@/lib/machine-agent-rows';
+import { getLodyDataDir } from '@lody/shared/node/installation-profile';
 import { WorkspaceGitService } from './workspace-git-service';
 import {
   reconcileProjectMemberLink,
   resolveProjectFileRoots,
 } from './worktree/project-member-access';
 import {
+  containedProjectGroupWorkdir,
   materializeProjectGroup,
   projectGroupDirectory,
   resolveProjectGroupRepositories,
@@ -25,6 +27,7 @@ import {
 import { GitCredentialContextError } from '@/lib/git-credential-broker';
 import { applyNonOwnerShellEnv } from '@/lib/non-owner-shell-env';
 import path from 'node:path';
+import fs from 'node:fs';
 import {
   ensureCredentialHelperAtPath,
   getCredentialHelperPath,
@@ -66,10 +69,15 @@ import {
   getServerNow,
   type ExecutionApprovalItem,
   type WorktreeSetupScriptConfig,
+  SESSION_WORKSPACE_RESUME_WARNING_SOURCE,
 } from '@lody/shared';
 import { Logger } from '@/utils/logger';
 import { SessionConfig, SessionOutputEvent, SessionErrorEvent, SessionExitEvent } from './types';
-import { recordIncompleteStartCleanup, type SessionStartStage } from './session-start-stage';
+import {
+  isTransientSessionStartError,
+  recordIncompleteStartCleanup,
+  type SessionStartStage,
+} from './session-start-stage';
 import { LoroDocumentManager } from '../lib/loro/doc';
 import {
   AgentClient,
@@ -118,10 +126,7 @@ import type {
   RateLimitsSnapshot,
   SessionUsageUpdate,
 } from 'acp-extension-core';
-import {
-  clearWorktreeArtifactsCleaned,
-  hasWorktreeArtifactsCleaned,
-} from './worktree/worktree-artifact-cleaner';
+import { hasHeldFiles, needsSetupRerun, rerunWorktreeSetup } from './worktree/worktree-local-files';
 import { getWorktreeManager, type WorktreeGitAuth } from './worktree/worktree-manager';
 import type {
   GitCredentialBrokerAuth,
@@ -801,6 +806,7 @@ export class SessionManager extends EventEmitter<SessionManagerEvents> {
               logger: this.logger,
             });
             let directories: string[] = [];
+            const unavailable: string[] = [];
             await owner.updateProjectRun(ownerId, async (snapshot) => {
               await config.authorizeExecutionInputs?.({ projectRun: snapshot });
               const roots = await resolveProjectFileRoots(
@@ -808,12 +814,16 @@ export class SessionManager extends EventEmitter<SessionManagerEvents> {
                 snapshot,
                 this.machineId,
                 (id) => this.resolveLocalProjectRootPath(id),
-                undefined,
+                // A resume continues without a directory Member that is no longer available.
+                config.resume
+                  ? (id, error) => unavailable.push(`${id}: ${formatErrorMessage(error)}`)
+                  : undefined,
                 false
               );
               for (const [id, member] of Object.entries(snapshot.members)) {
                 if (member.access !== 'additional' && member.access !== 'link') continue;
-                const target = roots.find((root) => root.id === `member:${id}`)!;
+                const target = roots.find((root) => root.id === `member:${id}`);
+                if (!target) continue;
                 if (member.placement.kind !== 'root') throw new Error('Invalid directory member');
                 // A sibling tab's link stays; the snapshot says what exists.
                 const linked = await reconcileProjectMemberLink(
@@ -828,6 +838,11 @@ export class SessionManager extends EventEmitter<SessionManagerEvents> {
               directories = supported ? roots.slice(1).map((root) => root.absolutePath) : [];
               return snapshot;
             });
+            if (unavailable.length)
+              this.emit('onAgentWarning', sessionId, {
+                source: SESSION_WORKSPACE_RESUME_WARNING_SOURCE,
+                message: `Project group directories are unavailable: ${unavailable.join('; ')}`,
+              });
             return directories;
           }
         : undefined,
@@ -836,6 +851,19 @@ export class SessionManager extends EventEmitter<SessionManagerEvents> {
         : localProjectId
           ? async () => {
               const originProjectPath = await this.resolveLocalProjectRootPath(localProjectId);
+              if (
+                config.resume &&
+                !(
+                  originProjectPath &&
+                  fs.statSync(originProjectPath, { throwIfNoEntry: false })?.isDirectory()
+                )
+              ) {
+                // The optional identity is omitted; the native thread keeps the one it recorded.
+                this.logger.debug(
+                  `[${sessionId}] Resuming without worktree project identity: local project ${localProjectId} is unavailable`
+                );
+                return undefined;
+              }
               if (!originProjectPath) throw new Error(`Local project not found: ${localProjectId}`);
               return { version: 1, originProjectPath };
             }
@@ -1063,7 +1091,7 @@ export class SessionManager extends EventEmitter<SessionManagerEvents> {
     if (requestedResumeSessionId && requestedForkSessionId) {
       throw new Error('ACP resume and fork startup hints are mutually exclusive');
     }
-    const credentials = await this.prepareGitHubRepoSessionConfig(config);
+    const credentials = await this.prepareGitHubRepoSessionConfig(config, signal);
     let session: Session | undefined;
     let usageState: 'starting' | 'active' | 'failed' = 'starting';
     const pendingUsage: Parameters<CreateAgentConfig['onUsageUpdate']>[] = [];
@@ -1519,7 +1547,10 @@ export class SessionManager extends EventEmitter<SessionManagerEvents> {
     return cached?.profile;
   }
 
-  private async prepareGitHubRepoSessionConfig(config: SessionConfig): Promise<SessionCredentials> {
+  private async prepareGitHubRepoSessionConfig(
+    config: SessionConfig,
+    signal?: AbortSignal
+  ): Promise<SessionCredentials> {
     let parentProject: ProjectRef | undefined;
     if (config.parentSessionId && !config.projectRun) {
       const ownerDoc = await this.workspaceDocument.getOrCreateSessionDoc(
@@ -1543,19 +1574,32 @@ export class SessionManager extends EventEmitter<SessionManagerEvents> {
       });
       await owner.updateProjectRun(config.parentSessionId ?? config.sessionId!, async (run) => {
         await config.authorizeExecutionInputs?.({ projectRun: run });
-        const resolved = await resolveProjectGroupRepositories(run, {
-          machineId: this.machineId,
-          resolveLocalRoot: (id) => this.resolveLocalProjectRootPath(id),
-          listLocalProjects: async () =>
-            Object.values(
-              await readMachineLocalProjects(
-                this.workspaceDocument.repo,
-                this.workspaceId,
-                this.machineId
-              )
-            ),
-          allowManagedClone: this.cloudPort.githubTokens !== null,
-        });
+        let resolved: Awaited<ReturnType<typeof resolveProjectGroupRepositories>>;
+        try {
+          resolved = await resolveProjectGroupRepositories(run, {
+            machineId: this.machineId,
+            resolveLocalRoot: (id) => this.resolveLocalProjectRootPath(id),
+            listLocalProjects: async () =>
+              Object.values(
+                await readMachineLocalProjects(
+                  this.workspaceDocument.repo,
+                  this.workspaceId,
+                  this.machineId
+                )
+              ),
+            allowManagedClone: this.cloudPort.githubTokens !== null,
+          });
+        } catch (error) {
+          if (!config.resume || !this.isDegradableResumeFailure(error, signal)) throw error;
+          // A resume keeps the recorded receipts and still isolates credentials through the
+          // managed broker; workspace preparation reports the unavailable member and degrades.
+          this.logger.debug(
+            `[${config.sessionId}] Project group repositories unresolved for credentials: ${formatErrorMessage(error)}`
+          );
+          hasManagedMember = true;
+          config.projectRun = run;
+          return run;
+        }
         for (const [id, target] of resolved) {
           const member = run.members[id as keyof typeof run.members];
           if (!member) throw new Error('Missing resolved project member');
@@ -2174,6 +2218,54 @@ export class SessionManager extends EventEmitter<SessionManagerEvents> {
     return null;
   }
 
+  /** Runs the project's setup script, sparing local files if the worktree had it before. */
+  private async setUpWorktree(
+    config: SessionConfig,
+    workdir: string,
+    branch: string,
+    signal: AbortSignal | undefined
+  ): Promise<void> {
+    const sessionId = config.sessionId!;
+    const sessionDoc = await this.workspaceDocument.getOrCreateSessionDoc(sessionId);
+    const history = createWorktreeScriptHistoryRecorder({
+      sessionDoc,
+      sessionId,
+      phase: 'setup',
+      logger: this.logger,
+      backend: await createSessionBackend(sessionDoc),
+      insertBeforeEntryId: config.worktreeScriptHistoryInsertBeforeEntryId,
+    });
+    const setupConfig = await this.resolveWorktreeSetupConfig(config);
+    const runSetup = () =>
+      runWorktreeSetup({
+        config: setupConfig,
+        sessionId,
+        workspaceId: config.workspaceId,
+        workdir,
+        branch,
+        repoFullName: config.githubRepo,
+        localProjectId:
+          config.project?.kind === 'local' ? config.project.localProjectId : undefined,
+        logger: this.logger,
+        events: {
+          ...history,
+          // Only a script that actually starts makes this start unsafe to repeat.
+          onStart: async (event) => {
+            this.reportStartStage(config, 'worktree-setup');
+            config.onPresencePhase?.('git-clone', 'Running worktree setup');
+            await history.onStart?.(event);
+          },
+        },
+      });
+    if (!needsSetupRerun(workdir)) return await runSetup();
+    const replaced = await rerunWorktreeSetup(workdir, runSetup, signal);
+    if (replaced.length > 0) {
+      this.logger.info(
+        `[${sessionId}] Set aside another version of ${replaced.length} local file(s) while setting up ${workdir} again`
+      );
+    }
+  }
+
   private async resolveWorktreeSetupConfig(config: SessionConfig) {
     if (config.project?.kind === 'local' && config.project.useWorktree === true) {
       return await readLocalProjectWorktreeSetup(config.project.localProjectId);
@@ -2196,11 +2288,137 @@ export class SessionManager extends EventEmitter<SessionManagerEvents> {
     return null;
   }
 
+  /**
+   * Resuming an existing conversation never stops on its repositories: a failed checkout,
+   * branch restore, submodule or setup script, or a last directory that no longer exists,
+   * becomes a warning, and the agent continues in a directory this conversation verifiably
+   * owned (or its own default directory). Authorization, cancellation and temporary OS
+   * exhaustion still fail the start.
+   */
   private async prepareSessionWorkdir(
     config: SessionConfig,
     credentials: SessionCredentials = nativeSessionCredentials,
     signal?: AbortSignal
   ): Promise<{ workdir: string | undefined; branchName?: string }> {
+    if (!config.resume) return await this.prepareSessionWorkdirStrict(config, credentials, signal);
+    const authorize = config.authorizeExecutionInputs;
+    const authorizationFailures = new Set<unknown>();
+    if (authorize)
+      config.authorizeExecutionInputs = async (input) => {
+        try {
+          await authorize(input);
+        } catch (error) {
+          authorizationFailures.add(error);
+          throw error;
+        }
+      };
+    let failure: unknown;
+    try {
+      const prepared = await this.prepareSessionWorkdirStrict(config, credentials, signal);
+      if (!prepared.workdir && config.project?.kind === 'local' && !config.projectRun)
+        failure = new Error(
+          `Local project not found in workspace: ${config.project.localProjectId}`
+        );
+      else if (
+        !prepared.workdir ||
+        fs.statSync(prepared.workdir, { throwIfNoEntry: false })?.isDirectory()
+      )
+        return prepared;
+      else failure = new Error(`Working directory no longer exists: ${prepared.workdir}`);
+    } catch (error) {
+      if (authorizationFailures.has(error) || !this.isDegradableResumeFailure(error, signal))
+        throw error;
+      failure = error;
+    } finally {
+      if (authorize) config.authorizeExecutionInputs = authorize;
+    }
+    // Its files are still held aside: the agent would work without them, or elsewhere.
+    const owner = { ...config, sessionId: config.parentSessionId ?? config.sessionId };
+    const target = this.resolveSessionWorktreeTarget({ ...owner, parentSessionId: undefined });
+    if (target && hasHeldFiles(target.manager.getWorktreeHostPath(owner.sessionId!))) {
+      const reason = formatErrorMessage(failure);
+      // Not forced: two checkouts of one branch would undo each other's commits.
+      const hint = /already (?:checked out|used by worktree) at/.test(reason)
+        ? ' Switch that checkout to another branch, then send the message again.'
+        : '';
+      throw new Error(
+        `Could not restore this conversation's reclaimed workspace: ${reason}${hint}`,
+        { cause: failure }
+      );
+    }
+    const workdir = await this.findResumeFallbackWorkdir(config);
+    this.logger.warn(
+      `[${config.sessionId}] Resuming without completing workspace preparation (workdir=${workdir ?? 'default'}): ${formatErrorWithCauses(failure)}`
+    );
+    this.emit('onAgentWarning', config.sessionId!, {
+      source: SESSION_WORKSPACE_RESUME_WARNING_SOURCE,
+      message: formatErrorMessage(failure),
+    });
+    return { workdir };
+  }
+
+  /** Temporary OS exhaustion keeps its own bounded start retry; cancellation stays fatal. */
+  private isDegradableResumeFailure(error: unknown, signal: AbortSignal | undefined): boolean {
+    return !signal?.aborted && !isTransientSessionStartError(error);
+  }
+
+  /**
+   * A directory this conversation verifiably worked in. Lody-managed directories must
+   * still resolve inside their storage root; the user's own project directory is used only
+   * by a conversation that worked there directly, never by a worktree conversation.
+   */
+  private async findResumeFallbackWorkdir(config: SessionConfig): Promise<string | undefined> {
+    const ownerId = config.parentSessionId ?? config.sessionId!;
+    const isDirectory = (directory: string | null | undefined) =>
+      Boolean(directory && fs.statSync(directory, { throwIfNoEntry: false })?.isDirectory());
+    try {
+      if (config.projectRun) {
+        const root = await containedProjectGroupWorkdir(config.projectRun, ownerId);
+        return root && isDirectory(root) ? root : undefined;
+      }
+      const ownerMeta = await (
+        await this.workspaceDocument.getOrCreateSessionDoc(ownerId)
+      ).getMetaState();
+      const worktreeSession =
+        ownerMeta?.isWorktree === true ||
+        config.project?.kind !== 'local' ||
+        config.project.useWorktree === true;
+      if (!worktreeSession) return isDirectory(config.workdir) ? config.workdir : undefined;
+      const manager = this.resolveSessionWorktreeTarget({
+        ...config,
+        parentSessionId: undefined,
+      })?.manager;
+      if (!manager) return undefined;
+      // Like Project groups, the worktree must resolve to exactly its own managed path.
+      const expected = manager.getWorktreeHostPath(ownerId);
+      const worktree = await fs.promises.realpath(expected).catch(() => null);
+      const reposRoot = await fs.promises.realpath(path.join(getLodyDataDir(), 'repos'));
+      const relative = path.relative(reposRoot, expected);
+      return worktree &&
+        isDirectory(worktree) &&
+        !relative.startsWith('..') &&
+        path.relative(reposRoot, worktree) === relative
+        ? worktree
+        : undefined;
+    } catch (error) {
+      this.logger.debug(
+        `[${config.sessionId}] No verified directory to resume in: ${formatErrorMessage(error)}`
+      );
+      return undefined;
+    }
+  }
+
+  private async prepareSessionWorkdirStrict(
+    config: SessionConfig,
+    credentials: SessionCredentials = nativeSessionCredentials,
+    signal?: AbortSignal
+  ): Promise<{ workdir: string | undefined; branchName?: string }> {
+    const { project } = config;
+    if (project?.kind === 'local' && project.useWorktree === true && !config.workdir) {
+      // Without its project directory a worktree conversation would start somewhere else.
+      const rootPath = await this.resolveLocalProjectRootPath(project.localProjectId);
+      if (rootPath) config.workdir = rootPath;
+    }
     let workdir: string | undefined = config.workdir;
     let branchName: string | undefined;
     const repoId = config.repoId;
@@ -2338,46 +2556,12 @@ export class SessionManager extends EventEmitter<SessionManagerEvents> {
       this.logger.debug(
         `[${config.sessionId}] Worktree details (branch=${worktreeInfo.branch} head=${worktreeInfo.headSha ?? 'unknown'}): host=${worktreeInfo.hostPath}`
       );
-      const artifactsWereCleaned = hasWorktreeArtifactsCleaned(workdir);
-      if (config.resume && worktreeAlreadyExisted && !artifactsWereCleaned) {
+      if (config.resume && worktreeAlreadyExisted && !needsSetupRerun(workdir)) {
         this.logger.debug(
           `[${config.sessionId}] Skipping worktree setup for restored session because the worktree already exists`
         );
       } else {
-        const setupHistory = createWorktreeScriptHistoryRecorder({
-          sessionDoc,
-          sessionId: config.sessionId!,
-          phase: 'setup',
-          logger: this.logger,
-          backend: await createSessionBackend(sessionDoc),
-          insertBeforeEntryId: config.worktreeScriptHistoryInsertBeforeEntryId,
-        });
-        await runWorktreeSetup({
-          config: await this.resolveWorktreeSetupConfig(config),
-          sessionId: config.sessionId!,
-          workspaceId: config.workspaceId,
-          workdir,
-          branch: worktreeInfo.branch,
-          repoFullName: config.githubRepo,
-          localProjectId:
-            config.project?.kind === 'local' ? config.project.localProjectId : undefined,
-          logger: this.logger,
-          events: {
-            // Only a script that actually starts makes this start unsafe to repeat.
-            onStart: async (event) => {
-              this.reportStartStage(config, 'worktree-setup');
-              config.onPresencePhase?.('git-clone', 'Running worktree setup');
-              await setupHistory.onStart?.(event);
-            },
-            onStepStart: (event) => setupHistory.onStepStart?.(event),
-            onOutput: (event) => setupHistory.onOutput?.(event),
-            onStepEnd: (event) => setupHistory.onStepEnd?.(event),
-            onEnd: (event) => setupHistory.onEnd?.(event),
-          },
-        });
-        if (artifactsWereCleaned) {
-          await clearWorktreeArtifactsCleaned(workdir);
-        }
+        await this.setUpWorktree(config, workdir, worktreeInfo.branch, signal);
       }
     } else if (config.parentSessionId) {
       const parentSessionDoc = await this.workspaceDocument.getOrCreateSessionDoc(
@@ -2386,37 +2570,9 @@ export class SessionManager extends EventEmitter<SessionManagerEvents> {
       const parentMeta = await parentSessionDoc.getMetaState();
       if (parentMeta?.isWorktree) {
         await sessionDoc.setIsWorktree(true);
-        if (workdir && hasWorktreeArtifactsCleaned(workdir)) {
-          const setupHistory = createWorktreeScriptHistoryRecorder({
-            sessionDoc,
-            sessionId: config.sessionId!,
-            phase: 'setup',
-            logger: this.logger,
-            backend: await createSessionBackend(sessionDoc),
-            insertBeforeEntryId: config.worktreeScriptHistoryInsertBeforeEntryId,
-          });
-          await runWorktreeSetup({
-            config: await this.resolveWorktreeSetupConfig(config),
-            sessionId: config.sessionId!,
-            workspaceId: config.workspaceId,
-            workdir,
-            branch: parentMeta.branchName?.trim() ?? config.branch ?? '',
-            repoFullName: config.githubRepo,
-            localProjectId:
-              config.project?.kind === 'local' ? config.project.localProjectId : undefined,
-            logger: this.logger,
-            events: {
-              onStart: async (event) => {
-                this.reportStartStage(config, 'worktree-setup');
-                await setupHistory.onStart?.(event);
-              },
-              onStepStart: (event) => setupHistory.onStepStart?.(event),
-              onOutput: (event) => setupHistory.onOutput?.(event),
-              onStepEnd: (event) => setupHistory.onStepEnd?.(event),
-              onEnd: (event) => setupHistory.onEnd?.(event),
-            },
-          });
-          await clearWorktreeArtifactsCleaned(workdir);
+        if (workdir && needsSetupRerun(workdir)) {
+          const branch = parentMeta.branchName?.trim() ?? config.branch ?? '';
+          await this.setUpWorktree(config, workdir, branch, signal);
         }
       }
       this.logger.debug(

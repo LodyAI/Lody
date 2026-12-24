@@ -70,6 +70,13 @@ remain deferred.
     human message restores normal unread alerting. Manually clicking **Mark as
     unread** lifts `unreadMessageAt` alongside `lastReadAt` so quiet rows can
     still be flagged.
+  - Unread is per tab. A child Tab's activity still advances its workspace
+    main session's `lastMessageAt` (sorting, settling, worktree cleanup and PR
+    polling treat the workspace as one), but never its `unreadMessageAt` or
+    `lastReadAt`: the first made every child message light the main tab, the
+    second let reading a child clear the main tab's own output. CLI and
+    renderer rollups both write it as a quiet activity patch. Surfaces showing a
+    whole workspace OR the unread state of its Tabs.
 - **Bidirectional adjustment and explicit `settle`**:
   - Agents use `lody_session_create` (`standalone`, `parentConversationId` via
     mutually exclusive `SessionCreatePlacement`), `lody_session_manage`
@@ -81,7 +88,7 @@ remain deferred.
     (`turnNotificationAudience`) stays strictly author-derived while
     `resolveEffectiveTurnAudience` elevates `_lodyStandaloneCreate` for alerting;
     standalone create Operations persist terminal `items_json` in
-    `OperationStore.finish` and settle `operation_progress` cards at `'created'`.
+    `LodyOperationStore.finish` and settle `operation_progress` cards at `'created'`.
   - Humans adjust parent links from sidebar row `⋯`/context menus,
     `SessionHeaderMenu`, mobile WebView menus, and `SessionRelationsChip` via
     the workspace-singleton `<ParentConversationPickerHost />`

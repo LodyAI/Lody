@@ -45,6 +45,25 @@ const expand = (rows: SimRow[], key: string, parts: number, height: number): Sim
       : [row]
   );
 
+it('keeps the last reply visible when earlier estimates change during a streamed insertion before the footer', () => {
+  const rows = turnRows(
+    100,
+    () => 100,
+    () => 100
+  );
+  const sim = new ScrollSim(rows, V);
+  sim.render();
+  sim.settle();
+  const prior = sim.maxTop();
+  const footer = rows.at(-1)!;
+  const next = rows.slice(0, -1).map((row, i) => (i === 0 ? { ...row, estimate: 350 } : row));
+  sim.render([...next, { ...footer, key: 'streaming', height: 100 }, footer]);
+  sim.settle();
+  expect(sim.maxTop()).toBe(prior + 350);
+  expect(sim.screenTop(footer.key)).not.toBeNull();
+  expectHealthy(sim);
+});
+
 describe('native touch layout growth', () => {
   function readingFling() {
     const sim = new ScrollSim(
@@ -1733,6 +1752,56 @@ describe('unread entry anchor', () => {
     expect(sim.controller.mode).toBe('follow');
     expect(sim.controller.isSticky).toBe(true);
     expectHealthy(sim);
+  });
+
+  it('mode=follow supersedes stale scrolled-up savedState on mount and reshow without breaking later upward scroll', () => {
+    const rows = turnRows(
+      30,
+      () => 120,
+      () => 100
+    );
+    const first = new ScrollSim(rows, V);
+    first.render();
+    first.settle();
+    first.task(() => first.controller.jumpToIndex(3, false));
+    first.settle();
+    expect(first.controller.mode).toBe('read');
+    const saved = first.controller.savedState();
+
+    // Fresh mount with mode='follow' supersedes stale read savedState and opens at the bottom.
+    const reopened = new ScrollSim(rows, V, {
+      savedState: saved,
+      entryAnchor: { token: 1, rowKey: null, synced: false, mode: 'follow' },
+    });
+    reopened.render();
+    reopened.settle();
+    expect(reopened.controller.mode).toBe('follow');
+    expect(reopened.controller.isSticky).toBe(true);
+    expect(reopened.readScrollTop()).toBe(reopened.maxTop());
+    expectHealthy(reopened);
+
+    // Once settled, manual upward scroll stays in read mode even after synced flips true.
+    reopened.task(() => reopened.controller.jumpToIndex(4, false));
+    reopened.settle();
+    expect(reopened.controller.mode).toBe('read');
+    reopened.entryAnchor = { token: 1, rowKey: null, synced: true, mode: 'follow' };
+    reopened.render();
+    reopened.settle();
+    expect(reopened.controller.mode).toBe('read');
+
+    // Hiding and reshowing with a newer unread token jumps straight back to bottom follow.
+    reopened.setHidden(true);
+    reopened.rows = [
+      ...rows,
+      { key: 't30', turnId: 't30', turnIndex: 30, height: 140, estimate: 100 },
+    ];
+    reopened.entryAnchor = { token: 2, rowKey: null, synced: true, mode: 'follow' };
+    reopened.setHidden(false);
+    reopened.settle();
+    expect(reopened.controller.mode).toBe('follow');
+    expect(reopened.controller.isSticky).toBe(true);
+    expect(reopened.readScrollTop()).toBe(reopened.maxTop());
+    expectHealthy(reopened);
   });
 });
 

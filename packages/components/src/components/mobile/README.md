@@ -172,8 +172,8 @@ relative-time`, a collapsed `Archived (N)` disclosure whose rows restore and
 
 ## Run config and pickers
 
-- `mobile-native-select.tsx` — branded trigger over a real `<select>` for
-  touch-native target lists; used by the new-chat header and footer rail.
+- `mobile-native-select.tsx` — branded trigger over a real `<select>`; only its
+  `MobileNativeSelectOption` type is still imported (`chat-landing.tsx`).
 - `mobile-footer-rail.tsx` — horizontal footer scroller with a right-edge fade
   while more controls remain; used by the new-chat composer.
 - `mobile-new-chat-project-sheet.tsx` — mobile project picker: machine row, one
@@ -191,7 +191,6 @@ relative-time`, a collapsed `Archived (N)` disclosure whose rows restore and
 - Provider-defined pickers have a separate coordinator ID namespace, so an ACP
   option named `permission` or `model` cannot open or dismiss a built-in row.
   [Collision fix and builtin audit](../../../../../.agents/notes/implemented/bug-fix/2026-10-09-dimcode-mobile-permission-picker.md).
-- `mobile-fast-plan-toggles.tsx` survives for the in-session composer only.
 
 ## Settings
 

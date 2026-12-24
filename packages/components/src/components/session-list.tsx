@@ -66,6 +66,7 @@ import { useAtom, useAtomValue, useSetAtom } from 'jotai';
 import { useTranslation } from 'react-i18next';
 import { ContextMenu, Tooltip } from '@/ui/armed-overlays';
 import {
+  DEFAULT_GITLAB_BASE_URL,
   parsePullRequestUrl,
   type GitHostKind,
   type LocalProjectHistoryProvider,
@@ -77,6 +78,7 @@ import {
   type SessionPullRequestCiState,
   type SessionPullRequestReadiness,
 } from '@lody/shared';
+import type { SessionRepoNavigationTarget } from '@/lib/session-repo';
 import {
   ONLY_CHATS_KEY,
   sidebarCollapsedOpenedBySessionsAtom,
@@ -632,6 +634,7 @@ export type SessionListRow = {
   historyBackend?: SessionHistoryBackendKind;
   repoFullName?: string | null;
   repoProvider?: GitHostKind | null;
+  repoBaseUrl?: string | null;
   branchName: string;
   prUrl?: string | null;
   prNumber?: number | null;
@@ -726,6 +729,8 @@ export type SessionListProps = {
   onMoveProjectGroup?: (projectIds: string[]) => void;
   /** A GitHub repository row's "Edit project…": the editor seeded with it. */
   onEditRepoProject?: (repoFullName: string) => void;
+  /** Jump from a repository row straight to the Pull Requests overview filtered to that repo. */
+  onViewRepoPullRequests?: (repoFullName: string) => void;
   onArchiveRepoChats?: (sessionIds: string[]) => void;
   onMarkSectionRead?: MarkSectionRead;
   onArchiveSession?: (sessionId: string) => void;
@@ -750,7 +755,7 @@ export type SessionListProps = {
   onMoveRepo?: (move: SessionListRepoMove) => void;
   onOpenPullRequest?: (request: SessionListPullRequestOpen) => void;
   /** Navigate to new session page with the given repo pre-selected (or chat mode if undefined) */
-  onNavigateToNewSession?: (repoFullName?: string) => void;
+  onNavigateToNewSession?: (target?: SessionRepoNavigationTarget) => void;
   /**
    * Returns an internal href for a session row. When provided, rows render as real anchors
    * so middle-click and Cmd/Ctrl-click open in a new tab. Plain left-click still routes
@@ -767,7 +772,7 @@ export type SessionListProps = {
   /** Content rendered below the standalone header action when no groups remain. */
   emptyState?: ReactNode;
   /**
-   * Header of the top-level section this list forms (GitHub Worktrees). The
+   * Header of the top-level section this list forms (Repositories). The
    * list renders it first in every state, inside its own root, so it pins while
    * the groups scroll beneath it and leaves with the list's last row.
    */
@@ -780,6 +785,7 @@ export type SessionRowGroup = {
   kind: 'repo' | 'chat' | 'projectGroup';
   repoFullName: string | null;
   repoProvider?: GitHostKind | null;
+  repoNavigationTarget?: SessionRepoNavigationTarget | null;
   /** Set for `projectGroup` groups. */
   projectId?: string;
   /** A deleted Project group still listing its conversations: nothing to edit or start. */
@@ -855,8 +861,44 @@ function normalizeRepoFullName(value: SessionListRow['repoFullName']): string | 
   return trimmed ? trimmed : null;
 }
 
-function resolveGroupRepoProvider(sessions: readonly SessionListRow[]): GitHostKind | null {
-  return sessions.find((session) => session.repoProvider)?.repoProvider ?? null;
+function buildRepoGroup(
+  repoFullName: string,
+  repoSessions: SessionListRow[],
+  collapsed: boolean
+): SessionRowGroup {
+  // Sort first so the group's provider, GitLab host URL, and machine come from
+  // the most recently active conversation instead of arbitrary input order.
+  const sorted = sortSessionRowsByLatestMessage(repoSessions);
+  const representative = sorted.find((session) => session.repoProvider) ?? sorted[0];
+  const repoProvider = representative?.repoProvider ?? null;
+  const repoNavigationTarget: SessionRepoNavigationTarget =
+    repoProvider === 'gitlab'
+      ? {
+          provider: 'gitlab',
+          remoteRepo: {
+            provider: 'gitlab',
+            baseUrl:
+              representative?.repoBaseUrl ??
+              sorted.find((session) => session.repoBaseUrl)?.repoBaseUrl ??
+              DEFAULT_GITLAB_BASE_URL,
+            repoPath: repoFullName,
+          },
+          machineId:
+            representative?.machineId ??
+            sorted.find((session) => session.machineId)?.machineId ??
+            null,
+        }
+      : { provider: 'github', repoFullName };
+  return {
+    key: repoFullName,
+    label: repoFullName,
+    kind: 'repo',
+    repoFullName,
+    repoProvider,
+    repoNavigationTarget,
+    collapsed,
+    sessions: sorted,
+  };
 }
 
 function normalizePrUrl(value: SessionListRow['prUrl']): string | null {
@@ -896,7 +938,7 @@ export function buildGroups(
   chatsLabel: string = 'Chats',
   projectGroups: readonly SessionListProjectGroupState[] = []
 ): SessionRowGroup[] {
-  const sessionsByRepo = new Map<string, SessionListRow[]>();
+  const sessionsByRepoLower = new Map<string, SessionListRow[]>();
   const onlyChats: SessionListRow[] = [];
   const sessionsByProjectGroup = new Map<string, SessionListRow[]>();
   const removedProjectGroupNames = new Map<string, string>();
@@ -915,16 +957,14 @@ export function buildGroups(
       onlyChats.push(session);
       continue;
     }
-    const list = sessionsByRepo.get(repoFullName);
+    const lower = repoFullName.toLowerCase();
+    const list = sessionsByRepoLower.get(lower);
     if (list) list.push(session);
-    else sessionsByRepo.set(repoFullName, [session]);
+    else sessionsByRepoLower.set(lower, [session]);
   }
 
   const ordered: SessionRowGroup[] = [];
 
-  // Defined groups come first and stay listed while empty: the header is where
-  // a conversation in the group starts. A deleted group keeps its
-  // conversations under the name their snapshot recorded.
   for (const group of projectGroups) {
     removedProjectGroupNames.delete(group.projectId);
     ordered.push({
@@ -965,39 +1005,31 @@ export function buildGroups(
     });
   }
 
-  const seen = new Set<string>();
+  const seenLower = new Set<string>();
   for (const repo of repos) {
     const repoName = repo.repoFullName.trim();
     if (!repoName) continue;
-    seen.add(repoName);
-    const repoSessions = sessionsByRepo.get(repoName);
+    const lower = repoName.toLowerCase();
+    if (seenLower.has(lower)) continue;
+    seenLower.add(lower);
+    const repoSessions = sessionsByRepoLower.get(lower);
     if (!repoSessions || repoSessions.length === 0) continue;
-    ordered.push({
-      key: repoName,
-      label: repoName,
-      kind: 'repo',
-      repoFullName: repoName,
-      repoProvider: resolveGroupRepoProvider(repoSessions),
-      collapsed: repo.collapsed,
-      sessions: sortSessionRowsByLatestMessage(repoSessions),
-    });
+    const sortedSessions = sortSessionRowsByLatestMessage(repoSessions);
+    const displayRepoName = normalizeRepoFullName(sortedSessions[0]?.repoFullName) || repoName;
+    ordered.push(buildRepoGroup(displayRepoName, repoSessions, repo.collapsed));
   }
 
-  const remainingRepos = [...sessionsByRepo.keys()]
-    .filter((repoFullName) => !seen.has(repoFullName))
-    .sort((a, b) => a.localeCompare(b));
-  for (const repoFullName of remainingRepos) {
-    const repoSessions = sessionsByRepo.get(repoFullName);
-    if (!repoSessions || repoSessions.length === 0) continue;
-    ordered.push({
-      key: repoFullName,
-      label: repoFullName,
-      kind: 'repo',
-      repoFullName,
-      repoProvider: resolveGroupRepoProvider(repoSessions),
-      collapsed: false,
-      sessions: sortSessionRowsByLatestMessage(repoSessions),
-    });
+  const remainingEntries = [...sessionsByRepoLower.entries()]
+    .filter(([lower]) => !seenLower.has(lower))
+    .map(([, repoSessions]) => {
+      const sortedSessions = sortSessionRowsByLatestMessage(repoSessions);
+      const displayRepoName = normalizeRepoFullName(sortedSessions[0]?.repoFullName) ?? '';
+      return { displayRepoName, repoSessions };
+    })
+    .filter((entry) => entry.displayRepoName.length > 0)
+    .sort((a, b) => a.displayRepoName.localeCompare(b.displayRepoName));
+  for (const { displayRepoName, repoSessions } of remainingEntries) {
+    ordered.push(buildRepoGroup(displayRepoName, repoSessions, false));
   }
 
   return ordered;
@@ -1101,6 +1133,8 @@ type SessionGroupSectionProps = {
   onMoveProjectGroup?: (projectIds: string[]) => void;
   /** A GitHub repository row's "Edit project…": the editor seeded with it. */
   onEditRepoProject?: (repoFullName: string) => void;
+  /** Jump from a repository row straight to the Pull Requests overview filtered to that repo. */
+  onViewRepoPullRequests?: (repoFullName: string) => void;
   onArchiveRepoChats?: (sessionIds: string[]) => void;
   onMarkSectionRead?: MarkSectionRead;
   onArchiveSession?: (sessionId: string) => void;
@@ -1116,7 +1150,7 @@ type SessionGroupSectionProps = {
   onCopySessionUrl?: (sessionId: string) => void;
   onShareSessionWithTeam?: (sessionId: string) => void;
   onNew?: (repoFullName?: string) => void;
-  onNavigateToNewSession?: (repoFullName?: string) => void;
+  onNavigateToNewSession?: (target?: SessionRepoNavigationTarget) => void;
   onOpenPullRequest?: (request: SessionListPullRequestOpen) => void;
   /** Reveals one more page of top-level rows in this group. */
   onShowMore?: (groupKey: string) => void;
@@ -1528,7 +1562,10 @@ const SessionGroupRow = memo(function SessionGroupRow({
         }
       }}
       onPointerDown={(event) => {
-        if (event.button !== 0) return;
+        // A mouse drag belongs to the row: dragging a conversation into a
+        // composer mentions it. Mouse users read long titles by hovering or
+        // with the wheel; touch and pen have no row drag, so they slide it.
+        if (event.button !== 0 || event.pointerType === 'mouse') return;
         const rowElement = event.currentTarget;
         const clip = rowElement.querySelector<HTMLElement>('[data-sidebar-title-clip]');
         const title = rowElement.querySelector<HTMLElement>('[data-sidebar-session-title]');
@@ -2276,6 +2313,7 @@ const SessionGroupSection = memo(function SessionGroupSection({
   onDeleteProjectGroup,
   onArchiveProjectGroupChats,
   onEditRepoProject,
+  onViewRepoPullRequests,
   onArchiveRepoChats,
   onMarkSectionRead,
   onArchiveSession,
@@ -2311,7 +2349,10 @@ const SessionGroupSection = memo(function SessionGroupSection({
     group.kind === 'repo' &&
     Boolean(group.repoFullName) &&
     !isMobile &&
-    (Boolean(onEditRepoProject) || Boolean(onArchiveRepoChats) || Boolean(onMarkSectionRead));
+    (Boolean(onEditRepoProject) ||
+      Boolean(onViewRepoPullRequests) ||
+      Boolean(onArchiveRepoChats) ||
+      Boolean(onMarkSectionRead));
   const [repoMenuOpen, setRepoMenuOpen] = useState(false);
   const showGroupHeaderIcon = group.kind === 'repo' || isProjectGroup;
   const [renameTarget, setRenameTarget] = useState<RenameSessionDialogTarget | null>(null);
@@ -2351,7 +2392,7 @@ const SessionGroupSection = memo(function SessionGroupSection({
       if (group.projectId) onNewInProjectGroup?.(group.projectId);
       return;
     }
-    onNavigateToNewSession?.(group.repoFullName ?? undefined);
+    onNavigateToNewSession?.(group.repoNavigationTarget ?? undefined);
   };
 
   // `group` is a fresh object on every sidebar data change (live status, new
@@ -2402,7 +2443,7 @@ const SessionGroupSection = memo(function SessionGroupSection({
   const resolvedTrailingContent = trailingContent ?? (group.collapsed ? null : dragHandle);
   // A repo ("loro-dev/loro") is a second-level row like a project: 14px
   // regular in the sidebar row color with a 16px avatar and a hover fill.
-  // "Chats" is a top-level group label like a machine or GitHub Worktrees:
+  // "Chats" is a top-level group label like a machine or Repositories:
   // the shared group label type (small, bold, faint, no icon), no hover fill,
   // and it sticks over its conversations while they scroll.
   const isGroupLabel = group.kind === 'chat';
@@ -2619,6 +2660,14 @@ const SessionGroupSection = memo(function SessionGroupSection({
                       getUnreadIds={() => unreadSessionRowIds(group.sessions)}
                     />
                   ) : null}
+                  {onViewRepoPullRequests ? (
+                    <ContextMenu.Item
+                      icon={GitPullRequest}
+                      onClick={() => onViewRepoPullRequests(repoFullName)}
+                    >
+                      {t('sidebar.repo.viewPullRequests', 'View Pull Requests')}
+                    </ContextMenu.Item>
+                  ) : null}
                   {onEditRepoProject ? (
                     <ContextMenu.Item
                       icon={Folders}
@@ -2650,7 +2699,7 @@ const SessionGroupSection = memo(function SessionGroupSection({
             <button
               type="button"
               {...stylex.props(rowStyles.groupNewButton, rowStyles.groupControlReveal)}
-              aria-label="New session"
+              aria-label={t('sessions.sidebar.newSessionInGroup', 'New session')}
               onClick={() => onNew?.(group.repoFullName ?? undefined)}
             >
               <Plus {...stylex.props(rowStyles.smallGlyph)} />
@@ -2845,6 +2894,7 @@ const SortableRepoGroupSection = memo(function SortableRepoGroupSection({
   group: SessionRowGroup & { kind: 'repo'; repoFullName: string };
   canReorderRepos: boolean;
 }) {
+  const { t } = useTranslation();
   const {
     attributes,
     listeners,
@@ -2874,7 +2924,7 @@ const SortableRepoGroupSection = memo(function SortableRepoGroupSection({
       type="button"
       ref={setActivatorNodeRef}
       {...stylex.props(rowStyles.dragHandle, rowStyles.groupControlReveal)}
-      aria-label="Reorder repo"
+      aria-label={t('sessions.sidebar.reorderRepo', 'Reorder repo')}
       {...attributes}
       {...listeners}
     >
@@ -2925,6 +2975,7 @@ export const SessionList = memo(function SessionList({
   onArchiveProjectGroupChats,
   onMoveProjectGroup,
   onEditRepoProject,
+  onViewRepoPullRequests,
   onArchiveRepoChats,
   onMarkSectionRead,
   isLoading = false,
@@ -3010,7 +3061,7 @@ export const SessionList = memo(function SessionList({
     for (const repo of repos) {
       const repoFullName = repo.repoFullName.trim();
       if (!repoFullName) continue;
-      map.set(repoFullName, { repoFullName, collapsed: repo.collapsed });
+      map.set(repoFullName.toLowerCase(), { repoFullName, collapsed: repo.collapsed });
     }
     return map;
   }, [repos]);
@@ -3091,8 +3142,10 @@ export const SessionList = memo(function SessionList({
 
     const nextRepoFullNames = arrayMove(repoIds, fromIndex, toIndex);
     const nextRepos: SessionListRepoState[] = nextRepoFullNames.map((repoFullName) => {
-      const existing = repoStateByFullName.get(repoFullName);
-      return existing ?? { repoFullName, collapsed: false };
+      const existing = repoStateByFullName.get(repoFullName.toLowerCase());
+      return existing
+        ? { repoFullName, collapsed: existing.collapsed }
+        : { repoFullName, collapsed: false };
     });
 
     onMoveRepo?.({ activeRepoFullName, overRepoFullName, fromIndex, toIndex, nextRepos });
@@ -3136,6 +3189,7 @@ export const SessionList = memo(function SessionList({
                     onToggleRepoCollapsed={onToggleRepoCollapsed}
                     onToggleChatsCollapsed={onToggleChatsCollapsed}
                     onEditRepoProject={onEditRepoProject}
+                    onViewRepoPullRequests={onViewRepoPullRequests}
                     onArchiveRepoChats={onArchiveRepoChats}
                     onMarkSectionRead={onMarkSectionRead}
                     onArchiveSession={onArchiveSession}

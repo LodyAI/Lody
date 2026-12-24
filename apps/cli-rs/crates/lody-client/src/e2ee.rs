@@ -244,6 +244,10 @@ pub trait ClientE2eeEngine: Send + Sync {
     fn set_content_remote_ready(&self, _workspace: &WorkspaceId, _ready: bool) {}
     fn clear_content_remotes(&self) {}
 
+    /// Best-effort teardown scrubbing in-memory E2EE keys, host keyring entries, and
+    /// at-rest keys when a client runtime stops. Continues across all workspaces.
+    async fn clear_runtime_secrets(&self) {}
+
     /// Mint a scoped grant without exposing the device credential to RepoClient.
     async fn content_grant(
         &self,
@@ -425,7 +429,7 @@ pub trait ClientE2eeEngine: Send + Sync {
 #[derive(Default)]
 pub struct PlaintextStubE2eeEngine {
     pins: RwLock<BTreeMap<WorkspaceId, WorkspaceSecurityMode>>,
-    roost_writer_seed_b64: std::sync::Mutex<Option<String>>,
+    roost_owner_b64: std::sync::Mutex<Option<String>>,
 }
 
 impl std::fmt::Debug for PlaintextStubE2eeEngine {
@@ -433,9 +437,9 @@ impl std::fmt::Debug for PlaintextStubE2eeEngine {
         f.debug_struct("PlaintextStubE2eeEngine")
             .field("pins", &self.pins)
             .field(
-                "roost_writer_seed_b64",
+                "roost_owner_b64",
                 &self
-                    .roost_writer_seed_b64
+                    .roost_owner_b64
                     .lock()
                     .ok()
                     .and_then(|g| g.as_ref().map(|_| "<redacted>")),
@@ -589,14 +593,14 @@ impl ClientE2eeEngine for PlaintextStubE2eeEngine {
                     )
                 })
             }
-            crate::e2ee_runtime::ROOST_WRITER_SEED => {
+            crate::e2ee_runtime::ROOST_WRITER_OWNER => {
                 use base64::Engine as _;
                 use base64::engine::general_purpose::STANDARD;
 
-                let mut guard = self.roost_writer_seed_b64.lock().map_err(|_| {
-                    PortError::new(PortErrorKind::Internal, "roost writer seed lock poisoned")
+                let mut guard = self.roost_owner_b64.lock().map_err(|_| {
+                    PortError::new(PortErrorKind::Internal, "roost owner lock poisoned")
                 })?;
-                let seed_b64 = match guard.as_ref() {
+                let owner_b64 = match guard.as_ref() {
                     Some(existing) => existing.clone(),
                     None => {
                         let raw = crate::util::random_bytes::<32>()?;
@@ -605,7 +609,7 @@ impl ClientE2eeEngine for PlaintextStubE2eeEngine {
                         encoded
                     }
                 };
-                Ok(serde_json::json!({ "seedB64": seed_b64 }))
+                Ok(serde_json::json!({ "ownerB64": owner_b64 }))
             }
             _ => Err(PortError::capability_unavailable("e2ee_engine")),
         }

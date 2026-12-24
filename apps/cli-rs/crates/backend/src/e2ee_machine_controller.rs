@@ -6,6 +6,8 @@
 
 #[path = "e2ee_machine_controller_at_rest.rs"]
 mod at_rest;
+#[path = "e2ee_machine_controller_authority.rs"]
+mod authority;
 #[path = "e2ee_machine_controller_pairing.rs"]
 mod pairing;
 #[path = "e2ee_machine_controller_recovery.rs"]
@@ -31,6 +33,7 @@ use crate::e2ee_mount_fsm::{
 };
 use async_trait::async_trait;
 use lody_core::ServerProfile;
+use lody_core::e2ee::ledger_authority::LedgerAuthority;
 #[cfg(feature = "dev-custody")]
 use lody_core::e2ee::machine_custody::DeterministicDevCustody;
 use lody_core::e2ee::machine_custody::{
@@ -560,6 +563,8 @@ struct PreparedSessionRecord {
     latest_pending_session: Option<[u8; 16]>,
 }
 
+pub use recovery::E2eePluginCustodyHook;
+
 /// Lifecycle controller coordinating local/remote machine pairing, identity reset,
 /// verified ledger + keyring synchronization, and fail-closed revocation erasure.
 pub struct E2eeMachineLifecycleController {
@@ -571,12 +576,15 @@ pub struct E2eeMachineLifecycleController {
     incompatible_workspaces: RwLock<BTreeMap<String, IncompatibleWorkspaceRecord>>,
     catalog_downgrade_conflicts: RwLock<BTreeSet<String>>,
     pub(super) authenticated_server_time_ms: Arc<AtomicU64>,
+    pub(super) last_authority_confirmed_mono: Mutex<BTreeMap<String, u64>>,
     rpc_secret_seeds: Mutex<recovery::RpcSecretSeedCache>,
     prepared: Mutex<BTreeMap<String, PreparedSessionRecord>>,
     reset_cache: Mutex<BTreeMap<String, LocalE2eeResetResponse>>,
     ws_locks: Mutex<BTreeMap<String, Arc<AsyncMutex<()>>>>,
+    pub(super) plugin_custody_hook: RwLock<Option<Arc<dyn E2eePluginCustodyHook>>>,
     state_tx: watch::Sender<u64>,
     _state_rx: watch::Receiver<u64>,
+    ledger_authority: Arc<LedgerAuthority>,
 }
 
 impl fmt::Debug for E2eeMachineLifecycleController {
@@ -610,6 +618,7 @@ impl E2eeMachineLifecycleController {
         let cli_token = RwLock::new(sanitize_secret(cfg.cli_token.as_deref()));
         let (state_tx, state_rx) = watch::channel(0_u64);
         let ctrl = Self {
+            ledger_authority: Arc::new(LedgerAuthority::new(Arc::clone(&cfg.clock))),
             cfg,
             machine_backend,
             auth_token,
@@ -618,10 +627,12 @@ impl E2eeMachineLifecycleController {
             incompatible_workspaces: RwLock::new(BTreeMap::new()),
             catalog_downgrade_conflicts: RwLock::new(BTreeSet::new()),
             authenticated_server_time_ms: Arc::new(AtomicU64::new(0)),
+            last_authority_confirmed_mono: Mutex::new(BTreeMap::new()),
             rpc_secret_seeds: Mutex::new(recovery::RpcSecretSeedCache::default()),
             prepared: Mutex::new(BTreeMap::new()),
             reset_cache: Mutex::new(BTreeMap::new()),
             ws_locks: Mutex::new(BTreeMap::new()),
+            plugin_custody_hook: RwLock::new(None),
             state_tx,
             _state_rx: state_rx,
         };
@@ -668,14 +679,6 @@ impl E2eeMachineLifecycleController {
 
     fn bump_state_watch(&self) {
         self.state_tx.send_modify(|v| *v = v.wrapping_add(1));
-    }
-
-    fn workspace_lock(&self, workspace_id: &str) -> Arc<AsyncMutex<()>> {
-        let mut guard = self.ws_locks.lock();
-        guard
-            .entry(workspace_id.to_string())
-            .or_insert_with(|| Arc::new(AsyncMutex::new(())))
-            .clone()
     }
 
     /// Returns the current pure mount state of `workspace_id`.
@@ -944,7 +947,7 @@ impl E2eeMachineLifecycleController {
                     ));
                 }
                 if let Some(existing) = rec.prepared_sessions.get(&req.pairing_session_id) {
-                    if !prepare_contexts_match(&existing.prepare_request, &req) {
+                    if !pairing::prepare_contexts_match(&existing.prepare_request, &req) {
                         return Err(PortError::new(
                             PortErrorKind::Conflict,
                             "e2ee_pairing_conflict",
@@ -1486,6 +1489,10 @@ impl E2eeMachineLifecycleController {
         delete_retained_binding(&self.cfg.data_dir, &req.account_id, &req.workspace_id)
             .log_debug_if_err("e2ee_machine_controller.reset_delete_binding");
         let id_dir = identity_directory(&self.cfg.data_dir, &req.account_id, &req.workspace_id)?;
+        // Reset archives the identity directory intact (matching TS `reset-identity.ts`),
+        // so only stop the running plugin runtime without erasing plugin custody/data.
+        self.notify_plugin_workspace_stopped(&req.workspace_id)
+            .await;
         let archive = if id_dir.exists() {
             let archive_dir = id_dir
                 .parent()
@@ -1852,9 +1859,8 @@ impl E2eeMachineLifecycleController {
             return Ok(next);
         }
 
-        // Execute ledger sync and map RuntimeError security gates cleanly.
-        match runtime.sync_ledger().await {
-            Ok(_snap) => {}
+        match self.read_ledger_recorded(&slot).await {
+            Ok(()) => {}
             Err(RuntimeError::UpgradeRequired { .. }) => {
                 return self.handle_upgrade_halt(&slot, &runtime).await;
             }
@@ -2196,6 +2202,8 @@ impl E2eeMachineLifecycleController {
         delete_retained_binding(&self.cfg.data_dir, account_id, workspace_id)
             .log_debug_if_err("e2ee_machine_controller.wipe_delete_binding");
         let id_dir = identity_directory(&self.cfg.data_dir, account_id, workspace_id)?;
+        self.erase_identity_plugins_in_dir(workspace_id, &id_dir)
+            .await;
         for file_name in [RUNTIME_STATE_FILE, ACTIVATION_FILE, REMOTE_BOOTSTRAP_FILE] {
             let path = id_dir.join(file_name);
             if path.exists() {
@@ -2234,6 +2242,7 @@ impl E2eeMachineLifecycleController {
             next
         };
         self.scrub_workspace_rpc_seeds(&workspace_id);
+        self.notify_plugin_workspace_stopped(&workspace_id).await;
         self.bump_state_watch();
         Ok(next)
     }
@@ -2270,7 +2279,8 @@ impl E2eeMachineLifecycleController {
                 found_account
             } else {
                 // Wipe custody and persist removed.json directly by hash directory.
-                self.wipe_hashed_workspace_dir(&rec.account_hash, &ws_id, &rec)?;
+                self.wipe_hashed_workspace_dir(&rec.account_hash, &ws_id, &rec)
+                    .await?;
                 completed.push(ws_id);
                 continue;
             };
@@ -2317,7 +2327,7 @@ impl E2eeMachineLifecycleController {
         Ok(completed)
     }
 
-    fn wipe_hashed_workspace_dir(
+    async fn wipe_hashed_workspace_dir(
         &self,
         account_hash: &str,
         workspace_id: &str,
@@ -2330,6 +2340,7 @@ impl E2eeMachineLifecycleController {
             .join(account_hash)
             .join(workspace_id);
         if dir.is_dir() {
+            self.erase_identity_plugins_in_dir(workspace_id, &dir).await;
             for name in [
                 "binding.json",
                 RUNTIME_STATE_FILE,
@@ -2495,6 +2506,7 @@ impl E2eeMachineLifecycleController {
                 "isFailClosed": guard.mount_state.is_fail_closed(),
                 "writeGraceDeadlineMs": guard.write_grace_deadline_ms,
                 "hasRetainedBinding": has_retained_binding,
+                "accessUnconfirmed": self.is_access_unconfirmed(ws_id),
             }));
         }
         for (ws_id, rec) in self.incompatible_workspaces.read().iter() {
@@ -2553,6 +2565,10 @@ impl E2eeWorkspaceAccessProvider for E2eeMachineLifecycleController {
         }
     }
 
+    fn last_authority_confirmed_monotonic_ms(&self, workspace_id: &str) -> Option<u64> {
+        self.read_authority_confirmed(workspace_id)
+    }
+
     fn allows_remote_pulls(&self, workspace_id: &str) -> PortResult<bool> {
         if self
             .incompatible_workspaces
@@ -2605,6 +2621,14 @@ impl E2eeWorkspaceAccessProvider for E2eeMachineLifecycleController {
         crate::e2ee_streams_crypto::open_streams_payload_for_controller(
             self, ws, target, kind, off, wire,
         )
+    }
+
+    async fn verify_machine_registration(
+        &self,
+        workspace_id: &str,
+        machine_id: &str,
+    ) -> PortResult<()> {
+        self.verify_paired_machine(workspace_id, machine_id).await
     }
 
     async fn fetch_e2ee_content_streams_token(
@@ -2668,6 +2692,10 @@ impl E2eeWorkspaceAccessProvider for E2eeMachineLifecycleController {
                 }
             })
             .collect()
+    }
+
+    fn workspace_device_id(&self, workspace_id: &str) -> Option<[u8; 32]> {
+        Self::workspace_device_id(self, workspace_id)
     }
 
     fn is_e2ee_workspace_removed(&self, workspace_id: &str) -> bool {
@@ -2810,19 +2838,6 @@ fn generate_prepare_material(
         &profile,
     )?;
     Ok((secrets, device_credential, credential_hash, response))
-}
-
-fn prepare_contexts_match(a: &LocalE2eePrepareRequestV2, b: &LocalE2eePrepareRequestV2) -> bool {
-    a.machine_id == b.machine_id
-        && a.account_id == b.account_id
-        && a.workspace_id == b.workspace_id
-        && a.genesis_hash == b.genesis_hash
-        && a.approver_device_id == b.approver_device_id
-        && a.approver_signing_public_key == b.approver_signing_public_key
-        && a.checkpoint_position == b.checkpoint_position
-        && a.checkpoint_hash == b.checkpoint_hash
-        && a.membership_id == b.membership_id
-        && a.pairing_session_id == b.pairing_session_id
 }
 
 async fn fetch_and_verify_ledger_for_join(

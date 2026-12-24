@@ -4,11 +4,11 @@ Parent/child scopes apply. `CLAUDE.md` symlinks here; edit `AGENTS.md` only.
 
 ## Styling
 
-- StyleX, not Tailwind; tokens/rules: `../../style/` and its `MIGRATION.md`.
+- StyleX, not Tailwind; tokens/rules: `../../style/README.md`.
 
 ## Sidebar and session rows
 
-- Sidebar top-level groups (machines, GitHub Worktrees, Chats) all use
+- Sidebar top-level groups (machines, Repositories, Chats) all use
   `SIDEBAR_GROUP_LABEL_CLASS`, with no leading icon. Each top-level header sticks through
   `SIDEBAR_STICKY_SECTION_HEADER_CLASS` on a direct child of its own section container,
   so the next section pushes it out; project folders and repos pin below it through
@@ -18,7 +18,7 @@ Parent/child scopes apply. `CLAUDE.md` symlinks here; edit `AGENTS.md` only.
   (`sidebar-machine-card.tsx`); never show "offline" while its status is unknown.
 
 - Sidebar rows represent Sessions, never Tasks.
-- Sidebar and hover-card repository marks resolve `{ fullName, provider }` via `resolveSessionRepoIdentity` and render through `RemoteRepoIcon` so GitLab namespaces never request GitHub avatars.
+- Sidebar and hover-card repository marks resolve `{ fullName, provider, baseUrl? }` via `resolveSessionRepoIdentity` and render through `RemoteRepoIcon` so GitLab namespaces never request GitHub avatars; sidebar repo groups derive GitLab navigation targets from the latest-activity session.
 - Desktop project grouping applies `selectVisibleLocalProjectSections`; its
   "Hide Empty Projects" switch is documented in the [README](README.md).
 - Desktop Workspace, Local Project, Updated and Pinned rows support mention drag

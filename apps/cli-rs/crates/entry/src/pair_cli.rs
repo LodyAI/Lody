@@ -22,6 +22,12 @@ pub struct PairArgs {
     /// Write JSON progress to stderr and a single JSON receipt to stdout.
     #[arg(long)]
     json: bool,
+    /// After pairing, start the daemon detached for this workspace, as
+    /// `lody daemon start --paired-workspace <reference>` does. An approved machine whose
+    /// workspace key has not arrived yet is started too: the daemon's own sync loop installs the
+    /// key once a desktop delivers it.
+    #[arg(long)]
+    start: bool,
 }
 
 impl fmt::Debug for PairArgs {
@@ -29,7 +35,60 @@ impl fmt::Debug for PairArgs {
         formatter
             .debug_struct("PairArgs")
             .field("json", &self.json)
+            .field("start", &self.start)
             .finish_non_exhaustive()
+    }
+}
+
+/// How the follow-up daemon start of `lody pair --start` ended.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum DaemonStart {
+    /// `--start` was not given.
+    NotRequested,
+    Started,
+    /// Pairing succeeded but the daemon did not come up; carries the reason.
+    Failed(String),
+}
+
+/// A completed pairing: the receipt the machine controller returned, plus what the caller needs
+/// to start the daemon and print the final output.
+#[derive(Debug, Clone, PartialEq)]
+pub struct PairOutcome {
+    receipt: Value,
+    json: bool,
+    color: bool,
+    start: bool,
+}
+
+impl PairOutcome {
+    /// Whether the user asked for the daemon to be started after pairing.
+    #[must_use]
+    pub fn start_requested(&self) -> bool {
+        self.start
+    }
+
+    /// `account/workspace` reference accepted by `lody daemon start --paired-workspace`.
+    #[must_use]
+    pub fn reference(&self) -> Option<&str> {
+        valid_receipt_reference(&self.receipt)
+    }
+
+    /// Final stdout text: the human card, or the single JSON receipt.
+    #[must_use]
+    pub fn render(&self, daemon: &DaemonStart) -> String {
+        if self.json {
+            let mut receipt = self.receipt.clone();
+            match daemon {
+                DaemonStart::NotRequested => {}
+                DaemonStart::Started => receipt["daemonStarted"] = json!(true),
+                DaemonStart::Failed(reason) => {
+                    receipt["daemonStarted"] = json!(false);
+                    receipt["daemonError"] = json!(reason);
+                }
+            }
+            return receipt.to_string();
+        }
+        format_human_pairing_success(&self.receipt, self.color, daemon)
     }
 }
 
@@ -44,6 +103,7 @@ pub struct PairingLocationView<'a> {
 /// Public confirmation metadata rendered while waiting for approval.
 #[derive(Debug, Clone, Copy)]
 pub struct PairConfirmationView<'a> {
+    pub account_id: Option<&'a str>,
     pub workspace_id: &'a str,
     pub workspace_name: Option<&'a str>,
     pub account_email: Option<&'a str>,
@@ -255,6 +315,46 @@ pub fn format_verification_code_box(summary: &str, color: bool) -> String {
     lines.join("\n")
 }
 
+/// Names whose workspace this command joins, printed before anything is claimed. The names
+/// are unsigned, so they are labelled; without them the command's own IDs are shown.
+#[must_use]
+pub fn format_pairing_target(view: &PairConfirmationView<'_>, color: bool) -> String {
+    let style = AnsiStyle::new(color);
+    let named = |name: Option<&'_ str>| name.map(str::trim).is_some_and(|name| !name.is_empty());
+    let row = |label: &str, name: Option<&str>, id: &str| {
+        let shown = name
+            .map(str::trim)
+            .filter(|name| !name.is_empty())
+            .unwrap_or(id);
+        format_kv_row(
+            style,
+            label,
+            &style.bold(&sanitize_terminal_text(shown)),
+            None,
+        )
+    };
+    let note = if named(view.workspace_name) && named(view.account_email) {
+        style.dim("Reported by the Lody server. Press Ctrl+C if this is not yours.")
+    } else {
+        format!(
+            "{} Lody could not confirm these names. Press Ctrl+C if you did not create this command.",
+            style.bold_yellow("!")
+        )
+    };
+    [
+        String::new(),
+        format!("  {}", style.bold("Pairing this machine with")),
+        row(
+            "Account",
+            view.account_email,
+            view.account_id.unwrap_or("unknown"),
+        ),
+        row("Workspace", view.workspace_name, view.workspace_id),
+        format!("  {note}"),
+    ]
+    .join("\n")
+}
+
 /// Renders the primary pairing verification view with status first so the user
 /// immediately sees that this machine is waiting for approval in Lody.
 #[must_use]
@@ -385,7 +485,8 @@ impl<W: Write> PairTerminalPrinter<W> {
         if self.json {
             return PairArgs::write_confirmation_json(&mut self.output, view);
         }
-        Ok(())
+        let target = format_pairing_target(view, self.color);
+        self.write_line(&target)
     }
 
     pub fn on_retrying(&mut self, view: &PairConfirmationView<'_>) -> PortResult<()> {
@@ -541,7 +642,7 @@ fn format_human_pairing_error(code: &str, color: bool) -> String {
 pub(crate) fn invalid_offer_input() -> PortError {
     PortError::new(
         PortErrorKind::InvalidInput,
-        "e2ee_pairing_invalid_command (usage: lody pair --offer <TOKEN|-> [--json])",
+        "e2ee_pairing_invalid_command (usage: lody pair --offer <TOKEN|-> [--start] [--json])",
     )
 }
 
@@ -581,6 +682,7 @@ impl PairArgs {
         summary: &str,
     ) -> PortResult<()> {
         let view = PairConfirmationView {
+            account_id: None,
             workspace_id: workspace,
             workspace_name: None,
             account_email: None,
@@ -600,7 +702,15 @@ impl PairArgs {
             .map_err(|_| PortError::new(PortErrorKind::Internal, UNAVAILABLE))
     }
 
-    pub(crate) fn execute(self, service: &dyn ApplicationService) -> PortResult<String> {
+    /// Whether `--start` was given. Only a caller that owns the one-shot runtime can honor it,
+    /// after releasing that runtime's storage lease.
+    #[must_use]
+    pub fn start_requested(&self) -> bool {
+        self.start
+    }
+
+    /// Pairs and returns the receipt without a daemon start; see [`Self::start_requested`].
+    pub fn execute_outcome(self, service: &dyn ApplicationService) -> PortResult<PairOutcome> {
         let offer = if self.offer == "-" {
             let mut input = String::new();
             io::stdin()
@@ -636,14 +746,44 @@ impl PairArgs {
                 };
                 PortError::with_code(error.code(), message)
             })?;
-        if self.json {
-            return Ok(receipt.to_string());
+        Ok(PairOutcome {
+            receipt,
+            json: self.json,
+            color,
+            start: self.start,
+        })
+    }
+
+    pub(crate) fn execute(self, service: &dyn ApplicationService) -> PortResult<String> {
+        if self.start {
+            return Err(PortError::new(
+                PortErrorKind::InvalidInput,
+                "`lody pair --start` is handled by the lody binary, which starts the daemon after pairing",
+            ));
         }
-        Ok(format_human_pairing_success(&receipt, color))
+        Ok(self
+            .execute_outcome(service)?
+            .render(&DaemonStart::NotRequested))
     }
 }
 
-fn format_human_pairing_success(receipt: &Value, color: bool) -> String {
+/// `account/workspace` from a pairing receipt, only when both halves are safe path segments.
+fn valid_receipt_reference(receipt: &Value) -> Option<&str> {
+    receipt["reference"].as_str().filter(|reference| {
+        reference
+            .split_once('/')
+            .is_some_and(|(account, workspace)| {
+                [account, workspace].iter().all(|part| {
+                    (1..=128).contains(&part.len())
+                        && part
+                            .bytes()
+                            .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'_' | b'-'))
+                })
+            })
+    })
+}
+
+fn format_human_pairing_success(receipt: &Value, color: bool, daemon: &DaemonStart) -> String {
     let style = AnsiStyle::new(color);
     let key_installed = receipt["keyInstalled"]
         .as_bool()
@@ -677,18 +817,7 @@ fn format_human_pairing_success(receipt: &Value, color: bool) -> String {
         ]
     };
 
-    let valid_ref = receipt["reference"].as_str().filter(|reference| {
-        reference
-            .split_once('/')
-            .is_some_and(|(account, workspace)| {
-                [account, workspace].iter().all(|part| {
-                    (1..=128).contains(&part.len())
-                        && part
-                            .bytes()
-                            .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'_' | b'-'))
-                })
-            })
-    });
+    let valid_ref = valid_receipt_reference(receipt);
     let workspace_name = receipt["workspaceName"]
         .as_str()
         .map(str::trim)
@@ -715,13 +844,22 @@ fn format_human_pairing_success(receipt: &Value, color: bool) -> String {
             account_email.as_deref(),
         ));
     }
-    if let Some(reference) = valid_ref {
-        lines.push(format_kv_row(
-            style,
-            "Start",
-            &format!("lody daemon start --paired-workspace {reference}"),
-            None,
-        ));
+    let start_command =
+        valid_ref.map(|reference| format!("lody daemon start --paired-workspace {reference}"));
+    match (daemon, start_command) {
+        (DaemonStart::Started, _) => {
+            lines.push(format_kv_row(style, "Daemon", "started", None));
+        }
+        (DaemonStart::Failed(_), command) => {
+            lines.push(format_kv_row(style, "Daemon", "did not start", None));
+            if let Some(command) = command {
+                lines.push(format_kv_row(style, "Start", &command, None));
+            }
+        }
+        (DaemonStart::NotRequested, Some(command)) => {
+            lines.push(format_kv_row(style, "Start", &command, None));
+        }
+        (DaemonStart::NotRequested, None) => {}
     }
 
     lines.join("\n")
@@ -886,34 +1024,35 @@ mod tests {
         );
     }
 
-    #[test]
-    fn awaiting_key_install_receipt_does_not_claim_key_is_installed() {
-        struct ReceiptService(Value);
-        impl ApplicationService for ReceiptService {
-            fn query(
-                &self,
-                _caller: &lody_app::VerifiedPrincipal,
-                _query: lody_app::AppQuery,
-            ) -> PortResult<lody_app::AppResponse> {
-                unreachable!()
-            }
-
-            fn execute(
-                &self,
-                _caller: &lody_app::VerifiedPrincipal,
-                _command: lody_app::AppCommand,
-            ) -> PortResult<lody_app::AppResponse> {
-                unreachable!()
-            }
-
-            fn pair_remote_machine_offer(&self, _offer: &str, _json: bool) -> PortResult<Value> {
-                Ok(self.0.clone())
-            }
+    struct ReceiptService(Value);
+    impl ApplicationService for ReceiptService {
+        fn query(
+            &self,
+            _caller: &lody_app::VerifiedPrincipal,
+            _query: lody_app::AppQuery,
+        ) -> PortResult<lody_app::AppResponse> {
+            unreachable!()
         }
 
+        fn execute(
+            &self,
+            _caller: &lody_app::VerifiedPrincipal,
+            _command: lody_app::AppCommand,
+        ) -> PortResult<lody_app::AppResponse> {
+            unreachable!()
+        }
+
+        fn pair_remote_machine_offer(&self, _offer: &str, _json: bool) -> PortResult<Value> {
+            Ok(self.0.clone())
+        }
+    }
+
+    #[test]
+    fn awaiting_key_install_receipt_does_not_claim_key_is_installed() {
         let awaiting = PairArgs {
             offer: "valid_offer_token".to_owned(),
             json: false,
+            start: false,
         }
         .execute(&ReceiptService(json!({
             "ok": true,
@@ -928,6 +1067,7 @@ mod tests {
         let unlocked = PairArgs {
             offer: "valid_offer_token".to_owned(),
             json: false,
+            start: false,
         }
         .execute(&ReceiptService(json!({
             "ok": true,
@@ -939,6 +1079,63 @@ mod tests {
         assert!(unlocked.contains("workspace key installed"));
     }
 
+    /// `lody pair --start` starts the daemon even while the workspace key has not arrived: the
+    /// approved machine is already recorded, and the daemon's sync loop installs the key when a
+    /// desktop delivers it. A failed start reports pairing as done and names the manual command.
+    #[test]
+    fn pair_start_outcome_names_the_reference_and_reports_the_daemon_state() {
+        let awaiting_key = json!({
+            "ok": true,
+            "reference": "acct_a/ws_1",
+            "activeEpoch": null,
+            "keyInstalled": false,
+        });
+        let args = |json| PairArgs {
+            offer: "valid_offer_token".to_owned(),
+            json,
+            start: true,
+        };
+        let outcome = args(false)
+            .execute_outcome(&ReceiptService(awaiting_key.clone()))
+            .unwrap();
+        assert!(outcome.start_requested());
+        assert_eq!(outcome.reference(), Some("acct_a/ws_1"));
+
+        let started = outcome.render(&DaemonStart::Started);
+        assert!(started.contains("waiting for workspace key"));
+        assert!(started.contains("Daemon") && started.contains("started"));
+        assert!(!started.contains("daemon start --paired-workspace"));
+        let failed = outcome.render(&DaemonStart::Failed("boom".to_owned()));
+        assert!(failed.contains("did not start"));
+        assert!(failed.contains("lody daemon start --paired-workspace acct_a/ws_1"));
+        assert!(
+            outcome
+                .render(&DaemonStart::NotRequested)
+                .contains("lody daemon start --paired-workspace acct_a/ws_1")
+        );
+
+        let json_outcome = args(true)
+            .execute_outcome(&ReceiptService(awaiting_key.clone()))
+            .unwrap();
+        let receipt = |daemon: &DaemonStart| -> Value {
+            serde_json::from_str(&json_outcome.render(daemon)).unwrap()
+        };
+        assert_eq!(receipt(&DaemonStart::NotRequested), awaiting_key);
+        assert_eq!(receipt(&DaemonStart::Started)["daemonStarted"], true);
+        let failed = receipt(&DaemonStart::Failed("boom".to_owned()));
+        assert_eq!(failed["daemonStarted"], false);
+        assert_eq!(failed["daemonError"], "boom");
+        assert_eq!(failed["reference"], "acct_a/ws_1");
+
+        // A receipt without a usable reference can never be started by guessing a workspace.
+        let unnamed = args(false)
+            .execute_outcome(&ReceiptService(
+                json!({ "ok": true, "reference": "../escape" }),
+            ))
+            .unwrap();
+        assert_eq!(unnamed.reference(), None);
+    }
+
     /// Protects the E2EE terminal UX contract: 8-group verification code is laid out in a 2x4
     /// bordered card, NOT CONNECTED waiting status is prominent, workspace/location are aligned,
     /// and untrusted control characters are escaped without leaking ANSI escapes in plain mode.
@@ -946,6 +1143,7 @@ mod tests {
     fn formats_structured_pairing_card_with_code_box_location_and_sanitization() {
         let summary = "3f8a1c92 d40b7e11 9a2c4f80 1b6e3d55 7c0a9f24 6e8b1d43 2f5c8a71 e90d4b62";
         let view = PairConfirmationView {
+            account_id: Some("acct-1"),
             workspace_id: "ws-1",
             workspace_name: Some("Acme\x1b[31m Engineering\nInjected"),
             account_email: Some("alice@acme.com"),
@@ -981,6 +1179,7 @@ mod tests {
     fn terminal_printer_deduplicates_polls_and_preserves_json_mode() {
         let summary = "3f8a1c92 d40b7e11 9a2c4f80 1b6e3d55 7c0a9f24 6e8b1d43 2f5c8a71 e90d4b62";
         let view = PairConfirmationView {
+            account_id: Some("acct-1"),
             workspace_id: "ws-1",
             workspace_name: Some("Acme"),
             account_email: Some("alice@acme.com"),
@@ -1016,5 +1215,36 @@ mod tests {
         assert!(text.contains("Helsinki, FI  (estimated)"));
         assert!(text.contains("Recording approval in Lody..."));
         assert!(text.contains("Approved — installing workspace key..."));
+    }
+
+    /// Protects install Spec decision 13: the terminal names the account and workspace before
+    /// the claim, or prints the command's IDs with a warning when no names are available.
+    #[test]
+    fn terminal_printer_names_the_target_before_the_claim() {
+        let prepared = |workspace_name, account_email| {
+            let mut buf = Vec::new();
+            PairTerminalPrinter::new(&mut buf, false, false, false)
+                .on_prepared(&PairConfirmationView {
+                    account_id: Some("acct-1"),
+                    workspace_id: "ws-1",
+                    workspace_name,
+                    account_email,
+                    machine_id: "m-1",
+                    protection: "file",
+                    confirmation_summary: "3f8a1c92",
+                    location: None,
+                    expires_at: None,
+                    now_ms: None,
+                })
+                .unwrap();
+            String::from_utf8(buf).unwrap()
+        };
+        let named = prepared(Some("Acme\x1b[31m"), Some("alice@acme.com"));
+        assert!(named.contains("Acme\\x1b[31m"));
+        assert!(named.contains("alice@acme.com"));
+        assert!(named.contains("Reported by the Lody server"));
+        let unnamed = prepared(None, None);
+        assert!(unnamed.contains("acct-1") && unnamed.contains("ws-1"));
+        assert!(unnamed.contains("could not confirm"));
     }
 }

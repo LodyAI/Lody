@@ -14,7 +14,7 @@ Rust CLI (`lody`), execution daemon (`lodyd`), and black-box business conformanc
 - `crates/entry` (`lody-entry`) — Pure protocol projections over `lody-app`: CLI commands (including `lody machine restore-id`), stateless `lody mcp-stdio` bridge over `/mcp-control`, local IPC (`probe`, `control` with `/project-control`, `worktree/*`, `/mcp-control`, and `/automation-control` routes, and `terminal.sock` NDJSON PTY server), in-process Streamable HTTP MCP server (`/mcp` projecting `VerifiedPrincipal::AgentSession` for `lody_schedule`, `lody_automation`, and `lody_catalog`), and remote RPC.
 - `crates/sqlite` (`lody-sqlite`) — Cross-process `FileStorageLease` (`fd-lock` + yield handoff), 5-tier `LocalMachineIdentityStore` (`credentials.json` v3, `machine-id`, host-fingerprint anchor, deterministic HMAC-SHA256, and offline `restore-id` backups), and single-owner Node-schema-compatible SQLite stores (`operations.sqlite3`, `schedules.sqlite` execution ledger `schedule_cursors` + `schedule_runs`, `pr-poller-state.sqlite3` with corrupt-DB self-healing, `automations/<sha256([machineId, workspaceId])>.sqlite` v4).
 - `crates/sandbox` (`lody-sandbox`) — Isolated QuickJS (`rquickjs`) CodeMode condition evaluator (`16 MiB` memory limit, `512 KiB` stack limit, interrupt deadline, `<= 32` host calls, `128 KiB` tool I/O bound, frozen `ctx.read` / unauthenticated `GET`/`HEAD` `ctx.fetch` / workdir-contained no-shell `ctx.exec`).
-- `crates/lody-agent` (`lody-agent`) — Machine-level agent runtime and Sorbet control surface (`AgentRuntimePort`, `AgentSessionHandle`, `SorbetControlPort`, `SorbetControlCommand`, `StoreMirrorSink`), `ACP over stdio` client (including `_lody/session/activity_update` v1, acknowledged `steering` capability negotiation & 3-state `Applied | NotApplied | Unknown` handshake, HTTP, stdio, and negotiated SSE `mcpServers` mounting, and isolated `_lody/session/archive` negotiation), process-group containment, and proxy-aware SHA-256 verified managed runtime artifact installer (`reqwest` + offline bundle).
+- `crates/lody-agent` (`lody-agent`) — Machine-level agent runtime and Sorbet control surface (`AgentRuntimePort`, `AgentSessionHandle`, `SorbetControlPort`, `NodeSorbetControl`, `SorbetControlCommand`, `StoreMirrorSink`), `ACP over stdio` client (including `_lody/session/activity_update` v1, acknowledged `steering` capability negotiation & 3-state `Applied | NotApplied | Unknown` handshake, HTTP, stdio, and negotiated SSE `mcpServers` mounting, and isolated `_lody/session/archive` negotiation), process-group containment, and proxy-aware SHA-256 verified managed runtime artifact installer (`reqwest` + offline bundle).
 - `crates/worktree` (`lody-worktree`) — Git worktrees with preserved `base_branch`, lightweight git summary, paginated branch queries & guarded branch checkout, root-contained project/worktree file listing & reads (including binary image base64 previews), picker directory browsing & atomic folder creation, `SKILL.md` frontmatter & SHA-256 fingerprint scanning, host-side file path search ranking, `LTD1` v2 FastCDC + `gzip`/`zstd` content-addressed `TurnDiffStore` (`WorktreeBranch` with `git_diff_base_ref_candidates` vs `UncommittedOnly` scopes), and `.gitignore`-aware parallel file tree scanning (`ignore`).
 - `crates/engine` (`lody-engine`) — Official Rust `loro-repo-engine` / `flock-rs` / `loro` adapter implementations (`LoroEngineHub`, `RepoEngineClient`, `ExecutionIntentAuthority`, `FlockProjectStore`, `EngineScheduleRepo`, `RoostHistoryStore`, `data_plane`, `roost_transport`, `session_loro`, `session_read`, `agent_store`, and `workspace_bundle`).
 - `crates/backend` (`lody-backend`) — Connected and self-hosted implementations (`BackendProfile` auto-discovery, OIDC/CA, negotiated upload, artifact registry, SCM/tunnel, E2EE ledger/custody, Iroh).
@@ -67,8 +67,9 @@ If the outcome is unknown, preserve the draft.
 
 An active encrypted RPC worker advertises Browse, Files, DiffList and Diff
 in encrypted machine metadata. These hints select a protocol. The host verifies the signed
-request, current device and grants on every call. Browse and Files require machine
-owner access. Session read access covers retained turn diffs and current diffs on
+request, current device and grants on every call. Browse and Files are reserved for
+the machine owner; that guarantee does not cover this daemon yet, and the rule remains its
+requirement. Session read access covers retained turn diffs and current diffs on
 session-exclusive roots. Shared roots also require machine read access for
 current diffs. Each request and reply fits one frame, including the hex-encoded
 JSON envelope within 256 KiB. A continuation rechecks the caller, root and
@@ -141,6 +142,24 @@ local proxy and Quick Tunnels. Remote process termination and encrypted workspac
 preview control are outside this integration. Without the worker bundle, the
 standalone binary retains the legacy local candidate interface.
 
+## Pairing and starting an encrypted-workspace machine
+
+`lody pair --offer <token> --start` pairs this machine to an encrypted workspace and then
+starts the daemon detached for the paired workspace, the same as
+`lody daemon start --paired-workspace <reference>`. The daemon starts even when the receipt
+reports that the workspace key is not installed yet: the daemon's periodic sync is what
+receives the key once a desktop delivers it. If pairing succeeds but the daemon does not
+start, the receipt is still printed (`daemonStarted: false` with `--json`), the error goes to
+stderr, and the exit code is non-zero. Only the `lody` binary honors `--start`. After a reboot
+run `lody daemon start`; nothing starts the daemon at boot.
+
+Internal testers install the nightly single-file binary on macOS or Linux with
+`curl -fsSL <installer url> | sh -s -- --channel nightly --runtime rust [--e2ee-offer <token>]`
+(see [SEA.md](../cli/SEA.md#experimental-rust-daemon)). A standalone install has no deployment
+environment, so release builds set `LODY_BUILD_PLATFORM`, `LODY_BUILD_AUTH_URL`,
+`LODY_BUILD_AUTH_SITE_URL` and `LODY_BUILD_SERVER_URL` at compile time. `lody-env` applies them
+only to variables the environment leaves unset; an ordinary build sets none of them.
+
 ## GitHub session worktrees
 
 The connected daemon checks the workspace repository catalog before preparing a
@@ -188,11 +207,13 @@ With `method: "file"`, save the returned `recoveryFileB64` as decoded, canonical
 the same vault. Password-only setup uses `method: "password"`.
 
 For `vaultRestore`, supply the workspace ID and either `fileBase64` or
-`password`. The runtime verifies the package against the signed ledger and
+`password`; without either, the host asks for the vault's passkey. The runtime verifies the package against the signed ledger and
 retrieves R's epoch envelope. R signs a fresh personal device admission.
-`vaultReplace` rotates R for one unlocked workspace within the same vault.
-It keeps the file and password valid. Whole-account vault replacement is
-separate and remains unavailable through this RPC.
+`vaultReplace` with a workspace ID and the current file or password rotates R for
+that unlocked workspace within the same vault. It keeps the file and password valid.
+`vaultReplace` with `method`, `newPassword` or `compromised`, or without a workspace
+ID, replaces the whole account vault. `vaultContinueReplacement` resumes an
+interrupted whole-vault replacement and `vaultAbandonReplacement` drops it.
 
 The Convex append uses `signerCredential` for R and `credentialHash` for the
 new device. Mailbox fetch uses `credential`. The self-host server keeps a

@@ -981,11 +981,8 @@ reproduces "Maximum update depth exceeded" without the pause and passes with it.
 ## Evidence
 
 - Code:
-  - `packages/components/src/hooks/use-sticky-scroll.ts`, `sticky-scroll-dom.ts`,
-    `use-scroll-position-cache.ts`, `use-conversation-text-selection.ts`;
+  - `packages/components/src/hooks/use-conversation-text-selection.ts`;
   - `packages/components/src/components/ai-gui/view.tsx`, `assistant-turn-render-blocks.ts`;
-  - `packages/virtua/src/core/store.ts`, `observer.ts`, `layouts/list.ts`,
-    `src/react/Virtualizer.tsx`;
   - `packages/shared/src/session-data/history-actions.ts`;
   - `apps/electron/src/renderer/src/warm-window-reveal.ts`;
   - `packages/components/src/style/index.css` (`.chat-scrollbar`).

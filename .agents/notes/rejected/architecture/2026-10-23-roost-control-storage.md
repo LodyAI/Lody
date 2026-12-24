@@ -17,7 +17,7 @@ Native receipts and operation identity remain. It preserves the original cursor,
 revision/count/change representation, publication ordering, per-action durability
 and recovery. Binary progress encoding, caches and Native layout experiments were
 withdrawn. Resource/correctness measurements finished but did not establish the
-no-speed-regression condition. The later [Native publication boundary](../../proposed/architecture/2026-10-23-roost-native-publication-boundary.md)
+no-speed-regression condition. The later [Native publication boundary](../../implemented/architecture/2026-10-23-roost-native-publication-boundary.md)
 replaces this publisher and owns its own acceptance evidence.
 
 ## Cause, scope and rejected alternatives

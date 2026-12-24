@@ -2,7 +2,7 @@
 
 [English](README.md)
 
-daemon 只接受 [`internal/index.ts`](../internal/index.ts) 显式注册的定义。定义随 Lody 打包；catalog 文件只保存启用状态、配置和授权，不授予加载代码的权限。系统不再包含第三方编译器、包安装器、动态 machine 入口或扩展 worker。内置扩展默认禁用；当前生产注册表没有机器扩展定义。
+daemon 只接受 [`internal/index.ts`](../internal/index.ts) 显式注册的定义。定义随 Lody 打包；catalog 文件只保存启用状态、配置和授权，不授予加载代码的权限。系统不再包含第三方编译器、包安装器、动态 machine 入口或扩展 worker。内置扩展默认禁用；当前生产注册表包含一个机器扩展定义 `instabox`。
 
 [`plugin-registry.ts`](plugin-registry.ts) 以 `plugin:<plugin-id>:<contribution-id>` 发布已启用的 Role、Skill 和托管 ACP provider 引用。Role prompt 与 Skill Markdown 来自注册定义，而非 manifest 文件路径。禁用扩展会移除贡献并关闭所属工作流子进程；配置和业务存储在禁用、重新启用之间保留。
 

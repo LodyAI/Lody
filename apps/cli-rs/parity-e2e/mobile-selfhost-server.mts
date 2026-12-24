@@ -347,6 +347,13 @@ async function resolveRustBinaryOrBuild(
     return p;
   }
 
+  // A binary already under target/ may have been built without the features this server needs
+  // (`cargo test` leaves a `lody` without `connected`), so when building is allowed, build it:
+  // cargo does nothing if it is up to date.
+  if (buildIfMissing) {
+    return await resolveRustDevBinary(name, undefined, signal);
+  }
+
   const candidates = [
     join(repoRoot, 'apps/cli-rs/target/e2ee-local/debug', name),
     join(repoRoot, 'apps/cli-rs/target/debug', name),
@@ -794,6 +801,7 @@ export async function startMobileSelfhostServer(
     const authSessions = new Map<string, StoredSession>();
     const organizations = new Map<string, StoredOrg>();
     const cliTokens = new Map<string, { userId: string }>([[cliToken, { userId }]]);
+    const cliApiKeysById = new Map<string, { apiKey: string; userId: string }>();
     const orgInvitations = new Map<string, StoredOrgInvitation>();
     const deviceCodes = new Map<string, StoredDeviceCode>();
     const securityEventsByAccount = new Map<
@@ -3306,6 +3314,41 @@ export async function startMobileSelfhostServer(
             request,
           });
           sendJson(res, 200, { request, token });
+          return;
+        }
+
+        if (pathname === '/api/cli/api-key/create' && method === 'POST') {
+          fakeE2eeCloud.scanHttp(req, url);
+          const resolved = resolveSessionFromRequest(req);
+          if (!resolved) {
+            sendJson(res, 401, { error: 'Unauthorized' });
+            return;
+          }
+          const apiKeyId = `key_${randomBytes(12).toString('hex')}`;
+          const apiKey = `lody_cli_${randomBytes(24).toString('hex')}`;
+          cliTokens.set(apiKey, { userId: resolved.user.id });
+          cliApiKeysById.set(apiKeyId, { apiKey, userId: resolved.user.id });
+          sendJson(res, 200, { apiKey, apiKeyId });
+          return;
+        }
+
+        if (pathname === '/api/cli/api-key/revoke' && method === 'POST') {
+          fakeE2eeCloud.scanHttp(req, url);
+          const resolved = resolveSessionFromRequest(req);
+          if (!resolved) {
+            sendJson(res, 401, { error: 'Unauthorized' });
+            return;
+          }
+          const body = JSON.parse((await readScannedBody()).toString('utf8') || '{}') as {
+            keyId?: string;
+          };
+          const keyId = String(body.keyId ?? '').trim();
+          const entry = keyId ? cliApiKeysById.get(keyId) : undefined;
+          if (entry && entry.userId === resolved.user.id) {
+            cliApiKeysById.delete(keyId);
+            cliTokens.delete(entry.apiKey);
+          }
+          sendJson(res, 200, { success: true });
           return;
         }
 

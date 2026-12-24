@@ -180,3 +180,234 @@ export const buildSessionImageObjectKey = (
 ): string => {
   return `${SESSION_IMAGE_OBJECT_PREFIX}/${workspaceId}/${sessionId}/${imageId}`;
 };
+
+// ---------------------------------------------------------------------------
+// Client-side upload compression policy (conservative: lossless-only for
+// screenshots/PNG/WebP/transparent/long images; moderate compression for
+// ordinary opaque photos only).
+
+const SESSION_IMAGE_COMPRESS_SKIP_BYTES = 256 * 1024;
+const SESSION_IMAGE_COMPRESS_MAX_INPUT_BYTES = 50 * 1024 * 1024;
+const SESSION_IMAGE_PHOTO_MAX_SIDE = 2048;
+const SESSION_IMAGE_LONG_RATIO = 3;
+const SESSION_IMAGE_MIN_SAVING = 0.15;
+const SESSION_IMAGE_PHOTO_QUALITY = 0.82;
+const SESSION_IMAGE_QUALITY_MIN = 0.62;
+
+/**
+ * MIME types considered photographic candidates for moderate lossy compression
+ * when opaque, non-animated, and non-long-aspect. PNG, WebP, GIF, and SVG are
+ * deliberately excluded so screenshots and graphic assets stay lossless.
+ */
+const SESSION_IMAGE_PHOTO_MIME_TYPES = [
+  'image/jpeg',
+  'image/heic',
+  'image/heif',
+  'image/avif',
+  'image/bmp',
+  'image/tiff',
+] as const;
+
+const sessionImageAllowedMimeSet: ReadonlySet<string> = new Set(SESSION_IMAGE_ALLOWED_MIME_TYPES);
+const sessionImagePhotoMimeSet: ReadonlySet<string> = new Set(SESSION_IMAGE_PHOTO_MIME_TYPES);
+
+export type SessionImageFallbackReason =
+  | 'animated-too-large'
+  | 'screenshot-too-large'
+  | 'original-exceeds-limit'
+  | 'unsupported-type';
+
+export type SessionImagePreDecodeInput = {
+  mimeType: string;
+  sizeBytes: number;
+  animated?: boolean;
+  /**
+   * True only when the runtime provides a verified bit-exact lossless encoder
+   * (e.g. Android API 30+ `WEBP_LOSSLESS` or native `cwebp -lossless`).
+   * Browser Canvas `toBlob('image/webp', 1)` is lossy VP8 and MUST pass false.
+   */
+  supportsTrueLossless?: boolean;
+};
+
+export type SessionImageCompressionInput = SessionImagePreDecodeInput & {
+  width: number;
+  height: number;
+  hasAlpha?: boolean;
+};
+
+export type SessionImagePreDecodePlan =
+  | { action: 'keep' }
+  | { action: 'measure' }
+  | { action: 'fallback-file'; reason: SessionImageFallbackReason }
+  | { action: 'reject'; reason: 'invalid' };
+
+export type SessionImageCompressionPlan =
+  | { action: 'keep' }
+  | {
+      action: 'lossless-only';
+      /** Strictly original pixel dimensions — screenshots/graphics are never downscaled. */
+      width: number;
+      height: number;
+      maxBytes: number;
+      originalValid: boolean;
+      minSaving: number;
+    }
+  | {
+      action: 'compress-photo';
+      width: number;
+      height: number;
+      quality: number;
+      minQuality: number;
+      maxBytes: number;
+      originalValid: boolean;
+      minSaving: number;
+    }
+  | { action: 'fallback-file'; reason: SessionImageFallbackReason }
+  | { action: 'reject'; reason: 'invalid' };
+
+/**
+ * Maximum file size accepted into a composer image draft before send-time
+ * compression. Compressible allowlisted photos (e.g. `image/jpeg`) are allowed
+ * up to 50 MiB so send-time compression can shrink them under 5 MiB; PNG/WebP/
+ * GIF stay gated at 5 MiB so oversized screenshots, alpha assets, and animations
+ * explicitly degrade to file attachments or notify the user without loss.
+ */
+export function getSessionImageDraftMaxBytes(mimeType: string): number {
+  const mime = mimeType.trim().toLowerCase();
+  if (sessionImageAllowedMimeSet.has(mime) && sessionImagePhotoMimeSet.has(mime)) {
+    return SESSION_IMAGE_COMPRESS_MAX_INPUT_BYTES;
+  }
+  return SESSION_IMAGE_MAX_SIZE_BYTES;
+}
+
+/**
+ * Decide whether and how a client should handle a session image before upload
+ * or local handoff.
+ *
+ * Call without `width`/`height` first to short-circuit animated, > 50 MiB, or
+ * non-lossless PNG/WebP inputs before decoding into memory; call with decoded
+ * dimensions to obtain the final execution plan.
+ *
+ * Conservative invariants:
+ * - Screenshots, long screenshots (`>= 3:1`), PNG, WebP, transparent images,
+ *   and anything not reliably classified as an opaque photo are NEVER
+ *   downscaled and NEVER lossy-compressed; only verified bit-exact lossless
+ *   re-encoding at original pixel dimensions is allowed when supported.
+ * - Animated images (GIF, animated WebP, APNG) are NEVER flattened.
+ * - Oversized (> 5 MiB) screenshots, transparent images, or animations
+ *   explicitly fall back to file attachment (`fallback-file`) instead of
+ *   silently dropping frames, alpha, or resolution.
+ * - Ordinary opaque non-long photos (`jpeg`, mobile `heic`/`heif`, etc.) get
+ *   moderate compression (`<= 2048px`, `q=0.82`) and keep the original when
+ *   already valid and savings are below 15%.
+ */
+export function planSessionImageCompression(
+  input: SessionImageCompressionInput
+): SessionImageCompressionPlan;
+export function planSessionImageCompression(
+  input: SessionImagePreDecodeInput
+): SessionImagePreDecodePlan;
+export function planSessionImageCompression(
+  input: SessionImagePreDecodeInput & { width?: number; height?: number; hasAlpha?: boolean }
+): SessionImagePreDecodePlan | SessionImageCompressionPlan {
+  if (!Number.isFinite(input.sizeBytes) || input.sizeBytes <= 0) {
+    return { action: 'reject', reason: 'invalid' };
+  }
+
+  const mime = input.mimeType.trim().toLowerCase();
+  const isAllowlisted = sessionImageAllowedMimeSet.has(mime);
+  const originalValid = isAllowlisted && input.sizeBytes <= SESSION_IMAGE_MAX_SIZE_BYTES;
+  const isPhotoMime = sessionImagePhotoMimeSet.has(mime);
+
+  if (input.animated === true || (mime === 'image/gif' && input.animated !== false)) {
+    return originalValid
+      ? { action: 'keep' }
+      : {
+          action: 'fallback-file',
+          reason: isAllowlisted ? 'animated-too-large' : 'unsupported-type',
+        };
+  }
+
+  if (input.sizeBytes > SESSION_IMAGE_COMPRESS_MAX_INPUT_BYTES) {
+    return {
+      action: 'fallback-file',
+      reason: isPhotoMime ? 'original-exceeds-limit' : 'screenshot-too-large',
+    };
+  }
+
+  if (!isPhotoMime && input.supportsTrueLossless !== true) {
+    return originalValid
+      ? { action: 'keep' }
+      : {
+          action: 'fallback-file',
+          reason: isAllowlisted ? 'screenshot-too-large' : 'unsupported-type',
+        };
+  }
+
+  // Pre-decode check: dimensions are required for photo scaling/long-aspect
+  // classification or lossless-only validation.
+  if (input.width === undefined || input.height === undefined) {
+    if (!isPhotoMime && originalValid && input.sizeBytes <= SESSION_IMAGE_COMPRESS_SKIP_BYTES) {
+      return { action: 'keep' };
+    }
+    return { action: 'measure' };
+  }
+
+  if (
+    !Number.isFinite(input.width) ||
+    input.width <= 0 ||
+    !Number.isFinite(input.height) ||
+    input.height <= 0
+  ) {
+    return { action: 'reject', reason: 'invalid' };
+  }
+
+  const longSide = Math.max(input.width, input.height);
+  const shortSide = Math.max(1, Math.min(input.width, input.height));
+  const isLong = longSide / shortSide >= SESSION_IMAGE_LONG_RATIO;
+  const isPhotoCandidate = !isLong && input.hasAlpha !== true && isPhotoMime;
+
+  // Conservative path: PNG, WebP, transparent, long screenshots, and any
+  // non-photo format keep original pixel dimensions and never use lossy encoding.
+  if (!isPhotoCandidate) {
+    if (originalValid && input.sizeBytes <= SESSION_IMAGE_COMPRESS_SKIP_BYTES) {
+      return { action: 'keep' };
+    }
+    if (input.supportsTrueLossless === true) {
+      return {
+        action: 'lossless-only',
+        width: input.width,
+        height: input.height,
+        maxBytes: SESSION_IMAGE_MAX_SIZE_BYTES,
+        originalValid,
+        minSaving: SESSION_IMAGE_MIN_SAVING,
+      };
+    }
+    return originalValid
+      ? { action: 'keep' }
+      : {
+          action: 'fallback-file',
+          reason: isAllowlisted ? 'screenshot-too-large' : 'unsupported-type',
+        };
+  }
+
+  // Ordinary opaque non-long photo path.
+  const scale = Math.min(1, SESSION_IMAGE_PHOTO_MAX_SIDE / longSide);
+  const width = Math.max(1, Math.round(input.width * scale));
+  const height = Math.max(1, Math.round(input.height * scale));
+
+  if (scale >= 1 && originalValid && input.sizeBytes <= SESSION_IMAGE_COMPRESS_SKIP_BYTES) {
+    return { action: 'keep' };
+  }
+
+  return {
+    action: 'compress-photo',
+    width,
+    height,
+    quality: SESSION_IMAGE_PHOTO_QUALITY,
+    minQuality: SESSION_IMAGE_QUALITY_MIN,
+    maxBytes: SESSION_IMAGE_MAX_SIZE_BYTES,
+    originalValid,
+    minSaving: SESSION_IMAGE_MIN_SAVING,
+  };
+}

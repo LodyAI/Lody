@@ -298,7 +298,6 @@ export function WorkflowSharingSetting() {
           {error}
         </p>
       )}
-      {plaintextCopy.confirmation}
       <WorkflowImportDialog
         open={dialogOpen}
         onOpenChange={(open) => {

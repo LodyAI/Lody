@@ -1697,3 +1697,364 @@ fn p1_attachment_token_and_today_resolve_image_enforce_canonical_read_pregate_an
     drop(std::fs::remove_dir_all(&overlay_dir));
     drop(std::fs::remove_dir_all(&dir));
 }
+
+/// Regression: production `MobileLodyClient::stop()` MUST tear down its runtime, clear
+/// `client_port` / `client_runtime`, scrub `AtRestKeyRing`, and close the old in-process
+/// `RepoClient` so a subsequent `start()` cleanly connects a fresh `RepoClient` and runtime;
+/// and `attach_client_port` MUST clear any stale `client_runtime` so `pregate_workspace_read` /
+/// `pregate_workspace_write` consults the newly attached port instead of the superseded runtime.
+#[test]
+fn production_stop_recreates_in_process_repo_client_and_attach_clears_runtime() {
+    let dir = make_temp_dir("prod-stop-restart-attach");
+    let ws = WorkspaceId("ws-prod-restart".to_string());
+
+    let client = open_mobile_lody_client_production(MobileProductionConfig {
+        server_id: "official-cloud".to_string(),
+        instance_id: "inst-restart".to_string(),
+        control_api_url: "https://api.lody.ai/api".to_string(),
+        auth_issuer_url: "https://api.lody.ai".to_string(),
+        streams_sync_url: None,
+        base_data_dir: dir.to_string_lossy().to_string(),
+        initial_workspace_id: None,
+        user_id: Some("u-restart".to_string()),
+        read_only_offline: false,
+    })
+    .expect("open production client");
+
+    // 1. First start -> execute_json succeeds with schemaVersion=1.
+    client
+        .start(
+            Box::new(MockAuthBridge),
+            None,
+            None,
+            Box::new(NoopEventListener),
+        )
+        .expect("first start");
+    let pin_cmd = json!({
+        "schemaVersion": 1,
+        "command": {
+            "domain": "workspace",
+            "action": "pin_security_mode",
+            "workspace_id": ws.0,
+            "payload": { "mode": "plaintext" }
+        }
+    })
+    .to_string();
+    let pin_reply = client
+        .execute_json(pin_cmd.clone())
+        .expect("pin plaintext on first start");
+    assert!(pin_reply.contains("\"accepted\""), "got {pin_reply}");
+
+    // Seed a Today page before `stop()` so `RepoTodayMetaStore` persists date registration to `:meta`.
+    client
+        .today_open_page(
+            ws.0.clone(),
+            "u-restart".to_string(),
+            "2026-12-21".to_string(),
+            None,
+        )
+        .expect("open Today page before stop");
+    client
+        .today_command(
+            ws.0.clone(),
+            "u-restart".to_string(),
+            "2026-12-21".to_string(),
+            MobileTodayCommand::InsertFirst {
+                text: Some("before stop".to_string()),
+                parent_id: None,
+            },
+        )
+        .expect("write Today item before stop");
+    assert_eq!(
+        client
+            .today_list_dates(ws.0.clone(), "u-restart".to_string())
+            .expect("list dates before stop")
+            .dates,
+        vec!["2026-12-21".to_string()],
+    );
+
+    // 2. Stop -> second start must cleanly rebuild `LodyClientRuntime` AND rebind
+    //    `RepoTodayMetaStore` / `MetaSessionTitleResolver` onto the fresh in-process `RepoClient`.
+    client.stop().expect("first stop");
+    client
+        .start(
+            Box::new(MockAuthBridge),
+            None,
+            None,
+            Box::new(NoopEventListener),
+        )
+        .expect("second start after stop");
+    let hello_reply = client
+        .runtime_call("hello".to_string(), "{}".to_string())
+        .expect("hello after restart");
+    assert!(
+        hello_reply.contains("protocolVersion"),
+        "restarted runtime must serve hello: {hello_reply}"
+    );
+    let pin_reply_2 = client
+        .execute_json(pin_cmd)
+        .expect("execute_json must work cleanly after stop -> start");
+    assert!(pin_reply_2.contains("\"accepted\""), "got {pin_reply_2}");
+    assert_eq!(
+        client
+            .today_list_dates(ws.0.clone(), "u-restart".to_string())
+            .expect("today_list_dates must read persisted dates via fresh RepoClient after restart")
+            .dates,
+        vec!["2026-12-21".to_string()],
+    );
+    client
+        .today_open_page(
+            ws.0.clone(),
+            "u-restart".to_string(),
+            "2026-12-22".to_string(),
+            None,
+        )
+        .expect("open second Today page after restart");
+    client
+        .today_command(
+            ws.0.clone(),
+            "u-restart".to_string(),
+            "2026-12-22".to_string(),
+            MobileTodayCommand::InsertFirst {
+                text: Some("after restart".to_string()),
+                parent_id: None,
+            },
+        )
+        .expect("write second Today date after restart");
+    assert_eq!(
+        client
+            .today_list_dates(ws.0.clone(), "u-restart".to_string())
+            .expect("today_list_dates must include newly registered date after restart")
+            .dates,
+        vec!["2026-12-22".to_string(), "2026-12-21".to_string()],
+    );
+
+    // 3. `attach_client_port` replacing the production runtime MUST clear stale `client_runtime`
+    //    so `pregate_workspace_read` / `today_list_dates` consults the newly attached mock port.
+    let overlay_dir = make_temp_dir("prod-stop-restart-overlay");
+    let e2ee = Arc::new(RecordingE2eeEngine::new());
+    let ws_revoked = WorkspaceId("ws-attached-revoked".to_string());
+    e2ee.set_mode(
+        &ws_revoked,
+        WorkspaceSecurityMode::Encrypted {
+            genesis_hash: "22".repeat(32),
+        },
+    );
+    e2ee.set_state(
+        &ws_revoked,
+        E2eeStateV2::PendingWipe {
+            workspace_id: ws_revoked.clone(),
+            wiped_reason: "revoked_by_peer".to_string(),
+        },
+    );
+    let (helper_client, overlay_rt) = build_wired_client(&overlay_dir, false, Arc::clone(&e2ee));
+    client
+        .attach_client_port(Arc::clone(&overlay_rt) as Arc<dyn LodyClientPort>)
+        .expect("attach replacement mock port");
+
+    let read_err = client
+        .today_list_dates(ws_revoked.0.clone(), "u-restart".to_string())
+        .expect_err("pregate_workspace_read must consult newly attached port");
+    assert_forbidden_msg(
+        read_err,
+        "e2ee_device_revoked",
+        "attach_client_port must clear stale client_runtime",
+    );
+
+    client.stop().expect("final stop");
+    helper_client.stop().expect("stop helper client");
+    drop(std::fs::remove_dir_all(&overlay_dir));
+    drop(std::fs::remove_dir_all(&dir));
+}
+
+/// Real-`RepoEngine` integration test verifying `loro-repo@abedba0` native behavior inside
+/// `LodyClientRuntime` with zero Lody shadow state:
+/// 1. Peer connection holds `KeyringHoldReceiving` -> `primary` calling `KeyringReleaseReceiving`
+///    receives `Ack { receiving_held: true }` and fans out `is_receive_halted() == true` across
+///    ALL live `Namespace` handles (including `AttachedWorkspace.ns` with 0 sessions open),
+///    blocking both `pregate_workspace_write` and `check_workspace_e2ee_read_pregate` with
+///    `e2ee_upgrade_required`.
+/// 2. Peer releases hold -> `primary` `KeyringReleaseReceiving` receives
+///    `Ack { receiving_held: false }` and clears `is_receive_halted()` natively across all live
+///    handles -> reads and writes immediately succeed again.
+/// 3. Active `Observation` + `drop_namespace` drains cleanly and resets `is_receive_halted()`.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn native_loro_repo_multi_conn_receive_halted_recovery_and_drop_namespace_drain() {
+    use lody_client::{check_workspace_e2ee_read_pregate, pregate_workspace_write};
+    use loro_repo_client::Observed;
+    use loro_repo_client::loro_repo_types::ClientRequest;
+    use std::time::Duration;
+
+    let dir = make_temp_dir("native-abedba0-multi-conn");
+    let repo_dir = dir.join("repo");
+    std::fs::create_dir_all(&repo_dir).expect("mkdir repo");
+    let engine = RepoEngine::open_dir(&repo_dir).expect("open RepoEngine");
+
+    let primary_client = engine.connect_in_process(ClientOptions::default());
+    let peer_client = engine.connect_in_process(ClientOptions::default());
+
+    let profile = ServerProfile {
+        server_id: ServerId::official_cloud(),
+        server_origin: "https://api.lody.ai".to_string(),
+        discovery: WellKnownDiscoveryDoc {
+            schema_version: 1,
+            instance_id: "inst-native".to_string(),
+            control_api_url: "https://api.lody.ai/api".to_string(),
+            auth_issuer_url: "https://api.lody.ai".to_string(),
+            site_origin: None,
+            auth_methods: Vec::new(),
+            streams_sync_url: None,
+            blob_service_url: None,
+            artifact_mirror_url: None,
+            preview_tunnel_url: None,
+            iroh_relays: None,
+            capabilities: BackendCapabilities::local_only(),
+        },
+        network: BackendNetworkPolicy::default(),
+    };
+    let ws = WorkspaceId("ws-native-multi-conn".to_string());
+    let e2ee = Arc::new(RecordingE2eeEngine::new());
+    e2ee.set_mode(&ws, WorkspaceSecurityMode::Plaintext);
+
+    let runtime = Arc::new(LodyClientRuntime::new(
+        Arc::clone(&primary_client),
+        Arc::new(DummyBackend {
+            profile: profile.clone(),
+        }),
+        Arc::new(DummyHostBridge),
+        Arc::clone(&e2ee) as Arc<dyn ClientE2eeEngine>,
+        Arc::new(VirtualClock::new(1_760_000_000_000)),
+    ));
+    runtime
+        .start(ClientStartConfig {
+            server_profile: profile,
+            base_data_dir: dir.clone(),
+            initial_workspace_id: Some(ws.clone()),
+            read_only_offline: false,
+        })
+        .await
+        .expect("start runtime");
+
+    // Verify clean initial read/write pre-gates pass (0 sessions open).
+    check_workspace_e2ee_read_pregate(&runtime, &ws)
+        .await
+        .expect("initial read pregate");
+    pregate_workspace_write(&runtime, &ws)
+        .await
+        .expect("initial write pregate");
+
+    // Open a live sibling Namespace handle on primary and install an active Observation.
+    let primary_ns = primary_client.namespace(&ws.0, Default::default());
+    let mut obs = primary_ns
+        .flock("native-drain-room")
+        .observe_state(Vec::new());
+    tokio::time::timeout(Duration::from_secs(2), obs.ready())
+        .await
+        .expect("obs ready timeout")
+        .expect("obs ready ok");
+    let first_ev = tokio::time::timeout(Duration::from_secs(2), obs.next())
+        .await
+        .expect("obs baseline timeout")
+        .expect("obs baseline event");
+    assert!(matches!(first_ev, Observed::Snapshot(_)));
+
+    // 1. Peer holds receiving; primary issuing `KeyringReleaseReceiving` receives
+    //    `Ack { receiving_held: true }` and fans out `receive_halted = true` to ALL live
+    //    Namespace handles (`primary_ns` AND `LodyClientRuntime`'s `AttachedWorkspace.ns`).
+    peer_client
+        .raw_call(ClientRequest::KeyringHoldReceiving {
+            namespace: ws.0.clone(),
+            writer: None,
+        })
+        .await
+        .expect("peer KeyringHoldReceiving");
+    primary_client
+        .raw_call(ClientRequest::KeyringReleaseReceiving {
+            namespace: ws.0.clone(),
+            writer: None,
+        })
+        .await
+        .expect("primary KeyringReleaseReceiving while peer holds");
+
+    assert!(
+        primary_ns.is_receive_halted(),
+        "Ack {{ receiving_held: true }} must natively preserve/set receive_halted across all live handles"
+    );
+
+    // Both read and write pre-gates on `LodyClientRuntime` fail closed with `e2ee_upgrade_required`
+    // even with 0 sessions open!
+    let read_err = check_workspace_e2ee_read_pregate(&runtime, &ws)
+        .await
+        .expect_err("read pregate must fail closed under peer ReceiveHalted");
+    assert_eq!(read_err.kind, PortErrorKind::Forbidden);
+    assert_eq!(read_err.message, "e2ee_upgrade_required");
+    let write_err = pregate_workspace_write(&runtime, &ws)
+        .await
+        .expect_err("write pregate must fail closed under peer ReceiveHalted");
+    assert_eq!(write_err.kind, PortErrorKind::Forbidden);
+    assert_eq!(write_err.message, "e2ee_upgrade_required");
+
+    // 2. Peer releases hold -> primary `KeyringReleaseReceiving` receives
+    //    `Ack { receiving_held: false }` and clears ALL live Namespace handles natively.
+    peer_client
+        .raw_call(ClientRequest::KeyringReleaseReceiving {
+            namespace: ws.0.clone(),
+            writer: None,
+        })
+        .await
+        .expect("peer KeyringReleaseReceiving");
+    primary_client
+        .raw_call(ClientRequest::KeyringReleaseReceiving {
+            namespace: ws.0.clone(),
+            writer: None,
+        })
+        .await
+        .expect("primary KeyringReleaseReceiving after peer release");
+
+    assert!(
+        !primary_ns.is_receive_halted(),
+        "Ack {{ receiving_held: false }} must natively clear primary_ns.is_receive_halted()"
+    );
+    check_workspace_e2ee_read_pregate(&runtime, &ws)
+        .await
+        .expect("read pregate must recover immediately after peer hold releases");
+    pregate_workspace_write(&runtime, &ws)
+        .await
+        .expect("write pregate must recover immediately after peer hold releases");
+
+    // 3. Re-halt, then drop_namespace -> natively drains active Observation & clears receive_halted.
+    primary_client
+        .raw_call(ClientRequest::KeyringHoldReceiving {
+            namespace: ws.0.clone(),
+            writer: None,
+        })
+        .await
+        .expect("primary re-hold");
+    assert!(primary_ns.is_receive_halted());
+
+    let drop_res =
+        tokio::time::timeout(Duration::from_secs(5), primary_client.drop_namespace(&ws.0))
+            .await
+            .expect("drop_namespace must not hang with active observation");
+    assert!(
+        drop_res.is_ok(),
+        "drop_namespace must succeed cleanly: {drop_res:?}"
+    );
+    assert!(
+        !primary_ns.is_receive_halted(),
+        "drop_namespace must natively reset receive_halted on live handles"
+    );
+    while let Some(ev) = tokio::time::timeout(Duration::from_secs(2), obs.next())
+        .await
+        .expect("obs.next() must not hang after drop_namespace")
+    {
+        // Releasing the hold resumes the observation, so its reload may already be queued.
+        assert!(matches!(ev, Observed::Invalidated | Observed::Snapshot(_)));
+    }
+
+    runtime.stop().await.expect("stop runtime");
+    drop(peer_client.close().await);
+    drop(primary_client.close().await);
+    drop(engine);
+    drop(std::fs::remove_dir_all(&dir));
+}

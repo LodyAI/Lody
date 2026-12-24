@@ -47,6 +47,19 @@ use std::sync::Arc;
 use zeroize::Zeroizing;
 
 impl E2eeMachineLifecycleController {
+    pub(super) fn record_authority_confirmed(&self, workspace_id: &str, mono_ms: u64) {
+        self.last_authority_confirmed_mono
+            .lock()
+            .insert(workspace_id.to_string(), mono_ms);
+    }
+
+    pub(super) fn read_authority_confirmed(&self, workspace_id: &str) -> Option<u64> {
+        self.last_authority_confirmed_mono
+            .lock()
+            .get(workspace_id)
+            .copied()
+    }
+
     /// Restores persisted activated E2EE workspaces across daemon restarts.
     ///
     /// Executes [`Self::resume_pending_wipes`] first (Red Line 5), scans on-disk
@@ -1260,7 +1273,7 @@ async fn unseal_container_materials(
     })
 }
 
-fn restore_ledger_view_from_cbor(checkpoint_cbor: &[u8]) -> Result<LedgerView, String> {
+pub(super) fn restore_ledger_view_from_cbor(checkpoint_cbor: &[u8]) -> Result<LedgerView, String> {
     let ckpt = LedgerCheckpointPayload::decode(checkpoint_cbor)
         .map_err(|err| format!("decode ledger checkpoint: {err}"))?;
     let expected =
@@ -1369,6 +1382,87 @@ impl E2eeMachineLifecycleController {
         atomic_write_private_file(&dir.join(CONTROLLER_INDEX_FILE), &bytes)
     }
 
+    /// Registers a runtime hook for stopping or erasing encrypted workspace plugin runtimes
+    /// when a workspace identity is locked, revoked, reset, or removed.
+    pub fn set_plugin_custody_hook(&self, hook: Arc<dyn E2eePluginCustodyHook>) {
+        *self.plugin_custody_hook.write() = Some(hook);
+    }
+
+    /// Returns `<identity.repositoryDirectory>/plugins` for an unlocked encrypted workspace,
+    /// or `Ok(None)` when locked, unpaired, revoked, reset, or missing a verified signing key.
+    pub fn active_encrypted_plugin_root(
+        &self,
+        workspace_id: &str,
+    ) -> PortResult<Option<std::path::PathBuf>> {
+        let Some(slot) = self.workspaces.read().get(workspace_id).cloned() else {
+            return Ok(None);
+        };
+        let (account_id, genesis_hash, signing_pk_hex) = {
+            let guard = slot.lock();
+            let E2eeWorkspaceMountState::Unlocked { genesis_hash, .. } = guard.mount_state else {
+                return Ok(None);
+            };
+            let Some(signing_pk_hex) = guard.signing_public_key_hex.clone() else {
+                return Ok(None);
+            };
+            (guard.account_id.clone(), genesis_hash, signing_pk_hex)
+        };
+        let id_dir =
+            lody_core::e2ee::identity_directory(&self.cfg.data_dir, &account_id, workspace_id)?;
+        Ok(Some(
+            id_dir
+                .join("content")
+                .join(hex::encode(genesis_hash))
+                .join(signing_pk_hex)
+                .join("plugins"),
+        ))
+    }
+
+    pub(super) async fn notify_plugin_workspace_stopped(&self, workspace_id: &str) {
+        let hook = self.plugin_custody_hook.read().clone();
+        if let Some(hook) = hook {
+            let ws_id = workspace_id.to_string();
+            drop(tokio::task::spawn_blocking(move || hook.on_workspace_stopped(&ws_id)).await);
+        }
+    }
+
+    pub(super) async fn erase_identity_plugins_in_dir(
+        &self,
+        workspace_id: &str,
+        id_dir: &std::path::Path,
+    ) {
+        self.notify_plugin_workspace_stopped(workspace_id).await;
+        let content_dir = id_dir.join("content");
+        let Ok(genesis_entries) = fs::read_dir(&content_dir) else {
+            return;
+        };
+        let hook = self.plugin_custody_hook.read().clone();
+        for genesis_entry in genesis_entries.flatten() {
+            let Ok(pk_entries) = fs::read_dir(genesis_entry.path()) else {
+                continue;
+            };
+            for pk_entry in pk_entries.flatten() {
+                let plugins_dir = pk_entry.path().join("plugins");
+                if !plugins_dir.exists() {
+                    continue;
+                }
+                if let Some(ref h) = hook {
+                    let h = Arc::clone(h);
+                    let ws_id = workspace_id.to_string();
+                    let root = plugins_dir.clone();
+                    drop(
+                        tokio::task::spawn_blocking(move || h.on_workspace_erased(&ws_id, &root))
+                            .await,
+                    );
+                }
+                if plugins_dir.exists() {
+                    fs::remove_dir_all(&plugins_dir)
+                        .log_debug_if_err("e2ee_machine_controller.erase_identity_plugins");
+                }
+            }
+        }
+    }
+
     pub(super) fn remove_workspace_index_entry(&self, workspace_id: &str) -> PortResult<()> {
         let mut idx = self.read_controller_index();
         if idx.workspaces.remove(workspace_id).is_some() {
@@ -1384,6 +1478,13 @@ impl E2eeMachineLifecycleController {
         }
         Ok(())
     }
+}
+
+/// Lifecycle callback invoked by [`E2eeMachineLifecycleController`] to stop or erase
+/// encrypted workspace plugin runtimes and their identity-bound plugin custody.
+pub trait E2eePluginCustodyHook: Send + Sync {
+    fn on_workspace_stopped(&self, workspace_id: &str);
+    fn on_workspace_erased(&self, workspace_id: &str, plugin_root: &std::path::Path);
 }
 
 #[cfg(test)]

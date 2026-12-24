@@ -47,7 +47,7 @@ impl LocalSessionAttachmentStore {
         *self.data_dir.write() = data_dir;
     }
 
-    fn root_dir(&self) -> PathBuf {
+    pub(crate) fn root_dir(&self) -> PathBuf {
         self.data_dir.read().clone()
     }
 }
@@ -1292,6 +1292,8 @@ mod upload_attachment_tests {
                 branch_name: None,
                 parent_session_id: None,
                 repo_full_name: None,
+                gitlab_base_url: None,
+                gitlab_repo_path: None,
                 acp_session_id: None,
                 history_backend: Some("loro".to_string()),
                 message_queue_updated_at: None,

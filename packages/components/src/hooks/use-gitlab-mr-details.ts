@@ -125,6 +125,9 @@ function toPrDetailsData(payload: GitHostMrDetailsPayload): GitHubPrDetailsData 
     reviews: payload.reviews,
     issueComments: payload.issueComments,
     checkRuns: payload.checkRuns,
+    ...(payload.environments && payload.environments.length > 0
+      ? { environments: payload.environments }
+      : {}),
   };
 }
 

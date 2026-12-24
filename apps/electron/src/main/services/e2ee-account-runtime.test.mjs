@@ -468,6 +468,7 @@ void test('quit retains a supervisor whose stop failed so recovery retries the s
       electron: { app: {}, powerSaveBlocker: {} },
       '../platform': { mainPlatformKind: 'cloud' },
       '../native-engine-switch': { nativeEngineDaemonEnv: () => ({}) },
+      '../app-server-cutover-switch': { appServerCutoverChildEnv: () => ({}) },
       '@lody/shared/node/installation-profile': { getLodyDataDir: () => '/synthetic-data' },
       '@lody/shared/node/local-cli-host-lease': {
         getLocalCliHostEndpoint: () => '/synthetic-host'
@@ -522,6 +523,7 @@ void test('local pairing timeout remains an unknown outcome and does not poison 
     electron: { app: {}, powerSaveBlocker: {} },
     '../platform': { mainPlatformKind: 'cloud' },
     '../native-engine-switch': { nativeEngineDaemonEnv: () => ({}) },
+    '../app-server-cutover-switch': { appServerCutoverChildEnv: () => ({}) },
     '@lody/shared/node/installation-profile': { getLodyDataDir: () => '/synthetic-data' },
     '@lody/shared/node/local-cli-host-lease': { getLocalCliHostEndpoint: () => '/synthetic-host' },
     '@lody/shared/node/local-ipc': { getLocalDaemonRunFilePath: () => '/synthetic-run' },
@@ -2467,4 +2469,59 @@ void test('E2eeIpc.close emits single-sender workspace close while sibling reade
   await ipc.close('ws-multi')
   assert.deepEqual(senderClosed, ['101:ws-multi'])
   assert.deepEqual([...new Set(detached)], ['ws-multi'])
+})
+
+void test('legacy Main e2ee-account-runtime is fenced with zero custody writes when app-server e2eeRuntime cutover is active', async () => {
+  let custodyOpens = 0
+  let bootstrapOpens = 0
+  const { api } = await account({
+    appServerRuntime: {
+      isE2eeCutoverActive: () => true
+    },
+    custody: () =>
+      Effect.sync(() => {
+        custodyOpens++
+        return {}
+      }),
+    bootstrap: () =>
+      Effect.sync(() => {
+        bootstrapOpens++
+        return {
+          prepareCreation: () => Effect.succeed({}),
+          recordCreated: () => Effect.void
+        }
+      })
+  })
+
+  assert.equal(await api.desktopE2eeHasWorkspaceIdentity('acc1', 'ws-1'), false)
+  await assert.rejects(
+    api.withDesktopE2eeAccount(() => Effect.succeed('should-not-run'), 'ws-1'),
+    /e2ee_missing-binding/
+  )
+  await assert.rejects(
+    api.prepareDesktopE2eeCreation({
+      accountId: 'acc1',
+      requestId: 'req-1234567890123456',
+      name: 'Vault',
+      slug: 'vault'
+    }),
+    /e2ee_missing-binding/
+  )
+  await assert.rejects(
+    api.recordDesktopE2eeCreated({
+      workspaceId: 'ws-1',
+      genesisHash: 'a'.repeat(64),
+      requestId: 'req-1234567890123456'
+    }),
+    /e2ee_missing-binding/
+  )
+  await assert.rejects(
+    api.resetDesktopE2eeIdentity({
+      workspaceId: 'ws-1',
+      resetId: '11111111-2222-4333-8444-555555555555'
+    }),
+    /e2ee_missing-binding/
+  )
+  assert.equal(custodyOpens, 0)
+  assert.equal(bootstrapOpens, 0)
 })

@@ -252,7 +252,9 @@ describe('resolveFilePreviewPath against a real filesystem', () => {
       path.join(homeDir, '.lody', 'agent-profiles', 'claude', 'default', '.credentials.json'),
       path.join(homeDir, '.lody', 'mcp-auth', 'abc.secret'),
       path.join(homeDir, '.lody', 'plugin-config', 'abc.secret'),
+      path.join(homeDir, '.lody', 'bot-connectors', 'abc.secret'),
       path.join(homeDir, '.lody', 'e2ee', 'custody', 'key'),
+      path.join(homeDir, '.lody', 'memories', 'primary', 'SOUL.md'),
       path.join(homeDir, '.lody', 'logs', 'daemon.log'),
       path.join(homeDir, '.lody-oss', 'local-identity.json'),
       customAwsCreds,
@@ -333,7 +335,7 @@ describe('resolveFilePreviewPath against a real filesystem', () => {
     // Even when a session workspace root is explicitly set inside Lody's private secret
     // directories (including custom LODY_DATA_DIR), remote preview unconditionally refuses them.
     const customDataDir = path.join(tempDir, 'custom-lody-data');
-    for (const secretDir of ['mcp-auth', 'plugin-config']) {
+    for (const secretDir of ['mcp-auth', 'plugin-config', 'bot-connectors']) {
       const secretRoot = path.join(customDataDir, secretDir);
       const secretFile = path.join(secretRoot, 'deadbeef.secret');
       await mkdir(secretRoot, { recursive: true });

@@ -70,4 +70,4 @@ Agent，而我们没有低成本的办法把重复图和用户真正想要的插
 
 意图记录在[输入框粘贴优先级](../../../../specs/composer-paste-precedence.md)。
 同一处理器里的另一项决定——500 KiB 上限——仍保持原样：
-[输入框粘贴体积上限](../feature/2026-09-14-composer-paste-size-ceiling.zh.md)。
+[输入框粘贴体积上限](../../archived/feature/2026-09-14-composer-paste-size-ceiling.zh.md)。

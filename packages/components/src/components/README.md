@@ -71,7 +71,7 @@ navigation must still return to the precise creating Tab.
 Updated organize mode is a flat mixed-recency list; Status uses the same rows
 split into status groups. Unlike Workspace mode, neither includes per-repository
 collapse/reorder groups, project headers with rename/remove, per-group new-session
-buttons, or GitHub Worktrees / Local Projects section headers. Users who need
+buttons, or Repositories / Local Projects section headers. Users who need
 that structure select Workspace through the sidebar filter popover;
 `sidebar-state.sidebarOrganizeModeAtom` persists the choice. Individual session
 actions remain available in every mode: rename, pin, archive, copy URL, copy
@@ -98,7 +98,13 @@ conversations; off, every registered project under each machine stays listed.
 The selection lives in `selectVisibleLocalProjectSections`
 (`lib/project-group-placement.ts`); multi-repository projects that run anywhere
 sit with the GitHub repositories and stay listed only while they have
-conversations, whatever the switch says. Under `Actions`, `Mark all as read`
+conversations, whatever the switch says. A machine with no registered folder still
+gets a section when repository conversations run on it (a Cloud Machine usually
+does), listing those repositories under its name; `partitionRepoSessionsByMachine`
+files each opener tree by the machine its top row runs on. A machine that has
+registered folders keeps its repository conversations in the shared repository
+section, so the switch never moves a conversation between sections. Under
+`Actions`, `Mark all as read`
 closes the menu, writes a read receipt for every unread row in the current task
 scope across all organize modes (including local projects, woken snoozes, open
 child Tabs, and collapsed groups), and stays disabled while nothing is unread.
@@ -131,17 +137,6 @@ Mobile workspace creation and deletion use the Vaul-backed
 0.78rem copy. Omitting it retains the description's original default; caller and
 slotted-child styles keep precedence. The sheet still owns validation, pending
 state and keyboard handling.
-
-In the Project (Workspace) view the Details group adds a third switch, `Hide
-Empty Projects` (`sidebarHideEmptyProjectsAtom`, on by default). On, a project
-is listed only while it has Session rows after per-conversation section placement and opener
-placement, and an emptied machine section is hidden unless it still holds a
-multi-repository project with conversations; off, every registered project under
-each machine stays listed. The
-selection lives in `selectVisibleLocalProjectSections`
-(`lib/project-group-placement.ts`). Multi-repository projects that run anywhere
-sit with the GitHub repositories and stay listed only while they have
-conversations, whatever the switch says.
 
 Status organize mode lists the same rows as Updated below the Pinned area, in the
 Focus, Later and Settled tiers of the [Status view Spec](../../../../specs/sidebar-status-view.md).
@@ -265,8 +260,6 @@ into the neighbor the planner takes, for the sidebar and the Storybook playgroun
   The root helper defaults to the page surface; the main workspace explicitly
   selects `surface: 'sidebar'`, choosing one background in the same StyleX
   composition. Settings and existing default callers keep the page surface.
-  Its retained `h-svh` hook also serves the old-browser fallback and Electron devbar;
-  it is not an unused utility.
   The persistent
   [`workspace inset browser suite`](../../tests/e2e/workspace-layout-insets.spec.ts)
   checks the real composer fixtures, local inset readers, natural keyboard-padding

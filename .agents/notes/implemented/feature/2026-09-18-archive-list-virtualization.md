@@ -35,13 +35,8 @@ virtualizers (collapse, gaps, and cross-group keys fracture); using Virtua
 ## Verification and limits
 
 `archive-list-virtualization.test.ts` pins flatten, collapse, flat mode, and
-the visible-row gate. `archive-list-virtual-rows.test.tsx` installs a 400px
-scrollport, renders 4×50 grouped sessions both with an infinite threshold
-(previous static init) and with the production gate, and compares committed
-`archive-session` / `archive-group` nodes plus total host nodes. The virtual
-window must stay within viewport+overscan, keep the first project header, and
-carry a spacer equal to the summed estimates. An unresolved 0-height
-scrollport must mount no rows. Live swipe, long-press, and packaged-client
+the visible-row gate. No
+checked-in test renders the virtual window itself. Live swipe, long-press, and packaged-client
 scrolling remain outside jsdom.
 
 ## Ablation

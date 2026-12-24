@@ -661,6 +661,103 @@ describe('daemon Sorbet credentials', () => {
     expect(failing.close).toHaveBeenCalledOnce();
   });
 
+  it('projects Sorbet 0.1.0-alpha.50 degraded Pi scan entries onto the strict wire schema', async () => {
+    const document = { getAgentConfigForMachineLaunch: vi.fn(async () => null) };
+    const warning = {
+      severity: 'warning' as const,
+      code: 'pi_degraded_ui',
+      message: 'Pi extension uses TUI surface that degrades in headless ACP mode',
+      sourceId: 'pi-user',
+      entryId: 'pi:user:tui-ext',
+      path: '/home/user/.pi/agent/extensions/tui-ext/index.ts',
+    };
+    const instance = control({
+      plugins: {
+        scan: vi.fn(async () => ({
+          dataDirectory: '/tmp/sorbet',
+          config: { discovery: { piUser: true } },
+          sources: [
+            {
+              id: 'pi-user',
+              kind: 'pi-user' as const,
+              ecosystem: 'pi' as const,
+              entryPrefix: 'pi:user',
+              path: '/home/user/.pi/agent/extensions',
+              canonicalPath: '/home/user/.pi/agent/extensions',
+              enabled: true,
+              exists: true,
+            },
+          ],
+          entries: [
+            {
+              entryId: 'pi:user:tui-ext',
+              sourceId: 'pi-user',
+              ecosystem: 'pi' as const,
+              format: 'pi-bare-directory' as const,
+              name: 'tui-ext',
+              version: '1.0.0',
+              path: '/home/user/.pi/agent/extensions/tui-ext',
+              entrypoints: ['index.ts'],
+              skillDirectories: [],
+              hasLocalNodeModules: false,
+              effectiveEnabled: true,
+              status: 'degraded' as const,
+              compatibility: {
+                source: 'static' as const,
+                degradedSurfaces: [
+                  {
+                    namespace: 'ctx.ui',
+                    member: 'setWidget',
+                    surface: 'ctx.ui.setWidget',
+                    code: 'pi_degraded_ui',
+                    message: warning.message,
+                  },
+                ],
+                unverifiedReasons: [],
+              },
+              diagnostics: [warning],
+            },
+          ],
+          diagnostics: [warning],
+        })),
+        getConfig: vi.fn(),
+        updateConfig: vi.fn(),
+        configureEntry: vi.fn(),
+      },
+    });
+    openSorbetControl.mockResolvedValue(instance);
+    const handler = createSorbetCredentialsHandler(document, machine);
+
+    const projected = await handler.scanPlugins();
+    expect(projected.entries).toHaveLength(1);
+    expect(projected.entries[0]?.status).toBe('ready');
+    expect(projected.entries[0]?.effectiveEnabled).toBe(true);
+    expect(projected.entries[0]?.diagnostics).toEqual([warning]);
+    expect('compatibility' in (projected.entries[0] ?? {})).toBe(false);
+
+    const projectedV2 = await handler.scanPlugins({ includeCompatibility: true, locale: 'zh_CN' });
+    expect(instance.plugins.scan).toHaveBeenLastCalledWith({
+      locale: 'zh_CN',
+      signal: undefined,
+    });
+    expect(projectedV2.entries).toHaveLength(1);
+    expect(projectedV2.entries[0]?.status).toBe('degraded');
+    expect(projectedV2.entries[0]?.compatibility).toEqual({
+      source: 'static',
+      degradedSurfaces: [
+        {
+          namespace: 'ctx.ui',
+          member: 'setWidget',
+          surface: 'ctx.ui.setWidget',
+          code: 'pi_degraded_ui',
+          message: warning.message,
+        },
+      ],
+      unverifiedReasons: [],
+    });
+    expect(instance.close).toHaveBeenCalledTimes(2);
+  });
+
   it('closes control after an operation failure', async () => {
     const config = { id, machineId: machine, cliType: 'builtin', agentType: 'sorbet' };
     const document = { getAgentConfigForMachineLaunch: async () => config as never };

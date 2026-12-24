@@ -1,24 +1,23 @@
-//! Real E2EE 0.21 client runtime split along deep domain boundaries:
-//! - [`custody`]: unified single-unwrap workspace custody unsealing & KEK-sealed local state
-//! - [`lifecycle`]: explicit [`WorkspaceE2eeSlot`] lifecycle, `RepoClient` I/O gates, ledger/epoch ops
-//! - [`pairing`]: account-device pairing, member admission, and remote machine offer lifecycle
-//! - [`recovery`]: Recovery Vault (`E2eeCloudRpcPort` + `E2eeRuntime` commands) & v2 JSON bundles
-//! - [`ops`]: S5 RPC dispatch, workspace status/refresh/create, member invites, machine sharing
-//! - [`pins`]: persistent `WorkspaceModePins` quarantine (`R46`)
-//! - [`projection`]: single-oracle `status_snapshot()`, notification keys, `rpc-secret v2`, device notes
-//! - [`intent`]: member-signed `ExecutionIntentV2` records and the per-installation Roost writer seed
-//!
-//! Hard invariants (`apps/cli-rs/AGENTS.md`):
-//! - Credential non-leakage & AAD binding: never expose 32B device credentials to Streams/`RepoClient`/logs;
-//!   KEK AAD binds `(server_id, group_id, device_id)`.
-//! - `e2eeMachineOffer(poll)` never auto-approves; `approve` fences `ClaimVerified -> Admitting` under lock.
-//! - Re-check workspace/generation fencing across `await`s; `WorkspaceModePins` quarantine corrupt pins (`R46`).
+//! Real E2EE 0.21 client runtime over [`loro_e2ee::E2eeRuntime`].
+//! Hard invariants (`apps/cli-rs/AGENTS.md`): never expose 32B device credentials to
+//! Streams/`RepoClient`/logs; KEK AAD binds `(server_id, group_id, device_id)`;
+//! `e2eeMachineOffer(poll)` never auto-approves; `WorkspaceModePins` quarantines corrupt pins.
 
 mod at_rest;
 mod custody;
+mod desktop_content_rpc;
+mod desktop_lifecycle;
+mod desktop_local_agent;
+mod desktop_machines;
+mod desktop_management;
+mod desktop_members;
+mod desktop_pairing;
+mod desktop_recovery;
+mod desktop_reset;
 mod intent;
 mod lifecycle;
 mod member_admission;
+mod open_key_round;
 mod ops;
 mod pairing;
 mod pins;
@@ -27,8 +26,9 @@ mod recovery;
 
 pub use at_rest::AtRestKeyRing;
 pub use custody::encode_key_bundle_cbor;
+pub use desktop_local_agent::LocalAgentE2eeControlPort;
 pub(crate) use intent::{
-    ROOST_WRITER_SEED, SIGN_MEMBER_TURN, SIGN_PERMISSION_RESPONSE, turn_execution_content,
+    ROOST_WRITER_OWNER, SIGN_MEMBER_TURN, SIGN_PERMISSION_RESPONSE, turn_execution_content,
 };
 pub use pins::{VerifiedPinProof, WorkspaceModePins};
 
@@ -58,6 +58,7 @@ use serde_json::Value;
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::atomic::{AtomicU64, AtomicUsize};
 use tokio::sync::Mutex as AsyncMutex;
 use zeroize::Zeroizing;
@@ -178,7 +179,7 @@ pub struct LoroE2eeRuntimeEngine {
     pub(super) pre_logout_hook: RwLock<Option<PreLogoutHook>>,
     pub(super) last_unlocked_epoch: RwLock<BTreeMap<WorkspaceId, Option<u32>>>,
     pub(super) pins: WorkspaceModePins,
-    pub(super) workspaces: RwLock<BTreeMap<WorkspaceId, WorkspaceE2eeSlot>>,
+    pub(super) workspaces: Arc<RwLock<BTreeMap<WorkspaceId, WorkspaceE2eeSlot>>>,
     pub(super) pending_machine_offers:
         AsyncMutex<BTreeMap<String, pairing::PendingMachineOfferState>>,
     pub(super) pending_link_secrets: AsyncMutex<BTreeMap<String, ops::StoredLinkSecret>>,
@@ -189,13 +190,28 @@ pub struct LoroE2eeRuntimeEngine {
     cached_vault_state: AsyncMutex<Option<custody::PersistedVaultState>>,
     pub(super) cached_recovery_vault: AsyncMutex<Option<RecoveryVault>>,
     pub(super) seed_lock: AsyncMutex<()>,
-    pub(super) logout_gen: AtomicU64,
+    pub(super) logout_gen: Arc<AtomicU64>,
     pub(super) logout_in_progress: AtomicUsize,
     pub(super) last_bound_account_id: RwLock<Option<String>>,
     pub(super) pending_seed_delete_accounts: RwLock<BTreeSet<String>>,
     legacy_ts_data_dir: RwLock<Option<PathBuf>>,
     legacy_ts_workspaces: RwLock<BTreeSet<WorkspaceId>>,
     at_rest_keys: Option<Arc<AtRestKeyRing>>,
+    pub(super) desktop_readers: Arc<RwLock<open_key_round::ReadersMap>>,
+    open_key_rounds: Arc<open_key_round::OpenKeyRoundState>,
+    pub(super) desktop_creation_locks: RwLock<BTreeMap<String, Arc<AsyncMutex<()>>>>,
+    pub(super) desktop_workspace_locks: RwLock<BTreeMap<WorkspaceId, Arc<AsyncMutex<()>>>>,
+    pub(super) desktop_reset_locks: RwLock<BTreeMap<String, Arc<AsyncMutex<()>>>>,
+    pending_desktop_creations:
+        AsyncMutex<BTreeMap<String, desktop_lifecycle::PendingDesktopCreation>>,
+    pub(super) desktop_ledger_records: RwLock<BTreeMap<WorkspaceId, BTreeMap<u64, String>>>,
+    pub(super) desktop_ledger_positions: RwLock<BTreeMap<WorkspaceId, String>>,
+    desktop_rpc_originals: RwLock<BTreeMap<WorkspaceId, desktop_content_rpc::DesktopRpcOriginals>>,
+    desktop_local_pairings:
+        RwLock<BTreeMap<String, desktop_local_agent::PersistedLocalPairingEntry>>,
+    desktop_account_pairing: RwLock<desktop_pairing::DesktopAccountPairingState>,
+    local_agent_control: RwLock<Option<Arc<dyn LocalAgentE2eeControlPort>>>,
+    detached_keyring: AtomicBool,
 }
 
 impl std::fmt::Debug for LoroE2eeRuntimeEngine {
@@ -241,7 +257,7 @@ impl LoroE2eeRuntimeEngine {
             pre_logout_hook: RwLock::new(None),
             last_unlocked_epoch: RwLock::new(BTreeMap::new()),
             pins: WorkspaceModePins::new(),
-            workspaces: RwLock::new(BTreeMap::new()),
+            workspaces: Arc::new(RwLock::new(BTreeMap::new())),
             pending_machine_offers: AsyncMutex::new(BTreeMap::new()),
             pending_link_secrets: AsyncMutex::new(BTreeMap::new()),
             pending_auto_pairs: AsyncMutex::new(BTreeMap::new()),
@@ -251,14 +267,56 @@ impl LoroE2eeRuntimeEngine {
             cached_vault_state: AsyncMutex::new(None),
             cached_recovery_vault: AsyncMutex::new(None),
             seed_lock: AsyncMutex::new(()),
-            logout_gen: AtomicU64::new(0),
+            logout_gen: Arc::new(AtomicU64::new(0)),
             logout_in_progress: AtomicUsize::new(0),
             last_bound_account_id: RwLock::new(None),
             pending_seed_delete_accounts: RwLock::new(BTreeSet::new()),
             legacy_ts_data_dir: RwLock::new(None),
             legacy_ts_workspaces: RwLock::new(BTreeSet::new()),
             at_rest_keys: None,
+            desktop_readers: Arc::new(RwLock::new(desktop_lifecycle::desktop_readers_map())),
+            open_key_rounds: Arc::new(open_key_round::OpenKeyRoundState::new()),
+            desktop_creation_locks: RwLock::new(BTreeMap::new()),
+            desktop_workspace_locks: RwLock::new(BTreeMap::new()),
+            desktop_reset_locks: RwLock::new(BTreeMap::new()),
+            pending_desktop_creations: AsyncMutex::new(BTreeMap::new()),
+            desktop_ledger_records: RwLock::new(BTreeMap::new()),
+            desktop_ledger_positions: RwLock::new(BTreeMap::new()),
+            desktop_rpc_originals: RwLock::new(BTreeMap::new()),
+            desktop_local_pairings: RwLock::new(BTreeMap::new()),
+            desktop_account_pairing: RwLock::new(
+                desktop_pairing::DesktopAccountPairingState::default(),
+            ),
+            local_agent_control: RwLock::new(None),
+            detached_keyring: AtomicBool::new(false),
         }
+    }
+
+    /// Detaches personal E2EE keyring/wipe calls from `RepoClient` so an embedded daemon in the
+    /// same process remains the sole keyring participant on the shared `LoroEngineHub`.
+    pub fn set_detached_keyring(&self, detached: bool) {
+        self.detached_keyring.store(detached, Ordering::SeqCst);
+    }
+
+    pub(super) fn active_keyring_sync(&self) -> Arc<dyn loro_e2ee::KeyringSync> {
+        if self.detached_keyring.load(Ordering::SeqCst) {
+            Arc::new(desktop_lifecycle::DetachedKeyringSync)
+        } else {
+            Arc::clone(&self.keyring_sync) as Arc<dyn loro_e2ee::KeyringSync>
+        }
+    }
+
+    pub(super) fn active_wiper(&self) -> Arc<dyn loro_e2ee::NamespaceWiper> {
+        if self.detached_keyring.load(Ordering::SeqCst) {
+            Arc::new(desktop_lifecycle::DetachedKeyringSync)
+        } else {
+            Arc::clone(&self.wiper) as Arc<dyn loro_e2ee::NamespaceWiper>
+        }
+    }
+
+    /// Attaches or replaces the embedded local-agent E2EE pairing/reset control port.
+    pub fn set_local_agent_control(&self, port: Option<Arc<dyn LocalAgentE2eeControlPort>>) {
+        *self.local_agent_control.write() = port;
     }
 
     /// Installs each unlocked encrypted workspace's legacy namespace migration key into `ring`,
@@ -414,6 +472,68 @@ impl ClientE2eeEngine for LoroE2eeRuntimeEngine {
 
     fn clear_content_remotes(&self) {
         self.clear_slot_content_remotes();
+    }
+
+    async fn clear_runtime_secrets(&self) {
+        // 1. Perform all synchronous, non-blocking secret erasure up front so a stalled cloud HTTP
+        //    request or a `Reconnecting` `RepoClient` can never delay key scrubbing or teardown.
+        let (vault_cleared_sync, vault_state_cleared_sync) = self.clear_cached_vault_sync();
+        let mounted: Vec<(WorkspaceId, Arc<loro_e2ee::E2eeRuntime>)> = self
+            .workspaces
+            .read()
+            .iter()
+            .filter_map(|(ws, slot)| match slot {
+                WorkspaceE2eeSlot::Encrypted(s) => Some((ws.clone(), Arc::clone(&s.runtime))),
+                WorkspaceE2eeSlot::Isolated | WorkspaceE2eeSlot::Plaintext { .. } => None,
+            })
+            .collect();
+        for (ws, _) in &mounted {
+            self.mark_workspace_unlocked(ws, false);
+        }
+        self.open_key_rounds.cancel_all();
+        self.desktop_readers.write().clear();
+        self.desktop_rpc_originals.write().clear();
+        self.desktop_local_pairings.write().clear();
+        self.desktop_account_pairing.write().clear();
+        *self.last_bound_account_id.write() = None;
+        self.clear_slot_content_remotes();
+        if let Some(ring) = self.at_rest_keys.as_ref() {
+            ring.forget_all();
+        }
+
+        // 2. Run async `E2eeRuntime::lock()` (and any contended recovery vault clear) concurrently
+        //    under a tight teardown budget; dropping `JoinSet` on timeout aborts any wedged tasks
+        //    so `stop()` / `shutdown_storage()` can proceed to `RepoClient::close()` and suspend.
+        const SECRET_LOCK_BUDGET: std::time::Duration = std::time::Duration::from_millis(500);
+        let async_scrub = async {
+            let vault_fut =
+                self.clear_cached_vault_async(vault_cleared_sync, vault_state_cleared_sync);
+            let lock_all_fut = async {
+                let mut join_set = tokio::task::JoinSet::new();
+                for (ws, rt) in mounted {
+                    join_set.spawn(async move { (ws, rt.lock().await) });
+                }
+                while let Some(res) = join_set.join_next().await {
+                    if let Ok((ws, Err(err))) = res {
+                        lody_telemetry::tracing::debug!(
+                            workspace_id = %ws.0,
+                            error = %err,
+                            "best-effort E2EE runtime lock during runtime stop failed"
+                        );
+                    }
+                }
+            };
+            tokio::join!(vault_fut, lock_all_fut);
+        };
+        if tokio::time::timeout(SECRET_LOCK_BUDGET, async_scrub)
+            .await
+            .is_err()
+        {
+            lody_telemetry::tracing::debug!(
+                budget_ms = SECRET_LOCK_BUDGET.as_millis(),
+                "timed out waiting for async E2EE runtime lock during stop; continuing teardown"
+            );
+        }
     }
 
     async fn content_grant(
@@ -694,6 +814,10 @@ impl ClientE2eeEngine for LoroE2eeRuntimeEngine {
             "unlock" => self.handle_unlock(workspace_id, &payload).await?,
             "complete_pending_wipe" => self.handle_complete_pending_wipe(workspace_id).await?,
             "security_code" => self.handle_security_code(workspace_id, &payload).await?,
+            other if other.starts_with("desktop_") => {
+                self.handle_desktop_e2ee_action(workspace_id, other, &payload)
+                    .await?
+            }
             other => {
                 return Err(PortError::new(
                     PortErrorKind::InvalidInput,
@@ -816,6 +940,7 @@ mod tests {
                             data: RpcResult::Ack {
                                 tx_id: TxId(0),
                                 room_tx_id: TxId(0),
+                                receiving_held: false,
                             },
                         };
                         if let Ok(frame) = encode_length_prefixed(&reply)
@@ -846,6 +971,7 @@ mod tests {
                         data: RpcResult::Ack {
                             tx_id: TxId(0),
                             room_tx_id: TxId(0),
+                            receiving_held: false,
                         },
                     },
                 };
@@ -1020,14 +1146,19 @@ mod tests {
             }
         }));
 
-        let first_seed = engine
-            .execute_s5_rpc(ROOST_WRITER_SEED, json!({}))
+        let first_owner = engine
+            .execute_s5_rpc(ROOST_WRITER_OWNER, json!({}))
             .await
-            .expect("create roost writer seed")["seedB64"]
+            .expect("create roost owner")["ownerB64"]
             .as_str()
-            .expect("seedB64")
+            .expect("ownerB64")
             .to_string();
-        assert!(seed_path.exists());
+        // Frames publish the owner: it must be the public key wire v1 derived, never the seed.
+        let stored = std::fs::read(&seed_path).expect("read stored seed");
+        assert_eq!(
+            crate::rpc::roost_owner_hex(&first_owner).unwrap(),
+            hex::encode(crate::rpc::legacy_roost_owner(&stored.try_into().unwrap()))
+        );
 
         // Single-workspace lock / revocation reasons must NOT wipe the installation writer seed.
         let ws = WorkspaceId("ws-plain".to_string());
@@ -1072,14 +1203,14 @@ mod tests {
 
         // Next Roost write generates a fresh writer seed; `sign_out` also wipes it on plaintext ws
         // and emits `E2eeState::Locked` for mounted encrypted sibling workspaces.
-        let second_seed = engine
-            .execute_s5_rpc(ROOST_WRITER_SEED, json!({}))
+        let second_owner = engine
+            .execute_s5_rpc(ROOST_WRITER_OWNER, json!({}))
             .await
-            .expect("recreate roost writer seed")["seedB64"]
+            .expect("recreate roost owner")["ownerB64"]
             .as_str()
-            .expect("seedB64")
+            .expect("ownerB64")
             .to_string();
-        assert_ne!(first_seed, second_seed);
+        assert_ne!(first_owner, second_owner);
         assert!(seed_path.exists());
 
         locked_events.lock().expect("lock").clear();
@@ -1115,7 +1246,7 @@ mod tests {
         );
         drop(
             engine
-                .execute_s5_rpc(ROOST_WRITER_SEED, json!({}))
+                .execute_s5_rpc(ROOST_WRITER_OWNER, json!({}))
                 .await
                 .expect("recreate roost writer seed for encrypted logout"),
         );
@@ -1259,7 +1390,7 @@ mod tests {
         engine.set_legacy_ts_data_dir(&dir);
 
         let unavail_err = engine
-            .execute_s5_rpc(ROOST_WRITER_SEED, json!({}))
+            .execute_s5_rpc(ROOST_WRITER_OWNER, json!({}))
             .await
             .expect_err("authenticated remote context missing account_id must fail closed");
         assert!(
@@ -1273,17 +1404,17 @@ mod tests {
         // 2. Cross-account isolation: user-alpha and user-beta get distinct files & distinct seeds
         *remote_backend.current_user.write() = Some("user-alpha".to_string());
         let seed_alpha = engine
-            .execute_s5_rpc(ROOST_WRITER_SEED, json!({}))
+            .execute_s5_rpc(ROOST_WRITER_OWNER, json!({}))
             .await
-            .expect("seed alpha")["seedB64"]
+            .expect("seed alpha")["ownerB64"]
             .as_str()
             .unwrap()
             .to_string();
         *remote_backend.current_user.write() = Some("user-beta".to_string());
         let seed_beta = engine
-            .execute_s5_rpc(ROOST_WRITER_SEED, json!({}))
+            .execute_s5_rpc(ROOST_WRITER_OWNER, json!({}))
             .await
-            .expect("seed beta")["seedB64"]
+            .expect("seed beta")["ownerB64"]
             .as_str()
             .unwrap()
             .to_string();
@@ -1422,9 +1553,9 @@ mod tests {
         );
         local_engine.set_legacy_ts_data_dir(&dir);
         let anon_seed = local_engine
-            .execute_s5_rpc(ROOST_WRITER_SEED, json!({}))
+            .execute_s5_rpc(ROOST_WRITER_OWNER, json!({}))
             .await
-            .expect("pure local anonymous seed")["seedB64"]
+            .expect("pure local anonymous seed")["ownerB64"]
             .as_str()
             .unwrap()
             .to_string();
@@ -1772,7 +1903,7 @@ mod tests {
             Some("u-rpc-intent")
         );
 
-        // C3-4: Cold-start `handle_unlock` (without ever calling ROOST_WRITER_SEED or signing)
+        // C3-4: Cold-start `handle_unlock` (without ever calling ROOST_WRITER_OWNER or signing)
         // binds `last_bound_account_id`, so pre-cleared-token logout without payload accountId
         // still deletes a pre-existing on-disk seed from a prior launch!
         let cold_dir = std::env::temp_dir().join(format!(
@@ -1998,7 +2129,7 @@ mod tests {
         // `std::fs::remove_file` fails with real OS I/O error (EISDIR/EPERM)!
         drop(
             engine
-                .execute_s5_rpc(ROOST_WRITER_SEED, json!({}))
+                .execute_s5_rpc(ROOST_WRITER_OWNER, json!({}))
                 .await
                 .expect("create acct-bound seed"),
         );
@@ -2096,7 +2227,7 @@ mod tests {
         ));
         drop(
             engine_sib
-                .execute_s5_rpc(ROOST_WRITER_SEED, json!({}))
+                .execute_s5_rpc(ROOST_WRITER_OWNER, json!({}))
                 .await
                 .unwrap(),
         );
@@ -2137,7 +2268,7 @@ mod tests {
         assert!(seen.contains(&ws_target) && seen.contains(&ws_sibling));
 
         // --- Part 3 (C3-4): Cold-start `refresh_bound_account_id` (via sign_execution_intent /
-        // handle_unlock) binds account without calling ROOST_WRITER_SEED so pre-cleared-token
+        // handle_unlock) binds account without calling ROOST_WRITER_OWNER so pre-cleared-token
         // logout without payload["accountId"] still deletes pre-existing on-disk seed!
         let cold_seed = dir_primary.join(intent::scoped_roost_writer_seed_filename(
             srv.as_str(),
@@ -2539,10 +2670,10 @@ mod tests {
             assert_eq!(err.kind, PortErrorKind::InvalidInput);
         }
 
-        // (a) Spawn concurrent ROOST_WRITER_SEED that hangs inside current_user_id().await.
+        // (a) Spawn concurrent ROOST_WRITER_OWNER that hangs inside current_user_id().await.
         // Logout MUST complete immediately (Step 1 lock/purge -> Step 2 seed_lock -> Step 3
         // delete seed -> Step 4 emit Locked) WITHOUT waiting on `release`, AND when the hung
-        // ROOST_WRITER_SEED later resumes it MUST see `logout_gen` bumped and NOT recreate seed!
+        // ROOST_WRITER_OWNER later resumes it MUST see `logout_gen` bumped and NOT recreate seed!
         let hook_ran = Arc::new(AtomicBool::new(false));
         let hook_flag = Arc::clone(&hook_ran);
         engine.attach_pre_logout_hook(Arc::new(move || {
@@ -2559,18 +2690,18 @@ mod tests {
         let engine_for_seed = Arc::clone(&engine);
         let seed_task = tokio::spawn(async move {
             engine_for_seed
-                .execute_s5_rpc(ROOST_WRITER_SEED, json!({}))
+                .execute_s5_rpc(ROOST_WRITER_OWNER, json!({}))
                 .await
         });
-        // Deterministically wait until ROOST_WRITER_SEED is suspended inside current_user_id().
+        // Deterministically wait until ROOST_WRITER_OWNER is suspended inside current_user_id().
         entered.notified().await;
         assert_eq!(backend.current_user_calls.load(Ordering::SeqCst), 1);
 
-        // Logout runs while ROOST_WRITER_SEED is STILL hung in current_user_id().
+        // Logout runs while ROOST_WRITER_OWNER is STILL hung in current_user_id().
         engine
             .execute_e2ee_command(&ws, "lock", json!({ "reason": "logout" }))
             .await
-            .expect("logout must complete immediately while ROOST_WRITER_SEED is hung on network");
+            .expect("logout must complete immediately while ROOST_WRITER_OWNER is hung on network");
         assert!(
             hook_ran.load(Ordering::SeqCst),
             "Step 1 pre_logout_hook ran"
@@ -2587,27 +2718,27 @@ mod tests {
         );
         assert!(engine.last_bound_account_id.read().is_none());
 
-        // Now resume the hung ROOST_WRITER_SEED; it must detect logout_gen change and refuse
+        // Now resume the hung ROOST_WRITER_OWNER; it must detect logout_gen change and refuse
         // to recreate the deleted seed or re-populate last_bound_account_id.
         release.notify_one();
         let seed_err = seed_task
             .await
             .expect("join seed task")
-            .expect_err("resumed ROOST_WRITER_SEED after logout must fail closed");
+            .expect_err("resumed ROOST_WRITER_OWNER after logout must fail closed");
         assert_eq!(seed_err.kind, PortErrorKind::Forbidden);
         assert_eq!(seed_err.message, "e2ee_workspace_locked");
         assert!(
             !seed_path.exists(),
-            "stale ROOST_WRITER_SEED resuming after logout must NEVER recreate deleted seed"
+            "stale ROOST_WRITER_OWNER resuming after logout must NEVER recreate deleted seed"
         );
         assert!(
             engine.last_bound_account_id.read().is_none(),
-            "stale ROOST_WRITER_SEED resuming after logout must NEVER re-populate last_bound_account_id"
+            "stale ROOST_WRITER_OWNER resuming after logout must NEVER re-populate last_bound_account_id"
         );
 
         // (c) Mid-Step-1 TOCTOU test: hold `cached_recovery_vault` so `handle_lock(logout)`
         // pauses inside Step 1 AFTER `LogoutFenceGuard::enter` has bumped `logout_gen` and
-        // BEFORE `pre_logout_hook` / `seed_lock`. A concurrent `ROOST_WRITER_SEED` entering
+        // BEFORE `pre_logout_hook` / `seed_lock`. A concurrent `ROOST_WRITER_OWNER` entering
         // mid-Step-1 MUST fail closed immediately AND cannot recreate the seed after logout
         // finishes! Also verifies post-logout fresh login succeeds (not wedged) and cancelling
         // a logout future cleanly drops `logout_in_progress` back to 0.
@@ -2615,12 +2746,12 @@ mod tests {
         *engine.last_bound_account_id.write() = Some("acct-hang".to_string());
         let gen_before_mid = engine.logout_gen.load(Ordering::SeqCst);
 
-        // Spawn an in-flight ROOST_WRITER_SEED BEFORE logout starts, pausing it inside
+        // Spawn an in-flight ROOST_WRITER_OWNER BEFORE logout starts, pausing it inside
         // `current_user_id().await` with `captured_gen == gen_before_mid`.
         let engine_inflight = Arc::clone(&engine);
         let inflight_seed_task = tokio::spawn(async move {
             engine_inflight
-                .execute_s5_rpc(ROOST_WRITER_SEED, json!({}))
+                .execute_s5_rpc(ROOST_WRITER_OWNER, json!({}))
                 .await
         });
         entered.notified().await;
@@ -2645,29 +2776,29 @@ mod tests {
             "LogoutFenceGuard::enter must bump logout_gen on Step 1 entry"
         );
 
-        // (c1) Resume the pre-logout in-flight ROOST_WRITER_SEED while logout is paused mid-Step-1
+        // (c1) Resume the pre-logout in-flight ROOST_WRITER_OWNER while logout is paused mid-Step-1
         // (BEFORE logout even acquires `seed_lock`): under `_guard` it MUST observe
         // `logout_in_progress > 0 || logout_gen != captured_gen` and fail closed!
         release.notify_one();
         let inflight_err = inflight_seed_task
             .await
             .expect("join inflight seed task")
-            .expect_err("in-flight ROOST_WRITER_SEED waking mid-Step-1 must fail closed");
+            .expect_err("in-flight ROOST_WRITER_OWNER waking mid-Step-1 must fail closed");
         assert_eq!(inflight_err.kind, PortErrorKind::Forbidden);
         assert_eq!(inflight_err.message, "e2ee_workspace_locked");
 
-        // (c2) Concurrent ROOST_WRITER_SEED entering mid-Step-1 MUST fail closed immediately
+        // (c2) Concurrent ROOST_WRITER_OWNER entering mid-Step-1 MUST fail closed immediately
         // without invoking current_user_id() or recreating the seed after logout completes.
         let mid_err = engine
-            .execute_s5_rpc(ROOST_WRITER_SEED, json!({}))
+            .execute_s5_rpc(ROOST_WRITER_OWNER, json!({}))
             .await
-            .expect_err("mid-Step-1 ROOST_WRITER_SEED must fail closed");
+            .expect_err("mid-Step-1 ROOST_WRITER_OWNER must fail closed");
         assert_eq!(mid_err.kind, PortErrorKind::Forbidden);
         assert_eq!(mid_err.message, "e2ee_workspace_locked");
         assert_eq!(
             backend.current_user_calls.load(Ordering::SeqCst),
             calls_before_mid,
-            "mid-Step-1 ROOST_WRITER_SEED must fail before invoking current_user_id()"
+            "mid-Step-1 ROOST_WRITER_OWNER must fail before invoking current_user_id()"
         );
 
         // Release Step 1 pause; logout finishes Steps 1-4, deletes seed, bumps logout_gen a
@@ -2711,7 +2842,7 @@ mod tests {
         let engine_after = Arc::clone(&engine);
         let after_task = tokio::spawn(async move {
             engine_after
-                .execute_s5_rpc(ROOST_WRITER_SEED, json!({}))
+                .execute_s5_rpc(ROOST_WRITER_OWNER, json!({}))
                 .await
         });
         entered.notified().await;
@@ -2719,13 +2850,148 @@ mod tests {
         let after_res = after_task
             .await
             .expect("join post-logout seed task")
-            .expect("post-logout ROOST_WRITER_SEED for new account must succeed");
-        assert!(after_res["seedB64"].as_str().is_some_and(|s| !s.is_empty()));
+            .expect("post-logout ROOST_WRITER_OWNER for new account must succeed");
+        assert!(after_res["ownerB64"].is_string());
         assert_eq!(
             engine.last_bound_account_id.read().as_deref(),
             Some("acct-after")
         );
 
         drop(std::fs::remove_dir_all(&dir));
+    }
+
+    #[tokio::test]
+    async fn clear_runtime_secrets_scrubs_sync_state_and_bounds_contended_async_locks() {
+        use lody_core::{
+            AuthAndAccessPort, BackendCapabilities, BackendNetworkPolicy, ServerId, ServerProfile,
+            StreamsTokenPort, WellKnownDiscoveryDoc,
+        };
+        use lody_ports::{
+            MachineAccessCheck, MachineAccessDecision, MachineId, StreamsSyncToken, UserId,
+            VirtualClock,
+        };
+
+        struct StubBackend(ServerProfile);
+        #[async_trait]
+        impl AuthAndAccessPort for StubBackend {
+            async fn verify_machine_access(
+                &self,
+                _: &MachineAccessCheck,
+            ) -> PortResult<MachineAccessDecision> {
+                Ok(MachineAccessDecision::Allowed)
+            }
+            async fn verify_delegated_machine_access(
+                &self,
+                _: &MachineAccessCheck,
+            ) -> PortResult<MachineAccessDecision> {
+                Ok(MachineAccessDecision::Allowed)
+            }
+            async fn register_machine(&self, _: &WorkspaceId, _: &MachineId) -> PortResult<()> {
+                Ok(())
+            }
+            async fn current_user_id(&self) -> PortResult<Option<UserId>> {
+                Ok(None)
+            }
+        }
+        #[async_trait]
+        impl StreamsTokenPort for StubBackend {
+            async fn mint_streams_sync_token(
+                &self,
+                _: &WorkspaceId,
+            ) -> PortResult<StreamsSyncToken> {
+                Err(PortError::capability_unavailable("offline"))
+            }
+        }
+        impl LodyControlBackend for StubBackend {
+            fn profile(&self) -> &ServerProfile {
+                &self.0
+            }
+            fn auth_and_access(&self) -> &dyn AuthAndAccessPort {
+                self
+            }
+            fn streams_tokens(&self) -> &dyn StreamsTokenPort {
+                self
+            }
+        }
+        struct StubBridge;
+        #[async_trait]
+        impl ClientHostBridge for StubBridge {
+            async fn current_auth_token(&self, _: &ServerId) -> PortResult<Option<String>> {
+                Ok(None)
+            }
+        }
+
+        let profile = ServerProfile {
+            server_id: ServerId::official_cloud(),
+            server_origin: "https://api.lody.ai".to_string(),
+            discovery: WellKnownDiscoveryDoc {
+                schema_version: 1,
+                instance_id: "inst-clear".to_string(),
+                control_api_url: "https://api.lody.ai/api".to_string(),
+                auth_issuer_url: "https://api.lody.ai".to_string(),
+                site_origin: None,
+                auth_methods: Vec::new(),
+                streams_sync_url: None,
+                blob_service_url: None,
+                artifact_mirror_url: None,
+                preview_tunnel_url: None,
+                iroh_relays: None,
+                capabilities: BackendCapabilities::local_only(),
+            },
+            network: BackendNetworkPolicy::default(),
+        };
+        let ws = WorkspaceId("ws-clear-bounded".to_string());
+        let genesis_hex = "ab".repeat(32);
+
+        // Mount onto an engine whose RepoClient transport never replies (simulating a
+        // `Reconnecting` or wedged RepoClient where `KeyringClear` would block forever).
+        let (client_io, _silent_server_io) = tokio::io::duplex(16 * 1024);
+        let wedged_repo = RepoClient::new(
+            Box::new(loro_repo_client::FramedStreamTransport::new(client_io)),
+            loro_repo_client::ClientOptions::default(),
+        );
+        let at_rest = AtRestKeyRing::new();
+        at_rest.install(&ws.0, zeroize::Zeroizing::new([0x5Au8; 32]));
+        let engine = LoroE2eeRuntimeEngine::new(
+            wedged_repo,
+            Arc::new(StubBackend(profile)) as Arc<dyn LodyControlBackend>,
+            Arc::new(StubBridge),
+            Arc::new(loro_e2ee::MemE2eeStore::default()) as Arc<dyn loro_e2ee::E2eeStore>,
+            Arc::new(VirtualClock::new(2_000)),
+        )
+        .with_at_rest_key_ring(Arc::clone(&at_rest));
+        engine
+            .verify_and_pin_mode(
+                &ws,
+                &WorkspaceSecurityMode::Encrypted {
+                    genesis_hash: genesis_hex,
+                },
+            )
+            .expect("pin encrypted ws");
+        let _ = lifecycle::resolve_runtime_for_command(&engine, &ws, None)
+            .await
+            .expect("mount encrypted workspace slot");
+        engine.mark_workspace_unlocked(&ws, true);
+        engine.set_slot_content_remote_ready(&ws, true);
+
+        // Hold `cached_recovery_vault` across `clear_runtime_secrets()` too so BOTH async tasks
+        // (vault clear + wedged `rt.lock()`) block past the 500ms teardown budget.
+        let _vault_hold = engine.cached_recovery_vault.lock().await;
+        tokio::time::timeout(
+            std::time::Duration::from_secs(3),
+            engine.clear_runtime_secrets(),
+        )
+        .await
+        .expect("clear_runtime_secrets must respect bounded teardown budget");
+
+        assert!(
+            at_rest.key_for(&ws.0).is_none(),
+            "at_rest_keys must be scrubbed synchronously even when async locks time out"
+        );
+        assert!(
+            !engine.is_workspace_unlocked(&ws),
+            "mounted workspace must be marked locked synchronously up front"
+        );
+        drop(_vault_hold);
     }
 }

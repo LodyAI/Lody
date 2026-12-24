@@ -7,16 +7,11 @@ import { GithubMark } from '../github-mark';
 import { cn } from '@lody/views/lib/cn';
 import { SiteViewsPreviewScope } from '../views-preview-scope';
 
-/* Display-only docs preview of the sidebar session list. It copies the current
-   app's `session-list.tsx` row/group markup with synthetic data and never imports
-   the app (see `scripts/app-boundary.mjs`). The info-card panel stands in for the
-   hover card the desktop app opens beside a row; the page shows it in place so
-   the branch, PR state, and line change stay visible without interaction. */
-
 type DocsSessionRow = {
   id: string;
   title: string;
   kind: 'local' | 'chat' | 'github';
+  statusGroup: 'focus' | 'later' | 'settled';
   branch?: string;
   prNumber?: number;
   prStatus?: 'open' | 'merged' | 'closed' | 'draft';
@@ -30,19 +25,18 @@ type DocsSessionRow = {
 };
 
 type DocsPreviewCopy = {
+  byProject: string;
+  byStatus: string;
+  focus: string;
+  later: string;
+  settled: string;
   localProjects: string;
   chats: string;
   githubWorktrees: string;
   repo: string;
   folder: string;
-  repositoryFact: string;
-  worktreeFact: string;
-  machineFact: string;
   machine: string;
-  prOpen: string;
   checksPassed: string;
-  changes: string;
-  caption: string;
   rows: {
     local: string;
     chat: string;
@@ -51,25 +45,23 @@ type DocsPreviewCopy = {
   };
 };
 
-const REPO = 'loro-dev/lody';
+const REPO = 'acme/web-app';
 const MACHINE = 'Mac Studio';
 
 const COPY: Record<SiteLocale, DocsPreviewCopy> = {
   en: {
+    byProject: 'By project',
+    byStatus: 'By status',
+    focus: 'Focus',
+    later: 'Later',
+    settled: 'Settled',
     localProjects: 'Local Projects',
     chats: 'Chats',
     githubWorktrees: 'GitHub Worktrees',
     repo: REPO,
     folder: 'notes-app',
-    repositoryFact: 'Repository',
-    worktreeFact: 'Worktree',
-    machineFact: 'Machine',
     machine: MACHINE,
-    prOpen: 'Open',
     checksPassed: 'CI passed',
-    changes: 'Changes',
-    caption:
-      'Mock data illustration. The panel on the right mirrors the session info card the desktop app shows when you hover a session.',
     rows: {
       local: 'Fix roadmap issue timestamps',
       chat: 'Explain the auth token flow',
@@ -78,19 +70,18 @@ const COPY: Record<SiteLocale, DocsPreviewCopy> = {
     },
   },
   zh: {
+    byProject: '按项目',
+    byStatus: '按状态',
+    focus: '进行中（Focus）',
+    later: '稍后（Later）',
+    settled: '已完成（Settled）',
     localProjects: '本地项目',
     chats: '对话',
     githubWorktrees: 'GitHub Worktrees',
     repo: REPO,
     folder: 'notes-app',
-    repositoryFact: '仓库',
-    worktreeFact: '工作树',
-    machineFact: '机器',
     machine: MACHINE,
-    prOpen: '已开启',
     checksPassed: 'CI 已通过',
-    changes: '变更',
-    caption: '模拟数据示意。右侧面板对应桌面客户端中悬停会话时显示的会话详情卡。',
     rows: {
       local: '修复路线图时间戳问题',
       chat: '解释登录令牌流程',
@@ -99,19 +90,18 @@ const COPY: Record<SiteLocale, DocsPreviewCopy> = {
     },
   },
   'zh-hant': {
+    byProject: '依專案',
+    byStatus: '依狀態',
+    focus: 'Focus',
+    later: 'Later',
+    settled: 'Settled',
     localProjects: '本機專案',
     chats: '對話',
     githubWorktrees: 'GitHub Worktrees',
     repo: REPO,
     folder: 'notes-app',
-    repositoryFact: '儲存庫',
-    worktreeFact: 'Worktree',
-    machineFact: '機器',
     machine: MACHINE,
-    prOpen: '已開啟',
     checksPassed: 'CI 已通過',
-    changes: '變更',
-    caption: '模擬資料示意。右側面板對應桌面應用程式中游標懸停於工作階段時顯示的工作階段資訊卡。',
     rows: {
       local: '修復路線圖時間戳記問題',
       chat: '說明驗證權杖流程',
@@ -120,20 +110,18 @@ const COPY: Record<SiteLocale, DocsPreviewCopy> = {
     },
   },
   ja: {
+    byProject: 'プロジェクト別',
+    byStatus: 'ステータス別',
+    focus: 'Focus',
+    later: 'Later',
+    settled: 'Settled',
     localProjects: 'ローカルプロジェクト',
     chats: 'チャット',
     githubWorktrees: 'GitHub Worktrees',
     repo: REPO,
     folder: 'notes-app',
-    repositoryFact: 'リポジトリ',
-    worktreeFact: 'Worktree',
-    machineFact: 'マシン',
     machine: MACHINE,
-    prOpen: 'オープン',
     checksPassed: 'CI 合格',
-    changes: '変更',
-    caption:
-      'モックデータの表示例です。右側のパネルは、デスクトップアプリでセッションにカーソルを合わせたときに表示される情報カードに対応します。',
     rows: {
       local: 'ロードマップのタイムスタンプ不具合を修正',
       chat: '認証トークンの流れを説明',
@@ -142,20 +130,18 @@ const COPY: Record<SiteLocale, DocsPreviewCopy> = {
     },
   },
   ko: {
+    byProject: '프로젝트별',
+    byStatus: '상태별',
+    focus: 'Focus',
+    later: 'Later',
+    settled: 'Settled',
     localProjects: '로컬 프로젝트',
     chats: '채팅',
     githubWorktrees: 'GitHub Worktrees',
     repo: REPO,
     folder: 'notes-app',
-    repositoryFact: '저장소',
-    worktreeFact: 'Worktree',
-    machineFact: '머신',
     machine: MACHINE,
-    prOpen: '열림',
     checksPassed: 'CI 통과',
-    changes: '변경 사항',
-    caption:
-      '모의 데이터 예시입니다. 오른쪽 패널은 데스크톱 앱에서 세션에 마우스를 올렸을 때 표시되는 세션 정보 카드를 보여줍니다.',
     rows: {
       local: '로드맵 이슈 타임스탬프 수정',
       chat: '인증 토큰 흐름 설명',
@@ -164,20 +150,18 @@ const COPY: Record<SiteLocale, DocsPreviewCopy> = {
     },
   },
   es: {
+    byProject: 'Por proyecto',
+    byStatus: 'Por estado',
+    focus: 'Focus',
+    later: 'Later',
+    settled: 'Settled',
     localProjects: 'Proyectos locales',
     chats: 'Chats',
     githubWorktrees: 'Worktrees de GitHub',
     repo: REPO,
     folder: 'notes-app',
-    repositoryFact: 'Repositorio',
-    worktreeFact: 'Worktree',
-    machineFact: 'Máquina',
     machine: MACHINE,
-    prOpen: 'Abierto',
     checksPassed: 'CI superado',
-    changes: 'Cambios',
-    caption:
-      'Ilustración con datos de ejemplo. El panel de la derecha refleja la tarjeta de información de sesión que muestra la aplicación de escritorio al pasar el cursor sobre una sesión.',
     rows: {
       local: 'Corregir marcas de tiempo en el roadmap',
       chat: 'Explicar el flujo de tokens de autenticación',
@@ -186,20 +170,18 @@ const COPY: Record<SiteLocale, DocsPreviewCopy> = {
     },
   },
   fr: {
+    byProject: 'Par projet',
+    byStatus: 'Par statut',
+    focus: 'Focus',
+    later: 'Later',
+    settled: 'Settled',
     localProjects: 'Projets locaux',
     chats: 'Discussions',
     githubWorktrees: 'Worktrees GitHub',
     repo: REPO,
     folder: 'notes-app',
-    repositoryFact: 'Dépôt',
-    worktreeFact: 'Worktree',
-    machineFact: 'Machine',
     machine: MACHINE,
-    prOpen: 'Ouverte',
     checksPassed: 'CI réussie',
-    changes: 'Modifications',
-    caption:
-      'Illustration avec des données factices. Le panneau de droite reproduit la carte d’informations affichée par l’application de bureau au survol d’une session.',
     rows: {
       local: 'Corriger les horodatages de la feuille de route',
       chat: 'Expliquer le flux des jetons d’authentification',
@@ -208,20 +190,18 @@ const COPY: Record<SiteLocale, DocsPreviewCopy> = {
     },
   },
   ru: {
+    byProject: 'По проектам',
+    byStatus: 'По статусу',
+    focus: 'Focus',
+    later: 'Later',
+    settled: 'Settled',
     localProjects: 'Локальные проекты',
     chats: 'Чаты',
     githubWorktrees: 'GitHub Worktrees',
     repo: REPO,
     folder: 'notes-app',
-    repositoryFact: 'Репозиторий',
-    worktreeFact: 'Worktree',
-    machineFact: 'Машина',
     machine: MACHINE,
-    prOpen: 'Открыт',
     checksPassed: 'CI пройден',
-    changes: 'Изменения',
-    caption:
-      'Иллюстрация с демонстрационными данными. Панель справа соответствует карточке сведений о сессии, которая появляется в настольном приложении при наведении курсора.',
     rows: {
       local: 'Исправить метки времени в дорожной карте',
       chat: 'Объяснить процесс работы токенов авторизации',
@@ -235,23 +215,10 @@ function buildRows(locale: SiteLocale): DocsSessionRow[] {
   const { rows } = COPY[locale];
   return [
     {
-      id: 'docs-local-1',
-      title: rows.local,
-      kind: 'local',
-      branch: 'codex/fix-roadmap-updated-at',
-      ageLabel: '1h',
-    },
-    {
-      id: 'docs-chat-1',
-      title: rows.chat,
-      kind: 'chat',
-      ageLabel: '3h',
-      unread: true,
-    },
-    {
       id: 'docs-github-1',
       title: rows.firstGithub,
       kind: 'github',
+      statusGroup: 'focus',
       branch: 'feat/health-endpoint',
       prNumber: 2564,
       prStatus: 'open',
@@ -265,9 +232,26 @@ function buildRows(locale: SiteLocale): DocsSessionRow[] {
       id: 'docs-github-2',
       title: rows.secondGithub,
       kind: 'github',
+      statusGroup: 'focus',
       branch: 'plan/keyboard-shortcuts',
       ageLabel: '1d',
       working: true,
+    },
+    {
+      id: 'docs-chat-1',
+      title: rows.chat,
+      kind: 'chat',
+      statusGroup: 'later',
+      ageLabel: '3h',
+      unread: true,
+    },
+    {
+      id: 'docs-local-1',
+      title: rows.local,
+      kind: 'local',
+      statusGroup: 'settled',
+      branch: 'codex/fix-roadmap-updated-at',
+      ageLabel: '1h',
     },
   ];
 }
@@ -358,8 +342,9 @@ export function SessionListPreview({ locale = 'en' }: { locale?: SiteLocale }) {
   const local = rows.filter((row) => row.kind === 'local');
   const chats = rows.filter((row) => row.kind === 'chat');
   const github = rows.filter((row) => row.kind === 'github');
-  const defaultSelected = github.find((row) => row.selected) ?? github[0] ?? rows[0]!;
+  const defaultSelected = github.find((row) => row.selected) ?? rows[0]!;
   const [selectedId, setSelectedId] = useState(defaultSelected.id);
+  const [organize, setOrganize] = useState<'project' | 'status'>('project');
   const selected = rows.find((row) => row.id === selectedId) ?? defaultSelected;
 
   return (
@@ -370,41 +355,94 @@ export function SessionListPreview({ locale = 'en' }: { locale?: SiteLocale }) {
       >
         <div className="flex flex-col lg:flex-row">
           <div className="w-full shrink-0 border-b border-border bg-sidebar-background p-2 lg:w-[272px] lg:border-b-0 lg:border-r">
-            <SectionLabel>{copy.localProjects}</SectionLabel>
-            <GroupHeader icon="folder" label={copy.folder} />
-            <div className="flex flex-col gap-px">
-              {local.map((row) => (
-                <SessionListRow
-                  key={row.id}
-                  session={toRowData(row, copy)}
-                  selected={row.id === selected.id}
-                  onSelect={setSelectedId}
-                />
-              ))}
+            <div className="mb-1.5 flex items-center gap-1 px-1">
+              <div className="inline-flex rounded-md border border-border/70 bg-background/60 p-0.5 text-[11px]">
+                <button
+                  type="button"
+                  onClick={() => setOrganize('project')}
+                  className={cn(
+                    'rounded px-2 py-0.5 transition-colors',
+                    organize === 'project'
+                      ? 'bg-background font-medium text-foreground shadow-xs'
+                      : 'text-muted-foreground hover:text-foreground'
+                  )}
+                >
+                  {copy.byProject}
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setOrganize('status')}
+                  className={cn(
+                    'rounded px-2 py-0.5 transition-colors',
+                    organize === 'status'
+                      ? 'bg-background font-medium text-foreground shadow-xs'
+                      : 'text-muted-foreground hover:text-foreground'
+                  )}
+                >
+                  {copy.byStatus}
+                </button>
+              </div>
             </div>
-            <SectionLabel>{copy.chats}</SectionLabel>
-            <div className="flex flex-col gap-px">
-              {chats.map((row) => (
-                <SessionListRow
-                  key={row.id}
-                  session={toRowData(row, copy)}
-                  selected={row.id === selected.id}
-                  onSelect={setSelectedId}
-                />
-              ))}
-            </div>
-            <SectionLabel>{copy.githubWorktrees}</SectionLabel>
-            <GroupHeader icon="github" label={copy.repo} repo />
-            <div className="flex flex-col gap-px">
-              {github.map((row) => (
-                <SessionListRow
-                  key={row.id}
-                  session={toRowData(row, copy)}
-                  selected={row.id === selected.id}
-                  onSelect={setSelectedId}
-                />
-              ))}
-            </div>
+
+            {organize === 'project' ? (
+              <>
+                <SectionLabel>{copy.localProjects}</SectionLabel>
+                <GroupHeader icon="folder" label={copy.folder} />
+                <div className="flex flex-col gap-px">
+                  {local.map((row) => (
+                    <SessionListRow
+                      key={row.id}
+                      session={toRowData(row, copy)}
+                      selected={row.id === selected.id}
+                      onSelect={setSelectedId}
+                    />
+                  ))}
+                </div>
+                <SectionLabel>{copy.chats}</SectionLabel>
+                <div className="flex flex-col gap-px">
+                  {chats.map((row) => (
+                    <SessionListRow
+                      key={row.id}
+                      session={toRowData(row, copy)}
+                      selected={row.id === selected.id}
+                      onSelect={setSelectedId}
+                    />
+                  ))}
+                </div>
+                <SectionLabel>{copy.githubWorktrees}</SectionLabel>
+                <GroupHeader icon="github" label={copy.repo} repo />
+                <div className="flex flex-col gap-px">
+                  {github.map((row) => (
+                    <SessionListRow
+                      key={row.id}
+                      session={toRowData(row, copy)}
+                      selected={row.id === selected.id}
+                      onSelect={setSelectedId}
+                    />
+                  ))}
+                </div>
+              </>
+            ) : (
+              <>
+                {(['focus', 'later', 'settled'] as const).map((group) => (
+                  <div key={group}>
+                    <SectionLabel>{copy[group]}</SectionLabel>
+                    <div className="flex flex-col gap-px">
+                      {rows
+                        .filter((row) => row.statusGroup === group)
+                        .map((row) => (
+                          <SessionListRow
+                            key={row.id}
+                            session={toRowData(row, copy)}
+                            selected={row.id === selected.id}
+                            onSelect={setSelectedId}
+                          />
+                        ))}
+                    </div>
+                  </div>
+                ))}
+              </>
+            )}
           </div>
           <div className="min-w-0 flex-1 bg-background p-3 sm:p-4">
             <div className="mx-auto w-full max-w-sm">
@@ -413,7 +451,6 @@ export function SessionListPreview({ locale = 'en' }: { locale?: SiteLocale }) {
           </div>
         </div>
       </SiteViewsPreviewScope>
-      <div className="mt-2 text-center text-xs text-muted-foreground">{copy.caption}</div>
     </div>
   );
 }

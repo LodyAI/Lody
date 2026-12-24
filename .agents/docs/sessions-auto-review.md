@@ -9,6 +9,7 @@ this page is the full text of the rules summarised there.
 
 - `session-status-strip.tsx`: ONE priority-ordered status slot for
   connection/machine problems (browser-offline > machine-removed >
+  presence-unavailable > cloud-machine-waking > cloud-machine-sleeping >
   machine-offline); states hand off, never stack. Doc-stream degradation is
   deliberately NOT a status (was removed by product decision — the reconnect
   loop owns recovery and surfacing it read as noise); do not re-add a "may be

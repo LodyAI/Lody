@@ -24,6 +24,8 @@ import type {
 } from '@lody/shared';
 import type { FileDownloadRequest, FileDownloadResponse } from '@lody/shared';
 import type {
+  MachineMemoryRepoRequest,
+  MachineMemoryRepoResponse,
   MemoryProviderRequest,
   MemoryProviderResponse,
   ProjectProbeLocalMemberResult,
@@ -345,6 +347,13 @@ export type WorkspaceRuntime = {
     sessionId: SessionId,
     machineId?: MachineId | null
   ) => Promise<'local' | 'cloud'>;
+  /**
+   * Room-scoped sync retry for an already-open session store: resolves target
+   * ownership first, then rejoins only this session's readiness binding (or
+   * pre-empts join backoff) without cold-opening an unleased store or touching
+   * other rooms.
+   */
+  retrySessionSync?: (sessionId: SessionId, machineId?: MachineId | null) => Promise<void>;
   setLocalMachineId: (machineId: MachineId | null) => void;
   setEagerSyncVisibleSessionIds: (
     sourceId: string,
@@ -931,6 +940,10 @@ export type WorkspaceRuntime = {
     machineId: MachineId,
     request: MemoryProviderRequest
   ) => Promise<MemoryProviderResponse>;
+  requestMemoryRepo: (
+    machineId: MachineId,
+    request: MachineMemoryRepoRequest
+  ) => Promise<MachineMemoryRepoResponse>;
   requestMachineAgentConfig: (
     machineId: MachineId,
     operation: import('@lody/shared').AgentConfigControlOperation

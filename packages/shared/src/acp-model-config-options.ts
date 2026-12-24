@@ -80,6 +80,11 @@ export const getAcpConfigOptionsShapeId = (
 const isModelSelector = (option: AcpConfigOptionSummary): boolean =>
   option.category === 'model' && option.type === 'select';
 
+/** Whether an ACP config option controls session permission / approval policy. */
+export const isAcpPermissionConfigOption = (
+  option: Pick<AcpConfigOptionSummary, 'id' | 'category'>
+): boolean => option.category === '_permission' || option.id === 'permission_mode';
+
 /** The model an option list was reported for: its model selector's current value. */
 export const getAcpConfigOptionsModelId = (
   configOptions: readonly AcpConfigOptionSummary[] | undefined

@@ -1,0 +1,101 @@
+---
+title: Capacités avancées des sessions
+description: Pilotage en cours de tour (Steer), cartes AskUserQuestion, modes Fast et Ultrafast, objectifs durables (Goals), tâches en arrière-plan et planifiées, et suggestions de suivi sur Claude Code, Codex et d'autres fournisseurs.
+---
+
+# Capacités avancées des sessions
+
+Lody détecte les capacités de chaque runtime à l'initialisation d'une session et expose des contrôles avancés directement dans l'interface de conversation. Ces fonctionnalités phares sont portées par **Claude Code** et **Codex**, et beaucoup sont également prises en charge par d'autres fournisseurs intégrés comme Kimi Code, DeepSeek Harness, Grok, Pi, Dimcode et MiniMax Code — consultez [Prise en charge des fonctionnalités ACP](/fr/docs/acp-feature-support) pour le détail complet par fournisseur.
+
+<Callout type="idea" title="Une capacité manque après une mise à jour ?">
+Ouvrez **Paramètres → Fournisseurs d'IA** et cliquez sur **Actualiser** sur cette configuration, ou exécutez `lody agent-config refresh-capabilities <idOrName>` sur la machine propriétaire.
+</Callout>
+
+## Orienter une tâche en cours
+
+Lorsqu'un agent est au milieu d'un tour et part dans la mauvaise direction — ou que vous vous souvenez d'une contrainte supplémentaire — **Steer** injecte des consignes dans le tour actif sans annuler le travail déjà accompli.
+
+- **Pilotage automatique :** réglez **Paramètres → Préférences → Comportement des messages en file** sur **Orienter** afin que les messages envoyés pendant que l'agent travaille orientent automatiquement le tour actif.
+- **Pilotage à la demande :** si votre réglage par défaut est **File d'attente**, cliquez sur **Orienter (Steer)** sur le premier message en file pour rediriger immédiatement le tour actif.
+- **Confirmation en attente :** Lody garde une orientation marquée **En attente** tant que le fournisseur n'a pas confirmé la prise en compte de l'instruction, puis diffuse la nouvelle direction dans le même tour.
+- **Lorsque le pilotage n'est pas disponible ou que les réglages diffèrent :** activez **Forcer l'interruption et l'envoi lorsque le pilotage n'est pas pris en charge** dans **Paramètres → Préférences** pour basculer automatiquement sur une interruption chez les fournisseurs qui ne déclarent pas le pilotage en direct. Même chez un fournisseur compatible, si votre message en file modifie le modèle, le mode ou des options de configuration, Lody le laisse en attente afin que vous puissiez cliquer sur **Interrompre et envoyer** sans perdre ces changements.
+- **Tâches en arrière-plan préservées :** orienter le tour principal dans Claude Code n'annule pas automatiquement les tâches en arrière-plan actives — Claude Code décide si elles restent pertinentes pour la nouvelle orientation.
+
+## AskUserQuestion
+
+Plutôt que d'afficher une liste numérotée de questions en texte brut, les agents compatibles mettent le tour en pause et présentent des cartes structurées **AskUserQuestion** avec choix unique, cases à cocher multiples et champ libre facultatif. Soumettez votre réponse et le tour reprend immédiatement avec votre saisie structurée.
+
+<AskQuestionPreview locale="fr" />
+
+## Modes Fast et Ultrafast
+
+Lorsque le modèle et le fournisseur actifs annoncent des niveaux d'inférence accélérée, un sélecteur de vitesse (⚡) apparaît dans la barre de configuration du compositeur. Cliquer dessus fait défiler trois niveaux :
+
+**`Désactivé` → `Fast` → `Ultrafast (2,5×)`**
+
+- Les niveaux supérieurs réduisent la latence des tours pour un coût par token plus élevé.
+- Votre choix est conservé par session et s'applique au message suivant.
+- Le sélecteur n'apparaît que lorsque la configuration choisie annonce des niveaux de vitesse.
+
+<FastModePreview locale="fr" />
+
+## Mode Objectif (Goal Mode)
+
+Le **Mode Objectif (Goal Mode)** épingle sur la session une bannière d'objectif durable multi-tours afin que l'agent continue de progresser vers une cible claire tout en suivant le temps écoulé et le budget de tokens.
+
+- Utilisez les contrôles de la bannière pour **Mettre en pause**, **Reprendre** ou **Effacer** un objectif actif à tout moment.
+- Pris en charge par Claude Code, Codex, DeepSeek Harness, Dimcode et MiniMax Code.
+- Pour **Codex**, activez d'abord la fonctionnalité dans Codex si elle ne l'est pas encore sur votre machine :
+
+```bash
+codex features enable goals
+```
+
+<GoalPreview locale="fr" />
+
+## Tâches en arrière-plan et suggestions de suivi
+
+### Panneaux de tâches en arrière-plan vs tâches planifiées
+
+Lody affiche des panneaux de progression en lecture seule directement à partir des déclarations de tâches ACP du fournisseur. Les fournisseurs annoncent l'un des deux panneaux (aucun fournisseur intégré ne déclare les deux) :
+
+| Panneau | Fournisseurs | Ce que Lody affiche |
+| --- | --- | --- |
+| **Tâches en arrière-plan** | Claude Code, Codex, Kimi Code, DeepSeek Harness | Panneau intégré listant les sous-agents actifs ou commandes shell en arrière-plan (`En attente de N tâches en arrière-plan`), l'acteur courant et l'outil en cours, puis un résumé repliable avec le décompte des tokens et d'outils une fois terminé. |
+| **Tâches planifiées** | Grok | Bannière au-dessus du compositeur listant les exécutions futures en attente (`La session se poursuivra · N tâches planifiées en attente`), avec comptes à rebours en direct, badges **Réveil** / **Planifiée** / **Récurrente** et descriptions. |
+
+Ces deux panneaux sont des indicateurs de progression en lecture seule ; ils ne permettent pas d'annuler individuellement des sous-tâches.
+
+### Suggestions de suivi (Codex)
+
+Après une réponse réussie hors mode Plan, Codex peut afficher une suggestion de prompt suivant dans le compositeur vide :
+
+- Appuyez sur **Tab** sur ordinateur ou touchez **Appliquer** sur mobile pour insérer la suggestion dans le compositeur et la modifier avant l'envoi.
+- Les suggestions sont activées par défaut et effectuent un appel supplémentaire au modèle de session par réponse, comptabilisé dans votre consommation.
+- Pour désactiver les suggestions de suivi, ouvrez **Paramètres → Fournisseurs d'IA → [Codex] → Variables d'environnement** et ajoutez :
+
+```text
+CODEX_ACP_PROMPT_SUGGESTIONS=false
+```
+
+## Commandes slash, fichiers et images générées
+
+- Les **commandes slash** (telles que `/review`, `/compact`, `/model`, `/mcp` et les commandes ACP exportées par les fournisseurs) sont réunies dans le [Hub de commandes slash](/fr/docs/slash-commands).
+- Les **fichiers joints et images générées** (y compris les images générées par Codex renvoyées dans le fil) sont détaillés dans [Fichiers et pièces jointes image](/fr/docs/file-attachments).
+
+## Pour continuer
+
+<Cards>
+  <Card href="/fr/docs/acp-feature-support" title="Matrice de prise en charge ACP">
+    Comparez côte à côte les capacités ACP standard et les extensions Lody de chaque fournisseur intégré.
+  </Card>
+  <Card href="/fr/docs/slash-commands" title="Hub de commandes slash">
+    Changez de modèle, rôle, serveurs MCP, prompts et commandes d'agent depuis `/`.
+  </Card>
+  <Card href="/fr/docs/file-attachments" title="Fichiers et pièces jointes image">
+    Joignez captures d'écran, CSV et documents, et consultez en ligne les images générées par les agents.
+  </Card>
+  <Card href="/fr/docs/ai-providers" title="Fournisseurs d'IA">
+    Configurez les environnements, actualisez les capacités et gérez des profils isolés.
+  </Card>
+</Cards>

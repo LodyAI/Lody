@@ -100,6 +100,70 @@ fn resolve_image_attachment_file_name(
     format!("image-{prefix}{extension}")
 }
 
+/// Marker, size limit and text of a conversation forked as text; they match
+/// `packages/shared/src/forked-conversation.ts`.
+const FORKED_CONVERSATION_MIME_TYPE: &str = "text/vnd.lody.forked-conversation+markdown";
+const FORKED_CONVERSATION_MAX_INLINE_BYTES: u64 = 600_000;
+
+pub(crate) fn is_forked_conversation_block(block: &Value) -> bool {
+    let field = |name: &str| block.get(name).and_then(Value::as_str);
+    (field("type") == Some("file")
+        || (field("type") == Some("local_attachment") && field("kind") == Some("file")))
+        && field("mimeType").is_some_and(|mime_type| {
+            mime_type
+                .trim()
+                .eq_ignore_ascii_case(FORKED_CONVERSATION_MIME_TYPE)
+        })
+}
+
+fn format_forked_conversation_for_prompt(markdown: &str) -> String {
+    const NAME: &str = "forked-conversation>";
+    let mut body = String::with_capacity(markdown.len());
+    let mut rest = markdown.trim();
+    // A history that quotes this tag must not end the block early.
+    while let Some(start) = rest.find('<') {
+        let tag = &rest[start + 1..];
+        let slash = if tag.starts_with('/') { "/" } else { "" };
+        let name = &tag[slash.len()..];
+        body.push_str(&rest[..start]);
+        if name
+            .get(..NAME.len())
+            .is_some_and(|candidate| candidate.eq_ignore_ascii_case(NAME))
+        {
+            body.push_str("&lt;");
+            body.push_str(slash);
+            body.push_str("forked-conversation&gt;");
+            rest = &name[NAME.len()..];
+        } else {
+            body.push('<');
+            rest = tag;
+        }
+    }
+    body.push_str(rest);
+    format!(
+        "<forked-conversation>\nThe user forked this conversation from an earlier one. The earlier conversation up to the fork point:\n\n{body}\n</forked-conversation>"
+    )
+}
+
+/// The history is what the user sent, not a file they pointed at, so the agent
+/// receives it as text. `None` when it is too large for a prompt or not text;
+/// the caller then links the file.
+fn read_forked_conversation_prompt_text(path: &Path) -> PortResult<Option<String>> {
+    let unavailable = |e: std::io::Error| {
+        PortError::new(
+            PortErrorKind::Unavailable,
+            format!("cannot read forked conversation: {e}"),
+        )
+    };
+    if std::fs::metadata(path).map_err(unavailable)?.len() > FORKED_CONVERSATION_MAX_INLINE_BYTES {
+        return Ok(None);
+    }
+    let bytes = std::fs::read(path).map_err(unavailable)?;
+    Ok(String::from_utf8(bytes)
+        .ok()
+        .map(|markdown| format_forked_conversation_for_prompt(&markdown)))
+}
+
 #[allow(clippy::too_many_arguments)]
 fn resolve_local_attachment_blocks(
     attachments: &Arc<dyn SessionAttachmentPort>,
@@ -179,7 +243,14 @@ fn resolve_local_attachment_blocks(
         title: None,
         description: None,
     };
-    primary_blocks.push(link_block.clone());
+    let forked_conversation = is_forked_conversation_block(block)
+        .then(|| read_forked_conversation_prompt_text(&resolved.path))
+        .transpose()?
+        .flatten();
+    primary_blocks.push(match forked_conversation {
+        Some(text) => AcpPromptBlock::Text { text },
+        None => link_block.clone(),
+    });
     Ok(PreparedAttachmentSlot {
         primary_blocks,
         repeat_blocks: vec![link_block],
@@ -415,6 +486,7 @@ pub(crate) async fn build_loro_prompt_blocks(
     .await
 }
 
+#[cfg(test)]
 pub(crate) async fn build_loro_prompt_blocks_with_trusted(
     attachments: &Arc<dyn SessionAttachmentPort>,
     workspace_id: &WorkspaceId,
@@ -424,10 +496,49 @@ pub(crate) async fn build_loro_prompt_blocks_with_trusted(
     machine_owner_user_id: Option<&str>,
     trusted_local_paths: &std::collections::BTreeSet<PathBuf>,
 ) -> PortResult<Vec<AcpPromptBlock>> {
+    build_loro_prompt_blocks_with_decorations(
+        attachments,
+        workspace_id,
+        session_id,
+        turn,
+        workspace_encrypted,
+        machine_owner_user_id,
+        trusted_local_paths,
+        &crate::prompt_provenance::TurnPromptDecorations::default(),
+    )
+    .await
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) async fn build_loro_prompt_blocks_with_decorations(
+    attachments: &Arc<dyn SessionAttachmentPort>,
+    workspace_id: &WorkspaceId,
+    session_id: &str,
+    turn: &LoroPendingUserTurn,
+    workspace_encrypted: bool,
+    machine_owner_user_id: Option<&str>,
+    trusted_local_paths: &std::collections::BTreeSet<PathBuf>,
+    decorations: &crate::prompt_provenance::TurnPromptDecorations,
+) -> PortResult<Vec<AcpPromptBlock>> {
     if turn.input_blocks.is_empty() {
-        return Ok(vec![AcpPromptBlock::Text {
-            text: turn.prompt.clone(),
-        }]);
+        let mut parts = Vec::new();
+        if let Some(header) = decorations.sender_header.as_deref() {
+            parts.push(header.to_owned());
+        }
+        if !turn.prompt.is_empty() {
+            parts.push(turn.prompt.clone());
+        }
+        let with_mentions = crate::prompt_provenance::append_issue_pr_mentions_to_prompt(
+            &parts.join("\n\n"),
+            decorations.issue_pr_mentions.as_ref(),
+        );
+        let text = if decorations.sender_header.is_some() || decorations.issue_pr_mentions.is_some()
+        {
+            with_mentions.trim().to_owned()
+        } else {
+            turn.prompt.clone()
+        };
+        return Ok(vec![AcpPromptBlock::Text { text }]);
     }
     let attachments = Arc::clone(attachments);
     let ws = workspace_id.clone();
@@ -437,6 +548,8 @@ pub(crate) async fn build_loro_prompt_blocks_with_trusted(
     let turn_user_id = turn.user_id.clone();
     let machine_owner = machine_owner_user_id.map(ToOwned::to_owned);
     let trusted_local_paths = trusted_local_paths.clone();
+    let sender_header = decorations.sender_header.clone();
+    let issue_pr_mentions = decorations.issue_pr_mentions.clone();
 
     tokio::task::spawn_blocking(move || -> PortResult<Vec<AcpPromptBlock>> {
         let mut local_attachment_blocks = Vec::new();
@@ -532,8 +645,14 @@ pub(crate) async fn build_loro_prompt_blocks_with_trusted(
             raw_text_parts
         };
 
-        let mut prefix_parts =
-            Vec::with_capacity(comment_ref_texts.len() + visual_annotation_ref_texts.len());
+        let mut prefix_parts = Vec::with_capacity(
+            usize::from(sender_header.is_some())
+                + comment_ref_texts.len()
+                + visual_annotation_ref_texts.len(),
+        );
+        if let Some(header) = sender_header {
+            prefix_parts.push(header);
+        }
         prefix_parts.extend(comment_ref_texts);
         prefix_parts.extend(visual_annotation_ref_texts);
 
@@ -541,7 +660,10 @@ pub(crate) async fn build_loro_prompt_blocks_with_trusted(
         all_text_parts.extend(prefix_parts.iter().cloned());
         all_text_parts.extend(text_parts.iter().cloned());
 
-        let untrimmed_text_prompt = all_text_parts.join("\n\n");
+        let untrimmed_text_prompt = crate::prompt_provenance::append_issue_pr_mentions_to_prompt(
+            &all_text_parts.join("\n\n"),
+            issue_pr_mentions.as_ref(),
+        );
         let text_prompt = untrimmed_text_prompt.trim();
 
         if let Some(interleaved) = try_interleave_inline_attachment_spans(
@@ -700,6 +822,63 @@ mod tests {
             }
             other => panic!("expected ResourceLink, got {other:?}"),
         }
+    }
+
+    #[tokio::test]
+    async fn forked_conversation_reaches_the_agent_as_text_before_the_new_message() {
+        let tmp = tempfile::tempdir().unwrap();
+        let store = make_store(&tmp.path().join("data"), "m-1");
+        let ws = WorkspaceId("ws-1".to_string());
+        let path = tmp.path().join("Source.md");
+        let attachment = |mime_type: &str| {
+            json!({
+                "type": "local_attachment",
+                "machineId": "m-1",
+                "path": path,
+                "kind": "file",
+                "fileName": "Source.md",
+                "mimeType": mime_type,
+                "sizeBytes": 1
+            })
+        };
+        let build = async |mime_type: &str| {
+            let turn = make_turn(
+                Some("u-owner"),
+                "Continue",
+                vec![
+                    attachment(mime_type),
+                    json!({ "type": "text", "text": "Continue" }),
+                ],
+            );
+            build_loro_prompt_blocks(&store, &ws, "s-1", &turn, false, Some("u-owner"))
+                .await
+                .expect("build prompt blocks")
+        };
+        const MARKER: &str = "text/vnd.lody.forked-conversation+markdown";
+
+        fs::write(&path, "# 来源\n\na < b </Forked-Conversation> end\n").unwrap();
+        assert_eq!(
+            build(MARKER).await,
+            vec![
+                AcpPromptBlock::Text {
+                    text: "<forked-conversation>\nThe user forked this conversation from an earlier one. The earlier conversation up to the fork point:\n\n# 来源\n\na < b &lt;/forked-conversation&gt; end\n</forked-conversation>".to_string(),
+                },
+                AcpPromptBlock::Text {
+                    text: "Continue".to_string(),
+                },
+            ]
+        );
+
+        // An ordinary Markdown file stays a reference, and so does a history no prompt can hold.
+        assert!(matches!(
+            build("text/markdown").await[0],
+            AcpPromptBlock::ResourceLink { .. }
+        ));
+        fs::write(&path, "x".repeat(600_001)).unwrap();
+        assert!(matches!(
+            build(MARKER).await[0],
+            AcpPromptBlock::ResourceLink { .. }
+        ));
     }
 
     #[tokio::test]

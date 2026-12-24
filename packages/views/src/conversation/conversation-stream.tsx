@@ -451,6 +451,7 @@ export interface ToolCallCardProps {
 }
 
 export function ToolCallCard({ tool, defaultExpanded = false, className }: ToolCallCardProps) {
+  const { t } = useTranslation();
   const [expanded, setExpanded] = useState(defaultExpanded);
   const hasDetails = Boolean(tool.command || tool.output);
   const preview = tool.output ? prepareTerminalPreview(tool.output) : null;
@@ -499,7 +500,9 @@ export function ToolCallCard({ tool, defaultExpanded = false, className }: ToolC
             <div {...stylex.props(styles.sheetSection)}>
               <pre {...stylex.props(styles.monoOutput)}>{preview.text}</pre>
               {tool.exitCode !== undefined && tool.exitCode !== 0 ? (
-                <span {...stylex.props(styles.exitError)}>exit {tool.exitCode}</span>
+                <span {...stylex.props(styles.exitError)}>
+                  {t('sessions.toolCall.exitCode', 'Exit {{code}}', { code: tool.exitCode })}
+                </span>
               ) : null}
             </div>
           ) : null}
@@ -558,6 +561,7 @@ export function TerminalOutputCard({
   title,
   className,
 }: TerminalOutputCardProps) {
+  const { t } = useTranslation();
   const preview = prepareTerminalPreview(output);
   return (
     <div {...withClassName(stylex.props(styles.sheet), className)}>
@@ -580,7 +584,9 @@ export function TerminalOutputCard({
       <div {...stylex.props(styles.sheetSection)}>
         <pre {...stylex.props(styles.monoOutput)}>{preview.text}</pre>
         {exitCode !== undefined && exitCode !== 0 ? (
-          <span {...stylex.props(styles.exitError)}>exit {exitCode}</span>
+          <span {...stylex.props(styles.exitError)}>
+            {t('sessions.toolCall.exitCode', 'Exit {{code}}', { code: exitCode })}
+          </span>
         ) : null}
       </div>
     </div>
@@ -633,7 +639,7 @@ export function UserMessageBubble({
                   <img
                     data-slot="avatar-image"
                     src={user.avatarUrl}
-                    alt={user.name || 'User'}
+                    alt={user.name || t('sessions.userFallbackName', 'User')}
                     {...stylex.props(styles.avatarImg)}
                   />
                 ) : (

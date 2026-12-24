@@ -1,5 +1,6 @@
 import { app, Menu, Tray, nativeImage, type BrowserWindow } from 'electron'
 import { formatUnknownError } from '../utils'
+import { onAppLanguageChange, translateAppText } from '../app-language'
 
 type WindowsTrayServiceOptions = {
   iconPath: string
@@ -9,6 +10,7 @@ type WindowsTrayServiceOptions = {
 
 export class WindowsTrayService {
   private tray: Tray | null = null
+  private stopLanguageListener: (() => void) | null = null
 
   constructor(private readonly options: WindowsTrayServiceOptions) {}
 
@@ -29,30 +31,12 @@ export class WindowsTrayService {
       return false
     }
 
-    const contextMenu = Menu.buildFromTemplate([
-      {
-        label: `Open ${this.options.productName}`,
-        click: () => {
-          this.options.openOrFocusMainWindow()
-        }
-      },
-      {
-        label: 'Open DevTools',
-        click: () => {
-          this.openDevTools()
-        }
-      },
-      { type: 'separator' },
-      {
-        label: 'Quit',
-        click: () => {
-          app.quit()
-        }
-      }
-    ])
-
     this.tray.setToolTip(this.options.productName)
-    this.tray.setContextMenu(contextMenu)
+    this.tray.setContextMenu(this.buildContextMenu())
+    // The tray outlives the renderer that chooses the language, so it redraws itself.
+    this.stopLanguageListener = onAppLanguageChange(() => {
+      this.tray?.setContextMenu(this.buildContextMenu())
+    })
     // Left click opens the app directly; the context menu stays on right click.
     this.tray.on('click', () => {
       this.options.openOrFocusMainWindow()
@@ -65,8 +49,34 @@ export class WindowsTrayService {
     if (!this.tray) {
       return
     }
+    this.stopLanguageListener?.()
+    this.stopLanguageListener = null
     this.tray.destroy()
     this.tray = null
+  }
+
+  private buildContextMenu(): Menu {
+    return Menu.buildFromTemplate([
+      {
+        label: translateAppText('desktop.tray.open', { appName: this.options.productName }),
+        click: () => {
+          this.options.openOrFocusMainWindow()
+        }
+      },
+      {
+        label: translateAppText('desktop.tray.openDevTools'),
+        click: () => {
+          this.openDevTools()
+        }
+      },
+      { type: 'separator' },
+      {
+        label: translateAppText('desktop.tray.quit'),
+        click: () => {
+          app.quit()
+        }
+      }
+    ])
   }
 
   private openDevTools(): void {

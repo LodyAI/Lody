@@ -1,5 +1,4 @@
 import assert from 'node:assert/strict'
-import { createPrivateKey, createPublicKey } from 'node:crypto'
 import { mkdtemp, rm } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import path from 'node:path'
@@ -11,17 +10,11 @@ export async function probeRoostRuntime(packageDir) {
   const { RoostNativeClient } = await import(
     pathToFileURL(path.join(packageDir, 'client.mjs')).href
   )
-  const seed = new Uint8Array(32).fill(17)
-  const key = createPrivateKey({
-    key: Buffer.concat([Buffer.from('302e020100300506032b657004220420', 'hex'), seed]),
-    format: 'der',
-    type: 'pkcs8'
-  })
-  const owner = createPublicKey(key).export({ format: 'der', type: 'spki' }).subarray(-32)
+  const owner = new Uint8Array(32).fill(17)
   const directory = await mkdtemp(path.join(tmpdir(), 'lody-roost-probe-'))
   const options = {
     dbPath: path.join(directory, 'history.db'),
-    seed,
+    owner,
     allowedOwners: [owner],
     clockMs: 1700000000000n,
     maxQueuedRequests: 8,

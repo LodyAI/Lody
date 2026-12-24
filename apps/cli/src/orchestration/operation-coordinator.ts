@@ -33,6 +33,7 @@ import type { Logger } from '@/utils/logger';
 import { TURN_BUDGETS } from '@/session/turn-budgets';
 
 import {
+  type BotCursorStorePort,
   getLodyOperationStorePath,
   LodyOperationStore,
   LodyOperationStoreError,
@@ -74,6 +75,8 @@ export type LodyOperationCoordinatorOptions = {
     index: number,
     signal: AbortSignal
   ) => Promise<void>;
+  listSessionMetas?: () => Promise<readonly SessionMeta[]>;
+  readBotWorkItems?: (sessionId: SessionId) => Promise<unknown>;
 };
 
 export class LodyOperationCoordinator {
@@ -433,6 +436,17 @@ export class LodyOperationCoordinator {
       })
       .catch(() => undefined);
     return recovery;
+  }
+
+  getBotCursorStore(): BotCursorStorePort | undefined {
+    return this.started && this.store ? this.store : undefined;
+  }
+
+  readBotStoreDiagnostics(coordinatorSessionId: SessionId) {
+    if (!this.started || !this.store) {
+      return { cursors: [], operations: [] };
+    }
+    return this.store.readBotStoreDiagnostics(coordinatorSessionId);
   }
 
   wake(reason: string): Promise<void> {

@@ -677,22 +677,48 @@ export interface HostKekUnwrapResult {{
 }}
 
 export interface HostPasskeyAssertParams {{
-  challengeB64: string;
-  rpId: string;
+  challengeB64?: string;
+  rpId?: string;
   allowCredentialIdsB64?: string[];
+  mode?: string;
+  userHandleB64?: string;
+  userName?: string;
+  prfInputB64?: string;
+  excludeCredentialIdsB64?: string[];
 }}
 
 export interface HostPasskeyAssertResult {{
-  assertionB64: string;
+  assertionB64?: string;
+  available?: boolean;
+  defaultLabel?: string;
+  cancelled?: boolean;
+  credentialIdB64?: string;
+  userHandleB64?: string;
+  userVerified?: boolean;
+  prfEnabled?: boolean;
+  prfOutputB64?: string;
+}}
+
+export interface HostRecoveryFileDialogParams {{
+  mode: string;
+  defaultPath?: string;
+}}
+
+export interface HostRecoveryFileDialogResult {{
+  canceled: boolean;
+  filePath?: string;
 }}
 
 export interface HostAuthTokenParams {{
   serverId: string;
   forceRefresh?: boolean;
+  targetOrigin?: string;
+  credentialKind?: string;
 }}
 
 export interface HostAuthTokenResult {{
   token?: string;
+  userId?: string;
   expiresAtEpochMs?: number;
 }}
 
@@ -719,6 +745,7 @@ export interface ProfileSwitchResult {{
 export interface DaemonStartParams {{
   workspaceId?: string;
   readOnlyOffline?: boolean;
+  accountId?: string;
 }}
 
 export interface DaemonStopParams {{
@@ -1118,7 +1145,8 @@ import type {{
   DaemonStartParams, DaemonStatusParams, DaemonStatusResult, DaemonStopParams, DaemonStopResult,
   HostAuthTokenParams, HostAuthTokenResult, HostKekUnwrapParams, HostKekUnwrapResult,
   HostKekWrapParams, HostKekWrapResult, HostPasskeyAssertParams, HostPasskeyAssertResult,
-  HostPreemptedNotification, ProfileSwitchParams, ProfileSwitchResult,
+  HostPreemptedNotification, HostRecoveryFileDialogParams, HostRecoveryFileDialogResult,
+  ProfileSwitchParams, ProfileSwitchResult,
   RecentDiagnosticEvent, RunnerMintTokenParams, RunnerMintTokenResult,
   ServerShutdownParams, ServerShutdownResult, SyncLogFileEntry,
   UiMintTokenParams, UiMintTokenResult,
@@ -1665,13 +1693,45 @@ fn host_defs() -> Map<String, Value> {
                 ("challengeB64", str_schema()),
                 ("rpId", str_schema()),
                 ("allowCredentialIdsB64", arr_schema(str_schema())),
+                ("mode", str_schema()),
+                ("userHandleB64", str_schema()),
+                ("userName", str_schema()),
+                ("prfInputB64", str_schema()),
+                ("excludeCredentialIdsB64", arr_schema(str_schema())),
             ],
-            vec!["challengeB64", "rpId"],
+            vec![],
         ),
     );
     m.insert(
         "HostPasskeyAssertResult".to_string(),
-        obj_schema(vec![("assertionB64", str_schema())], vec!["assertionB64"]),
+        obj_schema(
+            vec![
+                ("assertionB64", str_schema()),
+                ("available", bool_schema()),
+                ("defaultLabel", str_schema()),
+                ("cancelled", bool_schema()),
+                ("credentialIdB64", str_schema()),
+                ("userHandleB64", str_schema()),
+                ("userVerified", bool_schema()),
+                ("prfEnabled", bool_schema()),
+                ("prfOutputB64", str_schema()),
+            ],
+            vec![],
+        ),
+    );
+    m.insert(
+        "HostRecoveryFileDialogParams".to_string(),
+        obj_schema(
+            vec![("mode", str_schema()), ("defaultPath", str_schema())],
+            vec!["mode"],
+        ),
+    );
+    m.insert(
+        "HostRecoveryFileDialogResult".to_string(),
+        obj_schema(
+            vec![("canceled", bool_schema()), ("filePath", str_schema())],
+            vec!["canceled"],
+        ),
     );
     m.insert(
         "HostAuthTokenParams".to_string(),
@@ -1728,6 +1788,7 @@ fn host_defs() -> Map<String, Value> {
             vec![
                 ("workspaceId", str_schema()),
                 ("readOnlyOffline", bool_schema()),
+                ("accountId", str_schema()),
             ],
             vec![],
         ),

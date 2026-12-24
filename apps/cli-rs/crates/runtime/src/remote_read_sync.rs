@@ -53,26 +53,35 @@ impl DaemonRuntime {
         let dp = self.data_plane.clone();
 
         let join = tokio::task::spawn_blocking(move || {
-            if need_meta_lookup && let Some(dp) = dp.as_ref() {
-                match dp.read_session_meta_entry(&ws, &sid) {
-                    Ok(Some(meta))
-                        if should_skip_for_target(
-                            &local_mid,
-                            &meta.machine_id,
-                            meta.history_backend.as_deref(),
-                        ) =>
-                    {
-                        return;
-                    }
-                    Ok(Some(_)) | Ok(None) => {}
-                    Err(err) => {
-                        lody_telemetry::tracing::debug!(
-                            workspace_id = ws.0.as_str(),
-                            session_id = sid.as_str(),
-                            error = %err,
-                            "remote session metadata lookup failed before on-demand read sync"
-                        );
-                        return;
+            if let Some(dp) = dp.as_ref() {
+                if dp
+                    .is_meta_doc_deleted(&ws, &format!("session-{sid}"))
+                    .unwrap_or(false)
+                {
+                    return;
+                }
+                if need_meta_lookup {
+                    match dp.read_session_meta_entry(&ws, &sid) {
+                        Ok(Some(meta))
+                            if meta.is_deleted
+                                || should_skip_for_target(
+                                    &local_mid,
+                                    &meta.machine_id,
+                                    meta.history_backend.as_deref(),
+                                ) =>
+                        {
+                            return;
+                        }
+                        Ok(Some(_)) | Ok(None) => {}
+                        Err(err) => {
+                            lody_telemetry::tracing::debug!(
+                                workspace_id = ws.0.as_str(),
+                                session_id = sid.as_str(),
+                                error = %err,
+                                "remote session metadata lookup failed before on-demand read sync"
+                            );
+                            return;
+                        }
                     }
                 }
             }
@@ -121,7 +130,14 @@ impl DaemonRuntime {
         };
         let ws = workspace_id.clone();
         let sid = trimmed_sid.to_string();
+        let dp = self.data_plane.clone();
         let join = tokio::task::spawn_blocking(move || {
+            if dp.as_ref().is_some_and(|dp| {
+                dp.is_meta_doc_deleted(&ws, &format!("session-{sid}"))
+                    .unwrap_or(false)
+            }) {
+                return;
+            }
             let room = DataPlaneRoom::RoostStream {
                 session_id: sid.clone(),
             };

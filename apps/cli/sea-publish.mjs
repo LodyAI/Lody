@@ -14,6 +14,77 @@ export const platforms = [
   'win32-x64',
 ];
 const digest = (b) => createHash('sha256').update(b).digest('hex');
+const hex = (value, length) =>
+  typeof value === 'string' && new RegExp(`^[a-f0-9]{${length}}$`).test(value);
+const hasExactKeys = (value, keys) =>
+  value !== null &&
+  typeof value === 'object' &&
+  !Array.isArray(value) &&
+  Object.keys(value).sort().join() === [...keys].sort().join();
+
+/**
+ * What differs between the managed Node daemon and the experimental Rust daemon: the platform
+ * matrix, distribution and channels, the frozen manifest shape, and which files it freezes.
+ * `validate` throws unless the manifest matches the identity being published.
+ */
+export const nodeDaemonProfile = {
+  platforms,
+  channels: ['stable', 'next', 'nightly'],
+  distribution: (channel) => (channel === 'next' ? 'lody-cloud-next-daemon' : 'lody-cloud-daemon'),
+  validate(manifest, { source, version, channel, platform }) {
+    if (
+      manifest.format !== 1 ||
+      manifest.product !== 'lody-cloud' ||
+      manifest.distribution !== this.distribution(channel) ||
+      manifest.source !== source ||
+      manifest.version !== version ||
+      manifest.channel !== channel ||
+      manifest.platform !== platform ||
+      manifest.serviceProtocol !== 1 ||
+      manifest.dataFormat !== 1
+    )
+      throw new Error('Frozen daemon identity mismatch');
+  },
+  artifacts: (manifest) => [manifest.capsule, manifest.node],
+};
+export const rustPlatforms = ['darwin-arm64', 'darwin-x64', 'linux-arm64', 'linux-x64'];
+/** The strict `RustDaemonReleaseSchema` of `@lody/shared`, which the installer route also enforces. */
+export const rustDaemonProfile = {
+  platforms: rustPlatforms,
+  channels: ['nightly'],
+  distribution: () => 'lody-rs-daemon',
+  validate(manifest, { source, version, channel, platform }) {
+    const binary = manifest.binary;
+    if (
+      !hasExactKeys(manifest, [
+        'format',
+        'product',
+        'distribution',
+        'version',
+        'channel',
+        'platform',
+        'source',
+        'binary',
+      ]) ||
+      !hasExactKeys(binary, ['file', 'sha256', 'size', 'contentSha256', 'contentSize']) ||
+      manifest.format !== 1 ||
+      manifest.product !== 'lody-cloud' ||
+      manifest.distribution !== this.distribution(channel) ||
+      manifest.source !== source ||
+      manifest.version !== version ||
+      manifest.channel !== channel ||
+      manifest.platform !== platform ||
+      binary.file !== 'lody.gz' ||
+      !hex(binary.sha256, 64) ||
+      !hex(binary.contentSha256, 64) ||
+      !Number.isSafeInteger(binary.size) ||
+      binary.size < 1 ||
+      binary.size > 512 * 1024 * 1024
+    )
+      throw new Error('Frozen daemon identity mismatch');
+  },
+  artifacts: (manifest) => [manifest.binary],
+};
 function order(a, b) {
   const parse = (value) => {
     const m = /^(\d+)\.(\d+)\.(\d+)(?:-([0-9A-Za-z.-]+))?$/.exec(value);
@@ -39,28 +110,24 @@ function order(a, b) {
   return 0;
 }
 /** Store writes are conditional; a failed platform upload never advances a channel. */
-export async function publishDaemonRelease({ directory, source, version, channel, store }) {
+export async function publishDaemonRelease({
+  directory,
+  source,
+  version,
+  channel,
+  store,
+  profile = nodeDaemonProfile,
+}) {
+  if (!profile.channels.includes(channel)) throw new Error('Invalid publish identity');
   const staged = [];
-  for (const platform of platforms) {
+  for (const platform of profile.platforms) {
     const dir = path.join(directory, platform),
       raw = fs.readFileSync(path.join(dir, 'manifest.json'));
     const manifest = JSON.parse(raw);
-    if (
-      manifest.format !== 1 ||
-      manifest.product !== 'lody-cloud' ||
-      manifest.distribution !==
-        (channel === 'next' ? 'lody-cloud-next-daemon' : 'lody-cloud-daemon') ||
-      manifest.source !== source ||
-      manifest.version !== version ||
-      manifest.channel !== channel ||
-      manifest.platform !== platform ||
-      manifest.serviceProtocol !== 1 ||
-      manifest.dataFormat !== 1
-    )
-      throw new Error('Frozen daemon identity mismatch');
+    profile.validate(manifest, { source, version, channel, platform });
     const prefix = `runtimes/${manifest.distribution}/${version}/${platform}`;
     const artifacts = [];
-    for (const artifact of [manifest.capsule, manifest.node]) {
+    for (const artifact of profile.artifacts(manifest)) {
       if (!/^[a-zA-Z0-9_-]+\.gz$/.test(artifact.file)) throw new Error('Invalid artifact name');
       const bytes = fs.readFileSync(path.join(dir, artifact.file));
       if (bytes.length !== artifact.size || digest(bytes) !== artifact.sha256)
@@ -117,8 +184,12 @@ if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) 
   const directory = path.resolve(process.argv[2]),
     source = process.env.LODY_DAEMON_SOURCE_SHA,
     version = process.env.LODY_DAEMON_VERSION,
-    channel = process.env.LODY_DAEMON_CHANNEL;
-  if (!/^[a-f0-9]{40}$/.test(source ?? '') || !['stable', 'next', 'nightly'].includes(channel))
+    channel = process.env.LODY_DAEMON_CHANNEL,
+    runtimeFlag = process.argv.indexOf('--runtime'),
+    runtime = runtimeFlag === -1 ? 'node' : process.argv[runtimeFlag + 1],
+    profile = { node: nodeDaemonProfile, rust: rustDaemonProfile }[runtime];
+  if (!profile) throw new Error('Unsupported runtime');
+  if (!/^[a-f0-9]{40}$/.test(source ?? '') || !profile.channels.includes(channel))
     throw new Error('Invalid publish identity');
   const bucket = process.env.R2_RUNTIME_BUCKET,
     account = process.env.R2_ACCOUNT_ID;
@@ -175,7 +246,7 @@ if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) 
     },
   };
   try {
-    await publishDaemonRelease({ directory, source, version, channel, store });
+    await publishDaemonRelease({ directory, source, version, channel, store, profile });
   } finally {
     fs.rmSync(temp, { recursive: true, force: true });
   }

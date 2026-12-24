@@ -64,14 +64,14 @@ catalogs:
       specifier: 0.6.0
       version: 0.6.0
     '@loro-dev/loro-repo-client':
-      specifier: 0.2.0-next.11
-      version: 0.2.0-next.11
+      specifier: 0.3.0
+      version: 0.3.0
     '@loro-dev/loro-repo-engine':
-      specifier: 0.2.0-next.11
-      version: 0.2.0-next.11
+      specifier: 0.3.0
+      version: 0.3.0
     '@loro-dev/roost':
-      specifier: 0.4.0
-      version: 0.4.0
+      specifier: 0.5.0
+      version: 0.5.0
     '@loro-dev/streams-client':
       specifier: 0.17.2
       version: 0.17.2
@@ -214,7 +214,7 @@ patchedDependencies:
     hash: 8612b888268c5005fef076aaaf07e990520f59477a48a755d63a93eb4a58cda1
     path: patches/@lobehub__streamdown@1.4.0.patch
   '@loro-dev/streams-client@0.17.2':
-    hash: d8716f97c8cd0197bc1a782c3ce441a4e53d31444d37e5ceaddafe0813ddab01
+    hash: 7fd4997684f14a8256d1100894f397a7298aed1e99105a210a3a2ceb5549bc73
     path: patches/@loro-dev__streams-client@0.17.2.patch
   '@loro-dev/streams-crdt@0.26.2':
     hash: a019e3e184e7350c85b78adda50aa8d1b88074368ad216ec1c75c943e507a777
@@ -301,19 +301,19 @@ importers:
         version: 4.0.2(effect@4.0.2)
       '@loro-dev/loro-repo-engine':
         specifier: 'catalog:'
-        version: 0.2.0-next.11
+        version: 0.3.0
       '@loro-dev/roost-node':
-        specifier: 0.4.0
-        version: 0.4.0
+        specifier: 0.5.0
+        version: 0.5.0
       '@lydell/node-pty':
         specifier: 1.2.0-beta.14
         version: 1.2.0-beta.14
       '@sorbetai/acp':
-        specifier: 0.1.0-alpha.49
-        version: 0.1.0-alpha.49(@aws-sdk/credential-provider-node@3.972.97)(@earendil-works/pi-coding-agent@1.6.0(@aws-sdk/credential-provider-node@3.972.97)(@modelcontextprotocol/sdk@1.29.0(zod@4.6.7))(@smithy/signature-v4@5.7.5)(google-auth-library@10.9.1)(ws@8.19.0)(zod@4.6.7))(@earendil-works/pi-tui@1.6.0)(@modelcontextprotocol/server@2.0.0)(@smithy/signature-v4@5.7.5)(google-auth-library@10.9.1)(ws@8.19.0)
+        specifier: 0.1.0-alpha.50
+        version: 0.1.0-alpha.50(@aws-sdk/credential-provider-node@3.972.97)(@earendil-works/pi-coding-agent@1.6.0(@aws-sdk/credential-provider-node@3.972.97)(@modelcontextprotocol/sdk@1.29.0(zod@4.6.7))(@smithy/signature-v4@5.7.5)(google-auth-library@10.9.1)(ws@8.19.0)(zod@4.6.7))(@earendil-works/pi-tui@1.6.0)(@modelcontextprotocol/server@2.0.0)(@smithy/signature-v4@5.7.5)(google-auth-library@10.9.1)(ws@8.19.0)
       '@sorbetai/control':
-        specifier: 0.1.0-alpha.49
-        version: 0.1.0-alpha.49(@aws-sdk/credential-provider-node@3.972.97)(@modelcontextprotocol/sdk@1.29.0(zod@4.6.7))(@smithy/signature-v4@5.7.5)(google-auth-library@10.9.1)(undici@6.29.2)(ws@8.19.0)(zod@4.6.7)
+        specifier: 0.1.0-alpha.50
+        version: 0.1.0-alpha.50(@aws-sdk/credential-provider-node@3.972.97)(@modelcontextprotocol/sdk@1.29.0(zod@4.6.7))(@smithy/signature-v4@5.7.5)(google-auth-library@10.9.1)(undici@6.29.2)(ws@8.19.0)(zod@4.6.7)
       better-sqlite3:
         specifier: 'catalog:'
         version: 13.0.3
@@ -389,16 +389,16 @@ importers:
         version: 0.5.0
       '@loro-dev/loro-repo-client':
         specifier: 'catalog:'
-        version: 0.2.0-next.11(loro-crdt@1.21.1)
+        version: 0.3.0(loro-crdt@1.21.1)
       '@loro-dev/roost':
         specifier: 'catalog:'
-        version: 0.4.0(effect@4.0.2)
+        version: 0.5.0(effect@4.0.2)
       '@loro-dev/sqlite-riverrun':
         specifier: 0.5.0
         version: 0.5.0
       '@loro-dev/streams-client':
         specifier: 'catalog:'
-        version: 0.17.2(patch_hash=d8716f97c8cd0197bc1a782c3ce441a4e53d31444d37e5ceaddafe0813ddab01)(effect@4.0.2)
+        version: 0.17.2(patch_hash=7fd4997684f14a8256d1100894f397a7298aed1e99105a210a3a2ceb5549bc73)(effect@4.0.2)
       '@loro-dev/streams-crdt':
         specifier: 'catalog:'
         version: 0.26.2(patch_hash=a019e3e184e7350c85b78adda50aa8d1b88074368ad216ec1c75c943e507a777)(@loro-dev/flock-wasm@0.5.0)(effect@4.0.2)(loro-crdt@1.21.1)
@@ -778,6 +778,9 @@ importers:
       prettier:
         specifier: ^3.7.4
         version: 3.8.1
+      react-i18next:
+        specifier: ^15.6.0
+        version: 15.7.4(i18next@25.8.4(typescript@5.9.3))(react-dom@19.2.0(react@19.2.0))(react@19.2.0)(typescript@5.9.3)
       semver:
         specifier: ^7.7.4
         version: 7.8.5
@@ -1029,8 +1032,8 @@ importers:
         specifier: 2.12.0
         version: 2.12.0(@modelcontextprotocol/server@2.0.0)(zod@4.6.7)
       '@anthropic-ai/claude-agent-sdk':
-        specifier: 0.3.341
-        version: 0.3.341(@anthropic-ai/sdk@1.15.0(zod@4.6.7))(@modelcontextprotocol/sdk@1.32.2(zod@4.6.7))(zod@4.6.7)
+        specifier: 0.3.354
+        version: 0.3.354(@anthropic-ai/sdk@1.15.0(zod@4.6.7))(@modelcontextprotocol/sdk@1.32.2(zod@4.6.7))(zod@4.6.7)
       acp-extension-core:
         specifier: workspace:*
         version: link:../acp-extension-core
@@ -1093,8 +1096,8 @@ importers:
         specifier: ~2.14.0
         version: 2.14.0(zod@4.6.7)
       '@openai/codex':
-        specifier: 0.177.3
-        version: 0.177.3
+        specifier: 0.179.0
+        version: 0.179.0
       acp-extension-core:
         specifier: workspace:*
         version: link:../acp-extension-core
@@ -1523,10 +1526,10 @@ importers:
         version: 0.5.0
       '@loro-dev/roost':
         specifier: 'catalog:'
-        version: 0.4.0(effect@4.0.2)
+        version: 0.5.0(effect@4.0.2)
       '@loro-dev/streams-client':
         specifier: 'catalog:'
-        version: 0.17.2(patch_hash=d8716f97c8cd0197bc1a782c3ce441a4e53d31444d37e5ceaddafe0813ddab01)(effect@4.0.2)
+        version: 0.17.2(patch_hash=7fd4997684f14a8256d1100894f397a7298aed1e99105a210a3a2ceb5549bc73)(effect@4.0.2)
       '@loro-dev/streams-crdt':
         specifier: 'catalog:'
         version: 0.26.2(patch_hash=a019e3e184e7350c85b78adda50aa8d1b88074368ad216ec1c75c943e507a777)(@loro-dev/flock-wasm@0.5.0)(effect@4.0.2)(loro-crdt@1.21.1)
@@ -2002,10 +2005,10 @@ importers:
     devDependencies:
       '@loro-dev/loro-repo-engine':
         specifier: 'catalog:'
-        version: 0.2.0-next.11
+        version: 0.3.0
       '@loro-dev/streams-client':
         specifier: 'catalog:'
-        version: 0.17.2(patch_hash=d8716f97c8cd0197bc1a782c3ce441a4e53d31444d37e5ceaddafe0813ddab01)(effect@4.0.2)
+        version: 0.17.2(patch_hash=7fd4997684f14a8256d1100894f397a7298aed1e99105a210a3a2ceb5549bc73)(effect@4.0.2)
       '@loro-dev/streams-crdt':
         specifier: 'catalog:'
         version: 0.26.2(patch_hash=a019e3e184e7350c85b78adda50aa8d1b88074368ad216ec1c75c943e507a777)(@loro-dev/flock-wasm@0.5.0)(effect@4.0.2)(loro-crdt@1.21.1)
@@ -2050,7 +2053,7 @@ importers:
         version: 0.5.0
       '@loro-dev/streams-client':
         specifier: 'catalog:'
-        version: 0.17.2(patch_hash=d8716f97c8cd0197bc1a782c3ce441a4e53d31444d37e5ceaddafe0813ddab01)(effect@4.0.2)
+        version: 0.17.2(patch_hash=7fd4997684f14a8256d1100894f397a7298aed1e99105a210a3a2ceb5549bc73)(effect@4.0.2)
       '@loro-dev/streams-crdt':
         specifier: 'catalog:'
         version: 0.26.2(patch_hash=a019e3e184e7350c85b78adda50aa8d1b88074368ad216ec1c75c943e507a777)(@loro-dev/flock-wasm@0.5.0)(effect@4.0.2)(loro-crdt@1.21.1)
@@ -2177,7 +2180,7 @@ importers:
         version: link:../shared
       '@loro-dev/streams-client':
         specifier: 'catalog:'
-        version: 0.17.2(patch_hash=d8716f97c8cd0197bc1a782c3ce441a4e53d31444d37e5ceaddafe0813ddab01)(effect@4.0.2)
+        version: 0.17.2(patch_hash=7fd4997684f14a8256d1100894f397a7298aed1e99105a210a3a2ceb5549bc73)(effect@4.0.2)
       '@noble/hashes':
         specifier: 2.2.0
         version: 2.2.0
@@ -2260,13 +2263,13 @@ importers:
         version: 4.0.2(effect@4.0.2)
       '@loro-dev/loro-repo-client':
         specifier: 'catalog:'
-        version: 0.2.0-next.11(loro-crdt@1.21.1)
+        version: 0.3.0(loro-crdt@1.21.1)
       '@loro-dev/roost':
         specifier: 'catalog:'
-        version: 0.4.0(effect@4.0.2)
+        version: 0.5.0(effect@4.0.2)
       '@loro-dev/streams-client':
         specifier: 'catalog:'
-        version: 0.17.2(patch_hash=d8716f97c8cd0197bc1a782c3ce441a4e53d31444d37e5ceaddafe0813ddab01)(effect@4.0.2)
+        version: 0.17.2(patch_hash=7fd4997684f14a8256d1100894f397a7298aed1e99105a210a3a2ceb5549bc73)(effect@4.0.2)
       '@loro-dev/streams-crdt':
         specifier: 'catalog:'
         version: 0.26.2(patch_hash=a019e3e184e7350c85b78adda50aa8d1b88074368ad216ec1c75c943e507a777)(@loro-dev/flock-wasm@0.5.0)(effect@4.0.2)(loro-crdt@1.21.1)
@@ -2324,7 +2327,7 @@ importers:
         version: 0.5.0
       '@loro-dev/loro-repo-engine':
         specifier: 'catalog:'
-        version: 0.2.0-next.11
+        version: 0.3.0
       '@loro-dev/sqlite-riverrun':
         specifier: 0.5.0
         version: 0.5.0
@@ -2652,8 +2655,8 @@ packages:
     cpu: [arm64]
     os: [darwin]
 
-  '@anthropic-ai/claude-agent-sdk-darwin-arm64@0.3.341':
-    resolution: {integrity: sha512-xzdnjz29WjJ1CU2i7RC+CPD1bc2nATAm1nh1hSt+nRJCAFVlf/L9dmdqecDcuAvne0K2jEi1fCoD1adKdPZbfA==}
+  '@anthropic-ai/claude-agent-sdk-darwin-arm64@0.3.354':
+    resolution: {integrity: sha512-wk7N+gGWy1ffNljaoHDk6VVg+xypvHz9mzkL7xy23hv6Ihs3cGQOpxGV4Gy0lwUqhKaMtLRrIuTC6QtNHhVkCg==}
     cpu: [arm64]
     os: [darwin]
 
@@ -2662,8 +2665,8 @@ packages:
     cpu: [x64]
     os: [darwin]
 
-  '@anthropic-ai/claude-agent-sdk-darwin-x64@0.3.341':
-    resolution: {integrity: sha512-uaMBwPYFIiRCYeiIaolBzhT5SasTlkyY8Hq+zGpSBAA/ldwWmHzfgGjmDpQB+Kd8Syk5aRD6BEcL+syYb6YD5A==}
+  '@anthropic-ai/claude-agent-sdk-darwin-x64@0.3.354':
+    resolution: {integrity: sha512-AnSG2VDpYaln3RvUsIUnSxd1iyqhGTw5qqrjRWZE+6Dr4crwUN1kWs257Ms3q18Rm5CZPUsLsvMiV/YdOaQROw==}
     cpu: [x64]
     os: [darwin]
 
@@ -2673,8 +2676,8 @@ packages:
     os: [linux]
     libc: [musl]
 
-  '@anthropic-ai/claude-agent-sdk-linux-arm64-musl@0.3.341':
-    resolution: {integrity: sha512-J1e+hvtVhjlmQA4Qo/JBitSJE9+C+M0IrdENMBDO6aXLScZIfVPNUTHxycG0y9gC99ndTsBjLg8h3+y77OeuHg==}
+  '@anthropic-ai/claude-agent-sdk-linux-arm64-musl@0.3.354':
+    resolution: {integrity: sha512-y8TI9C+SwNGHyRB3Qu5zl7ZYVywEI2MvZ5vIMU9Z10ouHe1myv53xULm6S0Gx2nBL45uDm2HnSJnuFllOf7Bfw==}
     cpu: [arm64]
     os: [linux]
     libc: [musl]
@@ -2685,8 +2688,8 @@ packages:
     os: [linux]
     libc: [glibc]
 
-  '@anthropic-ai/claude-agent-sdk-linux-arm64@0.3.341':
-    resolution: {integrity: sha512-Pj2ntKiZLCmIDHeppt8syvGvOEAGpVA3Us3T1AGgzX/gz/LYmBmMfs4buCVoK0+CKWv8kxTvMWfFYamVEkHFXg==}
+  '@anthropic-ai/claude-agent-sdk-linux-arm64@0.3.354':
+    resolution: {integrity: sha512-Jf20shB1/oHkBsJxtcLTNuQuHt70Fs6qiOXZNt7AaEII2V6Yiws4s2ImpP6BeuAqSi6AGtMcVbdfAwKps3qjhQ==}
     cpu: [arm64]
     os: [linux]
     libc: [glibc]
@@ -2697,8 +2700,8 @@ packages:
     os: [linux]
     libc: [musl]
 
-  '@anthropic-ai/claude-agent-sdk-linux-x64-musl@0.3.341':
-    resolution: {integrity: sha512-SCXiZmPb2gY1x/e6mdfwZJfEKO/enbzxVYdXORopsnoOzqka0l2psscvNykgeP1oVF1jqcyGV42vJqjZZBB/7g==}
+  '@anthropic-ai/claude-agent-sdk-linux-x64-musl@0.3.354':
+    resolution: {integrity: sha512-v/H/kO83tvpiTSFxfboDSGDXUmZWmVANSrurmtl6htG/sgZb+B+ARYWVLOOsYYC98Flae6/H2oSYh9pd+PRG9w==}
     cpu: [x64]
     os: [linux]
     libc: [musl]
@@ -2709,8 +2712,8 @@ packages:
     os: [linux]
     libc: [glibc]
 
-  '@anthropic-ai/claude-agent-sdk-linux-x64@0.3.341':
-    resolution: {integrity: sha512-7gEHGizE/TRsx8PBGa3IPx0ix+ClA57l/dBkz1SPRvJHsvTZE5ShvmGuyro2uHxgjh3nNZn2/BK4Y+LvwaOdfA==}
+  '@anthropic-ai/claude-agent-sdk-linux-x64@0.3.354':
+    resolution: {integrity: sha512-Dv0LNd5ZGu7gWVYJfYfEvtZjcem+LZMc729cNMt3HazWuWOXDqkyTQ/j87IGvnTmf1CCe8P6T8AN1CRTREClcA==}
     cpu: [x64]
     os: [linux]
     libc: [glibc]
@@ -2720,8 +2723,8 @@ packages:
     cpu: [arm64]
     os: [win32]
 
-  '@anthropic-ai/claude-agent-sdk-win32-arm64@0.3.341':
-    resolution: {integrity: sha512-z3ONvvWfg4uaSPe5CcKNCniHmVFm0NGSq8qHUnU79F/Ttai+ix8Ulf/cOkXc/e/Djz3C9UHscBSd7a9KpKN0iA==}
+  '@anthropic-ai/claude-agent-sdk-win32-arm64@0.3.354':
+    resolution: {integrity: sha512-yFTNZfFXyfBL35i9FXCGcNt0qM9SFn3Tr8n5W9x0WLFLzkW01uKY3Gzua1xYjNaMxP2fwlPDV8QwMRcKd3eIhw==}
     cpu: [arm64]
     os: [win32]
 
@@ -2730,8 +2733,8 @@ packages:
     cpu: [x64]
     os: [win32]
 
-  '@anthropic-ai/claude-agent-sdk-win32-x64@0.3.341':
-    resolution: {integrity: sha512-LGc6CqAV49LhmV0BV/SexiuL8CQ0p+vSgytQnHsQm1W+hCbtK/n6UnW3R9oc+48h11tg2ssZEgiY94YvgcwyFw==}
+  '@anthropic-ai/claude-agent-sdk-win32-x64@0.3.354':
+    resolution: {integrity: sha512-GXK/g8HwsoCE/Hf8I3tzsgkxWW4h8izS6FE2VH+qesuVJzNT6JicEahGpE+ukP5dROIsFJFBQFmI+MExmR378g==}
     cpu: [x64]
     os: [win32]
 
@@ -2743,8 +2746,8 @@ packages:
       '@modelcontextprotocol/sdk': ^1.29.0
       zod: 4.6.7
 
-  '@anthropic-ai/claude-agent-sdk@0.3.341':
-    resolution: {integrity: sha512-9GtZkaI4F8a9l9PwbpVuVge9APCz60EfLYSHCeVH8QaBq9WYtvPlLRasBFqTrD7MetGCnQQgf0uuHCaFA0n4nA==}
+  '@anthropic-ai/claude-agent-sdk@0.3.354':
+    resolution: {integrity: sha512-9lk05vJUrtQyb0O/iGxMuKXc6gOdb0oeqO1VJ5KlahWN9gez7NziMxHI4ktzptQLwPZ2GknYTCNRd4CC4BWeKg==}
     engines: {node: '>=18.14.0'}
     peerDependencies:
       '@anthropic-ai/sdk': '>=0.93.0'
@@ -3016,11 +3019,6 @@ packages:
   '@babel/helpers@7.29.7':
     resolution: {integrity: sha512-1k2lAGRMfHTcwuNYcCNUmaUffmQv8KWMfh2iJUUeRlwlwH4FdNG7mfPI10NPfLHJFThE4Tyr4mv7kTNZOiPuBg==}
     engines: {node: '>=6.9.0'}
-
-  '@babel/parser@7.29.14':
-    resolution: {integrity: sha512-VL220vXuyO2z3rNIQwY7ftj9UwpqOt+33sH+sBWkOekbsSR2g7EEMnOx24ZlCH0xOA3DM/33SifVFGbnJD8r/w==}
-    engines: {node: '>=6.0.0'}
-    hasBin: true
 
   '@babel/parser@7.29.20':
     resolution: {integrity: sha512-hp/uLQa2Si2A8J2gOh0q6rWHuJq3krhqPS9NiTUKj4VNZrnvNd+Dicy+Ot0uJTVKc63XLZnny0Rg9KdUZLvHKQ==}
@@ -4971,8 +4969,8 @@ packages:
     resolution: {integrity: sha512-0hrjuGGF+PbUWEx50L2/mfVdJ1fpXZiaorD+O3tKrj912eyEHZiA21/XfkD8sU6BXGLYZ9SEsEkt2OmX7eUXNw==}
     engines: {node: '>=18'}
 
-  '@loro-dev/json-patch@0.2.0-next.11':
-    resolution: {integrity: sha512-HGXvvAMj4924X0foBq/W46bM31UQP38mK5ijnwi76ZWKW+bHPS+F5uhTDk8R8uAw2nLtSgXOlTDB8d6QTdqu3Q==}
+  '@loro-dev/json-patch@0.3.0':
+    resolution: {integrity: sha512-OMZROYkvrvlOBc4V8Dug/3AgJNRG7GEjKRLBoqWxlCBtQBK92qf2eVRemL50F7l0PA8dN13C412krCJPkvHbWA==}
     engines: {node: '>=20'}
     peerDependencies:
       loro-crdt: '>=1.17.0'
@@ -4985,91 +4983,91 @@ packages:
     engines: {node: '>=22'}
     hasBin: true
 
-  '@loro-dev/loro-repo-client@0.2.0-next.11':
-    resolution: {integrity: sha512-GAg1w4ZtseeT5FfWbKqEfJLMDW4wCoCY5WaNEt/V3BDJ3oyBuIGJO/IR36xm5Yrt8z6is0Fn//WAgEuM4l0Y5Q==}
+  '@loro-dev/loro-repo-client@0.3.0':
+    resolution: {integrity: sha512-56pRFh8cAvM1vsLgkMd2NPVBliwnKgynRC9edaxHRDNuQ6rGQj9zGFeN1eQEraGyXn3RxS2RbcqeL4O235Rk8Q==}
     engines: {node: '>=20'}
 
-  '@loro-dev/loro-repo-engine-darwin-arm64@0.2.0-next.11':
-    resolution: {integrity: sha512-uEMhmU++kXbQ33D1WgCtJy1YFXy1OXAYNRaG7HZpxEr0SdTYw6dQLfdKyJBERW4o1SKddQlVP/vCBHh6IfyNEw==}
+  '@loro-dev/loro-repo-engine-darwin-arm64@0.3.0':
+    resolution: {integrity: sha512-dd545R6yqlpztYoOqSRtMEj4QrTgiu1WErbFcMzWiNgPbASu3+jIdV4r7MGlRgDZH4Hj+G7qduofBkQsE70EUQ==}
     cpu: [arm64]
     os: [darwin]
 
-  '@loro-dev/loro-repo-engine-darwin-x64@0.2.0-next.11':
-    resolution: {integrity: sha512-3p//MR/+8rRYwQEQ2qRIvcmytE5Bsjyw6gjK0+GA/s4/3h3+Xwqk2r73qE5o3UPcasMin2T0xWgw/smD7og8sQ==}
+  '@loro-dev/loro-repo-engine-darwin-x64@0.3.0':
+    resolution: {integrity: sha512-63Bl0pm+Gm8rZtJARjklGg0kVk567P2b5FWBG/qX2xae8SxOxWUvl2dKvTlqm6nOmK0Tt9qT7a6PdpGx4oNjNQ==}
     cpu: [x64]
     os: [darwin]
 
-  '@loro-dev/loro-repo-engine-linux-arm64-gnu@0.2.0-next.11':
-    resolution: {integrity: sha512-P7rpIVWCMYq50RJcwYT2S592K+2gZCEgRrOeVzpX3yQ0HIwxzcOlyss+4pRuHMq0yFAnmNEHG5wzKLuj45EBrQ==}
+  '@loro-dev/loro-repo-engine-linux-arm64-gnu@0.3.0':
+    resolution: {integrity: sha512-szum2g9Go61JUKumAjQBqaRHajtN/WRvky80iOANDFe+FiKjxaCdbD2bmV5I0J8VD1prsZKFqAG12u6LwsCpfg==}
     cpu: [arm64]
     os: [linux]
     libc: [glibc]
 
-  '@loro-dev/loro-repo-engine-linux-x64-gnu@0.2.0-next.11':
-    resolution: {integrity: sha512-ecidb8gh2JlfLFPG3zuGbQ95V8AA8ru5TsSNLADa7oSlojPdlrLxtOyajWURlM3mKVi1MXkq1TxACLVZXgPDPw==}
+  '@loro-dev/loro-repo-engine-linux-x64-gnu@0.3.0':
+    resolution: {integrity: sha512-2cVhJ1Or90X4vVafc40TjZbt8oFqU79yxd2vx23fBavQ+HW+9shpDW/sQfHKfVIPAwgvZM12IemCP8bOqTwsmw==}
     cpu: [x64]
     os: [linux]
     libc: [glibc]
 
-  '@loro-dev/loro-repo-engine-win32-arm64-msvc@0.2.0-next.11':
-    resolution: {integrity: sha512-6W7WZH+9tW1CQHTKNwqtqz6W5aTDuGk5AY6HlHFXHB7+C3t/exS7wp/c+8ui3p1bOK+a/4ItlJ/En5yjLVcgwQ==}
+  '@loro-dev/loro-repo-engine-win32-arm64-msvc@0.3.0':
+    resolution: {integrity: sha512-JW4oVnHRwbNVrzJv9ZlPhLW3oM228VEc6xZoq82yhz+tmE3JRDv9aTdTBd7wIIhP9lAl7M3QfhFKv++uMUAvFg==}
     cpu: [arm64]
     os: [win32]
 
-  '@loro-dev/loro-repo-engine-win32-x64-msvc@0.2.0-next.11':
-    resolution: {integrity: sha512-jNejdhzLfFLDjnl0eKxN7OjgD30HqgAcK1N62ihgi8aXaw23clF3+w8ZcZpmeKZPg00IJIWpDMy+uMsyukNcMw==}
+  '@loro-dev/loro-repo-engine-win32-x64-msvc@0.3.0':
+    resolution: {integrity: sha512-dVLBUVDEvITjtY91HaDptPW0lQQJ33l/FsKZntKYxaw847HISyl+ZkEK9PGErKSOvlHejdDwbiVp0e9jbl9XvQ==}
     cpu: [x64]
     os: [win32]
 
-  '@loro-dev/loro-repo-engine@0.2.0-next.11':
-    resolution: {integrity: sha512-f5mdFVgDdg1+dUsEMO7Y3TBT2/rW8FK8jfh3MqOLPVsTmPbToiq1KMfF84lV1jAoqq51IubeuRSJmIHZHHVGlg==}
+  '@loro-dev/loro-repo-engine@0.3.0':
+    resolution: {integrity: sha512-bH27Uyb5L7nZ92gDJYaAc/jzLpSvR09fjxc0FwoRFporLC6XbX0L2FBVshnHoJhZAJOKa5LMfDfhP9hjLJRZEg==}
     engines: {node: '>= 20'}
     hasBin: true
 
-  '@loro-dev/roost-node-darwin-arm64@0.4.0':
-    resolution: {integrity: sha512-cmTufcVwwH7njmQfQ8haXEXZksYMrcAeK7wf6ENyUEIsPQWkDWBApCYqPFlSfQExk9GUWGxgIsbPaIhpspBORA==}
+  '@loro-dev/roost-node-darwin-arm64@0.5.0':
+    resolution: {integrity: sha512-07tVfC5Of6sfgratZHyQ1XWRlTzexEH7Ll//99CrvVe48qWl58HsjjsG4rI8mgA9bBo/rl22KO5LYNBLXVqkKQ==}
     engines: {node: '>=22.14.0'}
     cpu: [arm64]
     os: [darwin]
 
-  '@loro-dev/roost-node-darwin-x64@0.4.0':
-    resolution: {integrity: sha512-JVLQotUUSIe19s46gBWhOXRAQDh4qxPVs/gsEqcSl7EQPPXtzlcGXUxFuK+mq/m2DfdU2eatmKD0PETvu9PObQ==}
+  '@loro-dev/roost-node-darwin-x64@0.5.0':
+    resolution: {integrity: sha512-y/BePTUIfsnqIF4QBqK9c9NNv480TKyEgIetYLABv3n2Ud4Pc2VRhgxR4TO4am3OOg4Mm8F9d46eXGTqycyORw==}
     engines: {node: '>=22.14.0'}
     cpu: [x64]
     os: [darwin]
 
-  '@loro-dev/roost-node-linux-arm64-gnu@0.4.0':
-    resolution: {integrity: sha512-vDlsWGGd8jbWCZvfiOXDpxb2G4ebXRZtZrVred3dT4MMuUfYyqG8ZEIricC2W4Zs0AT/PlWnYIa2I9O4M1UvqQ==}
+  '@loro-dev/roost-node-linux-arm64-gnu@0.5.0':
+    resolution: {integrity: sha512-PS4hu5G0qRixgC2U10GZWsuSG9Ox0RbM2sXSK6B/V+d+PCpZXBEiYX7nS3zJUb94oqmQ2estQyA9yOF3EFjYjg==}
     engines: {node: '>=22.14.0'}
     cpu: [arm64]
     os: [linux]
     libc: [glibc]
 
-  '@loro-dev/roost-node-linux-x64-gnu@0.4.0':
-    resolution: {integrity: sha512-LFQXjxqnAki4lpEYIIc+o3aDk+CNNR6DCH4EPgb5GKh3snog+WmpZl5EiJxHb0gtI9Io6ACt8JjQlNb8jfaj+A==}
+  '@loro-dev/roost-node-linux-x64-gnu@0.5.0':
+    resolution: {integrity: sha512-S/cDBcJI4SfQW0Y3m52dHy+PpT5YynDi5dSubLYXCvISqYlLLYvYzpAFgr5uIiQqkZEBfB0plx1sVAc9ya38sQ==}
     engines: {node: '>=22.14.0'}
     cpu: [x64]
     os: [linux]
     libc: [glibc]
 
-  '@loro-dev/roost-node-win32-arm64-msvc@0.4.0':
-    resolution: {integrity: sha512-r93/jGa4KkjSvpFpFrieZmM3iJwM5GUrecwuYWcyX/CoNA8LUAc4+8nq/fJwlSbseoFC+QV77TT3GCTU/XZCVg==}
+  '@loro-dev/roost-node-win32-arm64-msvc@0.5.0':
+    resolution: {integrity: sha512-q3jwUenZqn9cfI0lYZjr8DEA50W/m6Xb4Ql1f78ARwCHTby6D8RHQxi0Q0C3pH5mk2quluf7Y1Um9l4ov9C9jA==}
     engines: {node: '>=22.14.0'}
     cpu: [arm64]
     os: [win32]
 
-  '@loro-dev/roost-node-win32-x64-msvc@0.4.0':
-    resolution: {integrity: sha512-MM/Yp6DoQxQG4GzNQ9UTQMDY3jds19ItmWQ6M8BWoNLDd82fxo9rljgbtT6J13s4c0TOrRglGYfshKQ4im9dZg==}
+  '@loro-dev/roost-node-win32-x64-msvc@0.5.0':
+    resolution: {integrity: sha512-Pnl8g4pCAWiOd2vpNhGWrNQOBuAscxliUnafF1D+5Fc5ZX8CFoN2o5DdxQMCCPhBtlS07Bv4M2OX3mAFE1ja9w==}
     engines: {node: '>=22.14.0'}
     cpu: [x64]
     os: [win32]
 
-  '@loro-dev/roost-node@0.4.0':
-    resolution: {integrity: sha512-UWe66WQDSdX0ZkNhBEDVYVFS/ZfTHbPwczgNnp8m32bKSDHTMOGWHRm8uHcfh2OVZgtpi+NHJOp6r6x9KfBPdA==}
+  '@loro-dev/roost-node@0.5.0':
+    resolution: {integrity: sha512-kETgLa7tGwjBd8d63r0TSDgRyOttW7cqHzoTjWjrcPEuX6wDpv4RZM++5+Q3yMxU1wGvPsQcBzwSLMV8b/IMxQ==}
     engines: {node: '>=22.14.0'}
 
-  '@loro-dev/roost@0.4.0':
-    resolution: {integrity: sha512-ZbUuUKMw1CKKN80fTX+10aiAqnWBYz48LC2qd2WvMt+6sNi+DJn0VNQZrIucJWKWhcL5lWw+u4xjrPU1rqQMyA==}
+  '@loro-dev/roost@0.5.0':
+    resolution: {integrity: sha512-9bh6rI8hOg5nOUtlijyrO6jjB961X6e/zjei5m/f4BdBJTh7CwhB554HRUnjqyMVL9+5eklDpwHJPBUu2JcTTQ==}
 
   '@loro-dev/sqlite-riverrun-darwin-arm64@0.5.0':
     resolution: {integrity: sha512-mluPCbwdkPBFeE1wtIcTBFqgJTDX/bBIuj9hakxfn4T7LOmMP/q/wjlTtmn/ha23A4HXJSG/Yd2LGb2NKP5Pcw==}
@@ -5429,43 +5427,43 @@ packages:
     resolution: {integrity: sha512-hAX0pT/73190NLqBPPWSdBVGtbY6VOhWYK3qqHqtXQ1gK7kS2yz4+ivsN07hpJ6I3aeMtKP6J6npsEKOAzuTLA==}
     engines: {node: '>=20.0'}
 
-  '@openai/codex@0.177.3':
-    resolution: {integrity: sha512-BsV11FZ+jcJCSurNPJjNBellFaer9zdc9V4U5JWDnxWuwxIyk7BiC3oVY8GSk4qF0Byewn3qf55TEDUqb98LPw==}
+  '@openai/codex@0.179.0':
+    resolution: {integrity: sha512-lLH1ba5CW1xIqlyMLUttVB/zL+TZ+z+2BpBIJ0aczOooIhiNA+XgDpPiG9PMh4XwKAxFBwl5bPeyoiICYVRtgA==}
     engines: {node: '>=16'}
     hasBin: true
 
-  '@openai/codex@0.177.3-darwin-arm64':
-    resolution: {integrity: sha512-/4rFPacshtHKmpRinmg62hWbwsz0B6Wyg9obRGdqMxrRzMMIGIgaqudqZ7mJQY2GbOa7dG251WDX8Lwq1zGEow==}
+  '@openai/codex@0.179.0-darwin-arm64':
+    resolution: {integrity: sha512-JOzMa/uSwC1HH4qnyNtWF9Mr5cwjF1ZEyC+JlahIja13aBw8K1rEKdSJhYSUddG2aprUwlaIPHAtjs8QSQjnMg==}
     engines: {node: '>=16'}
     cpu: [arm64]
     os: [darwin]
 
-  '@openai/codex@0.177.3-darwin-x64':
-    resolution: {integrity: sha512-ofzyeHvPpOqMtcl0W1pz3SqaC4mPsHNUe+w5agMqPE+ru1exL+w3JWpvoyxUCo5X/koE7LwvvWW0zbJPtVSR+A==}
+  '@openai/codex@0.179.0-darwin-x64':
+    resolution: {integrity: sha512-k0UcN5+YNcOD7MsRSP8mhhKRid82/rRrsIRgEmxRv2rm6pek7rOQVFe7uwWyCLpQPQt+H2xpKC+u1oYSHaNSkQ==}
     engines: {node: '>=16'}
     cpu: [x64]
     os: [darwin]
 
-  '@openai/codex@0.177.3-linux-arm64':
-    resolution: {integrity: sha512-UKpOueFYuSQzb9g004tLHgrGbTTBSQ9NVU5AOLxI+urQkaXayKKrEUj5SJtnmdmm8ADSboSICNIT3EUplwoXPA==}
+  '@openai/codex@0.179.0-linux-arm64':
+    resolution: {integrity: sha512-lC8ru79BqsM45MgS5GD7oRYKucRp7KrKrSPkk9WMecOZPJ2M9HQc/RAHn7kujvevS5UDQG1d+eBAExAvL9jTzg==}
     engines: {node: '>=16'}
     cpu: [arm64]
     os: [linux]
 
-  '@openai/codex@0.177.3-linux-x64':
-    resolution: {integrity: sha512-l6avzBA53njl5CfebGNa2PN/sYb7QrNMgb598P9SRgpGmemNGVrt3IeW8Ov4ZCsZdMzkoZvl897mBzR+RjzRmg==}
+  '@openai/codex@0.179.0-linux-x64':
+    resolution: {integrity: sha512-4+3scHuHLyLkwveuIEifTvBeNJq+P66Y1S/e/b6DhJ07egobs0yjfLqDt4eLgrKHqGjjZOZGPC7D6ExlGWBMqA==}
     engines: {node: '>=16'}
     cpu: [x64]
     os: [linux]
 
-  '@openai/codex@0.177.3-win32-arm64':
-    resolution: {integrity: sha512-/0eb/Kjv35phOb7KxIETUL2rSA5loqpFgf232ZvYEcsa2z5uhT0A7UiuKmfmJyFrOMDqErzPgBCPT/u8yw4GJw==}
+  '@openai/codex@0.179.0-win32-arm64':
+    resolution: {integrity: sha512-qD1noukqopmXQG7PXztLkEGFQGVZGck+AsR5wOgyzHL3nmSHzTkD58IEh1eFwHCOuj4fYcTdLDno6lqc1d51hQ==}
     engines: {node: '>=16'}
     cpu: [arm64]
     os: [win32]
 
-  '@openai/codex@0.177.3-win32-x64':
-    resolution: {integrity: sha512-g/Z110M+NO7JN0xbQlGmR5WnTWIDSmzReURfSeJ6T7SW96DLQfvYF4GWL8Bh6asHrnAIlUYHugz44W9AFswIfg==}
+  '@openai/codex@0.179.0-win32-x64':
+    resolution: {integrity: sha512-+5PWoSzczP4pq5IiBTSSyQme0kbpYBRYqKbpZ8lxkH3InEa93WlHhYEAJ/yWem1zE2/YboHeF4hgoSC8Aj+mdg==}
     engines: {node: '>=16'}
     cpu: [x64]
     os: [win32]
@@ -7453,34 +7451,34 @@ packages:
   '@so-ric/colorspace@1.1.6':
     resolution: {integrity: sha512-/KiKkpHNOBgkFJwu9sh48LkHSMYGyuTcSFK/qMBdnOAlrRJzRSXAOFB5qwzaVQuDl8wAvHVMkaASQDReTahxuw==}
 
-  '@sorbetai/acp-darwin-arm64@0.1.0-alpha.49':
-    resolution: {integrity: sha512-Ywit4LA3pzPXH+HRgHuXV9jDfiW/2vaJ8zZipGOIplpXiPrEPIj7WJ2zpp1f9XtLUyf3u4xnhTgsB7PKmOO3Gw==}
+  '@sorbetai/acp-darwin-arm64@0.1.0-alpha.50':
+    resolution: {integrity: sha512-KOLCc7nczh7dHXvxxpi67CT1UsFq67yiBU3mR3FvqooMyvlqpTjQqfHW25pGlVVv424GWfLezuRMG4HCIZ0yHQ==}
     cpu: [arm64]
     os: [darwin]
     hasBin: true
 
-  '@sorbetai/acp-darwin-x64@0.1.0-alpha.49':
-    resolution: {integrity: sha512-zWiwc5Y6KimeCH0LOURUiFwBFvtsBhomF6lbY6sNULy+XviJV0AyVOplpNFlI14OU4/iO9+xJZ+bHUgdBKzhLA==}
+  '@sorbetai/acp-darwin-x64@0.1.0-alpha.50':
+    resolution: {integrity: sha512-vssk431JAxQe+LAF6w7yU/10YkNDbtIsOrfIn0ymH8TZQ96yEl5oIedT5pIx33C7QIIM/k9HtmWFgoPfOhZNug==}
     cpu: [x64]
     os: [darwin]
     hasBin: true
 
-  '@sorbetai/acp-linux-arm64@0.1.0-alpha.49':
-    resolution: {integrity: sha512-4iG0r58UBFuEqY93gC8CT3WXhUbDpyMhndPAk7BcmfD+HkvDOuVP/8Z7G4jqVzs5orm+90pDBaK/NZKc3uk2bw==}
+  '@sorbetai/acp-linux-arm64@0.1.0-alpha.50':
+    resolution: {integrity: sha512-XW9YVtu/kb9N3XGNg4f6pmJ2DXcFvF6ZtYF5uVvRNhNtZNLpoNOgEs1I+KKb8xb5c+padLRzLKoMIzLZdURstw==}
     cpu: [arm64]
     os: [linux]
     libc: [glibc]
     hasBin: true
 
-  '@sorbetai/acp-linux-x64@0.1.0-alpha.49':
-    resolution: {integrity: sha512-SvnQ3Zvk6wwwRaY+h0OwMJkY/vo4aRrgX4s+396OQKLLm3xbmbm3H34FJ2LDn5CVWK9qeLWsbJV/QJqMyXLkBg==}
+  '@sorbetai/acp-linux-x64@0.1.0-alpha.50':
+    resolution: {integrity: sha512-BPOt/z6GfIEvNWyV9Ag8kp4uk+6btDvxxtWIGpy92YTEYtwmviExRkEj+NYHVCiJE3P9fXjNPMdMB0uVqxfGgw==}
     cpu: [x64]
     os: [linux]
     libc: [glibc]
     hasBin: true
 
-  '@sorbetai/acp@0.1.0-alpha.49':
-    resolution: {integrity: sha512-oaUxMCRbM1K3umQXFMrRu4shMB7xSQ4eHLGwKLdGD5SS/4Ih6AI56vk3GgK/agDlw588YTtUdkv7iBX6MrP8/g==}
+  '@sorbetai/acp@0.1.0-alpha.50':
+    resolution: {integrity: sha512-Sj/fsq6G8GD5BjjF3ySAGzsqSXbVIE2EwFmaq8vUykclwYgM7oCXvGALTVpErUS2Z3fdg/4UbT2T8X6wB+ZCSA==}
     engines: {node: '>=22.22.0'}
     hasBin: true
     peerDependencies:
@@ -7492,28 +7490,28 @@ packages:
       '@earendil-works/pi-tui':
         optional: true
 
-  '@sorbetai/artifacts@0.1.0-alpha.49':
-    resolution: {integrity: sha512-NsgBqm7yI5ojeb4eSmMpmW6ETLrOYFZ19uA/a7we9glZ5luf3+AsOrodMT9Tw9B/VKXFn0u6EFCB7dvkgB9mrg==}
+  '@sorbetai/artifacts@0.1.0-alpha.50':
+    resolution: {integrity: sha512-+ZG4kgnj3H18gxVqBDQtKMpwMbzBbyAQdqKpb1nf87WmpKRCRIUD1eF2kH0I2NSISuKvifj8XAJSl9mWglZ7/Q==}
 
-  '@sorbetai/context@0.1.0-alpha.49':
-    resolution: {integrity: sha512-BctMOweiMtmick96CxqnNpqtdkvZIOrNT6a+6FcKwk3MgW2dJXhnuT8B2jptXLktIVwE4ovZID9EIk9RLXMXpg==}
+  '@sorbetai/context@0.1.0-alpha.50':
+    resolution: {integrity: sha512-kgzF6lU1SPI2hLxjuDoubXYQ9brpBJEtMQW92OcRMLCxEy3BHZrnawphlawpmoNs0Az8GBJNjY9eGSbTaFAebA==}
 
-  '@sorbetai/control@0.1.0-alpha.49':
-    resolution: {integrity: sha512-arJB5kqCpMRL+dl4dwwWHfmOrMBLqDh4PAnH0Kt9VNdkAD2qnWTOuj5hEqkQigeRMbCEtCk9RuItjv7YmGahtQ==}
+  '@sorbetai/control@0.1.0-alpha.50':
+    resolution: {integrity: sha512-Cyl/WmvYYd2lwklM4EyQoUSkVXDYp00J4hnmOP06iHX2fDslExbqMk56KcpZbqKgEdprLBnLpPPpJZypY02nVQ==}
     engines: {node: '>=22.22.0'}
 
-  '@sorbetai/plugins@0.1.0-alpha.49':
-    resolution: {integrity: sha512-MDKtdYNMTyMw7R0eV9swfUmHI+SMdGWuIQEaEbhnf/Od7+hFbOdv+Hi1G4x2AXW21OjyUjiD6gcuqlfMdnf6xw==}
+  '@sorbetai/plugins@0.1.0-alpha.50':
+    resolution: {integrity: sha512-KasIfxByEVcOUX4FNGGN2vH9MPDEDGFjnlUrxJfXFA917oi4NY2+aKn0xKNGVrIZ69UX8v8u2YRmHLLwVyf4Fg==}
 
-  '@sorbetai/providers@0.1.0-alpha.49':
-    resolution: {integrity: sha512-MkAl+5mgPVb87T7fSGdwQOc+XvVVFgUd8qwKaSzSmjLauEzjdTnEqMVjcT+2Lrg5saKtsJ/qEO8I1d2iLTm4Qw==}
+  '@sorbetai/providers@0.1.0-alpha.50':
+    resolution: {integrity: sha512-5rLqjE3PzTGh18NGzAqxZSmgDZhfFBaDQAVw6936+21968oZcmlZDYBt8tvi9OPzIBZrYMKhAgMGXML6UzgSHA==}
     engines: {node: '>=22.22.0'}
 
-  '@sorbetai/runtime@0.1.0-alpha.49':
-    resolution: {integrity: sha512-AFibEiEB94pF7E4UCK+AKV/QWo5zDgEAktXY26qZZRItcNmLedscn7MaixvrI7IaIkFEIU0MjqIpuLCZlSwrKg==}
+  '@sorbetai/runtime@0.1.0-alpha.50':
+    resolution: {integrity: sha512-/U5qfOWBljQo3e1cq2gBEMgQhDpuz4ZM0MItW5y2w4d3aGVIfEpAiJkPI+bnS02GZy5ssXyRo/QjAjg3Poy9Mg==}
 
-  '@sorbetai/schema@0.1.0-alpha.49':
-    resolution: {integrity: sha512-W0lKwcNx/916JptlvPJC0kMj65460BzmVwAB4e1ZBZ6ObYYn6TrnVhjoBfKERWbZ8IZ+DG+WbDcefggyCU1xIA==}
+  '@sorbetai/schema@0.1.0-alpha.50':
+    resolution: {integrity: sha512-cIk1MkgU/N6BHhqN/4L0JmGIhdTKXtackNTXkgPSwcp82WttsIZworA5snTd1Y2XzzMZvmurJQ9Oixlf/gOsoA==}
 
   '@sqlite.org/sqlite-wasm@3.50.1-build1':
     resolution: {integrity: sha512-yH4M/SHN98NibniIwTVk6rwTJjy7n39l7zwWY3u+qsfZBGTi4lC1uEl2NDvIlkzsFtfCBvHBJJFJ1iuU3UzzEQ==}
@@ -15212,49 +15210,49 @@ snapshots:
   '@anthropic-ai/claude-agent-sdk-darwin-arm64@0.3.316':
     optional: true
 
-  '@anthropic-ai/claude-agent-sdk-darwin-arm64@0.3.341':
+  '@anthropic-ai/claude-agent-sdk-darwin-arm64@0.3.354':
     optional: true
 
   '@anthropic-ai/claude-agent-sdk-darwin-x64@0.3.316':
     optional: true
 
-  '@anthropic-ai/claude-agent-sdk-darwin-x64@0.3.341':
+  '@anthropic-ai/claude-agent-sdk-darwin-x64@0.3.354':
     optional: true
 
   '@anthropic-ai/claude-agent-sdk-linux-arm64-musl@0.3.316':
     optional: true
 
-  '@anthropic-ai/claude-agent-sdk-linux-arm64-musl@0.3.341':
+  '@anthropic-ai/claude-agent-sdk-linux-arm64-musl@0.3.354':
     optional: true
 
   '@anthropic-ai/claude-agent-sdk-linux-arm64@0.3.316':
     optional: true
 
-  '@anthropic-ai/claude-agent-sdk-linux-arm64@0.3.341':
+  '@anthropic-ai/claude-agent-sdk-linux-arm64@0.3.354':
     optional: true
 
   '@anthropic-ai/claude-agent-sdk-linux-x64-musl@0.3.316':
     optional: true
 
-  '@anthropic-ai/claude-agent-sdk-linux-x64-musl@0.3.341':
+  '@anthropic-ai/claude-agent-sdk-linux-x64-musl@0.3.354':
     optional: true
 
   '@anthropic-ai/claude-agent-sdk-linux-x64@0.3.316':
     optional: true
 
-  '@anthropic-ai/claude-agent-sdk-linux-x64@0.3.341':
+  '@anthropic-ai/claude-agent-sdk-linux-x64@0.3.354':
     optional: true
 
   '@anthropic-ai/claude-agent-sdk-win32-arm64@0.3.316':
     optional: true
 
-  '@anthropic-ai/claude-agent-sdk-win32-arm64@0.3.341':
+  '@anthropic-ai/claude-agent-sdk-win32-arm64@0.3.354':
     optional: true
 
   '@anthropic-ai/claude-agent-sdk-win32-x64@0.3.316':
     optional: true
 
-  '@anthropic-ai/claude-agent-sdk-win32-x64@0.3.341':
+  '@anthropic-ai/claude-agent-sdk-win32-x64@0.3.354':
     optional: true
 
   '@anthropic-ai/claude-agent-sdk@0.3.316(@anthropic-ai/sdk@1.15.0(zod@4.6.7))(@modelcontextprotocol/sdk@1.29.0(zod@4.6.7))(zod@4.6.7)':
@@ -15272,20 +15270,20 @@ snapshots:
       '@anthropic-ai/claude-agent-sdk-win32-arm64': 0.3.316
       '@anthropic-ai/claude-agent-sdk-win32-x64': 0.3.316
 
-  '@anthropic-ai/claude-agent-sdk@0.3.341(@anthropic-ai/sdk@1.15.0(zod@4.6.7))(@modelcontextprotocol/sdk@1.32.2(zod@4.6.7))(zod@4.6.7)':
+  '@anthropic-ai/claude-agent-sdk@0.3.354(@anthropic-ai/sdk@1.15.0(zod@4.6.7))(@modelcontextprotocol/sdk@1.32.2(zod@4.6.7))(zod@4.6.7)':
     dependencies:
       '@anthropic-ai/sdk': 1.15.0(zod@4.6.7)
       '@modelcontextprotocol/sdk': 1.32.2(zod@4.6.7)
       zod: 4.6.7
     optionalDependencies:
-      '@anthropic-ai/claude-agent-sdk-darwin-arm64': 0.3.341
-      '@anthropic-ai/claude-agent-sdk-darwin-x64': 0.3.341
-      '@anthropic-ai/claude-agent-sdk-linux-arm64': 0.3.341
-      '@anthropic-ai/claude-agent-sdk-linux-arm64-musl': 0.3.341
-      '@anthropic-ai/claude-agent-sdk-linux-x64': 0.3.341
-      '@anthropic-ai/claude-agent-sdk-linux-x64-musl': 0.3.341
-      '@anthropic-ai/claude-agent-sdk-win32-arm64': 0.3.341
-      '@anthropic-ai/claude-agent-sdk-win32-x64': 0.3.341
+      '@anthropic-ai/claude-agent-sdk-darwin-arm64': 0.3.354
+      '@anthropic-ai/claude-agent-sdk-darwin-x64': 0.3.354
+      '@anthropic-ai/claude-agent-sdk-linux-arm64': 0.3.354
+      '@anthropic-ai/claude-agent-sdk-linux-arm64-musl': 0.3.354
+      '@anthropic-ai/claude-agent-sdk-linux-x64': 0.3.354
+      '@anthropic-ai/claude-agent-sdk-linux-x64-musl': 0.3.354
+      '@anthropic-ai/claude-agent-sdk-win32-arm64': 0.3.354
+      '@anthropic-ai/claude-agent-sdk-win32-x64': 0.3.354
 
   '@anthropic-ai/sandbox-runtime@0.0.81':
     dependencies:
@@ -15593,7 +15591,7 @@ snapshots:
       '@babel/helper-compilation-targets': 7.28.6
       '@babel/helper-module-transforms': 7.28.6(@babel/core@7.29.0)
       '@babel/helpers': 7.28.6
-      '@babel/parser': 7.29.14
+      '@babel/parser': 7.29.20
       '@babel/template': 7.28.6
       '@babel/traverse': 7.29.0
       '@babel/types': 7.29.0
@@ -15628,15 +15626,15 @@ snapshots:
 
   '@babel/generator@7.29.1':
     dependencies:
-      '@babel/parser': 7.29.14
-      '@babel/types': 7.29.14
+      '@babel/parser': 7.29.20
+      '@babel/types': 7.29.20
       '@jridgewell/gen-mapping': 0.3.13
       '@jridgewell/trace-mapping': 0.3.31
       jsesc: 3.1.0
 
   '@babel/generator@7.29.8':
     dependencies:
-      '@babel/parser': 7.29.14
+      '@babel/parser': 7.29.20
       '@babel/types': 7.29.8
       '@jridgewell/gen-mapping': 0.3.13
       '@jridgewell/trace-mapping': 0.3.31
@@ -15665,7 +15663,7 @@ snapshots:
   '@babel/helper-module-imports@7.28.6':
     dependencies:
       '@babel/traverse': 7.29.0
-      '@babel/types': 7.29.14
+      '@babel/types': 7.29.20
     transitivePeerDependencies:
       - supports-color
 
@@ -15719,16 +15717,12 @@ snapshots:
   '@babel/helpers@7.28.6':
     dependencies:
       '@babel/template': 7.28.6
-      '@babel/types': 7.29.14
+      '@babel/types': 7.29.20
 
   '@babel/helpers@7.29.7':
     dependencies:
       '@babel/template': 7.29.7
       '@babel/types': 7.29.8
-
-  '@babel/parser@7.29.14':
-    dependencies:
-      '@babel/types': 7.29.14
 
   '@babel/parser@7.29.20':
     dependencies:
@@ -15775,13 +15769,13 @@ snapshots:
   '@babel/template@7.28.6':
     dependencies:
       '@babel/code-frame': 7.29.0
-      '@babel/parser': 7.29.14
+      '@babel/parser': 7.29.20
       '@babel/types': 7.29.0
 
   '@babel/template@7.29.7':
     dependencies:
       '@babel/code-frame': 7.29.7
-      '@babel/parser': 7.29.14
+      '@babel/parser': 7.29.20
       '@babel/types': 7.29.8
 
   '@babel/traverse@7.29.0':
@@ -15789,9 +15783,9 @@ snapshots:
       '@babel/code-frame': 7.29.0
       '@babel/generator': 7.29.1
       '@babel/helper-globals': 7.28.0
-      '@babel/parser': 7.29.14
+      '@babel/parser': 7.29.20
       '@babel/template': 7.28.6
-      '@babel/types': 7.29.14
+      '@babel/types': 7.29.20
       debug: 4.4.3(supports-color@11.0.0)
     transitivePeerDependencies:
       - supports-color
@@ -15801,7 +15795,7 @@ snapshots:
       '@babel/code-frame': 7.29.7
       '@babel/generator': 7.29.8
       '@babel/helper-globals': 7.29.7
-      '@babel/parser': 7.29.14
+      '@babel/parser': 7.29.20
       '@babel/template': 7.29.7
       '@babel/types': 7.29.8
       debug: 4.4.3(supports-color@11.0.0)
@@ -18042,7 +18036,7 @@ snapshots:
   '@loro-dev/flock@4.4.4':
     optional: true
 
-  '@loro-dev/json-patch@0.2.0-next.11(loro-crdt@1.21.1)':
+  '@loro-dev/json-patch@0.3.0(loro-crdt@1.21.1)':
     dependencies:
       '@msgpack/msgpack': 3.1.3
     optionalDependencies:
@@ -18055,69 +18049,69 @@ snapshots:
       js-yaml: 4.1.1
       loro-crdt: 1.21.1
 
-  '@loro-dev/loro-repo-client@0.2.0-next.11(loro-crdt@1.21.1)':
+  '@loro-dev/loro-repo-client@0.3.0(loro-crdt@1.21.1)':
     dependencies:
-      '@loro-dev/json-patch': 0.2.0-next.11(loro-crdt@1.21.1)
+      '@loro-dev/json-patch': 0.3.0(loro-crdt@1.21.1)
     transitivePeerDependencies:
       - loro-crdt
 
-  '@loro-dev/loro-repo-engine-darwin-arm64@0.2.0-next.11':
+  '@loro-dev/loro-repo-engine-darwin-arm64@0.3.0':
     optional: true
 
-  '@loro-dev/loro-repo-engine-darwin-x64@0.2.0-next.11':
+  '@loro-dev/loro-repo-engine-darwin-x64@0.3.0':
     optional: true
 
-  '@loro-dev/loro-repo-engine-linux-arm64-gnu@0.2.0-next.11':
+  '@loro-dev/loro-repo-engine-linux-arm64-gnu@0.3.0':
     optional: true
 
-  '@loro-dev/loro-repo-engine-linux-x64-gnu@0.2.0-next.11':
+  '@loro-dev/loro-repo-engine-linux-x64-gnu@0.3.0':
     optional: true
 
-  '@loro-dev/loro-repo-engine-win32-arm64-msvc@0.2.0-next.11':
+  '@loro-dev/loro-repo-engine-win32-arm64-msvc@0.3.0':
     optional: true
 
-  '@loro-dev/loro-repo-engine-win32-x64-msvc@0.2.0-next.11':
+  '@loro-dev/loro-repo-engine-win32-x64-msvc@0.3.0':
     optional: true
 
-  '@loro-dev/loro-repo-engine@0.2.0-next.11':
+  '@loro-dev/loro-repo-engine@0.3.0':
     optionalDependencies:
-      '@loro-dev/loro-repo-engine-darwin-arm64': 0.2.0-next.11
-      '@loro-dev/loro-repo-engine-darwin-x64': 0.2.0-next.11
-      '@loro-dev/loro-repo-engine-linux-arm64-gnu': 0.2.0-next.11
-      '@loro-dev/loro-repo-engine-linux-x64-gnu': 0.2.0-next.11
-      '@loro-dev/loro-repo-engine-win32-arm64-msvc': 0.2.0-next.11
-      '@loro-dev/loro-repo-engine-win32-x64-msvc': 0.2.0-next.11
+      '@loro-dev/loro-repo-engine-darwin-arm64': 0.3.0
+      '@loro-dev/loro-repo-engine-darwin-x64': 0.3.0
+      '@loro-dev/loro-repo-engine-linux-arm64-gnu': 0.3.0
+      '@loro-dev/loro-repo-engine-linux-x64-gnu': 0.3.0
+      '@loro-dev/loro-repo-engine-win32-arm64-msvc': 0.3.0
+      '@loro-dev/loro-repo-engine-win32-x64-msvc': 0.3.0
 
-  '@loro-dev/roost-node-darwin-arm64@0.4.0':
+  '@loro-dev/roost-node-darwin-arm64@0.5.0':
     optional: true
 
-  '@loro-dev/roost-node-darwin-x64@0.4.0':
+  '@loro-dev/roost-node-darwin-x64@0.5.0':
     optional: true
 
-  '@loro-dev/roost-node-linux-arm64-gnu@0.4.0':
+  '@loro-dev/roost-node-linux-arm64-gnu@0.5.0':
     optional: true
 
-  '@loro-dev/roost-node-linux-x64-gnu@0.4.0':
+  '@loro-dev/roost-node-linux-x64-gnu@0.5.0':
     optional: true
 
-  '@loro-dev/roost-node-win32-arm64-msvc@0.4.0':
+  '@loro-dev/roost-node-win32-arm64-msvc@0.5.0':
     optional: true
 
-  '@loro-dev/roost-node-win32-x64-msvc@0.4.0':
+  '@loro-dev/roost-node-win32-x64-msvc@0.5.0':
     optional: true
 
-  '@loro-dev/roost-node@0.4.0':
+  '@loro-dev/roost-node@0.5.0':
     optionalDependencies:
-      '@loro-dev/roost-node-darwin-arm64': 0.4.0
-      '@loro-dev/roost-node-darwin-x64': 0.4.0
-      '@loro-dev/roost-node-linux-arm64-gnu': 0.4.0
-      '@loro-dev/roost-node-linux-x64-gnu': 0.4.0
-      '@loro-dev/roost-node-win32-arm64-msvc': 0.4.0
-      '@loro-dev/roost-node-win32-x64-msvc': 0.4.0
+      '@loro-dev/roost-node-darwin-arm64': 0.5.0
+      '@loro-dev/roost-node-darwin-x64': 0.5.0
+      '@loro-dev/roost-node-linux-arm64-gnu': 0.5.0
+      '@loro-dev/roost-node-linux-x64-gnu': 0.5.0
+      '@loro-dev/roost-node-win32-arm64-msvc': 0.5.0
+      '@loro-dev/roost-node-win32-x64-msvc': 0.5.0
 
-  '@loro-dev/roost@0.4.0(effect@4.0.2)':
+  '@loro-dev/roost@0.5.0(effect@4.0.2)':
     dependencies:
-      '@loro-dev/streams-client': 0.17.2(patch_hash=d8716f97c8cd0197bc1a782c3ce441a4e53d31444d37e5ceaddafe0813ddab01)(effect@4.0.2)
+      '@loro-dev/streams-client': 0.17.2(patch_hash=7fd4997684f14a8256d1100894f397a7298aed1e99105a210a3a2ceb5549bc73)(effect@4.0.2)
       '@noble/curves': 2.4.0
       '@noble/hashes': 2.4.0
     transitivePeerDependencies:
@@ -18146,7 +18140,7 @@ snapshots:
       '@loro-dev/sqlite-riverrun-linux-x64-gnu': 0.5.0
       '@loro-dev/sqlite-riverrun-win32-x64': 0.5.0
 
-  '@loro-dev/streams-client@0.17.2(patch_hash=d8716f97c8cd0197bc1a782c3ce441a4e53d31444d37e5ceaddafe0813ddab01)(effect@4.0.2)':
+  '@loro-dev/streams-client@0.17.2(patch_hash=7fd4997684f14a8256d1100894f397a7298aed1e99105a210a3a2ceb5549bc73)(effect@4.0.2)':
     optionalDependencies:
       effect: 4.0.2
 
@@ -18154,7 +18148,7 @@ snapshots:
 
   '@loro-dev/streams-crdt@0.26.2(patch_hash=a019e3e184e7350c85b78adda50aa8d1b88074368ad216ec1c75c943e507a777)(@loro-dev/flock-wasm@0.5.0)(effect@4.0.2)(loro-crdt@1.21.1)':
     dependencies:
-      '@loro-dev/streams-client': 0.17.2(patch_hash=d8716f97c8cd0197bc1a782c3ce441a4e53d31444d37e5ceaddafe0813ddab01)(effect@4.0.2)
+      '@loro-dev/streams-client': 0.17.2(patch_hash=7fd4997684f14a8256d1100894f397a7298aed1e99105a210a3a2ceb5549bc73)(effect@4.0.2)
       effect: 4.0.2
     optionalDependencies:
       '@loro-dev/flock-wasm': 0.5.0
@@ -18587,31 +18581,31 @@ snapshots:
 
   '@oozcitak/util@10.0.0': {}
 
-  '@openai/codex@0.177.3':
+  '@openai/codex@0.179.0':
     optionalDependencies:
-      '@openai/codex-darwin-arm64': '@openai/codex@0.177.3-darwin-arm64'
-      '@openai/codex-darwin-x64': '@openai/codex@0.177.3-darwin-x64'
-      '@openai/codex-linux-arm64': '@openai/codex@0.177.3-linux-arm64'
-      '@openai/codex-linux-x64': '@openai/codex@0.177.3-linux-x64'
-      '@openai/codex-win32-arm64': '@openai/codex@0.177.3-win32-arm64'
-      '@openai/codex-win32-x64': '@openai/codex@0.177.3-win32-x64'
+      '@openai/codex-darwin-arm64': '@openai/codex@0.179.0-darwin-arm64'
+      '@openai/codex-darwin-x64': '@openai/codex@0.179.0-darwin-x64'
+      '@openai/codex-linux-arm64': '@openai/codex@0.179.0-linux-arm64'
+      '@openai/codex-linux-x64': '@openai/codex@0.179.0-linux-x64'
+      '@openai/codex-win32-arm64': '@openai/codex@0.179.0-win32-arm64'
+      '@openai/codex-win32-x64': '@openai/codex@0.179.0-win32-x64'
 
-  '@openai/codex@0.177.3-darwin-arm64':
+  '@openai/codex@0.179.0-darwin-arm64':
     optional: true
 
-  '@openai/codex@0.177.3-darwin-x64':
+  '@openai/codex@0.179.0-darwin-x64':
     optional: true
 
-  '@openai/codex@0.177.3-linux-arm64':
+  '@openai/codex@0.179.0-linux-arm64':
     optional: true
 
-  '@openai/codex@0.177.3-linux-x64':
+  '@openai/codex@0.179.0-linux-x64':
     optional: true
 
-  '@openai/codex@0.177.3-win32-arm64':
+  '@openai/codex@0.179.0-win32-arm64':
     optional: true
 
-  '@openai/codex@0.177.3-win32-x64':
+  '@openai/codex@0.179.0-win32-x64':
     optional: true
 
   '@opencode/codemode@2.2.0':
@@ -20286,19 +20280,19 @@ snapshots:
       color: 5.0.3
       text-hex: 1.0.0
 
-  '@sorbetai/acp-darwin-arm64@0.1.0-alpha.49':
+  '@sorbetai/acp-darwin-arm64@0.1.0-alpha.50':
     optional: true
 
-  '@sorbetai/acp-darwin-x64@0.1.0-alpha.49':
+  '@sorbetai/acp-darwin-x64@0.1.0-alpha.50':
     optional: true
 
-  '@sorbetai/acp-linux-arm64@0.1.0-alpha.49':
+  '@sorbetai/acp-linux-arm64@0.1.0-alpha.50':
     optional: true
 
-  '@sorbetai/acp-linux-x64@0.1.0-alpha.49':
+  '@sorbetai/acp-linux-x64@0.1.0-alpha.50':
     optional: true
 
-  '@sorbetai/acp@0.1.0-alpha.49(@aws-sdk/credential-provider-node@3.972.97)(@earendil-works/pi-coding-agent@1.6.0(@aws-sdk/credential-provider-node@3.972.97)(@modelcontextprotocol/sdk@1.29.0(zod@4.6.7))(@smithy/signature-v4@5.7.5)(google-auth-library@10.9.1)(ws@8.19.0)(zod@4.6.7))(@earendil-works/pi-tui@1.6.0)(@modelcontextprotocol/server@2.0.0)(@smithy/signature-v4@5.7.5)(google-auth-library@10.9.1)(ws@8.19.0)':
+  '@sorbetai/acp@0.1.0-alpha.50(@aws-sdk/credential-provider-node@3.972.97)(@earendil-works/pi-coding-agent@1.6.0(@aws-sdk/credential-provider-node@3.972.97)(@modelcontextprotocol/sdk@1.29.0(zod@4.6.7))(@smithy/signature-v4@5.7.5)(google-auth-library@10.9.1)(ws@8.19.0)(zod@4.6.7))(@earendil-works/pi-tui@1.6.0)(@modelcontextprotocol/server@2.0.0)(@smithy/signature-v4@5.7.5)(google-auth-library@10.9.1)(ws@8.19.0)':
     dependencies:
       '@agentclientprotocol/sdk': 2.12.1(@modelcontextprotocol/server@2.0.0)(zod@4.6.7)
       '@anthropic-ai/sandbox-runtime': 0.0.81
@@ -20331,10 +20325,10 @@ snapshots:
     optionalDependencies:
       '@earendil-works/pi-coding-agent': 1.6.0(@aws-sdk/credential-provider-node@3.972.97)(@modelcontextprotocol/sdk@1.29.0(zod@4.6.7))(@smithy/signature-v4@5.7.5)(google-auth-library@10.9.1)(ws@8.19.0)(zod@4.6.7)
       '@earendil-works/pi-tui': 1.6.0
-      '@sorbetai/acp-darwin-arm64': 0.1.0-alpha.49
-      '@sorbetai/acp-darwin-x64': 0.1.0-alpha.49
-      '@sorbetai/acp-linux-arm64': 0.1.0-alpha.49
-      '@sorbetai/acp-linux-x64': 0.1.0-alpha.49
+      '@sorbetai/acp-darwin-arm64': 0.1.0-alpha.50
+      '@sorbetai/acp-darwin-x64': 0.1.0-alpha.50
+      '@sorbetai/acp-linux-arm64': 0.1.0-alpha.50
+      '@sorbetai/acp-linux-x64': 0.1.0-alpha.50
     transitivePeerDependencies:
       - '@aws-sdk/credential-provider-node'
       - '@cfworker/json-schema'
@@ -20348,27 +20342,27 @@ snapshots:
       - utf-8-validate
       - ws
 
-  '@sorbetai/artifacts@0.1.0-alpha.49':
+  '@sorbetai/artifacts@0.1.0-alpha.50':
     dependencies:
       '@earendil-works/pi-schema': 1.6.0
-      '@sorbetai/schema': 0.1.0-alpha.49
+      '@sorbetai/schema': 0.1.0-alpha.50
       es-toolkit: 1.54.0
 
-  '@sorbetai/context@0.1.0-alpha.49':
+  '@sorbetai/context@0.1.0-alpha.50':
     dependencies:
       '@earendil-works/pi-schema': 1.6.0
-      '@sorbetai/schema': 0.1.0-alpha.49
+      '@sorbetai/schema': 0.1.0-alpha.50
       es-toolkit: 1.54.0
 
-  '@sorbetai/control@0.1.0-alpha.49(@aws-sdk/credential-provider-node@3.972.97)(@modelcontextprotocol/sdk@1.29.0(zod@4.6.7))(@smithy/signature-v4@5.7.5)(google-auth-library@10.9.1)(undici@6.29.2)(ws@8.19.0)(zod@4.6.7)':
+  '@sorbetai/control@0.1.0-alpha.50(@aws-sdk/credential-provider-node@3.972.97)(@modelcontextprotocol/sdk@1.29.0(zod@4.6.7))(@smithy/signature-v4@5.7.5)(google-auth-library@10.9.1)(undici@6.29.2)(ws@8.19.0)(zod@4.6.7)':
     dependencies:
       '@babel/parser': 7.29.20
       '@earendil-works/pi-ai': 1.6.0(@aws-sdk/credential-provider-node@3.972.97)(@modelcontextprotocol/sdk@1.29.0(zod@4.6.7))(@smithy/signature-v4@5.7.5)(google-auth-library@10.9.1)(undici@6.29.2)(ws@8.19.0)(zod@4.6.7)
       '@earendil-works/pi-schema': 1.6.0
-      '@sorbetai/artifacts': 0.1.0-alpha.49
-      '@sorbetai/providers': 0.1.0-alpha.49(@aws-sdk/credential-provider-node@3.972.97)(@modelcontextprotocol/sdk@1.29.0(zod@4.6.7))(@smithy/signature-v4@5.7.5)(google-auth-library@10.9.1)(undici@6.29.2)(ws@8.19.0)(zod@4.6.7)
-      '@sorbetai/runtime': 0.1.0-alpha.49
-      '@sorbetai/schema': 0.1.0-alpha.49
+      '@sorbetai/artifacts': 0.1.0-alpha.50
+      '@sorbetai/providers': 0.1.0-alpha.50(@aws-sdk/credential-provider-node@3.972.97)(@modelcontextprotocol/sdk@1.29.0(zod@4.6.7))(@smithy/signature-v4@5.7.5)(google-auth-library@10.9.1)(undici@6.29.2)(ws@8.19.0)(zod@4.6.7)
+      '@sorbetai/runtime': 0.1.0-alpha.50
+      '@sorbetai/schema': 0.1.0-alpha.50
       es-toolkit: 1.54.0
       race-signal: 2.0.2
     transitivePeerDependencies:
@@ -20385,11 +20379,11 @@ snapshots:
       - ws
       - zod
 
-  '@sorbetai/plugins@0.1.0-alpha.49':
+  '@sorbetai/plugins@0.1.0-alpha.50':
     dependencies:
       '@earendil-works/pi-schema': 1.6.0
-      '@sorbetai/context': 0.1.0-alpha.49
-      '@sorbetai/schema': 0.1.0-alpha.49
+      '@sorbetai/context': 0.1.0-alpha.50
+      '@sorbetai/schema': 0.1.0-alpha.50
       acorn: 8.19.0
       acorn-walk: 8.3.5
       canonicalize: 5.1.0
@@ -20397,11 +20391,11 @@ snapshots:
       ensure-error: 5.0.0
       es-toolkit: 1.54.0
 
-  '@sorbetai/providers@0.1.0-alpha.49(@aws-sdk/credential-provider-node@3.972.97)(@modelcontextprotocol/sdk@1.29.0(zod@4.6.7))(@smithy/signature-v4@5.7.5)(google-auth-library@10.9.1)(undici@6.29.2)(ws@8.19.0)(zod@4.6.7)':
+  '@sorbetai/providers@0.1.0-alpha.50(@aws-sdk/credential-provider-node@3.972.97)(@modelcontextprotocol/sdk@1.29.0(zod@4.6.7))(@smithy/signature-v4@5.7.5)(google-auth-library@10.9.1)(undici@6.29.2)(ws@8.19.0)(zod@4.6.7)':
     dependencies:
       '@earendil-works/pi-ai': 1.6.0(@aws-sdk/credential-provider-node@3.972.97)(@modelcontextprotocol/sdk@1.29.0(zod@4.6.7))(@smithy/signature-v4@5.7.5)(google-auth-library@10.9.1)(undici@6.29.2)(ws@8.19.0)(zod@4.6.7)
       '@earendil-works/pi-schema': 1.6.0
-      '@sorbetai/schema': 0.1.0-alpha.49
+      '@sorbetai/schema': 0.1.0-alpha.50
       ensure-error: 5.0.0
       es-toolkit: 1.54.0
       race-signal: 2.0.2
@@ -20419,20 +20413,20 @@ snapshots:
       - ws
       - zod
 
-  '@sorbetai/runtime@0.1.0-alpha.49':
+  '@sorbetai/runtime@0.1.0-alpha.50':
     dependencies:
       '@earendil-works/pi-schema': 1.6.0
-      '@sorbetai/artifacts': 0.1.0-alpha.49
-      '@sorbetai/context': 0.1.0-alpha.49
-      '@sorbetai/plugins': 0.1.0-alpha.49
-      '@sorbetai/schema': 0.1.0-alpha.49
+      '@sorbetai/artifacts': 0.1.0-alpha.50
+      '@sorbetai/context': 0.1.0-alpha.50
+      '@sorbetai/plugins': 0.1.0-alpha.50
+      '@sorbetai/schema': 0.1.0-alpha.50
       ensure-error: 5.0.0
       es-toolkit: 1.54.0
       eventemitter3: 5.0.4
       minisearch: 7.2.0
       race-signal: 2.0.2
 
-  '@sorbetai/schema@0.1.0-alpha.49':
+  '@sorbetai/schema@0.1.0-alpha.50':
     dependencies:
       '@earendil-works/pi-schema': 1.6.0
       es-toolkit: 1.54.0
@@ -21383,7 +21377,7 @@ snapshots:
   '@tanstack/router-utils@1.162.2':
     dependencies:
       '@babel/generator': 7.29.1
-      '@babel/parser': 7.29.14
+      '@babel/parser': 7.29.20
       '@babel/types': 7.29.0
       ansis: 4.2.0
       babel-dead-code-elimination: 1.0.12
@@ -21756,7 +21750,7 @@ snapshots:
 
   '@types/babel__core@7.20.5':
     dependencies:
-      '@babel/parser': 7.29.14
+      '@babel/parser': 7.29.20
       '@babel/types': 7.29.0
       '@types/babel__generator': 7.27.0
       '@types/babel__template': 7.4.4
@@ -21764,12 +21758,12 @@ snapshots:
 
   '@types/babel__generator@7.27.0':
     dependencies:
-      '@babel/types': 7.29.14
+      '@babel/types': 7.29.20
 
   '@types/babel__template@7.4.4':
     dependencies:
-      '@babel/parser': 7.29.14
-      '@babel/types': 7.29.14
+      '@babel/parser': 7.29.20
+      '@babel/types': 7.29.20
 
   '@types/babel__traverse@7.28.0':
     dependencies:
@@ -22540,7 +22534,7 @@ snapshots:
 
   '@vue/compiler-core@3.5.28':
     dependencies:
-      '@babel/parser': 7.29.14
+      '@babel/parser': 7.29.20
       '@vue/shared': 3.5.28
       entities: 7.0.1
       estree-walker: 2.0.2
@@ -22553,7 +22547,7 @@ snapshots:
 
   '@vue/compiler-sfc@3.5.28':
     dependencies:
-      '@babel/parser': 7.29.14
+      '@babel/parser': 7.29.20
       '@vue/compiler-core': 3.5.28
       '@vue/compiler-dom': 3.5.28
       '@vue/compiler-ssr': 3.5.28
@@ -22942,9 +22936,9 @@ snapshots:
   babel-dead-code-elimination@1.0.12:
     dependencies:
       '@babel/core': 7.29.7
-      '@babel/parser': 7.29.14
+      '@babel/parser': 7.29.20
       '@babel/traverse': 7.29.8
-      '@babel/types': 7.29.14
+      '@babel/types': 7.29.20
     transitivePeerDependencies:
       - supports-color
 
@@ -26021,8 +26015,8 @@ snapshots:
 
   magicast@0.3.5:
     dependencies:
-      '@babel/parser': 7.29.14
-      '@babel/types': 7.29.14
+      '@babel/parser': 7.29.20
+      '@babel/types': 7.29.20
       source-map-js: 1.2.2
     optional: true
 

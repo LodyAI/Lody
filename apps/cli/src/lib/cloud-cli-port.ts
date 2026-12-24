@@ -5,7 +5,11 @@ import { getLodyCLIVersion } from '@/utils';
 import { syncAccountUsageSharing } from '@lody/shared/node/usage-sharing';
 import { clearCliAnalyticsBuffer } from '@/lib/analytics/posthog';
 import { makeInlineVersionReadHead, sharingReplySchemas } from '@lody/e2ee-machine-sharing/schemas';
-import { StreamsClient } from '@loro-dev/streams-client';
+import {
+  StreamsClient,
+  configureLodyStreamsRoutes,
+  releaseLodyStreamsRoutes,
+} from '@loro-dev/streams-client';
 import {
   CloudE2eeMemberRemoved,
   CloudE2eeDeviceRevoked,
@@ -51,6 +55,7 @@ import {
   type CloudE2eePort,
   type CloudAccessSnapshot,
   type CloudBillingPort,
+  type CloudMemoryStoragePort,
   type CloudPort,
   type CloudSessionSharingPort,
   type CloudStreamsTokenPort,
@@ -87,6 +92,7 @@ export interface CloudCliPortOptions {
   serverBaseUrl: string;
   /** Optional operator mirror; the public artifact channel is the default. */
   runtimeArtifactsBaseUrl?: string;
+  memoryStorage?: CloudMemoryStoragePort | null;
   logger: Logger;
 }
 
@@ -432,6 +438,7 @@ export function createCloudE2eePort(
     bucketId: z.string().min(1),
     gatewayBaseUrl: z.string().url(),
     shardHostSuffix: z.string().min(1).max(253).optional(),
+    routeCandidates: z.array(z.string().max(32)).max(8).optional(),
     expiresIn: z.number().int().positive().max(900),
     expiresAt: z.number().int().positive(),
   });
@@ -552,26 +559,37 @@ export function createCloudE2eePort(
         signal
       );
       const streamId = getLoroStreamIdForDocId(input.workspaceId as WorkspaceId, input.docId);
-      const streams = new StreamsClient({
-        url: `${getLoroStreamsBaseUrl(token.gatewayBaseUrl)}/ds/${encodeURIComponent(token.bucketId)}/${encodeURIComponent(streamId)}`,
-        fetch: createStreamsAttribution(cliStreamsHost, {
-          target: token.gatewayBaseUrl,
-          fetch: fetchImpl,
-        }).fetch as typeof fetch,
-        auth: token.token,
-      });
-      const result = await streams.readBackwardMessages({
-        before: input.before,
-        pageBytes: 256 * 1024,
-        maxMessageBytes: 64 * 1024 * 1024,
-        signal,
-      });
-      if (!result.ok) throw result.result;
-      return {
-        messages: result.result.messages,
-        before: result.result.startOffset,
-        atStart: result.result.atRetainedStart,
-      };
+      // This read holds its own grant: the process-wide route selector must not
+      // route it beyond what this grant offers.
+      const routeOwner = {};
+      configureLodyStreamsRoutes(
+        { ...token, expiresAtMs: Date.now() + token.expiresIn * 1000 },
+        routeOwner
+      );
+      try {
+        const streams = new StreamsClient({
+          url: `${getLoroStreamsBaseUrl(token.gatewayBaseUrl)}/ds/${encodeURIComponent(token.bucketId)}/${encodeURIComponent(streamId)}`,
+          fetch: createStreamsAttribution(cliStreamsHost, {
+            target: token.gatewayBaseUrl,
+            fetch: fetchImpl,
+          }).fetch as typeof fetch,
+          auth: token.token,
+        });
+        const result = await streams.readBackwardMessages({
+          before: input.before,
+          pageBytes: 256 * 1024,
+          maxMessageBytes: 64 * 1024 * 1024,
+          signal,
+        });
+        if (!result.ok) throw result.result;
+        return {
+          messages: result.result.messages,
+          before: result.result.startOffset,
+          atStart: result.result.atRetainedStart,
+        };
+      } finally {
+        releaseLodyStreamsRoutes(routeOwner);
+      }
     },
     getHistory: async (input, signal) => {
       let status: number | undefined;
@@ -1110,6 +1128,7 @@ export function createCloudCliPort(options: CloudCliPortOptions): CloudPort {
       logger: options.logger,
     }),
     attachmentUpload: { serverBaseUrl },
+    memoryStorage: options.memoryStorage ?? null,
     remoteAutomation: {
       verifyControl: async (input) => {
         const response = await getCliHttpFetch({ logger: options.logger })(

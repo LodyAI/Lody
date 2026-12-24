@@ -200,6 +200,10 @@ export class ElectronHarness {
 
   constructor(readonly artifacts: ScenarioArtifacts) {}
 
+  get dataDir(): string | null {
+    return this.lodyDataDir;
+  }
+
   onFatalError(listener: (error: Error) => void): () => void {
     this.fatalListeners.add(listener);
     return () => this.fatalListeners.delete(listener);
@@ -745,6 +749,109 @@ export class ElectronHarness {
   }
 }
 
+export type E2eBridgeBotVisibility = 'private' | 'workspace';
+
+export type E2eBridgeBotSummary = {
+  id: string;
+  kind: 'primary' | 'specialist';
+  name: string;
+  ownerUserId: string;
+  activeSessionId: string;
+  visibility: E2eBridgeBotVisibility;
+  machineId: string;
+  memory: { providerId: string; memoryId: string } | null;
+};
+
+export type E2eBridgeState = {
+  workspaceId: string | null;
+  machineId: string | null;
+  userId: string | null;
+  runtimeReady: boolean;
+  pathname: string;
+  agentConfigs: Array<{ id: string; name: string; machineId: string; cliType: string }>;
+  localProjects: Array<{ id: string; name: string; rootPath: string; machineId: string }>;
+  bots: E2eBridgeBotSummary[];
+};
+
+export type SeedBotInput = {
+  id?: string;
+  kind?: 'primary' | 'specialist';
+  name: string;
+  agentConfigId?: string;
+  machineId?: string;
+  ownerUserId?: string;
+  soul?: string;
+  memory?: { providerId: string; memoryId: string } | null;
+  skipMemory?: boolean;
+  description?: string;
+  visibility?: E2eBridgeBotVisibility;
+  createSession?: boolean;
+  activeSessionId?: string;
+};
+
+export type SeedBotResult = {
+  id: string;
+  kind: 'primary' | 'specialist';
+  name: string;
+  ownerUserId: string;
+  activeSessionId: string;
+  machineId: string;
+  agentConfigId: string | null;
+  visibility: E2eBridgeBotVisibility;
+};
+
+export type SeedBotWorkItemInput = {
+  id?: string;
+  taskNumber?: number;
+  title?: string;
+  stage?: 'proposed' | 'working' | 'blocked' | 'review' | 'done';
+  origin?: 'chat' | 'trigger' | 'channel';
+  summary?: string;
+  progressNote?: string;
+  pendingAction?: string;
+  mode?: 'delegated' | 'direct';
+  acceptedAt?: number;
+  archivedAt?: number;
+  createdAt?: number;
+  updatedAt?: number;
+};
+
+type SeedBotCollabRequestBase = {
+  v?: 1;
+  id: string;
+  kind?: 'request' | 'notify';
+  toBotId: string;
+  toOwnerUserId: string;
+  toBotName: string;
+  toOwnerName?: string;
+  fromUserId: string;
+  fromUserName?: string;
+  fromSessionId: string;
+  fromBotId?: string;
+  prompt: string;
+  reviewBeforeSend?: boolean;
+  wakeOnSettle?: boolean;
+  createdAt?: number;
+  updatedAt?: number;
+};
+
+export type SeedBotCollabRequestInput = SeedBotCollabRequestBase &
+  (
+    | { status: 'pending' }
+    | { status: 'running'; executionSessionId: string; decidedAt: number }
+    | { status: 'draft_ready'; executionSessionId: string; decidedAt: number }
+    | {
+        status: 'completed';
+        replyText: string;
+        completedAt: number;
+        decidedAt?: number;
+        executionSessionId?: string;
+      }
+    | { status: 'rejected'; rejectionReason?: string; decidedAt?: number; completedAt?: number }
+    | { status: 'failed'; error: string; completedAt: number }
+    | { status: 'cancelled' }
+  );
+
 declare global {
   interface Window {
     ipc?: {
@@ -753,14 +860,7 @@ declare global {
     __LODY_ELECTRON__?: true;
     __LODY_E2E__?: true;
     __LODY_E2E_BRIDGE__?: {
-      getState(): {
-        workspaceId: string | null;
-        machineId: string | null;
-        runtimeReady: boolean;
-        pathname: string;
-        agentConfigs: Array<{ id: string; name: string; machineId: string; cliType: string }>;
-        localProjects: Array<{ id: string; name: string; rootPath: string; machineId: string }>;
-      };
+      getState(): E2eBridgeState;
       isAgentStoreReady?: () => Promise<boolean>;
       seedCustomAgent(input: {
         id?: string;
@@ -773,10 +873,18 @@ declare global {
         machineId?: string;
       }): Promise<{ id: string; machineId: string; name: string }>;
       deleteAgentConfig(id: string): Promise<void>;
+      seedBot(input: SeedBotInput): Promise<SeedBotResult>;
+      seedBotWorkItem(
+        botId: string,
+        workItem: SeedBotWorkItemInput
+      ): Promise<{ id: string; botId: string }>;
+      seedBotCollabRequest(
+        request: SeedBotCollabRequestInput
+      ): Promise<{ id: string; toBotId: string }>;
       addLocalProject(
         rootPath: string
       ): Promise<{ localProjectId: string; name: string; rootPath: string; machineId: string }>;
-      navigate(to: string): Promise<void>;
+      navigate(to: string, params?: Record<string, string>): Promise<void>;
       closeOverlays(): void;
       resetForWarmReuse(options?: { deleteAgentIds?: string[] }): Promise<void>;
     };

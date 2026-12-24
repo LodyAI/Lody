@@ -1,101 +1,108 @@
 import { useState } from 'react';
 import { ComposerShell, RepoBranchPickerBar, RunConfigTriggerChip } from '@lody/views/composer';
 import { OpenAIIcon } from '@lody/views/icons';
+import { cn } from '@lody/views/lib/cn';
 import { WorktreeCheckboxPill } from '@lody/views/shared/workdir-mode-selector';
 import type { SiteLocale } from '@site/src/site-pages/shared';
 import { SiteViewsPreviewScope } from '../views-preview-scope';
 
 type Copy = {
   branch: string;
-  caption: string;
   permission: string;
   placeholder: string;
   repo: string;
+  steps: { repo: string; worktree: string; runConfig: string };
 };
 
 const COPY: Record<SiteLocale, Copy> = {
   en: {
     branch: 'main',
-    caption:
-      'Interactive composer preview powered by @lody/views. Pick a repository, branch, and worktree option.',
     permission: 'Agent (full access)',
     placeholder: 'Tell the agent what you need.',
-    repo: 'loro-dev/lody',
+    repo: 'acme/web-app',
+    steps: { repo: 'Repo & branch', worktree: 'Worktree', runConfig: 'Model & permissions' },
   },
   zh: {
     branch: 'main',
-    caption: '由 @lody/views 驱动的真实输入框组件。可直接切换仓库、分支与 worktree 选项。',
     permission: 'Agent（完全访问）',
     placeholder: '告诉 Agent 你需要什么。',
-    repo: 'loro-dev/lody',
+    repo: 'acme/web-app',
+    steps: { repo: '仓库与分支', worktree: 'Worktree', runConfig: '模型与权限' },
   },
   'zh-hant': {
     branch: 'main',
-    caption: '由 @lody/views 驅動的真實輸入框元件。可直接切換儲存庫、分支與 worktree 選項。',
     permission: 'Agent（完全存取）',
     placeholder: '告訴 Agent 你需要什麼。',
-    repo: 'loro-dev/lody',
+    repo: 'acme/web-app',
+    steps: { repo: '儲存庫與分支', worktree: 'Worktree', runConfig: '模型與權限' },
   },
   ja: {
     branch: 'main',
-    caption:
-      '@lody/views で描画される入力欄プレビューです。リポジトリ・ブランチ・worktree を切り替えられます。',
     permission: 'Agent（フルアクセス）',
     placeholder: 'エージェントにやりたいことを伝えてください。',
-    repo: 'loro-dev/lody',
+    repo: 'acme/web-app',
+    steps: { repo: 'リポジトリ・ブランチ', worktree: 'Worktree', runConfig: 'モデルと権限' },
   },
   ko: {
     branch: 'main',
-    caption:
-      '@lody/views 기반 입력창 미리보기입니다. 저장소, 브랜치, worktree 옵션을 직접 전환해 보세요.',
     permission: 'Agent(전체 액세스)',
     placeholder: '에이전트에게 필요한 작업을 알려주세요.',
-    repo: 'loro-dev/lody',
+    repo: 'acme/web-app',
+    steps: { repo: '저장소·브랜치', worktree: 'Worktree', runConfig: '모델·권한' },
   },
   es: {
     branch: 'main',
-    caption:
-      'Compositor interactivo de @lody/views. Selecciona un repositorio, su rama y la opción de worktree.',
     permission: 'Agent (acceso total)',
     placeholder: 'Indica al agente qué necesitas.',
-    repo: 'loro-dev/lody',
+    repo: 'acme/web-app',
+    steps: { repo: 'Repo y rama', worktree: 'Worktree', runConfig: 'Modelo y permisos' },
   },
   fr: {
     branch: 'main',
-    caption:
-      'Zone de saisie interactive @lody/views. Choisissez un dépôt, sa branche et l’option worktree.',
     permission: 'Agent (accès complet)',
     placeholder: 'Indiquez à l’agent ce dont vous avez besoin.',
-    repo: 'loro-dev/lody',
+    repo: 'acme/web-app',
+    steps: { repo: 'Dépôt et branche', worktree: 'Worktree', runConfig: 'Modèle et droits' },
   },
   ru: {
     branch: 'main',
-    caption:
-      'Интерактивный компонент ввода из @lody/views. Выберите репозиторий, ветку и режим worktree.',
     permission: 'Agent (полный доступ)',
     placeholder: 'Расскажите агенту, что нужно сделать.',
-    repo: 'loro-dev/lody',
+    repo: 'acme/web-app',
+    steps: { repo: 'Репо и ветка', worktree: 'Worktree', runConfig: 'Модель и права' },
   },
 };
 
 const DEMO_REPOS = [
-  { value: 'loro-dev/lody', label: 'loro-dev/lody' },
-  { value: 'loro-dev/loro', label: 'loro-dev/loro' },
-  { value: 'loro-dev/loro-mirror', label: 'loro-dev/loro-mirror' },
+  { value: 'acme/web-app', label: 'acme/web-app' },
+  { value: 'acme/api-server', label: 'acme/api-server' },
+  { value: 'acme/shared-sdk', label: 'acme/shared-sdk' },
 ];
 
 const DEMO_BRANCHES = [
   { value: 'main', label: 'main' },
-  { value: 'feat/pure-views', label: 'feat/pure-views' },
-  { value: 'fix/docs-theme', label: 'fix/docs-theme' },
+  { value: 'feat/health-check', label: 'feat/health-check' },
+  { value: 'fix/token-refresh', label: 'fix/token-refresh' },
 ];
 
-export function GithubRepoPickerPreview({ locale = 'en' }: { locale?: SiteLocale }) {
+type FocusTarget = 'repo' | 'worktree' | 'runConfig';
+
+const SPOTLIGHT =
+  'rounded-lg ring-2 ring-primary ring-offset-2 ring-offset-background transition-shadow';
+
+export function GithubRepoPickerPreview({
+  locale = 'en',
+  initialDraft = '',
+}: {
+  locale?: SiteLocale;
+  initialDraft?: string;
+}) {
   const copy = COPY[locale];
   const [repo, setRepo] = useState(copy.repo);
   const [branch, setBranch] = useState(copy.branch);
   const [worktree, setWorktree] = useState(true);
-  const [draft, setDraft] = useState('');
+  const [draft, setDraft] = useState(initialDraft);
+  const [focus, setFocus] = useState<FocusTarget>('repo');
 
   return (
     <div className="my-6">
@@ -103,36 +110,68 @@ export function GithubRepoPickerPreview({ locale = 'en' }: { locale?: SiteLocale
         locale={locale}
         className="overflow-hidden rounded-xl border border-border bg-background p-4 text-foreground shadow-sm sm:p-6"
       >
-        <div className="mx-auto w-full max-w-2xl">
+        <div className="mx-auto w-full max-w-2xl space-y-3">
+          <div className="flex flex-wrap items-center gap-1.5 text-xs">
+            {(
+              [
+                ['repo', 1, copy.steps.repo],
+                ['worktree', 2, copy.steps.worktree],
+                ['runConfig', 3, copy.steps.runConfig],
+              ] as const
+            ).map(([id, num, label]) => (
+              <button
+                key={id}
+                type="button"
+                onClick={() => setFocus(id)}
+                className={cn(
+                  'inline-flex items-center gap-1.5 rounded-full border px-2.5 py-1 font-medium transition-colors',
+                  focus === id
+                    ? 'border-primary bg-primary/10 text-foreground'
+                    : 'border-border bg-card text-muted-foreground hover:text-foreground'
+                )}
+              >
+                <span className="flex h-4 w-4 items-center justify-center rounded-full bg-primary text-[10px] font-bold text-primary-foreground">
+                  {num}
+                </span>
+                {label}
+              </button>
+            ))}
+          </div>
+
           <ComposerShell
             value={draft}
             onChange={setDraft}
             placeholder={copy.placeholder}
             headerSlot={
-              <RepoBranchPickerBar
-                repositories={DEMO_REPOS}
-                selectedRepo={repo}
-                onSelectRepo={setRepo}
-                branches={DEMO_BRANCHES}
-                selectedBranch={branch}
-                onSelectBranch={setBranch}
-                trailingSlot={
-                  <WorktreeCheckboxPill checked={worktree} onCheckedChange={setWorktree} />
-                }
-              />
+              <div className={cn(focus === 'repo' && SPOTLIGHT)}>
+                <RepoBranchPickerBar
+                  repositories={DEMO_REPOS}
+                  selectedRepo={repo}
+                  onSelectRepo={setRepo}
+                  branches={DEMO_BRANCHES}
+                  selectedBranch={branch}
+                  onSelectBranch={setBranch}
+                  trailingSlot={
+                    <div className={cn(focus === 'worktree' && SPOTLIGHT)}>
+                      <WorktreeCheckboxPill checked={worktree} onCheckedChange={setWorktree} />
+                    </div>
+                  }
+                />
+              </div>
             }
             footerLeft={
-              <RunConfigTriggerChip
-                icon={<OpenAIIcon className="h-3.5 w-3.5" />}
-                modelLabel="5.3-codex"
-                thinkingLabel="xhigh"
-                permissionLabel={copy.permission}
-              />
+              <div className={cn(focus === 'runConfig' && SPOTLIGHT)}>
+                <RunConfigTriggerChip
+                  icon={<OpenAIIcon className="h-3.5 w-3.5" />}
+                  modelLabel="gpt-5.4"
+                  thinkingLabel="High"
+                  permissionLabel={copy.permission}
+                />
+              </div>
             }
           />
         </div>
       </SiteViewsPreviewScope>
-      <div className="mt-2 text-center text-xs text-muted-foreground">{copy.caption}</div>
     </div>
   );
 }

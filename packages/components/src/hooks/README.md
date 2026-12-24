@@ -12,6 +12,23 @@ that carry an invariant — the directory itself is the list of hooks.
   Turn timings belong to the exact session/user-turn pair assigned before dispatch; never guess
   from the latest assistant response. Reporting must not delay wake or send.
 
+## Cloud Machine request readiness
+
+A ready cloud machine counts as online for display even while it is asleep, so
+settings stay usable. Its daemon serves no Machine RPC while asleep, and after a
+long sleep its request stream has expired, so a request sent then fails before it
+reaches the machine. A request that needs the daemon now, such as the Git host
+settings, goes through `usePrepareCloudMachineForRequest`: it wakes a ready cloud
+machine that has no fresh heartbeat, then waits for one (bounded by
+`CLOUD_MACHINE_WAKE_TIMEOUT_MS`) before sending. A refused wake or a machine that
+never comes online is reported instead of sending. Other machines pass through and
+the request reports its own availability.
+
+Callers pass `onWaking` to say so while they wait. The Git host editor shows it and
+lets the user close the dialog: the save keeps running in this client and reports
+its outcome by toast. Nothing is queued for the machine, so the save is lost if the
+app closes first, and the token never leaves the client before the machine answers.
+
 ## Workspace sync diagnostics
 
 `useWorkspaceSyncStuckReport` observes readiness without changing sync or retry
@@ -33,12 +50,16 @@ or daemon readiness. Cleanup retires that subscription's response and listener;
 a later mount starts its own initial read. The main process remains the state
 owner; renderer observation neither restarts a process nor retries an update.
 
-## Explicit plaintext copies
+## Local plaintext copies
 
-`use-plaintext-copy.tsx` borrows the existing runtime admission and mode atom for
-transcript and PNG exports. Each encrypted export asks again before capture. Its
-one in-memory choice binds the account, routed workspace, runtime, genesis and
-selected source; guards recheck before output after asynchronous reads/capture.
+`use-plaintext-copy.ts` borrows the existing runtime admission and mode atom for
+transcript, PNG and workflow exports. They go to the clipboard or a file the user
+picks, no server receives them, and the content is already readable on screen, so
+they run without a confirmation in every workspace mode, like the per-message copy
+button and the image viewer. Only publication to a server asks
+([decision](../../../../.agents/notes/implemented/feature/2026-10-28-e2ee-share-plaintext-consent.md)).
+Each export binds the account, routed workspace, runtime, genesis and selected
+source; guards recheck before output after asynchronous reads/capture.
 The final output also re-enters the captured runtime's admission gate, preserving
 C1 even when retirement precedes publication of the replacement UI state.
 Export reads verify that the selected history is the view owned by the captured
@@ -49,9 +70,9 @@ Local exports reuse the retained E2EE account selector during uncertain offline
 authentication. Confirmed logout or a different live account still rejects the
 copy. This local identity never authorizes static publication or another cloud API.
 Cancellation or scope changes retire only that export, retain selection and never
-clear drafts. Ordinary/local exports retain their existing flow. PNG output uses
-the existing Blob, Electron or native byte-save path; native staging cleanup and
-OS cancellation stay with that adapter, with no new key or file-path bridge.
+clear drafts. PNG output uses the existing Blob, Electron or native byte-save path;
+native staging cleanup and OS cancellation stay with that adapter, with no new key
+or file-path bridge.
 Native PNG export stages an isolated cache file and distinguishes OS handoff from
 cancellation; it never falls back to a browser download
 ([native sharing decision](../../../../.agents/notes/implemented/bug-fix/2026-10-07-native-share-image-save.md)).
@@ -331,7 +352,7 @@ memos built on it actually hit.
 Catalog `upsert`/`remove` resolve on durability because a dialog that awaited the
 upload sat open for the whole round trip, and the row it had already written showed
 up in the catalog underneath it — so the open create form reported its own name as
-taken (`resolveAgentRoleNameCheckExemption`) moments before closing on success.
+taken moments before closing on success.
 
 Hiding a private Agent Role in the UI is not an access check, and an availability
 rule copied into a component is one that can drift into a silent fallback; both stay
@@ -382,7 +403,7 @@ first paint stays local while later Flock events remain deduplicated.
 
 ## `use-safe-area-insets.ts`
 
-`DropdownMenuContent` and `PopoverContent` run this hook even when closed, so a
+The product menu's `Menu.Content` runs this hook even when closed, so a
 session switch mounts hundreds of subscribers. A per-instance `getComputedStyle`
 would force a full-document style recalculation after the commit dirtied style.
 

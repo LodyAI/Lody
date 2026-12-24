@@ -307,15 +307,15 @@ impl ClientHostBridge for TestHostBridge {
 struct ConfigurableE2eeEngine {
     modes: Mutex<BTreeMap<WorkspaceId, WorkspaceSecurityMode>>,
     states: Mutex<BTreeMap<WorkspaceId, E2eeStateV2>>,
-    seed_b64: String,
+    owner_b64: String,
 }
 
 impl ConfigurableE2eeEngine {
-    fn new(seed: [u8; 32]) -> Self {
+    fn new(owner: [u8; 32]) -> Self {
         Self {
             modes: Mutex::new(BTreeMap::new()),
             states: Mutex::new(BTreeMap::new()),
-            seed_b64: STANDARD.encode(seed),
+            owner_b64: STANDARD.encode(owner),
         }
     }
 
@@ -387,8 +387,8 @@ impl ClientE2eeEngine for ConfigurableE2eeEngine {
 
     async fn execute_s5_rpc(&self, method: &str, _params: Value) -> PortResult<Value> {
         match method {
-            "lodyInternal/roostWriterSeed" => Ok(json!({
-                "seedB64": self.seed_b64,
+            "lodyInternal/roostWriterOwner" => Ok(json!({
+                "ownerB64": self.owner_b64,
             })),
             _ => Err(PortError::new(
                 PortErrorKind::CapabilityUnavailable,
@@ -642,7 +642,7 @@ async fn append_and_seal_turn(
     ns: &Namespace,
     ws: &WorkspaceId,
     sid: &SessionId,
-    seed_b64: &str,
+    owner_b64: &str,
     create_key: &str,
     envelope: Value,
 ) -> (String, String) {
@@ -662,7 +662,7 @@ async fn append_and_seal_turn(
                 },
             ],
             RoostWriteBatchOpts {
-                writer_seed_b64: seed_b64.to_string(),
+                owner_b64: owner_b64.to_string(),
                 ..Default::default()
             },
         )
@@ -847,13 +847,13 @@ fn exhaustive_37_write_rpc_pregate_precedence_and_guest_read_only_matrix() {
                 "createSession",
                 "createSession",
                 json!({ "workspaceId": w, "machineId": "m-1", "agentConfigId": "cfg-1", "title": "New" }),
-                None,
+                Some("rejected:none"),
             ),
             (
                 "createTab",
                 "createTab",
                 json!({ "workspaceId": w, "parentSessionId": s, "title": "Tab" }),
-                None,
+                Some("rejected:none"),
             ),
             (
                 "controlTurn",
@@ -1219,7 +1219,10 @@ fn exhaustive_37_write_rpc_pregate_precedence_and_guest_read_only_matrix() {
                 let outcome = runtime
                     .runtime_call(Some(&ws), method, params.clone())
                     .await;
-                if let Some(expected_state) = structured_state {
+                if let Some(expected_spec) = structured_state {
+                    let (expected_state, expect_reason) = expected_spec
+                        .strip_suffix(":none")
+                        .map_or((*expected_spec, true), |s| (s, false));
                     let val = outcome.unwrap_or_else(|err| {
                         panic!(
                             "[{scenario}] {label} expected structured {expected_state}, got {err:?}"
@@ -1227,12 +1230,13 @@ fn exhaustive_37_write_rpc_pregate_precedence_and_guest_read_only_matrix() {
                     });
                     assert_eq!(
                         val["state"].as_str(),
-                        Some(*expected_state),
+                        Some(expected_state),
                         "[{scenario}] {label}: {val}"
                     );
+                    let want_reason = expect_reason.then_some(*expected_reason);
                     assert_eq!(
-                        val["reason"].as_str(),
-                        Some(*expected_reason),
+                        val.get("reason").and_then(Value::as_str),
+                        want_reason,
                         "[{scenario}] {label}: {val}"
                     );
                 } else {
@@ -1675,25 +1679,31 @@ fn all_four_turns_cas_handlers_return_conflict_on_8_attempt_exhaustion() {
         assert_eq!(err.kind, PortErrorKind::Conflict);
         assert_eq!(cas_hits.load(Ordering::SeqCst), 8);
 
-        // 2. `handle_create_session`: 8 `:meta` CAS failures -> Conflict (NOT silent Created!)
+        // 2. `handle_create_session`: 8 `:meta` CAS failures -> `Rejected { reason: None }` (NOT silent Created or HardErr deadlock!)
         let new_sid = SessionId("44444444-4444-4444-8444-444444444444".to_string());
         cas_hits.store(0, Ordering::SeqCst);
         *contention.lock().expect("set contention") = ContentionMode::MetaRoom { ws: ws.clone() };
-        let err = runtime
-            .runtime_call(
-                Some(&ws),
-                "createSession",
-                json!({
-                    "workspaceId": ws.0,
-                    "sessionId": new_sid.0,
-                    "machineId": "m-1",
-                    "agentConfigId": "cfg-1",
-                    "title": "CAS Fail",
-                }),
-            )
-            .await
-            .expect_err("createSession must return Conflict after 8 meta CAS failures");
-        assert_eq!(err.kind, PortErrorKind::Conflict);
+        let create_res: lody_mobile_projection::CreateSessionResult = serde_json::from_value(
+            runtime
+                .runtime_call(
+                    Some(&ws),
+                    "createSession",
+                    json!({
+                        "workspaceId": ws.0,
+                        "sessionId": new_sid.0,
+                        "machineId": "m-1",
+                        "agentConfigId": "cfg-1",
+                        "title": "CAS Fail",
+                    }),
+                )
+                .await
+                .expect("promptless createSession must return Rejected after 8 meta CAS failures"),
+        )
+        .expect("decode createSession CAS fail");
+        assert!(matches!(
+            create_res,
+            lody_mobile_projection::CreateSessionResult::Rejected { reason: None }
+        ));
         assert_eq!(cas_hits.load(Ordering::SeqCst), 8);
         let meta_snap = ns
             .meta()
@@ -1779,9 +1789,9 @@ fn all_four_turns_cas_handlers_return_conflict_on_8_attempt_exhaustion() {
 fn cold_and_deep_roost_consumers_mcp_quota_markdown_share_fork_schedule_edit() {
     run_test(async {
         let dir = make_temp_dir("cold-deep-consumers");
-        let seed = [0x33u8; 32];
-        let e2ee = Arc::new(ConfigurableE2eeEngine::new(seed));
-        let seed_b64 = e2ee.seed_b64.clone();
+        let owner = [0x33u8; 32];
+        let e2ee = Arc::new(ConfigurableE2eeEngine::new(owner));
+        let owner_b64 = e2ee.owner_b64.clone();
         let rpc = Arc::new(StubRpcPort::new());
         let (_engine, client, runtime) =
             start_real_engine_runtime(&dir, Arc::clone(&e2ee), Arc::clone(&rpc)).await;
@@ -1862,7 +1872,7 @@ fn cold_and_deep_roost_consumers_mcp_quota_markdown_share_fork_schedule_edit() {
         &ns_plain,
         &ws_plain,
         &sid_sys,
-        &seed_b64,
+        &owner_b64,
         "sys-only",
         json!({
             "lodyHistory": { "version": "1", "kind": "message", "businessId": "sys-1", "segmentId": "primary" },
@@ -1871,23 +1881,29 @@ fn cold_and_deep_roost_consumers_mcp_quota_markdown_share_fork_schedule_edit() {
         }),
     )
     .await;
-        // Explicit `mcpServerIds: ["mcp-unconfigured"]` MUST fail with `mcp_connection_missing` (no bypass!).
-        let uncfg_err = runtime
-            .runtime_call(
-                Some(&ws_plain),
-                "sendTurn",
-                json!({
-                    "workspaceId": ws_plain.0,
-                    "sessionId": sid_sys.0,
-                    "id": "u-uncfg",
-                    "text": "hello",
-                    "mcpServerIds": ["mcp-unconfigured"],
-                }),
-            )
-            .await
-            .expect_err("explicit unconfigured MCP must fail with mcp_connection_missing");
-        assert_eq!(uncfg_err.kind, PortErrorKind::InvalidInput);
-        assert_eq!(uncfg_err.message, "mcp_connection_missing");
+        // Explicit `mcpServerIds: ["mcp-unconfigured"]` MUST fail closed with structured `NotSent("mcp_connection_missing")` (no bypass / no HardErr!).
+        let uncfg_res: lody_mobile_projection::SendTurnResult = serde_json::from_value(
+            runtime
+                .runtime_call(
+                    Some(&ws_plain),
+                    "sendTurn",
+                    json!({
+                        "workspaceId": ws_plain.0,
+                        "sessionId": sid_sys.0,
+                        "id": "u-uncfg",
+                        "text": "hello",
+                        "mcpServerIds": ["mcp-unconfigured"],
+                    }),
+                )
+                .await
+                .expect("explicit unconfigured MCP must return NotSent"),
+        )
+        .expect("decode unconfigured MCP NotSent");
+        assert!(matches!(
+            uncfg_res,
+            lody_mobile_projection::SendTurnResult::NotSent { ref reason, ref id }
+                if reason == "mcp_connection_missing" && id.as_deref() == Some("u-uncfg")
+        ));
 
         // First user turn without explicit MCP on system-only Roost session inherits default `["mcp-a"]`!
         let sent_sys = runtime
@@ -1983,7 +1999,7 @@ fn cold_and_deep_roost_consumers_mcp_quota_markdown_share_fork_schedule_edit() {
         &ns,
         &ws,
         &sid_deep,
-        &seed_b64,
+        &owner_b64,
         "deep-u-1",
         make_user_primary_envelope(
             "u-1",
@@ -2002,7 +2018,7 @@ fn cold_and_deep_roost_consumers_mcp_quota_markdown_share_fork_schedule_edit() {
             &ns,
             &ws,
             &sid_deep,
-            &seed_b64,
+            &owner_b64,
             "deep-a-1",
             make_assistant_primary_envelope("a-1", "u-1", "Assistant reply 1", false, None),
         )
@@ -2012,7 +2028,7 @@ fn cold_and_deep_roost_consumers_mcp_quota_markdown_share_fork_schedule_edit() {
         &ns,
         &ws,
         &sid_deep,
-        &seed_b64,
+        &owner_b64,
         "deep-a-1-state",
         json!({
             "lodyHistory": {
@@ -2053,7 +2069,7 @@ fn cold_and_deep_roost_consumers_mcp_quota_markdown_share_fork_schedule_edit() {
                 &ns,
                 &ws,
                 &sid_deep,
-                &seed_b64,
+                &owner_b64,
                 &format!("deep-{u_id}"),
                 make_user_primary_envelope(
                     &u_id,
@@ -2069,7 +2085,7 @@ fn cold_and_deep_roost_consumers_mcp_quota_markdown_share_fork_schedule_edit() {
                     &ns,
                     &ws,
                     &sid_deep,
-                    &seed_b64,
+                    &owner_b64,
                     &format!("deep-{a_id}"),
                     make_assistant_primary_envelope(
                         &a_id,
@@ -2088,7 +2104,7 @@ fn cold_and_deep_roost_consumers_mcp_quota_markdown_share_fork_schedule_edit() {
         &ns,
         &ws,
         &sid_deep,
-        &seed_b64,
+        &owner_b64,
         "deep-prop-sched",
         json!({
             "lodyHistory": { "version": "1", "kind": "message", "businessId": "e-prop", "segmentId": "primary" },
@@ -2117,7 +2133,7 @@ fn cold_and_deep_roost_consumers_mcp_quota_markdown_share_fork_schedule_edit() {
             &ns,
             &ws,
             &sid_deep,
-            &seed_b64,
+            &owner_b64,
             "deep-u-suppressed",
             make_user_primary_envelope(
                 "u-suppressed",
@@ -2469,7 +2485,7 @@ fn cold_and_deep_roost_consumers_mcp_quota_markdown_share_fork_schedule_edit() {
             &ns,
             &ws,
             &sid_unedit,
-            &seed_b64,
+            &owner_b64,
             "unedit-a-unfinished",
             make_assistant_primary_envelope("a-unfinished", "u-0", "still working", false, None),
         )
@@ -2479,7 +2495,7 @@ fn cold_and_deep_roost_consumers_mcp_quota_markdown_share_fork_schedule_edit() {
             &ns,
             &ws,
             &sid_unedit,
-            &seed_b64,
+            &owner_b64,
             &format!("unedit-sys-{n}"),
             json!({
                 "lodyHistory": { "version": "1", "kind": "message", "businessId": format!("sys-sep-{n}"), "segmentId": "primary" },
@@ -2493,7 +2509,7 @@ fn cold_and_deep_roost_consumers_mcp_quota_markdown_share_fork_schedule_edit() {
             &ns,
             &ws,
             &sid_unedit,
-            &seed_b64,
+            &owner_b64,
             "unedit-u-last",
             make_user_primary_envelope("u-last", "cannot edit me", "handled", None, None),
         )
@@ -2542,7 +2558,7 @@ fn cold_and_deep_roost_consumers_mcp_quota_markdown_share_fork_schedule_edit() {
             &ns_plain,
             &ws_plain,
             &sid_inherit,
-            &seed_b64,
+            &owner_b64,
             "inh-u-1",
             make_user_primary_envelope("u-inh-1", "Turn 1", "handled", Some(vec!["mcp-b"]), None),
         )
@@ -2551,7 +2567,7 @@ fn cold_and_deep_roost_consumers_mcp_quota_markdown_share_fork_schedule_edit() {
             &ns_plain,
             &ws_plain,
             &sid_inherit,
-            &seed_b64,
+            &owner_b64,
             "inh-u-supp",
             make_user_primary_envelope(
                 "u-inh-supp",
@@ -2737,7 +2753,7 @@ fn machine_capability_downgrade_meta_vs_mf_and_legacy_commands_roost_rejection()
             &ns,
             &ws,
             &sid,
-            &e2ee.seed_b64,
+            &e2ee.owner_b64,
             "cap-u-1",
             make_user_primary_envelope("u-1", "hi", "handled", None, None),
         )
@@ -2746,7 +2762,7 @@ fn machine_capability_downgrade_meta_vs_mf_and_legacy_commands_roost_rejection()
             &ns,
             &ws,
             &sid,
-            &e2ee.seed_b64,
+            &e2ee.owner_b64,
             "cap-a-1",
             make_assistant_primary_envelope("a-1", "u-1", "reply", true, Some("acp-1")),
         )
@@ -2899,7 +2915,7 @@ fn machine_capability_downgrade_meta_vs_mf_and_legacy_commands_roost_rejection()
                 json!({
                     "requestId": "req-1",
                     "optionId": "allow",
-                    "writerSeedB64": e2ee.seed_b64,
+                    "ownerB64": e2ee.owner_b64,
                     "ownerHex": cap_owner_hex,
                     "assistantId": "a-1",
                 }),

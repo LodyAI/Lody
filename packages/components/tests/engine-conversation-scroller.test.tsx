@@ -252,26 +252,29 @@ function mount(
     return (
       <EngineConversationScroller
         sessionId={sessionId}
-        rows={shown.map((key): ReactElement => (
-          <div key={key} data-row-key={key}>
-            {disclosure?.key === key ? (
-              <>
-                <button
-                  data-conversation-disclosure="inline"
-                  aria-expanded={expanded}
-                  onClick={() => {
-                    if (!deferDisclosure) publishDisclosure();
-                  }}
-                >
-                  Synthetic command
-                </button>
-                {expanded ? <div data-disclosure-detail="">Synthetic detail</div> : null}
-              </>
-            ) : (
-              key
-            )}
-          </div>
-        ))}
+        renderRow={(index): ReactElement => {
+          const key = shown[index]!;
+          return (
+            <div key={key} data-row-key={key}>
+              {disclosure?.key === key ? (
+                <>
+                  <button
+                    data-conversation-disclosure="inline"
+                    aria-expanded={expanded}
+                    onClick={() => {
+                      if (!deferDisclosure) publishDisclosure();
+                    }}
+                  >
+                    Synthetic command
+                  </button>
+                  {expanded ? <div data-disclosure-detail="">Synthetic detail</div> : null}
+                </>
+              ) : (
+                key
+              )}
+            </div>
+          );
+        }}
         rowMeta={shown.map((key, index) => meta(key, index))}
         item={Row}
         initialWindowReady
@@ -1462,8 +1465,10 @@ it('aligns an unread entry anchor below contentTop on initial mount (including S
     expect(ctx.state.current?.isSticky).toBe(false);
     expect(screenTopOf(ctx, 'r28')).toBe(0);
     expect(
-      ctx.viewport().querySelector<HTMLElement>('[data-row-key="r28"]')!.parentElement!
-        .getBoundingClientRect().top
+      ctx
+        .viewport()
+        .querySelector<HTMLElement>('[data-row-key="r28"]')!
+        .parentElement!.getBoundingClientRect().top
     ).toBe(72);
   } finally {
     unmount(ctx);
@@ -1495,9 +1500,63 @@ it('re-anchors a hidden tab to the latest user row when reshown with a new unrea
     expect(ctx.state.current?.isSticky).toBe(false);
     expect(screenTopOf(ctx, 'r30')).toBe(0);
     expect(
-      ctx.viewport().querySelector<HTMLElement>('[data-row-key="r30"]')!.parentElement!
-        .getBoundingClientRect().top
+      ctx
+        .viewport()
+        .querySelector<HTMLElement>('[data-row-key="r30"]')!
+        .parentElement!.getBoundingClientRect().top
     ).toBe(24);
+  } finally {
+    unmount(ctx);
+  }
+});
+
+it('mode=follow unread entry supersedes stale saved read state and returns hidden tabs to bottom sticky', async () => {
+  const sessionId = 'engine-bot-unread-follow' as SessionId;
+  const keys = rowKeys(30);
+  saveScrollState(sessionId, {
+    formatVersion: 1,
+    intent: {
+      kind: 'read',
+      anchor: {
+        kind: 'row',
+        turnId: 'r2',
+        turnIndex: 2,
+        rowKey: 'r2',
+        item: null,
+        offsetPx: 0,
+      },
+      screenY: 0,
+    },
+    sizes: null,
+  });
+
+  const hidden = { current: false };
+  const ctx = mount(sessionId, keys, undefined, {
+    strict: true,
+    hidden,
+    contentTop: 24,
+    entryAnchor: { token: 1, rowKey: null, synced: true, mode: 'follow' },
+  });
+  try {
+    await ctx.settle();
+    expect(ctx.state.current?.isSticky).toBe(true);
+
+    // User scrolls up to read earlier messages, then hides the tab.
+    await act(async () => {
+      ctx.handle.current?.scrollRowToTop(2, { smooth: false });
+    });
+    await ctx.settle();
+    expect(ctx.state.current?.isSticky).toBe(false);
+
+    hidden.current = true;
+    ctx.setKeys([...keys, 'r30']);
+    await ctx.settle();
+
+    // Reshowing with a new unread follow token lands back at the bottom in sticky follow mode.
+    hidden.current = false;
+    ctx.setEntryAnchor({ token: 2, rowKey: null, synced: true, mode: 'follow' });
+    await ctx.settle();
+    expect(ctx.state.current?.isSticky).toBe(true);
   } finally {
     unmount(ctx);
   }

@@ -8,7 +8,7 @@ Translation: current
 ## 场景
 
 用户和 agent 在对话中商定了修法。从这时起，用户希望剩下的例行步骤不再需要自己：开
-PR、等 CI、修失败的检查、解决冲突，以及在用户选择时于 CI 通过后合入。现在每一步都要
+PR、等 CI、修失败的检查、解决冲突，以及在用户选择时于 CI 通过后合入。没有自动交付时，每一步都要
 点按钮或打字，步骤之间的等待都花在盯 CI 上。
 
 ## 决定
@@ -56,7 +56,8 @@ PR、等 CI、修失败的检查、解决冲突，以及在用户选择时于 CI
 - 关闭自动交付在正在进行的交付轮次结束后生效，被清除的状态行不会再次出现，尚未发出
   的请求也会撤回。
 - 会话 Stop 按现有规则阻塞待发请求，只有用户能恢复。
-- 不支持在多个仓库都有 PR 的会话，也不支持加密工作区（那里不运行 PR 轮询器）。加密
+- 多个仓库都有 PR 时，按顺序逐个交付。
+- 不支持加密工作区（那里不运行 PR 轮询器）。加密
   工作区直接拒绝该设置，而不是接受一个无法执行的设置。
 
 ## 未决问题
@@ -74,7 +75,7 @@ PR、等 CI、修失败的检查、解决冲突，以及在用户选择时于 CI
   因由 `session-info-action-state.ts` 里的 `resolveSessionInfoBarAutoDeliveryAction`
   决定，由 `packages/components/tests/session-info-action-state.test.ts` 与
   `packages/components/tests/session-info-context-actions.test.tsx` 覆盖。
-- 理由：[决策笔记](../.agents/notes/proposed/feature/2026-11-16-session-auto-delivery.zh.md)。
+- 理由：[决策笔记](../.agents/notes/implemented/feature/2026-11-16-session-auto-delivery.zh.md)。
 - 验证：`apps/cli/src/automations/automations.test.ts` 中的合成账本测试覆盖请求顺序、
   次数上限、守卫和请求文字，另有一个属性测试在生成的观察与结果序列上检查次数上限、
   请求前提和停止规则。尚未在真实仓库或 GitHub 账号上运行。

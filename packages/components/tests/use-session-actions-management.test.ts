@@ -3,6 +3,7 @@ import { createSessionControlPlaneMirror } from '@lody/shared/session-control-pl
 import { cloudOperations } from '../src/lib/cloud-api-operations';
 import { buildVisibleMachineIndex } from '../src/lib/visible-machine-index';
 import { statusViewSessionFromMeta } from '../src/lib/status-view-state';
+import { sessionHasUnreadMessages } from '../src/lib/session-read-receipt';
 import { useVisibleSessionMetas } from '../src/hooks/use-visible-session-metas';
 import { machineMetaCacheAtom } from '../src/atoms/doc-meta';
 import { userAtom } from '../src/atoms';
@@ -52,6 +53,7 @@ import {
   type SessionMeta,
   type SessionToCreate,
   type WorkspaceId,
+  readSessionBotKind,
 } from '@lody/shared';
 import {
   CLOUD_PLATFORM_CAPABILITIES,
@@ -774,6 +776,27 @@ describe('useSessionActions', () => {
     expect(meta.project).toMatchObject({ branch: selector });
   });
 
+  it('writes the coordinator marker with the first turn and leaves ordinary sessions unmarked', async () => {
+    const metaRepo = createSessionMetaRepo([]);
+    const runtime = createRuntime({ repo: metaRepo.repo });
+    const actions = await renderActions(runtime);
+    const coordinatorId = 'session-coordinator' as SessionId;
+    const ordinaryId = 'session-ordinary' as SessionId;
+
+    const coordinator = await actions.startSession(
+      { ...createSessionPayload(coordinatorId), bot: { version: 1 } },
+      userInput('plan the release')
+    );
+    await actions.startSession(createSessionPayload(ordinaryId), userInput('fix the bug'));
+
+    expect(metaRepo.getSession(coordinatorId)).toMatchObject({
+      bot: { version: 1 },
+      latestUserMsgId: coordinator.historyEntry.id,
+    });
+    expect(readSessionBotKind(metaRepo.getSession(coordinatorId))).toBe('v1');
+    expect(metaRepo.getSession(ordinaryId)).not.toHaveProperty('bot');
+  });
+
   it('writes a Focus orderKey below every existing key so a new top-level session leads 进行中', async () => {
     const sessionId = 'session-focus-order' as SessionId;
     const metaRepo = createSessionMetaRepo([]);
@@ -823,7 +846,6 @@ describe('useSessionActions', () => {
       });
     }
   );
-
   const userInput = (text: string) =>
     ({
       role: 'user',
@@ -2084,6 +2106,64 @@ describe('useSessionActions', () => {
     await actions.markSessionRead(tab.id, tab.lastMessageAt);
 
     expect(tree.metaRepo.getSession(root.id)?.lastReadAt).toBeGreaterThanOrEqual(wokeAt);
+  });
+
+  it('reading a Tab that finished after the wake-up clears the woken mark', async () => {
+    const tree = createOpenedSubTree('read-tab-after-wake');
+    const base = Date.now() - 60 * 60_000;
+    const root = {
+      ...tree.rootSession,
+      lastMessageAt: base + 2_500,
+      unreadMessageAt: base + 1_000,
+      lastReadAt: base + 1_000,
+      snoozedUntil: base + 2_000,
+    };
+    const tab = { ...tree.tabSession, lastMessageAt: base + 2_500, unreadMessageAt: base + 2_500 };
+    tree.metaRepo.setMeta(getSessionRoomId(root.id), root);
+    tree.metaRepo.setMeta(getSessionRoomId(tab.id), tab);
+    const actions = await renderActions(createRuntime({ repo: tree.metaRepo.repo }), {
+      sessionMetaCache: { [getSessionRoomId(root.id)]: root, [getSessionRoomId(tab.id)]: tab },
+    });
+
+    await actions.markSessionRead(tab.id, tab.lastMessageAt);
+
+    expect(sessionHasUnreadMessages(tree.metaRepo.getSession(root.id)!)).toBe(false);
+  });
+
+  it("reading a contained Tab keeps the main tab's own unread output", async () => {
+    const tree = createOpenedSubTree('read-tab-keeps-main');
+    const base = Date.now() - 60 * 60_000;
+    const root = {
+      ...tree.rootSession,
+      lastMessageAt: base + 3_000,
+      unreadMessageAt: base + 1_500,
+      lastReadAt: base + 1_000,
+    };
+    const tab = { ...tree.tabSession, lastMessageAt: base + 2_000, unreadMessageAt: base + 2_000 };
+    tree.metaRepo.setMeta(getSessionRoomId(root.id), root);
+    tree.metaRepo.setMeta(getSessionRoomId(tab.id), tab);
+    const actions = await renderActions(createRuntime({ repo: tree.metaRepo.repo }), {
+      sessionMetaCache: { [getSessionRoomId(root.id)]: root, [getSessionRoomId(tab.id)]: tab },
+    });
+
+    await actions.markSessionRead(tab.id, tab.lastMessageAt);
+
+    expect(sessionHasUnreadMessages(tree.metaRepo.getSession(tab.id)!)).toBe(false);
+    expect(sessionHasUnreadMessages(tree.metaRepo.getSession(root.id)!)).toBe(true);
+  });
+
+  it('a send in a contained Tab does not mark a read main tab unread', async () => {
+    const tree = createOpenedSubTree('send-tab-main-read');
+    const readAt = Date.now() - 60 * 60_000;
+    const root = { ...tree.rootSession, lastMessageAt: readAt, lastReadAt: readAt };
+    tree.metaRepo.setMeta(getSessionRoomId(root.id), root);
+    const actions = await renderActions(createRuntime({ repo: tree.metaRepo.repo }));
+
+    await actions.touchSessionActivity(tree.tabSession.id);
+
+    const after = tree.metaRepo.getSession(root.id)!;
+    expect(after.lastMessageAt).toBeGreaterThan(readAt);
+    expect(sessionHasUnreadMessages(after)).toBe(false);
   });
 
   it('plugin create signs and activates exactly the reserved initial turn and fails closed without its device signer', async () => {
