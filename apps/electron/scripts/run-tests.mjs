@@ -76,6 +76,7 @@ export const ELECTRON_TEST_GROUPS = [
       'src/main/services/app-server-runtime.test.mjs',
       'src/main/services/sync-logs-export.test.mjs',
       'src/renderer/src/app-server-doc-bridge.test.mjs',
+      'src/renderer/src/app-server-workspace.test.mjs',
       'src/renderer/renderer-csp.test.mjs',
       'src/renderer/src/auth-callback-transaction.test.mjs',
       'src/renderer/src/local-e2ee-repair-wizard.test.mjs',
