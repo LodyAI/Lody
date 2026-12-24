@@ -29,7 +29,7 @@ use loro_e2ee::loro_e2ee_core::protocol::ledger::types::{
 use loro_e2ee::loro_e2ee_core::{GroupId, ProtocolProfile};
 use loro_e2ee::{
     CustodyContainer, CustodyScope, E2eeBackend, E2eeRuntime, E2eeRuntimeConfig, GroupLocalState,
-    LedgerCheckpointPayload, RuntimeError, SimControlCloud, UpgradeHalt, WipeReason,
+    LedgerCheckpointPayload, RuntimeError, SimControlCloud, StoreError, UpgradeHalt, WipeReason,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -1528,7 +1528,7 @@ impl LoroE2eeRuntimeEngine {
     ) -> PortResult<Value> {
         validate_workspace_id(&workspace_id.0)?;
         let ws_lock = self.desktop_workspace_lock(workspace_id);
-        let _ws_guard = ws_lock.lock().await;
+        let ws_guard = ws_lock.lock().await;
         let page = payload.get("page").unwrap_or(payload);
         let page_ws = require_str(page, "workspaceId")
             .map_err(|_| PortError::new(PortErrorKind::InvalidInput, "e2ee_invalid-input"))?;
@@ -1775,11 +1775,20 @@ impl LoroE2eeRuntimeEngine {
         stored.ledger_checkpoint_cbor = next_ckpt
             .encode()
             .map_err(|e| map_desktop_runtime_err(&e))?;
-        let _rev = self
+        match self
             .store
             .save_atomic(&scope, Some(expected_rev), &stored)
             .await
-            .map_err(|e| PortError::new(PortErrorKind::Internal, e.to_string()))?;
+        {
+            Ok(_rev) => {}
+            // A background key round synced the ledger meanwhile: apply the page to what it saved.
+            Err(StoreError::Conflict { .. }) => {
+                drop(ws_guard);
+                return Box::pin(self.handle_desktop_ingest_ledger_records(workspace_id, payload))
+                    .await;
+            }
+            Err(e) => return Err(PortError::new(PortErrorKind::Internal, e.to_string())),
+        }
 
         for (pos, rec_hex, _) in raw_records {
             known_records.insert(pos, rec_hex);

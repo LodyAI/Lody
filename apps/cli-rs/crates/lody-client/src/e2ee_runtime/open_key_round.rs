@@ -942,6 +942,8 @@ mod tests {
             )
             .await
             .unwrap();
+        // The round this open started also writes to the ledger; seed only after it is done.
+        engine.open_key_rounds.wait_idle_for_tests(&ws).await;
         let (missing_secrets, missing_did) = admit_peer_device(
             &engine,
             &sim_cloud,
@@ -1128,6 +1130,8 @@ mod tests {
             )
             .await
             .unwrap();
+        // The round this open started also writes to the ledger; seed only after it is done.
+        engine.open_key_rounds.wait_idle_for_tests(&ws).await;
         let (_s1, did_a) = admit_peer_device(
             &engine,
             &sim_cloud,
