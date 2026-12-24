@@ -1404,7 +1404,9 @@ fn build_diff_page(
             status: CodeCollabV3OkStatus::Ok,
             revision: input.revision.to_string(),
             comparison_id: input.comparison_id.to_string(),
-            base: input.base.map(ToOwned::to_owned),
+            base: input
+                .base
+                .map(|b| super::project_group::display_base(b).to_owned()),
             entries: entries.to_vec(),
             next_cursor,
             coverage,
@@ -1430,7 +1432,9 @@ fn build_diff_page(
                 CodeCollabV3Coverage::Complete
             },
             limited_reason: input.prior_limited_reason.map(ToOwned::to_owned),
-            base: input.base.map(ToOwned::to_owned),
+            base: input
+                .base
+                .map(|b| super::project_group::display_base(b).to_owned()),
             revision: input.revision.to_string(),
             comparison_id: input.comparison_id.to_string(),
         });
@@ -1528,7 +1532,9 @@ fn build_diff_page(
         next_cursor: final_next_cursor,
         coverage,
         limited_reason: effective_limited_reason,
-        base: input.base.map(ToOwned::to_owned),
+        base: input
+            .base
+            .map(|b| super::project_group::display_base(b).to_owned()),
         revision: input.revision.to_string(),
         comparison_id: input.comparison_id.to_string(),
     })

@@ -1563,6 +1563,16 @@ pub trait DataPlanePushSink: Send + Sync {
     ) -> PortResult<()> {
         Err(PortError::capability_unavailable("push_room_blocking"))
     }
+
+    /// Pulls a workspace-bundle room (`Meta`, `Doc`, or `FlockDoc`) from remote before export.
+    fn sync_bundle_room_for_read_blocking(
+        &self,
+        _workspace_id: &str,
+        _room: DataPlaneRoom,
+        _timeout_ms: u64,
+    ) -> PortResult<()> {
+        Ok(())
+    }
 }
 
 /// Atomic snapshot of a TS schedule document's authorization records and Loro causal fence.
@@ -2339,6 +2349,32 @@ pub trait DataPlaneSyncPort: Send + Sync {
         Ok(WorkspaceSecurityMode::Plaintext)
     }
 
+    /// Verifies the workspace is unlocked and readable enough to export a plaintext bundle.
+    fn check_workspace_bundle_export_ready(&self, workspace_id: &WorkspaceId) -> PortResult<()> {
+        match self.workspace_bundle_security_mode(workspace_id)? {
+            WorkspaceSecurityMode::Plaintext => Ok(()),
+            WorkspaceSecurityMode::Encrypted { .. } | WorkspaceSecurityMode::Unknown => {
+                Err(PortError::new(
+                    PortErrorKind::Forbidden,
+                    "workspace bundle export is only supported for plaintext workspaces in Rust daemon yet",
+                ))
+            }
+        }
+    }
+
+    /// Verifies the workspace is unlocked and writable enough to import a plaintext bundle.
+    fn check_workspace_bundle_import_ready(&self, workspace_id: &WorkspaceId) -> PortResult<()> {
+        match self.workspace_bundle_security_mode(workspace_id)? {
+            WorkspaceSecurityMode::Plaintext => Ok(()),
+            WorkspaceSecurityMode::Encrypted { .. } | WorkspaceSecurityMode::Unknown => {
+                Err(PortError::new(
+                    PortErrorKind::Forbidden,
+                    "workspace bundle import is only supported for plaintext workspaces in Rust daemon yet",
+                ))
+            }
+        }
+    }
+
     /// Exports raw CRDT room snapshots and metadata for a workspace bundle without mutating state.
     fn export_workspace_bundle_rooms(
         &self,
@@ -2348,6 +2384,13 @@ pub trait DataPlaneSyncPort: Send + Sync {
             PortErrorKind::Unavailable,
             "raw workspace bundle export is not supported by this data plane",
         ))
+    }
+
+    fn list_workspace_bundle_sync_rooms(
+        &self,
+        _workspace_id: &WorkspaceId,
+    ) -> PortResult<Vec<DataPlaneRoom>> {
+        Ok(Vec::new())
     }
 
     /// Plans a workspace bundle import on detached copies without mutating the target workspace.

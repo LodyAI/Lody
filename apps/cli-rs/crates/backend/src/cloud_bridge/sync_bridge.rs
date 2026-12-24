@@ -676,6 +676,31 @@ impl CloudCoordinator {
         }
     }
 
+    /// Registers a room the user asked to upload, so the push below reaches the server.
+    pub(super) fn open_room_for_push(
+        &self,
+        workspace_id: &str,
+        room: &lody_ports::DataPlaneRoom,
+    ) -> PortResult<()> {
+        if let Some(link) = self.workspace_link_for(workspace_id)
+            && let Ok(snap) = link.auth.current()
+            && let Some((url, is_flock)) =
+                self.bundle_room_url(&snap.gateway_base_url, workspace_id, room)?
+        {
+            let entry = self.register_room_entry(workspace_id, room.clone(), url, is_flock, false);
+            // The daemon only reads the workspace catalog, except when the user asks it to write
+            // there: an import or an MCP server change.
+            if matches!(room, lody_ports::DataPlaneRoom::FlockDoc { flock_doc_id }
+                if *flock_doc_id == format!("{workspace_id}:wf:workspace"))
+            {
+                entry
+                    .read_only
+                    .store(false, std::sync::atomic::Ordering::SeqCst);
+            }
+        }
+        Ok(())
+    }
+
     pub(super) fn push_room_blocking_on(
         self: &Arc<Self>,
         rt: &tokio::runtime::Handle,
@@ -683,6 +708,7 @@ impl CloudCoordinator {
         room: lody_ports::DataPlaneRoom,
         timeout_ms: u64,
     ) -> PortResult<()> {
+        self.open_room_for_push(workspace_id, &room)?;
         let Some((link, entry)) = self.mark_room_dirty(workspace_id, &room) else {
             return Err(PortError::new(
                 PortErrorKind::Unavailable,
@@ -738,5 +764,109 @@ impl CloudCoordinator {
             .sync_port
             .is_meta_doc_deleted(&lody_ports::WorkspaceId(workspace_id.to_string()), &doc_id)
             .unwrap_or(false)
+    }
+
+    /// The stream a workspace-bundle room lives in, and whether it is a Flock. `None` for Roost
+    /// history, which has its own transport.
+    fn bundle_room_url(
+        &self,
+        base: &str,
+        workspace_id: &str,
+        room: &lody_ports::DataPlaneRoom,
+    ) -> PortResult<Option<(String, bool)>> {
+        let target = match room {
+            lody_ports::DataPlaneRoom::Meta => {
+                (self.meta_url_for_workspace(base, workspace_id), true)
+            }
+            lody_ports::DataPlaneRoom::Doc { doc_id } => {
+                let url = if let Some(sid) = doc_id.strip_prefix("session-")
+                    && !doc_id.starts_with("session-comment-")
+                {
+                    self.session_doc_url_for_workspace(base, workspace_id, sid)
+                } else if let Some(sched_id) = doc_id.strip_prefix("schedule-") {
+                    self.schedule_doc_url_for_workspace(base, workspace_id, sched_id)
+                } else if doc_id.starts_with("today-") {
+                    self.today_doc_url(base, workspace_id, doc_id)?
+                } else {
+                    let bucket = self.workspace_bucket_id(workspace_id);
+                    let stream_id = if let Some(tid) = doc_id.strip_prefix("task-") {
+                        format!("{workspace_id}:t:{tid}")
+                    } else if let Some(pid) = doc_id.strip_prefix("preview-comment-") {
+                        format!("{workspace_id}:pc:{pid}")
+                    } else {
+                        doc_id.clone()
+                    };
+                    crate::loro_streams::durable_stream_url_in_bucket(base, bucket, &stream_id)?
+                };
+                (url, false)
+            }
+            lody_ports::DataPlaneRoom::FlockDoc { flock_doc_id } => {
+                let url = if let Some(mid) = flock_doc_id
+                    .strip_prefix(&format!("{workspace_id}:mf:"))
+                    .filter(|s| !s.is_empty())
+                {
+                    self.machine_flock_url_for_workspace(base, workspace_id, mid)
+                } else if *flock_doc_id == format!("{workspace_id}:sr") {
+                    self.schedule_registry_url_for_workspace(base, workspace_id)
+                } else {
+                    let bucket = self.workspace_bucket_id(workspace_id);
+                    crate::loro_streams::durable_stream_url_in_bucket(base, bucket, flock_doc_id)?
+                };
+                (url, true)
+            }
+            lody_ports::DataPlaneRoom::RoostStream { .. } => return Ok(None),
+        };
+        Ok(Some(target))
+    }
+
+    pub(super) fn sync_bundle_room_for_read_blocking_on(
+        self: &Arc<Self>,
+        rt: &tokio::runtime::Handle,
+        workspace_id: &str,
+        room: lody_ports::DataPlaneRoom,
+        timeout_ms: u64,
+    ) -> PortResult<()> {
+        let Some(link) = self.workspace_link_for(workspace_id) else {
+            return Err(PortError::new(
+                PortErrorKind::Unavailable,
+                "Remote workspace link is unavailable",
+            ));
+        };
+        let snap = link.auth.current()?;
+        let Some((url, is_flock)) =
+            self.bundle_room_url(&snap.gateway_base_url, workspace_id, &room)?
+        else {
+            return Ok(());
+        };
+        let entry = self.register_room_entry(workspace_id, room.clone(), url, is_flock, false);
+        let done = Arc::new((
+            Mutex::new(None::<PortResult<()>>),
+            parking_lot::Condvar::new(),
+        ));
+        let done_cb = Arc::clone(&done);
+        let coord = Arc::clone(self);
+        let ws_owned = workspace_id.to_string();
+        rt.spawn(async move {
+            let res = coord
+                .bootstrap_room_from_remote(&ws_owned, &room, &entry, &link)
+                .await
+                .map(|_| ());
+            let mut g = done_cb.0.lock();
+            *g = Some(res);
+            done_cb.1.notify_all();
+        });
+        let mut guard = done.0.lock();
+        if guard.is_none()
+            && done
+                .1
+                .wait_for(&mut guard, std::time::Duration::from_millis(timeout_ms))
+                .timed_out()
+        {
+            return Err(PortError::retryable(
+                "Timed out waiting for room sync before export",
+                None,
+            ));
+        }
+        guard.take().unwrap_or(Ok(()))
     }
 }

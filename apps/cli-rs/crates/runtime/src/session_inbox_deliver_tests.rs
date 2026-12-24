@@ -409,4 +409,133 @@ mod tests {
                 .is_some_and(|p| p.in_message_queue)
         );
     }
+
+    /// An external message in an encrypted workspace must carry this machine's signature, or the
+    /// turn gate would refuse it. While the signing key is locked the sender is told to retry.
+    #[test]
+    fn encrypted_workspace_waits_for_the_signing_key_then_queues_a_signed_message() {
+        use crate::e2ee_gateway::{
+            E2eeLedgerDeviceRecord, E2eeWorkspaceTrustPort, E2eeWorkspaceTrustState,
+            InMemoryE2eeWorkspaceTrust,
+        };
+        use loro_e2ee_core::ProtocolProfile;
+        use loro_e2ee_core::pq_sig::derive_device_p384_key;
+
+        let temp = tempfile::tempdir().unwrap();
+        let mid = MachineId("mach-enc".to_string());
+        let ws = WorkspaceId("ws-enc".to_string());
+        let sid = "sess-enc";
+        let genesis = [0x42u8; 32];
+        let device_id = [0x11u8; 32];
+        let ledger_head = [0x33u8; 32];
+        let owner_membership = hex::encode([0x22u8; 16]);
+        let key = derive_device_p384_key(&[0x55u8; 32], &ProtocolProfile::lody_v1());
+
+        let hub = LoroEngineHub::in_memory(mid.clone());
+        hub.configure_workspace_e2ee(&ws, genesis, [0x88u8; 32], &[])
+            .unwrap();
+        let room_id = format!("session-{sid}");
+        DataPlaneSyncPort::flock_put_batch(
+            &*hub,
+            &ws,
+            &lody_ports::DataPlaneRoom::Meta,
+            &[(&["e", &room_id], &json!(true))],
+        )
+        .unwrap();
+        DataPlaneSyncPort::update_loro_session_meta_fields(
+            &*hub,
+            &ws,
+            sid,
+            &BTreeMap::from([
+                ("machineId".to_string(), json!(mid.0)),
+                ("userId".to_string(), json!("u-owner")),
+                ("cliType".to_string(), json!("builtin")),
+                ("agentType".to_string(), json!("codex")),
+            ]),
+        )
+        .unwrap();
+
+        let trust = Arc::new(InMemoryE2eeWorkspaceTrust::new());
+        trust.set_workspace_trust(E2eeWorkspaceTrustState {
+            workspace_id: ws.clone(),
+            genesis,
+            owner_membership_id: owner_membership.clone(),
+            generation: hex::encode([0x77u8; 32]),
+            protocol_profile: ProtocolProfile::lody_v1(),
+        });
+        trust.set_local_machine_device_id(ws.clone(), device_id);
+        trust.insert_ledger_head(ws.clone(), 1, ledger_head);
+        trust.upsert_device(
+            ws.clone(),
+            E2eeLedgerDeviceRecord {
+                device_id,
+                membership_id: owner_membership,
+                user_id: UserId("u-owner".to_string()),
+                is_owner: true,
+                is_recovery: false,
+                revoked: false,
+                signing_public_key: key.public_key().to_vec(),
+            },
+        );
+
+        let rt = build_runtime(
+            temp.path(),
+            &mid,
+            Arc::clone(&hub),
+            Arc::clone(&hub) as Arc<dyn DataPlaneSyncPort>,
+            Some(MockBackend::new(MockAccess::Allowed)),
+        );
+        rt.e2ee_gateway()
+            .set_trust_port(Arc::clone(&trust) as Arc<dyn E2eeWorkspaceTrustPort>);
+        let genesis_hash = hex::encode(genesis);
+        rt.workspaces
+            .write()
+            .attach(
+                &ws,
+                WorkspaceSecurityMode::Encrypted { genesis_hash },
+                &tokio_util::sync::CancellationToken::new(),
+            )
+            .unwrap();
+
+        assert_eq!(
+            rt.deliver_session_inbox_blocking("u-owner", sample_req(sid))
+                .unwrap(),
+            SessionInboxDeliverOutcome::Retry {
+                reason: "encrypted_signing_unavailable".to_string(),
+            }
+        );
+        assert!(
+            hub.read_loro_session_mq_entries(&ws, sid)
+                .unwrap()
+                .is_empty()
+        );
+
+        trust.set_local_machine_signing_key(ws.clone(), *key.private_scalar(), 1, ledger_head);
+        let outcome = rt
+            .deliver_session_inbox_blocking("u-owner", sample_req(sid))
+            .unwrap();
+        let SessionInboxDeliverOutcome::Queued { user_turn_id, .. } = outcome else {
+            panic!("expected Queued, got {outcome:?}");
+        };
+        let queued = hub.read_loro_session_mq_entries(&ws, sid).unwrap();
+        assert_eq!(queued.len(), 1);
+        let turn = json!({
+            "inputConfig": queued[0]["acpSessionConfig"],
+            "e2eeIntent": queued[0]["e2eeIntent"],
+        });
+        assert!(
+            crate::machine_input_intent::verify_stored_turn_intent(
+                trust.as_ref(),
+                &ws,
+                genesis,
+                &mid,
+                sid,
+                &user_turn_id,
+                &turn,
+                false,
+            )
+            .unwrap()
+            .is_some()
+        );
+    }
 }

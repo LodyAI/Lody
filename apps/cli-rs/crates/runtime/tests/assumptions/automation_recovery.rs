@@ -1612,7 +1612,8 @@ async fn loro_mq_cancel_withdraws_and_active_cancel_vs_slot_superseded_behaves_c
                 deleted: false,
                 local_project_id: None,
                 base_branch: None,
-                title: None,
+                // Without a title the daemon sends its own title prompt, which this test would count.
+                title: Some("Cancel".to_string()),
                 status: SessionRunStatus::Idle,
                 queue_paused: false,
                 queued_count: 0,

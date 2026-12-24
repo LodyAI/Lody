@@ -295,6 +295,8 @@ impl LoroSessionRunner {
             writer: None,
             unconfirmed_write_error: Arc::new(Mutex::new(None)),
             pending_tool_details: Arc::new(Mutex::new(Default::default())),
+            worktree: Some(Arc::clone(&self.deps.worktree)),
+            data_dir: self.data_dir().map(Path::to_path_buf),
         }
     }
 

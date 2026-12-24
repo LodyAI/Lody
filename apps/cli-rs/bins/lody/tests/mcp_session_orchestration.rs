@@ -2490,7 +2490,8 @@ async fn parent_busy_cancel_child_fail_read_state_and_restart_deliver_receipt_on
         .expect("set lastCanceledTurn");
     h.runtime
         .notify_data_plane_room_changed(&h.ws, &DataPlaneRoom::Meta);
-    release_tx.send(true).expect("release parent turn 1");
+    // The cancel may already have ended the held prompt and dropped its receiver.
+    release_tx.send_replace(true);
 
     h.acp_state.prompt_signal.wait_for_at_least(3).await;
     tokio::time::timeout(Duration::from_secs(5), async {

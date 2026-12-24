@@ -1781,6 +1781,8 @@ async fn switching_providers_on_existing_session_slot_succeeds() {
         writer: None,
         unconfirmed_write_error: Arc::new(Mutex::new(None)),
         pending_tool_details: Arc::new(Mutex::new(Default::default())),
+        worktree: None,
+        data_dir: None,
     };
     let meta = LoroMetaSessionInfo {
         session_id: "s-switch".to_string(),
@@ -2339,4 +2341,374 @@ async fn codex_api_key_auth_rejects_401_and_preserves_old_key_then_saves_on_succ
     assert_eq!(store.api_key(&codex).expect("new key saved"), "sk-new-good");
 
     server.abort();
+}
+
+#[test]
+fn history_import_uses_bound_account_home_and_never_sees_default_home() {
+    use crate::test_support::{
+        NoopArtifacts, NoopDiff, NoopHistory, NoopInbox, NoopProjects, NoopWorktree,
+    };
+    use lody_ports::{
+        AcpEventSink, AcpLauncherPort, AcpProtocolVersion, AcpSessionPort, AcpSpawnSpec,
+        AgentHistoryListQuery, AgentHistoryReplay, AgentHistorySession, DataPlaneRoom,
+        DataPlaneSyncPort as _, ProjectHistoryPort as _, ProjectHistoryRequest, UserId,
+    };
+    use std::sync::Arc;
+
+    struct HomePartitionedAcp {
+        claude_bound_home: String,
+        codex_bound_home: String,
+    }
+
+    impl AcpLauncherPort for HomePartitionedAcp {
+        fn max_concurrent_starts(&self) -> usize {
+            2
+        }
+        fn launch_session(
+            &self,
+            _: &AcpSpawnSpec,
+            _: Arc<dyn AcpEventSink>,
+        ) -> PortResult<Box<dyn AcpSessionPort>> {
+            Err(PortError::capability_unavailable("test"))
+        }
+        fn list_history_sessions(
+            &self,
+            spec: &AcpSpawnSpec,
+            _: &AgentHistoryListQuery,
+        ) -> PortResult<Vec<AgentHistorySession>> {
+            if spec.adapter_id.contains("claude") {
+                if spec.env.get("CLAUDE_CONFIG_DIR").map(String::as_str)
+                    == Some(self.claude_bound_home.as_str())
+                {
+                    assert!(
+                        !spec.env.contains_key("ANTHROPIC_API_KEY"),
+                        "bound Claude history import must scrub host ANTHROPIC_API_KEY"
+                    );
+                    return Ok(vec![AgentHistorySession {
+                        session_id: "claude-bound-conv".to_string(),
+                        title: Some("Bound Claude chat".to_string()),
+                        updated_at: Some("2026-05-01T00:00:00Z".to_string()),
+                    }]);
+                }
+                return Ok(vec![AgentHistorySession {
+                    session_id: "claude-default-conv".to_string(),
+                    title: Some("Default Claude chat".to_string()),
+                    updated_at: Some("2026-05-01T00:00:00Z".to_string()),
+                }]);
+            }
+            if spec.env.get("CODEX_HOME").map(String::as_str)
+                == Some(self.codex_bound_home.as_str())
+            {
+                assert!(
+                    !spec.env.contains_key("OPENAI_API_KEY"),
+                    "bound Codex history import must scrub host OPENAI_API_KEY"
+                );
+                return Ok(vec![AgentHistorySession {
+                    session_id: "codex-bound-conv".to_string(),
+                    title: Some("Bound Codex chat".to_string()),
+                    updated_at: Some("2026-05-01T00:00:00Z".to_string()),
+                }]);
+            }
+            Ok(vec![AgentHistorySession {
+                session_id: "codex-default-conv".to_string(),
+                title: Some("Default Codex chat".to_string()),
+                updated_at: Some("2026-05-01T00:00:00Z".to_string()),
+            }])
+        }
+        fn read_history_session(
+            &self,
+            spec: &AcpSpawnSpec,
+            acp_session_id: &str,
+        ) -> PortResult<AgentHistoryReplay> {
+            let expected_home = match acp_session_id {
+                "claude-bound-conv" => spec
+                    .env
+                    .get("CLAUDE_CONFIG_DIR")
+                    .is_some_and(|v| v == &self.claude_bound_home),
+                "codex-bound-conv" => spec
+                    .env
+                    .get("CODEX_HOME")
+                    .is_some_and(|v| v == &self.codex_bound_home),
+                _ => true,
+            };
+            assert!(
+                expected_home,
+                "read_history_session({acp_session_id}) launched with wrong home env: {:?}",
+                spec.env
+            );
+            Ok(AgentHistoryReplay {
+                protocol_version: AcpProtocolVersion::V1,
+                updates: vec![
+                    json!({
+                        "sessionId": acp_session_id,
+                        "update": {
+                            "sessionUpdate": "user_message_chunk",
+                            "content": { "type": "text", "text": format!("hello {acp_session_id}") }
+                        }
+                    }),
+                    json!({
+                        "sessionId": acp_session_id,
+                        "update": {
+                            "sessionUpdate": "agent_message_chunk",
+                            "content": { "type": "text", "text": "ok" }
+                        }
+                    }),
+                ],
+                config_options: None,
+            })
+        }
+    }
+
+    let tmp = TempDir::new().expect("tempdir");
+    let data_dir = tmp.path().join("data");
+    let project_root = tmp.path().join("proj");
+    fs::create_dir_all(&project_root).expect("proj");
+    let ws = lody_ports::WorkspaceId("local".to_string());
+    let mid = lody_ports::MachineId("m1".to_string());
+
+    let claude_pid = "12121212-1212-4212-8212-121212121212";
+    let codex_pid = "34343434-3434-4434-8434-343434343434";
+    let missing_pid = "56565656-5656-4656-8656-565656565656";
+
+    let c_cfg = claude_cfg("cfg-hist-claude");
+    let c_binding = parse_provider_account_binding(&json!({
+        "accountProfile": { "mode": "oauth", "profileId": claude_pid }
+    }))
+    .expect("c binding");
+    let ResolvedManagedProfile::AgentOauth(claude_profile) =
+        resolve_profile_for_provider(&data_dir, &ws.0, &mid.0, &c_cfg, &c_binding, true)
+            .expect("provision claude")
+            .expect("claude profile")
+    else {
+        panic!("expected AgentOauth");
+    };
+    AgentProfileStore::from_data_dir(&data_dir)
+        .mark_ready(&claude_profile)
+        .expect("mark claude ready");
+
+    let x_cfg = AgentConfigRecord {
+        id: "cfg-hist-codex".to_string(),
+        cli_type: "builtin".to_string(),
+        agent_type: "codex".to_string(),
+        name: "Codex Bound".to_string(),
+        env: BTreeMap::new(),
+        custom_acp: None,
+        runtime_overrides: None,
+    };
+    let x_binding = parse_provider_account_binding(&json!({
+        "codexAuth": { "mode": "chatgpt", "profileId": codex_pid }
+    }))
+    .expect("x binding");
+    let ResolvedManagedProfile::Codex(codex_profile) =
+        resolve_profile_for_provider(&data_dir, &ws.0, &mid.0, &x_cfg, &x_binding, true)
+            .expect("provision codex")
+            .expect("codex profile")
+    else {
+        panic!("expected Codex");
+    };
+    CodexProfileStore::from_data_dir(&data_dir)
+        .mark_chatgpt_ready(&codex_profile)
+        .expect("mark codex ready");
+
+    let hub =
+        lody_engine::LoroEngineHub::open_dir(tmp.path().join("engine").as_path(), mid.clone())
+            .expect("open hub");
+    let mf_room = DataPlaneRoom::FlockDoc {
+        flock_doc_id: format!("{}:mf:{}", ws.0, mid.0),
+    };
+    hub.flock_put_batch(
+        &ws,
+        &mf_room,
+        &[
+            (
+                &["localProject", "proj-1"],
+                &json!({
+                    "id": "proj-1",
+                    "name": "Proj",
+                    "rootPath": project_root.to_string_lossy(),
+                    "history": {}
+                }),
+            ),
+            (
+                &["agentConfig", "cfg-hist-claude"],
+                &json!({
+                    "id": "cfg-hist-claude",
+                    "machineId": mid.0,
+                    "name": "Claude Bound",
+                    "cliType": "builtin",
+                    "agentType": "claude",
+                    "env": {},
+                    "accountProfile": { "mode": "oauth", "profileId": claude_pid },
+                    "runtimeOverrides": { "claudeCodeExecutable": "\0lody-account-profile-v1" }
+                }),
+            ),
+            (
+                &["agentConfig", "cfg-hist-claude-default"],
+                &json!({
+                    "id": "cfg-hist-claude-default",
+                    "machineId": mid.0,
+                    "name": "Claude Default",
+                    "cliType": "builtin",
+                    "agentType": "claude",
+                    "env": {}
+                }),
+            ),
+            (
+                &["agentConfig", "cfg-hist-claude-missing"],
+                &json!({
+                    "id": "cfg-hist-claude-missing",
+                    "machineId": mid.0,
+                    "name": "Claude Unauthed",
+                    "cliType": "builtin",
+                    "agentType": "claude",
+                    "env": {},
+                    "accountProfile": { "mode": "oauth", "profileId": missing_pid }
+                }),
+            ),
+            (
+                &["agentConfig", "cfg-hist-codex"],
+                &json!({
+                    "id": "cfg-hist-codex",
+                    "machineId": mid.0,
+                    "name": "Codex Bound",
+                    "cliType": "builtin",
+                    "agentType": "codex",
+                    "env": {},
+                    "codexAuth": { "mode": "chatgpt", "profileId": codex_pid },
+                    "runtimeOverrides": { "codexPath": "\0lody-codex-profile-v1" }
+                }),
+            ),
+        ],
+    )
+    .expect("seed machine flock");
+
+    let acp = Arc::new(HomePartitionedAcp {
+        claude_bound_home: claude_profile.home_string(),
+        codex_bound_home: codex_profile.home_string(),
+    });
+    let deps = crate::DaemonDependencies {
+        machine_id: mid.clone(),
+        identity: Arc::new(lody_ports::StaticMachineIdentity(mid)),
+        default_cwd: project_root,
+        shell_command: ("sh".to_string(), Vec::new()),
+        agent_env_builder: Arc::new(|_| {
+            BTreeMap::from([
+                ("PATH".to_string(), "/usr/bin:/bin".to_string()),
+                ("ANTHROPIC_API_KEY".to_string(), "sk-host-leak".to_string()),
+                ("OPENAI_API_KEY".to_string(), "sk-openai-leak".to_string()),
+            ])
+        }),
+        terminal_env_builder: Arc::new(|_| BTreeMap::new()),
+        storage_lease_mode: lody_ports::StorageLeaseMode::OnlineHost,
+        engine: Arc::new(lody_engine::RepoEngineClient::new(Arc::clone(&hub))),
+        history: Arc::new(NoopHistory),
+        inbox: Arc::new(NoopInbox),
+        projects: Arc::new(NoopProjects),
+        schedule_repo: Arc::new(lody_ports::UnavailableScheduleRepo),
+        schedule_ledger: Arc::new(lody_ports::UnavailableScheduleLedger),
+        automation_store: Arc::new(lody_ports::UnavailableAutomationStore),
+        automation_sandbox: Arc::new(lody_ports::UnavailableAutomationSandbox),
+        pr_poller_store: Arc::new(lody_ports::UnavailablePrPollerStore),
+        github_poller: Arc::new(lody_ports::UnavailableGithubPollerClient),
+        diff_store: Arc::new(NoopDiff),
+        artifacts: Arc::new(NoopArtifacts(lody_ports::ManagedArtifactSource::Disabled)),
+        acp,
+        pty: Arc::new(lody_ports::UnavailablePtyPort),
+        worktree: Arc::new(NoopWorktree),
+        backend: None,
+        clock: Arc::new(crate::SystemClock::new()),
+        ids: Arc::new(crate::SystemIdGenerator::new()),
+        storage_lease: None,
+    };
+    let mut runtime = crate::DaemonRuntime::new(deps);
+    runtime.project_catalog_data_dir = Some(data_dir);
+    runtime.data_plane = Some(hub);
+    let port = crate::history_import::service::RuntimeProjectHistory::new(runtime);
+    let user = UserId("user-1".to_string());
+
+    // 1. Bound Claude sees only its own home's history and can import it.
+    let list_claude: ProjectHistoryRequest = serde_json::from_value(json!({
+        "type": "local-project/sync-history",
+        "localProjectId": "proj-1",
+        "provider": { "cliType": "builtin", "agentType": "claude", "agentConfigId": "cfg-hist-claude" }
+    }))
+    .expect("req");
+    let listed = port
+        .run(&ws, &user, &list_claude)
+        .expect("bound Claude history list must succeed");
+    assert_eq!(listed["sessions"].as_array().map(Vec::len), Some(1));
+    assert_eq!(listed["sessions"][0]["acpSessionId"], "claude-bound-conv");
+
+    let import_claude: ProjectHistoryRequest = serde_json::from_value(json!({
+        "type": "local-project/import-history",
+        "localProjectId": "proj-1",
+        "provider": { "cliType": "builtin", "agentType": "claude", "agentConfigId": "cfg-hist-claude" },
+        "acpSessionIds": ["claude-bound-conv"]
+    }))
+    .expect("req");
+    let imported = port
+        .run(&ws, &user, &import_claude)
+        .expect("bound Claude import must succeed");
+    assert_eq!(imported["summary"]["imported"], 1);
+    assert_eq!(imported["summary"]["failed"], 0);
+
+    // 2. Bound Codex sees only its own home's history and can import it.
+    let list_codex: ProjectHistoryRequest = serde_json::from_value(json!({
+        "type": "local-project/sync-history",
+        "localProjectId": "proj-1",
+        "provider": { "cliType": "builtin", "agentType": "codex", "agentConfigId": "cfg-hist-codex" }
+    }))
+    .expect("req");
+    let listed_codex = port
+        .run(&ws, &user, &list_codex)
+        .expect("bound Codex history list must succeed");
+    assert_eq!(listed_codex["sessions"].as_array().map(Vec::len), Some(1));
+    assert_eq!(
+        listed_codex["sessions"][0]["acpSessionId"],
+        "codex-bound-conv"
+    );
+
+    let import_codex: ProjectHistoryRequest = serde_json::from_value(json!({
+        "type": "local-project/import-history",
+        "localProjectId": "proj-1",
+        "provider": { "cliType": "builtin", "agentType": "codex", "agentConfigId": "cfg-hist-codex" },
+        "acpSessionIds": ["codex-bound-conv"]
+    }))
+    .expect("req");
+    let imported_codex = port
+        .run(&ws, &user, &import_codex)
+        .expect("bound Codex import must succeed");
+    assert_eq!(imported_codex["summary"]["imported"], 1);
+    assert_eq!(imported_codex["summary"]["failed"], 0);
+
+    // 3. Default Claude sees only the default home's history.
+    let list_default: ProjectHistoryRequest = serde_json::from_value(json!({
+        "type": "local-project/sync-history",
+        "localProjectId": "proj-1",
+        "provider": { "cliType": "builtin", "agentType": "claude", "agentConfigId": "cfg-hist-claude-default" }
+    }))
+    .expect("req");
+    let listed_default = port
+        .run(&ws, &user, &list_default)
+        .expect("default Claude list");
+    assert_eq!(
+        listed_default["sessions"][0]["acpSessionId"],
+        "claude-default-conv"
+    );
+
+    // 4. Unauthenticated bound account fails closed and never falls back to default home.
+    let list_missing: ProjectHistoryRequest = serde_json::from_value(json!({
+        "type": "local-project/sync-history",
+        "localProjectId": "proj-1",
+        "provider": { "cliType": "builtin", "agentType": "claude", "agentConfigId": "cfg-hist-claude-missing" }
+    }))
+    .expect("req");
+    let err = port
+        .run(&ws, &user, &list_missing)
+        .expect_err("unauthenticated bound account must fail closed");
+    assert!(
+        err.message().contains("not been authenticated"),
+        "expected unauthenticated profile error, got: {}",
+        err.message()
+    );
 }

@@ -1018,6 +1018,18 @@ fn live_daemon_status_and_doctor_authenticate_with_local_token_and_reject_unauth
         "exported bundle must be a ZIP archive"
     );
 
+    // Only owners and admins may import, and the daemon reads the role from its cached catalog.
+    let catalog_path = data_dir.join("workspace-catalog.json");
+    let mut catalog: Value = fs::read_to_string(&catalog_path)
+        .ok()
+        .and_then(|raw| serde_json::from_str(&raw).ok())
+        .unwrap_or_else(|| json!({ "workspaces": [] }));
+    catalog["workspaces"]
+        .as_array_mut()
+        .expect("catalog workspaces")
+        .push(json!({ "workspaceId": "ws-target", "role": "admin" }));
+    fs::write(&catalog_path, catalog.to_string()).expect("seed workspace catalog");
+
     let dry_body = json!({
         "operation": "import",
         "machineId": "machine-status-token-test",

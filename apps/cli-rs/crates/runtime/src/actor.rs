@@ -2947,6 +2947,8 @@ mod elicitation_deadline_tests {
             writer: None,
             unconfirmed_write_error: Arc::new(Mutex::new(None)),
             pending_tool_details: Default::default(),
+            worktree: None,
+            data_dir: None,
         };
         sink.publish_permission_prompt(
             "t-1",

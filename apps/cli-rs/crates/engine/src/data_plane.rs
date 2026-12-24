@@ -406,6 +406,7 @@ fn default_machine_protocol_capabilities() -> Value {
         "sessionHistoryIncremental": 2,
         "sessionHistorySubscription": 1,
         "sessionCancelPolicy": 1,
+        "operationInbox": 2,
         "projectFolderSelection": 1,
         "projectFileRoots": 1,
         "projectRepositoryMembers": 1,
@@ -2392,11 +2393,26 @@ impl DataPlaneSyncPort for LoroEngineHub {
         Ok(self.workspace_security_mode(workspace_id))
     }
 
+    fn check_workspace_bundle_export_ready(&self, workspace_id: &WorkspaceId) -> PortResult<()> {
+        self.require_bundle_export_ready(workspace_id)
+    }
+
+    fn check_workspace_bundle_import_ready(&self, workspace_id: &WorkspaceId) -> PortResult<()> {
+        self.require_bundle_import_ready(workspace_id)
+    }
+
     fn export_workspace_bundle_rooms(
         &self,
         workspace_id: &WorkspaceId,
     ) -> PortResult<WorkspaceBundleEngineExport> {
         self.export_workspace_bundle_rooms_impl(workspace_id)
+    }
+
+    fn list_workspace_bundle_sync_rooms(
+        &self,
+        workspace_id: &WorkspaceId,
+    ) -> PortResult<Vec<DataPlaneRoom>> {
+        self.list_workspace_bundle_sync_rooms_impl(workspace_id)
     }
 
     fn plan_workspace_bundle_import(

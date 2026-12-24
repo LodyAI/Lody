@@ -645,6 +645,8 @@ pub(crate) fn open_session_with_policy(
             .and_then(encode_v2_initial_config_options)
     };
 
+    let additional_directories = resolve_additional_directories(spec, negotiated)?;
+
     let try_existing = |method: &str,
                         existing_sid: &str,
                         is_v2_resume: bool|
@@ -653,6 +655,12 @@ pub(crate) fn open_session_with_policy(
         params.insert("sessionId".to_string(), json!(existing_sid));
         params.insert("cwd".to_string(), json!(spec.cwd));
         params.insert("mcpServers".to_string(), json!(mcp_servers));
+        if !additional_directories.is_empty() {
+            params.insert(
+                "additionalDirectories".to_string(),
+                json!(additional_directories),
+            );
+        }
         if is_v2_resume {
             params.insert("replayFrom".to_string(), json!({ "type": "start" }));
             if let Some(cfg_opts) = setup_v2_config_options() {
@@ -725,6 +733,12 @@ pub(crate) fn open_session_with_policy(
             let mut params = serde_json::Map::new();
             params.insert("cwd".to_string(), json!(spec.cwd));
             params.insert("mcpServers".to_string(), json!(mcp_servers));
+            if !additional_directories.is_empty() {
+                params.insert(
+                    "additionalDirectories".to_string(),
+                    json!(additional_directories),
+                );
+            }
             if let Some(cfg_opts) = setup_v2_config_options() {
                 params.insert("configOptions".to_string(), Value::Array(cfg_opts));
             }
@@ -770,6 +784,32 @@ pub(crate) fn open_session_with_policy(
     })?;
 
     Ok((sid, session_resp))
+}
+
+/// Folders outside the working directory the Agent must reach, such as the plain-folder members of
+/// a project group.
+fn resolve_additional_directories(
+    spec: &AcpSpawnSpec,
+    negotiated: &NegotiatedAcpCapabilities,
+) -> Result<Vec<String>, AcpFailure> {
+    let supports_additional_directories = negotiated
+        .raw_init_result
+        .get("agentCapabilities")
+        .and_then(|c| c.get("sessionCapabilities"))
+        .and_then(|s| s.get("additionalDirectories"))
+        .is_some_and(|v| !v.is_null());
+    match spec
+        .session_config
+        .as_ref()
+        .and_then(|c| c.resolve_additional_directories.as_ref())
+    {
+        Some(resolver) => resolver
+            .resolve(supports_additional_directories)
+            .map_err(|err| AcpFailure::ProtocolNegotiation {
+                detail: err.message().to_owned(),
+            }),
+        None => Ok(Vec::new()),
+    }
 }
 
 /// Reads the adapter-assigned turn id from `update._meta.lody.turnId`, matching TS
@@ -872,6 +912,15 @@ pub(crate) fn fork_session_over_channel(
         && let Some(obj) = params.as_object_mut()
     {
         obj.insert("configOptions".to_string(), Value::Array(cfg_opts));
+    }
+    let additional_directories = resolve_additional_directories(spec, negotiated)?;
+    if !additional_directories.is_empty()
+        && let Some(obj) = params.as_object_mut()
+    {
+        obj.insert(
+            "additionalDirectories".to_string(),
+            json!(additional_directories),
+        );
     }
     let res = rpc.call_blocking("session/fork", params, timeout)?;
     let sid = res

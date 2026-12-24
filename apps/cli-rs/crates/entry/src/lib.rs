@@ -44,6 +44,11 @@ mod socket_paths;
 mod startup_workspaces;
 pub mod terminal;
 mod today_assets_ipc;
+mod workspace_bundle_cli;
+pub use workspace_bundle_cli::{
+    WORKSPACE_BUNDLE_PLAINTEXT_WARNING, WorkspaceExportArgs, WorkspaceImportArgs,
+    format_import_plan,
+};
 
 use clap::{Parser, Subcommand};
 pub use data_plane::{
@@ -174,6 +179,10 @@ enum CliCommand {
     Session {
         #[command(subcommand)]
         action: SessionSubcommand,
+    },
+    Workspace {
+        #[command(subcommand)]
+        action: workspace_bundle_cli::WorkspaceSubcommand,
     },
 }
 
@@ -446,6 +455,8 @@ pub enum OneShotAction {
     SessionChat(Box<session_cli::SessionChatArgs>),
     SessionStatus(session_cli::SessionStatusArgs),
     SessionStop(session_cli::SessionStopArgs),
+    WorkspaceExport(workspace_bundle_cli::WorkspaceExportArgs),
+    WorkspaceImport(workspace_bundle_cli::WorkspaceImportArgs),
 }
 
 pub fn parse_cli_args(args: &[String]) -> PortResult<DispatchPlan> {
@@ -682,6 +693,14 @@ fn parse_cli_args_with_offer_env(
                     session_id,
                     json,
                 }))
+            }
+        },
+        Some(CliCommand::Workspace { action }) => match action {
+            workspace_bundle_cli::WorkspaceSubcommand::Export(args) => {
+                Ok(DispatchPlan::OneShot(OneShotAction::WorkspaceExport(args)))
+            }
+            workspace_bundle_cli::WorkspaceSubcommand::Import(args) => {
+                Ok(DispatchPlan::OneShot(OneShotAction::WorkspaceImport(args)))
             }
         },
     }
@@ -1248,6 +1267,12 @@ pub fn try_execute_via_live_daemon(
         OneShotAction::SessionChat(args) => Some(session_cli::execute_live_chat(&meta, args)),
         OneShotAction::SessionStatus(args) => Some(session_cli::execute_live_status(&meta, args)),
         OneShotAction::SessionStop(args) => Some(session_cli::execute_live_stop(&meta, args)),
+        OneShotAction::WorkspaceExport(args) => Some(workspace_bundle_cli::execute_live_export(
+            data_dir, &meta, args,
+        )),
+        OneShotAction::WorkspaceImport(args) => Some(workspace_bundle_cli::execute_live_import(
+            data_dir, &meta, args,
+        )),
         _ => None,
     }
 }
@@ -1455,6 +1480,12 @@ pub fn execute_offline_oneshot_with_data_dir(
         OneShotAction::SessionCreate(_) => Err(session_cli::daemon_required_error("create")),
         OneShotAction::SessionChat(_) => Err(session_cli::daemon_required_error("chat")),
         OneShotAction::SessionStop(_) => Err(session_cli::daemon_required_error("stop")),
+        OneShotAction::WorkspaceExport(_) | OneShotAction::WorkspaceImport(_) => {
+            Err(PortError::new(
+                PortErrorKind::Unavailable,
+                "Choose an active workspace with --workspace; start the daemon first",
+            ))
+        }
     }
 }
 

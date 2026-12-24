@@ -582,6 +582,8 @@ async fn prepare_workdir_archive_race_preserves_worktree_and_ignored_files() {
         is_roost: false,
         unconfirmed_write_error: Arc::new(Mutex::new(None)),
         pending_tool_details: Arc::new(Mutex::new(Default::default())),
+        worktree: None,
+        data_dir: None,
     };
     let slot = Arc::new(Mutex::new(SessionSlot::new(sid, false, 60_000)));
     let meta = LoroMetaSessionInfo {
@@ -3287,4 +3289,200 @@ async fn native_work_delays_success_notification_until_settled_interrupted_or_su
         notifs.completed.lock().is_empty(),
         "superseded native work wait must not emit a stale notification"
     );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn imported_fenced_queue_item_stays_held_and_new_message_runs_alone() {
+    use base64::{Engine as _, engine::general_purpose::STANDARD};
+    use lody_ports::WorkspaceBundlePort as _;
+    use std::sync::atomic::Ordering;
+
+    let temp = tempfile::tempdir().expect("tempdir");
+    let src_dir = temp.path().join("src");
+    let dst_dir = temp.path().join("dst");
+    std::fs::create_dir_all(&src_dir).expect("create src_dir");
+    std::fs::create_dir_all(&dst_dir).expect("create dst_dir");
+
+    let mid_src = MachineId("m_src".to_string());
+    let mid_dst = MachineId("m_dst".to_string());
+    let ws_src = WorkspaceId("ws_src".to_string());
+    let sid = "s_fenced";
+    let room_id = format!("session-{sid}");
+
+    // Seed source workspace with a non-paused queued item (and an unhandled user turn).
+    let src_hub =
+        lody_engine::LoroEngineHub::open_dir(&src_dir, mid_src.clone()).expect("open src hub");
+    src_hub
+        .flock_put_batch(
+            &ws_src,
+            &DataPlaneRoom::Meta,
+            &[
+                (&["e", &room_id], &json!(true)),
+                (&["m", &room_id, "id"], &json!(sid)),
+                (&["m", &room_id, "machineId"], &json!(mid_src.0)),
+                (&["m", &room_id, "userId"], &json!("u_host")),
+                (&["m", &room_id, "cliType"], &json!("custom")),
+                (&["m", &room_id, "agentType"], &json!("ok")),
+                (&["m", &room_id, "agentConfigId"], &json!("cfg-1")),
+                (&["m", &room_id, "isArchived"], &json!(false)),
+                (&["m", &room_id, "status"], &json!({ "type": "idle" })),
+                (&["m", &room_id, "latestUserMsgId"], &json!("u-old")),
+            ],
+        )
+        .expect("seed src meta");
+    let doc = loro::LoroDoc::new();
+    let history = doc.get_list("history");
+    let old_turn = history
+        .push_container(loro::LoroMap::new())
+        .expect("old turn");
+    old_turn.insert("role", "user").expect("role");
+    old_turn.insert("id", "u-old").expect("id");
+    old_turn.insert("status", "pending").expect("status");
+    old_turn.insert("text", "old unhandled turn").expect("text");
+    let mq = doc.get_movable_list("mq");
+    let draft = mq.push_container(loro::LoroMap::new()).expect("mq item");
+    draft.insert("userTurnId", "q-fenced").expect("turn id");
+    draft.insert("userId", "u_host").expect("userId");
+    draft.insert("task", "fenced queued prompt").expect("task");
+    draft.insert("paused", false).expect("paused");
+    doc.commit();
+    src_hub
+        .import_room_delta(
+            &ws_src,
+            &DataPlaneRoom::Doc {
+                doc_id: room_id.clone(),
+            },
+            DataPlaneDelta::DocUpdate {
+                data_base64: STANDARD.encode(doc.export(loro::ExportMode::Snapshot).expect("snap")),
+            },
+        )
+        .expect("seed src session doc");
+
+    let bundle_path = temp.path().join("fenced.lodybundle");
+    let src_svc = crate::workspace_bundle::LocalWorkspaceBundleService::new(
+        mid_src.0.clone(),
+        Arc::new(SystemClock::new()),
+        Arc::new(RwLock::new(None)),
+    );
+    src_svc.attach_data_plane(Arc::clone(&src_hub) as Arc<dyn DataPlaneSyncPort>);
+    src_svc.set_data_dir(src_dir.clone());
+    src_svc
+        .export_bundle_with_options(&ws_src, &bundle_path, "u_host", true)
+        .expect("export bundle");
+
+    // Set up target runner and import the bundle into ws_dst.
+    let (dst_hub, runner, acp_state, mut prompt_rx, _term_rx, _push_sink, mut meta_rx, ws_dst) =
+        setup_handoff_runner(&dst_dir, &mid_dst, "s_other");
+    let dst_svc = crate::workspace_bundle::LocalWorkspaceBundleService::new(
+        mid_dst.0.clone(),
+        Arc::new(SystemClock::new()),
+        Arc::new(RwLock::new(None)),
+    );
+    dst_svc.attach_data_plane(Arc::clone(&dst_hub) as Arc<dyn DataPlaneSyncPort>);
+    dst_svc.set_data_dir(dst_dir.clone());
+    dst_svc
+        .import_bundle_with_actor(&ws_dst, &bundle_path, false, "u_host")
+        .expect("import bundle");
+
+    // Reassign ownership to this machine so the runner actually enters promote_first_queued.
+    dst_hub
+        .flock_put_batch(
+            &ws_dst,
+            &DataPlaneRoom::Meta,
+            &[(&["m", &room_id, "machineId"], &json!(mid_dst.0))],
+        )
+        .expect("assign ownership to dst");
+
+    // Drain the imported session: no agent may start and the queued item must stay in mq.
+    runner.schedule_session_drain(ws_dst.clone(), sid.to_string());
+    let mut drain_rx = runner
+        .slot_for(&ws_dst, sid)
+        .lock()
+        .drain_active_tx
+        .subscribe();
+    tokio::time::timeout(Duration::from_secs(3), drain_rx.wait_for(|active| !*active))
+        .await
+        .expect("drain settled")
+        .expect("drain watch");
+    assert_eq!(
+        acp_state.launch_count.load(Ordering::SeqCst),
+        0,
+        "fenced turn/queue item must not launch an agent"
+    );
+    let mq_after_import = dst_hub
+        .read_loro_session_control(&ws_dst, sid)
+        .expect("read control");
+    assert!(
+        mq_after_import.has_queued_drafts || mq_after_import.queued_count == 1,
+        "fenced queued item must stay in mq: {mq_after_import:?}"
+    );
+    let mq_rows = dst_hub
+        .read_loro_session_mq_entries(&ws_dst, sid)
+        .expect("read mq entries");
+    assert_eq!(mq_rows.len(), 1);
+    assert_eq!(mq_rows[0]["userTurnId"], json!("q-fenced"));
+
+    // Send a new user message afterwards: it must run normally without promoting the fenced draft.
+    dst_hub
+        .mutate_loro_session_doc(
+            &ws_dst,
+            sid,
+            false,
+            &lody_ports::LoroSessionDocMutation::AppendSignedUserTurn {
+                turn_id: "u-new".to_string(),
+                user_id: "u_host".to_string(),
+                author: None,
+                status: "pending".to_string(),
+                text: "fresh follow-up".to_string(),
+                items: None,
+                input_config: json!({}),
+                timestamp: "2026-12-23T00:00:00.000Z".to_string(),
+                e2ee_intent: None,
+                derived_from: None,
+            },
+        )
+        .expect("append new user turn");
+    dst_hub
+        .flock_put_batch(
+            &ws_dst,
+            &DataPlaneRoom::Meta,
+            &[(&["m", &room_id, "latestUserMsgId"], &json!("u-new"))],
+        )
+        .expect("update latestUserMsgId");
+    runner.schedule_session_drain(ws_dst.clone(), sid.to_string());
+    tokio::time::timeout(Duration::from_secs(3), prompt_rx.wait_for(|&c| c >= 1))
+        .await
+        .expect("new turn prompted")
+        .expect("prompt watch");
+    acp_state
+        .next_sink()
+        .on_acp_event(lody_ports::AcpInboundEvent::PromptFinished {
+            stop_reason: "end_turn".to_string(),
+        });
+    wait_meta_handled(&dst_hub, &ws_dst, sid, "u-new", &mut meta_rx).await;
+    let mut drain_rx = runner
+        .slot_for(&ws_dst, sid)
+        .lock()
+        .drain_active_tx
+        .subscribe();
+    tokio::time::timeout(Duration::from_secs(3), drain_rx.wait_for(|active| !*active))
+        .await
+        .expect("post-turn drain settled")
+        .expect("drain watch");
+    runner.shutdown().await;
+
+    assert_eq!(acp_state.launch_count.load(Ordering::SeqCst), 1);
+    assert_eq!(
+        *acp_state.prompts.lock(),
+        vec!["fresh follow-up".to_string()]
+    );
+    let mq_after_new_turn = dst_hub
+        .read_loro_session_mq_entries(&ws_dst, sid)
+        .expect("read mq entries after new turn");
+    assert_eq!(
+        mq_after_new_turn.len(),
+        1,
+        "old fenced queue item must remain untouched after new turn"
+    );
+    assert_eq!(mq_after_new_turn[0]["userTurnId"], json!("q-fenced"));
 }

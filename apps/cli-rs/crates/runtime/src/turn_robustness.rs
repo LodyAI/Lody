@@ -624,6 +624,8 @@ mod tests {
             writer: None,
             unconfirmed_write_error: Arc::new(Mutex::new(None)),
             pending_tool_details: Default::default(),
+            worktree: None,
+            data_dir: None,
         };
 
         // Structured sorbet.dev/capacityWait (nested one level down) + codexErrorInfo signal.

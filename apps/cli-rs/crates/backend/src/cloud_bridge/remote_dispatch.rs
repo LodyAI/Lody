@@ -272,7 +272,7 @@ impl CloudCoordinator {
         }
     }
 
-    fn today_doc_url(&self, base: &str, ws: &str, doc_id: &str) -> PortResult<String> {
+    pub(super) fn today_doc_url(&self, base: &str, ws: &str, doc_id: &str) -> PortResult<String> {
         let (member, date) = doc_id
             .strip_prefix("today-")
             .and_then(|key| key.split_at_checked(key.len().checked_sub(10)?))

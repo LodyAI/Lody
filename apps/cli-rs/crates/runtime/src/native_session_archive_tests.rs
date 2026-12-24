@@ -68,7 +68,8 @@ impl AcpLauncherPort for RecordingAcpLauncher {
             calls.push((native_session_id.to_string(), archived));
             calls.len()
         };
-        let _sent = self.calls_tx.send(count);
+        // `send` would drop the count while no test is waiting yet.
+        self.calls_tx.send_replace(count);
         self.next_result
             .lock()
             .take()

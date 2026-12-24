@@ -9,6 +9,7 @@ use lody_ports::{
     MachineAccessDecision, PortError, PortErrorKind, PortResult, TurnId, UserId, VerifiedPrincipal,
     WorkspaceId, WorkspaceSecurityMode,
 };
+use lody_telemetry::ResultObserveExt as _;
 use serde_json::{Map, Value, json};
 use std::collections::BTreeMap;
 
@@ -316,17 +317,6 @@ impl DaemonRuntime {
             }
         }
 
-        // Fail closed for encrypted workspaces until machine-signed encrypted inbox
-        // delivery lands in the follow-up E2EE inbox PR.
-        if !matches!(
-            self.resolve_workspace_mode(&ws)?,
-            WorkspaceSecurityMode::Plaintext
-        ) {
-            return Ok(SessionInboxDeliverOutcome::Retry {
-                reason: "encrypted_signing_unavailable".to_string(),
-            });
-        }
-
         let (operation_id, user_turn_id) = if let Some(dedupe_key) = req.dedupe_key.as_deref() {
             let digest = sha256_hex(&format!("{}:{sid}:{dedupe_key}", req.source));
             let op_id = format!("{}:{}", req.source, &digest[..32]);
@@ -419,6 +409,34 @@ impl DaemonRuntime {
             }
         }
 
+        let mut e2ee_intent = None;
+        if !matches!(
+            self.resolve_workspace_mode(&ws)?,
+            WorkspaceSecurityMode::Plaintext
+        ) {
+            let trust = self.e2ee_gateway.trust_port();
+            e2ee_intent = crate::machine_input_intent::maybe_sign_machine_turn_input(
+                self.deps.engine.as_ref(),
+                trust.as_ref(),
+                &ws,
+                &self.deps.machine_id,
+                &meta.machine_id,
+                &sid,
+                &user_turn_id,
+                &config,
+                None,
+                None,
+                None,
+            )
+            .warn_on_err("session_inbox.sign_machine_input")
+            .flatten();
+            if e2ee_intent.is_none() {
+                return Ok(SessionInboxDeliverOutcome::Retry {
+                    reason: "encrypted_signing_unavailable".to_string(),
+                });
+            }
+        }
+
         let author = build_external_author(&req.source, req.metadata.as_ref());
         let now_iso = format_iso_utc(now);
         let mut item_map = Map::new();
@@ -432,6 +450,9 @@ impl DaemonRuntime {
         item_map.insert("paused".to_string(), json!(false));
         item_map.insert("timestamp".to_string(), json!(now_iso));
         item_map.insert("createdAt".to_string(), json!(now));
+        if let Some(intent) = e2ee_intent {
+            item_map.insert("e2eeIntent".to_string(), json!(intent));
+        }
         if let Some(project) = raw_fields.get("project").filter(|v| !v.is_null()) {
             item_map.insert("project".to_string(), project.clone());
         }

@@ -3,19 +3,25 @@
 //! Every operation can be repeated after an interruption at any point. Nothing here deletes a
 //! branch, a non-empty directory or a file the user may have written.
 
+use super::bounded_git::{GitRunOutcome, run_program_bounded};
 use super::github::next_branch_name;
 use super::{
     GitWorktreeManager, branch_exists, current_worktree_branch_name, inspect_git_summary,
     normalize_worktree_base_branch, resolve_common_git_repo_root, validate_restore_branch_name,
 };
 use lody_ports::{
-    PortError, PortErrorKind, PortResult, ProjectGroupCheckout, ProjectGroupLocalRoot,
-    ProjectGroupMemberState, ProjectGroupSource, ProjectGroupWorktree, SessionId,
+    LocalWorktreeBaseNotice, PortError, PortErrorKind, PortResult, ProjectGroupCheckout,
+    ProjectGroupLocalRoot, ProjectGroupMemberState, ProjectGroupSource,
+    ProjectGroupSubmoduleTarget, ProjectGroupWorktree, SessionId,
 };
 use std::fs::{self, File};
 use std::io::{ErrorKind, Write as _};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
+use std::time::Duration;
+
+const LOCAL_BASE_FETCH_TIMEOUT: Duration = Duration::from_secs(15);
+const LOCAL_BASE_FETCH_MAX_BYTES: usize = 64 * 1024;
 
 fn conflict(message: impl Into<String>) -> PortError {
     PortError::new(PortErrorKind::Conflict, message)
@@ -50,8 +56,39 @@ fn git(dir: &Path, args: &[&str]) -> PortResult<String> {
     Ok(String::from_utf8_lossy(&out.stdout).trim().to_owned())
 }
 
+fn git_with_env(
+    dir: &Path,
+    args: &[&str],
+    env: Option<&std::collections::BTreeMap<String, String>>,
+) -> PortResult<String> {
+    let mut cmd = Command::new("git");
+    cmd.args(args)
+        .current_dir(dir)
+        .env("GIT_TERMINAL_PROMPT", "0")
+        .stdin(Stdio::null());
+    if let Some(vars) = env {
+        cmd.envs(vars);
+    }
+    let out = cmd.output().map_err(io("git could not be started"))?;
+    if !out.status.success() {
+        return Err(PortError::new(
+            PortErrorKind::Internal,
+            format!(
+                "git {} failed: {}",
+                args[..args.len().min(2)].join(" "),
+                String::from_utf8_lossy(&out.stderr).trim()
+            ),
+        ));
+    }
+    Ok(String::from_utf8_lossy(&out.stdout).trim().to_owned())
+}
+
 fn is_segment(raw: &str) -> bool {
     !raw.is_empty() && raw != "." && raw != ".." && !raw.contains(['/', '\\', '\0'])
+}
+
+fn is_safe_rel_path(raw: &str) -> bool {
+    !raw.is_empty() && !raw.starts_with('/') && raw.split('/').all(is_segment)
 }
 
 fn is_session_id(raw: &str) -> bool {
@@ -176,7 +213,7 @@ fn existing_entry(path: &Path) -> PortResult<bool> {
 }
 
 pub(super) fn inspect_member(group_dir: &Path, dir: &str) -> PortResult<ProjectGroupMemberState> {
-    if !is_segment(dir) {
+    if !is_safe_rel_path(dir) {
         return Err(invalid("Invalid project group member directory"));
     }
     let path = group_dir.join(dir);
@@ -246,28 +283,53 @@ fn restore_missing_files(path: &Path) -> PortResult<()> {
 }
 
 pub(super) fn link_member(group_dir: &Path, dir: &str, target: &Path) -> PortResult<()> {
+    reconcile_member_link(group_dir, dir, target, false).map(|_| ())
+}
+
+/// Reconciles a non-Git project-group member link, matching TS `reconcileProjectMemberLink`.
+/// When `additional` is `true`, no new symlink is created, but an already-correct symlink
+/// (for a sibling tab whose Provider lacks `additionalDirectories`) is retained.
+pub(super) fn reconcile_member_link(
+    group_dir: &Path,
+    dir: &str,
+    target: &Path,
+    additional: bool,
+) -> PortResult<bool> {
     if !is_segment(dir) {
         return Err(invalid("Invalid project group member directory"));
     }
     let target =
         fs::canonicalize(target).map_err(io("Project group member directory is unavailable"))?;
+    if !target.is_dir() {
+        return Err(PortError::new(
+            PortErrorKind::Unavailable,
+            "Project group member is not a directory",
+        ));
+    }
     let link = group_dir.join(dir);
     match fs::symlink_metadata(&link) {
         Ok(meta) if !meta.is_symlink() => {
+            if additional {
+                return Ok(false);
+            }
             return Err(conflict(
                 "Project group member directory conflicts with a real entry",
             ));
         }
-        Ok(_) if fs::canonicalize(&link).is_ok_and(|current| current == target) => return Ok(()),
+        Ok(_) if fs::canonicalize(&link).is_ok_and(|current| current == target) => return Ok(true),
         Ok(_) => fs::remove_file(&link).map_err(io("Project group link could not be replaced"))?,
         Err(err) if err.kind() == ErrorKind::NotFound => {}
         Err(err) => return Err(io("Project group link is unavailable")(err)),
+    }
+    if additional {
+        return Ok(false);
     }
     #[cfg(unix)]
     let linked = std::os::unix::fs::symlink(&target, &link);
     #[cfg(windows)]
     let linked = std::os::windows::fs::symlink_dir(&target, &link);
-    linked.map_err(io("Project group link could not be created"))
+    linked.map_err(io("Project group link could not be created"))?;
+    Ok(true)
 }
 
 /// Resolves a chosen base to the ref to record and the commit to start from.
@@ -314,6 +376,236 @@ fn resolve_local_base(root: &Path, base: Option<&str>) -> PortResult<(String, St
         })
 }
 
+/// Formats a full git ref name (`refs/heads/main`, `refs/remotes/origin/main`) to match TS `formatGitRefLabel`.
+fn format_git_ref_label(git_ref: &str) -> &str {
+    git_ref
+        .strip_prefix("refs/heads/")
+        .or_else(|| git_ref.strip_prefix("refs/remotes/"))
+        .unwrap_or(git_ref)
+}
+
+fn commits_label(count: u64) -> String {
+    if count == 1 {
+        "1 commit".to_owned()
+    } else {
+        format!("{count} commits")
+    }
+}
+
+/// Refreshes the remote-tracking ref for a local worktree's selected base branch, matching TS
+/// `refreshLocalProjectWorktreeBaseAtRootPathImpl` and `describeLocalWorktreeBaseRefresh`.
+/// A local branch yields to its remote only when the remote strictly contains it.
+fn refresh_local_worktree_base(
+    root: &Path,
+    selected_ref: &str,
+    selected_oid: &str,
+) -> (String, String, Option<LocalWorktreeBaseNotice>) {
+    let keep = |notice: Option<LocalWorktreeBaseNotice>| {
+        (selected_ref.to_owned(), selected_oid.to_owned(), notice)
+    };
+    let (is_remote, branch_name, remote_name, remote_branch_ref, tracking_ref) =
+        if let Some(rest) = selected_ref.strip_prefix("refs/remotes/") {
+            let Some((remote, branch)) = rest.split_once('/') else {
+                return keep(None);
+            };
+            (
+                true,
+                branch.to_owned(),
+                remote.to_owned(),
+                format!("refs/heads/{branch}"),
+                selected_ref.to_owned(),
+            )
+        } else {
+            let branch = selected_ref
+                .strip_prefix("refs/heads/")
+                .unwrap_or(selected_ref);
+            // Verify it is a local branch.
+            if git(
+                root,
+                &[
+                    "show-ref",
+                    "--verify",
+                    "--quiet",
+                    &format!("refs/heads/{branch}"),
+                ],
+            )
+            .is_err()
+            {
+                return keep(None);
+            }
+            let Ok(upstream) = git(
+                root,
+                &[
+                    "rev-parse",
+                    "--symbolic-full-name",
+                    &format!("{branch}@{{u}}"),
+                ],
+            ) else {
+                return keep(None);
+            };
+            let Some(rest) = upstream.strip_prefix("refs/remotes/") else {
+                return keep(None);
+            };
+            let Some((remote, remote_branch)) = rest.split_once('/') else {
+                return keep(None);
+            };
+            (
+                false,
+                branch.to_owned(),
+                remote.to_owned(),
+                format!("refs/heads/{remote_branch}"),
+                upstream,
+            )
+        };
+
+    let refspec = format!("+{remote_branch_ref}:{tracking_ref}");
+    let fetch_outcome = run_program_bounded(
+        "git",
+        root,
+        &["fetch", "--no-tags", "--", &remote_name, &refspec],
+        None,
+        LOCAL_BASE_FETCH_MAX_BYTES,
+        LOCAL_BASE_FETCH_TIMEOUT,
+        None,
+    );
+    match fetch_outcome {
+        GitRunOutcome::Ok(_) | GitRunOutcome::OutputLimitExceeded(_) => {}
+        GitRunOutcome::TimedOut => {
+            return keep(Some(LocalWorktreeBaseNotice {
+                source: "localWorktreeBaseFetchFailed".to_owned(),
+                message: format!(
+                    "Refreshing from {} timed out. The worktree starts from the branch state already on this machine.",
+                    format_git_ref_label(&tracking_ref)
+                ),
+            }));
+        }
+        GitRunOutcome::Failed => {
+            return keep(Some(LocalWorktreeBaseNotice {
+                source: "localWorktreeBaseFetchFailed".to_owned(),
+                message: format!(
+                    "Refreshing from {} failed. The worktree starts from the branch state already on this machine.",
+                    format_git_ref_label(&tracking_ref)
+                ),
+            }));
+        }
+    }
+
+    let local_ref = format!("refs/heads/{branch_name}");
+    if git(
+        root,
+        &[
+            "rev-parse",
+            "--verify",
+            "--quiet",
+            &format!("{local_ref}^{{commit}}"),
+        ],
+    )
+    .is_err()
+    {
+        // Local branch does not exist (remote-only selection): refresh succeeded silently.
+        let refreshed_oid = git(
+            root,
+            &[
+                "rev-parse",
+                "--verify",
+                "--quiet",
+                &format!("{tracking_ref}^{{commit}}"),
+            ],
+        )
+        .unwrap_or_else(|_| selected_oid.to_owned());
+        return (selected_ref.to_owned(), refreshed_oid, None);
+    }
+
+    let Ok(counts) = git(
+        root,
+        &[
+            "rev-list",
+            "--left-right",
+            "--count",
+            &format!("{local_ref}...{tracking_ref}"),
+        ],
+    ) else {
+        return keep(None);
+    };
+    let mut parts = counts.split_whitespace();
+    let (Some(ahead), Some(behind)) = (
+        parts.next().and_then(|s| s.parse::<u64>().ok()),
+        parts.next().and_then(|s| s.parse::<u64>().ok()),
+    ) else {
+        return keep(None);
+    };
+
+    let local_label = format_git_ref_label(&local_ref);
+    let remote_label = format_git_ref_label(&tracking_ref);
+    if ahead == 0 && behind == 0 {
+        return keep(None);
+    }
+    if ahead == 0 {
+        let Ok(remote_oid) = git(
+            root,
+            &[
+                "rev-parse",
+                "--verify",
+                "--quiet",
+                &format!("{tracking_ref}^{{commit}}"),
+            ],
+        ) else {
+            return keep(None);
+        };
+        return (
+            tracking_ref.clone(),
+            remote_oid,
+            Some(LocalWorktreeBaseNotice {
+                source: "localWorktreeBaseFromRemote".to_owned(),
+                message: format!(
+                    "Local {local_label} is {} behind {remote_label}. The worktree starts from {remote_label}.",
+                    commits_label(behind)
+                ),
+            }),
+        );
+    }
+    if is_remote {
+        let refreshed_oid = git(
+            root,
+            &[
+                "rev-parse",
+                "--verify",
+                "--quiet",
+                &format!("{tracking_ref}^{{commit}}"),
+            ],
+        )
+        .unwrap_or_else(|_| selected_oid.to_owned());
+        return (
+            selected_ref.to_owned(),
+            refreshed_oid,
+            Some(LocalWorktreeBaseNotice {
+                source: "localWorktreeBaseLocalUnused".to_owned(),
+                message: format!(
+                    "Local {local_label} has {} not on {remote_label}. The worktree starts from {remote_label} as selected, without them.",
+                    commits_label(ahead)
+                ),
+            }),
+        );
+    }
+    if behind > 0 {
+        return keep(Some(LocalWorktreeBaseNotice {
+            source: "localWorktreeBaseDiverged".to_owned(),
+            message: format!(
+                "Local {local_label} has {} not on {remote_label}, which has {} not on local. The worktree starts from local {local_label}.",
+                commits_label(ahead),
+                commits_label(behind)
+            ),
+        }));
+    }
+    keep(Some(LocalWorktreeBaseNotice {
+        source: "localWorktreeBaseLocalAhead".to_owned(),
+        message: format!(
+            "Local {local_label} is {} ahead of {remote_label}. The worktree starts from local {local_label}.",
+            commits_label(ahead)
+        ),
+    }))
+}
+
 /// The TypeScript daemon reads this file to find the repository behind a shared worktree.
 fn write_local_source(repo_dir: &Path, root: &Path, now_ms: i64) -> PortResult<()> {
     let target = repo_dir.join("meta.json");
@@ -338,6 +630,9 @@ impl GitWorktreeManager {
         session: &SessionId,
         checkout: ProjectGroupCheckout,
     ) -> PortResult<ProjectGroupWorktree> {
+        if let Some(sub) = checkout.submodule.clone() {
+            return self.checkout_submodule_member(group_dir, session, checkout, sub);
+        }
         if !is_segment(&checkout.dir) || !is_session_id(&session.0) {
             return Err(invalid("Invalid project group member directory"));
         }
@@ -371,6 +666,8 @@ impl GitWorktreeManager {
             return Ok(ProjectGroupWorktree {
                 branch: current_worktree_branch_name(&path),
                 base: recovered,
+                existed: true,
+                local_base_notice: None,
             });
         }
         match checkout.source {
@@ -394,6 +691,8 @@ impl GitWorktreeManager {
                 Ok(ProjectGroupWorktree {
                     branch: Some(lease.branch_name),
                     base,
+                    existed: false,
+                    local_base_notice: None,
                 })
             }
             ProjectGroupSource::Local { repo_id, root } => {
@@ -452,9 +751,13 @@ fn add_local_worktree(
         return Ok(ProjectGroupWorktree {
             branch: Some(saved),
             base,
+            existed: false,
+            local_base_notice: None,
         });
     }
-    let (base, oid) = resolve_local_base(root, base)?;
+    let (selected_base, selected_oid) = resolve_local_base(root, base)?;
+    let (base, oid, local_base_notice) =
+        refresh_local_worktree_base(root, &selected_base, &selected_oid);
     let branches = git(
         root,
         &["for-each-ref", "--format=%(refname:lstrip=2)", "refs/heads"],
@@ -467,7 +770,384 @@ fn add_local_worktree(
     Ok(ProjectGroupWorktree {
         branch: Some(branch),
         base: Some(base),
+        existed: false,
+        local_base_notice,
     })
+}
+
+fn project_repository_url_identity(raw: &str) -> String {
+    let trimmed = raw.trim().trim_end_matches('/');
+    let gh = trimmed
+        .strip_prefix("https://github.com/")
+        .or_else(|| trimmed.strip_prefix("http://github.com/"))
+        .or_else(|| trimmed.strip_prefix("ssh://git@github.com/"))
+        .or_else(|| trimmed.strip_prefix("ssh://github.com/"))
+        .or_else(|| trimmed.strip_prefix("git@github.com:"));
+    if let Some(rest) = gh {
+        let rest = rest.strip_suffix(".git").unwrap_or(rest);
+        if let Some((owner, repo)) = rest.split_once('/')
+            && !owner.is_empty()
+            && !repo.is_empty()
+            && !repo.contains('/')
+        {
+            return format!(
+                "github:{}/{}",
+                owner.to_ascii_lowercase(),
+                repo.to_ascii_lowercase()
+            );
+        }
+    }
+    fs::canonicalize(trimmed)
+        .map(|p| p.to_string_lossy().trim_end_matches('/').to_owned())
+        .unwrap_or_else(|_| trimmed.to_owned())
+}
+
+fn can_reference_project_repository(
+    repo_path: &Path,
+    env: Option<&std::collections::BTreeMap<String, String>>,
+) -> bool {
+    let Ok(out) = git_with_env(
+        repo_path,
+        &[
+            "rev-parse",
+            "--path-format=absolute",
+            "--git-dir",
+            "--git-common-dir",
+            "--is-shallow-repository",
+        ],
+        env,
+    ) else {
+        return false;
+    };
+    let mut lines = out.lines();
+    let (Some(git_dir), Some(common_dir), Some(shallow)) =
+        (lines.next(), lines.next(), lines.next())
+    else {
+        return false;
+    };
+    if git_dir != common_dir || shallow != "false" {
+        return false;
+    }
+    let partial = Command::new("git")
+        .args([
+            "config",
+            "--get-regexp",
+            "^(remote\\..*\\.promisor|extensions\\.partialclone)$",
+        ])
+        .current_dir(repo_path)
+        .env("GIT_TERMINAL_PROMPT", "0")
+        .stdin(Stdio::null())
+        .output();
+    match partial {
+        Ok(out) => out.status.code() == Some(1) && out.stdout.is_empty(),
+        Err(_) => false,
+    }
+}
+
+struct InspectedSubmodule {
+    commit: String,
+    path: PathBuf,
+    config_key: String,
+}
+
+fn inspect_project_submodule(
+    parent_path: &Path,
+    submodule_path: &str,
+    expected_url: &str,
+    env: Option<&std::collections::BTreeMap<String, String>>,
+) -> PortResult<InspectedSubmodule> {
+    if !is_safe_rel_path(submodule_path) {
+        return Err(invalid("Invalid Project submodule path"));
+    }
+    let tree = git_with_env(
+        parent_path,
+        &["ls-tree", "-z", "HEAD", "--", submodule_path],
+        env,
+    )?;
+    let rows: Vec<&str> = tree.split('\0').filter(|r| !r.is_empty()).collect();
+    let commit = rows
+        .first()
+        .filter(|_| rows.len() == 1)
+        .and_then(|row| row.strip_prefix("160000 commit "))
+        .and_then(|rest| rest.split_once('\t'))
+        .filter(|(oid, path)| {
+            *path == submodule_path
+                && (40..=64).contains(&oid.len())
+                && oid.bytes().all(|b| b.is_ascii_hexdigit())
+        })
+        .map(|(oid, _)| oid.to_owned())
+        .ok_or_else(|| {
+            PortError::new(
+                PortErrorKind::Conflict,
+                "Project Member is not a gitlink in the parent revision",
+            )
+        })?;
+    let committed_modules = git_with_env(parent_path, &["rev-parse", "HEAD:.gitmodules"], env)?;
+    let working_modules = git_with_env(parent_path, &["hash-object", ".gitmodules"], env)?;
+    if committed_modules != working_modules {
+        return Err(conflict(
+            "Project submodule configuration differs from the parent revision",
+        ));
+    }
+    let entries = git_with_env(
+        parent_path,
+        &[
+            "config",
+            "--file",
+            ".gitmodules",
+            "--get-regexp",
+            "^submodule\\..*\\.path$",
+        ],
+        env,
+    )?;
+    let config_key = entries
+        .lines()
+        .find_map(|line| {
+            let (key, val) = line.split_once(char::is_whitespace)?;
+            let prefix = key.strip_suffix(".path")?;
+            (val.trim() == submodule_path).then(|| prefix.to_owned())
+        })
+        .ok_or_else(|| conflict("Project Member is absent from .gitmodules"))?;
+    git_with_env(
+        parent_path,
+        &["submodule", "sync", "--", submodule_path],
+        env,
+    )?;
+    git_with_env(
+        parent_path,
+        &["submodule", "init", "--", submodule_path],
+        env,
+    )?;
+    let actual_url = git_with_env(
+        parent_path,
+        &["config", "--get", &format!("{config_key}.url")],
+        env,
+    )?;
+    if project_repository_url_identity(&actual_url) != project_repository_url_identity(expected_url)
+    {
+        return Err(conflict(
+            "Project submodule repository no longer matches the frozen Member",
+        ));
+    }
+    Ok(InspectedSubmodule {
+        commit,
+        path: parent_path.join(submodule_path),
+        config_key,
+    })
+}
+
+impl GitWorktreeManager {
+    fn checkout_submodule_member(
+        &self,
+        group_dir: &Path,
+        session: &SessionId,
+        checkout: ProjectGroupCheckout,
+        sub: ProjectGroupSubmoduleTarget,
+    ) -> PortResult<ProjectGroupWorktree> {
+        if !is_safe_rel_path(&sub.parent_dir)
+            || !is_safe_rel_path(&sub.submodule_path)
+            || !is_session_id(&session.0)
+        {
+            return Err(invalid("Invalid project group submodule target"));
+        }
+        let restore = validate_restore_branch_name(checkout.restore.as_deref())?;
+        let (repo_dir, repo_path, is_local, env) = match &checkout.source {
+            ProjectGroupSource::Local { repo_id, root } => {
+                if !super::is_safe_project_id_segment(repo_id) {
+                    return Err(invalid("Invalid project group repository"));
+                }
+                let repo_dir = self.repos_root.join(repo_id);
+                (repo_dir, root.clone(), true, None)
+            }
+            ProjectGroupSource::Github {
+                repository,
+                environment,
+            } => {
+                let repo_id = format!(
+                    "github---{}",
+                    repository.to_ascii_lowercase().replace('/', "---")
+                );
+                let repo_dir = self.repos_root.join(&repo_id);
+                let bare = repo_dir.join("bare.git");
+                (repo_dir, bare, false, environment.as_ref())
+            }
+        };
+        fs::create_dir_all(repo_dir.join("cache"))
+            .map_err(io("Project group storage could not be created"))?;
+        let lock = File::options()
+            .read(true)
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .open(repo_dir.join("worktree.lock"))
+            .map_err(io("Project group storage could not be locked"))?;
+        lock.lock()
+            .map_err(io("Project group storage could not be locked"))?;
+
+        let parent_path = group_dir.join(&sub.parent_dir);
+        let member_path = parent_path.join(&sub.submodule_path);
+        let short = &session.0[..session.0.len().min(12)];
+        let expected_prefix = format!("lody/{short}");
+
+        if member_path.join(".git").exists() {
+            let actual_root = git_with_env(&member_path, &["rev-parse", "--show-toplevel"], env)?;
+            if fs::canonicalize(&actual_root).ok() != fs::canonicalize(&member_path).ok() {
+                return Err(conflict("Invalid project group submodule checkout"));
+            }
+            let current = current_worktree_branch_name(&member_path);
+            let branch = current.or_else(|| {
+                restore
+                    .as_ref()
+                    .filter(|b| branch_exists(&member_path, b).unwrap_or(false))
+                    .cloned()
+            });
+            if let Some(branch) = branch
+                && (restore.is_some()
+                    || branch == expected_prefix
+                    || branch.starts_with(&format!("{expected_prefix}-")))
+            {
+                let tree = git_with_env(
+                    &parent_path,
+                    &["ls-tree", "HEAD", "--", &sub.submodule_path],
+                    env,
+                )?;
+                let commit = tree
+                    .strip_prefix("160000 commit ")
+                    .and_then(|rest| rest.split_whitespace().next())
+                    .map(ToOwned::to_owned)
+                    .ok_or_else(|| conflict("Project group member is no longer a submodule"))?;
+                return Ok(ProjectGroupWorktree {
+                    branch: Some(branch),
+                    base: Some(commit),
+                    existed: true,
+                    local_base_notice: None,
+                });
+            }
+            if !git_with_env(&member_path, &["status", "--porcelain"], env)?.is_empty() {
+                return Err(conflict("Project group submodule has unrecorded changes"));
+            }
+        }
+
+        if !is_local && !repo_path.exists() {
+            fs::create_dir_all(&repo_dir)
+                .map_err(io("Project group storage could not be created"))?;
+            git_with_env(
+                &repo_dir,
+                &["init", "--bare", repo_path.to_string_lossy().as_ref()],
+                env,
+            )?;
+        }
+
+        let inspected =
+            inspect_project_submodule(&parent_path, &sub.submodule_path, &sub.expected_url, env)?;
+        let repo_path_str = repo_path.to_string_lossy().into_owned();
+        if let Some(saved) = restore {
+            let url_cfg = format!("{}.url={repo_path_str}", inspected.config_key);
+            git_with_env(
+                &parent_path,
+                &[
+                    "-c",
+                    "protocol.file.allow=always",
+                    "-c",
+                    &url_cfg,
+                    "submodule",
+                    "update",
+                    "--init",
+                    "--",
+                    &sub.submodule_path,
+                ],
+                env,
+            )?;
+            git_with_env(
+                &inspected.path,
+                &["remote", "set-url", "origin", &sub.expected_url],
+                env,
+            )?;
+            git_with_env(
+                &inspected.path,
+                &[
+                    "fetch",
+                    "--no-tags",
+                    &repo_path_str,
+                    &format!("refs/heads/{saved}"),
+                ],
+                env,
+            )?;
+            if branch_exists(&inspected.path, &saved)? {
+                let old = git_with_env(
+                    &inspected.path,
+                    &["rev-parse", &format!("refs/heads/{saved}")],
+                    env,
+                )?;
+                let fetched = git_with_env(&inspected.path, &["rev-parse", "FETCH_HEAD"], env)?;
+                if old != fetched {
+                    return Err(conflict(
+                        "Submodule restore branch differs from saved branch",
+                    ));
+                }
+                git_with_env(&inspected.path, &["checkout", &saved], env)?;
+            } else {
+                git_with_env(
+                    &inspected.path,
+                    &["checkout", "-b", &saved, "FETCH_HEAD"],
+                    env,
+                )?;
+            }
+            return Ok(ProjectGroupWorktree {
+                branch: Some(saved),
+                base: Some(inspected.commit),
+                existed: false,
+                local_base_notice: None,
+            });
+        }
+
+        let use_reference = is_local && can_reference_project_repository(&repo_path, env);
+        let mut update_args = vec![
+            "-c",
+            "protocol.file.allow=always",
+            "submodule",
+            "update",
+            "--init",
+        ];
+        if use_reference {
+            update_args.push("--reference");
+            update_args.push(&repo_path_str);
+            update_args.push("--dissociate");
+        }
+        update_args.push("--");
+        update_args.push(&sub.submodule_path);
+        git_with_env(&parent_path, &update_args, env)?;
+
+        let mut all_branches = git_with_env(
+            &inspected.path,
+            &["for-each-ref", "--format=%(refname:lstrip=2)", "refs/heads"],
+            env,
+        )?;
+        if let Ok(persisted) = git_with_env(
+            &repo_path,
+            &["for-each-ref", "--format=%(refname:lstrip=2)", "refs/heads"],
+            env,
+        ) && !persisted.is_empty()
+        {
+            if !all_branches.is_empty() {
+                all_branches.push('\n');
+            }
+            all_branches.push_str(&persisted);
+        }
+        let branch = next_branch_name(&all_branches, "lody", short)
+            .ok_or_else(|| conflict("No available session branch"))?;
+        git_with_env(
+            &inspected.path,
+            &["checkout", "-b", &branch, &inspected.commit],
+            env,
+        )?;
+        Ok(ProjectGroupWorktree {
+            branch: Some(branch),
+            base: Some(inspected.commit),
+            existed: false,
+            local_base_notice: None,
+        })
+    }
 }
 
 #[cfg(test)]
@@ -498,6 +1178,7 @@ mod tests {
             dir: "web".into(),
             base: None,
             restore: restore.map(str::to_owned),
+            submodule: None,
             now_ms: 1,
         }
     }

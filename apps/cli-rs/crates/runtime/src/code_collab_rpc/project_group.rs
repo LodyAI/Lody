@@ -20,6 +20,16 @@ const COMMITS_PREFIX: &str = "group:";
 const NO_COMMIT: &str = "-";
 const MAX_V2_CHANGES: usize = 10_000;
 
+/// Wire-facing `base` label matching TS (`"project"` for project groups rather than the
+/// internal `"group:<sha>,..."` commit list).
+pub(super) fn display_base(base: &str) -> &str {
+    if base.starts_with(COMMITS_PREFIX) {
+        "project"
+    } else {
+        base
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct GroupRepository {
     dir: String,
@@ -87,13 +97,19 @@ fn stale(message: &str) -> CodeCollabRpcError {
 }
 
 /// The repository a path belongs to, its row and the path inside it.
+/// Matches the longest `repository.dir` prefix so nested submodule members win over parents.
 fn locate<'a, 'p>(
     group: &'a [GroupRepository],
     path: &'p str,
 ) -> Option<(usize, &'a GroupRepository, &'p str)> {
-    let (dir, rest) = path.split_once('/')?;
-    let index = group.iter().position(|repository| repository.dir == dir)?;
-    Some((index, &group[index], rest))
+    group
+        .iter()
+        .enumerate()
+        .filter_map(|(index, repository)| {
+            let rest = path.strip_prefix(&repository.dir)?.strip_prefix('/')?;
+            Some((index, repository, rest))
+        })
+        .max_by_key(|(_, repository, _)| repository.dir.len())
 }
 
 impl DiffRoot<'_> {
@@ -197,7 +213,9 @@ impl DiffRoot<'_> {
         let bases = split_commits(base);
         let mut entries = Vec::with_capacity(items.len());
         // Items are listed repository by repository.
-        for run in items.chunk_by(|a, b| member_dir(&a.path) == member_dir(&b.path)) {
+        for run in items.chunk_by(|a, b| {
+            locate(group, &a.path).map(|(i, _, _)| i) == locate(group, &b.path).map(|(i, _, _)| i)
+        }) {
             let (index, repository, _) = run
                 .first()
                 .and_then(|item| locate(group, &item.path))
@@ -338,10 +356,6 @@ impl DiffRoot<'_> {
         }
         last
     }
-}
-
-fn member_dir(path: &str) -> Option<&str> {
-    path.split_once('/').map(|(dir, _)| dir)
 }
 
 fn join_raw(dir: &str, path: &[u8]) -> Vec<u8> {
