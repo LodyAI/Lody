@@ -7554,8 +7554,8 @@ function WorkspaceChatLanding({
   /* Permanent delete from the mobile archive view's multi-select
      mode. Caller hands us the full id batch; we delete them in
      parallel via the same `deleteArchivedSession` the desktop archive
-     view uses. Returns a promise so the list UI can wait before
-     clearing its selection / exiting multi-select. */
+     view uses. The list closes its confirmation without waiting, so
+     this reports its own failure. */
   const handleMobileChatPermanentDelete = useCallback(
     async (chatIds: string[]) => {
       try {

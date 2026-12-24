@@ -1,3 +1,4 @@
+import { useConfirmedForm } from '@/hooks/use-confirmed-form';
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { useAtomValue } from 'jotai';
 import { useTranslation } from 'react-i18next';
@@ -729,14 +730,11 @@ export function useMachineGitHosts(
 
 function GitHostEditorDialog({
   initialDraft,
-  machineName,
   onClose,
   onTest,
   onSave,
 }: {
   initialDraft: EditorDraft;
-  /** Names the machine in a result the user reads after leaving the dialog. */
-  machineName: string;
   onClose: () => void;
   onTest: (
     input: GitHostUpsertInput,
@@ -745,23 +743,18 @@ function GitHostEditorDialog({
     | { ok: true; testResult: GitHostConnectionTestResult }
     | { ok: false; error?: string; aborted?: true }
   >;
-  onSave: (
-    input: GitHostUpsertInput,
-    options?: GitHostRequestOptions
-  ) => Promise<{ ok: true } | { ok: false; error?: string }>;
+  /** Saves in the background; the owner has already closed the dialog. */
+  onSave: (input: GitHostUpsertInput, draft: EditorDraft) => void;
 }) {
   const { t } = useTranslation();
   const [draft, setDraft] = useState<EditorDraft>(initialDraft);
   const [formError, setFormError] = useState<string | null>(null);
   const [testResult, setTestResult] = useState<GitHostConnectionTestResult | null>(null);
   const [testing, setTesting] = useState(false);
-  const [saving, setSaving] = useState(false);
   /** The machine is being woken for the request in flight. */
   const [waking, setWaking] = useState(false);
 
   const mountedRef = useRef(true);
-  /** Set when the user closes the dialog while a save is still running. */
-  const backgroundedRef = useRef(false);
   const testReqIdRef = useRef(0);
   useEffect(() => {
     mountedRef.current = true;
@@ -777,7 +770,6 @@ function GitHostEditorDialog({
     setTestResult(null);
     setDraft((prev) => ({ ...prev, ...patch }));
   };
-  const busy = testing || saving;
   const isEdit = draft.mode.kind === 'edit';
   const hasExistingToken = draft.mode.kind === 'edit' && draft.mode.hasExistingToken;
   const advancedCount =
@@ -834,67 +826,18 @@ function GitHostEditorDialog({
     }
   };
 
-  const handleSave = async () => {
+  const handleSave = () => {
     setFormError(null);
     const built = draftToInput(draft, t);
     if (!built.ok) {
       setFormError(built.error);
       return;
     }
-    setSaving(true);
-    const host = built.input.baseUrl;
-    try {
-      const res = await onSave(built.input, {
-        onWaking: () => {
-          if (mountedRef.current) setWaking(true);
-        },
-      });
-      if (!mountedRef.current || backgroundedRef.current) {
-        // The user left while the machine was waking; tell them how it ended.
-        if (res.ok) {
-          toast.success(
-            t('settings.gitHosts.savedOnMachine', 'Saved on {{machine}}.', {
-              machine: machineName,
-            }),
-            { description: host }
-          );
-        } else {
-          toast.error(
-            t('settings.gitHosts.saveOnMachineFailed', 'Could not save on {{machine}}.', {
-              machine: machineName,
-            }),
-            {
-              description: res.error ? (
-                <>
-                  {host}
-                  <br />
-                  {res.error}
-                </>
-              ) : (
-                host
-              ),
-            }
-          );
-        }
-        return;
-      }
-      if (!res.ok) {
-        setFormError(res.error || t('settings.gitHosts.saveFailed', 'Failed to save Git host.'));
-        return;
-      }
-      onClose();
-      toast.success(t('settings.gitHosts.saved', 'Git host saved on this machine.'));
-    } finally {
-      if (mountedRef.current) {
-        setSaving(false);
-        setWaking(false);
-      }
-    }
+    onSave(built.input, draft);
   };
 
-  /** Closing never blocks: a running save continues and reports by toast; a test is dropped. */
+  /** Closing never blocks; a running test is dropped. */
   const dismiss = () => {
-    if (saving) backgroundedRef.current = true;
     testReqIdRef.current += 1;
     onClose();
   };
@@ -929,7 +872,7 @@ function GitHostEditorDialog({
         <form
           onSubmit={(event) => {
             event.preventDefault();
-            void handleSave();
+            handleSave();
           }}
         >
           <div {...stylex.props(styles.dialogBody)}>
@@ -937,19 +880,14 @@ function GitHostEditorDialog({
               <FormMessage tone="warning">{draft.calloutHint}</FormMessage>
             ) : null}
             {formError ? <FormMessage tone="error">{formError}</FormMessage> : null}
-            {waking && busy ? (
+            {waking && testing ? (
               <div role="status" {...stylex.props(styles.testBanner, styles.waking)}>
                 <Spinner size="small" />
                 <span>
-                  {saving
-                    ? t(
-                        'settings.gitHosts.wakingSave',
-                        'Waking the cloud machine. Saving finishes once it is online. You can close this window; you will be notified.'
-                      )
-                    : t(
-                        'settings.gitHosts.wakingTest',
-                        'Waking the cloud machine. The test runs once it is online.'
-                      )}
+                  {t(
+                    'settings.gitHosts.wakingTest',
+                    'Waking the cloud machine. The test runs once it is online.'
+                  )}
                 </span>
               </div>
             ) : null}
@@ -1200,7 +1138,7 @@ function GitHostEditorDialog({
                 type="button"
                 variant="secondary"
                 size="small"
-                disabled={busy}
+                disabled={testing}
                 onClick={() => void handleTest()}
               >
                 {testing ? <Spinner size="small" /> : <PlugZap {...stylex.props(styles.icon12)} />}
@@ -1208,12 +1146,9 @@ function GitHostEditorDialog({
               </Button>
               <div {...stylex.props(styles.dialogFooterRight)}>
                 <Button type="button" variant="ghost" size="small" onClick={dismiss}>
-                  {saving
-                    ? t('settings.gitHosts.continueInBackground', 'Continue in background')
-                    : t('common.cancel', 'Cancel')}
+                  {t('common.cancel', 'Cancel')}
                 </Button>
-                <Button type="submit" variant="primary" size="small" disabled={busy}>
-                  {saving ? <Spinner size="small" /> : null}
+                <Button type="submit" variant="primary" size="small">
                   {t('common.save', 'Save')}
                 </Button>
               </div>
@@ -1581,6 +1516,9 @@ function MachineGitHostsSection({ machine }: { machine: MachineViewMeta }) {
   const online = useMachineOnlineStatus(machine.id) === 'online';
   const supported = machineSupportsGitHostControl(machine);
   const [editorInitial, setEditorInitial] = useState<EditorDraft | null>(null);
+  const editorOpenRef = useRef(false);
+  editorOpenRef.current = editorInitial !== null;
+  const saveForm = useConfirmedForm();
 
   const target = useAtomValue(settingsSelectedProjectKeyAtom);
   const [projectInstance, setProjectInstance] = useState<string | null>(() =>
@@ -1685,10 +1623,39 @@ function MachineGitHostsSection({ machine }: { machine: MachineViewMeta }) {
       {editorInitial ? (
         <GitHostEditorDialog
           initialDraft={editorInitial}
-          machineName={machine.name || machine.id}
           onClose={() => setEditorInitial(null)}
           onTest={state.testDraft}
-          onSave={state.upsertHost}
+          onSave={(input, draft) => {
+            const machineName = machine.name || machine.id;
+            setEditorInitial(null);
+            void saveForm(
+              async () => {
+                const result = await state.upsertHost(input);
+                if (!result.ok) {
+                  throw new Error([input.baseUrl, result.error].filter((line) => line).join(' · '));
+                }
+                toast.success(
+                  t('settings.gitHosts.savedOnMachine', 'Saved on {{machine}}.', {
+                    machine: machineName,
+                  }),
+                  { description: input.baseUrl }
+                );
+              },
+              {
+                pendingTitle: t('common.saving'),
+                failureTitle: t(
+                  'settings.gitHosts.saveOnMachineFailed',
+                  'Could not save on {{machine}}.',
+                  { machine: machineName }
+                ),
+                reopen: () => {
+                  if (editorOpenRef.current) return false;
+                  setEditorInitial(draft);
+                  return true;
+                },
+              }
+            );
+          }}
         />
       ) : null}
     </div>

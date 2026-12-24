@@ -106,6 +106,8 @@ export function SeatAdmissionActions({
   );
 }
 
+export type InviteDraft = { email: string; role: InviteMemberRole };
+
 export interface InviteMemberDialogProps {
   open: boolean;
   onOpenChange: (open: boolean) => void;
@@ -118,8 +120,10 @@ export interface InviteMemberDialogProps {
   hasAdminPermission?: boolean;
   /** `undefined` while loading; `null` when seat billing state is unavailable. */
   seatPreview?: SeatInvitePreview | null;
-  inviting?: boolean;
-  onInvite: (email: string, role: InviteMemberRole) => void | Promise<void>;
+  /** An invitation that failed, to correct and send again. */
+  initial?: InviteDraft | null;
+  /** Sends in the background; the caller closes the dialog. */
+  onInvite: (email: string, role: InviteMemberRole) => void;
   onOpenBilling?: () => void;
 }
 
@@ -137,7 +141,7 @@ export function InviteMemberDialog({
   billingUiAvailable = true,
   hasAdminPermission = false,
   seatPreview,
-  inviting = false,
+  initial = null,
   onInvite,
   onOpenBilling,
 }: InviteMemberDialogProps) {
@@ -148,13 +152,13 @@ export function InviteMemberDialog({
   // Reopening the dialog must not resurrect the previous draft.
   useEffect(() => {
     if (!open) return;
-    setEmail('');
-    setRole('member');
-  }, [open]);
+    setEmail(initial?.email ?? '');
+    setRole(initial?.role ?? 'member');
+  }, [initial, open]);
 
   const submit = () => {
-    if (!email.trim() || inviting || !isSeatInvitePreviewReady(seatPreview)) return;
-    void onInvite(email, role);
+    if (!email.trim() || !isSeatInvitePreviewReady(seatPreview)) return;
+    onInvite(email, role);
   };
 
   const handleKeyDown = (event: KeyboardEvent<HTMLInputElement>) => {
@@ -254,12 +258,7 @@ export function InviteMemberDialog({
         )}
 
         <Dialog.Footer>
-          <Button
-            variant="secondary"
-            size="small"
-            onClick={() => onOpenChange(false)}
-            disabled={inviting}
-          >
+          <Button variant="secondary" size="small" onClick={() => onOpenChange(false)}>
             {memberLimitReached ? t('common.close') : t('common.cancel')}
           </Button>
           {memberLimitReached ? (
@@ -281,10 +280,9 @@ export function InviteMemberDialog({
             <Button
               size="small"
               onClick={submit}
-              disabled={!email.trim() || inviting || !isSeatInvitePreviewReady(seatPreview)}
+              disabled={!email.trim() || !isSeatInvitePreviewReady(seatPreview)}
             >
-              {inviting && <Spinner size="small" />}
-              {inviting ? t('common.inviting') : t('common.invite')}
+              {t('common.invite')}
             </Button>
           )}
         </Dialog.Footer>
