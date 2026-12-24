@@ -6,7 +6,7 @@ use crate::e2ee::VerifiedNamespaceEncryption;
 use crate::error::map_client_err;
 use crate::rooms::{json_from_wire_value, wire_value_from_json};
 use crate::runtime::LodyClientRuntime;
-use lody_ports::{DataPlaneRoom, PortError, PortErrorKind, PortResult, WorkspaceId};
+use lody_ports::{ClockPort, DataPlaneRoom, PortError, PortErrorKind, PortResult, WorkspaceId};
 use loro_repo_client::loro_repo_types::repo_meta::RepoMetaSnapshot;
 use loro_repo_client::loro_repo_types::{
     ClientRequest, FlockKey, FlockOp, FlockReadBudget, FlockReadSelector, FlockStateEntry,
@@ -603,22 +603,21 @@ impl Drop for SharedWorkspaceMeta {
 
 /// Pages drop a snapshot whose revision is lower than the one they have, so counting starts from
 /// the clock: a page that outlives this process or this projection still takes the next snapshot.
-fn first_revision() -> u64 {
-    std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map_or(0, |elapsed| u64::try_from(elapsed.as_micros()).unwrap_or(0))
+fn first_revision(clock: &dyn ClockPort) -> u64 {
+    clock.now_epoch_ms().as_u64().saturating_mul(1_000)
 }
 
 impl SharedWorkspaceMeta {
     fn spawn(runtime: Arc<LodyClientRuntime>, key: MetaRegistryKey, ns: Namespace) -> Arc<Self> {
         let cancel = CancellationToken::new();
         let (progress_tx, _) = watch::channel(0_u64);
+        let revision = first_revision(runtime.clock().as_ref());
         let shared = Arc::new(Self {
             _runtime: runtime,
             key,
             cancel: cancel.clone(),
             state: Mutex::new(SharedMetaState {
-                revision: first_revision(),
+                revision,
                 ..SharedMetaState::default()
             }),
             progress_tx,

@@ -362,6 +362,9 @@ impl EngineState {
     }
 }
 
+/// Every start happens later than the one before it, as it does for a real process.
+static STARTS: AtomicU64 = AtomicU64::new(0);
+
 struct TestHarness {
     engine: Arc<Mutex<EngineState>>,
     push_tx: mpsc::UnboundedSender<ServerMessage>,
@@ -454,7 +457,9 @@ impl TestHarness {
             }),
             Arc::new(StubBridge),
             e2ee,
-            Arc::new(VirtualClock::new(1_700_000_000_000)),
+            Arc::new(VirtualClock::new(
+                1_700_000_000_000 + STARTS.fetch_add(1, Ordering::Relaxed),
+            )),
         ));
         runtime
             .start(ClientStartConfig {
