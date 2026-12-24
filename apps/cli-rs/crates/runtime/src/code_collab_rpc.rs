@@ -2,6 +2,7 @@ use crate::DaemonRuntime;
 use crate::loro_workdir::ts_local_repo_keys;
 use crate::project_group::ProjectRun;
 use crate::project_ops;
+use crate::text::non_empty_str;
 use lody_app::{
     CODE_COLLAB_V3_CAPABILITY_GENERATION, CodeCollabCallContext, CodeCollabCheckPathsOk,
     CodeCollabCheckPathsRequest, CodeCollabErrorCode, CodeCollabFileIndexSnapshot,
@@ -1797,14 +1798,6 @@ struct ProjectGroupMeta {
     repositories: Arc<[project_group::GroupRepository]>,
 }
 
-fn non_empty_trimmed_str(value: Option<&Value>) -> Option<String> {
-    value
-        .and_then(Value::as_str)
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .map(ToOwned::to_owned)
-}
-
 fn parse_readonly_meta(fields: serde_json::Map<String, Value>) -> ReadonlySessionMeta {
     let machine_id = fields
         .get("machineId")
@@ -1827,11 +1820,11 @@ fn parse_readonly_meta(fields: serde_json::Map<String, Value>) -> ReadonlySessio
         .unwrap_or(false);
     let project_obj = fields.get("project");
     let project_kind =
-        non_empty_trimmed_str(project_obj.and_then(|p| p.get("kind").or_else(|| p.get("type"))));
+        non_empty_str(project_obj.and_then(|p| p.get("kind").or_else(|| p.get("type"))))
+            .map(ToOwned::to_owned);
     let local_project_id = if project_kind.as_deref() == Some("local") {
-        non_empty_trimmed_str(
-            project_obj.and_then(|p| p.get("localProjectId").or_else(|| p.get("id"))),
-        )
+        non_empty_str(project_obj.and_then(|p| p.get("localProjectId").or_else(|| p.get("id"))))
+            .map(ToOwned::to_owned)
     } else {
         None
     };
@@ -1843,13 +1836,14 @@ fn parse_readonly_meta(fields: serde_json::Map<String, Value>) -> ReadonlySessio
         .get("isWorktree")
         .and_then(Value::as_bool)
         .unwrap_or(false);
-    let parent_session_id = non_empty_trimmed_str(fields.get("parentSessionId"));
-    let repo_full_name = non_empty_trimmed_str(fields.get("repoFullName").or_else(|| {
+    let parent_session_id = non_empty_str(fields.get("parentSessionId")).map(ToOwned::to_owned);
+    let repo_full_name = non_empty_str(fields.get("repoFullName").or_else(|| {
         project_obj.and_then(|p| {
             p.get("repoFullName")
                 .or_else(|| p.get("githubRepoFullName"))
         })
-    }));
+    }))
+    .map(ToOwned::to_owned);
     let mut project_run_members = BTreeMap::new();
     if let Some(members) = fields
         .get("projectRun")
@@ -1871,12 +1865,13 @@ fn parse_readonly_meta(fields: serde_json::Map<String, Value>) -> ReadonlySessio
             {
                 continue;
             }
-            let Some(m_machine_id) = non_empty_trimmed_str(src.and_then(|s| s.get("machineId")))
+            let Some(m_machine_id) =
+                non_empty_str(src.and_then(|s| s.get("machineId"))).map(ToOwned::to_owned)
             else {
                 continue;
             };
             let Some(m_local_project_id) =
-                non_empty_trimmed_str(src.and_then(|s| s.get("localProjectId")))
+                non_empty_str(src.and_then(|s| s.get("localProjectId"))).map(ToOwned::to_owned)
             else {
                 continue;
             };

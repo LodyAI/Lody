@@ -277,9 +277,6 @@ impl TestInbox {
 }
 
 impl InboxStorePort for TestInbox {
-    fn store_name(&self) -> &'static str {
-        "test-memory"
-    }
     fn admit_turn(&self, input: &AdmittedTurnInput) -> PortResult<AdmissionVerdict> {
         let key = (
             input.workspace_id.clone(),

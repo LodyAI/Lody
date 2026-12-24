@@ -1760,11 +1760,7 @@ pub(crate) async fn reconcile_loro_session_startup_processing(
     let sid = sink.session_id.clone();
     let is_roost = sink.is_roost;
     let Some((entries, control)) = tokio::task::spawn_blocking(move || {
-        let entries = if is_roost {
-            dp.roost_read_raw_entries(&ws, &sid)?
-        } else {
-            dp.read_loro_session_history_entries(&ws, &sid)?
-        };
+        let entries = dp.read_history_entries(&ws, &sid, is_roost)?;
         Ok::<_, PortError>((entries, dp.read_loro_session_control(&ws, &sid)?))
     })
     .await
@@ -2717,11 +2713,7 @@ rl.on("line", (line) => {
             )
             .await;
 
-            let entries = if is_roost {
-                dp.roost_read_raw_entries(&ws, sid).unwrap()
-            } else {
-                dp.read_loro_session_history_entries(&ws, sid).unwrap()
-            };
+            let entries = dp.read_history_entries(&ws, sid, is_roost).unwrap();
             let assistant_entry = entries
                 .iter()
                 .find(|e| e.get("id").and_then(Value::as_str) == Some(assistant_id))

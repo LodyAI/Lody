@@ -7,6 +7,7 @@ use lody_app::{
     SESSION_FILE_MAX_SIZE_BYTES, SESSION_IMAGE_MAX_COUNT, SESSION_IMAGE_MAX_SIZE_BYTES,
     SendLocalFilesRequest, SessionId, WorkspaceId,
 };
+use lody_ports::names_local_workspace;
 use lody_wire::{
     SessionAttachmentPrepareResponse, SessionFileSendLocalResponse,
     SessionImagePrepareLocalResponse, SessionImageResolveLocalResponse,
@@ -37,10 +38,6 @@ pub(crate) struct UploadedFilesOutcome {
 pub(crate) struct UploadFailure {
     pub error_code: &'static str,
     pub message: String,
-}
-
-fn is_local_workspace(workspace_id: &str) -> bool {
-    workspace_id == "local" || workspace_id.starts_with("lw_")
 }
 
 fn next_local_image_id() -> String {
@@ -241,7 +238,7 @@ pub(crate) async fn upload_session_images_core(
         }
 
         let encrypted = svc.is_workspace_encrypted(&ws.0);
-        let local_ws = is_local_workspace(&ws.0);
+        let local_ws = names_local_workspace(&ws.0);
         let mut images = Vec::with_capacity(validated.len());
 
         if encrypted {
@@ -379,7 +376,7 @@ pub(crate) async fn upload_session_files_core(
         }
 
         let encrypted = svc.is_workspace_encrypted(&ws.0);
-        let local_ws = is_local_workspace(&ws.0);
+        let local_ws = names_local_workspace(&ws.0);
         let mut files = Vec::with_capacity(validated.len());
 
         if encrypted {

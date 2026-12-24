@@ -243,11 +243,6 @@ pub trait EnginePort: Send + Sync {
         Ok(Vec::new())
     }
     fn upsert_session_meta(&self, meta: &SessionMetaSnapshot) -> PortResult<()>;
-    fn promote_next_queued_draft(
-        &self,
-        workspace_id: &WorkspaceId,
-        session_id: &SessionId,
-    ) -> PortResult<Option<QueuedDraftItem>>;
     fn is_message_queue_paused(
         &self,
         workspace_id: &WorkspaceId,
@@ -262,11 +257,6 @@ pub trait EnginePort: Send + Sync {
         workspace_id: &WorkspaceId,
         session_id: &SessionId,
         paused: bool,
-    ) -> PortResult<()>;
-    fn install_workspace_epoch_keys(
-        &self,
-        workspace_id: &WorkspaceId,
-        keys: &[EpochKeyMaterial],
     ) -> PortResult<()>;
     fn sign_machine_turn_intent(
         &self,
@@ -977,6 +967,21 @@ pub enum RpcTurnState {
     Retired,
 }
 
+/// ACP config option ids that may carry a secret and so are never stored or echoed.
+pub fn is_sensitive_acp_config_id(id: &str) -> bool {
+    let lower = id.to_ascii_lowercase();
+    lower.contains("api_key")
+        || lower.contains("api-key")
+        || lower.contains("apikey")
+        || lower.contains("auth")
+        || lower.contains("bearer")
+        || lower.contains("credential")
+        || lower.contains("password")
+        || lower.contains("passwd")
+        || lower.contains("secret")
+        || lower.contains("token")
+}
+
 /// Reads the explicit agent configuration ID from a turn input configuration.
 pub fn read_turn_agent_config_id(config: Option<&Value>) -> Option<String> {
     config
@@ -1359,12 +1364,6 @@ pub fn is_user_turn_repair_candidate_entry(
             None => row_status.is_none(),
         }
     }
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub enum MachineFlockSessionCommand {
-    Archive { session_id: String },
-    Delete { session_id: String },
 }
 
 /// Readiness state of `{workspaceId}:wf:workspace` before evaluating
@@ -1912,14 +1911,6 @@ pub trait DataPlaneSyncPort: Send + Sync {
         Ok(None)
     }
 
-    fn drain_machine_flock_session_commands(
-        &self,
-        _workspace_id: &WorkspaceId,
-        _machine_id: &str,
-    ) -> PortResult<Vec<MachineFlockSessionCommand>> {
-        Ok(Vec::new())
-    }
-
     /// Discards legacy `archiveSession` / `deleteSession` machine commands
     /// without mutating session state and returns the number of flock rows removed.
     fn discard_legacy_machine_flock_session_commands(
@@ -2054,6 +2045,19 @@ pub trait DataPlaneSyncPort: Send + Sync {
         _session_id: &str,
     ) -> PortResult<Option<Value>> {
         Ok(None)
+    }
+
+    fn read_history_entries(
+        &self,
+        workspace_id: &WorkspaceId,
+        session_id: &str,
+        is_roost: bool,
+    ) -> PortResult<Vec<Value>> {
+        if is_roost {
+            self.roost_read_raw_entries(workspace_id, session_id)
+        } else {
+            self.read_loro_session_history_entries(workspace_id, session_id)
+        }
     }
 
     fn roost_read_raw_entries(
@@ -2303,11 +2307,7 @@ pub trait DataPlaneSyncPort: Send + Sync {
             .history_backend
             .as_deref()
             .map_or(request.fallback_is_roost, |backend| backend == "roost");
-        let entries = if is_roost {
-            self.roost_read_raw_entries(workspace_id, session_id)?
-        } else {
-            self.read_loro_session_history_entries(workspace_id, session_id)?
-        };
+        let entries = self.read_history_entries(workspace_id, session_id, is_roost)?;
         let Some(owner_entry) = entries.iter().rev().find(|entry| {
             entry.get("id").and_then(Value::as_str) == Some(request.turn_id.as_str())
         }) else {
@@ -2338,24 +2338,23 @@ pub trait DataPlaneSyncPort: Send + Sync {
         })
     }
 
-    /// Scans active and tombstoned sessions owned by `machine_id` in one pass when supported.
+    /// Scans active and tombstoned sessions owned by `machine_id` in one pass.
     fn scan_machine_session_lifecycle(
         &self,
         _workspace_id: &WorkspaceId,
         _machine_id: &str,
-    ) -> PortResult<Option<MachineSessionLifecycleScan>> {
-        Ok(None)
+    ) -> PortResult<MachineSessionLifecycleScan> {
+        Ok(MachineSessionLifecycleScan::default())
     }
 
     /// Non-deleted, active direct children owned by the specified machine, including archives.
-    /// None means this adapter requires the full metadata fallback for diff aggregation.
     fn list_diff_children(
         &self,
         _workspace_id: &WorkspaceId,
         _machine_id: &str,
         _owner: &str,
-    ) -> PortResult<Option<Vec<SessionId>>> {
-        Ok(None)
+    ) -> PortResult<Vec<SessionId>> {
+        Ok(Vec::new())
     }
 
     /// Lists slim PR-polling metadata for active, non-archived sessions owned by `machine_id`.

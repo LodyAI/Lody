@@ -54,7 +54,7 @@ fn read_pure_local_owner(
     pure_local_catalog_owner(&identity, &catalog, workspace_id, machine_id)
 }
 
-fn is_safe_workspace_segment(id: &str) -> bool {
+pub(crate) fn is_safe_workspace_segment(id: &str) -> bool {
     (1..=128).contains(&id.len())
         && id
             .bytes()
@@ -240,7 +240,7 @@ pub(crate) fn verify_pure_local_ts_workspace_owner(
     {
         return None;
     }
-    if !workspace_id.0.starts_with("lw_") {
+    if !lody_ports::is_local_workspace_id(&workspace_id.0) {
         return None;
     }
     let dp = runtime.data_plane_slot.read().clone()?;

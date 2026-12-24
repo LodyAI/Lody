@@ -450,10 +450,6 @@ pub trait ArtifactRegistryPort: Send + Sync {
         Err(PortError::capability_unavailable("acpLaunchResolver"))
     }
 
-    fn pi_extensions_supported(&self) -> bool {
-        false
-    }
-
     fn discover_pi_extensions(
         &self,
         _provider_env: Option<&BTreeMap<String, String>>,

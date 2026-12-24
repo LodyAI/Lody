@@ -1,6 +1,8 @@
-use super::{CloudCoordinator, DataPlaneRoom, WorkspaceCloudLink, WorkspaceId};
-use crate::cloud_link::StreamBackoff;
-use lody_ports::{ErrorDisposition, PortErrorKind, PortResult};
+use super::engine_sync::OnRefusal;
+use super::{
+    CloudCoordinator, DataPlaneRoom, RoomSyncGenerationGuard, WorkspaceCloudLink, WorkspaceId,
+};
+use lody_ports::PortResult;
 use lody_telemetry::ResultObserveExt as _;
 use serde_json::Value;
 use std::collections::BTreeSet;
@@ -26,99 +28,28 @@ impl CloudCoordinator {
             .log_debug_if_err("cloud_bridge.mark_sr_sync_pending");
 
         let coord = Arc::clone(self);
-        let link_spawn = Arc::clone(&link);
-        let link_task = Arc::clone(&link);
-        let boot_gen_guard = super::RoomSyncGenerationGuard::new(
+        let task_link = Arc::clone(&link);
+        let guard = RoomSyncGenerationGuard::new(
             Arc::clone(self),
             Arc::clone(&link),
             workspace_id.clone(),
             room.clone(),
             initial_gen,
         );
-        link_spawn.spawn(async move {
-            let mut backoff = StreamBackoff::new(StreamBackoff::seed_for(
-                0x5352_5245_4749_5354,
-                &[&coord.ctx.machine_id, &workspace_id],
-            ));
-            let mut slow_backoff = super::recovery::SlowRecoveryBackoff::new();
-            loop {
-                if link_task.cancel.is_cancelled() || link_task.auth.is_revoked() {
-                    return;
-                }
-                match coord.pull_room(&link_task, &room).await {
-                    Ok(()) => {
-                        if let Err(err) = coord.ctx.sync_port.mark_remote_room_bootstrapped(
-                            &WorkspaceId(workspace_id.clone()),
-                            &room,
-                        ) {
-                            Err::<(), _>(err).log_warn_if_err("cloud_bridge.mark_sr_bootstrapped");
-                        }
-                        coord.ensure_workspace_schedules_synced(&workspace_id).await;
-                        coord
-                            .ctx
-                            .local_push_sink
-                            .notify_room_updated(&workspace_id, room.clone());
-                        (coord.ctx.room_changed_notifier)(
-                            &WorkspaceId(workspace_id.clone()),
-                            &room,
-                        );
-                        coord.spawn_room_watch(
-                            Arc::clone(&link_task),
-                            link_task.cancel.clone(),
-                            room,
-                            Some(boot_gen_guard),
-                        );
-                        return;
-                    }
-                    Err(err) if err.disposition.is_auth_revoked() => {
-                        Err::<(), _>(err).log_warn_if_err("cloud_bridge.schedule_registry_auth");
-                        return;
-                    }
-                    Err(err)
-                        if err.kind == PortErrorKind::NotFound
-                            || Self::is_transient_session_bootstrap_error(&err)
-                            || (err.kind == PortErrorKind::CapabilityUnavailable
-                                && coord.workspace_stream_mode(&workspace_id)
-                                    == crate::cloud_link::WorkspaceStreamMode::Encrypted) =>
-                    {
-                        let retry_after = if err.kind == PortErrorKind::NotFound {
-                            Some(30_000)
-                        } else {
-                            match err.disposition {
-                                ErrorDisposition::Retryable { retry_after_ms } => retry_after_ms,
-                                _ => err.retry_after_ms(),
-                            }
-                        };
-                        let now_mono = coord.ctx.clock.now_monotonic_ms().as_u64();
-                        let delay = backoff.on_connection_closed(None, now_mono, retry_after);
-                        lody_telemetry::tracing::debug!(
-                            workspace_id = %workspace_id,
-                            delay_ms = delay.as_millis() as u64,
-                            error_code = err.code.as_str(),
-                            error = %err,
-                            "schedule registry bootstrap failed; retrying independently"
-                        );
-                        tokio::select! {
-                            _ = link_task.cancel.cancelled() => return,
-                            _ = tokio::time::sleep(delay) => {}
-                        }
-                    }
-                    Err(err) => {
-                        let delay = slow_backoff.next_delay();
-                        lody_telemetry::tracing::warn!(
-                            workspace_id = %workspace_id,
-                            delay_ms = delay.as_millis() as u64,
-                            error_code = err.code.as_str(),
-                            error = %err,
-                            "schedule registry bootstrap rejected or failed; retrying with slow backoff"
-                        );
-                        tokio::select! {
-                            _ = link_task.cancel.cancelled() => return,
-                            _ = tokio::time::sleep(delay) => {}
-                        }
-                    }
-                }
+        task_link.spawn(async move {
+            if !coord
+                .pull_until_current(&link, &room, OnRefusal::RetrySlowly)
+                .await
+            {
+                return;
             }
+            coord
+                .ctx
+                .sync_port
+                .mark_remote_room_bootstrapped(&WorkspaceId(workspace_id.clone()), &room)
+                .log_warn_if_err("cloud_bridge.mark_sr_bootstrapped");
+            coord.after_remote_change(&workspace_id, &room).await;
+            coord.spawn_room_watch(Arc::clone(&link), link.cancel.clone(), room, Some(guard));
         });
     }
 
@@ -177,79 +108,38 @@ impl CloudCoordinator {
                 self.synced_schedules.lock().remove(&key);
                 continue;
             };
-            let coord = Arc::clone(self);
-            let ws_owned = workspace_id.to_string();
-            let sched_owned = schedule_id.clone();
-            let link_spawn = Arc::clone(&link);
-            let link_task = Arc::clone(&link);
-            let boot_gen_guard = super::RoomSyncGenerationGuard::new(
+            let guard = RoomSyncGenerationGuard::new(
                 Arc::clone(self),
                 Arc::clone(&link),
-                ws_owned.clone(),
+                workspace_id.to_string(),
                 room.clone(),
                 initial_gen,
             );
-            link_spawn.spawn(async move {
-                let mut backoff = StreamBackoff::new(StreamBackoff::seed_for(
-                    0x5343_4844_424F_4F54,
-                    &[&coord.ctx.machine_id, &ws_owned, &sched_owned],
-                ));
-                loop {
-                    if link_task.cancel.is_cancelled() || link_task.auth.is_revoked() {
-                        coord.synced_schedules.lock().remove(&key);
-                        return;
-                    }
-                    match coord.pull_room(&link_task, &room).await {
-                        Ok(()) => break,
-                        Err(err)
-                            if Self::is_transient_session_bootstrap_error(&err)
-                                || (err.kind == PortErrorKind::CapabilityUnavailable
-                                    && coord.workspace_stream_mode(&ws_owned)
-                                        == crate::cloud_link::WorkspaceStreamMode::Encrypted) =>
-                        {
-                            let retry_after = match err.disposition {
-                                ErrorDisposition::Retryable { retry_after_ms } => retry_after_ms,
-                                _ => err.retry_after_ms(),
-                            };
-                            let now_mono = coord.ctx.clock.now_monotonic_ms().as_u64();
-                            let delay = backoff.on_connection_closed(None, now_mono, retry_after);
-                            lody_telemetry::tracing::debug!(
-                                workspace_id = %ws_owned,
-                                schedule_id = %sched_owned,
-                                delay_ms = delay.as_millis() as u64,
-                                error_code = err.code.as_str(),
-                                error = %err,
-                                "schedule document bootstrap failed transiently; retrying"
-                            );
-                            tokio::select! {
-                                _ = link_task.cancel.cancelled() => {
-                                    coord.synced_schedules.lock().remove(&key);
-                                    return;
-                                }
-                                _ = tokio::time::sleep(delay) => {}
-                            }
-                        }
-                        Err(err) => {
-                            coord.synced_schedules.lock().remove(&key);
-                            Err::<(), _>(err)
-                                .log_warn_if_err("cloud_bridge.schedule_doc_bootstrap");
-                            return;
-                        }
-                    }
-                }
-                coord
-                    .ctx
-                    .local_push_sink
-                    .notify_room_updated(&ws_owned, room.clone());
-                (coord.ctx.room_changed_notifier)(&WorkspaceId(ws_owned.clone()), &room);
-                coord.spawn_room_watch(
-                    Arc::clone(&link_task),
-                    link_task.cancel.clone(),
-                    room,
-                    Some(boot_gen_guard),
-                );
-            });
+            self.spawn_schedule_sync(Arc::clone(&link), key, room, guard);
         }
+    }
+
+    fn spawn_schedule_sync(
+        self: &Arc<Self>,
+        link: Arc<WorkspaceCloudLink>,
+        key: (String, String),
+        room: DataPlaneRoom,
+        guard: RoomSyncGenerationGuard,
+    ) {
+        let coord = Arc::clone(self);
+        let task_link = Arc::clone(&link);
+        task_link.spawn(async move {
+            if !coord
+                .pull_until_current(&link, &room, OnRefusal::GiveUp)
+                .await
+            {
+                // The next change of the schedule list tries again.
+                coord.synced_schedules.lock().remove(&key);
+                return;
+            }
+            coord.after_remote_change(&link.workspace_id, &room).await;
+            coord.spawn_room_watch(Arc::clone(&link), link.cancel.clone(), room, Some(guard));
+        });
     }
 }
 

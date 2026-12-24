@@ -149,27 +149,6 @@ impl<R, E> DaemonHost<R, E> {
     pub fn into_parts(self) -> (String, R, Arc<dyn ApplicationService>, E) {
         (self.machine_id, self.runtime, self.service, self.extra)
     }
-
-    /// Dispatches a canonical `machine/*` or `session/*` RPC against this host.
-    pub async fn dispatch_machine_rpc(
-        &self,
-        caller: VerifiedPrincipal,
-        workspace_id: WorkspaceId,
-        method: &str,
-        session_id_hint: Option<&str>,
-        params: &Value,
-    ) -> PortResult<Value> {
-        dispatch_machine_rpc_value(
-            Arc::clone(&self.service),
-            &self.machine_id,
-            caller,
-            workspace_id,
-            method,
-            session_id_hint,
-            params,
-        )
-        .await
-    }
 }
 
 /// Resolves [`HostEnv`], falls back cleanly to a synthetic directory-scoped env when unset,

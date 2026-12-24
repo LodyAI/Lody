@@ -28,8 +28,8 @@ use lody_app::{
     AcpCapabilityRefreshRequest, AppCommand, AppQuery, AppResponse, ApplicationService, ClockPort,
     CustomCommandSpec, DataPlanePushSink, DataPlaneRoom, HistoryBlock, HistoryTurnRecord,
     IdGeneratorPort, LocalMachineRegistration, LocalProjectId, PermissionDecision, PortError,
-    PortErrorKind, PortResult, RemoteSyncBridge, RemoteSyncContext, SessionId, TurnId,
-    TurnTerminalOutcome, UserId, VerifiedPrincipal, WorkspaceId,
+    PortErrorKind, PortResult, RemoteSyncBridge, SessionId, TurnId, TurnTerminalOutcome, UserId,
+    VerifiedPrincipal, WorkspaceId,
 };
 use lody_telemetry::{ParityTraceEvent, ResultObserveExt as _, emit_parity_event, ipc_span};
 use serde::{Deserialize, Serialize};
@@ -301,6 +301,8 @@ pub(crate) fn check_token(
 
 #[path = "ipc_helpers.rs"]
 mod ipc_helpers;
+use crate::remote_attach::{RemoteAttach, start_bridge};
+pub(crate) use ipc_helpers::resolve_host_os_name;
 use ipc_helpers::*;
 pub(crate) use ipc_helpers::{
     NdjsonChannelStream, derive_local_hex_id, send_ndjson_response_frame, session_control_err,
@@ -1409,49 +1411,6 @@ async fn handle_mcp_control(
     }
 }
 
-pub async fn serve_local_daemon(
-    data_dir: &Path,
-    home_dir: &Path,
-    namespace: &str,
-    version: &str,
-    enable_mcp_http: bool,
-    service: Arc<dyn ApplicationService>,
-) -> PortResult<()> {
-    serve_local_daemon_with_remote_sync(
-        data_dir,
-        home_dir,
-        namespace,
-        version,
-        enable_mcp_http,
-        service,
-        None,
-        None,
-    )
-    .await
-}
-
-pub async fn serve_local_daemon_with_data_plane(
-    data_dir: &Path,
-    home_dir: &Path,
-    namespace: &str,
-    version: &str,
-    enable_mcp_http: bool,
-    service: Arc<dyn ApplicationService>,
-    data_plane: Option<Arc<dyn lody_app::DataPlaneSyncPort>>,
-) -> PortResult<()> {
-    serve_local_daemon_with_remote_sync(
-        data_dir,
-        home_dir,
-        namespace,
-        version,
-        enable_mcp_http,
-        service,
-        data_plane,
-        None,
-    )
-    .await
-}
-
 #[path = "ipc_lock.rs"]
 mod ipc_lock;
 use ipc_lock::DaemonDataDirLock;
@@ -1503,32 +1462,7 @@ impl axum::serve::Listener for PeerCredUnixListener {
 }
 
 #[allow(clippy::too_many_arguments)]
-pub async fn serve_local_daemon_with_remote_sync(
-    data_dir: &Path,
-    home_dir: &Path,
-    namespace: &str,
-    version: &str,
-    enable_mcp_http: bool,
-    service: Arc<dyn ApplicationService>,
-    data_plane: Option<Arc<dyn lody_app::DataPlaneSyncPort>>,
-    remote_sync: Option<Arc<dyn RemoteSyncBridge>>,
-) -> PortResult<()> {
-    serve_local_daemon_with_options(
-        data_dir,
-        home_dir,
-        namespace,
-        version,
-        enable_mcp_http,
-        service,
-        data_plane,
-        remote_sync,
-        LocalDaemonOptions::default(),
-    )
-    .await
-}
-
-#[allow(clippy::too_many_arguments)]
-pub async fn serve_local_daemon_with_options(
+pub async fn serve_local_daemon(
     data_dir: &Path,
     home_dir: &Path,
     namespace: &str,
@@ -1941,106 +1875,19 @@ async fn serve_local_daemon_inner(
         let started_remote =
             if let (Some(bridge), Some(boot)) = (remote_sync, remote_start_bootstrap) {
                 let local_sink: Arc<dyn DataPlanePushSink> = Arc::new(broadcaster.clone());
-                let svc_for_remote = Arc::downgrade(&service);
-                let host = lody_env::HostEnv::from_process()
-                    .map(|env| env.agent_spawn_env(Path::new("npx"), None))
-                    .unwrap_or_default();
-                let preview_service = Arc::downgrade(&service);
-                let preview_owner = boot.user_id.clone();
-                let controls = Arc::downgrade(&service);
-                let provider_check = crate::machine_rpc_ops::build_remote_provider_check(
-                    tokio::runtime::Handle::current(),
-                    Arc::downgrade(&service),
-                    data_dir.to_path_buf(),
-                    home_dir.to_string_lossy().into_owned(),
-                    machine_id.clone(),
-                    local_user_id.clone(),
-                    host,
-                );
-                let revoke_svc = controls.clone();
-                let ctx = RemoteSyncContext {
+                let ctx = RemoteAttach {
+                    data_dir,
+                    home_dir,
+                    machine_id: &machine_id,
+                    machine_name: &effective_machine_name,
+                    version,
                     host_type,
-                    session_control: Some(Arc::new(move |ws, user, method, params| {
-                        let caller = VerifiedPrincipal::ConnectedMember {
-                            profile_id: lody_app::ProfileId("cloud".into()),
-                            user_id: UserId(user.to_owned()),
-                        };
-                        controls
-                            .upgrade()
-                            .ok_or_else(|| {
-                                PortError::new(PortErrorKind::Unavailable, "daemon stopping")
-                            })?
-                            .verified_session_control(&caller, ws, method, params)
-                    })),
-                    on_workspace_access_revoked: Some(Arc::new(move |ws| {
-                        if let Some(service) = revoke_svc.upgrade() {
-                            service.cancel_active_turns_for_workspace(ws);
-                        }
-                    })),
-                    preview_control: Some(Arc::new(move |ws, method, params| {
-                        let caller_user_id = if method == "machine/preview-control" {
-                            preview_owner.clone()
-                        } else {
-                            params["requestedByUserId"]
-                                .as_str()
-                                .map(str::trim)
-                                .filter(|s| !s.is_empty())
-                                .ok_or_else(|| {
-                                    PortError::new(
-                                        PortErrorKind::InvalidInput,
-                                        "missing requestedByUserId",
-                                    )
-                                })?
-                                .to_owned()
-                        };
-                        let caller = VerifiedPrincipal::ConnectedMember {
-                            profile_id: lody_app::ProfileId("cloud".into()),
-                            user_id: UserId(caller_user_id),
-                        };
-                        let svc = preview_service.upgrade().ok_or_else(|| {
-                            PortError::new(PortErrorKind::Unavailable, "daemon stopping")
-                        })?;
-                        crate::machine_rpc_ops::dispatch_plaintext_remote_preview(
-                            svc.as_ref(),
-                            &caller,
-                            ws,
-                            method,
-                            params,
-                        )
-                    })),
-                    data_dir: data_dir.to_path_buf(),
-                    code_collab_rpc: service.code_collab_rpc(),
-                    code_collab_streams_auth: if lody_env::code_collab_v3_streams_read_enabled() {
-                        let allow_save = lody_env::code_collab_v3_streams_save_enabled();
-                        bridge.code_collab_streams_auth(allow_save)
-                    } else {
-                        None
-                    },
-                    provider_check: Some(provider_check),
-                    machine_id: machine_id.clone(),
-                    default_machine_name: effective_machine_name.clone(),
-                    cli_version: version.to_string(),
-                    os: resolve_host_os_name(),
-                    bootstrap: boot,
+                    owner_user_id: &local_user_id,
                     sync_port: sync_port_for_remote,
                     local_push_sink: local_sink,
-                    room_changed_notifier: Arc::new(move |ws, room| {
-                        if let Some(svc) = svc_for_remote.upgrade() {
-                            svc.notify_data_plane_room_changed(ws, room);
-                        }
-                    }),
-                    machine_monitor_sampler: service.machine_monitor_sampler(),
-                    clock: service.clock(),
-                    ids: service.ids(),
-                };
-                let rt_handle = tokio::runtime::Handle::current();
-                let bridge_for_start = Arc::clone(&bridge);
-                let handle = tokio::task::spawn_blocking(move || {
-                    let _guard = rt_handle.enter();
-                    bridge_for_start.start(ctx)
-                })
-                .await
-                .map_err(|e| PortError::new(PortErrorKind::Internal, e.to_string()))??;
+                }
+                .context(&service, bridge.as_ref(), boot);
+                let handle = start_bridge(Arc::clone(&bridge), ctx).await?;
                 *remote_handle_slot.lock() = Some(Arc::clone(&handle));
                 if let Some(ref flag) = cloud_sync_active_flag {
                     flag.store(true, std::sync::atomic::Ordering::SeqCst);
@@ -2303,100 +2150,18 @@ async fn serve_local_daemon_inner(
                 .await;
 
             let local_sink: Arc<dyn DataPlanePushSink> = Arc::new(broadcaster.clone());
-            let svc_for_remote = Arc::downgrade(&svc);
-            let host = lody_env::HostEnv::from_process()
-                .map(|env| env.agent_spawn_env(Path::new("npx"), None))
-                .unwrap_or_default();
-            let preview_service = Arc::downgrade(&svc);
-            let preview_owner = resolved_uid.clone();
-            let controls = Arc::downgrade(&svc);
-            let provider_check = crate::machine_rpc_ops::build_remote_provider_check(
-                tokio::runtime::Handle::current(),
-                Arc::downgrade(&svc),
-                data_dir_bg.clone(),
-                home_dir_bg.to_string_lossy().into_owned(),
-                machine_id_bg.clone(),
-                resolved_uid.clone(),
-                host,
-            );
-            let revoke_svc = Arc::downgrade(&svc);
-            let ctx = RemoteSyncContext {
+            let ctx = RemoteAttach {
+                data_dir: &data_dir_bg,
+                home_dir: &home_dir_bg,
+                machine_id: &machine_id_bg,
+                machine_name: &effective_mname,
+                version: &version_bg,
                 host_type,
-                session_control: Some(Arc::new(move |ws, user, method, params| {
-                    let caller = VerifiedPrincipal::ConnectedMember {
-                        profile_id: lody_app::ProfileId("cloud".into()),
-                        user_id: UserId(user.to_owned()),
-                    };
-                    controls
-                        .upgrade()
-                        .ok_or_else(|| {
-                            PortError::new(PortErrorKind::Unavailable, "daemon stopping")
-                        })?
-                        .verified_session_control(&caller, ws, method, params)
-                })),
-                on_workspace_access_revoked: Some(Arc::new(move |ws| {
-                    if let Some(service) = revoke_svc.upgrade() {
-                        service.cancel_active_turns_for_workspace(ws);
-                    }
-                })),
-                preview_control: Some(Arc::new(move |ws, method, params| {
-                    let caller_user_id = if method == "machine/preview-control" {
-                        preview_owner.clone()
-                    } else {
-                        params["requestedByUserId"]
-                            .as_str()
-                            .map(str::trim)
-                            .filter(|s| !s.is_empty())
-                            .ok_or_else(|| {
-                                PortError::new(
-                                    PortErrorKind::InvalidInput,
-                                    "missing requestedByUserId",
-                                )
-                            })?
-                            .to_owned()
-                    };
-                    let caller = VerifiedPrincipal::ConnectedMember {
-                        profile_id: lody_app::ProfileId("cloud".into()),
-                        user_id: UserId(caller_user_id),
-                    };
-                    let svc = preview_service.upgrade().ok_or_else(|| {
-                        PortError::new(PortErrorKind::Unavailable, "daemon stopping")
-                    })?;
-                    crate::machine_rpc_ops::dispatch_plaintext_remote_preview(
-                        svc.as_ref(),
-                        &caller,
-                        ws,
-                        method,
-                        params,
-                    )
-                })),
-                data_dir: data_dir_bg.clone(),
-                code_collab_rpc: svc.code_collab_rpc(),
-                code_collab_streams_auth: if lody_env::code_collab_v3_streams_read_enabled() {
-                    let allow_save = lody_env::code_collab_v3_streams_save_enabled();
-                    bridge.code_collab_streams_auth(allow_save)
-                } else {
-                    None
-                },
-                provider_check: Some(provider_check),
-                machine_id: machine_id_bg.clone(),
-                default_machine_name: effective_mname.clone(),
-                cli_version: version_bg.clone(),
-                os: resolve_host_os_name(),
-                bootstrap: remote_boot,
+                owner_user_id: &resolved_uid,
                 sync_port: Arc::clone(&sync_port_bg),
                 local_push_sink: Arc::clone(&local_sink),
-                room_changed_notifier: Arc::new(move |ws, room| {
-                    if let Some(svc) = svc_for_remote.upgrade() {
-                        svc.notify_data_plane_room_changed(ws, room);
-                    }
-                }),
-                machine_monitor_sampler: svc.machine_monitor_sampler(),
-                clock: svc.clock(),
-                ids: svc.ids(),
-            };
-            let rt_handle = tokio::runtime::Handle::current();
-            let bridge_for_start = Arc::clone(&bridge);
+            }
+            .context(&svc, bridge.as_ref(), remote_boot);
             // Drop strong `svc` before blocking start so cancellation never holds DaemonRuntime.
             drop(svc);
             if cancel_bg.is_cancelled() {
@@ -2406,12 +2171,7 @@ async fn serve_local_daemon_inner(
             // Never abandon `bridge.start(ctx)` via `select!`: always receive its returned
             // handle and shut it down before shutdown completes so spawned bridge tasks and
             // `sync_port` (EngineHub) / `online-host.lock` cannot leak.
-            let start_res = tokio::task::spawn_blocking(move || {
-                let _guard = rt_handle.enter();
-                bridge_for_start.start(ctx)
-            })
-            .await;
-            let Ok(Ok(handle)) = start_res else {
+            let Ok(handle) = start_bridge(Arc::clone(&bridge), ctx).await else {
                 settle(&cloud_settled_bg);
                 return;
             };

@@ -25,9 +25,6 @@ use std::time::Duration;
 struct DisabledAgentAndInbox;
 
 impl InboxStorePort for DisabledAgentAndInbox {
-    fn store_name(&self) -> &'static str {
-        "disabled"
-    }
     fn admit_turn(&self, _: &AdmittedTurnInput) -> PortResult<AdmissionVerdict> {
         Err(PortError::capability_unavailable("inbox"))
     }

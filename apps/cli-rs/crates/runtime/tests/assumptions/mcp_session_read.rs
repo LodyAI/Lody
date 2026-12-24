@@ -2803,9 +2803,6 @@ async fn mcp_list_session_queue_and_unread_ack_on_history_read() {
         unread: Mutex<Vec<UnreadCompletedItemSummary>>,
     }
     impl InboxStorePort for UnreadTrackingInbox {
-        fn store_name(&self) -> &'static str {
-            "unread-tracking"
-        }
         fn admit_turn(&self, _input: &AdmittedTurnInput) -> PortResult<AdmissionVerdict> {
             Ok(AdmissionVerdict::Admitted)
         }

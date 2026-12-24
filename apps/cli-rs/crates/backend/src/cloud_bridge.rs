@@ -461,98 +461,28 @@ impl CloudCoordinator {
     }
 
     fn spawn_workspace_catalog_sync(self: &Arc<Self>, link: Arc<WorkspaceCloudLink>) {
-        let workspace_id = link.workspace_id.clone();
-        let flock_doc_id = format!("{workspace_id}:wf:workspace");
+        let ws = WorkspaceId(link.workspace_id.clone());
         let room = DataPlaneRoom::FlockDoc {
-            flock_doc_id: flock_doc_id.clone(),
+            flock_doc_id: format!("{}:wf:workspace", ws.0),
         };
         self.ctx
             .sync_port
-            .mark_remote_room_sync_pending(&WorkspaceId(workspace_id.clone()), &room)
+            .mark_remote_room_sync_pending(&ws, &room)
             .log_debug_if_err("cloud_bridge.mark_wf_sync_pending");
         let coord = Arc::clone(self);
-        let link_spawn = Arc::clone(&link);
-        let link_task = Arc::clone(&link);
-        link_spawn.spawn(async move {
-            let mut backoff = StreamBackoff::new(StreamBackoff::seed_for(
-                0x5746_4341_5441_4C4F,
-                &[&coord.ctx.machine_id, &workspace_id],
-            ));
-            let mut slow_backoff = recovery::SlowRecoveryBackoff::new();
-            loop {
-                if link_task.cancel.is_cancelled() || link_task.auth.is_revoked() {
-                    return;
-                }
-                match coord.pull_room(&link_task, &room).await {
-                    Ok(()) => {
-                        if let Err(err) = coord.ctx.sync_port.mark_remote_room_bootstrapped(
-                            &WorkspaceId(workspace_id.clone()),
-                            &room,
-                        ) {
-                            Err::<(), _>(err).log_warn_if_err("cloud_bridge.mark_wf_bootstrapped");
-                        }
-                        coord
-                            .ctx
-                            .local_push_sink
-                            .notify_room_updated(&workspace_id, room.clone());
-                        (coord.ctx.room_changed_notifier)(
-                            &WorkspaceId(workspace_id.clone()),
-                            &room,
-                        );
-                        coord.spawn_room_watch(
-                            Arc::clone(&link_task),
-                            link_task.cancel.clone(),
-                            room,
-                            None,
-                        );
-                        return;
-                    }
-                    Err(err) if err.disposition.is_auth_revoked() => {
-                        Err::<(), _>(err).log_warn_if_err("cloud_bridge.workspace_catalog_auth");
-                        return;
-                    }
-                    Err(err)
-                        if err.kind == PortErrorKind::NotFound
-                            || Self::is_transient_session_bootstrap_error(&err) =>
-                    {
-                        let retry_after = if err.kind == PortErrorKind::NotFound {
-                            Some(30_000)
-                        } else {
-                            match err.disposition {
-                                ErrorDisposition::Retryable { retry_after_ms } => retry_after_ms,
-                                _ => err.retry_after_ms(),
-                            }
-                        };
-                        let now_mono = coord.ctx.clock.now_monotonic_ms().as_u64();
-                        let delay = backoff.on_connection_closed(None, now_mono, retry_after);
-                        lody_telemetry::tracing::debug!(
-                            workspace_id = %workspace_id,
-                            delay_ms = delay.as_millis() as u64,
-                            error_code = err.code.as_str(),
-                            error = %err,
-                            "workspace MCP catalog bootstrap failed; retrying independently"
-                        );
-                        tokio::select! {
-                            _ = link_task.cancel.cancelled() => return,
-                            _ = tokio::time::sleep(delay) => {}
-                        }
-                    }
-                    Err(err) => {
-                        let delay = slow_backoff.next_delay();
-                        lody_telemetry::tracing::warn!(
-                            workspace_id = %workspace_id,
-                            delay_ms = delay.as_millis() as u64,
-                            error_code = err.code.as_str(),
-                            error = %err,
-                            "workspace MCP catalog bootstrap rejected or failed; retrying with slow backoff"
-                        );
-                        tokio::select! {
-                            _ = link_task.cancel.cancelled() => return,
-                            _ = tokio::time::sleep(delay) => {}
-                        }
-                    }
-                }
+        let task_link = Arc::clone(&link);
+        task_link.spawn(async move {
+            let retry = engine_sync::OnRefusal::RetrySlowly;
+            if !coord.pull_until_current(&link, &room, retry).await {
+                return;
             }
+            coord
+                .ctx
+                .sync_port
+                .mark_remote_room_bootstrapped(&ws, &room)
+                .log_warn_if_err("cloud_bridge.mark_wf_bootstrapped");
+            coord.after_remote_change(&ws.0, &room).await;
+            coord.spawn_room_watch(Arc::clone(&link), link.cancel.clone(), room, None);
         });
     }
 

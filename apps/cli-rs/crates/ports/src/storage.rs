@@ -171,7 +171,6 @@ pub struct PendingInboxInputSummary {
 }
 
 pub trait InboxStorePort: Send + Sync {
-    fn store_name(&self) -> &'static str;
     fn admit_turn(&self, input: &AdmittedTurnInput) -> PortResult<AdmissionVerdict>;
     fn claim_next_runnable(
         &self,
@@ -257,13 +256,6 @@ pub trait InboxStorePort: Send + Sync {
         _limit: usize,
     ) -> PortResult<Vec<DelegatedResultRecord>> {
         Ok(Vec::new())
-    }
-    fn get_delegated_result_by_operation(
-        &self,
-        _workspace_id: &WorkspaceId,
-        _operation_id: &str,
-    ) -> PortResult<Option<DelegatedResultRecord>> {
-        Ok(None)
     }
     /// Positively checks whether `turn_id` is an idle TS-accepted automation row with no batch.
     fn is_unbatched_automation_orphan_candidate(

@@ -1686,14 +1686,6 @@ impl DataPlaneSyncPort for LoroEngineHub {
         Ok(out)
     }
 
-    fn drain_machine_flock_session_commands(
-        &self,
-        workspace_id: &WorkspaceId,
-        machine_id: &str,
-    ) -> PortResult<Vec<lody_ports::MachineFlockSessionCommand>> {
-        crate::session_loro::drain_machine_flock_session_commands(self, workspace_id, machine_id)
-    }
-
     fn discard_legacy_machine_flock_session_commands(
         &self,
         workspace_id: &WorkspaceId,
@@ -2187,9 +2179,8 @@ impl DataPlaneSyncPort for LoroEngineHub {
         &self,
         workspace_id: &WorkspaceId,
         machine_id: &str,
-    ) -> PortResult<Option<lody_ports::MachineSessionLifecycleScan>> {
+    ) -> PortResult<lody_ports::MachineSessionLifecycleScan> {
         crate::session_loro::scan_machine_session_lifecycle(self, workspace_id, machine_id)
-            .map(Some)
     }
 
     fn list_diff_children(
@@ -2197,8 +2188,8 @@ impl DataPlaneSyncPort for LoroEngineHub {
         workspace_id: &WorkspaceId,
         machine_id: &str,
         owner: &str,
-    ) -> PortResult<Option<Vec<lody_ports::SessionId>>> {
-        crate::session_loro::list_diff_children(self, workspace_id, machine_id, owner).map(Some)
+    ) -> PortResult<Vec<lody_ports::SessionId>> {
+        crate::session_loro::list_diff_children(self, workspace_id, machine_id, owner)
     }
 
     fn list_machine_pr_poll_sessions(

@@ -2350,9 +2350,6 @@ mod wave_b_controls {
     }
 
     impl InboxStorePort for WaveBInbox {
-        fn store_name(&self) -> &'static str {
-            "wave-b-memory-inbox"
-        }
         fn admit_turn(
             &self,
             input: &AdmittedTurnInput,

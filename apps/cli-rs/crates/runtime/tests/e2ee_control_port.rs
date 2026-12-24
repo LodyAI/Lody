@@ -27,9 +27,6 @@ use std::sync::{Arc, Mutex};
 #[derive(Default)]
 struct NoopInbox;
 impl InboxStorePort for NoopInbox {
-    fn store_name(&self) -> &'static str {
-        "noop"
-    }
     fn admit_turn(
         &self,
         _: &lody_ports::AdmittedTurnInput,

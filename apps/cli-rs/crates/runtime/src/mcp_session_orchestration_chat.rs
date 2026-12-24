@@ -863,15 +863,9 @@ impl DaemonRuntime {
             already_has_user_entry,
             is_latest_user_turn,
         ) = {
-            let entries = if is_roost {
-                data_plane
-                    .roost_read_raw_entries(&req.workspace_id, &target_sid)
-                    .unwrap_or_default()
-            } else {
-                data_plane
-                    .read_loro_session_history_entries(&req.workspace_id, &target_sid)
-                    .unwrap_or_default()
-            };
+            let entries = data_plane
+                .read_history_entries(&req.workspace_id, &target_sid, is_roost)
+                .unwrap_or_default();
             let is_latest_user_turn = entries
                 .iter()
                 .rev()

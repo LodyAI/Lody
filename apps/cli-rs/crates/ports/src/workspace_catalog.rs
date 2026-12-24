@@ -19,6 +19,11 @@ pub fn local_identity_user_id(identity_doc: &Value) -> Option<&str> {
         .filter(|s| s.starts_with("local:") && s.len() > "local:".len())
 }
 
+/// Also true for `"local"`.
+pub fn names_local_workspace(workspace_id: &str) -> bool {
+    workspace_id == "local" || is_local_workspace_id(workspace_id)
+}
+
 /// Returns true when a `workspace-catalog.json` row carries any E2EE evidence.
 pub fn has_e2ee_catalog_evidence(ws: &Value) -> bool {
     ws.get("contentMode").and_then(Value::as_str) == Some("e2ee")
@@ -43,7 +48,7 @@ pub fn pure_local_catalog_owner(
     workspace_id: &WorkspaceId,
     machine_id: &str,
 ) -> Option<String> {
-    if !workspace_id.0.starts_with("lw_") {
+    if !is_local_workspace_id(&workspace_id.0) {
         return None;
     }
     let local_uid = local_identity_user_id(identity_doc)?;

@@ -103,10 +103,6 @@ struct TestInboxStore {
 }
 
 impl InboxStorePort for TestInboxStore {
-    fn store_name(&self) -> &'static str {
-        "test-inbox"
-    }
-
     fn admit_turn(&self, input: &AdmittedTurnInput) -> PortResult<AdmissionVerdict> {
         let mut guard = self.queue.lock();
         guard

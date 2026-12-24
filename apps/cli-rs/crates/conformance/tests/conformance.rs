@@ -331,7 +331,7 @@ mod e2ee_sorbet_ipc_conformance {
         encrypt_rpc_secret_v2, seal_machine_sharing_frame_v1_with_nonce,
     };
     use lody_engine::{LoroEngineHub, RepoEngineClient};
-    use lody_entry::{DaemonRunMetadata, send_unix_http, serve_local_daemon_with_data_plane};
+    use lody_entry::{DaemonRunMetadata, LocalDaemonOptions, send_unix_http, serve_local_daemon};
     use lody_ports::{
         AcpEventSink, AcpLauncherPort, AcpSessionPort, AcpSpawnSpec, AdmissionVerdict,
         AdmittedTurnInput, ArtifactRegistryPort, ClockPort, DataPlaneDelta, DataPlaneRoom,
@@ -365,9 +365,6 @@ mod e2ee_sorbet_ipc_conformance {
     #[derive(Default)]
     struct ConfInbox;
     impl InboxStorePort for ConfInbox {
-        fn store_name(&self) -> &'static str {
-            "conf"
-        }
         fn admit_turn(&self, _: &AdmittedTurnInput) -> PortResult<AdmissionVerdict> {
             Ok(AdmissionVerdict::Admitted)
         }
@@ -947,7 +944,7 @@ mod e2ee_sorbet_ipc_conformance {
         let home_dir_srv = home_dir.clone();
         let srv_handle = rt.spawn(async move {
             rt_start_mirror(&runtime_bg).await;
-            serve_local_daemon_with_data_plane(
+            serve_local_daemon(
                 &data_dir_srv,
                 &home_dir_srv,
                 "default",
@@ -955,6 +952,8 @@ mod e2ee_sorbet_ipc_conformance {
                 false,
                 service,
                 Some(dp),
+                None,
+                LocalDaemonOptions::default(),
             )
             .await
         });

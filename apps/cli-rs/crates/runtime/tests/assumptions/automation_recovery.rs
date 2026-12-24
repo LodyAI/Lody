@@ -9,10 +9,9 @@ use lody_ports::{
     AutomationReceiptState, AutomationRegistrationInput, AutomationRunExit, AutomationRunInput,
     AutomationRunOutcome, AutomationSandboxPort, AutomationStorePort, AutomationWaitCompletion,
     AutomationWaitRecord, AutomationWaitState, AutomationWorkspaceScope, DataPlaneRoom,
-    DataPlaneSyncPort, EpochKeyMaterial, GithubPollError, GithubPollerClientPort,
-    GithubPullRequestSnapshot, GithubWorkflowRunItem, GithubWorkflowRunsSnapshot,
-    PrPollerRepoCooldown, PrPollerScopeBucket, PrPollerStorePort, QueuedDraftItem,
-    SessionPullRequestLink, VirtualClock,
+    DataPlaneSyncPort, GithubPollError, GithubPollerClientPort, GithubPullRequestSnapshot,
+    GithubWorkflowRunItem, GithubWorkflowRunsSnapshot, PrPollerRepoCooldown, PrPollerScopeBucket,
+    PrPollerStorePort, SessionPullRequestLink, VirtualClock,
 };
 use lody_runtime::{
     HttpGithubPollerClient, PrPollTargetSpec, collect_workspace_pr_poll_targets,
@@ -86,13 +85,6 @@ impl EnginePort for ToggleEngine {
         );
         Ok(())
     }
-    fn promote_next_queued_draft(
-        &self,
-        _: &WorkspaceId,
-        _: &SessionId,
-    ) -> PortResult<Option<QueuedDraftItem>> {
-        Ok(None)
-    }
     fn set_message_queue_paused(
         &self,
         ws: &WorkspaceId,
@@ -107,13 +99,6 @@ impl EnginePort for ToggleEngine {
         {
             m.queue_paused = paused;
         }
-        Ok(())
-    }
-    fn install_workspace_epoch_keys(
-        &self,
-        _: &WorkspaceId,
-        _: &[EpochKeyMaterial],
-    ) -> PortResult<()> {
         Ok(())
     }
     fn list_session_metas(&self, ws: &WorkspaceId) -> PortResult<Vec<SessionMetaSnapshot>> {

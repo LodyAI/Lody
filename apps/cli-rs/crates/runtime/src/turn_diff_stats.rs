@@ -1,5 +1,6 @@
 use crate::DaemonDependencies;
 use crate::loro_workdir::ts_local_repo_keys;
+use crate::text::non_empty_str;
 use lody_ports::{
     ClockPort, DataPlanePushSink, DataPlaneRoom, DataPlaneSyncPort, LocalProjectId, PortError,
     PortResult, SessionId, WorkspaceDiffGitResult, WorkspaceDiffLineCounts, WorkspaceDiffSummary,
@@ -453,27 +454,8 @@ fn collect_diff_store_session_ids(
     machine: &str,
 ) -> Option<Vec<SessionId>> {
     let mut ids = vec![SessionId(owner.to_string())];
-    if let Some(children) = dp.list_diff_children(ws, machine, owner).ok()? {
-        ids.extend(children);
-        return Some(ids);
-    }
-    for (sid, fields) in dp.list_workspace_session_meta_fields(ws).ok()? {
-        if !is_deleted_fields(&fields)
-            && is_machine_authorized(&fields, machine)
-            && non_empty_str(fields.get("parentSessionId")).as_deref() == Some(owner)
-        {
-            ids.push(SessionId(sid));
-        }
-    }
+    ids.extend(dp.list_diff_children(ws, machine, owner).ok()?);
     Some(ids)
-}
-
-fn non_empty_str(value: Option<&Value>) -> Option<String> {
-    value
-        .and_then(Value::as_str)
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .map(ToOwned::to_owned)
 }
 
 fn is_deleted_fields(fields: &Map<String, Value>) -> bool {
@@ -527,7 +509,7 @@ fn resolve_authoritative_owner(
             return Ok(None);
         }
         if let Some(parent_sid) = non_empty_str(fields.get("parentSessionId")) {
-            current_sid = parent_sid;
+            current_sid = parent_sid.to_owned();
             continue;
         }
         return Ok(Some((current_sid, fields)));
@@ -612,11 +594,14 @@ fn resolve_local_project_root_ro(
     workspace_id: &WorkspaceId,
     project_obj: &Map<String, Value>,
 ) -> Option<PathBuf> {
-    let pid = LocalProjectId(non_empty_str(
-        project_obj
-            .get("localProjectId")
-            .or_else(|| project_obj.get("id")),
-    )?);
+    let pid = LocalProjectId(
+        non_empty_str(
+            project_obj
+                .get("localProjectId")
+                .or_else(|| project_obj.get("id")),
+        )?
+        .to_owned(),
+    );
     let record = crate::project_ops::get_session_project(deps, workspace_id, &pid).ok()??;
     (record.project_id == pid && record.root_path.is_absolute()).then_some(record.root_path)
 }
@@ -638,7 +623,7 @@ fn resolve_root_policy_from_owner_fields(
 ) -> ResolvedRootPolicy {
     if let Some(project_run) = fields.get("projectRun").and_then(Value::as_object) {
         let group_root = non_empty_str(project_run.get("root"))
-            .and_then(|root| sanitize_safe_segment(&root))
+            .and_then(sanitize_safe_segment)
             .and_then(|safe_root| {
                 let safe_sid = sanitize_worktree_session_segment(owner_sid)?;
                 data_dir.map(|dir| {
@@ -657,15 +642,13 @@ fn resolve_root_policy_from_owner_fields(
                     continue;
                 };
                 let access = non_empty_str(member_obj.get("access"));
-                if matches!(access.as_deref(), Some("additional" | "link")) {
+                if matches!(access, Some("additional" | "link")) {
                     continue;
                 }
-                let base_branch = non_empty_str(member_obj.get("base"));
+                let base_branch = non_empty_str(member_obj.get("base")).map(ToOwned::to_owned);
                 let member_rel_path = non_empty_str(member_obj.get("path"));
                 let resolved_dir = group_root.as_deref().and_then(|root| {
-                    member_rel_path
-                        .as_deref()
-                        .and_then(|rel| resolve_contained_member_dir(root, rel))
+                    member_rel_path.and_then(|rel| resolve_contained_member_dir(root, rel))
                 });
                 members.insert(
                     member_id.clone(),
@@ -691,25 +674,27 @@ fn resolve_root_policy_from_owner_fields(
             .and_then(Value::as_bool)
             .unwrap_or(false);
     let base_branch = non_empty_str(fields.get("baseBranch"))
-        .or_else(|| project_obj.and_then(|p| non_empty_str(p.get("branch"))));
-    let repo_full_name = non_empty_str(fields.get("repoFullName")).or_else(|| {
-        project_obj.and_then(|p| {
-            non_empty_str(
-                p.get("repoFullName")
-                    .or_else(|| p.get("githubRepoFullName")),
-            )
+        .or_else(|| project_obj.and_then(|p| non_empty_str(p.get("branch"))))
+        .map(ToOwned::to_owned);
+    let repo_full_name = non_empty_str(fields.get("repoFullName"))
+        .or_else(|| {
+            project_obj.and_then(|p| {
+                non_empty_str(
+                    p.get("repoFullName")
+                        .or_else(|| p.get("githubRepoFullName")),
+                )
+            })
         })
-    });
+        .map(ToOwned::to_owned);
 
-    let scope = if project_kind.as_deref() == Some("github")
-        || (project_kind.as_deref() == Some("local") && use_worktree)
+    let scope = if project_kind == Some("github") || (project_kind == Some("local") && use_worktree)
     {
         WorkspaceDiffSummaryScope::Branch
     } else {
         WorkspaceDiffSummaryScope::Uncommitted
     };
 
-    let workdir = match project_kind.as_deref() {
+    let workdir = match project_kind {
         Some("local") => {
             let root =
                 project_obj.and_then(|p| resolve_local_project_root_ro(deps, workspace_id, p));
@@ -986,12 +971,12 @@ mod tests {
     use lody_ports::{
         AcpEventSink, AcpLauncherPort, AcpSessionPort, AcpSpawnSpec, AdmittedTurnInput,
         AgentConfigRecord, ArtifactRegistryPort, DataPlaneDelta, DataPlaneSyncResult, EnginePort,
-        EpochKeyMaterial, HistoryPort, HistoryTurnRecord, InboxStorePort, InstalledArtifact,
-        LocalProjectRecord, MachineId, ManagedArtifactSource, McpServerMount, PortErrorKind,
-        QueuedDraftItem, SessionMetaSnapshot, StaticMachineIdentity, StorageLeaseMode, TurnId,
-        UnavailableAutomationSandbox, UnavailableAutomationStore, UnavailableGithubPollerClient,
-        UnavailablePrPollerStore, UnavailablePtyPort, UnavailableScheduleLedger,
-        UnavailableScheduleRepo, WorkspaceSecurityMode,
+        HistoryPort, HistoryTurnRecord, InboxStorePort, InstalledArtifact, LocalProjectRecord,
+        MachineId, ManagedArtifactSource, McpServerMount, PortErrorKind, SessionMetaSnapshot,
+        StaticMachineIdentity, StorageLeaseMode, TurnId, UnavailableAutomationSandbox,
+        UnavailableAutomationStore, UnavailableGithubPollerClient, UnavailablePrPollerStore,
+        UnavailablePtyPort, UnavailableScheduleLedger, UnavailableScheduleRepo,
+        WorkspaceSecurityMode,
     };
     use std::process::Command;
     use std::sync::atomic::AtomicUsize;
@@ -1101,6 +1086,20 @@ mod tests {
             DataPlaneSyncPort::list_workspace_session_meta_fields(self.inner.as_ref(), workspace_id)
         }
 
+        fn list_diff_children(
+            &self,
+            workspace_id: &WorkspaceId,
+            machine_id: &str,
+            owner: &str,
+        ) -> PortResult<Vec<SessionId>> {
+            DataPlaneSyncPort::list_diff_children(
+                self.inner.as_ref(),
+                workspace_id,
+                machine_id,
+                owner,
+            )
+        }
+
         fn read_session_meta_fields_map(
             &self,
             workspace_id: &WorkspaceId,
@@ -1190,25 +1189,11 @@ mod tests {
         fn upsert_session_meta(&self, _: &SessionMetaSnapshot) -> PortResult<()> {
             Ok(())
         }
-        fn promote_next_queued_draft(
-            &self,
-            _: &WorkspaceId,
-            _: &SessionId,
-        ) -> PortResult<Option<QueuedDraftItem>> {
-            Ok(None)
-        }
         fn set_message_queue_paused(
             &self,
             _: &WorkspaceId,
             _: &SessionId,
             _: bool,
-        ) -> PortResult<()> {
-            Ok(())
-        }
-        fn install_workspace_epoch_keys(
-            &self,
-            _: &WorkspaceId,
-            _: &[EpochKeyMaterial],
         ) -> PortResult<()> {
             Ok(())
         }
@@ -1246,9 +1231,6 @@ mod tests {
 
     struct StubInbox;
     impl InboxStorePort for StubInbox {
-        fn store_name(&self) -> &'static str {
-            "stub"
-        }
         fn admit_turn(&self, _: &AdmittedTurnInput) -> PortResult<lody_ports::AdmissionVerdict> {
             Ok(lody_ports::AdmissionVerdict::Admitted)
         }

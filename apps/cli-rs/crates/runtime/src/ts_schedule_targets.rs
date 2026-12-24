@@ -277,13 +277,9 @@ fn is_destination_session_busy(
     {
         return true;
     }
-    let entries = if is_roost {
-        dp.roost_read_raw_entries(workspace_id, &session_id.0)
-            .unwrap_or_default()
-    } else {
-        dp.read_loro_session_history_entries(workspace_id, &session_id.0)
-            .unwrap_or_default()
-    };
+    let entries = dp
+        .read_history_entries(workspace_id, &session_id.0, is_roost)
+        .unwrap_or_default();
     entries.iter().any(|entry| {
         entry.get("role").and_then(Value::as_str) == Some("user")
             && entry.get("id").and_then(Value::as_str) != Some(current_turn_id.0.as_str())
@@ -332,13 +328,9 @@ fn read_session_history_mcp_ids(
     meta: &LoroMetaSessionInfo,
 ) -> Vec<String> {
     let is_roost = meta.history_backend.as_deref() == Some("roost");
-    let entries = if is_roost {
-        dp.roost_read_raw_entries(workspace_id, &meta.session_id)
-            .unwrap_or_default()
-    } else {
-        dp.read_loro_session_history_entries(workspace_id, &meta.session_id)
-            .unwrap_or_default()
-    };
+    let entries = dp
+        .read_history_entries(workspace_id, &meta.session_id, is_roost)
+        .unwrap_or_default();
     let latest_user = entries
         .iter()
         .rev()
@@ -597,11 +589,7 @@ pub(crate) fn has_session_dispatch_evidence_for_backend(
         return Ok(false);
     }
     let is_roost = meta.history_backend.as_deref() == Some("roost");
-    let history = if is_roost {
-        dp.roost_read_raw_entries(workspace_id, &session_id.0)?
-    } else {
-        dp.read_loro_session_history_entries(workspace_id, &session_id.0)?
-    };
+    let history = dp.read_history_entries(workspace_id, &session_id.0, is_roost)?;
     let has_user = history.iter().any(|entry| {
         entry.get("id").and_then(Value::as_str) == Some(turn_id.0.as_str())
             && entry.get("role").and_then(Value::as_str) == Some("user")
@@ -666,11 +654,7 @@ pub(crate) fn is_session_finished_for_backend(
     {
         return Ok(false);
     }
-    let history = if is_roost {
-        dp.roost_read_raw_entries(workspace_id, &session_id.0)?
-    } else {
-        dp.read_loro_session_history_entries(workspace_id, &session_id.0)?
-    };
+    let history = dp.read_history_entries(workspace_id, &session_id.0, is_roost)?;
     let user_finished = history.iter().any(|entry| {
         entry.get("id").and_then(Value::as_str) == Some(turn_id.0.as_str())
             && entry.get("role").and_then(Value::as_str) == Some("user")

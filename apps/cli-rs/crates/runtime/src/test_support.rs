@@ -36,9 +36,6 @@ impl HistoryPort for NoopHistory {
 
 pub(crate) struct NoopInbox;
 impl InboxStorePort for NoopInbox {
-    fn store_name(&self) -> &'static str {
-        "noop"
-    }
     fn admit_turn(&self, _: &AdmittedTurnInput) -> PortResult<lody_ports::AdmissionVerdict> {
         Ok(lody_ports::AdmissionVerdict::Admitted)
     }

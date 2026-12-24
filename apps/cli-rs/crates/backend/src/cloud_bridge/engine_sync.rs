@@ -2,7 +2,7 @@
 //! module decides when a room counts as current and what the daemon does when it changes.
 
 use super::{CloudCoordinator, RoomSyncGenerationGuard};
-use crate::cloud_link::{StreamBackoff, WorkspaceCloudLink};
+use crate::cloud_link::{StreamBackoff, WorkspaceCloudLink, WorkspaceStreamMode};
 use lody_ports::{DataPlaneRoom, PortError, PortErrorKind, PortResult, WorkspaceId};
 use lody_telemetry::ResultObserveExt as _;
 use parking_lot::{Condvar, Mutex};
@@ -32,6 +32,12 @@ pub(crate) fn wait_blocking<T: Send + 'static>(
             .wait_for(&mut slot, Duration::from_millis(timeout_ms));
     }
     slot.take()
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum OnRefusal {
+    RetrySlowly,
+    GiveUp,
 }
 
 impl CloudCoordinator {
@@ -80,8 +86,52 @@ impl CloudCoordinator {
         }
     }
 
+    /// The first pull of a room the daemon needs: retries until it works. `false` when it never
+    /// will: the login was revoked or, with [`OnRefusal::GiveUp`], the cloud refused.
+    pub(super) async fn pull_until_current(
+        &self,
+        link: &WorkspaceCloudLink,
+        room: &DataPlaneRoom,
+        on_refusal: OnRefusal,
+    ) -> bool {
+        let ws = link.workspace_id.as_str();
+        let mut backoff = StreamBackoff::new(StreamBackoff::seed_for(
+            0x424F_4F54_5055_4C4C,
+            &[&self.ctx.machine_id, ws, &format!("{room:?}")],
+        ));
+        let mut slow_backoff = super::recovery::SlowRecoveryBackoff::new();
+        loop {
+            let Err(err) = self.pull_room(link, room).await else {
+                return true;
+            };
+            let keys_not_ready = err.kind == PortErrorKind::CapabilityUnavailable
+                && self.workspace_stream_mode(ws) == WorkspaceStreamMode::Encrypted;
+            let delay = if Self::is_transient_session_bootstrap_error(&err) || keys_not_ready {
+                let now = self.ctx.clock.now_monotonic_ms().as_u64();
+                backoff.on_connection_closed(None, now, err.retry_after_ms())
+            } else if err.disposition.is_auth_revoked() || on_refusal == OnRefusal::GiveUp {
+                Err::<(), _>(err).log_warn_if_err("cloud_bridge.first_pull");
+                return false;
+            } else {
+                slow_backoff.next_delay()
+            };
+            lody_telemetry::tracing::debug!(
+                workspace_id = %ws,
+                room = ?room,
+                delay_ms = delay.as_millis() as u64,
+                error = %err,
+                "first pull failed; retrying"
+            );
+            tokio::time::sleep(delay).await;
+        }
+    }
+
     /// Follow-up work once remote edits of `room` are in local storage.
-    async fn after_remote_change(self: &Arc<Self>, workspace_id: &str, room: &DataPlaneRoom) {
+    pub(super) async fn after_remote_change(
+        self: &Arc<Self>,
+        workspace_id: &str,
+        room: &DataPlaneRoom,
+    ) {
         self.ctx
             .local_push_sink
             .notify_room_updated(workspace_id, room.clone());

@@ -1090,7 +1090,7 @@ impl DaemonSubsystemFactory for LocalDaemonSubsystemFactory {
             };
             runtime.tonbo_hold().mark_activity("daemon-start");
             let mut task = tokio::spawn(async move {
-                Box::pin(lody_entry::serve_local_daemon_with_options(
+                Box::pin(lody_entry::serve_local_daemon(
                     &data_dir,
                     &home_dir,
                     &namespace,

@@ -1,6 +1,7 @@
 //! Pure-Roost `manageMessageQueue` handler covering all 6 actions (`remove`, `reorder`, `lock`,
 //! `unlock`, `save`, `send`) (`REQ-WRITE-07`, `REQ-WRITE-10`).
 
+use lody_ports::is_sensitive_acp_config_id;
 use std::collections::{BTreeMap, HashSet};
 use std::sync::Arc;
 
@@ -81,20 +82,6 @@ struct ResolvedRoleForSave {
     pinned_run_config: RolePinnedRunConfig,
 }
 
-fn is_sensitive_role_option_key(id: &str) -> bool {
-    let lower = id.to_ascii_lowercase();
-    lower.contains("api_key")
-        || lower.contains("api-key")
-        || lower.contains("apikey")
-        || lower.contains("auth")
-        || lower.contains("bearer")
-        || lower.contains("credential")
-        || lower.contains("password")
-        || lower.contains("passwd")
-        || lower.contains("secret")
-        || lower.contains("token")
-}
-
 fn parse_role_pinned_run_config(val: Option<&Value>) -> RolePinnedRunConfig {
     let Some(obj) = val.and_then(Value::as_object) else {
         return RolePinnedRunConfig::default();
@@ -115,7 +102,7 @@ fn parse_role_pinned_run_config(val: Option<&Value>) -> RolePinnedRunConfig {
     if let Some(opts) = obj.get("configOptionValues").and_then(Value::as_object) {
         for (raw_key, opt_val) in opts {
             let key = raw_key.trim();
-            if key.is_empty() || is_sensitive_role_option_key(key) {
+            if key.is_empty() || is_sensitive_acp_config_id(key) {
                 continue;
             }
             match opt_val {

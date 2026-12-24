@@ -8,13 +8,12 @@ mod suite {
     use lody_ports::{
         ArtifactRegistryPort, AuthMethodDescriptor, BackendNetworkPolicy, BackendPort,
         BackendProfile, CapabilitySet, ControlPlanePort, DataPlaneSyncPort, EnginePort,
-        EpochKeyMaterial, LoroMetaSessionInfo, MachineAccessCheck, MachineAccessDecision,
-        MachineId, ManagedArtifactSource, PortError, PortErrorKind, PortResult, ProfileId,
-        QueuedDraftItem, SessionMetaSnapshot, StaticMachineIdentity, StorageLeaseMode,
-        UnavailableAutomationSandbox, UnavailableAutomationStore, UnavailableGithubPollerClient,
-        UnavailablePrPollerStore, UnavailablePtyPort, UnavailableScheduleLedger,
-        UnavailableScheduleRepo, UserId, WellKnownDiscoveryDocument, WorkspaceId,
-        WorkspaceSecurityMode,
+        LoroMetaSessionInfo, MachineAccessCheck, MachineAccessDecision, MachineId,
+        ManagedArtifactSource, PortError, PortErrorKind, PortResult, ProfileId,
+        SessionMetaSnapshot, StaticMachineIdentity, StorageLeaseMode, UnavailableAutomationSandbox,
+        UnavailableAutomationStore, UnavailableGithubPollerClient, UnavailablePrPollerStore,
+        UnavailablePtyPort, UnavailableScheduleLedger, UnavailableScheduleRepo, UserId,
+        WellKnownDiscoveryDocument, WorkspaceId, WorkspaceSecurityMode,
     };
     use parking_lot::Mutex;
     use serde_json::{Value, json};
@@ -470,25 +469,11 @@ rl.on('line', (line) => {{
         fn upsert_session_meta(&self, _: &SessionMetaSnapshot) -> PortResult<()> {
             Ok(())
         }
-        fn promote_next_queued_draft(
-            &self,
-            _: &WorkspaceId,
-            _: &SessionId,
-        ) -> PortResult<Option<QueuedDraftItem>> {
-            Ok(None)
-        }
         fn set_message_queue_paused(
             &self,
             _: &WorkspaceId,
             _: &SessionId,
             _: bool,
-        ) -> PortResult<()> {
-            Ok(())
-        }
-        fn install_workspace_epoch_keys(
-            &self,
-            _: &WorkspaceId,
-            _: &[EpochKeyMaterial],
         ) -> PortResult<()> {
             Ok(())
         }
@@ -624,25 +609,11 @@ rl.on('line', (line) => {{
         fn upsert_session_meta(&self, _: &SessionMetaSnapshot) -> PortResult<()> {
             Ok(())
         }
-        fn promote_next_queued_draft(
-            &self,
-            _: &WorkspaceId,
-            _: &SessionId,
-        ) -> PortResult<Option<QueuedDraftItem>> {
-            Ok(None)
-        }
         fn set_message_queue_paused(
             &self,
             _: &WorkspaceId,
             _: &SessionId,
             _: bool,
-        ) -> PortResult<()> {
-            Ok(())
-        }
-        fn install_workspace_epoch_keys(
-            &self,
-            _: &WorkspaceId,
-            _: &[EpochKeyMaterial],
         ) -> PortResult<()> {
             Ok(())
         }

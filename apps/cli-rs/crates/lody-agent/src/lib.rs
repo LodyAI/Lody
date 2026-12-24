@@ -437,10 +437,6 @@ impl ArtifactRegistryPort for ManagedArtifactInstaller {
         })
     }
 
-    fn pi_extensions_supported(&self) -> bool {
-        managed_runtime::pi_extensions_supported()
-    }
-
     fn discover_pi_extensions(
         &self,
         provider_env: Option<&BTreeMap<String, String>>,
@@ -493,16 +489,6 @@ impl StdioAcpLauncher {
             cold_npx_handshake_timeout: launch::ACP_COLD_NPX_INIT_TIMEOUT,
             version_cache: Arc::new(protocol::ProtocolVersionCache::default()),
         }
-    }
-
-    pub fn with_handshake_timeout(mut self, timeout: Duration) -> Self {
-        self.handshake_timeout = timeout;
-        self
-    }
-
-    pub fn with_cold_npx_handshake_timeout(mut self, timeout: Duration) -> Self {
-        self.cold_npx_handshake_timeout = timeout;
-        self
     }
 
     pub fn with_version_cache(mut self, cache: Arc<protocol::ProtocolVersionCache>) -> Self {

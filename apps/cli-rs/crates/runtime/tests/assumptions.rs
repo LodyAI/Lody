@@ -6,14 +6,14 @@ use lody_kernel::{Generation, KernelEvent, SessionPhase};
 use lody_ports::{
     AcpEventSink, AcpLauncherPort, AcpSessionPort, AcpSpawnSpec, AdmissionVerdict,
     AdmittedTurnInput, ArtifactRegistryPort, DiffCaptureScope, DiffStorePort, EnginePort,
-    EpochKeyMaterial, HistoryPort, HistoryTurnRecord, InboxStorePort, InstalledArtifact,
-    LocalProjectId, LocalProjectRecord, ManagedArtifactSource, PermissionDecision, PortError,
-    PortErrorKind, PortResult, ProjectStorePort, QueuedDraftItem, ScheduleEditPatch,
-    ScheduleProposalInput, ScheduleProposalOutcome, ScheduleRecord, ScheduleRepoPort,
-    SessionMetaSnapshot, SessionRunStatus, StaticMachineIdentity, SteerVerdict, StorageLeaseMode,
-    SubmissionStage, TurnDiffSummary, TurnTerminalOutcome, UnavailableAutomationSandbox,
-    UnavailableAutomationStore, UnavailablePrPollerStore, UnavailableScheduleLedger,
-    UnavailableScheduleRepo, WorkspaceSecurityMode, WorktreeLease, WorktreePort,
+    HistoryPort, HistoryTurnRecord, InboxStorePort, InstalledArtifact, LocalProjectId,
+    LocalProjectRecord, ManagedArtifactSource, PermissionDecision, PortError, PortErrorKind,
+    PortResult, ProjectStorePort, ScheduleEditPatch, ScheduleProposalInput,
+    ScheduleProposalOutcome, ScheduleRecord, ScheduleRepoPort, SessionMetaSnapshot,
+    SessionRunStatus, StaticMachineIdentity, SteerVerdict, StorageLeaseMode, SubmissionStage,
+    TurnDiffSummary, TurnTerminalOutcome, UnavailableAutomationSandbox, UnavailableAutomationStore,
+    UnavailablePrPollerStore, UnavailableScheduleLedger, UnavailableScheduleRepo,
+    WorkspaceSecurityMode, WorktreeLease, WorktreePort,
 };
 use lody_runtime::{DaemonDependencies, DaemonRuntime, SystemClock, SystemIdGenerator};
 use serde_json::json;
@@ -131,21 +131,7 @@ impl EnginePort for TestEngine {
         );
         Ok(())
     }
-    fn promote_next_queued_draft(
-        &self,
-        _: &WorkspaceId,
-        _: &SessionId,
-    ) -> PortResult<Option<QueuedDraftItem>> {
-        Ok(None)
-    }
     fn set_message_queue_paused(&self, _: &WorkspaceId, _: &SessionId, _: bool) -> PortResult<()> {
-        Ok(())
-    }
-    fn install_workspace_epoch_keys(
-        &self,
-        _: &WorkspaceId,
-        _: &[EpochKeyMaterial],
-    ) -> PortResult<()> {
         Ok(())
     }
 }
@@ -287,9 +273,6 @@ struct MemoryInbox {
     admitted_log: Mutex<Vec<AdmittedTurnInput>>,
 }
 impl InboxStorePort for MemoryInbox {
-    fn store_name(&self) -> &'static str {
-        "memory"
-    }
     fn admit_turn(&self, input: &AdmittedTurnInput) -> PortResult<AdmissionVerdict> {
         let key = (
             input.workspace_id.clone(),
@@ -626,21 +609,7 @@ impl EnginePort for UnwiredEngine {
     fn upsert_session_meta(&self, _: &SessionMetaSnapshot) -> PortResult<()> {
         Err(PortError::new(PortErrorKind::Unavailable, "unwired"))
     }
-    fn promote_next_queued_draft(
-        &self,
-        _: &WorkspaceId,
-        _: &SessionId,
-    ) -> PortResult<Option<QueuedDraftItem>> {
-        Err(PortError::new(PortErrorKind::Unavailable, "unwired"))
-    }
     fn set_message_queue_paused(&self, _: &WorkspaceId, _: &SessionId, _: bool) -> PortResult<()> {
-        Err(PortError::new(PortErrorKind::Unavailable, "unwired"))
-    }
-    fn install_workspace_epoch_keys(
-        &self,
-        _: &WorkspaceId,
-        _: &[EpochKeyMaterial],
-    ) -> PortResult<()> {
         Err(PortError::new(PortErrorKind::Unavailable, "unwired"))
     }
 }
@@ -1371,9 +1340,6 @@ async fn concurrent_second_detach_completes_without_hanging() {
     }
 
     impl InboxStorePort for BlockingEraseInbox {
-        fn store_name(&self) -> &'static str {
-            self.inner.store_name()
-        }
         fn admit_turn(&self, input: &AdmittedTurnInput) -> PortResult<AdmissionVerdict> {
             self.inner.admit_turn(input)
         }

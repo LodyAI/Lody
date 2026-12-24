@@ -6,7 +6,7 @@ use lody_ports::{
     AcpInboundEvent, AutomationHostOps, AutomationMatchResult, AutomationProgramContext,
     AutomationProgramEvaluation, AutomationReceiptState, AutomationRegistrationInput,
     AutomationSandboxPort, AutomationStorePort, AutomationWaitState, AutomationWorkspaceScope,
-    DataPlaneRoom, DataPlaneSyncPort, SessionPullRequestLink,
+    DataPlaneRoom, DataPlaneSyncPort, QueuedDraftItem, SessionPullRequestLink,
 };
 use serde_json::json;
 use std::collections::{BTreeMap, BTreeSet};
@@ -1090,9 +1090,6 @@ async fn unbatched_ts_accept_input_recovers_only_when_session_doc_and_sqlite_con
     }
 
     impl InboxStorePort for UnbatchedOrphanInbox {
-        fn store_name(&self) -> &'static str {
-            "ts-unbatched-memory"
-        }
         fn admit_turn(&self, input: &AdmittedTurnInput) -> PortResult<AdmissionVerdict> {
             self.inner.admit_turn(input)
         }

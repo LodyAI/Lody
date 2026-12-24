@@ -460,7 +460,7 @@ pub(crate) async fn dp_scan_machine_session_lifecycle(
     dp: Arc<dyn DataPlaneSyncPort>,
     ws: WorkspaceId,
     mid: String,
-) -> PortResult<Option<MachineSessionLifecycleScan>> {
+) -> PortResult<MachineSessionLifecycleScan> {
     match tokio::task::spawn_blocking(move || dp.scan_machine_session_lifecycle(&ws, &mid)).await {
         Ok(res) => res,
         Err(err) => Err(lody_ports::PortError::new(

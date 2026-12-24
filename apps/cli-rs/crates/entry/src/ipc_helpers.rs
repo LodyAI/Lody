@@ -250,7 +250,7 @@ pub(crate) fn derive_local_hex_id(domain: &str, seed: &str) -> String {
     hex::encode(&digest[..16])
 }
 
-pub(super) fn resolve_host_os_name() -> String {
+pub(crate) fn resolve_host_os_name() -> String {
     match std::env::consts::OS {
         "macos" => "darwin".to_string(),
         "windows" => "win32".to_string(),
@@ -378,7 +378,7 @@ pub(super) fn read_local_machine_data_plane_config(
                     else {
                         continue;
                     };
-                    let is_local_workspace = ws_id.starts_with("lw_")
+                    let is_local_workspace = lody_ports::is_local_workspace_id(ws_id)
                         || ws.get("slug").and_then(Value::as_str) == Some("local");
                     if crate::data_plane::has_e2ee_evidence(ws)
                         || (!is_local_workspace

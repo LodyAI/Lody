@@ -3795,6 +3795,15 @@ impl DataPlaneSyncPort for BlockingReadHistoryDataPlane {
             .list_machine_sessions_needing_dispatch(workspace_id, machine_id)
     }
 
+    fn scan_machine_session_lifecycle(
+        &self,
+        workspace_id: &WorkspaceId,
+        machine_id: &str,
+    ) -> lody_ports::PortResult<lody_ports::MachineSessionLifecycleScan> {
+        self.inner
+            .scan_machine_session_lifecycle(workspace_id, machine_id)
+    }
+
     fn read_local_project_root(
         &self,
         workspace_id: &WorkspaceId,
@@ -3887,15 +3896,6 @@ impl DataPlaneSyncPort for BlockingReadHistoryDataPlane {
             .push((session_id.to_string(), format!("{mutation:?}")));
         self.inner
             .mutate_loro_session_doc(workspace_id, session_id, is_roost, mutation)
-    }
-
-    fn drain_machine_flock_session_commands(
-        &self,
-        workspace_id: &WorkspaceId,
-        machine_id: &str,
-    ) -> lody_ports::PortResult<Vec<lody_ports::MachineFlockSessionCommand>> {
-        self.inner
-            .drain_machine_flock_session_commands(workspace_id, machine_id)
     }
 
     fn discard_legacy_machine_flock_session_commands(
