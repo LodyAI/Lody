@@ -735,7 +735,11 @@ describe('daemon Sorbet credentials', () => {
     expect(projected.entries[0]?.diagnostics).toEqual([warning]);
     expect('compatibility' in (projected.entries[0] ?? {})).toBe(false);
 
-    const projectedV2 = await handler.scanPlugins({ includeCompatibility: true });
+    const projectedV2 = await handler.scanPlugins({ includeCompatibility: true, locale: 'zh_CN' });
+    expect(instance.plugins.scan).toHaveBeenLastCalledWith({
+      locale: 'zh_CN',
+      signal: undefined,
+    });
     expect(projectedV2.entries).toHaveLength(1);
     expect(projectedV2.entries[0]?.status).toBe('degraded');
     expect(projectedV2.entries[0]?.compatibility).toEqual({

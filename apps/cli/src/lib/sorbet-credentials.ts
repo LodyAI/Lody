@@ -399,17 +399,18 @@ export function createSorbetCredentialsHandler(
     async scanPlugins(options?: SorbetPluginScanOptions, signal?: AbortSignal) {
       const control = await openSorbetControl({ dataDirectory, signal });
       try {
+        const scanOptions: Parameters<typeof control.plugins.scan>[0] & { locale?: string } = {
+          ...(options?.workspace !== undefined ? { workspace: options.workspace } : {}),
+          ...(options?.skipPiPreflight !== undefined
+            ? { skipPiPreflight: options.skipPiPreflight }
+            : {}),
+          ...(options?.locale !== undefined ? { locale: options.locale } : {}),
+          signal,
+        };
         return SorbetPluginScanResultSchema.parse(
-          projectPluginScanResult(
-            await control.plugins.scan({
-              ...(options?.workspace !== undefined ? { workspace: options.workspace } : {}),
-              ...(options?.skipPiPreflight !== undefined
-                ? { skipPiPreflight: options.skipPiPreflight }
-                : {}),
-              signal,
-            }),
-            { includeCompatibility: options?.includeCompatibility === true }
-          )
+          projectPluginScanResult(await control.plugins.scan(scanOptions), {
+            includeCompatibility: options?.includeCompatibility === true,
+          })
         );
       } finally {
         await control.close();

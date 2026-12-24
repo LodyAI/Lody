@@ -551,12 +551,15 @@ export function sorbetPluginsScanQueryOptions(args: {
   machineId: MachineId | null;
   enabled: boolean;
   includeCompatibility?: boolean;
+  locale?: string;
 }) {
-  const { runtime, workspaceId, machineId, enabled, includeCompatibility = false } = args;
+  const { runtime, workspaceId, machineId, enabled, includeCompatibility = false, locale } = args;
+  const trimmedLocale = includeCompatibility ? locale?.trim() || undefined : undefined;
   return queryOptions<SorbetPluginScanResult>({
     queryKey: [
       ...sorbetQueryKeys.pluginsScan(workspaceId, machineId ?? ''),
       includeCompatibility ? 'v2' : 'v1',
+      ...(trimmedLocale ? [trimmedLocale] : []),
     ] as const,
     enabled: Boolean(enabled && runtime?.requestLocalSorbetPlugins && machineId),
     queryFn: async () => {
@@ -565,7 +568,12 @@ export function sorbetPluginsScanQueryOptions(args: {
       }
       const result = await runtime.requestLocalSorbetPlugins(machineId, {
         method: 'sorbet/plugins-scan',
-        params: includeCompatibility ? { includeCompatibility: true } : {},
+        params: includeCompatibility
+          ? {
+              includeCompatibility: true,
+              ...(trimmedLocale ? { locale: trimmedLocale } : {}),
+            }
+          : {},
       });
       if (result.type !== 'sorbet/plugins-scan') {
         throw new Error('Unexpected plugins scan response');
@@ -586,6 +594,7 @@ export function useSorbetPluginsQuery(args: {
   effectiveLoading: boolean;
   pluginsCapable: boolean;
   includeCompatibility?: boolean;
+  locale?: string;
 }) {
   const {
     runtime,
@@ -594,13 +603,16 @@ export function useSorbetPluginsQuery(args: {
     effectiveLoading,
     pluginsCapable,
     includeCompatibility = false,
+    locale,
   } = args;
   const queryClient = useQueryClient();
   const canAsk =
     !effectiveLoading && Boolean(runtime?.requestLocalSorbetPlugins && machineId && pluginsCapable);
+  const trimmedLocale = includeCompatibility ? locale?.trim() || undefined : undefined;
   const queryKey = [
     ...sorbetQueryKeys.pluginsScan(workspaceId, machineId ?? ''),
     includeCompatibility ? 'v2' : 'v1',
+    ...(trimmedLocale ? [trimmedLocale] : []),
   ] as const;
   const mutationKey = sorbetQueryKeys.pluginsMutate(workspaceId, machineId ?? '');
 
@@ -611,6 +623,7 @@ export function useSorbetPluginsQuery(args: {
       machineId,
       enabled: canAsk,
       includeCompatibility,
+      locale: trimmedLocale,
     })
   );
 

@@ -2771,7 +2771,7 @@ describe('remote host settings and stale-while-revalidate remounts', () => {
       });
     }
 
-    expect(scanParams).toEqual([{ includeCompatibility: true }]);
+    expect(scanParams).toEqual([{ includeCompatibility: true, locale: 'en' }]);
     // Keeps the plugin card compact by default and reveals compatibility details
     // inside the Degraded badge popover without toggling the plugin entry.
     expect(container.textContent).toContain('Degraded');

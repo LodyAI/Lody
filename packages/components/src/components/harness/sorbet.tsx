@@ -10,6 +10,7 @@
 import { useQuery, useQueryClient } from '@tanstack/react-query';
 import { useAtomValue, useSetAtom } from 'jotai';
 import { createContext, useCallback, useContext, useMemo, useRef, type ReactNode } from 'react';
+import { useTranslation } from 'react-i18next';
 import {
   getMachineFlockSorbetStore,
   MACHINE_PROTOCOL_CAPABILITIES,
@@ -429,6 +430,7 @@ export type { SorbetPluginsStatus };
  * filesystem / AST preflight scans unnecessarily.
  */
 export function useSorbetPlugins() {
+  const { i18n } = useTranslation();
   const runtime = useAtomValue(activeWorkspaceRuntimeAtom);
   const localMachineId = useAtomValue(localMachineIdAtom);
   const localProbeAttempted = useAtomValue(localProbeAttemptedAtom);
@@ -448,6 +450,7 @@ export function useSorbetPlugins() {
     effectiveLoading,
     pluginsCapable,
     includeCompatibility,
+    locale: i18n.resolvedLanguage || i18n.language,
   });
 }
 

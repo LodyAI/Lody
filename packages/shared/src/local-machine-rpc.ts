@@ -602,6 +602,7 @@ export const SorbetPluginScanOptionsSchema = z
     workspace: z.string().trim().min(1).max(4096).optional(),
     skipPiPreflight: z.boolean().optional(),
     includeCompatibility: z.boolean().optional(),
+    locale: z.string().trim().min(1).max(64).optional(),
   })
   .strict();
 export type SorbetPluginScanOptions = z.infer<typeof SorbetPluginScanOptionsSchema>;

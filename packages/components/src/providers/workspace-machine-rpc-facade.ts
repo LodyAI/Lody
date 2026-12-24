@@ -3756,7 +3756,8 @@ export function createWorkspaceMachineRpcFacade(deps: WorkspaceMachineRpcFacadeD
         ? MACHINE_PROTOCOL_CAPABILITIES.sorbetPlugins
         : MACHINE_PROTOCOL_CAPABILITIES.sorbetPluginsRemote;
     const minimumVersion =
-      request.method === 'sorbet/plugins-scan' && request.params.includeCompatibility === true
+      request.method === 'sorbet/plugins-scan' &&
+      (request.params.includeCompatibility === true || request.params.locale !== undefined)
         ? SORBET_PLUGINS_COMPATIBILITY_PROTOCOL_VERSION
         : SORBET_PLUGINS_PROTOCOL_VERSION;
     if (!machineSupportsProtocolCapability({ protocolCapabilities }, capability, minimumVersion)) {
