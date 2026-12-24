@@ -678,3 +678,32 @@ await test('public docs exclude Developer mode and Beta-gated features across al
 
   assert.deepEqual(violations, []);
 });
+
+await test('Today docs use /docs/today-notes across all 8 locales without emitting colliding /docs/today routes or redirects', async () => {
+  const { legacyPageRedirects, retiredDocRedirects } = await import(
+    './finalize-prerender-html.mjs'
+  );
+  const paths = collectSitePaths(packageRoot);
+  const redirects = `${legacyPageRedirects(paths)}${retiredDocRedirects()}`;
+
+  for (const locale of SITE_LOCALES) {
+    const prefix = localePrefix(locale);
+    assert.ok(paths.includes(`${prefix}/docs/today-notes`), `Missing ${prefix}/docs/today-notes`);
+    assert.equal(
+      paths.includes(`${prefix}/docs/today`),
+      false,
+      `Forbidden colliding route ${prefix}/docs/today`
+    );
+    const guidesMeta = JSON.parse(
+      readFileSync(path.join(packageRoot, 'content/docs', locale, '(guides)/meta.json'), 'utf8')
+    );
+    assert.ok(guidesMeta.pages.includes('today-notes'), `${locale} guides meta missing today-notes`);
+    assert.equal(
+      guidesMeta.pages.includes('today'),
+      false,
+      `${locale} guides meta must not include today`
+    );
+  }
+
+  assert.doesNotMatch(redirects, /^\/(?:[a-z-]+\/)?docs\/today(?:\.html)?\s/mu);
+});
