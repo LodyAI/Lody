@@ -61,6 +61,35 @@ const MemberRow = z.object({
   completion_json: z.string(),
 });
 
+const HUMAN_SESSION_CONFIG_KEYS = [
+  'agentConfigId',
+  'cliType',
+  'agentType',
+  'modeId',
+  'modelId',
+  'configOptionValues',
+  'mcpServerIds',
+  'agentRoleId',
+  'agentRoleRevision',
+  'agentRoleSnapshot',
+  'memory',
+] as const;
+
+const extractHumanSessionConfig = (
+  config: InboxInput['config'] | undefined
+): InboxInput['config'] | undefined => {
+  if (!config) return undefined;
+  const extracted: InboxInput['config'] = {};
+  let hasAny = false;
+  for (const key of HUMAN_SESSION_CONFIG_KEYS) {
+    if (key in config && config[key] !== undefined) {
+      (extracted as Record<string, unknown>)[key] = config[key];
+      hasAny = true;
+    }
+  }
+  return hasAny ? extracted : undefined;
+};
+
 const hashDirectTurnSeed = (seed: string): string =>
   `direct-turn-${createHash('sha256').update(seed).digest('hex').slice(0, 32)}`;
 
@@ -218,6 +247,12 @@ export class InboxSqlite {
         db.exec(
           'ALTER TABLE inbox_sessions ADD COLUMN last_chain_depth INTEGER NOT NULL DEFAULT 0'
         );
+      if (
+        !(db.prepare('PRAGMA table_info(inbox_sessions)').all() as { name: string }[]).some(
+          (c) => c.name === 'config_json'
+        )
+      )
+        db.exec('ALTER TABLE inbox_sessions ADD COLUMN config_json TEXT');
     }).immediate();
   }
 
@@ -350,8 +385,12 @@ export class InboxSqlite {
     const {
       _lodyAutomation: _origin,
       _lodyStandaloneCreate: _standalone,
-      ...continuation
+      ...frozenContinuation
     } = config;
+    const latestHuman = this.latestHumanConfig(scope);
+    const continuation: InboxInput['config'] = latestHuman
+      ? { ...frozenContinuation, ...latestHuman }
+      : frozenContinuation;
     const input: InboxInput = {
       ...scope,
       config: continuation,
@@ -435,9 +474,32 @@ export class InboxSqlite {
   private ensure(s: InboxScope): void {
     this.db
       .prepare(
-        'INSERT OR IGNORE INTO inbox_sessions(workspace_id,session_id,user_id,paused,last_chain_depth) SELECT ?,?,?,COALESCE(MAX(paused),0),COALESCE(MAX(last_chain_depth),0) FROM inbox_sessions WHERE workspace_id=? AND session_id=?'
+        'INSERT OR IGNORE INTO inbox_sessions(workspace_id,session_id,user_id,paused,last_chain_depth,config_json) SELECT ?,?,?,COALESCE(MAX(paused),0),COALESCE(MAX(last_chain_depth),0),MAX(config_json) FROM inbox_sessions WHERE workspace_id=? AND session_id=?'
       )
       .run(s.workspaceId, s.sessionId, s.userId, s.workspaceId, s.sessionId);
+  }
+  private saveLatestHumanConfig(scope: InboxScope, config: InboxInput['config'] | undefined): void {
+    const extracted = extractHumanSessionConfig(config);
+    if (!extracted) return;
+    this.db
+      .prepare('UPDATE inbox_sessions SET config_json=? WHERE workspace_id=? AND session_id=?')
+      .run(JSON.stringify(extracted), scope.workspaceId, scope.sessionId);
+  }
+  private latestHumanConfig(scope: InboxScope): InboxInput['config'] | undefined {
+    const row = this.db
+      .prepare(
+        'SELECT config_json FROM inbox_sessions WHERE workspace_id=? AND session_id=? AND user_id=?'
+      )
+      .get(scope.workspaceId, scope.sessionId, scope.userId) as
+      | { config_json: string | null }
+      | undefined;
+    if (!row?.config_json) return undefined;
+    try {
+      const parsed = JSON.parse(row.config_json) as InboxInput['config'];
+      return extractHumanSessionConfig(parsed);
+    } catch {
+      return undefined;
+    }
   }
   private state(s: InboxScope) {
     this.ensure(s);
@@ -578,6 +640,7 @@ export class InboxSqlite {
             'UPDATE inbox_sessions SET last_chain_depth=? WHERE workspace_id=? AND session_id=?'
           )
           .run(inputDepth, input.workspaceId, input.sessionId);
+        this.saveLatestHumanConfig(input, input.config);
       } else {
         this.db
           .prepare(
@@ -1032,6 +1095,7 @@ export class InboxSqlite {
             'UPDATE inbox_sessions SET last_chain_depth=? WHERE workspace_id=? AND session_id=?'
           )
           .run(releaseDepth, event.workspaceId, event.sessionId);
+        this.saveLatestHumanConfig(event, event.config);
       } else if (!this.preferredHumanInput(event.workspaceId, event.sessionId)) {
         this.db
           .prepare(
