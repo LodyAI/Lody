@@ -10,7 +10,7 @@
  * sidebar machine pill follows.
  */
 import { useAtomValue } from 'jotai';
-import { useLayoutEffect, useMemo, useRef } from 'react';
+import { createContext, useContext, useLayoutEffect, useMemo, useRef, type ReactNode } from 'react';
 import { getMachineHostType, type MachineId, type MachineViewMeta } from '@lody/shared';
 
 import { localMachineIdAtom } from '@/atoms/local-probe';
@@ -96,11 +96,32 @@ export type HarnessDevices = {
 };
 
 /**
+ * Optional machine pin for surfaces (like Desktop Onboarding) that always
+ * target one specific machine without mutating the Settings device switcher.
+ */
+const HarnessMachineOverrideContext = createContext<MachineId | null | undefined>(undefined);
+
+export function HarnessMachineOverrideProvider({
+  machineId,
+  children,
+}: {
+  machineId: MachineId | null;
+  children: ReactNode;
+}) {
+  return (
+    <HarnessMachineOverrideContext.Provider value={machineId}>
+      {children}
+    </HarnessMachineOverrideContext.Provider>
+  );
+}
+
+/**
  * The device list every harness panel reads. Selection and setup progress stay
  * in the harness store keyed by `MachineId`; the rows themselves are a live view
  * of the machine index, so a machine that joins mid-session simply appears.
  */
 export function useHarnessDevices(): HarnessDevices {
+  const overrideMachineId = useContext(HarnessMachineOverrideContext);
   const state = useHarness();
   const { machines, isLoading } = useMachineIndex();
   const onlineIds = useAtomValue(onlineMachineIdsAtom);
@@ -121,6 +142,7 @@ export function useHarnessDevices(): HarnessDevices {
   const requestedMachineId = useAtomValue(settingsSelectedMachineIdAtom);
   const appliedRequestedRef = useRef<MachineId | null>(null);
   const pendingRequested =
+    overrideMachineId === undefined &&
     requestedMachineId &&
     requestedMachineId !== appliedRequestedRef.current &&
     machines.has(requestedMachineId)
@@ -128,6 +150,7 @@ export function useHarnessDevices(): HarnessDevices {
       : null;
 
   useLayoutEffect(() => {
+    if (overrideMachineId !== undefined) return;
     if (!requestedMachineId) {
       appliedRequestedRef.current = null;
       return;
@@ -136,16 +159,21 @@ export function useHarnessDevices(): HarnessDevices {
       appliedRequestedRef.current = requestedMachineId;
       harness.select(requestedMachineId);
     }
-  }, [machines, requestedMachineId]);
+  }, [machines, overrideMachineId, requestedMachineId]);
 
-  // A requested settings target wins once; otherwise keep the selection while listed, else this device, else the first.
+  // A pinned override wins unconditionally; otherwise a requested settings target
+  // wins once, then the persisted selection while listed, else this device, else the first.
   const activeDevice =
-    pendingRequested ??
-    (state.activeDevice && machines.has(state.activeDevice as MachineId)
-      ? state.activeDevice
-      : localMachineId && machines.has(localMachineId)
-        ? localMachineId
-        : (devices[0]?.id ?? null));
+    overrideMachineId !== undefined
+      ? overrideMachineId && machines.has(overrideMachineId)
+        ? overrideMachineId
+        : null
+      : (pendingRequested ??
+        (state.activeDevice && machines.has(state.activeDevice as MachineId)
+          ? state.activeDevice
+          : localMachineId && machines.has(localMachineId)
+            ? localMachineId
+            : (devices[0]?.id ?? null)));
   return { devices, machines, activeDevice, select: harness.select, isLoading };
 }
 

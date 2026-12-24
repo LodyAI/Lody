@@ -16,6 +16,10 @@ import { Provider, createStore, type Store } from 'jotai';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import {
   getMachineRoomId,
+  machineFlockKeys,
+  serializeMachineFlockKey,
+  type AgentConfigId,
+  type AgentConfigMeta,
   type MachineId,
   type ProviderSetupTask,
   type WorkspaceId,
@@ -66,7 +70,11 @@ vi.mock('../src/components/onboarding/tour/tour-still', () => ({
   TourStill: () => null,
 }));
 
-import { localCliStartingAtom, localProbeResultAtom } from '../src/atoms/local-probe';
+import {
+  localCliStartingAtom,
+  localProbeAttemptedAtom,
+  localProbeResultAtom,
+} from '../src/atoms/local-probe';
 import { runtimeAtom } from '../src/atoms/runtime';
 import { currentWorkspaceIdAtom, currentWorkspaceSlugAtom } from '../src/atoms/workspace-context';
 import {
@@ -90,6 +98,7 @@ import {
 } from '@lody/platform';
 import { workspaceContentModeAtom } from '../src/atoms/workspace-content-mode';
 import {
+  desktopOnboardingDraftAtom,
   desktopOnboardingPhaseAtom,
   developerModeEnabledAtom,
   electronLoginErrorAtom,
@@ -98,12 +107,10 @@ import {
   lodyAgentBetaEnabledAtom,
   lodyAgentSpotlightSeenAtom,
   machineMetaCacheAtom,
-  settingsActiveTabAtom,
-  settingsDialogOpenAtom,
-  settingsSelectedMachineIdAtom,
   userAtom,
 } from '../src/atoms';
-import { Route as OnboardingRoute } from '../src/routes/onboarding';
+import { machineFlockRowsByWorkspaceAtom } from '../src/atoms/machine-flock';
+import { getHarness, harness } from '../src/components/harness/store';
 import { ErrorBoundary } from '../src/components/error-boundary';
 
 const workspaceId = 'workspace-1' as WorkspaceId;
@@ -808,11 +815,10 @@ describe('desktop onboarding flow', () => {
     });
   });
 
-  it('routes onboarding Set up Lody Agent CTA and showcase chip into the Harness wizard instead of AgentConfigDialog', async () => {
-    store.set(developerModeEnabledAtom, true);
-    store.set(lodyAgentBetaEnabledAtom, true);
-    store.set(lodyAgentSpotlightSeenAtom, false);
-    store.set(desktopOnboardingPhaseAtom, 'providers');
+  it('does not prefetch managed third-party ACP runtimes when onboarding mounts', async () => {
+    const requestMachineAcpBinaryStatus = vi.fn().mockResolvedValue({ status: 'not-installed' });
+    const requestMachineAcpBinaryInstall = vi.fn().mockResolvedValue({ ok: true });
+    store.set(desktopOnboardingPhaseAtom, 'ceremony');
     store.set(localProbeResultAtom, { ok: true, machineId } as never);
     store.set(machineMetaCacheAtom, {
       [getMachineRoomId(machineId)]: {
@@ -823,6 +829,125 @@ describe('desktop onboarding flow', () => {
         ownerUserId: 'account',
       } as never,
     });
+    store.set(runtimeAtom, {
+      workspaceId,
+      workspaceSlug: 'workspace-1',
+      getMachineAcpBinaryProgress: () => null,
+      subscribeMachineAcpBinaryProgress: () => () => undefined,
+      requestMachineAcpBinaryStatus,
+      requestMachineAcpBinaryInstall,
+    } as never);
+
+    await act(async () => {
+      root?.render(
+        <TestCloudPlatformProvider>
+          <Provider store={store}>
+            <OnboardingOverlay onCompleted={vi.fn()} />
+          </Provider>
+        </TestCloudPlatformProvider>
+      );
+      await Promise.resolve();
+    });
+
+    expect(requestMachineAcpBinaryStatus).not.toHaveBeenCalled();
+    expect(requestMachineAcpBinaryInstall).not.toHaveBeenCalled();
+  });
+
+  it('sets up built-in Lody Agent inline without Beta gating and advances directly to Projects', async () => {
+    const sorbetConfigId = 'cfg-sorbet-1' as AgentConfigId;
+    const sorbetConfig: AgentConfigMeta = {
+      id: sorbetConfigId,
+      machineId,
+      name: 'Lody Agent',
+      description: undefined,
+      cliType: 'builtin',
+      agentType: 'sorbet',
+      env: {},
+    };
+    const remoteMachineId = 'machine-remote' as MachineId;
+    harness.select(remoteMachineId);
+
+    store.set(developerModeEnabledAtom, false);
+    store.set(lodyAgentBetaEnabledAtom, false);
+    store.set(desktopOnboardingPhaseAtom, 'providers');
+    store.set(localProbeAttemptedAtom, true);
+    store.set(localProbeResultAtom, { ok: true, machineId } as never);
+    store.set(machineMetaCacheAtom, {
+      [getMachineRoomId(machineId)]: {
+        id: machineId,
+        name: 'Local Mac',
+        os: 'darwin',
+        hostType: 'local',
+        ownerUserId: 'account',
+        protocolCapabilities: { sorbetCredentials: 2, sorbetProviders: 3, sorbetHostSettings: 1 },
+      } as never,
+      [getMachineRoomId(remoteMachineId)]: {
+        id: remoteMachineId,
+        name: 'Remote Box',
+        os: 'linux',
+        hostType: 'remote',
+        ownerUserId: 'account',
+        protocolCapabilities: { sorbetCredentials: 2, sorbetProviders: 3, sorbetHostSettings: 1 },
+      } as never,
+    });
+    const sorbetRowKey = machineFlockKeys.agentConfig(sorbetConfigId);
+    store.set(machineFlockRowsByWorkspaceAtom, {
+      [String(workspaceId)]: {
+        [String(machineId)]: {
+          [serializeMachineFlockKey(sorbetRowKey)]: {
+            key: sorbetRowKey,
+            value: sorbetConfig,
+          },
+        },
+      },
+    });
+
+    const requestLocalSorbetCredentials = vi.fn().mockResolvedValue({
+      type: 'sorbet/credentials-list',
+      credentials: [{ providerId: 'anthropic', type: 'oauth', account: 'alice@example.com' }],
+      authenticationMethods: [
+        {
+          id: 'sorbet:anthropic:oauth',
+          providerId: 'anthropic',
+          providerName: 'Anthropic',
+          type: 'oauth',
+          name: 'Signed in',
+          isCustom: false,
+        },
+      ],
+    });
+    const requestLocalSorbetProviders = vi
+      .fn()
+      .mockImplementation(async (_targetMachineId: MachineId, req: { method: string }) => {
+        if (req.method === 'sorbet/models-list') {
+          return {
+            type: 'sorbet/models-list',
+            models: [
+              {
+                selector: 'anthropic/claude-sonnet-4-6',
+                providerId: 'anthropic',
+                modelId: 'claude-sonnet-4-6',
+                displayName: 'Claude Sonnet 4.6',
+              },
+            ],
+          };
+        }
+        return { type: 'sorbet/providers-list', providers: [] };
+      });
+    const requestMachineAcpBinaryStatus = vi.fn();
+    const requestMachineAcpBinaryInstall = vi.fn();
+
+    store.set(runtimeAtom, {
+      workspaceId,
+      workspaceSlug: 'workspace-1',
+      getMachineAcpBinaryProgress: () => null,
+      subscribeMachineAcpBinaryProgress: () => () => undefined,
+      requestLocalSorbetCredentials,
+      requestLocalSorbetProviders,
+      requestMachineAcpBinaryStatus,
+      requestMachineAcpBinaryInstall,
+    } as never);
+
     const onCompleted = vi.fn().mockResolvedValue(true);
 
     await act(async () => {
@@ -833,64 +958,65 @@ describe('desktop onboarding flow', () => {
           </Provider>
         </TestCloudPlatformProvider>
       );
+      await new Promise((resolve) => setTimeout(resolve, 20));
     });
+
+    // Queries pinned strictly to the local machine without mutating the Settings device switcher.
+    expect(requestLocalSorbetCredentials).toHaveBeenCalledWith(machineId, expect.anything());
+    expect(
+      requestLocalSorbetCredentials.mock.calls.some(([target]) => target === remoteMachineId)
+    ).toBe(false);
+    expect(getHarness().activeDevice).toBe(remoteMachineId);
+
+    // Zero third-party ACP prefetch calls.
+    expect(requestMachineAcpBinaryStatus).not.toHaveBeenCalled();
+    expect(requestMachineAcpBinaryInstall).not.toHaveBeenCalled();
+
+    // Renders built-in Lody Agent setup directly with connected status and default model selector.
+    expect(container.textContent).toContain('Set up Lody Agent');
+    expect(container.textContent).toContain('1 provider connected');
+    expect(container.textContent).toContain('Default model');
+
+    const nextButton = findButton(container, 'Next');
+    expect(nextButton.disabled).toBe(false);
 
     await act(async () => {
-      findButton(container, 'Set up Lody Agent').click();
+      nextButton.click();
     });
 
-    expect(document.body.querySelector('[data-lody-dialog-content]')).toBeNull();
-    expect(store.get(lodyAgentSpotlightSeenAtom)).toBe(true);
-    expect(onCompleted).toHaveBeenCalledWith(
-      expect.objectContaining({
-        entryPoint: 'lody_agent_setup',
-        sourceStep: 'providers',
-        openSettings: { tab: 'lody-agent', machineId },
-      })
-    );
-
-    // Showcase chip routes through the same Harness setup handoff rather than AgentConfigDialog.
-    onCompleted.mockClear();
-    const showcaseChip = Array.from(container.querySelectorAll<HTMLButtonElement>('button')).find(
-      (button) => button.getAttribute('title') === 'Lody Agent'
-    );
-    expect(showcaseChip).toBeDefined();
-
-    await act(async () => {
-      showcaseChip!.click();
+    // Advances to Projects inside onboarding instead of exiting to Settings.
+    expect(onCompleted).not.toHaveBeenCalled();
+    expect(store.get(desktopOnboardingPhaseAtom)).toBe('projects');
+    expect(store.get(desktopOnboardingDraftAtom).provider).toEqual({
+      kind: 'agentConfig',
+      agentConfigId: sorbetConfigId,
+      agentName: 'Lody Agent',
     });
-
-    expect(document.body.querySelector('[data-lody-dialog-content]')).toBeNull();
-    expect(onCompleted).toHaveBeenCalledWith(
-      expect.objectContaining({
-        entryPoint: 'lody_agent_setup',
-        sourceStep: 'providers',
-        openSettings: { tab: 'lody-agent', machineId },
-      })
-    );
   });
 
-  it('completes the onboarding route and opens Settings -> Lody Agent for the local machine', async () => {
-    const completeOnboarding = vi.fn().mockResolvedValue({ ok: true });
-    Object.defineProperty(window, 'ipc', {
-      configurable: true,
-      value: {
-        invoke: async (channel: string, ...args: unknown[]) => {
-          if (channel === 'cli.getState') return mocks.getCliState();
-          if (channel === 'app.completeOnboarding') return completeOnboarding(...args);
-          throw new Error(`unexpected invoke ${channel}`);
+  it('keeps Next disabled before a model provider is connected and toggles cleanly to other coding agents', async () => {
+    const requestLocalSorbetCredentials = vi.fn().mockResolvedValue({
+      type: 'sorbet/credentials-list',
+      credentials: [],
+      authenticationMethods: [
+        {
+          id: 'sorbet:openai:api_key',
+          providerId: 'openai',
+          providerName: 'OpenAI',
+          type: 'api_key',
+          name: 'API key',
+          isCustom: false,
         },
-        on: (channel: string, listener: (payload: unknown) => void) => {
-          if (channel === 'cli.state') return mocks.onCliState(listener);
-          return () => {};
-        },
-        send: () => {},
-      },
+      ],
     });
-    store.set(developerModeEnabledAtom, true);
-    store.set(lodyAgentBetaEnabledAtom, true);
-    store.set(lodyAgentSpotlightSeenAtom, false);
+    const requestLocalSorbetProviders = vi
+      .fn()
+      .mockResolvedValue({ type: 'sorbet/providers-list', providers: [] });
+    const requestMachineAcpBinaryStatus = vi.fn();
+    const requestMachineAcpBinaryInstall = vi.fn();
+
     store.set(desktopOnboardingPhaseAtom, 'providers');
+    store.set(localProbeAttemptedAtom, true);
     store.set(localProbeResultAtom, { ok: true, machineId } as never);
     store.set(machineMetaCacheAtom, {
       [getMachineRoomId(machineId)]: {
@@ -899,52 +1025,53 @@ describe('desktop onboarding flow', () => {
         os: 'darwin',
         hostType: 'local',
         ownerUserId: 'account',
+        protocolCapabilities: { sorbetCredentials: 2, sorbetProviders: 3, providerSetup: 1 },
       } as never,
     });
-    store.set(settingsDialogOpenAtom, false);
-    store.set(settingsActiveTabAtom, 'preferences');
-
-    const OnboardingComponent = OnboardingRoute.options.component!;
-    const base = createRootRoute({ component: Outlet });
-    const router = createRouter({
-      history: createMemoryHistory({ initialEntries: ['/onboarding'] }),
-      routeTree: base.addChildren([
-        createRoute({
-          getParentRoute: () => base,
-          path: '/onboarding',
-          component: OnboardingComponent,
-        }),
-        createRoute({
-          getParentRoute: () => base,
-          path: '/$workspaceName/chat',
-          component: () => <p>Workspace chat</p>,
-        }),
-      ]),
-    });
+    store.set(runtimeAtom, {
+      workspaceId,
+      workspaceSlug: 'workspace-1',
+      getMachineAcpBinaryProgress: () => null,
+      subscribeMachineAcpBinaryProgress: () => () => undefined,
+      requestLocalSorbetCredentials,
+      requestLocalSorbetProviders,
+      requestMachineAcpBinaryStatus,
+      requestMachineAcpBinaryInstall,
+    } as never);
 
     await act(async () => {
-      await router.load();
       root?.render(
         <TestCloudPlatformProvider>
           <Provider store={store}>
-            <RouterProvider router={router} />
+            <OnboardingOverlay onCompleted={vi.fn()} />
           </Provider>
         </TestCloudPlatformProvider>
       );
+      await new Promise((resolve) => setTimeout(resolve, 20));
     });
 
+    expect(requestLocalSorbetCredentials).toHaveBeenCalledWith(machineId, expect.anything());
+    expect(container.textContent).toContain('Set up Lody Agent');
+    expect(container.textContent).toContain('OpenAI');
+    expect(container.textContent).toContain('Add API key');
+    expect(findButton(container, 'Next').disabled).toBe(true);
+
+    // Switch to other coding agents — still zero background binary prefetch.
     await act(async () => {
-      findButton(container, 'Set up Lody Agent').click();
-      await Promise.resolve();
+      findButton(container, 'Use another agent').click();
     });
 
-    expect(router.state.location.pathname).toBe('/workspace-1/chat');
-    expect(container.textContent).toContain('Workspace chat');
-    expect(store.get(settingsDialogOpenAtom)).toBe(true);
-    expect(store.get(settingsActiveTabAtom)).toBe('lody-agent');
-    expect(store.get(settingsSelectedMachineIdAtom)).toBe(machineId);
-    expect(store.get(lodyAgentSpotlightSeenAtom)).toBe(true);
-    expect(completeOnboarding).toHaveBeenCalledOnce();
+    expect(container.textContent).toContain('Connect a coding agent');
+    expect(container.textContent).toContain('Add your first Agent');
+    expect(requestMachineAcpBinaryStatus).not.toHaveBeenCalled();
+    expect(requestMachineAcpBinaryInstall).not.toHaveBeenCalled();
+
+    // Switch back to built-in Lody Agent.
+    await act(async () => {
+      findButton(container, 'Use built-in Lody Agent instead').click();
+    });
+
+    expect(container.textContent).toContain('Set up Lody Agent');
   });
 
   it('marks Lody Agent spotlight seen on onboarding completion only when Beta spotlight is enabled', async () => {

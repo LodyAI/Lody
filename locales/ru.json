@@ -9726,5 +9726,16 @@
   "prs.toast.archivedSessions": "Архивировано связанных диалогов: {{count}}",
   "prs.toast.archiveFailed": "Не удалось архивировать диалоги",
   "sidebar.repo.viewPullRequests": "Открыть Pull Requests",
-  "prs.row.openLinkedSession": "Открыть диалог"
+  "prs.row.openLinkedSession": "Открыть диалог",
+  "onboarding.lodyAgent.title": "Настроить Lody Agent",
+  "onboarding.lodyAgent.description": "Встроен и готов к работе локально. Войдите в провайдер моделей, вставьте API-ключ или добавьте свой эндпоинт.",
+  "onboarding.lodyAgent.ready": "Готово",
+  "onboarding.lodyAgent.connectedOne": "Подключён 1 провайдер",
+  "onboarding.lodyAgent.connectedMany": "Подключено провайдеров: {{count}}",
+  "onboarding.lodyAgent.defaultModel": "Модель по умолчанию",
+  "onboarding.lodyAgent.defaultModelHint": "Выбрана автоматически; можно изменить в любое время.",
+  "onboarding.lodyAgent.defaultModelAuto": "Автоматически",
+  "onboarding.lodyAgent.otherAgentsHint": "Предпочитаете Claude Code, Codex или другой ACP-агент?",
+  "onboarding.lodyAgent.useOtherAgents": "Использовать другой агент",
+  "onboarding.lodyAgent.backToLodyAgent": "Использовать встроенный Lody Agent"
 }

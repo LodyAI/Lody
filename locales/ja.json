@@ -9582,5 +9582,16 @@
   "prs.toast.archivedSessions": "{{count}} 件の関連会話をアーカイブしました",
   "prs.toast.archiveFailed": "会話のアーカイブに失敗しました",
   "sidebar.repo.viewPullRequests": "プルリクエストを表示",
-  "prs.row.openLinkedSession": "関連会話を開く"
+  "prs.row.openLinkedSession": "関連会話を開く",
+  "onboarding.lodyAgent.title": "Lody Agent を設定",
+  "onboarding.lodyAgent.description": "内蔵済みですぐ使えます。モデルプロバイダーにサインインするか、API キーまたはカスタムエンドポイントを追加してください。",
+  "onboarding.lodyAgent.ready": "準備完了",
+  "onboarding.lodyAgent.connectedOne": "1 件のプロバイダーを接続済み",
+  "onboarding.lodyAgent.connectedMany": "{{count}} 件のプロバイダーを接続済み",
+  "onboarding.lodyAgent.defaultModel": "デフォルトモデル",
+  "onboarding.lodyAgent.defaultModelHint": "自動選択済み。いつでも変更できます。",
+  "onboarding.lodyAgent.defaultModelAuto": "自動",
+  "onboarding.lodyAgent.otherAgentsHint": "Claude Code や Codex など別の ACP エージェントを使いますか？",
+  "onboarding.lodyAgent.useOtherAgents": "別のエージェントを使う",
+  "onboarding.lodyAgent.backToLodyAgent": "内蔵の Lody Agent を使う"
 }

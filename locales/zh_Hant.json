@@ -9582,5 +9582,16 @@
   "prs.toast.archivedSessions": "已封存 {{count}} 個關聯對話",
   "prs.toast.archiveFailed": "封存對話失敗",
   "sidebar.repo.viewPullRequests": "檢視拉取請求",
-  "prs.row.openLinkedSession": "開啟關聯對話"
+  "prs.row.openLinkedSession": "開啟關聯對話",
+  "onboarding.lodyAgent.title": "設定 Lody Agent",
+  "onboarding.lodyAgent.description": "已內建就緒，無需額外下載。登入模型訂閱、貼上 API Key，或新增自訂端點即可開始。",
+  "onboarding.lodyAgent.ready": "已就緒",
+  "onboarding.lodyAgent.connectedOne": "已連線 1 個服務商",
+  "onboarding.lodyAgent.connectedMany": "已連線 {{count}} 個服務商",
+  "onboarding.lodyAgent.defaultModel": "預設模型",
+  "onboarding.lodyAgent.defaultModelHint": "已自動選擇，隨時可更改。",
+  "onboarding.lodyAgent.defaultModelAuto": "自動選擇",
+  "onboarding.lodyAgent.otherAgentsHint": "想使用 Claude Code、Codex 或其他 ACP Agent？",
+  "onboarding.lodyAgent.useOtherAgents": "使用其他 Agent",
+  "onboarding.lodyAgent.backToLodyAgent": "改用內建 Lody Agent"
 }

@@ -399,15 +399,15 @@ function ProviderSetupNotice({
   );
 }
 
-export function ProvidersPanel() {
+export function ProvidersPanel({ compact = false }: { compact?: boolean } = {}) {
   return (
     <ProviderBootstrap>
-      <ProvidersContent />
+      <ProvidersContent compact={compact} />
     </ProviderBootstrap>
   );
 }
 
-function ProvidersContent() {
+function ProvidersContent({ compact = false }: { compact?: boolean }) {
   const { t } = useTranslation();
   const state = useSorbetState();
   const sorbetActions = useSorbetActions();
@@ -499,7 +499,7 @@ function ProvidersContent() {
 
       <ProviderSetupNotice
         machineName={machineName}
-        needsSetup={state.status === 'no-agent'}
+        needsSetup={!compact && state.status === 'no-agent'}
         selectedProviderName={
           allProviders.find((provider) => provider.id === bootstrap?.selectedProvider)?.name
         }
@@ -573,13 +573,15 @@ function ProvidersContent() {
           </section>
         );
       })}
-      <p {...stylex.props(parts.footnote)}>
-        <Lock size={12} {...stylex.props(parts.footnoteGlyph)} />
-        {t(
-          'harness.providers.footnote',
-          'Credentials stay in Lody Agent’s local store on the selected device; Lody never stores your secret.'
-        )}
-      </p>
+      {!compact ? (
+        <p {...stylex.props(parts.footnote)}>
+          <Lock size={12} {...stylex.props(parts.footnoteGlyph)} />
+          {t(
+            'harness.providers.footnote',
+            'Credentials stay in Lody Agent’s local store on the selected device; Lody never stores your secret.'
+          )}
+        </p>
+      ) : null}
     </div>
   );
 }
@@ -1680,7 +1682,7 @@ export function ModelsPanel() {
  * probe's model list — so an option's own group becomes the provider group,
  * and ungrouped ids are read back to the catalogue's providers by prefix.
  */
-function ModelSelect({
+export function ModelSelect({
   label,
   value,
   onChange,

@@ -7,7 +7,7 @@
  * `sorbetStore` mirrors are derived directly in render without ever entering the
  * RPC query cache.
  */
-import { useQuery, useQueryClient } from '@tanstack/react-query';
+import { QueryClientProvider, useQuery, useQueryClient } from '@tanstack/react-query';
 import { useAtomValue, useSetAtom } from 'jotai';
 import { createContext, useCallback, useContext, useMemo, useRef, type ReactNode } from 'react';
 import {
@@ -59,7 +59,7 @@ import {
 } from '@/queries/sorbet';
 
 import type { AuthenticationMethod } from './catalog';
-import { useHarnessDevices } from './machines';
+import { HarnessMachineOverrideProvider, useHarnessDevices } from './machines';
 import {
   modelSelectorUsesProvider,
   type Credential,
@@ -204,6 +204,71 @@ export const useSorbetHostSettings = () => useContext(SorbetHostSettingsContext)
 
 /** Target-bound RPC mutations for the active machine/config. */
 export const useSorbetActions = () => useContext(SorbetActionsContext);
+
+export interface SorbetContextSnapshot {
+  queryClient: ReturnType<typeof useQueryClient>;
+  machineId: MachineId | null;
+  target: SorbetTarget | null;
+  managementTarget: SorbetTarget | null;
+  sorbetState: SorbetState;
+  hostSettings: SorbetHostSettingsState;
+  actions: SorbetActions;
+}
+
+/**
+ * Captures the live Sorbet contexts + QueryClient + pinned machine so a screen
+ * that hoists its body through a portal/shell host (like `OnboardingShellHost`)
+ * can re-provide the exact same state without mounting a second bridge or
+ * remounting its children on state updates.
+ */
+export function useSorbetContextSnapshot(): SorbetContextSnapshot {
+  const queryClient = useQueryClient();
+  const { machineId } = useHarnessMachine();
+  const target = useContext(TargetContext);
+  const managementTarget = useContext(ManagementTargetContext);
+  const sorbetState = useContext(SorbetStateContext);
+  const hostSettings = useContext(SorbetHostSettingsContext);
+  const actions = useContext(SorbetActionsContext);
+
+  return useMemo(
+    () => ({
+      queryClient,
+      machineId,
+      target,
+      managementTarget,
+      sorbetState,
+      hostSettings,
+      actions,
+    }),
+    [actions, hostSettings, machineId, managementTarget, queryClient, sorbetState, target]
+  );
+}
+
+export function SorbetContextRelay({
+  snapshot,
+  children,
+}: {
+  snapshot: SorbetContextSnapshot;
+  children: ReactNode;
+}) {
+  return (
+    <QueryClientProvider client={snapshot.queryClient}>
+      <HarnessMachineOverrideProvider machineId={snapshot.machineId}>
+        <TargetContext.Provider value={snapshot.target}>
+          <ManagementTargetContext.Provider value={snapshot.managementTarget}>
+            <SorbetStateContext.Provider value={snapshot.sorbetState}>
+              <SorbetHostSettingsContext.Provider value={snapshot.hostSettings}>
+                <SorbetActionsContext.Provider value={snapshot.actions}>
+                  {children}
+                </SorbetActionsContext.Provider>
+              </SorbetHostSettingsContext.Provider>
+            </SorbetStateContext.Provider>
+          </ManagementTargetContext.Provider>
+        </TargetContext.Provider>
+      </HarnessMachineOverrideProvider>
+    </QueryClientProvider>
+  );
+}
 
 const isSorbetConfig = (config: Pick<AgentConfigMeta, 'cliType' | 'agentType'>) =>
   config.cliType === 'builtin' && config.agentType === 'sorbet';
@@ -488,11 +553,27 @@ const EMPTY_AUTH_METHODS: AuthenticationMethod[] = [];
  * Provides the declarative Sorbet query/mutation contexts for the harness
  * surface. Wraps children in `EnsureQueryClientProvider` so standalone mounts
  * (tests, stories) work identically to mounts under `RootApp`.
+ *
+ * Pass `machineId` to lock the bridge to a specific machine (e.g. local desktop
+ * onboarding) without reading or mutating the Settings device switcher.
  */
-export function SorbetBridge({ children }: { children: ReactNode }) {
+export function SorbetBridge({
+  machineId,
+  children,
+}: {
+  machineId?: MachineId | null;
+  children: ReactNode;
+}) {
+  const inner = <SorbetBridgeInner>{children}</SorbetBridgeInner>;
   return (
     <EnsureQueryClientProvider>
-      <SorbetBridgeInner>{children}</SorbetBridgeInner>
+      {machineId !== undefined ? (
+        <HarnessMachineOverrideProvider machineId={machineId}>
+          {inner}
+        </HarnessMachineOverrideProvider>
+      ) : (
+        inner
+      )}
     </EnsureQueryClientProvider>
   );
 }

@@ -1,14 +1,9 @@
 import { MotionConfig } from 'framer-motion';
-import { useCallback, useEffect, useMemo, useRef, useState, type ReactNode } from 'react';
+import { useCallback, useEffect, useMemo, useRef, type ReactNode } from 'react';
 import * as stylex from '@stylexjs/stylex';
 import { useAtom, useAtomValue, useSetAtom } from 'jotai';
 import { usePlatformCapability } from '@lody/platform/react';
-import type {
-  AgentConfigMeta,
-  MachineId,
-  ManagedBuiltinAgentType,
-  ProviderSetupTask,
-} from '@lody/shared';
+import type { AgentConfigMeta, MachineId, ProviderSetupTask } from '@lody/shared';
 import {
   desktopOnboardingDraftAtom,
   desktopOnboardingPhaseAtom,
@@ -29,11 +24,10 @@ import { useOnboardingAudio } from './ceremony/use-onboarding-audio';
 import { OnboardingShellHost } from './onboarding-shell';
 import { LoginScreen } from './screens/login-screen';
 import { WorkspaceScreen } from './screens/workspace-screen';
-import { ProvidersScreen } from './screens/providers-screen';
+import { LodyAgentOnboardingScreen } from './screens/lody-agent-screen';
 import { ProjectsScreen } from './screens/projects-screen';
 import { FirstTaskScreen } from './screens/first-task-screen';
 import { SummaryScreen } from './screens/summary-screen';
-import { useOnboardingBuiltinRuntimePrefetch } from './use-onboarding-builtin-runtime-prefetch';
 import {
   useOnboardingAnalytics,
   type DesktopOnboardingTraceProperties,
@@ -112,14 +106,11 @@ export function OnboardingOverlay({
   const multiWorkspace = usePlatformCapability('multiWorkspace');
   const [persistedPhase, setPersistedPhase] = useAtom(desktopOnboardingPhaseAtom);
   const [draft, setDraft] = useAtom(desktopOnboardingDraftAtom);
-  const [preferredBuiltinRuntime, setPreferredBuiltinRuntime] =
-    useState<ManagedBuiltinAgentType | null>(null);
   const onboardingAudio = useOnboardingAudio();
   const analytics = useOnboardingAnalytics();
   const { stop: stopOnboardingAudio } = onboardingAudio;
   const audioHandoffStoppedRef = useRef(false);
   const providerSetupTraceRef = useRef<string | null>(null);
-  useOnboardingBuiltinRuntimePrefetch(preferredBuiltinRuntime);
 
   const steps = useMemo(
     () => getDesktopOnboardingSteps({ cloudAccount, multiWorkspace }),
@@ -294,12 +285,25 @@ export function OnboardingOverlay({
     });
   }, [analytics, failedProviderSetup, phase, selectedSetupId, summaryAgent.state]);
 
+  const selectedProviderIsSorbet = useMemo(() => {
+    const provider = draft.provider;
+    if (provider?.kind !== 'agentConfig') return false;
+    const config = agentConfigs.find((item) => item.id === provider.agentConfigId);
+    return config?.cliType === 'builtin' && config.agentType === 'sorbet';
+  }, [agentConfigs, draft.provider]);
+  const initialAgentSetupMode =
+    draft.provider !== null && !selectedProviderIsSorbet ? 'other-agents' : 'lody-agent';
+
   const completeOnboarding = useCallback(
     async (
       entryPoint: NonNullable<DesktopOnboardingCompletion['entryPoint']>,
       extra?: Pick<DesktopOnboardingCompletion, 'openSettings'>
     ) => {
-      if (lodyAgentSpotlightEnabled || entryPoint === 'lody_agent_setup') {
+      if (
+        lodyAgentSpotlightEnabled ||
+        selectedProviderIsSorbet ||
+        entryPoint === 'lody_agent_setup'
+      ) {
         setLodyAgentSpotlightSeen(true);
       }
       return onCompleted({
@@ -309,7 +313,14 @@ export function OnboardingOverlay({
         ...extra,
       });
     },
-    [analytics, lodyAgentSpotlightEnabled, onCompleted, phase, setLodyAgentSpotlightSeen]
+    [
+      analytics,
+      lodyAgentSpotlightEnabled,
+      onCompleted,
+      phase,
+      selectedProviderIsSorbet,
+      setLodyAgentSpotlightSeen,
+    ]
   );
 
   useEffect(() => {
@@ -343,8 +354,9 @@ export function OnboardingOverlay({
       />
     ),
     providers: (
-      <ProvidersScreen
+      <LodyAgentOnboardingScreen
         key="providers"
+        initialMode={initialAgentSetupMode}
         onBack={goBeforeProviders}
         onSkip={() => {
           setDraft({ provider: null, project: null });
@@ -354,12 +366,6 @@ export function OnboardingOverlay({
           setDraft({ provider, project: null });
           advanceTo('projects', 'continue', { provider_selection_kind: provider.kind });
         }}
-        onSetupLodyAgent={(machineId) => {
-          void completeOnboarding('lody_agent_setup', {
-            openSettings: { tab: 'lody-agent', machineId },
-          });
-        }}
-        onManagedRuntimeSelected={setPreferredBuiltinRuntime}
       />
     ),
     projects: (

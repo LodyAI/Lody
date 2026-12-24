@@ -153,7 +153,7 @@ export class OnboardingPage {
     // available, whereas the transient Skip intro button may already be gone.
     await this.page.getByRole('button', { name: /^(Configure Lody|开始配置)$/u }).click();
     await expect(
-      this.page.getByRole('heading', { name: /^(Connect a coding agent|连接一个编码 Agent)$/u })
+      this.page.getByRole('heading', { name: /^(Set up Lody Agent|配置 Lody Agent)$/u })
     ).toBeVisible();
   }
 }

@@ -9582,5 +9582,16 @@
   "prs.toast.archivedSessions": "Se archivaron {{count}} conversaciones vinculadas",
   "prs.toast.archiveFailed": "Error al archivar las conversaciones",
   "sidebar.repo.viewPullRequests": "Ver Pull Requests",
-  "prs.row.openLinkedSession": "Abrir conversación"
+  "prs.row.openLinkedSession": "Abrir conversación",
+  "onboarding.lodyAgent.title": "Configurar Lody Agent",
+  "onboarding.lodyAgent.description": "Integrado y listo localmente. Inicia sesión en un proveedor de modelos, pega una clave API o añade un endpoint personalizado.",
+  "onboarding.lodyAgent.ready": "Listo",
+  "onboarding.lodyAgent.connectedOne": "1 proveedor conectado",
+  "onboarding.lodyAgent.connectedMany": "{{count}} proveedores conectados",
+  "onboarding.lodyAgent.defaultModel": "Modelo predeterminado",
+  "onboarding.lodyAgent.defaultModelHint": "Seleccionado automáticamente; puedes cambiarlo cuando quieras.",
+  "onboarding.lodyAgent.defaultModelAuto": "Automático",
+  "onboarding.lodyAgent.otherAgentsHint": "¿Prefieres Claude Code, Codex u otro agente ACP?",
+  "onboarding.lodyAgent.useOtherAgents": "Usar otro agente",
+  "onboarding.lodyAgent.backToLodyAgent": "Usar Lody Agent integrado"
 }

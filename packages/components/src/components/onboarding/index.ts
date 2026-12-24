@@ -12,6 +12,10 @@ export {
 } from './screens/workspace-screen';
 export { InviteScreen, InviteScreenView, type InviteEntry } from './screens/invite-screen';
 export {
+  LodyAgentOnboardingScreen,
+  type OnboardingAgentSetupMode,
+} from './screens/lody-agent-screen';
+export {
   ProvidersScreen,
   ProvidersScreenView,
   type ProviderTestStatus,

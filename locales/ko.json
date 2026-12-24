@@ -9582,5 +9582,16 @@
   "prs.toast.archivedSessions": "연결된 대화 {{count}}개를 보관했습니다",
   "prs.toast.archiveFailed": "대화 보관에 실패했습니다",
   "sidebar.repo.viewPullRequests": "Pull Requests 보기",
-  "prs.row.openLinkedSession": "연결된 대화 열기"
+  "prs.row.openLinkedSession": "연결된 대화 열기",
+  "onboarding.lodyAgent.title": "Lody Agent 설정",
+  "onboarding.lodyAgent.description": "기본 내장되어 바로 사용할 수 있습니다. 모델 제공자에 로그인하거나 API 키 또는 사용자 지정 엔드포인트를 추가하세요.",
+  "onboarding.lodyAgent.ready": "준비됨",
+  "onboarding.lodyAgent.connectedOne": "제공자 1개 연결됨",
+  "onboarding.lodyAgent.connectedMany": "제공자 {{count}}개 연결됨",
+  "onboarding.lodyAgent.defaultModel": "기본 모델",
+  "onboarding.lodyAgent.defaultModelHint": "자동 선택됨 · 언제든 변경할 수 있습니다.",
+  "onboarding.lodyAgent.defaultModelAuto": "자동",
+  "onboarding.lodyAgent.otherAgentsHint": "Claude Code, Codex 또는 다른 ACP 에이전트를 선호하시나요?",
+  "onboarding.lodyAgent.useOtherAgents": "다른 에이전트 사용",
+  "onboarding.lodyAgent.backToLodyAgent": "내장 Lody Agent 대신 사용"
 }

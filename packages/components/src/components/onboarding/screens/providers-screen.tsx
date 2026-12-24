@@ -3,16 +3,23 @@ import { useTranslation } from 'react-i18next';
 import { useAtomValue, useSetAtom } from 'jotai';
 import { motion, AnimatePresence } from 'framer-motion';
 import * as stylex from '@stylexjs/stylex';
-import { CheckCircle2, ChevronDown, ChevronUp, Copy, Plus, Trash2, XCircle } from 'lucide-react';
+import {
+  ArrowLeft,
+  CheckCircle2,
+  ChevronDown,
+  ChevronUp,
+  Copy,
+  Plus,
+  Trash2,
+  XCircle,
+} from 'lucide-react';
 import { Spinner } from '@lody/ui/spinner';
 import {
   REGISTRY_ACP_AGENTS,
   getBuiltinAgentByAgentType,
   hasEmptyModelSelectOption,
-  isManagedBuiltinAgentType,
   type AgentBrandId,
   type BuiltinAgentType,
-  type ManagedBuiltinAgentType,
   type AgentConfigId,
   type AgentConfigMeta,
   type MachineId,
@@ -47,7 +54,6 @@ import {
 import { activeWorkspaceRuntimeAtom } from '@/atoms/runtime';
 import { currentWorkspaceIdAtom } from '@/atoms/workspace-context';
 import { localMachineIdAtom, localProbeAttemptedAtom } from '@/atoms/local-probe';
-import { lodyAgentFeatureEnabledAtom } from '@/atoms/settings';
 import type { DesktopOnboardingProviderSelection } from '@/atoms/onboarding';
 import { useVisibleMachineMetas } from '@/hooks/use-visible-machine-metas';
 import { useMachineFlockAgentConfigsForMachineIds } from '@/hooks/use-machine-flock-agent-configs';
@@ -95,7 +101,6 @@ import {
   type ProviderTestActivity,
   type ProviderWaitEscalation,
 } from '../provider-test-state';
-import { useBuiltinRuntimeReadiness } from '../use-builtin-runtime-readiness';
 import { useOnboardingAnalytics } from '../onboarding-analytics';
 import { onboardingSurface as surface } from './surface';
 
@@ -212,6 +217,11 @@ const styles = stylex.create({
   /** A tooltip is one ink; its title and its sentence differ by weight alone. */
   tipTitle: { fontWeight: 600 },
   tipDetail: { marginTop: space[1], overflowWrap: 'anywhere' },
+  switchBackRow: {
+    display: 'flex',
+    justifyContent: 'center',
+    paddingTop: space[1],
+  },
 });
 
 export type ProviderTestStatus = OnboardingProviderStatus | 'needs-auth';
@@ -284,11 +294,6 @@ const BASE_FEATURED_SHOWCASE_AGENTS: ShowcaseAgent[] = [
   builtinShowcase('deepseek', 'DeepSeek'),
 ];
 
-const FEATURED_SHOWCASE_AGENTS_WITH_LODY_AGENT: ShowcaseAgent[] = [
-  builtinShowcase('sorbet', 'Lody Agent'),
-  ...BASE_FEATURED_SHOWCASE_AGENTS,
-];
-
 const FEATURED_SHOWCASE_REGISTRY_IDS = new Set(
   BASE_FEATURED_SHOWCASE_AGENTS.flatMap((a) => (a.pick.kind === 'registry' ? [a.pick.id] : []))
 );
@@ -326,13 +331,6 @@ export interface ProvidersScreenViewProps {
   testActivities?: Record<string, ProviderTestActivity>;
   /** Latest failed probe detail, kept available after its toast disappears. */
   failureReasons?: Record<string, string>;
-  /** Readiness of the managed built-in runtimes the background prefetch warms.
-   * Passed in rather than read from a runtime atom so this half stays
-   * presentational and story-renderable.
-   */
-  runtimeReadiness?: Partial<Record<ManagedBuiltinAgentType, AgentRuntimeReadiness>>;
-  /** Whether the Lody Agent beta surface is enabled. */
-  lodyAgentEnabled?: boolean;
   selectedProviderId?: string | null;
   /** True when the local machine record has not yet arrived. */
   noLocalMachine: boolean;
@@ -353,8 +351,8 @@ export interface ProvidersScreenViewProps {
    * omit it for a blank create flow.
    */
   onAdd: (pick?: ShowcasePick) => void;
-  /** Route into the dedicated Lody Agent Harness setup wizard. */
-  onSetupLodyAgent?: () => void;
+  /** Switch back to the built-in Lody Agent onboarding view. */
+  onUseLodyAgent?: () => void;
   onBack: () => void;
   /** Defer provider setup and jump to the next step. */
   onSkip: () => void;
@@ -367,8 +365,6 @@ export function ProvidersScreenView({
   testStatuses,
   testActivities = {},
   failureReasons = {},
-  runtimeReadiness = {},
-  lodyAgentEnabled = false,
   selectedProviderId,
   noLocalMachine,
   localMachineId = null,
@@ -381,7 +377,7 @@ export function ProvidersScreenView({
   onRetrySetup,
   onDeleteSetup,
   onAdd,
-  onSetupLodyAgent,
+  onUseLodyAgent,
   onBack,
   onSkip,
   onNext,
@@ -618,32 +614,9 @@ export function ProvidersScreenView({
           </div>
         ) : null}
 
-        {lodyAgentEnabled && configs.length + setups.length === 0 ? (
-          <Button
-            type="button"
-            variant="primary"
-            size="large"
-            disabled={noLocalMachine}
-            onClick={() =>
-              onSetupLodyAgent
-                ? onSetupLodyAgent()
-                : onAdd({ kind: 'builtin', agentType: 'sorbet' })
-            }
-          >
-            <AgentIcon
-              cliType="builtin"
-              agentType="sorbet"
-              className={stylex.props(surface.icon16).className}
-            />
-            {t('onboarding.providers.setupLodyAgent', 'Set up Lody Agent')}
-          </Button>
-        ) : null}
-
         <Button
           type="button"
-          variant={
-            lodyAgentEnabled && configs.length + setups.length === 0 ? 'secondary' : 'primary'
-          }
+          variant="primary"
           size="large"
           disabled={noLocalMachine}
           onClick={() => onAdd()}
@@ -663,55 +636,23 @@ export function ProvidersScreenView({
           </p>
         ) : null}
 
-        <AgentShowcase
-          disabled={noLocalMachine}
-          onPick={(pick) =>
-            pick.kind === 'builtin' && pick.agentType === 'sorbet' && onSetupLodyAgent
-              ? onSetupLodyAgent()
-              : onAdd(pick)
-          }
-          runtimeReadiness={runtimeReadiness}
-          lodyAgentEnabled={lodyAgentEnabled}
-        />
+        <AgentShowcase disabled={noLocalMachine} onPick={(pick) => onAdd(pick)} />
+
+        {onUseLodyAgent ? (
+          <div {...stylex.props(styles.switchBackRow)}>
+            <Button type="button" variant="ghost" size="small" onClick={onUseLodyAgent}>
+              <ArrowLeft {...stylex.props(surface.icon14)} />
+              {t('onboarding.lodyAgent.backToLodyAgent', 'Use built-in Lody Agent instead')}
+            </Button>
+          </div>
+        ) : null}
       </div>
     </OnboardingShell>
   );
 }
 
-/**
- * The glyph inside a showcase chip.
- *
- * Only the managed built-in runtimes the background prefetch warms get the
- * readiness treatment, and they light up from monochrome to full brand colour
- * as each one lands. The rest keep the wall's resting monochrome look, because
- * nothing is being prepared for them and a dimmed mark would imply otherwise.
- */
-function ShowcaseChipMark({
-  agent,
-  runtimeReadiness,
-}: {
-  agent: ShowcaseAgent;
-  runtimeReadiness: Partial<Record<ManagedBuiltinAgentType, AgentRuntimeReadiness>>;
-}) {
-  const warmed =
-    agent.pick.kind === 'builtin' && isManagedBuiltinAgentType(agent.pick.agentType)
-      ? runtimeReadiness[agent.pick.agentType]
-      : undefined;
-
-  if (warmed) {
-    return (
-      <AgentReadinessMark
-        cliType={agent.icon.cliType}
-        agentType={agent.icon.agentType}
-        brandId={agent.icon.cliType === 'builtin' ? agent.icon.brandId : undefined}
-        readiness={warmed.readiness}
-        percent={warmed.percent}
-        size="sm"
-        surface="avatar"
-      />
-    );
-  }
-
+/** The glyph inside a showcase chip. Runtimes install on demand only when picked. */
+function ShowcaseChipMark({ agent }: { agent: ShowcaseAgent }) {
   return (
     <span {...stylex.props(styles.chipMark)}>
       <AgentIcon
@@ -725,29 +666,22 @@ function ShowcaseChipMark({
 }
 
 /**
- * "Logo wall" of supported ACP agents. Communicates that Lody runs far more
- * than the two built-ins; clicking a brand opens the create dialog pre-selected
- * to that agent. Icons inherit `currentColor` for a cohesive monochrome look
- * that brightens to full brand contrast on hover.
+ * "Logo wall" of supported ACP agents. Clicking a brand opens the create
+ * dialog pre-selected to that agent; runtimes download on demand only when chosen.
  */
 function AgentShowcase({
   disabled,
   onPick,
-  runtimeReadiness,
-  lodyAgentEnabled = false,
 }: {
   disabled: boolean;
   onPick: (pick: ShowcasePick) => void;
-  runtimeReadiness: Partial<Record<ManagedBuiltinAgentType, AgentRuntimeReadiness>>;
-  lodyAgentEnabled?: boolean;
 }) {
   const { t } = useTranslation();
   const [expanded, setExpanded] = useState(false);
   const moreCount = MORE_SHOWCASE_AGENTS.length;
-  const featured = lodyAgentEnabled
-    ? FEATURED_SHOWCASE_AGENTS_WITH_LODY_AGENT
+  const visible = expanded
+    ? [...BASE_FEATURED_SHOWCASE_AGENTS, ...MORE_SHOWCASE_AGENTS]
     : BASE_FEATURED_SHOWCASE_AGENTS;
-  const visible = expanded ? [...featured, ...MORE_SHOWCASE_AGENTS] : featured;
 
   return (
     <div {...stylex.props(styles.showcase)}>
@@ -765,7 +699,7 @@ function AgentShowcase({
             title={agent.label}
             onClick={() => onPick(agent.pick)}
           >
-            <ShowcaseChipMark agent={agent} runtimeReadiness={runtimeReadiness} />
+            <ShowcaseChipMark agent={agent} />
             {agent.label}
           </Button>
         ))}
@@ -800,24 +734,16 @@ interface ProvidersScreenProps {
   onBack: () => void;
   onSkip: () => void;
   onNext: (selection: DesktopOnboardingProviderSelection) => void;
-  onSetupLodyAgent?: (machineId?: MachineId) => void;
-  onManagedRuntimeSelected: (agentType: ManagedBuiltinAgentType) => void;
+  onUseLodyAgent?: () => void;
 }
 
-export function ProvidersScreen({
-  onBack,
-  onSkip,
-  onNext,
-  onSetupLodyAgent,
-  onManagedRuntimeSelected,
-}: ProvidersScreenProps) {
+export function ProvidersScreen({ onBack, onSkip, onNext, onUseLodyAgent }: ProvidersScreenProps) {
   const { t } = useTranslation();
   const analytics = useOnboardingAnalytics();
   const runtime = useAtomValue(activeWorkspaceRuntimeAtom);
   const workspaceId = useAtomValue(currentWorkspaceIdAtom);
   const localMachineId = useAtomValue(localMachineIdAtom);
   const localProbeAttempted = useAtomValue(localProbeAttemptedAtom);
-  const lodyAgentEnabled = useAtomValue(lodyAgentFeatureEnabledAtom);
   const { machines } = useVisibleMachineMetas();
   const localMachineIdsForAgentConfigs = useMemo(
     () => (localMachineId === null ? [] : [localMachineId]),
@@ -851,7 +777,6 @@ export function ProvidersScreen({
     [allSetups, localMachineId]
   );
   useProviderSetupRuntimeProgress(runtime, workspaceId, localSetups);
-  const runtimeReadiness = useBuiltinRuntimeReadiness(localMachineId);
 
   const [dialogMode, setDialogMode] = useState<AgentConfigDialogMode | null>(null);
   const dialogOpen = dialogMode !== null;
@@ -1389,8 +1314,6 @@ export function ProvidersScreen({
         testStatuses={testStatuses}
         testActivities={testActivities}
         failureReasons={failureReasons}
-        runtimeReadiness={runtimeReadiness}
-        lodyAgentEnabled={lodyAgentEnabled}
         selectedProviderId={selectedProviderId}
         noLocalMachine={!localMachine}
         localMachineId={localMachineId}
@@ -1405,11 +1328,7 @@ export function ProvidersScreen({
         onDelete={(config) => setPendingDelete(config)}
         onRetrySetup={handleRetrySetup}
         onDeleteSetup={handleDeleteSetup}
-        onSetupLodyAgent={
-          lodyAgentEnabled && onSetupLodyAgent
-            ? () => onSetupLodyAgent(localMachineId ?? undefined)
-            : undefined
-        }
+        onUseLodyAgent={onUseLodyAgent}
         onAdd={(pick) => {
           if (!pick) {
             setDialogMode({ kind: 'create' });
@@ -1424,10 +1343,6 @@ export function ProvidersScreen({
             return;
           }
           if (pick.kind === 'builtin') {
-            if (pick.agentType === 'sorbet' && lodyAgentEnabled && onSetupLodyAgent) {
-              onSetupLodyAgent(localMachineId ?? undefined);
-              return;
-            }
             setDialogMode({
               kind: 'create',
               initialForm: {
@@ -1472,7 +1387,6 @@ export function ProvidersScreen({
           }
           onCheckBinaryStatus={checkBinaryStatus}
           onInstallBinary={installBinary}
-          onManagedRuntimeSelected={onManagedRuntimeSelected}
         />
       ) : null}
 

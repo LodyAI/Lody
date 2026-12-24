@@ -9578,5 +9578,16 @@
   "prs.toast.archivedSessions": "已归档 {{count}} 个关联对话",
   "prs.toast.archiveFailed": "归档对话失败",
   "sidebar.repo.viewPullRequests": "查看拉取请求",
-  "prs.row.openLinkedSession": "打开关联对话"
+  "prs.row.openLinkedSession": "打开关联对话",
+  "onboarding.lodyAgent.title": "配置 Lody Agent",
+  "onboarding.lodyAgent.description": "已内置就绪，无需额外下载。登录模型订阅、填写 API Key，或添加自定义端点即可开始。",
+  "onboarding.lodyAgent.ready": "已就绪",
+  "onboarding.lodyAgent.connectedOne": "已连接 1 个服务商",
+  "onboarding.lodyAgent.connectedMany": "已连接 {{count}} 个服务商",
+  "onboarding.lodyAgent.defaultModel": "默认模型",
+  "onboarding.lodyAgent.defaultModelHint": "已自动选择，随时可改。",
+  "onboarding.lodyAgent.defaultModelAuto": "自动选择",
+  "onboarding.lodyAgent.otherAgentsHint": "想用 Claude Code、Codex 或其他 ACP Agent？",
+  "onboarding.lodyAgent.useOtherAgents": "使用其他 Agent",
+  "onboarding.lodyAgent.backToLodyAgent": "改用内置 Lody Agent"
 }
