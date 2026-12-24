@@ -11,6 +11,7 @@ import {
   type AnyRouter,
 } from '@tanstack/react-router';
 import { createRoot, type Root } from 'react-dom/client';
+import { ConvexError } from 'convex/values';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import type { PlatformE2eeWorkspaces, PlatformSessionState } from '@lody/platform';
 import {
@@ -19,6 +20,7 @@ import {
   savePendingE2eeWorkspace,
 } from '../src/lib/e2ee-workspace-storage';
 import { writePreferredWorkspaceSlug } from '../src/lib/workspace';
+import { captureReferral, REFERRAL_ERROR_KEYS } from '../src/lib/referral-attribution';
 
 const fixture = vi.hoisted(() => ({
   redirect: undefined as string | undefined,
@@ -46,6 +48,7 @@ const fixture = vi.hoisted(() => ({
   organizationsLoading: false,
   liveSession: { isPending: false, isRetrying: false, error: null as Error | null },
   referralLead: false,
+  referralFailure: null as Error | null,
   referralListeners: new Set<() => void>(),
   createOrganization: undefined as unknown as (name: string, slug: string) => Promise<unknown>,
   create: undefined as unknown as PlatformE2eeWorkspaces['create'],
@@ -126,6 +129,7 @@ vi.mock('@lody/platform/react', async () => {
         : stable.availability;
     },
     useCloudMutation: () => async () => {
+      if (fixture.referralFailure) throw fixture.referralFailure;
       fixture.referralLead = false;
       for (const listener of fixture.referralListeners) listener();
     },
@@ -244,6 +248,7 @@ beforeEach(() => {
   fixture.organizationsLoading = false;
   fixture.liveSession = { isPending: false, isRetrying: false, error: null };
   fixture.referralLead = false;
+  fixture.referralFailure = null;
   fixture.serverWorkspaces = new Set();
   stable.availability.canCreateFree = true;
   delete stable.availability.canCreatePaidEncrypted;
@@ -372,6 +377,32 @@ describe('moving a local workspace', () => {
       await submit();
       expect(fixture.opened).toEqual([]);
       expect(navigate).toHaveBeenCalledWith(billing);
+    });
+
+    it('asks for a paid workspace again when a lost reply is retried after a reload', async () => {
+      vi.spyOn(console, 'error').mockImplementation(() => {});
+      fixture.create = vi.fn(async () => {
+        throw new Error('connection lost');
+      });
+      await submit();
+      expect(listPendingE2eeWorkspaces(localStorage, 'account')).toHaveLength(1);
+
+      fixture.create = vi.fn(async (request) => created(request));
+      fixture.allowExisting = false;
+      fixture.creationEnabled = true;
+      await render();
+      expect(fixture.create).toHaveBeenCalledWith(expect.objectContaining({ paid: true }));
+      expect(navigate).toHaveBeenCalledWith(billing);
+    });
+
+    it('keeps nothing to resume when the referral code is refused, and says why', async () => {
+      vi.spyOn(console, 'error').mockImplementation(() => {});
+      captureReferral(`?ref=${'a'.repeat(32)}`);
+      fixture.referralFailure = new ConvexError({ code: Object.keys(REFERRAL_ERROR_KEYS)[0]! });
+      await submit();
+      expect(fixture.create).not.toHaveBeenCalled();
+      expect(container!.textContent).toContain(Object.values(REFERRAL_ERROR_KEYS)[0]);
+      expect(listPendingE2eeWorkspaces(localStorage, 'account')).toEqual([]);
     });
 
     it('explains an earlier unpaid workspace and keeps nothing to resume', async () => {

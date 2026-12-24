@@ -127,11 +127,11 @@ export function e2eeCreationIntent(
 export async function createPreparedE2eeWorkspace(
   port: PlatformE2eeWorkspaces,
   storage: Storage,
-  pending: PendingE2eeWorkspace,
-  options: { paid?: boolean } = {}
+  pending: PendingE2eeWorkspace
 ) {
   if (!port.prepareCreation) throw new Error('Device custody unavailable');
-  const prepared = await port.prepareCreation(pending);
+  const { paid, ...intent } = pending;
+  const prepared = await port.prepareCreation(intent);
   if (
     prepared.accountId !== pending.accountId ||
     prepared.requestId !== pending.requestId ||
@@ -149,7 +149,7 @@ export async function createPreparedE2eeWorkspace(
       genesisRecordHex: prepared.genesisRecordHex,
       deviceCredentialHash: prepared.deviceCredentialHash,
       developerMode: true,
-      ...(options.paid ? { paid: true as const } : {}),
+      ...(paid ? { paid } : {}),
     });
   } catch (error) {
     const code = e2eeCreationErrorCode(error);

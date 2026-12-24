@@ -372,7 +372,8 @@ function CreateWorkspaceAuthed({
     ) ?? null;
   const resumableMatchingPending = useEncryption ? matchingPending : null;
   const e2eeAvailability = e2eeCreationAvailability(resumableMatchingPending, creationAvailability);
-  const effectivePaidRequired = paidRequired && !resumableMatchingPending;
+  const effectivePaidRequired =
+    paidRequired && (!resumableMatchingPending || resumableMatchingPending.paid === true);
   const effectiveSlugChecking = e2eeAvailability.slugCheckApplies ? slugChecking : false;
   const effectiveSlugAvailable = e2eeAvailability.slugCheckApplies
     ? slugAvailable
@@ -740,7 +741,12 @@ function CreateWorkspaceAuthed({
           requestId: crypto.randomUUID(),
           name: trimmedWorkspaceName,
           slug: workspaceSlug,
+          ...(effectivePaidRequired ? { paid: true as const } : {}),
         };
+        // A refused code must stop here, before there is a request to resume.
+        const checkoutReferralCode = effectivePaidRequired
+          ? await referral.prepareCheckout(true)
+          : undefined;
         submittedIntent = intent;
         isFreshIntent = !resumableMatchingPending;
         userEditedFormRef.current = false;
@@ -749,12 +755,7 @@ function CreateWorkspaceAuthed({
           savePendingE2eeWorkspace(localStorage, intent);
           refreshPendingLists();
         }
-        const checkoutReferralCode = effectivePaidRequired
-          ? await referral.prepareCheckout(true)
-          : undefined;
-        const result = await createPreparedE2eeWorkspace(port, localStorage, intent, {
-          paid: effectivePaidRequired,
-        });
+        const result = await createPreparedE2eeWorkspace(port, localStorage, intent);
         if (accountRef.current !== accountId) return;
         lastSubmittedIntentRef.current = null;
         refreshPendingLists();
@@ -853,11 +854,11 @@ function CreateWorkspaceAuthed({
           ? (err.data as { code?: unknown }).code
           : undefined;
       setError(
-        !useEncryption
-          ? typeof code === 'string' && code in REFERRAL_ERROR_KEYS
-            ? t(REFERRAL_ERROR_KEYS[code])
+        typeof code === 'string' && code in REFERRAL_ERROR_KEYS
+          ? t(REFERRAL_ERROR_KEYS[code])
+          : useEncryption
+            ? formatE2eeCreateError(err)
             : t('organization.createFailed')
-          : formatE2eeCreateError(err)
       );
       captureCreateFailed('create_rejected', startMs);
     } finally {
