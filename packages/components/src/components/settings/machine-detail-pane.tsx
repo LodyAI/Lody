@@ -1259,9 +1259,10 @@ function SupportedMachineDetailPane(props: MachineDetailPaneProps) {
                         'workspace.machines.removeFromWorkspace',
                         'Remove from workspace'
                       )}
-                      disabled={!canDelete}
+                      disabled={!canDelete || deleting}
                       onClick={() => setDeleteOpen(true)}
                     >
+                      {deleting ? <Spinner size="small" /> : null}
                       {t('workspace.machines.removeAction', 'Remove')}
                     </Button>
                   </CompactRow>
@@ -1464,10 +1465,14 @@ function SupportedMachineDetailPane(props: MachineDetailPaneProps) {
                                 'workspace.machines.removeFromWorkspace',
                                 'Remove from workspace'
                               )}
-                              disabled={!canDelete}
+                              disabled={!canDelete || deleting}
                               onClick={() => setDeleteOpen(true)}
                             >
-                              <LogOut {...stylex.props(styles.icon14)} />
+                              {deleting ? (
+                                <Spinner size="small" />
+                              ) : (
+                                <LogOut {...stylex.props(styles.icon14)} />
+                              )}
                               {t('workspace.machines.removeFromWorkspace', 'Remove from workspace')}
                             </Button>
                           </span>
@@ -1604,7 +1609,7 @@ function SupportedMachineDetailPane(props: MachineDetailPaneProps) {
                               onClick={() => {
                                 setDeleteOpen(true);
                               }}
-                              disabled={!canDelete}
+                              disabled={!canDelete || deleting}
                               tone="destructive"
                               icon={LogOut}
                             >
@@ -1815,17 +1820,13 @@ function SupportedMachineDetailPane(props: MachineDetailPaneProps) {
             </AlertDialog.Description>
           </AlertDialog.Header>
           <AlertDialog.Footer>
-            <AlertDialog.Cancel disabled={deleting}>
-              {t('common.cancel', 'Cancel')}
-            </AlertDialog.Cancel>
+            <AlertDialog.Cancel>{t('common.cancel', 'Cancel')}</AlertDialog.Cancel>
             <Button
-              disabled={deleting}
               onClick={() => {
                 void handleDelete();
               }}
               variant="destructive"
             >
-              {deleting && <Spinner size="small" />}
               {t('workspace.machines.removeAction', 'Remove')}
             </Button>
           </AlertDialog.Footer>

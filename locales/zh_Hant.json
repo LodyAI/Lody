@@ -3302,6 +3302,7 @@
   "sessions.autoDelivery.description": "由 Agent 持續推進此 PR。合併後自動關閉。",
   "sessions.autoDelivery.descriptionMr": "由 Agent 自動推進目前 MR，合併後關閉。",
   "sessions.autoDelivery.start": "開始",
+  "sessions.autoDelivery.starting": "正在開啟…",
   "sessions.autoDelivery.turnOff": "關閉",
   "sessions.autoDelivery.encryptedUnavailable": "加密工作區目前尚不監控拉取請求。",
   "sessions.autoDelivery.machineUnreachable": "連上執行這個對話的機器後才能變更自動交付。",

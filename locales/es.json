@@ -3015,6 +3015,7 @@
   "sessions.autoDelivery.description": "El agente mantiene este PR avanzando. Se desactiva después del merge.",
   "sessions.autoDelivery.descriptionMr": "El agente mantiene este MR en marcha. Se desactiva tras la fusión.",
   "sessions.autoDelivery.start": "Iniciar",
+  "sessions.autoDelivery.starting": "Iniciando…",
   "sessions.autoDelivery.turnOff": "Desactivar",
   "sessions.autoDelivery.encryptedUnavailable": "Los espacios de trabajo cifrados aún no supervisan pull requests.",
   "sessions.autoDelivery.machineUnreachable": "Conéctate a la máquina que ejecuta esta conversación para cambiar la entrega automática.",

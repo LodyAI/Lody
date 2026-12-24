@@ -283,11 +283,11 @@ export function ProviderRow({
   const binaryProgressText = binaryProgress ? formatBinaryProgressText(t, binaryProgress) : null;
 
   const handleDelete = async () => {
-    if (!onDelete) return;
+    if (!onDelete || deleting) return;
+    setDeleteOpen(false);
+    setDeleting(true);
     try {
-      setDeleting(true);
       await onDelete(config);
-      setDeleteOpen(false);
     } catch (error) {
       toast.error(t('agents.deleteConfigError', 'Failed to delete configuration'), {
         description: error instanceof Error ? error.message : String(error),
@@ -473,12 +473,12 @@ export function ProviderRow({
                     variant="ghost"
                     size="small"
                     icon
-                    disabled={refreshing || opening}
+                    disabled={refreshing || opening || deleting}
                     aria-label={t('settings.agent.provider.manage', 'Manage {{name}}', {
                       name: config.name,
                     })}
                   >
-                    {opening ? (
+                    {opening || deleting ? (
                       <Spinner size="small" />
                     ) : (
                       <MoreHorizontal {...stylex.props(catalog.icon)} />
@@ -521,17 +521,13 @@ export function ProviderRow({
             </AlertDialog.Description>
           </AlertDialog.Header>
           <AlertDialog.Footer>
-            <AlertDialog.Cancel disabled={deleting}>
-              {t('common.cancel', 'Cancel')}
-            </AlertDialog.Cancel>
+            <AlertDialog.Cancel>{t('common.cancel', 'Cancel')}</AlertDialog.Cancel>
             <Button
-              disabled={deleting}
               onClick={() => {
                 void handleDelete();
               }}
               variant="destructive"
             >
-              {deleting && <Spinner size="small" />}
               {t('common.delete', 'Delete')}
             </Button>
           </AlertDialog.Footer>

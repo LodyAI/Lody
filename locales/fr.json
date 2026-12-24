@@ -3015,6 +3015,7 @@
   "sessions.autoDelivery.description": "L’agent fait avancer cette PR. Se désactive après la fusion.",
   "sessions.autoDelivery.descriptionMr": "L’agent fait avancer cette MR automatiquement et s’arrête après la fusion.",
   "sessions.autoDelivery.start": "Démarrer",
+  "sessions.autoDelivery.starting": "Démarrage…",
   "sessions.autoDelivery.turnOff": "Désactiver",
   "sessions.autoDelivery.encryptedUnavailable": "Les espaces de travail chiffrés n’observent pas encore les pull requests.",
   "sessions.autoDelivery.machineUnreachable": "Connectez-vous à la machine qui exécute cette conversation pour modifier la livraison automatique.",

@@ -208,10 +208,10 @@ export function CloudMachineComputeSection({
 
   const handleConfirmRemove = async () => {
     if (!onRemove || busyAction) return;
+    setRemoveConfirmOpen(false);
     setBusyAction('remove');
     try {
       await onRemove(cloudMachine.lodyMachineId);
-      setRemoveConfirmOpen(false);
     } catch (error) {
       toast.error(
         mapCloudMachineOperationError(
@@ -412,6 +412,7 @@ export function CloudMachineComputeSection({
               disabled={busyAction !== null}
               onClick={() => setRemoveConfirmOpen(true)}
             >
+              {busyAction === 'remove' ? <Spinner size="small" /> : null}
               {t('workspace.machines.removeAction', 'Remove')}
             </Button>
           </CompactRow>
@@ -483,14 +484,7 @@ export function CloudMachineComputeSection({
         </AlertDialog.Content>
       </AlertDialog.Root>
 
-      <AlertDialog.Root
-        open={removeConfirmOpen}
-        onOpenChange={(nextOpen) => {
-          if (!nextOpen && busyAction !== 'remove') {
-            setRemoveConfirmOpen(false);
-          }
-        }}
-      >
+      <AlertDialog.Root open={removeConfirmOpen} onOpenChange={setRemoveConfirmOpen}>
         <AlertDialog.Content>
           <AlertDialog.Header>
             <AlertDialog.Title>
@@ -505,15 +499,8 @@ export function CloudMachineComputeSection({
             </AlertDialog.Description>
           </AlertDialog.Header>
           <AlertDialog.Footer>
-            <AlertDialog.Cancel disabled={busyAction === 'remove'}>
-              {t('common.cancel', 'Cancel')}
-            </AlertDialog.Cancel>
-            <Button
-              variant="destructive"
-              disabled={busyAction === 'remove'}
-              onClick={() => void handleConfirmRemove()}
-            >
-              {busyAction === 'remove' ? <Spinner size="small" /> : null}
+            <AlertDialog.Cancel>{t('common.cancel', 'Cancel')}</AlertDialog.Cancel>
+            <Button variant="destructive" onClick={() => void handleConfirmRemove()}>
               {t('workspace.machines.removeAction', 'Remove')}
             </Button>
           </AlertDialog.Footer>

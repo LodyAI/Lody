@@ -3185,6 +3185,7 @@
   "sessions.autoDelivery.description": "The agent keeps this PR moving. Turns off after the merge.",
   "sessions.autoDelivery.descriptionMr": "The agent keeps this MR moving. Turns off after the merge.",
   "sessions.autoDelivery.start": "Start",
+  "sessions.autoDelivery.starting": "Starting…",
   "sessions.autoDelivery.turnOff": "Turn off",
   "sessions.autoDelivery.encryptedUnavailable": "Encrypted workspaces do not observe pull requests yet.",
   "sessions.autoDelivery.machineUnreachable": "Connect to the machine running this conversation to change Auto delivery.",

@@ -3015,6 +3015,7 @@
   "sessions.autoDelivery.description": "Агент ведёт этот PR к слиянию. Выключается после слияния.",
   "sessions.autoDelivery.descriptionMr": "Агент автоматически ведёт этот MR и выключается после слияния.",
   "sessions.autoDelivery.start": "Запустить",
+  "sessions.autoDelivery.starting": "Запуск…",
   "sessions.autoDelivery.turnOff": "Выключить",
   "sessions.autoDelivery.encryptedUnavailable": "Зашифрованные рабочие пространства пока не отслеживают pull request.",
   "sessions.autoDelivery.machineUnreachable": "Чтобы изменить автодоставку, подключитесь к машине, на которой идёт этот разговор.",

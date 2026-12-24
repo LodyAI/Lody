@@ -2176,6 +2176,8 @@ export function ArchiveView() {
     if (sessionIds.length === 0) return;
     if (rejectHistoryWrite(sessionIds)) return;
 
+    setBulkDeleteConfirmOpen(false);
+    exitMultiSelect();
     setBulkActionInFlight('delete');
     try {
       const failedSessionIds: SessionId[] = [];
@@ -2192,14 +2194,10 @@ export function ArchiveView() {
 
       if (failedSessionIds.length > 0) {
         showPermanentDeleteError(firstError);
-        setSelectedIds(new Set(failedSessionIds));
+        // Offer the failed ones again, unless a new selection is already being made.
+        setSelectedIds((current) => (current.size > 0 ? current : new Set(failedSessionIds)));
         setIsMultiSelectMode(true);
-        setBulkDeleteConfirmOpen(false);
-        return;
       }
-
-      setBulkDeleteConfirmOpen(false);
-      exitMultiSelect();
     } finally {
       setBulkActionInFlight(null);
     }
@@ -2449,13 +2447,7 @@ export function ArchiveView() {
       </Dialog.Root>
 
       {/* Bulk delete confirm dialog */}
-      <Dialog.Root
-        open={bulkDeleteConfirmOpen}
-        onOpenChange={(open) => {
-          if (bulkActionInFlight === 'delete') return;
-          setBulkDeleteConfirmOpen(open);
-        }}
-      >
+      <Dialog.Root open={bulkDeleteConfirmOpen} onOpenChange={setBulkDeleteConfirmOpen}>
         <Dialog.Content>
           <Dialog.Header>
             <Dialog.Title>
@@ -2476,11 +2468,7 @@ export function ArchiveView() {
             </Dialog.Description>
           </Dialog.Header>
           <Dialog.Footer>
-            <Button
-              variant="secondary"
-              disabled={bulkActionInFlight === 'delete'}
-              onClick={() => setBulkDeleteConfirmOpen(false)}
-            >
+            <Button variant="secondary" onClick={() => setBulkDeleteConfirmOpen(false)}>
               {t('common.cancel', 'Cancel')}
             </Button>
             <Button

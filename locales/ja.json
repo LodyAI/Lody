@@ -3015,6 +3015,7 @@
   "sessions.autoDelivery.description": "Agent がこの PR を進行させ続けます。マージ後にオフになります。",
   "sessions.autoDelivery.descriptionMr": "エージェントがこの MR を自動で進め、マージ後にオフになります。",
   "sessions.autoDelivery.start": "開始",
+  "sessions.autoDelivery.starting": "開始しています…",
   "sessions.autoDelivery.turnOff": "オフにする",
   "sessions.autoDelivery.encryptedUnavailable": "暗号化ワークスペースでは、プルリクエストの監視はまだサポートされていません。",
   "sessions.autoDelivery.machineUnreachable": "自動デリバリーを変更するには、この会話を実行しているマシンに接続してください。",

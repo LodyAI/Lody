@@ -27,6 +27,7 @@ import { activeWorkspaceRuntimeAtom } from '@/atoms/runtime';
 import { AgentIcon } from '@/components/icons/agent-icon';
 import { useSessionActions } from '@/hooks/use-session-actions';
 import { useVisibleSessionMetas } from '@/hooks/use-visible-session-metas';
+import { runConfirmedAction } from '@/lib/run-confirmed-action';
 import { toast } from '@/lib/toast';
 import { themeColors } from '../../style/theme-colors.stylex';
 import {
@@ -170,12 +171,6 @@ const styles = stylex.create({
     lineHeight: themeLineHeight.xs,
     color: themeColors.mutedForeground,
   },
-  error: {
-    margin: 0,
-    fontSize: themeFontSize.xs,
-    lineHeight: themeLineHeight.xs,
-    color: themeColors.destructive,
-  },
   footer: {
     borderTopWidth: 1,
     borderTopStyle: 'solid',
@@ -268,13 +263,11 @@ function candidateContextLabel(session: SessionMeta): string | null {
 function CandidateRow({
   session,
   isCurrent,
-  disabled,
   defaultTitle,
   onSelect,
 }: {
   session: SessionMeta;
   isCurrent: boolean;
-  disabled: boolean;
   defaultTitle: string;
   onSelect: () => void;
 }) {
@@ -284,7 +277,6 @@ function CandidateRow({
   return (
     <button
       type="button"
-      disabled={disabled}
       aria-pressed={isCurrent}
       data-parent-candidate-id={session.id}
       onClick={onSelect}
@@ -316,14 +308,10 @@ export function ParentConversationPickerDialogView({
 }: ParentConversationPickerDialogViewProps) {
   const { t } = useTranslation();
   const [query, setQuery] = useState('');
-  const [saving, setSaving] = useState(false);
-  const [error, setError] = useState<string | null>(null);
   const defaultTitle = t('sessions.untitled', 'Untitled session');
 
   useEffect(() => {
     setQuery('');
-    setSaving(false);
-    setError(null);
   }, [target.sessionId]);
 
   const filteredCandidates = useMemo(() => {
@@ -348,27 +336,16 @@ export function ParentConversationPickerDialogView({
     return list;
   }, [candidates, query, target.currentParentId]);
 
-  const handleChoose = async (nextParentId: SessionId | null) => {
-    if (saving) return;
-    if (nextParentId === target.currentParentId) {
-      onClose();
-      return;
-    }
-    setSaving(true);
-    setError(null);
-    try {
-      await onSelectParent(target.sessionId, nextParentId);
-      onClose();
-    } catch (err) {
-      const message =
-        err instanceof Error && err.message
-          ? err.message
-          : t('sessions.parentPicker.saveFailed', 'Could not update parent conversation.');
-      setError(message);
-      toast.error(message);
-    } finally {
-      setSaving(false);
-    }
+  const handleChoose = (nextParentId: SessionId | null) => {
+    onClose();
+    if (nextParentId === target.currentParentId) return;
+    void runConfirmedAction(
+      t,
+      async () => {
+        await onSelectParent(target.sessionId, nextParentId);
+      },
+      t('sessions.parentPicker.saveFailed', 'Could not update parent conversation.')
+    );
   };
 
   const hasCurrentParent = target.currentParentId !== null;
@@ -383,7 +360,7 @@ export function ParentConversationPickerDialogView({
     <Dialog.Root
       open
       onOpenChange={(open) => {
-        if (!open && !saving) onClose();
+        if (!open) onClose();
       }}
     >
       <Dialog.Content
@@ -410,19 +387,12 @@ export function ParentConversationPickerDialogView({
             />
           </div>
 
-          {error ? (
-            <p role="alert" {...stylex.props(styles.error)}>
-              {error}
-            </p>
-          ) : null}
-
           <div {...stylex.props(styles.list)} role="listbox" aria-label={dialogTitle}>
             {hasCurrentParent ? (
               <button
                 type="button"
-                disabled={saving}
                 data-parent-detach=""
-                onClick={() => void handleChoose(null)}
+                onClick={() => handleChoose(null)}
                 {...stylex.props(styles.row, styles.detachRow)}
               >
                 <Unlink aria-hidden="true" {...stylex.props(styles.glyph)} />
@@ -440,9 +410,8 @@ export function ParentConversationPickerDialogView({
                   key={candidate.id}
                   session={candidate}
                   isCurrent={candidate.id === target.currentParentId}
-                  disabled={saving}
                   defaultTitle={defaultTitle}
-                  onSelect={() => void handleChoose(candidate.id)}
+                  onSelect={() => handleChoose(candidate.id)}
                 />
               ))
             ) : (
@@ -456,7 +425,7 @@ export function ParentConversationPickerDialogView({
         </div>
 
         <Dialog.Footer xstyle={styles.footer}>
-          <Button variant="secondary" disabled={saving} onClick={onClose}>
+          <Button variant="secondary" onClick={onClose}>
             {t('common.cancel', 'Cancel')}
           </Button>
         </Dialog.Footer>

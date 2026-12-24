@@ -1676,7 +1676,6 @@ export function MobileChatList({
     ids: string[];
     fromSelection: boolean;
   } | null>(null);
-  const [isDeleting, setIsDeleting] = useState(false);
 
   /* The full id set for "select-all" computations. Memoized so the
      toolbar can read it cheaply on every render. */
@@ -1730,16 +1729,11 @@ export function MobileChatList({
   const handleDelete = async () => {
     if (!onPermanentDelete || !pendingDelete || pendingDelete.ids.length === 0) return;
     const { ids, fromSelection } = pendingDelete;
-    setIsDeleting(true);
-    try {
-      await onPermanentDelete(ids);
-    } finally {
-      setIsDeleting(false);
-      setPendingDelete(null);
-      /* Only the multi-select entry point owns selection state; a swipe
-         delete never entered selection mode, so leave it untouched. */
-      if (fromSelection) exitMode();
-    }
+    setPendingDelete(null);
+    /* Only the multi-select entry point owns selection state; a swipe
+       delete never entered selection mode, so leave it untouched. */
+    if (fromSelection) exitMode();
+    await onPermanentDelete(ids);
   };
   /* Swipe delete on a single archived row → same confirm-then-delete
      flow as the toolbar, scoped to that one id. Guard on
@@ -2079,7 +2073,7 @@ export function MobileChatList({
       {statusList.overlays}
       <AlertDialog.Root
         open={pendingDelete != null}
-        onOpenChange={(open) => !isDeleting && !open && setPendingDelete(null)}
+        onOpenChange={(open) => !open && setPendingDelete(null)}
       >
         <AlertDialog.Content>
           <AlertDialog.Header>
@@ -2094,19 +2088,11 @@ export function MobileChatList({
             </AlertDialog.Description>
           </AlertDialog.Header>
           <AlertDialog.Footer>
-            <AlertDialog.Cancel disabled={isDeleting}>
-              {selectionLabels?.cancel ?? '取消'}
-            </AlertDialog.Cancel>
+            <AlertDialog.Cancel>{selectionLabels?.cancel ?? '取消'}</AlertDialog.Cancel>
             <Button
               onClick={() => {
-                /* Don't auto-close — `handleDelete` does it after the
-                   delete promise resolves. Without this, Radix closes
-                   synchronously and the user sees the destructive
-                   action complete with no feedback that anything is
-                   happening on slow networks. */
                 void handleDelete();
               }}
-              disabled={isDeleting}
               variant="destructive"
             >
               {selectionLabels?.confirmDelete ?? '删除'}

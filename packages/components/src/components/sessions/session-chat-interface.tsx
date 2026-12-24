@@ -22,6 +22,7 @@ import {
 } from '@/hooks/use-workspace-feature';
 import { resolveLinkedWorkspaceGitHubRepo } from '@/lib/session-repo';
 import { useIosSimulatorPreviewRequest } from './ios-simulator/use-ios-simulator-preview-request';
+import { useAutoDeliveryDisplay } from './use-auto-delivery-display';
 import { useLocalSessionContinuation } from './use-local-session-continuation';
 import { sessionContinuationTarget } from './session-continuation-target';
 import { SessionContinuationNote } from './session-continuation-note';
@@ -31,6 +32,7 @@ import {
 } from './session-continuation-tweaks';
 import {
   AutoDeliveryDialog,
+  DEFAULT_AUTO_DELIVER_OPTIONS,
   formatAutoDeliveryDisabledReason,
   SessionAutoDeliveryNote,
 } from './session-auto-delivery';
@@ -3087,11 +3089,19 @@ export const SessionChatInterface = memo(
         requesterUserId: currentUser?.id,
         hasAutomationProofIssuer: !!getAutomationProofIssuer(),
       }),
-      isVisible
+      isVisible,
+      session.title
     );
     const continuationNow = useStableNow(10_000).getTime();
     const [autoDeliveryDialogOpen, setAutoDeliveryDialogOpen] = useState(false);
     const autoDeliveryStatus = session.autoDelivery ?? null;
+    const autoDeliveryDisplay = useAutoDeliveryDisplay({
+      sessionId: session.id,
+      status: autoDeliveryStatus,
+      enabled: continuation.value?.autoDeliver === true,
+      setAutoDeliver: continuation.setAutoDeliver,
+    });
+    const setAutoDeliver = autoDeliveryDisplay.setAutoDeliver;
     const autoDeliveryActiveKey =
       autoDeliveryStatus === null
         ? 'none'
@@ -7348,7 +7358,6 @@ export const SessionChatInterface = memo(
       if (autoDeliveryActionState.active) {
         return {
           active: true,
-          busy: continuation.busy,
           onOpen: () => setAutoDeliveryDialogOpen(true),
         };
       }
@@ -7356,15 +7365,9 @@ export const SessionChatInterface = memo(
         active: false,
         hasOpenPr: autoDeliveryOpenPullRequests.length > 0,
         provider: autoDeliveryProvider,
-        busy: continuation.busy,
         onOpen: () => setAutoDeliveryDialogOpen(true),
       };
-    }, [
-      autoDeliveryActionState,
-      autoDeliveryOpenPullRequests.length,
-      autoDeliveryProvider,
-      continuation.busy,
-    ]);
+    }, [autoDeliveryActionState, autoDeliveryOpenPullRequests.length, autoDeliveryProvider]);
 
     // Bridge the "Resolve conflicts" action to the PR tab (a separate subtree).
     // It is offerable exactly when the info bar would show it, so both buttons
@@ -8568,20 +8571,16 @@ export const SessionChatInterface = memo(
 
       const autoDelivery =
         autoDeliveryActionState && !readOnlySession
-          ? !autoDeliveryActionState.available || continuation.busy
+          ? !autoDeliveryActionState.available
             ? {
                 status: 'disabled' as const,
                 enabled: autoDeliveryActionState.active,
-                reason: !autoDeliveryActionState.available
-                  ? formatAutoDeliveryDisabledReason(autoDeliveryActionState.disabledReason, t)
-                  : undefined,
+                reason: formatAutoDeliveryDisabledReason(autoDeliveryActionState.disabledReason, t),
               }
             : autoDeliveryActionState.active
               ? {
                   status: 'on' as const,
-                  onDisable: () => {
-                    void continuation.setAutoDeliver(false);
-                  },
+                  onDisable: () => setAutoDeliver(false),
                 }
               : {
                   status: 'off' as const,
@@ -8622,7 +8621,7 @@ export const SessionChatInterface = memo(
       const automation =
         !readOnlySession && continuation.value
           ? {
-              disabled: continuation.busy || continuation.settingsUnavailable,
+              disabled: continuation.settingsUnavailable,
               items: SESSION_CONTINUATION_TWEAK_ROWS.flatMap((row) => {
                 if (row.key === 'autoDeliver') return [];
                 const tweakKey = row.key;
@@ -8888,8 +8887,14 @@ export const SessionChatInterface = memo(
           continuation.value ? (
             <SessionContinuationTweaks
               value={continuation.value}
-              onChange={continuation.setTweak}
-              disabled={continuation.busy || continuation.settingsUnavailable}
+              onChange={(name, checked) => {
+                if (name === 'autoDeliver') {
+                  setAutoDeliver(checked ? DEFAULT_AUTO_DELIVER_OPTIONS : false);
+                } else {
+                  void continuation.setTweak(name, checked);
+                }
+              }}
+              disabled={continuation.settingsUnavailable}
               unavailable={continuation.settingsUnavailable}
               capabilities={{
                 recoverCapacity: {
@@ -8904,7 +8909,7 @@ export const SessionChatInterface = memo(
                 },
               }}
               autoDeliverOptions={continuation.autoDeliverOptions}
-              onAutoDeliverOptionsChange={continuation.setAutoDeliver}
+              onAutoDeliverOptionsChange={setAutoDeliver}
             />
           ) : undefined
         }
@@ -9054,10 +9059,9 @@ export const SessionChatInterface = memo(
               provider={autoDeliveryProvider}
               initialOptions={continuation.autoDeliverOptions}
               openPullRequests={autoDeliveryOpenPullRequests}
-              busy={continuation.busy}
               onOpenChange={setAutoDeliveryDialogOpen}
-              onSave={(options) => continuation.setAutoDeliver(options)}
-              onTurnOff={() => continuation.setAutoDeliver(false)}
+              onSave={setAutoDeliver}
+              onTurnOff={() => setAutoDeliver(false)}
             />
           ) : (
             <AutoDeliveryDialog
@@ -9082,9 +9086,8 @@ export const SessionChatInterface = memo(
                       }
                     : { kind: 'no-pr-no-changes' }
               }
-              busy={continuation.busy}
               onOpenChange={setAutoDeliveryDialogOpen}
-              onStart={(options) => continuation.setAutoDeliver(options)}
+              onStart={setAutoDeliver}
             />
           )}
           {toolbar?.container &&
@@ -9248,40 +9251,33 @@ export const SessionChatInterface = memo(
                                           unsentFirstMessage ? undefined : (
                                             <>
                                               {pendingMessages.trailingContent}
-                                              {autoDeliveryStatus ||
+                                              {autoDeliveryDisplay.status ||
                                               continuation.views.length > 0 ? (
                                                 // The stream's trailing row is full-bleed, so the
                                                 // automation notes mount one shared conversation column.
                                                 <ConversationColumn
                                                   {...stylex.props(styles.continuationNotesColumn)}
                                                 >
-                                                  {autoDeliveryStatus ? (
+                                                  {autoDeliveryDisplay.status ? (
                                                     <SessionAutoDeliveryNote
-                                                      status={autoDeliveryStatus}
+                                                      status={autoDeliveryDisplay.status}
+                                                      starting={autoDeliveryDisplay.starting}
                                                       now={continuationNow}
                                                       compact={isMobile}
-                                                      busy={continuation.busy}
                                                       options={continuation.autoDeliverOptions}
                                                       onOptionsChange={
                                                         continuation.supported
-                                                          ? (next) =>
-                                                              void continuation.setAutoDeliver(next)
+                                                          ? setAutoDeliver
                                                           : undefined
                                                       }
                                                       onTurnOff={
                                                         continuation.supported
-                                                          ? () =>
-                                                              void continuation.setAutoDeliver(
-                                                                false
-                                                              )
+                                                          ? () => setAutoDeliver(false)
                                                           : undefined
                                                       }
                                                       onDismiss={
                                                         continuation.supported
-                                                          ? () =>
-                                                              void continuation.setAutoDeliver(
-                                                                false
-                                                              )
+                                                          ? () => setAutoDeliver(false)
                                                           : undefined
                                                       }
                                                       onResume={() => {

@@ -1249,7 +1249,6 @@ export type ContextChipAutoDeliveryAction =
   | {
       disabledReason?: null;
       active: true;
-      busy?: boolean;
       onOpen: () => void;
     }
   | {
@@ -1257,7 +1256,6 @@ export type ContextChipAutoDeliveryAction =
       active: false;
       hasOpenPr: boolean;
       provider?: GitHostKind;
-      busy?: boolean;
       onOpen: () => void;
     };
 
@@ -1340,7 +1338,7 @@ function ContextChipActions({
         />
       }
       endContent={autoDeliveryEndContent}
-      disabled={autoDeliveryUnavailable || (!autoDelivery.disabledReason && autoDelivery.busy)}
+      disabled={autoDeliveryUnavailable}
       title={autoDeliveryReason ?? undefined}
       aria-description={autoDeliveryReason ?? undefined}
       data-auto-delivery-menu-item={autoDelivery.active ? 'on' : 'off'}
