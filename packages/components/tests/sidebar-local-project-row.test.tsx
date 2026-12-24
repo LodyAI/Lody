@@ -14,6 +14,7 @@ import type {
 import { LocalProjectItem } from '../src/components/loro-app-sidebar';
 import { SessionList, type SessionListRow } from '../src/components/session-list';
 import { initI18n } from '../src/i18n';
+import { clearSessionMentionDrag } from '../src/lib/session-mention-drag';
 import { Tooltip } from '@lody/ui/tooltip';
 
 // Under `act`, React drains effects and scheduled work before each call returns,
@@ -463,6 +464,8 @@ describe('long sidebar titles', () => {
   });
 
   afterEach(() => {
+    // These tests start a drag but never end it; the drag state is shared by every file in the worker.
+    clearSessionMentionDrag();
     if (root) act(() => root?.unmount());
     root = undefined;
     container?.remove();
