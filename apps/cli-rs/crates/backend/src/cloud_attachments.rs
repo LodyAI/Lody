@@ -788,33 +788,12 @@ pub fn resolve_allowed_image_mime(
         .extension()
         .and_then(|e| e.to_str())
         .map(str::trim)
-        .unwrap_or("")
-        .to_ascii_lowercase();
-    let by_ext = match ext.as_str() {
-        "png" => Some("image/png"),
-        "jpg" | "jpeg" => Some("image/jpeg"),
-        "webp" => Some("image/webp"),
-        "gif" => Some("image/gif"),
-        _ => None,
-    };
+        .unwrap_or("");
+    let by_ext = lody_ports::SessionImageMime::from_path(path);
     let normalized_hint = mime_type_hint
         .map(str::trim)
         .filter(|s| !s.is_empty())
-        .map(|raw| {
-            let base = raw
-                .split(';')
-                .next()
-                .unwrap_or(raw)
-                .trim()
-                .to_ascii_lowercase();
-            match base.as_str() {
-                "image/png" => Some("image/png"),
-                "image/jpeg" | "image/jpg" | "image/pjpeg" => Some("image/jpeg"),
-                "image/webp" => Some("image/webp"),
-                "image/gif" => Some("image/gif"),
-                _ => None,
-            }
-        });
+        .map(lody_ports::SessionImageMime::parse_hint);
     if let Some(None) = normalized_hint {
         return Err(PortError::with_code(
             ErrorCode::InvalidInput,
@@ -825,8 +804,8 @@ pub fn resolve_allowed_image_mime(
         ));
     }
     match (by_ext, normalized_hint.flatten()) {
-        (Some(m), _) => Ok(m),
-        (None, Some(m)) if ext.is_empty() => Ok(m),
+        (Some(m), _) => Ok(m.as_str()),
+        (None, Some(m)) if ext.is_empty() => Ok(m.as_str()),
         _ => Err(PortError::with_code(
             ErrorCode::InvalidInput,
             format!(
@@ -858,10 +837,14 @@ fn validate_and_inspect_image(
             ),
         ));
     }
-    let mime_type = resolve_allowed_image_mime(path, mime_type_hint)?.to_string();
+    let bytes = read_regular_file_bytes(path, size)?;
+    let non_empty_hint = mime_type_hint.map(str::trim).filter(|s| !s.is_empty());
+    let mime_type =
+        lody_ports::SessionImageMime::validate_for_upload(&bytes, Some(path), non_empty_hint)?
+            .as_str()
+            .to_string();
     let raw_name = path.file_name().and_then(|n| n.to_str()).unwrap_or("image");
     let file_name = sanitize_header_filename(raw_name, "image");
-    let bytes = read_regular_file_bytes(path, size)?;
     Ok(ValidatedUploadImage {
         file_name,
         mime_type,

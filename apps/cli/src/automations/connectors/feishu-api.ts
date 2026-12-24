@@ -1,6 +1,7 @@
 import { createHash } from 'node:crypto';
 import path from 'node:path';
 import {
+  inspectSessionImageBytes,
   SESSION_FILE_MAX_SIZE_BYTES,
   SESSION_IMAGE_MAX_SIZE_BYTES,
   type ExternalMessageAttachmentRef,
@@ -18,7 +19,6 @@ import {
   hasFeishuMarkdownFormatting,
   resolveFeishuApiBaseUrl,
   resolveFeishuFileMimeAndExtension,
-  sniffAllowedSessionImage,
   splitFeishuTextChunks,
   type FeishuDomain,
   type FeishuMessageApiItem,
@@ -829,8 +829,8 @@ export class FeishuApiClient {
         label: 'image',
         timeoutMs: this.timeoutAtLeast(IMAGE_HTTP_TIMEOUT_MS),
       });
-      const sniffed = sniffAllowedSessionImage(res.bytes);
-      if (!sniffed) {
+      const sniffed = inspectSessionImageBytes(res.bytes);
+      if (sniffed.kind !== 'allowed') {
         throw new ConnectorMediaError(
           'unsupported_format',
           'Unsupported Feishu image format (only PNG, JPG, WebP, GIF are supported)'

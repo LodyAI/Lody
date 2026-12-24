@@ -2,14 +2,19 @@ import { getLodyDataDir } from '@lody/shared/node/installation-profile';
 import {
   FILE_DOWNLOAD_CHUNK_BYTES,
   FILE_DOWNLOAD_MAX_BYTES,
+  inspectSessionImageBytes,
+  resolveSessionImageMimeType,
   type FileDownloadRequest,
   type FileDownloadResponse,
+  type SessionLocalAttachment,
 } from '@lody/shared';
 import * as fs from 'node:fs/promises';
 import path from 'node:path';
 import { createHash, randomUUID } from 'node:crypto';
-import type { SessionLocalAttachment } from '@lody/shared';
 import { SessionLocalAttachmentSchema } from '@lody/shared/message-schemas';
+import { readRegularFileBytes } from './regular-file-read';
+
+const LOCAL_IMAGE_READ_MAX_BYTES = 20 * 1024 * 1024;
 
 async function regularFile(file: string) {
   if (!path.isAbsolute(file)) throw new Error('Attachment requires an absolute path');
@@ -30,12 +35,26 @@ export async function prepareLocalAttachment(
   dataDir = getLodyDataDir()
 ): Promise<SessionLocalAttachment> {
   const source = await regularFile(input.path);
-  if (source.size > 100 * 1024 * 1024)
-    throw new Error('Generated attachment exceeds local storage limit');
+  const { bytes } = await readRegularFileBytes(source.canonical, {
+    maxBytes: 100 * 1024 * 1024,
+    label: 'Generated attachment',
+    tooLargeError: () => 'Generated attachment exceeds local storage limit',
+  });
+  let mimeType = input.mimeType;
+  if (input.kind === 'image') {
+    const inspection = inspectSessionImageBytes(bytes);
+    if (inspection.kind === 'non-image') {
+      throw new Error(`Unsupported image file content: ${input.fileName}`);
+    }
+    if (inspection.kind === 'unsupported-image') {
+      throw new Error(`Unsupported image format (${inspection.mimeType}): ${input.fileName}`);
+    }
+    mimeType = resolveSessionImageMimeType(bytes, input.mimeType);
+  }
   const root = path.join(dataDir, 'local-attachments');
   await fs.mkdir(root, { recursive: true, mode: 0o700 });
   const destination = path.join(root, randomUUID() + '.data');
-  await publishFile(destination, await fs.readFile(source.canonical));
+  await publishFile(destination, bytes);
   const filePath = await fs.realpath(destination);
   return SessionLocalAttachmentSchema.parse({
     type: 'local_attachment',
@@ -43,8 +62,8 @@ export async function prepareLocalAttachment(
     path: filePath,
     kind: input.kind,
     fileName: input.fileName,
-    mimeType: input.mimeType,
-    sizeBytes: source.size,
+    mimeType,
+    sizeBytes: bytes.byteLength,
   });
 }
 
@@ -57,6 +76,21 @@ export async function resolveLocalAttachment(
     throw new Error('Local attachment belongs to another machine');
   const file = await regularFile(attachment.path);
   return { path: file.canonical, sizeBytes: file.size };
+}
+
+/** Reads a local image attachment through a non-blocking bounded fd and heals MIME from bytes. */
+export async function readLocalImageAttachment(
+  attachment: SessionLocalAttachment,
+  machineId: string
+) {
+  const resolved = await resolveLocalAttachment(attachment, machineId);
+  const { bytes, sizeBytes } = await readRegularFileBytes(resolved.path, {
+    maxBytes: LOCAL_IMAGE_READ_MAX_BYTES,
+    label: 'Local image',
+    tooLargeError: () => 'Local image exceeds image input limit',
+  });
+  const mimeType = resolveSessionImageMimeType(bytes, attachment.mimeType);
+  return { path: resolved.path, sizeBytes, bytes, mimeType };
 }
 
 /** Explicit downloads reuse the authenticated file RPC and its bounded chunk format. */

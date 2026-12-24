@@ -7,20 +7,13 @@ use lody_ports::{
     PreparedSessionImage, ResolveLocalAttachmentRequest, ResolveLocalImageRequest,
     ResolvedLocalAttachment, SESSION_FILE_MAX_COUNT, SESSION_FILE_MAX_SIZE_BYTES,
     SESSION_IMAGE_MAX_SIZE_BYTES, SESSION_LOCAL_IMAGE_MAX_SIZE_BYTES, SendLocalFilesRequest,
-    SentLocalFileRecord, SessionAttachmentPort, WorkspaceId,
+    SentLocalFileRecord, SessionAttachmentPort, SessionImageMime, WorkspaceId,
 };
 use parking_lot::RwLock;
 use sha2::{Digest, Sha256};
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, OnceLock};
-
-const ALLOWED_IMAGE_MIME_TYPES: &[(&str, &str)] = &[
-    ("image/png", "png"),
-    ("image/jpeg", "jpg"),
-    ("image/webp", "webp"),
-    ("image/gif", "gif"),
-];
 
 pub(crate) struct LocalSessionAttachmentStore {
     machine_id: String,
@@ -130,14 +123,10 @@ fn sanitize_file_name(raw: &str) -> String {
     }
 }
 
-fn image_ext_for_mime(mime_type: &str) -> Option<&'static str> {
-    let lower = mime_type.trim().to_ascii_lowercase();
-    ALLOWED_IMAGE_MIME_TYPES
-        .iter()
-        .find_map(|(m, ext)| (*m == lower).then_some(*ext))
-}
-
 fn infer_mime_type(path: &Path) -> &'static str {
+    if let Some(mime) = SessionImageMime::from_path(path) {
+        return mime.as_str();
+    }
     let ext = path
         .extension()
         .and_then(|s| s.to_str())
@@ -153,10 +142,6 @@ fn infer_mime_type(path: &Path) -> &'static str {
         "css" => "text/css",
         "xml" => "application/xml",
         "pdf" => "application/pdf",
-        "png" => "image/png",
-        "jpg" | "jpeg" => "image/jpeg",
-        "webp" => "image/webp",
-        "gif" => "image/gif",
         "svg" => "image/svg+xml",
         _ => "application/octet-stream",
     }
@@ -321,20 +306,17 @@ impl SessionAttachmentPort for LocalSessionAttachmentStore {
     ) -> PortResult<PreparedSessionImage> {
         let safe_sid = validate_safe_id("sessionId", &request.session_id.0)?;
         let safe_image_id = validate_safe_id("imageId", &request.image_id)?;
-        let mime = request.mime_type.trim().to_ascii_lowercase();
-        let Some(ext) = image_ext_for_mime(&mime) else {
-            return Err(PortError::new(
-                PortErrorKind::InvalidInput,
-                format!("unsupported image mimeType '{}'", request.mime_type),
-            ));
-        };
-        let bytes = match &request.source {
-            LocalImageSource::Base64 { base64 } => decode_base64_payload(base64)?,
+        let (source_path, bytes) = match &request.source {
+            LocalImageSource::Base64 { base64 } => (None, decode_base64_payload(base64)?),
             LocalImageSource::Path { path } => {
                 let (_, data) = read_regular_file(path, SESSION_IMAGE_MAX_SIZE_BYTES, false)?;
-                data
+                (Some(path.as_path()), data)
             }
         };
+        let mime =
+            SessionImageMime::validate_for_upload(&bytes, source_path, Some(&request.mime_type))?;
+        let ext = mime.canonical_ext();
+        let mime_str = mime.as_str().to_string();
         let size_bytes = bytes.len() as u64;
         if size_bytes == 0 || size_bytes > SESSION_IMAGE_MAX_SIZE_BYTES {
             return Err(PortError::new(
@@ -355,7 +337,7 @@ impl SessionAttachmentPort for LocalSessionAttachmentStore {
             transport: "local".to_string(),
             machine_id: self.machine_id.clone(),
             local_image_id: safe_image_id,
-            mime_type: mime,
+            mime_type: mime_str,
             file_name: Some(file_name),
             size_bytes,
             width: None,
@@ -404,7 +386,8 @@ impl SessionAttachmentPort for LocalSessionAttachmentStore {
             let Ok(canonical_images_dir) = fs::canonicalize(&images_dir) else {
                 continue;
             };
-            for (_, ext) in ALLOWED_IMAGE_MIME_TYPES {
+            for allowed_mime in SessionImageMime::ALL {
+                let ext = allowed_mime.canonical_ext();
                 let candidate = images_dir.join(format!("{safe_image_id}.{ext}"));
                 if candidate.is_file() {
                     let canonical = fs::canonicalize(&candidate)
@@ -957,25 +940,17 @@ fn materialize_effective_turn_attachments_blocking(
                     .and_then(Value::as_str)
                     .map(str::trim)
                     .filter(|s| !s.is_empty());
-                let mut inlined = false;
-                if !workspace_encrypted
+                let downloaded_bytes = if !workspace_encrypted
                     && !image_id.is_empty()
                     && let Some(cloud) = uploader
                 {
                     let dl_sid = storage_sid
                         .map(|s| SessionId(s.to_string()))
                         .unwrap_or_else(|| current_sid.clone());
-                    if let Ok(bytes) =
-                        cloud.download_session_image_bytes(workspace_id, &dl_sid, image_id)
-                        && !bytes.is_empty()
-                    {
-                        let mut cloned = block.clone();
-                        if let Some(obj) = cloned.as_object_mut() {
-                            obj.insert("data".to_string(), Value::String(STANDARD.encode(&bytes)));
-                        }
-                        out_blocks.push(cloned);
-                        inlined = true;
-                    }
+                    cloud
+                        .download_session_image_bytes(workspace_id, &dl_sid, image_id)
+                        .ok()
+                        .filter(|b| !b.is_empty())
                 } else if workspace_encrypted
                     && let Some(ctrl) = e2ee_control
                     && let Some(manifest) = block.get("encryption").filter(|v| v.is_object())
@@ -997,23 +972,31 @@ fn materialize_effective_turn_attachments_blocking(
                     {
                         let read_res = fs::read(&tmp_path);
                         fs::remove_file(&tmp_path).log_warn_if_err("e2ee_image_tmp_cleanup");
-                        if let Ok(bytes) = read_res
-                            && !bytes.is_empty()
-                        {
-                            let mut cloned = block.clone();
-                            if let Some(obj) = cloned.as_object_mut() {
-                                obj.insert(
-                                    "data".to_string(),
-                                    Value::String(STANDARD.encode(&bytes)),
-                                );
-                            }
-                            out_blocks.push(cloned);
-                            inlined = true;
+                        read_res.ok().filter(|b| !b.is_empty())
+                    } else {
+                        if tmp_path.exists() {
+                            fs::remove_file(&tmp_path).log_warn_if_err("e2ee_image_tmp_cleanup");
                         }
-                    } else if tmp_path.exists() {
-                        fs::remove_file(&tmp_path).log_warn_if_err("e2ee_image_tmp_cleanup");
+                        None
                     }
-                }
+                } else {
+                    None
+                };
+                let inlined = if let Some(bytes) = downloaded_bytes {
+                    let mut cloned = block.clone();
+                    if let Some(obj) = cloned.as_object_mut() {
+                        let resolved_mime = SessionImageMime::heal_from_bytes(
+                            &bytes,
+                            obj.get("mimeType").and_then(Value::as_str),
+                        );
+                        obj.insert("mimeType".to_string(), Value::String(resolved_mime));
+                        obj.insert("data".to_string(), Value::String(STANDARD.encode(&bytes)));
+                    }
+                    out_blocks.push(cloned);
+                    true
+                } else {
+                    false
+                };
                 if !inlined {
                     let name = block
                         .get("fileName")

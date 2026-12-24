@@ -167,7 +167,9 @@ test('06.1 session/image-prepare-local, session/image-resolve-local, session/att
 });
 
 test('06.2 End-to-end prompt dispatch delivers locally prepared image block to ACP session/prompt', async () => {
-  const daemon = await startDaemon();
+  const traceDir = fs.mkdtempSync('/tmp/lp-img-trace-');
+  const promptLog = path.join(traceDir, 'prompts.jsonl');
+  const daemon = await startDaemon({ extraEnv: { PARITY_ACP_PROMPT_LOG_PATH: promptLog } });
   const dp = await daemon.connectDataPlane();
   try {
     const mid = daemon.machineId;
@@ -187,19 +189,20 @@ test('06.2 End-to-end prompt dispatch delivers locally prepared image block to A
 
     const sid = crypto.randomUUID();
     const imageId = crypto.randomUUID();
-    const pngBytes = createTinyPngBuffer();
+    const jpegBytes = Buffer.from('ffd8ffe000104a4649460001', 'hex');
     const prep = await daemon.sessionControl({
       type: 'session/image-prepare-local',
       machineId: mid,
       workspaceId: wsId,
       sessionId: sid,
       imageId,
-      source: { base64: pngBytes.toString('base64') },
-      fileName: 'screenshot.png',
+      source: { base64: jpegBytes.toString('base64') },
+      fileName: 'qq.png',
       mimeType: 'image/png',
     });
     assert.equal(prep.final.success, true, JSON.stringify(prep.final));
     const preparedImage = prep.final.image;
+    assert.equal(preparedImage.mimeType, 'image/jpeg');
 
     const roomId = `session-${sid}`;
     const sessionRoom = { scope: 'doc' as const, docId: roomId };
@@ -208,7 +211,8 @@ test('06.2 End-to-end prompt dispatch delivers locally prepared image block to A
 
     const doc = new LoroDoc();
     const turnId = 'turn-img-1';
-    const imageBlock = { type: 'image', ...preparedImage };
+    // Simulate a legacy stored turn whose declared mimeType is still stale `image/png`.
+    const imageBlock = { type: 'image', ...preparedImage, mimeType: 'image/png' };
     appendSessionUserTurn(doc, sid, turnId, 'Inspect attached screenshot', {
       userId: daemon.userId,
       modelId: 'v2-pro',
@@ -278,9 +282,18 @@ test('06.2 End-to-end prompt dispatch delivers locally prepared image block to A
       replyText.includes('images=1'),
       `expected ACP prompt to receive images=1, got: ${replyText}`
     );
+    const traced = fs
+      .readFileSync(promptLog, 'utf8')
+      .trim()
+      .split('\n')
+      .filter(Boolean)
+      .map((line) => JSON.parse(line));
+    const tracedImage = traced.flatMap((entry: any) => entry.blocks ?? []).find((b: any) => b.type === 'image');
+    assert.equal(tracedImage?.mimeType, 'image/jpeg');
   } finally {
     dp.close();
     await daemon.stop();
+    fs.rmSync(traceDir, { recursive: true, force: true });
   }
 });
 

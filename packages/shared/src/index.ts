@@ -43,6 +43,18 @@ export * from './acp-startup-budget';
 export * from './image-file-types';
 export * from './custom-acp-command';
 export * from './session-image';
+export {
+  inspectSessionImageBytes,
+  parseAllowedSessionImageMimeType,
+  renameSessionImageFileNameForMime,
+  resolveSessionImageMimeType,
+  SESSION_IMAGE_CANONICAL_EXTENSION_BY_MIME,
+  SESSION_IMAGE_MIME_TYPE_BY_EXTENSION,
+  SESSION_IMAGE_SNIFF_MAX_BYTES,
+  type AllowedSessionImageMimeType,
+  type SessionImageInspection,
+  type UnsupportedRasterImageMimeType,
+} from './image-sniff';
 export * from './avatar';
 export * from './community';
 export * from './session-file';

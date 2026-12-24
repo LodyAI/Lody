@@ -121,7 +121,12 @@ permission responses (`outcome.e2eeIntent`, kind `4`) verify at execution.
 - `planSessionImageCompression` keeps screenshots, PNG, WebP, transparent,
   animated, and long (`>= 3:1`) images lossless at original dimensions (`supportsTrueLossless`
   only for verified bit-exact encoders, never browser Canvas WebP) and routes
-  oversized protected or animated inputs to `fallback-file`.
+  oversized protected or animated inputs above `SESSION_IMAGE_PROMPT_MAX_RAW_BYTES`
+  (`3.75 MiB` raw / `5 MiB` Base64) to `fallback-file`, while keeping
+  `SESSION_IMAGE_MAX_SIZE_BYTES` at `5 MiB` for storage/wire compatibility.
+  Keep `image-sniff.ts` and Rust `lody-ports::image_sniff` aligned: bytes win
+  over declared MIME, non-images/disallowed rasters fail or degrade, and
+  unrecognized bytes preserve normalized hints.
 - ACP extension dictionaries retain declared `_meta`/extension keys; closed
   execution configuration still selects declared fields.
 - `resolveSessionAcpTargetId` never returns `pendingAcpFork` (prevents resume/archive hijacking parent threads); use `resolveForkableAcpOrigin` for native fork and `resolveSessionAcpIdentity` for dispatch mode.

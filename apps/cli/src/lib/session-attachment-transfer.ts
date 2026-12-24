@@ -23,22 +23,26 @@ import {
   getSessionFileMultipartCompleteApiPath,
   getSessionFilePartCount,
   inferSessionFileMimeType,
+  inspectSessionImageBytes,
+  renameSessionImageFileNameForMime,
   shouldUseSingleShotUpload,
   isTextPreviewable,
   SESSION_FILE_MAX_SIZE_BYTES,
   SESSION_FILE_PART_SIZE_BYTES,
   SESSION_FILE_PREVIEW_SNIFF_BYTES,
-  SESSION_IMAGE_ALLOWED_MIME_TYPES,
   SESSION_IMAGE_MAX_SIZE_BYTES,
+  SESSION_IMAGE_MIME_TYPE_BY_EXTENSION,
+  type AllowedSessionImageMimeType,
   type WorkspaceId,
   type SessionId,
   type SessionImageUploadResponse,
   type SessionFilePayload,
 } from '@lody/shared';
+import { readRegularFileBytes } from './regular-file-read';
 export type UploadableImageFile = {
   absolutePath: string;
   fileName: string;
-  mimeType: string;
+  mimeType: AllowedSessionImageMimeType;
   sizeBytes: number;
   // Bytes are read inside the validation function while the file is open with
   // O_NOFOLLOW. Carrying them to upload avoids a second `readFile` that would
@@ -74,17 +78,6 @@ const MultipartPartResponseSchema = z.object({
   etag: z.string().min(1),
 });
 
-const SESSION_IMAGE_MIME_TYPE_BY_EXTENSION: Record<
-  string,
-  (typeof SESSION_IMAGE_ALLOWED_MIME_TYPES)[number]
-> = {
-  png: 'image/png',
-  jpg: 'image/jpeg',
-  jpeg: 'image/jpeg',
-  webp: 'image/webp',
-  gif: 'image/gif',
-};
-
 /** Byte transport only. Never appends history or dispatches a turn. */
 export class SessionAttachmentTransfer {
   constructor(
@@ -108,59 +101,47 @@ export class SessionAttachmentTransfer {
     }
 
     const absolutePath = path.resolve(trimmed);
-    // O_NOFOLLOW makes the open() fail with ELOOP if the final path component is a
-    // symlink. We then fstat / read through the same fd, so an attacker who swaps
-    // the file after validation cannot redirect us at a different inode.
-    let handle: fs.promises.FileHandle;
-    try {
-      handle = await fs.promises.open(
-        absolutePath,
-        fs.constants.O_RDONLY | fs.constants.O_NOFOLLOW | (fs.constants.O_NONBLOCK ?? 0)
-      );
-    } catch (error) {
-      const code = (error as NodeJS.ErrnoException | undefined)?.code;
-      if (code === 'ELOOP') {
-        throw new Error(`Image path must not be a symlink: ${filePath}`, { cause: error });
-      }
-      throw new Error(`Image file not found: ${filePath}`, { cause: error });
+    // O_NOFOLLOW + fstat/read through the same fd prevents symlink swap TOCTOU.
+    const { bytes, sizeBytes } = await readRegularFileBytes(absolutePath, {
+      maxBytes: SESSION_IMAGE_MAX_SIZE_BYTES,
+      noFollow: true,
+      label: 'Image',
+      symlinkError: `Image path must not be a symlink: ${filePath}`,
+      notFileError: `Image path is not a file: ${filePath}`,
+      emptyError: `Image is empty: ${filePath}`,
+      tooLargeError: () =>
+        `Image must be <= ${Math.floor(SESSION_IMAGE_MAX_SIZE_BYTES / (1024 * 1024))}MB: ${filePath}`,
+      openError: (error) => new Error(`Image file not found: ${filePath}`, { cause: error }),
+    });
+
+    const rawFileName = path.basename(absolutePath);
+    const extension = path.extname(rawFileName).slice(1).trim().toLowerCase();
+    const inspection = inspectSessionImageBytes(bytes);
+    if (inspection.kind === 'non-image') {
+      throw new Error(`Unsupported image file content: ${rawFileName}`);
     }
-
-    try {
-      const stat = await handle.stat();
-
-      if (!stat.isFile()) {
-        throw new Error(`Image path is not a file: ${filePath}`);
-      }
-
-      if (stat.size <= 0) {
-        throw new Error(`Image is empty: ${filePath}`);
-      }
-
-      if (stat.size > SESSION_IMAGE_MAX_SIZE_BYTES) {
-        throw new Error(
-          `Image must be <= ${Math.floor(SESSION_IMAGE_MAX_SIZE_BYTES / (1024 * 1024))}MB: ${filePath}`
-        );
-      }
-
-      const fileName = path.basename(absolutePath);
-      const extension = path.extname(fileName).slice(1).trim().toLowerCase();
-      const mimeType = SESSION_IMAGE_MIME_TYPE_BY_EXTENSION[extension];
-      if (!mimeType) {
-        throw new Error(`Unsupported image file extension: ${fileName}`);
-      }
-
-      const bytes = await handle.readFile();
-
-      return {
-        absolutePath,
-        fileName,
-        mimeType,
-        sizeBytes: stat.size,
-        bytes,
-      };
-    } finally {
-      await handle.close();
+    if (inspection.kind === 'unsupported-image') {
+      throw new Error(`Unsupported image format (${inspection.mimeType}): ${rawFileName}`);
     }
+    const mimeType =
+      inspection.kind === 'allowed'
+        ? inspection.mimeType
+        : SESSION_IMAGE_MIME_TYPE_BY_EXTENSION[extension];
+    if (!mimeType) {
+      throw new Error(`Unsupported image file extension: ${rawFileName}`);
+    }
+    const fileName =
+      inspection.kind === 'allowed'
+        ? renameSessionImageFileNameForMime(rawFileName, mimeType)
+        : rawFileName;
+
+    return {
+      absolutePath,
+      fileName,
+      mimeType,
+      sizeBytes,
+      bytes,
+    };
   }
 
   async uploadSessionImageFile(args: {
@@ -169,18 +150,34 @@ export class SessionAttachmentTransfer {
     file: UploadableImageFile;
     signal?: AbortSignal;
   }): Promise<UploadedSessionImage> {
+    const inspection = inspectSessionImageBytes(args.file.bytes);
+    if (inspection.kind === 'non-image') {
+      throw new Error(`Unsupported image file content: ${args.file.fileName}`);
+    }
+    if (inspection.kind === 'unsupported-image') {
+      throw new Error(`Unsupported image format (${inspection.mimeType}): ${args.file.fileName}`);
+    }
+    const uploadFile: UploadableImageFile =
+      inspection.kind === 'allowed'
+        ? {
+            ...args.file,
+            mimeType: inspection.mimeType,
+            fileName: renameSessionImageFileNameForMime(args.file.fileName, inspection.mimeType),
+          }
+        : args.file;
+    const uploadArgs = { ...args, file: uploadFile };
     if (this.encrypted) {
       const result = await this.uploadProtected({
-        ...args,
+        ...uploadArgs,
         kind: 'image',
         read: async (offset, length) =>
-          new Uint8Array(args.file.bytes.subarray(offset, offset + length)),
+          new Uint8Array(uploadFile.bytes.subarray(offset, offset + length)),
       });
       return {
         imageId: result.encryption.parts[0] ?? '',
-        fileName: args.file.fileName,
-        mimeType: args.file.mimeType,
-        sizeBytes: args.file.sizeBytes,
+        fileName: uploadFile.fileName,
+        mimeType: uploadFile.mimeType,
+        sizeBytes: uploadFile.sizeBytes,
         encryption: result.encryption,
         downloadUrl: result.downloadUrl,
       };
@@ -193,9 +190,9 @@ export class SessionAttachmentTransfer {
 
     const formData = new FormData();
     formData.set('sessionId', args.sessionId);
-    const fileBytes = new Uint8Array(args.file.bytes.byteLength);
-    fileBytes.set(args.file.bytes);
-    formData.set('file', new Blob([fileBytes], { type: args.file.mimeType }), args.file.fileName);
+    const fileBytes = new Uint8Array(uploadFile.bytes.byteLength);
+    fileBytes.set(uploadFile.bytes);
+    formData.set('file', new Blob([fileBytes], { type: uploadFile.mimeType }), uploadFile.fileName);
 
     const response = await fetch(uploadUrl, {
       method: 'POST',

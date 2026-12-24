@@ -1,5 +1,5 @@
 import { describe, expect, it, vi } from 'vitest';
-import { SESSION_IMAGE_MAX_SIZE_BYTES } from '@lody/shared';
+import { SESSION_IMAGE_PROMPT_MAX_RAW_BYTES } from '@lody/shared';
 import { compressSessionImage, type SessionImageCodec } from '../src/lib/session-image-compression';
 import { validateSessionImageDraftFile } from '../src/lib/session-image-upload';
 
@@ -58,8 +58,8 @@ describe('compressSessionImage', () => {
     expect(encodeLossy).not.toHaveBeenCalled();
   });
 
-  it('falls back to intact file for oversized PNGs when no lossless encoder or lossless still exceeds 5 MiB', async () => {
-    const oversized = makeFile(SESSION_IMAGE_MAX_SIZE_BYTES + 1024, '4k-ui.png', 'image/png');
+  it('falls back to intact file for oversized PNGs when no lossless encoder or lossless still exceeds Base64 cap', async () => {
+    const oversized = makeFile(SESSION_IMAGE_PROMPT_MAX_RAW_BYTES + 1024, '4k-ui.png', 'image/png');
     const noLosslessCodec: SessionImageCodec = {
       measure: vi.fn(),
       encodeLossy: vi.fn(),
@@ -72,7 +72,7 @@ describe('compressSessionImage', () => {
       measure: vi.fn(async () => ({ width: 3840, height: 2160 })),
       encodeLossless: vi.fn(
         async () =>
-          new Blob([new Uint8Array(SESSION_IMAGE_MAX_SIZE_BYTES + 1)], { type: 'image/webp' })
+          new Blob([new Uint8Array(SESSION_IMAGE_PROMPT_MAX_RAW_BYTES + 1)], { type: 'image/webp' })
       ),
       encodeLossy: vi.fn(),
     };
@@ -103,7 +103,7 @@ describe('compressSessionImage', () => {
       file: animWebp,
     });
 
-    const bigGif = makeFile(SESSION_IMAGE_MAX_SIZE_BYTES + 1, 'big.gif', 'image/gif');
+    const bigGif = makeFile(SESSION_IMAGE_PROMPT_MAX_RAW_BYTES + 1, 'big.gif', 'image/gif');
     expect(await compressSessionImage(bigGif, { codec })).toEqual({
       kind: 'fallback-file',
       file: bigGif,
@@ -150,9 +150,12 @@ describe('compressSessionImage', () => {
       encodeLossy: vi.fn(async (_blob, target) => {
         attempts.push({ width: target.width, height: target.height, quality: target.quality });
         const fits = target.width < 1600;
-        return new Blob([new Uint8Array(fits ? 2_000_000 : SESSION_IMAGE_MAX_SIZE_BYTES + 10)], {
-          type: 'image/webp',
-        });
+        return new Blob(
+          [new Uint8Array(fits ? 2_000_000 : SESSION_IMAGE_PROMPT_MAX_RAW_BYTES + 10)],
+          {
+            type: 'image/webp',
+          }
+        );
       }),
     };
 
@@ -180,6 +183,76 @@ describe('compressSessionImage', () => {
     await expect(
       compressSessionImage(photo, { codec, signal: controller.signal })
     ).rejects.toMatchObject({ name: 'AbortError' });
+  });
+
+  it('sniffs JPEG bytes mislabeled as PNG (QQ paste), canonicalizes MIME/name, and compresses oversize photos', async () => {
+    const jpegBytes = new Uint8Array(4_200_000);
+    jpegBytes.set([0xff, 0xd8, 0xff, 0xe0, 0x00, 0x10, 0x4a, 0x46, 0x49, 0x46, 0x00, 0x01]);
+    const qqFile = makeFile(jpegBytes, 'image.png', 'image/png');
+    const codec: SessionImageCodec = {
+      measure: vi.fn(async (blob) => {
+        expect(blob.type).toBe('image/jpeg');
+        return { width: 3200, height: 2400, hasAlpha: false };
+      }),
+      encodeLossy: vi.fn(async () => new Blob([new Uint8Array(400_000)], { type: 'image/jpeg' })),
+    };
+
+    const result = await compressSessionImage(qqFile, { codec });
+    expect(result.kind).toBe('compressed');
+    if (result.kind !== 'compressed') return;
+    expect(result.file.type).toBe('image/jpeg');
+    expect(result.file.name).toBe('image.jpg');
+    expect(result.file.size).toBe(400_000);
+  });
+
+  it('transcodes or degrades BMP bytes mislabeled as PNG (Wayland WeChat paste)', async () => {
+    const bmpBytes = new Uint8Array(64);
+    bmpBytes[0] = 0x42;
+    bmpBytes[1] = 0x4d;
+    bmpBytes[14] = 40;
+    const bmpFile = makeFile(bmpBytes, 'wechat.png', 'image/png');
+    const failingCodec: SessionImageCodec = {
+      measure: vi.fn(async () => {
+        throw new Error('decode unavailable');
+      }),
+      encodeLossy: vi.fn(),
+    };
+    expect(await compressSessionImage(bmpFile, { codec: failingCodec })).toEqual({
+      kind: 'fallback-file',
+      file: bmpFile,
+      reason: 'unsupported-type',
+    });
+
+    const transcodeCodec: SessionImageCodec = {
+      measure: vi.fn(async () => ({ width: 400, height: 300, hasAlpha: false })),
+      encodeLossy: vi.fn(async () => new Blob([new Uint8Array(12_000)], { type: 'image/jpeg' })),
+    };
+    const transcoded = await compressSessionImage(bmpFile, { codec: transcodeCodec });
+    expect(transcoded.kind).toBe('compressed');
+    if (transcoded.kind !== 'compressed') return;
+    expect(transcoded.file.type).toBe('image/jpeg');
+    expect(transcoded.file.name).toBe('wechat.jpg');
+  });
+
+  it('degrades disguised SVG and PDF payloads declared as image/png without decoding', async () => {
+    const enc = new TextEncoder();
+    const codec: SessionImageCodec = {
+      measure: vi.fn(),
+      encodeLossy: vi.fn(),
+    };
+    const svg = makeFile(enc.encode('<svg xmlns="http://www.w3.org/2000/svg"></svg>'), 'a.png', 'image/png');
+    const pdf = makeFile(enc.encode('%PDF-1.7 fake'), 'b.png', 'image/png');
+    expect(await compressSessionImage(svg, { codec })).toEqual({
+      kind: 'fallback-file',
+      file: svg,
+      reason: 'unsupported-type',
+    });
+    expect(await compressSessionImage(pdf, { codec })).toEqual({
+      kind: 'fallback-file',
+      file: pdf,
+      reason: 'unsupported-type',
+    });
+    expect(codec.measure).not.toHaveBeenCalled();
   });
 });
 

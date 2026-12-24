@@ -53,6 +53,7 @@ import {
 import { resolveTodayAsset, storeTodayAsset } from './today/today-asset-store';
 import {
   prepareLocalAttachment,
+  readLocalImageAttachment,
   resolveLocalAttachment,
   downloadLocalAttachment,
 } from './session-local-attachments';
@@ -3229,28 +3230,36 @@ export class MessageHandler {
       if (block.type === 'local_attachment') {
         if (this.encryptedAttachments || args.requesterUserId !== this.userId)
           throw new Error('Local attachment paths require the machine owner');
-        const resolved = await resolveLocalAttachment(block, this.machineId);
         const primary: ContentBlock[] = [];
+        let resolvedPath: string;
+        let resolvedSizeBytes: number;
+        let resolvedMimeType = block.mimeType;
         if (block.kind === 'image') {
-          if (resolved.sizeBytes > 20 * 1024 * 1024)
-            throw new Error('Local image exceeds image input limit');
+          const local = await readLocalImageAttachment(block, this.machineId);
+          resolvedPath = local.path;
+          resolvedSizeBytes = local.sizeBytes;
+          resolvedMimeType = local.mimeType;
           const imageBlock: ContentBlock = {
             type: 'image',
-            mimeType: block.mimeType,
-            data: (await fs.promises.readFile(resolved.path)).toString('base64'),
+            mimeType: resolvedMimeType,
+            data: local.bytes.toString('base64'),
           };
           localAttachmentBlocks.push(imageBlock);
           primary.push(imageBlock);
+        } else {
+          const resolved = await resolveLocalAttachment(block, this.machineId);
+          resolvedPath = resolved.path;
+          resolvedSizeBytes = resolved.sizeBytes;
         }
         const linkBlock: ContentBlock = {
           type: 'resource_link',
-          uri: pathToFileURL(resolved.path).href,
+          uri: pathToFileURL(resolvedPath).href,
           name: block.fileName,
-          mimeType: block.mimeType,
-          size: resolved.sizeBytes,
+          mimeType: resolvedMimeType,
+          size: resolvedSizeBytes,
         };
         const forkedConversation = isForkedConversationBlock(block)
-          ? await readForkedConversationPromptText(resolved.path)
+          ? await readForkedConversationPromptText(resolvedPath)
           : undefined;
         const contentBlock: ContentBlock = forkedConversation
           ? { type: 'text', text: forkedConversation }

@@ -1,12 +1,28 @@
 import {
+  inspectSessionImageBytes,
+  parseAllowedSessionImageMimeType,
   planSessionImageCompression,
-  SESSION_IMAGE_ALLOWED_MIME_TYPES,
-  SESSION_IMAGE_MAX_SIZE_BYTES,
+  renameSessionImageFileNameForMime,
+  SESSION_IMAGE_PROMPT_MAX_RAW_BYTES,
+  SESSION_IMAGE_SNIFF_MAX_BYTES,
+  type AllowedSessionImageMimeType,
   type SessionImageCompressionPlan,
   type SessionImageFallbackReason,
 } from '@lody/shared';
+import { validateSessionImageFile } from './session-image-upload';
 
-type AllowedMime = (typeof SESSION_IMAGE_ALLOWED_MIME_TYPES)[number];
+declare const canonicalSessionImageBrand: unique symbol;
+
+/**
+ * Branded image file whose header bytes, MIME type, canonical filename extension,
+ * and upload size ceiling have been reconciled and validated before upload or
+ * Electron local handoff. Note: branding does not protect against disk TOCTOU;
+ * CLI/daemon boundaries still sniff bytes independently.
+ */
+export type CanonicalSessionImageFile = File & {
+  readonly [canonicalSessionImageBrand]: true;
+  readonly type: AllowedSessionImageMimeType;
+};
 
 export type SessionImageCodec = {
   /** Intrinsic pixel dimensions after applying EXIF orientation; `hasAlpha` checked for non-JPEG formats. */
@@ -34,115 +50,13 @@ export type SessionImageCodec = {
 };
 
 export type CompressedSessionImageResult =
-  | { kind: 'kept'; file: File; width?: number; height?: number }
-  | { kind: 'compressed'; file: File; width: number; height: number }
+  | { kind: 'kept'; file: CanonicalSessionImageFile; width?: number; height?: number }
+  | { kind: 'compressed'; file: CanonicalSessionImageFile; width: number; height: number }
   | { kind: 'fallback-file'; file: File; reason: SessionImageFallbackReason };
 
 const SCALE_STEP = 0.85;
 const MIN_SIDE = 64;
-const ANIMATION_SNIFF_BYTES = 64 * 1024;
 const ALPHA_SAMPLE_MAX_SIDE = 256;
-
-const allowedMimeSet: ReadonlySet<string> = new Set(SESSION_IMAGE_ALLOWED_MIME_TYPES);
-
-/** First entry is the canonical extension; remaining entries are accepted aliases. */
-const EXTENSIONS_BY_MIME: Record<AllowedMime, readonly [string, ...string[]]> = {
-  'image/webp': ['webp'],
-  'image/jpeg': ['jpg', 'jpeg'],
-  'image/png': ['png'],
-  'image/gif': ['gif'],
-};
-
-const isAllowedMime = (mime: string): mime is AllowedMime => allowedMimeSet.has(mime);
-
-const renameImageFileForMime = (fileName: string, mimeType: string): string => {
-  const normalizedMime = mimeType.trim().toLowerCase();
-  if (!isAllowedMime(normalizedMime)) return fileName;
-  const extensions = EXTENSIONS_BY_MIME[normalizedMime];
-  const targetExt = extensions[0];
-
-  const trimmed = fileName.trim();
-  if (!trimmed) return `image.${targetExt}`;
-
-  const dotIndex = trimmed.lastIndexOf('.');
-  if (dotIndex > 0 && dotIndex < trimmed.length - 1) {
-    const currentExt = trimmed.slice(dotIndex + 1).toLowerCase();
-    if (extensions.includes(currentExt)) return trimmed;
-    return `${trimmed.slice(0, dotIndex)}.${targetExt}`;
-  }
-  return `${trimmed}.${targetExt}`;
-};
-
-const matchesAscii = (bytes: Uint8Array, offset: number, ascii: string): boolean => {
-  if (offset < 0 || offset + ascii.length > bytes.length) return false;
-  for (let i = 0; i < ascii.length; i += 1) {
-    if (bytes[offset + i] !== ascii.charCodeAt(i)) return false;
-  }
-  return true;
-};
-
-const readUint32BE = (bytes: Uint8Array, offset: number): number =>
-  ((bytes[offset]! << 24) |
-    (bytes[offset + 1]! << 16) |
-    (bytes[offset + 2]! << 8) |
-    bytes[offset + 3]!) >>>
-  0;
-
-const readUint32LE = (bytes: Uint8Array, offset: number): number =>
-  (bytes[offset]! |
-    (bytes[offset + 1]! << 8) |
-    (bytes[offset + 2]! << 16) |
-    (bytes[offset + 3]! << 24)) >>>
-  0;
-
-/**
- * Sniff container headers for multi-frame animation (GIF, animated WebP, APNG)
- * so animated images are never flattened to a single frame.
- */
-const isAnimatedImageBytes = (bytes: Uint8Array, mimeType: string): boolean => {
-  const mime = mimeType.trim().toLowerCase();
-  if (mime === 'image/gif') return true;
-
-  if (bytes.length >= 12 && matchesAscii(bytes, 0, 'RIFF') && matchesAscii(bytes, 8, 'WEBP')) {
-    let offset = 12;
-    while (offset + 8 <= bytes.length) {
-      const chunkSize = readUint32LE(bytes, offset + 4);
-      if (matchesAscii(bytes, offset, 'VP8X') && offset + 9 <= bytes.length) {
-        if ((bytes[offset + 8]! & 0x02) !== 0) return true;
-      } else if (matchesAscii(bytes, offset, 'ANIM')) {
-        return true;
-      }
-      const step = 8 + chunkSize + (chunkSize & 1);
-      if (step <= 8) break;
-      offset += step;
-    }
-    return false;
-  }
-
-  if (
-    bytes.length >= 8 &&
-    bytes[0] === 0x89 &&
-    bytes[1] === 0x50 &&
-    bytes[2] === 0x4e &&
-    bytes[3] === 0x47 &&
-    bytes[4] === 0x0d &&
-    bytes[5] === 0x0a &&
-    bytes[6] === 0x1a &&
-    bytes[7] === 0x0a
-  ) {
-    let offset = 8;
-    while (offset + 8 <= bytes.length) {
-      const chunkLength = readUint32BE(bytes, offset);
-      if (matchesAscii(bytes, offset + 4, 'acTL')) return true;
-      if (matchesAscii(bytes, offset + 4, 'IDAT')) return false;
-      const step = 12 + chunkLength;
-      if (step < 12) break;
-      offset += step;
-    }
-  }
-
-  return false;
-};
 
 const createCanvas = (width: number, height: number): OffscreenCanvas | HTMLCanvasElement => {
   if (typeof OffscreenCanvas !== 'undefined') return new OffscreenCanvas(width, height);
@@ -164,7 +78,7 @@ const browserSessionImageCodec: SessionImageCodec = {
     const bitmap = await createImageBitmap(blob, orientation);
     try {
       const size = { width: bitmap.width, height: bitmap.height };
-      if (blob.type.trim().toLowerCase() === 'image/jpeg') {
+      if (parseAllowedSessionImageMimeType(blob.type) === 'image/jpeg') {
         return { ...size, hasAlpha: false };
       }
       const scale = Math.min(1, ALPHA_SAMPLE_MAX_SIDE / Math.max(size.width, size.height));
@@ -224,7 +138,7 @@ const browserSessionImageCodec: SessionImageCodec = {
 
 const isWithinSizeLimit = (blob: Blob | null | undefined, maxBytes: number): blob is Blob =>
   Boolean(
-    blob && blob.size > 0 && blob.size <= maxBytes && isAllowedMime(blob.type.trim().toLowerCase())
+    blob && blob.size > 0 && blob.size <= maxBytes && parseAllowedSessionImageMimeType(blob.type)
   );
 
 const meetsCompressionTarget = (
@@ -233,12 +147,48 @@ const meetsCompressionTarget = (
   plan: { originalValid: boolean; minSaving: number }
 ): boolean => !plan.originalValid || blob.size <= originalBytes * (1 - plan.minSaving);
 
-const buildCompressedFile = (source: File, blob: Blob): File => {
-  const mimeType = blob.type.trim().toLowerCase();
-  return new File([blob], renameImageFileForMime(source.name, mimeType), {
+const canonicalizeFileForAllowedMime = (
+  source: File,
+  mimeType: AllowedSessionImageMimeType
+): File => {
+  const nextName = renameSessionImageFileNameForMime(source.name, mimeType);
+  if (source.type === mimeType && nextName === source.name) {
+    return source;
+  }
+  return new File([source], nextName, {
     type: mimeType,
     lastModified: source.lastModified,
   });
+};
+
+const buildCompressedFile = (source: File, blob: Blob): CanonicalSessionImageFile => {
+  const mimeType = parseAllowedSessionImageMimeType(blob.type);
+  if (!mimeType) {
+    throw new Error(`Unsupported encoded image type: ${blob.type || 'unknown'}`);
+  }
+  const file = new File([blob], renameSessionImageFileNameForMime(source.name, mimeType), {
+    type: mimeType,
+    lastModified: source.lastModified,
+  });
+  return file as CanonicalSessionImageFile;
+};
+
+const brandOrFallback = (
+  rawFile: File,
+  workingFile: File,
+  dimensions?: { width: number; height: number },
+  kind: 'kept' | 'compressed' = 'kept'
+): CompressedSessionImageResult => {
+  if (validateSessionImageFile(workingFile)) {
+    return { kind: 'fallback-file', file: rawFile, reason: 'unsupported-type' };
+  }
+  const branded = workingFile as CanonicalSessionImageFile;
+  if (kind === 'compressed' && dimensions) {
+    return { kind: 'compressed', file: branded, width: dimensions.width, height: dimensions.height };
+  }
+  return dimensions
+    ? { kind: 'kept', file: branded, width: dimensions.width, height: dimensions.height }
+    : { kind: 'kept', file: branded };
 };
 
 /**
@@ -246,40 +196,42 @@ const buildCompressedFile = (source: File, blob: Blob): File => {
  * so screenshots, transparent assets, and long graphics can never be lossy-encoded.
  */
 async function executeLosslessPlan(
-  file: File,
+  rawFile: File,
+  workingFile: File,
   plan: Extract<SessionImageCompressionPlan, { action: 'lossless-only' }>,
   encodeLossless: NonNullable<SessionImageCodec['encodeLossless']>,
   signal?: AbortSignal
 ): Promise<CompressedSessionImageResult> {
   try {
-    const encoded = await encodeLossless(file);
+    const encoded = await encodeLossless(workingFile);
     signal?.throwIfAborted();
     if (
       isWithinSizeLimit(encoded, plan.maxBytes) &&
-      meetsCompressionTarget(encoded, file.size, plan)
+      meetsCompressionTarget(encoded, workingFile.size, plan)
     ) {
-      return {
-        kind: 'compressed',
-        file: buildCompressedFile(file, encoded),
-        width: plan.width,
-        height: plan.height,
-      };
+      return brandOrFallback(
+        rawFile,
+        buildCompressedFile(workingFile, encoded),
+        { width: plan.width, height: plan.height },
+        'compressed'
+      );
     }
   } catch {
     signal?.throwIfAborted();
   }
   return plan.originalValid
-    ? { kind: 'kept', file, width: plan.width, height: plan.height }
-    : { kind: 'fallback-file', file, reason: 'screenshot-too-large' };
+    ? brandOrFallback(rawFile, workingFile, { width: plan.width, height: plan.height })
+    : { kind: 'fallback-file', file: rawFile, reason: 'screenshot-too-large' };
 }
 
 /**
  * Ordinary opaque non-long photo executor: tries `[plan.quality, 0.72, plan.minQuality]`
  * at the target size, then monotonically scales down by `0.85x` at `plan.minQuality`
- * only if the encoded photo still exceeds 5 MiB.
+ * only if the encoded photo still exceeds the prompt raw ceiling.
  */
 async function executePhotoCompressionPlan(
-  file: File,
+  rawFile: File,
+  workingFile: File,
   plan: Extract<SessionImageCompressionPlan, { action: 'compress-photo' }>,
   encodeLossy: SessionImageCodec['encodeLossy'],
   measured: { width: number; height: number },
@@ -288,11 +240,11 @@ async function executePhotoCompressionPlan(
   let targetMime: 'image/webp' | 'image/jpeg' = 'image/webp';
 
   const tryEncode = async (width: number, height: number, quality: number): Promise<Blob> => {
-    let encoded = await encodeLossy(file, { width, height, mimeType: targetMime, quality });
+    let encoded = await encodeLossy(workingFile, { width, height, mimeType: targetMime, quality });
     signal?.throwIfAborted();
     if (targetMime === 'image/webp' && encoded.type.trim().toLowerCase() !== 'image/webp') {
       targetMime = 'image/jpeg';
-      encoded = await encodeLossy(file, { width, height, mimeType: targetMime, quality });
+      encoded = await encodeLossy(workingFile, { width, height, mimeType: targetMime, quality });
       signal?.throwIfAborted();
     }
     return encoded;
@@ -304,14 +256,13 @@ async function executePhotoCompressionPlan(
     height: number
   ): CompressedSessionImageResult | null => {
     if (!isWithinSizeLimit(blob, plan.maxBytes)) return null;
-    if (!meetsCompressionTarget(blob, file.size, plan)) {
-      return { kind: 'kept', file, width: measured.width, height: measured.height };
+    if (!meetsCompressionTarget(blob, workingFile.size, plan)) {
+      return brandOrFallback(rawFile, workingFile, measured);
     }
-    return { kind: 'compressed', file: buildCompressedFile(file, blob), width, height };
+    return brandOrFallback(rawFile, buildCompressedFile(workingFile, blob), { width, height }, 'compressed');
   };
 
   try {
-    // Phase 1: quality ladder at target dimensions (never repeats higher quality after scaling).
     const initialQualities = [plan.quality, 0.72, plan.minQuality].filter(
       (q, index, arr) => q <= plan.quality && q >= plan.minQuality && arr.indexOf(q) === index
     );
@@ -324,7 +275,6 @@ async function executePhotoCompressionPlan(
       if (result) return result;
     }
 
-    // Phase 2: monotonic downscale at minimum quality until within 5 MiB.
     let width = plan.width;
     let height = plan.height;
     for (;;) {
@@ -341,17 +291,17 @@ async function executePhotoCompressionPlan(
   }
 
   return plan.originalValid
-    ? { kind: 'kept', file, width: measured.width, height: measured.height }
-    : { kind: 'fallback-file', file, reason: 'original-exceeds-limit' };
+    ? brandOrFallback(rawFile, workingFile, measured)
+    : { kind: 'fallback-file', file: rawFile, reason: 'original-exceeds-limit' };
 }
 
 /**
- * Read up to `ANIMATION_SNIFF_BYTES` from the start of a file, falling back to
- * `FileReader` in environments (such as older WebViews or jsdom) without
+ * Reads up to `SESSION_IMAGE_SNIFF_MAX_BYTES` from the start of a file, falling
+ * back to `FileReader` in environments (such as older WebViews or jsdom) without
  * `Blob.prototype.arrayBuffer`.
  */
 async function readImageHeaderBytes(file: File): Promise<Uint8Array> {
-  const slice = file.slice(0, Math.min(file.size, ANIMATION_SNIFF_BYTES));
+  const slice = file.slice(0, Math.min(file.size, SESSION_IMAGE_SNIFF_MAX_BYTES));
   if (typeof slice.arrayBuffer === 'function') {
     return new Uint8Array(await slice.arrayBuffer());
   }
@@ -370,16 +320,51 @@ async function readImageHeaderBytes(file: File): Promise<Uint8Array> {
 }
 
 /**
+ * Reconciles and validates an image file without compression for direct callers
+ * that bypass `compressSessionImage`, returning a branded `CanonicalSessionImageFile`.
+ */
+export async function prepareSessionImageFile(
+  file: File,
+  options: { signal?: AbortSignal } = {}
+): Promise<CanonicalSessionImageFile> {
+  options.signal?.throwIfAborted();
+  const headerBytes = file.size > 0 ? await readImageHeaderBytes(file) : new Uint8Array(0);
+  options.signal?.throwIfAborted();
+
+  const inspection = inspectSessionImageBytes(headerBytes);
+  if (inspection.kind === 'non-image') {
+    throw new Error('Unsupported image content');
+  }
+  if (inspection.kind === 'unsupported-image') {
+    throw new Error(`Unsupported image type: ${inspection.mimeType}`);
+  }
+  const declaredAllowedMime = parseAllowedSessionImageMimeType(file.type);
+  const canonicalFile =
+    inspection.kind === 'allowed'
+      ? canonicalizeFileForAllowedMime(file, inspection.mimeType)
+      : declaredAllowedMime && file.type !== declaredAllowedMime
+        ? new File([file], file.name, {
+            type: declaredAllowedMime,
+            lastModified: file.lastModified,
+          })
+        : file;
+  const validationError = validateSessionImageFile(canonicalFile);
+  if (validationError) {
+    throw new Error(validationError);
+  }
+  return canonicalFile as CanonicalSessionImageFile;
+}
+
+/**
  * Prepare a chat image attachment before upload or local handoff following the
  * conservative `planSessionImageCompression` policy:
+ * - Reads leading bytes once (`SESSION_IMAGE_SNIFF_MAX_BYTES`) to detect disguised
+ *   non-images, reconcile mismatched allowed rasters, and detect animation.
  * - PNG / WebP / transparent / long screenshots / animated images keep exact
- *   original pixel dimensions and never use lossy encoding; without a verified
- *   true lossless encoder (or when savings are < 15%), original bytes are kept.
- * - Oversized (> 5 MiB) screenshots or animations return `kind: 'fallback-file'`
- *   so the caller preserves them as intact file attachments instead of silently
- *   dropping frames, alpha, or resolution.
- * - Ordinary opaque non-long photos are moderately compressed (`<= 2048px`,
- *   `q=0.82`) and keep original bytes when savings are < 15%.
+ *   original pixel dimensions and never use lossy encoding.
+ * - Oversized (> 5 MiB Base64 / 3.75 MiB raw) screenshots or animations return
+ *   `kind: 'fallback-file'` with the original unbranded `File`.
+ * - Ordinary opaque non-long photos are moderately compressed (`<= 2048px`, `q=0.82`).
  */
 export async function compressSessionImage(
   file: File,
@@ -391,30 +376,46 @@ export async function compressSessionImage(
   const { signal, codec = browserSessionImageCodec } = options;
   signal?.throwIfAborted();
 
-  const mime = file.type.trim().toLowerCase();
   const supportsTrueLossless = typeof codec.encodeLossless === 'function';
+  const headerBytes = file.size > 0 ? await readImageHeaderBytes(file) : new Uint8Array(0);
+  signal?.throwIfAborted();
 
-  let animated = mime === 'image/gif';
-  const canSkipAnimationSniff =
-    animated ||
-    file.size <= 0 ||
-    (!supportsTrueLossless &&
-      (mime === 'image/png' || mime === 'image/webp') &&
-      file.size <= SESSION_IMAGE_MAX_SIZE_BYTES);
-  if (!canSkipAnimationSniff) {
-    const headerBytes = await readImageHeaderBytes(file);
-    signal?.throwIfAborted();
-    animated = isAnimatedImageBytes(headerBytes, mime);
+  const inspection = inspectSessionImageBytes(headerBytes);
+  if (inspection.kind === 'non-image') {
+    return { kind: 'fallback-file', file, reason: 'unsupported-type' };
   }
 
+  const declaredAllowedMime = parseAllowedSessionImageMimeType(file.type);
+  const effectiveMime =
+    inspection.kind === 'allowed' || inspection.kind === 'unsupported-image'
+      ? inspection.mimeType
+      : (declaredAllowedMime ?? file.type.trim().toLowerCase());
+  const allowedEffectiveMime =
+    inspection.kind === 'allowed'
+      ? inspection.mimeType
+      : inspection.kind === 'unknown'
+        ? declaredAllowedMime
+        : null;
+  const workingFile =
+    inspection.kind === 'allowed'
+      ? canonicalizeFileForAllowedMime(file, inspection.mimeType)
+      : inspection.kind === 'unknown' && declaredAllowedMime && file.type !== declaredAllowedMime
+        ? new File([file], file.name, {
+            type: declaredAllowedMime,
+            lastModified: file.lastModified,
+          })
+        : file;
+  const animated =
+    inspection.kind === 'allowed' ? inspection.animated : effectiveMime === 'image/gif';
+
   const prePlan = planSessionImageCompression({
-    mimeType: mime,
-    sizeBytes: file.size,
+    mimeType: effectiveMime,
+    sizeBytes: workingFile.size,
     animated,
     supportsTrueLossless,
   });
 
-  if (prePlan.action === 'keep') return { kind: 'kept', file };
+  if (prePlan.action === 'keep') return brandOrFallback(file, workingFile);
   if (prePlan.action === 'fallback-file') {
     return { kind: 'fallback-file', file, reason: prePlan.reason };
   }
@@ -422,24 +423,23 @@ export async function compressSessionImage(
 
   let measured: { width: number; height: number; hasAlpha?: boolean };
   try {
-    measured = await codec.measure(file);
+    measured = await codec.measure(workingFile);
   } catch {
     signal?.throwIfAborted();
-    const isAllowlisted = isAllowedMime(mime);
-    if (isAllowlisted && file.size <= SESSION_IMAGE_MAX_SIZE_BYTES) {
-      return { kind: 'kept', file };
+    if (allowedEffectiveMime && workingFile.size <= SESSION_IMAGE_PROMPT_MAX_RAW_BYTES) {
+      return brandOrFallback(file, workingFile);
     }
     return {
       kind: 'fallback-file',
       file,
-      reason: isAllowlisted ? 'screenshot-too-large' : 'unsupported-type',
+      reason: allowedEffectiveMime ? 'screenshot-too-large' : 'unsupported-type',
     };
   }
   signal?.throwIfAborted();
 
   const plan = planSessionImageCompression({
-    mimeType: mime,
-    sizeBytes: file.size,
+    mimeType: effectiveMime,
+    sizeBytes: workingFile.size,
     width: measured.width,
     height: measured.height,
     hasAlpha: measured.hasAlpha,
@@ -449,14 +449,14 @@ export async function compressSessionImage(
 
   switch (plan.action) {
     case 'keep':
-      return { kind: 'kept', file, width: measured.width, height: measured.height };
+      return brandOrFallback(file, workingFile, measured);
     case 'fallback-file':
       return { kind: 'fallback-file', file, reason: plan.reason };
     case 'reject':
       throw new Error('Image is empty or unreadable');
     case 'lossless-only':
-      return executeLosslessPlan(file, plan, codec.encodeLossless!, signal);
+      return executeLosslessPlan(file, workingFile, plan, codec.encodeLossless!, signal);
     case 'compress-photo':
-      return executePhotoCompressionPlan(file, plan, codec.encodeLossy, measured, signal);
+      return executePhotoCompressionPlan(file, workingFile, plan, codec.encodeLossy, measured, signal);
   }
 }

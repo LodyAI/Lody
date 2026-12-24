@@ -6,6 +6,10 @@ import {
   installAttachmentWorkspaceAccess,
   type AttachmentWorkspaceAccessOptions,
 } from '../src/lib/attachment-workspace-access';
+import {
+  prepareSessionImageFile,
+  type CanonicalSessionImageFile,
+} from '../src/lib/session-image-compression';
 import { uploadSessionImage } from '../src/lib/session-image-upload';
 import { uploadSessionFile } from '../src/lib/session-file-upload';
 import {
@@ -111,7 +115,9 @@ const upload = (kind: 'image' | 'file', accountId?: string) =>
         workspaceId,
         sessionId,
         token: 'token',
-        file: new File(['secret'], 'secret.png', { type: 'image/png' }),
+        file: new File(['secret'], 'secret.png', {
+          type: 'image/png',
+        }) as CanonicalSessionImageFile,
       })
     : uploadSessionFile({
         accountId,
@@ -372,6 +378,33 @@ it('aborts an uncertain unauthenticated wait immediately on confirmed sign-out',
   const rejected = expect(sending).rejects.toThrow('attachment_workspace_mode_unverified');
   f.session.set({ status: 'unauthenticated' });
   await rejected;
+  expect(f.bodies).toEqual([]);
+});
+
+it('canonicalizes mislabeled JPEG-as-PNG bytes in FormData and rejects disguised non-images before upload', async () => {
+  const f = fixture();
+  const jpegBytes = new Uint8Array([
+    0xff, 0xd8, 0xff, 0xe0, 0x00, 0x10, 0x4a, 0x46, 0x49, 0x46, 0x00, 0x01,
+  ]);
+  const prepared = await prepareSessionImageFile(
+    new File([jpegBytes], 'qq.png', { type: 'image/png' })
+  );
+  await uploadSessionImage({
+    content: { mode: 'plaintext' },
+    workspaceId,
+    sessionId,
+    token: 'token',
+    file: prepared,
+  });
+  expect(f.bodies).toHaveLength(1);
+  const sent = (f.bodies[0] as FormData).get('file') as File;
+  expect(sent.name).toBe('qq.jpg');
+  expect(sent.type).toBe('image/jpeg');
+
+  f.bodies.length = 0;
+  await expect(
+    prepareSessionImageFile(new File(['%PDF-1.7 fake'], 'evil.png', { type: 'image/png' }))
+  ).rejects.toThrow('Unsupported image content');
   expect(f.bodies).toEqual([]);
 });
 
