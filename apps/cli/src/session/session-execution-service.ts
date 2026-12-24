@@ -11,7 +11,6 @@ import {
 } from '@lody/shared';
 import {
   assertBotSessionExecutionAccess,
-  assertBotSupportedAgent,
   readWorkspaceBotByIdFromRepo,
   readWorkspaceBotForSession,
   resolveBotSessionBootstrap,
@@ -8987,18 +8986,18 @@ export class SessionExecutionService {
           const botAccessMeta =
             scopedMeta ?? (yield* self.tryPromise(() => sessionDoc.getMetaState()));
           const botAccessFailure = yield* self
-            .tryPromise(async () => {
-              await assertBotSessionExecutionAccess(
+            .tryPromise(() =>
+              assertBotSessionExecutionAccess(
                 self.deps.workspaceDocument.repo,
                 message.workspaceId,
                 botAccessMeta,
-                userId
-              );
-              assertBotSupportedAgent(botAccessMeta, {
-                cliType: acpSessionConfig.cliType ?? botAccessMeta?.cliType,
-                agentType: acpSessionConfig.agentType ?? botAccessMeta?.agentType,
-              });
-            })
+                userId,
+                {
+                  cliType: acpSessionConfig.cliType ?? botAccessMeta?.cliType,
+                  agentType: acpSessionConfig.agentType ?? botAccessMeta?.agentType,
+                }
+              )
+            )
             .pipe(
               Effect.as<string | null>(null),
               Effect.catch((error) => Effect.succeed(formatErrorMessage(error)))
@@ -9355,12 +9354,12 @@ export class SessionExecutionService {
       this.deps.workspaceDocument.repo,
       workspaceId,
       existingMeta,
-      message.userId
+      message.userId,
+      {
+        cliType: acpSessionConfig.cliType,
+        agentType: acpSessionConfig.agentType,
+      }
     );
-    assertBotSupportedAgent(existingMeta, {
-      cliType: acpSessionConfig.cliType,
-      agentType: acpSessionConfig.agentType,
-    });
     const createIsCollabRequest = readSessionBotContextKind(existingMeta) === 'collab_request';
     const createBotBootstrap = await resolveBotSessionBootstrap(
       this.deps.workspaceDocument.repo,

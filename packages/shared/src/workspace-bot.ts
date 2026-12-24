@@ -1,5 +1,9 @@
 import { isSensitiveAgentRoleConfigOptionKey } from './agent-role';
-import { isModelScopedSessionDefaultConfigId } from './agent-session-defaults';
+import {
+  isModelScopedSessionDefaultConfigId,
+  type ModelScopedSessionDefaultConfigId,
+} from './agent-session-defaults';
+import type { AcpConfigOptionValue } from './ai';
 import {
   isPlainRecord,
   normalizeBoundedText,
@@ -21,17 +25,30 @@ const BOT_LIST_MAX_ITEMS = 64;
 type BotKind = 'primary' | 'specialist';
 export type BotVisibility = 'private' | 'workspace';
 
+/** Model-scoped option keys permitted in `WorkspaceBot.runConfig.configOptionValues`. */
+export type BotRunConfigOptionKey = ModelScopedSessionDefaultConfigId;
+
+export type BotRunConfigOptionValues = Readonly<
+  Partial<Record<BotRunConfigOptionKey, AcpConfigOptionValue>>
+>;
+
 /**
- * Bot-level model and thinking configuration shared across every Bot surface
- * (main chat, Feishu/IM channels, GitHub/Schedule triggers, and collaboration
- * requests). Stored directly on `WorkspaceBot` in Workspace Flock so switching
- * model or thinking effort takes effect immediately across every channel
- * without sending a message in main chat first.
+ * Non-empty Bot-level model and thinking configuration shared across every Bot
+ * surface (main chat, Feishu/IM channels, GitHub/Schedule triggers, and
+ * collaboration requests). Stored directly on `WorkspaceBot` in Workspace Flock
+ * so switching model or thinking effort takes effect immediately across every
+ * channel without sending a message in main chat first. Omit `runConfig`
+ * (`undefined`) to inherit the bound Lody Agent's defaults.
  */
-export type BotRunConfig = {
-  readonly modelId?: string;
-  readonly configOptionValues?: Readonly<Record<string, string | boolean>>;
-};
+export type BotRunConfig =
+  | {
+      readonly modelId: string;
+      readonly configOptionValues?: BotRunConfigOptionValues;
+    }
+  | {
+      readonly modelId?: undefined;
+      readonly configOptionValues: BotRunConfigOptionValues;
+    };
 
 /**
  * First-class Bot entity stored in Workspace Flock (`['bot', BotId]`).
@@ -178,7 +195,7 @@ const normalizeRevision = (raw: unknown): number =>
  * controls (thinking/reasoning effort and model speed), never permission, plan,
  * interaction modes, or secret-shaped keys.
  */
-export const isBotRunConfigOptionKey = (key: string): boolean => {
+export const isBotRunConfigOptionKey = (key: string): key is BotRunConfigOptionKey => {
   const trimmed = key.trim();
   if (!trimmed || isSensitiveAgentRoleConfigOptionKey(trimmed)) return false;
   return isModelScopedSessionDefaultConfigId(trimmed);
@@ -188,9 +205,9 @@ export const normalizeBotRunConfig = (raw: unknown): BotRunConfig | undefined =>
   if (!isPlainRecord(raw)) return undefined;
   const rawModelId = typeof raw.modelId === 'string' ? raw.modelId.trim() : '';
   const modelId = rawModelId.length > 0 && rawModelId.length <= 240 ? rawModelId : undefined;
-  let configOptionValues: Record<string, string | boolean> | undefined;
+  let configOptionValues: Partial<Record<BotRunConfigOptionKey, AcpConfigOptionValue>> | undefined;
   if (isPlainRecord(raw.configOptionValues)) {
-    const normalized: Record<string, string | boolean> = {};
+    const normalized: Partial<Record<BotRunConfigOptionKey, AcpConfigOptionValue>> = {};
     for (const [key, value] of Object.entries(raw.configOptionValues)) {
       const trimmedKey = key.trim();
       if (!isBotRunConfigOptionKey(trimmedKey)) continue;
@@ -207,19 +224,39 @@ export const normalizeBotRunConfig = (raw: unknown): BotRunConfig | undefined =>
       configOptionValues = normalized;
     }
   }
-  if (!modelId && !configOptionValues) return undefined;
-  return {
-    ...(modelId ? { modelId } : {}),
-    ...(configOptionValues ? { configOptionValues } : {}),
-  };
+  if (modelId) {
+    return configOptionValues ? { modelId, configOptionValues } : { modelId };
+  }
+  if (configOptionValues) {
+    return { configOptionValues };
+  }
+  return undefined;
+};
+
+export const areBotRunConfigsEqual = (
+  a: BotRunConfig | undefined,
+  b: BotRunConfig | undefined
+): boolean => {
+  const normA = normalizeBotRunConfig(a);
+  const normB = normalizeBotRunConfig(b);
+  if (normA === normB) return true;
+  if (!normA || !normB) return false;
+  if (normA.modelId !== normB.modelId) return false;
+  const entriesA = Object.entries(normA.configOptionValues ?? {});
+  const entriesB = Object.entries(normB.configOptionValues ?? {});
+  if (entriesA.length !== entriesB.length) return false;
+  for (const [key, value] of entriesA) {
+    if (normB.configOptionValues?.[key as BotRunConfigOptionKey] !== value) return false;
+  }
+  return true;
 };
 
 export type BotRunConfigUpdate =
   | { readonly type: 'model'; readonly modelId: string | null }
   | {
       readonly type: 'configOption';
-      readonly configId: string;
-      readonly value: string | boolean;
+      readonly configId: BotRunConfigOptionKey;
+      readonly value: AcpConfigOptionValue;
       readonly resolvedModelId?: string | null;
     };
 

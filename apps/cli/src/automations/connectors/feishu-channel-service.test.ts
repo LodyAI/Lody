@@ -26,7 +26,6 @@ import {
   pairFeishuDm,
   parseChannelPrompt,
 } from './connector-test-harness.test-support';
-import { resolveActivePrimaryBotSession } from './dispatch';
 import { MAX_KNOWN_GROUPS_PER_CONNECTION, pruneKnownGroups, recordKnownGroup } from './pairing';
 import { initBotConnectorSchema } from './schema';
 import { ConnectorMediaError } from './types';
@@ -1911,15 +1910,21 @@ describe('BotTriggerService Feishu channel integration', () => {
     expect(mq[2]!.acpSessionConfig.modelId).toBeUndefined();
     expect(mq[2]!.acpSessionConfig.configOptionValues).toBeUndefined();
 
-    // 4. Legacy non-Sorbet primary Bot sessions are refused by dispatch.
-    const legacyHarness = await createTriggerHarness({
-      workspaceId: 'ws-feishu-pi-blocked' as WorkspaceId,
-      coordinatorId: 'bot-pi-legacy' as SessionId,
-      agentType: 'pi',
-      start: false,
-    });
-    expect(
-      await resolveActivePrimaryBotSession(legacyHarness.manager, legacyHarness.coordinatorId)
-    ).toEqual({ ok: false, reason: 'missing_runtime' });
+    // 4. Legacy non-Sorbet primary Bot sessions refuse inbound Feishu turns cleanly without enqueueing.
+    const prevSentCount = feishu.sent.length;
+    const primaryMeta = h.metaMap.get(h.coordinatorId)!;
+    h.metaMap.set(h.coordinatorId, { ...primaryMeta, agentType: 'pi' });
+    await feishu.emit(
+      makeFeishuMessageInput({
+        connectionId,
+        messageId: 'om_runcfg_pi_blocked',
+        eventId: 'evt_runcfg_pi_blocked',
+        occurredAt: h.now() + 4_000,
+        text: 'Should be refused on legacy Pi runtime',
+      })
+    );
+    await h.service.awaitPendingWork();
+    expect(await h.getQueue(dmSession.id)).toHaveLength(3);
+    expect(feishu.sent.length).toBeGreaterThan(prevSentCount);
   });
 });

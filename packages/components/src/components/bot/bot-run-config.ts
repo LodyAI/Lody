@@ -1,8 +1,7 @@
 import {
-  getAcpCapabilityCacheKey,
+  areBotRunConfigsEqual,
   isBotRunConfigOptionKey,
   isSupportedBotAgentConfig,
-  machineSupportsSessionAgentSwitch,
   normalizeBotRunConfig,
   resolveSessionDefaultConfigOptionValues,
   updateBotRunConfig,
@@ -18,58 +17,93 @@ import {
   type WorkspaceBot,
 } from '@lody/shared';
 import { useAtomValue } from 'jotai';
-import { useCallback, useMemo, useRef, useState } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { useTranslation } from 'react-i18next';
 import { getAgentConfigsByMachineAtomFamily } from '@/atoms/agents';
 import type { WorkspaceRuntime } from '@/atoms/runtime';
-import { resolveNativeSteerSupport } from '@/components/sessions/message-queue/queued-message-steer';
 import {
-  isFastModeSelector,
-  isSpeedTierSelector,
-  isThoughtLevelSelector,
   resolveConfigOptionValue,
-  resolveOnOffConfigOptionEnabled,
   type AcpConfigOptionSelector,
   type AcpConfigOptionValue,
-  type AcpSelectConfigOptionSelector,
 } from '@/components/shared/acp-selector-options';
-import { useSessionAcpSelectorContext } from '@/hooks/use-session-acp-selector-context';
 import { useResolvedAcpSessionConfigSelection } from '@/hooks/use-acp-session-config-selection';
+import { useLatestRef } from '@/hooks/use-latest-ref';
+import { useSessionAcpSelectorContext } from '@/hooks/use-session-acp-selector-context';
+import { resolveSessionNativeSteerSupport } from '@/hooks/use-session-run-config';
 import { useWorkspaceBotActions } from '@/hooks/use-workspace-bots-catalog';
-import { orderAcpConfigOptionSelectors } from '@/lib/acp-selector-order';
 import {
   buildAcpSessionConfigCandidates,
   EMPTY_ACP_SESSION_USER_CONFIG_EDITS,
   findGenericModelSelector,
+  isPerModelSelector,
   overlayFlatAcpSessionConfigPreferences,
   type AcpSessionConfigPreferences,
 } from '@/lib/acp-session-config-selection';
-import { encryptedRemoteSteerAvailable } from '@/lib/encrypted-machine-controls';
-import type { ComposerAgentState, TurnSendAgentPlan } from '@/lib/session-agent-switch';
+import { describeRunConfigSelection } from '@/lib/recent-run-configs';
+import {
+  resolveTurnInputAgentSwitchFields,
+  type ComposerAgentState,
+  type TurnSendAgentPlan,
+} from '@/lib/session-agent-switch';
 import { toast } from '@/lib/toast';
 
 /**
- * Whether an already-bound `WorkspaceBot.agentConfigId` target is allowed to
- * remain bound on Bot chat/reset flows. Production strictly requires Lody Agent
- * (`builtin:sorbet`); unpackaged desktop E2E (`window.__LODY_E2E__ === true`)
- * additionally preserves scripted `custom-e2e-*` agents seeded by `seedBot`.
+ * Whether an already-bound `WorkspaceBot.agentConfigId` target is allowed on
+ * Bot chat/reset flows. Production strictly requires Lody Agent (`builtin:sorbet`);
+ * unpackaged desktop E2E (`window.__LODY_E2E__ === true`) preserves scripted
+ * `custom-e2e-*` agents seeded by `seedBot`.
  */
-export function isBotBoundAgentConfigAllowed(
-  config: Pick<AgentConfigMeta, 'cliType' | 'agentType'> | null | undefined
-): boolean {
-  if (isSupportedBotAgentConfig(config)) return true;
-  return (
-    typeof window !== 'undefined' &&
-    window.__LODY_E2E__ === true &&
-    config?.cliType === 'custom' &&
-    typeof config.agentType === 'string' &&
-    config.agentType.startsWith('custom-e2e-')
-  );
+export const isBotBoundAgentConfigAllowed = (
+  config: Partial<Pick<AgentConfigMeta, 'cliType' | 'agentType'>> | null | undefined
+): boolean =>
+  isSupportedBotAgentConfig(config, {
+    allowE2eScripted: typeof window !== 'undefined' && window.__LODY_E2E__ === true,
+  });
+
+/**
+ * Resolves the authoritative Bot agent configuration on `machineId`.
+ *
+ * When `agentConfigId` exists in `configs` on that machine but is no longer
+ * supported (e.g. a retired Pi config), it is explicitly dropped instead of
+ * carried forward via `fallbackAgentConfigId`.
+ */
+export function resolveBotAgentConfig(
+  configs: readonly AgentConfigMeta[],
+  target: {
+    readonly machineId?: MachineId | null;
+    readonly agentConfigId?: AgentConfigId | null;
+  }
+): {
+  readonly agentConfig: AgentConfigMeta | undefined;
+  readonly fallbackAgentConfigId: AgentConfigId | undefined;
+} {
+  const onMachine = target.machineId
+    ? configs.filter((cfg) => cfg.machineId === target.machineId)
+    : configs;
+  let rejectedBoundId = false;
+  if (target.agentConfigId) {
+    const exact = onMachine.find((cfg) => cfg.id === target.agentConfigId);
+    if (exact) {
+      if (isBotBoundAgentConfigAllowed(exact)) {
+        return { agentConfig: exact, fallbackAgentConfigId: exact.id };
+      }
+      rejectedBoundId = true;
+    }
+  }
+  const fallbackSorbet = onMachine.find((cfg) => isSupportedBotAgentConfig(cfg));
+  if (fallbackSorbet) {
+    return { agentConfig: fallbackSorbet, fallbackAgentConfigId: fallbackSorbet.id };
+  }
+  return {
+    agentConfig: undefined,
+    fallbackAgentConfigId: rejectedBoundId ? undefined : (target.agentConfigId ?? undefined),
+  };
 }
 
 /**
- * Restricts ACP config option selectors exposed in Bot surfaces to model,
- * thinking/reasoning, and model speed controls (omitting permission modes,
- * plan toggles, interaction modes, and unrelated agent toggles).
+ * Restricts ACP config option selectors exposed in Bot surfaces to model plus
+ * persistable model-scoped thinking/speed controls, omitting permission modes,
+ * plan toggles, and any option key that `updateBotRunConfig` would reject.
  */
 export function filterBotConfigOptionSelectors(
   selectors: readonly AcpConfigOptionSelector[]
@@ -77,23 +111,19 @@ export function filterBotConfigOptionSelectors(
   return selectors.filter(
     (selector) =>
       (selector.category === 'model' && selector.type === 'select') ||
-      isThoughtLevelSelector(selector) ||
-      isSpeedTierSelector(selector) ||
-      isFastModeSelector(selector)
+      (isPerModelSelector(selector) && isBotRunConfigOptionKey(selector.configId))
   );
 }
 
-/**
- * Keeps only Bot-allowed model/thinking/speed keys (plus an optional generic
- * model selector key) when dispatching or displaying Bot run config values.
- */
+/** Keeps only Bot-allowed model/thinking/speed keys (plus an optional generic model key). */
 export function pickBotConfigOptionValues(
-  values: Record<string, AcpConfigOptionValue> | undefined,
+  values: Readonly<Record<string, AcpConfigOptionValue | undefined>> | undefined,
   genericModelConfigId?: string | null
 ): Record<string, AcpConfigOptionValue> {
   if (!values) return {};
   const filtered: Record<string, AcpConfigOptionValue> = {};
   for (const [key, value] of Object.entries(values)) {
+    if (value === undefined) continue;
     if (isBotRunConfigOptionKey(key) || (genericModelConfigId && key === genericModelConfigId)) {
       filtered[key] = value;
     }
@@ -120,16 +150,9 @@ export function buildBotRunConfigPreferences(
       : undefined);
   const effectiveModelId = botRunConfig?.modelId ?? providerModelId;
 
-  const providerResolved = resolveSessionDefaultConfigOptionValues(
-    providerSessionDefaults,
-    effectiveModelId
+  const providerConfigValues = pickBotConfigOptionValues(
+    resolveSessionDefaultConfigOptionValues(providerSessionDefaults, effectiveModelId)
   );
-  const providerConfigValues: Record<string, AcpConfigOptionValue> = {};
-  for (const [key, value] of Object.entries(providerResolved)) {
-    if (isBotRunConfigOptionKey(key)) {
-      providerConfigValues[key] = value;
-    }
-  }
   if (providerModelId) {
     providerConfigValues.model = providerModelId;
   }
@@ -142,12 +165,7 @@ export function buildBotRunConfigPreferences(
     for (const [modelId, entries] of Object.entries(
       providerSessionDefaults.modelConfigOptionValues
     )) {
-      const modelEntries: Record<string, AcpConfigOptionValue> = {};
-      for (const [key, value] of Object.entries(entries)) {
-        if (isBotRunConfigOptionKey(key)) {
-          modelEntries[key] = value;
-        }
-      }
+      const modelEntries = pickBotConfigOptionValues(entries);
       if (Object.keys(modelEntries).length > 0) {
         filteredModels[modelId] = modelEntries;
       }
@@ -164,15 +182,14 @@ export function buildBotRunConfigPreferences(
       : {}),
     ...(providerModelConfigOptions ? { modelConfigOptionValues: providerModelConfigOptions } : {}),
   };
+  if (!botRunConfig) return basePreferences;
 
-  if (!botRunConfig) {
-    return basePreferences;
-  }
-
-  const overlayConfigValues: Record<string, AcpConfigOptionValue> = {
-    ...(botRunConfig.configOptionValues ?? {}),
-    ...(botRunConfig.modelId ? { model: botRunConfig.modelId } : {}),
-  };
+  const overlayConfigValues = pickBotConfigOptionValues(
+    botRunConfig.modelId
+      ? { ...botRunConfig.configOptionValues, model: botRunConfig.modelId }
+      : botRunConfig.configOptionValues,
+    'model'
+  );
   return overlayFlatAcpSessionConfigPreferences(basePreferences, {
     ...(botRunConfig.modelId ? { modelId: botRunConfig.modelId } : {}),
     ...(Object.keys(overlayConfigValues).length > 0
@@ -181,25 +198,143 @@ export function buildBotRunConfigPreferences(
   });
 }
 
-/** Formats a compact human-readable label (e.g. `Claude Sonnet 4.6 · High`) for read-only displays. */
-export function formatBotRunConfigSummary(input: {
-  readonly modelLabel: string | null;
-  readonly thinkingLabel: string | null;
-  readonly speedLabel?: string | null;
-}): string | null {
-  const parts = [input.modelLabel, input.thinkingLabel, input.speedLabel]
-    .map((part) => part?.trim())
-    .filter((part): part is string => Boolean(part));
-  return parts.length > 0 ? parts.join(' · ') : null;
-}
-
-type PendingBotRunConfigOverride = {
+export type PendingBotRunConfigOverride = {
   readonly botId: BotId;
   readonly targetRevision: number;
   readonly runConfig: BotRunConfig | undefined;
 };
 
-export interface UseBotRunConfigOptions {
+/**
+ * Single-flight coalescing writer for `WorkspaceBot.runConfig` mutations.
+ *
+ * - Suppresses no-op selections without touching Workspace Flock.
+ * - Coalesces rapid Model + Thinking edits while a write is in flight.
+ * - Reads the freshest `WorkspaceBot` right before each write so concurrent
+ *   profile edits (name, memory, visibility) are never overwritten.
+ * - On failure, rolls back optimistic state and halts unless a newer user edit
+ *   has already superseded the failed attempt (preventing revision inversion).
+ */
+export function createBotRunConfigWriter(deps: {
+  readonly getLatestBot: () => WorkspaceBot | null | undefined;
+  readonly canManage: () => boolean;
+  readonly upsertBot: (next: WorkspaceBot) => Promise<void>;
+  readonly now?: () => number;
+  readonly onOptimisticChange: (override: PendingBotRunConfigOverride | null) => void;
+  readonly onError: (error: unknown) => void;
+}) {
+  let disposed = false;
+  let inFlight = false;
+  let activeBotId: BotId | null = null;
+  let desired: BotRunConfig | undefined;
+  let dirty = false;
+  let mutationSeq = 0;
+  let lastWrittenRevision = 0;
+
+  const flush = async (): Promise<void> => {
+    if (inFlight) return;
+    inFlight = true;
+    try {
+      while (!disposed && dirty) {
+        const targetBotId = activeBotId;
+        const latestBot = deps.getLatestBot();
+        if (!latestBot || latestBot.id !== targetBotId || !deps.canManage()) {
+          dirty = false;
+          if (!disposed) deps.onOptimisticChange(null);
+          return;
+        }
+        const runConfigToWrite = desired;
+        const attemptSeq = mutationSeq;
+        const nextRevision = Math.max(latestBot.revision, lastWrittenRevision) + 1;
+        dirty = false;
+
+        if (!disposed) {
+          deps.onOptimisticChange({
+            botId: latestBot.id,
+            targetRevision: nextRevision,
+            runConfig: runConfigToWrite,
+          });
+        }
+
+        const snapshotBot: WorkspaceBot = {
+          ...latestBot,
+          ...(runConfigToWrite ? { runConfig: runConfigToWrite } : {}),
+          updatedAt: (deps.now ?? Date.now)(),
+          revision: nextRevision,
+        };
+        if (!runConfigToWrite) {
+          delete (snapshotBot as { runConfig?: BotRunConfig }).runConfig;
+        }
+
+        try {
+          await deps.upsertBot(snapshotBot);
+          if (activeBotId === latestBot.id) {
+            lastWrittenRevision = Math.max(lastWrittenRevision, nextRevision);
+          }
+        } catch (error: unknown) {
+          if (disposed) return;
+          // If a newer edit arrived while this write failed, loop to flush the
+          // newer intent; otherwise roll back optimistic UI cleanly and report.
+          if (mutationSeq === attemptSeq && activeBotId === latestBot.id) {
+            dirty = false;
+            deps.onOptimisticChange(null);
+            deps.onError(error);
+            return;
+          }
+          deps.onError(error);
+        }
+      }
+    } finally {
+      inFlight = false;
+      if (!disposed && dirty) {
+        void flush();
+      }
+    }
+  };
+
+  return {
+    apply(update: BotRunConfigUpdate): void {
+      if (disposed || !deps.canManage()) return;
+      const latestBot = deps.getLatestBot();
+      if (!latestBot) return;
+      if (activeBotId !== latestBot.id) {
+        activeBotId = latestBot.id;
+        desired = normalizeBotRunConfig(latestBot.runConfig);
+        dirty = false;
+        lastWrittenRevision = latestBot.revision;
+      }
+      const baseRunConfig =
+        inFlight || dirty ? desired : normalizeBotRunConfig(latestBot.runConfig);
+      const nextRunConfig = updateBotRunConfig(baseRunConfig, update);
+      if (areBotRunConfigsEqual(baseRunConfig, nextRunConfig)) {
+        return;
+      }
+      desired = nextRunConfig;
+      dirty = true;
+      mutationSeq += 1;
+      const previewRevision = Math.max(latestBot.revision, lastWrittenRevision) + 1;
+      deps.onOptimisticChange({
+        botId: latestBot.id,
+        targetRevision: previewRevision,
+        runConfig: nextRunConfig,
+      });
+      void flush();
+    },
+    dispose(): void {
+      disposed = true;
+      dirty = false;
+    },
+  };
+}
+
+function useResolvedBotRunConfig({
+  bot,
+  machineId,
+  agentConfigId,
+  session,
+  effectiveBotRunConfig,
+  sessionCommands,
+  enabled = true,
+}: {
   readonly bot: WorkspaceBot | null | undefined;
   readonly machineId: MachineId | null | undefined;
   readonly agentConfigId?: AgentConfigId | null;
@@ -207,63 +342,35 @@ export interface UseBotRunConfigOptions {
     SessionMeta,
     'id' | 'machineId' | 'agentConfigId' | 'cliType' | 'agentType' | 'acpSessionId'
   > | null;
-  readonly runtime?: Pick<WorkspaceRuntime, 'contentMode' | 'protectedRpcAvailable'> | null;
-  readonly canManage?: boolean;
+  readonly effectiveBotRunConfig: BotRunConfig | undefined;
   readonly sessionCommands?: AcpCommandSummary[];
-  readonly allowNativeSteer?: boolean;
-}
-
-/**
- * Resolves a Bot's locked Lody Agent target, filtered model/thinking/speed
- * selectors, active labels, and Workspace Flock persistence handlers so quick
- * switches in Bot chat apply immediately across every Bot surface and channel.
- */
-export function useBotRunConfig({
-  bot,
-  machineId,
-  agentConfigId,
-  session,
-  runtime,
-  canManage = false,
-  sessionCommands,
-  allowNativeSteer = true,
-}: UseBotRunConfigOptions) {
-  const { upsert: upsertBot } = useWorkspaceBotActions();
-  const effectiveMachineId = bot?.machineId ?? machineId ?? session?.machineId ?? null;
+  readonly enabled?: boolean;
+}) {
+  const effectiveMachineId = enabled ? (bot?.machineId ?? machineId ?? session?.machineId ?? null) : null;
   const machineAgentConfigs = useAtomValue(
     getAgentConfigsByMachineAtomFamily(effectiveMachineId ?? undefined)
   );
-
   const preferredAgentConfigId = bot?.agentConfigId ?? agentConfigId ?? session?.agentConfigId;
-  const committedAgentConfig = useMemo<AgentConfigMeta | undefined>(() => {
-    if (preferredAgentConfigId) {
-      const exact = machineAgentConfigs.find(
-        (cfg) => cfg.id === preferredAgentConfigId && isBotBoundAgentConfigAllowed(cfg)
-      );
-      if (exact) return exact;
-    }
-    return machineAgentConfigs.find((cfg) => isSupportedBotAgentConfig(cfg));
-  }, [machineAgentConfigs, preferredAgentConfigId]);
+  const { agentConfig: committedAgentConfig, fallbackAgentConfigId } = useMemo(
+    () =>
+      resolveBotAgentConfig(machineAgentConfigs, {
+        machineId: effectiveMachineId,
+        agentConfigId: preferredAgentConfigId,
+      }),
+    [effectiveMachineId, machineAgentConfigs, preferredAgentConfigId]
+  );
 
-  const effectiveAgentConfigId = committedAgentConfig?.id ?? preferredAgentConfigId ?? undefined;
+  const effectiveAgentConfigId = committedAgentConfig?.id ?? fallbackAgentConfigId;
   const effectiveCliType = committedAgentConfig?.cliType ?? session?.cliType ?? 'builtin';
   const effectiveAgentType = committedAgentConfig?.agentType ?? session?.agentType ?? 'sorbet';
 
-  const [pendingOverride, setPendingOverride] = useState<PendingBotRunConfigOverride | null>(null);
-  const activePending =
-    pendingOverride &&
-    bot &&
-    pendingOverride.botId === bot.id &&
-    bot.revision < pendingOverride.targetRevision
-      ? pendingOverride
-      : null;
-  const effectiveBotRunConfig = activePending ? activePending.runConfig : bot?.runConfig;
-
   const preferences = useMemo(
-    () => buildBotRunConfigPreferences(committedAgentConfig?.sessionDefaults, effectiveBotRunConfig),
-    [committedAgentConfig?.sessionDefaults, effectiveBotRunConfig]
+    () =>
+      enabled
+        ? buildBotRunConfigPreferences(committedAgentConfig?.sessionDefaults, effectiveBotRunConfig)
+        : {},
+    [committedAgentConfig?.sessionDefaults, effectiveBotRunConfig, enabled]
   );
-
   const selectionInputs = useMemo(
     () => ({
       edits: EMPTY_ACP_SESSION_USER_CONFIG_EDITS,
@@ -299,198 +406,219 @@ export function useBotRunConfig({
     agentType: effectiveAgentType,
   });
 
-  const botConfigOptionSelectors = useMemo(
+  const configOptionSelectors = useMemo(
     () => filterBotConfigOptionSelectors(resolved.configOptionSelectors),
     [resolved.configOptionSelectors]
   );
   const genericModelSelector = useMemo(
-    () => findGenericModelSelector(modelOptions, botConfigOptionSelectors),
-    [botConfigOptionSelectors, modelOptions]
+    () => findGenericModelSelector(modelOptions, configOptionSelectors),
+    [configOptionSelectors, modelOptions]
   );
   const genericModelConfigId = genericModelSelector?.configId ?? null;
-  const botConfigOptionValues = useMemo(
+  const configOptionValues = useMemo(
     () => pickBotConfigOptionValues(resolved.configOptionValues, genericModelConfigId),
     [genericModelConfigId, resolved.configOptionValues]
   );
 
-  const effectiveSelectedModelId = useMemo(() => {
+  const selectedModelId = useMemo(() => {
     if (modelOptions.length > 0) return resolved.selectedModelId;
     if (genericModelSelector) {
       const value = resolveConfigOptionValue(
         genericModelSelector,
-        botConfigOptionValues[genericModelSelector.configId]
+        configOptionValues[genericModelSelector.configId]
       );
       if (typeof value === 'string' && value.trim()) return value;
     }
     return resolved.selectedModelId ?? normalizeBotRunConfig(effectiveBotRunConfig)?.modelId ?? null;
   }, [
-    botConfigOptionValues,
+    configOptionValues,
     effectiveBotRunConfig,
     genericModelSelector,
     modelOptions.length,
     resolved.selectedModelId,
   ]);
 
-  const { modelLabel, thinkingLabel, speedLabel, summaryLabel } = useMemo(() => {
-    const ordered = orderAcpConfigOptionSelectors(botConfigOptionSelectors);
-    const modelPickerOptions =
-      modelOptions.length > 0 ? modelOptions : (ordered.modelSelectors[0]?.options ?? []);
-    const resolvedModelLabel =
-      (effectiveSelectedModelId
-        ? modelPickerOptions.find((opt) => opt.value === effectiveSelectedModelId)?.label
-        : null) ?? effectiveSelectedModelId;
-
-    const thinkingSelector = ordered.thoughtLevelSelectors.find(
-      (selector): selector is AcpSelectConfigOptionSelector => selector.type === 'select'
-    );
-    const thinkingValue = thinkingSelector
-      ? (resolveConfigOptionValue(
-          thinkingSelector,
-          botConfigOptionValues[thinkingSelector.configId]
-        ) as string | null)
-      : null;
-    const resolvedThinkingLabel =
-      thinkingSelector?.options.find((opt) => opt.value === thinkingValue)?.label ?? thinkingValue;
-
-    const speedTierSelector = ordered.speedTierSelectors[0];
-    const speedTierValue = speedTierSelector
-      ? (resolveConfigOptionValue(
-          speedTierSelector,
-          botConfigOptionValues[speedTierSelector.configId]
-        ) as string | null)
-      : null;
-    const fastSelector = ordered.fastModeSelectors[0];
-    const fastOn = fastSelector
-      ? resolveOnOffConfigOptionEnabled(fastSelector, botConfigOptionValues[fastSelector.configId])
-      : false;
-    const resolvedSpeedLabel = fastOn
-      ? 'Fast'
-      : speedTierValue && speedTierValue !== 'off'
-        ? (speedTierSelector?.options.find((opt) => opt.value === speedTierValue)?.label ??
-          speedTierValue)
-        : null;
-
-    return {
-      modelLabel: resolvedModelLabel,
-      thinkingLabel: resolvedThinkingLabel,
-      speedLabel: resolvedSpeedLabel,
-      summaryLabel: formatBotRunConfigSummary({
-        modelLabel: resolvedModelLabel,
-        thinkingLabel: resolvedThinkingLabel,
-        speedLabel: resolvedSpeedLabel,
-      }),
-    };
-  }, [botConfigOptionSelectors, botConfigOptionValues, effectiveSelectedModelId, modelOptions]);
-
-  // Serialize rapid back-to-back Bot runConfig updates (e.g. picking Model then
-  // immediately picking Thinking) so the second write builds on the first.
-  const latestStateRef = useRef({
-    bot,
-    canManage,
-    effectiveBotRunConfig,
-    effectiveSelectedModelId,
+  return {
+    availableCommands,
+    capabilityAuthority,
+    committedAgentConfig,
+    configOptionSelectors,
+    configOptionValues,
+    effectiveAgentConfigId,
+    effectiveAgentType,
+    effectiveCliType,
     genericModelConfigId,
-  });
-  latestStateRef.current = {
-    bot,
-    canManage,
-    effectiveBotRunConfig,
-    effectiveSelectedModelId,
-    genericModelConfigId,
+    modelOptions,
+    selectedModelId,
+    sessionMachine,
   };
-  const writeChainRef = useRef<Promise<void>>(Promise.resolve());
-  const queuedDraftRef = useRef<{
-    botId: BotId;
-    revision: number;
-    runConfig: BotRunConfig | undefined;
-  } | null>(null);
+}
 
-  const commitRunConfigUpdate = useCallback(
-    (update: BotRunConfigUpdate) => {
-      const current = latestStateRef.current;
-      if (!current.bot || !current.canManage) return;
-      const targetBot = current.bot;
-      const baseRunConfig =
-        queuedDraftRef.current && queuedDraftRef.current.botId === targetBot.id
-          ? queuedDraftRef.current.runConfig
-          : current.effectiveBotRunConfig;
-      const nextRunConfig = updateBotRunConfig(baseRunConfig, update);
-      const nextRevision =
-        Math.max(
-          targetBot.revision,
-          queuedDraftRef.current?.botId === targetBot.id ? queuedDraftRef.current.revision : 0
-        ) + 1;
-      queuedDraftRef.current = {
-        botId: targetBot.id,
-        revision: nextRevision,
-        runConfig: nextRunConfig,
-      };
-      setPendingOverride({
-        botId: targetBot.id,
-        targetRevision: nextRevision,
-        runConfig: nextRunConfig,
-      });
+/**
+ * Read-only Bot model/thinking summary hook for Settings, Connectors, and
+ * Specialist edit surfaces. Carries no write state, refs, or composer actions.
+ */
+export function useBotRunConfigSummary({
+  bot,
+  machineId,
+  agentConfigId,
+  enabled = true,
+}: {
+  readonly bot: WorkspaceBot | null | undefined;
+  readonly machineId: MachineId | null | undefined;
+  readonly agentConfigId?: AgentConfigId | null;
+  readonly enabled?: boolean;
+}) {
+  const { t } = useTranslation();
+  const { committedAgentConfig, configOptionSelectors, configOptionValues, modelOptions, selectedModelId } =
+    useResolvedBotRunConfig({
+      bot,
+      machineId,
+      agentConfigId,
+      effectiveBotRunConfig: bot?.runConfig,
+      enabled,
+    });
 
-      const snapshotBot: WorkspaceBot = {
-        ...targetBot,
-        ...(nextRunConfig ? { runConfig: nextRunConfig } : {}),
-        updatedAt: Date.now(),
-        revision: nextRevision,
-      };
-      if (!nextRunConfig) {
-        delete (snapshotBot as { runConfig?: BotRunConfig }).runConfig;
+  const summaryLabel = useMemo(() => {
+    if (!enabled) return null;
+    const face = describeRunConfigSelection({
+      modelOptions,
+      selectedModelId,
+      configOptionSelectors,
+      configOptionValues,
+    });
+    const speedLabel =
+      face.speedTierLabel ?? (face.fastOn ? t('chat.runConfig.fastLabel', 'Fast') : null);
+    const parts = [face.modelLabel, face.reasoningLabel, speedLabel]
+      .map((part) => part?.trim())
+      .filter((part): part is string => Boolean(part));
+    return parts.length > 0 ? parts.join(' · ') : null;
+  }, [configOptionSelectors, configOptionValues, enabled, modelOptions, selectedModelId, t]);
+
+  return {
+    committedAgentConfig,
+    summaryLabel,
+  };
+}
+
+export interface UseBotRunConfigOptions {
+  readonly bot: WorkspaceBot | null | undefined;
+  readonly machineId: MachineId | null | undefined;
+  readonly agentConfigId?: AgentConfigId | null;
+  readonly session: Pick<
+    SessionMeta,
+    'id' | 'machineId' | 'agentConfigId' | 'cliType' | 'agentType' | 'acpSessionId'
+  >;
+  readonly runtime?: Pick<WorkspaceRuntime, 'contentMode' | 'protectedRpcAvailable'> | null;
+  readonly canManage?: boolean;
+  readonly sessionCommands?: AcpCommandSummary[];
+  readonly allowNativeSteer?: boolean;
+}
+
+/**
+ * Interactive Bot composer hook: resolves the locked Lody Agent target, filtered
+ * model/thinking/speed controls, native steer support, turn-send plan, and
+ * single-flight Workspace Flock persistence for quick switches.
+ */
+export function useBotRunConfig({
+  bot,
+  machineId,
+  agentConfigId,
+  session,
+  runtime,
+  canManage = false,
+  sessionCommands,
+  allowNativeSteer = true,
+}: UseBotRunConfigOptions) {
+  const { upsert: upsertBot } = useWorkspaceBotActions();
+  const [pendingOverride, setPendingOverride] = useState<PendingBotRunConfigOverride | null>(null);
+  const activePending =
+    pendingOverride &&
+    bot &&
+    pendingOverride.botId === bot.id &&
+    bot.revision < pendingOverride.targetRevision
+      ? pendingOverride
+      : null;
+  const effectiveBotRunConfig = activePending ? activePending.runConfig : bot?.runConfig;
+
+  const {
+    availableCommands,
+    capabilityAuthority,
+    committedAgentConfig,
+    configOptionSelectors,
+    configOptionValues,
+    effectiveAgentConfigId,
+    effectiveAgentType,
+    effectiveCliType,
+    genericModelConfigId,
+    modelOptions,
+    selectedModelId,
+    sessionMachine,
+  } = useResolvedBotRunConfig({
+    bot,
+    machineId,
+    agentConfigId,
+    session,
+    effectiveBotRunConfig,
+    sessionCommands,
+  });
+
+  const latestRef = useLatestRef({
+    bot,
+    canManage,
+    upsertBot,
+    selectedModelId,
+    genericModelConfigId,
+    session,
+    effectiveAgentConfigId,
+    effectiveCliType,
+    effectiveAgentType,
+    sessionMachine,
+  });
+
+  const writerRef = useRef<ReturnType<typeof createBotRunConfigWriter> | null>(null);
+  useEffect(() => {
+    const writer = createBotRunConfigWriter({
+      getLatestBot: () => latestRef.current.bot,
+      canManage: () => latestRef.current.canManage,
+      upsertBot: (next) => latestRef.current.upsertBot(next),
+      onOptimisticChange: setPendingOverride,
+      onError: (error) => {
+        toast.error(error instanceof Error ? error.message : String(error));
+      },
+    });
+    writerRef.current = writer;
+    return () => {
+      writer.dispose();
+      if (writerRef.current === writer) {
+        writerRef.current = null;
       }
+    };
+  }, [latestRef]);
 
-      writeChainRef.current = writeChainRef.current
-        .catch(() => undefined)
-        .then(async () => {
-          await upsertBot(snapshotBot);
-        })
-        .catch((error: unknown) => {
-          if (queuedDraftRef.current?.botId === targetBot.id) {
-            queuedDraftRef.current = null;
-          }
-          setPendingOverride((prev) => (prev?.botId === targetBot.id ? null : prev));
-          toast.error(error instanceof Error ? error.message : String(error));
-        })
-        .finally(() => {
-          if (
-            queuedDraftRef.current?.botId === targetBot.id &&
-            queuedDraftRef.current.revision === nextRevision
-          ) {
-            queuedDraftRef.current = null;
-          }
-        });
-    },
-    [upsertBot]
-  );
-
-  const selectModel = useCallback(
-    (modelId: string) => {
-      commitRunConfigUpdate({ type: 'model', modelId });
-    },
-    [commitRunConfigUpdate]
-  );
+  const selectModel = useCallback((modelId: string) => {
+    writerRef.current?.apply({ type: 'model', modelId });
+  }, []);
 
   const selectConfigOption = useCallback(
     (configId: string, value: AcpConfigOptionValue) => {
-      const current = latestStateRef.current;
+      const current = latestRef.current;
       const isModelOption =
         configId === 'model' ||
         (current.genericModelConfigId != null && configId === current.genericModelConfigId);
       if (isModelOption && typeof value === 'string') {
-        commitRunConfigUpdate({ type: 'model', modelId: value });
+        writerRef.current?.apply({ type: 'model', modelId: value });
         return;
       }
       if (!isBotRunConfigOptionKey(configId)) return;
-      commitRunConfigUpdate({
+      writerRef.current?.apply({
         type: 'configOption',
         configId,
         value,
-        resolvedModelId: current.effectiveSelectedModelId,
+        resolvedModelId: current.selectedModelId,
       });
     },
-    [commitRunConfigUpdate]
+    [latestRef]
   );
 
   const composerAgent = useMemo<ComposerAgentState>(
@@ -506,72 +634,44 @@ export function useBotRunConfig({
     [committedAgentConfig, effectiveAgentConfigId, effectiveAgentType, effectiveCliType]
   );
 
-  const prepareTurnSendRef = useRef({
-    effectiveAgentConfigId,
-    effectiveCliType,
-    effectiveAgentType,
-    sessionMachine,
-    acpSessionId: session?.acpSessionId,
-  });
-  prepareTurnSendRef.current = {
-    effectiveAgentConfigId,
-    effectiveCliType,
-    effectiveAgentType,
-    sessionMachine,
-    acpSessionId: session?.acpSessionId,
-  };
-
   const prepareTurnSend = useCallback((): TurnSendAgentPlan => {
-    const current = prepareTurnSendRef.current;
-    const includeAgentConfigId =
-      machineSupportsSessionAgentSwitch(current.sessionMachine) &&
-      Boolean(current.effectiveAgentConfigId);
+    const current = latestRef.current;
+    const { fields, switchesCommittedAgent } = resolveTurnInputAgentSwitchFields({
+      session: current.session,
+      isSwitchingAgent: false,
+      effectiveAgentConfigId: current.effectiveAgentConfigId,
+      effectiveCliType: current.effectiveCliType,
+      effectiveAgentType: current.effectiveAgentType,
+      machine: current.sessionMachine,
+    });
     return {
       kind: 'composer-turn',
-      fields: {
-        ...(includeAgentConfigId && current.effectiveAgentConfigId
-          ? { agentConfigId: current.effectiveAgentConfigId }
-          : {}),
-        cliType: current.effectiveCliType,
-        agentType: current.effectiveAgentType,
-        ...(current.acpSessionId ? { resume: current.acpSessionId } : {}),
-      },
-      switchesCommittedAgent: false,
+      fields,
+      switchesCommittedAgent,
       onAccepted: () => {},
     };
-  }, []);
+  }, [latestRef]);
 
-  const steerCapability = effectiveAgentConfigId
-    ? sessionMachine?.acpCapabilities?.[getAcpCapabilityCacheKey(effectiveAgentConfigId)]
-    : undefined;
-  const steerAllowed =
-    allowNativeSteer ||
-    encryptedRemoteSteerAvailable({
-      contentMode: runtime?.contentMode,
-      protectedRpcAvailable: runtime?.protectedRpcAvailable,
-      machine: sessionMachine,
-    });
-  const nativeSteerSupport = steerAllowed
-    ? resolveNativeSteerSupport(capabilityAuthority, steerCapability)
-    : 'unknown';
+  const nativeSteerSupport = resolveSessionNativeSteerSupport({
+    agentConfigId: effectiveAgentConfigId,
+    sessionMachine,
+    capabilityAuthority,
+    runtime,
+    allowNativeSteer,
+  });
 
   return {
     availableCommands,
     committedAgentConfig,
     composerAgent,
-    configOptionSelectors: botConfigOptionSelectors,
-    configOptionValues: botConfigOptionValues,
-    modelLabel,
+    configOptionSelectors,
+    configOptionValues,
     modelOptions,
     nativeSteerSupport,
     prepareTurnSend,
     selectConfigOption,
-    selectedModelId: effectiveSelectedModelId,
+    selectedModelId,
     selectModel,
     sessionMachine,
-    speedLabel,
-    summaryLabel,
-    thinkingLabel,
-    usesProviderDefault: normalizeBotRunConfig(effectiveBotRunConfig) === undefined,
   };
 }

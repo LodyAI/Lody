@@ -7,7 +7,6 @@ import {
 } from '@lody/shared';
 import {
   assertBotSessionExecutionAccess,
-  assertBotSupportedAgent,
   resolveBotSessionBootstrap,
   resolveEffectiveTurnMemoryBinding,
   type MemoryBootstrapReader,
@@ -653,7 +652,6 @@ export class SessionEditAndResendService {
       meta,
       requestedByUserId
     );
-    assertBotSupportedAgent(meta, meta);
     const isCollabRequest = readSessionBotContextKind(meta) === 'collab_request';
     const [agentConfig, user, botBootstrap] = await Promise.all([
       this.deps.workspaceDocument.getAgentConfigById(meta.agentConfigId, meta.machineId),

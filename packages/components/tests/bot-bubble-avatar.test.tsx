@@ -16,13 +16,6 @@ import {
 import { BotBubbleAvatar, loadBotAvatarMoodData } from '../src/components/bot/bot-bubble-avatar';
 import { buildBotMachineOptions } from '../src/components/bot/bot-form-primitives';
 import { mountBotLottieOnce, type BotLottieData } from '../src/components/bot/bot-lottie-player';
-import {
-  buildBotRunConfigPreferences,
-  filterBotConfigOptionSelectors,
-  formatBotRunConfigSummary,
-  pickBotConfigOptionValues,
-} from '../src/components/bot/bot-run-config';
-import type { AcpConfigOptionSelector } from '../src/components/shared/acp-selector-options';
 
 (
   globalThis as typeof globalThis & { IS_REACT_ACT_ENVIRONMENT?: boolean }
@@ -257,113 +250,5 @@ describe('buildBotMachineOptions', () => {
       { id: machineSorbetOnline, name: machineSorbetOnline, isOnline: true },
       { id: machineSorbetOffline, name: machineSorbetOffline, isOnline: false },
     ]);
-  });
-});
-
-describe('Bot runConfig selector and preference helpers', () => {
-  it('keeps only model, thinking, and speed selectors/values and overlays Bot runConfig over synced provider defaults', () => {
-    const selectors: AcpConfigOptionSelector[] = [
-      {
-        type: 'select',
-        configId: 'model',
-        name: 'Model',
-        category: 'model',
-        options: [{ value: 'claude-sonnet-4-6', label: 'Claude Sonnet 4.6' }],
-      },
-      {
-        type: 'select',
-        configId: 'thought_level',
-        name: 'Thinking',
-        category: 'thought_level',
-        options: [
-          { value: 'low', label: 'Low' },
-          { value: 'high', label: 'High' },
-        ],
-      },
-      {
-        type: 'select',
-        configId: 'mode',
-        name: 'Permission Mode',
-        category: 'mode',
-        options: [{ value: 'ask', label: 'Ask' }],
-      },
-      {
-        type: 'boolean',
-        configId: 'fast-mode',
-        name: 'Fast Mode',
-      },
-      {
-        type: 'boolean',
-        configId: 'plan_mode',
-        name: 'Plan Mode',
-      },
-    ];
-
-    expect(filterBotConfigOptionSelectors(selectors).map((s) => s.configId)).toEqual([
-      'model',
-      'thought_level',
-      'fast-mode',
-    ]);
-    expect(
-      pickBotConfigOptionValues(
-        {
-          model: 'claude-sonnet-4-6',
-          thought_level: 'high',
-          'fast-mode': true,
-          mode: 'ask',
-          plan_mode: true,
-        },
-        'model'
-      )
-    ).toEqual({
-      model: 'claude-sonnet-4-6',
-      thought_level: 'high',
-      'fast-mode': true,
-    });
-
-    const providerDefaults = {
-      modelId: 'claude-sonnet-4-6',
-      modeId: 'bypassPermissions',
-      configOptionValues: {
-        thought_level: 'medium',
-        permission_mode: 'bypassPermissions',
-      },
-      modelConfigOptionValues: {
-        'claude-sonnet-4-6': { thought_level: 'medium' },
-        'gpt-5.4': { reasoning_effort: 'high' },
-      },
-    };
-
-    expect(buildBotRunConfigPreferences(providerDefaults, undefined)).toEqual({
-      modelId: 'claude-sonnet-4-6',
-      configOptionValues: {
-        model: 'claude-sonnet-4-6',
-        thought_level: 'medium',
-      },
-      modelConfigOptionValues: {
-        'claude-sonnet-4-6': { thought_level: 'medium' },
-        'gpt-5.4': { reasoning_effort: 'high' },
-      },
-    });
-
-    // Switching Bot model resets the outgoing model's thinking option and mirrors modelId into configOptionValues.model.
-    const switched = buildBotRunConfigPreferences(providerDefaults, {
-      modelId: 'gpt-5.4',
-      configOptionValues: { reasoning_effort: 'low' },
-    });
-    expect(switched.modelId).toBe('gpt-5.4');
-    expect(switched.configOptionValues).toEqual({
-      model: 'gpt-5.4',
-      reasoning_effort: 'low',
-    });
-
-    expect(
-      formatBotRunConfigSummary({
-        modelLabel: 'Claude Sonnet 4.6',
-        thinkingLabel: 'High',
-        speedLabel: 'Fast',
-      })
-    ).toBe('Claude Sonnet 4.6 · High · Fast');
-    expect(formatBotRunConfigSummary({ modelLabel: null, thinkingLabel: null })).toBeNull();
   });
 });

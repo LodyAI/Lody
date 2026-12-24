@@ -105,7 +105,7 @@ import {
   type ConnectorItemStatusTone,
 } from './bot-connector-shared';
 import { ConnectorBrandLogo } from './connector-brand-logo';
-import { useBotRunConfig } from './bot-run-config';
+import { useBotRunConfigSummary } from './bot-run-config';
 import { useWorkspaceLocalAccountId } from '@/lib/e2ee-account';
 import { sendLocalSessionControl } from '@/lib/electron-ipc-client';
 import { formatLocalizedRelativeTime } from '@/lib/format-relative-time';
@@ -1654,7 +1654,7 @@ export function BotConnectorsPanel({
   const targetMachine = effectiveMachineId ? machines.get(effectiveMachineId) : undefined;
   const machineTimeZone = targetMachine?.timeZone ?? getDeviceTimeZone();
   const machineDisplayName = targetMachine?.name?.trim() || effectiveMachineId || 'Local';
-  const { summaryLabel: botModelSummary } = useBotRunConfig({
+  const { summaryLabel: botModelSummary } = useBotRunConfigSummary({
     bot: resolvedBot,
     machineId: effectiveMachineId,
     agentConfigId: resolvedBot?.agentConfigId ?? coordinatorSession?.agentConfigId,

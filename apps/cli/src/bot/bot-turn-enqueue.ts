@@ -2,17 +2,18 @@ import {
   getServerNow,
   normalizeBotRunConfig,
   normalizeSessionTurnInputConfig,
-  verifyWorkspaceBotOwnership,
+  readSessionBotId,
+  verifyWorkspaceBot,
   type MachineId,
   type SessionId,
   type SessionImagePayload,
   type SessionInputBlock,
   type SessionMeta,
   type SessionTurnInputConfig,
-  type WorkspaceBot,
+  type VerifiedWorkspaceBot,
   type WorkspaceId,
 } from '@lody/shared';
-import { readWorkspaceBotForSession } from '@/bot/bot-catalog';
+import { isBotRuntimeAgentAllowed, readWorkspaceBotForSession } from '@/bot/bot-catalog';
 import { resolveTurnDispatchDefaultsFromHistory } from '@/commands/session';
 import type { LoroDocumentManager, SessionDocument } from '@/lib/loro/doc';
 import { createSessionBackend } from '@/session/session-backend';
@@ -23,8 +24,8 @@ type SessionBackendLike = Awaited<ReturnType<typeof createSessionBackend>>;
 
 export interface EnqueueBotSessionTurnOptions {
   readonly manager: LoroDocumentManager;
-  readonly workspaceId?: WorkspaceId;
-  readonly bot?: Pick<WorkspaceBot, 'id' | 'kind' | 'ownerUserId' | 'runConfig'> | null;
+  readonly workspaceId: WorkspaceId;
+  readonly bot?: VerifiedWorkspaceBot | null;
   readonly sessionId: SessionId;
   readonly machineId: MachineId;
   readonly meta: SessionMeta;
@@ -57,18 +58,25 @@ export interface EnqueueBotSessionTurnResult {
 
 /**
  * Enqueues a daemon-originated Bot turn onto `sessionId`'s durable message queue
- * with deterministic turn identity, inherited dispatch defaults, fail-closed E2EE
- * execution-intent signing, and causal queue signaling.
+ * with deterministic turn identity, Lody Agent runtime enforcement, Bot-level
+ * `WorkspaceBot.runConfig` defaults (falling back to history only for legacy
+ * `botId`-less sessions), fail-closed E2EE execution-intent signing, and causal
+ * queue signaling.
  */
 export async function enqueueBotSessionTurn(
   options: EnqueueBotSessionTurnOptions
 ): Promise<EnqueueBotSessionTurnResult> {
-  const { manager, sessionId, machineId, meta, userId, prompt, operationId } = options;
+  const { manager, workspaceId, sessionId, machineId, meta, userId, prompt, operationId } = options;
   const userTurnId = options.userTurnId ?? operationId;
   const cliType = meta.cliType;
   const agentType = meta.agentType;
   if (!cliType || !agentType) {
     throw new Error('Bot session runtime configuration is missing cliType or agentType');
+  }
+  if (!isBotRuntimeAgentAllowed({ cliType, agentType })) {
+    throw new Error(
+      '[BOT_AGENT_UNSUPPORTED] Bots only run on Lody Agent. Start a new chat or update this Bot to Lody Agent.'
+    );
   }
 
   const targetDoc = options.doc ?? (await manager.getOrCreateSessionDoc(sessionId));
@@ -76,26 +84,17 @@ export async function enqueueBotSessionTurn(
   const sourceMeta = historySource?.meta ?? meta;
 
   // Prefer the first-class `WorkspaceBot.runConfig` as the single source of truth
-  // across main chat, IM channels, triggers, and collab executions. When a
-  // verified Bot row exists (even with `runConfig` unset), never copy stale model
-  // or thinking overrides from main chat history so changes to Bot config or
-  // Lody Agent defaults take effect immediately on every channel without sending
-  // a dummy message. Only legacy `botId`-less sessions fall back to history.
-  let verifiedBot: Pick<WorkspaceBot, 'id' | 'kind' | 'ownerUserId' | 'runConfig'> | null = null;
+  // across main chat, IM channels, triggers, and collab executions. Never copy
+  // stale model/thinking overrides from main chat history for any `botId`-linked
+  // session (even when `runConfig` is unset or a Flock read misses transiently)
+  // so changes to Bot config or Lody Agent defaults take effect immediately on
+  // every channel without sending a dummy message.
+  let verifiedBot: VerifiedWorkspaceBot | null = null;
   if (options.bot !== undefined) {
-    verifiedBot =
-      options.bot &&
-      (!options.workspaceId || verifyWorkspaceBotOwnership(options.bot, options.workspaceId))
-        ? options.bot
-        : null;
-  } else if (options.workspaceId) {
-    const lookedUp = await readWorkspaceBotForSession(
-      manager.repo,
-      options.workspaceId,
-      sourceMeta
-    );
-    verifiedBot =
-      lookedUp && verifyWorkspaceBotOwnership(lookedUp, options.workspaceId) ? lookedUp : null;
+    verifiedBot = options.bot;
+  } else {
+    const lookedUp = await readWorkspaceBotForSession(manager.repo, workspaceId, sourceMeta);
+    verifiedBot = verifyWorkspaceBot(lookedUp, workspaceId);
   }
 
   let defaults:
@@ -103,16 +102,8 @@ export async function enqueueBotSessionTurn(
     | Partial<SessionTurnInputConfig>
     | undefined;
   if (verifiedBot) {
-    const botRunConfig = normalizeBotRunConfig(verifiedBot.runConfig);
-    if (botRunConfig) {
-      defaults = {
-        ...(botRunConfig.modelId ? { modelId: botRunConfig.modelId } : {}),
-        ...(botRunConfig.configOptionValues
-          ? { configOptionValues: { ...botRunConfig.configOptionValues } }
-          : {}),
-      };
-    }
-  } else {
+    defaults = normalizeBotRunConfig(verifiedBot.runConfig);
+  } else if (!readSessionBotId(sourceMeta)) {
     const sourceWindow = historySource?.window ?? options.historyWindow ?? DEFAULT_HISTORY_WINDOW;
     const sourceDoc =
       historySource?.doc ??

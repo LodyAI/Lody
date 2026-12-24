@@ -2,6 +2,7 @@ import { useEffect } from 'react';
 import { useStore } from 'jotai';
 import { useNavigate } from '@tanstack/react-router';
 import {
+  E2E_SCRIPTED_BOT_AGENT_ID_PREFIX,
   WORKSPACE_BOT_VERSION,
   LEGACY_SESSION_HISTORY_BACKEND,
   ROOST_SESSION_HISTORY_BACKEND,
@@ -257,7 +258,8 @@ export function E2eBridgeMount() {
         const runtime = store.get(activeWorkspaceRuntimeAtom);
         if (!runtime) throw new Error('E2E bridge: workspace runtime is not ready');
         const machineId = resolveMachineId(input.machineId);
-        const id = (input.id ?? `e2e-${crypto.randomUUID()}`) as AgentConfigId;
+        const id = (input.id ??
+          `${E2E_SCRIPTED_BOT_AGENT_ID_PREFIX}${crypto.randomUUID()}`) as AgentConfigId;
         const config: AgentConfigMeta = {
           id,
           machineId,

@@ -642,12 +642,7 @@ export function useBotMachineAgentOptions({
       else map.set(config.machineId, [config]);
     }
     for (const list of map.values()) {
-      list.sort((a, b) => {
-        const aRank = a.agentType === 'sorbet' ? 0 : 1;
-        const bRank = b.agentType === 'sorbet' ? 0 : 1;
-        if (aRank !== bRank) return aRank - bRank;
-        return a.name.localeCompare(b.name);
-      });
+      list.sort((a, b) => a.name.localeCompare(b.name));
     }
     return map;
   }, [agentConfigs]);

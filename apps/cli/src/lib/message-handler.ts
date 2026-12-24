@@ -139,7 +139,7 @@ import {
   formatHumanSenderHeader,
   isBotSession,
   readMessageAuthor,
-  verifyWorkspaceBotOwnership,
+  verifyWorkspaceBot,
 } from '@lody/shared';
 import { HumanSpeakerTracker } from '@/session/human-speaker-tracker';
 import { resolveSessionMessageAuthor } from '@/session/message-author';
@@ -489,11 +489,7 @@ import { TARGET_CATCH_UP_TIMEOUT_MS } from '@/orchestration/coordinator-ports';
 import { LodyOperationCoordinator } from '@/orchestration/operation-coordinator';
 import { BotRuntimeService } from '@/bot/bot-runtime-service';
 import { MemoryRepoService } from '@/memory';
-import {
-  applyBotRunConfigDefaults,
-  readBotWorkItemsForSession,
-  readWorkspaceBotForSession,
-} from '@/bot/bot-catalog';
+import { readBotWorkItemsForSession, readWorkspaceBotForSession } from '@/bot/bot-catalog';
 import {
   createLocalSessionCommandEnvironment,
   getSessionCommandEnvironment,
@@ -2224,18 +2220,19 @@ export class MessageHandler {
     sessionDoc: SessionDocument,
     agentConfigIdOverride?: AgentConfigId | null
   ): Promise<AcpSessionRunConfig> {
-    if (config.agentType !== 'sorbet') return config;
+    if (config.cliType !== 'builtin' || config.agentType !== 'sorbet') return config;
+    let resolved = config;
     try {
       const sessionMeta = await sessionDoc.getMetaState();
-      let resolved = config;
       if (isBotSession(sessionMeta)) {
         const bot = await readWorkspaceBotForSession(
           this.workspaceDocument.repo,
           this.workspaceId,
           sessionMeta
         );
-        if (bot && verifyWorkspaceBotOwnership(bot, this.workspaceId)) {
-          resolved = applyBotRunConfigDefaults(resolved, bot.runConfig);
+        const verifiedBot = verifyWorkspaceBot(bot, this.workspaceId);
+        if (verifiedBot?.runConfig) {
+          resolved = withAgentSessionDefaults(resolved, verifiedBot.runConfig);
         }
       }
       const agentConfigId = resolveEffectiveAcpAgentConfigId({
@@ -2254,7 +2251,7 @@ export class MessageHandler {
       this.logger.debug(
         `[${sessionDoc.sessionId}] Session defaults unavailable: ${formatErrorMessage(error)}`
       );
-      return config;
+      return resolved;
     }
   }
 

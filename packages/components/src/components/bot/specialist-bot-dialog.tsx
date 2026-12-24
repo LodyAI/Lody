@@ -69,7 +69,7 @@ import {
   useBotMachineAgentOptions,
 } from './bot-form-primitives';
 import { createBotSession, saveBotProfileAndTitle } from './bot-session-lifecycle';
-import { useBotRunConfig } from './bot-run-config';
+import { useBotRunConfigSummary } from './bot-run-config';
 
 const ACCENT_SOFT = `color-mix(in oklab, transparent, ${colors.accent} 11%)`;
 const ACCENT_BORDER = `color-mix(in oklab, transparent, ${colors.accent} 42%)`;
@@ -1174,17 +1174,16 @@ export function SpecialistBotDialog({
   const editMachineName = editBot?.machineId
     ? machines.get(editBot.machineId)?.name?.trim() || editBot.machineId
     : null;
-  const editAgentConfig = editBot?.agentConfigId
-    ? allExecutorConfigs.find((cfg) => cfg.id === editBot.agentConfigId)
-    : undefined;
+  const { committedAgentConfig: editAgentConfig, summaryLabel: editModelSummary } =
+    useBotRunConfigSummary({
+      bot: editBot ?? null,
+      machineId: editBot?.machineId,
+      agentConfigId: editBot?.agentConfigId,
+      enabled: open && mode === 'edit' && Boolean(editBot),
+    });
   const editAgentLabel = editBot
     ? (editAgentConfig?.name ?? getBotAgentProviderLabel(editAgentConfig))
     : null;
-  const { summaryLabel: editModelSummary } = useBotRunConfig({
-    bot: editBot ?? null,
-    machineId: editBot?.machineId,
-    agentConfigId: editBot?.agentConfigId,
-  });
 
   const renderVisibilitySelector = () => (
     <div {...stylex.props(styles.fieldBlock)}>

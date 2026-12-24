@@ -14,7 +14,6 @@ import {
   isLodyMemoryBinding,
   isSupportedBotAgentConfig,
   listWorkspaceBots,
-  normalizeBotRunConfig,
   normalizeBotWorkItemsMap,
   readAllWorkspaceBotRequestsFromFlock,
   readSessionBotContextKind,
@@ -29,7 +28,7 @@ import {
   selectPrunableCollabRequestIds,
   selectPrunableTriggerWorkItemIds,
   toBotProfile,
-  verifyWorkspaceBotOwnership,
+  verifyWorkspaceBot,
   writeWorkspaceBotConnectionToFlock,
   writeWorkspaceBotRequestToFlock,
   writeWorkspaceBotTriggerToFlock,
@@ -38,13 +37,13 @@ import {
   type BotConnectionDoc,
   type BotId,
   type BotProfile,
-  type BotRunConfig,
   type BotTriggerDoc,
   type BotWorkItemDoc,
   type McpServerId,
   type MemoryBinding,
   type SessionId,
   type SessionMeta,
+  type VerifiedWorkspaceBot,
   type WorkspaceBot,
   type WorkspaceFlockReadableFlock,
   type WorkspaceFlockWritableFlock,
@@ -75,7 +74,7 @@ export interface BotSessionBootstrap {
   readonly exposeBotTools: BotToolsExposure;
   readonly defaultMcpServerIds: readonly McpServerId[];
   readonly defaultMemory?: MemoryBinding;
-  readonly bot: WorkspaceBot | null;
+  readonly bot: VerifiedWorkspaceBot | null;
   readonly profile: BotProfile | null;
 }
 
@@ -311,90 +310,37 @@ export async function readBotWorkItemsForSession(
  * Checks whether a Bot session's runtime agent is permitted to execute.
  *
  * Production Bots run strictly on Lody Agent (`builtin:sorbet`). Unpackaged
- * desktop E2E runs (`LODY_E2E=1`) additionally allow the deterministic local
- * ScriptedAcpServer (`cliType: 'custom'`, `agentType: 'custom-e2e-*'`) seeded
- * through `window.__LODY_E2E_BRIDGE__.seedBot`.
+ * desktop E2E runs (`LODY_E2E=1`) additionally allow deterministic local
+ * `custom-e2e-*` agents seeded through `window.__LODY_E2E_BRIDGE__.seedBot`.
  */
-export function isBotRuntimeAgentAllowed(
-  agent: Pick<SessionMeta, 'cliType' | 'agentType'> | null | undefined
-): boolean {
-  if (isSupportedBotAgentConfig(agent)) return true;
-  return (
-    process.env.LODY_E2E === '1' &&
-    agent?.cliType === 'custom' &&
-    typeof agent.agentType === 'string' &&
-    agent.agentType.startsWith('custom-e2e-')
-  );
-}
+export const isBotRuntimeAgentAllowed = (
+  agent: Partial<Pick<SessionMeta, 'cliType' | 'agentType'>> | null | undefined
+): boolean => isSupportedBotAgentConfig(agent, { allowE2eScripted: process.env.LODY_E2E === '1' });
 
 /**
- * Enforces that Bot sessions execute strictly on Lody Agent (`builtin:sorbet`).
- * Ordinary non-Bot sessions are unaffected.
- */
-export function assertBotSupportedAgent(
-  meta: Pick<SessionMeta, 'bot'> | null | undefined,
-  agent: Pick<SessionMeta, 'cliType' | 'agentType'> | null | undefined
-): void {
-  if (!meta || !isBotSession(meta)) return;
-  if (!isBotRuntimeAgentAllowed(agent)) {
-    throw new Error(
-      '[BOT_AGENT_UNSUPPORTED] Bots only run on Lody Agent. Start a new chat or update this Bot to Lody Agent.'
-    );
-  }
-}
-
-/**
- * Fills omitted model/thinking fields on a Bot turn run-config from
- * `WorkspaceBot.runConfig` without overriding explicit turn values or bleeding
- * model-scoped options onto a different explicitly requested model.
- */
-export function applyBotRunConfigDefaults<
-  T extends {
-    modelId?: string;
-    configOptionValues?: Record<string, string | boolean>;
-  },
->(config: T, rawBotRunConfig: BotRunConfig | undefined): T {
-  const botRunConfig = normalizeBotRunConfig(rawBotRunConfig);
-  if (!botRunConfig) return config;
-  const explicitModelId =
-    config.modelId ??
-    (typeof config.configOptionValues?.model === 'string'
-      ? config.configOptionValues.model
-      : undefined);
-  const modelId = explicitModelId ?? botRunConfig.modelId;
-  const matchesBotModel =
-    !botRunConfig.modelId || !explicitModelId || explicitModelId === botRunConfig.modelId;
-  const mergedOptions =
-    matchesBotModel && botRunConfig.configOptionValues
-      ? {
-          ...botRunConfig.configOptionValues,
-          ...(config.configOptionValues ?? {}),
-        }
-      : config.configOptionValues;
-  return {
-    ...config,
-    ...(config.modelId || !modelId ? {} : { modelId }),
-    ...(mergedOptions && Object.keys(mergedOptions).length > 0
-      ? { configOptionValues: mergedOptions }
-      : {}),
-  };
-}
-
-/**
- * Authoritative CLI-side visibility and ownership gate evaluated on every Bot turn
- * (`session/create` and `session/chat`, warm or cold). Throws `[BOT_ACCESS_REVOKED]`
- * immediately when a shared Specialist Bot has been switched back to private or
- * archived, or when a non-owner attempts to post into the owner's private Bot session.
+ * Authoritative CLI-side Bot execution gate evaluated on every Bot turn
+ * (`session/create`, `session/chat`, `edit-and-resend`, and `fork`).
+ *
+ * Enforces in order:
+ * 1. Visibility, archive, and ownership verification (`[BOT_ACCESS_REVOKED]`)
+ *    before inspecting runtime details so unauthorized callers cannot probe
+ *    Bot runtime metadata.
+ * 2. Lody Agent runtime restriction (`[BOT_AGENT_UNSUPPORTED]`, `builtin:sorbet`
+ *    only in production) against `agent ?? meta`.
+ *
+ * Returns the verified `WorkspaceBot` row (`null` for ordinary or legacy
+ * `botId`-less Bot sessions).
  */
 export async function assertBotSessionExecutionAccess(
   repo: WorkspaceFlockRepoLike | null | undefined,
   workspaceId: WorkspaceId | null | undefined,
-  meta: Pick<SessionMeta, 'id' | 'userId' | 'bot'> | null | undefined,
-  requesterUserId: string | null | undefined
-): Promise<void> {
-  if (!meta || !isBotSession(meta)) return;
+  meta: Pick<SessionMeta, 'id' | 'userId' | 'bot' | 'cliType' | 'agentType'> | null | undefined,
+  requesterUserId: string | null | undefined,
+  agent?: Partial<Pick<SessionMeta, 'cliType' | 'agentType'>>
+): Promise<VerifiedWorkspaceBot | null> {
+  if (!meta || !isBotSession(meta)) return null;
   const botId = readSessionBotId(meta);
-  let bot: WorkspaceBot | null;
+  let verifiedBot: VerifiedWorkspaceBot | null;
   if (botId) {
     const read = await readWorkspaceBotByIdStrict(repo, workspaceId, botId);
     if (!read.ok) {
@@ -402,33 +348,45 @@ export async function assertBotSessionExecutionAccess(
         '[BOT_ACCESS_REVOKED] Unable to verify Bot access from the workspace catalog.'
       );
     }
-    bot = read.bot;
-    if (!bot) {
+    if (!read.bot) {
       throw new Error('[BOT_ACCESS_REVOKED] This Bot is no longer present in the workspace.');
     }
-    if (!verifyWorkspaceBotOwnership(bot, workspaceId)) {
+    verifiedBot = workspaceId ? verifyWorkspaceBot(read.bot, workspaceId) : null;
+    if (!verifiedBot) {
       throw new Error('[BOT_ACCESS_REVOKED] Bot ownership verification failed.');
     }
   } else {
-    bot = await readWorkspaceBotForSession(repo, workspaceId, meta);
-    if (bot && !verifyWorkspaceBotOwnership(bot, workspaceId)) {
-      throw new Error('[BOT_ACCESS_REVOKED] Bot ownership verification failed.');
+    const rawBot = await readWorkspaceBotForSession(repo, workspaceId, meta);
+    if (rawBot) {
+      verifiedBot = workspaceId ? verifyWorkspaceBot(rawBot, workspaceId) : null;
+      if (!verifiedBot) {
+        throw new Error('[BOT_ACCESS_REVOKED] Bot ownership verification failed.');
+      }
+    } else {
+      verifiedBot = null;
     }
   }
-  const verdict = canAccessBotSessionForUser(bot, meta, requesterUserId);
-  if (verdict.allowed) return;
-  switch (verdict.reason) {
-    case 'bot_archived':
-      throw new Error('[BOT_ACCESS_REVOKED] This Bot has been archived by its owner.');
-    case 'bot_private':
-      throw new Error(
-        '[BOT_ACCESS_REVOKED] This Bot is now private and no longer shared with the workspace.'
-      );
-    case 'bot_owner_only':
-      throw new Error(
-        '[BOT_ACCESS_REVOKED] Only the Bot owner can run turns in this Bot conversation.'
-      );
+  const verdict = canAccessBotSessionForUser(verifiedBot, meta, requesterUserId);
+  if (!verdict.allowed) {
+    switch (verdict.reason) {
+      case 'bot_archived':
+        throw new Error('[BOT_ACCESS_REVOKED] This Bot has been archived by its owner.');
+      case 'bot_private':
+        throw new Error(
+          '[BOT_ACCESS_REVOKED] This Bot is now private and no longer shared with the workspace.'
+        );
+      case 'bot_owner_only':
+        throw new Error(
+          '[BOT_ACCESS_REVOKED] Only the Bot owner can run turns in this Bot conversation.'
+        );
+    }
   }
+  if (!isBotRuntimeAgentAllowed(agent ?? meta)) {
+    throw new Error(
+      '[BOT_AGENT_UNSUPPORTED] Bots only run on Lody Agent. Start a new chat or update this Bot to Lody Agent.'
+    );
+  }
+  return verifiedBot;
 }
 
 /** Atomically upserts one Bot-owned WorkItem in Workspace Flock (`['botWorkItem', botId, workItemId]`). */
@@ -641,7 +599,7 @@ export async function resolveBotSessionBootstrap(
   const isCollabRequest = contextKind === 'collab_request';
   const includeChannels = !isCollabRequest && contextKind !== 'channel';
   const { bot, botConnections } = await withWorkspaceFlockRead<{
-    bot: WorkspaceBot | null;
+    bot: VerifiedWorkspaceBot | null;
     botConnections: Record<string, BotConnectionDoc>;
   }>(
     repo,
@@ -650,8 +608,7 @@ export async function resolveBotSessionBootstrap(
       const candidate = botId
         ? (readWorkspaceBotFromFlock(flock, botId) ?? null)
         : readWorkspaceBotForSessionFromFlock(flock, meta);
-      const verified =
-        candidate && verifyWorkspaceBotOwnership(candidate, workspaceId) ? candidate : null;
+      const verified = candidate && workspaceId ? verifyWorkspaceBot(candidate, workspaceId) : null;
       let connections: Record<string, BotConnectionDoc> = {};
       if (verified && includeChannels) {
         try {

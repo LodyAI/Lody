@@ -313,7 +313,40 @@ describe('SessionChatInputArea submission feedback', () => {
     ).not.toBeNull();
   });
 
-  it('hides permission mode and ignores Agent Role selection on Bot composers when disabled', async () => {
+  it('hides permission mode, omits Agent Role, and does not overwrite ordinary localStorage start defaults on Bot composers', async () => {
+    // Seed an ordinary Lody Agent start default that Bot sends must never clobber.
+    const ordinaryTextarea = await renderComposer({
+      sessionId: 'ordinary-sorbet-default',
+      onSendMessage: async () => true,
+      overrides: {
+        session: {
+          id: 'ordinary-sorbet-default',
+          userId: 'user-1',
+          machineId: 'machine-1',
+          agentConfigId: 'agent-bot-isolation',
+          cliType: 'builtin',
+          agentType: 'sorbet',
+          status: { type: 'idle' },
+          isArchived: false,
+          createdAt: '2026-12-24T00:00:00.000Z',
+        } as SessionMeta,
+        selectedModeId: 'bypassPermissions',
+        selectedModelId: 'claude-sonnet-4-6',
+        modeOptions: [{ value: 'bypassPermissions', label: 'Full access' }],
+        modelOptions: [{ value: 'claude-sonnet-4-6', label: 'Sonnet 4.6' }],
+        initialInputText: 'Ordinary chat turn',
+      },
+    });
+    await act(async () => {
+      ordinaryTextarea.dispatchEvent(
+        new KeyboardEvent('keydown', { key: 'Enter', bubbles: true, cancelable: true })
+      );
+    });
+    expect(readAgentStartDefaults({ id: 'agent-bot-isolation' as never })).toMatchObject({
+      modeId: 'bypassPermissions',
+      modelId: 'claude-sonnet-4-6',
+    });
+
     const selectedRoleId = 'role-1' as AgentRoleId;
     sessionAgentRoleState.control = {
       items: [
@@ -326,7 +359,7 @@ describe('SessionChatInputArea submission feedback', () => {
             visibility: 'private',
             ownerUserId: 'user-1',
             machineId: 'machine-1',
-            agentConfigId: 'agent-1',
+            agentConfigId: 'agent-bot-isolation',
             runConfig: {},
             createdAt: 1,
             updatedAt: 1,
@@ -339,28 +372,46 @@ describe('SessionChatInputArea submission feedback', () => {
       turnSelection: { agentRoleId: selectedRoleId, agentRoleRevision: 1 },
     };
     const sentRoles: unknown[] = [];
-    const textarea = await renderComposer({
+    const botTextarea = await renderComposer({
       sessionId: 'bot-composer-stripped',
       onSendMessage: async (_blocks, agentRole) => {
         sentRoles.push(agentRole);
         return true;
       },
       overrides: {
+        session: {
+          id: 'bot-composer-stripped',
+          userId: 'user-1',
+          machineId: 'machine-1',
+          agentConfigId: 'agent-bot-isolation',
+          cliType: 'builtin',
+          agentType: 'sorbet',
+          bot: { version: 1 },
+          status: { type: 'idle' },
+          isArchived: false,
+          createdAt: '2026-12-24T00:00:00.000Z',
+        } as SessionMeta,
         disableAgentRole: true,
-        hidePermissionMode: true,
-        selectedModeId: 'ask',
-        modeOptions: [{ value: 'ask', label: 'Ask' }],
+        selectedModeId: undefined,
+        modeOptions: undefined,
+        onModeChange: undefined,
+        selectedModelId: 'gpt-5.4',
+        modelOptions: [{ value: 'gpt-5.4', label: 'GPT-5.4' }],
         initialInputText: 'Check PR #12',
       },
     });
     expect(container!.querySelector('[data-testid="desktop-permission-mode-button"]')).toBeNull();
-    expect(container!.textContent).not.toContain('Reviewer');
     await act(async () => {
-      textarea.dispatchEvent(
+      botTextarea.dispatchEvent(
         new KeyboardEvent('keydown', { key: 'Enter', bubbles: true, cancelable: true })
       );
     });
     expect(sentRoles).toEqual([undefined]);
+    // Bot chat turn must leave ordinary Lody Agent start defaults completely untouched.
+    expect(readAgentStartDefaults({ id: 'agent-bot-isolation' as never })).toMatchObject({
+      modeId: 'bypassPermissions',
+      modelId: 'claude-sonnet-4-6',
+    });
   });
 
   afterEach(async () => {

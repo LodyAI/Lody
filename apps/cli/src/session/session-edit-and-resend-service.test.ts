@@ -1003,4 +1003,25 @@ describe('SessionEditAndResendService non-resident first-message recovery', () =
     const allowedResult = await staleHarness.service.editAndResend(spec);
     expect(allowedResult, JSON.stringify(allowedResult)).toMatchObject({ success: true });
   });
+
+  it('rejects edit-and-resend on a resident legacy non-Sorbet Bot at entry before runtime reuse', async () => {
+    const harness = createHarness({
+      resident: true,
+      acpSessionId: 'acp-bot-claude',
+      meta: {
+        cliType: 'builtin',
+        agentType: 'claude',
+        bot: { version: 1 },
+      },
+    });
+    const result = await harness.service.editAndResend(spec);
+    expect(result).toMatchObject({
+      success: false,
+      error: {
+        code: 'MACHINE_ACCESS_DENIED',
+        message: expect.stringContaining('[BOT_AGENT_UNSUPPORTED]'),
+      },
+    });
+    expect(harness.agentClient.prepareReplacementSession).not.toHaveBeenCalled();
+  });
 });

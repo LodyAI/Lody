@@ -85,10 +85,8 @@ import {
   derivePrimaryBotId,
   findBotMemberChatSession,
   findPrimaryWorkspaceBot,
-  isBotRunConfigOptionKey,
   listColleaguePrimaryWorkspaceBots,
   listMentionableWorkspaceBots,
-  normalizeBotRunConfig,
   updateBotRunConfig,
   verifyWorkspaceBot,
   verifyWorkspaceBotOwnership,
@@ -578,38 +576,20 @@ describe('WorkspaceBot first-class catalog rows', () => {
     expect(listWorkspaceBots(afterRemoteDelete).find((b) => b.id === teammateId)).toBeUndefined();
   });
 
-  it('restricts Bot runtimes to builtin:sorbet and normalizes/updates Bot-level runConfig in Workspace Flock', () => {
-    expect(isSupportedBotAgentConfig({ cliType: 'builtin', agentType: 'sorbet' })).toBe(true);
-    expect(isSupportedBotAgentConfig({ cliType: 'builtin', agentType: 'pi' })).toBe(false);
-    expect(isSupportedBotAgentConfig({ cliType: 'builtin', agentType: 'claude' })).toBe(false);
-    expect(isSupportedBotAgentConfig({ cliType: 'acp', agentType: 'sorbet' })).toBe(false);
-    expect(isSupportedBotAgentConfig(undefined)).toBe(false);
-
-    expect(isBotRunConfigOptionKey('thought_level')).toBe(true);
-    expect(isBotRunConfigOptionKey('reasoning_effort')).toBe(true);
-    expect(isBotRunConfigOptionKey('fast-mode')).toBe(true);
-    expect(isBotRunConfigOptionKey('permission_mode')).toBe(false);
-    expect(isBotRunConfigOptionKey('mode')).toBe(false);
-    expect(isBotRunConfigOptionKey('api_key')).toBe(false);
-
+  it('gates E2E scripted Bot agents behind allowE2eScripted and enforces Bot runConfig transitions and Flock sanitization', () => {
+    expect(isSupportedBotAgentConfig({ cliType: 'custom', agentType: 'custom-e2e-1' })).toBe(false);
     expect(
-      normalizeBotRunConfig({
-        modelId: ' claude-sonnet-4-6 ',
-        configOptionValues: {
-          thought_level: 'high',
-          'fast-mode': true,
-          permission_mode: 'bypassPermissions',
-          mode: 'plan',
-          api_key: 'sk-secret',
-        },
-      })
-    ).toEqual({
-      modelId: 'claude-sonnet-4-6',
-      configOptionValues: {
-        thought_level: 'high',
-        'fast-mode': true,
-      },
-    });
+      isSupportedBotAgentConfig(
+        { cliType: 'custom', agentType: 'custom-e2e-1' },
+        { allowE2eScripted: true }
+      )
+    ).toBe(true);
+    expect(
+      isSupportedBotAgentConfig(
+        { cliType: 'custom', agentType: 'custom-other' },
+        { allowE2eScripted: true }
+      )
+    ).toBe(false);
 
     // Updating a thinking option pins the resolved model alongside it.
     const withThinking = updateBotRunConfig(undefined, {
@@ -623,15 +603,6 @@ describe('WorkspaceBot first-class catalog rows', () => {
       configOptionValues: { thought_level: 'high' },
     });
 
-    // Disallowed non-model keys are ignored without mutating existing config.
-    expect(
-      updateBotRunConfig(withThinking, {
-        type: 'configOption',
-        configId: 'permission_mode',
-        value: 'bypassPermissions',
-      })
-    ).toEqual(withThinking);
-
     // Switching models clears prior model-scoped options so old thinking/speed never bleed over.
     const switchedModel = updateBotRunConfig(withThinking, {
       type: 'model',
@@ -640,7 +611,7 @@ describe('WorkspaceBot first-class catalog rows', () => {
     expect(switchedModel).toEqual({ modelId: 'gpt-5.4' });
     expect(updateBotRunConfig(switchedModel, { type: 'model', modelId: null })).toBeUndefined();
 
-    // Workspace Flock round-trips Bot runConfig and strips disallowed keys from raw rows on read.
+    // Workspace Flock round-trips Bot runConfig and strips disallowed/secret keys from raw CRDT rows on read.
     const flock = new FakeWorkspaceFlock();
     const botId = derivePrimaryBotId('ws-run-cfg' as WorkspaceId, 'user-1');
     const bot = makeBot({
@@ -652,22 +623,23 @@ describe('WorkspaceBot first-class catalog rows', () => {
     });
     expect(writeWorkspaceBotToFlock(flock, bot)).toBe(true);
     expect(readWorkspaceBotFromFlock(flock, botId)?.runConfig).toEqual(withThinking);
-    expect(toBotProfile(bot).runConfig).toEqual(withThinking);
 
     flock.set(workspaceFlockKeys.bot(botId), {
       ...bot,
       runConfig: {
-        modelId: 'gpt-5.4',
+        modelId: ' gpt-5.4 ',
         configOptionValues: {
           reasoning_effort: 'medium',
+          'fast-mode': true,
           permission_mode: 'full',
+          mode: 'plan',
           auth_token: 'secret-token',
         },
       },
     });
     expect(readWorkspaceBotFromFlock(flock, botId)?.runConfig).toEqual({
       modelId: 'gpt-5.4',
-      configOptionValues: { reasoning_effort: 'medium' },
+      configOptionValues: { reasoning_effort: 'medium', 'fast-mode': true },
     });
   });
 

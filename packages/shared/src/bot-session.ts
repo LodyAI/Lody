@@ -111,10 +111,27 @@ export const readSessionPendingDecision = (
   return { at, ...(title ? { title } : {}) };
 };
 
-/** Builtin Agent provider supported as Bot hosts (`builtin:sorbet` / Lody Agent). */
+/** Agent ID / type prefixes minted by the unpackaged desktop E2E bridge (`seedCustomAgent`). */
+export const E2E_SCRIPTED_BOT_AGENT_ID_PREFIX = 'e2e-' as const;
+export const E2E_SCRIPTED_BOT_AGENT_TYPE_PREFIX = `custom-${E2E_SCRIPTED_BOT_AGENT_ID_PREFIX}` as const;
+
+/**
+ * Builtin Agent provider supported as Bot hosts (`builtin:sorbet` / Lody Agent).
+ *
+ * Pass `{ allowE2eScripted: true }` ONLY from platform runtime gates backed by
+ * `LODY_E2E=1` (CLI) or `window.__LODY_E2E__ === true` (unpackaged Electron
+ * renderer) so deterministic desktop E2E harnesses can execute scripted Bot
+ * sessions without weakening production onboarding or execution restrictions.
+ */
 export const isSupportedBotAgentConfig = (
-  config: Pick<AgentConfigMeta, 'cliType' | 'agentType'> | null | undefined
-): boolean => config?.cliType === 'builtin' && config.agentType === 'sorbet';
+  config: Partial<Pick<AgentConfigMeta, 'cliType' | 'agentType'>> | null | undefined,
+  options?: { readonly allowE2eScripted?: boolean }
+): boolean =>
+  (config?.cliType === 'builtin' && config.agentType === 'sorbet') ||
+  (options?.allowE2eScripted === true &&
+    config?.cliType === 'custom' &&
+    typeof config.agentType === 'string' &&
+    config.agentType.startsWith(E2E_SCRIPTED_BOT_AGENT_TYPE_PREFIX));
 
 /** Human-readable provider label for a Bot-capable builtin agent configuration. */
 export const getBotAgentProviderLabel = (

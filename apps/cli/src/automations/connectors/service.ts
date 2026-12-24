@@ -13,7 +13,7 @@ import {
   patchSessionBotMarker,
   resolveEffectivePrimaryChatDelivery,
   schedulePolicyTriggerId,
-  verifyWorkspaceBotOwnership,
+  verifyWorkspaceBot,
   type BotConnectorStatusSummary,
   type BotExternalRef,
   type BotId,
@@ -1504,12 +1504,8 @@ export class BotTriggerService {
             effectiveBotId
           )
         : null);
-    const botMemory =
-      effectiveBot &&
-      !effectiveBot.isArchived &&
-      verifyWorkspaceBotOwnership(effectiveBot, this.deps.workspaceId)
-        ? effectiveBot.memory
-        : undefined;
+    const verifiedBot = verifyWorkspaceBot(effectiveBot, this.deps.workspaceId);
+    const botMemory = verifiedBot && !verifiedBot.isArchived ? verifiedBot.memory : undefined;
     const policy = parsePolicy(row.policy_json);
     const config = parseTriggerConfig(row.config_json, this.deps.logger, row.id);
     const summary = config ? formatConnectorTriggerSummary(config) : undefined;
@@ -1553,9 +1549,6 @@ export class BotTriggerService {
       this.scheduleNextTick(DEFERRED_RETRY_MS);
       return;
     }
-
-    const primaryDoc = await this.deps.manager.getOrCreateSessionDoc(primarySessionId);
-    const primaryBackend = await createSessionBackend(primaryDoc, primaryMeta);
 
     for (const group of toDispatch) {
       const { subjectKey, events } = group;
@@ -1699,7 +1692,7 @@ export class BotTriggerService {
         const result = await enqueueBotSessionTurn({
           manager: this.deps.manager,
           workspaceId: this.deps.workspaceId,
-          bot: effectiveBot,
+          bot: verifiedBot,
           sessionId: contextSessionId,
           machineId: this.deps.machineId,
           meta: { ...contextMeta, cliType, agentType },
@@ -1711,8 +1704,6 @@ export class BotTriggerService {
           historySource: {
             sessionId: primarySessionId,
             meta: primaryMeta,
-            doc: primaryDoc,
-            backend: primaryBackend,
           },
           overrides: { memory: botMemory },
           isAborted: () => this.lifecycle.isDisposingOrDisposed,

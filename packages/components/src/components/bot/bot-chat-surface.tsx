@@ -133,8 +133,6 @@ import {
 import { buildBotThreadDirectoryIndex, type BotThreadDirectoryIndex } from './bot-thread-model';
 import { useBotRunConfig } from './bot-run-config';
 
-const EMPTY_MODE_OPTIONS: never[] = [];
-const NOOP_MODE_CHANGE = () => {};
 const NOOP_CAPTURE_RUN_CONFIG = () => undefined;
 
 const LazyBotObservabilityHeaderButton = lazy(() =>
@@ -389,7 +387,7 @@ export const BotChatSurface = memo(
       mode: {
         values: [],
         current: null,
-        onSelect: NOOP_MODE_CHANGE,
+        onSelect: () => {},
       },
       model: {
         values: modelOptions.map((option) => option.value),
@@ -1106,12 +1104,9 @@ export const BotChatSurface = memo(
                   canStopAgent={activeAssistantTurnId != null}
                   isDark={isDark}
                   isEmptyConversation={isEmptyConversation}
-                  selectedModeId={null}
                   selectedModelId={selectedModelId}
                   disableAgentRole
-                  hidePermissionMode
                   runConfigDisabledReason={runConfigDisabledReason}
-                  modeOptions={EMPTY_MODE_OPTIONS}
                   modelOptions={modelOptions}
                   quotaConfig={committedAgentConfig}
                   configOptionSelectors={configOptionSelectors}
@@ -1123,7 +1118,6 @@ export const BotChatSurface = memo(
                   mcpDefaultsFailed={mcpSelection.defaultsFailed}
                   onRetryMcpDefaults={mcpSelection.retryDefaults}
                   hideTopSpacer
-                  onModeChange={NOOP_MODE_CHANGE}
                   onModelChange={handleModelChange}
                   onConfigOptionChange={handleConfigOptionChange}
                   onSendMessage={handleSendMessage}

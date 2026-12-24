@@ -21,7 +21,6 @@ import { useTranslation } from 'react-i18next';
 import {
   currentWorkspaceIdAtom,
   currentWorkspaceSlugAtom,
-  getAllAgentConfigAtom,
   settingsDialogOpenAtom,
 } from '@/atoms';
 import { localMachineIdAtom } from '@/atoms/local-probe';
@@ -31,7 +30,7 @@ import {
   saveBotProfileAndTitle,
   useResetBotConversation,
 } from '@/components/bot/bot-session-lifecycle';
-import { useBotRunConfig } from '@/components/bot/bot-run-config';
+import { useBotRunConfigSummary } from '@/components/bot/bot-run-config';
 import { LodyBotMascot } from '@/components/bot/lody-bot-icon';
 import { MemoryBindingPicker } from '@/components/memory/memory-binding-picker';
 import { useMachineOnlineStatus, useOnlineMachineIds } from '@/hooks/use-machine-online-status';
@@ -454,7 +453,6 @@ export function BotSetting() {
   const { repos: memoryRepos } = useMemoryRepos();
   const { readFile, writeFile } = useMemoryRepoActions();
   const { machines } = useVisibleMachineMetas({ includeMachineFlock: false });
-  const allAgentConfigs = useAtomValue(getAllAgentConfigAtom);
   const { updateSessionMetadata } = useSessionActions();
   const { resetBotConversation, creating: creatingNewConversation } = useResetBotConversation();
   const [saving, setSaving] = useState(false);
@@ -611,15 +609,12 @@ export function BotSetting() {
   const machineName = primaryBot
     ? machines.get(primaryBot.machineId)?.name?.trim() || primaryBot.machineId
     : null;
-  const agentName = useMemo(() => {
-    if (!primaryBot?.agentConfigId) return null;
-    return allAgentConfigs.find((cfg) => cfg.id === primaryBot.agentConfigId)?.name ?? null;
-  }, [allAgentConfigs, primaryBot?.agentConfigId]);
-  const { summaryLabel: modelSummary } = useBotRunConfig({
+  const { committedAgentConfig, summaryLabel: modelSummary } = useBotRunConfigSummary({
     bot: primaryBot,
     machineId: primaryBot?.machineId,
     agentConfigId: primaryBot?.agentConfigId,
   });
+  const agentName = committedAgentConfig?.name ?? null;
 
   const handleCreateMemory = async (repoName: string) => {
     if (!primaryBot || !runtime || !workspaceId || runtime.workspaceId !== workspaceId) {

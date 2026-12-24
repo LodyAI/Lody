@@ -83,6 +83,7 @@ import { useProviderQuotaRefresh } from '@/hooks/use-provider-quota-refresh';
 import { useResolvedMachineMeta } from '@/hooks/use-resolved-machine-meta';
 import { useSessionPromptSuggestion } from '@/hooks/use-session-prompt-suggestion';
 import {
+  isBotSession,
   snapshotAgentRole,
   machineSupportsInlineAttachments,
   machineSupportsMessageQuotes,
@@ -141,6 +142,7 @@ import {
   type ComposerRunConfigOverrides,
   type SessionTurnAgentRoleSelection as ComposerTurnAgentRoleSelection,
 } from '@/lib/composer-agent-roles';
+import { resolvePermissionModeFace } from '@/lib/permission-mode-face';
 import {
   AgentRoleEditorDialog,
   openAgentRoleEditorForCreate,
@@ -904,7 +906,7 @@ export interface SessionChatInputAreaProps {
   externalHistorySyncLabel?: string;
   isDark: boolean;
   isEmptyConversation: boolean;
-  selectedModeId: string | null;
+  selectedModeId?: string | null;
   selectedModelId: string | null;
   /** Role identity restored from the latest accepted/queued Turn. */
   durableAgentRoleId?: AgentRoleId | null;
@@ -921,7 +923,7 @@ export interface SessionChatInputAreaProps {
   mcpAttention?: McpSendAttention;
   /** True when the composer run config differs through an unsent user edit. */
   runConfigHasUserEdits?: boolean;
-  modeOptions: AcpSessionSelectOption[];
+  modeOptions?: AcpSessionSelectOption[];
   modelOptions: AcpSessionSelectOption[];
   /** Subscription limits already resolved from this session's machine Flock data. */
   rateLimits?: MachineRateLimits;
@@ -951,7 +953,7 @@ export interface SessionChatInputAreaProps {
    */
   hideTopSpacer?: boolean;
   firstTurnPromptPrefix?: string;
-  onModeChange: (value: string) => void;
+  onModeChange?: (value: string) => void;
   onModelChange: (value: string) => void;
   onConfigOptionChange?: (configId: string, value: AcpConfigOptionValue) => void;
   onSendMessage: (
@@ -970,11 +972,6 @@ export interface SessionChatInputAreaProps {
    * Bot chats, which own their own identity and never take on an Agent Role).
    */
   disableAgentRole?: boolean;
-  /**
-   * Hides Permission Mode controls from the composer footer and Slash Hub
-   * (used by Bot chats, which expose only model/thinking quick controls).
-   */
-  hidePermissionMode?: boolean;
   /**
    * Keeps the run-config button visible as read-only info while disabling
    * changes (e.g. non-owner teammates viewing a shared Bot).
@@ -1077,6 +1074,9 @@ export type SessionChatInputAreaHandle = {
   ) => SessionTurnAgentRoleSelection;
 };
 
+const EMPTY_MODE_OPTIONS: AcpSessionSelectOption[] = [];
+const NOOP_MODE_CHANGE = () => {};
+
 export const SessionChatInputArea = memo(
   forwardRef<SessionChatInputAreaHandle, SessionChatInputAreaProps>(function SessionChatInputArea(
     {
@@ -1094,7 +1094,7 @@ export const SessionChatInputArea = memo(
       externalHistorySyncLabel,
       isDark,
       isEmptyConversation,
-      selectedModeId,
+      selectedModeId = null,
       selectedModelId,
       durableAgentRoleId,
       durableAgentRoleRevision,
@@ -1106,7 +1106,7 @@ export const SessionChatInputArea = memo(
       onRetryMcpDefaults,
       mcpAttention,
       runConfigHasUserEdits,
-      modeOptions,
+      modeOptions = EMPTY_MODE_OPTIONS,
       modelOptions,
       rateLimits,
       quotaConfig,
@@ -1121,7 +1121,7 @@ export const SessionChatInputArea = memo(
       firstTurnPromptPrefix,
       freeTurnLimitNotice,
       mcp,
-      onModeChange,
+      onModeChange = NOOP_MODE_CHANGE,
       onModelChange,
       onConfigOptionChange,
       onSendMessage,
@@ -1130,7 +1130,6 @@ export const SessionChatInputArea = memo(
       onRemoveQueueItem: _onRemoveQueueItem,
       composerAgent,
       disableAgentRole = false,
-      hidePermissionMode = false,
       runConfigDisabledReason,
       agentRoleControl,
       onAgentRoleSaved,
@@ -2981,9 +2980,11 @@ export const SessionChatInputArea = memo(
             // publishes its own suggestion.
             if (!scheduledAt && !editing)
               promptSuggestionRef.current.markPromptSuggestionAnswered(shownPromptSuggestion);
-            // A configuration picked inside a conversation is what the person
-            // wants next time too. A Role's values are the Role's, not theirs.
-            if (!scheduledAt && !editing && !role && activeAgentConfigId) {
+            // A configuration picked inside an ordinary conversation is what the
+            // person wants next time too. A Role's values belong to the Role,
+            // and a Bot's values live on `WorkspaceBot.runConfig` rather than
+            // personal `localStorage` start defaults.
+            if (!scheduledAt && !editing && !role && activeAgentConfigId && !isBotSession(session)) {
               const sent = agentRoleRunConfigRef.current;
               learnAgentStartDefaults(activeAgentConfigId, {
                 modeId: sent.modeId,
@@ -3305,6 +3306,7 @@ export const SessionChatInputArea = memo(
     const sessionOnlineMachineResources = useAtomValue(onlineMachineResourcesAtom);
     workspaceAgentRolesRef.current = accessibleAgentRoles;
     const sessionAgentRole = useSessionAgentRole({
+      enabled: !disableAgentRole && !agentRoleControl,
       sessionId: session.id,
       selectionScope: agentRoleSelectionScope,
       provenanceRoleId: session.agentRoleId,
@@ -3327,25 +3329,25 @@ export const SessionChatInputArea = memo(
       runConfigHasUserEdits,
       onConfigOptionChange,
     });
-    const effectiveAgentRoleControl = agentRoleControl ?? sessionAgentRole;
-    const selectedAgentRoleItem = effectiveAgentRoleControl.selectedRoleId
-      ? effectiveAgentRoleControl.items.find(
-          (item) => item.role.id === effectiveAgentRoleControl.selectedRoleId
+    const activeAgentRoleControl: SessionAgentRoleControl | null = disableAgentRole
+      ? null
+      : (agentRoleControl ?? sessionAgentRole);
+    const selectedAgentRoleItem = activeAgentRoleControl?.selectedRoleId
+      ? activeAgentRoleControl.items.find(
+          (item) => item.role.id === activeAgentRoleControl.selectedRoleId
         )
       : undefined;
     const machineAgentConfigs = useAtomValue(getAgentConfigsByMachineAtomFamily(session.machineId));
     const compactPlaceholderName =
-      (!disableAgentRole ? selectedAgentRoleItem?.role.name : null) ??
+      selectedAgentRoleItem?.role.name ??
       resolvedComposerAgent.target.agentConfig?.name ??
       machineAgentConfigs.find((config) => config.id === activeAgentConfigId)?.name ??
       null;
-    const selectedAgentRoleItemId = disableAgentRole ? undefined : selectedAgentRoleItem?.role.id;
-    const selectedAgentRoleItemRevision = disableAgentRole
-      ? undefined
-      : selectedAgentRoleItem?.role.revision;
+    const selectedAgentRoleItemId = selectedAgentRoleItem?.role.id;
+    const selectedAgentRoleItemRevision = selectedAgentRoleItem?.role.revision;
     const agentRoleTurnSelection = useMemo<SessionTurnAgentRoleSelection>(
       () =>
-        disableAgentRole
+        !activeAgentRoleControl
           ? undefined
           : agentRoleControl
             ? selectedAgentRoleItemId && selectedAgentRoleItemRevision !== undefined
@@ -3358,19 +3360,18 @@ export const SessionChatInputArea = memo(
                     : undefined,
                 }
               : null
-            : sessionAgentRole.turnSelection,
+            : activeAgentRoleControl.turnSelection,
       [
-        disableAgentRole,
+        activeAgentRoleControl,
         agentRoleControl,
         selectedAgentRoleItemId,
         selectedAgentRoleItemRevision,
         selectedAgentRoleItem,
-        sessionAgentRole.turnSelection,
       ]
     );
     useLayoutEffect(() => {
       agentRoleTurnSelectionRef.current = agentRoleTurnSelection;
-      selectedAgentRoleRef.current = disableAgentRole ? undefined : selectedAgentRoleItem?.role;
+      selectedAgentRoleRef.current = selectedAgentRoleItem?.role;
       agentRoleRunConfigRef.current = {
         modeId: selectedModeId,
         modelId: selectedModelId,
@@ -3379,19 +3380,17 @@ export const SessionChatInputArea = memo(
     }, [
       agentRoleTurnSelection,
       configOptionValues,
-      disableAgentRole,
       selectedAgentRoleItem?.role,
       selectedModeId,
       selectedModelId,
     ]);
     const agentRolesProp = useMemo(
       () =>
-        disableAgentRole
-          ? undefined
-          : {
-              items: effectiveAgentRoleControl.items,
-              selectedRoleId: effectiveAgentRoleControl.selectedRoleId,
-              onSelect: effectiveAgentRoleControl.onSelect,
+        activeAgentRoleControl
+          ? {
+              items: activeAgentRoleControl.items,
+              selectedRoleId: activeAgentRoleControl.selectedRoleId,
+              onSelect: activeAgentRoleControl.onSelect,
               onCreate: () =>
                 setAgentRoleEditor(
                   openAgentRoleEditorForCreate(
@@ -3404,22 +3403,32 @@ export const SessionChatInputArea = memo(
                     })
                   )
                 ),
-            },
+            }
+          : undefined,
       [
+        activeAgentRoleControl,
         configOptionValues,
-        disableAgentRole,
         modelOptions.length,
         selectedModelId,
         selectedModeId,
         activeAgentConfigId,
         session.machineId,
-        effectiveAgentRoleControl,
       ]
     );
+    const hasPermissionModeControl = useMemo(
+      () =>
+        resolvePermissionModeFace({
+          modeOptions,
+          selectedModeId,
+          configOptionSelectors,
+          configOptionValues,
+        }).options.length > 0,
+      [configOptionSelectors, configOptionValues, modeOptions, selectedModeId]
+    );
     const selectedAgentRolePinsPermissionMode = useMemo(() => {
-      if (disableAgentRole || !effectiveAgentRoleControl.selectedRoleId) return false;
-      const selectedRole = effectiveAgentRoleControl.items.find(
-        (item) => item.role.id === effectiveAgentRoleControl.selectedRoleId
+      if (!activeAgentRoleControl?.selectedRoleId) return false;
+      const selectedRole = activeAgentRoleControl.items.find(
+        (item) => item.role.id === activeAgentRoleControl.selectedRoleId
       )?.role;
       return isPermissionModePinnedByRole(selectedRole, {
         modeOptions,
@@ -3428,13 +3437,11 @@ export const SessionChatInputArea = memo(
         configOptionValues,
       });
     }, [
+      activeAgentRoleControl,
       configOptionSelectors,
       configOptionValues,
-      disableAgentRole,
       modeOptions,
       selectedModeId,
-      effectiveAgentRoleControl.items,
-      effectiveAgentRoleControl.selectedRoleId,
     ]);
     const mobileFooterSelectorNode = isMobile ? (
       <MobileSessionRunConfig
@@ -3446,8 +3453,8 @@ export const SessionChatInputArea = memo(
         modelOptions={modelOptions}
         selectedModelId={selectedModelId}
         onModelChange={onModelChange}
-        modeOptions={hidePermissionMode ? [] : modeOptions}
-        selectedModeId={hidePermissionMode ? null : selectedModeId}
+        modeOptions={modeOptions}
+        selectedModeId={selectedModeId}
         onModeChange={onModeChange}
         configOptionSelectors={configOptionSelectors}
         configOptionValues={configOptionValues}
@@ -3481,11 +3488,11 @@ export const SessionChatInputArea = memo(
           configOptionSelectors={configOptionSelectors}
           configOptionValues={configOptionValues}
           onConfigOptionChange={onConfigOptionChange}
-          modeOptions={hidePermissionMode ? [] : modeOptions}
-          selectedModeId={hidePermissionMode ? null : selectedModeId}
+          modeOptions={modeOptions}
+          selectedModeId={selectedModeId}
           agentRoles={agentRolesProp}
         />
-        {hidePermissionMode || selectedAgentRolePinsPermissionMode ? null : (
+        {!hasPermissionModeControl || selectedAgentRolePinsPermissionMode ? null : (
           <DesktopPermissionModeButton
             disabled={submissionPending}
             modeOptions={modeOptions}
@@ -3699,8 +3706,8 @@ export const SessionChatInputArea = memo(
             modelOptions,
             selectedModelId,
             onModelChange,
-            modeOptions: hidePermissionMode ? [] : modeOptions,
-            selectedModeId: hidePermissionMode ? null : selectedModeId,
+            modeOptions,
+            selectedModeId,
             onModeChange,
             configOptionSelectors: configOptionSelectors ?? [],
             configOptionValues,
@@ -3723,11 +3730,10 @@ export const SessionChatInputArea = memo(
         null;
 
       const sessionRoleAvailabilityById = new Map(
-        effectiveAgentRoleControl.items.map((item) => [item.role.id, item.availability])
+        (activeAgentRoleControl?.items ?? []).map((item) => [item.role.id, item.availability])
       );
-      const roleItems = disableAgentRole
-        ? []
-        : buildSlashHubRoleItems({
+      const roleItems = activeAgentRoleControl
+        ? buildSlashHubRoleItems({
             surface: 'session',
             roles: accessibleAgentRoles,
             currentMachineId: session.machineId,
@@ -3740,7 +3746,8 @@ export const SessionChatInputArea = memo(
                 reason: 'machine_offline',
               },
             t,
-          });
+          })
+        : [];
 
       const usageSummary = resolveAgentQuotaSummary({
         rateLimits,
@@ -3755,19 +3762,19 @@ export const SessionChatInputArea = memo(
         const prevModelId = selectedModelId;
         const prevModeId = selectedModeId;
         const prevConfigValues = { ...(configOptionValues ?? {}) };
-        const prevRoleId = disableAgentRole ? null : effectiveAgentRoleControl.selectedRoleId;
+        const prevRoleId = activeAgentRoleControl?.selectedRoleId ?? null;
         const prevMcpIds = mcp ? [...mcp.selectedIds] : null;
         return () => {
           if (prevAgent && resolvedOnAgentConfigChange) {
             resolvedOnAgentConfigChange(prevAgent);
           }
-          if (!disableAgentRole && prevRoleId) {
-            effectiveAgentRoleControl.onSelect(prevRoleId);
+          if (activeAgentRoleControl && prevRoleId) {
+            activeAgentRoleControl.onSelect(prevRoleId);
           } else {
-            if (!disableAgentRole) effectiveAgentRoleControl.onSelect(null);
+            activeAgentRoleControl?.onSelect(null);
             if (!runConfigDisabledReason) {
               if (prevModelId) onModelChange?.(prevModelId);
-              if (!hidePermissionMode && prevModeId) onModeChange?.(prevModeId);
+              if (prevModeId) onModeChange?.(prevModeId);
               for (const [cfgId, cfgVal] of Object.entries(prevConfigValues)) {
                 onConfigOptionChange?.(cfgId, cfgVal);
               }
@@ -3798,19 +3805,19 @@ export const SessionChatInputArea = memo(
           contextUsedPercent: contextData?.usedPercentage ?? null,
           onRefresh: refreshQuota,
         },
-        ...(disableAgentRole
-          ? {}
-          : {
+        ...(activeAgentRoleControl
+          ? {
               roles: {
-                activeRoleId: effectiveAgentRoleControl.selectedRoleId,
+                activeRoleId: activeAgentRoleControl.selectedRoleId,
                 activeRoleName: selectedAgentRoleItem?.role.name ?? null,
                 items: roleItems,
                 onSelectRole: (roleItem) => {
                   if (!roleItem.selectable) return;
-                  effectiveAgentRoleControl.onSelect(roleItem.role.id);
+                  activeAgentRoleControl.onSelect(roleItem.role.id);
                 },
               },
-            }),
+            }
+          : {}),
         mcp,
         sessionActions: slashHubSessionActions,
         cloudMachine: slashHubCloudMachine,
@@ -3826,15 +3833,13 @@ export const SessionChatInputArea = memo(
     }, [
       accessibleAgentRoles,
       activeAgentConfigId,
+      activeAgentRoleControl,
       activeAgentType,
       attachmentAddEnabled,
       composerAgentSelection,
       configOptionSelectors,
       configOptionValues,
-      disableAgentRole,
-      effectiveAgentRoleControl,
       handleAttachmentAddClick,
-      hidePermissionMode,
       isArchived,
       isMobile,
       machineAgentConfigs,

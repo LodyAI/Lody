@@ -679,7 +679,7 @@ describe('useSessionAgentSwitch hook', () => {
     });
   });
 
-  it('unlocks agent switching on empty Bot/reset conversations and locks archived empty sessions', async () => {
+  it('unlocks agent switching on empty allowEmptyAgentSelection conversations and locks archived empty sessions', async () => {
     const machineId = 'machine-bot-1' as MachineId;
     const sorbetId = 'cfg-sorbet' as AgentConfigId;
     const piId = 'cfg-pi' as AgentConfigId;
@@ -799,7 +799,7 @@ describe('useSessionAgentSwitch hook', () => {
     await renderConsumer();
     expect(latest.resolveComposerAgent().mode).toEqual({ kind: 'locked' });
 
-    // Non-Bot root sessions with allowEmptyAgentSelection=false stay read-only when empty.
+    // Root sessions with allowEmptyAgentSelection=false stay read-only when empty.
     currentSession = { ...currentSession, isArchived: false };
     allowEmptyAgentSelection = false;
     await renderConsumer();
