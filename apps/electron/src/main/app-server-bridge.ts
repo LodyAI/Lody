@@ -91,8 +91,14 @@ export type MainToBridgeMessage =
       clientInstanceId?: string
       daemonRunFilePath?: string
       fallbackTerminalSocketPath?: string
+      localAgentEnabled?: boolean
       accountEpoch: number
       workspaceEpoch: number
+    }
+  | {
+      type: 'bridge:data-plane-control'
+      enabled?: boolean
+      wake?: boolean
     }
   | {
       type: 'attach-window'
@@ -239,6 +245,11 @@ export const METHOD_TERMINAL_CLOSE = 'terminal/close' as const
 export const METHOD_TERMINAL_CLOSE_SESSION = 'terminal/close-session' as const
 export const METHOD_TERMINAL_EVENT = 'terminal/event' as const
 export const METHOD_LOCAL_PROJECT_READ = 'local-project/read' as const
+export const METHOD_LORO_IS_CONNECTED = 'loro/is-connected' as const
+export const METHOD_LORO_SUBSCRIBE = 'loro/subscribe' as const
+export const METHOD_LORO_SEND = 'loro/send' as const
+export const METHOD_LORO_EVENT = 'loro/event' as const
+export const METHOD_LORO_STATUS = 'loro/status' as const
 
 export const ALLOWED_READ_ONLY_PROJECT_CONTROL_TYPES = new Set<string>([
   'local-project/git-state',
@@ -255,6 +266,14 @@ const TERMINAL_REQUEST_TIMEOUT_MS = 10_000
 const LOCAL_PROJECT_READ_TIMEOUT_MS = 30_000
 const LOCAL_PROJECT_LIST_TIMEOUT_MS = 60_000
 const LOCAL_IPC_MAX_BODY_BYTES = 16 * 1024 * 1024
+const DATA_PLANE_PROTOCOL_VERSION = 7
+const DATA_PLANE_MAX_FRAME_BYTES = 32 * 1024 * 1024
+const DATA_PLANE_AUTH_TIMEOUT_MS = 5_000
+const DATA_PLANE_PING_INTERVAL_MS = 15_000
+const DATA_PLANE_IDLE_TIMEOUT_MS = 45_000
+const DATA_PLANE_REDIAL_MIN_DELAY_MS = 1_000
+const DATA_PLANE_REDIAL_MAX_DELAY_MS = 30_000
+const DATA_PLANE_PENDING_WRITES_MAX_BYTES = 64 * 1024 * 1024
 
 const ALLOWED_UI_METHODS = new Set<string>([
   METHOD_CLIENT_EXECUTE,
@@ -271,7 +290,10 @@ const ALLOWED_UI_METHODS = new Set<string>([
   METHOD_TERMINAL_RESIZE,
   METHOD_TERMINAL_CLOSE,
   METHOD_TERMINAL_CLOSE_SESSION,
-  METHOD_LOCAL_PROJECT_READ
+  METHOD_LOCAL_PROJECT_READ,
+  METHOD_LORO_IS_CONNECTED,
+  METHOD_LORO_SUBSCRIBE,
+  METHOD_LORO_SEND
 ])
 
 const FORBIDDEN_E2EE_ACTIONS = [
@@ -482,6 +504,13 @@ export function authorizeUiClientRpc(
     ) {
       return { ok: false, message: 'terminal/close requires a non-empty terminalId' }
     }
+  } else if (normalized === METHOD_LORO_SEND) {
+    if (!isPlainObject(params) || typeof params.type !== 'string' || params.type.length === 0) {
+      return { ok: false, message: 'loro/send requires a message object with type' }
+    }
+    if (typeof params.workspaceId === 'string') {
+      workspaceId = params.workspaceId
+    }
   }
 
   if (!isWorkspaceAuthorizedForScope(scope, workspaceId)) {
@@ -524,6 +553,7 @@ interface DaemonRunInfo {
   socketPath?: string
   controlSocketPath?: string
   terminalSocketPath?: string
+  dataPlaneSocketPath?: string
   token?: string
 }
 
@@ -540,10 +570,48 @@ function readDaemonRunInfo(runFilePath: string | undefined): DaemonRunInfo | nul
       ...(typeof raw.terminalSocketPath === 'string'
         ? { terminalSocketPath: raw.terminalSocketPath }
         : {}),
+      ...(typeof raw.dataPlaneSocketPath === 'string'
+        ? { dataPlaneSocketPath: raw.dataPlaneSocketPath }
+        : {}),
       ...(typeof raw.token === 'string' ? { token: raw.token } : {})
     }
   } catch {
     return null
+  }
+}
+
+function createNdjsonLineReader(options: {
+  onLine: (line: string) => void
+  maxBufferBytes?: number
+  onOverflow?: () => void
+}): (chunk: Uint8Array) => void {
+  const decoder = new StringDecoder('utf8')
+  let buffer = ''
+  let skippingOversized = false
+
+  return (chunk: Uint8Array) => {
+    const text = decoder.write(Buffer.from(chunk))
+    buffer += text
+    let newlineIndex = buffer.indexOf('\n')
+    while (newlineIndex >= 0) {
+      const line = buffer.slice(0, newlineIndex).trim()
+      buffer = buffer.slice(newlineIndex + 1)
+      if (skippingOversized) {
+        skippingOversized = false
+      } else if (line) {
+        options.onLine(line)
+      }
+      newlineIndex = buffer.indexOf('\n')
+    }
+    if (
+      options.maxBufferBytes !== undefined &&
+      !skippingOversized &&
+      Buffer.byteLength(buffer, 'utf8') > options.maxBufferBytes
+    ) {
+      buffer = ''
+      skippingOversized = true
+      options.onOverflow?.()
+    }
   }
 }
 
@@ -618,7 +686,10 @@ interface PendingTerminalRpc {
 interface WindowBridgeContext {
   createSocket: (ipcPath: string) => BridgeSocket
   createTerminalSocket: (ipcPath: string) => BridgeSocket
+  createDataPlaneSocket: (ipcPath: string) => BridgeSocket
   resolveTerminalSocketPath: () => string | null
+  resolveDataPlaneEndpoint: () => { socketPath: string; token: string } | null
+  isLocalAgentEnabled: () => boolean
   executeLocalProjectRead: (request: Record<string, unknown>) => Promise<unknown>
   getAccountEpoch: () => number
   getWorkspaceEpoch: () => number
@@ -653,9 +724,19 @@ class WindowBridgeConnection {
   private terminalSocket: BridgeSocket | null = null
   private terminalConnected = false
   private terminalConnecting = false
-  private terminalBuffer = ''
-  private terminalDecoder = new StringDecoder('utf8')
   private terminalReqSeq = 0
+  private dataPlaneSocket: BridgeSocket | null = null
+  private dataPlaneConnected = false
+  private dataPlaneConnecting = false
+  private dataPlaneSubscribed = false
+  private dataPlaneRedialTimer: ReturnType<typeof setTimeout> | null = null
+  private dataPlaneRedialAttempt = 0
+  private dataPlanePingTimer: ReturnType<typeof setInterval> | null = null
+  private dataPlaneLastInboundAt = 0
+  private dataPlaneWriteBlocked = false
+  private dataPlaneDrainArmed = false
+  private readonly pendingDataPlaneWrites: string[] = []
+  private pendingDataPlaneBytes = 0
   private decoder = new WireFrameStreamDecoder()
   private reassembler = new WireFrameReassembler()
   private seqAck = new WireSeqAckWindow()
@@ -1214,6 +1295,9 @@ class WindowBridgeConnection {
       if (this.terminalSocket && this.outboundCredit.available > 0) {
         this.terminalSocket.resume()
       }
+      if (this.dataPlaneSocket && this.outboundCredit.available > 0) {
+        this.dataPlaneSocket.resume()
+      }
       return
     }
 
@@ -1256,7 +1340,8 @@ class WindowBridgeConnection {
         msg.type === 'rpc-request' &&
         (msg.method === METHOD_TERMINAL_LIST ||
           msg.method === METHOD_TERMINAL_OPEN ||
-          msg.method === METHOD_LOCAL_PROJECT_READ)
+          msg.method === METHOD_LOCAL_PROJECT_READ ||
+          msg.method === METHOD_LORO_IS_CONNECTED)
       ) {
         const authz = authorizeUiClientRpc(msg.method, msg.params, this.scope)
         if (!authz.ok) {
@@ -1264,6 +1349,14 @@ class WindowBridgeConnection {
             type: 'rpc-response',
             id: msg.id,
             error: { code: -32002, message: authz.message }
+          })
+          return
+        }
+        if (msg.method === METHOD_LORO_IS_CONNECTED) {
+          this.postToWindowWithBackpressure({
+            type: 'rpc-response',
+            id: msg.id,
+            result: this.dataPlaneConnected
           })
           return
         }
@@ -1330,6 +1423,27 @@ class WindowBridgeConnection {
           return
         }
         this.handleTerminalNotification(msg.method, msg.params as Record<string, unknown>)
+        return
+      }
+
+      if (
+        msg.type === 'rpc-notification' &&
+        (msg.method === METHOD_LORO_SUBSCRIBE || msg.method === METHOD_LORO_SEND)
+      ) {
+        const authz = authorizeUiClientRpc(msg.method, msg.params, this.scope)
+        if (!authz.ok) {
+          this.postToWindowWithBackpressure({
+            type: 'error',
+            code: 'forbidden',
+            message: authz.message
+          })
+          return
+        }
+        if (msg.method === METHOD_LORO_SUBSCRIBE) {
+          this.subscribeDataPlane()
+        } else {
+          this.sendDataPlaneMessage(msg.params as Record<string, unknown>)
+        }
         return
       }
 
@@ -1563,8 +1677,6 @@ class WindowBridgeConnection {
     this.terminalSocket = null
     this.terminalConnected = false
     this.terminalConnecting = false
-    this.terminalBuffer = ''
-    this.terminalDecoder = new StringDecoder('utf8')
     this.pendingTerminalWrites.length = 0
     this.attachedTerminalIds.clear()
     if (sock) {
@@ -1599,8 +1711,23 @@ class WindowBridgeConnection {
     this.terminalSocket = conn
     this.terminalConnected = false
     this.terminalConnecting = true
-    this.terminalBuffer = ''
-    this.terminalDecoder = new StringDecoder('utf8')
+    const feedTerminalLines = createNdjsonLineReader({
+      onLine: (line) => {
+        if (this.terminalSocket !== conn || this.closed) return
+        let event: unknown
+        try {
+          event = JSON.parse(line)
+        } catch {
+          this.teardownTerminal('invalid_terminal_server_event')
+          return
+        }
+        if (!isPlainObject(event) || typeof event.type !== 'string') {
+          this.teardownTerminal('invalid_terminal_server_event')
+          return
+        }
+        this.handleTerminalEvent(event)
+      }
+    })
 
     conn.once('connect', () => {
       if (this.terminalSocket !== conn || this.closed) return
@@ -1614,7 +1741,7 @@ class WindowBridgeConnection {
 
     conn.on('data', (chunk) => {
       if (this.terminalSocket !== conn || this.closed) return
-      this.handleTerminalData(this.terminalDecoder.write(Buffer.from(chunk)))
+      feedTerminalLines(chunk)
     })
 
     conn.on('error', (err) => {
@@ -1756,30 +1883,6 @@ class WindowBridgeConnection {
     }
   }
 
-  private handleTerminalData(chunk: string): void {
-    this.terminalBuffer += chunk
-    let newlineIndex = this.terminalBuffer.indexOf('\n')
-    while (newlineIndex >= 0) {
-      const line = this.terminalBuffer.slice(0, newlineIndex).trim()
-      this.terminalBuffer = this.terminalBuffer.slice(newlineIndex + 1)
-      if (line) {
-        let event: unknown
-        try {
-          event = JSON.parse(line)
-        } catch {
-          this.teardownTerminal('invalid_terminal_server_event')
-          return
-        }
-        if (!isPlainObject(event) || typeof event.type !== 'string') {
-          this.teardownTerminal('invalid_terminal_server_event')
-          return
-        }
-        this.handleTerminalEvent(event)
-      }
-      newlineIndex = this.terminalBuffer.indexOf('\n')
-    }
-  }
-
   private handleTerminalEvent(event: Record<string, unknown>): void {
     const currentAccountEpoch = this.ctx.getAccountEpoch()
     const currentWorkspaceEpoch = this.ctx.getWorkspaceEpoch()
@@ -1868,6 +1971,293 @@ class WindowBridgeConnection {
     }
   }
 
+  setLocalAgentEnabled(enabled: boolean): void {
+    if (this.closed) return
+    if (enabled) {
+      if (this.dataPlaneSubscribed) {
+        this.ensureDataPlaneConnected()
+      }
+      return
+    }
+    this.clearDataPlaneRedialTimer()
+    this.dropDataPlaneSocket(new Error('loro_data_plane_relay_disabled'))
+  }
+
+  wakeDataPlane(): void {
+    if (
+      this.closed ||
+      !this.dataPlaneSubscribed ||
+      !this.ctx.isLocalAgentEnabled() ||
+      this.dataPlaneConnected
+    ) {
+      return
+    }
+    this.clearDataPlaneRedialTimer()
+    this.dataPlaneRedialAttempt = 0
+    this.ensureDataPlaneConnected()
+  }
+
+  private subscribeDataPlane(): void {
+    const wasSubscribed = this.dataPlaneSubscribed
+    this.dataPlaneSubscribed = true
+    if (!wasSubscribed) {
+      this.postToWindowWithBackpressure({
+        type: 'rpc-notification',
+        method: METHOD_LORO_STATUS,
+        params: this.dataPlaneConnected
+      })
+    }
+    if (this.ctx.isLocalAgentEnabled()) {
+      this.ensureDataPlaneConnected()
+    }
+  }
+
+  private sendDataPlaneMessage(message: Record<string, unknown>): void {
+    if (!this.dataPlaneSubscribed) {
+      this.subscribeDataPlane()
+    }
+    if (!this.ctx.isLocalAgentEnabled()) return
+    if (!this.dataPlaneConnected || !this.dataPlaneSocket) {
+      this.ensureDataPlaneConnected()
+      return
+    }
+    const line = `${JSON.stringify(message)}\n`
+    if (this.dataPlaneWriteBlocked || this.pendingDataPlaneWrites.length > 0) {
+      if (this.pendingDataPlaneBytes + line.length > DATA_PLANE_PENDING_WRITES_MAX_BYTES) {
+        this.dropDataPlaneSocket(new Error('loro_data_plane_socket_backpressure'))
+        this.scheduleDataPlaneRedial()
+        return
+      }
+      this.pendingDataPlaneWrites.push(line)
+      this.pendingDataPlaneBytes += line.length
+      return
+    }
+    if (!this.dataPlaneSocket.write(encodeWireText(line))) {
+      this.dataPlaneWriteBlocked = true
+      this.armDataPlaneDrain(this.dataPlaneSocket)
+    }
+  }
+
+  private armDataPlaneDrain(sock: BridgeSocket): void {
+    if (this.dataPlaneDrainArmed || this.dataPlaneSocket !== sock) return
+    this.dataPlaneDrainArmed = true
+    sock.once('drain', () => {
+      if (this.dataPlaneSocket !== sock) return
+      this.dataPlaneDrainArmed = false
+      this.dataPlaneWriteBlocked = false
+      while (this.pendingDataPlaneWrites.length > 0 && this.dataPlaneSocket === sock) {
+        const nextLine = this.pendingDataPlaneWrites.shift()!
+        this.pendingDataPlaneBytes -= nextLine.length
+        if (!sock.write(encodeWireText(nextLine))) {
+          this.dataPlaneWriteBlocked = true
+          this.armDataPlaneDrain(sock)
+          return
+        }
+      }
+    })
+  }
+
+  private ensureDataPlaneConnected(): void {
+    if (this.closed || this.ctx.isShuttingDown() || !this.ctx.isLocalAgentEnabled()) return
+    if (this.dataPlaneConnected && this.dataPlaneSocket) return
+    if (this.dataPlaneConnecting) return
+
+    const endpoint = this.ctx.resolveDataPlaneEndpoint()
+    if (!endpoint) {
+      this.scheduleDataPlaneRedial()
+      return
+    }
+
+    const conn = this.ctx.createDataPlaneSocket(endpoint.socketPath)
+    this.dataPlaneSocket = conn
+    this.dataPlaneConnecting = true
+    let authenticated = false
+
+    const authTimeout = setTimeout(() => {
+      if (this.dataPlaneSocket === conn && !authenticated) {
+        conn.destroy(new Error('local_ipc_auth_timeout'))
+      }
+    }, DATA_PLANE_AUTH_TIMEOUT_MS)
+    authTimeout.unref?.()
+
+    const feedDataPlaneLines = createNdjsonLineReader({
+      maxBufferBytes: DATA_PLANE_MAX_FRAME_BYTES,
+      onLine: (line) => {
+        if (this.dataPlaneSocket !== conn || this.closed) return
+        if (!authenticated) {
+          let hello: unknown
+          try {
+            hello = JSON.parse(line)
+          } catch {
+            conn.destroy()
+            return
+          }
+          if (!isPlainObject(hello) || hello.type !== 'authenticated') {
+            conn.destroy()
+            return
+          }
+          authenticated = true
+          clearTimeout(authTimeout)
+          this.dataPlaneConnecting = false
+          this.dataPlaneRedialAttempt = 0
+          this.dataPlaneLastInboundAt = Date.now()
+          this.startDataPlanePingLoop(conn)
+          this.setDataPlaneConnected(true)
+          return
+        }
+        let parsed: unknown
+        try {
+          parsed = JSON.parse(line)
+        } catch {
+          conn.destroy()
+          return
+        }
+        if (!isPlainObject(parsed) || typeof parsed.type !== 'string') return
+        if (parsed.type === 'pong') return
+        const currentAccountEpoch = this.ctx.getAccountEpoch()
+        const currentWorkspaceEpoch = this.ctx.getWorkspaceEpoch()
+        if (
+          this.scope.accountEpoch !== currentAccountEpoch ||
+          this.scope.workspaceEpoch !== currentWorkspaceEpoch
+        ) {
+          return
+        }
+        const wsId = typeof parsed.workspaceId === 'string' ? parsed.workspaceId : undefined
+        if (!isWorkspaceAuthorizedForScope(this.scope, wsId)) return
+        this.postToWindowWithBackpressure({
+          type: 'rpc-notification',
+          method: METHOD_LORO_EVENT,
+          params: parsed
+        })
+        if (this.dataPlaneSocket === conn && this.outboundCredit.available <= 0) {
+          conn.pause()
+        }
+      }
+    })
+
+    conn.once('connect', () => {
+      if (this.dataPlaneSocket !== conn || this.closed) return
+      conn.write(
+        encodeWireText(`${JSON.stringify({ type: 'authenticate', token: endpoint.token })}\n`)
+      )
+    })
+
+    conn.on('data', (chunk) => {
+      if (this.dataPlaneSocket !== conn || this.closed) return
+      this.dataPlaneLastInboundAt = Date.now()
+      feedDataPlaneLines(chunk)
+    })
+
+    conn.on('error', () => {
+      clearTimeout(authTimeout)
+      if (this.dataPlaneSocket !== conn) return
+      this.dataPlaneConnecting = false
+    })
+
+    conn.on('close', () => {
+      clearTimeout(authTimeout)
+      if (this.dataPlaneSocket !== conn) return
+      this.dropDataPlaneSocket()
+      this.scheduleDataPlaneRedial()
+    })
+  }
+
+  private setDataPlaneConnected(next: boolean): void {
+    if (this.dataPlaneConnected === next) return
+    this.dataPlaneConnected = next
+    if (!this.closed && this.dataPlaneSubscribed) {
+      this.postToWindowWithBackpressure({
+        type: 'rpc-notification',
+        method: METHOD_LORO_STATUS,
+        params: next
+      })
+    }
+  }
+
+  private dropDataPlaneSocket(error?: Error): void {
+    const sock = this.dataPlaneSocket
+    this.dataPlaneSocket = null
+    this.dataPlaneConnecting = false
+    this.dataPlaneWriteBlocked = false
+    this.dataPlaneDrainArmed = false
+    this.pendingDataPlaneWrites.length = 0
+    this.pendingDataPlaneBytes = 0
+    this.stopDataPlanePingLoop()
+    this.setDataPlaneConnected(false)
+    if (sock) {
+      try {
+        sock.destroy(error)
+      } catch {}
+    }
+  }
+
+  private scheduleDataPlaneRedial(): void {
+    if (
+      this.closed ||
+      this.ctx.isShuttingDown() ||
+      !this.ctx.isLocalAgentEnabled() ||
+      !this.dataPlaneSubscribed ||
+      this.dataPlaneRedialTimer !== null ||
+      this.dataPlaneSocket !== null
+    ) {
+      return
+    }
+    const delay = Math.min(
+      DATA_PLANE_REDIAL_MAX_DELAY_MS,
+      DATA_PLANE_REDIAL_MIN_DELAY_MS * 2 ** Math.min(this.dataPlaneRedialAttempt, 30)
+    )
+    this.dataPlaneRedialAttempt += 1
+    this.dataPlaneRedialTimer = setTimeout(() => {
+      this.dataPlaneRedialTimer = null
+      this.ensureDataPlaneConnected()
+    }, delay)
+    this.dataPlaneRedialTimer.unref?.()
+  }
+
+  private clearDataPlaneRedialTimer(): void {
+    if (this.dataPlaneRedialTimer !== null) {
+      clearTimeout(this.dataPlaneRedialTimer)
+      this.dataPlaneRedialTimer = null
+    }
+  }
+
+  private startDataPlanePingLoop(sock: BridgeSocket): void {
+    this.stopDataPlanePingLoop()
+    this.dataPlanePingTimer = setInterval(() => {
+      if (this.dataPlaneSocket !== sock || this.closed) {
+        this.stopDataPlanePingLoop()
+        return
+      }
+      if (Date.now() - this.dataPlaneLastInboundAt > DATA_PLANE_IDLE_TIMEOUT_MS) {
+        sock.destroy()
+        return
+      }
+      try {
+        sock.write(
+          encodeWireText(
+            `${JSON.stringify({ type: 'ping', protocolVersion: DATA_PLANE_PROTOCOL_VERSION })}\n`
+          )
+        )
+      } catch {
+        sock.destroy()
+      }
+    }, DATA_PLANE_PING_INTERVAL_MS)
+    this.dataPlanePingTimer.unref?.()
+  }
+
+  private stopDataPlanePingLoop(): void {
+    if (this.dataPlanePingTimer !== null) {
+      clearInterval(this.dataPlanePingTimer)
+      this.dataPlanePingTimer = null
+    }
+  }
+
+  private teardownDataPlane(): void {
+    this.clearDataPlaneRedialTimer()
+    this.dataPlaneSubscribed = false
+    this.dropDataPlaneSocket()
+  }
+
   applyAccessFence(accountEpoch: number, workspaceEpoch: number, reason?: string): void {
     if (this.closed) return
     for (const [bridgeId, pending] of this.pendingRpcs.entries()) {
@@ -1876,6 +2266,7 @@ class WindowBridgeConnection {
       }
     }
     this.teardownTerminal('access_fence_invalidated')
+    this.teardownDataPlane()
     this.subscribedDocs.clear()
     this.subscribedEvents = false
     this.postToWindowWithBackpressure({
@@ -1904,6 +2295,7 @@ class WindowBridgeConnection {
     this.inboundCredit.close()
     this.pendingRpcs.clear()
     this.teardownTerminal(closeReason)
+    this.teardownDataPlane()
 
     const sock = this.socket
     this.socket = null
@@ -1968,6 +2360,7 @@ export interface AppServerBridgeRuntimeOptions {
   parentPort: BridgeParentPort
   createSocket?: (ipcPath: string) => BridgeSocket
   createTerminalSocket?: (ipcPath: string) => BridgeSocket
+  createDataPlaneSocket?: (ipcPath: string) => BridgeSocket
   executeLocalProjectRead?: (request: Record<string, unknown>) => Promise<unknown>
   probePid?: (pid: number) => void
   parentPid?: number
@@ -1989,6 +2382,8 @@ export function startAppServerBridgeRuntime(
     options.createSocket ?? ((ipcPath: string) => net.createConnection({ path: ipcPath }))
   const createTerminalSocket =
     options.createTerminalSocket ?? ((ipcPath: string) => net.createConnection({ path: ipcPath }))
+  const createDataPlaneSocket =
+    options.createDataPlaneSocket ?? ((ipcPath: string) => net.createConnection({ path: ipcPath }))
   const probePid = options.probePid ?? ((pid: number) => nodeProcessLive.kill(pid, 0))
   const exit = options.exit ?? ((code: number) => process.exit(code))
   const watchdogIntervalMs = options.watchdogIntervalMs ?? BRIDGE_PARENT_WATCHDOG_INTERVAL_MS
@@ -1999,6 +2394,7 @@ export function startAppServerBridgeRuntime(
   const windows = new Map<number, WindowBridgeConnection>()
 
   let bridgeConfig: BridgeConfig | null = null
+  let localAgentEnabled = true
   let cachedMachineId: { token: string; machineId: string } | null = null
   let currentAccountEpoch = 0
   let currentWorkspaceEpoch = 0
@@ -2012,6 +2408,12 @@ export function startAppServerBridgeRuntime(
     if (published) return published
     const fallback = bridgeConfig?.fallbackTerminalSocketPath?.trim()
     return fallback || null
+  }
+
+  const resolveDataPlaneEndpoint = (): { socketPath: string; token: string } | null => {
+    const runInfo = readDaemonRunInfo(bridgeConfig?.daemonRunFilePath)
+    if (!runInfo?.dataPlaneSocketPath || !runInfo.token) return null
+    return { socketPath: runInfo.dataPlaneSocketPath, token: runInfo.token }
   }
 
   const probeMachineId = async (runInfo: DaemonRunInfo): Promise<string | null> => {
@@ -2152,7 +2554,10 @@ export function startAppServerBridgeRuntime(
   const windowContext: WindowBridgeContext = {
     createSocket,
     createTerminalSocket,
+    createDataPlaneSocket,
     resolveTerminalSocketPath,
+    resolveDataPlaneEndpoint,
+    isLocalAgentEnabled: () => localAgentEnabled,
     executeLocalProjectRead,
     getAccountEpoch: () => currentAccountEpoch,
     getWorkspaceEpoch: () => currentWorkspaceEpoch,
@@ -2199,6 +2604,9 @@ export function startAppServerBridgeRuntime(
     currentAccountEpoch = cfg.accountEpoch
     currentWorkspaceEpoch = cfg.workspaceEpoch
     serverShutdownReported = false
+    if (typeof cfg.localAgentEnabled === 'boolean') {
+      localAgentEnabled = cfg.localAgentEnabled
+    }
     bridgeConfig = {
       ipcPath,
       uiToken: cfg.uiToken,
@@ -2289,6 +2697,19 @@ export function startAppServerBridgeRuntime(
     switch (msg.type) {
       case 'bridge:configure':
         configureBridge(msg)
+        break
+      case 'bridge:data-plane-control':
+        if (typeof msg.enabled === 'boolean') {
+          localAgentEnabled = msg.enabled
+          for (const entry of windows.values()) {
+            entry.setLocalAgentEnabled(localAgentEnabled)
+          }
+        }
+        if (msg.wake) {
+          for (const entry of windows.values()) {
+            entry.wakeDataPlane()
+          }
+        }
         break
       case 'attach-window':
         handleAttachWindow(msg.windowId, msg.scope, event.ports?.[0], msg.portLeaseId)

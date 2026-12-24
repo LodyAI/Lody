@@ -286,7 +286,11 @@ export function startApplication(
     const cliService = new CliService({
       executionHost,
       onRuntimeState: (runtime) => {
-        loroDataPlaneRelay?.wake()
+        if (appServerRuntime.isActive) {
+          appServerRuntime.wakeDataPlane()
+        } else {
+          loroDataPlaneRelay?.wake()
+        }
         void observeStorageFailure(runtime).catch((error) =>
           console.warn('[Storage guard] Could not observe CLI storage failure', error)
         )
@@ -361,7 +365,7 @@ export function startApplication(
             preventSleepEnabled: cliService.getCliState().preventSleepEnabled
           }).phase === 'running'
         ) {
-          loroDataPlaneRelay?.wake()
+          appServerRuntime.wakeDataPlane()
         }
       }
     })

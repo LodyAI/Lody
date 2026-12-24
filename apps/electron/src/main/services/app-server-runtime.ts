@@ -86,6 +86,8 @@ export interface BridgeManagerLike {
   readonly isReady: boolean
   start(): Promise<void>
   updateAccessFence(accountEpoch: number, workspaceEpoch: number, reason?: string): void
+  setDataPlaneEnabled?(enabled: boolean): void
+  wakeDataPlane?(): void
   reissueActiveWindowPorts?(
     resolveScopeForSender?: (
       sender: BridgeSenderLike
@@ -1025,6 +1027,7 @@ export class AppServerRuntime {
         ...(this.fallbackTerminalSocketPath
           ? { fallbackTerminalSocketPath: this.fallbackTerminalSocketPath }
           : {}),
+        localAgentEnabled: this.getLocalAgentAutoStartEnabled(),
         accountEpoch: this.accountEpoch,
         workspaceEpoch: this.workspaceEpoch
       }
@@ -1090,6 +1093,14 @@ export class AppServerRuntime {
     if (reason !== 'account_signed_out') {
       void this.manager?.reissueActiveWindowPorts?.(() => this.resolveWindowScope())
     }
+  }
+
+  setDataPlaneEnabled(enabled: boolean): void {
+    this.manager?.setDataPlaneEnabled?.(enabled)
+  }
+
+  wakeDataPlane(): void {
+    this.manager?.wakeDataPlane?.()
   }
 
   getAgentSubsystemCliState(options: {

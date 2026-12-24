@@ -302,6 +302,7 @@ export interface AppServerBridgeConfig {
   clientInstanceId?: string
   daemonRunFilePath?: string
   fallbackTerminalSocketPath?: string
+  localAgentEnabled?: boolean
 }
 
 export interface AppServerBridgeManagerOptions {
@@ -450,6 +451,7 @@ export class AppServerBridgeManager {
   private disposed = false
   private currentAccountEpoch = 0
   private currentWorkspaceEpoch = 0
+  private dataPlaneEnabled: boolean | undefined = undefined
   private readonly activeWindows = new Map<number, RegisteredWindowRecord>()
 
   constructor(options: AppServerBridgeManagerOptions) {
@@ -808,6 +810,21 @@ export class AppServerBridgeManager {
     })
   }
 
+  setDataPlaneEnabled(enabled: boolean): void {
+    this.dataPlaneEnabled = enabled
+    this.activeInstance?.child.postMessage({
+      type: 'bridge:data-plane-control',
+      enabled
+    })
+  }
+
+  wakeDataPlane(): void {
+    this.activeInstance?.child.postMessage({
+      type: 'bridge:data-plane-control',
+      wake: true
+    })
+  }
+
   detachWindow(windowId: number, reason = 'window_detached'): void {
     const existing = this.activeWindows.get(windowId)
     if (existing?.reconnectTimer) {
@@ -974,6 +991,8 @@ export class AppServerBridgeManager {
         if (this.activeInstance !== instance || this.shuttingDown || this.disposed) return
         this.currentAccountEpoch = Math.max(this.currentAccountEpoch, cfg.accountEpoch)
         this.currentWorkspaceEpoch = Math.max(this.currentWorkspaceEpoch, cfg.workspaceEpoch)
+        const effectiveLocalAgentEnabled =
+          this.dataPlaneEnabled !== undefined ? this.dataPlaneEnabled : cfg.localAgentEnabled
         instance.child.postMessage({
           type: 'bridge:configure',
           endpoint: cfg.endpoint,
@@ -982,6 +1001,9 @@ export class AppServerBridgeManager {
           ...(cfg.daemonRunFilePath ? { daemonRunFilePath: cfg.daemonRunFilePath } : {}),
           ...(cfg.fallbackTerminalSocketPath
             ? { fallbackTerminalSocketPath: cfg.fallbackTerminalSocketPath }
+            : {}),
+          ...(effectiveLocalAgentEnabled !== undefined
+            ? { localAgentEnabled: effectiveLocalAgentEnabled }
             : {}),
           accountEpoch: this.currentAccountEpoch,
           workspaceEpoch: this.currentWorkspaceEpoch
