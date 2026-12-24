@@ -4975,6 +4975,7 @@
   "sidebar.updateReady.installFailed": "다시 시작하여 업데이트를 설치하지 못했습니다.",
   "sidebar.updateReady.later": "나중에",
   "sidebar.updateReady.restart": "업데이트 및 다시 시작",
+  "sidebar.updateReady.restartAndUpdate": "다시 시작 및 업데이트",
   "sidebar.updateReady.title": "업데이트 준비됨",
   "sidebar.updated.empty.description": "여기에 표시하려면 채팅을 시작하거나 worktree를 여세요.",
   "sidebar.updated.empty.title": "아직 항목이 없습니다",

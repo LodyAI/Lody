@@ -4975,6 +4975,7 @@
   "sidebar.updateReady.installFailed": "再起動してアップデートをインストールできませんでした。",
   "sidebar.updateReady.later": "あとで",
   "sidebar.updateReady.restart": "アップデートして再起動",
+  "sidebar.updateReady.restartAndUpdate": "再起動してアップデート",
   "sidebar.updateReady.title": "アップデートの準備完了",
   "sidebar.updated.empty.description": "チャットを開始するか Worktree を開くと、ここに表示されます。",
   "sidebar.updated.empty.title": "まだ何もありません",

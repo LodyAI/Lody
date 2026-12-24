@@ -43,12 +43,20 @@ omit workspace IDs and raw error names; detailed local diagnostics remain local.
 
 ## Electron state snapshots
 
-`use-electron-updater-state.ts` and `use-electron-cli-daemon.ts` subscribe before
-requesting their initial IPC snapshot. The snapshot seeds a subscription only
-until its first push: a late initial response cannot replace live update progress
-or daemon readiness. Cleanup retires that subscription's response and listener;
-a later mount starts its own initial read. The main process remains the state
-owner; renderer observation neither restarts a process nor retries an update.
+`use-electron-updater-state.ts` owns one ref-counted external room projected
+through `lib/external-snapshot.ts`'s `useExternalSnapshot`, so the sidebar
+banner, sidebar footer button, and About settings share a single IPC
+subscription, `isInstalling` state, single-flight `quitAndInstall`, and
+rejection-safe `checkForUpdates`. On `0 → 1` consumers it subscribes before
+requesting the initial snapshot; the snapshot seeds state only until the first
+live push, and `1 → 0` teardown bumps the room generation so late responses or
+settlements cannot mutate a later session. Once `quitAndInstall` resolves
+`{ ok: true }`, a subsequent `updater.state` push leaving `downloaded`,
+changing `downloadedVersion`, or reporting a new error clears `isInstalling`
+(covering asynchronous Sparkle errors and superseded checks).
+`use-electron-cli-daemon.ts` follows the same subscribe-before-seed ordering
+per mount. The main process remains the state owner; renderer observation
+neither restarts a process nor retries an update.
 
 ## Local plaintext copies
 

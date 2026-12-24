@@ -406,7 +406,7 @@ import { formatSessionTabSearch } from '@/lib/session-tab-url';
 import { openExternalUrl } from '@/lib/native-browser';
 import { parsePrLinkTarget } from '@/components/ai-gui/pr-link-context';
 import { prTargetToSearchParams } from '@/components/sessions/pr-tab-target';
-import { getChangelogUrl, getSiteLocalizedUrl } from '@/lib/lody-urls';
+import { getSiteLocalizedUrl } from '@/lib/lody-urls';
 import { getCachedWorkspaceName } from '@/lib/local-storage-cache';
 import {
   languageAtom,
@@ -492,10 +492,7 @@ import {
   type SidebarUpdatedItem,
 } from '@/components/sidebar-updated-session-list';
 import { SidebarPromoBannerHost } from '@/components/sidebar-promo-banner';
-import { SidebarUpdateBanner } from '@/components/sidebar-update-banner';
-import { UpdateChangelogDialog } from '@/components/update-changelog-dialog';
-import { pickLocalizedReleaseNotes, readUpdateBannerState } from '@/lib/electron-update-banner';
-import { useElectronUpdaterState } from '@/hooks/use-electron-updater-state';
+import { useSidebarDesktopUpdate } from '@/components/sidebar-update-banner';
 import { useIsMobile } from '@/hooks/use-mobile';
 import { useOpenSettings } from '@/hooks/use-open-settings';
 import { canManageWorkspaceProject, useWorkspaceProjects } from '@/hooks/use-workspace-projects';
@@ -2114,7 +2111,7 @@ export function LoroAppSidebar({
   overlay = false,
   pauseSidebarSourcesWhenHidden = false,
 }: LoroAppSidebarProps) {
-  const { t, i18n } = useTranslation();
+  const { t } = useTranslation();
   const router = useRouter();
   // Narrow subscription: the sidebar only derives state from pathname + search,
   // so hash/history-state-only navigations no longer re-render the whole tree.
@@ -2135,23 +2132,8 @@ export function LoroAppSidebar({
   const connectionUiState = useAtomValue(lodyConnectionUiStateAtom);
   const setMobileDrawerOpen = useSetAtom(setMobileDrawerOpenAtom);
   const language = useAtomValue(languageAtom);
-  const updaterState = useElectronUpdaterState();
+  const desktopUpdate = useSidebarDesktopUpdate();
   const isElectronFullscreen = useElectronFullscreen();
-  const [dismissedUpdaterVersion, setDismissedUpdaterVersion] = useState<string | null>(() => {
-    try {
-      return localStorage.getItem('lody:dismissedUpdaterVersion');
-    } catch {
-      return null;
-    }
-  });
-  // Dismissing a download only hides the banner for that download; the
-  // `downloaded` banner (the one that can actually restart) comes back on its
-  // own, so this stays in memory instead of the persisted dismissal key.
-  const [dismissedDownloadingVersion, setDismissedDownloadingVersion] = useState<string | null>(
-    null
-  );
-  const [isInstallingUpdate, setIsInstallingUpdate] = useState(false);
-  const [isChangelogOpen, setIsChangelogOpen] = useState(false);
 
   const defaultSessionTitle = t('sessions.untitled', 'Untitled session');
 
@@ -2159,15 +2141,6 @@ export function LoroAppSidebar({
     if (!isMobile) return;
     setMobileDrawerOpen(false);
   }, [isMobile, setMobileDrawerOpen]);
-
-  const updateBanner = useMemo(() => readUpdateBannerState(updaterState), [updaterState]);
-  // The changelog follows the language the UI actually rendered in, which is
-  // i18next's resolved language rather than the stored preference.
-  const resolvedLanguage = i18n.resolvedLanguage;
-  const updateReleaseNotes = useMemo(
-    () => pickLocalizedReleaseNotes(updaterState, resolvedLanguage),
-    [updaterState, resolvedLanguage]
-  );
 
   const {
     organizations,
@@ -5081,43 +5054,6 @@ export function LoroAppSidebar({
     setBugReportDialogOpen(true);
   }, [closeMobileDrawer, setBugReportDialogOpen]);
 
-  const handleDismissUpdateBanner = useCallback(() => {
-    if (!updateBanner) return;
-    if (updateBanner.stage === 'downloading') {
-      setDismissedDownloadingVersion(updateBanner.version);
-      return;
-    }
-    setDismissedUpdaterVersion(updateBanner.version);
-    try {
-      localStorage.setItem('lody:dismissedUpdaterVersion', updateBanner.version);
-    } catch {
-      // Ignore storage errors
-    }
-  }, [updateBanner]);
-
-  const handleOpenChangelogSite = useCallback(() => {
-    void openExternalUrl(getChangelogUrl(resolvedLanguage));
-  }, [resolvedLanguage]);
-
-  const handleApplyDownloadedUpdate = useCallback(async () => {
-    if (!isElectron || typeof window === 'undefined') return;
-    if (!getIpcServices()) {
-      return;
-    }
-
-    setIsInstallingUpdate(true);
-    const result = await getIpcServices()!.updater.quitAndInstall();
-    if (result.ok) {
-      return;
-    }
-
-    setIsInstallingUpdate(false);
-    toast.error(
-      result.error ??
-        t('sidebar.updateReady.installFailed', 'Failed to restart and install update.')
-    );
-  }, [t]);
-
   const handleWorkspaceSelected = workspaceNavigation.select;
 
   const labels: Partial<LoroSidebarLabels> = useMemo(() => {
@@ -5154,35 +5090,6 @@ export function LoroAppSidebar({
       },
     };
   }, [t, filterLabels]);
-
-  const sidebarBottomFloatingContent = useMemo(() => {
-    if (!isElectron) return null;
-    if (!updateBanner) return null;
-    const dismissedVersion =
-      updateBanner.stage === 'downloading' ? dismissedDownloadingVersion : dismissedUpdaterVersion;
-    if (dismissedVersion === updateBanner.version) return null;
-
-    return (
-      <SidebarUpdateBanner
-        stage={updateBanner.stage}
-        version={updateBanner.version}
-        percent={updateBanner.percent}
-        isRestarting={isInstallingUpdate}
-        onViewChangelog={() => setIsChangelogOpen(true)}
-        onRestart={() => {
-          void handleApplyDownloadedUpdate();
-        }}
-        onLater={handleDismissUpdateBanner}
-      />
-    );
-  }, [
-    dismissedDownloadingVersion,
-    dismissedUpdaterVersion,
-    handleApplyDownloadedUpdate,
-    handleDismissUpdateBanner,
-    isInstallingUpdate,
-    updateBanner,
-  ]);
 
   const githubWorktreesLabel = useMemo(() => t('sidebar.repositories', 'Repositories'), [t]);
   const githubWorktreesSessions = useMemo(
@@ -5718,7 +5625,7 @@ export function LoroAppSidebar({
         desktopFilterAction={sidebarFilterMenu ?? undefined}
         afterSessionListContent={sidebarChatsContent ?? undefined}
         bottomFloatingContent={
-          sidebarBottomFloatingContent ??
+          desktopUpdate.bottomFloatingBanner ??
           (!isMobile && resolvedWorkspaceId ? (
             <SidebarPromoBannerHost
               workspaceId={resolvedWorkspaceId}
@@ -5726,6 +5633,7 @@ export function LoroAppSidebar({
             />
           ) : undefined)
         }
+        footerLeadingAction={desktopUpdate.footerAction}
         labels={labels}
         sessionListProps={sidebarSessionListProps}
         organizeMode={organizeMode}
@@ -5864,16 +5772,7 @@ export function LoroAppSidebar({
         </Suspense>
       ) : null}
 
-      {updateBanner ? (
-        <UpdateChangelogDialog
-          open={isChangelogOpen}
-          onOpenChange={setIsChangelogOpen}
-          version={updateBanner.version}
-          releaseDate={updaterState?.releaseDate}
-          notes={updateReleaseNotes}
-          onOpenChangelogSite={handleOpenChangelogSite}
-        />
-      ) : null}
+      {desktopUpdate.changelogDialog}
     </FocusScope>
   );
 }

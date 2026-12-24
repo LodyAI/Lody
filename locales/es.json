@@ -4976,6 +4976,7 @@
   "sidebar.updateReady.installFailed": "No se pudo reiniciar e instalar la actualización.",
   "sidebar.updateReady.later": "Más tarde",
   "sidebar.updateReady.restart": "Actualizar y reiniciar",
+  "sidebar.updateReady.restartAndUpdate": "Reiniciar y actualizar",
   "sidebar.updateReady.title": "Actualización lista",
   "sidebar.updated.empty.description": "Inicia un chat o abre un worktree para verlo aquí.",
   "sidebar.updated.empty.title": "Aún no hay nada",
