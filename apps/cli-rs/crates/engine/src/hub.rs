@@ -1,11 +1,13 @@
 use crate::at_rest::AtRestKeyRegistry;
+use crate::content_protector::HubContentProtector;
+use crate::e2ee_keyring::KeyringOwner;
 use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD;
 use ed25519_dalek::SigningKey;
 use lody_ports::{
     DataPlanePushSink, DataPlaneRoom, EpochKeyMaterial, MachineId, PortError, PortErrorKind,
-    PortResult, RemoteRoomConnectionSyncStatus, WorkspaceCatalogBaselineStatus, WorkspaceId,
-    WorkspaceRemoteSyncHealth, WorkspaceRemoteSyncOutcome, WorkspaceSecurityMode,
+    PortResult, PrivateRoomKeys, RemoteRoomConnectionSyncStatus, WorkspaceCatalogBaselineStatus,
+    WorkspaceId, WorkspaceRemoteSyncHealth, WorkspaceRemoteSyncOutcome, WorkspaceSecurityMode,
 };
 use loro_json_patch::codec::JsonCodecOptions;
 use loro_json_patch::{JsonValue, json_value_to_serde, serde_to_json_value};
@@ -16,8 +18,7 @@ use loro_repo_engine::{
 };
 use loro_repo_types::{
     AtRestErrorKind, FlockBound, FlockKey, FlockOp, FlockPageCursor, FlockReadBudget,
-    FlockScanQuery, FlockStateEntry, OpenRequest, RemoteHealthState, RoostErrorKind, SealOutput,
-    SealRequest, TxId, WireValue,
+    FlockScanQuery, FlockStateEntry, RemoteHealthState, RoostErrorKind, TxId, WireValue,
 };
 use parking_lot::{Mutex, RwLock};
 use serde::{Deserialize, Serialize};
@@ -248,9 +249,8 @@ pub struct LoroEngineHub {
     pub(crate) active_v3_contexts: ActiveV3Contexts,
     engine: Arc<RepoEngine>,
     keyring: Arc<LodyKeyringProtector>,
-    protector: Arc<dyn ContentProtector>,
-    pub(crate) keyring_owners:
-        Mutex<BTreeMap<WorkspaceId, crate::e2ee_keyring::WorkspaceKeyringOwners>>,
+    protector: Arc<HubContentProtector>,
+    pub(crate) keyring_owners: crate::content_protector::OwnerStates,
     pub(crate) keyring_op_lock: Mutex<()>,
     at_rest_keys: Arc<AtRestKeyRegistry>,
     data_dir: Option<PathBuf>,
@@ -379,37 +379,12 @@ impl AtRestKeyProvider for ChainedAtRestKeys {
     }
 }
 
-/// Fills in [`lody_ports::MACHINE_WRITER_ID`] for content-v1 seal requests that omit `writer`
-/// (daemon writes), while passing named writers through unchanged and preserving content-v0's
-/// unnamed default signer.
-struct DefaultMachineWriterProtector {
-    inner: Arc<LodyKeyringProtector>,
-    workspace_e2ee_lifecycle: Arc<RwLock<BTreeMap<WorkspaceId, WorkspaceE2eeLifecycleRecord>>>,
-}
-
-impl ContentProtector for DefaultMachineWriterProtector {
-    fn seal(&self, req: &SealRequest) -> Result<SealOutput, RepoError> {
-        if req.writer.is_none() {
-            let is_v0 = self
-                .workspace_e2ee_lifecycle
-                .read()
-                .get(&WorkspaceId(req.namespace.clone()))
-                .is_some_and(|rec| rec.content_version == 0);
-            if !is_v0 {
-                let mut routed = req.clone();
-                routed.writer = Some(lody_ports::MACHINE_WRITER_ID.to_string());
-                return self.inner.seal(&routed);
-            }
-        }
-        self.inner.seal(req)
-    }
-
-    fn open(&self, req: &OpenRequest) -> Result<Vec<u8>, RepoError> {
-        self.inner.open(req)
-    }
-}
-
 impl LoroEngineHub {
+    /// Until `owner` provides its keys, private conversations stay sealed and unsent for it.
+    pub fn set_private_room_keys(&self, owner: KeyringOwner, keys: &Arc<dyn PrivateRoomKeys>) {
+        self.protector.set_private_keys(owner, keys);
+    }
+
     pub fn open_dir(data_dir: impl AsRef<Path>, machine_id: MachineId) -> PortResult<Arc<Self>> {
         Self::open_dir_inner(data_dir.as_ref(), machine_id, None)
     }
@@ -440,10 +415,12 @@ impl LoroEngineHub {
         }
         let keyring = Arc::new(LodyKeyringProtector::new());
         let workspace_e2ee_lifecycle = Arc::new(RwLock::new(BTreeMap::new()));
-        let protector: Arc<dyn ContentProtector> = Arc::new(DefaultMachineWriterProtector {
-            inner: Arc::clone(&keyring),
-            workspace_e2ee_lifecycle: Arc::clone(&workspace_e2ee_lifecycle),
-        });
+        let keyring_owners = Arc::default();
+        let protector = HubContentProtector::new(
+            Arc::clone(&keyring),
+            Arc::clone(&workspace_e2ee_lifecycle),
+            Arc::clone(&keyring_owners),
+        );
         let at_rest_keys = Arc::new(AtRestKeyRegistry::default());
         let provider: Arc<dyn AtRestKeyProvider> = match external_at_rest {
             Some(external) => Arc::new(ChainedAtRestKeys {
@@ -456,12 +433,13 @@ impl LoroEngineHub {
             &root,
             OpenDirOptions {
                 lock_directory: true,
-                protector: Some(Arc::clone(&protector)),
+                protector: Some(Arc::clone(&protector) as Arc<dyn ContentProtector>),
                 default_streams_url: None,
             },
             provider,
         )
         .map_err(map_v2_err)?;
+        protector.bind_engine(&engine);
         // Keep per-namespace resident room budgets bounded so multi-workspace
         // daemons stay well within the <100 MB process RSS budget.
         engine.set_max_idle_loaded_bytes(8 << 20);
@@ -472,7 +450,7 @@ impl LoroEngineHub {
             engine,
             keyring,
             protector,
-            keyring_owners: Mutex::new(BTreeMap::new()),
+            keyring_owners,
             keyring_op_lock: Mutex::new(()),
             at_rest_keys,
             data_dir: Some(root),
@@ -505,18 +483,23 @@ impl LoroEngineHub {
     pub fn in_memory(machine_id: MachineId) -> Arc<Self> {
         let keyring = Arc::new(LodyKeyringProtector::new());
         let workspace_e2ee_lifecycle = Arc::new(RwLock::new(BTreeMap::new()));
-        let protector: Arc<dyn ContentProtector> = Arc::new(DefaultMachineWriterProtector {
-            inner: Arc::clone(&keyring),
-            workspace_e2ee_lifecycle: Arc::clone(&workspace_e2ee_lifecycle),
-        });
-        let engine = RepoEngine::new_in_memory_with_protector(Some(Arc::clone(&protector)));
+        let keyring_owners = Arc::default();
+        let protector = HubContentProtector::new(
+            Arc::clone(&keyring),
+            Arc::clone(&workspace_e2ee_lifecycle),
+            Arc::clone(&keyring_owners),
+        );
+        let engine = RepoEngine::new_in_memory_with_protector(Some(
+            Arc::clone(&protector) as Arc<dyn ContentProtector>
+        ));
+        protector.bind_engine(&engine);
         let session_peer_id = derive_session_peer_id(&machine_id);
         let roost_owner_b64 = derive_roost_owner_b64(&machine_id);
         Arc::new(Self {
             engine,
             keyring,
             protector,
-            keyring_owners: Mutex::new(BTreeMap::new()),
+            keyring_owners,
             keyring_op_lock: Mutex::new(()),
             at_rest_keys: Arc::new(AtRestKeyRegistry::default()),
             data_dir: None,
@@ -752,8 +735,8 @@ impl LoroEngineHub {
     }
 
     /// Returns the wrapped [`ContentProtector`] installed into the hub's [`RepoEngine`].
-    pub fn content_protector(&self) -> &Arc<dyn ContentProtector> {
-        &self.protector
+    pub fn content_protector(&self) -> Arc<dyn ContentProtector> {
+        Arc::clone(&self.protector) as Arc<dyn ContentProtector>
     }
 
     /// Keyring updates alone need not open storage. Probe an existing namespace locally so

@@ -9,7 +9,7 @@ use crate::e2ee::{
     DesktopEncryptedWorkspaceState,
 };
 use crate::host_bridge::ClientHostBridge;
-use crate::port::{ClientStartConfig, LodyClientPort, WorkspaceRolePolicy};
+use crate::port::{ClientReply, ClientStartConfig, LodyClientPort, WorkspaceRolePolicy};
 use crate::rooms::wire_value_from_json;
 use async_trait::async_trait;
 use lody_core::{
@@ -802,6 +802,21 @@ impl ClientE2eeEngine for MockE2eeEngine {
         Ok(payload.to_vec())
     }
 
+    async fn execute_e2ee_command(
+        &self,
+        _workspace_id: &WorkspaceId,
+        _action: &str,
+        payload: Value,
+    ) -> PortResult<ClientReply> {
+        let shared = payload["session"]
+            .as_str()
+            .is_some_and(|id| id.ends_with("shared"));
+        if payload["op"] != "role" || !shared {
+            return Err(PortError::new(PortErrorKind::Conflict, "no private key"));
+        }
+        Ok(ClientReply::Accepted)
+    }
+
     async fn desktop_encrypted_workspace_state(
         &self,
         _workspace_id: &WorkspaceId,
@@ -1073,6 +1088,74 @@ async fn encrypted_workspace_enforces_owner_grants_shared_projects_guest_removed
             .message,
         "e2ee_upgrade_required"
     );
+}
+
+/// Domain assumption: a private conversation belongs to the membership named in its id. Its
+/// machine's owner and a session row that claims another user get no access.
+#[tokio::test]
+async fn private_conversation_opens_only_for_its_owner_and_audience() {
+    let ws = WorkspaceId("ws-private".to_owned());
+    let tmp = TestTempDir::new("private");
+    let (mine, theirs) = ("1".repeat(32), "2".repeat(32));
+    let own = format!("ps1_{mine}-own");
+    let hidden = format!("ps1_{theirs}-hidden");
+    let shared = format!("ps1_{theirs}-shared");
+    let mut rows = synthetic_meta_rows();
+    rows.insert(
+        format!("session-{own}"),
+        json!({ "machineId": "b", "userId": "other" }),
+    );
+    for id in [&hidden, &shared] {
+        rows.insert(
+            format!("session-{id}"),
+            json!({ "machineId": "a", "userId": "me" }),
+        );
+    }
+    let e2ee = Arc::new(MockE2eeEngine::new(
+        &ws,
+        WorkspaceSecurityMode::Encrypted {
+            genesis_hash: "a".repeat(64),
+        },
+        DesktopEncryptedWorkspaceState {
+            membership_id: Some(mine.clone()),
+            may_write: true,
+            upgrade_required: false,
+            ledger_head_hex: Some("head-1".to_owned()),
+        },
+    ));
+    e2ee.set_view(DesktopEncryptedMachineSharing {
+        owner_membership_id: mine,
+        ..default_e2ee_view("a")
+    });
+    let (_rt, window) = make_window(
+        &ws,
+        Arc::new(MockControlBackend::cloud(
+            Some("me"),
+            WorkspaceVisibilityFacts::default(),
+        )),
+        e2ee,
+        Arc::new(VirtualClock::new(10_000)),
+        tmp.path().to_path_buf(),
+        rows,
+    )
+    .await;
+
+    for (id, may_read, may_write) in [
+        (&own, true, true),
+        (&hidden, false, false),
+        (&shared, true, false),
+    ] {
+        let doc = format!("session-{id}");
+        let read = window
+            .authorize_session(&ws, &doc, SessionAccess::Read)
+            .await;
+        let write = window
+            .authorize_session(&ws, &doc, SessionAccess::Write)
+            .await;
+        assert_eq!((read.is_ok(), write.is_ok()), (may_read, may_write), "{id}");
+    }
+    let listed = window.readable_session_ids(&ws).await.expect("list");
+    assert!(listed.contains(&own) && !listed.contains(&hidden));
 }
 
 #[tokio::test]

@@ -3,8 +3,8 @@ use lody_engine::e2ee_keyring::{
 };
 use lody_engine::{LoroEngineHub, WorkspaceE2eeState};
 use lody_ports::{
-    EpochKeyMaterial, MACHINE_WRITER_ID, MachineId, PortErrorKind, WorkspaceId,
-    WorkspaceSecurityMode,
+    EpochKeyMaterial, MACHINE_WRITER_ID, MachineId, PortErrorKind, PortResult, PrivateFrame,
+    PrivateFrameError, PrivateRoomKeys, WorkspaceId, WorkspaceSecurityMode,
 };
 use loro_repo_engine::crypto::{
     pack_sealed_upload, prepare_seal_request, unpack_open_request, unwrap_opened_plaintext,
@@ -15,7 +15,10 @@ use loro_repo_engine::{
 };
 use serde_json::json;
 use std::collections::BTreeSet;
+use std::future::Future;
+use std::pin::Pin;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
 
 fn seal_wire_frame(
     hub: &LoroEngineHub,
@@ -919,4 +922,109 @@ async fn dropping_one_owner_keeps_the_data_until_the_last_owner_leaves() {
         .await
         .expect("drop personal");
     assert!(note().is_none(), "the last owner deletes the data");
+}
+
+/// Stands in for one device's private keys. They arrive only through `load`.
+struct FakePrivateKeys {
+    pad: u8,
+    loads: AtomicUsize,
+}
+
+impl PrivateRoomKeys for FakePrivateKeys {
+    fn seal(
+        &self,
+        _frame: &PrivateFrame<'_>,
+        plaintext: &[u8],
+    ) -> Result<Vec<u8>, PrivateFrameError> {
+        if self.loads.load(Ordering::SeqCst) == 0 {
+            return Err(PrivateFrameError::MissingKey);
+        }
+        let mut sealed = vec![self.pad];
+        sealed.extend(plaintext.iter().map(|byte| byte ^ self.pad));
+        Ok(sealed)
+    }
+
+    fn open(
+        &self,
+        _frame: &PrivateFrame<'_>,
+        _author: &[u8; 32],
+        sealed: &[u8],
+    ) -> Result<Vec<u8>, PrivateFrameError> {
+        match sealed.split_first() {
+            Some((pad, body)) if *pad == self.pad => Ok(body.iter().map(|b| b ^ pad).collect()),
+            _ => Err(PrivateFrameError::Rejected),
+        }
+    }
+
+    fn load<'a>(
+        &'a self,
+        _workspace_id: &'a WorkspaceId,
+        _session_id: &'a str,
+    ) -> Pin<Box<dyn Future<Output = PortResult<()>> + Send + 'a>> {
+        self.loads.fetch_add(1, Ordering::SeqCst);
+        Box::pin(async { Ok(()) })
+    }
+}
+
+/// Domain assumption: every member holds the workspace key, so a private conversation must never
+/// leave a device under that key alone, and a member without its keys must not read it.
+#[tokio::test]
+async fn private_conversation_stays_sealed_until_its_own_keys_arrive() {
+    let ws = WorkspaceId("ws-private".to_string());
+    let device = [0x51u8; 32];
+    let signing_key = [0x61u8; 48];
+    let state = HubKeyringState {
+        genesis: [0x71u8; 32],
+        content_version: 1,
+        admitted_writers: BTreeSet::new(),
+        admitted_devices: vec![(device, derive_p384_pubkey(signing_key))],
+        epoch_keys: vec![(3, [0x81u8; 32])],
+        seal_epoch: Some(3),
+        local_signer: Some(HubKeyringSigner {
+            writer: "default".to_string(),
+            device_id: device,
+            signing_key: signing_key.to_vec(),
+        }),
+        sealing_held: false,
+        receiving_held: false,
+    };
+    let member = || {
+        let hub = LoroEngineHub::in_memory(MachineId("m-private".to_string()));
+        HubKeyringAdapter::for_owner(Arc::clone(&hub), KeyringOwner::Personal)
+            .apply_state(&ws, &state)
+            .expect("apply workspace keys");
+        hub
+    };
+    let keys = |pad| {
+        Arc::new(FakePrivateKeys {
+            pad,
+            loads: AtomicUsize::new(0),
+        })
+    };
+    let owner = member();
+    let owner_keys = keys(7);
+    let as_port = Arc::clone(&owner_keys) as Arc<dyn PrivateRoomKeys>;
+    let colleague = member();
+
+    for room in [
+        RoomKey::new(RoomKind::LoroDoc, "session-ps1_mine"),
+        RoomKey::new(RoomKind::RoostStream, "ws-private:sh:ps1_mine"),
+    ] {
+        let seal = || seal_via_hub_protector(&owner, &ws, &room, Some("default"), b"secret");
+        owner_keys.loads.store(0, Ordering::SeqCst);
+        assert!(seal().is_err(), "no private key: the write waits");
+        owner.set_private_room_keys(KeyringOwner::Personal, &as_port);
+        assert!(seal().is_err(), "a missing key is not replaced");
+        while owner_keys.loads.load(Ordering::SeqCst) == 0 {
+            tokio::task::yield_now().await;
+        }
+        let wire = seal().expect("the key arrived");
+        let opened = open_via_hub_protector(&owner, &ws, &room, &wire).expect("owner reads");
+        assert_eq!(opened.items, vec![b"secret".to_vec()]);
+        assert!(open_via_hub_protector(&colleague, &ws, &room, &wire).is_err());
+    }
+
+    let public = RoomKey::new(RoomKind::LoroDoc, "session-shared");
+    let wire = seal_via_hub_protector(&owner, &ws, &public, Some("default"), b"hello").unwrap();
+    assert!(open_via_hub_protector(&colleague, &ws, &public, &wire).is_ok());
 }

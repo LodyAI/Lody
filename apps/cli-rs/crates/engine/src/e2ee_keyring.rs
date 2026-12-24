@@ -10,6 +10,7 @@ use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 use std::sync::Arc;
+use zeroize::Zeroizing;
 
 /// Logical owner contributing keyring material to a shared [`LoroEngineHub`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -118,6 +119,27 @@ impl Drop for MergedKeyringState {
 pub(crate) struct WorkspaceKeyringOwners {
     owners: BTreeMap<KeyringOwner, HubKeyringState>,
     last_merged: Option<MergedKeyringState>,
+}
+
+impl WorkspaceKeyringOwners {
+    pub(crate) fn owners(&self) -> Vec<KeyringOwner> {
+        self.owners.keys().copied().collect()
+    }
+
+    /// The genesis and one epoch key of a content-v1 workspace. `None` picks the sealing epoch.
+    pub(crate) fn content_v1_key(
+        &self,
+        epoch: Option<u32>,
+    ) -> Option<([u8; 32], u32, Zeroizing<[u8; 32]>)> {
+        let merged = self
+            .last_merged
+            .as_ref()
+            .filter(|m| m.content_version == 1)?;
+        let newest = || merged.epoch_keys.last_key_value().map(|(epoch, _)| *epoch);
+        let epoch = epoch.or(merged.seal_epoch).or_else(newest)?;
+        let key = merged.epoch_keys.get(&epoch)?;
+        Some((merged.genesis, epoch, Zeroizing::new(*key)))
+    }
 }
 
 /// In-process declarative keyring synchronization adapter backed by [`LoroEngineHub`].

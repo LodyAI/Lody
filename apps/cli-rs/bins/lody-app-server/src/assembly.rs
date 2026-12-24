@@ -2178,6 +2178,13 @@ impl PersonalHubKeyringSync {
             adapter: HubKeyringAdapter::for_owner(hub, KeyringOwner::Personal),
         }
     }
+
+    fn provide_private_keys(&self, engine: &Arc<LoroE2eeRuntimeEngine>) {
+        let keys: Arc<dyn lody_ports::PrivateRoomKeys> = Arc::clone(engine) as _;
+        self.adapter
+            .hub()
+            .set_private_room_keys(KeyringOwner::Personal, &keys);
+    }
 }
 
 #[async_trait]
@@ -2286,12 +2293,16 @@ fn build_local_client_runtime(
     if let Some(ring) = cfg.at_rest_keys {
         engine = engine.with_at_rest_key_ring(ring);
     }
-    if let Some(keyring) = cfg.personal_keyring {
+    let personal_keyring = cfg.personal_keyring;
+    if let Some(keyring) = &personal_keyring {
         engine = engine
-            .with_keyring_sync(Arc::clone(&keyring) as Arc<dyn KeyringSync>)
-            .with_wiper(keyring as Arc<dyn NamespaceWiper>);
+            .with_keyring_sync(Arc::clone(keyring) as Arc<dyn KeyringSync>)
+            .with_wiper(Arc::clone(keyring) as Arc<dyn NamespaceWiper>);
     }
     let engine = Arc::new(engine);
+    if let Some(keyring) = personal_keyring {
+        keyring.provide_private_keys(&engine);
+    }
     let runtime = Arc::new(LodyClientRuntime::new(
         cfg.repo_client,
         cfg.control_backend,
@@ -2449,6 +2460,9 @@ fn build_connected_client_runtime(
         }
         engine
     });
+    if let Some(keyring) = &personal_keyring {
+        keyring.provide_private_keys(&engine);
+    }
     let engine_dyn: Arc<dyn ClientE2eeEngine> = Arc::clone(&engine) as Arc<dyn ClientE2eeEngine>;
     let runtime = Arc::new(LodyClientRuntime::new(
         repo_client,

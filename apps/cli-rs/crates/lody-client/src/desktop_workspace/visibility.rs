@@ -380,6 +380,16 @@ pub(crate) fn is_local_project_session(session: &SessionMachineRecord) -> bool {
     local_project_id(session).is_some()
 }
 
+/// The membership that owns a private conversation, which its id names. Session rows can be
+/// written by any member, so they do not decide this.
+pub(crate) fn private_session_owner(session_id: &str) -> Option<&str> {
+    session_id.strip_prefix("ps1_")?.get(..32)
+}
+
+pub(crate) fn is_private_session(session_id: &str) -> bool {
+    session_id.starts_with("ps1_")
+}
+
 pub(crate) fn is_session_editable_to_user(
     session: &SessionMachineRecord,
     visible_machine_ids: &HashSet<String>,

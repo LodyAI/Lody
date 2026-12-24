@@ -18,6 +18,7 @@ pub mod machine_monitor;
 pub mod monitor_lease;
 pub mod notifications;
 pub mod operations;
+pub mod private_rooms;
 pub mod project_group;
 pub mod project_history;
 pub mod session_fork;
@@ -215,6 +216,7 @@ pub use operations::{
     SettledOperationNotice, StoredOperationRecord, build_operation_completion_value,
     extract_frozen_source_turn_id, format_iso_millis, operation_retry_identity_matches,
 };
+pub use private_rooms::{PrivateFrame, PrivateFrameError, PrivateRoomKeys};
 pub use project_group::{
     LocalWorktreeBaseNotice, ProjectGroupCheckout, ProjectGroupLocalRoot, ProjectGroupMemberState,
     ProjectGroupSource, ProjectGroupSubmoduleTarget, ProjectGroupWorktree,

@@ -7,8 +7,8 @@ use super::DesktopWindow;
 use super::visibility::{
     MACHINE_DOC_PREFIX, ResolvedVisibility, SessionMachineRecord, SessionReadGrants,
     SessionVisibilityOptions, SessionVisibilityState, assert_native_write_allowed,
-    is_native_session_doc_id, is_session_editable_to_user, resolve_session_visibility_state,
-    target_session_doc_id,
+    is_native_session_doc_id, is_private_session, is_session_editable_to_user,
+    private_session_owner, resolve_session_visibility_state, target_session_doc_id,
 };
 use crate::catalog_sync::{map_to_flock_rows, scan_flock_room_all};
 use crate::e2ee::DesktopEncryptedMachineSharing;
@@ -25,7 +25,7 @@ use loro_repo_client::loro_repo_types::{
 };
 use parking_lot::Mutex;
 use serde::{Deserialize, Serialize};
-use serde_json::{Map, Value};
+use serde_json::{Map, Value, json};
 use sha2::{Digest, Sha256};
 use std::collections::{HashMap, HashSet};
 use std::fs::{self, OpenOptions};
@@ -351,6 +351,15 @@ enum WorkspaceAccessMode {
         upgrade_required: bool,
         ledger_head_hex: Option<String>,
     },
+}
+
+impl WorkspaceAccessMode {
+    fn membership_id(&self) -> Option<&str> {
+        match self {
+            Self::Encrypted { membership_id, .. } => membership_id.as_deref(),
+            Self::LocalOnly | Self::PlaintextCloud { .. } => None,
+        }
+    }
 }
 
 async fn scan_meta_prefix(
@@ -763,6 +772,11 @@ impl DesktopWindow {
             return Err(denied_error(access));
         };
         let session_id = session_doc_id[SESSION_DOC_PREFIX.len()..].to_owned();
+        if is_private_session(&session_id) {
+            return self
+                .authorize_private_session(workspace_id, &mode, &session_id, access)
+                .await;
+        }
         let session = SessionMachineRecord::from_meta_fields(session_id, &fields);
 
         let mut sessions_by_id = HashMap::new();
@@ -853,6 +867,35 @@ impl DesktopWindow {
         }
     }
 
+    /// Only its owner may write a private conversation, and only its audience may read it.
+    async fn authorize_private_session(
+        &self,
+        workspace_id: &WorkspaceId,
+        mode: &WorkspaceAccessMode,
+        session_id: &str,
+        access: SessionAccess,
+    ) -> PortResult<()> {
+        let member = mode.membership_id();
+        if member.is_some() && private_session_owner(session_id) == member {
+            return Ok(());
+        }
+        if access == SessionAccess::Read
+            && self
+                .runtime
+                .e2ee_engine()
+                .execute_e2ee_command(
+                    workspace_id,
+                    "desktop_private",
+                    json!({"op": "role", "session": session_id}),
+                )
+                .await
+                .is_ok()
+        {
+            return Ok(());
+        }
+        Err(denied_error(access))
+    }
+
     /// Ids of the Sessions the account may read, for results that span Sessions.
     pub(super) async fn readable_session_ids(
         &self,
@@ -884,6 +927,7 @@ impl DesktopWindow {
         let Ok(mode) = self.resolve_workspace_access_mode(workspace_id).await else {
             return Ok(HashSet::new());
         };
+        let member = mode.membership_id().map(ToOwned::to_owned);
         let (account_id, vis) = match mode {
             WorkspaceAccessMode::LocalOnly => {
                 return Ok(sessions
@@ -942,6 +986,12 @@ impl DesktopWindow {
             let Some(id) = session.id.as_deref().filter(|s| !s.is_empty()) else {
                 continue;
             };
+            if is_private_session(id) {
+                if member.is_some() && private_session_owner(id) == member.as_deref() {
+                    allowed.insert(id.to_owned());
+                }
+                continue;
+            }
             let state = resolve_session_visibility_state(
                 session,
                 &vis.visible_machine_ids,

@@ -292,6 +292,8 @@ impl WiredE2eeBundle {
         engine_hub: Arc<LoroEngineHub>,
         cloud_bridge: Option<&Arc<CloudSyncBridge>>,
     ) -> PortResult<Vec<String>> {
+        let private_keys: Arc<dyn lody_ports::PrivateRoomKeys> = Arc::clone(&self.controller) as _;
+        engine_hub.set_private_room_keys(KeyringOwner::Machine, &private_keys);
         self.keyring_bridge.attach_hub(engine_hub);
         self.keyring_bridge.attach_runtime(runtime.clone());
         let service = Arc::new(runtime.clone()) as Arc<dyn ApplicationService>;
