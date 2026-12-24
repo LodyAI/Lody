@@ -7,6 +7,10 @@ use std::path::PathBuf;
 
 pub const MAX_MACHINE_ID_LENGTH: usize = 128;
 
+/// Encrypted Loro Repo writer identifier used by the local machine daemon.
+/// Personal devices keep `"default"`.
+pub const MACHINE_WRITER_ID: &str = "machine";
+
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 pub struct ProfileId(pub String);
 
