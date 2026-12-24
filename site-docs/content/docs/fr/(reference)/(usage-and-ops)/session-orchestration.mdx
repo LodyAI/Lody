@@ -33,7 +33,7 @@ Chaque agent Lody dispose automatiquement d'**outils MCP intégrés** pour coord
 | `lody_session_chat`           | Envoyer un message (ou un lot) à des sessions existantes avec `queue` (par défaut), `steer` ou `interrupt`                                                                                                                                             |
 | `lody_session_queue`          | Gérer vos propres entrées encore en attente sans annuler le tour actif : `list`, `withdraw` ou `replace` (au mieux)                                                                                                                                    |
 | `lody_session_cancel`         | Demander l'arrêt du tour actif d'une session ; conserve les entrées en file et n'annule ni les autres sessions ni les modifications                                                                                                                    |
-| `lody_session_manage`         | `rename`, `archive`, `settle`, `set_parent` (rattacher ou passer `null` pour détacher en standalone), `share` (lien statique approuvé par l'utilisateur) et `pr_link`, `pr_unlink`, `pr_list` (session appelante uniquement)                           |
+| `lody_session_manage`         | `rename`, `archive`, `settle` (uniquement sur demande explicite de l'utilisateur), `set_parent` (rattacher ou passer `null` pour détacher en standalone), `share` (lien statique approuvé par l'utilisateur) et `pr_link`, `pr_unlink`, `pr_list` (session appelante uniquement)                           |
 
 ### Inspection et Opérations asynchrones
 
@@ -97,7 +97,7 @@ Chaque agent Lody dispose automatiquement d'**outils MCP intégrés** pour coord
 - **Onglets à répertoire partagé (`useCurrentSessionAsParent: true`) :** créent un onglet enfant sur la même machine partageant le répertoire/worktree et les fichiers non validés ; le partage du répertoire de travail ne copie pas l'historique de la conversation. Incompatible avec `workContext`, `standalone: true` et `parentConversationId`.
 - **Fire-and-forget (`standalone: true`) :** crée une conversation racine indépendante sans accusé ni réveil automatique de l'appelant. Incompatible avec `useCurrentSessionAsParent: true` et `parentConversationId`.
 - **Réorganisation (`set_parent`) :** vous et l'agent (`lody_session_manage` → `set_parent`) pouvez rattacher une conversation racine non archivée ou passer `null` pour la détacher en standalone (`openedBySessionId` conservé). Les onglets partagés ne peuvent pas être déplacés.
-- **Indicateurs repliés et `settle` :** replier un parent regroupe les statuts (`waiting`, `working`, `failed`, `unread`). Une fois le travail intégré, **`settle`** (ou l'archivage) efface l'attention active.
+- **Indicateurs repliés et `settle` :** replier un parent regroupe les statuts (`waiting`, `working`, `failed`, `unread`). Les sous-conversations terminées restent dans Focus pour que vous puissiez les consulter et les agents ne les marquent pas automatiquement comme réglées ; marquez-les **`settle`** (ou archivez-les) vous-même, ou demandez explicitement à un agent d'appeler `lody_session_manage` → `settle` lorsque vous souhaitez les retirer de l'attention active.
 
 ## Permissions, limites et garde-fous
 

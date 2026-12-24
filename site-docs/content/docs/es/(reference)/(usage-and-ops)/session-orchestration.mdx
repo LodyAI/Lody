@@ -33,7 +33,7 @@ Cada agente de Lody recibe automáticamente un conjunto de **herramientas MCP in
 | `lody_session_chat`           | Enviar un mensaje (o lote) a sesiones existentes con entrega `queue` (por defecto), `steer` o `interrupt`                                                                                                                                      |
 | `lody_session_queue`          | Gestionar tus entradas aún pendientes en cola sin cancelar el turno activo: `list`, `withdraw` o `replace` (mejor esfuerzo)                                                                                                                    |
 | `lody_session_cancel`         | Solicitar detener el turno activo de una sesión; conserva las entradas en cola y no cancela otras sesiones ni revierte cambios                                                                                                                 |
-| `lody_session_manage`         | `rename`, `archive`, `settle`, `set_parent` (reubicar o pasar `null` para separar como standalone), `share` (enlace estático aprobado por el usuario), y `pr_link`, `pr_unlink`, `pr_list` (solo la sesión invocante)                          |
+| `lody_session_manage`         | `rename`, `archive`, `settle` (solo por solicitud explícita del usuario), `set_parent` (reubicar o pasar `null` para separar como standalone), `share` (enlace estático aprobado por el usuario), y `pr_link`, `pr_unlink`, `pr_list` (solo la sesión invocante)                          |
 
 ### Inspección y Operaciones asíncronas
 
@@ -97,7 +97,7 @@ Cada agente de Lody recibe automáticamente un conjunto de **herramientas MCP in
 - **Pestañas con directorio compartido (`useCurrentSessionAsParent: true`):** crean una pestaña hija en la misma máquina compartiendo directorio/worktree y cambios sin confirmar; compartir el directorio de trabajo no copia el historial de la conversación. Incompatible con `workContext`, `standalone: true` y `parentConversationId`.
 - **Fire-and-forget (`standalone: true`):** crea una conversación independiente de nivel superior sin recibo ni reactivación automática del invocador. Incompatible con `useCurrentSessionAsParent: true` y `parentConversationId`.
 - **Reubicación (`set_parent`):** tanto tú como el agente (`lody_session_manage` → `set_parent`) podéis mover una conversación raíz no archivada bajo un padre o pasar `null` para dejarla como standalone (conservando `openedBySessionId`). Las pestañas compartidas no se pueden reubicar.
-- **Indicadores plegados y `settle`:** contraer un padre resume los estados de atención (`waiting`, `working`, `failed`, `unread`). Una vez integrada una tarea, **`settle`** (o archivar) limpia el aviso.
+- **Indicadores plegados y `settle`:** contraer un padre resume los estados de atención (`waiting`, `working`, `failed`, `unread`). Las subconversaciones completadas permanecen en Focus para que puedas revisarlas y los agentes no las marcan como completadas automáticamente; márcalas como **`settle`** (o archívalas) tú mismo, o pide explícitamente a un agente que ejecute `lody_session_manage` → `settle` cuando quieras retirarlas de la atención activa.
 
 ## Permisos, límites y salvaguardas
 

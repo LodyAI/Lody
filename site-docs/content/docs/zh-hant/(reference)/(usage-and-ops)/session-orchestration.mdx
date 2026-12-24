@@ -32,7 +32,7 @@ description: Lody 23 個公開內建 MCP 工具的完整參考：訊息投遞模
 | `lody_session_chat`           | 向現有工作階段傳送單則或批次訊息，支援 `queue`（預設）、`steer`、`interrupt` 投遞模式                                                                                                   |
 | `lody_session_queue`          | 在不取消目前輪次的前提下管理自己尚未開始的排隊輸入：`list`、`withdraw`、`replace`（盡力而為）                                                                                           |
 | `lody_session_cancel`         | 請求停止單個工作階段目前執行中的輪次；保留排隊輸入，不會取消其他工作階段或復原檔案修改                                                                                                  |
-| `lody_session_manage`         | `rename`、`archive`、`settle`、`set_parent`（重新掛載或傳入 `null` 脫離為 standalone）、`share`（經使用者確認的靜態連結），以及僅限目前呼叫工作階段的 `pr_link`、`pr_unlink`、`pr_list` |
+| `lody_session_manage`         | `rename`、`archive`、`settle`（僅在使用者明確要求時）、`set_parent`（重新掛載或傳入 `null` 脫離為 standalone）、`share`（經使用者確認的靜態連結），以及僅限目前呼叫工作階段的 `pr_link`、`pr_unlink`、`pr_list` |
 
 ### 檢查與非同步 Operation
 
@@ -98,7 +98,7 @@ description: Lody 23 個公開內建 MCP 工具的完整參考：訊息投遞模
 - **共享目錄分頁（`useCurrentSessionAsParent: true`）**：在同一台機器上建立共享實際目錄/工作樹與未提交檔案的子分頁；共享工作目錄不會複製對話歷史。不可與 `workContext`、`standalone: true` 或 `parentConversationId` 同時使用。
 - **即發即忘（`standalone: true`）**：建立不需要回執的獨立頂層工作階段（不會自動喚醒呼叫方）；不可與 `useCurrentSessionAsParent: true` 或 `parentConversationId` 同時使用。
 - **彈性掛載（`set_parent`）**：你（側邊欄 `⋯` 選單、對話標題列或資訊欄關聯面板）和 Agent（`lody_session_manage` → `set_parent`）都能將未封存的根工作階段掛到父工作階段下，或傳入 `null` 脫離為 standalone，同時保留建立來源（`openedBySessionId`）。共享目錄子分頁不可重新掛載。
-- **摺疊父列提示與 `settle`**：摺疊父列會將隱藏子工作階段的關注狀態（`waiting`、`working`、`failed`、`unread`）彙整到父列。子任務合併後，你或協調 Agent 可以將其標記為 **`settle`**（或封存）以移出待關注狀態。
+- **摺疊父列提示與 `settle`**：摺疊父列會將隱藏子工作階段的關注狀態（`waiting`、`working`、`failed`、`unread`）彙整到父列。子工作階段完成後預設保留在「進行中（Focus）」供你檢視，Agent 不會自動將其標為完成；你可以在側欄手動標記為 **`settle`（已完成）** 或封存，也可以在需要清理時明確要求 Agent 呼叫 `lody_session_manage` → `settle`。
 
 ## 權限、限制與護欄
 

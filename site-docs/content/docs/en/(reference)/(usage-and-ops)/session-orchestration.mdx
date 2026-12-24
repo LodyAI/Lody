@@ -33,7 +33,7 @@ Every Lody agent receives a set of **built-in Lody MCP tools** to coordinate ses
 | `lody_session_chat`           | Send a message (or batch) to existing sessions with `queue` (default), `steer`, or `interrupt` delivery                                                                                                                  |
 | `lody_session_queue`          | Manage your own still-pending queued inputs without cancelling an active turn: `list`, `withdraw`, or `replace` (best effort)                                                                                            |
 | `lody_session_cancel`         | Request stopping one session's active turn; preserves queued inputs and does not cancel other sessions or revert edits                                                                                                   |
-| `lody_session_manage`         | `rename`, `archive`, `settle`, `set_parent` (reparent or pass `null` to detach as standalone), `share` (user-approved static bearer link), and `pr_link`, `pr_unlink`, `pr_list` (calling session only)                  |
+| `lody_session_manage`         | `rename`, `archive`, `settle` (only on explicit user request), `set_parent` (reparent or pass `null` to detach as standalone), `share` (user-approved static bearer link), and `pr_link`, `pr_unlink`, `pr_list` (calling session only)                  |
 
 ### Inspection and async Operations
 
@@ -101,7 +101,7 @@ Lody keeps orchestrated sessions organized in your sidebar:
 - **Shared-directory Tabs (`useCurrentSessionAsParent: true`):** creates a child Tab on the same machine sharing the actual directory/worktree and uncommitted files; sharing the working directory does not copy conversation history. Forbidden with `workContext`, `standalone: true`, or `parentConversationId`.
 - **Fire-and-forget (`standalone: true`):** creates an independent top-level conversation whose completion receipt the caller does **not** need (no automatic wake-up back to the caller). Cannot be combined with `useCurrentSessionAsParent: true` or `parentConversationId`.
 - **Flexible reparenting (`set_parent`):** both you (sidebar `⋯` menu, conversation header, or Info Bar relations panel) and agents (`lody_session_manage` → `set_parent`) can attach a non-archived root conversation under a parent or pass `null` to detach it as standalone while preserving creation provenance (`openedBySessionId`). Shared-directory child Tabs cannot be reparented.
-- **Folded parent indicators & `settle`:** collapsing a parent row rolls hidden children's attention states (`waiting`, `working`, `failed`, `unread`) onto the parent row. Once a child's work is integrated, either you or the coordinator can mark it **`settle`** (or archive it) to clear it from active attention.
+- **Folded parent indicators & `settle`:** collapsing a parent row rolls hidden children's attention states (`waiting`, `working`, `failed`, `unread`) onto the parent row. Completed sub-conversations stay in Focus for you to review and agents do not settle them automatically; mark them **`settle`** (or archive them) yourself, or explicitly ask an agent to call `lody_session_manage` → `settle` when you want them cleared from active attention.
 
 ## Permissions, Limits, and Guardrails
 
