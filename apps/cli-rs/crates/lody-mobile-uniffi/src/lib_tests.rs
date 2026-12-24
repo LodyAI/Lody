@@ -323,7 +323,9 @@ mod tests {
             .expect("trim_memory forwards to RepoEngine");
         assert!(trimmed.evicted_rooms <= 4);
 
+        let runtime = client.require_client_runtime().expect("started runtime");
         client.stop().expect("stop succeeds");
+        assert!(!runtime.is_started(), "stop also stops the runtime");
         assert_eq!(client.status(), MobileClientStatus::Stopped);
         let _rm = std::fs::remove_dir_all(&dir);
     }

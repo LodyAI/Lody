@@ -236,7 +236,6 @@ fi
 
 REQUIRED_SYMBOLS=(
   "MobileLodyClient"
-  "MobileClientConfig"
   "MobileClientStatus"
   "MobileE2eeState"
   "MobileCatalogEvent"

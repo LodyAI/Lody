@@ -37,11 +37,10 @@ pub use today::{
     MobileTodaySyncState, MobileTodayTodoState,
 };
 pub use types::{
-    MobileCatalogEvent, MobileClientConfig, MobileClientError, MobileClientEvent,
-    MobileClientEventKind, MobileClientStatus, MobileDeviceInfo, MobileE2eeState,
-    MobileMemoryTrimResult, MobileNotificationSubkey, MobilePasskeyAssertionOutcome,
-    MobilePasskeyRegistrationOutcome, MobilePendingPairing, MobileProductionConfig,
-    MobileSessionEvent, MobileWorkspaceSecurityMode,
+    MobileCatalogEvent, MobileClientError, MobileClientEvent, MobileClientEventKind,
+    MobileClientStatus, MobileDeviceInfo, MobileE2eeState, MobileMemoryTrimResult,
+    MobileNotificationSubkey, MobilePasskeyAssertionOutcome, MobilePasskeyRegistrationOutcome,
+    MobilePendingPairing, MobileProductionConfig, MobileSessionEvent, MobileWorkspaceSecurityMode,
 };
 
 use callbacks::{MobileHostBridgeAdapter, MobileRpcHttp};
