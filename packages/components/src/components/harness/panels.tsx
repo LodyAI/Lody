@@ -2344,118 +2344,6 @@ function ExternalPluginsSection() {
                           {entry.path}
                         </span>
                       </div>
-                      {hasCompatibilityDetails ? (
-                        <div
-                          {...stylex.props(
-                            ps.plugCompat,
-                            degradedSurfaces.length === 0 && ps.plugCompatNeutral
-                          )}
-                          onClick={(event) => event.stopPropagation()}
-                        >
-                          <div {...stylex.props(ps.plugCompatHead)}>
-                            <span {...stylex.props(ps.plugCompatTitle)}>
-                              {degradedSurfaces.length > 0 ? (
-                                <AlertTriangle
-                                  size={12}
-                                  strokeWidth={2}
-                                  absoluteStrokeWidth
-                                  {...stylex.props(ps.plugCompatTitleIcon)}
-                                />
-                              ) : (
-                                <Info
-                                  size={12}
-                                  strokeWidth={1.75}
-                                  absoluteStrokeWidth
-                                  {...stylex.props(ps.plugCompatTitleIconNeutral)}
-                                />
-                              )}
-                              {degradedSurfaces.length > 0
-                                ? t(
-                                    'harness.plugins.compatDegradedHeading',
-                                    '{{count}} degraded Pi surface(s)',
-                                    { count: degradedSurfaces.length }
-                                  )
-                                : t(
-                                    'harness.plugins.compatUnverifiedHeading',
-                                    'Static check could not verify all calls'
-                                  )}
-                            </span>
-                            {compatibility ? (
-                              <span {...stylex.props(ps.plugCompatSource)}>
-                                {compatibility.source === 'observed'
-                                  ? t('harness.plugins.compatSourceObserved', 'Observed at runtime')
-                                  : t('harness.plugins.compatSourceStatic', 'Static preflight')}
-                              </span>
-                            ) : null}
-                          </div>
-
-                          {degradedSurfaces.length > 0 ? (
-                            <ul {...stylex.props(ps.plugCompatList)}>
-                              {degradedSurfaces.map((surface, index) => (
-                                <li
-                                  key={`${entry.entryId}-${surface.code}-${surface.surface}-${index}`}
-                                  {...stylex.props(ps.plugCompatRow)}
-                                >
-                                  <code {...stylex.props(ps.plugCompatSurface)}>
-                                    {surface.surface}
-                                  </code>
-                                  <span {...stylex.props(ps.plugCompatMsg)}>{surface.message}</span>
-                                  {surface.filePath ? (
-                                    <span
-                                      {...stylex.props(ps.plugCompatFile)}
-                                      title={surface.filePath}
-                                    >
-                                      {formatCompatibilityFilePath(surface.filePath, entry.path)}
-                                    </span>
-                                  ) : null}
-                                </li>
-                              ))}
-                            </ul>
-                          ) : null}
-
-                          {unverifiedReasons.length > 0 ? (
-                            <div
-                              {...stylex.props(
-                                ps.plugCompatUnverified,
-                                degradedSurfaces.length === 0 && ps.plugCompatUnverifiedStandalone
-                              )}
-                            >
-                              {degradedSurfaces.length > 0 ? (
-                                <span {...stylex.props(ps.plugCompatUnverifiedLabel)}>
-                                  {t('harness.plugins.compatUnverifiedLabel', 'Also unverified')}
-                                </span>
-                              ) : null}
-                              {unverifiedReasons.map((reason, index) => (
-                                <span key={`${entry.entryId}-unverified-${index}`}>{reason}</span>
-                              ))}
-                            </div>
-                          ) : null}
-                        </div>
-                      ) : null}
-                      {extraDiagnostics.length > 0 ? (
-                        <div
-                          {...stylex.props(ps.plugDiags)}
-                          onClick={(event) => event.stopPropagation()}
-                        >
-                          {extraDiagnostics.map((diagnostic, index) => (
-                            <div
-                              key={`${entry.entryId}-${diagnostic.code}-${index}`}
-                              {...stylex.props(
-                                ps.plugDiagRow,
-                                diagnostic.severity === 'error' ? ps.plugDiagError : ps.plugDiagWarn
-                              )}
-                            >
-                              <span {...stylex.props(ps.plugDiagCode)}>
-                                {diagnostic.severity === 'error'
-                                  ? t('harness.plugins.diagBlocking', 'Blocking')
-                                  : t('harness.plugins.diagWarning', 'Warning')}{' '}
-                                ({diagnostic.code})
-                              </span>
-                              <span>{diagnostic.message}</span>
-                            </div>
-                          ))}
-                        </div>
-                      ) : null}
                     </div>
                     <div
                       {...stylex.props(ps.plugSide)}
@@ -2470,6 +2358,118 @@ function ExternalPluginsSection() {
                         onChange={(next) => void toggleEntry(entry, next)}
                       />
                     </div>
+                    {hasCompatibilityDetails ? (
+                      <div
+                        {...stylex.props(
+                          ps.plugCompat,
+                          degradedSurfaces.length === 0 && ps.plugCompatNeutral
+                        )}
+                        onClick={(event) => event.stopPropagation()}
+                      >
+                        <div {...stylex.props(ps.plugCompatHead)}>
+                          <span {...stylex.props(ps.plugCompatTitle)}>
+                            {degradedSurfaces.length > 0 ? (
+                              <AlertTriangle
+                                size={12}
+                                strokeWidth={2}
+                                absoluteStrokeWidth
+                                {...stylex.props(ps.plugCompatTitleIcon)}
+                              />
+                            ) : (
+                              <Info
+                                size={12}
+                                strokeWidth={1.75}
+                                absoluteStrokeWidth
+                                {...stylex.props(ps.plugCompatTitleIconNeutral)}
+                              />
+                            )}
+                            {degradedSurfaces.length > 0
+                              ? t(
+                                  'harness.plugins.compatDegradedHeading',
+                                  '{{count}} degraded Pi surface(s)',
+                                  { count: degradedSurfaces.length }
+                                )
+                              : t(
+                                  'harness.plugins.compatUnverifiedHeading',
+                                  'Static check could not verify all calls'
+                                )}
+                          </span>
+                          {compatibility ? (
+                            <span {...stylex.props(ps.plugCompatSource)}>
+                              {compatibility.source === 'observed'
+                                ? t('harness.plugins.compatSourceObserved', 'Observed at runtime')
+                                : t('harness.plugins.compatSourceStatic', 'Static preflight')}
+                            </span>
+                          ) : null}
+                        </div>
+
+                        {degradedSurfaces.length > 0 ? (
+                          <ul {...stylex.props(ps.plugCompatList)}>
+                            {degradedSurfaces.map((surface, index) => (
+                              <li
+                                key={`${entry.entryId}-${surface.code}-${surface.surface}-${index}`}
+                                {...stylex.props(ps.plugCompatRow)}
+                              >
+                                <code {...stylex.props(ps.plugCompatSurface)}>
+                                  {surface.surface}
+                                </code>
+                                <span {...stylex.props(ps.plugCompatMsg)}>{surface.message}</span>
+                                {surface.filePath ? (
+                                  <span
+                                    {...stylex.props(ps.plugCompatFile)}
+                                    title={surface.filePath}
+                                  >
+                                    {formatCompatibilityFilePath(surface.filePath, entry.path)}
+                                  </span>
+                                ) : null}
+                              </li>
+                            ))}
+                          </ul>
+                        ) : null}
+
+                        {unverifiedReasons.length > 0 ? (
+                          <div
+                            {...stylex.props(
+                              ps.plugCompatUnverified,
+                              degradedSurfaces.length === 0 && ps.plugCompatUnverifiedStandalone
+                            )}
+                          >
+                            {degradedSurfaces.length > 0 ? (
+                              <span {...stylex.props(ps.plugCompatUnverifiedLabel)}>
+                                {t('harness.plugins.compatUnverifiedLabel', 'Also unverified')}
+                              </span>
+                            ) : null}
+                            {unverifiedReasons.map((reason, index) => (
+                              <span key={`${entry.entryId}-unverified-${index}`}>{reason}</span>
+                            ))}
+                          </div>
+                        ) : null}
+                      </div>
+                    ) : null}
+                    {extraDiagnostics.length > 0 ? (
+                      <div
+                        {...stylex.props(ps.plugDiags)}
+                        onClick={(event) => event.stopPropagation()}
+                      >
+                        {extraDiagnostics.map((diagnostic, index) => (
+                          <div
+                            key={`${entry.entryId}-${diagnostic.code}-${index}`}
+                            {...stylex.props(
+                              ps.plugDiagRow,
+                              diagnostic.severity === 'error' ? ps.plugDiagError : ps.plugDiagWarn
+                            )}
+                          >
+                            <span {...stylex.props(ps.plugDiagCode)}>
+                              {diagnostic.severity === 'error'
+                                ? t('harness.plugins.diagBlocking', 'Blocking')
+                                : t('harness.plugins.diagWarning', 'Warning')}{' '}
+                              ({diagnostic.code})
+                            </span>
+                            <span>{diagnostic.message}</span>
+                          </div>
+                        ))}
+                      </div>
+                    ) : null}
                   </div>
                 );
               })}

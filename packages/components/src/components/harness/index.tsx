@@ -32,19 +32,25 @@ import { shell } from './shell.styles';
 
 export type { HarnessPage } from './settings';
 
-export function Harness({ onFinish }: Pick<SetupProps, 'onFinish'> = {}) {
+export function Harness({
+  onFinish,
+  initialPage = 'providers',
+}: Pick<SetupProps, 'onFinish'> & { initialPage?: HarnessPage } = {}) {
   return (
     <SorbetBridge>
-      <HarnessSurface onFinish={onFinish} />
+      <HarnessSurface onFinish={onFinish} initialPage={initialPage} />
     </SorbetBridge>
   );
 }
 
-function HarnessSurface({ onFinish }: Pick<SetupProps, 'onFinish'> = {}) {
+function HarnessSurface({
+  onFinish,
+  initialPage = 'providers',
+}: Pick<SetupProps, 'onFinish'> & { initialPage?: HarnessPage } = {}) {
   const state = useHarness();
   const sorbetState = useSorbetState();
   const { devices, isLoading: devicesLoading } = useHarnessDevices();
-  const [page, setPage] = useState<HarnessPage>('providers');
+  const [page, setPage] = useState<HarnessPage>(initialPage);
   const [setupOpen, setSetupOpen] = useState(false);
 
   const { machineId } = useHarnessMachine();

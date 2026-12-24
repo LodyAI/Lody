@@ -81,7 +81,7 @@ type Phase =
   | 'remote-loading'
   | 'remote-error';
 
-function HeaderHarness() {
+function HeaderHarness({ initialPage }: { initialPage?: 'providers' | 'plugins' }) {
   const [actions, setActions] = useState<HTMLDivElement | null>(null);
   return (
     <>
@@ -97,7 +97,7 @@ function HeaderHarness() {
         <div ref={setActions} />
       </header>
       <SettingsPaneHeaderProvider value={{ actions, lead: null, pane: null }}>
-        <Harness />
+        <Harness initialPage={initialPage} />
       </SettingsPaneHeaderProvider>
     </>
   );
@@ -113,7 +113,6 @@ function Preview({ phase }: { phase: Phase }) {
       phase === 'remote-loading' ||
       phase === 'remote-error';
     if (isSettingsPhase) harness.finish();
-    if (phase === 'plugins') harness.tab('plugins');
     const store = createStore();
     store.set(currentWorkspaceIdAtom, workspaceId);
     store.set(currentWorkspaceSlugAtom, 'bootstrap-preview');
@@ -559,7 +558,7 @@ function Preview({ phase }: { phase: Phase }) {
       <SettingsStoryProviders>
         <RoutedStory>
           <div {...stylex.props(styles.frame)}>
-            <HeaderHarness />
+            <HeaderHarness initialPage={phase === 'plugins' ? 'plugins' : 'providers'} />
           </div>
         </RoutedStory>
       </SettingsStoryProviders>

@@ -38,12 +38,14 @@ export const panelStyles = stylex.create({
     gap: '8px',
   },
   plug: {
-    display: 'flex',
-    justifyContent: 'space-between',
-    gap: {
+    display: 'grid',
+    gridTemplateColumns: 'minmax(0, 1fr) auto',
+    alignItems: 'start',
+    columnGap: {
       default: '12px',
       '@media (max-width: 600px)': '10px',
     },
+    rowGap: '8px',
     padding: {
       default: '12px 14px',
       '@media (max-width: 600px)': '11px 12px',
@@ -106,11 +108,11 @@ export const panelStyles = stylex.create({
     whiteSpace: 'nowrap',
     maxWidth: '100%',
   },
-  /** Concentric inner compatibility panel (card 12px outer -> 8px inset). */
+  /** Concentric inner compatibility panel (card 12px outer -> 8px inset), full card width. */
   plugCompat: {
+    gridColumn: '1 / -1',
     display: 'grid',
     gap: '7px',
-    marginTop: '8px',
     padding: '9px 10px',
     borderRadius: '8px',
     borderWidth: '1px',
@@ -220,9 +222,9 @@ export const panelStyles = stylex.create({
     color: hx.text,
   },
   plugDiags: {
+    gridColumn: '1 / -1',
     display: 'grid',
     gap: '5px',
-    marginTop: '8px',
     padding: '8px 10px',
     borderRadius: '8px',
     backgroundColor: hx.sunken,
