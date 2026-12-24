@@ -36,6 +36,10 @@ struct StreamsServer {
 
 impl StreamsServer {
     fn start(dir: &Path) -> Self {
+        #[expect(
+            clippy::disallowed_methods,
+            reason = "a test finds its server binary through the environment"
+        )]
         let bin = std::env::var_os("RIVERRUN_SQLITE_BIN").expect("RIVERRUN_SQLITE_BIN");
         let db = dir.join("streams.sqlite");
         let mut process = Command::new(bin)
