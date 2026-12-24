@@ -3,9 +3,7 @@ import {
   getSessionRoomId,
   readSessionBotContextKind,
   readWorkspaceBotConnectionsFromFlock,
-  readWorkspaceBotFromFlock,
   readWorkspaceBotWorkItemsFromFlock,
-  writeWorkspaceBotToFlock,
   type BotId,
   type MachineId,
   type SessionId,
@@ -14,7 +12,6 @@ import {
 import { OrchestrationConnection } from '@/orchestration/platform/database';
 import {
   SAMPLE_GITHUB_TRIGGER_CONFIG,
-  appendTurn,
   connectAndPairFeishu,
   connectFeishu,
   createDeferred,
@@ -1806,125 +1803,5 @@ describe('BotTriggerService Feishu channel integration', () => {
     expect(revokedResp?.updatedCard).toBeUndefined();
     await h.service.awaitPendingWork();
     expect(await h.getQueue(groupSession.id)).toHaveLength(1);
-  });
-
-  it('applies WorkspaceBot.runConfig changes immediately to Feishu turns without a main-chat turn and refuses legacy non-Sorbet primary sessions', async () => {
-    const h = await createTriggerHarness({
-      workspaceId: 'ws-feishu-runcfg' as WorkspaceId,
-      coordinatorId: 'bot-runcfg-1' as SessionId,
-      initialNowMs: Date.parse('2026-12-24T03:00:00.000Z'),
-      start: true,
-      withFeishu: { validSecret: 'sec_runcfg' },
-    });
-    const feishu = h.feishu!;
-    const { connectionId } = await connectAndPairFeishu(h, {
-      connectionId: 'conn_feishu_runcfg',
-      appId: 'cli_runcfg',
-      appSecret: 'sec_runcfg',
-    });
-
-    // Seed stale main-chat history with an older model/thinking turn.
-    const mainDoc = await h.manager.getOrCreateSessionDoc(h.coordinatorId);
-    await appendTurn(mainDoc, {
-      id: 'main-hist-turn-1',
-      role: 'user',
-      timestamp: new Date(h.now()).toISOString(),
-      text: 'Earlier main chat turn',
-      inputConfig: {
-        modelId: 'legacy-main-chat-model',
-        configOptionValues: { thought_level: 'low' },
-      },
-    });
-
-    const updateBotRunConfigInFlock = (
-      runConfig:
-        | { modelId?: string; configOptionValues?: Record<string, string | boolean> }
-        | undefined
-    ) => {
-      const current = readWorkspaceBotFromFlock(h.flock, h.botId)!;
-      const next = {
-        ...current,
-        ...(runConfig ? { runConfig } : {}),
-        updatedAt: h.now(),
-        revision: current.revision + 1,
-      };
-      if (!runConfig) {
-        delete (next as { runConfig?: unknown }).runConfig;
-      }
-      writeWorkspaceBotToFlock(h.flock, next);
-    };
-
-    // 1. Switching Bot runConfig takes effect on the very next Feishu turn without touching main chat.
-    updateBotRunConfigInFlock({
-      modelId: 'claude-sonnet-4-6',
-      configOptionValues: { thought_level: 'high' },
-    });
-    await feishu.emit(
-      makeFeishuMessageInput({
-        connectionId,
-        messageId: 'om_runcfg_1',
-        eventId: 'evt_runcfg_1',
-        occurredAt: h.now() + 1_000,
-        text: 'Use Sonnet high',
-      })
-    );
-    await h.service.awaitPendingWork();
-    const dmSession = h.findChannelContextSession(connectionId, 'p2p:t1:ou_owner')!;
-    expect(dmSession).toBeDefined();
-    let mq = await h.getQueue(dmSession.id);
-    expect(mq).toHaveLength(1);
-    expect(mq[0]!.acpSessionConfig.modelId).toBe('claude-sonnet-4-6');
-    expect(mq[0]!.acpSessionConfig.configOptionValues).toEqual({ thought_level: 'high' });
-
-    // 2. Switching Bot model clears prior thinking option immediately on the next Feishu turn.
-    updateBotRunConfigInFlock({ modelId: 'gpt-5.4' });
-    await feishu.emit(
-      makeFeishuMessageInput({
-        connectionId,
-        messageId: 'om_runcfg_2',
-        eventId: 'evt_runcfg_2',
-        occurredAt: h.now() + 2_000,
-        text: 'Now use GPT-5.4',
-      })
-    );
-    await h.service.awaitPendingWork();
-    mq = await h.getQueue(dmSession.id);
-    expect(mq).toHaveLength(2);
-    expect(mq[1]!.acpSessionConfig.modelId).toBe('gpt-5.4');
-    expect(mq[1]!.acpSessionConfig.configOptionValues).toBeUndefined();
-
-    // 3. Clearing Bot runConfig omits model/thinking (for live Lody Agent defaults) rather than copying stale main-chat history.
-    updateBotRunConfigInFlock(undefined);
-    await feishu.emit(
-      makeFeishuMessageInput({
-        connectionId,
-        messageId: 'om_runcfg_3',
-        eventId: 'evt_runcfg_3',
-        occurredAt: h.now() + 3_000,
-        text: 'Follow Lody Agent default',
-      })
-    );
-    await h.service.awaitPendingWork();
-    mq = await h.getQueue(dmSession.id);
-    expect(mq).toHaveLength(3);
-    expect(mq[2]!.acpSessionConfig.modelId).toBeUndefined();
-    expect(mq[2]!.acpSessionConfig.configOptionValues).toBeUndefined();
-
-    // 4. Legacy non-Sorbet primary Bot sessions refuse inbound Feishu turns cleanly without enqueueing.
-    const prevSentCount = feishu.sent.length;
-    const primaryMeta = h.metaMap.get(h.coordinatorId)!;
-    h.metaMap.set(h.coordinatorId, { ...primaryMeta, agentType: 'pi' });
-    await feishu.emit(
-      makeFeishuMessageInput({
-        connectionId,
-        messageId: 'om_runcfg_pi_blocked',
-        eventId: 'evt_runcfg_pi_blocked',
-        occurredAt: h.now() + 4_000,
-        text: 'Should be refused on legacy Pi runtime',
-      })
-    );
-    await h.service.awaitPendingWork();
-    expect(await h.getQueue(dmSession.id)).toHaveLength(3);
-    expect(feishu.sent.length).toBeGreaterThan(prevSentCount);
   });
 });

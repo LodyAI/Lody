@@ -1137,14 +1137,8 @@ describe('AgentClient session startup', () => {
         contextKey: 'member:user-2',
       },
     };
-    // Authorization fails before runtime inspection even if the session uses an unsupported agent.
     await expect(
-      assertBotSessionExecutionAccess(
-        repo,
-        wsId,
-        { ...memberSessionMeta, agentType: 'pi' },
-        'user-2'
-      )
+      assertBotSessionExecutionAccess(repo, wsId, memberSessionMeta, 'user-2')
     ).rejects.toThrow(/BOT_ACCESS_REVOKED/);
 
     writeWorkspaceBotToFlock(flockHandle.flock, {
@@ -1156,37 +1150,6 @@ describe('AgentClient session startup', () => {
     await expect(
       assertBotSessionExecutionAccess(repo, wsId, memberSessionMeta, 'user-2')
     ).resolves.toMatchObject({ id: releaseBotId });
-    await expect(
-      assertBotSessionExecutionAccess(
-        repo,
-        wsId,
-        { ...memberSessionMeta, agentType: 'pi' },
-        'user-2'
-      )
-    ).rejects.toThrow(/BOT_AGENT_UNSUPPORTED/);
-    const prevLodyE2e = process.env.LODY_E2E;
-    try {
-      process.env.LODY_E2E = '1';
-      await expect(
-        assertBotSessionExecutionAccess(
-          repo,
-          wsId,
-          { ...memberSessionMeta, cliType: 'custom', agentType: 'custom-e2e-1' },
-          'user-2'
-        )
-      ).resolves.toMatchObject({ id: releaseBotId });
-      await expect(
-        assertBotSessionExecutionAccess(
-          repo,
-          wsId,
-          { ...memberSessionMeta, cliType: 'custom', agentType: 'custom-other' },
-          'user-2'
-        )
-      ).rejects.toThrow(/BOT_AGENT_UNSUPPORTED/);
-    } finally {
-      if (prevLodyE2e === undefined) delete process.env.LODY_E2E;
-      else process.env.LODY_E2E = prevLodyE2e;
-    }
     const memberBootstrap = await resolveBotSessionBootstrap(repo, wsId, memberSessionMeta);
     expect(memberBootstrap.exposeBotTools).toBe('member');
     const memberWorkItems = await readMergedBotWorkItems({

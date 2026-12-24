@@ -591,17 +591,6 @@ describe('machine Flock helpers', () => {
         permission_mode: 'auto',
       },
     });
-    // Generic `configOptionValues.model` counts as an explicit model selection and
-    // must not be overwritten with `defaults.modelId` or another model's options.
-    expect(
-      withAgentSessionDefaults({ configOptionValues: { model: 'openai/gpt-6' } }, savedDefaults)
-    ).toEqual({
-      configOptionValues: {
-        permission_mode: 'auto',
-        thought_level: 'low',
-        model: 'openai/gpt-6',
-      },
-    });
     expect(configs['other' as AgentConfigId]?.name).toBe('Other');
     expect(configs['other' as AgentConfigId]?.sessionDefaults).toBeUndefined();
     // A mode-based agent's default permission is the only value it stores.

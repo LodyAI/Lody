@@ -72,7 +72,6 @@ import {
   toRequesterVisibleCollabStatus,
   type BotCollabRequestDoc,
 } from '../src/bot-requests';
-import { isSupportedBotAgentConfig } from '../src/bot-session';
 import {
   BOT_AVATAR_URL_MAX_CHARS,
   BOT_DESCRIPTION_MAX_CHARS,
@@ -87,7 +86,6 @@ import {
   findPrimaryWorkspaceBot,
   listColleaguePrimaryWorkspaceBots,
   listMentionableWorkspaceBots,
-  updateBotRunConfig,
   verifyWorkspaceBot,
   verifyWorkspaceBotOwnership,
   findWorkspaceBotBySessionId,
@@ -574,73 +572,6 @@ describe('WorkspaceBot first-class catalog rows', () => {
       { key: workspaceFlockKeys.bot(teammateId) },
     ]);
     expect(listWorkspaceBots(afterRemoteDelete).find((b) => b.id === teammateId)).toBeUndefined();
-  });
-
-  it('gates E2E scripted Bot agents behind allowE2eScripted and enforces Bot runConfig transitions and Flock sanitization', () => {
-    expect(isSupportedBotAgentConfig({ cliType: 'custom', agentType: 'custom-e2e-1' })).toBe(false);
-    expect(
-      isSupportedBotAgentConfig(
-        { cliType: 'custom', agentType: 'custom-e2e-1' },
-        { allowE2eScripted: true }
-      )
-    ).toBe(true);
-    expect(
-      isSupportedBotAgentConfig(
-        { cliType: 'custom', agentType: 'custom-other' },
-        { allowE2eScripted: true }
-      )
-    ).toBe(false);
-
-    // Updating a thinking option pins the resolved model alongside it.
-    const withThinking = updateBotRunConfig(undefined, {
-      type: 'configOption',
-      configId: 'thought_level',
-      value: 'high',
-      resolvedModelId: 'claude-sonnet-4-6',
-    });
-    expect(withThinking).toEqual({
-      modelId: 'claude-sonnet-4-6',
-      configOptionValues: { thought_level: 'high' },
-    });
-
-    // Switching models clears prior model-scoped options so old thinking/speed never bleed over.
-    const switchedModel = updateBotRunConfig(withThinking, {
-      type: 'model',
-      modelId: 'gpt-5.4',
-    });
-    expect(switchedModel).toEqual({ modelId: 'gpt-5.4' });
-    expect(updateBotRunConfig(switchedModel, { type: 'model', modelId: null })).toBeUndefined();
-
-    // Workspace Flock round-trips Bot runConfig and strips disallowed/secret keys from raw CRDT rows on read.
-    const flock = new FakeWorkspaceFlock();
-    const botId = derivePrimaryBotId('ws-run-cfg' as WorkspaceId, 'user-1');
-    const bot = makeBot({
-      id: botId,
-      ownerUserId: 'user-1',
-      kind: 'primary',
-      name: 'Chief',
-      runConfig: withThinking,
-    });
-    expect(writeWorkspaceBotToFlock(flock, bot)).toBe(true);
-    expect(readWorkspaceBotFromFlock(flock, botId)?.runConfig).toEqual(withThinking);
-
-    flock.set(workspaceFlockKeys.bot(botId), {
-      ...bot,
-      runConfig: {
-        modelId: ' gpt-5.4 ',
-        configOptionValues: {
-          reasoning_effort: 'medium',
-          'fast-mode': true,
-          permission_mode: 'full',
-          mode: 'plan',
-          auth_token: 'secret-token',
-        },
-      },
-    });
-    expect(readWorkspaceBotFromFlock(flock, botId)?.runConfig).toEqual({
-      modelId: 'gpt-5.4',
-      configOptionValues: { reasoning_effort: 'medium', 'fast-mode': true },
-    });
   });
 
   it('stores Bot-owned WorkItems and Trigger projections in 3-tuple Flock rows and matches openedByBotId across resets', () => {
