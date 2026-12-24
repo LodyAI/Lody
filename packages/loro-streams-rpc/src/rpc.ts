@@ -1609,8 +1609,10 @@ export function createLoroStreamsJsonStreamClient(options: {
     { readonly streamId: string; readonly expiresAt: number }
   >();
   const inFlightEnsures = new Map<string, Promise<void>>();
+  const lastTailProbeByStream = new Map<string, number>();
 
   const evictEnsuredStream = (streamId: string): void => {
+    lastTailProbeByStream.delete(streamId);
     for (const [key, entry] of ensuredStreams) {
       if (entry.streamId === streamId) {
         ensuredStreams.delete(key);
@@ -1839,7 +1841,6 @@ export function createLoroStreamsJsonStreamClient(options: {
       let readError: unknown;
       let observedOffset = state.nextOffset;
       let sawDataSinceLastUpToDate = false;
-      let lastTailProbeAtMs = -Infinity;
       const allowAutoCreate =
         liveOptions?.autoCreate !== undefined && isInitialJsonStreamOffset(state.nextOffset);
 
@@ -1867,27 +1868,42 @@ export function createLoroStreamsJsonStreamClient(options: {
             case 'data':
             case 'up_to_date':
             case 'eof': {
+              let effectiveNextOffset = event.nextOffset;
               if (event.type === 'data') {
                 sawDataSinceLastUpToDate = true;
                 observedOffset = event.nextOffset;
+                lastTailProbeByStream.delete(streamId);
               } else if (event.type === 'up_to_date') {
                 const priorOffset = observedOffset;
+                const offsetComparison =
+                  priorOffset !== undefined
+                    ? compareJsonStreamOffsets(event.nextOffset, priorOffset)
+                    : undefined;
                 const isEmptyPositiveUpToDate =
                   !sawDataSinceLastUpToDate &&
-                  isPositiveJsonStreamOffset(event.nextOffset) &&
-                  priorOffset !== undefined &&
                   isPositiveJsonStreamOffset(priorOffset) &&
-                  compareJsonStreamOffsets(event.nextOffset, priorOffset) === 0;
+                  offsetComparison !== undefined &&
+                  offsetComparison <= 0;
                 sawDataSinceLastUpToDate = false;
-                observedOffset = event.nextOffset;
                 if (isEmptyPositiveUpToDate) {
                   const minIntervalMs =
                     event.mode === 'long-poll'
                       ? LONG_POLL_RECREATED_STREAM_HEAD_PROBE_MIN_INTERVAL_MS
                       : LIVE_RECREATED_STREAM_HEAD_PROBE_MIN_INTERVAL_MS;
                   const nowMs = Date.now();
+                  const lastTailProbeAtMs = lastTailProbeByStream.get(streamId) ?? -Infinity;
                   if (nowMs - lastTailProbeAtMs >= minIntervalMs) {
-                    lastTailProbeAtMs = nowMs;
+                    if (
+                      lastTailProbeByStream.size >= ENSURED_STREAM_CACHE_LIMIT &&
+                      !lastTailProbeByStream.has(streamId)
+                    ) {
+                      const oldestStreamId = lastTailProbeByStream.keys().next().value;
+                      if (oldestStreamId !== undefined) {
+                        lastTailProbeByStream.delete(oldestStreamId);
+                      }
+                    }
+                    lastTailProbeByStream.delete(streamId);
+                    lastTailProbeByStream.set(streamId, nowMs);
                     let headResult: Awaited<ReturnType<StreamsClient['head']>> | undefined;
                     try {
                       headResult = await streamClient.head({ signal: watchdog.signal });
@@ -1897,7 +1913,10 @@ export function createLoroStreamsJsonStreamClient(options: {
                     }
                     if (headResult && typeof headResult === 'object' && 'ok' in headResult) {
                       if (!headResult.ok) {
-                        if ('status' in headResult.result && headResult.result.status === 404) {
+                        if (
+                          'status' in headResult.result &&
+                          (headResult.result.status === 404 || headResult.result.status === 410)
+                        ) {
                           evictEnsuredStream(streamId);
                           throw toLoroGatewayError(
                             'read live updates from',
@@ -1911,24 +1930,31 @@ export function createLoroStreamsJsonStreamClient(options: {
                           );
                         }
                       } else if (
-                        isStreamTailBehindOffset(headResult.result.nextOffset, event.nextOffset)
+                        isStreamTailBehindOffset(headResult.result.nextOffset, priorOffset!)
                       ) {
                         evictEnsuredStream(streamId);
                         throw new LoroStreamsGatewayError(
-                          `Failed to read live updates from stream "${streamId}": stream tail offset ${headResult.result.nextOffset} is behind saved offset ${event.nextOffset} (status=410, code=offset_gone, operation=json.live.head, method=HEAD, url=${redactUrlForError(context.url)})`,
+                          `Failed to read live updates from stream "${streamId}": stream tail offset ${headResult.result.nextOffset} is behind saved offset ${priorOffset} (status=410, code=offset_gone, operation=json.live.head, method=HEAD, url=${redactUrlForError(context.url)})`,
                           410
                         );
                       }
                     }
                   }
                 }
+                effectiveNextOffset =
+                  offsetComparison !== undefined &&
+                  offsetComparison < 0 &&
+                  priorOffset !== undefined
+                    ? priorOffset
+                    : event.nextOffset;
+                observedOffset = effectiveNextOffset;
               }
               const cursor = event.type === 'eof' ? undefined : event.cursor;
               // Other readers retain their existing intake semantics. A request
               // reader in particular must not replay partially dispatched writes.
               const commit = () => {
                 deliveredBatch = true;
-                state.nextOffset = event.nextOffset;
+                state.nextOffset = effectiveNextOffset;
                 state.cursor = cursor;
               };
               if (!liveOptions?.retryOwner) commit();
@@ -1936,7 +1962,7 @@ export function createLoroStreamsJsonStreamClient(options: {
                 ...(event.type === 'data'
                   ? parseJsonLivePayloadWithSizes(event.payload, streamId, 'live read')
                   : { messages: [] }),
-                nextOffset: event.nextOffset,
+                nextOffset: effectiveNextOffset,
                 cursor,
                 upToDate: event.type !== 'data',
               });
@@ -3637,6 +3663,7 @@ export class LoroStreamsRpcResponseDispatcher {
               batch.nextOffset !== undefined &&
               batch.nextOffset !== this.responseState.nextOffset
             ) {
+              this.responseStreamEnsured = true;
               this.responseState.nextOffset = batch.nextOffset;
               this.responseState.cursor = batch.cursor;
               committedPosition = position;
@@ -3673,10 +3700,12 @@ export class LoroStreamsRpcResponseDispatcher {
         if (recovery !== 'none') {
           try {
             if (recovery === 'recreate_and_reset') {
+              this.responseStreamEnsured = false;
               await this.options.streamClient.ensureJsonStream(
                 this.responseStreamId,
                 this.options.retentionSeconds ?? LORO_STREAMS_RPC_RETENTION_SECONDS
               );
+              this.responseStreamEnsured = true;
             }
             resetJsonStreamReadState(this.responseState);
             committedPosition = 0;

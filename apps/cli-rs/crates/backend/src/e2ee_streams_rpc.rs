@@ -526,7 +526,14 @@ impl E2eeStreamsRpcTransport {
         let entry = guard
             .entry((workspace_id.to_string(), machine_id.to_string()))
             .or_default();
-        entry.advance(next_offset)
+        let advanced = entry.advance(next_offset)?;
+        drop(guard);
+        if advanced {
+            self.last_tail_probe_ms
+                .lock()
+                .remove(&(workspace_id.to_string(), machine_id.to_string()));
+        }
+        Ok(advanced)
     }
 
     fn reset_cursor_on_gone(&self, workspace_id: &str, machine_id: &str) {
@@ -535,6 +542,9 @@ impl E2eeStreamsRpcTransport {
             .entry((workspace_id.to_string(), machine_id.to_string()))
             .or_default()
             .reset_on_gone();
+        self.last_tail_probe_ms
+            .lock()
+            .remove(&(workspace_id.to_string(), machine_id.to_string()));
     }
 
     fn reset_missing_stream(&self, workspace_id: &str, machine_id: &str, req_url: &str) -> bool {
@@ -559,12 +569,12 @@ impl E2eeStreamsRpcTransport {
         req_url: &str,
         previous_offset: &str,
         observed_tail: &str,
+        evict_ensured: bool,
     ) {
-        self.ensured_streams.lock().remove(req_url);
+        if evict_ensured {
+            self.ensured_streams.lock().remove(req_url);
+        }
         self.reset_cursor_on_gone(workspace_id, machine_id);
-        self.last_tail_probe_ms
-            .lock()
-            .remove(&(workspace_id.to_string(), machine_id.to_string()));
         lody_telemetry::tracing::warn!(
             workspace_id = %workspace_id,
             machine_id = %machine_id,
@@ -907,6 +917,7 @@ impl E2eeStreamsRpcTransport {
                                 &req_url,
                                 &cur,
                                 "0",
+                                false,
                             );
                         }
                     }
@@ -998,14 +1009,12 @@ impl E2eeStreamsRpcTransport {
                     .as_deref()
                     .is_some_and(|t| is_stream_tail_behind_offset(t, &cur_offset));
                 let now_mono = self.clock.now_monotonic_ms().as_u64();
-                if tail_behind_hint
-                    || self.should_probe_tail(
-                        workspace_id,
-                        machine_id,
-                        now_mono,
-                        LONG_POLL_TAIL_PROBE_MIN_INTERVAL_MS,
-                    )
-                {
+                let min_interval_ms = if tail_behind_hint {
+                    SSE_TAIL_PROBE_MIN_INTERVAL_MS
+                } else {
+                    LONG_POLL_TAIL_PROBE_MIN_INTERVAL_MS
+                };
+                if self.should_probe_tail(workspace_id, machine_id, now_mono, min_interval_ms) {
                     match self
                         .confirm_recreated_stream_via_head(&req_url, &tok.token, &cur_offset)
                         .await
@@ -1021,6 +1030,7 @@ impl E2eeStreamsRpcTransport {
                                 &req_url,
                                 &cur_offset,
                                 &tail_offset,
+                                true,
                             );
                             continue;
                         }
@@ -1034,6 +1044,7 @@ impl E2eeStreamsRpcTransport {
                             tok = self.resolve_token(workspace_id, true).await?;
                             continue;
                         }
+                        Err(err) if err.kind == PortErrorKind::Unauthorized => return Err(err),
                         Err(err) => {
                             lody_telemetry::tracing::debug!(
                                 workspace_id = %workspace_id,
@@ -1150,6 +1161,7 @@ impl E2eeStreamsRpcTransport {
                                     &req_url,
                                     &cur,
                                     "0",
+                                    false,
                                 );
                             }
                         }
@@ -1167,6 +1179,9 @@ impl E2eeStreamsRpcTransport {
                         let tail_behind_holder = Arc::new(Mutex::new(None::<String>));
                         let tail_behind_open = Arc::clone(&tail_behind_holder);
                         let cur_offset_open = cur_offset.clone();
+                        let this_open = Arc::clone(self);
+                        let ws_open = workspace_id.to_string();
+                        let mid_open = machine_id.to_string();
                         let saw_data_flag = Arc::new(AtomicBool::new(false));
                         let saw_data_ev = Arc::clone(&saw_data_flag);
                         let this = Arc::clone(self);
@@ -1184,11 +1199,17 @@ impl E2eeStreamsRpcTransport {
                             &tok.token,
                             &sse_cancel,
                             move |meta| {
+                                let open_mono = clock_open.now_monotonic_ms().as_u64();
                                 *server_time_open.lock() = meta.server_time_ms;
-                                *established_open.lock() =
-                                    Some(clock_open.now_monotonic_ms().as_u64());
+                                *established_open.lock() = Some(open_mono);
                                 if let Some(tail) = meta.stream_tail_offset
                                     && is_stream_tail_behind_offset(&tail, &cur_offset_open)
+                                    && this_open.should_probe_tail(
+                                        &ws_open,
+                                        &mid_open,
+                                        open_mono,
+                                        SSE_TAIL_PROBE_MIN_INTERVAL_MS,
+                                    )
                                 {
                                     *tail_behind_open.lock() = Some(tail);
                                     sse_cancel_open.cancel();
@@ -1270,7 +1291,6 @@ impl E2eeStreamsRpcTransport {
                     last_auth_failed_gen = false;
                 }
                 Ok(Some(SseOutcome::Closed)) | Ok(None) => {
-                    last_auth_failed_gen = false;
                     if matches!(mode, E2eeRpcLiveMode::Sse) {
                         if !sse_saw_data && is_positive_stream_offset(&sse_cur_offset) {
                             let now_mono = self.clock.now_monotonic_ms().as_u64();
@@ -1296,6 +1316,7 @@ impl E2eeStreamsRpcTransport {
                                             machine_id,
                                             &req_url,
                                         );
+                                        last_auth_failed_gen = false;
                                         continue;
                                     }
                                     Ok(HeadTailCheck::TailBehind { tail_offset }) => {
@@ -1305,7 +1326,9 @@ impl E2eeStreamsRpcTransport {
                                             &req_url,
                                             &sse_cur_offset,
                                             &tail_offset,
+                                            true,
                                         );
+                                        last_auth_failed_gen = false;
                                         continue;
                                     }
                                     Ok(HeadTailCheck::MatchesOrAhead) => {
@@ -1330,6 +1353,7 @@ impl E2eeStreamsRpcTransport {
                                 }
                             }
                         }
+                        last_auth_failed_gen = false;
                         let now_mono = self.clock.now_monotonic_ms().as_u64();
                         let delay = backoff.on_connection_closed(None, now_mono, None);
                         if !delay.is_zero() {
@@ -1338,6 +1362,8 @@ impl E2eeStreamsRpcTransport {
                                 _ = tokio::time::sleep(delay) => {}
                             }
                         }
+                    } else {
+                        last_auth_failed_gen = false;
                     }
                 }
                 Err(err) if err.kind == PortErrorKind::Unauthorized => {
@@ -2385,6 +2411,241 @@ mod tests {
             vec!["-1", "00000000000000000500", "-1"]
         );
         assert_eq!(*handler_impl.seen_ids.lock(), vec![recovered_id]);
+
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn sse_run_loop_repeated_head_401_terminates_with_auth_revoked() {
+        use axum::Router;
+        use axum::extract::State;
+        use axum::http::header;
+        use axum::response::IntoResponse;
+        use axum::routing::get;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        #[derive(Default)]
+        struct MockState {
+            heads: AtomicUsize,
+        }
+
+        let state = Arc::new(MockState::default());
+        let sse_empty =
+            "event: control\ndata: {\"streamNextOffset\":\"00000000000000000500\",\"upToDate\":true}\n\n"
+                .to_string();
+
+        let app = Router::new()
+            .route(
+                "/ds/lody-ec/{stream_id}",
+                get({
+                    let sse_empty = sse_empty.clone();
+                    move || {
+                        let sse_empty = sse_empty.clone();
+                        async move {
+                            (
+                                StatusCode::OK,
+                                [(header::CONTENT_TYPE, "text/event-stream")],
+                                sse_empty,
+                            )
+                                .into_response()
+                        }
+                    }
+                })
+                // Persistent 401 on linearizable HEAD must terminate on the second failure
+                // instead of spinning forever refreshing tokens while SSE keeps returning 200.
+                .head(|State(st): State<Arc<MockState>>| async move {
+                    st.heads.fetch_add(1, Ordering::SeqCst);
+                    StatusCode::UNAUTHORIZED
+                })
+                .put(|| async { StatusCode::CREATED }),
+            )
+            .with_state(Arc::clone(&state));
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            drop(axum::serve(listener, app).await);
+        });
+
+        let origin = format!("http://{addr}");
+        let transport = Arc::new(
+            E2eeStreamsRpcTransport::new(
+                &BackendNetworkPolicy::default(),
+                Arc::new(lody_ports::VirtualClock::new(1_700_000_000_000)),
+                Arc::new(StaticTokenSource {
+                    token: LoroStreamsAuthToken {
+                        token: "tok".to_string(),
+                        gateway_base_url: origin,
+                        expires_in_secs: 300,
+                    },
+                }),
+            )
+            .unwrap(),
+        );
+        let cancel = CancellationToken::new();
+        let handler: Arc<dyn E2eeRpcRequestHandler> = Arc::new(RecordingHandler {
+            seen_ids: Mutex::new(Vec::new()),
+            cancel_after_id: None,
+        });
+
+        let err = tokio::time::timeout(
+            std::time::Duration::from_secs(10),
+            transport.run_loop("ws-1", "m-1", E2eeRpcLiveMode::Sse, handler, cancel),
+        )
+        .await
+        .expect("repeated 401 from SSE HEAD probe should terminate promptly")
+        .expect_err("repeated 401 from SSE HEAD probe should fail with auth_revoked");
+
+        assert!(
+            err.disposition.is_auth_revoked(),
+            "expected auth_revoked disposition, got: {err:?}"
+        );
+        assert_eq!(state.heads.load(Ordering::SeqCst), 2);
+
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn sse_run_loop_lagging_follower_stays_open_within_probe_cooldown() {
+        use axum::Router;
+        use axum::extract::{Query, State};
+        use axum::http::header;
+        use axum::response::IntoResponse;
+        use axum::routing::get;
+        use std::collections::HashMap;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        #[derive(Default)]
+        struct MockState {
+            gets: AtomicUsize,
+            heads: AtomicUsize,
+            seen_offsets: Mutex<Vec<String>>,
+        }
+
+        let state = Arc::new(MockState::default());
+        let envelope_id = "44556677889900112233aabbccddeeff".to_string();
+        let sse_initial =
+            "event: control\ndata: {\"streamNextOffset\":\"00000000000000000500\",\"upToDate\":true}\n\n"
+                .to_string();
+        let sse_next = format!(
+            "event: data\ndata: [{{\"id\":\"{envelope_id}\",\"frame\":\"{}\"}}]\n\nevent: control\ndata: {{\"streamNextOffset\":\"00000000000000000560\",\"upToDate\":true}}\n\n",
+            "ab".repeat(143)
+        );
+
+        let app = Router::new()
+            .route(
+                "/ds/lody-ec/{stream_id}",
+                get({
+                    let sse_initial = sse_initial.clone();
+                    let sse_next = sse_next.clone();
+                    move |State(st): State<Arc<MockState>>,
+                          Query(q): Query<HashMap<String, String>>| {
+                        let sse_initial = sse_initial.clone();
+                        let sse_next = sse_next.clone();
+                        async move {
+                            let n = st.gets.fetch_add(1, Ordering::SeqCst);
+                            st.seen_offsets
+                                .lock()
+                                .push(q.get("offset").cloned().unwrap_or_default());
+                            match n {
+                                0 => (
+                                    StatusCode::OK,
+                                    [(header::CONTENT_TYPE, "text/event-stream")],
+                                    sse_initial,
+                                )
+                                    .into_response(),
+                                // First lagging-follower open triggers HEAD; HEAD confirms MatchesOrAhead.
+                                1 => (
+                                    StatusCode::OK,
+                                    [
+                                        (header::CONTENT_TYPE, "text/event-stream"),
+                                        (
+                                            header::HeaderName::from_static("stream-tail-offset"),
+                                            "00000000000000000060",
+                                        ),
+                                    ],
+                                    "event: control\ndata: {\"streamNextOffset\":\"00000000000000000500\",\"upToDate\":true}\n\n"
+                                        .to_string(),
+                                )
+                                    .into_response(),
+                                // Reconnect within the 5s cooldown still reports lagging tail, yet must stay
+                                // open and deliver data instead of cancelling and re-probing HEAD.
+                                _ => (
+                                    StatusCode::OK,
+                                    [
+                                        (header::CONTENT_TYPE, "text/event-stream"),
+                                        (
+                                            header::HeaderName::from_static("stream-tail-offset"),
+                                            "00000000000000000060",
+                                        ),
+                                    ],
+                                    sse_next,
+                                )
+                                    .into_response(),
+                            }
+                        }
+                    }
+                })
+                .head(|State(st): State<Arc<MockState>>| async move {
+                    st.heads.fetch_add(1, Ordering::SeqCst);
+                    (
+                        StatusCode::OK,
+                        [
+                            (header::CONTENT_TYPE, "application/json"),
+                            (
+                                header::HeaderName::from_static("stream-next-offset"),
+                                "00000000000000000500",
+                            ),
+                        ],
+                    )
+                        .into_response()
+                })
+                .put(|| async { StatusCode::CREATED }),
+            )
+            .with_state(Arc::clone(&state));
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            drop(axum::serve(listener, app).await);
+        });
+
+        let origin = format!("http://{addr}");
+        let transport = Arc::new(
+            E2eeStreamsRpcTransport::new(
+                &BackendNetworkPolicy::default(),
+                Arc::new(lody_ports::VirtualClock::new(1_700_000_000_000)),
+                Arc::new(StaticTokenSource {
+                    token: LoroStreamsAuthToken {
+                        token: "tok".to_string(),
+                        gateway_base_url: origin,
+                        expires_in_secs: 300,
+                    },
+                }),
+            )
+            .unwrap(),
+        );
+        let cancel = CancellationToken::new();
+        let handler_impl = Arc::new(RecordingHandler {
+            seen_ids: Mutex::new(Vec::new()),
+            cancel_after_id: Some((envelope_id.clone(), cancel.clone())),
+        });
+        let handler: Arc<dyn E2eeRpcRequestHandler> = handler_impl.clone();
+
+        tokio::time::timeout(
+            std::time::Duration::from_secs(10),
+            transport.run_loop("ws-1", "m-1", E2eeRpcLiveMode::Sse, handler, cancel),
+        )
+        .await
+        .expect("lagging follower SSE should stay open within probe cooldown")
+        .unwrap();
+
+        assert_eq!(state.heads.load(Ordering::SeqCst), 1);
+        assert_eq!(
+            *state.seen_offsets.lock(),
+            vec!["-1", "00000000000000000500", "00000000000000000500"]
+        );
+        assert_eq!(*handler_impl.seen_ids.lock(), vec![envelope_id]);
 
         server.abort();
     }

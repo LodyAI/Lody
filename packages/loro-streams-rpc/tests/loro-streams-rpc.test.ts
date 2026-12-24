@@ -123,6 +123,7 @@ import {
   normalizeLoroGatewayBaseUrl,
   type LoroJsonLiveBatchHandler,
   type LoroJsonStreamBatch,
+  type LoroJsonStreamState,
   type LoroStreamsJsonStreamClient,
 } from '../src/index';
 
@@ -3362,6 +3363,164 @@ describe('createLoroStreamsJsonStreamClient', () => {
     expect(streamsClientMockFns.head).not.toHaveBeenCalled();
   });
 
+  it('throttles linearizable HEAD probes across repeated readJsonLive calls within cooldown and resets after data', async () => {
+    vi.useFakeTimers();
+    try {
+      vi.setSystemTime(new Date('2026-12-24T00:00:00.000Z'));
+      streamsClientMockFns.head.mockResolvedValue({
+        ok: true,
+        result: {
+          contentType: 'application/json',
+          nextOffset: '00000000000000000500',
+          closed: false,
+        },
+      });
+      streamsClientMockFns.live.mockImplementation(() =>
+        (async function* () {
+          yield {
+            type: 'up_to_date',
+            mode: 'sse',
+            nextOffset: '00000000000000000500',
+            cursor: 'c-500',
+          };
+        })()
+      );
+      const client = createLoroStreamsJsonStreamClient({
+        bucketId: 'bucket-1',
+        getToken: async () => 'token-1',
+        baseUrl: 'https://streams.example.com',
+      });
+
+      await client.readJsonLive(
+        'workspace-1:rpc:req:machine-1',
+        { nextOffset: '00000000000000000500' },
+        () => {}
+      );
+      // Immediate second call within the 5s cooldown must reuse the client-level throttle.
+      vi.advanceTimersByTime(4_000);
+      await client.readJsonLive(
+        'workspace-1:rpc:req:machine-1',
+        { nextOffset: '00000000000000000500' },
+        () => {}
+      );
+      expect(streamsClientMockFns.head).toHaveBeenCalledTimes(1);
+
+      // Past the 5s cooldown, the next empty positive up_to_date probes HEAD again.
+      vi.advanceTimersByTime(1_000);
+      await client.readJsonLive(
+        'workspace-1:rpc:req:machine-1',
+        { nextOffset: '00000000000000000500' },
+        () => {}
+      );
+      expect(streamsClientMockFns.head).toHaveBeenCalledTimes(2);
+
+      // Fresh data clears cooldown so a subsequent empty positive up_to_date probes immediately.
+      streamsClientMockFns.head.mockResolvedValue({
+        ok: true,
+        result: {
+          contentType: 'application/json',
+          nextOffset: '00000000000000000560',
+          closed: false,
+        },
+      });
+      streamsClientMockFns.live.mockImplementationOnce(() =>
+        (async function* () {
+          yield {
+            type: 'data',
+            mode: 'sse',
+            nextOffset: '00000000000000000560',
+            cursor: 'c-560',
+            payload: createMockStreamPart({ id: 'msg-560' }),
+          };
+        })()
+      );
+      await client.readJsonLive(
+        'workspace-1:rpc:req:machine-1',
+        { nextOffset: '00000000000000000500' },
+        () => {}
+      );
+      await client.readJsonLive(
+        'workspace-1:rpc:req:machine-1',
+        { nextOffset: '00000000000000000560' },
+        () => {}
+      );
+      expect(streamsClientMockFns.head).toHaveBeenCalledTimes(3);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it('probes HEAD when up_to_date reports an older offset, throwing 410 if recreated and preserving saved offset if lagging', async () => {
+    streamsClientMockFns.head.mockResolvedValueOnce({
+      ok: true,
+      result: {
+        contentType: 'application/json',
+        nextOffset: '00000000000000000060',
+        closed: false,
+      },
+    });
+    streamsClientMockFns.live.mockImplementationOnce(() =>
+      (async function* () {
+        yield {
+          type: 'up_to_date',
+          mode: 'ws',
+          nextOffset: '00000000000000000060',
+          cursor: undefined,
+        };
+      })()
+    );
+    const client = createLoroStreamsJsonStreamClient({
+      bucketId: 'bucket-1',
+      getToken: async () => 'token-1',
+      baseUrl: 'https://streams.example.com',
+    });
+
+    await expect(
+      client.readJsonLive(
+        'workspace-1:rpc:req:machine-1',
+        { nextOffset: '00000000000000000500' },
+        () => {}
+      )
+    ).rejects.toMatchObject({ status: 410 });
+    expect(streamsClientMockFns.head).toHaveBeenCalledTimes(1);
+
+    // When leader HEAD confirms offset >= saved offset, keep saved offset without regressing.
+    streamsClientMockFns.head.mockResolvedValueOnce({
+      ok: true,
+      result: {
+        contentType: 'application/json',
+        nextOffset: '00000000000000000500',
+        closed: false,
+      },
+    });
+    streamsClientMockFns.live.mockImplementationOnce(() =>
+      (async function* () {
+        yield {
+          type: 'up_to_date',
+          mode: 'ws',
+          nextOffset: '00000000000000000060',
+          cursor: undefined,
+        };
+      })()
+    );
+    const state: LoroJsonStreamState = { nextOffset: '00000000000000000500' };
+    const batches: LoroJsonStreamBatch[] = [];
+    await client.readJsonLive('workspace-1:rpc:req:machine-1', state, (batch) => {
+      batches.push(batch);
+    });
+
+    expect(streamsClientMockFns.head).toHaveBeenCalledTimes(2);
+    expect(state.nextOffset).toBe('00000000000000000500');
+    expect(batches).toEqual([
+      {
+        messages: [],
+        nextOffset: '00000000000000000500',
+        cursor: undefined,
+        upToDate: true,
+      },
+    ]);
+  });
+
   it('forwards unauthorized auth context to options.auth so HTTP 401 evicts rejected tokens', async () => {
     streamsClientMockFns.append.mockResolvedValue({
       ok: true,
@@ -5125,6 +5284,73 @@ describe('machine RPC response live transport fallback', () => {
     });
     expect(liveCalls[0]).not.toHaveProperty('webSocket');
     expect(liveCalls[0]).not.toHaveProperty('autoCreate');
+
+    dispatcher.stop();
+  });
+
+  it('does not issue redundant ensureJsonStream PUT on WebSocket reconnect after advancing past initial offset', async () => {
+    const liveCalls: Array<Record<string, unknown>> = [];
+    let attempt = 0;
+    const webSocket = {
+      enabled: true as const,
+      url: 'https://streams.example.com',
+      authPoolKey: 'workspace-1',
+    };
+    streamsClientMockFns.create.mockResolvedValue({
+      ok: true,
+      result: { status: 201, contentType: 'application/json', nextOffset: '0', closed: false },
+    });
+    streamsClientMockFns.live.mockImplementation((input: Record<string, unknown>) => {
+      liveCalls.push(input);
+      attempt += 1;
+      const callNumber = attempt;
+      return (async function* () {
+        if (callNumber === 1) {
+          yield {
+            type: 'up_to_date',
+            mode: 'ws',
+            nextOffset: '00000000000000000500',
+            cursor: undefined,
+          };
+          return;
+        }
+        if (callNumber === 2) {
+          yield {
+            type: 'error',
+            mode: 'ws',
+            error: { code: 'not_found', status: 404, message: 'stream expired' },
+          };
+          return;
+        }
+        yield { type: 'up_to_date', mode: 'ws', nextOffset: '0', cursor: undefined };
+        await untilAborted(input.signal as AbortSignal | undefined);
+      })();
+    });
+
+    const streamClient = createLoroStreamsJsonStreamClient({
+      bucketId: 'bucket-1',
+      getToken: async () => 'token-1',
+      baseUrl: 'https://streams.example.com',
+      webSocket,
+    });
+    const dispatcher = new LoroStreamsRpcResponseDispatcher({
+      workspaceId: 'workspace-1',
+      streamClient,
+      responseStreamId: 'workspace-1:rpc:res',
+      precreateResponseStream: true,
+      liveModePolicy: new LoroStreamsLiveModePolicy({ sseReadFailureLimit: 2 }),
+    });
+
+    await dispatcher.start();
+    for (let i = 0; i < 6 && liveCalls.length < 3; i += 1) {
+      await flushMicrotasks();
+    }
+
+    expect(liveCalls.map((call) => call.offset)).toEqual(['-1', '00000000000000000500', '-1']);
+    expect(liveCalls[0]).toHaveProperty('autoCreate');
+    expect(liveCalls[1]).not.toHaveProperty('autoCreate');
+    // Only the 404 recovery recreate path should call create; reconnect after progress must not.
+    expect(streamsClientMockFns.create).toHaveBeenCalledTimes(1);
 
     dispatcher.stop();
   });
