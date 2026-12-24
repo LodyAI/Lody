@@ -786,6 +786,7 @@ fn handle_request(
                     sealed_outbox: 0,
                     blocked_rooms: Vec::new(),
                     last_error: None,
+                    upload_failures: Vec::new(),
                 }],
             }
         }

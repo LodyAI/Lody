@@ -442,6 +442,7 @@ async fn confirm_room_upload_bounded_classifies_outcomes_and_retries_e2ee_catchu
                                         health: RemoteHealthState::Current,
                                         last_error: None,
                                         blocked_rooms: Vec::new(),
+                                        upload_failures: Vec::new(),
                                     }
                                 }
                                 WireSyncScenario::PendingOutbox => RemoteStatus {
@@ -454,6 +455,7 @@ async fn confirm_room_upload_bounded_classifies_outcomes_and_retries_e2ee_catchu
                                     health: RemoteHealthState::Idle,
                                     last_error: Some("offline_paused".to_string()),
                                     blocked_rooms: Vec::new(),
+                                    upload_failures: Vec::new(),
                                 },
                                 WireSyncScenario::PausedWithUnrelatedBlockedRoom => RemoteStatus {
                                     namespace: ws_name.clone(),
@@ -475,6 +477,7 @@ async fn confirm_room_upload_bounded_classifies_outcomes_and_retries_e2ee_catchu
                                         message: "other session key pending".to_string(),
                                         open_failures: 0,
                                     }],
+                                    upload_failures: Vec::new(),
                                 },
                                 WireSyncScenario::WriteDenied403 => RemoteStatus {
                                     namespace: ws_name.clone(),
@@ -493,6 +496,7 @@ async fn confirm_room_upload_bounded_classifies_outcomes_and_retries_e2ee_catchu
                                         message: "HTTP 403 write denied".to_string(),
                                         open_failures: 0,
                                     }],
+                                    upload_failures: Vec::new(),
                                 },
                                 WireSyncScenario::Unauthorized401 => RemoteStatus {
                                     namespace: ws_name.clone(),
@@ -504,6 +508,7 @@ async fn confirm_room_upload_bounded_classifies_outcomes_and_retries_e2ee_catchu
                                     health: RemoteHealthState::AuthRequired,
                                     last_error: Some("HTTP 401 unauthorized".to_string()),
                                     blocked_rooms: Vec::new(),
+                                    upload_failures: Vec::new(),
                                 },
                                 WireSyncScenario::Retrying5xx
                                 | WireSyncScenario::DirectCryptoAuthFailedWhileRetrying => {
@@ -517,6 +522,7 @@ async fn confirm_room_upload_bounded_classifies_outcomes_and_retries_e2ee_catchu
                                         health: RemoteHealthState::Retrying,
                                         last_error: Some("HTTP 503 retrying".to_string()),
                                         blocked_rooms: Vec::new(),
+                                        upload_failures: Vec::new(),
                                     }
                                 }
                                 WireSyncScenario::UnrelatedRoomBlockedSeal => RemoteStatus {
@@ -539,6 +545,7 @@ async fn confirm_room_upload_bounded_classifies_outcomes_and_retries_e2ee_catchu
                                         message: "other session key pending".to_string(),
                                         open_failures: 0,
                                     }],
+                                    upload_failures: Vec::new(),
                                 },
                                 WireSyncScenario::UnrelatedRoomBlockedPlusWorkspaceWriteDenied => {
                                     RemoteStatus {
@@ -563,6 +570,7 @@ async fn confirm_room_upload_bounded_classifies_outcomes_and_retries_e2ee_catchu
                                             message: "other session key pending".to_string(),
                                             open_failures: 1,
                                         }],
+                                        upload_failures: Vec::new(),
                                     }
                                 }
                                 WireSyncScenario::ReceiveHalted => RemoteStatus {
@@ -575,6 +583,7 @@ async fn confirm_room_upload_bounded_classifies_outcomes_and_retries_e2ee_catchu
                                     health: RemoteHealthState::Retrying,
                                     last_error: Some("receive_halted".to_string()),
                                     blocked_rooms: Vec::new(),
+                                    upload_failures: Vec::new(),
                                 },
                                 WireSyncScenario::ProtectionBlockedEmptyNoRefresh => RemoteStatus {
                                     namespace: ws_name.clone(),
@@ -586,6 +595,7 @@ async fn confirm_room_upload_bounded_classifies_outcomes_and_retries_e2ee_catchu
                                     health: RemoteHealthState::ProtectionBlocked,
                                     last_error: Some("protection blocked empty".to_string()),
                                     blocked_rooms: Vec::new(),
+                                    upload_failures: Vec::new(),
                                 },
                                 WireSyncScenario::ProtectionBlockedEmptyAwaitingKeysThenHeals => {
                                     if sync_calls >= 2 {
@@ -599,6 +609,7 @@ async fn confirm_room_upload_bounded_classifies_outcomes_and_retries_e2ee_catchu
                                             health: RemoteHealthState::Current,
                                             last_error: None,
                                             blocked_rooms: Vec::new(),
+                                            upload_failures: Vec::new(),
                                         }
                                     } else {
                                         RemoteStatus {
@@ -611,6 +622,7 @@ async fn confirm_room_upload_bounded_classifies_outcomes_and_retries_e2ee_catchu
                                             health: RemoteHealthState::ProtectionBlocked,
                                             last_error: Some("awaiting keys".to_string()),
                                             blocked_rooms: Vec::new(),
+                                            upload_failures: Vec::new(),
                                         }
                                     }
                                 }
@@ -626,6 +638,7 @@ async fn confirm_room_upload_bounded_classifies_outcomes_and_retries_e2ee_catchu
                                             health: RemoteHealthState::Current,
                                             last_error: None,
                                             blocked_rooms: Vec::new(),
+                                            upload_failures: Vec::new(),
                                         }
                                     } else {
                                         RemoteStatus {
@@ -647,6 +660,7 @@ async fn confirm_room_upload_bounded_classifies_outcomes_and_retries_e2ee_catchu
                                                 message: "missing read key".to_string(),
                                                 open_failures: 1,
                                             }],
+                                            upload_failures: Vec::new(),
                                         }
                                     }
                                 }
@@ -1836,6 +1850,7 @@ async fn publish_roost_latest_user_msg_cas_exhausts_8_retries_and_preserves_unkn
                                 health: RemoteHealthState::Retrying,
                                 last_error: Some("503".to_string()),
                                 blocked_rooms: Vec::new(),
+                                upload_failures: Vec::new(),
                             }],
                         },
                     },

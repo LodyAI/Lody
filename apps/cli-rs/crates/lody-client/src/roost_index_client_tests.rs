@@ -354,6 +354,7 @@ fn spawn_mock_roost_server(
                                     health: RemoteHealthState::Current,
                                     last_error: None,
                                     blocked_rooms: Vec::new(),
+                                    upload_failures: Vec::new(),
                                 }],
                             },
                         }
