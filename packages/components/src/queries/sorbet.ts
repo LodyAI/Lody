@@ -691,7 +691,7 @@ export function useSorbetPluginsQuery(args: {
       if (!runtime?.requestLocalSorbetPlugins || !machineId || !pluginsCapable) {
         throw new Error('This machine does not support external plugin configuration');
       }
-      const targetQueryKey = sorbetQueryKeys.pluginsScan(workspaceId, machineId);
+      const targetQueryKey = queryKey;
       const targetMutationKey = sorbetQueryKeys.pluginsMutate(workspaceId, machineId);
       const targetScopeKey = `${workspaceId}:${machineId}`;
       await queryClient.cancelQueries({ queryKey: targetQueryKey });
