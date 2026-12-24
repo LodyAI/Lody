@@ -409,7 +409,7 @@ describe('GenuiSurface diagnostics reporting', () => {
   });
 });
 
-describe('GenuiSurface state store and scope isolation', () => {
+describe('GenuiSurface rendering and scope isolation', () => {
   const COUNTER_CODE = [
     '{@state const [count, setCount] = useState(0)}',
     '<Card>',
@@ -435,6 +435,32 @@ describe('GenuiSurface state store and scope isolation', () => {
     root = undefined;
     container = undefined;
     defaultGenuiSurfaceStateStore.clear();
+  });
+
+  const marker =
+    '\uE200genui\uE202{"display_automation":{"automation_id":"Automation_demo"}}\uE201';
+
+  it('renders a Codex automation marker as a label without its payload or task ID', async () => {
+    const text = `Scheduled.\n\n${marker}\n\n**Next**: ${marker}.`;
+    await act(async () => {
+      root?.render(withTestI18n(createElement(MarkdownRenderer, { text }), testI18n));
+    });
+
+    expect([...container!.querySelectorAll('p')].map((paragraph) => paragraph.textContent)).toEqual(
+      ['Scheduled.', 'Scheduled task', 'Next: Scheduled task.']
+    );
+    expect(container!.querySelector('strong')?.textContent).toBe('Next');
+  });
+
+  it('leaves Codex automation examples in code and unrelated markers literal', async () => {
+    const unknown = marker.replace('display_automation', 'display_other');
+    const text = `\`${marker}\`\n\n\`\`\`text\n${marker}\n\`\`\`\n\n${unknown}`;
+    await act(async () => {
+      root?.render(withTestI18n(createElement(MarkdownRenderer, { text }), testI18n));
+    });
+
+    expect(container!.textContent?.split(marker)).toHaveLength(3);
+    expect(container!.textContent).toContain(unknown);
   });
 
   it('bounds unmounted surface state with LRU eviction while pinning mounted surfaces', () => {

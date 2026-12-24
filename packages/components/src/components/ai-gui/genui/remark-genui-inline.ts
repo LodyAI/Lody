@@ -201,11 +201,28 @@ function reconstructRawSpan(nodes: MdastNode[]): string | undefined {
   return out;
 }
 
+const CODEX_AUTOMATION =
+  /\uE200genui\uE202\s*\{\s*"display_automation"\s*:\s*\{\s*"automation_id"\s*:\s*"[\w-]+"\s*\}\s*\}\s*\uE201/u;
+
 function processChildren(node: MdastNode): void {
   const children = node.children;
   if (!children) return;
   for (let i = 0; i < children.length; i++) {
     const child = children[i];
+    if (child.type === 'text' && child.value?.includes('\uE200genui\uE202')) {
+      const parts = child.value.split(CODEX_AUTOMATION);
+      if (parts.length === 1) continue;
+      const replacement: MdastNode[] = [];
+      for (const [index, value] of parts.entries()) {
+        if (index > 0) {
+          replacement.push({ type: 'codexAutomation', data: { hName: 'codex-automation' } });
+        }
+        if (value) replacement.push({ type: 'text', value });
+      }
+      children.splice(i, 1, ...replacement);
+      i += replacement.length - 1;
+      continue;
+    }
     if (child.type !== 'html' || typeof child.value !== 'string') {
       walk(child);
       continue;
