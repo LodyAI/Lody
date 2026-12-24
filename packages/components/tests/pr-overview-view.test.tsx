@@ -19,6 +19,7 @@ import {
 } from '@lody/shared';
 import {
   PrOverviewContent,
+  resolvePrOverviewDetailMachineId,
   type PrOverviewRemoteStatus,
 } from '../src/components/prs/pr-overview-view';
 import {
@@ -498,6 +499,225 @@ describe('PrOverviewContent', () => {
       b.textContent?.includes('Archive chats')
     );
     expect(archiveBtn).toBeUndefined();
+  });
+
+  it('omits unfetched state counts and matches repository counts to the active state filter', () => {
+    const items = buildFixtureItems();
+    const i18n = createTestI18n();
+
+    act(() => {
+      root.render(
+        withTestI18n(
+          <StatefulHarness
+            items={items}
+            remoteStatus={{
+              hasHostedGitHub: true,
+              hasAnyRemoteAccess: true,
+              isFetching: false,
+              lastUpdatedAtMs: null,
+              error: null,
+            }}
+          />,
+          i18n
+        )
+      );
+    });
+
+    // Under default state='open', only Open shows a count (3); unfetched Merged/Closed omit counts.
+    const filterBtn = container.querySelector<HTMLButtonElement>(
+      '[data-testid="pr-overview-filter-menu"]'
+    )!;
+    act(() => {
+      filterBtn.click();
+    });
+    const radioItems = [...document.body.querySelectorAll('[role="menuitemradio"]')];
+    const openOption = radioItems.find((el) => el.textContent?.startsWith('Open'));
+    const mergedOption = radioItems.find((el) => el.textContent?.startsWith('Merged'));
+    const closedOption = radioItems.find((el) => el.textContent?.startsWith('Closed'));
+    const allReposOption = radioItems.find((el) => el.textContent?.includes('All repositories'));
+    const lodyRepoOption = radioItems.find((el) => el.textContent?.includes('LodyAI/Lody'));
+
+    expect(openOption?.textContent).toContain('3');
+    expect(mergedOption?.textContent).toBe('Merged');
+    expect(closedOption?.textContent).toBe('Closed');
+    expect(allReposOption?.textContent).toContain('3');
+    expect(lodyRepoOption?.textContent).toContain('3');
+
+    // Switching state to Merged updates repository counts to reflect merged items (1), not openCount (3).
+    act(() => {
+      (mergedOption as HTMLElement).click();
+    });
+    act(() => {
+      filterBtn.click();
+    });
+    const afterRadioItems = [...document.body.querySelectorAll('[role="menuitemradio"]')];
+    const mergedAfter = afterRadioItems.find((el) => el.textContent?.startsWith('Merged'));
+    const allReposAfter = afterRadioItems.find((el) =>
+      el.textContent?.includes('All repositories')
+    );
+    const lodyRepoAfter = afterRadioItems.find((el) => el.textContent?.includes('LodyAI/Lody'));
+
+    expect(mergedAfter?.textContent).toContain('1');
+    expect(allReposAfter?.textContent).toContain('1');
+    expect(lodyRepoAfter?.textContent).toContain('1');
+  });
+
+  it('ignores Escape and / shortcuts while a blocking modal or menu overlay is open', () => {
+    const items = buildFixtureItems();
+    const i18n = createTestI18n();
+
+    act(() => {
+      root.render(
+        withTestI18n(
+          <StatefulHarness
+            items={items}
+            initialSelectedPrKey="https://github.com/lodyai/lody/pull/101"
+            remoteStatus={{
+              hasHostedGitHub: true,
+              hasAnyRemoteAccess: true,
+              isFetching: false,
+              lastUpdatedAtMs: null,
+              error: null,
+            }}
+          />,
+          i18n
+        )
+      );
+    });
+
+    expect(container.querySelector('[data-testid="detail-for-101"]')).not.toBeNull();
+
+    // Simulate an open Settings dialog overlay.
+    const modal = document.createElement('div');
+    modal.setAttribute('role', 'dialog');
+    modal.setAttribute('data-open', '');
+    document.body.appendChild(modal);
+    try {
+      act(() => {
+        window.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true }));
+      });
+      // Detail pane must remain open while a dialog overlay is active.
+      expect(container.querySelector('[data-testid="detail-for-101"]')).not.toBeNull();
+
+      act(() => {
+        window.dispatchEvent(new KeyboardEvent('keydown', { key: '/', bubbles: true }));
+      });
+      const searchInput = container.querySelector<HTMLInputElement>(
+        'input[aria-label="Search pull requests"]'
+      )!;
+      expect(document.activeElement).not.toBe(searchInput);
+    } finally {
+      modal.remove();
+    }
+
+    // Once the overlay closes, Escape closes the detail pane normally.
+    act(() => {
+      window.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true }));
+    });
+    expect(container.querySelector('[data-testid="pr-overview-detail-pane"]')).toBeNull();
+  });
+});
+
+describe('resolvePrOverviewDetailMachineId GitLab and E2EE validation', () => {
+  const gitlabRepoKey = remoteRepoKey({
+    provider: 'gitlab',
+    baseUrl: 'https://gitlab.example.com',
+    repoPath: 'acme/platform',
+  });
+
+  it('skips offline or incapable session machines for GitLab MRs and never falls back to ineligible localMachineId', () => {
+    const offlineId = 'm-offline' as MachineId;
+    const oldLocalId = 'm-local-v1' as MachineId;
+    const onlineGitLabId = 'm-online-gl' as MachineId;
+    const visibleMachines = new Map([
+      [offlineId, { id: offlineId, protocolCapabilities: { gitHostControl: 3 } }],
+      [oldLocalId, { id: oldLocalId, protocolCapabilities: { gitHostControl: 1 } }],
+      [onlineGitLabId, { id: onlineGitLabId, protocolCapabilities: { gitHostControl: 3 } }],
+    ]);
+
+    const item = {
+      provider: 'gitlab' as const,
+      repoKey: gitlabRepoKey,
+      primarySession: { machineId: offlineId } as PrOverviewLinkedSession,
+    };
+
+    expect(
+      resolvePrOverviewDetailMachineId({
+        item,
+        preferredMachineByRepoKey: new Map([[gitlabRepoKey, offlineId]]),
+        isLocalPlatform: false,
+        workspaceId: 'ws-1',
+        legacyStatus: 'allowed',
+        runtimeWorkspaceId: 'ws-1',
+        runtimeContentMode: 'ordinary',
+        runtimeProtectedRpcAvailable: false,
+        localMachineId: oldLocalId,
+        localCliStarting: false,
+        onlineMachineIds: new Set([onlineGitLabId]),
+        realOnlineMachineIds: new Set([onlineGitLabId]),
+        visibleMachines,
+        ownedMachineIds: new Set([oldLocalId, onlineGitLabId]),
+      })
+    ).toBe(onlineGitLabId);
+
+    // When no online machine supports GitLab MR RPC, return null instead of ineligible localMachineId.
+    expect(
+      resolvePrOverviewDetailMachineId({
+        item,
+        preferredMachineByRepoKey: new Map(),
+        isLocalPlatform: false,
+        workspaceId: 'ws-1',
+        legacyStatus: 'allowed',
+        runtimeWorkspaceId: 'ws-1',
+        runtimeContentMode: 'ordinary',
+        runtimeProtectedRpcAvailable: false,
+        localMachineId: oldLocalId,
+        localCliStarting: false,
+        onlineMachineIds: new Set(),
+        realOnlineMachineIds: new Set(),
+        visibleMachines,
+        ownedMachineIds: new Set([oldLocalId]),
+      })
+    ).toBeNull();
+  });
+
+  it('enforces owned e2eeRemoteControl machines for remote GitLab MRs in E2EE workspaces', () => {
+    const sharedRemoteId = 'm-shared' as MachineId;
+    const ownedRemoteId = 'm-owned' as MachineId;
+    const visibleMachines = new Map([
+      [
+        sharedRemoteId,
+        { id: sharedRemoteId, protocolCapabilities: { gitHostControl: 3, e2eeRemoteControl: 1 } },
+      ],
+      [
+        ownedRemoteId,
+        { id: ownedRemoteId, protocolCapabilities: { gitHostControl: 3, e2eeRemoteControl: 1 } },
+      ],
+    ]);
+
+    expect(
+      resolvePrOverviewDetailMachineId({
+        item: {
+          provider: 'gitlab',
+          repoKey: gitlabRepoKey,
+          primarySession: { machineId: sharedRemoteId } as PrOverviewLinkedSession,
+        },
+        preferredMachineByRepoKey: new Map([[gitlabRepoKey, sharedRemoteId]]),
+        isLocalPlatform: false,
+        workspaceId: 'ws-e2ee',
+        legacyStatus: 'blocked',
+        runtimeWorkspaceId: 'ws-e2ee',
+        runtimeContentMode: 'e2ee',
+        runtimeProtectedRpcAvailable: true,
+        localMachineId: null,
+        localCliStarting: false,
+        onlineMachineIds: new Set([sharedRemoteId, ownedRemoteId]),
+        realOnlineMachineIds: new Set([sharedRemoteId, ownedRemoteId]),
+        visibleMachines,
+        ownedMachineIds: new Set([sharedRemoteId, ownedRemoteId]),
+        encryptedSharedMachineIds: new Set([sharedRemoteId]),
+      })
+    ).toBe(ownedRemoteId);
   });
 });
 

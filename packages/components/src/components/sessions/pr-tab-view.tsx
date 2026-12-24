@@ -46,6 +46,14 @@ import {
 } from '@/lib/git-host-presentation';
 
 import { withClassName } from '@/lib/stylex';
+import { cn } from '@lody/views/lib/cn';
+import {
+  WINDOW_DRAG_EXEMPT_CLASS,
+  useMacTrafficLightRowPadStyle,
+  useWindowDragRegionStyle,
+  useWindowsCaptionPadStyle,
+  useWindowsCaptionRowPadStyle,
+} from '@/ui/window-drag-region';
 import { CachedAvatarImage } from '@/components/cached-avatar-img';
 import { observeResizeOnAnimationFrame } from '@/lib/resize-observer';
 import {
@@ -130,6 +138,8 @@ const styles = stylex.create({
   column: { boxSizing: 'border-box', width: '100%', maxWidth: COLUMN, marginInline: 'auto' },
   gutter: { paddingInline: space[4] },
   gutterEmbedded: { paddingInline: '20px' },
+  headerGutterPhysical: { paddingLeft: space[4], paddingRight: space[4] },
+  dragExemptWrap: { display: 'inline-flex', alignItems: 'center', flexShrink: 0 },
 
   // The header and the branch row are the page, not a band: no rule under either.
   header: {
@@ -760,6 +770,8 @@ export interface PrTabViewProps {
   checksPermissionError?: boolean;
   leadingSlot?: React.ReactNode;
   headerActionsSlot?: React.ReactNode;
+  /** Apply Electron top-bar drag region and Windows caption padding to the header. */
+  windowTopChrome?: boolean;
   mergeMethod?: GitHubMergeMethod;
   isMerging?: boolean;
   isUpdatingMergeQueue?: boolean;
@@ -2608,6 +2620,7 @@ export const PrTabView = memo(function PrTabView({
   checksPermissionError,
   leadingSlot,
   headerActionsSlot,
+  windowTopChrome = false,
   mergeMethod,
   isMerging,
   isUpdatingMergeQueue,
@@ -2642,6 +2655,22 @@ export const PrTabView = memo(function PrTabView({
   className,
 }: PrTabViewProps) {
   const { t } = useTranslation();
+  const rawWindowDragStyle = useWindowDragRegionStyle();
+  const rawWindowsCaptionPadStyle = useWindowsCaptionPadStyle();
+  const rawWindowsCaptionRowPadStyle = useWindowsCaptionRowPadStyle();
+  const rawMacTrafficLightRowPadStyle = useMacTrafficLightRowPadStyle({
+    insideWorkspaceFrame: true,
+    includeDesktopWeb: true,
+  });
+  const headerDragStyle = windowTopChrome ? rawWindowDragStyle : undefined;
+  const headerWindowsCaptionPadStyle = windowTopChrome ? rawWindowsCaptionPadStyle : undefined;
+  const headerWindowsCaptionRowPadStyle = windowTopChrome
+    ? rawWindowsCaptionRowPadStyle
+    : undefined;
+  const headerMacTrafficLightRowPadStyle = windowTopChrome
+    ? rawMacTrafficLightRowPadStyle
+    : undefined;
+  const dragExemptClassName = headerDragStyle ? WINDOW_DRAG_EXEMPT_CLASS : undefined;
   const presentation = getGitHostPresentation(provider);
   const BrandIcon = presentation.BrandIcon;
   const openExternalLabel = t(
@@ -3023,9 +3052,28 @@ export const PrTabView = memo(function PrTabView({
           <div {...stylex.props(styles.shrink)}>{primaryAction}</div>
         </div>
       ) : (
-        <header {...stylex.props(styles.header, styles.gutter)}>
+        <header
+          {...stylex.props(
+            styles.header,
+            windowTopChrome ? styles.headerGutterPhysical : styles.gutter,
+            headerDragStyle,
+            headerWindowsCaptionPadStyle,
+            headerWindowsCaptionRowPadStyle,
+            headerMacTrafficLightRowPadStyle
+          )}
+        >
           <div {...stylex.props(styles.column, styles.headerRow)}>
-            {leadingSlot}
+            {leadingSlot ? (
+              dragExemptClassName ? (
+                <span
+                  className={cn(stylex.props(styles.dragExemptWrap).className, dragExemptClassName)}
+                >
+                  {leadingSlot}
+                </span>
+              ) : (
+                leadingSlot
+              )
+            ) : null}
             <span {...stylex.props(styles.crumbs)}>
               <span {...stylex.props(styles.repoName)} title={repoFullName}>
                 {repoFullName}
@@ -3037,7 +3085,7 @@ export const PrTabView = memo(function PrTabView({
                 {presentation.formatNumber(prNumber)}
               </span>
             </span>
-            <div {...stylex.props(styles.headerActions)}>
+            <div className={cn(stylex.props(styles.headerActions).className, dragExemptClassName)}>
               {onRefresh && (
                 <Button
                   type="button"

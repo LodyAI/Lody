@@ -47,7 +47,7 @@ export const prOverviewStyles = stylex.create({
     flexGrow: 0,
     flexShrink: 0,
     flexBasis: 'calc(var(--side-panel-split, 0.45) * 100%)',
-    minWidth: '280px',
+    minWidth: 0,
   },
 
   /* Right detail pane */
@@ -57,7 +57,7 @@ export const prOverviewStyles = stylex.create({
     flexGrow: 1,
     flexShrink: 1,
     flexBasis: '0%',
-    minWidth: '320px',
+    minWidth: 0,
     minHeight: 0,
     height: '100%',
     overflow: 'hidden',
@@ -435,7 +435,6 @@ export const prOverviewStyles = stylex.create({
     flexShrink: 1,
     flexBasis: '0%',
     minWidth: 0,
-    overflow: 'hidden',
   },
   rowTopLine: {
     display: 'flex',
@@ -449,6 +448,7 @@ export const prOverviewStyles = stylex.create({
     minWidth: 0,
     padding: 0,
     borderWidth: 0,
+    borderRadius: radius.mini,
     backgroundColor: 'transparent',
     color: colors.label,
     fontFamily: 'inherit',

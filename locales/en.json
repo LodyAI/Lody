@@ -3622,6 +3622,8 @@
   "sessions.prTab.loadError": "Failed to load pull request",
   "sessions.prTab.notFoundHint": "A 404 can also mean the Lody GitHub App can’t access this repository.",
   "sessions.prTab.reviewAppAccess": "Review app access",
+  "sessions.prTab.gitlabMachineUnavailable": "No online machine with GitLab integration is available to load this merge request.",
+  "sessions.prTab.localGhUnavailable": "GitHub CLI (gh) is not signed in or cannot access this repository on this machine.",
   "sessions.prTab.repositoryIdentityUnresolved": "Cannot verify this session’s repository identity. GitHub operations are paused. Ask a workspace administrator to check Settings > Projects > GitHub connection, the active GitHub App installation, repository access and the original PR association. Background association stops after 6 failed attempts; after fixing access, restart this machine’s Lody background agent and retry. Signing in again does not repair a missing repository link.",
   "sessions.prTab.mergeAction": "Merge pull request",
   "sessions.prTab.mergeBlocked": "Merging is blocked — required reviews, failing checks, or the branch is behind.",

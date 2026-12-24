@@ -3452,6 +3452,8 @@
   "sessions.prTab.loadError": "No se pudo cargar el pull request",
   "sessions.prTab.notFoundHint": "Un error 404 también puede significar que la GitHub App de Lody no tiene acceso a este repositorio.",
   "sessions.prTab.reviewAppAccess": "Revisar acceso de la app",
+  "sessions.prTab.gitlabMachineUnavailable": "No hay ninguna máquina en línea con integración de GitLab disponible para cargar esta solicitud de fusión.",
+  "sessions.prTab.localGhUnavailable": "GitHub CLI (gh) no ha iniciado sesión o no puede acceder a este repositorio en esta máquina.",
   "sessions.prTab.repositoryIdentityUnresolved": "No se puede verificar la identidad del repositorio de esta sesión. Las operaciones de GitHub están en pausa. Pídele a un administrador del espacio de trabajo que revise Configuración > Proyectos > Conexión con GitHub, la instalación activa de la GitHub App, el acceso al repositorio y la asociación original del PR. La asociación en segundo plano se detiene tras 6 intentos fallidos; después de corregir el acceso, reinicia el agente en segundo plano de Lody en esta máquina e inténtalo de nuevo. Volver a iniciar sesión no repara un vínculo de repositorio faltante.",
   "sessions.prTab.mergeAction": "Fusionar pull request",
   "sessions.prTab.mergeBlocked": "La fusión está bloqueada: faltan revisiones obligatorias, hay comprobaciones fallidas o la rama está desactualizada.",

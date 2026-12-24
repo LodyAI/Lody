@@ -28,17 +28,20 @@ import {
 } from 'lucide-react';
 import {
   DEFAULT_GITHUB_BASE_URL,
+  MACHINE_PROTOCOL_CAPABILITIES,
   buildPrOverviewRepoOptions,
   buildSessionPullRequestIndex,
   filterPrOverviewItems,
   groupAndSortPrOverviewItems,
   groupPrOverviewItemsByRecency,
   isPrOverviewOpenDisplayStatus,
+  machineSupportsProtocolCapability,
   mergeRemotePullRequests,
   remoteRepoKey,
   resolveProjectGitHubRepo,
   resolveProjectRemoteRepo,
   type MachineId,
+  type MachineViewMeta,
   type PrOverviewAttentionFilter,
   type PrOverviewFilter,
   type PrOverviewGroupMode,
@@ -65,21 +68,27 @@ import {
   useWindowsCaptionPadStyle,
   useWindowsCaptionRowPadStyle,
 } from '@/ui/window-drag-region';
-import { setMobileDrawerOpenAtom } from '@/atoms';
+import { prLinkOpenDestinationAtom, setMobileDrawerOpenAtom } from '@/atoms';
 import { mainPageAtWindowEdgeAtom, showNavigationSidebarAtom } from '@/atoms/layout-state';
+import { activeWorkspaceRuntimeAtom } from '@/atoms/runtime';
 import { currentWorkspaceIdAtom, currentWorkspaceSlugAtom } from '@/atoms/workspace-context';
-import { localMachineIdAtom } from '@/atoms/local-probe';
+import { localCliStartingAtom, localMachineIdAtom } from '@/atoms/local-probe';
 import {
   onlineMachineIdsAtom,
   realOnlineMachineIdsAtom,
   sessionLiveStatusesAtom,
 } from '@/atoms/presence';
+import { hasBlockingOverlay, MODAL_ANCESTOR_SELECTOR } from '@/lib/blocking-overlay';
 import { isMacOSElectronRenderer, useElectronFullscreen } from '@/lib/electron';
+import { isImeComposingNativeKeyboardEvent } from '@/lib/ime';
+import { openExternalUrl } from '@/lib/native-browser';
 import { isNativeAppShell } from '@/lib/native-platform';
 import { formatCompactRelativeTime } from '@/lib/format-relative-time';
+import { observeResizeOnAnimationFrame } from '@/lib/resize-observer';
 import { toast } from '@/lib/toast';
 import {
   useVisibleArchivedSessionMetas,
+  useVisibleMachineIdSet,
   useVisibleSessionMetas,
 } from '@/hooks/use-visible-session-metas';
 import { useIsMobile } from '@/hooks/use-mobile';
@@ -88,14 +97,14 @@ import { useVisibleMachineMetas } from '@/hooks/use-visible-machine-metas';
 import { useSessionActions } from '@/hooks/use-session-actions';
 import { useRepoPullRequests } from '@/hooks/use-repo-pull-requests';
 import { useStableNow } from '@/hooks/use-stable-now';
+import {
+  useLegacyWorkspaceQueryStatus,
+  type LegacyWorkspaceQueryStatus,
+} from '@/hooks/use-workspace-feature';
 import { RemoteRepoIcon } from '@/components/sidebar-row-shared';
 import { SidebarHistoryControls } from '@/components/sidebar-history-controls';
 import { PrTabContainer } from '@/components/sessions/pr-tab-container';
-import {
-  canMachineHandleGitLabMrRpc,
-  prTargetToSearchParams,
-  type PrTarget,
-} from '@/components/sessions/pr-tab-target';
+import { canMachineHandleGitLabMrRpc } from '@/components/sessions/pr-tab-target';
 import {
   SIDE_PANEL_SPLIT_RATIO_VAR,
   SidePanelSplitHandle,
@@ -108,6 +117,99 @@ export type PrOverviewTab = 'all' | 'attention' | 'linked';
 
 const PR_OVERVIEW_SPLIT_RATIO_STORAGE_KEY = 'lody-pr-overview-split-ratio';
 const PR_OVERVIEW_SPLIT_RATIO_DEFAULT = 0.45;
+/** Below this container width, collapse side-by-side split view into full-width detail. */
+const PR_OVERVIEW_SPLIT_MIN_CONTAINER_WIDTH = 640;
+
+export type ResolvePrOverviewDetailMachineInput = {
+  item: Pick<PrOverviewItem, 'provider' | 'repoKey' | 'primarySession'>;
+  preferredMachineByRepoKey: ReadonlyMap<string, MachineId>;
+  isLocalPlatform: boolean;
+  workspaceId?: string | null;
+  legacyStatus: LegacyWorkspaceQueryStatus;
+  runtimeWorkspaceId?: string | null;
+  runtimeContentMode?: string | null;
+  runtimeProtectedRpcAvailable?: boolean;
+  localMachineId: MachineId | null;
+  localCliStarting: boolean;
+  onlineMachineIds: ReadonlySet<MachineId>;
+  realOnlineMachineIds: ReadonlySet<MachineId>;
+  visibleMachines: ReadonlyMap<MachineId, Pick<MachineViewMeta, 'id' | 'protocolCapabilities'>>;
+  ownedMachineIds: ReadonlySet<MachineId>;
+  encryptedSharedMachineIds?: ReadonlySet<MachineId>;
+};
+
+/**
+ * Resolves the target machine for the inline PR/MR detail pane.
+ * - For GitLab MRs, strictly validates candidate machines against `canMachineHandleGitLabMrRpc`
+ *   and E2EE remote-control ownership bounds (returning `null` if none qualify).
+ * - For GitHub PRs, returns the preferred session/repo machine hint for `PrTabContainer`'s
+ *   `useMachineGitHubPrFallbackMachineId` (which performs its own strict v4/E2EE eligibility check).
+ */
+export function resolvePrOverviewDetailMachineId({
+  item,
+  preferredMachineByRepoKey,
+  isLocalPlatform,
+  workspaceId,
+  legacyStatus,
+  runtimeWorkspaceId,
+  runtimeContentMode,
+  runtimeProtectedRpcAvailable,
+  localMachineId,
+  localCliStarting,
+  onlineMachineIds,
+  realOnlineMachineIds,
+  visibleMachines,
+  ownedMachineIds,
+  encryptedSharedMachineIds,
+}: ResolvePrOverviewDetailMachineInput): MachineId | null {
+  const fromSession = item.primarySession?.machineId as MachineId | undefined;
+  const preferred = preferredMachineByRepoKey.get(item.repoKey);
+
+  if (item.provider === 'gitlab') {
+    if (!runtimeWorkspaceId) return null;
+    if (workspaceId && runtimeWorkspaceId !== workspaceId) return null;
+    const isEncryptedWorkspace =
+      !isLocalPlatform && (legacyStatus === 'blocked' || runtimeContentMode === 'e2ee');
+
+    const isEligibleGitLabMachine = (
+      machineId: MachineId | null | undefined
+    ): machineId is MachineId => {
+      if (!machineId) return false;
+      const machine = visibleMachines.get(machineId);
+      const isLocal = machineId === localMachineId;
+      const isReachable = isLocal
+        ? !localCliStarting
+        : isEncryptedWorkspace
+          ? realOnlineMachineIds.has(machineId)
+          : onlineMachineIds.has(machineId);
+      if (!canMachineHandleGitLabMrRpc(machineId, isReachable ? 'online' : 'offline', machine)) {
+        return false;
+      }
+      if (isLocal || !isEncryptedWorkspace) return true;
+      const isOwned = ownedMachineIds.has(machineId);
+      const isEncryptedShared = Boolean(encryptedSharedMachineIds?.has(machineId));
+      return Boolean(
+        runtimeContentMode === 'e2ee' &&
+        runtimeProtectedRpcAvailable === true &&
+        isOwned &&
+        !isEncryptedShared &&
+        machineSupportsProtocolCapability(machine, MACHINE_PROTOCOL_CAPABILITIES.e2eeRemoteControl)
+      );
+    };
+
+    if (isEligibleGitLabMachine(fromSession)) return fromSession;
+    if (isEligibleGitLabMachine(preferred)) return preferred;
+    if (isEligibleGitLabMachine(localMachineId)) return localMachineId;
+    for (const machineId of visibleMachines.keys()) {
+      if (isEligibleGitLabMachine(machineId)) return machineId;
+    }
+    return null;
+  }
+
+  if (fromSession) return fromSession;
+  if (preferred) return preferred;
+  return localMachineId ?? null;
+}
 
 function readStoredSplitRatio(): number {
   if (typeof window === 'undefined') return PR_OVERVIEW_SPLIT_RATIO_DEFAULT;
@@ -257,7 +359,7 @@ export type PrOverviewContentProps = {
   onOpenSession: (session: PrOverviewLinkedSession, item: PrOverviewItem) => void;
   onArchiveActiveSessions?: (sessionIds: string[], item: PrOverviewItem) => void;
   onOpenGitHubSettings?: () => void;
-  renderDetailPanel?: (item: PrOverviewItem) => ReactNode;
+  renderDetailPanel?: (item: PrOverviewItem, options?: { fullBleed: boolean }) => ReactNode;
 };
 
 export function PrOverviewContent({
@@ -288,31 +390,60 @@ export function PrOverviewContent({
   const { t } = useTranslation();
   const now = useMemo(() => new Date(nowMs ?? Date.now()), [nowMs]);
   const resolvedNowMs = now.getTime();
+  const screenRef = useRef<HTMLDivElement>(null);
   const searchInputRef = useRef<HTMLInputElement>(null);
   const [splitRatio, setSplitRatio] = useState<number>(readStoredSplitRatio);
+  const [isNarrowContainer, setIsNarrowContainer] = useState(false);
 
   const windowDragStyle = useWindowDragRegionStyle();
   const windowsCaptionPadStyle = useWindowsCaptionPadStyle();
   const macTrafficLightRowPadStyle = useMacTrafficLightRowPadStyle({
+    bottomBorder: true,
     insideWorkspaceFrame: true,
     includeDesktopWeb: true,
   });
-  const windowsCaptionRowPadStyle = useWindowsCaptionRowPadStyle();
+  const windowsCaptionRowPadStyle = useWindowsCaptionRowPadStyle({ bottomBorder: true });
   const dragExemptClassName = windowDragStyle ? WINDOW_DRAG_EXEMPT_CLASS : undefined;
+
+  useEffect(() => {
+    const el = screenRef.current;
+    if (!el || isMobile) {
+      setIsNarrowContainer(false);
+      return undefined;
+    }
+    const measure = () => {
+      const width = el.clientWidth;
+      if (width <= 0) return;
+      setIsNarrowContainer(width < PR_OVERVIEW_SPLIT_MIN_CONTAINER_WIDTH);
+    };
+    measure();
+    return observeResizeOnAnimationFrame(el, measure);
+  }, [isMobile]);
 
   const selectedItem = useMemo(
     () => (selectedPrKey ? (items.find((item) => item.key === selectedPrKey) ?? null) : null),
     [items, selectedPrKey]
   );
   const detailOpen = Boolean(selectedItem && renderDetailPanel);
-  const splitActive = detailOpen && !isMobile;
+  const fullBleedDetail = isMobile || isNarrowContainer;
+  const splitActive = detailOpen && !fullBleedDetail;
 
   // `/` focuses search when not typing; `Escape` clears/blurs search or closes the detail pane.
   useEffect(() => {
     const onKeyDown = (event: KeyboardEvent) => {
-      const target = event.target as HTMLElement | null;
+      if (event.defaultPrevented || isImeComposingNativeKeyboardEvent(event)) return;
+      const targetElement = event.target instanceof Element ? event.target : null;
+      if (
+        targetElement?.closest(`${MODAL_ANCESTOR_SELECTOR}, [role="menu"], [role="listbox"]`) ||
+        hasBlockingOverlay(document, { includeMenus: true })
+      ) {
+        return;
+      }
       const typing =
-        target?.tagName === 'INPUT' || target?.tagName === 'TEXTAREA' || target?.isContentEditable;
+        targetElement instanceof HTMLElement &&
+        (targetElement.tagName === 'INPUT' ||
+          targetElement.tagName === 'TEXTAREA' ||
+          targetElement.isContentEditable);
 
       if (event.key === '/' && !typing && !event.metaKey && !event.ctrlKey && !event.altKey) {
         event.preventDefault();
@@ -346,17 +477,34 @@ export function PrOverviewContent({
     writeStoredSplitRatio(clamped);
   }, []);
 
-  // Scope items by state + repository so tab counts stay accurate when switching tabs.
-  const tabBaseItems = useMemo(
+  // Scope items by state across all repositories so Filter menu repository counts match the active state.
+  const stateScopedItems = useMemo(
     () =>
       filterPrOverviewItems(items, {
-        repoKey: filter.repoKey ?? null,
+        repoKey: null,
         state: filter.state,
         linkedOnly: false,
         attention: 'all',
         query: '',
       }),
-    [filter.repoKey, filter.state, items]
+    [filter.state, items]
+  );
+
+  const repoCountsByState = useMemo(() => {
+    const counts = new Map<string, number>();
+    for (const item of stateScopedItems) {
+      counts.set(item.repoKey, (counts.get(item.repoKey) ?? 0) + 1);
+    }
+    return counts;
+  }, [stateScopedItems]);
+
+  // Scope items by state + repository so tab counts stay accurate when switching tabs.
+  const tabBaseItems = useMemo(
+    () =>
+      filter.repoKey && filter.repoKey !== 'all'
+        ? stateScopedItems.filter((item) => item.repoKey === filter.repoKey)
+        : stateScopedItems,
+    [filter.repoKey, stateScopedItems]
   );
 
   // Scope items by repository only so state counts inside the Filter menu stay truthful.
@@ -459,28 +607,46 @@ export function PrOverviewContent({
     { id: 'linked', label: t('prs.tab.linked', 'Linked'), count: tabCounts.linked },
   ];
 
-  const stateOptions: Array<{ value: PrOverviewStateFilter; label: string; count: number }> = [
-    { value: 'open', label: t('prs.filter.state.open', 'Open'), count: stateCounts.open },
-    { value: 'merged', label: t('prs.filter.state.merged', 'Merged'), count: stateCounts.merged },
-    { value: 'closed', label: t('prs.filter.state.closed', 'Closed'), count: stateCounts.closed },
-    { value: 'all', label: t('prs.filter.state.all', 'All'), count: stateCounts.all },
-  ];
+  // Only display state counts for states whose remote PRs are actually loaded under the current filter.
+  const stateOptions: Array<{ value: PrOverviewStateFilter; label: string; count: number | null }> =
+    [
+      {
+        value: 'open',
+        label: t('prs.filter.state.open', 'Open'),
+        count: filter.state === 'all' || filter.state === 'open' ? stateCounts.open : null,
+      },
+      {
+        value: 'merged',
+        label: t('prs.filter.state.merged', 'Merged'),
+        count: filter.state === 'all' || filter.state === 'merged' ? stateCounts.merged : null,
+      },
+      {
+        value: 'closed',
+        label: t('prs.filter.state.closed', 'Closed'),
+        count: filter.state === 'all' || filter.state === 'closed' ? stateCounts.closed : null,
+      },
+      {
+        value: 'all',
+        label: t('prs.filter.state.all', 'All'),
+        count: filter.state === 'all' ? stateCounts.all : null,
+      },
+    ];
 
   const headerCountText =
     hasActiveNarrowing && filteredItems.length !== tabBaseItems.length
       ? `${filteredItems.length} / ${tabBaseItems.length}`
       : String(filteredItems.length);
 
-  // Mobile full-bleed detail view when a PR is selected.
-  if (detailOpen && isMobile && selectedItem && renderDetailPanel) {
+  // Full-bleed detail view on mobile or narrow desktop containers when a PR is selected.
+  if (detailOpen && fullBleedDetail && selectedItem && renderDetailPanel) {
     return (
       <Tooltip.Provider>
-        <div {...stylex.props(styles.screen)}>
+        <div ref={screenRef} {...stylex.props(styles.screen)}>
           <div
             {...stylex.props(styles.detailPane, styles.detailPaneMobile)}
             data-testid="pr-overview-detail-pane"
           >
-            {renderDetailPanel(selectedItem)}
+            {renderDetailPanel(selectedItem, { fullBleed: true })}
           </div>
         </div>
       </Tooltip.Provider>
@@ -490,6 +656,7 @@ export function PrOverviewContent({
   return (
     <Tooltip.Provider>
       <div
+        ref={screenRef}
         {...stylex.props(styles.screen)}
         style={
           splitActive
@@ -669,7 +836,9 @@ export function PrOverviewContent({
                       <Menu.RadioItem key={option.value} value={option.value}>
                         <span {...stylex.props(styles.menuItemRow)}>
                           <span {...stylex.props(styles.menuItemLabel)}>{option.label}</span>
-                          <span {...stylex.props(styles.menuItemCount)}>{option.count}</span>
+                          {option.count !== null ? (
+                            <span {...stylex.props(styles.menuItemCount)}>{option.count}</span>
+                          ) : null}
                         </span>
                       </Menu.RadioItem>
                     ))}
@@ -714,28 +883,31 @@ export function PrOverviewContent({
                             <span {...stylex.props(styles.menuItemLabel)}>
                               {t('prs.filter.allRepos', 'All repositories')}
                             </span>
-                            <span {...stylex.props(styles.menuItemCount)}>{items.length}</span>
+                            <span {...stylex.props(styles.menuItemCount)}>
+                              {stateScopedItems.length}
+                            </span>
                           </span>
                         </Menu.RadioItem>
-                        {repoOptions.map((repo) => (
-                          <Menu.RadioItem key={repo.repoKey} value={repo.repoKey}>
-                            <span {...stylex.props(styles.menuItemRow)}>
-                              <span {...stylex.props(styles.menuItemLabel)}>
-                                <RemoteRepoIcon
-                                  repoFullName={repo.repoFullName}
-                                  provider={repo.provider}
-                                  className={stylex.props(styles.rowRepoAvatar).className}
-                                />
-                                <span>{repo.repoFullName}</span>
-                              </span>
-                              {repo.openCount > 0 ? (
-                                <span {...stylex.props(styles.menuItemCount)}>
-                                  {repo.openCount}
+                        {repoOptions.map((repo) => {
+                          const repoCount = repoCountsByState.get(repo.repoKey) ?? 0;
+                          return (
+                            <Menu.RadioItem key={repo.repoKey} value={repo.repoKey}>
+                              <span {...stylex.props(styles.menuItemRow)}>
+                                <span {...stylex.props(styles.menuItemLabel)}>
+                                  <RemoteRepoIcon
+                                    repoFullName={repo.repoFullName}
+                                    provider={repo.provider}
+                                    className={stylex.props(styles.rowRepoAvatar).className}
+                                  />
+                                  <span>{repo.repoFullName}</span>
                                 </span>
-                              ) : null}
-                            </span>
-                          </Menu.RadioItem>
-                        ))}
+                                {repoCount > 0 ? (
+                                  <span {...stylex.props(styles.menuItemCount)}>{repoCount}</span>
+                                ) : null}
+                              </span>
+                            </Menu.RadioItem>
+                          );
+                        })}
                       </Menu.RadioGroup>
                     </>
                   ) : null}
@@ -958,7 +1130,7 @@ export function PrOverviewContent({
               onRatioChange={handleSplitRatioChange}
             />
             <div {...stylex.props(styles.detailPane)} data-testid="pr-overview-detail-pane">
-              {renderDetailPanel(selectedItem)}
+              {renderDetailPanel(selectedItem, { fullBleed: false })}
             </div>
           </>
         ) : null}
@@ -1084,6 +1256,9 @@ export function PrOverviewView() {
 
   const workspaceId = useAtomValue(currentWorkspaceIdAtom);
   const workspaceSlug = useAtomValue(currentWorkspaceSlugAtom);
+  const prLinkOpenDestination = useAtomValue(prLinkOpenDestinationAtom);
+  const workspaceRuntime = useAtomValue(activeWorkspaceRuntimeAtom);
+  const legacyStatus = useLegacyWorkspaceQueryStatus(workspaceId);
   const isMobile = useIsMobile();
   const isLeftSidebarHidden = useAtomValue(mainPageAtWindowEdgeAtom);
   const showNavigationSidebar = useSetAtom(showNavigationSidebarAtom);
@@ -1092,6 +1267,7 @@ export function PrOverviewView() {
   const onlineMachineIds = useAtomValue(onlineMachineIdsAtom);
   const realOnlineMachineIds = useAtomValue(realOnlineMachineIdsAtom);
   const localMachineId = useAtomValue(localMachineIdAtom);
+  const localCliStarting = useAtomValue(localCliStartingAtom);
   const isElectronFullscreen = useElectronFullscreen();
   const hasMacOSTitlebarInset =
     !isMobile && !isNativeAppShell() && isMacOSElectronRenderer() && !isElectronFullscreen;
@@ -1101,7 +1277,13 @@ export function PrOverviewView() {
 
   const { allActiveSessions, historyOnlySessionIds } = useVisibleSessionMetas();
   const { archivedSessions } = useVisibleArchivedSessionMetas();
-  const { machines: visibleMachines } = useVisibleMachineMetas({ includeMachineFlock: false });
+  const visibleMachineIndex = useVisibleMachineMetas({ includeMachineFlock: false });
+  const visibleMachines = visibleMachineIndex.machines;
+  const { ownedMachineIds } = useVisibleMachineIdSet();
+  const encryptedSharedMachineIds = useMemo<ReadonlySet<MachineId>>(
+    () => new Set(visibleMachineIndex.sharedProjectIdsByMachineId?.keys() ?? []),
+    [visibleMachineIndex.sharedProjectIdsByMachineId]
+  );
   const localProjectIndex = useVisibleLocalProjects({ includeMachineFlock: true });
   const { archiveSessions } = useSessionActions();
 
@@ -1276,9 +1458,13 @@ export function PrOverviewView() {
 
   const handleSelectPr = useCallback(
     (item: PrOverviewItem) => {
+      if (prLinkOpenDestination === 'browser') {
+        void openExternalUrl(item.url);
+        return;
+      }
       updateSearch({ selectedPr: item.key });
     },
-    [updateSearch]
+    [prLinkOpenDestination, updateSearch]
   );
 
   const handleCloseDetail = useCallback(() => {
@@ -1286,28 +1472,51 @@ export function PrOverviewView() {
   }, [updateSearch]);
 
   const handleOpenSession = useCallback(
-    (session: PrOverviewLinkedSession, item: PrOverviewItem) => {
+    (session: PrOverviewLinkedSession) => {
       if (!workspaceSlug) return;
-      const target: PrTarget =
-        item.provider === 'gitlab'
-          ? {
-              provider: 'gitlab',
-              baseUrl: item.baseUrl,
-              repoFullName: item.repoFullName,
-              prNumber: item.number,
-            }
-          : {
-              provider: 'github',
-              repoFullName: item.repoFullName,
-              prNumber: item.number,
-            };
       void navigate({
         to: '/$workspaceName/sessions/$sessionId',
         params: { workspaceName: workspaceSlug, sessionId: session.sessionId },
-        search: prTargetToSearchParams(target),
       });
     },
     [navigate, workspaceSlug]
+  );
+
+  const resolveDetailMachineId = useCallback(
+    (item: PrOverviewItem): MachineId | null =>
+      resolvePrOverviewDetailMachineId({
+        item,
+        preferredMachineByRepoKey,
+        isLocalPlatform: platform.kind === 'local',
+        workspaceId,
+        legacyStatus,
+        runtimeWorkspaceId: workspaceRuntime?.workspaceId ?? null,
+        runtimeContentMode: workspaceRuntime?.contentMode ?? null,
+        runtimeProtectedRpcAvailable: workspaceRuntime?.protectedRpcAvailable === true,
+        localMachineId,
+        localCliStarting,
+        onlineMachineIds,
+        realOnlineMachineIds,
+        visibleMachines,
+        ownedMachineIds,
+        encryptedSharedMachineIds,
+      }),
+    [
+      encryptedSharedMachineIds,
+      legacyStatus,
+      localCliStarting,
+      localMachineId,
+      onlineMachineIds,
+      ownedMachineIds,
+      platform.kind,
+      preferredMachineByRepoKey,
+      realOnlineMachineIds,
+      visibleMachines,
+      workspaceId,
+      workspaceRuntime?.contentMode,
+      workspaceRuntime?.protectedRpcAvailable,
+      workspaceRuntime?.workspaceId,
+    ]
   );
 
   const handleStartConversation = useCallback(
@@ -1354,15 +1563,7 @@ export function PrOverviewView() {
         return;
       }
       if (item.provider === 'gitlab') {
-        const machineId =
-          item.primarySession?.machineId ??
-          [...visibleMachines.entries()].find(([id, machine]) =>
-            canMachineHandleGitLabMrRpc(
-              id,
-              id === localMachineId || onlineMachineIds.has(id) ? 'online' : 'offline',
-              machine
-            )
-          )?.[0];
+        const machineId = resolveDetailMachineId(item);
         void navigate({
           to: '/$workspaceName/chat',
           params: { workspaceName: workspaceSlug },
@@ -1398,6 +1599,7 @@ export function PrOverviewView() {
       onlineMachineIds,
       platform.kind,
       realOnlineMachineIds,
+      resolveDetailMachineId,
       visibleMachines,
       workspaceSlug,
     ]
@@ -1434,30 +1636,10 @@ export function PrOverviewView() {
     };
   }, [navigate, platform.kind, workspaceSlug]);
 
-  const resolveDetailMachineId = useCallback(
-    (item: PrOverviewItem): MachineId | null => {
-      const fromSession = item.primarySession?.machineId as MachineId | undefined;
-      if (fromSession) return fromSession;
-      const preferred = preferredMachineByRepoKey.get(item.repoKey);
-      if (preferred) return preferred;
-      if (item.provider === 'gitlab') {
-        const gitlabMachine = [...visibleMachines.entries()].find(([id, machine]) =>
-          canMachineHandleGitLabMrRpc(
-            id,
-            id === localMachineId || onlineMachineIds.has(id) ? 'online' : 'offline',
-            machine
-          )
-        )?.[0];
-        if (gitlabMachine) return gitlabMachine;
-      }
-      return localMachineId ?? null;
-    },
-    [localMachineId, onlineMachineIds, preferredMachineByRepoKey, visibleMachines]
-  );
-
   const renderDetailPanel = useCallback(
-    (item: PrOverviewItem) => {
+    (item: PrOverviewItem, options?: { fullBleed: boolean }) => {
       const machineId = resolveDetailMachineId(item);
+      const isFullBleed = options?.fullBleed ?? isMobile;
       return (
         <PrTabContainer
           key={item.key}
@@ -1469,6 +1651,8 @@ export function PrOverviewView() {
           sessionId={item.primarySession?.sessionId ?? null}
           actionSessionId={null}
           visible
+          windowTopChrome={!isMobile}
+          onAfterPreferExternalBrowser={handleCloseDetail}
           leadingSlot={
             <Button
               type="button"
@@ -1476,18 +1660,18 @@ export function PrOverviewView() {
               size="small"
               icon
               aria-label={
-                isMobile
+                isFullBleed
                   ? t('prs.detail.backToList', 'Back to pull requests')
                   : t('prs.detail.close', 'Close pull request details')
               }
               title={
-                isMobile
+                isFullBleed
                   ? t('prs.detail.backToList', 'Back to pull requests')
                   : t('prs.detail.close', 'Close pull request details')
               }
               onClick={handleCloseDetail}
             >
-              {isMobile ? (
+              {isFullBleed ? (
                 <ArrowLeft {...stylex.props(styles.glyph16)} />
               ) : (
                 <X {...stylex.props(styles.glyph16)} />

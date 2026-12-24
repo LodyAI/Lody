@@ -3452,6 +3452,8 @@
   "sessions.prTab.loadError": "プルリクエストの読み込みに失敗しました",
   "sessions.prTab.notFoundHint": "404 エラーは、Lody GitHub App がこのリポジトリにアクセスできない場合にも表示されることがあります。",
   "sessions.prTab.reviewAppAccess": "アプリのアクセス権限を確認",
+  "sessions.prTab.gitlabMachineUnavailable": "このマージリクエストを読み込むための GitLab 連携対応オンラインマシンがありません。",
+  "sessions.prTab.localGhUnavailable": "このマシンで GitHub CLI (gh) にサインインしていないか、このリポジトリへのアクセス権がありません。",
   "sessions.prTab.repositoryIdentityUnresolved": "このセッションのリポジトリ ID を確認できません。GitHub 操作は一時停止されています。ワークスペース管理者に連絡し、「設定 > プロジェクト > GitHub 連携」、有効な GitHub App のインストール、リポジトリへのアクセス権、および元の PR との関連付けを確認してもらってください。バックグラウンドでの関連付けは 6 回連続で失敗すると停止します。アクセス権を修正した後、このマシンの Lody バックグラウンドエージェントを再起動して再試行してください。再サインインしても、失われたリポジトリリンクは修復されません。",
   "sessions.prTab.mergeAction": "プルリクエストをマージ",
   "sessions.prTab.mergeBlocked": "マージがブロックされています — 必須のレビューが未完了、チェックが失敗、またはブランチが最新ではありません。",

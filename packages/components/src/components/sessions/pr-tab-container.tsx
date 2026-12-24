@@ -54,6 +54,10 @@ export interface PrTabContainerProps {
   headCommitSha?: string | null;
   leadingSlot?: React.ReactNode;
   headerActionsSlot?: React.ReactNode;
+  /** Apply Electron top-bar drag region and Windows caption padding to the header. */
+  windowTopChrome?: boolean;
+  /** Invoked after the user switches to "Always open in browser" from the failure panel. */
+  onAfterPreferExternalBrowser?: () => void;
   className?: string;
   /**
    * Whether this tab is on screen. It stays mounted while the side panel is
@@ -119,6 +123,8 @@ function PrTabShell(props: PrTabShellProps) {
     prNumber,
     leadingSlot,
     headerActionsSlot,
+    windowTopChrome,
+    onAfterPreferExternalBrowser,
     className,
     sessionId,
     actionSessionId,
@@ -338,7 +344,8 @@ function PrTabShell(props: PrTabShellProps) {
       )
     );
     void openExternalUrl(externalPrUrl);
-  }, [externalPrUrl, setPrLinkOpenDestination, t]);
+    onAfterPreferExternalBrowser?.();
+  }, [externalPrUrl, onAfterPreferExternalBrowser, setPrLinkOpenDestination, t]);
 
   const handleOpenLinkSettings = useCallback(() => {
     openSettings('preferences');
@@ -364,6 +371,7 @@ function PrTabShell(props: PrTabShellProps) {
       checksPermissionError={githubDetails?.checksPermissionError ?? false}
       leadingSlot={leadingSlot}
       headerActionsSlot={headerActionsSlot}
+      windowTopChrome={windowTopChrome}
       mergeMethod={mergeMethod}
       isMerging={isMerging}
       isUpdatingMergeQueue={githubDetails?.isUpdatingMergeQueue ?? false}
@@ -479,9 +487,35 @@ function GitLabMrTabContainer(props: PrTabContainerProps) {
     baseUrl,
     repoPath: repoFullName,
     mrNumber: prNumber,
-    enabled: true,
+    enabled: Boolean(machineId),
     visible,
   });
+  const missingMachineError = useMemo(
+    () =>
+      machineId
+        ? null
+        : new Error(
+            t(
+              'sessions.prTab.gitlabMachineUnavailable',
+              'No online machine with GitLab integration is available to load this merge request.'
+            )
+          ),
+    [machineId, t]
+  );
+  const resolvedDetails: UseGitLabMrDetailsResult = useMemo(
+    () =>
+      missingMachineError
+        ? {
+            ...details,
+            canWrite: false,
+            canApprove: false,
+            state: 'error',
+            data: null,
+            error: missingMachineError,
+          }
+        : details,
+    [details, missingMachineError]
+  );
   const {
     approvedByViewer,
     approve,
@@ -490,8 +524,8 @@ function GitLabMrTabContainer(props: PrTabContainerProps) {
     resolveDiscussion,
     canWrite,
     canApprove,
-  } = details;
-  const pullRequest = details.data?.pullRequest ?? null;
+  } = resolvedDetails;
+  const pullRequest = resolvedDetails.data?.pullRequest ?? null;
   const [changeSelection, setChangeSelection] = useScopedChangeSelection(
     `${baseUrl ?? ''}|${repoFullName}|${prNumber}|${pullRequest?.headSha ?? ''}`
   );
@@ -563,7 +597,7 @@ function GitLabMrTabContainer(props: PrTabContainerProps) {
     <PrTabShell
       {...props}
       provider="gitlab"
-      details={details}
+      details={resolvedDetails}
       prDiff={prDiff}
       changeSelection={changeSelection}
       onChangeSelection={setChangeSelection}

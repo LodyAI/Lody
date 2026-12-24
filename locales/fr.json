@@ -3452,6 +3452,8 @@
   "sessions.prTab.loadError": "Échec du chargement de la pull request",
   "sessions.prTab.notFoundHint": "Une erreur 404 peut aussi signifier que la GitHub App Lody n’a pas accès à ce dépôt.",
   "sessions.prTab.reviewAppAccess": "Vérifier l’accès de l’application",
+  "sessions.prTab.gitlabMachineUnavailable": "Aucune machine en ligne dotée de l’intégration GitLab n’est disponible pour charger cette merge request.",
+  "sessions.prTab.localGhUnavailable": "GitHub CLI (gh) n’est pas connecté ou n’a pas accès à ce dépôt sur cette machine.",
   "sessions.prTab.repositoryIdentityUnresolved": "Impossible de vérifier l’identité du dépôt de cette session. Les opérations GitHub sont en pause. Demandez à un administrateur de l’espace de travail de vérifier Paramètres > Projets > Connexion GitHub, l’installation active de la GitHub App, l’accès au dépôt et l’association initiale de la PR. L’association en arrière-plan s’arrête après 6 tentatives infructueuses ; une fois l’accès rétabli, redémarrez l’agent d’arrière-plan Lody de cette machine et réessayez. Se reconnecter ne répare pas un lien de dépôt manquant.",
   "sessions.prTab.mergeAction": "Fusionner la pull request",
   "sessions.prTab.mergeBlocked": "La fusion est bloquée — revues requises, vérifications en échec ou branche en retard.",
