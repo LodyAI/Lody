@@ -1,3 +1,5 @@
+import { createPrivateKey, sign } from 'node:crypto';
+import { createRequire } from 'node:module';
 import { mkdirSync, mkdtempSync, readdirSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
@@ -9,13 +11,14 @@ import { makeStreamsUpdateBinding } from '@lody/e2ee-core/adapters/loro-streams'
 import type { DeviceKeySigner } from '@lody/e2ee-core/protocol';
 import { makeRoostTestLedger } from '../../../../packages/e2ee-core/test/ledger-devices';
 import type { PayloadProtectionProvider } from '@loro-dev/streams-crdt';
-import { Identity } from '@loro-dev/roost';
+import { Identity, decodeBatch, decodeJson, encodeBatch, type Update } from '@loro-dev/roost';
 import { NodeLodyHistory, stateSegmentId, toApplicationJson } from '@loro-dev/roost/lody-history';
 import { RoostNativeClient } from '@loro-dev/roost-node';
 import {
   decodeRoostStreamItems,
   encodeRoostStreamItems,
   getLoroSessionHistoryStreamId,
+  type SessionHistoryInput,
   type SessionId,
   type WorkspaceId,
 } from '@lody/shared';
@@ -344,6 +347,69 @@ function trackRoomChangeHints(client: RoostNativeClient, streamId: string): Effe
     );
     while (!hinted || latestCursor < target) await wake.promise;
   });
+}
+
+/** One finished Turn as Roost 0.4.0 wrote it: signed, with `streamId` inside its hash. */
+function sealedV1Turn(
+  streamId: string,
+  seedByte: number,
+  body: Record<string, string>
+): Uint8Array {
+  const { blake3 } = createRequire(
+    new URL('../../../../packages/e2ee-core/package.json', import.meta.url)
+  )('@noble/hashes/blake3.js') as { blake3: (input: Uint8Array) => Uint8Array };
+  const varint = (value: number) => {
+    const out: number[] = [];
+    for (let rest = value; ; rest >>>= 7) {
+      if (rest < 128) return Buffer.from([...out, rest]);
+      out.push((rest & 127) | 128);
+    }
+  };
+  const seed = Buffer.alloc(32, seedByte);
+  const owner = Identity.fromLegacySeed(seed).owner();
+  // UUIDv7-shaped, like the IDs Roost allocates.
+  const turnId = Buffer.alloc(16, seedByte);
+  turnId.writeUIntBE(Date.now(), 0, 6);
+  turnId[6] = 0x70;
+  turnId[8] = 0x80;
+  const name = Buffer.from(streamId);
+  const json = Buffer.from(JSON.stringify(body));
+  const content = decodeJson(json);
+  const hash = blake3(
+    Buffer.concat([
+      Buffer.from('loro-roost/node/v1\0'),
+      varint(name.length),
+      name,
+      turnId,
+      owner,
+      varint(0),
+      varint(json.length),
+      json,
+    ])
+  );
+  const key = createPrivateKey({
+    key: Buffer.concat([Buffer.from('302e020100300506032b657004220420', 'hex'), seed]),
+    format: 'der',
+    type: 'pkcs8',
+  });
+  const base = { version: 1 as const, turnId: new Uint8Array(turnId), owner };
+  return encodeBatch([
+    { ...base, seq: 0n, operation: { kind: 'create', parents: [], content } },
+    {
+      ...base,
+      seq: 1n,
+      operation: { kind: 'seal', hash },
+      signature: new Uint8Array(sign(null, hash, key)),
+    },
+  ]);
+}
+
+/** The bare frame a Streams item carries: a one-frame batch without `RST1`, count and length. */
+function roostFrame(update: Update): Uint8Array {
+  const batch = encodeBatch([update]);
+  let start = 5;
+  while (batch[start]! >= 128) start += 1;
+  return batch.subarray(start + 1);
 }
 
 const withTempDir = async (fn: (dir: string) => Promise<void>) => {
@@ -1388,22 +1454,15 @@ describe('RoostStreamsSync (Native Effect explicit mode)', () => {
     });
   });
 
-  it('fails closed on both post-sync and pre-sync generation rotation to preserve canonical seal domain', async () => {
+  it('never uploads a rewritten history over one the remote already has', async () => {
     await withTempDir(async (dir) => {
       const server = createFakeStreamServer();
       const owner = await openNativeOwner(join(dir, 'gen-rotate.sqlite3'), 87);
       const postSyncSession = 'sess-post-sync-gen' as SessionId;
-      const preSyncSession = 'sess-pre-sync-gen' as SessionId;
       const postGen = new RoostHistoryGeneration(
         owner.client,
         owner.owner,
         postSyncSession,
-        workspaceId
-      );
-      const preGen = new RoostHistoryGeneration(
-        owner.client,
-        owner.owner,
-        preSyncSession,
         workspaceId
       );
 
@@ -1485,20 +1544,197 @@ describe('RoostStreamsSync (Native Effect explicit mode)', () => {
         } finally {
           await restartedSync.close();
         }
-
-        await preGen.resolve();
-        await expect(sync.syncSession(preSyncSession)).resolves.toBe(true);
-        const prePath = `/ds/lody/${encodeURIComponent(getLoroSessionHistoryStreamId(workspaceId, preSyncSession))}`;
-        expect(server.streams.get(prePath)).toBeUndefined();
-        await preGen.replace([], 'op-pre-sync-rotate');
-        const preGen2Id = preGen.observationStream;
-        await owner.client.stream(preGen2Id).create([], JSON.stringify({ preSync: true }));
-        await expect(sync.syncSession(preSyncSession)).resolves.toBe(false);
-        expect(server.streams.get(prePath)).toBeUndefined();
       } finally {
         await sync.close();
         await owner.release();
       }
+    });
+  });
+
+  describe('history rewritten before its first upload', () => {
+    const rewritten = 'sess-rewritten' as SessionId;
+    const physical = getLoroSessionHistoryStreamId(workspaceId, rewritten);
+    const streamPath = `/ds/lody/${encodeURIComponent(physical)}`;
+    const syncFor = (server: FakeStreamServer, owner: RoostStreamsSyncOwner) =>
+      new RoostStreamsSyncLegacy({
+        workspaceId,
+        streamsBaseUrl: server.baseUrl,
+        webSocketEnabled: false,
+        auth: () => Effect.succeed('tok-rewritten'),
+        isOwned: async () => true,
+        acquireOwner: async () => ({ ...owner, release: async () => {} }),
+        fetch: server.fetch,
+        logger: getDefaultLogger(),
+        idleUnsubscribeMs: 0,
+      });
+    const userTurn = (id: string, text: string) =>
+      ({
+        id,
+        role: 'user',
+        content: text,
+        timestamp: '2026-12-24T00:00:00.000Z',
+      }) as unknown as SessionHistoryInput;
+    const rewrite = async (owner: RoostStreamsSyncOwner) => {
+      const generation = new RoostHistoryGeneration(
+        owner.client,
+        owner.owner,
+        rewritten,
+        workspaceId
+      );
+      await generation.resolve();
+      await owner.client.stream(physical).create([], JSON.stringify({ text: 'before-rewrite' }));
+      await generation.replace([userTurn('u1', 'first'), userTurn('u2', 'second')], 'op-rewrite');
+      expect(generation.observationStream).not.toBe(physical);
+      return generation;
+    };
+
+    it('uploads only the rewritten history, verified by another device under the shared name', async () => {
+      await withTempDir(async (dir) => {
+        const server = createFakeStreamServer();
+        const owner = await openNativeOwner(join(dir, 'a.sqlite3'), 91);
+        const peer = await openNativeOwner(join(dir, 'b.sqlite3'), 92);
+        const sync = syncFor(server, owner);
+        const peerSync = syncFor(server, peer);
+        try {
+          const generation = await rewrite(owner);
+          await expect(sync.syncSession(rewritten)).resolves.toBe(true);
+          await expect(peerSync.syncSession(rewritten)).resolves.toBe(true);
+
+          const local = await generation.history.readVisiblePrimaries();
+          const remote = new NodeLodyHistory(peer.client.stream(physical), peer.owner);
+          await remote.catchUpIndex();
+          const received = await remote.readVisiblePrimaries();
+          expect(local).toHaveLength(2);
+          expect(received.map((row) => row.primary.turnId)).toEqual(
+            local.map((row) => row.primary.turnId)
+          );
+          expect(received.map((row) => row.primary.businessId)).toEqual(['u1', 'u2']);
+          for (const row of received) {
+            await expect(
+              peer.client.stream(physical).verification(row.primary.turnId)
+            ).resolves.toBe('ancestorsVerified');
+          }
+          const uploaded = server.streams
+            .get(streamPath)!
+            .bodies.map((body) => new TextDecoder().decode(body))
+            .join('');
+          expect(uploaded).not.toContain('before-rewrite');
+          expect(uploaded).not.toContain('op-rewrite');
+
+          // The peer replies in the shared stream and the reply reaches the rewritten history.
+          const reply = await peer.client
+            .stream(physical)
+            .create([], JSON.stringify({ from: 'peer' }));
+          await expect(peerSync.syncSession(rewritten)).resolves.toBe(true);
+          await expect(sync.syncSession(rewritten)).resolves.toBe(true);
+          const tip = owner.client.stream(generation.observationStream);
+          expect((await tip.readTurn(reply.updates[0]!.turnId)).kind).toBe('found');
+        } finally {
+          await Promise.all([sync.close(), peerSync.close()]);
+          await Promise.all([owner.release(), peer.release()]);
+        }
+      });
+    });
+
+    it('resumes in the background after a restart', async () => {
+      await withTempDir(async (dir) => {
+        const server = createFakeStreamServer();
+        const owner = await openNativeOwner(join(dir, 'backlog.sqlite3'), 93);
+        const sync = syncFor(server, owner);
+        try {
+          await rewrite(owner);
+          sync.enqueueIfPendingLocal(rewritten);
+          await vi.waitFor(() =>
+            expect(server.streams.get(streamPath)?.bodies.length ?? 0).toBeGreaterThan(0)
+          );
+        } finally {
+          await sync.close();
+          await owner.release();
+        }
+      });
+    });
+
+    it('stays paused when a seal still names the local stream', async () => {
+      await withTempDir(async (dir) => {
+        const server = createFakeStreamServer();
+        const owner = await openNativeOwner(join(dir, 'v1-local.sqlite3'), 94);
+        const sync = syncFor(server, owner);
+        try {
+          const generation = await rewrite(owner);
+          const report = await owner.client
+            .stream(generation.observationStream)
+            .importBatch(sealedV1Turn(generation.observationStream, 94, { text: 'old' }));
+          expect(report.statuses.map((status) => status.kind)).toEqual(['applied', 'applied']);
+          await expect(sync.syncSession(rewritten)).resolves.toBe(false);
+          expect(server.streams.get(streamPath)).toBeUndefined();
+        } finally {
+          await sync.close();
+          await owner.release();
+        }
+      });
+    });
+
+    it('pauses instead of half-importing a message sealed by an older client', async () => {
+      await withTempDir(async (dir) => {
+        const server = createFakeStreamServer();
+        const owner = await openNativeOwner(join(dir, 'v1-remote.sqlite3'), 95);
+        const sync = syncFor(server, owner);
+        try {
+          const generation = await rewrite(owner);
+          await expect(sync.syncSession(rewritten)).resolves.toBe(true);
+          const bytes = sealedV1Turn(physical, 96, {
+            text: 'from an old phone',
+          });
+          const updates = decodeBatch(bytes);
+          server.appendRaw('lody', physical, encodeRoostStreamItems(updates.map(roostFrame)));
+          await expect(sync.syncSession(rewritten)).resolves.toBe(false);
+          const tip = owner.client.stream(generation.observationStream);
+          expect((await tip.readTurn(updates[0]!.turnId)).kind).toBe('notFound');
+
+          const posts = () => server.requests.filter((req) => req.method === 'POST').length;
+          const before = posts();
+          await tip.create([], JSON.stringify({ text: 'still usable locally' }));
+          await expect(sync.syncSession(rewritten)).resolves.toBe(false);
+          expect(posts()).toBe(before);
+        } finally {
+          await sync.close();
+          await owner.release();
+        }
+      });
+    });
+
+    it('stays paused when the old history may have reached the remote unconfirmed', async () => {
+      await withTempDir(async (dir) => {
+        const server = createFakeStreamServer();
+        const owner = await openNativeOwner(join(dir, 'attempt.sqlite3'), 97);
+        // The upload arrives, then the network is gone: no receipt and no reading it back.
+        let offline = false;
+        const lossy: typeof fetch = async (input, init) => {
+          if (offline) throw new TypeError('network down');
+          const response = await server.fetch(input, init);
+          if ((init?.method ?? 'GET').toUpperCase() !== 'POST') return response;
+          offline = true;
+          throw new TypeError('socket closed');
+        };
+        const first = syncFor({ ...server, fetch: lossy }, owner);
+        try {
+          await owner.client.stream(physical).create([], JSON.stringify({ text: 'original' }));
+          await expect(first.syncSession(rewritten, { timeoutMs: 500 })).resolves.toBe(false);
+        } finally {
+          await first.close();
+        }
+        const uploads = server.streams.get(streamPath)!.bodies.length;
+        expect(uploads).toBeGreaterThan(0);
+        const second = syncFor(server, owner);
+        try {
+          await rewrite(owner);
+          await expect(second.syncSession(rewritten)).resolves.toBe(false);
+          expect(server.streams.get(streamPath)!.bodies).toHaveLength(uploads);
+        } finally {
+          await second.close();
+          await owner.release();
+        }
+      });
     });
   });
 

@@ -17,6 +17,7 @@ import {
   Semaphore,
   Stream,
 } from 'effect';
+import { decodeBatch } from '@loro-dev/roost';
 import type { PayloadProtectionProvider } from '@loro-dev/streams-crdt';
 import {
   DurableReleaseFailure,
@@ -60,7 +61,10 @@ import { acquireRoostStreamsSyncOwner } from './roost-node-session';
 
 export const ROOST_STREAMS_EXPLICIT_CURSOR_TABLE = 'lody_streams_explicit_cursor_v1';
 export const ROOST_STREAMS_EXPLICIT_SYNCED_TABLE = 'lody_streams_explicit_synced_v1';
+/** Written before the first upload, so a history whose upload was never confirmed is still known. */
+const ROOST_STREAMS_EXPLICIT_ATTEMPTED_TABLE = 'lody_streams_explicit_attempted_v1';
 const SYNCED_MARKER_VALUE = new Uint8Array([1]);
+const SEAL_SCAN_PAGE = 256n;
 
 const DEFAULT_IDLE_UNSUBSCRIBE_MS = 5 * 60_000;
 const DEFAULT_MAX_RESIDENT_ROOMS = 64;
@@ -260,21 +264,48 @@ async function casWriteIndexValue(
   throw new Error(`Roost explicit index CAS exhausted (${table})`);
 }
 
-async function markDurableSynced(
+async function setMarker(
   localStream: RoostNodeStream,
+  table: string,
   remoteId: Uint8Array,
   signal?: AbortSignal
 ): Promise<void> {
-  const key = { table: ROOST_STREAMS_EXPLICIT_SYNCED_TABLE, key: remoteId };
-  const [current] = await localStream.readIndex([key], { signal });
+  const [current] = await localStream.readIndex([{ table, key: remoteId }], { signal });
   if (current && current.byteLength > 0) return;
-  await casWriteIndexValue(
-    localStream,
-    ROOST_STREAMS_EXPLICIT_SYNCED_TABLE,
-    remoteId,
-    SYNCED_MARKER_VALUE,
-    signal
-  );
+  await casWriteIndexValue(localStream, table, remoteId, SYNCED_MARKER_VALUE, signal);
+}
+
+const markDurableSynced = (
+  localStream: RoostNodeStream,
+  remoteId: Uint8Array,
+  signal?: AbortSignal
+) => setMarker(localStream, ROOST_STREAMS_EXPLICIT_SYNCED_TABLE, remoteId, signal);
+
+/**
+ * A wire v1 seal hashes the name of the stream it was written to, so other devices reject it
+ * under any other name. Wire v2 seals omit the name.
+ */
+async function hasNameBoundSeal(stream: RoostNodeStream, signal: AbortSignal): Promise<boolean> {
+  let after: Uint8Array | null = null;
+  for (;;) {
+    const page = await stream.turnHeadersAfter(after, SEAL_SCAN_PAGE, { signal });
+    for (const item of page) {
+      signal.throwIfAborted();
+      after = item.kind === 'found' ? item.turn.turnId : item.turnId;
+      if (item.kind !== 'found' || !item.turn.sealed) continue;
+      const last = await stream.exportUpdates(after, item.turn.nextSeq - 1n, 1n, { signal });
+      if (decodeBatch(last).some((update) => update.version === 1)) return true;
+    }
+    if (BigInt(page.length) < SEAL_SCAN_PAGE) return false;
+  }
+}
+
+/** Frame layout: version, 16-byte Turn ID, varint sequence, 32-byte owner. */
+function isForeignV1Frame(frame: Uint8Array, owner: Uint8Array): boolean {
+  if (frame[0] !== 1) return false;
+  let start = 17;
+  while (frame[start]! >= 128) start += 1;
+  return !Buffer.from(frame.subarray(start + 1, start + 33)).equals(owner);
 }
 
 async function isGenerationRetired(
@@ -346,6 +377,8 @@ export function createRoostExplicitAdapter(args: {
   readonly onActivity?: () => void;
   readonly onCloudSync?: () => void;
   readonly onRetiredGeneration?: () => void;
+  /** Set for a rewritten history: reports a remote batch its local stream cannot verify. */
+  readonly nameBound?: { readonly owner: Uint8Array; readonly onRemote: () => void };
   readonly onSettledNoPending?: () => void;
   readonly onPendingDependencies?: (context: {
     readonly source: 'remote' | 'tail-join';
@@ -377,6 +410,12 @@ export function createRoostExplicitAdapter(args: {
             args.onLocalBacklogDrained?.(generation);
             return null;
           }
+          await setMarker(
+            args.localStream,
+            ROOST_STREAMS_EXPLICIT_ATTEMPTED_TABLE,
+            args.scope.remoteId,
+            signal
+          );
           if (await isGenerationRetired(args.localStream, signal)) {
             args.onRetiredGeneration?.();
             return null;
@@ -400,6 +439,11 @@ export function createRoostExplicitAdapter(args: {
         if (await isGenerationRetired(args.localStream, signal)) {
           args.onRetiredGeneration?.();
           throw new Error('Roost local generation retired');
+        }
+        const { nameBound } = args;
+        if (nameBound && items.some((item) => isForeignV1Frame(item, nameBound.owner))) {
+          nameBound.onRemote();
+          throw new Error('Roost wire v1 message cannot join a rewritten history');
         }
         let hasPendingDependencies = false;
         for (const chunk of chunkRemoteItems(items)) {
@@ -529,8 +573,6 @@ export const makeRoostStreamsSync = Effect.fnUntraced(function* (
   const maxHoleRepairs = options.maxHoleRepairs ?? DEFAULT_MAX_HOLE_REPAIRS;
   const fetchImpl = options.fetch ?? getCliHttpFetch({ logger: options.logger });
   const acquireOwner = options.acquireOwner ?? acquireRoostStreamsSyncOwner;
-  const usesCustomStreamResolver =
-    options.resolveGenerationChain !== undefined || options.resolveLocalStream !== undefined;
   const resolveGenerationChain =
     options.resolveGenerationChain ??
     (options.resolveLocalStream
@@ -564,6 +606,10 @@ export const makeRoostStreamsSync = Effect.fnUntraced(function* (
   const backgroundFibers = new Set<Fiber.Fiber<void, never>>();
   let idleSweepFiber: Fiber.Fiber<void, never> | undefined;
   const generationBlockedSessions = new Set<SessionId>();
+  /** Rewritten sessions whose remote holds messages from a client still on wire v1. */
+  const v1RemoteSessions = new Set<SessionId>();
+  /** Rewritten local streams already known to hold no wire v1 seal; new local seals are v2. */
+  const portableStreams = new Set<string>();
   const queuedBacklogProbes = new Set<SessionId>();
   const recheckBacklogProbes = new Set<SessionId>();
   const deferredBacklogProbes = new Set<SessionId>();
@@ -890,28 +936,47 @@ export const makeRoostStreamsSync = Effect.fnUntraced(function* (
     Queue.take(holeRepairQueue).pipe(Effect.flatMap((room) => startHoleRepair(room)))
   ).pipe(Effect.forkDetach);
 
-  const hasSyncedAncestor = (
+  /** Why a rewritten history must not share the remote stream, or `undefined` when it may. */
+  const findGenerationBlock = (
     client: RoostNativeClient,
-    ancestors: readonly string[],
-    remoteId: Uint8Array
-  ): Effect.Effect<boolean, unknown> =>
+    sessionId: SessionId,
+    chain: readonly string[],
+    remoteId: Uint8Array,
+    ancestorSynced = false
+  ): Effect.Effect<string | undefined, unknown> =>
     Effect.tryPromise({
       try: async (signal) => {
-        const syncedKey = { table: ROOST_STREAMS_EXPLICIT_SYNCED_TABLE, key: remoteId };
-        const cursorKey = { table: ROOST_STREAMS_EXPLICIT_CURSOR_TABLE, key: remoteId };
-        for (const streamId of ancestors) {
+        const tip = chain.at(-1);
+        if (tip === undefined || chain.length < 2) return undefined;
+        const uploaded = 'an earlier version may already be on the remote';
+        if (ancestorSynced) return uploaded;
+        const keys = [
+          ROOST_STREAMS_EXPLICIT_SYNCED_TABLE,
+          ROOST_STREAMS_EXPLICIT_CURSOR_TABLE,
+          ROOST_STREAMS_EXPLICIT_ATTEMPTED_TABLE,
+        ].map((table) => ({ table, key: remoteId }));
+        for (const streamId of chain.slice(0, -1)) {
           signal.throwIfAborted();
-          const [syncedRaw, cursorRaw] = await client
-            .stream(streamId)
-            .readIndex([syncedKey, cursorKey], { signal });
-          if ((syncedRaw && syncedRaw.byteLength > 0) || (cursorRaw && cursorRaw.byteLength > 0)) {
-            return true;
-          }
+          const rows = await client.stream(streamId).readIndex(keys, { signal });
+          if (rows.some((row) => row && row.byteLength > 0)) return uploaded;
         }
-        return false;
+        if (v1RemoteSessions.has(sessionId)) return 'the remote holds wire v1 messages';
+        if (!portableStreams.has(tip)) {
+          if (await hasNameBoundSeal(client.stream(tip), signal)) return 'it holds wire v1 seals';
+          portableStreams.add(tip);
+        }
+        return undefined;
       },
       catch: (error) => error,
     });
+
+  const blockGeneration = (sessionId: SessionId, reason: string) => {
+    if (generationBlockedSessions.has(sessionId)) return;
+    generationBlockedSessions.add(sessionId);
+    options.logger.warn(
+      `[${sessionId}] Pausing Roost sync of a rewritten local history: ${reason}`
+    );
+  };
 
   const rememberWriteBlockedIfNeeded = (room: SessionRoom) => {
     if (
@@ -1093,7 +1158,10 @@ export const makeRoostStreamsSync = Effect.fnUntraced(function* (
                     const localStreamId = chain[chain.length - 1] ?? physicalStreamId;
                     const existing = rooms.get(sessionId);
                     if (existing && !existing.closed) {
-                      if (existing.localStreamId === localStreamId) {
+                      if (
+                        existing.localStreamId === localStreamId &&
+                        !v1RemoteSessions.has(sessionId)
+                      ) {
                         existing.lastActivityAtMs = clock.currentTimeMillisUnsafe();
                         if (pinRoom) existing.pinnedUntilIdle = true;
                         if (joinOpts.markLocalDirty && !existing.subscription.health.writeBlocked) {
@@ -1149,34 +1217,24 @@ export const makeRoostStreamsSync = Effect.fnUntraced(function* (
                     }
                     if (closed || isRemoving(sessionId)) return { status: 'closed' as const };
 
-                    if (chain.length > 1) {
-                      let incompatible =
-                        !usesCustomStreamResolver && localStreamId !== physicalStreamId;
-                      if (!incompatible) {
-                        let ancestorSynced = priorGenerationSynced;
-                        if (!ancestorSynced) {
-                          const ancestorExit = yield* Effect.exit(
-                            restore(hasSyncedAncestor(owner.client, chain.slice(0, -1), remoteId))
-                          );
-                          if (Exit.isFailure(ancestorExit)) {
-                            return yield* Effect.failCause(ancestorExit.cause);
-                          }
-                          ancestorSynced = ancestorExit.value;
-                        }
-                        incompatible = ancestorSynced;
-                      }
-                      if (incompatible) {
-                        retryAttempts.delete(sessionId);
-                        deferredTriggers.delete(sessionId);
-                        yield* cancelRetry(sessionId);
-                        if (!generationBlockedSessions.has(sessionId)) {
-                          generationBlockedSessions.add(sessionId);
-                          options.logger.warn(
-                            `[${sessionId}] Roost local generation (${localStreamId}) diverges from canonical stream ${physicalStreamId}; pausing sync to preserve seal verification`
-                          );
-                        }
-                        return { status: 'generation-incompatible' as const };
-                      }
+                    const blockExit = yield* Effect.exit(
+                      restore(
+                        findGenerationBlock(
+                          owner.client,
+                          sessionId,
+                          chain,
+                          remoteId,
+                          priorGenerationSynced
+                        )
+                      )
+                    );
+                    if (Exit.isFailure(blockExit)) return yield* Effect.failCause(blockExit.cause);
+                    if (blockExit.value !== undefined) {
+                      retryAttempts.delete(sessionId);
+                      deferredTriggers.delete(sessionId);
+                      yield* cancelRetry(sessionId);
+                      blockGeneration(sessionId, blockExit.value);
+                      return { status: 'generation-incompatible' as const };
                     }
 
                     const scope: ExplicitSyncScope = { remoteId };
@@ -1251,6 +1309,18 @@ export const makeRoostStreamsSync = Effect.fnUntraced(function* (
                           Queue.offerUnsafe(retiredGenerationQueue, sessionId);
                         }
                       },
+                      ...(chain.length > 1
+                        ? {
+                            nameBound: {
+                              owner: owner.owner,
+                              onRemote: () => {
+                                if (closed || isRemoving(sessionId)) return;
+                                v1RemoteSessions.add(sessionId);
+                                Queue.offerUnsafe(retiredGenerationQueue, sessionId);
+                              },
+                            },
+                          }
+                        : {}),
                       onSettledNoPending: () => {
                         if (roomRef) roomRef.holeRepairAttempts = 0;
                       },
@@ -1666,6 +1736,7 @@ export const makeRoostStreamsSync = Effect.fnUntraced(function* (
         };
         retryAttempts.delete(sessionId);
         generationBlockedSessions.delete(sessionId);
+        v1RemoteSessions.delete(sessionId);
         recheckBacklogProbes.delete(sessionId);
         deferredBacklogProbes.delete(sessionId);
         writeBlockedBacklogProbes.delete(sessionId);
@@ -1908,19 +1979,10 @@ export const makeRoostStreamsSync = Effect.fnUntraced(function* (
         const physicalStreamId = getLoroSessionHistoryStreamId(options.workspaceId, sessionId);
         const localStreamId = chain[chain.length - 1] ?? physicalStreamId;
         const remoteId = roostStreamsSyncRemoteId(bucketId, physicalStreamId);
-        if (chain.length > 1) {
-          const incompatible =
-            (!usesCustomStreamResolver && localStreamId !== physicalStreamId) ||
-            (yield* hasSyncedAncestor(owner.client, chain.slice(0, -1), remoteId));
-          if (incompatible) {
-            if (!generationBlockedSessions.has(sessionId)) {
-              generationBlockedSessions.add(sessionId);
-              options.logger.warn(
-                `[${sessionId}] Roost local generation (${localStreamId}) diverges from canonical stream ${physicalStreamId}; pausing sync to preserve seal verification`
-              );
-            }
-            return;
-          }
+        const block = yield* findGenerationBlock(owner.client, sessionId, chain, remoteId);
+        if (block !== undefined) {
+          blockGeneration(sessionId, block);
+          return;
         }
         const localStream = owner.client.stream(localStreamId);
         const hasPending = yield* Effect.tryPromise({
@@ -2114,6 +2176,7 @@ export const makeRoostStreamsSync = Effect.fnUntraced(function* (
         inFlightTriggers.clear();
         pendingRemovals.clear();
         generationBlockedSessions.clear();
+        v1RemoteSessions.clear();
         const incompletePhases: string[] = [];
         const closeStartedAt = yield* Clock.currentTimeMillis;
         const backgroundBudgetMs = Math.max(1, Math.floor((releaseTimeoutMs * 2) / 5));

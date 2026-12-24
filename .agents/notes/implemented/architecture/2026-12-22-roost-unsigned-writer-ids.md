@@ -56,8 +56,11 @@ upgraded before Roost becomes the default.
 - A client on the older SDK shows v2 conversations incompletely until it is upgraded.
 - Two replicas must not share one owner. An identity stays with the installation; it is
   not copied with a workspace directory.
-- Synchronization still pauses when structural rewrites moved a history to another local
-  generation. The v2 hash no longer requires that pause; removing it is separate work.
+- A history rewritten into another local generation before its first upload now
+  [synchronizes](../../../../apps/cli/src/session/roost-streams-sync.ts) under the shared
+  stream name. It stays paused, and usable locally, in three cases: an earlier generation
+  may have reached the remote, even without confirmation; it holds a v1 seal, which names
+  the local stream; or the remote holds a v1 message, whose seal it could not verify.
 
 ## Verification
 
