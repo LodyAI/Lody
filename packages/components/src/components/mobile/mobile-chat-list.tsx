@@ -177,6 +177,8 @@ export type MobileChatCardStatus = {
   canManage: (chatId: string) => boolean;
   /** Rows the person may pin or unpin. */
   canPrefer: (chatId: string) => boolean;
+  /** Rows the person may Later. */
+  canSnooze: (chatId: string) => boolean;
   onLater: (chatId: string) => void;
   onSettle: (chatId: string) => void;
   /** True while a long press holds a row; swipes stand down. */
@@ -1046,7 +1048,9 @@ function statusSwipeActions(
     return [{ id: 'settle', onSelect: () => status.onSettle(conversation.id) }];
   return [
     { id: 'settle', onSelect: () => status.onSettle(conversation.id) },
-    { id: 'later', onSelect: () => status.onLater(conversation.id) },
+    ...(status.canSnooze(conversation.id)
+      ? [{ id: 'later' as const, onSelect: () => status.onLater(conversation.id) }]
+      : []),
   ];
 }
 
@@ -1195,11 +1199,16 @@ export function groupChats(
       const item = byId.get(row.id);
       if (!item) return [];
       const unread = row.unread && !item.hasUnreadMessages;
-      if (!unread && !row.idle && Boolean(item.isPinned) === defaultPin) return [item];
+      const isPinned = defaultPin && !row.followsParent;
+      // The wake-up time belongs to the row that was snoozed, not to those under it.
+      const staleSnooze = row.followsParent && item.snoozedUntil != null;
+      if (!unread && !row.idle && !staleSnooze && Boolean(item.isPinned) === isPinned)
+        return [item];
       return [
         {
           ...item,
-          isPinned: defaultPin,
+          isPinned,
+          ...(staleSnooze ? { snoozedUntil: null } : {}),
           ...(unread ? { hasUnreadMessages: true } : {}),
           ...(row.idle ? { isIdle: true } : {}),
         },
@@ -1838,6 +1847,7 @@ export function MobileChatList({
                 : undefined,
             canManage: statusList.canManage,
             canPrefer: statusList.canPrefer,
+            canSnooze: statusList.canSnooze,
             onLater: statusList.openLater,
             onSettle: statusCommands.settle,
             isLocked: statusList.drag.isLifted,

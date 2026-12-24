@@ -728,25 +728,75 @@ describe('pinned rows, parents and nested drags', () => {
     ).not.toBeNull();
   });
 
-  it('lets a child leave a named section without pinning it or moving its parent', () => {
+  it('leaves the place of a nested conversation to its parent, but still settles and restores it', () => {
     render({
       chats: [
         item({ id: 'parent', isPinned: true, pinSectionId: 'work' }),
-        item({ id: 'child', isPinned: true, pinSectionId: 'work', openedByRowSessionId: 'parent' }),
+        // What an earlier version stored for it no longer places it.
+        item({
+          id: 'child',
+          isPinned: true,
+          openedByRowSessionId: 'parent',
+          snoozedUntil: NOW + HOUR,
+        }),
       ],
       sections: [{ id: 'work', name: 'Work', orderKey: '80' }],
     });
+    expect(rowElement('child').getAttribute('data-status-section')).toBe('work');
     expect(rowElement('child').querySelector('[aria-label="pinned"]')).toBeNull();
     longPress('child');
-    expect(sheetButtons()).toEqual(
-      expect.arrayContaining(['Later', 'Move to Focus', 'Pin Session'])
-    );
-    clickSheet('Move to Focus');
-    expect(currentHost.chats.find((chat) => chat.id === 'child')?.isPinned).toBe(false);
+    const offered = sheetButtons();
+    expect(offered).toContain('Settle');
+    for (const label of [
+      'Later',
+      'Move to Focus',
+      'Pin Session',
+      'Unpin Session',
+      'Move to Section',
+    ])
+      expect(offered).not.toContain(label);
+    clickSheet('Settle');
+    act(() => heading('Settled').click());
     expect(
-      container.querySelector('[data-status-area="focus"][data-status-row-id="child"]')
+      container.querySelector('[data-status-area="settled"][data-status-row-id="child"]')
     ).not.toBeNull();
-    expect(rowElement('parent').getAttribute('data-status-section')).toBe('work');
+  });
+
+  it('offers a settled child Move to Focus, which returns it to its parent', () => {
+    render({
+      chats: [
+        item({ id: 'parent', isPinned: true, pinSectionId: 'work' }),
+        item({ id: 'child', openedByRowSessionId: 'parent', settledAt: NOW }),
+      ],
+      sections: [{ id: 'work', name: 'Work', orderKey: '80' }],
+    });
+    act(() => heading('Settled').click());
+    longPress('child');
+    expect(sheetButtons()).not.toContain('Later');
+    clickSheet('Move to Focus');
+    expect(
+      container.querySelector('[data-status-section="work"][data-status-row-id="child"]')
+    ).not.toBeNull();
+  });
+
+  it.each([
+    ['until the write reads back', true],
+    ['once written', false],
+  ])('moves a parent to a section with its nested children %s', (_, holdWrites) => {
+    render({
+      chats: [
+        item({ id: 'parent', orderKey: '80' }),
+        item({ id: 'child', openedByRowSessionId: 'parent' }),
+      ],
+      sections: [{ id: 'work', name: 'Work', orderKey: '80' }],
+      holdWrites,
+    });
+    longPress('parent');
+    clickSheet('Move to Section');
+    clickSheet('Work');
+    for (const id of ['parent', 'child'])
+      expect(rowElement(id).getAttribute('data-status-section')).toBe('work');
+    expect(rowElement('child').getAttribute('data-status-root-id')).toBe('parent');
   });
 
   it('swipes Settle in both named and default sections', () => {
@@ -790,7 +840,7 @@ describe('pinned rows, parents and nested drags', () => {
     expect(rowElement('child').getAttribute('data-status-root-id')).toBe('child');
   });
 
-  it('drags a nested conversation on its own, leaving its opener in place', () => {
+  it('does not drag a nested conversation out from under its parent', () => {
     render({
       chats: [
         item({ id: 'pin', isPinned: true }),
@@ -807,11 +857,10 @@ describe('pinned rows, parents and nested drags', () => {
     act(() => vi.advanceTimersByTime(LIFT_DELAY_MS));
     pointer('pointermove', dragged, 10, 100);
     pointer('pointermove', dragged, 10, 30);
-    expect(container.querySelector('[data-status-drop-indicator]')).not.toBeNull();
+    expect(container.querySelector('[data-status-drop-indicator]')).toBeNull();
     pointer('pointerup', dragged, 10, 30);
-    expect(currentHost.chats.find((chat) => chat.id === 'child')?.isPinned).toBe(true);
-    expect(currentHost.chats.find((chat) => chat.id === 'opener')?.isPinned).toBeUndefined();
-    expect(rowElement('child').getAttribute('data-status-area')).toBe('pinned');
+    expect(currentHost.chats.find((chat) => chat.id === 'child')?.isPinned).toBeUndefined();
+    expect(rowElement('child').getAttribute('data-status-area')).toBe('focus');
   });
 
   it('disables the active section in Move to Section, moves a Focus row, and creates a new section', async () => {

@@ -71,7 +71,7 @@ import {
 } from './pinned-rows-dnd';
 import { Menu } from '@/ui/menu';
 import { Tooltip } from '@lody/ui/tooltip';
-import { resolveSidebarRowParentId } from '@/lib/session-opened-by-tree';
+import { buildOpenedBySessionTree } from '@/lib/session-opened-by-tree';
 import {
   PinSectionNameDialog,
   type PinSectionNameDialogTarget,
@@ -79,6 +79,7 @@ import {
 } from './pin-section-menu';
 import {
   pinnedDropIndexAt,
+  SIDEBAR_UPDATED_OPENED_BY_TREE_ACCESSORS,
   SidebarUpdatedSessionList,
   type SidebarUpdatedSessionListProps,
 } from './sidebar-updated-session-list';
@@ -285,44 +286,37 @@ export const SidebarPinnedSections = memo(function SidebarPinnedSections({
   const onMoveSection = actions?.onMoveSection;
   const canSortSections = Boolean(onMoveSection) && !listProps.isMobile;
 
-  const propsOrder = useMemo<PinnedRowOrder>(
-    () =>
-      Object.fromEntries(
-        sections.map((section) => [
-          pinSectionKey(section.id),
-          section.items.filter((item) => item.isPinned).map((item) => item.id),
-        ])
-      ),
-    [sections]
-  );
+  // The order holds top-level rows only, as drop indices count them; nested rows
+  // are carried by their parent.
   const rowsById = useMemo(() => {
     const items = new Map<string, SidebarUpdatedItem>();
     const carried = new Map<string, SidebarUpdatedItem[]>();
-    for (const section of sections) for (const item of section.items) items.set(item.id, item);
-    const pinnedOwnerOf = (item: SidebarUpdatedItem): string | null => {
-      const seen = new Set<string>();
-      let cursor: SidebarUpdatedItem | undefined = item;
-      while (cursor && !cursor.isPinned && !seen.has(cursor.id)) {
-        seen.add(cursor.id);
-        const parentId = resolveSidebarRowParentId(cursor);
-        cursor = parentId ? items.get(parentId) : undefined;
+    const order: Record<string, string[]> = {};
+    for (const section of sections) {
+      const roots: string[] = [];
+      for (const node of buildOpenedBySessionTree(
+        section.items,
+        SIDEBAR_UPDATED_OPENED_BY_TREE_ACCESSORS
+      )) {
+        items.set(node.id, node.item);
+        if (node.depth === 0) {
+          roots.push(node.id);
+          continue;
+        }
+        carried.set(node.openedById, [...(carried.get(node.openedById) ?? []), node.item]);
       }
-      return cursor?.isPinned ? cursor.id : null;
-    };
-    for (const item of items.values()) {
-      if (item.isPinned) continue;
-      const owner = pinnedOwnerOf(item);
-      if (owner) carried.set(owner, [...(carried.get(owner) ?? []), item]);
+      order[pinSectionKey(section.id)] = roots;
     }
-    return { items, carried };
+    return { items, carried, order };
   }, [sections]);
+  const propsOrder: PinnedRowOrder = rowsById.order;
   // After a drop the sidebar shows the result until the written order is read
   // back, so neither a row nor a section snaps back to where it came from.
   const [pendingOrder, setPendingOrder] = usePendingUntil(propsOrder, sameRowOrder);
   const rowOrder = pendingOrder ?? propsOrder;
   const itemsBySection = useMemo(() => {
     const bySection = new Map<string, SidebarUpdatedItem[]>();
-    const pinnedIds = new Set(Object.values(rowOrder).flat());
+    const placedIds = new Set(Object.values(rowOrder).flat());
     for (const [key, ids] of Object.entries(rowOrder)) {
       bySection.set(
         key,
@@ -330,7 +324,7 @@ export const SidebarPinnedSections = memo(function SidebarPinnedSections({
           const item = rowsById.items.get(id);
           if (!item) return [];
           const carried = (rowsById.carried.get(id) ?? []).filter(
-            (child) => !pinnedIds.has(child.id)
+            (child) => !placedIds.has(child.id)
           );
           return [item, ...carried];
         })
@@ -351,6 +345,13 @@ export const SidebarPinnedSections = memo(function SidebarPinnedSections({
   const [activeRow, setActiveRow] = useState<string | null>(null);
   const [activeGhost, setActiveGhost] = useState<HTMLElement | null>(null);
   const rowOrderRef = useLatestRef(rowOrder);
+  const rowsByIdRef = useLatestRef(rowsById);
+  /** A row its parent places can be dropped as a mention, but moves nowhere. */
+  const isPlaceable = useCallback(
+    (target: { kind: string; id: string }) =>
+      target.kind === 'row' && !rowsByIdRef.current.items.get(target.id)?.followsParent,
+    [rowsByIdRef]
+  );
   const allowFocusTarget = typeof onDropIntoFocus === 'function';
 
   // Pointer only: rows and section headers hold their own Enter/Space.
@@ -373,39 +374,43 @@ export const SidebarPinnedSections = memo(function SidebarPinnedSections({
     setPinnedPointerDrag(false);
   }, []);
 
-  const handleDragStart = useCallback(({ active, activatorEvent }: DragStartEvent) => {
-    setPinnedPointerDrag(true);
-    const track = (event: PointerEvent) => {
-      pointerRef.current = { x: event.clientX, y: event.clientY };
-    };
-    window.addEventListener('pointermove', track, true);
-    stopPointerTracking.current = () => window.removeEventListener('pointermove', track, true);
-    const target = parsePinnedDndId(active.id);
-    if (target?.kind !== 'row' && target?.kind !== 'child-row') return;
-    setActiveRow(target.id);
-    // Parent drags clone the whole slot (parent + children); child drags clone
-    // only that child row so it separates from its parent.
-    const slotAttr = target.kind === 'child-row' ? 'data-pin-child-node' : 'data-pin-node';
-    const slot = Array.from(document.querySelectorAll(`[${slotAttr}]`)).find(
-      (node) => node.getAttribute(slotAttr) === target.id
-    );
-    const ghost = slot ? (slot.cloneNode(true) as HTMLElement) : null;
-    if (ghost) {
-      // The copy keeps the row's look, not its drag state.
-      ghost.style.transform = '';
-      ghost.style.transition = '';
-      ghost.style.opacity = '';
-      ghost.style.pointerEvents = 'none';
-    }
-    setActiveGhost(ghost);
-    // The row's slot closes and conversation surfaces light up, as for a native drag.
-    // The overlay keeps the grab offset: Today aims a drop with the copy's left edge.
-    const grabX = dndPointerPoint({ activatorEvent, delta: { x: 0, y: 0 } })?.x;
-    armSessionMentionDrag(
-      target.id,
-      slot && grabX !== undefined ? grabX - slot.getBoundingClientRect().left : undefined
-    );
-  }, []);
+  const handleDragStart = useCallback(
+    ({ active, activatorEvent }: DragStartEvent) => {
+      setPinnedPointerDrag(true);
+      const track = (event: PointerEvent) => {
+        pointerRef.current = { x: event.clientX, y: event.clientY };
+      };
+      window.addEventListener('pointermove', track, true);
+      stopPointerTracking.current = () => window.removeEventListener('pointermove', track, true);
+      const target = parsePinnedDndId(active.id);
+      if (target?.kind !== 'row' && target?.kind !== 'child-row') return;
+      setActiveRow(target.id);
+      // Parent drags clone the whole slot (parent + children); child drags clone
+      // only that child row so it separates from its parent.
+      const slotAttr = target.kind === 'child-row' ? 'data-pin-child-node' : 'data-pin-node';
+      const slot = Array.from(document.querySelectorAll(`[${slotAttr}]`)).find(
+        (node) => node.getAttribute(slotAttr) === target.id
+      );
+      const ghost = slot ? (slot.cloneNode(true) as HTMLElement) : null;
+      if (ghost) {
+        // The copy keeps the row's look, not its drag state.
+        ghost.style.transform = '';
+        ghost.style.transition = '';
+        ghost.style.opacity = '';
+        ghost.style.pointerEvents = 'none';
+      }
+      setActiveGhost(ghost);
+      // The row's slot closes and conversation surfaces light up, as for a native drag.
+      // The overlay keeps the grab offset: Today aims a drop with the copy's left edge.
+      const grabX = dndPointerPoint({ activatorEvent, delta: { x: 0, y: 0 } })?.x;
+      armSessionMentionDrag(
+        target.id,
+        slot && grabX !== undefined ? grabX - slot.getBoundingClientRect().left : undefined,
+        isPlaceable(target)
+      );
+    },
+    [isPlaceable]
+  );
 
   // Aim the drag at the section under the pointer: its rows open a gap there.
   const handleDragMove = useCallback(
@@ -414,10 +419,12 @@ export const SidebarPinnedSections = memo(function SidebarPinnedSections({
       if (dragged?.kind !== 'row' && dragged?.kind !== 'child-row') return;
       const point = pointerOf(event);
       setPinnedPointerTarget(
-        point ? pinnedPointerTargetAt(point, dragged.id, allowFocusTarget) : null
+        point && isPlaceable(dragged)
+          ? pinnedPointerTargetAt(point, dragged.id, allowFocusTarget)
+          : null
       );
     },
-    [allowFocusTarget]
+    [allowFocusTarget, isPlaceable]
   );
 
   const handleDragEnd = useCallback(
@@ -441,6 +448,10 @@ export const SidebarPinnedSections = memo(function SidebarPinnedSections({
       const point = pointerOf(event);
       // Released over a conversation or the new-chat composer: a mention, not a move.
       if (point && dropSessionMentionAtPoint(point.x, point.y, dragged.id)) {
+        endPointerDrag();
+        return;
+      }
+      if (!isPlaceable(dragged)) {
         endPointerDrag();
         return;
       }
@@ -492,6 +503,7 @@ export const SidebarPinnedSections = memo(function SidebarPinnedSections({
       onDropItem,
       onMoveSection,
       propsOrder,
+      isPlaceable,
       rowOrderRef,
       setPendingOrder,
       setPendingSectionIds,

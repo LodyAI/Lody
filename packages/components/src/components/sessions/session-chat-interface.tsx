@@ -140,6 +140,7 @@ import {
   isDefaultSessionPin,
   resolveSessionStatusGroup,
 } from '@/lib/sidebar-status-group';
+import { useSessionFollowsParent } from '@/hooks/use-session-follows-parent';
 import { useStatusViewWritable } from '@/hooks/use-status-view-writable';
 import { useWorkspacePinSectionActions } from '@/hooks/use-pin-section-actions';
 import { useOrganization } from '@/hooks/useOrganization';
@@ -3783,8 +3784,10 @@ export const SessionChatInterface = memo(
     const workspaceRole = useOrganization().role;
     const statusViewWritable = useStatusViewWritable(workspaceRole);
     const sectionTargetSession = workspaceSession ?? session;
+    const sectionTargetFollowsParent = useSessionFollowsParent(sectionTargetSession.id);
     const canMoveToSection = Boolean(
       runtime &&
+      !sectionTargetFollowsParent &&
       !sectionTargetSession.isArchived &&
       !sectionTargetSession.parentSessionId &&
       statusViewWritable &&
@@ -8455,21 +8458,31 @@ export const SessionChatInterface = memo(
           capability: sessionMachine?.acpCapabilities?.[session.agentConfigId]?.rateLimits,
         })
       );
+    const followsParent = useSessionFollowsParent(session.id);
+    const ownStatusGroup = resolveSessionStatusGroup(session);
+    // Its parent places a sub-conversation; only a settled one can come back by itself.
+    const canMoveToFocus = !followsParent || ownStatusGroup === 'settled';
     const sessionStatusHandlers = useMemo(() => {
       const canMutateStatus = statusViewWritable && headerSharing?.access !== 'read';
       if (!canMutateStatus) return null;
       return {
         onSettle: () =>
           settleSessionWithConfirmation(session.id).then(() => undefined, reportStatusActionError),
-        onMoveToFocus: () =>
-          moveToFocusWithConfirmation(session.id).then(() => undefined, reportStatusActionError),
-        onSnooze: (snoozedUntil: number) =>
-          snoozeSessionWithConfirmation(session.id, snoozedUntil).then(
-            () => undefined,
-            reportStatusActionError
-          ),
+        onMoveToFocus: canMoveToFocus
+          ? () =>
+              moveToFocusWithConfirmation(session.id).then(() => undefined, reportStatusActionError)
+          : undefined,
+        onSnooze: followsParent
+          ? undefined
+          : (snoozedUntil: number) =>
+              snoozeSessionWithConfirmation(session.id, snoozedUntil).then(
+                () => undefined,
+                reportStatusActionError
+              ),
       };
     }, [
+      canMoveToFocus,
+      followsParent,
       headerSharing?.access,
       moveToFocusWithConfirmation,
       session.id,
@@ -8757,10 +8770,13 @@ export const SessionChatInterface = memo(
 
       return {
         isArchived: false,
-        getStatusGroup: () => resolveSessionStatusGroup(session),
+        getStatusGroup: () => {
+          const group = resolveSessionStatusGroup(session);
+          return followsParent && group !== 'settled' ? 'parent' : group;
+        },
         onSettle: sessionStatusHandlers?.onSettle,
         onMoveToFocus: sessionStatusHandlers?.onMoveToFocus,
-        snooze: sessionStatusHandlers
+        snooze: sessionStatusHandlers?.onSnooze
           ? {
               onSnooze: sessionStatusHandlers.onSnooze,
               onOpenCustom: () =>
@@ -8776,15 +8792,16 @@ export const SessionChatInterface = memo(
           enabled: conversationWide,
           onToggle: () => setConversationWide(!conversationWide),
         },
-        pin: sessionStatusHandlers
-          ? {
-              enabled: isDefaultSessionPin(session),
-              onToggle: () =>
-                setSessionPinned(session.id, !isDefaultSessionPin(session)).catch(
-                  reportStatusActionError
-                ),
-            }
-          : undefined,
+        pin:
+          sessionStatusHandlers && !followsParent
+            ? {
+                enabled: isDefaultSessionPin(session),
+                onToggle: () =>
+                  setSessionPinned(session.id, !isDefaultSessionPin(session)).catch(
+                    reportStatusActionError
+                  ),
+              }
+            : undefined,
         onMarkUnread: !readOnlySession
           ? () => markSessionUnread(session.id).catch(reportStatusActionError)
           : undefined,
@@ -9838,7 +9855,7 @@ export const SessionChatInterface = memo(
                 now={new Date(getServerNow())}
                 onClose={() => setSlashCustomSnoozeTarget(null)}
                 onConfirm={(_sessionId, snoozedUntil) =>
-                  void sessionStatusHandlers.onSnooze(snoozedUntil)
+                  void sessionStatusHandlers.onSnooze?.(snoozedUntil)
                 }
               />
             ) : null}

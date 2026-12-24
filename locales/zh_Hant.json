@@ -5271,6 +5271,7 @@
   "sidebar.status.focusEmptyDrop": "將對話拖曳至此處以移回進行中",
   "sidebar.status.later": "稍後",
   "sidebar.status.moveRefused": "未移動任何項目：這會調整您無權管理之對話的順序。",
+  "sidebar.status.placeholderParent": "真正的對話尚未完成",
   "sidebar.status.settled": "已完成",
   "sidebar.section.markAllRead": "全部已讀",
   "sidebar.section.archiveOlder": "封存超過 {{days}} 天的對話",

@@ -53,8 +53,10 @@ place them in named pin sections, such as "Maintenance".
   a conversation to a hidden section with "Move to section" shows that section.
 - A view scope that hides a section's conversations leaves the section in
   place; while expanded, it names the hidden row count under its rows.
-- A new independent child inherits a named section once. A child of a Pinned, Later or Settled conversation starts in Focus. A Tab stays with its owner.
-- Choose each conversation’s section before nesting. Only nest within the same section. Moving a parent alone leaves its children in place. Reuniting them restores nesting.
+- A sub-conversation has no section of its own: it stays under its parent, so
+  moving, pinning or unpinning the parent takes it along. The exceptions are in
+  [Status view](sidebar-status-view.md#sub-conversations). To place one
+  separately, detach it as standalone first. A Tab stays with its owner.
 - On phones the behavior is the same on the phone WebView and the native iOS and
   Android clients ([phone note](../.agents/notes/implemented/architecture/2026-11-21-status-view-on-phones.md)): a long
   press that turns into a drag reorders pinned conversations and moves them

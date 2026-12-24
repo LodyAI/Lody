@@ -32,6 +32,7 @@ import { MobileLaterSheet, MobileSectionNameSheet } from '../mobile/mobile-later
 import { resolveSessionPinSectionId } from '@/components/pin-section-menu';
 import { useWorkspacePinSectionActions } from '@/hooks/use-pin-section-actions';
 import { useOrganization } from '@/hooks/useOrganization';
+import { useSessionFollowsParent } from '@/hooks/use-session-follows-parent';
 import { isDefaultSessionPin } from '@/lib/sidebar-status-group';
 import {
   useCanManageSessionStatus,
@@ -6944,6 +6945,8 @@ const SessionDetail = ({
     );
   }, [activeSession, conversationLiveStatusMap, visibleChildSessions, visibleSideSessions]);
 
+  const activeFollowsParent = useSessionFollowsParent(activeSession?.id);
+
   const mobileConversations = useMemo<ConversationTabEntry[]>(() => {
     const conversationTabActive = effectiveActiveViewerTabId == null;
     return orderedSessionTabIds.map((tabId) => {
@@ -7754,30 +7757,34 @@ const SessionDetail = ({
       }
       if (activeStatusTier && canManageActiveStatus) {
         const statusSessionId = activeSession.id;
-        mobileMenuActions.push({
-          id: 'later',
-          icon: <Clock {...stylex.props(detailStyles.icon14)} />,
-          label: t('sessions.contextMenu.snooze', 'Later'),
-          onClick: () => setMobileLaterSheetOpen(true),
-          separatorBefore: true,
-        });
+        if (!activeFollowsParent)
+          mobileMenuActions.push({
+            id: 'later',
+            icon: <Clock {...stylex.props(detailStyles.icon14)} />,
+            label: t('sessions.contextMenu.snooze', 'Later'),
+            onClick: () => setMobileLaterSheetOpen(true),
+            separatorBefore: true,
+          });
         if (activeStatusTier !== 'settled') {
           mobileMenuActions.push({
             id: 'settle',
             icon: <CircleCheck {...stylex.props(detailStyles.icon14)} />,
             label: t('sessions.contextMenu.settle', 'Settle'),
             onClick: () => mobileStatusActions.settle(statusSessionId),
+            separatorBefore: activeFollowsParent,
           });
         }
         if (
-          activeStatusTier !== 'focus' ||
-          (activeSession.isPinned && activeSession.pinSectionId)
+          activeFollowsParent
+            ? activeStatusTier === 'settled'
+            : activeStatusTier !== 'focus' || (activeSession.isPinned && activeSession.pinSectionId)
         ) {
           mobileMenuActions.push({
             id: 'move-to-focus',
             icon: <Focus {...stylex.props(detailStyles.icon14)} />,
             label: t('sessions.contextMenu.moveToFocus', 'Move to Focus'),
             onClick: () => mobileStatusActions.moveToFocus(statusSessionId),
+            separatorBefore: activeFollowsParent,
           });
         }
       }
@@ -7785,6 +7792,7 @@ const SessionDetail = ({
         activeSession &&
         !activeSession.isArchived &&
         !activeSession.parentSessionId &&
+        !activeFollowsParent &&
         canManageMobilePinSections &&
         (canManageActiveStatus ||
           (activeSession.settledAt == null && activeSession.snoozedUntil == null))
