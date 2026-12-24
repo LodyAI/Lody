@@ -1066,3 +1066,7 @@ fn unavailable_sharing_view(machine_id: &str) -> DesktopEncryptedMachineSharing 
         unavailable: true,
     }
 }
+
+#[cfg(test)]
+#[path = "access_tests.rs"]
+mod tests;
