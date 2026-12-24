@@ -1373,9 +1373,6 @@ const SessionDetail = ({
     insideWorkspaceFrame: true,
     includeDesktopWeb: true,
   });
-  // Publish ephemeral "viewing this session" presence (drives the owning
-  // machine's PR poller priority); actively cleared on switch/hide/unmount.
-  usePublishSessionViewing(sessionId);
   const [desktopToolbarContainer, setDesktopToolbarContainer] = useState<HTMLElement | null>(null);
   const chatRefsMap = useRef<
     Map<string, SessionChatInterfaceHandle | DraftSessionChatInterfaceHandle | null>
@@ -1426,6 +1423,9 @@ const SessionDetail = ({
   );
   const [activeSideSessionId, setActiveSideSessionId] = useState<SessionId | null>(
     () => getSidePanelTabSelection(getInitialTabState().sidePanel.activeTabId).activeSideSessionId
+  );
+  usePublishSessionViewing(
+    isSidebarVisible && activeSideSessionId ? activeSideSessionId : sessionId
   );
   const [openedPanelInstances, setOpenedPanelInstances] = useState<SidePanelInstance[]>(
     () => getInitialTabState().sidePanel.instances
@@ -1744,7 +1744,7 @@ const SessionDetail = ({
       viewerTabs.some(
         (tab) =>
           !workspaceDetachedTabIds.has(tab.id) &&
-          (tab.type === 'file' || tab.type === 'diff') &&
+          ((tab.type === 'file' && !tab.ownerSessionId) || tab.type === 'diff') &&
           (!isMobile || tab.id === activeViewerTabId)
       ),
     [activeViewerTabId, isMobile, viewerTabs, workspaceDetachedTabIds]
@@ -5011,7 +5011,7 @@ const SessionDetail = ({
     void (async () => {
       const resolutions = await Promise.all(
         viewerTabs.map(async (tab) => {
-          if (tab.type !== 'file') {
+          if (tab.type !== 'file' || tab.ownerSessionId) {
             return { tab, next: tab };
           }
 
@@ -5598,7 +5598,7 @@ const SessionDetail = ({
       })),
       ...viewerTabItems.map((tab): SessionSidePanelTabItem => ({
         ...tab,
-        kind: tab.type,
+        kind: tab.type === 'url' ? 'browser' : tab.type,
         closeable: true,
       })),
     ];
@@ -6232,6 +6232,8 @@ const SessionDetail = ({
     const isPersistableViewerTab = (
       tab: ViewerTab
     ): tab is Exclude<ViewerTab, { type: 'attachment' }> =>
+      tab.type !== 'attachment' &&
+      !(tab.type === 'file' && Boolean(tab.ownerSessionId)) &&
       isPersistableSidePanelSelection(tab.type);
     const persistableViewerTabs = viewerTabs.filter(isPersistableViewerTab);
     const persistableActiveViewerTab =
@@ -6243,7 +6245,7 @@ const SessionDetail = ({
         : activeSidebarTab;
     writeStoredLastActiveTabState(sessionId, {
       sessionTabId: persistedSessionTabId,
-      // Attachment tabs are not restored: their payload is message data, not a path.
+      // Attachment and owned-session file tabs are not restored across reloads.
       viewerTab: persistableActiveViewerTab,
       viewerTabs: persistableViewerTabs,
       sidePanel: {
@@ -6461,6 +6463,7 @@ const SessionDetail = ({
     (effectiveActiveSideSessionId
       ? getSideSessionPanelTabId(effectiveActiveSideSessionId)
       : activeSidebarTab);
+
   const activeSidePanelTabIdRef = useRef(activeSidePanelTabId);
   activeSidePanelTabIdRef.current = activeSidePanelTabId;
 
@@ -6985,7 +6988,7 @@ const SessionDetail = ({
       list.push({
         id: v.id,
         label: v.label,
-        kind: v.type,
+        kind: v.type === 'url' ? 'browser' : v.type,
         active:
           v.type === 'file'
             ? mobileFileViewerOpen && mobileFileViewerTabId === v.id

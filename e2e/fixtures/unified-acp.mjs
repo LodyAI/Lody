@@ -5,6 +5,7 @@ import { Readable, Writable } from 'node:stream';
 import * as acp from '@agentclientprotocol/sdk/unstable';
 import { Client as McpClient } from '@modelcontextprotocol/sdk/client/index.js';
 import { StdioClientTransport } from '@modelcontextprotocol/sdk/client/stdio.js';
+import { StreamableHTTPClientTransport } from '@modelcontextprotocol/sdk/client/streamableHttp.js';
 
 const controlUrl = process.argv[2];
 const variant = process.argv[3] ?? 'default';
@@ -160,10 +161,25 @@ const agent = acp
     const config = await getConfig();
     const agentCapabilities = {};
     if (config.capabilities?.fork) {
-      agentCapabilities.sessionCapabilities = { fork: {} };
+      agentCapabilities.sessionCapabilities = {
+        ...(agentCapabilities.sessionCapabilities ?? {}),
+        fork: {},
+      };
       agentCapabilities._meta = {
         ...(agentCapabilities._meta ?? {}),
         lody: { ...(agentCapabilities._meta?.lody ?? {}), forkAtTurn: { version: 1 } },
+      };
+    }
+    if (config.capabilities?.systemPrompt) {
+      agentCapabilities.sessionCapabilities = {
+        ...(agentCapabilities.sessionCapabilities ?? {}),
+        systemPrompt: {},
+      };
+    }
+    if (config.capabilities?.httpMcp) {
+      agentCapabilities.mcpCapabilities = {
+        ...(agentCapabilities.mcpCapabilities ?? {}),
+        http: true,
       };
     }
     if (config.capabilities?.goal) {
@@ -207,31 +223,50 @@ const agent = acp
       cwd: params.cwd,
       mcpServers: params.mcpServers ?? [],
       purpose,
+      ...(params.systemPrompt !== undefined ? { systemPrompt: params.systemPrompt } : {}),
     });
     if (config.capabilities?.connectMcp) {
       const clients = [];
       try {
         for (const server of params.mcpServers ?? []) {
-          if (!server.command) continue;
-          const client = new McpClient({ name: 'lody-unified-e2e-mcp-client', version: '1' });
-          const env = Object.fromEntries(
-            (server.env ?? []).map(({ name, value }) => [name, value])
-          );
-          await client.connect(
-            new StdioClientTransport({
+          let transport;
+          if (server.type === 'http' && server.url) {
+            const headers = Object.fromEntries(
+              (server.headers ?? []).map(({ name, value }) => [name, value])
+            );
+            transport = new StreamableHTTPClientTransport(new URL(server.url), {
+              requestInit: { headers },
+            });
+          } else if (server.command) {
+            const env = Object.fromEntries(
+              (server.env ?? []).map(({ name, value }) => [name, value])
+            );
+            transport = new StdioClientTransport({
               command: server.command,
               args: server.args ?? [],
               env: { ...process.env, ...env },
-            })
-          );
-          await client.listTools();
-          clients.push(client);
+            });
+          } else {
+            continue;
+          }
+          const client = new McpClient({ name: 'lody-unified-e2e-mcp-client', version: '1' });
+          await client.connect(transport);
+          const listed = await client.listTools();
+          clients.push({
+            name: server.name,
+            client,
+            tools: (listed.tools ?? []).map((tool) => tool.name),
+          });
         }
       } catch (error) {
-        await Promise.allSettled(clients.map((client) => client.close()));
+        await Promise.allSettled(clients.map((entry) => entry.client.close()));
         throw error;
       }
       mcpClientsBySession.set(sessionId, clients);
+      await record('mcp-connected', {
+        sessionId,
+        mcpTools: Object.fromEntries(clients.map((entry) => [entry.name, entry.tools])),
+      });
     }
     return { sessionId };
   })
@@ -405,6 +440,72 @@ const agent = acp
       return { stopReason: 'end_turn' };
     }
 
+    if (action.type === 'call-mcp') {
+      if (action.thought) {
+        await client.notify(acp.methods.client.session.update, {
+          sessionId,
+          update: {
+            sessionUpdate: 'agent_thought_chunk',
+            content: { type: 'text', text: action.thought },
+          },
+        });
+      }
+      const entries = mcpClientsBySession.get(sessionId) ?? [];
+      for (const call of action.calls ?? []) {
+        const entry = call.server
+          ? entries.find((candidate) => candidate.name === call.server)
+          : entries.find((candidate) => candidate.tools.includes(call.name));
+        if (!entry) {
+          const available = entries.map((candidate) => candidate.name).join(', ') || 'none';
+          throw new Error(
+            `No connected MCP client matched ${call.server ? `server "${call.server}"` : `tool "${call.name}"`} (connected: ${available})`
+          );
+        }
+        const args = call.arguments ?? {};
+        const toolCallId = action.emitToolCall ? `mcp-call-${randomUUID()}` : null;
+        if (toolCallId) {
+          await client.notify(acp.methods.client.session.update, {
+            sessionId,
+            update: {
+              sessionUpdate: 'tool_call',
+              toolCallId,
+              title: call.name,
+              kind: 'other',
+              status: 'pending',
+              rawInput: args,
+            },
+          });
+        }
+        const result = await entry.client.callTool({ name: call.name, arguments: args });
+        if (toolCallId) {
+          await client.notify(acp.methods.client.session.update, {
+            sessionId,
+            update: {
+              sessionUpdate: 'tool_call_update',
+              toolCallId,
+              status: result?.isError ? 'failed' : 'completed',
+            },
+          });
+        }
+        await record('mcp-call', {
+          sessionId,
+          server: entry.name,
+          name: call.name,
+          arguments: args,
+          result,
+        });
+      }
+      if (action.text) await emitText(client, sessionId, action.text);
+      await record('prompt-end', {
+        sessionId,
+        purpose,
+        mode,
+        stopReason: 'end_turn',
+        ...(marker ? { marker } : {}),
+      });
+      return { stopReason: 'end_turn' };
+    }
+
     const config = await getConfig();
     const turnId =
       action.turnId ?? (config.capabilities?.fork ? `fork-turn-${randomUUID()}` : undefined);
@@ -470,7 +571,9 @@ const agent = acp
   })
   .onRequest(acp.methods.agent.session.close, async ({ params }) => {
     finishPendingHold(params.sessionId, 'cancelled');
-    await Promise.all((mcpClientsBySession.get(params.sessionId) ?? []).map((c) => c.close()));
+    await Promise.all(
+      (mcpClientsBySession.get(params.sessionId) ?? []).map((entry) => entry.client.close())
+    );
     mcpClientsBySession.delete(params.sessionId);
     sessions.delete(params.sessionId);
     await record('session-close', { sessionId: params.sessionId });
@@ -480,7 +583,9 @@ const agent = acp
 async function shutdown(signalName) {
   await record(signalName);
   await Promise.all(
-    [...mcpClientsBySession.values()].flatMap((clients) => clients.map((c) => c.close()))
+    [...mcpClientsBySession.values()].flatMap((entries) =>
+      entries.map((entry) => entry.client.close())
+    )
   ).catch(() => undefined);
   process.exit(0);
 }

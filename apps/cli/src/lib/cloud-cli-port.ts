@@ -55,6 +55,7 @@ import {
   type CloudE2eePort,
   type CloudAccessSnapshot,
   type CloudBillingPort,
+  type CloudMemoryStoragePort,
   type CloudPort,
   type CloudSessionSharingPort,
   type CloudStreamsTokenPort,
@@ -91,6 +92,7 @@ export interface CloudCliPortOptions {
   serverBaseUrl: string;
   /** Optional operator mirror; the public artifact channel is the default. */
   runtimeArtifactsBaseUrl?: string;
+  memoryStorage?: CloudMemoryStoragePort | null;
   logger: Logger;
 }
 
@@ -1126,6 +1128,7 @@ export function createCloudCliPort(options: CloudCliPortOptions): CloudPort {
       logger: options.logger,
     }),
     attachmentUpload: { serverBaseUrl },
+    memoryStorage: options.memoryStorage ?? null,
     remoteAutomation: {
       verifyControl: async (input) => {
         const response = await getCliHttpFetch({ logger: options.logger })(

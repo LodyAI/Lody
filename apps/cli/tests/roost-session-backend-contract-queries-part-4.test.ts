@@ -737,3 +737,25 @@ it('pages visible primary cursors consistently before and after sparse supersess
     expect(older.entries.every((item) => item.primary.businessId !== 'p2-cursor-17')).toBe(true);
   }
 });
+
+it('persists and inspects coordinator threadRoots scalar through the Roost dispatch index', async () => {
+  const fixture = await nativeFixture();
+  const threadRoot = 'bubble:assistant:welcome:b-1';
+  await fixture.backend.appendHistoryTurn({
+    ...nativeUser('threaded-user-turn'),
+    threadRoots: threadRoot,
+  });
+  await fixture.backend.flushLocalWrites();
+
+  const directory = await fixture.backend.history.readDirectory(0, 10);
+  expect(directory).toHaveLength(1);
+  expect(directory[0]).toMatchObject({
+    state: 'ready',
+    turnId: 'threaded-user-turn',
+    scalars: {
+      id: 'threaded-user-turn',
+      role: 'user',
+      threadRoots: threadRoot,
+    },
+  });
+});

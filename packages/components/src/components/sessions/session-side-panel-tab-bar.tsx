@@ -28,13 +28,16 @@ import { space, radius, control } from '@lody/ui/tokens/scales.stylex';
 import { ContextMenu } from '@lody/ui/context-menu';
 import { tabPillStyles } from '../shared/tab-pill-strip';
 import {
+  Brain,
   ExternalLink,
   FileDiff,
   Files,
   GitPullRequest,
+  LayoutList,
   MessageSquare,
   MessagesSquare,
   MonitorPlay,
+  Plug,
   Plus,
   Smartphone,
   X,
@@ -612,6 +615,12 @@ export function SidePanelTabIcon({
       return <Smartphone {...stylex.props(styles.tabGlyphDimmed)} />;
     case 'session':
       return <MessageSquare {...stylex.props(styles.tabGlyphDimmed)} />;
+    case 'board':
+      return <LayoutList {...stylex.props(styles.tabGlyphDimmed)} />;
+    case 'connectors':
+      return <Plug {...stylex.props(styles.tabGlyphDimmed)} />;
+    case 'memory':
+      return <Brain {...stylex.props(styles.tabGlyphDimmed)} />;
     case 'file':
     case 'attachment':
       return tab.filePath ? (

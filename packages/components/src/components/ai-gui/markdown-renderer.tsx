@@ -91,6 +91,7 @@ import {
   parseAppActionLinkHref,
   parseSessionLinkHref,
   useAppActionLinkNavigator,
+  useExternalLinkHandler,
   useSessionLinkNavigator,
   useTodayLinkNavigator,
 } from './session-link-context';
@@ -767,6 +768,7 @@ function MarkdownExternalLinkInner({
   } | null;
 }) {
   const prHandler = usePrLinkInterceptor(href);
+  const handleExternalLink = useExternalLinkHandler();
   const navigateSession = useSessionLinkNavigator();
   const readonly = useContext(SessionReadonlyContext);
   const inMessageSelection = useContext(MessageSelectionContext) !== null;
@@ -784,6 +786,13 @@ function MarkdownExternalLinkInner({
       event.preventDefault();
       navigateSession(sameWorkspaceSession);
       return;
+    }
+    if (handleExternalLink && href) {
+      const label = markdownLinkText(children).trim() || undefined;
+      if (handleExternalLink(href, label)) {
+        event.preventDefault();
+        return;
+      }
     }
     if (readonly || !prHandler) return;
     event.preventDefault();

@@ -790,6 +790,7 @@ export const DraftSessionChatInterface = memo(
             hideTopSpacer
             firstTurnPromptPrefix={activeAgentRole?.promptPrefix}
             session={transientSession}
+            botMentionScope="direct"
             sessionLocalProjectRootPath={sessionLocalProjectRootPath}
             isMachineRemoved={!sessionMachine && docMetaCacheReady}
             isAgentBusy={false}

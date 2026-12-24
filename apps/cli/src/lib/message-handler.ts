@@ -17,13 +17,16 @@ import {
   SessionHistoryReadResponseSchema,
   SessionHistoryWriteResponseSchema,
   SESSION_HISTORY_SUBSCRIPTION_LEASE_MS,
+  SESSION_IMAGE_MAX_SIZE_BYTES,
   type SessionHistoryPublication,
   type SessionHistorySubscription,
   type SessionHistorySubscriptionRequest,
+  isBotBackgroundContextSession,
   isContainedSession,
   resolveProjectFromSessionMeta,
   withAgentSessionDefaults,
 } from '@lody/shared';
+import type { BotChannelImageStore } from '@/automations/connectors/types';
 import { getDefaultGitHostService, handleMachineGitHostControl } from '@/lib/git-hosts';
 
 export function resolveEffectiveAcpAgentConfigId(args: {
@@ -130,7 +133,13 @@ import {
   type MemoryProviderHost,
 } from './memory-providers';
 import { readPiExtensionSelections, unselectPiExtensions } from './agent-config-machine-flock';
-import { formatAgentSenderHeader, formatHumanSenderHeader, readMessageAuthor } from '@lody/shared';
+import {
+  formatAgentSenderHeader,
+  formatBotIncomingTriggerHeader,
+  formatHumanSenderHeader,
+  isBotSession,
+  readMessageAuthor,
+} from '@lody/shared';
 import { HumanSpeakerTracker } from '@/session/human-speaker-tracker';
 import { resolveSessionMessageAuthor } from '@/session/message-author';
 import { IosSimulatorService } from '@/ios-simulator/service';
@@ -477,6 +486,9 @@ import {
 } from '@/session/session-edit-and-resend-service';
 import { TARGET_CATCH_UP_TIMEOUT_MS } from '@/orchestration/coordinator-ports';
 import { LodyOperationCoordinator } from '@/orchestration/operation-coordinator';
+import { BotRuntimeService } from '@/bot/bot-runtime-service';
+import { MemoryRepoService } from '@/memory';
+import { readBotWorkItemsForSession } from '@/bot/bot-catalog';
 import {
   createLocalSessionCommandEnvironment,
   getSessionCommandEnvironment,
@@ -1211,6 +1223,8 @@ export class MessageHandler {
   private sessionForkService: SessionForkService;
   private sessionEditAndResendService: SessionEditAndResendService;
   private operationCoordinator: LodyOperationCoordinator;
+  private botRuntime: BotRuntimeService;
+  private memoryRepos: MemoryRepoService;
   private turnPostProcessingService: TurnPostProcessingService;
   private localProjectControlService: LocalProjectControlService;
   /** The session's own workspace (its worktree), shared by `file/preview` and `file/list-dir`. */
@@ -3097,6 +3111,10 @@ export class MessageHandler {
       const input = await backend.history.readTurn(userTurnId);
       if (input.state !== 'ready' || input.turn.role !== 'user') return undefined;
       const author = readMessageAuthor(input.turn.author);
+      const ownDoc = await this.workspaceDocument.repo
+        .getDocMeta(getSessionRoomId(sessionId))
+        .catch(() => undefined);
+      const targetIsBot = isBotSession(ownDoc?.meta as SessionMeta | undefined);
       if (author?.kind === 'agent') {
         const source = await this.workspaceDocument.repo
           .getDocMeta(getSessionRoomId(author.sessionId as SessionId))
@@ -3106,10 +3124,19 @@ export class MessageHandler {
         const crossMachine = Boolean(
           sourceMeta?.machineId && sourceMeta.machineId !== this.machineId
         );
-        return formatAgentSenderHeader(author, title, { crossMachine });
+        return targetIsBot
+          ? formatBotIncomingTriggerHeader(author, {
+              sourceTitle: title,
+              sourceIsBot: isBotSession(sourceMeta),
+              crossMachine,
+            })
+          : formatAgentSenderHeader(author, title, { crossMachine });
       }
-      /** External host inputs carry origin metadata and reach the agent unchanged without a human-speaker prefix. */
-      if (author?.kind === 'system' || author?.kind === 'external') return undefined;
+      if (author?.kind === 'external') {
+        return targetIsBot ? formatBotIncomingTriggerHeader(author) : undefined;
+      }
+      /** System inputs reach the agent unchanged without a human-speaker prefix. */
+      if (author?.kind === 'system') return undefined;
       const speakerId = (author?.userId ?? input.turn.userId)?.trim();
       if (!speakerId) return undefined;
       return this.humanSpeakers.changed(sessionId, userTurnId, speakerId, this.userId)
@@ -3121,6 +3148,196 @@ export class MessageHandler {
       );
       return undefined;
     }
+  }
+
+  setBotTriggers(
+    service: import('@/automations/connectors/service').BotTriggerService | undefined
+  ): void {
+    this.botRuntime.setTriggers(service);
+  }
+
+  setBotCollabRequests(
+    service: import('@/bot/bot-collab-request-service').BotCollabRequestService | undefined
+  ): void {
+    this.botRuntime.setCollabRequests(service);
+  }
+
+  enqueueSessionCheck(sessionId: SessionId): void {
+    if (this.cleanedUp) return;
+    void this.sessionDispatchWatcher.enqueueSessionCheck(sessionId);
+  }
+
+  readBotStoreDiagnostics(sessionId: SessionId) {
+    return this.botRuntime.readDiagnostics(sessionId);
+  }
+
+  getBotChannelImageStore(): BotChannelImageStore {
+    const MAX_OUTBOUND_FILE_IMAGE_BYTES = 10 * 1024 * 1024;
+    return {
+      storeInboundImage: async (args) => {
+        if (args.bytes.length === 0 || args.bytes.length > SESSION_IMAGE_MAX_SIZE_BYTES) {
+          throw new Error(`Image must be between 1 byte and ${SESSION_IMAGE_MAX_SIZE_BYTES} bytes`);
+        }
+        if (this.encryptedAttachments) {
+          const uploaded = await this.uploadSessionImageFile({
+            workspaceId: this.workspaceId,
+            sessionId: args.sessionId,
+            file: {
+              absolutePath: path.join('/channel-inbound', args.fileName),
+              fileName: args.fileName,
+              mimeType: args.mimeType,
+              sizeBytes: args.bytes.length,
+              bytes: args.bytes,
+            },
+          });
+          return {
+            imageId: uploaded.imageId,
+            mimeType: uploaded.mimeType,
+            fileName: uploaded.fileName ?? args.fileName,
+            sizeBytes: uploaded.sizeBytes,
+            ...(uploaded.encryption ? { encryption: uploaded.encryption } : {}),
+            ...(args.width !== undefined ? { width: args.width } : {}),
+            ...(args.height !== undefined ? { height: args.height } : {}),
+            storageSessionId: args.sessionId,
+          };
+        }
+        const localImageId = uuidV4();
+        const stored = await storeLocalSessionImage(
+          this.localImageScope(args.sessionId),
+          {
+            imageId: localImageId,
+            localImageId,
+            transport: 'local',
+            machineId: this.machineId,
+            storageSessionId: args.sessionId,
+            mimeType: args.mimeType,
+            fileName: args.fileName,
+            ...(args.width !== undefined ? { width: args.width } : {}),
+            ...(args.height !== undefined ? { height: args.height } : {}),
+          },
+          args.bytes
+        );
+        this.enqueueLocalImageBackfill(args.sessionId, stored);
+        return stored;
+      },
+      readOutboundImage: async (args) => {
+        if (args.image.kind === 'image') {
+          const image = args.image.payload;
+          const storageSessionId = image.storageSessionId ?? args.sessionId;
+          if (
+            image.localImageId &&
+            image.machineId === this.machineId &&
+            !this.encryptedAttachments
+          ) {
+            try {
+              const local = await readLocalSessionImage(
+                this.localImageScope(storageSessionId),
+                image
+              );
+              return {
+                bytes: local.bytes,
+                mimeType: local.image.mimeType,
+                fileName: this.resolveSessionImageAttachmentFileName(
+                  { type: 'image', ...local.image },
+                  local.image.mimeType
+                ),
+              };
+            } catch (error) {
+              if (image.transport === 'local') throw error;
+            }
+          }
+          if (image.transport === 'local') {
+            throw new Error('Local image is unavailable on this machine');
+          }
+          const downloaded = await this.fetchSessionImageForPrompt({
+            workspaceId: this.workspaceId,
+            sessionId: storageSessionId,
+            imageId: image.imageId,
+            expectedMimeType: image.mimeType,
+            encryption: image.encryption,
+          });
+          return {
+            bytes: downloaded.bytes,
+            mimeType: downloaded.mimeType,
+            fileName: this.resolveSessionImageAttachmentFileName(
+              { type: 'image', ...image },
+              downloaded.mimeType
+            ),
+          };
+        }
+
+        const file = args.image.payload;
+        if (file.sizeBytes <= 0 || file.sizeBytes > MAX_OUTBOUND_FILE_IMAGE_BYTES) {
+          throw new Error(`Image file exceeds ${MAX_OUTBOUND_FILE_IMAGE_BYTES} bytes`);
+        }
+        const storageSessionId = file.storageSessionId ?? args.sessionId;
+        if (
+          file.transport === 'local' &&
+          file.machineId === this.machineId &&
+          !this.encryptedAttachments
+        ) {
+          const blobPath = getSessionFileBlobPath({
+            workspaceId: this.workspaceId,
+            sessionId: storageSessionId,
+            fileId: file.fileId,
+          });
+          const handle = await fs.promises.open(
+            blobPath,
+            fs.constants.O_RDONLY | (fs.constants.O_NONBLOCK ?? 0)
+          );
+          try {
+            const stat = await handle.stat();
+            if (!stat.isFile() || stat.size <= 0 || stat.size > MAX_OUTBOUND_FILE_IMAGE_BYTES) {
+              throw new Error('Invalid local image file size');
+            }
+            const bytes = await handle.readFile();
+            if (file.sha256) {
+              const computed = crypto.createHash('sha256').update(bytes).digest('hex');
+              if (computed.toLowerCase() !== file.sha256.toLowerCase()) {
+                throw new Error('Local image file failed sha256 verification');
+              }
+            }
+            return {
+              bytes,
+              mimeType: file.mimeType,
+              fileName: file.fileName,
+            };
+          } finally {
+            await handle.close();
+          }
+        }
+        if (file.transport === 'local') {
+          throw new Error('Local image file is unavailable on this machine');
+        }
+        const tempDir = await fs.promises.mkdtemp(path.join(os.tmpdir(), 'lody-bot-img-'));
+        const tempPath = path.join(tempDir, `img-${uuidV4()}`);
+        try {
+          const downloaded = await this.downloadSessionFileToDisk({
+            workspaceId: this.workspaceId,
+            sessionId: storageSessionId,
+            fileId: file.fileId,
+            expectedSha256: file.sha256,
+            encryption: file.encryption,
+            destPath: tempPath,
+          });
+          if (!downloaded.ok) {
+            throw new Error(downloaded.message);
+          }
+          const stat = await fs.promises.stat(tempPath);
+          if (!stat.isFile() || stat.size <= 0 || stat.size > MAX_OUTBOUND_FILE_IMAGE_BYTES) {
+            throw new Error('Invalid downloaded image file size');
+          }
+          const bytes = await fs.promises.readFile(tempPath);
+          return {
+            bytes,
+            mimeType: file.mimeType,
+            fileName: file.fileName,
+          };
+        } finally {
+          await fs.promises.rm(tempDir, { recursive: true, force: true }).catch(() => undefined);
+        }
+      },
+    };
   }
 
   private async buildAcpPromptBlocks(args: {
@@ -3294,9 +3511,23 @@ export class MessageHandler {
       fileBlocks: fileInputBlocks,
     });
 
-    const senderHeader = await this.readSenderHeader(args.sessionId, args.userTurnId);
+    const [senderHeader, botPromptHeaders] = await Promise.all([
+      this.readSenderHeader(args.sessionId, args.userTurnId),
+      this.botRuntime.resolveTurnPromptHeaders({
+        workspaceId: args.workspaceId,
+        sessionId: args.sessionId,
+        userTurnId: args.userTurnId,
+        requesterUserId: args.requesterUserId,
+        inputBlocks: args.inputBlocks,
+        authoredInputBlocks: args.authoredInputBlocks,
+      }),
+    ]);
+    const { replyContextHeader, projectFactsDeltaHeader, botMentionsHeader } = botPromptHeaders;
     const prefixParts = [
       ...(senderHeader ? [senderHeader] : []),
+      ...(projectFactsDeltaHeader ? [projectFactsDeltaHeader] : []),
+      ...(replyContextHeader ? [replyContextHeader] : []),
+      ...(botMentionsHeader ? [botMentionsHeader] : []),
       ...commentRefTexts,
       ...visualAnnotationRefTexts,
     ];
@@ -4309,6 +4540,8 @@ export class MessageHandler {
     });
     this.encryptedExecution = config.encryptedWorkspace ? config.encryptedExecution : undefined;
     this.executionService = new SessionExecutionService({
+      readMemoryBootstrap: (binding, requesterUserId) =>
+        this.memoryRepos.readBootstrapContext(binding, requesterUserId),
       encryptedExecution: this.encryptedExecution,
       encryptedWorkspace: config.encryptedWorkspace,
       ...(this.cloudPort.ensureCloudMachineAwake
@@ -4382,6 +4615,28 @@ export class MessageHandler {
               void this.syncLiveActivitySummary(fact.scope.recipientId);
             }
             return;
+          }
+          if (this.botRuntime.getTriggers() || this.botRuntime.getCollabRequests()) {
+            const outcomeMetaRow = await this.workspaceDocument.repo
+              .getDocMeta(getSessionRoomId(fact.sessionId))
+              .catch(() => undefined);
+            const outcomeMeta =
+              outcomeMetaRow && !isLoroRepoDocDeleted(outcomeMetaRow)
+                ? (outcomeMetaRow.meta as SessionMeta | undefined)
+                : undefined;
+            if (isBotBackgroundContextSession(outcomeMeta)) {
+              await this.botRuntime.onTurnOutcome({
+                sessionId: fact.sessionId,
+                turnId: fact.turnId,
+                assistantTurnId: fact.assistantTurnId,
+                originTurnIds: fact.originTurnIds,
+                outcomeKind: fact.outcome.kind,
+                errorMessage:
+                  'message' in fact.outcome && typeof fact.outcome.message === 'string'
+                    ? fact.outcome.message
+                    : undefined,
+              });
+            }
           }
           const attention = projectTurnAttention(fact);
           if (!attention) {
@@ -4935,6 +5190,8 @@ export class MessageHandler {
             }),
           memoryProvider: (request) =>
             handleRelayedMemoryProviderRequest(request, undefined, this.memoryProviderHost()),
+          memoryRepo: (request, options) =>
+            this.memoryRepos.handleRpc(request, this.userId, options?.signal),
           listMachinePiExtensions: async ({ configId }) =>
             await this.executionService.listMachinePiExtensions(configId),
           installMachineAcpBinary: async ({ agentType, onAcpBinaryProgress }) =>
@@ -5319,6 +5576,8 @@ export class MessageHandler {
       workspaceId: this.workspaceId,
       machineId: this.machineId,
       forkOperationStore: createFileSessionForkOperationStore(),
+      readMemoryBootstrap: (binding, requesterUserId) =>
+        this.memoryRepos.readBootstrapContext(binding, requesterUserId),
       isSourceBusy: (sessionId) => {
         const live = resolveSessionLiveStatus({
           presence: this.sessionActivePresence.getStatus(sessionId),
@@ -5344,6 +5603,8 @@ export class MessageHandler {
       enqueueDispatch: (sessionId) => {
         void this.sessionDispatchWatcher.enqueueSessionCheck(sessionId);
       },
+      readMemoryBootstrap: (binding, requesterUserId) =>
+        this.memoryRepos.readBootstrapContext(binding, requesterUserId),
     });
     this.operationCoordinator = new LodyOperationCoordinator({
       onAvailabilityChange: config.onInboxAvailabilityChange,
@@ -5369,6 +5630,32 @@ export class MessageHandler {
         await this.withDaemonCommandScope(() =>
           this.materializeOperationTarget(operation, item, index)
         ),
+      listSessionMetas: async () =>
+        (await listAliveSessionMetas(this.workspaceDocument)).map((row) => row.meta),
+      readBotWorkItems: (coordinatorSessionId) =>
+        readBotWorkItemsForSession(this.workspaceDocument, this.workspaceId, coordinatorSessionId),
+    });
+    this.botRuntime = new BotRuntimeService({
+      machineId: this.machineId,
+      workspaceId: this.workspaceId,
+      workspaceDocument: this.workspaceDocument,
+      operationCoordinator: this.operationCoordinator,
+      logger: this.logger,
+      hasLocalActiveTurn: (sessionId) =>
+        this.executionService.getExecutionSnapshot(sessionId).hasActiveTurn,
+      enqueueSessionCheck: (sessionId) => {
+        if (this.cleanedUp) return;
+        void this.sessionDispatchWatcher.enqueueSessionCheck(sessionId);
+      },
+      resolveUserDisplayName: (userId) => this.sessionUserResolver.resolveDisplayName(userId),
+    });
+    this.memoryRepos = new MemoryRepoService({
+      repo: this.workspaceDocument.repo,
+      workspaceId: this.workspaceId,
+      machineId: this.machineId,
+      userId: this.userId,
+      cloudMemory: this.cloudPort.memoryStorage,
+      logger: this.logger,
     });
 
     this.setupSessionEventHandlers();
@@ -5379,6 +5666,10 @@ export class MessageHandler {
     this.startUsageOnlineFlush();
     void this.machineFlockCommandWatcher.start();
     void this.discardLegacySessionCommands();
+  }
+
+  getMemoryRepos(): MemoryRepoService {
+    return this.memoryRepos;
   }
 
   /**
@@ -9184,6 +9475,12 @@ export class MessageHandler {
           machineId: this.machineId,
           manager: this.workspaceDocument,
           readInvocation: (sessionId) => this.readActiveInvocation(sessionId),
+          readActiveAssistantTurnId: (sessionId) => this.store.getTurnId(sessionId),
+          resolveUserDisplayName: (userId) => this.sessionUserResolver.resolveDisplayName(userId),
+          ...(this.botRuntime.getTriggers() ? { botTriggers: this.botRuntime.getTriggers() } : {}),
+          memoryRepos: this.memoryRepos,
+          readSessionMemoryBinding: (sessionId) =>
+            this.sessionManager.getSession(sessionId)?.getMemoryBinding?.(),
           host: localSessionHost,
           wakeOperations: () => {
             void this.operationCoordinator.wake('mcp-handoff');
@@ -9224,6 +9521,12 @@ export class MessageHandler {
               ...(activity ? { activity } : {}),
             };
           },
+          readActiveAssistantTurnId: (sessionId) => this.store.getTurnId(sessionId),
+          resolveUserDisplayName: (userId) => this.sessionUserResolver.resolveDisplayName(userId),
+          ...(this.botRuntime.getTriggers() ? { botTriggers: this.botRuntime.getTriggers() } : {}),
+          memoryRepos: this.memoryRepos,
+          readSessionMemoryBinding: (sessionId) =>
+            this.sessionManager.getSession(sessionId)?.getMemoryBinding?.(),
           withdrawQueuedInput: async (args) => await this.withdrawQueuedInput(args),
           ...localSessionHost,
         },
@@ -10646,6 +10949,15 @@ export class MessageHandler {
           undefined,
           this.memoryProviderHost()
         );
+      case 'machine/memory-repo':
+        if (
+          request.ownerSessionId ||
+          request.workspaceId !== this.workspaceId ||
+          request.machineId !== this.machineId ||
+          request.params.workspaceId !== this.workspaceId
+        )
+          throw new Error('Memory repository scope mismatch');
+        return await this.memoryRepos.handleRpc(request.params, this.userId, signal);
       case 'machine/git-host-control':
         return await handleMachineGitHostControl(request.params, undefined, {
           listLocalProjects: () => this.listRegisteredLocalProjectsForGitHostDiscovery(),
@@ -14566,6 +14878,7 @@ export class MessageHandler {
   async startSessionDispatchWatcher(): Promise<void> {
     await this.sessionDispatchWatcher.start();
     this.operationCoordinator.start();
+    this.botRuntime?.start();
   }
 
   startMachineRpcServer(): void {
@@ -15257,6 +15570,11 @@ export class MessageHandler {
   stopNewIdentityRestoreDispatch(): void {
     this.executionService.stopNewIdentityRestoreExecutions();
     this.sessionDispatchWatcher.stop();
+    void this.botRuntime
+      .stop()
+      .catch((cause) =>
+        this.logger.warn('Identity restore retains Bot runtime shutdown for cleanup', cause)
+      );
     void this.operationCoordinator
       .stop()
       .catch((cause) =>
@@ -15270,6 +15588,7 @@ export class MessageHandler {
     this.agentConfigExchanges?.close();
     await (await this.acpInteractionOwner)?.close();
     this.sessionDispatchWatcher.stop();
+    await this.botRuntime.stop();
     this.executionService.stopCompletionPublication();
     void this.operationCoordinator
       .recoverStop()
@@ -15281,6 +15600,7 @@ export class MessageHandler {
     this.acpInteractionStopping = true;
     this.agentConfigExchanges?.close();
     await (await this.acpInteractionOwner)?.close();
+    await this.botRuntime.stop();
     this.executionService.stopCompletionPublication();
     const inboxShutdown = this.operationCoordinator.recoverStop();
     void inboxShutdown.catch((cause) =>

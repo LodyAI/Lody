@@ -14,10 +14,14 @@ import {
   readToolImageReference,
   readMessageAuthor,
   type AgentSwitchedMeta,
+  type BotProfile,
   type SessionLocalAttachment,
 } from '@lody/shared';
+import { useBotProfileForSession } from '@/hooks/use-workspace-bots-catalog';
 import { AgentRoleProposalNotice } from './agent-role-proposal-notice';
-import type { AgentRoleProposalMeta } from '@lody/shared';
+import { BotCollabRequestCard } from '@/components/bot/bot-collab-request-card';
+import { BotMessageBody } from '@/components/bot/bot-message-body';
+import type { AgentRoleProposalMeta, BotCollabRequestNoticeMeta } from '@lody/shared';
 import {
   ExternalMessageAuthorIdentity,
   formatExternalAuthorOrigin,
@@ -544,6 +548,14 @@ const TRANSITION_COLORS = {
 } as const;
 
 const viewStyles = stylex.create({
+  userBubbleReactionAnchor: {
+    display: 'flex',
+    flexDirection: 'column',
+    alignItems: 'flex-end',
+    width: 'fit-content',
+    minWidth: 0,
+    maxWidth: '100%',
+  },
   userActionTransition: {
     transitionProperty: 'opacity',
     transitionDuration: '150ms',
@@ -2142,7 +2154,7 @@ export const SessionChatActionContext = createContext<{
   forkForEdit?: SessionChatStreamViewProps['onForkLastAssistant'];
 }>({});
 const ForkDraftSourceContext = createContext<string | undefined>(undefined);
-const SessionImagePreviewContext = createContext<{
+export const SessionImagePreviewContext = createContext<{
   openImagePreview: (imageKey: string) => void;
 } | null>(null);
 /** The conversation a tool card belongs to, for the session images its tool saved. */
@@ -2596,7 +2608,6 @@ const ChatItem = memo(function ChatItem({
   emptyState?: React.ReactNode;
 }) {
   if (item.type === 'message') {
-    // Skip empty agent messages entirely so the padding wrapper doesn't cause visual jitter
     const msg = item.message;
     if (msg.role === 'assistant' && !msg.items.length && !(msg.plan && msg.plan.length > 0)) {
       return null;
@@ -3979,6 +3990,8 @@ export const SessionChatStreamView = forwardRef<
     );
     const shouldShowAgentActivityRow =
       shouldShowAgentActivity && liveGroupHeaderRowKey === null && liveStatusRowKey === null;
+    const hasActivityRow = Boolean(shouldShowAgentActivityRow && agentActivityLabel);
+    const isScrollToLatestWorking = Boolean(agentActivityLabel && agentActivityShimmer);
     const leadingRowCount = leadingContent == null ? 0 : 1;
 
     /**
@@ -4042,24 +4055,13 @@ export const SessionChatStreamView = forwardRef<
     );
     const { engineRows, selectableRows } = useRowMetadata(virtualRows);
     const engineRowMeta = useMemo(() => {
-      if (
-        leadingContent == null &&
-        !(shouldShowAgentActivityRow && agentActivityLabel) &&
-        trailingContent == null
-      )
-        return engineRows;
+      if (leadingContent == null && !hasActivityRow && trailingContent == null) return engineRows;
       const meta = engineRows.slice();
       if (leadingContent != null) meta.unshift(LEADING_ENGINE_ROW);
-      if (shouldShowAgentActivityRow && agentActivityLabel) meta.push(AGENT_ACTIVITY_ENGINE_ROW);
+      if (hasActivityRow) meta.push(AGENT_ACTIVITY_ENGINE_ROW);
       if (trailingContent != null) meta.push(TRAILING_ENGINE_ROW);
       return meta;
-    }, [
-      agentActivityLabel,
-      leadingContent,
-      shouldShowAgentActivityRow,
-      trailingContent,
-      engineRows,
-    ]);
+    }, [engineRows, hasActivityRow, leadingContent, trailingContent]);
 
     /**
      * A sent message waiting for its row. The send path learns the turn id
@@ -5130,7 +5132,7 @@ export const SessionChatStreamView = forwardRef<
           </MessageSelectionRow>
         );
       }
-      if (rowIndex === virtualRows.length && shouldShowAgentActivityRow && agentActivityLabel)
+      if (rowIndex === virtualRows.length && hasActivityRow)
         return (
           <div
             key={AGENT_ACTIVITY_ROW_KEY}
@@ -5138,7 +5140,7 @@ export const SessionChatStreamView = forwardRef<
             data-agent-activity-row-spacer=""
           >
             <AgentActivityRow
-              label={agentActivityLabel}
+              label={agentActivityLabel!}
               tone={agentActivityTone}
               shimmer={agentActivityShimmer}
               message={liveAgentActivityMessage}
@@ -5304,7 +5306,7 @@ export const SessionChatStreamView = forwardRef<
                     <ScrollToLatestFab
                       visible={showScrollToLatest && !isSticky && canShowScrollToLatest}
                       isDark={resolvedTheme === 'dark'}
-                      working={Boolean(agentActivityLabel && agentActivityShimmer)}
+                      working={isScrollToLatestWorking}
                       ariaLabel={t('sessions.scrollToLatest')}
                       onClick={scrollToBottom}
                     />
@@ -5462,6 +5464,25 @@ const SystemMessageRowView = ({
   sessionId: SessionId;
   onNavigateSession?: (target: SessionNavigationTarget) => void;
   capacityRetry?: CapacityRetryControl;
+}) => (
+  <SystemMessageRowContent
+    message={message}
+    sessionId={sessionId}
+    onNavigateSession={onNavigateSession}
+    capacityRetry={capacityRetry}
+  />
+);
+
+const SystemMessageRowContent = ({
+  message,
+  sessionId,
+  onNavigateSession,
+  capacityRetry,
+}: {
+  message: SessionHistoryParsed;
+  sessionId: SessionId;
+  onNavigateSession?: (target: SessionNavigationTarget) => void;
+  capacityRetry?: CapacityRetryControl;
 }) => {
   const activitySections = getSessionActivitySections(message, sessionId);
   if (activitySections) {
@@ -5504,6 +5525,11 @@ const SystemMessageRowView = ({
             sessionId={sessionId}
             entryId={message.id}
             itemIndex={itemIndex}
+          />
+        ) : item.type === 'system_notice' && item.name === 'bot_collab_request' && item.meta ? (
+          <BotCollabRequestCard
+            key={`collab-request-${itemIndex}`}
+            meta={item.meta as BotCollabRequestNoticeMeta}
           />
         ) : item.type === 'system_notice' ? (
           <SystemNoticeView
@@ -5930,7 +5956,7 @@ function InlineNoticeDividerRow({
   );
 }
 
-const SystemNoticeView = ({
+export const SystemNoticeView = ({
   notice,
   entryId,
   sessionId,
@@ -6815,12 +6841,23 @@ function getDefaultOpenWorktreeScriptStepIndexes(
 const selectSourceSessionTitle = (session: SessionMeta | null | undefined): string | null =>
   session?.title?.trim() || null;
 
+function useSourceSessionBotProfile(sourceSessionId: SessionId | null): BotProfile | null {
+  const sourceMeta = useAtomValue(
+    sessionMetaAtomFamily(sourceSessionId ? getSessionRoomId(sourceSessionId) : '')
+  );
+  return useBotProfileForSession(sourceMeta, sourceSessionId);
+}
+
 const MessageAuthorSourceLink = memo(function MessageAuthorSourceLink({
   sourceSessionId,
+  displayNameOverride,
+  showSeparator = true,
   isMobile,
   onNavigate,
 }: {
   sourceSessionId: SessionId;
+  displayNameOverride?: string | null;
+  showSeparator?: boolean;
   isMobile: boolean;
   onNavigate: (target: SessionNavigationTarget) => void;
 }) {
@@ -6835,14 +6872,17 @@ const MessageAuthorSourceLink = memo(function MessageAuthorSourceLink({
   );
   const sourceTitle = useAtomValue(titleAtom);
   const openSourceLabel = t('sessions.messageAuthor.source', 'Open source conversation');
-  const displayLabel = sourceTitle ?? openSourceLabel;
-  const accessibleLabel = sourceTitle ? `${openSourceLabel}: ${sourceTitle}` : openSourceLabel;
+  const resolvedName = displayNameOverride?.trim() || sourceTitle;
+  const displayLabel = resolvedName ?? openSourceLabel;
+  const accessibleLabel = resolvedName ? `${openSourceLabel}: ${resolvedName}` : openSourceLabel;
 
   return (
     <>
-      <span {...stylex.props(conversationSurface.metadataSeparator)} aria-hidden="true">
-        ·
-      </span>
+      {showSeparator ? (
+        <span {...stylex.props(conversationSurface.metadataSeparator)} aria-hidden="true">
+          ·
+        </span>
+      ) : null}
       <button
         type="button"
         {...stylex.props(
@@ -6884,10 +6924,19 @@ export function UserMessageAuthorSlot({
   const sessionLinkNavigate = useSessionLinkNavigator();
   const navigateSourceSession = onNavigateSession ?? sessionLinkNavigate ?? undefined;
   const parsedAuthor = readMessageAuthor(author);
+  const agentSourceSessionId =
+    parsedAuthor?.kind === 'agent' && parsedAuthor.sessionId
+      ? (parsedAuthor.sessionId as SessionId)
+      : null;
+  const sourceBotProfile = useSourceSessionBotProfile(agentSourceSessionId);
   return (
     <div {...stylex.props(conversationSurface.author)}>
       {parsedAuthor?.kind === 'agent' ? (
-        <MessageAuthorIdentity author={parsedAuthor} onNavigateSession={navigateSourceSession} />
+        <MessageAuthorIdentity
+          author={parsedAuthor}
+          botProfile={sourceBotProfile}
+          onNavigateSession={navigateSourceSession}
+        />
       ) : parsedAuthor?.kind === 'external' ? (
         <ExternalMessageAuthorIdentity author={parsedAuthor} />
       ) : isHumanOrLegacyMessageAuthor(author) ? (
@@ -6920,9 +6969,35 @@ export function UserMessageMetadataAuthor({
     parsedAuthor?.kind === 'agent' && parsedAuthor.sessionId && parsedAuthor.sessionId !== sessionId
       ? (parsedAuthor.sessionId as SessionId)
       : null;
+  const agentSourceSessionId =
+    parsedAuthor?.kind === 'agent' && parsedAuthor.sessionId
+      ? (parsedAuthor.sessionId as SessionId)
+      : null;
+  const sourceBotProfile = useSourceSessionBotProfile(agentSourceSessionId);
   const senderDisplayName = resolveSenderDisplayName(user);
 
   if (parsedAuthor?.kind === 'agent') {
+    if (sourceBotProfile) {
+      if (sourceSessionId && navigateSourceSession) {
+        return (
+          <MessageAuthorSourceLink
+            sourceSessionId={sourceSessionId}
+            displayNameOverride={sourceBotProfile.name}
+            showSeparator={false}
+            isMobile={isMobile}
+            onNavigate={navigateSourceSession}
+          />
+        );
+      }
+      return (
+        <span
+          {...stylex.props(conversationSurface.metadataSenderName)}
+          title={sourceBotProfile.name}
+        >
+          {sourceBotProfile.name}
+        </span>
+      );
+    }
     const agentLabel = parsedAuthor.role?.name ?? parsedAuthor.name;
     return (
       <>
@@ -7337,8 +7412,6 @@ const UserMessageRowView = ({
             </div>
           </div>
         </div>
-        {/* While editing, the row's own actions (edit/pin/copy) would compete with
-            the editor's Cancel / Save & resend — hide them until it closes. */}
         {(hasTextContent || copyContext) && !isEditing ? (
           <div
             {...stylex.props(
@@ -9530,11 +9603,7 @@ const AssistantChatItem = memo(function AssistantChatItem({
     </>
   );
 
-  // Progress prose keeps its reading gap even inside expanded work. Only
-  // individual activity details share the compact tool-row pitch.
   const turnSiblingGap = conversationSurface.proseRow;
-  /* Surfaces need more separation than prose, whose leading already supplies
-     part of the visual gap. Keep both gaps in the conversation token group. */
   const cardSiblingGap = conversationSurface.surfaceRow;
   const verticalClass = (() => {
     switch (content.kind) {
@@ -9758,11 +9827,13 @@ export const UserChatBubble = ({
    * so they must stay visible above the editor instead of silently disappearing.
    */
   variant = 'full',
+  reactionBadge,
 }: {
   message: Pick<SessionHistoryParsed, 'id' | 'items'>;
   sessionId: SessionId;
   conversationFontSize: ConversationFontSize;
   variant?: 'full' | 'attachments';
+  reactionBadge?: ReactNode;
 }) => {
   const { t } = useTranslation();
   const stableItems = useSelectionStableValue(message.items);
@@ -9989,10 +10060,23 @@ export const UserChatBubble = ({
     );
   }
 
+  const allGroups = [...attachmentGroups, ...textGroups];
+  const lastGroupIndex = allGroups.length - 1;
+
   return (
     <div {...stylex.props(conversationSurface.attachments)} data-text-selectable>
-      {attachmentGroups.map(renderGroup)}
-      {textGroups.map(renderGroup)}
+      {allGroups.map((group, index) => {
+        const rendered = renderGroup(group);
+        if (!reactionBadge || index !== lastGroupIndex) {
+          return rendered;
+        }
+        return (
+          <div key={group.key} {...stylex.props(viewStyles.userBubbleReactionAnchor)}>
+            {rendered}
+            {reactionBadge}
+          </div>
+        );
+      })}
       {inlinePreviewImageEntry ? (
         <ImagePreviewDialog
           open
@@ -10146,7 +10230,20 @@ const renderAssistantContent = (
         </PluginTool>
       );
     case 'available_commands':
+    case 'bot_status':
+    case 'bot_reaction':
       return null;
+    case 'bot_message':
+      return (
+        <BotMessageBody
+          content={content}
+          sessionId={sessionId}
+          messageId={messageId}
+          itemIndex={itemIndex}
+          size={conversationFontSize}
+          onFilePathClick={options?.onFilePathClick}
+        />
+      );
     // A warning/failure the stream folded back onto its emitting turn. Only the
     // agent's own notices arrive here; `buildChatStreamItems` leaves every other
     // kind on its own system row, where `SystemMessageItems` renders it.
@@ -10252,7 +10349,7 @@ function useImageBlobUrls(
   return blobUrls;
 }
 
-const ImagePreviewDialog = ({
+export const ImagePreviewDialog = ({
   open,
   onOpenChange,
   activeImageKey,
@@ -11167,7 +11264,19 @@ const renderUserContent = (
         </div>
       );
     case 'available_commands':
+    case 'bot_status':
+    case 'bot_reaction':
       return null;
+    case 'bot_message':
+      return (
+        <BotMessageBody
+          content={content}
+          sessionId={sessionId}
+          messageId={options.messageId}
+          itemIndex={options.itemIndex}
+          size={options.conversationFontSize}
+        />
+      );
     default:
       return null;
   }

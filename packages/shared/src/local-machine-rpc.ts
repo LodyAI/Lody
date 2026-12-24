@@ -37,6 +37,7 @@ import { SessionFileRootIdSchema } from './project-path';
 import { FileDownloadRequestSchema, FileDownloadResponseSchema } from './file-download';
 import { ProjectLocalMemberProbeSchema } from './workspace-project';
 import { MemoryProviderRequestSchema, MemoryProviderResponseSchema } from './memory-provider';
+import { MachineMemoryRepoRequestSchema, MachineMemoryRepoResponseSchema } from './memory-repo';
 import { AgentConfigRpcParamsSchema, AgentConfigRpcResultSchema } from './agent-config-control';
 import {
   MachineGitHostControlOperationSchema,
@@ -1416,6 +1417,10 @@ export const LocalMachineRpcRequestSchema = z.discriminatedUnion('method', [
     params: MemoryProviderRequestSchema,
   }).strict(),
   BaseLocalMachineRpcRequestSchema.extend({
+    method: z.literal('machine/memory-repo'),
+    params: MachineMemoryRepoRequestSchema,
+  }).strict(),
+  BaseLocalMachineRpcRequestSchema.extend({
     method: z.literal('machine/git-host-control'),
     params: MachineGitHostControlOperationSchema,
   }).strict(),
@@ -1599,6 +1604,7 @@ export const LocalMachineRpcResultSchema = z.union([
   ProjectProbeLocalMemberResultSchema,
   LocalProjectListBranchesRpcResponseSchema,
   MemoryProviderResponseSchema,
+  MachineMemoryRepoResponseSchema,
   MachineGitHostControlResultSchema,
   IosSimulatorResponseSchema,
   AndroidEmulatorResponseSchema,

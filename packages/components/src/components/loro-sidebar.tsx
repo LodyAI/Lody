@@ -60,6 +60,8 @@ import { commands, type ShortcutCommandId } from '@/lib/commands';
 import { setCommandPaletteOpen } from '@/lib/commands/palette-state';
 import { Menu } from '@/ui/menu';
 import { ScrollArea } from '@lody/ui/scroll-area';
+import { BotSidebarAvatar } from '@/components/bot/lody-bot-icon';
+import { LodyBotIcon } from '@/components/bot/bot-icon-svg';
 import {
   AppWindow,
   Archive,
@@ -273,6 +275,25 @@ const shellStyles = stylex.create({
     flexShrink: 0,
     fontVariantNumeric: 'tabular-nums',
     color: themeColors.mutedForeground,
+  },
+  /** Right-aligned circular unread badge on navigation rows (e.g. Bot). */
+  navUnreadBadge: {
+    marginLeft: 'auto',
+    flexShrink: 0,
+    display: 'inline-flex',
+    alignItems: 'center',
+    justifyContent: 'center',
+    minWidth: '18px',
+    height: '18px',
+    paddingInline: '5px',
+    borderRadius: themeRadius.full,
+    backgroundColor: themeColors.primary,
+    color: themeColors.primaryForeground,
+    fontSize: '11px',
+    fontWeight: themeFontWeight.semibold,
+    lineHeight: 1,
+    fontVariantNumeric: 'tabular-nums',
+    userSelect: 'none',
   },
   /** The sidebar's own plane. */
   shell: {
@@ -549,7 +570,7 @@ const shellStyles = stylex.create({
   pinnedBottom: { paddingBottom: themeSpace[1] },
 });
 
-export type LoroSidebarNavKey = 'home' | 'archive' | 'schedules' | 'today' | 'prs';
+export type LoroSidebarNavKey = 'home' | 'bot' | 'archive' | 'schedules' | 'today' | 'prs';
 
 export type LoroSidebarChatScope = 'my' | 'team';
 export type LoroSidebarOrganizeMode = SidebarOrganizeMode;
@@ -655,6 +676,16 @@ export interface LoroSidebarProps {
   activeNav?: LoroSidebarNavKey | null;
 
   topContent?: ReactNode;
+  /** Trailing attention badge count on the standalone Bot nav entry. */
+  botBadge?: number;
+  /** Whether the user has completed Bot onboarding in this workspace. */
+  hasBot?: boolean;
+  /** User-chosen name of their Bot; replaces "Bot" in the sidebar once created. */
+  botName?: string | null;
+  /** Optional custom circular avatar URL/data URL for the user's Bot. */
+  botAvatarUrl?: string | null;
+  /** Collapsible specialist Bots section rendered at the top of the scrolling list. */
+  specialistBotsSlot?: ReactNode;
   /** The filter trigger element rendered in-flow on the first visible section
       header. Caller-owned so its open state survives remounting between slots. */
   desktopFilterAction?: ReactNode;
@@ -807,6 +838,8 @@ export interface LoroSidebarProps {
   onInviteClicked?: () => void;
   onLinkRepoClicked?: () => void;
   onHomeClicked?: () => void;
+  /** Opens the workspace's standalone Bot main interface. */
+  onBotClicked?: () => void;
   onArchiveClicked?: () => void;
   /** Shows the Schedules entry; absent where there is nowhere to go. */
   onSchedulesClicked?: () => void;
@@ -1200,6 +1233,7 @@ export function NavButton({
   icon,
   onClick,
   action,
+  badge,
   shortcut,
 }: {
   active: boolean;
@@ -1207,6 +1241,8 @@ export function NavButton({
   label: ReactNode;
   icon: ReactNode;
   onClick?: () => void;
+  /** Unread/attention count badge rendered next to the label. */
+  badge?: number;
   /**
    * The row's command binding (registry syntax), shown as key caps at the row's
    * end while it is hovered or focused, so the resting sidebar stays quiet.
@@ -1264,6 +1300,11 @@ export function NavButton({
           {icon}
         </span>
         <span {...stylex.props(shellStyles.navLabel)}>{label}</span>
+        {badge !== undefined && badge > 0 ? (
+          <span data-nav-unread-badge="" {...stylex.props(shellStyles.navUnreadBadge)}>
+            {badge > 99 ? '99+' : badge}
+          </span>
+        ) : null}
         {shortcut && !isMobile ? <NavShortcut binding={shortcut} selected={active} /> : null}
       </button>
       {action ? <span {...stylex.props(shellStyles.navAction)}>{action}</span> : null}
@@ -1310,6 +1351,11 @@ export const LoroSidebar = memo(function LoroSidebar({
   maxWidth = MAX_DESKTOP_SIDEBAR_WIDTH,
   activeNav = null,
   topContent,
+  botBadge,
+  hasBot = false,
+  botName,
+  botAvatarUrl,
+  specialistBotsSlot,
   desktopFilterAction,
   desktopFilterBar,
   onFilterShortcut,
@@ -1374,6 +1420,7 @@ export const LoroSidebar = memo(function LoroSidebar({
   onInviteClicked,
   onLinkRepoClicked,
   onHomeClicked,
+  onBotClicked,
   onArchiveClicked,
   onSchedulesClicked,
   onTodayClicked,
@@ -2120,6 +2167,22 @@ export const LoroSidebar = memo(function LoroSidebar({
             onClick={onHomeClicked}
             shortcut={newChatBinding}
           />
+          {onBotClicked ? (
+            <NavButton
+              active={activeNav === 'bot'}
+              isMobile={isMobile}
+              label={hasBot && botName?.trim() ? botName.trim() : t('bot.nav', 'Bot')}
+              icon={
+                hasBot ? (
+                  <BotSidebarAvatar avatarUrl={botAvatarUrl} active={activeNav === 'bot'} />
+                ) : (
+                  <LodyBotIcon {...stylex.props(shellStyles.glyph16)} strokeWidth={1.5} />
+                )
+              }
+              badge={botBadge && botBadge > 0 ? botBadge : undefined}
+              onClick={onBotClicked}
+            />
+          ) : null}
           {onTodayClicked && !isMobile ? (
             <NavButton
               active={activeNav === 'today'}
@@ -2182,6 +2245,7 @@ export const LoroSidebar = memo(function LoroSidebar({
           }
         >
           <div {...stylex.props(shellStyles.relative)}>
+            {specialistBotsSlot}
             <PluginSidebar
               workspaceId={currentWorkspaceId}
               activeSessionId={updatedSelectedItemId ?? sessionListProps?.selectedSessionId}

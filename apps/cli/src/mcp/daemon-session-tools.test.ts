@@ -13,6 +13,7 @@ import { LoroRepo } from 'loro-repo';
 import { makePromiseRepoNetwork } from '@/lib/loro/promise-repo-network.test-support';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import {
+  BOT_CARD_DISMISSED_ACTION_ID,
   getSessionRoomId,
   getMachineFlockDocId,
   getMachineRoomId,
@@ -24,18 +25,24 @@ import {
   getProjectMcpKey,
   workspaceFlockKeys,
   listWorkspaceAgentRoles,
+  readWorkspaceBotRequestsFromFlock,
   readWorkspaceFlockRowsFromFlock,
   readMachineFlockRowsFromFlock,
   SessionStatusFactory,
+  WORKSPACE_BOT_VERSION,
+  derivePrimaryBotId,
   writeWorkspaceAgentRoleToFlock,
+  writeWorkspaceBotToFlock,
   writeWorkspaceMcpServerToFlock,
   type AgentConfigId,
   type AgentRoleId,
+  type BotId,
   type LocalProjectId,
   type MachineId,
   type McpServerId,
   type SessionId,
   type SessionMeta,
+  type WorkspaceBot,
   type WorkspaceId,
 } from '@lody/shared';
 import { bindTestPresenceApplication } from '../../tests/presence-application-fixture';
@@ -47,6 +54,7 @@ import { createResourceDiscovery } from '@/lib/resource-discovery-runtime';
 import { waitForMcpCatalogBaseline } from '@/lib/workspace-mcp-store';
 import { loadSessionMcpCatalog } from '@/agent/session-mcp-resolver';
 import { LodyOperationStore, getLodyOperationStorePath } from '@/orchestration/operation-store';
+import { resolveBotPromptReplyHeader } from '@/bot/bot-reply-context';
 import { createSessionBackend } from '@/session/session-backend';
 import { LocalControlHandler } from '@/lib/local-control-handler';
 import { LoroDocumentManager, SessionDocument, TRANSIENT_DOC_ROOM_RETAIN_MS } from '@/lib/loro/doc';
@@ -59,6 +67,15 @@ import {
   type DaemonWorkspaceAccess,
 } from '@/lib/session-command-environment';
 import type { Logger } from '@/utils/logger';
+import {
+  MEMORY_DELETE_TOOL_NAME,
+  MEMORY_LIST_TOOL_NAME,
+  MEMORY_MOVE_TOOL_NAME,
+  MEMORY_READ_TOOL_NAME,
+  MEMORY_SEARCH_TOOL_NAME,
+  MEMORY_WRITE_TOOL_NAME,
+} from '@/bot/bot-tools-policy';
+import { MemoryRepoService } from '@/memory';
 import { executeDaemonSessionTool } from './daemon-session-tools';
 import { buildLodyMcpServer, runWithMcpSessionContext } from './lody-mcp-server';
 
@@ -3061,6 +3078,727 @@ describe('daemon-hosted Session tools in the cloud composition', () => {
     ).rejects.toThrow('Session tool requires an active Turn');
   });
 
+  type BotToolsOption = NonNullable<Parameters<typeof buildLodyMcpServer>[0]>['botTools'];
+
+  const listToolsFor = async (botTools?: BotToolsOption): Promise<string[]> => {
+    const server = buildLodyMcpServer(botTools ? { botTools } : undefined);
+    const client = new Client({ name: `mcp-test-${botTools ?? 'none'}`, version: '1' });
+    const [clientTransport, serverTransport] = InMemoryTransport.createLinkedPair();
+    try {
+      await server.connect(serverTransport);
+      await client.connect(clientTransport);
+      return (await client.listTools()).tools.map((tool) => tool.name);
+    } finally {
+      await client.close();
+      await server.close();
+    }
+  };
+
+  const call = (
+    tool: string,
+    args: Record<string, unknown>,
+    targetDaemon: DaemonWorkspace = daemon,
+    targetSessionId: SessionId = sessionId
+  ) =>
+    runWithDaemonWorkspace(targetDaemon, () =>
+      executeDaemonSessionTool({ ...context(), sessionId: targetSessionId }, tool, args)
+    );
+
+  const parseToolJson = (result: Awaited<ReturnType<typeof call>>) =>
+    JSON.parse((result.content[0] as { text?: string } | undefined)?.text ?? '{}');
+
+  const makeBot = (
+    overrides: Partial<WorkspaceBot> & Pick<WorkspaceBot, 'id' | 'name' | 'activeSessionId'>
+  ): WorkspaceBot => ({
+    v: WORKSPACE_BOT_VERSION,
+    ownerUserId,
+    kind: 'specialist',
+    visibility: 'private',
+    machineId,
+    isArchived: false,
+    createdAt: Date.parse('2026-12-01T00:00:00.000Z'),
+    updatedAt: Date.parse('2026-12-01T00:00:00.000Z'),
+    revision: 1,
+    ...overrides,
+  });
+
+  const stubOwnerAccess = (sourceTurnId: string, cliType: 'builtin' | 'custom' = 'builtin') => {
+    vi.spyOn(commandRuntime, 'getAuthContextOrThrow').mockImplementation(createAuth);
+    vi.spyOn(commandRuntime, 'resolveWorkspaceOrThrow').mockResolvedValue({
+      id: workspaceId,
+      name: 'Synthetic',
+      slug: 'synthetic',
+      role: 'owner',
+    });
+    vi.spyOn(manager, 'syncMetaOrThrow').mockResolvedValue();
+    vi.spyOn(manager, 'waitUntilMetaSynced').mockResolvedValue(true);
+    daemon.readInvocation = (id) => ({
+      type: 'session/active-invocation-context',
+      active: true,
+      sessionId: id,
+      requesterUserId: ownerUserId,
+      sourceTurnId,
+      inputConfig: { cliType, agentType: 'claude' },
+    });
+    daemon.readAccess = () => ({
+      status: 'authorized',
+      workspace: { id: workspaceId, name: 'Synthetic', slug: 'synthetic', role: 'owner' },
+    });
+  };
+
+  describe('Bot MCP tools, threading, cards, and work items', () => {
+    const enableCoordinator = async () => {
+      await manager.repo.upsertDocMeta(getSessionRoomId(sessionId), { bot: { version: 1 } });
+      const baseReadInvocation = daemon.readInvocation;
+      daemon.readInvocation = (id) => ({
+        ...baseReadInvocation(id),
+        requesterUserId: ownerUserId,
+      });
+      const sessionDoc = await manager.getOrCreateSessionDoc(sessionId);
+      const backend = await createSessionBackend(sessionDoc);
+      const withTurn = (turnId: string): DaemonWorkspace => ({
+        ...daemon,
+        readActiveAssistantTurnId: () => turnId,
+      });
+      return { sessionDoc, backend, withTurn };
+    };
+
+    const appendPlainUserTurn = (
+      backend: Awaited<ReturnType<typeof createSessionBackend>>,
+      id: string,
+      text: string,
+      timestampMs: number
+    ) =>
+      backend.appendHistoryTurn({
+        id,
+        role: 'user',
+        timestamp: new Date(timestampMs).toISOString(),
+        inputConfig: {
+          prompt: text,
+          inputBlocks: [{ type: 'text', text }],
+          cliType: 'builtin',
+          agentType: 'claude',
+        },
+        items: [{ type: 'text', text }],
+      });
+
+    it('exposes Bot MCP tools strictly according to session exposure level', async () => {
+      const cases: Array<{
+        exposure?: BotToolsOption;
+        include: string[];
+        exclude: string[];
+      }> = [
+        {
+          exposure: undefined,
+          include: [],
+          exclude: [
+            'lody_bot_send_message',
+            'lody_bot_set_status',
+            'lody_bot_react',
+            'lody_bot_work_item',
+            'lody_bot_trigger',
+            'lody_bot_request',
+          ],
+        },
+        {
+          exposure: 'owner_primary',
+          include: [
+            'lody_bot_send_message',
+            'lody_bot_set_status',
+            'lody_bot_react',
+            'lody_bot_work_item',
+            'lody_bot_trigger',
+            'lody_bot_request',
+          ],
+          exclude: [],
+        },
+        {
+          exposure: 'owner_specialist',
+          include: [
+            'lody_bot_send_message',
+            'lody_bot_set_status',
+            'lody_bot_react',
+            'lody_bot_work_item',
+            'lody_bot_trigger',
+          ],
+          exclude: ['lody_bot_request'],
+        },
+        {
+          exposure: 'member',
+          include: [
+            'lody_bot_send_message',
+            'lody_bot_set_status',
+            'lody_bot_react',
+            'lody_bot_work_item',
+          ],
+          exclude: ['lody_bot_trigger', 'lody_bot_request'],
+        },
+        {
+          exposure: 'trigger',
+          include: ['lody_bot_send_message', 'lody_bot_work_item'],
+          exclude: [
+            'lody_bot_set_status',
+            'lody_bot_react',
+            'lody_bot_trigger',
+            'lody_bot_request',
+          ],
+        },
+        {
+          exposure: 'channel',
+          include: ['lody_bot_send_message', 'lody_bot_work_item', 'lody_session_create'],
+          exclude: [
+            'lody_bot_set_status',
+            'lody_bot_react',
+            'lody_bot_trigger',
+            'lody_bot_request',
+          ],
+        },
+      ];
+      for (const entry of cases) {
+        const tools = await listToolsFor(entry.exposure);
+        for (const name of entry.include) expect(tools).toContain(name);
+        for (const name of entry.exclude) expect(tools).not.toContain(name);
+      }
+      expect((await listToolsFor('collab_request')).sort()).toEqual([
+        'lody_catalog',
+        'lody_help',
+        'lody_session_history',
+        'lody_session_list',
+        'lody_session_status_many',
+        'lody_today',
+      ]);
+    });
+
+    it('enforces the IPC gate and publishes bubbles, live status, and default reaction only inside an open coordinator turn', async () => {
+      await expect(
+        call('lody_bot_send_message', { markdown: 'Should not publish' })
+      ).rejects.toThrow(
+        'Tool "lody_bot_send_message" is not permitted in this session context (none)'
+      );
+
+      const { backend, withTurn } = await enableCoordinator();
+      const withoutTurn = await call('lody_bot_send_message', {
+        markdown: 'Before assistant opens',
+      });
+      expect(withoutTurn.isError).toBe(true);
+      expect(JSON.stringify(withoutTurn.content)).toContain('No open assistant turn');
+
+      await backend.openAssistantTurn({
+        turnId: 'coord-turn-1',
+        userTurnId: 'synthetic-turn',
+        timestamp: new Date(1_700_000_000_000).toISOString(),
+      });
+      const coordDaemon = withTurn('coord-turn-1');
+
+      expect(
+        (await call('lody_bot_set_status', { status: '正在查找合适的 Role…' }, coordDaemon)).isError
+      ).not.toBe(true);
+      expect(
+        (
+          await call(
+            'lody_bot_send_message',
+            { markdown: '我先查看一下可用的 Role，马上把任务派出去。' },
+            coordDaemon
+          )
+        ).isError
+      ).not.toBe(true);
+      expect(
+        (await call('lody_bot_set_status', { status: '正在创建子会话…' }, coordDaemon)).isError
+      ).not.toBe(true);
+      expect(
+        (
+          await call(
+            'lody_bot_send_message',
+            { markdown: '已交给 **天才程序员** 处理。' },
+            coordDaemon
+          )
+        ).isError
+      ).not.toBe(true);
+
+      const storedTurn = await backend.readTurn('coord-turn-1');
+      if (storedTurn.state !== 'ready') throw new Error('Expected ready turn');
+      expect(storedTurn.turn.items).toEqual([
+        {
+          type: 'bot_message',
+          id: expect.any(String),
+          body: '我先查看一下可用的 Role，马上把任务派出去。',
+          createdAt: expect.any(Number),
+        },
+        {
+          type: 'bot_status',
+          status: '正在创建子会话…',
+          updatedAt: expect.any(Number),
+        },
+        {
+          type: 'bot_message',
+          id: expect.any(String),
+          body: '已交给 **天才程序员** 处理。',
+          createdAt: expect.any(Number),
+        },
+      ]);
+
+      await call('lody_bot_set_status', { status: '' }, coordDaemon);
+      expect((await call('lody_bot_react', {}, coordDaemon)).isError).not.toBe(true);
+      const afterClear = await backend.readTurn('coord-turn-1');
+      if (afterClear.state !== 'ready') throw new Error('Expected ready turn');
+      expect(afterClear.turn.items).toHaveLength(3);
+      expect(afterClear.turn.items?.at(-1)).toEqual({
+        type: 'bot_reaction',
+        emoji: '🫡',
+        createdAt: expect.any(Number),
+      });
+    });
+
+    it('resolves reply headers, inherits or switches thread roots, and normalizes action cards', async () => {
+      const { backend, withTurn } = await enableCoordinator();
+      await backend.appendHistoryTurn({
+        id: 'assistant:user-open-turn',
+        userTurnId: 'user-open-turn',
+        role: 'assistant',
+        timestamp: '2026-11-20T00:01:00.000Z',
+        finished: true,
+        items: [
+          {
+            type: 'bot_message',
+            id: 'bubble-ask',
+            body: '需要你决定：[迁移任务](lody://session/child-e2ee-share) 的旧链接保留多久？',
+            linkedSessionIds: ['child-e2ee-share' as SessionId],
+          },
+          {
+            type: 'bot_message',
+            id: 'bubble-other',
+            body: '另一项[分页测试](lody://session/child-pagination)也在跑。',
+          },
+        ],
+      });
+      await backend.appendHistoryTurn({
+        id: 'user-reply-turn',
+        role: 'user',
+        timestamp: '2026-11-20T00:02:00.000Z',
+        threadRoots: 'bubble:assistant:user-open-turn:bubble-ask',
+        inputConfig: {
+          prompt: '保留 7 天即可',
+          inputBlocks: [{ type: 'text', text: '保留 7 天即可' }],
+          cliType: 'builtin',
+          agentType: 'claude',
+          replyTo: {
+            target: {
+              kind: 'bot_bubble',
+              turnId: 'assistant:user-open-turn',
+              bubbleId: 'bubble-ask',
+            },
+            threadRootId: 'bubble:assistant:user-open-turn:bubble-ask',
+            author: 'bot',
+            previewText: '需要你决定：迁移任务 的旧链接保留多久？',
+          },
+        },
+        items: [{ type: 'text', text: '保留 7 天即可' }],
+      });
+
+      const replyHeader = await resolveBotPromptReplyHeader({
+        history: backend.history,
+        workspaceId,
+        userTurnId: 'user-reply-turn',
+      });
+      expect(replyHeader).toContain(
+        '<reply_context thread_id="bubble:assistant:user-open-turn:bubble-ask"'
+      );
+      expect(replyHeader).toContain('replied_author="bot"');
+      expect(replyHeader).toContain('related_sessions="lody://session/child-e2ee-share?workspace=');
+      expect(replyHeader).toContain('旧链接保留多久？');
+
+      await backend.openAssistantTurn({
+        turnId: 'assistant:user-reply-turn',
+        userTurnId: 'user-reply-turn',
+        timestamp: '2026-11-20T00:02:01.000Z',
+      });
+      const replyDaemon = withTurn('assistant:user-reply-turn');
+
+      expect(
+        (
+          await call(
+            'lody_bot_send_message',
+            { markdown: '好，这就转告 [迁移任务](lody://session/child-e2ee-share) 按 7 天实现。' },
+            replyDaemon
+          )
+        ).isError
+      ).not.toBe(true);
+      expect(
+        (
+          await call(
+            'lody_bot_send_message',
+            {
+              markdown: '顺便汇报：分页测试已经全绿了。',
+              threadId: 'bubble:assistant:user-open-turn:bubble-other',
+              card: {
+                title: '分页后续操作',
+                actions: [
+                  {
+                    label: '让分页会话直接提 PR',
+                    tone: 'primary',
+                    intent: {
+                      kind: 'session_dispatch',
+                      sessionId: 'lody://session/child-pagination?workspace=ws',
+                      prompt: '请提交分支并创建 PR',
+                      mode: 'send',
+                    },
+                  },
+                  {
+                    id: 'custom-followup',
+                    label: '再补一组压测',
+                    intent: {
+                      kind: 'bot_prompt',
+                      prompt: '顺便派一个压测 Role 验证分页性能',
+                      mode: 'send',
+                    },
+                  },
+                ],
+              },
+            },
+            replyDaemon
+          )
+        ).isError
+      ).not.toBe(true);
+
+      const storedReplyTurn = await backend.readTurn('assistant:user-reply-turn');
+      if (storedReplyTurn.state !== 'ready') throw new Error('Expected ready reply turn');
+      expect(storedReplyTurn.turn.threadRoots).toBe(
+        'bubble:assistant:user-open-turn:bubble-ask\nbubble:assistant:user-open-turn:bubble-other'
+      );
+      expect(storedReplyTurn.turn.items).toEqual([
+        {
+          type: 'bot_message',
+          id: expect.any(String),
+          body: '好，这就转告 [迁移任务](lody://session/child-e2ee-share) 按 7 天实现。',
+          replyTo: {
+            target: { kind: 'user_turn', turnId: 'user-reply-turn' },
+            threadRootId: 'bubble:assistant:user-open-turn:bubble-ask',
+            author: 'user',
+            previewText: '保留 7 天即可',
+          },
+          linkedSessionIds: ['child-e2ee-share'],
+          createdAt: expect.any(Number),
+        },
+        {
+          type: 'bot_message',
+          id: expect.any(String),
+          body: '顺便汇报：分页测试已经全绿了。',
+          replyTo: {
+            target: {
+              kind: 'bot_bubble',
+              turnId: 'assistant:user-open-turn',
+              bubbleId: 'bubble-other',
+            },
+            threadRootId: 'bubble:assistant:user-open-turn:bubble-other',
+            author: 'bot',
+            previewText: '另一项分页测试也在跑。',
+          },
+          linkedSessionIds: ['child-pagination'],
+          card: {
+            title: '分页后续操作',
+            actions: [
+              {
+                id: 'card-act-1',
+                label: '让分页会话直接提 PR',
+                tone: 'primary',
+                source: 'agent',
+                intent: {
+                  kind: 'session_dispatch',
+                  sessionId: 'child-pagination',
+                  prompt: '请提交分支并创建 PR',
+                  mode: 'send',
+                },
+              },
+              {
+                id: 'custom-followup',
+                label: '再补一组压测',
+                source: 'agent',
+                intent: {
+                  kind: 'bot_prompt',
+                  prompt: '顺便派一个压测 Role 验证分页性能',
+                  mode: 'send',
+                },
+              },
+            ],
+          },
+          createdAt: expect.any(Number),
+        },
+      ]);
+    });
+
+    it('injects implicit related_card_context for standalone cards until dismissed', async () => {
+      const { backend, withTurn } = await enableCoordinator();
+      await backend.openAssistantTurn({
+        turnId: 'assistant:user-card-turn',
+        userTurnId: 'user-card-turn',
+        timestamp: new Date(1_700_000_005_000).toISOString(),
+      });
+      const standaloneCardResult = await call(
+        'lody_bot_send_message',
+        {
+          card: {
+            kind: 'next_step',
+            title: '排查已完成，下一步如何推进？',
+            summary: '根因已由 [审核员](lody://session/child-audit?workspace=ws) 独立复现确认。',
+            actions: [
+              {
+                label: '让天才程序员修复并创建 PR',
+                description: '继续复用排查会话完成修复、回归测试与 PR 创建。',
+                tone: 'primary',
+                intent: {
+                  kind: 'session_dispatch',
+                  sessionId: 'lody://session/child-ios-fix?workspace=ws',
+                  prompt: '请修复该配置同步缺陷并创建 PR',
+                  mode: 'send',
+                },
+              },
+            ],
+          },
+        },
+        withTurn('assistant:user-card-turn')
+      );
+      expect(standaloneCardResult.isError).not.toBe(true);
+      expect(parseToolJson(standaloneCardResult)).toMatchObject({
+        ok: true,
+        hasCard: true,
+        actionCount: 1,
+      });
+
+      const stored = await backend.readTurn('assistant:user-card-turn');
+      if (stored.state !== 'ready') throw new Error('Expected ready turn');
+      expect(stored.turn.items?.[0]).toMatchObject({
+        type: 'bot_message',
+        body: '',
+        linkedSessionIds: ['child-audit', 'child-ios-fix'],
+        card: {
+          kind: 'next_step',
+          title: '排查已完成，下一步如何推进？',
+          actions: [{ id: 'card-act-1', source: 'agent', intent: { sessionId: 'child-ios-fix' } }],
+        },
+      });
+
+      await appendPlainUserTurn(
+        backend,
+        'user-plain-followup',
+        '排查结果我看过了，先别急着提 PR，让它补一个真机模拟器验证再说',
+        1_700_000_006_000
+      );
+      const implicitCardHeader = await resolveBotPromptReplyHeader({
+        history: backend.history,
+        workspaceId,
+        userTurnId: 'user-plain-followup',
+        isCoordinator: true,
+      });
+      expect(implicitCardHeader).toContain('<related_card_context');
+      expect(implicitCardHeader).toContain('排查已完成，下一步如何推进？');
+      expect(implicitCardHeader).toContain('child-ios-fix');
+
+      const cardItem = stored.turn.items?.[0] as { id: string };
+      const dismissRes = await backend.applyHistoryAction({
+        kind: 'bot-action-resolved',
+        turnId: 'assistant:user-card-turn',
+        bubbleId: cardItem.id,
+        actionId: BOT_CARD_DISMISSED_ACTION_ID,
+        resolution: { status: 'dismissed', resolvedAt: 1_700_000_007_000 },
+      });
+      expect(dismissRes.matched).toBe(true);
+
+      await appendPlainUserTurn(
+        backend,
+        'user-after-card-dismiss',
+        '另外帮忙开一个新任务整理发布说明',
+        1_700_000_008_000
+      );
+      expect(
+        await resolveBotPromptReplyHeader({
+          history: backend.history,
+          workspaceId,
+          userTurnId: 'user-after-card-dismiss',
+          isCoordinator: true,
+        })
+      ).toBeUndefined();
+    });
+
+    it('groups owned sessions into work items, rejects foreign sessions, and invalidates stale card snapshots', async () => {
+      const { sessionDoc, backend, withTurn } = await enableCoordinator();
+      const implSessionId = 'child-impl-group' as SessionId;
+      const reviewSessionId = 'child-review-group' as SessionId;
+      const foreignSessionId = 'child-foreign-group' as SessionId;
+      for (const meta of [
+        {
+          id: implSessionId,
+          userId: ownerUserId,
+          openedBySessionId: sessionId,
+          createdAt: '2026-11-20T00:05:00.000Z',
+          latestUserMsgId: 'u-impl-init',
+        },
+        {
+          id: reviewSessionId,
+          userId: ownerUserId,
+          openedBySessionId: sessionId,
+          createdAt: '2026-11-20T00:05:10.000Z',
+          latestUserMsgId: 'u-review-init',
+        },
+        {
+          id: foreignSessionId,
+          userId: 'other-user',
+          createdAt: '2026-11-20T00:05:20.000Z',
+        },
+      ]) {
+        await manager.repo.upsertDocMeta(getSessionRoomId(meta.id), {
+          machineId,
+          cliType: 'builtin',
+          agentType: 'claude',
+          ...meta,
+        });
+      }
+
+      const rejectedForeign = await call('lody_bot_work_item', {
+        workItemId: implSessionId,
+        members: [{ sessionId: foreignSessionId, role: 'review' }],
+      });
+      expect(rejectedForeign.isError).toBe(true);
+      expect(JSON.stringify(rejectedForeign.content)).toContain(
+        'Cannot group a conversation owned by another user: child-foreign-group'
+      );
+
+      const groupResult = await call('lody_bot_work_item', {
+        workItemId: `lody://session/${implSessionId}?workspace=${workspaceId}`,
+        title: 'ACP submodule token refresh',
+        mode: 'direct',
+        members: [
+          {
+            sessionId: `lody://session/${implSessionId}?workspace=${workspaceId}`,
+            role: 'implement',
+          },
+          { sessionId: reviewSessionId, role: 'review' },
+        ],
+        externalRefs: [
+          { kind: 'linear_issue', label: 'ENG-204', uri: 'https://linear.app/lody/issue/ENG-204' },
+        ],
+      });
+      expect(groupResult.isError, JSON.stringify(groupResult.content)).not.toBe(true);
+      expect((await sessionDoc.getDocState())?.workItems?.[implSessionId]).toMatchObject({
+        id: implSessionId,
+        title: 'ACP submodule token refresh',
+        mode: 'direct',
+        externalRefs: [
+          { kind: 'linear_issue', label: 'ENG-204', uri: 'https://linear.app/lody/issue/ENG-204' },
+        ],
+      });
+
+      const proposedRes = await call('lody_bot_work_item', {
+        workItemId: 'wi-proposed-card',
+        title: 'Confirm cache migration plan',
+        stage: 'proposed',
+        summary: 'Migrate local cache index before enabling multi-window sync.',
+        pendingAction: 'Confirm whether to run automatic migration on startup.',
+      });
+      expect(proposedRes.isError, JSON.stringify(proposedRes.content)).not.toBe(true);
+      expect((await sessionDoc.getDocState())?.workItems?.['wi-proposed-card']).toMatchObject({
+        id: 'wi-proposed-card',
+        stage: 'proposed',
+        pendingAction: 'Confirm whether to run automatic migration on startup.',
+      });
+
+      const startedRes = await call('lody_bot_work_item', {
+        workItemId: 'wi-proposed-card',
+        stage: 'working',
+        progressNote: 'Dispatched implementation worker for cache index migration.',
+      });
+      expect(startedRes.isError, JSON.stringify(startedRes.content)).not.toBe(true);
+      const startedItem = (await sessionDoc.getDocState())?.workItems?.['wi-proposed-card'];
+      expect(startedItem).toMatchObject({
+        id: 'wi-proposed-card',
+        stage: 'working',
+        progressNote: 'Dispatched implementation worker for cache index migration.',
+      });
+      expect(startedItem?.pendingAction).toBeUndefined();
+      expect((await manager.repo.getDocMeta(getSessionRoomId(implSessionId)))?.meta).toMatchObject({
+        workItemId: implSessionId,
+        workItemRole: 'implement',
+      });
+      expect(
+        (await manager.repo.getDocMeta(getSessionRoomId(reviewSessionId)))?.meta
+      ).toMatchObject({ workItemId: implSessionId, workItemRole: 'review' });
+
+      await backend.openAssistantTurn({
+        turnId: 'assistant:user-grouped-turn',
+        userTurnId: 'user-grouped-turn',
+        timestamp: new Date(1_700_000_009_000).toISOString(),
+      });
+      const groupedCardResult = await call(
+        'lody_bot_send_message',
+        {
+          card: {
+            kind: 'next_step',
+            title: '实现与独立审查均已完成',
+            workItemId: implSessionId,
+            actions: [
+              {
+                label: '让实现会话提交跨仓 PR',
+                tone: 'primary',
+                intent: {
+                  kind: 'session_dispatch',
+                  sessionId: implSessionId,
+                  prompt: '请提交 PR',
+                  mode: 'send',
+                },
+              },
+            ],
+          },
+        },
+        withTurn('assistant:user-grouped-turn')
+      );
+      expect(groupedCardResult.isError, JSON.stringify(groupedCardResult.content)).not.toBe(true);
+      const turnWithGroupedCard = await backend.readTurn('assistant:user-grouped-turn');
+      if (turnWithGroupedCard.state !== 'ready') throw new Error('Expected ready turn');
+      expect(turnWithGroupedCard.turn.items?.at(-1)).toMatchObject({
+        type: 'bot_message',
+        card: {
+          title: '实现与独立审查均已完成',
+          workItemId: implSessionId,
+          snapshotTurnBySession: {
+            [implSessionId]: 'u-impl-init',
+            [reviewSessionId]: 'u-review-init',
+          },
+        },
+      });
+
+      await appendPlainUserTurn(
+        backend,
+        'user-followup-grouped-fresh',
+        '先跑一遍兼容性检查再提 PR',
+        1_700_000_010_000
+      );
+      const readLatestUserMsgId = async (sid: SessionId) =>
+        ((await manager.repo.getDocMeta(getSessionRoomId(sid)))?.meta as SessionMeta | undefined)
+          ?.latestUserMsgId;
+      expect(
+        await resolveBotPromptReplyHeader({
+          history: backend.history,
+          workspaceId,
+          userTurnId: 'user-followup-grouped-fresh',
+          isCoordinator: true,
+          readSessionLatestUserMsgId: readLatestUserMsgId,
+        })
+      ).toContain('实现与独立审查均已完成');
+
+      await manager.repo.upsertDocMeta(getSessionRoomId(reviewSessionId), {
+        latestUserMsgId: 'u-review-direct-2',
+      });
+      expect(
+        await resolveBotPromptReplyHeader({
+          history: backend.history,
+          workspaceId,
+          userTurnId: 'user-followup-grouped-fresh',
+          isCoordinator: true,
+          readSessionLatestUserMsgId: readLatestUserMsgId,
+        })
+      ).toBeUndefined();
+    });
+  });
+
   it('resolves driving and earlier Turn mention spans, Role/Machine names, short prefixes, and safe Did-you-mean hints', async () => {
     vi.spyOn(commandRuntime, 'getAuthContextOrThrow').mockImplementation(createAuth);
     vi.spyOn(commandRuntime, 'resolveWorkspaceOrThrow').mockResolvedValue({
@@ -3971,5 +4709,952 @@ describe('daemon-hosted Session tools in the cloud composition', () => {
     } finally {
       store.close();
     }
+  });
+
+  it('automatically forwards current user-turn images and files from a coordinator to single and batch child create/chat operations unless explicitly excluded', async () => {
+    const existingChildA = 'coord-attach-child-a' as SessionId;
+    const existingChildB = 'coord-attach-child-b' as SessionId;
+    const userTurnId = 'u-coord-with-media';
+    stubOwnerAccess(userTurnId, 'custom');
+
+    await manager.repo.upsertDocMeta(getMachineRoomId(machineId), {
+      id: machineId,
+      name: 'Coord Machine',
+      userId: ownerUserId,
+      ownerUserId,
+      protocolCapabilities: {
+        sessionInputAttachments: 1,
+      },
+      createdAt: '2026-12-07T00:00:00.000Z',
+    } as never);
+    for (const meta of [
+      {
+        id: sessionId,
+        machineId,
+        userId: ownerUserId,
+        title: '塞尔达',
+        bot: { version: 1 },
+        isArchived: false,
+        createdAt: '2026-12-07T00:00:00.000Z',
+      },
+      {
+        id: existingChildA,
+        machineId,
+        userId: ownerUserId,
+        title: 'Child A',
+        openedBySessionId: sessionId,
+        isArchived: false,
+        createdAt: '2026-12-07T00:00:00.000Z',
+      },
+      {
+        id: existingChildB,
+        machineId,
+        userId: ownerUserId,
+        title: 'Child B',
+        openedBySessionId: sessionId,
+        isArchived: false,
+        createdAt: '2026-12-07T00:00:00.000Z',
+      },
+    ] as SessionMeta[]) {
+      await manager.repo.upsertDocMeta(getSessionRoomId(meta.id), meta as never);
+    }
+
+    const userImage = {
+      type: 'image' as const,
+      imageId: 'img-user-auto-1',
+      mimeType: 'image/png',
+      fileName: 'bug.png',
+      sizeBytes: 3072,
+      width: 800,
+      height: 600,
+      transport: 'r2' as const,
+    };
+    const userFile = {
+      type: 'file' as const,
+      fileId: 'file-user-auto-1',
+      fileName: 'trace.log',
+      mimeType: 'text/plain',
+      sizeBytes: 512,
+      sha256: 'a'.repeat(64),
+      textPreview: true,
+      transport: 'r2' as const,
+      uploadedAt: 1000,
+    };
+    const coordDoc = await manager.getOrCreateSessionDoc(sessionId);
+    const coordBackend = await createSessionBackend(coordDoc);
+    await coordBackend.appendHistoryTurn({
+      id: userTurnId,
+      role: 'user',
+      timestamp: '2026-12-07T00:00:01.000Z',
+      items: [{ type: 'text', text: '看看这张截图和日志' }, userImage, userFile],
+    });
+
+    vi.spyOn(sessionCommands, 'validateSessionCreateOptions').mockResolvedValue({
+      mcpServerIds: [],
+    } as never);
+    vi.spyOn(sessionCommands, 'validateSessionChatTarget').mockImplementation(
+      async (_auth, _ws, _mgr, sid) =>
+        ({
+          sessionId: sid,
+          machineId,
+          title: String(sid),
+        }) as never
+    );
+
+    const createdCalls: Array<{
+      prompt: string;
+      inputAttachments: sessionCommands.CreateOptions['inputAttachments'];
+    }> = [];
+    vi.spyOn(sessionCommands, 'createSessionResult').mockImplementation(
+      async (_a, _w, _m, prompt, opts) => {
+        createdCalls.push({ prompt, inputAttachments: opts.inputAttachments });
+        return {
+          sessionId: opts.sessionId!,
+          workspaceId,
+          machineId,
+          userTurnId: opts.userTurnId!,
+          agentConfigId: 'agent-1',
+          openedBySessionId: sessionId,
+        };
+      }
+    );
+
+    const chatCalls: Array<{
+      sessionId: SessionId;
+      attachments: unknown;
+    }> = [];
+    vi.spyOn(sessionCommands, 'sendSessionChatResult').mockImplementation(
+      async (_a, _w, _m, targetSid, _prompt, _cfg, _u, _ru, _opts, _req, input) => {
+        chatCalls.push({ sessionId: targetSid, attachments: input?.attachments });
+        return {
+          sessionId: targetSid,
+          userTurnId: _opts?.userTurnId ?? 'turn-1',
+          delivery: 'queued',
+        } as never;
+      }
+    );
+
+    const expectedInherited = [
+      { ...userImage, storageSessionId: sessionId },
+      { ...userFile, storageSessionId: sessionId },
+    ];
+
+    const singleCreateRes = await call('lody_session_create', {
+      operationId: 'op-auto-create-1',
+      prompt: 'Investigate screenshot and log',
+      useCurrentSessionAsParent: false,
+    });
+    expect(singleCreateRes.isError, JSON.stringify(singleCreateRes.content)).not.toBe(true);
+    expect(createdCalls[0]?.inputAttachments).toEqual(expectedInherited);
+
+    const optOutCreateRes = await call('lody_session_create', {
+      operationId: 'op-auto-create-optout',
+      prompt: 'Unrelated task without attachments',
+      attachments: [],
+      useCurrentSessionAsParent: false,
+    });
+    expect(optOutCreateRes.isError, JSON.stringify(optOutCreateRes.content)).not.toBe(true);
+    expect(createdCalls[1]?.inputAttachments).toBeUndefined();
+
+    const batchCreateRes = await call('lody_session_create', {
+      operationId: 'op-auto-create-batch',
+      defaults: { useCurrentSessionAsParent: false },
+      items: [
+        { label: 'Frontend', prompt: 'Inspect UI screenshot' },
+        { label: 'Backend', prompt: 'Inspect trace log' },
+      ],
+    });
+    expect(batchCreateRes.isError, JSON.stringify(batchCreateRes.content)).not.toBe(true);
+    expect(createdCalls[2]?.inputAttachments).toEqual(expectedInherited);
+    expect(createdCalls[3]?.inputAttachments).toEqual(expectedInherited);
+
+    const singleChatRes = await call('lody_session_chat', {
+      operationId: 'op-auto-chat-1',
+      sessionId: existingChildA,
+      prompt: 'Forwarding user screenshot',
+    });
+    expect(singleChatRes.isError, JSON.stringify(singleChatRes.content)).not.toBe(true);
+    expect(chatCalls[0]).toEqual({
+      sessionId: existingChildA,
+      attachments: expectedInherited,
+    });
+
+    const batchChatRes = await call('lody_session_chat', {
+      operationId: 'op-auto-chat-batch',
+      items: [
+        { sessionId: existingChildA, prompt: 'Check screenshot A' },
+        { sessionId: existingChildB, prompt: 'Check log B' },
+      ],
+    });
+    expect(batchChatRes.isError, JSON.stringify(batchChatRes.content)).not.toBe(true);
+    expect(chatCalls.slice(1)).toEqual([
+      { sessionId: existingChildA, attachments: expectedInherited },
+      { sessionId: existingChildB, attachments: expectedInherited },
+    ]);
+
+    const ordinarySessionId = 'ordinary-no-auto-attach' as SessionId;
+    await manager.repo.upsertDocMeta(getSessionRoomId(ordinarySessionId), {
+      id: ordinarySessionId,
+      machineId,
+      userId: ownerUserId,
+      title: 'Ordinary Session',
+      isArchived: false,
+      createdAt: '2026-12-07T00:00:00.000Z',
+    } as never);
+    const ordinaryDoc = await manager.getOrCreateSessionDoc(ordinarySessionId);
+    const ordinaryBackend = await createSessionBackend(ordinaryDoc);
+    await ordinaryBackend.appendHistoryTurn({
+      id: userTurnId,
+      role: 'user',
+      timestamp: '2026-12-07T00:00:01.000Z',
+      items: [{ type: 'text', text: '普通会话的截图' }, userImage, userFile],
+    });
+    const ordinaryCreateRes = await call(
+      'lody_session_create',
+      {
+        operationId: 'op-ordinary-create',
+        prompt: 'Ordinary create without attachments',
+        useCurrentSessionAsParent: false,
+      },
+      daemon,
+      ordinarySessionId
+    );
+    expect(ordinaryCreateRes.isError, JSON.stringify(ordinaryCreateRes.content)).not.toBe(true);
+    expect(createdCalls[4]?.inputAttachments).toBeUndefined();
+  });
+
+  it('scopes lody_catalog(action="bots") to the requester, hides shared sessionIds, and restricts lody_bot_request to owner Primary Bots', async () => {
+    stubOwnerAccess('turn-bots-catalog');
+
+    const primarySessionId = 'bot-primary-catalog-1' as SessionId;
+    const releaseSessionId = 'bot-spec-release-1' as SessionId;
+    const archivedSessionId = 'bot-spec-archived-1' as SessionId;
+    const otherUserSessionId = 'bot-other-user-1' as SessionId;
+    const primaryBotId = derivePrimaryBotId(workspaceId, ownerUserId);
+    const colleaguePrimaryId = derivePrimaryBotId(workspaceId, 'user-b');
+
+    const workspaceFlockHandle = await manager.repo.openFlockDoc(
+      getWorkspaceFlockDocId(workspaceId)
+    );
+    await manager.repo.upsertDocMeta(getSessionRoomId(primarySessionId), {
+      id: primarySessionId,
+      machineId,
+      userId: ownerUserId,
+      title: 'Alice Bot',
+      bot: { version: 1, botId: primaryBotId },
+    } as never);
+    for (const bot of [
+      makeBot({
+        id: primaryBotId,
+        kind: 'primary',
+        visibility: 'workspace',
+        name: 'Alice Bot',
+        activeSessionId: primarySessionId,
+      }),
+      makeBot({
+        id: 'bot:specialist:synthetic-owner:rel' as BotId,
+        visibility: 'workspace',
+        name: 'Release Bot',
+        description: 'Own version releases and changelogs',
+        activeSessionId: releaseSessionId,
+        createdAt: Date.parse('2026-12-02T00:00:00.000Z'),
+      }),
+      makeBot({
+        id: 'bot:specialist:synthetic-owner:old' as BotId,
+        name: 'Retired Bot',
+        activeSessionId: archivedSessionId,
+        isArchived: true,
+        createdAt: Date.parse('2026-12-04T00:00:00.000Z'),
+      }),
+      makeBot({
+        id: 'bot:specialist:user-b:1' as BotId,
+        ownerUserId: 'user-b',
+        visibility: 'workspace',
+        name: 'Teammate Bot',
+        activeSessionId: otherUserSessionId,
+        createdAt: Date.parse('2026-12-05T00:00:00.000Z'),
+      }),
+      makeBot({
+        id: colleaguePrimaryId,
+        ownerUserId: 'user-b',
+        kind: 'primary',
+        visibility: 'workspace',
+        name: 'Bob Bot',
+        activeSessionId: 'sess-other-primary' as SessionId,
+        createdAt: Date.parse('2026-12-06T00:00:00.000Z'),
+      }),
+    ]) {
+      writeWorkspaceBotToFlock(workspaceFlockHandle.flock, bot);
+    }
+
+    const callBots = async (args: Record<string, unknown>) => {
+      const res = await call(
+        'lody_catalog',
+        { action: 'bots', arguments: args },
+        daemon,
+        primarySessionId
+      );
+      expect(res.isError, JSON.stringify(res.content)).not.toBe(true);
+      return parseToolJson(res);
+    };
+
+    const allParsed = await callBots({});
+    expect(allParsed.total).toBe(2);
+    expect(allParsed.items.map((item: { sessionId: string }) => item.sessionId)).toEqual([
+      primarySessionId,
+      releaseSessionId,
+    ]);
+    expect(allParsed.items[0]).toMatchObject({
+      botId: primaryBotId,
+      botKind: 'primary',
+      isCurrent: true,
+    });
+    expect(allParsed.items[1]).toMatchObject({
+      botId: 'bot:specialist:synthetic-owner:rel',
+      botKind: 'specialist',
+      name: 'Release Bot',
+      visibility: 'workspace',
+      isCurrent: false,
+    });
+    expect(
+      (await callBots({ kind: 'specialist' })).items.map(
+        (item: { sessionId: string }) => item.sessionId
+      )
+    ).toEqual([releaseSessionId]);
+
+    const sharedParsed = await callBots({ scope: 'shared' });
+    const sharedSpecialist = sharedParsed.items.find(
+      (item: { botId: string }) => item.botId === 'bot:specialist:user-b:1'
+    );
+    const colleaguePrimary = sharedParsed.items.find(
+      (item: { botId: string }) => item.botId === colleaguePrimaryId
+    );
+    expect(sharedSpecialist).toMatchObject({
+      ownerUserId: 'user-b',
+      isOwner: false,
+      canDirectChat: true,
+      requiresApproval: false,
+    });
+    expect(colleaguePrimary).toMatchObject({
+      botKind: 'primary',
+      ownerUserId: 'user-b',
+      isOwner: false,
+      canDirectChat: false,
+      requiresApproval: true,
+    });
+    expect(sharedSpecialist.sessionId).toBeUndefined();
+    expect(colleaguePrimary.sessionId).toBeUndefined();
+
+    const daemonWithNames: DaemonWorkspace = {
+      ...daemon,
+      resolveUserDisplayName: async (userId) =>
+        userId === ownerUserId ? 'Alice' : userId === 'user-b' ? 'Bob' : undefined,
+    };
+
+    const sendReqRes = await call(
+      'lody_bot_request',
+      {
+        action: 'send',
+        targetBotId: colleaguePrimaryId,
+        prompt: 'Can you confirm the release date?',
+      },
+      daemonWithNames,
+      primarySessionId
+    );
+    expect(sendReqRes.isError, JSON.stringify(sendReqRes.content)).not.toBe(true);
+    const sendReqParsed = parseToolJson(sendReqRes);
+    expect(sendReqParsed).toMatchObject({
+      ok: true,
+      status: 'pending',
+      targetBotId: colleaguePrimaryId,
+      toOwnerUserId: 'user-b',
+      toOwnerName: 'Bob',
+    });
+    expect(
+      readWorkspaceBotRequestsFromFlock(workspaceFlockHandle.flock, colleaguePrimaryId)[
+        sendReqParsed.requestId
+      ]?.wakeOnSettle
+    ).toBe(true);
+
+    const statusReqRes = await call(
+      'lody_bot_request',
+      { action: 'status', requestId: sendReqParsed.requestId },
+      daemonWithNames,
+      primarySessionId
+    );
+    expect(statusReqRes.isError).not.toBe(true);
+    expect(parseToolJson(statusReqRes).request).toMatchObject({
+      requestId: sendReqParsed.requestId,
+      status: 'pending',
+      fromUserName: 'Alice',
+      toOwnerName: 'Bob',
+      prompt: 'Can you confirm the release date?',
+    });
+
+    const ordinarySessionId = 'sess-ordinary-interactive' as SessionId;
+    const triggerSessionId = 'sess-trigger-bg' as SessionId;
+    await manager.repo.upsertDocMeta(getSessionRoomId(ordinarySessionId), {
+      id: ordinarySessionId,
+      machineId,
+      userId: ownerUserId,
+      status: { type: 'idle' },
+      isArchived: false,
+      createdAt: '2026-12-06T00:00:00.000Z',
+    });
+    await manager.repo.upsertDocMeta(getSessionRoomId(triggerSessionId), {
+      id: triggerSessionId,
+      machineId,
+      userId: ownerUserId,
+      status: { type: 'idle' },
+      isArchived: false,
+      createdAt: '2026-12-06T00:00:00.000Z',
+      bot: { version: 1, contextKind: 'trigger', contextKey: 'trigger:t1' },
+    });
+    await expect(
+      call(
+        'lody_bot_request',
+        { action: 'send', targetBotId: colleaguePrimaryId, prompt: 'From ordinary session' },
+        daemonWithNames,
+        ordinarySessionId
+      )
+    ).rejects.toThrow('Tool "lody_bot_request" is not permitted in this session context (none)');
+    await expect(
+      call(
+        'lody_bot_request',
+        { action: 'send', targetBotId: colleaguePrimaryId, prompt: 'From trigger context' },
+        daemonWithNames,
+        triggerSessionId
+      )
+    ).rejects.toThrow('Tool "lody_bot_request" is not permitted in this session context (trigger)');
+  });
+
+  describe('Lody Memory MCP tools', () => {
+    const ALL_MEMORY_TOOLS = [
+      MEMORY_LIST_TOOL_NAME,
+      MEMORY_READ_TOOL_NAME,
+      MEMORY_SEARCH_TOOL_NAME,
+      MEMORY_WRITE_TOOL_NAME,
+      MEMORY_MOVE_TOOL_NAME,
+      MEMORY_DELETE_TOOL_NAME,
+    ] as const;
+
+    const listToolsWithOptions = async (options?: Parameters<typeof buildLodyMcpServer>[0]) => {
+      const server = buildLodyMcpServer(options);
+      const client = new Client({ name: 'mcp-memory-test', version: '1' });
+      const [clientTransport, serverTransport] = InMemoryTransport.createLinkedPair();
+      try {
+        await server.connect(serverTransport);
+        await client.connect(clientTransport);
+        return (await client.listTools()).tools;
+      } finally {
+        await client.close();
+        await server.close();
+      }
+    };
+
+    const READ_ONLY_MEMORY_TOOLS = [
+      MEMORY_LIST_TOOL_NAME,
+      MEMORY_READ_TOOL_NAME,
+      MEMORY_SEARCH_TOOL_NAME,
+    ] as const;
+    const WRITE_MEMORY_TOOLS = [
+      MEMORY_WRITE_TOOL_NAME,
+      MEMORY_MOVE_TOOL_NAME,
+      MEMORY_DELETE_TOOL_NAME,
+    ] as const;
+    const seedBotMemorySession = async (
+      targetSessionId: SessionId,
+      botMemory?: { providerId: string; memoryId: string }
+    ) => {
+      const botId = `bot:specialist:${ownerUserId}:${targetSessionId}` as BotId;
+      const flockHandle = await manager.repo.openFlockDoc(getWorkspaceFlockDocId(workspaceId));
+      writeWorkspaceBotToFlock(
+        flockHandle.flock,
+        makeBot({
+          id: botId,
+          ownerUserId,
+          visibility: 'workspace',
+          name: 'Memory Test Bot',
+          activeSessionId: targetSessionId,
+          ...(botMemory ? { memory: botMemory } : {}),
+        })
+      );
+      await manager.repo.upsertDocMeta(getSessionRoomId(targetSessionId), {
+        id: targetSessionId,
+        machineId,
+        userId: ownerUserId,
+        status: { type: 'idle' },
+        isArchived: false,
+        createdAt: '2026-12-06T00:00:00.000Z',
+        bot: { version: 1, botId },
+      });
+    };
+    const createMemoryRepoService = () =>
+      new MemoryRepoService({
+        repo: manager.repo,
+        workspaceId,
+        machineId,
+        userId: ownerUserId,
+        cloudMemory: null,
+        logger: createSilentLogger(),
+      });
+
+    const withMemoryDaemon = (
+      memoryRepos: MemoryRepoService,
+      requesterUserId: string,
+      binding?: { providerId: string; memoryId: string }
+    ): DaemonWorkspace => ({
+      ...daemon,
+      memoryRepos,
+      readSessionMemoryBinding: () => binding,
+      readInvocation: (id) => ({
+        type: 'session/active-invocation-context',
+        active: true,
+        sessionId: id,
+        requesterUserId,
+        sourceTurnId: 'synthetic-memory-turn',
+        inputConfig: { cliType: 'custom', agentType: 'claude' },
+      }),
+    });
+
+    it('exposes all 6 lody_memory_* tools to Bot sessions, read-only subset to collab_request, and none to ordinary sessions', async () => {
+      const enabledTools = await listToolsWithOptions({
+        botTools: 'owner_primary',
+        memoryTools: true,
+      });
+      const enabledNames = enabledTools.map((tool) => tool.name);
+      for (const name of ALL_MEMORY_TOOLS) {
+        expect(enabledNames).toContain(name);
+        const tool = enabledTools.find((entry) => entry.name === name);
+        const properties = (tool?.inputSchema.properties ?? {}) as Record<string, unknown>;
+        expect(properties).not.toHaveProperty('memory');
+        expect(properties).not.toHaveProperty('repo');
+        expect(properties).not.toHaveProperty('memoryId');
+      }
+      for (const name of READ_ONLY_MEMORY_TOOLS) {
+        expect(enabledTools.find((entry) => entry.name === name)?.annotations?.readOnlyHint).toBe(
+          true
+        );
+      }
+
+      const disabledNames = (
+        await listToolsWithOptions({ botTools: 'owner_primary', memoryTools: false })
+      ).map((tool) => tool.name);
+      const ordinaryNames = (
+        await listToolsWithOptions({ botTools: 'none', memoryTools: true })
+      ).map((tool) => tool.name);
+      const collabNames = (
+        await listToolsWithOptions({ botTools: 'collab_request', memoryTools: true })
+      ).map((tool) => tool.name);
+      for (const name of ALL_MEMORY_TOOLS) {
+        expect(disabledNames).not.toContain(name);
+        expect(ordinaryNames).not.toContain(name);
+      }
+      for (const name of READ_ONLY_MEMORY_TOOLS) {
+        expect(collabNames).toContain(name);
+      }
+      for (const name of WRITE_MEMORY_TOOLS) {
+        expect(collabNames).not.toContain(name);
+      }
+      expect(collabNames.sort()).toEqual([
+        'lody_catalog',
+        'lody_help',
+        'lody_memory_list',
+        'lody_memory_read',
+        'lody_memory_search',
+        'lody_session_history',
+        'lody_session_list',
+        'lody_session_status_many',
+        'lody_today',
+      ]);
+    });
+
+    it('mentions Lody Memory in server instructions for Bot sessions only (read-only for collab_request)', async () => {
+      const readInstructions = async (options?: Parameters<typeof buildLodyMcpServer>[0]) => {
+        const server = buildLodyMcpServer(options);
+        const client = new Client({ name: 'mcp-memory-instructions-test', version: '1' });
+        const [clientTransport, serverTransport] = InMemoryTransport.createLinkedPair();
+        try {
+          await server.connect(serverTransport);
+          await client.connect(clientTransport);
+          return client.getInstructions() ?? '';
+        } finally {
+          await client.close();
+          await server.close();
+        }
+      };
+
+      const defaultInstructions = await readInstructions();
+      const ordinaryInstructions = await readInstructions({ memoryTools: true });
+      const enabledInstructions = await readInstructions({
+        botTools: 'owner_primary',
+        memoryTools: true,
+      });
+      const disabledInstructions = await readInstructions({
+        botTools: 'owner_primary',
+        memoryTools: false,
+      });
+      const collabInstructions = await readInstructions({
+        botTools: 'collab_request',
+        memoryTools: true,
+      });
+
+      expect(enabledInstructions).toContain('Read, search, and update');
+      expect(collabInstructions).toContain('Read and search');
+      expect(collabInstructions).not.toContain('and update');
+      expect(defaultInstructions).not.toContain('Lody Memory');
+      expect(ordinaryInstructions).toBe(defaultInstructions);
+      expect(disabledInstructions).toBe(defaultInstructions);
+    });
+
+    it('allows read-only lody_memory_* and rejects writes in collab_request, and rejects ordinary sessions', async () => {
+      const memoryRepos = createMemoryRepoService();
+      const created = await memoryRepos.handleRpc(
+        {
+          action: 'createRepo',
+          workspaceId,
+          id: 'collab-check',
+          name: 'Collab Check',
+          visibility: 'workspace',
+          storageKind: 'local',
+        },
+        ownerUserId
+      );
+      expect(created.ok).toBe(true);
+
+      const collabSessionId = 'sess-memory-collab' as SessionId;
+      await manager.repo.upsertDocMeta(getSessionRoomId(collabSessionId), {
+        id: collabSessionId,
+        machineId,
+        userId: ownerUserId,
+        status: { type: 'idle' },
+        isArchived: false,
+        createdAt: '2026-12-06T00:00:00.000Z',
+        bot: { version: 1, contextKind: 'collab_request', contextKey: 'collab:memory-1' },
+      });
+      const boundDaemon = withMemoryDaemon(memoryRepos, ownerUserId, {
+        providerId: 'lody-memory',
+        memoryId: 'collab-check',
+      });
+
+      await expect(call(MEMORY_READ_TOOL_NAME, { path: 'MEMORY.md' }, boundDaemon)).rejects.toThrow(
+        'Tool "lody_memory_read" is not permitted in this session context (none)'
+      );
+
+      const collabRead = await call(
+        MEMORY_READ_TOOL_NAME,
+        { path: 'MEMORY.md' },
+        boundDaemon,
+        collabSessionId
+      );
+      expect(collabRead.isError).not.toBe(true);
+      await expect(
+        call(
+          MEMORY_WRITE_TOOL_NAME,
+          { path: 'notes.md', content: 'blocked' },
+          boundDaemon,
+          collabSessionId
+        )
+      ).rejects.toThrow(
+        'Tool "lody_memory_write" is not permitted in an isolated collaboration request context'
+      );
+      await expect(
+        call(
+          MEMORY_MOVE_TOOL_NAME,
+          { fromPath: 'MEMORY.md', toPath: 'other.md' },
+          boundDaemon,
+          collabSessionId
+        )
+      ).rejects.toThrow(
+        'Tool "lody_memory_move" is not permitted in an isolated collaboration request context'
+      );
+      await expect(
+        call(MEMORY_DELETE_TOOL_NAME, { path: 'notes.md' }, boundDaemon, collabSessionId)
+      ).rejects.toThrow(
+        'Tool "lody_memory_delete" is not permitted in an isolated collaboration request context'
+      );
+    });
+
+    it('returns an error when no Lody Memory repository is bound to the session', async () => {
+      const botSessionId = 'sess-memory-unbound' as SessionId;
+      await seedBotMemorySession(botSessionId);
+      const memoryRepos = createMemoryRepoService();
+      const unbound = await call(
+        MEMORY_READ_TOOL_NAME,
+        { path: 'MEMORY.md' },
+        withMemoryDaemon(memoryRepos, ownerUserId, undefined),
+        botSessionId
+      );
+      expect(unbound.isError).toBe(true);
+      expect(parseToolJson(unbound)).toMatchObject({
+        ok: false,
+        error: {
+          code: 'not_found',
+          message: 'No Lody Memory repository is bound to this session',
+        },
+      });
+
+      const external = await call(
+        MEMORY_READ_TOOL_NAME,
+        { path: 'MEMORY.md' },
+        withMemoryDaemon(memoryRepos, ownerUserId, {
+          providerId: 'nowledge-mem',
+          memoryId: 'external-id',
+        }),
+        botSessionId
+      );
+      expect(external.isError).toBe(true);
+      expect(parseToolJson(external)).toMatchObject({
+        ok: false,
+        error: {
+          code: 'not_found',
+          message: 'No Lody Memory repository is bound to this session',
+        },
+      });
+    });
+
+    it('executes full CRUD and enforces private vs workspace visibility against a real MemoryRepoService', async () => {
+      const botSessionId = 'sess-memory-crud' as SessionId;
+      await seedBotMemorySession(botSessionId);
+      const memoryRepos = createMemoryRepoService();
+      const privateCreated = await memoryRepos.handleRpc(
+        {
+          action: 'createRepo',
+          workspaceId,
+          id: 'owner-private',
+          name: 'Owner Private',
+          visibility: 'private',
+          storageKind: 'local',
+        },
+        ownerUserId
+      );
+      expect(privateCreated.ok).toBe(true);
+
+      const privateBinding = { providerId: 'lody-memory', memoryId: 'owner-private' };
+      const ownerDaemon = withMemoryDaemon(memoryRepos, ownerUserId, privateBinding);
+
+      const writeRes = await call(
+        MEMORY_WRITE_TOOL_NAME,
+        { path: 'notes/plan.md', content: 'Lody memory alpha token', mode: 'create' },
+        ownerDaemon,
+        botSessionId
+      );
+      expect(writeRes.isError).not.toBe(true);
+      expect(parseToolJson(writeRes)).toMatchObject({
+        memoryId: 'owner-private',
+        result: { path: 'notes/plan.md', changed: true },
+      });
+
+      const readRes = await call(
+        MEMORY_READ_TOOL_NAME,
+        { path: 'notes/plan.md' },
+        ownerDaemon,
+        botSessionId
+      );
+      expect(readRes.isError).not.toBe(true);
+      expect(parseToolJson(readRes)).toMatchObject({
+        memoryId: 'owner-private',
+        file: { path: 'notes/plan.md', content: 'Lody memory alpha token' },
+      });
+
+      const searchRes = await call(
+        MEMORY_SEARCH_TOOL_NAME,
+        { query: 'alpha token', prefix: 'notes', limit: 10 },
+        ownerDaemon,
+        botSessionId
+      );
+      expect(searchRes.isError).not.toBe(true);
+      expect(parseToolJson(searchRes)).toMatchObject({
+        memoryId: 'owner-private',
+        hits: expect.arrayContaining([expect.objectContaining({ path: 'notes/plan.md' })]),
+      });
+
+      const listRes = await call(
+        MEMORY_LIST_TOOL_NAME,
+        { prefix: 'notes' },
+        ownerDaemon,
+        botSessionId
+      );
+      expect(listRes.isError).not.toBe(true);
+      expect(parseToolJson(listRes)).toMatchObject({
+        memoryId: 'owner-private',
+        entries: expect.arrayContaining([expect.objectContaining({ path: 'notes/plan.md' })]),
+      });
+
+      const memberPrivateDaemon = withMemoryDaemon(memoryRepos, 'synthetic-member', privateBinding);
+      const memberPrivateRead = await call(
+        MEMORY_READ_TOOL_NAME,
+        { path: 'notes/plan.md' },
+        memberPrivateDaemon,
+        botSessionId
+      );
+      expect(memberPrivateRead.isError).toBe(true);
+      expect(parseToolJson(memberPrivateRead)).toMatchObject({
+        ok: false,
+        error: { code: 'access_denied' },
+      });
+
+      const memberPrivateWrite = await call(
+        MEMORY_WRITE_TOOL_NAME,
+        { path: 'notes/denied.md', content: 'nope' },
+        memberPrivateDaemon,
+        botSessionId
+      );
+      expect(memberPrivateWrite.isError).toBe(true);
+      expect(parseToolJson(memberPrivateWrite)).toMatchObject({
+        ok: false,
+        error: { code: 'access_denied' },
+      });
+
+      const moveRes = await call(
+        MEMORY_MOVE_TOOL_NAME,
+        { fromPath: 'notes/plan.md', toPath: 'notes/archive.md' },
+        ownerDaemon,
+        botSessionId
+      );
+      expect(moveRes.isError).not.toBe(true);
+      expect(parseToolJson(moveRes)).toMatchObject({
+        memoryId: 'owner-private',
+        result: { path: 'notes/archive.md' },
+      });
+
+      const deleteRes = await call(
+        MEMORY_DELETE_TOOL_NAME,
+        { path: 'notes/archive.md' },
+        ownerDaemon,
+        botSessionId
+      );
+      expect(deleteRes.isError).not.toBe(true);
+      expect(parseToolJson(deleteRes)).toEqual({
+        memoryId: 'owner-private',
+        deleted: true,
+      });
+
+      const afterDelete = await call(
+        MEMORY_READ_TOOL_NAME,
+        { path: 'notes/archive.md' },
+        ownerDaemon,
+        botSessionId
+      );
+      expect(afterDelete.isError).toBe(true);
+      expect(parseToolJson(afterDelete)).toMatchObject({
+        ok: false,
+        error: { code: 'not_found' },
+      });
+
+      const sharedCreated = await memoryRepos.handleRpc(
+        {
+          action: 'createRepo',
+          workspaceId,
+          id: 'team-shared',
+          name: 'Team Shared',
+          visibility: 'workspace',
+          storageKind: 'local',
+        },
+        ownerUserId
+      );
+      expect(sharedCreated.ok).toBe(true);
+
+      const memberSharedDaemon = withMemoryDaemon(memoryRepos, 'synthetic-member', {
+        providerId: 'lody-memory',
+        memoryId: 'team-shared',
+      });
+      const sharedWrite = await call(
+        MEMORY_WRITE_TOOL_NAME,
+        { path: 'shared.md', content: 'team note' },
+        memberSharedDaemon,
+        botSessionId
+      );
+      expect(sharedWrite.isError).not.toBe(true);
+      const sharedRead = await call(
+        MEMORY_READ_TOOL_NAME,
+        { path: 'shared.md' },
+        memberSharedDaemon,
+        botSessionId
+      );
+      expect(sharedRead.isError).not.toBe(true);
+      expect(parseToolJson(sharedRead)).toMatchObject({
+        memoryId: 'team-shared',
+        file: { path: 'shared.md', content: 'team note' },
+      });
+    });
+
+    it('falls back to verifiedBot.memory when the live session binding is unset, including read-only collab_request', async () => {
+      const memoryRepos = createMemoryRepoService();
+      const created = await memoryRepos.handleRpc(
+        {
+          action: 'createRepo',
+          workspaceId,
+          id: 'bot-fallback-mem',
+          name: 'Bot Fallback Memory',
+          visibility: 'private',
+          storageKind: 'local',
+        },
+        ownerUserId
+      );
+      expect(created.ok).toBe(true);
+      await memoryRepos.writeFile('bot-fallback-mem', ownerUserId, 'notes.md', 'bot default note');
+
+      const botId = derivePrimaryBotId(workspaceId, ownerUserId);
+      const botSessionId = 'sess-bot-memory-fallback' as SessionId;
+      const flockHandle = await manager.repo.openFlockDoc(getWorkspaceFlockDocId(workspaceId));
+      writeWorkspaceBotToFlock(flockHandle.flock, {
+        v: WORKSPACE_BOT_VERSION,
+        id: botId,
+        kind: 'primary',
+        ownerUserId,
+        visibility: 'workspace',
+        name: 'Primary Bot',
+        machineId,
+        activeSessionId: botSessionId,
+        memory: { providerId: 'lody-memory', memoryId: 'bot-fallback-mem' },
+        createdAt: 1,
+        updatedAt: 1,
+        revision: 1,
+      });
+      await manager.repo.upsertDocMeta(getSessionRoomId(botSessionId), {
+        id: botSessionId,
+        machineId,
+        userId: ownerUserId,
+        status: { type: 'idle' },
+        isArchived: false,
+        createdAt: '2026-12-06T00:00:00.000Z',
+        bot: { version: 1, botId },
+      });
+
+      const readResult = await call(
+        MEMORY_READ_TOOL_NAME,
+        { path: 'notes.md' },
+        withMemoryDaemon(memoryRepos, ownerUserId, undefined),
+        botSessionId
+      );
+      expect(readResult.isError).not.toBe(true);
+      expect(parseToolJson(readResult)).toMatchObject({
+        memoryId: 'bot-fallback-mem',
+        file: { path: 'notes.md', content: 'bot default note' },
+      });
+
+      const collabSessionId = 'sess-bot-memory-fallback-collab' as SessionId;
+      await manager.repo.upsertDocMeta(getSessionRoomId(collabSessionId), {
+        id: collabSessionId,
+        machineId,
+        userId: ownerUserId,
+        status: { type: 'idle' },
+        isArchived: false,
+        createdAt: '2026-12-06T00:00:00.000Z',
+        bot: { version: 1, botId, contextKind: 'collab_request', contextKey: 'collab:fallback-1' },
+      });
+      const collabFallbackRead = await call(
+        MEMORY_READ_TOOL_NAME,
+        { path: 'notes.md' },
+        withMemoryDaemon(memoryRepos, ownerUserId, undefined),
+        collabSessionId
+      );
+      expect(collabFallbackRead.isError).not.toBe(true);
+      expect(parseToolJson(collabFallbackRead)).toMatchObject({
+        memoryId: 'bot-fallback-mem',
+        file: { path: 'notes.md', content: 'bot default note' },
+      });
+    });
   });
 });

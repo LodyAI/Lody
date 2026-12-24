@@ -432,6 +432,24 @@ export const lodyAgentFeatureEnabledAtom = atom(
   (get) => get(developerModeEnabledAtom) && get(lodyAgentBetaEnabledAtom)
 );
 
+export const BOT_MODE_BETA_STORAGE_KEY = 'lody-bot-mode-beta-enabled';
+
+/**
+ * Developer-only opt-in for Bot mode (Bots, connectors, Bot Memory, `@Bot`
+ * mentions, and the floating Inbox island). Defaults to off and requires
+ * Developer mode + this switch together, matching every other hidden beta.
+ */
+export const botModeBetaEnabledAtom = atomWithStorage<boolean>(
+  BOT_MODE_BETA_STORAGE_KEY,
+  false,
+  undefined,
+  { getOnInit: true }
+);
+
+export const botModeFeatureEnabledAtom = atom(
+  (get) => get(developerModeEnabledAtom) && get(botModeBetaEnabledAtom)
+);
+
 /**
  * The Lody Agent Spotlight modal is strictly an opt-in Beta announcement.
  * Requiring both the feature gate and the explicit Beta opt-in guarantees that
@@ -450,7 +468,6 @@ export const lodyAgentSpotlightSeenAtom = atomWithStorage<boolean>(
   undefined,
   { getOnInit: true }
 );
-
 export const internalExtensionsBetaEnabledAtom = atomWithStorage<boolean>(
   'lody-internal-extensions-beta-enabled',
   false,

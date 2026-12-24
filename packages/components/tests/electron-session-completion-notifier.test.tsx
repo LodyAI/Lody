@@ -5,6 +5,7 @@ import { createRoot, type Root } from 'react-dom/client';
 import { act } from 'react';
 import { atom, createStore, Provider } from 'jotai';
 import { getMachineRoomId, type MachineMeta, type SessionId, type SessionMeta } from '@lody/shared';
+import { botModeFeatureEnabledAtom } from '../src/atoms';
 import { runtimeAtom, type SessionDocState, type WorkspaceRuntime } from '../src/atoms/runtime';
 import { machineMetaCacheAtom } from '../src/atoms/doc-meta';
 import { lodyPresenceSyncStateAtom } from '../src/atoms/presence';
@@ -15,16 +16,18 @@ vi.mock('../src/hooks/use-visible-session-metas', () => ({
 }));
 
 vi.mock('../src/atoms', () => ({
+  botModeFeatureEnabledAtom: atom<boolean>(false),
   currentWorkspaceSlugAtom: atom<string | null>('ws-1'),
   electronSessionCompletionNotificationsEnabledAtom: atom<boolean>(true),
   userAtom: atom<{ id: string } | null>({ id: 'user-1' }),
 }));
 
+const navigateMock = vi.fn();
 let currentRouterPathname = '/ws-1/sessions/other';
 let routerRefVersion = 0;
 vi.mock('@tanstack/react-router', () => ({
   useRouter: () => ({
-    navigate: vi.fn(),
+    navigate: navigateMock,
     version: routerRefVersion,
     state: {
       location: {
@@ -141,6 +144,7 @@ describe('ElectronSessionCompletionNotifier', () => {
     installWindowIpc();
     showSessionCompletionNotification.mockClear();
     onSessionCompletionNotificationClick.mockClear();
+    navigateMock.mockClear();
     unsubscribeClick.mockClear();
     currentRouterPathname = '/ws-1/sessions/other';
     routerRefVersion = 0;
@@ -295,6 +299,45 @@ describe('ElectronSessionCompletionNotifier', () => {
     });
 
     expect(showSessionCompletionNotification).not.toHaveBeenCalled();
+  });
+
+  it('routes OS notification clicks for a Bot session directly to /bots/$botId only when Bot mode is enabled', async () => {
+    const botSession = createSession('bot-session-1', { type: 'idle' }, {
+      bot: { version: 1, botId: 'bot_primary_1' },
+    } as Partial<SessionMeta>);
+    mockedUseVisibleSessionMetas.mockReturnValue({
+      sessions: [botSession],
+      allActiveSessions: [botSession],
+      visibleMachineIds: new Set(),
+      visibleLocalProjectKeys: new Set(),
+      isLoading: false,
+    });
+
+    await renderComponent();
+
+    const clickListener = onSessionCompletionNotificationClick.mock.calls[0]?.[0] as
+      | ((payload: { sessionId: string; workspaceSlug?: string }) => void)
+      | undefined;
+    expect(clickListener).toBeTypeOf('function');
+
+    // Suppressed while Bot mode beta is off.
+    act(() => {
+      clickListener?.({ sessionId: 'bot-session-1', workspaceSlug: 'ws-1' });
+    });
+    expect(navigateMock).not.toHaveBeenCalled();
+
+    // Routes once Bot mode beta is enabled.
+    act(() => {
+      store.set(botModeFeatureEnabledAtom as never, true as never);
+    });
+    act(() => {
+      clickListener?.({ sessionId: 'bot-session-1', workspaceSlug: 'ws-1' });
+    });
+
+    expect(navigateMock).toHaveBeenCalledWith({
+      to: '/$workspaceName/bots/$botId',
+      params: { workspaceName: 'ws-1', botId: 'bot_primary_1' },
+    });
   });
 
   it('delivers terminal completion notifications without cloud presenceSync and survives loading/router/i18n churn', async () => {

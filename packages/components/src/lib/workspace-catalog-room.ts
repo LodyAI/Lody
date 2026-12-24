@@ -1,17 +1,29 @@
 import {
   applyWorkspaceFlockRowEvents,
+  getAllWorkspaceBotConnections,
+  getAllWorkspaceBotRequests,
+  getAllWorkspaceBotTriggers,
+  getAllWorkspaceBotWorkItems,
   getProjectMcpDefaults,
   getWorkspaceFlockDocId,
   getWorkspaceMemberGitIdentities,
   listWorkspaceAgentRoles,
+  listWorkspaceBots,
   listWorkspaceMcpServers,
+  listWorkspaceMemoryRepos,
   listWorkspacePinSections,
   listWorkspaceProjects,
   readWorkspaceFlockRowsFromFlock,
   type AgentRole,
+  type BotCollabRequestDoc,
+  type BotConnectionDoc,
+  type BotTriggerDoc,
+  type BotWorkItemDoc,
   type MemberGitIdentityPreference,
+  type MemoryRepoDoc,
   type PinSection,
   type ProjectMcpDefault,
+  type WorkspaceBot,
   type WorkspaceFlockEvent,
   type WorkspaceFlockRowMap,
   type WorkspaceMcpServerMeta,
@@ -30,6 +42,18 @@ import type { WorkspaceRuntime } from '@/atoms/runtime';
 export type WorkspaceCatalogSnapshot = {
   servers: WorkspaceMcpServerMeta[];
   roles: AgentRole[];
+  /** First-class Bots in this workspace (primary and specialist). */
+  bots: WorkspaceBot[];
+  /** First-party Lody Memory repositories in this workspace. */
+  memoryRepos: MemoryRepoDoc[];
+  /** Bot-owned WorkItems keyed by `botId -> workItemId`. */
+  botWorkItemsByBotId: Readonly<Record<string, Readonly<Record<string, BotWorkItemDoc>>>>;
+  /** Bot-owned trigger projections keyed by `botId -> triggerId`. */
+  botTriggersByBotId: Readonly<Record<string, Readonly<Record<string, BotTriggerDoc>>>>;
+  /** Bot-owned persistent connector connection projections keyed by `botId -> connectionId`. */
+  botConnectionsByBotId: Readonly<Record<string, Readonly<Record<string, BotConnectionDoc>>>>;
+  /** Cross-member Bot collaboration requests keyed by `toBotId -> requestId`. */
+  botRequestsByBotId: Readonly<Record<string, Readonly<Record<string, BotCollabRequestDoc>>>>;
   /** Multi-repository Project groups, sorted by name. */
   projects: WorkspaceProject[];
   /** User pin sections in display order. */
@@ -56,6 +80,12 @@ const EMPTY_ROWS = Object.freeze({}) as WorkspaceFlockRowMap;
 export const EMPTY_WORKSPACE_CATALOG: WorkspaceCatalogSnapshot = Object.freeze({
   servers: Object.freeze([]) as unknown as WorkspaceMcpServerMeta[],
   roles: Object.freeze([]) as unknown as AgentRole[],
+  bots: Object.freeze([]) as unknown as WorkspaceBot[],
+  memoryRepos: Object.freeze([]) as unknown as MemoryRepoDoc[],
+  botWorkItemsByBotId: Object.freeze({}),
+  botTriggersByBotId: Object.freeze({}),
+  botConnectionsByBotId: Object.freeze({}),
+  botRequestsByBotId: Object.freeze({}),
   projects: Object.freeze([]) as unknown as WorkspaceProject[],
   pinSections: Object.freeze([]) as unknown as PinSection[],
   projectMcpDefaults: Object.freeze({}),
@@ -123,6 +153,24 @@ const reuseUnchangedRecord = <T>(
     : next;
 };
 
+/** The same, for nested per-Bot maps (`botId -> itemId -> value`). */
+const reuseUnchangedNestedRecord = <T>(
+  previous: Readonly<Record<string, Readonly<Record<string, T>>>>,
+  next: Record<string, Record<string, T>>
+): Readonly<Record<string, Readonly<Record<string, T>>>> => {
+  const nextKeys = Object.keys(next);
+  let allSame = nextKeys.length === Object.keys(previous).length;
+  const stabilized: Record<string, Readonly<Record<string, T>>> = {};
+  for (const outerKey of nextKeys) {
+    const prevInner = previous[outerKey];
+    const nextInner = next[outerKey]!;
+    const reused = prevInner ? reuseUnchangedRecord(prevInner, nextInner) : nextInner;
+    stabilized[outerKey] = reused;
+    if (reused !== prevInner) allSame = false;
+  }
+  return allSame ? previous : stabilized;
+};
+
 function emit(room: SharedCatalogRoom, snapshot: WorkspaceCatalogSnapshot): void {
   room.snapshot = snapshot;
   for (const listener of room.listeners) {
@@ -136,6 +184,24 @@ function publish(room: SharedCatalogRoom, rows: WorkspaceFlockRowMap, synced: bo
   room.rows = rows;
   const servers = reuseUnchanged(previous.servers, listWorkspaceMcpServers(rows));
   const roles = reuseUnchanged(previous.roles, listWorkspaceAgentRoles(rows));
+  const bots = reuseUnchanged(previous.bots, listWorkspaceBots(rows));
+  const memoryRepos = reuseUnchanged(previous.memoryRepos, listWorkspaceMemoryRepos(rows));
+  const botWorkItemsByBotId = reuseUnchangedNestedRecord(
+    previous.botWorkItemsByBotId,
+    getAllWorkspaceBotWorkItems(rows)
+  );
+  const botTriggersByBotId = reuseUnchangedNestedRecord(
+    previous.botTriggersByBotId,
+    getAllWorkspaceBotTriggers(rows)
+  );
+  const botConnectionsByBotId = reuseUnchangedNestedRecord(
+    previous.botConnectionsByBotId,
+    getAllWorkspaceBotConnections(rows)
+  );
+  const botRequestsByBotId = reuseUnchangedNestedRecord(
+    previous.botRequestsByBotId,
+    getAllWorkspaceBotRequests(rows)
+  );
   const projects = reuseUnchanged(previous.projects, listWorkspaceProjects(rows));
   const pinSections = reuseUnchanged(previous.pinSections, listWorkspacePinSections(rows));
   const projectMcpDefaults = reuseUnchangedRecord(
@@ -149,6 +215,12 @@ function publish(room: SharedCatalogRoom, rows: WorkspaceFlockRowMap, synced: bo
   if (
     servers === previous.servers &&
     roles === previous.roles &&
+    bots === previous.bots &&
+    memoryRepos === previous.memoryRepos &&
+    botWorkItemsByBotId === previous.botWorkItemsByBotId &&
+    botTriggersByBotId === previous.botTriggersByBotId &&
+    botConnectionsByBotId === previous.botConnectionsByBotId &&
+    botRequestsByBotId === previous.botRequestsByBotId &&
     projects === previous.projects &&
     pinSections === previous.pinSections &&
     projectMcpDefaults === previous.projectMcpDefaults &&
@@ -161,6 +233,12 @@ function publish(room: SharedCatalogRoom, rows: WorkspaceFlockRowMap, synced: bo
   emit(room, {
     servers,
     roles,
+    bots,
+    memoryRepos,
+    botWorkItemsByBotId,
+    botTriggersByBotId,
+    botConnectionsByBotId,
+    botRequestsByBotId,
     projects,
     pinSections,
     projectMcpDefaults,

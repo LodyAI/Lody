@@ -7,6 +7,8 @@ import {
   isManagedRemoteProject,
   machineSupportsGitHostControl,
   normalizeRemoteRepoRef,
+  readSessionBotId,
+  type BotId,
   type GitLabRepoRef,
   type RemoteRepoRef,
 } from '@lody/shared';
@@ -530,6 +532,7 @@ type ResolvedCreateContext = {
   parentSessionId?: SessionId;
   openedBySessionId?: SessionId;
   openedByRootSessionId?: SessionId;
+  openedByBotId?: BotId;
 };
 
 type SessionActivityTimestampManager = {
@@ -4151,14 +4154,16 @@ export function resolveCreateCurrentSessionId(
 }
 
 export function resolveOpenedBySessionRelation(
-  currentSession: Pick<SessionMeta, 'id' | 'parentSessionId'> | undefined
-): { openedBySessionId?: SessionId; openedByRootSessionId?: SessionId } {
+  currentSession: Pick<SessionMeta, 'id' | 'parentSessionId' | 'bot'> | undefined
+): { openedBySessionId?: SessionId; openedByRootSessionId?: SessionId; openedByBotId?: BotId } {
   if (!currentSession) return {};
+  const openedByBotId = readSessionBotId(currentSession) ?? undefined;
   return {
     openedBySessionId: currentSession.id,
     ...(currentSession.parentSessionId
       ? { openedByRootSessionId: currentSession.parentSessionId }
       : {}),
+    ...(openedByBotId ? { openedByBotId } : {}),
   };
 }
 
@@ -4798,6 +4803,7 @@ export async function prepareSessionInput(
     parentSessionId,
     openedBySessionId,
     openedByRootSessionId,
+    openedByBotId,
   } = resolved;
   const authoredDispatchOverrides: Pick<
     ResolvedTurnDispatchConfig,
@@ -4965,6 +4971,7 @@ export async function prepareSessionInput(
     ...(parentSessionId ? { parentSessionId } : {}),
     ...(openedBySessionId ? { openedBySessionId } : {}),
     ...(openedByRootSessionId ? { openedByRootSessionId } : {}),
+    ...(openedByBotId ? { openedByBotId } : {}),
     ...(logicalParentConversationId !== undefined
       ? { parentConversationId: logicalParentConversationId }
       : {}),
@@ -7555,4 +7562,28 @@ export async function readSessionMcpIdsForAuthoring(
     resolveSessionConversationConfig(await readSessionHistoryMetadata(backend.history))
       .mcpServerIds ?? []
   );
+}
+
+export async function readSessionEffectiveAgentRoleId(
+  manager: LoroDocumentManager,
+  target: Pick<SessionMeta, 'id' | 'agentRoleId'>,
+  authorityContext?: SessionDocReadAuthorityContext
+): Promise<string | undefined> {
+  await syncSessionDocUnlessLocalDaemon({
+    manager,
+    sessionId: target.id,
+    reason: 'session-role-check',
+    authorityContext,
+  });
+  const doc = await manager.getOrCreateSessionDoc(target.id);
+  const backend = await createSessionBackend(doc, await doc.getMetaState());
+  const history = await readSessionHistoryMetadata(backend.history);
+  const queue =
+    typeof backend.getMessageQueue === 'function' ? await backend.getMessageQueue() : [];
+  const conversationConfig = resolveSessionConversationConfig(history, queue);
+  if (conversationConfig.agentRoleId !== undefined) {
+    return conversationConfig.agentRoleId ?? undefined;
+  }
+  const metaRoleId = target.agentRoleId?.trim();
+  return metaRoleId || undefined;
 }

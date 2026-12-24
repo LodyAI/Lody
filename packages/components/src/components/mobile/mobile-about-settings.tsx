@@ -8,6 +8,7 @@ import { useAtom } from 'jotai';
 import { Button } from '@lody/ui/button';
 import { Switch } from '@lody/ui/switch';
 import {
+  botModeBetaEnabledAtom,
   cloudMachinesBetaEnabledAtom,
   developerModeEnabledAtom,
   e2eeWorkspaceCreationEnabledAtom,
@@ -155,6 +156,7 @@ export function MobileAboutSettings() {
   const [developerModeEnabled, setDeveloperModeEnabled] = useAtom(developerModeEnabledAtom);
   const [internalExtensions, setInternalExtensions] = useAtom(internalExtensionsBetaEnabledAtom);
   const [lodyAgentBetaEnabled, setLodyAgentBetaEnabled] = useAtom(lodyAgentBetaEnabledAtom);
+  const [botModeBetaEnabled, setBotModeBetaEnabled] = useAtom(botModeBetaEnabledAtom);
   const [inboxBetaEnabled, setInboxBetaEnabled] = useAtom(inboxBetaEnabledAtom);
   const [e2eeCreationEnabled, setE2eeCreationEnabled] = useAtom(e2eeWorkspaceCreationEnabledAtom);
   const [cloudMachinesBetaEnabled, setCloudMachinesBetaEnabled] = useAtom(
@@ -380,6 +382,19 @@ export function MobileAboutSettings() {
                     checked={lodyAgentBetaEnabled}
                     onCheckedChange={setLodyAgentBetaEnabled}
                     aria-label={t('settings.beta.lodyAgent', 'Lody Agent')}
+                  />
+                </MobileSettingsRow>
+                <MobileSettingsRow
+                  label={t('settings.beta.bot', 'Bot')}
+                  helper={t(
+                    'settings.beta.botHelper',
+                    'Standalone personal assistant, Bot Memory, and floating Inbox across all your machines and projects.'
+                  )}
+                >
+                  <Switch
+                    checked={botModeBetaEnabled}
+                    onCheckedChange={setBotModeBetaEnabled}
+                    aria-label={t('settings.beta.bot', 'Bot')}
                   />
                 </MobileSettingsRow>
                 <MobileSettingsRow

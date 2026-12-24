@@ -113,3 +113,4 @@
   mutation, and compare content independent of object key order for no-op writes.
   Keep canonical metadata when merging aliases; repair an alias-only card's id in
   place even when its content is unchanged. Stored extensions must remain no-ops.
+- Store `SessionEntry.threadRoots` as a newline-delimited primitive string (never a nested `LoroList`) bounded by `BOT_THREAD_ROOTS_MAX_CHARS`, updated via `parseThreadRootsScalar` and `mergeThreadRootsScalar` (`bot-threads.ts`) so shallow directory reads stay O(1).

@@ -745,6 +745,9 @@ export interface ChatComposerProps {
   skillAgent?: SkillMentionAgent;
   /** Dropped from the `@session:` category — a session never references itself. */
   currentSessionId?: string | null;
+  /** Controls which Bots appear in `@` mentions: `'direct'` (own + shared Team Bots) or `'all'` (also colleague Primary Bots). */
+  botMentionScope?: import('@lody/shared').BotMentionScope;
+  excludeBotId?: import('@lody/shared').BotId | null;
   promptId?: string;
   promptValue: string;
   onPromptChange: (value: string) => void;
@@ -821,6 +824,8 @@ export interface ChatComposerProps {
   visualAnnotationReferenceItems?: VisualAnnotationReferenceChipItem[];
   /** Remove a visual annotation reference by localId */
   onVisualAnnotationReferenceRemove?: (localId: string) => void;
+  /** Optional reply banner rendered at the top inside the composer container. */
+  replyBanner?: ReactNode;
   /** Selector node displayed above the textarea (e.g., repo, agent) */
   topSelector?: ReactNode;
   /**
@@ -894,6 +899,8 @@ export function ChatComposer({
   commandsEnabled = true,
   skillAgent,
   currentSessionId,
+  botMentionScope = 'none',
+  excludeBotId = null,
   promptId,
   promptValue,
   onPromptChange,
@@ -937,6 +944,7 @@ export function ChatComposer({
   revealCommentReferenceRemoveOnClick = false,
   visualAnnotationReferenceItems = [],
   onVisualAnnotationReferenceRemove,
+  replyBanner,
   topSelector,
   headerStrip,
   footerSelector,
@@ -1164,6 +1172,8 @@ export function ChatComposer({
     skillAgent,
     promptValue,
     currentSessionId,
+    botMentionScope,
+    excludeBotId,
   });
   // Drop stale ranges when the draft identity changes (session swap / remount).
   useEffect(() => {
@@ -1677,6 +1687,7 @@ export function ChatComposer({
     .join(' ');
 
   const composerHasAttachments =
+    Boolean(replyBanner) ||
     imageItems.length > 0 ||
     fileItems.length > 0 ||
     commentReferenceItems.length > 0 ||
@@ -1782,6 +1793,9 @@ export function ChatComposer({
             >
               {headerStrip ? (
                 <div {...stylex.props(isSheet && styles.sheetStripInset)}>{headerStrip}</div>
+              ) : null}
+              {replyBanner ? (
+                <div {...stylex.props(isSheet && styles.sheetStripInset)}>{replyBanner}</div>
               ) : null}
               {commentReferenceItems.length > 0 ? (
                 <div {...stylex.props(styles.referenceStrip, isSheet && styles.sheetStripInset)}>
@@ -2049,6 +2063,8 @@ export function ChatComposer({
                   commandsEnabled={commandsEnabled}
                   skillAgent={skillAgent}
                   currentSessionId={currentSessionId}
+                  botMentionScope={botMentionScope}
+                  excludeBotId={excludeBotId}
                   value={promptValue}
                   {...promptInputProps}
                   externalMentions={pastedTextMentions}
@@ -2246,6 +2262,8 @@ export function ChatComposer({
               commandsEnabled={commandsEnabled}
               skillAgent={skillAgent}
               currentSessionId={currentSessionId}
+              botMentionScope={botMentionScope}
+              excludeBotId={excludeBotId}
               value={promptValue}
               {...promptInputProps}
               externalMentions={pastedTextMentions}

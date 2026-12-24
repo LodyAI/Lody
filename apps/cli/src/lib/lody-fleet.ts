@@ -1,4 +1,7 @@
 import { encryptedGithubTokenPort } from './e2ee/runtime-cloud-port';
+import { BotTriggerService } from '@/automations/connectors/service';
+import { BotCollabRequestService } from '@/bot/bot-collab-request-service';
+import { SessionUserResolver } from '@/session/session-user-resolver';
 import { projectConfigStore } from '../plugins/project-config-store';
 import { makePluginApproval } from '../plugins/plugin-control-approval';
 import {
@@ -176,6 +179,8 @@ type WorkspaceRuntimeState = {
   prPollerWorkspace: PrPollerWorkspaceHandle | null;
   schedules: ScheduleWorkspaceHandle;
   automations?: AutomationWorkspaceHandle;
+  botTriggers?: BotTriggerService;
+  botCollabRequests?: BotCollabRequestService;
   automationsStart?: Promise<AutomationWorkspaceHandle>;
   automationsRetryAt?: number;
   localProjectReconciliation?: { stop: AbortController; done: Promise<void> };
@@ -1588,6 +1593,8 @@ export class LodyFleet {
       let accessLost = false;
       let stopSchedules: (() => Promise<void>) | undefined;
       let stopAutomations: (() => Promise<void>) | undefined;
+      let stopCoordinatorTriggers: (() => void | Promise<void>) | undefined;
+      let stopBotCollabRequests: (() => void | Promise<void>) | undefined;
       let partialPoller: PrPollerWorkspaceHandle | undefined;
       const workspaceStartAt = Date.now();
       try {
@@ -1856,12 +1863,100 @@ export class LodyFleet {
               return undefined;
             });
         stopAutomations = automations?.dispose;
+        let botTriggers: BotTriggerService | undefined;
+        try {
+          botTriggers = new BotTriggerService({
+            workspaceId: workspace.id as WorkspaceId,
+            machineId: this.machineId,
+            userId: this.userId,
+            manager: startedLody.documentManager,
+            logger: workspaceLogger,
+            enqueueSessionCheck: (sessionId) => startedLody.enqueueSessionCheck?.(sessionId),
+            imageStore: startedLody.getBotChannelImageStore?.(),
+            credentialProviders: [
+              {
+                authKind: 'github',
+                resolve: async (repoFullName) => {
+                  const cred = await prPollerWorkspace?.resolveCredential(repoFullName);
+                  return cred ? { token: cred.token, source: cred.source, raw: cred } : null;
+                },
+                invalidate: (repoFullName, credential) => {
+                  if (credential.raw) {
+                    prPollerWorkspace?.invalidateCredential(
+                      repoFullName,
+                      credential.raw as Parameters<
+                        NonNullable<typeof prPollerWorkspace>['invalidateCredential']
+                      >[1]
+                    );
+                  }
+                },
+              },
+            ],
+          });
+          startedLody.setBotTriggers?.(botTriggers);
+          stopCoordinatorTriggers = async () => {
+            startedLody.setBotTriggers?.(undefined);
+            await botTriggers?.dispose();
+          };
+          botTriggers.start();
+        } catch (triggerInitErr) {
+          startedLody.setBotTriggers?.(undefined);
+          await Promise.resolve()
+            .then(() => botTriggers?.dispose())
+            .catch(() => undefined);
+          botTriggers = undefined;
+          stopCoordinatorTriggers = undefined;
+          workspaceLogger.warn(
+            `Coordinator triggers failed to initialize: ${formatErrorMessage(triggerInitErr)}`
+          );
+        }
+        let botCollabRequests: BotCollabRequestService | undefined;
+        try {
+          const collabUserResolver = new SessionUserResolver(
+            workspaceLogger,
+            workspace.id as WorkspaceId,
+            (targetUserId) =>
+              this.cloudPort.access.resolveWorkspaceUser({
+                workspaceId: workspace.id as WorkspaceId,
+                userId: targetUserId,
+              }),
+            this.userId
+          );
+          botCollabRequests = new BotCollabRequestService({
+            workspaceId: workspace.id as WorkspaceId,
+            machineId: this.machineId,
+            userId: this.userId,
+            manager: startedLody.documentManager,
+            logger: workspaceLogger,
+            enqueueSessionCheck: (sessionId) => startedLody.enqueueSessionCheck?.(sessionId),
+            resolveUserDisplayName: (targetUserId) =>
+              collabUserResolver.resolveDisplayName(targetUserId),
+          });
+          startedLody.setBotCollabRequests?.(botCollabRequests);
+          stopBotCollabRequests = async () => {
+            startedLody.setBotCollabRequests?.(undefined);
+            await botCollabRequests?.dispose();
+          };
+          void botCollabRequests.start();
+        } catch (collabInitErr) {
+          startedLody.setBotCollabRequests?.(undefined);
+          await Promise.resolve()
+            .then(() => botCollabRequests?.dispose())
+            .catch(() => undefined);
+          botCollabRequests = undefined;
+          stopBotCollabRequests = undefined;
+          workspaceLogger.warn(
+            `Bot collaboration request service failed to initialize: ${formatErrorMessage(collabInitErr)}`
+          );
+        }
         const runtime: WorkspaceRuntimeState = {
           workspace,
           lody: startedLody,
           prPollerWorkspace,
           schedules,
           automations,
+          botTriggers,
+          botCollabRequests,
           automationsRetryAt:
             !automationsSupported || automations ? undefined : Date.now() + 60_000,
         };
@@ -1898,7 +1993,23 @@ export class LodyFleet {
           const retained = lody;
           const owner = workspaceCleanupOwnerLegacy([
             async () => {
-              await stopAutomations?.();
+              retained.setBotTriggers?.(undefined);
+              retained.setBotCollabRequests?.(undefined);
+              const results = await Promise.allSettled([
+                Promise.resolve().then(() => stopCoordinatorTriggers?.()),
+                Promise.resolve().then(() => stopBotCollabRequests?.()),
+                Promise.resolve().then(() => stopAutomations?.()),
+              ]);
+              const rejected = results.filter(
+                (result): result is PromiseRejectedResult => result.status === 'rejected'
+              );
+              if (rejected.length === 1) throw rejected[0]!.reason;
+              if (rejected.length > 1) {
+                throw new AggregateError(
+                  rejected.map((result) => result.reason),
+                  'Failed disposing startup background services'
+                );
+              }
             },
             async () => {
               await stopSchedules?.();
@@ -2089,8 +2200,25 @@ export class LodyFleet {
     this.cleanupOwners.set(state.workspace.id, state);
     state.cleanupOwner ??= workspaceCleanupOwnerLegacy([
       async () => {
-        await state.automationsStart?.catch(() => undefined);
-        await state.automations?.dispose();
+        state.lody.setBotTriggers?.(undefined);
+        state.lody.setBotCollabRequests?.(undefined);
+        const results = await Promise.allSettled([
+          Promise.resolve().then(() => state.botTriggers?.dispose()),
+          Promise.resolve().then(() => state.botCollabRequests?.dispose()),
+          Promise.resolve()
+            .then(() => state.automationsStart?.catch(() => undefined))
+            .then(() => state.automations?.dispose()),
+        ]);
+        const rejected = results.filter(
+          (result): result is PromiseRejectedResult => result.status === 'rejected'
+        );
+        if (rejected.length === 1) throw rejected[0]!.reason;
+        if (rejected.length > 1) {
+          throw new AggregateError(
+            rejected.map((result) => result.reason),
+            'Failed disposing workspace background services'
+          );
+        }
       },
       async () => {
         state.localProjectReconciliation?.stop.abort();
@@ -2495,6 +2623,72 @@ export class LodyFleet {
     const runtime = this.runtimes.get(workspaceId);
     if (!runtime) {
       throw new Error(`workspace_runtime_unavailable:${workspaceId}`);
+    }
+
+    if (message.type === 'session/bot-diagnostics') {
+      const storeDiag = runtime.lody.readBotStoreDiagnostics(message.sessionId);
+      const ledger = runtime.automations?.ledger;
+      const rawWaits = ledger ? ledger.waits(undefined, message.sessionId, 24) : [];
+      const waits = rawWaits.map((wait) => {
+        const receipt = wait.invocationId && ledger ? ledger.receipt(wait.invocationId) : undefined;
+        return {
+          id: wait.id,
+          ...(wait.reason ? { reason: wait.reason } : {}),
+          ...(wait.program ? { program: wait.program.slice(0, 4096) } : {}),
+          state: wait.state,
+          checks: wait.checks,
+          consecutiveErrors: wait.consecutiveErrors,
+          ...(wait.lastError ? { lastError: wait.lastError } : {}),
+          nextCheckAt: wait.nextCheckAt,
+          ...(wait.expiresAt !== undefined ? { expiresAt: wait.expiresAt } : {}),
+          ...(wait.reads ? { reads: wait.reads } : {}),
+          ...(receipt
+            ? {
+                continuation: {
+                  state: receipt.state,
+                  ...(receipt.reason ? { reason: receipt.reason } : {}),
+                },
+              }
+            : {}),
+        };
+      });
+      const response: LocalSessionControlResponse = {
+        type: 'session/bot-diagnostics_response',
+        sessionId: message.sessionId,
+        observedAt: Date.now(),
+        cursors: storeDiag.cursors,
+        ...(storeDiag.lastTurnDelta ? { lastTurnDelta: storeDiag.lastTurnDelta } : {}),
+        operations: storeDiag.operations,
+        waits,
+      };
+      options.onResponse?.(response);
+      return [response];
+    }
+
+    if (message.type === 'session/bot-triggers') {
+      const response: LocalSessionControlResponse = runtime.botTriggers
+        ? await runtime.botTriggers.handleAction(message.sessionId, message.action)
+        : {
+            type: 'session/bot-triggers_response',
+            sessionId: message.sessionId,
+            ok: false,
+            error: 'Coordinator trigger service unavailable',
+          };
+      options.onResponse?.(response);
+      return [response];
+    }
+
+    if (message.type === 'session/bot-requests') {
+      const response: LocalSessionControlResponse = runtime.botCollabRequests
+        ? await runtime.botCollabRequests.handleAction(message.sessionId, message.action)
+        : {
+            type: 'session/bot-requests_response',
+            sessionId: message.sessionId,
+            ok: false,
+            error: 'Bot collaboration request service unavailable',
+          };
+      options.onResponse?.(response);
+      return [response];
     }
 
     return await runtime.lody.dispatchLocalControl(message, options);

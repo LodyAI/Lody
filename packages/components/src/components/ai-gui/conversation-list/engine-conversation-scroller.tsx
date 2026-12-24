@@ -166,8 +166,8 @@ export function EngineConversationScroller({
   const widthRef = useRef(0);
   const [scrollElement, setScrollElement] = useState<HTMLDivElement | null>(null);
   const [isSticky, setIsSticky] = useState(() =>
-    entryAnchor && entryAnchor.token > 0 && entryAnchor.rowKey !== null
-      ? false
+    entryAnchor && entryAnchor.token > 0
+      ? entryAnchor.mode === 'follow' || entryAnchor.rowKey === null
       : getSavedScrollState(sessionId)?.intent.kind !== 'read'
   );
   const [revealed, setRevealed] = useState(false);

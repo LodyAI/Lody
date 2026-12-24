@@ -8,6 +8,7 @@ import {
   AgentConfigId,
   AgentConfigCliType,
   AgentRoleId,
+  BotId,
   AgentType,
   AcpCapabilityCacheEntry,
   AcpCommandSummary,
@@ -585,6 +586,33 @@ export type PendingScheduledTask = {
 
 export type SessionHistoryBackendKind = 'loro' | 'roost';
 
+/**
+ * Ultra-slim link stored in Workspace Meta (`SessionMeta.bot`) tying an
+ * underlying conversation session to its first-class `WorkspaceBot` entity in
+ * Workspace Flock (`['bot', botId]`).
+ */
+export type SessionBotContextKind = 'chat' | 'trigger' | 'collab_request' | 'channel';
+
+export type SessionBotMarker = {
+  version: 1;
+  /** First-class Bot entity ID in Workspace Flock (`['bot', botId]`). */
+  botId?: BotId;
+  /**
+   * Execution context role of this Bot session:
+   * - `'chat'` (or omitted): interactive primary conversation (`bot.activeSessionId`).
+   * - `'trigger'`: isolated background context driven by a Trigger / Connector.
+   * - `'collab_request'`: one-shot isolated context answering an owner-approved cross-member request.
+   * - `'channel'`: persistent bidirectional conversation bound to an external IM channel (e.g. Feishu DM).
+   */
+  contextKind?: SessionBotContextKind;
+  /** Stable routing key for reusable background contexts (e.g. `trigger:<triggerId>`). */
+  contextKey?: string;
+  /** Timestamp (ms) of the latest decision/action card emitted by this Bot for cross-view alerts. */
+  pendingDecisionAt?: number;
+  /** Bounded single-line title of that pending decision card (<= 80 chars). */
+  pendingDecisionTitle?: string;
+};
+
 /** Missing discriminator means a legacy session and must remain pinned to Loro. */
 export const LEGACY_SESSION_HISTORY_BACKEND: SessionHistoryBackendKind = 'loro';
 
@@ -760,6 +788,8 @@ export type SessionMeta = SessionPullRequestRecordFields & {
   pendingAgentSwitchHandover?: SessionPendingAgentSwitchHandover;
   /** Exact Session or child Tab that created/opened this session, when known. */
   openedBySessionId?: SessionId;
+  /** First-class Bot that opened this child session, surviving Bot conversation resets. */
+  openedByBotId?: BotId;
   /**
    * Root Session that owns `openedBySessionId` when the opener is a child Tab.
    * Omitted when the exact opener is already a root Session. Keeping this
@@ -791,6 +821,29 @@ export type SessionMeta = SessionPullRequestRecordFields & {
   unreadMessageAt?: number | null;
   /** Project binding for this session (GitHub repo or local project). */
   project?: ProjectRef;
+  /**
+   * Bot conversation marker, written once at creation. The owning daemon
+   * delivers the Bot system prompt over ACP on every session establishment;
+   * creators require `botSessions` on the machine and an agent config whose
+   * capability advertises `systemPrompt` (`bot-session.ts`).
+   */
+  bot?: SessionBotMarker;
+  /**
+   * When the owner accepted this conversation's result as a Bot task.
+   * Activity after this time sends the task back to review.
+   */
+  botTaskAcceptedAt?: number;
+  /**
+   * Project mode: optional task-group (`WorkItem`) identifier joining one or more
+   * collaborating child conversations under a single `T<n>` work item. When absent,
+   * the conversation forms an implicit solo work item keyed by its own `id`.
+   */
+  workItemId?: string;
+  /**
+   * Project mode: optional short role label of this conversation inside its
+   * multi-session `WorkItem` (for example `implement`, `review`, `submodule:pi`).
+   */
+  workItemRole?: string;
   projectRun?: SessionProjectRun;
   repoFullName?: string;
   /** Base branch selected when the session starts (starting point). */

@@ -1,4 +1,5 @@
 import { probeWorkdirGitStatus } from '@/lib/git/probe-workdir-git';
+import type { BotToolsExposure } from './lody-mcp-http-protocol';
 import {
   acknowledgeFinishedOperation,
   acknowledgeOnHistoryRead,
@@ -8,7 +9,18 @@ import {
 } from './mcp-inbox-surface';
 import { canReadSessionForCliRequester } from '@/lib/cloud-cli-port';
 import { LODY_AUTH_URL } from '@/utils/const';
-import { isContainedSession, type ScheduleCommand } from '@lody/shared';
+import {
+  isContainedSession,
+  isBotSession,
+  readSessionBotContextKind,
+  type MemoryBinding,
+  type ScheduleCommand,
+} from '@lody/shared';
+import {
+  COLLAB_REQUEST_ALLOWED_MCP_TOOLS,
+  isToolAllowedForBotExposure,
+} from '@/bot/bot-tools-policy';
+import { resolveBotOperationOriginThreadId } from '@/bot/bot-reply-context';
 import {
   createSessionPullRequestLinks,
   type SessionPullRequestLinkResult,
@@ -47,7 +59,12 @@ import {
   knownGitHostInstancesFromSession,
   parsePullRequestUrl,
 } from '@lody/shared';
-import { prepareSessionInputAttachments } from '@/lib/session-input-attachments';
+import {
+  resolveOrPrepareSessionAttachments,
+  resolveTurnInheritedAttachments,
+  type AttachmentHistoryTurn,
+} from '@/lib/session-attachment-reuse';
+import { type SessionInputAttachment } from '@/lib/session-input-content';
 import { createCommandAttachmentTransfer, createCommandTodayCloud } from '@/lib/cloud-cli-port';
 import { composeTodayAssetContext } from '@/lib/today/today-assets';
 import {
@@ -61,7 +78,6 @@ import {
   resolveSessionMessageAuthor,
   resolveSessionModelDisplayName,
 } from '@/session/message-author';
-import { resolveSessionLinkId } from '@lody/shared/session-link';
 import { AsyncLocalStorage } from 'node:async_hooks';
 import { createHash, randomUUID } from 'node:crypto';
 import path from 'path';
@@ -166,6 +182,7 @@ import {
   loadWorkspaceAgentRoleCatalog,
 } from '@/lib/agent-role-create';
 import type { LoroDocumentManager, SessionDocument } from '@/lib/loro/doc';
+import { getAliveDocMeta } from '@/lib/loro/repo-existence';
 import { readMachineLocalProjects } from '@/lib/local-project-meta';
 import { listWorkspaceGitHubRepositoriesForCliToken } from '@/lib/workspace';
 import {
@@ -181,6 +198,7 @@ import {
   runSessionOperationWithSyncedMetadata,
   selectDefaultAgentConfigForCreate,
   resolveTurnDispatchConfig,
+  readSessionEffectiveAgentRoleId,
   readSessionMcpIdsForAuthoring,
   sendSessionChatResult,
   SESSION_CHAT_DELIVERY_MODES,
@@ -210,6 +228,8 @@ import {
   runWithOperationStoreBusyRetry,
   OperationListQuerySchema,
 } from '@/orchestration/operation-store';
+import { botCatalogAction, registerBotTools } from './bot-tools';
+import { registerMemoryTools } from './memory-tools';
 import { registerScheduleTool, scheduleCatalogAction } from './schedule-tools';
 import {
   createTodayEditActions,
@@ -307,6 +327,7 @@ const TODAY_TOOL_NAME = 'lody_today';
 const TODAY_EDIT_TOOL_NAME = 'lody_today_edit';
 const SESSION_MANAGE_TOOL_NAME = 'lody_session_manage';
 const OPERATION_CANCEL_TOOL_NAME = 'lody_operation_cancel';
+export { COLLAB_REQUEST_ALLOWED_MCP_TOOLS };
 const SESSION_FILE_MAX_SIZE_MB = Math.floor(SESSION_FILE_MAX_SIZE_BYTES / (1024 * 1024));
 const SESSION_CONTROL_TIMEOUT_MS = 30_000;
 const MAX_MCP_SESSION_WAIT_TIMEOUT_SECONDS = 3_600;
@@ -622,7 +643,7 @@ const InputAttachmentPathsSchema = z
   .max(SESSION_FILE_MAX_COUNT)
   .optional()
   .describe(
-    'Caller-machine files; absolute or session-workspace-relative paths. Uploaded as target input.'
+    'Caller-machine files (absolute or session-workspace-relative paths) or zero-copy attachment references ("image:<id>", "file:<id>") from this conversation or its delegated results.'
   );
 const SessionCreateCommandInputShape = {
   attachments: InputAttachmentPathsSchema,
@@ -1666,6 +1687,7 @@ export interface McpSessionContext {
   frozenInvocation?: {
     requesterUserId: string;
     sourceTurnId: string;
+    botMemory?: MemoryBinding;
   };
   machineId: string;
   workspaceId: string;
@@ -2054,7 +2076,7 @@ type ResolvedMcpSessionCreate = {
 const resolveMcpSessionCreate = (
   input: SessionCreateCommandInput,
   invoking: InvokingTurnContext | undefined,
-  requester: Pick<SessionMeta, 'machineId' | 'project'>,
+  requester: Pick<SessionMeta, 'machineId' | 'project' | 'bot'>,
   catalogRole: AgentRole | undefined,
   /**
    * The requester Local Project's linked GitHub repository, present only when
@@ -2062,11 +2084,16 @@ const resolveMcpSessionCreate = (
    */
   cloneableRepo?: string
 ): ResolvedMcpSessionCreate => {
+  const isBotRequester = isBotSession(requester);
   if (!input.agentRoleId) {
+    const normalizedInput =
+      isBotRequester && input.useCurrentSessionAsParent === undefined
+        ? ({ ...input, useCurrentSessionAsParent: false } as SessionCreateCommandInput)
+        : input;
     return {
-      input,
+      input: normalizedInput,
       prompt: input.prompt,
-      dispatchConfig: buildMcpTurnDispatchConfig(input),
+      dispatchConfig: buildMcpTurnDispatchConfig(normalizedInput),
     };
   }
 
@@ -2105,7 +2132,10 @@ const resolveMcpSessionCreate = (
   // the Local Project's linked GitHub repository when the workspace enables
   // it, since that Machine can clone it; otherwise as a plain chat.
   const project = requester.project;
-  let useCurrentSessionAsParent = input.useCurrentSessionAsParent;
+  let useCurrentSessionAsParent =
+    isBotRequester && input.useCurrentSessionAsParent === undefined
+      ? false
+      : input.useCurrentSessionAsParent;
   let workContext = input.workContext;
   if (
     isManagedRemoteProject(project) &&
@@ -3619,6 +3649,7 @@ type InvokingTurnContext = {
   frozenInputConfig: SessionTurnInputConfig;
   notificationOriginTurnIds: string[];
   identity: InvocationIdentity;
+  originThreadId?: string;
   sender?: Extract<SessionActiveInvocationContextResult, { active: true }>['sender'];
 };
 
@@ -3956,6 +3987,16 @@ const resolveInvokingTurnContext = async (
       false
     );
   }
+  let originThreadId = source.inputConfig.replyTo?.threadRootId?.trim();
+  if (!originThreadId && isBotSession(session)) {
+    const doc = await manager.getOrCreateSessionDoc(session.id);
+    const backend = await createSessionBackend(doc, session);
+    originThreadId = await resolveBotOperationOriginThreadId({
+      history: backend.history,
+      sourceTurnId: source.id,
+      sourceReplyTo: source.inputConfig.replyTo,
+    });
+  }
   // `_lodyStandaloneCreate` applies only to the initial created turn, never to
   // later Inbox continuations of a standalone conversation.
   const { _lodyStandaloneCreate: _standalone, ...inheritableInputConfig } = source.inputConfig;
@@ -3963,6 +4004,7 @@ const resolveInvokingTurnContext = async (
     chainDepth,
     identity: buildInvocationIdentity(source),
     sender: source.sender,
+    ...(originThreadId ? { originThreadId } : {}),
     notificationOriginTurnIds: [...new Set(notificationOriginTurnIds)],
     frozenInputConfig: {
       ...inheritableInputConfig,
@@ -4778,34 +4820,16 @@ const startSessionCreateOperation = async (args: SessionCreateCommandInput): Pro
     }
     const preallocatedSessionId = randomUUID() as SessionId;
     const preallocatedUserTurnId = randomUUID();
-    if (args.attachments?.length) {
-      const sourceMachine = await manager.repo.getDocMeta(
-        getMachineRoomId(ctx.machineId as MachineId)
-      );
-      if (
-        !machineSupportsProtocolCapability(
-          sourceMachine?.meta as MachineMeta | undefined,
-          MACHINE_PROTOCOL_CAPABILITIES.sessionInputAttachments
-        )
-      ) {
-        throw new Error('Update the calling machine daemon before sending input attachments');
-      }
-    }
-    const inputAttachments = await prepareSessionInputAttachments({
-      paths: args.attachments ?? [],
-      cwd: ctx.workdir,
+    const inputAttachments = await resolveDelegatedAttachments({
+      attachments: args.attachments,
+      manager,
+      ctx,
       workspaceId: workspace.id as WorkspaceId,
-      sessionId: preallocatedSessionId,
-      sourceMachineId: ctx.machineId as MachineId,
+      authToken: auth.token,
+      currentSession,
+      sourceTurnId: invoking.identity.sourceTurnId,
+      targetSessionId: preallocatedSessionId,
       targetMachineId,
-      ...(args.attachments?.length
-        ? {
-            relay: createCommandAttachmentTransfer(
-              auth.token,
-              Boolean(getSessionCommandEnvironment())
-            ),
-          }
-        : {}),
     });
     await freezeInvokingAuthor(manager, currentSession, invoking);
     const materializationClaimToken = randomUUID();
@@ -4829,6 +4853,7 @@ const startSessionCreateOperation = async (args: SessionCreateCommandInput): Pro
               : {}),
             inputConfig: invoking.frozenInputConfig,
             sourceTurnId: invoking.identity.sourceTurnId,
+            ...(invoking.originThreadId ? { originThreadId: invoking.originThreadId } : {}),
             notificationOriginTurnIds:
               resolved.input.standalone === true ? [] : invoking.notificationOriginTurnIds,
             targetDispatchConfigs: [effectiveDispatchConfig],
@@ -4998,6 +5023,39 @@ const appendQuotedMessages = async (
   return [prompt, ...blocks].filter(Boolean).join('\n\n');
 };
 
+const assertTriggerTurnDelegationAllowed = async (args: {
+  requestedCount: number;
+  requestedRoleIds?: readonly string[];
+  resolveRequestedRoleIds?: () => Promise<readonly string[]>;
+  currentSession?: SessionMeta;
+}): Promise<void> => {
+  const daemon = getDaemonWorkspace();
+  if (!daemon) return;
+  const ctx = getSessionContext();
+  const sessionId = ctx.sessionId as SessionId;
+  if (!daemon.botTriggers) {
+    const meta =
+      args.currentSession ??
+      (daemon.manager?.repo
+        ? await getAliveDocMeta<SessionMeta>(daemon.manager, getSessionRoomId(sessionId))
+        : undefined);
+    if (readSessionBotContextKind(meta) === 'trigger') {
+      throw new Error(
+        'TRIGGER_POLICY_UNAVAILABLE: Coordinator trigger service is unavailable on this daemon; delegation from trigger contexts cannot be verified.'
+      );
+    }
+    return;
+  }
+  const invocation = daemon.readInvocation(sessionId);
+  await daemon.botTriggers.assertDelegationAllowed({
+    sessionId,
+    sourceTurnId: invocation.active ? invocation.sourceTurnId : undefined,
+    requestedCount: args.requestedCount,
+    requestedRoleIds: args.requestedRoleIds,
+    resolveRequestedRoleIds: args.resolveRequestedRoleIds,
+  });
+};
+
 const startSessionChatOperation = async (args: SessionChatToolInput): Promise<unknown> => {
   if (!args.operationId) {
     throw new Error('operationId is required');
@@ -5145,6 +5203,20 @@ const startSessionChatOperation = async (args: SessionChatToolInput): Promise<un
       }
       throw new LodyOperationStoreError('COMMAND_REJECTED', formatMcpErrorMessage(error), false);
     }
+    const resolvedTarget = validatedTarget ?? targetSession;
+    await assertTriggerTurnDelegationAllowed({
+      requestedCount: 1,
+      currentSession,
+      resolveRequestedRoleIds: async () => {
+        const roleId = await readSessionEffectiveAgentRoleId(manager, resolvedTarget, {
+          auth,
+          workspaceId: workspace.id as WorkspaceId,
+          machineId: resolvedTarget.machineId,
+          requesterUserId: invoking.identity.userId,
+        });
+        return roleId ? [roleId] : [];
+      },
+    });
     const targetDispatchConfig = {
       mcpServerIds: await readSessionMcpIdsForAuthoring(
         manager,
@@ -5159,36 +5231,28 @@ const startSessionChatOperation = async (args: SessionChatToolInput): Promise<un
       ),
     };
     const preallocatedUserTurnId = randomUUID();
-    if (args.attachments?.length) {
-      const sourceMachine = await manager.repo.getDocMeta(
-        getMachineRoomId(ctx.machineId as MachineId)
-      );
-      if (
-        !machineSupportsProtocolCapability(
-          sourceMachine?.meta as MachineMeta | undefined,
-          MACHINE_PROTOCOL_CAPABILITIES.sessionInputAttachments
-        )
-      ) {
-        throw new Error('Update the calling machine daemon before sending input attachments');
-      }
-    }
-    const inputAttachments = await prepareSessionInputAttachments({
-      paths: args.attachments ?? [],
-      cwd: ctx.workdir,
+    const inputAttachments = await resolveDelegatedAttachments({
+      attachments: args.attachments,
+      manager,
+      ctx,
       workspaceId: workspace.id as WorkspaceId,
-      sessionId: targetSession.id,
-      sourceMachineId: ctx.machineId as MachineId,
+      authToken: auth.token,
+      currentSession,
+      sourceTurnId: invoking.identity.sourceTurnId,
+      targetSessionId: targetSession.id,
       targetMachineId: targetSession.machineId,
-      ...(args.attachments?.length
-        ? {
-            relay: createCommandAttachmentTransfer(
-              auth.token,
-              Boolean(getSessionCommandEnvironment())
-            ),
-          }
-        : {}),
     });
     await freezeInvokingAuthor(manager, currentSession, invoking);
+    let chatOriginThreadId = invoking.originThreadId;
+    if (!chatOriginThreadId && isBotSession(currentSession)) {
+      const callerDoc = await manager.getOrCreateSessionDoc(currentSession.id);
+      const callerBackend = await createSessionBackend(callerDoc, currentSession);
+      chatOriginThreadId = await resolveBotOperationOriginThreadId({
+        history: callerBackend.history,
+        sourceTurnId: invoking.identity.sourceTurnId,
+        targetSessionId: args.sessionId as SessionId,
+      });
+    }
     const materializationClaimToken = randomUUID();
     const timing = operationDeadline(args.deadlineSeconds);
     const accepted = await withOperationStore((store) =>
@@ -5209,6 +5273,7 @@ const startSessionChatOperation = async (args: SessionChatToolInput): Promise<un
               : {}),
             inputConfig: invoking.frozenInputConfig,
             sourceTurnId: invoking.identity.sourceTurnId,
+            ...(chatOriginThreadId ? { originThreadId: chatOriginThreadId } : {}),
             targetDispatchConfigs: [targetDispatchConfig],
             notificationOriginTurnIds: invoking.notificationOriginTurnIds,
           },
@@ -5404,6 +5469,188 @@ const renameSessionItems = async (
       assertSessionManagementAccess({ auth, workspace, manager, sessionId, delegatedRequester })
     );
   });
+};
+
+const MAX_ATTACHMENT_REUSE_HISTORY_TURNS = 200;
+
+const tryCreateCommandAttachmentTransfer = (token?: string) => {
+  try {
+    const resolvedToken = token ?? getCliAuthContextOrThrow('mcp').token;
+    return createCommandAttachmentTransfer(resolvedToken, Boolean(getSessionCommandEnvironment()));
+  } catch {
+    return undefined;
+  }
+};
+
+const sourceMachineSupportsAttachments = async (
+  manager: LoroDocumentManager,
+  sourceMachineId: MachineId
+): Promise<boolean> =>
+  machineSupportsProtocolCapability(
+    await getAliveDocMeta<MachineMeta>(manager, getMachineRoomId(sourceMachineId)),
+    MACHINE_PROTOCOL_CAPABILITIES.sessionInputAttachments
+  );
+
+const canInheritBotAttachments = async (
+  manager: LoroDocumentManager,
+  sourceMachineId: MachineId,
+  requester: SessionMeta | undefined
+): Promise<boolean> =>
+  isBotSession(requester) && (await sourceMachineSupportsAttachments(manager, sourceMachineId));
+
+const readCallerSourceTurn = async (
+  manager: LoroDocumentManager,
+  sessionId: SessionId,
+  sourceTurnId: string | undefined,
+  meta?: SessionMeta
+): Promise<AttachmentHistoryTurn | undefined> => {
+  const normalizedTurnId = sourceTurnId?.trim();
+  if (!normalizedTurnId) return undefined;
+  const doc = await manager.getOrCreateSessionDoc(sessionId);
+  const read = await (await createSessionBackend(doc, meta)).history.readTurn(normalizedTurnId);
+  return read.state === 'ready' ? read.turn : undefined;
+};
+
+const readCallerAttachmentHistory = async (
+  manager: LoroDocumentManager,
+  sessionId: SessionId,
+  meta?: SessionMeta
+): Promise<AttachmentHistoryTurn[]> => {
+  const doc = await manager.getOrCreateSessionDoc(sessionId);
+  const history = (await createSessionBackend(doc, meta)).history;
+  const total = await history.count();
+  const rows = await history.readDirectory(
+    Math.max(0, total - MAX_ATTACHMENT_REUSE_HISTORY_TURNS),
+    total
+  );
+  const turns: AttachmentHistoryTurn[] = [];
+  for (const row of rows) {
+    const turnId = row.turnId ?? row.scalars?.id;
+    if (!turnId) continue;
+    const read = await history.readTurn(turnId);
+    if (read.state === 'ready') turns.push(read.turn);
+  }
+  return turns;
+};
+
+const readDelegatedAttachmentTurn = async (
+  manager: LoroDocumentManager,
+  targetSessionId: SessionId,
+  turnId: string,
+  callerMachineId: MachineId
+): Promise<AttachmentHistoryTurn | undefined> => {
+  const targetMeta = await getAliveDocMeta<SessionMeta>(manager, getSessionRoomId(targetSessionId));
+  if (targetMeta?.id && targetMeta.machineId) {
+    return await readSessionDocForMcp(
+      manager,
+      targetMeta,
+      callerMachineId,
+      async (sessionRead) => {
+        const read = await sessionRead.history.readTurn(turnId);
+        return read.state === 'ready' ? read.turn : undefined;
+      },
+      REMOTE_SESSION_HISTORY_SYNC_WAIT_MS
+    );
+  }
+  const doc = await manager.getOrCreateSessionDoc(targetSessionId);
+  const read = await (await createSessionBackend(doc)).history.readTurn(turnId);
+  return read.state === 'ready' ? read.turn : undefined;
+};
+
+const resolveDelegatedAttachments = async (args: {
+  attachments: readonly string[] | undefined;
+  manager: LoroDocumentManager;
+  ctx: McpSessionContext;
+  workspaceId: WorkspaceId;
+  authToken: string;
+  currentSession: SessionMeta;
+  sourceTurnId: string | undefined;
+  targetSessionId: SessionId;
+  targetMachineId?: MachineId;
+}): Promise<SessionInputAttachment[]> => {
+  const sourceMachineId = args.ctx.machineId as MachineId;
+  if (args.attachments !== undefined) {
+    if (args.attachments.length === 0) return [];
+    if (!(await sourceMachineSupportsAttachments(args.manager, sourceMachineId))) {
+      throw new Error('Update the calling machine daemon before sending input attachments');
+    }
+    return await resolveOrPrepareSessionAttachments({
+      inputs: args.attachments,
+      cwd: args.ctx.workdir,
+      workspaceId: args.workspaceId,
+      callerSessionId: args.ctx.sessionId,
+      targetSessionId: args.targetSessionId,
+      sourceMachineId,
+      targetMachineId: args.targetMachineId,
+      relay: createCommandAttachmentTransfer(
+        args.authToken,
+        Boolean(getSessionCommandEnvironment())
+      ),
+      readCallerHistory: () =>
+        readCallerAttachmentHistory(args.manager, args.ctx.sessionId, args.currentSession),
+      readDelegatedTurn: (sessionId, turnId) =>
+        readDelegatedAttachmentTurn(args.manager, sessionId, turnId, sourceMachineId),
+    });
+  }
+  if (!(await canInheritBotAttachments(args.manager, sourceMachineId, args.currentSession))) {
+    return [];
+  }
+  const sourceTurn = await readCallerSourceTurn(
+    args.manager,
+    args.ctx.sessionId,
+    args.sourceTurnId,
+    args.currentSession
+  );
+  return await resolveTurnInheritedAttachments({
+    sourceTurn,
+    cwd: args.ctx.workdir,
+    workspaceId: args.workspaceId,
+    callerSessionId: args.ctx.sessionId,
+    targetSessionId: args.targetSessionId,
+    sourceMachineId,
+    targetMachineId: args.targetMachineId,
+    relay: tryCreateCommandAttachmentTransfer(args.authToken),
+  });
+};
+
+const resolveBatchDelegatedAttachments = async (args: {
+  items: readonly LodyOperationItemResult[];
+  manager: LoroDocumentManager;
+  ctx: McpSessionContext;
+  workspaceId: WorkspaceId;
+  authToken: string;
+  requester: SessionMeta;
+  sourceTurnId: string | undefined;
+  getTargetMachineId: (index: number) => MachineId | undefined;
+}): Promise<SessionInputAttachment[][] | undefined> => {
+  const sourceMachineId = args.ctx.machineId as MachineId;
+  if (!(await canInheritBotAttachments(args.manager, sourceMachineId, args.requester))) {
+    return undefined;
+  }
+  const sourceTurn = await readCallerSourceTurn(
+    args.manager,
+    args.ctx.sessionId,
+    args.sourceTurnId,
+    args.requester
+  );
+  const relay = tryCreateCommandAttachmentTransfer(args.authToken);
+  const perItemAttachments = await Promise.all(
+    args.items.map(async (item, index): Promise<SessionInputAttachment[]> => {
+      if (item.status !== 'active') return [];
+      return await resolveTurnInheritedAttachments({
+        sourceTurn,
+        cwd: args.ctx.workdir,
+        containWithin: args.ctx.workdir,
+        workspaceId: args.workspaceId,
+        callerSessionId: args.ctx.sessionId,
+        targetSessionId: item.target.sessionId,
+        sourceMachineId,
+        targetMachineId: args.getTargetMachineId(index),
+        relay,
+      });
+    })
+  );
+  return perItemAttachments.some((list) => list.length > 0) ? perItemAttachments : undefined;
 };
 
 /** Cancel through the daemon's workspace replica, never a child CLI with its own. */
@@ -5899,6 +6146,19 @@ const startSessionCreateManyOperation = async (
     canonicalCommand = buildBatchCanonical();
     const initialItems = validatedItems.map((item) => item.operationItem);
     const targetDispatchConfigs = validatedItems.map((item) => item.dispatchConfig);
+    const batchTargetInputAttachments = await resolveBatchDelegatedAttachments({
+      items: initialItems,
+      manager,
+      ctx,
+      workspaceId: workspace.id as WorkspaceId,
+      authToken: auth.token,
+      requester,
+      sourceTurnId: invoking.identity.sourceTurnId,
+      getTargetMachineId: (index) =>
+        (resolvedItems[index]?.resolved?.input.machineId ?? requester.machineId) as
+          | MachineId
+          | undefined,
+    });
     await freezeInvokingAuthor(manager, requester, invoking);
     const materializationClaimToken = randomUUID();
     const timing = operationDeadline(args.deadlineSeconds);
@@ -5912,6 +6172,9 @@ const startSessionCreateManyOperation = async (
           author: invoking.identity.author,
           operationId: args.operationId,
           kind: 'session_create_many',
+          ...(batchTargetInputAttachments
+            ? { targetInputAttachments: batchTargetInputAttachments }
+            : {}),
           targetRoleSnapshots: resolvedItems.map((item) =>
             item.resolved?.role ? snapshotAgentRole(item.resolved.role) : null
           ),
@@ -5920,6 +6183,7 @@ const startSessionCreateManyOperation = async (
             ...(requester.agentConfigId ? { agentConfigId: requester.agentConfigId } : {}),
             inputConfig: invoking.frozenInputConfig,
             sourceTurnId: invoking.identity.sourceTurnId,
+            ...(invoking.originThreadId ? { originThreadId: invoking.originThreadId } : {}),
             notificationOriginTurnIds:
               resolvedItems.length > 0 &&
               resolvedItems.every((item) => item.resolved?.input.standalone === true)
@@ -5964,6 +6228,7 @@ const startSessionCreateManyOperation = async (
           bindMcpCreateContext(options, invoking.identity, requester);
           bindAgentRoleCreateOptions(options, resolved.role);
           options.sessionId = storedItem.target.sessionId;
+          options.inputAttachments = accepted.operation.targetInputAttachments?.[index];
           options.userTurnId = storedItem.target.userTurnId;
           options.chainDepth = invoking.chainDepth + 1;
           options.bypassSessionQuota = shouldBypassSessionQuota('session_create_many');
@@ -6214,6 +6479,26 @@ const startSessionChatManyOperation = async (args: SessionChatManyToolInput): Pr
         return activeOperationItem(target.id, randomUUID(), item.label);
       }
     );
+    const activeTargets = initialItems
+      .map((item, index) => (item.status === 'active' ? validatedTargets[index] : undefined))
+      .filter((target): target is SessionMeta => Boolean(target));
+    await assertTriggerTurnDelegationAllowed({
+      requestedCount: activeTargets.length,
+      currentSession: requester,
+      resolveRequestedRoleIds: async () => {
+        const roleIds = await Promise.all(
+          activeTargets.map((target) =>
+            readSessionEffectiveAgentRoleId(manager, target, {
+              auth,
+              workspaceId: workspace.id as WorkspaceId,
+              machineId: target.machineId,
+              requesterUserId: invoking.identity.userId,
+            })
+          )
+        );
+        return roleIds.filter((id): id is string => Boolean(id));
+      },
+    });
     const targetDispatchConfigs = await Promise.all(
       initialItems.map(async (item, index) =>
         item.status === 'active'
@@ -6235,6 +6520,16 @@ const startSessionChatManyOperation = async (args: SessionChatManyToolInput): Pr
           : null
       )
     );
+    const batchTargetInputAttachments = await resolveBatchDelegatedAttachments({
+      items: initialItems,
+      manager,
+      ctx,
+      workspaceId: workspace.id as WorkspaceId,
+      authToken: auth.token,
+      requester,
+      sourceTurnId: invoking.identity.sourceTurnId,
+      getTargetMachineId: (index) => validatedTargets[index]?.machineId,
+    });
     await freezeInvokingAuthor(manager, requester, invoking);
     const materializationClaimToken = randomUUID();
     const timing = operationDeadline(args.deadlineSeconds);
@@ -6248,11 +6543,15 @@ const startSessionChatManyOperation = async (args: SessionChatManyToolInput): Pr
           author: invoking.identity.author,
           operationId: args.operationId,
           kind: 'session_chat_many',
+          ...(batchTargetInputAttachments
+            ? { targetInputAttachments: batchTargetInputAttachments }
+            : {}),
           canonicalCommand,
           frozenContinuationConfig: {
             ...(requester.agentConfigId ? { agentConfigId: requester.agentConfigId } : {}),
             inputConfig: invoking.frozenInputConfig,
             sourceTurnId: invoking.identity.sourceTurnId,
+            ...(invoking.originThreadId ? { originThreadId: invoking.originThreadId } : {}),
             targetDispatchConfigs,
             notificationOriginTurnIds: invoking.notificationOriginTurnIds,
           },
@@ -6306,7 +6605,8 @@ const startSessionChatManyOperation = async (args: SessionChatManyToolInput): Pr
               workspaceMetaPrewriteSatisfied: true,
               ...(validatedTargets[index] ? { prevalidatedTarget: validatedTargets[index] } : {}),
             },
-            toDelegatedSessionRequester(invoking.identity)
+            toDelegatedSessionRequester(invoking.identity),
+            { attachments: accepted.operation.targetInputAttachments?.[index] }
           );
           await withOperationStore((store) =>
             store.markItemInputDurable(
@@ -6433,22 +6733,38 @@ const OPERATION_SNAPSHOT_GUIDANCE = [
   'Delivery: completion is stored before being injected into the requester conversation at a permitted input boundary. A finished snapshot does not prove the agent has already received that notification. Take an occasional diagnostic snapshot when necessary; let automatic delivery handle normal waiting. Do not poll or recreate work to recover a missing notification.',
 ].join('\n\n');
 
+export interface LodyMcpServerOptions {
+  botTools?: BotToolsExposure;
+  memoryTools?: boolean;
+}
+
 /**
  * Deferring clients search server instructions to decide when to load tools, so the
  * first sentences name what the tools cover; the rules after it stay verbatim.
  */
 const LODY_MCP_COVERAGE =
-  'Lody tools coordinate work across Lody conversations (Sessions) in this workspace: delegate to new Sessions on any machine and directory, chat with or steer existing ones, read their history and status, track asynchronous Operations and their results; propose Schedules and Agent Roles; run and watch long commands with automations; discover machines, projects, agent configurations and MCP servers; report web or native simulator previews; upload images and files into this chat; send product feedback.';
+  'Lody tools coordinate work across Lody conversations (Sessions) and workspace Bots: delegate to new Sessions on any machine and directory, chat with or steer existing ones, read their history and status, track asynchronous Operations and their results; send collaboration requests to colleague Bots and check their replies; propose Schedules and Agent Roles; run and watch long commands with automations; discover machines, projects, Bots, agent configurations and MCP servers; report web or native simulator previews; upload images and files into this chat; send product feedback.';
 
-export function buildLodyMcpServer(): McpServer {
-  return buildSessionToolServer();
+export function buildLodyMcpServer(options?: LodyMcpServerOptions): McpServer {
+  return buildSessionToolServer(undefined, options);
 }
 
-export function buildSessionToolServer(handlers?: SessionToolHandlers): McpServer {
+export function buildSessionToolServer(
+  handlers?: SessionToolHandlers,
+  options?: LodyMcpServerOptions
+): McpServer {
   // The HTTP host is long-lived and the stdio server normally lives for the
   // Agent session. Initialization is idempotent and local-platform telemetry
   // remains hard-disabled inside the analytics layer.
   initCliAnalytics();
+  const botToolsExposure: BotToolsExposure = options?.botTools ?? 'none';
+  const isCollabRequestReadOnly = botToolsExposure === 'collab_request';
+  const memoryToolsEnabled = options?.memoryTools === true && botToolsExposure !== 'none';
+  const memoryCoverage = memoryToolsEnabled
+    ? isCollabRequestReadOnly
+      ? `${LODY_MCP_COVERAGE} Read and search the session’s bound Lody Memory files.`
+      : `${LODY_MCP_COVERAGE} Read, search, and update the session’s bound Lody Memory files.`
+    : LODY_MCP_COVERAGE;
   const server = new McpServer(
     {
       name: 'lody',
@@ -6456,11 +6772,12 @@ export function buildSessionToolServer(handlers?: SessionToolHandlers): McpServe
     },
     {
       instructions: [
-        LODY_MCP_COVERAGE,
+        memoryCoverage,
         'Session mentions use [@Title](lody://session/<sessionId>?workspace=<workspaceId>); old transcripts may use session://<sessionId>.',
         'To read or address a conversation, pass its URI, @mention token, bare session ID, or unique ID prefix; explicit workspaces must match this tool context, and child conversations require the child reference directly.',
         'Paginate with nextCursor when you need older turns.',
         'Agent Role mentions use [Agent Role: <name> (agentRoleId: <id>)], plus agentRoleMachineId when a target was chosen; pass the Role id, @mention, unique name, or ID prefix directly to lody_session_create without probing lody_catalog first—single-machine Roles resolve automatically, and multi-machine Roles return candidate machines if agentRoleMachineId is required.',
+        'Bot mentions use [Bot: <name> (botId: <id>)] with resolved targets in <bot_mentions>; use lody_session_chat with the listed sessionId for your own or shared Team Bots, and lody_bot_request (when available) for a colleague Bot instead of opening their private chat.',
         'Today outline links use lody://today/<encodedUserId>/<YYYY-MM-DD>?workspace=<workspaceId>[&focus=<encodedTreeId>]; read Today notes with lody_today and edit them with lody_today_edit.',
         LODY_HELP_INSTRUCTIONS,
         SESSION_COLLABORATION_GUIDANCE,
@@ -6468,8 +6785,19 @@ export function buildSessionToolServer(handlers?: SessionToolHandlers): McpServe
       ].join(' '),
     }
   );
-  const toolServer = createToolHelpServer(server);
-  registerLodySkills(server);
+  const isToolAllowed = (name: string) => isToolAllowedForBotExposure(botToolsExposure, name);
+  const rawToolServer = createToolHelpServer(server);
+  const toolServer: typeof rawToolServer = {
+    registerTool: ((name: string, config: unknown, callback: unknown) => {
+      if (!isToolAllowed(name)) {
+        return undefined as never;
+      }
+      return rawToolServer.registerTool(name, config as never, callback as never);
+    }) as typeof rawToolServer.registerTool,
+  };
+  if (!isCollabRequestReadOnly) {
+    registerLodySkills(server);
+  }
   const scheduleDeps = {
     execute: async (command: ScheduleCommand) => {
       const ctx = getSessionContext();
@@ -6594,8 +6922,29 @@ export function buildSessionToolServer(handlers?: SessionToolHandlers): McpServe
         { workspaceId: getMcpWorkspaceId(ctx), sessionId: ctx.sessionId, userId },
         result
       );
-    }
+    },
+    isToolAllowed
   );
+
+  registerBotTools({
+    registerSessionTool,
+    botToolsExposure,
+    isToolAllowed,
+    getSessionContext,
+    jsonTextResult,
+    mcpErrorResult,
+    tryCreateCommandAttachmentTransfer,
+    readCallerAttachmentHistory,
+    readDelegatedAttachmentTurn,
+  });
+
+  registerMemoryTools({
+    registerSessionTool,
+    enabled: memoryToolsEnabled,
+    getSessionContext,
+    jsonTextResult,
+    mcpErrorResult,
+  });
 
   const withMcpWorkspace = async <T>(
     loggerName: string,
@@ -6682,15 +7031,27 @@ export function buildSessionToolServer(handlers?: SessionToolHandlers): McpServe
     // Schedule reads use the schedule command client from this process, as before.
     schedules: scheduleCatalogAction(scheduleDeps),
     members: createTodayMembersCatalogAction(runTodayMcpContext, mcpErrorResult),
+    bots: botCatalogAction({
+      withWorkspace: (loggerName, fn) =>
+        withMcpWorkspace(loggerName, ({ ctx, source, workspace, manager }) =>
+          fn({
+            ctx,
+            requesterUserId: source.userId,
+            workspaceId: workspace.id as WorkspaceId,
+            manager,
+          })
+        ),
+      mcpErrorResult,
+    }),
   };
   registerSessionTool(
     CATALOG_TOOL_NAME,
     {
       summary:
-        'Read-only workspace listings: machines, projects, MCP servers, agent configs, agent Roles, Schedules and members.',
+        'Read-only workspace listings: machines, projects, MCP servers, agent configs, agent Roles, Schedules, members and Bots.',
       title: 'Read the Lody workspace catalog',
       description:
-        'Read-only listings of workspace resources, each an action: machines, projects, mcp_servers, agent_configs, agent_roles, schedules and members. agent_configs, agent_roles and schedules also read one item by id. Every list pages with nextCursor (schedules use offset). Nothing is changed.',
+        'Read-only listings of workspace resources, each an action: machines, projects, mcp_servers, agent_configs, agent_roles, schedules, members and bots. agent_configs, agent_roles and schedules also read one item by id. Every list pages with nextCursor (schedules use offset). Nothing is changed.',
       inputSchema: actionToolInputSchema(catalogActions, ['machines']),
       actions: catalogActions,
       annotations: { readOnlyHint: true },
@@ -7100,6 +7461,13 @@ export function buildSessionToolServer(handlers?: SessionToolHandlers): McpServe
         if (isBatchModeInput(input)) {
           const batch: SessionCreateManyToolInput =
             SessionCreateManyRuntimeInputSchema.parse(input);
+          const roleIds = batch.items
+            .map((item) => item.agentRoleId ?? batch.defaults?.agentRoleId)
+            .filter((id): id is string => Boolean(id));
+          await assertTriggerTurnDelegationAllowed({
+            requestedCount: batch.items.length,
+            requestedRoleIds: roleIds,
+          });
           return jsonTextResult(await startSessionCreateManyOperation(batch));
         }
         const args: SessionCreateToolInput = SessionCreateRuntimeInputSchema.parse(input);
@@ -7109,6 +7477,10 @@ export function buildSessionToolServer(handlers?: SessionToolHandlers): McpServe
             await snapshotOperation(ctx.sessionId as SessionId, args.operationId)
           );
         }
+        await assertTriggerTurnDelegationAllowed({
+          requestedCount: 1,
+          requestedRoleIds: args.agentRoleId ? [args.agentRoleId] : [],
+        });
         if (args.operationId) {
           return jsonTextResult(await startSessionCreateOperation(args));
         }
@@ -7262,6 +7634,19 @@ export function buildSessionToolServer(handlers?: SessionToolHandlers): McpServe
           if (sessionId === (await readInvokingChatSender(manager, currentSession, invoking))) {
             throw reverseChatError();
           }
+          await assertTriggerTurnDelegationAllowed({
+            requestedCount: 1,
+            currentSession,
+            resolveRequestedRoleIds: async () => {
+              const roleId = await readSessionEffectiveAgentRoleId(manager, targetSession, {
+                auth,
+                workspaceId: workspace.id as WorkspaceId,
+                machineId: targetSession.machineId,
+                requesterUserId: invoking.identity.userId,
+              });
+              return roleId ? [roleId] : [];
+            },
+          });
           await freezeInvokingAuthor(manager, currentSession, invoking);
           const result = await sendSessionChatResult(
             auth,

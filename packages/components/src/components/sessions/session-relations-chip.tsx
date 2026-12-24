@@ -24,10 +24,12 @@ import {
   type SessionId,
   type SessionMeta,
 } from '@lody/shared';
+import { useBotProfileForSession } from '@/hooks/use-workspace-bots-catalog';
 
 import { getAgentMetaByIdAtomFamily } from '@/atoms/agents';
 import { allActiveSessionsAtom } from '@/atoms/doc-meta';
 import { sessionLiveStatusAtomFamily } from '@/atoms/presence';
+import { BotAuthorAvatar } from '@/components/ai-gui/message-author-identity';
 import { AgentIcon } from '@/components/icons/agent-icon';
 import { SessionRowStatusIndicator } from '@/components/sidebar-row-shared';
 import { sessionHasUnreadMessages } from '@/lib/session-read-receipt';
@@ -567,7 +569,9 @@ export function SessionRelationButton({
 }) {
   const { t } = useTranslation();
   const agentConfig = useAtomValue(getAgentMetaByIdAtomFamily(session.agentConfigId));
-  const title = session.title?.trim() || t('sessions.untitled', 'Untitled session');
+  const botProfile = useBotProfileForSession(session);
+  const title =
+    botProfile?.name || session.title?.trim() || t('sessions.untitled', 'Untitled session');
   const {
     isWaitingPermission: waiting,
     hasUnreadMessages: unread,
@@ -590,12 +594,16 @@ export function SessionRelationButton({
         panelRow === 'settled' && styles.settledRow
       )}
     >
-      <AgentIcon
-        cliType={session.cliType}
-        agentType={session.agentType}
-        env={agentConfig?.env ?? getSessionLaunchConfigLegacyFields(session)?.env}
-        {...stylex.props(styles.agent, panelRow === 'settled' && styles.settledAgent)}
-      />
+      {botProfile ? (
+        <BotAuthorAvatar avatarUrl={botProfile.avatarUrl} size="mini" />
+      ) : (
+        <AgentIcon
+          cliType={session.cliType}
+          agentType={session.agentType}
+          env={agentConfig?.env ?? getSessionLaunchConfigLegacyFields(session)?.env}
+          {...stylex.props(styles.agent, panelRow === 'settled' && styles.settledAgent)}
+        />
+      )}
       <span {...stylex.props(styles.title)}>{title}</span>
       {/* `waiting > working > failed > unread`, tested in that order. */}
       {panelRow && working && !waiting ? (

@@ -1055,6 +1055,32 @@ export class Lody {
     return responses as LocalSessionControlResponse[];
   }
 
+  setBotTriggers(
+    service: import('@/automations/connectors/service').BotTriggerService | undefined
+  ): void {
+    this.runtime.setBotTriggers(service);
+  }
+
+  setBotCollabRequests(
+    service: import('@/bot/bot-collab-request-service').BotCollabRequestService | undefined
+  ): void {
+    this.runtime.setBotCollabRequests(service);
+  }
+
+  enqueueSessionCheck(sessionId: SessionId): void {
+    this.runtime.enqueueSessionCheck(sessionId);
+  }
+
+  readBotStoreDiagnostics(sessionId: SessionId) {
+    return this.runtime.readBotStoreDiagnostics(sessionId);
+  }
+
+  getBotChannelImageStore():
+    | import('@/automations/connectors/types').BotChannelImageStore
+    | undefined {
+    return this.runtime.getBotChannelImageStore();
+  }
+
   async dispatchLocalMachineRpc(
     message: LocalMachineRpcRequestValidated,
     signal?: AbortSignal

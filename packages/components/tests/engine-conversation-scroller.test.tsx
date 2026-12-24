@@ -1509,3 +1509,55 @@ it('re-anchors a hidden tab to the latest user row when reshown with a new unrea
     unmount(ctx);
   }
 });
+
+it('mode=follow unread entry supersedes stale saved read state and returns hidden tabs to bottom sticky', async () => {
+  const sessionId = 'engine-bot-unread-follow' as SessionId;
+  const keys = rowKeys(30);
+  saveScrollState(sessionId, {
+    formatVersion: 1,
+    intent: {
+      kind: 'read',
+      anchor: {
+        kind: 'row',
+        turnId: 'r2',
+        turnIndex: 2,
+        rowKey: 'r2',
+        item: null,
+        offsetPx: 0,
+      },
+      screenY: 0,
+    },
+    sizes: null,
+  });
+
+  const hidden = { current: false };
+  const ctx = mount(sessionId, keys, undefined, {
+    strict: true,
+    hidden,
+    contentTop: 24,
+    entryAnchor: { token: 1, rowKey: null, synced: true, mode: 'follow' },
+  });
+  try {
+    await ctx.settle();
+    expect(ctx.state.current?.isSticky).toBe(true);
+
+    // User scrolls up to read earlier messages, then hides the tab.
+    await act(async () => {
+      ctx.handle.current?.scrollRowToTop(2, { smooth: false });
+    });
+    await ctx.settle();
+    expect(ctx.state.current?.isSticky).toBe(false);
+
+    hidden.current = true;
+    ctx.setKeys([...keys, 'r30']);
+    await ctx.settle();
+
+    // Reshowing with a new unread follow token lands back at the bottom in sticky follow mode.
+    hidden.current = false;
+    ctx.setEntryAnchor({ token: 2, rowKey: null, synced: true, mode: 'follow' });
+    await ctx.settle();
+    expect(ctx.state.current?.isSticky).toBe(true);
+  } finally {
+    unmount(ctx);
+  }
+});

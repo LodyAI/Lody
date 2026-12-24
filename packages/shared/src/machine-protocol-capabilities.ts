@@ -109,6 +109,7 @@ export const MACHINE_PROTOCOL_CAPABILITIES = {
   machineDiskStatus: 'machineDiskStatus',
   managedDaemonUpdates: 'managedDaemonUpdates',
   sessionInputWithdraw: 'sessionInputWithdraw',
+  botSessions: 'botSessions',
   localProjectFileSearch: 'localProjectFileSearch',
   localProjectSkillsFingerprint: 'localProjectSkillsFingerprint',
   rpcSecretV2: 'rpcSecretV2',
@@ -141,9 +142,12 @@ export const OPERATION_INBOX_PROTOCOL_VERSION = 2;
 /**
  * v1 serves identity providers (Nowledge Mem). v2 adds account providers
  * (EverMe): sign-in, install, connect/disconnect; v3 adds uninstall; v4 lets
- * an explicit refresh ask a provider that caches its probe for a fresh read.
+ * an explicit refresh ask a provider that caches its probe for a fresh read;
+ * v5 adds first-party Lody Memory repositories (`machine/memory-repo`).
  */
-export const MEMORY_PROVIDERS_PROTOCOL_VERSION = 4;
+export const MEMORY_PROVIDERS_PROTOCOL_VERSION = 5;
+export const MEMORY_REPOS_PROTOCOL_VERSION = 5;
+const MEMORY_PROVIDER_FRESH_READ_PROTOCOL_VERSION = 4;
 const MEMORY_PROVIDER_UNINSTALL_PROTOCOL_VERSION = 3;
 const ACCOUNT_MEMORY_PROVIDERS_PROTOCOL_VERSION = 2;
 const MEMORY_IDENTITY_PROVIDERS_PROTOCOL_VERSION = 1;
@@ -255,6 +259,8 @@ export const SESSION_INPUT_ACCEPTANCE_PROTOCOL_VERSION = 1;
 export const SESSION_INPUT_DISPATCH_PROTOCOL_VERSION = 1;
 /** `machine/bug-report` accepts an optional `clientLog` and merges it into the upload. */
 export const BUG_REPORT_CLIENT_LOG_PROTOCOL_VERSION = 1;
+/** Daemon honors `SessionMeta.bot`, Bot MCP tools, structured replies, and thread roots. */
+const BOT_SESSIONS_PROTOCOL_VERSION = 1;
 /**
  * `local-project/search-files` exists. An older daemon's strict request schema
  * drops the unknown type without replying, so a caller must check before sending.
@@ -355,7 +361,18 @@ export function machineSupportsFreshMemoryRead(
   return machineSupportsProtocolCapability(
     machine,
     MACHINE_PROTOCOL_CAPABILITIES.memoryProviders,
-    MEMORY_PROVIDERS_PROTOCOL_VERSION
+    MEMORY_PROVIDER_FRESH_READ_PROTOCOL_VERSION
+  );
+}
+
+/** Whether the daemon serves first-party Lody Memory repository RPC (`machine/memory-repo`). */
+export function machineSupportsMemoryRepos(
+  machine: MachineProtocolCapabilityCarrier | null | undefined
+): boolean {
+  return machineSupportsProtocolCapability(
+    machine,
+    MACHINE_PROTOCOL_CAPABILITIES.memoryProviders,
+    MEMORY_REPOS_PROTOCOL_VERSION
   );
 }
 
@@ -481,6 +498,7 @@ export const CURRENT_MACHINE_PROTOCOL_CAPABILITIES: MachineProtocolCapabilities 
   [MACHINE_PROTOCOL_CAPABILITIES.sessionInputAcceptance]: SESSION_INPUT_ACCEPTANCE_PROTOCOL_VERSION,
   [MACHINE_PROTOCOL_CAPABILITIES.sessionInputDispatch]: SESSION_INPUT_DISPATCH_PROTOCOL_VERSION,
   [MACHINE_PROTOCOL_CAPABILITIES.bugReportClientLog]: BUG_REPORT_CLIENT_LOG_PROTOCOL_VERSION,
+  [MACHINE_PROTOCOL_CAPABILITIES.botSessions]: BOT_SESSIONS_PROTOCOL_VERSION,
   [MACHINE_PROTOCOL_CAPABILITIES.localProjectFileSearch]:
     LOCAL_PROJECT_FILE_SEARCH_PROTOCOL_VERSION,
   [MACHINE_PROTOCOL_CAPABILITIES.localProjectSkillsFingerprint]:
@@ -490,6 +508,21 @@ export const CURRENT_MACHINE_PROTOCOL_CAPABILITIES: MachineProtocolCapabilities 
     SESSION_TITLE_REGENERATION_PROTOCOL_VERSION,
   [MACHINE_PROTOCOL_CAPABILITIES.sessionAgentSwitch]: SESSION_AGENT_SWITCH_PROTOCOL_VERSION,
 };
+
+/**
+ * Whether the target daemon honors `SessionMeta.bot`. An older daemon
+ * ignores the marker and would run the conversation without its system prompt,
+ * so creators must not write it there.
+ */
+export function machineSupportsBotSessions(
+  machine: MachineProtocolCapabilityCarrier | null | undefined
+): boolean {
+  return machineSupportsProtocolCapability(
+    machine,
+    MACHINE_PROTOCOL_CAPABILITIES.botSessions,
+    BOT_SESSIONS_PROTOCOL_VERSION
+  );
+}
 
 /**
  * Whether the daemon takes part in `rpc-secret`. Released daemons drop requests they

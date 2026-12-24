@@ -69,6 +69,7 @@ import type { E2eeMemberRequests, E2eeMemberReplies } from './e2ee-members';
 import type { E2eeMachineSharingRequests, E2eeMachineSharingReplies } from './e2ee-machine-sharing';
 export type * from './e2ee-machine-sharing';
 export type * from './cloud-machines';
+export type * from './memory-storage';
 import type {
   CloudMachinePowerState,
   CloudMachineShape,

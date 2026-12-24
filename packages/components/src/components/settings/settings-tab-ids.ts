@@ -9,6 +9,7 @@ export type SettingsTabId =
   | 'machines'
   | 'agents'
   | 'lody-agent'
+  | 'bot'
   | 'memory'
   | 'agent-roles'
   | 'prompt-shortcuts'
