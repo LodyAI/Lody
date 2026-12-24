@@ -166,25 +166,44 @@ impl WiredE2eeBundle {
         clock: Arc<dyn ClockPort>,
     ) -> PortResult<Self> {
         let network = build_network_policy(host_env);
-        let (profile, auth_token) = resolve_profile_and_token(host_env, &network)?;
+        let profile = resolve_profile(host_env, &network)?;
+        let cli_token = load_server_bearer_token(&host_env.data_dir, &profile);
         Self::prepare_with_profile_and_token(
             host_env,
             effective_data_dir,
             machine_id,
             profile,
-            auth_token,
+            cli_token,
+            clock,
+        )
+    }
+
+    /// An explicit pairing only uses the device grant, even if a CLI login exists.
+    pub fn prepare_paired(
+        host_env: &HostEnv,
+        effective_data_dir: &Path,
+        machine_id: impl Into<String>,
+        clock: Arc<dyn ClockPort>,
+    ) -> PortResult<Self> {
+        let profile = resolve_profile(host_env, &build_network_policy(host_env))?;
+        Self::prepare_with_profile_and_token(
+            host_env,
+            effective_data_dir,
+            machine_id,
+            profile,
+            None,
             clock,
         )
     }
 
     /// Creates all connected E2EE adapters using an explicit [`ServerProfile`] and optional
-    /// auth/CLI token (without reading persisted `server-profile.json` or `credentials.json`).
+    /// CLI API key (without reading persisted `server-profile.json` or `credentials.json`).
     pub fn prepare_with_profile_and_token(
         host_env: &HostEnv,
         effective_data_dir: &Path,
         machine_id: impl Into<String>,
         mut profile: ServerProfile,
-        auth_token: Option<String>,
+        cli_token: Option<String>,
         clock: Arc<dyn ClockPort>,
     ) -> PortResult<Self> {
         let machine_id = machine_id.into();
@@ -220,7 +239,7 @@ impl WiredE2eeBundle {
             Arc::clone(&clock),
         );
         cfg.custody_mode = custody_mode;
-        cfg.auth_token = auth_token;
+        cfg.cli_token = cli_token;
         cfg.keyring_bridge = Arc::clone(&keyring_bridge) as Arc<dyn E2eeKeyringBridgePort>;
         cfg.wipe_fence = wipe_fence;
         if host_env.e2ee_dev_custody {
@@ -292,6 +311,17 @@ impl WiredE2eeBundle {
         engine_hub: Arc<LoroEngineHub>,
         cloud_bridge: Option<&Arc<CloudSyncBridge>>,
     ) -> PortResult<Vec<String>> {
+        self.bind_and_restore_selected(runtime, engine_hub, cloud_bridge, None)
+            .await
+    }
+
+    pub async fn bind_and_restore_selected(
+        &self,
+        runtime: &DaemonRuntime,
+        engine_hub: Arc<LoroEngineHub>,
+        cloud_bridge: Option<&Arc<CloudSyncBridge>>,
+        selected: Option<(&str, &str)>,
+    ) -> PortResult<Vec<String>> {
         let private_keys: Arc<dyn lody_ports::PrivateRoomKeys> = Arc::clone(&self.controller) as _;
         engine_hub.set_private_room_keys(KeyringOwner::Machine, &private_keys);
         self.keyring_bridge.attach_hub(engine_hub);
@@ -338,7 +368,7 @@ impl WiredE2eeBundle {
             let provider = Arc::clone(&self.controller) as Arc<dyn E2eeWorkspaceAccessProvider>;
             bridge.set_e2ee_provider(Some(provider));
         }
-        self.controller.restore_persisted_workspaces().await
+        self.controller.restore_selected_workspaces(selected).await
     }
 
     /// Synchronous counterpart to [`Self::bind_and_restore`] for `StorageOnly` oneshots (e.g. `lody pair --offer`).
@@ -471,16 +501,15 @@ fn build_network_policy(host_env: &HostEnv) -> BackendNetworkPolicy {
     }
 }
 
-fn resolve_profile_and_token(
+fn resolve_profile(
     host_env: &HostEnv,
     network: &BackendNetworkPolicy,
-) -> PortResult<(ServerProfile, Option<String>)> {
+) -> PortResult<ServerProfile> {
     if let Some(mut profile) = load_server_profile(&host_env.data_dir)? {
         if profile.network.custom_ca_bundle_path.is_none() {
             profile.network.custom_ca_bundle_path = network.custom_ca_bundle_path.clone();
         }
-        let token = load_server_bearer_token(&host_env.data_dir, &profile);
-        return Ok((profile, token));
+        return Ok(profile);
     }
     let origin = host_env
         .server_url
@@ -509,8 +538,7 @@ fn resolve_profile_and_token(
     })
     .to_string();
     let profile = ServerProfile::from_discovery_json(origin, &discovery_json, network.clone())?;
-    let token = load_server_bearer_token(&host_env.data_dir, &profile);
-    Ok((profile, token))
+    Ok(profile)
 }
 
 // ---------------------------------------------------------------------------
@@ -2465,8 +2493,7 @@ mod tests {
                 .then(|| data.path().to_string_lossy().into_owned())
         })
         .unwrap();
-        let (profile, _) =
-            resolve_profile_and_token(&env, &BackendNetworkPolicy::default()).unwrap();
+        let profile = resolve_profile(&env, &BackendNetworkPolicy::default()).unwrap();
         let open = || {
             let clock: Arc<dyn ClockPort> = Arc::new(lody_runtime::SystemClock::new());
             let mut config = E2eeMachineControllerConfig::new(
@@ -2524,8 +2551,7 @@ mod tests {
             _ => None,
         })
         .unwrap();
-        let (profile, _) =
-            resolve_profile_and_token(&env, &BackendNetworkPolicy::default()).unwrap();
+        let profile = resolve_profile(&env, &BackendNetworkPolicy::default()).unwrap();
         assert_eq!(profile.server_origin, "https://worker.example");
         assert_eq!(profile.discovery.control_api_url, "https://convex.example");
         assert_eq!(profile.discovery.auth_issuer_url, "https://site.example");

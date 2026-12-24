@@ -258,7 +258,12 @@ import {
 } from '@/hooks/use-machine-flock-rows';
 import { createCodeCollabFileIndexCache } from '@/lib/code-collab-file-index-cache';
 import { nativeCodeCollabFileIndexOpener } from '@/lib/code-collab-file-index-native';
-import { getIpcServices, onIpcEvent, sendLocalSessionControl } from '@/lib/electron-ipc-client';
+import {
+  getElectronIpcBridgeOverride,
+  getIpcServices,
+  onIpcEvent,
+  sendLocalSessionControl,
+} from '@/lib/electron-ipc-client';
 import { createRoostHistoryReplica, type RoostHistoryReplica } from '@/lib/roost-history-replica';
 import { encryptedRoostReplicaDbName } from '@/lib/roost-replica/db-names';
 import { roostReplicaDbName } from '@/lib/roost-replica/storage';
@@ -829,8 +834,13 @@ export async function createWorkspaceRuntime(deps: RuntimeDeps): Promise<Workspa
     (await getIpcServices()?.nativeWorkspaceMeta?.ownsTodayPages({
       workspaceId: deps.workspaceId,
     })) === true;
+  // Only the Rust app-server supports native per-session protection. The
+  // shared TS host uses the paired provider for these documents and history.
+  const externalPrivate = protectedContent && !getElectronIpcBridgeOverride()?.privateSessions;
   const ownsNativeDoc = (docId: string) =>
-    isNativeDocId(docId) && (nativeOwnsToday || !isNativeTodayDocId(docId));
+    !(externalPrivate && docId.startsWith('session-ps1_')) &&
+    isNativeDocId(docId) &&
+    (nativeOwnsToday || !isNativeTodayDocId(docId));
   const legacyOptions = {
     ...repoOptions,
     metaPeerPool: rendererMetaPeers(JSON.stringify([deps.accountId, cacheIdentity.repoDbName])),
@@ -922,6 +932,7 @@ export async function createWorkspaceRuntime(deps: RuntimeDeps): Promise<Workspa
       storage: repoStorage,
       docCursors: remoteCursorStore,
       meta: nativeMeta,
+      isSessionDoc: (docId) => isNativeSessionDocId(docId) && ownsNativeDoc(docId),
       isReplicaDoc: (docId) => isNativeReplicaDocId(docId) && ownsNativeDoc(docId),
       signal: legacyBacklogReplay.signal,
       // Warn level so main's log keeps every round: it runs only on the native engine.
@@ -5948,7 +5959,7 @@ export async function createWorkspaceRuntime(deps: RuntimeDeps): Promise<Workspa
 
   const createSessionStore = async (sessionId: SessionId): Promise<SessionDocStore> => {
     const roomId = getSessionRoomId(sessionId);
-    if (nativeMeta && isNativeSessionDocId(roomId)) {
+    if (nativeMeta && isNativeSessionDocId(roomId) && ownsNativeDoc(roomId)) {
       // A first send with attachments navigates before its in-memory draft
       // has a Session row. Main cannot authorize a document until the writer
       // publishes the owning machine. Do not wait for delivery: the writer

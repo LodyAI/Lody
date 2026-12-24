@@ -97,6 +97,9 @@ fn spawn_remote_catalog_refresh(
     cancel: CancellationToken,
     tracker: &TaskTracker,
 ) {
+    if context.bridge.paired_workspace().is_some() {
+        return;
+    }
     drop(tracker.spawn(async move {
         let mut ticker = tokio::time::interval(REMOTE_CATALOG_REFRESH_INTERVAL);
         ticker.tick().await;
@@ -170,6 +173,8 @@ pub struct DaemonRunMetadata {
     pub data_plane_socket_path: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub terminal_socket_path: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub paired_workspace: Option<String>,
 }
 
 impl DaemonRunMetadata {
@@ -1756,6 +1761,9 @@ async fn serve_local_daemon_inner(
     let default_machine_name = resolve_local_machine_name(&machine_id);
     let catalog_path = data_dir.join("workspace-catalog.json");
 
+    let paired_workspace = remote_sync
+        .as_ref()
+        .and_then(|bridge| bridge.paired_workspace().map(str::to_owned));
     let remote_bootstrap_result = if let Some(bridge) = remote_sync.as_ref() {
         let bridge_owned = Arc::clone(bridge);
         let dd = data_dir.to_path_buf();
@@ -1809,7 +1817,8 @@ async fn serve_local_daemon_inner(
 
     let now_ms = service.clock().now_epoch_ms().as_u64();
     let default_user_id = if let Some(ref boot) = remote_bootstrap {
-        if !bootstrap_failed_offline {
+        // A device grant says nothing about account membership. Never rewrite the account cache.
+        if !bootstrap_failed_offline && paired_workspace.is_none() {
             crate::data_plane::write_remote_workspace_catalog(
                 &catalog_path,
                 &machine_id,
@@ -1850,6 +1859,9 @@ async fn serve_local_daemon_inner(
         service.clock(),
         service.ids(),
     );
+    if paired_workspace.is_some() {
+        local_machine_cfg.workspace_owners.clear();
+    }
     let local_user_id = if let Some(ref boot) = remote_bootstrap {
         boot.user_id.clone()
     } else if let Some(cred_uid) = effective_credential_user_id(data_dir) {
@@ -2127,6 +2139,7 @@ async fn serve_local_daemon_inner(
         started_at: lody_telemetry::format_iso_utc_timestamp(now_ms as i64),
         token: Some(token.clone()),
         data_plane_socket_path: dp_path.as_ref().map(|p| p.to_string_lossy().into_owned()),
+        paired_workspace,
         terminal_socket_path: Some(term_sock.to_string_lossy().into_owned()),
     };
     let run_file = DaemonRunMetadata::file_path(data_dir);

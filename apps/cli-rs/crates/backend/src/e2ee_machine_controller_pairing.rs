@@ -306,6 +306,34 @@ impl E2eeMachineLifecycleController {
         ))
     }
 
+    /// Bind the daemon identity to the restored custody record, never to the CLI argument alone.
+    pub fn paired_sync_bridge(
+        self: &Arc<Self>,
+        env: crate::CloudEnvConfig,
+        account: &str,
+        workspace: &str,
+    ) -> PortResult<Arc<crate::CloudSyncBridge>> {
+        if !self
+            .workspaces
+            .read()
+            .get(workspace)
+            .is_some_and(|slot| slot.lock().account_id == account)
+        {
+            return Err(PortError::auth_revoked(
+                "paired machine identity is not mounted",
+            ));
+        }
+        let bridge = crate::CloudSyncBridge::for_paired_machine(
+            env,
+            &self.cfg.profile,
+            &self.cfg.data_dir,
+            account,
+            workspace,
+        )?;
+        bridge.set_e2ee_provider(Some(self.clone()));
+        Ok(bridge)
+    }
+
     /// Encrypted mounts have already obtained a credential-scoped Streams grant.
     /// A remote host also needs a live service binding to this machine and genesis.
     pub(super) async fn verify_paired_machine(

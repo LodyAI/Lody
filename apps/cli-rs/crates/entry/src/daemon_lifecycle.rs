@@ -589,6 +589,7 @@ mod stop_stale_record_tests {
                 token: Some("synthetic-token".to_string()),
                 data_plane_socket_path: None,
                 terminal_socket_path: None,
+                paired_workspace: None,
             };
             fs::write(
                 DaemonRunMetadata::file_path(dir.path()),

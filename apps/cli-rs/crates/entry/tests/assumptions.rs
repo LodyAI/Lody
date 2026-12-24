@@ -672,7 +672,23 @@ fn cli_dispatch_and_runner_upgrade_verify_sha256_and_rollback_failing_candidate(
 
     assert_eq!(
         parse_cli_args(&["daemon".to_string(), "runner".to_string()]).unwrap(),
-        DispatchPlan::RunDaemonRunner
+        DispatchPlan::RunDaemonRunner {
+            resume: false,
+            paired_workspace: None
+        }
+    );
+    assert_eq!(
+        parse_cli_args(&[
+            "daemon".into(),
+            "runner".into(),
+            "--paired-workspace".into(),
+            "acct/ws_1".into()
+        ])
+        .unwrap(),
+        DispatchPlan::RunDaemonRunner {
+            resume: false,
+            paired_workspace: Some("acct/ws_1".into())
+        }
     );
     use lody_entry::AuthCredentialSource;
     assert_eq!(
@@ -800,6 +816,7 @@ fn cli_dispatch_and_runner_upgrade_verify_sha256_and_rollback_failing_candidate(
         }),
         last_outcome: None,
         supervisor_pid: None,
+        paired_workspace: None,
     };
     save_runner_state(&data_dir, &state).unwrap();
 
@@ -1298,6 +1315,7 @@ fn live_daemon_machine_rpc_status_steer_and_local_project_control_parity_and_gua
                 recorded_at_ms: 1_760_000_000_000,
             }),
             supervisor_pid: None,
+            paired_workspace: None,
         },
     )
     .unwrap();

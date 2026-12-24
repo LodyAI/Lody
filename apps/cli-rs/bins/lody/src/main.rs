@@ -603,11 +603,28 @@ fn resolve_connected_composition(
 #[cfg(feature = "connected")]
 fn resolve_backend_with_bridge(
     host_env: &HostEnv,
+    device_only: bool,
     clock: &Arc<dyn ClockPort>,
 ) -> PortResult<(
     ResolvedBackendComposition,
     Option<Arc<lody_backend::CloudSyncBridge>>,
 )> {
+    if device_only {
+        let profile = lody_backend::load_server_profile(&host_env.data_dir)?;
+        return Ok((
+            ResolvedBackendComposition {
+                effective_data_dir: profile
+                    .as_ref()
+                    .map(|p| p.scoped_data_dir(&host_env.data_dir))
+                    .unwrap_or_else(|| host_env.data_dir.clone()),
+                has_isolated_backend_profile: profile
+                    .is_some_and(|p| !p.server_id.is_official_cloud()),
+                backend: None,
+                remote_sync: None,
+            },
+            None,
+        ));
+    }
     resolve_connected_composition(host_env, clock)
 }
 
@@ -654,6 +671,7 @@ fn build_identity_store(
 #[cfg(feature = "connected")]
 #[allow(clippy::too_many_arguments)]
 fn compose_runtime_connected(
+    device_only: bool,
     host_env: &HostEnv,
     effective_data_dir: PathBuf,
     has_isolated_backend_profile: bool,
@@ -673,12 +691,21 @@ fn compose_runtime_connected(
         Arc::clone(&clock),
     )
     .get_or_create_machine_id()?;
-    let bundle = e2ee_wiring::WiredE2eeBundle::prepare(
-        host_env,
-        &effective_data_dir,
-        machine_id.0,
-        Arc::clone(&clock),
-    )?;
+    let bundle = if device_only {
+        e2ee_wiring::WiredE2eeBundle::prepare_paired(
+            host_env,
+            &effective_data_dir,
+            machine_id.0,
+            Arc::clone(&clock),
+        )
+    } else {
+        e2ee_wiring::WiredE2eeBundle::prepare(
+            host_env,
+            &effective_data_dir,
+            machine_id.0,
+            Arc::clone(&clock),
+        )
+    }?;
     let mut cfg = DaemonHostConfig::new(effective_data_dir, clock, ids);
     cfg.has_isolated_backend_profile = has_isolated_backend_profile;
     cfg.host_env = Some(host_env.clone());
@@ -763,9 +790,14 @@ fn start_background_daemon(
     clock: &dyn ClockPort,
     skip_auth_check: bool,
     credential_supplied: bool,
+    paired_workspace: Option<&str>,
 ) -> Result<(), String> {
-    preflight_background_start(host_env, skip_auth_check, credential_supplied)?;
-    start_daemon_detached(data_dir, clock)
+    preflight_background_start(
+        host_env,
+        skip_auth_check || paired_workspace.is_some(),
+        credential_supplied,
+    )?;
+    start_daemon_detached(data_dir, clock, paired_workspace)
 }
 
 /// The `lody pair --start` tail: start the daemon for the workspace a pairing just recorded,
@@ -785,7 +817,7 @@ fn start_paired_daemon(
     if let Err(err) = lody_entry::resolve_paired_workspace(data_dir, reference) {
         return DaemonStart::Failed(err.message);
     }
-    match start_background_daemon(host_env, data_dir, clock, false, false) {
+    match start_background_daemon(host_env, data_dir, clock, false, false, Some(reference)) {
         Ok(()) => DaemonStart::Started,
         Err(message) => DaemonStart::Failed(message),
     }
@@ -994,7 +1026,19 @@ fn main() -> ExitCode {
             None,
         )
     } else {
-        match resolve_backend_with_bridge(&host_env, &clock) {
+        let device_only = matches!(
+            &plan,
+            Some(
+                DispatchPlan::StartDaemonBackground {
+                    paired_workspace: Some(_),
+                    ..
+                } | DispatchPlan::RunDaemonForeground {
+                    paired_workspace: Some(_),
+                    ..
+                } | DispatchPlan::RunDaemonRunner { .. }
+            )
+        );
+        match resolve_backend_with_bridge(&host_env, device_only, &clock) {
             Ok(resolved) => resolved,
             Err(err) => {
                 eprintln!("{err}");
@@ -1044,10 +1088,10 @@ fn main() -> ExitCode {
     }
     let is_foreground_daemon = matches!(
         plan,
-        Some(DispatchPlan::RunDaemonForeground { .. } | DispatchPlan::RunDaemonRunner)
+        Some(DispatchPlan::RunDaemonForeground { .. } | DispatchPlan::RunDaemonRunner { .. })
     );
     let process_scope = match plan {
-        Some(DispatchPlan::RunDaemonRunner) => "lody_daemon::runner",
+        Some(DispatchPlan::RunDaemonRunner { .. }) => "lody_daemon::runner",
         _ => "lody_daemon::process",
     };
     let started_at_ms = clock.now_epoch_ms().as_i64();
@@ -1099,6 +1143,7 @@ fn main() -> ExitCode {
         DispatchPlan::StartDaemonBackground {
             skip_auth_check: _skip_auth_check,
             auth: _auth,
+            paired_workspace,
             ..
         } => {
             match start_background_daemon(
@@ -1107,6 +1152,7 @@ fn main() -> ExitCode {
                 clock.as_ref(),
                 _skip_auth_check,
                 _auth.is_some(),
+                paired_workspace.as_deref(),
             ) {
                 Ok(()) => ExitCode::SUCCESS,
                 Err(err) => {
@@ -1165,7 +1211,28 @@ fn main() -> ExitCode {
                 }
             }
         }
-        DispatchPlan::RunDaemonRunner => {
+        DispatchPlan::RunDaemonRunner {
+            paired_workspace,
+            resume,
+        } => {
+            let paired_workspace = if resume {
+                match lody_entry::runner::load_runner_state(&effective_data_dir) {
+                    Ok(state) => state.and_then(|state| state.paired_workspace),
+                    Err(err) => {
+                        eprintln!("cannot restore daemon selection: {err}");
+                        return ExitCode::FAILURE;
+                    }
+                }
+            } else {
+                paired_workspace
+            };
+            if let Some(reference) = paired_workspace.as_deref()
+                && let Err(err) =
+                    lody_entry::resolve_paired_workspace(&effective_data_dir, reference)
+            {
+                eprintln!("{err}");
+                return ExitCode::from(2);
+            }
             let current_exe = match std::env::current_exe() {
                 Ok(p) => p,
                 Err(err) => {
@@ -1180,6 +1247,7 @@ fn main() -> ExitCode {
                 &current_exe,
                 daemon_version(),
                 clock.as_ref(),
+                paired_workspace.as_deref(),
             ) {
                 Ok(()) => {
                     record_daemon_exit(0, None);
@@ -1336,9 +1404,12 @@ fn main() -> ExitCode {
                     return ExitCode::FAILURE;
                 }
             };
+            #[cfg(feature = "connected")]
+            let mut pairing_unavailable = false;
             let exit_res = tokio_rt.block_on(async {
                 #[cfg(feature = "connected")]
                 let (runtime, engine_hub, e2ee_bundle) = match compose_runtime_connected(
+                    paired_workspace.is_some(),
                     &host_env,
                     effective_data_dir.clone(),
                     has_isolated_backend_profile,
@@ -1364,12 +1435,45 @@ fn main() -> ExitCode {
                     Err(err) => return Err(err.to_string()),
                 };
                 #[cfg(feature = "connected")]
+                let selected = paired_workspace
+                    .as_deref()
+                    .map(|reference| {
+                        lody_entry::resolve_paired_workspace(&effective_data_dir, reference)
+                    })
+                    .transpose()
+                    .map_err(|err| format!("failed to select paired workspace: {err}"))?;
+                #[cfg(feature = "connected")]
                 if let Err(err) = e2ee_bundle
-                    .bind_and_restore(&runtime, Arc::clone(&engine_hub), cloud_bridge.as_ref())
+                    .bind_and_restore_selected(
+                        &runtime,
+                        Arc::clone(&engine_hub),
+                        cloud_bridge.as_ref(),
+                        selected
+                            .as_ref()
+                            .map(|ws| (ws.account_id.as_str(), ws.workspace_id.as_str())),
+                    )
                     .await
                 {
                     return Err(format!("failed to initialize e2ee daemon wiring: {err}"));
                 }
+                #[cfg(feature = "connected")]
+                let remote_sync = if let Some(ws) = selected {
+                    let bridge = e2ee_bundle
+                        .controller
+                        .paired_sync_bridge(
+                            cloud_env_from_host(&host_env),
+                            &ws.account_id,
+                            &ws.workspace_id,
+                        )
+                        .map_err(|err| {
+                            pairing_unavailable = err.disposition().is_auth_revoked();
+                            format!("failed to start paired machine sync: {err}. Check the pairing or pair again.")
+                        })?;
+                    cloud_bridge = Some(Arc::clone(&bridge));
+                    Some(bridge as Arc<dyn RemoteSyncBridge>)
+                } else {
+                    remote_sync
+                };
                 #[cfg(feature = "connected")]
                 let daemon_shutdown = tokio_util::sync::CancellationToken::new();
                 #[cfg(feature = "connected")]
@@ -1593,6 +1697,12 @@ fn main() -> ExitCode {
             // Bound runtime teardown so a wedged blocking thread cannot stall process exit.
             tokio_rt.shutdown_timeout(std::time::Duration::from_secs(1));
             match exit_res {
+                #[cfg(feature = "connected")]
+                Err(err) if pairing_unavailable => {
+                    record_daemon_exit(2, Some(&err));
+                    eprintln!("{err}");
+                    ExitCode::from(2)
+                }
                 Ok((auth_exit, _)) if auth_exit != 0 => {
                     record_daemon_exit(i32::from(auth_exit), Some("auth revoked"));
                     ExitCode::from(auth_exit)
@@ -1602,9 +1712,11 @@ fn main() -> ExitCode {
                     if supervised {
                         record_daemon_exit(42, Some("remote restart"));
                         ExitCode::from(42)
-                    } else if let Err(err) =
-                        start_daemon_detached(&effective_data_dir, clock.as_ref())
-                    {
+                    } else if let Err(err) = start_daemon_detached(
+                        &effective_data_dir,
+                        clock.as_ref(),
+                        paired_workspace.as_deref(),
+                    ) {
                         record_daemon_exit(1, Some(&format!("remote restart failed: {err}")));
                         eprintln!("remote restart failed: {err}");
                         ExitCode::FAILURE
@@ -1699,6 +1811,7 @@ fn main() -> ExitCode {
             }
             #[cfg(feature = "connected")]
             let compose_res = compose_runtime_connected(
+                false,
                 &host_env,
                 effective_data_dir.clone(),
                 has_isolated_backend_profile,
