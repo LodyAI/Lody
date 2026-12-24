@@ -42,7 +42,6 @@ import { useLatestRef } from '@/hooks/use-latest-ref';
 import { CSS as DndCss } from '@dnd-kit/utilities';
 import { useTranslation } from 'react-i18next';
 import { Eye, EyeOff, FolderPlus, Pencil, SquarePen, Trash2 } from 'lucide-react';
-import { Button } from '@lody/ui/button';
 import { createPortal } from 'react-dom';
 import {
   PINNED_DROP_FLIGHT_MS,
