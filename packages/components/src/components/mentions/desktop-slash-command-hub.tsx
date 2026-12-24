@@ -644,9 +644,13 @@ export function resolveSlashHubState({
     });
   }
 
-  // Inline-typed root or scope queries with zero matches close immediately so
-  // ordinary messages like `/open the file and fix the crash` send on Enter.
-  if (explicitScope === null && effectiveQuery.length > 0 && view.items.length === 0) {
+  // Inline-typed root or scope queries with zero matches, or mid-sentence root
+  // queries that match only disabled items (e.g. `fix the script in /tmp`),
+  // close immediately so ordinary prose and paths send on Enter.
+  if (
+    (explicitScope === null && effectiveQuery.length > 0 && view.items.length === 0) ||
+    (triggerMatch.isMidSentence && effectiveScope === null && effectiveQuery.trim().length > 0)
+  ) {
     return brandSlashHubState({ status: 'closed' });
   }
 

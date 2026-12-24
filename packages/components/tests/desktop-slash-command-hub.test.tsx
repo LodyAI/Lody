@@ -1553,7 +1553,10 @@ describe('DesktopSlashCommandHub keyboard & shortcut integration', () => {
       roles: {
         activeRoleId: null,
         activeRoleName: null,
-        items: [makeRole('role-cross', 'Cloud Only', machineB, false)],
+        items: [
+          makeRole('role-cross', 'Cloud Only', machineB, false),
+          makeRole('role-tmp', 'Team Map Planner', machineB, false),
+        ],
         onSelectRole: vi.fn(),
       },
       sessionActions: {
@@ -1681,8 +1684,14 @@ describe('DesktopSlashCommandHub keyboard & shortcut integration', () => {
       expect(getInput().value).toBe(message);
     }
 
-    // 5. Ordinary mid-sentence paths never open weak fuzzy matches or trigger unrelated actions on Enter.
-    for (const message of ['call /api', 'run /test', 'edit /etc', 'go to /opt']) {
+    // 5. Ordinary mid-sentence paths never open weak fuzzy or disabled-only matches on Enter.
+    for (const message of [
+      'call /api',
+      'run /test',
+      'edit /etc',
+      'go to /opt',
+      'fix the script in /tmp',
+    ]) {
       onSend.mockClear();
       onSelectPermission.mockClear();
       onSettle.mockClear();
