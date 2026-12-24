@@ -344,7 +344,12 @@ export function ParentConversationPickerDialogView({
       async () => {
         await onSelectParent(target.sessionId, nextParentId);
       },
-      t('sessions.parentPicker.saveFailed', 'Could not update parent conversation.')
+      {
+        failureTitle: t(
+          'sessions.parentPicker.saveFailed',
+          'Could not update parent conversation.'
+        ),
+      }
     );
   };
 

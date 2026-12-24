@@ -507,19 +507,14 @@ function QueueEditBanner({
             type="button"
             variant="ghost"
             size={mobile ? 'medium' : 'small'}
-            disabled={disabled || !edit.position}
+            disabled={disabled || deleting || !edit.position}
             aria-haspopup="dialog"
             onClick={() => setConfirming(true)}
           >
             <Trash2 size={14} aria-hidden="true" />
             {t('common.delete', 'Delete')}
           </Button>
-          <AlertDialog.Root
-            open={confirming}
-            onOpenChange={(open) => {
-              if (!deleting) setConfirming(open);
-            }}
-          >
+          <AlertDialog.Root open={confirming} onOpenChange={setConfirming}>
             <AlertDialog.Content width={400}>
               <AlertDialog.Header>
                 <AlertDialog.Title>
@@ -535,20 +530,18 @@ function QueueEditBanner({
                 </AlertDialog.Description>
               </AlertDialog.Header>
               <AlertDialog.Footer>
-                <AlertDialog.Cancel disabled={deleting}>
-                  {t('common.cancel', 'Cancel')}
-                </AlertDialog.Cancel>
+                <AlertDialog.Cancel>{t('common.cancel', 'Cancel')}</AlertDialog.Cancel>
                 <Button
                   type="button"
                   variant="destructive"
-                  disabled={disabled || deleting || !edit.position}
+                  disabled={disabled || !edit.position}
                   onClick={async () => {
+                    setConfirming(false);
                     setDeleting(true);
                     try {
                       await onDelete();
                     } finally {
                       setDeleting(false);
-                      setConfirming(false);
                     }
                   }}
                 >
@@ -2907,7 +2900,13 @@ export const SessionChatInputArea = memo(
             // person wants next time too. A Role's values belong to the Role,
             // and a Bot's values live on `WorkspaceBot.runConfig` rather than
             // personal `localStorage` start defaults.
-            if (!scheduledAt && !editing && !role && activeAgentConfigId && !isBotSession(session)) {
+            if (
+              !scheduledAt &&
+              !editing &&
+              !role &&
+              activeAgentConfigId &&
+              !isBotSession(session)
+            ) {
               const sent = agentRoleRunConfigRef.current;
               learnAgentStartDefaults(activeAgentConfigId, {
                 modeId: sent.modeId,

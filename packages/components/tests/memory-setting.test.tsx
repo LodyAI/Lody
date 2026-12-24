@@ -2,7 +2,7 @@
 import { act } from 'react';
 import { createRoot, type Root } from 'react-dom/client';
 import { createStore, Provider } from 'jotai';
-import { afterEach, beforeEach, expect, it, vi } from 'vitest';
+import { afterEach, beforeEach, expect, it, vi, type MockInstance } from 'vitest';
 import {
   AGENT_ROLE_VERSION,
   LODY_MEMORY_PROVIDER_ID,
@@ -41,8 +41,15 @@ import { MemorySetting, RoleMemoryPicker } from '../src/components/settings/memo
 import { MemoryAgentConnectList } from '../src/components/settings/memory-agent-connect';
 import { MemoryInstallCard } from '../src/components/settings/memory-install';
 import { initI18n } from '../src/i18n';
+import { toastManager } from '../src/lib/toast';
 
 Object.assign(globalThis, { IS_REACT_ACT_ENVIRONMENT: true });
+
+let toastSpy: MockInstance<typeof toastManager.add>;
+beforeEach(() => {
+  toastSpy = vi.spyOn(toastManager, 'add');
+});
+afterEach(() => toastSpy.mockRestore());
 
 const mocks = vi.hoisted(() => ({
   entries: [] as MemoryAssociation[],
@@ -257,6 +264,12 @@ async function fill(label: string, value: string) {
     Object.getOwnPropertyDescriptor(prototype, 'value')!.set!.call(node, value);
     node.dispatchEvent(new Event('input', { bubbles: true }));
   });
+}
+/** Answers the action of the newest toast, as a click on it would. */
+async function answerToast(label: string) {
+  const { actionProps } = toastSpy.mock.lastCall![0];
+  expect(actionProps?.children).toBe(label);
+  await act(async () => actionProps?.onClick?.({} as never));
 }
 async function submit() {
   await act(async () =>
@@ -858,6 +871,7 @@ it('shows only saved associations and links exactly one external identity using 
   expect(mocks.entries).toEqual([
     { ...saved, memoryId: 'designer', name: 'Designer', description: 'Design lessons' },
   ]);
+  await renderSetting();
   expect(container.textContent).toContain('Design lessons');
   expect(container.textContent).not.toContain('Review lessons');
   await click('Add memory');
@@ -890,8 +904,9 @@ it('retains successful imports and retries only the remaining selections after a
   await click('Designer');
   await submit();
   expect(mocks.entries).toEqual([saved]);
+  expect(document.querySelector('[role="dialog"]')).toBeNull();
   await renderSetting();
-  expect(document.querySelector('[role="dialog"]')).not.toBeNull();
+  await answerToast('Edit');
   expect(checkbox('Reviewer').disabled).toBe(true);
   expect(checkbox('Reviewer').getAttribute('aria-checked')).toBe('false');
   expect(checkbox('Designer').getAttribute('aria-checked')).toBe('true');
@@ -901,7 +916,7 @@ it('retains successful imports and retries only the remaining selections after a
   expect(document.querySelector('[role="dialog"]')).toBeNull();
 });
 
-it('locks selection and navigation until the batch finishes saving', async () => {
+it('closes at once and leaves the page usable while the batch is still saving', async () => {
   ready();
   let release!: () => void;
   const pending = new Promise<void>((resolve) => {
@@ -914,16 +929,14 @@ it('locks selection and navigation until the batch finishes saving', async () =>
   await click('Reviewer');
   await click('Designer');
   await submit();
-  expect(checkbox('Reviewer').disabled).toBe(true);
-  expect(checkbox('Designer').disabled).toBe(true);
-  expect(importButton().disabled).toBe(true);
-  expect(button('Cancel').disabled).toBe(true);
-  await click('Create');
-  expect(checkbox('Designer')).not.toBeNull();
-  expect(document.querySelector('[aria-label="Agent ID"]')).toBeNull();
+  expect(document.querySelector('[role="dialog"]')).toBeNull();
+  expect(mocks.entries).toEqual([]);
+  await click('Add memory');
+  expect(document.querySelector('[role="dialog"]')).not.toBeNull();
   await act(async () => release());
   expect(mocks.entries.map((entry) => entry.memoryId)).toEqual(['reviewer', 'designer']);
-  expect(document.querySelector('[role="dialog"]')).toBeNull();
+  // The form opened meanwhile belongs to the person, not to the finished save.
+  expect(document.querySelector('[role="dialog"]')).not.toBeNull();
 });
 
 it('creates in nmem then retries only the Lody association if saving fails', async () => {
@@ -958,6 +971,8 @@ it('creates in nmem then retries only the Lody association if saving fails', asy
   await fill('Name', 'Writer');
   await fill('Description (optional)', 'Writing lessons');
   await submit();
+  expect(document.querySelector('[role="dialog"]')).toBeNull();
+  await answerToast('Edit');
   expect(document.querySelector('[role="dialog"]')?.textContent).toContain(
     'Created in the provider'
   );
@@ -967,6 +982,7 @@ it('creates in nmem then retries only the Lody association if saving fails', asy
   expect(mocks.entries).toEqual([
     { ...saved, memoryId: 'writer', name: 'Writer', description: 'Writing lessons' },
   ]);
+  await renderSetting();
   expect(container.textContent).toContain('Writing lessons');
 });
 

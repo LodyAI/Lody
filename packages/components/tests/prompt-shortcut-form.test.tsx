@@ -61,7 +61,6 @@ describe('PromptShortcutForm command field', () => {
         <PromptShortcutForm
           initial={initial}
           options={{ projects: [], machines: [], providers: [] }}
-          saving={false}
           isNew={isNew}
           onSave={onSave}
           onCancel={vi.fn()}

@@ -9664,10 +9664,8 @@ export const SessionChatInterface = memo(
                           disabledReason={scheduledMessageDisabledReason}
                           onClose={() => setScheduledMessageEdit(null)}
                           onCancel={async () => {
-                            if (await cancelScheduledMessage(scheduledMessageEdit.item))
-                              setScheduledMessageEdit(null);
+                            await cancelScheduledMessage(scheduledMessageEdit.item);
                           }}
-                          onSaved={() => setScheduledMessageEdit(null)}
                         />
                       ) : null}
                       <MessageSelectionToolbar selection={shareSelection} />

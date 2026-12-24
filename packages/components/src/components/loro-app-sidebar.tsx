@@ -591,6 +591,7 @@ import {
   Users,
 } from 'lucide-react';
 import { Spinner } from '@lody/ui/spinner';
+import { runConfirmedAction } from '@/lib/run-confirmed-action';
 import { toast } from '@/lib/toast';
 import { useOnlineMachineIds } from '@/hooks/use-machine-online-status';
 import { useStableNow } from '@/hooks/use-stable-now';
@@ -2662,7 +2663,6 @@ export function LoroAppSidebar({
   );
 
   const [pendingSessionShare, setPendingSessionShare] = useState<PendingSessionShare | null>(null);
-  const [isSharingSession, setIsSharingSession] = useState(false);
 
   useEffect(() => {
     if (!showSessionSharing) setPendingSessionShare(null);
@@ -2703,41 +2703,26 @@ export function LoroAppSidebar({
     [defaultSessionTitle, sessionByIdRef, sessionSharingByIdRef, t]
   );
 
-  const handleConfirmSessionShare = useCallback(async () => {
+  const handleConfirmSessionShare = useCallback(() => {
     const pending = pendingSessionShare;
-    if (!showSessionSharing || !pending || isSharingSession) return;
-    setIsSharingSession(true);
-    try {
-      await shareSessionWithTeam(pending.sharing);
-    } catch (error) {
-      toast.error(t('sessions.sharing.shareFailed', "Couldn't share this conversation"), {
-        description: error instanceof Error ? error.message : String(error),
-      });
-      setIsSharingSession(false);
-      return;
-    }
-
-    try {
-      await copySessionUrl(
-        pending.sessionId,
-        t('sessions.sharing.sharedAndCopied', 'Shared with team and copied link')
-      );
-    } catch {
-      toast.warning(
-        t('sessions.sharing.sharedCopyFailed', "Shared with team, but couldn't copy the link")
-      );
-    } finally {
-      setIsSharingSession(false);
-      setPendingSessionShare(null);
-    }
-  }, [
-    copySessionUrl,
-    isSharingSession,
-    pendingSessionShare,
-    shareSessionWithTeam,
-    showSessionSharing,
-    t,
-  ]);
+    if (!showSessionSharing || !pending) return;
+    setPendingSessionShare(null);
+    void runConfirmedAction(
+      t,
+      async () => {
+        await shareSessionWithTeam(pending.sharing);
+        await copySessionUrl(
+          pending.sessionId,
+          t('sessions.sharing.sharedAndCopied', 'Shared with team and copied link')
+        ).catch(() =>
+          toast.warning(
+            t('sessions.sharing.sharedCopyFailed', "Shared with team, but couldn't copy the link")
+          )
+        );
+      },
+      { failureTitle: t('sessions.sharing.shareFailed', "Couldn't share this conversation") }
+    );
+  }, [copySessionUrl, pendingSessionShare, shareSessionWithTeam, showSessionSharing, t]);
 
   // `allActiveSessions` is the only view that still contains child Tabs, so it
   // is the only place an opener→sidebar-row mapping can be resolved. Shared by
@@ -5815,13 +5800,10 @@ export function LoroAppSidebar({
         open={showSessionSharing && pendingSessionShare != null}
         sessionTitle={pendingSessionShare?.title ?? defaultSessionTitle}
         state={showSessionSharing ? (pendingSessionShare?.sharing ?? null) : null}
-        isSharing={isSharingSession}
         onOpenChange={(open) => {
-          if (!open && !isSharingSession) setPendingSessionShare(null);
+          if (!open) setPendingSessionShare(null);
         }}
-        onConfirm={() => {
-          void handleConfirmSessionShare();
-        }}
+        onConfirm={handleConfirmSessionShare}
       />
 
       {pinSectionActions ? (

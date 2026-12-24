@@ -26,6 +26,7 @@ import { colors } from '@lody/ui/tokens/colors.stylex';
 import { tooltip } from '@lody/ui/tooltip/tooltip.tokens.stylex';
 import { popup } from '@lody/ui/popup/popup.tokens.stylex';
 import { space } from '@lody/ui/tokens/scales.stylex';
+import { runConfirmedAction } from '@/lib/run-confirmed-action';
 import { toast } from '@/lib/toast';
 
 import { useConvexErrorMessage } from '@/hooks/use-convex-error-message';
@@ -773,7 +774,6 @@ export function UnifiedProjectSelectorView({
   const [open, setOpen] = useState(false);
   const [query, setQuery] = useState('');
   const [pendingProjectShare, setPendingProjectShare] = useState<UnifiedProjectOption | null>(null);
-  const [isSharingProject, setIsSharingProject] = useState(false);
   const deferredQuery = useDeferredValue(query);
 
   const options = useMemo<UnifiedProjectOption[]>(() => {
@@ -1166,34 +1166,37 @@ export function UnifiedProjectSelectorView({
       <ProjectShareDialog
         open={pendingProjectShare !== null}
         state={pendingProjectShare?.sharing ?? null}
-        isSharing={isSharingProject}
         onOpenChange={(nextOpen) => {
-          if (!nextOpen && !isSharingProject) setPendingProjectShare(null);
+          if (!nextOpen) setPendingProjectShare(null);
         }}
         onConfirm={() => {
           const pending = pendingProjectShare;
           if (!pending || pending.selection.kind !== 'local' || !onShareLocalProjectWithTeam) {
             return;
           }
-          setIsSharingProject(true);
-          void onShareLocalProjectWithTeam(pending.selection)
-            .then(() => {
+          const { selection, label } = pending;
+          setPendingProjectShare(null);
+          void runConfirmedAction(
+            t,
+            async () => {
+              try {
+                await onShareLocalProjectWithTeam(selection);
+              } catch (error) {
+                const fallback = t('common.tryAgain', 'Please try again');
+                throw new Error(getShareErrorMessage?.(error, fallback) ?? fallback);
+              }
               toast.success(
                 t(
                   'workspace.projects.sharedWithTeamToast',
                   '“{{project}}” is now shared with the team',
-                  { project: pending.label }
+                  { project: label }
                 )
               );
-              setPendingProjectShare(null);
-            })
-            .catch((error: unknown) => {
-              const fallback = t('common.tryAgain', 'Please try again');
-              toast.error(t('workspace.projects.shareFailed', 'Failed to update project sharing'), {
-                description: getShareErrorMessage?.(error, fallback) ?? fallback,
-              });
-            })
-            .finally(() => setIsSharingProject(false));
+            },
+            {
+              failureTitle: t('workspace.projects.shareFailed', 'Failed to update project sharing'),
+            }
+          );
         }}
       />
     </div>

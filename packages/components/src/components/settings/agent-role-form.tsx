@@ -9,7 +9,6 @@ import {
   type ReactNode,
 } from 'react';
 import * as stylex from '@stylexjs/stylex';
-import { Spinner } from '@lody/ui/spinner';
 import { useTranslation } from 'react-i18next';
 import { ChevronDown, Plus } from 'lucide-react';
 import {
@@ -200,7 +199,6 @@ export type AgentRoleFormProps = {
   /** Parts of the active target's run config its agent does not support. */
   issues: readonly AgentRoleRunConfigIssue[];
   errors: readonly AgentRoleFormError[];
-  submitting?: boolean;
   /** A write that failed, or one that is saved locally but not yet synced. */
   error?: string;
   isEditing?: boolean;
@@ -247,7 +245,6 @@ export function AgentRoleForm({
   selectorOptions,
   issues,
   errors,
-  submitting = false,
   error,
   isEditing = false,
   onSubmit,
@@ -869,11 +866,10 @@ export function AgentRoleForm({
       </div>
 
       <Dialog.Footer>
-        <Button type="button" variant="secondary" disabled={submitting} onClick={onCancel}>
+        <Button type="button" variant="secondary" onClick={onCancel}>
           {t('common.cancel')}
         </Button>
-        <Button type="submit" disabled={submitting}>
-          {submitting ? <Spinner size="small" aria-hidden="true" /> : null}
+        <Button type="submit">
           {isEditing ? t('common.save') : t('settings.agentRoles.form.create')}
         </Button>
       </Dialog.Footer>

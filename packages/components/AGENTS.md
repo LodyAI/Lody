@@ -21,8 +21,9 @@ Internal extension UI and discovery require Developer mode and the Internal exte
 - Use `pnpm --filter @lody/components dev` to generate and format the route tree
   with Oxfmt before CI compares it with the committed file.
 - Confirming dialogs follow the root [interaction rule](../../AGENTS.md#interaction):
-  close first, then run the write, through `src/lib/run-confirmed-action.ts` when the
-  failure needs a Retry. Show the pending or optimistic state on the affected row or
+  close first, then run the write through `src/lib/run-confirmed-action.ts`. A form uses
+  `useConfirmedForm`, whose failure toast reopens it with the typed input; an
+  irreversible action sets `offerRetry: false`. Show the pending or optimistic state on the affected row or
   control, and disable only that control against a duplicate.
 - Add Storybook coverage for new presentational components and meaningful states.
 - All user-visible copy must go through i18n.
