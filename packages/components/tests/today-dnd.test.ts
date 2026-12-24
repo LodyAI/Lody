@@ -46,4 +46,30 @@ describe('Today drop projection', () => {
     const drop = projectTodayDrop(rows, { x: 60, y: 38 }, 0, INDENT, new Set(['a', 'a1']));
     expect(drop).toMatchObject({ parentId: null, after: null, depth: 0 });
   });
+
+  it('uses emptyLineTop when there are no candidate rows', () => {
+    expect(projectTodayDrop([], { x: 30, y: 200 }, 0, INDENT, new Set(), 120)).toMatchObject({
+      parentId: null,
+      after: null,
+      depth: 0,
+      expandParent: false,
+      lineTop: 120,
+    });
+    expect(
+      projectTodayDrop(
+        [{ id: 'only', parentId: null, depth: 0, top: 88, bottom: 116, collapsed: false }],
+        { x: 10, y: 95 },
+        0,
+        INDENT,
+        new Set(['only']),
+        88
+      )
+    ).toMatchObject({
+      parentId: null,
+      after: null,
+      depth: 0,
+      expandParent: false,
+      lineTop: 88,
+    });
+  });
 });
