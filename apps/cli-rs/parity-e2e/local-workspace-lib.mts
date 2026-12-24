@@ -61,11 +61,11 @@ export async function chat(
   ws: OpenWorkspace,
   backend: Backend,
   prompt: string,
-  attachments: Record<string, unknown>[] = []
+  attachments: Record<string, unknown>[] = [],
+  sessionId: string = crypto.randomUUID()
 ) {
   const { daemon, dp } = ws;
   const { workspaceId, machineId, userId } = daemon;
-  const sessionId = crypto.randomUUID();
   const roomId = `session-${sessionId}`;
   const turnId = crypto.randomUUID();
   const peer = `peer-${sessionId.slice(0, 8)}`;
@@ -111,6 +111,7 @@ export async function chat(
     appendSessionUserTurn(doc, sessionId, turnId, prompt, {
       userId,
       inputBlocks: inputConfig.inputBlocks,
+      extraItems: attachments,
     });
     dp.sendUpdate(workspaceId, peer, room, {
       kind: 'doc-update',
@@ -133,7 +134,7 @@ export async function chat(
           timestamp: new Date().toISOString(),
           status: 'pending',
           finished: true,
-          items: [{ type: 'text', text: prompt }],
+          items: [{ type: 'text', text: prompt }, ...attachments],
           inputConfig,
         },
       },
@@ -152,8 +153,57 @@ export async function chat(
   return sessionId;
 }
 
-/** Creates a schedule in the workspace, runs it and waits for the Agent to be asked. */
-export async function runSchedule(ws: OpenWorkspace, promptLog: string, prompt: string) {
+/** Sends another message to a conversation of either kind and waits for the reply. */
+export async function continueChat(ws: OpenWorkspace, sessionId: string, prompt: string) {
+  const { machineId, workspaceId, userId } = ws.daemon;
+  const id = crypto.randomUUID();
+  const written = await ws.daemon.sessionControl({
+    type: 'session/history-write',
+    machineId,
+    workspaceId,
+    sessionId,
+    operation: 'append',
+    payload: {
+      entry: {
+        id,
+        role: 'user',
+        userId,
+        timestamp: new Date().toISOString(),
+        status: 'pending',
+        finished: true,
+        items: [{ type: 'text', text: prompt }],
+        inputConfig: { prompt, cliType: 'custom', agentType: 'mock-parity-v2' },
+      },
+    },
+  });
+  assert.equal(written.final?.success, true, JSON.stringify(written.final));
+  const dp = await ws.daemon.connectDataPlane();
+  try {
+    const peer = `peer-${id.slice(0, 8)}`;
+    await dp.join(workspaceId, peer, { scope: 'meta' });
+    const meta = new Flock(peer);
+    meta.set(['m', `session-${sessionId}`, 'latestUserMsgId'], id);
+    dp.sendUpdate(
+      workspaceId,
+      peer,
+      { scope: 'meta' },
+      { kind: 'flock-json', bundle: meta.exportJson() }
+    );
+    await waitUntil(
+      async () => {
+        const turns = (await history(ws.daemon, sessionId)) ?? [];
+        return turns.some((turn) => turn.userTurnId === id && turn.finished === true);
+      },
+      `reply to "${prompt}"`,
+      25_000
+    );
+  } finally {
+    await dp.close();
+  }
+}
+
+/** Creates an hourly schedule. */
+export async function createSchedule(ws: OpenWorkspace, prompt: string) {
   const { machineId, workspaceId } = ws.daemon;
   const scheduleId = crypto.randomUUID();
   const send = async (command: Record<string, unknown>) => {
@@ -177,15 +227,21 @@ export async function runSchedule(ws: OpenWorkspace, promptLog: string, prompt: 
     prompt,
   };
   await send({ action: 'create', draft });
+  return { scheduleId, send };
+}
+
+/** Creates a schedule, runs it and waits for the Agent to be asked. */
+export async function runSchedule(ws: OpenWorkspace, promptLog: string, prompt: string) {
+  const { send } = await createSchedule(ws, prompt);
   await send({ action: 'run' });
   await waitUntil(
     () => fs.existsSync(promptLog) && fs.readFileSync(promptLog, 'utf8').includes(prompt),
-    `scheduled run in ${workspaceId}`,
+    `scheduled run in ${ws.daemon.workspaceId}`,
     15_000
   );
 }
 
-/** Stores one file of every kind a workspace keeps and returns the attachment's block. */
+/** Stores one file of every kind a workspace keeps and returns the blocks that refer to them. */
 export async function storeFiles(ws: OpenWorkspace, sessionId: string, content: string) {
   const { daemon } = ws;
   const { machineId, workspaceId } = daemon;
@@ -204,7 +260,7 @@ export async function storeFiles(ws: OpenWorkspace, sessionId: string, content: 
     fileName: 'notes.txt',
     mimeType: 'text/plain',
   });
-  await send({ type: 'session/file-send-local', sessionId, paths: [source] });
+  const sent = await send({ type: 'session/file-send-local', sessionId, paths: [source] });
   await send({
     type: 'today/asset-store-local',
     assetId: `ta_${'0'.repeat(26)}`,
@@ -212,7 +268,10 @@ export async function storeFiles(ws: OpenWorkspace, sessionId: string, content: 
     base64: Buffer.from(content).toString('base64'),
   });
   fs.rmSync(source);
-  return prepared.attachment as Record<string, unknown> & { path: string };
+  return {
+    attachment: prepared.attachment as Record<string, unknown> & { path: string },
+    sentFile: sent.files[0] as Record<string, unknown> & { fileId: string },
+  };
 }
 
 /** The conversation as the daemon stores it, or null while it is not available. */

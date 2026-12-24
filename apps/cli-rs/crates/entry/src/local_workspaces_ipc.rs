@@ -15,8 +15,8 @@ use lody_app::{
     PortResult, UserId, VerifiedPrincipal, WorkspaceId,
 };
 use lody_wire::ControlOkResponse;
-use serde::Deserialize;
-use serde_json::{Value, json};
+use serde::{Deserialize, Serialize};
+use serde_json::Value;
 
 use crate::error_map;
 use crate::ipc::{ServerState, check_token, write_private_file_atomic};
@@ -33,6 +33,35 @@ enum Command {
     Create { directory: PathBuf, name: String },
     Open { directory: PathBuf },
     Close { workspace_id: String },
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct Listing {
+    owner_user_id: Option<String>,
+    workspaces: Vec<Value>,
+}
+
+/// The workspace Lody keeps in its own data directory, listed like a [`LocalWorkspace`].
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct DefaultWorkspace<'a> {
+    workspace_id: &'a str,
+    name: &'a str,
+    directory: Option<PathBuf>,
+    state: LocalWorkspaceState,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct CatalogRow<'a> {
+    workspace_id: &'a str,
+    name: &'a str,
+    slug: &'a str,
+    role: &'a str,
+    content_mode: &'a str,
+    state: &'a str,
+    cached_at: u64,
 }
 
 pub(crate) async fn handle_local_workspace_control(
@@ -58,10 +87,10 @@ async fn run(st: &Arc<ServerState>, payload: Value) -> PortResult<Value> {
         .ok_or_else(|| PortError::capability_unavailable("localWorkspaces"))?;
     let workspace = match command {
         Command::List => {
-            return Ok(json!({
-                "ownerUserId": local_identity_user_id(&st.data_dir),
-                "workspaces": list(st, port.as_ref()),
-            }));
+            return to_value(Listing {
+                owner_user_id: local_identity_user_id(&st.data_dir),
+                workspaces: list(st, port.as_ref())?,
+            });
         }
         Command::Create { directory, name } => {
             let id = WorkspaceId(format!(
@@ -74,16 +103,20 @@ async fn run(st: &Arc<ServerState>, payload: Value) -> PortResult<Value> {
         Command::Close { workspace_id } => {
             let id = WorkspaceId(workspace_id);
             close(st, port, id).await?;
-            return Ok(json!({}));
+            return Ok(Value::Object(serde_json::Map::new()));
         }
     };
     announce(st, &workspace).await;
-    serde_json::to_value(workspace)
+    to_value(workspace)
+}
+
+fn to_value(value: impl Serialize) -> PortResult<Value> {
+    serde_json::to_value(value)
         .map_err(|err| PortError::new(PortErrorKind::Internal, err.to_string()))
 }
 
 /// Folder workspaces, plus the one Lody keeps in its own data directory.
-fn list(st: &ServerState, port: &dyn LocalWorkspacesPort) -> Vec<Value> {
+fn list(st: &ServerState, port: &dyn LocalWorkspacesPort) -> PortResult<Vec<Value>> {
     let folders = port.list();
     let catalog = read_catalog(&catalog_path(st)).unwrap_or_default();
     let mut rows: Vec<Value> = catalog["workspaces"]
@@ -94,11 +127,18 @@ fn list(st: &ServerState, port: &dyn LocalWorkspacesPort) -> Vec<Value> {
         .filter(|(id, _)| *id == "local" || id.starts_with("lw_"))
         .filter(|(id, _)| !folders.iter().any(|ws| ws.workspace_id.0 == *id))
         .map(|(id, row)| {
-            json!({ "workspaceId": id, "name": row["name"], "directory": null, "state": "open" })
+            to_value(DefaultWorkspace {
+                workspace_id: id,
+                name: row["name"].as_str().unwrap_or_default(),
+                directory: None,
+                state: LocalWorkspaceState::Open,
+            })
         })
-        .collect();
-    rows.extend(folders.iter().map(|ws| json!(ws)));
-    rows
+        .collect::<PortResult<_>>()?;
+    for ws in &folders {
+        rows.push(to_value(ws)?);
+    }
+    Ok(rows)
 }
 
 /// Makes an opened workspace usable without a restart.
@@ -166,15 +206,16 @@ pub(crate) fn sync_catalog(catalog_path: &Path, workspaces: &[LocalWorkspace], n
         for ws in workspaces {
             rows.retain(|row| row["workspaceId"] != ws.workspace_id.0.as_str());
             if ws.state == LocalWorkspaceState::Open {
-                rows.push(json!({
-                    "workspaceId": ws.workspace_id,
-                    "name": ws.name,
-                    "slug": ws.workspace_id,
-                    "role": "owner",
-                    "contentMode": "plaintext",
-                    "state": "active",
-                    "cachedAt": now_ms,
-                }));
+                let row = to_value(CatalogRow {
+                    workspace_id: &ws.workspace_id.0,
+                    name: &ws.name,
+                    slug: &ws.workspace_id.0,
+                    role: "owner",
+                    content_mode: "plaintext",
+                    state: "active",
+                    cached_at: now_ms,
+                });
+                rows.extend(row);
             }
         }
     });

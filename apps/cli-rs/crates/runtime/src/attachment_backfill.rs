@@ -8,6 +8,7 @@
 //! `backfillSessionFileOnce`).
 
 use crate::DaemonDependencies;
+use crate::remote_sync_runner::is_cloud_workspace_id;
 use crate::session_history_sink::RoostMutatedCallback;
 use lody_ports::{
     DataPlanePushSink, DataPlaneRoom, DataPlaneSyncPort, LoroSessionDocMutation, PortError,
@@ -112,7 +113,7 @@ impl AttachmentBackfillCoordinator {
     /// Enables background backfill for a cloud workspace and spawns a non-blocking
     /// scan of pending local file/image blobs on disk. Local-only workspaces are ignored.
     pub(crate) fn enable_workspace(&self, ctx: BackfillContext) {
-        if !is_cloud_workspace(&ctx.workspace_id.0) {
+        if !is_cloud_workspace_id(&ctx.workspace_id) {
             return;
         }
         let ws_key = ctx.workspace_id.0.clone();
@@ -157,7 +158,7 @@ impl AttachmentBackfillCoordinator {
 
     /// Triggers a non-blocking scan for a single session if its workspace is enabled.
     pub(crate) fn enqueue_session_scan(&self, workspace_id: &WorkspaceId, session_id: &str) {
-        if !is_cloud_workspace(&workspace_id.0) {
+        if !is_cloud_workspace_id(workspace_id) {
             return;
         }
         let snapshot = {
@@ -207,10 +208,6 @@ impl AttachmentBackfillCoordinator {
             st.cancel.cancel();
         }
     }
-}
-
-fn is_cloud_workspace(workspace_id: &str) -> bool {
-    !workspace_id.is_empty() && workspace_id != "local" && workspace_id != "*"
 }
 
 fn is_generation_active(

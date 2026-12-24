@@ -4385,6 +4385,7 @@ export async function startMobileSelfhostServer(
       dataDir: sandbox.dataDir,
       reset: resetServerState,
       getState: getDiagnosticState,
+      uploadedFiles: () => [...files.values()],
       close,
     };
   } catch (err) {

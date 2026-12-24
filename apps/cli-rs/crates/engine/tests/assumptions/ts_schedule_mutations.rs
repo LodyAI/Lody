@@ -1498,7 +1498,7 @@ fn ts_schedule_subset_create_pause_resume_lifecycle_and_fail_closed_gates() {
             PortErrorKind::Unavailable
         );
 
-        // Restore Meta owner, then test credentials.json cloud gate on both create and resume.
+        // Restore Meta owner. Logging in does not change who owns a local workspace.
         reopened
             .flock_put(
                 &ws,
@@ -1508,18 +1508,10 @@ fn ts_schedule_subset_create_pause_resume_lifecycle_and_fail_closed_gates() {
             )
             .unwrap();
         std::fs::write(data_dir.join("credentials.json"), "{}").unwrap();
-        assert_eq!(
-            repo.create_schedule(&ws, &owner, "sched_cred", "r_cred", &executable_draft)
-                .unwrap_err()
-                .kind,
-            PortErrorKind::Unavailable
-        );
-        assert_eq!(
-            repo.resume_schedule(&ws, &owner, "sched_b2_1", "r_res_cred")
-                .unwrap_err()
-                .kind,
-            PortErrorKind::Unavailable
-        );
+        repo.create_schedule(&ws, &owner, "sched_cred", "r_cred", &executable_draft)
+            .unwrap();
+        repo.resume_schedule(&ws, &owner, "sched_b2_1", "r_res_cred")
+            .unwrap();
         std::fs::remove_file(data_dir.join("credentials.json")).unwrap();
 
         // E2EE workspace refuses create and resume with CapabilityUnavailable.
@@ -2073,54 +2065,11 @@ fn ts_half_written_resume_allows_pause_and_delete_when_admission_revoked_while_b
         );
     }
 
-    // 2) `credentials.json` (cloud sign-in) still blocks resume, but allows half-written pause & delete.
+    // 2) Deleting also works while the resume is refused.
     {
-        let fx = setup_half_written_resume_state("cred_pause_del");
-        let cred_path = fx.data_dir.join("credentials.json");
-        std::fs::write(&cred_path, "{}").unwrap();
-
-        assert_eq!(
-            fx.repo
-                .resume_schedule(&fx.ws, &fx.owner, &fx.sched_id, "req_hr_resume_cred")
-                .unwrap_err()
-                .kind,
-            PortErrorKind::Unavailable
-        );
-        assert_eq!(
-            fx.repo
-                .delete_schedule(&fx.ws, &stranger, &fx.sched_id)
-                .unwrap_err()
-                .kind,
-            PortErrorKind::Forbidden
-        );
-
-        fx.clock.advance_ms(5_000);
-        assert!(
-            fx.repo
-                .pause_schedule(&fx.ws, None, &fx.owner, &fx.sched_id, "req_hr_pause_cred")
-                .unwrap()
-        );
-        assert!(
-            !fx.repo
-                .get_schedule(&fx.ws, &fx.sched_id)
-                .unwrap()
-                .unwrap()
-                .enabled
-        );
-        assert_eq!(
-            fx.repo
-                .resume_schedule(&fx.ws, &fx.owner, &fx.sched_id, "req_hr_resume_cred_2")
-                .unwrap_err()
-                .kind,
-            PortErrorKind::Unavailable
-        );
-    }
-
-    {
-        let fx = setup_half_written_resume_state("cred_del");
+        let fx = setup_half_written_resume_state("revoked_del");
         let sr_room = RoomKey::flock(format!("{}:sr", fx.ws.0));
         let mf_room = RoomKey::flock(format!("{}:mf:{}", fx.ws.0, fx.mid.0));
-        std::fs::write(fx.data_dir.join("credentials.json"), "{}").unwrap();
         fx.hub
             .flock_put(
                 &fx.ws,
@@ -2140,7 +2089,7 @@ fn ts_half_written_resume_allows_pause_and_delete_when_admission_revoked_while_b
                 .resume_schedule(&fx.ws, &fx.owner, &fx.sched_id, "req_hr_resume_del")
                 .unwrap_err()
                 .kind,
-            PortErrorKind::Unavailable
+            PortErrorKind::NotFound
         );
         fx.clock.advance_ms(5_000);
         fx.repo

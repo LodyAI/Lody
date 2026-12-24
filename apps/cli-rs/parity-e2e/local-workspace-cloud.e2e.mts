@@ -1,6 +1,7 @@
 // Gates 4-6 of specs/local-workspaces.zh.md, against a self-hosted server on this machine.
 import assert from 'node:assert/strict';
 import { execFileSync } from 'node:child_process';
+import { randomUUID } from 'node:crypto';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
@@ -15,6 +16,7 @@ import {
   history,
   openWorkspace,
   runSchedule,
+  storeFiles,
 } from './local-workspace-lib.mts';
 import { startMobileSelfhostServer } from './mobile-selfhost-server.mts';
 
@@ -81,7 +83,9 @@ test('gate 4: local and cloud workspaces work side by side through login and log
     const converse = async (workspaceId: string, prompt: string) => {
       const ws = await openWorkspace(daemon, workspaceId);
       for (const backend of BACKENDS) {
-        const sessionId = await chat(ws, backend, `${prompt} ${backend}`);
+        const sessionId = randomUUID();
+        const { sentFile } = await storeFiles(ws, sessionId, `${prompt} file`);
+        await chat(ws, backend, `${prompt} ${backend}`, [sentFile], sessionId);
         conversations.push({ workspaceId, sessionId, prompt: `${prompt} ${backend}` });
       }
       if (workspaceId !== cloud) {
@@ -107,13 +111,18 @@ test('gate 4: local and cloud workspaces work side by side through login and log
       () => filesContaining(serverData, 'cloud-canary').length > 0,
       'the cloud conversation to be uploaded'
     );
-    assert.deepEqual(filesContaining(serverData, 'local-canary'), []);
+    await waitUntil(() => server.uploadedFiles().length > 0, 'the cloud file to be uploaded');
+    const noLocalContent = () => {
+      assert.deepEqual(filesContaining(serverData, 'local-canary'), []);
+      for (const { bytes } of server.uploadedFiles()) assert.match(`${bytes}`, /^cloud-canary/);
+    };
+    noLocalContent();
 
     daemon = await restart(server, daemon, () => logOut(server, daemon));
     await checkAll(locals);
     for (const id of locals) await converse(id, 'local-canary after logout');
     await checkAll(locals);
-    assert.deepEqual(filesContaining(serverData, 'local-canary'), []);
+    noLocalContent();
   } finally {
     await daemon.stop();
     await server.close();

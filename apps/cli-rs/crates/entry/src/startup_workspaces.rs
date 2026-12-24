@@ -1,10 +1,18 @@
 use lody_app::{ApplicationService, PortErrorKind, UserId, WorkspaceId};
 use lody_telemetry::ResultObserveExt as _;
-use serde_json::{Value, json};
+use serde::Serialize;
+use serde_json::Value;
 use std::collections::BTreeSet;
 use std::fs;
 use std::path::Path;
 use std::sync::Arc;
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct LocalIdentity<'a> {
+    user_id: &'a str,
+    created_at: String,
+}
 
 /// The `local:*` user who owns the local workspaces of this machine.
 pub(crate) fn local_identity_user_id(data_dir: &Path) -> Option<String> {
@@ -19,10 +27,10 @@ pub(crate) fn ensure_local_identity(data_dir: &Path, derived_user_id: &str, now_
     if let Some(uid) = local_identity_user_id(data_dir) {
         return uid;
     }
-    let identity = json!({
-        "userId": derived_user_id,
-        "createdAt": lody_telemetry::format_iso_utc_timestamp(now_ms as i64)
-    });
+    let identity = LocalIdentity {
+        user_id: derived_user_id,
+        created_at: lody_telemetry::format_iso_utc_timestamp(now_ms as i64),
+    };
     serde_json::to_vec_pretty(&identity)
         .map_err(std::io::Error::other)
         .and_then(|raw| {

@@ -519,8 +519,13 @@ fn verify_workspace_and_owner(
     if let Some(dir) = runtime.project_catalog_data_dir.as_deref() {
         let catalog = read_workspace_catalog(dir)?;
         let is_local = lody_ports::is_local_workspace_id(&workspace_id.0);
-        let account_catalog = catalog.as_ref().filter(|_| !is_local);
-        catalog_owner = read_catalog_or_local_owner(dir, account_catalog)?;
+        // A logged-in account does not own local workspaces; the machine's identity does.
+        let owner_catalog = catalog.as_ref().filter(|catalog| {
+            !is_local
+                || non_empty_str(catalog.pointer("/identity/userId"))
+                    .is_some_and(|uid| uid.starts_with("local:"))
+        });
+        catalog_owner = read_catalog_or_local_owner(dir, owner_catalog)?;
         if let Some(catalog) = catalog {
             let rows = catalog["workspaces"].as_array().ok_or_else(|| {
                 PortError::new(

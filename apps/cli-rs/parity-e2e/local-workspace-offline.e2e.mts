@@ -100,7 +100,7 @@ test('gate 3: a folder can be closed, moved and reopened, and is never replaced'
       (await list(daemon)).find((entry) => entry.workspaceId === workspaceId)?.state;
     const ws = await openWorkspace(daemon, workspaceId);
     const sid = await chat(ws, 'roost', 'survives a move');
-    const attachment = await storeFiles(ws, sid, 'attached before the move');
+    const { attachment } = await storeFiles(ws, sid, 'attached before the move');
     const scoped = () => ({ ...daemon, workspaceId }) as DaemonHandle;
 
     await assert.rejects(control(second, { type: 'open', directory: folder }), {
