@@ -1,6 +1,7 @@
 import * as stylex from '@stylexjs/stylex';
-import { useEffect, useState } from 'react';
+import { useEffect, useRef, useState } from 'react';
 import { useTranslation } from 'react-i18next';
+import { useConfirmedForm } from '@/hooks/use-confirmed-form';
 import { Button } from '@lody/ui/button';
 import { Dialog } from '@lody/ui/dialog';
 import { Field } from '@lody/ui/field';
@@ -46,35 +47,52 @@ export function LocalWorkspaceCreateDialog({
   const { t } = useTranslation();
   const [name, setName] = useState('');
   const [parent, setParent] = useState<string | null>(null);
-  const [creating, setCreating] = useState(false);
+  const refused = useRef<{ name: string; parent: string | null; error: string } | null>(null);
+  const saveForm = useConfirmedForm();
   const [error, setError] = useState<string | null>(null);
 
   useEffect(() => {
     if (!open) return;
-    setName('');
-    setError(null);
+    const draft = refused.current;
+    refused.current = null;
+    setName(draft?.name ?? '');
+    setError(draft?.error ?? null);
+    if (draft?.parent) {
+      setParent(draft.parent);
+      return;
+    }
     void getIpcServices()?.localWorkspaces.defaultParent().then(setParent);
   }, [open]);
 
   const create = async () => {
     const services = getIpcServices();
-    if (!services || !name.trim() || creating) return;
-    setCreating(true);
-    setError(null);
-    try {
-      const workspace = await services.localWorkspaces.create({
-        name: name.trim(),
-        ...(parent ? { parent } : {}),
-      });
-      await refreshLocalWorkspaces();
-      onOpenChange(false);
-      onCreated(workspace.workspaceId);
-    } catch (cause) {
-      console.error('Failed to create a local workspace', cause);
-      setError(localWorkspaceErrorText(cause, t));
-    } finally {
-      setCreating(false);
-    }
+    const title = name.trim();
+    if (!services || !title) return;
+    onOpenChange(false);
+    await saveForm(
+      async () => {
+        let workspaceId: string;
+        try {
+          ({ workspaceId } = await services.localWorkspaces.create({
+            name: title,
+            ...(parent ? { parent } : {}),
+          }));
+        } catch (cause) {
+          console.error('Failed to create a local workspace', cause);
+          throw new Error(localWorkspaceErrorText(cause, t));
+        }
+        await refreshLocalWorkspaces();
+        onCreated(workspaceId);
+      },
+      {
+        pendingTitle: t('common.creating'),
+        failureTitle: t('common.saveNamedFailed', { name: title }),
+        reopen: (message) => {
+          refused.current = { name: title, parent, error: message };
+          onOpenChange(true);
+        },
+      }
+    );
   };
 
   return (
@@ -94,7 +112,6 @@ export function LocalWorkspaceCreateDialog({
               value={name}
               maxLength={100}
               autoFocus
-              disabled={creating}
               onChange={(event) => setName(event.target.value)}
               onKeyDown={(event) => {
                 if (event.key === 'Enter' && !event.nativeEvent.isComposing) void create();
@@ -110,7 +127,6 @@ export function LocalWorkspaceCreateDialog({
               <Button
                 size="small"
                 variant="secondary"
-                disabled={creating}
                 onClick={() => {
                   void getIpcServices()
                     ?.localWorkspaces.chooseParent()
@@ -135,11 +151,11 @@ export function LocalWorkspaceCreateDialog({
           ) : null}
         </div>
         <Dialog.Footer>
-          <Button variant="secondary" disabled={creating} onClick={() => onOpenChange(false)}>
+          <Button variant="secondary" onClick={() => onOpenChange(false)}>
             {t('common.cancel')}
           </Button>
-          <Button disabled={creating || !name.trim()} onClick={() => void create()}>
-            {creating ? t('common.creating') : t('localWorkspace.create.submit')}
+          <Button disabled={!name.trim()} onClick={() => void create()}>
+            {t('localWorkspace.create.submit')}
           </Button>
         </Dialog.Footer>
       </Dialog.Content>

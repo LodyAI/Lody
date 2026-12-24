@@ -2,6 +2,7 @@ import { useFoldAwareSheetHeight } from './use-vertical-division';
 import { useKeyboardAwareSheet } from '@/hooks/use-keyboard-aware-scroll-into-view';
 import { useCallback, useEffect, useRef, useState } from 'react';
 import { useTranslation } from 'react-i18next';
+import { toast } from '@/lib/toast';
 import { X } from 'lucide-react';
 import { useAtomValue } from 'jotai';
 import { cloudOperations } from '@/lib/cloud-api-operations';
@@ -243,6 +244,8 @@ export function MobileCreateWorkspaceSheet({
       resetSlug();
     }
   };
+  const openRef = useRef(open);
+  openRef.current = open;
   const handleCloseRef = useRef(handleClose);
   handleCloseRef.current = handleClose;
 
@@ -517,11 +520,9 @@ export function MobileCreateWorkspaceSheet({
       }
       refreshPendingLists();
       if (err instanceof Error && err.message === 'e2ee_creation_cancelled') return;
-      if (encrypted) {
-        setCreateError(formatE2eeCreateError(err));
-      } else {
-        setCreateError(t('organization.createFailed'));
-      }
+      const message = encrypted ? formatE2eeCreateError(err) : t('organization.createFailed');
+      if (openRef.current) setCreateError(message);
+      else toast.error(message);
       console.error('Failed to create organization:', err);
     } finally {
       submitInFlight.current = false;
@@ -708,7 +709,6 @@ export function MobileCreateWorkspaceSheet({
               variant={effectiveCreationBlocked ? 'primary' : 'secondary'}
               {...stylex.props(styles.action)}
               onClick={() => handleClose(false)}
-              disabled={creating}
             >
               {effectiveCreationBlocked ? t('common.close', 'Close') : t('common.cancel', 'Cancel')}
             </Button>

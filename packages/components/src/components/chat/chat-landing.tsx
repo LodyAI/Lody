@@ -824,8 +824,12 @@ export type ChatLandingEmbedding = {
   surface: ChatLandingSurface;
   /** Replaces the page's navigation once `startSession` has accepted the first turn. */
   onSessionAccepted: (result: { sessionId: SessionId }) => void;
-  /** Reports a send in flight, so the host can refuse to close meanwhile. */
-  onPendingChange?: (pending: boolean) => void;
+  /**
+   * Called once the input is complete and only remote work is left. The host may
+   * unmount the landing here: the send goes on without it, still reports
+   * `onSessionAccepted`, and offers a failure as a toast that retries the same input.
+   */
+  onSubmitStarted?: () => void;
   /** The host's words for the submit button, which the dialog layout labels. */
   submitLabel?: string;
   /** Dismisses the host; the dialog layout shows Cancel only when given. */
@@ -1600,11 +1604,14 @@ function WorkspaceChatLanding({
     [setDraftChoice]
   );
   const preparingPrompt = useRef<AbortController | null>(null);
-  useLayoutEffect(() => () => preparingPrompt.current?.abort(), [workspaceId]);
+  const sendDetached = useRef(false);
+  useLayoutEffect(
+    () => () => {
+      if (!sendDetached.current) preparingPrompt.current?.abort();
+    },
+    [workspaceId]
+  );
   const [submitting, setSubmitting] = useState(false);
-  useEffect(() => {
-    embeddingRef.current?.onPendingChange?.(submitting);
-  }, [embeddingRef, submitting]);
   // The project selector always uses the machine-aware picker so multi-machine
   // workspaces can choose the target explicitly. Standalone Electron entry
   // points such as the sidebar and onboarding may still use the native dialog.
@@ -3838,7 +3845,7 @@ function WorkspaceChatLanding({
 
   const handleSubmit = async (
     withoutMcp = false,
-    mcpChoice: { acknowledged?: boolean; ids?: readonly McpServerId[] } = {}
+    mcpChoice: { acknowledged?: boolean; ids?: readonly McpServerId[]; sessionId?: SessionId } = {}
   ) => {
     if (submitting || reservingPrivate || preparingPrompt.current) return;
     const submitStartedAtMs = getPerformanceNowMs();
@@ -3970,6 +3977,20 @@ function WorkspaceChatLanding({
     // failure_reason (spec §5.4) instead of a flat "unknown". Each phase sets
     // this immediately before the awaited call that owns it.
     let startFailureReason: SessionStartFailureReason = 'unknown';
+    let reservedSessionId = mcpChoice.sessionId;
+    const reportDetachedFailure = (description: string) =>
+      toast.error(t('chat.failed'), {
+        id: `embedded-start:${reservedSessionId}`,
+        description,
+        duration: 0,
+        action: {
+          label: t('common.retry', 'Retry'),
+          onClick: () => {
+            toast.dismiss(`embedded-start:${reservedSessionId}`);
+            void handleSubmit(withoutMcp, { ...mcpChoice, sessionId: reservedSessionId });
+          },
+        },
+      });
     const acpAnalyticsProperties = buildSessionCreateAcpAnalyticsProperties({
       cliType: selectedConfig?.cliType,
       agentType: selectedConfig?.agentType,
@@ -4021,7 +4042,8 @@ function WorkspaceChatLanding({
             );
             return;
           }
-      } else sessionIdForStart = draftSessionId ?? ensureDraftSessionId();
+      } else sessionIdForStart = mcpChoice.sessionId ?? draftSessionId ?? ensureDraftSessionId();
+      reservedSessionId = sessionIdForStart;
 
       let project: ProjectRef | undefined;
       let repoFullNameForMentions: string | undefined;
@@ -4121,6 +4143,10 @@ function WorkspaceChatLanding({
       const draftTitle = privateDraft
         ? undefined
         : deriveDraftSessionTitle(promptText || forkContext?.sourceTitle || '');
+      if (embeddingRef.current?.onSubmitStarted && !sendDetached.current) {
+        sendDetached.current = true;
+        embeddingRef.current.onSubmitStarted();
+      }
       const controller = new AbortController();
       preparingPrompt.current = controller;
       let promptPayload: string;
@@ -4134,14 +4160,21 @@ function WorkspaceChatLanding({
           isCurrent: () =>
             !promptTextareaRef.current || getComposerText(promptTextareaRef.current) === prompt,
         });
-        if (!result || controller.signal.aborted) return;
+        if (controller.signal.aborted) return;
+        if (!result) {
+          if (sendDetached.current) reportDetachedFailure('');
+          return;
+        }
         promptPayload = result.prompt;
         inputBlocks = result.inputBlocks;
         promptText = extractPromptPreviewFromInputBlocks(inputBlocks);
         if (!inputBlocks.length && !attachments.length) return;
       } catch (error) {
-        if (!controller.signal.aborted)
-          setComposerError(error instanceof Error ? error.message : 'Plugin action failed');
+        if (!controller.signal.aborted) {
+          const message = error instanceof Error ? error.message : 'Plugin action failed';
+          if (sendDetached.current) reportDetachedFailure(message);
+          else setComposerError(message);
+        }
         return;
       } finally {
         preparingPrompt.current = null;
@@ -4232,18 +4265,22 @@ function WorkspaceChatLanding({
         setRestoreMobileProject(false);
       }
       // Admission owns the snapshot now; later preference/navigation failures must not resend it.
-      setPrompt('');
-      clearPastedTextDrafts();
-      clearPendingImages();
-      clearPendingFiles();
-      resetDraftSessionId();
-      setPrivateDraft(null);
-      setDraftChoice(null);
-      updateLandingRunConfigDraft({
-        type: 'clear-draft',
-        draftKey: chatLandingDraftKey,
-        preserveRole: activeAgentRole != null,
-      });
+      // A detached send released its draft when its host closed; the surface may already
+      // hold the next one.
+      if (!sendDetached.current) {
+        setPrompt('');
+        clearPastedTextDrafts();
+        clearPendingImages();
+        clearPendingFiles();
+        resetDraftSessionId();
+        setPrivateDraft(null);
+        setDraftChoice(null);
+        updateLandingRunConfigDraft({
+          type: 'clear-draft',
+          draftKey: chatLandingDraftKey,
+          preserveRole: activeAgentRole != null,
+        });
+      }
       if (embeddingRef.current) {
         // The host's handoff runs once the turn is accepted; its failure is
         // not a start failure, so it must not reach the catch below.
@@ -4505,7 +4542,8 @@ function WorkspaceChatLanding({
         const errMsg =
           formatAttachmentWorkspaceAccessError(error, t) ??
           (error instanceof Error ? error.message : String(error));
-        toast.error(t('chat.failed'), { description: errMsg });
+        if (sendDetached.current) reportDetachedFailure(errMsg);
+        else toast.error(t('chat.failed'), { description: errMsg });
       }
     } finally {
       setSubmitting(false);

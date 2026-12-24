@@ -2,6 +2,7 @@ import { cleanE2eeDeviceLabel, type E2eeDeviceNotes } from '@lody/shared/e2ee-de
 import { formatE2eeApprovalTime } from '../e2ee/e2ee-device-note';
 import { managementFailureKind } from '@/lib/e2ee-actionable-failure';
 import { E2eeDiagnosticCode } from '@/components/e2ee-diagnostic-code';
+import { usePageFailure } from '@/hooks/use-page-failure';
 import { E2eeMemberActions, type E2eeMemberManagement } from './e2ee-member-actions';
 import * as stylex from '@stylexjs/stylex';
 import { Accordion } from '@lody/ui/accordion';
@@ -584,6 +585,7 @@ function MembersSection(props: {
   const { t } = useTranslation();
   const { names } = props;
   const [actionError, setActionError] = useState<string>();
+  const reportFailure = usePageFailure();
   return (
     <div data-testid="e2ee-members" {...stylex.props(styles.group)}>
       {actionError && (
@@ -640,7 +642,11 @@ function MembersSection(props: {
                   name={name}
                   management={props.management}
                   replaceKey={props.replaceKey}
-                  onError={setActionError}
+                  onError={(message) =>
+                    message
+                      ? reportFailure(() => setActionError(message), t(message), name)
+                      : setActionError(undefined)
+                  }
                 />
               )}
             </div>
@@ -742,13 +748,17 @@ export function E2eeWorkspaceControlPage(props: E2eeWorkspaceControlPageProps) {
   const rotationRequired = history?.view.inspectState().epoch.rotationRequired === true;
   const rotate = props.memberManagement?.rotate;
   const replacement = useKeyReplacement(props.accountId, props.workspaceId, rotationRequired);
+  const reportFailure = usePageFailure();
   const replaceKeyAfterRemoval = (work: () => Promise<void>) =>
     replacement.run(async () => {
       try {
         await work();
       } catch (error) {
         // The page was left before the replacement started; the ledger still asks for it.
-        if (!(error instanceof Error && error.message === 'e2ee_not_open')) throw error;
+        if (error instanceof Error && error.message === 'e2ee_not_open') return;
+        // The page shows the kept failure itself, now or when it opens again.
+        reportFailure(() => {}, t('e2ee.members.rotateFailed'));
+        throw error;
       }
     }, true);
   const failureKind = replacement.failure && managementFailureKind(replacement.failure.error);

@@ -2205,7 +2205,7 @@ export function RecoveryVaultSection({ accountId }: { accountId?: string | null 
             </AlertDialog.Description>
           </AlertDialog.Header>
           <AlertDialog.Footer>
-            <AlertDialog.Cancel disabled={busy}>{t('common.cancel')}</AlertDialog.Cancel>
+            <AlertDialog.Cancel>{t('common.cancel')}</AlertDialog.Cancel>
             <Button
               variant="destructive"
               disabled={busy}
@@ -2236,7 +2236,7 @@ export function RecoveryVaultSection({ accountId }: { accountId?: string | null 
             </AlertDialog.Description>
           </AlertDialog.Header>
           <AlertDialog.Footer>
-            <AlertDialog.Cancel disabled={busy}>{t('common.cancel')}</AlertDialog.Cancel>
+            <AlertDialog.Cancel>{t('common.cancel')}</AlertDialog.Cancel>
             <Button
               variant="destructive"
               disabled={busy}
@@ -2302,7 +2302,7 @@ export function RecoveryVaultSection({ accountId }: { accountId?: string | null 
             )}
           </p>
           <AlertDialog.Footer>
-            <AlertDialog.Cancel disabled={busy}>{t('common.cancel')}</AlertDialog.Cancel>
+            <AlertDialog.Cancel>{t('common.cancel')}</AlertDialog.Cancel>
             <Button
               disabled={busy || !naming?.label.trim()}
               onClick={() => {
@@ -2377,7 +2377,7 @@ export function RecoveryVaultSection({ accountId }: { accountId?: string | null 
       <AlertDialog.Root
         open={passwordDialog !== undefined}
         onOpenChange={(open) => {
-          if (!open && !busy) closePasswordDialog();
+          if (!open) closePasswordDialog();
         }}
       >
         <AlertDialog.Content>
@@ -2496,9 +2496,7 @@ export function RecoveryVaultSection({ accountId }: { accountId?: string | null 
               )}
             </div>
             <AlertDialog.Footer>
-              <AlertDialog.Cancel type="button" disabled={busy}>
-                {t('common.cancel')}
-              </AlertDialog.Cancel>
+              <AlertDialog.Cancel type="button">{t('common.cancel')}</AlertDialog.Cancel>
               {changeNeedsCurrentPassword && hasFile && setPassword && (
                 <Button
                   type="button"
@@ -2533,7 +2531,7 @@ export function RecoveryVaultSection({ accountId }: { accountId?: string | null 
       <AlertDialog.Root
         open={unlockPrompt !== undefined}
         onOpenChange={(open) => {
-          if (!open && !busy) closeUnlockPrompt();
+          if (!open) closeUnlockPrompt();
         }}
       >
         <AlertDialog.Content>
@@ -2578,9 +2576,7 @@ export function RecoveryVaultSection({ accountId }: { accountId?: string | null 
               )}
             </div>
             <AlertDialog.Footer>
-              <AlertDialog.Cancel type="button" disabled={busy}>
-                {t('common.cancel')}
-              </AlertDialog.Cancel>
+              <AlertDialog.Cancel type="button">{t('common.cancel')}</AlertDialog.Cancel>
               <Button type="submit" disabled={busy || !validRecoveryPasswordInput(unlockPassword)}>
                 {busy && <Spinner size="small" />}
                 {t('e2ee.lostAll.continue')}
@@ -2623,7 +2619,7 @@ export function RecoveryVaultSection({ accountId }: { accountId?: string | null 
             </div>
           )}
           <AlertDialog.Footer>
-            <AlertDialog.Cancel disabled={busy}>{t('common.cancel')}</AlertDialog.Cancel>
+            <AlertDialog.Cancel>{t('common.cancel')}</AlertDialog.Cancel>
             {dialog === 'continue' && (
               <Button
                 variant="secondary"

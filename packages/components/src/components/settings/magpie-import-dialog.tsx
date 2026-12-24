@@ -55,6 +55,8 @@ export interface MagpieImportDialogProps {
    * in flight the dialog hides it.
    */
   error?: string;
+  /** What a failed import had selected, when the host shows the same request again. */
+  initialSelection?: readonly MagpieTarget[];
 }
 
 const styles = stylex.create({
@@ -220,6 +222,7 @@ export function MagpieImportDialog({
   requestKey,
   onImport,
   error,
+  initialSelection,
 }: MagpieImportDialogProps) {
   const { t } = useTranslation();
   const resetToken = open ? `${requestKey ?? ''}\0${gatewayUrl}` : null;
@@ -242,7 +245,7 @@ export function MagpieImportDialog({
   const rows = uniqueOptions(options);
   const available = new Set(enabledIds(rows));
   const selected = (
-    active.touched ? active.selected.filter((id) => available.has(id)) : enabledIds(rows)
+    active.touched ? active.selected : (initialSelection ?? enabledIds(rows))
   ).filter((id) => available.has(id));
   const visibleError = active.submitting ? null : error?.trim() || active.localError;
 
