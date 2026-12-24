@@ -3706,6 +3706,7 @@
   "sessions.route.reconnectingDescription": "Ожидание подключения к рабочему пространству перед загрузкой этой сессии.",
   "sessions.route.reconnectingTitle": "Переподключение…",
   "sessions.scrollToLatest": "Прокрутить к последнему сообщению",
+  "sessions.scrollToLatestWorking": "Прокрутить к последнему сообщению (выполняется)",
   "sessions.searchNoResults": "0 / 0",
   "sessions.searchResultPosition": "{{current}} / {{total}}",
   "sessions.selectIde": "Выбрать IDE",

@@ -3991,6 +3991,7 @@
   "sessions.route.reconnectingDescription": "正在等待工作區連線恢復，隨後將載入此工作階段。",
   "sessions.route.reconnectingTitle": "正在重新連線…",
   "sessions.scrollToLatest": "捲動至最新訊息",
+  "sessions.scrollToLatestWorking": "捲動至最新訊息（正在生成）",
   "sessions.searchNoResults": "0 / 0",
   "sessions.searchResultPosition": "{{current}} / {{total}}",
   "sessions.selectIde": "選擇 IDE",

@@ -3704,6 +3704,7 @@
   "sessions.route.reconnectingDescription": "ワークスペースへの接続を待ってから、このセッションを読み込みます。",
   "sessions.route.reconnectingTitle": "再接続中…",
   "sessions.scrollToLatest": "最新のメッセージへスクロール",
+  "sessions.scrollToLatestWorking": "最新のメッセージへスクロール（生成中）",
   "sessions.searchNoResults": "0 / 0",
   "sessions.searchResultPosition": "{{current}} / {{total}}",
   "sessions.selectIde": "IDE を選択",

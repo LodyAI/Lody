@@ -3874,6 +3874,7 @@
   "sessions.route.reconnectingDescription": "正在等待工作区连接恢复，随后将加载此会话。",
   "sessions.route.reconnectingTitle": "正在重新连接…",
   "sessions.scrollToLatest": "回到底部",
+  "sessions.scrollToLatestWorking": "回到底部（正在生成）",
   "sessions.searchNoResults": "0 / 0",
   "sessions.searchResultPosition": "{{current}} / {{total}}",
   "sessions.selectIde": "选择 IDE",

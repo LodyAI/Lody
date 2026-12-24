@@ -3704,6 +3704,7 @@
   "sessions.route.reconnectingDescription": "Esperando la conexión del espacio de trabajo antes de cargar esta sesión.",
   "sessions.route.reconnectingTitle": "Reconectando…",
   "sessions.scrollToLatest": "Desplazarse al último mensaje",
+  "sessions.scrollToLatestWorking": "Desplazarse al último mensaje (generando)",
   "sessions.searchNoResults": "0 / 0",
   "sessions.searchResultPosition": "{{current}} / {{total}}",
   "sessions.selectIde": "Seleccionar IDE",
