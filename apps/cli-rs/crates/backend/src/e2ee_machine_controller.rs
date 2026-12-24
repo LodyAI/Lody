@@ -805,6 +805,7 @@ impl E2eeMachineLifecycleController {
             kek_adapter,
             Arc::clone(&keyring_adapter) as Arc<dyn KeyringSync>,
         );
+        rt_cfg.writer = lody_ports::MACHINE_WRITER_ID.to_string();
         rt_cfg.key_id = DEFAULT_BASE_KEY_ID.to_string();
         rt_cfg.profile = ProtocolProfile::LODY_V1;
         rt_cfg.wiper = keyring_adapter;

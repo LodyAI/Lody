@@ -213,7 +213,7 @@ and `nightly-release.mjs publish` merges the verified split `nightly-mac.yml`
 manifests before committing feeds.
 
 Nightly macOS and Linux desktop jobs also package `lody-app-server`
-(`--features connected`, stripped) with `apps/electron/scripts/app-server-packaging.mjs`
+(`--features connected,embedded-js`, stripped) with `apps/electron/scripts/app-server-packaging.mjs`
 so the Lody Rust Engine switch works; `beforePack` copies it beside `lody`, and Stable,
 Next and Windows builds neither build nor package it. To avoid compiling `apps/cli-rs`
 twice on macOS, `publish-daemon-rs.yml` compiles and uploads the stripped

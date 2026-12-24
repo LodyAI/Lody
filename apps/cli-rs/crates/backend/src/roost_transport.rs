@@ -1,3 +1,4 @@
+use crate::cloud_bridge::EngineRoomSync;
 use crate::cloud_link::{
     E2eeStreamsPayloadKind, E2eeStreamsTarget, E2eeWorkspaceAccessProvider, StreamBackoff,
     WorkspaceCloudLink, WorkspaceStreamMode, WorkspaceTokenRefresher,
@@ -394,6 +395,13 @@ enum CatchupHttpPage {
 
 /// Coordinates `{workspace_id}:sh:{session_id}` Loro Streams transport across plaintext (`lody`)
 /// and E2EE (`lody-ec`) buckets independently from control-doc (`:s:`) synchronization.
+fn room_of(workspace_id: &str, session_id: &str) -> (WorkspaceId, DataPlaneRoom) {
+    let room = DataPlaneRoom::RoostStream {
+        session_id: session_id.to_string(),
+    };
+    (WorkspaceId(workspace_id.to_string()), room)
+}
+
 pub struct RoostTransportCoordinator {
     sync_port: Arc<dyn DataPlaneSyncPort>,
     clock: Arc<dyn ClockPort>,
@@ -403,6 +411,7 @@ pub struct RoostTransportCoordinator {
     catchup_http: reqwest::Client,
     refresher: RwLock<Arc<dyn WorkspaceTokenRefresher>>,
     e2ee_provider: RwLock<Option<Arc<dyn E2eeWorkspaceAccessProvider>>>,
+    engine_rooms: RwLock<Option<Arc<dyn EngineRoomSync>>>,
     machine_id: String,
     sessions: Mutex<BTreeMap<(String, String), Arc<RoostSessionEntry>>>,
     sse_watchers: Mutex<RoostWatcherPool>,
@@ -469,6 +478,7 @@ impl RoostTransportCoordinator {
             catchup_http,
             refresher: RwLock::new(refresher),
             e2ee_provider: RwLock::new(None),
+            engine_rooms: RwLock::new(None),
             machine_id,
             sessions: Mutex::new(BTreeMap::new()),
             sse_watchers: Mutex::new(RoostWatcherPool::default()),
@@ -484,6 +494,14 @@ impl RoostTransportCoordinator {
     pub fn with_hole_repair_limit(mut self, max_hole_repairs: u32) -> Self {
         self.max_hole_repairs = max_hole_repairs;
         self
+    }
+
+    pub fn set_engine_rooms(&self, engine: Option<Arc<dyn EngineRoomSync>>) {
+        *self.engine_rooms.write() = engine;
+    }
+
+    pub(crate) fn engine_rooms(&self) -> Option<Arc<dyn EngineRoomSync>> {
+        self.engine_rooms.read().clone()
     }
 
     pub fn set_token_refresher(&self, refresher: Arc<dyn WorkspaceTokenRefresher>) {
@@ -924,6 +942,25 @@ impl RoostTransportCoordinator {
         })
     }
 
+    async fn watch_through_engine(
+        &self,
+        engine: &dyn EngineRoomSync,
+        link: &WorkspaceCloudLink,
+        session_id: &str,
+        mut backoff: StreamBackoff,
+    ) {
+        let (ws, room) = room_of(&link.workspace_id, session_id);
+        while !link.auth.is_revoked() && self.resolve_roost_pull_bucket(&ws.0).await.is_ok() {
+            let started = self.clock.now_monotonic_ms().as_u64();
+            let on_change = || self.emit_session_changed(&ws.0, session_id);
+            let ended = engine.watch(&ws, &room, &on_change).await;
+            let now = self.clock.now_monotonic_ms().as_u64();
+            let retry_after = ended.as_ref().err().and_then(PortError::retry_after_ms);
+            let established = ended.is_ok().then_some(started);
+            tokio::time::sleep(backoff.on_connection_closed(established, now, retry_after)).await;
+        }
+    }
+
     fn emit_session_changed(&self, workspace_id: &str, session_id: &str) {
         let room = DataPlaneRoom::RoostStream {
             session_id: session_id.to_string(),
@@ -1196,6 +1233,15 @@ impl RoostTransportCoordinator {
                 hole_exhausted: false,
             });
         }
+        if let Some(engine) = self.engine_rooms() {
+            let (ws, room) = room_of(workspace_id, session_id);
+            engine.pull(&ws, &room).await?;
+            self.emit_session_changed(workspace_id, session_id);
+            return Ok(CatchupOutcome {
+                offset: String::new(),
+                hole_exhausted: false,
+            });
+        }
         let bucket_id = self.resolve_roost_pull_bucket(workspace_id).await?;
         entry.check_bucket(bucket_id)?;
         let stream_url = entry.stream_url.lock().clone();
@@ -1385,6 +1431,11 @@ impl RoostTransportCoordinator {
         entry: &RoostSessionEntry,
         link: &WorkspaceCloudLink,
     ) -> PortResult<()> {
+        if let Some(engine) = self.engine_rooms() {
+            entry.dirty.store(false, Ordering::SeqCst);
+            let (ws, room) = room_of(workspace_id, session_id);
+            return engine.push(&ws, &room).await;
+        }
         let bucket_id = match self.resolve_roost_push_bucket(workspace_id).await {
             Ok(bucket) => bucket,
             Err(err) => {
@@ -1598,6 +1649,10 @@ impl RoostTransportCoordinator {
                 }
             }
             if link.cancel.is_cancelled() || link.auth.is_revoked() {
+                return;
+            }
+            if queued && self.engine_rooms().is_some() {
+                // The engine uploads its own commits.
                 return;
             }
             self.push_session_locked(workspace_id, session_id, entry, link)
@@ -2468,6 +2523,15 @@ impl RoostTransportCoordinator {
                 0x524F_4F53_5453_5345,
                 &[&coord.machine_id, &ws, &session_id],
             ));
+
+            if let Some(engine) = coord.engine_rooms() {
+                tokio::select! {
+                    () = state.cancel.cancelled() => {}
+                    () = link.cancel.cancelled() => {}
+                    () = coord.watch_through_engine(&*engine, &link, &session_id, backoff) => {}
+                }
+                return;
+            }
 
             loop {
                 if state.cancel.is_cancelled()

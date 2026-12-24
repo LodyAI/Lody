@@ -8,6 +8,7 @@
 pub mod auth;
 mod catalog_sync;
 mod commands;
+pub mod desktop_workspace;
 pub mod doc_bridge;
 pub mod e2ee;
 pub mod e2ee_adapter;
@@ -18,6 +19,7 @@ mod error;
 mod event_bus;
 pub mod host_bridge;
 pub mod port;
+pub mod room_sync;
 pub mod rooms;
 pub(crate) mod roost_index_client;
 mod rpc;

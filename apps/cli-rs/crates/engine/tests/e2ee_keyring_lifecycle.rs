@@ -1,6 +1,11 @@
-use lody_engine::e2ee_keyring::{HubKeyringAdapter, HubKeyringSigner, HubKeyringState};
+use lody_engine::e2ee_keyring::{
+    HubKeyringAdapter, HubKeyringSigner, HubKeyringState, KeyringOwner,
+};
 use lody_engine::{LoroEngineHub, WorkspaceE2eeState};
-use lody_ports::{EpochKeyMaterial, MachineId, PortErrorKind, WorkspaceId, WorkspaceSecurityMode};
+use lody_ports::{
+    EpochKeyMaterial, MACHINE_WRITER_ID, MachineId, PortErrorKind, PortResult, PrivateFrame,
+    PrivateFrameError, PrivateRoomKeys, WorkspaceId, WorkspaceSecurityMode,
+};
 use loro_repo_engine::crypto::{
     pack_sealed_upload, prepare_seal_request, unpack_open_request, unwrap_opened_plaintext,
 };
@@ -10,7 +15,10 @@ use loro_repo_engine::{
 };
 use serde_json::json;
 use std::collections::BTreeSet;
+use std::future::Future;
+use std::pin::Pin;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
 
 fn seal_wire_frame(
     hub: &LoroEngineHub,
@@ -553,4 +561,470 @@ fn encrypted_namespace_migrates_once_and_reopens_without_storage_keys() {
     drop(hub);
     let hub = LoroEngineHub::open_dir(dir.path(), machine).unwrap();
     assert_eq!(read(&hub).unwrap(), Some(json!("unsynced")));
+}
+
+fn derive_p384_pubkey(scalar: [u8; 48]) -> [u8; 97] {
+    let tmp = loro_repo_engine::LodyKeyringProtector::new();
+    tmp.configure_namespace_v1("tmp", [0x01; 32])
+        .expect("configure v1");
+    tmp.configure_writer_device_signer("tmp", "w", [0x01; 32], &scalar)
+        .expect("derive p384 pubkey")
+}
+
+fn seal_via_hub_protector(
+    hub: &LoroEngineHub,
+    ws: &WorkspaceId,
+    room: &RoomKey,
+    writer: Option<&str>,
+    payload: &[u8],
+) -> Result<Vec<u8>, RepoError> {
+    let mut seal_req = prepare_seal_request(&ws.0, room, PayloadKind::UpdateBatch, None, payload)?;
+    seal_req.writer = writer.map(ToOwned::to_owned);
+    let seal_out = hub.content_protector().seal(&seal_req)?;
+    pack_sealed_upload(room.kind, PayloadKind::UpdateBatch, None, &seal_out)
+}
+
+struct OpenedFrame {
+    epoch: u32,
+    signer_device_id: [u8; 32],
+    items: Vec<Vec<u8>>,
+}
+
+fn open_via_hub_protector(
+    hub: &LoroEngineHub,
+    ws: &WorkspaceId,
+    room: &RoomKey,
+    wire: &[u8],
+) -> Result<OpenedFrame, RepoError> {
+    let (open_req, meta) = unpack_open_request(&ws.0, room, None, wire)?;
+    let opened = hub.content_protector().open(&open_req)?;
+    let items = unwrap_opened_plaintext(PayloadKind::UpdateBatch, &opened)?;
+    Ok(OpenedFrame {
+        epoch: meta.epoch,
+        signer_device_id: meta.signer_pubkey,
+        items,
+    })
+}
+
+#[test]
+fn two_owners_seal_under_own_devices_and_survive_clearing_either_owner() {
+    let hub = LoroEngineHub::in_memory(MachineId("m-two".to_string()));
+    let ws = WorkspaceId("ws-two".to_string());
+    let room = RoomKey::new(RoomKind::LoroDoc, "doc-two");
+
+    let genesis = [0x33u8; 32];
+    let ep0 = (0u32, [0xA0u8; 32]);
+    let ep1 = (1u32, [0xA1u8; 32]);
+    let personal_dev = [0x11u8; 32];
+    let personal_sk = [0x21u8; 48];
+    let personal_pk = derive_p384_pubkey(personal_sk);
+    let machine_dev = [0x12u8; 32];
+    let machine_sk = [0x22u8; 48];
+    let machine_pk = derive_p384_pubkey(machine_sk);
+
+    let admitted = vec![(personal_dev, personal_pk), (machine_dev, machine_pk)];
+    let personal_state = HubKeyringState {
+        genesis,
+        content_version: 1,
+        admitted_writers: BTreeSet::new(),
+        admitted_devices: admitted.clone(),
+        epoch_keys: vec![ep0],
+        seal_epoch: Some(0),
+        local_signer: Some(HubKeyringSigner {
+            writer: "default".to_string(),
+            device_id: personal_dev,
+            signing_key: personal_sk.to_vec(),
+        }),
+        sealing_held: false,
+        receiving_held: false,
+    };
+    let machine_state = HubKeyringState {
+        genesis,
+        content_version: 1,
+        admitted_writers: BTreeSet::new(),
+        admitted_devices: admitted,
+        epoch_keys: vec![ep0, ep1],
+        seal_epoch: Some(1),
+        local_signer: Some(HubKeyringSigner {
+            writer: MACHINE_WRITER_ID.to_string(),
+            device_id: machine_dev,
+            signing_key: machine_sk.to_vec(),
+        }),
+        sealing_held: false,
+        receiving_held: false,
+    };
+
+    let personal_adapter = HubKeyringAdapter::for_owner(Arc::clone(&hub), KeyringOwner::Personal);
+    let machine_adapter = HubKeyringAdapter::for_owner(Arc::clone(&hub), KeyringOwner::Machine);
+    personal_adapter
+        .apply_state(&ws, &personal_state)
+        .expect("apply personal");
+    machine_adapter
+        .apply_state(&ws, &machine_state)
+        .expect("apply machine");
+
+    // 1. Both owners installed: each seals under its own device, and unnamed writes use machine.
+    let personal_wire = seal_via_hub_protector(&hub, &ws, &room, Some("default"), b"from-personal")
+        .expect("personal seals");
+    let opened = open_via_hub_protector(&hub, &ws, &room, &personal_wire).expect("open personal");
+    assert_eq!(opened.epoch, 1);
+    assert_eq!(opened.signer_device_id, personal_dev);
+    assert_eq!(opened.items, vec![b"from-personal".to_vec()]);
+
+    let machine_wire =
+        seal_via_hub_protector(&hub, &ws, &room, Some(MACHINE_WRITER_ID), b"from-machine")
+            .expect("machine seals");
+    let opened = open_via_hub_protector(&hub, &ws, &room, &machine_wire).expect("open machine");
+    assert_eq!(opened.epoch, 1);
+    assert_eq!(opened.signer_device_id, machine_dev);
+    assert_eq!(opened.items, vec![b"from-machine".to_vec()]);
+
+    let unnamed_wire = seal_via_hub_protector(&hub, &ws, &room, None, b"from-daemon-none")
+        .expect("writer: None must seal via machine");
+    let opened = open_via_hub_protector(&hub, &ws, &room, &unnamed_wire).expect("open unnamed");
+    assert_eq!(opened.epoch, 1);
+    assert_eq!(opened.signer_device_id, machine_dev);
+    assert_eq!(opened.items, vec![b"from-daemon-none".to_vec()]);
+
+    // Genesis mismatch from either owner stays a Forbidden error.
+    let mut bad_genesis = machine_state.clone();
+    bad_genesis.genesis = [0x99u8; 32];
+    let err = machine_adapter
+        .apply_state(&ws, &bad_genesis)
+        .expect_err("genesis mismatch must fail closed");
+    assert_eq!(err.kind, PortErrorKind::Forbidden);
+
+    // 2. Clearing machine leaves personal able to open and seal, removes machine signer and ep1.
+    let personal_ep0_wire = {
+        machine_adapter.clear_namespace(&ws).expect("clear machine");
+        assert!(personal_adapter.has_cached_namespace(&ws));
+        let snap = hub.workspace_e2ee_lifecycle_state(&ws);
+        assert_eq!(snap.installed_epochs, BTreeSet::from([0]));
+        assert_eq!(snap.active_write_epoch, Some(0));
+        assert!(!snap.receiving_held);
+        assert!(!snap.sealing_held);
+
+        assert!(
+            seal_via_hub_protector(&hub, &ws, &room, Some(MACHINE_WRITER_ID), b"no-machine")
+                .is_err(),
+            "cleared machine signer must not seal"
+        );
+        assert!(
+            seal_via_hub_protector(&hub, &ws, &room, None, b"no-machine-none").is_err(),
+            "writer: None must not seal after machine is cleared"
+        );
+        let wire = seal_via_hub_protector(&hub, &ws, &room, Some("default"), b"personal-solo")
+            .expect("personal still seals after machine clear");
+        let opened = open_via_hub_protector(&hub, &ws, &room, &wire).expect("open personal solo");
+        assert_eq!(opened.epoch, 0);
+        assert_eq!(opened.signer_device_id, personal_dev);
+        assert_eq!(opened.items, vec![b"personal-solo".to_vec()]);
+        wire
+    };
+
+    // 3. Reinstall machine, then clear personal: machine stays able to open and seal.
+    machine_adapter
+        .apply_state(&ws, &machine_state)
+        .expect("reinstall machine");
+    personal_adapter
+        .clear_namespace(&ws)
+        .expect("clear personal");
+    assert!(machine_adapter.has_cached_namespace(&ws));
+    assert!(
+        seal_via_hub_protector(&hub, &ws, &room, Some("default"), b"no-personal").is_err(),
+        "cleared personal signer must not seal"
+    );
+    assert_eq!(
+        open_via_hub_protector(&hub, &ws, &room, &personal_ep0_wire)
+            .expect("machine opens personal historical frame")
+            .signer_device_id,
+        personal_dev
+    );
+    let machine_solo = seal_via_hub_protector(&hub, &ws, &room, None, b"machine-solo")
+        .expect("machine still seals after personal clear");
+    let opened =
+        open_via_hub_protector(&hub, &ws, &room, &machine_solo).expect("open machine solo");
+    assert_eq!(opened.epoch, 1);
+    assert_eq!(opened.signer_device_id, machine_dev);
+    assert_eq!(opened.items, vec![b"machine-solo".to_vec()]);
+}
+
+#[test]
+fn revoking_or_holding_one_owner_removes_only_its_signer_and_keeps_other_owner_active() {
+    let hub = LoroEngineHub::in_memory(MachineId("m-revoke-two".to_string()));
+    let ws = WorkspaceId("ws-revoke-two".to_string());
+    let room = RoomKey::new(RoomKind::LoroDoc, "doc-revoke-two");
+
+    let genesis = [0x44u8; 32];
+    let ep0 = (0u32, [0xB0u8; 32]);
+    let personal_dev = [0x31u8; 32];
+    let personal_sk = [0x41u8; 48];
+    let personal_pk = derive_p384_pubkey(personal_sk);
+    let machine_dev = [0x32u8; 32];
+    let machine_sk = [0x42u8; 48];
+    let machine_pk = derive_p384_pubkey(machine_sk);
+
+    let admitted = vec![(personal_dev, personal_pk), (machine_dev, machine_pk)];
+    let personal_state = HubKeyringState {
+        genesis,
+        content_version: 1,
+        admitted_writers: BTreeSet::new(),
+        admitted_devices: admitted.clone(),
+        epoch_keys: vec![ep0],
+        seal_epoch: Some(0),
+        local_signer: Some(HubKeyringSigner {
+            writer: "default".to_string(),
+            device_id: personal_dev,
+            signing_key: personal_sk.to_vec(),
+        }),
+        sealing_held: false,
+        receiving_held: false,
+    };
+    let machine_state = HubKeyringState {
+        genesis,
+        content_version: 1,
+        admitted_writers: BTreeSet::new(),
+        admitted_devices: admitted.clone(),
+        epoch_keys: vec![ep0],
+        seal_epoch: Some(0),
+        local_signer: Some(HubKeyringSigner {
+            writer: MACHINE_WRITER_ID.to_string(),
+            device_id: machine_dev,
+            signing_key: machine_sk.to_vec(),
+        }),
+        sealing_held: false,
+        receiving_held: false,
+    };
+
+    let personal = HubKeyringAdapter::for_owner(Arc::clone(&hub), KeyringOwner::Personal);
+    let machine = HubKeyringAdapter::for_owner(Arc::clone(&hub), KeyringOwner::Machine);
+    personal
+        .apply_state(&ws, &personal_state)
+        .expect("apply personal");
+    machine
+        .apply_state(&ws, &machine_state)
+        .expect("apply machine");
+
+    let machine_before_revoke =
+        seal_via_hub_protector(&hub, &ws, &room, None, b"machine-before-revoke")
+            .expect("machine seals before revoke");
+
+    // Revoking machine removes its signer at once while keeping personal able to open & seal.
+    let revoked_machine = HubKeyringState {
+        genesis,
+        content_version: 1,
+        admitted_writers: BTreeSet::new(),
+        admitted_devices: admitted,
+        epoch_keys: Vec::new(),
+        seal_epoch: None,
+        local_signer: None,
+        sealing_held: true,
+        receiving_held: true,
+    };
+    machine
+        .apply_state(&ws, &revoked_machine)
+        .expect("apply revoked machine");
+
+    assert!(
+        seal_via_hub_protector(&hub, &ws, &room, Some(MACHINE_WRITER_ID), b"blocked").is_err(),
+        "revoked machine signer must be removed at once"
+    );
+    assert!(
+        seal_via_hub_protector(&hub, &ws, &room, None, b"blocked-none").is_err(),
+        "unnamed write must fail once machine signer is removed"
+    );
+    assert_eq!(
+        open_via_hub_protector(&hub, &ws, &room, &machine_before_revoke)
+            .expect("historical machine frame remains readable")
+            .signer_device_id,
+        machine_dev
+    );
+    let personal_after =
+        seal_via_hub_protector(&hub, &ws, &room, Some("default"), b"personal-after-revoke")
+            .expect("personal still seals after machine revoke");
+    assert_eq!(
+        open_via_hub_protector(&hub, &ws, &room, &personal_after)
+            .expect("open personal after machine revoke")
+            .signer_device_id,
+        personal_dev
+    );
+
+    // When both owners hold receiving and sealing, the namespace holds both.
+    let mut held_personal = personal_state.clone();
+    held_personal.local_signer = None;
+    held_personal.sealing_held = true;
+    held_personal.receiving_held = true;
+    personal
+        .apply_state(&ws, &held_personal)
+        .expect("hold personal");
+    let snap = hub.workspace_e2ee_lifecycle_state(&ws);
+    assert!(snap.receiving_held);
+    assert!(snap.sealing_held);
+    assert!(
+        open_via_hub_protector(&hub, &ws, &room, &personal_after).is_err(),
+        "receiving_held when no owner may receive"
+    );
+    assert!(
+        seal_via_hub_protector(&hub, &ws, &room, Some("default"), b"held").is_err(),
+        "sealing_held when no owner may seal"
+    );
+}
+
+/// Revoking this computer's Agent must not delete the workspace data the signed-in person still
+/// uses, which may hold edits that were never uploaded. The last owner to leave deletes it.
+#[tokio::test(flavor = "multi_thread")]
+async fn dropping_one_owner_keeps_the_data_until_the_last_owner_leaves() {
+    let hub = LoroEngineHub::in_memory(MachineId("m-drop".to_string()));
+    let ws = WorkspaceId("ws-drop".to_string());
+    let owner_state = |writer: &str, device: u8| {
+        let signing_key = [device; 48];
+        HubKeyringState {
+            genesis: [0x33u8; 32],
+            content_version: 1,
+            admitted_writers: BTreeSet::new(),
+            admitted_devices: vec![([device; 32], derive_p384_pubkey(signing_key))],
+            epoch_keys: vec![(0, [0xA0u8; 32])],
+            seal_epoch: Some(0),
+            local_signer: Some(HubKeyringSigner {
+                writer: writer.to_string(),
+                device_id: [device; 32],
+                signing_key: signing_key.to_vec(),
+            }),
+            sealing_held: false,
+            receiving_held: false,
+        }
+    };
+    let personal = HubKeyringAdapter::for_owner(Arc::clone(&hub), KeyringOwner::Personal);
+    let machine = HubKeyringAdapter::for_owner(Arc::clone(&hub), KeyringOwner::Machine);
+    personal
+        .apply_state(&ws, &owner_state("default", 0x11))
+        .expect("apply personal");
+    machine
+        .apply_state(&ws, &owner_state(MACHINE_WRITER_ID, 0x12))
+        .expect("apply machine");
+    let notes = RoomKey::flock("notes");
+    let note = || {
+        hub.flock_get_optional(&ws, &notes, &["note"])
+            .expect("read note")
+    };
+    hub.flock_put(&ws, &notes, &["note"], &json!("not uploaded yet"))
+        .expect("write note");
+
+    machine
+        .drop_namespace_async(&ws)
+        .await
+        .expect("drop machine");
+    assert!(note().is_some(), "the person's data must survive");
+    assert!(hub.workspace_e2ee_state(&ws).is_some());
+
+    personal
+        .drop_namespace_async(&ws)
+        .await
+        .expect("drop personal");
+    assert!(note().is_none(), "the last owner deletes the data");
+}
+
+/// Stands in for one device's private keys. They arrive only through `load`.
+struct FakePrivateKeys {
+    pad: u8,
+    loads: AtomicUsize,
+}
+
+impl PrivateRoomKeys for FakePrivateKeys {
+    fn seal(
+        &self,
+        _frame: &PrivateFrame<'_>,
+        plaintext: &[u8],
+    ) -> Result<Vec<u8>, PrivateFrameError> {
+        if self.loads.load(Ordering::SeqCst) == 0 {
+            return Err(PrivateFrameError::MissingKey);
+        }
+        let mut sealed = vec![self.pad];
+        sealed.extend(plaintext.iter().map(|byte| byte ^ self.pad));
+        Ok(sealed)
+    }
+
+    fn open(
+        &self,
+        _frame: &PrivateFrame<'_>,
+        _author: &[u8; 32],
+        sealed: &[u8],
+    ) -> Result<Vec<u8>, PrivateFrameError> {
+        match sealed.split_first() {
+            Some((pad, body)) if *pad == self.pad => Ok(body.iter().map(|b| b ^ pad).collect()),
+            _ => Err(PrivateFrameError::Rejected),
+        }
+    }
+
+    fn load<'a>(
+        &'a self,
+        _workspace_id: &'a WorkspaceId,
+        _session_id: &'a str,
+    ) -> Pin<Box<dyn Future<Output = PortResult<()>> + Send + 'a>> {
+        self.loads.fetch_add(1, Ordering::SeqCst);
+        Box::pin(async { Ok(()) })
+    }
+}
+
+/// Domain assumption: every member holds the workspace key, so a private conversation must never
+/// leave a device under that key alone, and a member without its keys must not read it.
+#[tokio::test]
+async fn private_conversation_stays_sealed_until_its_own_keys_arrive() {
+    let ws = WorkspaceId("ws-private".to_string());
+    let device = [0x51u8; 32];
+    let signing_key = [0x61u8; 48];
+    let state = HubKeyringState {
+        genesis: [0x71u8; 32],
+        content_version: 1,
+        admitted_writers: BTreeSet::new(),
+        admitted_devices: vec![(device, derive_p384_pubkey(signing_key))],
+        epoch_keys: vec![(3, [0x81u8; 32])],
+        seal_epoch: Some(3),
+        local_signer: Some(HubKeyringSigner {
+            writer: "default".to_string(),
+            device_id: device,
+            signing_key: signing_key.to_vec(),
+        }),
+        sealing_held: false,
+        receiving_held: false,
+    };
+    let member = || {
+        let hub = LoroEngineHub::in_memory(MachineId("m-private".to_string()));
+        HubKeyringAdapter::for_owner(Arc::clone(&hub), KeyringOwner::Personal)
+            .apply_state(&ws, &state)
+            .expect("apply workspace keys");
+        hub
+    };
+    let keys = |pad| {
+        Arc::new(FakePrivateKeys {
+            pad,
+            loads: AtomicUsize::new(0),
+        })
+    };
+    let owner = member();
+    let owner_keys = keys(7);
+    let as_port = Arc::clone(&owner_keys) as Arc<dyn PrivateRoomKeys>;
+    let colleague = member();
+
+    for room in [
+        RoomKey::new(RoomKind::LoroDoc, "session-ps1_mine"),
+        RoomKey::new(RoomKind::RoostStream, "ws-private:sh:ps1_mine"),
+    ] {
+        let seal = || seal_via_hub_protector(&owner, &ws, &room, Some("default"), b"secret");
+        owner_keys.loads.store(0, Ordering::SeqCst);
+        assert!(seal().is_err(), "no private key: the write waits");
+        owner.set_private_room_keys(KeyringOwner::Personal, &as_port);
+        assert!(seal().is_err(), "a missing key is not replaced");
+        while owner_keys.loads.load(Ordering::SeqCst) == 0 {
+            tokio::task::yield_now().await;
+        }
+        let wire = seal().expect("the key arrived");
+        let opened = open_via_hub_protector(&owner, &ws, &room, &wire).expect("owner reads");
+        assert_eq!(opened.items, vec![b"secret".to_vec()]);
+        assert!(open_via_hub_protector(&colleague, &ws, &room, &wire).is_err());
+    }
+
+    let public = RoomKey::new(RoomKind::LoroDoc, "session-shared");
+    let wire = seal_via_hub_protector(&owner, &ws, &public, Some("default"), b"hello").unwrap();
+    assert!(open_via_hub_protector(&colleague, &ws, &public, &wire).is_ok());
 }

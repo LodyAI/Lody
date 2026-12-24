@@ -1,11 +1,13 @@
 use crate::at_rest::AtRestKeyRegistry;
+use crate::content_protector::HubContentProtector;
+use crate::e2ee_keyring::KeyringOwner;
 use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD;
 use ed25519_dalek::SigningKey;
 use lody_ports::{
     DataPlanePushSink, DataPlaneRoom, EpochKeyMaterial, MachineId, PortError, PortErrorKind,
-    PortResult, RemoteRoomConnectionSyncStatus, WorkspaceCatalogBaselineStatus, WorkspaceId,
-    WorkspaceRemoteSyncHealth, WorkspaceRemoteSyncOutcome, WorkspaceSecurityMode,
+    PortResult, PrivateRoomKeys, RemoteRoomConnectionSyncStatus, WorkspaceCatalogBaselineStatus,
+    WorkspaceId, WorkspaceRemoteSyncHealth, WorkspaceRemoteSyncOutcome, WorkspaceSecurityMode,
 };
 use loro_json_patch::codec::JsonCodecOptions;
 use loro_json_patch::{JsonValue, json_value_to_serde, serde_to_json_value};
@@ -247,6 +249,9 @@ pub struct LoroEngineHub {
     pub(crate) active_v3_contexts: ActiveV3Contexts,
     engine: Arc<RepoEngine>,
     keyring: Arc<LodyKeyringProtector>,
+    protector: Arc<HubContentProtector>,
+    pub(crate) keyring_owners: crate::content_protector::OwnerStates,
+    pub(crate) keyring_op_lock: Mutex<()>,
     at_rest_keys: Arc<AtRestKeyRegistry>,
     data_dir: Option<PathBuf>,
     machine_id: MachineId,
@@ -258,7 +263,7 @@ pub struct LoroEngineHub {
     remote_room_generations: RemoteRoomGenerationMap,
     next_sync_generation: AtomicU64,
     workspace_e2ee: RwLock<BTreeMap<WorkspaceId, WorkspaceE2eeState>>,
-    workspace_e2ee_lifecycle: RwLock<BTreeMap<WorkspaceId, WorkspaceE2eeLifecycleRecord>>,
+    workspace_e2ee_lifecycle: Arc<RwLock<BTreeMap<WorkspaceId, WorkspaceE2eeLifecycleRecord>>>,
     pub(crate) agents: Mutex<BTreeMap<WorkspaceId, crate::agent_store::AgentStore>>,
     session_doc_locks: SessionDocLockMap,
     push_sink_slot: RwLock<Option<Arc<dyn DataPlanePushSink>>>,
@@ -375,6 +380,11 @@ impl AtRestKeyProvider for ChainedAtRestKeys {
 }
 
 impl LoroEngineHub {
+    /// Until `owner` provides its keys, private conversations stay sealed and unsent for it.
+    pub fn set_private_room_keys(&self, owner: KeyringOwner, keys: &Arc<dyn PrivateRoomKeys>) {
+        self.protector.set_private_keys(owner, keys);
+    }
+
     pub fn open_dir(data_dir: impl AsRef<Path>, machine_id: MachineId) -> PortResult<Arc<Self>> {
         Self::open_dir_inner(data_dir.as_ref(), machine_id, None)
     }
@@ -404,7 +414,13 @@ impl LoroEngineHub {
             );
         }
         let keyring = Arc::new(LodyKeyringProtector::new());
-        let protector: Arc<dyn ContentProtector> = keyring.clone();
+        let workspace_e2ee_lifecycle = Arc::new(RwLock::new(BTreeMap::new()));
+        let keyring_owners = Arc::default();
+        let protector = HubContentProtector::new(
+            Arc::clone(&keyring),
+            Arc::clone(&workspace_e2ee_lifecycle),
+            Arc::clone(&keyring_owners),
+        );
         let at_rest_keys = Arc::new(AtRestKeyRegistry::default());
         let provider: Arc<dyn AtRestKeyProvider> = match external_at_rest {
             Some(external) => Arc::new(ChainedAtRestKeys {
@@ -417,12 +433,13 @@ impl LoroEngineHub {
             &root,
             OpenDirOptions {
                 lock_directory: true,
-                protector: Some(protector),
+                protector: Some(Arc::clone(&protector) as Arc<dyn ContentProtector>),
                 default_streams_url: None,
             },
             provider,
         )
         .map_err(map_v2_err)?;
+        protector.bind_engine(&engine);
         // Keep per-namespace resident room budgets bounded so multi-workspace
         // daemons stay well within the <100 MB process RSS budget.
         engine.set_max_idle_loaded_bytes(8 << 20);
@@ -432,6 +449,9 @@ impl LoroEngineHub {
         Ok(Arc::new(Self {
             engine,
             keyring,
+            protector,
+            keyring_owners,
+            keyring_op_lock: Mutex::new(()),
             at_rest_keys,
             data_dir: Some(root),
             machine_id,
@@ -443,7 +463,7 @@ impl LoroEngineHub {
             remote_room_generations: RwLock::new(BTreeMap::new()),
             next_sync_generation: AtomicU64::new(1),
             workspace_e2ee: RwLock::new(BTreeMap::new()),
-            workspace_e2ee_lifecycle: RwLock::new(BTreeMap::new()),
+            workspace_e2ee_lifecycle,
             active_v3_contexts: Mutex::default(),
             agents: Mutex::new(BTreeMap::new()),
             session_doc_locks: Mutex::new(BTreeMap::new()),
@@ -462,13 +482,25 @@ impl LoroEngineHub {
 
     pub fn in_memory(machine_id: MachineId) -> Arc<Self> {
         let keyring = Arc::new(LodyKeyringProtector::new());
-        let protector: Arc<dyn ContentProtector> = keyring.clone();
-        let engine = RepoEngine::new_in_memory_with_protector(Some(protector));
+        let workspace_e2ee_lifecycle = Arc::new(RwLock::new(BTreeMap::new()));
+        let keyring_owners = Arc::default();
+        let protector = HubContentProtector::new(
+            Arc::clone(&keyring),
+            Arc::clone(&workspace_e2ee_lifecycle),
+            Arc::clone(&keyring_owners),
+        );
+        let engine = RepoEngine::new_in_memory_with_protector(Some(
+            Arc::clone(&protector) as Arc<dyn ContentProtector>
+        ));
+        protector.bind_engine(&engine);
         let session_peer_id = derive_session_peer_id(&machine_id);
         let roost_owner_b64 = derive_roost_owner_b64(&machine_id);
         Arc::new(Self {
             engine,
             keyring,
+            protector,
+            keyring_owners,
+            keyring_op_lock: Mutex::new(()),
             at_rest_keys: Arc::new(AtRestKeyRegistry::default()),
             data_dir: None,
             machine_id,
@@ -480,7 +512,7 @@ impl LoroEngineHub {
             remote_room_generations: RwLock::new(BTreeMap::new()),
             next_sync_generation: AtomicU64::new(1),
             workspace_e2ee: RwLock::new(BTreeMap::new()),
-            workspace_e2ee_lifecycle: RwLock::new(BTreeMap::new()),
+            workspace_e2ee_lifecycle,
             active_v3_contexts: Mutex::default(),
             agents: Mutex::new(BTreeMap::new()),
             session_doc_locks: Mutex::new(BTreeMap::new()),
@@ -700,6 +732,11 @@ impl LoroEngineHub {
 
     pub fn keyring(&self) -> &Arc<LodyKeyringProtector> {
         &self.keyring
+    }
+
+    /// Returns the wrapped [`ContentProtector`] installed into the hub's [`RepoEngine`].
+    pub fn content_protector(&self) -> Arc<dyn ContentProtector> {
+        Arc::clone(&self.protector) as Arc<dyn ContentProtector>
     }
 
     /// Keyring updates alone need not open storage. Probe an existing namespace locally so
@@ -980,6 +1017,21 @@ impl LoroEngineHub {
         active_write_epoch: Option<u32>,
         sealing_held: bool,
     ) -> PortResult<()> {
+        self.set_workspace_sealing_state_with_writer_holds(
+            workspace_id,
+            active_write_epoch,
+            sealing_held,
+            &BTreeSet::new(),
+        )
+    }
+
+    pub(crate) fn set_workspace_sealing_state_with_writer_holds(
+        &self,
+        workspace_id: &WorkspaceId,
+        active_write_epoch: Option<u32>,
+        sealing_held: bool,
+        held_writers: &BTreeSet<String>,
+    ) -> PortResult<()> {
         if !self.keyring.has_namespace(&workspace_id.0) {
             if sealing_held
                 && active_write_epoch.is_none()
@@ -1038,9 +1090,15 @@ impl LoroEngineHub {
                 .release_sealing(&workspace_id.0, None)
                 .map_err(map_v2_err)?;
             for writer in &named_writers {
-                self.keyring
-                    .release_sealing(&workspace_id.0, Some(writer))
-                    .map_err(map_v2_err)?;
+                if held_writers.contains(writer) {
+                    self.keyring
+                        .hold_sealing(&workspace_id.0, Some(writer))
+                        .map_err(map_v2_err)?;
+                } else {
+                    self.keyring
+                        .release_sealing(&workspace_id.0, Some(writer))
+                        .map_err(map_v2_err)?;
+                }
             }
         }
 
@@ -1733,6 +1791,7 @@ impl LoroEngineHub {
         self.agents.lock().remove(workspace_id);
         self.workspace_e2ee.write().remove(workspace_id);
         self.workspace_e2ee_lifecycle.write().remove(workspace_id);
+        self.keyring_owners.lock().remove(workspace_id);
         self.keyring.clear_namespace(&workspace_id.0);
     }
 

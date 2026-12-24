@@ -290,7 +290,7 @@ impl LoroE2eeRuntimeEngine {
                     .await
                     .map_err(|e| PortError::new(PortErrorKind::Internal, e.to_string()))?;
             }
-            drop(self.active_wiper().drop_namespace(&ws.0).await);
+            drop(self.wiper.drop_namespace(&ws.0).await);
             self.pins
                 .remove_pin_for_reset(self.control_backend.profile().server_id.as_str(), ws)
                 .map_err(|e| PortError::new(PortErrorKind::Internal, e.to_string()))?;

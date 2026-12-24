@@ -1917,7 +1917,11 @@ async fn check_private_streams(
     use lody_backend::cloud_link::{
         E2eeStreamsPayloadKind::UpdateBatch, E2eeStreamsTarget as Target,
     };
-    use lody_core::e2ee::private_session::{MachineBranch, PairScope, Personal, Policy};
+    use lody_core::e2ee::private_session::{
+        FrameScope, MachineBranch, PairScope, Personal, Policy,
+    };
+    use lody_ports::{PrivateFrame, PrivateRoomKeys};
+    use loro_e2ee_core::content::ContentPurpose;
     let snapshot = controller
         .verified_ledger_snapshot_sync(ws)
         .unwrap()
@@ -2025,6 +2029,35 @@ async fn check_private_streams(
         .unwrap();
     assert!(read_old(&after).is_err());
     assert_eq!(open(&history, &after).unwrap(), items);
+    // The desktop's shared engine borrows the same keys.
+    let resource = format!("roost:{ws}:sh:{id}");
+    let epoch_key = [0x5a; 32];
+    let frame = PrivateFrame {
+        workspace_id: &WorkspaceId(ws.to_owned()),
+        session_id: &id,
+        resource: &resource,
+        snapshot: false,
+        genesis: &owner.genesis_hash,
+        epoch: 0,
+        epoch_key: &epoch_key,
+    };
+    let sealed = controller.seal(&frame, b"private").unwrap();
+    let scope = FrameScope {
+        genesis: &owner.genesis_hash,
+        epoch: 0,
+        resource: &resource,
+        purpose: ContentPurpose::RoostUpdate,
+    };
+    let current = branch.history(&id, Some(&revoked)).unwrap();
+    assert!(prior.open(scope, &epoch_key, &sealed).is_err());
+    assert_eq!(
+        &*current.open(scope, &epoch_key, &sealed).unwrap(),
+        b"private"
+    );
+    let from_owner = current.seal(scope, &epoch_key, b"private").unwrap();
+    let read_as = |author| controller.open(&frame, author, &from_owner);
+    assert_eq!(read_as(author.device).unwrap(), b"private");
+    assert!(read_as(&[0xee; 32]).is_err());
     assert_eq!(open(&history, &before).unwrap(), items);
     assert_eq!(open(&control, &doc).unwrap(), items);
     assert_eq!(cloud.lock().private_reads, 1);

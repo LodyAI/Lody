@@ -218,6 +218,10 @@ export class AppServerBridgeClient {
     return this.port !== null && !this.closed
   }
 
+  get isClosed(): boolean {
+    return this.closed
+  }
+
   get availableSendCredit(): number {
     return this.outboundCredit.available
   }
