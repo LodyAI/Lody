@@ -294,12 +294,8 @@ const styles = stylex.create({
     transitionTimingFunction: 'cubic-bezier(0.4, 0, 0.2, 1)',
   },
   tabPadded: {
-    paddingInlineStart: {
-      default: '8px',
-      '@container side-tab-viewport (width < 48px)': '2px',
-    },
-    paddingInlineEnd: {
-      default: '5px',
+    paddingInline: {
+      default: '8px 5px',
       '@container side-tab-viewport (width < 48px)': '2px',
     },
   },

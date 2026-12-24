@@ -16,14 +16,7 @@ test('keeps readable tabs and scrolls overflow with close buttons visible withou
   });
   await expect
     .poll(() =>
-      list.evaluate((el) =>
-        Math.min(
-          ...Array.from(
-            el.querySelectorAll('[role="tab"]'),
-            (tab) => tab.getBoundingClientRect().width
-          )
-        )
-      )
+      tabs.evaluateAll((els) => Math.min(...els.map((tab) => tab.getBoundingClientRect().width)))
     )
     .toBeGreaterThanOrEqual(72);
   await expect
@@ -34,16 +27,12 @@ test('keeps readable tabs and scrolls overflow with close buttons visible withou
   await page.mouse.move(0, 0);
   await expect(first).toHaveAttribute('aria-selected', 'false');
   const close = first.getByRole('button', { name: 'Close Files' });
-  await expect
-    .poll(async () => Number(await close.evaluate((el) => getComputedStyle(el).opacity)))
-    .toBeGreaterThan(0);
+  await expect(close).not.toHaveCSS('opacity', '0');
   await expect(list.getByRole('tab', { name: '(fork) Fix login race' })).toHaveAttribute(
     'title',
     '(fork) Fix login race'
   );
-  await expect
-    .poll(() => viewport.evaluate((el) => getComputedStyle(el).maskImage))
-    .not.toBe('none');
+  await expect(viewport).not.toHaveCSS('mask-image', 'none');
 });
 
 test('keeps the All Changes close button inside a 59px strip after narrowing', async ({ page }) => {
@@ -60,12 +49,12 @@ test('keeps the All Changes close button inside a 59px strip after narrowing', a
     root.style.flex = '0 0 59px';
     root.style.width = '59px';
   });
-  await expect.poll(() => viewport.evaluate((el) => el.clientWidth)).toBe(59);
+  await expect(viewport).toHaveJSProperty('clientWidth', 59);
   await page.mouse.move(0, 0);
   const close = changes.getByRole('button', { name: 'Close All Changes' });
   await expect(changes).toBeInViewport({ ratio: 1 });
   await expect(close).toBeInViewport({ ratio: 1 });
-  await expect.poll(() => viewport.evaluate((el) => getComputedStyle(el).maskImage)).toBe('none');
+  await expect(viewport).toHaveCSS('mask-image', 'none');
   await close.click();
   await expect(tabs).toHaveCount(5);
   await expect(list.getByRole('tab', { selected: true })).toHaveAccessibleName(
