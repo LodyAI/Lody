@@ -232,25 +232,43 @@ test('nav icons sit on the sidebar leading column', async ({ page }) => {
   }
 });
 
-/* A row's last trailing mark — PR icon, a worktree glyph with no PR after it, or a
-   status mark — centres on one column, so a column of rows reads as a straight edge. */
+/* A row's last trailing mark — PR icon, a worktree glyph or idle mark with no
+   PR after it, or a status mark — centres on one column, so a column of rows
+   reads as a straight edge. */
 test('session rows centre their last trailing mark on one column', async ({ page }) => {
-  await page.goto('/iframe.html?id=sidebar-row-end-slot--trailing-column&viewMode=story');
-  const slots = page.locator('[data-session-row-end-slot]');
-  await expect(slots).toHaveCount(4);
-  const centres = await slots.evaluateAll((nodes) =>
-    nodes.map((slot) => {
-      const marks = Array.from(slot.querySelectorAll('svg, [data-session-row-indicator]')).filter(
-        (mark) => mark.getBoundingClientRect().width > 0 && !mark.parentElement?.closest('svg')
-      );
-      const last = marks.reduce((a, b) =>
-        b.getBoundingClientRect().right > a.getBoundingClientRect().right ? b : a
-      );
-      const box = last.getBoundingClientRect();
-      return box.left + box.width / 2;
-    })
-  );
-  for (const centre of centres) expect(Math.abs(centre - centres[0]!)).toBeLessThanOrEqual(0.5);
+  const measureCentres = async (story: string, expectedSlots: number, expectedIdle: number) => {
+    await page.goto(`/iframe.html?id=${story}&viewMode=story`);
+    await expect(page.locator('[data-session-idle]')).toHaveCount(expectedIdle, { timeout: 30_000 });
+    const slots = page.locator('[data-session-row-end-slot]');
+    await expect(slots).toHaveCount(expectedSlots);
+    const centres = await slots.evaluateAll((nodes) => {
+      const isVisibleInSlot = (el: Element, root: Element) => {
+        let cur: Element | null = el;
+        while (cur && cur !== root) {
+          if (parseFloat(getComputedStyle(cur).opacity) === 0) return false;
+          cur = cur.parentElement;
+        }
+        return true;
+      };
+      return nodes.map((slot) => {
+        const marks = Array.from(slot.querySelectorAll('svg, [data-session-row-indicator]')).filter(
+          (mark) =>
+            mark.getBoundingClientRect().width > 0 &&
+            !mark.parentElement?.closest('svg') &&
+            isVisibleInSlot(mark, slot)
+        );
+        const last = marks.reduce((a, b) =>
+          b.getBoundingClientRect().right > a.getBoundingClientRect().right ? b : a
+        );
+        const box = last.getBoundingClientRect();
+        return box.left + box.width / 2;
+      });
+    });
+    for (const centre of centres) expect(Math.abs(centre - centres[0]!)).toBeLessThanOrEqual(0.5);
+  };
+
+  await measureCentres('sidebar-row-end-slot--trailing-column', 6, 2);
+  await measureCentres('sidebar-row-end-slot--section-rows', 8, 3);
 });
 
 test('numbered Control pills fit between the truncated session title and the row edge', async ({
