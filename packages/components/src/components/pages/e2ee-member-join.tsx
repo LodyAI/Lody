@@ -41,10 +41,15 @@ const DESKTOP_DOWNLOAD_URL = 'https://lody.ai/download';
 
 const styles = stylex.create({
   page: {
-    minHeight: '100vh',
-    display: 'grid',
-    placeItems: 'center',
-    padding: space[4],
+    boxSizing: 'border-box',
+    minHeight: '100dvh',
+    display: 'flex',
+    flexDirection: 'column',
+    alignItems: 'center',
+    justifyContent: 'flex-start',
+    paddingTop: 'clamp(24px, 14dvh, 160px)',
+    paddingBottom: space[8],
+    paddingInline: space[4],
     backgroundColor: colors.background,
   },
   card: { width: '100%', maxWidth: 460 },
