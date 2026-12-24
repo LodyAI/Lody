@@ -27,7 +27,8 @@ use lody_mobile_projection::{
     RuntimeHelloParams, RuntimeHelloResult, RuntimePingResult, supported_methods,
 };
 use lody_ports::{
-    ClockPort, PortError, PortErrorKind, PortResult, WorkspaceId, WorkspaceSecurityMode,
+    ClockPort, DataPlaneRoom, PortError, PortErrorKind, PortResult, WorkspaceId,
+    WorkspaceSecurityMode,
 };
 use loro_repo_client::loro_repo_types::{EncryptionPolicy, RemoteConfig};
 use loro_repo_client::{Namespace, RepoClient};
@@ -56,6 +57,9 @@ pub(crate) enum WorkspaceRemoteState {
 pub(crate) struct AttachedWorkspace {
     /// True only once `attach_workspace` has completed end-to-end (not on `open_namespace` placeholders).
     pub(crate) attached: bool,
+    /// Set once the engine remote was configured. `remote` alone turns `Attached` as soon as a
+    /// namespace is opened.
+    pub(crate) connected: bool,
     pub(crate) auth_registered: bool,
     pub(crate) remote: WorkspaceRemoteState,
     pub(crate) ns: Option<(WorkspaceSecurityMode, Option<String>, Namespace)>,
@@ -249,7 +253,10 @@ pub struct LodyClientRuntime {
     billable_count_cache: Arc<crate::rpc::roost_access::RoostBillableCountCache>,
     state: Arc<Mutex<RuntimePhase>>,
     provider_auth_flows: ProviderAuthFlows,
+    local_edits: broadcast::Sender<(WorkspaceId, DataPlaneRoom)>,
 }
+
+const LOCAL_EDITS_CAPACITY: usize = 256;
 
 /// Agent sign-in flows by `flowId`: the flow's scope key and its last state.
 pub(crate) type ProviderAuthFlows = Arc<Mutex<BTreeMap<String, (String, serde_json::Value)>>>;
@@ -388,6 +395,7 @@ impl LodyClientRuntime {
             billable_count_cache,
             state,
             provider_auth_flows: Arc::default(),
+            local_edits: broadcast::channel(LOCAL_EDITS_CAPACITY).0,
         };
         let bus_for_e2ee = Arc::clone(&runtime.event_bus);
         let clock_for_e2ee = Arc::clone(&runtime.clock);
@@ -1368,6 +1376,7 @@ impl LodyClientRuntime {
                             let entry = workspaces.entry(workspace_id.clone()).or_insert(
                                 AttachedWorkspace {
                                     attached: false,
+                                    connected: false,
                                     auth_registered: false,
                                     remote: WorkspaceRemoteState::OfflineLocalOnly,
                                     ns: None,
@@ -1458,6 +1467,7 @@ impl LodyClientRuntime {
                     })
                     .or_insert(AttachedWorkspace {
                         attached: false,
+                        connected: false,
                         auth_registered: true,
                         remote: default_remote,
                         ns: None,
@@ -1614,6 +1624,7 @@ impl LodyClientRuntime {
                     .and_modify(|w| w.remote = WorkspaceRemoteState::Attached)
                     .or_insert(AttachedWorkspace {
                         attached: true,
+                        connected: true,
                         auth_registered: false,
                         remote: WorkspaceRemoteState::Attached,
                         ns: None,
@@ -1640,11 +1651,33 @@ impl LodyClientRuntime {
         Ok((ns, None))
     }
 
-    pub(crate) async fn attach_workspace(
+    /// Reports a user edit made in this process. The daemon that shares the engine cannot tell it
+    /// from its own commits, which carry the same origin.
+    pub(crate) fn note_local_edit(&self, workspace_id: &WorkspaceId, room: DataPlaneRoom) {
+        drop(self.local_edits.send((workspace_id.clone(), room)));
+    }
+
+    pub(crate) fn local_edits(&self) -> broadcast::Receiver<(WorkspaceId, DataPlaneRoom)> {
+        self.local_edits.subscribe()
+    }
+
+    pub(crate) fn workspace_remote_attached(&self, workspace_id: &WorkspaceId) -> bool {
+        matches!(
+            &*self.state.lock(),
+            RuntimePhase::Running { workspaces, .. }
+                if workspaces
+                    .get(workspace_id)
+                    .is_some_and(|w| w.connected && w.remote == WorkspaceRemoteState::Attached)
+        )
+    }
+
+    /// Connects the workspace's engine namespace to its remote without starting the catalog and
+    /// session projections, which only a mobile UI reads.
+    pub(crate) async fn connect_workspace(
         &self,
         workspace_id: &WorkspaceId,
         maybe_mode: Option<WorkspaceSecurityMode>,
-    ) -> PortResult<WorkspaceSecurityMode> {
+    ) -> PortResult<(WorkspaceSecurityMode, Namespace, WorkspaceRemoteState)> {
         if let Some(ref mode) = maybe_mode {
             self.pin_workspace_mode(workspace_id, mode)?;
         }
@@ -1666,9 +1699,13 @@ impl LodyClientRuntime {
         if let RuntimePhase::Running { workspaces, .. } = &mut *self.state.lock() {
             workspaces
                 .entry(workspace_id.clone())
-                .and_modify(|w| w.remote = remote_state)
+                .and_modify(|w| {
+                    w.remote = remote_state;
+                    w.connected = true;
+                })
                 .or_insert(AttachedWorkspace {
                     attached: false,
+                    connected: true,
                     auth_registered: false,
                     remote: remote_state,
                     ns: None,
@@ -1688,6 +1725,17 @@ impl LodyClientRuntime {
             workspace_id,
             remote_configured && matches!(security_mode, WorkspaceSecurityMode::Encrypted { .. }),
         );
+        Ok((security_mode, ns, remote_state))
+    }
+
+    pub(crate) async fn attach_workspace(
+        &self,
+        workspace_id: &WorkspaceId,
+        maybe_mode: Option<WorkspaceSecurityMode>,
+    ) -> PortResult<WorkspaceSecurityMode> {
+        let (security_mode, ns, remote_state) =
+            self.connect_workspace(workspace_id, maybe_mode).await?;
+        let remote_configured = remote_state == WorkspaceRemoteState::Attached;
         drop(
             self.event_bus
                 .emit(ClientEventKind::Catalog(CatalogEvent::WorkspaceAttached {
@@ -1714,6 +1762,7 @@ impl LodyClientRuntime {
                 .and_modify(|w| w.attached = true)
                 .or_insert(AttachedWorkspace {
                     attached: true,
+                    connected: false,
                     auth_registered: false,
                     remote: remote_state,
                     ns: None,

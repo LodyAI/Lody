@@ -21,7 +21,7 @@ mod search;
 use crate::runtime::LodyClientRuntime;
 use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD as BASE64;
-use lody_ports::{PortError, PortErrorKind, PortResult, WorkspaceId};
+use lody_ports::{DataPlaneRoom, PortError, PortErrorKind, PortResult, WorkspaceId};
 use parking_lot::Mutex;
 use serde::Deserialize;
 use serde::de::DeserializeOwned;
@@ -120,6 +120,11 @@ impl DesktopWindow {
             _ if action.starts_with("roost") => roost::execute(self, action, payload).await,
             _ => Err(unsupported(action)),
         }
+    }
+
+    /// Every method that commits an edit reports it here, so the local Agent reacts to it.
+    fn edited(&self, workspace_id: &WorkspaceId, room: DataPlaneRoom) {
+        self.runtime.note_local_edit(workspace_id, room);
     }
 
     /// Ends every observation of this window. Later observations are refused.

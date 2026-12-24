@@ -19,6 +19,7 @@ mod error;
 mod event_bus;
 pub mod host_bridge;
 pub mod port;
+pub mod room_sync;
 pub mod rooms;
 pub(crate) mod roost_index_client;
 mod rpc;

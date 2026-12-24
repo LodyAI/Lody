@@ -198,6 +198,11 @@ impl CloudSyncBridge {
         self.remote_lifecycle.write().automation.hook = hook;
     }
 
+    /// Must be set before `start`; without it the bridge uses its own room transport.
+    pub fn set_engine_rooms(&self, engine: Arc<dyn super::EngineRoomSync>) {
+        self.remote_lifecycle.write().engine_rooms = Some(engine);
+    }
+
     pub fn set_workspace_online_hook(&self, hook: Option<super::auth_reload::WorkspaceOnlineHook>) {
         self.remote_lifecycle.write().on_workspace_online = hook;
     }
@@ -515,6 +520,7 @@ impl RemoteSyncBridge for CloudSyncBridge {
             ctx.machine_id.clone(),
         )?);
         roost.set_e2ee_provider(self.e2ee_provider.read().clone());
+        roost.set_engine_rooms(self.remote_lifecycle.read().engine_rooms.clone());
         *self.active_roost.lock() = Some(Arc::downgrade(&roost));
         let session = CloudSessionRuntime::from_shared(
             Arc::clone(&self.convex),

@@ -7,6 +7,7 @@ mod code_collab_envelope;
 mod code_collab_v3_streams;
 pub mod daemon_upgrade;
 mod e2ee_routing;
+mod engine_sync;
 mod git_host_rpc;
 mod provider;
 mod recovery;
@@ -36,6 +37,7 @@ pub use automation_rpc::RemoteAutomationControlHook;
 use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD;
 pub use daemon_upgrade::{PreparedManagedUpgrade, current_rust_daemon_platform};
+pub use engine_sync::EngineRoomSync;
 use lody_ports::{
     DataPlaneDelta, DataPlanePushSink, DataPlaneRoom, DataPlaneSyncPort, ErrorDisposition,
     LoroMetaSessionInfo, PortError, PortErrorKind, PortResult, RemoteSyncContext,
@@ -610,6 +612,11 @@ impl CloudCoordinator {
             entry.dirty.store(false, Ordering::SeqCst);
             return Ok(());
         }
+        if let Some(engine) = self.roost.engine_rooms() {
+            return engine
+                .push(&WorkspaceId(workspace_id.to_string()), room)
+                .await;
+        }
         for _ in 0..4 {
             entry.dirty.store(false, Ordering::SeqCst);
             let have_ver = entry.last_pushed_version.lock().clone();
@@ -964,8 +971,12 @@ impl CloudCoordinator {
             if link.cancel.is_cancelled() || link.auth.is_revoked() {
                 return;
             }
-            self.push_room_delta_locked(workspace_id, room, entry, link)
-                .await
+            if queued && self.roost.engine_rooms().is_some() {
+                Ok(())
+            } else {
+                self.push_room_delta_locked(workspace_id, room, entry, link)
+                    .await
+            }
         };
         self.on_today_push_outcome(workspace_id, room, &res);
         match res {
@@ -1009,6 +1020,10 @@ impl CloudCoordinator {
                 PortErrorKind::NotFound,
                 "session is deleted in Meta",
             ));
+        }
+        if let Some(engine) = self.roost.engine_rooms() {
+            let ws = WorkspaceId(workspace_id.to_string());
+            return engine.pull(&ws, room).await.map(|()| String::new());
         }
         let _guard = entry.lock.lock().await;
         let mut snap = link.auth.current_or_proactive_refresh(self).await?;
@@ -1102,25 +1117,8 @@ impl CloudCoordinator {
             self.maybe_schedule_room_push_retry(workspace_id, room, entry, link, &err);
         }
 
-        self.ctx
-            .local_push_sink
-            .notify_room_updated(workspace_id, room.clone());
-
-        if matches!(room, DataPlaneRoom::Meta) {
-            if !skip_owner_sync {
-                self.ensure_machine_sessions_synced(workspace_id).await;
-            }
-            self.roost.flush_offline_workspace(Arc::clone(link));
-        }
-        if matches!(
-            room,
-            DataPlaneRoom::FlockDoc { flock_doc_id }
-                if flock_doc_id == &format!("{workspace_id}:sr")
-        ) {
-            self.ensure_workspace_schedules_synced(workspace_id).await;
-        }
-
-        (self.ctx.room_changed_notifier)(&WorkspaceId(workspace_id.to_string()), room);
+        self.after_remote_change(workspace_id, room, link, skip_owner_sync)
+            .await;
         Ok(())
     }
 
@@ -1162,6 +1160,10 @@ impl CloudCoordinator {
                 gen_token,
             )
         });
+        if let Some(engine) = self.roost.engine_rooms() {
+            self.spawn_engine_watch(engine, link, stream_cancel, room, sync_gen_guard);
+            return;
+        }
         let spawn_link = Arc::clone(&link);
         spawn_link.spawn(async move {
             let mut sync_gen_guard = sync_gen_guard;

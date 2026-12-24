@@ -79,8 +79,12 @@ pub(crate) fn clear_if_some(wiring: &Option<Arc<EmbeddedRemoteAutomationWiring>>
 pub(crate) fn configure_embedded_bridge(
     bridge: &Arc<CloudSyncBridge>,
     wiring: Option<&EmbeddedRemoteAutomationWiring>,
+    engine_rooms: Option<&Arc<dyn lody_backend::EngineRoomSync>>,
 ) {
     bridge.set_remote_lifecycle("electron", None);
+    if let Some(engine_rooms) = engine_rooms {
+        bridge.set_engine_rooms(Arc::clone(engine_rooms));
+    }
     if let Some(wiring) = wiring {
         wiring.attach_bridge(bridge);
     }
