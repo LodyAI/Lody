@@ -36,6 +36,7 @@ import {
   measurePortMessageBytes,
   parsePortClientMessage,
   splitIntoWireChunks,
+  LOCAL_WORKSPACES_SCOPE,
   type AppServerPortServerMessage,
   type AppServerWindowScope,
   type HybridFrameHeader,
@@ -359,6 +360,8 @@ export function isWorkspaceAuthorizedForScope(
   workspaceId: string | undefined
 ): boolean {
   if (scope.workspaceIds.includes('*')) return true
+  if (scope.workspaceIds.includes(LOCAL_WORKSPACES_SCOPE) && workspaceId?.startsWith('lw_'))
+    return true
   if (scope.workspaceIds.length === 0) return false
   if (workspaceId === undefined) return true
   return scope.workspaceIds.includes(workspaceId)

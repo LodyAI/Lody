@@ -30,7 +30,8 @@ fn is_history_request(payload: &Value) -> bool {
 
 /// The account of a request from this machine: imported sessions need an owner.
 pub(crate) fn local_owner(st: &ServerState, payload: &Value) -> Option<UserId> {
-    is_history_request(payload).then(|| UserId(st.current_local_user_id()))
+    is_history_request(payload)
+        .then(|| UserId(st.user_id_in(payload["workspaceId"].as_str().unwrap_or_default())))
 }
 
 /// The answer to `payload`, or why it could not be read.

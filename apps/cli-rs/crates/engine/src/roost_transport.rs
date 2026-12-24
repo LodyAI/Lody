@@ -17,6 +17,8 @@ pub const MAX_ROOST_BATCH_BYTES: usize = 64 * 1024 * 1024;
 const EVENTS_PAGE_LIMIT: usize = 256;
 const ROOST_PENDING_TURNS_INDEX_TABLE: &str = "lody_streams_explicit_cursor_v1";
 const ROOST_PENDING_TURNS_INDEX_KEY: &[u8] = b"lody-roost-pending-turns-v1";
+const ROOST_MOVED_IN_INDEX_TABLE: &str = "lody_roost_moved_in_v1";
+const ROOST_MOVED_IN_INDEX_KEY: &[u8] = b"event-cursor";
 
 /// Builds the immutable local `RoomKind::RoostStream` key `session-{session_id}`.
 pub fn roost_session_room_key(session_id: &str) -> PortResult<RoomKey> {
@@ -586,6 +588,90 @@ pub fn roost_export_local_frames(
 ) -> PortResult<RoostExportFramesBatch> {
     let workspace_id = checked_workspace(hub, scope)?;
     let room = crate::session_loro::resolve_roost_active_room(hub, workspace_id, session_id)?;
+    let moved = read_moved_in_cursor(hub, workspace_id, &room)?;
+    export_frames(
+        hub,
+        workspace_id,
+        &room,
+        after_cursor,
+        max_bytes,
+        |cursor, origin| origin == "local" || cursor <= moved,
+    )
+}
+
+/// Exports every frame above `after_cursor`, whoever wrote it.
+pub(crate) fn roost_export_all_frames(
+    hub: &LoroEngineHub,
+    workspace_id: &WorkspaceId,
+    session_id: &str,
+    after_cursor: u64,
+    max_bytes: usize,
+) -> PortResult<RoostExportFramesBatch> {
+    let room = crate::session_loro::resolve_roost_active_room(hub, workspace_id, session_id)?;
+    export_frames(hub, workspace_id, &room, after_cursor, max_bytes, |_, _| {
+        true
+    })
+}
+
+/// Makes [`roost_export_local_frames`] upload the history the room has now, although it was
+/// imported. A moved conversation exists nowhere else on the server.
+pub(crate) fn roost_mark_history_as_local(
+    hub: &LoroEngineHub,
+    scope: lody_ports::RoostSyncScope<'_>,
+    session_id: &str,
+) -> PortResult<()> {
+    let workspace_id = checked_workspace(hub, scope)?;
+    let room = crate::session_loro::resolve_roost_active_room(hub, workspace_id, session_id)?;
+    let head = roost_events_head_cursor(hub, workspace_id, &room)?;
+    let current = roost_read_index_in_room(
+        hub,
+        workspace_id,
+        &room,
+        ROOST_MOVED_IN_INDEX_TABLE,
+        ROOST_MOVED_IN_INDEX_KEY,
+    )?;
+    let written = roost_cas_sync_index(
+        hub,
+        scope,
+        session_id,
+        ROOST_MOVED_IN_INDEX_TABLE,
+        ROOST_MOVED_IN_INDEX_KEY,
+        current.as_deref(),
+        head.to_string().as_bytes(),
+    )?;
+    if written {
+        Ok(())
+    } else {
+        Err(PortError::retryable("roost history mark contention", None))
+    }
+}
+
+fn read_moved_in_cursor(
+    hub: &LoroEngineHub,
+    workspace_id: &WorkspaceId,
+    room: &RoomKey,
+) -> PortResult<u64> {
+    let mark = roost_read_index_in_room(
+        hub,
+        workspace_id,
+        room,
+        ROOST_MOVED_IN_INDEX_TABLE,
+        ROOST_MOVED_IN_INDEX_KEY,
+    )?;
+    Ok(mark
+        .and_then(|raw| String::from_utf8(raw).ok())
+        .and_then(|raw| raw.parse().ok())
+        .unwrap_or(0))
+}
+
+fn export_frames(
+    hub: &LoroEngineHub,
+    workspace_id: &WorkspaceId,
+    room: &RoomKey,
+    after_cursor: u64,
+    max_bytes: usize,
+    include: impl Fn(u64, &str) -> bool,
+) -> PortResult<RoostExportFramesBatch> {
     let mut scan_cursor = after_cursor;
     let mut last_committed_cursor = after_cursor;
     let mut frames = Vec::new();
@@ -595,7 +681,7 @@ pub fn roost_export_local_frames(
         let Some(data) = roost_query_optional(
             hub,
             workspace_id,
-            &room,
+            room,
             RoostQuery::Events {
                 after: scan_cursor.to_string(),
                 limit: EVENTS_PAGE_LIMIT,
@@ -625,7 +711,7 @@ pub fn roost_export_local_frames(
             })?;
             let kind = change.get("kind").and_then(Value::as_str).unwrap_or("");
             let origin = change.get("origin").and_then(Value::as_str).unwrap_or("");
-            if kind == "changed" && origin == "local" {
+            if kind == "changed" && include(ev_cursor, origin) {
                 let turn_id = change
                     .get("turn_id")
                     .and_then(Value::as_str)
@@ -633,7 +719,7 @@ pub fn roost_export_local_frames(
                         PortError::new(PortErrorKind::Internal, "missing roost event turn_id")
                     })?;
                 let seq = parse_u64_field(change.get("seq"), "event.change.seq")?;
-                let frame = export_single_update_frame(hub, workspace_id, &room, turn_id, seq)?;
+                let frame = export_single_update_frame(hub, workspace_id, room, turn_id, seq)?;
                 let item_wire_bytes = 4usize.saturating_add(frame.len());
                 if !frames.is_empty()
                     && max_bytes > 0

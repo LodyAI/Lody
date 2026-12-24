@@ -773,21 +773,28 @@ impl CloudCoordinator {
         room: lody_ports::DataPlaneRoom,
         timeout_ms: u64,
     ) -> PortResult<()> {
-        self.open_room_for_push(workspace_id, &room)?;
-        let Some((link, entry)) = self.mark_room_dirty(workspace_id, &room) else {
-            return Err(PortError::new(
+        let pending = || {
+            PortError::new(
                 PortErrorKind::Unavailable,
                 "Remote workspace synchronization is pending",
-            ));
+            )
         };
-        let done = Arc::new((
-            Mutex::new(None::<PortResult<()>>),
-            parking_lot::Condvar::new(),
-        ));
-        let done_cb = Arc::clone(&done);
         let coord = Arc::clone(self);
         let ws_owned = workspace_id.to_string();
-        rt.spawn(async move {
+        if let lody_ports::DataPlaneRoom::RoostStream { session_id } = room {
+            let link = self.workspace_link_for(workspace_id).ok_or_else(pending)?;
+            return wait_for_push(rt, timeout_ms, async move {
+                coord
+                    .roost
+                    .push_session_confirmed(&ws_owned, &session_id, &link)
+                    .await
+            });
+        }
+        self.open_room_for_push(workspace_id, &room)?;
+        let (link, entry) = self
+            .mark_room_dirty(workspace_id, &room)
+            .ok_or_else(pending)?;
+        wait_for_push(rt, timeout_ms, async move {
             let res = {
                 let _guard = entry.lock.lock().await;
                 if link.cancel.is_cancelled() || link.auth.is_revoked() {
@@ -804,23 +811,8 @@ impl CloudCoordinator {
             if let Err(ref err) = res {
                 coord.maybe_schedule_room_push_retry(&ws_owned, &room, &entry, &link, err);
             }
-            let mut g = done_cb.0.lock();
-            *g = Some(res);
-            done_cb.1.notify_all();
-        });
-        let mut guard = done.0.lock();
-        if guard.is_none()
-            && done
-                .1
-                .wait_for(&mut guard, std::time::Duration::from_millis(timeout_ms))
-                .timed_out()
-        {
-            return Err(PortError::retryable(
-                "Timed out waiting for workspace synchronization",
-                None,
-            ));
-        }
-        guard.take().unwrap_or(Ok(()))
+            res
+        })
     }
 
     pub(super) fn is_session_deleted_in_meta(&self, workspace_id: &str, session_id: &str) -> bool {
@@ -934,4 +926,20 @@ impl CloudCoordinator {
         }
         guard.take().unwrap_or(Ok(()))
     }
+}
+
+fn wait_for_push(
+    rt: &tokio::runtime::Handle,
+    timeout_ms: u64,
+    push: impl Future<Output = PortResult<()>> + Send + 'static,
+) -> PortResult<()> {
+    let (tx, rx) = std::sync::mpsc::sync_channel(1);
+    rt.spawn(async move { drop(tx.send(push.await)) });
+    rx.recv_timeout(std::time::Duration::from_millis(timeout_ms))
+        .unwrap_or_else(|_| {
+            Err(PortError::retryable(
+                "Timed out waiting for workspace synchronization",
+                None,
+            ))
+        })
 }

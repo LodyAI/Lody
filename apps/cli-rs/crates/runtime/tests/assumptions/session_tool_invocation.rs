@@ -272,7 +272,7 @@ async fn resolve_session_tool_invocation_context_enforces_account_parity_across_
     authenticated.store(false, Ordering::SeqCst);
     assert_eq!(
         conn_rt
-            .resolve_session_tool_account_binding()
+            .resolve_session_tool_account_binding(&conn_ws)
             .expect("unauthenticated binding"),
         SessionToolAccountBinding::Unauthenticated
     );
@@ -291,7 +291,7 @@ async fn resolve_session_tool_invocation_context_enforces_account_parity_across_
     *login_user.lock() = Some(switched_uid.0.clone());
     assert_eq!(
         conn_rt
-            .resolve_session_tool_account_binding()
+            .resolve_session_tool_account_binding(&conn_ws)
             .expect("switched binding"),
         SessionToolAccountBinding::Authenticated(switched_uid.clone())
     );

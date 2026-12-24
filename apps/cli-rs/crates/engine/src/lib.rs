@@ -10,6 +10,7 @@ mod execution_approval_store;
 mod flock_sync_cache;
 pub mod history;
 pub mod hub;
+mod local_workspaces;
 pub mod lody_routes;
 pub mod memory_budget;
 mod project_group_scope;

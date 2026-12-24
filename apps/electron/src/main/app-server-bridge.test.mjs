@@ -15,6 +15,7 @@ import {
   APP_SERVER_PORT_WINDOW_BYTES,
   CreditChannel,
   JSONRPC_VERSION,
+  LOCAL_WORKSPACES_SCOPE,
   METHOD_CLIENT_EXECUTE,
   METHOD_CLIENT_SUBSCRIBE_EVENTS,
   METHOD_CLIENT_UNSUBSCRIBE_EVENTS,
@@ -38,6 +39,7 @@ import {
 import {
   PortBackpressureController,
   authorizeUiClientRpc,
+  isWorkspaceAuthorizedForScope,
   startAppServerBridgeRuntime
 } from './app-server-bridge.ts'
 import { AppServerHostControl } from './services/app-server-host-control.ts'
@@ -1006,6 +1008,22 @@ void test('a window that falls too far behind gets a new connection and does not
     runtime.shutdown('test_end')
     await server.close()
   }
+})
+
+void test('a signed-out window reaches local workspaces and no cloud workspace', () => {
+  const scope = {
+    accountId: '',
+    workspaceIds: [LOCAL_WORKSPACES_SCOPE],
+    accountEpoch: 1,
+    workspaceEpoch: 1
+  }
+  assert.equal(isWorkspaceAuthorizedForScope(scope, 'lw_notes'), true)
+  assert.equal(isWorkspaceAuthorizedForScope(scope, 'ws-1'), false)
+  assert.equal(isWorkspaceAuthorizedForScope(scope, '*'), false)
+  assert.equal(
+    isWorkspaceAuthorizedForScope({ ...scope, workspaceIds: ['ws-1'] }, 'lw_notes'),
+    false
+  )
 })
 
 void test('empty workspaceIds: [] denies all workspace access, portLeaseId blocks late close, and each window owns its own server connection', async () => {

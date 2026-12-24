@@ -342,8 +342,8 @@ fn resolve_live_workspace(meta: &DaemonRunMetadata, requested: Option<&str>) -> 
         })
 }
 
-fn local_host_caller(st: &ServerState) -> VerifiedPrincipal {
-    let local_uid = st.current_local_user_id();
+fn local_host_caller(st: &ServerState, workspace_id: Option<&str>) -> VerifiedPrincipal {
+    let local_uid = st.user_id_in(workspace_id.unwrap_or_default());
     VerifiedPrincipal::LocalHost {
         caller_pid: None,
         account_id: (!local_uid.trim().is_empty()).then_some(UserId(local_uid)),
@@ -580,7 +580,7 @@ pub(crate) async fn handle_resolve_workspace_control(
     payload: &Value,
 ) -> Response {
     let requested = non_empty_trimmed(payload.get("workspaceId").and_then(Value::as_str));
-    let caller = local_host_caller(st);
+    let caller = local_host_caller(st, requested.as_deref());
     let service = Arc::clone(&st.service);
     let res = tokio::task::spawn_blocking(move || {
         resolve_cli_workspace(service.as_ref(), &caller, requested.as_deref(), true)
@@ -623,7 +623,7 @@ pub(crate) async fn handle_list_control(
             }
         },
     };
-    let caller = local_host_caller(st);
+    let caller = local_host_caller(st, requested.as_deref());
     let service = Arc::clone(&st.service);
     let res = tokio::task::spawn_blocking(move || -> PortResult<(WorkspaceId, Value)> {
         let ws = resolve_cli_workspace(service.as_ref(), &caller, requested.as_deref(), true)?;
@@ -678,7 +678,7 @@ pub(crate) async fn handle_status_control(
         );
     };
     let requested = non_empty_trimmed(payload.get("workspaceId").and_then(Value::as_str));
-    let caller = local_host_caller(st);
+    let caller = local_host_caller(st, requested.as_deref());
     let service = Arc::clone(&st.service);
     let sid_resp = session_id.clone();
     let res = tokio::task::spawn_blocking(move || -> PortResult<(WorkspaceId, Value)> {
@@ -730,7 +730,7 @@ pub(crate) async fn handle_cli_history_control(
             ),
         );
     }
-    let caller = local_host_caller(st);
+    let caller = local_host_caller(st, requested.as_deref());
     let service = Arc::clone(&st.service);
     let res = tokio::task::spawn_blocking(move || -> PortResult<(WorkspaceId, Value)> {
         query_history_across_candidates(

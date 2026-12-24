@@ -3,6 +3,7 @@ import { app } from 'electron'
 import { randomUUID } from 'node:crypto'
 import { PostHog } from 'posthog-node'
 import { isLocalPlatform } from './platform'
+import { localWorkspacesAvailable } from './app-server-cutover-switch'
 import { redactedTelemetryException } from '@lody/platform/telemetry'
 
 const DEFAULT_FLUSH_TIMEOUT_MS = 2000
@@ -10,6 +11,12 @@ const DEFAULT_FLUSH_TIMEOUT_MS = 2000
 let client: PostHog | null = null
 let handlersInstalled = false
 let fatalExitInProgress = false
+let readSignedIn: () => boolean = () => false
+
+/** Without an account nothing is reported where the app also works without one. */
+export function setErrorReportingSignedIn(read: () => boolean): void {
+  readSignedIn = read
+}
 
 function readNonEmpty(value: string | undefined): string | undefined {
   const trimmed = value?.trim()
@@ -76,6 +83,7 @@ export async function captureElectronMainException(
   context?: { component?: string; extra?: Record<string, unknown> }
 ): Promise<void> {
   if (!usageSharingRevision()) return
+  if (localWorkspacesAvailable() && !readSignedIn()) return
   const posthog = getClient()
   if (!posthog) return
 

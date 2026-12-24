@@ -23,6 +23,8 @@ import { writePreferredWorkspaceSlug } from '../src/lib/workspace';
 const fixture = vi.hoisted(() => ({
   redirect: undefined as string | undefined,
   allowExisting: undefined as boolean | undefined,
+  moveFrom: undefined as string | undefined,
+  moves: [] as string[][],
   mobile: false,
   signedOut: 0,
   router: undefined as AnyRouter | undefined,
@@ -52,7 +54,11 @@ vi.mock('@tanstack/react-router', async (original) => ({
   ...(await original<object>()),
   createFileRoute: () => (options: unknown) => ({
     options,
-    useSearch: () => ({ redirect: fixture.redirect, allowExisting: fixture.allowExisting }),
+    useSearch: () => ({
+      redirect: fixture.redirect,
+      allowExisting: fixture.allowExisting,
+      moveFrom: fixture.moveFrom,
+    }),
   }),
   useNavigate: () => fixture.router?.navigate ?? (async () => {}),
   Navigate: () => null,
@@ -180,6 +186,17 @@ vi.mock('@/lib/electron', async (importOriginal) => ({
 }));
 vi.mock('@/lib/native-browser', () => ({ openExternalUrl: async () => false }));
 
+vi.mock('../src/providers/local-platform-provider', () => ({
+  useLocalWorkspaceListing: () => [
+    { workspaceId: 'lw_one', name: 'Notes', directory: '/work/Notes', state: 'open' },
+  ],
+}));
+vi.mock('@/components/local-workspaces/start-move', () => ({
+  startLocalWorkspaceMove: async (from: string, to: string) => {
+    fixture.moves.push([from, to]);
+  },
+}));
+
 import { Route } from '../src/routes/workspace/create';
 import {
   createCloudE2eeWorkspaces,
@@ -200,6 +217,8 @@ beforeEach(() => {
   stable.session = { status: 'authenticated', user: { id: 'account' } };
   fixture.redirect = undefined;
   fixture.allowExisting = undefined;
+  fixture.moveFrom = undefined;
+  fixture.moves = [];
   fixture.mobile = false;
   fixture.signedOut = 0;
   fixture.router = undefined;
@@ -249,6 +268,41 @@ const typeInto = (id: string, value: string) =>
     Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value')!.set!.call(field, value);
     field.dispatchEvent(new Event('input', { bubbles: true }));
   });
+
+describe('moving a local workspace', () => {
+  const encryptedOption = () =>
+    container!.querySelector<HTMLButtonElement>('[data-testid="e2ee-workspace-create"]')!;
+
+  it('proposes its name and encryption, and hands the new workspace to the move', async () => {
+    fixture.moveFrom = 'lw_one';
+    fixture.allowExisting = true;
+    fixture.create = vi.fn(async (request) => ({
+      workspaceId: 'ws-new',
+      name: request.name,
+      slug: request.slug,
+      contentMode: 'e2ee' as const,
+      contentModeVersion: 1 as const,
+      genesisHash: 'bb'.repeat(32),
+      cryptoOrgId: 'bb'.repeat(32),
+      activation: 'control-only' as const,
+    }));
+    await render();
+    expect(input('workspace-name').value).toBe('Notes');
+    expect(encryptedOption().getAttribute('aria-checked')).toBe('true');
+    await typeInto('workspace-slug', 'notes');
+    await click('organization.createWorkspace');
+    expect(fixture.createOrganization).not.toHaveBeenCalled();
+    expect(fixture.moves).toEqual([['lw_one', 'ws-new']]);
+  });
+
+  it('falls back to an ordinary workspace when only a paid one is left', async () => {
+    fixture.moveFrom = 'lw_one';
+    fixture.allowExisting = true;
+    stable.availability.canCreateFree = false;
+    await render();
+    expect(encryptedOption().getAttribute('aria-checked')).toBe('false');
+  });
+});
 
 describe('what the user entered survives background account work', () => {
   const encryptedOption = () =>

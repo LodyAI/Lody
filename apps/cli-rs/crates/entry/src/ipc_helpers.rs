@@ -241,7 +241,7 @@ pub(super) fn optional_workspace_id(payload: &Value) -> WorkspaceId {
         .unwrap_or_else(|| WorkspaceId("*".to_string()))
 }
 
-pub(super) fn derive_local_hex_id(domain: &str, seed: &str) -> String {
+pub(crate) fn derive_local_hex_id(domain: &str, seed: &str) -> String {
     let mut hasher = Sha256::new();
     hasher.update(domain.as_bytes());
     hasher.update(b"\0");
@@ -337,6 +337,19 @@ pub(super) fn read_local_machine_data_plane_config(
             Some(expected) => cached_uid == Some(expected),
             None => true,
         };
+        let local_owner = catalog_path
+            .parent()
+            .and_then(crate::startup_workspaces::local_identity_user_id);
+        let rows = parsed.get("workspaces").and_then(Value::as_array);
+        for ws in rows.into_iter().flatten() {
+            if let Some(owner) = &local_owner
+                && ws.get("state").and_then(Value::as_str) == Some("active")
+                && let Some(id) = ws.get("workspaceId").and_then(Value::as_str)
+                && lody_ports::is_local_workspace_id(id)
+            {
+                workspace_owners.insert(id.to_string(), owner.clone());
+            }
+        }
         if catalog_matches_account {
             if verified_bootstrap.is_none()
                 && let Some(uid) = cached_uid
@@ -351,7 +364,7 @@ pub(super) fn read_local_machine_data_plane_config(
             {
                 machine_name = mname.to_string();
             }
-            if let Some(workspaces) = parsed.get("workspaces").and_then(Value::as_array) {
+            if let Some(workspaces) = rows {
                 for ws in workspaces {
                     let state = ws.get("state").and_then(Value::as_str).unwrap_or("active");
                     if state != "active" {
@@ -380,7 +393,9 @@ pub(super) fn read_local_machine_data_plane_config(
                         .filter(|s| !s.is_empty())
                         .unwrap_or(&owner_user_id)
                         .to_string();
-                    workspace_owners.insert(ws_id.to_string(), ws_owner);
+                    workspace_owners
+                        .entry(ws_id.to_string())
+                        .or_insert(ws_owner);
                 }
             }
         }

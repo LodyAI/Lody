@@ -14,6 +14,7 @@ pub mod error;
 pub mod error_map;
 pub mod execution;
 pub mod identity;
+pub mod local_workspaces;
 pub mod machine_monitor;
 pub mod monitor_lease;
 pub mod notifications;
@@ -193,6 +194,10 @@ pub use identity::{
     SessionId, StaticMachineIdentity, TurnId, UserId, VerifiedPrincipal, WorkspaceId,
     WorkspaceSecurityMode, parse_machine_id,
 };
+pub use local_workspaces::{
+    LocalWorkspace, LocalWorkspaceState, LocalWorkspacesPort, WorkspaceMove, WorkspaceMovePort,
+    WorkspaceMoveProgress,
+};
 pub use machine_monitor::{
     AcpSessionMonitorSnapshot, LODY_MACHINE_MONITOR_MACOS_SAMPLE_MS,
     LODY_MACHINE_MONITOR_MAX_SESSION_ROWS, LODY_MACHINE_MONITOR_STATE_TTL_MS,
@@ -267,5 +272,6 @@ pub use workspace_bundle::{
     map_bundle_room_id,
 };
 pub use workspace_catalog::{
-    PURE_LOCAL_FORBIDDEN_FILES, has_e2ee_catalog_evidence, pure_local_catalog_owner,
+    has_e2ee_catalog_evidence, is_local_workspace_id, local_identity_user_id,
+    pure_local_catalog_owner,
 };

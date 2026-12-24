@@ -398,6 +398,8 @@ macro_rules! open_standard_daemon_host {
                 )?,
             };
             engine_hub.set_clock(::std::sync::Arc::clone(&ctx.clock));
+            diff_store.set_local_workspaces(::std::sync::Arc::clone(&engine_hub)
+                as ::std::sync::Arc<dyn lody_ports::LocalWorkspacesPort>);
             {
                 let base_env = (ctx.agent_env_builder)(::std::path::Path::new(""));
                 lody_agent::login_shell_env::warmup_login_shell_env(
@@ -496,6 +498,8 @@ macro_rules! open_standard_daemon_host {
             .with_data_dir(ctx.effective_data_dir)
             .with_data_plane(::std::sync::Arc::clone(&engine_hub)
                 as ::std::sync::Arc<dyn lody_ports::DataPlaneSyncPort>)
+            .with_local_workspaces(::std::sync::Arc::clone(&engine_hub)
+                as ::std::sync::Arc<dyn lody_ports::LocalWorkspacesPort>)
             .with_sorbet_control(sorbet_control)
             .with_e2ee_remote_control($e2ee_remote_control_enabled);
 

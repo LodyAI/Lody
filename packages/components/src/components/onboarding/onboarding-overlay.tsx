@@ -23,6 +23,8 @@ import {
 import { localMachineIdAtom } from '@/atoms/local-probe';
 import { lodyAgentSpotlightEnabledAtom, lodyAgentSpotlightSeenAtom } from '@/atoms/settings';
 import { useMachineFlockAgentConfigsForMachineIds } from '@/hooks/use-machine-flock-agent-configs';
+import { signInRequestStore } from '@/lib/app-composition';
+import { StartChoiceScreen } from './screens/start-choice-screen';
 import { getDesktopOnboardingSteps, OnboardingStepsProvider } from './onboarding-steps';
 import { OnboardingCeremony } from './ceremony/ceremony';
 import { useOnboardingAudio } from './ceremony/use-onboarding-audio';
@@ -93,10 +95,16 @@ export function resolveDesktopOnboardingSummaryAgent(
 
 export function resolveDesktopOnboardingPhase(
   phase: DesktopOnboardingResumePhase | null,
-  input: { cloudAccount: boolean; multiWorkspace: boolean; hasAgent: boolean; hasProject: boolean }
+  input: {
+    cloudAccount: boolean;
+    multiWorkspace: boolean;
+    localWorkspaces: boolean;
+    hasAgent: boolean;
+    hasProject: boolean;
+  }
 ): DesktopOnboardingResumePhase {
   if (!phase) return 'ceremony';
-  if (phase === 'login' && !input.cloudAccount) return 'providers';
+  if (phase === 'login' && !input.cloudAccount && !input.localWorkspaces) return 'providers';
   if (phase === 'workspace' && !input.multiWorkspace) return 'providers';
   if (phase === 'firstTask' && (!input.hasAgent || !input.hasProject)) return 'projects';
   return phase;
@@ -110,6 +118,8 @@ export function OnboardingOverlay({
 }) {
   const cloudAccount = usePlatformCapability('cloudAccount');
   const multiWorkspace = usePlatformCapability('multiWorkspace');
+  const localWorkspaces = usePlatformCapability('localWorkspaces');
+  const hasLoginStep = cloudAccount || localWorkspaces;
   const [persistedPhase, setPersistedPhase] = useAtom(desktopOnboardingPhaseAtom);
   const [draft, setDraft] = useAtom(desktopOnboardingDraftAtom);
   const [preferredBuiltinRuntime, setPreferredBuiltinRuntime] =
@@ -122,12 +132,13 @@ export function OnboardingOverlay({
   useOnboardingBuiltinRuntimePrefetch(preferredBuiltinRuntime);
 
   const steps = useMemo(
-    () => getDesktopOnboardingSteps({ cloudAccount, multiWorkspace }),
-    [cloudAccount, multiWorkspace]
+    () => getDesktopOnboardingSteps({ cloudAccount, multiWorkspace, localWorkspaces }),
+    [cloudAccount, localWorkspaces, multiWorkspace]
   );
   const phase = resolveDesktopOnboardingPhase(persistedPhase, {
     cloudAccount,
     multiWorkspace,
+    localWorkspaces,
     hasAgent: draft.provider?.kind === 'agentConfig',
     hasProject: draft.project !== null,
   });
@@ -170,16 +181,20 @@ export function OnboardingOverlay({
   );
   const goAfterCeremony = useCallback(
     () =>
-      advanceTo(cloudAccount ? 'login' : multiWorkspace ? 'workspace' : 'providers', 'continue'),
-    [advanceTo, cloudAccount, multiWorkspace]
+      advanceTo(hasLoginStep ? 'login' : multiWorkspace ? 'workspace' : 'providers', 'continue'),
+    [advanceTo, hasLoginStep, multiWorkspace]
   );
   const goAfterLogin = useCallback(
     () => advanceTo(multiWorkspace ? 'workspace' : 'providers', 'authenticated'),
     [advanceTo, multiWorkspace]
   );
+  const startWithoutAccount = useCallback(() => {
+    advanceTo('providers', 'skip');
+    signInRequestStore.set('none');
+  }, [advanceTo]);
   const goBeforeProviders = useCallback(
-    () => advanceTo(multiWorkspace ? 'workspace' : cloudAccount ? 'login' : 'ceremony', 'back'),
-    [advanceTo, cloudAccount, multiWorkspace]
+    () => advanceTo(multiWorkspace ? 'workspace' : hasLoginStep ? 'login' : 'ceremony', 'back'),
+    [advanceTo, hasLoginStep, multiWorkspace]
   );
 
   // The summary must tell the truth about a pending setup: a failed task is
@@ -332,8 +347,24 @@ export function OnboardingOverlay({
         onFinish={goAfterCeremony}
       />
     ),
-    login: (
-      <LoginScreen key="login" onBack={() => advanceTo('ceremony', 'back')} onNext={goAfterLogin} />
+    login: cloudAccount ? (
+      <LoginScreen
+        key="login"
+        onBack={() => {
+          // Back to the choice, which the local tree shows.
+          if (localWorkspaces) signInRequestStore.set('none');
+          else advanceTo('ceremony', 'back');
+        }}
+        onNext={goAfterLogin}
+        onUseLocally={localWorkspaces ? startWithoutAccount : undefined}
+      />
+    ) : (
+      <StartChoiceScreen
+        key="start"
+        onBack={() => advanceTo('ceremony', 'back')}
+        onSignIn={() => signInRequestStore.set('requested')}
+        onUseLocally={startWithoutAccount}
+      />
     ),
     workspace: (
       <WorkspaceScreen

@@ -19,6 +19,7 @@ const manifest = [
   { name: 'multiuser-vault', file: 'e2ee-desktop-multiuser-vault.spec.ts' },
   { name: 'ios-interop', file: 'e2ee-desktop-ios-interop.spec.ts' },
   { name: 'app-server-cutover', file: 'e2ee-app-server-cutover.spec.ts' },
+  { name: 'local-workspaces', file: 'desktop-local-workspaces.spec.ts' },
 ];
 
 const { values } = parseArgs({
@@ -250,7 +251,7 @@ async function main() {
       await prepare(
         env,
         selected.some(({ name }) => name === 'ios-interop'),
-        selected.some(({ name }) => name === 'app-server-cutover')
+        selected.some(({ name }) => name === 'app-server-cutover' || name === 'local-workspaces')
       );
     } finally {
       buildMs = values['skip-build'] ? 0 : elapsed(start);
