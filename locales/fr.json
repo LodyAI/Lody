@@ -4988,6 +4988,7 @@
   "sidebar.status.focusEmptyDrop": "Glissez une conversation ici pour la placer dans Focus",
   "sidebar.status.later": "Plus tard",
   "sidebar.status.moveRefused": "Aucun déplacement : cela réorganiserait des conversations que vous ne pouvez pas gérer.",
+  "sidebar.status.placeholderParent": "La vraie conversation n’est pas encore traitée",
   "sidebar.status.settled": "Traitées",
   "sidebar.section.markAllRead": "Tout marquer comme lu",
   "sidebar.section.archiveOlder": "Archiver les conversations de plus de {{days}} jours",

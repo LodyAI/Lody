@@ -4987,6 +4987,7 @@
   "sidebar.status.focusEmptyDrop": "会話をここにドラッグしてフォーカス",
   "sidebar.status.later": "あとで",
   "sidebar.status.moveRefused": "移動しませんでした：管理権限のない会話の並び順を変更することになるためです。",
+  "sidebar.status.placeholderParent": "実際の会話はまだ完了していません",
   "sidebar.status.settled": "完了",
   "sidebar.section.markAllRead": "すべて既読にする",
   "sidebar.section.archiveOlder": "完了から {{days}} 日を過ぎた会話をアーカイブ",

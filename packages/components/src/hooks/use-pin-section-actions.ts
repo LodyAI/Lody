@@ -109,7 +109,7 @@ export function useWorkspacePinSectionActions(options?: {
       unhideSection(sectionId);
       const state = buildState();
       const layout = buildStatusViewLayout(state);
-      const beforeId = pinnedDropBeforeId(layout, state.sessions, sectionId, sessionId, 0);
+      const beforeId = pinnedDropBeforeId(layout, sectionId, sessionId, 0);
       const writes = await runStatusViewCommand(
         { type: 'move', sessionId, to: { area: 'pinned', sectionId }, beforeId },
         state

@@ -14,6 +14,7 @@ import {
   type StatusViewCommand,
   type StatusViewLayout,
   type StatusViewLayoutInput,
+  type StatusViewSession,
   type StatusViewState,
   type StatusViewWrite,
 } from '../src/status-view';
@@ -277,6 +278,212 @@ describe('logical parent, quiet unread, and watermark planning', () => {
         }
       )
     ).toEqual({ lastMessageAt: 5_000, unreadMessageAt: 4_000 });
+  });
+
+  describe('a sub-conversation is placed by its parent', () => {
+    const HOUR = 3_600_000;
+    const sections = [
+      { id: 'mine', name: 'Mine', orderKey: '80' },
+      { id: 'other', name: 'Other', orderKey: '8180' },
+    ];
+    type Overrides = Partial<StatusViewSession>;
+    const row = (id: string, overrides: Overrides = {}): StatusViewSession => ({
+      ...statusViewSessionsFromMetas([
+        { id, lastMessageAt: NOW - HOUR, lastReadAt: NOW } as SessionMeta,
+      ])[0]!,
+      ...overrides,
+    });
+    const child = (id: string, overrides: Overrides = {}) =>
+      row(id, { openedById: 'parent', ...overrides });
+    const stateOf = (sessions: StatusViewSession[]): StatusViewState => ({
+      sessions,
+      sections,
+      sectionsLoaded: true,
+      canManageSections: true,
+      nowMs: NOW,
+    });
+    const env = { nowMs: NOW, randomByte: () => 0 };
+    const shape = (sessions: StatusViewSession[]) => {
+      const layout = buildStatusViewLayout(stateOf(sessions));
+      const ids = (rows: StatusViewLayout['focus']) =>
+        rows.map((entry) => [entry.id, ...entry.children.map((nested) => nested.id)]);
+      return Object.fromEntries(
+        [
+          ...layout.pinned.map((entry) => [entry.sectionId ?? 'pinned', ids(entry.rows)] as const),
+          ['focus', ids(layout.focus)] as const,
+          ['later', ids(layout.later)] as const,
+          ['settled', ids(layout.settled)] as const,
+        ].filter(([, rows]) => rows.length > 0)
+      );
+    };
+
+    it('names the unsettled parent of settled children and keeps siblings together', () => {
+      const settled = (id: string, at: number, overrides: Overrides = {}) =>
+        child(id, { settledAt: NOW - at, ...overrides });
+      const placeholders = (sessions: StatusViewSession[]) =>
+        buildStatusViewLayout(stateOf(sessions)).settled.map((entry) => [
+          entry.id,
+          entry.placeholderParentId,
+        ]);
+      const rows = [
+        settled('newest', 1),
+        row('between', { settledAt: NOW - 2 }),
+        settled('oldest', 3),
+        child('open'),
+        // Nested two deep, it belongs to the row the list shows its parent under.
+        settled('grandchild', 4, { openedById: 'open' }),
+      ];
+      expect(placeholders([row('parent', { isPinned: true }), ...rows])).toEqual([
+        ['newest', 'parent'],
+        ['oldest', 'parent'],
+        ['grandchild', 'parent'],
+        ['between', null],
+      ]);
+      // A settled parent is there itself; one outside the list has nothing to show.
+      expect(placeholders([row('parent', { settledAt: NOW }), ...rows]).slice(0, 2)).toEqual([
+        ['parent', null],
+        ['between', null],
+      ]);
+      expect(placeholders([settled('orphan', 1)])).toEqual([['orphan', null]]);
+    });
+
+    it.each<[string, Overrides, string]>([
+      ['a named section', { isPinned: true, pinSectionId: 'mine' }, 'mine'],
+      ['Pinned', { isPinned: true }, 'pinned'],
+      ['Focus', {}, 'focus'],
+      ['Later', { snoozedUntil: NOW + HOUR }, 'later'],
+    ])('follows it into %s whatever the child stored', (_, placement, area) => {
+      const parent = row('parent', placement);
+      expect(
+        shape([
+          parent,
+          child('plain'),
+          child('sectioned', { isPinned: true, pinSectionId: 'other' }),
+          child('snoozed', { snoozedUntil: NOW + 2 * HOUR }),
+          child('working', { isWorking: true }),
+          row('grandchild', { openedById: 'plain' }),
+        ])
+      ).toEqual({
+        [area]: [['parent', 'grandchild', 'plain', 'sectioned', 'snoozed', 'working']],
+      });
+    });
+
+    it('leaves a settled child, or the children of a settled parent, to themselves', () => {
+      expect(
+        shape([
+          row('parent', { isPinned: true, pinSectionId: 'mine' }),
+          child('done', { settledAt: NOW }),
+          row('under-done', { openedById: 'done' }),
+        ])
+      ).toEqual({ mine: [['parent']], focus: [['under-done']], settled: [['done']] });
+      expect(
+        shape([
+          row('parent', { settledAt: NOW }),
+          child('active'),
+          child('snoozed', { snoozedUntil: NOW + HOUR }),
+          child('done', { settledAt: NOW }),
+        ])
+      ).toEqual({ focus: [['active']], later: [['snoozed']], settled: [['parent', 'done']] });
+    });
+
+    it('sorts a child without a key of its own where its settled parent stood', () => {
+      expect(
+        shape([
+          row('top', { orderKey: '7F80' }),
+          row('parent', { orderKey: '80', settledAt: NOW }),
+          child('unkeyed'),
+          child('keyed', { orderKey: '8280' }),
+          row('bottom', { orderKey: '8180' }),
+        ]).focus
+      ).toEqual([['top'], ['unkeyed'], ['bottom'], ['keyed']]);
+    });
+
+    it.each([
+      ['a', ['x', 'a', 'b', 'c', 'below']],
+      ['b', ['a', 'x', 'b', 'c', 'below']],
+      ['c', ['a', 'b', 'x', 'c', 'below']],
+      ['below', ['a', 'b', 'c', 'x', 'below']],
+    ])(
+      'drops a row in front of %s among children sharing their settled parent’s place',
+      (beforeId, order) => {
+        const sessions = [
+          row('parent', { orderKey: '80', settledAt: NOW }),
+          child('a'),
+          child('b'),
+          child('c'),
+          row('below', { orderKey: '8180' }),
+          row('x', { orderKey: '8280' }),
+        ];
+        const writes = planStatusViewCommand(
+          stateOf(sessions),
+          { type: 'move', sessionId: 'x', to: { area: 'focus' }, beforeId },
+          env
+        );
+        const patches = new Map(
+          writes.map((write) =>
+            write.type === 'session' ? [write.sessionId, write.patch] : ['', {}]
+          )
+        );
+        const after = sessions.map((session) => ({ ...session, ...patches.get(session.id) }));
+        expect(buildStatusViewLayout(stateOf(after)).focus.map((entry) => entry.id)).toEqual(order);
+      }
+    );
+
+    it('surfaces a child waiting for approval from a snoozed parent until it is answered', () => {
+      const parent = row('parent', { snoozedUntil: NOW + HOUR });
+      expect(shape([parent, child('asking', { isWaitingPermission: true })])).toEqual({
+        focus: [['asking']],
+        later: [['parent']],
+      });
+      expect(shape([parent, child('asking')])).toEqual({ later: [['parent', 'asking']] });
+    });
+
+    it('keeps a child whose parent the list does not show, and a cycle, in their own places', () => {
+      expect(shape([child('orphan', { isPinned: true, pinSectionId: 'mine' })])).toEqual({
+        mine: [['orphan']],
+      });
+      expect(
+        shape([row('a', { openedById: 'b', isPinned: true }), row('b', { openedById: 'a' })])
+      ).toEqual({ pinned: [['a']], focus: [['b']] });
+    });
+
+    it('moves the whole tree by writing the parent alone', () => {
+      const sessions = [row('parent', { orderKey: '80' }), child('child'), row('next')];
+      for (const command of [
+        {
+          type: 'move',
+          sessionId: 'parent',
+          to: { area: 'pinned', sectionId: 'mine' },
+          beforeId: null,
+        },
+        { type: 'setPinned', sessionId: 'parent', pinned: true },
+        { type: 'snooze', sessionId: 'parent', until: NOW + HOUR, includeOpened: true },
+      ] satisfies StatusViewCommand[]) {
+        const writes = planStatusViewCommand(stateOf(sessions), command, env);
+        expect(writes.map((write) => write.type === 'session' && write.sessionId)).toEqual([
+          'parent',
+        ]);
+      }
+    });
+
+    it('places no child on its own, except out of Settled', () => {
+      const sessions = [row('parent'), child('child'), child('done', { settledAt: NOW })];
+      const plan = (command: StatusViewCommand) =>
+        planStatusViewCommand(stateOf(sessions), command, env);
+      const into = { area: 'pinned', sectionId: 'mine' } as const;
+      for (const sessionId of ['child', 'done']) {
+        expect(plan({ type: 'setPinned', sessionId, pinned: true })).toEqual([]);
+        expect(plan({ type: 'move', sessionId, to: into, beforeId: null })).toEqual([]);
+        expect(plan({ type: 'snooze', sessionId, until: NOW + 1, includeOpened: false })).toEqual(
+          []
+        );
+      }
+      expect(plan({ type: 'moveToFocus', sessionId: 'child', includeOpened: false })).toEqual([]);
+      expect(plan({ type: 'moveToFocus', sessionId: 'done', includeOpened: false })).not.toEqual(
+        []
+      );
+      expect(plan({ type: 'settle', sessionId: 'child', includeOpened: false })).not.toEqual([]);
+    });
   });
 
   it('unpins a pinned session when settled, moves it to Settled, and returns it to Focus with its orderKey on newer activity', () => {

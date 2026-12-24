@@ -44,6 +44,8 @@ export type SessionMentionDragPayload = {
   title?: string;
   /** Set when the drag starts in a surface that also accepts session drags. */
   source?: SessionMentionDragSource;
+  /** False when a parent places this conversation: it can be mentioned, not moved to a section. */
+  placeable?: boolean;
 };
 
 type DragTypes = { types?: ArrayLike<string> | Iterable<string> };
@@ -55,6 +57,7 @@ function toTypeArray(dataTransfer: DragTypes | null | undefined): string[] {
 
 let inFlightSessionId: string | null = null;
 let inFlightPreviewOffsetX: number | null = null;
+let inFlightPlaceable = true;
 const inFlightListeners = new Set<() => void>();
 let dragEndBound = false;
 
@@ -87,6 +90,11 @@ function unbindWindowDragEnd(): void {
 /** Session id currently being dragged out of the sidebar, a session tab or a Today mention, if any. */
 export function getInFlightSessionMentionDragId(): string | null {
   return inFlightSessionId;
+}
+
+/** The in-flight conversation when a sidebar section may take it, for the drop gaps there. */
+export function getInFlightPlaceableSessionId(): string | null {
+  return inFlightPlaceable ? inFlightSessionId : null;
 }
 
 /**
@@ -123,7 +131,12 @@ let stopPointerHover: (() => void) | null = null;
  * caller must clear (`clearSessionMentionDrag`) on drag end/cancel — there is
  * no `dragend`.
  */
-export function armSessionMentionDrag(sessionId: string, previewOffsetX?: number): void {
+export function armSessionMentionDrag(
+  sessionId: string,
+  previewOffsetX?: number,
+  placeable = true
+): void {
+  inFlightPlaceable = placeable;
   inFlightPreviewOffsetX = previewOffsetX ?? null;
   setInFlightSessionId(sessionId);
   if (stopPointerHover || typeof window === 'undefined') return;
@@ -184,6 +197,7 @@ export function startSessionMentionDrag(
     event.clientX !== undefined && event.currentTarget instanceof Element
       ? event.clientX - event.currentTarget.getBoundingClientRect().left
       : null;
+  inFlightPlaceable = payload.placeable !== false;
   setInFlightSessionId(payload.sessionId);
   bindWindowDragEnd();
 }

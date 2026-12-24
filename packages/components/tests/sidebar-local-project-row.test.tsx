@@ -98,6 +98,7 @@ describe('sidebar local project row', () => {
     sessionSharingById?: Map<string, SessionSharingState>;
     onRenameSession?: (id: string, title: string) => void;
     pinSectionMenu?: SidebarPinSectionMenu;
+    followingSessionIds?: ReadonlySet<string>;
   }) {
     act(() => {
       root?.render(
@@ -131,6 +132,7 @@ describe('sidebar local project row', () => {
             onArchive={() => undefined}
             onRenameSession={options.onRenameSession}
             pinSectionMenu={options.pinSectionMenu}
+            followingSessionIds={options.followingSessionIds}
             sessionSharingById={options.sessionSharingById}
             collapsedOpenedBySessionIds={{}}
             onToggleOpenedBySessions={() => undefined}
@@ -182,6 +184,29 @@ describe('sidebar local project row', () => {
         /Rename|Archive|Delete/.test(item.textContent ?? '')
       )
     ).toBe(false);
+  });
+
+  it('offers a row its parent places no section of its own', async () => {
+    render({
+      onNavigateProject: () => {},
+      onNewChatInProject: () => {},
+      sessions: [localSession('following-local')],
+      followingSessionIds: new Set(['following-local']),
+      pinSectionMenu: {
+        sections: [{ id: null, name: 'Pinned' }],
+        currentSectionId: undefined,
+        onMove: vi.fn(),
+        labels: { moveToSection: 'Move to Section', newSection: 'New Section…' },
+      },
+    });
+    await act(async () => {
+      container!
+        .querySelector('[data-sidebar-session-id="following-local"]')!
+        .dispatchEvent(new MouseEvent('contextmenu', { bubbles: true, cancelable: true }));
+    });
+    const menu = document.querySelector('[role="menu"]');
+    expect(menu).not.toBeNull();
+    expect(menu!.textContent).not.toContain('Move to Section');
   });
 
   it('exposes Move to Section on local project rows via right-click and More, and hides it for read-only snoozed rows', async () => {
