@@ -706,4 +706,12 @@ impl CloudCoordinator {
         }
         guard.take().unwrap_or(Ok(()))
     }
+
+    pub(super) fn is_session_deleted_in_meta(&self, workspace_id: &str, session_id: &str) -> bool {
+        let doc_id = format!("session-{session_id}");
+        self.ctx
+            .sync_port
+            .is_meta_doc_deleted(&lody_ports::WorkspaceId(workspace_id.to_string()), &doc_id)
+            .unwrap_or(false)
+    }
 }

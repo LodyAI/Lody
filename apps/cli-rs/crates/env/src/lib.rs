@@ -82,6 +82,8 @@ pub mod keys {
     pub const LODY_SESSION_GC_SWEEP_INTERVAL_MS: &str = "LODY_SESSION_GC_SWEEP_INTERVAL_MS";
     pub const LODY_SESSION_GC_NATIVE_BACKGROUND_MAX_IDLE_MS: &str =
         "LODY_SESSION_GC_NATIVE_BACKGROUND_MAX_IDLE_MS";
+    pub const LODY_SESSION_GC_ACTIVE_CHILD_MAX_IDLE_MS: &str =
+        "LODY_SESSION_GC_ACTIVE_CHILD_MAX_IDLE_MS";
     pub const LODY_SESSION_GC_MEMORY_THRESHOLD_BYTES: &str =
         "LODY_SESSION_GC_MEMORY_THRESHOLD_BYTES";
     pub const LODY_SESSION_GC_MAX_EVICTIONS_PER_CALL: &str =
@@ -1149,6 +1151,7 @@ pub struct SessionGcEnvConfig {
     pub idle_timeout_ms: u64,
     pub sweep_interval_ms: u64,
     pub native_background_max_idle_ms: u64,
+    pub active_child_process_max_idle_ms: u64,
     pub memory_threshold_bytes_override: Option<u64>,
     pub max_evictions_per_call: usize,
     pub pressure_recheck_attempts: usize,
@@ -1162,6 +1165,7 @@ impl Default for SessionGcEnvConfig {
             idle_timeout_ms: 20 * 60 * 1_000,
             sweep_interval_ms: 60 * 1_000,
             native_background_max_idle_ms: 24 * 60 * 60 * 1_000,
+            active_child_process_max_idle_ms: 2 * 60 * 60 * 1_000,
             memory_threshold_bytes_override: None,
             max_evictions_per_call: 3,
             pressure_recheck_attempts: 2,
@@ -1203,6 +1207,10 @@ impl SessionGcEnvConfig {
             native_background_max_idle_ms: read_u64(
                 keys::LODY_SESSION_GC_NATIVE_BACKGROUND_MAX_IDLE_MS,
                 defaults.native_background_max_idle_ms,
+            ),
+            active_child_process_max_idle_ms: read_u64(
+                keys::LODY_SESSION_GC_ACTIVE_CHILD_MAX_IDLE_MS,
+                defaults.active_child_process_max_idle_ms,
             ),
             memory_threshold_bytes_override: lookup(keys::LODY_SESSION_GC_MEMORY_THRESHOLD_BYTES)
                 .and_then(|raw| raw.trim().parse::<u64>().ok()),

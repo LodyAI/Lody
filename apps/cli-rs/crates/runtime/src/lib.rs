@@ -104,6 +104,7 @@ mod session_cleanup;
 mod session_cleanup_tests;
 mod session_fork;
 mod session_gc;
+mod session_gc_child_activity;
 #[cfg(test)]
 mod session_gc_tests;
 mod session_goal;
@@ -128,6 +129,11 @@ mod ts_schedule_sync_gate;
 mod ts_schedule_targets;
 mod turn_diff_stats;
 mod turn_execution_content;
+mod turn_file_diff;
+#[cfg(test)]
+#[path = "turn_file_diff_tests.rs"]
+mod turn_file_diff_tests;
+mod turn_file_evidence;
 mod turn_robustness;
 mod wake_resume;
 #[cfg(test)]
@@ -136,6 +142,10 @@ mod web_preview;
 pub mod workspace;
 mod workspace_bundle;
 mod workspace_git_state;
+mod worktree_archive;
+#[cfg(test)]
+#[path = "worktree_archive_tests.rs"]
+mod worktree_archive_tests;
 mod worktree_script;
 mod worktree_setup;
 

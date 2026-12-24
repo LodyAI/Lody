@@ -494,7 +494,7 @@ pub(crate) fn write_session_meta_entry(
     hub.ensure_room(workspace_id, &meta_room, BTreeMap::new())?;
     let room_id = format!("session-{session_id}");
     if !exists {
-        return hub.flock_delete(workspace_id, &meta_room, &["e", &room_id]);
+        return hub.flock_put(workspace_id, &meta_room, &["e", &room_id], &json!(false));
     }
     hub.flock_put(workspace_id, &meta_room, &["e", &room_id], &json!(true))?;
     update_loro_session_meta_fields(hub, workspace_id, session_id, fields)
@@ -509,6 +509,25 @@ pub(crate) fn read_session_meta_entry(
         return Ok(None);
     };
     Ok(Some(parse_meta_session_info(session_id, &fields)))
+}
+
+/// Checks whether Meta explicitly marks `doc_id` deleted (`e[doc_id] == false`) without
+/// creating missing rooms. Absent `e` rows return `Ok(false)` regardless of `m[doc_id]`,
+/// matching TS `deleteDoc` / `isLoroRepoDocDeleted` so partially synced Meta never deletes
+/// a live session.
+pub(crate) fn is_meta_doc_deleted(
+    hub: &LoroEngineHub,
+    workspace_id: &WorkspaceId,
+    doc_id: &str,
+) -> PortResult<bool> {
+    if !hub.has_namespace_loaded_or_on_disk(workspace_id) {
+        return Ok(false);
+    }
+    let meta_room = RoomKey::meta();
+    Ok(matches!(
+        hub.flock_get_optional(workspace_id, &meta_room, &["e", doc_id])?,
+        Some(Value::Bool(false))
+    ))
 }
 
 pub(crate) use meta_scan::{
@@ -609,6 +628,7 @@ use roost::{
 
 mod admission;
 pub(crate) mod external_history;
+mod file_diff;
 mod late_repair;
 mod meta_scan;
 pub(crate) use meta_scan::LifecycleScans;
@@ -966,6 +986,20 @@ fn mutate_roost_session_entries_locked(
                             != Some(acp_turn_id)
                     })
                 },
+                doc_guard,
+            )?;
+            Ok(None)
+        }
+        LoroSessionDocMutation::SetAssistantFileDiff {
+            assistant_id,
+            file_diff,
+        } => {
+            file_diff::set_assistant_file_diff_in_roost(
+                hub,
+                workspace_id,
+                session_id,
+                assistant_id,
+                file_diff,
                 doc_guard,
             )?;
             Ok(None)
@@ -2208,6 +2242,12 @@ pub(crate) fn mutate_loro_session_doc(
                 map.insert("acpTurnId", acp_turn_id.as_str())
                     .map_err(|e| PortError::new(PortErrorKind::Internal, e.to_string()))?;
             }
+        }
+        LoroSessionDocMutation::SetAssistantFileDiff {
+            assistant_id,
+            file_diff,
+        } => {
+            file_diff::set_assistant_file_diff_in_loro(&history, assistant_id, file_diff)?;
         }
         LoroSessionDocMutation::ReplaceEditableTail {
             from_turn_id,

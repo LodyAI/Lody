@@ -34,12 +34,14 @@ const SHELL: &str = "bash";
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum ScriptPhase {
     Setup,
+    Cleanup,
 }
 
 impl ScriptPhase {
     pub(crate) fn as_str(self) -> &'static str {
         match self {
             Self::Setup => "setup",
+            Self::Cleanup => "cleanup",
         }
     }
 }

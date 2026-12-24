@@ -145,6 +145,7 @@ pub(crate) struct LoroSessionRunner {
     pub(crate) native_archive: Arc<crate::native_session_archive::NativeArchiveSyncState>,
     pub(crate) git_identity_cache: Arc<crate::git_identity::GitIdentityCache>,
     pub(crate) git_cred_brokers: Arc<crate::git_credential_broker::WorkspaceBrokerRegistry>,
+    pub(crate) worktree_archive: Arc<crate::worktree_archive::WorktreeArchiveState>,
     pub(crate) shutdown_token: CancellationToken,
 }
 
@@ -243,6 +244,7 @@ impl LoroSessionRunner {
             git_cred_brokers: Arc::new(
                 crate::git_credential_broker::WorkspaceBrokerRegistry::default(),
             ),
+            worktree_archive: Arc::new(crate::worktree_archive::WorktreeArchiveState::default()),
             shutdown_token,
         }
     }
@@ -335,7 +337,7 @@ impl LoroSessionRunner {
         actions
     }
 
-    fn notify_room(&self, workspace_id: &str, room: DataPlaneRoom) {
+    pub(crate) fn notify_room(&self, workspace_id: &str, room: DataPlaneRoom) {
         if let Some(sink) = self.push_sink.read().clone() {
             sink.notify_room_updated(workspace_id, room);
         }

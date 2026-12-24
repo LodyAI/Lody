@@ -1,16 +1,19 @@
 #![forbid(unsafe_code)]
 
+mod archive;
 mod bounded_git;
 pub mod code_collab;
 pub mod diff_stats;
 pub mod git_meta;
 mod github;
+mod local_files;
 pub use github::is_valid_gitlab_repo_id;
 mod magpie_skills;
 pub mod project_fs;
 mod project_group;
 pub mod scan;
 pub mod turn_diff;
+mod turn_file_diff;
 
 pub use git_meta::{
     extract_unmatched_remote_host, inspect_git_summary, inspect_git_summary_with_hosts,
@@ -568,6 +571,55 @@ impl WorktreePort for GitWorktreeManager {
                 .log_debug_if_err("worktree.git_branch_delete_empty");
         }
         Ok(())
+    }
+
+    fn needs_setup_rerun(&self, worktree: &Path) -> bool {
+        local_files::needs_setup_rerun(worktree)
+    }
+
+    fn begin_setup_rerun(&self, worktree: &Path, now_ms: u64) -> PortResult<bool> {
+        local_files::begin_setup_rerun(worktree, now_ms)
+    }
+
+    fn finish_setup_rerun(&self, worktree: &Path, succeeded: bool, now_ms: u64) -> PortResult<()> {
+        local_files::finish_setup_rerun(worktree, succeeded, now_ms)
+    }
+
+    fn adopt_held_local_files(
+        &self,
+        worktree: &Path,
+        alternate_worktree: &Path,
+    ) -> PortResult<bool> {
+        local_files::adopt_held_local_files(worktree, alternate_worktree)
+    }
+
+    fn inspect_and_backup_worktree_for_archive(
+        &self,
+        worktree_path: &Path,
+        session_id: &str,
+    ) -> PortResult<lody_ports::ArchiveBackupOutcome> {
+        archive::inspect_and_backup_worktree_for_archive(
+            &self.repos_root,
+            worktree_path,
+            session_id,
+        )
+    }
+
+    fn remove_archived_worktree(
+        &self,
+        worktree_path: &Path,
+        session_id: &str,
+        branch_name: &str,
+    ) -> PortResult<()> {
+        archive::remove_archived_worktree(&self.repos_root, worktree_path, session_id, branch_name)
+    }
+
+    fn discard_worktree_local_artifacts(&self, worktree_path: &Path) -> PortResult<()> {
+        archive::discard_worktree_local_artifacts(&self.repos_root, worktree_path)
+    }
+
+    fn managed_repos_root(&self) -> Option<&Path> {
+        Some(&self.repos_root)
     }
 
     fn is_git_workdir_dirty(&self, workdir: &Path) -> PortResult<bool> {

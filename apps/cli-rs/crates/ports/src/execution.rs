@@ -824,6 +824,11 @@ pub trait AcpSessionPort: Send + Sync {
     fn cancel_subagent(&self, _task_id: &str) -> PortResult<()> {
         Err(PortError::capability_unavailable("subagentCancel"))
     }
+    /// Deletes an ephemeral session (such as title generation) when the agent advertises
+    /// `sessionCapabilities.delete`. Returns `Ok(false)` without sending a request otherwise.
+    fn delete_session(&self) -> PortResult<bool> {
+        Ok(false)
+    }
     fn terminate(&self) -> PortResult<()>;
     /// Returns the OS PID of the underlying ACP child process when still managed by this port.
     fn process_id(&self) -> Option<u32> {
@@ -909,6 +914,20 @@ pub struct WorktreeLease {
     pub branch_name: String,
     pub base_branch: Option<String>,
     pub worktree_path: PathBuf,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ArchiveBackupOutcome {
+    Missing,
+    Retained {
+        reason: &'static str,
+        branch_name: Option<String>,
+        backup_commit_created: bool,
+    },
+    ReadyToRemove {
+        branch_name: String,
+        backup_commit_created: bool,
+    },
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -1276,6 +1295,69 @@ pub trait WorktreePort: Send + Sync {
         Err(PortError::capability_unavailable("multiRepoProject"))
     }
     fn release_worktree(&self, lease: &WorktreeLease) -> PortResult<()>;
+    /// Whether `worktree` has an `artifact-cleaned` marker or set-aside local files waiting.
+    fn needs_setup_rerun(&self, _worktree: &Path) -> bool {
+        false
+    }
+    /// Sets aside ignored local files and removes symlinks before a setup rerun.
+    /// Returns `false` when nothing needed to run.
+    fn begin_setup_rerun(&self, _worktree: &Path, _now_ms: u64) -> PortResult<bool> {
+        Ok(false)
+    }
+    /// Restores set-aside local files after a setup rerun; clears the artifact marker only on success.
+    fn finish_setup_rerun(
+        &self,
+        _worktree: &Path,
+        _succeeded: bool,
+        _now_ms: u64,
+    ) -> PortResult<()> {
+        Ok(())
+    }
+    /// Moves set-aside local files (and artifact marker) from an alternate repo-key folder
+    /// (such as TS's `local---<hash>`) into `worktree`'s own sibling folders if absent.
+    fn adopt_held_local_files(
+        &self,
+        _worktree: &Path,
+        _alternate_worktree: &Path,
+    ) -> PortResult<bool> {
+        Ok(false)
+    }
+    /// Verifies containment, repo availability, and named branch, commits any dirty changes
+    /// (keeping repository hooks enabled), and reports whether the worktree is clean and safe to
+    /// remove.
+    fn inspect_and_backup_worktree_for_archive(
+        &self,
+        _worktree: &Path,
+        _session_id: &str,
+    ) -> PortResult<ArchiveBackupOutcome> {
+        Ok(ArchiveBackupOutcome::Retained {
+            reason: "unsupported",
+            branch_name: None,
+            backup_commit_created: false,
+        })
+    }
+    /// Removes an archived session worktree directory after verifying it is still contained,
+    /// clean, and on `expected_branch`, preserving the branch and discarding sibling held/marker
+    /// artifacts.
+    fn remove_archived_worktree(
+        &self,
+        _worktree: &Path,
+        _session_id: &str,
+        _expected_branch: &str,
+    ) -> PortResult<()> {
+        Err(PortError::new(
+            PortErrorKind::CapabilityUnavailable,
+            "Archive worktree removal is not supported by this worktree port",
+        ))
+    }
+    /// Discards sibling `reclaimed/<session_id>*` and `artifact-cleaned/<session_id>` files.
+    fn discard_worktree_local_artifacts(&self, _worktree: &Path) -> PortResult<()> {
+        Ok(())
+    }
+    /// Root directory containing managed `<repo_id>/worktrees/<session_id>` trees, if supported.
+    fn managed_repos_root(&self) -> Option<&Path> {
+        None
+    }
     /// Whether `workdir` has uncommitted or untracked changes that a new fork worktree would not copy.
     fn is_git_workdir_dirty(&self, _workdir: &Path) -> PortResult<bool> {
         Ok(false)

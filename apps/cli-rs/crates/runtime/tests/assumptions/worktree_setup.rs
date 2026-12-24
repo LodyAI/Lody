@@ -666,3 +666,247 @@ async fn an_unapproved_shared_script_does_not_run_in_an_encrypted_workspace() {
         "{meta}"
     );
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn recreating_worktree_adopts_ts_reclaimed_files_and_protects_them_from_setup() {
+    use sha2::{Digest, Sha256};
+
+    let fx = Fixture::new("s-ts-adopt", true);
+    let script = format!(
+        "echo ran >> {}\nprintf 'example' > .env",
+        fx.path("setup.log").display()
+    );
+    fx.seed_local(&script, Vec::new());
+
+    // Place set-aside files under TS's `repos/local---<hash>/reclaimed/<sid>`.
+    let canonical = std::fs::canonicalize(fx.path("project")).expect("canonical project");
+    let raw = canonical.to_string_lossy();
+    let trimmed = raw.trim_end_matches('/');
+    let short = &hex::encode(Sha256::digest(trimmed.as_bytes()))[..12];
+    let ts_repo = fx.path("repos").join(format!("local---{short}"));
+    let ts_held = ts_repo.join("reclaimed").join(&fx.sid);
+    std::fs::create_dir_all(&ts_held).expect("mkdir ts_held");
+    std::fs::write(ts_held.join(".env"), "from-ts").expect("write ts .env");
+    let ts_marker = ts_repo.join("artifact-cleaned").join(&fx.sid);
+    std::fs::create_dir_all(ts_marker.parent().expect("parent")).expect("mkdir ts marker");
+    std::fs::write(&ts_marker, "1\n").expect("write ts marker");
+
+    let acp = Arc::new(ScriptedWorkdirAcpState::default());
+    let runtime = fx.start(&acp, None);
+    fx.send(&runtime, "turn-1");
+    assert_eq!(fx.settled("turn-1").await, "handled", "{:?}", fx.entries());
+    runtime.shutdown().await;
+
+    let project_id = fx
+        .hub
+        .read_session_meta_fields_map(&fx.ws, &fx.sid)
+        .expect("meta")
+        .expect("exists")["project"]["localProjectId"]
+        .as_str()
+        .expect("project id")
+        .to_string();
+    let wt = fx
+        .path("repos")
+        .join(&project_id)
+        .join("worktrees")
+        .join(&fx.sid);
+    assert_eq!(
+        std::fs::read_to_string(wt.join(".env")).expect("env"),
+        "from-ts"
+    );
+    assert!(
+        !ts_held.exists(),
+        "TS held folder must be moved into Rust's folder"
+    );
+    assert!(
+        !ts_marker.exists(),
+        "TS artifact marker must be adopted and cleared"
+    );
+    assert_eq!(fx.log_lines(), 1);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn resumed_session_reruns_setup_on_artifact_marker_and_keeps_local_files() {
+    let fx = Fixture::new("s-rerun-resumed", true);
+    let script = format!(
+        "echo ran >> {}\nprintf 'example' > .env",
+        fx.path("setup.log").display()
+    );
+    fx.seed_local(&script, Vec::new());
+
+    let acp = Arc::new(ScriptedWorkdirAcpState::default());
+    let runtime = fx.start(&acp, None);
+    fx.send(&runtime, "turn-1");
+    assert_eq!(fx.settled("turn-1").await, "handled", "{:?}", fx.entries());
+    assert_eq!(fx.log_lines(), 1);
+
+    let project_id = fx
+        .hub
+        .read_session_meta_fields_map(&fx.ws, &fx.sid)
+        .expect("meta")
+        .expect("exists")["project"]["localProjectId"]
+        .as_str()
+        .expect("project id")
+        .to_string();
+    let wt = fx
+        .path("repos")
+        .join(&project_id)
+        .join("worktrees")
+        .join(&fx.sid);
+    if wt.join(".git").is_dir() {
+        std::fs::write(wt.join(".git/info/exclude"), ".env\n").expect("write exclude");
+    } else {
+        let common = std::fs::read_to_string(wt.join(".git")).expect("gitfile");
+        let gitdir = common
+            .trim()
+            .strip_prefix("gitdir: ")
+            .expect("gitdir prefix");
+        let common_dir = Path::new(gitdir).join("../..");
+        let exclude = common_dir.join("info/exclude");
+        std::fs::create_dir_all(exclude.parent().expect("parent")).expect("info dir");
+        std::fs::write(exclude, ".env\n").expect("write exclude");
+    }
+    std::fs::write(wt.join(".env"), "mine").expect("write user env");
+
+    let marker = fx
+        .path("repos")
+        .join(&project_id)
+        .join("artifact-cleaned")
+        .join(&fx.sid);
+    std::fs::create_dir_all(marker.parent().expect("parent")).expect("mkdir marker");
+    std::fs::write(&marker, "1\n").expect("write marker");
+
+    fx.send(&runtime, "turn-2");
+    assert_eq!(fx.settled("turn-2").await, "handled", "{:?}", fx.entries());
+    runtime.shutdown().await;
+
+    assert_eq!(
+        fx.log_lines(),
+        2,
+        "resumed session must rerun setup after artifact cleanup"
+    );
+    assert_eq!(
+        std::fs::read_to_string(wt.join(".env")).expect("env"),
+        "mine"
+    );
+    assert!(
+        !marker.exists(),
+        "artifact marker must be cleared after success"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn child_session_reruns_setup_on_parent_worktree_artifact_marker_and_coalesces_concurrent_reruns()
+ {
+    let fx = Fixture::new("s-parent-rerun", true);
+    let log = fx.path("setup.log");
+    let script = format!("echo ran >> {}", log.display());
+    fx.seed_local(&script, Vec::new());
+
+    let acp = Arc::new(ScriptedWorkdirAcpState::default());
+    let runtime = fx.start(&acp, None);
+    fx.send(&runtime, "turn-parent-1");
+    assert_eq!(
+        fx.settled("turn-parent-1").await,
+        "handled",
+        "{:?}",
+        fx.entries()
+    );
+    assert_eq!(fx.log_lines(), 1);
+
+    let project_id = fx
+        .hub
+        .read_session_meta_fields_map(&fx.ws, &fx.sid)
+        .expect("meta")
+        .expect("exists")["project"]["localProjectId"]
+        .as_str()
+        .expect("project id")
+        .to_string();
+    let wt = fx
+        .path("repos")
+        .join(&project_id)
+        .join("worktrees")
+        .join(&fx.sid);
+    let marker = fx
+        .path("repos")
+        .join(&project_id)
+        .join("artifact-cleaned")
+        .join(&fx.sid);
+    std::fs::create_dir_all(marker.parent().expect("parent")).expect("mkdir marker");
+    std::fs::write(&marker, "1\n").expect("write marker");
+
+    // Seed two child tabs sharing the parent's worktree and dispatch both simultaneously.
+    let child_a = "s-child-a";
+    let child_b = "s-child-b";
+    for child in [child_a, child_b] {
+        seed_loro_session_and_config(
+            &fx.hub,
+            &fx.ws,
+            MACHINE,
+            child,
+            json!({ "kind": "local", "localProjectId": project_id, "useWorktree": true, "branch": "main" }),
+            vec![("parentSessionId", json!(fx.sid))],
+        );
+        fx.hub
+            .update_loro_session_meta_fields(
+                &fx.ws,
+                child,
+                &BTreeMap::from([("historyBackend".to_string(), json!("loro"))]),
+            )
+            .expect("legacy child");
+    }
+    for (child, tid) in [(child_a, "turn-child-a"), (child_b, "turn-child-b")] {
+        fx.hub
+            .mutate_loro_session_doc(
+                &fx.ws,
+                child,
+                false,
+                &LoroSessionDocMutation::AppendUserTurn {
+                    turn_id: tid.to_string(),
+                    user_id: "u-test".to_string(),
+                    author: None,
+                    status: "pending".to_string(),
+                    text: "hello".to_string(),
+                    items: None,
+                    input_config: json!({
+                        "prompt": "hello",
+                        "cliType": "custom",
+                        "agentType": "ok",
+                        "agentConfigId": "cfg-codex",
+                    }),
+                    timestamp: "2026-12-12T10:00:00.000Z".to_string(),
+                },
+            )
+            .expect("append child turn");
+        runtime.notify_data_plane_room_changed(
+            &fx.ws,
+            &DataPlaneRoom::Doc {
+                doc_id: format!("session-{child}"),
+            },
+        );
+    }
+
+    for (child, tid) in [(child_a, "turn-child-a"), (child_b, "turn-child-b")] {
+        tokio::time::timeout(WAIT, async {
+            loop {
+                if let Ok(Some(entry)) = fx.hub.read_loro_session_history_entry(&fx.ws, child, tid)
+                    && entry.get("status").and_then(Value::as_str) == Some("handled")
+                {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        })
+        .await
+        .unwrap_or_else(|_| panic!("timed out waiting for {child}/{tid}"));
+    }
+    runtime.shutdown().await;
+
+    assert!(wt.is_dir());
+    assert!(!marker.exists(), "artifact marker must be cleared");
+    assert_eq!(
+        fx.log_lines(),
+        2,
+        "concurrent child reruns on the same worktree must execute setup only once"
+    );
+}
