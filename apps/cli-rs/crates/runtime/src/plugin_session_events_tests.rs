@@ -2,22 +2,19 @@
 mod suite {
     use super::super::*;
     use crate::conversation_parity::build_turn_completed_plugin_event;
-    use crate::test_support;
-    use crate::{DaemonDependencies, DaemonRuntime, SystemClock, SystemIdGenerator};
+
+    use crate::{DaemonDependencies, DaemonRuntime};
     use lody_app::SessionId;
     use lody_ports::{
-        ArtifactRegistryPort, AuthMethodDescriptor, BackendNetworkPolicy, BackendPort,
-        BackendProfile, CapabilitySet, ControlPlanePort, DataPlaneSyncPort, EnginePort,
-        LoroMetaSessionInfo, MachineAccessCheck, MachineAccessDecision, MachineId,
-        ManagedArtifactSource, PortError, PortErrorKind, PortResult, ProfileId,
-        SessionMetaSnapshot, StaticMachineIdentity, StorageLeaseMode, UnavailableAutomationSandbox,
-        UnavailableAutomationStore, UnavailableGithubPollerClient, UnavailablePrPollerStore,
-        UnavailablePtyPort, UnavailableScheduleLedger, UnavailableScheduleRepo, UserId,
-        WellKnownDiscoveryDocument, WorkspaceId, WorkspaceSecurityMode,
+        AuthMethodDescriptor, BackendNetworkPolicy, BackendPort, BackendProfile, CapabilitySet,
+        ControlPlanePort, DataPlaneSyncPort, EnginePort, LoroMetaSessionInfo, MachineAccessCheck,
+        MachineAccessDecision, MachineId, ManagedArtifactSource, PortError, PortErrorKind,
+        PortResult, ProfileId, SessionMetaSnapshot, UserId, WellKnownDiscoveryDocument,
+        WorkspaceId, WorkspaceSecurityMode,
     };
     use parking_lot::Mutex;
     use serde_json::{Value, json};
-    use std::collections::BTreeMap;
+
     use std::fs;
     use std::path::{Path, PathBuf};
     use std::process::Command;
@@ -448,37 +445,6 @@ rl.on('line', (line) => {{
         }
     }
 
-    struct PlaintextStubEngine;
-    impl EnginePort for PlaintextStubEngine {
-        fn is_connected(&self) -> bool {
-            true
-        }
-        fn read_workspace_security_mode(
-            &self,
-            _: &WorkspaceId,
-        ) -> PortResult<WorkspaceSecurityMode> {
-            Ok(WorkspaceSecurityMode::Plaintext)
-        }
-        fn read_session_meta(
-            &self,
-            _: &WorkspaceId,
-            _: &SessionId,
-        ) -> PortResult<Option<SessionMetaSnapshot>> {
-            Ok(None)
-        }
-        fn upsert_session_meta(&self, _: &SessionMetaSnapshot) -> PortResult<()> {
-            Ok(())
-        }
-        fn set_message_queue_paused(
-            &self,
-            _: &WorkspaceId,
-            _: &SessionId,
-            _: bool,
-        ) -> PortResult<()> {
-            Ok(())
-        }
-    }
-
     struct StubDataPlane;
     impl DataPlaneSyncPort for StubDataPlane {
         fn export_room_delta(
@@ -529,33 +495,10 @@ rl.on('line', (line) => {{
         });
         let dp = Arc::new(StubDataPlane);
         let mut runtime = DaemonRuntime::new(DaemonDependencies {
-            machine_id: MachineId("m-hook".to_string()),
-            identity: Arc::new(StaticMachineIdentity(MachineId("m-hook".to_string()))),
             default_cwd: dir.path().to_path_buf(),
             shell_command: ("sh".to_string(), vec![]),
-            agent_env_builder: Arc::new(|_| BTreeMap::new()),
-            terminal_env_builder: Arc::new(|_| BTreeMap::new()),
-            storage_lease_mode: StorageLeaseMode::OnlineHost,
-            engine: Arc::new(PlaintextStubEngine),
-            history: Arc::new(test_support::NoopHistory),
-            inbox: Arc::new(test_support::NoopInbox),
-            projects: Arc::new(test_support::NoopProjects),
-            schedule_repo: Arc::new(UnavailableScheduleRepo),
-            schedule_ledger: Arc::new(UnavailableScheduleLedger),
-            automation_store: Arc::new(UnavailableAutomationStore),
-            automation_sandbox: Arc::new(UnavailableAutomationSandbox),
-            pr_poller_store: Arc::new(UnavailablePrPollerStore),
-            github_poller: Arc::new(UnavailableGithubPollerClient),
-            diff_store: Arc::new(test_support::NoopDiff),
-            artifacts: Arc::new(test_support::NoopArtifacts(ManagedArtifactSource::Disabled))
-                as Arc<dyn ArtifactRegistryPort>,
-            acp: Arc::new(test_support::NoopAcp),
-            pty: Arc::new(UnavailablePtyPort),
-            worktree: Arc::new(test_support::NoopWorktree),
             backend: Some(backend),
-            clock: Arc::new(SystemClock::new()),
-            ids: Arc::new(SystemIdGenerator::new()),
-            storage_lease: None,
+            ..crate::test_support::noop_deps(MachineId("m-hook".to_string()))
         })
         .with_data_plane(Arc::clone(&dp) as Arc<dyn DataPlaneSyncPort>);
         runtime.project_catalog_data_dir = Some(dir.path().to_path_buf());
@@ -707,33 +650,10 @@ rl.on('line', (line) => {{
 
     fn build_runtime_for_mode(dir: &Path, mode: WorkspaceSecurityMode) -> DaemonRuntime {
         DaemonRuntime::new(DaemonDependencies {
-            machine_id: MachineId("m-1".to_string()),
-            identity: Arc::new(StaticMachineIdentity(MachineId("m-1".to_string()))),
             default_cwd: dir.to_path_buf(),
             shell_command: ("sh".to_string(), vec![]),
-            agent_env_builder: Arc::new(|_| BTreeMap::new()),
-            terminal_env_builder: Arc::new(|_| BTreeMap::new()),
-            storage_lease_mode: StorageLeaseMode::OnlineHost,
             engine: Arc::new(ModeEngine(mode)),
-            history: Arc::new(test_support::NoopHistory),
-            inbox: Arc::new(test_support::NoopInbox),
-            projects: Arc::new(test_support::NoopProjects),
-            schedule_repo: Arc::new(UnavailableScheduleRepo),
-            schedule_ledger: Arc::new(UnavailableScheduleLedger),
-            automation_store: Arc::new(UnavailableAutomationStore),
-            automation_sandbox: Arc::new(UnavailableAutomationSandbox),
-            pr_poller_store: Arc::new(UnavailablePrPollerStore),
-            github_poller: Arc::new(UnavailableGithubPollerClient),
-            diff_store: Arc::new(test_support::NoopDiff),
-            artifacts: Arc::new(test_support::NoopArtifacts(ManagedArtifactSource::Disabled))
-                as Arc<dyn ArtifactRegistryPort>,
-            acp: Arc::new(test_support::NoopAcp),
-            pty: Arc::new(UnavailablePtyPort),
-            worktree: Arc::new(test_support::NoopWorktree),
-            backend: None,
-            clock: Arc::new(SystemClock::new()),
-            ids: Arc::new(SystemIdGenerator::new()),
-            storage_lease: None,
+            ..crate::test_support::noop_deps(MachineId("m-1".to_string()))
         })
     }
 

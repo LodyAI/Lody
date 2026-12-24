@@ -319,34 +319,18 @@ impl Fixture {
         let mid = MachineId(MID.to_string());
         let runtime = DaemonRuntime::with_settling_timeout(
             DaemonDependencies {
-                machine_id: mid.clone(),
-                identity: Arc::new(StaticMachineIdentity(mid)),
                 default_cwd: home,
-                shell_command: ("/bin/sh".to_string(), Vec::new()),
-                agent_env_builder: Arc::new(|_| BTreeMap::new()),
-                terminal_env_builder: Arc::new(|_| BTreeMap::new()),
-                storage_lease_mode: StorageLeaseMode::OnlineHost,
-                storage_lease: None,
                 engine: Arc::new(RepoEngineClient::new(Arc::clone(&hub))),
                 history: Arc::new(lody_engine::RoostHistoryStore::new(Arc::clone(&hub))),
                 inbox,
                 projects: Arc::new(FlockProjectStore::local(Arc::clone(&hub))),
-                schedule_repo: Arc::new(UnavailableScheduleRepo),
-                schedule_ledger: Arc::new(UnavailableScheduleLedger),
-                automation_store: Arc::new(UnavailableAutomationStore),
-                automation_sandbox: Arc::new(UnavailableAutomationSandbox),
-                pr_poller_store: Arc::new(UnavailablePrPollerStore),
-                github_poller: Arc::new(lody_ports::UnavailableGithubPollerClient),
                 diff_store: Arc::new(RecordingDiff::default()),
                 artifacts: Arc::new(NoArtifacts),
                 acp: Arc::new(ForkAcpLauncher {
                     state: Arc::clone(&acp),
                 }),
-                pty: Arc::new(lody_ports::UnavailablePtyPort),
                 worktree: Arc::new(GitWorktreeManager::new(&repos_root)),
-                backend: None,
-                clock: Arc::new(SystemClock::new()),
-                ids: Arc::new(SystemIdGenerator::new()),
+                ..crate::support::noop_deps(mid.clone())
             },
             Duration::from_millis(40),
         )

@@ -1046,231 +1046,19 @@ fn materialize_effective_turn_attachments_blocking(
 mod upload_attachment_tests {
     use super::*;
     use crate::loro_prompt_blocks::build_loro_prompt_blocks;
+    use crate::test_support::NoopControlPlane;
     use crate::{DaemonDependencies, SystemClock, SystemIdGenerator};
     use lody_app::MachineId;
     use lody_ports::{
-        AcpEventSink, AcpLauncherPort, AcpPromptBlock, AcpSessionPort, AcpSpawnSpec,
-        AdmittedTurnInput, BackendNetworkPolicy, BackendPort, BackendProfile, CapabilitySet,
+        AcpPromptBlock, BackendNetworkPolicy, BackendPort, BackendProfile, CapabilitySet,
         CloudAttachmentUploadPort, ControlPlanePort, DataPlaneDelta, DataPlaneRoom,
-        DataPlaneSyncPort, DataPlaneSyncResult, DiffCaptureScope, DiffStorePort, EnginePort,
-        HistoryPort, HistoryTurnRecord, InboxStorePort, InstalledArtifact, LocalProjectId,
-        LocalProjectRecord, LoroMetaSessionInfo, LoroPendingUserTurn, LoroSessionDocMutation,
-        MachineAccessCheck, MachineAccessDecision, ManagedArtifactSource, PortErrorKind, ProfileId,
-        ProjectStorePort, SessionId, SessionMetaSnapshot, StaticMachineIdentity, StorageLeaseMode,
-        StreamsSyncToken, TurnDiffSummary, TurnId, UnavailableAutomationSandbox,
-        UnavailableAutomationStore, UnavailableGithubPollerClient, UnavailablePrPollerStore,
-        UnavailablePtyPort, UnavailableScheduleLedger, UnavailableScheduleRepo,
-        UploadedSessionFile, UploadedSessionImage, WellKnownDiscoveryDocument, WorkspaceId,
-        WorkspaceSecurityMode, WorktreeLease, WorktreePort,
+        DataPlaneSyncPort, DataPlaneSyncResult, LoroMetaSessionInfo, LoroPendingUserTurn,
+        LoroSessionDocMutation, PortErrorKind, ProfileId, SessionId, UploadedSessionFile,
+        UploadedSessionImage, WellKnownDiscoveryDocument, WorkspaceId,
     };
     use parking_lot::Mutex;
     use serde_json::json;
     use std::collections::BTreeMap;
-
-    struct StubEngine;
-    impl EnginePort for StubEngine {
-        fn is_connected(&self) -> bool {
-            false
-        }
-        fn read_workspace_security_mode(
-            &self,
-            _: &WorkspaceId,
-        ) -> PortResult<WorkspaceSecurityMode> {
-            Ok(WorkspaceSecurityMode::Plaintext)
-        }
-        fn read_session_meta(
-            &self,
-            _: &WorkspaceId,
-            _: &SessionId,
-        ) -> PortResult<Option<SessionMetaSnapshot>> {
-            Ok(None)
-        }
-        fn upsert_session_meta(&self, _: &SessionMetaSnapshot) -> PortResult<()> {
-            Ok(())
-        }
-        fn set_message_queue_paused(
-            &self,
-            _: &WorkspaceId,
-            _: &SessionId,
-            _: bool,
-        ) -> PortResult<()> {
-            Ok(())
-        }
-    }
-
-    struct StubInbox;
-    impl InboxStorePort for StubInbox {
-        fn admit_turn(&self, _: &AdmittedTurnInput) -> PortResult<lody_ports::AdmissionVerdict> {
-            Ok(lody_ports::AdmissionVerdict::Admitted)
-        }
-        fn update_submission_stage(
-            &self,
-            _: &WorkspaceId,
-            _: &SessionId,
-            _: &TurnId,
-            _: lody_ports::SubmissionStage,
-        ) -> PortResult<()> {
-            Ok(())
-        }
-        fn claim_next_runnable(
-            &self,
-            _: &WorkspaceId,
-            _: &SessionId,
-        ) -> PortResult<Option<AdmittedTurnInput>> {
-            Ok(None)
-        }
-        fn record_delegated_result(
-            &self,
-            _: &lody_ports::DelegatedResultRecord,
-        ) -> PortResult<bool> {
-            Ok(true)
-        }
-        fn set_inbox_paused(&self, _: &WorkspaceId, _: &SessionId, _: bool) -> PortResult<()> {
-            Ok(())
-        }
-    }
-
-    struct StubHistory;
-    impl HistoryPort for StubHistory {
-        fn backend_name(&self) -> &'static str {
-            "stub"
-        }
-        fn upsert_turn_record(
-            &self,
-            _: &WorkspaceId,
-            _: &SessionId,
-            _: &HistoryTurnRecord,
-        ) -> PortResult<()> {
-            Ok(())
-        }
-        fn read_session_turns(
-            &self,
-            _: &WorkspaceId,
-            _: &SessionId,
-        ) -> PortResult<Vec<HistoryTurnRecord>> {
-            Ok(Vec::new())
-        }
-        fn is_user_turn_durable(
-            &self,
-            _: &WorkspaceId,
-            _: &SessionId,
-            _: &TurnId,
-        ) -> PortResult<bool> {
-            Ok(true)
-        }
-    }
-
-    struct StubDiff;
-    impl DiffStorePort for StubDiff {
-        fn capture_turn_snapshot(
-            &self,
-            _: &WorkspaceId,
-            sid: &SessionId,
-            tid: &TurnId,
-            _: &Path,
-            _: &DiffCaptureScope,
-            _: i64,
-        ) -> PortResult<TurnDiffSummary> {
-            Ok(TurnDiffSummary {
-                session_id: sid.clone(),
-                turn_id: tid.clone(),
-                files: Vec::new(),
-            })
-        }
-        fn read_turn_diff(
-            &self,
-            _: &WorkspaceId,
-            _: &SessionId,
-            _: &TurnId,
-            _: i64,
-        ) -> PortResult<Option<TurnDiffSummary>> {
-            Ok(None)
-        }
-    }
-
-    struct StubArtifacts(ManagedArtifactSource);
-    impl lody_ports::ArtifactRegistryPort for StubArtifacts {
-        fn source(&self) -> &ManagedArtifactSource {
-            &self.0
-        }
-        fn resolve_acp_launch_spec(
-            &self,
-            cfg: &lody_ports::AgentConfigRecord,
-            cwd: &Path,
-            _: Vec<lody_ports::McpServerMount>,
-        ) -> PortResult<AcpSpawnSpec> {
-            Ok(AcpSpawnSpec {
-                adapter_id: cfg.agent_type.clone(),
-                command: PathBuf::from("true"),
-                args: Vec::new(),
-                env: BTreeMap::new(),
-                cwd: cwd.to_path_buf(),
-                mcp_mounts: Vec::new(),
-                resume_session_id: None,
-                session_config: None,
-            })
-        }
-        fn ensure_installed(&self, _: &str, _: &str) -> PortResult<InstalledArtifact> {
-            Err(PortError::new(PortErrorKind::Unavailable, "stub"))
-        }
-    }
-
-    struct StubLauncher;
-    impl AcpLauncherPort for StubLauncher {
-        fn max_concurrent_starts(&self) -> usize {
-            2
-        }
-        fn launch_session(
-            &self,
-            _: &AcpSpawnSpec,
-            _: Arc<dyn AcpEventSink>,
-        ) -> PortResult<Box<dyn AcpSessionPort>> {
-            Err(PortError::new(PortErrorKind::Unavailable, "stub"))
-        }
-    }
-
-    struct StubProjects;
-    impl ProjectStorePort for StubProjects {
-        fn register_project(&self, name: &str, root: &Path) -> PortResult<LocalProjectRecord> {
-            Ok(LocalProjectRecord {
-                project_id: LocalProjectId("p1".to_string()),
-                name: name.to_string(),
-                root_path: root.to_path_buf(),
-                git_summary: None,
-            })
-        }
-        fn get_project(&self, _: &LocalProjectId) -> PortResult<Option<LocalProjectRecord>> {
-            Ok(None)
-        }
-        fn list_projects(&self) -> PortResult<Vec<LocalProjectRecord>> {
-            Ok(Vec::new())
-        }
-    }
-
-    struct StubWorktree;
-    impl WorktreePort for StubWorktree {
-        fn supports_git_worktree(&self) -> bool {
-            false
-        }
-        fn acquire_worktree(
-            &self,
-            pid: &LocalProjectId,
-            root: &Path,
-            sid: &SessionId,
-            base_branch: Option<&str>,
-        ) -> PortResult<WorktreeLease> {
-            Ok(WorktreeLease {
-                project_id: pid.clone(),
-                session_id: sid.clone(),
-                worktree_path: root.to_path_buf(),
-                branch_name: format!("branch-{}", sid.0),
-                base_branch: base_branch.map(ToOwned::to_owned),
-            })
-        }
-        fn release_worktree(&self, _: &WorktreeLease) -> PortResult<()> {
-            Ok(())
-        }
-    }
 
     struct RecordingDataPlane {
         mutations: Mutex<Vec<LoroSessionDocMutation>>,
@@ -1388,40 +1176,9 @@ mod upload_attachment_tests {
         }
     }
 
-    struct StubControlPlane;
-    impl ControlPlanePort for StubControlPlane {
-        fn verify_machine_access(
-            &self,
-            _: &MachineAccessCheck,
-        ) -> PortResult<MachineAccessDecision> {
-            Ok(MachineAccessDecision::Allowed)
-        }
-        fn verify_delegated_machine_access(
-            &self,
-            _: &MachineAccessCheck,
-        ) -> PortResult<MachineAccessDecision> {
-            Ok(MachineAccessDecision::Allowed)
-        }
-        fn register_machine(&self, _: &WorkspaceId, _: &MachineId) -> PortResult<()> {
-            Ok(())
-        }
-        fn mint_streams_sync_token(&self, _: &WorkspaceId) -> PortResult<StreamsSyncToken> {
-            Err(PortError::capability_unavailable("stub"))
-        }
-        fn verify_session_history_read(
-            &self,
-            _: &WorkspaceId,
-            _: &MachineId,
-            _: &SessionId,
-            _: &str,
-        ) -> PortResult<bool> {
-            Ok(true)
-        }
-    }
-
     struct StubBackend {
         profile: BackendProfile,
-        control: StubControlPlane,
+        control: NoopControlPlane,
         uploader: StubCloudUploader,
     }
 
@@ -1476,7 +1233,7 @@ mod upload_attachment_tests {
                 },
                 network: BackendNetworkPolicy::default(),
             },
-            control: StubControlPlane,
+            control: NoopControlPlane,
             uploader: StubCloudUploader {
                 file_bytes: cloud_file.clone(),
                 image_bytes: cloud_png.clone(),
@@ -1484,32 +1241,11 @@ mod upload_attachment_tests {
         });
         let mid = MachineId("m-local".to_string());
         let deps = Arc::new(DaemonDependencies {
-            machine_id: mid.clone(),
-            identity: Arc::new(StaticMachineIdentity(mid)),
             default_cwd: dir.path().to_path_buf(),
-            shell_command: ("/bin/sh".to_string(), Vec::new()),
-            agent_env_builder: Arc::new(|_| BTreeMap::new()),
-            terminal_env_builder: Arc::new(|_| BTreeMap::new()),
-            storage_lease_mode: StorageLeaseMode::OnlineHost,
-            storage_lease: None,
-            engine: Arc::new(StubEngine),
-            history: Arc::new(StubHistory),
-            inbox: Arc::new(StubInbox),
-            projects: Arc::new(StubProjects),
-            schedule_repo: Arc::new(UnavailableScheduleRepo),
-            schedule_ledger: Arc::new(UnavailableScheduleLedger),
-            automation_store: Arc::new(UnavailableAutomationStore),
-            automation_sandbox: Arc::new(UnavailableAutomationSandbox),
-            pr_poller_store: Arc::new(UnavailablePrPollerStore),
-            github_poller: Arc::new(UnavailableGithubPollerClient),
-            diff_store: Arc::new(StubDiff),
-            artifacts: Arc::new(StubArtifacts(ManagedArtifactSource::Disabled)),
-            acp: Arc::new(StubLauncher),
-            pty: Arc::new(UnavailablePtyPort),
-            worktree: Arc::new(StubWorktree),
             backend: Some(backend),
             clock,
             ids,
+            ..crate::test_support::noop_deps(mid.clone())
         });
 
         let ws = WorkspaceId("ws-cloud".to_string());
@@ -1704,32 +1440,10 @@ mod upload_attachment_tests {
                 Arc::clone(&ids),
             ));
         let deps = Arc::new(DaemonDependencies {
-            machine_id: mid.clone(),
-            identity: Arc::new(StaticMachineIdentity(mid)),
             default_cwd: dir.path().to_path_buf(),
-            shell_command: ("/bin/sh".to_string(), Vec::new()),
-            agent_env_builder: Arc::new(|_| BTreeMap::new()),
-            terminal_env_builder: Arc::new(|_| BTreeMap::new()),
-            storage_lease_mode: StorageLeaseMode::OnlineHost,
-            storage_lease: None,
-            engine: Arc::new(StubEngine),
-            history: Arc::new(StubHistory),
-            inbox: Arc::new(StubInbox),
-            projects: Arc::new(StubProjects),
-            schedule_repo: Arc::new(UnavailableScheduleRepo),
-            schedule_ledger: Arc::new(UnavailableScheduleLedger),
-            automation_store: Arc::new(UnavailableAutomationStore),
-            automation_sandbox: Arc::new(UnavailableAutomationSandbox),
-            pr_poller_store: Arc::new(UnavailablePrPollerStore),
-            github_poller: Arc::new(UnavailableGithubPollerClient),
-            diff_store: Arc::new(StubDiff),
-            artifacts: Arc::new(StubArtifacts(ManagedArtifactSource::Disabled)),
-            acp: Arc::new(StubLauncher),
-            pty: Arc::new(UnavailablePtyPort),
-            worktree: Arc::new(StubWorktree),
-            backend: None,
             clock,
             ids,
+            ..crate::test_support::noop_deps(mid.clone())
         });
 
         let file_bytes = b"decrypted E2EE file payload".to_vec();
@@ -1859,29 +1573,7 @@ mod upload_attachment_tests {
                 Arc::clone(&ids),
             ));
         let deps = Arc::new(DaemonDependencies {
-            machine_id: mid.clone(),
-            identity: Arc::new(StaticMachineIdentity(mid)),
             default_cwd: dir.path().to_path_buf(),
-            shell_command: ("/bin/sh".to_string(), Vec::new()),
-            agent_env_builder: Arc::new(|_| BTreeMap::new()),
-            terminal_env_builder: Arc::new(|_| BTreeMap::new()),
-            storage_lease_mode: StorageLeaseMode::OnlineHost,
-            storage_lease: None,
-            engine: Arc::new(StubEngine),
-            history: Arc::new(StubHistory),
-            inbox: Arc::new(StubInbox),
-            projects: Arc::new(StubProjects),
-            schedule_repo: Arc::new(UnavailableScheduleRepo),
-            schedule_ledger: Arc::new(UnavailableScheduleLedger),
-            automation_store: Arc::new(UnavailableAutomationStore),
-            automation_sandbox: Arc::new(UnavailableAutomationSandbox),
-            pr_poller_store: Arc::new(UnavailablePrPollerStore),
-            github_poller: Arc::new(UnavailableGithubPollerClient),
-            diff_store: Arc::new(StubDiff),
-            artifacts: Arc::new(StubArtifacts(ManagedArtifactSource::Disabled)),
-            acp: Arc::new(StubLauncher),
-            pty: Arc::new(UnavailablePtyPort),
-            worktree: Arc::new(StubWorktree),
             backend: Some(Arc::new(StubBackend {
                 profile: BackendProfile {
                     profile_id: ProfileId("prof-remote-img".to_string()),
@@ -1902,7 +1594,7 @@ mod upload_attachment_tests {
                     },
                     network: BackendNetworkPolicy::default(),
                 },
-                control: StubControlPlane,
+                control: NoopControlPlane,
                 uploader: StubCloudUploader {
                     file_bytes: Vec::new(),
                     image_bytes: png_bytes.clone(),
@@ -1910,6 +1602,7 @@ mod upload_attachment_tests {
             })),
             clock,
             ids,
+            ..crate::test_support::noop_deps(mid.clone())
         });
         let turn = lody_ports::LoroPendingUserTurn {
             turn_id: "u-remote-img".to_string(),

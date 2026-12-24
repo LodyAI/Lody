@@ -933,12 +933,9 @@ fn grok_and_minimax_profile_env_isolation_and_runtime_locator_restore() {
 
 #[tokio::test]
 async fn synced_start_resume_and_fork_isolate_env_and_hold_live_lease_until_exit() {
-    use crate::test_support::{
-        NoopArtifacts, NoopDiff, NoopHistory, NoopInbox, NoopProjects, NoopWorktree,
-    };
     use lody_ports::{
         AcpEventSink, AcpForkRequest, AcpLauncherPort, AcpSessionPort, AcpSpawnSpec,
-        ManagedArtifactSource, PermissionDecision, SteerVerdict,
+        PermissionDecision, SteerVerdict,
     };
     use parking_lot::Mutex;
     use std::sync::Arc;
@@ -1041,8 +1038,6 @@ async fn synced_start_resume_and_fork_isolate_env_and_hold_live_lease_until_exit
         lody_engine::LoroEngineHub::open_dir(tmp.path().join("engine").as_path(), mid.clone())
             .expect("open hub");
     let deps = crate::DaemonDependencies {
-        machine_id: mid.clone(),
-        identity: Arc::new(lody_ports::StaticMachineIdentity(mid)),
         default_cwd: tmp.path().to_path_buf(),
         shell_command: ("sh".to_string(), Vec::new()),
         agent_env_builder: Arc::new(|_| {
@@ -1058,27 +1053,9 @@ async fn synced_start_resume_and_fork_isolate_env_and_hold_live_lease_until_exit
                 ),
             ])
         }),
-        terminal_env_builder: Arc::new(|_| BTreeMap::new()),
-        storage_lease_mode: lody_ports::StorageLeaseMode::OnlineHost,
         engine: Arc::new(lody_engine::RepoEngineClient::new(hub)),
-        history: Arc::new(NoopHistory),
-        inbox: Arc::new(NoopInbox),
-        projects: Arc::new(NoopProjects),
-        schedule_repo: Arc::new(lody_ports::UnavailableScheduleRepo),
-        schedule_ledger: Arc::new(lody_ports::UnavailableScheduleLedger),
-        automation_store: Arc::new(lody_ports::UnavailableAutomationStore),
-        automation_sandbox: Arc::new(lody_ports::UnavailableAutomationSandbox),
-        pr_poller_store: Arc::new(lody_ports::UnavailablePrPollerStore),
-        github_poller: Arc::new(lody_ports::UnavailableGithubPollerClient),
-        diff_store: Arc::new(NoopDiff),
-        artifacts: Arc::new(NoopArtifacts(ManagedArtifactSource::Disabled)),
         acp: Arc::clone(&acp) as Arc<dyn AcpLauncherPort>,
-        pty: Arc::new(lody_ports::UnavailablePtyPort),
-        worktree: Arc::new(NoopWorktree),
-        backend: None,
-        clock: Arc::new(crate::SystemClock::new()),
-        ids: Arc::new(crate::SystemIdGenerator::new()),
-        storage_lease: None,
+        ..crate::test_support::noop_deps(mid.clone())
     };
 
     // 1. Spawn a real short-lived child (`sleep`) to simulate a live agent holding a lease.
@@ -1237,13 +1214,11 @@ async fn synced_start_resume_and_fork_isolate_env_and_hold_live_lease_until_exit
 
 #[test]
 fn rpc_authenticate_works_for_bound_provider_with_host_env() {
-    use crate::test_support::{NoopDiff, NoopHistory, NoopInbox, NoopProjects, NoopWorktree};
     use lody_engine::LoroEngineHub;
     use lody_ports::{
         AcpAuthenticateOutcome, AcpAuthenticateRequest, AcpAuthenticationProgress,
-        AcpBinaryProgress, AcpCapabilityRefreshOutcome, AcpLauncherPort, AcpSessionPort,
-        AcpSpawnSpec, ArtifactRegistryPort, DataPlaneSyncPort, InstalledArtifact, MachineId,
-        ManagedArtifactSource, WorkspaceId,
+        AcpBinaryProgress, AcpCapabilityRefreshOutcome, AcpSpawnSpec, ArtifactRegistryPort,
+        DataPlaneSyncPort, InstalledArtifact, MachineId, ManagedArtifactSource, WorkspaceId,
     };
     use parking_lot::Mutex;
     use std::sync::Arc;
@@ -1326,20 +1301,6 @@ fn rpc_authenticate_works_for_bound_provider_with_host_env() {
         }
     }
 
-    struct DummyAcp;
-    impl AcpLauncherPort for DummyAcp {
-        fn max_concurrent_starts(&self) -> usize {
-            1
-        }
-        fn launch_session(
-            &self,
-            _: &AcpSpawnSpec,
-            _: Arc<dyn lody_ports::AcpEventSink>,
-        ) -> PortResult<Box<dyn AcpSessionPort>> {
-            Err(PortError::new(PortErrorKind::Unavailable, "noop"))
-        }
-    }
-
     let tmp = TempDir::new().expect("tempdir");
     let data_dir = tmp.path().join("data");
     let ws = WorkspaceId("ws-ordinary".to_string());
@@ -1375,32 +1336,11 @@ fn rpc_authenticate_works_for_bound_provider_with_host_env() {
         seen_claude_config_dir: Mutex::new(None),
     });
     let deps = crate::DaemonDependencies {
-        machine_id: mid.clone(),
-        identity: Arc::new(lody_ports::StaticMachineIdentity(mid)),
         default_cwd: tmp.path().to_path_buf(),
         shell_command: ("sh".to_string(), Vec::new()),
-        agent_env_builder: Arc::new(|_| BTreeMap::new()),
-        terminal_env_builder: Arc::new(|_| BTreeMap::new()),
-        storage_lease_mode: lody_ports::StorageLeaseMode::OnlineHost,
         engine: Arc::new(lody_engine::RepoEngineClient::new(Arc::clone(&hub))),
-        history: Arc::new(NoopHistory),
-        inbox: Arc::new(NoopInbox),
-        projects: Arc::new(NoopProjects),
-        schedule_repo: Arc::new(lody_ports::UnavailableScheduleRepo),
-        schedule_ledger: Arc::new(lody_ports::UnavailableScheduleLedger),
-        automation_store: Arc::new(lody_ports::UnavailableAutomationStore),
-        automation_sandbox: Arc::new(lody_ports::UnavailableAutomationSandbox),
-        pr_poller_store: Arc::new(lody_ports::UnavailablePrPollerStore),
-        github_poller: Arc::new(lody_ports::UnavailableGithubPollerClient),
-        diff_store: Arc::new(NoopDiff),
         artifacts: Arc::clone(&artifacts) as Arc<dyn ArtifactRegistryPort>,
-        acp: Arc::new(DummyAcp),
-        pty: Arc::new(lody_ports::UnavailablePtyPort),
-        worktree: Arc::new(NoopWorktree),
-        backend: None,
-        clock: Arc::new(crate::SystemClock::new()),
-        ids: Arc::new(crate::SystemIdGenerator::new()),
-        storage_lease: None,
+        ..crate::test_support::noop_deps(mid.clone())
     };
     let mut rt = crate::DaemonRuntime::new(deps).with_data_plane(hub as Arc<dyn DataPlaneSyncPort>);
     rt.project_catalog_data_dir = Some(data_dir.clone());
@@ -1662,13 +1602,10 @@ fn remove_with_logout_fails_closed_when_home_removal_fails() {
 
 #[tokio::test]
 async fn switching_providers_on_existing_session_slot_succeeds() {
-    use crate::test_support::{
-        NoopAcp, NoopArtifacts, NoopDiff, NoopHistory, NoopInbox, NoopProjects, NoopWorktree,
-    };
     use lody_engine::LoroEngineHub;
     use lody_ports::{
         DataPlaneRoom, DataPlaneSyncPort, LoroMetaSessionInfo, LoroPendingUserTurn, MachineId,
-        ManagedArtifactSource, WorkspaceId,
+        WorkspaceId,
     };
     use parking_lot::Mutex;
     use std::sync::Arc;
@@ -1739,32 +1676,10 @@ async fn switching_providers_on_existing_session_slot_succeeds() {
     .expect("seed providers");
 
     let deps = Arc::new(crate::DaemonDependencies {
-        machine_id: mid.clone(),
-        identity: Arc::new(lody_ports::StaticMachineIdentity(mid.clone())),
         default_cwd: workdir.clone(),
         shell_command: ("sh".to_string(), Vec::new()),
-        agent_env_builder: Arc::new(|_| BTreeMap::new()),
-        terminal_env_builder: Arc::new(|_| BTreeMap::new()),
-        storage_lease_mode: lody_ports::StorageLeaseMode::OnlineHost,
         engine: Arc::new(lody_engine::RepoEngineClient::new(Arc::clone(&hub))),
-        history: Arc::new(NoopHistory),
-        inbox: Arc::new(NoopInbox),
-        projects: Arc::new(NoopProjects),
-        schedule_repo: Arc::new(lody_ports::UnavailableScheduleRepo),
-        schedule_ledger: Arc::new(lody_ports::UnavailableScheduleLedger),
-        automation_store: Arc::new(lody_ports::UnavailableAutomationStore),
-        automation_sandbox: Arc::new(lody_ports::UnavailableAutomationSandbox),
-        pr_poller_store: Arc::new(lody_ports::UnavailablePrPollerStore),
-        github_poller: Arc::new(lody_ports::UnavailableGithubPollerClient),
-        diff_store: Arc::new(NoopDiff),
-        artifacts: Arc::new(NoopArtifacts(ManagedArtifactSource::Disabled)),
-        acp: Arc::new(NoopAcp),
-        pty: Arc::new(lody_ports::UnavailablePtyPort),
-        worktree: Arc::new(NoopWorktree),
-        backend: None,
-        clock: Arc::new(crate::SystemClock::new()),
-        ids: Arc::new(crate::SystemIdGenerator::new()),
-        storage_lease: None,
+        ..crate::test_support::noop_deps(mid.clone())
     });
     let dp: Arc<dyn DataPlaneSyncPort> = hub;
     let slot = Arc::new(Mutex::new(crate::kernel_action_exec::SessionSlot::new(
@@ -2113,9 +2028,7 @@ async fn codex_broker_close_cancels_inflight_upstream_promptly() {
 
 #[tokio::test]
 async fn codex_api_key_auth_rejects_401_and_preserves_old_key_then_saves_on_success() {
-    use crate::test_support::{
-        NoopAcp, NoopArtifacts, NoopDiff, NoopHistory, NoopInbox, NoopProjects, NoopWorktree,
-    };
+    use crate::test_support::NoopArtifacts;
     use std::sync::Arc;
     use std::sync::atomic::{AtomicBool, Ordering};
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -2251,34 +2164,13 @@ async fn codex_api_key_auth_rejects_401_and_preserves_old_key_then_saves_on_succ
         lody_engine::LoroEngineHub::open_dir(tmp.path().join("engine").as_path(), mid.clone())
             .expect("open hub");
     let deps = crate::DaemonDependencies {
-        machine_id: mid.clone(),
-        identity: Arc::new(lody_ports::StaticMachineIdentity(mid)),
         default_cwd: tmp.path().to_path_buf(),
         shell_command: ("sh".to_string(), Vec::new()),
-        agent_env_builder: Arc::new(|_| BTreeMap::new()),
-        terminal_env_builder: Arc::new(|_| BTreeMap::new()),
-        storage_lease_mode: lody_ports::StorageLeaseMode::OnlineHost,
         engine: Arc::new(lody_engine::RepoEngineClient::new(hub)),
-        history: Arc::new(NoopHistory),
-        inbox: Arc::new(NoopInbox),
-        projects: Arc::new(NoopProjects),
-        schedule_repo: Arc::new(lody_ports::UnavailableScheduleRepo),
-        schedule_ledger: Arc::new(lody_ports::UnavailableScheduleLedger),
-        automation_store: Arc::new(lody_ports::UnavailableAutomationStore),
-        automation_sandbox: Arc::new(lody_ports::UnavailableAutomationSandbox),
-        pr_poller_store: Arc::new(lody_ports::UnavailablePrPollerStore),
-        github_poller: Arc::new(lody_ports::UnavailableGithubPollerClient),
-        diff_store: Arc::new(NoopDiff),
         artifacts: Arc::new(SucceedingProbeArtifacts(
             lody_ports::ManagedArtifactSource::Disabled,
         )),
-        acp: Arc::new(NoopAcp),
-        pty: Arc::new(lody_ports::UnavailablePtyPort),
-        worktree: Arc::new(NoopWorktree),
-        backend: None,
-        clock: Arc::new(crate::SystemClock::new()),
-        ids: Arc::new(crate::SystemIdGenerator::new()),
-        storage_lease: None,
+        ..crate::test_support::noop_deps(mid.clone())
     };
     let mut runtime = crate::DaemonRuntime::new(deps);
     runtime.project_catalog_data_dir = Some(data_dir.clone());
@@ -2345,9 +2237,6 @@ async fn codex_api_key_auth_rejects_401_and_preserves_old_key_then_saves_on_succ
 
 #[test]
 fn history_import_uses_bound_account_home_and_never_sees_default_home() {
-    use crate::test_support::{
-        NoopArtifacts, NoopDiff, NoopHistory, NoopInbox, NoopProjects, NoopWorktree,
-    };
     use lody_ports::{
         AcpEventSink, AcpLauncherPort, AcpProtocolVersion, AcpSessionPort, AcpSpawnSpec,
         AgentHistoryListQuery, AgentHistoryReplay, AgentHistorySession, DataPlaneRoom,
@@ -2587,8 +2476,6 @@ fn history_import_uses_bound_account_home_and_never_sees_default_home() {
         codex_bound_home: codex_profile.home_string(),
     });
     let deps = crate::DaemonDependencies {
-        machine_id: mid.clone(),
-        identity: Arc::new(lody_ports::StaticMachineIdentity(mid)),
         default_cwd: project_root,
         shell_command: ("sh".to_string(), Vec::new()),
         agent_env_builder: Arc::new(|_| {
@@ -2598,27 +2485,9 @@ fn history_import_uses_bound_account_home_and_never_sees_default_home() {
                 ("OPENAI_API_KEY".to_string(), "sk-openai-leak".to_string()),
             ])
         }),
-        terminal_env_builder: Arc::new(|_| BTreeMap::new()),
-        storage_lease_mode: lody_ports::StorageLeaseMode::OnlineHost,
         engine: Arc::new(lody_engine::RepoEngineClient::new(Arc::clone(&hub))),
-        history: Arc::new(NoopHistory),
-        inbox: Arc::new(NoopInbox),
-        projects: Arc::new(NoopProjects),
-        schedule_repo: Arc::new(lody_ports::UnavailableScheduleRepo),
-        schedule_ledger: Arc::new(lody_ports::UnavailableScheduleLedger),
-        automation_store: Arc::new(lody_ports::UnavailableAutomationStore),
-        automation_sandbox: Arc::new(lody_ports::UnavailableAutomationSandbox),
-        pr_poller_store: Arc::new(lody_ports::UnavailablePrPollerStore),
-        github_poller: Arc::new(lody_ports::UnavailableGithubPollerClient),
-        diff_store: Arc::new(NoopDiff),
-        artifacts: Arc::new(NoopArtifacts(lody_ports::ManagedArtifactSource::Disabled)),
         acp,
-        pty: Arc::new(lody_ports::UnavailablePtyPort),
-        worktree: Arc::new(NoopWorktree),
-        backend: None,
-        clock: Arc::new(crate::SystemClock::new()),
-        ids: Arc::new(crate::SystemIdGenerator::new()),
-        storage_lease: None,
+        ..crate::test_support::noop_deps(mid.clone())
     };
     let mut runtime = crate::DaemonRuntime::new(deps);
     runtime.project_catalog_data_dir = Some(data_dir);

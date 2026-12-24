@@ -1,22 +1,27 @@
 #![forbid(unsafe_code)]
 
+mod support;
+
+use crate::support::DummyProjects;
+use crate::support::DummyWorktree;
+use crate::support::NoopDiff;
+use crate::support::RecordingAcpLauncher;
+use crate::support::StaticBackend;
 use base64::{Engine as _, engine::general_purpose::STANDARD};
 use flock::{Flock, FormatConfig};
-use lody_agent::{ManagedArtifactInstaller, StdioAcpLauncher};
+use lody_agent::ManagedArtifactInstaller;
 use lody_app::{AppCommand, AppResponse};
 use lody_engine::{EngineScheduleRepo, LoroEngineHub, RepoEngineClient, RoostHistoryStore};
 use lody_ports::{
-    AcpEventSink, AcpLauncherPort, AcpSessionPort, AcpSpawnSpec, AuthMethodDescriptor,
-    BackendNetworkPolicy, BackendPort, BackendProfile, CapabilitySet, ControlPlanePort,
-    DataPlaneDelta, DataPlaneRoom, DataPlaneSyncPort, DiffCaptureScope, DiffStorePort, EnginePort,
-    LocalProjectId, LocalProjectRecord, MachineAccessCheck, MachineAccessDecision, MachineId,
-    ManagedArtifactSource, PortError, PortErrorKind, PortResult, ProfileId, ProjectStorePort,
-    ScheduleCursorRecord, ScheduleLedgerPort, ScheduleLedgerRunRecord, ScheduleRepoPort,
-    ScheduleRunState, SequentialIdGenerator, SessionId, StaticMachineIdentity, StorageLeaseMode,
-    StreamsSyncToken, TurnDiffSummary, TurnId, UnavailableAutomationSandbox,
+    AcpLauncherPort, AuthMethodDescriptor, BackendNetworkPolicy, BackendPort, BackendProfile,
+    CapabilitySet, ControlPlanePort, DataPlaneDelta, DataPlaneRoom, DataPlaneSyncPort, EnginePort,
+    MachineAccessCheck, MachineAccessDecision, MachineId, ManagedArtifactSource, PortError,
+    PortErrorKind, PortResult, ProfileId, ScheduleCursorRecord, ScheduleLedgerPort,
+    ScheduleLedgerRunRecord, ScheduleRepoPort, ScheduleRunState, SequentialIdGenerator, SessionId,
+    StaticMachineIdentity, StorageLeaseMode, StreamsSyncToken, UnavailableAutomationSandbox,
     UnavailableAutomationStore, UnavailableGithubPollerClient, UnavailablePrPollerStore,
     UnavailablePtyPort, UserId, VerifiedPrincipal, VirtualClock, WellKnownDiscoveryDocument,
-    WorkspaceId, WorktreeLease, WorktreePort,
+    WorkspaceId,
 };
 use lody_runtime::{DaemonDependencies, DaemonRuntime};
 use lody_scripted_acp::RecordedAcpEvent;
@@ -29,7 +34,7 @@ use std::collections::{BTreeMap, HashMap};
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Command;
-use std::sync::{Arc, Mutex, OnceLock};
+use std::sync::{Arc, OnceLock};
 use std::time::Duration;
 
 /// Reopens a data directory whose previous engine was just dropped. The directory lock is released
@@ -216,108 +221,29 @@ fn import_flock_entries(
         .unwrap();
 }
 
-struct RecordingAcpLauncher {
-    inner: StdioAcpLauncher,
-    launches: Mutex<Vec<AcpSpawnSpec>>,
-}
-
-impl RecordingAcpLauncher {
-    fn new() -> Self {
-        Self {
-            inner: StdioAcpLauncher::new(2),
-            launches: Mutex::new(Vec::new()),
-        }
-    }
-
-    fn launches(&self) -> Vec<AcpSpawnSpec> {
-        self.launches.lock().unwrap().clone()
-    }
-}
-
-impl AcpLauncherPort for RecordingAcpLauncher {
-    fn max_concurrent_starts(&self) -> usize {
-        self.inner.max_concurrent_starts()
-    }
-
-    fn launch_session(
-        &self,
-        spec: &AcpSpawnSpec,
-        sink: Arc<dyn AcpEventSink>,
-    ) -> PortResult<Box<dyn AcpSessionPort>> {
-        self.launches.lock().unwrap().push(spec.clone());
-        self.inner.launch_session(spec, sink)
-    }
-}
-
-struct DummyProjects;
-impl ProjectStorePort for DummyProjects {
-    fn register_project(&self, name: &str, root: &Path) -> PortResult<LocalProjectRecord> {
-        Ok(LocalProjectRecord {
-            project_id: LocalProjectId("p_unused".to_string()),
-            name: name.to_string(),
-            root_path: root.to_path_buf(),
-            git_summary: None,
-        })
-    }
-    fn get_project(&self, _: &LocalProjectId) -> PortResult<Option<LocalProjectRecord>> {
-        Ok(None)
-    }
-    fn list_projects(&self) -> PortResult<Vec<LocalProjectRecord>> {
-        Ok(Vec::new())
-    }
-}
-
-struct DummyDiff;
-impl DiffStorePort for DummyDiff {
-    fn capture_turn_snapshot(
-        &self,
-        _: &WorkspaceId,
-        sid: &SessionId,
-        tid: &TurnId,
-        _: &Path,
-        _: &DiffCaptureScope,
-        _: i64,
-    ) -> PortResult<TurnDiffSummary> {
-        Ok(TurnDiffSummary {
-            session_id: sid.clone(),
-            turn_id: tid.clone(),
-            files: Vec::new(),
-        })
-    }
-    fn read_turn_diff(
-        &self,
-        _: &WorkspaceId,
-        _: &SessionId,
-        _: &TurnId,
-        _: i64,
-    ) -> PortResult<Option<TurnDiffSummary>> {
-        Ok(None)
-    }
-}
-
-struct DummyWorktree;
-impl WorktreePort for DummyWorktree {
-    fn supports_git_worktree(&self) -> bool {
-        false
-    }
-    fn acquire_worktree(
-        &self,
-        pid: &LocalProjectId,
-        root: &Path,
-        sid: &SessionId,
-        base_branch: Option<&str>,
-    ) -> PortResult<WorktreeLease> {
-        Ok(WorktreeLease {
-            project_id: pid.clone(),
-            session_id: sid.clone(),
-            worktree_path: root.to_path_buf(),
-            branch_name: format!("branch-{}", sid.0),
-            base_branch: base_branch.map(ToOwned::to_owned),
-        })
-    }
-    fn release_worktree(&self, _: &WorktreeLease) -> PortResult<()> {
-        Ok(())
-    }
+fn dummy_backend() -> Arc<StaticBackend<DummyControlPlane>> {
+    Arc::new(StaticBackend {
+        profile: BackendProfile {
+            profile_id: ProfileId("prof_test".to_string()),
+            server_origin: "https://cloud.example.test".to_string(),
+            discovery: WellKnownDiscoveryDocument {
+                schema_version: 1,
+                instance_id: "inst_test".to_string(),
+                control_api_url: "https://cloud.example.test".to_string(),
+                auth_issuer_url: "https://cloud.example.test/auth".to_string(),
+                site_origin: None,
+                auth_methods: vec![AuthMethodDescriptor::PersonalAccessToken],
+                streams_sync_url: Some("https://streams.example.test".to_string()),
+                blob_service_url: None,
+                artifact_mirror_url: None,
+                preview_tunnel_url: None,
+                iroh_relays: None,
+                capabilities: CapabilitySet::default(),
+            },
+            network: BackendNetworkPolicy::default(),
+        },
+        cp: Arc::new(DummyControlPlane),
+    })
 }
 
 struct DummyControlPlane;
@@ -345,47 +271,6 @@ impl ControlPlanePort for DummyControlPlane {
         _token: &str,
     ) -> PortResult<bool> {
         Ok(true)
-    }
-}
-
-struct DummyBackend {
-    profile: BackendProfile,
-    cp: Arc<DummyControlPlane>,
-}
-
-impl DummyBackend {
-    fn new() -> Arc<Self> {
-        Arc::new(Self {
-            profile: BackendProfile {
-                profile_id: ProfileId("prof_test".to_string()),
-                server_origin: "https://cloud.example.test".to_string(),
-                discovery: WellKnownDiscoveryDocument {
-                    schema_version: 1,
-                    instance_id: "inst_test".to_string(),
-                    control_api_url: "https://cloud.example.test".to_string(),
-                    auth_issuer_url: "https://cloud.example.test/auth".to_string(),
-                    site_origin: None,
-                    auth_methods: vec![AuthMethodDescriptor::PersonalAccessToken],
-                    streams_sync_url: Some("https://streams.example.test".to_string()),
-                    blob_service_url: None,
-                    artifact_mirror_url: None,
-                    preview_tunnel_url: None,
-                    iroh_relays: None,
-                    capabilities: CapabilitySet::default(),
-                },
-                network: BackendNetworkPolicy::default(),
-            },
-            cp: Arc::new(DummyControlPlane),
-        })
-    }
-}
-
-impl BackendPort for DummyBackend {
-    fn profile(&self) -> &BackendProfile {
-        &self.profile
-    }
-    fn control_plane(&self) -> &dyn ControlPlanePort {
-        self.cp.as_ref()
     }
 }
 
@@ -558,7 +443,7 @@ impl FixtureEnv {
                 automation_sandbox: Arc::new(UnavailableAutomationSandbox),
                 pr_poller_store: Arc::new(UnavailablePrPollerStore),
                 github_poller: Arc::new(UnavailableGithubPollerClient),
-                diff_store: Arc::new(DummyDiff),
+                diff_store: Arc::new(NoopDiff),
                 artifacts,
                 acp: Arc::clone(&acp) as Arc<dyn AcpLauncherPort>,
                 pty: Arc::new(UnavailablePtyPort),
@@ -1770,7 +1655,7 @@ async fn ts_subset_negative_gates_never_dispatch() {
         let now_ms: i64 = 1_776_000_070_000;
         let clock = Arc::new(VirtualClock::new(now_ms as u64));
         let backend: Option<Arc<dyn BackendPort>> = match mutation {
-            GateMutation::WithBackend => Some(DummyBackend::new()),
+            GateMutation::WithBackend => Some(dummy_backend()),
             _ => None,
         };
         let (runtime, _ledger, _repo, acp) = env.open_runtime(&hub, Arc::clone(&clock), backend);
@@ -2751,7 +2636,7 @@ async fn ts_subset_create_and_resume_reject_cloud_encrypted_and_unsupported_with
         let (rt, _l, repo, acp) = env.open_runtime(
             &hub,
             Arc::new(VirtualClock::new(1_776_000_070_000)),
-            Some(DummyBackend::new()),
+            Some(dummy_backend()),
         );
         let human = local_human(&env.owner);
         let draft = make_subset_interval_draft(&env.mid.0, "Subset Guard", "Guard check", "skip");
@@ -3035,6 +2920,7 @@ async fn ts_subset_half_written_resume_recovers_across_resume_pause_and_delete()
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn ts_connected_plaintext_sync_gate_requires_sr_and_doc_current_connection_and_preserves_on_disconnect()
  {
+    use crate::support::StaticBackend;
     use std::sync::atomic::{AtomicBool, Ordering};
 
     struct ToggleControlPlane {
@@ -3088,20 +2974,6 @@ async fn ts_connected_plaintext_sync_gate_requires_sr_and_doc_current_connection
             } else {
                 Ok(None)
             }
-        }
-    }
-
-    struct ToggleBackend {
-        profile: BackendProfile,
-        cp: Arc<ToggleControlPlane>,
-    }
-
-    impl BackendPort for ToggleBackend {
-        fn profile(&self) -> &BackendProfile {
-            &self.profile
-        }
-        fn control_plane(&self) -> &dyn ControlPlanePort {
-            self.cp.as_ref()
         }
     }
 
@@ -3169,8 +3041,8 @@ async fn ts_connected_plaintext_sync_gate_requires_sr_and_doc_current_connection
         authenticated: AtomicBool::new(true),
         user_id: env.owner.clone(),
     });
-    let backend: Arc<dyn BackendPort> = Arc::new(ToggleBackend {
-        profile: DummyBackend::new().profile().clone(),
+    let backend: Arc<dyn BackendPort> = Arc::new(StaticBackend {
+        profile: dummy_backend().profile().clone(),
         cp: Arc::clone(&cp),
     });
 
@@ -3501,7 +3373,7 @@ async fn ts_connected_plaintext_rejects_e2ee_wrong_author_wrong_machine_and_inva
 
     let clock = Arc::new(VirtualClock::new(now_ms as u64));
     let (runtime, ledger, _repo, acp) =
-        env.open_runtime(&hub, Arc::clone(&clock), Some(DummyBackend::new()));
+        env.open_runtime(&hub, Arc::clone(&clock), Some(dummy_backend()));
     ledger
         .commit_planned_slot(
             &ScheduleCursorRecord {
@@ -3744,7 +3616,7 @@ async fn ts_connected_plaintext_remote_pause_during_disconnect_never_fires_acros
     let pre_active_ms = active_from - 1_000;
     let clock = Arc::new(VirtualClock::new(pre_active_ms as u64));
     let (runtime, _ledger, _repo, acp) =
-        env.open_runtime(&hub, Arc::clone(&clock), Some(DummyBackend::new()));
+        env.open_runtime(&hub, Arc::clone(&clock), Some(dummy_backend()));
     tick_schedules(&runtime, &env.ws, &env.owner, pre_active_ms).await;
     assert_eq!(acp.launches().len(), 0);
     assert_no_schedule_runs(

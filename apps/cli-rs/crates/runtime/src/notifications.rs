@@ -1139,6 +1139,7 @@ impl Drop for RecordDoneGuard {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::test_support::NoopProjects;
     use lody_ports::{
         AuthMethodDescriptor, BackendNetworkPolicy, BackendPort, BackendProfile, CapabilitySet,
         CloudNotificationPort, ControlPlanePort, DataPlanePushSink, DataPlaneRoom,
@@ -1379,32 +1380,6 @@ mod tests {
         }
     }
 
-    struct EmptyProjects;
-    impl ProjectStorePort for EmptyProjects {
-        fn list_projects(&self) -> PortResult<Vec<lody_ports::LocalProjectRecord>> {
-            Ok(Vec::new())
-        }
-        fn get_project(
-            &self,
-            _: &lody_ports::LocalProjectId,
-        ) -> PortResult<Option<lody_ports::LocalProjectRecord>> {
-            Ok(None)
-        }
-        fn register_project(
-            &self,
-            _: &str,
-            _: &std::path::Path,
-        ) -> PortResult<lody_ports::LocalProjectRecord> {
-            Err(lody_ports::PortError::capability_unavailable("projects"))
-        }
-        fn delete_project(
-            &self,
-            _: &lody_ports::LocalProjectId,
-        ) -> PortResult<Option<lody_ports::LocalProjectRecord>> {
-            Ok(None)
-        }
-    }
-
     struct TestDispatcherHarness {
         dispatcher: Arc<NotificationDispatcher>,
         hub: Arc<lody_engine::LoroEngineHub>,
@@ -1456,7 +1431,7 @@ mod tests {
         });
         let dispatcher = Arc::new(NotificationDispatcher::new(
             engine,
-            Arc::new(EmptyProjects),
+            Arc::new(NoopProjects),
             Arc::clone(&inbox) as Arc<dyn InboxStorePort>,
             MachineId("m-1".into()),
             Arc::new(FixedClock(1_700_000_000_000)),
@@ -1976,7 +1951,7 @@ mod tests {
         // Run with backend = None (offline / local-only) AND desktop_open = true.
         let dispatcher = Arc::new(NotificationDispatcher::new(
             Arc::clone(&stub_engine) as Arc<dyn EnginePort>,
-            Arc::new(EmptyProjects),
+            Arc::new(NoopProjects),
             Arc::new(StubInbox::default()),
             MachineId("m-1".into()),
             Arc::new(FixedClock(1_700_000_000_000)),

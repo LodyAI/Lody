@@ -421,19 +421,13 @@ async fn automation_runner_reads_ts_checkpoints_and_prevents_duplicate_dispatch(
     std::fs::create_dir_all(&workdir_root).unwrap();
     let runtime = DaemonRuntime::with_settling_timeout(
         DaemonDependencies {
-            machine_id: mid.clone(),
-            identity: Arc::new(StaticMachineIdentity(mid.clone())),
             default_cwd: workdir_root,
-            shell_command: ("/bin/sh".to_string(), Vec::new()),
-            agent_env_builder: Arc::new(|_| std::collections::BTreeMap::new()),
             terminal_env_builder: Arc::new(|_| {
                 std::collections::BTreeMap::from([(
                     "PATH".to_string(),
                     "/usr/bin:/bin:/usr/sbin:/sbin".to_string(),
                 )])
             }),
-            storage_lease_mode: StorageLeaseMode::OnlineHost,
-            storage_lease: None,
             engine: Arc::clone(&engine) as Arc<dyn EnginePort>,
             history: Arc::clone(&history) as Arc<dyn HistoryPort>,
             inbox: Arc::clone(&inbox) as Arc<dyn InboxStorePort>,
@@ -442,18 +436,13 @@ async fn automation_runner_reads_ts_checkpoints_and_prevents_duplicate_dispatch(
             schedule_ledger: Arc::new(MemoryScheduleLedger::default()),
             automation_store: Arc::clone(&auto_store) as Arc<dyn AutomationStorePort>,
             automation_sandbox: Arc::new(TsCheckpointSandbox),
-            pr_poller_store: Arc::new(UnavailablePrPollerStore),
-            github_poller: Arc::new(lody_ports::UnavailableGithubPollerClient),
             diff_store: Arc::new(RecordingDiff::default()),
-            artifacts: Arc::new(NoopArtifacts(ManagedArtifactSource::Disabled)),
             acp: Arc::new(ControllableAcpLauncher {
                 state: Arc::clone(&acp_state),
             }),
-            pty: Arc::new(lody_ports::UnavailablePtyPort),
             worktree: Arc::new(RecordingWorktree::default()),
-            backend: None,
             clock: Arc::new(lody_ports::VirtualClock::new(now_ms as u64)),
-            ids: Arc::new(SystemIdGenerator::new()),
+            ..crate::support::noop_deps(mid.clone())
         },
         Duration::from_millis(50),
     );
@@ -740,14 +729,6 @@ async fn submitting_and_unknown_ts_receipts_reconcile_safely_and_dispatch_only_w
                          auto_store: &Arc<MemoryAutomationStore>| {
         DaemonRuntime::with_settling_timeout(
             DaemonDependencies {
-                machine_id: mid.clone(),
-                identity: Arc::new(StaticMachineIdentity(mid.clone())),
-                default_cwd: PathBuf::from("."),
-                shell_command: ("/bin/sh".to_string(), Vec::new()),
-                agent_env_builder: Arc::new(|_| std::collections::BTreeMap::new()),
-                terminal_env_builder: Arc::new(|_| std::collections::BTreeMap::new()),
-                storage_lease_mode: StorageLeaseMode::OnlineHost,
-                storage_lease: None,
                 engine: Arc::clone(engine) as Arc<dyn EnginePort>,
                 history,
                 inbox: Arc::clone(inbox) as Arc<dyn InboxStorePort>,
@@ -756,18 +737,13 @@ async fn submitting_and_unknown_ts_receipts_reconcile_safely_and_dispatch_only_w
                 schedule_ledger: Arc::new(MemoryScheduleLedger::default()),
                 automation_store: Arc::clone(auto_store) as Arc<dyn AutomationStorePort>,
                 automation_sandbox: Arc::new(NoopSandbox),
-                pr_poller_store: Arc::new(UnavailablePrPollerStore),
-                github_poller: Arc::new(lody_ports::UnavailableGithubPollerClient),
                 diff_store: Arc::new(RecordingDiff::default()),
-                artifacts: Arc::new(NoopArtifacts(ManagedArtifactSource::Disabled)),
                 acp: Arc::new(FakeAcpLauncher {
                     cancel_calls: Arc::new(AtomicUsize::new(0)),
                 }),
-                pty: Arc::new(lody_ports::UnavailablePtyPort),
                 worktree: Arc::new(RecordingWorktree::default()),
-                backend: None,
                 clock: Arc::new(lody_ports::VirtualClock::new(now as u64)),
-                ids: Arc::new(SystemIdGenerator::new()),
+                ..crate::support::noop_deps(mid.clone())
             },
             Duration::from_millis(50),
         )
@@ -1448,14 +1424,7 @@ async fn unbatched_ts_accept_input_recovers_only_when_session_doc_and_sqlite_con
     std::fs::create_dir_all(&workdir_root).unwrap();
     let runtime = DaemonRuntime::with_settling_timeout(
         DaemonDependencies {
-            machine_id: mid.clone(),
-            identity: Arc::new(StaticMachineIdentity(mid.clone())),
             default_cwd: workdir_root,
-            shell_command: ("/bin/sh".to_string(), Vec::new()),
-            agent_env_builder: Arc::new(|_| BTreeMap::new()),
-            terminal_env_builder: Arc::new(|_| BTreeMap::new()),
-            storage_lease_mode: StorageLeaseMode::OnlineHost,
-            storage_lease: None,
             engine: Arc::clone(&engine) as Arc<dyn EnginePort>,
             history: Arc::clone(&history) as Arc<dyn HistoryPort>,
             inbox: Arc::clone(&inbox) as Arc<dyn InboxStorePort>,
@@ -1464,18 +1433,13 @@ async fn unbatched_ts_accept_input_recovers_only_when_session_doc_and_sqlite_con
             schedule_ledger: Arc::new(MemoryScheduleLedger::default()),
             automation_store: Arc::clone(&auto_store) as Arc<dyn AutomationStorePort>,
             automation_sandbox: Arc::new(NoopSandbox),
-            pr_poller_store: Arc::new(UnavailablePrPollerStore),
-            github_poller: Arc::new(lody_ports::UnavailableGithubPollerClient),
             diff_store: Arc::new(RecordingDiff::default()),
-            artifacts: Arc::new(NoopArtifacts(ManagedArtifactSource::Disabled)),
             acp: Arc::new(ControllableAcpLauncher {
                 state: Arc::clone(&acp_state),
             }),
-            pty: Arc::new(lody_ports::UnavailablePtyPort),
             worktree: Arc::new(RecordingWorktree::default()),
-            backend: None,
             clock: Arc::new(lody_ports::VirtualClock::new(now_ms as u64)),
-            ids: Arc::new(SystemIdGenerator::new()),
+            ..crate::support::noop_deps(mid.clone())
         },
         Duration::from_millis(50),
     );
@@ -1785,14 +1749,7 @@ async fn automation_runner_preserves_event_payload_when_prepared_is_absent() {
     std::fs::create_dir_all(&workdir_root).unwrap();
     let runtime = DaemonRuntime::with_settling_timeout(
         DaemonDependencies {
-            machine_id: mid.clone(),
-            identity: Arc::new(StaticMachineIdentity(mid.clone())),
             default_cwd: workdir_root,
-            shell_command: ("/bin/sh".to_string(), Vec::new()),
-            agent_env_builder: Arc::new(|_| BTreeMap::new()),
-            terminal_env_builder: Arc::new(|_| BTreeMap::new()),
-            storage_lease_mode: StorageLeaseMode::OnlineHost,
-            storage_lease: None,
             engine: Arc::clone(&engine) as Arc<dyn EnginePort>,
             history: Arc::clone(&history) as Arc<dyn HistoryPort>,
             inbox: Arc::clone(&inbox) as Arc<dyn InboxStorePort>,
@@ -1801,18 +1758,13 @@ async fn automation_runner_preserves_event_payload_when_prepared_is_absent() {
             schedule_ledger: Arc::new(MemoryScheduleLedger::default()),
             automation_store: Arc::clone(&auto_store) as Arc<dyn AutomationStorePort>,
             automation_sandbox: Arc::new(NoopSandbox),
-            pr_poller_store: Arc::new(UnavailablePrPollerStore),
-            github_poller: Arc::new(lody_ports::UnavailableGithubPollerClient),
             diff_store: Arc::new(RecordingDiff::default()),
-            artifacts: Arc::new(NoopArtifacts(ManagedArtifactSource::Disabled)),
             acp: Arc::new(ControllableAcpLauncher {
                 state: Arc::clone(&acp_state),
             }),
-            pty: Arc::new(lody_ports::UnavailablePtyPort),
             worktree: Arc::new(RecordingWorktree::default()),
-            backend: None,
             clock: Arc::new(lody_ports::VirtualClock::new(now_ms as u64)),
-            ids: Arc::new(SystemIdGenerator::new()),
+            ..crate::support::noop_deps(mid.clone())
         },
         Duration::from_millis(50),
     );
@@ -2062,14 +2014,7 @@ async fn interrupted_inbox_finished_turn_never_settles_without_outcome_or_meta_p
     std::fs::create_dir_all(&workdir_root).unwrap();
     let runtime = DaemonRuntime::with_settling_timeout(
         DaemonDependencies {
-            machine_id: mid.clone(),
-            identity: Arc::new(StaticMachineIdentity(mid.clone())),
             default_cwd: workdir_root,
-            shell_command: ("/bin/sh".to_string(), Vec::new()),
-            agent_env_builder: Arc::new(|_| BTreeMap::new()),
-            terminal_env_builder: Arc::new(|_| BTreeMap::new()),
-            storage_lease_mode: StorageLeaseMode::OnlineHost,
-            storage_lease: None,
             engine: Arc::clone(&engine) as Arc<dyn EnginePort>,
             history: Arc::clone(&history) as Arc<dyn HistoryPort>,
             inbox: Arc::clone(&inbox) as Arc<dyn InboxStorePort>,
@@ -2078,18 +2023,13 @@ async fn interrupted_inbox_finished_turn_never_settles_without_outcome_or_meta_p
             schedule_ledger: Arc::new(MemoryScheduleLedger::default()),
             automation_store: Arc::clone(&auto_store) as Arc<dyn AutomationStorePort>,
             automation_sandbox: Arc::new(NoopSandbox),
-            pr_poller_store: Arc::new(UnavailablePrPollerStore),
-            github_poller: Arc::new(lody_ports::UnavailableGithubPollerClient),
             diff_store: Arc::new(RecordingDiff::default()),
-            artifacts: Arc::new(NoopArtifacts(ManagedArtifactSource::Disabled)),
             acp: Arc::new(ControllableAcpLauncher {
                 state: Arc::clone(&acp_state),
             }),
-            pty: Arc::new(lody_ports::UnavailablePtyPort),
             worktree: Arc::new(RecordingWorktree::default()),
-            backend: None,
             clock: Arc::new(lody_ports::VirtualClock::new(now_ms as u64)),
-            ids: Arc::new(SystemIdGenerator::new()),
+            ..crate::support::noop_deps(mid.clone())
         },
         Duration::from_millis(50),
     );
@@ -2400,14 +2340,7 @@ async fn ts_loro_user_row_outcomes_and_meta_before_doc_containment() {
     std::fs::create_dir_all(&workdir_root).unwrap();
     let runtime = DaemonRuntime::with_settling_timeout(
         DaemonDependencies {
-            machine_id: mid.clone(),
-            identity: Arc::new(StaticMachineIdentity(mid.clone())),
             default_cwd: workdir_root,
-            shell_command: ("/bin/sh".to_string(), Vec::new()),
-            agent_env_builder: Arc::new(|_| BTreeMap::new()),
-            terminal_env_builder: Arc::new(|_| BTreeMap::new()),
-            storage_lease_mode: StorageLeaseMode::OnlineHost,
-            storage_lease: None,
             engine: Arc::clone(&engine) as Arc<dyn EnginePort>,
             history: Arc::clone(&history) as Arc<dyn HistoryPort>,
             inbox: Arc::clone(&inbox) as Arc<dyn InboxStorePort>,
@@ -2416,18 +2349,13 @@ async fn ts_loro_user_row_outcomes_and_meta_before_doc_containment() {
             schedule_ledger: Arc::new(MemoryScheduleLedger::default()),
             automation_store: Arc::clone(&auto_store) as Arc<dyn AutomationStorePort>,
             automation_sandbox: Arc::new(NoopSandbox),
-            pr_poller_store: Arc::new(UnavailablePrPollerStore),
-            github_poller: Arc::new(lody_ports::UnavailableGithubPollerClient),
             diff_store: Arc::new(RecordingDiff::default()),
-            artifacts: Arc::new(NoopArtifacts(ManagedArtifactSource::Disabled)),
             acp: Arc::new(ControllableAcpLauncher {
                 state: Arc::clone(&acp_state),
             }),
-            pty: Arc::new(lody_ports::UnavailablePtyPort),
             worktree: Arc::new(RecordingWorktree::default()),
-            backend: None,
             clock: Arc::new(lody_ports::VirtualClock::new(now_ms as u64)),
-            ids: Arc::new(SystemIdGenerator::new()),
+            ..crate::support::noop_deps(mid.clone())
         },
         Duration::from_millis(50),
     );
@@ -2557,6 +2485,7 @@ async fn ts_loro_user_row_outcomes_and_meta_before_doc_containment() {
 #[tokio::test]
 async fn d23_cold_start_bootstrap_reconciles_ts_submitting_without_session_create_and_loro_turn_wakes_supervisor()
  {
+    use crate::support::NoopArtifacts;
     use lody_app::{AppQuery, ApplicationService};
     use lody_ports::{
         ScheduleDestination, ScheduleMisfirePolicy, ScheduleOverlapPolicy, ScheduleRetryPolicy,
@@ -2578,33 +2507,6 @@ async fn d23_cold_start_bootstrap_reconciles_ts_submitting_without_session_creat
                 reads: Vec::new(),
                 evidence: Vec::new(),
             })
-        }
-    }
-
-    struct D23StubArtifacts;
-    impl lody_ports::ArtifactRegistryPort for D23StubArtifacts {
-        fn source(&self) -> &ManagedArtifactSource {
-            &ManagedArtifactSource::Disabled
-        }
-        fn resolve_acp_launch_spec(
-            &self,
-            cfg: &lody_ports::AgentConfigRecord,
-            cwd: &Path,
-            mcp_mounts: Vec<lody_ports::McpServerMount>,
-        ) -> PortResult<AcpSpawnSpec> {
-            Ok(AcpSpawnSpec {
-                adapter_id: cfg.agent_type.clone(),
-                command: PathBuf::from("true"),
-                args: Vec::new(),
-                cwd: cwd.to_path_buf(),
-                env: BTreeMap::new(),
-                mcp_mounts,
-                resume_session_id: None,
-                session_config: None,
-            })
-        }
-        fn ensure_installed(&self, _: &str, _: &str) -> PortResult<InstalledArtifact> {
-            Err(PortError::new(PortErrorKind::Unavailable, "stub"))
         }
     }
 
@@ -2634,14 +2536,8 @@ async fn d23_cold_start_bootstrap_reconciles_ts_submitting_without_session_creat
 
     let make_deps =
         |lease_mode: StorageLeaseMode, repo: Arc<dyn ScheduleRepoPort>| DaemonDependencies {
-            machine_id: mid.clone(),
-            identity: Arc::new(StaticMachineIdentity(mid.clone())),
             default_cwd: workdir_root.clone(),
-            shell_command: ("/bin/sh".to_string(), Vec::new()),
-            agent_env_builder: Arc::new(|_| BTreeMap::new()),
-            terminal_env_builder: Arc::new(|_| BTreeMap::new()),
             storage_lease_mode: lease_mode,
-            storage_lease: None,
             engine: Arc::clone(&engine) as Arc<dyn EnginePort>,
             history: Arc::clone(&history) as Arc<dyn HistoryPort>,
             inbox: Arc::clone(&inbox) as Arc<dyn InboxStorePort>,
@@ -2650,18 +2546,14 @@ async fn d23_cold_start_bootstrap_reconciles_ts_submitting_without_session_creat
             schedule_ledger: Arc::new(MemoryScheduleLedger::default()),
             automation_store: Arc::clone(&auto_store) as Arc<dyn AutomationStorePort>,
             automation_sandbox: Arc::new(NoopSandbox),
-            pr_poller_store: Arc::new(UnavailablePrPollerStore),
-            github_poller: Arc::new(lody_ports::UnavailableGithubPollerClient),
             diff_store: Arc::new(RecordingDiff::default()),
-            artifacts: Arc::new(D23StubArtifacts),
+            artifacts: Arc::new(NoopArtifacts(lody_ports::ManagedArtifactSource::Disabled)),
             acp: Arc::new(ControllableAcpLauncher {
                 state: Arc::clone(&acp_state),
             }),
-            pty: Arc::new(lody_ports::UnavailablePtyPort),
             worktree: Arc::new(RecordingWorktree::default()),
-            backend: None,
             clock: Arc::new(lody_ports::VirtualClock::new(now_ms as u64)),
-            ids: Arc::new(SystemIdGenerator::new()),
+            ..crate::support::noop_deps(mid.clone())
         };
 
     // 1. Seed overdue TS submitting receipt on active workspace AND on encrypted workspace.
@@ -2907,6 +2799,7 @@ async fn d23_cold_start_bootstrap_reconciles_ts_submitting_without_session_creat
 
 #[tokio::test(start_paused = true)]
 async fn cold_start_bootstrap_mounts_enabled_owned_schedules_and_runs_overdue_and_future() {
+    use crate::support::NoopArtifacts;
     use lody_app::ApplicationService;
     use lody_ports::{
         ScheduleDestination, ScheduleMisfirePolicy, ScheduleOverlapPolicy, ScheduleRetryPolicy,
@@ -2964,33 +2857,6 @@ async fn cold_start_bootstrap_mounts_enabled_owned_schedules_and_runs_overdue_an
             _: &str,
         ) -> PortResult<bool> {
             Ok(false)
-        }
-    }
-
-    struct StubArtifacts;
-    impl lody_ports::ArtifactRegistryPort for StubArtifacts {
-        fn source(&self) -> &ManagedArtifactSource {
-            &ManagedArtifactSource::Disabled
-        }
-        fn resolve_acp_launch_spec(
-            &self,
-            cfg: &lody_ports::AgentConfigRecord,
-            cwd: &Path,
-            mcp_mounts: Vec<lody_ports::McpServerMount>,
-        ) -> PortResult<AcpSpawnSpec> {
-            Ok(AcpSpawnSpec {
-                adapter_id: cfg.agent_type.clone(),
-                command: PathBuf::from("true"),
-                args: Vec::new(),
-                cwd: cwd.to_path_buf(),
-                env: BTreeMap::new(),
-                mcp_mounts,
-                resume_session_id: None,
-                session_config: None,
-            })
-        }
-        fn ensure_installed(&self, _: &str, _: &str) -> PortResult<InstalledArtifact> {
-            Err(PortError::new(PortErrorKind::Unavailable, "stub"))
         }
     }
 
@@ -3120,14 +2986,7 @@ async fn cold_start_bootstrap_mounts_enabled_owned_schedules_and_runs_overdue_an
         let acp_state = Arc::new(ControllableAcpState::default());
         let runtime = DaemonRuntime::with_settling_timeout(
             DaemonDependencies {
-                machine_id: mid.clone(),
-                identity: Arc::new(StaticMachineIdentity(mid.clone())),
                 default_cwd: workdir,
-                shell_command: ("/bin/sh".to_string(), Vec::new()),
-                agent_env_builder: Arc::new(|_| BTreeMap::new()),
-                terminal_env_builder: Arc::new(|_| BTreeMap::new()),
-                storage_lease_mode: StorageLeaseMode::OnlineHost,
-                storage_lease: None,
                 engine: Arc::new(RepoEngineClient::new(Arc::clone(&hub))),
                 history: Arc::new(MemoryHistory::default()),
                 inbox: Arc::new(MemoryInbox::default()),
@@ -3137,19 +2996,14 @@ async fn cold_start_bootstrap_mounts_enabled_owned_schedules_and_runs_overdue_an
                 automation_store: Arc::new(MemoryAutomationStore::with_logs_dir(
                     temp.path().join("logs"),
                 )),
-                automation_sandbox: Arc::new(UnavailableAutomationSandbox),
-                pr_poller_store: Arc::new(UnavailablePrPollerStore),
-                github_poller: Arc::new(lody_ports::UnavailableGithubPollerClient),
                 diff_store: Arc::new(RecordingDiff::default()),
-                artifacts: Arc::new(StubArtifacts),
+                artifacts: Arc::new(NoopArtifacts(lody_ports::ManagedArtifactSource::Disabled)),
                 acp: Arc::new(ControllableAcpLauncher {
                     state: Arc::clone(&acp_state),
                 }),
-                pty: Arc::new(lody_ports::UnavailablePtyPort),
                 worktree: Arc::new(RecordingWorktree::default()),
-                backend: None,
                 clock: Arc::clone(&clock) as Arc<dyn lody_app::ClockPort>,
-                ids: Arc::new(SystemIdGenerator::new()),
+                ..crate::support::noop_deps(mid.clone())
             },
             Duration::from_millis(50),
         )

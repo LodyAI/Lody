@@ -555,54 +555,16 @@ pub(crate) fn upload_and_attach_image(
 mod tests {
     use super::*;
     use crate::attachments::LocalSessionAttachmentStore;
-    use crate::test_support::{
-        NoopAcp, NoopArtifacts, NoopDiff, NoopHistory, NoopInbox, NoopProjects, NoopWorktree,
-    };
+    use crate::test_support::NoopControlPlane;
     use crate::{SystemClock, SystemIdGenerator};
     use lody_ports::{
         BackendNetworkPolicy, BackendPort, BackendProfile, CapabilitySet, ClockPort,
         CloudAttachmentUploadPort, ControlPlanePort, DataPlaneDelta, DataPlaneSyncResult,
-        EnginePort, IdGeneratorPort, MachineAccessCheck, MachineAccessDecision, MachineId,
-        ManagedArtifactSource, ProfileId, SessionMetaSnapshot, StaticMachineIdentity,
-        StorageLeaseMode, StreamsSyncToken, UnavailableAutomationSandbox,
-        UnavailableAutomationStore, UnavailableGithubPollerClient, UnavailablePrPollerStore,
-        UnavailablePtyPort, UnavailableScheduleLedger, UnavailableScheduleRepo,
-        UploadedSessionFile, UploadedSessionImage, WellKnownDiscoveryDocument,
-        WorkspaceSecurityMode,
+        IdGeneratorPort, MachineId, ProfileId, UploadedSessionFile, UploadedSessionImage,
+        WellKnownDiscoveryDocument,
     };
-    use std::collections::BTreeMap;
-    use std::sync::atomic::{AtomicUsize, Ordering};
 
-    struct StubEngine;
-    impl EnginePort for StubEngine {
-        fn is_connected(&self) -> bool {
-            false
-        }
-        fn read_workspace_security_mode(
-            &self,
-            _: &WorkspaceId,
-        ) -> PortResult<WorkspaceSecurityMode> {
-            Ok(WorkspaceSecurityMode::Plaintext)
-        }
-        fn read_session_meta(
-            &self,
-            _: &WorkspaceId,
-            _: &SessionId,
-        ) -> PortResult<Option<SessionMetaSnapshot>> {
-            Ok(None)
-        }
-        fn upsert_session_meta(&self, _: &SessionMetaSnapshot) -> PortResult<()> {
-            Ok(())
-        }
-        fn set_message_queue_paused(
-            &self,
-            _: &WorkspaceId,
-            _: &SessionId,
-            _: bool,
-        ) -> PortResult<()> {
-            Ok(())
-        }
-    }
+    use std::sync::atomic::{AtomicUsize, Ordering};
 
     struct RecordingDataPlane {
         appended_items: Mutex<Vec<(String, Vec<Value>)>>,
@@ -663,37 +625,6 @@ mod tests {
         }
     }
 
-    struct StubControlPlane;
-    impl ControlPlanePort for StubControlPlane {
-        fn verify_machine_access(
-            &self,
-            _: &MachineAccessCheck,
-        ) -> PortResult<MachineAccessDecision> {
-            Ok(MachineAccessDecision::Allowed)
-        }
-        fn verify_delegated_machine_access(
-            &self,
-            _: &MachineAccessCheck,
-        ) -> PortResult<MachineAccessDecision> {
-            Ok(MachineAccessDecision::Allowed)
-        }
-        fn register_machine(&self, _: &WorkspaceId, _: &MachineId) -> PortResult<()> {
-            Ok(())
-        }
-        fn mint_streams_sync_token(&self, _: &WorkspaceId) -> PortResult<StreamsSyncToken> {
-            Err(PortError::capability_unavailable("stub"))
-        }
-        fn verify_session_history_read(
-            &self,
-            _: &WorkspaceId,
-            _: &MachineId,
-            _: &SessionId,
-            _: &str,
-        ) -> PortResult<bool> {
-            Ok(true)
-        }
-    }
-
     struct RecordingCloudUploader {
         calls: AtomicUsize,
     }
@@ -743,7 +674,7 @@ mod tests {
 
     struct StubCloudBackend {
         profile: BackendProfile,
-        control: StubControlPlane,
+        control: NoopControlPlane,
         uploader: RecordingCloudUploader,
     }
     impl BackendPort for StubCloudBackend {
@@ -817,7 +748,7 @@ mod tests {
                 },
                 network: BackendNetworkPolicy::default(),
             },
-            control: StubControlPlane,
+            control: NoopControlPlane,
             uploader: RecordingCloudUploader {
                 calls: AtomicUsize::new(0),
             },
@@ -839,32 +770,11 @@ mod tests {
                 Arc::clone(&ids),
             ));
         let deps = Arc::new(DaemonDependencies {
-            machine_id: mid.clone(),
-            identity: Arc::new(StaticMachineIdentity(mid)),
             default_cwd: dir.to_path_buf(),
-            shell_command: ("/bin/sh".to_string(), Vec::new()),
-            agent_env_builder: Arc::new(|_| BTreeMap::new()),
-            terminal_env_builder: Arc::new(|_| BTreeMap::new()),
-            storage_lease_mode: StorageLeaseMode::OnlineHost,
-            storage_lease: None,
-            engine: Arc::new(StubEngine),
-            history: Arc::new(NoopHistory),
-            inbox: Arc::new(NoopInbox),
-            projects: Arc::new(NoopProjects),
-            schedule_repo: Arc::new(UnavailableScheduleRepo),
-            schedule_ledger: Arc::new(UnavailableScheduleLedger),
-            automation_store: Arc::new(UnavailableAutomationStore),
-            automation_sandbox: Arc::new(UnavailableAutomationSandbox),
-            pr_poller_store: Arc::new(UnavailablePrPollerStore),
-            github_poller: Arc::new(UnavailableGithubPollerClient),
-            diff_store: Arc::new(NoopDiff),
-            artifacts: Arc::new(NoopArtifacts(ManagedArtifactSource::Disabled)),
-            acp: Arc::new(NoopAcp),
-            pty: Arc::new(UnavailablePtyPort),
-            worktree: Arc::new(NoopWorktree),
             backend,
             clock,
             ids,
+            ..crate::test_support::noop_deps(mid.clone())
         });
         (deps, attachments)
     }
