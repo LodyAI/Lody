@@ -130,7 +130,7 @@ const styles = stylex.create({
     fontSize: uiText.footnoteSize,
     color: colors.secondaryLabel,
   },
-  headAction: { display: 'flex', marginInlineEnd: `calc(-1 * ${space[2]})` },
+  headAction: { display: 'flex' },
   propSwitch: { display: 'flex', justifyContent: 'flex-end' },
   sectionHead: {
     display: 'flex',
