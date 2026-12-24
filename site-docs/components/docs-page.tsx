@@ -28,7 +28,7 @@ export function DocsRoutePage({ locale, data }: { locale: SiteLocale; data: Docs
           tree={deserializePageTree(data.pageTree)}
           sidebar={{ defaultOpenLevel: 1 }}
         >
-          <DocsPage toc={deserializeToc(data.toc)}>
+          <DocsPage toc={deserializeToc(data.toc)} tableOfContentPopover={{ enabled: false }}>
             <DocsTitle id={titleId} className="scroll-m-28">
               {data.title}
             </DocsTitle>
