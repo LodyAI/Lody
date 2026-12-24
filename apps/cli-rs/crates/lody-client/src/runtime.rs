@@ -1245,6 +1245,13 @@ impl LodyClientRuntime {
         self.state.lock().is_running()
     }
 
+    pub(crate) fn base_data_dir(&self) -> Option<std::path::PathBuf> {
+        match &*self.state.lock() {
+            RuntimePhase::Running { start_config, .. } => Some(start_config.base_data_dir.clone()),
+            RuntimePhase::Stopped => None,
+        }
+    }
+
     /// Synchronously tears down local sync tasks and caches on an unpublished `LodyClientRuntime`
     /// whose `start()` was canceled or failed before publication, without wiping shared host
     /// at-rest key rings that a newer start generation may already be using.
