@@ -1528,8 +1528,7 @@ fn encrypted_roost_unsealed_foreign_turns_visible_in_edit_quota_and_latest_user(
         assert_eq!(prec_err.kind, lody_ports::PortErrorKind::NotFound);
         assert_eq!(prec_err.message, "turn_not_editable");
 
-        // (c) Unsealed foreign user turn IS counted by `count_roost_billable_user_turns` (30-turn
-        //     quota) AND IS seen by `find_latest_roost_user_turn` (composer.mcpServerIds fallback
+        // (c) Unsealed foreign user turn IS seen by `find_latest_roost_user_turn` (composer.mcpServerIds fallback
         //     when >40 non-user tail turns push user turns out of the 40-turn UI window)!
         let roost_user = ns.roost(session_roost_id(&ws, &sid_user));
         for i in 1..=29u32 {

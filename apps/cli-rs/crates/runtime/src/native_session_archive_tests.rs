@@ -1,22 +1,14 @@
 use crate::loro_session_runner::LoroSessionRunner;
-use crate::test_support::{
-    NoopArtifacts, NoopDiff, NoopHistory, NoopInbox, NoopProjects, NoopWorktree,
-};
 use crate::{DaemonDependencies, SystemClock, SystemIdGenerator};
 use lody_app::{MachineId, WorkspaceId};
 use lody_ports::{
     AcpEventSink, AcpLauncherPort, AcpSessionArchiveOutcome, AcpSessionPort, AcpSpawnSpec,
-    DataPlaneDelta, DataPlaneRoom, DataPlaneSyncPort, DataPlaneSyncResult, EnginePort,
-    LoroMetaSessionInfo, MachineSessionLifecycleScan, ManagedArtifactSource, PortError,
-    PortErrorKind, PortResult, SessionId, SessionMetaSnapshot, StaticMachineIdentity,
-    StorageLeaseMode, UnavailableAutomationSandbox, UnavailableAutomationStore,
-    UnavailablePrPollerStore, UnavailableScheduleLedger, UnavailableScheduleRepo,
-    WorkspaceSecurityMode,
+    DataPlaneDelta, DataPlaneRoom, DataPlaneSyncPort, DataPlaneSyncResult, LoroMetaSessionInfo,
+    MachineSessionLifecycleScan, PortError, PortErrorKind, PortResult,
 };
 use parking_lot::{Mutex, RwLock};
 use serde_json::{Value, json};
 use std::collections::BTreeMap;
-use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Duration;
 use tokio::sync::watch;
@@ -74,29 +66,6 @@ impl AcpLauncherPort for RecordingAcpLauncher {
             .lock()
             .take()
             .unwrap_or(Ok(AcpSessionArchiveOutcome::Native))
-    }
-}
-
-struct StubEngine;
-impl EnginePort for StubEngine {
-    fn is_connected(&self) -> bool {
-        true
-    }
-    fn read_workspace_security_mode(&self, _: &WorkspaceId) -> PortResult<WorkspaceSecurityMode> {
-        Ok(WorkspaceSecurityMode::Plaintext)
-    }
-    fn read_session_meta(
-        &self,
-        _: &WorkspaceId,
-        _: &SessionId,
-    ) -> PortResult<Option<SessionMetaSnapshot>> {
-        Ok(None)
-    }
-    fn upsert_session_meta(&self, _: &SessionMetaSnapshot) -> PortResult<()> {
-        Ok(())
-    }
-    fn set_message_queue_paused(&self, _: &WorkspaceId, _: &SessionId, _: bool) -> PortResult<()> {
-        Ok(())
     }
 }
 
@@ -250,32 +219,8 @@ fn build_runner() -> (
         Arc::new(SystemIdGenerator::new()),
     ));
     let deps = Arc::new(DaemonDependencies {
-        machine_id: mid.clone(),
-        identity: Arc::new(StaticMachineIdentity(mid)),
-        default_cwd: PathBuf::from("."),
-        shell_command: ("/bin/sh".to_string(), Vec::new()),
-        agent_env_builder: Arc::new(|_| BTreeMap::new()),
-        terminal_env_builder: Arc::new(|_| BTreeMap::new()),
-        storage_lease_mode: StorageLeaseMode::OnlineHost,
-        storage_lease: None,
-        engine: Arc::new(StubEngine),
-        history: Arc::new(NoopHistory),
-        inbox: Arc::new(NoopInbox),
-        projects: Arc::new(NoopProjects),
-        schedule_repo: Arc::new(UnavailableScheduleRepo),
-        schedule_ledger: Arc::new(UnavailableScheduleLedger),
-        automation_store: Arc::new(UnavailableAutomationStore),
-        automation_sandbox: Arc::new(UnavailableAutomationSandbox),
-        pr_poller_store: Arc::new(UnavailablePrPollerStore),
-        github_poller: Arc::new(lody_ports::UnavailableGithubPollerClient),
-        diff_store: Arc::new(NoopDiff),
-        artifacts: Arc::new(NoopArtifacts(ManagedArtifactSource::Disabled)),
         acp: Arc::clone(&acp) as Arc<dyn AcpLauncherPort>,
-        pty: Arc::new(lody_ports::UnavailablePtyPort),
-        worktree: Arc::new(NoopWorktree),
-        backend: None,
-        clock: Arc::new(SystemClock::new()),
-        ids: Arc::new(SystemIdGenerator::new()),
+        ..crate::test_support::noop_deps(mid.clone())
     });
     let runner = LoroSessionRunner::new(
         deps,

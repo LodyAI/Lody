@@ -1,3 +1,4 @@
+use crate::support::UnresolvedArtifacts;
 use async_trait::async_trait;
 use lody_agent::{
     SorbetAvailableModel, SorbetControlCommand, SorbetControlPort, SorbetControlResult,
@@ -15,15 +16,8 @@ use lody_core::{
 };
 use lody_engine::{LoroEngineHub, RepoEngineClient};
 use lody_ports::{
-    AcpEventSink, AcpLauncherPort, AcpSessionPort, AcpSpawnSpec, ArtifactRegistryPort,
-    DataPlaneDelta, DataPlaneRoom, DataPlaneSyncPort, DiffCaptureScope, DiffStorePort, HistoryPort,
-    HistoryTurnRecord, InboxStorePort, InstalledArtifact, LocalProjectId, LocalProjectRecord,
-    MachineId, ManagedArtifactSource, PermissionDecision, PortErrorKind, PortResult,
-    ProjectStorePort, SequentialIdGenerator, SessionId, StaticMachineIdentity, SteerVerdict,
-    StorageLeaseMode, SubmissionStage, TurnDiffSummary, TurnId, UnavailableAutomationSandbox,
-    UnavailableAutomationStore, UnavailableGithubPollerClient, UnavailablePrPollerStore,
-    UnavailablePtyPort, UnavailableScheduleLedger, UnavailableScheduleRepo, UserId, VirtualClock,
-    WorkspaceId, WorktreeLease, WorktreePort,
+    DataPlaneDelta, DataPlaneRoom, DataPlaneSyncPort, MachineId, ManagedArtifactSource,
+    PortErrorKind, PortResult, SequentialIdGenerator, UserId, VirtualClock, WorkspaceId,
 };
 use lody_runtime::{
     DaemonDependencies, DaemonRuntime, E2eeLedgerDeviceRecord, E2eeWorkspaceTrustState,
@@ -38,180 +32,9 @@ use loro_e2ee_core::pq_sig::{
 use loro_e2ee_core::xwing_hpke::derive_public_key as xwing_derive_pk;
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
-use std::collections::{BTreeMap, BTreeSet};
-use std::path::{Path, PathBuf};
+use std::collections::BTreeSet;
 use std::sync::{Arc, Mutex};
 use zeroize::Zeroizing;
-
-#[derive(Default)]
-struct NoopInbox;
-impl InboxStorePort for NoopInbox {
-    fn admit_turn(
-        &self,
-        _: &lody_ports::AdmittedTurnInput,
-    ) -> PortResult<lody_ports::AdmissionVerdict> {
-        Ok(lody_ports::AdmissionVerdict::Admitted)
-    }
-    fn claim_next_runnable(
-        &self,
-        _: &WorkspaceId,
-        _: &SessionId,
-    ) -> PortResult<Option<lody_ports::AdmittedTurnInput>> {
-        Ok(None)
-    }
-    fn update_submission_stage(
-        &self,
-        _: &WorkspaceId,
-        _: &SessionId,
-        _: &TurnId,
-        _: SubmissionStage,
-    ) -> PortResult<()> {
-        Ok(())
-    }
-    fn set_inbox_paused(&self, _: &WorkspaceId, _: &SessionId, _: bool) -> PortResult<()> {
-        Ok(())
-    }
-}
-
-#[derive(Default)]
-struct NoopHistory;
-impl HistoryPort for NoopHistory {
-    fn backend_name(&self) -> &'static str {
-        "noop"
-    }
-    fn is_user_turn_durable(&self, _: &WorkspaceId, _: &SessionId, _: &TurnId) -> PortResult<bool> {
-        Ok(true)
-    }
-    fn read_session_turns(
-        &self,
-        _: &WorkspaceId,
-        _: &SessionId,
-    ) -> PortResult<Vec<HistoryTurnRecord>> {
-        Ok(Vec::new())
-    }
-    fn upsert_turn_record(
-        &self,
-        _: &WorkspaceId,
-        _: &SessionId,
-        _: &HistoryTurnRecord,
-    ) -> PortResult<()> {
-        Ok(())
-    }
-}
-
-#[derive(Default)]
-struct NoopProjects;
-impl ProjectStorePort for NoopProjects {
-    fn register_project(&self, _: &str, _: &Path) -> PortResult<LocalProjectRecord> {
-        Err(lody_ports::PortError::capability_unavailable("projects"))
-    }
-    fn get_project(&self, _: &LocalProjectId) -> PortResult<Option<LocalProjectRecord>> {
-        Ok(None)
-    }
-    fn list_projects(&self) -> PortResult<Vec<LocalProjectRecord>> {
-        Ok(Vec::new())
-    }
-}
-
-#[derive(Default)]
-struct NoopDiffs;
-impl DiffStorePort for NoopDiffs {
-    fn capture_turn_snapshot(
-        &self,
-        _: &WorkspaceId,
-        sid: &SessionId,
-        tid: &TurnId,
-        _: &Path,
-        _: &DiffCaptureScope,
-        _: i64,
-    ) -> PortResult<TurnDiffSummary> {
-        Ok(TurnDiffSummary {
-            session_id: sid.clone(),
-            turn_id: tid.clone(),
-            files: Vec::new(),
-        })
-    }
-    fn read_turn_diff(
-        &self,
-        _: &WorkspaceId,
-        _: &SessionId,
-        _: &TurnId,
-        _: i64,
-    ) -> PortResult<Option<TurnDiffSummary>> {
-        Ok(None)
-    }
-}
-
-struct NoopArtifacts(ManagedArtifactSource);
-impl ArtifactRegistryPort for NoopArtifacts {
-    fn source(&self) -> &ManagedArtifactSource {
-        &self.0
-    }
-    fn ensure_installed(&self, _: &str, _: &str) -> PortResult<InstalledArtifact> {
-        Err(lody_ports::PortError::capability_unavailable("artifacts"))
-    }
-}
-
-struct NoopSession;
-impl AcpSessionPort for NoopSession {
-    fn acp_session_id(&self) -> &str {
-        "noop"
-    }
-    fn send_prompt(&self, _: &str) -> PortResult<()> {
-        Ok(())
-    }
-    fn steer(&self, _: &str) -> PortResult<SteerVerdict> {
-        Ok(SteerVerdict::Applied)
-    }
-    fn reply_permission(&self, _: &PermissionDecision) -> PortResult<()> {
-        Ok(())
-    }
-    fn cancel_turn(&self) -> PortResult<()> {
-        Ok(())
-    }
-    fn terminate(&self) -> PortResult<()> {
-        Ok(())
-    }
-}
-
-struct NoopAcp;
-impl AcpLauncherPort for NoopAcp {
-    fn max_concurrent_starts(&self) -> usize {
-        1
-    }
-    fn launch_session(
-        &self,
-        _: &AcpSpawnSpec,
-        _: Arc<dyn AcpEventSink>,
-    ) -> PortResult<Box<dyn AcpSessionPort>> {
-        Ok(Box::new(NoopSession))
-    }
-}
-
-struct NoopWorktree;
-impl WorktreePort for NoopWorktree {
-    fn supports_git_worktree(&self) -> bool {
-        false
-    }
-    fn acquire_worktree(
-        &self,
-        pid: &LocalProjectId,
-        root: &Path,
-        sid: &SessionId,
-        base: Option<&str>,
-    ) -> PortResult<WorktreeLease> {
-        Ok(WorktreeLease {
-            session_id: sid.clone(),
-            project_id: pid.clone(),
-            branch_name: "main".to_string(),
-            base_branch: base.map(ToOwned::to_owned),
-            worktree_path: root.to_path_buf(),
-        })
-    }
-    fn release_worktree(&self, _: &WorktreeLease) -> PortResult<()> {
-        Ok(())
-    }
-}
 
 #[derive(Default)]
 struct RecordingSorbetControl {
@@ -628,32 +451,11 @@ fn build_harness() -> E2eeTestHarness {
     );
 
     let runtime = DaemonRuntime::new(DaemonDependencies {
-        machine_id: machine_id.clone(),
-        identity: Arc::new(StaticMachineIdentity(machine_id.clone())),
-        default_cwd: PathBuf::from("."),
-        shell_command: ("/bin/sh".to_string(), vec![]),
-        agent_env_builder: Arc::new(|_| BTreeMap::new()),
-        terminal_env_builder: Arc::new(|_| BTreeMap::new()),
-        storage_lease_mode: StorageLeaseMode::OnlineHost,
-        storage_lease: None,
         engine,
-        history: Arc::new(NoopHistory),
-        inbox: Arc::new(NoopInbox),
-        projects: Arc::new(NoopProjects),
-        schedule_repo: Arc::new(UnavailableScheduleRepo),
-        schedule_ledger: Arc::new(UnavailableScheduleLedger),
-        automation_store: Arc::new(UnavailableAutomationStore),
-        automation_sandbox: Arc::new(UnavailableAutomationSandbox),
-        pr_poller_store: Arc::new(UnavailablePrPollerStore),
-        github_poller: Arc::new(UnavailableGithubPollerClient),
-        diff_store: Arc::new(NoopDiffs),
-        artifacts: Arc::new(NoopArtifacts(ManagedArtifactSource::Disabled)),
-        acp: Arc::new(NoopAcp),
-        pty: Arc::new(UnavailablePtyPort),
-        worktree: Arc::new(NoopWorktree),
-        backend: None,
+        artifacts: Arc::new(UnresolvedArtifacts(ManagedArtifactSource::Disabled)),
         clock: Arc::clone(&clock) as Arc<dyn lody_ports::ClockPort>,
         ids,
+        ..crate::support::noop_deps(machine_id.clone())
     })
     .with_data_plane(Arc::clone(&hub) as Arc<dyn DataPlaneSyncPort>)
     .with_e2ee_trust(Arc::clone(&trust) as Arc<dyn lody_runtime::E2eeWorkspaceTrustPort>)

@@ -688,7 +688,6 @@ impl DeviceCredentialResolver for RuntimeDeviceCredentialResolver {
 
 /// Builds the production [`LoroE2eeRuntimeEngine`] wired to [`ConvexE2eeBackend`] with a
 /// dynamic host-session [`ConvexAuthProvider`] and [`RuntimeDeviceCredentialResolver`] injection.
-#[cfg(feature = "sqlite-store")]
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn build_production_e2ee_engine(
     repo_client: Arc<loro_repo_client::RepoClient>,

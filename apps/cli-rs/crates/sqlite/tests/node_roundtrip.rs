@@ -518,20 +518,14 @@ fn pebble_node_to_rust_to_node_sqlite_roundtrip_is_lossless_and_schema_strict() 
             ])
         );
 
-        // Historical Node delegated operation is readable from Rust.
-        let node_op = store
+        // Node already handed this result to its session: Rust must not deliver it again.
+        let undelivered = store
             .list_delegated_results(&ws, None, 100)
-            .map(|rows| {
-                rows.into_iter()
-                    .find(|r| r.operation_id == "op_node_hist_1")
-            })
-            .expect("read historical node op")
-            .expect("op_node_hist_1 present");
-        assert!(node_op.succeeded);
-        assert_eq!(node_op.child_session_id.0, "child_node_1");
-        assert_eq!(
-            node_op.summary_preview,
-            "Node historical delegated completion"
+            .expect("read node operations");
+        assert!(
+            undelivered
+                .iter()
+                .all(|r| r.operation_id != "op_node_hist_1")
         );
 
         // Exercise `inbox_sessions` pause toggle (table created by Node with `last_chain_depth`).

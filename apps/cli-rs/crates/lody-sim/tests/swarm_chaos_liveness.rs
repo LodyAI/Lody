@@ -5,7 +5,9 @@ mod common;
 use async_trait::async_trait;
 use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD as BASE64_STANDARD;
-use common::{SharedBlindRepo, SimClientNode, render_today_outline};
+use common::{
+    SimClientNode, assert_bytes_absent, assert_cloud_stores_only_ciphertext, render_today_outline,
+};
 use lody_client::today::{
     TodayCommand, TodayNodeView, TodayOutline, TodayPasteKind, TodayRichText, parse_today_date,
 };
@@ -29,6 +31,7 @@ use loro_e2ee::{
     RecoveryVaultCasOutcome, RecoveryVaultCiphertextDto, RecoveryVaultIndexVersionDto,
     SignedSnapshotRecord, SimBackendOp, SimControlCloud, StageToken, StagedEpochBundle,
 };
+use loro_repo_engine::SimStreamsCloud;
 use serde_json::json;
 use sha2::{Digest, Sha256};
 use std::collections::BTreeSet;
@@ -606,7 +609,7 @@ async fn run_swarm_chaos_scenario(
 
     let tmp = TempDir::new().expect("tempdir");
     let cloud = Arc::new(SimControlCloud::default());
-    let repo = Arc::new(SharedBlindRepo::open(tmp.path()));
+    let streams = SimStreamsCloud::new();
     let ws = WorkspaceId(format!("ws-chaos-{seed_idx}"));
 
     let clock_a = Arc::new(SimClock::default());
@@ -619,40 +622,34 @@ async fn run_swarm_chaos_scenario(
     let proxy_c = Arc::new(ChaosCloudProxy::new(Arc::clone(&cloud)));
     let proxy_d = Arc::new(ChaosCloudProxy::new(Arc::clone(&cloud)));
 
-    let client_a = SimClientNode::create_with_backend(
+    let client_a = SimClientNode::create(
         "swarm_a",
         tmp.path(),
         "alice@lody",
-        Arc::clone(&cloud),
         Arc::clone(&proxy_a) as Arc<dyn E2eeBackend>,
-        &repo,
+        &streams,
         Arc::clone(&clock_a),
         true,
-        None,
     )
     .await;
-    let mut client_b = SimClientNode::create_with_backend(
+    let mut client_b = SimClientNode::create(
         "swarm_b",
         tmp.path(),
         "alice@lody",
-        Arc::clone(&cloud),
         Arc::clone(&proxy_b) as Arc<dyn E2eeBackend>,
-        &repo,
+        &streams,
         Arc::clone(&clock_b),
         false,
-        None,
     )
     .await;
-    let mut client_c = SimClientNode::create_with_backend(
+    let mut client_c = SimClientNode::create(
         "swarm_c",
         tmp.path(),
         "carol@lody",
-        Arc::clone(&cloud),
         Arc::clone(&proxy_c) as Arc<dyn E2eeBackend>,
-        &repo,
+        &streams,
         Arc::clone(&clock_c),
         true,
-        None,
     )
     .await;
 
@@ -716,16 +713,14 @@ async fn run_swarm_chaos_scenario(
     // Optional sacrificial member D for WipeRace.
     let d_member_hex = hex::encode([0x85u8; 16]);
     let mut client_d = if sampled_faults.contains(&ChaosFault::WipeRace) {
-        let d = SimClientNode::create_with_backend(
+        let d = SimClientNode::create(
             "swarm_d",
             tmp.path(),
             "dave@lody",
-            Arc::clone(&cloud),
             Arc::clone(&proxy_d) as Arc<dyn E2eeBackend>,
-            &repo,
+            &streams,
             Arc::clone(&clock_d),
             true,
-            None,
         )
         .await;
         admit_member_and_sync(&client_a, &d, &ws, genesis, 0x80).await;
@@ -772,18 +767,14 @@ async fn run_swarm_chaos_scenario(
         .insert_first("CONFIDENTIAL_SWARM_ROOT", None)
         .expect("seed root");
     client_a
-        .runtime
-        .doc_bridge()
-        .apply_local_update(doc_id, doc_a.export(ExportMode::Snapshot).expect("snap"))
-        .await
-        .expect("A push baseline");
+        .push_doc(
+            &ws,
+            doc_id,
+            doc_a.export(ExportMode::Snapshot).expect("snap"),
+        )
+        .await;
     for (node, doc) in [(&client_b, &doc_b), (&client_c, &doc_c)] {
-        let bytes = node
-            .runtime
-            .doc_bridge()
-            .open_doc(doc_id)
-            .await
-            .expect("pull baseline");
+        let bytes = node.pull_doc(&ws, doc_id).await;
         doc.import(&bytes).expect("import baseline");
     }
 
@@ -813,6 +804,9 @@ async fn run_swarm_chaos_scenario(
     let mut wipe_triggered = false;
     let mut d_wiped_confirmed = false;
     let mut max_observed_epoch_ms = clock_a.now_epoch_ms().as_u64();
+    // What each client has handed to its engine. A refused write goes out with the next one.
+    let [mut written_a, mut written_b, mut written_c] =
+        [&doc_a, &doc_b, &doc_c].map(LoroDoc::oplog_vv);
 
     for round in 0..4usize {
         trace.push(format!("chaos_round={round}"));
@@ -823,21 +817,21 @@ async fn run_swarm_chaos_scenario(
             if victim == 0 {
                 proxy_b.set_partitioned(true);
                 proxy_c.set_partitioned(false);
-                client_b.repo_log.lock().data_partitioned = true;
-                client_c.repo_log.lock().data_partitioned = false;
+                client_b.disconnect_streams().await;
+                client_c.reconnect_streams();
                 trace.push("fault:partition=B".to_string());
             } else {
                 proxy_c.set_partitioned(true);
                 proxy_b.set_partitioned(false);
-                client_c.repo_log.lock().data_partitioned = true;
-                client_b.repo_log.lock().data_partitioned = false;
+                client_c.disconnect_streams().await;
+                client_b.reconnect_streams();
                 trace.push("fault:partition=C".to_string());
             }
         } else {
             proxy_b.set_partitioned(false);
             proxy_c.set_partitioned(false);
-            client_b.repo_log.lock().data_partitioned = false;
-            client_c.repo_log.lock().data_partitioned = false;
+            client_b.reconnect_streams();
+            client_c.reconnect_streams();
         }
 
         // PacketDrop: inject deterministic packet drops on cloud proxies + SimControlCloud.
@@ -991,6 +985,8 @@ async fn run_swarm_chaos_scenario(
                 d.exec_e2ee(&ws, "complete_pending_wipe", json!({}))
                     .await
                     .expect("D complete_pending_wipe");
+                assert!(!d.holds_epoch_key(&ws));
+                assert_eq!(d.workspace_files(&ws), Vec::<String>::new());
                 let d_unlock_err = d
                     .exec_e2ee(&ws, "unlock", json!({}))
                     .await
@@ -1002,24 +998,31 @@ async fn run_swarm_chaos_scenario(
         }
 
         // Healthy / partitioned clients mutate local Today CRDT and attempt sync/push.
-        for (tag, node, doc, proxy) in [
-            ("A", &client_a, &doc_a, &proxy_a),
-            ("B", &client_b, &doc_b, &proxy_b),
-            ("C", &client_c, &doc_c, &proxy_c),
+        for (tag, node, doc, written, proxy) in [
+            ("A", &client_a, &doc_a, &mut written_a, &proxy_a),
+            ("B", &client_b, &doc_b, &mut written_b, &proxy_b),
+            ("C", &client_c, &doc_c, &mut written_c, &proxy_c),
         ] {
-            let vv_before = doc.oplog_vv();
             let op_label = apply_deterministic_outline_op(doc, tag, round, &mut rng);
-            let delta = doc.export(ExportMode::updates(&vv_before)).expect("delta");
+            let delta = doc.export(ExportMode::updates(written)).expect("delta");
             let push_res = node
                 .runtime
                 .doc_bridge()
                 .apply_local_update(doc_id, delta)
                 .await;
             let push_tag = match push_res {
-                Ok(_) => "ok",
+                Ok(()) => {
+                    *written = doc.oplog_vv();
+                    "ok"
+                }
                 Err(ref e) if e.kind == PortErrorKind::Forbidden => "forbidden",
                 Err(_) => "transient_err",
             };
+            if proxy.partitioned.load(Ordering::SeqCst) {
+                node.sync_doc(&ws, doc_id)
+                    .await
+                    .expect_err("a partitioned client must not reach the document cloud");
+            }
             let sync_res = node.exec_e2ee(&ws, "sync_ledger", json!({})).await;
             let sync_tag = if sync_res.is_ok() { "ok" } else { "err" };
             let _env_res = node.exec_e2ee(&ws, "sync_envelopes", json!({})).await;
@@ -1039,7 +1042,7 @@ async fn run_swarm_chaos_scenario(
 
         // ReconnectBurst: restart B and C rapidly across chaos rounds.
         if sampled_faults.contains(&ChaosFault::ReconnectBurst) && (round == 1 || round == 3) {
-            client_b = client_b.restart(&repo, None).await;
+            client_b = client_b.restart(None).await;
             client_b
                 .exec_e2ee(&ws, "unlock", json!({ "genesisHash": genesis_hash }))
                 .await
@@ -1051,7 +1054,7 @@ async fn run_swarm_chaos_scenario(
                 .expect("B active after restart");
 
             if round == 3 {
-                client_c = client_c.restart(&repo, None).await;
+                client_c = client_c.restart(None).await;
                 client_c
                     .exec_e2ee(&ws, "unlock", json!({ "genesisHash": genesis_hash }))
                     .await
@@ -1075,7 +1078,7 @@ async fn run_swarm_chaos_scenario(
     }
     while cloud.fetch_ledger_events(&genesis, 0, 1).await.is_err() {}
     for node in [&client_a, &client_b, &client_c] {
-        node.repo_log.lock().data_partitioned = false;
+        node.reconnect_streams();
     }
     for clk in [&clock_a, &clock_b, &clock_c] {
         clk.set_monotonic_rewind_ms(0);
@@ -1099,10 +1102,10 @@ async fn run_swarm_chaos_scenario(
 
     let mut converged_round = None;
     for heal_round in 1..=MAX_HEAL_ROUNDS {
-        for (node, doc) in [
-            (&client_a, &doc_a),
-            (&client_b, &doc_b),
-            (&client_c, &doc_c),
+        for (node, doc, written) in [
+            (&client_a, &doc_a, &mut written_a),
+            (&client_b, &doc_b, &mut written_b),
+            (&client_c, &doc_c, &mut written_c),
         ] {
             node.exec_e2ee(&ws, "sync_ledger", json!({}))
                 .await
@@ -1111,30 +1114,29 @@ async fn run_swarm_chaos_scenario(
                 .await
                 .expect("heal sync_envelopes");
 
-            // Push full snapshot from each healthy replica so offline-partitioned mutations
-            // or transient-dropped deltas are sealed under the latest epoch.
-            let snap = doc.export(ExportMode::Snapshot).expect("export snap");
-            node.runtime
-                .doc_bridge()
-                .apply_local_update(doc_id, snap)
-                .await
-                .expect("heal push snapshot");
+            // The engine kept the offline writes it accepted and uploads them by itself. Only
+            // writes it refused are written again.
+            if *written != doc.oplog_vv() {
+                let delta = doc.export(ExportMode::updates(written)).expect("delta");
+                node.runtime
+                    .doc_bridge()
+                    .apply_local_update(doc_id, delta)
+                    .await
+                    .expect("heal write");
+                *written = doc.oplog_vv();
+            }
+            node.sync_doc(&ws, doc_id).await.expect("heal upload");
         }
 
-        // Pull merged encrypted state in deterministic order (and reverse order on round 1 if Reorder was active).
         for (node, doc) in [
             (&client_a, &doc_a),
             (&client_b, &doc_b),
             (&client_c, &doc_c),
         ] {
-            let merged_bytes = node
-                .runtime
-                .doc_bridge()
-                .open_doc(doc_id)
-                .await
-                .expect("heal open_doc");
-            doc.import(&merged_bytes).expect("heal import merged");
+            let merged = node.pull_doc(&ws, doc_id).await;
+            doc.import(&merged).expect("heal import merged");
         }
+        [written_a, written_b, written_c] = [&doc_a, &doc_b, &doc_c].map(LoroDoc::oplog_vv);
 
         let sa = canonical_today_snapshot_and_vv(&doc_a);
         let sb = canonical_today_snapshot_and_vv(&doc_b);
@@ -1210,22 +1212,10 @@ async fn run_swarm_chaos_scenario(
     assert_eq!(cloud.stage_calls(), stage_before_steady);
     assert_eq!(cloud.commit_calls(), commit_before_steady);
 
-    // 5. Blind storage confidentiality check: zero Today plaintext bytes on disk.
-    let blind_disk = repo.raw_disk_bytes();
-    assert!(
-        !blind_disk
-            .windows(b"CONFIDENTIAL_SWARM_ROOT".len())
-            .any(|w| w == b"CONFIDENTIAL_SWARM_ROOT"),
-        "Today plaintext leaked to blind_repo.sqlite!"
-    );
+    // 5. Neither the cloud nor the key stores show any Today plaintext.
+    assert_cloud_stores_only_ciphertext(&streams, &["CONFIDENTIAL_"]).await;
     for node in [&client_a, &client_b, &client_c] {
-        let e2ee_disk = node.raw_store_bytes();
-        assert!(
-            !e2ee_disk
-                .windows(b"CONFIDENTIAL_SWARM_ROOT".len())
-                .any(|w| w == b"CONFIDENTIAL_SWARM_ROOT"),
-            "Today plaintext leaked to SqliteE2eeStore!"
-        );
+        assert_bytes_absent(&node.raw_store_bytes(), "CONFIDENTIAL_", "e2ee.sqlite3");
     }
 
     if sampled_faults.contains(&ChaosFault::WipeRace) {
