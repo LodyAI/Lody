@@ -1,21 +1,19 @@
+use crate::support::InMemoryProjects;
+use crate::support::UnresolvedArtifacts;
+mod support;
+
+use crate::support::NoopControlPlane;
 use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD;
 use lody_app::{
-    ApplicationService, BackendProfile, EntitlementStatus, LocalE2eeControlPort,
-    LocalProjectRecord, MachineId, PortError, PortResult, ProfileId, SessionId, UserId,
-    VerifiedPrincipal, WorkspaceId,
+    ApplicationService, BackendProfile, EntitlementStatus, LocalE2eeControlPort, MachineId,
+    PortError, PortResult, ProfileId, SessionId, UserId, VerifiedPrincipal, WorkspaceId,
 };
 use lody_engine::{LoroEngineHub, RepoEngineClient};
 use lody_ports::{
-    AcpEventSink, AcpLauncherPort, AcpSessionPort, AcpSpawnSpec, ArtifactRegistryPort,
     BackendNetworkPolicy, BackendPort, CapabilitySet, ControlPlanePort, DataPlaneSyncPort,
-    DiffCaptureScope, DiffStorePort, EntitlementPort, HistoryPort, HistoryTurnRecord,
-    InboxStorePort, InstalledArtifact, LocalProjectId, ManagedArtifactSource, PermissionDecision,
-    PlatformCapability, ProjectStorePort, SequentialIdGenerator, StaticMachineIdentity,
-    SteerVerdict, StorageLeaseMode, StreamsSyncToken, SubmissionStage, TurnDiffSummary, TurnId,
-    UnavailableAutomationSandbox, UnavailableAutomationStore, UnavailableGithubPollerClient,
-    UnavailablePrPollerStore, UnavailablePtyPort, UnavailableScheduleLedger,
-    UnavailableScheduleRepo, VirtualClock, WellKnownDiscoveryDocument, WorktreePort,
+    EntitlementPort, ManagedArtifactSource, PlatformCapability, ProjectStorePort,
+    SequentialIdGenerator, VirtualClock, WellKnownDiscoveryDocument, WorktreePort,
 };
 use lody_runtime::e2ee_gateway::{DaemonE2eeBusinessRpcExecutor, E2eeBusinessRpcExecutor};
 use lody_runtime::{DaemonDependencies, DaemonRuntime};
@@ -28,179 +26,6 @@ use std::process::Command;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use tempfile::TempDir;
-
-struct NoopInbox;
-impl InboxStorePort for NoopInbox {
-    fn admit_turn(
-        &self,
-        _: &lody_ports::AdmittedTurnInput,
-    ) -> PortResult<lody_ports::AdmissionVerdict> {
-        Ok(lody_ports::AdmissionVerdict::Admitted)
-    }
-    fn claim_next_runnable(
-        &self,
-        _: &WorkspaceId,
-        _: &SessionId,
-    ) -> PortResult<Option<lody_ports::AdmittedTurnInput>> {
-        Ok(None)
-    }
-    fn update_submission_stage(
-        &self,
-        _: &WorkspaceId,
-        _: &SessionId,
-        _: &TurnId,
-        _: SubmissionStage,
-    ) -> PortResult<()> {
-        Ok(())
-    }
-    fn set_inbox_paused(&self, _: &WorkspaceId, _: &SessionId, _: bool) -> PortResult<()> {
-        Ok(())
-    }
-}
-
-struct NoopHistory;
-impl HistoryPort for NoopHistory {
-    fn backend_name(&self) -> &'static str {
-        "noop"
-    }
-    fn is_user_turn_durable(&self, _: &WorkspaceId, _: &SessionId, _: &TurnId) -> PortResult<bool> {
-        Ok(true)
-    }
-    fn read_session_turns(
-        &self,
-        _: &WorkspaceId,
-        _: &SessionId,
-    ) -> PortResult<Vec<HistoryTurnRecord>> {
-        Ok(Vec::new())
-    }
-    fn upsert_turn_record(
-        &self,
-        _: &WorkspaceId,
-        _: &SessionId,
-        _: &HistoryTurnRecord,
-    ) -> PortResult<()> {
-        Ok(())
-    }
-}
-
-struct InMemoryProjects(parking_lot::Mutex<BTreeMap<LocalProjectId, LocalProjectRecord>>);
-impl ProjectStorePort for InMemoryProjects {
-    fn register_project(&self, name: &str, root: &Path) -> PortResult<LocalProjectRecord> {
-        let rec = LocalProjectRecord {
-            project_id: LocalProjectId(name.to_string()),
-            name: name.to_string(),
-            root_path: root.to_path_buf(),
-            git_summary: None,
-        };
-        self.0.lock().insert(rec.project_id.clone(), rec.clone());
-        Ok(rec)
-    }
-    fn list_projects(&self) -> PortResult<Vec<LocalProjectRecord>> {
-        Ok(self.0.lock().values().cloned().collect())
-    }
-    fn get_project(&self, id: &LocalProjectId) -> PortResult<Option<LocalProjectRecord>> {
-        Ok(self.0.lock().get(id).cloned())
-    }
-}
-
-struct NoopDiffs;
-impl DiffStorePort for NoopDiffs {
-    fn capture_turn_snapshot(
-        &self,
-        _: &WorkspaceId,
-        sid: &SessionId,
-        tid: &TurnId,
-        _: &Path,
-        _: &DiffCaptureScope,
-        _: i64,
-    ) -> PortResult<TurnDiffSummary> {
-        Ok(TurnDiffSummary {
-            session_id: sid.clone(),
-            turn_id: tid.clone(),
-            files: Vec::new(),
-        })
-    }
-    fn read_turn_diff(
-        &self,
-        _: &WorkspaceId,
-        _: &SessionId,
-        _: &TurnId,
-        _: i64,
-    ) -> PortResult<Option<TurnDiffSummary>> {
-        Ok(None)
-    }
-}
-
-struct NoopArtifacts(ManagedArtifactSource);
-impl ArtifactRegistryPort for NoopArtifacts {
-    fn source(&self) -> &ManagedArtifactSource {
-        &self.0
-    }
-    fn ensure_installed(&self, _: &str, _: &str) -> PortResult<InstalledArtifact> {
-        Err(PortError::capability_unavailable("artifacts"))
-    }
-}
-
-struct NoopSession;
-impl AcpSessionPort for NoopSession {
-    fn acp_session_id(&self) -> &str {
-        "noop"
-    }
-    fn send_prompt(&self, _: &str) -> PortResult<()> {
-        Ok(())
-    }
-    fn steer(&self, _: &str) -> PortResult<SteerVerdict> {
-        Ok(SteerVerdict::Applied)
-    }
-    fn reply_permission(&self, _: &PermissionDecision) -> PortResult<()> {
-        Ok(())
-    }
-    fn cancel_turn(&self) -> PortResult<()> {
-        Ok(())
-    }
-    fn terminate(&self) -> PortResult<()> {
-        Ok(())
-    }
-}
-
-struct NoopAcp;
-impl AcpLauncherPort for NoopAcp {
-    fn max_concurrent_starts(&self) -> usize {
-        1
-    }
-    fn launch_session(
-        &self,
-        _: &AcpSpawnSpec,
-        _: Arc<dyn AcpEventSink>,
-    ) -> PortResult<Box<dyn AcpSessionPort>> {
-        Ok(Box::new(NoopSession))
-    }
-}
-
-struct DummyControl;
-impl ControlPlanePort for DummyControl {
-    fn verify_machine_access(
-        &self,
-        _: &lody_ports::MachineAccessCheck,
-    ) -> PortResult<lody_ports::MachineAccessDecision> {
-        Err(PortError::capability_unavailable("control"))
-    }
-    fn register_machine(&self, _: &WorkspaceId, _: &MachineId) -> PortResult<()> {
-        Err(PortError::capability_unavailable("control"))
-    }
-    fn mint_streams_sync_token(&self, _: &WorkspaceId) -> PortResult<StreamsSyncToken> {
-        Err(PortError::capability_unavailable("control"))
-    }
-    fn verify_session_history_read(
-        &self,
-        _: &WorkspaceId,
-        _: &MachineId,
-        _: &SessionId,
-        _: &str,
-    ) -> PortResult<bool> {
-        Ok(false)
-    }
-}
 
 struct ToggleEntitlement {
     allow_large_download: Arc<AtomicBool>,
@@ -218,7 +43,7 @@ impl EntitlementPort for ToggleEntitlement {
 
 struct ToggleBackend {
     profile: BackendProfile,
-    control: DummyControl,
+    control: NoopControlPlane,
     entitlement: ToggleEntitlement,
 }
 
@@ -308,7 +133,7 @@ impl Harness {
                     },
                     network: BackendNetworkPolicy::default(),
                 },
-                control: DummyControl,
+                control: NoopControlPlane,
                 entitlement: ToggleEntitlement {
                     allow_large_download: Arc::clone(&paid_plan),
                 },
@@ -316,32 +141,15 @@ impl Harness {
         });
 
         let deps = DaemonDependencies {
-            machine_id: machine_id.clone(),
-            identity: Arc::new(StaticMachineIdentity(machine_id.clone())),
             default_cwd: tmp.path().to_path_buf(),
-            shell_command: ("/bin/sh".to_string(), vec![]),
-            agent_env_builder: Arc::new(|_| BTreeMap::new()),
-            terminal_env_builder: Arc::new(|_| BTreeMap::new()),
-            storage_lease_mode: StorageLeaseMode::OnlineHost,
             engine: Arc::new(RepoEngineClient::new(Arc::clone(&hub))),
-            inbox: Arc::new(NoopInbox),
-            history: Arc::new(NoopHistory),
             projects,
             worktree,
-            diff_store: Arc::new(NoopDiffs),
-            artifacts: Arc::new(NoopArtifacts(ManagedArtifactSource::Disabled)),
-            acp: Arc::new(NoopAcp),
-            pty: Arc::new(UnavailablePtyPort),
+            artifacts: Arc::new(UnresolvedArtifacts(ManagedArtifactSource::Disabled)),
             backend,
             clock: Arc::new(VirtualClock::new(1_700_000_000_000)),
             ids: Arc::new(SequentialIdGenerator::new(1)),
-            schedule_repo: Arc::new(UnavailableScheduleRepo),
-            schedule_ledger: Arc::new(UnavailableScheduleLedger),
-            automation_store: Arc::new(UnavailableAutomationStore),
-            automation_sandbox: Arc::new(UnavailableAutomationSandbox),
-            pr_poller_store: Arc::new(UnavailablePrPollerStore),
-            github_poller: Arc::new(UnavailableGithubPollerClient),
-            storage_lease: None,
+            ..crate::support::noop_deps(machine_id.clone())
         };
         let runtime = DaemonRuntime::new(deps)
             .with_data_plane(Arc::clone(&hub) as Arc<dyn DataPlaneSyncPort>)

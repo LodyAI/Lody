@@ -1,3 +1,6 @@
+use crate::support::UserOneControlPlane;
+mod support;
+
 use lody_app::{
     AppCommand, AppQuery, AppResponse, ApplicationService as _, McpChatRequest, McpCreateRequest,
     McpOperationCancelRequest, McpOperationListRequest, McpOrchestrationOutcome,
@@ -8,18 +11,14 @@ use lody_ports::{
     AcpSessionPort, AcpSpawnSpec, AdmissionVerdict, AdmittedTurnInput, ArtifactRegistryPort,
     AuthMethodDescriptor, BackendNetworkPolicy, BackendPort, BackendProfile, CapabilitySet,
     ClockPort, CloudAttachmentUploadPort, ControlPlanePort, DataPlanePushSink, DataPlaneRoom,
-    DataPlaneSyncPort, DiffCaptureScope, DiffStorePort, HistoryPort, HistoryTurnRecord,
-    InboxStorePort, InstalledArtifact, LocalMachineRegistration, LocalProjectId,
-    LocalProjectRecord, MachineAccessCheck, MachineAccessDecision, MachineId,
-    ManagedArtifactSource, OperationItemError, OperationItemStatus, OperationKind, OperationState,
-    PermissionDecision, PortError, PortErrorKind, PortResult, ProfileId, ProjectStorePort,
-    RemoteMachinePresence, RemoteSyncHandle, RoomObserverGeneration, SequentialIdGenerator,
-    SessionId, StaticMachineIdentity, SteerVerdict, StorageLeaseMode, StoredOperationRecord,
-    StreamsSyncToken, SubmissionStage, TurnDiffSummary, TurnId, UnavailableAutomationSandbox,
-    UnavailableAutomationStore, UnavailablePrPollerStore, UnavailablePtyPort,
-    UnavailableScheduleLedger, UnavailableScheduleRepo, UploadedSessionFile, UploadedSessionImage,
+    DataPlaneSyncPort, HistoryPort, HistoryTurnRecord, InboxStorePort, InstalledArtifact,
+    LocalMachineRegistration, LocalProjectId, LocalProjectRecord, MachineId, ManagedArtifactSource,
+    OperationItemError, OperationItemStatus, OperationKind, OperationState, PermissionDecision,
+    PortError, PortErrorKind, PortResult, ProfileId, ProjectStorePort, RemoteMachinePresence,
+    RemoteSyncHandle, RoomObserverGeneration, SequentialIdGenerator, SessionId, SteerVerdict,
+    StoredOperationRecord, SubmissionStage, TurnId, UploadedSessionFile, UploadedSessionImage,
     UserId, VerifiedPrincipal, VirtualClock, WellKnownDiscoveryDocument, WorkspaceId,
-    WorktreeLease, WorktreePort, build_operation_completion_value, format_iso_millis,
+    build_operation_completion_value, format_iso_millis,
 };
 use lody_runtime::{DaemonDependencies, DaemonRuntime};
 use serde_json::{Map, Value, json};
@@ -58,59 +57,6 @@ impl ArtifactRegistryPort for NoopArtifacts {
             resume_session_id: None,
             session_config: None,
         })
-    }
-}
-
-struct NoopWorktree;
-impl WorktreePort for NoopWorktree {
-    fn supports_git_worktree(&self) -> bool {
-        true
-    }
-    fn acquire_worktree(
-        &self,
-        project_id: &LocalProjectId,
-        project_root: &Path,
-        session_id: &SessionId,
-        base_branch: Option<&str>,
-    ) -> PortResult<WorktreeLease> {
-        Ok(WorktreeLease {
-            session_id: session_id.clone(),
-            project_id: project_id.clone(),
-            branch_name: format!("session/{}", session_id.0),
-            base_branch: base_branch.map(ToOwned::to_owned),
-            worktree_path: project_root.join("wt").join(&session_id.0),
-        })
-    }
-    fn release_worktree(&self, _: &WorktreeLease) -> PortResult<()> {
-        Ok(())
-    }
-}
-
-struct NoopDiff;
-impl DiffStorePort for NoopDiff {
-    fn capture_turn_snapshot(
-        &self,
-        _: &WorkspaceId,
-        sid: &SessionId,
-        tid: &TurnId,
-        _: &Path,
-        _: &DiffCaptureScope,
-        _: i64,
-    ) -> PortResult<TurnDiffSummary> {
-        Ok(TurnDiffSummary {
-            session_id: sid.clone(),
-            turn_id: tid.clone(),
-            files: Vec::new(),
-        })
-    }
-    fn read_turn_diff(
-        &self,
-        _: &WorkspaceId,
-        _: &SessionId,
-        _: &TurnId,
-        _: i64,
-    ) -> PortResult<Option<TurnDiffSummary>> {
-        Ok(None)
     }
 }
 
@@ -618,40 +564,6 @@ impl InboxStorePort for TestInbox {
     }
 }
 
-struct StubControlPlane;
-impl ControlPlanePort for StubControlPlane {
-    fn verify_machine_access(&self, _: &MachineAccessCheck) -> PortResult<MachineAccessDecision> {
-        Ok(MachineAccessDecision::Allowed)
-    }
-    fn verify_delegated_machine_access(
-        &self,
-        _: &MachineAccessCheck,
-    ) -> PortResult<MachineAccessDecision> {
-        Ok(MachineAccessDecision::Allowed)
-    }
-    fn register_machine(&self, _: &WorkspaceId, _: &MachineId) -> PortResult<()> {
-        Ok(())
-    }
-    fn mint_streams_sync_token(&self, _: &WorkspaceId) -> PortResult<StreamsSyncToken> {
-        Err(PortError::new(PortErrorKind::Unavailable, "unused"))
-    }
-    fn verify_session_history_read(
-        &self,
-        _: &WorkspaceId,
-        _: &MachineId,
-        _: &SessionId,
-        _: &str,
-    ) -> PortResult<bool> {
-        Ok(true)
-    }
-    fn has_authenticated_session(&self) -> Option<bool> {
-        Some(true)
-    }
-    fn authenticated_user_id(&self) -> PortResult<Option<UserId>> {
-        Ok(Some(UserId("user-1".to_string())))
-    }
-}
-
 #[derive(Default)]
 struct StubUploader {
     uploaded_images: Mutex<Vec<String>>,
@@ -726,7 +638,7 @@ impl CloudAttachmentUploadPort for StubUploader {
 
 struct StubBackend {
     profile: BackendProfile,
-    control: StubControlPlane,
+    control: UserOneControlPlane,
     uploader: Arc<StubUploader>,
 }
 
@@ -752,7 +664,7 @@ impl StubBackend {
                 },
                 network: BackendNetworkPolicy::default(),
             },
-            control: StubControlPlane,
+            control: UserOneControlPlane,
             uploader,
         }
     }
@@ -953,14 +865,8 @@ async fn setup_harness(encrypted: bool, with_backend: bool) -> CollabHarness {
 
     let runtime = DaemonRuntime::with_settling_timeout(
         DaemonDependencies {
-            machine_id: caller_mid.clone(),
-            identity: Arc::new(StaticMachineIdentity(caller_mid.clone())),
             default_cwd: default_cwd.clone(),
             shell_command: ("/bin/sh".to_string(), vec!["-c".to_string()]),
-            agent_env_builder: Arc::new(|_| BTreeMap::new()),
-            terminal_env_builder: Arc::new(|_| BTreeMap::new()),
-            storage_lease_mode: StorageLeaseMode::OnlineHost,
-            storage_lease: None,
             engine: Arc::new(RepoEngineClient::new(Arc::clone(&caller_hub))),
             history: Arc::new(StubHistory::default()),
             inbox: Arc::clone(&inbox) as Arc<dyn InboxStorePort>,
@@ -970,20 +876,12 @@ async fn setup_harness(encrypted: bool, with_backend: bool) -> CollabHarness {
                 root_path: default_cwd.clone(),
                 git_summary: None,
             }])),
-            schedule_repo: Arc::new(UnavailableScheduleRepo),
-            schedule_ledger: Arc::new(UnavailableScheduleLedger),
-            automation_store: Arc::new(UnavailableAutomationStore),
-            automation_sandbox: Arc::new(UnavailableAutomationSandbox),
-            pr_poller_store: Arc::new(UnavailablePrPollerStore),
-            github_poller: Arc::new(lody_ports::UnavailableGithubPollerClient),
-            diff_store: Arc::new(NoopDiff),
             artifacts: Arc::new(NoopArtifacts),
             acp: Arc::clone(&launcher) as Arc<dyn AcpLauncherPort>,
-            pty: Arc::new(UnavailablePtyPort),
-            worktree: Arc::new(NoopWorktree),
             backend,
             clock: Arc::clone(&clock) as Arc<dyn ClockPort>,
             ids: Arc::new(SequentialIdGenerator::default()),
+            ..crate::support::noop_deps(caller_mid.clone())
         },
         Duration::from_millis(80),
     )

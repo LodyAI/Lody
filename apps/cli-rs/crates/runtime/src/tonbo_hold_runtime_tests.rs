@@ -2,6 +2,7 @@ use super::test_support::{FakeClockAndTimers, FakeUnixHoldServer};
 use super::{TonboHoldManager, TonboHoldOptions, TonboHoldSleep};
 use crate::automation_runner::{ManagedRunLaunchSpec, ManagedRunRegistry};
 use crate::task_scope::TaskScope;
+use crate::test_support::NoopArtifacts;
 use crate::{DaemonDependencies, DaemonRuntime};
 use lody_app::{
     AppCommand, ApplicationService, MachineId, PermissionDecision, SessionId, TurnId, UserId,
@@ -10,14 +11,10 @@ use lody_app::{
 use lody_engine::{FlockProjectStore, LoroEngineHub, RepoEngineClient, RoostHistoryStore};
 use lody_ports::{
     AcpEventSink, AcpInboundEvent, AcpLauncherPort, AcpSessionPort, AcpSpawnSpec, AdmissionVerdict,
-    AdmittedTurnInput, ArtifactRegistryPort, AutomationRunExit, AutomationStorePort,
-    AutomationWaitCompletion, AutomationWaitRecord, AutomationWorkspaceScope, ClockPort,
-    DataPlaneSyncPort, DiffCaptureScope, DiffStorePort, InboxStorePort, InstalledArtifact,
-    LoroPendingUserTurn, ManagedArtifactSource, PortError, PortErrorKind, PortResult,
-    SequentialIdGenerator, StaticMachineIdentity, SteerVerdict, StorageLeaseMode, SubmissionStage,
-    TurnDiffSummary, UnavailableAutomationSandbox, UnavailableAutomationStore,
-    UnavailableGithubPollerClient, UnavailablePrPollerStore, UnavailablePtyPort,
-    UnavailableScheduleLedger, UnavailableScheduleRepo,
+    AdmittedTurnInput, AutomationRunExit, AutomationStorePort, AutomationWaitCompletion,
+    AutomationWaitRecord, AutomationWorkspaceScope, ClockPort, DataPlaneSyncPort, InboxStorePort,
+    LoroPendingUserTurn, PortError, PortResult, SequentialIdGenerator, SteerVerdict,
+    SubmissionStage, UnavailableAutomationStore,
 };
 use lody_worktree::GitWorktreeManager;
 use parking_lot::Mutex;
@@ -151,67 +148,6 @@ impl InboxStorePort for TestInboxStore {
             .ended
             .lock()
             .contains(&(ws.clone(), sid.clone(), tid.clone())))
-    }
-}
-
-struct TestArtifacts;
-
-impl ArtifactRegistryPort for TestArtifacts {
-    fn source(&self) -> &ManagedArtifactSource {
-        &ManagedArtifactSource::Disabled
-    }
-
-    fn resolve_acp_launch_spec(
-        &self,
-        cfg: &lody_ports::AgentConfigRecord,
-        cwd: &Path,
-        _: Vec<lody_ports::McpServerMount>,
-    ) -> PortResult<AcpSpawnSpec> {
-        Ok(AcpSpawnSpec {
-            adapter_id: cfg.agent_type.clone(),
-            command: PathBuf::from("true"),
-            args: Vec::new(),
-            env: BTreeMap::new(),
-            cwd: cwd.to_path_buf(),
-            mcp_mounts: Vec::new(),
-            resume_session_id: None,
-            session_config: None,
-        })
-    }
-
-    fn ensure_installed(&self, _: &str, _: &str) -> PortResult<InstalledArtifact> {
-        Err(PortError::new(PortErrorKind::Unavailable, "disabled"))
-    }
-}
-
-#[derive(Default)]
-struct NoopDiff;
-
-impl DiffStorePort for NoopDiff {
-    fn capture_turn_snapshot(
-        &self,
-        _: &WorkspaceId,
-        sid: &SessionId,
-        tid: &TurnId,
-        _: &Path,
-        _: &DiffCaptureScope,
-        _: i64,
-    ) -> PortResult<TurnDiffSummary> {
-        Ok(TurnDiffSummary {
-            session_id: sid.clone(),
-            turn_id: tid.clone(),
-            files: Vec::new(),
-        })
-    }
-
-    fn read_turn_diff(
-        &self,
-        _: &WorkspaceId,
-        _: &SessionId,
-        _: &TurnId,
-        _: i64,
-    ) -> PortResult<Option<TurnDiffSummary>> {
-        Ok(None)
     }
 }
 
@@ -442,32 +378,18 @@ fn build_test_deps(
 ) -> DaemonDependencies {
     let mid = MachineId(machine_id.to_string());
     DaemonDependencies {
-        machine_id: mid.clone(),
-        identity: Arc::new(StaticMachineIdentity(mid)),
         default_cwd: data_dir.to_path_buf(),
-        shell_command: ("/bin/sh".to_string(), Vec::new()),
-        agent_env_builder: Arc::new(|_| BTreeMap::new()),
-        terminal_env_builder: Arc::new(|_| BTreeMap::new()),
-        storage_lease_mode: StorageLeaseMode::OnlineHost,
-        storage_lease: None,
         engine: Arc::new(RepoEngineClient::new(Arc::clone(engine_hub))),
         history: Arc::new(RoostHistoryStore::new(Arc::clone(engine_hub))),
         inbox: Arc::new(TestInboxStore::default()),
         projects: Arc::new(FlockProjectStore::local(Arc::clone(engine_hub))),
-        schedule_repo: Arc::new(UnavailableScheduleRepo),
-        schedule_ledger: Arc::new(UnavailableScheduleLedger),
         automation_store,
-        automation_sandbox: Arc::new(UnavailableAutomationSandbox),
-        pr_poller_store: Arc::new(UnavailablePrPollerStore),
-        github_poller: Arc::new(UnavailableGithubPollerClient),
-        diff_store: Arc::new(NoopDiff),
-        artifacts: Arc::new(TestArtifacts),
+        artifacts: Arc::new(NoopArtifacts(lody_ports::ManagedArtifactSource::Disabled)),
         acp: Arc::new(ControlledAcpLauncher { state: acp_state }),
-        pty: Arc::new(UnavailablePtyPort),
         worktree: Arc::new(GitWorktreeManager::new(data_dir.join("repos"))),
-        backend: None,
         clock,
         ids: Arc::new(SequentialIdGenerator::new(1)),
+        ..crate::test_support::noop_deps(mid.clone())
     }
 }
 

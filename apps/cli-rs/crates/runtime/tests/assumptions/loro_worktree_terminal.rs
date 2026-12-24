@@ -478,32 +478,18 @@ fn build_real_loro_runtime_with_backend(
     pty.register_sink(1, term_sink);
     DaemonRuntime::with_settling_timeout(
         DaemonDependencies {
-            machine_id: mid.clone(),
-            identity: Arc::new(StaticMachineIdentity(mid)),
             default_cwd: default_cwd.to_path_buf(),
-            shell_command: ("/bin/sh".to_string(), Vec::new()),
-            agent_env_builder: Arc::new(|_| BTreeMap::new()),
-            terminal_env_builder: Arc::new(|_| BTreeMap::new()),
-            storage_lease_mode: StorageLeaseMode::OnlineHost,
-            storage_lease: None,
             engine: Arc::new(RepoEngineClient::new(Arc::clone(hub))),
             history: Arc::new(lody_engine::RoostHistoryStore::new(Arc::clone(hub))),
             inbox: Arc::new(MemoryInbox::default()),
             projects: Arc::new(FlockProjectStore::local(Arc::clone(hub))),
-            schedule_repo: Arc::new(UnavailableScheduleRepo),
-            schedule_ledger: Arc::new(UnavailableScheduleLedger),
-            automation_store: Arc::new(UnavailableAutomationStore),
-            automation_sandbox: Arc::new(UnavailableAutomationSandbox),
-            pr_poller_store: Arc::new(UnavailablePrPollerStore),
-            github_poller: Arc::new(lody_ports::UnavailableGithubPollerClient),
             diff_store: Arc::new(RecordingDiff::default()),
             artifacts: Arc::new(TestWorkdirArtifacts),
             acp: Arc::new(ScriptedWorkdirAcpLauncher { state: acp_state }),
             pty: Arc::new(pty),
             worktree: Arc::new(GitWorktreeManager::new(repos_root)),
             backend,
-            clock: Arc::new(SystemClock::new()),
-            ids: Arc::new(SystemIdGenerator::new()),
+            ..crate::support::noop_deps(mid.clone())
         },
         Duration::from_millis(40),
     )
@@ -1261,24 +1247,11 @@ rl.on("line", (line) => {
     pty.register_sink(1, term_sink);
     let runtime = DaemonRuntime::with_settling_timeout(
         DaemonDependencies {
-            machine_id: MachineId(mid.to_string()),
-            identity: Arc::new(StaticMachineIdentity(MachineId(mid.to_string()))),
             default_cwd: fake_home.clone(),
-            shell_command: ("/bin/sh".to_string(), Vec::new()),
-            agent_env_builder: Arc::new(|_| BTreeMap::new()),
-            terminal_env_builder: Arc::new(|_| BTreeMap::new()),
-            storage_lease_mode: StorageLeaseMode::OnlineHost,
-            storage_lease: None,
             engine: Arc::new(RepoEngineClient::new(Arc::clone(&hub))),
             history: Arc::new(lody_engine::RoostHistoryStore::new(Arc::clone(&hub))),
             inbox: Arc::new(MemoryInbox::default()),
             projects: Arc::new(FlockProjectStore::local(Arc::clone(&hub))),
-            schedule_repo: Arc::new(UnavailableScheduleRepo),
-            schedule_ledger: Arc::new(UnavailableScheduleLedger),
-            automation_store: Arc::new(UnavailableAutomationStore),
-            automation_sandbox: Arc::new(UnavailableAutomationSandbox),
-            pr_poller_store: Arc::new(UnavailablePrPollerStore),
-            github_poller: Arc::new(lody_ports::UnavailableGithubPollerClient),
             diff_store: Arc::new(RecordingDiff::default()),
             artifacts: Arc::new(CustomScriptArtifacts {
                 command: PathBuf::from("node"),
@@ -1290,9 +1263,7 @@ rl.on("line", (line) => {
             acp: Arc::new(lody_agent::StdioAcpLauncher::new(2)),
             pty: Arc::new(pty),
             worktree: Arc::new(GitWorktreeManager::new(&repos_root)),
-            backend: None,
-            clock: Arc::new(SystemClock::new()),
-            ids: Arc::new(SystemIdGenerator::new()),
+            ..crate::support::noop_deps(MachineId(mid.to_string()))
         },
         Duration::from_millis(40),
     )

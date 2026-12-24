@@ -966,18 +966,10 @@ fn build_session_meta_diff_patch(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{SystemClock, SystemIdGenerator};
+
+    use crate::SystemClock;
     use lody_ports::execution::{WorktreeLease, WorktreePort};
-    use lody_ports::{
-        AcpEventSink, AcpLauncherPort, AcpSessionPort, AcpSpawnSpec, AdmittedTurnInput,
-        AgentConfigRecord, ArtifactRegistryPort, DataPlaneDelta, DataPlaneSyncResult, EnginePort,
-        HistoryPort, HistoryTurnRecord, InboxStorePort, InstalledArtifact, LocalProjectRecord,
-        MachineId, ManagedArtifactSource, McpServerMount, PortErrorKind, SessionMetaSnapshot,
-        StaticMachineIdentity, StorageLeaseMode, TurnId, UnavailableAutomationSandbox,
-        UnavailableAutomationStore, UnavailableGithubPollerClient, UnavailablePrPollerStore,
-        UnavailablePtyPort, UnavailableScheduleLedger, UnavailableScheduleRepo,
-        WorkspaceSecurityMode,
-    };
+    use lody_ports::{DataPlaneDelta, DataPlaneSyncResult, LocalProjectRecord, MachineId};
     use std::process::Command;
     use std::sync::atomic::AtomicUsize;
     use std::time::Duration;
@@ -1168,140 +1160,6 @@ mod tests {
         }
     }
 
-    struct StubEngine;
-    impl EnginePort for StubEngine {
-        fn is_connected(&self) -> bool {
-            false
-        }
-        fn read_workspace_security_mode(
-            &self,
-            _: &WorkspaceId,
-        ) -> PortResult<WorkspaceSecurityMode> {
-            Ok(WorkspaceSecurityMode::Plaintext)
-        }
-        fn read_session_meta(
-            &self,
-            _: &WorkspaceId,
-            _: &SessionId,
-        ) -> PortResult<Option<SessionMetaSnapshot>> {
-            Ok(None)
-        }
-        fn upsert_session_meta(&self, _: &SessionMetaSnapshot) -> PortResult<()> {
-            Ok(())
-        }
-        fn set_message_queue_paused(
-            &self,
-            _: &WorkspaceId,
-            _: &SessionId,
-            _: bool,
-        ) -> PortResult<()> {
-            Ok(())
-        }
-    }
-
-    struct StubHistory;
-    impl HistoryPort for StubHistory {
-        fn backend_name(&self) -> &'static str {
-            "stub"
-        }
-        fn upsert_turn_record(
-            &self,
-            _: &WorkspaceId,
-            _: &SessionId,
-            _: &HistoryTurnRecord,
-        ) -> PortResult<()> {
-            Ok(())
-        }
-        fn read_session_turns(
-            &self,
-            _: &WorkspaceId,
-            _: &SessionId,
-        ) -> PortResult<Vec<HistoryTurnRecord>> {
-            Ok(Vec::new())
-        }
-        fn is_user_turn_durable(
-            &self,
-            _: &WorkspaceId,
-            _: &SessionId,
-            _: &TurnId,
-        ) -> PortResult<bool> {
-            Ok(true)
-        }
-    }
-
-    struct StubInbox;
-    impl InboxStorePort for StubInbox {
-        fn admit_turn(&self, _: &AdmittedTurnInput) -> PortResult<lody_ports::AdmissionVerdict> {
-            Ok(lody_ports::AdmissionVerdict::Admitted)
-        }
-        fn update_submission_stage(
-            &self,
-            _: &WorkspaceId,
-            _: &SessionId,
-            _: &TurnId,
-            _: lody_ports::SubmissionStage,
-        ) -> PortResult<()> {
-            Ok(())
-        }
-        fn claim_next_runnable(
-            &self,
-            _: &WorkspaceId,
-            _: &SessionId,
-        ) -> PortResult<Option<AdmittedTurnInput>> {
-            Ok(None)
-        }
-        fn record_delegated_result(
-            &self,
-            _: &lody_ports::DelegatedResultRecord,
-        ) -> PortResult<bool> {
-            Ok(true)
-        }
-        fn set_inbox_paused(&self, _: &WorkspaceId, _: &SessionId, _: bool) -> PortResult<()> {
-            Ok(())
-        }
-    }
-
-    struct StubArtifacts;
-    impl ArtifactRegistryPort for StubArtifacts {
-        fn source(&self) -> &ManagedArtifactSource {
-            &ManagedArtifactSource::Disabled
-        }
-        fn resolve_acp_launch_spec(
-            &self,
-            cfg: &AgentConfigRecord,
-            cwd: &Path,
-            _: Vec<McpServerMount>,
-        ) -> PortResult<AcpSpawnSpec> {
-            Ok(AcpSpawnSpec {
-                adapter_id: cfg.agent_type.clone(),
-                command: PathBuf::from("true"),
-                args: Vec::new(),
-                env: BTreeMap::new(),
-                cwd: cwd.to_path_buf(),
-                mcp_mounts: Vec::new(),
-                resume_session_id: None,
-                session_config: None,
-            })
-        }
-        fn ensure_installed(&self, _: &str, _: &str) -> PortResult<InstalledArtifact> {
-            Err(PortError::new(PortErrorKind::Unavailable, "stub"))
-        }
-    }
-
-    struct StubAcp;
-    impl AcpLauncherPort for StubAcp {
-        fn max_concurrent_starts(&self) -> usize {
-            2
-        }
-        fn launch_session(
-            &self,
-            _: &AcpSpawnSpec,
-            _: Arc<dyn AcpEventSink>,
-        ) -> PortResult<Box<dyn AcpSessionPort>> {
-            Err(PortError::new(PortErrorKind::Unavailable, "stub"))
-        }
-    }
-
     struct UnavailableGitWorktreePort;
     impl WorktreePort for UnavailableGitWorktreePort {
         fn supports_git_worktree(&self) -> bool {
@@ -1438,32 +1296,10 @@ mod tests {
             ))
         });
         Arc::new(DaemonDependencies {
-            machine_id: mid.clone(),
-            identity: Arc::new(StaticMachineIdentity(mid)),
-            default_cwd: PathBuf::from("."),
-            shell_command: ("/bin/sh".to_string(), Vec::new()),
-            agent_env_builder: Arc::new(|_| BTreeMap::new()),
-            terminal_env_builder: Arc::new(|_| BTreeMap::new()),
-            storage_lease_mode: StorageLeaseMode::OnlineHost,
-            storage_lease: None,
-            engine: Arc::new(StubEngine),
-            history: Arc::new(StubHistory),
-            inbox: Arc::new(StubInbox),
             projects: Arc::new(lody_engine::FlockProjectStore::local(hub)),
-            schedule_repo: Arc::new(UnavailableScheduleRepo),
-            schedule_ledger: Arc::new(UnavailableScheduleLedger),
-            automation_store: Arc::new(UnavailableAutomationStore),
-            automation_sandbox: Arc::new(UnavailableAutomationSandbox),
-            pr_poller_store: Arc::new(UnavailablePrPollerStore),
-            github_poller: Arc::new(UnavailableGithubPollerClient),
             diff_store,
-            artifacts: Arc::new(StubArtifacts),
-            acp: Arc::new(StubAcp),
-            pty: Arc::new(UnavailablePtyPort),
             worktree,
-            backend: None,
-            clock: Arc::new(SystemClock::new()),
-            ids: Arc::new(SystemIdGenerator::new()),
+            ..crate::test_support::noop_deps(mid.clone())
         })
     }
 

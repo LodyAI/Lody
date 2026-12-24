@@ -9,8 +9,18 @@
 
 #![forbid(unsafe_code)]
 
+mod support;
+
+use crate::support::LocalTestBackend;
+use crate::support::NoopAcp;
+use crate::support::NoopArtifacts;
+use crate::support::NoopDiffs;
+use crate::support::NoopHistory;
+use crate::support::NoopInbox;
+use crate::support::NoopProjects;
+use crate::support::NoopWorktree;
 use std::collections::BTreeMap;
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 
 use async_trait::async_trait;
@@ -21,21 +31,16 @@ use lody_client::e2ee::{ClientE2eeEngine, E2eeStateV2};
 use lody_client::host_bridge::{ClientHostBridge, RemoteFeatureRpcReply, RemoteMachineRpcPort};
 use lody_client::{ClientCommand, ClientStartConfig, LodyClientPort, LodyClientRuntime};
 use lody_core::{
-    AuthAndAccessPort, BackendCapabilities, BackendNetworkPolicy, LodyControlBackend, ServerId,
-    ServerProfile, StreamsTokenPort, WellKnownDiscoveryDoc,
+    BackendCapabilities, BackendNetworkPolicy, ServerId, ServerProfile, WellKnownDiscoveryDoc,
 };
 use lody_engine::{LoroEngineHub, RepoEngineClient};
 use lody_ports::{
-    AcpEventSink, AcpLauncherPort, AcpSessionPort, AcpSpawnSpec, ArtifactRegistryPort, ClockPort,
-    DataPlaneRoom, DataPlaneSyncPort, DiffCaptureScope, DiffStorePort, HistoryPort,
-    HistoryTurnRecord, InboxStorePort, InstalledArtifact, LocalProjectId, LocalProjectRecord,
-    MachineAccessCheck, MachineAccessDecision, MachineId, ManagedArtifactSource,
-    PermissionDecision, PortError, PortErrorKind, PortResult, ProjectStorePort, RpcTurnState,
-    SequentialIdGenerator, SessionId, StaticMachineIdentity, SteerVerdict, StorageLeaseMode,
-    StreamsSyncToken, SubmissionStage, TurnDiffSummary, TurnId, UnavailableAutomationSandbox,
+    ClockPort, DataPlaneRoom, DataPlaneSyncPort, MachineId, ManagedArtifactSource, PortError,
+    PortErrorKind, PortResult, RpcTurnState, SequentialIdGenerator, SessionId,
+    StaticMachineIdentity, StorageLeaseMode, UnavailableAutomationSandbox,
     UnavailableAutomationStore, UnavailableGithubPollerClient, UnavailablePrPollerStore,
     UnavailablePtyPort, UnavailableScheduleLedger, UnavailableScheduleRepo, UserId, WorkspaceId,
-    WorkspaceSecurityMode, WorktreeLease, WorktreePort,
+    WorkspaceSecurityMode,
 };
 use lody_runtime::{DaemonDependencies, DaemonRuntime};
 use lody_sim::SimClock;
@@ -46,230 +51,6 @@ use loro_repo_client::loro_repo_types::{
 use loro_repo_client::{ClientOptions, Namespace, NamespaceConfig, ReadMode, RoostWriteBatchOpts};
 use serde_json::{Value, json};
 use tempfile::TempDir;
-
-#[derive(Default)]
-struct NoopInbox;
-impl InboxStorePort for NoopInbox {
-    fn admit_turn(
-        &self,
-        _: &lody_ports::AdmittedTurnInput,
-    ) -> PortResult<lody_ports::AdmissionVerdict> {
-        Ok(lody_ports::AdmissionVerdict::Admitted)
-    }
-    fn claim_next_runnable(
-        &self,
-        _: &WorkspaceId,
-        _: &SessionId,
-    ) -> PortResult<Option<lody_ports::AdmittedTurnInput>> {
-        Ok(None)
-    }
-    fn update_submission_stage(
-        &self,
-        _: &WorkspaceId,
-        _: &SessionId,
-        _: &TurnId,
-        _: SubmissionStage,
-    ) -> PortResult<()> {
-        Ok(())
-    }
-    fn set_inbox_paused(&self, _: &WorkspaceId, _: &SessionId, _: bool) -> PortResult<()> {
-        Ok(())
-    }
-}
-
-#[derive(Default)]
-struct NoopHistory;
-impl HistoryPort for NoopHistory {
-    fn backend_name(&self) -> &'static str {
-        "noop"
-    }
-    fn is_user_turn_durable(&self, _: &WorkspaceId, _: &SessionId, _: &TurnId) -> PortResult<bool> {
-        Ok(true)
-    }
-    fn read_session_turns(
-        &self,
-        _: &WorkspaceId,
-        _: &SessionId,
-    ) -> PortResult<Vec<HistoryTurnRecord>> {
-        Ok(Vec::new())
-    }
-    fn upsert_turn_record(
-        &self,
-        _: &WorkspaceId,
-        _: &SessionId,
-        _: &HistoryTurnRecord,
-    ) -> PortResult<()> {
-        Ok(())
-    }
-}
-
-#[derive(Default)]
-struct NoopProjects;
-impl ProjectStorePort for NoopProjects {
-    fn register_project(&self, _: &str, _: &Path) -> PortResult<LocalProjectRecord> {
-        Err(PortError::capability_unavailable("projects"))
-    }
-    fn get_project(&self, _: &LocalProjectId) -> PortResult<Option<LocalProjectRecord>> {
-        Ok(None)
-    }
-    fn list_projects(&self) -> PortResult<Vec<LocalProjectRecord>> {
-        Ok(Vec::new())
-    }
-}
-
-#[derive(Default)]
-struct NoopDiffs;
-impl DiffStorePort for NoopDiffs {
-    fn capture_turn_snapshot(
-        &self,
-        _: &WorkspaceId,
-        sid: &SessionId,
-        tid: &TurnId,
-        _: &Path,
-        _: &DiffCaptureScope,
-        _: i64,
-    ) -> PortResult<TurnDiffSummary> {
-        Ok(TurnDiffSummary {
-            session_id: sid.clone(),
-            turn_id: tid.clone(),
-            files: Vec::new(),
-        })
-    }
-    fn read_turn_diff(
-        &self,
-        _: &WorkspaceId,
-        _: &SessionId,
-        _: &TurnId,
-        _: i64,
-    ) -> PortResult<Option<TurnDiffSummary>> {
-        Ok(None)
-    }
-}
-
-struct NoopArtifacts(ManagedArtifactSource);
-impl ArtifactRegistryPort for NoopArtifacts {
-    fn source(&self) -> &ManagedArtifactSource {
-        &self.0
-    }
-    fn ensure_installed(&self, _: &str, _: &str) -> PortResult<InstalledArtifact> {
-        Err(PortError::capability_unavailable("artifacts"))
-    }
-}
-
-struct NoopWorktree;
-impl WorktreePort for NoopWorktree {
-    fn supports_git_worktree(&self) -> bool {
-        false
-    }
-    fn acquire_worktree(
-        &self,
-        _: &LocalProjectId,
-        _: &Path,
-        _: &SessionId,
-        _: Option<&str>,
-    ) -> PortResult<WorktreeLease> {
-        Err(PortError::capability_unavailable("worktree"))
-    }
-    fn release_worktree(&self, _: &WorktreeLease) -> PortResult<()> {
-        Ok(())
-    }
-}
-
-struct NoopSession;
-impl AcpSessionPort for NoopSession {
-    fn acp_session_id(&self) -> &str {
-        "acp-sim"
-    }
-    fn send_prompt(&self, _: &str) -> PortResult<()> {
-        Ok(())
-    }
-    fn steer(&self, _: &str) -> PortResult<SteerVerdict> {
-        Ok(SteerVerdict::Applied)
-    }
-    fn reply_permission(&self, _: &PermissionDecision) -> PortResult<()> {
-        Ok(())
-    }
-    fn cancel_turn(&self) -> PortResult<()> {
-        Ok(())
-    }
-    fn terminate(&self) -> PortResult<()> {
-        Ok(())
-    }
-}
-
-struct NoopAcp;
-impl AcpLauncherPort for NoopAcp {
-    fn max_concurrent_starts(&self) -> usize {
-        2
-    }
-    fn launch_session(
-        &self,
-        _: &AcpSpawnSpec,
-        _: Arc<dyn AcpEventSink>,
-    ) -> PortResult<Box<dyn AcpSessionPort>> {
-        Ok(Box::new(NoopSession))
-    }
-}
-
-struct LocalTestBackend {
-    profile: ServerProfile,
-    user_id: String,
-}
-
-#[async_trait]
-impl AuthAndAccessPort for LocalTestBackend {
-    async fn verify_machine_access(
-        &self,
-        _check: &MachineAccessCheck,
-    ) -> PortResult<MachineAccessDecision> {
-        Ok(MachineAccessDecision::Allowed)
-    }
-    async fn verify_delegated_machine_access(
-        &self,
-        _check: &MachineAccessCheck,
-    ) -> PortResult<MachineAccessDecision> {
-        Ok(MachineAccessDecision::Allowed)
-    }
-    async fn register_machine(
-        &self,
-        _workspace_id: &WorkspaceId,
-        _machine_id: &MachineId,
-    ) -> PortResult<()> {
-        Ok(())
-    }
-    async fn current_user_id(&self) -> PortResult<Option<UserId>> {
-        Ok(Some(UserId(self.user_id.clone())))
-    }
-}
-
-#[async_trait]
-impl StreamsTokenPort for LocalTestBackend {
-    async fn mint_streams_sync_token(
-        &self,
-        _workspace_id: &WorkspaceId,
-    ) -> PortResult<StreamsSyncToken> {
-        Err(PortError::capability_unavailable("local_only"))
-    }
-    async fn mint_streams_sync_token_with_host_auth(
-        &self,
-        workspace_id: &WorkspaceId,
-        _host_auth_token: &str,
-    ) -> PortResult<StreamsSyncToken> {
-        self.mint_streams_sync_token(workspace_id).await
-    }
-}
-
-impl LodyControlBackend for LocalTestBackend {
-    fn profile(&self) -> &ServerProfile {
-        &self.profile
-    }
-    fn auth_and_access(&self) -> &dyn AuthAndAccessPort {
-        self
-    }
-    fn streams_tokens(&self) -> &dyn StreamsTokenPort {
-        self
-    }
-}
 
 struct PlaintextClientE2ee {
     modes: Mutex<BTreeMap<WorkspaceId, WorkspaceSecurityMode>>,

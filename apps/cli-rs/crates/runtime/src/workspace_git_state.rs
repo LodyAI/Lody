@@ -427,10 +427,10 @@ mod tests {
         FinalizationHooks, FinalizationRunnerInput, FinalizationStageBudgets,
         run_finalization_pipeline,
     };
+    use crate::test_support::NoopDiff;
     use lody_kernel::{FinalizationContext, TurnOutcome, TurnTerminalReason};
     use lody_ports::{
-        ClockPort, DataPlaneDelta, DiffCaptureScope, DiffStorePort, PortResult, SessionId,
-        TurnDiffSummary, TurnId, VirtualClock,
+        ClockPort, DataPlaneDelta, DiffCaptureScope, DiffStorePort, PortResult, VirtualClock,
     };
     use parking_lot::Mutex;
     use std::collections::HashMap;
@@ -539,35 +539,6 @@ mod tests {
         fn push_session_presence(&self, _: &str, _: &str, _: Option<Value>) {}
     }
 
-    struct NoopDiffStore;
-
-    impl DiffStorePort for NoopDiffStore {
-        fn capture_turn_snapshot(
-            &self,
-            _: &WorkspaceId,
-            sid: &SessionId,
-            tid: &TurnId,
-            _: &Path,
-            _: &DiffCaptureScope,
-            _: i64,
-        ) -> PortResult<TurnDiffSummary> {
-            Ok(TurnDiffSummary {
-                session_id: sid.clone(),
-                turn_id: tid.clone(),
-                files: Vec::new(),
-            })
-        }
-        fn read_turn_diff(
-            &self,
-            _: &WorkspaceId,
-            _: &SessionId,
-            _: &TurnId,
-            _: i64,
-        ) -> PortResult<Option<TurnDiffSummary>> {
-            Ok(None)
-        }
-    }
-
     fn git(dir: &Path, args: &[&str]) {
         let status = Command::new("git")
             .args(args)
@@ -633,7 +604,7 @@ mod tests {
         dir: &Path,
         outcome: TurnOutcome,
     ) {
-        let diff_store: Arc<dyn DiffStorePort> = Arc::new(NoopDiffStore);
+        let diff_store: Arc<dyn DiffStorePort> = Arc::new(NoopDiff);
         let clock: Arc<dyn ClockPort> = Arc::new(VirtualClock::new(1_000));
         let reason = match outcome {
             TurnOutcome::Canceled => TurnTerminalReason::Canceled,
