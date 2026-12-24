@@ -18,8 +18,6 @@ use loro_repo_client::{Namespace, ReadMode};
 #[cfg(test)]
 use parking_lot::Mutex;
 use serde_json::Value;
-#[cfg(test)]
-use sha2::{Digest, Sha256};
 
 use crate::catalog_sync::{map_to_flock_rows, scan_flock_room_all};
 use crate::e2ee::{
@@ -791,7 +789,7 @@ fn fields_satisfy_roost_requirements(
 /// Enforces exact precedence:
 /// `e2ee_upgrade_required` > `e2ee_device_revoked` > `e2ee_workspace_locked`
 /// > `workspace_read_only` > writer-only `SealingHeld` (`e2ee_workspace_locked`).
-pub async fn check_e2ee_write_pregate_for_policy(
+async fn check_e2ee_write_pregate_for_policy(
     e2ee: &dyn ClientE2eeEngine,
     ws: &WorkspaceId,
     role_policy: WorkspaceRolePolicy,
@@ -835,7 +833,7 @@ pub async fn check_e2ee_write_pregate_for_policy(
 /// Evaluates canonical E2EE custody read pre-gate directly against a [`ClientE2eeEngine`]
 /// (`e2ee_upgrade_required` > `e2ee_device_revoked` > `e2ee_workspace_locked`), while allowing
 /// unlocked `SealingHeld` / guest readers.
-pub async fn check_e2ee_read_pregate_for_engine(
+async fn check_e2ee_read_pregate_for_engine(
     e2ee: &dyn ClientE2eeEngine,
     ws: &WorkspaceId,
 ) -> PortResult<()> {
@@ -1441,130 +1439,6 @@ pub(crate) async fn find_roost_turn_by_id(
         e.business_id.as_deref() == Some(target)
             || e.entry.get("id").and_then(Value::as_str) == Some(target)
     }))
-}
-
-#[cfg(test)]
-#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
-pub(crate) struct BillableCountCacheKey {
-    session_id: String,
-    encrypted: bool,
-    local_owner_hex: Option<String>,
-    index_generation: u64,
-    event_cursor: u64,
-    suppressed_digest: [u8; 32],
-}
-
-#[cfg(test)]
-const MAX_BILLABLE_COUNT_CACHE_ENTRIES_PER_WS: usize = 256;
-
-/// Runtime-scoped, per-workspace billable-turn count cache cleared on `evict_workspace`,
-/// `detach_workspace`, and `stop()`, keyed by persistent `McIndexMeta::generation` so room
-/// resets and `drop_namespace` + re-pair can never return stale counts (`REQ-CONS-02`, `REQ-SYNC-07`).
-#[cfg(test)]
-#[derive(Default)]
-pub(crate) struct RoostBillableCountCache {
-    by_workspace: Mutex<BTreeMap<WorkspaceId, BTreeMap<BillableCountCacheKey, usize>>>,
-}
-
-#[cfg(test)]
-impl RoostBillableCountCache {
-    pub(crate) fn new() -> Self {
-        Self::default()
-    }
-
-    pub(crate) fn get(&self, ws: &WorkspaceId, key: &BillableCountCacheKey) -> Option<usize> {
-        self.by_workspace
-            .lock()
-            .get(ws)
-            .and_then(|entries| entries.get(key).copied())
-    }
-
-    pub(crate) fn insert(&self, ws: &WorkspaceId, key: BillableCountCacheKey, count: usize) {
-        let mut map = self.by_workspace.lock();
-        let entries = map.entry(ws.clone()).or_default();
-        if entries.len() >= MAX_BILLABLE_COUNT_CACHE_ENTRIES_PER_WS {
-            entries.clear();
-        }
-        entries.insert(key, count);
-    }
-
-    pub(crate) fn evict_workspace(&self, ws: &WorkspaceId) {
-        drop(self.by_workspace.lock().remove(ws));
-    }
-
-    #[allow(dead_code)]
-    pub(crate) fn clear_all(&self) {
-        self.by_workspace.lock().clear();
-    }
-
-    pub(crate) fn workspace_entry_count(&self, ws: &WorkspaceId) -> usize {
-        self.by_workspace.lock().get(ws).map_or(0, BTreeMap::len)
-    }
-}
-
-#[cfg(test)]
-fn digest_suppressed_set(suppressed: &HashSet<String>) -> [u8; 32] {
-    let mut sorted: Vec<&str> = suppressed.iter().map(String::as_str).collect();
-    sorted.sort_unstable();
-    let mut hasher = Sha256::new();
-    for item in sorted {
-        hasher.update(item.as_bytes());
-        hasher.update([0u8]);
-    }
-    hasher.finalize().into()
-}
-
-/// API 4: Counts ALL visible authoritative `role == "user"` primaries across the full Roost stream
-/// excluding `supersession`, `suppressed`, `__proto__`, `abandoned`, and unverified sealed turns,
-/// cached in the runtime-owned per-workspace [`RoostBillableCountCache`] keyed by
-/// `(sid, encrypted, local_owner_hex, index_generation, event_cursor, suppressed_digest)`
-/// (`REQ-CONS-02`, `REQ-SYNC-07`).
-#[cfg(test)]
-#[allow(clippy::too_many_arguments)]
-pub(crate) async fn count_roost_billable_user_turns(
-    ns: &Namespace,
-    ws: &WorkspaceId,
-    sid: &SessionId,
-    sync_mode: RoostReadSync<'_>,
-    encrypted: bool,
-    local_owner_hex: Option<String>,
-    cache: Option<&RoostBillableCountCache>,
-) -> Result<usize, RoostReadError> {
-    sync_roost_before_index_read(sync_mode, ns, ws, sid).await?;
-    let roost = ns.roost(session_roost_id(ws, sid));
-    let meta = ensure_client_roost_index_caught_up(&roost, encrypted).await?;
-    let suppressed = load_suppressed_turn_ids(&roost).await?;
-    let local_owner_lower = local_owner_hex.as_deref().map(str::to_ascii_lowercase);
-    let cache_key = BillableCountCacheKey {
-        session_id: sid.0.clone(),
-        encrypted,
-        local_owner_hex: local_owner_lower.clone(),
-        index_generation: meta.generation,
-        event_cursor: meta.event_cursor,
-        suppressed_digest: digest_suppressed_set(&suppressed),
-    };
-    if let Some(cached) = cache.and_then(|c| c.get(ws, &cache_key)) {
-        return Ok(cached);
-    }
-
-    let opts = RoostProjectionOptions {
-        encrypted,
-        local_owner_hex,
-        suppressed_turn_ids: suppressed,
-        authoritative_primary_by_business_id: None,
-    };
-    let mut rows = scan_all_turn_entries(&roost).await?;
-    rows.retain(|(_, info)| info.role.as_deref() == Some("user"));
-    let total = authoritative_primaries(&roost, rows, &opts)
-        .await?
-        .iter()
-        .filter(|(_, info)| !info.abandoned)
-        .count();
-
-    if let Some(c) = cache {
-        c.insert(ws, cache_key, total);
-    }
-    Ok(total)
 }
 
 /// API 5: Reads and reconstructs the ENTIRE Roost history in chronological order without mutating
@@ -2442,39 +2316,5 @@ mod tests {
             ),
             "loro"
         );
-    }
-
-    #[test]
-    fn roost_billable_count_cache_is_workspace_scoped_and_evicted() {
-        let cache = RoostBillableCountCache::new();
-        let ws_a = WorkspaceId("ws-a".to_string());
-        let ws_b = WorkspaceId("ws-b".to_string());
-        let key_a = BillableCountCacheKey {
-            session_id: "s-1".to_string(),
-            encrypted: false,
-            local_owner_hex: None,
-            index_generation: 101,
-            event_cursor: 30,
-            suppressed_digest: [0u8; 32],
-        };
-        let key_a_reset = BillableCountCacheKey {
-            index_generation: 202,
-            ..key_a.clone()
-        };
-
-        cache.insert(&ws_a, key_a.clone(), 15);
-        cache.insert(&ws_b, key_a.clone(), 29);
-        assert_eq!(cache.get(&ws_a, &key_a), Some(15));
-        assert_eq!(cache.get(&ws_a, &key_a_reset), None);
-        assert_eq!(cache.workspace_entry_count(&ws_a), 1);
-        assert_eq!(cache.workspace_entry_count(&ws_b), 1);
-
-        cache.evict_workspace(&ws_a);
-        assert_eq!(cache.workspace_entry_count(&ws_a), 0);
-        assert_eq!(cache.get(&ws_a, &key_a), None);
-        assert_eq!(cache.get(&ws_b, &key_a), Some(29));
-
-        cache.clear_all();
-        assert_eq!(cache.workspace_entry_count(&ws_b), 0);
     }
 }
