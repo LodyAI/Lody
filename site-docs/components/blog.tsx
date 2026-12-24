@@ -367,7 +367,7 @@ export function BlogIndexPage({
   return (
     <SitePage locale={locale} water="none">
       <main className="blog-container">
-        <SiteHeading title={text.title} lead={text.dek} />
+        <SiteHeading title={guides ? text.guides : text.title} lead={text.dek} />
         <nav className="blog-tabs" aria-label={text.title}>
           <SiteAnchor exact href={localizeSitePath('/blog', locale)}>
             {text.team}

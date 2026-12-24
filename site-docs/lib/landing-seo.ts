@@ -616,6 +616,14 @@ export function landingJsonLd(locale: LandingSeoLocale) {
   const home = absolutePageUrl('/');
   const url = absolutePageUrl(locale === 'en' ? '/' : `/${locale}`);
   const language = locale === 'zh' || locale === 'zh-hant' ? locale : 'en';
+  const organization = {
+    '@type': 'Organization',
+    '@id': `${home}#organization`,
+    name: 'Lody',
+    url: home,
+    logo: absoluteSiteUrl('/_docs-assets/logo-180.png'),
+    sameAs: ['https://github.com/LodyAI/Lody', 'https://x.com/lody_ai', 'https://discord.gg/E8mZtMu38s'],
+  };
   const app = {
     '@type': 'SoftwareApplication',
     '@id': `${home}#software`,
@@ -628,6 +636,7 @@ export function landingJsonLd(locale: LandingSeoLocale) {
     image: absoluteSiteUrl('/_docs-assets/logo-180.png'),
     screenshot: absoluteSiteUrl(`/landing/workspace-${language}-light.webp`),
     description: landingMetaDescription(locale),
+    publisher: { '@id': organization['@id'] },
     offers: {
       '@type': 'Offer',
       url: new URL('price/', url).href,
@@ -646,10 +655,11 @@ export function landingJsonLd(locale: LandingSeoLocale) {
     '@type': 'WebSite',
     name: 'Lody',
     url: home,
+    publisher: { '@id': organization['@id'] },
     about: { '@id': app['@id'] },
   };
   return {
     '@context': 'https://schema.org',
-    '@graph': locale === 'en' ? ([app, website] as const) : ([app] as const),
+    '@graph': locale === 'en' ? ([app, website, organization] as const) : ([app, organization] as const),
   };
 }
