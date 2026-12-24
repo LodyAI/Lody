@@ -351,7 +351,7 @@ const BotWorkItemInputSchema = z
       .max(WORK_ITEM_ID_MAX_CHARS)
       .optional()
       .describe(
-        'Existing WorkItem id (or an existing lead child sessionId so T<n> numbering stays unchanged) to update. Omit to create or derive from the first member.'
+        'Existing WorkItem id (or an existing lead child sessionId so the WorkItem identity stays unchanged) to update. Omit to create or derive from the first member.'
       ),
     title: z
       .string()
@@ -1084,7 +1084,7 @@ export function registerBotTools(deps: BotToolsDeps): void {
           'Create or update a multi-session task group (WorkItem) and bind collaborating child conversations, collaboration mode, or external links.',
         title: 'Manage coordinator work item',
         description:
-          'Create or update a coordinator WorkItem (task group `T<n>`) in this project. Use this when multiple child conversations collaborate on one goal (such as an implementer conversation plus a reviewer conversation, or conversations across multiple repositories/submodules), when setting `mode: "direct"` vs `"delegated"`, or when attaching external issue/preview links. Pass an existing lead child `sessionId` as `workItemId` when promoting an existing single-conversation task into a group so its `T<n>` number stays unchanged. Ready to call directly without lody_help.',
+          'Create or update a coordinator WorkItem (task group) in this project. Use this when multiple child conversations collaborate on one goal (such as an implementer conversation plus a reviewer conversation, or conversations across multiple repositories/submodules), when setting `mode: "direct"` vs `"delegated"`, or when attaching external issue/preview links. Pass an existing lead child `sessionId` as `workItemId` when promoting an existing single-conversation task into a group so its WorkItem identity stays unchanged. Ready to call directly without lody_help.',
         inputSchema: BotWorkItemInputSchema,
         exemptFromHelp: true,
       },
@@ -1218,7 +1218,6 @@ export function registerBotTools(deps: BotToolsDeps): void {
                   : existing?.acceptedAt;
             return {
               id: workItemId,
-              ...(existing?.taskNumber !== undefined ? { taskNumber: existing.taskNumber } : {}),
               ...(normalizedTitle !== undefined
                 ? { title: normalizedTitle }
                 : existing?.title

@@ -515,7 +515,6 @@ const botWorkItemExternalRefDocSchema = schema.LoroMap({
  */
 const botWorkItemDocSchema = schema.LoroMap({
   id: schema.String(),
-  taskNumber: schema.Number({ required: false }),
   title: schema.String({ required: false }),
   stage: schema.String<BotWorkItemStage>({ required: false }),
   origin: schema.String<'chat'>({ required: false }),

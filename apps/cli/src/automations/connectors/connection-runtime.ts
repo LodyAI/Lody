@@ -1338,7 +1338,6 @@ export class BotConnectionRuntime {
           tag: 'bot-connections',
           updater: (existing) => ({
             id: workItemId,
-            ...(existing?.taskNumber !== undefined ? { taskNumber: existing.taskNumber } : {}),
             title: ctxRow.title,
             stage: 'working',
             origin: 'channel',

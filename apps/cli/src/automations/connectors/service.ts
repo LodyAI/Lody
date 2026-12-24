@@ -1595,7 +1595,6 @@ export class BotTriggerService {
           tag: 'bot-triggers',
           updater: (existing) => ({
             id: workItemId,
-            ...(existing?.taskNumber !== undefined ? { taskNumber: existing.taskNumber } : {}),
             title: initialWorkItemTitle.slice(0, 160),
             stage: 'working',
             origin: 'trigger',
@@ -1846,7 +1845,6 @@ export class BotTriggerService {
               tag: 'bot-triggers',
               updater: (existing) => ({
                 id: workItemId,
-                ...(existing?.taskNumber !== undefined ? { taskNumber: existing.taskNumber } : {}),
                 title: existing?.title || triggerTitle,
                 stage: nextStage,
                 origin: 'trigger',

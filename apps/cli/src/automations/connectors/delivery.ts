@@ -642,7 +642,6 @@ export async function deliverChannelTurnOutcome(
       tag: 'bot-connections',
       updater: (existing) => ({
         id: ctxRow.work_item_id!,
-        ...(existing?.taskNumber !== undefined ? { taskNumber: existing.taskNumber } : {}),
         title: existing?.title || ctxRow.title,
         stage: isFailure || deliveryError ? 'blocked' : 'review',
         origin: 'channel',

@@ -69,7 +69,6 @@ const makeTaskRow = (
     externalRefs: [],
     members: [],
     session,
-    taskNumber: 1,
     bucket: 'review',
     isWorking: false,
     isWaitingPermission: false,
@@ -111,7 +110,6 @@ describe('bot-action-engine', () => {
     sessionOverrides: { title: 'Refactor auth' },
   });
   const taskNoPrDirty = makeTaskRow('task-nopr', {
-    taskNumber: 2,
     sessionOverrides: {
       title: 'Add metrics',
       repoFullName: 'LodyAI/lody',
@@ -368,7 +366,6 @@ describe('bot-action-engine', () => {
     const groupedRow = makeTaskRow('wi-impl', {
       workItemTitle: 'Cross-repo ACP upgrade',
       session: implSession,
-      taskNumber: 4,
       pullRequest: prSub,
       pullRequests: [prSub, prMain],
       members: [

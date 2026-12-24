@@ -31,11 +31,7 @@ import {
   extractBubbleLinkedSessionIds,
   formatBotBubbleKey,
 } from './bot-action-engine';
-import {
-  formatTaskNumber,
-  type BotTaskBoardBucket,
-  type BotTaskBoardRow,
-} from './bot-task-board-model';
+import type { BotTaskBoardBucket, BotTaskBoardRow } from './bot-task-board-model';
 
 export type ObservabilityTopologyNodeId =
   | 'human'
@@ -84,7 +80,6 @@ export type BotTraceEvent = {
   readonly detailPayload?: string;
   readonly turnId?: string;
   readonly workItemId?: string;
-  readonly taskNumber?: number | null;
   readonly linkedSessionIds: readonly string[];
   readonly activeNodes: readonly ObservabilityTopologyNodeId[];
   readonly activeEdges: readonly ObservabilityTopologyEdgeId[];
@@ -114,7 +109,6 @@ type BotObservabilityCardAudit = {
   readonly title: string;
   readonly summary?: string;
   readonly workItemId?: string;
-  readonly taskNumber?: number | null;
   readonly verdict: BotObservabilityCardVerdict;
   readonly chosenLabel?: string;
   readonly actionCount: number;
@@ -132,7 +126,6 @@ type BotObservabilityCursorAudit = {
   readonly sessionId: string;
   readonly sessionTitle: string;
   readonly workItemId: string;
-  readonly taskNumber: number | null;
   readonly role?: string;
   readonly mode: BotCollaborationMode;
   readonly cursorTurnId: string | null;
@@ -172,7 +165,6 @@ type BotObservabilityWatchAudit = {
 
 type BotObservabilityWorkItemAudit = {
   readonly workItemId: string;
-  readonly taskNumber: number | null;
   readonly title: string;
   readonly mode: BotCollaborationMode;
   readonly bucket: BotTaskBoardBucket;
@@ -316,8 +308,7 @@ export function buildBotObservabilitySnapshot(args: {
   }
 
   uniqueWorkItemRows.sort(
-    (a, b) =>
-      (a.taskNumber ?? 9999) - (b.taskNumber ?? 9999) || b.latestMessageAt - a.latestMessageAt
+    (a, b) => b.latestMessageAt - a.latestMessageAt || a.workItemId.localeCompare(b.workItemId)
   );
 
   const viewedChildSessionIds = new Set<string>();
@@ -375,7 +366,6 @@ export function buildBotObservabilitySnapshot(args: {
 
     return {
       workItemId: wid,
-      taskNumber: row.taskNumber,
       title: doc?.title?.trim() || row.workItemTitle?.trim() || row.session?.title?.trim() || wid,
       mode: doc?.mode ?? row.collaborationMode ?? 'delegated',
       bucket: row.bucket,
@@ -418,7 +408,6 @@ export function buildBotObservabilitySnapshot(args: {
         sessionId: member.sessionId,
         sessionTitle: member.title,
         workItemId: wi.workItemId,
-        taskNumber: wi.taskNumber,
         role: member.role,
         mode: wi.mode,
         cursorTurnId: storedCursor?.latestUserMsgId ?? null,
@@ -511,7 +500,6 @@ export function buildBotObservabilitySnapshot(args: {
             }),
             turnId: turn.id,
             workItemId: primaryRow?.workItemId,
-            taskNumber: primaryRow?.taskNumber,
             linkedSessionIds: targetIds,
             activeNodes: ['workers', 'store', 'reconciler'],
             activeEdges: ['workers_to_store', 'store_to_gate', 'gate_to_coord'],
@@ -535,7 +523,6 @@ export function buildBotObservabilitySnapshot(args: {
             }),
             turnId: turn.id,
             workItemId: primaryRow?.workItemId,
-            taskNumber: primaryRow?.taskNumber,
             linkedSessionIds: targetIds,
             activeNodes: ['reconciler', 'store', 'workers'],
             activeEdges: ['coord_to_store', 'store_to_workers'],
@@ -575,7 +562,6 @@ export function buildBotObservabilitySnapshot(args: {
               detailPayload: serialized || safePrettyJson(item),
               turnId: turn.id,
               workItemId: primaryRow?.workItemId,
-              taskNumber: primaryRow?.taskNumber,
               linkedSessionIds: linked,
               activeNodes: ['reconciler', 'store', 'workers'],
               activeEdges: ['coord_to_store', 'store_to_workers'],
@@ -654,7 +640,6 @@ export function buildBotObservabilitySnapshot(args: {
               }),
               turnId: turn.id,
               workItemId: primaryRow?.workItemId,
-              taskNumber: primaryRow?.taskNumber,
               linkedSessionIds: linked,
               activeNodes: ['reconciler', 'human'],
               activeEdges: ['coord_to_store', 'store_to_ui'],
@@ -722,7 +707,6 @@ export function buildBotObservabilitySnapshot(args: {
               title: cardTitle,
               summary: normalizedCard?.summary,
               workItemId: normalizedCard?.workItemId ?? primaryRow?.workItemId,
-              taskNumber: primaryRow?.taskNumber ?? null,
               verdict,
               chosenLabel:
                 chosenSpec?.label ??
@@ -752,7 +736,6 @@ export function buildBotObservabilitySnapshot(args: {
               }),
               turnId: turn.id,
               workItemId: primaryRow?.workItemId,
-              taskNumber: primaryRow?.taskNumber,
               linkedSessionIds: linked,
               activeNodes:
                 cardKind === 'handoff'
@@ -793,7 +776,6 @@ export function buildBotObservabilitySnapshot(args: {
                 }),
                 turnId: turn.id,
                 workItemId: primaryRow?.workItemId,
-                taskNumber: primaryRow?.taskNumber,
                 linkedSessionIds: linked,
                 activeNodes: ['workers', 'store', 'human'],
                 activeEdges: ['workers_to_store', 'store_to_ui'],
@@ -837,7 +819,6 @@ export function buildBotObservabilitySnapshot(args: {
         summary: `${audit.sessionTitle}: SQLite cursor=${audit.cursorTurnId?.slice(0, 8) ?? 'none'} → live=${audit.liveTurnId?.slice(0, 8) ?? 'none'}`,
         detailPayload: safePrettyJson(audit),
         workItemId: audit.workItemId,
-        taskNumber: audit.taskNumber,
         linkedSessionIds: [audit.sessionId],
         activeNodes: ['workers', 'store'],
         activeEdges: ['workers_to_store'],
@@ -863,10 +844,9 @@ export function buildBotObservabilitySnapshot(args: {
         severity: pr.state?.s === 'f' || pr.state?.s === 'e' ? 'warning' : 'normal',
         badge: `PR:${pr.status.toUpperCase()}`,
         title: `${prLabel} (${ciState})`,
-        summary: `WorkItem ${formatTaskNumber(wi.taskNumber) ?? wi.workItemId} · ${wi.title}`,
+        summary: `WorkItem ${wi.workItemId} · ${wi.title}`,
         detailPayload: safePrettyJson(pr),
         workItemId: wi.workItemId,
-        taskNumber: wi.taskNumber,
         linkedSessionIds: wi.members.map((m) => m.sessionId),
         activeNodes: ['connectors', 'store', 'human'],
         activeEdges: ['connectors_to_store', 'store_to_ui'],

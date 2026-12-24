@@ -3988,7 +3988,6 @@ describe('Engine scheduling', () => {
     expect(response1.value).toMatchObject([
       {
         workItemId: childImplId,
-        taskNumber: 1,
         title: 'Interactive UI co-work',
         mode: 'direct',
         userViewingAnyMember: true,
