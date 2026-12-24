@@ -213,7 +213,10 @@ enum DaemonSubcommand {
         #[arg(long = "exit-on-stdin-eof")]
         exit_on_stdin_eof: bool,
     },
-    Runner,
+    Runner {
+        #[arg(long = "paired-workspace", value_name = "ACCOUNT/WORKSPACE")]
+        paired_workspace: Option<String>,
+    },
     Stop,
     Status {
         #[arg(long)]
@@ -397,7 +400,10 @@ pub enum DispatchPlan {
         machine_name: Option<String>,
         paired_workspace: Option<String>,
     },
-    RunDaemonRunner,
+    RunDaemonRunner {
+        resume: bool,
+        paired_workspace: Option<String>,
+    },
     StopDaemon,
     DaemonAutostart {
         action: DaemonAutostartAction,
@@ -558,7 +564,10 @@ fn parse_cli_args_with_offer_env(
             json,
         }),
         Some(CliCommand::Logout { json }) => Ok(DispatchPlan::Logout { json }),
-        Some(CliCommand::DaemonRunner) => Ok(DispatchPlan::RunDaemonRunner),
+        Some(CliCommand::DaemonRunner) => Ok(DispatchPlan::RunDaemonRunner {
+            resume: true,
+            paired_workspace: None,
+        }),
         Some(CliCommand::Daemon { action }) => match action {
             Some(DaemonSubcommand::Start {
                 skip_auth_check,
@@ -581,7 +590,12 @@ fn parse_cli_args_with_offer_env(
                 machine_name: None,
                 paired_workspace: None,
             }),
-            Some(DaemonSubcommand::Runner) => Ok(DispatchPlan::RunDaemonRunner),
+            Some(DaemonSubcommand::Runner { paired_workspace }) => {
+                Ok(DispatchPlan::RunDaemonRunner {
+                    resume: false,
+                    paired_workspace,
+                })
+            }
             Some(DaemonSubcommand::Stop) => Ok(DispatchPlan::StopDaemon),
             Some(DaemonSubcommand::Status { json }) => Ok(DispatchPlan::OneShot(if json {
                 OneShotAction::StatusJson
@@ -800,15 +814,30 @@ pub fn notify_live_daemon_cloud_recheck(data_dir: &Path) -> bool {
         .unwrap_or(false)
 }
 
-pub fn start_daemon_detached(data_dir: &Path, clock: &dyn ClockPort) -> Result<(), String> {
-    if probe_live_daemon(data_dir).is_some() {
+pub fn start_daemon_detached(
+    data_dir: &Path,
+    clock: &dyn ClockPort,
+    paired_workspace: Option<&str>,
+) -> Result<(), String> {
+    let ready = || -> Result<bool, String> {
+        let Some(meta) = probe_live_daemon(data_dir) else {
+            return Ok(false);
+        };
+        if let Some(requested) = paired_workspace
+            && meta.paired_workspace.as_deref() != Some(requested.trim())
+        {
+            return Err("the running daemon is not serving this pairing; stop it before changing workspaces".into());
+        }
+        Ok(true)
+    };
+    if ready()? {
         return Ok(());
     }
     // Never spawn a second runner while an existing runner holds `runner.lock`.
     if runner::is_runner_lock_held(data_dir) {
         let started = clock.now_monotonic_ms();
         while clock.now_monotonic_ms().elapsed_since(started) < 15_000 {
-            if probe_live_daemon(data_dir).is_some() {
+            if ready()? {
                 return Ok(());
             }
             if !runner::is_runner_lock_held(data_dir) {
@@ -816,7 +845,7 @@ pub fn start_daemon_detached(data_dir: &Path, clock: &dyn ClockPort) -> Result<(
             }
             std::thread::sleep(Duration::from_millis(30));
         }
-        if probe_live_daemon(data_dir).is_some() {
+        if ready()? {
             return Ok(());
         }
         if runner::is_runner_lock_held(data_dir) {
@@ -824,15 +853,19 @@ pub fn start_daemon_detached(data_dir: &Path, clock: &dyn ClockPort) -> Result<(
         }
     }
     let exe = std::env::current_exe().map_err(|e| format!("resolve current_exe: {e}"))?;
+    let mut args = vec!["daemon", "runner"];
+    if let Some(reference) = paired_workspace {
+        args.extend(["--paired-workspace", reference]);
+    }
     #[cfg(windows)]
     {
-        lody_win_pipe_acl::spawn_detached_nul_stdio(&exe, &["daemon", "runner"])
+        lody_win_pipe_acl::spawn_detached_nul_stdio(&exe, &args)
             .map_err(|e| format!("spawn daemon runner: {e}"))?;
     }
     #[cfg(not(windows))]
     {
         Command::new(exe)
-            .args(["daemon", "runner"])
+            .args(&args)
             .stdin(Stdio::null())
             .stdout(Stdio::null())
             .stderr(Stdio::null())
@@ -842,7 +875,7 @@ pub fn start_daemon_detached(data_dir: &Path, clock: &dyn ClockPort) -> Result<(
 
     let started = clock.now_monotonic_ms();
     while clock.now_monotonic_ms().elapsed_since(started) < 15_000 {
-        if probe_live_daemon(data_dir).is_some() {
+        if ready()? {
             return Ok(());
         }
         std::thread::sleep(Duration::from_millis(30));

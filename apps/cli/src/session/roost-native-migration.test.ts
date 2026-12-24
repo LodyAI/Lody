@@ -32,6 +32,7 @@ import { getDefaultLogger } from '@/utils/logger';
 import { encodeRoostContentText } from './roost-history-port';
 import { ROOST_HISTORY_GENERATION_NEXT_KEY } from './roost-history-generation';
 import {
+  assertLegacyRoostMigrationReady,
   discoverLegacyRoostStreamIds,
   exportLegacyTurnUpdatesAdaptive,
   exportNativeRoostStreamsToLegacy,
@@ -505,7 +506,11 @@ describe('Zero-mock bidirectional legacy Roost migration (real NAPI host + real 
         source: 'cli',
       })
     ).rejects.toSatisfy(
-      (err: unknown) => isNativeMigrationDeferred(err) && err.reason === 'keys_not_installed'
+      (err: unknown) =>
+        isNativeMigrationDeferred(err) &&
+        err instanceof Error &&
+        'reason' in err &&
+        err.reason === 'keys_not_installed'
     );
     expect(
       await isLegacyRoomPublished(
@@ -527,7 +532,11 @@ describe('Zero-mock bidirectional legacy Roost migration (real NAPI host + real 
         source: 'cli',
       })
     ).rejects.toSatisfy(
-      (err: unknown) => isNativeMigrationDeferred(err) && err.reason === 'writer_not_bound'
+      (err: unknown) =>
+        isNativeMigrationDeferred(err) &&
+        err instanceof Error &&
+        'reason' in err &&
+        err.reason === 'writer_not_bound'
     );
     expect(
       await isLegacyRoomPublished(
@@ -563,7 +572,11 @@ describe('Zero-mock bidirectional legacy Roost migration (real NAPI host + real 
         source: 'cli',
       })
     ).rejects.toSatisfy(
-      (err: unknown) => isNativeMigrationDeferred(err) && err.reason === 'writer_not_bound'
+      (err: unknown) =>
+        isNativeMigrationDeferred(err) &&
+        err instanceof Error &&
+        'reason' in err &&
+        err.reason === 'writer_not_bound'
     );
     expect(
       await isLegacyRoomPublished(
@@ -847,6 +860,99 @@ describe('Zero-mock bidirectional legacy Roost migration (real NAPI host + real 
     }
   }, 60_000);
 
+  it('recovers private turns written only by the old native host without copying ordinary history', async () => {
+    const host = await openRealNativeHost('mig-old-private');
+    const dir = await mkdtemp(join(tmpdir(), 'lody-private-restore-'));
+    cleanups.push(() => rm(dir, { recursive: true, force: true }));
+    const workspaceId = 'ws-private' as WorkspaceId;
+    const roostDbPath = join(dir, 'history.sqlite3');
+    const seed = new Uint8Array(32).fill(0x73);
+    await loadRoostOwnerLegacy(roostDbPath, seed);
+    const adapter = new RepoRoostNativeClient(
+      host.client,
+      workspaceId,
+      nativeRoostOwnerFromLegacySeed(seed)
+    );
+    cleanups.push(() => adapter.closeAsync());
+    const streamId = getLoroSessionHistoryStreamId(workspaceId, 'ps1_example' as SessionId);
+    const other = getLoroSessionHistoryStreamId(workspaceId, 'ordinary' as SessionId);
+    const turn = await adapter.stream(streamId).create([], encodeRoostContentText('recover'));
+    const turnId = turn.updates[0]!.turnId;
+    await adapter.stream(streamId).seal(turnId, 1n);
+    await adapter.stream(other).create([], encodeRoostContentText('ordinary'));
+    for (let i = 0; i < 2; ++i) {
+      expect(
+        await exportNativeRoostStreamsToLegacy({
+          client: host.client,
+          workspaceId,
+          roostDbPath,
+          privateOnly: true,
+        })
+      ).toBe(1);
+    }
+    expect(discoverLegacyRoostStreamIds(roostDbPath, workspaceId)).toEqual([streamId]);
+    const legacy = new RoostNativeClient({
+      dbPath: roostDbPath,
+      owner: Identity.fromLegacySeed(seed).owner(),
+      allowedOwners: 'any',
+      maxQueuedRequests: 32,
+      maxQueuedBytes: 40 * 1024 * 1024,
+    });
+    await legacy.ready;
+    try {
+      expect((await legacy.stream(streamId).readTurnHeader(turnId)).kind).toBe('found');
+    } finally {
+      await legacy.close();
+    }
+  });
+
+  it('keeps private history out of the workspace-key outbox across a native restart', async () => {
+    const host = await openRealNativeHost('mig-private');
+    const dir = await mkdtemp(join(tmpdir(), 'lody-private-migration-'));
+    cleanups.push(() => rm(dir, { recursive: true, force: true }));
+    const workspaceId = 'ws-private' as WorkspaceId;
+    const roostDbPath = join(dir, 'history.sqlite3');
+    const seed = new Uint8Array(32).fill(0x73);
+    await loadRoostOwnerLegacy(roostDbPath, seed);
+    const source = 'cli';
+    const streamId = getLoroSessionHistoryStreamId(workspaceId, 'ps1_example' as SessionId);
+    const legacy = new RoostNativeClient({
+      dbPath: roostDbPath,
+      owner: Identity.fromLegacySeed(seed).owner(),
+      allowedOwners: 'any',
+      maxQueuedRequests: 32,
+      maxQueuedBytes: 40 * 1024 * 1024,
+    });
+    await legacy.ready;
+    try {
+      const stream = legacy.stream(streamId);
+      const created = await stream.create([], encodeRoostContentText('private'));
+      await stream.seal(created.updates[0]!.turnId, 1n);
+    } finally {
+      await legacy.close();
+    }
+    const options = {
+      client: host.client,
+      workspaceId,
+      roostDbPath,
+      isCloudSynced: true,
+      isEncrypted: true,
+      source,
+    };
+    setNativeNamespaceEncryption(host.client, workspaceId, 'encrypted');
+    setNativeWriterState(host.client, workspaceId, 'pending');
+    await assertLegacyRoostMigrationReady(options);
+    expect(await importLegacyRoostStreams(options)).toBe(0);
+    expect(
+      await isLegacyRoomPublished(
+        host.client,
+        workspaceId,
+        { kind: 'roost_stream', id: streamId },
+        source
+      )
+    ).toBe(false);
+  });
+
   it('never enqueues or requires an encrypted writer for retired root generation streams', async () => {
     const streams = await startRealStreamsServer(['lody']);
     const hostEnc = await openRealNativeHost('mig-retired-enc');
@@ -1058,10 +1164,10 @@ describe('Zero-mock bidirectional legacy Roost migration (real NAPI host + real 
       },
     }) as NativeRoostRepoClient;
 
-    const repoStore = new SqliteRepoStore(join(workDir, 'rollback-meta.sqlite'));
-    const legacyRepo = await LoroRepo.create({ storageAdapter: repoStore.storageAdapter });
+    const repoStore = new SqliteRepoStore({ path: join(workDir, 'rollback-meta.sqlite') });
+    const legacyRepo = await LoroRepo.create({ storageAdapter: repoStore.storage });
     cleanups.push(async () => {
-      await legacyRepo.close();
+      await legacyRepo.destroy();
       repoStore.close();
     });
     expect(

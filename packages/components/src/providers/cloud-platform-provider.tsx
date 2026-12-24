@@ -822,7 +822,7 @@ export function CloudPlatformProvider({
     <PlatformContext.Provider value={provider}>
       <CloudWorkspaceBridge organizationRef={organizationRef} workspacesStore={workspacesStore} />
       <E2eeAutomaticPairingInbox
-        key={session.data?.user?.id ?? 'signed-out'}
+        accountKey={session.data?.user?.id ?? 'signed-out'}
         runtime={e2eeWorkspaces.runtime}
       >
         {children}

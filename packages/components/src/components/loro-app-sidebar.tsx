@@ -639,6 +639,11 @@ import {
   type SidebarParentRecord,
 } from '@/lib/session-opened-by-tree';
 import { pinSectionKey } from '@/components/pinned-rows-dnd';
+import {
+  PinSectionNameDialog,
+  SessionRowPinSectionSubmenu,
+  type SidebarPinSectionMenu,
+} from '@/components/pin-section-menu';
 import { SessionInfoHoverCard } from '@/components/session-info-hover-card';
 import { SessionShareDialog } from '@/components/session-sharing';
 import type { SessionSharingState } from '@/lib/session-sharing';
@@ -820,6 +825,7 @@ type LocalProjectSessionItemProps = {
   currentParentId?: string | null;
   foldedChildrenActivity?: SidebarGroupActivity | null;
   onTogglePinned?: (sessionId: string, nextPinned: boolean) => void;
+  pinSectionMenu?: SidebarPinSectionMenu;
   onCopyUrl?: (sessionId: string) => void;
   onShareWithTeam?: (sessionId: string) => void;
   /**
@@ -863,6 +869,7 @@ const LocalProjectSessionItem = memo(function LocalProjectSessionItem({
   currentParentId = null,
   foldedChildrenActivity,
   onTogglePinned,
+  pinSectionMenu,
   onCopyUrl,
   onShareWithTeam,
   openerSessionId,
@@ -921,6 +928,9 @@ const LocalProjectSessionItem = memo(function LocalProjectSessionItem({
   const canRename = !readOnly && typeof onRename === 'function';
   const canSetParent = !readOnly && typeof onSetParentConversation === 'function';
   const canTogglePinned = typeof onTogglePinned === 'function';
+  const canMoveToSection =
+    Boolean(pinSectionMenu) &&
+    (!readOnly || (session.snoozedUntil == null && session.settledAt == null));
   const canCopyUrl = typeof onCopyUrl === 'function';
   const canMarkUnread = typeof onMarkUnread === 'function' && !hasUnreadMessages;
   const hasContextMenuActions = !isMobile;
@@ -1125,6 +1135,13 @@ const LocalProjectSessionItem = memo(function LocalProjectSessionItem({
             {isPinned ? contextMenuLabels.unpin : contextMenuLabels.pin}
           </ContextMenu.Item>
         ) : null}
+        {canMoveToSection && pinSectionMenu ? (
+          <SessionRowPinSectionSubmenu
+            itemId={session.id}
+            menu={pinSectionMenu}
+            currentSectionId={isPinned ? pinSectionMenu.currentSectionId : undefined}
+          />
+        ) : null}
         {canMarkUnread ? (
           <ContextMenu.Item
             icon={MailOpen}
@@ -1163,7 +1180,12 @@ const LocalProjectSessionItem = memo(function LocalProjectSessionItem({
             }
           />
         ) : null}
-        {(openedByOpener || canTogglePinned || canMarkUnread || canRename || canSetParent) &&
+        {(openedByOpener ||
+          canTogglePinned ||
+          canMoveToSection ||
+          canMarkUnread ||
+          canRename ||
+          canSetParent) &&
         (canCopyUrl || shareMenuState) ? (
           <ContextMenu.Separator />
         ) : null}
@@ -1205,6 +1227,7 @@ const LocalProjectSessionItem = memo(function LocalProjectSessionItem({
         ) : null}
         {(openedByOpener ||
           canTogglePinned ||
+          canMoveToSection ||
           canMarkUnread ||
           canRename ||
           canSetParent ||
@@ -1225,6 +1248,7 @@ const LocalProjectSessionItem = memo(function LocalProjectSessionItem({
         <SessionWindowMenuItem sessionId={session.id} />
         {(openedByOpener ||
           canTogglePinned ||
+          canMoveToSection ||
           canMarkUnread ||
           canRename ||
           canSetParent ||
@@ -1372,6 +1396,7 @@ export type LocalProjectItemProps = {
     parentConversationId: string | null
   ) => void | Promise<void>;
   onToggleSessionPinned?: (sessionId: string, nextPinned: boolean) => void;
+  pinSectionMenu?: SidebarPinSectionMenu;
   onCopySessionUrl?: (sessionId: string) => void;
   onShareSessionWithTeam?: (sessionId: string) => void;
   sessionSharingById?: ReadonlyMap<string, SessionSharingState>;
@@ -1473,6 +1498,7 @@ export const LocalProjectItem = memo(function LocalProjectItem({
   onRenameSession,
   onSetSessionParentConversation,
   onToggleSessionPinned,
+  pinSectionMenu,
   onCopySessionUrl,
   onShareSessionWithTeam,
   sessionSharingById = EMPTY_SESSION_SHARING_BY_ID,
@@ -1943,6 +1969,7 @@ export const LocalProjectItem = memo(function LocalProjectItem({
                   onSetParentConversation={onSetSessionParentConversation}
                   currentParentId={resolveSidebarLogicalParentRowId(session, parentLookup)}
                   onTogglePinned={onToggleSessionPinned}
+                  pinSectionMenu={pinSectionMenu}
                   onCopyUrl={onCopySessionUrl}
                   onShareWithTeam={onShareSessionWithTeam}
                   openerSessionId={session.openedBySessionId ?? null}
@@ -3792,7 +3819,7 @@ export function LoroAppSidebar({
         if (!moveItemId || !created) return;
         // The written row may not have been read back yet.
         const base = statusViewInputRef.current;
-        await runStatusViewCommand(
+        const moveWrites = await runStatusViewCommand(
           {
             type: 'move',
             sessionId: moveItemId,
@@ -3804,6 +3831,9 @@ export function LoroAppSidebar({
             sections: [...base.sections.filter((section) => section.id !== created.id), created],
           }
         );
+        if (moveWrites.length === 0) {
+          throw new Error(t('sidebar.status.moveRefused'));
+        }
       },
       onRenameSection: async (sectionId, name) => {
         await runSidebarStatusViewCommand({ type: 'renameSection', sectionId, name });
@@ -3853,6 +3883,52 @@ export function LoroAppSidebar({
     },
     [setPinSectionsHidden]
   );
+  const [createSectionMoveItemId, setCreateSectionMoveItemId] = useState<string | null>(null);
+  const pinSectionsHiddenRef = useLatestRef(pinSectionsHidden);
+  const workspacePinSectionHeadsKey = pinSections
+    .map((section) => `${section.id}\u0000${section.name}`)
+    .join('\u0001');
+  const workspacePinSectionHeads = useMemo(
+    () =>
+      workspacePinSectionHeadsKey
+        ? workspacePinSectionHeadsKey.split('\u0001').map((entry) => {
+            const sep = entry.indexOf('\u0000');
+            return { id: entry.slice(0, sep), name: entry.slice(sep + 1) };
+          })
+        : [],
+    [workspacePinSectionHeadsKey]
+  );
+  const onDropWorkspacePinItem = pinSectionActions?.onDropItem;
+  const moveWorkspaceItemToSection = useCallback(
+    (itemId: string, sectionId: string | null) => {
+      const key = pinSectionKey(sectionId);
+      if (pinSectionsHiddenRef.current[key]) handleSetPinSectionHidden(key, false);
+      onDropWorkspacePinItem?.(itemId, sectionId, 0);
+    },
+    [handleSetPinSectionHidden, onDropWorkspacePinItem, pinSectionsHiddenRef]
+  );
+  const openCreateWorkspaceSectionForRow = useCallback((itemId: string) => {
+    setCreateSectionMoveItemId(itemId);
+  }, []);
+  const workspacePinSectionMenu = useMemo<SidebarPinSectionMenu | undefined>(() => {
+    if (!onDropWorkspacePinItem) return undefined;
+    return {
+      sections: [{ id: null, name: t('sidebar.pinned', 'Pinned') }, ...workspacePinSectionHeads],
+      currentSectionId: undefined,
+      onMove: moveWorkspaceItemToSection,
+      onCreate: openCreateWorkspaceSectionForRow,
+      labels: {
+        moveToSection: t('sidebar.pinSections.moveToSection', 'Move to Section'),
+        newSection: t('sidebar.pinSections.newSection', 'New Section…'),
+      },
+    };
+  }, [
+    moveWorkspaceItemToSection,
+    onDropWorkspacePinItem,
+    openCreateWorkspaceSectionForRow,
+    t,
+    workspacePinSectionHeads,
+  ]);
 
   const updatedItems = useMemo(
     () => allSidebarItems.filter((item) => !pinnedSessionIds.has(item.id)).map(withoutSectionFlag),
@@ -4619,6 +4695,7 @@ export function LoroAppSidebar({
         onRenameSession={handleRenameSession}
         onSetSessionParentConversation={handleSetSessionParentConversation}
         onTogglePinSession={handleTogglePinSession}
+        pinSectionMenu={workspacePinSectionMenu}
         onCopySessionUrl={handleCopySessionUrl}
         onShareSessionWithTeam={handleRequestShareSession}
         onToggleProjectGroupCollapsed={handleToggleProjectGroupCollapsed}
@@ -4649,6 +4726,7 @@ export function LoroAppSidebar({
         onRenameSession={handleRenameSession}
         onSetSessionParentConversation={handleSetSessionParentConversation}
         onTogglePinSession={handleTogglePinSession}
+        pinSectionMenu={workspacePinSectionMenu}
         onCopySessionUrl={handleCopySessionUrl}
         onShareSessionWithTeam={handleRequestShareSession}
         onToggleRepoCollapsed={handleToggleRepoCollapsed}
@@ -4904,6 +4982,7 @@ export function LoroAppSidebar({
                               onRenameSession={handleRenameSession}
                               onSetSessionParentConversation={handleSetSessionParentConversation}
                               onToggleSessionPinned={handleTogglePinSession}
+                              pinSectionMenu={workspacePinSectionMenu}
                               onCopySessionUrl={handleCopySessionUrl}
                               onShareSessionWithTeam={handleRequestShareSession}
                               sessionSharingById={sidebarRowSharingById}
@@ -5185,6 +5264,7 @@ export function LoroAppSidebar({
       onRenameSession={handleRenameSession}
       onSetSessionParentConversation={handleSetSessionParentConversation}
       onTogglePinSession={handleTogglePinSession}
+      pinSectionMenu={workspacePinSectionMenu}
       onCopySessionUrl={handleCopySessionUrl}
       onShareSessionWithTeam={handleRequestShareSession}
       onToggleChatsCollapsed={handleToggleChatsCollapsed}
@@ -5231,6 +5311,7 @@ export function LoroAppSidebar({
       onRenameSession: handleRenameSession,
       onSetSessionParentConversation: handleSetSessionParentConversation,
       onTogglePinSession: handleTogglePinSession,
+      pinSectionMenu: workspacePinSectionMenu,
       onCopySessionUrl: handleCopySessionUrl,
       onShareSessionWithTeam: handleRequestShareSession,
       onToggleRepoCollapsed: handleToggleRepoCollapsed,
@@ -5254,6 +5335,7 @@ export function LoroAppSidebar({
       handleSetSessionParentConversation,
       handleRequestShareSession,
       handleTogglePinSession,
+      workspacePinSectionMenu,
       handleMoveRepo,
       handleNavigateToNewSession,
       handleOpenTaskPullRequest,
@@ -5759,6 +5841,21 @@ export function LoroAppSidebar({
           void handleConfirmSessionShare();
         }}
       />
+
+      {pinSectionActions ? (
+        <PinSectionNameDialog
+          target={
+            createSectionMoveItemId !== null
+              ? { kind: 'create', moveItemId: createSectionMoveItemId }
+              : null
+          }
+          onClose={() => setCreateSectionMoveItemId(null)}
+          onSubmit={async (name) => {
+            if (createSectionMoveItemId === null) return;
+            await pinSectionActions.onCreateSection(name, createSectionMoveItemId);
+          }}
+        />
+      ) : null}
 
       {botModeEnabled && specialistBotDialog.open ? (
         <Suspense fallback={null}>

@@ -822,7 +822,7 @@ export function createCommandSessionHistoryFactory(
     const meta = await doc.getMetaState();
     if (!meta?.machineId || meta.id !== doc.sessionId)
       throw new Error('Session history owner is unavailable');
-    if (manager.hasNativeRoostHistory?.()) {
+    if (manager.hasNativeRoostHistory?.(doc.sessionId)) {
       const isLocalOwner = meta.machineId === auth.machineId;
       if (manager.isEncryptedWorkspace()) {
         const readAliveOwnerMachine = async (): Promise<MachineMeta | undefined> => {

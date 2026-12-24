@@ -813,6 +813,84 @@ describe('pinned rows, parents and nested drags', () => {
     expect(currentHost.chats.find((chat) => chat.id === 'opener')?.isPinned).toBeUndefined();
     expect(rowElement('child').getAttribute('data-status-area')).toBe('pinned');
   });
+
+  it('disables the active section in Move to Section, moves a Focus row, and creates a new section', async () => {
+    render({
+      chats: [
+        item({ id: 'default-pin', isPinned: true }),
+        item({ id: 'work-pin', isPinned: true, pinSectionId: 'work', orderKey: '80' }),
+        item({ id: 'focus-row', orderKey: '81' }),
+      ],
+      sections: [{ id: 'work', name: 'Work', orderKey: '80' }],
+    });
+
+    longPress('default-pin');
+    clickSheet('Move to Section');
+    expect(
+      Array.from(document.querySelectorAll<HTMLButtonElement>('[data-test-sheet] button')).find(
+        (button) => button.textContent?.trim() === 'Pinned'
+      )?.disabled
+    ).toBe(true);
+    expect(
+      Array.from(document.querySelectorAll<HTMLButtonElement>('[data-test-sheet] button')).find(
+        (button) => button.textContent?.trim() === 'Work'
+      )?.disabled
+    ).toBe(false);
+    act(() => document.body.click());
+
+    longPress('work-pin');
+    clickSheet('Move to Section');
+    expect(
+      Array.from(document.querySelectorAll<HTMLButtonElement>('[data-test-sheet] button')).find(
+        (button) => button.textContent?.trim() === 'Work'
+      )?.disabled
+    ).toBe(true);
+    expect(
+      Array.from(document.querySelectorAll<HTMLButtonElement>('[data-test-sheet] button')).find(
+        (button) => button.textContent?.trim() === 'Pinned'
+      )?.disabled
+    ).toBe(false);
+    act(() => document.body.click());
+
+    longPress('focus-row');
+    clickSheet('Move to Section');
+    expect(
+      Array.from(document.querySelectorAll<HTMLButtonElement>('[data-test-sheet] button')).find(
+        (button) => button.textContent?.trim() === 'Pinned'
+      )?.disabled
+    ).toBe(false);
+    expect(
+      Array.from(document.querySelectorAll<HTMLButtonElement>('[data-test-sheet] button')).find(
+        (button) => button.textContent?.trim() === 'Work'
+      )?.disabled
+    ).toBe(false);
+    clickSheet('Work');
+    expect(currentHost.chats.find((chat) => chat.id === 'focus-row')).toMatchObject({
+      isPinned: true,
+      pinSectionId: 'work',
+    });
+
+    longPress('focus-row');
+    clickSheet('Move to Section');
+    clickSheet('New Section…');
+    const input = document.querySelector<HTMLInputElement>('[data-test-sheet] input')!;
+    act(() => {
+      const setValue = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value')?.set;
+      setValue?.call(input, 'Triage');
+      input.dispatchEvent(new Event('input', { bubbles: true }));
+    });
+    const form = input.closest('form')!;
+    act(() => {
+      form.dispatchEvent(new Event('submit', { bubbles: true, cancelable: true }));
+    });
+    await act(async () => {});
+    const created = currentHost.sections.find((section) => section.name === 'Triage');
+    expect(created).toBeDefined();
+    expect(currentHost.chats.find((chat) => chat.id === 'focus-row')).toMatchObject({
+      isPinned: true,
+      pinSectionId: created!.id,
+    });
+  });
 });
 
 describe('phone Later sheet and Undo', () => {

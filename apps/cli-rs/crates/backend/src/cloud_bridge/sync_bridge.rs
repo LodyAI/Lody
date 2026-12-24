@@ -54,6 +54,7 @@ pub struct CloudSyncBridge {
     pending_downgrade_conflicts: Arc<RwLock<Vec<String>>>,
     e2ee_workspace_roles: Arc<RwLock<BTreeMap<String, String>>>,
     on_working_presence_heartbeat: Arc<RwLock<Option<WorkingPresenceHeartbeatCallback>>>,
+    paired: Option<(String, String)>,
     in_memory_credentials: bool,
     in_memory_reloader: Option<Arc<dyn InMemoryCredentialReloader>>,
     remote_lifecycle: Arc<RwLock<RemoteLifecycleState>>,
@@ -91,10 +92,39 @@ impl CloudSyncBridge {
             pending_downgrade_conflicts: Arc::new(RwLock::new(Vec::new())),
             e2ee_workspace_roles: Arc::new(RwLock::new(BTreeMap::new())),
             on_working_presence_heartbeat: Arc::new(RwLock::new(None)),
+            paired: None,
             in_memory_credentials: false,
             in_memory_reloader: None,
             remote_lifecycle: Arc::new(RwLock::new(RemoteLifecycleState::default())),
         }))
+    }
+
+    /// A mounted machine uses device grants only. It has no account catalog or bearer.
+    pub(crate) fn for_paired_machine(
+        env: CloudEnvConfig,
+        profile: &lody_core::ServerProfile,
+        data_dir: &Path,
+        account: &str,
+        workspace: &str,
+    ) -> PortResult<Arc<Self>> {
+        let cfg = CloudSessionConfig::from_profile_and_credentials(
+            profile,
+            &env,
+            crate::cloud_config::CloudCredentials {
+                token: String::new(),
+                user_id: None,
+                machine_id: None,
+                machine_name: None,
+            },
+        )?;
+        Self::in_memory(
+            env,
+            cfg,
+            Some(profile.clone()),
+            data_dir,
+            None,
+            Some((account.to_owned(), format!("{account}/{workspace}"))),
+        )
     }
 
     /// Builds a [`CloudSyncBridge`] backed by in-memory credentials (for example supplied by
@@ -118,6 +148,17 @@ impl CloudSyncBridge {
         data_dir: &Path,
         reloader: Option<Arc<dyn InMemoryCredentialReloader>>,
     ) -> PortResult<Arc<Self>> {
+        Self::in_memory(env, cfg, fixed_profile, data_dir, reloader, None)
+    }
+
+    fn in_memory(
+        env: CloudEnvConfig,
+        cfg: CloudSessionConfig,
+        fixed_profile: Option<lody_core::ServerProfile>,
+        data_dir: &Path,
+        reloader: Option<Arc<dyn InMemoryCredentialReloader>>,
+        paired: Option<(String, String)>,
+    ) -> PortResult<Arc<Self>> {
         let convex = Arc::new(ConvexAsyncClient::new(cfg.clone())?);
         let api_base_url = cfg.api_base_url.clone();
         let convex_base_url = cfg.convex_base_url.clone();
@@ -138,6 +179,7 @@ impl CloudSyncBridge {
             pending_downgrade_conflicts: Arc::new(RwLock::new(Vec::new())),
             e2ee_workspace_roles: Arc::new(RwLock::new(BTreeMap::new())),
             on_working_presence_heartbeat: Arc::new(RwLock::new(None)),
+            paired,
             in_memory_credentials: true,
             in_memory_reloader: reloader,
             remote_lifecycle: Arc::new(RwLock::new(RemoteLifecycleState::default())),
@@ -175,6 +217,7 @@ impl CloudSyncBridge {
             pending_downgrade_conflicts: Arc::new(RwLock::new(Vec::new())),
             e2ee_workspace_roles: Arc::new(RwLock::new(BTreeMap::new())),
             on_working_presence_heartbeat: Arc::new(RwLock::new(None)),
+            paired: None,
             in_memory_credentials: false,
             in_memory_reloader: None,
             remote_lifecycle: Arc::new(RwLock::new(RemoteLifecycleState::default())),
@@ -405,6 +448,12 @@ impl CloudSyncBridge {
 }
 
 impl RemoteSyncBridge for CloudSyncBridge {
+    fn paired_workspace(&self) -> Option<&str> {
+        self.paired
+            .as_ref()
+            .map(|(_, reference)| reference.as_str())
+    }
+
     fn code_collab_streams_auth(
         &self,
         writes_enabled: bool,
@@ -421,6 +470,14 @@ impl RemoteSyncBridge for CloudSyncBridge {
         data_dir: &Path,
         machine_id: &str,
     ) -> PortResult<Option<RemoteCatalogBootstrap>> {
+        if let Some((account, _)) = &self.paired {
+            // The authenticated machine provider supplies encrypted mounts separately.
+            return Ok(Some(RemoteCatalogBootstrap {
+                user_id: account.clone(),
+                machine_name: None,
+                workspaces: Vec::new(),
+            }));
+        }
         let Some(cfg) = self.resolve_current_session(data_dir)? else {
             return Ok(None);
         };
@@ -579,10 +636,12 @@ impl RemoteSyncBridge for CloudSyncBridge {
         rt.spawn(async move {
             e2ee_watch_coord.watch_e2ee_state_loop().await;
         });
-        let refresh_coord = Arc::clone(&coordinator);
-        rt.spawn(async move {
-            refresh_coord.refresh_catalog_loop().await;
-        });
+        if self.paired.is_none() {
+            let refresh_coord = Arc::clone(&coordinator);
+            rt.spawn(async move {
+                refresh_coord.refresh_catalog_loop().await;
+            });
+        }
         let clock_sync_clock = Arc::clone(&coordinator.ctx.clock);
         let clock_sync_cancel = root_cancel.clone();
         self.spawn_server_clock_sync(&rt, clock_sync_clock, clock_sync_cancel);

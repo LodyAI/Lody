@@ -299,6 +299,18 @@ async fn tools_list_advertises_exact_23_ts_tools_and_aligned_schemas() {
         assert!(help_props.contains_key(key), "lody_help missing key {key}");
     }
 
+    let manage = tools
+        .iter()
+        .find(|t| t["name"] == "lody_session_manage")
+        .unwrap();
+    assert!(
+        manage["description"]
+            .as_str()
+            .unwrap()
+            .contains("settle (only on explicit user request)"),
+        "lody_session_manage tool summary must gate settle on explicit user request"
+    );
+
     // Verify host OS gating on lody_simulator_preview platform enum.
     let sim = tools
         .iter()
@@ -336,6 +348,18 @@ async fn initialize_skills_resources_discover_and_enhanced_lody_help_over_jsonrp
     assert_eq!(
         init["result"]["instructions"],
         mcp_skills::server_instructions()
+    );
+    let settle_guidance = "Do not automatically settle completed sub-conversations; call lody_session_manage(action=\"settle\") only when the user explicitly asks.";
+    assert!(
+        init["result"]["instructions"]
+            .as_str()
+            .unwrap()
+            .contains(settle_guidance),
+        "initialize instructions must restrict settle to explicit user requests"
+    );
+    assert!(
+        mcp_skills::server_instructions().contains(settle_guidance),
+        "server_instructions must restrict settle to explicit user requests"
     );
     assert_eq!(
         init["result"]["capabilities"]["resources"]["listChanged"],
@@ -542,6 +566,75 @@ async fn initialize_skills_resources_discover_and_enhanced_lody_help_over_jsonrp
 
     // Wire call rejects detail="summary" matching TS Zod enum(["full"]).
     assert_eq!(replies[4]["result"]["isError"], true);
+
+    // 6. Verify lody_help for session manage/settle/create/chat carries the explicit-user-request-only settle contract.
+    let help_checks = dispatcher
+        .dispatch_jsonrpc(
+            &ctx,
+            json!([
+                {
+                    "jsonrpc": "2.0",
+                    "id": 20,
+                    "method": "tools/call",
+                    "params": { "name": "lody_help", "arguments": { "command": "lody_session_manage" } }
+                },
+                {
+                    "jsonrpc": "2.0",
+                    "id": 21,
+                    "method": "tools/call",
+                    "params": { "name": "lody_help", "arguments": { "command": "lody_session_manage", "action": "settle" } }
+                },
+                {
+                    "jsonrpc": "2.0",
+                    "id": 22,
+                    "method": "tools/call",
+                    "params": { "name": "lody_help", "arguments": { "command": "lody_session_create" } }
+                },
+                {
+                    "jsonrpc": "2.0",
+                    "id": 23,
+                    "method": "tools/call",
+                    "params": { "name": "lody_help", "arguments": { "command": "lody_session_chat" } }
+                }
+            ]),
+        )
+        .await
+        .expect("settle help batch");
+    let help_replies = help_checks.as_array().expect("settle help array");
+    let manage_help = parse_tool_text(&help_replies[0]);
+    assert!(
+        manage_help["summary"]
+            .as_str()
+            .unwrap()
+            .contains("settle (only on explicit user request)")
+    );
+    assert!(manage_help["description"].as_str().unwrap().contains(
+        "only when the user explicitly asks, never automatically after sub-conversations finish"
+    ));
+    let settle_help = parse_tool_text(&help_replies[1]);
+    assert!(
+        settle_help["summary"]
+            .as_str()
+            .unwrap()
+            .contains("only when the user explicitly asks")
+    );
+    assert!(
+        settle_help["description"]
+            .as_str()
+            .unwrap()
+            .contains("Use only when the user explicitly asks to settle conversations; do not automatically settle completed sub-conversations on your own.")
+    );
+    for reply in &help_replies[2..] {
+        let doc = parse_tool_text(reply);
+        assert!(
+            doc["description"]
+                .as_str()
+                .unwrap()
+                .contains(settle_guidance),
+            "{} description must include explicit-request-only settle guidance",
+            doc["command"]
+        );
+    }
 }
 
 #[tokio::test]

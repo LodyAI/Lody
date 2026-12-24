@@ -141,7 +141,15 @@ import {
   resolveSessionStatusGroup,
 } from '@/lib/sidebar-status-group';
 import { useStatusViewWritable } from '@/hooks/use-status-view-writable';
+import { useWorkspacePinSectionActions } from '@/hooks/use-pin-section-actions';
 import { useOrganization } from '@/hooks/useOrganization';
+import {
+  PinSectionNameDialog,
+  SessionHeaderPinSectionSubmenu,
+  resolveSessionPinSectionId,
+  type PinSectionNameDialogTarget,
+  type SidebarPinSectionMenu,
+} from '@/components/pin-section-menu';
 import { CustomSnoozeDialog, type CustomSnoozeDialogTarget } from '../sidebar-status-snooze-dialog';
 import { useRouter } from '@tanstack/react-router';
 import { Spinner } from '@lody/ui/spinner';
@@ -1713,6 +1721,8 @@ export function SessionHeaderMenu({
   onDelete,
   pinned = false,
   onTogglePin,
+  pinSectionMenu,
+  pinSectionTargetId,
   onMarkUnread,
   readOnly = false,
   compact = false,
@@ -1762,6 +1772,8 @@ export function SessionHeaderMenu({
   onDelete?: () => void | Promise<void>;
   pinned?: boolean;
   onTogglePin?: () => void | Promise<void>;
+  pinSectionMenu?: SidebarPinSectionMenu;
+  pinSectionTargetId?: string;
   onMarkUnread?: () => void | Promise<void>;
   readOnly?: boolean;
   compact?: boolean;
@@ -1851,6 +1863,7 @@ export function SessionHeaderMenu({
       (statusGroup !== 'settled' && onSettle) ||
       (statusGroup !== 'focus' && onMoveToFocus)
     );
+  const canMoveToSection = Boolean(pinSectionMenu) && !isArchived;
 
   const openedBySession = openedByRelations?.openedBy ?? null;
   const openedSessions = openedByRelations?.opened ?? [];
@@ -2042,6 +2055,15 @@ export function SessionHeaderMenu({
             </Menu.Item>
           ) : null}
 
+          {canMoveToSection && pinSectionMenu ? (
+            <SessionHeaderPinSectionSubmenu
+              itemId={pinSectionTargetId ?? session.id}
+              menu={pinSectionMenu}
+              currentSectionId={pinSectionMenu.currentSectionId}
+              xstyle={styles.headerMenuItem}
+            />
+          ) : null}
+
           {onMarkUnread ? (
             <Menu.Item
               xstyle={styles.headerMenuItem}
@@ -2212,7 +2234,7 @@ export function SessionHeaderMenu({
             </Menu.Item>
           ) : null}
 
-          {!readOnly || onTogglePin || onMarkUnread || openedByRelationRows ? (
+          {!readOnly || onTogglePin || canMoveToSection || onMarkUnread || openedByRelationRows ? (
             <Menu.Separator />
           ) : null}
 
@@ -3760,6 +3782,52 @@ export const SessionChatInterface = memo(
     } = useSessionActions();
     const workspaceRole = useOrganization().role;
     const statusViewWritable = useStatusViewWritable(workspaceRole);
+    const sectionTargetSession = workspaceSession ?? session;
+    const canMoveToSection = Boolean(
+      runtime &&
+      !sectionTargetSession.isArchived &&
+      !sectionTargetSession.parentSessionId &&
+      statusViewWritable &&
+      ((toolbar?.actions ? toolbar.actions.sharing : sharing)?.access !== 'read' ||
+        (sectionTargetSession.snoozedUntil == null && sectionTargetSession.settledAt == null))
+    );
+    const {
+      pinSections: headerPinSections,
+      canManageSections: canManageHeaderPinSections,
+      moveToSection: moveHeaderSessionToSection,
+      createSectionAndMove: createHeaderSectionAndMove,
+    } = useWorkspacePinSectionActions({ enabled: canMoveToSection, workspaceRole });
+    const [createPinSectionTarget, setCreatePinSectionTarget] =
+      useState<PinSectionNameDialogTarget | null>(null);
+    const headerPinSectionMenu = useMemo<SidebarPinSectionMenu | undefined>(() => {
+      if (!canMoveToSection) return undefined;
+      return {
+        sections: [
+          { id: null, name: t('sidebar.pinned', 'Pinned') },
+          ...headerPinSections.map((section) => ({ id: section.id, name: section.name })),
+        ],
+        currentSectionId: resolveSessionPinSectionId(sectionTargetSession, headerPinSections),
+        onMove: (itemId, sectionId) => {
+          void moveHeaderSessionToSection(itemId as SessionId, sectionId).catch(
+            reportStatusActionError
+          );
+        },
+        onCreate: canManageHeaderPinSections
+          ? (itemId) => setCreatePinSectionTarget({ kind: 'create', moveItemId: itemId })
+          : undefined,
+        labels: {
+          moveToSection: t('sidebar.pinSections.moveToSection', 'Move to Section'),
+          newSection: t('sidebar.pinSections.newSection', 'New Section…'),
+        },
+      };
+    }, [
+      canManageHeaderPinSections,
+      canMoveToSection,
+      headerPinSections,
+      moveHeaderSessionToSection,
+      sectionTargetSession,
+      t,
+    ]);
     const openParentPickerForSlash = useOpenParentConversationPicker();
     const slashExportReason = useWorkspaceFeatureReason('export');
     const slashSharingReason = useWorkspaceFeatureReason('sharing');
@@ -8865,6 +8933,8 @@ export const SessionChatInterface = memo(
         onSnooze={sessionStatusHandlers?.onSnooze}
         onSettle={sessionStatusHandlers?.onSettle}
         onMoveToFocus={sessionStatusHandlers?.onMoveToFocus}
+        pinSectionMenu={headerPinSectionMenu}
+        pinSectionTargetId={sectionTargetSession.id}
         owner={ownerMenuState}
         openedByRelations={openedByRelations}
         onArchive={headerArchiveAction}
@@ -9770,6 +9840,18 @@ export const SessionChatInterface = memo(
                 onConfirm={(_sessionId, snoozedUntil) =>
                   void sessionStatusHandlers.onSnooze(snoozedUntil)
                 }
+              />
+            ) : null}
+            {createPinSectionTarget?.kind === 'create' &&
+            createPinSectionTarget.moveItemId === sectionTargetSession.id ? (
+              <PinSectionNameDialog
+                target={createPinSectionTarget}
+                onClose={() => setCreatePinSectionTarget(null)}
+                onSubmit={async (name) => {
+                  const moveItemId = createPinSectionTarget.moveItemId;
+                  if (!moveItemId) return;
+                  await createHeaderSectionAndMove(moveItemId as SessionId, name);
+                }}
               />
             ) : null}
             {publicShareWorkspaceId && publicShareSessionId === session.id && (

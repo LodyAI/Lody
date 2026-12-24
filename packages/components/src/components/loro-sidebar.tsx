@@ -4,10 +4,13 @@ import { colors } from '@lody/ui/tokens/colors.stylex';
 import { avatar as avatarTokens } from '@lody/ui/avatar/avatar.tokens.stylex';
 import { EncryptedWorkspaceMark } from '@/components/e2ee/encrypted-workspace-mark';
 import { useWorkspaceFeature } from '@/hooks/use-workspace-feature';
+import { useLatestRef } from '@/hooks/use-latest-ref';
 import { useTranslation } from 'react-i18next';
 import { isElectronRenderer, isMacOSElectronRenderer } from '@/lib/electron';
 import { ContextMenu } from '@lody/ui/context-menu';
 import { isNewWindowClick, openDesktopWindow } from '@/lib/desktop-window';
+import { PinSectionNameDialog, type SidebarPinSectionMenu } from './pin-section-menu';
+import { pinSectionKey } from './pinned-rows-dnd';
 import {
   type ComponentPropsWithoutRef,
   type KeyboardEvent as ReactKeyboardEvent,
@@ -1618,6 +1621,54 @@ export const LoroSidebar = memo(function LoroSidebar({
     () => pinnedSections ?? [{ id: null, name: '', items: pinnedItems ?? [] }],
     [pinnedItems, pinnedSections]
   );
+  const [createSectionMoveItemId, setCreateSectionMoveItemId] = useState<string | null>(null);
+  const hiddenPinSectionKeysRef = useLatestRef(hiddenPinSectionKeys);
+  const userSectionHeadsKey = resolvedPinnedSections
+    .filter((section) => section.id !== null)
+    .map((section) => `${section.id}\u0000${section.name}`)
+    .join('\u0001');
+  const userSectionHeads = useMemo(
+    () =>
+      userSectionHeadsKey
+        ? userSectionHeadsKey.split('\u0001').map((entry) => {
+            const sep = entry.indexOf('\u0000');
+            return { id: entry.slice(0, sep), name: entry.slice(sep + 1) };
+          })
+        : [],
+    [userSectionHeadsKey]
+  );
+  const onDropPinnedItem = pinSectionActions?.onDropItem;
+  const moveToSectionFromRow = useCallback(
+    (itemId: string, sectionId: string | null) => {
+      const key = pinSectionKey(sectionId);
+      if (hiddenPinSectionKeysRef.current?.[key]) onSetPinSectionHidden?.(key, false);
+      onDropPinnedItem?.(itemId, sectionId, 0);
+    },
+    [hiddenPinSectionKeysRef, onDropPinnedItem, onSetPinSectionHidden]
+  );
+  const openCreateSectionForRow = useCallback((itemId: string) => {
+    setCreateSectionMoveItemId(itemId);
+  }, []);
+  const unpinnedPinSectionMenu = useMemo<SidebarPinSectionMenu | undefined>(() => {
+    if (!onDropPinnedItem) return undefined;
+    return {
+      sections: [{ id: null, name: mergedLabels.pinned }, ...userSectionHeads],
+      currentSectionId: undefined,
+      onMove: moveToSectionFromRow,
+      onCreate: openCreateSectionForRow,
+      labels: {
+        moveToSection: t('sidebar.pinSections.moveToSection', 'Move to Section'),
+        newSection: t('sidebar.pinSections.newSection', 'New Section…'),
+      },
+    };
+  }, [
+    mergedLabels.pinned,
+    moveToSectionFromRow,
+    onDropPinnedItem,
+    openCreateSectionForRow,
+    t,
+    userSectionHeads,
+  ]);
   const pinnedListProps = useMemo(
     () => ({
       now,
@@ -2357,6 +2408,7 @@ export const LoroSidebar = memo(function LoroSidebar({
                       onMoveItemToFocus={onMoveUpdatedItemToFocus}
                       onDropFocusSession={onDropFocusItem}
                       onDropFocusIntoPinSection={pinSectionActions?.onDropItem}
+                      pinSectionMenu={unpinnedPinSectionMenu}
                       onCopyItemUrl={onCopyUpdatedItemUrl}
                       onShareItemWithTeam={onShareUpdatedItemWithTeam}
                       onOpenPullRequest={onOpenUpdatedItemPullRequest}
@@ -2385,6 +2437,7 @@ export const LoroSidebar = memo(function LoroSidebar({
                   {sessionListProps ? (
                     <SessionList
                       {...sessionListProps}
+                      pinSectionMenu={sessionListProps.pinSectionMenu ?? unpinnedPinSectionMenu}
                       onMarkSectionRead={onMarkSectionRead}
                       className={sessionListClassName}
                       emptyState={workspaceEmptyState}
@@ -2424,6 +2477,7 @@ export const LoroSidebar = memo(function LoroSidebar({
                       onSnoozeItem={onSnoozeUpdatedItem}
                       onSettleItem={onSettleUpdatedItem}
                       onMoveItemToFocus={onMoveUpdatedItemToFocus}
+                      pinSectionMenu={unpinnedPinSectionMenu}
                       onCopyItemUrl={onCopyUpdatedItemUrl}
                       onShareItemWithTeam={onShareUpdatedItemWithTeam}
                       onOpenPullRequest={onOpenUpdatedItemPullRequest}
@@ -2619,6 +2673,20 @@ export const LoroSidebar = memo(function LoroSidebar({
           ) : null}
         </div>
       </div>
+      {pinSectionActions ? (
+        <PinSectionNameDialog
+          target={
+            createSectionMoveItemId !== null
+              ? { kind: 'create', moveItemId: createSectionMoveItemId }
+              : null
+          }
+          onClose={() => setCreateSectionMoveItemId(null)}
+          onSubmit={async (name) => {
+            if (createSectionMoveItemId === null) return;
+            await pinSectionActions.onCreateSection(name, createSectionMoveItemId);
+          }}
+        />
+      ) : null}
     </div>
   );
 });

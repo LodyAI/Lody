@@ -2827,6 +2827,11 @@ pub trait RemoteSyncHandle: DataPlanePushSink {
 }
 
 pub trait RemoteSyncBridge: Send + Sync {
+    /// Device-only sync has no authoritative account directory.
+    fn paired_workspace(&self) -> Option<&str> {
+        None
+    }
+
     /// Connected bridges may verify Session access. Writes require explicit Host opt-in.
     fn code_collab_streams_auth(
         &self,

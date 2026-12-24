@@ -13,6 +13,7 @@ import {
   SidebarSectionReadItem,
   type MarkSectionRead,
 } from './sidebar-section-menu';
+import { SessionRowPinSectionSubmenu, type SidebarPinSectionMenu } from './pin-section-menu';
 import { themeDuration, themeEasing, themeRadius, themeSpace } from '../style/theme-scale.stylex';
 import {
   closestCenter,
@@ -653,6 +654,8 @@ export type SessionListRow = {
   /** Auto delivery stopped for this conversation's PR and needs the person. */
   deliveryStalled?: boolean;
   isPinned?: boolean;
+  snoozedUntil?: number;
+  settledAt?: number;
   isWorktree?: boolean;
   externalHistoryProvider?: LocalProjectHistoryProvider | null;
   owner?: SessionListRowOwner | null;
@@ -744,6 +747,8 @@ export type SessionListProps = {
   ) => void | Promise<void>;
   /** Toggle pin state for a session. Receives the next desired state (true = pin, false = unpin). */
   onTogglePinSession?: (sessionId: string, nextPinned: boolean) => void;
+  /** Pin-section submenu entries for moving a session into a pin section. */
+  pinSectionMenu?: SidebarPinSectionMenu;
   /**
    * Copy a shareable URL for the session. The parent owns URL construction so the
    * sidebar component can stay agnostic about workspace slugs and origins.
@@ -1147,6 +1152,7 @@ type SessionGroupSectionProps = {
     parentConversationId: string | null
   ) => void | Promise<void>;
   onTogglePinSession?: (sessionId: string, nextPinned: boolean) => void;
+  pinSectionMenu?: SidebarPinSectionMenu;
   onCopySessionUrl?: (sessionId: string) => void;
   onShareSessionWithTeam?: (sessionId: string) => void;
   onNew?: (repoFullName?: string) => void;
@@ -1201,6 +1207,7 @@ type SessionGroupRowProps = Pick<
   | 'onRenameSession'
   | 'onSetSessionParentConversation'
   | 'onTogglePinSession'
+  | 'pinSectionMenu'
   | 'onCopySessionUrl'
   | 'onShareSessionWithTeam'
   | 'onOpenPullRequest'
@@ -1294,6 +1301,7 @@ const SessionGroupRow = memo(function SessionGroupRow({
   onRenameSession,
   onSetSessionParentConversation,
   onTogglePinSession,
+  pinSectionMenu,
   onCopySessionUrl,
   onShareSessionWithTeam,
   onOpenPullRequest,
@@ -1444,10 +1452,14 @@ const SessionGroupRow = memo(function SessionGroupRow({
       : baseOpenedByTreeSlot;
   const openedByOpener = openedByTreeSlot?.kind === 'opener' ? openedByTreeSlot : null;
   const canToggleOpenedSessions = openedByOpener !== null;
+  const canMoveToSection =
+    Boolean(pinSectionMenu) &&
+    (!readOnly || (session.snoozedUntil == null && session.settledAt == null));
   const hasStandardMenuActions = Boolean(
     canRename ||
     canSetParent ||
     onTogglePinSession ||
+    canMoveToSection ||
     canArchive ||
     canMarkUnread ||
     onCopySessionUrl ||
@@ -1851,6 +1863,13 @@ const SessionGroupRow = memo(function SessionGroupRow({
             {session.isPinned ? contextMenuLabels.unpin : contextMenuLabels.pin}
           </ContextMenu.Item>
         ) : null}
+        {canMoveToSection && pinSectionMenu ? (
+          <SessionRowPinSectionSubmenu
+            itemId={session.sessionId}
+            menu={pinSectionMenu}
+            currentSectionId={session.isPinned ? pinSectionMenu.currentSectionId : undefined}
+          />
+        ) : null}
         {canMarkUnread ? (
           <ContextMenu.Item
             icon={MailOpen}
@@ -1894,7 +1913,12 @@ const SessionGroupRow = memo(function SessionGroupRow({
             }
           />
         ) : null}
-        {(openedByOpener || onTogglePinSession || canMarkUnread || canRename || canSetParent) &&
+        {(openedByOpener ||
+          onTogglePinSession ||
+          canMoveToSection ||
+          canMarkUnread ||
+          canRename ||
+          canSetParent) &&
         (onCopySessionUrl || session.branchName || shareMenuState) ? (
           <ContextMenu.Separator />
         ) : null}
@@ -1945,6 +1969,7 @@ const SessionGroupRow = memo(function SessionGroupRow({
         ) : null}
         {(openedByOpener ||
           onTogglePinSession ||
+          canMoveToSection ||
           canMarkUnread ||
           canRename ||
           canSetParent ||
@@ -1988,6 +2013,7 @@ const SessionGroupRow = memo(function SessionGroupRow({
         <SessionWindowMenuItem sessionId={session.sessionId} />
         {(openedByOpener ||
           onTogglePinSession ||
+          canMoveToSection ||
           canMarkUnread ||
           canRename ||
           canSetParent ||
@@ -2322,6 +2348,7 @@ const SessionGroupSection = memo(function SessionGroupSection({
   onRenameSession,
   onSetSessionParentConversation,
   onTogglePinSession,
+  pinSectionMenu,
   onCopySessionUrl,
   onShareSessionWithTeam,
   onNew,
@@ -2762,6 +2789,7 @@ const SessionGroupSection = memo(function SessionGroupSection({
                 onRenameSession={onRenameSession}
                 onSetSessionParentConversation={onSetSessionParentConversation}
                 onTogglePinSession={onTogglePinSession}
+                pinSectionMenu={pinSectionMenu}
                 onCopySessionUrl={onCopySessionUrl}
                 onShareSessionWithTeam={onShareSessionWithTeam}
                 onOpenPullRequest={onOpenPullRequest}
@@ -2994,6 +3022,7 @@ export const SessionList = memo(function SessionList({
   onRenameSession,
   onSetSessionParentConversation,
   onTogglePinSession,
+  pinSectionMenu,
   onCopySessionUrl,
   onShareSessionWithTeam,
   onNew,
@@ -3198,6 +3227,7 @@ export const SessionList = memo(function SessionList({
                     onRenameSession={onRenameSession}
                     onSetSessionParentConversation={onSetSessionParentConversation}
                     onTogglePinSession={onTogglePinSession}
+                    pinSectionMenu={pinSectionMenu}
                     onCopySessionUrl={onCopySessionUrl}
                     onShareSessionWithTeam={onShareSessionWithTeam}
                     onNew={onNew}
@@ -3246,6 +3276,7 @@ export const SessionList = memo(function SessionList({
                   onRenameSession={onRenameSession}
                   onSetSessionParentConversation={onSetSessionParentConversation}
                   onTogglePinSession={onTogglePinSession}
+                  pinSectionMenu={pinSectionMenu}
                   onCopySessionUrl={onCopySessionUrl}
                   onShareSessionWithTeam={onShareSessionWithTeam}
                   onNew={onNew}

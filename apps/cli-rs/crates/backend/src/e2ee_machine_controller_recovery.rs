@@ -68,6 +68,14 @@ impl E2eeMachineLifecycleController {
     /// (failing closed without ever downgrading to plaintext), and unlocks valid
     /// custody containers to re-push keyrings into `E2eeKeyringBridgePort`.
     pub async fn restore_persisted_workspaces(&self) -> PortResult<Vec<String>> {
+        self.restore_selected_workspaces(None).await
+    }
+
+    /// Restore only the explicitly selected account/workspace on a headless machine.
+    pub async fn restore_selected_workspaces(
+        &self,
+        selected: Option<(&str, &str)>,
+    ) -> PortResult<Vec<String>> {
         self.resume_pending_wipes().await?;
 
         self.scan_legacy_or_corrupt_directories().await;
@@ -75,7 +83,11 @@ impl E2eeMachineLifecycleController {
         let index = self.read_controller_index();
         let mut restored = Vec::new();
         for (ws_id, entry) in index.workspaces {
-            if !entry.activated {
+            if !entry.activated
+                || selected.is_some_and(|(account, workspace)| {
+                    account != entry.account_id || workspace != ws_id
+                })
+            {
                 continue;
             }
             let ws_lock = self.workspace_lock(&ws_id);

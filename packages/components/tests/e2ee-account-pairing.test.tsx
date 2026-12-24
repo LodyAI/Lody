@@ -1457,6 +1457,93 @@ describe('automatic pairing product flow', () => {
     expect(list!.compareDocumentPosition(note!) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
   });
 
+  it('resets pairing inbox requests and open approval dialog when accountKey changes without remounting children', async () => {
+    const { useEffect } = await import('react');
+    const { useE2eeDeviceRequests } = await import('../src/components/pages/e2ee-device-requests');
+    let childMounts = 0;
+    let childUnmounts = 0;
+    let observedCount = -1;
+    function ChildConsumer() {
+      const ui = useE2eeDeviceRequests();
+      observedCount = ui?.count ?? -1;
+      useEffect(() => {
+        childMounts += 1;
+        return () => {
+          childUnmounts += 1;
+        };
+      }, []);
+      return <span data-testid="inbox-count">{ui?.count ?? -1}</span>;
+    }
+
+    const reviewA = {
+      id: 'req-account-a',
+      workspaceId: 'w-a',
+      workspaceName: 'Vault A',
+      deviceName: 'Alice Laptop',
+      expiresAt: Date.now() + 600_000,
+      phase: 'waiting' as const,
+    };
+    let resolveLatePollA!: (rows: (typeof reviewA)[]) => void;
+    let pollCallsA = 0;
+    // Partial runtime fixture exercising only the automatic-pairing inbox surface.
+    const runtimeA = {
+      pendingAutomaticPairing: vi.fn(async () => {
+        pollCallsA += 1;
+        if (pollCallsA === 1) return [reviewA];
+        return new Promise<(typeof reviewA)[]>((resolve) => {
+          resolveLatePollA = resolve;
+        });
+      }),
+      subscribeAutomaticPairing: (onChange: () => void) => {
+        triggerPollA = onChange;
+        return () => {};
+      },
+    } as unknown as E2eeWorkspaceRuntime;
+    let triggerPollA: (() => void) | undefined;
+    // Partial runtime fixture for the switched-to account with no pending requests.
+    const runtimeB = {
+      pendingAutomaticPairing: vi.fn(async () => []),
+    } as unknown as E2eeWorkspaceRuntime;
+
+    await act(async () =>
+      root.render(
+        <E2eeAutomaticPairingInbox accountKey="user-a" runtime={runtimeA}>
+          <ChildConsumer />
+        </E2eeAutomaticPairingInbox>
+      )
+    );
+    expect(childMounts).toBe(1);
+    expect(childUnmounts).toBe(0);
+    expect(observedCount).toBe(1);
+    expect(document.querySelector('[data-testid="e2ee-approval-code"]')).not.toBeNull();
+
+    // Start a second poll for user-a that will resolve only after switching to user-b.
+    await act(async () => {
+      triggerPollA?.();
+    });
+
+    await act(async () =>
+      root.render(
+        <E2eeAutomaticPairingInbox accountKey="user-b" runtime={runtimeB}>
+          <ChildConsumer />
+        </E2eeAutomaticPairingInbox>
+      )
+    );
+    expect(childMounts).toBe(1);
+    expect(childUnmounts).toBe(0);
+    expect(observedCount).toBe(0);
+    expect(container.querySelector('[data-testid="inbox-count"]')?.textContent).toBe('0');
+    expect(document.querySelector('[data-testid="e2ee-approval-code"]')).toBeNull();
+
+    // Late poll from user-a must not leak into user-b.
+    await act(async () => {
+      resolveLatePollA?.([reviewA]);
+      await Promise.resolve();
+    });
+    expect(observedCount).toBe(0);
+    expect(document.querySelector('[data-testid="e2ee-approval-code"]')).toBeNull();
+  });
+
   it('falls back to execCommand copy and shows manual copy hint when every clipboard path fails', async () => {
     const originalClipboard = Object.getOwnPropertyDescriptor(navigator, 'clipboard');
     const originalExecCommand = Object.getOwnPropertyDescriptor(document, 'execCommand');

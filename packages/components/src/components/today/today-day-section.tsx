@@ -995,6 +995,7 @@ const TodayRow = memo(function TodayRow(props: {
         aria-selected={selected || undefined}
         aria-expanded={node?.hasChildren ? !node.collapsed : undefined}
         data-today-node={node?.id}
+        data-today-empty-row={node ? undefined : ''}
         onPointerDown={(event) => {
           if (active || title || !node || selectionMode || !controller) return;
           if (event.pointerType === 'mouse' && event.button !== 0) return;
@@ -1299,6 +1300,7 @@ const TodayRow = memo(function TodayRow(props: {
       aria-selected={selected || undefined}
       aria-expanded={node?.hasChildren ? !node.collapsed : undefined}
       data-today-node={node?.id}
+      data-today-empty-row={node ? undefined : ''}
       onPointerDown={(event) => {
         // The gaps between controls are inert: they must not take focus from the editor.
         if (event.target === event.currentTarget) event.preventDefault();

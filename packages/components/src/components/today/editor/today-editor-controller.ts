@@ -90,6 +90,7 @@ import {
 } from '../today-node-link';
 import { writeRichTextToClipboard } from '@/lib/clipboard';
 import { getInFlightSessionMentionPreviewOffsetX } from '@/lib/session-mention-drag';
+import { TODAY_FOLD_OVERHANG_PX } from '../outline.stylex';
 import { projectTodayDrop, type TodayDropRow, type TodayDropTarget } from '../today-dnd';
 import { $readTodayEditorRich, bindLoroText } from './loro-lexical-binding';
 import { isImeKey, resolveOutlineKey, type OutlineIntent } from './outline-keys';
@@ -722,8 +723,10 @@ export class TodayEditorController {
   private dayRows(store: TodayPageStore, day: Element) {
     const nodes = new Map(this.rowsOf(store).map((node) => [node.id, node] as const));
     const rows: TodayDropRow[] = [];
-    let contentLeft = day.getBoundingClientRect().left;
-    let right = day.getBoundingClientRect().right;
+    const dayRect = day.getBoundingClientRect();
+    let contentLeft = dayRect.left;
+    let right = dayRect.right;
+    let hasDepthZero = false;
     const root = this.zoomRoot(store);
     for (const element of day.querySelectorAll<HTMLElement>('[data-today-node]')) {
       const node = nodes.get(element.dataset.todayNode as TodayNodeId);
@@ -732,6 +735,7 @@ export class TodayEditorController {
       if (node.depth === 0) {
         contentLeft = rect.left;
         right = rect.right;
+        hasDepthZero = true;
       }
       rows.push({
         id: node.id,
@@ -742,7 +746,20 @@ export class TodayEditorController {
         collapsed: node.collapsed && node.hasChildren,
       });
     }
-    return { rows, contentLeft, right };
+    if (rows.length === 0) {
+      const placeholder = day.querySelector<HTMLElement>(
+        '[data-today-empty-row], [data-today-add-child]'
+      );
+      if (placeholder) {
+        const rect = placeholder.getBoundingClientRect();
+        return { rows, contentLeft: rect.left, right: rect.right, emptyLineTop: rect.top };
+      }
+    }
+    if (!hasDepthZero && !this.mobile) {
+      contentLeft = dayRect.left - TODAY_FOLD_OVERHANG_PX;
+    }
+    const emptyLineTop = rows[0]?.top ?? dayRect.top;
+    return { rows, contentLeft, right, emptyLineTop };
   }
 
   /**
@@ -760,7 +777,12 @@ export class TodayEditorController {
     excluded: ReadonlySet<string>,
     depthOrigin: number | { previewOffsetX: number | null }
   ): TodayDropTarget | null {
-    const { rows, contentLeft, right } = this.dayRows(store, day);
+    const root = this.zoomRoot(store);
+    if (root && !store.outline.getNode(root)) {
+      this.dropIndicator = null;
+      return null;
+    }
+    const { rows, contentLeft, right, emptyLineTop } = this.dayRows(store, day);
     const origin =
       typeof depthOrigin === 'number'
         ? depthOrigin
@@ -768,7 +790,7 @@ export class TodayEditorController {
           ? contentLeft + TODAY_BULLET_CENTER_PX
           : contentLeft + depthOrigin.previewOffsetX;
     const indentPx = this.mobile ? TODAY_MOBILE_INDENT_PX : TODAY_INDENT_PX;
-    const target = projectTodayDrop(rows, point, origin, indentPx, excluded);
+    const target = projectTodayDrop(rows, point, origin, indentPx, excluded, emptyLineTop);
     if (!target) {
       this.dropIndicator = null;
       return null;
@@ -1222,12 +1244,36 @@ export class TodayEditorController {
   }
 
   private projectExternal(x: number, y: number) {
-    const located = this.dayAt(x, y);
+    if (this._readOnly) return { located: null, target: null };
+    const located = this.externalDayAt(x, y);
     const previewOffsetX = getInFlightSessionMentionPreviewOffsetX();
     const target = located
       ? this.project(located.store, located.day, { x, y }, new Set(), { previewOffsetX })
       : null;
     return { located, target };
+  }
+
+  private externalDayAt(x: number, y: number) {
+    const located = this.dayAt(x, y);
+    if (located) return located;
+    if (!this.surface) return null;
+    const surfaceRect = this.surface.getBoundingClientRect();
+    if (
+      surfaceRect.width <= 0 ||
+      surfaceRect.height <= 0 ||
+      x < surfaceRect.left ||
+      x > surfaceRect.right ||
+      y < surfaceRect.top ||
+      y > surfaceRect.bottom
+    ) {
+      return null;
+    }
+    const days = this.surface.querySelectorAll('[data-today-date]');
+    const lastDay = days.item(days.length - 1);
+    if (!lastDay) return null;
+    const store = this.days.get(lastDay.getAttribute('data-today-date') as TodayDate);
+    if (!store || y <= lastDay.getBoundingClientRect().bottom) return null;
+    return { day: lastDay, store };
   }
 
   private dayAt(x: number, y: number) {
