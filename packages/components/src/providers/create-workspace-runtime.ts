@@ -334,6 +334,7 @@ export type WorkspaceE2eeTransport = {
     signal: AbortSignal
   ): ReturnType<typeof createLoroStreamsTokenProviderLegacy>;
   bucketId(): string | null;
+  canReadRetainedPrivateHistory?: (sessionId: SessionId) => Promise<boolean>;
   resolveRoost?: (sessionId: SessionId) => PayloadProtectionProvider;
   prepareFeatureRpc?: (
     input: import('@lody/shared/e2ee-rpc').E2eeFeatureInput
@@ -5624,10 +5625,7 @@ export async function createWorkspaceRuntime(deps: RuntimeDeps): Promise<Workspa
         }),
       isClosing: () => !!disposePromise,
       rejoin: (entry) =>
-        rejoinTrackedRoomBinding(
-          entry.subscription,
-          `room=${entry.room.kind}:${entry.room.id}`
-        ),
+        rejoinTrackedRoomBinding(entry.subscription, `room=${entry.room.kind}:${entry.room.id}`),
     });
     cloudReconnectLoop = createLocalReconnectLoop({
       canRun: canRunCloudReconnect,
@@ -6185,6 +6183,7 @@ export async function createWorkspaceRuntime(deps: RuntimeDeps): Promise<Workspa
                         if (!resolveRoost) throw new Error('e2ee_content_unavailable');
                         return {
                           provider: resolveRoost(targetSessionId),
+                          canReadRetainedPrivateHistory: deps.e2ee?.canReadRetainedPrivateHistory,
                           readPolicy: 'encrypted-only' as const,
                           writePolicy: 'encrypt' as const,
                         };

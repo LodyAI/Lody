@@ -7599,6 +7599,7 @@
   "sessions.access.opening": "会話を開いています",
   "sessions.access.readFailed": "この会話が共有されているか確認できませんでした。接続を確認して再試行してください。",
   "sessions.access.readonly": "読み取り専用",
+  "sessions.access.retainedHistory": "この会話は読み取り専用です。同期済みのメッセージのみ表示しています。",
   "sessions.access.readonlyComposer": "この会話は読み取り専用です",
   "sessions.access.readonlyMachine": "読み取り専用 · {{machine}} で実行中",
   "sessions.access.reference": "新しいセッションで参照",

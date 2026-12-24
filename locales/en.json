@@ -7891,6 +7891,7 @@
   "sessions.access.opening": "Opening conversation",
   "sessions.access.readFailed": "Couldn't check whether this conversation is shared with you. Check your connection and retry.",
   "sessions.access.readonly": "Read-only",
+  "sessions.access.retainedHistory": "This conversation is read-only. Only previously synced messages are shown.",
   "sessions.access.readonlyComposer": "This conversation is read-only",
   "sessions.access.readonlyMachine": "Read-only · Runs on {{machine}}",
   "sessions.access.reference": "Reference in a new session",

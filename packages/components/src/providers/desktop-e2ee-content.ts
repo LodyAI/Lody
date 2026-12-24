@@ -671,6 +671,10 @@ export function createE2eeContent(input: {
       },
       bucketId: () => bucketId,
       resolveRoost,
+      canReadRetainedPrivateHistory: (id: SessionId) =>
+        withinContent(
+          async () => (await input.runtime.privateRole?.(input.workspaceId, id)) === 'reader'
+        ),
       createTokenProvider: (signal: AbortSignal) => makeTokenProvider(signal),
       createRpcTokenProvider: (signal: AbortSignal) => makeTokenProvider(signal, true),
     },
