@@ -109,6 +109,7 @@ import {
   type EndpointProtocol,
 } from './store';
 import { ENDPOINT_PROTOCOLS, PROTOCOL_LABEL } from './endpoint-models';
+import { useHarnessSavingToast } from './toast';
 
 /** A titled section: its name, what it is for, and the block under it. */
 export function Section({
@@ -1494,9 +1495,10 @@ function WriteFailureNotice({
   );
 }
 
-/** Where a write stands: nothing to say once it landed. */
+/** Where a write stands: transient saves ride the bottom-right harness toast. */
 function DefaultsStatus({ defaults, loading }: { defaults: SessionDefaults; loading?: boolean }) {
   const { t } = useTranslation();
+  useHarnessSavingToast(defaults.saving, Boolean(defaults.writeFailure));
   if (!defaults.available && loading) return null;
   if (!defaults.available) {
     return (
@@ -1510,13 +1512,6 @@ function DefaultsStatus({ defaults, loading }: { defaults: SessionDefaults; load
   }
   if (defaults.writeFailure) {
     return <WriteFailureNotice failure={defaults.writeFailure} onRetry={defaults.retry} />;
-  }
-  if (defaults.saving) {
-    return (
-      <NoticeBanner tone="neutral" icon={<Spinner size={12} />}>
-        {t('harness.defaults.saving', 'Saving…')}
-      </NoticeBanner>
-    );
   }
   return null;
 }
@@ -1544,6 +1539,7 @@ export function ModelsPanel() {
     ? (childPoolEntry?.id ?? `${storedChild.providerId}/${storedChild.modelId}`)
     : '';
   const [hostError, setHostError] = useState<string | null>(null);
+  useHarnessSavingToast(host.saving, Boolean(hostError));
   const setChildModel = (id: string | null) => {
     setHostError(null);
     const entry = id === null ? undefined : capabilities.models.find((model) => model.id === id);
@@ -1917,6 +1913,7 @@ export function PluginsPanel() {
   const deviceMachineId = device ? (device.id as MachineId) : null;
   const defaults = useScopedMcpDefaults(servers, deviceMachineId);
   const [error, setError] = useState('');
+  useHarnessSavingToast(defaults.saving, Boolean(error));
 
   const toggle = async (server: WorkspaceMcpServerMeta, enabledByDefault: boolean) => {
     setError('');
@@ -2633,6 +2630,7 @@ export function PermissionsPanel() {
   const defaults = useSessionDefaults();
   const host = useHostSettings();
   const [hostError, setHostError] = useState<string | null>(null);
+  useHarnessSavingToast(host.saving, Boolean(hostError));
   const [addingDomain, setAddingDomain] = useState(false);
   const [domainInput, setDomainInput] = useState('');
   const machineName =
@@ -2990,6 +2988,7 @@ export function ToolsPanel() {
   const { t } = useTranslation();
   const host = useHostSettings();
   const [hostError, setHostError] = useState<string | null>(null);
+  useHarnessSavingToast(host.saving, Boolean(hostError));
 
   const runHostUpdate = (patch: SorbetHostSettingsUpdate) => {
     setHostError(null);

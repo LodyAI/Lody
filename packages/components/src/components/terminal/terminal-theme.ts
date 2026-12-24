@@ -39,6 +39,65 @@ const TERMINAL_COLOR_VARS = {
 const FALLBACK_TERMINAL_FONT =
   'ui-monospace, SFMono-Regular, "SF Mono", Menlo, Consolas, "Liberation Mono", monospace';
 
+const COLOR_SRGB_PATTERN =
+  /^color\(\s*srgb\s+([0-9.eE+-]+)\s+([0-9.eE+-]+)\s+([0-9.eE+-]+)(?:\s*\/\s*([0-9.eE+-]+))?\s*\)$/i;
+
+/**
+ * Normalize CSS Color 4 `color(srgb ...)` strings (emitted by `getComputedStyle`
+ * for `color-mix(in srgb, ...)`) to `rgb()/rgba()` so xterm.js parses them cleanly.
+ */
+function normalizeResolvedColor(cssColor: string): string {
+  const match = COLOR_SRGB_PATTERN.exec(cssColor.trim());
+  if (!match) return cssColor;
+  const channel = (raw: string) => Math.round(Math.min(1, Math.max(0, Number(raw))) * 255);
+  const r = channel(match[1]!);
+  const g = channel(match[2]!);
+  const b = channel(match[3]!);
+  if (match[4] !== undefined) {
+    const a = Math.min(1, Math.max(0, Number(match[4])));
+    if (a < 1) return `rgba(${r}, ${g}, ${b}, ${a})`;
+  }
+  return `rgb(${r}, ${g}, ${b})`;
+}
+
+function resolveTerminalSurfaceFallback(
+  host: HTMLElement,
+  hostStyle: CSSStyleDeclaration,
+  canvasBg: string,
+  resolveColor: (cssColor: string) => string
+): string | undefined {
+  const dockSurface = host.closest<HTMLElement>('[data-terminal-dock-surface]');
+  if (dockSurface) {
+    const surfaceBg = normalizeResolvedColor(getComputedStyle(dockSurface).backgroundColor);
+    if (
+      surfaceBg &&
+      surfaceBg !== 'transparent' &&
+      surfaceBg !== 'rgba(0, 0, 0, 0)' &&
+      surfaceBg !== canvasBg
+    ) {
+      return surfaceBg;
+    }
+  }
+  if (hostStyle.getPropertyValue('--sidebar-background').trim()) {
+    const sidebarBg = resolveColor('hsl(var(--sidebar-background))');
+    if (sidebarBg && sidebarBg !== canvasBg) {
+      return sidebarBg;
+    }
+  }
+  if (
+    hostStyle.getPropertyValue('--foreground').trim() &&
+    hostStyle.getPropertyValue('--background').trim()
+  ) {
+    const tintedBg = resolveColor(
+      'color-mix(in srgb, hsl(var(--foreground)) 3.5%, hsl(var(--background)))'
+    );
+    if (tintedBg && tintedBg !== canvasBg) {
+      return tintedBg;
+    }
+  }
+  return undefined;
+}
+
 /**
  * Resolve the `--terminal-*` CSS fields (in the context of `host`, so light/dark
  * and VS Code overrides apply) into an xterm theme. Values are normalized to
@@ -46,6 +105,7 @@ const FALLBACK_TERMINAL_FONT =
  * the underlying token was authored as hex, `hsl()`, or carries an alpha channel.
  */
 export function buildTerminalTheme(host: HTMLElement): ITheme {
+  const hostStyle = getComputedStyle(host);
   const probe = document.createElement('span');
   probe.style.position = 'absolute';
   probe.style.visibility = 'hidden';
@@ -54,12 +114,30 @@ export function buildTerminalTheme(host: HTMLElement): ITheme {
   probe.style.transitionProperty = 'none';
   host.appendChild(probe);
   try {
+    const resolveColor = (cssColor: string): string => {
+      probe.style.setProperty('color', cssColor);
+      return normalizeResolvedColor(getComputedStyle(probe).color);
+    };
     const theme: ITheme = {};
     for (const key of Object.keys(TERMINAL_COLOR_VARS) as Array<keyof typeof TERMINAL_COLOR_VARS>) {
-      probe.style.setProperty('color', `var(${TERMINAL_COLOR_VARS[key]})`);
-      const resolved = getComputedStyle(probe).color;
+      const resolved = resolveColor(`var(${TERMINAL_COLOR_VARS[key]})`);
       if (resolved) {
         theme[key] = resolved;
+      }
+    }
+    // When the active theme leaves --terminal-background identical to the chat
+    // canvas (--background), match xterm's canvas to the terminal dock's surface
+    // so embedded terminal output reads as a distinct pane with no padding seam.
+    if (hostStyle.getPropertyValue('--background').trim()) {
+      const canvasBg = resolveColor('hsl(var(--background))');
+      if (theme.background && canvasBg && theme.background === canvasBg) {
+        const surfaceBg = resolveTerminalSurfaceFallback(host, hostStyle, canvasBg, resolveColor);
+        if (surfaceBg) {
+          theme.background = surfaceBg;
+          if (theme.cursorAccent === canvasBg) {
+            theme.cursorAccent = surfaceBg;
+          }
+        }
       }
     }
     return theme;

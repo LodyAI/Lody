@@ -1,5 +1,6 @@
 //! E2EE core security and wire-format primitives shared across Lody client and host layers:
 //! - [`execution_intent`][] — `ExecutionIntentV2` (ECDSA-P384 + 170B / 227-char canonical encoding + ECMA canonical JSON)
+//! - [`ledger_authority`][] — age limit on the verified ledger that admits remote requests (15 min; 4 h / 24 h outage windows)
 //! - [`machine_custody`][] — lazy machine KEK custody (owner-only private file custody / non-release `dev-custody`)
 //! - [`machine_pairing`][] — Local + Remote Machine Pairing v2 codecs, `possess/v3` evidence, claim MAC, and bootstrap verification
 //! - [`machine_sharing`][] — `MachineSharingV4` state machine (generation isolation, monotonic pin, RAM `<15m` clock fence, inline head validation)
@@ -12,6 +13,7 @@ pub mod account_id;
 pub mod encrypted_attachment;
 pub mod execution_intent;
 mod execution_intent_normalize;
+pub mod ledger_authority;
 pub mod machine_custody;
 pub mod machine_pairing;
 pub mod machine_sharing;
@@ -39,7 +41,7 @@ pub use execution_intent::{
     canonical_intent_digest, canonical_intent_json, canonicalize_permission_response_prompt,
     format_ecma_number, has_unsafe_proto_key, is_js_whitespace, is_member_signable_input, js_trim,
     js_trim_start, permission_prompt_binding, permission_response_content, strip_mirror_metadata,
-    turn_execution_content,
+    turn_execution_content, turn_execution_input_value,
 };
 #[cfg(any(test, feature = "dev-custody"))]
 pub use machine_custody::DeterministicDevCustody;

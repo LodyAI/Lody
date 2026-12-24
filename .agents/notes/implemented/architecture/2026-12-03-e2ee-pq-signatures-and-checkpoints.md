@@ -390,7 +390,9 @@ At about 4.4 KB per record on average, a hot segment of one checkpoint and up to
 | P-384 verify, pure JavaScript | 2.25–3.85 ms |
 | Ed25519 verify, current WebAssembly | about 0.07 ms |
 
-**WebAssembly build.** Measured on 2026-12-04 on an M-series Mac across Node 26, Chrome, Firefox, Safari, Electron and the iOS simulator: `ml-dsa` 0.1.2 with `p384` 0.14 at `opt-level = "s"` and `wasm-opt -Os` was 80,509 B (32,719 B gzipped), or 127,574 B if merged with the X-Wing module. ML-DSA-65 key generation takes 0.48–0.78 ms, signing 1.60–2.72 ms and verification 0.39–0.53 ms. The shipped module is 116,204 B. Phone hardware is unmeasured.
+**WebAssembly build.** Measured on 2026-12-04 on an M-series Mac across Node 26, Chrome, Firefox, Safari, Electron and the iOS simulator: `ml-dsa` 0.1.2 with `p384` 0.14 at `opt-level = "s"` and `wasm-opt -Os` was 80,509 B (32,719 B gzipped), or 127,574 B if merged with the X-Wing module. ML-DSA-65 key generation takes 0.48–0.78 ms, signing 1.60–2.72 ms and verification 0.39–0.53 ms. The module first shipped at 116,204 B. Phone hardware is unmeasured.
+
+Since 2026-12-23 the module is built with `opt-level = 3` (191,865 B) and keeps the last 8 expanded ML-DSA public keys, because ledger replay is dominated by verification. In Node 26 on a busy Linux server, median verification fell from 1.41 to 0.35 ms and signing from 3.17 to 1.46 ms. The faster build uses up to 420 KiB of stack instead of 265 KiB, so `pqsig_wipe` now clears 512 KiB; a test compares the two.
 
 **iOS key import.** WebKit bug 233705 was still open. Safari 27.0.1 and the iOS 26.5 simulator import the 185-byte PKCS#8 that includes the public key, then sign and verify; they reject the 80-byte form without it, as expected. iOS 16.4 itself is untested, because current Xcode installs no iOS 16.4 simulator.
 

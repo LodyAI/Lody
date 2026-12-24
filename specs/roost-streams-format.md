@@ -38,7 +38,7 @@ Encrypted workspaces protect Roost history streams with `makeStreamsUpdateBindin
 
 ## Scope and verification limits
 
-- This specification locks the wire and cryptographic contract shared by plaintext and Stage 2A encrypted Roost sync (`lody` / `lody-ec`, `@loro-dev/roost` `0.4.0`, and `specs/native-engine-cloud-e2ee.md` §7).
+- This specification locks the wire and cryptographic contract shared by plaintext and Stage 2A encrypted Roost sync (`lody` / `lody-ec`, items of Roost wire v1 and v2, and `specs/native-engine-cloud-e2ee.md` §7).
 - Verification in this change exercises real `e2ee-core` cryptography, independent pure-Python synthetic vectors, and in-memory HTTP tests of `@loro-dev/streams-crdt/effect` `makeDurableStream`; it does not cover deployed Streams servers or Rust engine execution.
 
 ## Evidence

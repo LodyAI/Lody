@@ -36,7 +36,7 @@ import {
   acquireRoostStreamsSyncOwner,
   defaultRoostDatabasePath,
 } from '@/session/roost-node-session';
-import { loadRoostOwnerSeedLegacy } from '@/session/roost-writer-identity';
+import { loadRoostOwnerLegacy } from '@/session/roost-writer-identity';
 import {
   createRoostSessionBackendFactory,
   type RoostSessionBackendServices,
@@ -1958,9 +1958,9 @@ export class LoroDocumentManager {
     const identityPath = this.resolveNativeRoostIdentityPath(sessionDoc);
     let pending = state.adapters.get(identityPath);
     if (!pending) {
-      pending = loadRoostOwnerSeedLegacy(identityPath).then(
-        (seed) =>
-          new RepoRoostNativeClient(state.client, this.workspaceId, seed, {
+      pending = loadRoostOwnerLegacy(identityPath).then(
+        (owner) =>
+          new RepoRoostNativeClient(state.client, this.workspaceId, owner, {
             expectsCloudSync: () => this.expectsNativeRoostCloudSync(),
           })
       );
@@ -6139,7 +6139,26 @@ export class SessionDocument implements LoroDocument<Omit<SessionDocMeta, 'histo
       preview: state.preview as SessionDocMeta['preview'],
       externalHistoryCursor: state.externalHistoryCursor as SessionDocMeta['externalHistoryCursor'],
       acpRuntimeConfig: state.acpRuntimeConfig as SessionDocMeta['acpRuntimeConfig'],
+      workItems: state.workItems as SessionDocMeta['workItems'],
     };
+  }
+
+  upsertBotWorkItem(
+    workItemId: string,
+    updater: (
+      existing: import('@lody/shared').BotWorkItemDoc | undefined
+    ) => import('@lody/shared').BotWorkItemDoc
+  ): import('@lody/shared').BotWorkItemDoc {
+    if (!this.mirror) throw new Error('SessionDocument not initialized');
+    const existing = this.mirror.getState().workItems?.[workItemId] as
+      | import('@lody/shared').BotWorkItemDoc
+      | undefined;
+    const next = updater(existing);
+    this.mirror.setState((draft) => {
+      draft.workItems ??= {};
+      draft.workItems[workItemId] = next;
+    });
+    return next;
   }
 
   /** Trusted human send only; generic history writes/imports never author this outbox. */
@@ -6843,6 +6862,7 @@ export class SessionDocument implements LoroDocument<Omit<SessionDocMeta, 'histo
               scheduleName: notification.presentation.scheduleName,
               projectName: notification.presentation.projectName,
               pullRequestNumber: notification.presentation.pullRequestNumber,
+              replyPreview: notification.presentation.replyPreview,
             }
           : undefined,
       },
@@ -7279,6 +7299,8 @@ type MachineMetaPatch = Partial<MachineMeta> & Pick<MachineMeta, 'id'>;
 export type AcpCapabilityWriteOptions = {
   signal?: AbortSignal;
   sessionTitle?: boolean;
+  /** Runtime advertised standard ACP `sessionCapabilities.systemPrompt`. */
+  systemPrompt?: boolean;
   rateLimits?: LodyRateLimitsCapability;
   /**
    * Every model's controls from the adapter's `_meta.lody.modelCapabilities`,
@@ -7317,6 +7339,7 @@ const serializeAcpCapabilityWithoutFetchTime = (entry: AcpCapabilityCacheEntry):
     acknowledgedSteer: entry.acknowledgedSteer,
     goalActions: entry.goalActions,
     sessionTitle: entry.sessionTitle,
+    systemPrompt: entry.systemPrompt,
     rateLimits: entry.rateLimits,
     sessionForkWorktree: entry.sessionForkWorktree,
   });
@@ -7488,6 +7511,7 @@ export class MachineDocument implements LoroDocument<{}, MachineMeta> {
       acknowledgedSteer,
       goalActions: goalActions?.length ? goalActions : undefined,
       sessionTitle: options.sessionTitle,
+      systemPrompt: options.systemPrompt,
       rateLimits: options.rateLimits,
       sessionForkWorktree: sessionFork,
       modelReasoningEfforts:

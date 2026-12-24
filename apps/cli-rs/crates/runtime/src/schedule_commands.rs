@@ -362,7 +362,7 @@ impl DaemonRuntime {
                 "Schedule was deleted",
             ));
         }
-        let now_ms = i64::try_from(self.deps.clock.now_epoch_ms().as_u64()).unwrap_or(0);
+        let now_ms = i64::try_from(self.deps.clock.now_server_epoch_ms().as_u64()).unwrap_or(0);
         let alarm_guard = if crate::ts_schedule_cloud_wake::schedule_exists_in_store(
             self,
             &workspace_id,
@@ -481,7 +481,7 @@ impl DaemonRuntime {
             &valid_sched,
             &draft,
         )?;
-        let now_ms = i64::try_from(self.deps.clock.now_epoch_ms().as_u64()).unwrap_or(0);
+        let now_ms = i64::try_from(self.deps.clock.now_server_epoch_ms().as_u64()).unwrap_or(0);
         let alarm_guard = crate::ts_schedule_cloud_wake::prepare_cloud_edit_alarm(
             self,
             &workspace_id,
@@ -629,7 +629,7 @@ impl DaemonRuntime {
                 ));
             }
         }
-        let now_ms = i64::try_from(self.deps.clock.now_epoch_ms().as_u64()).unwrap_or(0);
+        let now_ms = i64::try_from(self.deps.clock.now_server_epoch_ms().as_u64()).unwrap_or(0);
         let alarm_guard = crate::ts_schedule_cloud_wake::prepare_cloud_resume_alarm(
             self,
             &workspace_id,

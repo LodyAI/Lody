@@ -5,6 +5,7 @@ import { useAtomValue, useSetAtom } from 'jotai';
 import type { MachineId } from '@lody/shared';
 import type { AppActionLink } from '@lody/shared/session-link';
 import {
+  botModeFeatureEnabledAtom,
   currentWorkspaceSlugAtom,
   lodyAgentFeatureEnabledAtom,
   settingsActiveTabAtom,
@@ -42,6 +43,7 @@ export function useOpenSettings() {
   const router = useRouter();
   const workspaceSlug = useAtomValue(currentWorkspaceSlugAtom);
   const lodyAgentEnabled = useAtomValue(lodyAgentFeatureEnabledAtom);
+  const botModeEnabled = useAtomValue(botModeFeatureEnabledAtom);
   const setOpen = useSetAtom(settingsDialogOpenAtom);
   const setActiveTab = useSetAtom(settingsActiveTabAtom);
   const setContext = useSetAtom(settingsContextAtom);
@@ -53,7 +55,10 @@ export function useOpenSettings() {
 
       const requestedTab = tab ?? SETTINGS_DEFAULT_TAB;
       const resolvedTab: SettingsTabId =
-        requestedTab === 'lody-agent' && !lodyAgentEnabled ? 'agents' : requestedTab;
+        (requestedTab === 'lody-agent' && !lodyAgentEnabled) ||
+        (requestedTab === 'bot' && !botModeEnabled)
+          ? 'agents'
+          : requestedTab;
       // Every call rewrites all settings context; absent values reset to null.
       // The machine defaults to the action's machine so deep links name one target.
       const action = options?.action;
@@ -136,6 +141,9 @@ export function useOpenSettings() {
             search: { machine: machineId },
           });
           return;
+        case 'bot':
+          void router.navigate({ to: '/$workspaceName/settings/bot', params });
+          return;
         case 'memory':
           void router.navigate({ to: '/$workspaceName/settings/memory', params });
           return;
@@ -174,6 +182,7 @@ export function useOpenSettings() {
       }
     },
     [
+      botModeEnabled,
       isMobile,
       lodyAgentEnabled,
       router,

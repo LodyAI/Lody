@@ -157,6 +157,13 @@ permission responses (`outcome.e2eeIntent`, kind `4`) verify at execution.
   patch planner for `lastMessageAt`, `unreadMessageAt`, `settledAt`, and
   `snoozedUntil`.
 
+## Bots
+
+- Update `SessionMeta.bot` with `patchSessionBotMarker` (`bot-session.ts`) to preserve `botId`, `contextKind`, and `contextKey` (`null` clears pending-decision fields; `undefined` retains them).
+- Verify Workspace Flock `WorkspaceBot` rows with `verifyWorkspaceBot` (`workspace-bot.ts`, returning branded `VerifiedWorkspaceBot`) before trusting `kind`, `ownerUserId`, or primary `workspaceId`.
+- Normalize persisted MCP selections with `normalizeMcpServerIdSelection` (`workspace-mcp.ts`) so absent (`undefined`) stays distinct from empty (`[]`).
+- Serialize JSON inside XML prompt envelopes with `escapeJsonForXmlTag` or `formatJsonTagEnvelope` (`bot-envelope.ts`), escaping `<` as `\u003c`.
+
 ## ACP history application
 
 Before changing ACP history application or its provider payload consumers, read

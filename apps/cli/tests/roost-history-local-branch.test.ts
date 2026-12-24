@@ -26,10 +26,10 @@ describe('local Roost multi-writer supersession adapter contract', () => {
     ]);
     const directory = await mkdtemp(join(tmpdir(), 'lody-generation-cas-'));
     const seed = new Uint8Array(32).fill(8),
-      owner = Identity.fromSeed(seed).owner();
+      owner = Identity.fromLegacySeed(seed).owner();
     const client = new RoostNativeClient({
       dbPath: join(directory, 'history.db'),
-      seed,
+      owner: Identity.fromLegacySeed(seed).owner(),
       allowedOwners: [owner],
       clockMs: 1_700_000_000_000n,
       maxQueuedRequests: 16,
@@ -50,7 +50,10 @@ describe('local Roost multi-writer supersession adapter contract', () => {
         key: new TextEncoder().encode('r'),
         value: new Uint8Array([1]),
       };
-      const pointer = { table: 'lody_history_generation_v1', key: new TextEncoder().encode('next') };
+      const pointer = {
+        table: 'lody_history_generation_v1',
+        key: new TextEncoder().encode('next'),
+      };
       const original = client.request;
       let armed = true;
       const race = vi.spyOn(client, 'request').mockImplementation(async function (...args) {
@@ -102,10 +105,10 @@ describe('local Roost multi-writer supersession adapter contract', () => {
     ]);
     const directory = await mkdtemp(join(tmpdir(), 'lody-generation-activation-cas-'));
     const seed = new Uint8Array(32).fill(8),
-      owner = Identity.fromSeed(seed).owner();
+      owner = Identity.fromLegacySeed(seed).owner();
     const client = new RoostNativeClient({
       dbPath: join(directory, 'history.db'),
-      seed,
+      owner: Identity.fromLegacySeed(seed).owner(),
       allowedOwners: [owner],
       maxQueuedRequests: 16,
       maxQueuedBytes: 8 * 1024 * 1024,
@@ -120,7 +123,10 @@ describe('local Roost multi-writer supersession adapter contract', () => {
       });
       const cursor = await generation.history.observedEventCursor();
       const raw = client.stream('lody-session:activation-race');
-      const pointer = { table: 'lody_history_generation_v1', key: new TextEncoder().encode('next') };
+      const pointer = {
+        table: 'lody_history_generation_v1',
+        key: new TextEncoder().encode('next'),
+      };
       const foreign = new Uint8Array(16).fill(1);
       const request = client.request;
       let armed = true;
@@ -166,10 +172,10 @@ describe('local Roost multi-writer supersession adapter contract', () => {
     ]);
     const directory = await mkdtemp(join(tmpdir(), 'lody-roost-supersede-'));
     const seed = new Uint8Array(32).fill(8);
-    const owner = Identity.fromSeed(seed).owner();
+    const owner = Identity.fromLegacySeed(seed).owner();
     const client = new RoostNativeClient({
       dbPath: join(directory, 'history.db'),
-      seed,
+      owner: Identity.fromLegacySeed(seed).owner(),
       allowedOwners: [owner],
       clockMs: 1_700_000_000_000n,
       maxQueuedRequests: 16,
@@ -266,7 +272,7 @@ describe('local Roost multi-writer supersession adapter contract', () => {
       await client.close();
       const reopenedClient = new RoostNativeClient({
         dbPath: join(directory, 'history.db'),
-        seed,
+        owner: Identity.fromLegacySeed(seed).owner(),
         allowedOwners: [owner],
         clockMs: 1_700_000_000_000n,
         maxQueuedRequests: 16,

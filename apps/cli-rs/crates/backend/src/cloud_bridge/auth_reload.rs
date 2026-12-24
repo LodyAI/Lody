@@ -13,6 +13,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Weak};
 
 pub(super) type RemoteRestartHook = Arc<dyn Fn() + Send + Sync>;
+pub type AuthRevokedHook = Arc<dyn Fn(String) + Send + Sync>;
 pub type PrepareManagedUpgradeHook =
     Arc<dyn Fn(super::daemon_upgrade::PreparedManagedUpgrade) -> Result<(), String> + Send + Sync>;
 pub type ReadDaemonUpdateStatusHook =
@@ -20,10 +21,15 @@ pub type ReadDaemonUpdateStatusHook =
 pub type RecordUpgradePhaseHook =
     Arc<dyn Fn(&str, &str, &str, Option<String>) -> Result<(), String> + Send + Sync>;
 
+pub type WorkspaceOnlineHook = Arc<dyn Fn(lody_ports::WorkspaceId) + Send + Sync>;
+
 pub(super) struct RemoteLifecycleState {
     pub launch_mode: String,
     pub on_restart: Option<RemoteRestartHook>,
+    pub on_auth_revoked: Option<AuthRevokedHook>,
+    pub on_workspace_online: Option<WorkspaceOnlineHook>,
     pub pending_restart: Arc<AtomicBool>,
+    pub automation: super::automation_rpc::RemoteAutomationState,
     pub prepare_upgrade: Option<PrepareManagedUpgradeHook>,
     pub read_upgrade_status: Option<ReadDaemonUpdateStatusHook>,
     pub record_upgrade_phase: Option<RecordUpgradePhaseHook>,
@@ -38,7 +44,10 @@ impl Default for RemoteLifecycleState {
         Self {
             launch_mode: "unknown".to_string(),
             on_restart: None,
+            on_auth_revoked: None,
+            on_workspace_online: None,
             pending_restart: Arc::new(AtomicBool::new(false)),
+            automation: super::automation_rpc::RemoteAutomationState::default(),
             prepare_upgrade: None,
             read_upgrade_status: None,
             record_upgrade_phase: None,
@@ -71,6 +80,14 @@ pub(super) struct CloudSessionRuntime {
 }
 
 impl CloudSessionRuntime {
+    pub(super) fn notify_auth_revoked(&self) {
+        let hook = self.remote_lifecycle.read().on_auth_revoked.clone();
+        if let Some(cb) = hook {
+            let rejected_token = self.cfg.read().credentials.token.clone();
+            cb(rejected_token);
+        }
+    }
+
     #[cfg(test)]
     pub(super) fn new(
         convex: Arc<ConvexAsyncClient>,
@@ -226,6 +243,58 @@ impl CloudSessionRuntime {
         let mut guard = self.remote_lifecycle.write();
         guard.launch_mode = launch_mode.into();
         guard.on_restart = on_restart;
+    }
+
+    pub(super) fn remote_automation_handshake(&self) -> (bool, String) {
+        let guard = self.remote_lifecycle.read();
+        (
+            guard.automation.hook.is_some(),
+            guard.automation.runtime_nonce.clone(),
+        )
+    }
+
+    pub(super) fn remote_automation_hook_and_nonce(
+        &self,
+    ) -> Option<(super::automation_rpc::RemoteAutomationControlHook, String)> {
+        let guard = self.remote_lifecycle.read();
+        let hook = guard.automation.hook.clone()?;
+        Some((hook, guard.automation.runtime_nonce.clone()))
+    }
+
+    pub(super) fn workspace_online_hook(&self) -> Option<WorkspaceOnlineHook> {
+        self.remote_lifecycle.read().on_workspace_online.clone()
+    }
+
+    pub(super) fn automation_request_consumed(&self, request_id: &str, now_ms: u64) -> bool {
+        let mut guard = self.remote_lifecycle.write();
+        guard.automation.consumed.retain(|_, exp| *exp > now_ms);
+        guard.automation.consumed.contains_key(request_id)
+    }
+
+    pub(super) fn consume_automation_request(
+        &self,
+        request_id: &str,
+        expires_at_ms: u64,
+        now_ms: u64,
+    ) -> bool {
+        let mut guard = self.remote_lifecycle.write();
+        guard.automation.consumed.retain(|_, exp| *exp > now_ms);
+        if guard.automation.consumed.contains_key(request_id) {
+            return false;
+        }
+        guard
+            .automation
+            .consumed
+            .insert(request_id.to_string(), expires_at_ms);
+        true
+    }
+
+    #[cfg(test)]
+    pub(super) fn set_remote_automation_hook_for_test(
+        &self,
+        hook: Option<super::automation_rpc::RemoteAutomationControlHook>,
+    ) {
+        self.remote_lifecycle.write().automation.hook = hook;
     }
 
     pub(super) fn current_convex(&self) -> Arc<ConvexAsyncClient> {
@@ -523,6 +592,15 @@ impl CloudCoordinator {
         &self,
         workspace_id: &str,
     ) -> PortResult<()> {
+        let provider = self.e2ee_provider.read().clone();
+        if let Some(provider) = provider
+            && provider.workspace_stream_mode(workspace_id)
+                == crate::cloud_link::WorkspaceStreamMode::Encrypted
+        {
+            return provider
+                .verify_machine_registration(workspace_id, &self.ctx.machine_id)
+                .await;
+        }
         let convex = self.current_convex();
         match self
             .register_machine_with_context(&convex, workspace_id)
@@ -663,6 +741,7 @@ impl CloudCoordinator {
                                     error = %retry_err,
                                     "cloud catalog refresh refused; stopping catalog discovery"
                                 );
+                                self.session.notify_auth_revoked();
                                 CatalogRefreshStep::StopRevoked
                             }
                             Ok(Err(retry_err)) if retry_err.kind == PortErrorKind::Forbidden => {
@@ -710,6 +789,7 @@ impl CloudCoordinator {
                                 error = %err,
                                 "cloud catalog refresh refused; stopping catalog discovery"
                             );
+                            self.session.notify_auth_revoked();
                             CatalogRefreshStep::StopRevoked
                         } else {
                             lody_telemetry::tracing::warn!(
@@ -749,6 +829,19 @@ impl CloudCoordinator {
         }
     }
 
+    pub(super) fn handle_auth_revoked(&self) {
+        let active_workspace_ids: Vec<String> = {
+            let mut ids: std::collections::BTreeSet<String> =
+                self.workspace_links.lock().keys().cloned().collect();
+            ids.extend(self.known_cloud_workspaces.lock().keys().cloned());
+            ids.into_iter().collect()
+        };
+        for workspace_id in active_workspace_ids {
+            self.remove_workspace(&workspace_id);
+            self.notify_workspace_access_revoked(&workspace_id);
+        }
+    }
+
     pub(super) async fn refresh_catalog_loop(self: &Arc<Self>) {
         let mut ticker = tokio::time::interval(std::time::Duration::from_secs(60));
         ticker.tick().await;
@@ -757,6 +850,9 @@ impl CloudCoordinator {
             &[&self.ctx.machine_id],
         ));
         let mut consecutive_unauthorized = 0u32;
+        let mut outage_tracker = super::recovery::ControlPlaneOutageTracker::new(
+            self.ctx.clock.now_monotonic_ms().as_u64(),
+        );
         let mut catalog_rx = self.catalog_wakeup_tx.subscribe();
         let mut needs_initial_catchup = self.ctx.bootstrap.workspaces.is_empty();
         if needs_initial_catchup {
@@ -788,30 +884,35 @@ impl CloudCoordinator {
             {
                 CatalogRefreshStep::Ok => {
                     needs_initial_catchup = false;
+                    outage_tracker.on_catalog_ok(self.ctx.clock.now_monotonic_ms().as_u64());
                     backoff = StreamBackoff::new(StreamBackoff::seed_for(
                         0x4341_5441_4C4F_4752,
                         &[&self.ctx.machine_id],
                     ));
                 }
-                CatalogRefreshStep::StopRevoked => loop {
-                    tokio::select! {
-                        _ = self.root_cancel.cancelled() => return,
-                        changed = catalog_rx.changed() => {
-                            if changed.is_err() {
-                                return;
-                            }
-                            if !self.auth_revoked.load(Ordering::SeqCst) {
-                                consecutive_unauthorized = 0;
-                                backoff = StreamBackoff::new(StreamBackoff::seed_for(
-                                    0x4341_5441_4C4F_4752,
-                                    &[&self.ctx.machine_id],
-                                ));
-                                break;
+                CatalogRefreshStep::StopRevoked => {
+                    self.handle_auth_revoked();
+                    loop {
+                        tokio::select! {
+                            _ = self.root_cancel.cancelled() => return,
+                            changed = catalog_rx.changed() => {
+                                if changed.is_err() {
+                                    return;
+                                }
+                                if !self.auth_revoked.load(Ordering::SeqCst) {
+                                    consecutive_unauthorized = 0;
+                                    backoff = StreamBackoff::new(StreamBackoff::seed_for(
+                                        0x4341_5441_4C4F_4752,
+                                        &[&self.ctx.machine_id],
+                                    ));
+                                    break;
+                                }
                             }
                         }
                     }
-                },
+                }
                 CatalogRefreshStep::Retry { retry_after_ms } => {
+                    self.enforce_control_plane_outage(&mut outage_tracker);
                     let now_mono = self.ctx.clock.now_monotonic_ms().as_u64();
                     let delay = backoff.on_connection_closed(None, now_mono, retry_after_ms);
                     if !delay.is_zero() {

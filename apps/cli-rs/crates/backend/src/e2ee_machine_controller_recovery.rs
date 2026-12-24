@@ -47,6 +47,19 @@ use std::sync::Arc;
 use zeroize::Zeroizing;
 
 impl E2eeMachineLifecycleController {
+    pub(super) fn record_authority_confirmed(&self, workspace_id: &str, mono_ms: u64) {
+        self.last_authority_confirmed_mono
+            .lock()
+            .insert(workspace_id.to_string(), mono_ms);
+    }
+
+    pub(super) fn read_authority_confirmed(&self, workspace_id: &str) -> Option<u64> {
+        self.last_authority_confirmed_mono
+            .lock()
+            .get(workspace_id)
+            .copied()
+    }
+
     /// Restores persisted activated E2EE workspaces across daemon restarts.
     ///
     /// Executes [`Self::resume_pending_wipes`] first (Red Line 5), scans on-disk
@@ -1260,7 +1273,7 @@ async fn unseal_container_materials(
     })
 }
 
-fn restore_ledger_view_from_cbor(checkpoint_cbor: &[u8]) -> Result<LedgerView, String> {
+pub(super) fn restore_ledger_view_from_cbor(checkpoint_cbor: &[u8]) -> Result<LedgerView, String> {
     let ckpt = LedgerCheckpointPayload::decode(checkpoint_cbor)
         .map_err(|err| format!("decode ledger checkpoint: {err}"))?;
     let expected =

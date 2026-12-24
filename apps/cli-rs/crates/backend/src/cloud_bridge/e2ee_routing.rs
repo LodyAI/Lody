@@ -306,6 +306,12 @@ impl CloudCoordinator {
     ) {
         use base64::Engine as _;
         use lody_telemetry::ResultObserveExt as _;
+        if status
+            .as_ref()
+            .is_some_and(super::sync_bridge::is_working_session_presence_status)
+        {
+            self.notify_working_presence_heartbeat();
+        }
         let mode = self.workspace_stream_mode(workspace_id);
         if mode == WorkspaceStreamMode::Encrypted && !is_minimal_uuid_session_id(session_id) {
             return;

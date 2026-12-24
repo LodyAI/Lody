@@ -1,9 +1,12 @@
+#[path = "android_emulator/mod.rs"]
+pub mod android_emulator;
 #[path = "device_preview/mod.rs"]
 pub mod device_preview;
 #[path = "ios_simulator/mod.rs"]
 pub mod ios_simulator;
 
 use crate::DaemonRuntime;
+use android_emulator::AndroidEmulatorManager;
 use device_preview::tunnel::WebPreviewTunnelOpener;
 use ios_simulator::IosSimulatorManager;
 use lody_app::{
@@ -68,16 +71,12 @@ fn ios_manager_for(runtime: &DaemonRuntime) -> Arc<IosSimulatorManager> {
     entry
 }
 
-pub(crate) fn close_ios_simulator_session(
-    runtime: &DaemonRuntime,
+pub(crate) fn close_ios_simulator_session_for_host(
+    host_instance: &str,
     workspace_id: &WorkspaceId,
     session_id: &SessionId,
 ) {
-    if let Some(mgr) = ios_managers()
-        .read()
-        .get(&runtime.code_collab_v3_host_instance)
-        .cloned()
-    {
+    if let Some(mgr) = ios_managers().read().get(host_instance).cloned() {
         mgr.close_session(&workspace_id.0, &session_id.0);
     }
 }
@@ -169,6 +168,127 @@ pub(crate) fn handle_ios_simulator_control(
     let mgr = ios_manager_for(runtime);
     let ws = workspace_id.0.clone();
     runtime.block_on_sync("iOS simulator runtime unavailable", async move {
+        mgr.control(&ws, &session_id, &command, remote, from_agent)
+            .await
+    })
+}
+
+fn android_managers() -> &'static RwLock<BTreeMap<String, Arc<AndroidEmulatorManager>>> {
+    static MAP: OnceLock<RwLock<BTreeMap<String, Arc<AndroidEmulatorManager>>>> = OnceLock::new();
+    MAP.get_or_init(|| RwLock::new(BTreeMap::new()))
+}
+
+#[cfg(test)]
+pub(crate) fn set_android_manager_for_test(
+    runtime: &DaemonRuntime,
+    mgr: Arc<AndroidEmulatorManager>,
+) {
+    android_managers()
+        .write()
+        .insert(runtime.code_collab_v3_host_instance.clone(), mgr);
+}
+
+fn android_manager_for(runtime: &DaemonRuntime) -> Arc<AndroidEmulatorManager> {
+    let key = runtime.code_collab_v3_host_instance.clone();
+    if let Some(existing) = android_managers().read().get(&key).cloned() {
+        return existing;
+    }
+    let data_dir = runtime.project_catalog_data_dir.clone().unwrap_or_else(|| {
+        lody_env::home_dir()
+            .unwrap_or_else(std::env::temp_dir)
+            .join(".lody")
+    });
+    let runtime_base_url = match runtime.deps.artifacts.source() {
+        lody_ports::ManagedArtifactSource::PublicDefault { base_url }
+        | lody_ports::ManagedArtifactSource::Mirror { base_url } => base_url.clone(),
+        _ => "https://api.lody.ai".to_string(),
+    };
+    let tunnel_opener = Arc::new(WebPreviewTunnelOpener::new(
+        Arc::clone(&runtime.preview_worker),
+        crate::web_preview::LaunchContext::from_runtime(runtime),
+    ));
+    let mgr = Arc::new(AndroidEmulatorManager::new_real(
+        data_dir,
+        runtime_base_url,
+        Arc::clone(&runtime.deps.clock),
+        tunnel_opener,
+    ));
+    let mut map = android_managers().write();
+    let entry = Arc::clone(map.entry(key.clone()).or_insert_with(|| Arc::clone(&mgr)));
+    drop(map);
+
+    let cancel = runtime.root_cancel.clone();
+    let mgr_drop = Arc::clone(&entry);
+    let spawn_cleanup = |handle: &tokio::runtime::Handle| {
+        handle.spawn(async move {
+            cancel.cancelled().await;
+            mgr_drop.close_all();
+            android_managers().write().remove(&key);
+        });
+    };
+    if let Ok(h) = tokio::runtime::Handle::try_current() {
+        spawn_cleanup(&h);
+    } else if let Some(rt) = &runtime.owned_tokio {
+        spawn_cleanup(rt.handle());
+    }
+    entry
+}
+
+pub(crate) fn close_android_emulator_session_for_host(
+    host_instance: &str,
+    workspace_id: &WorkspaceId,
+    session_id: &SessionId,
+) {
+    if let Some(mgr) = android_managers().read().get(host_instance).cloned() {
+        mgr.close_session(&workspace_id.0, &session_id.0);
+    }
+}
+
+pub(crate) fn handle_android_emulator_control(
+    runtime: &DaemonRuntime,
+    _caller: &VerifiedPrincipal,
+    workspace_id: &WorkspaceId,
+    params: Value,
+    path: DevicePreviewCallerPath,
+) -> PortResult<Value> {
+    let session_id = params
+        .get("sessionId")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| PortError::new(PortErrorKind::InvalidInput, "missing params.sessionId"))?
+        .to_string();
+    let command = params
+        .get("command")
+        .cloned()
+        .ok_or_else(|| PortError::new(PortErrorKind::InvalidInput, "missing params.command"))?;
+    if path == DevicePreviewCallerPath::PlaintextRemote
+        && !verify_plaintext_remote_device_preview(
+            runtime,
+            workspace_id,
+            &session_id,
+            "android-emulator",
+            &command,
+            &params,
+        )
+    {
+        return Ok(json!({
+            "type": "android-emulator/control_response",
+            "sessionId": session_id,
+            "success": false,
+            "error": "denied",
+            "message": "This session cannot control the simulator.",
+        }));
+    }
+    let (remote, from_agent) = match path {
+        DevicePreviewCallerPath::Local { from_agent } => (false, from_agent),
+        DevicePreviewCallerPath::PlaintextRemote | DevicePreviewCallerPath::EncryptedRemote => {
+            (true, false)
+        }
+    };
+    let mgr = android_manager_for(runtime);
+    let ws = workspace_id.0.clone();
+    runtime.block_on_sync("Android emulator runtime unavailable", async move {
         mgr.control(&ws, &session_id, &command, remote, from_agent)
             .await
     })
@@ -490,6 +610,19 @@ pub(crate) fn handle_simulator_preview_control(
 
     if platform == "ios" {
         return handle_ios_simulator_control(
+            runtime,
+            _caller,
+            workspace_id,
+            json!({
+                "sessionId": session_id.0,
+                "command": command,
+            }),
+            DevicePreviewCallerPath::Local { from_agent: true },
+        );
+    }
+
+    if platform == "android" {
+        return handle_android_emulator_control(
             runtime,
             _caller,
             workspace_id,

@@ -34,7 +34,7 @@ export function resolveSelfhost(platform: string, packaged: boolean, env: NodeJS
     VITE_CONVEX_SITE_URL: site,
     VITE_SITE_URL: site,
     VITE_SERVER_URL: worker,
-    VITE_LORO_STREAMS_BASE_URL: worker,
+    VITE_LORO_STREAMS_BASE_URL: loopbackOrigin(env.LODY_E2E_SELFHOST_STREAMS_URL ?? worker),
     VITE_SESSION_SHARE_ORIGIN: site
   }
 }

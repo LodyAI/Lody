@@ -15,6 +15,8 @@ import { type FileDownloadRequest, type FileDownloadResponse } from '@lody/share
 import {
   FilePreviewV3ResponseSchema,
   MAIN_SESSION_FILE_ROOT_ID,
+  MachineMemoryRepoRequestSchema,
+  MachineMemoryRepoResponseSchema,
   MemoryProviderResponseSchema,
   ProjectProbeLocalMemberResultSchema,
   isLocalOnlyMemoryProvider,
@@ -24,6 +26,7 @@ import {
   machineSupportsBugReportClientLog,
   machineSupportsLocalProjectBranchListing,
   machineSupportsMemoryProviders,
+  machineSupportsMemoryRepos,
   AgentConfigControlOperationSchema,
   AgentConfigRpcResultSchema,
   machineOwnsAgentConfig,
@@ -38,6 +41,8 @@ import {
   type MachineGitHostControlResult,
   type BugReportClientLog,
   type LocalProjectBranchListResult,
+  type MachineMemoryRepoRequest,
+  type MachineMemoryRepoResponse,
   type MemoryProviderRequest,
   type MemoryProviderResponse,
   type ProjectProbeLocalMemberResult,
@@ -3086,6 +3091,55 @@ export function createWorkspaceMachineRpcFacade(deps: WorkspaceMachineRpcFacadeD
     }
   };
 
+  const requestMemoryRepo = async (
+    machineId: MachineId,
+    request: MachineMemoryRepoRequest
+  ): Promise<MachineMemoryRepoResponse> => {
+    const fail = (
+      error: string,
+      errorCode: 'unavailable' | 'invalid_path' = 'unavailable'
+    ): MachineMemoryRepoResponse => ({
+      type: 'machine/memory-repo',
+      ok: false,
+      errorCode,
+      error,
+    });
+    try {
+      const parsed = MachineMemoryRepoRequestSchema.parse(request);
+      await targetRouter.resolvePlaneForMachine(machineId, {
+        timeoutMs: LOCAL_MACHINE_ID_READY_TIMEOUT_MS,
+      });
+      const capabilities = await deps.getMachineProtocolCapabilities(machineId);
+      if (!machineSupportsMemoryRepos({ protocolCapabilities: capabilities ?? undefined })) {
+        return fail('Update Lody on this machine to use Lody Memory.', 'unavailable');
+      }
+      const plane = targetRouter.getPlaneForMachine(machineId);
+      if (plane === null) return fail('Machine RPC routing is not available.');
+      const directSender =
+        plane === 'local' ? getLocalMachineRpcSender() : (deps.requestEncryptedFeature ?? null);
+      if (plane === 'local' && !directSender) return fail('Local Machine RPC is not available.');
+      if (directSender) {
+        const response = await directSender({
+          machineId,
+          workspaceId,
+          method: 'machine/memory-repo',
+          params: parsed,
+          timeoutMs: 60_000,
+        });
+        return response.ok
+          ? MachineMemoryRepoResponseSchema.parse(response.result)
+          : fail(response.error);
+      }
+      if (deps.protectedContent) return fail(workspaceFeatureUnavailableMessage('rpc'));
+      return (
+        (await (await getMachineRpcClient(machineId)).requestMemoryRepo(parsed)) ??
+        fail('Memory repository request timed out.')
+      );
+    } catch (error) {
+      return fail(error instanceof Error ? error.message : String(error));
+    }
+  };
+
   const requestMachinePiExtensions = async (
     machineId: MachineId,
     options?: { configId?: AgentConfigId }
@@ -3875,6 +3929,7 @@ export function createWorkspaceMachineRpcFacade(deps: WorkspaceMachineRpcFacadeD
     requestLocalProjectControl,
     requestMachineBugReport,
     requestMemoryProvider,
+    requestMemoryRepo,
     requestMachineGitHostControl,
     requestMachinePiExtensions,
   };

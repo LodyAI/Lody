@@ -1,14 +1,17 @@
 #![forbid(unsafe_code)]
+#![recursion_limit = "256"]
 
 mod agent_store;
 pub mod at_rest;
 pub mod data_plane;
 pub mod e2ee_keyring;
+mod execution_approval_store;
 mod flock_sync_cache;
 pub mod history;
 pub mod hub;
 pub mod lody_routes;
 pub mod memory_budget;
+mod project_group_scope;
 pub mod projects;
 pub mod repo_client;
 pub mod roost_transport;
@@ -16,6 +19,7 @@ pub mod schedules;
 mod schedules_mutations;
 mod session_loro;
 mod session_read;
+mod sorbet_capabilities;
 mod workspace_bundle;
 
 pub use at_rest::AtRestKeyRegistry;

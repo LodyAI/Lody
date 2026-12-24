@@ -800,15 +800,33 @@ fn v3_context_and_query_enforce_auth_revocation_context_paging_budgets_and_membe
                 "project",
                 json!({ "kind": "local", "localProjectId": "proj-a", "useWorktree": false }),
             ),
+        ]),
+    );
+    let member = |order: u32, project: &str, dir: &str| {
+        json!({
+            "o": order,
+            "access": "additional",
+            "src": { "kind": "local", "machineId": "m_here", "localProjectId": project },
+            "placement": { "kind": "root", "dir": dir },
+            "path": dir,
+            "base": "HEAD"
+        })
+    };
+    dp.metas.lock().insert(
+        ("ws_a".to_string(), "s_group".to_string()),
+        meta_map(vec![
+            ("machineId", json!("m_here")),
+            ("isArchived", json!(false)),
+            ("isDeleted", json!(false)),
             (
                 "projectRun",
                 json!({
+                    "id": "group1",
+                    "name": "Group",
+                    "root": "project-group-group1",
                     "members": {
-                        "docs": {
-                            "access": "additional",
-                            "src": { "kind": "local", "machineId": "m_here", "localProjectId": "proj-docs" },
-                            "placement": { "kind": "root", "dir": "docs" }
-                        }
+                        "docs": member(1, "proj-docs", "docs"),
+                        "app": member(2, "proj-a", "app")
                     }
                 }),
             ),
@@ -925,11 +943,19 @@ fn v3_context_and_query_enforce_auth_revocation_context_paging_budgets_and_membe
     ));
 
     // 3. member:<id> root works for registered member and rejects unknown member.
+    let group_ctx = CodeCollabCallContext {
+        caller: &local_caller,
+        workspace_id: &ws_a,
+        owner_session_id_hint: Some("s_group"),
+    };
     let member_dir = rpc
         .v3_query(
-            local_ctx,
+            group_ctx,
             &CodeCollabV3QueryRequest {
-                common: make_common("member:docs", None, None, None),
+                common: CodeCollabV3CommonParams {
+                    session_id: "s_group".to_string(),
+                    ..make_common("member:docs", None, None, None)
+                },
                 kind: CodeCollabV3QueryKind::Dir {
                     path: "".to_string(),
                 },
@@ -949,9 +975,12 @@ fn v3_context_and_query_enforce_auth_revocation_context_paging_budgets_and_membe
 
     let unknown_member = rpc
         .v3_query(
-            local_ctx,
+            group_ctx,
             &CodeCollabV3QueryRequest {
-                common: make_common("member:unknown", None, None, None),
+                common: CodeCollabV3CommonParams {
+                    session_id: "s_group".to_string(),
+                    ..make_common("member:unknown", None, None, None)
+                },
                 kind: CodeCollabV3QueryKind::Dir {
                     path: "".to_string(),
                 },

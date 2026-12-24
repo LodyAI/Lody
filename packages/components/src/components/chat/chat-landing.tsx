@@ -1107,7 +1107,7 @@ function WorkspaceChatLanding({
     controlConnectionState === 'idle' ||
     controlConnectionState === 'connecting' ||
     controlConnectionState === 'syncing';
-  const executorConfigs = useAtomValue(getRunnableAgentConfigsAtom);
+  const allExecutorConfigs = useAtomValue(getRunnableAgentConfigsAtom);
   const { workspaceId } = useResolvedWorkspaceScope();
   const legacyQueryStatus = useLegacyWorkspaceQueryStatus(workspaceId);
   const notificationQueryStatus = useLegacyWorkspaceQueryStatus(workspaceId, true);
@@ -1129,6 +1129,7 @@ function WorkspaceChatLanding({
     isLoading: visibleMachinesLoading,
   } = visibleMachineIndex;
   const visibleMachineIds = useMemo(() => Array.from(machines.keys()), [machines]);
+  const executorConfigs = allExecutorConfigs;
   const pendingLocalProjectRemovals = usePendingLocalProjectRemovals(visibleMachineIds);
   useLocalProjectRemovalResultNotifications(visibleMachineIds);
   const visibleLocalProjects = useVisibleLocalProjectsFromMachineIndex(visibleMachineIndex);
@@ -5334,7 +5335,7 @@ function WorkspaceChatLanding({
           }
         />
         {/* Embedded, the project label is the one that gives way first, but
-            never below its icon and a few characters. */}
+                never below its icon and a few characters. */}
         <div
           {...stylex.props(isEmbedded ? landingStyles.embeddedPinTarget : landingStyles.footerSlot)}
         >
@@ -6180,6 +6181,7 @@ function WorkspaceChatLanding({
     source: mentionSource,
     skillAgent,
     promptValue: prompt,
+    botMentionScope: 'direct',
   });
   const promptPlaceholder = t(
     getChatComposerPromptPlaceholderKey({ mentionSource, availableCommands, skillAgent })
@@ -8538,6 +8540,7 @@ function WorkspaceChatLanding({
                   autoResize
                   xstyle={landingStyles.minHeightZero}
                   mentionSource={mentionSource}
+                  botMentionScope="direct"
                   availableCommands={availableCommands}
                   skillAgent={skillAgent}
                   promptId={embeddedSurface?.promptId ?? MOBILE_NEW_CHAT_PROMPT_ID}
@@ -9147,6 +9150,7 @@ function WorkspaceChatLanding({
             layout={isEmbedded ? 'dialog' : 'page'}
             promptId={embeddedSurface?.promptId}
             navRootRef={keyboardNavRef}
+            botMentionScope="direct"
             mentionSource={mentionSource}
             availableCommands={availableCommands}
             skillAgent={skillAgent}

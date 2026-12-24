@@ -536,6 +536,7 @@ impl LoroE2eeRuntimeEngine {
             AccountResolution::Confirmed(current) => {
                 if container.user_id != Self::account_user_id_bytes(current) {
                     self.desktop_readers.write().remove(workspace_id);
+                    self.open_key_rounds.cancel_workspace(workspace_id);
                     return Err(PortError::new(
                         PortErrorKind::NotFound,
                         "e2ee_missing-binding",
@@ -1307,15 +1308,18 @@ impl LoroE2eeRuntimeEngine {
             .write()
             .entry(workspace_id.clone())
             .or_default()
-            .insert(reader_owner.clone(), reader_account);
+            .insert(reader_owner.clone(), reader_account.clone());
 
-        self.build_desktop_runtime_status(
-            workspace_id,
-            Some(reader_owner),
-            expected_account,
-            Some(&acct_res),
-        )
-        .await
+        let status = self
+            .build_desktop_runtime_status(
+                workspace_id,
+                Some(reader_owner),
+                expected_account,
+                Some(&acct_res),
+            )
+            .await?;
+        self.maybe_spawn_open_key_round(workspace_id, reader_account.as_deref(), &status);
+        Ok(status)
     }
 
     pub(super) async fn handle_desktop_close(
@@ -1342,9 +1346,14 @@ impl LoroE2eeRuntimeEngine {
             }
             if entries.is_empty() {
                 readers_map.remove(workspace_id);
+                drop(readers_map);
+                self.open_key_rounds.cancel_workspace(workspace_id);
+            } else {
+                drop(readers_map);
             }
+        } else {
+            drop(readers_map);
         }
-        drop(readers_map);
 
         Ok(json!({ "workspaceId": workspace_id.0, "closed": true }))
     }
@@ -1370,6 +1379,7 @@ impl LoroE2eeRuntimeEngine {
                 let matched = !entries.is_empty();
                 if !matched {
                     readers_map.remove(workspace_id);
+                    self.open_key_rounds.cancel_workspace(workspace_id);
                 }
                 matched
             } else {

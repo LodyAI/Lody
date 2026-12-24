@@ -56,6 +56,7 @@ pub(crate) type StageFuture<'a> = Pin<Box<dyn Future<Output = ()> + Send + 'a>>;
 pub(crate) struct FinalizationHooks<'a> {
     pub cancel_pending_permissions: Option<Box<dyn FnMut() -> StageFuture<'a> + Send + 'a>>,
     pub drain_acp_turn: Option<Box<dyn FnMut() -> StageFuture<'a> + Send + 'a>>,
+    pub capture_turn_diff: Option<Box<dyn FnMut() -> StageFuture<'a> + Send + 'a>>,
     pub release_turn_slot: Option<Box<dyn FnOnce() + Send + 'a>>,
     pub await_native_work: Option<Box<dyn FnMut() -> StageFuture<'a> + Send + 'a>>,
     pub notify_completion: Option<Box<dyn FnMut(bool) -> StageFuture<'a> + Send + 'a>>,
@@ -70,6 +71,7 @@ pub(crate) struct FinalizationRunnerInput<'a> {
     pub reason: &'a TurnTerminalReason,
     pub finalization_ctx: FinalizationContext,
     pub error_text: Option<String>,
+    pub error_failure: Option<lody_ports::AcpFailure>,
     pub workdir: Option<PathBuf>,
     pub diff_scope: DiffCaptureScope,
     pub diff_store: &'a Arc<dyn DiffStorePort>,
@@ -236,6 +238,7 @@ pub(crate) async fn run_finalization_pipeline<'a>(
                             &notice_id,
                             "agent_no_output",
                             SILENT_TURN_FAILURE_MESSAGE,
+                            None,
                         )
                         .await;
                     let outcome_ok = input
@@ -314,6 +317,7 @@ pub(crate) async fn run_finalization_pipeline<'a>(
                             &notice_id,
                             "session_chat_failed",
                             msg,
+                            input.error_failure.as_ref(),
                         ),
                     )
                     .await
@@ -348,7 +352,11 @@ pub(crate) async fn run_finalization_pipeline<'a>(
                 }
             }
             FinalizationStage::CaptureTurnDiff => {
-                if let Some(dir) = input.workdir.clone() {
+                if let Some(cb) = hooks.capture_turn_diff.as_mut() {
+                    tokio::time::timeout(budget, cb())
+                        .await
+                        .map_err(|_| "stage_timeout")
+                } else if let Some(dir) = input.workdir.clone() {
                     let diff_store = Arc::clone(input.diff_store);
                     let ws = input.workspace_id.clone();
                     let sid = SessionId(input.session_id.to_string());
@@ -374,20 +382,9 @@ pub(crate) async fn run_finalization_pipeline<'a>(
             }
             FinalizationStage::SyncGitState => {
                 if let Some(dir) = input.workdir.clone() {
-                    let fut = tokio::task::spawn_blocking(move || {
-                        let out = std::process::Command::new("git")
-                            .args(["status", "--porcelain"])
-                            .current_dir(&dir)
-                            .output();
-                        if let Err(err) = out {
-                            lody_telemetry::tracing::debug!(error = %err, "finalize_runner.git_status");
-                        }
-                    });
-                    tokio::time::timeout(budget, async move {
-                        fut.await.log_debug_if_err("finalize_runner.sync_git_join");
-                    })
-                    .await
-                    .map_err(|_| "stage_timeout")
+                    tokio::time::timeout(budget, input.sink.sync_workspace_git_state(&dir))
+                        .await
+                        .map_err(|_| "stage_timeout")
                 } else {
                     Ok(())
                 }
@@ -531,6 +528,7 @@ mod tests {
             _: &str,
             _: &str,
             _: &str,
+            _: Option<&lody_ports::AcpFailure>,
         ) -> bool {
             true
         }
@@ -616,6 +614,7 @@ mod tests {
                     cancel_outcome_already_persisted: false,
                 },
                 error_text: None,
+                error_failure: None,
                 workdir: None,
                 diff_scope: DiffCaptureScope::UncommittedOnly,
                 diff_store: &diff_store,

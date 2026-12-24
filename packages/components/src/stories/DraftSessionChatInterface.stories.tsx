@@ -1,3 +1,5 @@
+import { createLocalPlatformProvider, createStaticStore } from '@lody/platform';
+import { PlatformContext } from '@lody/platform/react';
 import * as stylex from '@stylexjs/stylex';
 import type { Meta, StoryObj } from '@storybook/react';
 import { Provider, createStore } from 'jotai';
@@ -47,7 +49,14 @@ const parentSession: SessionMeta = {
     branch: 'main',
   },
   baseBranch: 'main',
+  branchName: 'feat/child-tab-context',
+  isWorktree: true,
 };
+
+const storyPlatform = createLocalPlatformProvider({
+  session: createStaticStore({ status: 'unauthenticated' }),
+  workspaces: createStaticStore({ status: 'ready', workspaces: [], activeWorkspaceId: null }),
+});
 
 const machineMeta: MachineViewMeta = {
   id: machineId,
@@ -84,18 +93,22 @@ function StoryShell({ draft }: { draft: DraftSessionTab }) {
   const handleSendDraft = async (_payload: DraftSessionSendPayload) => true;
 
   return (
-    <Provider store={store}>
-      <div {...stylex.props(storyLayout.frame)}>
-        <DraftSessionChatInterface
-          draft={currentDraft}
-          parentSession={parentSession}
-          onDraftChange={(draftId, patch) => {
-            setCurrentDraft((prev) => (prev.id === draftId ? { ...prev, ...patch } : prev));
-          }}
-          onSendDraft={handleSendDraft}
-        />
-      </div>
-    </Provider>
+    <PlatformContext.Provider value={storyPlatform}>
+      <Provider store={store}>
+        <div {...stylex.props(storyLayout.frame)}>
+          <DraftSessionChatInterface
+            draft={currentDraft}
+            parentSession={parentSession}
+            changesDiffStat={{ add: 42, del: 12, files: 4 }}
+            onOpenAllChanges={() => undefined}
+            onDraftChange={(draftId, patch) => {
+              setCurrentDraft((prev) => (prev.id === draftId ? { ...prev, ...patch } : prev));
+            }}
+            onSendDraft={handleSendDraft}
+          />
+        </div>
+      </Provider>
+    </PlatformContext.Provider>
   );
 }
 

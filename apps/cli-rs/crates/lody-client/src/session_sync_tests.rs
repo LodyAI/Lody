@@ -1870,7 +1870,7 @@ async fn ensure_local_owner_hex_fences_inflight_seed_fetch_against_concurrent_lo
     struct SlowSeedE2eeEngine {
         entered: Arc<Notify>,
         release: Arc<Notify>,
-        seed_b64: String,
+        owner_b64: String,
     }
 
     #[async_trait]
@@ -1923,10 +1923,10 @@ async fn ensure_local_owner_hex_fences_inflight_seed_fetch_against_concurrent_lo
             method: &str,
             _: serde_json::Value,
         ) -> lody_ports::PortResult<serde_json::Value> {
-            if method == crate::e2ee_runtime::ROOST_WRITER_SEED {
+            if method == crate::e2ee_runtime::ROOST_WRITER_OWNER {
                 self.entered.notify_one();
                 self.release.notified().await;
-                return Ok(serde_json::json!({ "seedB64": self.seed_b64 }));
+                return Ok(serde_json::json!({ "ownerB64": self.owner_b64 }));
             }
             Ok(serde_json::json!({}))
         }
@@ -1934,11 +1934,11 @@ async fn ensure_local_owner_hex_fences_inflight_seed_fetch_against_concurrent_lo
 
     let entered = Arc::new(Notify::new());
     let release = Arc::new(Notify::new());
-    let seed_b64 = base64::engine::general_purpose::STANDARD.encode([0x42u8; 32]);
+    let owner_b64 = base64::engine::general_purpose::STANDARD.encode([0x42u8; 32]);
     let e2ee = Arc::new(SlowSeedE2eeEngine {
         entered: Arc::clone(&entered),
         release: Arc::clone(&release),
-        seed_b64,
+        owner_b64,
     });
 
     let ws = WorkspaceId("ws-c35-fence".to_string());
@@ -1955,8 +1955,8 @@ async fn ensure_local_owner_hex_fences_inflight_seed_fetch_against_concurrent_lo
     let ns = repo_client.namespace(&ws.0, NamespaceConfig::default());
     let coord = hub.ensure_workspace(&ws, ns, None, true);
 
-    // Start ensure_local_owner_hex in flight, wait until it enters ROOST_WRITER_SEED,
-    // fire halt_all_for_logout() mid-flight, then release ROOST_WRITER_SEED.
+    // Start ensure_local_owner_hex in flight, wait until it enters ROOST_WRITER_OWNER,
+    // fire halt_all_for_logout() mid-flight, then release ROOST_WRITER_OWNER.
     let coord_c = Arc::clone(&coord);
     let task = tokio::spawn(async move {
         coord_c.ensure_local_owner_hex().await;

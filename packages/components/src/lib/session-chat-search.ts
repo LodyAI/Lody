@@ -1,4 +1,9 @@
-import type { SessionHistory } from '@lody/shared';
+import {
+  isHumanOrLegacyMessageAuthor,
+  parseBotCollabResultWakePrompt,
+  parseBotWatchdogWakePrompt,
+  type SessionHistory,
+} from '@lody/shared';
 import remarkParse from 'remark-parse';
 import remarkGfm from 'remark-gfm';
 import remarkCjkFriendly from 'remark-cjk-friendly/parseOnly';
@@ -123,18 +128,41 @@ export const getThoughtSearchBlockId = (messageId: string, itemIndex: number) =>
 export const getProposedPlanSearchBlockId = (messageId: string, itemIndex: number) =>
   `${getMessageItemPrefix(messageId, itemIndex)}:proposed-plan`;
 
+export const getBotMessageSearchBlockId = (messageId: string, itemIndex: number) =>
+  `${getMessageItemPrefix(messageId, itemIndex)}:bot-message`;
+
 /**
  * Extract search blocks from a single message at a given index.
  * This is the building block for both batch and incremental extraction.
  */
+export function isHiddenBotSearchTurn(message: SessionHistory): boolean {
+  if (message.role !== 'user') return false;
+  if (!isHumanOrLegacyMessageAuthor(message.author)) {
+    return true;
+  }
+  const rawItems = Array.isArray(message.items) ? message.items : [];
+  const rawUserText = rawItems
+    .flatMap((entry) =>
+      isRecord(entry) && entry.type === 'text' ? [getString(entry.text) ?? ''] : []
+    )
+    .join('\n');
+  return Boolean(
+    parseBotWatchdogWakePrompt(rawUserText) || parseBotCollabResultWakePrompt(rawUserText)
+  );
+}
+
 export const extractSearchBlocksForMessage = (
   message: SessionHistory,
-  messageIndex: number
+  messageIndex: number,
+  options?: { bot?: boolean }
 ): SessionSearchBlock[] => {
   const blocks: SessionSearchBlock[] = [];
   const rawItems = Array.isArray(message.items) ? message.items : [];
+  if (options?.bot === true && isHiddenBotSearchTurn(message)) {
+    return blocks;
+  }
   rawItems.forEach((item, itemIndex) => {
-    const block = searchBlockForItem(message, messageIndex, item, itemIndex);
+    const block = searchBlockForItem(message, messageIndex, item, itemIndex, options);
     if (block) blocks.push(block);
   });
   return blocks;
@@ -146,14 +174,17 @@ export function searchBlockForItem(
   message: SessionHistory,
   messageIndex: number,
   item: unknown,
-  itemIndex: number
+  itemIndex: number,
+  options?: { bot?: boolean }
 ): SessionSearchBlock | undefined {
   if (!isRecord(item) || typeof item.type !== 'string') {
     return;
   }
+  const hideInternalAssistantText = options?.bot === true && message.role === 'assistant';
 
   switch (item.type) {
     case 'text':
+      if (hideInternalAssistantText) return;
       return searchBlock({
         blockId: getTextSearchBlockId(message.id, itemIndex),
         messageId: message.id,
@@ -166,6 +197,7 @@ export function searchBlockForItem(
             : getSearchableMarkdownText(getString(item.text) ?? ''),
       });
     case 'thought':
+      if (hideInternalAssistantText) return;
       return searchBlock({
         blockId: getThoughtSearchBlockId(message.id, itemIndex),
         messageId: message.id,
@@ -175,6 +207,7 @@ export function searchBlockForItem(
         text: getSearchableMarkdownText(getString(item.text) ?? ''),
       });
     case 'proposed_plan':
+      if (hideInternalAssistantText) return;
       return searchBlock({
         blockId: getProposedPlanSearchBlockId(message.id, itemIndex),
         messageId: message.id,
@@ -183,13 +216,23 @@ export function searchBlockForItem(
         blockType: 'assistant_markdown',
         text: getSearchableMarkdownText(getString(item.markdown) ?? ''),
       });
+    case 'bot_message':
+      return searchBlock({
+        blockId: getBotMessageSearchBlockId(message.id, itemIndex),
+        messageId: message.id,
+        messageIndex,
+        itemIndex,
+        blockType: 'assistant_markdown',
+        text: getSearchableMarkdownText(getString(item.body) ?? ''),
+      });
     default:
       return;
   }
 }
 
 export const extractSessionSearchBlocks = (
-  history: readonly SessionHistory[] | undefined
+  history: readonly SessionHistory[] | undefined,
+  options?: { bot?: boolean }
 ): SessionSearchBlock[] => {
   if (!history?.length) {
     return [];
@@ -197,7 +240,7 @@ export const extractSessionSearchBlocks = (
 
   const blocks: SessionSearchBlock[] = [];
   history.forEach((message, messageIndex) => {
-    blocks.push(...extractSearchBlocksForMessage(message, messageIndex));
+    blocks.push(...extractSearchBlocksForMessage(message, messageIndex, options));
   });
 
   return blocks;

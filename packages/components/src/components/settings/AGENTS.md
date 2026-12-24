@@ -152,4 +152,7 @@ component details.
 
 - Billing telemetry: never infer payment from returns; exclude URLs, codes and raw errors.
 
+- Checkout referral offers: parse and resolve through `checkout-offer.ts` and
+  `useCheckoutReferralOffer` ([invariants](README.md#checkout-referral-offers)).
+
 - GitHub installation: follow [authorization/recovery](README.md#github-installation).

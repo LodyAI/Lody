@@ -326,4 +326,43 @@ describe('PermissionPrompt', () => {
     expect(onRespond).toHaveBeenCalledTimes(1);
     expect(responseBoundary.respond).toHaveBeenCalledTimes(1);
   });
+
+  it('strips outer and prefix+backtick wrappers from command subjects in the approval card', async () => {
+    const outerRequest = makeRequest([ALLOW_ONCE, REJECT_ONCE], {
+      toolCall: {
+        kind: 'execute',
+        title: '`git push origin main`',
+        content: [],
+      },
+    });
+    await render(outerRequest);
+    const subject = () => container.querySelector('[aria-label="What the agent wants to do"]');
+    expect(subject()?.textContent).toBe('git push origin main');
+
+    const prefixedRequest = makeRequest([ALLOW_ONCE, REJECT_ONCE], {
+      toolCall: {
+        kind: 'execute',
+        title: 'Run `pnpm --filter @relay/web test -- --watch=false`',
+        content: [],
+      },
+    });
+    await render(prefixedRequest);
+    expect(subject()?.textContent).toBe('pnpm --filter @relay/web test -- --watch=false');
+
+    const structuredPrefixed = makeRequest([ALLOW_ONCE, REJECT_ONCE], {
+      toolCall: {
+        kind: 'execute',
+        title: 'Run command',
+        content: [
+          {
+            type: 'terminal_command',
+            command: '/bin/bash',
+            args: ['-lc', 'Run `pnpm --filter @relay/web test -- --run`'],
+          },
+        ],
+      },
+    });
+    await render(structuredPrefixed);
+    expect(subject()?.textContent).toBe('pnpm --filter @relay/web test -- --run');
+  });
 });

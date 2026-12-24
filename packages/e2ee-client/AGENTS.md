@@ -42,10 +42,11 @@ and [platform rules](../platform/AGENTS.md) before changing these boundaries.
   or `e2ee_member_removed`. Messages, codes and transport, JWT or parse failures never
   do. Opens and admitted operations refuse such a device; ledger reads stay usable, and
   a confirmed self-revocation still reports success.
-- A revoked device keeps its identity until replaced. A new personal offer prepares a
-  replacement identity. Account pairing prepares one only when a view verified from the
-  pinned genesis (complete history or checkpoint join) classifies the current identity as lost; its offer
-  session derives from the replaced key, so the revoked key is never reused.
+- A revoked device keeps its identity until replaced; activation deletes its KEK only
+  on verified loss. New personal offers prepare a replacement; account pairing does only
+  when a view verified from the pinned genesis (complete history or checkpoint join) shows
+  that identity lost; its offer session derives from the replaced key, so revoked keys
+  are never reused.
 - Each remote round under a serial permit is bounded (`boundedBy`, injectable sleep):
   at the deadline it is interrupted, releases the permit and fails as `network`. Its
   outcome is unknown: retained originals and journals stay, and the retry resends or

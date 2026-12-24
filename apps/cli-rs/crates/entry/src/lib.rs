@@ -6,6 +6,9 @@ mod attachments_ipc;
 mod cloud_diagnostics_ipc;
 mod code_collab_ipc;
 mod controls_ipc;
+pub mod daemon_autostart;
+#[cfg(test)]
+mod daemon_autostart_tests;
 mod daemon_lifecycle;
 pub mod data_plane;
 mod e2ee_pairing_ipc;
@@ -26,17 +29,26 @@ mod mcp_session_read;
 pub mod mcp_skills;
 mod named_pipe;
 mod pair_cli;
+mod plaintext_streams_parity;
 mod preview_ipc;
+mod project_history_ipc;
 mod project_ipc;
+mod remote_automation;
 pub mod runner;
 mod session_call_tool;
 pub mod session_cli;
 mod session_fork_ipc;
+mod session_inbox_ipc;
 mod session_title_goal_ipc;
 mod socket_paths;
 mod startup_workspaces;
 pub mod terminal;
 mod today_assets_ipc;
+mod workspace_bundle_cli;
+pub use workspace_bundle_cli::{
+    WORKSPACE_BUNDLE_PLAINTEXT_WARNING, WorkspaceExportArgs, WorkspaceImportArgs,
+    format_import_plan,
+};
 
 use clap::{Parser, Subcommand};
 pub use data_plane::{
@@ -62,6 +74,7 @@ use lody_app::{
     MachineIdentityRestoreOutcome, PortError, PortErrorKind, PortResult, SessionId, TurnId,
     VerifiedPrincipal, WorkspaceId,
 };
+pub use machine_rpc_ops::build_remote_provider_check;
 pub use mcp_http::{
     MCP_HTTP_MACHINE_ID_HEADER, MCP_HTTP_SESSION_ID_HEADER, MCP_HTTP_WORKDIR_B64_HEADER,
     MCP_HTTP_WORKSPACE_ID_HEADER, McpDispatcher, McpHttpTokenRegistry, McpHttpTokenScope,
@@ -75,6 +88,7 @@ pub use pair_cli::{
     should_use_pairing_color,
 };
 pub use project_ipc::{ProjectControlHost, execute_encrypted_project_control};
+pub use remote_automation::build_remote_automation_control_hook;
 pub use runner::{
     PendingUpgradeOp, ReleaseSpec, RunnerLaunchConfig, RunnerStateRecord, SwitchPolicy,
     UpgradeOutcomeKind, UpgradeOutcomeRecord, clear_stale_waiting_upgrade_outcome,
@@ -151,6 +165,8 @@ enum CliCommand {
         #[command(subcommand)]
         action: Option<DaemonSubcommand>,
     },
+    #[command(name = "daemon-runner", hide = true)]
+    DaemonRunner,
     Machine {
         #[command(subcommand)]
         action: MachineSubcommand,
@@ -163,6 +179,10 @@ enum CliCommand {
     Session {
         #[command(subcommand)]
         action: SessionSubcommand,
+    },
+    Workspace {
+        #[command(subcommand)]
+        action: workspace_bundle_cli::WorkspaceSubcommand,
     },
 }
 
@@ -197,6 +217,39 @@ enum DaemonSubcommand {
         #[arg(long)]
         json: bool,
     },
+    Autostart {
+        #[command(subcommand)]
+        action: DaemonAutostartSubcommand,
+    },
+}
+
+#[derive(Debug, Subcommand)]
+enum DaemonAutostartSubcommand {
+    Install {
+        #[arg(long = "service-path")]
+        service_path: Option<PathBuf>,
+        #[arg(long)]
+        json: bool,
+    },
+    Uninstall {
+        #[arg(long = "service-path")]
+        service_path: Option<PathBuf>,
+        #[arg(long)]
+        json: bool,
+    },
+    Status {
+        #[arg(long = "service-path")]
+        service_path: Option<PathBuf>,
+        #[arg(long)]
+        json: bool,
+    },
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DaemonAutostartAction {
+    Install,
+    Uninstall,
+    Status,
 }
 
 #[derive(Debug, Subcommand)]
@@ -344,6 +397,11 @@ pub enum DispatchPlan {
     },
     RunDaemonRunner,
     StopDaemon,
+    DaemonAutostart {
+        action: DaemonAutostartAction,
+        service_path: Option<PathBuf>,
+        json: bool,
+    },
     Login {
         server: Option<String>,
         auth: Option<AuthCredentialSource>,
@@ -397,6 +455,8 @@ pub enum OneShotAction {
     SessionChat(Box<session_cli::SessionChatArgs>),
     SessionStatus(session_cli::SessionStatusArgs),
     SessionStop(session_cli::SessionStopArgs),
+    WorkspaceExport(workspace_bundle_cli::WorkspaceExportArgs),
+    WorkspaceImport(workspace_bundle_cli::WorkspaceImportArgs),
 }
 
 pub fn parse_cli_args(args: &[String]) -> PortResult<DispatchPlan> {
@@ -496,6 +556,7 @@ fn parse_cli_args_with_offer_env(
             json,
         }),
         Some(CliCommand::Logout { json }) => Ok(DispatchPlan::Logout { json }),
+        Some(CliCommand::DaemonRunner) => Ok(DispatchPlan::RunDaemonRunner),
         Some(CliCommand::Daemon { action }) => match action {
             Some(DaemonSubcommand::Start {
                 skip_auth_check,
@@ -525,6 +586,29 @@ fn parse_cli_args_with_offer_env(
             } else {
                 OneShotAction::Status
             })),
+            Some(DaemonSubcommand::Autostart { action }) => match action {
+                DaemonAutostartSubcommand::Install { service_path, json } => {
+                    Ok(DispatchPlan::DaemonAutostart {
+                        action: DaemonAutostartAction::Install,
+                        service_path,
+                        json,
+                    })
+                }
+                DaemonAutostartSubcommand::Uninstall { service_path, json } => {
+                    Ok(DispatchPlan::DaemonAutostart {
+                        action: DaemonAutostartAction::Uninstall,
+                        service_path,
+                        json,
+                    })
+                }
+                DaemonAutostartSubcommand::Status { service_path, json } => {
+                    Ok(DispatchPlan::DaemonAutostart {
+                        action: DaemonAutostartAction::Status,
+                        service_path,
+                        json,
+                    })
+                }
+            },
             None => Ok(DispatchPlan::OneShot(OneShotAction::Status)),
         },
         Some(CliCommand::Pair(args)) => Ok(DispatchPlan::OneShot(OneShotAction::Pair(args))),
@@ -609,6 +693,14 @@ fn parse_cli_args_with_offer_env(
                     session_id,
                     json,
                 }))
+            }
+        },
+        Some(CliCommand::Workspace { action }) => match action {
+            workspace_bundle_cli::WorkspaceSubcommand::Export(args) => {
+                Ok(DispatchPlan::OneShot(OneShotAction::WorkspaceExport(args)))
+            }
+            workspace_bundle_cli::WorkspaceSubcommand::Import(args) => {
+                Ok(DispatchPlan::OneShot(OneShotAction::WorkspaceImport(args)))
             }
         },
     }
@@ -1175,6 +1267,12 @@ pub fn try_execute_via_live_daemon(
         OneShotAction::SessionChat(args) => Some(session_cli::execute_live_chat(&meta, args)),
         OneShotAction::SessionStatus(args) => Some(session_cli::execute_live_status(&meta, args)),
         OneShotAction::SessionStop(args) => Some(session_cli::execute_live_stop(&meta, args)),
+        OneShotAction::WorkspaceExport(args) => Some(workspace_bundle_cli::execute_live_export(
+            data_dir, &meta, args,
+        )),
+        OneShotAction::WorkspaceImport(args) => Some(workspace_bundle_cli::execute_live_import(
+            data_dir, &meta, args,
+        )),
         _ => None,
     }
 }
@@ -1382,6 +1480,12 @@ pub fn execute_offline_oneshot_with_data_dir(
         OneShotAction::SessionCreate(_) => Err(session_cli::daemon_required_error("create")),
         OneShotAction::SessionChat(_) => Err(session_cli::daemon_required_error("chat")),
         OneShotAction::SessionStop(_) => Err(session_cli::daemon_required_error("stop")),
+        OneShotAction::WorkspaceExport(_) | OneShotAction::WorkspaceImport(_) => {
+            Err(PortError::new(
+                PortErrorKind::Unavailable,
+                "Choose an active workspace with --workspace; start the daemon first",
+            ))
+        }
     }
 }
 

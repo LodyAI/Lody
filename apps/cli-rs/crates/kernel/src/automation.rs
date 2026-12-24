@@ -128,6 +128,48 @@ pub fn parse_github_pr_url(url: &str) -> Option<(String, u64)> {
     Some((format!("{}/{}", parts[0], parts[1]), pr_number))
 }
 
+/// Parses GitHub.com, GitHub Enterprise (`*/pull/<n>`), and GitLab (`*/-/merge_requests/<n>`) URLs.
+/// Returns `(provider, base_url, repo_path, number)`.
+pub fn parse_pull_request_url(url: &str) -> Option<(&'static str, String, String, u64)> {
+    let trimmed = url.trim().split(['?', '#']).next()?;
+    let (scheme, after_scheme) = trimmed
+        .strip_prefix("https://")
+        .map(|r| ("https", r))
+        .or_else(|| trimmed.strip_prefix("http://").map(|r| ("http", r)))?;
+    let (host, path) = after_scheme.split_once('/')?;
+    if host.is_empty() {
+        return None;
+    }
+    let base_url = format!("{scheme}://{host}");
+    if let Some((repo_path, rest)) = path.split_once("/-/merge_requests/") {
+        let mr_num = rest
+            .split('/')
+            .next()
+            .and_then(|s| s.parse::<u64>().ok())
+            .filter(|n| *n > 0)?;
+        if repo_path.is_empty() {
+            return None;
+        }
+        return Some((
+            "gitlab",
+            base_url,
+            repo_path.trim_matches('/').to_string(),
+            mr_num,
+        ));
+    }
+    let parts: Vec<&str> = path.split('/').filter(|p| !p.is_empty()).collect();
+    if parts.len() >= 4 && parts[2] == "pull" {
+        let pr_num = parts[3].parse::<u64>().ok().filter(|n| *n > 0)?;
+        return Some((
+            "github",
+            base_url,
+            format!("{}/{}", parts[0], parts[1]),
+            pr_num,
+        ));
+    }
+    None
+}
+
 pub fn evaluate_capacity_observation(
     snapshot: Option<&Value>,
     binding_id: Option<&str>,
@@ -412,5 +454,42 @@ pub fn format_managed_run_summary(input: &ManagedRunSummaryInput) -> ManagedRunF
     ManagedRunFormattedResult {
         resume_text,
         payload: Value::Object(obj),
+    }
+}
+
+#[cfg(test)]
+mod pr_url_tests {
+    use super::parse_pull_request_url;
+
+    #[test]
+    fn parses_github_ghe_and_gitlab_urls() {
+        assert_eq!(
+            parse_pull_request_url("https://github.com/org/repo/pull/42?tab=files"),
+            Some((
+                "github",
+                "https://github.com".to_string(),
+                "org/repo".to_string(),
+                42
+            ))
+        );
+        assert_eq!(
+            parse_pull_request_url("https://ghe.example.com/team/app/pull/7"),
+            Some((
+                "github",
+                "https://ghe.example.com".to_string(),
+                "team/app".to_string(),
+                7
+            ))
+        );
+        assert_eq!(
+            parse_pull_request_url("https://gitlab.example.com/group/sub/repo/-/merge_requests/19"),
+            Some((
+                "gitlab",
+                "https://gitlab.example.com".to_string(),
+                "group/sub/repo".to_string(),
+                19
+            ))
+        );
+        assert_eq!(parse_pull_request_url("https://example.com/not-a-pr"), None);
     }
 }

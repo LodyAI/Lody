@@ -103,6 +103,51 @@ struct TrackedSession {
 }
 
 impl TrackedSession {
+    // A refresh and the live observer can finish in either order. Check the
+    // cursor under the session lock before replacing any turns or index state.
+    fn merge_roost_head(
+        &mut self,
+        page: crate::session_sync_roost::RoostVisiblePage,
+        cursor: Option<u64>,
+    ) -> bool {
+        if !page.non_empty {
+            return false;
+        }
+        if let Some(cur) = cursor {
+            if self
+                .last_applied_roost_watermark
+                .is_some_and(|applied| cur < applied)
+            {
+                return false;
+            }
+            self.last_applied_roost_watermark = Some(cur);
+        }
+        let outcome = merge_latest_roost_turns_into(&mut self.roost_turns, page.turns);
+        match outcome {
+            RoostWindowMergeOutcome::Extended => {
+                if self.roost_oldest_cursor.is_none() {
+                    self.roost_has_more = Some(page.has_more);
+                    self.roost_oldest_cursor = page.oldest_cursor;
+                }
+                self.authoritative_primary_by_business_id
+                    .extend(page.authoritative_primary_by_business_id);
+            }
+            RoostWindowMergeOutcome::DiscontinuousReset | RoostWindowMergeOutcome::Subsumed => {
+                if matches!(outcome, RoostWindowMergeOutcome::DiscontinuousReset)
+                    || self.roost_oldest_cursor != page.oldest_cursor
+                {
+                    self.roost_window_gen = self.roost_window_gen.wrapping_add(1);
+                }
+                self.roost_has_more = Some(page.has_more);
+                self.roost_oldest_cursor = page.oldest_cursor;
+                self.authoritative_primary_by_business_id =
+                    page.authoritative_primary_by_business_id;
+            }
+        }
+        self.suppressed_turn_ids = page.suppressed_turn_ids;
+        true
+    }
+
     fn new(
         order_seq: u64,
         history_start: Option<u64>,
@@ -457,16 +502,16 @@ impl WorkspaceSessionCoordinator {
         if let Ok(reply) = self
             .e2ee_engine
             .execute_s5_rpc(
-                crate::e2ee_runtime::ROOST_WRITER_SEED,
+                crate::e2ee_runtime::ROOST_WRITER_OWNER,
                 serde_json::json!({}),
             )
             .await
-            && let Some(seed_b64) = reply
-                .get("seedB64")
+            && let Some(owner_b64) = reply
+                .get("ownerB64")
                 .and_then(Value::as_str)
                 .map(str::trim)
                 .filter(|s| !s.is_empty())
-            && let Ok(owner_hex) = crate::rpc::derive_owner_hex_from_seed(seed_b64)
+            && let Ok(owner_hex) = crate::rpc::roost_owner_hex(owner_b64)
         {
             // Fence against concurrent `halt_for_logout` / `halt_for_e2ee` so an in-flight
             // foreground refresh cannot write a stale/deleted owner key back after logout.
@@ -1566,8 +1611,7 @@ impl WorkspaceSessionCoordinator {
         {
             Ok(doc) => doc,
             Err(RoostReadError::ReceiveHalted) => {
-                let err = self.handle_receive_halted(session_id, immediate).await;
-                return Err(err);
+                return Err(self.handle_receive_halted(session_id, immediate).await);
             }
             Err(RoostReadError::Port(err)) => {
                 self.record_refresh_failure(session_id, &err, immediate);
@@ -1575,6 +1619,16 @@ impl WorkspaceSessionCoordinator {
             }
         };
 
+        // Sample before Headers so an approval arriving during the read still
+        // triggers a refresh when the first observer snapshot arrives.
+        let roost = ns.roost(session_roost_id(&self.workspace_id, session_id));
+        let roost_cursor_watermark = match read_roost_event_cursor(&roost).await {
+            Ok(cursor) => Some(cursor),
+            Err(RoostReadError::ReceiveHalted) => {
+                return Err(self.handle_receive_halted(session_id, immediate).await);
+            }
+            Err(RoostReadError::Port(_)) => None, // Allow the observer to catch up.
+        };
         let empty_set = HashSet::new();
         let mut roost_page = match self
             .read_roost_page(
@@ -1589,8 +1643,7 @@ impl WorkspaceSessionCoordinator {
         {
             Ok(page) => page,
             Err(RoostReadError::ReceiveHalted) => {
-                let err = self.handle_receive_halted(session_id, immediate).await;
-                return Err(err);
+                return Err(self.handle_receive_halted(session_id, immediate).await);
             }
             Err(RoostReadError::Port(err)) => {
                 self.record_refresh_failure(session_id, &err, immediate);
@@ -1644,30 +1697,17 @@ impl WorkspaceSessionCoordinator {
             roost_page = refreshed;
         }
 
-        let latest_roost = roost_page.turns;
-        let latest_has_more = roost_page.has_more;
-        let oldest_in_head = roost_page.oldest_cursor;
-        let roost_non_empty = roost_page.non_empty;
-        let latest_suppressed = roost_page.suppressed_turn_ids;
-        let latest_authoritative = roost_page.authoritative_primary_by_business_id;
-        let roost_cursor_watermark = if roost_non_empty {
-            let roost = ns.roost(session_roost_id(&self.workspace_id, session_id));
-            read_roost_event_cursor(&roost).await.ok()
-        } else {
-            None
-        };
-
-        let fallback_user_mcp_ids = if roost_non_empty {
+        let fallback_user_mcp_ids = if roost_page.non_empty {
             match resolve_fallback_user_mcp_ids(
                 &ns,
                 &self.workspace_id,
                 session_id,
-                &latest_roost,
-                latest_has_more,
+                &roost_page.turns,
+                roost_page.has_more,
                 encrypted,
                 owner_hex,
-                latest_suppressed.clone(),
-                &latest_authoritative,
+                roost_page.suppressed_turn_ids.clone(),
+                &roost_page.authoritative_primary_by_business_id,
             )
             .await
             {
@@ -1699,7 +1739,7 @@ impl WorkspaceSessionCoordinator {
             });
             in_mem
                 || doc_opt.as_ref().is_some_and(doc_has_meaningful_data)
-                || (roost_non_empty && !latest_roost.is_empty())
+                || (roost_page.non_empty && !roost_page.turns.is_empty())
         };
         if !has_local_data && let Some(err) = remote_sync_err {
             let should_retry_epoch = {
@@ -1807,41 +1847,10 @@ impl WorkspaceSessionCoordinator {
             } else if st.doc_value.is_none() {
                 st.doc_value = Some(Value::Object(Map::new()));
             }
-            if roost_non_empty {
-                match merge_latest_roost_turns_into(&mut st.roost_turns, latest_roost) {
-                    RoostWindowMergeOutcome::DiscontinuousReset => {
-                        st.roost_window_gen = st.roost_window_gen.wrapping_add(1);
-                        st.roost_has_more = Some(latest_has_more);
-                        st.roost_oldest_cursor = oldest_in_head;
-                        st.authoritative_primary_by_business_id = latest_authoritative;
-                    }
-                    RoostWindowMergeOutcome::Subsumed => {
-                        if st.roost_oldest_cursor != oldest_in_head {
-                            st.roost_window_gen = st.roost_window_gen.wrapping_add(1);
-                        }
-                        st.roost_has_more = Some(latest_has_more);
-                        st.roost_oldest_cursor = oldest_in_head;
-                        st.authoritative_primary_by_business_id = latest_authoritative;
-                    }
-                    RoostWindowMergeOutcome::Extended => {
-                        if st.roost_oldest_cursor.is_none() {
-                            st.roost_has_more = Some(latest_has_more);
-                            st.roost_oldest_cursor = oldest_in_head;
-                        }
-                        st.authoritative_primary_by_business_id
-                            .extend(latest_authoritative);
-                    }
-                }
-                st.suppressed_turn_ids = latest_suppressed;
-                if let Some(cur) = roost_cursor_watermark {
-                    st.last_applied_roost_watermark = Some(
-                        st.last_applied_roost_watermark
-                            .map_or(cur, |prev| prev.max(cur)),
-                    );
-                }
-                if let Some(mcp_override) = fallback_user_mcp_ids {
-                    st.last_known_user_mcp_server_ids = mcp_override;
-                }
+            if st.merge_roost_head(roost_page, roost_cursor_watermark)
+                && let Some(mcp_override) = fallback_user_mcp_ids
+            {
+                st.last_known_user_mcp_server_ids = mcp_override;
             }
             let prev_halted = st.e2ee_halted || ws_was_halted;
             st.e2ee_halted = false;
@@ -2085,7 +2094,7 @@ impl WorkspaceSessionCoordinator {
                     )
                     .await
                 {
-                    Ok(page) if page.non_empty => {
+                    Ok(page) => {
                         let applied = {
                             let mut s = roost_coord.store.lock();
                             if s.workspace_e2ee_halt.is_none()
@@ -2094,43 +2103,9 @@ impl WorkspaceSessionCoordinator {
                                 && roost_coord.workspace_halt_gen.load(Ordering::Acquire)
                                     == obs_ws_gen
                                 && st.halt_gen == obs_st_gen
+                                && st.merge_roost_head(page, observed_cursor)
                             {
                                 let prev_working = st.is_working;
-                                match merge_latest_roost_turns_into(&mut st.roost_turns, page.turns)
-                                {
-                                    RoostWindowMergeOutcome::DiscontinuousReset => {
-                                        st.roost_window_gen = st.roost_window_gen.wrapping_add(1);
-                                        st.roost_has_more = Some(page.has_more);
-                                        st.roost_oldest_cursor = page.oldest_cursor;
-                                        st.authoritative_primary_by_business_id =
-                                            page.authoritative_primary_by_business_id;
-                                    }
-                                    RoostWindowMergeOutcome::Subsumed => {
-                                        if st.roost_oldest_cursor != page.oldest_cursor {
-                                            st.roost_window_gen =
-                                                st.roost_window_gen.wrapping_add(1);
-                                        }
-                                        st.roost_has_more = Some(page.has_more);
-                                        st.roost_oldest_cursor = page.oldest_cursor;
-                                        st.authoritative_primary_by_business_id =
-                                            page.authoritative_primary_by_business_id;
-                                    }
-                                    RoostWindowMergeOutcome::Extended => {
-                                        if st.roost_oldest_cursor.is_none() {
-                                            st.roost_has_more = Some(page.has_more);
-                                            st.roost_oldest_cursor = page.oldest_cursor;
-                                        }
-                                        st.authoritative_primary_by_business_id
-                                            .extend(page.authoritative_primary_by_business_id);
-                                    }
-                                }
-                                st.suppressed_turn_ids = page.suppressed_turn_ids;
-                                if let Some(cur) = observed_cursor {
-                                    st.last_applied_roost_watermark = Some(
-                                        st.last_applied_roost_watermark
-                                            .map_or(cur, |prev| prev.max(cur)),
-                                    );
-                                }
                                 let roost_opts = roost_coord.roost_projection_options_for_state(st);
                                 let next_working = doc_or_roost_is_working_quick(
                                     st.doc_value.as_ref(),
@@ -2150,7 +2125,7 @@ impl WorkspaceSessionCoordinator {
                         drop(roost_coord.handle_receive_halted(&roost_sid, true).await);
                         break;
                     }
-                    Ok(_) | Err(RoostReadError::Port(_)) => {}
+                    Err(RoostReadError::Port(_)) => {}
                 }
             }
         }));

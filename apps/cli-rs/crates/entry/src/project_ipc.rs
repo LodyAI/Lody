@@ -113,14 +113,205 @@ impl From<lody_app::WorkspaceProjects> for ListedWorkspace {
     }
 }
 
+#[derive(Debug, Clone, serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+struct WorkspaceCandidate {
+    id: String,
+    slug: Option<String>,
+    name: String,
+    #[serde(skip_serializing)]
+    is_local: bool,
+}
+
+fn parse_all_workspaces_flag(payload: &Value) -> PortResult<bool> {
+    match payload.get("allWorkspaces") {
+        None | Some(Value::Null) => Ok(false),
+        Some(Value::Bool(v)) => Ok(*v),
+        Some(_) => Err(PortError::new(
+            PortErrorKind::InvalidInput,
+            "allWorkspaces must be a boolean",
+        )),
+    }
+}
+
+fn active_workspace_candidates(
+    service: &dyn ApplicationService,
+    caller: &VerifiedPrincipal,
+    data_dir: &Path,
+) -> Vec<WorkspaceCandidate> {
+    let mut active: BTreeMap<String, WorkspaceCandidate> = BTreeMap::new();
+    if let Ok(AppResponse::AttachedWorkspacesListed { workspaces }) =
+        service.query(caller, AppQuery::ListAttachedWorkspaces)
+    {
+        for view in workspaces {
+            let id = view.workspace_id.0;
+            let is_local = id == "local" || id.starts_with("lw_");
+            active.insert(
+                id.clone(),
+                WorkspaceCandidate {
+                    name: id.clone(),
+                    id,
+                    slug: None,
+                    is_local,
+                },
+            );
+        }
+    }
+
+    let catalog_path = data_dir.join("workspace-catalog.json");
+    if let Ok(raw) = fs::read_to_string(&catalog_path)
+        && let Ok(catalog) = serde_json::from_str::<Value>(&raw)
+        && let Some(rows) = catalog["workspaces"].as_array()
+    {
+        for row in rows {
+            let Some(id) = row["workspaceId"].as_str().filter(|s| !s.is_empty()) else {
+                continue;
+            };
+            if row["state"].as_str().is_some_and(|s| s != "active") {
+                active.remove(id);
+                continue;
+            }
+            let slug = row["slug"]
+                .as_str()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(ToOwned::to_owned);
+            let is_local =
+                id == "local" || id.starts_with("lw_") || slug.as_deref() == Some("local");
+            let mode = row["contentMode"].as_str();
+            let cached_plaintext = (mode == Some("plaintext") || (is_local && mode.is_none()))
+                && row["genesisHash"]
+                    .as_str()
+                    .is_none_or(|hash| hash.trim().is_empty())
+                && ["e2eeBinding", "e2ee", "encryption"]
+                    .iter()
+                    .all(|key| row[*key].is_null());
+            if active.contains_key(id) || cached_plaintext {
+                let name = row["name"].as_str().unwrap_or(id).to_string();
+                active.insert(
+                    id.to_string(),
+                    WorkspaceCandidate {
+                        id: id.to_string(),
+                        slug,
+                        name,
+                        is_local,
+                    },
+                );
+            }
+        }
+    }
+
+    let cloud: Vec<WorkspaceCandidate> = active.values().filter(|c| !c.is_local).cloned().collect();
+    if !cloud.is_empty() {
+        return cloud;
+    }
+    active.into_values().collect()
+}
+
+#[derive(serde::Serialize)]
+struct WorkspaceRequiredData {
+    candidates: Vec<WorkspaceCandidate>,
+}
+
+#[derive(serde::Serialize)]
+struct WorkspaceRequiredResponse<'a> {
+    ok: bool,
+    #[serde(rename = "type")]
+    kind: &'a str,
+    error: &'static str,
+    message: &'static str,
+    data: WorkspaceRequiredData,
+}
+
+#[derive(serde::Serialize)]
+struct ProjectControlSimpleErr<'a> {
+    ok: bool,
+    #[serde(rename = "type")]
+    kind: &'a str,
+    error: &'static str,
+    message: &'static str,
+}
+
+#[derive(serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+struct AddedProjectResult<'a> {
+    local_project_id: &'a str,
+    name: &'a str,
+    root_path: &'a Path,
+    workspace_ids: Vec<String>,
+}
+
+#[derive(serde::Serialize)]
+struct ProjectControlOk<'a, T: serde::Serialize> {
+    ok: bool,
+    #[serde(rename = "type")]
+    kind: &'a str,
+    result: T,
+}
+
+#[derive(serde::Serialize)]
+struct ListedWorkspacesResult {
+    workspaces: Vec<ListedWorkspace>,
+}
+
+fn serialize_project_response<T: serde::Serialize>(value: T) -> Json<Value> {
+    Json(serde_json::to_value(value).unwrap_or(Value::Null))
+}
+
+fn workspace_required_json(kind: &str, candidates: Vec<WorkspaceCandidate>) -> Json<Value> {
+    serialize_project_response(WorkspaceRequiredResponse {
+        ok: false,
+        kind,
+        error: "workspace_required",
+        message: "Multiple cloud workspaces are active; specify --workspace <id> or --all-workspaces",
+        data: WorkspaceRequiredData { candidates },
+    })
+}
+
+fn has_workspace_selector(payload: &Value) -> bool {
+    payload
+        .get("workspaceId")
+        .filter(|id| !id.is_null())
+        .or_else(|| payload.get("workspace"))
+        .is_some_and(|v| !v.is_null())
+}
+
+fn resolve_selector_to_workspace_id(
+    service: &dyn ApplicationService,
+    caller: &VerifiedPrincipal,
+    data_dir: &Path,
+    requested: Option<WorkspaceId>,
+) -> Option<WorkspaceId> {
+    let ws = requested?;
+    let trimmed = ws.0.trim();
+    if trimmed.is_empty() || trimmed == "local" {
+        return Some(ws);
+    }
+    let candidates = active_workspace_candidates(service, caller, data_dir);
+    if candidates.iter().any(|c| c.id == trimmed) {
+        return Some(ws);
+    }
+    let matches: Vec<&WorkspaceCandidate> = candidates
+        .iter()
+        .filter(|c| c.slug.as_deref() == Some(trimmed) || c.name.eq_ignore_ascii_case(trimmed))
+        .collect();
+    if matches.len() == 1 {
+        return Some(WorkspaceId(matches[0].id.clone()));
+    }
+    Some(ws)
+}
+
 async fn resolve_project_catalog(
     service: Arc<dyn ApplicationService>,
     caller: VerifiedPrincipal,
+    data_dir: PathBuf,
     payload: &Value,
 ) -> PortResult<(WorkspaceId, String)> {
     let workspace = project_workspace_selector(payload)?;
     tokio::task::spawn_blocking(move || {
-        crate::resolve_project_workspace(service.as_ref(), &caller, workspace)
+        let resolved =
+            resolve_selector_to_workspace_id(service.as_ref(), &caller, &data_dir, workspace);
+        crate::resolve_project_workspace(service.as_ref(), &caller, resolved)
     })
     .await
     .map_err(|err| PortError::new(PortErrorKind::Internal, err.to_string()))?
@@ -266,7 +457,7 @@ pub(crate) async fn handle_project_control(
     let host = ProjectControlHost::from(st.as_ref());
     let caller = VerifiedPrincipal::LocalHost {
         caller_pid: None,
-        account_id: None,
+        account_id: crate::project_history_ipc::local_owner(&st, &payload),
     };
     match handle_project_control_inner(host, caller, payload).await {
         Ok(resp) => resp.into_response(),
@@ -460,17 +651,95 @@ async fn handle_project_control_inner(
                 .filter(|s| !s.trim().is_empty())
                 .ok_or_else(|| invalid_request_error("local-project/add", "rootPath is required"))?
                 .to_string();
+            let all_workspaces = match parse_all_workspaces_flag(&payload) {
+                Ok(v) => v,
+                Err(err) => return Ok(project_control_err_json("local-project/add", &err)),
+            };
             let root_path = PathBuf::from(&root_str);
             let name = root_path
                 .file_name()
                 .map(|n| n.to_string_lossy().into_owned())
                 .unwrap_or_else(|| "project".to_string());
-            let (workspace_id, _) =
-                match resolve_project_catalog(Arc::clone(&service), caller.clone(), &payload).await
-                {
-                    Ok(scope) => scope,
-                    Err(err) => return Ok(project_control_err_json("local-project/add", &err)),
-                };
+            if all_workspaces {
+                let svc = Arc::clone(&service);
+                let caller_clone = caller.clone();
+                let data_dir = st.data_dir.clone();
+                let candidates = tokio::task::spawn_blocking(move || {
+                    active_workspace_candidates(svc.as_ref(), &caller_clone, &data_dir)
+                })
+                .await
+                .map_err(|e| internal_error(e.to_string()))?;
+                if candidates.is_empty() {
+                    return Ok(serialize_project_response(ProjectControlSimpleErr {
+                        ok: false,
+                        kind: "local-project/add",
+                        error: "workspace_not_found",
+                        message: "No active workspace runtime is available",
+                    }));
+                }
+                let mut registered = None;
+                let mut workspace_ids = Vec::with_capacity(candidates.len());
+                for candidate in candidates {
+                    let svc = Arc::clone(&service);
+                    let caller_clone = caller.clone();
+                    let cmd = AppCommand::RegisterWorkspaceProject {
+                        workspace_id: WorkspaceId(candidate.id.clone()),
+                        name: name.clone(),
+                        root_path: root_path.clone(),
+                    };
+                    let resp = tokio::task::spawn_blocking(move || svc.execute(&caller_clone, cmd))
+                        .await
+                        .map_err(|e| internal_error(e.to_string()))?;
+                    match resp {
+                        Ok(AppResponse::ProjectRegistered(rec)) => {
+                            workspace_ids.push(candidate.id);
+                            if registered.is_none() {
+                                registered = Some(rec);
+                            }
+                        }
+                        Ok(_) => return Err(internal_error("unexpected response")),
+                        Err(err) => return Ok(project_control_err_json("local-project/add", &err)),
+                    }
+                }
+                let rec = registered.ok_or_else(|| internal_error("unexpected response"))?;
+                return Ok(serialize_project_response(ProjectControlOk {
+                    ok: true,
+                    kind: "local-project/add",
+                    result: AddedProjectResult {
+                        local_project_id: &rec.project_id.0,
+                        name: &rec.name,
+                        root_path: &rec.root_path,
+                        workspace_ids,
+                    },
+                }));
+            }
+            let (workspace_id, _) = match resolve_project_catalog(
+                Arc::clone(&service),
+                caller.clone(),
+                st.data_dir.clone(),
+                &payload,
+            )
+            .await
+            {
+                Ok(scope) => scope,
+                Err(err) => {
+                    if err.kind == PortErrorKind::InvalidInput && !has_workspace_selector(&payload)
+                    {
+                        let svc = Arc::clone(&service);
+                        let caller_clone = caller.clone();
+                        let data_dir = st.data_dir.clone();
+                        let candidates = tokio::task::spawn_blocking(move || {
+                            active_workspace_candidates(svc.as_ref(), &caller_clone, &data_dir)
+                        })
+                        .await
+                        .map_err(|e| internal_error(e.to_string()))?;
+                        if candidates.len() > 1 {
+                            return Ok(workspace_required_json("local-project/add", candidates));
+                        }
+                    }
+                    return Ok(project_control_err_json("local-project/add", &err));
+                }
+            };
             let ws = workspace_id.0.clone();
             let cmd = AppCommand::RegisterWorkspaceProject {
                 workspace_id,
@@ -544,20 +813,30 @@ async fn handle_project_control_inner(
                     "localProjectId is required",
                 ));
             };
-            let (workspace_id, _) =
-                match resolve_project_catalog(Arc::clone(&service), caller.clone(), &payload).await
-                {
-                    Ok(scope) => scope,
-                    Err(err) => return Ok(project_control_err_json("local-project/delete", &err)),
-                };
+            let (workspace_id, _) = match resolve_project_catalog(
+                Arc::clone(&service),
+                caller.clone(),
+                st.data_dir.clone(),
+                &payload,
+            )
+            .await
+            {
+                Ok(scope) => scope,
+                Err(err) => return Ok(project_control_err_json("local-project/delete", &err)),
+            };
             let ws_out = workspace_id.0.clone();
             let pid_for_cleanup = project_id_str.clone();
             // The setup directory is machine-local and may still be used in
             // another workspace when this registration is deleted.
             let cleanup_local_setup = ws_out == "local"
-                && resolve_project_catalog(Arc::clone(&service), caller.clone(), &Value::Null)
-                    .await
-                    .is_ok_and(|(workspace, _)| workspace.0 == "local");
+                && resolve_project_catalog(
+                    Arc::clone(&service),
+                    caller.clone(),
+                    st.data_dir.clone(),
+                    &Value::Null,
+                )
+                .await
+                .is_ok_and(|(workspace, _)| workspace.0 == "local");
             let cmd = AppCommand::DeleteProject {
                 workspace_id,
                 local_project_id: LocalProjectId(project_id_str),
@@ -598,17 +877,22 @@ async fn handle_project_control_inner(
                     "localProjectId is required",
                 ));
             };
-            let (workspace_id, _) =
-                match resolve_project_catalog(Arc::clone(&service), caller.clone(), &payload).await
-                {
-                    Ok(scope) => scope,
-                    Err(err) => {
-                        return Ok(project_control_err_json(
-                            "local-project/removal-preflight",
-                            &err,
-                        ));
-                    }
-                };
+            let (workspace_id, _) = match resolve_project_catalog(
+                Arc::clone(&service),
+                caller.clone(),
+                st.data_dir.clone(),
+                &payload,
+            )
+            .await
+            {
+                Ok(scope) => scope,
+                Err(err) => {
+                    return Ok(project_control_err_json(
+                        "local-project/removal-preflight",
+                        &err,
+                    ));
+                }
+            };
             let q = AppQuery::PreflightProjectRemoval {
                 workspace_id,
                 local_project_id: LocalProjectId(project_id_str),
@@ -1069,12 +1353,23 @@ async fn handle_project_control_inner(
                 .and_then(Value::as_str)
                 .filter(|s| !s.trim().is_empty())
                 .map(ToOwned::to_owned);
+            let include_display_names = match payload.get("includeDisplayNames") {
+                None | Some(Value::Null) => false,
+                Some(Value::Bool(v)) => *v,
+                Some(_) => {
+                    return Err(invalid_request_error(
+                        "local-project/list-skills",
+                        "includeDisplayNames must be a boolean",
+                    ));
+                }
+            };
             let q = AppQuery::ListProjectSkills {
                 workspace_id,
                 local_project_id,
                 root_path,
                 skill_dirs,
                 known_fingerprint,
+                include_display_names,
             };
             let resp = tokio::task::spawn_blocking(move || service.query(&caller, q))
                 .await
@@ -1096,9 +1391,32 @@ async fn handle_project_control_inner(
                 .and_then(Value::as_str)
                 .filter(|s| !s.trim().is_empty())
                 .map(ToOwned::to_owned);
+            let include_display_names = match payload.get("includeDisplayNames") {
+                None | Some(Value::Null) => false,
+                Some(Value::Bool(v)) => *v,
+                Some(_) => {
+                    return Err(invalid_request_error(
+                        "local-project/list-global-skills",
+                        "includeDisplayNames must be a boolean",
+                    ));
+                }
+            };
+            let magpie_gateway_url = match payload.get("magpieGatewayUrl") {
+                None | Some(Value::Null) => None,
+                Some(Value::String(raw)) => Some(raw.clone()),
+                Some(_) => {
+                    return Err(invalid_request_error(
+                        "local-project/list-global-skills",
+                        "magpieGatewayUrl must be a string",
+                    ));
+                }
+            };
             let q = AppQuery::ListGlobalSkills {
                 home_dir,
                 known_fingerprint,
+                data_dir: Some(st.data_dir.clone()),
+                magpie_gateway_url,
+                include_display_names,
             };
             let resp = tokio::task::spawn_blocking(move || service.query(&caller, q))
                 .await
@@ -1315,26 +1633,102 @@ async fn handle_project_control_inner(
             }
         }
         "local-project/list" | "project/list" => {
+            let all_workspaces = match parse_all_workspaces_flag(&payload) {
+                Ok(v) => v,
+                Err(err) => return Ok(project_control_err_json("local-project/list", &err)),
+            };
+            if all_workspaces {
+                let svc = Arc::clone(&service);
+                let caller_clone = caller.clone();
+                let data_dir = st.data_dir.clone();
+                let resp = tokio::task::spawn_blocking(move || {
+                    let candidates =
+                        active_workspace_candidates(svc.as_ref(), &caller_clone, &data_dir);
+                    let mut groups = Vec::new();
+                    for candidate in candidates {
+                        let q = AppQuery::ListProjectCatalog {
+                            requested: Some(WorkspaceId(candidate.id)),
+                        };
+                        if let AppResponse::ProjectCatalogListed { workspaces } =
+                            svc.query(&caller_clone, q)?
+                        {
+                            groups.extend(workspaces.into_iter().map(ListedWorkspace::from));
+                        }
+                    }
+                    groups.sort_by(|a, b| a.workspace_name.cmp(&b.workspace_name));
+                    Ok::<_, PortError>(groups)
+                })
+                .await
+                .map_err(|e| internal_error(e.to_string()))?;
+                return match resp {
+                    Ok(groups) => Ok(serialize_project_response(ProjectControlOk {
+                        ok: true,
+                        kind: "local-project/list",
+                        result: ListedWorkspacesResult { workspaces: groups },
+                    })),
+                    Err(err) => Ok(project_control_err_json("local-project/list", &err)),
+                };
+            }
             let requested = match project_workspace_selector(&payload) {
                 Ok(scope) => scope,
                 Err(err) => return Ok(project_control_err_json("local-project/list", &err)),
             };
-            let q = AppQuery::ListProjectCatalog { requested };
-            let resp = tokio::task::spawn_blocking(move || service.query(&caller, q))
-                .await
-                .map_err(|e| internal_error(e.to_string()))?;
+            let svc = Arc::clone(&service);
+            let caller_clone = caller.clone();
+            let data_dir = st.data_dir.clone();
+            let resp = tokio::task::spawn_blocking(move || {
+                let resolved = resolve_selector_to_workspace_id(
+                    svc.as_ref(),
+                    &caller_clone,
+                    &data_dir,
+                    requested,
+                );
+                svc.query(
+                    &caller_clone,
+                    AppQuery::ListProjectCatalog {
+                        requested: resolved,
+                    },
+                )
+            })
+            .await
+            .map_err(|e| internal_error(e.to_string()))?;
             match resp {
                 Ok(AppResponse::ProjectCatalogListed { workspaces }) => {
                     let groups: Vec<_> =
                         workspaces.into_iter().map(ListedWorkspace::from).collect();
-                    Ok(Json(json!({
-                        "ok": true,
-                        "type": "local-project/list",
-                        "result": { "workspaces": groups }
-                    })))
+                    Ok(serialize_project_response(ProjectControlOk {
+                        ok: true,
+                        kind: "local-project/list",
+                        result: ListedWorkspacesResult { workspaces: groups },
+                    }))
                 }
                 Ok(_) => Err(internal_error("unexpected response")),
-                Err(err) => Ok(project_control_err_json("local-project/list", &err)),
+                Err(err) => {
+                    if err.kind == PortErrorKind::InvalidInput && !has_workspace_selector(&payload)
+                    {
+                        let svc = Arc::clone(&service);
+                        let caller_clone = caller.clone();
+                        let data_dir = st.data_dir.clone();
+                        let candidates = tokio::task::spawn_blocking(move || {
+                            active_workspace_candidates(svc.as_ref(), &caller_clone, &data_dir)
+                        })
+                        .await
+                        .map_err(|e| internal_error(e.to_string()))?;
+                        if candidates.len() > 1 {
+                            return Ok(workspace_required_json("local-project/list", candidates));
+                        }
+                    }
+                    Ok(project_control_err_json("local-project/list", &err))
+                }
+            }
+        }
+        "local-project/sync-history"
+        | "local-project/import-history"
+        | "local-project/resolve-history-conflict" => {
+            match crate::project_history_ipc::run(service, caller, &payload).await {
+                Ok(Ok(response)) => Ok(Json(response)),
+                Ok(Err(err)) => Ok(project_control_err_json(&kind, &err)),
+                Err(err) => Err(invalid_request_error(&kind, err.message())),
             }
         }
         other => Err(invalid_request_error(

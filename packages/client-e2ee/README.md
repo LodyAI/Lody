@@ -66,6 +66,15 @@ installation evidence. It rejects a conflicting ready/pending offer rather than
 clearing identity or opening another namespace. Explicit lost-identity replacement
 UI remains separate work; users must not delete these records to retry pairing.
 
+### Key deletion after confirmed access loss
+
+When an entry's loss is confirmed ([the bar](../../specs/e2ee/client-custody.md#after-confirmed-removal-or-revocation)),
+the pin becomes `cancelled` and its `lost` field names the installation whose KEK must go.
+Once the entry has drained, the facade deletes that KEK and clears the name. It retries on
+the next use of the workspace and once per account at start, without a network call. Until
+a new pairing or restore, every use of that workspace answers with the same loss code.
+A failed deletion never blocks pairing again.
+
 Content calls preserve the public runtime's synchronous snapshot boundary through
 the lazy facade: bytes, room and context are captured before lookup. The facade
 wipes its own plaintext on success or failure, including failure before the lower
@@ -118,8 +127,8 @@ and only a verified committed outcome makes the entry pin ready.
 
 A partial restore also makes the entry pin ready, although the current workspace key is
 still missing. Its journal stays partial, so restoring that workspace again finishes it.
-The recovery plan then lists the workspace as covered, and `recoveryWorkspacesPort.restore`
-restores only uncovered workspaces, so that port does not offer it again.
+Until then the recovery plan lists the workspace as uncovered, as on desktop, and
+`recoveryWorkspacesPort.restore`, which restores uncovered workspaces, offers it again.
 
 ## Transport composition
 

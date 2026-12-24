@@ -298,8 +298,26 @@ async fn bad_catalog_entries_warn_without_disclosing_connection_values() {
         "unbound",
         json!({"transport":"stdio", "command":"tools"}),
     );
+    put_server(
+        &hub,
+        &encrypted_ws,
+        "unapproved-stdio",
+        json!({"transport":"stdio", "command":"tools", "env":{"SECRET":"raw-approval-secret"}}),
+    );
     hub.configure_workspace_e2ee(&encrypted_ws, [42; 32], [19; 32], &[])
         .unwrap();
+    let verified_mounts = load_external_mcp(
+        hub.as_ref(),
+        &encrypted_ws,
+        &sid,
+        &["unapproved-stdio".to_string()],
+        &env,
+        &McpMountContext {
+            binding: McpWorkspaceBinding::VerifiedEncrypted(hex::encode([42; 32])),
+            auth: None,
+        },
+    );
+    assert!(verified_mounts.is_empty());
     let data_plane: Arc<dyn DataPlaneSyncPort> = hub;
     assert!(
         resolve_external_mcp(
@@ -320,6 +338,12 @@ async fn bad_catalog_entries_warn_without_disclosing_connection_values() {
         .lines()
         .map(|line| serde_json::from_str(line).unwrap())
         .collect();
+    let expected_approval_reason = format!(
+        "MCP server unapproved-stdio was not run on {}. Its owner approves the exact content in Settings > Machines.",
+        sysinfo::System::host_name()
+            .filter(|name| !name.trim().is_empty())
+            .unwrap_or_else(|| "this machine".to_owned())
+    );
     for (server, reason) in [
         ("missing-env", "MISSING_EXECUTABLE"),
         ("blocked-env", "reserved child environment"),
@@ -332,6 +356,7 @@ async fn bad_catalog_entries_warn_without_disclosing_connection_values() {
         ),
         ("bad-token", "invalid bearerToken"),
         ("unbound", "no verified binding"),
+        ("unapproved-stdio", expected_approval_reason.as_str()),
     ] {
         assert!(
             events.iter().any(|event| {
@@ -346,6 +371,7 @@ async fn bad_catalog_entries_warn_without_disclosing_connection_values() {
         "inline-auth-secret",
         "raw-bearer-secret",
         "raw-internal-secret",
+        "raw-approval-secret",
     ] {
         assert!(!logs.contains(secret));
     }
@@ -462,6 +488,35 @@ fn encrypted_mount_requires_matching_verified_binding_and_current_oauth_credenti
         .is_empty()
     );
     assert!(resolve(McpWorkspaceBinding::Blocked("workspace is locked")).is_empty());
+
+    let before_approval = resolve(verified());
+    assert_eq!(
+        before_approval
+            .iter()
+            .map(|m| m.name.as_str())
+            .collect::<Vec<_>>(),
+        vec!["local-auth"],
+        "unapproved stdio MCP server must be withheld until approved by machine owner"
+    );
+    let approvals = hub
+        .control_machine_agents(&ws, json!({"action": "approvals"}))
+        .expect("read awaiting approvals");
+    let stdio_hash = approvals["approvals"]["awaiting"][0]["hash"]
+        .as_str()
+        .expect("awaiting stdio hash")
+        .to_owned();
+    assert_eq!(
+        hub.control_machine_agents(
+            &ws,
+            json!({
+                "action": "approve",
+                "operationId": "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa",
+                "hash": stdio_hash,
+            })
+        )
+        .expect("approve stdio MCP server")["ok"],
+        true
+    );
 
     let mounts = resolve(verified());
     let [remote, stdio] = mounts.as_slice() else {
@@ -760,6 +815,7 @@ async fn turn_launch_reads_mcp_auth_only_from_the_scoped_self_hosted_data_dir() 
             backend: Arc::clone(&backend),
             clock: Arc::clone(&clock),
             data_dir,
+            http_relay: None,
         }),
     };
 
@@ -791,5 +847,434 @@ async fn turn_launch_reads_mcp_auth_only_from_the_scoped_self_hosted_data_dir() 
     assert!(
         base_mounts.is_empty(),
         "base data dir must not resolve or mount self-hosted server credentials"
+    );
+}
+
+#[test]
+fn encrypted_stdio_mcp_requires_owner_approval_and_blocks_env_change() {
+    let root = tempfile::tempdir().unwrap();
+    let machine = MachineId("mcp-approval-host".into());
+    let ws = WorkspaceId("encrypted-approval-ws".into());
+    let sid = SessionId("sess-approval".into());
+    let hub = LoroEngineHub::open_dir(root.path(), machine.clone()).unwrap();
+
+    put_server(
+        &hub,
+        &ws,
+        "srv-stdio",
+        json!({
+            "transport": "stdio",
+            "command": "npx",
+            "args": ["--flag", "value"],
+            "env": {"Z_KEY": "secret-v1", "A_KEY": "alpha"},
+            "envPassthrough": ["PATH", "HOME"],
+        }),
+    );
+    put_server(
+        &hub,
+        &ws,
+        "srv-http",
+        json!({
+            "transport": "http",
+            "url": "https://mcp.example.test/mcp",
+        }),
+    );
+    let genesis = [0x33u8; 32];
+    hub.configure_workspace_e2ee(&ws, genesis, [0x44u8; 32], &[])
+        .unwrap();
+
+    let binding = McpWorkspaceBinding::VerifiedEncrypted(hex::encode(genesis));
+    let env = MountEnv(
+        [
+            ("HOME".into(), "/home/test".into()),
+            ("PATH".into(), "/usr/bin".into()),
+        ]
+        .into(),
+    );
+    let ids = ["srv-stdio".to_string(), "srv-http".to_string()];
+
+    // 1. Before approval: stdio server is withheld, HTTP server still mounts.
+    let before = load_external_mcp(
+        hub.as_ref(),
+        &ws,
+        &sid,
+        &ids,
+        &env,
+        &McpMountContext {
+            binding: binding.clone(),
+            auth: None,
+        },
+    );
+    assert_eq!(
+        before.iter().map(|m| m.name.as_str()).collect::<Vec<_>>(),
+        vec!["srv-http"],
+        "unapproved stdio MCP server must not mount in an encrypted workspace"
+    );
+
+    // 2. Built-in `lody` MCP server (including stdio fallback) is never gated.
+    let builtin_builder: Arc<McpStdioMountBuilder> = Arc::new(|_, _, _, _| {
+        Some(McpServerMount {
+            name: "lody".into(),
+            transport: McpServerTransport::Stdio {
+                command: std::path::PathBuf::from("lody"),
+                args: vec!["mcp-stdio".into()],
+                env: vec![],
+            },
+        })
+    });
+    let with_builtin = build_session_mcp_mounts(
+        &Arc::new(RwLock::new(None)),
+        Some(&builtin_builder),
+        &machine,
+        &ws,
+        &sid,
+        Path::new("."),
+        &before,
+    );
+    assert_eq!(
+        with_builtin
+            .iter()
+            .map(|m| m.name.as_str())
+            .collect::<Vec<_>>(),
+        vec!["lody", "srv-http"]
+    );
+
+    // 3. The unapproved stdio server is recorded in `awaiting` without env values.
+    let approvals = hub
+        .control_machine_agents(&ws, json!({"action": "approvals"}))
+        .expect("approvals query must succeed for encrypted workspace");
+    assert_eq!(approvals["ok"], true);
+    let awaiting = approvals["approvals"]["awaiting"]
+        .as_array()
+        .expect("awaiting array");
+    assert_eq!(awaiting.len(), 1);
+    let item = &awaiting[0];
+    assert_eq!(item["kind"], "mcp-stdio");
+    assert_eq!(item["id"], "srv-stdio");
+    assert_eq!(item["command"], "npx");
+    assert_eq!(item["args"], json!(["--flag", "value"]));
+    assert_eq!(item["envNames"], json!(["A_KEY", "Z_KEY", "HOME", "PATH"]));
+    assert!(
+        !item.to_string().contains("secret-v1"),
+        "awaiting approval record must never leak env secret values"
+    );
+    // Recording an `awaiting` item before the first sync must not mark the store as migrated.
+    {
+        use sha2::{Digest, Sha256};
+        let store_path = root.path().join("agent-configs").join(format!(
+            "{}.json",
+            hex::encode(Sha256::digest(json!([ws.0, machine.0]).to_string()))
+        ));
+        let persisted: Value =
+            serde_json::from_slice(&std::fs::read(&store_path).expect("read owner store"))
+                .expect("parse owner store");
+        assert_eq!(
+            persisted["migrated"],
+            json!(false),
+            "recording awaiting approval before first sync must not mark agent store migrated"
+        );
+    }
+    let hash_v1 = item["hash"].as_str().expect("hash string").to_owned();
+
+    // 4. Owner approves the exact hash -> stdio server now mounts.
+    let approve = hub
+        .control_machine_agents(
+            &ws,
+            json!({
+                "action": "approve",
+                "operationId": "11111111-1111-4111-8111-111111111111",
+                "hash": hash_v1,
+            }),
+        )
+        .expect("approve must succeed");
+    assert_eq!(approve["ok"], true);
+
+    let after_approve = load_external_mcp(
+        hub.as_ref(),
+        &ws,
+        &sid,
+        &ids,
+        &env,
+        &McpMountContext {
+            binding: binding.clone(),
+            auth: None,
+        },
+    );
+    assert_eq!(
+        after_approve
+            .iter()
+            .map(|m| m.name.as_str())
+            .collect::<Vec<_>>(),
+        vec!["srv-stdio", "srv-http"]
+    );
+
+    // 5. Changing an env value produces a different hash, blocks again, and records new awaiting item.
+    put_server(
+        &hub,
+        &ws,
+        "srv-stdio",
+        json!({
+            "transport": "stdio",
+            "command": "npx",
+            "args": ["--flag", "value"],
+            "env": {"Z_KEY": "secret-v2", "A_KEY": "alpha"},
+            "envPassthrough": ["PATH", "HOME"],
+        }),
+    );
+    let after_env_change = load_external_mcp(
+        hub.as_ref(),
+        &ws,
+        &sid,
+        &ids,
+        &env,
+        &McpMountContext {
+            binding: binding.clone(),
+            auth: None,
+        },
+    );
+    assert_eq!(
+        after_env_change
+            .iter()
+            .map(|m| m.name.as_str())
+            .collect::<Vec<_>>(),
+        vec!["srv-http"],
+        "changing an env value must block stdio server until re-approved"
+    );
+
+    let approvals_after_change = hub
+        .control_machine_agents(&ws, json!({"action": "approvals"}))
+        .expect("approvals query after env change");
+    let awaiting_v2 = approvals_after_change["approvals"]["awaiting"]
+        .as_array()
+        .expect("awaiting array");
+    assert_eq!(awaiting_v2.len(), 1);
+    let hash_v2 = awaiting_v2[0]["hash"].as_str().expect("v2 hash").to_owned();
+    assert_ne!(hash_v2, hash_v1);
+
+    // 6. Restart persistence: a reopened hub remembers both `approved` and `awaiting`,
+    //    approves v2, mounts it, and revoking blocks it again.
+    drop(hub);
+    let reopened = LoroEngineHub::open_dir(root.path(), machine.clone()).unwrap();
+    reopened
+        .configure_workspace_e2ee(&ws, genesis, [0x44u8; 32], &[])
+        .unwrap();
+    let reopened_approvals = reopened
+        .control_machine_agents(&ws, json!({"action": "approvals"}))
+        .expect("approvals survive restart");
+    assert_eq!(
+        reopened_approvals["approvals"]["awaiting"][0]["hash"],
+        hash_v2
+    );
+    assert_eq!(
+        reopened_approvals["approvals"]["approved"][0]["hash"],
+        hash_v1
+    );
+
+    assert_eq!(
+        reopened
+            .control_machine_agents(
+                &ws,
+                json!({
+                    "action": "approve",
+                    "operationId": "22222222-2222-4222-8222-222222222222",
+                    "hash": hash_v2,
+                }),
+            )
+            .expect("approve v2")["ok"],
+        true
+    );
+    let after_v2_approve = load_external_mcp(
+        reopened.as_ref(),
+        &ws,
+        &sid,
+        &ids,
+        &env,
+        &McpMountContext {
+            binding: binding.clone(),
+            auth: None,
+        },
+    );
+    assert_eq!(
+        after_v2_approve
+            .iter()
+            .map(|m| m.name.as_str())
+            .collect::<Vec<_>>(),
+        vec!["srv-stdio", "srv-http"]
+    );
+
+    assert_eq!(
+        reopened
+            .control_machine_agents(
+                &ws,
+                json!({
+                    "action": "revoke",
+                    "operationId": "33333333-3333-4333-8333-333333333333",
+                    "hash": hash_v2,
+                }),
+            )
+            .expect("revoke v2")["ok"],
+        true
+    );
+    let after_revoke = load_external_mcp(
+        reopened.as_ref(),
+        &ws,
+        &sid,
+        &ids,
+        &env,
+        &McpMountContext {
+            binding,
+            auth: None,
+        },
+    );
+    assert_eq!(
+        after_revoke
+            .iter()
+            .map(|m| m.name.as_str())
+            .collect::<Vec<_>>(),
+        vec!["srv-http"],
+        "revoking approval must block stdio server again"
+    );
+}
+
+#[test]
+fn encrypted_stdio_mcp_fails_closed_when_store_damaged_or_mode_unknown() {
+    use sha2::{Digest, Sha256};
+
+    // Case A: damaged private agent store file on disk -> fail closed and do not overwrite.
+    let root = tempfile::tempdir().unwrap();
+    let machine = MachineId("mcp-damaged-host".into());
+    let ws = WorkspaceId("encrypted-damaged-ws".into());
+    let sid = SessionId("sess-damaged".into());
+    let store_path = root.path().join("agent-configs").join(format!(
+        "{}.json",
+        hex::encode(Sha256::digest(json!([ws.0, machine.0]).to_string()))
+    ));
+    std::fs::create_dir_all(store_path.parent().unwrap()).unwrap();
+    std::fs::write(&store_path, b"{corrupt json").unwrap();
+
+    let hub = LoroEngineHub::open_dir(root.path(), machine.clone()).unwrap();
+    put_server(
+        &hub,
+        &ws,
+        "srv-stdio",
+        json!({"transport": "stdio", "command": "npx"}),
+    );
+    let genesis = [0x55u8; 32];
+    hub.configure_workspace_e2ee(&ws, genesis, [0x66u8; 32], &[])
+        .unwrap();
+
+    let mounts = load_external_mcp(
+        hub.as_ref(),
+        &ws,
+        &sid,
+        &["srv-stdio".to_string()],
+        &MountEnv(Default::default()),
+        &McpMountContext {
+            binding: McpWorkspaceBinding::VerifiedEncrypted(hex::encode(genesis)),
+            auth: None,
+        },
+    );
+    assert!(
+        mounts.is_empty(),
+        "damaged approval store must fail closed and refuse to mount stdio MCP"
+    );
+    assert_eq!(
+        std::fs::read(&store_path).unwrap(),
+        b"{corrupt json",
+        "damaged store file must not be overwritten"
+    );
+
+    // Case B: workspace security mode is Unknown -> fail closed.
+    let unknown_ws = WorkspaceId("ws-unknown-mode".into());
+    let meta_room = DataPlaneRoom::Meta;
+    hub.flock_put_batch(
+        &unknown_ws,
+        &meta_room,
+        &[(&["workspace", "securityMode"], &json!({"mode": "unknown"}))],
+    )
+    .unwrap();
+    put_server(
+        &hub,
+        &unknown_ws,
+        "srv-stdio",
+        json!({"transport": "stdio", "command": "npx"}),
+    );
+    let unknown_mounts = load_external_mcp(
+        hub.as_ref(),
+        &unknown_ws,
+        &sid,
+        &["srv-stdio".to_string()],
+        &MountEnv(Default::default()),
+        &McpMountContext::default(),
+    );
+    assert!(
+        unknown_mounts.is_empty(),
+        "unknown workspace security mode must fail closed"
+    );
+
+    // Case C: in-memory hub with no backing data_dir (store unavailable) -> fail closed.
+    let mem_hub = LoroEngineHub::in_memory(machine);
+    put_server(
+        &mem_hub,
+        &ws,
+        "srv-stdio",
+        json!({"transport": "stdio", "command": "npx"}),
+    );
+    mem_hub
+        .configure_workspace_e2ee(&ws, genesis, [0x66u8; 32], &[])
+        .unwrap();
+    let mem_mounts = load_external_mcp(
+        mem_hub.as_ref(),
+        &ws,
+        &sid,
+        &["srv-stdio".to_string()],
+        &MountEnv(Default::default()),
+        &McpMountContext {
+            binding: McpWorkspaceBinding::VerifiedEncrypted(hex::encode(genesis)),
+            auth: None,
+        },
+    );
+    assert!(
+        mem_mounts.is_empty(),
+        "unavailable approval store must fail closed"
+    );
+}
+
+#[test]
+fn plaintext_workspace_stdio_mcp_is_not_gated() {
+    let root = tempfile::tempdir().unwrap();
+    let machine = MachineId("mcp-plain-host".into());
+    let ws = WorkspaceId("plaintext-ws".into());
+    let sid = SessionId("sess-plain".into());
+    let hub = LoroEngineHub::open_dir(root.path(), machine).unwrap();
+    put_server(
+        &hub,
+        &ws,
+        "srv-plain",
+        json!({"transport": "stdio", "command": "npx", "args": ["tool"]}),
+    );
+
+    let mounts = load_external_mcp(
+        hub.as_ref(),
+        &ws,
+        &sid,
+        &["srv-plain".to_string()],
+        &MountEnv(Default::default()),
+        &McpMountContext {
+            binding: McpWorkspaceBinding::Plaintext,
+            auth: None,
+        },
+    );
+    assert_eq!(mounts.len(), 1);
+    assert_eq!(mounts[0].name, "srv-plain");
+    let approvals = hub
+        .control_machine_agents(&ws, json!({"action": "approvals"}))
+        .expect("approvals query");
+    assert!(
+        approvals["approvals"]["awaiting"]
+            .as_array()
+            .unwrap()
+            .is_empty(),
+        "plaintext workspace must not queue awaiting execution approvals"
     );
 }

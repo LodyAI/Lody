@@ -14,14 +14,18 @@ import { useWorkspaceMembers } from '../src/hooks/use-workspace-members';
 import { useSessionSharing } from '../src/hooks/use-session-sharing';
 import { TEST_CLOUD_PLATFORM } from './test-platform';
 
-vi.mock('../src/providers/convex-provider', () => ({
-  useAuthClient: () => ({
+vi.mock('../src/providers/convex-provider', () => {
+  const useMockAuthClient = () => ({
     useActiveOrganization: () => ({
       data: { members: [{ userId: 'stale', user: { name: 'Old cached name' } }] },
       isPending: false,
     }),
-  }),
-}));
+  });
+  return {
+    useAuthClient: useMockAuthClient,
+    useOptionalAuthClient: useMockAuthClient,
+  };
+});
 let directoryResult: {
   data: { userId: string; name: string | null; image: string | null }[] | undefined;
   error: Error | null;

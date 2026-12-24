@@ -151,6 +151,7 @@ export class AppServerDocBridgeAdapter {
   private readonly fallback: AppServerDocBridgeAdapterOptions['fallback']
   private readonly eventListeners = new Set<(event: BridgeNotificationEvent) => void>()
   private stopNotifications: (() => void) | null = null
+  private stopReadyResubscribe: (() => void) | null = null
 
   constructor(options: AppServerDocBridgeAdapterOptions) {
     this.client = options.client
@@ -334,6 +335,11 @@ export class AppServerDocBridgeAdapter {
           sub(event)
         }
       })
+      this.stopReadyResubscribe = this.client.onReady(() => {
+        if (this.eventListeners.size > 0) {
+          void this.client.request(METHOD_CLIENT_SUBSCRIBE_EVENTS, {}).catch(() => {})
+        }
+      })
       if (this.isBridgeActive) {
         void this.client.request(METHOD_CLIENT_SUBSCRIBE_EVENTS, {}).catch(() => {})
       }
@@ -343,6 +349,8 @@ export class AppServerDocBridgeAdapter {
       if (this.eventListeners.size === 0) {
         this.stopNotifications?.()
         this.stopNotifications = null
+        this.stopReadyResubscribe?.()
+        this.stopReadyResubscribe = null
         if (this.isBridgeActive) {
           void this.client.request(METHOD_CLIENT_UNSUBSCRIBE_EVENTS, {}).catch(() => {})
         }
@@ -1870,7 +1878,7 @@ export function createAppServerIpcRouter(options: {
       }
       if (channel === E2EE_RECOVERY_PROGRESS_CHANNEL) {
         const cutover = options.getCutoverState()
-        if (cutover.enabled && cutover.modules.e2eeRuntime && options.docBridge.isBridgeActive) {
+        if (cutover.enabled && cutover.modules.e2eeRuntime) {
           e2eeRecoveryProgressListeners.add(listener)
           return () => {
             e2eeRecoveryProgressListeners.delete(listener)
@@ -1879,7 +1887,7 @@ export function createAppServerIpcRouter(options: {
       }
       if (channel === E2EE_ACCESS_LOST_CHANNEL || channel === E2EE_SEALING_HELD_CHANNEL) {
         const cutover = options.getCutoverState()
-        if (cutover.enabled && cutover.modules.e2eeRuntime && options.docBridge.isBridgeActive) {
+        if (cutover.enabled && cutover.modules.e2eeRuntime) {
           const targetSet =
             channel === E2EE_ACCESS_LOST_CHANNEL
               ? e2eeAccessLostListeners

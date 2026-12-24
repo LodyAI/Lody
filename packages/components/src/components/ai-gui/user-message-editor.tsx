@@ -161,6 +161,7 @@ function UserMessageEditorContent({
     skillAgent,
     promptValue: value,
     currentSessionId,
+    botMentionScope: 'direct',
   });
 
   // Auto-size to the content: reset first so the box can also shrink when text
@@ -228,6 +229,7 @@ function UserMessageEditorContent({
         enablePromptShortcuts={shortcutsEnabled}
         skillAgent={skillAgent}
         currentSessionId={currentSessionId}
+        botMentionScope="direct"
         mentionSurface="session_chat"
         // The editor lives mid-conversation, so the menu follows the caret and
         // flips above the line when there is no room below.

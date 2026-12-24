@@ -24,6 +24,7 @@ import type {
   SessionId,
 } from '.';
 import type { SessionHistorySendStatus, SessionHistoryStatus, SessionPlanEntry } from './schema';
+import type { BotCollaborationMode, BotWorkItemStage } from './bot-work-items';
 
 const historyItemAnySchema = schema.Any({ defaultLoroText: false });
 const isRecord = (value: unknown): value is Record<string, unknown> =>
@@ -192,6 +193,7 @@ const historyMessageItemSchema = schema
                 v.operationKind === 'session_create_many' ||
                 v.operationKind === 'session_chat' ||
                 v.operationKind === 'session_chat_many') &&
+              (v.originThreadId === undefined || typeof v.originThreadId === 'string') &&
               Array.isArray(v.items) &&
               v.items.every(
                 (item) =>
@@ -244,6 +246,31 @@ const historyMessageItemSchema = schema
               v.anchor !== null
               ? true
               : 'Missing visual annotation reference metadata';
+          case 'bot_message':
+            return typeof v.id === 'string' &&
+              v.id.length > 0 &&
+              typeof v.body === 'string' &&
+              (v.images === undefined || Array.isArray(v.images)) &&
+              (v.files === undefined || Array.isArray(v.files)) &&
+              (v.replyTo === undefined || isRecord(v.replyTo)) &&
+              (v.linkedSessionIds === undefined || Array.isArray(v.linkedSessionIds)) &&
+              (v.card === undefined || isRecord(v.card)) &&
+              (v.actionResolutions === undefined || isRecord(v.actionResolutions)) &&
+              (v.createdAt === undefined || typeof v.createdAt === 'number')
+              ? true
+              : 'Missing Bot message metadata';
+          case 'bot_status':
+            return typeof v.status === 'string' &&
+              (v.updatedAt === undefined || typeof v.updatedAt === 'number')
+              ? true
+              : 'Missing Bot status metadata';
+          case 'bot_reaction':
+            return typeof v.emoji === 'string' &&
+              v.emoji.trim().length > 0 &&
+              (v.targetTurnId === undefined || typeof v.targetTurnId === 'string') &&
+              (v.createdAt === undefined || typeof v.createdAt === 'number')
+              ? true
+              : 'Missing Bot reaction metadata';
           default:
             // Synced history may contain variants written by newer peers.
             // Rejecting one here blocks every subsequent Mirror.setState,
@@ -291,6 +318,7 @@ const acpSessionConfigSchema = schema
       modeId: schema.String({ required: false }),
       modelId: schema.String({ required: false }),
       issuePRMentions: schema.LoroList(issuePrMentionSchema, undefined, { required: false }),
+      replyTo: schema.Any({ required: false, defaultLoroText: false }),
       resume: schema.String({ required: false }),
       /** Config option values (configId → value) for setSessionConfigOption */
       configOptionValues: schema.Any({ required: false }),
@@ -343,6 +371,8 @@ export const sessionHistorySchema = schema.LoroMap({
   // Total time in milliseconds spent waiting for permission approvals during this turn.
   // Effective agent working time = (endedAt - Date.parse(timestamp)) - permissionWaitMs
   permissionWaitMs: schema.Number({ required: false }),
+  /** Newline-joined canonical coordinator thread root IDs touched by this turn. */
+  threadRoots: schema.String({ required: false }),
   role: schema.String<Role>(),
   status: schema.String<SessionHistoryStatus>({ required: false }),
   scheduleRun: schema.LoroMap(
@@ -473,6 +503,39 @@ const sessionAcpRuntimeConfigDocSchema = schema.LoroMap(
   { required: false }
 );
 
+const botWorkItemExternalRefDocSchema = schema.LoroMap({
+  kind: schema.String(),
+  uri: schema.String(),
+  label: schema.String({ required: false }),
+});
+
+/**
+ * Session-scoped `WorkItem` entry for shared-member Specialist Bot chats (`origin: 'chat'` only).
+ * Owner WorkItems (including `triggerId`, `pluginId`, and `contextSessionId`) live in Workspace Flock.
+ */
+const botWorkItemDocSchema = schema.LoroMap({
+  id: schema.String(),
+  taskNumber: schema.Number({ required: false }),
+  title: schema.String({ required: false }),
+  stage: schema.String<BotWorkItemStage>({ required: false }),
+  origin: schema.String<'chat'>({ required: false }),
+  summary: schema.String({ required: false }),
+  progressNote: schema.String({ required: false }),
+  pendingAction: schema.String({ required: false }),
+  mode: schema.String<BotCollaborationMode>({ required: false }),
+  externalRefs: schema.LoroList(botWorkItemExternalRefDocSchema, undefined, {
+    required: false,
+  }),
+  acceptedAt: schema.Number({ required: false }),
+  archivedAt: schema.Number({ required: false }),
+  createdAt: schema.Number(),
+  updatedAt: schema.Number(),
+});
+
+const botWorkItemsDocSchema = schema
+  .LoroMap({}, { required: false })
+  .catchall(botWorkItemDocSchema);
+
 /**
  * Root schema for a session doc.
  *
@@ -520,6 +583,7 @@ export const sessionDocSchema = schema({
           scheduleName: schema.String({ required: false }),
           projectName: schema.String({ required: false }),
           pullRequestNumber: schema.Number({ required: false }),
+          replyPreview: schema.String({ required: false }),
         },
         { required: false }
       ),
@@ -530,4 +594,6 @@ export const sessionDocSchema = schema({
   preview: sessionPreviewDocSchema,
   externalHistoryCursor: sessionExternalHistoryCursorDocSchema,
   acpRuntimeConfig: sessionAcpRuntimeConfigDocSchema,
+  /** Shared-member Specialist Bot session-local `WorkItem` map; owner WorkItems live in Workspace Flock. */
+  workItems: botWorkItemsDocSchema,
 });

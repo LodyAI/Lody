@@ -15,6 +15,7 @@ use lody_backend::{
     LocalFsE2eeWipeFence, ServerProfile, WorkspaceAccessRpcTokenSource, load_server_bearer_token,
     load_server_profile,
 };
+use lody_core::e2ee::ledger_authority::LedgerAuthority;
 use lody_core::e2ee::rpc_secret::{
     E2EE_CODE_COLLAB_V3_MAX_ENVELOPE_BYTES, E2EE_CODE_COLLAB_V3_MAX_RESPONSE_OUTCOME_BYTES,
     E2eeRpcLane, e2ee_code_collab_v3_response_envelope_bytes,
@@ -88,6 +89,8 @@ pub struct WiredE2eeBundle {
 
 struct ControllerEncryptedPluginRootResolver {
     controller: Arc<E2eeMachineLifecycleController>,
+    gateway: Arc<lody_runtime::e2ee_gateway::E2eeRemoteRpcGateway>,
+    tokio: tokio::runtime::Handle,
 }
 
 impl lody_runtime::EncryptedPluginRootResolver for ControllerEncryptedPluginRootResolver {
@@ -97,6 +100,18 @@ impl lody_runtime::EncryptedPluginRootResolver for ControllerEncryptedPluginRoot
     ) -> PortResult<Option<std::path::PathBuf>> {
         self.controller
             .active_encrypted_plugin_root(&workspace_id.0)
+    }
+
+    fn verify_declared_workflow_grant(
+        &self,
+        check: &lody_runtime::DeclaredWorkflowGrantCheck<'_>,
+    ) -> PortResult<bool> {
+        self.tokio.block_on(
+            lody_runtime::e2ee_workflow_grant::verify_declared_workflow_grant_via_gateway(
+                &self.gateway,
+                check,
+            ),
+        )
     }
 }
 
@@ -276,6 +291,7 @@ impl WiredE2eeBundle {
         cloud_bridge: Option<&Arc<CloudSyncBridge>>,
     ) -> PortResult<Vec<String>> {
         self.keyring_bridge.attach_hub(engine_hub);
+        self.keyring_bridge.attach_runtime(runtime.clone());
         let service = Arc::new(runtime.clone()) as Arc<dyn ApplicationService>;
         let project_control: Arc<dyn E2eeLocalProjectControlPort> =
             Arc::new(EntryLocalProjectControlAdapter {
@@ -302,6 +318,8 @@ impl WiredE2eeBundle {
         runtime.set_encrypted_plugin_root_resolver(Arc::new(
             ControllerEncryptedPluginRootResolver {
                 controller: Arc::clone(&self.controller),
+                gateway: runtime.e2ee_gateway(),
+                tokio: tokio::runtime::Handle::current(),
             },
         ));
         self.controller
@@ -475,6 +493,7 @@ fn resolve_profile_and_token(
 /// Bridges the lifecycle controller to the hub keyring and legacy migration keys.
 pub struct HubKeyringBridgeAdapter {
     adapter: OnceLock<(Arc<LoroEngineHub>, HubKeyringAdapter)>,
+    runtime: OnceLock<DaemonRuntime>,
     _fallback_fence: LocalFsE2eeWipeFence,
 }
 
@@ -488,7 +507,14 @@ impl HubKeyringBridgeAdapter {
     pub fn deferred(fallback_fence: LocalFsE2eeWipeFence) -> Self {
         Self {
             adapter: OnceLock::new(),
+            runtime: OnceLock::new(),
             _fallback_fence: fallback_fence,
+        }
+    }
+
+    pub fn attach_runtime(&self, runtime: DaemonRuntime) {
+        if self.runtime.set(runtime).is_err() {
+            lody_telemetry::tracing::debug!("HubKeyringBridgeAdapter runtime already attached");
         }
     }
 
@@ -545,7 +571,15 @@ impl E2eeKeyringBridgePort for HubKeyringBridgeAdapter {
             sealing_held: state.sealing_held,
             receiving_held: state.receiving_held,
         };
-        adapter.apply_state(&WorkspaceId(workspace_id.to_string()), &hub_state)
+        let ws = WorkspaceId(workspace_id.to_string());
+        adapter.apply_state(&ws, &hub_state)?;
+        if !state.receiving_held
+            && !state.epoch_keys.is_empty()
+            && let Some(rt) = self.runtime.get()
+        {
+            rt.notify_e2ee_workspace_unlocked(&ws);
+        }
+        Ok(())
     }
 
     async fn clear_namespace(&self, workspace_id: &str) -> PortResult<()> {
@@ -929,64 +963,17 @@ impl ControllerProvenanceAdapter {
         entry: &Value,
         require_member_message: bool,
     ) -> PortResult<Option<lody_runtime::E2eeLedgerDeviceRecord>> {
-        let Some(encoded) = entry
-            .get("e2eeIntent")
-            .or_else(|| entry.get("e2ee_intent"))
-            .and_then(Value::as_str)
-        else {
-            return Ok(None);
-        };
-        let Ok(intent) = lody_core::ExecutionIntentV2::decode_base64url(encoded) else {
-            return Ok(None);
-        };
-        if require_member_message && intent.kind != lody_core::IntentKind::MemberMessage {
-            return Ok(None);
-        }
-        let Some(device) = self
-            .trust
-            .resolve_device(workspace_id, &intent.signer_device_id)?
-        else {
-            return Ok(None);
-        };
-        if device.revoked || device.is_recovery {
-            return Ok(None);
-        }
-        if !self.trust.verify_ledger_position(
+        Ok(lody_runtime::verify_stored_turn_intent(
+            self.trust.as_ref(),
             workspace_id,
-            intent.ledger_position,
-            &intent.ledger_head,
-        )? {
-            return Ok(None);
-        }
-        let input_val = entry.get("inputConfig").unwrap_or(entry);
-        let derived_from = entry.get("derivedFrom").filter(|v| v.is_object());
-        let schedule_run = entry.get("scheduleRun").filter(|v| v.is_object());
-        let Ok(canon_str) =
-            lody_core::e2ee::turn_execution_content(input_val, derived_from, schedule_run)
-        else {
-            return Ok(None);
-        };
-        let Ok(canon_val) = serde_json::from_str::<Value>(&canon_str) else {
-            return Ok(None);
-        };
-        let Ok(content_digest) = lody_core::e2ee::canonical_intent_digest(&canon_val) else {
-            return Ok(None);
-        };
-        let subject = lody_core::ExecutionIntentSubject {
-            kind: intent.kind,
             genesis,
-            workspace_id: workspace_id.0.clone(),
-            target_machine_id: self.machine_id.0.clone(),
-            scope: session_id.to_string(),
-            message_id: turn_id.to_string(),
-            content_digest,
-            ledger_position: intent.ledger_position,
-            ledger_head: intent.ledger_head,
-        };
-        if intent.verify(&device.signing_public_key, &subject).is_err() {
-            return Ok(None);
-        }
-        Ok(Some(device))
+            &self.machine_id,
+            session_id,
+            turn_id,
+            entry,
+            require_member_message,
+        )?
+        .map(|verified| verified.device))
     }
 }
 
@@ -1113,7 +1100,16 @@ impl ControllerLedgerTrustAdapter {
     }
 }
 
+#[async_trait]
 impl VerifiedLedgerSnapshotSource for ControllerLedgerTrustAdapter {
+    fn ledger_authority(&self) -> Arc<LedgerAuthority> {
+        Arc::clone(self.controller.ledger_authority())
+    }
+
+    async fn read_latest_ledger(&self, workspace_id: &WorkspaceId) {
+        self.controller.read_latest_ledger(&workspace_id.0).await;
+    }
+
     fn read_verified_snapshot(
         &self,
         workspace_id: &WorkspaceId,
@@ -1205,6 +1201,11 @@ impl MachineSharingReadPort for ControllerLedgerTrustAdapter {
     fn authenticated_wall_clock_ms(&self) -> Option<u64> {
         self.controller.authenticated_server_time_ms()
     }
+
+    async fn refresh_workspace_ledger(&self, workspace_id: &WorkspaceId) -> PortResult<()> {
+        self.controller.sync_workspace_e2ee(&workspace_id.0).await?;
+        Ok(())
+    }
 }
 
 pub struct ControllerLocalControlAdapter {
@@ -1291,6 +1292,7 @@ impl LocalE2eeControlPort for ControllerLocalControlAdapter {
                 lody_backend::PairingEvent::Connecting => printer.on_connecting(),
                 lody_backend::PairingEvent::Prepared(c) => {
                     printer.on_prepared(&lody_entry::PairConfirmationView {
+                        account_id: Some(c.account_id),
                         workspace_id: c.workspace_id,
                         workspace_name: c.workspace_name,
                         account_email: c.account_email,
@@ -1304,6 +1306,7 @@ impl LocalE2eeControlPort for ControllerLocalControlAdapter {
                 }
                 lody_backend::PairingEvent::Retrying(c) => {
                     printer.on_retrying(&lody_entry::PairConfirmationView {
+                        account_id: Some(c.account_id),
                         workspace_id: c.workspace_id,
                         workspace_name: c.workspace_name,
                         account_email: c.account_email,
@@ -1321,6 +1324,7 @@ impl LocalE2eeControlPort for ControllerLocalControlAdapter {
                     expires_at,
                     now_ms,
                 } => printer.on_claimed(&lody_entry::PairConfirmationView {
+                    account_id: Some(c.account_id),
                     workspace_id: c.workspace_id,
                     workspace_name: c.workspace_name,
                     account_email: c.account_email,
@@ -2516,6 +2520,7 @@ mod tests {
             "ws_b".to_string(),
             ManagedRpcWorker {
                 worker_id: 2,
+                device_id: None,
                 cancel: cancel.clone(),
                 handle: replacement,
             },

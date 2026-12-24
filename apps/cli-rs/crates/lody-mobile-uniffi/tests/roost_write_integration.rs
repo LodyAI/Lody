@@ -40,7 +40,7 @@ use serde_json::{Value, json};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
 const SIGN_MEMBER_TURN: &str = "lodyInternal/signMemberTurn";
-const ROOST_WRITER_SEED: &str = "lodyInternal/roostWriterSeed";
+const ROOST_WRITER_OWNER: &str = "lodyInternal/roostWriterOwner";
 
 static DIR_SEQ: AtomicU64 = AtomicU64::new(1);
 
@@ -312,7 +312,7 @@ impl ClientHostBridge for TestHostBridge {
 struct ConfigurableE2eeEngine {
     modes: Mutex<BTreeMap<WorkspaceId, WorkspaceSecurityMode>>,
     states: Mutex<BTreeMap<WorkspaceId, E2eeStateV2>>,
-    writer_seed_b64: String,
+    owner_b64: String,
 }
 
 impl ConfigurableE2eeEngine {
@@ -320,7 +320,7 @@ impl ConfigurableE2eeEngine {
         Self {
             modes: Mutex::new(BTreeMap::new()),
             states: Mutex::new(BTreeMap::new()),
-            writer_seed_b64: STANDARD.encode([0x42u8; 32]),
+            owner_b64: STANDARD.encode([0x42u8; 32]),
         }
     }
 
@@ -392,7 +392,7 @@ impl ClientE2eeEngine for ConfigurableE2eeEngine {
 
     async fn execute_s5_rpc(&self, method: &str, params: Value) -> PortResult<Value> {
         match method {
-            ROOST_WRITER_SEED => Ok(json!({ "seedB64": self.writer_seed_b64 })),
+            ROOST_WRITER_OWNER => Ok(json!({ "ownerB64": self.owner_b64 })),
             SIGN_MEMBER_TURN => {
                 let ws = params["workspaceId"].as_str().unwrap_or_default();
                 let sid = params["sessionId"].as_str().unwrap_or_default();
@@ -725,7 +725,7 @@ async fn roost_send_turn_idempotent_replay_and_causal_parent_chaining() {
                 },
             ],
             RoostWriteBatchOpts {
-                writer_seed_b64: STANDARD.encode([0x42u8; 32]),
+                owner_b64: STANDARD.encode([0x42u8; 32]),
                 ..RoostWriteBatchOpts::default()
             },
         )
@@ -1178,7 +1178,7 @@ async fn send_turn_roost_direct_queue_and_guide_preserve_invariants() {
                 },
             ],
             RoostWriteBatchOpts {
-                writer_seed_b64: STANDARD.encode([0x42u8; 32]),
+                owner_b64: STANDARD.encode([0x42u8; 32]),
                 ..RoostWriteBatchOpts::default()
             },
         )

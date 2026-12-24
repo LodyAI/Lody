@@ -28,6 +28,7 @@ import { SorbetBridge, useHarnessMachine, useSorbetState } from './sorbet';
 import { useAtomValue } from 'jotai';
 import { getAllAgentConfigAtom, getAllProviderSetupsAtom } from '@/atoms/agents';
 import { deviceSetupStep, harness, isDeviceSetupDone, useHarness } from './store';
+import { HarnessToastHost } from './toast';
 import { shell } from './shell.styles';
 
 export type { HarnessPage } from './settings';
@@ -125,40 +126,42 @@ function HarnessSurface({
   }, [stage, machineId]);
 
   return (
-    <div {...stylex.props(shell.surface)}>
-      {/*
-       * Which device the surface is scoped to is a page-level target, so it
-       * sits in the settings pane's own header beside the page title — not in
-       * the harness's tab row, where it competed with the pages.
-       */}
-      <SettingsPageActions>
-        {devices.length ? (
-          // Outside the harness surface, the switcher's menu uses the sheet's module-scoped tokens.
-          <div>
-            <DeviceSwitcher onManage={() => setPage('devices')} />
-          </div>
-        ) : null}
-      </SettingsPageActions>
+    <HarnessToastHost>
+      <div {...stylex.props(shell.surface)}>
+        {/*
+         * Which device the surface is scoped to is a page-level target, so it
+         * sits in the settings pane's own header beside the page title — not in
+         * the harness's tab row, where it competed with the pages.
+         */}
+        <SettingsPageActions>
+          {devices.length ? (
+            // Outside the harness surface, the switcher's menu uses the sheet's module-scoped tokens.
+            <div>
+              <DeviceSwitcher onManage={() => setPage('devices')} />
+            </div>
+          ) : null}
+        </SettingsPageActions>
 
-      <div {...stylex.props(shell.body)}>
-        {stage === 'setup' && setupOpen ? (
-          <SetupPage
-            onFinish={onFinish}
-            onSkip={() => {
-              setSetupOpen(false);
-            }}
-          />
-        ) : (
-          <Settings
-            stage={stage}
-            page={page}
-            onPage={setPage}
-            onResumeSetup={() => setSetupOpen(true)}
-            renderEmpty={() => <Empty />}
-          />
-        )}
+        <div {...stylex.props(shell.body)}>
+          {stage === 'setup' && setupOpen ? (
+            <SetupPage
+              onFinish={onFinish}
+              onSkip={() => {
+                setSetupOpen(false);
+              }}
+            />
+          ) : (
+            <Settings
+              stage={stage}
+              page={page}
+              onPage={setPage}
+              onResumeSetup={() => setSetupOpen(true)}
+              renderEmpty={() => <Empty />}
+            />
+          )}
+        </div>
       </div>
-    </div>
+    </HarnessToastHost>
   );
 }
 

@@ -106,7 +106,11 @@ fn duplicate_admission_pause_gate_and_ended_claim_reconciliation_persist_across_
         );
 
         store.set_inbox_paused(&ws, &sid, true).unwrap();
+        assert!(store.is_inbox_paused(&ws, &sid).unwrap());
         assert!(store.claim_next_runnable(&ws, &sid).unwrap().is_none());
+        store.set_inbox_paused(&ws, &sid, false).unwrap();
+        assert!(!store.is_inbox_paused(&ws, &sid).unwrap());
+        store.set_inbox_paused(&ws, &sid, true).unwrap();
 
         let human = AdmittedTurnInput {
             mcp_server_ids: Vec::new(),

@@ -20,7 +20,7 @@ import { createCommandSessionHistoryFactory, type AuthContext } from '../src/lib
 import type { LoroDocumentManager } from '../src/lib/loro/doc';
 import { RoostDispatchIndex } from '../src/session/roost-dispatch-index';
 import { RoostHistoryGeneration } from '../src/session/roost-history-generation';
-import { loadRoostOwnerSeedLegacy } from '../src/session/roost-writer-identity';
+import { loadRoostOwnerLegacy } from '../src/session/roost-writer-identity';
 import {
   createSessionBackend,
   disposeSessionBackend,
@@ -87,11 +87,10 @@ it('reselects the latest row when metadata changes between the two owner request
 
 it('visibility changes, state programs, sparse aliases and reopen', async () => {
   let fixture = await nativeFixture();
-  const seed = await loadRoostOwnerSeedLegacy(join(nativeDirectory, 'history.db'));
-  const owner = Identity.fromSeed(seed).owner();
+  const { ownerId: owner } = await loadRoostOwnerLegacy(join(nativeDirectory, 'history.db'));
   const client = new RoostNativeClient({
     dbPath: join(nativeDirectory, 'history.db'),
-    seed,
+    owner,
     allowedOwners: [owner],
     maxQueuedRequests: 32,
     maxQueuedBytes: 8 * 1024 * 1024,
@@ -383,7 +382,9 @@ it.each(
     const entries =
       pauseAt === 'second-page'
         ? Array.from({ length: 42 }, (_, index) =>
-            index % 2 === 0 ? nativeUser(`close-user-${index}`) : nativeAssistant(`close-a-${index}`)
+            index % 2 === 0
+              ? nativeUser(`close-user-${index}`)
+              : nativeAssistant(`close-a-${index}`)
           )
         : [nativeUser('close-user'), nativeAssistant('close-assistant')];
     for (const entry of entries) await fixture.backend.appendHistoryTurn(entry);
@@ -623,11 +624,10 @@ it.each(['local', 'owner'] as const)(
       finished: true,
       items: [goal],
     });
-    const seed = await loadRoostOwnerSeedLegacy(join(nativeDirectory, 'history.db'));
-    const owner = Identity.fromSeed(seed).owner();
+    const { ownerId: owner } = await loadRoostOwnerLegacy(join(nativeDirectory, 'history.db'));
     const client = new RoostNativeClient({
       dbPath: join(nativeDirectory, 'history.db'),
-      seed,
+      owner,
       allowedOwners: [owner],
       maxQueuedRequests: 32,
       maxQueuedBytes: 8 * 1024 * 1024,
@@ -736,4 +736,26 @@ it('pages visible primary cursors consistently before and after sparse supersess
     expect(older.entries).toHaveLength(7);
     expect(older.entries.every((item) => item.primary.businessId !== 'p2-cursor-17')).toBe(true);
   }
+});
+
+it('persists and inspects coordinator threadRoots scalar through the Roost dispatch index', async () => {
+  const fixture = await nativeFixture();
+  const threadRoot = 'bubble:assistant:welcome:b-1';
+  await fixture.backend.appendHistoryTurn({
+    ...nativeUser('threaded-user-turn'),
+    threadRoots: threadRoot,
+  });
+  await fixture.backend.flushLocalWrites();
+
+  const directory = await fixture.backend.history.readDirectory(0, 10);
+  expect(directory).toHaveLength(1);
+  expect(directory[0]).toMatchObject({
+    state: 'ready',
+    turnId: 'threaded-user-turn',
+    scalars: {
+      id: 'threaded-user-turn',
+      role: 'user',
+      threadRoots: threadRoot,
+    },
+  });
 });

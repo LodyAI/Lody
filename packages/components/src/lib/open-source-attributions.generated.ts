@@ -3257,7 +3257,7 @@ export const OPEN_SOURCE_ATTRIBUTION_BUNDLE: OpenSourceAttributionBundle = {
       "homepage": "https://www.npmjs.com/package/@loro-dev/json-patch",
       "description": "Standalone Loro JSON Patch state engine, diff/apply/compact, dual codecs, and optional LoroDoc bridge.",
       "versions": [
-        "0.2.0-next.11"
+        "0.3.0"
       ]
     },
     {
@@ -3269,7 +3269,7 @@ export const OPEN_SOURCE_ATTRIBUTION_BUNDLE: OpenSourceAttributionBundle = {
       "homepage": "https://www.npmjs.com/package/@loro-dev/loro-repo-client",
       "description": "Slim Loro Repo TypeScript client built on @loro-dev/json-patch and monotonic txId causality.",
       "versions": [
-        "0.2.0-next.11"
+        "0.3.0"
       ]
     },
     {
@@ -3281,7 +3281,7 @@ export const OPEN_SOURCE_ATTRIBUTION_BUNDLE: OpenSourceAttributionBundle = {
       "homepage": "https://www.npmjs.com/package/@loro-dev/loro-repo-engine",
       "description": "The loro-repo engine, prebuilt as a Node-API addon. Source is not public (D3).",
       "versions": [
-        "0.2.0-next.11"
+        "0.3.0"
       ]
     },
     {
@@ -3293,7 +3293,7 @@ export const OPEN_SOURCE_ATTRIBUTION_BUNDLE: OpenSourceAttributionBundle = {
       "homepage": "https://www.npmjs.com/package/@loro-dev/loro-repo-engine-darwin-arm64",
       "description": "Prebuilt loro-repo engine for darwin-arm64.",
       "versions": [
-        "0.2.0-next.11"
+        "0.3.0"
       ]
     },
     {
@@ -3305,7 +3305,7 @@ export const OPEN_SOURCE_ATTRIBUTION_BUNDLE: OpenSourceAttributionBundle = {
       "homepage": "https://www.npmjs.com/package/@loro-dev/roost",
       "description": "Browser conversation history and sync for Loro Roost",
       "versions": [
-        "0.4.0"
+        "0.5.0"
       ]
     },
     {
@@ -3317,7 +3317,7 @@ export const OPEN_SOURCE_ATTRIBUTION_BUNDLE: OpenSourceAttributionBundle = {
       "homepage": "https://github.com/loro-dev/roost#readme",
       "description": "Experimental worker-owned Node-API bindings for Loro Roost",
       "versions": [
-        "0.4.0"
+        "0.5.0"
       ]
     },
     {
@@ -3329,7 +3329,7 @@ export const OPEN_SOURCE_ATTRIBUTION_BUNDLE: OpenSourceAttributionBundle = {
       "homepage": "https://github.com/loro-dev/roost#readme",
       "description": "Experimental worker-owned Node-API bindings for Loro Roost (darwin-arm64)",
       "versions": [
-        "0.4.0"
+        "0.5.0"
       ]
     },
     {

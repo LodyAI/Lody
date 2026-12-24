@@ -8,16 +8,17 @@ use lody_core::e2ee::EXECUTION_INTENT_MAX_LEDGER_POSITION;
 pub use lody_core::e2ee::account_id::{
     account_id_from_ledger_user_id, ledger_user_id_from_account_id,
 };
+use lody_core::e2ee::ledger_authority::LedgerAuthority;
 use lody_core::{
     ExecutionIntentSubject, ExecutionIntentV2, IntentKind, MachineSharingReadHeadReply,
-    MachineSharingScope, MachineSharingV4, canonical_intent_digest,
+    MachineSharingScope, MachineSharingV4,
 };
 use lody_ports::{
     MachineId, MachineSignTurnRequest, MachineSignedTurnIntent, PortError, PortErrorKind,
     PortResult, UserId, WorkspaceId,
 };
 use loro_e2ee_core::protocol::ledger::{
-    DeviceKind, DeviceStatus, LedgerStateSnapshot, LedgerTip, LedgerView, Role,
+    DeviceKind, DeviceStatus, LedgerStateSnapshot, LedgerView, Role,
 };
 use parking_lot::RwLock;
 use serde_json::{Value, json};
@@ -53,12 +54,20 @@ pub struct VerifiedLedgerSnapshot {
 }
 
 /// Supplies a fresh verified ledger and safety state for every trust operation.
+#[async_trait]
 pub trait VerifiedLedgerSnapshotSource: Send + Sync {
     /// Reads the current verified snapshot, or `None` when the workspace is not admitted.
     fn read_verified_snapshot(
         &self,
         workspace_id: &WorkspaceId,
     ) -> PortResult<Option<VerifiedLedgerSnapshot>>;
+
+    /// The record of latest ledger reads that limits how old remote authority may be.
+    fn ledger_authority(&self) -> Arc<LedgerAuthority>;
+
+    /// Reads the latest ledger from the server and records the outcome in
+    /// [`Self::ledger_authority`].
+    async fn read_latest_ledger(&self, workspace_id: &WorkspaceId);
 }
 
 /// Supplies locally protected secrets only after live ledger trust has been checked.
@@ -106,6 +115,11 @@ pub trait MachineSharingReadPort: Send + Sync {
     /// Returns the controller's latest authenticated server wall-clock epoch ms, if observed.
     fn authenticated_wall_clock_ms(&self) -> Option<u64> {
         None
+    }
+
+    /// Performs one authenticated ledger sync for `workspace_id`, matching TS `refreshLedger`.
+    async fn refresh_workspace_ledger(&self, _workspace_id: &WorkspaceId) -> PortResult<()> {
+        Ok(())
     }
 }
 
@@ -174,12 +188,14 @@ impl LedgerE2eeWorkspaceTrust {
             ));
         }
 
-        let mut local_device_id = None;
+        let mut local_device = None;
         for device in snapshot.devices.values() {
             if device.kind == DeviceKind::Machine
                 && device.machine_id.as_deref() == Some(self.local_machine_id.0.as_str())
                 && snapshot.members.contains_key(&device.membership_id)
-                && local_device_id.replace(device.device_id).is_some()
+                && local_device
+                    .replace((device.device_id, device.membership_id))
+                    .is_some()
             {
                 return Err(PortError::new(
                     PortErrorKind::Conflict,
@@ -187,7 +203,7 @@ impl LedgerE2eeWorkspaceTrust {
                 ));
             }
         }
-        let Some(local_device_id) = local_device_id else {
+        let Some((local_device_id, machine_membership_id)) = local_device else {
             return Err(PortError::auth_revoked(format!(
                 "e2ee_device_revoked: local machine '{}' is not active in the verified ledger",
                 self.local_machine_id.0
@@ -203,6 +219,7 @@ impl LedgerE2eeWorkspaceTrust {
             ledger: verified.ledger,
             snapshot,
             local_device_id,
+            machine_membership_id,
             generation: hex::encode(generation),
         }))
     }
@@ -226,7 +243,7 @@ impl LedgerE2eeWorkspaceTrust {
         }
         let context = self.require_context(&scope.workspace_id)?;
         if hex::encode(context.ledger.genesis()) != scope.genesis_hash
-            || hex::encode(context.snapshot.owner) != scope.owner_membership_id
+            || hex::encode(context.machine_membership_id) != scope.owner_membership_id
             || context.generation != scope.generation
         {
             return Err(PortError::new(
@@ -271,6 +288,8 @@ struct CurrentMachineContext {
     ledger: LedgerView,
     snapshot: LedgerStateSnapshot,
     local_device_id: [u8; 32],
+    /// The member who admitted this machine, and so owns it whoever owns the workspace.
+    machine_membership_id: [u8; 16],
     generation: String,
 }
 
@@ -286,7 +305,7 @@ impl E2eeWorkspaceTrustPort for LedgerE2eeWorkspaceTrust {
         Ok(Some(E2eeWorkspaceTrustState {
             workspace_id: workspace_id.clone(),
             genesis: context.ledger.genesis(),
-            owner_membership_id: hex::encode(context.snapshot.owner),
+            owner_membership_id: hex::encode(context.machine_membership_id),
             generation: context.generation,
             protocol_profile: *context.ledger.profile(),
         }))
@@ -306,31 +325,88 @@ impl E2eeWorkspaceTrustPort for LedgerE2eeWorkspaceTrust {
         resolve_device_from_context(&context, device_id).map(Some)
     }
 
+    fn resolve_device_transport_key_hex(
+        &self,
+        workspace_id: &WorkspaceId,
+        device_id: &[u8; 32],
+    ) -> PortResult<Option<String>> {
+        let Some(context) = self.current_context(workspace_id)? else {
+            return Ok(None);
+        };
+        Ok(context
+            .ledger
+            .active_device(device_id)
+            .map(|dev| hex::encode(dev.key_bundle.transport_public_key())))
+    }
+
     fn verify_ledger_position(
         &self,
         workspace_id: &WorkspaceId,
         ledger_position: u64,
         ledger_head: &[u8; 32],
     ) -> PortResult<bool> {
+        Ok(
+            self.classify_ledger_claim(workspace_id, ledger_position, ledger_head)?
+                != crate::e2ee_gateway::E2eeLedgerClaimStatus::Conflict,
+        )
+    }
+
+    fn classify_ledger_claim(
+        &self,
+        workspace_id: &WorkspaceId,
+        ledger_position: u64,
+        ledger_head: &[u8; 32],
+    ) -> PortResult<crate::e2ee_gateway::E2eeLedgerClaimStatus> {
         if ledger_position > EXECUTION_INTENT_MAX_LEDGER_POSITION {
-            return Ok(false);
+            return Ok(crate::e2ee_gateway::E2eeLedgerClaimStatus::Conflict);
         }
-        let Some(length) = ledger_position.checked_add(1) else {
-            return Ok(false);
-        };
         let Some(context) = self.current_context(workspace_id)? else {
-            return Ok(false);
+            return Ok(crate::e2ee_gateway::E2eeLedgerClaimStatus::Conflict);
         };
-        Ok(context.ledger.has_verified_tip(LedgerTip {
-            head: *ledger_head,
-            length,
-        }))
+        let classification = context
+            .ledger
+            .classify_ledger_claim(ledger_position, ledger_head);
+        Ok(match classification {
+            loro_e2ee_core::protocol::ledger::LedgerClaimClassification::Match { .. } => {
+                crate::e2ee_gateway::E2eeLedgerClaimStatus::Match
+            }
+            loro_e2ee_core::protocol::ledger::LedgerClaimClassification::Unknown { .. } => {
+                crate::e2ee_gateway::E2eeLedgerClaimStatus::Unknown
+            }
+            loro_e2ee_core::protocol::ledger::LedgerClaimClassification::Conflict { .. } => {
+                crate::e2ee_gateway::E2eeLedgerClaimStatus::Conflict
+            }
+        })
     }
 
     fn local_machine_device_id(&self, workspace_id: &WorkspaceId) -> PortResult<Option<[u8; 32]>> {
         Ok(self
             .current_context(workspace_id)?
             .map(|context| context.local_device_id))
+    }
+
+    fn resolve_member_role(
+        &self,
+        workspace_id: &WorkspaceId,
+        account_user_id: &str,
+    ) -> PortResult<Option<String>> {
+        let target_account = account_user_id.trim();
+        if target_account.is_empty() {
+            return Ok(None);
+        }
+        let Some(context) = self.current_context(workspace_id)? else {
+            return Ok(None);
+        };
+        let mut matched: Option<&'static str> = None;
+        for member in context.snapshot.members.values() {
+            if account_id_from_ledger_user_id(&member.user_id).as_deref() == Some(target_account) {
+                if matched.is_some() {
+                    return Ok(None);
+                }
+                matched = Some(member.role.as_str());
+            }
+        }
+        Ok(matched.map(ToOwned::to_owned))
     }
 
     fn rpc_secret_seed_for_key(
@@ -355,6 +431,12 @@ impl E2eeWorkspaceTrustPort for LedgerE2eeWorkspaceTrust {
         };
         self.keys
             .workspace_epoch_key(workspace_id, &context.local_device_id, epoch)
+    }
+
+    fn rotation_required(&self, workspace_id: &WorkspaceId) -> PortResult<bool> {
+        Ok(self
+            .current_context(workspace_id)?
+            .is_some_and(|context| context.snapshot.rotation_required))
     }
 
     async fn read_machine_sharing_head(
@@ -384,6 +466,69 @@ impl E2eeWorkspaceTrustPort for LedgerE2eeWorkspaceTrust {
         self.sharing_reader()
             .ok()
             .and_then(|reader| reader.authenticated_wall_clock_ms())
+    }
+
+    async fn refresh_ledger(&self, workspace_id: &WorkspaceId) -> PortResult<()> {
+        let Ok(reader) = self.sharing_reader() else {
+            return Ok(());
+        };
+        reader.refresh_workspace_ledger(workspace_id).await
+    }
+
+    fn is_device_guest(
+        &self,
+        workspace_id: &WorkspaceId,
+        device_id: &[u8; 32],
+    ) -> PortResult<bool> {
+        let Some(context) = self.current_context(workspace_id)? else {
+            return Ok(false);
+        };
+        let Some(device) = context.ledger.active_device(device_id) else {
+            return Ok(false);
+        };
+        Ok(context
+            .snapshot
+            .members
+            .get(&device.membership_id)
+            .is_some_and(|member| member.role == Role::Guest))
+    }
+
+    fn sign_machine_input(
+        &self,
+        workspace_id: &WorkspaceId,
+        target_machine_id: &MachineId,
+        session_id: &str,
+        user_turn_id: &str,
+        content_digest: [u8; 32],
+    ) -> PortResult<String> {
+        let (context, device, scalar) = self.p384_signing_material(workspace_id)?;
+        let subject = intent_subject(
+            workspace_id,
+            &context,
+            IntentKind::MachineDerived,
+            target_machine_id.0.clone(),
+            session_id.to_owned(),
+            user_turn_id.to_owned(),
+            content_digest,
+        );
+        let signature = subject.sign_with_p384_scalar(&scalar)?;
+        let record = ExecutionIntentV2::new(
+            IntentKind::MachineDerived,
+            context.local_device_id,
+            subject.ledger_position,
+            subject.ledger_head,
+            signature,
+        );
+        record.verify(&device.signing_public_key, &subject)?;
+        record.encode_base64url()
+    }
+
+    fn ledger_authority(&self) -> Option<Arc<LedgerAuthority>> {
+        Some(self.snapshots.ledger_authority())
+    }
+
+    async fn read_latest_ledger(&self, workspace_id: &WorkspaceId) {
+        self.snapshots.read_latest_ledger(workspace_id).await;
     }
 }
 
@@ -466,10 +611,22 @@ impl MachineExecutionIntentAuthority {
                 "e2ee_machine_input_target_mismatch: machine input must target this daemon",
             ));
         }
-        let digest = canonical_intent_digest(&json!({
-            "adapterId": request.adapter_id,
-            "promptText": request.prompt_text,
-        }))?;
+        let fallback_input;
+        let input_config = match request.input_config.as_ref() {
+            Some(cfg) => cfg,
+            None => {
+                fallback_input = json!({
+                    "prompt": request.prompt_text,
+                    "agentConfigId": request.adapter_id,
+                });
+                &fallback_input
+            }
+        };
+        let digest = crate::machine_input_intent::turn_execution_digest(
+            input_config,
+            request.derived_from.as_ref(),
+            request.schedule_run.as_ref(),
+        )?;
         let subject = intent_subject(
             &request.workspace_id,
             &context,
@@ -712,8 +869,8 @@ fn resolve_device_from_context(
                         .unwrap_or_else(|| hex::encode(member.user_id)),
                 ),
                 is_owner: device.kind == DeviceKind::Personal
-                    && device.membership_id == context.snapshot.owner
-                    && member.role == Role::Owner,
+                    && device.membership_id == context.machine_membership_id
+                    && member.role != Role::Guest,
                 is_recovery: device.kind == DeviceKind::Recovery,
                 revoked: false,
                 signing_public_key: device.key_bundle.signing_public_key().to_vec(),
@@ -924,6 +1081,16 @@ impl MemberDerivationQuota {
             store,
             provenance,
         }
+    }
+
+    /// Resolves a driving source turn to its verified human execution root through
+    /// [`ContinuationProvenancePort`], returning `Ok(None)` when the turn is not human-rooted.
+    pub(crate) fn resolve_human_root(
+        &self,
+        workspace_id: &WorkspaceId,
+        source: &ContinuationSourceTurn,
+    ) -> PortResult<Option<HumanExecutionRoot>> {
+        self.provenance.resolve_human_root(workspace_id, source)
     }
 
     /// Resolves and verifies a caller-supplied `rootTurnId` through [`ContinuationProvenancePort`].

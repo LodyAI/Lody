@@ -37,6 +37,8 @@ import { Route as WorkspaceNameAuthSessionsRouteImport } from './routes/$workspa
 import { Route as WorkspaceNameAuthSettingsRouteImport } from './routes/$workspaceName/_auth/settings';
 import { Route as WorkspaceNameAuthTodayRouteImport } from './routes/$workspaceName/_auth/today';
 import { Route as WorkspaceE2eeWorkspaceIdRouteImport } from './routes/workspace/e2ee/$workspaceId';
+import { Route as WorkspaceNameAuthBotsBotIdRouteImport } from './routes/$workspaceName/_auth/bots/$botId';
+import { Route as WorkspaceNameAuthBotsNewRouteImport } from './routes/$workspaceName/_auth/bots/new';
 import { Route as WorkspaceNameAuthSchedulesIndexRouteImport } from './routes/$workspaceName/_auth/schedules.index';
 import { Route as WorkspaceNameAuthSchedulesScheduleIdRouteImport } from './routes/$workspaceName/_auth/schedules.$scheduleId';
 import { Route as WorkspaceNameAuthSessionsSessionIdRouteImport } from './routes/$workspaceName/_auth/sessions/$sessionId';
@@ -75,6 +77,9 @@ const WorkspaceNameAuthSettingsAppearanceLazyRouteImport = createFileRoute(
 )();
 const WorkspaceNameAuthSettingsBillingLazyRouteImport = createFileRoute(
   '/$workspaceName/_auth/settings/billing'
+)();
+const WorkspaceNameAuthSettingsBotLazyRouteImport = createFileRoute(
+  '/$workspaceName/_auth/settings/bot'
 )();
 const WorkspaceNameAuthSettingsDataLazyRouteImport = createFileRoute(
   '/$workspaceName/_auth/settings/data'
@@ -266,6 +271,16 @@ const WorkspaceE2eeWorkspaceIdRoute = WorkspaceE2eeWorkspaceIdRouteImport.update
   path: '/workspace/e2ee/$workspaceId',
   getParentRoute: () => rootRouteImport,
 } as any);
+const WorkspaceNameAuthBotsBotIdRoute = WorkspaceNameAuthBotsBotIdRouteImport.update({
+  id: '/bots/$botId',
+  path: '/bots/$botId',
+  getParentRoute: () => WorkspaceNameAuthRoute,
+} as any);
+const WorkspaceNameAuthBotsNewRoute = WorkspaceNameAuthBotsNewRouteImport.update({
+  id: '/bots/new',
+  path: '/bots/new',
+  getParentRoute: () => WorkspaceNameAuthRoute,
+} as any);
 const WorkspaceNameAuthSchedulesIndexRoute = WorkspaceNameAuthSchedulesIndexRouteImport.update({
   id: '/',
   path: '/',
@@ -347,6 +362,13 @@ const WorkspaceNameAuthSettingsBillingLazyRoute =
   } as any).lazy(() =>
     import('./routes/$workspaceName/_auth/settings/billing.lazy').then((d) => d.Route)
   );
+const WorkspaceNameAuthSettingsBotLazyRoute = WorkspaceNameAuthSettingsBotLazyRouteImport.update({
+  id: '/bot',
+  path: '/bot',
+  getParentRoute: () => WorkspaceNameAuthSettingsRoute,
+} as any).lazy(() =>
+  import('./routes/$workspaceName/_auth/settings/bot.lazy').then((d) => d.Route)
+);
 const WorkspaceNameAuthSettingsDataLazyRoute = WorkspaceNameAuthSettingsDataLazyRouteImport.update({
   id: '/data',
   path: '/data',
@@ -550,6 +572,8 @@ export interface FileRoutesByFullPath {
   '/$workspaceName/today': typeof WorkspaceNameAuthTodayRoute;
   '/workspace/e2ee/$workspaceId': typeof WorkspaceE2eeWorkspaceIdRoute;
   '/$workspaceName/schedules': typeof WorkspaceNameAuthSchedulesLazyRouteWithChildren;
+  '/$workspaceName/bots/$botId': typeof WorkspaceNameAuthBotsBotIdRoute;
+  '/$workspaceName/bots/new': typeof WorkspaceNameAuthBotsNewRoute;
   '/$workspaceName/schedules/$scheduleId': typeof WorkspaceNameAuthSchedulesScheduleIdRoute;
   '/$workspaceName/sessions/$sessionId': typeof WorkspaceNameAuthSessionsSessionIdRoute;
   '/$workspaceName/settings/agent-config': typeof WorkspaceNameAuthSettingsAgentConfigRoute;
@@ -566,6 +590,7 @@ export interface FileRoutesByFullPath {
   '/$workspaceName/settings/ai-usage': typeof WorkspaceNameAuthSettingsAiUsageLazyRoute;
   '/$workspaceName/settings/appearance': typeof WorkspaceNameAuthSettingsAppearanceLazyRoute;
   '/$workspaceName/settings/billing': typeof WorkspaceNameAuthSettingsBillingLazyRoute;
+  '/$workspaceName/settings/bot': typeof WorkspaceNameAuthSettingsBotLazyRoute;
   '/$workspaceName/settings/data': typeof WorkspaceNameAuthSettingsDataLazyRoute;
   '/$workspaceName/settings/feedback': typeof WorkspaceNameAuthSettingsFeedbackLazyRoute;
   '/$workspaceName/settings/general': typeof WorkspaceNameAuthSettingsGeneralLazyRoute;
@@ -613,6 +638,8 @@ export interface FileRoutesByTo {
   '/$workspaceName/sessions': typeof WorkspaceNameAuthSessionsRouteWithChildren;
   '/$workspaceName/today': typeof WorkspaceNameAuthTodayRoute;
   '/workspace/e2ee/$workspaceId': typeof WorkspaceE2eeWorkspaceIdRoute;
+  '/$workspaceName/bots/$botId': typeof WorkspaceNameAuthBotsBotIdRoute;
+  '/$workspaceName/bots/new': typeof WorkspaceNameAuthBotsNewRoute;
   '/$workspaceName/schedules/$scheduleId': typeof WorkspaceNameAuthSchedulesScheduleIdRoute;
   '/$workspaceName/sessions/$sessionId': typeof WorkspaceNameAuthSessionsSessionIdRoute;
   '/$workspaceName/settings/agent-config': typeof WorkspaceNameAuthSettingsAgentConfigRoute;
@@ -629,6 +656,7 @@ export interface FileRoutesByTo {
   '/$workspaceName/settings/ai-usage': typeof WorkspaceNameAuthSettingsAiUsageLazyRoute;
   '/$workspaceName/settings/appearance': typeof WorkspaceNameAuthSettingsAppearanceLazyRoute;
   '/$workspaceName/settings/billing': typeof WorkspaceNameAuthSettingsBillingLazyRoute;
+  '/$workspaceName/settings/bot': typeof WorkspaceNameAuthSettingsBotLazyRoute;
   '/$workspaceName/settings/data': typeof WorkspaceNameAuthSettingsDataLazyRoute;
   '/$workspaceName/settings/feedback': typeof WorkspaceNameAuthSettingsFeedbackLazyRoute;
   '/$workspaceName/settings/general': typeof WorkspaceNameAuthSettingsGeneralLazyRoute;
@@ -681,6 +709,8 @@ export interface FileRoutesById {
   '/$workspaceName/_auth/today': typeof WorkspaceNameAuthTodayRoute;
   '/workspace/e2ee/$workspaceId': typeof WorkspaceE2eeWorkspaceIdRoute;
   '/$workspaceName/_auth/schedules': typeof WorkspaceNameAuthSchedulesLazyRouteWithChildren;
+  '/$workspaceName/_auth/bots/$botId': typeof WorkspaceNameAuthBotsBotIdRoute;
+  '/$workspaceName/_auth/bots/new': typeof WorkspaceNameAuthBotsNewRoute;
   '/$workspaceName/_auth/schedules/$scheduleId': typeof WorkspaceNameAuthSchedulesScheduleIdRoute;
   '/$workspaceName/_auth/sessions/$sessionId': typeof WorkspaceNameAuthSessionsSessionIdRoute;
   '/$workspaceName/_auth/settings/agent-config': typeof WorkspaceNameAuthSettingsAgentConfigRoute;
@@ -697,6 +727,7 @@ export interface FileRoutesById {
   '/$workspaceName/_auth/settings/ai-usage': typeof WorkspaceNameAuthSettingsAiUsageLazyRoute;
   '/$workspaceName/_auth/settings/appearance': typeof WorkspaceNameAuthSettingsAppearanceLazyRoute;
   '/$workspaceName/_auth/settings/billing': typeof WorkspaceNameAuthSettingsBillingLazyRoute;
+  '/$workspaceName/_auth/settings/bot': typeof WorkspaceNameAuthSettingsBotLazyRoute;
   '/$workspaceName/_auth/settings/data': typeof WorkspaceNameAuthSettingsDataLazyRoute;
   '/$workspaceName/_auth/settings/feedback': typeof WorkspaceNameAuthSettingsFeedbackLazyRoute;
   '/$workspaceName/_auth/settings/general': typeof WorkspaceNameAuthSettingsGeneralLazyRoute;
@@ -749,6 +780,8 @@ export interface FileRouteTypes {
     | '/$workspaceName/today'
     | '/workspace/e2ee/$workspaceId'
     | '/$workspaceName/schedules'
+    | '/$workspaceName/bots/$botId'
+    | '/$workspaceName/bots/new'
     | '/$workspaceName/schedules/$scheduleId'
     | '/$workspaceName/sessions/$sessionId'
     | '/$workspaceName/settings/agent-config'
@@ -765,6 +798,7 @@ export interface FileRouteTypes {
     | '/$workspaceName/settings/ai-usage'
     | '/$workspaceName/settings/appearance'
     | '/$workspaceName/settings/billing'
+    | '/$workspaceName/settings/bot'
     | '/$workspaceName/settings/data'
     | '/$workspaceName/settings/feedback'
     | '/$workspaceName/settings/general'
@@ -812,6 +846,8 @@ export interface FileRouteTypes {
     | '/$workspaceName/sessions'
     | '/$workspaceName/today'
     | '/workspace/e2ee/$workspaceId'
+    | '/$workspaceName/bots/$botId'
+    | '/$workspaceName/bots/new'
     | '/$workspaceName/schedules/$scheduleId'
     | '/$workspaceName/sessions/$sessionId'
     | '/$workspaceName/settings/agent-config'
@@ -828,6 +864,7 @@ export interface FileRouteTypes {
     | '/$workspaceName/settings/ai-usage'
     | '/$workspaceName/settings/appearance'
     | '/$workspaceName/settings/billing'
+    | '/$workspaceName/settings/bot'
     | '/$workspaceName/settings/data'
     | '/$workspaceName/settings/feedback'
     | '/$workspaceName/settings/general'
@@ -879,6 +916,8 @@ export interface FileRouteTypes {
     | '/$workspaceName/_auth/today'
     | '/workspace/e2ee/$workspaceId'
     | '/$workspaceName/_auth/schedules'
+    | '/$workspaceName/_auth/bots/$botId'
+    | '/$workspaceName/_auth/bots/new'
     | '/$workspaceName/_auth/schedules/$scheduleId'
     | '/$workspaceName/_auth/sessions/$sessionId'
     | '/$workspaceName/_auth/settings/agent-config'
@@ -895,6 +934,7 @@ export interface FileRouteTypes {
     | '/$workspaceName/_auth/settings/ai-usage'
     | '/$workspaceName/_auth/settings/appearance'
     | '/$workspaceName/_auth/settings/billing'
+    | '/$workspaceName/_auth/settings/bot'
     | '/$workspaceName/_auth/settings/data'
     | '/$workspaceName/_auth/settings/feedback'
     | '/$workspaceName/_auth/settings/general'
@@ -1144,6 +1184,20 @@ declare module '@tanstack/react-router' {
       preLoaderRoute: typeof WorkspaceE2eeWorkspaceIdRouteImport;
       parentRoute: typeof rootRouteImport;
     };
+    '/$workspaceName/_auth/bots/$botId': {
+      id: '/$workspaceName/_auth/bots/$botId';
+      path: '/bots/$botId';
+      fullPath: '/$workspaceName/bots/$botId';
+      preLoaderRoute: typeof WorkspaceNameAuthBotsBotIdRouteImport;
+      parentRoute: typeof WorkspaceNameAuthRoute;
+    };
+    '/$workspaceName/_auth/bots/new': {
+      id: '/$workspaceName/_auth/bots/new';
+      path: '/bots/new';
+      fullPath: '/$workspaceName/bots/new';
+      preLoaderRoute: typeof WorkspaceNameAuthBotsNewRouteImport;
+      parentRoute: typeof WorkspaceNameAuthRoute;
+    };
     '/$workspaceName/_auth/schedules/': {
       id: '/$workspaceName/_auth/schedules/';
       path: '/';
@@ -1226,6 +1280,13 @@ declare module '@tanstack/react-router' {
       path: '/billing';
       fullPath: '/$workspaceName/settings/billing';
       preLoaderRoute: typeof WorkspaceNameAuthSettingsBillingLazyRouteImport;
+      parentRoute: typeof WorkspaceNameAuthSettingsRoute;
+    };
+    '/$workspaceName/_auth/settings/bot': {
+      id: '/$workspaceName/_auth/settings/bot';
+      path: '/bot';
+      fullPath: '/$workspaceName/settings/bot';
+      preLoaderRoute: typeof WorkspaceNameAuthSettingsBotLazyRouteImport;
       parentRoute: typeof WorkspaceNameAuthSettingsRoute;
     };
     '/$workspaceName/_auth/settings/data': {
@@ -1426,6 +1487,7 @@ interface WorkspaceNameAuthSettingsRouteChildren {
   WorkspaceNameAuthSettingsAiUsageLazyRoute: typeof WorkspaceNameAuthSettingsAiUsageLazyRoute;
   WorkspaceNameAuthSettingsAppearanceLazyRoute: typeof WorkspaceNameAuthSettingsAppearanceLazyRoute;
   WorkspaceNameAuthSettingsBillingLazyRoute: typeof WorkspaceNameAuthSettingsBillingLazyRoute;
+  WorkspaceNameAuthSettingsBotLazyRoute: typeof WorkspaceNameAuthSettingsBotLazyRoute;
   WorkspaceNameAuthSettingsDataLazyRoute: typeof WorkspaceNameAuthSettingsDataLazyRoute;
   WorkspaceNameAuthSettingsFeedbackLazyRoute: typeof WorkspaceNameAuthSettingsFeedbackLazyRoute;
   WorkspaceNameAuthSettingsGeneralLazyRoute: typeof WorkspaceNameAuthSettingsGeneralLazyRoute;
@@ -1459,6 +1521,7 @@ const WorkspaceNameAuthSettingsRouteChildren: WorkspaceNameAuthSettingsRouteChil
   WorkspaceNameAuthSettingsAiUsageLazyRoute: WorkspaceNameAuthSettingsAiUsageLazyRoute,
   WorkspaceNameAuthSettingsAppearanceLazyRoute: WorkspaceNameAuthSettingsAppearanceLazyRoute,
   WorkspaceNameAuthSettingsBillingLazyRoute: WorkspaceNameAuthSettingsBillingLazyRoute,
+  WorkspaceNameAuthSettingsBotLazyRoute: WorkspaceNameAuthSettingsBotLazyRoute,
   WorkspaceNameAuthSettingsDataLazyRoute: WorkspaceNameAuthSettingsDataLazyRoute,
   WorkspaceNameAuthSettingsFeedbackLazyRoute: WorkspaceNameAuthSettingsFeedbackLazyRoute,
   WorkspaceNameAuthSettingsGeneralLazyRoute: WorkspaceNameAuthSettingsGeneralLazyRoute,
@@ -1505,6 +1568,8 @@ interface WorkspaceNameAuthRouteChildren {
   WorkspaceNameAuthSettingsRoute: typeof WorkspaceNameAuthSettingsRouteWithChildren;
   WorkspaceNameAuthTodayRoute: typeof WorkspaceNameAuthTodayRoute;
   WorkspaceNameAuthSchedulesLazyRoute: typeof WorkspaceNameAuthSchedulesLazyRouteWithChildren;
+  WorkspaceNameAuthBotsBotIdRoute: typeof WorkspaceNameAuthBotsBotIdRoute;
+  WorkspaceNameAuthBotsNewRoute: typeof WorkspaceNameAuthBotsNewRoute;
   WorkspaceNameAuthLocalMachineIdLocalProjectIdRoute: typeof WorkspaceNameAuthLocalMachineIdLocalProjectIdRoute;
   WorkspaceNameAuthPPluginIdScreenIdRoute: typeof WorkspaceNameAuthPPluginIdScreenIdRoute;
   WorkspaceNameAuthProjectsMachineIdProjectIdPPluginIdPageIdRoute: typeof WorkspaceNameAuthProjectsMachineIdProjectIdPPluginIdPageIdRoute;
@@ -1518,6 +1583,8 @@ const WorkspaceNameAuthRouteChildren: WorkspaceNameAuthRouteChildren = {
   WorkspaceNameAuthSettingsRoute: WorkspaceNameAuthSettingsRouteWithChildren,
   WorkspaceNameAuthTodayRoute: WorkspaceNameAuthTodayRoute,
   WorkspaceNameAuthSchedulesLazyRoute: WorkspaceNameAuthSchedulesLazyRouteWithChildren,
+  WorkspaceNameAuthBotsBotIdRoute: WorkspaceNameAuthBotsBotIdRoute,
+  WorkspaceNameAuthBotsNewRoute: WorkspaceNameAuthBotsNewRoute,
   WorkspaceNameAuthLocalMachineIdLocalProjectIdRoute:
     WorkspaceNameAuthLocalMachineIdLocalProjectIdRoute,
   WorkspaceNameAuthPPluginIdScreenIdRoute: WorkspaceNameAuthPPluginIdScreenIdRoute,

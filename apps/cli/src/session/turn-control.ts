@@ -51,6 +51,8 @@ export interface TurnHandle<T> {
   /** True only when `settle` was armed for the current `turnId` (cleared on steer `advanceTurn`). */
   readonly settleOnCompletion: boolean;
   readonly awaitStop: Effect.Effect<TurnStopReason>;
+  /** For pending RPCs owned by this turn. Stop does not interrupt the prompt owner. */
+  readonly stopSignal: AbortSignal;
   readonly awaitReleased: Effect.Effect<void>;
   readonly setPhase: (phase: ActiveTurnPhase) => Effect.Effect<boolean>;
   readonly advanceTurn: (nextTurnId: string) => Effect.Effect<boolean>;
@@ -146,6 +148,7 @@ export const makeTurnRegistry = <T>(): Effect.Effect<TurnRegistry<T>> =>
       }
 
       const stopReasonDeferred = yield* Deferred.make<TurnStopReason>();
+      const stopController = new AbortController();
       const releasedDeferred = yield* Deferred.make<void>();
       let currentTurnId = initialTurnId;
       let currentPhase: TurnPhase = 'preparing';
@@ -153,6 +156,12 @@ export const makeTurnRegistry = <T>(): Effect.Effect<TurnRegistry<T>> =>
       let pendingInputOverride: PendingInputCancellationPolicy | undefined;
       let settleOnCompletionTurnId: string | undefined;
       let payload!: T;
+
+      const recordStop = Effect.fnUntraced(function* (reason: TurnStopReason) {
+        recordedStopReason = reason;
+        stopController.abort();
+        yield* Deferred.succeed(stopReasonDeferred, reason);
+      });
 
       const signalReason = Effect.fnUntraced(function* (
         reason: TurnStopReason,
@@ -166,8 +175,7 @@ export const makeTurnRegistry = <T>(): Effect.Effect<TurnRegistry<T>> =>
         }
         const firstStop = recordedStopReason === undefined;
         if (firstStop) {
-          recordedStopReason = reason;
-          yield* Deferred.succeed(stopReasonDeferred, reason);
+          yield* recordStop(reason);
         }
         return {
           _tag: 'Signaled',
@@ -213,6 +221,7 @@ export const makeTurnRegistry = <T>(): Effect.Effect<TurnRegistry<T>> =>
           return settleOnCompletionTurnId === currentTurnId;
         },
         awaitStop: Deferred.await(stopReasonDeferred),
+        stopSignal: stopController.signal,
         awaitReleased: Deferred.await(releasedDeferred),
         setPhase: (phase) =>
           Effect.sync(() => {
@@ -247,8 +256,7 @@ export const makeTurnRegistry = <T>(): Effect.Effect<TurnRegistry<T>> =>
               _tag: 'DaemonShutdown',
               interruptedByProcessEnd,
             };
-            recordedStopReason = shutdownReason;
-            yield* Deferred.succeed(stopReasonDeferred, shutdownReason);
+            yield* recordStop(shutdownReason);
           } else {
             // Shutdown overrides an earlier promote policy without changing whether the user stopped it.
             pendingInputOverride = 'preserve';
@@ -264,8 +272,7 @@ export const makeTurnRegistry = <T>(): Effect.Effect<TurnRegistry<T>> =>
           if (currentPhase === 'released') return false;
           if (recordedStopReason !== undefined) return false;
           const stallReason: TurnStopReason = { _tag: 'InitStalled' };
-          recordedStopReason = stallReason;
-          yield* Deferred.succeed(stopReasonDeferred, stallReason);
+          yield* recordStop(stallReason);
           return true;
         }),
         release: Effect.fnUntraced(function* (): Effect.fn.Return<boolean> {

@@ -299,10 +299,31 @@ impl CloudCoordinator {
         });
 
         if input.verified_session_control {
-            if !matches!(input.method.as_str(), "session/cancel" | "session/steer")
-                || input.target_machine_id == self.ctx.machine_id
+            if !matches!(
+                input.method.as_str(),
+                "session/cancel" | "session/steer" | "session/withdraw-input"
+            ) || input.target_machine_id == self.ctx.machine_id
             {
                 return Ok(json!({ "ok": false, "error": "session_control_denied" }));
+            }
+            if input.method == "session/withdraw-input" {
+                let Some(req_sid) = input
+                    .params
+                    .get("requesterSessionId")
+                    .and_then(Value::as_str)
+                else {
+                    return Ok(json!({ "ok": false, "error": "session_control_denied" }));
+                };
+                let Ok(Some(author)) = self.ctx.sync_port.read_session_meta_entry(&ws, req_sid)
+                else {
+                    return Ok(json!({ "ok": false, "error": "session_control_denied" }));
+                };
+                if author.is_deleted
+                    || author.machine_id != self.ctx.machine_id
+                    || author.owner_user_id.as_deref() != Some(input.requester_user_id.as_str())
+                {
+                    return Ok(json!({ "ok": false, "error": "session_control_denied" }));
+                }
             }
             let Some(sid) = input.params.get("sessionId").and_then(Value::as_str) else {
                 return Ok(json!({ "ok": false, "error": "session_control_denied" }));
@@ -754,6 +775,7 @@ mod proxy_tests {
             ctx: RemoteSyncContext {
                 host_type: lody_ports::MachineHostType::User,
                 session_control: None,
+                on_workspace_access_revoked: None,
                 preview_control: None,
                 provider_check: None,
                 code_collab_rpc: None,
@@ -808,6 +830,7 @@ mod proxy_tests {
             known_cloud_workspaces: Mutex::new(BTreeMap::new()),
             e2ee_workspace_roles: Arc::new(parking_lot::RwLock::new(BTreeMap::new())),
             active_session_presence: Mutex::new(BTreeMap::new()),
+            on_working_presence_heartbeat: Arc::new(parking_lot::RwLock::new(None)),
             presence_states: Mutex::new(BTreeMap::new()),
             registration: crate::cloud_bridge::registration::CloudRegistrationTracker::default(),
             registration_wakeup_tx,
@@ -907,6 +930,7 @@ mod proxy_tests {
             ctx: RemoteSyncContext {
                 host_type: lody_ports::MachineHostType::User,
                 session_control: None,
+                on_workspace_access_revoked: None,
                 preview_control: None,
                 provider_check: None,
                 code_collab_rpc: None,
@@ -961,6 +985,7 @@ mod proxy_tests {
             known_cloud_workspaces: Mutex::new(BTreeMap::new()),
             e2ee_workspace_roles: Arc::new(parking_lot::RwLock::new(BTreeMap::new())),
             active_session_presence: Mutex::new(BTreeMap::new()),
+            on_working_presence_heartbeat: Arc::new(parking_lot::RwLock::new(None)),
             presence_states: Mutex::new(BTreeMap::new()),
             registration: crate::cloud_bridge::registration::CloudRegistrationTracker::default(),
             registration_wakeup_tx,
