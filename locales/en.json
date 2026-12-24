@@ -3430,7 +3430,7 @@
   "sessions.messageQueue.guide": "Steer the active response with this message",
   "sessions.messageQueue.guideAction": "Steer",
   "sessions.messageQueue.interruptAndSend": "Interrupt the active response and send this message",
-  "sessions.messageQueue.interruptAndSendAction": "Interrupt & send",
+  "sessions.messageQueue.interruptAndSendAction": "Send now",
   "sessions.messageQueue.interruptUnconfirmed": "Interrupt unconfirmed. Check the machine and retry if the message is still queued.",
   "sessions.messageQueue.sendAction": "Send",
   "sessions.messageQueue.attachmentOnly": "[Attachment]",
