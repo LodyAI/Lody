@@ -826,6 +826,41 @@ fn daemon_version() -> &'static str {
         .unwrap_or(env!("CARGO_PKG_VERSION"))
 }
 
+/// Makes the engine's cloud sync trust the CA bundle from `LODY_CA_BUNDLE` or
+/// `lody login --ca-bundle`.
+///
+/// The streams client reads extra roots only from the process environment, which safe Rust cannot
+/// change in place, so the daemon replaces itself once (same pid) with the variable set. The
+/// daemon a runner starts inherits it.
+#[cfg(all(unix, feature = "connected"))]
+fn relaunch_with_streams_ca(host_env: &HostEnv) -> Result<(), String> {
+    use std::os::unix::process::CommandExt;
+
+    const STREAMS_EXTRA_CA: &str = "LORO_STREAMS_EXTRA_CA_CERTS";
+    if host_env
+        .automation_command_env()
+        .contains_key(STREAMS_EXTRA_CA)
+    {
+        return Ok(());
+    }
+    // An unreadable profile is reported where the daemon loads it.
+    let Some(ca_bundle) = env_ca_bundle_path(host_env).or_else(|| {
+        lody_backend::load_server_profile(&host_env.data_dir)
+            .ok()
+            .flatten()?
+            .network
+            .custom_ca_bundle_path
+    }) else {
+        return Ok(());
+    };
+    let exe = std::env::current_exe().map_err(|err| format!("resolve current_exe: {err}"))?;
+    let err = std::process::Command::new(exe)
+        .args(std::env::args_os().skip(1))
+        .env(STREAMS_EXTRA_CA, ca_bundle)
+        .exec();
+    Err(format!("restart daemon with its CA bundle: {err}"))
+}
+
 fn main() -> ExitCode {
     let args: Vec<String> = std::env::args().skip(1).collect();
     let (cli_log_level, cli_args) = match doctor::extract_global_log_level(&args) {
@@ -879,6 +914,15 @@ fn main() -> ExitCode {
             return ExitCode::from(2);
         }
     };
+    #[cfg(all(unix, feature = "connected"))]
+    if matches!(
+        &plan,
+        Some(DispatchPlan::RunDaemonRunner { .. } | DispatchPlan::RunDaemonForeground { .. })
+    ) && let Err(err) = relaunch_with_streams_ca(&host_env)
+    {
+        eprintln!("{err}");
+        return ExitCode::FAILURE;
+    }
     lody_engine::configure_daemon_loro_memory_budget(
         host_env.loro_max_heap_mb,
         lody_runtime::machine_monitor::effective_host_memory_bytes(),
