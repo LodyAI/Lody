@@ -451,6 +451,52 @@ describe('encrypted workspace control page reading', () => {
     expect(notice()).toBeNull();
   });
 
+  it('reports a refused removal as a toast once the members page was left', async () => {
+    const before = history(vector.anchor);
+    const target = ledgerOverview(before).members.find((m) => m.role !== 'owner')!;
+    let refuse!: (error: Error) => void;
+    const remove = () => new Promise<void>((_, reject) => (refuse = reject));
+    container = document.createElement('div');
+    document.body.append(container);
+    root = createRoot(container);
+    act(() =>
+      root!.render(
+        withTestI18n(
+          <E2eeWorkspaceControlPage
+            workspaceId="w"
+            presentation="members"
+            history={before}
+            loading={false}
+            failure={null}
+            memberManagement={{ actorRole: 'owner', remove, setRole: async () => {} }}
+            diagnostics={() => '{}'}
+            onRepairLocal={vi.fn()}
+            onResetProgress={vi.fn()}
+            onLoadMore={vi.fn()}
+            onRefresh={vi.fn()}
+            onBack={vi.fn()}
+          />,
+          testI18n
+        )
+      )
+    );
+    const press = (selector: string) =>
+      act(async () => document.querySelector<HTMLElement>(selector)!.click());
+    await press(`[data-testid="e2ee-member-manage"][data-membership-id="${target.membershipId}"]`);
+    await press('[data-testid="e2ee-member-remove"]');
+    await press('[data-testid="e2ee-member-remove-confirm"]');
+    const reported = vi.spyOn(toastManager, 'add');
+    try {
+      act(() => root!.unmount());
+      root = null;
+      await act(async () => refuse(new Error('offline')));
+      expect(reported).toHaveBeenCalledTimes(1);
+      expect(String(reported.mock.calls[0]![0].title)).toContain('e2ee.members.');
+    } finally {
+      reported.mockRestore();
+    }
+  });
+
   it('hides the rotate checkbox and skips a second rotate() call when removalRotatesKey is true', async () => {
     const before = history(vector.anchor);
     const target = ledgerOverview(before).members.find((m) => m.role !== 'owner')!;

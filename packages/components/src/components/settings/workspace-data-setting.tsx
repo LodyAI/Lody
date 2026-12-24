@@ -1,5 +1,6 @@
 import { useState } from 'react';
 import { useTranslation } from 'react-i18next';
+import { usePageFailure } from '@/hooks/use-page-failure';
 import * as stylex from '@stylexjs/stylex';
 import { Button } from '@lody/ui/button';
 import { Spinner } from '@lody/ui/spinner';
@@ -158,6 +159,7 @@ export function WorkspaceDataSettingContent({
   const { t } = useTranslation();
   const [busy, setBusy] = useState<Busy>(null);
   const [error, setError] = useState<string | null>(null);
+  const reportFailure = usePageFailure();
   const [exported, setExported] = useState<{ file: string; rooms: number; gaps: number } | null>(
     null
   );
@@ -198,13 +200,24 @@ export function WorkspaceDataSettingContent({
           .map(([key, count]) => t(`settings.workspaceData.review.${key}`, { count }))
           .join(' · ');
 
+  const fail = (kind: Exclude<Busy, null>, message: string) =>
+    reportFailure(
+      () => setError(message),
+      t(
+        kind === 'export'
+          ? 'settings.workspaceData.export.label'
+          : 'settings.workspaceData.import.label'
+      ),
+      message
+    );
+
   const run = async (kind: Exclude<Busy, null>, work: () => Promise<void>) => {
     setBusy(kind);
     setError(null);
     try {
       await work();
     } catch (cause) {
-      setError(cause instanceof Error ? cause.message : String(cause));
+      fail(kind, cause instanceof Error ? cause.message : String(cause));
     } finally {
       setBusy(null);
     }
@@ -214,7 +227,7 @@ export function WorkspaceDataSettingContent({
     if (encrypted) return;
     void run('export', async () => {
       const result = await api.exportWorkspace({ workspaceId, workspaceName });
-      if (result.status === 'error') setError(describeError(result.message));
+      if (result.status === 'error') fail('export', describeError(result.message));
       if (result.status !== 'done') return;
       setExported({
         file: result.summary.file,
@@ -250,7 +263,7 @@ export function WorkspaceDataSettingContent({
     void run('import', async () => {
       const result = await api.importWorkspace({ workspaceId, token: review.token });
       if (result.status === 'error') {
-        setError(describeError(result.message));
+        fail('import', describeError(result.message));
         return;
       }
       const { result: counts, uploadPending } = result.outcome;

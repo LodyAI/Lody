@@ -1,5 +1,6 @@
 import { useRef, useState } from 'react';
 import { useTranslation } from 'react-i18next';
+import { usePageFailure } from '@/hooks/use-page-failure';
 import * as stylex from '@stylexjs/stylex';
 import type { E2eeWorkspaceRuntime } from '@lody/platform';
 import { Button } from '@lody/ui/button';
@@ -61,6 +62,7 @@ export function E2eeIdentityRecovery({
   const [confirm, setConfirm] = useState<'workspace' | 'account' | null>(null);
   const [busy, setBusy] = useState(false);
   const [failure, setFailure] = useState(false);
+  const reportFailure = usePageFailure();
   // An uncertain response retries the same reset, never archives a newer identity.
   const resetIds = useRef(new Map<string, string>());
   const code =
@@ -102,7 +104,7 @@ export function E2eeIdentityRecovery({
       resetIds.current.clear();
       onReset();
     } catch {
-      setFailure(true);
+      reportFailure(() => setFailure(true), t('e2ee.identity.resetFailed'));
     } finally {
       setBusy(false);
     }

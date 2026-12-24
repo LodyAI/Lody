@@ -197,7 +197,7 @@ function Glyph(props: { children: ReactNode; tone?: 'secure' | 'attention' }) {
 type ErrorAction = 'retry' | 'settings' | 'authorize';
 /** One card per failure: a conclusion, the reason with what is still safe, and the one
  * next step that does something. Restart and operator work have no button here. */
-function errorCard(error: unknown): { kind: string; action?: ErrorAction } {
+export function errorCard(error: unknown): { kind: string; action?: ErrorAction } {
   const cause = typeof error === 'string' ? new Error(error) : error;
   const code = requestFailureCode(cause);
   if (e2eeAccessLoss(cause) || code === 'e2ee_device_revoked' || code === 'e2ee_member_removed')
