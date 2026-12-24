@@ -586,17 +586,24 @@ const runIsolatedTitlePrompt = async (
             : computeTitleGenerationDefaults(
                 options.cliType,
                 options.agentType,
-                normalizeConfigOptions(sessionResponse.configOptions) ?? []
+                normalizeConfigOptions(sessionResponse.configOptions) ?? [],
+                { magpieGatewayUrl: options.magpieGatewayUrl }
               );
 
         if (configOptionValues) {
           if (client) {
+            const hasExplicitTitleConfig = Boolean(
+              configuredValues && Object.keys(configuredValues).length > 0
+            );
             await applyTitleConfigOptions({
               client,
               acpSessionId,
               sessionResponse,
               configOptionValues,
-              requireAvailable: options.cliType === 'builtin' && options.agentType === 'codex',
+              requireAvailable:
+                options.cliType === 'builtin' &&
+                options.agentType === 'codex' &&
+                (hasExplicitTitleConfig || !options.magpieGatewayUrl),
               signal: titleAbort.signal,
               logger: options.logger,
             });

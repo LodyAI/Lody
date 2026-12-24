@@ -1,7 +1,12 @@
 import { z } from 'zod';
 import { AgentAccountProfileSchema, resolveAgentAccountKind } from './agent-account-profile';
 import { AGENT_BRAND_IDS, resolveAgentBrandId } from './agent-brand';
-import { getManagedBuiltinRuntimeByAgentType, type AcpCapabilityCacheEntry } from './ai';
+import {
+  computePiExtensionsOverrideDigest,
+  extractSourceVersionPiExtensionsDigest,
+  getManagedBuiltinRuntimeByAgentType,
+  type AcpCapabilityCacheEntry,
+} from './ai';
 import { CodexAuthProfileSchema } from './codex-auth-profile';
 import type { AgentConfigId } from './ids';
 import {
@@ -325,9 +330,18 @@ export function acceptSharedAgentConfig(config: AgentConfigMeta): AgentConfigMet
     needsReview: _needsReview,
     accountKind: _accountKind,
     usesManagedRuntime: _usesManagedRuntime,
+    runtimeOverridesDigest: _runtimeOverridesDigest,
     ...rest
   } = config;
   const candidate: Record<string, unknown> = { ...rest, env: { ...config.env } };
+  if (rest.runtimeOverrides) {
+    const { overrideDigest: _overrideDigest, ...cleanOverrides } = rest.runtimeOverrides;
+    if (Object.keys(cleanOverrides).length > 0) {
+      candidate.runtimeOverrides = cleanOverrides;
+    } else {
+      delete candidate.runtimeOverrides;
+    }
+  }
   if (config.cliType !== 'custom') delete candidate.customAcp;
   for (;;) {
     const parsed = AgentConfigDraftSchema.safeParse(candidate);
@@ -348,6 +362,12 @@ const publishedConfig = (config: AgentConfigMeta): AgentConfigMeta => {
   const accountKind = resolveAgentAccountKind(config);
   const runtime =
     config.cliType === 'builtin' && getManagedBuiltinRuntimeByAgentType(config.agentType);
+  const piOverrideDigest =
+    config.cliType === 'builtin' && config.agentType === 'pi'
+      ? (config.runtimeOverrides?.overrideDigest ??
+        config.runtimeOverridesDigest ??
+        computePiExtensionsOverrideDigest(config.runtimeOverrides?.piExtensions))
+      : undefined;
   return {
     id: config.id,
     machineId: config.machineId,
@@ -360,6 +380,12 @@ const publishedConfig = (config: AgentConfigMeta): AgentConfigMeta => {
     ...(config.sessionDefaults ? { sessionDefaults: config.sessionDefaults } : {}),
     ...(brandId ? { brandId } : {}),
     ...(accountKind ? { accountKind } : {}),
+    ...(piOverrideDigest
+      ? {
+          runtimeOverrides: { overrideDigest: piOverrideDigest },
+          runtimeOverridesDigest: piOverrideDigest,
+        }
+      : {}),
     ...(runtime && !config.runtimeOverrides?.[runtime.pathKey]?.trim()
       ? { usesManagedRuntime: true }
       : {}),
@@ -367,8 +393,14 @@ const publishedConfig = (config: AgentConfigMeta): AgentConfigMeta => {
 };
 
 /** A source version may embed a command line or an override path; neither is display data. */
-const publishedSourceVersion = (sourceVersion: string): string =>
-  sourceVersion.startsWith('custom:') ? 'custom:' : sourceVersion.replace(/\+override:.*$/s, '');
+const publishedSourceVersion = (sourceVersion: string): string => {
+  if (sourceVersion.startsWith('custom:')) return 'custom:';
+  const piOverrideDigest = extractSourceVersionPiExtensionsDigest(sourceVersion);
+  const baseVersion = sourceVersion.replace(/\+override:.*$/s, '');
+  return piOverrideDigest
+    ? `${baseVersion}+override:${JSON.stringify({ overrideDigest: piOverrideDigest })}`
+    : baseVersion;
+};
 
 /** The row other members may see, or undefined when the family is not published at all. */
 export function projectMachineAgentRow(row: MachineFlockRow): MachineFlockRow | undefined {

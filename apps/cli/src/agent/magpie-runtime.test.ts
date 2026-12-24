@@ -314,4 +314,39 @@ describe('Magpie runtime preparation', () => {
     const oversized: typeof fetch = async () => new Response('x'.repeat(2 * 1024 * 1024 + 1));
     await expect(readMagpieModels(gateway, undefined, oversized)).rejects.toThrow('too large');
   });
+
+  it('sanitizes lone UTF-16 surrogates in vendor display names into valid TOML', async () => {
+    const directory = await root();
+    const surrogateCatalog: typeof fetch = async (input, init) =>
+      String(input).endsWith('/models')
+        ? Response.json({
+            data: [{ ...models[0], id: 'vendor/surrogate', display_name: 'Broken \uD83D emoji' }],
+          })
+        : fetcher(input, init);
+    const kimi = await prepareMagpieRuntime(
+      'kimi',
+      gateway,
+      undefined,
+      directory,
+      surrogateCatalog
+    );
+    const grok = await prepareMagpieRuntime(
+      'grok',
+      gateway,
+      undefined,
+      directory,
+      surrogateCatalog
+    );
+    const parsedKimi = parseToml(
+      await readFile(join(kimi.env.KIMI_CODE_HOME!, 'config.toml'), 'utf8')
+    );
+    const parsedGrok = parseToml(await readFile(join(grok.env.GROK_HOME!, 'config.toml'), 'utf8'));
+    expect(
+      (parsedKimi.models as Record<string, { display_name: string }>)['magpie/vendor/surrogate']
+        ?.display_name
+    ).toBe('Broken \uFFFD emoji');
+    expect(
+      (parsedGrok.model as Record<string, { name: string }>)['magpie/vendor/surrogate']?.name
+    ).toBe('Broken \uFFFD emoji');
+  });
 });

@@ -157,7 +157,12 @@ export function WorktreeCheckboxPill({
     </label>
   );
 
-  if (!disabledReason) return controlNode;
+  const tooltipMessage =
+    disabledReason ??
+    t(
+      'chat.workdir.worktreeEnabledTooltip',
+      'Runs this conversation in an isolated Git worktree branch without modifying your current checkout.'
+    );
 
   return (
     <Tooltip.Root>
@@ -166,7 +171,7 @@ export function WorktreeCheckboxPill({
         render={<span {...stylex.props(styles.tooltipTrigger)}>{controlNode}</span>}
       />
       <Tooltip.Content side="top">
-        <span {...stylex.props(styles.tooltipCopy)}>{disabledReason}</span>
+        <span {...stylex.props(styles.tooltipCopy)}>{tooltipMessage}</span>
       </Tooltip.Content>
     </Tooltip.Root>
   );

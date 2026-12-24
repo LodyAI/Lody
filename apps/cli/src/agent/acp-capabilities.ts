@@ -270,6 +270,7 @@ export async function fetchAcpCapabilities(
     cliType,
     agentType,
     runtimeOverrides,
+    magpieGatewayUrl: options.magpieGatewayUrl,
     env: probeEnv,
     userExplicitEnv: env,
     managedProfile: options.managedProfile,

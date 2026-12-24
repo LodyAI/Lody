@@ -223,12 +223,28 @@ async function pruneEmptyParents(destination: string, profileHome: string): Prom
   }
 }
 
+async function ensureNotSymlinkAncestors(profileHome: string, destination: string): Promise<void> {
+  const stopAt = resolve(profileHome);
+  const ancestors: string[] = [];
+  let cursor = dirname(destination);
+  while (cursor !== stopAt && isWithinDirectory(stopAt, cursor)) {
+    ancestors.push(cursor);
+    const parent = dirname(cursor);
+    if (parent === cursor) break;
+    cursor = parent;
+  }
+  for (const dirPath of ancestors.reverse()) {
+    await ensureNotSymlinkDir(dirPath);
+  }
+}
+
 async function removeManagedEntry(
   profileHome: string,
   markerPath: string,
   marker: SharedAssetMarker
 ): Promise<void> {
   const destination = resolveTargetInsideHome(profileHome, marker.targetRelPath);
+  await ensureNotSymlinkAncestors(profileHome, destination);
   const existing = await ifPresent(lstat(destination));
   if (existing && (await matchesManagedDestination(destination, existing, marker))) {
     await rm(destination, { force: true, recursive: existing.isDirectory() });
@@ -333,6 +349,9 @@ export async function syncAgentProfileSharedAssets(
   const profileDir = resolve(options.profileDir);
   await ensureNotSymlinkDir(profileDir);
   await ensureNotSymlinkDir(profileHome);
+  if (SHARED_ASSET_RULES[options.agentType].includeCodexSkillsDir) {
+    await ensureNotSymlinkDir(join(profileHome, 'skills'));
+  }
 
   const markersDir = join(profileDir, MARKERS_DIR_NAME);
   await ensureNotSymlinkDir(markersDir);
@@ -391,6 +410,7 @@ export async function syncAgentProfileSharedAssets(
 
   for (const entry of activeEntries.values()) {
     const destination = resolveTargetInsideHome(profileHome, entry.targetRelPath);
+    await ensureNotSymlinkAncestors(profileHome, destination);
     const markerPath = markerFilePath(markersDir, entry.targetRelPath);
     const markerRecord = existingMarkerByRelPath.get(entry.targetRelPath);
     const existing = await ifPresent(lstat(destination));

@@ -2148,6 +2148,7 @@ describe('daemon-hosted Session tools in the cloud composition', () => {
   });
 
   it('lists queued inputs and leaves them untouched when the target daemon cannot withdraw', async () => {
+    admitSharedMachineManagement();
     vi.spyOn(commandRuntime, 'getAuthContextOrThrow').mockImplementation(createAuth);
     vi.spyOn(sessionCommands, 'readSessionMachineAccess').mockResolvedValue({ allowed: true });
     vi.spyOn(manager, 'syncMetaOrThrow').mockResolvedValue();
@@ -2238,6 +2239,39 @@ describe('daemon-hosted Session tools in the cloud composition', () => {
     });
     expect(denied.isError).toBe(true);
     expect(asked).toHaveLength(1);
+
+    // An unauthorized collaborator is denied on both queue listing and cancellation.
+    const callAsIntruder = async (name: string, args: Record<string, unknown>) => {
+      const result = await runWithDaemonWorkspace(
+        {
+          ...daemon,
+          readAccess: () => ({ status: 'authorized', workspace }),
+          readInvocation: (id) => ({
+            type: 'session/active-invocation-context',
+            active: true,
+            sessionId: id,
+            requesterUserId: 'intruder-user',
+            sourceTurnId: 'intruder-turn',
+            inputConfig: { cliType: 'custom', agentType: 'claude' },
+          }),
+        },
+        () => executeDaemonSessionTool(context(), name, args)
+      );
+      return { isError: result.isError === true, text: result.content[0]?.text ?? '' };
+    };
+
+    const deniedList = await callAsIntruder('lody_session_queue', {
+      action: 'list',
+      sessionId: targetId,
+    });
+    expect(deniedList.isError).toBe(true);
+    expect(deniedList.text).toContain('SESSION_MANAGEMENT_DENIED');
+
+    const deniedCancel = await callAsIntruder('lody_session_cancel', {
+      sessionId: targetId,
+    });
+    expect(deniedCancel.isError).toBe(true);
+    expect(deniedCancel.text).toContain('SESSION_MANAGEMENT_DENIED');
   });
 
   it('binds daemon workspace resolution to the daemon identity and workspace', async () => {

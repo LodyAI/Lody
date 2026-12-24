@@ -5776,6 +5776,13 @@ const runSessionQueueTool = async (args: SessionQueueToolInput): Promise<unknown
     const session = await readCurrentSessionMeta(manager, sessionId);
     if (!session)
       throw await sessionResolver.buildNotFoundError(args.sessionId ?? requestedSessionId);
+    await assertSessionManagementAccess({
+      auth,
+      workspace,
+      manager,
+      sessionId,
+      delegatedRequester: { userId: requesterIdentity.userId },
+    });
     if (args.action === 'list')
       return await listQueuedSessionInputs(manager, session, ctx.sessionId, auth.machineId);
     // Act as the invoking Turn's user, never the daemon owner: a collaborator without
@@ -7724,6 +7731,7 @@ export function buildSessionToolServer(
         const workspace = await resolveWorkspaceOrThrow(auth, getMcpWorkspaceId(ctx));
         const rawSessionId = resolveMcpSessionId(args.sessionId, ctx);
         const requester = await resolveMcpToolRequesterIdentity(ctx, auth);
+        const delegatedRequester: DelegatedSessionRequester = { userId: requester.userId };
         const environment = getSessionCommandEnvironment();
         if (environment) {
           const sessionId = await createMcpBoundSessionResolver(
@@ -7732,6 +7740,13 @@ export function buildSessionToolServer(
             auth,
             requester
           ).resolve(rawSessionId);
+          await assertSessionManagementAccess({
+            auth,
+            workspace,
+            manager: environment.manager,
+            sessionId,
+            delegatedRequester,
+          });
           const session = await readCurrentSessionMeta(environment.manager, sessionId);
           if (!session || session.machineId !== auth.machineId)
             throw new Error('Session not found on this machine');
@@ -7744,6 +7759,13 @@ export function buildSessionToolServer(
             auth,
             requester
           ).resolve(rawSessionId);
+          await assertSessionManagementAccess({
+            auth,
+            workspace,
+            manager,
+            sessionId,
+            delegatedRequester,
+          });
           return jsonTextResult(
             await cancelSessionTurn({
               auth,
