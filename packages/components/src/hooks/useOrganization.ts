@@ -401,7 +401,7 @@ function useCloudOrganizationState(options?: UseOrganizationOptions) {
       (Boolean(ordinaryOrganizationsRefetching) ||
         sessionPending ||
         sessionRetrying ||
-        sessionOptimistic)) ||
+        (sessionOptimistic && !sessionError))) ||
     (directoryNeeded && encryptedWorkspaces === undefined && !directoryError);
   const selectedEncryptedId =
     selectedEncryptedWorkspace?.accountId === user?.id ? selectedEncryptedWorkspace?.id : null;

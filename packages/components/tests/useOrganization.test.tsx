@@ -144,6 +144,7 @@ function TestApp({
     isOptimistic: boolean;
     isPending: boolean;
     isRetrying: boolean;
+    error: Error | null;
   }>;
 }) {
   void renderVersion;
@@ -166,7 +167,7 @@ function TestApp({
             isOptimistic: sessionOverrides?.isOptimistic ?? false,
             isPending: sessionOverrides?.isPending ?? false,
             isRetrying: sessionOverrides?.isRetrying ?? false,
-            error: null,
+            error: sessionOverrides?.error ?? null,
             confirmedUnauthenticated: false,
           },
         },
@@ -961,6 +962,71 @@ describe('useOrganization list recovery', () => {
     expect(latestOrganizationState?.organizations?.map((org) => org.id)).toEqual([
       'workspace-ready',
     ]);
+  });
+
+  it('surfaces organizationsError when an optimistic session settles with a terminal sessionError', async () => {
+    const workspace = createOrganization('workspace-recovered', 'target-workspace', 'Target');
+    let data: TestOrganization[] | null = null;
+    let listError: Error | null = new Error('503 Service Unavailable');
+    let sessionOverrides: {
+      isOptimistic?: boolean;
+      error?: Error | null;
+    } = { isOptimistic: true, error: new Error('503 Service Unavailable') };
+    const store = createStore();
+    organizationMocks.authClient = {
+      ...(organizationMocks.authClient as object),
+      useListOrganizations: () => ({
+        data,
+        isPending: false,
+        isRefetching: false,
+        error: listError,
+        refetch: organizationMocks.refetchOrganizations,
+      }),
+    };
+
+    const renderWithSession = async () => {
+      if (!container) {
+        container = document.createElement('div');
+        document.body.appendChild(container);
+        root = createRoot(container);
+      }
+      await act(async () => {
+        root?.render(
+          createElement(TestApp, {
+            targetSlug: 'target-workspace',
+            renderVersion: 0,
+            store,
+            sessionOverrides,
+          })
+        );
+      });
+    };
+
+    await renderWithSession();
+    for (let i = 0; i < 6; i += 1) {
+      await act(async () => {
+        await vi.advanceTimersByTimeAsync(5_000);
+      });
+      await renderWithSession();
+    }
+
+    expect(latestOrganizationState?.organizationsLoading).toBe(false);
+    expect(latestOrganizationState?.organizationsError).toBeInstanceOf(Error);
+    expect(latestOrganizationState?.organizationsError?.message).toBe('503 Service Unavailable');
+
+    // Coming back online triggers the recovery listener and resolves the list.
+    data = [workspace];
+    listError = null;
+    sessionOverrides = { isOptimistic: false, error: null };
+    await act(async () => {
+      window.dispatchEvent(new Event('online'));
+      await vi.advanceTimersByTimeAsync(5_000);
+    });
+    await renderWithSession();
+    expect(latestOrganizationState?.organizations?.map((org) => org.id)).toEqual([
+      'workspace-recovered',
+    ]);
+    expect(latestOrganizationState?.organizationsError).toBeNull();
   });
 
   it('prevents a slow ordinary workspace switch from clobbering a newer encrypted workspace selection', async () => {
