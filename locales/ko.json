@@ -4987,6 +4987,7 @@
   "sidebar.status.focusEmptyDrop": "집중하려면 대화를 여기로 드래그하세요",
   "sidebar.status.later": "나중에",
   "sidebar.status.moveRefused": "이동되지 않았습니다: 관리할 수 없는 대화의 순서가 변경됩니다.",
+  "sidebar.status.placeholderParent": "실제 대화는 아직 정리되지 않았습니다",
   "sidebar.status.settled": "정리됨",
   "sidebar.section.markAllRead": "모두 읽음으로 표시",
   "sidebar.section.archiveOlder": "완료 후 {{days}}일이 지난 대화 보관",

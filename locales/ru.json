@@ -4992,6 +4992,7 @@
   "sidebar.status.focusEmptyDrop": "Перетащите чат сюда, чтобы добавить в «Фокус»",
   "sidebar.status.later": "Позже",
   "sidebar.status.moveRefused": "Ничего не перемещено: это изменило бы порядок чатов, которыми вы не можете управлять.",
+  "sidebar.status.placeholderParent": "Сам чат ещё не завершён",
   "sidebar.status.settled": "Готово",
   "sidebar.section.markAllRead": "Отметить всё как прочитанное",
   "sidebar.section.archiveOlder": "Архивировать чаты старше {{days}} дней",

@@ -622,6 +622,8 @@ export type SessionListRow = {
   isPinned?: boolean;
   snoozedUntil?: number;
   settledAt?: number;
+  /** Its parent places it: no Pin of its own. */
+  followsParent?: boolean;
   isWorktree?: boolean;
   externalHistoryProvider?: LocalProjectHistoryProvider | null;
   owner?: SessionListRowOwner | null;
@@ -1418,13 +1420,15 @@ const SessionGroupRow = memo(function SessionGroupRow({
       : baseOpenedByTreeSlot;
   const openedByOpener = openedByTreeSlot?.kind === 'opener' ? openedByTreeSlot : null;
   const canToggleOpenedSessions = openedByOpener !== null;
+  const canTogglePin = Boolean(onTogglePinSession) && !session.followsParent;
   const canMoveToSection =
+    !session.followsParent &&
     Boolean(pinSectionMenu) &&
     (!readOnly || (session.snoozedUntil == null && session.settledAt == null));
   const hasStandardMenuActions = Boolean(
     canRename ||
     canSetParent ||
-    onTogglePinSession ||
+    canTogglePin ||
     canMoveToSection ||
     canArchive ||
     canMarkUnread ||
@@ -1457,6 +1461,7 @@ const SessionGroupRow = memo(function SessionGroupRow({
         startSessionMentionDrag(event, {
           sessionId: session.sessionId,
           title: session.title,
+          placeable: !session.followsParent,
         });
         const groupEl =
           openedByTreeSlot?.kind !== 'child'
@@ -1816,11 +1821,11 @@ const SessionGroupRow = memo(function SessionGroupRow({
           opener={openedByOpener}
           goToOpenerLabel={contextMenuLabels.goToOpenerSession}
         />
-        {onTogglePinSession ? (
+        {canTogglePin ? (
           <ContextMenu.Item
             icon={session.isPinned ? PinOff : Pin}
             onClick={() => {
-              onTogglePinSession(session.sessionId, !session.isPinned);
+              onTogglePinSession?.(session.sessionId, !session.isPinned);
             }}
           >
             {session.isPinned ? contextMenuLabels.unpin : contextMenuLabels.pin}
@@ -1877,7 +1882,7 @@ const SessionGroupRow = memo(function SessionGroupRow({
           />
         ) : null}
         {(openedByOpener ||
-          onTogglePinSession ||
+          canTogglePin ||
           canMoveToSection ||
           canMarkUnread ||
           canRename ||
@@ -1931,7 +1936,7 @@ const SessionGroupRow = memo(function SessionGroupRow({
           </ContextMenu.Item>
         ) : null}
         {(openedByOpener ||
-          onTogglePinSession ||
+          canTogglePin ||
           canMoveToSection ||
           canMarkUnread ||
           canRename ||
@@ -1975,7 +1980,7 @@ const SessionGroupRow = memo(function SessionGroupRow({
         />
         <SessionWindowMenuItem sessionId={session.sessionId} />
         {(openedByOpener ||
-          onTogglePinSession ||
+          canTogglePin ||
           canMoveToSection ||
           canMarkUnread ||
           canRename ||

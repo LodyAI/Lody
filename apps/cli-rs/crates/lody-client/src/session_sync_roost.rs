@@ -1019,6 +1019,7 @@ mod tests {
                 open_failures: 1,
             }],
             last_error: None,
+            upload_failures: Vec::new(),
         };
         let dec = classify_blocked_sync_decision(
             &ws,
@@ -1077,6 +1078,7 @@ mod tests {
                 open_failures: 1,
             }],
             last_error: None,
+            upload_failures: Vec::new(),
         };
         let dec = classify_blocked_sync_decision(
             &ws,
@@ -1122,6 +1124,7 @@ mod tests {
                 open_failures: 0,
             }],
             last_error: None,
+            upload_failures: Vec::new(),
         };
         let dec = classify_blocked_sync_decision(
             &ws,
@@ -1171,6 +1174,7 @@ mod tests {
             sealed_outbox: 0,
             blocked_rooms: Vec::new(),
             last_error: Some("token expired".to_string()),
+            upload_failures: Vec::new(),
         };
         let dec =
             classify_blocked_sync_decision(&ws, &sid, &[status_auth], None, false, 1, true, false);
@@ -1210,6 +1214,7 @@ mod tests {
                 open_failures: 0,
             }],
             last_error: Some("other session blocked".to_string()),
+            upload_failures: Vec::new(),
         };
         assert_eq!(
             classify_blocked_sync_decision(
@@ -1242,6 +1247,7 @@ mod tests {
                 open_failures: 1,
             }],
             last_error: Some("HTTP 403 workspace write denied".to_string()),
+            upload_failures: Vec::new(),
         };
         assert!(matches!(
             classify_blocked_sync_decision(
@@ -1279,6 +1285,7 @@ mod tests {
                 open_failures: 0,
             }],
             last_error: Some("key rotation drain".to_string()),
+            upload_failures: Vec::new(),
         };
         assert!(matches!(
             classify_blocked_sync_decision(
@@ -1708,6 +1715,7 @@ mod tests {
             sealed_outbox: 0,
             blocked_rooms: vec![blocked_entry.clone()],
             last_error: Some("token_expired".to_string()),
+            upload_failures: Vec::new(),
         }];
         match classify_blocked_sync_decision(&ws, &sid, &auth_status, None, true, 1, false, false) {
             RoostBlockedSyncDecision::TransientRetrying {
@@ -1734,6 +1742,7 @@ mod tests {
             sealed_outbox: 0,
             blocked_rooms: vec![blocked_entry.clone()],
             last_error: Some("upstream_503".to_string()),
+            upload_failures: Vec::new(),
         }];
         match classify_blocked_sync_decision(
             &ws,
@@ -1767,6 +1776,7 @@ mod tests {
             sealed_outbox: 0,
             blocked_rooms: vec![blocked_entry],
             last_error: None,
+            upload_failures: Vec::new(),
         }];
         match classify_blocked_sync_decision(&ws, &sid, &healthy_guest, None, true, 1, false, false)
         {

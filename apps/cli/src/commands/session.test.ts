@@ -87,6 +87,7 @@ import {
   MachineOfflineError,
   readSessionLiveStatusesMany,
   parseCreateProjectSelection,
+  type CreateOptions,
   validateSessionCreateOptions,
   resolveSessionCommandRequesterUserId,
   resolveTurnDispatchConfigFromInputConfig,
@@ -3695,13 +3696,10 @@ describe('Focus orderKey placement during CLI session creation', () => {
     ]);
   });
 
-  it.each([
-    ['work', 'work'],
-    [undefined, undefined],
-  ])('copies only a named section from the opener (%s)', async (section, expected) => {
+  it('leaves the placement of a sub-conversation to its opener, whatever section that is in', async () => {
     const opener = makeSessionMeta('33333333-0000-4000-8000-000000000002', {
       isPinned: true,
-      pinSectionId: section,
+      pinSectionId: 'work',
     });
     const { manager } = await createFocusOrderFixture([opener]);
     const child = await prepareSessionInput(
@@ -3719,9 +3717,49 @@ describe('Focus orderKey placement during CLI session creation', () => {
       },
       { inheritSessionDefaults: false, mcpServerIds: [] }
     );
-    expect(child.meta.pinSectionId).toBe(expected);
-    expect(Boolean(child.meta.isPinned)).toBe(Boolean(expected));
+    expect(child.meta).not.toHaveProperty('isPinned');
+    expect(child.meta).not.toHaveProperty('pinSectionId');
     expect(child.meta.orderKey).toBeUndefined();
+  });
+
+  it('creates a top-level conversation from inside a session with --standalone', async () => {
+    const opener = makeSessionMeta('33333333-0000-4000-8000-000000000002', { orderKey: '800001' });
+    const { manager } = await createFocusOrderFixture([opener]);
+    const create = (options: Partial<CreateOptions>) =>
+      prepareSessionInput(
+        auth,
+        workspace,
+        manager,
+        'Independent work',
+        {
+          standalone: true,
+          currentSessionId: opener.id,
+          workspaceMetaPrewriteSatisfied: true,
+          cloudMachineWakeSatisfied: true,
+          bypassSessionQuota: true,
+          historyBackend: 'loro',
+          ...options,
+        },
+        { inheritSessionDefaults: false, mcpServerIds: [] }
+      );
+
+    const { meta } = await create({});
+    expect(meta.parentConversationId).toBeNull();
+    expect(meta.openedBySessionId).toBe(opener.id);
+    const { focus } = buildStatusViewLayout({
+      sessions: statusViewSessionsFromMetas([opener, meta]),
+      sections: [],
+      sectionsLoaded: true,
+      canManageSections: true,
+      nowMs: 1_800_000_002_000,
+    });
+    expect(focus.map((row) => [row.id, row.children.length])).toEqual([
+      [meta.id, 0],
+      [opener.id, 0],
+    ]);
+
+    await expect(create({ parent: opener.id })).rejects.toThrow('--standalone');
+    await expect(create({ useCurrentSessionAsParent: true })).rejects.toThrow('--standalone');
   });
 
   it('omits orderKey for opened-by sub-conversations, explicit parentConversationId children, and child Tabs', async () => {

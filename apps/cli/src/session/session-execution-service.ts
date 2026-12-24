@@ -2029,22 +2029,6 @@ export class SessionExecutionService {
     }
   }
 
-  private captureDuplicateDispatchPrevented(
-    sessionId: SessionId,
-    existingTurnId: string,
-    userTurnId: string | undefined
-  ): void {
-    captureCli(
-      'duplicate_dispatch_prevented',
-      {
-        ...this.baseSessionAnalyticsProps(sessionId),
-        existing_turn_id: existingTurnId,
-        ...(userTurnId ? { user_turn_id: userTurnId } : {}),
-      },
-      { tier: 'C' }
-    );
-  }
-
   getExecutionSnapshot(sessionId: SessionId): SessionExecutionSnapshot {
     const runtime = this.turnControl.get(sessionId)?.data;
     const activeTurnId = runtime?.turnId;
@@ -5548,7 +5532,6 @@ export class SessionExecutionService {
     const existingRuntime = this.turnControl.get(sessionId)?.data;
     if (existingRuntime) {
       releaseConflict();
-      this.captureDuplicateDispatchPrevented(sessionId, existingRuntime.turnId, userTurnId);
       this.deps.logger.warn(
         `[${sessionId}] Prevented duplicate visible turn dispatch while turn ${existingRuntime.turnId} is active`
       );
@@ -5689,7 +5672,6 @@ export class SessionExecutionService {
       if (!registered) {
         const activeTurnId = this.turnControl.get(sessionId)?.turnId ?? turnId;
         this.deps.clearConversationTurn(sessionId, turnId);
-        this.captureDuplicateDispatchPrevented(sessionId, activeTurnId, userTurnId);
         span.end({ outcome: 'duplicate', activeTurnId });
         return 'duplicate';
       }

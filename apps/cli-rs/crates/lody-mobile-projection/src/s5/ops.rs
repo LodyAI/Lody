@@ -4,9 +4,9 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
 use crate::catalog::{
-    Catalog, PinSection, Session, StatusViewContext, build_catalog_status_view,
+    Catalog, PinSection, Session, StatusViewContext, StatusViewRowTier, build_catalog_status_view,
     compare_fractional_indices, fractional_index_key_between, is_pin_order_key,
-    status_view_layout_contains, status_view_visible_child_ids,
+    status_view_layout_contains, status_view_layout_row, status_view_visible_child_ids,
 };
 
 // ---------------------------------------------------------------------------
@@ -1085,6 +1085,39 @@ pub fn order_key_between(prev: Option<&str>, next: Option<&str>) -> String {
     String::from_utf8_lossy(&out).into_owned()
 }
 
+/// Keys that put `session_id` at `to_index` of `peers`, by session id. Mirrors
+/// `planManualOrderMove`: unkeyed peers above the slot get keys, and peers below
+/// it are written only when they share the key above, which leaves no room.
+fn plan_manual_order_move(
+    peers: &[(&str, Option<String>)],
+    session_id: &str,
+    to_index: usize,
+) -> HashMap<String, String> {
+    let (above, below) = peers.split_at(to_index.min(peers.len()));
+    let mut keys = HashMap::new();
+    let mut lower: Option<String> = None;
+    for (id, key) in above {
+        if key.is_some() {
+            lower.clone_from(key);
+        } else {
+            let next = fractional_index_key_between(lower.as_deref(), None);
+            keys.insert((*id).to_string(), next.clone());
+            lower = Some(next);
+        }
+    }
+    let tied = match &lower {
+        Some(_) => below.iter().take_while(|peer| peer.1 == lower).count(),
+        None => 0,
+    };
+    let upper = below.get(tied).and_then(|peer| peer.1.as_deref());
+    for id in std::iter::once(session_id).chain(below[..tied].iter().map(|peer| peer.0)) {
+        let next = fractional_index_key_between(lower.as_deref(), upper);
+        keys.insert(id.to_string(), next.clone());
+        lower = Some(next);
+    }
+    keys
+}
+
 /// Pure statusView command planner generating Meta/Workspace Flock writes.
 pub fn plan_status_view_writes(
     sessions: &[Session],
@@ -1135,35 +1168,59 @@ pub fn plan_status_view_writes_with_scope(
         }
         ids
     };
+    let temp_catalog = Catalog {
+        sessions: sessions.to_vec(),
+        pin_sections: Some(pin_sections.to_vec()),
+        ..Catalog::default()
+    };
+    let view = build_catalog_status_view(
+        &temp_catalog,
+        &StatusViewContext {
+            now_ms: now_ms.max(0) as u64,
+            current_user_id,
+            sections_loaded: true,
+            can_manage_workspace: true,
+            can_prefer: true,
+            presence_entries: &[],
+        },
+    );
+    let layout_of = |session_id: &str| match scope {
+        Some(StatusViewCommandScope::Mine)
+            if status_view_layout_contains(&view.mine, session_id) =>
+        {
+            &view.mine
+        }
+        _ => &view.team,
+    };
     let visible_status_targets = |root_id: &str| -> Vec<String> {
-        let temp_catalog = Catalog {
-            sessions: sessions.to_vec(),
-            pin_sections: Some(pin_sections.to_vec()),
-            ..Catalog::default()
-        };
-        let sv = build_catalog_status_view(
-            &temp_catalog,
-            &StatusViewContext {
-                now_ms: now_ms.max(0) as u64,
-                current_user_id,
-                sections_loaded: true,
-                can_manage_workspace: true,
-                can_prefer: true,
-                presence_entries: &[],
-            },
-        );
-        let layout = match scope {
-            Some(StatusViewCommandScope::Mine)
-                if status_view_layout_contains(&sv.mine, root_id) =>
-            {
-                &sv.mine
-            }
-            _ => &sv.team,
-        };
         let mut ids = vec![root_id.to_string()];
-        ids.extend(status_view_visible_child_ids(layout, root_id));
+        ids.extend(status_view_visible_child_ids(layout_of(root_id), root_id));
         ids
     };
+    // The rows their parent places, and those of them that come along when it
+    // moves: a settled one stays in Settled.
+    let follows_parent = |root_id: &str, id: &str| {
+        status_view_layout_row(layout_of(root_id), id).is_some_and(|row| row.follows_parent)
+    };
+    let is_carried = |root_id: &str, id: &str| {
+        status_view_layout_row(layout_of(root_id), id)
+            .is_some_and(|row| row.follows_parent && row.tier != StatusViewRowTier::Settled)
+    };
+    let placed_by_parent = match command {
+        StatusViewCommand::MoveToFocus { session_id, .. }
+        | StatusViewCommand::Move {
+            session_id,
+            to: StatusViewMoveTarget::Focus {},
+            ..
+        } => is_carried(session_id, session_id),
+        StatusViewCommand::Snooze { session_id, .. }
+        | StatusViewCommand::SetPinned { session_id, .. }
+        | StatusViewCommand::Move { session_id, .. } => follows_parent(session_id, session_id),
+        _ => false,
+    };
+    if placed_by_parent {
+        return writes;
+    }
 
     let mut ordered_sections: Vec<&PinSection> = pin_sections.iter().collect();
     ordered_sections.sort_by(|a, b| {
@@ -1213,6 +1270,9 @@ pub fn plan_status_view_writes_with_scope(
                 vec![session_id.clone()]
             };
             for sid in targets {
+                if sid != *session_id && is_carried(session_id, &sid) {
+                    continue;
+                }
                 leave_section(&sid, &mut writes);
                 writes.push(PlannedStatusViewWrite::MetaField {
                     session_id: sid.clone(),
@@ -1263,6 +1323,9 @@ pub fn plan_status_view_writes_with_scope(
                 vec![session_id.clone()]
             };
             for sid in targets {
+                if sid != *session_id && is_carried(session_id, &sid) {
+                    continue;
+                }
                 leave_section(&sid, &mut writes);
                 let expired = by_id
                     .get(sid.as_str())
@@ -1303,7 +1366,11 @@ pub fn plan_status_view_writes_with_scope(
                 let mut default_pins: Vec<&Session> = sessions
                     .iter()
                     .filter(|s| {
-                        !s.archived && s.pinned && s.pin_section_id.is_none() && s.id != *session_id
+                        !s.archived
+                            && s.pinned
+                            && s.pin_section_id.is_none()
+                            && s.id != *session_id
+                            && !follows_parent(session_id, &s.id)
                     })
                     .collect();
                 default_pins.sort_by(|a, b| {
@@ -1330,48 +1397,50 @@ pub fn plan_status_view_writes_with_scope(
             before_id,
         } => match to {
             StatusViewMoveTarget::Focus {} => {
-                let mut focus_peers: Vec<&Session> = sessions
-                    .iter()
-                    .filter(|s| {
-                        !s.archived
-                            && s.parent_session_id.is_none()
-                            && !s.pinned
-                            && s.id != *session_id
-                            && s.snoozed_until
-                                .as_ref()
-                                .and_then(|n| n.as_i64())
-                                .is_none_or(|u| u <= now_ms)
-                            && s.settled_at
-                                .as_ref()
-                                .and_then(|n| n.as_i64())
-                                .is_none_or(|st| {
-                                    st <= s
-                                        .last_message_at
-                                        .as_ref()
-                                        .and_then(|n| n.as_i64())
-                                        .unwrap_or(0)
-                                })
-                    })
-                    .collect();
-                focus_peers.sort_by(|a, b| {
-                    match (a.order_key.as_deref(), b.order_key.as_deref()) {
-                        (Some(lk), Some(rk)) => {
-                            compare_fractional_indices(lk, rk).then_with(|| a.id.cmp(&b.id))
+                let layout = layout_of(session_id);
+                // A root without a key of its own sorts by its nearest ancestor's.
+                let order_key_of = |id: &str| -> Option<String> {
+                    let mut seen = HashSet::new();
+                    let mut cursor = Some(id);
+                    while let Some(at) = cursor.filter(|at| seen.insert(*at)) {
+                        status_view_layout_row(layout, at)?;
+                        let key = by_id.get(at)?.order_key.as_deref();
+                        if let Some(key) = key.filter(|key| is_pin_order_key(key)) {
+                            return Some(key.to_string());
                         }
-                        (Some(_), None) => std::cmp::Ordering::Less,
-                        (None, Some(_)) => std::cmp::Ordering::Greater,
-                        (None, None) => a.id.cmp(&b.id),
+                        cursor = view.parents.as_ref()?.get(at).map(String::as_str);
                     }
+                    None
+                };
+                let mut focus_peers: Vec<(&str, Option<String>)> = layout
+                    .focus
+                    .iter()
+                    .filter(|row| row.id != *session_id)
+                    .map(|row| (row.id.as_str(), order_key_of(&row.id)))
+                    .collect();
+                focus_peers.sort_by(|a, b| match (&a.1, &b.1) {
+                    (Some(lk), Some(rk)) => {
+                        compare_fractional_indices(lk, rk).then_with(|| a.0.cmp(b.0))
+                    }
+                    (Some(_), None) => std::cmp::Ordering::Less,
+                    (None, Some(_)) => std::cmp::Ordering::Greater,
+                    (None, None) => a.0.cmp(b.0),
                 });
                 let idx = before_id
                     .as_deref()
-                    .and_then(|bid| focus_peers.iter().position(|s| s.id == bid))
+                    .and_then(|bid| focus_peers.iter().position(|peer| peer.0 == bid))
                     .unwrap_or(focus_peers.len());
-                let prev_key = idx
-                    .checked_sub(1)
-                    .and_then(|i| focus_peers[i].order_key.as_deref());
-                let next_key = focus_peers.get(idx).and_then(|s| s.order_key.as_deref());
-                let new_key = order_key_between(prev_key, next_key);
+                let mut keys = plan_manual_order_move(&focus_peers, session_id, idx);
+                let new_key = keys.remove(session_id.as_str()).unwrap_or_default();
+                for (id, _) in &focus_peers {
+                    if let Some(key) = keys.remove(*id) {
+                        writes.push(PlannedStatusViewWrite::MetaField {
+                            session_id: (*id).to_string(),
+                            field: "orderKey".to_string(),
+                            value: json!(key),
+                        });
+                    }
+                }
 
                 writes.push(PlannedStatusViewWrite::MetaField {
                     session_id: session_id.clone(),
@@ -1413,6 +1482,7 @@ pub fn plan_status_view_writes_with_scope(
                             && s.pinned
                             && s.id != *session_id
                             && s.pin_section_id.as_deref() == section_id.as_deref()
+                            && !follows_parent(session_id, &s.id)
                     })
                     .collect();
                 peers.sort_by(
@@ -1520,6 +1590,7 @@ pub fn plan_status_view_writes_with_scope(
 #[cfg(test)]
 mod status_view_visible_targets_tests {
     use super::*;
+    use crate::catalog::{CatalogStatusView, StatusViewRow};
     use serde_json::Number;
 
     fn make_session(id: &str) -> Session {
@@ -1549,37 +1620,213 @@ mod status_view_visible_targets_tests {
             .collect()
     }
 
-    #[test]
-    fn pinned_parent_does_not_capture_an_active_or_settled_child() {
-        let mut parent = make_session("parent");
-        parent.pinned = true;
-        let mut child = make_session("child");
-        child.opened_by_session_id = Some(parent.id.clone());
-        let mut done = make_session("done");
-        done.opened_by_session_id = Some(parent.id.clone());
-        done.settled_at = Some(Number::from(1_800_000_000_000_i64));
+    const NOW: i64 = 1_700_000_000_000;
+
+    fn opened(id: &str, parent: &str) -> Session {
+        let mut session = make_session(id);
+        session.opened_by_session_id = Some(parent.to_string());
+        session
+    }
+
+    fn settled(mut session: Session) -> Session {
+        session.last_message_at = Some(Number::from(NOW - 1));
+        session.settled_at = Some(Number::from(NOW));
+        session
+    }
+
+    fn view_of(sessions: &[Session]) -> CatalogStatusView {
         let catalog = Catalog {
-            sessions: vec![parent, child, done],
+            sessions: sessions.to_vec(),
+            pin_sections: Some(vec![PinSection {
+                id: "work".to_string(),
+                name: "Work".to_string(),
+                order_key: "80".to_string(),
+            }]),
             ..Catalog::default()
         };
-        let view = build_catalog_status_view(
+        build_catalog_status_view(
             &catalog,
             &StatusViewContext {
-                now_ms: 1_800_000_000_001,
+                now_ms: NOW as u64,
                 current_user_id: None,
                 sections_loaded: true,
                 can_manage_workspace: true,
                 can_prefer: true,
                 presence_entries: &[],
             },
-        );
-        assert!(view.team.pinned[0].rows[0].children.is_empty());
-        assert_eq!(view.team.focus[0].id, "child");
-        assert_eq!(view.team.settled[0].id, "done");
+        )
+    }
+
+    fn ids(rows: &[StatusViewRow]) -> Vec<&str> {
+        rows.iter().map(|row| row.id.as_str()).collect()
+    }
+
+    fn plan(sessions: &[Session], command: Value) -> Vec<PlannedStatusViewWrite> {
+        let command = serde_json::from_value(command).expect("command fixture");
+        plan_status_view_writes(sessions, &command, NOW)
     }
 
     #[test]
-    fn settle_and_snooze_only_target_visible_same_partition_children() {
+    fn a_sub_conversation_follows_its_parent_unless_either_is_settled() {
+        let mut parent = make_session("parent");
+        parent.pinned = true;
+        parent.pin_section_id = Some("work".to_string());
+        // What the child stored for itself no longer places it.
+        let mut child = opened("child", "parent");
+        child.snoozed_until = Some(Number::from(NOW + 1_000));
+        let done = settled(opened("done", "parent"));
+
+        let view = view_of(&[parent.clone(), child.clone(), done]).team;
+        assert_eq!(ids(&view.pinned[1].rows), ["parent"]);
+        assert_eq!(ids(&view.pinned[1].rows[0].children), ["child"]);
+        assert!(view.pinned[1].rows[0].children[0].follows_parent);
+        assert_eq!(ids(&view.settled), ["done"]);
+
+        parent.pinned = false;
+        parent.pin_section_id = None;
+        parent.snoozed_until = Some(Number::from(NOW + 5_000));
+        let view = view_of(&[parent.clone(), child.clone()]).team;
+        assert_eq!(ids(&view.later[0].children), ["child"]);
+        assert_eq!(
+            view.later[0].children[0].snoozed_until,
+            view.later[0].snoozed_until
+        );
+
+        // An approval stands in Focus until it is answered.
+        let mut waiting = child.clone();
+        waiting.status = "requestPermission".to_string();
+        let view = view_of(&[parent.clone(), waiting]).team;
+        assert_eq!(ids(&view.focus), ["child"]);
+        assert!(view.focus[0].follows_parent);
+
+        parent.snoozed_until = None;
+        child.snoozed_until = None;
+        let view = view_of(&[settled(parent), child]).team;
+        assert_eq!(ids(&view.focus), ["child"]);
+        assert!(!view.focus[0].follows_parent);
+    }
+
+    #[test]
+    fn settled_children_of_an_unsettled_parent_stay_together_and_name_it() {
+        let done = |id: &str, parent: &str, ago: i64| {
+            let mut session = settled(opened(id, parent));
+            session.last_message_at = Some(Number::from(NOW - 100));
+            session.settled_at = Some(Number::from(NOW - ago));
+            session
+        };
+        let mut unrelated = done("unrelated", "", 2);
+        unrelated.opened_by_session_id = None;
+        let view = view_of(&[
+            make_session("parent"),
+            opened("open-child", "parent"),
+            done("newest", "parent", 1),
+            unrelated,
+            done("grandchild", "open-child", 3),
+        ])
+        .team;
+        let named: Vec<_> = view
+            .settled
+            .iter()
+            .map(|row| (row.id.as_str(), row.placeholder_parent_id.as_deref()))
+            .collect();
+        assert_eq!(
+            named,
+            [
+                ("newest", Some("parent")),
+                ("grandchild", Some("parent")),
+                ("unrelated", None),
+            ]
+        );
+    }
+
+    #[test]
+    fn a_child_left_by_a_settled_parent_sorts_where_the_parent_stood() {
+        let keyed = |id: &str, key: &str| {
+            let mut session = make_session(id);
+            session.order_key = Some(key.to_string());
+            session
+        };
+        let sessions = [
+            keyed("a-first", "40"),
+            settled(keyed("parent", "80")),
+            keyed("last", "C0"),
+            opened("z-child", "parent"),
+        ];
+        assert_eq!(
+            ids(&view_of(&sessions).team.focus),
+            ["a-first", "z-child", "last"]
+        );
+    }
+
+    #[test]
+    fn a_drop_between_children_that_share_a_key_separates_them() {
+        let mut parent = settled(make_session("parent"));
+        parent.order_key = Some("80".to_string());
+        let mut sessions = vec![
+            parent,
+            opened("child-1", "parent"),
+            opened("child-2", "parent"),
+            make_session("moved"),
+        ];
+        let writes = plan(
+            &sessions,
+            json!({"type": "move", "sessionId": "moved", "to": {"area": "focus"}, "beforeId": "child-2"}),
+        );
+        for write in writes {
+            if let PlannedStatusViewWrite::MetaField {
+                session_id,
+                field,
+                value,
+            } = write
+                && field == "orderKey"
+            {
+                let target = sessions.iter_mut().find(|s| s.id == session_id).unwrap();
+                target.order_key = value.as_str().map(ToOwned::to_owned);
+            }
+        }
+        assert_eq!(
+            ids(&view_of(&sessions).team.focus),
+            ["child-1", "moved", "child-2"]
+        );
+    }
+
+    #[test]
+    fn commands_leave_the_place_of_a_following_row_to_its_parent() {
+        let sessions = [
+            make_session("parent"),
+            opened("child", "parent"),
+            settled(opened("done", "parent")),
+        ];
+        for command in [
+            json!({"type": "snooze", "sessionId": "child", "until": NOW + 1_000, "includeOpened": false}),
+            json!({"type": "setPinned", "sessionId": "child", "pinned": true}),
+            json!({"type": "moveToFocus", "sessionId": "child", "includeOpened": false}),
+            json!({"type": "move", "sessionId": "child", "to": {"area": "focus"}, "beforeId": null}),
+            json!({"type": "move", "sessionId": "child", "to": {"area": "pinned", "sectionId": null}, "beforeId": null}),
+            json!({"type": "setPinned", "sessionId": "done", "pinned": true}),
+        ] {
+            assert_eq!(plan(&sessions, command.clone()), [], "{command}");
+        }
+        // Settling it, and restoring it to where its parent stands, still apply.
+        for (command, id) in [
+            (
+                json!({"type": "settle", "sessionId": "child", "includeOpened": false}),
+                "child",
+            ),
+            (
+                json!({"type": "moveToFocus", "sessionId": "done", "includeOpened": false}),
+                "done",
+            ),
+        ] {
+            assert_eq!(
+                written_session_ids(&plan(&sessions, command)),
+                HashSet::from([id.to_string()])
+            );
+        }
+    }
+
+    #[test]
+    fn settle_writes_every_visible_child_and_later_writes_only_the_parent() {
         let now_ms = 1_700_000_000_000_i64;
         let mut root = make_session("root");
         root.user_id = Some("u1".to_string());
@@ -1611,7 +1858,7 @@ mod status_view_visible_targets_tests {
             settled_child,
         ];
 
-        // In Mine scope, only root + own focus-child are visible in Focus.
+        // In Mine scope, root and its own unsettled children are visible.
         let settle_mine = plan_status_view_writes_with_scope(
             &sessions,
             &[],
@@ -1625,10 +1872,14 @@ mod status_view_visible_targets_tests {
         );
         assert_eq!(
             written_session_ids(&settle_mine),
-            HashSet::from(["root".to_string(), "focus-child".to_string()])
+            HashSet::from([
+                "root".to_string(),
+                "focus-child".to_string(),
+                "later-child".to_string(),
+            ])
         );
 
-        // In Team scope, both own and teammate Focus children are visible, while Later/Settled stay untouched.
+        // The children follow the root into Later, a teammate's included.
         let snooze_team = plan_status_view_writes_with_scope(
             &sessions,
             &[],
@@ -1643,11 +1894,7 @@ mod status_view_visible_targets_tests {
         );
         assert_eq!(
             written_session_ids(&snooze_team),
-            HashSet::from([
-                "root".to_string(),
-                "focus-child".to_string(),
-                "teammate-focus-child".to_string(),
-            ])
+            HashSet::from(["root".to_string()])
         );
     }
 }

@@ -48,6 +48,7 @@ Key flags on `create` / `chat`:
 
 - `--agent-config <idOrName>` or `--agent-role <idOrName>` (a Role's machine, provider, and run settings take precedence over individual overrides).
 - `--repo <owner/repo>` or `--local-project <id|name|path>` (mutually exclusive); add `--worktree` for an isolated local Git worktree and `--branch <name>` for a starting branch.
+- `--standalone` on `create`: when an Agent runs the command inside a session, create a top-level session instead of a child of that session.
 - `--mode <id>`, `--model <id>`, `--mcp-server-ids <json>` (`[]` disables all), repeatable `--env KEY=VALUE`.
 - Prompt input from positional text, `--prompt`, `--prompt-file <path|->`, or stdin.
 - Repeatable `--attach <path>`: reads local files before sending (up to **8 non-empty files**, **100 MiB each**; supported images within the image limit keep visual input).

@@ -82,6 +82,7 @@ import {
   getServerNow,
   normalizeUnreadMessageAt,
   statusViewActivityAt,
+  statusViewFollowers,
   statusViewPinnedIds,
   type StatusViewCommand,
   type StatusViewLayoutInput,
@@ -681,6 +682,20 @@ function withoutSectionFlag<T extends { isPinned?: boolean }>(row: T): T {
   return row.isPinned ? { ...row, isPinned: false } : row;
 }
 
+const followingRows = new WeakMap<object, object>();
+/**
+ * A row as its parent places it: without the pin and Later its own metadata may
+ * still hold. One object per source row, so memoized rows keep their identity.
+ */
+function followingRow<T extends { isPinned?: boolean; followsParent?: boolean }>(row: T): T {
+  const known = followingRows.get(row);
+  if (known) return known as T;
+  const following: T = { ...row, isPinned: false, followsParent: true };
+  if ('snoozedUntil' in following) Object.assign(following, { snoozedUntil: null });
+  followingRows.set(row, following);
+  return following;
+}
+
 const getSessionListRowId = (row: SessionListRow) => row.sessionId;
 const EMPTY_SESSION_SHARING_BY_ID: ReadonlyMap<string, SessionSharingState> = new Map();
 
@@ -790,6 +805,8 @@ type LocalProjectSessionItemProps = {
   foldedChildrenActivity?: SidebarGroupActivity | null;
   onTogglePinned?: (sessionId: string, nextPinned: boolean) => void;
   pinSectionMenu?: SidebarPinSectionMenu;
+  /** Its parent places it: no Pin of its own. */
+  followsParent?: boolean;
   onCopyUrl?: (sessionId: string) => void;
   onShareWithTeam?: (sessionId: string) => void;
   /**
@@ -834,6 +851,7 @@ const LocalProjectSessionItem = memo(function LocalProjectSessionItem({
   foldedChildrenActivity,
   onTogglePinned,
   pinSectionMenu,
+  followsParent = false,
   onCopyUrl,
   onShareWithTeam,
   openerSessionId,
@@ -889,8 +907,9 @@ const LocalProjectSessionItem = memo(function LocalProjectSessionItem({
   const openParentPicker = useOpenParentConversationPicker();
   const canRename = !readOnly && typeof onRename === 'function';
   const canSetParent = !readOnly && typeof onSetParentConversation === 'function';
-  const canTogglePinned = typeof onTogglePinned === 'function';
+  const canTogglePinned = !followsParent && typeof onTogglePinned === 'function';
   const canMoveToSection =
+    !followsParent &&
     Boolean(pinSectionMenu) &&
     (!readOnly || (session.snoozedUntil == null && session.settledAt == null));
   const canCopyUrl = typeof onCopyUrl === 'function';
@@ -961,7 +980,9 @@ const LocalProjectSessionItem = memo(function LocalProjectSessionItem({
       data-menu-open={rowMenuOpen ? '' : undefined}
       // Drag a conversation onto a chat surface to mention it there.
       draggable
-      onDragStart={(event) => startSessionMentionDrag(event, { sessionId: session.id, title })}
+      onDragStart={(event) =>
+        startSessionMentionDrag(event, { sessionId: session.id, title, placeable: !followsParent })
+      }
       className={cn(
         'group',
         stylex.props(
@@ -1363,6 +1384,8 @@ export type LocalProjectItemProps = {
   ) => void | Promise<void>;
   onToggleSessionPinned?: (sessionId: string, nextPinned: boolean) => void;
   pinSectionMenu?: SidebarPinSectionMenu;
+  /** Conversations their parent places; they offer no Pin of their own. */
+  followingSessionIds?: ReadonlySet<string>;
   onCopySessionUrl?: (sessionId: string) => void;
   onShareSessionWithTeam?: (sessionId: string) => void;
   sessionSharingById?: ReadonlyMap<string, SessionSharingState>;
@@ -1465,6 +1488,7 @@ export const LocalProjectItem = memo(function LocalProjectItem({
   onSetSessionParentConversation,
   onToggleSessionPinned,
   pinSectionMenu,
+  followingSessionIds,
   onCopySessionUrl,
   onShareSessionWithTeam,
   sessionSharingById = EMPTY_SESSION_SHARING_BY_ID,
@@ -1934,6 +1958,7 @@ export const LocalProjectItem = memo(function LocalProjectItem({
                   onRename={onRenameSession}
                   onSetParentConversation={onSetSessionParentConversation}
                   currentParentId={resolveSidebarLogicalParentRowId(session, parentLookup)}
+                  followsParent={followingSessionIds?.has(session.id) === true}
                   onTogglePinned={onToggleSessionPinned}
                   pinSectionMenu={pinSectionMenu}
                   onCopyUrl={onCopySessionUrl}
@@ -3654,9 +3679,22 @@ export function LoroAppSidebar({
     () => statusViewPinnedIds(statusViewSessions, statusViewInput),
     [statusViewSessions, statusViewInput]
   );
+  // Keyed by content: the input is rebuilt on every row update.
+  const followingKey = useMemo(
+    () =>
+      JSON.stringify([...statusViewFollowers(statusViewSessions, statusClockMs).following].sort()),
+    [statusViewSessions, statusClockMs]
+  );
+  const followingSessionIds = useMemo<ReadonlySet<string>>(
+    () => new Set(JSON.parse(followingKey) as string[]),
+    [followingKey]
+  );
   const pinnedItems = useMemo(
-    () => sortUpdatedItems(allSidebarItems.filter((item) => pinnedSessionIds.has(item.id))),
-    [allSidebarItems, pinnedSessionIds]
+    () =>
+      sortUpdatedItems(allSidebarItems.filter((item) => pinnedSessionIds.has(item.id))).map(
+        (item) => (followingSessionIds.has(item.id) ? followingRow(item) : item)
+      ),
+    [allSidebarItems, followingSessionIds, pinnedSessionIds]
   );
   const statusLayout = useMemo(() => buildStatusViewLayout(statusViewInput), [statusViewInput]);
   const statusNextChangeAt = statusLayout.nextChangeAt;
@@ -3678,7 +3716,7 @@ export function LoroAppSidebar({
         name: entry.name ?? '',
         items: flattenStatusViewRows(entry.rows).flatMap((row) => {
           const item = sidebarItemById.get(row.id);
-          return item ? [item] : [];
+          return item ? [row.followsParent ? followingRow(item) : item] : [];
         }),
       })),
     [statusLayout, sidebarItemById]
@@ -3731,13 +3769,7 @@ export function LoroAppSidebar({
           type: 'move',
           sessionId: itemId,
           to: { area: 'pinned', sectionId },
-          beforeId: pinnedDropBeforeId(
-            statusLayoutRef.current,
-            statusViewInputRef.current.sessions,
-            sectionId,
-            itemId,
-            toIndex
-          ),
+          beforeId: pinnedDropBeforeId(statusLayoutRef.current, sectionId, itemId, toIndex),
         }).catch(reportStatusViewError);
       },
       onMoveSection: (sectionId, toIndex) => {
@@ -3869,8 +3901,13 @@ export function LoroAppSidebar({
   ]);
 
   const updatedItems = useMemo(
-    () => allSidebarItems.filter((item) => !pinnedSessionIds.has(item.id)).map(withoutSectionFlag),
-    [allSidebarItems, pinnedSessionIds]
+    () =>
+      allSidebarItems
+        .filter((item) => !pinnedSessionIds.has(item.id))
+        .map((item) =>
+          followingSessionIds.has(item.id) ? followingRow(item) : withoutSectionFlag(item)
+        ),
+    [allSidebarItems, followingSessionIds, pinnedSessionIds]
   );
 
   // Every organize mode renders the layout's tiers: the Status view as is, the
@@ -3880,8 +3917,14 @@ export function LoroAppSidebar({
       focus: statusLayout.focus,
       later: statusLayout.later,
       settled: statusLayout.settled,
+      placeholderParents: new Map(
+        statusLayout.settled.flatMap(({ placeholderParentId }) => {
+          const parent = placeholderParentId ? sidebarItemById.get(placeholderParentId) : undefined;
+          return parent ? [[parent.id, parent] as const] : [];
+        })
+      ),
     }),
-    [statusLayout]
+    [statusLayout, sidebarItemById]
   );
   const settledRows = useMemo(() => flattenStatusViewRows(statusLayout.settled), [statusLayout]);
   const archivableSettledIds = useLatestRef(
@@ -3961,22 +4004,28 @@ export function LoroAppSidebar({
     () =>
       projectGroupTasks
         .filter((task) => !workspaceExcludedIds.has(task.sessionId))
-        .map(withoutSectionFlag),
-    [projectGroupTasks, workspaceExcludedIds]
+        .map((task) =>
+          followingSessionIds.has(task.sessionId) ? followingRow(task) : withoutSectionFlag(task)
+        ),
+    [projectGroupTasks, followingSessionIds, workspaceExcludedIds]
   );
   const naturalWorkspaceChatSessions = useMemo(
     () =>
       chatSessions
         .filter((task) => !workspaceExcludedIds.has(task.sessionId))
-        .map(withoutSectionFlag),
-    [chatSessions, workspaceExcludedIds]
+        .map((task) =>
+          followingSessionIds.has(task.sessionId) ? followingRow(task) : withoutSectionFlag(task)
+        ),
+    [chatSessions, followingSessionIds, workspaceExcludedIds]
   );
   const naturalWorkspaceRepoSessions = useMemo(
     () =>
       repoSessions
         .filter((task) => !workspaceExcludedIds.has(task.sessionId))
-        .map(withoutSectionFlag),
-    [repoSessions, workspaceExcludedIds]
+        .map((task) =>
+          followingSessionIds.has(task.sessionId) ? followingRow(task) : withoutSectionFlag(task)
+        ),
+    [repoSessions, followingSessionIds, workspaceExcludedIds]
   );
   const naturalWorkspaceLocalProjectSessionsByKey = useMemo(() => {
     const map = new Map<string, SessionMeta[]>();
@@ -4921,6 +4970,7 @@ export function LoroAppSidebar({
                               onSetSessionParentConversation={handleSetSessionParentConversation}
                               onToggleSessionPinned={handleTogglePinSession}
                               pinSectionMenu={workspacePinSectionMenu}
+                              followingSessionIds={followingSessionIds}
                               onCopySessionUrl={handleCopySessionUrl}
                               onShareSessionWithTeam={handleRequestShareSession}
                               sessionSharingById={sidebarRowSharingById}
