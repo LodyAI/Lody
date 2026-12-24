@@ -10,11 +10,11 @@ use loro_repo_engine::crypto::{
     pack_sealed_upload, prepare_seal_request, unpack_open_request, unwrap_opened_plaintext,
 };
 use loro_repo_engine::{
-    ContentProtector, EncryptionPolicy, PayloadKind, ProtectFailureKind, RepoError, RoomKey,
-    RoomKind,
+    ClientRequest, ContentProtector, EncryptionPolicy, PayloadKind, ProtectFailureKind, RepoError,
+    RoomKey, RoomKind,
 };
 use serde_json::json;
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::future::Future;
 use std::pin::Pin;
 use std::sync::Arc;
@@ -1027,4 +1027,47 @@ async fn private_conversation_stays_sealed_until_its_own_keys_arrive() {
     let public = RoomKey::new(RoomKind::LoroDoc, "session-shared");
     let wire = seal_via_hub_protector(&owner, &ws, &public, Some("default"), b"hello").unwrap();
     assert!(open_via_hub_protector(&colleague, &ws, &public, &wire).is_ok());
+}
+
+#[test]
+fn machine_room_written_before_the_keys_becomes_encrypted_and_keeps_its_rows() {
+    let hub = LoroEngineHub::in_memory(MachineId("m-early".to_string()));
+    let ws = WorkspaceId("ws-early".to_string());
+    let room = RoomKey::flock("ws-early:mf:m-early");
+    let path = serde_json::json!("/home/lody");
+    hub.flock_put(&ws, &room, &["dotlodyPath"], &path)
+        .expect("write before pairing");
+
+    let state = HubKeyringState {
+        genesis: [0x81u8; 32],
+        content_version: 0,
+        admitted_writers: BTreeSet::new(),
+        admitted_devices: Vec::new(),
+        epoch_keys: vec![(1, [0xE1u8; 32])],
+        seal_epoch: Some(1),
+        local_signer: Some(HubKeyringSigner {
+            writer: String::new(),
+            device_id: [0u8; 32],
+            signing_key: vec![0x51u8; 32],
+        }),
+        sealing_held: false,
+        receiving_held: false,
+    };
+    HubKeyringAdapter::new(Arc::clone(&hub))
+        .apply_state(&ws, &state)
+        .expect("install keys");
+
+    let as_plaintext = hub.engine().execute(ClientRequest::CreateRoom {
+        namespace: ws.0.clone(),
+        room: room.clone(),
+        encryption: EncryptionPolicy::Plaintext,
+        root_containers: BTreeMap::new(),
+        doc_schema: None,
+    });
+    assert!(matches!(
+        as_plaintext,
+        Err(RepoError::EncryptionPolicyMismatch(_))
+    ));
+    let kept = hub.flock_get_optional(&ws, &room, &["dotlodyPath"]);
+    assert_eq!(kept.expect("read"), Some(path));
 }

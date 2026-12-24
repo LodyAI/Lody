@@ -1,99 +1,364 @@
 //! Room-level sync for callers that share this process's engine, so the workspace keeps one
-//! remote. The engine uploads local commits by itself; callers only pull, confirm and watch.
+//! remote. `lody_core::workspace_rooms` has the rules both implementations keep.
 
 use crate::error::map_client_err;
 use crate::rooms::{
     DEFAULT_REMOTE_ID, SESSION_DOC_PREFIX, json_from_wire_value, session_doc, session_roost_id,
+    workspace_remote_config,
 };
 use crate::runtime::LodyClientRuntime;
 use crate::session_sync_recovery::parse_roost_obs_cursor_value;
+use async_trait::async_trait;
+use lody_core::{EngineRooms, WorkspaceRooms, WorkspaceTokens};
 use lody_ports::{
     DataPlaneRoom, PortError, PortErrorKind, PortResult, SessionId, WorkspaceId,
     WorkspaceSecurityMode,
 };
 use loro_repo_client::loro_repo_types::{
-    FlockScanQuery, RemoteHealthState, RoomKey, RoomKind, RoostQuery, UpdateOrigin, WireValue,
+    EncryptionPolicy, FlockScanQuery, RemoteConfig, RemoteHealthState, RoomKey, RoomKind,
+    RoostQuery, UpdateOrigin, WireValue,
 };
-use loro_repo_client::{DocHandle, Namespace, Observation, Observed, ReadMode, RoostHandle};
+use loro_repo_client::{
+    AuthTokenGrant, AuthTokenProvider, ClientError, DocHandle, Namespace, NamespaceConfig,
+    Observation, Observed, ReadMode, RepoClient, RoostHandle,
+};
+use parking_lot::Mutex;
 use serde_json::Value;
+use std::collections::BTreeMap;
 use std::sync::{Arc, Weak};
-use tokio::sync::broadcast;
+use tokio::sync::{Mutex as AsyncMutex, broadcast};
 
 const ROOST_EVENTS_PAGE: usize = 256;
 
+/// The remote older daemons registered in the same database. Its queue would never drain again.
+const RETIRED_DAEMON_REMOTE_ID: &str = "lody-cloud";
+
 /// How the daemon classifies a workspace. No window has to open a workspace before its Agent can
 /// sync it, so the client may not know the mode yet.
-type WorkspaceModes = Box<dyn Fn(&WorkspaceId) -> WorkspaceSecurityMode + Send + Sync>;
+type WorkspaceModes = Arc<dyn Fn(&WorkspaceId) -> WorkspaceSecurityMode + Send + Sync>;
 
-pub struct EngineRooms {
+/// Rooms of an engine shared with windows. The workspace client owns the remote and its tokens,
+/// so closing a workspace here leaves the windows connected.
+pub struct SharedEngineRooms {
     runtime: Weak<LodyClientRuntime>,
     modes: WorkspaceModes,
 }
 
-impl EngineRooms {
+impl SharedEngineRooms {
     pub fn new(
         runtime: &Arc<LodyClientRuntime>,
         modes: impl Fn(&WorkspaceId) -> WorkspaceSecurityMode + Send + Sync + 'static,
     ) -> Self {
         Self {
             runtime: Arc::downgrade(runtime),
-            modes: Box::new(modes),
+            modes: Arc::new(modes),
         }
     }
+}
 
-    fn runtime(&self) -> PortResult<Arc<LodyClientRuntime>> {
-        self.runtime
-            .upgrade()
-            .ok_or_else(|| PortError::new(PortErrorKind::Unavailable, "workspace client stopped"))
+impl EngineRooms for SharedEngineRooms {
+    fn open(
+        &self,
+        workspace_id: &WorkspaceId,
+        _tokens: Arc<dyn WorkspaceTokens>,
+    ) -> Arc<dyn WorkspaceRooms> {
+        Arc::new(SharedRooms {
+            workspace_id: workspace_id.clone(),
+            runtime: Weak::clone(&self.runtime),
+            modes: Arc::clone(&self.modes),
+        })
     }
+}
 
-    async fn namespace(&self, workspace_id: &WorkspaceId) -> PortResult<Namespace> {
-        let runtime = self.runtime()?;
-        if !runtime.workspace_remote_attached(workspace_id) {
-            let mode = (self.modes)(workspace_id);
+struct SharedRooms {
+    workspace_id: WorkspaceId,
+    runtime: Weak<LodyClientRuntime>,
+    modes: WorkspaceModes,
+}
+
+impl SharedRooms {
+    async fn connect(&self) -> PortResult<(Arc<LodyClientRuntime>, Namespace)> {
+        let runtime = self.runtime.upgrade().ok_or_else(|| {
+            PortError::new(PortErrorKind::Unavailable, "workspace client stopped")
+        })?;
+        let ws = &self.workspace_id;
+        if !runtime.workspace_remote_attached(ws) {
             runtime
-                .ensure_workspace_connected(workspace_id, Some(mode))
+                .ensure_workspace_connected(ws, Some((self.modes)(ws)))
                 .await?;
-            if !runtime.workspace_remote_attached(workspace_id) {
+            if !runtime.workspace_remote_attached(ws) {
                 return Err(PortError::retryable(
                     "workspace remote is not reachable",
                     None,
                 ));
             }
         }
-        runtime.open_namespace(workspace_id).await
+        let ns = runtime.open_namespace(ws).await?;
+        Ok((runtime, ns))
+    }
+}
+
+#[async_trait]
+impl WorkspaceRooms for SharedRooms {
+    async fn pull(&self, room: &DataPlaneRoom) -> PortResult<()> {
+        pull(&self.connect().await?.1, &self.workspace_id, room).await
     }
 
-    /// Returns once everything the remote had for `room` is applied locally.
-    pub async fn pull(&self, workspace_id: &WorkspaceId, room: &DataPlaneRoom) -> PortResult<()> {
-        let ns = self.namespace(workspace_id).await?;
-        // `sync_rooms` skips rooms this device has never seen.
-        ensure_room(&ns, workspace_id, room).await?;
-        sync(&ns, room_key(workspace_id, room), true).await
+    async fn push(&self, room: &DataPlaneRoom) -> PortResult<()> {
+        push(&self.connect().await?.1, &self.workspace_id, room).await
     }
 
-    /// Returns once local edits of `room` are accepted by the remote.
-    pub async fn push(&self, workspace_id: &WorkspaceId, room: &DataPlaneRoom) -> PortResult<()> {
-        let ns = self.namespace(workspace_id).await?;
-        sync(&ns, room_key(workspace_id, room), false).await
-    }
-
-    /// Keeps `room` live and calls `on_change` for edits the daemon did not make: remote ones and
-    /// those from a window. A baseline also counts, because edits may have arrived while nothing
-    /// was watching. Returns when the remote connection drops.
-    pub async fn watch(
+    /// Also reports edits from windows. They come through the same engine, so to it they are local.
+    async fn watch(
         &self,
-        workspace_id: &WorkspaceId,
         room: &DataPlaneRoom,
         on_change: &(dyn Fn() + Send + Sync),
     ) -> PortResult<()> {
-        let ns = self.namespace(workspace_id).await?;
-        let edits = self.runtime()?.local_edits();
+        let (runtime, ns) = self.connect().await?;
+        let edits = runtime.local_edits();
+        drop(runtime);
         tokio::select! {
-            lost = connection_lost(&ns) => lost,
-            ended = follow(&ns, workspace_id, room, on_change) => ended,
-            () = window_edits(edits, workspace_id, room, on_change) => Ok(()),
+            ended = watch(&ns, &self.workspace_id, room, on_change) => ended,
+            () = window_edits(edits, &self.workspace_id, room, on_change) => Ok(()),
         }
+    }
+
+    fn close(&self) {}
+}
+
+/// Rooms of an engine only the daemon uses, so the daemon's tokens are the workspace's tokens.
+pub struct OwnedEngineRooms {
+    client: Arc<RepoClient>,
+    modes: WorkspaceModes,
+    remotes: Mutex<BTreeMap<WorkspaceId, Arc<OwnedRemote>>>,
+}
+
+impl OwnedEngineRooms {
+    /// `client` must be connected to the engine that stores the daemon's workspaces.
+    pub fn new(
+        client: Arc<RepoClient>,
+        modes: impl Fn(&WorkspaceId) -> WorkspaceSecurityMode + Send + Sync + 'static,
+    ) -> Self {
+        Self {
+            client,
+            modes: Arc::new(modes),
+            remotes: Mutex::default(),
+        }
+    }
+}
+
+impl EngineRooms for OwnedEngineRooms {
+    fn open(
+        &self,
+        workspace_id: &WorkspaceId,
+        tokens: Arc<dyn WorkspaceTokens>,
+    ) -> Arc<dyn WorkspaceRooms> {
+        let mut remotes = self.remotes.lock();
+        let remote = remotes.entry(workspace_id.clone()).or_insert_with(|| {
+            Arc::new(OwnedRemote {
+                workspace_id: workspace_id.clone(),
+                client: Arc::clone(&self.client),
+                modes: Arc::clone(&self.modes),
+                tokens: Mutex::new(None),
+                state: AsyncMutex::default(),
+            })
+        });
+        *remote.tokens.lock() = Some(Arc::clone(&tokens));
+        Arc::new(OwnedRooms {
+            remote: Arc::clone(remote),
+            tokens,
+        })
+    }
+}
+
+/// The engine remote of one workspace. It outlives the handles because the engine keeps the
+/// provider registration and the queue of unsent edits.
+struct OwnedRemote {
+    workspace_id: WorkspaceId,
+    client: Arc<RepoClient>,
+    modes: WorkspaceModes,
+    /// The tokens in force. `None` while closed: the engine then gets no token and sends nothing.
+    tokens: Mutex<Option<Arc<dyn WorkspaceTokens>>>,
+    /// Held while the engine remote changes, so a close always runs after a connect it overtook.
+    state: AsyncMutex<OwnedRemoteState>,
+}
+
+#[derive(Default)]
+struct OwnedRemoteState {
+    registered: bool,
+    live: Option<LiveRemote>,
+}
+
+/// The engine remote while it may sync.
+struct LiveRemote {
+    tokens: Arc<dyn WorkspaceTokens>,
+    ns: Namespace,
+    paused: RemoteConfig,
+}
+
+impl OwnedRemote {
+    fn tokens(&self) -> PortResult<Arc<dyn WorkspaceTokens>> {
+        self.tokens
+            .lock()
+            .clone()
+            .ok_or_else(|| PortError::new(PortErrorKind::Unavailable, "workspace sync is closed"))
+    }
+
+    async fn connect(self: &Arc<Self>) -> PortResult<Namespace> {
+        let mut state = self.state.lock().await;
+        let tokens = self.tokens()?;
+        if let Some(live) = &state.live
+            && Arc::ptr_eq(&live.tokens, &tokens)
+        {
+            return Ok(live.ns.clone());
+        }
+        let mode = (self.modes)(&self.workspace_id);
+        let gateway = tokens.token(None).await?.gateway_base_url;
+        // The engine asks for the token itself, so it also learns when to replace it.
+        let mut config = workspace_remote_config(&self.workspace_id, &mode, gateway, None)?;
+        // The daemon's writes name their writer; this connection only reads and syncs.
+        let ns = self.client.namespace(
+            self.workspace_id.0.clone(),
+            NamespaceConfig {
+                encryption: if config.encrypted {
+                    EncryptionPolicy::Encrypted
+                } else {
+                    EncryptionPolicy::Plaintext
+                },
+                ..NamespaceConfig::default()
+            },
+        );
+        if !state.registered {
+            let provider: Arc<dyn AuthTokenProvider> = Arc::clone(self) as _;
+            ns.register_auth_provider(vec![DEFAULT_REMOTE_ID.to_string()], 10, provider)
+                .await
+                .map_err(map_client_err)?;
+            state.registered = true;
+        }
+        ns.configure_remote(config.clone())
+            .await
+            .map_err(map_client_err)?;
+        ns.remove_remote(RETIRED_DAEMON_REMOTE_ID)
+            .await
+            .map_err(map_client_err)?;
+        config.paused = true;
+        state.live = Some(LiveRemote {
+            tokens,
+            ns: ns.clone(),
+            paused: config,
+        });
+        Ok(ns)
+    }
+
+    /// Pausing alone does not stop plaintext uploads; configuring without a token drops the one
+    /// the engine holds. Removing the remote instead would lose the queue of unsent edits.
+    async fn pause_if_closed(&self) {
+        let mut state = self.state.lock().await;
+        if self.tokens.lock().is_some() {
+            return;
+        }
+        if let Some(live) = state.live.take()
+            && let Err(err) = live.ns.configure_remote(live.paused).await
+        {
+            lody_telemetry::tracing::warn!(
+                workspace_id = %self.workspace_id.0,
+                error = %err,
+                "failed to pause workspace sync"
+            );
+        }
+    }
+}
+
+#[async_trait]
+impl AuthTokenProvider for OwnedRemote {
+    async fn fetch_token(
+        &self,
+        _namespace: &str,
+        _remote_id: &str,
+        rejected_token: Option<&str>,
+    ) -> Result<AuthTokenGrant, ClientError> {
+        let refused = |err: PortError| ClientError::Rejected(err.message);
+        let tokens = self.tokens().map_err(refused)?;
+        let fresh = tokens.token(rejected_token).await.map_err(refused)?;
+        Ok(AuthTokenGrant {
+            token: fresh.token,
+            expires_in_ms: Some(fresh.expires_in_ms),
+        })
+    }
+}
+
+struct OwnedRooms {
+    remote: Arc<OwnedRemote>,
+    tokens: Arc<dyn WorkspaceTokens>,
+}
+
+impl OwnedRooms {
+    fn is_current(&self) -> bool {
+        let current = self.remote.tokens.lock();
+        current
+            .as_ref()
+            .is_some_and(|cur| Arc::ptr_eq(cur, &self.tokens))
+    }
+
+    async fn connect(&self) -> PortResult<Namespace> {
+        if !self.is_current() {
+            return Err(PortError::new(
+                PortErrorKind::Unavailable,
+                "workspace sync is closed",
+            ));
+        }
+        self.remote.connect().await
+    }
+}
+
+#[async_trait]
+impl WorkspaceRooms for OwnedRooms {
+    async fn pull(&self, room: &DataPlaneRoom) -> PortResult<()> {
+        pull(&self.connect().await?, &self.remote.workspace_id, room).await
+    }
+
+    async fn push(&self, room: &DataPlaneRoom) -> PortResult<()> {
+        push(&self.connect().await?, &self.remote.workspace_id, room).await
+    }
+
+    async fn watch(
+        &self,
+        room: &DataPlaneRoom,
+        on_change: &(dyn Fn() + Send + Sync),
+    ) -> PortResult<()> {
+        let ns = self.connect().await?;
+        watch(&ns, &self.remote.workspace_id, room, on_change).await
+    }
+
+    fn close(&self) {
+        if self.is_current() {
+            *self.remote.tokens.lock() = None;
+            let remote = Arc::clone(&self.remote);
+            tokio::spawn(async move { remote.pause_if_closed().await });
+        }
+    }
+}
+
+async fn pull(ns: &Namespace, workspace_id: &WorkspaceId, room: &DataPlaneRoom) -> PortResult<()> {
+    // `sync_rooms` skips rooms this device has never seen.
+    ensure_room(ns, workspace_id, room).await?;
+    sync(ns, room_key(workspace_id, room), true).await
+}
+
+async fn push(ns: &Namespace, workspace_id: &WorkspaceId, room: &DataPlaneRoom) -> PortResult<()> {
+    sync(ns, room_key(workspace_id, room), false).await
+}
+
+/// A baseline also counts as a change, because edits may have arrived while nothing was watching.
+async fn watch(
+    ns: &Namespace,
+    workspace_id: &WorkspaceId,
+    room: &DataPlaneRoom,
+    on_change: &(dyn Fn() + Send + Sync),
+) -> PortResult<()> {
+    tokio::select! {
+        lost = connection_lost(ns) => lost,
+        ended = follow(ns, workspace_id, room, on_change) => ended,
     }
 }
 

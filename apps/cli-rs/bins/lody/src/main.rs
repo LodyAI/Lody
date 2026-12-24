@@ -11,6 +11,8 @@ use lody::{e2ee_wiring, env_ca_bundle_path};
 
 use lody_app::ApplicationService;
 #[cfg(feature = "connected")]
+use lody_client::room_sync::OwnedEngineRooms;
+#[cfg(feature = "connected")]
 use lody_entry::{AuthCredentialSource, resolve_auth_credential_source};
 use lody_entry::{
     DaemonHostConfig, DaemonStart, DispatchPlan, LocalDaemonOptions, McpRequestContext,
@@ -24,10 +26,12 @@ use lody_env::{HostEnv, McpStdioEnv};
 use lody_ports::PortError;
 use lody_ports::{
     BackendPort, ClockPort, DataPlaneSyncPort, IdGeneratorPort, MachineIdentityPort, PortErrorKind,
-    PortResult, RemoteSyncBridge, SessionId, StorageLeaseMode, WorkspaceId,
+    PortResult, SessionId, StorageLeaseMode, WorkspaceId,
 };
 use lody_runtime::{DaemonRuntime, SystemClock, SystemIdGenerator};
 use lody_sqlite::{LocalMachineIdentityStore, MachineIdentityConfig};
+#[cfg(feature = "connected")]
+use loro_repo_client::ClientOptions;
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use std::sync::Arc;
@@ -468,7 +472,6 @@ struct ResolvedBackendComposition {
     effective_data_dir: PathBuf,
     has_isolated_backend_profile: bool,
     backend: Option<Arc<dyn BackendPort>>,
-    remote_sync: Option<Arc<dyn RemoteSyncBridge>>,
 }
 
 /// Checks (locally, with no network call) whether an Electron-managed daemon is missing
@@ -519,8 +522,10 @@ fn resolve_connected_composition(
     ResolvedBackendComposition,
     Option<Arc<lody_backend::CloudSyncBridge>>,
 )> {
-    let cloud_env = cloud_env_from_host(host_env);
+    let mut cloud_env = cloud_env_from_host(host_env);
     if let Some(mut profile) = lody_backend::load_server_profile(&host_env.data_dir)? {
+        // A self-hosted server syncs whichever build of `lody` is paired with it.
+        cloud_env.is_cloud_platform |= profile.supports(lody_ports::PlatformCapability::CloudSync);
         profile.network.https_proxy = normalize_non_empty(profile.network.https_proxy.take())
             .or_else(|| normalize_non_empty(cloud_env.https_proxy.clone()));
         profile.network.no_proxy =
@@ -540,25 +545,23 @@ fn resolve_connected_composition(
             &cloud_env,
             &effective_data_dir,
         )?;
-        let (backend, remote_sync) = match &bridge {
+        let backend = match &bridge {
             Some(b) => {
                 let mut port = b.backend_port(Arc::clone(clock))?;
                 if let Ok(uploader) = b.attachment_client() {
                     port = lody_backend::attach_cloud_uploader(port, Arc::new(uploader));
                 }
-                (Some(port), Some(Arc::clone(b) as Arc<dyn RemoteSyncBridge>))
+                Some(port)
             }
-            None => (
-                load_server_backend_for_profile(&host_env.data_dir, &profile, Arc::clone(clock)),
-                None,
-            ),
+            None => {
+                load_server_backend_for_profile(&host_env.data_dir, &profile, Arc::clone(clock))
+            }
         };
         return Ok((
             ResolvedBackendComposition {
                 effective_data_dir,
                 has_isolated_backend_profile,
                 backend,
-                remote_sync,
             },
             bridge,
         ));
@@ -586,15 +589,11 @@ fn resolve_connected_composition(
                 None
             }
         });
-    let remote_sync = bridge
-        .as_ref()
-        .map(|b| Arc::clone(b) as Arc<dyn RemoteSyncBridge>);
     Ok((
         ResolvedBackendComposition {
             effective_data_dir: host_env.data_dir.clone(),
             has_isolated_backend_profile: false,
             backend,
-            remote_sync,
         },
         bridge,
     ))
@@ -620,7 +619,6 @@ fn resolve_backend_with_bridge(
                 has_isolated_backend_profile: profile
                     .is_some_and(|p| !p.server_id.is_official_cloud()),
                 backend: None,
-                remote_sync: None,
             },
             None,
         ));
@@ -645,7 +643,6 @@ fn resolve_backend_composition(
         effective_data_dir: host_env.data_dir.clone(),
         has_isolated_backend_profile: false,
         backend: None,
-        remote_sync: None,
     })
 }
 
@@ -1009,7 +1006,6 @@ fn main() -> ExitCode {
             effective_data_dir,
             has_isolated_backend_profile,
             backend,
-            remote_sync,
         },
         mut cloud_bridge,
     ) = if matches!(
@@ -1021,7 +1017,6 @@ fn main() -> ExitCode {
                 effective_data_dir: host_env.data_dir.clone(),
                 has_isolated_backend_profile: false,
                 backend: None,
-                remote_sync: None,
             },
             None,
         )
@@ -1051,7 +1046,6 @@ fn main() -> ExitCode {
         effective_data_dir,
         has_isolated_backend_profile,
         backend,
-        remote_sync,
     } = if matches!(
         plan,
         Some(DispatchPlan::Login { .. } | DispatchPlan::Logout { .. })
@@ -1060,7 +1054,6 @@ fn main() -> ExitCode {
             effective_data_dir: host_env.data_dir.clone(),
             has_isolated_backend_profile: false,
             backend: None,
-            remote_sync: None,
         }
     } else {
         match resolve_backend_composition(&host_env, &clock) {
@@ -1455,7 +1448,7 @@ fn main() -> ExitCode {
                     return Err(format!("failed to initialize e2ee daemon wiring: {err}"));
                 }
                 #[cfg(feature = "connected")]
-                let remote_sync = if let Some(ws) = selected {
+                if let Some(ws) = selected {
                     let bridge = e2ee_bundle
                         .controller
                         .paired_sync_bridge(
@@ -1467,11 +1460,8 @@ fn main() -> ExitCode {
                             pairing_unavailable = err.disposition().is_auth_revoked();
                             format!("failed to start paired machine sync: {err}. Check the pairing or pair again.")
                         })?;
-                    cloud_bridge = Some(Arc::clone(&bridge));
-                    Some(bridge as Arc<dyn RemoteSyncBridge>)
-                } else {
-                    remote_sync
-                };
+                    cloud_bridge = Some(bridge);
+                }
                 #[cfg(feature = "connected")]
                 let daemon_shutdown = tokio_util::sync::CancellationToken::new();
                 #[cfg(feature = "connected")]
@@ -1618,6 +1608,18 @@ fn main() -> ExitCode {
                     );
                 }
                 let svc = Arc::clone(&runtime) as Arc<dyn ApplicationService>;
+                #[cfg(feature = "connected")]
+                let remote_sync = cloud_bridge.as_ref().map(|bridge| {
+                    let client = engine_hub
+                        .engine()
+                        .connect_in_process(ClientOptions::default());
+                    let hub = Arc::clone(&engine_hub);
+                    bridge.with_rooms(Arc::new(OwnedEngineRooms::new(client, move |ws| {
+                        hub.workspace_security_mode(ws)
+                    })))
+                });
+                #[cfg(not(feature = "connected"))]
+                let remote_sync = None;
                 #[cfg(feature = "connected")]
                 if let Some(bridge) = cloud_bridge.as_ref() {
                     let hold = Arc::clone(runtime.tonbo_hold());
@@ -2019,7 +2021,6 @@ mod tests {
         assert_eq!(resolved.effective_data_dir, host_env.data_dir);
         assert!(!resolved.has_isolated_backend_profile);
         assert!(resolved.backend.is_none());
-        assert!(resolved.remote_sync.is_none());
     }
 
     #[cfg(feature = "connected")]
@@ -2057,7 +2058,6 @@ mod tests {
             .backend
             .as_ref()
             .expect("cloud HostEnv + credentials.json must provide BackendPort");
-        assert!(resolved.remote_sync.is_some());
         assert_eq!(
             backend.profile().discovery.control_api_url,
             "http://127.0.0.1:45555"
@@ -2118,7 +2118,6 @@ mod tests {
             resolve_backend_composition(&local_env, &clock).expect("local resolve");
         assert!(!local_resolved.has_isolated_backend_profile);
         assert!(local_resolved.backend.is_none());
-        assert!(local_resolved.remote_sync.is_none());
 
         // Persisted self-hosted ServerProfile wins over HostEnv cloud, keeps isolated scoped dir,
         // routes both backend and sync bridge to profile endpoints (never canonical cloud), and
@@ -2157,7 +2156,6 @@ mod tests {
         assert!(resolved.has_isolated_backend_profile);
         let backend = resolved.backend.expect("persisted profile backend");
         assert_eq!(backend.profile().server_origin, "http://127.0.0.1:46666");
-        assert!(resolved.remote_sync.is_some());
         let bridge = bridge_opt.expect("selfhost sync bridge must be constructed");
         assert_eq!(bridge.api_base_url(), "http://127.0.0.1:46666");
         assert_eq!(bridge.convex_base_url(), "http://127.0.0.1:46666");
@@ -2170,14 +2168,14 @@ mod tests {
         assert!(!bridge.convex_base_url().contains("lody.ai"));
         assert!(!bridge.auth_base_url().contains("lody.ai"));
 
-        // Local platform keeps sync bridge disabled while still loading explicit self-hosted backend.
+        // A build without Lody Cloud still syncs with the self-hosted server it is paired with.
         let local_selfhost = make_host_env(home.path(), Some(data_root.path()), "local", None);
         let (local_selfhost_resolved, local_bridge) =
             resolve_connected_composition(&local_selfhost, &clock).expect("local selfhost");
         assert!(local_selfhost_resolved.has_isolated_backend_profile);
         assert!(local_selfhost_resolved.backend.is_some());
-        assert!(local_selfhost_resolved.remote_sync.is_none());
-        assert!(local_bridge.is_none());
+        let local_bridge = local_bridge.expect("sync with the paired server");
+        assert_eq!(local_bridge.api_base_url(), "http://127.0.0.1:46666");
 
         // Conflicting HostEnv endpoint override must fail instead of connecting to wrong backend.
         let cloud_conflict = make_host_env(

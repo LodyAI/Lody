@@ -2920,15 +2920,6 @@ async fn cold_start_bootstrap_mounts_enabled_owned_schedules_and_runs_overdue_an
         result: PortResult<Vec<TsExecutableSchedule>>,
     }
     impl ScheduleRepoPort for ExecScheduleRepo {
-        fn list_schedules(
-            &self,
-            _: &WorkspaceId,
-            _: Option<&str>,
-            _: usize,
-            _: usize,
-        ) -> PortResult<Vec<ScheduleRecord>> {
-            Ok(Vec::new())
-        }
         fn get_schedule(&self, _: &WorkspaceId, _: &str) -> PortResult<Option<ScheduleRecord>> {
             Ok(None)
         }

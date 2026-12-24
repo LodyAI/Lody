@@ -3593,16 +3593,6 @@ impl DataPlaneSyncPort for BlockingReadHistoryDataPlane {
         self.inner.import_room_delta(workspace_id, room, payload)
     }
 
-    fn merge_imported_delta_versions(
-        &self,
-        room: &DataPlaneRoom,
-        have_version: Option<&str>,
-        payloads: &[lody_ports::DataPlaneDelta],
-    ) -> lody_ports::PortResult<Option<String>> {
-        self.inner
-            .merge_imported_delta_versions(room, have_version, payloads)
-    }
-
     fn flock_get_value(
         &self,
         workspace_id: &WorkspaceId,

@@ -590,18 +590,6 @@ fn ts_published_disabled_schedules_persist_and_read_without_rewrite_or_execution
         })
         .collect();
 
-    let listed = repo.list_schedules(&ws, None, 30, 0).unwrap();
-    let listed_ids: Vec<&str> = listed.iter().map(|s| s.schedule_id.as_str()).collect();
-    assert_eq!(
-        listed_ids,
-        vec!["sched_ts_cron", "sched_ts_legacy", "sched_ts_msg"],
-        "must include each TS schedule once, excluding tombstoned/orphan/missing-doc"
-    );
-    assert!(
-        listed.iter().all(|s| !s.enabled),
-        "disabled/import-fenced schedules must remain disabled"
-    );
-
     // Public list pages read Flock index summaries only (matching TS list: includes summary-only rows).
     let all_pages = repo.list_schedule_page(&ws, None, 30, 0).unwrap();
     let all_page_ids: Vec<&str> = all_pages
@@ -637,10 +625,6 @@ fn ts_published_disabled_schedules_persist_and_read_without_rewrite_or_execution
             .matched,
         0
     );
-
-    let filtered_msg = repo.list_schedules(&ws, Some("Line two"), 30, 0).unwrap();
-    assert_eq!(filtered_msg.len(), 1);
-    assert_eq!(filtered_msg[0].schedule_id, "sched_ts_msg");
 
     let cron = repo
         .get_schedule(&ws, "sched_ts_cron")
@@ -704,10 +688,6 @@ fn ts_published_disabled_schedules_persist_and_read_without_rewrite_or_execution
             .unwrap()
             .is_none()
     );
-
-    let paged = repo.list_schedules(&ws, None, 2, 1).unwrap();
-    let paged_ids: Vec<&str> = paged.iter().map(|s| s.schedule_id.as_str()).collect();
-    assert_eq!(paged_ids, vec!["sched_ts_legacy", "sched_ts_msg"]);
 
     // Pausing an already-paused TS schedule must be a zero-write no-op.
     assert!(
@@ -1310,7 +1290,6 @@ fn ts_partial_sync_separates_summary_list_show_and_definition() {
         repo.get_schedule(&ws, "sched_summary_c").unwrap().is_none(),
         "show must return None until C Doc arrives"
     );
-    assert!(repo.list_schedules(&ws, None, 20, 0).unwrap().is_empty());
     assert_eq!(
         repo.pause_schedule(&ws, None, &owner, "sched_split_ab", "req_split")
             .unwrap_err()
@@ -1472,8 +1451,6 @@ fn ts_catalog_reads_empty_12000_chinese_and_non_bmp_prompts_and_native_writes_st
         assert_eq!(catalog.definition_fingerprint, *fp);
     }
 
-    let listed = repo.list_schedules(&ws, None, 20, 0).unwrap();
-    assert_eq!(listed.len(), cases.len());
     let page = repo.list_schedule_page(&ws, None, 20, 0).unwrap();
     assert_eq!(page.schedules.len(), cases.len());
 

@@ -155,15 +155,6 @@ struct RecordingScheduleRepo {
     proposals: Mutex<Vec<(SessionId, UserId, String)>>,
 }
 impl ScheduleRepoPort for RecordingScheduleRepo {
-    fn list_schedules(
-        &self,
-        _: &WorkspaceId,
-        _: Option<&str>,
-        _: usize,
-        _: usize,
-    ) -> PortResult<Vec<ScheduleRecord>> {
-        Ok(Vec::new())
-    }
     fn get_schedule(&self, _: &WorkspaceId, _: &str) -> PortResult<Option<ScheduleRecord>> {
         Ok(None)
     }

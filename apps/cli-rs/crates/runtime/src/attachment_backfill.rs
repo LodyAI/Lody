@@ -8,7 +8,7 @@
 //! `backfillSessionFileOnce`).
 
 use crate::DaemonDependencies;
-use crate::remote_sync_runner::is_cloud_workspace_id;
+use crate::cloud_mounts::is_cloud_workspace_id;
 use crate::session_history_sink::RoostMutatedCallback;
 use lody_ports::{
     DataPlanePushSink, DataPlaneRoom, DataPlaneSyncPort, LoroSessionDocMutation, PortError,

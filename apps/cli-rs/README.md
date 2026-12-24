@@ -16,7 +16,7 @@ Rust CLI (`lody`), execution daemon (`lodyd`), and black-box business conformanc
 - `crates/sandbox` (`lody-sandbox`) — Isolated QuickJS (`rquickjs`) CodeMode condition evaluator (`16 MiB` memory limit, `512 KiB` stack limit, interrupt deadline, `<= 32` host calls, `128 KiB` tool I/O bound, frozen `ctx.read` / unauthenticated `GET`/`HEAD` `ctx.fetch` / workdir-contained no-shell `ctx.exec`).
 - `crates/lody-agent` (`lody-agent`) — Machine-level agent runtime and Sorbet control surface (`AgentRuntimePort`, `AgentSessionHandle`, `SorbetControlPort`, `NodeSorbetControl`, `SorbetControlCommand`, `StoreMirrorSink`), `ACP over stdio` client (including `_lody/session/activity_update` v1, acknowledged `steering` capability negotiation & 3-state `Applied | NotApplied | Unknown` handshake, HTTP, stdio, and negotiated SSE `mcpServers` mounting, and isolated `_lody/session/archive` negotiation), process-group containment, and proxy-aware SHA-256 verified managed runtime artifact installer (`reqwest` + offline bundle).
 - `crates/worktree` (`lody-worktree`) — Git worktrees with preserved `base_branch`, lightweight git summary, paginated branch queries & guarded branch checkout, root-contained project/worktree file listing & reads (including binary image base64 previews), picker directory browsing & atomic folder creation, `SKILL.md` frontmatter & SHA-256 fingerprint scanning, host-side file path search ranking, `LTD1` v2 FastCDC + `gzip`/`zstd` content-addressed `TurnDiffStore` (`WorktreeBranch` with `git_diff_base_ref_candidates` vs `UncommittedOnly` scopes), and `.gitignore`-aware parallel file tree scanning (`ignore`).
-- `crates/engine` (`lody-engine`) — Official Rust `loro-repo-engine` / `flock-rs` / `loro` adapter implementations (`LoroEngineHub`, `RepoEngineClient`, `ExecutionIntentAuthority`, `FlockProjectStore`, `EngineScheduleRepo`, `RoostHistoryStore`, `data_plane`, `roost_transport`, `session_loro`, `session_read`, `agent_store`, and `workspace_bundle`).
+- `crates/engine` (`lody-engine`) — Official Rust `loro-repo-engine` / `flock-rs` / `loro` adapter implementations (`LoroEngineHub`, `RepoEngineClient`, `ExecutionIntentAuthority`, `FlockProjectStore`, `EngineScheduleRepo`, `RoostHistoryStore`, `data_plane`, `session_loro`, `session_read`, `agent_store`, and `workspace_bundle`).
 - `crates/backend` (`lody-backend`) — Connected and self-hosted implementations (`BackendProfile` auto-discovery, OIDC/CA, negotiated upload, artifact registry, SCM/tunnel, E2EE ledger/custody, Iroh).
 - `crates/scripted-acp` (`lody-scripted-acp`) — Pure-Rust deterministic `ACP over stdio` agent double with explicit file barriers.
 - `crates/conformance` (`lody-conformance`) — Black-box business behavior harness for single-target runs, A/B baseline-vs-candidate comparison, and shared-directory handoff (`Node -> Rust -> Node`).
@@ -247,59 +247,6 @@ cargo tree --manifest-path apps/cli-rs/Cargo.toml -p lody --features connected
 cargo tree --manifest-path apps/cli-rs/Cargo.toml -p lody-app-server
 cargo tree --manifest-path apps/cli-rs/Cargo.toml -p lody-app-server --features connected
 ```
-
-### Connected daemon memory benchmark (Linux and macOS)
-
-Run the ignored test explicitly. It starts a real Rust daemon with isolated
-credentials and a loopback fake cloud. No provider account or remote service is
-needed. The default workload seeds 4,000 sessions (15 keys each), then sends
-12 one-session Meta changes from another Flock replica. The first 12 sessions
-and any additional updated sessions belong to the daemon. The harness waits for
-the stream to resume at the final offset, then reopens the store after shutdown
-to verify every change. A separate replica imports the uploaded Meta log and
-checks session IDs at the start, middle and end.
-
-```text
-seed catalog → start daemon → receive updates → resume stream → sample idle RSS
-               └─────────── measure CPU and peak RSS ────────────────┘
-verify saved updates and uploaded records in separate stores
-```
-
-```sh
-BENCH_SESSIONS=4000 BENCH_UPDATES=12 cargo test --manifest-path apps/cli-rs/Cargo.toml \
-  --locked --release -j2 -p lody --features connected --test cloud_session_cli_e2e \
-  -- meta_sync_pressure --ignored --nocapture
-```
-
-Use `mixed_meta_pressure` in place of `meta_sync_pressure` to update both status
-and timestamp on every event. Both fields are verified after reopening the store.
-
-Compare the `META_PRESSURE` JSON for identical workloads, build flags, and host
-limits. `BENCH_DAEMON_BIN` selects an existing connected binary. Set
-`BENCH_ENFORCE=1` to fail at **100,000,000 bytes** or more. This gate requires Linux.
-Set `BENCH_MAX_CPU_MS` for a host-specific total CPU time budget.
-Linux reads the daemon PID's `VmHWM` (kernel RSS high-water mark, including startup).
-macOS samples RSS with `ps` and can miss short peaks. CPU milliseconds are user plus
-system time for that PID. Fixture generation and fake-cloud memory are excluded.
-The first stream request separates startup from replay. Settled RSS is a snapshot
-after the acknowledgement and 500 ms without a CPU counter increase. This
-benchmark isolates metadata synchronization by default.
-
-To follow sync with 24 sequential chat turns, build the scripted ACP adapter and
-set its absolute path before running the command above:
-
-```sh
-cargo build --manifest-path apps/cli-rs/Cargo.toml --locked --release -p lody-scripted-acp
-export BENCH_SCRIPTED_ACP_BIN="$PWD/apps/cli-rs/target/release/lody-scripted-acp"
-```
-
-The test uses one session through daemon IPC, checking each handled user turn
-and its unique assistant reply in history before sending the next prompt.
-`CHAT_POINT` samples the daemon after each reply. `CHAT_RESULT` compares the
-pre-chat and post-chat samples. The total CPU and peak RSS limits include
-chat and history reads, while `sync_cpu_ms` stops before chat. The adapter is
-a separate process. Real providers, streaming output and long-running leaks
-require separate measurements.
 
 ## Running conformance checks
 

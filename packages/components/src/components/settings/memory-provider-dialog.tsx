@@ -382,6 +382,8 @@ export function MemoryProviderDialog({
   lodyMemoryActive = false,
   onClose,
   onRefresh,
+  failedDraft,
+  onSaveRole,
   save,
 }: {
   machineId: MachineId;
@@ -396,6 +398,9 @@ export function MemoryProviderDialog({
   lodyMemoryActive?: boolean;
   onClose: () => void;
   onRefresh: () => void;
+  failedDraft?: RoleMemoryDraft;
+  /** Closes the dialog and saves a Role memory in the background. */
+  onSaveRole: SaveRoleMemory;
   save: (entry: MemoryAssociation, edit: boolean) => Promise<void>;
 }) {
   const { t } = useTranslation();
@@ -603,6 +608,8 @@ export function MemoryProviderDialog({
                 onClose={onClose}
                 onRefresh={onRefresh}
                 onBusyChange={setPaneBusy}
+                failedDraft={failedDraft}
+                onSaveRole={onSaveRole}
                 save={save}
               />
             ) : null
@@ -728,6 +735,8 @@ function MemoryProviderPane({
   onClose,
   onRefresh,
   onBusyChange,
+  failedDraft,
+  onSaveRole,
   save,
 }: {
   machineId: MachineId;
@@ -741,6 +750,9 @@ function MemoryProviderPane({
   onClose: () => void;
   onRefresh: () => void;
   onBusyChange: (busy: boolean) => void;
+  failedDraft?: RoleMemoryDraft;
+  /** Closes the dialog and saves a Role memory in the background. */
+  onSaveRole: SaveRoleMemory;
   save: (entry: MemoryAssociation, edit: boolean) => Promise<void>;
 }) {
   const { t } = useTranslation();
@@ -751,8 +763,7 @@ function MemoryProviderPane({
     state,
     onUninstalled: controller.clearInstalled,
   });
-  const [roleSaving, setRoleSaving] = useState(false);
-  const busy = roleSaving || uninstall.busy;
+  const busy = uninstall.busy;
   useEffect(() => {
     onBusyChange(busy);
     return () => onBusyChange(false);
@@ -890,7 +901,8 @@ function MemoryProviderPane({
             controller={controller}
             entries={entries}
             entry={entry}
-            onSavingChange={setRoleSaving}
+            failedDraft={failedDraft}
+            onSave={onSaveRole}
             onClose={onClose}
             save={save}
           />
@@ -955,36 +967,58 @@ function MemoryProviderPane({
   );
 }
 
+/** `current` is read after a failure, so the form reopens without what already succeeded. */
+export type SaveRoleMemory = (
+  providerId: string,
+  name: string,
+  run: () => Promise<void>,
+  current: () => RoleMemoryDraft
+) => void;
+
+/** A Role memory form as typed, and what an attempt to save it already finished. */
+export type RoleMemoryDraft = {
+  readonly tab: string;
+  readonly values: Record<string, string>;
+  readonly idEdited: boolean;
+  readonly selected: readonly string[];
+  readonly created?: MemoryIdentity;
+};
+
 function RoleMemoryConfigForm({
+  failedDraft,
   machineId,
   controller,
   entries,
   entry,
-  onSavingChange,
   onClose,
+  onSave,
   save,
 }: {
+  failedDraft?: RoleMemoryDraft;
+  /** Closes the dialog and runs the save in the background. */
+  onSave: SaveRoleMemory;
   machineId: MachineId;
   controller: MemoryProviderController;
   entries: readonly MemoryAssociation[];
   entry?: MemoryAssociation;
-  onSavingChange: (saving: boolean) => void;
   onClose: () => void;
   save: (entry: MemoryAssociation, edit: boolean) => Promise<void>;
 }) {
   const { t } = useTranslation();
   const { provider, stage, state } = controller;
-  const [tab, setTab] = useState('create');
+  const [tab, setTab] = useState(failedDraft?.tab ?? 'create');
   const identity = entry
     ? state.result?.memories.find((memory) => memory.id === entry.memoryId)
     : undefined;
-  const hydrated = useRef(false);
-  const [values, setValues] = useState<Record<string, string>>({
-    id: entry?.memoryId ?? '',
-    role: identity?.role ?? '',
-    name: identity?.name ?? entry?.name ?? '',
-    description: identity?.description ?? entry?.description ?? '',
-  });
+  const hydrated = useRef(failedDraft !== undefined);
+  const [values, setValues] = useState<Record<string, string>>(
+    failedDraft?.values ?? {
+      id: entry?.memoryId ?? '',
+      role: identity?.role ?? '',
+      name: identity?.name ?? entry?.name ?? '',
+      description: identity?.description ?? entry?.description ?? '',
+    }
+  );
   useEffect(() => {
     if (identity && !hydrated.current) {
       hydrated.current = true;
@@ -996,78 +1030,81 @@ function RoleMemoryConfigForm({
       });
     }
   }, [identity]);
-  const [selected, setSelected] = useState<string[]>([]);
-  const [idEdited, setIdEdited] = useState(false);
-  const [created, setCreated] = useState<MemoryIdentity>();
-  const [saving, setSaving] = useState(false);
-  const [error, setError] = useState(false);
-  useEffect(() => {
-    onSavingChange(saving);
-    return () => onSavingChange(false);
-  }, [saving, onSavingChange]);
+  const [selected, setSelected] = useState<string[]>([...(failedDraft?.selected ?? [])]);
+  const [idEdited, setIdEdited] = useState(failedDraft?.idEdited ?? false);
+  const created = failedDraft?.created;
+  const [error, setError] = useState(failedDraft !== undefined);
 
-  const busy = saving || state.busy;
+  const busy = state.busy;
   const available = stage.kind === 'ready';
   const candidates =
     state.result?.memories.filter(
       (memory) => !entries.some((saved) => saved.memoryId === memory.id)
     ) ?? [];
 
-  const submit = async () => {
+  const submit = () => {
     if (busy || !available) return;
-    setError(false);
-    setSaving(true);
-    try {
-      const saveIdentity = (memory: MemoryIdentity) =>
-        save(
-          {
-            machineId,
-            providerId: provider.id,
-            memoryId: memory.id,
-            name: memory.name,
-            description: memory.description,
-          },
-          Boolean(entry)
-        );
-      if (!entry && tab === 'link') {
-        const pending = candidates.filter((memory) => selected.includes(memory.id));
-        if (!pending.length) return;
-        for (const memory of pending) {
-          await saveIdentity(memory);
-          setSelected((ids) => ids.filter((id) => id !== memory.id));
-        }
-        onClose();
-        return;
-      }
-      let savedIdentity: MemoryIdentity | undefined;
-      if (entry) {
-        const result = await state.update(
-          MemoryCreateInputSchema.parse({ ...values, id: entry.memoryId })
-        );
-        savedIdentity =
-          result?.status === 'ready'
-            ? result.memories.find((memory) => memory.id === entry.memoryId)
-            : undefined;
-      } else {
-        savedIdentity = created;
+    const saveIdentity = (memory: MemoryIdentity) =>
+      save(
+        {
+          machineId,
+          providerId: provider.id,
+          memoryId: memory.id,
+          name: memory.name,
+          description: memory.description,
+        },
+        Boolean(entry)
+      );
+    if (!entry && tab === 'link') {
+      let pending = candidates.filter((memory) => selected.includes(memory.id));
+      if (!pending.length) return;
+      onSave(
+        provider.id,
+        pending.map((memory) => memory.name).join(', '),
+        async () => {
+          for (const memory of pending) {
+            await saveIdentity(memory);
+            pending = pending.filter((item) => item.id !== memory.id);
+          }
+        },
+        () => ({ tab, values, idEdited, selected: pending.map((memory) => memory.id) })
+      );
+      return;
+    }
+    const parsed = MemoryCreateInputSchema.safeParse(
+      entry ? { ...values, id: entry.memoryId } : values
+    );
+    if (!parsed.success) {
+      setError(true);
+      return;
+    }
+    const input = parsed.data;
+    // The provider keeps what it created, so another attempt only links it.
+    let identityCreated = created;
+    onSave(
+      provider.id,
+      input.name,
+      async () => {
+        let savedIdentity = identityCreated;
         if (!savedIdentity) {
-          const input = MemoryCreateInputSchema.parse(values);
-          const result = await state.create(input);
+          const result = await (entry ? state.update(input) : state.create(input));
           savedIdentity =
             result?.status === 'ready'
               ? result.memories.find((memory) => memory.id === input.id)
               : undefined;
-          if (savedIdentity) setCreated(savedIdentity);
+          if (!savedIdentity) throw new Error(t('settings.memory.saveError'));
+          if (!entry) identityCreated = savedIdentity;
         }
-      }
-      if (!savedIdentity) throw new Error('Memory identity unavailable');
-      await saveIdentity(savedIdentity);
-      onClose();
-    } catch {
-      setError(true);
-    } finally {
-      setSaving(false);
-    }
+        await saveIdentity(savedIdentity);
+      },
+      () => ({
+        tab,
+        values,
+        idEdited,
+        selected,
+        ...(identityCreated ? { created: identityCreated } : {}),
+      })
+    );
   };
 
   return (
@@ -1094,7 +1131,7 @@ function RoleMemoryConfigForm({
         {...stylex.props(styles.form)}
         onSubmit={(event) => {
           event.preventDefault();
-          void submit();
+          submit();
         }}
       >
         <div {...stylex.props(styles.scroll)}>
@@ -1125,7 +1162,7 @@ function RoleMemoryConfigForm({
                       <Textarea
                         aria-label={t(`settings.memory.fields.${key}`)}
                         value={values[key] ?? ''}
-                        disabled={saving || Boolean(created) || (Boolean(entry) && !identity)}
+                        disabled={Boolean(created) || (Boolean(entry) && !identity)}
                         onChange={(event) => setValues({ ...values, [key]: event.target.value })}
                       />
                     ) : (
@@ -1136,7 +1173,7 @@ function RoleMemoryConfigForm({
                         required={key === 'id' || key === 'name'}
                         readOnly={Boolean(entry) && key === 'id'}
                         value={values[key] ?? ''}
-                        disabled={saving || Boolean(created) || (Boolean(entry) && !identity)}
+                        disabled={Boolean(created) || (Boolean(entry) && !identity)}
                         onChange={(event) => {
                           const value = event.target.value;
                           if (key === 'id') setIdEdited(value !== '');
@@ -1171,7 +1208,7 @@ function RoleMemoryConfigForm({
           ) : null}
         </div>
         <Dialog.Footer>
-          <Button type="button" variant="ghost" disabled={saving} onClick={onClose}>
+          <Button type="button" variant="ghost" onClick={onClose}>
             {t('common.cancel')}
           </Button>
           <Button
@@ -1184,7 +1221,6 @@ function RoleMemoryConfigForm({
                   (tab === 'link' && !candidates.some((memory) => selected.includes(memory.id)))))
             }
           >
-            {saving ? <Spinner size="small" /> : null}
             {t(
               entry
                 ? 'common.save'

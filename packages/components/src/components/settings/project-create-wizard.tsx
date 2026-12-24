@@ -42,7 +42,6 @@ import { Button } from '@lody/ui/button';
 import { Checkbox } from '@lody/ui/checkbox';
 import { Dialog } from '@lody/ui/dialog';
 import { Input } from '@lody/ui/input';
-import { Spinner } from '@lody/ui/spinner';
 import { Tabs } from '@lody/ui/tabs';
 import { Textarea } from '@lody/ui/textarea';
 import { colors, shadow, sheen } from '@lody/ui/tokens/colors.stylex';
@@ -76,7 +75,6 @@ export type ProjectCreateWizardProps = {
   /** A machine whose folders can be browsed directly, without adding them first. */
   canBrowseFolders?: (machineId: MachineId) => boolean;
   onBrowseFolders?: (machineId: MachineId) => void;
-  submitting?: boolean;
   error?: string;
   /** Stories start part-way through; the product starts from the draft. */
   initialStep?: ProjectCreateWizardStep;
@@ -309,7 +307,6 @@ export function ProjectCreateWizard({
   validation,
   canBrowseFolders = () => false,
   onBrowseFolders,
-  submitting = false,
   error,
   initialStep,
   mode = 'create',
@@ -460,7 +457,7 @@ export function ProjectCreateWizard({
   };
 
   return (
-    <form {...stylex.props(catalog.editorForm)} onSubmit={submit} inert={submitting || undefined}>
+    <form {...stylex.props(catalog.editorForm)} onSubmit={submit}>
       <Dialog.Header>
         <Dialog.Title>{heading}</Dialog.Title>
         <Dialog.Description>{description}</Dialog.Description>
@@ -563,20 +560,19 @@ export function ProjectCreateWizard({
             key="cancel"
             type="button"
             variant="secondary"
-            disabled={submitting}
+
             onClick={onCancel}
           >
             {t('common.cancel')}
           </Button>
         ) : (
-          <Button key="back" type="button" variant="secondary" disabled={submitting} onClick={back}>
+          <Button key="back" type="button" variant="secondary" onClick={back}>
             <ArrowLeft size={14} aria-hidden="true" />
             {t('settings.projectGroups.wizard.back')}
           </Button>
         )}
         {step === 'sources' && single ? (
-          <Button key="finish" type="button" disabled={submitting} onClick={finishSingle}>
-            {submitting ? <Spinner size="small" aria-hidden="true" /> : null}
+          <Button key="finish" type="button" onClick={finishSingle}>
             {t('settings.projectGroups.wizard.finish')}
           </Button>
         ) : step === 'sources' ? (
@@ -584,8 +580,7 @@ export function ProjectCreateWizard({
             {t('settings.projectGroups.wizard.next')}
           </Button>
         ) : step === 'details' ? (
-          <Button key="create" type="submit" disabled={submitting}>
-            {submitting ? <Spinner size="small" aria-hidden="true" /> : null}
+          <Button key="create" type="submit">
             {mode === 'edit' ? t('common.save') : t('settings.projectGroups.form.create')}
           </Button>
         ) : null}

@@ -696,6 +696,18 @@ struct BridgedRemoteSyncHandle {
     observer_tx: tokio::sync::watch::Sender<u64>,
 }
 
+fn copy_history(
+    from: &LoroEngineHub,
+    to: &LoroEngineHub,
+    ws: &WorkspaceId,
+    session_id: &str,
+) -> PortResult<()> {
+    for entry in from.roost_read_raw_entries(ws, session_id)? {
+        to.roost_upsert_raw_entry(ws, session_id, &entry)?;
+    }
+    Ok(())
+}
+
 impl BridgedRemoteSyncHandle {
     fn new(caller_hub: Arc<LoroEngineHub>, remote_hub: Arc<LoroEngineHub>) -> Self {
         let (observer_tx, _) = tokio::sync::watch::channel(0u64);
@@ -798,37 +810,11 @@ impl BridgedRemoteSyncHandle {
     }
 
     fn sync_roost_to_remote(&self, ws: &WorkspaceId, session_id: &str) -> PortResult<()> {
-        let batch = self.caller_hub.roost_export_local_frames(
-            lody_ports::RoostSyncScope::Plaintext(ws),
-            session_id,
-            0,
-            1024 * 1024,
-        )?;
-        if !batch.frames.is_empty() {
-            self.remote_hub.roost_import_remote_frames(
-                lody_ports::RoostSyncScope::Plaintext(ws),
-                session_id,
-                &batch.frames,
-            )?;
-        }
-        Ok(())
+        copy_history(&self.caller_hub, &self.remote_hub, ws, session_id)
     }
 
     fn sync_roost_from_remote(&self, ws: &WorkspaceId, session_id: &str) -> PortResult<()> {
-        let batch = self.remote_hub.roost_export_local_frames(
-            lody_ports::RoostSyncScope::Plaintext(ws),
-            session_id,
-            0,
-            1024 * 1024,
-        )?;
-        if !batch.frames.is_empty() {
-            self.caller_hub.roost_import_remote_frames(
-                lody_ports::RoostSyncScope::Plaintext(ws),
-                session_id,
-                &batch.frames,
-            )?;
-        }
-        Ok(())
+        copy_history(&self.remote_hub, &self.caller_hub, ws, session_id)
     }
 
     fn set_fail_doc_push_once(&self) {

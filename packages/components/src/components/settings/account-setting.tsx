@@ -1,3 +1,4 @@
+import { runConfirmedAction } from '@/lib/run-confirmed-action';
 import { useLegacyWorkspaceMutation } from '@/hooks/use-legacy-workspace-query';
 import { useReferralPolicyRefresh } from '@/hooks/use-referral-policy-refresh';
 import { useOpenSettings } from '@/hooks/use-open-settings';
@@ -350,19 +351,14 @@ function CloudAccountSettings({
         return result.data as Invitation;
       }
       if (result.error?.code === FREE_WORKSPACE_MEMBER_LIMIT_REACHED_CODE) {
+        // The invite dialog has closed; reopening it shows what the limit means.
         setMemberLimitReachedFromError(true);
-        return null;
+        throw new Error(t('workspace.invite.limitTitle'));
       }
-      if (result.error) {
-        throw new Error(result.error.message || 'Failed to create invitation');
-      }
-      return null;
+      throw new Error(t('workspace.invite.errorDescription'));
     } catch (error) {
       console.error('Failed to invite member:', error);
-      toast.error(t('workspace.invite.error'), {
-        description: t('workspace.invite.errorDescription'),
-      });
-      return null;
+      throw error;
     }
   };
 
@@ -686,41 +682,60 @@ function CloudAccountSettings({
     [authBaseUrl, sessionToken, t]
   );
 
+  /** The person kept working meanwhile; only a page of the workspace that is gone moves. */
+  const leaveRemovedWorkspace = (slug: string | undefined) => {
+    if (!slug) return;
+    clearPreferredWorkspaceSlugIfMatch(slug);
+    if (router.state.location.pathname.split('/')[1] === slug) void router.navigate({ to: '/' });
+  };
+
   const handleLeaveOrganization = async () => {
-    try {
-      const slug = activeOrganization?.slug;
-      if (activeOrganization) {
-        await leaveOrganization(activeOrganization.id);
+    const organization = activeOrganization;
+    if (!organization) return;
+    await runConfirmedAction(
+      t,
+      async () => {
+        try {
+          await leaveOrganization(organization.id);
+        } catch (error) {
+          console.error('Failed to leave workspace:', error);
+          throw new Error(t('common.tryAgain'));
+        }
+        leaveRemovedWorkspace(organization.slug);
+      },
+      {
+        pendingTitle: t('common.processing'),
+        failureTitle: t('common.error'),
+        offerRetry: false,
       }
-      if (slug) clearPreferredWorkspaceSlugIfMatch(slug);
-      void router.navigate({ to: '/' });
-    } catch (error) {
-      console.error('Failed to leave workspace:', error);
-      toast.error(t('common.error'), {
-        description: t('common.tryAgain'),
-      });
-    }
+    );
   };
 
   const handleDeleteOrganization = async () => {
-    try {
-      const slug = activeOrganization?.slug;
-      if (activeOrganization) {
-        await deleteOrganization(activeOrganization.id);
+    const organization = activeOrganization;
+    if (!organization) return;
+    await runConfirmedAction(
+      t,
+      async () => {
+        try {
+          await deleteOrganization(organization.id);
+        } catch (error) {
+          console.error('Failed to delete workspace:', error);
+          throw isE2eeActionTimeoutError(error)
+            ? new Error(t('e2ee.delete.timeout'))
+            : new Error(t('common.tryAgain'));
+        }
+        leaveRemovedWorkspace(organization.slug);
+      },
+      {
+        pendingTitle: t('common.processing'),
+        failureTitle: t('common.error'),
+        offerRetry: false,
       }
-      if (slug) clearPreferredWorkspaceSlugIfMatch(slug);
-      void router.navigate({ to: '/' });
-    } catch (error) {
-      console.error('Failed to delete workspace:', error);
-      toast.error(t('common.error'), {
-        description: isE2eeActionTimeoutError(error)
-          ? t('e2ee.delete.timeout')
-          : t('common.tryAgain'),
-      });
-    }
+    );
   };
 
-  const handleDeleteAccount = useCallback(async () => {
+  const deleteAccount = useCallback(async () => {
     try {
       // Each service checks ownership. A refused workspace must not block account deletion.
       const ownedOrgs = organizations ?? [];
@@ -753,12 +768,16 @@ function CloudAccountSettings({
       await signOut();
     } catch (error) {
       console.error('Failed to delete account:', error);
-      toast.error(t('common.error'), {
-        description: t('common.tryAgain'),
-      });
-      throw error;
+      throw new Error(t('common.tryAgain'));
     }
   }, [authClient, organizations, platform.e2eeWorkspaces, signOut, t]);
+  const handleDeleteAccount = useCallback(async () => {
+    await runConfirmedAction(t, deleteAccount, {
+      pendingTitle: t('common.processing'),
+      failureTitle: t('common.error'),
+      offerRetry: false,
+    });
+  }, [deleteAccount, t]);
 
   if (orgLoading) {
     return (
