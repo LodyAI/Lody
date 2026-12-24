@@ -1594,6 +1594,58 @@ async fn e2ee_controller_joins_concurrent_ledger_reads_and_forgets_them_on_resta
     assert_eq!(restarted.read().await, Some(false));
 }
 
+/// A daemon that restarts with a halt an older version recorded stays halted, without treating its
+/// data as damaged, until it reads the ledger; then the workspace works again.
+#[tokio::test]
+async fn e2ee_controller_leaves_an_older_versions_upgrade_halt_after_a_restart() {
+    let mut fx = LedgerReadFixture::new().await;
+    fx.owner.rotate_epoch(1);
+    fx.owner.sync_into_cloud(&mut fx.cloud.lock());
+    let position = fx.owner.records.len() - 1;
+    let state_file = find_file(fx.tmp.path(), "runtime-state.json").expect("runtime state");
+    let mut state: Value = serde_json::from_slice(&std::fs::read(&state_file).unwrap()).unwrap();
+    state["upgradeRequired"] = json!(true);
+    state["safetyFlags"]["upgradeHalts"] = json!([{
+        "position": position,
+        "headHex": to_lower_hex(&fx.owner.record_hashes[position]),
+        "requiredVersion": null,
+        "requiredCapabilities": [99],
+        "detail": "written by an older version",
+    }]);
+    std::fs::write(&state_file, serde_json::to_vec(&state).unwrap()).unwrap();
+
+    let restarted = LedgerReadFixture::start_controller(&fx.tmp, &fx.clock, &fx.origin);
+    restarted.restore_persisted_workspaces().await.unwrap();
+    assert!(
+        matches!(
+            restarted.mount_state(LEDGER_READ_WS),
+            E2eeWorkspaceMountState::UpgradeRequired { .. }
+        ),
+        "{:?}",
+        restarted.mount_state(LEDGER_READ_WS)
+    );
+    assert!(!restarted.allows_remote_pulls(LEDGER_READ_WS).unwrap());
+
+    assert!(restarted.mount_state(LEDGER_READ_WS).wants_periodic_sync());
+    restarted.sync_workspace_e2ee(LEDGER_READ_WS).await.unwrap();
+    assert!(
+        restarted.allows_remote_pulls(LEDGER_READ_WS).unwrap(),
+        "{:?}",
+        restarted.mount_state(LEDGER_READ_WS)
+    );
+}
+
+fn find_file(dir: &std::path::Path, name: &str) -> Option<std::path::PathBuf> {
+    std::fs::read_dir(dir).ok()?.flatten().find_map(|entry| {
+        let path = entry.path();
+        if path.is_dir() {
+            find_file(&path, name)
+        } else {
+            (entry.file_name() == name).then_some(path)
+        }
+    })
+}
+
 #[tokio::test]
 async fn e2ee_controller_pair_remote_offer_end_to_end() {
     let tmp = tempfile::tempdir().unwrap();

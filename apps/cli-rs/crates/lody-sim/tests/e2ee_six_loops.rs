@@ -1094,6 +1094,14 @@ async fn loop_5_recovery_vault_v1_multi_slot_restore_and_last_method_guard() {
     assert!(Argon2idParams::recovery_vault_v1().m_cost_kib >= 19456);
 }
 
+/// How desktop commands encode a synthetic account ID when they check who owns the custody.
+fn desktop_user_id_hex(account: &str) -> String {
+    let mut id = [0u8; 32];
+    id[0] = 0xff;
+    id[1..=account.len()].copy_from_slice(account.as_bytes());
+    hex::encode(id)
+}
+
 #[tokio::test]
 async fn loop_6_device_revoke_member_remove_pending_wipe_and_upgrade_required_recovery() {
     tokio::time::pause();
@@ -1145,7 +1153,7 @@ async fn loop_6_device_revoke_member_remove_pending_wipe_and_upgrade_required_re
         .exec_e2ee(
             &ws,
             "create_group",
-            json!({ "userId": "alice@lody", "membershipId": owner_member_hex }),
+            json!({ "userIdHex": desktop_user_id_hex("alice@lody"), "membershipId": owner_member_hex }),
         )
         .await
         .expect("create_group");
@@ -1471,7 +1479,7 @@ async fn loop_6_device_revoke_member_remove_pending_wipe_and_upgrade_required_re
     .expect("open admin device secrets");
 
     let mut rng = OsCryptoRng;
-    let (cap_rec_cbor, _cap_rec_hash) = sign_ordinary_record_with_rng(
+    let (cap_rec_cbor, cap_rec_hash) = sign_ordinary_record_with_rng(
         &admin_secrets.signature_seed,
         &admin_container.device_id,
         &tip_hash,
@@ -1560,14 +1568,21 @@ async fn loop_6_device_revoke_member_remove_pending_wipe_and_upgrade_required_re
             .starts_with(E2EE_REASON_UPGRADE_REQUIRED)
     );
 
-    // Upgrade client to support capability 99 -> unlock remains halted until ledger replay verifies exact (next_pos, cap_rec_hash)!
+    // The upgraded app only calls `unlock` at start. That replays the ledger, which verifies the
+    // exact (next_pos, cap_rec_hash) and clears the halt. Without a network the halt stays.
     let admin_upgraded = admin_still_old.restart(Some(vec![1, 2, 99])).await;
-    drop(
-        admin_upgraded
-            .exec_e2ee(&ws, "unlock", json!({ "genesisHash": genesis_hash }))
-            .await
-            .expect_err("unlock alone must not clear persisted upgrade halt"),
+    cloud.inject_error(
+        loro_e2ee::SimBackendOp::FetchLedger,
+        loro_e2ee::BackendError::Network("offline".into()),
     );
+    let offline_err = admin_upgraded
+        .exec_e2ee(&ws, "unlock", json!({ "genesisHash": genesis_hash }))
+        .await
+        .expect_err("the halt cannot be checked without the ledger");
+    assert_eq!(offline_err.kind, PortErrorKind::Unavailable);
+    assert!(admin_upgraded.is_receiving_held(&ws));
+
+    // Once online, a ledger sync alone finishes that unlock.
     let recovered = admin_upgraded
         .exec_e2ee(&ws, "sync_ledger", json!({}))
         .await
@@ -1596,12 +1611,6 @@ async fn loop_6_device_revoke_member_remove_pending_wipe_and_upgrade_required_re
     assert_eq!(report.blocked_rooms, 0);
     assert_eq!(stored_doc_epochs(&streams, doc_id).await, [1, 3, 3]);
 
-    // `sync_ledger` reports `unlocked` but leaves the cloud credential locked, so without this
-    // second unlock `set_active` succeeds and the workspace silently stays offline.
-    admin_upgraded
-        .exec_e2ee(&ws, "unlock", json!({ "genesisHash": genesis_hash }))
-        .await
-        .expect("unlock after the halt is cleared");
     admin_upgraded
         .runtime
         .set_active(Some(ws.clone()))
@@ -1615,6 +1624,95 @@ async fn loop_6_device_revoke_member_remove_pending_wipe_and_upgrade_required_re
         .push_doc(&ws, doc_id, write_line(&doc, "AFTER_UNLOCK"))
         .await;
     assert_eq!(stored_doc_epochs(&streams, doc_id).await, [1, 3, 3, 3]);
+
+    // The next such upgrade, online: `unlock` alone brings the workspace back.
+    let (next_cap_cbor, next_cap_hash) = sign_ordinary_record_with_rng(
+        &admin_secrets.signature_seed,
+        &admin_container.device_id,
+        &cap_rec_hash,
+        &Operation::DeclareCapabilities {
+            capabilities: vec![1, 2, 99, 100],
+        },
+        &mut rng,
+        &ProtocolProfile::LODY_V1,
+    )
+    .expect("sign second DeclareCapabilities");
+    cloud
+        .append_ledger_event(&genesis, next_pos + 1, next_cap_cbor)
+        .await
+        .expect("append second future capability record");
+    admin_upgraded
+        .exec_e2ee(&ws, "sync_ledger", json!({}))
+        .await
+        .expect_err("capability 100 halts this version");
+    let admin_upgraded = admin_upgraded.restart(Some(vec![1, 2, 99, 100])).await;
+    let unlocked = admin_upgraded
+        .exec_e2ee(&ws, "unlock", json!({ "genesisHash": genesis_hash }))
+        .await
+        .expect("unlock clears the halt of an older version");
+    assert_eq!(unlocked["state"]["phase"], "unlocked");
+    admin_upgraded
+        .runtime
+        .set_active(Some(ws.clone()))
+        .await
+        .expect("active after the second upgrade");
+    admin_upgraded
+        .push_doc(&ws, doc_id, write_line(&doc, "AFTER_SECOND_UPGRADE"))
+        .await;
+    assert_eq!(stored_doc_epochs(&streams, doc_id).await, [1, 3, 3, 3, 3]);
+
+    // A sync only finishes an unlock that a halt stopped. It never opens a locked workspace.
+    admin_upgraded
+        .exec_e2ee(&ws, "lock", json!({}))
+        .await
+        .expect("lock");
+    let locked = admin_upgraded
+        .exec_e2ee(&ws, "sync_ledger", json!({}))
+        .await
+        .expect("a locked workspace still reads its ledger");
+    assert_eq!(locked["state"]["phase"], "locked");
+    assert!(
+        admin_upgraded.at_rest_keys.key_for(&ws.0).is_none(),
+        "the local database stays closed"
+    );
+    admin_upgraded
+        .exec_e2ee(&ws, "unlock", json!({}))
+        .await
+        .expect("unlock again");
+
+    // The desktop window reads the ledger itself and hands the records over.
+    let (desktop_cap_cbor, desktop_cap_hash) = sign_ordinary_record_with_rng(
+        &admin_secrets.signature_seed,
+        &admin_container.device_id,
+        &next_cap_hash,
+        &Operation::DeclareCapabilities {
+            capabilities: vec![1, 2, 99, 100, 101],
+        },
+        &mut rng,
+        &ProtocolProfile::LODY_V1,
+    )
+    .expect("sign third DeclareCapabilities");
+    let page = json!({ "page": {
+        "workspaceId": ws.0,
+        "genesisHash": genesis_hash,
+        "startIndex": next_pos + 2,
+        "recordsHex": [hex::encode(&desktop_cap_cbor)],
+        "checkpoint": { "headHash": hex::encode(desktop_cap_hash), "length": next_pos + 3 },
+        "nextCursor": null,
+        "position": format!("p1:{}:{}:tail", ws.0, next_pos + 3),
+    }});
+    let halted = admin_upgraded
+        .exec_e2ee(&ws, "desktop_ingest_ledger_records", page.clone())
+        .await
+        .expect("a page this version cannot read is reported in the status");
+    assert_eq!(halted["upgradeRequiredAt"], next_pos + 2);
+    let admin_upgraded = admin_upgraded.restart(Some(vec![1, 2, 99, 100, 101])).await;
+    let ingested = admin_upgraded
+        .exec_e2ee(&ws, "desktop_ingest_ledger_records", page)
+        .await
+        .expect("ingest after the third upgrade");
+    assert_eq!(ingested["length"], next_pos + 3);
+    assert!(ingested["upgradeRequiredAt"].is_null(), "{ingested}");
 
     let mut saw_upgrade_event = false;
     while let Ok(ev) = admin_events.try_recv() {

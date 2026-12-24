@@ -1775,6 +1775,14 @@ impl LoroE2eeRuntimeEngine {
         stored.ledger_checkpoint_cbor = next_ckpt
             .encode()
             .map_err(|e| map_desktop_runtime_err(&e))?;
+        // Records an older version could not read are verified now.
+        stored.safety_flags.upgrade_halts.retain(|halt| {
+            !new_view.has_verified_tip(LedgerTip {
+                head: halt.head,
+                length: halt.position + 1,
+            })
+        });
+        stored.upgrade_required = !stored.safety_flags.upgrade_halts.is_empty();
         match self
             .store
             .save_atomic(&scope, Some(expected_rev), &stored)

@@ -448,7 +448,7 @@ impl WiredE2eeBundle {
                                     break;
                                 }
                                 let state = sync_controller.mount_state(&ws_id);
-                                if !state.is_fail_closed()
+                                if state.wants_periodic_sync()
                                     && let Err(sync_err) = sync_controller.sync_workspace_e2ee(&ws_id).await
                                 {
                                     lody_telemetry::tracing::debug!(workspace_id = %ws_id, error = %sync_err, "e2ee periodic workspace sync failed");
