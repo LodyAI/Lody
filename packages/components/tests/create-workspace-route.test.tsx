@@ -25,6 +25,9 @@ const fixture = vi.hoisted(() => ({
   allowExisting: undefined as boolean | undefined,
   moveFrom: undefined as string | undefined,
   moves: [] as string[][],
+  electron: false,
+  opened: [] as string[],
+  checkout: vi.fn(async (_request: object): Promise<{ url: string }> => ({ url: '' })),
   mobile: false,
   signedOut: 0,
   router: undefined as AnyRouter | undefined,
@@ -67,7 +70,10 @@ vi.mock('@tanstack/react-router', async (original) => ({
 const stable = vi.hoisted(() => ({
   translation: { t: (key: string) => key, i18n: { language: 'en' } },
   session: { status: 'authenticated', user: { id: 'account' } },
-  availability: { canCreateFree: true },
+  availability: { canCreateFree: true } as {
+    canCreateFree: boolean;
+    canCreatePaidEncrypted?: true;
+  },
   pricing: { monthlyAmountCents: 1000, yearlyAmountCents: 9600, yearlyOfferKey: null },
 }));
 vi.mock('react-i18next', async (importOriginal) => ({
@@ -123,7 +129,8 @@ vi.mock('@lody/platform/react', async () => {
       fixture.referralLead = false;
       for (const listener of fixture.referralListeners) listener();
     },
-    useCloudAction: () => unusedAction,
+    useCloudAction: (operation: { name: string }) =>
+      operation.name === 'billing:createCheckoutSession' ? fixture.checkout : unusedAction,
   };
 });
 vi.mock('@/hooks/use-authenticated-convex', () => ({
@@ -182,9 +189,14 @@ vi.mock('../src/providers/convex-provider', () => ({
 vi.mock('@/lib/native-platform', () => ({ isNativeAppShell: () => false }));
 vi.mock('@/lib/electron', async (importOriginal) => ({
   ...(await importOriginal<typeof import('../src/lib/electron')>()),
-  isElectronRenderer: () => false,
+  isElectronRenderer: () => fixture.electron,
 }));
-vi.mock('@/lib/native-browser', () => ({ openExternalUrl: async () => false }));
+vi.mock('@/lib/native-browser', () => ({
+  openExternalUrl: async (url: string) => {
+    fixture.opened.push(url);
+    return fixture.electron;
+  },
+}));
 
 vi.mock('../src/providers/local-platform-provider', () => ({
   useLocalWorkspaceListing: () => [
@@ -234,6 +246,10 @@ beforeEach(() => {
   fixture.referralLead = false;
   fixture.serverWorkspaces = new Set();
   stable.availability.canCreateFree = true;
+  delete stable.availability.canCreatePaidEncrypted;
+  fixture.electron = false;
+  fixture.opened = [];
+  fixture.checkout.mockReset();
   fixture.createOrganization = vi.fn(async (name: string, slug: string) => ({
     id: 'w',
     name,
@@ -295,12 +311,82 @@ describe('moving a local workspace', () => {
     expect(fixture.moves).toEqual([['lw_one', 'ws-new']]);
   });
 
-  it('falls back to an ordinary workspace when only a paid one is left', async () => {
+  it('falls back to an ordinary workspace when the server cannot encrypt a paid one', async () => {
     fixture.moveFrom = 'lw_one';
     fixture.allowExisting = true;
     stable.availability.canCreateFree = false;
     await render();
     expect(encryptedOption().getAttribute('aria-checked')).toBe('false');
+  });
+
+  describe('without a free workspace left', () => {
+    const navigate = vi.fn(async () => {});
+    const created = (request: { name: string; slug: string }) => ({
+      workspaceId: 'ws-paid',
+      name: request.name,
+      slug: request.slug,
+      contentMode: 'e2ee' as const,
+      contentModeVersion: 1 as const,
+      genesisHash: 'bb'.repeat(32),
+      cryptoOrgId: 'bb'.repeat(32),
+      activation: 'control-only' as const,
+      checkoutPending: true as const,
+    });
+    const submit = async () => {
+      await render();
+      expect(encryptedOption().getAttribute('aria-checked')).toBe('true');
+      await typeInto('workspace-slug', 'notes');
+      await click('organization.continueToCheckout');
+    };
+    beforeEach(() => {
+      navigate.mockClear();
+      fixture.router = { navigate } as unknown as AnyRouter;
+      fixture.moveFrom = 'lw_one';
+      fixture.allowExisting = true;
+      fixture.electron = true;
+      stable.availability.canCreateFree = false;
+      stable.availability.canCreatePaidEncrypted = true;
+      fixture.create = vi.fn(async (request) => created(request));
+      fixture.checkout.mockResolvedValue({ url: 'https://checkout.test/pay' });
+    });
+    const billing = {
+      to: '/$workspaceName/settings/billing',
+      params: { workspaceName: 'notes' },
+      replace: true,
+    };
+
+    it('creates an encrypted workspace, opens its checkout and hands it to the move', async () => {
+      await submit();
+      expect(fixture.create).toHaveBeenCalledWith(expect.objectContaining({ paid: true }));
+      expect(fixture.checkout).toHaveBeenCalledWith(
+        expect.objectContaining({ workspaceId: 'ws-paid', returnTarget: 'desktop' })
+      );
+      expect(fixture.opened).toEqual(['https://checkout.test/pay']);
+      expect(fixture.moves).toEqual([['lw_one', 'ws-paid']]);
+      expect(navigate).toHaveBeenCalledWith(billing);
+    });
+
+    it('opens the billing page when the checkout cannot start', async () => {
+      vi.spyOn(console, 'error').mockImplementation(() => {});
+      fixture.checkout.mockRejectedValue(new Error('payment service unavailable'));
+      await submit();
+      expect(fixture.opened).toEqual([]);
+      expect(navigate).toHaveBeenCalledWith(billing);
+    });
+
+    it('explains an earlier unpaid workspace and keeps nothing to resume', async () => {
+      vi.spyOn(console, 'error').mockImplementation(() => {});
+      fixture.create = vi.fn(async () => {
+        throw Object.assign(new Error('refused'), {
+          data: { code: 'workspace_checkout_already_pending' },
+        });
+      });
+      await submit();
+      expect(fixture.checkout).not.toHaveBeenCalled();
+      expect(fixture.moves).toEqual([]);
+      expect(container!.textContent).toContain('e2ee.create');
+      expect(Object.keys(localStorage)).toEqual([]);
+    });
   });
 });
 

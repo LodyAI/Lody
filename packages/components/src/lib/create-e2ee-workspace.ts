@@ -25,6 +25,8 @@ const UNRESERVED_REFUSALS = new Set([
   'workspace_slug_taken',
   // Checked only after no retained reservation exists for the request ID.
   'free_workspace_limit_reached',
+  'workspace_checkout_already_pending',
+  'workspace_slug_unavailable',
 ]);
 
 /** Server refusal codes that have translated `e2ee.create.reason.<code>` copy. */
@@ -116,7 +118,8 @@ export function e2eeCreationIntent(
 export async function createPreparedE2eeWorkspace(
   port: PlatformE2eeWorkspaces,
   storage: Storage,
-  pending: PendingE2eeWorkspace
+  pending: PendingE2eeWorkspace,
+  options: { paid?: boolean } = {}
 ) {
   if (!port.prepareCreation) throw new Error('Device custody unavailable');
   const prepared = await port.prepareCreation(pending);
@@ -137,6 +140,7 @@ export async function createPreparedE2eeWorkspace(
       genesisRecordHex: prepared.genesisRecordHex,
       deviceCredentialHash: prepared.deviceCredentialHash,
       developerMode: true,
+      ...(options.paid ? { paid: true as const } : {}),
     });
   } catch (error) {
     const code = e2eeCreationErrorCode(error);

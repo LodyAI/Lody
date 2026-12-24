@@ -7939,6 +7939,8 @@
   "e2ee.create.reason.e2ee_genesis_already_bound": "esta identidad de dispositivo ya está vinculada a otro espacio de trabajo",
   "e2ee.create.reason.e2ee_account_identity_conflict": "conflicto de identidad de cuenta",
   "e2ee.create.reason.workspace_slug_taken": "ese identificador de URL del espacio de trabajo ya está en uso",
+  "e2ee.create.reason.workspace_slug_unavailable": "ese identificador de URL del espacio de trabajo ya está en uso",
+  "e2ee.create.reason.workspace_checkout_already_pending": "ya tienes un espacio de trabajo pendiente de pago. Págalo o elimínalo primero",
   "e2ee.create.reason.free_workspace_limit_reached": "se ha alcanzado el límite de espacios de trabajo gratuitos",
   "invite.success.openWorkspace": "Abrir espacio de trabajo",
   "e2ee.team.desktopHint": "Los espacios de trabajo cifrados requieren la aplicación Lody Desktop para crear las claves del dispositivo localmente.",

@@ -8221,6 +8221,8 @@
   "e2ee.create.reason.e2ee_genesis_already_bound": "此设备身份已绑定到其他工作区",
   "e2ee.create.reason.e2ee_account_identity_conflict": "账号身份冲突",
   "e2ee.create.reason.workspace_slug_taken": "该工作区链接标识已被占用",
+  "e2ee.create.reason.workspace_slug_unavailable": "该工作区链接标识已被占用",
+  "e2ee.create.reason.workspace_checkout_already_pending": "你已有一个等待付款的工作区，请先完成付款或删除它",
   "e2ee.create.reason.free_workspace_limit_reached": "已达到免费工作区数量上限",
   "invite.success.openWorkspace": "打开工作区",
   "e2ee.team.desktopHint": "加密工作区需要在 Lody 桌面端本地生成设备密钥。",

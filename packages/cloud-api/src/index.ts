@@ -930,6 +930,8 @@ export type CloudApi = {
       Record<string, never>,
       {
         canCreateFree: boolean;
+        /** This server can create an encrypted workspace that opens after payment. */
+        canCreatePaidEncrypted?: true;
         current: number;
         limit: number;
         pendingWorkspace: { workspaceId: string; workspaceSlug: string } | null;

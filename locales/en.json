@@ -8222,6 +8222,8 @@
   "e2ee.create.reason.e2ee_genesis_already_bound": "this device identity is already bound to another workspace",
   "e2ee.create.reason.e2ee_account_identity_conflict": "account identity conflict",
   "e2ee.create.reason.workspace_slug_taken": "that workspace URL handle is already taken",
+  "e2ee.create.reason.workspace_slug_unavailable": "that workspace URL handle is already taken",
+  "e2ee.create.reason.workspace_checkout_already_pending": "you already have a workspace waiting for payment. Pay for it or delete it first",
   "e2ee.create.reason.free_workspace_limit_reached": "your free workspace limit has been reached",
   "invite.success.openWorkspace": "Open workspace",
   "e2ee.team.desktopHint": "Encrypted workspaces require the Lody Desktop app to create device keys locally.",

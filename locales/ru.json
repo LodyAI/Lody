@@ -8083,6 +8083,8 @@
   "e2ee.create.reason.e2ee_genesis_already_bound": "идентификатор этого устройства уже привязан к другому рабочему пространству",
   "e2ee.create.reason.e2ee_account_identity_conflict": "конфликт идентификатора аккаунта",
   "e2ee.create.reason.workspace_slug_taken": "этот URL-адрес рабочего пространства уже занят",
+  "e2ee.create.reason.workspace_slug_unavailable": "этот URL-адрес рабочего пространства уже занят",
+  "e2ee.create.reason.workspace_checkout_already_pending": "у вас уже есть рабочее пространство, ожидающее оплаты. Сначала оплатите или удалите его",
   "e2ee.create.reason.free_workspace_limit_reached": "достигнут лимит бесплатных рабочих пространств",
   "invite.success.openWorkspace": "Открыть рабочее пространство",
   "e2ee.team.desktopHint": "Для зашифрованных рабочих пространств требуется приложение Lody Desktop, чтобы локально создать ключи устройства.",

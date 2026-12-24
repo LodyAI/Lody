@@ -7938,6 +7938,8 @@
   "e2ee.create.reason.e2ee_genesis_already_bound": "このデバイスIDは別のワークスペースに紐付けられています",
   "e2ee.create.reason.e2ee_account_identity_conflict": "アカウントIDの競合が発生しました",
   "e2ee.create.reason.workspace_slug_taken": "そのワークスペースURLハンドルはすでに使用されています",
+  "e2ee.create.reason.workspace_slug_unavailable": "そのワークスペースURLハンドルはすでに使用されています",
+  "e2ee.create.reason.workspace_checkout_already_pending": "支払い待ちのワークスペースがすでにあります。先に支払いを完了するか、削除してください",
   "e2ee.create.reason.free_workspace_limit_reached": "無料ワークスペースの上限に達しました",
   "invite.success.openWorkspace": "ワークスペースを開く",
   "e2ee.team.desktopHint": "暗号化ワークスペースでは、デバイスキーをローカルで生成するために Lody Desktop アプリが必要です。",

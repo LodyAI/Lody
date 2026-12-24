@@ -8225,6 +8225,8 @@
   "e2ee.create.reason.e2ee_genesis_already_bound": "此裝置身分已綁定至其他工作區",
   "e2ee.create.reason.e2ee_account_identity_conflict": "帳號身分衝突",
   "e2ee.create.reason.workspace_slug_taken": "該工作區網址識別碼已被使用",
+  "e2ee.create.reason.workspace_slug_unavailable": "該工作區網址識別碼已被使用",
+  "e2ee.create.reason.workspace_checkout_already_pending": "你已有一個等待付款的工作區，請先完成付款或刪除它",
   "e2ee.create.reason.free_workspace_limit_reached": "已達免費工作區數量上限",
   "invite.success.openWorkspace": "開啟工作區",
   "e2ee.team.desktopHint": "加密工作區需要在 Lody 桌面端本機產生裝置金鑰。",
