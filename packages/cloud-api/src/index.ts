@@ -87,10 +87,11 @@ import type { E2eeMachineSharingRequests, E2eeMachineSharingReplies } from './e2
 export type * from './e2ee-machine-sharing';
 export type * from './cloud-machines';
 export {
-  CLOUD_MEMORY_API_PREFIX,
+  CLOUDFS_API_PREFIX,
   CloudMemoryHttpError,
-  cloudMemoryPaths,
-  createCloudMemoryHttpClient,
+  cloudFsPaths,
+  createCloudFsControlHttpClient,
+  createCloudFsMemoryStoragePort,
 } from './memory-storage';
 export type * from './memory-storage';
 import type {

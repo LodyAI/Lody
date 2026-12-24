@@ -26,7 +26,8 @@ import { ConvexClient, ConvexHttpClient } from 'convex/browser';
 import { z } from 'zod';
 import {
   api,
-  createCloudMemoryHttpClient,
+  createCloudFsControlHttpClient,
+  createCloudFsMemoryStoragePort,
   makeBatchMailboxStatus,
   makeInlineMachineComplete,
   makeInlineMailboxFetch,
@@ -1151,12 +1152,18 @@ export function createCloudCliPort(options: CloudCliPortOptions): CloudPort {
       options.memoryStorage !== undefined
         ? options.memoryStorage
         : options.cloudMemoryEnabled === true
-          ? createCloudMemoryHttpClient({
-              apiBaseUrl: authSiteUrl,
-              getBearerToken: () => options.token,
-              fetch: getCliHttpFetch({ logger: options.logger }),
-              defaultActor: { kind: 'daemon', requesterUserId: options.identity.userId },
-            })
+          ? (() => {
+              const cliFetch = getCliHttpFetch({ logger: options.logger });
+              return createCloudFsMemoryStoragePort({
+                controlPlane: createCloudFsControlHttpClient({
+                  apiBaseUrl: authSiteUrl,
+                  getBearerToken: () => options.token,
+                  fetch: cliFetch,
+                }),
+                fetch: cliFetch,
+                defaultActor: { kind: 'daemon', requesterUserId: options.identity.userId },
+              });
+            })()
           : null,
     remoteAutomation: {
       verifyControl: async (input) => {

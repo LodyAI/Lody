@@ -67,14 +67,13 @@ Root and [CLI](../../AGENTS.md) rules apply. Design intent lives in
   searches with `isMemoryRepoAccessibleToUser` (rejecting archived repositories
   and private repositories owned by other users).
 - `updateRepo`, `migrateStorage`, and `deleteRepo` are owner-only (including
-  archived repositories for `deleteRepo`). Cloud repository lifecycle calls
-  (`initRepo`, `syncRepoMeta`, `deleteRepo`) complete before mutating the
-  Workspace Flock row so server-side authorization never drifts from Flock;
+  archived repositories for `deleteRepo`). When `deleteRepo` targets a cloud
+  repository, remove the cloud prefix before deleting the Workspace Flock row;
   `migrateStorage` serializes per `memoryId`, migrates only validated content
   files (excluding `.git` and `.history`), and verifies target file presence
   and byte size before cutting over Flock. Cloud `listHistory` and
-  `revertCommit` delegate to the cloud backend when supported, accepting
-  `MEMORY_REPO_COMMIT_ID_PATTERN` snapshot IDs.
+  `revertCommit` delegate to the cloud backend (backed by `.history/` immutable
+  snapshots), accepting `MEMORY_REPO_COMMIT_ID_PATTERN` snapshot IDs.
 - When `deleteLocalFiles` is `true` on a local repository, require the host
   machine and remove the validated local directory before deleting the
   Workspace Flock row so a failed deletion cannot orphan files on disk.

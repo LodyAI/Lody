@@ -275,32 +275,21 @@ export class MemoryRepoService {
 
     if (storageKind === 'cloud') {
       const cloudMemory = await this.requireProvisionedCloud(signal);
+      const backend = cloudMemory.openRepo({ workspaceId: this.workspaceId, memoryId: doc.id });
       const starterFiles: Array<readonly [string, string]> = [
         [MEMORY_SOUL_FILE, soulContent],
         [MEMORY_INDEX_FILE, indexContent],
         ...extraFiles.entries(),
       ];
-      if (typeof cloudMemory.initRepo === 'function') {
+      for (const [relPath, content] of starterFiles) {
         await this.runBackendOp(() =>
-          cloudMemory.initRepo!(
-            {
-              workspaceId: this.workspaceId,
-              memoryId: doc.id,
-              ownerUserId: doc.ownerUserId,
-              visibility: doc.visibility,
-              files: starterFiles.map(([filePath, content]) => ({ path: filePath, content })),
-              actor: { kind: 'user', requesterUserId: ownerUserId },
-            },
+          backend.write(
+            relPath,
+            content,
+            { mode: 'replace', actor: { kind: 'user', requesterUserId: ownerUserId } },
             signal
           )
         );
-      } else {
-        const backend = cloudMemory.openRepo({ workspaceId: this.workspaceId, memoryId: doc.id });
-        for (const [relPath, content] of starterFiles) {
-          await this.runBackendOp(() =>
-            backend.write(relPath, content, { mode: 'replace' }, signal)
-          );
-        }
       }
     } else {
       const backend = this.openLocalBackend(doc.id);
@@ -363,22 +352,6 @@ export class MemoryRepoService {
     const nextVisibility = input.visibility ?? existing.visibility;
     const nextArchived =
       input.isArchived !== undefined ? (input.isArchived ? true : undefined) : existing.isArchived;
-
-    if (existing.storage.kind === 'cloud' && typeof this.cloudMemory?.syncRepoMeta === 'function') {
-      const syncRepoMeta = this.cloudMemory.syncRepoMeta.bind(this.cloudMemory);
-      await this.runBackendOp(() =>
-        syncRepoMeta(
-          {
-            workspaceId: this.workspaceId,
-            memoryId: existing.id,
-            ownerUserId: existing.ownerUserId,
-            visibility: nextVisibility,
-            ...(nextArchived !== undefined ? { isArchived: nextArchived } : {}),
-          },
-          signal
-        )
-      );
-    }
 
     return await this.withFlockWrite((flock) => {
       const doc = readMemoryRepoFromFlock(flock, input.memoryId);
@@ -741,59 +714,26 @@ export class MemoryRepoService {
       if (targetKind === 'cloud') {
         const cloudMemory = await this.requireProvisionedCloud(signal);
         destination = cloudMemory.openRepo({ workspaceId: this.workspaceId, memoryId: doc.id });
-        if (typeof cloudMemory.initRepo === 'function') {
-          await this.runBackendOp(() =>
-            cloudMemory.initRepo!(
-              {
-                workspaceId: this.workspaceId,
-                memoryId: doc.id,
-                ownerUserId: doc.ownerUserId,
-                visibility: doc.visibility,
-                files: filesToCopy.map(({ path: filePath, content, tags, description }) => ({
-                  path: filePath,
-                  content,
-                  ...(tags ? { tags } : {}),
-                  ...(description !== undefined ? { description } : {}),
-                })),
-                actor: { kind: 'user', requesterUserId },
-              },
-              signal
-            )
-          );
-        } else {
-          for (const file of filesToCopy) {
-            await this.runBackendOp(() =>
-              destination.write(
-                file.path,
-                file.content,
-                {
-                  mode: 'replace',
-                  ...(file.tags ? { tags: file.tags } : {}),
-                  ...(file.description !== undefined ? { description: file.description } : {}),
-                },
-                signal
-              )
-            );
-          }
-        }
       } else {
         const localDestination = this.openLocalBackend(doc.id);
         await localDestination.ensureInitialized(undefined, signal);
         destination = localDestination;
-        for (const file of filesToCopy) {
-          await this.runBackendOp(() =>
-            destination.write(
-              file.path,
-              file.content,
-              {
-                mode: 'replace',
-                ...(file.tags ? { tags: file.tags } : {}),
-                ...(file.description !== undefined ? { description: file.description } : {}),
-              },
-              signal
-            )
-          );
-        }
+      }
+
+      for (const file of filesToCopy) {
+        await this.runBackendOp(() =>
+          destination.write(
+            file.path,
+            file.content,
+            {
+              mode: 'replace',
+              ...(file.tags ? { tags: file.tags } : {}),
+              ...(file.description !== undefined ? { description: file.description } : {}),
+              actor: { kind: 'user', requesterUserId },
+            },
+            signal
+          )
+        );
       }
 
       // Verify every migrated file landed with the expected byte size before cutting over Flock.

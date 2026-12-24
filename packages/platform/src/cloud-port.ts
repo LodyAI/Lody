@@ -11,7 +11,6 @@ import type {
   MemoryStorageEntry,
   MemoryStorageFindOptions,
   MemoryStorageHistoryOptions,
-  MemoryStorageInitRepoInput,
   MemoryStorageMoveOptions,
   MemoryStorageReadResult,
   MemoryStorageRevertOptions,
@@ -20,7 +19,6 @@ import type {
   MemoryStorageSearchOptions,
   MemoryStorageStat,
   MemoryStorageStatus,
-  MemoryStorageSyncRepoMetaInput,
   MemoryStorageTransactionOp,
   MemoryStorageWriteOptions,
   MemoryStorageWriteResult,
@@ -474,8 +472,6 @@ export interface CloudMemoryRepoBackend {
 export interface CloudMemoryStoragePort {
   getStatus(workspaceId: WorkspaceId, signal?: AbortSignal): Promise<MemoryStorageStatus>;
   ensureProvisioned(workspaceId: WorkspaceId, signal?: AbortSignal): Promise<MemoryStorageStatus>;
-  initRepo?(input: MemoryStorageInitRepoInput, signal?: AbortSignal): Promise<void>;
-  syncRepoMeta?(input: MemoryStorageSyncRepoMetaInput, signal?: AbortSignal): Promise<void>;
   deleteRepo?(input: MemoryStorageDeleteRepoInput, signal?: AbortSignal): Promise<void>;
   openRepo(input: {
     readonly workspaceId: WorkspaceId;
