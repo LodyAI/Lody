@@ -1,18 +1,26 @@
-import { useCallback, useMemo } from 'react';
+import {
+  useCallback,
+  useEffect,
+  useMemo,
+  useRef,
+  useState,
+  type CSSProperties,
+  type ReactNode,
+} from 'react';
 import { useAtomValue, useSetAtom } from 'jotai';
 import { useTranslation } from 'react-i18next';
 import { useNavigate, useSearch } from '@tanstack/react-router';
 import * as stylex from '@stylexjs/stylex';
 import {
   AlertCircle,
-  ArrowUpDown,
+  Archive,
+  ArrowLeft,
   ChevronDown,
-  FolderGit2,
-  Github,
+  Filter,
   GitPullRequest,
   Info,
-  Layers,
-  List,
+  MessageSquare,
+  MessageSquarePlus,
   RefreshCw,
   Search,
   Settings,
@@ -24,6 +32,7 @@ import {
   buildSessionPullRequestIndex,
   filterPrOverviewItems,
   groupAndSortPrOverviewItems,
+  groupPrOverviewItemsByRecency,
   isPrOverviewOpenDisplayStatus,
   mergeRemotePullRequests,
   remoteRepoKey,
@@ -36,6 +45,7 @@ import {
   type PrOverviewItem,
   type PrOverviewKnownRepo,
   type PrOverviewLinkedSession,
+  type PrOverviewRecencyGroupId,
   type PrOverviewRepoOption,
   type PrOverviewSortMode,
   type PrOverviewStateFilter,
@@ -55,7 +65,7 @@ import {
   useWindowsCaptionPadStyle,
   useWindowsCaptionRowPadStyle,
 } from '@/ui/window-drag-region';
-import { prLinkOpenDestinationAtom, setMobileDrawerOpenAtom } from '@/atoms';
+import { setMobileDrawerOpenAtom } from '@/atoms';
 import { mainPageAtWindowEdgeAtom, showNavigationSidebarAtom } from '@/atoms/layout-state';
 import { currentWorkspaceIdAtom, currentWorkspaceSlugAtom } from '@/atoms/workspace-context';
 import { localMachineIdAtom } from '@/atoms/local-probe';
@@ -66,9 +76,7 @@ import {
 } from '@/atoms/presence';
 import { isMacOSElectronRenderer, useElectronFullscreen } from '@/lib/electron';
 import { isNativeAppShell } from '@/lib/native-platform';
-import { openExternalUrl } from '@/lib/native-browser';
 import { formatCompactRelativeTime } from '@/lib/format-relative-time';
-import { GitLabIcon } from '@/lib/git-host-presentation';
 import { toast } from '@/lib/toast';
 import {
   useVisibleArchivedSessionMetas,
@@ -80,15 +88,52 @@ import { useVisibleMachineMetas } from '@/hooks/use-visible-machine-metas';
 import { useSessionActions } from '@/hooks/use-session-actions';
 import { useRepoPullRequests } from '@/hooks/use-repo-pull-requests';
 import { useStableNow } from '@/hooks/use-stable-now';
+import { RemoteRepoIcon } from '@/components/sidebar-row-shared';
 import { SidebarHistoryControls } from '@/components/sidebar-history-controls';
+import { PrTabContainer } from '@/components/sessions/pr-tab-container';
 import {
   canMachineHandleGitLabMrRpc,
-  canOpenPrTargetInApp,
   prTargetToSearchParams,
   type PrTarget,
 } from '@/components/sessions/pr-tab-target';
-import { PrOverviewRow } from './pr-overview-row';
+import {
+  SIDE_PANEL_SPLIT_RATIO_VAR,
+  SidePanelSplitHandle,
+  clampSidePanelSplitRatio,
+} from '@/components/sessions/side-panel-split-handle';
+import { PrOverviewRow, getPrSessionStateLabel } from './pr-overview-row';
 import { prOverviewStyles as styles } from './pr-overview.stylex';
+
+export type PrOverviewTab = 'all' | 'attention' | 'linked';
+
+const PR_OVERVIEW_SPLIT_RATIO_STORAGE_KEY = 'lody-pr-overview-split-ratio';
+const PR_OVERVIEW_SPLIT_RATIO_DEFAULT = 0.45;
+
+function readStoredSplitRatio(): number {
+  if (typeof window === 'undefined') return PR_OVERVIEW_SPLIT_RATIO_DEFAULT;
+  try {
+    const raw = window.localStorage.getItem(PR_OVERVIEW_SPLIT_RATIO_STORAGE_KEY);
+    if (!raw) return PR_OVERVIEW_SPLIT_RATIO_DEFAULT;
+    const parsed = Number.parseFloat(raw);
+    return Number.isFinite(parsed)
+      ? clampSidePanelSplitRatio(parsed)
+      : PR_OVERVIEW_SPLIT_RATIO_DEFAULT;
+  } catch {
+    return PR_OVERVIEW_SPLIT_RATIO_DEFAULT;
+  }
+}
+
+function writeStoredSplitRatio(ratio: number): void {
+  if (typeof window === 'undefined') return;
+  try {
+    window.localStorage.setItem(
+      PR_OVERVIEW_SPLIT_RATIO_STORAGE_KEY,
+      String(clampSidePanelSplitRatio(ratio))
+    );
+  } catch {
+    // Ignore storage quota / privacy-mode failures.
+  }
+}
 
 export type PrOverviewSearchParams = {
   repo?: string;
@@ -98,6 +143,7 @@ export type PrOverviewSearchParams = {
   group?: PrOverviewGroupMode;
   sort?: PrOverviewSortMode;
   q?: string;
+  selectedPr?: string;
 };
 
 export function parsePrOverviewSearch(search: Record<string, unknown>): PrOverviewSearchParams {
@@ -114,13 +160,20 @@ export function parsePrOverviewSearch(search: Record<string, unknown>): PrOvervi
     search.attention === 'needs_action'
       ? search.attention
       : undefined;
-  const group = search.group === 'repo' || search.group === 'flat' ? search.group : undefined;
+  const group =
+    search.group === 'time' || search.group === 'repo' || search.group === 'flat'
+      ? search.group
+      : undefined;
   const sort = search.sort === 'attention' || search.sort === 'updated' ? search.sort : undefined;
   const linked =
     search.linked === true || search.linked === '1' || search.linked === 'true' ? true : undefined;
   const repo =
     typeof search.repo === 'string' && search.repo.trim() ? search.repo.trim() : undefined;
   const q = typeof search.q === 'string' && search.q ? search.q : undefined;
+  const selectedPr =
+    typeof search.selectedPr === 'string' && search.selectedPr.trim()
+      ? search.selectedPr.trim()
+      : undefined;
   return {
     ...(repo ? { repo } : {}),
     ...(state ? { state } : {}),
@@ -129,7 +182,46 @@ export function parsePrOverviewSearch(search: Record<string, unknown>): PrOvervi
     ...(group ? { group } : {}),
     ...(sort ? { sort } : {}),
     ...(q ? { q } : {}),
+    ...(selectedPr ? { selectedPr } : {}),
   };
+}
+
+function resolveActiveTab(filter: PrOverviewFilter): PrOverviewTab {
+  if (filter.linkedOnly) return 'linked';
+  if (filter.attention === 'needs_action') return 'attention';
+  return 'all';
+}
+
+function getRecencyGroupLabel(
+  id: PrOverviewRecencyGroupId,
+  t: (key: string, fallback: string) => string
+): string {
+  switch (id) {
+    case 'today':
+      return t('prs.recency.today', 'Today');
+    case 'yesterday':
+      return t('prs.recency.yesterday', 'Yesterday');
+    case 'this_week':
+      return t('prs.recency.thisWeek', 'This week');
+    case 'earlier':
+      return t('prs.recency.earlier', 'Earlier');
+  }
+}
+
+function getStateFilterLabel(
+  state: PrOverviewStateFilter,
+  t: (key: string, fallback: string) => string
+): string {
+  switch (state) {
+    case 'open':
+      return t('prs.filter.state.open', 'Open');
+    case 'merged':
+      return t('prs.filter.state.merged', 'Merged');
+    case 'closed':
+      return t('prs.filter.state.closed', 'Closed');
+    case 'all':
+      return t('prs.filter.state.all', 'All');
+  }
 }
 
 export type PrOverviewRemoteStatus = {
@@ -149,6 +241,8 @@ export type PrOverviewContentProps = {
   groupMode: PrOverviewGroupMode;
   sortMode: PrOverviewSortMode;
   remoteStatus: PrOverviewRemoteStatus;
+  selectedPrKey?: string | null;
+  isMobile?: boolean;
   nowMs?: number;
   nonArchivableSessionIds?: ReadonlySet<string>;
   showSidebarToggle?: boolean;
@@ -158,12 +252,12 @@ export type PrOverviewContentProps = {
   onGroupModeChange: (mode: PrOverviewGroupMode) => void;
   onSortModeChange: (mode: PrOverviewSortMode) => void;
   onRefresh: () => void;
-  onOpenPr: (item: PrOverviewItem) => void;
-  onOpenPrExternal: (item: PrOverviewItem) => void;
+  onSelectPr: (item: PrOverviewItem) => void;
+  onCloseDetail?: () => void;
   onOpenSession: (session: PrOverviewLinkedSession, item: PrOverviewItem) => void;
-  onStartConversation: (item: PrOverviewItem) => void;
   onArchiveActiveSessions?: (sessionIds: string[], item: PrOverviewItem) => void;
   onOpenGitHubSettings?: () => void;
+  renderDetailPanel?: (item: PrOverviewItem) => ReactNode;
 };
 
 export function PrOverviewContent({
@@ -173,6 +267,8 @@ export function PrOverviewContent({
   groupMode,
   sortMode,
   remoteStatus,
+  selectedPrKey = null,
+  isMobile = false,
   nowMs,
   nonArchivableSessionIds,
   showSidebarToggle = false,
@@ -182,15 +278,19 @@ export function PrOverviewContent({
   onGroupModeChange,
   onSortModeChange,
   onRefresh,
-  onOpenPr,
-  onOpenPrExternal,
+  onSelectPr,
+  onCloseDetail,
   onOpenSession,
-  onStartConversation,
   onArchiveActiveSessions,
   onOpenGitHubSettings,
+  renderDetailPanel,
 }: PrOverviewContentProps) {
   const { t } = useTranslation();
   const now = useMemo(() => new Date(nowMs ?? Date.now()), [nowMs]);
+  const resolvedNowMs = now.getTime();
+  const searchInputRef = useRef<HTMLInputElement>(null);
+  const [splitRatio, setSplitRatio] = useState<number>(readStoredSplitRatio);
+
   const windowDragStyle = useWindowDragRegionStyle();
   const windowsCaptionPadStyle = useWindowsCaptionPadStyle();
   const macTrafficLightRowPadStyle = useMacTrafficLightRowPadStyle({
@@ -200,33 +300,120 @@ export function PrOverviewContent({
   const windowsCaptionRowPadStyle = useWindowsCaptionRowPadStyle();
   const dragExemptClassName = windowDragStyle ? WINDOW_DRAG_EXEMPT_CLASS : undefined;
 
-  const filteredItems = useMemo(() => filterPrOverviewItems(items, filter), [items, filter]);
+  const selectedItem = useMemo(
+    () => (selectedPrKey ? (items.find((item) => item.key === selectedPrKey) ?? null) : null),
+    [items, selectedPrKey]
+  );
+  const detailOpen = Boolean(selectedItem && renderDetailPanel);
+  const splitActive = detailOpen && !isMobile;
 
-  const effectiveGroupMode: PrOverviewGroupMode =
-    filter.repoKey && filter.repoKey !== 'all' ? 'flat' : groupMode;
+  // `/` focuses search when not typing; `Escape` clears/blurs search or closes the detail pane.
+  useEffect(() => {
+    const onKeyDown = (event: KeyboardEvent) => {
+      const target = event.target as HTMLElement | null;
+      const typing =
+        target?.tagName === 'INPUT' || target?.tagName === 'TEXTAREA' || target?.isContentEditable;
 
-  const groups = useMemo(
-    () => groupAndSortPrOverviewItems(filteredItems, effectiveGroupMode, sortMode),
-    [filteredItems, effectiveGroupMode, sortMode]
+      if (event.key === '/' && !typing && !event.metaKey && !event.ctrlKey && !event.altKey) {
+        event.preventDefault();
+        searchInputRef.current?.focus();
+        searchInputRef.current?.select();
+        return;
+      }
+
+      if (event.key === 'Escape') {
+        if (document.activeElement === searchInputRef.current) {
+          if (filter.query) {
+            onFilterChange({ query: '' });
+          } else {
+            searchInputRef.current?.blur();
+          }
+          return;
+        }
+        if (detailOpen && !typing && onCloseDetail) {
+          onCloseDetail();
+        }
+      }
+    };
+
+    window.addEventListener('keydown', onKeyDown);
+    return () => window.removeEventListener('keydown', onKeyDown);
+  }, [detailOpen, filter.query, onCloseDetail, onFilterChange]);
+
+  const handleSplitRatioChange = useCallback((next: number) => {
+    const clamped = clampSidePanelSplitRatio(next);
+    setSplitRatio(clamped);
+    writeStoredSplitRatio(clamped);
+  }, []);
+
+  // Scope items by state + repository so tab counts stay accurate when switching tabs.
+  const tabBaseItems = useMemo(
+    () =>
+      filterPrOverviewItems(items, {
+        repoKey: filter.repoKey ?? null,
+        state: filter.state,
+        linkedOnly: false,
+        attention: 'all',
+        query: '',
+      }),
+    [filter.repoKey, filter.state, items]
   );
 
-  // Compute scope-wide summary counts (respecting repo selection only so filter badges stay truthful).
+  // Scope items by repository only so state counts inside the Filter menu stay truthful.
   const repoScopedItems = useMemo(() => {
     if (!filter.repoKey || filter.repoKey === 'all') return items;
     return items.filter((item) => item.repoKey === filter.repoKey);
   }, [items, filter.repoKey]);
 
-  const stats = useMemo(() => {
+  const stateCounts = useMemo(() => {
     let open = 0;
-    let settledUnmerged = 0;
-    let needsAction = 0;
+    let merged = 0;
+    let closed = 0;
     for (const item of repoScopedItems) {
       if (isPrOverviewOpenDisplayStatus(item.displayStatus)) open += 1;
-      if (item.settledButUnmerged) settledUnmerged += 1;
-      if (item.needsAttention) needsAction += 1;
+      else if (item.displayStatus === 'merged') merged += 1;
+      else if (item.displayStatus === 'closed') closed += 1;
     }
-    return { open, settledUnmerged, needsAction, total: repoScopedItems.length };
+    return { open, merged, closed, all: repoScopedItems.length };
   }, [repoScopedItems]);
+
+  const tabCounts = useMemo(() => {
+    let attention = 0;
+    let linked = 0;
+    let settledUnmerged = 0;
+    for (const item of tabBaseItems) {
+      if (item.needsAttention) attention += 1;
+      if (item.linkedSessions.length > 0) linked += 1;
+      if (item.settledButUnmerged) settledUnmerged += 1;
+    }
+    return {
+      all: tabBaseItems.length,
+      attention,
+      linked,
+      settledUnmerged,
+    };
+  }, [tabBaseItems]);
+
+  const filteredItems = useMemo(() => filterPrOverviewItems(items, filter), [items, filter]);
+
+  const effectiveGroupMode: PrOverviewGroupMode =
+    groupMode === 'repo' && filter.repoKey && filter.repoKey !== 'all' ? 'time' : groupMode;
+
+  const recencyGroups = useMemo(
+    () =>
+      effectiveGroupMode === 'time'
+        ? groupPrOverviewItemsByRecency(filteredItems, resolvedNowMs, sortMode)
+        : [],
+    [effectiveGroupMode, filteredItems, resolvedNowMs, sortMode]
+  );
+
+  const repoGroups = useMemo(
+    () =>
+      effectiveGroupMode !== 'time'
+        ? groupAndSortPrOverviewItems(filteredItems, effectiveGroupMode, sortMode)
+        : [],
+    [effectiveGroupMode, filteredItems, sortMode]
+  );
 
   const selectedRepoOption = useMemo(
     () =>
@@ -236,428 +423,657 @@ export function PrOverviewContent({
     [filter.repoKey, repoOptions]
   );
 
-  const hasActiveNarrowing =
-    Boolean(filter.repoKey && filter.repoKey !== 'all') ||
+  const activeTab = resolveActiveTab(filter);
+
+  const handleSelectTab = useCallback(
+    (tab: PrOverviewTab) => {
+      if (tab === 'all') {
+        onFilterChange({ linkedOnly: false, attention: 'all' });
+      } else if (tab === 'attention') {
+        onFilterChange({ linkedOnly: false, attention: 'needs_action' });
+      } else {
+        onFilterChange({ linkedOnly: true, attention: 'all' });
+      }
+    },
+    [onFilterChange]
+  );
+
+  const hasMenuFiltering =
     filter.state !== 'open' ||
+    Boolean(filter.repoKey && filter.repoKey !== 'all') ||
+    filter.attention === 'settled_unmerged';
+
+  const hasActiveNarrowing =
+    hasMenuFiltering ||
     filter.linkedOnly ||
     filter.attention !== 'all' ||
     filter.query.trim().length > 0;
 
-  const stateTabs: Array<{ value: PrOverviewStateFilter; label: string }> = [
-    { value: 'open', label: t('prs.filter.state.open', 'Open') },
-    { value: 'merged', label: t('prs.filter.state.merged', 'Merged') },
-    { value: 'closed', label: t('prs.filter.state.closed', 'Closed') },
-    { value: 'all', label: t('prs.filter.state.all', 'All') },
+  const tabs: Array<{ id: PrOverviewTab; label: string; count: number }> = [
+    { id: 'all', label: t('prs.tab.all', 'All'), count: tabCounts.all },
+    {
+      id: 'attention',
+      label: t('prs.tab.attention', 'Needs attention'),
+      count: tabCounts.attention,
+    },
+    { id: 'linked', label: t('prs.tab.linked', 'Linked'), count: tabCounts.linked },
   ];
+
+  const stateOptions: Array<{ value: PrOverviewStateFilter; label: string; count: number }> = [
+    { value: 'open', label: t('prs.filter.state.open', 'Open'), count: stateCounts.open },
+    { value: 'merged', label: t('prs.filter.state.merged', 'Merged'), count: stateCounts.merged },
+    { value: 'closed', label: t('prs.filter.state.closed', 'Closed'), count: stateCounts.closed },
+    { value: 'all', label: t('prs.filter.state.all', 'All'), count: stateCounts.all },
+  ];
+
+  const headerCountText =
+    hasActiveNarrowing && filteredItems.length !== tabBaseItems.length
+      ? `${filteredItems.length} / ${tabBaseItems.length}`
+      : String(filteredItems.length);
+
+  // Mobile full-bleed detail view when a PR is selected.
+  if (detailOpen && isMobile && selectedItem && renderDetailPanel) {
+    return (
+      <Tooltip.Provider>
+        <div {...stylex.props(styles.screen)}>
+          <div
+            {...stylex.props(styles.detailPane, styles.detailPaneMobile)}
+            data-testid="pr-overview-detail-pane"
+          >
+            {renderDetailPanel(selectedItem)}
+          </div>
+        </div>
+      </Tooltip.Provider>
+    );
+  }
 
   return (
     <Tooltip.Provider>
-      <div {...stylex.props(styles.screen)}>
-        <header
-          {...stylex.props(
-            styles.header,
-            showSidebarToggle && hasMacOSTitlebarInset && styles.headerBesideTrafficLights,
-            windowDragStyle,
-            windowsCaptionPadStyle,
-            windowsCaptionRowPadStyle,
-            macTrafficLightRowPadStyle
-          )}
-        >
-          {showSidebarToggle && onShowSidebar ? (
-            <SidebarHistoryControls
-              onToggleSidebar={onShowSidebar}
-              className={cn(stylex.props(styles.sidebarToggle).className, dragExemptClassName)}
-            />
-          ) : null}
-
-          <div {...stylex.props(styles.titleGroup)}>
-            <GitPullRequest {...stylex.props(styles.titleGlyph)} />
-            <h1 {...stylex.props(styles.title)}>{t('prs.title', 'Pull Requests')}</h1>
-          </div>
-
-          <div {...stylex.props(styles.headerSpacer)} />
-
-          <div {...stylex.props(styles.headerMeta)}>
-            {remoteStatus.lastUpdatedAtMs ? (
-              <span {...stylex.props(styles.syncLabel)}>
-                {t('prs.syncedAgo', 'Synced {{time}}', {
-                  time: formatCompactRelativeTime(remoteStatus.lastUpdatedAtMs, now),
-                })}
-              </span>
-            ) : null}
-            {remoteStatus.canRefresh !== false ? (
-              <Button
-                type="button"
-                variant="ghost"
-                size="small"
-                className={dragExemptClassName}
-                onClick={onRefresh}
-                disabled={remoteStatus.isFetching}
-                aria-label={t('prs.refresh', 'Refresh')}
-              >
-                <RefreshCw
-                  {...stylex.props(styles.glyph14, remoteStatus.isFetching && styles.spin)}
+      <div
+        {...stylex.props(styles.screen)}
+        style={
+          splitActive
+            ? ({ [SIDE_PANEL_SPLIT_RATIO_VAR]: String(splitRatio) } as CSSProperties)
+            : undefined
+        }
+      >
+        <div {...stylex.props(styles.listPane, splitActive && styles.listPaneSplit)}>
+          <header
+            {...stylex.props(
+              styles.header,
+              showSidebarToggle && hasMacOSTitlebarInset && styles.headerBesideTrafficLights,
+              windowDragStyle,
+              !splitActive && windowsCaptionPadStyle,
+              !splitActive && windowsCaptionRowPadStyle,
+              macTrafficLightRowPadStyle
+            )}
+          >
+            <div {...stylex.props(styles.headerLeft)}>
+              {showSidebarToggle && onShowSidebar ? (
+                <SidebarHistoryControls
+                  onToggleSidebar={onShowSidebar}
+                  className={cn(stylex.props(styles.sidebarToggle).className, dragExemptClassName)}
                 />
-                {t('prs.refresh', 'Refresh')}
-              </Button>
-            ) : null}
-          </div>
-        </header>
+              ) : null}
 
-        <div {...stylex.props(styles.scrollBody)}>
-          <div {...stylex.props(styles.container)}>
-            {/* Toolbar */}
-            <div {...stylex.props(styles.toolbar)}>
-              <div {...stylex.props(styles.toolbarRow)}>
-                {/* Repository Selector */}
-                <Menu.Root>
-                  <Menu.Trigger
+              <div {...stylex.props(styles.titleGroup)}>
+                <h1 {...stylex.props(styles.title)}>{t('prs.title', 'Pull Requests')}</h1>
+                <span {...stylex.props(styles.titleCount)}>{headerCountText}</span>
+              </div>
+            </div>
+
+            <div {...stylex.props(styles.headerRight)}>
+              {remoteStatus.lastUpdatedAtMs ? (
+                <span {...stylex.props(styles.syncLabel)}>
+                  {t('prs.syncedAgo', 'Synced {{time}}', {
+                    time: formatCompactRelativeTime(remoteStatus.lastUpdatedAtMs, now),
+                  })}
+                </span>
+              ) : null}
+
+              {remoteStatus.canRefresh !== false ? (
+                <Tooltip.Root>
+                  <Tooltip.Trigger
                     render={
-                      <Button type="button" variant="secondary" size="small">
-                        <FolderGit2 {...stylex.props(styles.glyph14)} />
-                        <span {...stylex.props(styles.repoTriggerLabel)}>
-                          {selectedRepoOption
-                            ? selectedRepoOption.repoFullName
-                            : t('prs.filter.allRepos', 'All repositories')}
-                        </span>
-                        <ChevronDown {...stylex.props(styles.glyph14)} />
+                      <Button
+                        type="button"
+                        variant="ghost"
+                        size="small"
+                        icon
+                        className={dragExemptClassName}
+                        onClick={onRefresh}
+                        disabled={remoteStatus.isFetching}
+                        aria-label={t('prs.refresh', 'Refresh')}
+                      >
+                        <RefreshCw
+                          {...stylex.props(styles.glyph14, remoteStatus.isFetching && styles.spin)}
+                        />
                       </Button>
                     }
                   />
-                  <Menu.Content align="start" minWidth={240}>
-                    <Menu.RadioGroup
-                      value={filter.repoKey ?? 'all'}
-                      onValueChange={(value) => {
-                        onFilterChange({ repoKey: value === 'all' ? null : value });
-                      }}
-                    >
-                      <Menu.RadioItem value="all">
-                        {t('prs.filter.allRepos', 'All repositories')}
-                      </Menu.RadioItem>
-                      {repoOptions.map((repo) => (
-                        <Menu.RadioItem key={repo.repoKey} value={repo.repoKey}>
-                          {repo.repoFullName}
-                          {repo.openCount > 0 ? ` (${repo.openCount})` : ''}
-                        </Menu.RadioItem>
-                      ))}
-                    </Menu.RadioGroup>
-                  </Menu.Content>
-                </Menu.Root>
+                  <Tooltip.Content>{t('prs.refresh', 'Refresh')}</Tooltip.Content>
+                </Tooltip.Root>
+              ) : null}
 
-                {/* State segmented control */}
-                <div
-                  {...stylex.props(styles.segmentedTray)}
-                  role="tablist"
-                  aria-label={t('prs.filter.stateLabel', 'Pull request state')}
-                >
-                  {stateTabs.map((tab) => {
-                    const active = filter.state === tab.value;
-                    return (
-                      <button
-                        key={tab.value}
+              <div className={cn(stylex.props(styles.searchWrap).className, dragExemptClassName)}>
+                <Input
+                  ref={searchInputRef}
+                  size="small"
+                  value={filter.query}
+                  onChange={(event) => onFilterChange({ query: event.target.value })}
+                  placeholder={t('prs.filter.searchShortPlaceholder', 'Search pull requests')}
+                  aria-label={t('prs.filter.searchShortPlaceholder', 'Search pull requests')}
+                  leading={<Search {...stylex.props(styles.glyph14)} />}
+                  trailing={
+                    filter.query ? (
+                      <Button
                         type="button"
-                        role="tab"
-                        aria-selected={active}
-                        {...stylex.props(
-                          styles.segmentedButton,
-                          active && styles.segmentedButtonActive
-                        )}
-                        onClick={() => onFilterChange({ state: tab.value })}
+                        variant="ghost"
+                        size="small"
+                        icon
+                        aria-label={t('prs.filter.clearSearch', 'Clear search')}
+                        onClick={() => {
+                          onFilterChange({ query: '' });
+                          searchInputRef.current?.focus();
+                        }}
                       >
-                        {tab.label}
-                      </button>
-                    );
-                  })}
-                </div>
-
-                {/* Search input */}
-                <div {...stylex.props(styles.searchWrap)}>
-                  <Input
-                    size="small"
-                    value={filter.query}
-                    onChange={(event) => onFilterChange({ query: event.target.value })}
-                    placeholder={t(
-                      'prs.filter.searchPlaceholder',
-                      'Filter by title, #number, branch, author, or chat…'
-                    )}
-                    leading={<Search {...stylex.props(styles.glyph14)} />}
-                    trailing={
-                      filter.query ? (
-                        <Button
-                          type="button"
-                          variant="ghost"
-                          size="small"
-                          icon
-                          aria-label={t('prs.filter.clearSearch', 'Clear search')}
-                          onClick={() => onFilterChange({ query: '' })}
-                        >
-                          <X {...stylex.props(styles.glyph12)} />
-                        </Button>
-                      ) : undefined
-                    }
-                  />
-                </div>
+                        <X {...stylex.props(styles.glyph12)} />
+                      </Button>
+                    ) : (
+                      <kbd {...stylex.props(styles.searchHintKbd)} aria-hidden="true">
+                        /
+                      </kbd>
+                    )
+                  }
+                />
               </div>
+            </div>
+          </header>
 
-              <div {...stylex.props(styles.toolbarRow)}>
-                {/* Quick attention toggles */}
-                <button
-                  type="button"
-                  aria-pressed={filter.attention === 'settled_unmerged'}
-                  {...stylex.props(
-                    styles.filterPill,
-                    filter.attention === 'settled_unmerged' && styles.filterPillWarningActive
-                  )}
-                  onClick={() =>
-                    onFilterChange({
-                      attention:
-                        filter.attention === 'settled_unmerged' ? 'all' : 'settled_unmerged',
-                    })
-                  }
-                >
-                  <AlertCircle {...stylex.props(styles.glyph12)} />
-                  <span>{t('prs.filter.settledUnmerged', 'Settled · unmerged')}</span>
-                  {stats.settledUnmerged > 0 ? (
-                    <span {...stylex.props(styles.pillCount, styles.pillCountWarning)}>
-                      {stats.settledUnmerged}
-                    </span>
-                  ) : null}
-                </button>
+          {/* Single-row underline tabs + consolidated Filter dropdown */}
+          <div {...stylex.props(styles.subHeader)}>
+            <div
+              {...stylex.props(styles.tabStrip)}
+              role="tablist"
+              aria-label={t('prs.tab.label', 'Pull request views')}
+            >
+              {tabs.map((tab) => {
+                const active = activeTab === tab.id;
+                return (
+                  <button
+                    key={tab.id}
+                    type="button"
+                    role="tab"
+                    aria-selected={active}
+                    {...stylex.props(styles.tabButton, active && styles.tabButtonActive)}
+                    onClick={() => handleSelectTab(tab.id)}
+                  >
+                    <span>{tab.label}</span>
+                    <span {...stylex.props(styles.tabCount)}>{tab.count}</span>
+                    {active ? (
+                      <span aria-hidden="true" {...stylex.props(styles.tabIndicator)} />
+                    ) : null}
+                  </button>
+                );
+              })}
+            </div>
 
-                <button
-                  type="button"
-                  aria-pressed={filter.attention === 'needs_action'}
-                  {...stylex.props(
-                    styles.filterPill,
-                    filter.attention === 'needs_action' && styles.filterPillActive
-                  )}
-                  onClick={() =>
-                    onFilterChange({
-                      attention: filter.attention === 'needs_action' ? 'all' : 'needs_action',
-                    })
-                  }
-                >
-                  <span>{t('prs.filter.needsAction', 'Needs attention')}</span>
-                  {stats.needsAction > 0 ? (
-                    <span {...stylex.props(styles.pillCount)}>{stats.needsAction}</span>
-                  ) : null}
-                </button>
-
-                <button
-                  type="button"
-                  aria-pressed={filter.linkedOnly}
-                  {...stylex.props(styles.filterPill, filter.linkedOnly && styles.filterPillActive)}
-                  onClick={() => onFilterChange({ linkedOnly: !filter.linkedOnly })}
-                >
-                  <span>{t('prs.filter.linkedOnly', 'Linked conversations')}</span>
-                </button>
-
-                <div {...stylex.props(styles.toolbarRight)}>
-                  {/* Group mode toggle (only relevant when viewing all repos) */}
-                  {!selectedRepoOption ? (
+            <div {...stylex.props(styles.subHeaderRight)}>
+              <Menu.Root>
+                <Menu.Trigger
+                  render={
                     <Button
                       type="button"
                       variant="ghost"
                       size="small"
-                      onClick={() => onGroupModeChange(groupMode === 'repo' ? 'flat' : 'repo')}
+                      aria-label={t('prs.filter.menuLabel', 'Filter')}
+                      data-testid="pr-overview-filter-menu"
                     >
-                      {groupMode === 'repo' ? (
-                        <Layers {...stylex.props(styles.glyph14)} />
-                      ) : (
-                        <List {...stylex.props(styles.glyph14)} />
-                      )}
-                      {groupMode === 'repo'
-                        ? t('prs.group.byRepo', 'By repo')
-                        : t('prs.group.flat', 'Flat list')}
+                      <span {...stylex.props(styles.filterTriggerInner)}>
+                        <Filter {...stylex.props(styles.glyph14)} aria-hidden="true" />
+                        <span>
+                          {filter.attention === 'settled_unmerged'
+                            ? t('prs.filter.settledUnmerged', 'Settled · unmerged')
+                            : filter.state === 'open'
+                              ? t('prs.filter.menuLabel', 'Filter')
+                              : getStateFilterLabel(filter.state, t)}
+                        </span>
+                        {selectedRepoOption ? (
+                          <span {...stylex.props(styles.filterTriggerRepo)}>
+                            {selectedRepoOption.repoFullName}
+                          </span>
+                        ) : null}
+                        {hasMenuFiltering ? (
+                          <span aria-hidden="true" {...stylex.props(styles.filterActiveDot)} />
+                        ) : null}
+                      </span>
                     </Button>
-                  ) : null}
-
-                  {/* Sort mode toggle */}
-                  <Button
-                    type="button"
-                    variant="ghost"
-                    size="small"
-                    onClick={() =>
-                      onSortModeChange(sortMode === 'attention' ? 'updated' : 'attention')
-                    }
+                  }
+                />
+                <Menu.Content align="end" minWidth={240}>
+                  <Menu.GroupLabel>{t('prs.filter.stateLabel', 'State')}</Menu.GroupLabel>
+                  <Menu.RadioGroup
+                    value={filter.state}
+                    onValueChange={(value) => {
+                      if (
+                        value === 'open' ||
+                        value === 'merged' ||
+                        value === 'closed' ||
+                        value === 'all'
+                      ) {
+                        onFilterChange({ state: value });
+                      }
+                    }}
                   >
-                    <ArrowUpDown {...stylex.props(styles.glyph14)} />
-                    {sortMode === 'attention'
-                      ? t('prs.sort.attention', 'Attention first')
-                      : t('prs.sort.updated', 'Recently updated')}
-                  </Button>
-                </div>
-              </div>
-            </div>
+                    {stateOptions.map((option) => (
+                      <Menu.RadioItem key={option.value} value={option.value}>
+                        <span {...stylex.props(styles.menuItemRow)}>
+                          <span {...stylex.props(styles.menuItemLabel)}>{option.label}</span>
+                          <span {...stylex.props(styles.menuItemCount)}>{option.count}</span>
+                        </span>
+                      </Menu.RadioItem>
+                    ))}
+                  </Menu.RadioGroup>
 
-            {/* Zero-auth / Layer 1 fallback notice */}
-            {!remoteStatus.hasAnyRemoteAccess ? (
-              <div {...stylex.props(styles.noticeBanner)} data-testid="pr-overview-local-notice">
-                <div {...stylex.props(styles.noticeTextGroup)}>
-                  <Info {...stylex.props(styles.glyph14)} />
-                  <p {...stylex.props(styles.noticeText)}>
-                    {remoteStatus.isLocalPlatform
-                      ? t(
-                          'prs.notice.localSessionDerivedOnly',
-                          'Showing pull requests observed from your conversations. Sign in with GitHub CLI (gh) or configure GitLab on this machine to include all repository pull requests.'
-                        )
-                      : t(
-                          'prs.notice.sessionDerivedOnly',
-                          'Showing pull requests observed from your conversations. Connect GitHub in Settings to include all repository pull requests and live review status.'
-                        )}
-                  </p>
-                </div>
-                {onOpenGitHubSettings ? (
-                  <Button
-                    type="button"
-                    variant="secondary"
-                    size="small"
-                    onClick={onOpenGitHubSettings}
-                  >
-                    <Settings {...stylex.props(styles.glyph14)} />
-                    {t('prs.notice.connectGitHub', 'Connect GitHub')}
-                  </Button>
-                ) : null}
-              </div>
-            ) : null}
-
-            {/* Remote fetch warning if an unexpected error occurred */}
-            {remoteStatus.error ? (
-              <div {...stylex.props(styles.noticeBanner)}>
-                <div {...stylex.props(styles.noticeTextGroup)}>
-                  <AlertCircle {...stylex.props(styles.glyph14)} />
-                  <p {...stylex.props(styles.noticeText)}>
-                    {t(
-                      'prs.notice.remoteError',
-                      'Some remote pull requests could not be refreshed: {{message}}',
-                      { message: remoteStatus.error }
-                    )}
-                  </p>
-                </div>
-              </div>
-            ) : null}
-
-            {/* Compact summary line */}
-            {stats.total > 0 ? (
-              <div {...stylex.props(styles.summaryStrip)}>
-                <span {...stylex.props(styles.summaryItem)}>
-                  <span {...stylex.props(styles.summaryStrong)}>{filteredItems.length}</span>
-                  <span>{t('prs.summary.shown', 'shown')}</span>
-                </span>
-                <span aria-hidden="true">·</span>
-                <span {...stylex.props(styles.summaryItem)}>
-                  <span {...stylex.props(styles.summaryStrong)}>{stats.open}</span>
-                  <span>{t('prs.summary.open', 'open')}</span>
-                </span>
-                {stats.settledUnmerged > 0 ? (
-                  <>
-                    <span aria-hidden="true">·</span>
-                    <span {...stylex.props(styles.summaryItem)}>
-                      <span {...stylex.props(styles.summaryWarning)}>{stats.settledUnmerged}</span>
-                      <span>{t('prs.summary.settledUnmerged', 'settled but unmerged')}</span>
-                    </span>
-                  </>
-                ) : null}
-              </div>
-            ) : null}
-
-            {/* PR list grouped by repo or flat */}
-            {groups.length > 0 ? (
-              <div {...stylex.props(styles.groupsStack)}>
-                {groups.map((group) => (
-                  <section key={group.repoKey} {...stylex.props(styles.groupSection)}>
-                    {effectiveGroupMode === 'repo' ? (
-                      <div {...stylex.props(styles.groupHeader)}>
-                        <div {...stylex.props(styles.groupHeaderLeft)}>
-                          <button
-                            type="button"
-                            {...stylex.props(styles.groupTitleButton)}
-                            onClick={() => onFilterChange({ repoKey: group.repoKey })}
-                          >
-                            {group.provider === 'gitlab' ? (
-                              <GitLabIcon {...stylex.props(styles.glyph14)} />
-                            ) : (
-                              <Github {...stylex.props(styles.glyph14)} />
-                            )}
-                            <span {...stylex.props(styles.groupRepoName)}>
-                              {group.repoFullName}
-                            </span>
-                          </button>
-                          <span {...stylex.props(styles.groupCount)}>{group.items.length}</span>
-                        </div>
-                      </div>
-                    ) : null}
-
-                    <div {...stylex.props(styles.card)}>
-                      {group.items.map((item, index) => (
-                        <PrOverviewRow
-                          key={item.key}
-                          item={item}
-                          ruled={index > 0}
-                          showRepoName={effectiveGroupMode === 'flat' && !selectedRepoOption}
-                          now={now}
-                          nonArchivableSessionIds={nonArchivableSessionIds}
-                          onOpenPr={onOpenPr}
-                          onOpenPrExternal={onOpenPrExternal}
-                          onOpenSession={onOpenSession}
-                          onStartConversation={onStartConversation}
-                          onArchiveActiveSessions={onArchiveActiveSessions}
-                        />
-                      ))}
-                    </div>
-                  </section>
-                ))}
-              </div>
-            ) : (
-              <div {...stylex.props(styles.emptyState)} data-testid="pr-overview-empty">
-                <GitPullRequest {...stylex.props(styles.emptyGlyph)} />
-                <p {...stylex.props(styles.emptyTitle)}>
-                  {hasActiveNarrowing
-                    ? t('prs.empty.filteredTitle', 'No pull requests match these filters')
-                    : t('prs.empty.title', 'No pull requests yet')}
-                </p>
-                <p {...stylex.props(styles.emptyDescription)}>
-                  {hasActiveNarrowing
-                    ? t(
-                        'prs.empty.filteredDescription',
-                        'Try switching state to All, clearing search, or selecting another repository.'
-                      )
-                    : t(
-                        'prs.empty.description',
-                        'Pull requests linked to your conversations or tracked repositories will appear here.'
-                      )}
-                </p>
-                {hasActiveNarrowing ? (
-                  <Button
-                    type="button"
-                    variant="secondary"
-                    size="small"
-                    onClick={() =>
+                  <Menu.Separator />
+                  <Menu.CheckboxItem
+                    checked={filter.attention === 'settled_unmerged'}
+                    onCheckedChange={(checked) =>
                       onFilterChange({
-                        repoKey: null,
-                        state: 'all',
                         linkedOnly: false,
-                        attention: 'all',
-                        query: '',
+                        attention: checked ? 'settled_unmerged' : 'all',
                       })
                     }
                   >
-                    {t('prs.empty.resetFilters', 'Reset filters')}
-                  </Button>
-                ) : null}
-              </div>
-            )}
+                    <span {...stylex.props(styles.menuItemRow)}>
+                      <span {...stylex.props(styles.menuItemLabel)}>
+                        {t('prs.filter.settledUnmerged', 'Settled · unmerged')}
+                      </span>
+                      {tabCounts.settledUnmerged > 0 ? (
+                        <span {...stylex.props(styles.menuItemCount)}>
+                          {tabCounts.settledUnmerged}
+                        </span>
+                      ) : null}
+                    </span>
+                  </Menu.CheckboxItem>
+
+                  {repoOptions.length > 0 ? (
+                    <>
+                      <Menu.Separator />
+                      <Menu.GroupLabel>
+                        {t('prs.filter.repositoryLabel', 'Repository')}
+                      </Menu.GroupLabel>
+                      <Menu.RadioGroup
+                        value={filter.repoKey ?? 'all'}
+                        onValueChange={(value) => {
+                          onFilterChange({ repoKey: value === 'all' ? null : value });
+                        }}
+                      >
+                        <Menu.RadioItem value="all">
+                          <span {...stylex.props(styles.menuItemRow)}>
+                            <span {...stylex.props(styles.menuItemLabel)}>
+                              {t('prs.filter.allRepos', 'All repositories')}
+                            </span>
+                            <span {...stylex.props(styles.menuItemCount)}>{items.length}</span>
+                          </span>
+                        </Menu.RadioItem>
+                        {repoOptions.map((repo) => (
+                          <Menu.RadioItem key={repo.repoKey} value={repo.repoKey}>
+                            <span {...stylex.props(styles.menuItemRow)}>
+                              <span {...stylex.props(styles.menuItemLabel)}>
+                                <RemoteRepoIcon
+                                  repoFullName={repo.repoFullName}
+                                  provider={repo.provider}
+                                  className={stylex.props(styles.rowRepoAvatar).className}
+                                />
+                                <span>{repo.repoFullName}</span>
+                              </span>
+                              {repo.openCount > 0 ? (
+                                <span {...stylex.props(styles.menuItemCount)}>
+                                  {repo.openCount}
+                                </span>
+                              ) : null}
+                            </span>
+                          </Menu.RadioItem>
+                        ))}
+                      </Menu.RadioGroup>
+                    </>
+                  ) : null}
+
+                  <Menu.Separator />
+                  <Menu.GroupLabel>{t('prs.group.label', 'Group by')}</Menu.GroupLabel>
+                  <Menu.RadioGroup
+                    value={groupMode === 'repo' ? 'repo' : 'time'}
+                    onValueChange={(value) => {
+                      if (value === 'time' || value === 'repo') {
+                        onGroupModeChange(value);
+                      }
+                    }}
+                  >
+                    <Menu.RadioItem value="time">
+                      {t('prs.group.byTime', 'Recent activity')}
+                    </Menu.RadioItem>
+                    <Menu.RadioItem value="repo">
+                      {t('prs.group.byRepo', 'Repository')}
+                    </Menu.RadioItem>
+                  </Menu.RadioGroup>
+
+                  <Menu.Separator />
+                  <Menu.GroupLabel>{t('prs.sort.label', 'Sort by')}</Menu.GroupLabel>
+                  <Menu.RadioGroup
+                    value={sortMode}
+                    onValueChange={(value) => {
+                      if (value === 'updated' || value === 'attention') {
+                        onSortModeChange(value);
+                      }
+                    }}
+                  >
+                    <Menu.RadioItem value="updated">
+                      {t('prs.sort.updated', 'Recently updated')}
+                    </Menu.RadioItem>
+                    <Menu.RadioItem value="attention">
+                      {t('prs.sort.attention', 'Attention first')}
+                    </Menu.RadioItem>
+                  </Menu.RadioGroup>
+                </Menu.Content>
+              </Menu.Root>
+            </div>
+          </div>
+
+          <div {...stylex.props(styles.scrollBody)}>
+            <div {...stylex.props(styles.listContainer, splitActive && styles.listContainerSplit)}>
+              {/* Quiet Layer 1 fallback notice */}
+              {!remoteStatus.hasAnyRemoteAccess ? (
+                <div {...stylex.props(styles.noticeBanner)} data-testid="pr-overview-local-notice">
+                  <div {...stylex.props(styles.noticeTextGroup)}>
+                    <Info {...stylex.props(styles.glyph14)} />
+                    <p {...stylex.props(styles.noticeText)}>
+                      {remoteStatus.isLocalPlatform
+                        ? t(
+                            'prs.notice.localSessionDerivedOnly',
+                            'Showing pull requests observed from your conversations. Sign in with GitHub CLI (gh) or configure GitLab on this machine to include all repository pull requests.'
+                          )
+                        : t(
+                            'prs.notice.sessionDerivedOnly',
+                            'Showing pull requests observed from your conversations. Connect GitHub in Settings to include all repository pull requests and live review status.'
+                          )}
+                    </p>
+                  </div>
+                  {onOpenGitHubSettings ? (
+                    <Button
+                      type="button"
+                      variant="secondary"
+                      size="small"
+                      onClick={onOpenGitHubSettings}
+                    >
+                      <Settings {...stylex.props(styles.glyph14)} />
+                      {t('prs.notice.connectGitHub', 'Connect GitHub')}
+                    </Button>
+                  ) : null}
+                </div>
+              ) : null}
+
+              {remoteStatus.error ? (
+                <div {...stylex.props(styles.noticeBanner)}>
+                  <div {...stylex.props(styles.noticeTextGroup)}>
+                    <AlertCircle {...stylex.props(styles.glyph14)} />
+                    <p {...stylex.props(styles.noticeText)}>
+                      {t(
+                        'prs.notice.remoteError',
+                        'Some remote pull requests could not be refreshed: {{message}}',
+                        { message: remoteStatus.error }
+                      )}
+                    </p>
+                  </div>
+                </div>
+              ) : null}
+
+              {/* PR list grouped by recency (default) or repository */}
+              {filteredItems.length > 0 ? (
+                effectiveGroupMode === 'time' ? (
+                  <div {...stylex.props(styles.groupsStack)}>
+                    {recencyGroups.map((group) => (
+                      <section
+                        key={group.id}
+                        {...stylex.props(styles.groupSection)}
+                        data-testid={`pr-recency-group-${group.id}`}
+                      >
+                        <div {...stylex.props(styles.groupHeader)}>
+                          <span {...stylex.props(styles.groupHeadingText)}>
+                            {getRecencyGroupLabel(group.id, t)}
+                          </span>
+                        </div>
+                        <ul role="list" {...stylex.props(styles.rowsList)}>
+                          {group.items.map((item) => (
+                            <li key={item.key}>
+                              <PrOverviewRow
+                                item={item}
+                                selected={item.key === selectedPrKey}
+                                showRepoName={!selectedRepoOption}
+                                now={now}
+                                nonArchivableSessionIds={nonArchivableSessionIds}
+                                onSelectPr={onSelectPr}
+                                onOpenSession={onOpenSession}
+                                onArchiveActiveSessions={onArchiveActiveSessions}
+                              />
+                            </li>
+                          ))}
+                        </ul>
+                      </section>
+                    ))}
+                  </div>
+                ) : (
+                  <div {...stylex.props(styles.groupsStack)}>
+                    {repoGroups.map((group) => (
+                      <section key={group.repoKey} {...stylex.props(styles.groupSection)}>
+                        {effectiveGroupMode === 'repo' ? (
+                          <div {...stylex.props(styles.groupHeader)}>
+                            <button
+                              type="button"
+                              {...stylex.props(styles.groupRepoButton)}
+                              onClick={() => onFilterChange({ repoKey: group.repoKey })}
+                            >
+                              <RemoteRepoIcon
+                                repoFullName={group.repoFullName}
+                                provider={group.provider}
+                                className={stylex.props(styles.rowRepoAvatar).className}
+                              />
+                              <span {...stylex.props(styles.groupRepoName)}>
+                                {group.repoFullName}
+                              </span>
+                            </button>
+                            <span {...stylex.props(styles.groupCount)}>{group.items.length}</span>
+                          </div>
+                        ) : null}
+                        <ul role="list" {...stylex.props(styles.rowsList)}>
+                          {group.items.map((item) => (
+                            <li key={item.key}>
+                              <PrOverviewRow
+                                item={item}
+                                selected={item.key === selectedPrKey}
+                                showRepoName={effectiveGroupMode === 'flat' && !selectedRepoOption}
+                                now={now}
+                                nonArchivableSessionIds={nonArchivableSessionIds}
+                                onSelectPr={onSelectPr}
+                                onOpenSession={onOpenSession}
+                                onArchiveActiveSessions={onArchiveActiveSessions}
+                              />
+                            </li>
+                          ))}
+                        </ul>
+                      </section>
+                    ))}
+                  </div>
+                )
+              ) : (
+                <div {...stylex.props(styles.emptyState)} data-testid="pr-overview-empty">
+                  <div {...stylex.props(styles.emptyIconBox)}>
+                    <GitPullRequest {...stylex.props(styles.glyph16)} />
+                  </div>
+                  <p {...stylex.props(styles.emptyTitle)}>
+                    {hasActiveNarrowing
+                      ? t('prs.empty.filteredTitle', 'No pull requests match these filters')
+                      : t('prs.empty.title', 'No pull requests yet')}
+                  </p>
+                  <p {...stylex.props(styles.emptyDescription)}>
+                    {hasActiveNarrowing
+                      ? t(
+                          'prs.empty.filteredDescription',
+                          'Try switching state to All, clearing search, or selecting another repository.'
+                        )
+                      : t(
+                          'prs.empty.description',
+                          'Pull requests linked to your conversations or tracked repositories will appear here.'
+                        )}
+                  </p>
+                  {hasActiveNarrowing ? (
+                    <Button
+                      type="button"
+                      variant="secondary"
+                      size="small"
+                      onClick={() =>
+                        onFilterChange({
+                          repoKey: null,
+                          state: 'all',
+                          linkedOnly: false,
+                          attention: 'all',
+                          query: '',
+                        })
+                      }
+                    >
+                      {t('prs.empty.resetFilters', 'Reset filters')}
+                    </Button>
+                  ) : null}
+                </div>
+              )}
+            </div>
           </div>
         </div>
+
+        {splitActive && selectedItem && renderDetailPanel ? (
+          <>
+            <SidePanelSplitHandle
+              ratio={splitRatio}
+              label={t('prs.detail.resize', 'Resize pull request detail panel')}
+              onRatioChange={handleSplitRatioChange}
+            />
+            <div {...stylex.props(styles.detailPane)} data-testid="pr-overview-detail-pane">
+              {renderDetailPanel(selectedItem)}
+            </div>
+          </>
+        ) : null}
       </div>
     </Tooltip.Provider>
+  );
+}
+
+function PrOverviewDetailHeaderActions({
+  item,
+  now,
+  nonArchivableSessionIds,
+  onOpenSession,
+  onStartConversation,
+  onArchiveActiveSessions,
+}: {
+  item: PrOverviewItem;
+  now: Date;
+  nonArchivableSessionIds?: ReadonlySet<string>;
+  onOpenSession: (session: PrOverviewLinkedSession, item: PrOverviewItem) => void;
+  onStartConversation: (item: PrOverviewItem) => void;
+  onArchiveActiveSessions?: (sessionIds: string[], item: PrOverviewItem) => void;
+}) {
+  const { t } = useTranslation();
+  const primarySession = item.primarySession;
+  const activeLinkedSessionIds = useMemo(
+    () =>
+      item.linkedSessions
+        .filter(
+          (session) => !session.isArchived && !nonArchivableSessionIds?.has(session.sessionId)
+        )
+        .map((s) => s.sessionId),
+    [item.linkedSessions, nonArchivableSessionIds]
+  );
+
+  return (
+    <div {...stylex.props(styles.detailActionsCluster)}>
+      {item.mergedWithActiveSessions &&
+      onArchiveActiveSessions &&
+      activeLinkedSessionIds.length > 0 ? (
+        <Button
+          type="button"
+          variant="ghost"
+          size="small"
+          onClick={() => onArchiveActiveSessions(activeLinkedSessionIds, item)}
+        >
+          <Archive {...stylex.props(styles.glyph14)} />
+          {t('prs.row.archiveChats', 'Archive chats')}
+        </Button>
+      ) : null}
+
+      {primarySession ? (
+        item.linkedSessions.length === 1 ? (
+          <Button
+            type="button"
+            variant="secondary"
+            size="small"
+            onClick={() => onOpenSession(primarySession, item)}
+          >
+            <MessageSquare {...stylex.props(styles.glyph14)} />
+            {t('prs.row.openLinkedSession', 'Open conversation')}
+          </Button>
+        ) : (
+          <Menu.Root>
+            <Menu.Trigger
+              render={
+                <Button type="button" variant="secondary" size="small">
+                  <MessageSquare {...stylex.props(styles.glyph14)} />
+                  {t('prs.detail.conversationsCount', 'Conversations ({{count}})', {
+                    count: item.linkedSessions.length,
+                  })}
+                  <ChevronDown {...stylex.props(styles.glyph12)} />
+                </Button>
+              }
+            />
+            <Menu.Content align="end" minWidth={260} maxWidth={340}>
+              <Menu.GroupLabel>
+                {t('prs.row.linkedSessionsTitle', 'Linked conversations ({{count}})', {
+                  count: item.linkedSessions.length,
+                })}
+              </Menu.GroupLabel>
+              {item.linkedSessions.map((session) => (
+                <Menu.Item key={session.sessionId} onClick={() => onOpenSession(session, item)}>
+                  <span {...stylex.props(styles.menuItemRow)}>
+                    <span {...stylex.props(styles.menuItemLabel)}>{session.title}</span>
+                    <span {...stylex.props(styles.menuItemCount)}>
+                      {getPrSessionStateLabel(session.state, t)} ·{' '}
+                      {formatCompactRelativeTime(session.lastActivityAtMs, now)}
+                    </span>
+                  </span>
+                </Menu.Item>
+              ))}
+            </Menu.Content>
+          </Menu.Root>
+        )
+      ) : (
+        <Button
+          type="button"
+          variant="secondary"
+          size="small"
+          onClick={() => onStartConversation(item)}
+        >
+          <MessageSquarePlus {...stylex.props(styles.glyph14)} />
+          {t('prs.row.startConversation', 'Start conversation')}
+        </Button>
+      )}
+    </div>
   );
 }
 
 /**
  * Connected workspace Pull Requests overview page.
  * Layer 1 reads visible active + archived Session metadata immediately (zero auth required).
- * Layer 2 enriches GitHub repositories via hosted GraphQL or public REST when allowed.
+ * Layer 2 enriches GitHub/GitLab repositories via hosted GraphQL, machine-local RPC, or public REST.
+ * Selecting any PR opens its detail panel inline in a resizable split pane.
  */
 export function PrOverviewView() {
   const { t } = useTranslation();
@@ -668,7 +1084,6 @@ export function PrOverviewView() {
 
   const workspaceId = useAtomValue(currentWorkspaceIdAtom);
   const workspaceSlug = useAtomValue(currentWorkspaceSlugAtom);
-  const prLinkOpenDestination = useAtomValue(prLinkOpenDestinationAtom);
   const isMobile = useIsMobile();
   const isLeftSidebarHidden = useAtomValue(mainPageAtWindowEdgeAtom);
   const showNavigationSidebar = useSetAtom(showNavigationSidebarAtom);
@@ -782,8 +1197,9 @@ export function PrOverviewView() {
     }),
     [parsedSearch]
   );
-  const groupMode: PrOverviewGroupMode = parsedSearch.group ?? 'repo';
-  const sortMode: PrOverviewSortMode = parsedSearch.sort ?? 'attention';
+  const groupMode: PrOverviewGroupMode = parsedSearch.group ?? 'time';
+  const sortMode: PrOverviewSortMode = parsedSearch.sort ?? 'updated';
+  const selectedPrKey = parsedSearch.selectedPr ?? null;
 
   const preferredMachineByRepoKey = useMemo(() => {
     const map = new Map<string, MachineId>();
@@ -833,9 +1249,10 @@ export function PrOverviewView() {
             ...(next.state && next.state !== 'open' ? { state: next.state } : {}),
             ...(next.linked ? { linked: true } : {}),
             ...(next.attention && next.attention !== 'all' ? { attention: next.attention } : {}),
-            ...(next.group && next.group !== 'repo' ? { group: next.group } : {}),
-            ...(next.sort && next.sort !== 'attention' ? { sort: next.sort } : {}),
+            ...(next.group && next.group !== 'time' ? { group: next.group } : {}),
+            ...(next.sort && next.sort !== 'updated' ? { sort: next.sort } : {}),
             ...(next.q ? { q: next.q } : {}),
+            ...(next.selectedPr ? { selectedPr: next.selectedPr } : {}),
           };
         },
         replace: true,
@@ -857,9 +1274,20 @@ export function PrOverviewView() {
     [updateSearch]
   );
 
-  const handleOpenPr = useCallback(
+  const handleSelectPr = useCallback(
     (item: PrOverviewItem) => {
-      const primarySession = item.primarySession;
+      updateSearch({ selectedPr: item.key });
+    },
+    [updateSearch]
+  );
+
+  const handleCloseDetail = useCallback(() => {
+    updateSearch({ selectedPr: undefined });
+  }, [updateSearch]);
+
+  const handleOpenSession = useCallback(
+    (session: PrOverviewLinkedSession, item: PrOverviewItem) => {
+      if (!workspaceSlug) return;
       const target: PrTarget =
         item.provider === 'gitlab'
           ? {
@@ -873,63 +1301,10 @@ export function PrOverviewView() {
               repoFullName: item.repoFullName,
               prNumber: item.number,
             };
-
-      const repoHasGitHubAccess =
-        remote.hostedRepoKeys.has(item.repoKey) ||
-        remote.publicReadableRepoKeys.has(item.repoKey) ||
-        remote.machineAccessibleRepoKeys.has(item.repoKey);
-      const primaryMachineId = primarySession?.machineId as MachineId | undefined;
-      const primaryMachine = primaryMachineId ? visibleMachines.get(primaryMachineId) : undefined;
-      const canUseGitLabMrRpc = canMachineHandleGitLabMrRpc(
-        primaryMachineId,
-        primaryMachineId &&
-          (primaryMachineId === localMachineId || onlineMachineIds.has(primaryMachineId))
-          ? 'online'
-          : 'offline',
-        primaryMachine
-      );
-
-      const canOpenInApp =
-        Boolean(workspaceSlug && primarySession) &&
-        canOpenPrTargetInApp(target, {
-          hasHostedGitHub: repoHasGitHubAccess,
-          canUseGitLabMrRpc,
-          prLinkOpenDestination,
-        });
-
-      if (canOpenInApp && workspaceSlug && primarySession) {
-        void navigate({
-          to: '/$workspaceName/sessions/$sessionId',
-          params: { workspaceName: workspaceSlug, sessionId: primarySession.sessionId },
-          search: prTargetToSearchParams(target),
-        });
-        return;
-      }
-      void openExternalUrl(item.url);
-    },
-    [
-      localMachineId,
-      navigate,
-      onlineMachineIds,
-      prLinkOpenDestination,
-      remote.hostedRepoKeys,
-      remote.machineAccessibleRepoKeys,
-      remote.publicReadableRepoKeys,
-      visibleMachines,
-      workspaceSlug,
-    ]
-  );
-
-  const handleOpenPrExternal = useCallback((item: PrOverviewItem) => {
-    void openExternalUrl(item.url);
-  }, []);
-
-  const handleOpenSession = useCallback(
-    (session: PrOverviewLinkedSession) => {
-      if (!workspaceSlug) return;
       void navigate({
         to: '/$workspaceName/sessions/$sessionId',
         params: { workspaceName: workspaceSlug, sessionId: session.sessionId },
+        search: prTargetToSearchParams(target),
       });
     },
     [navigate, workspaceSlug]
@@ -1059,6 +1434,92 @@ export function PrOverviewView() {
     };
   }, [navigate, platform.kind, workspaceSlug]);
 
+  const resolveDetailMachineId = useCallback(
+    (item: PrOverviewItem): MachineId | null => {
+      const fromSession = item.primarySession?.machineId as MachineId | undefined;
+      if (fromSession) return fromSession;
+      const preferred = preferredMachineByRepoKey.get(item.repoKey);
+      if (preferred) return preferred;
+      if (item.provider === 'gitlab') {
+        const gitlabMachine = [...visibleMachines.entries()].find(([id, machine]) =>
+          canMachineHandleGitLabMrRpc(
+            id,
+            id === localMachineId || onlineMachineIds.has(id) ? 'online' : 'offline',
+            machine
+          )
+        )?.[0];
+        if (gitlabMachine) return gitlabMachine;
+      }
+      return localMachineId ?? null;
+    },
+    [localMachineId, onlineMachineIds, preferredMachineByRepoKey, visibleMachines]
+  );
+
+  const renderDetailPanel = useCallback(
+    (item: PrOverviewItem) => {
+      const machineId = resolveDetailMachineId(item);
+      return (
+        <PrTabContainer
+          key={item.key}
+          provider={item.provider}
+          baseUrl={item.provider === 'gitlab' ? item.baseUrl : undefined}
+          machineId={machineId}
+          repoFullName={item.repoFullName}
+          prNumber={item.number}
+          sessionId={item.primarySession?.sessionId ?? null}
+          actionSessionId={null}
+          visible
+          leadingSlot={
+            <Button
+              type="button"
+              variant="ghost"
+              size="small"
+              icon
+              aria-label={
+                isMobile
+                  ? t('prs.detail.backToList', 'Back to pull requests')
+                  : t('prs.detail.close', 'Close pull request details')
+              }
+              title={
+                isMobile
+                  ? t('prs.detail.backToList', 'Back to pull requests')
+                  : t('prs.detail.close', 'Close pull request details')
+              }
+              onClick={handleCloseDetail}
+            >
+              {isMobile ? (
+                <ArrowLeft {...stylex.props(styles.glyph16)} />
+              ) : (
+                <X {...stylex.props(styles.glyph16)} />
+              )}
+            </Button>
+          }
+          headerActionsSlot={
+            <PrOverviewDetailHeaderActions
+              item={item}
+              now={stableNow}
+              nonArchivableSessionIds={historyOnlySessionIds}
+              onOpenSession={handleOpenSession}
+              onStartConversation={handleStartConversation}
+              onArchiveActiveSessions={handleArchiveActiveSessions}
+            />
+          }
+        />
+      );
+    },
+    [
+      handleArchiveActiveSessions,
+      handleCloseDetail,
+      handleOpenSession,
+      handleStartConversation,
+      historyOnlySessionIds,
+      isMobile,
+      resolveDetailMachineId,
+      stableNow,
+      t,
+    ]
+  );
+
   return (
     <PrOverviewContent
       items={mergedItems}
@@ -1075,6 +1536,8 @@ export function PrOverviewView() {
         lastUpdatedAtMs: remote.lastUpdatedAtMs,
         error: remote.error,
       }}
+      selectedPrKey={selectedPrKey}
+      isMobile={isMobile}
       nowMs={nowMs}
       nonArchivableSessionIds={historyOnlySessionIds}
       showSidebarToggle={isMobile || isLeftSidebarHidden}
@@ -1084,12 +1547,12 @@ export function PrOverviewView() {
       onGroupModeChange={(mode) => updateSearch({ group: mode })}
       onSortModeChange={(mode) => updateSearch({ sort: mode })}
       onRefresh={remote.refetch}
-      onOpenPr={handleOpenPr}
-      onOpenPrExternal={handleOpenPrExternal}
+      onSelectPr={handleSelectPr}
+      onCloseDetail={handleCloseDetail}
       onOpenSession={handleOpenSession}
-      onStartConversation={handleStartConversation}
       onArchiveActiveSessions={handleArchiveActiveSessions}
       onOpenGitHubSettings={handleOpenGitHubSettings}
+      renderDetailPanel={renderDetailPanel}
     />
   );
 }

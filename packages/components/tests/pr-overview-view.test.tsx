@@ -38,9 +38,7 @@ const LODY_REPO_KEY = remoteRepoKey({
   repoPath: 'LodyAI/Lody',
 });
 
-function makeSession(
-  overrides: Omit<Partial<SessionMeta>, 'id'> & { id: string }
-): SessionMeta {
+function makeSession(overrides: Omit<Partial<SessionMeta>, 'id'> & { id: string }): SessionMeta {
   const { id, ...rest } = overrides;
   return {
     title: rest.title ?? `Session ${id}`,
@@ -174,21 +172,23 @@ function StatefulHarness({
   items,
   remoteStatus,
   initialFilter,
+  initialGroupMode = 'time',
+  initialSortMode = 'updated',
+  initialSelectedPrKey = null,
   nonArchivableSessionIds,
-  onOpenPr,
-  onOpenPrExternal,
+  onSelectPr,
   onOpenSession,
-  onStartConversation,
   onArchiveActiveSessions,
 }: {
   items: PrOverviewItem[];
   remoteStatus: PrOverviewRemoteStatus;
   initialFilter?: Partial<PrOverviewFilter>;
+  initialGroupMode?: PrOverviewGroupMode;
+  initialSortMode?: PrOverviewSortMode;
+  initialSelectedPrKey?: string | null;
   nonArchivableSessionIds?: ReadonlySet<string>;
-  onOpenPr?: (item: PrOverviewItem) => void;
-  onOpenPrExternal?: (item: PrOverviewItem) => void;
+  onSelectPr?: (item: PrOverviewItem) => void;
   onOpenSession?: (session: PrOverviewLinkedSession, item: PrOverviewItem) => void;
-  onStartConversation?: (item: PrOverviewItem) => void;
   onArchiveActiveSessions?: (sessionIds: string[], item: PrOverviewItem) => void;
 }) {
   const [filter, setFilter] = useState<PrOverviewFilter>({
@@ -199,8 +199,9 @@ function StatefulHarness({
     query: '',
     ...initialFilter,
   });
-  const [groupMode, setGroupMode] = useState<PrOverviewGroupMode>('repo');
-  const [sortMode, setSortMode] = useState<PrOverviewSortMode>('attention');
+  const [groupMode, setGroupMode] = useState<PrOverviewGroupMode>(initialGroupMode);
+  const [sortMode, setSortMode] = useState<PrOverviewSortMode>(initialSortMode);
+  const [selectedPrKey, setSelectedPrKey] = useState<string | null>(initialSelectedPrKey);
   const repoOptions = buildPrOverviewRepoOptions(items);
 
   return (
@@ -211,17 +212,23 @@ function StatefulHarness({
       groupMode={groupMode}
       sortMode={sortMode}
       remoteStatus={remoteStatus}
+      selectedPrKey={selectedPrKey}
       nowMs={NOW_MS}
       nonArchivableSessionIds={nonArchivableSessionIds}
       onFilterChange={(patch) => setFilter((prev) => ({ ...prev, ...patch }))}
       onGroupModeChange={setGroupMode}
       onSortModeChange={setSortMode}
       onRefresh={() => {}}
-      onOpenPr={onOpenPr ?? (() => {})}
-      onOpenPrExternal={onOpenPrExternal ?? (() => {})}
+      onSelectPr={(item) => {
+        setSelectedPrKey(item.key);
+        onSelectPr?.(item);
+      }}
+      onCloseDetail={() => setSelectedPrKey(null)}
       onOpenSession={onOpenSession ?? (() => {})}
-      onStartConversation={onStartConversation ?? (() => {})}
       onArchiveActiveSessions={onArchiveActiveSessions}
+      renderDetailPanel={(item) => (
+        <div data-testid={`detail-for-${item.number}`}>{item.title}</div>
+      )}
     />
   );
 }
@@ -243,7 +250,7 @@ describe('PrOverviewContent', () => {
     container.remove();
   });
 
-  it('filters by settled-unmerged, linked-only, and state tabs while keeping attention order', () => {
+  it('groups by recency by default and filters across underline tabs and the Filter menu', () => {
     const items = buildFixtureItems();
     const i18n = createTestI18n();
 
@@ -265,50 +272,66 @@ describe('PrOverviewContent', () => {
       );
     });
 
-    // Default Open view shows PRs #102 (failing CI, rank 0), #101 (settled unmerged, rank 1), #103 (remote-only, rank 2)
+    // Default Open view grouped by recency (updated descending): #102 (1m), #103 (3m), #101 (8m)
+    expect(container.querySelector('[data-testid="pr-recency-group-today"]')).not.toBeNull();
     const initialRows = [...container.querySelectorAll('[data-testid^="pr-row-"]')].map((el) =>
       el.getAttribute('data-testid')
     );
-    expect(initialRows).toEqual(['pr-row-102', 'pr-row-101', 'pr-row-103']);
+    expect(initialRows).toEqual(['pr-row-102', 'pr-row-103', 'pr-row-101']);
     expect(container.querySelector('[data-testid="pr-settled-unmerged-101"]')).not.toBeNull();
     expect(container.querySelector('[data-testid="pr-overview-local-notice"]')).toBeNull();
 
-    // Toggle "Settled · unmerged" filter -> only PR #101 remains
-    const settledBtn = [...container.querySelectorAll('button')].find((b) =>
-      b.textContent?.includes('Settled · unmerged')
-    )!;
+    // Switch to "Needs attention" tab -> #102 (failing CI/conflicts) and #101 (settled unmerged)
+    const attentionTab = [...container.querySelectorAll('[role="tab"]')].find((tab) =>
+      tab.textContent?.includes('Needs attention')
+    ) as HTMLButtonElement;
     act(() => {
-      settledBtn.click();
-    });
-    expect(
-      [...container.querySelectorAll('[data-testid^="pr-row-"]')].map((el) =>
-        el.getAttribute('data-testid')
-      )
-    ).toEqual(['pr-row-101']);
-
-    // Turn off settled filter and turn on "Linked conversations" -> hides remote-only PR #103
-    act(() => {
-      settledBtn.click();
-    });
-    const linkedBtn = [...container.querySelectorAll('button')].find((b) =>
-      b.textContent?.includes('Linked conversations')
-    )!;
-    act(() => {
-      linkedBtn.click();
+      attentionTab.click();
     });
     expect(
       [...container.querySelectorAll('[data-testid^="pr-row-"]')].map((el) =>
         el.getAttribute('data-testid')
       )
     ).toEqual(['pr-row-102', 'pr-row-101']);
+
+    // Switch to "Linked" tab -> hides remote-only PR #103
+    const linkedTab = [...container.querySelectorAll('[role="tab"]')].find((tab) =>
+      tab.textContent?.includes('Linked')
+    ) as HTMLButtonElement;
+    act(() => {
+      linkedTab.click();
+    });
+    expect(
+      [...container.querySelectorAll('[data-testid^="pr-row-"]')].map((el) =>
+        el.getAttribute('data-testid')
+      )
+    ).toEqual(['pr-row-102', 'pr-row-101']);
+
+    // Open Filter menu and toggle "Settled · unmerged" -> only #101 remains
+    const filterBtn = container.querySelector<HTMLButtonElement>(
+      '[data-testid="pr-overview-filter-menu"]'
+    )!;
+    act(() => {
+      filterBtn.click();
+    });
+    const settledMenuItem = [...document.body.querySelectorAll('[role="menuitemcheckbox"]')].find(
+      (item) => item.textContent?.includes('Settled · unmerged')
+    ) as HTMLElement;
+    act(() => {
+      settledMenuItem.click();
+    });
+    expect(
+      [...container.querySelectorAll('[data-testid^="pr-row-"]')].map((el) =>
+        el.getAttribute('data-testid')
+      )
+    ).toEqual(['pr-row-101']);
   });
 
-  it('wires open PR, multi-session navigation, start conversation, and merged-chat cleanup', () => {
+  it('opens PR detail inline in split pane on row select, closes on Escape, and wires session/archive actions', () => {
     const items = buildFixtureItems();
     const i18n = createTestI18n();
-    const onOpenPr = vi.fn();
+    const onSelectPr = vi.fn();
     const onOpenSession = vi.fn();
-    const onStartConversation = vi.fn();
     const onArchiveActiveSessions = vi.fn();
 
     act(() => {
@@ -324,9 +347,8 @@ describe('PrOverviewContent', () => {
               lastUpdatedAtMs: null,
               error: null,
             }}
-            onOpenPr={onOpenPr}
+            onSelectPr={onSelectPr}
             onOpenSession={onOpenSession}
-            onStartConversation={onStartConversation}
             onArchiveActiveSessions={onArchiveActiveSessions}
           />,
           i18n
@@ -334,34 +356,56 @@ describe('PrOverviewContent', () => {
       );
     });
 
-    // Clicking PR title opens PR
+    // Clicking PR row selects it and opens the split detail pane inline
+    expect(container.querySelector('[data-testid="pr-overview-detail-pane"]')).toBeNull();
     const pr101Row = container.querySelector('[data-testid="pr-row-101"]')!;
-    const pr101TitleBtn = [...pr101Row.querySelectorAll('button')].find((b) =>
-      b.textContent?.includes('feat: settled but unmerged PR')
-    )!;
+    const pr101SelectBtn = pr101Row.querySelector('button')!;
     act(() => {
-      pr101TitleBtn.click();
+      pr101SelectBtn.click();
     });
-    expect(onOpenPr).toHaveBeenCalledTimes(1);
-    expect(onOpenPr.mock.calls[0]?.[0].number).toBe(101);
+    expect(onSelectPr).toHaveBeenCalledTimes(1);
+    expect(onSelectPr.mock.calls[0]?.[0].number).toBe(101);
+    expect(pr101Row.getAttribute('data-selected')).toBe('true');
+    expect(container.querySelector('[data-testid="detail-for-101"]')).not.toBeNull();
 
-    // Clicking primary session pill opens that session
-    const pr102Row = container.querySelector('[data-testid="pr-row-102"]')!;
-    const primarySessionBtn = [...pr102Row.querySelectorAll('button')].find((b) =>
-      b.textContent?.includes('Primary fix chat on PR 102')
+    // Selecting a remote-only PR (#103) switches the split detail pane in-place
+    const pr103Row = container.querySelector('[data-testid="pr-row-103"]')!;
+    act(() => {
+      pr103Row.querySelector('button')!.click();
+    });
+    expect(container.querySelector('[data-testid="detail-for-103"]')).not.toBeNull();
+
+    // Pressing Escape closes the split detail pane
+    act(() => {
+      window.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true }));
+    });
+    expect(container.querySelector('[data-testid="pr-overview-detail-pane"]')).toBeNull();
+
+    // Pressing '/' focuses the search input
+    act(() => {
+      window.dispatchEvent(new KeyboardEvent('keydown', { key: '/', bubbles: true }));
+    });
+    const searchInput = container.querySelector<HTMLInputElement>(
+      'input[aria-label="Search pull requests"]'
+    )!;
+    expect(document.activeElement).toBe(searchInput);
+
+    // Clicking single-session chip on PR #101 opens that session directly
+    const sessionChip101 = container.querySelector<HTMLButtonElement>(
+      '[data-testid="pr-session-chip-101"]'
     )!;
     act(() => {
-      primarySessionBtn.click();
+      sessionChip101.click();
     });
     expect(onOpenSession).toHaveBeenCalledTimes(1);
-    expect(onOpenSession.mock.calls[0]?.[0].sessionId).toBe('sess-multi-a');
+    expect(onOpenSession.mock.calls[0]?.[0].sessionId).toBe('sess-settled');
 
-    // Clicking +1 reveals the popover with the second linked session
-    const moreBtn = [...pr102Row.querySelectorAll('button')].find(
-      (b) => b.textContent?.trim() === '+1'
+    // Clicking multi-session chip on PR #102 opens the popover listing both linked sessions
+    const sessionChip102 = container.querySelector<HTMLButtonElement>(
+      '[data-testid="pr-session-chip-102"]'
     )!;
     act(() => {
-      moreBtn.click();
+      sessionChip102.click();
     });
     const followupBtn = [...document.body.querySelectorAll('button')].find((b) =>
       b.textContent?.includes('Follow-up CI chat on PR 102')
@@ -371,17 +415,6 @@ describe('PrOverviewContent', () => {
     });
     expect(onOpenSession).toHaveBeenCalledTimes(2);
     expect(onOpenSession.mock.calls[1]?.[0].sessionId).toBe('sess-multi-b');
-
-    // Remote-only PR #103 offers "Start conversation"
-    const pr103Row = container.querySelector('[data-testid="pr-row-103"]')!;
-    const startConvBtn = [...pr103Row.querySelectorAll('button')].find((b) =>
-      b.textContent?.includes('Start conversation')
-    )!;
-    act(() => {
-      startConvBtn.click();
-    });
-    expect(onStartConversation).toHaveBeenCalledTimes(1);
-    expect(onStartConversation.mock.calls[0]?.[0].number).toBe(103);
 
     // Merged PR #104 offers "Archive chats" for ONLY its non-archived session
     const pr104Row = container.querySelector('[data-testid="pr-row-104"]')!;

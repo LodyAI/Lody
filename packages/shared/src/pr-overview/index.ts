@@ -33,6 +33,8 @@ import type {
   PrOverviewGroupMode,
   PrOverviewItem,
   PrOverviewLinkedSession,
+  PrOverviewRecencyGroup,
+  PrOverviewRecencyGroupId,
   PrOverviewRepoOption,
   PrOverviewReviewDecision,
   PrOverviewSessionState,
@@ -244,7 +246,18 @@ function buildFallbackPrTitle(
   return `${repoFullName}${formatPullRequestNumber(provider, number)}`;
 }
 
-function finalizeItem(item: Omit<PrOverviewItem, 'title' | 'primarySession' | 'settledButUnmerged' | 'allLinkedArchived' | 'mergedWithActiveSessions' | 'needsAttention' | 'attentionRank'>): PrOverviewItem {
+function finalizeItem(
+  item: Omit<
+    PrOverviewItem,
+    | 'title'
+    | 'primarySession'
+    | 'settledButUnmerged'
+    | 'allLinkedArchived'
+    | 'mergedWithActiveSessions'
+    | 'needsAttention'
+    | 'attentionRank'
+  >
+): PrOverviewItem {
   const sortedSessions = [...item.linkedSessions].sort(compareLinkedSessions);
   const primarySession = sortedSessions[0] ?? null;
   const metrics = computeAttentionMetrics({
@@ -377,7 +390,9 @@ export function buildSessionPullRequestIndex(
         isArchived: ownerSession.isArchived === true,
         isCurrentWorkPr: view.current,
         lastActivityAtMs: ownerActivityMs,
-        ...(typeof ownerSession.settledAt === 'number' ? { settledAtMs: ownerSession.settledAt } : {}),
+        ...(typeof ownerSession.settledAt === 'number'
+          ? { settledAtMs: ownerSession.settledAt }
+          : {}),
         ...(typeof ownerSession.snoozedUntil === 'number'
           ? { snoozedUntilMs: ownerSession.snoozedUntil }
           : {}),
@@ -453,7 +468,11 @@ export function buildSessionPullRequestIndex(
         existing.queued = existing.displayStatus === 'queued';
       } else {
         if (existing.ci === null && view.ci !== null) existing.ci = view.ci;
-        if (!isTerminalPrStatus(existing.status) && existing.merge === null && view.merge !== null) {
+        if (
+          !isTerminalPrStatus(existing.status) &&
+          existing.merge === null &&
+          view.merge !== null
+        ) {
           existing.merge = view.merge;
           existing.displayStatus = resolveSessionPullRequestDisplayStatus(
             existing.status,
@@ -689,7 +708,8 @@ export function buildPrOverviewRepoOptions(
   return [...byRepoKey.values()].sort((a, b) => {
     if (a.attentionCount !== b.attentionCount) return b.attentionCount - a.attentionCount;
     if (a.openCount !== b.openCount) return b.openCount - a.openCount;
-    if (a.latestUpdatedAtMs !== b.latestUpdatedAtMs) return b.latestUpdatedAtMs - a.latestUpdatedAtMs;
+    if (a.latestUpdatedAtMs !== b.latestUpdatedAtMs)
+      return b.latestUpdatedAtMs - a.latestUpdatedAtMs;
     return a.repoFullName.localeCompare(b.repoFullName);
   });
 }
@@ -765,7 +785,7 @@ export function groupAndSortPrOverviewItems(
   sortMode: PrOverviewSortMode
 ): PrOverviewGroup[] {
   const sorted = [...items].sort((a, b) => comparePrOverviewItems(a, b, sortMode));
-  if (groupMode === 'flat') {
+  if (groupMode !== 'repo') {
     if (sorted.length === 0) return [];
     const first = sorted[0]!;
     return [
@@ -814,4 +834,57 @@ export function groupAndSortPrOverviewItems(
     if (aLatest !== bLatest) return bLatest - aLatest;
     return a.repoFullName.localeCompare(b.repoFullName);
   });
+}
+
+export const PR_OVERVIEW_RECENCY_GROUP_ORDER: readonly PrOverviewRecencyGroupId[] = [
+  'today',
+  'yesterday',
+  'this_week',
+  'earlier',
+];
+
+function startOfLocalDayMs(epochMs: number): number {
+  const date = new Date(epochMs);
+  date.setHours(0, 0, 0, 0);
+  return date.getTime();
+}
+
+export function resolvePrOverviewRecencyBucket(
+  updatedAtMs: number,
+  nowMs: number
+): PrOverviewRecencyGroupId {
+  if (!Number.isFinite(updatedAtMs) || updatedAtMs <= 0) return 'earlier';
+  const diffDays = Math.floor(
+    (startOfLocalDayMs(nowMs) - startOfLocalDayMs(updatedAtMs)) / 86_400_000
+  );
+  if (diffDays <= 0) return 'today';
+  if (diffDays === 1) return 'yesterday';
+  if (diffDays <= 7) return 'this_week';
+  return 'earlier';
+}
+
+export function groupPrOverviewItemsByRecency(
+  items: readonly PrOverviewItem[],
+  nowMs: number,
+  sortMode: PrOverviewSortMode = 'updated'
+): PrOverviewRecencyGroup[] {
+  const sorted = [...items].sort((a, b) => comparePrOverviewItems(a, b, sortMode));
+  const buckets = new Map<PrOverviewRecencyGroupId, PrOverviewItem[]>();
+  for (const item of sorted) {
+    const id = resolvePrOverviewRecencyBucket(item.updatedAtMs, nowMs);
+    let bucket = buckets.get(id);
+    if (!bucket) {
+      bucket = [];
+      buckets.set(id, bucket);
+    }
+    bucket.push(item);
+  }
+  const result: PrOverviewRecencyGroup[] = [];
+  for (const id of PR_OVERVIEW_RECENCY_GROUP_ORDER) {
+    const bucket = buckets.get(id);
+    if (bucket && bucket.length > 0) {
+      result.push({ id, items: bucket });
+    }
+  }
+  return result;
 }

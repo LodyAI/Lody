@@ -53,6 +53,7 @@ export interface PrTabContainerProps {
   prNumber: number;
   headCommitSha?: string | null;
   leadingSlot?: React.ReactNode;
+  headerActionsSlot?: React.ReactNode;
   className?: string;
   /**
    * Whether this tab is on screen. It stays mounted while the side panel is
@@ -117,6 +118,7 @@ function PrTabShell(props: PrTabShellProps) {
     repoFullName,
     prNumber,
     leadingSlot,
+    headerActionsSlot,
     className,
     sessionId,
     actionSessionId,
@@ -361,6 +363,7 @@ function PrTabShell(props: PrTabShellProps) {
       isPostingComment={isPostingComment}
       checksPermissionError={githubDetails?.checksPermissionError ?? false}
       leadingSlot={leadingSlot}
+      headerActionsSlot={headerActionsSlot}
       mergeMethod={mergeMethod}
       isMerging={isMerging}
       isUpdatingMergeQueue={githubDetails?.isUpdatingMergeQueue ?? false}

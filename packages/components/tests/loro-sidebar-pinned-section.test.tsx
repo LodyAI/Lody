@@ -2135,6 +2135,67 @@ describe('LoroSidebar pinned section', () => {
         await closeMenu();
       }
     });
+
+    it('hides customized optional nav entries and offers Hide / Customize context menu actions', async () => {
+      const onHideNavItem = vi.fn();
+      const onCustomizeSidebarNav = vi.fn();
+
+      renderSidebar({
+        onHomeClicked: () => {},
+        onBotClicked: () => {},
+        onTodayClicked: () => {},
+        onPullRequestsClicked: () => {},
+        onSchedulesClicked: () => {},
+        hiddenNavItems: ['schedules'],
+        onHideNavItem,
+        onCustomizeSidebarNav,
+      });
+
+      const navButton = (label: string) =>
+        Array.from(container!.querySelectorAll<HTMLButtonElement>('button')).find((button) =>
+          button.textContent?.includes(label)
+        );
+
+      expect(navButton('Home')).toBeTruthy();
+      expect(navButton('Bot')).toBeTruthy();
+      expect(navButton('Today')).toBeTruthy();
+      expect(navButton('Pull Requests')).toBeTruthy();
+      expect(navButton('Schedules')).toBeUndefined();
+      expect(navButton('Search')).toBeTruthy();
+
+      // Right-clicking Pull Requests opens Hide from sidebar + Customize sidebar…
+      flushSync(() => {
+        navButton('Pull Requests')!.dispatchEvent(
+          new MouseEvent('contextmenu', { bubbles: true, button: 2 })
+        );
+      });
+      await flushFrame();
+      const prMenu = menuItems();
+      expect(prMenu.map((item) => item.textContent)).toEqual([
+        'Hide from sidebar',
+        'Customize sidebar…',
+      ]);
+      flushSync(() => {
+        prMenu[0]!.click();
+      });
+      await flushFrame();
+      expect(onHideNavItem).toHaveBeenCalledWith('prs');
+
+      // Right-clicking a core item (Search) only shows Customize sidebar… (cannot hide core nav)
+      flushSync(() => {
+        navButton('Search')!.dispatchEvent(
+          new MouseEvent('contextmenu', { bubbles: true, button: 2 })
+        );
+      });
+      await flushFrame();
+      const searchMenu = menuItems();
+      expect(searchMenu.map((item) => item.textContent)).toEqual(['Customize sidebar…']);
+      flushSync(() => {
+        searchMenu[0]!.click();
+      });
+      await flushFrame();
+      expect(onCustomizeSidebarNav).toHaveBeenCalledTimes(1);
+    });
   });
 });
 

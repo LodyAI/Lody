@@ -759,6 +759,7 @@ export interface PrTabViewProps {
   isPostingComment?: boolean;
   checksPermissionError?: boolean;
   leadingSlot?: React.ReactNode;
+  headerActionsSlot?: React.ReactNode;
   mergeMethod?: GitHubMergeMethod;
   isMerging?: boolean;
   isUpdatingMergeQueue?: boolean;
@@ -2606,6 +2607,7 @@ export const PrTabView = memo(function PrTabView({
   isPostingComment,
   checksPermissionError,
   leadingSlot,
+  headerActionsSlot,
   mergeMethod,
   isMerging,
   isUpdatingMergeQueue,
@@ -3053,6 +3055,7 @@ export const PrTabView = memo(function PrTabView({
                   />
                 </Button>
               )}
+              {headerActionsSlot}
               <Button
                 render={
                   <a

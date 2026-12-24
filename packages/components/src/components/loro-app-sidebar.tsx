@@ -409,9 +409,11 @@ import { prTargetToSearchParams } from '@/components/sessions/pr-tab-target';
 import { getSiteLocalizedUrl } from '@/lib/lody-urls';
 import { getCachedWorkspaceName } from '@/lib/local-storage-cache';
 import {
+  hiddenSidebarNavItemsAtom,
   languageAtom,
   ONLY_CHATS_KEY,
   sessionSidebarCodeChangesOnlyAtom,
+  setSidebarNavItemVisibility,
   sidebarCollapsedOpenedBySessionsAtom,
   toggleSidebarCollapsedOpenedBySessionAtom,
   sidebarRevealedRowsAtom,
@@ -419,6 +421,7 @@ import {
   userAtom,
   WORKSPACE_FOCUS_SCOPES,
   botModeFeatureEnabledAtom,
+  type CustomizableSidebarNavItem,
 } from '@/atoms';
 import {
   activeWorkspaceRuntimeAtom,
@@ -2896,6 +2899,40 @@ export function LoroAppSidebar({
   );
 
   const botModeEnabled = useAtomValue(botModeFeatureEnabledAtom);
+  const [hiddenSidebarNavItems, setHiddenSidebarNavItems] = useAtom(hiddenSidebarNavItemsAtom);
+
+  const handleHideSidebarNavItem = useCallback(
+    (item: CustomizableSidebarNavItem) => {
+      setHiddenSidebarNavItems(
+        setSidebarNavItemVisibility(store.get(hiddenSidebarNavItemsAtom), item, false)
+      );
+      const label =
+        item === 'bot'
+          ? t('bot.nav', 'Bot')
+          : item === 'today'
+            ? t('today.nav', 'Today')
+            : item === 'prs'
+              ? t('prs.nav', 'Pull Requests')
+              : t('schedules.title', 'Schedules');
+      toast(t('sidebar.nav.hiddenToast', '{{label}} hidden from sidebar', { label }), {
+        id: `sidebar-nav-hide:${item}`,
+        action: {
+          label: t('common.undo', 'Undo'),
+          onClick: () => {
+            setHiddenSidebarNavItems(
+              setSidebarNavItemVisibility(store.get(hiddenSidebarNavItemsAtom), item, true)
+            );
+          },
+        },
+      });
+    },
+    [setHiddenSidebarNavItems, store, t]
+  );
+
+  const handleCustomizeSidebarNav = useCallback(() => {
+    closeMobileDrawer();
+    openSettings('preferences');
+  }, [closeMobileDrawer, openSettings]);
 
   const handleOpenProjectSettings = useCallback(
     (machineId: MachineId, localProjectId: string) => {
@@ -5800,6 +5837,9 @@ export function LoroAppSidebar({
             params: { workspaceName: workspaceSlug },
           });
         }}
+        hiddenNavItems={hiddenSidebarNavItems}
+        onHideNavItem={handleHideSidebarNavItem}
+        onCustomizeSidebarNav={handleCustomizeSidebarNav}
         onDocsClicked={handleDocsClicked}
         onGithubClicked={handleGithubClicked}
         onJoinCommunityClicked={handleJoinCommunityClicked}
