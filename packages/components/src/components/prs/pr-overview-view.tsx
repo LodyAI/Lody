@@ -55,7 +55,7 @@ import {
   useWindowsCaptionPadStyle,
   useWindowsCaptionRowPadStyle,
 } from '@/ui/window-drag-region';
-import { setMobileDrawerOpenAtom } from '@/atoms';
+import { prLinkOpenDestinationAtom, setMobileDrawerOpenAtom } from '@/atoms';
 import { mainPageAtWindowEdgeAtom, showNavigationSidebarAtom } from '@/atoms/layout-state';
 import { currentWorkspaceIdAtom, currentWorkspaceSlugAtom } from '@/atoms/workspace-context';
 import { localMachineIdAtom } from '@/atoms/local-probe';
@@ -117,10 +117,9 @@ export function parsePrOverviewSearch(search: Record<string, unknown>): PrOvervi
   const group = search.group === 'repo' || search.group === 'flat' ? search.group : undefined;
   const sort = search.sort === 'attention' || search.sort === 'updated' ? search.sort : undefined;
   const linked =
-    search.linked === true || search.linked === '1' || search.linked === 'true'
-      ? true
-      : undefined;
-  const repo = typeof search.repo === 'string' && search.repo.trim() ? search.repo.trim() : undefined;
+    search.linked === true || search.linked === '1' || search.linked === 'true' ? true : undefined;
+  const repo =
+    typeof search.repo === 'string' && search.repo.trim() ? search.repo.trim() : undefined;
   const q = typeof search.q === 'string' && search.q ? search.q : undefined;
   return {
     ...(repo ? { repo } : {}),
@@ -232,7 +231,7 @@ export function PrOverviewContent({
   const selectedRepoOption = useMemo(
     () =>
       filter.repoKey && filter.repoKey !== 'all'
-        ? repoOptions.find((r) => r.repoKey === filter.repoKey) ?? null
+        ? (repoOptions.find((r) => r.repoKey === filter.repoKey) ?? null)
         : null,
     [filter.repoKey, repoOptions]
   );
@@ -447,10 +446,7 @@ export function PrOverviewContent({
                 <button
                   type="button"
                   aria-pressed={filter.linkedOnly}
-                  {...stylex.props(
-                    styles.filterPill,
-                    filter.linkedOnly && styles.filterPillActive
-                  )}
+                  {...stylex.props(styles.filterPill, filter.linkedOnly && styles.filterPillActive)}
                   onClick={() => onFilterChange({ linkedOnly: !filter.linkedOnly })}
                 >
                   <span>{t('prs.filter.linkedOnly', 'Linked conversations')}</span>
@@ -463,9 +459,7 @@ export function PrOverviewContent({
                       type="button"
                       variant="ghost"
                       size="small"
-                      onClick={() =>
-                        onGroupModeChange(groupMode === 'repo' ? 'flat' : 'repo')
-                      }
+                      onClick={() => onGroupModeChange(groupMode === 'repo' ? 'flat' : 'repo')}
                     >
                       {groupMode === 'repo' ? (
                         <Layers {...stylex.props(styles.glyph14)} />
@@ -548,9 +542,7 @@ export function PrOverviewContent({
               <div {...stylex.props(styles.summaryStrip)}>
                 <span {...stylex.props(styles.summaryItem)}>
                   <span {...stylex.props(styles.summaryStrong)}>{filteredItems.length}</span>
-                  <span>
-                    {t('prs.summary.shown', 'shown')}
-                  </span>
+                  <span>{t('prs.summary.shown', 'shown')}</span>
                 </span>
                 <span aria-hidden="true">·</span>
                 <span {...stylex.props(styles.summaryItem)}>
@@ -591,9 +583,7 @@ export function PrOverviewContent({
                               {group.repoFullName}
                             </span>
                           </button>
-                          <span {...stylex.props(styles.groupCount)}>
-                            {group.items.length}
-                          </span>
+                          <span {...stylex.props(styles.groupCount)}>{group.items.length}</span>
                         </div>
                       </div>
                     ) : null}
@@ -678,6 +668,7 @@ export function PrOverviewView() {
 
   const workspaceId = useAtomValue(currentWorkspaceIdAtom);
   const workspaceSlug = useAtomValue(currentWorkspaceSlugAtom);
+  const prLinkOpenDestination = useAtomValue(prLinkOpenDestinationAtom);
   const isMobile = useIsMobile();
   const isLeftSidebarHidden = useAtomValue(mainPageAtWindowEdgeAtom);
   const showNavigationSidebar = useSetAtom(showNavigationSidebarAtom);
@@ -884,7 +875,9 @@ export function PrOverviewView() {
             };
 
       const repoHasGitHubAccess =
-        remote.hostedRepoKeys.has(item.repoKey) || remote.publicReadableRepoKeys.has(item.repoKey);
+        remote.hostedRepoKeys.has(item.repoKey) ||
+        remote.publicReadableRepoKeys.has(item.repoKey) ||
+        remote.machineAccessibleRepoKeys.has(item.repoKey);
       const primaryMachineId = primarySession?.machineId as MachineId | undefined;
       const primaryMachine = primaryMachineId ? visibleMachines.get(primaryMachineId) : undefined;
       const canUseGitLabMrRpc = canMachineHandleGitLabMrRpc(
@@ -901,6 +894,7 @@ export function PrOverviewView() {
         canOpenPrTargetInApp(target, {
           hasHostedGitHub: repoHasGitHubAccess,
           canUseGitLabMrRpc,
+          prLinkOpenDestination,
         });
 
       if (canOpenInApp && workspaceSlug && primarySession) {
@@ -917,7 +911,9 @@ export function PrOverviewView() {
       localMachineId,
       navigate,
       onlineMachineIds,
+      prLinkOpenDestination,
       remote.hostedRepoKeys,
+      remote.machineAccessibleRepoKeys,
       remote.publicReadableRepoKeys,
       visibleMachines,
       workspaceSlug,
@@ -942,9 +938,7 @@ export function PrOverviewView() {
   const handleStartConversation = useCallback(
     (item: PrOverviewItem) => {
       if (!workspaceSlug) return;
-      let matchingLocal:
-        | { machineId: MachineId; projectId: string; rank: number }
-        | undefined;
+      let matchingLocal: { machineId: MachineId; projectId: string; rank: number } | undefined;
       for (const entry of localProjectIndex.projects.values()) {
         // Skip read-only Flock-only mirrors that are not in the store-backed visible machine set.
         if (!visibleMachines.has(entry.machineId)) continue;

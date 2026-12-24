@@ -279,6 +279,7 @@ import { SessionFileContentView, type SessionFileSaveViewState } from './session
 import { SessionFileAttachmentPane } from '../ai-gui/session-file-attachment';
 import { SessionFileQuickOpen } from './session-file-quick-open';
 import { PrTabContainer } from './pr-tab-container';
+import { useMachineGitHubPrFallbackMachineId } from '@/hooks/use-machine-github-pr-fallback';
 import {
   canMachineHandleGitLabMrRpc,
   canOpenPrTargetInApp,
@@ -322,7 +323,7 @@ import { isPreviewFocusCaptured } from '@/lib/commands/preview-focus-capture';
 import { useDesktopTabCloser } from '@/lib/desktop-tab-or-window-close';
 import { useSemanticActionRouter } from '@/lib/commands/use-semantic-action-router';
 import type { SemanticActionRouter } from '@/lib/commands/semantic-action-router';
-import { semanticShortcutsFeatureEnabledAtom } from '@/atoms/settings';
+import { prLinkOpenDestinationAtom, semanticShortcutsFeatureEnabledAtom } from '@/atoms/settings';
 import { getBasename } from '@/lib';
 
 import {
@@ -1697,6 +1698,7 @@ const SessionDetail = ({
       ? activeOptimisticWorktreeFork.optimisticMeta
       : null);
   const hasHostedGitHub = usePlatformCapability('githubIntegration');
+  const prLinkOpenDestination = useAtomValue(prLinkOpenDestinationAtom);
   const legacyQueryStatus = useGithubWorkspaceStatus(currentWorkspaceId);
   const workspaceRepositories = useGithubWorkspaceQuery(
     cloudOperations.github.getWorkspaceRepositories,
@@ -2569,14 +2571,34 @@ const SessionDetail = ({
       urlPrRepo,
     ]
   );
+  const githubFallbackMachineId = useMachineGitHubPrFallbackMachineId({
+    workspaceId: currentWorkspaceId ?? null,
+    preferredMachineId: activeSessionMachineId,
+  });
+  const canUseGitHubMachinePrRpc = Boolean(githubFallbackMachineId);
   const canUseGitLabMrRpc = canMachineHandleGitLabMrRpc(
     activeSessionMachineId,
     activeTabSessionMachineOnlineStatus,
     sessionMachine
   );
+  const canForceOpenPrTabTarget = useCallback(
+    (target: PrLinkTarget) =>
+      canOpenPrTargetInApp(target, {
+        hasHostedGitHub,
+        canUseGitHubMachinePrRpc,
+        canUseGitLabMrRpc,
+      }),
+    [canUseGitHubMachinePrRpc, canUseGitLabMrRpc, hasHostedGitHub]
+  );
   const canOpenPrTabTarget = useCallback(
-    (target: PrLinkTarget) => canOpenPrTargetInApp(target, { hasHostedGitHub, canUseGitLabMrRpc }),
-    [canUseGitLabMrRpc, hasHostedGitHub]
+    (target: PrLinkTarget) =>
+      canOpenPrTargetInApp(target, {
+        hasHostedGitHub,
+        canUseGitHubMachinePrRpc,
+        canUseGitLabMrRpc,
+        prLinkOpenDestination,
+      }),
+    [canUseGitHubMachinePrRpc, canUseGitLabMrRpc, hasHostedGitHub, prLinkOpenDestination]
   );
 
   const writeSessionUrlTab = useCallback(
@@ -7917,8 +7939,13 @@ const SessionDetail = ({
       // `MobileWorkspaceStack` (this renders inside its Vaul right-drawer), so
       // here we only need the session's own flex column.
       <PrLinkProvider
-        onOpenPrTab={hasHostedGitHub || canUseGitLabMrRpc ? handleOpenPrTab : undefined}
+        onOpenPrTab={
+          hasHostedGitHub || canUseGitHubMachinePrRpc || canUseGitLabMrRpc
+            ? handleOpenPrTab
+            : undefined
+        }
         canOpenPrTab={canOpenPrTabTarget}
+        canForceOpenPrTab={canForceOpenPrTabTarget}
       >
         <div
           {...stylex.props(
@@ -9339,8 +9366,13 @@ const SessionDetail = ({
 
   return (
     <PrLinkProvider
-      onOpenPrTab={hasHostedGitHub || canUseGitLabMrRpc ? handleOpenPrTab : undefined}
+      onOpenPrTab={
+        hasHostedGitHub || canUseGitHubMachinePrRpc || canUseGitLabMrRpc
+          ? handleOpenPrTab
+          : undefined
+      }
       canOpenPrTab={canOpenPrTabTarget}
+      canForceOpenPrTab={canForceOpenPrTabTarget}
     >
       <div
         ref={desktopActionRootRef}

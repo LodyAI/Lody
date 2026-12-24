@@ -466,7 +466,15 @@ fn dispatch(
         }
         "machine/git-host-control" => {
             if matches!(access, CodeCollabAccess::Member)
-                && params.get("action").and_then(Value::as_str) == Some("list-github-prs")
+                && matches!(
+                    params.get("action").and_then(Value::as_str),
+                    Some(
+                        "list-github-prs"
+                            | "github-pr-get-details"
+                            | "github-pr-get-changes"
+                            | "github-pr-get-file-content"
+                    )
+                )
             {
                 return Ok(json!({
                     "type": "machine/git-host-control",

@@ -40,6 +40,7 @@ import {
   currentWorkspaceSlugAtom,
   getAllAgentConfigAtom,
   mainPageAtWindowEdgeAtom,
+  prLinkOpenDestinationAtom,
   showNavigationSidebarAtom,
 } from '@/atoms';
 import { docMetaCacheReadyAtom, sessionMetaAtomFamily } from '@/atoms/doc-meta';
@@ -394,6 +395,7 @@ export function BotDetail({ botId }: BotDetailProps) {
 
   const currentWorkspaceId = useAtomValue(currentWorkspaceIdAtom);
   const workspaceSlug = useAtomValue(currentWorkspaceSlugAtom);
+  const prLinkOpenDestination = useAtomValue(prLinkOpenDestinationAtom);
   const runtime = useAtomValue(activeWorkspaceRuntimeAtom);
   const localMachineId = useAtomValue(localMachineIdAtom);
   const onlineMachineIds = useOnlineMachineIds();
@@ -1500,12 +1502,19 @@ export function BotDetail({ botId }: BotDetailProps) {
             }
           : undefined
       }
-      canOpenPrTab={(target) => !isMobile && target.provider === 'github'}
+      canOpenPrTab={(target) =>
+        !isMobile && target.provider === 'github' && prLinkOpenDestination !== 'browser'
+      }
+      canForceOpenPrTab={(target) => !isMobile && target.provider === 'github'}
     >
       <BotConversationProvider
         coordinatorSessionId={activeSession.id}
         onOpenTask={handleOpenPanelSession}
         onOpenPr={(ownerId, pr) => {
+          if (prLinkOpenDestination === 'browser' && pr.url) {
+            handleOpenExternalLink(pr.url);
+            return;
+          }
           handleOpenOwnedPrTab(ownerId as SessionId, pr);
         }}
         onOpenExternalLink={handleOpenExternalLink}
