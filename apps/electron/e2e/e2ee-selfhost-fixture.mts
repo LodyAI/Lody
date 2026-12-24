@@ -2,7 +2,7 @@ import { execFileSync } from 'node:child_process'
 import { randomUUID } from 'node:crypto'
 import { channel } from 'node:diagnostics_channel'
 import { copyFile, mkdir, readdir, readFile } from 'node:fs/promises'
-import { request, type IncomingMessage, type ServerResponse } from 'node:http'
+import type { IncomingMessage, ServerResponse } from 'node:http'
 import { createRequire } from 'node:module'
 import { dirname, join, resolve } from 'node:path'
 import type { ElectronApplication, Page } from '../../../e2e/node_modules/@playwright/test'
@@ -439,84 +439,14 @@ export async function createDesktop(appServer?: {
     await expect(page.getByRole('button', { name, exact: true })).toBeVisible()
   }
   async function configure() {
-    if (appServer) {
-      await expect.poll(() => bridge('isAgentStoreReady'), { timeout: 20000 }).toBe(true)
-      const project = await bridge<{ name: string }>('addLocalProject', server.projectDir)
-      await bridge('seedCustomAgent', {
-        name: 'Desktop Scripted ACP',
-        command: scripted,
-        args: ['--event-log', server.acpEventLogPath]
-      })
-      return await pickProject(project.name)
-    }
-    const run = await readDaemonInfo(box.dataDir)
-    const state = () => page.evaluate(() => Reflect.get(window, '__LODY_E2E_BRIDGE__').getState())
-    const { workspaceId, machineId } = await state()
-    expect(machineId).toBe(server.readyInfo.machineId)
-    await new Promise<void>((resolve, reject) => {
-      const req = request(
-        {
-          socketPath: run.controlSocketPath,
-          method: 'POST',
-          path: '/project-control',
-          headers: {
-            'x-lody-local-control': '1',
-            'x-lody-local-token': run.token,
-            'content-type': 'application/json'
-          }
-        },
-        (res) => {
-          let body = ''
-          res.on('data', (chunk) => (body += chunk))
-          res.on('end', () => {
-            if (res.statusCode === 200) resolve()
-            else reject(new Error(body))
-          })
-        }
-      )
-      req.on('error', reject)
-      req.end(
-        JSON.stringify({
-          type: 'local-project/add',
-          machineId,
-          rootPath: server.projectDir,
-          workspace: workspaceId
-        })
-      )
+    await expect.poll(() => bridge('isAgentStoreReady'), { timeout: 20000 }).toBe(true)
+    const project = await bridge<{ name: string }>('addLocalProject', server.projectDir)
+    await bridge('seedCustomAgent', {
+      name: 'Desktop Scripted ACP',
+      command: scripted,
+      args: ['--event-log', server.acpEventLogPath]
     })
-    const { DataPlaneTestClient, Flock } = await import('../../cli-rs/parity-e2e/harness.mts')
-    const { getMachineFlockDocId } = await import('../../../packages/shared/src/machine-flock.ts')
-    if (!('dataPlaneSocketPath' in run) || typeof run.dataPlaneSocketPath !== 'string')
-      throw new Error('Paired daemon did not advertise a data plane')
-    const dp = new DataPlaneTestClient(run.dataPlaneSocketPath, run.token)
-    const { agentConfigId: id, agentType } = server.readyInfo
-    try {
-      await dp.connect()
-      const room = {
-        scope: 'flock-doc' as const,
-        flockDocId: getMachineFlockDocId(workspaceId, machineId)
-      }
-      const peer = randomUUID()
-      await dp.join(workspaceId, peer, room)
-      const flock = new Flock(peer)
-      flock.set(['agentConfig', id], {
-        id,
-        machineId,
-        agentType,
-        cliType: 'custom',
-        name: 'Desktop Scripted ACP',
-        env: {},
-        customAcp: { command: scripted, args: ['--event-log', server.acpEventLogPath] }
-      })
-      dp.sendUpdate(workspaceId, peer, room, { kind: 'flock-json', bundle: flock.exportJson() })
-      await expect.poll(state, { timeout: 15000 }).toMatchObject({
-        agentConfigs: expect.arrayContaining([expect.objectContaining({ id, machineId })]),
-        localProjects: expect.arrayContaining([expect.objectContaining({ machineId })])
-      })
-    } finally {
-      await dp.close()
-    }
-    await pickProject((await state()).localProjects[0].name)
+    await pickProject(project.name)
   }
   async function restart(workspaceId: string) {
     const prev = daemonPid

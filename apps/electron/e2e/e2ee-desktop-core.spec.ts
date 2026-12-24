@@ -168,34 +168,36 @@ for (const engine of ['bundled engine', 'Rust engine'])
       expect((await events(d)).filter((e) => e.marker === withdrawn)).toEqual([])
     })
 
-    test('E4 private Roost conversation runs and survives a cold restart', async ({
-      desktop: d
-    }) => {
-      const prompt = await d.canary('private-prompt')
-      const reply = await d.canary('private-reply')
-      const workspaceId = await d.setup({ roost: true })
-      await d.configure()
-      await d.page.getByRole('button', { name: 'Start a private chat' }).click({ timeout: 10000 })
-      const barrier = join(d.box.root, 'hold')
-      await send(d, '[MARK:' + prompt + '] [SCRIPTED:HOLD:' + barrier + ']')
-      await expect(d.page.getByText('Hold started.', { exact: true })).toBeVisible({
-        timeout: 30000
-      })
-      const path = new URL(d.page.url()).hash.slice(1)
-      const sessionId = path.split('?')[0].split('/').at(-1)!
-      expect(sessionId).toMatch(/^ps1_/)
-      await writeFile(join(barrier, 'release'), reply)
-      await expect(d.page.getByText('Hold released: ' + reply, { exact: false })).toBeVisible({
-        timeout: 20000
-      })
-      await d.waitForStream(workspaceId + ':sh:' + sessionId)
-      await d.restart(workspaceId)
-      await navigate(d, path)
-      for (const text of [prompt, reply])
-        await expect(d.page.getByText(text, { exact: false }).first()).toBeVisible({
+    // Only the Rust engine offers private chats on the desktop.
+    if (engine === 'Rust engine')
+      test('E4 private Roost conversation runs and survives a cold restart', async ({
+        desktop: d
+      }) => {
+        const prompt = await d.canary('private-prompt')
+        const reply = await d.canary('private-reply')
+        const workspaceId = await d.setup({ roost: true })
+        await d.configure()
+        await d.page.getByRole('button', { name: 'Start a private chat' }).click({ timeout: 10000 })
+        const barrier = join(d.box.root, 'hold')
+        await send(d, '[MARK:' + prompt + '] [SCRIPTED:HOLD:' + barrier + ']')
+        await expect(d.page.getByText('Hold started.', { exact: true })).toBeVisible({
+          timeout: 30000
+        })
+        const path = new URL(d.page.url()).hash.slice(1)
+        const sessionId = path.split('?')[0].split('/').at(-1)!
+        expect(sessionId).toMatch(/^ps1_/)
+        await writeFile(join(barrier, 'release'), reply)
+        await expect(d.page.getByText('Hold released: ' + reply, { exact: false })).toBeVisible({
           timeout: 20000
         })
-    })
+        await d.waitForStream(workspaceId + ':sh:' + sessionId)
+        await d.restart(workspaceId)
+        await navigate(d, path)
+        for (const text of [prompt, reply])
+          await expect(d.page.getByText(text, { exact: false }).first()).toBeVisible({
+            timeout: 20000
+          })
+      })
 
     test('E3 encrypted attachment, remote file preview and Today persistence', async ({
       desktop: d

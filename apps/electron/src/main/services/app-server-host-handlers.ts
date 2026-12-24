@@ -742,7 +742,7 @@ export function createHostRequestHandlers(
       }
       const res = await fileDialog.showOpenDialog({
         properties: ['openFile'],
-        filters: [{ name: 'Lody recovery file', extensions: ['lodyrecovery', 'json'] }]
+        filters: [{ name: 'Lody recovery file', extensions: ['lodyrecovery', 'lodykey', 'json'] }]
       })
       const filePath = res.filePaths[0]
       if (res.canceled || !filePath) {
