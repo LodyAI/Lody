@@ -85,7 +85,10 @@ export default async function beforePack(context) {
   const appServerStage = stageAppServerBinaryForTarget({
     platform,
     arch: archName,
-    channel: resolveBuilderReleaseChannel(context.packager.config)
+    channel: resolveBuilderReleaseChannel(context.packager.config),
+    version:
+      context.packager.config?.extraMetadata?.lodyBuild?.version ??
+      context.packager.appInfo?.version
   })
   if (appServerStage.staged) {
     console.log(`[app-server] staged ${appServerStage.binaryName} (${platform}-${archName})`)
