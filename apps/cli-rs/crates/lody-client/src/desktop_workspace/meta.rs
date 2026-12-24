@@ -601,6 +601,14 @@ impl Drop for SharedWorkspaceMeta {
     }
 }
 
+/// Pages drop a snapshot whose revision is lower than the one they have, so counting starts from
+/// the clock: a page that outlives this process or this projection still takes the next snapshot.
+fn first_revision() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |elapsed| u64::try_from(elapsed.as_micros()).unwrap_or(0))
+}
+
 impl SharedWorkspaceMeta {
     fn spawn(runtime: Arc<LodyClientRuntime>, key: MetaRegistryKey, ns: Namespace) -> Arc<Self> {
         let cancel = CancellationToken::new();
@@ -609,7 +617,10 @@ impl SharedWorkspaceMeta {
             _runtime: runtime,
             key,
             cancel: cancel.clone(),
-            state: Mutex::new(SharedMetaState::default()),
+            state: Mutex::new(SharedMetaState {
+                revision: first_revision(),
+                ..SharedMetaState::default()
+            }),
             progress_tx,
         });
         let weak = Arc::downgrade(&shared);

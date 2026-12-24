@@ -1003,6 +1003,24 @@ async fn meta_two_windows_share_projection_commit_delivers_and_release_stops_eve
 }
 
 #[tokio::test]
+async fn meta_snapshot_after_a_restart_is_newer_than_what_an_open_page_already_has() {
+    let open = json!({ "workspaceId": "ws-meta-restart", "observationId": OBS_1 });
+    let mut before = 0;
+    for title in ["one", "two", "three"] {
+        let h = TestHarness::start("ws-meta-restart").await;
+        let (win, _rx) = h.window();
+        let snapshot = win.execute("open", open.clone()).await.unwrap();
+        assert!(snapshot["revision"].as_u64().unwrap() > before);
+        let command =
+            json!({ "kind": "upsert-doc", "docId": "session-1", "patch": { "title": title } });
+        let receipt = meta::commit_for_test(&h.runtime, &h.ws, command)
+            .await
+            .unwrap();
+        before = receipt["revision"].as_u64().unwrap();
+    }
+}
+
+#[tokio::test]
 async fn meta_snapshot_plus_changes_matches_final_state_under_writes_during_open() {
     let h = TestHarness::start("ws-meta-race").await;
     let (win, mut rx) = h.window();
