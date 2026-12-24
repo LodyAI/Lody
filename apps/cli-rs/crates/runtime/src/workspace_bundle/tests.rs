@@ -1683,6 +1683,7 @@ fn encrypted_workspace_role_check_uses_verified_ledger_and_fails_closed() {
         E2eeLedgerDeviceRecord, E2eeWorkspaceTrustPort, E2eeWorkspaceTrustState,
     };
     use async_trait::async_trait;
+    use lody_core::e2ee::ledger_authority::LedgerAuthority;
     use lody_core::{MachineSharingReadHeadReply, MachineSharingScope, MachineSharingV4};
     use std::collections::HashMap;
     use zeroize::Zeroizing;
@@ -1738,6 +1739,10 @@ fn encrypted_workspace_role_check_uses_verified_ledger_and_fails_closed() {
         ) -> PortResult<Option<String>> {
             Ok(self.0.get(account_user_id).cloned())
         }
+        fn ledger_authority(&self) -> Option<Arc<LedgerAuthority>> {
+            None
+        }
+        async fn read_latest_ledger(&self, _ws: &WorkspaceId) {}
     }
 
     let dir = TempDir::new().unwrap();

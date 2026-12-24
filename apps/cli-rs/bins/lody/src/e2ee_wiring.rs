@@ -90,6 +90,7 @@ pub struct WiredE2eeBundle {
 struct ControllerEncryptedPluginRootResolver {
     controller: Arc<E2eeMachineLifecycleController>,
     gateway: Arc<lody_runtime::e2ee_gateway::E2eeRemoteRpcGateway>,
+    tokio: tokio::runtime::Handle,
 }
 
 impl lody_runtime::EncryptedPluginRootResolver for ControllerEncryptedPluginRootResolver {
@@ -105,9 +106,11 @@ impl lody_runtime::EncryptedPluginRootResolver for ControllerEncryptedPluginRoot
         &self,
         check: &lody_runtime::DeclaredWorkflowGrantCheck<'_>,
     ) -> PortResult<bool> {
-        lody_runtime::e2ee_workflow_grant::verify_declared_workflow_grant_via_gateway(
-            &self.gateway,
-            check,
+        self.tokio.block_on(
+            lody_runtime::e2ee_workflow_grant::verify_declared_workflow_grant_via_gateway(
+                &self.gateway,
+                check,
+            ),
         )
     }
 }
@@ -316,6 +319,7 @@ impl WiredE2eeBundle {
             ControllerEncryptedPluginRootResolver {
                 controller: Arc::clone(&self.controller),
                 gateway: runtime.e2ee_gateway(),
+                tokio: tokio::runtime::Handle::current(),
             },
         ));
         self.controller
