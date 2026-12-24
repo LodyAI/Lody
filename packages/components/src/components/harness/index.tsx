@@ -71,15 +71,16 @@ function HarnessSurface({ onFinish }: Pick<SetupProps, 'onFinish'> = {}) {
   // browser / Web session against an already-configured machine enters Settings
   // directly once its connected credentials arrive.
   const [latchedWizardMachineId, setLatchedWizardMachineId] = useState<string | null>(null);
+  // Only enter the Setup wizard for an already-configured machine when the
+  // daemon affirmatively reports zero credentials (`status === 'ready'`). When
+  // the store RPC errors or the machine is unreadable/offline, stay in Settings
+  // so the honest error/read-only banner renders instead of restarting setup.
   const shouldStartWizard =
     !setupDone &&
     (setupStep > 0 ||
       hasPendingSetup ||
       !configured ||
-      (configured &&
-        sorbetState.status !== 'loading' &&
-        sorbetState.status !== 'no-agent' &&
-        !hasCredentials));
+      (configured && sorbetState.status === 'ready' && !hasCredentials));
 
   useEffect(() => {
     if (shouldStartWizard && machineId && latchedWizardMachineId !== machineId) {
@@ -92,11 +93,7 @@ function HarnessSurface({ onFinish }: Pick<SetupProps, 'onFinish'> = {}) {
   const wizardActive =
     shouldStartWizard || (Boolean(machineId) && latchedWizardMachineId === machineId);
   const checkingExistingMachine =
-    !setupDone &&
-    !wizardActive &&
-    configured &&
-    !hasCredentials &&
-    (sorbetState.status === 'loading' || sorbetState.status === 'no-agent');
+    !setupDone && !wizardActive && configured && !hasCredentials && sorbetState.status !== 'ready';
   const alreadyReadyOnMachine = !setupDone && !wizardActive && configured && hasCredentials;
 
   useEffect(() => {

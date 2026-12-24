@@ -52,6 +52,7 @@ import { formatRuntimeProgress } from '@/components/settings/provider-setup-row'
 import { activeWorkspaceRuntimeAtom } from '@/atoms/runtime';
 import { useMachineAcpBinaryProgress } from '@/hooks/use-machine-acp-binary-progress';
 import { useMachineOnlineStatus } from '@/hooks/use-machine-online-status';
+import { useProviderSetupRuntimeProgress } from '@/hooks/use-provider-setup-runtime-progress';
 
 import {
   AUTONOMY,
@@ -220,6 +221,18 @@ function ProviderSetupNotice({
   const { machine } = useHarnessMachine();
   const runtime = useAtomValue(activeWorkspaceRuntimeAtom);
   const setup = bootstrap?.setup;
+  const setupList = useMemo(() => (setup ? [setup] : []), [setup]);
+  const installProgressRuntime =
+    runtime &&
+    typeof runtime.waitForMachineAcpBinaryInstallResponse === 'function' &&
+    typeof runtime.sendControl === 'function'
+      ? runtime
+      : null;
+  useProviderSetupRuntimeProgress(
+    installProgressRuntime,
+    installProgressRuntime?.workspaceId ?? null,
+    setupList
+  );
   const progressRuntime =
     runtime && typeof runtime.subscribeMachineAcpBinaryProgress === 'function' ? runtime : null;
   const runtimeProgress = useMachineAcpBinaryProgress(

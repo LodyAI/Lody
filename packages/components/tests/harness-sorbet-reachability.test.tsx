@@ -2918,4 +2918,104 @@ describe('remote host settings and stale-while-revalidate remounts', () => {
       mounted.probe = prevProbe;
     }
   });
+
+  it('stays in Settings instead of opening Setup when an already-configured machine fails a cold store read', async () => {
+    harness.reset();
+    mounted.machine = machine({
+      id: machineId,
+      name: 'MyMac',
+      protocolCapabilities: PLAINTEXT_DAEMON,
+    });
+    mounted.configs = [lodyAgent];
+    store.set(localMachineIdAtom, machineId);
+    store.set(activeWorkspaceRuntimeAtom, {
+      ...runtime,
+      workspaceId: 'cold-error-configured-machine',
+      requestLocalSorbetCredentials: async () => {
+        throw new Error('Daemon store RPC timed out');
+      },
+      requestLocalSorbetProviders: async () => {
+        throw new Error('Daemon store RPC timed out');
+      },
+    } as never);
+
+    await act(async () => {
+      root.render(
+        <QueryClientProvider client={queryClient}>
+          <Provider store={store}>
+            <Harness />
+          </Provider>
+        </QueryClientProvider>
+      );
+    });
+    for (let turn = 0; turn < 12; turn += 1) {
+      await act(async () => {
+        await Promise.resolve();
+      });
+    }
+
+    expect(container.querySelector('nav[aria-label="Lody Agent"]')).not.toBeNull();
+    expect(container.textContent).not.toContain('Connect a model provider');
+  });
+
+  it('excludes optional unsynced MCP checks from Review "N to fix" failures', async () => {
+    vi.useFakeTimers();
+    try {
+      harness.reset();
+      harness.step(4, machineId);
+      mounted.machine = machine({
+        id: machineId,
+        name: 'MyMac',
+        protocolCapabilities: PLAINTEXT_DAEMON,
+      });
+      mounted.configs = [lodyAgent];
+      store.set(localMachineIdAtom, machineId);
+      store.set(activeWorkspaceRuntimeAtom, {
+        ...runtime,
+        workspaceId: 'review-optional-mcp',
+        requestLocalSorbetCredentials: async () => ({
+          type: 'sorbet/credentials-list',
+          credentials: [{ providerId: 'anthropic', type: 'oauth' }],
+          authenticationMethods: [],
+        }),
+        requestLocalSorbetProviders: async (_id: string, req: { method: string }) =>
+          req.method === 'sorbet/models-list'
+            ? {
+                type: 'sorbet/models-list',
+                models: [
+                  {
+                    selector: 'anthropic/claude-opus-4-6',
+                    providerId: 'anthropic',
+                    modelId: 'claude-opus-4-6',
+                    displayName: 'Claude Opus 4.6',
+                  },
+                ],
+              }
+            : { type: 'sorbet/providers-list', providers: [] },
+      } as never);
+
+      await act(async () => {
+        root.render(
+          <QueryClientProvider client={queryClient}>
+            <Provider store={store}>
+              <Harness />
+            </Provider>
+          </QueryClientProvider>
+        );
+      });
+      for (let turn = 0; turn < 8; turn += 1) {
+        await act(async () => {
+          await Promise.resolve();
+        });
+      }
+      await act(async () => {
+        vi.advanceTimersByTime(5_000);
+        await Promise.resolve();
+      });
+
+      expect(container.textContent).not.toMatch(/\d+ to fix on/);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
 });

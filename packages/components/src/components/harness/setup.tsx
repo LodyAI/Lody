@@ -498,7 +498,9 @@ function Review({
     (option) => option.value === defaults.values.effort
   )?.name;
   const attached = servers.filter((server) => mcpDefaults.isDefaultEnabled(server.id)).length;
-  const failed = checks.filter((check) => !check.ok && !check.unknown).length;
+  const failed = checks.filter(
+    (check) => check.required !== false && !check.ok && !check.unknown
+  ).length;
   const unknown = checks.filter((check) => check.unknown === true).length;
   const done = at >= checks.length;
   const targetDevice = deviceName ?? t('harness.review.yourDevice', 'your device');
@@ -599,7 +601,8 @@ function Review({
           {checks.map((check, index) => {
             const shown = index < at;
             const ok = shown && check.ok;
-            const isUnknown = shown && !check.ok && check.unknown === true;
+            const isUnknown =
+              shown && !check.ok && (check.unknown === true || check.required === false);
             return (
               <li key={check.id} {...stylex.props(panel.checkRow, ok && panel.checkRowDone)}>
                 <span {...stylex.props(panel.checkIcon, ok && panel.checkIconDone)}>
