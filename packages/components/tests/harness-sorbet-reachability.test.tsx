@@ -2640,8 +2640,153 @@ describe('remote host settings and stale-while-revalidate remounts', () => {
       );
     });
     expect(container.textContent).toContain(
-      'Update Lody on MyMac to scan and configure external Sorbet and Pi plugins.'
+      'Update Lody on MyMac to scan and configure external Lody Agent and Pi plugins.'
     );
+  });
+
+  it('requests v2 plugin compatibility metadata and renders degraded Pi surfaces without Sorbet codename leaks', async () => {
+    const scanParams: Array<Record<string, unknown>> = [];
+    mounted.machine = machine({
+      id: machineId,
+      name: 'MyMac',
+      protocolCapabilities: {
+        sorbetRemoteRpc: 1,
+        sorbetPlugins: 2,
+      },
+    });
+    store.set(localMachineIdAtom, machineId);
+    store.set(activeWorkspaceRuntimeAtom, {
+      ...runtime,
+      workspaceId: 'external-plugins-v2-compat',
+      requestLocalSorbetPlugins: (
+        _id: string,
+        request: { method: string; params: Record<string, unknown> }
+      ) => {
+        if (request.method === 'sorbet/plugins-scan') {
+          scanParams.push(request.params);
+          return Promise.resolve({
+            type: 'sorbet/plugins-scan',
+            scan: {
+              dataDirectory: '/tmp/sorbet',
+              config: { discovery: { piUser: true, piWorkspace: true } },
+              sources: [
+                {
+                  id: 'primary',
+                  kind: 'primary',
+                  ecosystem: 'sorbet',
+                  entryPrefix: 'sorbet:',
+                  path: '/tmp/sorbet/plugins',
+                  canonicalPath: '/tmp/sorbet/plugins',
+                  enabled: true,
+                  exists: true,
+                },
+                {
+                  id: 'pi-user',
+                  kind: 'pi-user',
+                  ecosystem: 'pi',
+                  entryPrefix: 'pi:user:',
+                  path: '/home/user/.pi/agent/extensions',
+                  canonicalPath: '/home/user/.pi/agent/extensions',
+                  enabled: true,
+                  exists: true,
+                },
+              ],
+              entries: [
+                {
+                  entryId: 'sorbet:repo-lint',
+                  sourceId: 'primary',
+                  ecosystem: 'sorbet',
+                  format: 'sorbet-directory',
+                  name: 'repo-lint',
+                  version: '0.4.0',
+                  path: '/tmp/sorbet/plugins/repo-lint',
+                  entrypoints: ['index.js'],
+                  skillDirectories: [],
+                  hasLocalNodeModules: false,
+                  effectiveEnabled: true,
+                  status: 'ready',
+                  diagnostics: [],
+                },
+                {
+                  entryId: 'pi:user:status-bar',
+                  sourceId: 'pi-user',
+                  ecosystem: 'pi',
+                  format: 'pi-package',
+                  name: 'status-bar',
+                  version: '1.2.0',
+                  description: 'Shows custom TUI widgets during turns.',
+                  path: '/home/user/.pi/agent/extensions/status-bar',
+                  entrypoints: ['index.ts'],
+                  skillDirectories: [],
+                  hasLocalNodeModules: false,
+                  effectiveEnabled: true,
+                  status: 'degraded',
+                  compatibility: {
+                    source: 'observed',
+                    degradedSurfaces: [
+                      {
+                        namespace: 'ctx.ui',
+                        member: 'setWidget',
+                        surface: 'ctx.ui.setWidget',
+                        code: 'pi_degraded_ui',
+                        message: 'Custom TUI widgets are ignored in headless sessions.',
+                        filePath: '/home/user/.pi/agent/extensions/status-bar/index.ts',
+                      },
+                    ],
+                    unverifiedReasons: ['Dynamic member access could not be checked statically.'],
+                  },
+                  diagnostics: [
+                    {
+                      severity: 'warning',
+                      code: 'pi_degraded_ui',
+                      message: 'Custom TUI widgets are ignored in headless sessions.',
+                      sourceId: 'pi-user',
+                      entryId: 'pi:user:status-bar',
+                    },
+                  ],
+                },
+              ],
+              diagnostics: [],
+            },
+          });
+        }
+        return Promise.resolve({ type: 'sorbet/plugins-config-get', config: {} });
+      },
+    } as never);
+
+    await act(async () => {
+      root.render(
+        <QueryClientProvider client={queryClient}>
+          <Provider store={store}>
+            <SorbetBridge>
+              <PluginsPanel />
+            </SorbetBridge>
+          </Provider>
+        </QueryClientProvider>
+      );
+    });
+    for (let turn = 0; turn < 10 && !container.textContent?.includes('status-bar'); turn += 1) {
+      await act(async () => {
+        await Promise.resolve();
+      });
+    }
+
+    expect(scanParams).toEqual([{ includeCompatibility: true }]);
+    expect(container.textContent).toContain('Degraded');
+    expect(container.textContent).toContain('Observed at runtime');
+    expect(container.textContent).toContain('ctx.ui.setWidget');
+    expect(container.textContent).toContain('Custom TUI widgets are ignored in headless sessions.');
+    expect(container.textContent).toContain(
+      'Dynamic member access could not be checked statically.'
+    );
+    // Duplicate warning diagnostic matching the degraded surface should not render twice.
+    const matches =
+      container.textContent?.match(/Custom TUI widgets are ignored in headless sessions\./g) ?? [];
+    expect(matches).toHaveLength(1);
+    // Native plugin labels use "Lody Agent", never internal "Sorbet" codename.
+    expect(container.textContent).toContain('Lody Agent dir');
+    expect(container.textContent).toContain('Lody Agent directory plugin');
+    expect(container.textContent).not.toMatch(/\bSorbet\b/);
   });
 
   it('re-reads local store queries after provider sign-in without triggering unfiltered network refresh or a duplicate capability probe', async () => {

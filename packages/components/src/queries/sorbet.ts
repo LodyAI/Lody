@@ -550,10 +550,14 @@ export function sorbetPluginsScanQueryOptions(args: {
   workspaceId: string;
   machineId: MachineId | null;
   enabled: boolean;
+  includeCompatibility?: boolean;
 }) {
-  const { runtime, workspaceId, machineId, enabled } = args;
+  const { runtime, workspaceId, machineId, enabled, includeCompatibility = false } = args;
   return queryOptions<SorbetPluginScanResult>({
-    queryKey: sorbetQueryKeys.pluginsScan(workspaceId, machineId ?? ''),
+    queryKey: [
+      ...sorbetQueryKeys.pluginsScan(workspaceId, machineId ?? ''),
+      includeCompatibility ? 'v2' : 'v1',
+    ] as const,
     enabled: Boolean(enabled && runtime?.requestLocalSorbetPlugins && machineId),
     queryFn: async () => {
       if (!runtime?.requestLocalSorbetPlugins || !machineId) {
@@ -561,7 +565,7 @@ export function sorbetPluginsScanQueryOptions(args: {
       }
       const result = await runtime.requestLocalSorbetPlugins(machineId, {
         method: 'sorbet/plugins-scan',
-        params: {},
+        params: includeCompatibility ? { includeCompatibility: true } : {},
       });
       if (result.type !== 'sorbet/plugins-scan') {
         throw new Error('Unexpected plugins scan response');
@@ -572,7 +576,7 @@ export function sorbetPluginsScanQueryOptions(args: {
 }
 
 /**
- * Scans external Sorbet & Pi plugins on the selected machine and serializes
+ * Scans external Lody Agent & Pi plugins on the selected machine and serializes
  * `plugins.json` mutations through the shared TanStack MutationCache.
  */
 export function useSorbetPluginsQuery(args: {
@@ -581,12 +585,23 @@ export function useSorbetPluginsQuery(args: {
   machineId: MachineId | null;
   effectiveLoading: boolean;
   pluginsCapable: boolean;
+  includeCompatibility?: boolean;
 }) {
-  const { runtime, workspaceId, machineId, effectiveLoading, pluginsCapable } = args;
+  const {
+    runtime,
+    workspaceId,
+    machineId,
+    effectiveLoading,
+    pluginsCapable,
+    includeCompatibility = false,
+  } = args;
   const queryClient = useQueryClient();
   const canAsk =
     !effectiveLoading && Boolean(runtime?.requestLocalSorbetPlugins && machineId && pluginsCapable);
-  const queryKey = sorbetQueryKeys.pluginsScan(workspaceId, machineId ?? '');
+  const queryKey = [
+    ...sorbetQueryKeys.pluginsScan(workspaceId, machineId ?? ''),
+    includeCompatibility ? 'v2' : 'v1',
+  ] as const;
   const mutationKey = sorbetQueryKeys.pluginsMutate(workspaceId, machineId ?? '');
 
   const query = useQuery(
@@ -595,6 +610,7 @@ export function useSorbetPluginsQuery(args: {
       workspaceId,
       machineId,
       enabled: canAsk,
+      includeCompatibility,
     })
   );
 

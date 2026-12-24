@@ -14,9 +14,11 @@ import * as stylex from '@stylexjs/stylex';
 import { AnimatePresence, motion } from 'framer-motion';
 import { useAtomValue } from 'jotai';
 import {
+  AlertTriangle,
   BookOpen,
   Globe,
   HardDrive,
+  Info,
   Lock,
   LogIn,
   LogOut,
@@ -2033,7 +2035,7 @@ function pluginSourceLabel(sourceId: string, t: TFunction): string {
     case 'pi-workspace':
       return t('harness.plugins.sourcePiWorkspace', 'Pi workspace');
     case 'primary':
-      return t('harness.plugins.sourcePrimary', 'Sorbet dir');
+      return t('harness.plugins.sourcePrimary', 'Lody Agent dir');
     default:
       return sourceId;
   }
@@ -2042,7 +2044,7 @@ function pluginSourceLabel(sourceId: string, t: TFunction): string {
 function pluginFormatDescription(format: SorbetScannedPluginEntry['format'], t: TFunction): string {
   switch (format) {
     case 'sorbet-directory':
-      return t('harness.plugins.formatSorbetDir', 'Sorbet directory plugin');
+      return t('harness.plugins.formatSorbetDir', 'Lody Agent directory plugin');
     case 'pi-package':
       return t('harness.plugins.formatPiPackage', 'Pi extension package');
     case 'pi-bare-directory':
@@ -2052,6 +2054,19 @@ function pluginFormatDescription(format: SorbetScannedPluginEntry['format'], t: 
     case 'pi-skills':
       return t('harness.plugins.formatPiSkills', 'Pi skills package');
   }
+}
+
+function formatCompatibilityFilePath(filePath: string, pluginPath: string): string {
+  const normalizedPlugin = pluginPath.replace(/[\\/]+$/, '');
+  if (
+    normalizedPlugin &&
+    filePath.startsWith(normalizedPlugin) &&
+    (filePath[normalizedPlugin.length] === '/' || filePath[normalizedPlugin.length] === '\\')
+  ) {
+    return filePath.slice(normalizedPlugin.length + 1);
+  }
+  const parts = filePath.split(/[\\/]/);
+  return parts[parts.length - 1] || filePath;
 }
 
 function ExternalPluginsSection() {
@@ -2146,7 +2161,7 @@ function ExternalPluginsSection() {
           count={2}
           label={t(
             'harness.plugins.scanningExternal',
-            'Scanning Sorbet and Pi plugins on {{device}}…',
+            'Scanning Lody Agent and Pi plugins on {{device}}…',
             {
               device: machineName,
             }
@@ -2157,7 +2172,7 @@ function ExternalPluginsSection() {
           {machine?.name
             ? t(
                 'harness.plugins.externalUpdateRequired',
-                'Update Lody on {{name}} to scan and configure external Sorbet and Pi plugins.',
+                'Update Lody on {{name}} to scan and configure external Lody Agent and Pi plugins.',
                 { name: machine.name }
               )
             : t(
@@ -2241,7 +2256,24 @@ function ExternalPluginsSection() {
               {scan.entries.map((entry) => {
                 const errors = entry.diagnostics.filter((d) => d.severity === 'error');
                 const warnings = entry.diagnostics.filter((d) => d.severity === 'warning');
+                const compatibility = entry.compatibility;
+                const degradedSurfaces = compatibility?.degradedSurfaces ?? [];
+                const unverifiedReasons = compatibility?.unverifiedReasons ?? [];
+                const hasCompatibilityDetails =
+                  degradedSurfaces.length > 0 || unverifiedReasons.length > 0;
                 const isInvalid = entry.status === 'invalid' || errors.length > 0;
+                const isDegraded =
+                  !isInvalid && (entry.status === 'degraded' || degradedSurfaces.length > 0);
+                // Avoid repeating warning diagnostics that are already represented
+                // in the structured compatibility degraded-surfaces list.
+                const surfaceDiagnosticKeys = new Set(
+                  degradedSurfaces.map((surface) => `${surface.code}\u0000${surface.message}`)
+                );
+                const extraDiagnostics = entry.diagnostics.filter(
+                  (diagnostic) =>
+                    diagnostic.severity === 'error' ||
+                    !surfaceDiagnosticKeys.has(`${diagnostic.code}\u0000${diagnostic.message}`)
+                );
                 const checked = entry.configuredEnabled ?? entry.effectiveEnabled;
                 const canToggleEntry = !plugins.saving && (!isInvalid || checked);
                 return (
@@ -2250,7 +2282,8 @@ function ExternalPluginsSection() {
                     {...stylex.props(
                       ps.plug,
                       !canToggleEntry && ps.plugStatic,
-                      entry.effectiveEnabled && ps.plugOn,
+                      entry.effectiveEnabled && !isDegraded && ps.plugOn,
+                      isDegraded && ps.plugDegraded,
                       isInvalid && ps.plugInvalid
                     )}
                     onClick={() => {
@@ -2264,7 +2297,9 @@ function ExternalPluginsSection() {
                           <span {...stylex.props(parts.tag)}>v{entry.version}</span>
                         ) : null}
                         <span {...stylex.props(parts.tag)}>
-                          {entry.ecosystem === 'pi' ? 'Pi' : 'Sorbet'}
+                          {entry.ecosystem === 'pi'
+                            ? 'Pi'
+                            : t('harness.plugins.ecosystemNative', 'Lody Agent')}
                         </span>
                         <span {...stylex.props(parts.tag)}>
                           {pluginSourceLabel(entry.sourceId, t)}
@@ -2272,6 +2307,11 @@ function ExternalPluginsSection() {
                         {isInvalid ? (
                           <span {...stylex.props(parts.tag, parts.tagErr)}>
                             {t('harness.plugins.statusBlocked', 'Blocked')}
+                          </span>
+                        ) : isDegraded ? (
+                          <span {...stylex.props(parts.tag, parts.tagWarn)}>
+                            <AlertTriangle size={11} strokeWidth={2} absoluteStrokeWidth />
+                            {t('harness.plugins.statusDegraded', 'Degraded')}
                           </span>
                         ) : warnings.length > 0 ? (
                           <span {...stylex.props(parts.tag, parts.tagWarn)}>
@@ -2291,9 +2331,100 @@ function ExternalPluginsSection() {
                           {entry.path}
                         </span>
                       </div>
-                      {entry.diagnostics.length > 0 ? (
-                        <div {...stylex.props(ps.plugDiags)}>
-                          {entry.diagnostics.map((diagnostic, index) => (
+                      {hasCompatibilityDetails ? (
+                        <div
+                          {...stylex.props(
+                            ps.plugCompat,
+                            degradedSurfaces.length === 0 && ps.plugCompatNeutral
+                          )}
+                          onClick={(event) => event.stopPropagation()}
+                        >
+                          <div {...stylex.props(ps.plugCompatHead)}>
+                            <span {...stylex.props(ps.plugCompatTitle)}>
+                              {degradedSurfaces.length > 0 ? (
+                                <AlertTriangle
+                                  size={12}
+                                  strokeWidth={2}
+                                  absoluteStrokeWidth
+                                  {...stylex.props(ps.plugCompatTitleIcon)}
+                                />
+                              ) : (
+                                <Info
+                                  size={12}
+                                  strokeWidth={1.75}
+                                  absoluteStrokeWidth
+                                  {...stylex.props(ps.plugCompatTitleIconNeutral)}
+                                />
+                              )}
+                              {degradedSurfaces.length > 0
+                                ? t(
+                                    'harness.plugins.compatDegradedHeading',
+                                    '{{count}} degraded Pi surface(s)',
+                                    { count: degradedSurfaces.length }
+                                  )
+                                : t(
+                                    'harness.plugins.compatUnverifiedHeading',
+                                    'Static check could not verify all calls'
+                                  )}
+                            </span>
+                            {compatibility ? (
+                              <span {...stylex.props(ps.plugCompatSource)}>
+                                {compatibility.source === 'observed'
+                                  ? t('harness.plugins.compatSourceObserved', 'Observed at runtime')
+                                  : t('harness.plugins.compatSourceStatic', 'Static preflight')}
+                              </span>
+                            ) : null}
+                          </div>
+
+                          {degradedSurfaces.length > 0 ? (
+                            <ul {...stylex.props(ps.plugCompatList)}>
+                              {degradedSurfaces.map((surface, index) => (
+                                <li
+                                  key={`${entry.entryId}-${surface.code}-${surface.surface}-${index}`}
+                                  {...stylex.props(ps.plugCompatRow)}
+                                >
+                                  <code {...stylex.props(ps.plugCompatSurface)}>
+                                    {surface.surface}
+                                  </code>
+                                  <span {...stylex.props(ps.plugCompatMsg)}>{surface.message}</span>
+                                  {surface.filePath ? (
+                                    <span
+                                      {...stylex.props(ps.plugCompatFile)}
+                                      title={surface.filePath}
+                                    >
+                                      {formatCompatibilityFilePath(surface.filePath, entry.path)}
+                                    </span>
+                                  ) : null}
+                                </li>
+                              ))}
+                            </ul>
+                          ) : null}
+
+                          {unverifiedReasons.length > 0 ? (
+                            <div
+                              {...stylex.props(
+                                ps.plugCompatUnverified,
+                                degradedSurfaces.length === 0 && ps.plugCompatUnverifiedStandalone
+                              )}
+                            >
+                              {degradedSurfaces.length > 0 ? (
+                                <span {...stylex.props(ps.plugCompatUnverifiedLabel)}>
+                                  {t('harness.plugins.compatUnverifiedLabel', 'Also unverified')}
+                                </span>
+                              ) : null}
+                              {unverifiedReasons.map((reason, index) => (
+                                <span key={`${entry.entryId}-unverified-${index}`}>{reason}</span>
+                              ))}
+                            </div>
+                          ) : null}
+                        </div>
+                      ) : null}
+                      {extraDiagnostics.length > 0 ? (
+                        <div
+                          {...stylex.props(ps.plugDiags)}
+                          onClick={(event) => event.stopPropagation()}
+                        >
+                          {extraDiagnostics.map((diagnostic, index) => (
                             <div
                               key={`${entry.entryId}-${diagnostic.code}-${index}`}
                               {...stylex.props(
@@ -2313,7 +2444,10 @@ function ExternalPluginsSection() {
                         </div>
                       ) : null}
                     </div>
-                    <div {...stylex.props(ps.plugSide)}>
+                    <div
+                      {...stylex.props(ps.plugSide)}
+                      onClick={(event) => event.stopPropagation()}
+                    >
                       <Switch
                         label={t('harness.plugins.toggleExternalAria', 'Enable {{name}}', {
                           name: entry.name,
@@ -2331,7 +2465,7 @@ function ExternalPluginsSection() {
             <div {...stylex.props(parts.emptyInline)}>
               {t(
                 'harness.plugins.emptyExternal',
-                'No external Sorbet or Pi plugins found on this device.'
+                'No external Lody Agent or Pi plugins found on this device.'
               )}
             </div>
           )}

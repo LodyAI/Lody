@@ -734,7 +734,24 @@ describe('daemon Sorbet credentials', () => {
     expect(projected.entries[0]?.effectiveEnabled).toBe(true);
     expect(projected.entries[0]?.diagnostics).toEqual([warning]);
     expect('compatibility' in (projected.entries[0] ?? {})).toBe(false);
-    expect(instance.close).toHaveBeenCalledOnce();
+
+    const projectedV2 = await handler.scanPlugins({ includeCompatibility: true });
+    expect(projectedV2.entries).toHaveLength(1);
+    expect(projectedV2.entries[0]?.status).toBe('degraded');
+    expect(projectedV2.entries[0]?.compatibility).toEqual({
+      source: 'static',
+      degradedSurfaces: [
+        {
+          namespace: 'ctx.ui',
+          member: 'setWidget',
+          surface: 'ctx.ui.setWidget',
+          code: 'pi_degraded_ui',
+          message: warning.message,
+        },
+      ],
+      unverifiedReasons: [],
+    });
+    expect(instance.close).toHaveBeenCalledTimes(2);
   });
 
   it('closes control after an operation failure', async () => {

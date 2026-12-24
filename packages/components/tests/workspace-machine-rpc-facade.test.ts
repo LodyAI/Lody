@@ -2143,6 +2143,18 @@ describe('local MCP discovery routing', () => {
       params: {},
     });
     expect(scanned.type).toBe('sorbet/plugins-scan');
+    await expect(
+      facade.requestLocalSorbetPlugins(remoteMachineId, {
+        method: 'sorbet/plugins-scan',
+        params: { includeCompatibility: true },
+      })
+    ).rejects.toThrow('unsupported on this machine');
+    caps = { sorbetPluginsRemote: 2 };
+    const scannedCompat = await facade.requestLocalSorbetPlugins(remoteMachineId, {
+      method: 'sorbet/plugins-scan',
+      params: { includeCompatibility: true },
+    });
+    expect(scannedCompat.type).toBe('sorbet/plugins-scan');
     const updated = await facade.requestLocalSorbetPlugins(remoteMachineId, {
       method: 'sorbet/plugins-config-update',
       params: { patch: { discovery: { piUser: false } } },
@@ -2151,7 +2163,7 @@ describe('local MCP discovery routing', () => {
       type: 'sorbet/plugins-config-update',
       config: { discovery: { piUser: false } },
     });
-    expect(received).toHaveLength(2);
+    expect(received).toHaveLength(3);
   });
   it('routes sorbet/plugins-entry-configure through sealed machine/sorbet-control on ordinary shared workspaces', async () => {
     const { SorbetRemoteResultEnvelopeSchema } = await import('@lody/shared/local-machine-rpc');

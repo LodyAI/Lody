@@ -113,6 +113,7 @@ import {
   SORBET_HOST_SETTINGS_LOCALE_PROTOCOL_VERSION,
   SORBET_HOST_SETTINGS_TOOLS_PROTOCOL_VERSION,
   SORBET_PLUGINS_PROTOCOL_VERSION,
+  SORBET_PLUGINS_COMPATIBILITY_PROTOCOL_VERSION,
   SORBET_REMOTE_RPC_PROTOCOL_VERSION,
   MACHINE_PROTOCOL_CAPABILITIES,
   E2EE_SESSION_EDIT_AND_RESEND_PROTOCOL_VERSION,
@@ -3744,13 +3745,11 @@ export function createWorkspaceMachineRpcFacade(deps: WorkspaceMachineRpcFacadeD
       local || ordinaryRemote
         ? MACHINE_PROTOCOL_CAPABILITIES.sorbetPlugins
         : MACHINE_PROTOCOL_CAPABILITIES.sorbetPluginsRemote;
-    if (
-      !machineSupportsProtocolCapability(
-        { protocolCapabilities },
-        capability,
-        SORBET_PLUGINS_PROTOCOL_VERSION
-      )
-    ) {
+    const minimumVersion =
+      request.method === 'sorbet/plugins-scan' && request.params.includeCompatibility === true
+        ? SORBET_PLUGINS_COMPATIBILITY_PROTOCOL_VERSION
+        : SORBET_PLUGINS_PROTOCOL_VERSION;
+    if (!machineSupportsProtocolCapability({ protocolCapabilities }, capability, minimumVersion)) {
       throw new Error('Sorbet plugins are unsupported on this machine.');
     }
     const rpcRequest = { ...request, machineId, workspaceId, timeoutMs: 35_000 };

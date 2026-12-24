@@ -20,6 +20,7 @@ import {
   SORBET_HOST_SETTINGS_LOCALE_PROTOCOL_VERSION,
   SORBET_HOST_SETTINGS_PROTOCOL_VERSION,
   SORBET_HOST_SETTINGS_TOOLS_PROTOCOL_VERSION,
+  SORBET_PLUGINS_COMPATIBILITY_PROTOCOL_VERSION,
   SORBET_PLUGINS_PROTOCOL_VERSION,
   SORBET_PROVIDERS_CATALOG_PROTOCOL_VERSION,
   SORBET_PROVIDERS_UPDATE_PROTOCOL_VERSION,
@@ -408,10 +409,22 @@ export function supportsSorbetPlugins(
   );
 }
 
+/** Whether the machine's `sorbet/plugins-scan` supports v2 compatibility reports (`'degraded'` status & surfaces). */
+export function supportsSorbetPluginCompatibility(
+  machine: MachineViewMeta,
+  localMachineId: MachineId | null
+) {
+  return supportsSorbetPlugins(
+    machine,
+    localMachineId,
+    SORBET_PLUGINS_COMPATIBILITY_PROTOCOL_VERSION
+  );
+}
+
 export type { SorbetPluginsStatus };
 
 /**
- * Lazily scans external Sorbet & Pi plugins on the currently selected harness
+ * Lazily scans external Lody Agent & Pi plugins on the currently selected harness
  * machine. Mounted only inside `PluginsPanel` so other harness tabs never run
  * filesystem / AST preflight scans unnecessarily.
  */
@@ -424,6 +437,9 @@ export function useSorbetPlugins() {
     (!machine && isLoading) || (isElectronRenderer() && !localProbeAttempted);
   const workspaceScope = runtime?.workspaceId ?? '';
   const pluginsCapable = Boolean(machine && supportsSorbetPlugins(machine, localMachineId));
+  const includeCompatibility = Boolean(
+    machine && supportsSorbetPluginCompatibility(machine, localMachineId)
+  );
 
   return useSorbetPluginsQuery({
     runtime,
@@ -431,6 +447,7 @@ export function useSorbetPlugins() {
     machineId,
     effectiveLoading,
     pluginsCapable,
+    includeCompatibility,
   });
 }
 
