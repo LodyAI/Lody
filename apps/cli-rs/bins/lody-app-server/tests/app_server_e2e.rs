@@ -5866,7 +5866,7 @@ async fn daemon_debug_snapshot_all_roles_and_redaction_e2e() {
 async fn lody_daemon_and_app_server_mutually_exclude_same_data_dir() {
     use lody_app::{AppCommand, AppQuery, AppResponse, ApplicationService, MachineId};
     use lody_app_server::lock::DataDirLock;
-    use lody_entry::{DaemonRunMetadata, send_unix_http, serve_local_daemon_with_remote_sync};
+    use lody_entry::{DaemonRunMetadata, LocalDaemonOptions, send_unix_http, serve_local_daemon};
 
     struct StubDaemonService {
         ready_tx: tokio::sync::watch::Sender<bool>,
@@ -5914,7 +5914,7 @@ async fn lody_daemon_and_app_server_mutually_exclude_same_data_dir() {
     let stub_svc1: Arc<dyn ApplicationService> = Arc::new(StubDaemonService {
         ready_tx: unused_tx,
     });
-    let daemon_err = serve_local_daemon_with_remote_sync(
+    let daemon_err = serve_local_daemon(
         dir.path(),
         home.path(),
         "lock-test",
@@ -5923,6 +5923,7 @@ async fn lody_daemon_and_app_server_mutually_exclude_same_data_dir() {
         stub_svc1,
         None,
         None,
+        LocalDaemonOptions::default(),
     )
     .await
     .expect_err("lody daemon must fail with Conflict when DataDirLock is held");
@@ -5935,7 +5936,7 @@ async fn lody_daemon_and_app_server_mutually_exclude_same_data_dir() {
     let dd = dir.path().to_path_buf();
     let hh = home.path().to_path_buf();
     let daemon_task = tokio::spawn(async move {
-        serve_local_daemon_with_remote_sync(
+        serve_local_daemon(
             &dd,
             &hh,
             "lock-test",
@@ -5944,6 +5945,7 @@ async fn lody_daemon_and_app_server_mutually_exclude_same_data_dir() {
             stub_svc2,
             None,
             None,
+            LocalDaemonOptions::default(),
         )
         .await
     });

@@ -18,8 +18,8 @@ use lody_entry::{
     DaemonHostConfig, DaemonStart, DispatchPlan, LocalDaemonOptions, McpRequestContext,
     OneShotAction, execute_offline_oneshot_with_data_dir, format_restore_machine_id_error,
     format_restore_machine_id_output, parse_cli_args, probe_live_daemon,
-    run_daemon_runner_foreground, run_mcp_stdio_bridge, serve_local_daemon_with_options,
-    start_daemon_detached, stop_running_daemon, try_execute_via_live_daemon,
+    run_daemon_runner_foreground, run_mcp_stdio_bridge, serve_local_daemon, start_daemon_detached,
+    stop_running_daemon, try_execute_via_live_daemon,
 };
 use lody_env::{HostEnv, McpStdioEnv};
 #[cfg(feature = "connected")]
@@ -1634,7 +1634,7 @@ fn main() -> ExitCode {
                 let external_shutdown = Some(daemon_shutdown.clone());
                 #[cfg(not(feature = "connected"))]
                 let external_shutdown = None;
-                let serve_res = Box::pin(serve_local_daemon_with_options(
+                let serve_res = Box::pin(serve_local_daemon(
                     &effective_data_dir,
                     &home_dir,
                     host_env.platform.namespace(),

@@ -1409,49 +1409,6 @@ async fn handle_mcp_control(
     }
 }
 
-pub async fn serve_local_daemon(
-    data_dir: &Path,
-    home_dir: &Path,
-    namespace: &str,
-    version: &str,
-    enable_mcp_http: bool,
-    service: Arc<dyn ApplicationService>,
-) -> PortResult<()> {
-    serve_local_daemon_with_remote_sync(
-        data_dir,
-        home_dir,
-        namespace,
-        version,
-        enable_mcp_http,
-        service,
-        None,
-        None,
-    )
-    .await
-}
-
-pub async fn serve_local_daemon_with_data_plane(
-    data_dir: &Path,
-    home_dir: &Path,
-    namespace: &str,
-    version: &str,
-    enable_mcp_http: bool,
-    service: Arc<dyn ApplicationService>,
-    data_plane: Option<Arc<dyn lody_app::DataPlaneSyncPort>>,
-) -> PortResult<()> {
-    serve_local_daemon_with_remote_sync(
-        data_dir,
-        home_dir,
-        namespace,
-        version,
-        enable_mcp_http,
-        service,
-        data_plane,
-        None,
-    )
-    .await
-}
-
 #[path = "ipc_lock.rs"]
 mod ipc_lock;
 use ipc_lock::DaemonDataDirLock;
@@ -1503,32 +1460,7 @@ impl axum::serve::Listener for PeerCredUnixListener {
 }
 
 #[allow(clippy::too_many_arguments)]
-pub async fn serve_local_daemon_with_remote_sync(
-    data_dir: &Path,
-    home_dir: &Path,
-    namespace: &str,
-    version: &str,
-    enable_mcp_http: bool,
-    service: Arc<dyn ApplicationService>,
-    data_plane: Option<Arc<dyn lody_app::DataPlaneSyncPort>>,
-    remote_sync: Option<Arc<dyn RemoteSyncBridge>>,
-) -> PortResult<()> {
-    serve_local_daemon_with_options(
-        data_dir,
-        home_dir,
-        namespace,
-        version,
-        enable_mcp_http,
-        service,
-        data_plane,
-        remote_sync,
-        LocalDaemonOptions::default(),
-    )
-    .await
-}
-
-#[allow(clippy::too_many_arguments)]
-pub async fn serve_local_daemon_with_options(
+pub async fn serve_local_daemon(
     data_dir: &Path,
     home_dir: &Path,
     namespace: &str,

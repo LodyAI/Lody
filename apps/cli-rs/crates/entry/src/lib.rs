@@ -68,8 +68,6 @@ pub use ipc::{
     DEFAULT_DAEMON_SHUTDOWN_BUDGET, DaemonRunMetadata, DeferredRemoteSyncResolver,
     LocalDaemonOptions, format_history_json, probe_live_daemon, query_live_daemon_machine_id,
     resolve_local_machine_name, send_unix_http, send_unix_http_with_headers, serve_local_daemon,
-    serve_local_daemon_with_data_plane, serve_local_daemon_with_options,
-    serve_local_daemon_with_remote_sync,
 };
 use lody_app::{
     AppCommand, AppQuery, AppResponse, ApplicationService, ClockPort, ErrorCode,
