@@ -3876,7 +3876,18 @@ fn cli_help_version_status_json_project_control_http400_and_session_subcommands(
 
     // 5. `lody session create`, `list`, `status`, `chat`, `stop` end-to-end against live daemon.
     let create_out = Command::new(&lody_bin)
-        .args(["session", "create", "--json", "hello from cli"])
+        .args([
+            "session",
+            "create",
+            "--title",
+            "CLI Create Title",
+            "--mode",
+            "plan",
+            "--model",
+            "claude-sonnet-4-5",
+            "--json",
+            "hello from cli",
+        ])
         .env("LODY_DATA_DIR", &data_dir)
         .env("HOME", &home_dir)
         .env("LODY_PLATFORM", "local")
@@ -3910,10 +3921,10 @@ fn cli_help_version_status_json_project_control_http400_and_session_subcommands(
     let list_json: Value = serde_json::from_slice(&list_out.stdout).expect("session list json");
     assert_eq!(list_json["ok"], true);
     assert!(
-        list_json["sessions"]
-            .as_array()
-            .is_some_and(|arr| arr.iter().any(|s| s["id"] == session_id)),
-        "created session missing from list: {list_json}"
+        list_json["sessions"].as_array().is_some_and(|arr| arr
+            .iter()
+            .any(|s| s["id"] == session_id && s["title"] == "CLI Create Title")),
+        "created session with title missing from list: {list_json}"
     );
 
     let status_out = Command::new(&lody_bin)

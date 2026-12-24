@@ -300,12 +300,16 @@ impl PluginWorkerSupervisor {
         *self.script_override.lock() = Some((node, script));
     }
 
-    #[cfg(test)]
-    pub(crate) fn is_running(&self) -> bool {
+    pub(crate) fn is_alive(&self) -> bool {
         self.active
             .lock()
             .as_ref()
             .is_some_and(ActiveWorker::is_alive)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn is_running(&self) -> bool {
+        self.is_alive()
     }
 
     pub(crate) fn shutdown(&self) {
@@ -603,6 +607,26 @@ impl PluginWorkerSupervisor {
             MACHINE_RPC_TIMEOUT
         };
         self.send_and_wait(ctx, user_id, frame, timeout)
+    }
+
+    pub(crate) fn emit_session_event_if_alive(&self, event: &Value) {
+        let guard = self.active.lock();
+        let Some(worker) = guard.as_ref() else {
+            return;
+        };
+        if !worker.is_alive() {
+            return;
+        }
+        let line = json!({
+            "kind": "session-event",
+            "frame": event,
+        })
+        .to_string();
+        let mut stdin_guard = worker.stdin.lock();
+        if let Some(stdin) = stdin_guard.as_mut() {
+            drop(writeln!(stdin, "{line}"));
+            drop(stdin.flush());
+        }
     }
 
     pub(crate) fn call_plugin_control(

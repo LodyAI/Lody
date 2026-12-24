@@ -11,8 +11,7 @@ use crate::session_chat_data_plane::SessionStorageKind;
 use crate::task_scope::{TaskScope, TaskSpawner};
 use futures_util::future::join_all;
 use lody_app::{
-    AppCommand, ApplicationService, AttachedWorkspaceView, VerifiedPrincipal,
-    enforce_command_policy,
+    ApplicationService, AttachedWorkspaceView, VerifiedPrincipal, enforce_command_policy,
 };
 use lody_kernel::next_supervisor_wake_deadline_ms;
 use lody_ports::{
@@ -282,6 +281,15 @@ impl WorkspaceMount {
         }
     }
 
+    pub fn session_handles(&self) -> Vec<SessionHandle> {
+        match &self.state {
+            MountState::Active { sessions, .. } => {
+                sessions.iter().map(|(_, handle)| handle.clone()).collect()
+            }
+            MountState::Detaching { .. } => Vec::new(),
+        }
+    }
+
     pub fn insert_session(&mut self, session_id: SessionId, handle: SessionHandle) {
         if let MountState::Active { sessions, .. } = &mut self.state {
             sessions.insert(session_id, handle);
@@ -479,6 +487,27 @@ impl FleetWorkspaceTable {
         out
     }
 
+    pub(crate) fn is_revoked(&self, workspace_id: &WorkspaceId) -> bool {
+        self.get(workspace_id)
+            .and_then(WorkspaceMount::remote_sync_state)
+            .is_some_and(|s| s.lock().revoked)
+    }
+
+    pub(crate) fn has_pending_initial_sync(&self) -> bool {
+        self.mounts.values().any(|m| {
+            if m.is_draining() {
+                return false;
+            }
+            if matches!(m.security_mode, WorkspaceSecurityMode::Unknown) {
+                return true;
+            }
+            m.remote_sync_state().is_some_and(|s| {
+                let g = s.lock();
+                !g.revoked && g.last_health.is_none()
+            })
+        })
+    }
+
     pub fn all_sessions(&self) -> Vec<(SessionId, SessionHandle)> {
         let mut out = Vec::new();
         for mount in self.mounts.values() {
@@ -582,7 +611,7 @@ pub(crate) fn spawn_workspace_supervisor(
                 if cancel.is_cancelled() {
                     break;
                 }
-                let auto_next = tick_workspace_automations(
+                let auto_next = match tick_workspace_automations(
                     &rt_clone,
                     &ws_clone,
                     &supervisor_spawner,
@@ -593,8 +622,14 @@ pub(crate) fn spawn_workspace_supervisor(
                     now_ms,
                 )
                 .await
-                .ok()
-                .flatten();
+                {
+                    Ok(next) => next,
+                    Err(err) if err.kind == PortErrorKind::Unavailable => None,
+                    Err(err) => {
+                        Err::<(), _>(err).log_warn_if_err("workspace.tick_automations");
+                        None
+                    }
+                };
                 if cancel.is_cancelled() {
                     break;
                 }
@@ -740,6 +775,7 @@ impl DaemonRuntime {
         turn_id: lody_ports::TurnId,
         prompt: String,
     ) -> PortResult<lody_app::AppResponse> {
+        self.ensure_connected_member_plaintext_workspace(caller, &workspace_id)?;
         let requester = self.resolve_session_dispatch_requester(caller).await?;
         let signed_intent_verified = matches!(
             caller,
@@ -773,25 +809,6 @@ impl DaemonRuntime {
             session_id,
             verdict,
         })
-    }
-
-    pub(crate) fn enforce_command_policy_for_workspace(
-        &self,
-        caller: &VerifiedPrincipal,
-        cmd: &AppCommand,
-    ) -> PortResult<()> {
-        let entitlement = match (
-            cmd.is_new_remote_dispatch(caller),
-            &self.deps.backend,
-            cmd.target_workspace(),
-        ) {
-            (true, Some(backend), Some(ws_id)) => match backend.entitlement() {
-                Some(entitlement_port) => Some(entitlement_port.workspace_entitlement(ws_id)?),
-                None => None,
-            },
-            _ => None,
-        };
-        enforce_command_policy(caller, cmd, entitlement.as_ref())
     }
 
     pub(crate) fn steer_session_rpc_sync(
@@ -840,7 +857,8 @@ impl DaemonRuntime {
             turn_id: lody_ports::TurnId(turn.turn_id.clone()),
             prompt: turn.prompt.clone(),
         };
-        self.enforce_command_policy_for_workspace(caller, &policy_cmd)?;
+        enforce_command_policy(caller, &policy_cmd)?;
+        self.ensure_connected_member_plaintext_workspace(caller, workspace_id)?;
         let requester = self.resolve_session_dispatch_requester(caller).await?;
         let signed_intent_verified = matches!(
             caller,
@@ -888,7 +906,8 @@ impl DaemonRuntime {
                     turn_id: lody_ports::TurnId(turn.turn_id.clone()),
                     prompt: turn.prompt.clone(),
                 };
-                self.enforce_command_policy_for_workspace(caller, &resolved_cmd)?;
+                enforce_command_policy(caller, &resolved_cmd)?;
+                self.ensure_connected_member_plaintext_workspace(caller, &resolved_ws)?;
                 target_ws = resolved_ws;
             }
             let mut normalized_turn = turn;

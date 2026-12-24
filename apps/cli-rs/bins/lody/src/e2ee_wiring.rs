@@ -946,64 +946,17 @@ impl ControllerProvenanceAdapter {
         entry: &Value,
         require_member_message: bool,
     ) -> PortResult<Option<lody_runtime::E2eeLedgerDeviceRecord>> {
-        let Some(encoded) = entry
-            .get("e2eeIntent")
-            .or_else(|| entry.get("e2ee_intent"))
-            .and_then(Value::as_str)
-        else {
-            return Ok(None);
-        };
-        let Ok(intent) = lody_core::ExecutionIntentV2::decode_base64url(encoded) else {
-            return Ok(None);
-        };
-        if require_member_message && intent.kind != lody_core::IntentKind::MemberMessage {
-            return Ok(None);
-        }
-        let Some(device) = self
-            .trust
-            .resolve_device(workspace_id, &intent.signer_device_id)?
-        else {
-            return Ok(None);
-        };
-        if device.revoked || device.is_recovery {
-            return Ok(None);
-        }
-        if !self.trust.verify_ledger_position(
+        Ok(lody_runtime::verify_stored_turn_intent(
+            self.trust.as_ref(),
             workspace_id,
-            intent.ledger_position,
-            &intent.ledger_head,
-        )? {
-            return Ok(None);
-        }
-        let input_val = entry.get("inputConfig").unwrap_or(entry);
-        let derived_from = entry.get("derivedFrom").filter(|v| v.is_object());
-        let schedule_run = entry.get("scheduleRun").filter(|v| v.is_object());
-        let Ok(canon_str) =
-            lody_core::e2ee::turn_execution_content(input_val, derived_from, schedule_run)
-        else {
-            return Ok(None);
-        };
-        let Ok(canon_val) = serde_json::from_str::<Value>(&canon_str) else {
-            return Ok(None);
-        };
-        let Ok(content_digest) = lody_core::e2ee::canonical_intent_digest(&canon_val) else {
-            return Ok(None);
-        };
-        let subject = lody_core::ExecutionIntentSubject {
-            kind: intent.kind,
             genesis,
-            workspace_id: workspace_id.0.clone(),
-            target_machine_id: self.machine_id.0.clone(),
-            scope: session_id.to_string(),
-            message_id: turn_id.to_string(),
-            content_digest,
-            ledger_position: intent.ledger_position,
-            ledger_head: intent.ledger_head,
-        };
-        if intent.verify(&device.signing_public_key, &subject).is_err() {
-            return Ok(None);
-        }
-        Ok(Some(device))
+            &self.machine_id,
+            session_id,
+            turn_id,
+            entry,
+            require_member_message,
+        )?
+        .map(|verified| verified.device))
     }
 }
 
@@ -1221,6 +1174,11 @@ impl MachineSharingReadPort for ControllerLedgerTrustAdapter {
 
     fn authenticated_wall_clock_ms(&self) -> Option<u64> {
         self.controller.authenticated_server_time_ms()
+    }
+
+    async fn refresh_workspace_ledger(&self, workspace_id: &WorkspaceId) -> PortResult<()> {
+        self.controller.sync_workspace_e2ee(&workspace_id.0).await?;
+        Ok(())
     }
 }
 
@@ -2536,6 +2494,7 @@ mod tests {
             "ws_b".to_string(),
             ManagedRpcWorker {
                 worker_id: 2,
+                device_id: None,
                 cancel: cancel.clone(),
                 handle: replacement,
             },

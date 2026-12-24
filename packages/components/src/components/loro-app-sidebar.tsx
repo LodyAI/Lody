@@ -451,6 +451,7 @@ import { useEnableLocalAgent } from '@/hooks/use-enable-local-agent';
 import { importSidebarLocalProject } from '@/components/sidebar-local-project-import';
 import { sessionLiveStatusesAtom } from '@/atoms/presence';
 import { registerActiveStatusViewStateSource } from '@/atoms/status-view-state';
+import { runArchiveActionWithUndo, runStatusActionWithUndo } from '@/lib/session-action-undo';
 import {
   useArchiveSessionWithConfirmation,
   useMoveToFocusWithConfirmation,
@@ -2517,6 +2518,7 @@ export function LoroAppSidebar({
     archiveSession,
     archiveSessions,
     archiveSettledSessions,
+    restoreSession,
     markSessionRead,
     markSessionUnread,
     runStatusViewCommand,
@@ -2524,6 +2526,7 @@ export function LoroAppSidebar({
     settleSession,
     moveSessionToFocus,
     setSessionParentConversation,
+    updateSessionMetadata,
     updateSessionTitle,
   } = useSessionActions();
   const {
@@ -2536,8 +2539,28 @@ export function LoroAppSidebar({
   const { removeLocalProject } = useRemoveLocalProject();
   const liveSessionStatuses = useAtomValue(sessionLiveStatusesAtom);
 
-  const archiveSessionWithConfirmation = useArchiveSessionWithConfirmation(archiveSession);
-  const settleSessionWithConfirmation = useSettleSessionWithConfirmation(settleSession);
+  const archiveSessionWithConfirmation = useArchiveSessionWithConfirmation((sessionId, options) =>
+    runArchiveActionWithUndo({
+      store,
+      sessionId,
+      options,
+      archiveSession,
+      restoreSession,
+      notice: t('sessions.status.archivedToast', 'Session archived'),
+      undoLabel: t('common.undo', 'Undo'),
+    })
+  );
+  const settleSessionWithConfirmation = useSettleSessionWithConfirmation((sessionId, options) =>
+    runStatusActionWithUndo({
+      store,
+      sessionId,
+      includeOpenedSessions: options?.includeOpenedSessions === true,
+      run: () => settleSession(sessionId, options),
+      updateSessionMetadata,
+      notice: t('sessions.status.settledToast', 'Session settled'),
+      undoLabel: t('common.undo', 'Undo'),
+    })
+  );
   const snoozeSessionWithConfirmation = useSnoozeSessionWithConfirmation(snoozeSession);
   const moveToFocusWithConfirmation = useMoveToFocusWithConfirmation(moveSessionToFocus);
   const rejectHistoryWrite = useCallback(

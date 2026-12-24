@@ -9,7 +9,9 @@ import {
   displayRevision,
   isAgentSwitchedEntry,
   isHumanOrLegacyMessageAuthor,
+  isOmittedToolImage,
   normalizePermissionModeId,
+  readToolImageReference,
   readMessageAuthor,
   type AgentSwitchedMeta,
   type BotProfile,
@@ -2155,6 +2157,24 @@ const ForkDraftSourceContext = createContext<string | undefined>(undefined);
 export const SessionImagePreviewContext = createContext<{
   openImagePreview: (imageKey: string) => void;
 } | null>(null);
+/** The conversation a tool card belongs to, for the session images its tool saved. */
+const ToolImageSessionContext = createContext<SessionId | undefined>(undefined);
+
+const StreamImageContexts = ({
+  preview,
+  sessionId,
+  children,
+}: {
+  preview: { openImagePreview: (imageKey: string) => void } | null;
+  sessionId: SessionId | undefined;
+  children: ReactNode;
+}) => (
+  <SessionImagePreviewContext.Provider value={preview}>
+    <ToolImageSessionContext.Provider value={sessionId}>
+      {children}
+    </ToolImageSessionContext.Provider>
+  </SessionImagePreviewContext.Provider>
+);
 
 /**
  * Everything the liveness labels need to judge a running turn. `clock` is the
@@ -4960,7 +4980,7 @@ export const SessionChatStreamView = forwardRef<
       return (
         <GenuiSurfaceScopeContext.Provider value={genuiSurfaceScope}>
           <SessionChatActionContext.Provider value={chatActionContextValue}>
-            <SessionImagePreviewContext.Provider value={imagePreviewContextValue}>
+            <StreamImageContexts preview={imagePreviewContextValue} sessionId={sessionId}>
               <ContainerQueryProvider
                 ref={scrollRootRef}
                 {...withClassName(stylex.props(viewStyles.streamRoot, xstyle), className)}
@@ -5004,7 +5024,7 @@ export const SessionChatStreamView = forwardRef<
                   )}
                 </div>
               </ContainerQueryProvider>
-            </SessionImagePreviewContext.Provider>
+            </StreamImageContexts>
           </SessionChatActionContext.Provider>
         </GenuiSurfaceScopeContext.Provider>
       );
@@ -5138,7 +5158,7 @@ export const SessionChatStreamView = forwardRef<
     return (
       <GenuiSurfaceScopeContext.Provider value={genuiSurfaceScope}>
         <SessionChatActionContext.Provider value={chatActionContextValue}>
-          <SessionImagePreviewContext.Provider value={imagePreviewContextValue}>
+          <StreamImageContexts preview={imagePreviewContextValue} sessionId={sessionId}>
             <LiveTurnContext.Provider value={liveTurnContextValue}>
               <QueuedUserTurnIdsContext.Provider value={queuedBehindActiveTurnIds}>
                 <QuoteSourceNavigatorProvider
@@ -5310,7 +5330,7 @@ export const SessionChatStreamView = forwardRef<
                 </QuoteSourceNavigatorProvider>
               </QueuedUserTurnIdsContext.Provider>
             </LiveTurnContext.Provider>
-          </SessionImagePreviewContext.Provider>
+          </StreamImageContexts>
         </SessionChatActionContext.Provider>
       </GenuiSurfaceScopeContext.Provider>
     );
@@ -12595,9 +12615,32 @@ const StandardToolContentBlock = ({
 }) => {
   const { t } = useTranslation();
   const readonly = useContext(SessionReadonlyContext);
+  const toolImageSessionId = useContext(ToolImageSessionContext);
   switch (content.type) {
     // Text is laid out by `ToolCallCard`, which owns the verbatim/Markdown split.
     case 'image': {
+      const saved = readToolImageReference(content);
+      if (saved && toolImageSessionId) {
+        // The stream's shared preview lists only message images; this one opens its own.
+        return (
+          <SessionImagePreviewContext.Provider value={null}>
+            <ImageGroupBubble
+              content={{ type: 'image_group', images: [saved] }}
+              sessionId={toolImageSessionId}
+              messageId={`tool-image-${saved.imageId}`}
+              itemIndex={0}
+              align="start"
+            />
+          </SessionImagePreviewContext.Provider>
+        );
+      }
+      if (saved || isOmittedToolImage(content)) {
+        return (
+          <div {...stylex.props(activityTypography.footnote, viewStyles.toolContentLabel)}>
+            {t('sessions.toolContent.imageNotSaved', 'Image not saved')}
+          </div>
+        );
+      }
       const src =
         content.uri && !readonly
           ? sanitizeToolContentHref(content.uri)

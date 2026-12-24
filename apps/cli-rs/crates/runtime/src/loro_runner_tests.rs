@@ -581,6 +581,7 @@ async fn prepare_workdir_archive_race_preserves_worktree_and_ignored_files() {
         session_id: sid.to_string(),
         is_roost: false,
         unconfirmed_write_error: Arc::new(Mutex::new(None)),
+        pending_tool_details: Arc::new(Mutex::new(Default::default())),
     };
     let slot = Arc::new(Mutex::new(SessionSlot::new(sid, false, 60_000)));
     let meta = LoroMetaSessionInfo {
@@ -2534,5 +2535,756 @@ async fn meta_scan_unavailable_preserves_live_session_slot_and_skips_tombstone_w
     assert!(
         wt.released.lock().is_empty(),
         "Err from scan_machine_session_lifecycle must never trigger worktree cleanup"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn grok_always_approve_transition_resolves_card_agent_and_kernel_pending_state() {
+    use crate::kernel_action_exec::WarmLoroAgent;
+    use crate::session_history_sink::{PendingPermMeta, PermissionOwner};
+    use lody_kernel::SessionPhase;
+    use lody_ports::{
+        AcpSessionPort, DataPlaneDelta, DataPlaneRoom, DataPlaneSyncResult, LoroSessionDocMutation,
+        PermissionDecision, SteerVerdict,
+    };
+
+    struct PermDp {
+        inner: MetaCaptureDataPlane,
+        mutations: Mutex<Vec<LoroSessionDocMutation>>,
+    }
+    impl DataPlaneSyncPort for PermDp {
+        fn export_room_delta(
+            &self,
+            ws: &WorkspaceId,
+            room: &DataPlaneRoom,
+            ver: Option<&str>,
+        ) -> PortResult<DataPlaneSyncResult> {
+            self.inner.export_room_delta(ws, room, ver)
+        }
+        fn import_room_delta(
+            &self,
+            ws: &WorkspaceId,
+            room: &DataPlaneRoom,
+            delta: DataPlaneDelta,
+        ) -> PortResult<Option<String>> {
+            self.inner.import_room_delta(ws, room, delta)
+        }
+        fn update_loro_session_meta_fields(
+            &self,
+            ws: &WorkspaceId,
+            sid: &str,
+            patch: &BTreeMap<String, Value>,
+        ) -> PortResult<()> {
+            self.inner.update_loro_session_meta_fields(ws, sid, patch)
+        }
+        fn mutate_loro_session_doc(
+            &self,
+            ws: &WorkspaceId,
+            sid: &str,
+            is_roost: bool,
+            mutation: &LoroSessionDocMutation,
+        ) -> PortResult<Option<String>> {
+            self.mutations.lock().push(mutation.clone());
+            self.inner
+                .mutate_loro_session_doc(ws, sid, is_roost, mutation)
+        }
+    }
+
+    struct ReplyPort {
+        replies: Mutex<Vec<PermissionDecision>>,
+    }
+    impl AcpSessionPort for ReplyPort {
+        fn acp_session_id(&self) -> &str {
+            "grok-s1"
+        }
+        fn set_config_option(&self, _: &str, _: &Value) -> PortResult<()> {
+            Ok(())
+        }
+        fn send_prompt(&self, _: &str) -> PortResult<()> {
+            Ok(())
+        }
+        fn steer(&self, _: &str) -> PortResult<SteerVerdict> {
+            Ok(SteerVerdict::NotApplied)
+        }
+        fn reply_permission(&self, d: &PermissionDecision) -> PortResult<()> {
+            self.replies.lock().push(d.clone());
+            Ok(())
+        }
+        fn cancel_turn(&self) -> PortResult<()> {
+            Ok(())
+        }
+        fn terminate(&self) -> PortResult<()> {
+            Ok(())
+        }
+    }
+
+    let mid = MachineId("m_grok".to_string());
+    let dp = Arc::new(PermDp {
+        inner: MetaCaptureDataPlane::default(),
+        mutations: Mutex::new(Vec::new()),
+    });
+    let attachments = Arc::new(crate::attachments::LocalSessionAttachmentStore::new(
+        mid.0.clone(),
+        std::env::temp_dir().join("lody-grok-test-attachments"),
+        Arc::new(SystemClock::new()),
+        Arc::new(SystemIdGenerator::new()),
+    ));
+    let deps = Arc::new(DaemonDependencies {
+        machine_id: mid.clone(),
+        identity: Arc::new(StaticMachineIdentity(mid.clone())),
+        default_cwd: PathBuf::from("."),
+        shell_command: ("/bin/sh".to_string(), Vec::new()),
+        agent_env_builder: Arc::new(|_| BTreeMap::new()),
+        terminal_env_builder: Arc::new(|_| BTreeMap::new()),
+        storage_lease_mode: StorageLeaseMode::OnlineHost,
+        storage_lease: None,
+        engine: Arc::new(StubEngine),
+        history: Arc::new(NoopHistory),
+        inbox: Arc::new(NoopInbox),
+        projects: Arc::new(NoopProjects),
+        schedule_repo: Arc::new(UnavailableScheduleRepo),
+        schedule_ledger: Arc::new(UnavailableScheduleLedger),
+        automation_store: Arc::new(UnavailableAutomationStore),
+        automation_sandbox: Arc::new(UnavailableAutomationSandbox),
+        pr_poller_store: Arc::new(UnavailablePrPollerStore),
+        github_poller: Arc::new(lody_ports::UnavailableGithubPollerClient),
+        diff_store: Arc::new(NoopDiff),
+        artifacts: Arc::new(NoopArtifacts(ManagedArtifactSource::Disabled)),
+        acp: Arc::new(NoopAcp),
+        pty: Arc::new(lody_ports::UnavailablePtyPort),
+        worktree: Arc::new(NoopWorktree),
+        backend: None,
+        clock: Arc::new(SystemClock::new()),
+        ids: Arc::new(SystemIdGenerator::new()),
+    });
+    let runner = LoroSessionRunner::new(
+        deps,
+        Arc::clone(&dp) as Arc<dyn DataPlaneSyncPort>,
+        attachments,
+        Arc::new(RwLock::new(None)),
+        None,
+        Duration::from_millis(100),
+        Duration::from_secs(60),
+        Duration::from_millis(100),
+    );
+    let ws = WorkspaceId("ws_grok".to_string());
+    let sid = "s_grok";
+    let reply_port = Arc::new(ReplyPort {
+        replies: Mutex::new(Vec::new()),
+    });
+    let (_ev_tx, ev_rx) = tokio::sync::mpsc::unbounded_channel();
+    {
+        let slot = runner.slot_for(&ws, sid);
+        let mut guard = slot.lock();
+        guard.warm = Some(WarmLoroAgent {
+            instance_id: "w_grok".to_string(),
+            fingerprint: "fp".to_string(),
+            mcp_selection_digest: "mcp".to_string(),
+            cwd: PathBuf::from("."),
+            port: Arc::clone(&reply_port) as Arc<dyn AcpSessionPort>,
+            active_generation: Arc::new(std::sync::atomic::AtomicU64::new(1)),
+            events_rx: Arc::new(tokio::sync::Mutex::new(ev_rx)),
+            exited: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            is_builtin_grok: true,
+            github_credential_lease: None,
+            _mcp_relay_leases: Vec::new(),
+            credential_owner_user_id: None,
+        });
+    }
+
+    drop(
+        runner
+            .handle_kernel_event(
+                &ws,
+                sid,
+                KernelEvent::SubmitInput {
+                    invocation: FrozenTurnInvocation {
+                        turn_id: "t_grok_1".to_string(),
+                        requester_user_id: "u_host".to_string(),
+                        prompt_text: "run".to_string(),
+                        source: TurnSourceKind::Human,
+                        adapter_id: "builtin:grok".to_string(),
+                        mcp_selection_digest: "mcp".to_string(),
+                        signed_intent_verified: true,
+                        from_inbox: false,
+                    },
+                },
+            )
+            .await,
+    );
+    drop(
+        runner
+            .handle_kernel_event(
+                &ws,
+                sid,
+                KernelEvent::AgentPrepared {
+                    generation: Generation(1),
+                    agent: WarmAgentHandle {
+                        agent_instance_id: "w_grok".to_string(),
+                        adapter_id: "builtin:grok".to_string(),
+                        mcp_selection_digest: "mcp".to_string(),
+                        owner_user_id: "u_host".to_string(),
+                        advertises_session_activity: false,
+                    },
+                },
+            )
+            .await,
+    );
+    drop(
+        runner
+            .handle_kernel_event(
+                &ws,
+                sid,
+                KernelEvent::AgentConfigOptionsUpdated {
+                    generation: Generation(1),
+                    config_options: json!([
+                        { "id": "permission_mode", "type": "select", "currentValue": "ask" }
+                    ]),
+                },
+            )
+            .await,
+    );
+
+    let opts_allow = vec![json!({ "optionId": "once", "name": "Once", "kind": "allow_once" })];
+    let opts_always =
+        vec![json!({ "optionId": "always", "name": "Always", "kind": "allow_always" })];
+    for (req_id, tc_id, opts) in [
+        ("req-allow", "tc-1", opts_allow),
+        ("req-cancel", "tc-2", opts_always.clone()),
+    ] {
+        drop(
+            runner
+                .handle_kernel_event(
+                    &ws,
+                    sid,
+                    KernelEvent::AgentRequestedPermission {
+                        generation: Generation(1),
+                        request_id: req_id.to_string(),
+                        tool_call_id: tc_id.to_string(),
+                        requested_at_ms: 100,
+                        auto_resolve_at_ms: None,
+                    },
+                )
+                .await,
+        );
+        let slot = runner.slot_for(&ws, sid);
+        slot.lock().pending_perm_meta.insert(
+            req_id.to_string(),
+            PendingPermMeta {
+                owner: PermissionOwner {
+                    generation: Generation(1),
+                    user_turn_id: "t_grok_1".to_string(),
+                    assistant_id: "a_grok_1".to_string(),
+                },
+                tool_call_id: tc_id.to_string(),
+                options: opts,
+            },
+        );
+    }
+
+    // Transition permission_mode -> always-approve.
+    drop(
+        runner
+            .handle_kernel_event(
+                &ws,
+                sid,
+                KernelEvent::AgentConfigOptionsUpdated {
+                    generation: Generation(1),
+                    config_options: json!([
+                        { "id": "permission_mode", "type": "select", "currentValue": "always-approve" }
+                    ]),
+                },
+            )
+            .await,
+    );
+
+    {
+        let slot = runner.slot_for(&ws, sid);
+        let guard = slot.lock();
+        assert!(guard.pending_perm_meta.is_empty());
+        match &guard.state.phase {
+            SessionPhase::Running(r) => {
+                assert!(r.pending_permissions.is_empty());
+                assert_eq!(r.current_action.as_deref(), Some("running"));
+            }
+            other => panic!("expected Running, got {other:?}"),
+        }
+    }
+
+    {
+        let replies = reply_port.replies.lock();
+        assert_eq!(replies.len(), 2);
+        assert!(replies.iter().any(|r| r.request_id == "req-allow"
+            && r.selected_option_id.as_deref() == Some("once")
+            && !r.cancelled));
+        assert!(replies.iter().any(|r| r.request_id == "req-cancel"
+            && r.selected_option_id.is_none()
+            && r.cancelled));
+    }
+
+    {
+        let muts = dp.mutations.lock();
+        assert!(muts.iter().any(|m| matches!(
+            m,
+            LoroSessionDocMutation::UpsertAssistantToolCall {
+                permission_request: Some(pr),
+                ..
+            } if pr["requestId"] == "req-allow"
+                && pr["outcome"] == json!({ "outcome": "selected", "optionId": "once" })
+        )));
+        assert!(muts.iter().any(|m| matches!(
+            m,
+            LoroSessionDocMutation::UpsertAssistantToolCall {
+                permission_request: Some(pr),
+                ..
+            } if pr["requestId"] == "req-cancel"
+                && pr["outcome"] == json!({ "outcome": "cancelled" })
+        )));
+    }
+
+    // Request queued while always-approve is already on stays pending on unrelated config update.
+    drop(
+        runner
+            .handle_kernel_event(
+                &ws,
+                sid,
+                KernelEvent::AgentRequestedPermission {
+                    generation: Generation(1),
+                    request_id: "req-late".to_string(),
+                    tool_call_id: "tc-3".to_string(),
+                    requested_at_ms: 200,
+                    auto_resolve_at_ms: None,
+                },
+            )
+            .await,
+    );
+    {
+        let slot = runner.slot_for(&ws, sid);
+        slot.lock().pending_perm_meta.insert(
+            "req-late".to_string(),
+            PendingPermMeta {
+                owner: PermissionOwner {
+                    generation: Generation(1),
+                    user_turn_id: "t_grok_1".to_string(),
+                    assistant_id: "a_grok_1".to_string(),
+                },
+                tool_call_id: "tc-3".to_string(),
+                options: opts_always,
+            },
+        );
+    }
+    drop(
+        runner
+            .handle_kernel_event(
+                &ws,
+                sid,
+                KernelEvent::AgentConfigOptionsUpdated {
+                    generation: Generation(1),
+                    config_options: json!([
+                        { "id": "permission_mode", "type": "select", "currentValue": "always-approve" },
+                        { "id": "model", "type": "select", "currentValue": "grok-4" }
+                    ]),
+                },
+            )
+            .await,
+    );
+    let slot = runner.slot_for(&ws, sid);
+    let guard = slot.lock();
+    assert!(guard.pending_perm_meta.contains_key("req-late"));
+    match &guard.state.phase {
+        SessionPhase::Running(r) => assert!(r.pending_permissions.contains_key("req-late")),
+        other => panic!("expected Running, got {other:?}"),
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn native_work_delays_success_notification_until_settled_interrupted_or_superseded() {
+    use lody_kernel::{KernelAction, TurnOutcome, TurnTerminalReason};
+    use lody_ports::{
+        AuthMethodDescriptor, BackendNetworkPolicy, BackendPort, BackendProfile, CapabilitySet,
+        CloudNotificationPort, ControlPlanePort, MachineAccessCheck, MachineAccessDecision,
+        NotificationOutcome, PermissionNotificationRequest, PermissionResolutionRequest, ProfileId,
+        StreamsSyncToken, TurnOutcomeNotificationRequest, UserId, WellKnownDiscoveryDocument,
+    };
+
+    #[derive(Default)]
+    struct CaptureNotifs {
+        completed: Mutex<Vec<TurnOutcomeNotificationRequest>>,
+    }
+
+    impl CloudNotificationPort for CaptureNotifs {
+        fn notify_session_completed(&self, req: &TurnOutcomeNotificationRequest) -> PortResult<()> {
+            self.completed.lock().push(req.clone());
+            Ok(())
+        }
+        fn notify_permission_requested(&self, _: &PermissionNotificationRequest) -> PortResult<()> {
+            Ok(())
+        }
+        fn record_permission_requested(&self, _: &PermissionNotificationRequest) -> PortResult<()> {
+            Ok(())
+        }
+        fn resolve_permission_requested(&self, _: &PermissionResolutionRequest) -> PortResult<()> {
+            Ok(())
+        }
+    }
+
+    struct NotifBackend {
+        profile: BackendProfile,
+        notifs: Arc<CaptureNotifs>,
+    }
+
+    impl ControlPlanePort for NotifBackend {
+        fn register_machine(&self, _: &WorkspaceId, _: &MachineId) -> PortResult<()> {
+            Ok(())
+        }
+        fn verify_machine_access(
+            &self,
+            _: &MachineAccessCheck,
+        ) -> PortResult<MachineAccessDecision> {
+            Ok(MachineAccessDecision::Allowed)
+        }
+        fn mint_streams_sync_token(&self, _: &WorkspaceId) -> PortResult<StreamsSyncToken> {
+            Err(PortError::capability_unavailable("streams"))
+        }
+        fn verify_session_history_read(
+            &self,
+            _: &WorkspaceId,
+            _: &MachineId,
+            _: &SessionId,
+            _: &str,
+        ) -> PortResult<bool> {
+            Ok(true)
+        }
+        fn authenticated_user_id(&self) -> PortResult<Option<UserId>> {
+            Ok(Some(UserId("u-1".to_string())))
+        }
+    }
+
+    impl BackendPort for NotifBackend {
+        fn profile(&self) -> &BackendProfile {
+            &self.profile
+        }
+        fn control_plane(&self) -> &dyn ControlPlanePort {
+            self
+        }
+        fn notifications(&self) -> Option<&dyn CloudNotificationPort> {
+            Some(self.notifs.as_ref())
+        }
+    }
+
+    let hub = lody_engine::LoroEngineHub::in_memory(MachineId("m_native".to_string()));
+    let notifs = Arc::new(CaptureNotifs::default());
+    let backend: Arc<dyn BackendPort> = Arc::new(NotifBackend {
+        profile: BackendProfile {
+            profile_id: ProfileId("native-test".into()),
+            server_origin: "http://127.0.0.1:1".into(),
+            discovery: WellKnownDiscoveryDocument {
+                schema_version: 1,
+                instance_id: "native-test".into(),
+                control_api_url: "http://127.0.0.1:1".into(),
+                auth_issuer_url: "http://127.0.0.1:1".into(),
+                site_origin: None,
+                auth_methods: vec![AuthMethodDescriptor::PersonalAccessToken],
+                streams_sync_url: None,
+                blob_service_url: None,
+                artifact_mirror_url: None,
+                preview_tunnel_url: None,
+                iroh_relays: None,
+                capabilities: CapabilitySet::default(),
+            },
+            network: BackendNetworkPolicy::default(),
+        },
+        notifs: Arc::clone(&notifs),
+    });
+
+    let mid = MachineId("m_native".to_string());
+    let temp = tempfile::tempdir().expect("tempdir");
+    let attachments = Arc::new(crate::attachments::LocalSessionAttachmentStore::new(
+        mid.0.clone(),
+        temp.path().join("att"),
+        Arc::new(SystemClock::new()),
+        Arc::new(SystemIdGenerator::new()),
+    ));
+    let deps = Arc::new(DaemonDependencies {
+        machine_id: mid.clone(),
+        identity: Arc::new(StaticMachineIdentity(mid)),
+        default_cwd: temp.path().to_path_buf(),
+        shell_command: ("/bin/sh".to_string(), Vec::new()),
+        agent_env_builder: Arc::new(|_| BTreeMap::new()),
+        terminal_env_builder: Arc::new(|_| BTreeMap::new()),
+        storage_lease_mode: StorageLeaseMode::OnlineHost,
+        storage_lease: None,
+        engine: Arc::new(lody_engine::RepoEngineClient::new(Arc::clone(&hub))),
+        history: Arc::new(NoopHistory),
+        inbox: Arc::new(NoopInbox),
+        projects: Arc::new(NoopProjects),
+        schedule_repo: Arc::new(UnavailableScheduleRepo),
+        schedule_ledger: Arc::new(UnavailableScheduleLedger),
+        automation_store: Arc::new(UnavailableAutomationStore),
+        automation_sandbox: Arc::new(UnavailableAutomationSandbox),
+        pr_poller_store: Arc::new(UnavailablePrPollerStore),
+        github_poller: Arc::new(lody_ports::UnavailableGithubPollerClient),
+        diff_store: Arc::new(NoopDiff),
+        artifacts: Arc::new(NoopArtifacts(ManagedArtifactSource::Disabled)),
+        acp: Arc::new(NoopAcp),
+        pty: Arc::new(lody_ports::UnavailablePtyPort),
+        worktree: Arc::new(NoopWorktree),
+        backend: Some(backend),
+        clock: Arc::new(SystemClock::new()),
+        ids: Arc::new(SystemIdGenerator::new()),
+    });
+    let runner = LoroSessionRunner::new(
+        deps,
+        Arc::clone(&hub) as Arc<dyn DataPlaneSyncPort>,
+        attachments,
+        Arc::new(RwLock::new(None)),
+        None,
+        Duration::from_millis(50),
+        Duration::from_secs(60),
+        Duration::from_millis(50),
+    );
+    let ws = WorkspaceId("ws_native_work".to_string());
+
+    let drive_turn_to_settling = |sid: &str, turn_id: &str| {
+        let hub = Arc::clone(&hub);
+        let ws = ws.clone();
+        let runner = runner.clone();
+        let sid = sid.to_string();
+        let turn_id = turn_id.to_string();
+        async move {
+            hub.create_loro_session_meta(
+                &ws,
+                &sid,
+                &BTreeMap::from([
+                    ("id".into(), json!(sid)),
+                    ("userId".into(), json!("u-1")),
+                    ("title".into(), json!("Native work task")),
+                ]),
+            )
+            .unwrap();
+            hub.mutate_loro_session_doc(
+                &ws,
+                &sid,
+                false,
+                &lody_ports::LoroSessionDocMutation::AppendUserTurn {
+                    turn_id: turn_id.clone(),
+                    user_id: "u-1".into(),
+                    author: None,
+                    status: "processing".into(),
+                    timestamp: "2026-12-23T00:00:00Z".into(),
+                    text: "run subagent".into(),
+                    items: None,
+                    input_config: json!({}),
+                },
+            )
+            .unwrap();
+            drop(
+                runner
+                    .handle_kernel_event(
+                        &ws,
+                        &sid,
+                        KernelEvent::SubmitInput {
+                            invocation: FrozenTurnInvocation {
+                                turn_id: turn_id.clone(),
+                                requester_user_id: "u-1".to_string(),
+                                prompt_text: "run subagent".to_string(),
+                                source: TurnSourceKind::Human,
+                                adapter_id: "claude".to_string(),
+                                mcp_selection_digest: "mcp".to_string(),
+                                signed_intent_verified: true,
+                                from_inbox: false,
+                            },
+                        },
+                    )
+                    .await,
+            );
+            drop(
+                runner
+                    .handle_kernel_event(
+                        &ws,
+                        &sid,
+                        KernelEvent::AgentPrepared {
+                            generation: Generation(1),
+                            agent: WarmAgentHandle {
+                                agent_instance_id: format!("w-{sid}"),
+                                adapter_id: "claude".to_string(),
+                                mcp_selection_digest: "mcp".to_string(),
+                                owner_user_id: "u-1".to_string(),
+                                advertises_session_activity: true,
+                            },
+                        },
+                    )
+                    .await,
+            );
+            drop(
+                runner
+                    .handle_kernel_event(
+                        &ws,
+                        &sid,
+                        KernelEvent::AgentOutputChunk {
+                            generation: Generation(1),
+                            text: "started".to_string(),
+                            observed_at_ms: 1_000,
+                        },
+                    )
+                    .await,
+            );
+            drop(
+                runner
+                    .handle_kernel_event(
+                        &ws,
+                        &sid,
+                        KernelEvent::AgentNativeActivityUpdated {
+                            generation: Generation(1),
+                            activity: NativeSessionActivity::Running,
+                        },
+                    )
+                    .await,
+            );
+            let actions = runner
+                .handle_kernel_event(
+                    &ws,
+                    &sid,
+                    KernelEvent::AgentPromptFinished {
+                        generation: Generation(1),
+                    },
+                )
+                .await;
+            let ctx = actions
+                .into_iter()
+                .find_map(|a| match a {
+                    KernelAction::BeginSettling {
+                        finalization_ctx, ..
+                    } => Some(finalization_ctx),
+                    _ => None,
+                })
+                .expect("BeginSettling action");
+            assert!(ctx.has_native_background_work);
+            let slot = runner.slot_for(&ws, &sid);
+            let sink = runner.history_sink_for(&ws, &sid, false);
+            runner
+                .run_settling(
+                    &ws,
+                    &sid,
+                    &turn_id,
+                    &format!("assistant-{turn_id}"),
+                    Generation(1),
+                    TurnTerminalReason::Completed,
+                    TurnOutcome::Completed,
+                    ctx,
+                    None,
+                    None,
+                    &slot,
+                    &sink,
+                    true,
+                )
+                .await;
+        }
+    };
+
+    // 1. Settled: notification held back while Running, fires Succeeded once Idle arrives.
+    drive_turn_to_settling("s-settle", "t-settle").await;
+    tokio::time::sleep(Duration::from_millis(30)).await;
+    assert!(
+        notifs.completed.lock().is_empty(),
+        "Succeeded notification must be held back while native agent work is still running"
+    );
+    drop(
+        runner
+            .handle_kernel_event(
+                &ws,
+                "s-settle",
+                KernelEvent::AgentNativeActivityUpdated {
+                    generation: Generation(1),
+                    activity: NativeSessionActivity::Idle,
+                },
+            )
+            .await,
+    );
+    for _ in 0..50 {
+        if !notifs.completed.lock().is_empty() {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+    assert_eq!(notifs.completed.lock().len(), 1);
+    assert_eq!(notifs.completed.lock()[0].session_id.0, "s-settle");
+    assert_eq!(
+        notifs.completed.lock()[0].outcome,
+        NotificationOutcome::Succeeded
+    );
+    notifs.completed.lock().clear();
+
+    // 2. Interrupted: process exits while Running -> fires Unknown and publishes lastMessageAt.
+    drive_turn_to_settling("s-interrupt", "t-interrupt").await;
+    tokio::time::sleep(Duration::from_millis(30)).await;
+    assert!(notifs.completed.lock().is_empty());
+    drop(
+        runner
+            .handle_kernel_event(
+                &ws,
+                "s-interrupt",
+                KernelEvent::NativeWorkProcessExited {
+                    generation: Generation(1),
+                    exit_code: Some(1),
+                },
+            )
+            .await,
+    );
+    for _ in 0..50 {
+        if !notifs.completed.lock().is_empty() {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+    assert_eq!(notifs.completed.lock().len(), 1);
+    assert_eq!(notifs.completed.lock()[0].session_id.0, "s-interrupt");
+    assert_eq!(
+        notifs.completed.lock()[0].outcome,
+        NotificationOutcome::Unknown
+    );
+    let meta_int = hub
+        .read_session_meta_fields_map(&ws, "s-interrupt")
+        .unwrap()
+        .expect("meta");
+    assert!(
+        meta_int.contains_key("lastMessageAt"),
+        "interrupted native work must still publish lastMessageAt"
+    );
+    notifs.completed.lock().clear();
+
+    // 3. Superseded: Stop arrives before native work settles -> no stale notification.
+    drive_turn_to_settling("s-supersede", "t-supersede").await;
+    tokio::time::sleep(Duration::from_millis(30)).await;
+    assert!(notifs.completed.lock().is_empty());
+    drop(
+        runner
+            .handle_kernel_event(
+                &ws,
+                "s-supersede",
+                KernelEvent::CancelRequested {
+                    target_turn_id: None,
+                    pause_inbox: false,
+                    marker: None,
+                },
+            )
+            .await,
+    );
+    drop(
+        runner
+            .handle_kernel_event(
+                &ws,
+                "s-supersede",
+                KernelEvent::NativeWorkProcessExited {
+                    generation: Generation(1),
+                    exit_code: Some(1),
+                },
+            )
+            .await,
+    );
+    tokio::time::sleep(Duration::from_millis(30)).await;
+    assert!(
+        notifs.completed.lock().is_empty(),
+        "superseded native work wait must not emit a stale notification"
     );
 }

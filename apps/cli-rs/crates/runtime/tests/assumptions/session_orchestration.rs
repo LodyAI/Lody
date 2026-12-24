@@ -1040,6 +1040,9 @@ async fn both_execution_paths_mount_only_the_current_turns_selected_mcp_servers(
                 custom_acp: None,
                 mcp_server_ids: selected.clone(),
                 prompt: "hello".to_owned(),
+                title: None,
+                mode_id: None,
+                model_id: None,
             },
         )
         .await
@@ -1248,6 +1251,7 @@ async fn permission_replies_stay_on_the_original_turn_and_tool_across_replay_and
                 tool_call_id: id.into(),
                 title: "Apply?".into(),
                 options: options.clone(),
+                meta: None,
             })
         };
         let answer = |assistant: &str, tool: &str, req: &str, choice: &str| {
@@ -1415,6 +1419,7 @@ async fn permission_replies_stay_on_the_original_turn_and_tool_across_replay_and
                 selected_option_id: Some("deny".into()),
                 cancelled: false,
                 notes: None,
+                meta: None,
             },
         };
         runtime
@@ -1486,6 +1491,9 @@ async fn cancel_replies_permission_cancelled_strictly_before_cancel_turn() {
                 adapter_id: "ok".to_string(),
                 custom_acp: None,
                 prompt: "run tool".to_string(),
+                title: None,
+                mode_id: None,
+                model_id: None,
             },
         )
         .await
@@ -1499,6 +1507,7 @@ async fn cancel_replies_permission_cancelled_strictly_before_cancel_turn() {
         tool_call_id: "tc_1".to_string(),
         title: "Execute?".to_string(),
         options: Vec::new(),
+        meta: None,
     });
 
     // Wait until phase becomes Running with waiting permission.
@@ -1599,6 +1608,9 @@ async fn permission_timeout_auto_cancels_via_configured_deadline_and_auto_resolv
                 adapter_id: "ok".to_string(),
                 custom_acp: None,
                 prompt: "ask".to_string(),
+                title: None,
+                mode_id: None,
+                model_id: None,
             },
         )
         .await
@@ -1618,6 +1630,7 @@ async fn permission_timeout_auto_cancels_via_configured_deadline_and_auto_resolv
             "optionId": "allow_once",
             "autoResolveAt": 1,
         })],
+        meta: None,
     });
     tokio::time::timeout(Duration::from_secs(2), notified)
         .await
@@ -1667,6 +1680,9 @@ async fn silent_no_output_records_failed_with_agent_no_output_notice() {
                 adapter_id: "ok".to_string(),
                 custom_acp: None,
                 prompt: "empty?".to_string(),
+                title: None,
+                mode_id: None,
+                model_id: None,
             },
         )
         .await
@@ -2049,6 +2065,7 @@ async fn loro_runner_handles_crash_recovery_silent_no_output_and_permission_canc
         tool_call_id: "tc_loro".to_string(),
         title: "Allow?".to_string(),
         options: Vec::new(),
+        meta: None,
     });
     tokio::time::timeout(Duration::from_secs(2), async {
         let mut rx = dp.meta_fields_notify.subscribe();
@@ -2136,6 +2153,9 @@ async fn blocking_steer_runs_off_worker_and_does_not_block_cancel_session() {
                 adapter_id: "ok".to_string(),
                 custom_acp: None,
                 prompt: "initial turn".to_string(),
+                title: None,
+                mode_id: None,
+                model_id: None,
             },
         )
         .await
@@ -2410,6 +2430,15 @@ async fn saved_custom_acp_launch_config_survives_reopen_through_first_turn_start
     let sid = SessionId("sess_custom_reopen".to_string());
 
     let hub = lody_engine::LoroEngineHub::open_dir(temp.path(), mid.clone()).expect("open hub");
+    // The first Machine Flock sync has completed.
+    lody_ports::DataPlaneSyncPort::mark_remote_room_bootstrapped(
+        &*hub,
+        &ws,
+        &lody_ports::DataPlaneRoom::FlockDoc {
+            flock_doc_id: format!("{}:mf:{}", ws.0, mid.0),
+        },
+    )
+    .expect("mark first sync");
     hub.configure_workspace_e2ee(&ws_e2ee, [1u8; 32], [2u8; 32], &[])
         .expect("configure e2ee workspace");
     let e2ee_list = hub
@@ -2508,7 +2537,7 @@ async fn saved_custom_acp_launch_config_survives_reopen_through_first_turn_start
     hub.suspend_storage().await.expect("suspend hub");
     drop(hub);
 
-    let reopened = lody_engine::LoroEngineHub::open_dir(temp.path(), mid).expect("reopen hub");
+    let reopened = reopen_hub(temp.path(), mid).await;
     let acp = Arc::new(RecordingAcpState::default());
     let (runtime, _, _) = build_recording_runtime(
         Arc::clone(&acp),
@@ -2624,6 +2653,15 @@ async fn unmigrated_private_only_turn_launches_and_migrated_empty_store_rejects_
         flock_doc_id: format!("{}:mf:{}", ws.0, mid.0),
     };
     let hub = lody_engine::LoroEngineHub::open_dir(temp.path(), mid.clone()).unwrap();
+    // The first Machine Flock sync has completed.
+    lody_ports::DataPlaneSyncPort::mark_remote_room_bootstrapped(
+        &*hub,
+        &ws,
+        &lody_ports::DataPlaneRoom::FlockDoc {
+            flock_doc_id: format!("{}:mf:{}", ws.0, mid.0),
+        },
+    )
+    .expect("mark first sync");
     assert_eq!(
         hub.control_machine_agents(&ws, json!({ "action": "list" }))
             .unwrap()["ok"],
@@ -2820,8 +2858,7 @@ async fn unmigrated_private_only_turn_launches_and_migrated_empty_store_rejects_
         .expect("suspend hub before reopen");
     drop(hub);
 
-    let reopened =
-        lody_engine::LoroEngineHub::open_dir(temp.path(), mid).expect("reopen hub after migrate");
+    let reopened = reopen_hub(temp.path(), mid).await;
     let acp_reopen = Arc::new(RecordingAcpState::default());
     let (runtime_reopen, _, _) = build_recording_runtime(
         Arc::clone(&acp_reopen),

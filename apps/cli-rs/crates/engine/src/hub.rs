@@ -1,6 +1,7 @@
 use crate::at_rest::AtRestKeyRegistry;
 use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD;
+use ed25519_dalek::SigningKey;
 use lody_ports::{
     DataPlanePushSink, DataPlaneRoom, EpochKeyMaterial, MachineId, PortError, PortErrorKind,
     PortResult, RemoteRoomConnectionSyncStatus, WorkspaceCatalogBaselineStatus, WorkspaceId,
@@ -190,7 +191,7 @@ pub struct LoroEngineHub {
     data_dir: Option<PathBuf>,
     machine_id: MachineId,
     session_peer_id: u64,
-    roost_writer_seed_b64: String,
+    roost_owner_b64: String,
     created_rooms: RwLock<BTreeSet<(String, RoomKind, String)>>,
     remote_sync_pending_rooms: RwLock<BTreeSet<(String, RoomKind, String)>>,
     remote_bootstrapped_rooms: RwLock<BTreeSet<(String, RoomKind, String)>>,
@@ -220,12 +221,17 @@ fn derive_session_peer_id(machine_id: &MachineId) -> u64 {
     u64::from_le_bytes(bytes).max(1)
 }
 
-fn derive_roost_writer_seed_b64(machine_id: &MachineId) -> String {
+/// This machine's public Roost owner ID (base64, 32 bytes).
+///
+/// Keeps the Ed25519 public key that wire v1 derived from the machine ID, so turns, `CreateOnce`
+/// receipts, and `state:` segments written before wire v2 still belong to this machine.
+fn derive_roost_owner_b64(machine_id: &MachineId) -> String {
     let mut hasher = Sha256::new();
     hasher.update(b"lody/roost-writer-seed/v1\0");
     hasher.update(machine_id.0.as_bytes());
-    let digest = hasher.finalize();
-    STANDARD.encode(digest)
+    let legacy_seed: [u8; 32] = hasher.finalize().into();
+    let owner = SigningKey::from_bytes(&legacy_seed).verifying_key();
+    STANDARD.encode(owner.to_bytes())
 }
 
 fn is_valid_namespace_name(raw: &str) -> bool {
@@ -352,7 +358,7 @@ impl LoroEngineHub {
         engine.set_max_idle_loaded_bytes(8 << 20);
         engine.set_max_loaded_bytes(16 << 20);
         let session_peer_id = derive_session_peer_id(&machine_id);
-        let roost_writer_seed_b64 = derive_roost_writer_seed_b64(&machine_id);
+        let roost_owner_b64 = derive_roost_owner_b64(&machine_id);
         Ok(Arc::new(Self {
             engine,
             keyring,
@@ -360,7 +366,7 @@ impl LoroEngineHub {
             data_dir: Some(root),
             machine_id,
             session_peer_id,
-            roost_writer_seed_b64,
+            roost_owner_b64,
             created_rooms: RwLock::new(BTreeSet::new()),
             remote_sync_pending_rooms: RwLock::new(BTreeSet::new()),
             remote_bootstrapped_rooms: RwLock::new(BTreeSet::new()),
@@ -384,7 +390,7 @@ impl LoroEngineHub {
         let protector: Arc<dyn ContentProtector> = keyring.clone();
         let engine = RepoEngine::new_in_memory_with_protector(Some(protector));
         let session_peer_id = derive_session_peer_id(&machine_id);
-        let roost_writer_seed_b64 = derive_roost_writer_seed_b64(&machine_id);
+        let roost_owner_b64 = derive_roost_owner_b64(&machine_id);
         Arc::new(Self {
             engine,
             keyring,
@@ -392,7 +398,7 @@ impl LoroEngineHub {
             data_dir: None,
             machine_id,
             session_peer_id,
-            roost_writer_seed_b64,
+            roost_owner_b64,
             created_rooms: RwLock::new(BTreeSet::new()),
             remote_sync_pending_rooms: RwLock::new(BTreeSet::new()),
             remote_bootstrapped_rooms: RwLock::new(BTreeSet::new()),
@@ -545,8 +551,8 @@ impl LoroEngineHub {
         ordered
     }
 
-    pub fn roost_writer_seed_b64(&self) -> &str {
-        &self.roost_writer_seed_b64
+    pub fn roost_owner_b64(&self) -> &str {
+        &self.roost_owner_b64
     }
 
     pub fn engine(&self) -> &Arc<RepoEngine> {
@@ -1212,6 +1218,23 @@ impl LoroEngineHub {
             }
             Err(err) => Err(map_v2_err(err)),
         }
+    }
+
+    pub fn delete_room(&self, workspace_id: &WorkspaceId, room: &RoomKey) -> PortResult<()> {
+        if room.kind == RoomKind::Meta {
+            return Err(PortError::new(
+                PortErrorKind::InvalidInput,
+                "refusing to delete Meta room",
+            ));
+        }
+        drop(self.execute(ClientRequest::DeleteRoom {
+            namespace: workspace_id.0.clone(),
+            room: room.clone(),
+        })?);
+        self.created_rooms
+            .write()
+            .remove(&(workspace_id.0.clone(), room.kind, room.id.clone()));
+        Ok(())
     }
 
     pub fn flock_get_optional(

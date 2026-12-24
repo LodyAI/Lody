@@ -842,6 +842,7 @@ impl LoroE2eeRuntimeEngine {
             // workspace unlocked=false, and fire the synchronous pre-logout hook (halting
             // session observers + purging decrypted caches & `local_owner_hex`).
             let logout_fence = LogoutFenceGuard::enter(self);
+            self.open_key_rounds.cancel_all();
             self.desktop_readers.write().clear();
             self.desktop_rpc_originals.write().clear();
             self.desktop_local_pairings.write().clear();
@@ -896,7 +897,7 @@ impl LoroE2eeRuntimeEngine {
             }
 
             // Step 2: Acquire the short-held async `seed_lock` fence (never held across network
-            // I/O because `roost_writer_seed_b64` resolves account outside the lock and checks
+            // I/O because `roost_writer_owner_b64` resolves account outside the lock and checks
             // `logout_gen` on entry).
             let _seed_guard = self.seed_lock.lock().await;
 

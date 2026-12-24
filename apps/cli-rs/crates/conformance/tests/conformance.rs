@@ -880,6 +880,28 @@ mod e2ee_sorbet_ipc_conformance {
             },
         )
         .expect("import seed flock");
+        // An encrypted workspace reads this machine's own agent configs from its private store,
+        // not from the synced Machine Flock.
+        let saved = DataPlaneSyncPort::control_machine_agents_with_capabilities(
+            hub.as_ref(),
+            &workspace_id,
+            json!({
+                "action": "save",
+                "operationId": "00000000-0000-4000-8000-000000000001",
+                "expectedRevision": null,
+                "config": {
+                    "id": "cfg-conf-1",
+                    "machineId": machine_id.0,
+                    "cliType": "builtin",
+                    "agentType": "sorbet",
+                    "name": "Sorbet",
+                    "env": {},
+                },
+            }),
+            &["machineAgentConfig"],
+        )
+        .expect("save sorbet config");
+        assert_eq!(saved["ok"], true, "{saved}");
 
         let sorbet = Arc::new(ConfSorbetControl::default());
         let clock = Arc::new(VirtualClock::new(1_760_000_000_000));

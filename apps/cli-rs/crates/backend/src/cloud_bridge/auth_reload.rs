@@ -13,6 +13,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Weak};
 
 pub(super) type RemoteRestartHook = Arc<dyn Fn() + Send + Sync>;
+pub type AuthRevokedHook = Arc<dyn Fn(String) + Send + Sync>;
 pub type PrepareManagedUpgradeHook =
     Arc<dyn Fn(super::daemon_upgrade::PreparedManagedUpgrade) -> Result<(), String> + Send + Sync>;
 pub type ReadDaemonUpdateStatusHook =
@@ -23,6 +24,7 @@ pub type RecordUpgradePhaseHook =
 pub(super) struct RemoteLifecycleState {
     pub launch_mode: String,
     pub on_restart: Option<RemoteRestartHook>,
+    pub on_auth_revoked: Option<AuthRevokedHook>,
     pub pending_restart: Arc<AtomicBool>,
     pub automation: super::automation_rpc::RemoteAutomationState,
     pub prepare_upgrade: Option<PrepareManagedUpgradeHook>,
@@ -39,6 +41,7 @@ impl Default for RemoteLifecycleState {
         Self {
             launch_mode: "unknown".to_string(),
             on_restart: None,
+            on_auth_revoked: None,
             pending_restart: Arc::new(AtomicBool::new(false)),
             automation: super::automation_rpc::RemoteAutomationState::default(),
             prepare_upgrade: None,
@@ -73,6 +76,14 @@ pub(super) struct CloudSessionRuntime {
 }
 
 impl CloudSessionRuntime {
+    pub(super) fn notify_auth_revoked(&self) {
+        let hook = self.remote_lifecycle.read().on_auth_revoked.clone();
+        if let Some(cb) = hook {
+            let rejected_token = self.cfg.read().credentials.token.clone();
+            cb(rejected_token);
+        }
+    }
+
     #[cfg(test)]
     pub(super) fn new(
         convex: Arc<ConvexAsyncClient>,
@@ -573,6 +584,15 @@ impl CloudCoordinator {
         &self,
         workspace_id: &str,
     ) -> PortResult<()> {
+        let provider = self.e2ee_provider.read().clone();
+        if let Some(provider) = provider
+            && provider.workspace_stream_mode(workspace_id)
+                == crate::cloud_link::WorkspaceStreamMode::Encrypted
+        {
+            return provider
+                .verify_machine_registration(workspace_id, &self.ctx.machine_id)
+                .await;
+        }
         let convex = self.current_convex();
         match self
             .register_machine_with_context(&convex, workspace_id)
@@ -713,6 +733,7 @@ impl CloudCoordinator {
                                     error = %retry_err,
                                     "cloud catalog refresh refused; stopping catalog discovery"
                                 );
+                                self.session.notify_auth_revoked();
                                 CatalogRefreshStep::StopRevoked
                             }
                             Ok(Err(retry_err)) if retry_err.kind == PortErrorKind::Forbidden => {
@@ -760,6 +781,7 @@ impl CloudCoordinator {
                                 error = %err,
                                 "cloud catalog refresh refused; stopping catalog discovery"
                             );
+                            self.session.notify_auth_revoked();
                             CatalogRefreshStep::StopRevoked
                         } else {
                             lody_telemetry::tracing::warn!(
@@ -799,6 +821,19 @@ impl CloudCoordinator {
         }
     }
 
+    pub(super) fn handle_auth_revoked(&self) {
+        let active_workspace_ids: Vec<String> = {
+            let mut ids: std::collections::BTreeSet<String> =
+                self.workspace_links.lock().keys().cloned().collect();
+            ids.extend(self.known_cloud_workspaces.lock().keys().cloned());
+            ids.into_iter().collect()
+        };
+        for workspace_id in active_workspace_ids {
+            self.remove_workspace(&workspace_id);
+            self.notify_workspace_access_revoked(&workspace_id);
+        }
+    }
+
     pub(super) async fn refresh_catalog_loop(self: &Arc<Self>) {
         let mut ticker = tokio::time::interval(std::time::Duration::from_secs(60));
         ticker.tick().await;
@@ -807,6 +842,9 @@ impl CloudCoordinator {
             &[&self.ctx.machine_id],
         ));
         let mut consecutive_unauthorized = 0u32;
+        let mut outage_tracker = super::recovery::ControlPlaneOutageTracker::new(
+            self.ctx.clock.now_monotonic_ms().as_u64(),
+        );
         let mut catalog_rx = self.catalog_wakeup_tx.subscribe();
         let mut needs_initial_catchup = self.ctx.bootstrap.workspaces.is_empty();
         if needs_initial_catchup {
@@ -838,30 +876,35 @@ impl CloudCoordinator {
             {
                 CatalogRefreshStep::Ok => {
                     needs_initial_catchup = false;
+                    outage_tracker.on_catalog_ok(self.ctx.clock.now_monotonic_ms().as_u64());
                     backoff = StreamBackoff::new(StreamBackoff::seed_for(
                         0x4341_5441_4C4F_4752,
                         &[&self.ctx.machine_id],
                     ));
                 }
-                CatalogRefreshStep::StopRevoked => loop {
-                    tokio::select! {
-                        _ = self.root_cancel.cancelled() => return,
-                        changed = catalog_rx.changed() => {
-                            if changed.is_err() {
-                                return;
-                            }
-                            if !self.auth_revoked.load(Ordering::SeqCst) {
-                                consecutive_unauthorized = 0;
-                                backoff = StreamBackoff::new(StreamBackoff::seed_for(
-                                    0x4341_5441_4C4F_4752,
-                                    &[&self.ctx.machine_id],
-                                ));
-                                break;
+                CatalogRefreshStep::StopRevoked => {
+                    self.handle_auth_revoked();
+                    loop {
+                        tokio::select! {
+                            _ = self.root_cancel.cancelled() => return,
+                            changed = catalog_rx.changed() => {
+                                if changed.is_err() {
+                                    return;
+                                }
+                                if !self.auth_revoked.load(Ordering::SeqCst) {
+                                    consecutive_unauthorized = 0;
+                                    backoff = StreamBackoff::new(StreamBackoff::seed_for(
+                                        0x4341_5441_4C4F_4752,
+                                        &[&self.ctx.machine_id],
+                                    ));
+                                    break;
+                                }
                             }
                         }
                     }
-                },
+                }
                 CatalogRefreshStep::Retry { retry_after_ms } => {
+                    self.enforce_control_plane_outage(&mut outage_tracker);
                     let now_mono = self.ctx.clock.now_monotonic_ms().as_u64();
                     let delay = backoff.on_connection_closed(None, now_mono, retry_after_ms);
                     if !delay.is_zero() {

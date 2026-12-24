@@ -251,6 +251,12 @@ pub enum AppCommand {
         #[serde(default)]
         mcp_server_ids: Vec<String>,
         prompt: String,
+        #[serde(default)]
+        title: Option<String>,
+        #[serde(default)]
+        mode_id: Option<String>,
+        #[serde(default)]
+        model_id: Option<String>,
     },
     SendChat {
         workspace_id: WorkspaceId,
@@ -318,6 +324,9 @@ pub enum AppCommand {
     ArchiveSession {
         workspace_id: WorkspaceId,
         session_id: SessionId,
+    },
+    DeliverSessionInbox {
+        req: SessionInboxDeliverRequest,
     },
     ProposeSchedule {
         workspace_id: WorkspaceId,
@@ -492,7 +501,8 @@ impl AppCommand {
             | Self::TerminalInput { .. }
             | Self::TerminalResize { .. }
             | Self::TerminalClose { .. }
-            | Self::TerminalCloseSession { .. } => None,
+            | Self::TerminalCloseSession { .. }
+            | Self::DeliverSessionInbox { .. } => None,
         }
     }
 
@@ -526,23 +536,6 @@ impl AppCommand {
                 | Self::WithdrawQueuedInput { .. }
                 | Self::ReportPreviewCandidate { .. }
         )
-    }
-
-    pub fn is_new_remote_dispatch(&self, caller: &VerifiedPrincipal) -> bool {
-        caller.is_remote()
-            && matches!(
-                self,
-                Self::CreateSession { .. }
-                    | Self::SendChat { .. }
-                    | Self::SteerTurn { .. }
-                    | Self::McpSessionCreate { .. }
-                    | Self::McpSessionChat { .. }
-                    | Self::ProposeSchedule { .. }
-                    | Self::ProposeScheduleEdit { .. }
-                    | Self::AutomationRegister { .. }
-                    | Self::AutomationRun { .. }
-                    | Self::AutomationConfigure { .. }
-            )
     }
 }
 
@@ -815,6 +808,51 @@ pub struct AttachedWorkspaceView {
     pub active_session_count: usize,
 }
 
+/// Optional provenance metadata attached to an external `/session-inbox-deliver` message.
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SessionInboxDeliverMetadata {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub label: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub artifact: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub event_type: Option<String>,
+}
+
+/// Request payload for `POST /session-inbox-deliver`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SessionInboxDeliverRequest {
+    pub source: String,
+    pub session_id: SessionId,
+    pub message: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub dedupe_key: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub metadata: Option<SessionInboxDeliverMetadata>,
+}
+
+/// Wire-compatible response for `POST /session-inbox-deliver`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "status", rename_all = "snake_case")]
+pub enum SessionInboxDeliverOutcome {
+    Queued {
+        #[serde(rename = "sessionId")]
+        session_id: String,
+        #[serde(rename = "userTurnId")]
+        user_turn_id: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        deduplicated: Option<bool>,
+    },
+    Retry {
+        reason: String,
+    },
+    Unsubscribe {
+        reason: String,
+    },
+}
+
 /// Projects registered on this machine in a single visible workspace.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct WorkspaceProjects {
@@ -894,6 +932,7 @@ pub enum AppResponse {
     SessionArchived {
         session_id: SessionId,
     },
+    SessionInboxDelivered(SessionInboxDeliverOutcome),
     SessionsListed {
         sessions: Vec<SessionMetaSnapshot>,
     },
@@ -1008,11 +1047,7 @@ impl SessionSteerRpcOutcome {
     }
 }
 
-pub fn enforce_command_policy(
-    caller: &VerifiedPrincipal,
-    cmd: &AppCommand,
-    entitlement: Option<&EntitlementStatus>,
-) -> PortResult<()> {
+pub fn enforce_command_policy(caller: &VerifiedPrincipal, cmd: &AppCommand) -> PortResult<()> {
     if cmd.requires_local_host_authority() && !caller.has_local_host_authority() {
         return Err(PortError::new(
             PortErrorKind::Forbidden,
@@ -1136,12 +1171,6 @@ pub fn enforce_command_policy(
             }
             _ => {}
         }
-    }
-
-    if cmd.is_new_remote_dispatch(caller)
-        && let Some(EntitlementStatus::ExpiredReadOnly { reason }) = entitlement
-    {
-        return Err(PortError::entitlement_read_only(reason.clone()));
     }
 
     Ok(())
@@ -1420,6 +1449,15 @@ pub trait ApplicationService: Send + Sync {
         Err(PortError::capability_unavailable("machineRpcProxy"))
     }
     fn refresh_local_project_git_metadata(&self) {}
+    /// Returns a formatted unread completed-operation notice for MCP tool replies, if any.
+    fn mcp_unread_inbox_notice(
+        &self,
+        _caller: &VerifiedPrincipal,
+        _workspace_id: &WorkspaceId,
+        _session_id: &SessionId,
+    ) -> Option<String> {
+        None
+    }
     /// Workspace RPCs are restricted to approved builtin launch settings.
     fn cloud_provider_check(
         &self,
@@ -1458,8 +1496,34 @@ pub trait ApplicationService: Send + Sync {
     ) -> PortResult<AcpAuthenticateOutcome> {
         Err(PortError::capability_unavailable("acpAuthentication"))
     }
+    fn refresh_provider_rate_limits(
+        &self,
+        _caller: &VerifiedPrincipal,
+        _workspace_id: &WorkspaceId,
+        _config_id: &str,
+    ) -> PortResult<bool> {
+        Ok(false)
+    }
     fn set_data_plane_push_sink(&self, _sink: Arc<dyn DataPlanePushSink>) {}
     fn set_remote_sync_handle(&self, _handle: Arc<dyn RemoteSyncHandle>) {}
+    fn mcp_list_tools(
+        &self,
+        _caller: &VerifiedPrincipal,
+        _workspace_id: &WorkspaceId,
+        _requester_user_id: Option<&UserId>,
+        _params: &Value,
+    ) -> PortResult<Value> {
+        Err(PortError::capability_unavailable("mcpToolDiscovery"))
+    }
+    fn mcp_authentication(
+        &self,
+        _caller: &VerifiedPrincipal,
+        _workspace_id: &WorkspaceId,
+        _requester_user_id: &UserId,
+        _params: &Value,
+    ) -> PortResult<Value> {
+        Err(PortError::capability_unavailable("mcpLocalAuthentication"))
+    }
     fn cloud_diagnostics(&self) -> Option<RemoteCloudDiagnostics> {
         None
     }
@@ -1717,6 +1781,11 @@ pub trait ApplicationService: Send + Sync {
             "session control unavailable",
         ))
     }
+
+    /// Cancels every active running turn in `workspace_id` while preserving pending input
+    /// (called when remote workspace access or account authentication is revoked).
+    fn cancel_active_turns_for_workspace(&self, _workspace_id: &WorkspaceId) {}
+
     fn has_web_preview(&self) -> bool {
         false
     }

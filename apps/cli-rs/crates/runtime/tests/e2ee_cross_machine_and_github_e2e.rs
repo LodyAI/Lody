@@ -873,6 +873,9 @@ async fn activate_invoker_session(runtime: &DaemonRuntime, ws: &WorkspaceId, use
                 custom_acp: None,
                 mcp_server_ids: Vec::new(),
                 prompt: "Seed invoker turn".to_string(),
+                title: None,
+                mode_id: None,
+                model_id: None,
             },
         )
         .await
@@ -1944,19 +1947,35 @@ async fn e2ee_cross_machine_mcp_dispatch_and_fail_closed_security_boundaries() {
     let ledger = lb.view();
     let genesis = ledger.genesis();
 
+    let caller_machine_dev_id = owner_machine.key_set.device_id;
+    let caller_generation = hex::encode(
+        ledger
+            .historical_device(&caller_machine_dev_id)
+            .and_then(|d| d.generation_id)
+            .unwrap_or(caller_machine_dev_id),
+    );
+    let caller_sharing_head = sign_team_sharing_head(
+        &ws,
+        genesis,
+        &caller_mid,
+        &owner,
+        &hex::encode(owner_membership),
+        &caller_generation,
+        1_760_000_000_000,
+    );
     let caller_source = Arc::new(MockLedgerSource {
         snapshot: RwLock::new(Some(VerifiedLedgerSnapshot {
             ledger: ledger.clone(),
             lifecycle: VerifiedWorkspaceLifecycle::Ready,
         })),
         machine_device: owner_machine,
-        head_reply: RwLock::new(None),
+        head_reply: RwLock::new(Some(caller_sharing_head)),
     });
     let caller_trust: Arc<dyn E2eeWorkspaceTrustPort> = Arc::new(LedgerE2eeWorkspaceTrust::new(
         caller_mid.clone(),
         Arc::clone(&caller_source) as Arc<dyn VerifiedLedgerSnapshotSource>,
         Arc::clone(&caller_source) as Arc<dyn MachineKeyProvider>,
-        None,
+        Some(Arc::clone(&caller_source) as Arc<dyn MachineSharingReadPort>),
     ));
 
     let remote_generation = hex::encode(
@@ -2034,6 +2053,63 @@ async fn e2ee_cross_machine_mcp_dispatch_and_fail_closed_security_boundaries() {
 
     let principal = caller_principal_ws(&ws, owner_uid_str);
     activate_invoker_session(&caller_runtime, &ws, owner_uid_str).await;
+    let seed_invoker_cfg = json!({
+        "prompt": "Seed invoker turn",
+        "cliType": "builtin",
+        "agentType": "claude"
+    });
+    let seed_invoker_digest: [u8; 32] = Sha256::digest(
+        lody_core::turn_execution_content(&seed_invoker_cfg, None, None)
+            .expect("invoker content")
+            .as_bytes(),
+    )
+    .into();
+    let seed_invoker_intent = sign_intent(
+        &owner,
+        &ExecutionIntentSubject {
+            kind: IntentKind::MemberMessage,
+            genesis,
+            workspace_id: ws.0.clone(),
+            target_machine_id: caller_mid.0.clone(),
+            scope: "invoker-1".to_string(),
+            message_id: "seed-turn-1".to_string(),
+            content_digest: seed_invoker_digest,
+            ledger_position: ledger.position(),
+            ledger_head: ledger.head(),
+        },
+    );
+    caller_hub
+        .create_loro_session_meta(
+            &ws,
+            "invoker-1",
+            &BTreeMap::from([
+                ("id".into(), json!("invoker-1")),
+                ("machineId".into(), json!(caller_mid.0)),
+                ("userId".into(), json!(owner_uid_str)),
+                ("agentConfigId".into(), json!("cfg-1")),
+                ("historyBackend".into(), json!("loro")),
+            ]),
+        )
+        .unwrap();
+    caller_hub
+        .mutate_loro_session_doc(
+            &ws,
+            "invoker-1",
+            false,
+            &lody_ports::LoroSessionDocMutation::AppendSignedUserTurn {
+                turn_id: "seed-turn-1".into(),
+                user_id: owner_uid_str.into(),
+                author: None,
+                status: "handled".into(),
+                text: "Seed invoker turn".into(),
+                items: None,
+                input_config: seed_invoker_cfg,
+                timestamp: "2026-01-01T00:00:00.000Z".into(),
+                e2ee_intent: Some(seed_invoker_intent),
+                derived_from: None,
+            },
+        )
+        .unwrap();
 
     // 1. Unlocked, LedgerE2eeWorkspaceTrust-verified E2EE cross-machine create, chat, steer, and cancel SUCCEED!
     let created = extract_json_payload(
@@ -2086,6 +2162,34 @@ async fn e2ee_cross_machine_mcp_dispatch_and_fail_closed_security_boundaries() {
             .unwrap()
             .is_some()
     );
+    // Verify Machine A signed the cross-machine turn for Machine B with MachineDerived and no derivedFrom,
+    // and Machine B's trust verifier accepts it.
+    let remote_entries = remote_hub
+        .read_loro_session_history_entries(&ws, &remote_sid)
+        .unwrap();
+    let remote_user_turn = remote_entries
+        .iter()
+        .find(|e| e["role"] == "user")
+        .expect("remote created session must have a user turn");
+    assert!(
+        remote_user_turn.get("derivedFrom").is_none() || remote_user_turn["derivedFrom"].is_null(),
+        "owner cross-machine delegation must omit derivedFrom"
+    );
+    let remote_tid = remote_user_turn["id"].as_str().expect("remote turn id");
+    let verified_remote = lody_runtime::verify_stored_turn_intent(
+        remote_trust.as_ref(),
+        &ws,
+        genesis,
+        &remote_mid,
+        &remote_sid,
+        remote_tid,
+        remote_user_turn,
+        false,
+    )
+    .expect("remote verify stored turn")
+    .expect("Machine B must verify Machine A's MachineDerived signature");
+    assert_eq!(verified_remote.kind, IntentKind::MachineDerived);
+    assert_eq!(verified_remote.device.device_id, caller_machine_dev_id);
 
     let make_chat = |op_id: &str, mode: Option<&str>| McpChatRequest {
         workspace_id: ws.clone(),
@@ -2387,6 +2491,100 @@ async fn e2ee_cross_machine_mcp_dispatch_and_fail_closed_security_boundaries() {
         control
     );
     caller_runtime.set_e2ee_remote_control_enabled(true);
+
+    // 3b. Member-rooted cross-machine delegation from Machine A -> Machine B MUST be refused
+    // even when the member's signed turn sits inside the owner's own session (`invoker-1`).
+    let member_drive_cfg = json!({
+        "prompt": "member driving turn in shared session",
+        "cliType": "builtin",
+        "agentType": "claude"
+    });
+    let member_drive_digest: [u8; 32] = Sha256::digest(
+        lody_core::turn_execution_content(&member_drive_cfg, None, None)
+            .expect("member content")
+            .as_bytes(),
+    )
+    .into();
+    let member_drive_intent = sign_intent(
+        &member_dev,
+        &ExecutionIntentSubject {
+            kind: IntentKind::MemberMessage,
+            genesis,
+            workspace_id: ws.0.clone(),
+            target_machine_id: "machine-caller".to_string(),
+            scope: "invoker-1".to_string(),
+            message_id: "member-drive-1".to_string(),
+            content_digest: member_drive_digest,
+            ledger_position: ledger.position(),
+            ledger_head: ledger.head(),
+        },
+    );
+    caller_hub
+        .mutate_loro_session_doc(
+            &ws,
+            "invoker-1",
+            false,
+            &lody_ports::LoroSessionDocMutation::AppendSignedUserTurn {
+                turn_id: "member-drive-1".into(),
+                user_id: member_uid_str.into(),
+                author: None,
+                status: "handled".into(),
+                text: "member driving turn in shared session".into(),
+                items: None,
+                input_config: member_drive_cfg,
+                timestamp: "2026-01-01T00:00:01.000Z".into(),
+                e2ee_intent: Some(member_drive_intent),
+                derived_from: None,
+            },
+        )
+        .unwrap();
+    let (member_root_code, member_root_msg, _) = extract_err_code(
+        caller_runtime
+            .execute_async(
+                &principal,
+                AppCommand::McpSessionCreate {
+                    req: McpCreateRequest {
+                        workspace_id: ws.clone(),
+                        invoking_session_id: SessionId("invoker-1".into()),
+                        operation_id: Some("op-e2ee-member-root-xmachine-refused".into()),
+                        prompt: Some("member-rooted must not delegate A->B".into()),
+                        resume: None,
+                        standalone: None,
+                        parent_conversation_id: None,
+                        use_current_session_as_parent: None,
+                        work_context: Some(json!({ "kind": "chat" })),
+                        agent_config_id: Some("cfg-1".into()),
+                        agent_role_id: None,
+                        agent_role_machine_id: None,
+                        title: None,
+                        machine_id: Some("machine-remote".into()),
+                        delivery_mode: None,
+                        mode_id: None,
+                        model_id: None,
+                        config_option_values: None,
+                        mcp_server_ids: None,
+                        deadline_seconds: None,
+                        attachments: None,
+                        items: None,
+                        defaults: None,
+                        wait: None,
+                        session_id: None,
+                        adapter_id: None,
+                        source_turn_id: Some("member-drive-1".into()),
+                    },
+                },
+            )
+            .await
+            .unwrap(),
+    );
+    assert_eq!(
+        member_root_code, "SESSION_PERMISSION_DENIED",
+        "expected SESSION_PERMISSION_DENIED for unsupported cross-machine member delegation, got {member_root_code}: {member_root_msg}"
+    );
+    assert!(
+        member_root_msg.contains("e2ee_derivation_cross_machine_unsupported"),
+        "member-rooted A->B delegation must fail with e2ee_derivation_cross_machine_unsupported, got: {member_root_msg}"
+    );
 
     // 4. Target daemon `E2eeRemoteRpcGateway` + `RealtimeJournal` + `MemberDerivationQuota`:
     // enforce ExecutionIntentV2 signature verification, revoked device denial, and non-Owner 20-cap!

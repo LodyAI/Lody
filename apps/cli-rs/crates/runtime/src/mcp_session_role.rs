@@ -1,9 +1,12 @@
 use crate::DaemonRuntime;
+use crate::app_service::git_hosts::protocol::normalize_repo_path_segments;
+use crate::app_service::git_hosts::types::{DEFAULT_GITLAB_BASE_URL, normalize_git_host_base_url};
 use crate::mcp_catalog_helpers::{ParsedAgentRole, ParsedRoleTarget, resolve_agent_role_selector};
 use crate::text::non_empty_trimmed_owned;
 use lody_app::{McpCreateRequest, McpStructuredError};
+use lody_ports::backend::GithubRepository;
 use lody_ports::{DataPlaneSyncPort, PortError, PortResult, UserId, WorkspaceId};
-use serde_json::{Value, json};
+use serde_json::{Map, Value, json};
 use std::collections::{BTreeMap, BTreeSet};
 
 use super::{canonicalize_json, err_struct};
@@ -252,4 +255,314 @@ pub(super) fn resolve_mcp_session_create_role(
         prompt_prefix: role.prompt_prefix,
         target,
     })))
+}
+
+const GIT_HOST_CONTROL_MR_PROTOCOL_VERSION: u64 = 2;
+
+pub(crate) fn check_remote_gitlab_capability(
+    caps: Option<&Map<String, Value>>,
+    target_machine_id: &str,
+) -> Result<(), McpStructuredError> {
+    let version = caps
+        .and_then(|c| c.get("gitHostControl"))
+        .and_then(Value::as_u64)
+        .unwrap_or(0);
+    if version < GIT_HOST_CONTROL_MR_PROTOCOL_VERSION {
+        return Err(err_struct(
+            "UNSUPPORTED",
+            format!(
+                "Target machine {target_machine_id} does not support managed GitLab worktrees (update Lody on that machine)."
+            ),
+            false,
+        ));
+    }
+    Ok(())
+}
+
+pub(crate) fn resolve_gitlab_project(
+    context: &Map<String, Value>,
+) -> Result<Value, McpStructuredError> {
+    let invalid = || {
+        err_struct(
+            "INVALID_INPUT",
+            "Invalid GitLab repository reference: expected a valid repo path (e.g. group/repo), optional http(s) baseUrl, and optional base branch.",
+            false,
+        )
+    };
+    if context.get("kind").and_then(Value::as_str) != Some("gitlab")
+        || context
+            .keys()
+            .any(|k| !matches!(k.as_str(), "kind" | "repo" | "baseUrl" | "branch"))
+    {
+        return Err(invalid());
+    }
+    let repo_segments = context
+        .get("repo")
+        .and_then(Value::as_str)
+        .and_then(normalize_repo_path_segments)
+        .ok_or_else(invalid)?;
+    let base_url = match context.get("baseUrl") {
+        None | Some(Value::Null) => DEFAULT_GITLAB_BASE_URL.to_string(),
+        Some(Value::String(s)) => normalize_git_host_base_url(s).ok_or_else(invalid)?,
+        Some(_) => return Err(invalid()),
+    };
+    let branch = match context.get("branch") {
+        None | Some(Value::Null) => "main",
+        Some(Value::String(s))
+            if !s.trim().is_empty()
+                && !s.trim().starts_with('-')
+                && !s.contains(['\0', '\r', '\n']) =>
+        {
+            s.trim()
+        }
+        Some(_) => return Err(invalid()),
+    };
+    Ok(json!({
+        "kind": "gitlab",
+        "remoteRepo": {
+            "provider": "gitlab",
+            "baseUrl": base_url,
+            "repoPath": repo_segments.join("/"),
+        },
+        "branch": branch,
+    }))
+}
+
+fn summarize_managed_remote_project(project: &Value) -> Option<Value> {
+    let obj = project.as_object()?;
+    let branch = non_empty_trimmed_owned(obj.get("branch").and_then(Value::as_str));
+    match obj.get("kind").and_then(Value::as_str)? {
+        "github" => {
+            let repo = non_empty_trimmed_owned(obj.get("repoFullName").and_then(Value::as_str))?;
+            let mut out = Map::from_iter([
+                ("kind".to_string(), json!("github")),
+                ("repo".to_string(), json!(repo)),
+            ]);
+            if let Some(b) = branch {
+                out.insert("branch".to_string(), json!(b));
+            }
+            Some(Value::Object(out))
+        }
+        "gitlab" => {
+            let remote = obj.get("remoteRepo")?.as_object()?;
+            let repo = non_empty_trimmed_owned(remote.get("repoPath").and_then(Value::as_str))?;
+            let base_url = non_empty_trimmed_owned(remote.get("baseUrl").and_then(Value::as_str))?;
+            let mut out = Map::from_iter([
+                ("kind".to_string(), json!("gitlab")),
+                ("repo".to_string(), json!(repo)),
+                ("baseUrl".to_string(), json!(base_url)),
+            ]);
+            if let Some(b) = branch {
+                out.insert("branch".to_string(), json!(b));
+            }
+            Some(Value::Object(out))
+        }
+        _ => None,
+    }
+}
+
+fn linked_github_repo_from_local_project(project: &Value) -> Option<String> {
+    let obj = project.as_object()?;
+    if obj.get("kind").and_then(Value::as_str) != Some("local") {
+        return None;
+    }
+    if let Some(repo) = obj
+        .get("githubRepoFullName")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| GithubRepository::valid_full_name(s))
+    {
+        return Some(repo.to_string());
+    }
+    let remote = obj.get("remoteRepo")?.as_object()?;
+    if remote.get("provider").and_then(Value::as_str) != Some("github") {
+        return None;
+    }
+    remote
+        .get("repoPath")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| GithubRepository::valid_full_name(s))
+        .map(ToOwned::to_owned)
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(super) async fn apply_role_work_context_inheritance(
+    runtime: &DaemonRuntime,
+    workspace_id: &WorkspaceId,
+    requester_uid: &UserId,
+    invoking_machine_id: &str,
+    invoking_raw_project: Option<&Value>,
+    target_machine_id: &str,
+    explicit_use_current_session_as_parent: Option<bool>,
+    explicit_work_context: Option<&Value>,
+    standalone: bool,
+    has_parent_conversation_id: bool,
+) -> (Option<Value>, Option<bool>) {
+    if explicit_work_context.is_some() || explicit_use_current_session_as_parent == Some(true) {
+        return (None, explicit_use_current_session_as_parent);
+    }
+    let Some(project) = invoking_raw_project else {
+        return (None, explicit_use_current_session_as_parent);
+    };
+    if let Some(remote_wc) = summarize_managed_remote_project(project) {
+        return (Some(remote_wc), explicit_use_current_session_as_parent);
+    }
+    if project.get("kind").and_then(Value::as_str) == Some("local") {
+        if target_machine_id == invoking_machine_id
+            && explicit_use_current_session_as_parent.is_none()
+            && !standalone
+            && !has_parent_conversation_id
+        {
+            return (None, Some(true));
+        }
+        if target_machine_id != invoking_machine_id
+            && let Some(linked) = linked_github_repo_from_local_project(project)
+            && let Ok(repos) = runtime
+                .github_repositories(workspace_id, requester_uid, Some(&linked), None)
+                .await
+            && let Some(matched) = repos
+                .into_iter()
+                .find(|r| r.full_name.eq_ignore_ascii_case(&linked))
+        {
+            return (
+                Some(json!({ "kind": "github", "repo": matched.full_name })),
+                explicit_use_current_session_as_parent,
+            );
+        }
+    }
+    (None, explicit_use_current_session_as_parent)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn resolve_gitlab_project_normalizes_defaults_and_rejects_invalid_inputs() {
+        let def = resolve_gitlab_project(
+            json!({ "kind": "gitlab", "repo": "group/sub/app.git" })
+                .as_object()
+                .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(
+            def,
+            json!({
+                "kind": "gitlab",
+                "remoteRepo": {
+                    "provider": "gitlab",
+                    "baseUrl": "https://gitlab.com",
+                    "repoPath": "group/sub/app",
+                },
+                "branch": "main",
+            })
+        );
+
+        let custom = resolve_gitlab_project(
+            json!({
+                "kind": "gitlab",
+                "repo": "/team/api.git/",
+                "baseUrl": "https://git.corp.example:8443/gitlab/",
+                "branch": "release/2.0",
+            })
+            .as_object()
+            .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(
+            custom,
+            json!({
+                "kind": "gitlab",
+                "remoteRepo": {
+                    "provider": "gitlab",
+                    "baseUrl": "https://git.corp.example:8443/gitlab",
+                    "repoPath": "team/api",
+                },
+                "branch": "release/2.0",
+            })
+        );
+
+        for bad in [
+            json!({ "kind": "gitlab", "repo": "single" }),
+            json!({ "kind": "gitlab", "repo": "org/repo", "baseUrl": "ftp://git.example" }),
+            json!({ "kind": "gitlab", "repo": "org/repo", "branch": "-bad" }),
+            json!({ "kind": "gitlab", "repo": "org/repo", "extra": true }),
+        ] {
+            let err = resolve_gitlab_project(bad.as_object().unwrap()).unwrap_err();
+            assert_eq!(err.code, "INVALID_INPUT", "expected rejection for {bad}");
+        }
+    }
+
+    #[test]
+    fn check_remote_gitlab_capability_requires_v2() {
+        assert!(check_remote_gitlab_capability(None, "m-2").is_err());
+        let v1 = json!({ "gitHostControl": 1 });
+        assert!(check_remote_gitlab_capability(v1.as_object(), "m-2").is_err());
+        let v2 = json!({ "gitHostControl": 2 });
+        assert!(check_remote_gitlab_capability(v2.as_object(), "m-2").is_ok());
+    }
+
+    #[test]
+    fn role_project_helpers_match_ts_rules() {
+        let gh = json!({ "kind": "github", "repoFullName": "Org/Repo", "branch": "dev" });
+        assert_eq!(
+            summarize_managed_remote_project(&gh),
+            Some(json!({ "kind": "github", "repo": "Org/Repo", "branch": "dev" }))
+        );
+        let gl = json!({
+            "kind": "gitlab",
+            "remoteRepo": {
+                "provider": "gitlab",
+                "baseUrl": "https://git.example.com",
+                "repoPath": "team/sub/svc",
+            },
+            "branch": "main",
+        });
+        assert_eq!(
+            summarize_managed_remote_project(&gl),
+            Some(json!({
+                "kind": "gitlab",
+                "repo": "team/sub/svc",
+                "baseUrl": "https://git.example.com",
+                "branch": "main",
+            }))
+        );
+        let local_linked = json!({
+            "kind": "local",
+            "localProjectId": "p1",
+            "githubRepoFullName": "Org/Linked",
+        });
+        assert_eq!(summarize_managed_remote_project(&local_linked), None);
+        assert_eq!(
+            linked_github_repo_from_local_project(&local_linked).as_deref(),
+            Some("Org/Linked")
+        );
+        let local_remote_gh = json!({
+            "kind": "local",
+            "localProjectId": "p1",
+            "remoteRepo": {
+                "provider": "github",
+                "baseUrl": "https://github.com",
+                "repoPath": "Org/ViaRemote",
+            },
+        });
+        assert_eq!(
+            linked_github_repo_from_local_project(&local_remote_gh).as_deref(),
+            Some("Org/ViaRemote")
+        );
+        let local_remote_gl = json!({
+            "kind": "local",
+            "localProjectId": "p1",
+            "remoteRepo": {
+                "provider": "gitlab",
+                "baseUrl": "https://gitlab.com",
+                "repoPath": "team/app",
+            },
+        });
+        assert_eq!(
+            linked_github_repo_from_local_project(&local_remote_gl),
+            None
+        );
+    }
 }

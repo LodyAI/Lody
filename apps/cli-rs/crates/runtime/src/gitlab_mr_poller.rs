@@ -12,8 +12,8 @@ use crate::app_service::git_hosts::types::{
     normalize_git_host_base_url,
 };
 use crate::pr_poller_runner::{
-    PrPollPassSummary, inherit_parent_pull_requests, reconcile_session_pr_meta_with_key,
-    record_poll_failure_cooldown, target_storage_key,
+    PrPollPassSummary, PullRequestLiveSignals, inherit_parent_pull_requests,
+    reconcile_session_pr_meta_with_key, record_poll_failure_cooldown, target_storage_key,
 };
 use chrono::DateTime;
 use futures_util::stream::{self, StreamExt};
@@ -2282,6 +2282,15 @@ async fn poll_gitlab_host(
                         .automation_store
                         .write_source_checkpoint(&auto_scope, &cp_id, &cp)
                         .log_warn_if_err("gitlab_mr_poller.write_mr_checkpoint");
+                    changed_any |= crate::automation_pr_events::maybe_emit_pr_status_event(
+                        &deps_w,
+                        &auto_scope,
+                        cp_sid,
+                        &spec_c.mr_url,
+                        prior.as_ref(),
+                        &cp,
+                        now_ms,
+                    );
                     if changed {
                         match deps_w.automation_store.invalidate_reads(
                             &auto_scope,
@@ -2304,6 +2313,11 @@ async fn poll_gitlab_host(
                     &canonical_url,
                     &obs.status,
                     obs.updated_at_ms,
+                    PullRequestLiveSignals {
+                        ci_state: obs.ci_state.as_deref(),
+                        merge_state: obs.merge_state.as_deref(),
+                        queued_for_merge: obs.queued_for_merge,
+                    },
                     |url| {
                         url.to_ascii_lowercase() == mr_key
                             || parse_gitlab_mr_url(

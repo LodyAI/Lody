@@ -15,10 +15,12 @@ Translation: current
 
 确认后，客户端通过同一个工作区源适配器读取内容，生成、上传并提交与普通工作区相同的静态分享包。现有 URL 片段中的 bearer 仍是访问凭据，不是内容解密密钥。owner 明确排除了 URL 片段解密密钥方案，选择现有服务器可读的发布边界。不需要修改账本、密钥保管或匿名读取协议。
 
+确认只针对发布。复制对话图片或 Markdown、保存 PNG、导出 `workflow.zip`，都只写入用户自己的剪贴板或其选定的文件。服务器不会收到这些内容，而单条消息的复制按钮和图片查看器本来就不经询问给出同样的内容。曾经在这些地方也要求确认，后来否决：它打断每一次复制，却没有保护任何东西，“解密副本”的措辞还让人误以为多生成了一份文件。这些导出仍检查账号、工作区与来源，切换之后才完成的复制不会写出任何内容。
+
 此决定落实了[文件与预览可用性](2026-10-28-e2ee-file-preview-availability.zh.md)中待定的分享决策，并部分取代 [M2 接入](../../proposed/architecture/2026-10-22-e2ee-m2-product-integration.zh.md)中的公开链接限制；两份记录的其他决策保留。
 
 ## 证据与限制
 
-[发布 hook 测试](../../../../packages/components/tests/use-session-share-management.test.tsx)挂载生产管理器，覆盖中英文文案、确认前及取消后零读取、零变更、零上传，并在确认后解码真实 HTTP 对象上传字节。服务端选择范围变化的回归使用真实读取和上传代码；确认或异步发布期间记录、来源变化会在下一个发布边界前停止，并要求重新确认。撤销后重新分享的回归接受本次精确的新建结果，并拒绝其他记录 ID、版本及来源映射。[源适配器测试](../../../../packages/components/tests/session-share-publisher.test.ts)以两种工作区模式运行真实压缩打包路径。[MCP 卡片测试](../../../../packages/components/tests/session-share-request-cards.test.tsx)覆盖批准及取消的生产装配。这些合成测试证明客户端顺序与内容行为，不代表线上后端或已安装设备验收。
+[发布 hook 测试](../../../../packages/components/tests/use-session-share-management.test.tsx)挂载生产管理器，覆盖中英文文案、确认前及取消后零读取、零变更、零上传，并在确认后解码真实 HTTP 对象上传字节。服务端选择范围变化的回归使用真实读取和上传代码；确认或异步发布期间记录、来源变化会在下一个发布边界前停止，并要求重新确认。撤销后重新分享的回归接受本次精确的新建结果，并拒绝其他记录 ID、版本及来源映射。[源适配器测试](../../../../packages/components/tests/session-share-publisher.test.ts)以两种工作区模式运行真实压缩打包路径。[MCP 卡片测试](../../../../packages/components/tests/session-share-request-cards.test.tsx)覆盖批准及取消的生产装配。[本地导出测试](../../../../packages/components/tests/plaintext-copy.test.tsx)覆盖在加密工作区一步完成图片和 Markdown 复制，以及账号、工作区或所选内容变化后拒绝输出。这些合成测试证明客户端顺序与内容行为，不代表线上后端或已安装设备验收。
 
-实现: [PR #2022](https://github.com/LodyAI/Lody/pull/2022).
+实现: [PR #2022](https://github.com/LodyAI/Lody/pull/2022)。本地导出不再确认: [PR #5061](https://github.com/LodyAI/Lody/pull/5061)。

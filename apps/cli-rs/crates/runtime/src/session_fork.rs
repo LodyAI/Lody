@@ -255,13 +255,15 @@ pub(crate) fn pending_fork_replays_on_failure(
 pub(crate) async fn launch_pending_fork_port(
     deps: Arc<crate::DaemonDependencies>,
     cfg: lody_ports::AgentConfigRecord,
-    managed_profile: Option<crate::managed_profile::ResolvedAgentProfile>,
+    managed_profile: Option<crate::managed_profile::ResolvedManagedProfile>,
     cwd: std::path::PathBuf,
     mcp_mounts: Vec<lody_ports::McpServerMount>,
     fork: AcpForkRequest,
     session_config: Option<lody_ports::AcpSessionStartupConfig>,
     sink: Arc<dyn lody_ports::AcpEventSink>,
     gitlab_config_entries: Vec<(String, String)>,
+    git_identity_patch: crate::git_identity::GitIdentityEnvPatch,
+    github_cred_launch: Option<crate::gh_shim::GithubSessionEnvLaunch>,
 ) -> PortResult<Arc<dyn lody_ports::AcpSessionPort>> {
     let launched = tokio::task::spawn_blocking(move || {
         crate::managed_profile::launch_acp_session_with_profile(
@@ -271,6 +273,16 @@ pub(crate) async fn launch_pending_fork_port(
             mcp_mounts,
             managed_profile.as_ref(),
             |spec| {
+                git_identity_patch.apply_to_map(&mut spec.env);
+                if let Some(gh) = &github_cred_launch {
+                    gh.apply(&mut spec.env).map_err(|e| {
+                        lody_ports::PortError::from_source(
+                            lody_ports::PortErrorKind::Internal,
+                            format!("non-owner shell isolation failed: {e}"),
+                            e,
+                        )
+                    })?;
+                }
                 if !gitlab_config_entries.is_empty() {
                     let overlay =
                         lody_env::append_git_config_env_overlay(&spec.env, &gitlab_config_entries);
@@ -280,6 +292,7 @@ pub(crate) async fn launch_pending_fork_port(
                 }
                 spec.resume_session_id = None;
                 spec.session_config = session_config;
+                Ok(())
             },
             |spec| deps.acp.launch_session_fork(spec, &fork, sink),
         )
@@ -648,6 +661,14 @@ impl RuntimeSessionFork {
     ) -> ForkStep<lody_ports::WorktreeLease> {
         use SessionForkErrorCode as E;
         let not_capable = |msg: &str| ForkFailure::new(E::SourceProjectNotWorktreeCapable, msg);
+        if source_fields
+            .get("projectRun")
+            .is_some_and(|run| !run.is_null())
+        {
+            return Err(not_capable(
+                "Project group sessions cannot be forked into a new worktree.",
+            ));
+        }
         let Some(project) = source_fields.get("project").and_then(Value::as_object) else {
             return Err(not_capable(
                 "This session is not attached to a Git worktree-capable project.",

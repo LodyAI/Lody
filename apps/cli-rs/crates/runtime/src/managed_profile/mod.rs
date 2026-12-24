@@ -1,26 +1,34 @@
-//! Managed isolated agent account profiles (`accountProfile` for Claude; fail-closed
-//! guard for `codexAuth` until Codex profiles land in PR 2).
+//! Managed isolated agent and Codex account profiles (`accountProfile` for Claude,
+//! Grok, and MiniMax; `codexAuth` with `chatgpt` and `api-key` + `baseUrl` for Codex).
 //!
-//! Designed as the single Rust entry point matching `apps/cli/src/agent/managed-profile.ts`
-//! and `agent-profile-store.ts`, reusable by session launch, capability probes,
-//! authentication, title generation, provider deletion, rate-limit refresh, and history import.
+//! Designed as the single Rust entry point matching `apps/cli/src/agent/managed-profile.ts`,
+//! `agent-profile-store.ts`, `codex-profile-store.ts`, and `codex-credential-broker.ts`,
+//! reusable by session launch, capability probes, authentication, title generation,
+//! provider deletion, rate-limit refresh, and history import.
 
+pub mod codex_broker;
+pub mod codex_store;
 pub mod process_lease;
 pub mod storage;
 
 use lody_ports::{AgentConfigRecord, PortError, PortErrorKind, PortResult};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, OnceLock};
+use std::sync::{Arc, OnceLock, mpsc};
 use std::time::Duration;
 use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
 
+use self::codex_broker::CodexCredentialBroker;
+use self::codex_store::{
+    CodexAuthProfileSpec, CodexProfileStore, ResolvedCodexProfile, codex_profile_config,
+    parse_codex_auth_spec, run_codex_profile_logout,
+};
 use self::process_lease::{
     ProfileProcessLease, reconcile_profile_processes, register_profile_process,
 };
@@ -33,7 +41,7 @@ use self::storage::{
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct ProviderAccountBinding {
     pub account_profile: Option<AgentAccountProfileSpec>,
-    pub codex_auth: Option<Value>,
+    pub codex_auth: Option<CodexAuthProfileSpec>,
     pub profile_shared_assets: bool,
 }
 
@@ -109,6 +117,66 @@ impl ResolvedAgentProfile {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ResolvedManagedProfile {
     AgentOauth(ResolvedAgentProfile),
+    Codex(ResolvedCodexProfile),
+}
+
+impl ResolvedManagedProfile {
+    pub fn profile_id(&self) -> &str {
+        match self {
+            Self::AgentOauth(p) => &p.profile.profile_id,
+            Self::Codex(p) => p.profile.profile_id(),
+        }
+    }
+
+    pub fn profile_dir(&self) -> &Path {
+        match self {
+            Self::AgentOauth(p) => &p.profile_dir,
+            Self::Codex(p) => &p.profile_dir,
+        }
+    }
+
+    pub fn home_string(&self) -> String {
+        match self {
+            Self::AgentOauth(p) => p.home_string(),
+            Self::Codex(p) => p.home_string(),
+        }
+    }
+
+    pub fn uses_lease(&self) -> bool {
+        match self {
+            Self::AgentOauth(_) => true,
+            Self::Codex(p) => p.profile.is_chatgpt(),
+        }
+    }
+
+    pub fn error_subject(&self) -> &'static str {
+        match self {
+            Self::AgentOauth(_) => "agent account",
+            Self::Codex(_) => "Codex account",
+        }
+    }
+
+    pub fn apply_config_env(
+        &self,
+        env: &mut BTreeMap<String, String>,
+        broker_base_url: Option<&str>,
+        broker_capability: Option<&str>,
+    ) {
+        match self {
+            Self::AgentOauth(p) => {
+                env.insert(p.home_env_key().to_string(), p.home_string());
+            }
+            Self::Codex(p) => {
+                let config = codex_profile_config(p, broker_base_url).to_string();
+                env.insert("CODEX_HOME".to_string(), p.home_string());
+                env.insert("CODEX_CONFIG".to_string(), config.clone());
+                env.insert("LODY_CODEX_PROFILE_CONFIG".to_string(), config);
+                if let Some(cap) = broker_capability {
+                    env.insert("LODY_CODEX_API_KEY".to_string(), cap.to_string());
+                }
+            }
+        }
+    }
 }
 
 pub fn parse_provider_account_binding(raw: &Value) -> PortResult<ProviderAccountBinding> {
@@ -131,7 +199,10 @@ pub fn parse_provider_account_binding(raw: &Value) -> PortResult<ProviderAccount
             Some(parsed)
         }
     };
-    let codex_auth = raw.get("codexAuth").filter(|v| !v.is_null()).cloned();
+    let codex_auth = match raw.get("codexAuth") {
+        None | Some(Value::Null) => None,
+        Some(val) => Some(parse_codex_auth_spec(val)?),
+    };
     let profile_shared_assets = raw
         .get("profileSharedAssets")
         .and_then(Value::as_bool)
@@ -484,11 +555,17 @@ pub fn resolve_profile_for_provider(
     binding: &ProviderAccountBinding,
     allow_pending: bool,
 ) -> PortResult<Option<ResolvedManagedProfile>> {
-    if binding.codex_auth.is_some() {
-        return Err(PortError::new(
-            PortErrorKind::CapabilityUnavailable,
-            "Managed Codex account profiles are not yet supported in Rust mode",
-        ));
+    if let Some(ref codex_spec) = binding.codex_auth {
+        let codex_store = CodexProfileStore::from_data_dir(data_dir);
+        let resolved = codex_store.resolve(
+            workspace_id,
+            machine_id,
+            cfg,
+            codex_spec,
+            binding.profile_shared_assets,
+            allow_pending,
+        )?;
+        return Ok(Some(ResolvedManagedProfile::Codex(resolved)));
     }
     let store = AgentProfileStore::from_data_dir(data_dir);
     if binding.account_profile.is_some() {
@@ -504,7 +581,9 @@ pub fn resolve_profile_for_provider(
         machine_id: machine_id.to_string(),
         config_id: cfg.id.clone(),
     };
-    if cfg.agent_type == "codex" && has_binding_marker(&data_dir.join("codex-profiles"), &owner)? {
+    if cfg.agent_type == "codex"
+        && CodexProfileStore::from_data_dir(data_dir).is_account_bound(&owner)?
+    {
         return Err(PortError::new(
             PortErrorKind::Conflict,
             "This Codex provider account reference is missing; restore its configuration",
@@ -541,24 +620,67 @@ pub fn prepare_profile_env(
     env
 }
 
-/// Wraps a spawned `AcpSessionPort` with a live `ProfileProcessLease` so provider
-/// deletion defers logout and home removal until the spawned process exits.
+/// Produces the complete isolated environment for any managed profile (`AgentOauth` or `Codex`),
+/// matching TS `buildProfileEnvironment` + `restoreVerifiedRuntimeEnv`.
+pub fn prepare_managed_profile_env(
+    profile: &ResolvedManagedProfile,
+    inherited: &BTreeMap<String, String>,
+    broker_base_url: Option<&str>,
+    broker_capability: Option<&str>,
+) -> BTreeMap<String, String> {
+    match profile {
+        ResolvedManagedProfile::AgentOauth(p) => prepare_profile_env(p, inherited),
+        ResolvedManagedProfile::Codex(_) => {
+            let mut env = BTreeMap::new();
+            for (k, v) in inherited {
+                let upper = k.to_ascii_uppercase();
+                if upper.starts_with("CODEX_")
+                    || upper.starts_with("OPENAI_")
+                    || upper.starts_with("LODY_CODEX_")
+                    || upper.starts_with("DYLD_")
+                    || upper == "MODEL_PROVIDER"
+                    || upper == "DEFAULT_AUTH_REQUEST"
+                    || upper == "NODE_OPTIONS"
+                    || upper == "LD_PRELOAD"
+                    || upper == "LD_LIBRARY_PATH"
+                {
+                    continue;
+                }
+                env.insert(k.clone(), v.clone());
+            }
+            profile.apply_config_env(&mut env, broker_base_url, broker_capability);
+            if let Some(codex_path) = inherited.get("CODEX_PATH").filter(|s| {
+                !s.trim().is_empty() && *s != lody_ports::CODEX_PROFILE_LEGACY_LAUNCH_GUARD
+            }) {
+                env.insert("CODEX_PATH".to_string(), codex_path.clone());
+            }
+            env
+        }
+    }
+}
+
+/// Wraps a spawned `AcpSessionPort` with an optional live `ProfileProcessLease` and
+/// optional `CodexCredentialBroker` so deletion waits for live processes and loopback
+/// credential brokers close cleanly when the session exits.
 pub(crate) struct LeasedAcpSessionPort {
     inner: Box<dyn lody_ports::AcpSessionPort>,
-    _lease: parking_lot::Mutex<ProfileProcessLease>,
+    _lease: parking_lot::Mutex<Option<ProfileProcessLease>>,
+    _broker: parking_lot::Mutex<Option<CodexCredentialBroker>>,
 }
 
 impl LeasedAcpSessionPort {
     pub(crate) fn new(
         inner: Box<dyn lody_ports::AcpSessionPort>,
-        mut lease: ProfileProcessLease,
+        mut lease: Option<ProfileProcessLease>,
+        broker: Option<CodexCredentialBroker>,
     ) -> Self {
-        if let Some(pid) = inner.process_id() {
-            lease.record_native_pid(pid);
+        if let (Some(l), Some(pid)) = (lease.as_mut(), inner.process_id()) {
+            l.record_native_pid(pid);
         }
         Self {
             inner,
             _lease: parking_lot::Mutex::new(lease),
+            _broker: parking_lot::Mutex::new(broker),
         }
     }
 }
@@ -616,84 +738,163 @@ impl lody_ports::AcpSessionPort for LeasedAcpSessionPort {
     fn observed_capabilities(&self) -> Option<lody_ports::AcpObservedSessionCapabilities> {
         self.inner.observed_capabilities()
     }
+    fn latest_usage(&self) -> Option<Value> {
+        self.inner.latest_usage()
+    }
+    fn delete_session(&self) -> PortResult<bool> {
+        self.inner.delete_session()
+    }
 }
 
 /// Single spawn helper matching TS `prepareProfileSpawn`: resolves launch spec,
-/// merges host env, and when a managed account profile is bound, registers a live
-/// process lease, syncs shared assets, builds the isolated env, and wraps the
-/// spawned `AcpSessionPort` in `LeasedAcpSessionPort`.
+/// merges host env, and when a managed account profile (`AgentOauth` or `Codex`) is
+/// bound, registers a live process lease (where applicable), starts a loopback
+/// `CodexCredentialBroker` for Codex API-key profiles, syncs shared assets, builds
+/// the isolated env, and wraps the spawned `AcpSessionPort` in `LeasedAcpSessionPort`.
 pub(crate) fn launch_acp_session_with_profile<F>(
     deps: &crate::DaemonDependencies,
     cfg: &AgentConfigRecord,
     cwd: &Path,
     mcp_mounts: Vec<lody_ports::McpServerMount>,
-    profile: Option<&ResolvedAgentProfile>,
-    customize_spec: impl FnOnce(&mut lody_ports::AcpSpawnSpec),
+    profile: Option<&ResolvedManagedProfile>,
+    customize_spec: impl FnOnce(&mut lody_ports::AcpSpawnSpec) -> PortResult<()>,
     launch_fn: F,
 ) -> PortResult<Box<dyn lody_ports::AcpSessionPort>>
 where
     F: FnOnce(&lody_ports::AcpSpawnSpec) -> PortResult<Box<dyn lody_ports::AcpSessionPort>>,
 {
+    let mut broker: Option<CodexCredentialBroker> = None;
+    if let Some(ResolvedManagedProfile::Codex(codex)) = profile
+        && let CodexAuthProfileSpec::ApiKey { ref base_url, .. } = codex.profile
+    {
+        let root = codex
+            .profile_dir
+            .parent()
+            .and_then(Path::parent)
+            .ok_or_else(|| {
+                PortError::new(
+                    PortErrorKind::Internal,
+                    "Managed Codex profile data directory unavailable",
+                )
+            })?;
+        let api_key = CodexProfileStore::from_data_dir(root).api_key(codex)?;
+        broker = Some(CodexCredentialBroker::start(base_url, &api_key)?);
+    }
+
     let mut effective_cfg = cfg.clone();
     if let Some(p) = profile {
-        effective_cfg
-            .env
-            .insert(p.home_env_key().to_string(), p.home_string());
+        p.apply_config_env(
+            &mut effective_cfg.env,
+            broker.as_ref().map(|b| b.base_url.as_str()),
+            broker.as_ref().map(|b| b.capability.as_str()),
+        );
     }
     let mut spec = deps
         .artifacts
         .resolve_acp_launch_spec(&effective_cfg, cwd, mcp_mounts)?;
     let host_env = (deps.agent_env_builder)(&spec.command);
     spec.env = crate::acp_helpers::merge_agent_spawn_env(&effective_cfg, host_env, spec.env);
-    customize_spec(&mut spec);
+    customize_spec(&mut spec)?;
 
     let Some(p) = profile else {
         return launch_fn(&spec);
     };
 
-    let mut lease = register_profile_process(&p.profile_dir, true, false, "agent account")?;
-    if p.agent_type == "claude"
+    let mut lease = if p.uses_lease() {
+        Some(register_profile_process(
+            p.profile_dir(),
+            true,
+            false,
+            p.error_subject(),
+        )?)
+    } else {
+        None
+    };
+    if let ResolvedManagedProfile::AgentOauth(agent) = p
+        && agent.agent_type == "claude"
         && let Some(host_home) = lody_env::home_dir()
     {
-        sync_claude_shared_assets(p, &host_home);
+        sync_claude_shared_assets(agent, &host_home);
     }
-    spec.env = prepare_profile_env(p, &spec.env);
+    spec.env = prepare_managed_profile_env(
+        p,
+        &spec.env,
+        broker.as_ref().map(|b| b.base_url.as_str()),
+        broker.as_ref().map(|b| b.capability.as_str()),
+    );
     match launch_fn(&spec) {
-        Ok(port) => Ok(Box::new(LeasedAcpSessionPort::new(port, lease))),
+        Ok(port) => Ok(Box::new(LeasedAcpSessionPort::new(port, lease, broker))),
         Err(err) => {
-            lease.abandon_before_spawn();
+            if let Some(ref mut l) = lease {
+                l.abandon_before_spawn();
+            }
+            drop(broker);
             Err(err)
         }
     }
 }
 
-/// Reconciles local agent profiles for a workspace against the live provider config
-/// snapshot, matching TS `reconcileWorkspaceProfiles`. Never deletes anything if
+/// Reconciles local agent and Codex profiles for a workspace against the live provider
+/// config snapshot, matching TS `reconcileWorkspaceProfiles`. Never deletes anything if
 /// `load_live_configs` fails. Returns `Ok(true)` if any removal was deferred for retry.
 pub fn reconcile_workspace_agent_profiles<S, L>(
     data_dir: &Path,
     workspace_id: &str,
     machine_id: &str,
     load_live_configs: S,
-    mut logout_claude: L,
+    logout_claude: L,
 ) -> PortResult<bool>
 where
     S: FnOnce() -> PortResult<BTreeMap<String, Value>>,
     L: FnMut(&ResolvedAgentProfile, &mut ProfileProcessLease) -> PortResult<()>,
 {
-    let store = AgentProfileStore::from_data_dir(data_dir);
-    let local_profiles: Vec<ResolvedAgentProfile> = store
+    reconcile_workspace_profiles(
+        data_dir,
+        workspace_id,
+        machine_id,
+        load_live_configs,
+        logout_claude,
+        |_, _| {
+            Err(PortError::new(
+                PortErrorKind::Unavailable,
+                "Codex account cleanup is unavailable",
+            ))
+        },
+    )
+}
+
+pub fn reconcile_workspace_profiles<S, LA, LC>(
+    data_dir: &Path,
+    workspace_id: &str,
+    machine_id: &str,
+    load_live_configs: S,
+    mut logout_claude: LA,
+    mut logout_codex: LC,
+) -> PortResult<bool>
+where
+    S: FnOnce() -> PortResult<BTreeMap<String, Value>>,
+    LA: FnMut(&ResolvedAgentProfile, &mut ProfileProcessLease) -> PortResult<()>,
+    LC: FnMut(&ResolvedCodexProfile, &mut ProfileProcessLease) -> PortResult<()>,
+{
+    let agent_store = AgentProfileStore::from_data_dir(data_dir);
+    let codex_store = CodexProfileStore::from_data_dir(data_dir);
+    let local_agents: Vec<ResolvedAgentProfile> = agent_store
         .list(workspace_id)?
         .into_iter()
         .filter(|p| p.machine_id == machine_id)
         .collect();
-    if local_profiles.is_empty() {
+    let local_codex: Vec<ResolvedCodexProfile> = codex_store
+        .list(workspace_id)?
+        .into_iter()
+        .filter(|p| p.machine_id == machine_id)
+        .collect();
+    if local_agents.is_empty() && local_codex.is_empty() {
         return Ok(false);
     }
 
     let live_configs = load_live_configs()?;
     let mut needs_retry = false;
-    for profile in local_profiles {
+    for profile in local_agents {
         let still_referenced = match live_configs.get(&profile.config_id) {
             None => false,
             Some(raw) => match parse_provider_account_binding(raw) {
@@ -706,7 +907,31 @@ where
         if still_referenced || profile.credentials_removed {
             continue;
         }
-        match store.remove_with_logout(&profile, |p, lease| logout_claude(p, lease)) {
+        match agent_store.remove_with_logout(&profile, |p, lease| logout_claude(p, lease)) {
+            Ok(true) => {}
+            Ok(false) | Err(_) => {
+                needs_retry = true;
+            }
+        }
+    }
+    for profile in local_codex {
+        let still_referenced = match live_configs.get(&profile.config_id) {
+            None => false,
+            Some(raw) => match parse_provider_account_binding(raw) {
+                Err(_) => true,
+                Ok(binding) => binding
+                    .codex_auth
+                    .is_some_and(|spec| spec.profile_id() == profile.profile.profile_id()),
+            },
+        };
+        if still_referenced {
+            drop(codex_store.reconcile_generations(&profile));
+            continue;
+        }
+        if profile.credentials_removed {
+            continue;
+        }
+        match codex_store.remove_with_logout(&profile, |p, lease| logout_codex(p, lease)) {
             Ok(true) => {}
             Ok(false) | Err(_) => {
                 needs_retry = true;
@@ -828,6 +1053,37 @@ pub(crate) fn resolve_profile_data_dir(override_dir: Option<&Path>) -> Option<Pa
         .or_else(|| lody_env::HostEnv::from_process().ok().map(|h| h.data_dir))
 }
 
+static PENDING_CODEX_API_KEY_AUTH: OnceLock<
+    parking_lot::Mutex<HashMap<String, mpsc::Sender<Option<String>>>>,
+> = OnceLock::new();
+
+fn pending_codex_auth_map()
+-> &'static parking_lot::Mutex<HashMap<String, mpsc::Sender<Option<String>>>> {
+    PENDING_CODEX_API_KEY_AUTH.get_or_init(|| parking_lot::Mutex::new(HashMap::new()))
+}
+
+pub(crate) fn try_complete_codex_api_key_auth(
+    auth_req_id: &str,
+    submitted_input: Option<String>,
+) -> bool {
+    let tx = pending_codex_auth_map().lock().remove(auth_req_id);
+    if let Some(tx) = tx {
+        drop(tx.send(submitted_input));
+        true
+    } else {
+        false
+    }
+}
+
+fn extract_submitted_api_key(raw: &str) -> String {
+    if let Ok(Value::Object(map)) = serde_json::from_str::<Value>(raw)
+        && let Some(key) = map.get("apiKey").and_then(Value::as_str)
+    {
+        return key.to_string();
+    }
+    raw.to_string()
+}
+
 struct ReconcileSlot {
     notify: tokio::sync::Notify,
     rescan: AtomicBool,
@@ -920,7 +1176,7 @@ pub(crate) fn reconcile_workspace_agent_profiles_once(
         Ok(live)
     };
     let inherited = lody_env::process_env_map();
-    match reconcile_workspace_agent_profiles(
+    match reconcile_workspace_profiles(
         &data_dir,
         &workspace_id.0,
         mid,
@@ -952,13 +1208,40 @@ pub(crate) fn reconcile_workspace_agent_profiles_once(
                 });
             run_claude_profile_logout(claude_bin.as_deref(), &inherited, p, lease)
         },
+        |p, lease| {
+            let dummy_cfg = AgentConfigRecord {
+                id: p.config_id.clone(),
+                cli_type: "builtin".to_string(),
+                agent_type: "codex".to_string(),
+                name: "codex".to_string(),
+                env: BTreeMap::new(),
+                custom_acp: None,
+                runtime_overrides: None,
+            };
+            let codex_bin = deps
+                .artifacts
+                .resolve_acp_launch_spec(&dummy_cfg, Path::new("."), Vec::new())
+                .ok()
+                .and_then(|spec| {
+                    spec.env
+                        .get("CODEX_PATH")
+                        .map(PathBuf::from)
+                        .filter(|path| path.is_file())
+                })
+                .or_else(|| {
+                    lody_env::env_var_trimmed("CODEX_PATH")
+                        .map(PathBuf::from)
+                        .filter(|path| path.is_file())
+                });
+            run_codex_profile_logout(codex_bin.as_deref(), &inherited, p, lease)
+        },
     ) {
         Ok(needs_retry) => needs_retry,
         Err(err) => {
             lody_telemetry::tracing::warn!(
                 op = "managed_profile.reconcile",
                 error = %err.message,
-                "Skipped workspace agent profile reconciliation; config snapshot unavailable"
+                "Skipped workspace profile reconciliation; config snapshot unavailable"
             );
             false
         }
@@ -1065,7 +1348,7 @@ impl crate::DaemonRuntime {
         workspace_id: &lody_ports::WorkspaceId,
         config_id: &str,
         allow_pending: bool,
-    ) -> PortResult<(AgentConfigRecord, Option<ResolvedAgentProfile>)> {
+    ) -> PortResult<(AgentConfigRecord, Option<ResolvedManagedProfile>)> {
         let dp = self.data_plane.as_ref().ok_or_else(|| {
             PortError::new(
                 PortErrorKind::Unavailable,
@@ -1103,16 +1386,16 @@ impl crate::DaemonRuntime {
             &binding,
             allow_pending,
         )?;
-        let Some(ResolvedManagedProfile::AgentOauth(profile)) = resolved else {
+        let Some(profile) = resolved else {
             return Ok((cfg, None));
         };
-        if profile.agent_type == "claude"
+        if let ResolvedManagedProfile::AgentOauth(ref agent) = profile
+            && agent.agent_type == "claude"
             && let Some(host_home) = lody_env::home_dir()
         {
-            sync_claude_shared_assets(&profile, &host_home);
+            sync_claude_shared_assets(agent, &host_home);
         }
-        cfg.env
-            .insert(profile.home_env_key().to_string(), profile.home_string());
+        profile.apply_config_env(&mut cfg.env, None, None);
         Ok((cfg, Some(profile)))
     }
 
@@ -1122,21 +1405,14 @@ impl crate::DaemonRuntime {
         machine_id: &str,
         cfg: &AgentConfigRecord,
         raw: Option<&Value>,
-    ) -> PortResult<Option<ResolvedAgentProfile>> {
+    ) -> PortResult<Option<ResolvedManagedProfile>> {
         let binding = match raw {
             Some(raw) => parse_provider_account_binding(raw)?,
             None => ProviderAccountBinding::default(),
         };
-        if binding.codex_auth.is_some() {
-            return Err(PortError::new(
-                PortErrorKind::CapabilityUnavailable,
-                "Managed Codex account profiles are not yet supported in Rust mode",
-            ));
-        }
         if let Some(dir) = resolve_profile_data_dir(data_dir) {
             resolve_profile_for_provider(&dir, workspace_id, machine_id, cfg, &binding, false)
-                .map(|opt| opt.map(|ResolvedManagedProfile::AgentOauth(p)| p))
-        } else if binding.account_profile.is_some() {
+        } else if binding.account_profile.is_some() || binding.codex_auth.is_some() {
             Err(PortError::new(
                 PortErrorKind::Unavailable,
                 "Managed account profile data directory unavailable",
@@ -1146,9 +1422,167 @@ impl crate::DaemonRuntime {
         }
     }
 
+    pub(crate) fn start_codex_broker_if_api_key(
+        &self,
+        profile: Option<&ResolvedManagedProfile>,
+        cfg: &mut AgentConfigRecord,
+    ) -> PortResult<Option<CodexCredentialBroker>> {
+        let Some(ResolvedManagedProfile::Codex(codex)) = profile else {
+            return Ok(None);
+        };
+        let CodexAuthProfileSpec::ApiKey { ref base_url, .. } = codex.profile else {
+            return Ok(None);
+        };
+        let data_dir = resolve_profile_data_dir(self.project_catalog_data_dir.as_deref())
+            .ok_or_else(|| {
+                PortError::new(
+                    PortErrorKind::Unavailable,
+                    "Managed Codex profile data directory unavailable",
+                )
+            })?;
+        let api_key = CodexProfileStore::from_data_dir(&data_dir).api_key(codex)?;
+        let broker = CodexCredentialBroker::start(base_url, &api_key)?;
+        if let Some(p) = profile {
+            p.apply_config_env(
+                &mut cfg.env,
+                Some(broker.base_url.as_str()),
+                Some(broker.capability.as_str()),
+            );
+        }
+        Ok(Some(broker))
+    }
+
+    pub(crate) fn authenticate_codex_api_key_interactive(
+        &self,
+        cfg: &AgentConfigRecord,
+        codex: &ResolvedCodexProfile,
+        request_id: &str,
+        on_progress: &(dyn Fn(lody_ports::AcpAuthenticationProgress) + Send + Sync),
+    ) -> PortResult<lody_ports::AcpAuthenticateOutcome> {
+        let CodexAuthProfileSpec::ApiKey { ref base_url, .. } = codex.profile else {
+            return Err(PortError::new(
+                PortErrorKind::InvalidInput,
+                "This profile does not use an API key",
+            ));
+        };
+        let data_dir = resolve_profile_data_dir(self.project_catalog_data_dir.as_deref())
+            .ok_or_else(|| {
+                PortError::new(
+                    PortErrorKind::Unavailable,
+                    "Managed Codex profile data directory unavailable",
+                )
+            })?;
+        let interaction_id = Uuid::new_v4().to_string();
+        let (tx, rx) = mpsc::channel::<Option<String>>();
+        pending_codex_auth_map()
+            .lock()
+            .insert(request_id.to_string(), tx);
+        on_progress(lody_ports::AcpAuthenticationProgress {
+            request_id: request_id.to_string(),
+            agent_type: "codex".to_string(),
+            status: "input-required".to_string(),
+            stream: None,
+            authorization_url: None,
+            user_code: None,
+            accepts_authorization_code: None,
+            auth_methods: None,
+            interaction_id: Some(interaction_id),
+            message: Some(format!("Enter an API Key for {base_url}")),
+            form: Some(serde_json::json!({
+                "title": "Codex API Key",
+                "description": format!("Confirm the destination: {base_url}. The key is stored only on this machine."),
+                "fields": [{ "id": "apiKey", "type": "secret", "label": "API Key", "required": true }],
+            })),
+            expires_in_seconds: Some(300),
+            runtime_name: None,
+            runtime_phase: None,
+            runtime_percent: None,
+            output: None,
+            error: None,
+        });
+
+        let submitted = rx.recv_timeout(std::time::Duration::from_secs(300));
+        pending_codex_auth_map().lock().remove(request_id);
+        let raw_input = match submitted {
+            Ok(Some(input)) => input,
+            Ok(None) => {
+                return Ok(lody_ports::AcpAuthenticateOutcome {
+                    request_id: request_id.to_string(),
+                    agent_type: "codex".to_string(),
+                    success: false,
+                    disposition: "cancelled".to_string(),
+                    capabilities_refreshed: None,
+                    auth_required: None,
+                    auth_methods: None,
+                    error: Some("Authentication cancelled".to_string()),
+                });
+            }
+            Err(_) => {
+                return Ok(lody_ports::AcpAuthenticateOutcome {
+                    request_id: request_id.to_string(),
+                    agent_type: "codex".to_string(),
+                    success: false,
+                    disposition: "failed".to_string(),
+                    capabilities_refreshed: None,
+                    auth_required: None,
+                    auth_methods: None,
+                    error: Some("Timed out waiting for API key input".to_string()),
+                });
+            }
+        };
+
+        let key = extract_submitted_api_key(&raw_input);
+        let store = CodexProfileStore::from_data_dir(&data_dir);
+        let probe_res = store.with_api_key_candidate(codex, &key, |candidate| {
+            codex_broker::verify_codex_api_key_endpoint(base_url, candidate, &[])?;
+            let broker = CodexCredentialBroker::start(base_url, candidate)?;
+            let mut probe_cfg = cfg.clone();
+            ResolvedManagedProfile::Codex(codex.clone()).apply_config_env(
+                &mut probe_cfg.env,
+                Some(broker.base_url.as_str()),
+                Some(broker.capability.as_str()),
+            );
+            let out = self
+                .deps
+                .artifacts
+                .probe_acp_capabilities(&probe_cfg, false, &|_| {})?;
+            drop(broker);
+            if !out.success || out.auth_required {
+                return Err(PortError::new(
+                    PortErrorKind::Forbidden,
+                    out.error
+                        .unwrap_or_else(|| "Codex API key verification failed".to_string()),
+                ));
+            }
+            Ok(())
+        });
+
+        match probe_res {
+            Ok(()) => Ok(lody_ports::AcpAuthenticateOutcome {
+                request_id: request_id.to_string(),
+                agent_type: "codex".to_string(),
+                success: true,
+                disposition: "authenticated".to_string(),
+                capabilities_refreshed: None,
+                auth_required: Some(false),
+                auth_methods: None,
+                error: None,
+            }),
+            Err(err) => Ok(lody_ports::AcpAuthenticateOutcome {
+                request_id: request_id.to_string(),
+                agent_type: "codex".to_string(),
+                success: false,
+                disposition: "failed".to_string(),
+                capabilities_refreshed: None,
+                auth_required: Some(true),
+                auth_methods: None,
+                error: Some(err.message),
+            }),
+        }
+    }
     pub(crate) fn mark_agent_profile_ready(
         &self,
-        profile: &ResolvedAgentProfile,
+        profile: &ResolvedManagedProfile,
     ) -> PortResult<()> {
         let data_dir = resolve_profile_data_dir(self.project_catalog_data_dir.as_deref())
             .ok_or_else(|| {
@@ -1157,6 +1591,17 @@ impl crate::DaemonRuntime {
                     "Managed account profile data directory unavailable",
                 )
             })?;
-        AgentProfileStore::from_data_dir(&data_dir).mark_ready(profile)
+        match profile {
+            ResolvedManagedProfile::AgentOauth(p) => {
+                AgentProfileStore::from_data_dir(&data_dir).mark_ready(p)
+            }
+            ResolvedManagedProfile::Codex(p) => {
+                if p.profile.is_chatgpt() {
+                    CodexProfileStore::from_data_dir(&data_dir).mark_chatgpt_ready(p)
+                } else {
+                    Ok(())
+                }
+            }
+        }
     }
 }

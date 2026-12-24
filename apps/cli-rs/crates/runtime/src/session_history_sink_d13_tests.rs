@@ -3,6 +3,27 @@ mod cases {
     use super::super::*;
     use std::path::PathBuf;
 
+    /// Reopens a data directory whose previous engine was just released, waiting for the directory
+    /// lock. A dropped engine keeps it until its background tasks let go, and a child that a parallel
+    /// test is spawning holds a copy of the descriptor until it execs. Neither can signal the test.
+    async fn reopen_hub(
+        data_dir: impl AsRef<std::path::Path>,
+        machine_id: lody_ports::MachineId,
+    ) -> Arc<lody_engine::LoroEngineHub> {
+        tokio::time::timeout(std::time::Duration::from_secs(10), async {
+            loop {
+                match lody_engine::LoroEngineHub::open_dir(data_dir.as_ref(), machine_id.clone()) {
+                    Err(err) if err.message().contains("in use by another engine") => {
+                        tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+                    }
+                    opened => return opened.expect("open engine"),
+                }
+            }
+        })
+        .await
+        .expect("data directory lock released")
+    }
+
     fn test_meta(mid: &str, cfg_id: Option<&str>, cli: &str, agent: &str) -> LoroMetaSessionInfo {
         LoroMetaSessionInfo {
             session_id: "s1".to_string(),
@@ -59,17 +80,25 @@ mod cases {
     #[tokio::test]
     async fn resolve_loro_turn_config_uses_ts_or_rust_private_store_and_migrates_meta_without_resurrection()
      {
-        use lody_engine::LoroEngineHub;
         use lody_ports::{ErrorCode, MachineId};
         use sha2::{Digest, Sha256};
 
         let temp = tempfile::tempdir().expect("temp dir");
         let ws = WorkspaceId("ws_d13".to_string());
         let mid = MachineId("m_d13".to_string());
-        let open = || LoroEngineHub::open_dir(temp.path(), mid.clone()).expect("open hub");
+        let open = || reopen_hub(temp.path(), mid.clone());
 
         // 1. Pre-existing legacy Meta cfg-alternate survives first control_machine_agents save("cfg-parity-v2") + reopen.
-        let hub = open();
+        let hub = open().await;
+        // The first Machine Flock sync has completed.
+        lody_ports::DataPlaneSyncPort::mark_remote_room_bootstrapped(
+            &*hub,
+            &ws,
+            &lody_ports::DataPlaneRoom::FlockDoc {
+                flock_doc_id: format!("{}:mf:{}", ws.0, mid.0),
+            },
+        )
+        .expect("mark first sync");
         hub.flock_put_batch(
             &ws,
             &DataPlaneRoom::Meta,
@@ -213,7 +242,7 @@ mod cases {
         hub.suspend_storage().await.expect("suspend hub");
         drop(hub);
 
-        let reopened = open();
+        let reopened = open().await;
         let dp: Arc<dyn DataPlaneSyncPort> = reopened.clone();
 
         // Both migrated cfg-alternate and newly saved cfg-parity-v2 launch after reopen.
@@ -391,7 +420,7 @@ mod cases {
         )
         .unwrap();
 
-        let ts_hub = open();
+        let ts_hub = open().await;
         ts_hub
             .flock_put_batch(
                 &ws,
@@ -443,6 +472,14 @@ mod cases {
         .expect_err("pendingReview config must not launch");
         assert_eq!(review_err.code(), ErrorCode::NotFound);
 
+        lody_ports::DataPlaneSyncPort::mark_remote_room_bootstrapped(
+            &*ts_hub,
+            &ws,
+            &DataPlaneRoom::FlockDoc {
+                flock_doc_id: format!("{}:mf:{}", ws.0, mid.0),
+            },
+        )
+        .expect("mark first sync");
         // Calling `list` completes migration -> migrated:true, preserving awaiting/approved/operations/pendingReview.
         let list_res = ts_hub
             .control_machine_agents(&ws, json!({ "action": "list" }))
@@ -459,7 +496,7 @@ mod cases {
         drop(ts_dp);
         ts_hub.suspend_storage().await.expect("suspend ts_hub");
         drop(ts_hub);
-        let ts_reopened_hub = open();
+        let ts_reopened_hub = open().await;
         let ts_reopened: Arc<dyn DataPlaneSyncPort> = ts_reopened_hub.clone();
         let post_mig = resolve_loro_turn_config(
             &ts_reopened,
@@ -483,7 +520,7 @@ mod cases {
             .expect("suspend ts_reopened");
         drop(ts_reopened_hub);
         std::fs::write(&ts_store_path, b"{not-json").unwrap();
-        let damaged_dp: Arc<dyn DataPlaneSyncPort> = open();
+        let damaged_dp: Arc<dyn DataPlaneSyncPort> = open().await;
         let damaged_err = resolve_loro_turn_config(
             &damaged_dp,
             &mid.0,
@@ -679,7 +716,6 @@ mod cases {
 
     #[tokio::test]
     async fn resolve_loro_turn_config_unmigrated_v1_enumeration_matrix() {
-        use lody_engine::LoroEngineHub;
         use lody_ports::{ErrorCode, MachineId};
         use sha2::{Digest, Sha256};
 
@@ -694,7 +730,7 @@ mod cases {
             hex::encode(Sha256::digest(json!([ws.0, mid.0]).to_string().as_bytes()))
         ));
         std::fs::create_dir_all(store_path.parent().unwrap()).unwrap();
-        let open = || LoroEngineHub::open_dir(temp.path(), mid.clone()).unwrap();
+        let open = || reopen_hub(temp.path(), mid.clone());
 
         let write_unmigrated = |rows: Value, deleted: Value, pending_review: Value| {
             std::fs::write(
@@ -718,7 +754,7 @@ mod cases {
 
         // Case 1: Legal empty v1 (migrated:false, rows:[]) with no shared Flock -> NotFound.
         write_unmigrated(json!([]), json!([]), json!([]));
-        let hub_empty = open();
+        let hub_empty = open().await;
         let dp_empty: Arc<dyn DataPlaneSyncPort> = hub_empty.clone();
         assert_eq!(
             resolve_loro_turn_config(
@@ -770,7 +806,7 @@ mod cases {
             json!([]),
             json!([]),
         );
-        let hub_a = open();
+        let hub_a = open().await;
         let dp_a: Arc<dyn DataPlaneSyncPort> = hub_a.clone();
         let explicit_a = resolve_loro_turn_config(
             &dp_a,
@@ -805,7 +841,7 @@ mod cases {
         drop(hub_a);
 
         // Case 3: Private A + Shared B (same type) -> explicit A & B work; default is Conflict (ambiguous) and never migrates!
-        let hub = open();
+        let hub = open().await;
         hub.flock_put_batch(
             &ws,
             &mf_room,
@@ -903,7 +939,7 @@ mod cases {
         drop(dp_ab);
         hub.suspend_storage().await.unwrap();
         drop(hub);
-        let hub_collision = open();
+        let hub_collision = open().await;
         let dp_collision: Arc<dyn DataPlaneSyncPort> = hub_collision.clone();
         assert_eq!(
             resolve_loro_turn_config(
@@ -942,13 +978,13 @@ mod cases {
             json!([]),
             json!([]),
         );
-        let hub_before_mig = open();
+        let hub_before_mig = open().await;
         hub_before_mig
             .control_machine_agents(&ws, json!({ "action": "list" }))
             .unwrap();
         hub_before_mig.suspend_storage().await.unwrap();
         drop(hub_before_mig);
-        let dp_after_mig: Arc<dyn DataPlaneSyncPort> = open();
+        let dp_after_mig: Arc<dyn DataPlaneSyncPort> = open().await;
         assert_eq!(
             resolve_loro_turn_config(
                 &dp_after_mig,
@@ -1181,6 +1217,7 @@ mod cases {
             is_roost: true,
             writer: None,
             unconfirmed_write_error: Arc::new(Mutex::new(None)),
+            pending_tool_details: Arc::new(Mutex::new(Default::default())),
         };
 
         // Failed assistant output write must record unconfirmed error and skip false room notifications.
@@ -1213,6 +1250,7 @@ mod cases {
                     cancel_outcome_already_persisted: false,
                 },
                 error_text: None,
+                error_failure: None,
                 workdir: None,
                 diff_scope: DiffCaptureScope::UncommittedOnly,
                 diff_store: &diff_store,
@@ -1259,6 +1297,7 @@ mod cases {
                 "notice-fail-1",
                 "chat_failed",
                 "err",
+                None,
             )
             .await;
         assert!(!notice_ok);
@@ -1340,9 +1379,9 @@ mod cases {
             reject_effort: false,
         });
         let port: Arc<dyn AcpSessionPort> = Arc::clone(&rec) as Arc<dyn AcpSessionPort>;
-        apply_turn_config_options(&port, &turn)
-            .await
-            .expect("apply_turn_config_options succeeds");
+        let rejected =
+            crate::turn_robustness::apply_turn_config_options_with_warnings(&port, &turn).await;
+        assert!(rejected.is_empty());
 
         let calls = rec.calls.lock().clone();
         assert_eq!(
@@ -1361,9 +1400,255 @@ mod cases {
             calls: Mutex::new(Vec::new()),
             reject_effort: true,
         });
-        let err = apply_turn_config_options(&failing_port, &turn)
-            .await
-            .expect_err("failed set_config_option must propagate instead of silently succeeding");
-        assert!(err.message().contains("unsupported effort"));
+        let rejected =
+            crate::turn_robustness::apply_turn_config_options_with_warnings(&failing_port, &turn)
+                .await;
+        assert_eq!(rejected, vec!["reasoning_effort".to_string()]);
+    }
+
+    #[tokio::test]
+    async fn tool_call_content_chunks_coalesce_and_bound_history_writes() {
+        struct CountingPushSink {
+            rooms: Mutex<Vec<DataPlaneRoom>>,
+        }
+        impl DataPlanePushSink for CountingPushSink {
+            fn notify_room_updated(&self, _workspace_id: &str, room: DataPlaneRoom) {
+                self.rooms.lock().push(room);
+            }
+            fn push_session_presence(&self, _: &str, _: &str, _: Option<Value>) {}
+        }
+
+        let dir = tempfile::tempdir().unwrap();
+        let hub =
+            lody_engine::LoroEngineHub::open_dir(dir.path(), lody_ports::MachineId("m-1".into()))
+                .unwrap();
+        let dp: Arc<dyn DataPlaneSyncPort> = hub;
+        let clock: Arc<dyn ClockPort> = Arc::new(lody_ports::VirtualClock::new(1_700_000_000_000));
+        let ws = WorkspaceId("ws-tool-coalesce".to_string());
+        let sid = "s-tool-coalesce";
+        let asst_id = "asst-tool-coalesce";
+
+        dp.mutate_loro_session_doc(
+            &ws,
+            sid,
+            false,
+            &LoroSessionDocMutation::EnsureAssistantTurn {
+                assistant_id: asst_id.to_string(),
+                user_turn_id: "u-1".to_string(),
+                timestamp: "2026-12-23T00:00:00Z".to_string(),
+                started_at: 1_700_000_000_000,
+                model_info: None,
+            },
+        )
+        .unwrap();
+
+        let push = Arc::new(CountingPushSink {
+            rooms: Mutex::new(Vec::new()),
+        });
+        let sink = LoroHistorySink {
+            data_plane: Arc::clone(&dp),
+            push_sink: Arc::new(RwLock::new(Some(
+                Arc::clone(&push) as Arc<dyn DataPlanePushSink>
+            ))),
+            roost_mutated: Arc::new(RwLock::new(None)),
+            clock: Arc::clone(&clock),
+            workspace_id: ws.clone(),
+            session_id: sid.to_string(),
+            is_roost: false,
+            writer: None,
+            unconfirmed_write_error: Arc::new(Mutex::new(None)),
+            pending_tool_details: Arc::new(Mutex::new(Default::default())),
+        };
+
+        // Stream 200 growing content snapshots (~100 KiB final text) with periodic flushes every 10 chunks.
+        let mut blocks = Vec::new();
+        let mut thought_buf = String::new();
+        let mut text_buf = String::new();
+        let pad = "x".repeat(500);
+        for i in 0..200 {
+            let chunk = format!("chunk-{i:03}:{pad}\n");
+            blocks.push(json!({
+                "type": "content",
+                "content": { "type": "text", "text": chunk }
+            }));
+            sink.upsert_tool_detail(
+                "u-1",
+                asst_id,
+                ToolCallDetailInput {
+                    tool_call_id: "tc-stream".to_string(),
+                    title: Some("Build".to_string()),
+                    status: "in_progress".to_string(),
+                    kind: None,
+                    raw_input: None,
+                    raw_output: None,
+                    content: Some(Value::Array(blocks.clone())),
+                    meta: None,
+                    locations: Vec::new(),
+                    tool_name: None,
+                    now_ms: 1_700_000_000_000 + i as u64,
+                },
+            )
+            .await;
+            if i % 10 == 9 {
+                flush_text_thought_buffers(&sink, "u-1", asst_id, &mut thought_buf, &mut text_buf)
+                    .await;
+            }
+        }
+        // Final terminal update without explicit content must preserve all 200 streamed chunks.
+        sink.upsert_tool_detail(
+            "u-1",
+            asst_id,
+            ToolCallDetailInput {
+                tool_call_id: "tc-stream".to_string(),
+                title: Some("Build".to_string()),
+                status: "completed".to_string(),
+                kind: None,
+                raw_input: None,
+                raw_output: None,
+                content: None,
+                meta: None,
+                locations: Vec::new(),
+                tool_name: None,
+                now_ms: 1_700_000_001_000,
+            },
+        )
+        .await;
+
+        let doc_writes = push.rooms.lock().len();
+        assert!(
+            doc_writes <= 15,
+            "expected bounded history writes for 200 streamed chunks, got {doc_writes}"
+        );
+
+        let entries = dp.read_loro_session_history_entries(&ws, sid).unwrap();
+        let items = entries[0]["items"].as_array().unwrap();
+        let tc = items
+            .iter()
+            .find(|it| it.get("toolCallId").and_then(Value::as_str) == Some("tc-stream"))
+            .expect("tool_call present");
+        assert_eq!(tc.get("status").and_then(Value::as_str), Some("completed"));
+        let stored_blocks = tc
+            .get("content")
+            .and_then(Value::as_array)
+            .expect("content array present");
+        assert_eq!(stored_blocks.len(), 200, "all 200 chunks must be stored");
+        assert!(
+            stored_blocks[0]["content"]["text"]
+                .as_str()
+                .unwrap()
+                .starts_with("chunk-000:")
+        );
+        assert!(
+            stored_blocks[199]["content"]["text"]
+                .as_str()
+                .unwrap()
+                .starts_with("chunk-199:")
+        );
+    }
+
+    #[tokio::test]
+    async fn mark_turn_seen_persists_read_true_and_notifies_doc_room_before_processing() {
+        use lody_engine::LoroEngineHub;
+        use lody_ports::MachineId;
+
+        struct RecordingPushSink {
+            rooms: Mutex<Vec<DataPlaneRoom>>,
+        }
+        impl DataPlanePushSink for RecordingPushSink {
+            fn notify_room_updated(&self, _workspace_id: &str, room: DataPlaneRoom) {
+                self.rooms.lock().push(room);
+            }
+            fn push_session_presence(
+                &self,
+                _workspace_id: &str,
+                _session_id: &str,
+                _status: Option<Value>,
+            ) {
+            }
+        }
+
+        let hub = LoroEngineHub::in_memory(MachineId("m-seen".to_string()));
+        let dp: Arc<dyn DataPlaneSyncPort> = Arc::clone(&hub) as Arc<dyn DataPlaneSyncPort>;
+        let ws = WorkspaceId("local".to_string());
+        let clock: Arc<dyn ClockPort> = Arc::new(lody_ports::VirtualClock::new(2_000));
+
+        for is_roost in [false, true] {
+            let sid = if is_roost {
+                "sess-seen-roost"
+            } else {
+                "sess-seen-loro"
+            };
+            let turn_id = "turn-seen-1";
+            if is_roost {
+                dp.roost_upsert_raw_entry(
+                    &ws,
+                    sid,
+                    &json!({
+                        "id": turn_id,
+                        "role": "user",
+                        "status": "pending",
+                        "read": false,
+                        "items": [{ "type": "text", "text": "hello" }]
+                    }),
+                )
+                .unwrap();
+            } else {
+                dp.mutate_loro_session_doc(
+                    &ws,
+                    sid,
+                    false,
+                    &LoroSessionDocMutation::AppendUserTurn {
+                        turn_id: turn_id.to_string(),
+                        user_id: "u1".to_string(),
+                        author: None,
+                        status: "pending".to_string(),
+                        timestamp: "2026-12-12T00:00:00Z".to_string(),
+                        text: "hello".to_string(),
+                        items: Some(vec![json!({ "type": "text", "text": "hello" })]),
+                        input_config: json!({ "prompt": "hello" }),
+                    },
+                )
+                .unwrap();
+            }
+
+            let push = Arc::new(RecordingPushSink {
+                rooms: Mutex::new(Vec::new()),
+            });
+            let sink = LoroHistorySink {
+                data_plane: Arc::clone(&dp),
+                push_sink: Arc::new(RwLock::new(Some(
+                    Arc::clone(&push) as Arc<dyn DataPlanePushSink>
+                ))),
+                roost_mutated: Arc::new(RwLock::new(None)),
+                clock: Arc::clone(&clock),
+                workspace_id: ws.clone(),
+                session_id: sid.to_string(),
+                is_roost,
+                writer: None,
+                unconfirmed_write_error: Arc::new(Mutex::new(None)),
+                pending_tool_details: Arc::new(Mutex::new(Default::default())),
+            };
+
+            sink.mark_turn_seen(turn_id).await;
+
+            let entries = if is_roost {
+                dp.roost_read_raw_entries(&ws, sid).unwrap()
+            } else {
+                dp.read_loro_session_history_entries(&ws, sid).unwrap()
+            };
+            let user_row = entries
+                .iter()
+                .find(|e| e.get("id").and_then(Value::as_str) == Some(turn_id))
+                .expect("user row present");
+            assert_eq!(user_row.get("status"), Some(&json!("seen")));
+            assert_eq!(user_row.get("read"), Some(&json!(true)));
+            assert!(
+                push.rooms.lock().iter().any(|r| matches!(
+                    r,
+                    DataPlaneRoom::Doc { doc_id } if doc_id == &format!("session-{sid}")
+                )),
+                "mark_turn_seen must immediately notify doc room push sink"
+            );
+        }
     }
 }

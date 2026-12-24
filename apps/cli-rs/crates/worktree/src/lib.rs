@@ -1,15 +1,19 @@
 #![forbid(unsafe_code)]
 
+mod archive;
 mod bounded_git;
 pub mod code_collab;
 pub mod diff_stats;
 pub mod git_meta;
 mod github;
+mod local_files;
 pub use github::is_valid_gitlab_repo_id;
 mod magpie_skills;
 pub mod project_fs;
+mod project_group;
 pub mod scan;
 pub mod turn_diff;
+mod turn_file_diff;
 
 pub use git_meta::{
     extract_unmatched_remote_host, inspect_git_summary, inspect_git_summary_with_hosts,
@@ -22,7 +26,8 @@ use lody_ports::{
     CheckoutBranchOutcome, ClockPort, CodeCollabFileIndexSnapshot, CodeCollabFilesPort,
     CodeCollabListDirOk, CodeCollabOpenTextOk, CodeCollabRpcResult, CodeCollabSearchFilesOk,
     DiffStorePort, DirectoryListPage, FileSearchResult, LocalProjectGitSummary, LocalProjectId,
-    PortError, PortErrorKind, PortResult, ProjectFileReadResult, ProjectLocalMemberProbe,
+    PortError, PortErrorKind, PortResult, ProjectFileReadResult, ProjectGroupCheckout,
+    ProjectGroupLocalRoot, ProjectGroupMemberState, ProjectGroupWorktree, ProjectLocalMemberProbe,
     ProjectSkillsListing, ScannedFileIndex, SessionId, WorkspaceDiffGitResult,
     WorkspaceDiffSummary, WorkspaceDiffSummaryScope, WorkspaceId, WorktreeLease, WorktreePort,
 };
@@ -499,6 +504,45 @@ impl WorktreePort for GitWorktreeManager {
         )
     }
 
+    fn project_group_dir(
+        &self,
+        group_root: &str,
+        session: &SessionId,
+        create: bool,
+    ) -> PortResult<Option<PathBuf>> {
+        project_group::group_dir(&self.repos_root, group_root, session, create)
+    }
+
+    fn resolve_project_group_local_root(&self, root: &Path) -> PortResult<ProjectGroupLocalRoot> {
+        project_group::resolve_local_root(root)
+    }
+
+    fn inspect_project_group_member(
+        &self,
+        group_dir: &Path,
+        dir: &str,
+    ) -> PortResult<ProjectGroupMemberState> {
+        project_group::inspect_member(group_dir, dir)
+    }
+
+    fn checkout_project_group_member(
+        &self,
+        group_dir: &Path,
+        session: &SessionId,
+        checkout: ProjectGroupCheckout,
+    ) -> PortResult<ProjectGroupWorktree> {
+        self.checkout_group_member(group_dir, session, checkout)
+    }
+
+    fn link_project_group_member(
+        &self,
+        group_dir: &Path,
+        dir: &str,
+        target: &Path,
+    ) -> PortResult<()> {
+        project_group::link_member(group_dir, dir, target)
+    }
+
     fn release_worktree(&self, lease: &WorktreeLease) -> PortResult<()> {
         use lody_telemetry::ResultObserveExt as _;
         if !lease.worktree_path.exists() || is_worktree_dirty(&lease.worktree_path) {
@@ -527,6 +571,55 @@ impl WorktreePort for GitWorktreeManager {
                 .log_debug_if_err("worktree.git_branch_delete_empty");
         }
         Ok(())
+    }
+
+    fn needs_setup_rerun(&self, worktree: &Path) -> bool {
+        local_files::needs_setup_rerun(worktree)
+    }
+
+    fn begin_setup_rerun(&self, worktree: &Path, now_ms: u64) -> PortResult<bool> {
+        local_files::begin_setup_rerun(worktree, now_ms)
+    }
+
+    fn finish_setup_rerun(&self, worktree: &Path, succeeded: bool, now_ms: u64) -> PortResult<()> {
+        local_files::finish_setup_rerun(worktree, succeeded, now_ms)
+    }
+
+    fn adopt_held_local_files(
+        &self,
+        worktree: &Path,
+        alternate_worktree: &Path,
+    ) -> PortResult<bool> {
+        local_files::adopt_held_local_files(worktree, alternate_worktree)
+    }
+
+    fn inspect_and_backup_worktree_for_archive(
+        &self,
+        worktree_path: &Path,
+        session_id: &str,
+    ) -> PortResult<lody_ports::ArchiveBackupOutcome> {
+        archive::inspect_and_backup_worktree_for_archive(
+            &self.repos_root,
+            worktree_path,
+            session_id,
+        )
+    }
+
+    fn remove_archived_worktree(
+        &self,
+        worktree_path: &Path,
+        session_id: &str,
+        branch_name: &str,
+    ) -> PortResult<()> {
+        archive::remove_archived_worktree(&self.repos_root, worktree_path, session_id, branch_name)
+    }
+
+    fn discard_worktree_local_artifacts(&self, worktree_path: &Path) -> PortResult<()> {
+        archive::discard_worktree_local_artifacts(&self.repos_root, worktree_path)
+    }
+
+    fn managed_repos_root(&self) -> Option<&Path> {
+        Some(&self.repos_root)
     }
 
     fn is_git_workdir_dirty(&self, workdir: &Path) -> PortResult<bool> {

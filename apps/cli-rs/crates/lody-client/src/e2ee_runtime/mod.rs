@@ -17,6 +17,7 @@ mod desktop_reset;
 mod intent;
 mod lifecycle;
 mod member_admission;
+mod open_key_round;
 mod ops;
 mod pairing;
 mod pins;
@@ -27,7 +28,7 @@ pub use at_rest::AtRestKeyRing;
 pub use custody::encode_key_bundle_cbor;
 pub use desktop_local_agent::LocalAgentE2eeControlPort;
 pub(crate) use intent::{
-    ROOST_WRITER_SEED, SIGN_MEMBER_TURN, SIGN_PERMISSION_RESPONSE, turn_execution_content,
+    ROOST_WRITER_OWNER, SIGN_MEMBER_TURN, SIGN_PERMISSION_RESPONSE, turn_execution_content,
 };
 pub use pins::{VerifiedPinProof, WorkspaceModePins};
 
@@ -178,7 +179,7 @@ pub struct LoroE2eeRuntimeEngine {
     pub(super) pre_logout_hook: RwLock<Option<PreLogoutHook>>,
     pub(super) last_unlocked_epoch: RwLock<BTreeMap<WorkspaceId, Option<u32>>>,
     pub(super) pins: WorkspaceModePins,
-    pub(super) workspaces: RwLock<BTreeMap<WorkspaceId, WorkspaceE2eeSlot>>,
+    pub(super) workspaces: Arc<RwLock<BTreeMap<WorkspaceId, WorkspaceE2eeSlot>>>,
     pub(super) pending_machine_offers:
         AsyncMutex<BTreeMap<String, pairing::PendingMachineOfferState>>,
     pub(super) pending_link_secrets: AsyncMutex<BTreeMap<String, ops::StoredLinkSecret>>,
@@ -189,14 +190,15 @@ pub struct LoroE2eeRuntimeEngine {
     cached_vault_state: AsyncMutex<Option<custody::PersistedVaultState>>,
     pub(super) cached_recovery_vault: AsyncMutex<Option<RecoveryVault>>,
     pub(super) seed_lock: AsyncMutex<()>,
-    pub(super) logout_gen: AtomicU64,
+    pub(super) logout_gen: Arc<AtomicU64>,
     pub(super) logout_in_progress: AtomicUsize,
     pub(super) last_bound_account_id: RwLock<Option<String>>,
     pub(super) pending_seed_delete_accounts: RwLock<BTreeSet<String>>,
     legacy_ts_data_dir: RwLock<Option<PathBuf>>,
     legacy_ts_workspaces: RwLock<BTreeSet<WorkspaceId>>,
     at_rest_keys: Option<Arc<AtRestKeyRing>>,
-    pub(super) desktop_readers: RwLock<BTreeMap<WorkspaceId, BTreeMap<String, Option<String>>>>,
+    pub(super) desktop_readers: Arc<RwLock<open_key_round::ReadersMap>>,
+    open_key_rounds: Arc<open_key_round::OpenKeyRoundState>,
     pub(super) desktop_creation_locks: RwLock<BTreeMap<String, Arc<AsyncMutex<()>>>>,
     pub(super) desktop_workspace_locks: RwLock<BTreeMap<WorkspaceId, Arc<AsyncMutex<()>>>>,
     pub(super) desktop_reset_locks: RwLock<BTreeMap<String, Arc<AsyncMutex<()>>>>,
@@ -255,7 +257,7 @@ impl LoroE2eeRuntimeEngine {
             pre_logout_hook: RwLock::new(None),
             last_unlocked_epoch: RwLock::new(BTreeMap::new()),
             pins: WorkspaceModePins::new(),
-            workspaces: RwLock::new(BTreeMap::new()),
+            workspaces: Arc::new(RwLock::new(BTreeMap::new())),
             pending_machine_offers: AsyncMutex::new(BTreeMap::new()),
             pending_link_secrets: AsyncMutex::new(BTreeMap::new()),
             pending_auto_pairs: AsyncMutex::new(BTreeMap::new()),
@@ -265,14 +267,15 @@ impl LoroE2eeRuntimeEngine {
             cached_vault_state: AsyncMutex::new(None),
             cached_recovery_vault: AsyncMutex::new(None),
             seed_lock: AsyncMutex::new(()),
-            logout_gen: AtomicU64::new(0),
+            logout_gen: Arc::new(AtomicU64::new(0)),
             logout_in_progress: AtomicUsize::new(0),
             last_bound_account_id: RwLock::new(None),
             pending_seed_delete_accounts: RwLock::new(BTreeSet::new()),
             legacy_ts_data_dir: RwLock::new(None),
             legacy_ts_workspaces: RwLock::new(BTreeSet::new()),
             at_rest_keys: None,
-            desktop_readers: RwLock::new(desktop_lifecycle::desktop_readers_map()),
+            desktop_readers: Arc::new(RwLock::new(desktop_lifecycle::desktop_readers_map())),
+            open_key_rounds: Arc::new(open_key_round::OpenKeyRoundState::new()),
             desktop_creation_locks: RwLock::new(BTreeMap::new()),
             desktop_workspace_locks: RwLock::new(BTreeMap::new()),
             desktop_reset_locks: RwLock::new(BTreeMap::new()),
@@ -487,6 +490,7 @@ impl ClientE2eeEngine for LoroE2eeRuntimeEngine {
         for (ws, _) in &mounted {
             self.mark_workspace_unlocked(ws, false);
         }
+        self.open_key_rounds.cancel_all();
         self.desktop_readers.write().clear();
         self.desktop_rpc_originals.write().clear();
         self.desktop_local_pairings.write().clear();
@@ -1142,14 +1146,19 @@ mod tests {
             }
         }));
 
-        let first_seed = engine
-            .execute_s5_rpc(ROOST_WRITER_SEED, json!({}))
+        let first_owner = engine
+            .execute_s5_rpc(ROOST_WRITER_OWNER, json!({}))
             .await
-            .expect("create roost writer seed")["seedB64"]
+            .expect("create roost owner")["ownerB64"]
             .as_str()
-            .expect("seedB64")
+            .expect("ownerB64")
             .to_string();
-        assert!(seed_path.exists());
+        // Frames publish the owner: it must be the public key wire v1 derived, never the seed.
+        let stored = std::fs::read(&seed_path).expect("read stored seed");
+        assert_eq!(
+            crate::rpc::roost_owner_hex(&first_owner).unwrap(),
+            hex::encode(crate::rpc::legacy_roost_owner(&stored.try_into().unwrap()))
+        );
 
         // Single-workspace lock / revocation reasons must NOT wipe the installation writer seed.
         let ws = WorkspaceId("ws-plain".to_string());
@@ -1194,14 +1203,14 @@ mod tests {
 
         // Next Roost write generates a fresh writer seed; `sign_out` also wipes it on plaintext ws
         // and emits `E2eeState::Locked` for mounted encrypted sibling workspaces.
-        let second_seed = engine
-            .execute_s5_rpc(ROOST_WRITER_SEED, json!({}))
+        let second_owner = engine
+            .execute_s5_rpc(ROOST_WRITER_OWNER, json!({}))
             .await
-            .expect("recreate roost writer seed")["seedB64"]
+            .expect("recreate roost owner")["ownerB64"]
             .as_str()
-            .expect("seedB64")
+            .expect("ownerB64")
             .to_string();
-        assert_ne!(first_seed, second_seed);
+        assert_ne!(first_owner, second_owner);
         assert!(seed_path.exists());
 
         locked_events.lock().expect("lock").clear();
@@ -1237,7 +1246,7 @@ mod tests {
         );
         drop(
             engine
-                .execute_s5_rpc(ROOST_WRITER_SEED, json!({}))
+                .execute_s5_rpc(ROOST_WRITER_OWNER, json!({}))
                 .await
                 .expect("recreate roost writer seed for encrypted logout"),
         );
@@ -1381,7 +1390,7 @@ mod tests {
         engine.set_legacy_ts_data_dir(&dir);
 
         let unavail_err = engine
-            .execute_s5_rpc(ROOST_WRITER_SEED, json!({}))
+            .execute_s5_rpc(ROOST_WRITER_OWNER, json!({}))
             .await
             .expect_err("authenticated remote context missing account_id must fail closed");
         assert!(
@@ -1395,17 +1404,17 @@ mod tests {
         // 2. Cross-account isolation: user-alpha and user-beta get distinct files & distinct seeds
         *remote_backend.current_user.write() = Some("user-alpha".to_string());
         let seed_alpha = engine
-            .execute_s5_rpc(ROOST_WRITER_SEED, json!({}))
+            .execute_s5_rpc(ROOST_WRITER_OWNER, json!({}))
             .await
-            .expect("seed alpha")["seedB64"]
+            .expect("seed alpha")["ownerB64"]
             .as_str()
             .unwrap()
             .to_string();
         *remote_backend.current_user.write() = Some("user-beta".to_string());
         let seed_beta = engine
-            .execute_s5_rpc(ROOST_WRITER_SEED, json!({}))
+            .execute_s5_rpc(ROOST_WRITER_OWNER, json!({}))
             .await
-            .expect("seed beta")["seedB64"]
+            .expect("seed beta")["ownerB64"]
             .as_str()
             .unwrap()
             .to_string();
@@ -1544,9 +1553,9 @@ mod tests {
         );
         local_engine.set_legacy_ts_data_dir(&dir);
         let anon_seed = local_engine
-            .execute_s5_rpc(ROOST_WRITER_SEED, json!({}))
+            .execute_s5_rpc(ROOST_WRITER_OWNER, json!({}))
             .await
-            .expect("pure local anonymous seed")["seedB64"]
+            .expect("pure local anonymous seed")["ownerB64"]
             .as_str()
             .unwrap()
             .to_string();
@@ -1894,7 +1903,7 @@ mod tests {
             Some("u-rpc-intent")
         );
 
-        // C3-4: Cold-start `handle_unlock` (without ever calling ROOST_WRITER_SEED or signing)
+        // C3-4: Cold-start `handle_unlock` (without ever calling ROOST_WRITER_OWNER or signing)
         // binds `last_bound_account_id`, so pre-cleared-token logout without payload accountId
         // still deletes a pre-existing on-disk seed from a prior launch!
         let cold_dir = std::env::temp_dir().join(format!(
@@ -2120,7 +2129,7 @@ mod tests {
         // `std::fs::remove_file` fails with real OS I/O error (EISDIR/EPERM)!
         drop(
             engine
-                .execute_s5_rpc(ROOST_WRITER_SEED, json!({}))
+                .execute_s5_rpc(ROOST_WRITER_OWNER, json!({}))
                 .await
                 .expect("create acct-bound seed"),
         );
@@ -2218,7 +2227,7 @@ mod tests {
         ));
         drop(
             engine_sib
-                .execute_s5_rpc(ROOST_WRITER_SEED, json!({}))
+                .execute_s5_rpc(ROOST_WRITER_OWNER, json!({}))
                 .await
                 .unwrap(),
         );
@@ -2259,7 +2268,7 @@ mod tests {
         assert!(seen.contains(&ws_target) && seen.contains(&ws_sibling));
 
         // --- Part 3 (C3-4): Cold-start `refresh_bound_account_id` (via sign_execution_intent /
-        // handle_unlock) binds account without calling ROOST_WRITER_SEED so pre-cleared-token
+        // handle_unlock) binds account without calling ROOST_WRITER_OWNER so pre-cleared-token
         // logout without payload["accountId"] still deletes pre-existing on-disk seed!
         let cold_seed = dir_primary.join(intent::scoped_roost_writer_seed_filename(
             srv.as_str(),
@@ -2661,10 +2670,10 @@ mod tests {
             assert_eq!(err.kind, PortErrorKind::InvalidInput);
         }
 
-        // (a) Spawn concurrent ROOST_WRITER_SEED that hangs inside current_user_id().await.
+        // (a) Spawn concurrent ROOST_WRITER_OWNER that hangs inside current_user_id().await.
         // Logout MUST complete immediately (Step 1 lock/purge -> Step 2 seed_lock -> Step 3
         // delete seed -> Step 4 emit Locked) WITHOUT waiting on `release`, AND when the hung
-        // ROOST_WRITER_SEED later resumes it MUST see `logout_gen` bumped and NOT recreate seed!
+        // ROOST_WRITER_OWNER later resumes it MUST see `logout_gen` bumped and NOT recreate seed!
         let hook_ran = Arc::new(AtomicBool::new(false));
         let hook_flag = Arc::clone(&hook_ran);
         engine.attach_pre_logout_hook(Arc::new(move || {
@@ -2681,18 +2690,18 @@ mod tests {
         let engine_for_seed = Arc::clone(&engine);
         let seed_task = tokio::spawn(async move {
             engine_for_seed
-                .execute_s5_rpc(ROOST_WRITER_SEED, json!({}))
+                .execute_s5_rpc(ROOST_WRITER_OWNER, json!({}))
                 .await
         });
-        // Deterministically wait until ROOST_WRITER_SEED is suspended inside current_user_id().
+        // Deterministically wait until ROOST_WRITER_OWNER is suspended inside current_user_id().
         entered.notified().await;
         assert_eq!(backend.current_user_calls.load(Ordering::SeqCst), 1);
 
-        // Logout runs while ROOST_WRITER_SEED is STILL hung in current_user_id().
+        // Logout runs while ROOST_WRITER_OWNER is STILL hung in current_user_id().
         engine
             .execute_e2ee_command(&ws, "lock", json!({ "reason": "logout" }))
             .await
-            .expect("logout must complete immediately while ROOST_WRITER_SEED is hung on network");
+            .expect("logout must complete immediately while ROOST_WRITER_OWNER is hung on network");
         assert!(
             hook_ran.load(Ordering::SeqCst),
             "Step 1 pre_logout_hook ran"
@@ -2709,27 +2718,27 @@ mod tests {
         );
         assert!(engine.last_bound_account_id.read().is_none());
 
-        // Now resume the hung ROOST_WRITER_SEED; it must detect logout_gen change and refuse
+        // Now resume the hung ROOST_WRITER_OWNER; it must detect logout_gen change and refuse
         // to recreate the deleted seed or re-populate last_bound_account_id.
         release.notify_one();
         let seed_err = seed_task
             .await
             .expect("join seed task")
-            .expect_err("resumed ROOST_WRITER_SEED after logout must fail closed");
+            .expect_err("resumed ROOST_WRITER_OWNER after logout must fail closed");
         assert_eq!(seed_err.kind, PortErrorKind::Forbidden);
         assert_eq!(seed_err.message, "e2ee_workspace_locked");
         assert!(
             !seed_path.exists(),
-            "stale ROOST_WRITER_SEED resuming after logout must NEVER recreate deleted seed"
+            "stale ROOST_WRITER_OWNER resuming after logout must NEVER recreate deleted seed"
         );
         assert!(
             engine.last_bound_account_id.read().is_none(),
-            "stale ROOST_WRITER_SEED resuming after logout must NEVER re-populate last_bound_account_id"
+            "stale ROOST_WRITER_OWNER resuming after logout must NEVER re-populate last_bound_account_id"
         );
 
         // (c) Mid-Step-1 TOCTOU test: hold `cached_recovery_vault` so `handle_lock(logout)`
         // pauses inside Step 1 AFTER `LogoutFenceGuard::enter` has bumped `logout_gen` and
-        // BEFORE `pre_logout_hook` / `seed_lock`. A concurrent `ROOST_WRITER_SEED` entering
+        // BEFORE `pre_logout_hook` / `seed_lock`. A concurrent `ROOST_WRITER_OWNER` entering
         // mid-Step-1 MUST fail closed immediately AND cannot recreate the seed after logout
         // finishes! Also verifies post-logout fresh login succeeds (not wedged) and cancelling
         // a logout future cleanly drops `logout_in_progress` back to 0.
@@ -2737,12 +2746,12 @@ mod tests {
         *engine.last_bound_account_id.write() = Some("acct-hang".to_string());
         let gen_before_mid = engine.logout_gen.load(Ordering::SeqCst);
 
-        // Spawn an in-flight ROOST_WRITER_SEED BEFORE logout starts, pausing it inside
+        // Spawn an in-flight ROOST_WRITER_OWNER BEFORE logout starts, pausing it inside
         // `current_user_id().await` with `captured_gen == gen_before_mid`.
         let engine_inflight = Arc::clone(&engine);
         let inflight_seed_task = tokio::spawn(async move {
             engine_inflight
-                .execute_s5_rpc(ROOST_WRITER_SEED, json!({}))
+                .execute_s5_rpc(ROOST_WRITER_OWNER, json!({}))
                 .await
         });
         entered.notified().await;
@@ -2767,29 +2776,29 @@ mod tests {
             "LogoutFenceGuard::enter must bump logout_gen on Step 1 entry"
         );
 
-        // (c1) Resume the pre-logout in-flight ROOST_WRITER_SEED while logout is paused mid-Step-1
+        // (c1) Resume the pre-logout in-flight ROOST_WRITER_OWNER while logout is paused mid-Step-1
         // (BEFORE logout even acquires `seed_lock`): under `_guard` it MUST observe
         // `logout_in_progress > 0 || logout_gen != captured_gen` and fail closed!
         release.notify_one();
         let inflight_err = inflight_seed_task
             .await
             .expect("join inflight seed task")
-            .expect_err("in-flight ROOST_WRITER_SEED waking mid-Step-1 must fail closed");
+            .expect_err("in-flight ROOST_WRITER_OWNER waking mid-Step-1 must fail closed");
         assert_eq!(inflight_err.kind, PortErrorKind::Forbidden);
         assert_eq!(inflight_err.message, "e2ee_workspace_locked");
 
-        // (c2) Concurrent ROOST_WRITER_SEED entering mid-Step-1 MUST fail closed immediately
+        // (c2) Concurrent ROOST_WRITER_OWNER entering mid-Step-1 MUST fail closed immediately
         // without invoking current_user_id() or recreating the seed after logout completes.
         let mid_err = engine
-            .execute_s5_rpc(ROOST_WRITER_SEED, json!({}))
+            .execute_s5_rpc(ROOST_WRITER_OWNER, json!({}))
             .await
-            .expect_err("mid-Step-1 ROOST_WRITER_SEED must fail closed");
+            .expect_err("mid-Step-1 ROOST_WRITER_OWNER must fail closed");
         assert_eq!(mid_err.kind, PortErrorKind::Forbidden);
         assert_eq!(mid_err.message, "e2ee_workspace_locked");
         assert_eq!(
             backend.current_user_calls.load(Ordering::SeqCst),
             calls_before_mid,
-            "mid-Step-1 ROOST_WRITER_SEED must fail before invoking current_user_id()"
+            "mid-Step-1 ROOST_WRITER_OWNER must fail before invoking current_user_id()"
         );
 
         // Release Step 1 pause; logout finishes Steps 1-4, deletes seed, bumps logout_gen a
@@ -2833,7 +2842,7 @@ mod tests {
         let engine_after = Arc::clone(&engine);
         let after_task = tokio::spawn(async move {
             engine_after
-                .execute_s5_rpc(ROOST_WRITER_SEED, json!({}))
+                .execute_s5_rpc(ROOST_WRITER_OWNER, json!({}))
                 .await
         });
         entered.notified().await;
@@ -2841,8 +2850,8 @@ mod tests {
         let after_res = after_task
             .await
             .expect("join post-logout seed task")
-            .expect("post-logout ROOST_WRITER_SEED for new account must succeed");
-        assert!(after_res["seedB64"].as_str().is_some_and(|s| !s.is_empty()));
+            .expect("post-logout ROOST_WRITER_OWNER for new account must succeed");
+        assert!(after_res["ownerB64"].is_string());
         assert_eq!(
             engine.last_bound_account_id.read().as_deref(),
             Some("acct-after")

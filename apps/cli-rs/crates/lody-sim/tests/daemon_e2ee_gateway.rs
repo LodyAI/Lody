@@ -504,6 +504,31 @@ fn build_signed_machine_sharing_version(
     (head, original)
 }
 
+/// An encrypted workspace reads this machine's own agent configs from its private store, not from
+/// the synced Machine Flock.
+fn save_own_agent_config(hub: &LoroEngineHub, workspace_id: &WorkspaceId, machine_id: &MachineId) {
+    let saved = DataPlaneSyncPort::control_machine_agents_with_capabilities(
+        hub,
+        workspace_id,
+        json!({
+            "action": "save",
+            "operationId": "00000000-0000-4000-8000-000000000001",
+            "expectedRevision": null,
+            "config": {
+                "id": "cfg-sorbet-1",
+                "machineId": machine_id.0,
+                "cliType": "builtin",
+                "agentType": "sorbet",
+                "name": "Sorbet",
+                "env": {},
+            },
+        }),
+        &["machineAgentConfig"],
+    )
+    .expect("save agent config");
+    assert_eq!(saved["ok"], true, "{saved}");
+}
+
 fn seed_agent_config_in_flock(
     hub: &LoroEngineHub,
     workspace_id: &WorkspaceId,
@@ -670,6 +695,8 @@ fn build_daemon_harness() -> DaemonSimHarness {
         Zeroizing::new(recipient_seed),
     );
 
+    // The store mirror also shares the Machine Flock, where the same row must survive.
+    save_own_agent_config(&hub, &workspace_id, &machine_id);
     seed_agent_config_in_flock(
         &hub,
         &workspace_id,

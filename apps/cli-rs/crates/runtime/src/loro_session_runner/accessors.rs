@@ -19,7 +19,7 @@ use futures_util::future::join_all;
 use lody_kernel::{Generation, KernelAction, KernelEvent, SessionPhase};
 use lody_ports::{
     AcpGoalPromptControl, AcpInboundEvent, AcpSessionPort, DataPlanePushSink, DataPlaneRoom,
-    DataPlaneSyncPort, PermissionDecision, WorkspaceId,
+    DataPlaneSyncPort, PermissionDecision, PortResult, WorkspaceId, WorkspaceSecurityMode,
 };
 use lody_telemetry::ResultObserveExt as _;
 use parking_lot::Mutex;
@@ -92,6 +92,7 @@ pub(crate) fn resident_agents(
 impl LoroSessionRunner {
     pub(crate) fn with_data_dir(mut self, data_dir: Option<PathBuf>) -> Self {
         self.diff_stats.set_data_dir(data_dir.clone());
+        self.notifications.set_data_dir(data_dir.clone());
         self.data_dir = data_dir;
         self
     }
@@ -127,6 +128,54 @@ impl LoroSessionRunner {
 
     pub(crate) fn current_tonbo_hold(&self) -> Arc<TonboHoldManager> {
         Arc::clone(&self.tonbo_hold.read())
+    }
+
+    pub(super) fn note_known_workspace(&self, workspace_id: &WorkspaceId) {
+        if !workspace_id.0.is_empty() && workspace_id.0 != "*" {
+            self.known_workspaces.lock().insert(workspace_id.0.clone());
+        }
+    }
+
+    pub(crate) fn set_history_sync_timeout(&self, timeout: Duration) {
+        *self.history_sync_timeout.write() = timeout;
+    }
+
+    pub(crate) fn set_offered_message_wait(&self, wait: Duration) {
+        *self.offered_message_wait.write() = wait;
+    }
+
+    pub(super) fn wake_history_sync_slot(&self, workspace_id: &WorkspaceId, session_id: &str) {
+        if let Some(slot) = self
+            .slots
+            .lock()
+            .get(&(workspace_id.0.clone(), session_id.to_string()))
+            .cloned()
+        {
+            slot.lock()
+                .history_sync_tx
+                .send_modify(|seq| *seq = seq.wrapping_add(1));
+        }
+    }
+
+    pub(super) fn resolve_workspace_mode(
+        &self,
+        workspace_id: &WorkspaceId,
+    ) -> PortResult<WorkspaceSecurityMode> {
+        match self.deps.engine.read_workspace_security_mode(workspace_id) {
+            Ok(mode) => Ok(mode),
+            Err(err)
+                if err.kind == lody_ports::PortErrorKind::Unavailable
+                    && !self.deps.engine.is_connected()
+                    && workspace_id.0 == "local" =>
+            {
+                Ok(WorkspaceSecurityMode::Plaintext)
+            }
+            Err(err) => Err(err),
+        }
+    }
+
+    pub(super) fn current_permission_timeout_ms(&self) -> u64 {
+        u64::try_from(self.permission_timeout.read().as_millis()).unwrap_or(u64::MAX)
     }
 
     /// Restores the idle ACP pump after any exit path of `execute_turn` when a live warm agent
@@ -172,6 +221,55 @@ impl LoroSessionRunner {
                 session_id.to_string(),
                 Arc::clone(slot),
             );
+        }
+    }
+
+    pub(super) fn is_workspace_encrypted(&self, workspace_id: &WorkspaceId) -> bool {
+        matches!(
+            self.deps.engine.read_workspace_security_mode(workspace_id),
+            Ok(lody_ports::WorkspaceSecurityMode::Encrypted { .. })
+        )
+    }
+
+    pub(crate) fn slot_for(
+        &self,
+        workspace_id: &WorkspaceId,
+        session_id: &str,
+    ) -> Arc<Mutex<SessionSlot>> {
+        self.note_known_workspace(workspace_id);
+        let encrypted = self.is_workspace_encrypted(workspace_id);
+        let perm_ms = self.current_permission_timeout_ms();
+        let mut map = self.slots.lock();
+        let slot = Arc::clone(
+            map.entry((workspace_id.0.clone(), session_id.to_string()))
+                .or_insert_with(|| {
+                    Arc::new(Mutex::new(SessionSlot::new(session_id, encrypted, perm_ms)))
+                }),
+        );
+        {
+            let mut guard = slot.lock();
+            guard.set_tonbo_hold(self.current_tonbo_hold());
+            guard.state.workspace_encrypted = encrypted;
+            guard.state.permission_timeout_ms = perm_ms;
+        }
+        slot
+    }
+
+    pub(super) fn existing_targets(
+        &self,
+        workspace_id: &WorkspaceId,
+        session_id: &str,
+    ) -> Vec<(WorkspaceId, Arc<Mutex<SessionSlot>>)> {
+        let map = self.slots.lock();
+        if workspace_id.0 == "*" || workspace_id.0.is_empty() {
+            map.iter()
+                .filter(|((_, sid), _)| sid == session_id)
+                .map(|((ws, _), s)| (WorkspaceId(ws.clone()), Arc::clone(s)))
+                .collect()
+        } else {
+            map.get(&(workspace_id.0.clone(), session_id.to_string()))
+                .map(|s| vec![(workspace_id.clone(), Arc::clone(s))])
+                .unwrap_or_default()
         }
     }
 
@@ -254,6 +352,8 @@ impl LoroSessionRunner {
                         cancelled,
                     } => {
                         let now_ms = self.deps.clock.now_epoch_ms().as_u64();
+                        let resolve_req_id = request_id.clone();
+                        let resolve_tcid = perm_meta.tool_call_id.clone();
                         if forward_loro_permission_reply(
                             &sink,
                             &perm_meta,
@@ -265,10 +365,17 @@ impl LoroSessionRunner {
                             selected_option_id,
                             cancelled,
                             decision.notes.clone(),
+                            decision.meta.clone(),
                             now_ms,
                         )
                         .await
                         {
+                            self.notifications.spawn_permission_resolved(
+                                ws.clone(),
+                                session_id.to_string(),
+                                resolve_req_id,
+                                resolve_tcid,
+                            );
                             forwarded = true;
                         }
                     }
@@ -317,11 +424,12 @@ impl LoroSessionRunner {
         Arc::clone(&self.data_plane)
     }
 
-    pub(crate) async fn read_turn_provenance_and_meta(
+    pub(crate) async fn read_turn_entry_and_meta(
         &self,
         workspace_id: &WorkspaceId,
         session_id: &str,
         turn_id: &str,
+        is_roost: bool,
     ) -> (
         Option<serde_json::Value>,
         Option<serde_json::Map<String, serde_json::Value>>,
@@ -332,23 +440,23 @@ impl LoroSessionRunner {
         let tid = turn_id.to_string();
         tokio::task::spawn_blocking(move || {
             let find_in = |entries: Vec<serde_json::Value>| {
-                entries.into_iter().rev().find_map(|entry| {
-                    let matches_id = entry
-                        .get("id")
-                        .and_then(serde_json::Value::as_str)
-                        .is_some_and(|id| id == tid);
-                    matches_id
-                        .then(|| entry.get("inputConfig").cloned())
-                        .flatten()
+                entries.into_iter().rev().find(|entry| {
+                    entry.get("role").and_then(serde_json::Value::as_str) == Some("user")
+                        && entry
+                            .get("id")
+                            .and_then(serde_json::Value::as_str)
+                            .is_some_and(|id| id == tid)
                 })
             };
-            let raw_input_config = dp
-                .read_loro_session_history_entries(&ws, &sid)
-                .ok()
-                .and_then(find_in)
-                .or_else(|| dp.roost_read_raw_entries(&ws, &sid).ok().and_then(find_in));
+            let raw_entry = if is_roost {
+                dp.roost_read_raw_entries(&ws, &sid).ok().and_then(find_in)
+            } else {
+                dp.read_loro_session_history_entries(&ws, &sid)
+                    .ok()
+                    .and_then(find_in)
+            };
             let meta_fields = dp.read_session_meta_fields_map(&ws, &sid).ok().flatten();
-            (raw_input_config, meta_fields)
+            (raw_entry, meta_fields)
         })
         .await
         .unwrap_or((None, None))
@@ -432,6 +540,40 @@ impl LoroSessionRunner {
                 );
                 true
             }
+            AcpInboundEvent::RateLimitsUpdated { rate_limits } => {
+                let push_sink = self.push_sink.read().clone();
+                if let Ok(Some(meta)) = self
+                    .data_plane
+                    .read_session_meta_entry(workspace_id, session_id)
+                {
+                    crate::rate_limits::persist_live_rate_limits_update(
+                        self.data_plane.as_ref(),
+                        push_sink.as_ref(),
+                        &self.provider_quota_updates,
+                        workspace_id,
+                        &self.deps.machine_id.0,
+                        meta.agent_config_id.as_deref(),
+                        &meta.agent_type,
+                        rate_limits,
+                    );
+                    if let Some(cid) = meta.agent_config_id.as_deref()
+                        && crate::automation_capacity::observe_rate_limits_into_capacity(
+                            &self.deps,
+                            workspace_id,
+                            cid,
+                            rate_limits,
+                            "push",
+                            self.deps.clock.now_epoch_ms().as_i64(),
+                        )
+                    {
+                        crate::loro_session_lifecycle::notify_supervisor_wake(
+                            &self.supervisor_wake,
+                            workspace_id,
+                        );
+                    }
+                }
+                true
+            }
             AcpInboundEvent::SubagentEvent { event } => {
                 let (is_roost, ready) = {
                     let target = self
@@ -447,6 +589,98 @@ impl LoroSessionRunner {
                     }
                 };
                 self.apply_subagent_events_batch(workspace_id, session_id, is_roost, ready, now_ms);
+                true
+            }
+            AcpInboundEvent::ContextWindowUsageUpdated { size, used } => {
+                if let Some(snapshot) = self.usage.enqueue_context_window_usage(
+                    workspace_id,
+                    session_id,
+                    *size,
+                    *used,
+                    now_ms,
+                ) {
+                    let usage = Arc::clone(&self.usage);
+                    let dp = Arc::clone(&self.data_plane);
+                    let ps = Arc::clone(&self.push_sink);
+                    let ws = workspace_id.clone();
+                    let sid = session_id.to_owned();
+                    tokio::task::spawn_blocking(move || {
+                        usage.persist_context_window_usage(&dp, &ps, &ws, &sid, &snapshot);
+                    });
+                }
+                true
+            }
+            AcpInboundEvent::SessionUsageUpdated { payload } => {
+                let (active_aid, acp_sid, is_roost) = {
+                    let target = self
+                        .existing_targets(workspace_id, session_id)
+                        .into_iter()
+                        .next();
+                    match target {
+                        Some((_, slot)) => {
+                            let guard = slot.lock();
+                            (
+                                guard.active_assistant_id.clone(),
+                                guard
+                                    .warm
+                                    .as_ref()
+                                    .map(|w| w.port.acp_session_id().to_owned())
+                                    .unwrap_or_default(),
+                                guard.is_roost,
+                            )
+                        }
+                        None => (None, String::new(), false),
+                    }
+                };
+                let is_idle_update = active_aid.is_none();
+                if let Some(aid) = active_aid {
+                    self.usage
+                        .record_active_assistant(workspace_id, session_id, &aid);
+                    self.usage
+                        .record_turn_delta(workspace_id, session_id, &aid, payload);
+                } else if let Some(last_aid) =
+                    self.usage.last_assistant_id(workspace_id, session_id)
+                    && self
+                        .usage
+                        .record_turn_delta(workspace_id, session_id, &last_aid, payload)
+                {
+                    let usage = Arc::clone(&self.usage);
+                    let dp = Arc::clone(&self.data_plane);
+                    let ps = Arc::clone(&self.push_sink);
+                    let ws = workspace_id.clone();
+                    let sid = session_id.to_owned();
+                    tokio::task::spawn_blocking(move || {
+                        usage.flush_turn_tokens(&dp, &ps, &ws, &sid, is_roost, Some(&last_aid));
+                    });
+                }
+                let usage = Arc::clone(&self.usage);
+                let usage_track = Arc::clone(&self.usage);
+                let dp = Arc::clone(&self.data_plane);
+                let engine = Arc::clone(&self.deps.engine);
+                let backend = self.deps.backend.clone();
+                let machine_id = self.deps.machine_id.0.clone();
+                let ws = workspace_id.clone();
+                let ws_track = workspace_id.clone();
+                let sid = session_id.to_owned();
+                let sid_track = session_id.to_owned();
+                let payload = payload.clone();
+                let handle = tokio::task::spawn_blocking(move || {
+                    if let Some(key) = usage.stage_cloud_usage_update(
+                        &dp,
+                        &engine,
+                        backend.as_ref(),
+                        &machine_id,
+                        &ws,
+                        &sid,
+                        &acp_sid,
+                        is_roost,
+                        &payload,
+                    ) && is_idle_update
+                    {
+                        usage.spawn_cloud_flush_key(backend.as_ref(), &ws, &sid, key);
+                    }
+                });
+                usage_track.track_staging(&ws_track, &sid_track, handle);
                 true
             }
             _ => false,
@@ -530,6 +764,19 @@ impl LoroSessionRunner {
         let mut rx = events_rx.lock().await;
         let mut flush_ticker = tokio::time::interval(STREAM_FLUSH_INTERVAL);
         flush_ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+        let mut unread_batcher = crate::conversation_parity::OutOfTurnUnreadBatcher::default();
+        let write_unread = |unread_ms: u64| {
+            let is_idle = matches!(slot.lock().state.phase, SessionPhase::Idle { .. });
+            let push_sink = self.push_sink.read().clone();
+            crate::conversation_parity::maybe_mark_out_of_turn_unread(
+                &self.data_plane,
+                push_sink.as_ref(),
+                &workspace_id,
+                &session_id,
+                is_idle,
+                unread_ms,
+            );
+        };
         loop {
             let late_deadline = {
                 let guard = slot.lock();
@@ -564,10 +811,17 @@ impl LoroSessionRunner {
             tokio::select! {
                 _ = stop_wait.notified() => {
                     self.flush_subagent_batch(&workspace_id, &session_id);
+                    if let Some(ms) = unread_batcher.flush_final() {
+                        write_unread(ms);
+                    }
                     break;
                 }
                 _ = flush_ticker.tick() => {
                     self.flush_subagent_batch(&workspace_id, &session_id);
+                    let now_ms = self.deps.clock.now_epoch_ms().as_u64();
+                    if let Some(ms) = unread_batcher.flush_due(now_ms) {
+                        write_unread(ms);
+                    }
                 }
                 () = tokio::time::sleep(Duration::from_millis(late_sleep_ms.unwrap_or(250))), if late_sleep_ms.is_some() => {
                     let now_ms = self.deps.clock.now_epoch_ms().as_u64();
@@ -585,6 +839,9 @@ impl LoroSessionRunner {
                 maybe_ev = rx.recv() => {
                     let Some((ev_gen, ev)) = maybe_ev.map(TaggedAcpEvent::into_parts) else {
                         self.flush_subagent_batch(&workspace_id, &session_id);
+                        if let Some(ms) = unread_batcher.flush_final() {
+                            write_unread(ms);
+                        }
                         let actions = self.step_slot(
                             &slot,
                             &session_id,
@@ -608,6 +865,12 @@ impl LoroSessionRunner {
                     if self.handle_session_info_acp_event(&workspace_id, &session_id, &ev, now_ms) {
                         continue;
                     }
+                    if crate::conversation_parity::should_mark_session_unread(&ev)
+                        && matches!(slot.lock().state.phase, SessionPhase::Idle { .. })
+                        && let Some(ms) = unread_batcher.on_chunk(now_ms)
+                    {
+                        write_unread(ms);
+                    }
                     let Some(kernel_ev) = map_idle_acp_event_to_kernel(ev, generation, now_ms, || {
                         if let Some(w) = slot.lock().warm.as_ref() {
                             w.exited.store(true, Ordering::SeqCst);
@@ -619,6 +882,9 @@ impl LoroSessionRunner {
                         matches!(kernel_ev, KernelEvent::NativeWorkProcessExited { .. });
                     if should_break {
                         self.flush_subagent_batch(&workspace_id, &session_id);
+                        if let Some(ms) = unread_batcher.flush_final() {
+                            write_unread(ms);
+                        }
                     }
                     let actions = self.step_slot(&slot, &session_id, kernel_ev, "idle_acp_pump");
                     for action in &actions {
@@ -643,6 +909,13 @@ impl LoroSessionRunner {
 
     pub(crate) fn set_archived_sessions(&self, tombstones: ArchiveTombstoneMap) {
         *self.archived_sessions.write() = Some(tombstones);
+    }
+
+    pub(crate) fn set_provider_quota_updates(
+        &mut self,
+        revisions: crate::rate_limits::ProviderQuotaRevisions,
+    ) {
+        self.provider_quota_updates = revisions;
     }
 
     pub(crate) fn known_workspace_ids(&self) -> Vec<String> {
@@ -697,6 +970,10 @@ impl LoroSessionRunner {
         *self.push_sink.write() = Some(sink);
     }
 
+    pub(crate) fn set_remote_sync(&self, handle: Arc<dyn lody_ports::RemoteSyncHandle>) {
+        *self.remote_sync.write() = Some(handle);
+    }
+
     pub(crate) fn clear_push_sink(&self) {
         *self.push_sink.write() = None;
     }
@@ -711,6 +988,10 @@ impl LoroSessionRunner {
 
     pub(crate) fn set_preview_cleanup_callback(&self, cb: PreviewCleanupCallback) {
         *self.preview_cleanup.write() = Some(cb);
+    }
+
+    pub(crate) fn set_host_instance(&self, host_instance: String) {
+        *self.host_instance.write() = Some(host_instance);
     }
 
     pub(crate) fn close_session_preview(&self, workspace_id: &WorkspaceId, session_id: &str) {
@@ -746,7 +1027,7 @@ impl LoroSessionRunner {
         collect_busy_or_draining_session_ids(&self.slots, self.deps.clock.now_epoch_ms().as_u64())
     }
 
-    pub(super) fn spawn_tracked_task<F>(&self, handle: &tokio::runtime::Handle, fut: F)
+    pub(crate) fn spawn_tracked_task<F>(&self, handle: &tokio::runtime::Handle, fut: F)
     where
         F: std::future::Future<Output = ()> + Send + 'static,
     {
@@ -804,7 +1085,7 @@ impl LoroSessionRunner {
             drain_slots.push(slot);
             if let Some(w) = warm {
                 w.active_generation.store(0, Ordering::SeqCst);
-                let port = w.port;
+                let port = Arc::clone(&w.port);
                 terminate_tasks.push(tokio::task::spawn_blocking(move || {
                     port.terminate()
                         .log_debug_if_err("loro_runner.shutdown_terminate");

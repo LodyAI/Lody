@@ -8,8 +8,8 @@ use crate::kernel_action_exec::{
 };
 use crate::loro_cancel::{CancelOutcome, execute_subagent_cancel, normalize_cancel_id_marker};
 use crate::mcp_mounts::{
-    McpMachineAccount, McpTurnAdmission, McpTurnContext, McpWorkspaceTrust,
-    build_session_mcp_mounts, external_mcp_digest, resolve_external_mcp_for_turn,
+    HttpRelayPreparer, McpMachineAccount, McpTurnAdmission, McpTurnContext, McpWorkspaceTrust,
+    build_session_mcp_mounts, external_mcp_digest, resolve_external_mcp_for_turn_with_leases,
 };
 use crate::session_history_sink::{
     BoundedFlushOutcome, BufferedPortTurn, PermissionPromptInput, PortHistorySink,
@@ -321,7 +321,70 @@ impl SessionHandle {
     }
 }
 
-pub(crate) fn extract_auto_resolve_at_ms(options: &[Value]) -> Option<u64> {
+/// Converts a relative `autoResolveAfterSeconds` carried in bridged elicitation `_meta`
+/// into absolute `autoResolveAtEpochSeconds` (and Codex millisecond `autoResolveAt`) using
+/// the injected clock, removing the temporary relative field so stored history matches TS.
+pub(crate) fn materialize_elicitation_deadline(meta: Option<&mut Value>, now_ms: u64) {
+    let Some(root) = meta.and_then(Value::as_object_mut) else {
+        return;
+    };
+    let already_absolute = root
+        .get("lody")
+        .and_then(|l| l.get("elicitation"))
+        .and_then(|e| e.get("autoResolveAtEpochSeconds"))
+        .and_then(Value::as_u64)
+        .is_some();
+    if already_absolute {
+        return;
+    }
+    let Some(after_sec) = root
+        .get("lody")
+        .and_then(|l| l.get("elicitation"))
+        .and_then(|e| e.get("autoResolveAfterSeconds"))
+        .and_then(Value::as_u64)
+    else {
+        return;
+    };
+    let deadline_ms = now_ms.saturating_add(after_sec.saturating_mul(1_000));
+    let epoch_sec = deadline_ms / 1_000;
+    if let Some(lody_elic) = root
+        .get_mut("lody")
+        .and_then(|l| l.get_mut("elicitation"))
+        .and_then(Value::as_object_mut)
+    {
+        drop(lody_elic.remove("autoResolveAfterSeconds"));
+        lody_elic.insert(
+            "autoResolveAtEpochSeconds".to_owned(),
+            serde_json::json!(epoch_sec),
+        );
+    }
+    if let Some(v2_elic) = root
+        .get_mut("ai.lody/elicitation")
+        .and_then(Value::as_object_mut)
+    {
+        drop(v2_elic.remove("autoResolveAfterSeconds"));
+        v2_elic.insert(
+            "autoResolveAtEpochSeconds".to_owned(),
+            serde_json::json!(epoch_sec),
+        );
+    }
+    if let Some(codex_req) = root
+        .get_mut("codex")
+        .and_then(|c| c.get_mut("requestUserInput"))
+        .and_then(Value::as_object_mut)
+    {
+        codex_req.insert(
+            "autoResolveAt".to_owned(),
+            serde_json::json!(epoch_sec.saturating_mul(1_000)),
+        );
+    }
+}
+
+pub(crate) fn extract_auto_resolve_at_ms(
+    options: &[Value],
+    meta: Option<&Value>,
+    now_ms: u64,
+) -> Option<u64> {
     for opt in options {
         if let Some(ts) = opt
             .get("autoResolveAt")
@@ -329,6 +392,27 @@ pub(crate) fn extract_auto_resolve_at_ms(options: &[Value]) -> Option<u64> {
             .and_then(Value::as_u64)
         {
             return Some(ts);
+        }
+    }
+    if let Some(m) = meta {
+        if let Some(sec) = m
+            .pointer("/lody/elicitation/autoResolveAtEpochSeconds")
+            .or_else(|| m.pointer("/ai.lody~1elicitation/autoResolveAtEpochSeconds"))
+            .and_then(Value::as_u64)
+        {
+            return Some(sec.saturating_mul(1_000));
+        }
+        if let Some(after_sec) = m
+            .pointer("/lody/elicitation/autoResolveAfterSeconds")
+            .and_then(Value::as_u64)
+        {
+            return Some(now_ms.saturating_add(after_sec.saturating_mul(1_000)));
+        }
+        if let Some(ms) = m
+            .pointer("/codex/requestUserInput/autoResolveAt")
+            .and_then(Value::as_u64)
+        {
+            return Some(ms);
         }
     }
     None
@@ -397,11 +481,14 @@ impl AcpEventSink for ActorAcpSink {
         let generation = Generation(self.active_generation.load(Ordering::SeqCst));
         let now_ms = self.clock.now_epoch_ms().as_u64();
         let mapped = match event {
-            AcpInboundEvent::MessageChunk { text } => Some(KernelEvent::AgentOutputChunk {
-                generation,
-                text,
-                observed_at_ms: now_ms,
-            }),
+            AcpInboundEvent::MessageChunk { text }
+            | AcpInboundEvent::PhasedMessageChunk { text, .. } => {
+                Some(KernelEvent::AgentOutputChunk {
+                    generation,
+                    text,
+                    observed_at_ms: now_ms,
+                })
+            }
             AcpInboundEvent::ThoughtChunk { text } => Some(KernelEvent::AgentThoughtChunk {
                 generation,
                 text,
@@ -451,13 +538,14 @@ impl AcpEventSink for ActorAcpSink {
                 request_id,
                 tool_call_id,
                 options,
+                meta,
                 ..
             } => Some(KernelEvent::AgentRequestedPermission {
                 generation,
                 request_id,
                 tool_call_id,
                 requested_at_ms: now_ms,
-                auto_resolve_at_ms: extract_auto_resolve_at_ms(&options),
+                auto_resolve_at_ms: extract_auto_resolve_at_ms(&options, meta.as_ref(), now_ms),
             }),
             AcpInboundEvent::SessionActivity { activity } => {
                 let mapped_act = match activity {
@@ -483,9 +571,14 @@ impl AcpEventSink for ActorAcpSink {
                     config_options: Value::Array(config_options),
                 })
             }
-            AcpInboundEvent::GoalUpdated { .. } | AcpInboundEvent::SessionTitleUpdated { .. } => {
-                None
-            }
+            AcpInboundEvent::GoalUpdated { .. }
+            | AcpInboundEvent::SessionTitleUpdated { .. }
+            | AcpInboundEvent::ContextWindowUsageUpdated { .. }
+            | AcpInboundEvent::SessionUsageUpdated { .. }
+            | AcpInboundEvent::ImageGenerationBegin { .. }
+            | AcpInboundEvent::ImageGenerationEnd { .. }
+            | AcpInboundEvent::InlineImageChunk { .. }
+            | AcpInboundEvent::RateLimitsUpdated { .. } => None,
             AcpInboundEvent::SubagentEvent { event } => {
                 self.send_ordered(ActorEvent::SubagentEvent { event });
                 return;
@@ -540,6 +633,7 @@ pub struct SessionSpawnOptions {
     pub base_branch: Option<String>,
     pub use_worktree: bool,
     pub custom_acp: Option<CustomCommandSpec>,
+    pub session_config: Option<lody_ports::AcpSessionStartupConfig>,
     pub settling_timeout: Duration,
     pub permission_timeout: Duration,
     pub cancel_drain_timeout: Duration,
@@ -548,12 +642,15 @@ pub struct SessionSpawnOptions {
     pub data_dir: Option<PathBuf>,
 }
 
+type RelayLeaseHandle = Arc<dyn std::any::Any + Send + Sync>;
+
 struct LiveAgentSlot {
     instance_id: String,
     active_generation: Arc<AtomicU64>,
     prompt_in_flight: Arc<AtomicBool>,
     exited: Arc<AtomicBool>,
     port: Arc<dyn AcpSessionPort>,
+    _mcp_relay_leases: Vec<RelayLeaseHandle>,
 }
 
 struct SessionActor {
@@ -564,7 +661,8 @@ struct SessionActor {
     mcp_stdio_mount_builder: Option<Arc<McpStdioMountBuilder>>,
     data_plane: Option<Arc<dyn DataPlaneSyncPort>>,
     mcp_workspace_trust: Option<McpWorkspaceTrust>,
-    claimed_mcp_mounts: Option<(String, Vec<McpServerMount>)>,
+    mcp_http_relay: Option<HttpRelayPreparer>,
+    claimed_mcp_mounts: Option<(String, Vec<McpServerMount>, Vec<RelayLeaseHandle>)>,
     acp_start_semaphore: Arc<Semaphore>,
     state: SessionState,
     live_agent: Option<LiveAgentSlot>,
@@ -581,6 +679,8 @@ struct SessionActor {
     pending_cancel_replies: Vec<(oneshot::Sender<PortResult<CancelOutcome>>, CancelOutcome)>,
     /// A completed turn left native background work running.
     pending_native_work: bool,
+    last_acp_failure: Option<lody_ports::AcpFailure>,
+    pending_perm_tool_calls: BTreeMap<String, String>,
     event_tx: mpsc::Sender<ActorEvent>,
     control_rx: mpsc::Receiver<ControlCommand>,
     event_rx: mpsc::Receiver<ActorEvent>,
@@ -610,6 +710,7 @@ pub fn spawn_session_actor(
         data_plane,
         None,
         None,
+        None,
     )
 }
 
@@ -623,6 +724,7 @@ pub(crate) fn spawn_session_actor_with_mcp_trust(
     acp_start_semaphore: Arc<Semaphore>,
     data_plane: Option<Arc<dyn DataPlaneSyncPort>>,
     mcp_workspace_trust: Option<McpWorkspaceTrust>,
+    mcp_http_relay: Option<HttpRelayPreparer>,
     diff_stats: Option<Arc<crate::turn_diff_stats::DiffStatsCoordinator>>,
 ) -> SessionHandle {
     let (control_tx, control_rx) = mpsc::channel(64);
@@ -657,6 +759,7 @@ pub(crate) fn spawn_session_actor_with_mcp_trust(
         mcp_stdio_mount_builder,
         data_plane,
         mcp_workspace_trust,
+        mcp_http_relay,
         claimed_mcp_mounts: None,
         acp_start_semaphore,
         state,
@@ -673,6 +776,8 @@ pub(crate) fn spawn_session_actor_with_mcp_trust(
         cancel_drain_deadline_ms: None,
         pending_cancel_replies: Vec::new(),
         pending_native_work: false,
+        last_acp_failure: None,
+        pending_perm_tool_calls: BTreeMap::new(),
         event_tx: event_tx.clone(),
         control_rx,
         event_rx,
@@ -1056,6 +1161,7 @@ impl SessionActor {
                 message,
                 failure,
             } => {
+                self.last_acp_failure = failure.clone();
                 let can_retry = matches!(
                     &self.state.phase,
                     SessionPhase::Running(r)
@@ -1126,12 +1232,18 @@ impl SessionActor {
                             owner_user_id: self.state.default_requester_user_id.clone(),
                             advertises_session_activity,
                         };
+                        let relay_leases = self
+                            .claimed_mcp_mounts
+                            .as_ref()
+                            .map(|(_, _, leases)| leases.clone())
+                            .unwrap_or_default();
                         self.live_agent = Some(LiveAgentSlot {
                             instance_id,
                             active_generation,
                             prompt_in_flight: Arc::new(AtomicBool::new(false)),
                             exited,
                             port: Arc::from(port),
+                            _mcp_relay_leases: relay_leases,
                         });
                         self.process_event_loop(KernelEvent::AgentPrepared {
                             generation,
@@ -1374,7 +1486,7 @@ impl SessionActor {
             &admitted.turn_id.0,
             input_cfg,
         );
-        let external_mcp_mounts = resolve_external_mcp_for_turn(
+        let external_mcp = resolve_external_mcp_for_turn_with_leases(
             self.data_plane.clone(),
             &self.opts.workspace_id,
             &self.opts.session_id,
@@ -1393,13 +1505,18 @@ impl SessionActor {
                         backend: Arc::clone(backend),
                         clock: Arc::clone(&self.deps.clock),
                         data_dir: self.opts.data_dir.clone(),
+                        http_relay: self.mcp_http_relay.clone(),
                     })
                 }),
             },
         )
         .await;
-        let mcp_selection_digest = external_mcp_digest(&external_mcp_mounts);
-        self.claimed_mcp_mounts = Some((admitted.turn_id.0.clone(), external_mcp_mounts));
+        let mcp_selection_digest = external_mcp_digest(&external_mcp.mounts);
+        self.claimed_mcp_mounts = Some((
+            admitted.turn_id.0.clone(),
+            external_mcp.mounts,
+            external_mcp.relay_leases,
+        ));
         let invocation = FrozenTurnInvocation {
             turn_id: admitted.turn_id.0,
             requester_user_id: admitted.verified_requester.0,
@@ -2093,8 +2210,8 @@ impl SessionActor {
                 let external_mounts = self
                     .claimed_mcp_mounts
                     .as_ref()
-                    .filter(|(id, _)| id == &turn_id)
-                    .map_or(&[][..], |(_, mounts)| mounts.as_slice());
+                    .filter(|(id, _, _)| id == &turn_id)
+                    .map_or(&[][..], |(_, mounts, _)| mounts.as_slice());
                 let mcp_mounts = build_session_mcp_mounts(
                     &self.mcp_endpoint,
                     self.mcp_stdio_mount_builder.as_ref(),
@@ -2112,7 +2229,7 @@ impl SessionActor {
                     env,
                     mcp_mounts,
                     resume_session_id: None,
-                    session_config: None,
+                    session_config: self.opts.session_config.clone(),
                 };
                 let spec_for_launch = spec.clone();
                 let data_plane = self.data_plane.clone();
@@ -2139,8 +2256,8 @@ impl SessionActor {
                     let result = tokio::task::spawn_blocking(move || {
                         let _held_permit = permit;
                         let data_dir_for_launch = data_dir_opt.clone();
-                        let (launch, profile) = if custom {
-                            (spec_for_launch, None)
+                        let (launch, profile, broker) = if custom {
+                            (spec_for_launch, None, None)
                         } else {
                             resolve_local_agent(
                                 &deps,
@@ -2151,20 +2268,30 @@ impl SessionActor {
                             )?
                         };
                         let port = if let Some(ref p) = profile {
-                            let mut lease =
-                                crate::managed_profile::process_lease::register_profile_process(
-                                    &p.profile_dir,
-                                    true,
-                                    false,
-                                    "agent account",
-                                )?;
-                            match deps.acp.launch_session(&launch, sink) {
-                                Ok(port) => Box::new(
-                                    crate::managed_profile::LeasedAcpSessionPort::new(port, lease),
+                            let mut lease = if p.uses_lease() {
+                                Some(
+                                    crate::managed_profile::process_lease::register_profile_process(
+                                        p.profile_dir(),
+                                        true,
+                                        false,
+                                        p.error_subject(),
+                                    )?,
                                 )
-                                    as Box<dyn AcpSessionPort>,
+                            } else {
+                                None
+                            };
+                            match deps.acp.launch_session(&launch, sink) {
+                                Ok(port) => {
+                                    Box::new(crate::managed_profile::LeasedAcpSessionPort::new(
+                                        port, lease, broker,
+                                    ))
+                                        as Box<dyn AcpSessionPort>
+                                }
                                 Err(err) => {
-                                    lease.abandon_before_spawn();
+                                    if let Some(ref mut l) = lease {
+                                        l.abandon_before_spawn();
+                                    }
+                                    drop(broker);
                                     return Err(err);
                                 }
                             }
@@ -2298,6 +2425,7 @@ impl SessionActor {
                     slot.prompt_in_flight.store(true, Ordering::SeqCst);
                     if let Err(err) = slot.port.send_prompt(&prompt_text) {
                         slot.prompt_in_flight.store(false, Ordering::SeqCst);
+                        self.last_acp_failure = err.acp_failure().cloned();
                         let can_retry = matches!(
                             &self.state.phase,
                             SessionPhase::Running(r) if r.can_retry_stale_acp_before_events(self.state.workspace_encrypted)
@@ -2337,6 +2465,8 @@ impl SessionActor {
                     request_id: request_id.clone(),
                 });
                 let now_ms = self.deps.clock.now_epoch_ms().as_u64();
+                self.pending_perm_tool_calls
+                    .insert(request_id.clone(), tool_call_id.clone());
                 self.history_sink
                     .publish_permission_prompt(
                         &turn_id,
@@ -2346,6 +2476,7 @@ impl SessionActor {
                             tool_call_id,
                             title: None,
                             options: Vec::new(),
+                            meta: None,
                             now_ms,
                         },
                     )
@@ -2365,6 +2496,7 @@ impl SessionActor {
                         .clone()
                         .unwrap_or_else(|| "cancelled".to_string()),
                 });
+                drop(self.pending_perm_tool_calls.remove(&request_id));
                 if let Some(slot) = &self.live_agent {
                     slot.port
                         .reply_permission(&PermissionDecision {
@@ -2372,6 +2504,7 @@ impl SessionActor {
                             selected_option_id,
                             cancelled,
                             notes: None,
+                            meta: None,
                         })
                         .log_warn_if_err("actor.reply_permission");
                 }
@@ -2382,12 +2515,13 @@ impl SessionActor {
                 ..
             } => {
                 let now_ms = self.deps.clock.now_epoch_ms().as_u64();
+                let tc_id = self.pending_perm_tool_calls.remove(&request_id);
                 self.history_sink
                     .resolve_permission_outcome(
                         &turn_id,
                         "",
                         &request_id,
-                        None,
+                        tc_id.as_deref(),
                         &[],
                         None,
                         true,
@@ -2407,6 +2541,7 @@ impl SessionActor {
                             selected_option_id: None,
                             cancelled: true,
                             notes: None,
+                            meta: None,
                         })
                         .log_warn_if_err("actor.cancel_pending_permission");
                 }
@@ -2443,9 +2578,14 @@ impl SessionActor {
                     },
                     None => DiffCaptureScope::UncommittedOnly,
                 };
-                let error_text = match &reason {
-                    TurnTerminalReason::AgentFailed { code } => Some(code.clone()),
-                    _ => None,
+                let (error_text, error_failure) = match &reason {
+                    TurnTerminalReason::AgentFailed { code } => {
+                        (Some(code.clone()), self.last_acp_failure.take())
+                    }
+                    _ => {
+                        self.last_acp_failure = None;
+                        (None, None)
+                    }
                 };
                 let budgets = FinalizationStageBudgets {
                     diff_capture: self.opts.settling_timeout,
@@ -2466,6 +2606,7 @@ impl SessionActor {
                             reason: &reason,
                             finalization_ctx,
                             error_text,
+                            error_failure,
                             workdir,
                             diff_scope,
                             diff_store: &self.deps.diff_store,
@@ -2530,6 +2671,7 @@ impl SessionActor {
                                 &format!("native-work-interrupted-{turn_id}"),
                                 "native_work_interrupted",
                                 "Background agent work ended before returning to idle; result is unknown.",
+                                None,
                             )
                             .await;
                 }
@@ -2619,14 +2761,15 @@ fn resolve_local_agent(
     spec: AcpSpawnSpec,
 ) -> PortResult<(
     AcpSpawnSpec,
-    Option<crate::managed_profile::ResolvedAgentProfile>,
+    Option<crate::managed_profile::ResolvedManagedProfile>,
+    Option<crate::managed_profile::codex_broker::CodexCredentialBroker>,
 )> {
     let (agent, id) = if let Some(binding) = spec.adapter_id.strip_prefix("builtin:") {
         binding.split_once(':').unwrap_or((binding, ""))
     } else if deps.artifacts.is_builtin(&spec.adapter_id) {
         (spec.adapter_id.as_str(), "")
     } else {
-        return Ok((spec, None));
+        return Ok((spec, None, None));
     };
     let (mut cfg, raw_opt) = if id.is_empty() {
         (
@@ -2662,39 +2805,57 @@ fn resolve_local_agent(
             "Built-in agent does not match the saved configuration",
         ));
     }
-    let resolved_profile = if let Some(ref raw) = raw_opt {
+    let (resolved_profile, broker) = if let Some(ref raw) = raw_opt {
         let binding = crate::managed_profile::parse_provider_account_binding(raw)?;
         if let Some(dir) = crate::managed_profile::resolve_profile_data_dir(data_dir) {
-            match crate::managed_profile::resolve_profile_for_provider(
+            let resolved = crate::managed_profile::resolve_profile_for_provider(
                 &dir,
                 &workspace.0,
                 &deps.machine_id.0,
                 &cfg,
                 &binding,
                 false,
-            )? {
-                Some(crate::managed_profile::ResolvedManagedProfile::AgentOauth(p)) => {
-                    if p.agent_type == "claude"
-                        && let Some(host_home) = lody_env::home_dir()
-                    {
-                        crate::managed_profile::sync_claude_shared_assets(&p, &host_home);
-                    }
-                    cfg.env
-                        .insert(p.home_env_key().to_string(), p.home_string());
-                    Some(p)
+            )?;
+            let mut broker = None;
+            if let Some(ref p) = resolved {
+                if let crate::managed_profile::ResolvedManagedProfile::AgentOauth(agent) = p
+                    && agent.agent_type == "claude"
+                    && let Some(host_home) = lody_env::home_dir()
+                {
+                    crate::managed_profile::sync_claude_shared_assets(agent, &host_home);
                 }
-                None => None,
+                if let crate::managed_profile::ResolvedManagedProfile::Codex(codex) = p
+                    && let crate::managed_profile::codex_store::CodexAuthProfileSpec::ApiKey {
+                        ref base_url,
+                        ..
+                    } = codex.profile
+                {
+                    let api_key =
+                        crate::managed_profile::codex_store::CodexProfileStore::from_data_dir(&dir)
+                            .api_key(codex)?;
+                    broker = Some(
+                        crate::managed_profile::codex_broker::CodexCredentialBroker::start(
+                            base_url, &api_key,
+                        )?,
+                    );
+                }
+                p.apply_config_env(
+                    &mut cfg.env,
+                    broker.as_ref().map(|b| b.base_url.as_str()),
+                    broker.as_ref().map(|b| b.capability.as_str()),
+                );
             }
+            (resolved, broker)
         } else if binding.account_profile.is_some() || binding.codex_auth.is_some() {
             return Err(PortError::new(
                 PortErrorKind::Unavailable,
                 "Managed account profile data directory unavailable",
             ));
         } else {
-            None
+            (None, None)
         }
     } else {
-        None
+        (None, None)
     };
     let mut launch = deps
         .artifacts
@@ -2702,8 +2863,133 @@ fn resolve_local_agent(
     let env = (deps.agent_env_builder)(&launch.command);
     launch.env = crate::acp_helpers::merge_agent_spawn_env(&cfg, env, launch.env);
     if let Some(ref profile) = resolved_profile {
-        launch.env = crate::managed_profile::prepare_profile_env(profile, &launch.env);
+        launch.env = crate::managed_profile::prepare_managed_profile_env(
+            profile,
+            &launch.env,
+            broker.as_ref().map(|b| b.base_url.as_str()),
+            broker.as_ref().map(|b| b.capability.as_str()),
+        );
     }
     launch.session_config = spec.session_config;
-    Ok((launch, resolved_profile))
+    Ok((launch, resolved_profile, broker))
+}
+
+#[cfg(test)]
+mod elicitation_deadline_tests {
+    use super::*;
+    use crate::session_history_sink::{LoroHistorySink, SessionHistorySink};
+    use lody_ports::{
+        DataPlaneDelta, DataPlaneRoom, DataPlaneSyncResult, LoroSessionDocMutation, VirtualClock,
+    };
+    use serde_json::json;
+
+    #[derive(Default)]
+    struct CapturingDp {
+        mutations: Mutex<Vec<LoroSessionDocMutation>>,
+    }
+
+    impl DataPlaneSyncPort for CapturingDp {
+        fn export_room_delta(
+            &self,
+            _: &WorkspaceId,
+            _: &DataPlaneRoom,
+            _: Option<&str>,
+        ) -> PortResult<DataPlaneSyncResult> {
+            Ok(DataPlaneSyncResult {
+                server_version: None,
+                payload: None,
+            })
+        }
+        fn import_room_delta(
+            &self,
+            _: &WorkspaceId,
+            _: &DataPlaneRoom,
+            _: DataPlaneDelta,
+        ) -> PortResult<Option<String>> {
+            Ok(None)
+        }
+        fn mutate_loro_session_doc(
+            &self,
+            _: &WorkspaceId,
+            _: &str,
+            _: bool,
+            mutation: &LoroSessionDocMutation,
+        ) -> PortResult<Option<String>> {
+            self.mutations.lock().push(mutation.clone());
+            Ok(Some("ok".to_owned()))
+        }
+    }
+
+    #[tokio::test]
+    async fn stored_elicitation_history_item_has_absolute_deadline_matching_kernel() {
+        let now_ms = 1_700_000_000_500u64;
+        let expected_epoch_sec = (now_ms + 120_000) / 1_000;
+        let expected_deadline_ms = expected_epoch_sec * 1_000;
+
+        let mut meta = Some(json!({
+            "lody": { "elicitation": { "version": 1, "questions": [], "autoResolveAfterSeconds": 120 } },
+            "ai.lody/elicitation": { "version": 1, "questions": [] },
+            "codex": { "requestUserInput": { "version": 1, "questions": [] } }
+        }));
+        materialize_elicitation_deadline(meta.as_mut(), now_ms);
+        let kernel_deadline = extract_auto_resolve_at_ms(&[], meta.as_ref(), now_ms);
+        assert_eq!(kernel_deadline, Some(expected_deadline_ms));
+
+        let dp_raw = Arc::new(CapturingDp::default());
+        let sink = LoroHistorySink {
+            data_plane: Arc::clone(&dp_raw) as Arc<dyn DataPlaneSyncPort>,
+            push_sink: Arc::new(RwLock::new(None)),
+            roost_mutated: Arc::new(RwLock::new(None)),
+            clock: Arc::new(VirtualClock::new(now_ms)),
+            workspace_id: WorkspaceId("ws-1".to_owned()),
+            session_id: "s-1".to_owned(),
+            is_roost: false,
+            writer: None,
+            unconfirmed_write_error: Arc::new(Mutex::new(None)),
+            pending_tool_details: Default::default(),
+        };
+        sink.publish_permission_prompt(
+            "t-1",
+            "a-1",
+            PermissionPromptInput {
+                request_id: "req-1".to_owned(),
+                tool_call_id: "tc-1".to_owned(),
+                title: Some("Pick".to_owned()),
+                options: vec![json!({ "optionId": "answer", "kind": "allow_once" })],
+                meta,
+                now_ms,
+            },
+        )
+        .await;
+
+        let mutations = dp_raw.mutations.lock();
+        let stored_pr = mutations
+            .iter()
+            .find_map(|m| match m {
+                LoroSessionDocMutation::UpsertAssistantToolCall {
+                    permission_request: Some(pr),
+                    ..
+                } => Some(pr),
+                _ => None,
+            })
+            .expect("stored permissionRequest mutation");
+        let stored_meta = &stored_pr["_meta"];
+        assert_eq!(
+            stored_meta["lody"]["elicitation"]["autoResolveAtEpochSeconds"],
+            expected_epoch_sec
+        );
+        assert_eq!(
+            stored_meta["ai.lody/elicitation"]["autoResolveAtEpochSeconds"],
+            expected_epoch_sec
+        );
+        assert_eq!(
+            stored_meta["codex"]["requestUserInput"]["autoResolveAt"],
+            expected_deadline_ms
+        );
+        assert!(
+            stored_meta["lody"]["elicitation"]
+                .get("autoResolveAfterSeconds")
+                .is_none()
+        );
+    }
 }

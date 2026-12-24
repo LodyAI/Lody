@@ -23,6 +23,7 @@ pub(super) struct RpcOffer {
     turn: LoroPendingUserTurn,
     expires_at: u64,
     accept_seq: u64,
+    rpc_verified_e2ee: bool,
 }
 
 pub(super) type RpcPendingTurnMap = BTreeMap<(String, String), VecDeque<RpcOffer>>;
@@ -127,6 +128,44 @@ impl LoroSessionRunner {
         }
     }
 
+    /// `turn.user_id` is the verified signer in encrypted workspaces: the turn gate replaces the
+    /// row's own value before this runs.
+    pub(super) fn build_mcp_turn_context(
+        &self,
+        workspace_encrypted: bool,
+        meta: &lody_ports::LoroMetaSessionInfo,
+        turn: &LoroPendingUserTurn,
+        turn_verified: bool,
+    ) -> crate::mcp_mounts::McpTurnContext {
+        let non_empty = |uid: Option<&str>| {
+            uid.map(str::trim)
+                .filter(|uid| !uid.is_empty())
+                .map(ToOwned::to_owned)
+        };
+        let mcp_requester = match non_empty(turn.user_id.as_deref()) {
+            None if !workspace_encrypted => non_empty(meta.owner_user_id.as_deref()),
+            requester => requester,
+        };
+        crate::mcp_mounts::McpTurnContext {
+            admission: Some(crate::mcp_mounts::McpTurnAdmission {
+                engine: Arc::clone(&self.deps.engine),
+                was_encrypted: workspace_encrypted,
+                trust: self.mcp_workspace_trust.clone(),
+                turn_verified,
+            }),
+            machine_account: self.deps.backend.as_ref().and_then(|backend| {
+                mcp_requester.map(|uid| crate::mcp_mounts::McpMachineAccount {
+                    machine: self.deps.machine_id.clone(),
+                    requester: lody_ports::UserId(uid),
+                    backend: Arc::clone(backend),
+                    clock: Arc::clone(&self.deps.clock),
+                    data_dir: self.data_dir.clone(),
+                    http_relay: self.mcp_http_relay.clone(),
+                })
+            }),
+        }
+    }
+
     pub(super) fn clear_all_rpc_pending_turns(&self, workspace_id: &str, session_id: &str) {
         self.rpc_pending_turns
             .lock()
@@ -183,7 +222,7 @@ impl LoroSessionRunner {
         }
     }
 
-    pub(super) fn has_rpc_pending_turn(&self, workspace_id: &str, session_id: &str) -> bool {
+    pub(crate) fn has_rpc_pending_turn(&self, workspace_id: &str, session_id: &str) -> bool {
         self.rpc_pending_turns
             .lock()
             .contains_key(&(workspace_id.to_string(), session_id.to_string()))
@@ -843,7 +882,7 @@ impl LoroSessionRunner {
         &self,
         workspace_id: &WorkspaceId,
         session_id: &str,
-    ) -> PortResult<Option<LoroPendingUserTurn>> {
+    ) -> PortResult<Option<(LoroPendingUserTurn, bool)>> {
         let key = (workspace_id.0.clone(), session_id.to_owned());
         loop {
             let Some((id, expires_at)) = self
@@ -925,7 +964,7 @@ impl LoroSessionRunner {
                     }
                     continue;
                 }
-                return Ok(Some(offer.turn));
+                return Ok(Some((offer.turn, offer.rpc_verified_e2ee)));
             }
         }
     }
@@ -950,21 +989,23 @@ impl LoroSessionRunner {
         }
     }
 
+    #[cfg(test)]
     pub(crate) fn offer_rpc_turn(
         &self,
         workspace_id: &WorkspaceId,
         session_id: &str,
         turn: LoroPendingUserTurn,
     ) -> PortResult<String> {
-        self.offer_rpc_turn_with_origin(workspace_id, session_id, turn, None)
+        self.offer_rpc_turn_with_verification(workspace_id, session_id, turn, None, false)
     }
 
-    pub(crate) fn offer_rpc_turn_with_origin(
+    pub(crate) fn offer_rpc_turn_with_verification(
         &self,
         workspace_id: &WorkspaceId,
         session_id: &str,
         turn: LoroPendingUserTurn,
         input_origin: Option<&str>,
+        rpc_verified_e2ee: bool,
     ) -> PortResult<String> {
         self.note_known_workspace(workspace_id);
         if self.shutdown_token.is_cancelled() {
@@ -1023,6 +1064,7 @@ impl LoroSessionRunner {
                             turn,
                             expires_at: now.saturating_add(OFFER_LIFETIME_MS),
                             accept_seq,
+                            rpc_verified_e2ee,
                         });
                         "accepted"
                     }

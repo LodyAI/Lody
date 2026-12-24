@@ -2,11 +2,11 @@ use crate::DaemonDependencies;
 use crate::McpStdioMountBuilder;
 use crate::acp_helpers::{PromptFailureDisposition, prompt_failure_kernel_events};
 use crate::loro_prompt_blocks::{
-    build_loro_prompt_blocks_with_trusted, prepend_agent_switch_replay_block,
+    build_loro_prompt_blocks_with_decorations, prepend_agent_switch_replay_block,
 };
 use crate::session_history_sink::{
     LoroHistorySink, PendingPermMeta, SessionHistorySink, ToolCallDetailInput,
-    apply_turn_config_options, execute_native_completion_sink, map_native_activity,
+    execute_native_completion_sink, map_native_activity,
 };
 use lody_app::McpHttpEndpointConfig;
 use lody_kernel::{
@@ -43,7 +43,8 @@ pub(crate) enum TaggedAcpEvent {
 impl TaggedAcpEvent {
     fn new(generation: Generation, event: AcpInboundEvent) -> Self {
         match event {
-            AcpInboundEvent::MessageChunk { text } => Self::Message(generation, text),
+            AcpInboundEvent::MessageChunk { text }
+            | AcpInboundEvent::PhasedMessageChunk { text, .. } => Self::Message(generation, text),
             AcpInboundEvent::ThoughtChunk { text } => Self::Thought(generation, text),
             other => Self::Other(generation, Box::new(other)),
         }
@@ -67,6 +68,18 @@ pub(crate) struct WarmLoroAgent {
     pub active_generation: Arc<AtomicU64>,
     pub events_rx: Arc<tokio::sync::Mutex<mpsc::UnboundedReceiver<TaggedAcpEvent>>>,
     pub exited: Arc<AtomicBool>,
+    pub is_builtin_grok: bool,
+    pub github_credential_lease: Option<Arc<crate::git_credential_broker::GitCredentialLease>>,
+    pub credential_owner_user_id: Option<String>,
+    pub _mcp_relay_leases: Vec<Arc<dyn std::any::Any + Send + Sync>>,
+}
+
+impl Drop for WarmLoroAgent {
+    fn drop(&mut self) {
+        if let Some(lease) = &self.github_credential_lease {
+            lease.revoke();
+        }
+    }
 }
 
 pub(crate) struct IdlePumpHandle {
@@ -101,6 +114,13 @@ impl Drop for InFlightTurnGuard {
     }
 }
 
+#[derive(Debug, Clone)]
+pub(crate) struct PendingNativeCompletion {
+    pub turn_id: String,
+    pub assistant_id: String,
+    pub outcome: lody_kernel::TurnOutcome,
+}
+
 pub(crate) struct SessionSlot {
     pub state: SessionState,
     pub warm: Option<WarmLoroAgent>,
@@ -120,8 +140,11 @@ pub(crate) struct SessionSlot {
     pub drain_active_tx: watch::Sender<bool>,
     pub cancel_waiters: Vec<oneshot::Sender<()>>,
     pub pending_perm_meta: BTreeMap<String, PendingPermMeta>,
+    pub was_grok_always_approve: bool,
+    pub pending_native_completion: Option<PendingNativeCompletion>,
     pub native_watch_tx: watch::Sender<(NativeSessionActivity, bool)>,
     pub turn_generation_active: Option<Generation>,
+    pub last_acp_failure: Option<lody_ports::AcpFailure>,
     pub active_assistant_id: Option<String>,
     pub in_flight_turn_id: Option<String>,
     pub pre_submit_canceled_turn_id: Option<String>,
@@ -131,10 +154,15 @@ pub(crate) struct SessionSlot {
     pub retire_lock: Arc<tokio::sync::Mutex<()>>,
     pub worktree_lease: Option<WorktreeLease>,
     pub resolved_workdir: Option<PathBuf>,
+    pub turn_diff_baseline_rx:
+        Option<tokio::sync::oneshot::Receiver<(lody_ports::TurnDiffBaseline, bool)>>,
+    pub turn_file_evidence: crate::turn_file_evidence::TurnFileEvidenceCollector,
     pub cancel_drain_deadline_ms: Option<u64>,
     pub turn_input_configs: BTreeMap<String, Value>,
     pub tonbo_hold: Option<Arc<crate::tonbo_hold::TonboHoldManager>>,
     pub active_work_hold_id: Option<String>,
+    pub last_activity_ms: Option<u64>,
+    pub image_gen_active_calls: std::collections::BTreeSet<String>,
 }
 
 impl SessionSlot {
@@ -167,8 +195,11 @@ impl SessionSlot {
             drain_active_tx,
             cancel_waiters: Vec::new(),
             pending_perm_meta: BTreeMap::new(),
+            was_grok_always_approve: false,
+            pending_native_completion: None,
             native_watch_tx,
             turn_generation_active: None,
+            last_acp_failure: None,
             active_assistant_id: None,
             in_flight_turn_id: None,
             pre_submit_canceled_turn_id: None,
@@ -177,10 +208,14 @@ impl SessionSlot {
             retire_lock: Arc::new(tokio::sync::Mutex::new(())),
             worktree_lease: None,
             resolved_workdir: None,
+            turn_diff_baseline_rx: None,
+            turn_file_evidence: crate::turn_file_evidence::TurnFileEvidenceCollector::default(),
             cancel_drain_deadline_ms: None,
             turn_input_configs: BTreeMap::new(),
             tonbo_hold: None,
             active_work_hold_id: None,
+            last_activity_ms: None,
+            image_gen_active_calls: std::collections::BTreeSet::new(),
         }
     }
 
@@ -297,7 +332,7 @@ impl SessionSlot {
         if let Some(w) = warm {
             w.active_generation.store(0, Ordering::SeqCst);
             terminate_port_blocking(
-                w.port,
+                Arc::clone(&w.port),
                 "loro_runner.drop_warm_terminate_join",
                 "loro_runner.drop_warm_terminate",
             )
@@ -324,22 +359,39 @@ impl SessionSlot {
         if let Some(w) = warm {
             w.active_generation.store(0, Ordering::SeqCst);
             spawn_background_port_terminate(
-                w.port,
+                Arc::clone(&w.port),
                 "loro_runner.detach_agent_terminate_join",
                 "loro_runner.detach_agent_terminate",
             );
         }
     }
 
-    pub(crate) fn sync_warm_for_turn(&mut self, cwd: &Path, fallback_user_id: Option<&str>) {
+    pub(crate) fn sync_warm_for_turn(
+        &mut self,
+        cwd: &Path,
+        fallback_user_id: Option<&str>,
+        expected_owner_user_id: Option<&str>,
+        expected_session_id: &str,
+        expected_machine_id: &str,
+    ) {
+        let credentials_stale = self.warm.as_ref().is_some_and(|warm| {
+            crate::git_credential_broker::validate_warm_credentials(
+                warm.credential_owner_user_id.as_deref(),
+                warm.github_credential_lease.as_deref(),
+                expected_session_id,
+                expected_machine_id,
+                expected_owner_user_id,
+            )
+            .is_err()
+        });
         if let Some(warm) = &self.warm
-            && (warm.exited.load(Ordering::SeqCst) || warm.cwd != cwd)
+            && (warm.exited.load(Ordering::SeqCst) || warm.cwd != cwd || credentials_stale)
         {
             // Retire dead warm handle inside kernel phase if still cached.
             if let Some(w) = self.warm.take() {
                 w.active_generation.store(0, Ordering::SeqCst);
                 spawn_background_port_terminate(
-                    w.port,
+                    Arc::clone(&w.port),
                     "loro_runner.dead_warm_terminate_join",
                     "loro_runner.dead_warm_terminate",
                 );
@@ -517,6 +569,7 @@ pub(crate) async fn forward_loro_permission_reply(
     selected_option_id: Option<String>,
     cancelled: bool,
     notes: Option<String>,
+    meta: Option<Value>,
     now_ms: u64,
 ) -> bool {
     // A history reply is already durable. Replacing it would erase client metadata.
@@ -542,6 +595,7 @@ pub(crate) async fn forward_loro_permission_reply(
         selected_option_id: selected_option_id.clone(),
         cancelled,
         notes,
+        meta,
     };
     let ok = matches!(
         tokio::task::spawn_blocking(move || p_owned.reply_permission(&dec)).await,
@@ -556,6 +610,79 @@ pub(crate) async fn forward_loro_permission_reply(
         });
     }
     ok
+}
+
+fn is_grok_always_approve_enabled(config_options: &[Value]) -> bool {
+    config_options.iter().any(|opt| {
+        opt.get("id").and_then(Value::as_str) == Some("permission_mode")
+            && opt.get("type").and_then(Value::as_str) == Some("select")
+            && opt.get("currentValue").and_then(Value::as_str) == Some("always-approve")
+    })
+}
+
+pub(crate) struct AutoApprovedPermission {
+    pub request_id: String,
+    pub perm_meta: PendingPermMeta,
+    pub selected_option_id: Option<String>,
+    pub cancelled: bool,
+}
+
+/// Collects and removes queued permissions that must auto-resolve when Grok transitions
+/// `permission_mode` into `always-approve`. The caller in `loro_session_runner.rs` drives
+/// `kernel::session::step()` (preserving I-5) and forwards replies via `forward_loro_permission_reply`.
+pub(crate) fn collect_grok_always_approve_permissions(
+    slot: &Arc<Mutex<SessionSlot>>,
+    config_options: &Value,
+) -> (Vec<AutoApprovedPermission>, Option<Arc<dyn AcpSessionPort>>) {
+    let Some(opts) = config_options.as_array() else {
+        return (Vec::new(), None);
+    };
+    let mut guard = slot.lock();
+    let is_grok = guard.warm.as_ref().is_some_and(|w| w.is_builtin_grok);
+    if !is_grok {
+        guard.was_grok_always_approve = false;
+        return (Vec::new(), None);
+    }
+    let now_always = is_grok_always_approve_enabled(opts);
+    let entered = now_always && !guard.was_grok_always_approve;
+    // Unrelated config updates must not drain requests queued while already in always-approve.
+    guard.was_grok_always_approve = now_always;
+    if !entered {
+        return (Vec::new(), None);
+    }
+    let keys: Vec<String> = guard.pending_perm_meta.keys().cloned().collect();
+    let mut items = Vec::new();
+    for request_id in keys {
+        let Some(perm_meta) = guard.pending_perm_meta.get(&request_id).cloned() else {
+            continue;
+        };
+        let req = serde_json::json!({ "options": perm_meta.options });
+        let Some(outcome) = lody_agent::quirks::grok::auto_permission_outcome(opts, &req, true)
+        else {
+            continue;
+        };
+        let (selected_option_id, cancelled) =
+            if outcome.get("outcome").and_then(Value::as_str) == Some("selected") {
+                (
+                    outcome
+                        .get("optionId")
+                        .and_then(Value::as_str)
+                        .map(ToOwned::to_owned),
+                    false,
+                )
+            } else {
+                (None, true)
+            };
+        guard.pending_perm_meta.remove(&request_id);
+        items.push(AutoApprovedPermission {
+            request_id,
+            perm_meta,
+            selected_option_id,
+            cancelled,
+        });
+    }
+    let port = guard.warm.as_ref().map(|w| Arc::clone(&w.port));
+    (items, port)
 }
 
 pub(crate) enum DispatchPromptOutcome {
@@ -605,12 +732,13 @@ pub(crate) async fn dispatch_loro_prompt_to_port(
     workspace_encrypted: bool,
     replay_prompt_text: Option<&str>,
     goal_control: Option<&lody_ports::AcpGoalPromptControl>,
+    decorations: &crate::prompt_provenance::TurnPromptDecorations,
 ) -> DispatchPromptOutcome {
     let workspace_id = &sink.workspace_id;
     let session_id = sink.session_id.as_str();
     let machine_owner_user_id =
         resolve_prompt_machine_owner(sink, meta, turn, workspace_encrypted).await;
-    let send_res = match build_loro_prompt_blocks_with_trusted(
+    let send_res = match build_loro_prompt_blocks_with_decorations(
         attachments,
         workspace_id,
         session_id,
@@ -618,27 +746,48 @@ pub(crate) async fn dispatch_loro_prompt_to_port(
         workspace_encrypted,
         machine_owner_user_id.as_deref(),
         trusted_local_paths,
+        decorations,
     )
     .await
     {
         Ok(mut prompt_blocks) => {
             prepend_agent_switch_replay_block(&mut prompt_blocks, replay_prompt_text);
-            if let Err(err) = apply_turn_config_options(&port, turn).await {
-                Err(err)
-            } else {
-                let port_send = Arc::clone(&port);
-                let goal_control_owned = goal_control.cloned();
-                tokio::task::spawn_blocking(move || match goal_control_owned.as_ref() {
-                    Some(control) => crate::session_goal::send_goal_prompt_to_port(
-                        &port_send,
-                        control,
-                        &prompt_blocks,
-                    ),
-                    None => port_send.send_prompt_blocks(&prompt_blocks),
-                })
+            if meta.acp_session_id.is_none()
+                && meta.parent_session_id.is_none()
+                && goal_control.is_none()
+                && let Ok(Some(run)) = crate::project_group::read_project_run(
+                    &sink.data_plane,
+                    workspace_id,
+                    session_id,
+                )
                 .await
-                .unwrap_or_else(|e| Err(PortError::new(PortErrorKind::Internal, format!("{e}"))))
+            {
+                prompt_blocks.push(lody_ports::AcpPromptBlock::Text {
+                    text: run.prompt_context(),
+                });
             }
+            let rejected =
+                crate::turn_robustness::apply_turn_config_options_with_warnings(&port, turn).await;
+            if !rejected.is_empty() {
+                crate::turn_robustness::record_config_warning_notice(
+                    sink,
+                    &turn.turn_id,
+                    &rejected,
+                )
+                .await;
+            }
+            let port_send = Arc::clone(&port);
+            let goal_control_owned = goal_control.cloned();
+            tokio::task::spawn_blocking(move || match goal_control_owned.as_ref() {
+                Some(control) => crate::session_goal::send_goal_prompt_to_port(
+                    &port_send,
+                    control,
+                    &prompt_blocks,
+                ),
+                None => port_send.send_prompt_blocks(&prompt_blocks),
+            })
+            .await
+            .unwrap_or_else(|e| Err(PortError::new(PortErrorKind::Internal, format!("{e}"))))
         }
         Err(err) => Err(err),
     };
@@ -647,7 +796,8 @@ pub(crate) async fn dispatch_loro_prompt_to_port(
         return DispatchPromptOutcome::Started;
     };
     let (can_retry, already_cancelling) = {
-        let guard = slot.lock();
+        let mut guard = slot.lock();
+        guard.last_acp_failure = err.acp_failure().cloned();
         let retry = matches!(
             &guard.state.phase,
             SessionPhase::Running(r) if r.can_retry_stale_acp_before_events(workspace_encrypted)
@@ -698,6 +848,7 @@ pub(crate) enum RunningAcpEventStep {
         tool_call_id: String,
         title: String,
         options: Vec<Value>,
+        meta: Option<Value>,
     },
     Events {
         flush_text: bool,
@@ -720,7 +871,8 @@ pub(crate) fn translate_running_acp_event(
     let mut flush_thought = false;
     let mut events = Vec::new();
     match ev {
-        AcpInboundEvent::MessageChunk { text } => {
+        AcpInboundEvent::MessageChunk { text }
+        | AcpInboundEvent::PhasedMessageChunk { text, .. } => {
             flush_thought = true;
             events.push(KernelEvent::AgentOutputChunk {
                 generation,
@@ -762,6 +914,16 @@ pub(crate) fn translate_running_acp_event(
             locations,
             tool_name,
         } => {
+            slot.lock().turn_file_evidence.record_tool_call_detail(
+                &tool_call_id,
+                &status,
+                kind.as_deref(),
+                raw_input.as_ref(),
+                raw_output.as_ref(),
+                content.as_ref(),
+                meta.as_ref(),
+                &locations,
+            );
             flush_text = true;
             flush_thought = true;
             events.push(KernelEvent::AgentToolCallDetail {
@@ -793,12 +955,14 @@ pub(crate) fn translate_running_acp_event(
             tool_call_id,
             title,
             options,
+            meta,
         } => {
             return RunningAcpEventStep::Permission {
                 request_id,
                 tool_call_id,
                 title,
                 options,
+                meta,
             };
         }
         AcpInboundEvent::SessionActivity { activity } => {
@@ -821,7 +985,13 @@ pub(crate) fn translate_running_acp_event(
         }
         AcpInboundEvent::GoalUpdated { .. }
         | AcpInboundEvent::SessionTitleUpdated { .. }
-        | AcpInboundEvent::SubagentEvent { .. } => {}
+        | AcpInboundEvent::SubagentEvent { .. }
+        | AcpInboundEvent::ContextWindowUsageUpdated { .. }
+        | AcpInboundEvent::SessionUsageUpdated { .. }
+        | AcpInboundEvent::ImageGenerationBegin { .. }
+        | AcpInboundEvent::ImageGenerationEnd { .. }
+        | AcpInboundEvent::InlineImageChunk { .. }
+        | AcpInboundEvent::RateLimitsUpdated { .. } => {}
         AcpInboundEvent::PromptFinished { stop_reason } => {
             flush_text = true;
             flush_thought = true;
@@ -839,7 +1009,8 @@ pub(crate) fn translate_running_acp_event(
             flush_text = true;
             flush_thought = true;
             let (can_retry, already_cancelling) = {
-                let guard = slot.lock();
+                let mut guard = slot.lock();
+                guard.last_acp_failure = failure.clone();
                 let retry = matches!(
                     &guard.state.phase,
                     SessionPhase::Running(r) if r.can_retry_stale_acp_before_events(workspace_encrypted)
@@ -926,6 +1097,10 @@ pub(crate) fn is_turn_scoped_acp_event(event: &AcpInboundEvent) -> bool {
     matches!(
         event,
         AcpInboundEvent::MessageChunk { .. }
+            | AcpInboundEvent::PhasedMessageChunk { .. }
+            | AcpInboundEvent::InlineImageChunk { .. }
+            | AcpInboundEvent::ImageGenerationBegin { .. }
+            | AcpInboundEvent::ImageGenerationEnd { .. }
             | AcpInboundEvent::ThoughtChunk { .. }
             | AcpInboundEvent::ToolStatus { .. }
             | AcpInboundEvent::ToolCallDetail { .. }
@@ -1290,7 +1465,8 @@ pub(crate) fn map_idle_acp_event_to_kernel(
                 exit_code,
             })
         }
-        AcpInboundEvent::MessageChunk { text } => Some(KernelEvent::AgentOutputChunk {
+        AcpInboundEvent::MessageChunk { text }
+        | AcpInboundEvent::PhasedMessageChunk { text, .. } => Some(KernelEvent::AgentOutputChunk {
             generation,
             text,
             observed_at_ms: now_ms,
@@ -1334,7 +1510,13 @@ pub(crate) fn map_idle_acp_event_to_kernel(
         | AcpInboundEvent::PermissionRequest { .. }
         | AcpInboundEvent::GoalUpdated { .. }
         | AcpInboundEvent::SessionTitleUpdated { .. }
+        | AcpInboundEvent::RateLimitsUpdated { .. }
         | AcpInboundEvent::SubagentEvent { .. }
+        | AcpInboundEvent::ContextWindowUsageUpdated { .. }
+        | AcpInboundEvent::SessionUsageUpdated { .. }
+        | AcpInboundEvent::ImageGenerationBegin { .. }
+        | AcpInboundEvent::ImageGenerationEnd { .. }
+        | AcpInboundEvent::InlineImageChunk { .. }
         | AcpInboundEvent::PromptFinished { .. }
         | AcpInboundEvent::PromptFailed { .. } => None,
     }
@@ -1344,7 +1526,7 @@ pub(crate) fn map_idle_acp_event_to_kernel(
 pub(crate) async fn launch_loro_acp_session_port_with_policy(
     deps: Arc<DaemonDependencies>,
     cfg_owned: AgentConfigRecord,
-    managed_profile: Option<crate::managed_profile::ResolvedAgentProfile>,
+    managed_profile: Option<crate::managed_profile::ResolvedManagedProfile>,
     cwd_owned: PathBuf,
     mcp_mounts: Vec<McpServerMount>,
     resume_owned: Option<String>,
@@ -1352,6 +1534,8 @@ pub(crate) async fn launch_loro_acp_session_port_with_policy(
     sink_for_spawn: Arc<dyn AcpEventSink>,
     strict_resume: bool,
     gitlab_config_entries: Vec<(String, String)>,
+    git_identity_patch: crate::git_identity::GitIdentityEnvPatch,
+    github_cred_launch: Option<crate::gh_shim::GithubSessionEnvLaunch>,
 ) -> Result<Arc<dyn AcpSessionPort>, PortError> {
     let launched = tokio::task::spawn_blocking(move || {
         crate::managed_profile::launch_acp_session_with_profile(
@@ -1361,6 +1545,16 @@ pub(crate) async fn launch_loro_acp_session_port_with_policy(
             mcp_mounts,
             managed_profile.as_ref(),
             |spec| {
+                git_identity_patch.apply_to_map(&mut spec.env);
+                if let Some(gh) = &github_cred_launch {
+                    gh.apply(&mut spec.env).map_err(|e| {
+                        PortError::from_source(
+                            PortErrorKind::Internal,
+                            format!("non-owner shell isolation failed: {e}"),
+                            e,
+                        )
+                    })?;
+                }
                 if !gitlab_config_entries.is_empty() {
                     let overlay =
                         lody_env::append_git_config_env_overlay(&spec.env, &gitlab_config_entries);
@@ -1370,6 +1564,7 @@ pub(crate) async fn launch_loro_acp_session_port_with_policy(
                 }
                 spec.resume_session_id = resume_owned;
                 spec.session_config = session_config;
+                Ok(())
             },
             |spec| {
                 if strict_resume {
@@ -1421,6 +1616,7 @@ pub(crate) async fn cancel_pending_permissions_for_settling(
                         selected_option_id: None,
                         cancelled: true,
                         notes: None,
+                        meta: None,
                     })
                 })
                 .await,
@@ -1542,12 +1738,16 @@ pub(crate) struct WarmAgentSpawnRequest<'a> {
     pub workspace_id: &'a WorkspaceId,
     pub session_id: &'a str,
     pub cfg: &'a AgentConfigRecord,
-    pub managed_profile: Option<&'a crate::managed_profile::ResolvedAgentProfile>,
+    pub managed_profile: Option<&'a crate::managed_profile::ResolvedManagedProfile>,
     pub cwd: &'a Path,
     pub fingerprint: &'a str,
     pub external_mcp_mounts: &'a [McpServerMount],
+    pub mcp_relay_leases: Vec<Arc<dyn std::any::Any + Send + Sync>>,
     pub mcp_selection_digest: &'a str,
     pub gitlab_config_entries: &'a [(String, String)],
+    pub git_identity_patch: &'a crate::git_identity::GitIdentityEnvPatch,
+    pub github_cred_launch: Option<&'a crate::gh_shim::GithubSessionEnvLaunch>,
+    pub credential_owner_user_id: Option<&'a str>,
     pub resume_session_id: Option<&'a str>,
     pub session_config: Option<lody_ports::AcpSessionStartupConfig>,
     pub generation: Generation,
@@ -1571,6 +1771,7 @@ pub(crate) async fn install_warm_acp_port(
                 SessionPhase::Preparing { generation: g, .. } if *g == req.generation
             );
         if still_preparing {
+            guard.was_grok_always_approve = false;
             guard.warm = Some(WarmLoroAgent {
                 instance_id: instance_id.clone(),
                 fingerprint: req.fingerprint.to_string(),
@@ -1580,6 +1781,18 @@ pub(crate) async fn install_warm_acp_port(
                 active_generation: Arc::clone(&active_generation),
                 events_rx: Arc::new(tokio::sync::Mutex::new(ev_rx)),
                 exited,
+                is_builtin_grok: req.cfg.cli_type == "builtin" && req.cfg.agent_type == "grok",
+                github_credential_lease: req
+                    .github_cred_launch
+                    .and_then(|g| g.lease.as_ref().map(Arc::clone)),
+                credential_owner_user_id: req
+                    .credential_owner_user_id
+                    .map(ToOwned::to_owned)
+                    .or_else(|| {
+                        req.github_cred_launch
+                            .and_then(|g| g.bound_owner_user_id.clone())
+                    }),
+                _mcp_relay_leases: req.mcp_relay_leases.clone(),
             });
             guard
                 .native_watch_tx

@@ -68,8 +68,16 @@ impl ConvexAuthProvider for ProfileE2eeCloudRpc {
         Ok(Some(jwt))
     }
 
+    fn cached_convex_bearer(&self) -> Option<String> {
+        self.broker.cached_jwt()
+    }
+
     fn invalidate(&self, rejected: &str) -> bool {
         self.broker.invalidate_if_matches(rejected)
+    }
+
+    fn clear_cache(&self) {
+        self.broker.clear();
     }
 }
 

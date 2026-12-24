@@ -13,6 +13,10 @@ use std::collections::BTreeMap;
 use std::process::Command;
 use tokio::sync::watch;
 
+#[cfg(unix)]
+#[path = "worktree_setup.rs"]
+mod worktree_setup;
+
 struct TestWorkdirArtifacts;
 
 impl ArtifactRegistryPort for TestWorkdirArtifacts {
@@ -426,6 +430,29 @@ fn build_real_loro_runtime(
     acp_state: Arc<ScriptedWorkdirAcpState>,
     term_sink: Arc<dyn TerminalEventSink>,
 ) -> DaemonRuntime {
+    build_real_loro_runtime_with_backend(
+        hub,
+        data_dir,
+        default_cwd,
+        repos_root,
+        machine_id,
+        acp_state,
+        term_sink,
+        None,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn build_real_loro_runtime_with_backend(
+    hub: &Arc<LoroEngineHub>,
+    data_dir: &Path,
+    default_cwd: &Path,
+    repos_root: &Path,
+    machine_id: &str,
+    acp_state: Arc<ScriptedWorkdirAcpState>,
+    term_sink: Arc<dyn TerminalEventSink>,
+    backend: Option<Arc<dyn lody_ports::BackendPort>>,
+) -> DaemonRuntime {
     let mid = MachineId(machine_id.to_string());
     let pty = PortablePtyManager::new();
     pty.register_sink(1, term_sink);
@@ -454,7 +481,7 @@ fn build_real_loro_runtime(
             acp: Arc::new(ScriptedWorkdirAcpLauncher { state: acp_state }),
             pty: Arc::new(pty),
             worktree: Arc::new(GitWorktreeManager::new(repos_root)),
-            backend: None,
+            backend,
             clock: Arc::new(SystemClock::new()),
             ids: Arc::new(SystemIdGenerator::new()),
         },
@@ -1571,6 +1598,9 @@ async fn integrated_worktree_explicit_cwd_stale_cancel_new_turn_and_restart() {
 
     // 3. Simulate daemon restart with an interrupted `processing` turn in the worktree session,
     // verify startup recovery settles it + post-restart turn re-enters the exact same worktree!
+    // Shutdown waits only the 40 ms settling timeout for a finalization still in flight, which
+    // would then clear the crash state written below.
+    wait_until_runtime_idle(&runtime_1).await;
     runtime_1.shutdown().await;
     let mut crash_meta = BTreeMap::new();
     crash_meta.insert("latestUserMsgId".to_string(), json!("t-wt-crash"));
@@ -1958,8 +1988,8 @@ async fn p1_archiving_child_or_grandchild_preserves_parent_worktree_branch_conte
         expected_wt_canon
     );
 
-    // Archiving the parent session itself also preserves its worktree, ignored files, and branch
-    // (deferred to TS-parity worktree GC rather than immediate deletion on archive).
+    // Archiving the parent session removes its clean worktree directory (and ignored files,
+    // matching TS) while preserving its git branch.
     runtime
         .execute_async(
             &caller,
@@ -1970,14 +2000,14 @@ async fn p1_archiving_child_or_grandchild_preserves_parent_worktree_branch_conte
         )
         .await
         .expect("archive parent");
-    assert!(
-        expected_wt.is_dir(),
-        "archiving parent itself must preserve its worktree directory"
-    );
-    assert_eq!(
-        std::fs::read_to_string(&env_path).expect("read .env after parent archive"),
-        "DUMMY_TOKEN=temp_fixture_only\n"
-    );
+    tokio::time::timeout(Duration::from_secs(15), async {
+        while expected_wt.exists() {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .expect("archiving parent must remove its clean worktree directory");
+    assert!(!env_path.exists(), "ignored files are discarded on archive");
     assert!(
         Command::new("git")
             .args(["rev-parse", "--verify", &parent_branch])
@@ -2165,8 +2195,7 @@ async fn roost_session_recovers_interrupted_turn_across_disk_reopen_for_graceful
 
         // Phase 1: open disk hub, run turn into processing + assistant output, then restart.
         {
-            let hub_1 =
-                LoroEngineHub::open_dir(&data_dir, MachineId(mid.to_string())).expect("open hub_1");
+            let hub_1 = reopen_hub(&data_dir, MachineId(mid.to_string())).await;
             seed_loro_session_and_config(
                 &hub_1,
                 &ws,
@@ -2234,8 +2263,7 @@ async fn roost_session_recovers_interrupted_turn_across_disk_reopen_for_graceful
         }
 
         // Phase 2: cold reopen from disk and verify automatic continuation runs and settles.
-        let hub_2 =
-            LoroEngineHub::open_dir(&data_dir, MachineId(mid.to_string())).expect("reopen hub_2");
+        let hub_2 = reopen_hub(&data_dir, MachineId(mid.to_string())).await;
         let acp_2 = Arc::new(ScriptedWorkdirAcpState::default());
         let term_2 = Arc::new(RecordingTerminalSink::default());
         let rt_2 = build_real_loro_runtime(
@@ -2265,3 +2293,7 @@ async fn roost_session_recovers_interrupted_turn_across_disk_reopen_for_graceful
         rt_2.shutdown().await;
     }
 }
+
+#[cfg(unix)]
+#[path = "loro_worktree_terminal/project_group.rs"]
+mod project_group;

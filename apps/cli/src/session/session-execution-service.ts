@@ -3750,6 +3750,7 @@ export class SessionExecutionService {
 
   /** Capture a handle bound to the currently active Turn so delayed permission settles cannot affect a successor Turn. */
   capturePermissionWaitHandle(sessionId: SessionId): {
+    stopSignal: AbortSignal;
     isCurrentTurn: () => boolean;
     beginPermissionWait: (requestId: string) => void;
     endPermissionWait: (requestId: string) => void;
@@ -3759,6 +3760,7 @@ export class SessionExecutionService {
     const isCurrentTurn = () =>
       !captured.isReleased && this.turnControl.get(sessionId) === captured;
     return {
+      stopSignal: captured.stopSignal,
       isCurrentTurn,
       beginPermissionWait: (requestId: string) => {
         if (!isCurrentTurn()) return;

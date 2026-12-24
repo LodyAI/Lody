@@ -276,6 +276,49 @@ impl ExecutionIntentAuthority for TestV2IntentAuthority {
 }
 
 #[test]
+fn agent_config_that_syncs_after_the_attach_job_probe_stays_readable() {
+    use lody_ports::{DataPlaneRoom, DataPlaneSyncPort};
+
+    let temp = tempfile::tempdir().unwrap();
+    let mid = MachineId("m_fresh".into());
+    let hub = LoroEngineHub::open_dir(temp.path(), mid.clone()).expect("open hub");
+    let ws = WorkspaceId("ws_cloud".into());
+    let machine_flock = DataPlaneRoom::FlockDoc {
+        flock_doc_id: format!("{}:mf:{}", ws.0, mid.0),
+    };
+
+    // A fresh daemon asks for pending setup jobs on attach, before the first sync.
+    let jobs = hub
+        .control_machine_agents_with_capabilities(&ws, json!({ "action": "_jobs" }), &[])
+        .expect("job probe");
+    assert_eq!(jobs, json!([]));
+
+    hub.flock_put_batch(
+        &ws,
+        &machine_flock,
+        &[(
+            &["agentConfig", "cfg-cloud"],
+            &json!({
+                "id": "cfg-cloud",
+                "machineId": mid.0,
+                "name": "Cloud Claude",
+                "cliType": "builtin",
+                "agentType": "claude",
+                "env": {}
+            }),
+        )],
+    )
+    .expect("first sync delivers the config");
+    hub.mark_remote_room_bootstrapped(&ws, &machine_flock)
+        .expect("mark synced");
+
+    let config = hub
+        .read_agent_config(&ws, &mid.0, "cfg-cloud")
+        .expect("read config");
+    assert!(config.is_some(), "the synced config must be launchable");
+}
+
+#[test]
 fn encrypted_workspace_signs_machine_intents_and_enforces_schedule_authorization() {
     let mid = MachineId("m_e2ee_1".to_string());
     let ws = WorkspaceId("ws_e2ee_real".to_string());
@@ -307,6 +350,9 @@ fn encrypted_workspace_signs_machine_intents_and_enforces_schedule_authorization
             turn_id: tid.clone(),
             prompt_text: "resume".to_string(),
             adapter_id: "codex".to_string(),
+            input_config: None,
+            derived_from: None,
+            schedule_run: None,
         })
         .unwrap_err();
     assert_eq!(unconfigured_err.kind, PortErrorKind::CapabilityUnavailable);
@@ -346,6 +392,9 @@ fn encrypted_workspace_signs_machine_intents_and_enforces_schedule_authorization
         turn_id: tid.clone(),
         prompt_text: "continue after CI".to_string(),
         adapter_id: "codex".to_string(),
+        input_config: None,
+        derived_from: None,
+        schedule_run: None,
     };
     let signed = engine.sign_machine_turn_intent(&req).unwrap();
     assert_eq!(signed.signer_device_id, "dev_p384_1");
@@ -1397,13 +1446,16 @@ fn register_project_upserts_renamed_same_path_and_skips_write_when_unchanged() {
         // Seed git_summary on the stored record so we verify rename preserves it.
         let mut with_summary = created.clone();
         with_summary.git_summary = Some(expected_git_summary.clone());
-        hub.flock_put(
-            &ws,
-            &flock_key_room,
-            &["localProject", &project_id.0],
-            &serde_json::to_value(&with_summary).unwrap(),
-        )
-        .unwrap();
+        // A row already in the current shape, so re-registering it has nothing to upgrade.
+        let mut row = serde_json::to_value(&with_summary).unwrap();
+        let fields = row.as_object_mut().unwrap();
+        let id = fields.remove("project_id").unwrap();
+        fields.insert("id".to_string(), id);
+        let root_path = fields.remove("root_path").unwrap();
+        fields.insert("rootPath".to_string(), root_path);
+        fields.insert("createdAtMs".to_string(), json!(1));
+        hub.flock_put(&ws, &flock_key_room, &["localProject", &project_id.0], &row)
+            .unwrap();
 
         let version_before_noop = hub
             .export_room_delta(&ws, &mf_room, None)
@@ -1921,6 +1973,15 @@ fn machine_owned_agent_survives_reopen_without_publishing_launch_secrets() {
     });
     let open = || LoroEngineHub::open_dir(temp.path(), mid.clone()).unwrap();
     let hub = open();
+    // The first Machine Flock sync has completed.
+    lody_ports::DataPlaneSyncPort::mark_remote_room_bootstrapped(
+        &*hub,
+        &ws,
+        &lody_ports::DataPlaneRoom::FlockDoc {
+            flock_doc_id: format!("{}:mf:{}", ws.0, mid.0),
+        },
+    )
+    .expect("mark first sync");
     let claim = json!({"action":"_claim_provider_request","id":"auth","expiresAt":123,"_now":1});
     assert_eq!(
         hub.control_machine_agents(&ws, claim.clone()).unwrap(),
@@ -1982,6 +2043,15 @@ fn machine_owned_agent_setup_survives_restart_and_rejects_stale_publication() {
     let mid = MachineId("agent-host".into());
     let open = || LoroEngineHub::open_dir(temp.path(), mid.clone()).unwrap();
     let hub = open();
+    // The first Machine Flock sync has completed.
+    lody_ports::DataPlaneSyncPort::mark_remote_room_bootstrapped(
+        &*hub,
+        &ws,
+        &lody_ports::DataPlaneRoom::FlockDoc {
+            flock_doc_id: format!("{}:mf:{}", ws.0, mid.0),
+        },
+    )
+    .expect("mark first sync");
     let save = json!({"action":"save","setup":true,"expectedRevision":null,
         "config":{"id":"a","machineId":"agent-host","name":"Test","agentType":"deepseek","cliType":"builtin",
         "env":{"DEEPSEEK_BASE_URL":"https://example.org/v1","PRIVATE_BASE_URL":"https://example.org/?private=1","API_KEY":"synthetic"}}});

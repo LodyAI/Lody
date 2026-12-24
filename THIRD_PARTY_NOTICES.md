@@ -1291,11 +1291,11 @@ This list covers shipped production dependencies plus vendored third-party asset
 - `@loro-dev/flock @ 4.4.4` — https://github.com/loro-dev/flock/tree/main/ts
   - Author: Loro contributors
   - Description: TypeScript bindings for the Flock CRDT with mergeable export/import utilities.
-- `@loro-dev/roost @ 0.4.0` — https://www.npmjs.com/package/@loro-dev/roost
+- `@loro-dev/roost @ 0.5.0` — https://www.npmjs.com/package/@loro-dev/roost
   - Description: Browser conversation history and sync for Loro Roost
-- `@loro-dev/roost-node @ 0.4.0` — https://github.com/loro-dev/roost#readme
+- `@loro-dev/roost-node @ 0.5.0` — https://github.com/loro-dev/roost#readme
   - Description: Experimental worker-owned Node-API bindings for Loro Roost
-- `@loro-dev/roost-node-darwin-arm64 @ 0.4.0` — https://github.com/loro-dev/roost#readme
+- `@loro-dev/roost-node-darwin-arm64 @ 0.5.0` — https://github.com/loro-dev/roost#readme
   - Description: Experimental worker-owned Node-API bindings for Loro Roost (darwin-arm64)
 - `@loro-dev/sqlite-riverrun @ 0.5.0` — https://streams.loro.dev
   - Author: Loro Team
@@ -3713,11 +3713,11 @@ This list covers shipped production dependencies plus vendored third-party asset
 
 ### UNLICENSED (4)
 
-- `@loro-dev/json-patch @ 0.2.0-next.11` — https://www.npmjs.com/package/@loro-dev/json-patch
+- `@loro-dev/json-patch @ 0.3.0` — https://www.npmjs.com/package/@loro-dev/json-patch
   - Description: Standalone Loro JSON Patch state engine, diff/apply/compact, dual codecs, and optional LoroDoc bridge.
-- `@loro-dev/loro-repo-client @ 0.2.0-next.11` — https://www.npmjs.com/package/@loro-dev/loro-repo-client
+- `@loro-dev/loro-repo-client @ 0.3.0` — https://www.npmjs.com/package/@loro-dev/loro-repo-client
   - Description: Slim Loro Repo TypeScript client built on @loro-dev/json-patch and monotonic txId causality.
-- `@loro-dev/loro-repo-engine @ 0.2.0-next.11` — https://www.npmjs.com/package/@loro-dev/loro-repo-engine
+- `@loro-dev/loro-repo-engine @ 0.3.0` — https://www.npmjs.com/package/@loro-dev/loro-repo-engine
   - Description: The loro-repo engine, prebuilt as a Node-API addon. Source is not public (D3).
-- `@loro-dev/loro-repo-engine-darwin-arm64 @ 0.2.0-next.11` — https://www.npmjs.com/package/@loro-dev/loro-repo-engine-darwin-arm64
+- `@loro-dev/loro-repo-engine-darwin-arm64 @ 0.3.0` — https://www.npmjs.com/package/@loro-dev/loro-repo-engine-darwin-arm64
   - Description: Prebuilt loro-repo engine for darwin-arm64.

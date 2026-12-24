@@ -50,6 +50,7 @@ impl ArtifactRegistryPort for NoArtifacts {
 pub(super) struct ForkAcpState {
     /// `(fork request, cwd)` for every native `session/fork` launch.
     pub(super) forks: Mutex<Vec<(AcpForkRequest, PathBuf)>>,
+    pub(super) launched_mcp_names: Mutex<Vec<Vec<String>>>,
     pub(super) fresh_launches: AtomicUsize,
     /// Every prompt as `(ACP session id, text)`.
     pub(super) prompts: Mutex<Vec<(String, String)>>,
@@ -61,6 +62,10 @@ pub(super) struct ForkAcpState {
     pub(super) cancel_gate: Mutex<Option<std::sync::mpsc::Receiver<()>>>,
     /// Conversations the agent held before Lody knew it.
     pub(super) history: Mutex<Vec<(AgentHistorySession, Vec<Value>)>>,
+    /// When set, the next prompt emits a permission request `(request_id, tool_call_id)`
+    /// and waits for `reply_permission` before finishing.
+    pub(super) permission_prompts: Mutex<std::collections::VecDeque<(String, String)>>,
+    pub(super) permission_replies: Mutex<Vec<PermissionDecision>>,
 }
 
 struct ForkAcpSession {
@@ -82,6 +87,29 @@ impl AcpSessionPort for ForkAcpSession {
         if self.state.hold_prompts.load(Ordering::SeqCst) {
             return Ok(());
         }
+        if let Some((request_id, tool_call_id)) = self
+            .state
+            .permission_prompts
+            .lock()
+            .expect("permission_prompts")
+            .pop_front()
+        {
+            let sink = Arc::clone(&self.sink);
+            tokio::spawn(async move {
+                sink.on_acp_event(AcpInboundEvent::PermissionRequest {
+                    request_id,
+                    tool_call_id,
+                    title: "Run shell command".to_string(),
+                    options: vec![json!({
+                        "optionId": "allow_once",
+                        "name": "Allow once",
+                        "kind": "allow_once",
+                    })],
+                    meta: None,
+                });
+            });
+            return Ok(());
+        }
         let sink = Arc::clone(&self.sink);
         let reply = format!("ok:{prompt}");
         tokio::spawn(async move {
@@ -95,7 +123,21 @@ impl AcpSessionPort for ForkAcpSession {
     fn steer(&self, _prompt: &str) -> PortResult<SteerVerdict> {
         Ok(SteerVerdict::Applied)
     }
-    fn reply_permission(&self, _decision: &PermissionDecision) -> PortResult<()> {
+    fn reply_permission(&self, decision: &PermissionDecision) -> PortResult<()> {
+        self.state
+            .permission_replies
+            .lock()
+            .expect("permission_replies")
+            .push(decision.clone());
+        let sink = Arc::clone(&self.sink);
+        tokio::spawn(async move {
+            sink.on_acp_event(AcpInboundEvent::MessageChunk {
+                text: "permission-accepted".to_string(),
+            });
+            sink.on_acp_event(AcpInboundEvent::PromptFinished {
+                stop_reason: "end_turn".to_string(),
+            });
+        });
         Ok(())
     }
     fn cancel_turn(&self) -> PortResult<()> {
@@ -134,6 +176,11 @@ impl AcpLauncherPort for ForkAcpLauncher {
         spec: &AcpSpawnSpec,
         sink: Arc<dyn AcpEventSink>,
     ) -> PortResult<Box<dyn AcpSessionPort>> {
+        self.state
+            .launched_mcp_names
+            .lock()
+            .expect("mcp names")
+            .push(spec.mcp_mounts.iter().map(|m| m.name.clone()).collect());
         let n = self.state.fresh_launches.fetch_add(1, Ordering::SeqCst);
         Ok(Box::new(ForkAcpSession {
             acp_sid: spec
@@ -174,6 +221,11 @@ impl AcpLauncherPort for ForkAcpLauncher {
         fork: &AcpForkRequest,
         sink: Arc<dyn AcpEventSink>,
     ) -> PortResult<Box<dyn AcpSessionPort>> {
+        self.state
+            .launched_mcp_names
+            .lock()
+            .expect("mcp names")
+            .push(spec.mcp_mounts.iter().map(|m| m.name.clone()).collect());
         let mut forks = self.state.forks.lock().expect("forks");
         forks.push((fork.clone(), spec.cwd.clone()));
         if self.state.fail_forks.load(Ordering::SeqCst) {
@@ -218,6 +270,14 @@ pub(super) struct Fixture {
 
 impl Fixture {
     pub(super) fn new() -> Self {
+        Self::build(false)
+    }
+
+    pub(super) fn new_with_sqlite_inbox() -> Self {
+        Self::build(true)
+    }
+
+    fn build(use_sqlite_inbox: bool) -> Self {
         let temp = tempfile::tempdir().expect("tempdir");
         let data_dir = temp.path().join("data");
         let repos_root = temp.path().join("repos");
@@ -245,6 +305,16 @@ impl Fixture {
             &[(&["agentConfig", "cfg-fork"], &cfg)],
         )
         .expect("seed agent config");
+        let inbox: Arc<dyn InboxStorePort> = if use_sqlite_inbox {
+            Arc::new(
+                lody_sqlite::SqliteStore::open(lody_sqlite::SqliteDataLayout::with_machine_id(
+                    &data_dir, MID,
+                ))
+                .expect("sqlite inbox"),
+            )
+        } else {
+            Arc::new(MemoryInbox::default())
+        };
         let acp = Arc::new(ForkAcpState::default());
         let mid = MachineId(MID.to_string());
         let runtime = DaemonRuntime::with_settling_timeout(
@@ -259,7 +329,7 @@ impl Fixture {
                 storage_lease: None,
                 engine: Arc::new(RepoEngineClient::new(Arc::clone(&hub))),
                 history: Arc::new(lody_engine::RoostHistoryStore::new(Arc::clone(&hub))),
-                inbox: Arc::new(MemoryInbox::default()),
+                inbox,
                 projects: Arc::new(FlockProjectStore::local(Arc::clone(&hub))),
                 schedule_repo: Arc::new(UnavailableScheduleRepo),
                 schedule_ledger: Arc::new(UnavailableScheduleLedger),
@@ -316,7 +386,7 @@ impl Fixture {
             .expect("seed meta");
     }
 
-    async fn fork(&self, params: Value) -> SessionForkResponse {
+    pub(super) async fn fork(&self, params: Value) -> SessionForkResponse {
         let port = self.runtime.session_fork().expect("fork port");
         let ws = self.ws.clone();
         let spec = SessionForkSpec::parse(&params).expect("valid spec");

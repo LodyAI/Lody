@@ -16,7 +16,9 @@ pub mod execution;
 pub mod identity;
 pub mod machine_monitor;
 pub mod monitor_lease;
+pub mod notifications;
 pub mod operations;
+pub mod project_group;
 pub mod project_history;
 pub mod session_fork;
 pub mod session_history;
@@ -41,10 +43,12 @@ pub use backend::{
     CANONICAL_LODY_CLOUD_ORIGIN, CloudMachineWakeDecision, CloudMachineWakeRequest,
     CloudScheduleAlarmDeleteRequest, CloudScheduleAlarmDeleteResult,
     CloudScheduleAlarmUpsertRequest, CloudScheduleAlarmUpsertResult, CloudScheduleRequesterCheck,
-    ControlPlanePort, E2eeControlPort, EntitlementPort, EntitlementStatus, IceServerConfig,
-    IrohRelaySet, MachineAccessCheck, MachineAccessDecision, PullRequestAssociation,
-    ScmProviderKind, ScmProviderPort, ScmRepoCredential, StreamsSyncToken, TunnelProviderPort,
-    WellKnownDiscoveryDocument, derive_recovery_service_locator,
+    ControlPlanePort, E2eeControlPort, EntitlementPort, EntitlementStatus,
+    GithubCredentialCandidate, IceServerConfig, IrohRelaySet, MachineAccessCheck,
+    MachineAccessDecision, PullRequestAssociation, ScmProviderKind, ScmProviderPort,
+    ScmRepoCredential, SessionUsageReport, StreamsSyncToken, TunnelProviderPort,
+    UsageReportingPort, WellKnownDiscoveryDocument, WorkspaceUserProfile,
+    derive_recovery_service_locator,
 };
 pub use code_collab::{
     CODE_COLLAB_DIFF_MANIFEST_PATHS, CODE_COLLAB_DIFF_MAX_RAW_BYTES, CODE_COLLAB_DIFF_PAGE_BYTES,
@@ -148,8 +152,8 @@ pub use data_plane::{
     validate_schedule_title,
 };
 pub use effects::{
-    ClockPort, EpochMs, IdGeneratorPort, MonotonicMs, SequentialIdGenerator, VirtualClock,
-    encode_uri_component,
+    ClockPort, EpochMs, IdGeneratorPort, MonotonicMs, SERVER_CLOCK_DISCONTINUITY_MS,
+    SequentialIdGenerator, ServerClockCalibration, VirtualClock, encode_uri_component,
 };
 pub use error::{ErrorCode, ErrorDisposition, PortError, PortErrorKind, PortResult};
 pub use error_map::ErrorClass;
@@ -158,18 +162,18 @@ pub use execution::{
     AcpAuthenticateOutcome, AcpAuthenticateRequest, AcpAuthenticationProgress,
     AcpBinaryInstallOutcome, AcpBinaryProgress, AcpBinaryStatus, AcpCapabilityRefreshOutcome,
     AcpCapabilityRefreshRequest, AcpCommandSummary, AcpConfigOptionChoice, AcpConfigOptionSummary,
-    AcpEventSink, AcpForkRequest, AcpInboundEvent, AcpLauncherPort, AcpModeSummary,
+    AcpEventSink, AcpForkRequest, AcpInboundEvent, AcpInlineImage, AcpLauncherPort, AcpModeSummary,
     AcpModelSummary, AcpNativeActivity, AcpObservedSessionCapabilities, AcpPromptBlock,
     AcpProtocolVersion, AcpRuntimeUpdate, AcpSessionArchiveMode, AcpSessionArchiveOutcome,
     AcpSessionPort, AcpSessionStartupConfig, AcpSpawnSpec, ActiveInvocationContext,
-    AgentConfigRecord, ArtifactRegistryPort, AutomationHostOps, AutomationProgramContext,
-    AutomationProgramEvaluation, AutomationSandboxPort, BranchListPage, BranchListQuery,
-    BrowseDirectoryEntry, BrowseDirectoryPage, BrowseDirectoryQuery, BrowseEntryHints,
-    BrowseRootsInfo, CHILD_CREDENTIAL_ENV_BLOCKLIST, CODEX_PROFILE_LEGACY_LAUNCH_GUARD,
-    CheckoutBranchOutcome, CustomCommandSpec, DirectoryChildEntry, DirectoryListPage,
-    FileSearchResult, GitHostInstanceDescriptor, GithubMergeQueueFailure, GithubPollError,
-    GithubPollerClientPort, GithubPullRequestSnapshot, GithubWorkflowRunItem,
-    GithubWorkflowRunsSnapshot, InstalledArtifact, LocalProjectGitSummary,
+    AgentConfigRecord, ArchiveBackupOutcome, ArtifactRegistryPort, AutomationHostOps,
+    AutomationProgramContext, AutomationProgramEvaluation, AutomationSandboxPort, BranchListPage,
+    BranchListQuery, BrowseDirectoryEntry, BrowseDirectoryPage, BrowseDirectoryQuery,
+    BrowseEntryHints, BrowseRootsInfo, CHILD_CREDENTIAL_ENV_BLOCKLIST,
+    CODEX_PROFILE_LEGACY_LAUNCH_GUARD, CheckoutBranchOutcome, CustomCommandSpec,
+    DirectoryChildEntry, DirectoryListPage, FileSearchResult, GitHostInstanceDescriptor,
+    GithubMergeQueueFailure, GithubPollError, GithubPollerClientPort, GithubPullRequestSnapshot,
+    GithubWorkflowRunItem, GithubWorkflowRunsSnapshot, InstalledArtifact, LocalProjectGitSummary,
     LocalProjectRemovalPreflight, LocalProjectWorktreeCleanupItem, ManagedArtifactSource,
     McpEnvVar, McpHttpHeader, McpServerMount, McpServerTransport, PermissionDecision,
     PiExtensionDiscovery, PiExtensionEntry, PreparedProjectAdd, PreviewCandidateRecord,
@@ -198,12 +202,22 @@ pub use machine_monitor::{
     platform_machine_monitor_sample_ms,
 };
 pub use monitor_lease::{MonitorLeaseEffect, MonitorLeaseMachine, MonitorLeasePhase};
+pub use notifications::{
+    CloudNotificationPort, LiveActivityConversationItem, LiveActivityConversationStatus,
+    LiveActivityStatusCounts, LiveActivitySummaryRequest, LiveActivitySyncResult,
+    NotificationOutcome, NotificationPresentation, PermissionNotificationRequest,
+    PermissionResolutionRequest, TurnOutcomeNotificationRequest,
+};
 pub use operations::{
     AcceptOperationOutcome, AcceptOperationRequest, CHAIN_DEPTH_MAX, CHAIN_DEPTH_WARN_THRESHOLD,
     OPERATION_DEFAULT_DEADLINE_MS, OPERATION_MAX_DEADLINE_MS, OPERATION_MIN_DEADLINE_MS,
     OperationItemError, OperationItemRecord, OperationItemStatus, OperationKind, OperationState,
     SettledOperationNotice, StoredOperationRecord, build_operation_completion_value,
     extract_frozen_source_turn_id, format_iso_millis, operation_retry_identity_matches,
+};
+pub use project_group::{
+    ProjectGroupCheckout, ProjectGroupLocalRoot, ProjectGroupMemberState, ProjectGroupSource,
+    ProjectGroupWorktree,
 };
 pub use project_history::{
     ProjectHistoryAction, ProjectHistoryPort, ProjectHistoryProvider, ProjectHistoryRequest,
@@ -234,8 +248,9 @@ pub use storage::{
     NonGitCurrentDiffDescriptor, PendingInboxInputSummary, PrPollerRepoCooldown,
     PrPollerScopeBucket, PrPollerStorePort, ProjectStorePort, ScheduleCursorRecord,
     ScheduleLedgerPort, ScheduleLedgerRunRecord, ScheduleRunState, StorageLeaseMode,
-    StorageLeasePort, SubmissionStage, TurnDiffCompression, TurnDiffEventInput,
-    TurnDiffFileDescriptor, TurnDiffSummary, TurnFileRawBytes, TurnFileTexts,
+    StorageLeasePort, SubmissionStage, TurnDiffBaseline, TurnDiffBaselineFile, TurnDiffCompression,
+    TurnDiffEventInput, TurnDiffFileDescriptor, TurnDiffRoot, TurnDiffRootBaseline,
+    TurnDiffSummary, TurnFileEvidenceEvent, TurnFileRawBytes, TurnFileReplacement, TurnFileTexts,
     UnavailableAutomationStore, UnavailablePrPollerStore, UnavailableScheduleLedger,
     UnreadCompletedItemSummary,
 };

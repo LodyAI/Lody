@@ -168,6 +168,12 @@ pub enum E2eeConvexEndpoint {
         credential: Zeroizing<String>,
         epoch: u32,
     },
+    /// Per-slot status query matching `packages/cloud-api/src/e2ee-device.ts` (`e2eeMailbox:batchStatus`).
+    E2eeMailboxSlotStatuses {
+        workspace_id: String,
+        credential: Zeroizing<String>,
+        slots: Vec<Value>,
+    },
     E2eeMachineSharingReadHead {
         workspace_id: String,
         credential: Zeroizing<String>,
@@ -265,6 +271,7 @@ impl E2eeConvexEndpoint {
             | Self::E2eeMembersRead { .. }
             | Self::E2eeMailboxFetch { .. }
             | Self::E2eeMailboxBatchStatus { .. }
+            | Self::E2eeMailboxSlotStatuses { .. }
             | Self::E2eeRecoveryVaultReadEntry { .. }
             | Self::E2eeRecoveryVaultReadIndex { .. }
             | Self::E2eeRecoveryVaultHasAccountVault
@@ -332,7 +339,9 @@ impl E2eeConvexEndpoint {
             Self::E2eeMembersRetire { .. } => "e2eeMembers:retire",
             Self::E2eeMailboxPut { .. } => "e2eeMailbox:put",
             Self::E2eeMailboxFetch { .. } => "e2eeMailbox:fetch",
-            Self::E2eeMailboxBatchStatus { .. } => "e2eeMailbox:batchStatus",
+            Self::E2eeMailboxBatchStatus { .. } | Self::E2eeMailboxSlotStatuses { .. } => {
+                "e2eeMailbox:batchStatus"
+            }
             Self::E2eeMachineSharingReadHead { .. } => "e2eeMachineSharing:readHead",
             Self::E2eeMachineSharingReadVersion { .. } => "e2eeMachineSharing:readVersion",
             Self::E2eeMachineSharingCommit { .. } => "e2eeMachineSharing:commit",
@@ -384,6 +393,7 @@ impl E2eeConvexEndpoint {
             | Self::E2eeMailboxPut { workspace_id, .. }
             | Self::E2eeMailboxFetch { workspace_id, .. }
             | Self::E2eeMailboxBatchStatus { workspace_id, .. }
+            | Self::E2eeMailboxSlotStatuses { workspace_id, .. }
             | Self::E2eeMachineSharingReadHead { workspace_id, .. }
             | Self::E2eeMachineSharingReadVersion { workspace_id, .. }
             | Self::E2eeMachineSharingCommit { workspace_id, .. } => Some(workspace_id.as_str()),
@@ -687,6 +697,15 @@ impl E2eeConvexEndpoint {
                 "workspaceId": workspace_id,
                 "credential": credential.as_str(),
                 "epoch": epoch,
+            }),
+            Self::E2eeMailboxSlotStatuses {
+                workspace_id,
+                credential,
+                slots,
+            } => json!({
+                "workspaceId": workspace_id,
+                "credential": credential.as_str(),
+                "slots": slots,
             }),
             Self::E2eeMachineSharingReadHead {
                 workspace_id,

@@ -69,9 +69,8 @@ async fn wait_for_workspace_link_preserves_preupdate_concurrent_rebuild_and_shut
     use crate::convex_client::ConvexAsyncClient;
     use crate::loro_streams::StreamsHttpClient;
     use lody_ports::{
-        BackendNetworkPolicy, DataPlaneDelta, DataPlanePushSink, DataPlaneSyncPort,
-        DataPlaneSyncResult, RemoteCatalogBootstrap, RemoteSyncContext, SequentialIdGenerator,
-        VirtualClock, WorkspaceId,
+        BackendNetworkPolicy, DataPlanePushSink, RemoteCatalogBootstrap, RemoteSyncContext,
+        SequentialIdGenerator, VirtualClock,
     };
     use parking_lot::Mutex;
     use serde_json::Value;
@@ -79,30 +78,6 @@ async fn wait_for_workspace_link_preserves_preupdate_concurrent_rebuild_and_shut
     use std::path::PathBuf;
     use std::sync::atomic::AtomicBool;
     use tokio_util::sync::CancellationToken;
-
-    struct NoopSync;
-    impl DataPlaneSyncPort for NoopSync {
-        fn export_room_delta(
-            &self,
-            _: &WorkspaceId,
-            _: &DataPlaneRoom,
-            _: Option<&str>,
-        ) -> PortResult<DataPlaneSyncResult> {
-            Ok(DataPlaneSyncResult {
-                payload: None,
-                server_version: None,
-            })
-        }
-
-        fn import_room_delta(
-            &self,
-            _: &WorkspaceId,
-            _: &DataPlaneRoom,
-            _: DataPlaneDelta,
-        ) -> PortResult<Option<String>> {
-            Ok(None)
-        }
-    }
 
     struct NoopSink;
     impl DataPlanePushSink for NoopSink {
@@ -156,6 +131,7 @@ async fn wait_for_workspace_link_preserves_preupdate_concurrent_rebuild_and_shut
         ctx: RemoteSyncContext {
             host_type: lody_ports::MachineHostType::User,
             session_control: None,
+            on_workspace_access_revoked: None,
             preview_control: None,
             provider_check: None,
             code_collab_rpc: None,
@@ -555,6 +531,7 @@ async fn handle_remote_crdt_items_skips_owner_sync_only_when_meta_batch_is_pure_
         ctx: RemoteSyncContext {
             host_type: lody_ports::MachineHostType::User,
             session_control: None,
+            on_workspace_access_revoked: None,
             preview_control: None,
             provider_check: None,
             code_collab_rpc: None,
@@ -733,4 +710,138 @@ async fn handle_remote_crdt_items_skips_owner_sync_only_when_meta_batch_is_pure_
     assert_eq!(sync.owner_sync_scans.load(Ordering::SeqCst), 4);
     assert_eq!(sink.updates.load(Ordering::SeqCst), 5);
     assert_eq!(room_changed_calls.load(Ordering::SeqCst), 5);
+}
+
+use lody_ports::{DataPlaneDelta, DataPlaneSyncPort, DataPlaneSyncResult};
+struct NoopSync;
+impl DataPlaneSyncPort for NoopSync {
+    fn export_room_delta(
+        &self,
+        _: &WorkspaceId,
+        _: &DataPlaneRoom,
+        _: Option<&str>,
+    ) -> PortResult<DataPlaneSyncResult> {
+        Ok(DataPlaneSyncResult {
+            payload: None,
+            server_version: None,
+        })
+    }
+
+    fn import_room_delta(
+        &self,
+        _: &WorkspaceId,
+        _: &DataPlaneRoom,
+        _: DataPlaneDelta,
+    ) -> PortResult<Option<String>> {
+        Ok(None)
+    }
+}
+
+#[test]
+fn idle_roost_owner_pulls_unseen_queue_hints_even_with_empty_local_control() {
+    use crate::cloud_link::{SecretString, TokenSnapshot};
+    use lody_ports::{LoroMetaSessionInfo, VirtualClock};
+    let ws = WorkspaceId("ws".into());
+    let link = WorkspaceCloudLink::new(
+        "ws",
+        TokenSnapshot {
+            token: SecretString::new("synthetic"),
+            gateway_base_url: "http://127.0.0.1:1".into(),
+            generation: 1,
+            exp_ms: 999999,
+        },
+        Arc::new(VirtualClock::new(0)),
+        &tokio_util::sync::CancellationToken::new(),
+    );
+    let demand = |info: &LoroMetaSessionInfo| {
+        CloudCoordinator::owner_sync_demand(&NoopSync, &ws, &link, info.clone())
+    };
+    let mut info: LoroMetaSessionInfo = serde_json::from_value(serde_json::json!({
+        "sessionId":"s", "machineId":"m", "cliType":"cli", "agentType":"agent",
+        "isArchived":false, "historyBackend":"roost",
+        "latestUserMsgId":"handled", "lastHandledUserMsgId":"handled"
+    }))
+    .unwrap();
+    assert_eq!(demand(&info), None);
+    info.message_queue_updated_at = Some(7);
+    assert_eq!(demand(&info), Some(("s".into(), true, Some(7))));
+    link.queue_bootstraps.write().insert("s".into(), 7);
+    assert_eq!(demand(&info), None);
+    info.message_queue_updated_at = Some(8);
+    assert_eq!(demand(&info), Some(("s".into(), true, Some(8))));
+    info.is_archived = true;
+    assert_eq!(demand(&info), None);
+    info.is_archived = false;
+    info.latest_user_msg_id = Some("pending".into());
+    assert_eq!(demand(&info), Some(("s".into(), true, None)));
+}
+
+#[test]
+fn desktop_foreground_presence_matches_fresh_synced_entry_across_workspaces() {
+    use loro::LoroValue;
+    use std::collections::{BTreeMap, HashMap};
+
+    let now_ms: i128 = 1_800_000_000_000;
+    let mut map = BTreeMap::new();
+
+    // Unsynced workspace with a fresh entry must NOT suppress (positive evidence only).
+    let mut unsynced = WorkspacePresenceState::default();
+    let mut fields: HashMap<String, LoroValue> = HashMap::new();
+    fields.insert(
+        "kind".to_string(),
+        LoroValue::String("desktop-foreground".into()),
+    );
+    fields.insert("userId".to_string(), LoroValue::String("user-1".into()));
+    fields.insert(
+        "updatedAt".to_string(),
+        LoroValue::I64(now_ms as i64 - 1_000),
+    );
+    unsynced.store.set("desktop:1", LoroValue::from(fields));
+    unsynced.synced = false;
+    map.insert("ws-unsynced".to_string(), unsynced);
+    assert!(!has_fresh_desktop_foreground_presence(
+        &map, "user-1", now_ms
+    ));
+
+    // Synced workspace with a stale entry must NOT suppress.
+    let mut stale = WorkspacePresenceState::default();
+    let mut stale_fields: HashMap<String, LoroValue> = HashMap::new();
+    stale_fields.insert(
+        "kind".to_string(),
+        LoroValue::String("desktop-foreground".into()),
+    );
+    stale_fields.insert("userId".to_string(), LoroValue::String("user-1".into()));
+    stale_fields.insert(
+        "updatedAt".to_string(),
+        LoroValue::I64((now_ms - LODY_PRESENCE_TTL_MS - 1) as i64),
+    );
+    stale.store.set("desktop:2", LoroValue::from(stale_fields));
+    stale.synced = true;
+    map.insert("ws-stale".to_string(), stale);
+    assert!(!has_fresh_desktop_foreground_presence(
+        &map, "user-1", now_ms
+    ));
+
+    // Synced workspace with a fresh entry for user-1 suppresses for user-1 only.
+    let mut fresh = WorkspacePresenceState::default();
+    let mut fresh_fields: HashMap<String, LoroValue> = HashMap::new();
+    fresh_fields.insert(
+        "kind".to_string(),
+        LoroValue::String("desktop-foreground".into()),
+    );
+    fresh_fields.insert("userId".to_string(), LoroValue::String("user-1".into()));
+    fresh_fields.insert(
+        "updatedAt".to_string(),
+        LoroValue::I64(now_ms as i64 - 2_000),
+    );
+    fresh.store.set("desktop:3", LoroValue::from(fresh_fields));
+    fresh.synced = true;
+    map.insert("ws-other".to_string(), fresh);
+
+    assert!(has_fresh_desktop_foreground_presence(
+        &map, "user-1", now_ms
+    ));
+    assert!(!has_fresh_desktop_foreground_presence(
+        &map, "user-2", now_ms
+    ));
 }

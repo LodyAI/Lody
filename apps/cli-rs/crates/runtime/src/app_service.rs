@@ -20,7 +20,7 @@ use crate::{
 use lody_app::{
     AppCommand, AppQuery, AppResponse, ApplicationService, ErrorCode, LocalProjectId,
     McpHttpEndpointConfig, PortError, PortErrorKind, PortResult, SessionId, TerminalEventSink,
-    UserId, VerifiedPrincipal, WorkspaceId, WorkspaceSecurityMode,
+    UserId, VerifiedPrincipal, WorkspaceId, WorkspaceSecurityMode, enforce_command_policy,
 };
 use lody_ports::{
     AcpAuthenticateOutcome, AcpAuthenticateRequest, AcpAuthenticationProgress, AcpBinaryProgress,
@@ -87,6 +87,7 @@ impl ApplicationService for DaemonRuntime {
         method: &str,
         params: Value,
     ) -> PortResult<Value> {
+        self.ensure_connected_member_plaintext_workspace(caller, ws)?;
         use crate::e2ee_gateway::e2ee_gateway_dispatch as rpc;
         match method {
             "session/dispatch-turn" => rpc::session_dispatch_turn(self, caller, ws, &params),
@@ -104,7 +105,47 @@ impl ApplicationService for DaemonRuntime {
         }
     }
 
+    fn cancel_active_turns_for_workspace(&self, workspace_id: &WorkspaceId) {
+        let ws = workspace_id.clone();
+        let loro_runner = self.loro_runner.clone();
+        let handles: Vec<crate::actor::SessionHandle> = self
+            .workspaces
+            .read()
+            .get(workspace_id)
+            .map(|mount| mount.session_handles())
+            .unwrap_or_default();
+        let fut = async move {
+            if let Some(runner) = loro_runner {
+                runner.cancel_active_turns_in_workspace(&ws).await;
+            }
+            for handle in handles {
+                lody_telemetry::ResultObserveExt::log_debug_if_err(
+                    handle.cancel(false).await,
+                    "runtime.cancel_active_turns_for_workspace",
+                );
+            }
+        };
+        if let Ok(rt) = tokio::runtime::Handle::try_current() {
+            drop(rt.spawn(fut));
+        } else if let Some(rt) = &self.owned_tokio {
+            drop(rt.spawn(fut));
+        }
+    }
+
     fn execute(&self, caller: &VerifiedPrincipal, cmd: AppCommand) -> PortResult<AppResponse> {
+        if matches!(cmd, AppCommand::DeliverSessionInbox { .. }) {
+            enforce_command_policy(caller, &cmd)?;
+            let AppCommand::DeliverSessionInbox { req } = cmd else {
+                unreachable!();
+            };
+            let owner_user_id = caller
+                .effective_user_id()
+                .map(|u| u.0.clone())
+                .unwrap_or_default();
+            return Ok(AppResponse::SessionInboxDelivered(
+                self.deliver_session_inbox_blocking(&owner_user_id, req)?,
+            ));
+        }
         self.block_on_sync("tokio runtime unavailable", self.execute_async(caller, cmd))
     }
 
@@ -373,12 +414,76 @@ impl ApplicationService for DaemonRuntime {
         acp_helpers::run_authenticate_acp(self, caller, request, on_progress)
     }
 
+    fn refresh_provider_rate_limits(
+        &self,
+        caller: &VerifiedPrincipal,
+        workspace_id: &WorkspaceId,
+        config_id: &str,
+    ) -> PortResult<bool> {
+        self.refresh_provider_rate_limits_impl(caller, workspace_id, config_id)
+    }
+
     fn set_data_plane_push_sink(&self, sink: Arc<dyn lody_ports::DataPlanePushSink>) {
         self.attach_data_plane_push_sink(sink);
     }
 
     fn set_remote_sync_handle(&self, handle: Arc<dyn lody_ports::RemoteSyncHandle>) {
         self.attach_remote_sync_handle(handle);
+    }
+
+    fn mcp_list_tools(
+        &self,
+        caller: &VerifiedPrincipal,
+        workspace_id: &WorkspaceId,
+        requester_user_id: Option<&UserId>,
+        params: &serde_json::Value,
+    ) -> PortResult<serde_json::Value> {
+        if !matches!(caller, VerifiedPrincipal::LocalHost { .. }) {
+            return Err(PortError::new(
+                PortErrorKind::Forbidden,
+                "mcp/list-tools is local-only",
+            ));
+        }
+        if let Some(data_plane) = self.data_plane.as_deref()
+            && !matches!(
+                data_plane.workspace_bundle_security_mode(workspace_id),
+                Ok(WorkspaceSecurityMode::Plaintext)
+            )
+            && let Some(item) = crate::mcp_auth::stdio_server_approval_item(params)?
+        {
+            crate::mcp_mounts::require_owner_approval(data_plane, workspace_id, &item)
+                .map_err(|reason| PortError::new(PortErrorKind::Forbidden, reason))?;
+        }
+        let svc = Arc::clone(&self.mcp_auth);
+        let ws = workspace_id.clone();
+        let req = requester_user_id.cloned();
+        let params = params.clone();
+        self.block_on_sync("tokio runtime unavailable for mcp/list-tools", async move {
+            svc.list_tools(&ws, req.as_ref(), &params).await
+        })
+    }
+
+    fn mcp_authentication(
+        &self,
+        caller: &VerifiedPrincipal,
+        workspace_id: &WorkspaceId,
+        requester_user_id: &UserId,
+        params: &serde_json::Value,
+    ) -> PortResult<serde_json::Value> {
+        if !matches!(caller, VerifiedPrincipal::LocalHost { .. }) {
+            return Err(PortError::new(
+                PortErrorKind::Forbidden,
+                "mcp/authentication is local-only",
+            ));
+        }
+        let svc = Arc::clone(&self.mcp_auth);
+        let ws = workspace_id.clone();
+        let req = requester_user_id.clone();
+        let params = params.clone();
+        self.block_on_sync(
+            "tokio runtime unavailable for mcp/authentication",
+            async move { svc.handle_authentication(&ws, &req, &params).await },
+        )
     }
 
     fn cloud_diagnostics(&self) -> Option<lody_ports::RemoteCloudDiagnostics> {
@@ -411,6 +516,9 @@ impl ApplicationService for DaemonRuntime {
     ) {
         self.handle_data_plane_room_changed(workspace_id, room);
         ts_schedule_sync_gate::handle_schedule_room_changed(self, workspace_id, room);
+        if matches!(room, lody_ports::DataPlaneRoom::Meta) {
+            self.maybe_publish_machine_device_note(workspace_id);
+        }
     }
 
     fn refresh_local_project_git_metadata(&self) {
@@ -471,33 +579,32 @@ impl ApplicationService for DaemonRuntime {
 
     fn dispatch_session_turn(
         &self,
-        _caller: &VerifiedPrincipal,
+        caller: &VerifiedPrincipal,
         workspace_id: &WorkspaceId,
         session_id: &SessionId,
         turn: lody_ports::LoroPendingUserTurn,
     ) -> PortResult<String> {
-        self.tonbo_hold.mark_activity("rpc:session/dispatch-turn");
-        if let Some(runner) = &self.loro_runner {
-            return runner.offer_rpc_turn(workspace_id, &session_id.0, turn);
-        }
-        Ok("not-owned".to_string())
+        self.dispatch_session_turn_with_origin(caller, workspace_id, session_id, turn, None)
     }
 
     fn dispatch_session_turn_with_origin(
         &self,
-        _caller: &VerifiedPrincipal,
+        caller: &VerifiedPrincipal,
         workspace_id: &WorkspaceId,
         session_id: &SessionId,
         turn: lody_ports::LoroPendingUserTurn,
         input_origin: Option<&str>,
     ) -> PortResult<String> {
         self.tonbo_hold.mark_activity("rpc:session/dispatch-turn");
+        self.ensure_connected_member_plaintext_workspace(caller, workspace_id)?;
+        let rpc_verified_e2ee = matches!(caller, VerifiedPrincipal::EncryptedMember { .. });
         if let Some(runner) = &self.loro_runner {
-            return runner.offer_rpc_turn_with_origin(
+            return runner.offer_rpc_turn_with_verification(
                 workspace_id,
                 &session_id.0,
                 turn,
                 input_origin,
+                rpc_verified_e2ee,
             );
         }
         Ok("not-owned".to_string())
@@ -1081,6 +1188,57 @@ impl ApplicationService for DaemonRuntime {
             },
         )
     }
+
+    fn mcp_unread_inbox_notice(
+        &self,
+        caller: &VerifiedPrincipal,
+        workspace_id: &WorkspaceId,
+        session_id: &SessionId,
+    ) -> Option<String> {
+        let requester_uid = caller.effective_user_id().cloned()?;
+        if session_id.0.trim().is_empty() || requester_uid.0.trim().is_empty() {
+            return None;
+        }
+        let items = self
+            .deps
+            .inbox
+            .list_unread_completed_items(workspace_id, session_id, &requester_uid, 6)
+            .ok()?;
+        if items.is_empty() {
+            return None;
+        }
+        let total = items.len();
+        let listed: Vec<String> = items
+            .iter()
+            .take(5)
+            .map(|item| {
+                let status = match item.status {
+                    lody_ports::OperationItemStatus::Succeeded => "succeeded",
+                    lody_ports::OperationItemStatus::Failed => "failed",
+                    lody_ports::OperationItemStatus::Cancelled => "cancelled",
+                    lody_ports::OperationItemStatus::TimedOut => "timed_out",
+                    _ => "completed",
+                };
+                match item.completed_at.as_deref() {
+                    Some(at) if !at.is_empty() => {
+                        format!("{} ({status}, completedAt={at})", item.operation_id)
+                    }
+                    _ => format!("{} ({status})", item.operation_id),
+                }
+            })
+            .collect();
+        let hidden = total.saturating_sub(listed.len());
+        let more = if hidden > 0 {
+            format!(" (+{hidden} more)")
+        } else {
+            String::new()
+        };
+        let plural = if total == 1 { "" } else { "s" };
+        Some(format!(
+            "[Lody Inbox] {total} completed operation{plural} unread: {}{more}. Available via lody_operation (action \"get\").",
+            listed.join("; ")
+        ))
+    }
 }
 
 pub(crate) fn git_host_service_for_dir(
@@ -1102,6 +1260,19 @@ pub(crate) fn git_host_service_for_dir(
 }
 
 impl DaemonRuntime {
+    pub(crate) fn run_acp_capability_refresh(
+        &self,
+        request: &AcpCapabilityRefreshRequest,
+        on_progress: &(dyn Fn(AcpBinaryProgress) + Send + Sync),
+    ) -> PortResult<AcpCapabilityRefreshOutcome> {
+        let (cfg, profile) = self.resolve_agent_config_with_profile(
+            &request.workspace_id,
+            &request.config_id,
+            true,
+        )?;
+        self.probe_config(request, on_progress, cfg, None, profile.as_ref())
+    }
+
     pub(crate) fn memory_providers_registry(
         &self,
     ) -> Arc<crate::memory_providers::MemoryProviderRegistry> {

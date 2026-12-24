@@ -74,6 +74,7 @@ struct MockAuthServerState {
     forbidden_session_streams: Mutex<BTreeSet<String>>,
     revoked_token_workspaces: Mutex<BTreeSet<String>>,
     meta_stream_hits: Mutex<BTreeMap<String, u32>>,
+    session_stream_hits: AtomicU32,
     catalog_calls: AtomicU32,
 }
 
@@ -250,6 +251,8 @@ async fn handle_stream_get(
         if st.forbidden_meta_workspaces.lock().contains(ws) {
             return (StatusCode::FORBIDDEN, "workspace meta forbidden").into_response();
         }
+    } else if stream_id.contains(":s:") || stream_id.contains(":sh:") {
+        st.session_stream_hits.fetch_add(1, Ordering::SeqCst);
     }
     if st.forbidden_session_streams.lock().contains(&stream_id) {
         return (StatusCode::FORBIDDEN, "session stream forbidden").into_response();
@@ -290,6 +293,24 @@ fn build_coordinator(
     user_id: &str,
     initial_workspaces: &[&str],
 ) -> (Arc<CloudCoordinator>, CancellationToken, Arc<VirtualClock>) {
+    build_coordinator_with_sync(
+        origin,
+        data_dir,
+        initial_token,
+        user_id,
+        initial_workspaces,
+        Arc::new(NoopSyncPort),
+    )
+}
+
+fn build_coordinator_with_sync(
+    origin: &str,
+    data_dir: &Path,
+    initial_token: &str,
+    user_id: &str,
+    initial_workspaces: &[&str],
+    sync_port: Arc<dyn DataPlaneSyncPort>,
+) -> (Arc<CloudCoordinator>, CancellationToken, Arc<VirtualClock>) {
     let cfg = CloudSessionConfig {
         auth_base_url: origin.to_string(),
         convex_base_url: origin.to_string(),
@@ -318,7 +339,7 @@ fn build_coordinator(
     let root_cancel = CancellationToken::new();
     let roost = Arc::new(
         RoostTransportCoordinator::new(
-            Arc::new(NoopSyncPort),
+            Arc::clone(&sync_port),
             Arc::clone(&clock) as Arc<dyn ClockPort>,
             Arc::new(|_, _| {}),
             Arc::new(NoopPushSink),
@@ -336,6 +357,7 @@ fn build_coordinator(
         ctx: RemoteSyncContext {
             host_type: lody_ports::MachineHostType::User,
             session_control: None,
+            on_workspace_access_revoked: None,
             preview_control: None,
             provider_check: None,
             code_collab_rpc: None,
@@ -358,7 +380,7 @@ fn build_coordinator(
                     })
                     .collect(),
             },
-            sync_port: Arc::new(NoopSyncPort),
+            sync_port,
             local_push_sink: Arc::new(NoopPushSink),
             room_changed_notifier: Arc::new(|_, _| {}),
             machine_monitor_sampler: None,
@@ -957,6 +979,402 @@ async fn in_memory_desktop_host_session_never_reloads_disk_credentials_and_uses_
     assert_eq!(
         coord.current_convex().config().credentials.token,
         "cli_tok_desktop_refreshed"
+    );
+
+    root_cancel.cancel();
+    server.abort();
+}
+
+#[tokio::test]
+async fn workspace_removal_closes_link_cancels_turns_and_persists_workspace_catalog() {
+    let dir = tempfile::tempdir().unwrap();
+    let state = Arc::new(MockAuthServerState::default());
+    let (origin, server) = spawn_mock_server(Arc::clone(&state)).await;
+    let revoked_workspaces = Arc::new(parking_lot::Mutex::new(Vec::<String>::new()));
+    let revoked_capture = Arc::clone(&revoked_workspaces);
+    let (mut coord_arc, root_cancel, clock) = build_coordinator(
+        &origin,
+        dir.path(),
+        "cli_tok_1",
+        "user_a",
+        &["ws_keep", "ws_drop"],
+    );
+    let coord = Arc::get_mut(&mut coord_arc).expect("unique coord");
+    coord.ctx.on_workspace_access_revoked = Some(Arc::new(move |ws: &WorkspaceId| {
+        revoked_capture.lock().push(ws.0.clone());
+    }));
+    let coord = coord_arc;
+
+    let now_ms = clock.now_epoch_ms().as_u64();
+    let snap = TokenSnapshot {
+        token: SecretString::new("stream-tok"),
+        gateway_base_url: origin.clone(),
+        generation: 1,
+        exp_ms: now_ms + 300_000,
+    };
+    let _link_keep = coord.get_or_create_workspace_link("ws_keep", snap.clone());
+    let link_drop = coord.get_or_create_workspace_link("ws_drop", snap);
+
+    coord
+        .reconcile_cloud_catalog(RemoteCatalogBootstrap {
+            user_id: "user_a".to_string(),
+            machine_name: Some("TestBox".to_string()),
+            workspaces: vec![
+                RemoteCatalogWorkspace {
+                    workspace_id: "ws_keep".to_string(),
+                    name: "Old Keep Name".to_string(),
+                    slug: "old-keep".to_string(),
+                    role: "owner".to_string(),
+                },
+                RemoteCatalogWorkspace {
+                    workspace_id: "ws_drop".to_string(),
+                    name: "Dropped Workspace".to_string(),
+                    slug: "dropped".to_string(),
+                    role: "member".to_string(),
+                },
+            ],
+        })
+        .await;
+    assert!(revoked_workspaces.lock().is_empty());
+
+    let ok = coord
+        .reconcile_cloud_catalog(RemoteCatalogBootstrap {
+            user_id: "user_a".to_string(),
+            machine_name: Some("TestBox".to_string()),
+            workspaces: vec![RemoteCatalogWorkspace {
+                workspace_id: "ws_keep".to_string(),
+                name: "Renamed Keep".to_string(),
+                slug: "renamed-keep".to_string(),
+                role: "owner".to_string(),
+            }],
+        })
+        .await;
+    assert!(ok);
+    assert!(
+        link_drop.cancel.is_cancelled(),
+        "removed workspace link must be shut down"
+    );
+    assert!(coord.workspace_link_for("ws_drop").is_none());
+    assert!(coord.workspace_link_for("ws_keep").is_some());
+    assert_eq!(
+        revoked_workspaces.lock().as_slice(),
+        &["ws_drop".to_string()],
+        "only the removed workspace must cancel active turns"
+    );
+
+    let raw = std::fs::read_to_string(dir.path().join("workspace-catalog.json"))
+        .expect("workspace-catalog.json persisted");
+    let doc: Value = serde_json::from_str(&raw).expect("valid workspace-catalog.json");
+    assert_eq!(doc["identity"]["userId"], "user_a");
+    assert_eq!(doc["machine"]["machineId"], "m_test");
+    let workspaces = doc["workspaces"].as_array().expect("workspaces array");
+    let keep = workspaces
+        .iter()
+        .find(|w| w["workspaceId"] == "ws_keep")
+        .expect("ws_keep present");
+    assert_eq!(keep["name"], "Renamed Keep");
+    assert_eq!(keep["slug"], "renamed-keep");
+    assert_eq!(keep["state"], "active");
+    let drop_row = workspaces
+        .iter()
+        .find(|w| w["workspaceId"] == "ws_drop")
+        .expect("ws_drop retained as remote_missing");
+    assert_eq!(drop_row["state"], "remote_missing");
+    assert!(drop_row["remoteMissingAt"].as_u64().is_some());
+
+    drop(state);
+    root_cancel.cancel();
+    server.abort();
+}
+
+#[tokio::test]
+async fn stop_revoked_closes_active_links_and_cancels_turns_while_network_errors_keep_offline_work_running()
+ {
+    let dir = tempfile::tempdir().unwrap();
+    let state = Arc::new(MockAuthServerState::default());
+    let (origin, server) = spawn_mock_server(Arc::clone(&state)).await;
+    let revoked_workspaces = Arc::new(parking_lot::Mutex::new(Vec::<String>::new()));
+    let revoked_capture = Arc::clone(&revoked_workspaces);
+    let (mut coord_arc, root_cancel, clock) =
+        build_coordinator(&origin, dir.path(), "cli_tok_1", "user_a", &["ws_alpha"]);
+    let coord = Arc::get_mut(&mut coord_arc).expect("unique coord");
+    coord.ctx.on_workspace_access_revoked = Some(Arc::new(move |ws: &WorkspaceId| {
+        revoked_capture.lock().push(ws.0.clone());
+    }));
+    let coord = coord_arc;
+
+    let now_ms = clock.now_epoch_ms().as_u64();
+    let snap = TokenSnapshot {
+        token: SecretString::new("stream-tok"),
+        gateway_base_url: origin.clone(),
+        generation: 1,
+        exp_ms: now_ms + 300_000,
+    };
+    let link = coord.get_or_create_workspace_link("ws_alpha", snap);
+
+    *state.catalog_status_override.lock() = Some(StatusCode::INTERNAL_SERVER_ERROR);
+    let mut consecutive_unauthorized = 0;
+    let step = coord
+        .refresh_catalog_once(&mut consecutive_unauthorized)
+        .await;
+    assert!(matches!(step, CatalogRefreshStep::Retry { .. }));
+    assert!(!coord.auth_revoked.load(Ordering::SeqCst));
+    assert!(
+        !link.cancel.is_cancelled(),
+        "network/5xx failure must keep workspace link open for offline continuity"
+    );
+    assert!(
+        revoked_workspaces.lock().is_empty(),
+        "network/5xx failure must never cancel active turns"
+    );
+
+    *state.catalog_status_override.lock() = None;
+    let step = coord
+        .refresh_catalog_once(&mut consecutive_unauthorized)
+        .await;
+    assert!(matches!(step, CatalogRefreshStep::StopRevoked));
+    assert!(coord.auth_revoked.load(Ordering::SeqCst));
+    coord.handle_auth_revoked();
+    assert!(
+        link.cancel.is_cancelled(),
+        "StopRevoked must close active workspace links"
+    );
+    assert!(coord.workspace_link_for("ws_alpha").is_none());
+    assert_eq!(
+        revoked_workspaces.lock().as_slice(),
+        &["ws_alpha".to_string()],
+        "StopRevoked must cancel active turns in active workspaces"
+    );
+
+    root_cancel.cancel();
+    server.abort();
+}
+
+#[tokio::test]
+async fn auth_revoked_hook_fires_only_on_stop_revoked_and_preserves_creds_on_403_or_unreachable() {
+    use crate::cloud_config::{RejectedCredentialCleanupResult, clear_rejected_cloud_credentials};
+
+    let state = Arc::new(MockAuthServerState::default());
+    let (base_url, server) = spawn_mock_server(Arc::clone(&state)).await;
+    let dir = tempfile::tempdir().unwrap();
+    let creds_path = dir.path().join("credentials.json");
+    std::fs::write(&creds_path, r#"{"token":"cli_tok_1","userId":"u_test"}"#).unwrap();
+
+    let (coord, root_cancel, _sync) =
+        build_coordinator(&base_url, dir.path(), "cli_tok_1", "u_test", &[]);
+    let revoked_tokens: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
+    let revoked_capture = Arc::clone(&revoked_tokens);
+    coord.session.remote_lifecycle.write().on_auth_revoked = Some(Arc::new(move |tok| {
+        revoked_capture.lock().push(tok);
+    }));
+
+    // 1. 403 Forbidden must NOT fire the revocation hook or clear credentials.json.
+    *state.catalog_status_override.lock() = Some(StatusCode::FORBIDDEN);
+    let mut consecutive_401 = 0u32;
+    let step_403 = coord.refresh_catalog_once(&mut consecutive_401).await;
+    assert!(matches!(step_403, CatalogRefreshStep::Retry { .. }));
+    assert!(revoked_tokens.lock().is_empty());
+    assert!(creds_path.exists());
+
+    // 2. Explicit 401 revocation (StopRevoked) fires the hook with the rejected token;
+    //    compare-and-clear removes credentials.json when it still holds that token.
+    *state.catalog_status_override.lock() = None;
+    let step_1 = coord.refresh_catalog_once(&mut consecutive_401).await;
+    let step_revoked = if matches!(step_1, CatalogRefreshStep::StopRevoked) {
+        step_1
+    } else {
+        coord.refresh_catalog_once(&mut consecutive_401).await
+    };
+    assert_eq!(step_revoked, CatalogRefreshStep::StopRevoked);
+    assert_eq!(revoked_tokens.lock().as_slice(), &["cli_tok_1".to_string()]);
+    assert_eq!(
+        clear_rejected_cloud_credentials(dir.path(), "cli_tok_1"),
+        RejectedCredentialCleanupResult::Cleared
+    );
+    assert!(!creds_path.exists());
+
+    // 3. Unreachable server must NOT fire the revocation hook or clear credentials.json.
+    std::fs::write(&creds_path, r#"{"token":"cli_tok_2","userId":"u_test"}"#).unwrap();
+    revoked_tokens.lock().clear();
+    server.abort();
+    let (coord_offline, cancel_offline, _sync_offline) =
+        build_coordinator("http://127.0.0.1:1", dir.path(), "cli_tok_2", "u_test", &[]);
+    let revoked_offline = Arc::clone(&revoked_tokens);
+    coord_offline
+        .session
+        .remote_lifecycle
+        .write()
+        .on_auth_revoked = Some(Arc::new(move |tok| {
+        revoked_offline.lock().push(tok);
+    }));
+    let mut offline_401 = 0u32;
+    let step_offline = coord_offline.refresh_catalog_once(&mut offline_401).await;
+    assert!(matches!(step_offline, CatalogRefreshStep::Retry { .. }));
+    assert!(revoked_tokens.lock().is_empty());
+    assert!(creds_path.exists());
+
+    cancel_offline.cancel();
+    root_cancel.cancel();
+}
+
+struct DeletedSessionSyncPort(&'static str);
+
+impl DataPlaneSyncPort for DeletedSessionSyncPort {
+    fn export_room_delta(
+        &self,
+        _workspace_id: &WorkspaceId,
+        _room: &DataPlaneRoom,
+        _have_version: Option<&str>,
+    ) -> PortResult<DataPlaneSyncResult> {
+        Ok(DataPlaneSyncResult {
+            payload: None,
+            server_version: None,
+        })
+    }
+
+    fn import_room_delta(
+        &self,
+        _workspace_id: &WorkspaceId,
+        _room: &DataPlaneRoom,
+        _delta: DataPlaneDelta,
+    ) -> PortResult<Option<String>> {
+        Ok(None)
+    }
+
+    fn is_meta_doc_deleted(&self, _workspace_id: &WorkspaceId, doc_id: &str) -> PortResult<bool> {
+        Ok(doc_id == self.0)
+    }
+}
+
+#[tokio::test]
+async fn deleted_session_rooms_are_not_redownloaded_by_sync_or_watchers() {
+    let state = Arc::new(MockAuthServerState::default());
+    state.valid_cli_tokens.lock().insert("cli_tok".to_string());
+    *state.catalog_user_id.lock() = "user_a".to_string();
+    *state.catalog_workspaces.lock() = vec!["ws_del".to_string()];
+    let (origin, server) = spawn_mock_server(Arc::clone(&state)).await;
+
+    let dir = tempfile::tempdir().unwrap();
+    let (coord, root_cancel, _clock) = build_coordinator_with_sync(
+        &origin,
+        dir.path(),
+        "cli_tok",
+        "user_a",
+        &["ws_del"],
+        Arc::new(DeletedSessionSyncPort("session-del-1")),
+    );
+    let link = coord.get_or_create_workspace_link(
+        "ws_del",
+        TokenSnapshot {
+            token: SecretString::new("streams_tok_ws_del"),
+            gateway_base_url: origin.clone(),
+            generation: 1,
+            exp_ms: 1_760_003_600_000,
+        },
+    );
+
+    // 1. Session watchers (Loro Doc and Roost) refuse to start for a deleted session.
+    assert!(
+        coord
+            .request_session_watcher(
+                Arc::clone(&link),
+                &origin,
+                "del-1".to_string(),
+                crate::cloud_bridge::SessionWatcherDemand::TransientRead { retain_ms: 5_000 },
+            )
+            .is_none()
+    );
+    assert!(!coord.roost.request_session_sync(
+        Arc::clone(&link),
+        &origin,
+        "del-1".to_string(),
+        crate::roost_transport::RoostSessionDemand::TransientRead { retain_ms: 5_000 },
+    ));
+
+    // 2. On-demand read sync for both Loro Doc and Roost returns Ok(()) without hitting the stream.
+    let handle = CloudSyncHandle {
+        coordinator: Arc::clone(&coord),
+        root_cancel: root_cancel.clone(),
+        rt: tokio::runtime::Handle::current(),
+    };
+    let h1 = CloudSyncHandle {
+        coordinator: Arc::clone(&handle.coordinator),
+        root_cancel: handle.root_cancel.clone(),
+        rt: handle.rt.clone(),
+    };
+    tokio::task::spawn_blocking(move || {
+        h1.sync_room_for_read_blocking(
+            "ws_del",
+            DataPlaneRoom::Doc {
+                doc_id: "session-del-1".to_string(),
+            },
+            2_000,
+            5_000,
+        )
+    })
+    .await
+    .unwrap()
+    .unwrap();
+    let h2 = CloudSyncHandle {
+        coordinator: Arc::clone(&handle.coordinator),
+        root_cancel: handle.root_cancel.clone(),
+        rt: handle.rt.clone(),
+    };
+    tokio::task::spawn_blocking(move || {
+        h2.sync_room_for_read_blocking(
+            "ws_del",
+            DataPlaneRoom::RoostStream {
+                session_id: "del-1".to_string(),
+            },
+            2_000,
+            5_000,
+        )
+    })
+    .await
+    .unwrap()
+    .unwrap();
+
+    // 3. Direct bootstrap_room_from_remote refuses a deleted Loro session room.
+    let room = DataPlaneRoom::Doc {
+        doc_id: "session-del-1".to_string(),
+    };
+    let url = coord.session_doc_url_for_workspace(&origin, "ws_del", "del-1");
+    let entry = coord.register_room_entry("ws_del", room.clone(), url, false, false);
+    let err = coord
+        .bootstrap_room_from_remote("ws_del", &room, &entry, &link)
+        .await
+        .expect_err("deleted session must not bootstrap from remote");
+    assert_eq!(err.kind, PortErrorKind::NotFound);
+
+    assert_eq!(
+        state.session_stream_hits.load(Ordering::SeqCst),
+        0,
+        "no stream fetch may occur for a deleted session"
+    );
+
+    // 4. Non-deleted session (e.g. absent `e` row) is NOT blocked by the re-download guard.
+    let absent_room = DataPlaneRoom::Doc {
+        doc_id: "session-absent-e".to_string(),
+    };
+    let absent_url = coord.session_doc_url_for_workspace(&origin, "ws_del", "absent-e");
+    let absent_entry = coord.register_room_entry(
+        "ws_del",
+        absent_room.clone(),
+        absent_url.clone(),
+        false,
+        false,
+    );
+    let absent_res = coord
+        .bootstrap_room_from_remote("ws_del", &absent_room, &absent_entry, &link)
+        .await;
+    assert!(
+        absent_res.is_ok(),
+        "non-deleted session bootstrap must reach server and succeed: url={absent_url} res={absent_res:?} hits={}",
+        state.session_stream_hits.load(Ordering::SeqCst)
+    );
+    assert!(
+        state.session_stream_hits.load(Ordering::SeqCst) >= 1,
+        "non-deleted session must hit stream endpoint: url={absent_url}"
     );
 
     root_cancel.cancel();

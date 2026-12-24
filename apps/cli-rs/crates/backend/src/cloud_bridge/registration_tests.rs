@@ -559,6 +559,7 @@ fn make_coordinator_with_clock(
             session_control: Some(Arc::new(|_, uid, method, params| {
                 Ok(json!([uid, method, params]))
             })),
+            on_workspace_access_revoked: None,
             preview_control: None,
             provider_check: None,
             code_collab_rpc: None,
@@ -1817,6 +1818,7 @@ async fn dual_domain_site_auth_convex_registration_and_selfhost_compatibility() 
             ctx: RemoteSyncContext {
                 host_type: lody_ports::MachineHostType::User,
                 session_control: None,
+                on_workspace_access_revoked: None,
                 preview_control: None,
                 provider_check: None,
                 code_collab_rpc: None,
@@ -2256,6 +2258,7 @@ async fn sync_bridge_live_reauth_refreshes_backend_port_and_attachment_client_af
         .start(RemoteSyncContext {
             host_type: lody_ports::MachineHostType::User,
             session_control: None,
+            on_workspace_access_revoked: None,
             preview_control: None,
             provider_check: None,
             code_collab_rpc: None,
@@ -2512,6 +2515,7 @@ async fn upsert_machine_registration_with_reload_recovers_from_500_when_credenti
         ctx: RemoteSyncContext {
             host_type: lody_ports::MachineHostType::User,
             session_control: None,
+            on_workspace_access_revoked: None,
             preview_control: None,
             provider_check: None,
             code_collab_rpc: None,
@@ -2705,4 +2709,66 @@ async fn ordinary_controls_bind_caller_target_and_turn_before_durable_claim() {
         );
     }
     coord.root_cancel.cancel();
+}
+
+#[tokio::test(start_paused = true)]
+async fn queue_probe_backoff_leaves_capacity_for_other_sessions() {
+    use crate::cloud_bridge::SessionWatcherDemand;
+    use crate::cloud_link::{
+        E2eeWorkspaceAccessProvider, SecretString, TokenSnapshot, WorkspaceStreamMode,
+    };
+    use crate::convex_client::LoroStreamsAuthToken;
+    use lody_ports::PortError;
+
+    struct Throttled(tokio::sync::Notify);
+    #[async_trait::async_trait]
+    impl E2eeWorkspaceAccessProvider for Throttled {
+        fn workspace_stream_mode(&self, _: &str) -> WorkspaceStreamMode {
+            WorkspaceStreamMode::Encrypted
+        }
+        fn allows_remote_pulls(&self, _: &str) -> PortResult<bool> {
+            self.0.notify_one();
+            Err(PortError::retryable("temporary hold", Some(180_000)))
+        }
+        fn allows_remote_writes(&self, _: &str) -> PortResult<bool> {
+            Ok(false)
+        }
+        async fn fetch_e2ee_content_streams_token(
+            &self,
+            _: &str,
+        ) -> PortResult<LoroStreamsAuthToken> {
+            unreachable!()
+        }
+    }
+
+    let tmp = tempfile::tempdir().unwrap();
+    let url = "https://127.0.0.1:1";
+    let (coord, _handle) = make_coordinator(url, tmp.path(), "synthetic", &["ws"], Arc::default());
+    let gate = Arc::new(Throttled(tokio::sync::Notify::new()));
+    *coord.e2ee_provider.write() = Some(gate.clone());
+    let link = coord.get_or_create_workspace_link(
+        "ws",
+        TokenSnapshot {
+            token: SecretString::new("synthetic"),
+            gateway_base_url: url.into(),
+            generation: 1,
+            exp_ms: u64::MAX,
+        },
+    );
+    // The fifth session must reach admission before any of the four retries.
+    for i in 0..5 {
+        coord.request_session_watcher(
+            link.clone(),
+            url,
+            format!("s{i}"),
+            SessionWatcherDemand::QueueProbe(1),
+        );
+        tokio::time::timeout(Duration::from_secs(1), gate.0.notified())
+            .await
+            .expect("a sleeping retry blocked an independent session");
+    }
+    assert!(link.queue_bootstraps.read().is_empty());
+    assert_eq!(link.queue_pulls.available_permits(), 4);
+    link.shutdown();
+    link.wait_closed().await;
 }

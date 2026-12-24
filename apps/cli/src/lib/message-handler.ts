@@ -150,7 +150,8 @@ import path from 'path';
 import crypto from 'crypto';
 import { pathToFileURL } from 'url';
 
-import { v4 as uuidV4 } from 'uuid';
+import { v4 as uuidV4, v5 as uuidV5 } from 'uuid';
+import { materializeToolImages, type ToolImageBytes } from '@/lib/acp-tool-images';
 import { describeRoostHistoryFailure } from '@/session/roost-history-diagnostics';
 import {
   createLoroStreamsJsonStreamClient,
@@ -982,6 +983,9 @@ export function normalizeSessionFileSourcePath(
 // `pending`/`in_progress` keep the captured turnId alive for retries; everything
 // else is terminal and clears the per-call tracking state.
 const IMAGE_GENERATION_TERMINAL_STATUSES = new Set(['completed', 'failed']);
+/** Namespace for content-addressed local tool image ids. */
+const TOOL_IMAGE_ID_NAMESPACE = '5d3c8f0e-7a41-4c62-9b1e-2f6a4d8c0b17';
+const MAX_REMEMBERED_TOOL_IMAGE_UPLOADS = 256;
 
 function isImageGenerationTerminalStatus(status: string): boolean {
   return IMAGE_GENERATION_TERMINAL_STATUSES.has(status.trim().toLowerCase());
@@ -1123,6 +1127,11 @@ export class MessageHandler {
   private readonly sessionFileBackfillInFlight = new Set<string>();
   private sessionFileBackfillStopped = false;
   private readonly localImageBackfills = new Map<string, Promise<void>>();
+  /** Tool images uploaded this run, by session and content hash; a re-sent image reuses its reference. */
+  private readonly toolImageUploads = new Map<
+    string,
+    Promise<import('@lody/shared').SessionImagePayload>
+  >();
   // Backfill authorization window (S5/D10 撤权不上传): every enable opens a new
   // generation with a fresh AbortController; disable (offline/revoke) aborts
   // in-flight uploads and bumps the generation. A backfill task may only COMMIT
@@ -7435,6 +7444,14 @@ export class MessageHandler {
     };
 
     const flushNotifications = async (updates: BufferedACPUpdate[]) => {
+      // Tool images are saved before history; the buffered copy keeps only the
+      // reference, so a retried write never saves the same image again.
+      for (const update of updates) {
+        update.notification = await materializeToolImages(update.notification, {
+          save: async (image) => await this.saveToolImage(args.sessionId, image),
+          logger: this.logger,
+        });
+      }
       // Plan persistence has a second doc write (`setPlan`) after the history
       // batch. Keep plan and non-plan notifications at separate progress
       // boundaries, while retaining the existing coalescing semantics for
@@ -12793,6 +12810,60 @@ export class MessageHandler {
    * Failures retry with exponential backoff up to a cap; past the cap the block
    * stays `local` (other devices keep showing pending) and the failure is logged.
    */
+  /**
+   * Saves an image a tool returned so the conversation can show it: cloud
+   * workspaces upload it (encrypted where the workspace is), local-only
+   * workspaces keep it on this machine.
+   */
+  private async saveToolImage(
+    sessionId: SessionId,
+    image: ToolImageBytes
+  ): Promise<import('@lody/shared').SessionImagePayload> {
+    if (this.cloudPort.attachmentUpload) {
+      const key = `${sessionId}:${image.sha256}`;
+      const existing = this.toolImageUploads.get(key);
+      if (existing) return await existing;
+      const upload = this.uploadSessionImageFile({
+        workspaceId: this.workspaceId,
+        sessionId,
+        file: {
+          absolutePath: '',
+          fileName: image.fileName,
+          mimeType: image.mimeType,
+          sizeBytes: image.bytes.byteLength,
+          bytes: image.bytes,
+        },
+        signal: AbortSignal.timeout(60_000),
+      }).then(({ downloadUrl: _downloadUrl, ...payload }) => payload);
+      this.toolImageUploads.set(key, upload);
+      for (const oldest of this.toolImageUploads.keys()) {
+        if (this.toolImageUploads.size <= MAX_REMEMBERED_TOOL_IMAGE_UPLOADS) break;
+        this.toolImageUploads.delete(oldest);
+      }
+      // A failed upload is not cached: the next copy of the image tries again.
+      upload.catch(() => {
+        if (this.toolImageUploads.get(key) === upload) this.toolImageUploads.delete(key);
+      });
+      return await upload;
+    }
+    if (this.encryptedAttachments) throw new Error('e2ee_attachment_unavailable');
+    // Content-addressed, so the same image in one session is stored once.
+    const localImageId = uuidV5(image.sha256, TOOL_IMAGE_ID_NAMESPACE);
+    return await storeLocalSessionImage(
+      this.localImageScope(sessionId),
+      {
+        imageId: localImageId,
+        localImageId,
+        transport: 'local',
+        machineId: this.machineId,
+        storageSessionId: sessionId,
+        mimeType: image.mimeType,
+        fileName: image.fileName,
+      },
+      image.bytes
+    );
+  }
+
   private localImageScope(sessionId: string) {
     return {
       workspaceId: this.workspaceId,
@@ -13777,7 +13848,7 @@ export class MessageHandler {
     request: RequestPermissionRequest,
     _model?: ModelInfo,
     agentClient?: Pick<AgentClient, 'getAutomaticToolPermissionOutcome' | 'subscribeConfigOptions'>,
-    signal?: AbortSignal
+    agentSignal?: AbortSignal
   ): Promise<RequestPermissionResponse> {
     // Follow the same target authority as ACP tool_call updates so deferred
     // turns (`ownsACPUpdates: false`) and background continuations attach
@@ -13802,7 +13873,18 @@ export class MessageHandler {
     };
     const initialOwner = readPermissionOwner();
     const permissionAssistantEntryId = initialOwner.historyTarget?.assistantEntryId;
-    const permissionHold = this.executionService.capturePermissionWaitHandle(sessionId);
+    // An adapter can finish the cancelled prompt without cancelling its permission RPC.
+    // A late background request belongs to the finalized entry, never to its successor.
+    const permissionHold =
+      initialOwner.acpTarget?.source === 'finalized_turn'
+        ? null
+        : this.executionService.capturePermissionWaitHandle(sessionId);
+    const stopSignal = permissionHold?.stopSignal;
+    const signal =
+      stopSignal && agentSignal
+        ? AbortSignal.any([stopSignal, agentSignal])
+        : (stopSignal ?? agentSignal);
+    const abortSource = () => (stopSignal?.aborted ? 'turn_stopped' : 'agent_aborted');
     const isAskUserQuestionRequest = isAskUserQuestionPermissionRequest(request);
     const askUserQuestionMeta = isAskUserQuestionRequest
       ? parseAskUserQuestionPermissionMeta(request._meta)
@@ -13864,7 +13946,7 @@ export class MessageHandler {
 
     if (signal?.aborted) {
       capturePermissionResolved('cancelled', {
-        resolutionSource: 'agent_aborted',
+        resolutionSource: abortSource(),
       });
       return { outcome: { outcome: 'cancelled' } };
     }
@@ -13951,7 +14033,7 @@ export class MessageHandler {
     if (signal?.aborted) {
       await persistCancellationIfNeeded();
       capturePermissionResolved('cancelled', {
-        resolutionSource: 'agent_aborted',
+        resolutionSource: abortSource(),
       });
       return { outcome: { outcome: 'cancelled' } };
     }
@@ -14006,6 +14088,10 @@ export class MessageHandler {
         this.logger.error(
           `[${sessionId}] Failed to persist automatic permission outcome: ${formatErrorMessage(error)}`
         );
+        return { outcome: { outcome: 'cancelled' } };
+      }
+      if (stopSignal?.aborted) {
+        capturePermissionResolved('cancelled', { resolutionSource: 'turn_stopped' });
         return { outcome: { outcome: 'cancelled' } };
       }
       capturePermissionResolved('allow', { resolutionSource: 'run_config_auto_approve' });
@@ -14149,7 +14235,7 @@ export class MessageHandler {
       let resolving = false;
       const onSignalAbort = () => {
         if (resolved) return;
-        void resolveWithOutcome({ outcome: 'cancelled' }, 'agent_aborted', true);
+        void resolveWithOutcome({ outcome: 'cancelled' }, abortSource(), true);
       };
 
       const cleanup = () => {
@@ -14189,7 +14275,7 @@ export class MessageHandler {
               backend.adoptPermissionOutcome &&
               this.workspaceDocument.isEncryptedWorkspace?.()
             ) {
-              const storedOutcome = await readStoredOutcome();
+              const storedOutcome = stopSignal?.aborted ? undefined : await readStoredOutcome();
               if (storedOutcome) {
                 effectiveOutcome = stripPermissionOutcomeE2eeIntent(
                   storedOutcome as PermissionOutcome
@@ -14203,7 +14289,7 @@ export class MessageHandler {
                 this.logger,
                 backend
               );
-              if (!applied) {
+              if (!applied && !stopSignal?.aborted) {
                 // A user decision may have committed while the automatic path was
                 // awaiting its history read. The history writer is conditional;
                 // adopt the already-persisted outcome instead of returning the
@@ -14347,7 +14433,9 @@ export class MessageHandler {
           );
         }
 
-        resolve({ outcome: effectiveOutcome });
+        // A decision can finish persisting concurrently with Stop. Never release
+        // an approval to the adapter once its owning turn has been stopped.
+        resolve({ outcome: stopSignal?.aborted ? { outcome: 'cancelled' } : effectiveOutcome });
       };
 
       // Check if outcome already exists (e.g., from a previous device). Reads the

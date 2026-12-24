@@ -11,7 +11,13 @@ use std::path::PathBuf;
 use std::sync::Arc;
 
 impl DaemonRuntime {
-    pub(crate) async fn resolve_terminal_cwd(&self, session_id: &SessionId) -> PortResult<PathBuf> {
+    pub(crate) async fn resolve_terminal_target(
+        &self,
+        session_id: &SessionId,
+    ) -> PortResult<(
+        PathBuf,
+        Option<(WorkspaceId, lody_ports::LoroMetaSessionInfo)>,
+    )> {
         let attached_views = self.workspaces.read().list_views();
         let loro_workspaces = self
             .loro_runner
@@ -24,7 +30,7 @@ impl DaemonRuntime {
             loro_workspaces,
         );
         if let Some(dp) = &self.data_plane
-            && let Some(res) = loro_workdir::resolve_loro_terminal_cwd_from_data_plane(
+            && let Some(res) = loro_workdir::resolve_loro_terminal_target_from_data_plane(
                 &self.deps,
                 dp,
                 self.project_catalog_data_dir.as_deref(),
@@ -44,7 +50,7 @@ impl DaemonRuntime {
             )
             .await
         {
-            return res;
+            return res.map(|(ws, meta, cwd)| (cwd, Some((ws, meta))));
         }
         let handle_opt = self.workspaces.read().find_session_by_id(session_id);
         if let Some((ws, handle)) = handle_opt {
@@ -64,7 +70,7 @@ impl DaemonRuntime {
                         ),
                     ));
                 }
-                return Ok(dir);
+                return Ok((dir, None));
             }
         }
         if let Some(res) = loro_workdir::resolve_engine_terminal_cwd(
@@ -76,7 +82,7 @@ impl DaemonRuntime {
         )
         .await
         {
-            return res;
+            return res.map(|cwd| (cwd, None));
         }
         Err(PortError::with_code(
             ErrorCode::SessionNotFound,

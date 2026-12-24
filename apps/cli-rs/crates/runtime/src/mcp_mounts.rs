@@ -117,6 +117,7 @@ impl<'de> Deserialize<'de> for CatalogAuthentication {
 
 enum MountFailure {
     Invalid(&'static str),
+    NeedsOwnerApproval(String),
     LocalAuth(CredentialFailure),
     LocalAccountUnverified,
     MissingEnv {
@@ -132,6 +133,7 @@ impl fmt::Display for MountFailure {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::Invalid(reason) => f.write_str(reason),
+            Self::NeedsOwnerApproval(reason) => f.write_str(reason),
             Self::LocalAuth(failure) => write!(
                 f,
                 "{}; reauthenticate this MCP server in Settings → MCP",
@@ -229,13 +231,55 @@ impl MountEnv {
     }
 }
 
+pub(crate) struct PreparedHttpRelay {
+    pub(crate) url: String,
+    pub(crate) capability: String,
+    pub(crate) lease: Arc<dyn std::any::Any + Send + Sync>,
+}
+
+pub(crate) type HttpRelayPreparer = Arc<
+    dyn Fn(
+            String,
+            WorkspaceId,
+            UserId,
+            String,
+            String,
+            String,
+            Vec<(String, String)>,
+        ) -> std::pin::Pin<
+            Box<dyn std::future::Future<Output = Result<PreparedHttpRelay, &'static str>> + Send>,
+        > + Send
+        + Sync,
+>;
+
+#[derive(Default)]
+pub(crate) struct ResolvedExternalMcp {
+    pub(crate) mounts: Vec<McpServerMount>,
+    #[cfg_attr(test, allow(dead_code))]
+    pub(crate) relay_leases: Vec<Arc<dyn std::any::Any + Send + Sync>>,
+}
+
+struct PendingLocalHttpRelay {
+    name: String,
+    server_id: String,
+    target_json: String,
+    upstream_url: String,
+    base_headers: Vec<(String, String)>,
+}
+
+enum ResolvedCatalogEntry {
+    Direct(McpServerMount),
+    PendingRelay(PendingLocalHttpRelay),
+}
+
 impl CatalogServer {
     fn into_mount(
         self,
         id: &str,
         host: &MountEnv,
         local_auth: Option<&LocalAuth<'_>>,
-    ) -> Result<McpServerMount, MountFailure> {
+        use_http_relay: bool,
+    ) -> Result<ResolvedCatalogEntry, MountFailure> {
         let connection = self.connection;
         if self.transport != connection.transport || self.name.trim().is_empty() {
             return Err(invalid("invalid server name or transport"));
@@ -251,15 +295,25 @@ impl CatalogServer {
                 ));
             }
         };
-        let transport = match self.transport.as_str() {
-            "stdio" => connection.stdio(host, id, auth)?,
-            "http" | "sse" => connection.remote(host, id, auth)?,
-            _ => return Err(invalid("unsupported transport")),
-        };
-        Ok(McpServerMount {
-            name: self.name.trim().to_owned(),
-            transport,
-        })
+        let name = self.name.trim().to_owned();
+        match self.transport.as_str() {
+            "stdio" => Ok(ResolvedCatalogEntry::Direct(McpServerMount {
+                name,
+                transport: connection.stdio(host, id, auth)?,
+            })),
+            "http" | "sse" => {
+                if use_http_relay && self.transport == "http" && auth.is_some() {
+                    let pending = connection.prepare_local_http_relay(host, id, &name)?;
+                    Ok(ResolvedCatalogEntry::PendingRelay(pending))
+                } else {
+                    Ok(ResolvedCatalogEntry::Direct(McpServerMount {
+                        name,
+                        transport: connection.remote(host, id, auth)?,
+                    }))
+                }
+            }
+            _ => Err(invalid("unsupported transport")),
+        }
     }
 }
 
@@ -347,6 +401,102 @@ impl Connection {
             command: PathBuf::from(command),
             args,
             env,
+        })
+    }
+
+    fn prepare_local_http_relay(
+        self,
+        host: &MountEnv,
+        id: &str,
+        name: &str,
+    ) -> Result<PendingLocalHttpRelay, MountFailure> {
+        let raw_url = self
+            .url
+            .as_deref()
+            .ok_or_else(|| invalid("missing HTTP/SSE URL"))?;
+        let url = host.expand(raw_url, "url")?;
+        let parsed = reqwest::Url::parse(&url).map_err(|_| invalid("invalid HTTP/SSE URL"))?;
+        if !matches!(parsed.scheme(), "http" | "https")
+            || parsed.host().is_none()
+            || !parsed.username().is_empty()
+            || parsed.password().is_some()
+            || parsed.fragment().is_some()
+        {
+            return Err(invalid(
+                "HTTP/SSE URL must use HTTP or HTTPS without user information or a fragment",
+            ));
+        }
+        if parsed.query_pairs().any(|(qname, _)| {
+            let compact = qname.to_ascii_lowercase().replace(['-', '_'], "");
+            matches!(
+                compact.as_str(),
+                "accesstoken"
+                    | "refreshtoken"
+                    | "idtoken"
+                    | "apikey"
+                    | "apitoken"
+                    | "auth"
+                    | "authorization"
+                    | "bearer"
+                    | "token"
+                    | "secret"
+                    | "password"
+                    | "clientsecret"
+            )
+        }) {
+            return Err(invalid(
+                "local MCP authentication requires a credential-free URL",
+            ));
+        }
+        if parsed.scheme() == "http"
+            && !match parsed.host() {
+                Some(url::Host::Domain("localhost")) => true,
+                Some(url::Host::Ipv4(ip)) => ip.is_loopback(),
+                Some(url::Host::Ipv6(ip)) => ip.is_loopback(),
+                _ => false,
+            }
+        {
+            return Err(invalid("HTTP/SSE headers require HTTPS or a loopback URL"));
+        }
+        let target = auth_local::http_target(&self, &url).map_err(local_auth_failure)?;
+        let target_json = serde_json::to_string(&target)
+            .map_err(|_| local_auth_failure(CredentialFailure::Invalid))?;
+
+        let mut base_headers = Vec::new();
+        let mut names = BTreeSet::new();
+        if let Some(raw) = self.bearer_token {
+            let token = host.expand(&raw, "bearerToken")?;
+            if token.is_empty()
+                || !token.bytes().all(|b| b.is_ascii_graphic())
+                || reqwest::header::HeaderValue::from_str(&token).is_err()
+            {
+                return Err(invalid("invalid bearerToken"));
+            }
+            names.insert("authorization".to_owned());
+            base_headers.push(("authorization".to_owned(), format!("Bearer {token}")));
+        }
+        for (hname, raw) in self.headers {
+            let normalized = reqwest::header::HeaderName::from_bytes(hname.as_bytes())
+                .map_err(|_| invalid("invalid HTTP header name"))?;
+            if !names.insert(normalized.as_str().to_owned()) {
+                return Err(invalid(
+                    "duplicate HTTP header name or bearerToken with Authorization",
+                ));
+            }
+            let value = host.expand(&raw, "headers")?;
+            if reqwest::header::HeaderValue::from_str(&value).is_err() {
+                return Err(invalid("invalid HTTP header value"));
+            }
+            base_headers.push((normalized.as_str().to_owned(), value));
+        }
+        base_headers.sort();
+
+        Ok(PendingLocalHttpRelay {
+            name: name.to_owned(),
+            server_id: id.to_owned(),
+            target_json,
+            upstream_url: url,
+            base_headers,
         })
     }
 
@@ -556,6 +706,45 @@ pub(crate) struct McpMountContext<'a> {
     pub(crate) auth: Option<LocalAuth<'a>>,
 }
 
+/// Refuses shared content the machine owner has not approved. An unreadable approval store counts
+/// as not approved.
+pub(crate) fn require_owner_approval(
+    data_plane: &dyn DataPlaneSyncPort,
+    workspace_id: &WorkspaceId,
+    item: &lody_core::execution_approval::ExecutionApprovalItem,
+) -> Result<(), String> {
+    let withhold = |reason: &dyn std::fmt::Display| {
+        lody_telemetry::tracing::warn!(
+            workspace_id = %workspace_id.0,
+            server_id = %item.id,
+            reason = %reason,
+            "execution approval store unavailable; withholding stdio MCP server"
+        );
+        false
+    };
+    let approved = match serde_json::to_value(item) {
+        Ok(item) => data_plane
+            .check_shared_execution_approved(workspace_id, item)
+            .unwrap_or_else(|err| withhold(&err)),
+        Err(err) => withhold(&err),
+    };
+    if approved {
+        Ok(())
+    } else {
+        Err(lody_core::execution_approval::needs_owner_approval(
+            item,
+            &local_hostname(),
+        ))
+    }
+}
+
+fn local_hostname() -> String {
+    sysinfo::System::host_name()
+        .filter(|name| !name.trim().is_empty())
+        .unwrap_or_else(|| "this machine".to_owned())
+}
+
+#[allow(dead_code, reason = "used by the mcp_mounts_auth integration test")]
 pub(crate) fn load_external_mcp(
     data_plane: &dyn DataPlaneSyncPort,
     workspace_id: &WorkspaceId,
@@ -564,7 +753,34 @@ pub(crate) fn load_external_mcp(
     host: &MountEnv,
     context: &McpMountContext<'_>,
 ) -> Vec<McpServerMount> {
+    load_external_mcp_entries(
+        data_plane,
+        workspace_id,
+        session_id,
+        selected,
+        host,
+        context,
+        false,
+    )
+    .into_iter()
+    .filter_map(|entry| match entry {
+        ResolvedCatalogEntry::Direct(mount) => Some(mount),
+        ResolvedCatalogEntry::PendingRelay(_) => None,
+    })
+    .collect()
+}
+
+fn load_external_mcp_entries(
+    data_plane: &dyn DataPlaneSyncPort,
+    workspace_id: &WorkspaceId,
+    session_id: &SessionId,
+    selected: &[String],
+    host: &MountEnv,
+    context: &McpMountContext<'_>,
+    use_http_relay: bool,
+) -> Vec<ResolvedCatalogEntry> {
     let mode = data_plane.workspace_bundle_security_mode(workspace_id);
+    let requires_approval = !matches!(mode, Ok(WorkspaceSecurityMode::Plaintext));
     let reason = match (&context.binding, mode) {
         (McpWorkspaceBinding::Blocked(reason), _) => Some(*reason),
         (McpWorkspaceBinding::EncryptedWithoutBinding, _) => {
@@ -604,13 +820,13 @@ pub(crate) fn load_external_mcp(
     };
     let mut ids = BTreeSet::new();
     let mut names = BTreeSet::from(["lody".to_owned()]);
-    let mut mounts = Vec::new();
+    let mut entries = Vec::new();
     for id in selected.iter().map(|id| id.trim()) {
         if id.is_empty() || !ids.insert(id) {
             continue;
         }
         let mut name = id.to_owned();
-        let mount = data_plane
+        let entry = data_plane
             .flock_get_value(workspace_id, &room, &["mcpServer", id])
             .map_err(|_| invalid("workspace MCP catalog read failed"))
             .and_then(|row| {
@@ -622,21 +838,45 @@ pub(crate) fn load_external_mcp(
                 }
                 let server = serde_json::from_value::<CatalogServer>(row)
                     .map_err(|_| invalid("invalid or incomplete server configuration"))?;
-                server.into_mount(id, host, context.auth.as_ref())
+                if requires_approval
+                    && server.transport == "stdio"
+                    && server.connection.transport == "stdio"
+                    && !server.name.trim().is_empty()
+                    && let Some(command) = server
+                        .connection
+                        .command
+                        .as_deref()
+                        .filter(|cmd| !cmd.trim().is_empty())
+                {
+                    let item = lody_core::execution_approval::stdio_approval_item(
+                        id,
+                        command,
+                        &server.connection.args,
+                        &server.connection.env,
+                        server.connection.env_passthrough.as_deref().unwrap_or(&[]),
+                    );
+                    require_owner_approval(data_plane, workspace_id, &item)
+                        .map_err(MountFailure::NeedsOwnerApproval)?;
+                }
+                server.into_mount(id, host, context.auth.as_ref(), use_http_relay)
             })
-            .and_then(|mount| {
-                if names.insert(mount.name.to_ascii_lowercase()) {
-                    Ok(mount)
+            .and_then(|entry| {
+                let entry_name = match &entry {
+                    ResolvedCatalogEntry::Direct(m) => m.name.as_str(),
+                    ResolvedCatalogEntry::PendingRelay(p) => p.name.as_str(),
+                };
+                if names.insert(entry_name.to_ascii_lowercase()) {
+                    Ok(entry)
                 } else {
                     Err(invalid("server name is reserved or already in use"))
                 }
             });
-        match mount {
-            Ok(mount) => mounts.push(mount),
+        match entry {
+            Ok(entry) => entries.push(entry),
             Err(reason) => log_mount_failure(workspace_id, session_id, id, &name, &reason),
         }
     }
-    mounts
+    entries
 }
 
 pub(crate) async fn resolve_external_mcp(
@@ -661,6 +901,7 @@ pub(crate) struct McpMachineAccount {
     pub(crate) backend: Arc<dyn BackendPort>,
     pub(crate) clock: Arc<dyn ClockPort>,
     pub(crate) data_dir: Option<PathBuf>,
+    pub(crate) http_relay: Option<HttpRelayPreparer>,
 }
 
 #[derive(Default)]
@@ -669,18 +910,30 @@ pub(crate) struct McpTurnContext {
     pub(crate) machine_account: Option<McpMachineAccount>,
 }
 
+#[cfg(test)]
+#[allow(dead_code, reason = "used by the mcp_mounts_auth integration test")]
 impl McpTurnContext {
+    #[allow(dead_code)]
     pub(crate) fn for_synced_turn(
         engine: Arc<dyn EnginePort>,
         was_encrypted: bool,
         trust: Option<McpWorkspaceTrust>,
+    ) -> Self {
+        Self::for_synced_turn_verified(engine, was_encrypted, trust, false)
+    }
+
+    pub(crate) fn for_synced_turn_verified(
+        engine: Arc<dyn EnginePort>,
+        was_encrypted: bool,
+        trust: Option<McpWorkspaceTrust>,
+        turn_verified: bool,
     ) -> Self {
         Self {
             admission: Some(McpTurnAdmission {
                 engine,
                 was_encrypted,
                 trust,
-                turn_verified: false,
+                turn_verified,
             }),
             machine_account: None,
         }
@@ -694,104 +947,225 @@ pub(crate) async fn resolve_external_mcp_for_turn(
     selected: Vec<String>,
     context: McpTurnContext,
 ) -> Vec<McpServerMount> {
+    resolve_external_mcp_for_turn_with_leases(
+        data_plane,
+        workspace_id,
+        session_id,
+        selected,
+        context,
+    )
+    .await
+    .mounts
+}
+
+pub(crate) async fn resolve_external_mcp_for_turn_with_leases(
+    data_plane: Option<Arc<dyn DataPlaneSyncPort>>,
+    workspace_id: &WorkspaceId,
+    session_id: &SessionId,
+    selected: Vec<String>,
+    context: McpTurnContext,
+) -> ResolvedExternalMcp {
     if selected.is_empty() {
-        return Vec::new();
+        return ResolvedExternalMcp::default();
     }
     let Some(data_plane) = data_plane else {
         lody_telemetry::tracing::warn!(session_id = %session_id.0, "selected MCP servers require a workspace catalog");
-        return Vec::new();
+        return ResolvedExternalMcp::default();
     };
-    let workspace_id = workspace_id.clone();
-    let session_id = session_id.clone();
-    match tokio::task::spawn_blocking(move || {
-        let (host, host_data_dir) = match HostEnv::from_process() {
-            Ok(host) => {
-                let data_dir = host.data_dir.clone();
-                (MountEnv(host.automation_command_env()), Some(data_dir))
-            }
-            Err(_) => {
-                lody_telemetry::tracing::warn!(
-                    workspace_id = %workspace_id.0,
-                    session_id = %session_id.0,
-                    "could not read daemon environment for external MCP servers"
-                );
-                (MountEnv(BTreeMap::new()), None)
-            }
-        };
-        let resolver =
-            context
-                .machine_account
-                .as_ref()
-                .map(|account| SystemMcpCredentialResolver {
-                    account: &account.requester,
-                    backend: account.backend.control_plane(),
-                    data_dir: account.data_dir.clone().or_else(|| host_data_dir.clone()),
-                    verified: Default::default(),
-                });
-        let now_ms = || {
-            context
-                .machine_account
-                .as_ref()
-                .map_or(0, |account| account.clock.now_epoch_ms().0)
-        };
-        let auth =
-            context
-                .machine_account
-                .as_ref()
-                .zip(resolver.as_ref())
-                .map(|(account, resolver)| LocalAuth {
+    let ws = workspace_id.clone();
+    let sid = session_id.clone();
+    let dp_for_load = Arc::clone(&data_plane);
+    let has_http_relay = context
+        .machine_account
+        .as_ref()
+        .is_some_and(|a| a.http_relay.is_some());
+    let relay_preparer = context
+        .machine_account
+        .as_ref()
+        .and_then(|a| a.http_relay.as_ref().map(Arc::clone));
+    let requester_for_relay = context
+        .machine_account
+        .as_ref()
+        .map(|a| a.requester.clone());
+    let admission_for_recheck = context.admission.as_ref().map(|a| McpTurnAdmission {
+        engine: Arc::clone(&a.engine),
+        was_encrypted: a.was_encrypted,
+        trust: a.trust.clone(),
+        turn_verified: a.turn_verified,
+    });
+
+    let loaded =
+        match tokio::task::spawn_blocking(move || {
+            let (host, host_data_dir) = match HostEnv::from_process() {
+                Ok(host) => {
+                    let data_dir = host.data_dir.clone();
+                    (MountEnv(host.automation_command_env()), Some(data_dir))
+                }
+                Err(_) => {
+                    lody_telemetry::tracing::warn!(
+                        workspace_id = %ws.0,
+                        session_id = %sid.0,
+                        "could not read daemon environment for external MCP servers"
+                    );
+                    (MountEnv(BTreeMap::new()), None)
+                }
+            };
+            let resolver =
+                context
+                    .machine_account
+                    .as_ref()
+                    .map(|account| SystemMcpCredentialResolver {
+                        account: &account.requester,
+                        backend: account.backend.control_plane(),
+                        data_dir: account.data_dir.clone().or_else(|| host_data_dir.clone()),
+                        verified: Default::default(),
+                    });
+            let owner_verified = resolver.as_ref().is_some_and(|r| r.verify_owner().is_ok());
+            let now_ms = || {
+                context
+                    .machine_account
+                    .as_ref()
+                    .map_or(0, |account| account.clock.now_epoch_ms().0)
+            };
+            let auth = context.machine_account.as_ref().zip(resolver.as_ref()).map(
+                |(account, resolver)| LocalAuth {
                     machine: &account.machine,
-                    workspace: &workspace_id,
+                    workspace: &ws,
                     account: &account.requester,
                     now_ms: &now_ms,
                     resolver,
-                });
-        let binding = context
-            .admission
-            .as_ref()
-            .map_or_else(McpWorkspaceBinding::default, |admission| {
-                admission.binding(&workspace_id)
-            });
-        let mounts = load_external_mcp(
-            data_plane.as_ref(),
-            &workspace_id,
-            &session_id,
-            &selected,
-            &host,
-            &McpMountContext {
-                binding: binding.clone(),
-                auth,
-            },
-        );
-        if !mounts.is_empty()
-            && matches!(binding, McpWorkspaceBinding::VerifiedEncrypted(_))
-            && context.admission.as_ref().is_some_and(|admission| {
-                admission.binding(&workspace_id) != binding
-                    || !matches!(
-                        (&binding, data_plane.workspace_bundle_security_mode(&workspace_id)),
-                        (
-                            McpWorkspaceBinding::VerifiedEncrypted(expected),
-                            Ok(WorkspaceSecurityMode::Encrypted { genesis_hash }),
-                        ) if expected == &genesis_hash
-                    )
-            })
-        {
-            lody_telemetry::tracing::warn!(
-                workspace_id = %workspace_id.0,
-                session_id = %session_id.0,
-                "workspace E2EE binding changed while resolving external MCP servers"
+                },
             );
-            return Vec::new();
+            let binding = context
+                .admission
+                .as_ref()
+                .map_or_else(McpWorkspaceBinding::default, |admission| {
+                    admission.binding(&ws)
+                });
+            let entries = load_external_mcp_entries(
+                dp_for_load.as_ref(),
+                &ws,
+                &sid,
+                &selected,
+                &host,
+                &McpMountContext {
+                    binding: binding.clone(),
+                    auth,
+                },
+                has_http_relay,
+            );
+            (binding, owner_verified, entries)
+        })
+        .await
+        {
+            Ok(res) => res,
+            Err(_) => {
+                lody_telemetry::tracing::warn!("workspace MCP catalog reader stopped unexpectedly");
+                return ResolvedExternalMcp::default();
+            }
+        };
+
+    let (binding, owner_verified, entries) = loaded;
+    let session_owner = format!("{}:{}", workspace_id.0, session_id.0);
+    let mut mounts = Vec::new();
+    let mut relay_leases = Vec::new();
+
+    for entry in entries {
+        match entry {
+            ResolvedCatalogEntry::Direct(mount) => mounts.push(mount),
+            ResolvedCatalogEntry::PendingRelay(pending) => {
+                if !owner_verified {
+                    log_mount_failure(
+                        workspace_id,
+                        session_id,
+                        &pending.server_id,
+                        &pending.name,
+                        &MountFailure::LocalAccountUnverified,
+                    );
+                    continue;
+                }
+                let (Some(preparer), Some(requester)) =
+                    (relay_preparer.as_ref(), requester_for_relay.as_ref())
+                else {
+                    log_mount_failure(
+                        workspace_id,
+                        session_id,
+                        &pending.server_id,
+                        &pending.name,
+                        &MountFailure::LocalAccountUnverified,
+                    );
+                    continue;
+                };
+                match preparer(
+                    session_owner.clone(),
+                    workspace_id.clone(),
+                    requester.clone(),
+                    pending.server_id.clone(),
+                    pending.target_json,
+                    pending.upstream_url,
+                    pending.base_headers,
+                )
+                .await
+                {
+                    Ok(prepared) => {
+                        mounts.push(McpServerMount {
+                            name: pending.name,
+                            transport: McpServerTransport::Http {
+                                url: prepared.url,
+                                bearer_token: None,
+                                headers: vec![McpHttpHeader {
+                                    name: "Authorization".to_owned(),
+                                    value: format!("Bearer {}", prepared.capability),
+                                }],
+                            },
+                        });
+                        relay_leases.push(prepared.lease);
+                    }
+                    Err(reason) => {
+                        let failure = match reason {
+                            "expired" => CredentialFailure::Expired,
+                            "storage_unavailable" | "connection_failed" => {
+                                CredentialFailure::Unavailable
+                            }
+                            _ => CredentialFailure::Missing,
+                        };
+                        log_mount_failure(
+                            workspace_id,
+                            session_id,
+                            &pending.server_id,
+                            &pending.name,
+                            &local_auth_failure(failure),
+                        );
+                    }
+                }
+            }
         }
-        mounts
-    })
-    .await
+    }
+
+    if !mounts.is_empty()
+        && matches!(binding, McpWorkspaceBinding::VerifiedEncrypted(_))
+        && admission_for_recheck.as_ref().is_some_and(|admission| {
+            admission.binding(workspace_id) != binding
+                || !matches!(
+                    (&binding, data_plane.workspace_bundle_security_mode(workspace_id)),
+                    (
+                        McpWorkspaceBinding::VerifiedEncrypted(expected),
+                        Ok(WorkspaceSecurityMode::Encrypted { genesis_hash }),
+                    ) if expected == &genesis_hash
+                )
+        })
     {
-        Ok(mounts) => mounts,
-        Err(_) => {
-            lody_telemetry::tracing::warn!("workspace MCP catalog reader stopped unexpectedly");
-            Vec::new()
-        }
+        lody_telemetry::tracing::warn!(
+            workspace_id = %workspace_id.0,
+            session_id = %session_id.0,
+            "workspace E2EE binding changed while resolving external MCP servers"
+        );
+        return ResolvedExternalMcp::default();
+    }
+
+    ResolvedExternalMcp {
+        mounts,
+        relay_leases,
     }
 }
 

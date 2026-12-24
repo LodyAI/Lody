@@ -20,7 +20,7 @@ import { createCommandSessionHistoryFactory, type AuthContext } from '../src/lib
 import type { LoroDocumentManager } from '../src/lib/loro/doc';
 import { RoostDispatchIndex } from '../src/session/roost-dispatch-index';
 import { RoostHistoryGeneration } from '../src/session/roost-history-generation';
-import { loadRoostOwnerSeedLegacy } from '../src/session/roost-writer-identity';
+import { loadRoostOwnerLegacy } from '../src/session/roost-writer-identity';
 import {
   createSessionBackend,
   disposeSessionBackend,
@@ -87,11 +87,10 @@ it('reselects the latest row when metadata changes between the two owner request
 
 it('visibility changes, state programs, sparse aliases and reopen', async () => {
   let fixture = await nativeFixture();
-  const seed = await loadRoostOwnerSeedLegacy(join(nativeDirectory, 'history.db'));
-  const owner = Identity.fromSeed(seed).owner();
+  const { ownerId: owner } = await loadRoostOwnerLegacy(join(nativeDirectory, 'history.db'));
   const client = new RoostNativeClient({
     dbPath: join(nativeDirectory, 'history.db'),
-    seed,
+    owner,
     allowedOwners: [owner],
     maxQueuedRequests: 32,
     maxQueuedBytes: 8 * 1024 * 1024,
@@ -625,11 +624,10 @@ it.each(['local', 'owner'] as const)(
       finished: true,
       items: [goal],
     });
-    const seed = await loadRoostOwnerSeedLegacy(join(nativeDirectory, 'history.db'));
-    const owner = Identity.fromSeed(seed).owner();
+    const { ownerId: owner } = await loadRoostOwnerLegacy(join(nativeDirectory, 'history.db'));
     const client = new RoostNativeClient({
       dbPath: join(nativeDirectory, 'history.db'),
-      seed,
+      owner,
       allowedOwners: [owner],
       maxQueuedRequests: 32,
       maxQueuedBytes: 8 * 1024 * 1024,
