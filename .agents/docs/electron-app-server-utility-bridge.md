@@ -210,7 +210,21 @@ Applies to `lody-app-server` (Rust server) and `app-server-bridge` (Node client)
 
 ---
 
-## 8. Primary References
+## 8. Workspace Data for the Renderer (`desktopWorkspace`)
+
+Status: being built behind the Nightly/Canary Rust engine switch. Until the switch takes over the UI data path, the renderer still uses its JS repository.
+
+The renderer keeps the `nativeWorkspaceMeta.*` contract (`packages/shared/src/native-workspace-meta-ipc.ts`). `app-server-doc-bridge.ts` sends each method over the bridge as `client/execute` with `Extended { namespace: "desktopWorkspace", action }`; Rust serves it in `crates/lody-client/src/desktop_workspace/`. Bytes travel as `{ "$bytes": "<base64>" }`. Loro replica documents such as Today keep using `doc-bridge/*`.
+
+- **One connection per window.** Each connection owns one `DesktopWindow`. Its pushes (`desktop-workspace/event`) go only to that connection, and closing the connection ends its observations. The shared engine stays open.
+- **One store and one sync.** The daemon and the UI share one `LoroEngineHub`. `LodyClientRuntime::attach_workspace` is the only place that configures a workspace remote on the desktop. The daemon watches the engine for changes that must wake an Agent; it does not run a second room transport, which would upload downloaded content again.
+- **Access is decided in Rust.** `desktop_workspace/access.rs` answers from control-plane facts or the verified ledger. Results that span Sessions (the catalog, search, pushes) are filtered there. The workspace id in a payload is routing input, not authority. Missing facts deny.
+- **Two encrypted writers.** The personal device and the machine each seal with their own signer, so encrypted workspaces work while the local Agent is off.
+- **Paths come from the engine.** A workspace database may live outside `<data_dir>/loro/namespaces/`, and several local workspaces may exist next to cloud ones.
+
+---
+
+## 9. Primary References
 
 - Microsoft VS Code (`main`):
   - `src/vs/platform/utilityProcess/electron-main/utilityProcess.ts` & `utilityProcessWorkerMainService.ts`
