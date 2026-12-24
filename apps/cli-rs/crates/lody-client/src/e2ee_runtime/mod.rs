@@ -58,7 +58,6 @@ use serde_json::Value;
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::atomic::{AtomicU64, AtomicUsize};
 use tokio::sync::Mutex as AsyncMutex;
 use zeroize::Zeroizing;
@@ -170,8 +169,8 @@ pub struct LoroE2eeRuntimeEngine {
     pub(super) blind_backend_factory: Option<BlindE2eeBackendFactory>,
     pub(super) cloud_rpc: Option<Arc<dyn E2eeCloudRpcPort>>,
     pub(super) remote_rpc: Option<Arc<dyn RemoteMachineRpcPort>>,
-    pub(super) keyring_sync: Arc<RepoClientKeyringSync>,
-    pub(super) wiper: Arc<RepoClientNamespaceWiper>,
+    pub(super) keyring_sync: Arc<dyn loro_e2ee::KeyringSync>,
+    pub(super) wiper: Arc<dyn loro_e2ee::NamespaceWiper>,
     pub(super) verifier: Arc<dyn LedgerVerifier>,
     pub(super) event_sink: RwLock<Option<E2eeEventSink>>,
     pub(super) event_sink_v2: RwLock<Option<E2eeEventSinkV2>>,
@@ -211,7 +210,6 @@ pub struct LoroE2eeRuntimeEngine {
         RwLock<BTreeMap<String, desktop_local_agent::PersistedLocalPairingEntry>>,
     desktop_account_pairing: RwLock<desktop_pairing::DesktopAccountPairingState>,
     local_agent_control: RwLock<Option<Arc<dyn LocalAgentE2eeControlPort>>>,
-    detached_keyring: AtomicBool,
 }
 
 impl std::fmt::Debug for LoroE2eeRuntimeEngine {
@@ -236,8 +234,10 @@ impl LoroE2eeRuntimeEngine {
         store: Arc<dyn E2eeStore>,
         clock: Arc<dyn ClockPort>,
     ) -> Self {
-        let keyring_sync = Arc::new(RepoClientKeyringSync::new(Arc::clone(&repo_client)));
-        let wiper = Arc::new(RepoClientNamespaceWiper::new(Arc::clone(&repo_client)));
+        let keyring_sync: Arc<dyn loro_e2ee::KeyringSync> =
+            Arc::new(RepoClientKeyringSync::new(Arc::clone(&repo_client)));
+        let wiper: Arc<dyn loro_e2ee::NamespaceWiper> =
+            Arc::new(RepoClientNamespaceWiper::new(Arc::clone(&repo_client)));
         Self {
             repo_client,
             control_backend,
@@ -288,30 +288,21 @@ impl LoroE2eeRuntimeEngine {
                 desktop_pairing::DesktopAccountPairingState::default(),
             ),
             local_agent_control: RwLock::new(None),
-            detached_keyring: AtomicBool::new(false),
         }
     }
 
-    /// Detaches personal E2EE keyring/wipe calls from `RepoClient` so an embedded daemon in the
-    /// same process remains the sole keyring participant on the shared `LoroEngineHub`.
-    pub fn set_detached_keyring(&self, detached: bool) {
-        self.detached_keyring.store(detached, Ordering::SeqCst);
+    /// Overrides the [`loro_e2ee::KeyringSync`] sink used to install personal workspace keys.
+    #[must_use]
+    pub fn with_keyring_sync(mut self, keyring_sync: Arc<dyn loro_e2ee::KeyringSync>) -> Self {
+        self.keyring_sync = keyring_sync;
+        self
     }
 
-    pub(super) fn active_keyring_sync(&self) -> Arc<dyn loro_e2ee::KeyringSync> {
-        if self.detached_keyring.load(Ordering::SeqCst) {
-            Arc::new(desktop_lifecycle::DetachedKeyringSync)
-        } else {
-            Arc::clone(&self.keyring_sync) as Arc<dyn loro_e2ee::KeyringSync>
-        }
-    }
-
-    pub(super) fn active_wiper(&self) -> Arc<dyn loro_e2ee::NamespaceWiper> {
-        if self.detached_keyring.load(Ordering::SeqCst) {
-            Arc::new(desktop_lifecycle::DetachedKeyringSync)
-        } else {
-            Arc::clone(&self.wiper) as Arc<dyn loro_e2ee::NamespaceWiper>
-        }
+    /// Overrides the [`loro_e2ee::NamespaceWiper`] used on personal workspace revocation/reset.
+    #[must_use]
+    pub fn with_wiper(mut self, wiper: Arc<dyn loro_e2ee::NamespaceWiper>) -> Self {
+        self.wiper = wiper;
+        self
     }
 
     /// Attaches or replaces the embedded local-agent E2EE pairing/reset control port.
@@ -393,8 +384,8 @@ impl LoroE2eeRuntimeEngine {
         &self.repo_client
     }
 
-    /// Returns the shared [`RepoClientKeyringSync`] driving `RepoClient`.
-    pub fn keyring_sync(&self) -> &Arc<RepoClientKeyringSync> {
+    /// Returns the shared [`loro_e2ee::KeyringSync`] sink driving personal workspace keys.
+    pub fn keyring_sync(&self) -> &Arc<dyn loro_e2ee::KeyringSync> {
         &self.keyring_sync
     }
 

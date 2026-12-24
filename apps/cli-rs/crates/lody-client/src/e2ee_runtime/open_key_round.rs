@@ -774,10 +774,11 @@ mod tests {
                 store,
                 Arc::clone(&clock) as Arc<dyn ClockPort>,
             )
+            .with_keyring_sync(Arc::new(loro_e2ee::DirectKeyringSync::new()))
+            .with_wiper(Arc::new(loro_e2ee::NoopNamespaceWiper))
             .with_blind_backend(Arc::clone(&sim_cloud) as Arc<dyn loro_e2ee::E2eeBackend>)
             .with_cloud_rpc(Arc::clone(&cloud) as Arc<dyn E2eeCloudRpcPort>),
         );
-        engine.set_detached_keyring(true);
         engine
             .pins
             .load_and_bind(&dir, ServerId::official_cloud().as_str())
