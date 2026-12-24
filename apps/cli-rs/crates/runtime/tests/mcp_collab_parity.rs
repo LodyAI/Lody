@@ -1395,8 +1395,10 @@ async fn create_batch_merges_defaults_isolates_invalid_items_and_assigns_batch_i
         .caller_hub
         .read_loro_session_history_entries(&h.ws, first_sid)
         .expect("history");
-    assert_eq!(entries.len(), 1);
-    let icfg = &entries[0]["inputConfig"];
+    // The child session may already have started its assistant reply.
+    let user_turns: Vec<_> = entries.iter().filter(|e| e["role"] == "user").collect();
+    assert_eq!(user_turns.len(), 1, "{entries:?}");
+    let icfg = &user_turns[0]["inputConfig"];
     assert_eq!(icfg["modelId"], "gpt-5");
     assert_eq!(icfg["configOptionValues"]["reasoning_effort"], "high");
     assert_eq!(icfg["configOptionValues"]["plan_mode"], true);
@@ -1820,7 +1822,11 @@ async fn create_and_chat_with_attachments_and_quotes_including_attachment_only_t
         .caller_hub
         .read_loro_session_history_entries(&h.ws, &target_sid)
         .expect("after chat history");
-    let chat_turn = after_chat.last().expect("chat user turn");
+    // The agent may already have started its reply.
+    let chat_turn = after_chat
+        .iter()
+        .rfind(|entry| entry["role"] == "user")
+        .expect("chat user turn");
     let chat_prompt = chat_turn["inputConfig"]["prompt"].as_str().unwrap_or("");
     assert!(chat_prompt.contains("[Lody] Quoted from human user user-1"));
     assert!(chat_prompt.contains("> Original human instruction"));

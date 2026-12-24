@@ -445,6 +445,8 @@ fn default_machine_protocol_capabilities() -> Value {
     caps["subagentEvents"] = json!(1);
     caps["acpAuthenticationInteractions"] = json!(2);
     caps["providerRateLimitsRefresh"] = json!(1);
+    caps["mcpToolDiscovery"] = json!(1);
+    caps["mcpLocalAuthentication"] = json!(2);
     crate::sorbet_capabilities::advertise(&mut caps);
     caps["managedRuntimeUpdates"] = json!(1);
     caps["agentAccountProfiles"] = json!(1);
@@ -2795,6 +2797,8 @@ mod tests {
             encrypted_machine_protocol_capabilities()["e2eeSessionEditAndResend"],
             1
         );
+        assert_eq!(caps["mcpToolDiscovery"], 1);
+        assert_eq!(caps["mcpLocalAuthentication"], 2);
         // Never advertise capabilities that the Rust daemon does not serve.
         assert_eq!(caps["machineIdentityRestore"], 1);
         assert_eq!(caps.get("managedDaemonUpdates"), None);

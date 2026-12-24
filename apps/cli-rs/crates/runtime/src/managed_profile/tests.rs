@@ -1614,7 +1614,6 @@ fn reconcile_preserves_pending_setup_and_unparseable_account_profile_rows() {
 #[cfg(unix)]
 #[test]
 fn remove_with_logout_fails_closed_when_home_removal_fails() {
-    use std::os::unix::fs::PermissionsExt;
     let tmp = TempDir::new().expect("tempdir");
     let data_dir = tmp.path().join("data");
     let profile_id = "60606060-6060-4060-8060-606060606060";
@@ -1640,12 +1639,11 @@ fn remove_with_logout_fails_closed_when_home_removal_fails() {
     };
     let store = AgentProfileStore::from_data_dir(&data_dir);
     store.mark_ready(&profile).expect("mark ready");
-    fs::write(profile.home.join("creds.json"), "{}").expect("write creds");
-
-    // Make home/ read-only (0500) so removing creds.json inside home/ fails with EACCES.
-    fs::set_permissions(&profile.home, fs::Permissions::from_mode(0o500)).expect("chmod 0500");
+    // A file where the home directory belongs cannot be removed as a directory.
+    // Unlike permission bits, this also fails when the tests run as root.
+    fs::remove_dir_all(&profile.home).expect("drop home directory");
+    fs::write(&profile.home, "{}").expect("write credentials in place of home");
     let res = store.remove_with_logout(&profile, |_, _| Ok(()));
-    fs::set_permissions(&profile.home, fs::Permissions::from_mode(0o700)).expect("restore 0700");
 
     assert!(
         res.is_err(),

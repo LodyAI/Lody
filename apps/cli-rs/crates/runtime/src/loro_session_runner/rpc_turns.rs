@@ -128,6 +128,44 @@ impl LoroSessionRunner {
         }
     }
 
+    /// `turn.user_id` is the verified signer in encrypted workspaces: the turn gate replaces the
+    /// row's own value before this runs.
+    pub(super) fn build_mcp_turn_context(
+        &self,
+        workspace_encrypted: bool,
+        meta: &lody_ports::LoroMetaSessionInfo,
+        turn: &LoroPendingUserTurn,
+        turn_verified: bool,
+    ) -> crate::mcp_mounts::McpTurnContext {
+        let non_empty = |uid: Option<&str>| {
+            uid.map(str::trim)
+                .filter(|uid| !uid.is_empty())
+                .map(ToOwned::to_owned)
+        };
+        let mcp_requester = match non_empty(turn.user_id.as_deref()) {
+            None if !workspace_encrypted => non_empty(meta.owner_user_id.as_deref()),
+            requester => requester,
+        };
+        crate::mcp_mounts::McpTurnContext {
+            admission: Some(crate::mcp_mounts::McpTurnAdmission {
+                engine: Arc::clone(&self.deps.engine),
+                was_encrypted: workspace_encrypted,
+                trust: self.mcp_workspace_trust.clone(),
+                turn_verified,
+            }),
+            machine_account: self.deps.backend.as_ref().and_then(|backend| {
+                mcp_requester.map(|uid| crate::mcp_mounts::McpMachineAccount {
+                    machine: self.deps.machine_id.clone(),
+                    requester: lody_ports::UserId(uid),
+                    backend: Arc::clone(backend),
+                    clock: Arc::clone(&self.deps.clock),
+                    data_dir: self.data_dir.clone(),
+                    http_relay: self.mcp_http_relay.clone(),
+                })
+            }),
+        }
+    }
+
     pub(super) fn clear_all_rpc_pending_turns(&self, workspace_id: &str, session_id: &str) {
         self.rpc_pending_turns
             .lock()

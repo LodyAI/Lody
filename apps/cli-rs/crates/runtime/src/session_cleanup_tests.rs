@@ -385,6 +385,7 @@ async fn install_warm_slot(
             exited: Arc::new(AtomicBool::new(false)),
             is_builtin_grok: false,
             github_credential_lease: None,
+            _mcp_relay_leases: Vec::new(),
             credential_owner_user_id: None,
         });
     }

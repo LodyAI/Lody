@@ -402,7 +402,7 @@ fn rpc_parity_journey() {
         );
         let rejected = matches!(
             &resolved,
-            Err(err) if err.contains("CapabilityUnavailable") && err.contains("use unified runtime_call")
+            Err(err) if err.contains("capability_unavailable") && err.contains("use unified runtime_call")
         );
         checks.check(
             "legacy session.resolve_permission rejects Roost sessions with CapabilityUnavailable",

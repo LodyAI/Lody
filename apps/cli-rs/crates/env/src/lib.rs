@@ -4,6 +4,8 @@
 use std::collections::{BTreeMap, HashSet};
 use std::path::{Path, PathBuf};
 
+pub mod loopback_peer_uid;
+
 pub mod keys {
     pub const HOME: &str = "HOME";
     pub const USERPROFILE: &str = "USERPROFILE";

@@ -557,6 +557,38 @@ async fn convex_control_backend_adapts_supported_ports_and_gates_missing_capabil
             .expect("free plan blocks large file download")
     );
 
+    // The official cloud is usually composed from the environment, with no
+    // discovery document to list its features.
+    let session = CloudSessionConfig {
+        auth_base_url: origin.clone(),
+        convex_base_url: profile.discovery.control_api_url.clone(),
+        api_base_url: origin.clone(),
+        ws_enabled: false,
+        credentials: CloudCredentials {
+            token: "cli_tok_valid".to_string(),
+            user_id: None,
+            machine_id: None,
+            machine_name: None,
+        },
+        network: BackendNetworkPolicy::default(),
+    };
+    let composed = ConvexControlBackend::from_cloud_client(
+        &session,
+        Arc::new(ConvexAsyncClient::new(session.clone()).expect("client")),
+        clock.clone(),
+        None,
+    )
+    .expect("compose from the environment");
+    assert!(
+        composed
+            .entitlement()
+            .expect("an env-composed cloud daemon reads plans")
+            .allows_large_file_download(&WorkspaceId("ws_1".to_string()))
+            .await
+            .expect("plan read"),
+        "a paid plan downloads large files"
+    );
+
     // Self-hosted profile with missing capabilities gates optional ports to None and rejects sync token.
     let minimal_profile = ServerProfile::from_discovery_json(
         "https://minimal.corp.internal",

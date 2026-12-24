@@ -2494,6 +2494,7 @@ mod tests {
             "ws_b".to_string(),
             ManagedRpcWorker {
                 worker_id: 2,
+                device_id: None,
                 cancel: cancel.clone(),
                 handle: replacement,
             },

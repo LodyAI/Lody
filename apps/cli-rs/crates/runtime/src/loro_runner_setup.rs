@@ -41,6 +41,7 @@ impl DaemonRuntime {
                 }
             }));
         runner.e2ee_gateway = Some(Arc::downgrade(&self.e2ee_gateway));
+        runner.mcp_http_relay = Some(crate::mcp_auth::build_http_relay_preparer(&self.mcp_auth));
         runner.set_archived_sessions(Arc::clone(&self.archived_sessions));
         runner.set_provider_quota_updates(Arc::clone(&self.provider_quota_updates));
         let dp_for_auto_title = Arc::clone(&dp_for_hook);
@@ -183,6 +184,7 @@ impl DaemonRuntime {
         self.attachments.set_data_dir(data_dir.clone());
         self.workspace_bundle.set_data_dir(data_dir.clone());
         self.diff_stats.set_data_dir(Some(data_dir.clone()));
+        self.mcp_auth.set_data_dir(Some(data_dir.clone()));
         self.project_catalog_data_dir = Some(data_dir.clone());
         self.code_collab_v3_files
             .init_save_ledger(self.deps.worktree.code_collab_files(), &data_dir);

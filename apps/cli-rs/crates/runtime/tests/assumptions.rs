@@ -23,6 +23,39 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
+/// Waits until no turn is running or finalizing. A turn is settled in Meta before its drain has
+/// returned, so a test that writes state directly afterwards can race it.
+async fn wait_until_runtime_idle(runtime: &DaemonRuntime) {
+    tokio::time::timeout(Duration::from_secs(10), async {
+        while runtime.active_agent_turns().await > 0 {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .expect("runtime idle");
+}
+
+/// Reopens a data directory whose previous engine was just released, waiting for the directory
+/// lock. A dropped engine keeps it until its background tasks let go, and a child that a parallel
+/// test is spawning holds a copy of the descriptor until it execs. Neither can signal the test.
+async fn reopen_hub(
+    data_dir: impl AsRef<Path>,
+    machine_id: MachineId,
+) -> Arc<lody_engine::LoroEngineHub> {
+    tokio::time::timeout(Duration::from_secs(10), async {
+        loop {
+            match lody_engine::LoroEngineHub::open_dir(data_dir.as_ref(), machine_id.clone()) {
+                Err(err) if err.message().contains("in use by another engine") => {
+                    tokio::time::sleep(Duration::from_millis(5)).await;
+                }
+                opened => return opened.expect("open engine"),
+            }
+        }
+    })
+    .await
+    .expect("data directory lock released")
+}
+
 struct AutoCompleteTestTitleSession {
     sink: Arc<dyn AcpEventSink>,
 }

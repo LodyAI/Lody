@@ -20,7 +20,7 @@ use crate::{
 use lody_app::{
     AppCommand, AppQuery, AppResponse, ApplicationService, ErrorCode, LocalProjectId,
     McpHttpEndpointConfig, PortError, PortErrorKind, PortResult, SessionId, TerminalEventSink,
-    UserId, VerifiedPrincipal, WorkspaceId, WorkspaceSecurityMode,
+    UserId, VerifiedPrincipal, WorkspaceId, WorkspaceSecurityMode, enforce_command_policy,
 };
 use lody_ports::{
     AcpAuthenticateOutcome, AcpAuthenticateRequest, AcpAuthenticationProgress, AcpBinaryProgress,
@@ -134,7 +134,7 @@ impl ApplicationService for DaemonRuntime {
 
     fn execute(&self, caller: &VerifiedPrincipal, cmd: AppCommand) -> PortResult<AppResponse> {
         if matches!(cmd, AppCommand::DeliverSessionInbox { .. }) {
-            self.enforce_command_policy_for_workspace(caller, &cmd)?;
+            enforce_command_policy(caller, &cmd)?;
             let AppCommand::DeliverSessionInbox { req } = cmd else {
                 unreachable!();
             };
@@ -429,6 +429,61 @@ impl ApplicationService for DaemonRuntime {
 
     fn set_remote_sync_handle(&self, handle: Arc<dyn lody_ports::RemoteSyncHandle>) {
         self.attach_remote_sync_handle(handle);
+    }
+
+    fn mcp_list_tools(
+        &self,
+        caller: &VerifiedPrincipal,
+        workspace_id: &WorkspaceId,
+        requester_user_id: Option<&UserId>,
+        params: &serde_json::Value,
+    ) -> PortResult<serde_json::Value> {
+        if !matches!(caller, VerifiedPrincipal::LocalHost { .. }) {
+            return Err(PortError::new(
+                PortErrorKind::Forbidden,
+                "mcp/list-tools is local-only",
+            ));
+        }
+        if let Some(data_plane) = self.data_plane.as_deref()
+            && !matches!(
+                data_plane.workspace_bundle_security_mode(workspace_id),
+                Ok(WorkspaceSecurityMode::Plaintext)
+            )
+            && let Some(item) = crate::mcp_auth::stdio_server_approval_item(params)?
+        {
+            crate::mcp_mounts::require_owner_approval(data_plane, workspace_id, &item)
+                .map_err(|reason| PortError::new(PortErrorKind::Forbidden, reason))?;
+        }
+        let svc = Arc::clone(&self.mcp_auth);
+        let ws = workspace_id.clone();
+        let req = requester_user_id.cloned();
+        let params = params.clone();
+        self.block_on_sync("tokio runtime unavailable for mcp/list-tools", async move {
+            svc.list_tools(&ws, req.as_ref(), &params).await
+        })
+    }
+
+    fn mcp_authentication(
+        &self,
+        caller: &VerifiedPrincipal,
+        workspace_id: &WorkspaceId,
+        requester_user_id: &UserId,
+        params: &serde_json::Value,
+    ) -> PortResult<serde_json::Value> {
+        if !matches!(caller, VerifiedPrincipal::LocalHost { .. }) {
+            return Err(PortError::new(
+                PortErrorKind::Forbidden,
+                "mcp/authentication is local-only",
+            ));
+        }
+        let svc = Arc::clone(&self.mcp_auth);
+        let ws = workspace_id.clone();
+        let req = requester_user_id.clone();
+        let params = params.clone();
+        self.block_on_sync(
+            "tokio runtime unavailable for mcp/authentication",
+            async move { svc.handle_authentication(&ws, &req, &params).await },
+        )
     }
 
     fn cloud_diagnostics(&self) -> Option<lody_ports::RemoteCloudDiagnostics> {
@@ -1205,6 +1260,19 @@ pub(crate) fn git_host_service_for_dir(
 }
 
 impl DaemonRuntime {
+    pub(crate) fn run_acp_capability_refresh(
+        &self,
+        request: &AcpCapabilityRefreshRequest,
+        on_progress: &(dyn Fn(AcpBinaryProgress) + Send + Sync),
+    ) -> PortResult<AcpCapabilityRefreshOutcome> {
+        let (cfg, profile) = self.resolve_agent_config_with_profile(
+            &request.workspace_id,
+            &request.config_id,
+            true,
+        )?;
+        self.probe_config(request, on_progress, cfg, None, profile.as_ref())
+    }
+
     pub(crate) fn memory_providers_registry(
         &self,
     ) -> Arc<crate::memory_providers::MemoryProviderRegistry> {

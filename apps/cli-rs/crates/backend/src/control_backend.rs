@@ -204,7 +204,11 @@ fn build_cloud_env_server_profile(session: &CloudSessionConfig) -> PortResult<Se
         preview_tunnel_url: None,
         iroh_relays: None,
         capabilities: BackendCapabilities {
-            features: CapabilitySet::new([PlatformCapability::CloudSync]),
+            // The cloud build sells plans; without Billing its paid features read as free.
+            features: CapabilitySet::new([
+                PlatformCapability::CloudSync,
+                PlatformCapability::Billing,
+            ]),
             rpc_secret_v2: false,
         },
     };

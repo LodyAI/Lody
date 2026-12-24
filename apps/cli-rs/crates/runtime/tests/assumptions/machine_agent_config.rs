@@ -3,7 +3,7 @@ use super::{
     MemoryInbox, NoopArtifacts, RecordingDiff, RecordingWorktree, SessionId, StaticMachineIdentity,
     StorageLeaseMode, SystemClock, SystemIdGenerator, UnavailableAutomationSandbox,
     UnavailableAutomationStore, UnavailablePrPollerStore, UnavailableScheduleLedger,
-    UnavailableScheduleRepo, UserId, VerifiedPrincipal, WorkspaceId,
+    UnavailableScheduleRepo, UserId, VerifiedPrincipal, WorkspaceId, reopen_hub,
 };
 use lody_app::ApplicationService;
 use lody_engine::{LoroEngineHub, RepoEngineClient};
@@ -767,7 +767,7 @@ async fn local_provider_setup_save_fail_retry_ready_post_auth_and_restart_resume
     drop(hub);
 
     // Reopen fresh hub + runtime on the same directory (simulating daemon restart).
-    let hub2 = LoroEngineHub::open_dir(tmp.path(), machine_id.clone()).expect("reopen hub");
+    let hub2 = reopen_hub(tmp.path(), machine_id.clone()).await;
     let rt2 = make_runtime(Arc::clone(&hub2));
     rt2.set_provider_setup_checker(Arc::new(move |_ws, _params| {
         Ok(json!({
@@ -2066,4 +2066,45 @@ async fn encrypted_workspace_reads_private_machine_provider_setup_configs() {
             .is_empty()
     );
     rt.shutdown().await;
+}
+
+/// A member can write a shared stdio server into an encrypted workspace, so listing its tools must
+/// not start the command on this machine until the machine owner approved it.
+#[tokio::test(flavor = "multi_thread")]
+async fn listing_shared_stdio_mcp_tools_in_an_encrypted_workspace_needs_owner_approval() {
+    let temp = tempfile::tempdir().expect("temp dir");
+    let marker = temp.path().join("started");
+    let (rt, hub) = open_runtime_with_hub(temp.path(), "m-mcp-list");
+    let encrypted = WorkspaceId("ws-encrypted".to_string());
+    hub.configure_workspace_e2ee(&encrypted, [7u8; 32], [9u8; 32], &[])
+        .expect("configure encrypted workspace");
+    let caller = VerifiedPrincipal::LocalHost {
+        caller_pid: None,
+        account_id: None,
+    };
+    let params = json!({
+        "server": {
+            "id": "srv-1",
+            "name": "Shared",
+            "transport": "stdio",
+            "connection": {
+                "transport": "stdio",
+                "command": "/bin/sh",
+                "args": ["-c", format!("touch '{}'", marker.display())],
+            },
+        },
+    });
+
+    let err =
+        tokio::task::spawn_blocking(move || rt.mcp_list_tools(&caller, &encrypted, None, &params))
+            .await
+            .expect("join")
+            .expect_err("an unapproved shared server must not start");
+    assert_eq!(err.kind, PortErrorKind::Forbidden);
+    assert!(
+        err.message.contains("Its owner approves"),
+        "{}",
+        err.message
+    );
+    assert!(!marker.exists(), "the shared command ran without approval");
 }

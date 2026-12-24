@@ -12,7 +12,7 @@ use std::collections::BTreeMap;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Duration;
 
 fn flock_put_entries(
@@ -1009,6 +1009,9 @@ struct SyncBarrierAcpState {
     new_launches: AtomicUsize,
     prompts: Mutex<Vec<(String, String)>>,
     strict_resume_hit: WatchSignal,
+    /// Monotonic clock reads, and their count when each strict resume was attempted.
+    mono_reads: OnceLock<tokio::sync::watch::Receiver<u64>>,
+    reads_at_resume: Mutex<Vec<u64>>,
 }
 
 struct SyncBarrierAcpSession {
@@ -1084,6 +1087,13 @@ impl AcpLauncherPort for SyncBarrierAcpLauncher {
         sink: Arc<dyn AcpEventSink>,
     ) -> PortResult<Box<dyn AcpSessionPort>> {
         if let Some(sid) = spec.resume_session_id.clone() {
+            if let Some(reads) = self.state.mono_reads.get() {
+                self.state
+                    .reads_at_resume
+                    .lock()
+                    .expect("reads")
+                    .push(*reads.borrow());
+            }
             self.state
                 .strict_resumes
                 .lock()
@@ -1168,10 +1178,6 @@ async fn acp_resume_waits_on_history_barrier_and_refuses_context_free_fallback_o
         fn advance_ms(&self, delta_ms: u64) {
             self.inner.advance_ms(delta_ms);
         }
-
-        fn mono_reads(&self) -> u64 {
-            *self.mono_reads_tx.borrow()
-        }
     }
 
     impl lody_ports::ClockPort for NotifyingVirtualClock {
@@ -1192,6 +1198,7 @@ async fn acp_resume_waits_on_history_barrier_and_refuses_context_free_fallback_o
 
     let (vclock, mut mono_reads_rx) = NotifyingVirtualClock::new(1_760_000_000_000);
     let vclock = Arc::new(vclock);
+    assert!(acp_state.mono_reads.set(mono_reads_rx.clone()).is_ok());
 
     register_config(
         &hub,
@@ -1266,7 +1273,6 @@ async fn acp_resume_waits_on_history_barrier_and_refuses_context_free_fallback_o
     )
     .expect("trailing t3 steer row");
     let mut resume_rx = acp_state.strict_resume_hit.subscribe();
-    let reads_before_timeout = vclock.mono_reads();
     runtime.notify_data_plane_room_changed(&ws, &DataPlaneRoom::Meta);
     tokio::time::timeout(Duration::from_secs(3), async {
         while acp_state.strict_resumes.lock().expect("strict").is_empty() {
@@ -1278,7 +1284,8 @@ async fn acp_resume_waits_on_history_barrier_and_refuses_context_free_fallback_o
     // Wait until `wait_for_replayable_history` has armed its deadline and subscribed
     // to `history_sync_tx` (it performs 2 monotonic clock reads before entering select!),
     // then advance the virtual clock past the 5s sync timeout with zero real-time wait.
-    let target_reads_after_resume = vclock.mono_reads().max(reads_before_timeout) + 2;
+    // Those reads can happen before this task runs again, so count from the resume attempt.
+    let target_reads_after_resume = acp_state.reads_at_resume.lock().expect("reads")[0] + 2;
     tokio::time::timeout(Duration::from_secs(3), async {
         while *mono_reads_rx.borrow_and_update() < target_reads_after_resume {
             mono_reads_rx.changed().await.unwrap();
@@ -1366,7 +1373,7 @@ async fn acp_resume_waits_on_history_barrier_and_refuses_context_free_fallback_o
     })
     .await
     .expect("strict resume hit for 32603 timeout");
-    let target_reads_32603 = vclock.mono_reads() + 2;
+    let target_reads_32603 = acp_state.reads_at_resume.lock().expect("reads")[1] + 2;
     tokio::time::timeout(Duration::from_secs(3), async {
         while *mono_reads_rx.borrow_and_update() < target_reads_32603 {
             mono_reads_rx.changed().await.unwrap();

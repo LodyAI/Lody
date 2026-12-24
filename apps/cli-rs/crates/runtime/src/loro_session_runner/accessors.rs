@@ -224,6 +224,55 @@ impl LoroSessionRunner {
         }
     }
 
+    pub(super) fn is_workspace_encrypted(&self, workspace_id: &WorkspaceId) -> bool {
+        matches!(
+            self.deps.engine.read_workspace_security_mode(workspace_id),
+            Ok(lody_ports::WorkspaceSecurityMode::Encrypted { .. })
+        )
+    }
+
+    pub(crate) fn slot_for(
+        &self,
+        workspace_id: &WorkspaceId,
+        session_id: &str,
+    ) -> Arc<Mutex<SessionSlot>> {
+        self.note_known_workspace(workspace_id);
+        let encrypted = self.is_workspace_encrypted(workspace_id);
+        let perm_ms = self.current_permission_timeout_ms();
+        let mut map = self.slots.lock();
+        let slot = Arc::clone(
+            map.entry((workspace_id.0.clone(), session_id.to_string()))
+                .or_insert_with(|| {
+                    Arc::new(Mutex::new(SessionSlot::new(session_id, encrypted, perm_ms)))
+                }),
+        );
+        {
+            let mut guard = slot.lock();
+            guard.set_tonbo_hold(self.current_tonbo_hold());
+            guard.state.workspace_encrypted = encrypted;
+            guard.state.permission_timeout_ms = perm_ms;
+        }
+        slot
+    }
+
+    pub(super) fn existing_targets(
+        &self,
+        workspace_id: &WorkspaceId,
+        session_id: &str,
+    ) -> Vec<(WorkspaceId, Arc<Mutex<SessionSlot>>)> {
+        let map = self.slots.lock();
+        if workspace_id.0 == "*" || workspace_id.0.is_empty() {
+            map.iter()
+                .filter(|((_, sid), _)| sid == session_id)
+                .map(|((ws, _), s)| (WorkspaceId(ws.clone()), Arc::clone(s)))
+                .collect()
+        } else {
+            map.get(&(workspace_id.0.clone(), session_id.to_string()))
+                .map(|s| vec![(workspace_id.clone(), Arc::clone(s))])
+                .unwrap_or_default()
+        }
+    }
+
     pub(crate) async fn reply_permission(
         &self,
         workspace_id: &WorkspaceId,

@@ -346,7 +346,9 @@ fn seed_loro_session_with_agent(
         "machineId": mid.0,
         "cliType": "custom",
         "agentType": "ok",
-        "name": "Ok"
+        "name": "Ok",
+        "customAcp": { "command": "/bin/ok-acp", "args": [] },
+        "env": {}
     });
     hub.flock_put_batch(ws, &mf_room, &[(&["agentConfig", "cfg-1"], &cfg_val)])
         .expect("seed agentConfig");
@@ -2804,6 +2806,8 @@ async fn loro_targeted_cancel_isolates_active_turn_pre_start_and_queue() {
     wait_until_loro_handled(&hub, &ws, &sid.0, "t_c2", &push_sink).await;
 
     // 3. Same-batch Doc arrival containing pending `t_c_batch` + matching `cancelRequest(turnId: t_c_batch)` never launches ACP.
+    // A drain still finishing `t_c2` could read the turn before its cancel is written.
+    wait_until_runtime_idle(&runtime).await;
     let mut doc_rx = push_sink.doc_notify.subscribe();
     append_doc_pending_user_turn(&hub, &ws, &sid.0, "t_c_batch", "same batch canceled");
     write_doc_cancel_request(&hub, &ws, &sid.0, "doc-same-batch", Some("t_c_batch"), true);
@@ -3519,6 +3523,14 @@ impl BlockingReadHistoryDataPlane {
             .filter(|(sid, _)| sid == session_id)
             .map(|(_, desc)| desc.clone())
             .collect()
+    }
+
+    /// The session's writes, without the drain loop's promotion attempt (a no-op with nothing
+    /// queued), which can land before or after a test observes the repair.
+    fn repair_mutations_for_session(&self, session_id: &str) -> Vec<String> {
+        let mut mutations = self.mutations_for_session(session_id);
+        mutations.retain(|desc| !desc.starts_with("PromoteFirstQueuedMessage"));
+        mutations
     }
 
     fn maybe_wait_history_gate(&self, session_id: &str) {
@@ -5152,7 +5164,7 @@ async fn loro_late_repair_same_owner_canceled_row_never_overwritten() {
         "conditional repair must reject already-canceled row even when Meta ownership stayed on rust_mid"
     );
     assert!(
-        dp_wrap.mutations_for_session(sid).is_empty(),
+        dp_wrap.repair_mutations_for_session(sid).is_empty(),
         "must apply zero repair writes for canceled same-owner row: {:?}",
         dp_wrap.mutations_for_session(sid)
     );
@@ -5342,10 +5354,20 @@ async fn roost_late_repair_updates_visible_status_and_rejects_concurrent_cancel_
 
     // Phase 2: concurrent cancel during blocked `roost_read_raw_entries` rejects write without
     // emitting repaired Doc notification or overwriting canceled row.
+    // A second session: the first one's drain is still finishing, and could take the gated read.
+    let race_sid = "s-roost-late-repair-race";
+    seed_loro_session_with_agent(&hub_rust, &ws, &rust_mid, race_sid, false);
+    hub_rust
+        .update_loro_session_meta_fields(
+            &ws,
+            race_sid,
+            &BTreeMap::from([("historyBackend".to_string(), json!("roost"))]),
+        )
+        .expect("set roost historyBackend");
     hub_rust
         .mutate_loro_session_doc(
             &ws,
-            sid,
+            race_sid,
             true,
             &lody_ports::LoroSessionDocMutation::AppendUserTurn {
                 turn_id: "t_roost_race".to_string(),
@@ -5367,7 +5389,7 @@ async fn roost_late_repair_updates_visible_status_and_rejects_concurrent_cancel_
     hub_rust
         .mutate_loro_session_doc(
             &ws,
-            sid,
+            race_sid,
             true,
             &lody_ports::LoroSessionDocMutation::EnsureAssistantTurn {
                 assistant_id: "asst_roost_race".to_string(),
@@ -5381,7 +5403,7 @@ async fn roost_late_repair_updates_visible_status_and_rejects_concurrent_cancel_
     hub_rust
         .mutate_loro_session_doc(
             &ws,
-            sid,
+            race_sid,
             true,
             &lody_ports::LoroSessionDocMutation::FinishAssistantTurn {
                 assistant_id: "asst_roost_race".to_string(),
@@ -5391,11 +5413,11 @@ async fn roost_late_repair_updates_visible_status_and_rejects_concurrent_cancel_
         )
         .expect("finish second roost assistant");
 
-    let (entered_roost, release_roost) = dp_wrap.arm_history_gate(sid);
+    let (entered_roost, release_roost) = dp_wrap.arm_history_gate(race_sid);
     runtime_rust.notify_data_plane_room_changed(
         &ws,
         &DataPlaneRoom::Doc {
-            doc_id: format!("session-{sid}"),
+            doc_id: format!("session-{race_sid}"),
         },
     );
     tokio::time::timeout(Duration::from_secs(3), entered_roost)
@@ -5406,7 +5428,7 @@ async fn roost_late_repair_updates_visible_status_and_rejects_concurrent_cancel_
     hub_rust
         .mutate_loro_session_doc(
             &ws,
-            sid,
+            race_sid,
             true,
             &lody_ports::LoroSessionDocMutation::SetUserTurnStatus {
                 turn_id: "t_roost_race".to_string(),
@@ -5417,8 +5439,8 @@ async fn roost_late_repair_updates_visible_status_and_rejects_concurrent_cancel_
         .expect("cancel roost row while blocked");
 
     dp_wrap.clear_mutations();
-    let repair_race_watch = dp_wrap.arm_repair_attempt_watch(sid);
-    let pending_after_race = dp_wrap.arm_pending_turns_watch(sid);
+    let repair_race_watch = dp_wrap.arm_repair_attempt_watch(race_sid);
+    let pending_after_race = dp_wrap.arm_pending_turns_watch(race_sid);
     let doc_signals_before_race = *push_sink_rust.doc_notify.subscribe().borrow();
     release_roost.send(()).expect("release roost gate");
 
@@ -5435,9 +5457,9 @@ async fn roost_late_repair_updates_visible_status_and_rejects_concurrent_cancel_
         "canceled Roost row must not be repaired"
     );
     assert!(
-        dp_wrap.mutations_for_session(sid).is_empty(),
+        dp_wrap.repair_mutations_for_session(race_sid).is_empty(),
         "rejected Roost repair must record zero applied mutations: {:?}",
-        dp_wrap.mutations_for_session(sid)
+        dp_wrap.mutations_for_session(race_sid)
     );
     assert_eq!(
         *push_sink_rust.doc_notify.subscribe().borrow(),
@@ -5445,7 +5467,7 @@ async fn roost_late_repair_updates_visible_status_and_rejects_concurrent_cancel_
         "rejected Roost repair must not fire repaired Doc notification"
     );
     let after_race_entries = hub_rust
-        .roost_read_raw_entries(&ws, sid)
+        .roost_read_raw_entries(&ws, race_sid)
         .expect("re-read roost entries");
     let race_entry = after_race_entries
         .iter()

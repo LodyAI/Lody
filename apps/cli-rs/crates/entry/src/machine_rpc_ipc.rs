@@ -699,6 +699,56 @@ async fn dispatch_local_machine_rpc_payload(
             )
             .await
         }
+        "mcp/list-tools" | "mcp/authentication" => {
+            if owner_session_id.is_some() {
+                return rpc_port_err(&PortError::new(
+                    PortErrorKind::Forbidden,
+                    "MCP local authentication scope mismatch.",
+                ));
+            }
+            let local_uid = st.current_local_user_id();
+            let requester = match parse_optional_nonempty_str(&params, "requesterUserId") {
+                Ok(r) => r,
+                Err(err) => return rpc_port_err(&err),
+            };
+            if method == "mcp/authentication" && requester.is_none() {
+                return rpc_port_err(&PortError::new(
+                    PortErrorKind::InvalidInput,
+                    "missing params.requesterUserId",
+                ));
+            }
+            if let Some(ref req_uid) = requester
+                && req_uid != &local_uid
+            {
+                return rpc_port_err(&PortError::new(
+                    PortErrorKind::Forbidden,
+                    "MCP authentication account mismatch.",
+                ));
+            }
+            let service = Arc::clone(&st.service);
+            let method_owned = method.clone();
+            let params_owned = params.clone();
+            let req_user = requester.map(UserId);
+            match tokio::task::spawn_blocking(move || {
+                if method_owned == "mcp/list-tools" {
+                    service.mcp_list_tools(&caller, &workspace_id, req_user.as_ref(), &params_owned)
+                } else {
+                    let uid = req_user.ok_or_else(|| {
+                        PortError::new(
+                            PortErrorKind::InvalidInput,
+                            "missing params.requesterUserId",
+                        )
+                    })?;
+                    service.mcp_authentication(&caller, &workspace_id, &uid, &params_owned)
+                }
+            })
+            .await
+            {
+                Ok(Ok(val)) => rpc_ok(val),
+                Ok(Err(err)) => rpc_port_err(&err),
+                Err(err) => rpc_port_err(&PortError::new(PortErrorKind::Internal, err.to_string())),
+            }
+        }
         "file/preview"
         | "file/resolve-local"
         | "file/list-dir"

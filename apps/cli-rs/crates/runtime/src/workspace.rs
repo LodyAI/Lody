@@ -11,8 +11,7 @@ use crate::session_chat_data_plane::SessionStorageKind;
 use crate::task_scope::{TaskScope, TaskSpawner};
 use futures_util::future::join_all;
 use lody_app::{
-    AppCommand, ApplicationService, AttachedWorkspaceView, VerifiedPrincipal,
-    enforce_command_policy,
+    ApplicationService, AttachedWorkspaceView, VerifiedPrincipal, enforce_command_policy,
 };
 use lody_kernel::next_supervisor_wake_deadline_ms;
 use lody_ports::{
@@ -806,25 +805,6 @@ impl DaemonRuntime {
         })
     }
 
-    pub(crate) fn enforce_command_policy_for_workspace(
-        &self,
-        caller: &VerifiedPrincipal,
-        cmd: &AppCommand,
-    ) -> PortResult<()> {
-        let entitlement = match (
-            cmd.is_new_remote_dispatch(caller),
-            &self.deps.backend,
-            cmd.target_workspace(),
-        ) {
-            (true, Some(backend), Some(ws_id)) => match backend.entitlement() {
-                Some(entitlement_port) => Some(entitlement_port.workspace_entitlement(ws_id)?),
-                None => None,
-            },
-            _ => None,
-        };
-        enforce_command_policy(caller, cmd, entitlement.as_ref())
-    }
-
     pub(crate) fn steer_session_rpc_sync(
         &self,
         caller: &VerifiedPrincipal,
@@ -871,7 +851,7 @@ impl DaemonRuntime {
             turn_id: lody_ports::TurnId(turn.turn_id.clone()),
             prompt: turn.prompt.clone(),
         };
-        self.enforce_command_policy_for_workspace(caller, &policy_cmd)?;
+        enforce_command_policy(caller, &policy_cmd)?;
         self.ensure_connected_member_plaintext_workspace(caller, workspace_id)?;
         let requester = self.resolve_session_dispatch_requester(caller).await?;
         let signed_intent_verified = matches!(
@@ -920,7 +900,7 @@ impl DaemonRuntime {
                     turn_id: lody_ports::TurnId(turn.turn_id.clone()),
                     prompt: turn.prompt.clone(),
                 };
-                self.enforce_command_policy_for_workspace(caller, &resolved_cmd)?;
+                enforce_command_policy(caller, &resolved_cmd)?;
                 self.ensure_connected_member_plaintext_workspace(caller, &resolved_ws)?;
                 target_ws = resolved_ws;
             }

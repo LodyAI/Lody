@@ -34,7 +34,8 @@ use crate::loro_session_lifecycle::{
 };
 use crate::loro_workdir::prepare_loro_turn_start;
 use crate::mcp_mounts::{
-    McpTurnContext, McpWorkspaceTrust, external_mcp_digest, resolve_external_mcp_for_turn,
+    HttpRelayPreparer, McpWorkspaceTrust, external_mcp_digest,
+    resolve_external_mcp_for_turn_with_leases,
 };
 use crate::session_history_sink::{
     DiffCaptureScopeFallback, DrainAllPermMeta as _, LoroHistorySink, PendingPermMeta,
@@ -91,7 +92,6 @@ pub(crate) type PreviewCleanupCallback = Arc<
         + Send
         + Sync,
 >;
-
 #[derive(Clone)]
 pub(crate) struct LoroSessionRunner {
     pub(crate) deps: Arc<DaemonDependencies>,
@@ -109,6 +109,7 @@ pub(crate) struct LoroSessionRunner {
     pub(crate) mcp_workspace_trust: Option<McpWorkspaceTrust>,
     pub(crate) e2ee_gateway: Option<std::sync::Weak<crate::E2eeRemoteRpcGateway>>,
     pub(crate) human_speakers: Arc<crate::prompt_provenance::HumanSpeakerTracker>,
+    pub(crate) mcp_http_relay: Option<HttpRelayPreparer>,
     pub(crate) local_e2ee_control: Arc<RwLock<Option<Arc<dyn crate::LocalE2eeControlPort>>>>,
     tonbo_hold: Arc<RwLock<Arc<crate::tonbo_hold::TonboHoldManager>>>,
     pub(crate) data_dir: Option<PathBuf>,
@@ -202,6 +203,7 @@ impl LoroSessionRunner {
             mcp_workspace_trust: None,
             e2ee_gateway: None,
             human_speakers: Arc::new(crate::prompt_provenance::HumanSpeakerTracker::default()),
+            mcp_http_relay: None,
             data_dir: None,
             settling_timeout,
             permission_timeout: Arc::new(RwLock::new(permission_timeout)),
@@ -242,55 +244,6 @@ impl LoroSessionRunner {
                 crate::git_credential_broker::WorkspaceBrokerRegistry::default(),
             ),
             shutdown_token,
-        }
-    }
-
-    fn is_workspace_encrypted(&self, workspace_id: &WorkspaceId) -> bool {
-        matches!(
-            self.deps.engine.read_workspace_security_mode(workspace_id),
-            Ok(WorkspaceSecurityMode::Encrypted { .. })
-        )
-    }
-
-    pub(crate) fn slot_for(
-        &self,
-        workspace_id: &WorkspaceId,
-        session_id: &str,
-    ) -> Arc<Mutex<SessionSlot>> {
-        self.note_known_workspace(workspace_id);
-        let encrypted = self.is_workspace_encrypted(workspace_id);
-        let perm_ms = self.current_permission_timeout_ms();
-        let mut map = self.slots.lock();
-        let slot = Arc::clone(
-            map.entry((workspace_id.0.clone(), session_id.to_string()))
-                .or_insert_with(|| {
-                    Arc::new(Mutex::new(SessionSlot::new(session_id, encrypted, perm_ms)))
-                }),
-        );
-        {
-            let mut guard = slot.lock();
-            guard.set_tonbo_hold(self.current_tonbo_hold());
-            guard.state.workspace_encrypted = encrypted;
-            guard.state.permission_timeout_ms = perm_ms;
-        }
-        slot
-    }
-
-    fn existing_targets(
-        &self,
-        workspace_id: &WorkspaceId,
-        session_id: &str,
-    ) -> Vec<(WorkspaceId, Arc<Mutex<SessionSlot>>)> {
-        let map = self.slots.lock();
-        if workspace_id.0 == "*" || workspace_id.0.is_empty() {
-            map.iter()
-                .filter(|((_, sid), _)| sid == session_id)
-                .map(|((ws, _), s)| (WorkspaceId(ws.clone()), Arc::clone(s)))
-                .collect()
-        } else {
-            map.get(&(workspace_id.0.clone(), session_id.to_string()))
-                .map(|s| vec![(workspace_id.clone(), Arc::clone(s))])
-                .unwrap_or_default()
         }
     }
 
@@ -1346,20 +1299,17 @@ impl LoroSessionRunner {
             }
         };
 
-        let external_mcp_mounts = resolve_external_mcp_for_turn(
+        let mcp_turn_context =
+            self.build_mcp_turn_context(workspace_encrypted, meta, &turn, turn_verified);
+        let external_mcp = resolve_external_mcp_for_turn_with_leases(
             Some(Arc::clone(&self.data_plane)),
             workspace_id,
             &SessionId(session_id.to_owned()),
             turn.mcp_server_ids.clone(),
-            McpTurnContext::for_synced_turn_verified(
-                Arc::clone(&self.deps.engine),
-                workspace_encrypted,
-                self.mcp_workspace_trust.clone(),
-                turn_verified,
-            ),
+            mcp_turn_context,
         )
         .await;
-        let mut mcp_selection_digest = external_mcp_digest(&external_mcp_mounts);
+        let mut mcp_selection_digest = external_mcp_digest(&external_mcp.mounts);
         if let Err(err) = crate::memory_providers::apply_turn_memory_binding(
             raw_turn_input_cfg.as_ref(),
             &mut cfg.env,
@@ -1528,7 +1478,8 @@ impl LoroSessionRunner {
             handover.as_ref(),
             &cwd,
             &fingerprint,
-            &external_mcp_mounts,
+            &external_mcp.mounts,
+            &external_mcp.relay_leases,
             &mcp_selection_digest,
             &gitlab_config_entries,
             workspace_encrypted,
@@ -1567,6 +1518,7 @@ impl LoroSessionRunner {
         cwd: &Path,
         fingerprint: &str,
         external_mcp_mounts: &[McpServerMount],
+        mcp_relay_leases: &[Arc<dyn std::any::Any + Send + Sync>],
         mcp_selection_digest: &str,
         gitlab_config_entries: &[(String, String)],
         workspace_encrypted: bool,
@@ -1656,6 +1608,7 @@ impl LoroSessionRunner {
                                 cwd: cwd.to_path_buf(),
                                 fingerprint: fingerprint.to_string(),
                                 external_mcp_mounts: external_mcp_mounts.to_vec(),
+                                mcp_relay_leases: mcp_relay_leases.to_vec(),
                                 mcp_selection_digest: mcp_selection_digest.to_owned(),
                                 gitlab_config_entries: gitlab_config_entries.to_vec(),
                                 git_identity_patch: git_identity_patch.clone(),

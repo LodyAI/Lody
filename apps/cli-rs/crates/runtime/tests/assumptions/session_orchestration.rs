@@ -2430,6 +2430,15 @@ async fn saved_custom_acp_launch_config_survives_reopen_through_first_turn_start
     let sid = SessionId("sess_custom_reopen".to_string());
 
     let hub = lody_engine::LoroEngineHub::open_dir(temp.path(), mid.clone()).expect("open hub");
+    // The first Machine Flock sync has completed.
+    lody_ports::DataPlaneSyncPort::mark_remote_room_bootstrapped(
+        &*hub,
+        &ws,
+        &lody_ports::DataPlaneRoom::FlockDoc {
+            flock_doc_id: format!("{}:mf:{}", ws.0, mid.0),
+        },
+    )
+    .expect("mark first sync");
     hub.configure_workspace_e2ee(&ws_e2ee, [1u8; 32], [2u8; 32], &[])
         .expect("configure e2ee workspace");
     let e2ee_list = hub
@@ -2528,7 +2537,7 @@ async fn saved_custom_acp_launch_config_survives_reopen_through_first_turn_start
     hub.suspend_storage().await.expect("suspend hub");
     drop(hub);
 
-    let reopened = lody_engine::LoroEngineHub::open_dir(temp.path(), mid).expect("reopen hub");
+    let reopened = reopen_hub(temp.path(), mid).await;
     let acp = Arc::new(RecordingAcpState::default());
     let (runtime, _, _) = build_recording_runtime(
         Arc::clone(&acp),
@@ -2644,6 +2653,15 @@ async fn unmigrated_private_only_turn_launches_and_migrated_empty_store_rejects_
         flock_doc_id: format!("{}:mf:{}", ws.0, mid.0),
     };
     let hub = lody_engine::LoroEngineHub::open_dir(temp.path(), mid.clone()).unwrap();
+    // The first Machine Flock sync has completed.
+    lody_ports::DataPlaneSyncPort::mark_remote_room_bootstrapped(
+        &*hub,
+        &ws,
+        &lody_ports::DataPlaneRoom::FlockDoc {
+            flock_doc_id: format!("{}:mf:{}", ws.0, mid.0),
+        },
+    )
+    .expect("mark first sync");
     assert_eq!(
         hub.control_machine_agents(&ws, json!({ "action": "list" }))
             .unwrap()["ok"],
@@ -2840,8 +2858,7 @@ async fn unmigrated_private_only_turn_launches_and_migrated_empty_store_rejects_
         .expect("suspend hub before reopen");
     drop(hub);
 
-    let reopened =
-        lody_engine::LoroEngineHub::open_dir(temp.path(), mid).expect("reopen hub after migrate");
+    let reopened = reopen_hub(temp.path(), mid).await;
     let acp_reopen = Arc::new(RecordingAcpState::default());
     let (runtime_reopen, _, _) = build_recording_runtime(
         Arc::clone(&acp_reopen),

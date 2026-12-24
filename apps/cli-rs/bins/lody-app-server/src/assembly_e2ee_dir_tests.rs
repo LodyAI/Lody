@@ -209,6 +209,10 @@ async fn embedded_daemon_control_backend_uses_desktop_host_cli_token_and_follows
     .expect("host env");
 
     let profile = build_desktop_host_profile_from_env(&host_env).expect("desktop host profile");
+    assert!(
+        profile.supports(lody_ports::PlatformCapability::Billing),
+        "a paid plan is read by the desktop's cloud daemon"
+    );
     let convex_control = Arc::new(
         lody_backend::ConvexControlBackend::from_profile(profile.clone(), None, Arc::clone(&clock))
             .expect("control backend"),
