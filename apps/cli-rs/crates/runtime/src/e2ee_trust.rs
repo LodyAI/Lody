@@ -325,6 +325,21 @@ impl E2eeWorkspaceTrustPort for LedgerE2eeWorkspaceTrust {
         resolve_device_from_context(&context, device_id).map(Some)
     }
 
+    fn private_author(&self, ws: &WorkspaceId, id: &str, device: &[u8; 32]) -> PortResult<bool> {
+        let Some(ctx) = self.current_context(ws)? else {
+            return Ok(false);
+        };
+        let Ok(scope) =
+            lody_core::e2ee::private_session::PairScope::parse(ctx.ledger.genesis(), id)
+        else {
+            return Ok(false);
+        };
+        Ok(self.local_machine_device_id(ws)? == Some(scope.machine)
+            && ctx
+                .ledger
+                .active_device(device)
+                .is_some_and(|d| d.kind == DeviceKind::Personal && d.membership_id == scope.member))
+    }
     fn resolve_device_transport_key_hex(
         &self,
         workspace_id: &WorkspaceId,

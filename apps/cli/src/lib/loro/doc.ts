@@ -6582,6 +6582,7 @@ export class SessionDocument implements LoroDocument<Omit<SessionDocMeta, 'histo
   }
 
   async setTitle(title: string, source?: SessionTitleSource) {
+    if (this.sessionId.startsWith('ps1_')) return;
     if (!this.mirror) {
       throw new Error('SessionDocument not initialized');
     }
@@ -6612,6 +6613,7 @@ export class SessionDocument implements LoroDocument<Omit<SessionDocMeta, 'histo
     source: SessionTitleSource,
     allowedSources: readonly SessionTitleSource[]
   ): Promise<boolean> {
+    if (this.sessionId.startsWith('ps1_')) return false;
     if (!this.mirror) {
       throw new Error('SessionDocument not initialized');
     }
@@ -6830,6 +6832,9 @@ export class SessionDocument implements LoroDocument<Omit<SessionDocMeta, 'histo
     this.logger.debug(
       `[${this.sessionId}] setStatus: calling upsertDocMeta (status.type=${status.type})`
     );
+    if (this.sessionId.startsWith('ps1_') && status.type === 'initializing') {
+      status = { type: 'initializing', stage: status.stage };
+    }
     const patch: Partial<SessionMeta> = { ...extraPatch, status };
     if (status.type !== 'idle') {
       patch.lastRunningSeen = getServerNow();

@@ -867,6 +867,18 @@ pub(crate) async fn verify_synced_turn_intent(
         (trust_state, verified.device)
     };
 
+    if session_id.starts_with("ps1_") {
+        match trust.private_author(workspace_id, session_id, &authority_device.device_id) {
+            Ok(true) => {}
+            Ok(false) => {
+                return TurnAuthDecision::refused(
+                    "e2ee_signature_invalid",
+                    E2EE_REFUSAL_SIGNATURE_INVALID,
+                );
+            }
+            Err(_) => return TurnAuthDecision::PendingEvidence,
+        }
+    }
     let touched_projects =
         extract_touched_local_project_ids(meta_fields, turn_entry.get("inputConfig"));
     if let Err(failure) = authorize_device_for_targets_typed(
@@ -1058,7 +1070,14 @@ pub(crate) async fn verify_synced_permission_response(
     let Some(device) = device else {
         return false;
     };
-    if device.revoked || device.is_recovery {
+    if device.revoked
+        || device.is_recovery
+        || (session_id.starts_with("ps1_")
+            && !matches!(
+                trust.private_author(workspace_id, session_id, &device.device_id),
+                Ok(true)
+            ))
+    {
         return false;
     }
     if trust

@@ -17,6 +17,7 @@ pub mod ledger_authority;
 pub mod machine_custody;
 pub mod machine_pairing;
 pub mod machine_sharing;
+pub mod private_session;
 pub mod retained_binding;
 pub mod rpc_secret;
 

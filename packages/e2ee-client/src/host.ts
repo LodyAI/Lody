@@ -138,6 +138,7 @@ export const makePersonalDeviceHost = Effect.fnUntraced(function* () {
     custody: sourcePlatform.custody.bind(sourcePlatform),
     control: sourcePlatform.control.bind(sourcePlatform),
     keys: sourcePlatform.keys.bind(sourcePlatform),
+    privateKeys: sourcePlatform.privateKeys?.bind(sourcePlatform),
     evidence: sourcePlatform.evidence.bind(sourcePlatform),
     rpc: sourcePlatform.rpc?.bind(sourcePlatform),
     contentToken: sourcePlatform.contentToken?.bind(sourcePlatform),

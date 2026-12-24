@@ -2064,6 +2064,7 @@ fn is_e2ee_control_or_read_action(action: &str) -> bool {
             | "desktop_ledger_view"
             | "desktop_reset_identity"
             | "desktop_content_streams_token"
+            | "desktop_private"
             | "desktop_seal"
             | "desktop_open_content"
             | "desktop_prepare_dispatch"

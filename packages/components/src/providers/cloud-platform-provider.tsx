@@ -48,7 +48,8 @@ import { cloudPlatformApi, useCloudPlatformClient } from './cloud-platform-api';
 import { accountPairingHints, withAccountPairingCode } from '@/lib/e2ee-account-pairing-ipc';
 import { createCloudE2eeWorkspaces } from './cloud-e2ee-workspaces';
 import { cloudOperations } from '@/lib/cloud-api-operations';
-import { getIpcServices } from '@/lib/electron-ipc-client';
+import type { E2eeWorkspaceRuntime } from '@lody/platform';
+import { getElectronIpcBridgeOverride, getIpcServices } from '@/lib/electron-ipc-client';
 import { installGitHubTokenPort } from '@/lib/github-token-port';
 import { createCloudGitHubTokenPort } from './cloud-github-token-port';
 import { installAttachmentWorkspaceAccess } from '@/lib/attachment-workspace-access';
@@ -267,6 +268,72 @@ export function CloudPlatformProvider({
 
   const baseE2eeWorkspaces = useMemo(() => {
     const native = electron ? getIpcServices()?.e2ee : undefined;
+    const bridge = electron ? getElectronIpcBridgeOverride() : null;
+    const command = <T,>(ws: string, op: string, fields = {}): Promise<T> =>
+      bridge?.privateSessions
+        ? (bridge.invoke('e2ee.privateSession', ws, { op, ...fields }) as Promise<T>)
+        : Promise.reject(new Error('private_session_unavailable'));
+    type Directory = { member: string; sessions: string[] };
+    const directories = new Map<string, { until: number; result: Promise<Directory> }>();
+    const sending = new Set<string>();
+    const account = () => {
+      const auth = sessionStore.get();
+      return auth.status === 'authenticated' ? auth.user.id : undefined;
+    };
+    // Revisit each user version and machine to pick up newly admitted devices.
+    // Rust skips recipients with a local receipt. Delivery never holds a write.
+    const deliver = (user: string | undefined, ws: string, session: string) => {
+      if (!user || user !== account()) return;
+      // The first 100 characters bind the member, version and machine, before the random salt.
+      const key = JSON.stringify([user, ws, session.slice(0, 100)]);
+      if (sending.has(key)) return;
+      sending.add(key);
+      void command(ws, 'deliver', { session })
+        .catch(() => {})
+        .finally(() => sending.delete(key));
+    };
+    const privateMethods: Partial<
+      Pick<
+        E2eeWorkspaceRuntime,
+        | 'preparePrivateConversation'
+        | 'privateRole'
+        | 'privateDirectory'
+        | 'privateSharing'
+        | 'setPrivateSharing'
+      >
+    > = bridge?.privateSessions
+      ? {
+          preparePrivateConversation: async (ws, machineId) => {
+            const user = account();
+            const session = await command<string>(ws, 'prepare', { machineId });
+            deliver(user, ws, session);
+            return session;
+          },
+          privateRole: async (ws, session) => {
+            const user = account();
+            const role = await command<'owner' | 'reader'>(ws, 'role', { session });
+            if (role === 'owner') deliver(user, ws, session);
+            return role;
+          },
+          privateDirectory: (ws) => {
+            const user = account();
+            if (!user) return Promise.reject(new Error('private_session_unavailable'));
+            const key = JSON.stringify([user, ws]);
+            const cached = directories.get(key);
+            if (cached && cached.until > Date.now()) return cached.result;
+            void command(ws, 'resume').catch(() => {});
+            const result = command<Directory>(ws, 'directory');
+            directories.set(key, { until: Date.now() + 30_000, result });
+            void result.catch(() => {
+              if (directories.get(key)?.result === result) directories.delete(key);
+            });
+            return result;
+          },
+          privateSharing: (ws, session) => command(ws, 'sharing', { session }),
+          setPrivateSharing: (ws, session, expected, audience) =>
+            command(ws, 'save', { session, expected, audience }),
+        }
+      : {};
     return createCloudE2eeWorkspaces({
       session: () => sessionStore.get(),
       ...(prepareE2eeCreation ? { prepareCreation: prepareE2eeCreation } : {}),
@@ -274,6 +341,7 @@ export function CloudPlatformProvider({
         ? {
             prepareCreation: (request) => native.prepareCreation(request),
             runtime: {
+              ...privateMethods,
               createMemberInvitation: (input) => native.createMemberInvitation(input),
               prepareMemberJoin: (offer, options) => native.prepareMemberJoin(offer, options),
               pendingMemberJoin: (workspaceId) => native.pendingMemberJoin(workspaceId),

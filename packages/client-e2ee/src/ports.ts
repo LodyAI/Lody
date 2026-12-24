@@ -1,4 +1,5 @@
 import { remoteMachineStore } from './remote-machine-store';
+import { privateKeyStore } from './private-key-store';
 import { Context, Effect, Layer } from 'effect';
 import {
   personalLedgerControl,
@@ -59,6 +60,8 @@ export function personalCloudDatabases(
   return Object.freeze({
     ledger: root + ':ledger',
     custody: root + ':custody',
+    privateKeys: (binding: ClientCustodyBinding) =>
+      root + ':private-keys:' + binding.installationId,
     submission: (binding: ClientCustodyBinding) => root + ':submission:' + binding.installationId,
     /** Remote command and approval originals, isolated from replacement installations. */
     remoteMachine: (binding: ClientCustodyBinding) =>
@@ -152,6 +155,26 @@ export function personalCloudHostPorts(
       const platform = PersonalHostPlatform.of({
         scope,
         protection,
+        privateKeys: (binding, credential) => {
+          const local = privateKeyStore(names.privateKeys(binding));
+          const remote = network.privateKeys(hex(credential));
+          return {
+            directory: (after) => guard(binding).pipe(Effect.andThen(remote.directory(after))),
+            localState: (session, next) =>
+              guard(binding).pipe(Effect.andThen(local.localState!(session, next))),
+            policy: (session) => guard(binding).pipe(Effect.andThen(remote.policy(session))),
+            change: (session, policy) =>
+              guard(binding).pipe(Effect.andThen(remote.change(session, policy))),
+            release: (session, request, recipient, frames) =>
+              guard(binding).pipe(
+                Effect.andThen(remote.release(session, request, recipient, frames))
+              ),
+            readLocal: (slot) => guard(binding).pipe(Effect.andThen(local.readLocal(slot))),
+            retain: (slot, row) => guard(binding).pipe(Effect.andThen(local.retain(slot, row))),
+            read: (member) => guard(binding).pipe(Effect.andThen(remote.read(member))),
+            put: (input) => guard(binding).pipe(Effect.andThen(remote.put(input))),
+          };
+        },
         // Native shells only; the port receives the seed once per session.
         ...(adapters.iroh ? { iroh: adapters.iroh } : {}),
         custody: (binding, candidateRequest) =>

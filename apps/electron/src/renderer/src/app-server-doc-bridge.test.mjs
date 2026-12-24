@@ -245,6 +245,7 @@ void test('createAppServerIpcRouter gates D4-A Step 1-3 modules over MessagePort
   const roostRes = await router.invoke('nativeWorkspaceMeta.roostReadPage', { workspaceId: 'ws-1' })
   assert.equal(roostRes.via, 'fallback')
 
+  assert.equal(router.privateSessions, false)
   const disabledE2eeStatus = await router.invoke('e2ee.status', 'ws-1')
   assert.equal(disabledE2eeStatus.via, 'fallback')
 
@@ -266,6 +267,16 @@ void test('createAppServerIpcRouter gates D4-A Step 1-3 modules over MessagePort
     action: 'desktop_status',
     workspace_id: 'ws-1',
     payload: {}
+  })
+  // Only the active Rust E2EE host can serve these requests. The reader never
+  // receives an encryption key over renderer IPC.
+  assert.equal(router.privateSessions, true)
+  await router.invoke('e2ee.privateSession', 'ws-1', { op: 'role', session: 'ps1_test' })
+  assert.deepEqual(bridgeRpcs.at(-1).params.command, {
+    domain: 'e2ee',
+    action: 'desktop_private',
+    workspace_id: 'ws-1',
+    payload: { op: 'role', session: 'ps1_test' }
   })
   const enabledMemberInvite = await router.invoke('e2ee.inviteMember', {})
   assert.equal(enabledMemberInvite.via, 'fallback')

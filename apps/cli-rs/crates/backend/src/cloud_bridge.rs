@@ -670,7 +670,7 @@ impl CloudCoordinator {
                 if raw.is_empty() {
                     continue;
                 }
-                let wire = match self.seal_outbound_room_delta(workspace_id, room, raw) {
+                let wire = match self.seal_outbound_room_delta(workspace_id, room, raw).await {
                     Ok(wire) => wire,
                     Err(err) => {
                         send_err = Some(err);
@@ -1039,13 +1039,15 @@ impl CloudCoordinator {
                 None,
             )
         })?;
-        let (opened_snapshot, opened_items) = self.open_inbound_room_bootstrap(
-            workspace_id,
-            room,
-            boot.snapshot,
-            boot.snapshot_offset.as_deref(),
-            boot.items,
-        )?;
+        let (opened_snapshot, opened_items) = self
+            .open_inbound_room_bootstrap(
+                workspace_id,
+                room,
+                boot.snapshot,
+                boot.snapshot_offset.as_deref(),
+                boot.items,
+            )
+            .await?;
         let _imported = self
             .import_raw_deltas_and_merge_versions(
                 workspace_id,
@@ -1082,7 +1084,9 @@ impl CloudCoordinator {
             {
                 pending_push_err = Some(err);
             }
-            let opened_items = self.open_inbound_room_items(workspace_id, room, items)?;
+            let opened_items = self
+                .open_inbound_room_items(workspace_id, room, items)
+                .await?;
             let (imported_any, timestamps_only) = self
                 .import_raw_deltas_and_merge_versions(workspace_id, room, entry, None, opened_items)
                 .await?;

@@ -379,6 +379,28 @@ impl WiredE2eeBundle {
         let machine_id = self.machine_id.clone();
 
         Ok(tokio::spawn(async move {
+            let private_controller = Arc::clone(&controller);
+            let private_shutdown = sync_shutdown.clone();
+            let private_handle = tokio::spawn(async move {
+                let mut ticks = tokio::time::interval(std::time::Duration::from_secs(60));
+                ticks.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+                loop {
+                    tokio::select! {
+                        () = private_shutdown.cancelled() => break,
+                        _ = ticks.tick() => {
+                            for ws in private_controller.list_managed_workspace_ids() {
+                                let result = tokio::time::timeout(
+                                    std::time::Duration::from_secs(30),
+                                    private_controller.refresh_private_rooms(&ws),
+                                ).await;
+                                if !matches!(result, Ok(Ok(()))) {
+                                    lody_telemetry::tracing::debug!("private sharing refresh pending");
+                                }
+                            }
+                        }
+                    }
+                }
+            });
             let sync_handle = tokio::spawn(async move {
                 let mut interval = tokio::time::interval(std::time::Duration::from_millis(1500));
                 interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
@@ -417,6 +439,7 @@ impl WiredE2eeBundle {
                 shutdown,
             )
             .await;
+            private_handle.abort();
             if let Err(join_err) = sync_handle.await {
                 lody_telemetry::tracing::debug!(error = %join_err, "e2ee workspace sync supervisor join failed");
             }

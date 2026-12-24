@@ -730,6 +730,7 @@ mod tests {
             "desktop_ledger_view",
             "desktop_reset_identity",
             "desktop_content_streams_token",
+            "desktop_private",
             "desktop_seal",
             "desktop_open_content",
             "desktop_prepare_dispatch",

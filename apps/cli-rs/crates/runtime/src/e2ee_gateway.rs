@@ -116,6 +116,16 @@ pub trait E2eeWorkspaceTrustPort: Send + Sync {
         workspace_id: &WorkspaceId,
     ) -> PortResult<Option<E2eeWorkspaceTrustState>>;
 
+    /// Machine sharing never implies access to another member's private session.
+    fn private_author(
+        &self,
+        _ws: &WorkspaceId,
+        _session: &str,
+        _device: &[u8; 32],
+    ) -> PortResult<bool> {
+        Ok(false)
+    }
+
     /// Resolves a device record from the workspace's verified ledger.
     fn resolve_device(
         &self,
@@ -1526,6 +1536,11 @@ impl E2eeRemoteRpcGateway {
         if &device.user_id != requester_account_id {
             return Ok(Some(false));
         }
+        if session_id.0.starts_with("ps1_")
+            && !trust.private_author(workspace_id, &session_id.0, &device.device_id)?
+        {
+            return Ok(Some(false));
+        }
         let ms_scope = MachineSharingScope {
             workspace_id: workspace_id.clone(),
             genesis_hash: hex::encode(trust_state.genesis),
@@ -1650,6 +1665,18 @@ impl E2eeRemoteRpcGateway {
             generation: trust_state.generation.clone(),
         };
 
+        if let E2eeFeatureTarget::Session { session_id }
+        | E2eeFeatureTarget::SessionRead { session_id } = target
+            && session_id.starts_with("ps1_")
+            && !self
+                .trust_port()
+                .private_author(workspace_id, session_id, &device.device_id)?
+        {
+            return Err(PortError::new(
+                PortErrorKind::Forbidden,
+                "private session access denied",
+            ));
+        }
         let local_project_id = match target {
             E2eeFeatureTarget::Project { local_project_id } => {
                 Some(LocalProjectId(local_project_id.clone()))

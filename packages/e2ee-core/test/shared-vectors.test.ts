@@ -8,6 +8,7 @@ const lodyOnly = new Set([
   'pairing-vector.json',
   'execution-intent-v2-vector.json',
   'pq-boundary-vector.json',
+  'private-session-vector.json',
 ]);
 
 describe('cross-implementation vectors stay byte-identical with loro-repo', () => {

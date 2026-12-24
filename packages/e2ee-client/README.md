@@ -44,6 +44,30 @@ runtime method returns it.
   Replacing an identity the verified ledger shows removed deletes its KEK.
   The composition creates no timer, document Repo or ordinary transport.
 
+## Private conversation bootstrap
+
+An admitted personal host with the optional `privateKeys` port can call
+`initializePrivateSessions()` for first use or to receive an approved delivery.
+It retains a self-encrypted original per version. Call
+`deliverPrivateKeys(version, recipientDeviceId, kind)` separately for an approved
+personal device or trusted machine. Retry an unknown outcome with the same target.
+An existing owner version with no delivery for this device remains pending.
+
+`privateConversation(version, machineDeviceId, sessionId)` opens the initial cut
+from the local installation. It never waits for delivery or requests a head.
+The caller must pin those identifiers independently. Ordinary `document()`
+bindings are separate. The product uses preparePrivateConversation to reserve
+a ps1_ ID on a capable machine. Both control and history resolve through
+document. Control uses a distinct non-shareable key. Read-only clients use
+privateRole to verify the history grant before mounting the reader.
+
+The privateDirectory result is a discovery hint. The background job coalesces
+workspace reads and retries delivery to eligible devices. setPrivateSharing
+checks the expected request, commits a signed snapshot and only then releases
+the historical cuts. After an interrupted publication, reload privateSharing
+and resubmit the same audience to resume. Writers continue on their installed
+cut until a signed replacement is available locally.
+
 ## Sealing epoch
 
 New document/Meta/Flock seals select the current verified epoch inside core.
