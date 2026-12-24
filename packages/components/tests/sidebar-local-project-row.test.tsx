@@ -12,6 +12,7 @@ import type {
 } from '@lody/shared';
 
 import { LocalProjectItem } from '../src/components/loro-app-sidebar';
+import type { SidebarPinSectionMenu } from '../src/components/pin-section-menu';
 import { SessionList, type SessionListRow } from '../src/components/session-list';
 import { initI18n } from '../src/i18n';
 import { clearSessionMentionDrag } from '../src/lib/session-mention-drag';
@@ -96,6 +97,7 @@ describe('sidebar local project row', () => {
     liveSessionStatuses?: ReadonlyMap<string, SessionStatus>;
     sessionSharingById?: Map<string, SessionSharingState>;
     onRenameSession?: (id: string, title: string) => void;
+    pinSectionMenu?: SidebarPinSectionMenu;
   }) {
     act(() => {
       root?.render(
@@ -128,6 +130,7 @@ describe('sidebar local project row', () => {
             onNavigateSession={() => undefined}
             onArchive={() => undefined}
             onRenameSession={options.onRenameSession}
+            pinSectionMenu={options.pinSectionMenu}
             sessionSharingById={options.sessionSharingById}
             collapsedOpenedBySessionIds={{}}
             onToggleOpenedBySessions={() => undefined}
@@ -177,6 +180,98 @@ describe('sidebar local project row', () => {
     expect(
       [...document.querySelectorAll('[role="menuitem"]')].some((item) =>
         /Rename|Archive|Delete/.test(item.textContent ?? '')
+      )
+    ).toBe(false);
+  });
+
+  it('exposes Move to Section on local project rows via right-click and More, and hides it for read-only snoozed rows', async () => {
+    const onMove = vi.fn();
+    const onCreate = vi.fn();
+    const pinSectionMenu: SidebarPinSectionMenu = {
+      sections: [
+        { id: null, name: 'Pinned' },
+        { id: 'ops', name: 'Ops' },
+      ],
+      currentSectionId: undefined,
+      onMove,
+      onCreate,
+      labels: { moveToSection: 'Move to Section', newSection: 'New Section…' },
+    };
+    render({
+      onNavigateProject: () => {},
+      onNewChatInProject: () => {},
+      sessions: [
+        localSession('active-local'),
+        localSession('ro-snoozed-local', { snoozedUntil: Date.now() + 3_600_000 }),
+      ],
+      pinSectionMenu,
+      sessionSharingById: new Map([
+        [
+          'ro-snoozed-local',
+          {
+            visibility: 'team',
+            access: 'read',
+            canManage: false,
+            machineId,
+            localProjectId: project.id,
+            machineName: null,
+            projectName: null,
+          },
+        ],
+      ]),
+    });
+
+    const activeRow = container!.querySelector('[data-sidebar-session-id="active-local"]')!;
+    await act(async () => {
+      activeRow.dispatchEvent(
+        new MouseEvent('contextmenu', { bubbles: true, cancelable: true, clientX: 10, clientY: 10 })
+      );
+    });
+    await act(async () => {
+      const trigger = [...document.querySelectorAll<HTMLElement>('[role="menuitem"]')].find(
+        (item) => item.textContent === 'Move to Section'
+      );
+      expect(trigger).toBeDefined();
+      trigger!.click();
+    });
+    await act(async () => {
+      const ops = [...document.querySelectorAll<HTMLElement>('[role="menuitem"]')].find(
+        (item) => item.textContent === 'Ops'
+      );
+      expect(ops).toBeDefined();
+      ops!.click();
+    });
+    expect(onMove).toHaveBeenCalledWith('active-local', 'ops');
+
+    const moreButton = activeRow.querySelector<HTMLButtonElement>(
+      'button[aria-label="More actions"]'
+    )!;
+    await act(async () => moreButton.click());
+    await act(async () => {
+      const trigger = [...document.querySelectorAll<HTMLElement>('[role="menuitem"]')].find(
+        (item) => item.textContent === 'Move to Section'
+      );
+      expect(trigger).toBeDefined();
+      trigger!.click();
+    });
+    await act(async () => {
+      const create = [...document.querySelectorAll<HTMLElement>('[role="menuitem"]')].find(
+        (item) => item.textContent === 'New Section…'
+      );
+      expect(create).toBeDefined();
+      create!.click();
+    });
+    expect(onCreate).toHaveBeenCalledWith('active-local');
+
+    const snoozedRow = container!.querySelector('[data-sidebar-session-id="ro-snoozed-local"]')!;
+    await act(async () => {
+      snoozedRow.dispatchEvent(
+        new MouseEvent('contextmenu', { bubbles: true, cancelable: true, clientX: 10, clientY: 10 })
+      );
+    });
+    expect(
+      [...document.querySelectorAll('[role="menuitem"]')].some(
+        (item) => item.textContent === 'Move to Section'
       )
     ).toBe(false);
   });
