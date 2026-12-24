@@ -1,3 +1,4 @@
+import { useIsLocalComposition } from '@/lib/app-composition';
 import { useLegacyWorkspaceQueryStatus } from '@/hooks/use-workspace-feature';
 import { useWorkspaceNotificationMutation } from '@/hooks/use-workspace-notifications';
 import { activeWorkspaceRuntimeAtom } from '@/atoms/runtime';
@@ -36,7 +37,6 @@ import { useVisibleMachineMetas } from '@/hooks/use-visible-machine-metas';
 import { useFireOncePerKey } from '@/hooks/use-fire-once';
 import { type LodyLiveActivityBridge, useLodyLiveActivity } from '@/hooks/use-lody-live-activity';
 import { isNativeIOSAppShell } from '@/lib/native-platform';
-import { isLocalAppPlatform } from '@/lib/app-platform';
 import { useResolvedWorkspaceScope } from '../../hooks/use-resolved-workspace-scope';
 import { WorkspaceSyncStuckReporter } from '@/components/workspace-sync-stuck-reporter';
 import {
@@ -75,10 +75,9 @@ export const Route = createFileRoute('/$workspaceName/_auth')({
 
 function MainLayoutComponent() {
   const { workspaceName } = Route.useParams();
-  // Local (open-source) platform: no cloud session/organization machinery.
-  // The parent $workspaceName guard already resolved the implicit workspace,
-  // so mount the layout directly.
-  if (isLocalAppPlatform()) {
+  // A local workspace has no cloud session/organization machinery. The parent
+  // $workspaceName guard already resolved it, so mount the layout directly.
+  if (useIsLocalComposition()) {
     return <LocalPlatformLayoutContent workspaceName={workspaceName} />;
   }
   return <CloudMainLayoutComponent workspaceName={workspaceName} />;

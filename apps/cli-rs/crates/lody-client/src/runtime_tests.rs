@@ -2288,3 +2288,82 @@ async fn doc_bridge_counts_openers_so_closing_one_window_keeps_doc_open_for_othe
     srv.abort();
     drop(std::fs::remove_dir_all(&dir));
 }
+
+#[tokio::test]
+async fn a_local_workspace_opens_unverified_and_never_gets_a_remote() {
+    let dir = std::env::temp_dir().join(format!("lody-rt-local-ws-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).expect("create temp dir");
+    let (client_io, mut server_io) = duplex(64 * 1024);
+    let remotes = Arc::new(Mutex::new(Vec::<String>::new()));
+    let seen = Arc::clone(&remotes);
+    let srv = tokio::spawn(async move {
+        let mut len_buf = [0u8; 4];
+        while server_io.read_exact(&mut len_buf).await.is_ok() {
+            let mut body = vec![0u8; u32::from_be_bytes(len_buf) as usize];
+            if server_io.read_exact(&mut body).await.is_err() {
+                break;
+            }
+            let env = decode_json_body::<ClientEnvelope>(&body).expect("decode request");
+            if let ClientRequest::ConfigureRemote { namespace, .. } = &env.request {
+                seen.lock().push(namespace.clone());
+            }
+            let frame = encode_length_prefixed(&ServerMessage::Ok {
+                req_id: env.req_id,
+                data: RpcResult::Ack {
+                    tx_id: TxId(1),
+                    room_tx_id: TxId(1),
+                    receiving_held: false,
+                },
+            })
+            .expect("encode reply");
+            if server_io.write_all(&frame).await.is_err() {
+                break;
+            }
+        }
+    });
+
+    let mut profile = test_profile();
+    profile.discovery.streams_sync_url = Some("https://streams.lody.ai".to_string());
+    let e2ee = Arc::new(crate::e2ee::PlaintextStubE2eeEngine::new());
+    let runtime = Arc::new(LodyClientRuntime::new(
+        RepoClient::new(
+            Box::new(FramedStreamTransport::new(client_io)),
+            ClientOptions::default(),
+        ),
+        Arc::new(TestBackend {
+            profile: profile.clone(),
+        }),
+        Arc::new(TestBridge),
+        Arc::clone(&e2ee) as Arc<dyn ClientE2eeEngine>,
+        Arc::new(VirtualClock::new(1_760_000_000_000)),
+    ));
+    runtime
+        .start(ClientStartConfig {
+            server_profile: profile,
+            base_data_dir: dir.clone(),
+            initial_workspace_id: None,
+            read_only_offline: false,
+        })
+        .await
+        .expect("start runtime");
+
+    let local = WorkspaceId("lw_notes".to_string());
+    let cloud = WorkspaceId("ws-cloud".to_string());
+    runtime
+        .ensure_workspace_connected(&local, None)
+        .await
+        .expect("no server has to vouch for a local workspace");
+    assert!(runtime.is_workspace_connected(&local));
+    assert!(!runtime.namespace_has_remote(&local));
+
+    runtime
+        .ensure_workspace_connected(&cloud, Some(WorkspaceSecurityMode::Plaintext))
+        .await
+        .expect("connect the cloud workspace");
+    assert!(runtime.namespace_has_remote(&cloud));
+    assert_eq!(*remotes.lock(), vec![cloud.0]);
+
+    drop(runtime.stop().await);
+    srv.abort();
+    drop(std::fs::remove_dir_all(&dir));
+}

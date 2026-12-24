@@ -6,6 +6,7 @@ export const IPC_INVOKE_SERVICE_GROUPS = [
   'image',
   'localPlatform',
   'localProjects',
+  'localWorkspaces',
   'loro',
   'machineRpc',
   'nativeWorkspaceMeta',

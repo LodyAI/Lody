@@ -18,7 +18,9 @@ use crate::port::{CatalogEvent, ClientEventKind};
 use crate::rooms::{SESSION_DOC_PREFIX, flock_key};
 use crate::runtime::LodyClientRuntime;
 use lody_mobile_projection::{FlockRow, doc_fields_from_meta, session_present};
-use lody_ports::{PlatformCapability, PortError, PortErrorKind, PortResult, WorkspaceId};
+use lody_ports::{
+    PlatformCapability, PortError, PortErrorKind, PortResult, WorkspaceId, is_local_workspace_id,
+};
 use loro_repo_client::RepoClient;
 use loro_repo_client::loro_repo_types::{
     ClientRequest, FlockPageCursor, FlockReadBudget, FlockScanQuery, RoomKey, RpcResult, WireValue,
@@ -37,7 +39,6 @@ use tokio::sync::watch;
 use tokio_util::sync::CancellationToken;
 
 const VISIBILITY_CACHE_TTL_MS: u64 = 15_000;
-const LOCAL_WORKSPACE_ID_PREFIX: &str = "lw_";
 const META_PREFIX_SCAN_MAX_ROWS: usize = 512;
 const META_PREFIX_SCAN_MAX_BYTES: usize = 262_144;
 
@@ -493,7 +494,7 @@ impl DesktopWindow {
         if self.runtime.is_workspace_e2ee(workspace_id) {
             return false;
         }
-        workspace_id.0.starts_with(LOCAL_WORKSPACE_ID_PREFIX)
+        is_local_workspace_id(&workspace_id.0)
             || !self
                 .runtime
                 .control_backend()

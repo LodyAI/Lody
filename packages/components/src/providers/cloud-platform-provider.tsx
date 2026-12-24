@@ -1,3 +1,4 @@
+import { localWorkspacesSupported } from '@/lib/app-composition';
 import { assertGithubWorkspaceAccess } from '@/lib/github-workspace-admission';
 import i18next from 'i18next';
 import { normalizeSupportedLanguage } from '@lody/shared/language';
@@ -769,9 +770,13 @@ export function CloudPlatformProvider({
           return toWorkspaceSummary(created, 'owner');
         },
       },
-      capabilities: enableCloudMemory
-        ? CLOUD_PLATFORM_CAPABILITIES
-        : DEFAULT_CLOUD_PLATFORM_CAPABILITIES,
+      capabilities: createCapabilitySet([
+        ...(enableCloudMemory
+          ? CLOUD_PLATFORM_CAPABILITIES
+          : DEFAULT_CLOUD_PLATFORM_CAPABILITIES
+        ).list(),
+        ...(localWorkspacesSupported() ? (['localWorkspaces'] as const) : []),
+      ]),
       cloudApi: cloudPlatformApi,
       sync: {
         mode: localAgentSyncMode,

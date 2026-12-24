@@ -910,7 +910,7 @@ async fn apply_doc_patch(
     window
         .authorize_session(&ws, &input.doc_id, SessionAccess::Write)
         .await?;
-    let Some(user_id) = window.current_user_id().await else {
+    let Some(user_id) = window.acting_user_id(&ws).await else {
         return Err(PortError::new(
             PortErrorKind::Forbidden,
             "native_meta_scope_denied",

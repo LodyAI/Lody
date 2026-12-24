@@ -18,9 +18,7 @@ struct LocalIdentity<'a> {
 pub(crate) fn local_identity_user_id(data_dir: &Path) -> Option<String> {
     let raw = fs::read(data_dir.join("local-identity.json")).ok()?;
     let identity: Value = serde_json::from_slice(&raw).ok()?;
-    non_empty_str(identity.get("userId"))
-        .filter(|uid| uid.starts_with("local:"))
-        .map(ToOwned::to_owned)
+    lody_ports::local_identity_user_id(&identity).map(ToOwned::to_owned)
 }
 
 pub(crate) fn ensure_local_identity(data_dir: &Path, derived_user_id: &str, now_ms: u64) -> String {

@@ -10,6 +10,15 @@ pub fn is_local_workspace_id(workspace_id: &str) -> bool {
     workspace_id.starts_with("lw_")
 }
 
+/// The `local:*` user in a `local-identity.json`, who owns the local workspaces of this machine.
+pub fn local_identity_user_id(identity_doc: &Value) -> Option<&str> {
+    identity_doc
+        .get("userId")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| s.starts_with("local:") && s.len() > "local:".len())
+}
+
 /// Returns true when a `workspace-catalog.json` row carries any E2EE evidence.
 pub fn has_e2ee_catalog_evidence(ws: &Value) -> bool {
     ws.get("contentMode").and_then(Value::as_str) == Some("e2ee")
@@ -37,11 +46,7 @@ pub fn pure_local_catalog_owner(
     if !workspace_id.0.starts_with("lw_") {
         return None;
     }
-    let local_uid = identity_doc
-        .get("userId")
-        .and_then(Value::as_str)
-        .map(str::trim)
-        .filter(|s| s.starts_with("local:") && s.len() > "local:".len())?;
+    let local_uid = local_identity_user_id(identity_doc)?;
     if let Some(catalog_mid) = catalog_doc
         .pointer("/machine/machineId")
         .and_then(Value::as_str)

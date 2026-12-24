@@ -72,11 +72,12 @@ describe('resolvePlatformKind', () => {
 });
 
 describe('capabilities', () => {
-  it('local set is empty; cloud set covers every capability', () => {
+  it('local set is empty; cloud set covers every cloud capability', () => {
     expect(LOCAL_PLATFORM_CAPABILITIES.list()).toEqual([]);
     for (const capability of PLATFORM_CAPABILITIES) {
       expect(LOCAL_PLATFORM_CAPABILITIES.has(capability)).toBe(false);
-      expect(CLOUD_PLATFORM_CAPABILITIES.has(capability)).toBe(true);
+      // The host decides about local workspaces, not the cloud.
+      expect(CLOUD_PLATFORM_CAPABILITIES.has(capability)).toBe(capability !== 'localWorkspaces');
     }
   });
 

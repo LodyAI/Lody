@@ -3,7 +3,7 @@ import { dirname, join } from 'node:path'
 import { getLodyDataDir } from '@lody/shared/node/installation-profile'
 import { readNativeMetaWriteBackMarker } from '@lody/shared/node/native-repo'
 import type { PlatformKind } from '@lody/shared/platform-kind'
-import { desktopInstallationProfile, mainPlatformKind } from './platform'
+import { desktopInstallationProfile, isLocalPlatform, mainPlatformKind } from './platform'
 import { resolveBundledAppServerBinary } from './services/app-server-binary'
 
 export type AppServerCutoverChannel = 'local' | 'stable' | 'staging' | 'nightly' | 'canary'
@@ -175,6 +175,11 @@ export function initAppServerCutoverSwitch(
     )
   }
   return running
+}
+
+/** Whether this launch offers local workspaces beside the account's cloud ones. */
+export function localWorkspacesAvailable(): boolean {
+  return !isLocalPlatform() && initAppServerCutoverSwitch().enabled
 }
 
 /**

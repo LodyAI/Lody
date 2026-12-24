@@ -500,6 +500,7 @@ import { useIsMobile } from '@/hooks/use-mobile';
 import { useOpenSettings } from '@/hooks/use-open-settings';
 import { canManageWorkspaceProject, useWorkspaceProjects } from '@/hooks/use-workspace-projects';
 import { useOrganization } from '@/hooks/useOrganization';
+import { useLocalWorkspaceMenu } from './local-workspaces/use-local-workspace-menu';
 import { useVisibleSessionMetas } from '@/hooks/use-visible-session-metas';
 import { useReportVisibleSessionsForEagerSync } from '@/hooks/use-report-visible-sessions-for-eager-sync';
 import { SidebarVisibilityGate } from './sidebar-visibility-gate';
@@ -5000,7 +5001,8 @@ export function LoroAppSidebar({
     () => new Map((paidPlanTiers ?? []).map((entry) => [entry.workspaceId, entry.planTier])),
     [paidPlanTiers]
   );
-  const workspaces = useMemo<LoroSidebarWorkspace[]>(() => {
+  const resolvedWorkspaceId = expectedWorkspaceId ?? workspaceId ?? '';
+  const listedWorkspaces = useMemo<LoroSidebarWorkspace[]>(() => {
     return workspaceNavigation.workspaces
       .filter((org) => Boolean(org))
       .map((org) => ({
@@ -5019,6 +5021,11 @@ export function LoroAppSidebar({
     workspaceNavigation.workspaces,
     planTierByWorkspaceId,
   ]);
+  const localWorkspaceMenu = useLocalWorkspaceMenu({
+    currentWorkspaceId: resolvedWorkspaceId || null,
+    cloudWorkspaces: multiWorkspaceAvailable ? listedWorkspaces : null,
+  });
+  const workspaces = localWorkspaceMenu.enabled ? localWorkspaceMenu.workspaces : listedWorkspaces;
 
   const handleHomeClicked = useCallback(() => {
     if (!workspaceSlug) return;
@@ -5118,7 +5125,15 @@ export function LoroAppSidebar({
     );
   }, [t]);
 
-  const handleWorkspaceSelected = workspaceNavigation.select;
+  const { open: openOtherKindOfWorkspace } = localWorkspaceMenu;
+  const { select: selectWorkspace } = workspaceNavigation;
+  const handleWorkspaceSelected = useCallback(
+    (id: string) => {
+      if (openOtherKindOfWorkspace(id)) closeMobileDrawer();
+      else selectWorkspace(id);
+    },
+    [closeMobileDrawer, openOtherKindOfWorkspace, selectWorkspace]
+  );
 
   const labels: Partial<LoroSidebarLabels> = useMemo(() => {
     return {
@@ -5632,7 +5647,6 @@ export function LoroAppSidebar({
     workspaceSlug ??
     activeOrganization?.name ??
     t('organization.workspace', 'Workspace');
-  const resolvedWorkspaceId = expectedWorkspaceId ?? workspaceId ?? '';
   const handleOpenBillingFromPromo = useCallback(() => {
     closeMobileDrawer();
     openSettings('billing');
@@ -5666,11 +5680,13 @@ export function LoroAppSidebar({
           ).className
         )}
         workspaceName={resolvedWorkspaceName}
-        userEmail={user?.email ?? ''}
+        userEmail={localWorkspaceMenu.account ?? user?.email ?? ''}
         workspaces={workspaces}
         currentWorkspaceId={resolvedWorkspaceId}
         scrollStateKey={workspaceSlug}
-        workspaceSwitcherEnabled={multiWorkspaceAvailable}
+        workspaceSwitcherEnabled={multiWorkspaceAvailable || localWorkspaceMenu.enabled}
+        workspaceMenuItems={localWorkspaceMenu.menuItems}
+        workspaceCloudActionsEnabled={multiWorkspaceAvailable}
         connectionUiState={connectionUiState}
         offlineDetail={<E2eeOfflineSummary workspaceId={resolvedWorkspaceId} />}
         workspaceSyncing={sessionsListLoading}
@@ -5719,6 +5735,7 @@ export function LoroAppSidebar({
         afterSessionListContent={sidebarChatsContent ?? undefined}
         bottomFloatingContent={
           sidebarBottomFloatingContent ??
+          localWorkspaceMenu.card ??
           (!isMobile && resolvedWorkspaceId ? (
             <SidebarPromoBannerHost
               workspaceId={resolvedWorkspaceId}
@@ -5820,6 +5837,7 @@ export function LoroAppSidebar({
         onLinkRepoClicked={handleLinkRepoClicked}
         overlay={overlay}
       />
+      {localWorkspaceMenu.dialog}
 
       <SessionShareDialog
         open={showSessionSharing && pendingSessionShare != null}

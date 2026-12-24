@@ -1,3 +1,4 @@
+import { useIsLocalComposition } from '@/lib/app-composition';
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { recordBootRequestResult } from '@/lib/boot-request-failures';
 import {
@@ -11,7 +12,7 @@ import {
   clearCachedWorkspaceInfo,
   getCachedWorkspaceId,
 } from '@/lib/local-storage-cache';
-import { atom, useAtom, useSetAtom, useStore } from 'jotai';
+import { atom, useAtom, useAtomValue, useSetAtom, useStore } from 'jotai';
 import { useOptionalCloudPlatformQuery } from '../providers/cloud-platform-api';
 import { cloudOperations } from '@/lib/cloud-api-operations';
 import {
@@ -41,8 +42,11 @@ import {
 import type { LodyAuthClient } from '@/lib/auth';
 import type { PlatformUser, WorkspaceSummary } from '@lody/platform';
 import { usePlatform, usePlatformSession } from '@lody/platform/react';
-import { isLocalAppPlatform } from '@/lib/app-platform';
-import { useImplicitLocalWorkspace } from '../providers/local-platform-provider';
+import { currentWorkspaceSlugAtom } from '@/atoms/workspace-context';
+import {
+  useLocalPlatformWorkspacesState,
+  useLocalWorkspace,
+} from '../providers/local-platform-provider';
 
 type UseOrganizationOptions = {
   targetSlug?: string;
@@ -157,11 +161,10 @@ async function setActiveOrganizationOnce(
  * `undefined` and retry a few times.
  */
 export function useOrganization(options?: UseOrganizationOptions) {
-  // The platform kind is a build-time constant (`isLocalAppPlatform`), so
-  // exactly one branch exists for the whole app lifetime and hook order is
-  // stable. The local branch must never touch Better Auth: it would issue
-  // cloud HTTP from a build that promised zero cloud I/O.
-  if (isLocalAppPlatform()) {
+  // One provider tree never changes its platform kind (the root route remounts for
+  // the other one), so hook order is stable. The local branch must never touch
+  // Better Auth: a local workspace promises zero cloud I/O.
+  if (useIsLocalComposition()) {
     // oxlint-disable-next-line rules-of-hooks
     return useLocalOrganizationState();
   }
@@ -211,7 +214,8 @@ const rejectLocalWorkspaceMutation = () =>
   Promise.reject(new Error('Workspace management is not available on the local platform'));
 
 function useLocalOrganizationState(): UseOrganizationResult {
-  const workspace = useImplicitLocalWorkspace();
+  const workspace = useLocalWorkspace(useAtomValue(currentWorkspaceSlugAtom));
+  const all = useLocalPlatformWorkspacesState();
   const session = usePlatformSession();
   return useMemo(() => {
     const user = session.status === 'authenticated' ? session.user : null;
@@ -219,7 +223,10 @@ function useLocalOrganizationState(): UseOrganizationResult {
       workspace && user ? buildLocalActiveOrganization(workspace, user) : null;
     const loading = activeOrganization === null;
     return {
-      organizations: activeOrganization ? [activeOrganization] : undefined,
+      organizations:
+        user && all.status === 'ready'
+          ? all.workspaces.map((item) => buildLocalActiveOrganization(item, user))
+          : undefined,
       organizationsLoading: loading,
       activeOrganizationLoading: loading,
       refetchOrganizations: () => Promise.resolve(),
@@ -237,7 +244,7 @@ function useLocalOrganizationState(): UseOrganizationResult {
       deleteOrganization: rejectLocalWorkspaceMutation,
       leaveOrganization: rejectLocalWorkspaceMutation,
     } as unknown as UseOrganizationResult;
-  }, [session, workspace]);
+  }, [all, session, workspace]);
 }
 
 function useCloudOrganizationState(options?: UseOrganizationOptions) {

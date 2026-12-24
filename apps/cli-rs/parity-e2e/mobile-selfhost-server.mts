@@ -1542,6 +1542,10 @@ export async function startMobileSelfhostServer(
           };
         }
 
+        if (path === 'billing:getWorkspaceCreationAvailability') {
+          return { canCreateFree: true, current: 1, limit: 2, pendingWorkspace: null };
+        }
+
         if (path === 'pushSubscriptions:configuration') {
           return { selfHostedEnabled: false };
         }

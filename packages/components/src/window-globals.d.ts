@@ -33,6 +33,8 @@ declare global {
     __LODY_NATIVE__?: boolean;
     __LODY_CORDOVA_READY__?: boolean;
     __LODY_ELECTRON__?: true;
+    /** Local workspaces open next to cloud ones (cloud desktop build on the Rust engine). */
+    __LODY_LOCAL_WORKSPACES__?: true;
     __LODY_WEB_UTILS__?: { getPathForFile: (file: File) => string };
     __LODY_PLATFORM__?: {
       os: string;
