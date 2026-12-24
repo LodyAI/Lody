@@ -59,6 +59,8 @@ export interface AppServerWorkspace {
   /** Serves one `nativeWorkspaceMeta.*` call. */
   invoke(channel: string, input: unknown): Promise<unknown>
   on(channel: string, listener: Listener): () => void
+  /** Resolves once this window has a working connection, or rejects after a while without one. */
+  whenConnected(): Promise<void>
 }
 
 export function encodeBytes(value: unknown): unknown {
@@ -224,6 +226,7 @@ export function createAppServerWorkspace(options: {
   })
 
   return {
+    whenConnected,
     async invoke(channel, rawInput) {
       const method = channel.slice(WORKSPACE_CHANNEL_PREFIX.length)
       const input = (rawInput ?? {}) as Input

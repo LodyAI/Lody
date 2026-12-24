@@ -89,6 +89,7 @@ export function registerIpcServices(deps: IpcServiceDeps) {
     type: TerminalFireAndForgetType,
     payload: unknown
   ) => {
+    if (deps.appServerRuntime?.isActive) return
     const parsed = TerminalClientMessageSchema.safeParse({
       ...(payload && typeof payload === 'object' ? payload : {}),
       type

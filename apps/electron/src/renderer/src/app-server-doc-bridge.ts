@@ -6,6 +6,7 @@ import {
 } from '../../shared/app-server-wire'
 import type { AppServerCutoverModuleMap } from '../../main/app-server-cutover-switch'
 import { AppServerBridgeClient, type BridgeNotificationEvent } from './app-server-bridge-client'
+import { createAppServerTerminalAndFilesBridge } from './app-server-terminal-files'
 import { createAppServerWorkspace, WORKSPACE_CHANNEL_PREFIX } from './app-server-workspace'
 
 export type AppServerClientCommand =
@@ -520,22 +521,29 @@ export function createAppServerIpcRouter(options: {
     }
   })
 
+  const terminalAndFiles = createAppServerTerminalAndFilesBridge({
+    client: options.client,
+    whenConnected: workspace.whenConnected
+  })
+
   return {
     nativeWorkspaceMeta: true,
     async invoke(channel: string, ...args: unknown[]): Promise<unknown> {
       if (channel.startsWith(WORKSPACE_CHANNEL_PREFIX)) {
         return await workspace.invoke(channel, args[0])
       }
+      const terminalOrFiles = terminalAndFiles.handleInvoke(channel, args)
+      if (terminalOrFiles) return await terminalOrFiles
 
       const cutover = options.getCutoverState()
       if (
         !cutover.enabled ||
         !cutover.modules.e2eeRuntime ||
-        !isBridgedE2eeChannel(channel) ||
-        !options.docBridge.isBridgeActive
+        !isBridgedE2eeChannel(channel)
       ) {
         return await options.fallbackIpc.invoke(channel, ...args)
       }
+      await workspace.whenConnected()
 
       // Desktop E2EE custody & lifecycle channels routed to `lody-app-server`
       // when `e2eeRuntime` cutover is active (`E2EE-PR 1`).
@@ -1158,6 +1166,8 @@ export function createAppServerIpcRouter(options: {
     },
     on: (channel, listener) => {
       if (channel.startsWith(WORKSPACE_CHANNEL_PREFIX)) return workspace.on(channel, listener)
+      const stopTerminal = terminalAndFiles.handleOn(channel, listener)
+      if (stopTerminal) return stopTerminal
       if (channel === E2EE_RECOVERY_PROGRESS_CHANNEL) {
         const cutover = options.getCutoverState()
         if (cutover.enabled && cutover.modules.e2eeRuntime) {
@@ -1184,7 +1194,10 @@ export function createAppServerIpcRouter(options: {
       }
       return options.fallbackIpc.on(channel, listener)
     },
-    send: (channel, payload) => options.fallbackIpc.send(channel, payload),
+    send: (channel, payload) => {
+      if (terminalAndFiles.handleSend(channel, payload)) return
+      options.fallbackIpc.send(channel, payload)
+    },
     ...(options.fallbackIpc.acquireBridgePort
       ? { acquireBridgePort: (nonce: string) => options.fallbackIpc.acquireBridgePort!(nonce) }
       : {}),

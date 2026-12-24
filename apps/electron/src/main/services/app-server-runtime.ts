@@ -173,6 +173,8 @@ export interface AppServerRuntimeOptions {
     }) => void
   ) => () => void
   readonly devRendererUrl?: string
+  readonly daemonRunFilePath?: string
+  readonly fallbackTerminalSocketPath?: string
   readonly onRecoveryRequired?: (event: BridgeRecoveryEvent) => void
   readonly onAgentSubsystemStateChanged?: () => void
   readonly logWarn?: (message: string, detail?: unknown) => void
@@ -301,6 +303,8 @@ export class AppServerRuntime {
     }) => void
   ) => () => void
   private readonly devRendererUrl?: string
+  private readonly daemonRunFilePath?: string
+  private readonly fallbackTerminalSocketPath?: string
   private readonly onRecoveryRequired?: (event: BridgeRecoveryEvent) => void
   private readonly onAgentSubsystemStateChanged?: () => void
   private readonly logWarn: (message: string, detail?: unknown) => void
@@ -454,6 +458,8 @@ export class AppServerRuntime {
       ((mgr, resolveScope) => registerBridgePortBroker(mgr as AppServerBridgeManager, resolveScope))
     this.subscribeNativeEpoch = options.subscribeNativeEpoch ?? onNativeBridgeEpochEvent
     this.devRendererUrl = options.devRendererUrl ?? process.env['ELECTRON_RENDERER_URL']
+    this.daemonRunFilePath = options.daemonRunFilePath
+    this.fallbackTerminalSocketPath = options.fallbackTerminalSocketPath
     this.onRecoveryRequired = options.onRecoveryRequired
     this.onAgentSubsystemStateChanged = options.onAgentSubsystemStateChanged
     this.logWarn = options.logWarn ?? ((msg, detail) => console.warn(msg, detail ?? ''))
@@ -1015,6 +1021,10 @@ export class AppServerRuntime {
       return {
         endpoint: activeDiscovery.ipcPath,
         uiToken,
+        ...(this.daemonRunFilePath ? { daemonRunFilePath: this.daemonRunFilePath } : {}),
+        ...(this.fallbackTerminalSocketPath
+          ? { fallbackTerminalSocketPath: this.fallbackTerminalSocketPath }
+          : {}),
         accountEpoch: this.accountEpoch,
         workspaceEpoch: this.workspaceEpoch
       }
