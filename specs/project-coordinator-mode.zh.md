@@ -58,11 +58,11 @@ flowchart TB
 
 ## 核心契约
 
-### 1. `WorkItem`（`T1..Tn` 任务组）与小队拓扑
+### 1. `WorkItem`（任务组）与小队拓扑
 
 `WorkItem` 是介于 `Project` 与 `Session` 之间的一等任务单元：
 
-- **成员编组（`0..N` 个子对话）**：`WorkItem` 支持以 `0` 个子对话起步作为独立黑板任务卡（如 `stage: "proposed"` 等待用户确认，或协调者直接跟进事项），也可由单对话任务隐式构成，或通过 `lody_coordinator_work_item` 将 `2..N` 个协作子对话（含同用户手动创建并显式绑定的成员）编入同一 `workItemId` 并标注 `workItemRole`。看板、`<project_facts_delta>` 与 CodeMode 守望共用 `@lody/shared` 的统一成员资格与 `T<n>` 编号内核，确认提案或扩编小队时沿用原 `workItemId` 即可保持编号一致。
+- **成员编组（`0..N` 个子对话）**：`WorkItem` 支持以 `0` 个子对话起步作为独立黑板任务卡（如 `stage: "proposed"` 等待用户确认，或协调者直接跟进事项），也可由单对话任务隐式构成，或通过 `lody_coordinator_work_item` 将 `2..N` 个协作子对话（含同用户手动创建并显式绑定的成员）编入同一 `workItemId` 并标注 `workItemRole`。看板、`<project_facts_delta>` 与 CodeMode 守望共用 `@lody/shared` 的统一成员资格与持久 `workItemId` 标识，不再依赖分布式下不可靠的自增序号，确认提案或扩编小队时沿用原 `workItemId` 即可保持身份一致。
 - **统一状态优先级与多产物聚合**：看板分桶（`needsYou`、`working`、`review`、`accepted`）与卡片阶段（`proposed`、`working`、`blocked`、`review`、`done`）由同一状态机派生：
   1. `needsYou` 优先级最高：任一成员待用户介入、协调者显式标为 `blocked`（即便同组其他成员仍在运行）或 `proposed` 待确认时，均进入 `needsYou`。
   2. `working`：任一成员正在运行（或独立卡处于 `working`）。
@@ -79,7 +79,7 @@ flowchart TB
 
 | 逻辑数据                                                                                      | 物理存储容器                                                                                                                   | 同步范围                                            | 核心保障                                                                                                                                               |
 | :-------------------------------------------------------------------------------------------- | :----------------------------------------------------------------------------------------------------------------------------- | :-------------------------------------------------- | :----------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `workItems` 控制表（`id`、`taskNumber`、`title`、`mode`、`externalRefs`、`acceptedAt`）       | 协调者自身 `SessionDoc` 根级键 `workItems`（流 `{workspaceId}:s:{coordinatorSessionId}`，经 `sessionControlPlaneSchema` 读写） | 随协调者会话按需同步（天然继承 `doc` 级 E2EE 加密） | 不污染全局 `{workspaceId}:meta` 或 `{workspaceId}:wf:workspace`；删除协调者会话时随房间自动物理回收；旧客户端通过 `ignoreUnknownProperties` 安全忽略。 |
+| `workItems` 控制表（`id`、`title`、`mode`、`externalRefs`、`acceptedAt`、`archivedAt`）       | 协调者自身 `SessionDoc` 根级键 `workItems`（流 `{workspaceId}:s:{coordinatorSessionId}`，经 `sessionControlPlaneSchema` 读写） | 随协调者会话按需同步（天然继承 `doc` 级 E2EE 加密） | 不污染全局 `{workspaceId}:meta` 或 `{workspaceId}:wf:workspace`；删除协调者会话时随房间自动物理回收；旧客户端通过 `ignoreUnknownProperties` 安全忽略。 |
 | 子会话归属外键（`workItemId`、`workItemRole`）、运行态、`latestUserMsgId` 与 `pullRequests[]` | 各子会话自身的 `SessionMeta`（流 `{workspaceId}:meta`）                                                                        | 随轻量 Meta Flock 同步（分组子会话仅增约 50 B）     | 远程机器上的子会话只写自己的 `SessionMeta` 与 `SessionHistory`，绝不跨房间打开或争抢协调者文档；`SessionMeta` 严禁写入对话正文摘要。                   |
 | 动作卡片因果快照（`snapshotTurnBySession`）与处置记录 `actionResolutions`                     | 协调者历史中的 `coordinator_message.card` 条目                                                                                 | 随消息历史同步                                      | 发卡时冻结关联子会话当时的 `latestUserMsgId`，完全免疫跨机器系统时钟漂移（Clock Skew）。                                                               |
 | 协调者已读游标 `cursor` 与守望探针状态                                                        | 协调者宿主机私有 SQLite（`operations.sqlite` 与 `automations/ledger.sqlite`）                                                  | 仅本机私有（不上云同步）                            | 高频游标推进与探针调度不产生任何跨设备网络广播。                                                                                                       |

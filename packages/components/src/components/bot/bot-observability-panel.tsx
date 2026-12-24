@@ -62,7 +62,6 @@ import {
 } from './bot-observability-model';
 import { botSurface } from './bot-surface';
 import {
-  formatTaskNumber,
   isSafeExternalUrl,
   resolveOwnerSessionForPullRequest,
   type BotTaskBoardRow,
@@ -1228,7 +1227,6 @@ export function BotObservabilityDialog({
                 ) : (
                   filteredEvents.map((evt) => {
                     const isSelected = selectedEvent?.id === evt.id;
-                    const taskTag = formatTaskNumber(evt.taskNumber ?? null);
                     return (
                       <button
                         key={evt.id}
@@ -1261,11 +1259,6 @@ export function BotObservabilityDialog({
                             >
                               {evt.badge}
                             </span>
-                            {taskTag ? (
-                              <span {...stylex.props(styles.miniTag, botSurface.subtleFill)}>
-                                {taskTag}
-                              </span>
-                            ) : null}
                           </div>
                           <span {...stylex.props(styles.eventTime)}>
                             {formatClockTime(evt.timestampMs)}
@@ -1389,16 +1382,10 @@ export function BotObservabilityDialog({
                   ) : (
                     snapshot.workItems.map((wi) => {
                       const ownerRow = tasksById.get(wi.workItemId);
-                      const taskTag = formatTaskNumber(wi.taskNumber);
                       return (
                         <div key={wi.workItemId} {...stylex.props(styles.sectionCard)}>
                           <div {...stylex.props(styles.sectionTitle)}>
                             <div {...stylex.props(styles.linkRow)}>
-                              {taskTag ? (
-                                <span {...stylex.props(styles.miniTag, botSurface.toneAccent)}>
-                                  {taskTag}
-                                </span>
-                              ) : null}
                               <span>{wi.title}</span>
                             </div>
                             <div {...stylex.props(styles.linkRow)}>
@@ -1539,43 +1526,35 @@ export function BotObservabilityDialog({
                         </div>
                       ) : (
                         <div {...stylex.props(styles.auditTable)}>
-                          {snapshot.cursorAudits.map((row) => {
-                            const taskTag = formatTaskNumber(row.taskNumber);
-                            return (
-                              <div
-                                key={row.sessionId}
-                                {...stylex.props(styles.auditRow, botSurface.subtleFill)}
-                              >
-                                <div {...stylex.props(styles.linkRow)}>
-                                  {taskTag ? (
-                                    <span {...stylex.props(styles.miniTag, botSurface.subtleFill)}>
-                                      {taskTag}
-                                    </span>
-                                  ) : null}
-                                  <strong>{row.sessionTitle}</strong>
-                                  <span {...stylex.props(styles.miniTag, botSurface.subtleFill)}>
-                                    {row.mode}
-                                  </span>
-                                </div>
-                                <div {...stylex.props(styles.linkRow)}>
-                                  <span {...stylex.props(styles.monoText)}>
-                                    cursor:{row.cursorTurnId?.slice(0, 8) ?? '∅'} → live:
-                                    {row.liveTurnId?.slice(0, 8) ?? '∅'}
-                                  </span>
-                                  <span
-                                    {...stylex.props(
-                                      styles.miniTag,
-                                      row.status === 'synced'
-                                        ? botSurface.toneSuccess
-                                        : botSurface.toneWarning
-                                    )}
-                                  >
-                                    {row.status}
-                                  </span>
-                                </div>
+                          {snapshot.cursorAudits.map((row) => (
+                            <div
+                              key={row.sessionId}
+                              {...stylex.props(styles.auditRow, botSurface.subtleFill)}
+                            >
+                              <div {...stylex.props(styles.linkRow)}>
+                                <strong>{row.sessionTitle}</strong>
+                                <span {...stylex.props(styles.miniTag, botSurface.subtleFill)}>
+                                  {row.mode}
+                                </span>
                               </div>
-                            );
-                          })}
+                              <div {...stylex.props(styles.linkRow)}>
+                                <span {...stylex.props(styles.monoText)}>
+                                  cursor:{row.cursorTurnId?.slice(0, 8) ?? '∅'} → live:
+                                  {row.liveTurnId?.slice(0, 8) ?? '∅'}
+                                </span>
+                                <span
+                                  {...stylex.props(
+                                    styles.miniTag,
+                                    row.status === 'synced'
+                                      ? botSurface.toneSuccess
+                                      : botSurface.toneWarning
+                                  )}
+                                >
+                                  {row.status}
+                                </span>
+                              </div>
+                            </div>
+                          ))}
                         </div>
                       )}
                     </div>

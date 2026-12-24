@@ -179,7 +179,7 @@ const PICKER_DATA_ATTRS = {
 /**
  * Pure presentation + interaction surface for the 2-step Bot onboarding flow.
  * Step 1 configures the Bot's name (default "Lody") and `SOUL.md`.
- * Step 2 picks the host machine and a supported Bot agent config (Lody Agent or Pi).
+ * Step 2 picks the host machine and a Lody Agent configuration.
  */
 export function BotOnboardingView({
   machines,
@@ -339,7 +339,7 @@ export function BotOnboardingView({
               title={t('bot.onboarding.step2Title', 'Choose machine & Lody Agent')}
               subtitle={t(
                 'bot.onboarding.step2Subtitle',
-                '{{name}} runs on Lody Agent or Pi and can dispatch tasks to any of your connected machines and projects.',
+                '{{name}} runs on Lody Agent and can dispatch tasks to any of your connected machines and projects.',
                 { name: effectiveName }
               )}
               multiline

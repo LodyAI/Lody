@@ -12,7 +12,6 @@ import {
   type BotId,
   type BotProactiveCardSpec,
   type ExternalConversationMessage,
-  type ExternalMessageImageRef,
   type MachineId,
   type NormalizedTriggerEvent,
   type SessionId,
@@ -30,7 +29,7 @@ import {
 import { InMemoryConnectorSecretStore } from './secret-store';
 import { BotTriggerService, type BotTriggerTurnOutcomeInput } from './service';
 import type {
-  BotChannelImageStore,
+  BotChannelMediaStore,
   ConnectorConnectionTestResult,
   ConnectorCredentialProvider,
   ConnectorInput,
@@ -154,16 +153,6 @@ export interface RecordedOutboundMessage {
   idempotencyKey?: string;
 }
 
-export interface RecordedOutboundImage {
-  kind: 'reply' | 'send';
-  target: string;
-  bytes: Buffer;
-  mimeType: string;
-  fileName: string;
-  replyInThread?: boolean;
-  idempotencyKey?: string;
-}
-
 export interface FakeFeishuPluginOptions {
   validSecret?: string;
   remoteBotName?: string | ((config: BotConnectionConfig) => string);
@@ -179,15 +168,11 @@ export interface FakeFeishuPluginOptions {
   getChatTitle?: ConnectorMessenger['getChatTitle'];
   getMessage?: ConnectorMessenger['getMessage'];
   listChats?: ConnectorMessenger['listChats'];
-  downloadMessageImage?: ConnectorMessenger['downloadMessageImage'];
-  sendImage?: ConnectorMessenger['sendImage'];
-  replyImage?: ConnectorMessenger['replyImage'];
 }
 
 export interface FakeFeishuHarness {
   readonly plugin: AnyConnectorPluginRuntime;
   readonly sent: RecordedOutboundMessage[];
-  readonly sentImages: RecordedOutboundImage[];
   readonly addedReactions: Array<{ messageId: string; emoji: string }>;
   readonly seenKnownRemoteBots: Array<{ name?: string; id?: string } | undefined>;
   testCallCount: number;
@@ -201,7 +186,6 @@ export function createFakeFeishuPlugin(
   options: FakeFeishuPluginOptions = {}
 ): FakeFeishuHarness {
   const sent: RecordedOutboundMessage[] = [];
-  const sentImages: RecordedOutboundImage[] = [];
   const addedReactions: Array<{ messageId: string; emoji: string }> = [];
   const seenKnownRemoteBots: Array<{ name?: string; id?: string } | undefined> = [];
   let onInput: ((input: ConnectorInput) => Promise<ExternalCardActionResponse | void>) | null =
@@ -215,7 +199,6 @@ export function createFakeFeishuPlugin(
 
   const harness: FakeFeishuHarness = {
     sent,
-    sentImages,
     addedReactions,
     seenKnownRemoteBots,
     testCallCount: 0,
@@ -297,36 +280,6 @@ export function createFakeFeishuPlugin(
           ...(options.getChatTitle ? { getChatTitle: options.getChatTitle } : {}),
           ...(options.getMessage ? { getMessage: options.getMessage } : {}),
           ...(options.listChats ? { listChats: options.listChats } : {}),
-          ...(options.downloadMessageImage
-            ? { downloadMessageImage: options.downloadMessageImage }
-            : {}),
-          sendImage:
-            options.sendImage ??
-            (async (img) => {
-              sentImages.push({
-                kind: 'send',
-                target: img.chatId,
-                bytes: img.bytes,
-                mimeType: img.mimeType,
-                fileName: img.fileName,
-                ...(img.idempotencyKey ? { idempotencyKey: img.idempotencyKey } : {}),
-              });
-              return { messageId: `om_img_send_${sentImages.length}` };
-            }),
-          replyImage:
-            options.replyImage ??
-            (async (img) => {
-              sentImages.push({
-                kind: 'reply',
-                target: img.messageId,
-                bytes: img.bytes,
-                mimeType: img.mimeType,
-                fileName: img.fileName,
-                ...(img.replyInThread ? { replyInThread: true } : {}),
-                ...(img.idempotencyKey ? { idempotencyKey: img.idempotencyKey } : {}),
-              });
-              return { messageId: `om_img_reply_${sentImages.length}` };
-            }),
           ...(options.ackReactionEmoji
             ? {
                 async addReaction(reaction) {
@@ -392,7 +345,7 @@ export interface CreateTriggerHarnessOptions {
   fetchImpl?: typeof fetch;
   credentialProviders?: readonly ConnectorCredentialProvider[];
   secretStore?: InMemoryConnectorSecretStore;
-  imageStore?: BotChannelImageStore;
+  mediaStore?: BotChannelMediaStore;
   start?: boolean;
   maxConcurrentContextsPerTrigger?: number;
   triggerContextMaxTurns?: number;
@@ -465,7 +418,7 @@ export async function createTriggerHarness(options: CreateTriggerHarnessOptions 
       userId,
       bot: targetBotId ? { version: 1, botId: targetBotId } : { version: 1 },
       cliType: 'builtin',
-      agentType: options.agentType ?? 'claude',
+      agentType: options.agentType ?? 'sorbet',
       ...(options.project ? { project: options.project } : {}),
       status: SessionStatusFactory.idle(),
       isArchived: false,
@@ -584,40 +537,6 @@ export async function createTriggerHarness(options: CreateTriggerHarnessOptions 
   const secretStore =
     options.secretStore ?? (feishu ? new InMemoryConnectorSecretStore() : undefined);
   const enqueuedSessions: SessionId[] = [];
-  const storedImageBytes = new Map<string, { bytes: Buffer; mimeType: string; fileName: string }>();
-  let storedImageSeq = 0;
-  const imageStore: BotChannelImageStore = options.imageStore ?? {
-    async storeInboundImage(args) {
-      storedImageSeq += 1;
-      const imageId = `00000000-0000-4000-8000-${String(storedImageSeq).padStart(12, '0')}`;
-      storedImageBytes.set(`image:${imageId}`, {
-        bytes: args.bytes,
-        mimeType: args.mimeType,
-        fileName: args.fileName,
-      });
-      return {
-        imageId,
-        localImageId: imageId,
-        transport: 'local',
-        machineId,
-        storageSessionId: args.sessionId,
-        mimeType: args.mimeType,
-        fileName: args.fileName,
-        sizeBytes: args.bytes.length,
-        ...(args.width !== undefined ? { width: args.width } : {}),
-        ...(args.height !== undefined ? { height: args.height } : {}),
-      };
-    },
-    async readOutboundImage(args) {
-      const key =
-        args.image.kind === 'image'
-          ? `image:${args.image.payload.imageId}`
-          : `file:${args.image.payload.fileId}`;
-      const found = storedImageBytes.get(key);
-      if (!found) throw new Error(`Missing test image blob: ${key}`);
-      return found;
-    },
-  };
 
   const service = trackTriggerService(
     new BotTriggerService({
@@ -631,7 +550,7 @@ export async function createTriggerHarness(options: CreateTriggerHarnessOptions 
       fetchImpl,
       registry,
       ...(secretStore ? { secretStore } : {}),
-      imageStore,
+      ...(options.mediaStore ? { mediaStore: options.mediaStore } : {}),
       enqueueSessionCheck: (sid) => enqueuedSessions.push(sid),
       ...(options.maxConcurrentContextsPerTrigger !== undefined
         ? { maxConcurrentContextsPerTrigger: options.maxConcurrentContextsPerTrigger }
@@ -670,14 +589,6 @@ export async function createTriggerHarness(options: CreateTriggerHarnessOptions 
     responses,
     enqueuedSessions,
     secretStore,
-    imageStore,
-    seedOutboundImage(
-      id: string,
-      entry: { bytes: Buffer; mimeType: string; fileName: string },
-      kind: 'image' | 'file' = 'image'
-    ) {
-      storedImageBytes.set(`${kind}:${id}`, entry);
-    },
     feishu,
     githubFeed,
     get flock(): TriggerFlock {
@@ -821,7 +732,6 @@ export function makeFeishuMessageInput(args: {
   text: string;
   occurredAt: number;
   messageType?: string;
-  images?: readonly ExternalMessageImageRef[];
   chatType?: 'p2p' | 'group';
   chatId?: string;
   senderId?: string;
@@ -857,7 +767,6 @@ export function makeFeishuMessageInput(args: {
     text: args.text,
     messageType: args.messageType ?? 'text',
     ...(args.mentionedBot !== undefined ? { mentionedBot: args.mentionedBot } : {}),
-    ...(args.images?.length ? { images: args.images } : {}),
   };
   return { kind: 'conversation', message };
 }

@@ -26,7 +26,8 @@ import {
   resolveProjectFromSessionMeta,
   withAgentSessionDefaults,
 } from '@lody/shared';
-import type { BotChannelImageStore } from '@/automations/connectors/types';
+import type { BotChannelMediaStore } from '@/automations/connectors/types';
+import { createBotChannelMediaStore } from '@/lib/bot-channel-media-store';
 import { getDefaultGitHostService, handleMachineGitHostControl } from '@/lib/git-hosts';
 
 export function resolveEffectiveAcpAgentConfigId(args: {
@@ -139,6 +140,7 @@ import {
   formatHumanSenderHeader,
   isBotSession,
   readMessageAuthor,
+  verifyWorkspaceBot,
 } from '@lody/shared';
 import { HumanSpeakerTracker } from '@/session/human-speaker-tracker';
 import { resolveSessionMessageAuthor } from '@/session/message-author';
@@ -488,7 +490,7 @@ import { TARGET_CATCH_UP_TIMEOUT_MS } from '@/orchestration/coordinator-ports';
 import { LodyOperationCoordinator } from '@/orchestration/operation-coordinator';
 import { BotRuntimeService } from '@/bot/bot-runtime-service';
 import { MemoryRepoService } from '@/memory';
-import { readBotWorkItemsForSession } from '@/bot/bot-catalog';
+import { readBotWorkItemsForSession, readWorkspaceBotForSession } from '@/bot/bot-catalog';
 import {
   createLocalSessionCommandEnvironment,
   getSessionCommandEnvironment,
@@ -2219,27 +2221,38 @@ export class MessageHandler {
     sessionDoc: SessionDocument,
     agentConfigIdOverride?: AgentConfigId | null
   ): Promise<AcpSessionRunConfig> {
-    if (config.agentType !== 'sorbet') return config;
+    if (config.cliType !== 'builtin' || config.agentType !== 'sorbet') return config;
+    let resolved = config;
     try {
+      const sessionMeta = await sessionDoc.getMetaState();
+      if (isBotSession(sessionMeta)) {
+        const bot = await readWorkspaceBotForSession(
+          this.workspaceDocument.repo,
+          this.workspaceId,
+          sessionMeta
+        );
+        const verifiedBot = verifyWorkspaceBot(bot, this.workspaceId);
+        if (verifiedBot?.runConfig) {
+          resolved = withAgentSessionDefaults(resolved, verifiedBot.runConfig);
+        }
+      }
       const agentConfigId = resolveEffectiveAcpAgentConfigId({
         override: agentConfigIdOverride,
         metaAgentConfigId:
-          agentConfigIdOverride === undefined
-            ? (await sessionDoc.getMetaState())?.agentConfigId
-            : undefined,
+          agentConfigIdOverride === undefined ? sessionMeta?.agentConfigId : undefined,
       });
-      if (!agentConfigId) return config;
+      if (!agentConfigId) return resolved;
       const provider = await this.workspaceDocument.getAgentConfigById(
         agentConfigId,
         this.machineId
       );
-      return withAgentSessionDefaults(config, provider?.sessionDefaults);
+      return withAgentSessionDefaults(resolved, provider?.sessionDefaults);
     } catch (error) {
       // Defaults are a convenience: an unreadable Provider row must not stop the turn.
       this.logger.debug(
         `[${sessionDoc.sessionId}] Session defaults unavailable: ${formatErrorMessage(error)}`
       );
-      return config;
+      return resolved;
     }
   }
 
@@ -3171,173 +3184,23 @@ export class MessageHandler {
     return this.botRuntime.readDiagnostics(sessionId);
   }
 
-  getBotChannelImageStore(): BotChannelImageStore {
-    const MAX_OUTBOUND_FILE_IMAGE_BYTES = 10 * 1024 * 1024;
-    return {
-      storeInboundImage: async (args) => {
-        if (args.bytes.length === 0 || args.bytes.length > SESSION_IMAGE_MAX_SIZE_BYTES) {
-          throw new Error(`Image must be between 1 byte and ${SESSION_IMAGE_MAX_SIZE_BYTES} bytes`);
-        }
-        if (this.encryptedAttachments) {
-          const uploaded = await this.uploadSessionImageFile({
-            workspaceId: this.workspaceId,
-            sessionId: args.sessionId,
-            file: {
-              absolutePath: path.join('/channel-inbound', args.fileName),
-              fileName: args.fileName,
-              mimeType: args.mimeType,
-              sizeBytes: args.bytes.length,
-              bytes: args.bytes,
-            },
-          });
-          return {
-            imageId: uploaded.imageId,
-            mimeType: uploaded.mimeType,
-            fileName: uploaded.fileName ?? args.fileName,
-            sizeBytes: uploaded.sizeBytes,
-            ...(uploaded.encryption ? { encryption: uploaded.encryption } : {}),
-            ...(args.width !== undefined ? { width: args.width } : {}),
-            ...(args.height !== undefined ? { height: args.height } : {}),
-            storageSessionId: args.sessionId,
-          };
-        }
-        const localImageId = uuidV4();
-        const stored = await storeLocalSessionImage(
-          this.localImageScope(args.sessionId),
-          {
-            imageId: localImageId,
-            localImageId,
-            transport: 'local',
-            machineId: this.machineId,
-            storageSessionId: args.sessionId,
-            mimeType: args.mimeType,
-            fileName: args.fileName,
-            ...(args.width !== undefined ? { width: args.width } : {}),
-            ...(args.height !== undefined ? { height: args.height } : {}),
-          },
-          args.bytes
-        );
-        this.enqueueLocalImageBackfill(args.sessionId, stored);
-        return stored;
-      },
-      readOutboundImage: async (args) => {
-        if (args.image.kind === 'image') {
-          const image = args.image.payload;
-          const storageSessionId = image.storageSessionId ?? args.sessionId;
-          if (
-            image.localImageId &&
-            image.machineId === this.machineId &&
-            !this.encryptedAttachments
-          ) {
-            try {
-              const local = await readLocalSessionImage(
-                this.localImageScope(storageSessionId),
-                image
-              );
-              return {
-                bytes: local.bytes,
-                mimeType: local.image.mimeType,
-                fileName: this.resolveSessionImageAttachmentFileName(
-                  { type: 'image', ...local.image },
-                  local.image.mimeType
-                ),
-              };
-            } catch (error) {
-              if (image.transport === 'local') throw error;
-            }
-          }
-          if (image.transport === 'local') {
-            throw new Error('Local image is unavailable on this machine');
-          }
-          const downloaded = await this.fetchSessionImageForPrompt({
-            workspaceId: this.workspaceId,
-            sessionId: storageSessionId,
-            imageId: image.imageId,
-            expectedMimeType: image.mimeType,
-            encryption: image.encryption,
-          });
-          return {
-            bytes: downloaded.bytes,
-            mimeType: downloaded.mimeType,
-            fileName: this.resolveSessionImageAttachmentFileName(
-              { type: 'image', ...image },
-              downloaded.mimeType
-            ),
-          };
-        }
-
-        const file = args.image.payload;
-        if (file.sizeBytes <= 0 || file.sizeBytes > MAX_OUTBOUND_FILE_IMAGE_BYTES) {
-          throw new Error(`Image file exceeds ${MAX_OUTBOUND_FILE_IMAGE_BYTES} bytes`);
-        }
-        const storageSessionId = file.storageSessionId ?? args.sessionId;
-        if (
-          file.transport === 'local' &&
-          file.machineId === this.machineId &&
-          !this.encryptedAttachments
-        ) {
-          const blobPath = getSessionFileBlobPath({
-            workspaceId: this.workspaceId,
-            sessionId: storageSessionId,
-            fileId: file.fileId,
-          });
-          const handle = await fs.promises.open(
-            blobPath,
-            fs.constants.O_RDONLY | (fs.constants.O_NONBLOCK ?? 0)
-          );
-          try {
-            const stat = await handle.stat();
-            if (!stat.isFile() || stat.size <= 0 || stat.size > MAX_OUTBOUND_FILE_IMAGE_BYTES) {
-              throw new Error('Invalid local image file size');
-            }
-            const bytes = await handle.readFile();
-            if (file.sha256) {
-              const computed = crypto.createHash('sha256').update(bytes).digest('hex');
-              if (computed.toLowerCase() !== file.sha256.toLowerCase()) {
-                throw new Error('Local image file failed sha256 verification');
-              }
-            }
-            return {
-              bytes,
-              mimeType: file.mimeType,
-              fileName: file.fileName,
-            };
-          } finally {
-            await handle.close();
-          }
-        }
-        if (file.transport === 'local') {
-          throw new Error('Local image file is unavailable on this machine');
-        }
-        const tempDir = await fs.promises.mkdtemp(path.join(os.tmpdir(), 'lody-bot-img-'));
-        const tempPath = path.join(tempDir, `img-${uuidV4()}`);
-        try {
-          const downloaded = await this.downloadSessionFileToDisk({
-            workspaceId: this.workspaceId,
-            sessionId: storageSessionId,
-            fileId: file.fileId,
-            expectedSha256: file.sha256,
-            encryption: file.encryption,
-            destPath: tempPath,
-          });
-          if (!downloaded.ok) {
-            throw new Error(downloaded.message);
-          }
-          const stat = await fs.promises.stat(tempPath);
-          if (!stat.isFile() || stat.size <= 0 || stat.size > MAX_OUTBOUND_FILE_IMAGE_BYTES) {
-            throw new Error('Invalid downloaded image file size');
-          }
-          const bytes = await fs.promises.readFile(tempPath);
-          return {
-            bytes,
-            mimeType: file.mimeType,
-            fileName: file.fileName,
-          };
-        } finally {
-          await fs.promises.rm(tempDir, { recursive: true, force: true }).catch(() => undefined);
-        }
-      },
-    };
+  getBotChannelMediaStore(): BotChannelMediaStore {
+    return createBotChannelMediaStore({
+      workspaceId: this.workspaceId,
+      machineId: this.machineId,
+      encryptedAttachments: this.encryptedAttachments,
+      localImageScope: (sessionId) => this.localImageScope(sessionId),
+      uploadSessionImageFile: (args) => this.uploadSessionImageFile(args),
+      uploadValidatedSessionFile: (args) => this.uploadValidatedSessionFile(args),
+      fetchSessionImageForPrompt: (args) => this.fetchSessionImageForPrompt(args),
+      downloadSessionFileToDisk: (args) => this.downloadSessionFileToDisk(args),
+      resolveSessionImageAttachmentFileName: (image, mimeType) =>
+        this.resolveSessionImageAttachmentFileName(image, mimeType),
+      enqueueLocalImageBackfill: (sessionId, image) =>
+        this.enqueueLocalImageBackfill(sessionId, image),
+      enqueueSessionFileBackfill: (sessionId, fileId) =>
+        this.enqueueSessionFileBackfill(sessionId, fileId),
+    });
   }
 
   private async buildAcpPromptBlocks(args: {

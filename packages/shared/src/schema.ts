@@ -835,7 +835,7 @@ export type SessionMeta = SessionPullRequestRecordFields & {
   botTaskAcceptedAt?: number;
   /**
    * Project mode: optional task-group (`WorkItem`) identifier joining one or more
-   * collaborating child conversations under a single `T<n>` work item. When absent,
+   * collaborating child conversations under a single work item. When absent,
    * the conversation forms an implicit solo work item keyed by its own `id`.
    */
   workItemId?: string;

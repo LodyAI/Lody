@@ -11,10 +11,12 @@ import { toast } from '@/lib/toast';
 import {
   electronSuppressMobilePushWhenFocusedAtom,
   mobileKeyboardActionAtom,
+  prLinkOpenDestinationAtom,
   prRemoteImagesEnabledAtom,
   queuedMessageBehaviorAtom,
   sessionSidebarCodeChangesOnlyAtom,
   steerForceInterruptAtom,
+  type PrLinkOpenDestination,
 } from '@/atoms';
 import { useAtom } from 'jotai';
 import { usePlatformCapability } from '@lody/platform/react';
@@ -142,6 +144,7 @@ function DesktopGeneralSettings() {
   );
   const [queuedMessageBehavior, setQueuedMessageBehavior] = useAtom(queuedMessageBehaviorAtom);
   const [steerForceInterrupt, setSteerForceInterrupt] = useAtom(steerForceInterruptAtom);
+  const [prLinkOpenDestination, setPrLinkOpenDestination] = useAtom(prLinkOpenDestinationAtom);
   const [prImagesEnabled, setPrImagesEnabled] = useAtom(prRemoteImagesEnabledAtom);
   const [preventSleepEnabled, setPreventSleepEnabled] = useState(true);
   const [advancedOpen, setAdvancedOpen] = useState(false);
@@ -162,6 +165,19 @@ function DesktopGeneralSettings() {
     () => [
       { value: 'send', label: t('settings.input.mobileKeyboardAction.send') },
       { value: 'newline', label: t('settings.input.mobileKeyboardAction.newline') },
+    ],
+    [t]
+  );
+  const prLinkDestinationOptions = useMemo(
+    () => [
+      {
+        value: 'built-in' satisfies PrLinkOpenDestination,
+        label: t('settings.general.prLinkDestination.builtIn', 'PR panel'),
+      },
+      {
+        value: 'browser' satisfies PrLinkOpenDestination,
+        label: t('settings.general.prLinkDestination.browser', 'Default browser'),
+      },
     ],
     [t]
   );
@@ -327,6 +343,36 @@ function DesktopGeneralSettings() {
               />
             </CompactRow>
           ) : null}
+          <CompactRow
+            label={t('settings.general.prLinkDestination.label', 'Pull request links')}
+            info={t(
+              'settings.general.prLinkDestination.helper',
+              'Where pull request links open by default.'
+            )}
+          >
+            <Select.Root
+              items={prLinkDestinationOptions}
+              value={prLinkOpenDestination}
+              onValueChange={(value) => {
+                if (value === 'built-in' || value === 'browser') {
+                  setPrLinkOpenDestination(value);
+                }
+              }}
+            >
+              <div {...stylex.props(styles.select)}>
+                <Select.Trigger>
+                  <Select.Value />
+                </Select.Trigger>
+              </div>
+              <Select.Content>
+                {prLinkDestinationOptions.map((option) => (
+                  <Select.Item key={option.value} value={option.value}>
+                    {option.label}
+                  </Select.Item>
+                ))}
+              </Select.Content>
+            </Select.Root>
+          </CompactRow>
           <ConversationSearchSettingRow />
           <CompactRow
             labelId={notificationLabelId}

@@ -28,7 +28,10 @@ const blogSchema = z.object({
   authorLink: z.string().optional(),
   description: z.string().optional(),
   image: z.string().optional(),
+  imageAlt: z.string().optional(),
   tag: z.string().optional(),
+  featured: z.boolean().optional(),
+  aiWritten: z.boolean().optional(),
   draft: z.boolean().optional(),
 });
 

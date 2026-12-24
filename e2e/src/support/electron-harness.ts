@@ -802,7 +802,6 @@ export type SeedBotResult = {
 
 export type SeedBotWorkItemInput = {
   id?: string;
-  taskNumber?: number;
   title?: string;
   stage?: 'proposed' | 'working' | 'blocked' | 'review' | 'done';
   origin?: 'chat' | 'trigger' | 'channel';

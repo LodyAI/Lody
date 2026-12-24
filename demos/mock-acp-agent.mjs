@@ -10,6 +10,7 @@ import {
 import { delimiter, dirname, isAbsolute, join, relative, resolve } from 'node:path';
 import { Readable, Writable } from 'node:stream';
 import { fileURLToPath, pathToFileURL } from 'node:url';
+import { demoAgentOptions } from './agent-options.mjs';
 
 const __dirname = dirname(fileURLToPath(import.meta.url));
 const repoRoot = resolve(__dirname, '..');
@@ -51,6 +52,7 @@ function resolveControlUrl() {
 }
 
 const agentId = parseAgentId(process.argv);
+const options = demoAgentOptions(agentId);
 const acp = await loadAcpSdk();
 const sessions = new Map();
 
@@ -262,6 +264,60 @@ function applyFiles(cwd, files) {
   return { applied, skipped };
 }
 
+function startSession(params, fork = false) {
+  const sessionId = `${agentId}-${fork ? 'fork-' : ''}${randomUUID()}`;
+  const parent = fork ? sessions.get(params.sessionId)?.configOptions : undefined;
+  const configOptions = options?.create(params.configOptions, parent);
+  sessions.set(sessionId, { cwd: params.cwd, turnCount: 0, configOptions });
+  return { sessionId, ...options?.describe(configOptions, { session: true }) };
+}
+
+function sessionFor(sessionId) {
+  const session = sessions.get(sessionId);
+  if (!session) throw acp.RequestError.sessionNotFound(sessionId);
+  return session;
+}
+
+async function changeOption(client, params) {
+  const { sessionId, configId, value } = params;
+  const session = sessionFor(sessionId);
+  const configOptions = options?.set(session.configOptions, params);
+  if (!configOptions)
+    throw acp.RequestError.invalidParams(undefined, `Invalid demo option: ${configId}`);
+  session.configOptions = configOptions;
+  if (configId === 'mode') {
+    await client.notify(acp.methods.client.session.update, {
+      sessionId,
+      update: { sessionUpdate: 'current_mode_update', currentModeId: value },
+    });
+  }
+  return { configOptions };
+}
+
+// Sample counters travel through the same ACP notifications as the desktop
+// client receives during a turn. Never query real account balances in a demo.
+async function reportUsage(client, sessionId) {
+  if (!options?.usage) return;
+  const { used, size, weekly } = options.usage;
+  await client.notify(acp.methods.client.session.update, {
+    sessionId,
+    update: { sessionUpdate: 'usage_update', used, size },
+  });
+  if (weekly === undefined) return;
+  await client.notify('_lody/rate_limits/update', {
+    rateLimits: [
+      {
+        limitId: 'codex',
+        scope: { providerId: 'codex' },
+        windows: [
+          { usedPercent: weekly, windowDurationSeconds: 7 * 86400, resetsAtEpochSeconds: null },
+        ],
+      },
+    ],
+    fetchedAtEpochSeconds: Math.floor(Date.now() / 1000),
+  });
+}
+
 const agent = acp
   .agent({ name: `lody-demo-agent-${agentId}` })
   .onRequest(acp.methods.agent.initialize, async () => {
@@ -269,7 +325,14 @@ const agent = acp
     return {
       protocolVersion: acp.PROTOCOL_VERSION,
       agentCapabilities: {
-        sessionCapabilities: { fork: {} },
+        sessionCapabilities: {
+          fork: {},
+          close: {},
+          ...(options?.supportsOptions && { options: {} }),
+        },
+        ...(options?.usage?.weekly !== undefined && {
+          _meta: { lody: { rateLimits: { version: 1 } } },
+        }),
       },
       agentInfo: {
         name: config.name ?? `Demo Agent (${agentId})`,
@@ -277,19 +340,31 @@ const agent = acp
       },
     };
   })
-  .onRequest(acp.methods.agent.session.new, async ({ params }) => {
-    const sessionId = `${agentId}-${randomUUID()}`;
-    sessions.set(sessionId, {
-      cwd: params.cwd,
-      turnCount: 0,
+  .onRequest(acp.methods.agent.session.options, async ({ params }) => {
+    const fields = params.sessionId
+      ? sessionFor(params.sessionId).configOptions
+      : options?.create();
+    return options?.describe(fields) ?? {};
+  })
+  .onRequest(acp.methods.agent.session.new, async ({ params }) => startSession(params))
+  .onRequest(acp.methods.agent.session.setConfigOption, ({ params, client }) =>
+    changeOption(client, params)
+  )
+  .onRequest(acp.methods.agent.session.setMode, async ({ params, client }) => {
+    const { sessionId, modeId } = params;
+    const { configOptions } = await changeOption(client, {
+      sessionId,
+      configId: 'mode',
+      value: modeId,
     });
-    return { sessionId };
+    await client.notify(acp.methods.client.session.update, {
+      sessionId,
+      update: { sessionUpdate: 'config_option_update', configOptions },
+    });
+    return {};
   })
   .onRequest(acp.methods.agent.session.prompt, async ({ params, client, signal }) => {
-    const session = sessions.get(params.sessionId);
-    if (!session) {
-      throw new Error(`Unknown demo ACP session: ${params.sessionId}`);
-    }
+    const session = sessionFor(params.sessionId);
     const { sessionId } = params;
     const promptText = extractPromptText(params.prompt);
     const currentRequest = extractCurrentRequest(promptText);
@@ -304,6 +379,7 @@ const agent = acp
     }
 
     session.turnCount += 1;
+    await reportUsage(client, sessionId);
     const action = await postJson('/prompt', {
       agentId,
       sessionId,
@@ -384,11 +460,7 @@ const agent = acp
     });
     return { stopReason: signal?.aborted ? 'cancelled' : 'end_turn' };
   })
-  .onRequest(acp.methods.agent.session.fork, async ({ params }) => {
-    const sessionId = `${agentId}-fork-${randomUUID()}`;
-    sessions.set(sessionId, { cwd: params.cwd, turnCount: 0 });
-    return { sessionId };
-  })
+  .onRequest(acp.methods.agent.session.fork, async ({ params }) => startSession(params, true))
   .onNotification(acp.methods.agent.session.cancel, async () => {})
   .onRequest(acp.methods.agent.session.close, async ({ params }) => {
     sessions.delete(params.sessionId);

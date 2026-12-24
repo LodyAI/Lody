@@ -912,4 +912,188 @@ hosts:
         short_truncated.push(0xe4);
         assert!(!sniff_looks_like_text(&short_truncated));
     }
+
+    #[tokio::test]
+    async fn github_pr_details_changes_and_file_content_enforce_owner_gate_and_return_payloads() {
+        use axum::{Router, extract::Path, routing::get};
+
+        let app = Router::new()
+            .route(
+                "/repos/{owner}/{repo}/pulls/{num}",
+                get(|Path((owner, repo, num)): Path<(String, String, u64)>| async move {
+                    axum::Json(json!({
+                        "number": num,
+                        "node_id": "PR_661",
+                        "title": format!("{owner}/{repo} #{num}"),
+                        "body": "Body",
+                        "state": "open",
+                        "merged": false,
+                        "draft": false,
+                        "html_url": format!("https://github.com/{owner}/{repo}/pull/{num}"),
+                        "base": { "ref": "main", "sha": "base-sha" },
+                        "head": { "ref": "feat/test", "sha": "head-sha" },
+                        "user": { "login": "alice", "id": 1, "avatar_url": "", "html_url": "https://github.com/alice" },
+                        "created_at": "2026-12-01T00:00:00Z",
+                        "updated_at": "2026-12-01T01:00:00Z",
+                        "merged_at": null,
+                        "closed_at": null,
+                        "additions": 2,
+                        "deletions": 1,
+                        "changed_files": 1,
+                        "commits": 1,
+                        "mergeable": true,
+                        "mergeable_state": "clean"
+                    }))
+                }),
+            )
+            .route(
+                "/repos/{owner}/{repo}/pulls/{num}/comments",
+                get(|| async { axum::Json(json!([])) }),
+            )
+            .route(
+                "/repos/{owner}/{repo}/pulls/{num}/reviews",
+                get(|| async { axum::Json(json!([])) }),
+            )
+            .route(
+                "/repos/{owner}/{repo}/issues/{num}/comments",
+                get(|| async { axum::Json(json!([])) }),
+            )
+            .route(
+                "/repos/{owner}/{repo}/commits/{sha}/check-runs",
+                get(|| async {
+                    axum::Json(json!({
+                        "check_runs": [{
+                            "id": 1,
+                            "name": "ci",
+                            "status": "completed",
+                            "conclusion": "success",
+                            "html_url": "https://github.com/recall-org/Recall/runs/1",
+                            "started_at": "2026-12-01T00:00:00Z",
+                            "completed_at": "2026-12-01T00:05:00Z",
+                            "app": { "name": "GitHub Actions" }
+                        }]
+                    }))
+                }),
+            )
+            .route(
+                "/repos/{owner}/{repo}/pulls/{num}/commits",
+                get(|| async {
+                    axum::Json(json!([{
+                        "sha": "head-sha",
+                        "html_url": "https://github.com/recall-org/Recall/commit/head-sha",
+                        "commit": { "message": "feat: rust gh pr\n\ndetails", "author": { "date": "2026-12-01T00:00:00Z" } },
+                        "author": { "login": "alice" },
+                        "parents": [{ "sha": "base-sha" }]
+                    }]))
+                }),
+            )
+            .route(
+                "/repos/{owner}/{repo}/compare/{range}",
+                get(|| async {
+                    axum::Json(json!({
+                        "merge_base_commit": { "sha": "base-sha" },
+                        "files": [{
+                            "filename": "src/lib.rs",
+                            "previous_filename": null,
+                            "status": "modified",
+                            "additions": 2,
+                            "deletions": 1,
+                            "changes": 3,
+                            "sha": "blob-1",
+                            "blob_url": null,
+                            "raw_url": null,
+                            "patch": "@@ -1 +1 @@\n-old\n+new"
+                        }]
+                    }))
+                }),
+            )
+            .route(
+                "/repos/{owner}/{repo}/contents/{*path}",
+                get(|axum::extract::Query(q): axum::extract::Query<std::collections::HashMap<String, String>>| async move {
+                    if q.get("ref").map(String::as_str) == Some("base-sha") {
+                        "old\n"
+                    } else {
+                        "new\n"
+                    }
+                }),
+            );
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let task = tokio::spawn(async move {
+            axum::serve(listener, app).await.unwrap();
+        });
+
+        let tmp = tempfile::tempdir().unwrap();
+        let clock = Arc::new(VirtualClock::new(1_000));
+        let store = GitHostStore::new(tmp.path().to_path_buf(), clock.clone());
+        let service = GitHostService::with_store(store, clock).with_gh_rest_override(
+            format!("http://{addr}"),
+            super::super::GhTokenHarvest::Token("gho_rust_test".to_owned()),
+        );
+
+        let denied = service
+            .execute_control_operation(
+                json!({ "action": "github-pr-get-details", "repoFullName": "recall-org/Recall", "prNumber": 661 }),
+                &[],
+                false,
+            )
+            .await;
+        assert_eq!(denied["ok"], false);
+        assert_eq!(denied["error"], "Verified machine owner required");
+
+        let details = service
+            .execute_control_operation(
+                json!({ "action": "github-pr-get-details", "repoFullName": "recall-org/Recall", "prNumber": 661 }),
+                &[],
+                true,
+            )
+            .await;
+        assert_eq!(details["ok"], true, "details: {details}");
+        assert_eq!(
+            details["mrDetails"]["pullRequest"]["title"],
+            "recall-org/Recall #661"
+        );
+        assert_eq!(details["mrDetails"]["checkRuns"]["conclusion"], "success");
+
+        let changes = service
+            .execute_control_operation(
+                json!({
+                    "action": "github-pr-get-changes",
+                    "repoFullName": "recall-org/Recall",
+                    "prNumber": 661,
+                    "baseRef": "main",
+                    "baseSha": "base-sha",
+                    "headSha": "head-sha",
+                    "selection": { "type": "all" }
+                }),
+                &[],
+                true,
+            )
+            .await;
+        assert_eq!(changes["ok"], true, "changes: {changes}");
+        assert_eq!(changes["mrChanges"]["files"][0]["path"], "src/lib.rs");
+        assert_eq!(changes["mrChanges"]["headSha"], "head-sha");
+
+        let file = service
+            .execute_control_operation(
+                json!({
+                    "action": "github-pr-get-file-content",
+                    "repoFullName": "recall-org/Recall",
+                    "path": "src/lib.rs",
+                    "baseSha": "base-sha",
+                    "headSha": "head-sha",
+                    "status": "modified"
+                }),
+                &[],
+                true,
+            )
+            .await;
+        assert_eq!(file["ok"], true, "file: {file}");
+        assert_eq!(file["mrFileContent"]["status"], "ready");
+        assert_eq!(file["mrFileContent"]["oldText"], "old\n");
+        assert_eq!(file["mrFileContent"]["newText"], "new\n");
+
+        task.abort();
+    }
 }

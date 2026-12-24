@@ -4,6 +4,7 @@ import { createRoot } from 'react-dom/client';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { resolveAppComposition } from '../src/lib/app-composition';
 import { localWorkspaceErrorText } from '../src/components/local-workspaces/local-workspace-error';
+import { isSyncedFolder } from '../src/components/local-workspaces/synced-folder';
 import {
   readMoveToStart,
   startLocalWorkspaceMove,
@@ -47,6 +48,20 @@ describe('localWorkspaceErrorText', () => {
       )
     ).toBe('localWorkspace.error.inUse');
     expect(localWorkspaceErrorText('boom', t)).toBe('localWorkspace.error.other');
+  });
+});
+
+describe('isSyncedFolder', () => {
+  it.each([
+    ['/Users/a/Library/Mobile Documents/com~apple~CloudDocs/Notes', true],
+    ['/Users/a/Library/CloudStorage/OneDrive-Personal', true],
+    ['/Users/a/Dropbox (Personal)/work', true],
+    ['C:\\Users\\a\\OneDrive - Acme\\Lody', true],
+    ['/home/a/Google Drive', true],
+    ['/home/a/projects/dropbox-client', false],
+    ['/home/a/Documents', false],
+  ])('%s: %s', (path, expected) => {
+    expect(isSyncedFolder(path)).toBe(expected);
   });
 });
 

@@ -11,8 +11,11 @@ and bug-report actions in that order. GitHub opens `https://github.com/LodyAI/Lo
 feedback opens `https://github.com/LodyAI/Lody/issues` in the external browser.
 Archive opens directly, without a menu. While viewing
 Archive, its button returns to the previous page, or Home without history;
-Help and Settings remain available. The shared desktop and mobile sidebar use
-the same action order.
+Help and Settings remain available. On desktop, once an update finishes
+downloading, a blue restart-and-update button temporarily replaces Help (even
+after the floating update banner is dismissed) while keeping the same 28px
+square target and 16px glyph; mobile always keeps Help. The shared desktop and
+mobile sidebar use the same action order.
 
 On desktop, the workspace control and all three actions share a 28px height
 and vertical center. Action targets are square with 16px glyphs. The workspace

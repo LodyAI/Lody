@@ -4,12 +4,10 @@ import {
   canDirectChatWorkspaceBot,
   canManageWorkspaceBot,
   canReadWorkspaceBot,
-  createSessionBotMarker,
   DEFAULT_BOT_NAME,
   findBotMemberChatSession,
   getSessionRoomId,
   isLodyMemoryBinding,
-  isSupportedBotAgentConfig,
   parseBrowserAddress,
   type BotId,
   type BotReplyRef,
@@ -40,6 +38,7 @@ import {
   currentWorkspaceSlugAtom,
   getAllAgentConfigAtom,
   mainPageAtWindowEdgeAtom,
+  prLinkOpenDestinationAtom,
   showNavigationSidebarAtom,
 } from '@/atoms';
 import { docMetaCacheReadyAtom, sessionMetaAtomFamily } from '@/atoms/doc-meta';
@@ -94,7 +93,8 @@ import {
   type BotThreadHostState,
 } from './bot-chat-surface';
 import { resolveWorkspaceMemberDisplayName } from './bot-collab-request-send';
-import { useResetBotConversation } from './bot-session-lifecycle';
+import { resolveBotAgentConfig } from './bot-run-config';
+import { createBotSession, useResetBotConversation } from './bot-session-lifecycle';
 import { readBotReplyDraft, writeBotReplyDraft } from './bot-composer-draft';
 import { BotConversationProvider } from './bot-conversation';
 import {
@@ -394,6 +394,7 @@ export function BotDetail({ botId }: BotDetailProps) {
 
   const currentWorkspaceId = useAtomValue(currentWorkspaceIdAtom);
   const workspaceSlug = useAtomValue(currentWorkspaceSlugAtom);
+  const prLinkOpenDestination = useAtomValue(prLinkOpenDestinationAtom);
   const runtime = useAtomValue(activeWorkspaceRuntimeAtom);
   const localMachineId = useAtomValue(localMachineIdAtom);
   const onlineMachineIds = useOnlineMachineIds();
@@ -787,29 +788,18 @@ export function BotDetail({ botId }: BotDetailProps) {
     setCreatingMemberSession(true);
     try {
       const previousSessionId = sharedMemberSession?.id ?? null;
-      const matchedConfig =
-        (bot.agentConfigId
-          ? allExecutorConfigs.find((cfg) => cfg.id === bot.agentConfigId)
-          : undefined) ??
-        allExecutorConfigs.find(
-          (cfg) => cfg.machineId === bot.machineId && isSupportedBotAgentConfig(cfg)
-        );
-      await createSession({
+      const { agentConfig: matchedConfig, fallbackAgentConfigId } = resolveBotAgentConfig(
+        allExecutorConfigs,
+        { machineId: bot.machineId, agentConfigId: bot.agentConfigId }
+      );
+      await createBotSession(createSession, {
         userId: currentUserId,
         machineId: bot.machineId,
-        agentConfigId: matchedConfig?.id ?? bot.agentConfigId,
-        cliType: matchedConfig?.cliType ?? 'builtin',
-        agentType: matchedConfig?.agentType ?? 'sorbet',
-        ...(matchedConfig?.customAcp ? { customAcp: matchedConfig.customAcp } : {}),
-        ...(matchedConfig?.runtimeOverrides
-          ? { runtimeOverrides: matchedConfig.runtimeOverrides }
-          : {}),
-        ...(matchedConfig?.env ? { env: matchedConfig.env } : {}),
+        botId: bot.id,
         title: bot.name,
-        bot: createSessionBotMarker({
-          botId: bot.id,
-          contextKey: `member:${currentUserId}`,
-        }),
+        contextKey: `member:${currentUserId}`,
+        agentConfig: matchedConfig,
+        fallbackAgentConfigId,
       });
       if (previousSessionId) {
         void archiveSession(previousSessionId, { includeOpenedSessions: false }).catch(() => {});
@@ -1500,12 +1490,19 @@ export function BotDetail({ botId }: BotDetailProps) {
             }
           : undefined
       }
-      canOpenPrTab={(target) => !isMobile && target.provider === 'github'}
+      canOpenPrTab={(target) =>
+        !isMobile && target.provider === 'github' && prLinkOpenDestination !== 'browser'
+      }
+      canForceOpenPrTab={(target) => !isMobile && target.provider === 'github'}
     >
       <BotConversationProvider
         coordinatorSessionId={activeSession.id}
         onOpenTask={handleOpenPanelSession}
         onOpenPr={(ownerId, pr) => {
+          if (prLinkOpenDestination === 'browser' && pr.url) {
+            handleOpenExternalLink(pr.url);
+            return;
+          }
           handleOpenOwnedPrTab(ownerId as SessionId, pr);
         }}
         onOpenExternalLink={handleOpenExternalLink}

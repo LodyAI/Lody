@@ -4,7 +4,6 @@ import {
   hasFailedLatestTurn,
   isSessionOwnedByBotWorkItems,
   normalizeBotWorkItemsMap,
-  resolveBotWorkItemNumbers,
   resolveEffectiveWorkItemId,
   resolveSessionPrimaryPullRequest,
   resolveSessionPullRequestViews,
@@ -90,16 +89,21 @@ export function countBotNeedsYouTasks(options: {
 }): number {
   const { botSessionId, botId, workItems } = options;
   if (!botSessionId && !botId) return 0;
+  const normalizedWorkItems = workItems ? normalizeBotWorkItemsMap(workItems) : undefined;
   let count = 0;
   for (const session of options.sessions) {
     if (session.isArchived) continue;
     if (!isSessionInMyScope(session, options.currentUserId)) continue;
-    if (!isSessionOwnedByBotWorkItems(session, botSessionId, workItems, botId)) continue;
+    if (!isSessionOwnedByBotWorkItems(session, botSessionId, normalizedWorkItems, botId)) continue;
     const activity = getEffectiveSessionActivitySummary(
       session,
       options.childSessionsByParent,
       options.liveSessionStatuses
     );
+    const workItemId = resolveEffectiveWorkItemId(session);
+    if (isSessionBackedWorkItemIgnored(normalizedWorkItems?.[workItemId], activity.latestMessageAt)) {
+      continue;
+    }
     const sendState = options.sendStates[session.id] ?? null;
     if (
       sendState === 'failed' ||
@@ -238,10 +242,6 @@ const createdTime = (session: SessionMeta): number => Date.parse(session.created
 
 export { resolveEffectiveWorkItemId };
 
-/** `T3` for a coordinator task; manual conversations have no number. */
-export const formatTaskNumber = (taskNumber: number | null): string | null =>
-  taskNumber === null ? null : `T${taskNumber}`;
-
 export function isSafeExternalUrl(uri: string): boolean {
   try {
     const parsed = new URL(uri);
@@ -334,8 +334,7 @@ export type BotTaskBoardRow = {
   members: readonly BotTaskBoardSessionMember[];
   session: SessionMeta | null;
   bucket: BotTaskBoardBucket;
-  /** `T<n>` for a work item this coordinator opened, in creation order. */
-  taskNumber: number | null;
+  isIgnored?: boolean;
   isWorking: boolean;
   isWaitingPermission: boolean;
   hasUnreadMessages: boolean;
@@ -577,7 +576,16 @@ export function summarizeBotTaskBoardPullRequests(
   };
 }
 
-export type BotTaskBoard = Record<BotTaskBoardBucket, BotTaskBoardRow[]>;
+export type BotTaskBoard = Record<BotTaskBoardBucket, BotTaskBoardRow[]> & {
+  ignored: BotTaskBoardRow[];
+};
+
+function isSessionBackedWorkItemIgnored(
+  workItemDoc: BotWorkItemDoc | undefined,
+  latestMessageAt: number
+): boolean {
+  return typeof workItemDoc?.archivedAt === 'number' && workItemDoc.archivedAt >= latestMessageAt;
+}
 
 /** Accepted only while nothing happened in the task after the user accepted it. */
 function isBotTaskAccepted(
@@ -616,23 +624,15 @@ export function buildBotTaskBoard(options: {
   liveSessionStatuses: ReadonlyMap<string, SessionStatus>;
   sendStates: Readonly<Record<string, SessionSendState>>;
   workItems?: Readonly<Record<string, BotWorkItemDoc>> | null;
-  /** Every session including archived ones, so accepted (archived) tasks keep their numbers. */
-  numberingSessions?: readonly SessionMeta[];
-  /** Include non-accepted archived tasks too (used by coordinator conversation history strips so archived tasks keep their title, number and state). */
+  /** Include non-accepted archived tasks too (used by coordinator conversation history strips so archived tasks keep their title and state). */
   includeArchived?: boolean;
   /** Optional display names for machines and local projects so cross-project task cards identify where each task runs. */
   machineNamesById?: ReadonlyMap<string, string>;
   localProjectNamesByKey?: ReadonlyMap<string, string>;
 }): BotTaskBoard {
-  const board: BotTaskBoard = { needsYou: [], working: [], review: [], accepted: [] };
+  const board: BotTaskBoard = { needsYou: [], working: [], review: [], accepted: [], ignored: [] };
   const { coordinatorSessionId, botId } = options;
   const normalizedWorkItems = options.workItems ? normalizeBotWorkItemsMap(options.workItems) : {};
-  const taskNumbers = resolveBotWorkItemNumbers(
-    options.numberingSessions ?? options.sessions,
-    coordinatorSessionId,
-    normalizedWorkItems,
-    botId
-  );
 
   const membersByWorkItem = new Map<string, BotTaskBoardSessionMember[]>();
 
@@ -732,8 +732,11 @@ export function buildBotTaskBoard(options: {
     }
 
     const workItemTitle = workItemDoc?.title?.trim() || lead.session.title?.trim() || null;
+    const isIgnored =
+      bucket === 'needsYou' && isSessionBackedWorkItemIgnored(workItemDoc, latestMessageAt);
+    const targetList = isIgnored ? board.ignored : board[bucket];
 
-    board[bucket].push({
+    targetList.push({
       workItemId,
       workItemTitle,
       stage,
@@ -746,7 +749,7 @@ export function buildBotTaskBoard(options: {
       members,
       session: lead.session,
       bucket,
-      taskNumber: taskNumbers.get(workItemId) ?? taskNumbers.get(lead.session.id) ?? null,
+      ...(isIgnored ? { isIgnored: true } : {}),
       isWorking,
       isWaitingPermission,
       hasUnreadMessages,
@@ -762,14 +765,15 @@ export function buildBotTaskBoard(options: {
 
   for (const [workItemId, workItemDoc] of Object.entries(normalizedWorkItems)) {
     if (membersByWorkItem.has(workItemId)) continue;
-    if (typeof workItemDoc.archivedAt === 'number' && !options.includeArchived) continue;
+    const isIgnored = typeof workItemDoc.archivedAt === 'number';
     const latestMessageAt = Math.max(workItemDoc.updatedAt || 0, workItemDoc.createdAt || 0);
     const { bucket, stage } = deriveBotWorkItemState({
       workItemDoc,
       memberBuckets: [],
       latestMessageAt,
     });
-    board[bucket].push({
+    const targetList = isIgnored ? board.ignored : board[bucket];
+    targetList.push({
       workItemId,
       workItemTitle: workItemDoc.title?.trim() || null,
       stage,
@@ -782,7 +786,7 @@ export function buildBotTaskBoard(options: {
       members: [],
       session: null,
       bucket,
-      taskNumber: taskNumbers.get(workItemId) ?? null,
+      ...(isIgnored ? { isIgnored: true } : {}),
       isWorking: stage === 'working',
       isWaitingPermission: false,
       hasUnreadMessages: false,
@@ -798,5 +802,6 @@ export function buildBotTaskBoard(options: {
   for (const bucket of BOT_TASK_BOARD_BUCKETS) {
     board[bucket].sort((a, b) => b.latestMessageAt - a.latestMessageAt);
   }
+  board.ignored.sort((a, b) => b.latestMessageAt - a.latestMessageAt);
   return board;
 }

@@ -5,7 +5,6 @@ import { useTranslation } from 'react-i18next';
 import coordinatorIdleAvatarUrl from '../../assets/bot-avatar/idle.png';
 import type { PendingBotDecisionItem } from '@/components/bot/bot-action-engine';
 import { useBotConversation } from '@/components/bot/bot-conversation';
-import { formatTaskNumber } from '@/components/bot/bot-task-board-model';
 import { getEffectiveSessionActivitySummary } from '@/components/sessions/session-list-rows';
 import { isSessionInMyScope } from '@/lib/session-visibility';
 import { useRegisterInboxSource } from '../inbox-context';
@@ -53,7 +52,6 @@ export function useRegisterActiveBotInboxDecisions(options: {
 
     return pendingItems.map((item) => {
       const linkedTask = item.card.linkedTasks[0];
-      const taskNum = linkedTask ? formatTaskNumber(linkedTask.taskNumber) : null;
       const taskTitle =
         linkedTask?.workItemTitle?.trim() || linkedTask?.session?.title?.trim() || null;
       const summaryLine = firstMarkdownLine(item.bubbleBody) || item.card.title;
@@ -69,9 +67,8 @@ export function useRegisterActiveBotInboxDecisions(options: {
         urgency: 'action',
         priority: 20,
         eyebrow: eyebrowBase,
-        title: taskTitle ? `${taskNum ? `${taskNum} ` : ''}${taskTitle}` : summaryLine,
+        title: taskTitle ?? summaryLine,
         subtitle: taskTitle ? summaryLine : undefined,
-        badge: taskNum && !taskTitle ? taskNum : undefined,
         timestamp,
         visual: {
           kind: 'avatar',
@@ -90,7 +87,7 @@ export function useRegisterActiveBotInboxDecisions(options: {
               })
           : undefined,
         detailEyebrow: eyebrowBase,
-        detailTitle: taskTitle ? `${taskNum ? `${taskNum} ` : ''}${taskTitle}` : item.card.title,
+        detailTitle: taskTitle ?? item.card.title,
         renderDetail: ({ backToList }) => (
           <Suspense fallback={null}>
             <LazyActiveBotDecisionDetailView

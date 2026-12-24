@@ -183,6 +183,7 @@ impl E2eeCloudRpcPort for Pr2CloudRpcStub {
                 Ok(json!({"current":args["version"],"status":"stored"}))
             }
             E2eeConvexEndpoint::PrivatePolicy { .. } => Ok(self.private_state.lock().clone()),
+            E2eeConvexEndpoint::PrivateDirectory { .. } => Ok(json!({"heads": [], "next": null})),
             E2eeConvexEndpoint::PrivateChange { args, .. } => {
                 *self.private_state.lock() = json!({"policy":args["policy"],"grant":null});
                 Ok(json!(true))
@@ -2326,6 +2327,9 @@ async fn private_desktop_and_machine_share_history_but_not_controls_and_rotate_w
     )
     .await;
     let publication = cloud.private_calls.lock()[2].clone();
+    // The server lists nothing, as for a reader whose access ended. Synced history stays listed.
+    let listed = exec("desktop_private", json!({"op":"directory"})).await;
+    assert_eq!(listed["sessions"], json!([id]));
     let reader = Personal {
         view: &view,
         device: &c.device_id,

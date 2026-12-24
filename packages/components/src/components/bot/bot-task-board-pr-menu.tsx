@@ -84,11 +84,13 @@ export function BotTaskBoardPrMenu({
   pr,
   showRepoPrefix = false,
   onOpenPr,
+  onMenuOpenChange,
 }: {
   sessionId: string;
   pr: SessionPullRequestView;
   showRepoPrefix?: boolean;
   onOpenPr?: (sessionId: string, pr: SessionPullRequestView) => void;
+  onMenuOpenChange?: (open: boolean) => void;
 }) {
   const { t } = useTranslation();
   const postHog = usePostHog();
@@ -272,6 +274,7 @@ export function BotTaskBoardPrMenu({
       onOpenChange={(nextOpen) => {
         if (nextOpen) setActivated(true);
         setOpen(nextOpen);
+        onMenuOpenChange?.(nextOpen);
       }}
     >
       <Menu.Trigger

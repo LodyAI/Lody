@@ -1022,6 +1022,8 @@ describe('AgentClient session startup', () => {
     const ownerSessionMeta = {
       id: 'session-coordinator' as SessionId,
       userId: 'user-1',
+      cliType: 'builtin' as const,
+      agentType: 'sorbet',
       bot: { version: 1 as const, botId: releaseBotId },
     };
     const releaseBot: WorkspaceBot = {
@@ -1127,6 +1129,8 @@ describe('AgentClient session startup', () => {
     const memberSessionMeta = {
       id: 'session-member-2-chat' as SessionId,
       userId: 'user-2',
+      cliType: 'builtin' as const,
+      agentType: 'sorbet',
       bot: {
         version: 1 as const,
         botId: releaseBotId,
@@ -1145,7 +1149,7 @@ describe('AgentClient session startup', () => {
     });
     await expect(
       assertBotSessionExecutionAccess(repo, wsId, memberSessionMeta, 'user-2')
-    ).resolves.toBeUndefined();
+    ).resolves.toMatchObject({ id: releaseBotId });
     const memberBootstrap = await resolveBotSessionBootstrap(repo, wsId, memberSessionMeta);
     expect(memberBootstrap.exposeBotTools).toBe('member');
     const memberWorkItems = await readMergedBotWorkItems({

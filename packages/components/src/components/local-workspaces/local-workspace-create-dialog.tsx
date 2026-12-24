@@ -10,6 +10,7 @@ import { space, text } from '@lody/ui/tokens/scales.stylex';
 import { getIpcServices } from '@/lib/electron-ipc-client';
 import { refreshLocalWorkspaces } from '../../providers/local-platform-provider';
 import { localWorkspaceErrorText } from './local-workspace-error';
+import { isSyncedFolder } from './synced-folder';
 
 const styles = stylex.create({
   field: { display: 'flex', flexDirection: 'column', gap: space[2] },
@@ -121,7 +122,11 @@ export function LocalWorkspaceCreateDialog({
                 {t('localWorkspace.create.choose')}
               </Button>
             </div>
-            <p {...stylex.props(styles.hint)}>{t('localWorkspace.create.locationHint')}</p>
+            {parent && isSyncedFolder(parent) ? (
+              <p role="status" {...stylex.props(styles.hint)}>
+                {t('localWorkspace.create.syncedFolder')}
+              </p>
+            ) : null}
           </div>
           {error ? (
             <p role="alert" {...stylex.props(styles.hint, styles.error)}>

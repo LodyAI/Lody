@@ -49,6 +49,7 @@ import {
   Check,
   Copy,
   ExternalLink,
+  GitPullRequestArrow,
   Globe,
   MessagesSquare,
   NotebookPen,
@@ -86,7 +87,7 @@ import {
   useExternalLinkContextMenu,
   type ExternalLinkContextMenuState,
 } from './external-link-browser-context';
-import { usePrLinkInterceptor } from './pr-link-context';
+import { usePrLinkInterceptor, usePrLinkPanelOpener } from './pr-link-context';
 import {
   parseAppActionLinkHref,
   parseSessionLinkHref,
@@ -689,9 +690,11 @@ type MarkdownExternalLinkProps = ComponentPropsWithoutRef<'a'> & {
 function MarkdownExternalLinkMenuItems({
   menu,
   selectedText,
+  openInPrPanel,
 }: {
   readonly menu: ExternalLinkContextMenuState;
   readonly selectedText: string;
+  readonly openInPrPanel: (() => void) | null;
 }) {
   const { t } = useTranslation();
   const { writeTextToClipboard } = useWindowClipboard();
@@ -709,6 +712,11 @@ function MarkdownExternalLinkMenuItems({
         <ContextMenu.GroupLabel title={menu.url} xstyle={markdownStyles.menuHostLabel}>
           <span {...stylex.props(markdownStyles.menuHostText)}>{menu.displayHost}</span>
         </ContextMenu.GroupLabel>
+        {openInPrPanel ? (
+          <ContextMenu.Item icon={GitPullRequestArrow} onClick={openInPrPanel}>
+            {t('sessions.prTab.openInPanel', 'Open in PR panel')}
+          </ContextMenu.Item>
+        ) : null}
         {menu.openInBuiltInBrowser ? (
           <ContextMenu.Item icon={Globe} onClick={menu.openInBuiltInBrowser}>
             {t('sessions.browser.openInBuiltInBrowser', 'Open in Lody Browser')}
@@ -768,6 +776,7 @@ function MarkdownExternalLinkInner({
   } | null;
 }) {
   const prHandler = usePrLinkInterceptor(href);
+  const prPanelOpener = usePrLinkPanelOpener(href);
   const handleExternalLink = useExternalLinkHandler();
   const navigateSession = useSessionLinkNavigator();
   const readonly = useContext(SessionReadonlyContext);
@@ -816,7 +825,11 @@ function MarkdownExternalLinkInner({
     <ContextMenu.Root disabled={inMessageSelection}>
       <ContextMenu.Trigger onContextMenu={handleContextMenu} render={anchor} />
       <ContextMenu.Content minWidth={200} maxWidth={280}>
-        <MarkdownExternalLinkMenuItems menu={externalLinkMenu} selectedText={selectedText} />
+        <MarkdownExternalLinkMenuItems
+          menu={externalLinkMenu}
+          selectedText={selectedText}
+          openInPrPanel={!readonly ? prPanelOpener : null}
+        />
       </ContextMenu.Content>
     </ContextMenu.Root>
   );

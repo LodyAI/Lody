@@ -1481,7 +1481,6 @@ it('syncs bot bubble replies, originThreadId progress, threadRoots, and action r
       turnId: 't3',
       bubbleId: 'card-speed',
       cardTitle: 'Composer 单闪电与双闪电已可预览',
-      taskNumbers: [3],
       taskTitles: ['修复 Lody composer 速度图标'],
       prNumbers: [2631],
     },
@@ -1492,7 +1491,6 @@ it('syncs bot bubble replies, originThreadId progress, threadRoots, and action r
       isImmediatelyPrecedingTurn: true,
       cardTitle: '10 种 Lottie 头像可离线试玩',
       cardSummary: '水母是默认角色，已可导出选中头像。',
-      taskNumbers: [4],
       taskTitles: ['Lody 水生动物 Lottie 可定制头像'],
     },
   ];
@@ -1504,7 +1502,7 @@ it('syncs bot bubble replies, originThreadId progress, threadRoots, and action r
   ).toEqual(['t4\0card-avatar']);
   expect(
     matchUserMessageToOpenBotCards({
-      text: '把 T3 的 #2631 先合并了吧',
+      text: '把 #2631 先合并了吧',
       openCards,
     })
   ).toEqual(['t3\0card-speed']);

@@ -13,7 +13,7 @@ import {
   patchSessionBotMarker,
   resolveEffectivePrimaryChatDelivery,
   schedulePolicyTriggerId,
-  verifyWorkspaceBotOwnership,
+  verifyWorkspaceBot,
   type BotConnectorStatusSummary,
   type BotExternalRef,
   type BotId,
@@ -83,7 +83,7 @@ import {
   type ConnectorSecretStore,
 } from './secret-store';
 import type {
-  BotChannelImageStore,
+  BotChannelMediaStore,
   ConnectorAuthKind,
   ConnectorCredentialProvider,
   ConnectorHostContext,
@@ -320,7 +320,7 @@ export interface BotTriggerServiceDeps {
   /** Optional local runtime wake hook to immediately process freshly queued background turns. */
   enqueueSessionCheck?: (sessionId: SessionId) => void;
   /** Optional session image blob store for inbound/outbound IM image attachments. */
-  imageStore?: BotChannelImageStore;
+  mediaStore?: BotChannelMediaStore;
   /** Max trigger turns before rotating a trigger's background context session (default 10). */
   triggerContextMaxTurns?: number;
   /** Max age in ms before rotating a trigger's background context session (default 24h). */
@@ -410,7 +410,7 @@ export class BotTriggerService {
       credentialProviders: this.credentialProviders,
       ...(deps.fetchImpl ? { fetchImpl: deps.fetchImpl } : {}),
       ...(deps.enqueueSessionCheck ? { enqueueSessionCheck: deps.enqueueSessionCheck } : {}),
-      ...(deps.imageStore ? { imageStore: deps.imageStore } : {}),
+      ...(deps.mediaStore ? { mediaStore: deps.mediaStore } : {}),
     });
   }
 
@@ -1504,12 +1504,8 @@ export class BotTriggerService {
             effectiveBotId
           )
         : null);
-    const botMemory =
-      effectiveBot &&
-      !effectiveBot.isArchived &&
-      verifyWorkspaceBotOwnership(effectiveBot, this.deps.workspaceId)
-        ? effectiveBot.memory
-        : undefined;
+    const verifiedBot = verifyWorkspaceBot(effectiveBot, this.deps.workspaceId);
+    const botMemory = verifiedBot && !verifiedBot.isArchived ? verifiedBot.memory : undefined;
     const policy = parsePolicy(row.policy_json);
     const config = parseTriggerConfig(row.config_json, this.deps.logger, row.id);
     const summary = config ? formatConnectorTriggerSummary(config) : undefined;
@@ -1554,9 +1550,6 @@ export class BotTriggerService {
       return;
     }
 
-    const primaryDoc = await this.deps.manager.getOrCreateSessionDoc(primarySessionId);
-    const primaryBackend = await createSessionBackend(primaryDoc, primaryMeta);
-
     for (const group of toDispatch) {
       const { subjectKey, events } = group;
       const { sessionId: contextSessionId, meta: contextMeta } =
@@ -1595,7 +1588,6 @@ export class BotTriggerService {
           tag: 'bot-triggers',
           updater: (existing) => ({
             id: workItemId,
-            ...(existing?.taskNumber !== undefined ? { taskNumber: existing.taskNumber } : {}),
             title: initialWorkItemTitle.slice(0, 160),
             stage: 'working',
             origin: 'trigger',
@@ -1698,6 +1690,8 @@ export class BotTriggerService {
       try {
         const result = await enqueueBotSessionTurn({
           manager: this.deps.manager,
+          workspaceId: this.deps.workspaceId,
+          bot: verifiedBot,
           sessionId: contextSessionId,
           machineId: this.deps.machineId,
           meta: { ...contextMeta, cliType, agentType },
@@ -1709,8 +1703,6 @@ export class BotTriggerService {
           historySource: {
             sessionId: primarySessionId,
             meta: primaryMeta,
-            doc: primaryDoc,
-            backend: primaryBackend,
           },
           overrides: { memory: botMemory },
           isAborted: () => this.lifecycle.isDisposingOrDisposed,
@@ -1846,7 +1838,6 @@ export class BotTriggerService {
               tag: 'bot-triggers',
               updater: (existing) => ({
                 id: workItemId,
-                ...(existing?.taskNumber !== undefined ? { taskNumber: existing.taskNumber } : {}),
                 title: existing?.title || triggerTitle,
                 stage: nextStage,
                 origin: 'trigger',
@@ -1893,7 +1884,7 @@ export class BotTriggerService {
               card: extracted.card,
               externalRefs,
             });
-            if (!deliveryText && extracted.images.length === 0) {
+            if (!deliveryText && extracted.attachments.length === 0) {
               deliveryFailures.push('Empty trigger summary');
             } else {
               for (const target of deliveryTargets) {
@@ -1912,8 +1903,8 @@ export class BotTriggerService {
                     target,
                     text: deliveryText,
                     ...(deliveryCard ? { card: deliveryCard } : {}),
-                    ...(extracted.images.length > 0
-                      ? { images: extracted.images, sourceSessionId: contextSessionId }
+                    ...(extracted.attachments.length > 0
+                      ? { attachments: extracted.attachments, sourceSessionId: contextSessionId }
                       : {}),
                     idempotencyKey: `trg-out:${turnRow.trigger_id}:${turnRow.user_turn_id}:${targetKey}`,
                   });

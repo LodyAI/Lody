@@ -7,9 +7,9 @@ const CUSTOM_AGENT_NAME = 'Custom Scripted ACP Agent';
 const BOT_NAME = 'Atlas Bot';
 const BOT_SOUL = '# Atlas Bot\n\nCrisp and direct. Summarize risks before proposing actions.';
 const UNSUPPORTED_AGENT_NOTICE =
-  'Bot mode requires a Lody Agent or Pi configuration on the selected machine.';
+  'Bot mode requires a Lody Agent configuration on the selected machine.';
 const SPECIALIST_UNSUPPORTED_NOTICE =
-  'No machine with Lody Agent or Pi available. Configure Lody Agent or Pi in Settings first.';
+  'No machine with Lody Agent available. Configure Lody Agent in Settings first.';
 
 test(
   'enable Bot mode beta flags, filter unsupported custom ACP agents in onboarding, and collapse the sidebar Bots section',

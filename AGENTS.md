@@ -152,6 +152,11 @@ when migration facts change.
   re-check or commit instructions, or their negations, that the user did not ask for:
   each delivery would steer or repeat agent work. Standing guidance the product owner
   explicitly approves is the only exception, recorded in a note, one sentence per surface.
+- Keep UI surfaces quiet and self-explanatory. Do not add permanent helper paragraphs,
+  disclaimers, or prose summaries that restate values the controls already show; surface
+  validation errors and caveats only when triggered or actionable. Size inputs to their
+  content, align control edges cleanly, and use the surface's design-system type and ink
+  tokens rather than ad-hoc sizes.
 
 ## Code Review Rules
 

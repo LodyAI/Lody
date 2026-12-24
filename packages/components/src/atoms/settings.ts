@@ -15,6 +15,29 @@ export const prRemoteImagesEnabledAtom = atomWithStorage<boolean>(
   { getOnInit: true }
 );
 
+export const PR_LINK_OPEN_DESTINATION_VALUES = ['built-in', 'browser'] as const;
+export type PrLinkOpenDestination = (typeof PR_LINK_OPEN_DESTINATION_VALUES)[number];
+
+export function normalizePrLinkOpenDestination(value: unknown): PrLinkOpenDestination {
+  return value === 'browser' ? 'browser' : 'built-in';
+}
+
+const prLinkOpenDestinationStorageAtom = atomWithStorage<unknown>(
+  'lody-pr-link-open-destination',
+  'built-in',
+  undefined,
+  { getOnInit: true }
+);
+
+/** Where pull request / merge request links open by default on this device. */
+export const prLinkOpenDestinationAtom = atom(
+  (get): PrLinkOpenDestination =>
+    normalizePrLinkOpenDestination(get(prLinkOpenDestinationStorageAtom)),
+  (_get, set, nextValue: PrLinkOpenDestination) => {
+    set(prLinkOpenDestinationStorageAtom, normalizePrLinkOpenDestination(nextValue));
+  }
+);
+
 export const languageAtom = atomWithStorage<SupportedLanguage>('lody-language', 'en');
 
 export const DEFAULT_CONVERSATION_FONT_SIZE = 14;
