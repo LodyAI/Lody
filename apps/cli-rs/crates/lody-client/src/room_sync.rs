@@ -1,7 +1,7 @@
 //! Room-level sync for callers that share this process's engine, so the workspace keeps one
 //! remote. `lody_core::workspace_rooms` has the rules both implementations keep.
 
-use crate::error::map_client_err;
+use crate::error::{map_client_err, push_rooms};
 use crate::rooms::{
     DEFAULT_REMOTE_ID, SESSION_DOC_PREFIX, json_from_wire_value, session_doc, session_roost_id,
     workspace_remote_config,
@@ -489,10 +489,13 @@ async fn ensure_room(
 }
 
 async fn sync(ns: &Namespace, room: RoomKey, pull_only: bool) -> PortResult<()> {
-    let report = ns
-        .sync_rooms(vec![room], Some(DEFAULT_REMOTE_ID), pull_only)
-        .await
-        .map_err(map_client_err)?;
+    let report = if pull_only {
+        ns.sync_rooms(vec![room], Some(DEFAULT_REMOTE_ID), true)
+            .await
+    } else {
+        push_rooms(ns, &[room], DEFAULT_REMOTE_ID).await
+    }
+    .map_err(map_client_err)?;
     if report.blocked_rooms > 0 {
         return Err(PortError::retryable("room sync is blocked", None));
     }

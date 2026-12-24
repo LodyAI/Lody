@@ -3098,7 +3098,7 @@ dependencies = [
 [[package]]
 name = "loro-e2ee"
 version = "0.3.0"
-source = "git+https://github.com/loro-dev/loro-repo?rev=1b75abe7fd9b0e589057c12aae737845e08828d0#1b75abe7fd9b0e589057c12aae737845e08828d0"
+source = "git+https://github.com/loro-dev/loro-repo?rev=664e3b2eebb2e3d686fb5c91c7037e3723abc206#664e3b2eebb2e3d686fb5c91c7037e3723abc206"
 dependencies = [
  "async-trait",
  "base64 0.22.1",
@@ -3120,7 +3120,7 @@ dependencies = [
 [[package]]
 name = "loro-e2ee-core"
 version = "0.3.0"
-source = "git+https://github.com/loro-dev/loro-repo?rev=1b75abe7fd9b0e589057c12aae737845e08828d0#1b75abe7fd9b0e589057c12aae737845e08828d0"
+source = "git+https://github.com/loro-dev/loro-repo?rev=664e3b2eebb2e3d686fb5c91c7037e3723abc206#664e3b2eebb2e3d686fb5c91c7037e3723abc206"
 dependencies = [
  "aes-gcm",
  "argon2",
@@ -3184,7 +3184,7 @@ dependencies = [
 [[package]]
 name = "loro-json-patch"
 version = "0.3.0"
-source = "git+https://github.com/loro-dev/loro-repo?rev=1b75abe7fd9b0e589057c12aae737845e08828d0#1b75abe7fd9b0e589057c12aae737845e08828d0"
+source = "git+https://github.com/loro-dev/loro-repo?rev=664e3b2eebb2e3d686fb5c91c7037e3723abc206#664e3b2eebb2e3d686fb5c91c7037e3723abc206"
 dependencies = [
  "base64 0.22.1",
  "rmpv",
@@ -3196,7 +3196,7 @@ dependencies = [
 [[package]]
 name = "loro-json-patch-loro"
 version = "0.3.0"
-source = "git+https://github.com/loro-dev/loro-repo?rev=1b75abe7fd9b0e589057c12aae737845e08828d0#1b75abe7fd9b0e589057c12aae737845e08828d0"
+source = "git+https://github.com/loro-dev/loro-repo?rev=664e3b2eebb2e3d686fb5c91c7037e3723abc206#664e3b2eebb2e3d686fb5c91c7037e3723abc206"
 dependencies = [
  "loro",
  "loro-json-patch",
@@ -3223,7 +3223,7 @@ dependencies = [
 [[package]]
 name = "loro-repo-client"
 version = "0.3.0"
-source = "git+https://github.com/loro-dev/loro-repo?rev=1b75abe7fd9b0e589057c12aae737845e08828d0#1b75abe7fd9b0e589057c12aae737845e08828d0"
+source = "git+https://github.com/loro-dev/loro-repo?rev=664e3b2eebb2e3d686fb5c91c7037e3723abc206#664e3b2eebb2e3d686fb5c91c7037e3723abc206"
 dependencies = [
  "async-trait",
  "base64 0.22.1",
@@ -3239,7 +3239,7 @@ dependencies = [
 [[package]]
 name = "loro-repo-engine"
 version = "0.3.0"
-source = "git+https://github.com/loro-dev/loro-repo?rev=1b75abe7fd9b0e589057c12aae737845e08828d0#1b75abe7fd9b0e589057c12aae737845e08828d0"
+source = "git+https://github.com/loro-dev/loro-repo?rev=664e3b2eebb2e3d686fb5c91c7037e3723abc206#664e3b2eebb2e3d686fb5c91c7037e3723abc206"
 dependencies = [
  "base64 0.22.1",
  "fast2s",
@@ -3272,7 +3272,7 @@ dependencies = [
 [[package]]
 name = "loro-repo-ports"
 version = "0.3.0"
-source = "git+https://github.com/loro-dev/loro-repo?rev=1b75abe7fd9b0e589057c12aae737845e08828d0#1b75abe7fd9b0e589057c12aae737845e08828d0"
+source = "git+https://github.com/loro-dev/loro-repo?rev=664e3b2eebb2e3d686fb5c91c7037e3723abc206#664e3b2eebb2e3d686fb5c91c7037e3723abc206"
 dependencies = [
  "aes-gcm",
  "getrandom 0.3.4",
@@ -3282,7 +3282,7 @@ dependencies = [
 [[package]]
 name = "loro-repo-storage"
 version = "0.3.0"
-source = "git+https://github.com/loro-dev/loro-repo?rev=1b75abe7fd9b0e589057c12aae737845e08828d0#1b75abe7fd9b0e589057c12aae737845e08828d0"
+source = "git+https://github.com/loro-dev/loro-repo?rev=664e3b2eebb2e3d686fb5c91c7037e3723abc206#664e3b2eebb2e3d686fb5c91c7037e3723abc206"
 dependencies = [
  "chacha20poly1305 0.11.0",
  "getrandom 0.3.4",
@@ -3298,7 +3298,7 @@ dependencies = [
 [[package]]
 name = "loro-repo-types"
 version = "0.3.0"
-source = "git+https://github.com/loro-dev/loro-repo?rev=1b75abe7fd9b0e589057c12aae737845e08828d0#1b75abe7fd9b0e589057c12aae737845e08828d0"
+source = "git+https://github.com/loro-dev/loro-repo?rev=664e3b2eebb2e3d686fb5c91c7037e3723abc206#664e3b2eebb2e3d686fb5c91c7037e3723abc206"
 dependencies = [
  "loro-json-patch",
  "loro-repo-ports",

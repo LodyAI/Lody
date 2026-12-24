@@ -26,7 +26,7 @@ use lody_ports::{
 };
 use loro_repo_client::loro_repo_types::{
     BlockedDirection, ProtectFailureKind, RemoteHealthState, RepoError, RoomKey, RoomKind,
-    RoostQuery, WireValue,
+    RoomUploadFailureKind, RoostQuery, WireValue,
 };
 use loro_repo_client::{ClientError, Namespace, Observed, ReadMode, RoostHandle};
 use serde::Deserialize;
@@ -1583,7 +1583,13 @@ async fn handle_sync_state(
             }
             return Ok(json!({ "source": "streams", "phase": "retrying" }));
         }
-        if status.health == RemoteHealthState::WriteDenied {
+        let upload_failure = status
+            .upload_failures
+            .iter()
+            .find(|f| f.room.kind == RoomKind::RoostStream && f.room.id == stream_id);
+        if status.health == RemoteHealthState::WriteDenied
+            || upload_failure.is_some_and(|f| f.kind == RoomUploadFailureKind::Forbidden)
+        {
             return Ok(json!({
                 "source": "streams",
                 "phase": "refused",
@@ -1591,11 +1597,13 @@ async fn handle_sync_state(
                 "writeBlocked": true,
             }));
         }
-        if matches!(
-            status.health,
-            RemoteHealthState::AuthRequired | RemoteHealthState::Retrying
-        ) || (status.health == RemoteHealthState::ProtectionBlocked
-            && status.blocked_rooms.is_empty())
+        if upload_failure.is_some()
+            || matches!(
+                status.health,
+                RemoteHealthState::AuthRequired | RemoteHealthState::Retrying
+            )
+            || (status.health == RemoteHealthState::ProtectionBlocked
+                && status.blocked_rooms.is_empty())
         {
             return Ok(json!({ "source": "streams", "phase": "retrying" }));
         }
