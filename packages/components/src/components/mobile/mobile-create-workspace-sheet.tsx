@@ -13,6 +13,7 @@ import {
   createPreparedE2eeWorkspace,
   deleteSavedE2eeCreation,
   E2eeCreationDeleteError,
+  e2eeCreateRefusalMessageKey,
   e2eeCreateRefusalReasonKey,
   e2eeCreationAvailability,
   e2eeCreationErrorCode,
@@ -372,7 +373,7 @@ export function MobileCreateWorkspaceSheet({
           : isLocalStorageFailure(err)
             ? t(localStorageFailureKey('create'))
             : refusalReason
-              ? t('e2ee.create.requestRemoved', { code: refusalReason })
+              ? t(e2eeCreateRefusalMessageKey(e2eeCreationErrorCode(err)), { code: refusalReason })
               : t('e2ee.create.failed');
   };
 

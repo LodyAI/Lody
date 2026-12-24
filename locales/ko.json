@@ -461,6 +461,7 @@
   "e2ee.create.deleteConfirmAction": "요청 삭제",
   "e2ee.create.deleteFailed": "이 요청의 서버 결과를 확인할 수 없어 아무것도 삭제되지 않았습니다. 요청은 유지되며, 나중에 다시 시도하세요.",
   "e2ee.create.deleteWorkspaceFailed": "이 요청으로 이미 워크스페이스가 생성되었으나 해당 워크스페이스를 삭제할 수 없었습니다. 요청은 유지됩니다. 다시 시도하거나 해당 워크스페이스의 설정에서 삭제하세요.",
+  "e2ee.create.refused": "워크스페이스를 만들 수 없습니다: {{code}}.",
   "e2ee.create.requestRemoved": "워크스페이스를 만들 수 없습니다({{code}}). 다른 이름이나 핸들로 시도하세요.",
   "settings.beta.e2eeWorkspace": "암호화된 워크스페이스 생성",
   "settings.beta.e2eeWorkspaceHelper": "기기 신원과 서명된 권한 기록을 갖춘 워크스페이스를 만듭니다. 기존 워크스페이스는 변경되지 않습니다.",

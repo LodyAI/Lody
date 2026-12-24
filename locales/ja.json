@@ -461,6 +461,7 @@
   "e2ee.create.deleteConfirmAction": "リクエストを削除",
   "e2ee.create.deleteFailed": "このリクエストのサーバー上の処理結果を確認できなかったため、何も削除されませんでした。リクエストは保持されています。後でもう一度お試しください。",
   "e2ee.create.deleteWorkspaceFailed": "このリクエストではすでにワークスペースが作成されていましたが、そのワークスペースを削除できませんでした。リクエストは保持されています。もう一度お試しいただくか、ワークスペースの設定から削除してください。",
+  "e2ee.create.refused": "ワークスペースを作成できませんでした：{{code}}。",
   "e2ee.create.requestRemoved": "ワークスペースを作成できませんでした（{{code}}）。別の名前またはハンドルをお試しください。",
   "settings.beta.e2eeWorkspace": "暗号化ワークスペースの作成",
   "settings.beta.e2eeWorkspaceHelper": "デバイス ID と署名付き権限履歴を備えたワークスペースを作成します。既存のワークスペースには影響しません。",

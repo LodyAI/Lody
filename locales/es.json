@@ -461,6 +461,7 @@
   "e2ee.create.deleteConfirmAction": "Eliminar solicitud",
   "e2ee.create.deleteFailed": "No se pudo confirmar el resultado de esta solicitud en el servidor, por lo que no se eliminó nada. La solicitud se conserva; inténtalo de nuevo más tarde.",
   "e2ee.create.deleteWorkspaceFailed": "Esta solicitud ya había creado un espacio de trabajo y ese espacio de trabajo no se pudo eliminar. La solicitud se conserva; inténtalo de nuevo o elimina el espacio de trabajo desde su configuración.",
+  "e2ee.create.refused": "No se pudo crear el espacio: {{code}}.",
   "e2ee.create.requestRemoved": "No se pudo crear el espacio ({{code}}). Prueba con otro nombre o identificador.",
   "settings.beta.e2eeWorkspace": "Creación de espacios de trabajo cifrados",
   "settings.beta.e2eeWorkspaceHelper": "Crea un espacio de trabajo con una identidad de dispositivo e historial de permisos firmado. Los espacios de trabajo existentes no cambian.",

@@ -43,6 +43,15 @@ export function e2eeCreateRefusalReasonKey(
   return KNOWN_E2EE_CREATE_REFUSAL_CODES.has(refusalCode) ? key : undefined;
 }
 
+const NAME_REFUSALS = new Set(['workspace_slug_taken', 'workspace_slug_unavailable']);
+
+/** The sentence around a refusal reason. Only a taken handle suggests another name. */
+export function e2eeCreateRefusalMessageKey(refusalCode: string | undefined): string {
+  return refusalCode && NAME_REFUSALS.has(refusalCode)
+    ? 'e2ee.create.requestRemoved'
+    : 'e2ee.create.refused';
+}
+
 /** The server error code of a Convex error, if any. */
 export function e2eeCreationErrorCode(error: unknown): string | undefined {
   if (typeof error !== 'object' || error === null || !('data' in error)) return undefined;

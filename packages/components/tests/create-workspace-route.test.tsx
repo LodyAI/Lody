@@ -384,7 +384,8 @@ describe('moving a local workspace', () => {
       await submit();
       expect(fixture.checkout).not.toHaveBeenCalled();
       expect(fixture.moves).toEqual([]);
-      expect(container!.textContent).toContain('e2ee.create');
+      // Another name would not help, so the message must not suggest one.
+      expect(container!.textContent).toContain('e2ee.create.refused');
       expect(Object.keys(localStorage)).toEqual([]);
     });
   });

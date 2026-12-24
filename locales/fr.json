@@ -461,6 +461,7 @@
   "e2ee.create.deleteConfirmAction": "Supprimer la demande",
   "e2ee.create.deleteFailed": "Le résultat de cette demande sur le serveur n’a pas pu être confirmé, rien n’a donc été supprimé. La demande est conservée ; réessayez plus tard.",
   "e2ee.create.deleteWorkspaceFailed": "Cette demande avait déjà créé un espace de travail, mais celui-ci n’a pas pu être supprimé. La demande est conservée ; réessayez ou supprimez l’espace de travail depuis ses paramètres.",
+  "e2ee.create.refused": "Impossible de créer l’espace : {{code}}.",
   "e2ee.create.requestRemoved": "Impossible de créer l’espace ({{code}}). Essayez un autre nom ou identifiant.",
   "settings.beta.e2eeWorkspace": "Création d’espace de travail chiffré",
   "settings.beta.e2eeWorkspaceHelper": "Créez un espace de travail doté d’une identité d’appareil et d’un historique des permissions signé. Les espaces de travail existants restent inchangés.",
