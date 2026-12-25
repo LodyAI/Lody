@@ -1591,6 +1591,13 @@ export function RuntimeProvider({ children }: { children: ReactNode }) {
           workspaceSlug,
           workspaceId: effectiveWorkspaceId,
           apiBaseUrl: API_BASE_URL,
+          getWorkspaceRole: () => {
+            const workspacesState = platform.workspaces?.state.get();
+            if (workspacesState?.status !== 'ready') return null;
+            return (
+              workspacesState.workspaces.find((ws) => ws.id === effectiveWorkspaceId)?.role ?? null
+            );
+          },
           ...(!isLocalPlatform &&
           !encryptedAccess &&
           platform.capabilities.has('teamSharing') &&

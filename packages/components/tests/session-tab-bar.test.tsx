@@ -297,6 +297,71 @@ describe('session-tab-bar', () => {
         drafts: [existing],
       });
     });
+
+    it('remounts the tab strip and clears rename and pointer-armed geometry across root session switches', async () => {
+      const otherParent: SessionMeta = {
+        ...parentSession,
+        id: 'session-other' as SessionId,
+        title: 'Other solo session',
+      };
+      const store = createStore();
+      const renderFor = async (parent: SessionMeta, children: SessionMeta[]) => {
+        await act(async () => {
+          root.render(
+            <Provider store={store}>
+              <Tooltip.Provider>
+                <FocusScope id={WORKSPACE_FOCUS_SCOPES.sessionConversation}>
+                  <SessionTabBar
+                    variant="session"
+                    parentSession={parent}
+                    childSessions={children}
+                    draftTabs={[]}
+                    archivedChildSessions={[]}
+                    activeTabSessionId={parent.id}
+                    onTabSelect={vi.fn()}
+                    onTabRename={vi.fn()}
+                    onNewTab={vi.fn()}
+                    onTabClose={vi.fn()}
+                  />
+                </FocusScope>
+              </Tooltip.Provider>
+            </Provider>
+          );
+        });
+      };
+
+      await renderFor(parentSession, [childSession]);
+      const beforeStrip = container.querySelector<HTMLElement>('[data-adaptive-tab-strip]')!;
+      const beforeParentTab = container.querySelector<HTMLElement>('#session-tab-session-parent')!;
+      const viewport = container.querySelector<HTMLElement>('[data-adaptive-tab-strip-viewport]')!;
+
+      // Arm rapid-close geometry capture and enter inline rename on session A.
+      await act(async () => {
+        viewport.dispatchEvent(new TestPointerEvent('pointerdown', { bubbles: true }));
+        beforeParentTab.dispatchEvent(new MouseEvent('dblclick', { bubbles: true }));
+      });
+      expect(container.querySelector('input')).not.toBeNull();
+
+      // Switch root session to a solo session without unmounting SessionTabBar.
+      await renderFor(otherParent, []);
+      const afterStrip = container.querySelector<HTMLElement>('[data-adaptive-tab-strip]')!;
+      const afterParentTab = container.querySelector<HTMLElement>('#session-tab-session-other')!;
+      const afterItem = container.querySelector<HTMLElement>('[data-adaptive-tab-strip-item]')!;
+
+      expect(afterStrip).not.toBe(beforeStrip);
+      expect(afterParentTab).not.toBe(beforeParentTab);
+      expect(container.querySelector('input')).toBeNull();
+      expect(afterItem.style.width).toBe('');
+      expect(afterItem.style.flex).toBe('1 1 0px');
+
+      // Switching back to session A must keep the canceled rename cleared and never steal focus.
+      const externalButton = document.createElement('button');
+      container.appendChild(externalButton);
+      externalButton.focus();
+      await renderFor(parentSession, [childSession]);
+      expect(container.querySelector('input')).toBeNull();
+      expect(document.activeElement).toBe(externalButton);
+    });
   });
 });
 

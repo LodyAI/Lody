@@ -481,7 +481,7 @@ it.each(['Archive', 'Restore', 'Delete', 'Pin'])(
   }
 );
 
-it('desktop archive leaves history-only sessions and children intact when permanent delete is invoked', async () => {
+it('desktop archive offers no permanent delete for a history-only session of another member', async () => {
   const repo = await LoroRepo.create({});
   const meta = {
     id: 'archived-private' as SessionId,
@@ -512,12 +512,7 @@ it('desktop archive leaves history-only sessions and children intact when perman
       });
     }, 'archive');
     expect(container.textContent).toContain('Synthetic archived history');
-    const remove = container.querySelector<HTMLButtonElement>(
-      'button[aria-label="Delete permanently"]'
-    );
-    expect(remove).not.toBeNull();
-    await act(async () => remove!.click());
-    expect(document.querySelector('[role="alertdialog"]')).toBeNull();
+    expect(container.querySelector('button[aria-label="Delete permanently"]')).toBeNull();
     for (const original of [meta, child])
       expect((await repo.getDocMeta(getSessionRoomId(original.id)))?.meta).toEqual(original);
   } finally {

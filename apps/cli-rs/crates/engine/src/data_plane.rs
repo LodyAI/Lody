@@ -1021,6 +1021,19 @@ impl DataPlaneSyncPort for LoroEngineHub {
         ))
     }
 
+    fn remote_room_receive_confirmed(
+        &self,
+        workspace_id: &WorkspaceId,
+        remote_id: &str,
+        room: &DataPlaneRoom,
+    ) -> bool {
+        self.engine().room_receive_confirmed(
+            &workspace_id.0,
+            remote_id,
+            &room_key_for(workspace_id, room),
+        )
+    }
+
     fn remote_room_connection_sync_status(
         &self,
         workspace_id: &WorkspaceId,
@@ -2007,7 +2020,11 @@ impl DataPlaneSyncPort for LoroEngineHub {
         session_id: &str,
         fields: &BTreeMap<String, Value>,
     ) -> PortResult<()> {
-        let session_room = RoomKey::doc(format!("session-{session_id}"));
+        let room_id = format!("session-{session_id}");
+        if crate::session_loro::is_meta_doc_deleted(self, workspace_id, &room_id)? {
+            return Err(PortError::session_deleted(session_id));
+        }
+        let session_room = RoomKey::doc(room_id);
         self.ensure_room(workspace_id, &session_room, BTreeMap::new())?;
         if let Some(existing) = self.read_session_meta_fields_map(workspace_id, session_id)?
             && (existing.contains_key("createdAt") || existing.contains_key("latestUserMsgId"))

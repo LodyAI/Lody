@@ -82,6 +82,7 @@ import {
   getServerNow,
   normalizeUnreadMessageAt,
   statusViewActivityAt,
+  statusViewFollowers,
   statusViewPinnedIds,
   type StatusViewCommand,
   type StatusViewLayoutInput,
@@ -148,7 +149,6 @@ const appStyles = stylex.create({
     backgroundColor: 'transparent',
   },
   rowNormalPadding: { paddingBlock: themeSpace[1] },
-  rowMetaPadding: { paddingBlock: themeSpace[1.5] },
   rowInk: { color: themeColors.sidebarRowForeground },
   rowHover: {
     backgroundColor: {
@@ -280,25 +280,6 @@ const appStyles = stylex.create({
     fontFamily: 'var(--font-mono)',
     fontVariantLigatures: 'var(--lody-font-ligatures, contextual)',
   },
-  showMore: {
-    display: 'flex',
-    height: '30px',
-    userSelect: 'none',
-    alignItems: 'center',
-    gap: themeSpace[2],
-    borderRadius: themeRadius.md,
-    paddingInline: themeSpace[2],
-    textAlign: 'left',
-    color: {
-      default: 'hsl(var(--sidebar-foreground-muted) / 0.8)',
-      ':hover': themeColors.sidebarHoverForeground,
-    },
-    backgroundColor: { default: null, ':hover': themeColors.sidebarHover },
-    transitionProperty:
-      'color, background-color, border-color, outline-color, text-decoration-color, fill, stroke',
-    transitionDuration: themeDuration[150],
-    transitionTimingFunction: themeEasing['in-out'],
-  },
   sortable: { width: '100%', marginBottom: { default: themeSpace[0.5], ':last-child': 0 } },
   headerActions: { display: 'flex', alignItems: 'center', gap: themeSpace[1] },
   sectionLabel: { display: 'inline-flex', minWidth: 0, alignItems: 'center', gap: themeSpace[1.5] },
@@ -315,17 +296,6 @@ const appStyles = stylex.create({
   shellFill: { width: '100%', height: '100%' },
   desktopFill: { backgroundColor: themeColors.sidebar },
   electronShell: { zIndex: 20 },
-  /**
-   * The focus state these controls had before the migration. The hover
-   * actions carried `focus-visible:ring-2 focus-visible:ring-ring/60` and the
-   * group's "show more" row carried
-   * `focus-visible:ring-2 focus-visible:ring-sidebar-ring/40`. Each of them
-   * declared a full box-shadow in the utilities layer, which erased the app's
-   * global inset focus ring, and the app forces Tailwind's own ring
-   * transparent — so the focused control painted NO focus indicator of its
-   * own. Keep that: no resting shadow, and no focus shadow.
-   */
-  noFocusRing: { boxShadow: { default: null, ':focus-visible': 'none' } },
   glyph16: { width: themeSpace[4], height: themeSpace[4] },
   /** A title the row owns: one clipped line, regular weight. */
   titleText: {
@@ -337,13 +307,6 @@ const appStyles = stylex.create({
   glyph12: { width: themeSpace[3], height: themeSpace[3] },
   waitingGlyph: { flexShrink: 0 },
   glyph14: { width: themeSpace[3.5], height: themeSpace[3.5] },
-  glyphBox16: {
-    display: 'flex',
-    width: themeSpace[4],
-    height: themeSpace[4],
-    alignItems: 'center',
-    justifyContent: 'center',
-  },
   /** A muted glyph that never changes colour. */
   mutedGlyph12: {
     width: themeSpace[3],
@@ -409,9 +372,11 @@ import { prTargetToSearchParams } from '@/components/sessions/pr-tab-target';
 import { getSiteLocalizedUrl } from '@/lib/lody-urls';
 import { getCachedWorkspaceName } from '@/lib/local-storage-cache';
 import {
+  hiddenSidebarNavItemsAtom,
   languageAtom,
   ONLY_CHATS_KEY,
   sessionSidebarCodeChangesOnlyAtom,
+  setSidebarNavItemVisibility,
   sidebarCollapsedOpenedBySessionsAtom,
   toggleSidebarCollapsedOpenedBySessionAtom,
   sidebarRevealedRowsAtom,
@@ -419,6 +384,7 @@ import {
   userAtom,
   WORKSPACE_FOCUS_SCOPES,
   botModeFeatureEnabledAtom,
+  type CustomizableSidebarNavItem,
 } from '@/atoms';
 import {
   activeWorkspaceRuntimeAtom,
@@ -608,6 +574,7 @@ import {
   SidebarRowArchiveButton,
   SidebarRowEndSlot,
   SidebarSectionHeader,
+  SidebarShowMoreButton,
   SIDEBAR_STICKY_SECTION_HEADER_CLASS,
   SIDEBAR_STICKY_SUBSECTION_HEADER_CLASS,
   SidebarGroupActivityMark,
@@ -716,6 +683,20 @@ const SIDEBAR_RELATIVE_TIME_REFRESH_MS = 30_000;
 // metadata. Rows that the layout placed elsewhere must not offer Unpin.
 function withoutSectionFlag<T extends { isPinned?: boolean }>(row: T): T {
   return row.isPinned ? { ...row, isPinned: false } : row;
+}
+
+const followingRows = new WeakMap<object, object>();
+/**
+ * A row as its parent places it: without the pin and Later its own metadata may
+ * still hold. One object per source row, so memoized rows keep their identity.
+ */
+function followingRow<T extends { isPinned?: boolean; followsParent?: boolean }>(row: T): T {
+  const known = followingRows.get(row);
+  if (known) return known as T;
+  const following: T = { ...row, isPinned: false, followsParent: true };
+  if ('snoozedUntil' in following) Object.assign(following, { snoozedUntil: null });
+  followingRows.set(row, following);
+  return following;
 }
 
 const getSessionListRowId = (row: SessionListRow) => row.sessionId;
@@ -827,6 +808,8 @@ type LocalProjectSessionItemProps = {
   foldedChildrenActivity?: SidebarGroupActivity | null;
   onTogglePinned?: (sessionId: string, nextPinned: boolean) => void;
   pinSectionMenu?: SidebarPinSectionMenu;
+  /** Its parent places it: no Pin of its own. */
+  followsParent?: boolean;
   onCopyUrl?: (sessionId: string) => void;
   onShareWithTeam?: (sessionId: string) => void;
   /**
@@ -871,6 +854,7 @@ const LocalProjectSessionItem = memo(function LocalProjectSessionItem({
   foldedChildrenActivity,
   onTogglePinned,
   pinSectionMenu,
+  followsParent = false,
   onCopyUrl,
   onShareWithTeam,
   openerSessionId,
@@ -910,9 +894,7 @@ const LocalProjectSessionItem = memo(function LocalProjectSessionItem({
           tallOpener: followsOpener && followsTallOpener,
         }
       : baseOpenedByTree;
-  const lineBoxClassName = showMetaLine
-    ? cn(stylex.props(appStyles.lineBox).className, SIDEBAR_ROW_LINE_CLASS)
-    : stylex.props(appStyles.contents).className;
+  const lineBoxClassName = cn(stylex.props(appStyles.lineBox).className, SIDEBAR_ROW_LINE_CLASS);
   const readOnly = sharing?.access === 'read';
   const showInlineArchive = !isMobile && !readOnly;
   const showWorktreeIcon = session.isWorktree === true;
@@ -928,8 +910,9 @@ const LocalProjectSessionItem = memo(function LocalProjectSessionItem({
   const openParentPicker = useOpenParentConversationPicker();
   const canRename = !readOnly && typeof onRename === 'function';
   const canSetParent = !readOnly && typeof onSetParentConversation === 'function';
-  const canTogglePinned = typeof onTogglePinned === 'function';
+  const canTogglePinned = !followsParent && typeof onTogglePinned === 'function';
   const canMoveToSection =
+    !followsParent &&
     Boolean(pinSectionMenu) &&
     (!readOnly || (session.snoozedUntil == null && session.settledAt == null));
   const canCopyUrl = typeof onCopyUrl === 'function';
@@ -1000,15 +983,17 @@ const LocalProjectSessionItem = memo(function LocalProjectSessionItem({
       data-menu-open={rowMenuOpen ? '' : undefined}
       // Drag a conversation onto a chat surface to mention it there.
       draggable
-      onDragStart={(event) => startSessionMentionDrag(event, { sessionId: session.id, title })}
+      onDragStart={(event) =>
+        startSessionMentionDrag(event, { sessionId: session.id, title, placeable: !followsParent })
+      }
       className={cn(
         'group',
         stylex.props(
           appStyles.rowBox,
-          showMetaLine ? appStyles.rowMetaPadding : appStyles.rowNormalPadding,
-          appStyles.rowInk,
+          sidebarSurface.row,
+          showMetaLine ? sidebarSurface.tall : sidebarSurface.snug,
           !showSelectedState && !isMobile && appStyles.rowHover,
-          showSelectedState && appStyles.rowSelected
+          showSelectedState && sidebarSurface.selected
         ).className
       )}
       onClick={(event) => {
@@ -1035,7 +1020,11 @@ const LocalProjectSessionItem = memo(function LocalProjectSessionItem({
         </div>
         <div {...stylex.props(showMetaLine ? appStyles.titleColumn : appStyles.contents)}>
           <div
-            className={cn(SIDEBAR_ROW_TEXT_CLASS, stylex.props(appStyles.titleContent).className)}
+            className={cn(
+              SIDEBAR_ROW_LINE_CLASS,
+              SIDEBAR_ROW_TEXT_CLASS,
+              stylex.props(appStyles.titleContent).className
+            )}
             // Double-click to rename is scoped to the title only, so it can't be
             // triggered by double-clicking the Archive confirm button.
             onDoubleClick={(event) => {
@@ -1398,6 +1387,8 @@ export type LocalProjectItemProps = {
   ) => void | Promise<void>;
   onToggleSessionPinned?: (sessionId: string, nextPinned: boolean) => void;
   pinSectionMenu?: SidebarPinSectionMenu;
+  /** Conversations their parent places; they offer no Pin of their own. */
+  followingSessionIds?: ReadonlySet<string>;
   onCopySessionUrl?: (sessionId: string) => void;
   onShareSessionWithTeam?: (sessionId: string) => void;
   sessionSharingById?: ReadonlyMap<string, SessionSharingState>;
@@ -1500,6 +1491,7 @@ export const LocalProjectItem = memo(function LocalProjectItem({
   onSetSessionParentConversation,
   onToggleSessionPinned,
   pinSectionMenu,
+  followingSessionIds,
   onCopySessionUrl,
   onShareSessionWithTeam,
   sessionSharingById = EMPTY_SESSION_SHARING_BY_ID,
@@ -1969,6 +1961,7 @@ export const LocalProjectItem = memo(function LocalProjectItem({
                   onRename={onRenameSession}
                   onSetParentConversation={onSetSessionParentConversation}
                   currentParentId={resolveSidebarLogicalParentRowId(session, parentLookup)}
+                  followsParent={followingSessionIds?.has(session.id) === true}
                   onTogglePinned={onToggleSessionPinned}
                   pinSectionMenu={pinSectionMenu}
                   onCopyUrl={onCopySessionUrl}
@@ -1995,36 +1988,24 @@ export const LocalProjectItem = memo(function LocalProjectItem({
             );
           })}
           {canRevealRows && hasMoreRows ? (
-            <button
-              type="button"
+            <SidebarShowMoreButton
               data-id={`show-more:${groupKey}`}
               data-scope-item="row"
               data-sidebar-show-more={groupKey}
-              className={cn(
-                // Same 30px pitch as a conversation row (py-1 + 1px borders + 20px line).
-                SIDEBAR_CAPTION_TEXT_CLASS,
-                stylex.props(appStyles.showMore, appStyles.noFocusRing).className
-              )}
-              aria-label={showMoreLabel}
+              label={showMoreLabel}
+              isMobile={isMobile}
               onClick={() => onShowMore(groupKey)}
-            >
-              <span {...stylex.props(appStyles.glyphBox16)} aria-hidden="true" />
-              <span>{showMoreLabel}</span>
-            </button>
+            />
           ) : null}
           {canRevealRows && revealedRows > 0 ? (
-            <button
-              type="button"
+            <SidebarShowMoreButton
               data-id={`show-less:${groupKey}`}
               data-scope-item="row"
               data-sidebar-show-less={groupKey}
-              className={cn(SIDEBAR_CAPTION_TEXT_CLASS, stylex.props(appStyles.showMore).className)}
-              aria-label={showLessLabel}
+              label={showLessLabel}
+              isMobile={isMobile}
               onClick={() => onShowLess(groupKey)}
-            >
-              <span {...stylex.props(appStyles.glyphBox16)} aria-hidden="true" />
-              <span>{showLessLabel}</span>
-            </button>
+            />
           ) : null}
         </div>
       ) : null}
@@ -2896,6 +2877,40 @@ export function LoroAppSidebar({
   );
 
   const botModeEnabled = useAtomValue(botModeFeatureEnabledAtom);
+  const [hiddenSidebarNavItems, setHiddenSidebarNavItems] = useAtom(hiddenSidebarNavItemsAtom);
+
+  const handleHideSidebarNavItem = useCallback(
+    (item: CustomizableSidebarNavItem) => {
+      setHiddenSidebarNavItems(
+        setSidebarNavItemVisibility(store.get(hiddenSidebarNavItemsAtom), item, false)
+      );
+      const label =
+        item === 'bot'
+          ? t('bot.nav', 'Bot')
+          : item === 'today'
+            ? t('today.nav', 'Today')
+            : item === 'prs'
+              ? t('prs.nav', 'Pull Requests')
+              : t('schedules.title', 'Schedules');
+      toast(t('sidebar.nav.hiddenToast', '{{label}} hidden from sidebar', { label }), {
+        id: `sidebar-nav-hide:${item}`,
+        action: {
+          label: t('common.undo', 'Undo'),
+          onClick: () => {
+            setHiddenSidebarNavItems(
+              setSidebarNavItemVisibility(store.get(hiddenSidebarNavItemsAtom), item, true)
+            );
+          },
+        },
+      });
+    },
+    [setHiddenSidebarNavItems, store, t]
+  );
+
+  const handleCustomizeSidebarNav = useCallback(() => {
+    closeMobileDrawer();
+    openSettings('preferences');
+  }, [closeMobileDrawer, openSettings]);
 
   const handleOpenProjectSettings = useCallback(
     (machineId: MachineId, localProjectId: string) => {
@@ -3701,9 +3716,22 @@ export function LoroAppSidebar({
     () => statusViewPinnedIds(statusViewSessions, statusViewInput),
     [statusViewSessions, statusViewInput]
   );
+  // Keyed by content: the input is rebuilt on every row update.
+  const followingKey = useMemo(
+    () =>
+      JSON.stringify([...statusViewFollowers(statusViewSessions, statusClockMs).following].sort()),
+    [statusViewSessions, statusClockMs]
+  );
+  const followingSessionIds = useMemo<ReadonlySet<string>>(
+    () => new Set(JSON.parse(followingKey) as string[]),
+    [followingKey]
+  );
   const pinnedItems = useMemo(
-    () => sortUpdatedItems(allSidebarItems.filter((item) => pinnedSessionIds.has(item.id))),
-    [allSidebarItems, pinnedSessionIds]
+    () =>
+      sortUpdatedItems(allSidebarItems.filter((item) => pinnedSessionIds.has(item.id))).map(
+        (item) => (followingSessionIds.has(item.id) ? followingRow(item) : item)
+      ),
+    [allSidebarItems, followingSessionIds, pinnedSessionIds]
   );
   const statusLayout = useMemo(() => buildStatusViewLayout(statusViewInput), [statusViewInput]);
   const statusNextChangeAt = statusLayout.nextChangeAt;
@@ -3725,7 +3753,7 @@ export function LoroAppSidebar({
         name: entry.name ?? '',
         items: flattenStatusViewRows(entry.rows).flatMap((row) => {
           const item = sidebarItemById.get(row.id);
-          return item ? [item] : [];
+          return item ? [row.followsParent ? followingRow(item) : item] : [];
         }),
       })),
     [statusLayout, sidebarItemById]
@@ -3778,13 +3806,7 @@ export function LoroAppSidebar({
           type: 'move',
           sessionId: itemId,
           to: { area: 'pinned', sectionId },
-          beforeId: pinnedDropBeforeId(
-            statusLayoutRef.current,
-            statusViewInputRef.current.sessions,
-            sectionId,
-            itemId,
-            toIndex
-          ),
+          beforeId: pinnedDropBeforeId(statusLayoutRef.current, sectionId, itemId, toIndex),
         }).catch(reportStatusViewError);
       },
       onMoveSection: (sectionId, toIndex) => {
@@ -3916,8 +3938,13 @@ export function LoroAppSidebar({
   ]);
 
   const updatedItems = useMemo(
-    () => allSidebarItems.filter((item) => !pinnedSessionIds.has(item.id)).map(withoutSectionFlag),
-    [allSidebarItems, pinnedSessionIds]
+    () =>
+      allSidebarItems
+        .filter((item) => !pinnedSessionIds.has(item.id))
+        .map((item) =>
+          followingSessionIds.has(item.id) ? followingRow(item) : withoutSectionFlag(item)
+        ),
+    [allSidebarItems, followingSessionIds, pinnedSessionIds]
   );
 
   // Every organize mode renders the layout's tiers: the Status view as is, the
@@ -3927,8 +3954,14 @@ export function LoroAppSidebar({
       focus: statusLayout.focus,
       later: statusLayout.later,
       settled: statusLayout.settled,
+      placeholderParents: new Map(
+        statusLayout.settled.flatMap(({ placeholderParentId }) => {
+          const parent = placeholderParentId ? sidebarItemById.get(placeholderParentId) : undefined;
+          return parent ? [[parent.id, parent] as const] : [];
+        })
+      ),
     }),
-    [statusLayout]
+    [statusLayout, sidebarItemById]
   );
   const settledRows = useMemo(() => flattenStatusViewRows(statusLayout.settled), [statusLayout]);
   const archivableSettledIds = useLatestRef(
@@ -4008,22 +4041,28 @@ export function LoroAppSidebar({
     () =>
       projectGroupTasks
         .filter((task) => !workspaceExcludedIds.has(task.sessionId))
-        .map(withoutSectionFlag),
-    [projectGroupTasks, workspaceExcludedIds]
+        .map((task) =>
+          followingSessionIds.has(task.sessionId) ? followingRow(task) : withoutSectionFlag(task)
+        ),
+    [projectGroupTasks, followingSessionIds, workspaceExcludedIds]
   );
   const naturalWorkspaceChatSessions = useMemo(
     () =>
       chatSessions
         .filter((task) => !workspaceExcludedIds.has(task.sessionId))
-        .map(withoutSectionFlag),
-    [chatSessions, workspaceExcludedIds]
+        .map((task) =>
+          followingSessionIds.has(task.sessionId) ? followingRow(task) : withoutSectionFlag(task)
+        ),
+    [chatSessions, followingSessionIds, workspaceExcludedIds]
   );
   const naturalWorkspaceRepoSessions = useMemo(
     () =>
       repoSessions
         .filter((task) => !workspaceExcludedIds.has(task.sessionId))
-        .map(withoutSectionFlag),
-    [repoSessions, workspaceExcludedIds]
+        .map((task) =>
+          followingSessionIds.has(task.sessionId) ? followingRow(task) : withoutSectionFlag(task)
+        ),
+    [repoSessions, followingSessionIds, workspaceExcludedIds]
   );
   const naturalWorkspaceLocalProjectSessionsByKey = useMemo(() => {
     const map = new Map<string, SessionMeta[]>();
@@ -4391,6 +4430,7 @@ export function LoroAppSidebar({
   );
   const {
     primaryBot,
+    primaryBotAvatarUrl,
     primaryBotBadgeCount: botBadgeCount,
     specialistBots,
     specialistBotItems,
@@ -4968,6 +5008,7 @@ export function LoroAppSidebar({
                               onSetSessionParentConversation={handleSetSessionParentConversation}
                               onToggleSessionPinned={handleTogglePinSession}
                               pinSectionMenu={workspacePinSectionMenu}
+                              followingSessionIds={followingSessionIds}
                               onCopySessionUrl={handleCopySessionUrl}
                               onShareSessionWithTeam={handleRequestShareSession}
                               sessionSharingById={sidebarRowSharingById}
@@ -5678,7 +5719,7 @@ export function LoroAppSidebar({
         }
         botBadge={botBadgeCount}
         botName={primaryBot?.name ?? null}
-        botAvatarUrl={primaryBot?.avatarUrl ?? null}
+        botAvatarUrl={primaryBotAvatarUrl}
         hasBot={Boolean(primaryBot)}
         specialistBotsSlot={
           botModeEnabled ? (
@@ -5800,6 +5841,9 @@ export function LoroAppSidebar({
             params: { workspaceName: workspaceSlug },
           });
         }}
+        hiddenNavItems={hiddenSidebarNavItems}
+        onHideNavItem={handleHideSidebarNavItem}
+        onCustomizeSidebarNav={handleCustomizeSidebarNav}
         onDocsClicked={handleDocsClicked}
         onGithubClicked={handleGithubClicked}
         onJoinCommunityClicked={handleJoinCommunityClicked}

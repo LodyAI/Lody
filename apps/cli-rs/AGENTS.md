@@ -18,6 +18,7 @@ Root `AGENTS.md` and [`specs/rust-cli-daemon-architecture.md`](../../specs/rust-
 - Interrupt & Send binds the observed assistant before admitting a follow-up. Cancel only after admission with `pauseInbox: false`. Keep ordinary queue IDs stable and reissue paused drafts under fresh IDs.
 - Cross-machine MCP writes the follow-up to the shared queue first. Only the initial submission may publish a matching cancelRequest and lastCanceledTurn after successful sync, and only on machines supporting sessionCancelPolicy. Recovery never targets a later turn. An interrupt_requested receipt confirms publication, not completion.
 - `SessionId` values are globally unique across workspaces; do not add extra path nesting, disambiguation queries, or tests assuming two workspaces share the same `SessionId`.
+- Keep `lody_ports::SessionImageMime` in parity with `@lody/shared` `image-sniff.ts` (allowed raster magic bytes, non-image/disallowed-raster rejection, non-ASCII-safe Base64 prefix decode, and unrecognized-byte hint fallback); `SESSION_IMAGE_PROMPT_MAX_RAW_BYTES` (`3.75 MiB` raw / `5 MiB` Base64) matches the client composer budget while Rust ingestion retains the `5 MiB` raw cap.
 
 Ordinary remote Code Collab saves require encrypted parameters and explicit machine-owner write grants. Exclude file contents from public Session envelopes. E2EE saves require journaled owner-signed Feature RPCs. Reauthorize replays.
 

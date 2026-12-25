@@ -14,7 +14,6 @@ import {
   type MemoryBinding,
   type WorkspaceBot,
 } from '@lody/shared';
-import { useWorkspaceBotActions } from '@/hooks/use-workspace-bots-catalog';
 import { Button } from '@lody/ui/button';
 import { Dialog } from '@lody/ui/dialog';
 import { Input } from '@lody/ui/input';
@@ -54,10 +53,19 @@ import { useOnlineMachines } from '@/hooks/use-online-machines';
 import { useProjectSkills } from '@/hooks/use-project-skills';
 import { useSessionActions } from '@/hooks/use-session-actions';
 import { useVisibleMachineMetas } from '@/hooks/use-visible-machine-metas';
-import { useWorkspaceCatalog } from '@/hooks/use-workspace-catalog';
+import { useWorkspaceCatalogSelector } from '@/hooks/use-workspace-catalog';
+import {
+  resolveBotAvatarUrl,
+  useWorkspaceBotActions,
+  useWorkspaceBotsCatalog,
+} from '@/hooks/use-workspace-bots-catalog';
 import { useWorkspaceLocalAccountId } from '@/lib/e2ee-account';
 import { runConfirmedAction } from '@/lib/run-confirmed-action';
 import { toast } from '@/lib/toast';
+import {
+  deleteWorkspaceBotAvatar,
+  writeWorkspaceBotAvatar,
+} from '@/lib/workspace-catalog-write';
 import {
   BotAvatarPicker,
   BotMachineAgentPicker,
@@ -68,7 +76,11 @@ import {
   buildBotMachineOptions,
   useBotMachineAgentOptions,
 } from './bot-form-primitives';
-import { createBotSession, saveBotProfileAndTitle } from './bot-session-lifecycle';
+import {
+  createBotSession,
+  saveBotProfileAndTitle,
+  syncBotAvatarMutation,
+} from './bot-session-lifecycle';
 import { useBotRunConfigSummary } from './bot-run-config';
 
 const ACCENT_SOFT = `color-mix(in oklab, transparent, ${colors.accent} 11%)`;
@@ -624,7 +636,8 @@ export function SpecialistBotDialog({
   const allExecutorConfigs = useAtomValue(getAllAgentConfigAtom);
   const { machines } = useVisibleMachineMetas({ includeMachineFlock: false });
   const onlineMachines = useOnlineMachines();
-  const { servers: workspaceMcpServers } = useWorkspaceCatalog();
+  const workspaceMcpServers = useWorkspaceCatalogSelector((snapshot) => snapshot.servers);
+  const { avatarsByBotId } = useWorkspaceBotsCatalog();
   const { repos: memoryRepos } = useMemoryRepos();
   const { readFile, writeFile } = useMemoryRepoActions();
   const { createSession, updateSessionMetadata, archiveSession } = useSessionActions();
@@ -673,6 +686,7 @@ export function SpecialistBotDialog({
   const [soulUnavailable, setSoulUnavailable] = useState(false);
   const [memoryBinding, setMemoryBinding] = useState<MemoryBinding | undefined>(undefined);
   const [avatarUrl, setAvatarUrl] = useState<string | null>(null);
+  const [avatarTouched, setAvatarTouched] = useState(false);
   const [visibility, setVisibility] = useState<BotVisibility>('private');
   const [mcpServerIds, setMcpServerIds] = useState<McpServerId[]>([]);
   const [skillNames, setSkillNames] = useState<string[]>([]);
@@ -752,6 +766,7 @@ export function SpecialistBotDialog({
     setSelectedPresetId(null);
     setShowCreateTools(false);
     setCustomSkillInput('');
+    setAvatarTouched(false);
     if (mode === 'edit' && editBot) {
       setName(editBot.name);
       setDescription(editBot.description ?? '');
@@ -777,7 +792,7 @@ export function SpecialistBotDialog({
         setSoulLoading(false);
         setSoulUnavailable(false);
       }
-      setAvatarUrl(editBot.avatarUrl ?? null);
+      setAvatarUrl(resolveBotAvatarUrl(editBot, avatarsByBotId));
       setVisibility(editBot.visibility);
       setSelectedMachineId(editBot.machineId ?? null);
       setSelectedAgentId(editBot.agentConfigId ?? null);
@@ -1057,12 +1072,23 @@ export function SpecialistBotDialog({
             }
           }
 
+          const nextAvatarRev =
+            avatarTouched && runtime
+              ? await syncBotAvatarMutation({
+                  runtime,
+                  botId: editBot.id,
+                  currentAvatarRev: editBot.avatarRev,
+                  currentAvatarUrl: resolvedEditAvatarUrl,
+                  nextAvatarUrl: avatarUrl,
+                })
+              : editBot.avatarRev;
+
           await saveBotProfileAndTitle({
             bot: editBot,
             patch: {
               name: cleanName,
               description: description.trim() || undefined,
-              avatarUrl: avatarUrl ?? undefined,
+              avatarRev: nextAvatarRev,
               visibility,
               memory: finalMemoryBinding,
               mcpServerIds: mcpServerIds.length > 0 ? mcpServerIds : undefined,
@@ -1133,6 +1159,10 @@ export function SpecialistBotDialog({
           agentConfig: selectedAgent,
         });
 
+        const avatarRev =
+          avatarUrl && runtime
+            ? await writeWorkspaceBotAvatar(runtime, botId, avatarUrl)
+            : undefined;
         const now = Date.now();
         await upsertBot({
           v: 1,
@@ -1142,7 +1172,7 @@ export function SpecialistBotDialog({
           visibility,
           name: cleanName,
           ...(description.trim() ? { description: description.trim() } : {}),
-          ...(avatarUrl ? { avatarUrl } : {}),
+          ...(avatarRev ? { avatarRev } : {}),
           activeSessionId: created.sessionId,
           machineId: candidate.id,
           agentConfigId: selectedAgent.id,
@@ -1173,8 +1203,12 @@ export function SpecialistBotDialog({
     void runConfirmedAction(
       t,
       async () => {
+        if (editBot.avatarRev && runtime) {
+          await deleteWorkspaceBotAvatar(runtime, editBot.id).catch(() => {});
+        }
         await upsertBot({
           ...editBot,
+          avatarRev: undefined,
           isArchived: true,
           updatedAt: Date.now(),
           revision: editBot.revision + 1,
@@ -1189,6 +1223,19 @@ export function SpecialistBotDialog({
       },
       { failureTitle: t('common.removeNamedFailed', { name: editBot.name }) }
     );
+  };
+
+  const resolvedEditAvatarUrl =
+    mode === 'edit' ? resolveBotAvatarUrl(editBot, avatarsByBotId) : null;
+  useEffect(() => {
+    if (open && mode === 'edit' && !avatarTouched) {
+      setAvatarUrl(resolvedEditAvatarUrl);
+    }
+  }, [avatarTouched, mode, open, resolvedEditAvatarUrl]);
+
+  const handleAvatarChange = (next: string | null) => {
+    setAvatarTouched(true);
+    setAvatarUrl(next);
   };
 
   const toolsCount = mcpServerIds.length + skillNames.length;
@@ -1273,7 +1320,7 @@ export function SpecialistBotDialog({
         <BotAvatarPicker
           avatarUrl={avatarUrl}
           alt=""
-          onChange={setAvatarUrl}
+          onChange={handleAvatarChange}
           size="medium"
           defaultVariant="idle"
         />

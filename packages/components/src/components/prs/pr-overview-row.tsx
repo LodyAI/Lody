@@ -2,22 +2,7 @@ import { useMemo } from 'react';
 import { useTranslation } from 'react-i18next';
 import type { TFunction } from 'i18next';
 import * as stylex from '@stylexjs/stylex';
-import {
-  AlertCircle,
-  AlertTriangle,
-  Archive,
-  Check,
-  Clock,
-  ExternalLink,
-  GitBranch,
-  GitMerge,
-  GitPullRequest,
-  GitPullRequestClosed,
-  GitPullRequestDraft,
-  MessageSquare,
-  MessageSquarePlus,
-  XCircle,
-} from 'lucide-react';
+import { Archive, GitBranch, MessageSquare } from 'lucide-react';
 import {
   formatPullRequestNumber,
   type PrDisplayStatus,
@@ -25,29 +10,12 @@ import {
   type PrOverviewLinkedSession,
   type PrOverviewSessionState,
 } from '@lody/shared';
-import { Badge, type BadgeTone } from '@lody/ui/badge';
-import { Button } from '@lody/ui/button';
 import { Popover } from '@lody/ui/popover';
-import { Tooltip } from '@lody/ui/tooltip';
-import { GitMergeQueueIcon, type GitHostIconComponent } from '@/lib/git-host-presentation';
+import { CachedAvatarImg } from '@/components/cached-avatar-img';
+import { RemoteRepoIcon, SessionPrIcon } from '@/components/sidebar-row-shared';
 import { formatCompactRelativeTime } from '@/lib/format-relative-time';
+import { toIntlLocaleOrEn } from '@/lib/intl-locale';
 import { prOverviewStyles as styles } from './pr-overview.stylex';
-
-const PR_STATUS_ICON: Record<PrDisplayStatus, GitHostIconComponent> = {
-  open: GitPullRequest,
-  merged: GitMerge,
-  closed: GitPullRequestClosed,
-  draft: GitPullRequestDraft,
-  queued: GitMergeQueueIcon,
-};
-
-const PR_STATUS_TONE = {
-  open: styles.prOpen,
-  merged: styles.prMerged,
-  closed: styles.prClosed,
-  draft: styles.prDraft,
-  queued: styles.prQueued,
-} as const;
 
 const SESSION_DOT_STYLE: Record<PrOverviewSessionState, stylex.StyleXStyles> = {
   working: styles.dotWorking,
@@ -75,7 +43,7 @@ function getPrStatusLabel(status: PrDisplayStatus, t: TFunction): string {
   }
 }
 
-function getSessionStateLabel(state: PrOverviewSessionState, t: TFunction): string {
+export function getPrSessionStateLabel(state: PrOverviewSessionState, t: TFunction): string {
   switch (state) {
     case 'working':
       return t('prs.sessionState.working', 'Working');
@@ -96,107 +64,78 @@ function getSessionStateLabel(state: PrOverviewSessionState, t: TFunction): stri
   }
 }
 
-function getCiBadge(
-  ci: PrOverviewItem['ci'],
-  t: TFunction
-): { tone: BadgeTone; label: string; icon: typeof Check } | null {
-  switch (ci) {
-    case 's':
-      return { tone: 'success', label: t('prs.ci.passed', 'Checks passed'), icon: Check };
-    case 'f':
-    case 'e':
-      return { tone: 'danger', label: t('prs.ci.failed', 'Checks failed'), icon: XCircle };
-    case 'p':
-    case 'x':
-      return { tone: 'running', label: t('prs.ci.pending', 'Checks running'), icon: Clock };
-    default:
-      return null;
-  }
-}
-
-function getMergeBadge(
+/**
+ * At most one quiet inline signal per row — status & CI checks already live on
+ * `SessionPrIcon`, so the row never piles up a wall of colored badges.
+ */
+function getPrimarySignalTag(
   item: PrOverviewItem,
   t: TFunction
-): { tone: BadgeTone; label: string; icon?: typeof AlertTriangle } | null {
+): {
+  label: string;
+  tone: 'warning' | 'danger' | 'success';
+  testId?: string;
+} | null {
   if (item.displayStatus === 'merged' || item.displayStatus === 'closed') return null;
-  if (item.displayStatus === 'queued') {
-    return { tone: 'warning', label: t('prs.merge.queued', 'In merge queue') };
+  if (item.merge === 'd') {
+    return { label: t('prs.merge.conflicts', 'Conflicts'), tone: 'danger' };
   }
-  switch (item.merge) {
-    case 'd':
-      return {
-        tone: 'danger',
-        label: t('prs.merge.conflicts', 'Conflicts'),
-        icon: AlertTriangle,
-      };
-    case 'b':
-      return {
-        tone: 'warning',
-        label: t('prs.merge.blocked', 'Blocked'),
-        icon: AlertCircle,
-      };
-    case 'h':
-      return { tone: 'neutral', label: t('prs.merge.behind', 'Behind') };
-    case 'c':
-      if (item.readiness === 'y' && item.displayStatus === 'open') {
-        return { tone: 'success', label: t('prs.merge.ready', 'Ready to merge') };
-      }
-      return null;
-    default:
-      return null;
+  if (item.reviewDecision === 'CHANGES_REQUESTED') {
+    return { label: t('prs.review.changesRequested', 'Changes requested'), tone: 'danger' };
   }
+  if (item.settledButUnmerged) {
+    return {
+      label: item.allLinkedArchived
+        ? t('prs.badge.archivedUnmerged', 'Archived · unmerged')
+        : t('prs.badge.settledUnmerged', 'Settled · unmerged'),
+      tone: 'warning',
+      testId: `pr-settled-unmerged-${item.number}`,
+    };
+  }
+  if (item.reviewDecision === 'APPROVED') {
+    return { label: t('prs.review.approved', 'Approved'), tone: 'success' };
+  }
+  return null;
 }
 
-function getReviewBadge(
-  decision: PrOverviewItem['reviewDecision'],
-  t: TFunction
-): { tone: BadgeTone; label: string } | null {
-  switch (decision) {
-    case 'APPROVED':
-      return { tone: 'success', label: t('prs.review.approved', 'Approved') };
-    case 'CHANGES_REQUESTED':
-      return { tone: 'danger', label: t('prs.review.changesRequested', 'Changes requested') };
-    case 'REVIEW_REQUIRED':
-      return { tone: 'neutral', label: t('prs.review.required', 'Review needed') };
-    default:
-      return null;
-  }
+function formatPrRowDate(updatedAtMs: number, locale: string, now: Date): string {
+  if (!Number.isFinite(updatedAtMs) || updatedAtMs <= 0) return '';
+  const date = new Date(updatedAtMs);
+  return new Intl.DateTimeFormat(locale, {
+    month: 'short',
+    day: 'numeric',
+    year: date.getFullYear() === now.getFullYear() ? undefined : 'numeric',
+  }).format(date);
 }
 
 export type PrOverviewRowProps = {
   item: PrOverviewItem;
-  ruled: boolean;
+  selected: boolean;
   showRepoName: boolean;
   now: Date;
   nonArchivableSessionIds?: ReadonlySet<string>;
-  onOpenPr: (item: PrOverviewItem) => void;
-  onOpenPrExternal: (item: PrOverviewItem) => void;
+  onSelectPr: (item: PrOverviewItem) => void;
   onOpenSession: (session: PrOverviewLinkedSession, item: PrOverviewItem) => void;
-  onStartConversation: (item: PrOverviewItem) => void;
   onArchiveActiveSessions?: (sessionIds: string[], item: PrOverviewItem) => void;
 };
 
 export function PrOverviewRow({
   item,
-  ruled,
+  selected,
   showRepoName,
   now,
   nonArchivableSessionIds,
-  onOpenPr,
-  onOpenPrExternal,
+  onSelectPr,
   onOpenSession,
-  onStartConversation,
   onArchiveActiveSessions,
 }: PrOverviewRowProps) {
-  const { t } = useTranslation();
-  const StatusIcon = PR_STATUS_ICON[item.displayStatus];
+  const { t, i18n } = useTranslation();
+  const locale = toIntlLocaleOrEn(i18n.resolvedLanguage ?? i18n.language);
   const statusLabel = getPrStatusLabel(item.displayStatus, t);
   const prNumberLabel = formatPullRequestNumber(item.provider, item.number);
-  const ciBadge = getCiBadge(item.ci, t);
-  const mergeBadge = getMergeBadge(item, t);
-  const reviewBadge = getReviewBadge(item.reviewDecision, t);
+  const signalTag = getPrimarySignalTag(item, t);
   const primarySession = item.primarySession;
-  const extraSessionCount = Math.max(0, item.linkedSessions.length - 1);
+  const sessionCount = item.linkedSessions.length;
 
   const activeLinkedSessionIds = useMemo(
     () =>
@@ -208,31 +147,37 @@ export function PrOverviewRow({
     [item.linkedSessions, nonArchivableSessionIds]
   );
 
-  const relativeTime = formatCompactRelativeTime(item.updatedAtMs, now);
+  const dateLabel = useMemo(
+    () => formatPrRowDate(item.updatedAtMs, locale, now),
+    [item.updatedAtMs, locale, now]
+  );
   const hasDiffStats = typeof item.additions === 'number' || typeof item.deletions === 'number';
+  const showArchiveAction = Boolean(
+    item.mergedWithActiveSessions && onArchiveActiveSessions && activeLinkedSessionIds.length > 0
+  );
 
   return (
-    <div {...stylex.props(styles.row, ruled && styles.rowRuled)} data-testid={`pr-row-${item.number}`}>
-      <Tooltip.Root>
-        <Tooltip.Trigger
-          render={
-            <span
-              {...stylex.props(styles.rowStatusSlot, PR_STATUS_TONE[item.displayStatus])}
-              aria-label={statusLabel}
-            >
-              <StatusIcon {...stylex.props(styles.glyph16)} />
-            </span>
-          }
+    <div
+      {...stylex.props(styles.rowShell, selected && styles.rowShellSelected)}
+      data-testid={`pr-row-${item.number}`}
+      data-selected={selected ? 'true' : undefined}
+    >
+      <span {...stylex.props(styles.rowStatusSlot)} aria-label={statusLabel}>
+        <SessionPrIcon
+          prStatus={item.displayStatus}
+          prCiState={item.ci}
+          provider={item.provider}
+          prUrl={item.url}
         />
-        <Tooltip.Content>{statusLabel}</Tooltip.Content>
-      </Tooltip.Root>
+      </span>
 
-      <div {...stylex.props(styles.rowMain)}>
+      <div {...stylex.props(styles.rowBody)}>
         <div {...stylex.props(styles.rowTopLine)}>
           <button
             type="button"
-            {...stylex.props(styles.prTitleButton)}
-            onClick={() => onOpenPr(item)}
+            aria-current={selected ? 'true' : undefined}
+            {...stylex.props(styles.rowTitleButton)}
+            onClick={() => onSelectPr(item)}
             title={
               item.remoteTitle === null
                 ? t(
@@ -242,197 +187,193 @@ export function PrOverviewRow({
                 : item.title
             }
           >
-            <span {...stylex.props(styles.prTitleText)}>{item.title}</span>
-            <span {...stylex.props(styles.prNumber)}>{prNumberLabel}</span>
+            {item.title}
           </button>
 
-          <div {...stylex.props(styles.badgesInline)}>
-            {item.settledButUnmerged ? (
-              <Badge
-                tone="warning"
-                icon={<AlertCircle {...stylex.props(styles.glyph12)} />}
-                data-testid={`pr-settled-unmerged-${item.number}`}
-              >
-                {item.allLinkedArchived
-                  ? t('prs.badge.archivedUnmerged', 'Archived · unmerged')
-                  : t('prs.badge.settledUnmerged', 'Settled · unmerged')}
-              </Badge>
-            ) : null}
-            {reviewBadge ? <Badge tone={reviewBadge.tone}>{reviewBadge.label}</Badge> : null}
-            {ciBadge ? (
-              <Badge
-                tone={ciBadge.tone}
-                icon={<ciBadge.icon {...stylex.props(styles.glyph12)} />}
-              >
-                {ciBadge.label}
-              </Badge>
-            ) : null}
-            {mergeBadge ? (
-              <Badge
-                tone={mergeBadge.tone}
-                icon={
-                  mergeBadge.icon ? <mergeBadge.icon {...stylex.props(styles.glyph12)} /> : undefined
-                }
-              >
-                {mergeBadge.label}
-              </Badge>
-            ) : null}
-            {hasDiffStats ? (
-              <span {...stylex.props(styles.diffStats)}>
-                <span {...stylex.props(styles.added)}>+{item.additions ?? 0}</span>
-                <span {...stylex.props(styles.removed)}>-{item.deletions ?? 0}</span>
-              </span>
-            ) : null}
-          </div>
+          {signalTag ? (
+            <span
+              data-testid={signalTag.testId}
+              {...stylex.props(
+                styles.signalTag,
+                signalTag.tone === 'warning'
+                  ? styles.signalTagWarning
+                  : signalTag.tone === 'danger'
+                    ? styles.signalTagDanger
+                    : styles.signalTagSuccess
+              )}
+            >
+              {signalTag.label}
+            </span>
+          ) : null}
+
+          {dateLabel ? <span {...stylex.props(styles.rowDate)}>{dateLabel}</span> : null}
         </div>
 
         <div {...stylex.props(styles.rowBottomLine)}>
-          <div {...stylex.props(styles.metaGroup)}>
+          <span
+            {...stylex.props(styles.rowRepoSegment)}
+            title={showRepoName ? `${item.repoFullName} ${prNumberLabel}` : prNumberLabel}
+          >
             {showRepoName ? (
-              <span {...stylex.props(styles.metaItem, styles.repoInlineTag)}>
-                {item.repoFullName}
-              </span>
-            ) : null}
-            {item.headRefName ? (
-              <span {...stylex.props(styles.metaItem)} title={item.headRefName}>
-                <GitBranch {...stylex.props(styles.glyph12)} />
-                <span {...stylex.props(styles.branchText)}>{item.headRefName}</span>
-              </span>
-            ) : null}
-            {item.authorLogin ? (
-              <span {...stylex.props(styles.metaItem)}>@{item.authorLogin}</span>
-            ) : null}
-            <span {...stylex.props(styles.metaItem)}>{relativeTime}</span>
-            {typeof item.commentCount === 'number' && item.commentCount > 0 ? (
-              <span {...stylex.props(styles.metaItem)}>
-                <MessageSquare {...stylex.props(styles.glyph12)} />
-                {item.commentCount}
-              </span>
-            ) : null}
-          </div>
-
-          <div {...stylex.props(styles.sessionsCluster)}>
-            {primarySession ? (
               <>
-                <button
-                  type="button"
-                  {...stylex.props(styles.sessionPill)}
-                  onClick={() => onOpenSession(primarySession, item)}
-                  title={`${primarySession.title} · ${getSessionStateLabel(primarySession.state, t)}`}
-                >
-                  <MessageSquare {...stylex.props(styles.sessionPillGlyph)} aria-hidden="true" />
-                  <span
-                    {...stylex.props(styles.sessionStateDot, SESSION_DOT_STYLE[primarySession.state])}
-                    aria-hidden="true"
-                  />
-                  <span {...stylex.props(styles.sessionPillTitle)}>
-                    {item.remoteTitle === null && primarySession.title === item.title
-                      ? t('prs.row.openLinkedSession', 'Open conversation')
-                      : primarySession.title}
-                  </span>
-                  <span {...stylex.props(styles.sessionPillState)}>
-                    {getSessionStateLabel(primarySession.state, t)}
-                  </span>
-                </button>
-
-                {extraSessionCount > 0 ? (
-                  <Popover.Root>
-                    <Popover.Trigger
-                      render={
-                        <button
-                          type="button"
-                          {...stylex.props(styles.moreSessionsButton)}
-                          aria-label={t('prs.row.moreSessions', '+{{count}} linked conversations', {
-                            count: extraSessionCount,
-                          })}
-                        >
-                          +{extraSessionCount}
-                        </button>
-                      }
-                    />
-                    <Popover.Content align="start" minWidth={260} maxWidth={360} padding="none">
-                      <div {...stylex.props(styles.popoverList)}>
-                        <div {...stylex.props(styles.popoverHeader)}>
-                          {t('prs.row.linkedSessionsTitle', 'Linked conversations ({{count}})', {
-                            count: item.linkedSessions.length,
-                          })}
-                        </div>
-                        {item.linkedSessions.map((session) => (
-                          <button
-                            key={session.sessionId}
-                            type="button"
-                            {...stylex.props(styles.popoverSessionRow)}
-                            onClick={() => onOpenSession(session, item)}
-                          >
-                            <span {...stylex.props(styles.popoverSessionLeft)}>
-                              <span
-                                {...stylex.props(
-                                  styles.sessionStateDot,
-                                  SESSION_DOT_STYLE[session.state]
-                                )}
-                                aria-hidden="true"
-                              />
-                              <span {...stylex.props(styles.sessionPillTitle)}>
-                                {session.title}
-                              </span>
-                            </span>
-                            <span {...stylex.props(styles.popoverSessionMeta)}>
-                              <span>{getSessionStateLabel(session.state, t)}</span>
-                              <span>{formatCompactRelativeTime(session.lastActivityAtMs, now)}</span>
-                            </span>
-                          </button>
-                        ))}
-                      </div>
-                    </Popover.Content>
-                  </Popover.Root>
-                ) : null}
+                <RemoteRepoIcon
+                  repoFullName={item.repoFullName}
+                  provider={item.provider}
+                  className={stylex.props(styles.rowRepoAvatar).className}
+                />
+                <span {...stylex.props(styles.rowRepoPath)}>{item.repoFullName}</span>
+                <span {...stylex.props(styles.rowPrNumber)}>{prNumberLabel}</span>
               </>
             ) : (
-              <Button
-                type="button"
-                variant="ghost"
-                size="small"
-                onClick={() => onStartConversation(item)}
-              >
-                <MessageSquarePlus {...stylex.props(styles.glyph14)} />
-                {t('prs.row.startConversation', 'Start conversation')}
-              </Button>
+              <span {...stylex.props(styles.rowPrNumber)}>{prNumberLabel}</span>
             )}
-          </div>
+          </span>
 
-          <div {...stylex.props(styles.rowActions)}>
-            {item.mergedWithActiveSessions &&
-            onArchiveActiveSessions &&
-            activeLinkedSessionIds.length > 0 ? (
-              <Button
-                type="button"
-                variant="secondary"
-                size="small"
-                onClick={() => onArchiveActiveSessions(activeLinkedSessionIds, item)}
-              >
-                <Archive {...stylex.props(styles.glyph14)} />
-                {t('prs.row.archiveChats', 'Archive chats')}
-              </Button>
-            ) : null}
+          {item.headRefName ? (
+            <>
+              <span aria-hidden="true" {...stylex.props(styles.rowDotSep)}>
+                ·
+              </span>
+              <span {...stylex.props(styles.rowBranchSegment)} title={item.headRefName}>
+                <GitBranch {...stylex.props(styles.glyph12)} aria-hidden="true" />
+                <span {...stylex.props(styles.rowBranchText)}>{item.headRefName}</span>
+              </span>
+            </>
+          ) : null}
 
-            <Tooltip.Root>
-              <Tooltip.Trigger
-                render={
-                  <Button
-                    type="button"
-                    variant="ghost"
-                    size="small"
-                    icon
-                    aria-label={t('prs.row.openExternal', 'Open on Git host')}
-                    onClick={() => onOpenPrExternal(item)}
-                  >
-                    <ExternalLink {...stylex.props(styles.glyph14)} />
-                  </Button>
-                }
-              />
-              <Tooltip.Content>{t('prs.row.openExternal', 'Open on Git host')}</Tooltip.Content>
-            </Tooltip.Root>
-          </div>
+          {item.authorLogin || hasDiffStats || primarySession || showArchiveAction ? (
+            <span {...stylex.props(styles.rowBottomRight)}>
+              {item.authorLogin || hasDiffStats ? (
+                <span {...stylex.props(styles.rowMetaEnd)}>
+                  {item.authorLogin ? (
+                    <span {...stylex.props(styles.authorCluster)}>
+                      {item.authorAvatarUrl ? (
+                        <CachedAvatarImg
+                          src={item.authorAvatarUrl}
+                          alt=""
+                          aria-hidden="true"
+                          className={stylex.props(styles.authorAvatar).className}
+                        />
+                      ) : null}
+                      <span {...stylex.props(styles.authorName)}>{item.authorLogin}</span>
+                    </span>
+                  ) : null}
+                  {hasDiffStats ? (
+                    <span {...stylex.props(styles.diffStats)}>
+                      <span {...stylex.props(styles.added)}>+{item.additions ?? 0}</span>
+                      <span {...stylex.props(styles.removed)}>-{item.deletions ?? 0}</span>
+                    </span>
+                  ) : null}
+                </span>
+              ) : null}
+
+              {primarySession || showArchiveAction ? (
+                <span {...stylex.props(styles.rowInteractiveAction)}>
+                  {showArchiveAction && onArchiveActiveSessions ? (
+                    <button
+                      type="button"
+                      {...stylex.props(styles.archiveInlineButton)}
+                      onClick={() => onArchiveActiveSessions(activeLinkedSessionIds, item)}
+                    >
+                      <Archive {...stylex.props(styles.glyph12)} aria-hidden="true" />
+                      <span>{t('prs.row.archiveChats', 'Archive chats')}</span>
+                    </button>
+                  ) : null}
+
+                  {primarySession && sessionCount === 1 ? (
+                    <button
+                      type="button"
+                      {...stylex.props(styles.sessionChip)}
+                      data-testid={`pr-session-chip-${item.number}`}
+                      onClick={() => onOpenSession(primarySession, item)}
+                      aria-label={`${primarySession.title} · ${getPrSessionStateLabel(primarySession.state, t)}`}
+                      title={`${primarySession.title} · ${getPrSessionStateLabel(primarySession.state, t)}`}
+                    >
+                      <span
+                        {...stylex.props(
+                          styles.sessionStateDot,
+                          SESSION_DOT_STYLE[primarySession.state]
+                        )}
+                        aria-hidden="true"
+                      />
+                      <MessageSquare {...stylex.props(styles.glyph12)} aria-hidden="true" />
+                      <span>1</span>
+                    </button>
+                  ) : null}
+
+                  {primarySession && sessionCount > 1 ? (
+                    <Popover.Root>
+                      <Popover.Trigger
+                        render={
+                          <button
+                            type="button"
+                            {...stylex.props(styles.sessionChip)}
+                            data-testid={`pr-session-chip-${item.number}`}
+                            aria-label={t(
+                              'prs.row.linkedSessionsTitle',
+                              'Linked conversations ({{count}})',
+                              { count: sessionCount }
+                            )}
+                            title={t(
+                              'prs.row.linkedSessionsTitle',
+                              'Linked conversations ({{count}})',
+                              { count: sessionCount }
+                            )}
+                          >
+                            <span
+                              {...stylex.props(
+                                styles.sessionStateDot,
+                                SESSION_DOT_STYLE[primarySession.state]
+                              )}
+                              aria-hidden="true"
+                            />
+                            <MessageSquare {...stylex.props(styles.glyph12)} aria-hidden="true" />
+                            <span>{sessionCount}</span>
+                          </button>
+                        }
+                      />
+                      <Popover.Content align="end" minWidth={260} maxWidth={360} padding="none">
+                        <div {...stylex.props(styles.popoverList)}>
+                          <div {...stylex.props(styles.popoverHeader)}>
+                            {t('prs.row.linkedSessionsTitle', 'Linked conversations ({{count}})', {
+                              count: sessionCount,
+                            })}
+                          </div>
+                          {item.linkedSessions.map((session) => (
+                            <button
+                              key={session.sessionId}
+                              type="button"
+                              {...stylex.props(styles.popoverSessionRow)}
+                              onClick={() => onOpenSession(session, item)}
+                            >
+                              <span {...stylex.props(styles.popoverSessionLeft)}>
+                                <span
+                                  {...stylex.props(
+                                    styles.sessionStateDot,
+                                    SESSION_DOT_STYLE[session.state]
+                                  )}
+                                  aria-hidden="true"
+                                />
+                                <span {...stylex.props(styles.popoverSessionTitle)}>
+                                  {session.title}
+                                </span>
+                              </span>
+                              <span {...stylex.props(styles.popoverSessionMeta)}>
+                                <span>{getPrSessionStateLabel(session.state, t)}</span>
+                                <span>
+                                  {formatCompactRelativeTime(session.lastActivityAtMs, now)}
+                                </span>
+                              </span>
+                            </button>
+                          ))}
+                        </div>
+                      </Popover.Content>
+                    </Popover.Root>
+                  ) : null}
+                </span>
+              ) : null}
+            </span>
+          ) : null}
         </div>
       </div>
     </div>

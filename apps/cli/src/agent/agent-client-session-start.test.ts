@@ -72,8 +72,9 @@ import {
 } from '@/bot/bot-catalog';
 import {
   WORKSPACE_BOT_VERSION,
+  getBotStateFlockDocId,
+  writeBotWorkItemToBotFlock,
   writeWorkspaceBotToFlock,
-  writeWorkspaceBotWorkItemToFlock,
   type BotId,
   type WorkspaceBot,
 } from '@lody/shared';
@@ -1119,7 +1120,10 @@ describe('AgentClient session startup', () => {
     expect(triggerBootstrap.systemPrompt).toContain('<untrusted_external_events>');
     expect(triggerBootstrap.systemPrompt).not.toContain('lody_bot_react');
 
-    writeWorkspaceBotWorkItemToFlock(flockHandle.flock, releaseBotId, {
+    const releaseBotFlockHandle = await repo.openFlockDoc(
+      getBotStateFlockDocId(wsId, releaseBotId)
+    );
+    writeBotWorkItemToBotFlock(releaseBotFlockHandle.flock, {
       id: 'owner-private-wi',
       title: 'Owner private release checklist',
       stage: 'working',

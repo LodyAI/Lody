@@ -1167,3 +1167,110 @@ async fn roost_latest_user_msg_advances_past_retired_higher_turn_id_and_preserve
         "publish_roost_latest_user_msg_cas MUST preserve genuinely active newer user turn"
     );
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn client_create_session_rejects_deleted_session_id_early_and_in_cas_loop() {
+    let (_tmp, hub, _daemon, client_rt, _rpc, ns, ws, mid) =
+        setup_client_and_real_daemon("create-deleted-id").await;
+
+    // 1. Early check path: create a session, permanently delete it (`e = false`), let
+    //    catalog_coord observe the tombstone, then retry `createSession` with the same id.
+    let sid_early = SessionId("55555555-5555-4555-8555-555555555591".to_string());
+    let created = client_rt
+        .runtime_call(
+            Some(&ws),
+            "createSession",
+            json!({
+                "sessionId": sid_early.0,
+                "machineId": mid.0,
+                "agentConfigId": "cfg-1",
+                "preferRoost": true,
+            }),
+        )
+        .await
+        .expect("initial createSession");
+    assert_eq!(created["state"], json!("created"));
+
+    ns.meta()
+        .batch(
+            vec![FlockOp::Put {
+                key: flock_key(&["e", &format!("session-{}", sid_early.0)]),
+                value: wire_val(&json!(false)),
+            }],
+            None,
+        )
+        .await
+        .expect("write permanent tombstone for sid_early");
+
+    // Refresh the client catalog snapshot so the early check at the top of `createSession`
+    // observes the explicit `e = false` tombstone in `snap.meta_rows`.
+    drop(
+        client_rt
+            .runtime_call(Some(&ws), "requestCatalog", json!({}))
+            .await
+            .expect("requestCatalog"),
+    );
+
+    let retry_early = client_rt
+        .runtime_call(
+            Some(&ws),
+            "createSession",
+            json!({
+                "sessionId": sid_early.0,
+                "machineId": mid.0,
+                "agentConfigId": "cfg-1",
+                "preferRoost": true,
+            }),
+        )
+        .await
+        .expect("retried createSession (early check)");
+    assert_eq!(retry_early["state"], json!("rejected"));
+    assert_eq!(
+        hub.flock_get_value(
+            &ws,
+            &DataPlaneRoom::Meta,
+            &["e", &format!("session-{}", sid_early.0)]
+        )
+        .unwrap(),
+        Some(json!(false)),
+        "early-check rejection must keep e = false"
+    );
+
+    // 2. In-loop CAS check path: write `e = false` directly into the engine's Meta room
+    //    for a fresh UUID without waiting for the client catalog cache to refresh, then
+    //    call `createSession` immediately. Even if the initial cached snapshot misses the
+    //    tombstone, the fresh `scan_flock_room_all` inside the CAS loop must see `e = false`
+    //    and reject without writing `e = true`.
+    let sid_loop = SessionId("55555555-5555-4555-8555-555555555592".to_string());
+    hub.flock_put_batch(
+        &ws,
+        &DataPlaneRoom::Meta,
+        &[(&["e", &format!("session-{}", sid_loop.0)], &json!(false))],
+    )
+    .expect("seed e = false directly in engine");
+
+    let retry_loop = client_rt
+        .runtime_call(
+            Some(&ws),
+            "createSession",
+            json!({
+                "sessionId": sid_loop.0,
+                "machineId": mid.0,
+                "agentConfigId": "cfg-1",
+                "preferRoost": true,
+            }),
+        )
+        .await
+        .expect("retried createSession (in-loop check)");
+    assert_eq!(retry_loop["state"], json!("rejected"));
+    assert_eq!(
+        hub.flock_get_value(
+            &ws,
+            &DataPlaneRoom::Meta,
+            &["e", &format!("session-{}", sid_loop.0)]
+        )
+        .unwrap(),
+        Some(json!(false)),
+        "in-loop rejection must keep e = false"
+    );
+}

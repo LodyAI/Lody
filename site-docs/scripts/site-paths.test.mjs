@@ -498,7 +498,7 @@ await test('git shallow clones (depth=1 and depth=2) skip boundary commits inste
   }
 });
 
-await test('robots.txt declares valid user-agent groups and canonical sitemap', () => {
+await test('robots.txt allows search and AI crawlers on public routes without blocking static pages', () => {
   const raw = readFileSync(path.join(packageRoot, 'public/robots.txt'), 'utf8');
   const groups = new Map();
   const sitemaps = [];
@@ -540,11 +540,69 @@ await test('robots.txt declares valid user-agent groups and canonical sitemap', 
     false,
     'Use official GoogleOther token, not Google-Other'
   );
-  assert.deepEqual(groups.get('GoogleOther'), [{ field: 'allow', value: '/' }]);
-  assert.deepEqual(groups.get('*'), [
-    { field: 'content-signal', value: 'search=yes, ai-input=yes, ai-train=no' },
-    { field: 'allow', value: '/' },
-  ]);
+
+  const expectedOpenAgents = [
+    '*',
+    'OAI-SearchBot',
+    'ChatGPT-User',
+    'GPTBot',
+    'Claude-SearchBot',
+    'Claude-User',
+    'ClaudeBot',
+    'anthropic-ai',
+    'PerplexityBot',
+    'Perplexity-User',
+    'GoogleOther',
+    'Google-Extended',
+    'Applebot-Extended',
+    'CCBot',
+    'Meta-ExternalAgent',
+    'Bytespider',
+  ];
+
+  const publicRoutes = collectSitePaths(packageRoot);
+
+  for (const agent of expectedOpenAgents) {
+    const directives = groups.get(agent);
+    assert.ok(directives, `Missing User-agent group: ${agent}`);
+    assert.ok(
+      directives.some(
+        (d) => d.field === 'content-signal' && d.value === 'search=yes, ai-input=yes, ai-train=yes'
+      ),
+      `${agent} must declare Content-signal allowing search, ai-input, and ai-train`
+    );
+    assert.ok(
+      directives.some(
+        (d) => d.field === 'content-usage' && d.value === 'search=y, ai-use=y, train-ai=y'
+      ),
+      `${agent} must declare Content-Usage allowing search, ai-use, and train-ai`
+    );
+    assert.ok(
+      directives.some((d) => d.field === 'allow' && d.value === '/'),
+      `${agent} must allow public root /`
+    );
+    assert.equal(
+      directives.some((d) => d.field === 'disallow' && d.value === '/'),
+      false,
+      `${agent} must not disallow public root /`
+    );
+    assert.ok(
+      directives.some((d) => d.field === 'disallow' && d.value === '/_app/'),
+      `${agent} must exclude private /_app/ shell`
+    );
+
+    const disallows = directives.filter((d) => d.field === 'disallow').map((d) => d.value);
+    for (const route of publicRoutes) {
+      for (const prefix of disallows) {
+        assert.equal(
+          route.startsWith(prefix),
+          false,
+          `robots.txt Disallow ${prefix} for ${agent} must not block public route ${route}`
+        );
+      }
+    }
+  }
+
   assert.deepEqual(sitemaps, ['https://lody.ai/sitemap.xml']);
 });
 
@@ -726,9 +784,8 @@ await test('public docs exclude Developer mode and Beta-gated features across al
 });
 
 await test('Today docs use /docs/today-notes across all 8 locales without emitting colliding /docs/today routes or redirects', async () => {
-  const { legacyPageRedirects, retiredDocRedirects } = await import(
-    './finalize-prerender-html.mjs'
-  );
+  const { legacyPageRedirects, retiredDocRedirects } =
+    await import('./finalize-prerender-html.mjs');
   const paths = collectSitePaths(packageRoot);
   const redirects = `${legacyPageRedirects(paths)}${retiredDocRedirects()}`;
 
@@ -743,7 +800,10 @@ await test('Today docs use /docs/today-notes across all 8 locales without emitti
     const guidesMeta = JSON.parse(
       readFileSync(path.join(packageRoot, 'content/docs', locale, '(guides)/meta.json'), 'utf8')
     );
-    assert.ok(guidesMeta.pages.includes('today-notes'), `${locale} guides meta missing today-notes`);
+    assert.ok(
+      guidesMeta.pages.includes('today-notes'),
+      `${locale} guides meta missing today-notes`
+    );
     assert.equal(
       guidesMeta.pages.includes('today'),
       false,

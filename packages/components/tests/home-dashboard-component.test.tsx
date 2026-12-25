@@ -43,6 +43,7 @@ function nowRow(id: string, overrides: Partial<HomeNowRow> = {}): HomeNowRow {
     working: false,
     waiting: false,
     unread: false,
+    settled: false,
     pr: null,
     ...overrides,
   };

@@ -213,7 +213,7 @@ const loroStreamsResourceIdEncoder = new TextEncoder();
 // Durable Streams path-segment rules (formerly enforced by the removed
 // `createStreamUrl` in @loro-dev/streams-crdt <=0.14): non-empty UTF-8,
 // bounded, and no "/", NUL, or ".." so a segment cannot escape its path slot.
-const isValidLoroStreamsResourceId = (id: string): boolean =>
+export const isValidLoroStreamsResourceId = (id: string): boolean =>
   id.length > 0 &&
   loroStreamsResourceIdEncoder.encode(id).byteLength <= MAX_LORO_STREAMS_RESOURCE_ID_BYTES &&
   !id.includes('/') &&

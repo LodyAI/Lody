@@ -424,26 +424,36 @@ export function SeatCostNotice({
               )}
             </p>
           ) : null}
-          {mode === 'invite' && (
-            <p {...stylex.props(styles.costNote)}>{t('workspace.invite.seat.acceptanceNote')}</p>
-          )}
-          {preview.currentPeriodEnd !== null && (
+          {preview.invoiceAt != null && preview.currentPeriodEnd != null ? (
             <p {...stylex.props(styles.costNote)}>
-              {t('workspace.invite.seat.serviceThrough', {
-                date: formatDate(preview.currentPeriodEnd),
-              })}
+              {t(
+                yearly
+                  ? mode === 'invite'
+                    ? 'workspace.invite.seat.summaryInviteYear'
+                    : 'workspace.invite.seat.summaryApproveYear'
+                  : mode === 'invite'
+                    ? 'workspace.invite.seat.summaryInviteMonth'
+                    : 'workspace.invite.seat.summaryApproveMonth',
+                {
+                  endDate: formatDate(preview.currentPeriodEnd),
+                  invoiceDate: formatDate(preview.invoiceAt),
+                }
+              )}
             </p>
+          ) : (
+            <>
+              {mode === 'invite' && (
+                <p {...stylex.props(styles.costNote)}>
+                  {t('workspace.invite.seat.acceptanceNote')}
+                </p>
+              )}
+              <p {...stylex.props(styles.costNote)}>
+                {yearly
+                  ? t('workspace.invite.seat.chargeNoteYear')
+                  : t('workspace.invite.seat.chargeNoteMonth')}
+              </p>
+            </>
           )}
-          {preview.invoiceAt != null && (
-            <p {...stylex.props(styles.costNote)}>
-              {t('workspace.invite.seat.collectionDate', { date: formatDate(preview.invoiceAt) })}
-            </p>
-          )}
-          <p {...stylex.props(styles.costNote)}>
-            {yearly
-              ? t('workspace.invite.seat.chargeNoteYear')
-              : t('workspace.invite.seat.chargeNoteMonth')}
-          </p>
           {preview.nextRenewalAmount === null && (
             <p {...stylex.props(styles.costNote)}>{t('workspace.invite.seat.renewalUnknown')}</p>
           )}

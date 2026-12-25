@@ -26,7 +26,7 @@ use lody_ports::{
 };
 use loro_repo_client::loro_repo_types::{
     BlockedDirection, ProtectFailureKind, RemoteHealthState, RepoError, RoomKey, RoomKind,
-    RoostQuery, WireValue,
+    RoomUploadFailureKind, RoostQuery, WireValue,
 };
 use loro_repo_client::{ClientError, Namespace, Observed, ReadMode, RoostHandle};
 use serde::Deserialize;
@@ -41,7 +41,7 @@ use self::projection::{
 };
 use super::access::{AuthorizedSession, SessionAccess};
 use super::{DesktopChannel, DesktopWindow, params, unsupported};
-use crate::error::map_client_err;
+use crate::error::{map_client_err, push_rooms};
 use crate::port::WorkspaceRolePolicy;
 use crate::rooms::{json_from_wire_value, session_doc_id, session_roost_id};
 use crate::roost_index_client::{
@@ -1492,12 +1492,14 @@ async fn sync_roost_room_bounded(
     );
     let remote_id = runtime.effective_remote_id_for(ws);
     let dur = Duration::from_millis(timeout_ms.clamp(1, MAX_SYNC_TIMEOUT_MS));
-    match tokio::time::timeout(
-        dur,
-        ns.sync_rooms(vec![room], remote_id.as_deref(), pull_only),
-    )
-    .await
-    {
+    let sync = async {
+        if pull_only {
+            ns.sync_rooms(vec![room], remote_id.as_deref(), true).await
+        } else {
+            push_rooms(ns, &[room], remote_id.as_deref()).await
+        }
+    };
+    match tokio::time::timeout(dur, sync).await {
         Ok(Ok(report)) => report.blocked_rooms == 0 && !runtime.is_workspace_receive_halted(ws),
         _ => false,
     }
@@ -1583,7 +1585,13 @@ async fn handle_sync_state(
             }
             return Ok(json!({ "source": "streams", "phase": "retrying" }));
         }
-        if status.health == RemoteHealthState::WriteDenied {
+        let upload_failure = status
+            .upload_failures
+            .iter()
+            .find(|f| f.room.kind == RoomKind::RoostStream && f.room.id == stream_id);
+        if status.health == RemoteHealthState::WriteDenied
+            || upload_failure.is_some_and(|f| f.kind == RoomUploadFailureKind::Forbidden)
+        {
             return Ok(json!({
                 "source": "streams",
                 "phase": "refused",
@@ -1591,11 +1599,13 @@ async fn handle_sync_state(
                 "writeBlocked": true,
             }));
         }
-        if matches!(
-            status.health,
-            RemoteHealthState::AuthRequired | RemoteHealthState::Retrying
-        ) || (status.health == RemoteHealthState::ProtectionBlocked
-            && status.blocked_rooms.is_empty())
+        if upload_failure.is_some()
+            || matches!(
+                status.health,
+                RemoteHealthState::AuthRequired | RemoteHealthState::Retrying
+            )
+            || (status.health == RemoteHealthState::ProtectionBlocked
+                && status.blocked_rooms.is_empty())
         {
             return Ok(json!({ "source": "streams", "phase": "retrying" }));
         }

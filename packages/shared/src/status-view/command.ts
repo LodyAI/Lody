@@ -14,6 +14,8 @@ import {
 import { FractionalIndex, type JitterOptions } from '../vendor/loro-fractional-index';
 import {
   buildStatusViewLayout,
+  statusViewFocusOrderKeys,
+  statusViewFollowers,
   statusViewPinnedIds,
   statusViewVisibleChildIds,
   type StatusViewLayoutInput,
@@ -235,10 +237,11 @@ function planFocusMove(
   const focusRoots = buildStatusViewLayout({ ...state, nowMs }).focus;
   const wasInFocus = focusRoots.some((row) => row.id === sessionId);
 
+  const orderKeys = statusViewFocusOrderKeys(state.sessions, nowMs);
   const placements: { id: string; orderKey: string | null }[] = [];
   for (const row of focusRoots) {
     if (row.woken) continue;
-    placements.push({ id: row.id, orderKey: pool.get(row.id)?.orderKey ?? null });
+    placements.push({ id: row.id, orderKey: orderKeys.get(row.id) ?? null });
   }
   const keyed = new Map<string, string>();
   const woken = focusRoots.filter((row) => row.woken && pool.get(row.id)?.canManage);
@@ -323,6 +326,35 @@ function planPinnedMove(
   return allowed(pool, writes);
 }
 
+/**
+ * Whether the parent, not this command, places the row
+ * ({@link StatusViewLayoutInput.sessions} decides, or `related` for a caller
+ * with no list). A settled row may still be restored to where its parent stands.
+ */
+function placedByParent(state: StatusViewState, command: StatusViewCommand, nowMs: number) {
+  const restores =
+    command.type === 'moveToFocus' || (command.type === 'move' && command.to.area === 'focus');
+  if (!restores && !['snooze', 'setPinned', 'move'].includes(command.type)) return false;
+  const { sessionId } = command as Extract<StatusViewCommand, { sessionId: string }>;
+  const listed = state.sessions.some((session) => session.id === sessionId);
+  const sessions = listed ? state.sessions : (state.related ?? []);
+  const { following, carried } = statusViewFollowers(sessions, nowMs);
+  return (restores ? carried : following).has(sessionId);
+}
+
+/**
+ * The rows of an opened tree that Later and Move to Focus have to write: the
+ * target itself and the ones that would not come along by following it.
+ */
+function withoutFollowers(
+  pool: Pool,
+  targets: readonly StatusViewSession[],
+  nowMs: number
+): StatusViewSession[] {
+  const { carried } = statusViewFollowers([...pool.values()], nowMs);
+  return targets.filter((session, index) => index === 0 || !carried.has(session.id));
+}
+
 const sortedSections = (sections: readonly PinSection[]) => [...sections].sort(comparePinSections);
 
 export function planStatusViewCommand(
@@ -333,6 +365,7 @@ export function planStatusViewCommand(
   const pool = poolOf(state);
   const jitter: JitterOptions = { randomByte: env.randomByte };
   const { nowMs } = env;
+  if (placedByParent(state, command, nowMs)) return [];
 
   switch (command.type) {
     case 'snooze': {
@@ -347,7 +380,7 @@ export function planStatusViewCommand(
       if (!targets) return [];
       return allowed(
         pool,
-        targets.map((session) =>
+        withoutFollowers(pool, targets, nowMs).map((session) =>
           sessionWrite(session.id, 'manage', {
             ...leaveSection(session),
             snoozedUntil: command.until,
@@ -381,7 +414,9 @@ export function planStatusViewCommand(
       if (!targets) return [];
       return allowed(
         pool,
-        targets.map((session) => sessionWrite(session.id, 'manage', restorePatch(session, nowMs)))
+        withoutFollowers(pool, targets, nowMs).map((session) =>
+          sessionWrite(session.id, 'manage', restorePatch(session, nowMs))
+        )
       );
     }
     case 'setPinned': {

@@ -53,6 +53,7 @@ import {
 import { resolveTodayAsset, storeTodayAsset } from './today/today-asset-store';
 import {
   prepareLocalAttachment,
+  readLocalImageAttachment,
   resolveLocalAttachment,
   downloadLocalAttachment,
 } from './session-local-attachments';
@@ -82,11 +83,7 @@ import {
 import type { EncryptedAgentExecution } from './e2ee/agent-execution';
 import { decideEncryptedDerivation } from './e2ee/derivation-limits';
 import { isScheduledMessageFile } from './schedules/scheduled-message-files';
-import {
-  getWorkspaceFlockDocId,
-  listWorkspaceProjects,
-  readWorkspaceFlockRowsFromFlock,
-} from '@lody/shared';
+import { getWorkspaceFlockDocId, readWorkspaceProjectsFromFlock } from '@lody/shared';
 import {
   encodeSessionFilePath,
   isForkedConversationBlock,
@@ -3229,28 +3226,38 @@ export class MessageHandler {
       if (block.type === 'local_attachment') {
         if (this.encryptedAttachments || args.requesterUserId !== this.userId)
           throw new Error('Local attachment paths require the machine owner');
-        const resolved = await resolveLocalAttachment(block, this.machineId);
         const primary: ContentBlock[] = [];
+        let resolvedPath: string;
+        let resolvedSizeBytes: number;
+        let resolvedMimeType = block.mimeType;
         if (block.kind === 'image') {
-          if (resolved.sizeBytes > 20 * 1024 * 1024)
-            throw new Error('Local image exceeds image input limit');
-          const imageBlock: ContentBlock = {
-            type: 'image',
-            mimeType: block.mimeType,
-            data: (await fs.promises.readFile(resolved.path)).toString('base64'),
-          };
-          localAttachmentBlocks.push(imageBlock);
-          primary.push(imageBlock);
+          const local = await readLocalImageAttachment(block, this.machineId);
+          resolvedPath = local.path;
+          resolvedSizeBytes = local.sizeBytes;
+          resolvedMimeType = local.mimeType;
+          if (local.bytes !== null) {
+            const imageBlock: ContentBlock = {
+              type: 'image',
+              mimeType: resolvedMimeType,
+              data: local.bytes.toString('base64'),
+            };
+            localAttachmentBlocks.push(imageBlock);
+            primary.push(imageBlock);
+          }
+        } else {
+          const resolved = await resolveLocalAttachment(block, this.machineId);
+          resolvedPath = resolved.path;
+          resolvedSizeBytes = resolved.sizeBytes;
         }
         const linkBlock: ContentBlock = {
           type: 'resource_link',
-          uri: pathToFileURL(resolved.path).href,
+          uri: pathToFileURL(resolvedPath).href,
           name: block.fileName,
-          mimeType: block.mimeType,
-          size: resolved.sizeBytes,
+          mimeType: resolvedMimeType,
+          size: resolvedSizeBytes,
         };
         const forkedConversation = isForkedConversationBlock(block)
-          ? await readForkedConversationPromptText(resolved.path)
+          ? await readForkedConversationPromptText(resolvedPath)
           : undefined;
         const contentBlock: ContentBlock = forkedConversation
           ? { type: 'text', text: forkedConversation }
@@ -4405,6 +4412,8 @@ export class MessageHandler {
     this.executionService = new SessionExecutionService({
       readMemoryBootstrap: (binding, requesterUserId) =>
         this.memoryRepos.readBootstrapContext(binding, requesterUserId),
+      listBotConnectedChannels: (botId) =>
+        this.botRuntime.getTriggers()?.listConnectedChannels(botId) ?? [],
       encryptedExecution: this.encryptedExecution,
       encryptedWorkspace: config.encryptedWorkspace,
       ...(this.cloudPort.ensureCloudMachineAwake
@@ -5441,6 +5450,8 @@ export class MessageHandler {
       forkOperationStore: createFileSessionForkOperationStore(),
       readMemoryBootstrap: (binding, requesterUserId) =>
         this.memoryRepos.readBootstrapContext(binding, requesterUserId),
+      listBotConnectedChannels: (botId) =>
+        this.botRuntime.getTriggers()?.listConnectedChannels(botId) ?? [],
       isSourceBusy: (sessionId) => {
         const live = resolveSessionLiveStatus({
           presence: this.sessionActivePresence.getStatus(sessionId),
@@ -5468,6 +5479,8 @@ export class MessageHandler {
       },
       readMemoryBootstrap: (binding, requesterUserId) =>
         this.memoryRepos.readBootstrapContext(binding, requesterUserId),
+      listBotConnectedChannels: (botId) =>
+        this.botRuntime.getTriggers()?.listConnectedChannels(botId) ?? [],
     });
     this.operationCoordinator = new LodyOperationCoordinator({
       onAvailabilityChange: config.onInboxAvailabilityChange,
@@ -6481,7 +6494,7 @@ export class MessageHandler {
         throw new Error('Project catalog is not ready');
       }
       const catalog = await this.workspaceDocument.repo.openFlockDoc(catalogId);
-      const projects = listWorkspaceProjects(readWorkspaceFlockRowsFromFlock(catalog.flock));
+      const projects = readWorkspaceProjectsFromFlock(catalog.flock);
       const sessions = (await listAliveSessionMetas(this.workspaceDocument)).map(
         ({ meta }) => meta
       );
@@ -6686,7 +6699,6 @@ export class MessageHandler {
       return;
     }
     if (!target) {
-      this.captureACPUpdateInvariant('out_of_turn_acp_update_without_target', sessionId, update);
       this.logger.debug(
         `[${sessionId}] Dropping ACP update without an active/finalized assistant entry target (${update.update.sessionUpdate})`
       );
@@ -6702,15 +6714,6 @@ export class MessageHandler {
       if (!reportsSessionActivity && isVisible) {
         this.sessionActivePresence.native.noteLateActivity(sessionId, getServerNow());
       }
-      this.captureACPUpdateInvariant(
-        'late_acp_update_routed_to_finalized_turn',
-        sessionId,
-        update,
-        {
-          assistantEntryId: target.assistantEntryId,
-          turnEpoch: target.turnEpoch,
-        }
-      );
     }
     this.recordTurnEvent(sessionId, target.turnEpoch, isVisible);
     state.acpUpdateBuffer.push({
@@ -6959,25 +6962,6 @@ export class MessageHandler {
       bySessionUpdate,
       contentTypes,
     });
-  }
-
-  private captureACPUpdateInvariant(
-    eventName: 'late_acp_update_routed_to_finalized_turn' | 'out_of_turn_acp_update_without_target',
-    sessionId: SessionId,
-    notification: AcpSessionNotification,
-    extra?: { assistantEntryId?: string; turnEpoch?: number }
-  ): void {
-    captureCli(
-      eventName,
-      {
-        workspace_id: this.workspaceId,
-        session_id: sessionId,
-        session_update: notification.update.sessionUpdate,
-        ...(extra?.assistantEntryId ? { assistant_entry_id: extra.assistantEntryId } : {}),
-        ...(typeof extra?.turnEpoch === 'number' ? { turn_epoch: extra.turnEpoch } : {}),
-      },
-      { tier: 'C' }
-    );
   }
 
   private getACPUpdateTargetKey(target: ACPUpdateTarget): string {

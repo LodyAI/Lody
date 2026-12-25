@@ -121,7 +121,7 @@ describe('BillingSettingsView', () => {
     expect(container?.textContent).not.toContain('Save 20%');
   });
 
-  it('offers a yearly switch during the first paid month after a gift ends', async () => {
+  it('hides the yearly switch while a gift schedule is still attached so payment never releases a schedule prematurely', async () => {
     await renderView({
       overview: {
         ...freeOverview,
@@ -138,7 +138,7 @@ describe('BillingSettingsView', () => {
     const button = Array.from(container!.querySelectorAll('button')).find(
       (item) => item.textContent === 'Switch to yearly'
     );
-    expect(button?.disabled).toBe(false);
+    expect(button).toBeUndefined();
   });
 
   it('shows the activating Plus plan instead of falling back to Free after checkout', async () => {

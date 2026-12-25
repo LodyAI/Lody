@@ -177,6 +177,8 @@ export type MobileChatCardStatus = {
   canManage: (chatId: string) => boolean;
   /** Rows the person may pin or unpin. */
   canPrefer: (chatId: string) => boolean;
+  /** Rows the person may Later. */
+  canSnooze: (chatId: string) => boolean;
   onLater: (chatId: string) => void;
   onSettle: (chatId: string) => void;
   /** True while a long press holds a row; swipes stand down. */
@@ -968,7 +970,9 @@ export function MobileChatListCard({
                         : undefined
                     }
                     onDelete={
-                      !conversation.readOnly && onRequestDelete
+                      (conversation.canPermanentDelete === true ||
+                        (!conversation.readOnly && conversation.canPermanentDelete !== false)) &&
+                      onRequestDelete
                         ? () => onRequestDelete(conversation.id)
                         : undefined
                     }
@@ -1046,7 +1050,9 @@ function statusSwipeActions(
     return [{ id: 'settle', onSelect: () => status.onSettle(conversation.id) }];
   return [
     { id: 'settle', onSelect: () => status.onSettle(conversation.id) },
-    { id: 'later', onSelect: () => status.onLater(conversation.id) },
+    ...(status.canSnooze(conversation.id)
+      ? [{ id: 'later' as const, onSelect: () => status.onLater(conversation.id) }]
+      : []),
   ];
 }
 
@@ -1195,11 +1201,16 @@ export function groupChats(
       const item = byId.get(row.id);
       if (!item) return [];
       const unread = row.unread && !item.hasUnreadMessages;
-      if (!unread && !row.idle && Boolean(item.isPinned) === defaultPin) return [item];
+      const isPinned = defaultPin && !row.followsParent;
+      // The wake-up time belongs to the row that was snoozed, not to those under it.
+      const staleSnooze = row.followsParent && item.snoozedUntil != null;
+      if (!unread && !row.idle && !staleSnooze && Boolean(item.isPinned) === isPinned)
+        return [item];
       return [
         {
           ...item,
-          isPinned: defaultPin,
+          isPinned,
+          ...(staleSnooze ? { snoozedUntil: null } : {}),
           ...(unread ? { hasUnreadMessages: true } : {}),
           ...(row.idle ? { isIdle: true } : {}),
         },
@@ -1678,8 +1689,19 @@ export function MobileChatList({
   } | null>(null);
 
   /* The full id set for "select-all" computations. Memoized so the
-     toolbar can read it cheaply on every render. */
-  const allIds = useMemo(() => chats.filter((c) => !c.readOnly).map((c) => c.id), [chats]);
+     toolbar can read it cheaply on every render. Only deletable archived
+     rows participate in permanent-delete multi-select (admins may delete
+     read-only archived rows they can see). */
+  const allIds = useMemo(
+    () =>
+      chats
+        .filter(
+          (c) => c.canPermanentDelete === true || (!c.readOnly && c.canPermanentDelete !== false)
+        )
+        .map((c) => c.id),
+    [chats]
+  );
+  const selectableIdSet = useMemo(() => new Set(allIds), [allIds]);
 
   /* When the underlying chat set changes (e.g. user flips the archive
      toggle off, or a delete completes), drop any ids that are no
@@ -1705,10 +1727,12 @@ export function MobileChatList({
      gesture take effect immediately (rather than a two-step "mode
      on, now tap to actually select"). */
   const enterModeWithSelection = (chatId: string) => {
+    if (!selectableIdSet.has(chatId)) return;
     setSelectionMode(true);
     setSelectedIds(new Set([chatId]));
   };
   const toggleOne = (chatId: string) => {
+    if (!selectableIdSet.has(chatId)) return;
     setSelectedIds((prev) => {
       const next = new Set(prev);
       if (next.has(chatId)) next.delete(chatId);
@@ -1832,6 +1856,7 @@ export function MobileChatList({
                 : undefined,
             canManage: statusList.canManage,
             canPrefer: statusList.canPrefer,
+            canSnooze: statusList.canSnooze,
             onLater: statusList.openLater,
             onSettle: statusCommands.settle,
             isLocked: statusList.drag.isLifted,
@@ -2083,7 +2108,7 @@ export function MobileChatList({
             <AlertDialog.Description>
               {(
                 selectionLabels?.confirmDescription ??
-                '将永久删除选中的 {count} 个对话，此操作不可恢复。'
+                '选中的 {count} 个对话将从所有设备上消失且无法恢复，其中的图片不会被删除。'
               ).replace('{count}', String(pendingDeleteCount))}
             </AlertDialog.Description>
           </AlertDialog.Header>

@@ -808,6 +808,15 @@ pub enum AcpPromptBlock {
     },
 }
 
+impl AcpPromptBlock {
+    /// Builds an `Image` block after healing `mime_type` from the Base64 magic prefix.
+    pub fn image_from_base64(data: impl Into<String>, declared_mime: Option<&str>) -> Self {
+        let data = data.into();
+        let mime_type = crate::SessionImageMime::heal_from_base64(&data, declared_mime);
+        Self::Image { data, mime_type }
+    }
+}
+
 pub trait AcpEventSink: Send + Sync {
     fn on_acp_event(&self, event: AcpInboundEvent);
 }

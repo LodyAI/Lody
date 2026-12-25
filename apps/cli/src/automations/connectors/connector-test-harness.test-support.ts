@@ -2,6 +2,7 @@ import { LoroRepo } from 'loro-repo';
 import {
   WORKSPACE_BOT_VERSION,
   derivePrimaryBotId,
+  getBotStateFlockDocId,
   getSessionRoomId,
   getWorkspaceFlockDocId,
   isBotBackgroundContextSession,
@@ -594,6 +595,10 @@ export async function createTriggerHarness(options: CreateTriggerHarnessOptions 
     get flock(): TriggerFlock {
       if (!flockHandle) throw new Error('Trigger harness was created with withFlock: false');
       return flockHandle.flock;
+    },
+    async getBotStateFlock(targetBotId: BotId = botId): Promise<TriggerFlock> {
+      if (!loroRepo) throw new Error('Trigger harness was created with withFlock: false');
+      return (await loroRepo.openFlockDoc(getBotStateFlockDocId(workspaceId, targetBotId))).flock;
     },
     getFlockWriteCount: () => flockWriteCount,
     getDoc: getOrCreateSessionDoc,

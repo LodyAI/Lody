@@ -7,9 +7,9 @@ import {
   buildBotCollabResultWakePrompt,
   createSessionBotMarker,
   findWorkspaceBotBySessionId,
+  getBotRequestsFlockDocId,
   getServerNow,
   getSessionRoomId,
-  getWorkspaceFlockDocId,
   isLodyMemoryBinding,
   pickBotCollabRequestBase,
   readSessionBotContextKind,
@@ -214,7 +214,8 @@ export class BotCollabRequestService {
       this.deps.manager.repo,
       this.deps.workspaceId,
       settled.toBotId,
-      BOT_COLLAB_REQUEST_RETENTION_LIMIT
+      BOT_COLLAB_REQUEST_RETENTION_LIMIT,
+      this.now()
     );
   }
 
@@ -955,7 +956,7 @@ export class BotCollabRequestService {
   private async attachFlockWatcher(): Promise<void> {
     const repo = this.deps.manager.repo;
     if (typeof repo?.openFlockDoc !== 'function') return;
-    const handle = await repo.openFlockDoc(getWorkspaceFlockDocId(this.deps.workspaceId));
+    const handle = await repo.openFlockDoc(getBotRequestsFlockDocId(this.deps.workspaceId));
     if (this.disposed) return;
 
     const flock = handle.flock as unknown as SubscribableFlockLike | undefined;
@@ -966,7 +967,7 @@ export class BotCollabRequestService {
         if (
           Array.isArray(events) &&
           events.length > 0 &&
-          events.every((event) => Array.isArray(event?.key) && event.key[0] !== 'botRequest')
+          events.every((event) => Array.isArray(event?.key) && event.key[0] !== 'request')
         ) {
           return;
         }

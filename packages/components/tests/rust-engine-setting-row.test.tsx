@@ -132,14 +132,18 @@ describe('the Lody Rust Engine setting in Beta features', () => {
     expect(toggle()).toBeNull();
   });
 
-  it('says which encrypted workspaces open on the Rust engine and what is not available yet', async () => {
+  it('says what runs on the Rust engine and how data carries over', async () => {
     ipc.view = nightlyOff;
     await mount();
     const text = container.textContent ?? '';
-    expect(text).toContain('local-only workspaces do not.');
     expect(text).toContain(
-      'Existing encrypted workspaces open after pairing this computer again or restoring from recovery.'
+      'Runs the local agent, sessions, chats, Today, sync, and encryption on the experimental Rust engine.'
     );
+    expect(text).toContain('cloud workspaces download again, local-only workspaces do not carry over');
+    expect(text).toContain(
+      'encrypted workspaces open after pairing this computer again or restoring from recovery.'
+    );
+    expect(text).toContain('Changes that have not been uploaded stay with the engine that made them.');
     expect(text).toContain('Changes apply after Lody restarts.');
   });
 

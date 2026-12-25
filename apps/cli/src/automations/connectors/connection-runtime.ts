@@ -1,5 +1,6 @@
 import { randomUUID } from 'node:crypto';
 import {
+  CONNECTOR_PLUGIN_CATALOG,
   SESSION_FILE_MAX_COUNT,
   SESSION_FILE_MAX_SIZE_BYTES,
   SESSION_IMAGE_MAX_COUNT,
@@ -22,11 +23,7 @@ import {
   type WorkspaceBot,
   type WorkspaceId,
 } from '@lody/shared';
-import {
-  deleteBotConnectionInRepo,
-  readWorkspaceBotByIdFromRepo,
-  writeBotConnectionInRepo,
-} from '@/bot/bot-catalog';
+import { readWorkspaceBotByIdFromRepo } from '@/bot/bot-catalog';
 import { enqueueBotSessionTurn } from '@/bot/bot-turn-enqueue';
 import type { LoroDocumentManager } from '@/lib/loro/doc';
 import type { SessionInputAttachment } from '@/lib/session-input-content';
@@ -72,7 +69,6 @@ import {
   recordKnownGroup,
   releaseInboundEventDedup,
   stageChannelInboundTurn,
-  toConnectionDoc,
   updateBoundIdentityDmChat,
   type ChannelRuntimeContext,
   type ConnectionStatusSnapshot,
@@ -393,25 +389,30 @@ export class BotConnectionRuntime {
     return disposals;
   }
 
-  private scheduleSyncConnectionDoc(row: StoredConnectionRow): void {
+  start(): void {
+    if (!this.lifecycle.tryStart()) return;
     this.lifecycle.track(
-      this.syncConnectionDoc(row).catch((error) => {
+      this.startEnabledConnections().catch((error) => {
         this.deps.logger.debug(
-          `[bot-connections] Failed to sync connection doc ${row.id}: ${formatErrorMessage(error)}`
+          `[bot-connections] Failed to start connections: ${formatErrorMessage(error)}`
         );
       })
     );
   }
 
-  start(): void {
-    if (!this.lifecycle.tryStart()) return;
-    this.lifecycle.track(
-      this.syncAllConnections().catch((error) => {
-        this.deps.logger.debug(
-          `[bot-connections] Failed to sync connections: ${formatErrorMessage(error)}`
-        );
-      })
-    );
+  /** Lists display titles of enabled channel connections owned by `botId` directly from SQLite. */
+  listConnectedChannels(botId: BotId): string[] {
+    if (this.lifecycle.isDisposingOrDisposed) return [];
+    const rows = this.deps.connection.raw
+      .prepare(`SELECT plugin_id FROM bot_connections WHERE bot_id = ? AND enabled = 1`)
+      .all(botId) as Array<{ plugin_id: string }>;
+    const titles = new Set<string>();
+    for (const row of rows) {
+      const manifest = CONNECTOR_PLUGIN_CATALOG.find((item) => item.id === row.plugin_id);
+      if (manifest && !manifest.capabilities.includes('channel')) continue;
+      titles.add(manifest?.defaultTitle || row.plugin_id);
+    }
+    return [...titles];
   }
 
   awaitPendingWork(): Promise<void> {
@@ -478,38 +479,6 @@ export class BotConnectionRuntime {
     throw new Error(
       `This ${providerLabel} app (${summary}) is already connected to another Bot on this machine. Disconnect it there first, or use a separate app.`
     );
-  }
-
-  private async syncConnectionDoc(row: StoredConnectionRow): Promise<void> {
-    if (!row.bot_id) return;
-    const doc = toConnectionDoc(this.runtimeCtx, row);
-    if (!doc) return;
-    try {
-      await writeBotConnectionInRepo(
-        this.deps.manager.repo,
-        this.deps.workspaceId,
-        row.bot_id as BotId,
-        doc
-      );
-    } catch (error) {
-      this.deps.logger.debug(
-        `[bot-connections] Failed to project connection ${row.id}: ${formatErrorMessage(error)}`
-      );
-    }
-  }
-
-  private async removeConnectionDoc(botId: BotId | null, connectionId: string): Promise<void> {
-    if (!botId) return;
-    try {
-      await deleteBotConnectionInRepo(
-        this.deps.manager.repo,
-        this.deps.workspaceId,
-        botId,
-        connectionId
-      );
-    } catch {
-      return;
-    }
   }
 
   private async stopConnectionHandle(connectionId: string): Promise<void> {
@@ -609,8 +578,6 @@ export class BotConnectionRuntime {
             )
             .run(handle.remoteBotName ?? null, handle.remoteBotId ?? null, now, row.id);
         });
-        const refreshed = this.getRow(row.id);
-        if (refreshed) this.scheduleSyncConnectionDoc(refreshed);
       }
       this.handleRuntimeStatusChange(row.id, status);
     } catch (error) {
@@ -631,8 +598,6 @@ export class BotConnectionRuntime {
         .prepare(`UPDATE bot_connections SET last_error = ?, updated_at = ? WHERE id = ?`)
         .run(errMsg, now, connectionId);
     });
-    const refreshed = this.getRow(connectionId);
-    if (refreshed) this.scheduleSyncConnectionDoc(refreshed);
   }
 
   private handleRuntimeStatusChange(
@@ -644,7 +609,8 @@ export class BotConnectionRuntime {
     if (!existing) return;
     const now = this.deps.now();
     if (status.state === 'connected') {
-      const shouldProject = existing.last_connected_at === null || Boolean(existing.last_error);
+      const shouldBumpUpdatedAt =
+        existing.last_connected_at === null || Boolean(existing.last_error);
       this.deps.connection.withImmediate(() => {
         this.deps.connection.raw
           .prepare(
@@ -654,30 +620,23 @@ export class BotConnectionRuntime {
           )
           .run(
             status.lastConnectedAt ?? now,
-            shouldProject ? now : existing.updated_at,
+            shouldBumpUpdatedAt ? now : existing.updated_at,
             connectionId
           );
       });
-      if (shouldProject) {
-        const refreshed = this.getRow(connectionId);
-        if (refreshed) this.scheduleSyncConnectionDoc(refreshed);
-      }
     } else if (status.state === 'error' && status.lastError) {
       this.recordConnectionError(connectionId, status.lastError.slice(0, 500));
     }
   }
 
-  private async syncAllConnections(): Promise<void> {
+  private async startEnabledConnections(): Promise<void> {
     if (!this.lifecycle.isRunning) return;
     const rows = this.deps.connection.raw
-      .prepare(`SELECT * FROM bot_connections`)
+      .prepare(`SELECT * FROM bot_connections WHERE enabled = 1`)
       .all() as StoredConnectionRow[];
     for (const row of rows) {
       if (!this.lifecycle.isRunning) return;
-      await this.syncConnectionDoc(row);
-      if (row.enabled === 1) {
-        await this.syncConnectionHandle(row);
-      }
+      await this.syncConnectionHandle(row);
     }
   }
 
@@ -900,7 +859,6 @@ export class BotConnectionRuntime {
       });
 
       const saved = this.getRow(resolvedConnectionId)!;
-      await this.syncConnectionDoc(saved);
       const activeHandle = this.activeHandles.get(resolvedConnectionId);
       const activeState = activeHandle?.getRuntimeStatus().state;
       const transportConfigUnchanged =
@@ -966,7 +924,6 @@ export class BotConnectionRuntime {
             .run(botId, enabled ? 1 : 0, now, connectionId);
         });
         const updated = this.getRow(connectionId)!;
-        await this.syncConnectionDoc(updated);
         await this.syncConnectionHandleUnlocked(updated);
         return this.snapshotResponse(botSessionId, botId, { connectionId });
       })
@@ -1004,7 +961,6 @@ export class BotConnectionRuntime {
             'bot-connections'
           );
         }
-        await this.removeConnectionDoc((existing?.bot_id as BotId | null) ?? botId, connectionId);
         return this.snapshotResponse(botSessionId, botId, { connectionId });
       })
     );
@@ -1038,8 +994,6 @@ export class BotConnectionRuntime {
         }
 
         const matched = outcome.candidate;
-        const refreshed = this.getRow(connectionId);
-        if (refreshed) await this.syncConnectionDoc(refreshed);
 
         const handle = this.activeHandles.get(connectionId);
         if (handle?.messenger && matched.chat_id) {
@@ -1077,8 +1031,6 @@ export class BotConnectionRuntime {
             .prepare(`UPDATE bot_connections SET updated_at = ? WHERE id = ?`)
             .run(now, connectionId);
         });
-        const refreshed = this.getRow(connectionId);
-        if (refreshed) await this.syncConnectionDoc(refreshed);
         return this.snapshotResponse(botSessionId, botId, { connectionId });
       })()
     );

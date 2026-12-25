@@ -190,6 +190,12 @@ pub struct SseEvent {
     pub data: String,
 }
 
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct SseOpenMetadata {
+    pub server_time_ms: Option<u64>,
+    pub stream_tail_offset: Option<String>,
+}
+
 impl SseEvent {
     pub fn decode_base64(&self) -> Option<Vec<u8>> {
         let trimmed = self.data.trim();
@@ -294,10 +300,33 @@ impl StreamsHttpClient {
         token: &str,
         cancel: &CancellationToken,
         on_open: O,
-        mut on_event: F,
+        on_event: F,
     ) -> PortResult<SseOutcome>
     where
         O: FnOnce(Option<u64>),
+        F: FnMut(SseEvent) -> Fut,
+        Fut: std::future::Future<Output = PortResult<()>>,
+    {
+        self.open_crdt_sse_once_with_metadata(
+            sse_url,
+            token,
+            cancel,
+            move |meta| on_open(meta.server_time_ms),
+            on_event,
+        )
+        .await
+    }
+
+    pub async fn open_crdt_sse_once_with_metadata<O, F, Fut>(
+        &self,
+        sse_url: &str,
+        token: &str,
+        cancel: &CancellationToken,
+        on_open: O,
+        mut on_event: F,
+    ) -> PortResult<SseOutcome>
+    where
+        O: FnOnce(SseOpenMetadata),
         F: FnMut(SseEvent) -> Fut,
         Fut: std::future::Future<Output = PortResult<()>>,
     {
@@ -342,7 +371,16 @@ impl StreamsHttpClient {
             ));
         }
         let authenticated_server_time_ms = parse_http_server_time_ms(resp.headers());
-        on_open(authenticated_server_time_ms);
+        let stream_tail_offset = resp
+            .headers()
+            .get("stream-tail-offset")
+            .and_then(|v| v.to_str().ok())
+            .map(|v| v.trim().to_string())
+            .filter(|v| !v.is_empty());
+        on_open(SseOpenMetadata {
+            server_time_ms: authenticated_server_time_ms,
+            stream_tail_offset,
+        });
 
         let mut buf: Vec<u8> = Vec::new();
         let mut current_event: Option<String> = None;

@@ -571,6 +571,13 @@ pub(crate) fn is_session_archived_or_deleted(
         return true;
     }
     let dp = runtime.data_plane_slot.read().clone();
+    if dp.as_ref().is_some_and(|sync| {
+        sync.is_meta_doc_deleted(workspace_id, &format!("session-{}", session_id.0))
+            .ok()
+            == Some(true)
+    }) {
+        return true;
+    }
     dp.as_ref()
         .and_then(|sync| {
             sync.read_session_meta_entry(workspace_id, &session_id.0)

@@ -3,8 +3,7 @@ import {
   getAgentRoleTargets,
   getWorkspaceFlockDocId,
   isMultiTargetAgentRole,
-  listWorkspaceAgentRoles,
-  readWorkspaceFlockRowsFromFlock,
+  readWorkspaceAgentRolesFromFlock,
   snapshotAgentRole,
   type AgentRole,
   type MachineId,
@@ -44,7 +43,7 @@ export const loadWorkspaceAgentRoleCatalog = async (
       ...(manager.workflowMachineId
         ? await manager.workflowAgentRoles(manager.workflowMachineId)
         : []),
-      ...listWorkspaceAgentRoles(readWorkspaceFlockRowsFromFlock(handle.flock)),
+      ...readWorkspaceAgentRolesFromFlock(handle.flock),
     ].map((role) => [role.id, role])
   );
 };

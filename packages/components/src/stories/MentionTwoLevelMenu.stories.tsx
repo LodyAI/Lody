@@ -582,13 +582,7 @@ const LONG_PROSE =
  * publishes its owner state, so browser tests can assert what the composer
  * holds after real keyboard, pointer, clipboard and IME input.
  */
-function EditorBehaviourHarness({
-  initialValue = '',
-  undoHistory = true,
-}: {
-  initialValue?: string;
-  undoHistory?: boolean;
-}) {
+function EditorBehaviourHarness({ initialValue = '' }: { initialValue?: string }) {
   const [value, setValue] = React.useState(initialValue);
   const [mentions, setMentions] = React.useState<MentionRange[]>([]);
   const [selected, setSelected] = React.useState<string[]>([]);
@@ -612,7 +606,6 @@ function EditorBehaviourHarness({
           onFilter={(options) => options}
           getMentionChip={getComposerMentionChip}
           onMentionClick={(mention) => setClicked(mention.value)}
-          undoHistory={undoHistory}
         >
           <MentionInput
             value={value}
@@ -1074,10 +1067,10 @@ export const EditorOverflow: Story = {
   render: () => <EditorBehaviourHarness initialValue={LONG_PROSE} />,
 };
 
-/** Behaviour harness with the editor's own undo, as a composer without quotes uses. */
+/** Behaviour harness kept for backwards-compatible story URL; shares the single Lexical undo stack. */
 export const EditorBehaviourEditorUndo: Story = {
   args: { search: '' },
-  render: () => <EditorBehaviourHarness undoHistory={false} />,
+  render: () => <EditorBehaviourHarness />,
 };
 
 /**

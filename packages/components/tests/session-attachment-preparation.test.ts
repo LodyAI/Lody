@@ -963,10 +963,15 @@ it('uploads compressed bytes for photos and untouched bytes for skipped images',
     .spyOn(sessionImageCompression, 'compressSessionImage')
     .mockImplementation(async (file) => {
       if (file.type === 'image/png') {
-        return { kind: 'kept', file };
+        return { kind: 'kept', file: file as sessionImageCompression.CanonicalSessionImageFile };
       }
       const smaller = new File([new Uint8Array(128)], 'photo.webp', { type: 'image/webp' });
-      return { kind: 'compressed', file: smaller, width: 2048, height: 1536 };
+      return {
+        kind: 'compressed',
+        file: smaller as sessionImageCompression.CanonicalSessionImageFile,
+        width: 2048,
+        height: 1536,
+      };
     });
 
   try {
@@ -1022,10 +1027,15 @@ it('sends compressed bytes instead of original disk path on Electron same-machin
     .spyOn(sessionImageCompression, 'compressSessionImage')
     .mockImplementation(async (file) => {
       if (file.type === 'image/png') {
-        return { kind: 'kept', file };
+        return { kind: 'kept', file: file as sessionImageCompression.CanonicalSessionImageFile };
       }
       const smaller = new File([new Uint8Array(256)], 'drop.webp', { type: 'image/webp' });
-      return { kind: 'compressed', file: smaller, width: 2048, height: 1536 };
+      return {
+        kind: 'compressed',
+        file: smaller as sessionImageCompression.CanonicalSessionImageFile,
+        width: 2048,
+        height: 1536,
+      };
     });
 
   try {

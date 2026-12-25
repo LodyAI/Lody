@@ -62,24 +62,15 @@ async function open() {
     document.querySelector<HTMLButtonElement>('button[aria-label="Approve"]')!.click()
   );
 }
-it('refreshes payment at the actual approval click and waits for it before admitting', async () => {
-  let finish!: () => void;
-  io.refresh.mockImplementation(
-    () =>
-      new Promise<void>((resolve) => {
-        finish = resolve;
-      })
-  );
+it('admits immediately on approval click without blocking on a legacy payment-readiness call', async () => {
   await open();
   expect(io.refresh).not.toHaveBeenCalled();
   const approve = [...document.querySelectorAll<HTMLButtonElement>('[role="dialog"] button')].find(
     (button) => button.textContent === 'Approve'
   )!;
   await act(async () => approve.click());
-  expect(io.refresh).toHaveBeenCalledOnce();
-  expect(io.review).not.toHaveBeenCalled();
+  expect(io.refresh).not.toHaveBeenCalled();
   expect(document.querySelector('[role="dialog"]')).toBeNull();
-  await act(async () => finish());
   expect(io.review).toHaveBeenCalledWith({ requestId: 'r1', decision: 'approved' });
 });
 it('blocks approval when debt is already known and offers recovery in the same dialog', async () => {

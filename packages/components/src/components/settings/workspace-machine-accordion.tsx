@@ -180,7 +180,7 @@ const styles = stylex.create({
    */
   fleetGrid: {
     display: 'grid',
-    gridTemplateColumns: '14px minmax(0, 1fr) minmax(96px, 160px) minmax(96px, auto) 14px',
+    gridTemplateColumns: '14px minmax(0, 1fr) clamp(76px, 24%, 160px) minmax(96px, auto) 14px',
     alignItems: 'center',
     columnGap: space[3],
     paddingInline: space[4],
@@ -215,24 +215,32 @@ const styles = stylex.create({
   },
   fleetMain: {
     minWidth: 0,
+    overflow: 'hidden',
     display: 'flex',
     flexDirection: 'column',
     gap: '2px',
   },
   fleetNameLine: {
     display: 'flex',
+    flexWrap: 'wrap',
     alignItems: 'center',
-    gap: space[2],
+    columnGap: space[2],
+    rowGap: '2px',
     minWidth: 0,
   },
   fleetName: {
     minWidth: 0,
+    maxWidth: '100%',
     overflow: 'hidden',
     textOverflow: 'ellipsis',
     whiteSpace: 'nowrap',
     fontSize: uiText.subheadlineSize,
     fontWeight: 500,
     color: colors.label,
+  },
+  fleetBadge: {
+    maxWidth: '100%',
+    minWidth: 0,
   },
   fleetMeta: {
     minWidth: 0,
@@ -586,10 +594,14 @@ export function WorkspaceMachineFleetRow({
           <span {...stylex.props(styles.fleetName)}>{machineName}</span>
           {cloudDisplay ? <CloudMachineSpecBadge shape={cloudDisplay.shape} /> : null}
           {meta.isLocal ? (
-            <Badge>{t('workspace.machines.thisDevice', 'This machine')}</Badge>
+            <Badge className={stylex.props(styles.fleetBadge).className}>
+              {t('workspace.machines.thisDevice', 'This machine')}
+            </Badge>
           ) : null}
           {hasUpdate ? (
-            <Badge tone="warning">{t('settings.machines.updateBadge', 'Update')}</Badge>
+            <Badge tone="warning" className={stylex.props(styles.fleetBadge).className}>
+              {t('settings.machines.updateBadge', 'Update')}
+            </Badge>
           ) : null}
         </div>
         <div {...stylex.props(styles.fleetMeta)}>

@@ -15,6 +15,7 @@ import {
   readWorkspaceBotForSession,
   resolveBotSessionBootstrap,
   resolveEffectiveTurnMemoryBinding,
+  type BotConnectedChannelsReader,
   type MemoryBootstrapReader,
 } from '@/bot/bot-catalog';
 import { verifyAutomationWorktreeHeads } from './automation-worktree';
@@ -991,6 +992,7 @@ export type SessionExecutionServiceDeps = {
   /** Evict idle sessions if system memory is under pressure */
   evictForMemoryPressure: (excludeSessionId?: SessionId) => Promise<MemoryPressureEvictionResult>;
   readMemoryBootstrap?: MemoryBootstrapReader;
+  listBotConnectedChannels?: BotConnectedChannelsReader;
 };
 
 const shouldRedactEnvKey = (key: string): boolean => /token|secret|password|passwd|key/i.test(key);
@@ -2027,22 +2029,6 @@ export class SessionExecutionService {
     if (turnId && analytics?.turnId === turnId) {
       this.turnAnalyticsBySession.delete(sessionId);
     }
-  }
-
-  private captureDuplicateDispatchPrevented(
-    sessionId: SessionId,
-    existingTurnId: string,
-    userTurnId: string | undefined
-  ): void {
-    captureCli(
-      'duplicate_dispatch_prevented',
-      {
-        ...this.baseSessionAnalyticsProps(sessionId),
-        existing_turn_id: existingTurnId,
-        ...(userTurnId ? { user_turn_id: userTurnId } : {}),
-      },
-      { tier: 'C' }
-    );
   }
 
   getExecutionSnapshot(sessionId: SessionId): SessionExecutionSnapshot {
@@ -5548,7 +5534,6 @@ export class SessionExecutionService {
     const existingRuntime = this.turnControl.get(sessionId)?.data;
     if (existingRuntime) {
       releaseConflict();
-      this.captureDuplicateDispatchPrevented(sessionId, existingRuntime.turnId, userTurnId);
       this.deps.logger.warn(
         `[${sessionId}] Prevented duplicate visible turn dispatch while turn ${existingRuntime.turnId} is active`
       );
@@ -5689,7 +5674,6 @@ export class SessionExecutionService {
       if (!registered) {
         const activeTurnId = this.turnControl.get(sessionId)?.turnId ?? turnId;
         this.deps.clearConversationTurn(sessionId, turnId);
-        this.captureDuplicateDispatchPrevented(sessionId, activeTurnId, userTurnId);
         span.end({ outcome: 'duplicate', activeTurnId });
         return 'duplicate';
       }
@@ -8230,6 +8214,7 @@ export class SessionExecutionService {
       const restoreBotBootstrap = yield* self.tryPromise(() =>
         resolveBotSessionBootstrap(self.deps.workspaceDocument.repo, message.workspaceId, meta, {
           readMemoryBootstrap: self.deps.readMemoryBootstrap,
+          listConnectedChannels: self.deps.listBotConnectedChannels,
           requesterUserId: userId,
           explicitMemory: acpSessionConfig.memory,
         })
@@ -9396,6 +9381,7 @@ export class SessionExecutionService {
       existingMeta,
       {
         readMemoryBootstrap: this.deps.readMemoryBootstrap,
+        listConnectedChannels: this.deps.listBotConnectedChannels,
         requesterUserId: message.userId,
         explicitMemory: acpSessionConfig.memory,
       }

@@ -33,7 +33,11 @@ import {
   BotConnectionRuntimeStatusSchema,
   ConnectorPluginIdSchema,
 } from './bot-connectors';
-import { BotConnectorStatusSummarySchema, BotTriggerActionSchema } from './bot-triggers';
+import {
+  BotConnectorStatusSummarySchema,
+  BotTriggerActionSchema,
+  BotTriggerDocSchema,
+} from './bot-triggers';
 import { BOT_COLLAB_REQUEST_STATUSES, BotCollabRequestActionSchema } from './bot-requests';
 import { BotExternalRefSchema } from './bot-work-items';
 import { AgentRoleSnapshotSchema } from './message-author';
@@ -2835,6 +2839,7 @@ export const LocalSessionControlResponseSchema = z.discriminatedUnion('type', [
       remoteBotId: z.string().optional(),
       connectors: BotConnectorStatusSummarySchema.optional(),
       lastCheckAtByTriggerId: z.record(z.string(), z.number()).optional(),
+      triggers: z.array(BotTriggerDocSchema).optional(),
       connections: z.array(BotConnectionDocSchema).optional(),
       connectionRuntimeById: z.record(z.string(), BotConnectionRuntimeStatusSchema).optional(),
       pendingPairings: z.array(BotConnectionPendingPairingSchema).optional(),

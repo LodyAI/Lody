@@ -7,7 +7,7 @@ use lody_app::{
     SESSION_FILE_MAX_SIZE_BYTES, SESSION_IMAGE_MAX_COUNT, SESSION_IMAGE_MAX_SIZE_BYTES,
     SendLocalFilesRequest, SessionId, WorkspaceId,
 };
-use lody_ports::names_local_workspace;
+use lody_ports::{SessionImageMime, names_local_workspace};
 use lody_wire::{
     SessionAttachmentPrepareResponse, SessionFileSendLocalResponse,
     SessionImagePrepareLocalResponse, SessionImageResolveLocalResponse,
@@ -70,20 +70,20 @@ fn sanitize_upload_file_name(raw: &str, fallback: &str) -> String {
     }
 }
 
-fn resolve_allowed_image_mime(path: &Path) -> Option<&'static str> {
-    let ext = path
-        .extension()
-        .and_then(|e| e.to_str())
-        .map(str::trim)
-        .unwrap_or("")
-        .to_ascii_lowercase();
-    match ext.as_str() {
-        "png" => Some("image/png"),
-        "jpg" | "jpeg" => Some("image/jpeg"),
-        "webp" => Some("image/webp"),
-        "gif" => Some("image/gif"),
-        _ => None,
-    }
+fn read_image_header_prefix(path: &Path) -> Result<Vec<u8>, UploadFailure> {
+    use std::io::Read as _;
+    let file = std::fs::File::open(path).map_err(|err| UploadFailure {
+        error_code: "invalid_file",
+        message: format!("cannot read image '{}': {err}", path.display()),
+    })?;
+    let mut header = Vec::new();
+    file.take(4096)
+        .read_to_end(&mut header)
+        .map_err(|err| UploadFailure {
+            error_code: "invalid_file",
+            message: format!("cannot read image '{}': {err}", path.display()),
+        })?;
+    Ok(header)
 }
 
 fn resolve_upload_file_mime(path: &Path, mime_override: Option<&str>) -> String {
@@ -223,13 +223,10 @@ pub(crate) async fn upload_session_images_core(
         let mut validated = Vec::with_capacity(paths.len());
         for path in paths {
             validate_regular_upload_file(&path, SESSION_IMAGE_MAX_SIZE_BYTES, "image")?;
-            let mime = resolve_allowed_image_mime(&path).ok_or_else(|| UploadFailure {
-                error_code: "invalid_file",
-                message: format!(
-                    "unsupported image file extension (expected PNG, JPG, JPEG, WEBP, or GIF): '{}'",
-                    path.display()
-                ),
-            })?;
+            let header = read_image_header_prefix(&path)?;
+            let mime = SessionImageMime::validate_for_upload(&header, Some(&path), None)
+                .map_err(map_port_upload_error)?
+                .as_str();
             let file_name = sanitize_upload_file_name(
                 path.file_name().and_then(|n| n.to_str()).unwrap_or("image"),
                 "image",

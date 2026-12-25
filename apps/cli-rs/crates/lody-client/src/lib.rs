@@ -8,6 +8,7 @@
 pub mod auth;
 mod catalog_sync;
 mod commands;
+mod deleted_session_purge;
 pub mod desktop_workspace;
 pub mod doc_bridge;
 pub mod e2ee;
