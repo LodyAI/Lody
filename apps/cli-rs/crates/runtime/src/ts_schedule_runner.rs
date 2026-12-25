@@ -570,24 +570,12 @@ fn write_session_meta_fields_from_object(
     session_id: &str,
     meta_obj: &serde_json::Map<String, Value>,
 ) -> PortResult<()> {
-    let room_id = format!("session-{session_id}");
-    let exists_key = ["e", room_id.as_str()];
-    let owned_keys: Vec<([String; 3], &Value)> = meta_obj
+    let fields: std::collections::BTreeMap<String, Value> = meta_obj
         .iter()
         .filter(|(_, v)| !v.is_null())
-        .map(|(k, v)| (["m".to_string(), room_id.clone(), k.clone()], v))
+        .map(|(k, v)| (k.clone(), v.clone()))
         .collect();
-    let true_val = json!(true);
-    let mut batch: Vec<(&[&str], &Value)> = Vec::with_capacity(owned_keys.len() + 1);
-    batch.push((&exists_key, &true_val));
-    let slices: Vec<[&str; 3]> = owned_keys
-        .iter()
-        .map(|(parts, _)| [parts[0].as_str(), parts[1].as_str(), parts[2].as_str()])
-        .collect();
-    for (idx, (_, val)) in owned_keys.iter().enumerate() {
-        batch.push((&slices[idx], *val));
-    }
-    dp.flock_put_batch(workspace_id, &DataPlaneRoom::Meta, &batch)
+    dp.create_loro_session_meta(workspace_id, session_id, &fields)
 }
 
 #[allow(clippy::too_many_arguments)]

@@ -1020,34 +1020,71 @@ impl DaemonRuntime {
             crate::ignore_unwired(deps.inbox.set_inbox_paused(&ws, &sid, true))
                 .log_warn_if_err("runtime.pause_inbox_on_archive");
 
+            let session_doc_id = format!("session-{}", sid.0);
             let meta = match deps.engine.read_session_meta(&ws, &sid) {
                 Ok(Some(mut existing)) => {
                     existing.status = SessionRunStatus::Archived;
                     existing.queue_paused = true;
-                    existing
+                    Some(existing)
                 }
-                Ok(None) | Err(_) => SessionMetaSnapshot {
-                    workspace_id: ws.clone(),
-                    session_id: sid.clone(),
-                    root_session_id: sid.clone(),
-                    owner_user_id: UserId("local-host".to_string()),
-                    owner_machine_id: deps.machine_id.clone(),
-                    deleted: false,
-                    local_project_id: None,
-                    base_branch: None,
-                    title: None,
-                    status: SessionRunStatus::Archived,
-                    queue_paused: true,
-                    queued_count: 0,
-                    agent_config_id: None,
-                    agent_config_fingerprint: None,
-                    latest_user_msg_id: None,
-                    last_handled_user_msg_id: None,
-                    linked_pull_requests: Vec::new(),
-                },
+                Ok(None) => {
+                    let deleted_check = dp_opt
+                        .as_ref()
+                        .map(|dp| dp.is_meta_doc_deleted(&ws, &session_doc_id));
+                    match deleted_check {
+                        Some(Ok(true)) => None,
+                        Some(Err(err)) => {
+                            lody_telemetry::tracing::warn!(
+                                workspace_id = %ws.0,
+                                session_id = %sid.0,
+                                error = %err,
+                                "runtime.check_deleted_on_archive"
+                            );
+                            None
+                        }
+                        None | Some(Ok(false)) => Some(SessionMetaSnapshot {
+                            workspace_id: ws.clone(),
+                            session_id: sid.clone(),
+                            root_session_id: sid.clone(),
+                            owner_user_id: UserId("local-host".to_string()),
+                            owner_machine_id: deps.machine_id.clone(),
+                            deleted: false,
+                            local_project_id: None,
+                            base_branch: None,
+                            title: None,
+                            status: SessionRunStatus::Archived,
+                            queue_paused: true,
+                            queued_count: 0,
+                            agent_config_id: None,
+                            agent_config_fingerprint: None,
+                            latest_user_msg_id: None,
+                            last_handled_user_msg_id: None,
+                            linked_pull_requests: Vec::new(),
+                        }),
+                    }
+                }
+                Err(err) => {
+                    lody_telemetry::tracing::warn!(
+                        workspace_id = %ws.0,
+                        session_id = %sid.0,
+                        error = %err,
+                        "runtime.read_session_meta_on_archive"
+                    );
+                    None
+                }
             };
-            crate::ignore_unwired(deps.engine.upsert_session_meta(&meta))
-                .log_warn_if_err("runtime.upsert_archived_session_meta");
+            let Some(meta) = meta else {
+                return false;
+            };
+            if let Err(err) = crate::ignore_unwired(deps.engine.upsert_session_meta(&meta)) {
+                lody_telemetry::tracing::warn!(
+                    workspace_id = %ws.0,
+                    session_id = %sid.0,
+                    error = %err,
+                    "runtime.upsert_archived_session_meta"
+                );
+                return false;
+            }
 
             let mut dp_confirmed = false;
             if let Some(dp) = dp_opt {
@@ -2540,5 +2577,169 @@ mod tests {
             "AUTOMATION_PERMISSION_UNCONFIRMED"
         );
         assert_eq!(missing_unconfirmed.kind, PortErrorKind::Unavailable);
+    }
+
+    #[tokio::test]
+    async fn record_archive_tombstone_preserves_deleted_session_and_rejects_meta_read_error() {
+        use lody_engine::{LoroEngineHub, RepoEngineClient};
+        use lody_ports::{
+            DataPlaneRoom, DataPlaneSyncPort, EnginePort, MachineId, WorkspaceSecurityMode,
+        };
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let ws = WorkspaceId("ws_archive_tombstone_guard".to_string());
+        let mid = MachineId("m_archive_tombstone_guard".to_string());
+        let deleted_sid = SessionId("sess_deleted_before_archive".to_string());
+        let live_sid = SessionId("sess_live_before_archive".to_string());
+
+        let hub = LoroEngineHub::in_memory(mid.clone());
+        let engine = Arc::new(RepoEngineClient::new(Arc::clone(&hub)));
+
+        let make_snap = |sid: &SessionId, deleted: bool| SessionMetaSnapshot {
+            workspace_id: ws.clone(),
+            session_id: sid.clone(),
+            root_session_id: sid.clone(),
+            owner_user_id: UserId("u_owner".to_string()),
+            owner_machine_id: mid.clone(),
+            deleted,
+            local_project_id: None,
+            base_branch: None,
+            title: Some("Title".to_string()),
+            status: SessionRunStatus::Idle,
+            queue_paused: false,
+            queued_count: 0,
+            agent_config_id: None,
+            agent_config_fingerprint: None,
+            latest_user_msg_id: None,
+            last_handled_user_msg_id: None,
+            linked_pull_requests: Vec::new(),
+        };
+
+        engine
+            .upsert_session_meta(&make_snap(&deleted_sid, false))
+            .unwrap();
+        engine
+            .upsert_session_meta(&make_snap(&live_sid, false))
+            .unwrap();
+        // Permanently delete deleted_sid.
+        engine
+            .upsert_session_meta(&make_snap(&deleted_sid, true))
+            .unwrap();
+
+        let deps = crate::DaemonDependencies {
+            engine: Arc::clone(&engine) as Arc<dyn EnginePort>,
+            history: Arc::new(TestStubHistory),
+            inbox: GatedInboxStore::new(None, None).0,
+            acp: Arc::new(InstantCompleteAcpLauncher),
+            clock: Arc::new(lody_ports::VirtualClock::new(1_000)),
+            ids: Arc::new(lody_ports::SequentialIdGenerator::new(1)),
+            ..crate::test_support::noop_deps(mid.clone())
+        };
+        let rt = crate::DaemonRuntime::with_settling_timeout(deps, Duration::from_millis(200))
+            .with_data_plane(Arc::clone(&hub) as Arc<dyn DataPlaneSyncPort>);
+
+        // 1. Archiving a permanently deleted session must NOT resurrect e = false.
+        rt.record_archive_tombstone(&ws, &deleted_sid).await;
+        assert_eq!(
+            hub.flock_get_value(
+                &ws,
+                &DataPlaneRoom::Meta,
+                &["e", "session-sess_deleted_before_archive"]
+            )
+            .unwrap(),
+            Some(json!(false)),
+            "record_archive_tombstone must not resurrect a permanently deleted session"
+        );
+        assert!(
+            engine
+                .read_session_meta(&ws, &deleted_sid)
+                .unwrap()
+                .is_none()
+        );
+
+        // 2. Archiving a live session still works as before.
+        rt.record_archive_tombstone(&ws, &live_sid).await;
+        assert_eq!(
+            hub.flock_get_value(
+                &ws,
+                &DataPlaneRoom::Meta,
+                &["e", "session-sess_live_before_archive"]
+            )
+            .unwrap(),
+            Some(json!(true))
+        );
+        assert_eq!(
+            engine
+                .read_session_meta(&ws, &live_sid)
+                .unwrap()
+                .map(|m| m.status),
+            Some(SessionRunStatus::Archived)
+        );
+
+        // 3. A Meta read error must NOT be treated as "no such conversation" to synthesize a live record.
+        struct FailingReadEngine {
+            upserts: Arc<AtomicUsize>,
+        }
+        impl EnginePort for FailingReadEngine {
+            fn is_connected(&self) -> bool {
+                true
+            }
+            fn read_session_meta(
+                &self,
+                _: &WorkspaceId,
+                _: &SessionId,
+            ) -> PortResult<Option<SessionMetaSnapshot>> {
+                Err(PortError::new(
+                    PortErrorKind::Unavailable,
+                    "simulated sqlite busy",
+                ))
+            }
+            fn list_session_metas(&self, _: &WorkspaceId) -> PortResult<Vec<SessionMetaSnapshot>> {
+                Ok(Vec::new())
+            }
+            fn upsert_session_meta(&self, _: &SessionMetaSnapshot) -> PortResult<()> {
+                self.upserts.fetch_add(1, Ordering::SeqCst);
+                Ok(())
+            }
+            fn is_message_queue_paused(&self, _: &WorkspaceId, _: &SessionId) -> PortResult<bool> {
+                Ok(false)
+            }
+            fn read_workspace_security_mode(
+                &self,
+                _: &WorkspaceId,
+            ) -> PortResult<WorkspaceSecurityMode> {
+                Ok(WorkspaceSecurityMode::Plaintext)
+            }
+            fn set_message_queue_paused(
+                &self,
+                _: &WorkspaceId,
+                _: &SessionId,
+                _: bool,
+            ) -> PortResult<()> {
+                Ok(())
+            }
+        }
+        let upserts = Arc::new(AtomicUsize::new(0));
+        let err_deps = crate::DaemonDependencies {
+            engine: Arc::new(FailingReadEngine {
+                upserts: Arc::clone(&upserts),
+            }),
+            history: Arc::new(TestStubHistory),
+            inbox: GatedInboxStore::new(None, None).0,
+            acp: Arc::new(InstantCompleteAcpLauncher),
+            clock: Arc::new(lody_ports::VirtualClock::new(1_000)),
+            ids: Arc::new(lody_ports::SequentialIdGenerator::new(1)),
+            ..crate::test_support::noop_deps(mid)
+        };
+        let err_rt =
+            crate::DaemonRuntime::with_settling_timeout(err_deps, Duration::from_millis(200));
+        err_rt
+            .record_archive_tombstone(&ws, &SessionId("sess_err_read".to_string()))
+            .await;
+        assert_eq!(
+            upserts.load(Ordering::SeqCst),
+            0,
+            "Meta read error must not synthesize and upsert a fresh live record"
+        );
     }
 }
