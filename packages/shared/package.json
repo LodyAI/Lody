@@ -307,6 +307,10 @@
     "./prompt-suggestions": {
       "types": "./src/prompt-suggestions.ts",
       "import": "./src/prompt-suggestions.ts"
+    },
+    "./session-stream-gc": {
+      "types": "./src/session-stream-gc.ts",
+      "import": "./src/session-stream-gc.ts"
     }
   },
   "scripts": {
