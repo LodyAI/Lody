@@ -45,11 +45,28 @@
 - **Different agents, different machines.** Switch mid-chat, or let one agent delegate to others with `@Role`.
 - **Test beside the chat.** Operate a remote iOS or Android simulator, or annotate a live web page directly.
 
+<p align="center">
+  <a href="https://lody.ai/docs/ai-providers/">
+    <picture>
+      <source media="(prefers-color-scheme: dark)" srcset="./site-docs/public/_docs-assets/readme-agents-en.webp" />
+      <source media="(prefers-color-scheme: light)" srcset="./site-docs/public/_docs-assets/readme-agents-en-light.webp" />
+      <img src="./site-docs/public/_docs-assets/readme-agents-en.webp" alt="Built-in Lody providers: Codex, Claude Code, Antigravity, Grok, Pi, Kimi Code, Devin, DeepSeek Harness, MiniMax Code, Bub, Dimcode, plus any ACP agent" width="800" />
+    </picture>
+  </a>
+</p>
+
+<p align="center">
+  <sub>
+    Built-in support for 11 <a href="https://lody.ai/docs/ai-providers/">AI Providers</a>, 3 Claude-compatible presets (GLM, MiMo, MiniMax), and the <a href="https://agentclientprotocol.com/get-started/registry">ACP Registry</a>.<br />
+    Works with any <a href="https://lody.ai/docs/acp-feature-support/">ACP</a>-compatible agent — implement ACP to connect your own harness.
+  </sub>
+</p>
+
 ## Quick start
 
 1. **Install and sign in:** Download from [lody.ai/download](https://lody.ai/download/) (or `brew install --cask lody` on macOS) and sign in. Pair the native [iOS](https://apps.apple.com/us/app/lody-run-code-agent-anywhere/id6761373528) or [Android](https://play.google.com/store/apps/details?id=ai.lody.android) app to keep going from anywhere.
 2. **Connect an agent:** Open **Settings → AI Providers** to add Claude Code, Codex, or another [supported provider](https://lody.ai/docs/ai-providers/).
-3. **Open a project and start coding:** Pick a local folder or GitHub/GitLab repo. Already using Claude Code or Codex? Your `CLAUDE.md`, `AGENTS.md`, skills, and terminal commands stay untouched — you can also import local history.
+3. **Open a project and start coding:** Pick a local folder or GitHub/GitLab repo. Already using Claude Code or Codex? Your local agent configs, plugins, skills, `CLAUDE.md` / `AGENTS.md`, and terminal commands carry over untouched — and you can import local history.
 
 ### Connect a remote server or cloud VM (optional)
 

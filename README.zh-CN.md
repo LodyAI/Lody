@@ -45,11 +45,28 @@
 - **不同 Agent，不同机器：** 对话中途随时换 Agent，也能用 `@Role` 让一个 Agent 给其他 Agent 派活。
 - **边聊边试：** 在对话旁直接操作远程 iOS 或 Android 模拟器，或在实时网页上点选批注。
 
+<p align="center">
+  <a href="https://lody.ai/zh/docs/ai-providers/">
+    <picture>
+      <source media="(prefers-color-scheme: dark)" srcset="./site-docs/public/_docs-assets/readme-agents-zh.webp" />
+      <source media="(prefers-color-scheme: light)" srcset="./site-docs/public/_docs-assets/readme-agents-zh-light.webp" />
+      <img src="./site-docs/public/_docs-assets/readme-agents-zh.webp" alt="Lody 内置支持的 11 款 Coding Agent：Codex、Claude Code、Antigravity、Grok、Pi、Kimi Code、Devin、DeepSeek Harness、MiniMax Code、Bub、Dimcode，以及任意 ACP Agent" width="800" />
+    </picture>
+  </a>
+</p>
+
+<p align="center">
+  <sub>
+    深度内置 11 款 <a href="https://lody.ai/zh/docs/ai-providers/">AI Providers</a>、3 套 Claude 兼容预设（GLM、MiMo、MiniMax）与 <a href="https://agentclientprotocol.com/get-started/registry">ACP Registry</a>。<br />
+    支持接入所有兼容 <a href="https://lody.ai/zh/docs/acp-feature-support/">ACP</a> 协议的 Agent — 只要实现 ACP，也能直接接入你自己的 Harness。
+  </sub>
+</p>
+
 ## 快速开始
 
 1. **安装并登录：** 前往 [lody.ai/zh/download](https://lody.ai/zh/download/) 下载桌面端（macOS 也可用 `brew install --cask lody`）并登录。装上原生 [iOS](https://apps.apple.com/cn/app/lody/id6761373528) 或 [Android](https://play.google.com/store/apps/details?id=ai.lody.android) 客户端，离开电脑也能接着做。
 2. **连接 Agent：** 打开 **设置 → AI Providers**，添加 Claude Code、Codex 或其他[支持的 Agent](https://lody.ai/zh/docs/ai-providers/)。
-3. **打开项目，开始写代码：** 选择本地文件夹或 GitHub / GitLab 仓库。已经在用 Claude Code 或 Codex？`CLAUDE.md`、`AGENTS.md`、skills 和终端命令全部不受影响，还能导入本地历史会话。
+3. **打开项目，开始写代码：** 选择本地文件夹或 GitHub / GitLab 仓库。已经在用 Claude Code 或 Codex？你本地的 Agent 配置、插件（Plugins）、Skills、`CLAUDE.md` / `AGENTS.md` 和终端命令都能直接沿用，还能导入本地历史会话。
 
 ### 接入远程服务器或云主机（可选）
 
