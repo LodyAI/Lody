@@ -56,19 +56,19 @@
 macOS / Linux：
 
 ```bash
-curl -fsSL 'https://api.lody.ai/install.sh' | sh -s -- --channel 'stable'
+curl -fsSL https://api.lody.ai/install.sh | sh
 ```
 
 Windows（PowerShell）：
 
 ```powershell
-& ([scriptblock]::Create((irm 'https://api.lody.ai/install.ps1'))) -Channel 'stable'
+irm https://api.lody.ai/install.ps1 | iex
 ```
 
 <details>
 <summary>先审后跑、安装参数、npm 与 CLI 用法</summary>
 
-- **先审后跑：** 先运行 `curl -fsSL 'https://api.lody.ai/install.sh' | less` 检查脚本内容。安装脚本会下载经过 SHA-256 校验、内置 Node.js 的运行时（无需预装 Node），随后登录并启动 daemon。
+- **先审后跑：** 先运行 `curl -fsSL https://api.lody.ai/install.sh | less` 检查脚本内容。安装脚本会下载经过 SHA-256 校验、内置 Node.js 的运行时（无需预装 Node），随后登录并启动 daemon。
 - **常用参数：** `--channel stable|nightly`、`--no-start`、`--no-modify-path`、`--replace`（PowerShell 对应 `-Channel`、`-NoStart`、`-NoModifyPath`、`-Replace`）。
 - **无浏览器环境：** 安装脚本会打印登录链接；也可以在 App 里选择 **添加机器 → 命令行**，复制带一次性配对令牌的命令。
 - **更新与 npm：** macOS 和 Linux 支持远程更新 daemon，Windows 重新运行安装脚本即可。也可以用 `npm install -g lody` 或 `npx lody`，但需要手动更新。

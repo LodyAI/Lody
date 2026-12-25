@@ -56,19 +56,19 @@
 macOS / Linux:
 
 ```bash
-curl -fsSL 'https://api.lody.ai/install.sh' | sh -s -- --channel 'stable'
+curl -fsSL https://api.lody.ai/install.sh | sh
 ```
 
 Windows (PowerShell):
 
 ```powershell
-& ([scriptblock]::Create((irm 'https://api.lody.ai/install.ps1'))) -Channel 'stable'
+irm https://api.lody.ai/install.ps1 | iex
 ```
 
 <details>
 <summary>Inspect script, installer options, npm, and CLI usage</summary>
 
-- **Inspect first:** `curl -fsSL 'https://api.lody.ai/install.sh' | less`. The installer downloads a SHA-256-verified runtime with bundled Node.js (no system Node required), signs in, and starts the daemon.
+- **Inspect first:** `curl -fsSL https://api.lody.ai/install.sh | less`. The installer downloads a SHA-256-verified runtime with bundled Node.js (no system Node required), signs in, and starts the daemon.
 - **Options:** `--channel stable|nightly`, `--no-start`, `--no-modify-path`, `--replace` (PowerShell: `-Channel`, `-NoStart`, `-NoModifyPath`, `-Replace`).
 - **Headless machines:** Without a browser, the installer prints a sign-in link; or choose **Add machine -> Command line** in the app for a one-time pairing token.
 - **Updates & npm:** macOS and Linux daemons update remotely; Windows reruns the installer. `npm install -g lody` and `npx lody` are available but not auto-updated by Lody.
