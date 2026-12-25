@@ -263,7 +263,6 @@ import {
   arePastedTextDraftsEqual,
   createPastedTextFile,
   getPastedTextCharacterCount,
-  getPastedTextDraftsAfterInsertion,
   insertPastedTextDraft,
   isPastedTextTooLarge,
   normalizePastedTextDraft,
@@ -2052,6 +2051,7 @@ function WorkspaceChatLanding({
       const selectionEnd = promptSelection?.end ?? null;
       const result = insertPastedTextDraft({
         currentValue,
+        drafts: pastedTextDrafts,
         pastedText: normalizedText,
         displayText: wrapPastedTextChipLabel(
           t('composer.pastedTextInlineLabel', '[Pasted {{charCount}} chars]', {
@@ -2087,23 +2087,18 @@ function WorkspaceChatLanding({
       setSessionState((prev) => ({
         ...prev,
         prompt: result.nextValue,
-        pastedTextDrafts: getPastedTextDraftsAfterInsertion({
-          drafts: prev.pastedTextDrafts ?? [],
-          draft: result.draft,
-          editStart: result.draft.start,
-          editEnd,
-        }),
+        pastedTextDrafts: result.nextDrafts,
       }));
       setComposerStatus(null);
 
       requestAnimationFrame(() => {
         promptTextareaRef.current?.focus();
-        setComposerSelection(promptTextareaRef.current, result.draft.end, result.draft.end);
+        setComposerSelection(promptTextareaRef.current, result.caret, result.caret);
       });
 
       return true;
     },
-    [numberFormatter, prompt, setSessionState, t]
+    [numberFormatter, pastedTextDrafts, prompt, setSessionState, t]
   );
 
   useEffect(() => {

@@ -722,18 +722,22 @@ export class ScrollController {
 
   /** Put row `index` at the viewport's top edge (outline and search jumps). */
   jumpToIndex(index: number, smooth = false): void {
-    if (this.disposed) return;
     const row = this.rows[index];
+    if (row) this.jumpToRow(row.key, 0, smooth);
+  }
+
+  /** Put the point `offsetPx` into a row, or above it when negative, at the viewport's top edge. */
+  jumpToRow(rowKey: string, offsetPx: number, smooth = false): void {
+    if (this.disposed) return;
+    const row = this.rows[this.geometry.indexOfKey(rowKey)];
     if (!row) return;
     this.cancelEntryAnchor();
     this.resetReaderInput();
     this.cancelGlide();
-    const anchor = this.anchorForRow(index);
-    if (!anchor) return;
-    const settle: Intent = { kind: 'read', anchor, screenY: 0 };
+    const settle: Intent = { kind: 'read', anchor: anchorOfRow(row, offsetPx), screenY: 0 };
     this.setIntent(settle);
     if (smooth && !this.host.prefersReducedMotion()) {
-      this.startGlide(row.key, 0, settle);
+      this.startGlide(rowKey, -offsetPx, settle);
       return;
     }
     this.run('jump', true);

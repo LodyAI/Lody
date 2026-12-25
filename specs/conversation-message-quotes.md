@@ -26,7 +26,8 @@ the [existing scroll contract](conversation-scroll.md).
 
 The quote is a read-only snapshot of the selected text at capture time. Preview
 shows that snapshot; later source changes do not alter it. Removal and editor
-undo/redo treat it as a unit. Activating a sent quote in a conversation scrolls
+undo/redo treat it as a unit. Activating a quote in the composer returns
+to the passage it was taken from. Activating a sent quote in a conversation scrolls
 to the matching earlier passage (reverse-matched without extra wire metadata) and
 highlights it transiently, expanding folded work when needed; when the origin is
 unavailable, a read-only snapshot dialog/sheet opens instead of expanding inline

@@ -118,6 +118,9 @@ const EngineRowItem = memo(function EngineRowItem({
   );
 });
 
+/** The viewport's edges fade out over the messages. */
+const EDGE_FADE_PX = 64;
+
 /**
  * The conversation list: rendered and scrolled by the conversation scroll engine
  * (`lib/conversation-scroll`). The engine is the viewport's only
@@ -159,6 +162,13 @@ export function EngineConversationScroller({
   const spacerRef = useRef<HTMLDivElement | null>(null);
   const rowElements = useRef(new Map<string, HTMLElement>());
   const keyOfElement = useRef(new WeakMap<Element, string>());
+  const closestRow = useCallback((start: Element) => {
+    for (let element: Element | null = start; element; element = element.parentElement) {
+      const key = keyOfElement.current.get(element);
+      if (key !== undefined) return { element, key };
+    }
+    return null;
+  }, []);
   const pendingDisclosureReveal = useRef<{ button: HTMLElement; rowKey: string } | null>(null);
   const rowObserver = useRef<ResizeObserver | null>(null);
   const cancelTouchRef = useRef<(() => void) | null>(null);
@@ -390,6 +400,24 @@ export function EngineConversationScroller({
         cancelTouchRef.current?.();
         controller.jumpToIndex(index, smooth);
       },
+      revealContent: (content, { smooth }) => {
+        const viewport = viewportRef.current;
+        const start = 'startContainer' in content ? content.startContainer.parentElement : content;
+        const row = start && closestRow(start);
+        const line = content.getClientRects()[0];
+        if (!viewport || !row || !line) return;
+        const viewportRect = viewport.getBoundingClientRect();
+        const scale = viewportRect.height / viewport.clientHeight;
+        if (!(scale > 0)) return;
+        const top = (line.top - viewportRect.top) / scale;
+        const lineHeight = Math.min(line.height / scale, 48);
+        const height = controller.viewportSize;
+        if (top >= EDGE_FADE_PX && top + lineHeight <= height - EDGE_FADE_PX) return;
+        cancelTouchRef.current?.();
+        // Leave some of what precedes the line above it.
+        const intoRow = (line.top - row.element.getBoundingClientRect().top) / scale;
+        controller.jumpToRow(row.key, intoRow - height / 4, smooth);
+      },
       scrollToBottom: () => {
         cancelTouchRef.current?.();
         controller.scrollToBottom();
@@ -407,7 +435,7 @@ export function EngineConversationScroller({
     return () => {
       handleRef.current = null;
     };
-  }, [controller, handleRef]);
+  }, [closestRow, controller, handleRef]);
 
   const registerRow = useCallback((element: HTMLElement | null, key: string) => {
     const previous = rowElements.current.get(key);
@@ -706,14 +734,13 @@ export function EngineConversationScroller({
       button
     )
       return;
-    let row: HTMLElement | null = button;
-    while (row && !keyOfElement.current.has(row)) row = row.parentElement;
+    const row = closestRow(button);
     if (!row) return;
-    const rowKey = keyOfElement.current.get(row)!;
+    const rowKey = row.key;
     const viewportRect = viewport.getBoundingClientRect();
     const scale = viewport.clientHeight > 0 ? viewportRect.height / viewport.clientHeight : 1;
     if (!(scale > 0)) return;
-    const rowRect = row.getBoundingClientRect();
+    const rowRect = row.element.getBoundingClientRect();
     const buttonRect = button.getBoundingClientRect();
     pendingDisclosureReveal.current =
       isMobile && button.getAttribute('aria-expanded') === 'false' ? { button, rowKey } : null;
