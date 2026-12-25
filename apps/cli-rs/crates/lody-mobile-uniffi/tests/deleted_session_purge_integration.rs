@@ -166,6 +166,17 @@ fn list_v2_outbox_rooms(db_path: &Path) -> Vec<(i32, String)> {
         .expect("collect v2_sync_outbox")
 }
 
+fn read_v2_meta_tx_id(db_path: &Path) -> i64 {
+    let conn = Connection::open_with_flags(db_path, OpenFlags::SQLITE_OPEN_READ_ONLY)
+        .expect("open namespace sqlite db");
+    conn.query_row(
+        "SELECT CAST(v AS INTEGER) FROM v2_meta WHERE k = 'tx_id'",
+        [],
+        |row| row.get(0),
+    )
+    .expect("read v2_meta tx_id")
+}
+
 fn count_v2_roost_kv_rows(db_path: &Path) -> i64 {
     let conn = Connection::open_with_flags(db_path, OpenFlags::SQLITE_OPEN_READ_ONLY)
         .expect("open namespace sqlite db");
@@ -801,6 +812,143 @@ async fn concurrent_desktop_and_client_delete_room_on_shared_engine_is_safe() {
             .iter()
             .any(|(kind, id)| *kind == RoomKind::Meta.as_i32() && id == "meta"),
         "meta room must remain"
+    );
+    runtime.stop().await.expect("stop runtime");
+}
+
+#[tokio::test]
+async fn second_start_with_already_purged_deletions_performs_zero_storage_writes() {
+    let dir = make_temp_dir("restart-zero-writes");
+    let ws = WorkspaceId("ws-purge-restart".to_string());
+
+    // First run: seed 60 permanently deleted sessions in Meta with NO local content rooms
+    // (equivalent to already-purged or never-opened remote deletions).
+    let engine = RepoEngine::open_dir(&dir).expect("open real RepoEngine");
+    let repo_client = engine.connect_in_process(ClientOptions::default());
+    let ns = repo_client.namespace(ws.0.clone(), NamespaceConfig::default());
+    let meta_ops: Vec<FlockOp> = (0..60)
+        .map(|i| mark_doc_deleted(session_doc_id(&SessionId(format!("old-{i}")))))
+        .collect();
+    ns.meta()
+        .batch(meta_ops, None)
+        .await
+        .expect("seed 60 deleted meta tombstones");
+    // Ensure workspace flock exists once before measuring restart writes.
+    let _ = ns
+        .flock(format!("{}:wf:workspace", ws.0))
+        .batch(
+            vec![FlockOp::Put {
+                key: flock_key(&["marker", "init"]),
+                value: wire_val(&json!(true)),
+            }],
+            None,
+        )
+        .await
+        .expect("seed workspace flock");
+
+    let db_path = ns_db_path(&dir, &ws);
+    let runtime1 = start_plaintext_runtime(&dir, repo_client.clone(), &ws).await;
+    let _ = runtime1
+        .runtime_call(Some(&ws), "requestCatalog", json!({ "workspaceId": ws.0 }))
+        .await
+        .expect("first start requestCatalog");
+    // Let first start settle.
+    tokio::time::sleep(Duration::from_millis(350)).await;
+    runtime1.stop().await.expect("stop runtime 1");
+
+    // Second start on the same real SQLite store: storage tx_id must NOT move at all.
+    let tx_before = read_v2_meta_tx_id(&db_path);
+    let runtime2 = start_plaintext_runtime(&dir, repo_client.clone(), &ws).await;
+    let _ = runtime2
+        .runtime_call(Some(&ws), "requestCatalog", json!({ "workspaceId": ws.0 }))
+        .await
+        .expect("second start requestCatalog");
+    tokio::time::sleep(Duration::from_millis(350)).await;
+    let tx_after = read_v2_meta_tx_id(&db_path);
+    runtime2.stop().await.expect("stop runtime 2");
+
+    assert_eq!(
+        tx_after, tx_before,
+        "second start with 60 already-purged deletions must perform zero storage writes (tx_id moved from {tx_before} to {tx_after})"
+    );
+}
+
+#[tokio::test]
+async fn partly_purged_conversation_finishes_remaining_rooms_on_next_start() {
+    let dir = make_temp_dir("partly-purged");
+    let engine = RepoEngine::open_dir(&dir).expect("open real RepoEngine");
+    let repo_client = engine.connect_in_process(ClientOptions::default());
+    let ws = WorkspaceId("ws-purge-partial".to_string());
+    let ns = repo_client.namespace(ws.0.clone(), NamespaceConfig::default());
+
+    // 1. Only `<ws>:fi:<sid>` remains on disk.
+    let only_fi = SessionId("partial-fi".to_string());
+    ns.meta()
+        .batch(vec![mark_doc_deleted(session_doc_id(&only_fi))], None)
+        .await
+        .expect("mark only_fi deleted");
+    ns.flock(format!("{}:fi:{}", ws.0, only_fi.0))
+        .batch(
+            vec![FlockOp::Put {
+                key: flock_key(&["file", "leftover.rs"]),
+                value: wire_val(&json!({ "hash": "leftover" })),
+            }],
+            None,
+        )
+        .await
+        .expect("seed leftover fi");
+
+    // 2. Only `<ws>:sh:<sid>` (Roost) remains on disk.
+    let only_roost = SessionId("partial-roost".to_string());
+    ns.meta()
+        .batch(vec![mark_doc_deleted(session_doc_id(&only_roost))], None)
+        .await
+        .expect("mark only_roost deleted");
+    let key_b64 = STANDARD.encode(b"k-partial-roost");
+    ns.roost(session_roost_id(&ws, &only_roost))
+        .write_batch(
+            vec![
+                RoostBatchWrite::CreateOnce {
+                    key_b64: key_b64.clone(),
+                    parents: Vec::new(),
+                    content_json: json!({ "role": "user", "text": "leftover roost" }).to_string(),
+                },
+                RoostBatchWrite::SealOnce {
+                    key_b64,
+                    expected_next_seq: 1,
+                },
+            ],
+            RoostWriteBatchOpts {
+                owner_b64: STANDARD.encode([0x11u8; 32]),
+                ..RoostWriteBatchOpts::default()
+            },
+        )
+        .await
+        .expect("seed leftover roost");
+
+    // 3. Only `session-<sid>` (LoroDoc) remains on disk.
+    let only_doc = SessionId("partial-doc".to_string());
+    ns.meta()
+        .batch(vec![mark_doc_deleted(session_doc_id(&only_doc))], None)
+        .await
+        .expect("mark only_doc deleted");
+    let doc = session_doc(&ns, &only_doc);
+    patch_doc(
+        &doc,
+        vec![json!({ "op": "set", "path": ["session", "title"], "value": "leftover doc" })],
+    )
+    .await;
+
+    let db_path = ns_db_path(&dir, &ws);
+    let runtime = start_plaintext_runtime(&dir, repo_client.clone(), &ws).await;
+
+    wait_until_session_purged(&db_path, &ws, &only_fi).await;
+    wait_until_session_purged(&db_path, &ws, &only_roost).await;
+    wait_until_session_purged(&db_path, &ws, &only_doc).await;
+    assert_eq!(
+        count_v2_roost_kv_rows(&db_path),
+        0,
+        "leftover Roost kv rows must be scrubbed"
     );
     runtime.stop().await.expect("stop runtime");
 }

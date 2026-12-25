@@ -20,14 +20,17 @@ use serde_json::Value;
 use tokio::sync::Notify;
 
 use crate::catalog_sync::{FlockRowMap, canonical_flock_key};
-use crate::rooms::{flock_key, parse_session_id_from_doc_id, session_doc_id, session_roost_id};
+use crate::rooms::{
+    flock_key, is_path_not_found_client_error, parse_session_id_from_doc_id, session_doc_id,
+    session_roost_id, wire_path_from_segments,
+};
 use crate::session_sync::WorkspaceSessionCoordinator;
 
 /// Maximum deleted sessions purged per pass before yielding a bounded interval so
 /// startup catch-up over a large backlog does not starve app opening or foreground RPCs.
 pub(crate) const MAX_DELETED_SESSIONS_PER_PASS: usize = 50;
 const PURGE_BATCH_YIELD_MS: u64 = 250;
-const MAX_PURGED_CACHE_ENTRIES: usize = 4_096;
+const PROBE_KEY: &str = "__lody_purge_probe";
 
 /// Canonical Code Collab file-index Flock room id (`{workspaceId}:fi:{sessionId}`).
 pub(crate) fn session_file_index_flock_id(
@@ -138,7 +141,14 @@ struct PurgerState {
     pending: VecDeque<(SessionId, u64)>,
     queued: HashSet<SessionId>,
     gen_by_session: HashMap<SessionId, u64>,
+    /// Settled deleted sessions for the lifetime of this attached workspace (pruned whenever
+    /// a session returns to active or leaves Meta, so its size stays bounded by Meta itself
+    /// and never resets mid-run).
     purged: HashSet<SessionId>,
+    /// Sessions whose Roost `DeleteRoom` previously failed in this run (after `v2_rooms` may
+    /// already have been removed before `purge_stream`), so retries bypass the `RoostReadTurns`
+    /// probe and re-issue `DeleteRoom` directly.
+    roost_purge_unconfirmed: HashSet<SessionId>,
 }
 
 /// Per-workspace bounded background purger for permanently deleted session rooms.
@@ -170,6 +180,7 @@ impl DeletedSessionPurger {
             st.gen_by_session.insert(sid.clone(), next_gen);
             st.queued.remove(&sid);
             st.purged.remove(&sid);
+            st.roost_purge_unconfirmed.remove(&sid);
         }
     }
 
@@ -226,6 +237,7 @@ impl DeletedSessionPurger {
                 st.gen_by_session.insert(sid.clone(), next_gen);
                 st.queued.remove(&sid);
                 st.purged.remove(&sid);
+                st.roost_purge_unconfirmed.remove(&sid);
             }
 
             for sid in deleted_list {
@@ -275,10 +287,22 @@ impl DeletedSessionPurger {
         if st.gen_by_session.get(sid).copied() != Some(expected_gen) {
             return;
         }
-        if st.purged.len() >= MAX_PURGED_CACHE_ENTRIES {
-            st.purged.clear();
-        }
         st.purged.insert(sid.clone());
+    }
+
+    fn is_roost_purge_unconfirmed(&self, sid: &SessionId) -> bool {
+        self.state.lock().roost_purge_unconfirmed.contains(sid)
+    }
+
+    fn mark_roost_purge_unconfirmed(&self, sid: &SessionId) {
+        self.state
+            .lock()
+            .roost_purge_unconfirmed
+            .insert(sid.clone());
+    }
+
+    fn clear_roost_purge_unconfirmed(&self, sid: &SessionId) {
+        self.state.lock().roost_purge_unconfirmed.remove(sid);
     }
 
     /// Background worker loop owned by `WorkspaceCatalogCoordinator` (aborted on detach/stop).
@@ -305,6 +329,36 @@ impl DeletedSessionPurger {
                 processed += 1;
 
                 if !self.generation_matches(&sid, expected_gen) {
+                    continue;
+                }
+
+                // Cheap local-only read probes (0 write transactions, 0 room creation, 0 network)
+                // so already-purged or never-opened deletions cost zero storage writes on restart.
+                let probe = probe_session_rooms_locally(
+                    &repo_client,
+                    &workspace_id,
+                    &sid,
+                    self.is_roost_purge_unconfirmed(&sid),
+                )
+                .await;
+
+                if !self.generation_matches(&sid, expected_gen) {
+                    continue;
+                }
+
+                if probe.all_absent() {
+                    if let Some(coord) = get_session_coord() {
+                        coord.evict_deleted_session(&sid);
+                    }
+                    self.mark_purged(&sid, expected_gen);
+                    tokio::task::yield_now().await;
+                    continue;
+                }
+
+                if !probe.any_present() {
+                    // At least one room probe failed (e.g. locked E2EE or transient storage error)
+                    // and none confirmed present: skip without caching completion.
+                    tokio::task::yield_now().await;
                     continue;
                 }
 
@@ -344,30 +398,32 @@ impl DeletedSessionPurger {
                                 Ok(true) => {}
                                 Ok(false) | Err(_) => return false,
                             }
-                            purge_session_rooms_once(
+                            purge_present_session_rooms(
                                 repo_ref,
                                 &ns,
                                 ws_ref,
                                 sid_ref,
                                 purger_ref,
                                 expected_gen,
+                                probe,
                             )
                             .await
                         })
                         .await
                 } else {
-                    purge_session_rooms_once(
+                    purge_present_session_rooms(
                         &repo_client,
                         &ns,
                         &workspace_id,
                         &sid,
                         &self,
                         expected_gen,
+                        probe,
                     )
                     .await
                 };
 
-                if all_ok {
+                if all_ok && !probe.any_unknown() {
                     self.mark_purged(&sid, expected_gen);
                 }
 
@@ -378,6 +434,151 @@ impl DeletedSessionPurger {
                 tokio::time::sleep(Duration::from_millis(PURGE_BATCH_YIELD_MS)).await;
             }
         }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum LocalRoomPresence {
+    Present,
+    Absent,
+    Unknown,
+}
+
+#[derive(Debug, Clone, Copy)]
+struct SessionRoomsProbe {
+    doc: LocalRoomPresence,
+    roost: LocalRoomPresence,
+    fi: LocalRoomPresence,
+    fis: LocalRoomPresence,
+}
+
+impl SessionRoomsProbe {
+    fn all_absent(self) -> bool {
+        self.doc == LocalRoomPresence::Absent
+            && self.roost == LocalRoomPresence::Absent
+            && self.fi == LocalRoomPresence::Absent
+            && self.fis == LocalRoomPresence::Absent
+    }
+
+    fn any_present(self) -> bool {
+        self.doc == LocalRoomPresence::Present
+            || self.roost == LocalRoomPresence::Present
+            || self.fi == LocalRoomPresence::Present
+            || self.fis == LocalRoomPresence::Present
+    }
+
+    fn any_unknown(self) -> bool {
+        self.doc == LocalRoomPresence::Unknown
+            || self.roost == LocalRoomPresence::Unknown
+            || self.fi == LocalRoomPresence::Unknown
+            || self.fis == LocalRoomPresence::Unknown
+    }
+}
+
+/// Read-only local presence probe for a single room.
+///
+/// Uses `DocRead`, `RoostReadTurns { limit: 0 }`, and `FlockGet` which go through
+/// `existing_or_loaded_room_handle` -> `storage.load_room` -> read-only primary-key lookup on
+/// `v2_rooms`. For an absent room this returns `RoomNotFound` immediately with zero write
+/// transactions, zero `tx_id` bumps, zero checkpoints, zero room creation, and zero network I/O.
+async fn probe_room_exists_locally(
+    repo_client: &RepoClient,
+    workspace_id: &WorkspaceId,
+    room: RoomKey,
+) -> LocalRoomPresence {
+    match room.kind {
+        RoomKind::LoroDoc => {
+            let Ok(path) = wire_path_from_segments(&[Value::String(PROBE_KEY.to_string())]) else {
+                return LocalRoomPresence::Unknown;
+            };
+            match repo_client
+                .raw_call(ClientRequest::DocRead {
+                    namespace: workspace_id.0.clone(),
+                    room,
+                    path,
+                })
+                .await
+            {
+                Ok(_) => LocalRoomPresence::Present,
+                Err(err) if is_room_not_found(&err) => LocalRoomPresence::Absent,
+                Err(err) if is_path_not_found_client_error(&err) => LocalRoomPresence::Present,
+                Err(_) => LocalRoomPresence::Unknown,
+            }
+        }
+        RoomKind::RoostStream => {
+            match repo_client
+                .raw_call(ClientRequest::RoostReadTurns {
+                    namespace: workspace_id.0.clone(),
+                    room,
+                    limit: 0,
+                })
+                .await
+            {
+                Ok(_) => LocalRoomPresence::Present,
+                Err(err) if is_room_not_found(&err) => LocalRoomPresence::Absent,
+                Err(_) => LocalRoomPresence::Unknown,
+            }
+        }
+        RoomKind::Flock => {
+            match repo_client
+                .raw_call(ClientRequest::FlockGet {
+                    namespace: workspace_id.0.clone(),
+                    room,
+                    key: flock_key(&[PROBE_KEY]),
+                })
+                .await
+            {
+                Ok(_) => LocalRoomPresence::Present,
+                Err(err) if is_room_not_found(&err) => LocalRoomPresence::Absent,
+                Err(_) => LocalRoomPresence::Unknown,
+            }
+        }
+        _ => LocalRoomPresence::Absent,
+    }
+}
+
+async fn probe_session_rooms_locally(
+    repo_client: &RepoClient,
+    workspace_id: &WorkspaceId,
+    session_id: &SessionId,
+    force_roost_present: bool,
+) -> SessionRoomsProbe {
+    let doc = probe_room_exists_locally(
+        repo_client,
+        workspace_id,
+        RoomKey::doc(session_doc_id(session_id)),
+    )
+    .await;
+    let roost = if force_roost_present {
+        LocalRoomPresence::Present
+    } else {
+        probe_room_exists_locally(
+            repo_client,
+            workspace_id,
+            RoomKey::new(
+                RoomKind::RoostStream,
+                session_roost_id(workspace_id, session_id),
+            ),
+        )
+        .await
+    };
+    let fi = probe_room_exists_locally(
+        repo_client,
+        workspace_id,
+        RoomKey::flock(session_file_index_flock_id(workspace_id, session_id)),
+    )
+    .await;
+    let fis = probe_room_exists_locally(
+        repo_client,
+        workspace_id,
+        RoomKey::flock(session_file_index_signal_flock_id(workspace_id, session_id)),
+    )
+    .await;
+    SessionRoomsProbe {
+        doc,
+        roost,
+        fi,
+        fis,
     }
 }
 
@@ -408,97 +609,113 @@ fn is_room_not_found(err: &ClientError) -> bool {
     matches!(err, ClientError::Rpc(RepoError::RoomNotFound(_)))
 }
 
-/// Deletes every local content room of `session_id` independently without touching `RoomKey::meta()`.
+/// Deletes only the locally present content rooms of `session_id` independently without touching
+/// `RoomKey::meta()`.
 ///
-/// Returns `true` iff every room was deleted (or already absent) and the session was not
+/// Returns `true` iff every present room was deleted (or already absent) and the session was not
 /// resurrected mid-purge.
-async fn purge_session_rooms_once(
+async fn purge_present_session_rooms(
     repo_client: &RepoClient,
     ns: &Namespace,
     workspace_id: &WorkspaceId,
     session_id: &SessionId,
     purger: &DeletedSessionPurger,
     expected_gen: u64,
+    probe: SessionRoomsProbe,
 ) -> bool {
     let mut all_ok = true;
 
     // 1. Session LoroDoc (`session-<sid>`) — also clears its ephemeral presence room.
-    if !purger.generation_matches(session_id, expected_gen) {
-        return false;
-    }
-    if let Err(err) = ns.doc(session_doc_id(session_id), None).delete().await
-        && !is_room_not_found(&err)
-    {
-        all_ok = false;
-        tracing::debug!(
-            workspace_id = %workspace_id.0,
-            session_id = %session_id.0,
-            error = %err,
-            "failed to delete session doc room during deleted-session purge"
-        );
+    if probe.doc == LocalRoomPresence::Present {
+        if !purger.generation_matches(session_id, expected_gen) {
+            return false;
+        }
+        if let Err(err) = ns.doc(session_doc_id(session_id), None).delete().await
+            && !is_room_not_found(&err)
+        {
+            all_ok = false;
+            tracing::debug!(
+                workspace_id = %workspace_id.0,
+                session_id = %session_id.0,
+                error = %err,
+                "failed to delete session doc room during deleted-session purge"
+            );
+        }
     }
 
     // 2. Session Roost history stream (`<ws>:sh:<sid>`) — also scrubs `v2_roost_kv`.
-    if !purger.generation_matches(session_id, expected_gen) {
-        return false;
-    }
-    let roost_room = RoomKey::new(
-        RoomKind::RoostStream,
-        session_roost_id(workspace_id, session_id),
-    );
-    if let Err(err) = repo_client
-        .raw_call(ClientRequest::DeleteRoom {
-            namespace: workspace_id.0.clone(),
-            room: roost_room,
-        })
-        .await
-        && !is_room_not_found(&err)
-    {
-        all_ok = false;
-        tracing::debug!(
-            workspace_id = %workspace_id.0,
-            session_id = %session_id.0,
-            error = %err,
-            "failed to delete session roost stream during deleted-session purge"
+    if probe.roost == LocalRoomPresence::Present {
+        if !purger.generation_matches(session_id, expected_gen) {
+            return false;
+        }
+        let roost_room = RoomKey::new(
+            RoomKind::RoostStream,
+            session_roost_id(workspace_id, session_id),
         );
+        match repo_client
+            .raw_call(ClientRequest::DeleteRoom {
+                namespace: workspace_id.0.clone(),
+                room: roost_room,
+            })
+            .await
+        {
+            Ok(_) => purger.clear_roost_purge_unconfirmed(session_id),
+            Err(err) if is_room_not_found(&err) => purger.clear_roost_purge_unconfirmed(session_id),
+            Err(err) => {
+                // `delete_room` removes `v2_rooms` before calling `purge_stream`; keep this
+                // session flagged so a retry in this run re-issues `DeleteRoom` directly.
+                purger.mark_roost_purge_unconfirmed(session_id);
+                all_ok = false;
+                tracing::debug!(
+                    workspace_id = %workspace_id.0,
+                    session_id = %session_id.0,
+                    error = %err,
+                    "failed to delete session roost stream during deleted-session purge"
+                );
+            }
+        }
     }
 
     // 3. Per-session Code Collab file-index Flock (`<ws>:fi:<sid>`).
-    if !purger.generation_matches(session_id, expected_gen) {
-        return false;
-    }
-    if let Err(err) = ns
-        .flock(session_file_index_flock_id(workspace_id, session_id))
-        .delete()
-        .await
-        && !is_room_not_found(&err)
-    {
-        all_ok = false;
-        tracing::debug!(
-            workspace_id = %workspace_id.0,
-            session_id = %session_id.0,
-            error = %err,
-            "failed to delete session fi flock during deleted-session purge"
-        );
+    if probe.fi == LocalRoomPresence::Present {
+        if !purger.generation_matches(session_id, expected_gen) {
+            return false;
+        }
+        if let Err(err) = ns
+            .flock(session_file_index_flock_id(workspace_id, session_id))
+            .delete()
+            .await
+            && !is_room_not_found(&err)
+        {
+            all_ok = false;
+            tracing::debug!(
+                workspace_id = %workspace_id.0,
+                session_id = %session_id.0,
+                error = %err,
+                "failed to delete session fi flock during deleted-session purge"
+            );
+        }
     }
 
     // 4. Per-session Code Collab file-index signal Flock (`<ws>:fis:<sid>`).
-    if !purger.generation_matches(session_id, expected_gen) {
-        return false;
-    }
-    if let Err(err) = ns
-        .flock(session_file_index_signal_flock_id(workspace_id, session_id))
-        .delete()
-        .await
-        && !is_room_not_found(&err)
-    {
-        all_ok = false;
-        tracing::debug!(
-            workspace_id = %workspace_id.0,
-            session_id = %session_id.0,
-            error = %err,
-            "failed to delete session fis flock during deleted-session purge"
-        );
+    if probe.fis == LocalRoomPresence::Present {
+        if !purger.generation_matches(session_id, expected_gen) {
+            return false;
+        }
+        if let Err(err) = ns
+            .flock(session_file_index_signal_flock_id(workspace_id, session_id))
+            .delete()
+            .await
+            && !is_room_not_found(&err)
+        {
+            all_ok = false;
+            tracing::debug!(
+                workspace_id = %workspace_id.0,
+                session_id = %session_id.0,
+                error = %err,
+                "failed to delete session fis flock during deleted-session purge"
+            );
+        }
     }
 
     all_ok
@@ -579,5 +796,35 @@ mod tests {
         // Re-deleting a previously resurrected session re-enqueues cleanly.
         purger.enqueue_deleted([s1.clone()]);
         assert_eq!(purger.pop_next().map(|(sid, _)| sid), Some(s1));
+    }
+
+    #[test]
+    fn purger_settles_beyond_4096_deleted_sessions_across_baseline_reconciles() {
+        let purger = DeletedSessionPurger::new();
+        let mut rows = FlockRowMap::new();
+        for i in 0..5_000 {
+            insert_row(
+                &mut rows,
+                vec![json!("e"), json!(format!("session-old-{i}"))],
+                json!(false),
+            );
+        }
+
+        purger.reconcile_baseline(&rows);
+        let mut count = 0usize;
+        while let Some((sid, purge_gen)) = purger.pop_next() {
+            purger.mark_purged(&sid, purge_gen);
+            count += 1;
+        }
+        assert_eq!(count, 5_000);
+        assert!(!purger.has_pending());
+
+        // Subsequent baseline reconciles (e.g. from flush_after_mutation / requestCatalog)
+        // must not re-enqueue any of the 5,000 already-settled sessions.
+        purger.reconcile_baseline(&rows);
+        assert!(
+            !purger.has_pending(),
+            "purger must remain settled beyond 4,096 deleted sessions"
+        );
     }
 }
