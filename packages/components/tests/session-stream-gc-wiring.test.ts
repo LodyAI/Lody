@@ -239,6 +239,7 @@ describe('session-stream-gc web/desktop wiring', () => {
     const runNow = Date.UTC(2026, 8, 1, 0, 0, 0);
     const removedReasons: string[] = [];
 
+    let tokenIatSec = Math.floor(runNow / 1000);
     const runtime = {
       open: async () => {
         throw new Error('unused');
@@ -285,11 +286,11 @@ describe('session-stream-gc web/desktop wiring', () => {
           );
         }
         return {
-          token: makeTestJwt(Math.floor(runNow / 1000)),
+          token: makeTestJwt(tokenIatSec),
           bucketId: 'lody-ec',
           gatewayBaseUrl: 'https://streams.example.test',
           expiresIn: 300,
-          expiresAt: runNow + 300_000,
+          expiresAt: tokenIatSec * 1000 + 300_000,
         };
       },
       seal: async () => ({ header: new Uint8Array([3]), sealed: new Uint8Array([1, 2, 3]) }),
@@ -668,6 +669,586 @@ describe('session-stream-gc web/desktop wiring', () => {
     } finally {
       await sessionStoreCache.disposeAll();
       await codeCollabFileIndexCache.dispose();
+      await repo.destroy();
+    }
+  });
+
+  it('keeps meta GC not-ready across repeated failed syncs, later readable frames, concurrent opens, corrupt frames, and key arrival until a full syncMeta succeeds; unreadable private doc never blocks meta GC', async () => {
+    const { createWorkspaceStreamsTransport } = await import(
+      '@/providers/workspace-streams-transport'
+    );
+    const { createE2eeContent } = await import('@/providers/desktop-e2ee-content');
+    const { createWorkspaceRepoStorage } = await import('@/providers/workspace-repo-storage');
+    const { InMemoryRemoteCursorStore } = await import('@loro-dev/streams-crdt');
+    const { createSessionStreamGcRunner } = await import('@lody/shared/session-stream-gc');
+
+    const workspaceId = 'ws_enc_meta_gen' as import('@lody/shared').WorkspaceId;
+    const genesisHash = 'c'.repeat(64);
+    const streamsBaseUrl = 'https://streams.meta-gen.invalid';
+
+    const batches: Uint8Array[] = [];
+    const offsetStr = (n: number) => String(n).padStart(20, '0');
+    const totalBytes = () => batches.reduce((acc, b) => acc + b.byteLength, 0);
+    const concat = (parts: Uint8Array[]) => {
+      const out = new Uint8Array(parts.reduce((acc, b) => acc + b.byteLength, 0));
+      let pos = 0;
+      for (const p of parts) {
+        out.set(p, pos);
+        pos += p.byteLength;
+      }
+      return out;
+    };
+
+    const originalFetch = globalThis.fetch;
+    globalThis.fetch = (async (input: string | URL | Request, init?: RequestInit) => {
+      const url = new URL(input instanceof Request ? input.url : input);
+      const method = (init?.method ?? 'GET').toUpperCase();
+      if (method === 'PUT') {
+        return new Response(null, {
+          status: 201,
+          headers: { 'Stream-Next-Offset': offsetStr(totalBytes()) },
+        });
+      }
+      if (method === 'POST') {
+        const body = new Uint8Array(await new Response(init?.body).arrayBuffer());
+        batches.push(body);
+        const hdrs = new Headers(init?.headers);
+        return new Response(null, {
+          status: 200,
+          headers: {
+            'Stream-Next-Offset': offsetStr(totalBytes()),
+            'Stream-Up-To-Date': 'true',
+            'Producer-Epoch': hdrs.get('Producer-Epoch') ?? '0',
+            'Producer-Seq': hdrs.get('Producer-Seq') ?? '0',
+          },
+        });
+      }
+      if (method === 'HEAD') {
+        return new Response(null, {
+          status: 200,
+          headers: {
+            'Stream-Next-Offset': offsetStr(totalBytes()),
+            'Stream-Snapshot-Offset': '-1',
+            'Content-Type': 'application/octet-stream',
+          },
+        });
+      }
+      if (url.pathname.endsWith('/bootstrap')) {
+        return new Response(
+          new Blob([
+            '--cp\r\nContent-Type: application/octet-stream\r\n\r\n',
+            new Uint8Array(0),
+            '\r\n--cp--\r\n',
+          ]),
+          {
+            status: 200,
+            headers: {
+              'Content-Type': 'multipart/mixed; boundary=cp',
+              'Stream-Snapshot-Offset': '-1',
+              'Stream-Next-Offset': '-1',
+              'Stream-Up-To-Date': String(totalBytes() === 0),
+            },
+          }
+        );
+      }
+      const rawOffset = url.searchParams.get('offset');
+      const reqOffset = rawOffset === null || rawOffset === '-1' ? 0 : Number(rawOffset);
+      const all = concat(batches);
+      const slice = Number.isFinite(reqOffset) && reqOffset >= 0 ? all.slice(reqOffset) : all;
+      return new Response(slice, {
+        status: 200,
+        headers: {
+          'Content-Type': 'application/octet-stream',
+          'Stream-Next-Offset': offsetStr(all.byteLength),
+          'Stream-Up-To-Date': 'true',
+        },
+      });
+    }) as typeof globalThis.fetch;
+
+    const readerKeys = new Set([1]);
+    const readerEpoch = { value: 1 };
+    const writerEpoch = { value: 1 };
+
+    const makeRuntime = (keys: Set<number>, ep: { value: number }) =>
+      ({
+        open: async () => {
+          throw new Error('unused');
+        },
+        close: async () => {},
+        status: async () => ({
+          workspaceId,
+          genesisHash,
+          epoch: ep.value,
+          rotationRequired: false,
+          hasCurrentKey: keys.has(ep.value),
+          memberRole: 'owner' as const,
+        }),
+        refresh: async () => ({
+          workspaceId,
+          genesisHash,
+          epoch: ep.value,
+          rotationRequired: false,
+          hasCurrentKey: keys.has(ep.value),
+          memberRole: 'owner' as const,
+        }),
+        contentStreamsToken: async () => ({
+          token: 'enc-token',
+          bucketId: 'lody-ec',
+          gatewayBaseUrl: streamsBaseUrl,
+          expiresIn: 300,
+          expiresAt: Date.now() + 300_000,
+        }),
+        seal: async (_ws: string, req: { epoch: number; plaintext: Uint8Array }) => {
+          const sealed = new Uint8Array(1 + req.plaintext.byteLength);
+          sealed[0] = req.epoch;
+          sealed.set(req.plaintext, 1);
+          return { header: new Uint8Array([3]), sealed };
+        },
+        openContent: async (
+          _ws: string,
+          req: { room: { kind: string; docId?: string }; sealed: Uint8Array }
+        ) => {
+          if (req.room.kind === 'doc' && req.room.docId?.startsWith('session-ps1_')) {
+            throw new Error('e2ee_key-pending');
+          }
+          const epoch = req.sealed[0]!;
+          if (epoch === 99) {
+            throw new Error('e2ee_corrupt_frame');
+          }
+          if (!keys.has(epoch)) {
+            throw new Error('e2ee_key-pending');
+          }
+          return req.sealed.slice(1);
+        },
+      }) as unknown as import('@lody/platform').E2eeWorkspaceRuntime;
+
+    const writerRepo = await LoroRepo.create({
+      storageAdapter: createWorkspaceRepoStorage(`gc-gen-writer-${Date.now()}`),
+      metaDebounceCommitMs: 0,
+    });
+    const readerRepo = await LoroRepo.create({
+      storageAdapter: createWorkspaceRepoStorage(`gc-gen-reader-${Date.now()}`),
+      metaDebounceCommitMs: 0,
+    });
+    const writerAccess = createE2eeContent({
+      runtime: makeRuntime(new Set([1, 2]), writerEpoch),
+      workspaceId,
+      genesisHash,
+      epoch: 1,
+      authToken: () => 'jwt',
+    });
+    const readerAccess = createE2eeContent({
+      runtime: makeRuntime(readerKeys, readerEpoch),
+      workspaceId,
+      genesisHash,
+      epoch: 1,
+      authToken: () => 'jwt',
+    });
+    readerAccess.updateStatus({
+      epoch: 1,
+      rotationRequired: false,
+      hasCurrentKey: true,
+      memberRole: 'owner',
+    });
+
+    const writerTransport = createWorkspaceStreamsTransport({
+      repo: writerRepo,
+      workspaceId,
+      documentRemoteCursorStore: new InMemoryRemoteCursorStore(),
+      auth: async () => 'enc-token',
+      streamsBaseUrl,
+      shardHostSuffix: undefined,
+      content: writerAccess.content,
+      bucketId: 'lody-ec',
+    });
+    const readerTransport = createWorkspaceStreamsTransport({
+      repo: readerRepo,
+      workspaceId,
+      documentRemoteCursorStore: new InMemoryRemoteCursorStore(),
+      auth: async () => 'enc-token',
+      streamsBaseUrl,
+      shardHostSuffix: undefined,
+      content: readerAccess.content,
+      bucketId: 'lody-ec',
+    });
+
+    try {
+      // Point 3: An unreadable private conversation doc (key-pending) MUST NOT block meta GC readiness!
+      const privateProvider = readerAccess.content.resolve({
+        kind: 'doc',
+        docId: `session-ps1_${'a'.repeat(118)}`,
+      });
+      await expect(
+        privateProvider.config.provider.open({
+          header: new Uint8Array([3]),
+          sealed: new Uint8Array([1, 2, 3]),
+          additionalData: new Uint8Array([1]),
+          context: {
+            protocol: 'loro-streams-crdt-payload-protection',
+            version: 2,
+            kind: 'update_batch',
+          },
+        })
+      ).rejects.toThrow('e2ee_key-pending');
+      expect(readerAccess.e2ee.isMetaGcReady()).toBe(true);
+
+      // Epoch 1: writer creates & deletes session-restore-me and session-stay-deleted
+      await writerRepo.upsertDocMeta('session-restore-me', { title: 'Restore me' });
+      await writerRepo.deleteDoc('session-restore-me');
+      await writerRepo.upsertDocMeta('session-stay-deleted', { title: 'Stay deleted' });
+      await writerRepo.deleteDoc('session-stay-deleted');
+      const delTime = writerRepo.getMeta().getEntry(['e', 'session-restore-me'])!.clock.physicalTime;
+      writerRepo
+        .getMeta()
+        .set([...SESSION_GC_ENABLED_AT_KEY], { v: 1, at: delTime - DAY_MS }, delTime - DAY_MS);
+      writerRepo.getMeta().commit();
+      expect((await writerTransport.syncMeta(writerRepo.getMeta())).ok).toBe(true);
+      expect((await readerTransport.syncMeta(readerRepo.getMeta())).ok).toBe(true);
+      expect(readerAccess.e2ee.isMetaGcReady()).toBe(true);
+
+      // Epoch 2: writer restores session-restore-me while reader lacks epoch 2 key
+      writerEpoch.value = 2;
+      writerAccess.updateStatus({ epoch: 2, rotationRequired: false, hasCurrentKey: true });
+      await writerAccess.transition({
+        install: async () => ({ epoch: 2, rotationRequired: false, hasCurrentKey: true }),
+      });
+      writerRepo.getMeta().set(['e', 'session-restore-me'], true, delTime + 1_000);
+      writerRepo.getMeta().commit();
+      expect((await writerTransport.syncMeta(writerRepo.getMeta())).ok).toBe(true);
+
+      // Point 2(a): 1st, 2nd, and 3rd syncMeta MUST all return ok:false (cursor never skips unreadable frame)
+      expect((await readerTransport.syncMeta(readerRepo.getMeta(), { timeoutMs: 2_000 })).ok).toBe(false);
+      expect((await readerTransport.syncMeta(readerRepo.getMeta(), { timeoutMs: 2_000 })).ok).toBe(false);
+      expect((await readerTransport.syncMeta(readerRepo.getMeta(), { timeoutMs: 2_000 })).ok).toBe(false);
+      expect(readerAccess.e2ee.isMetaGcReady()).toBe(false);
+
+      // Point 2(b): A later readable epoch-1 frame on meta, and concurrent opens (one fail, one succeed),
+      // MUST NOT clear meta failure readiness!
+      const metaProvider = readerAccess.content.resolve({ kind: 'meta' }).config.provider;
+      const [concurrentFail, concurrentOk] = await Promise.allSettled([
+        metaProvider.open({
+          header: new Uint8Array([3]),
+          sealed: new Uint8Array([99, 1, 2]),
+          additionalData: new Uint8Array([1]),
+          context: {
+            protocol: 'loro-streams-crdt-payload-protection',
+            version: 2,
+            kind: 'update_batch',
+          },
+        }),
+        metaProvider.open({
+          header: new Uint8Array([3]),
+          sealed: new Uint8Array([1, 42]),
+          additionalData: new Uint8Array([1]),
+          context: {
+            protocol: 'loro-streams-crdt-payload-protection',
+            version: 2,
+            kind: 'update_batch',
+          },
+        }),
+      ]);
+      expect(concurrentFail.status).toBe('rejected');
+      expect(concurrentOk.status).toBe('fulfilled');
+      expect(readerAccess.e2ee.isMetaGcReady()).toBe(false);
+
+      // Point 2(c): Non-key-pending failure (corrupt frame / snapshot) also stays not-ready even after readable open
+      await expect(
+        metaProvider.open({
+          header: new Uint8Array([4]),
+          sealed: new Uint8Array([99, 1, 2]),
+          additionalData: new Uint8Array([1]),
+          context: {
+            protocol: 'loro-streams-crdt-payload-protection',
+            version: 2,
+            kind: 'snapshot',
+          },
+        })
+      ).rejects.toThrow('e2ee_corrupt_frame');
+      await metaProvider.open({
+        header: new Uint8Array([3]),
+        sealed: new Uint8Array([1, 7]),
+        additionalData: new Uint8Array([1]),
+        context: {
+          protocol: 'loro-streams-crdt-payload-protection',
+          version: 2,
+          kind: 'update_batch',
+        },
+      });
+      expect(readerAccess.e2ee.isMetaGcReady()).toBe(false);
+
+      // Point 2(d): Key arrives and epochReady fires — isMetaGcReady() MUST STILL BE FALSE
+      // until a NEW full syncMeta started after the failure returns ok:true!
+      readerKeys.add(2);
+      readerEpoch.value = 2;
+      readerAccess.updateStatus({
+        epoch: 2,
+        rotationRequired: false,
+        hasCurrentKey: true,
+        memberRole: 'owner',
+      });
+      await readerAccess.transition({
+        install: async () => ({ epoch: 2, rotationRequired: false, hasCurrentKey: true }),
+      });
+      expect(readerAccess.e2ee.isMetaGcReady()).toBe(false);
+
+      // Now run a new full syncMeta started after the failure -> succeeds & clears failure generation!
+      const syncSeq = readerAccess.e2ee.beginMetaSync!();
+      expect((await readerTransport.syncMeta(readerRepo.getMeta(), { timeoutMs: 2_000 })).ok).toBe(true);
+      readerAccess.e2ee.completeMetaSync!(syncSeq);
+      expect(readerAccess.e2ee.isMetaGcReady()).toBe(true);
+
+      // Verify restored conversation is now live in readerRepo and NOT deleted by GC,
+      // while session-stay-deleted IS cleaned!
+      const runNow = delTime + 10 * DAY_MS;
+      const deletedIds: string[] = [];
+      const gcRes = await createSessionStreamGcRunner({
+        workspaceId,
+        convexSiteUrl: '',
+        meta: {
+          isCloudMetaSynced: () => true,
+          syncCloudMeta: async () => (await readerTransport.syncMeta(readerRepo.getMeta())).ok,
+          scan: (opts) => readerRepo.getMeta().scan(opts),
+          getEntry: (k) => readerRepo.getMeta().getEntry([...k]),
+          set: (k, v, t) => readerRepo.getMeta().set([...k], v, t),
+          commit: () => readerRepo.getMeta().commit(),
+        },
+        isEnabled: () => true,
+        isEncryptedWorkspace: () => true,
+        getWorkspaceRole: () => null,
+        getBearerCredential: () => null,
+        getEncryptedRole: () => readerAccess.e2ee.memberRole.get(),
+        getExpectedEncryptedBucketId: () => 'lody-ec',
+        isEncryptedReady: () => readerAccess.e2ee.isMetaGcReady(),
+        fetchEncryptedGcToken: async () => ({
+          ok: true,
+          token: makeTestJwt(Math.floor(runNow / 1000)),
+          bucketId: 'lody-ec',
+          gatewayBaseUrl: 'https://streams.gc-delete.invalid',
+          expiresIn: 300,
+          expiresAt: runNow + 300_000,
+        }),
+        now: () => runNow,
+        random: () => 0,
+        sleep: async () => {},
+        fetchImpl: async (input, init) => {
+          const method = (init?.method ?? 'GET').toUpperCase();
+          if (method === 'HEAD') {
+            return new Response(null, {
+              status: 200,
+              headers: { 'Stream-Next-Offset': '00000000000000000005' },
+            });
+          }
+          if (method === 'POST' && input.includes('/streams/delete')) {
+            const body = JSON.parse(String(init?.body)) as {
+              items: Array<{ localStreamId: string }>;
+            };
+            for (const item of body.items) deletedIds.push(item.localStreamId);
+            return new Response(
+              JSON.stringify({
+                deleted: body.items.map((i) => i.localStreamId),
+                conflicts: [],
+                notFound: [],
+              }),
+              { status: 200 }
+            );
+          }
+          throw new Error(`Unexpected ${method} ${input}`);
+        },
+      }).runOnce();
+
+      expect(gcRes.status).toBe('completed');
+      expect(deletedIds.some((id) => id.includes('restore-me'))).toBe(false);
+      expect(deletedIds.some((id) => id.includes('stay-deleted'))).toBe(true);
+    } finally {
+      globalThis.fetch = originalFetch;
+      await Promise.allSettled([
+        writerTransport.close(),
+        readerTransport.close(),
+        writerAccess.close(),
+        readerAccess.close(),
+        writerRepo.destroy(),
+        readerRepo.destroy(),
+      ]);
+    }
+  }, 15_000);
+
+  it('classifies web BackendError(BackendRefusal) GC codes without access loss and aborts running delete via onAbort with zero cleaned writes', async () => {
+    const { createE2eeContent } = await import('@/providers/desktop-e2ee-content');
+    const { BackendError } = await import('@lody/e2ee-core/services');
+    const workspaceId = 'ws_web_refusal_and_abort';
+    const genesisHash = 'd'.repeat(64);
+    const runNow = Date.UTC(2026, 9, 1, 0, 0, 0);
+    const removedReasons: string[] = [];
+    let tokenMode: 'web_not_enabled' | 'web_forbidden' | 'ok' = 'web_not_enabled';
+
+    const makeWebRefusal = (code: string) =>
+      new BackendError({
+        service: 'PersonalCloudHost',
+        reason: 'unavailable',
+        cause: Object.assign(new Error(code), { name: 'BackendRefusal', code }),
+      });
+
+    let tokenIatSec = Math.floor(runNow / 1000);
+    const runtime = {
+      open: async () => {
+        throw new Error('unused');
+      },
+      close: async () => {},
+      status: async () => ({
+        workspaceId,
+        genesisHash,
+        epoch: 1,
+        rotationRequired: false,
+        hasCurrentKey: true,
+        memberRole: 'owner' as const,
+      }),
+      refresh: async () => ({
+        workspaceId,
+        genesisHash,
+        epoch: 1,
+        rotationRequired: false,
+        hasCurrentKey: true,
+        memberRole: 'owner' as const,
+      }),
+      contentStreamsToken: async () => ({
+        token: makeTestJwt(Math.floor(runNow / 1000)),
+        bucketId: 'lody-ec',
+        gatewayBaseUrl: 'https://streams.example.test',
+        expiresIn: 300,
+        expiresAt: runNow + 300_000,
+      }),
+      contentStreamGcToken: async () => {
+        if (tokenMode === 'web_not_enabled') throw makeWebRefusal('stream_gc_not_enabled');
+        if (tokenMode === 'web_forbidden') throw makeWebRefusal('e2ee_stream_gc_forbidden');
+        return {
+          token: makeTestJwt(tokenIatSec),
+          bucketId: 'lody-ec',
+          gatewayBaseUrl: 'https://streams.example.test',
+          expiresIn: 300,
+          expiresAt: tokenIatSec * 1000 + 300_000,
+        };
+      },
+      seal: async () => ({ header: new Uint8Array([3]), sealed: new Uint8Array([1]) }),
+      openContent: async () => new Uint8Array([1]),
+    };
+
+    const access = createE2eeContent({
+      runtime: runtime as unknown as import('@lody/platform').E2eeWorkspaceRuntime,
+      workspaceId,
+      genesisHash,
+      epoch: 1,
+      authToken: () => 'jwt',
+      onMemberRemoved: (r) => removedReasons.push(r),
+    });
+    access.updateStatus({
+      epoch: 1,
+      rotationRequired: false,
+      hasCurrentKey: true,
+      memberRole: 'owner',
+    });
+
+    // Point 4 (web BackendError/BackendRefusal shape): classified properly and never triggers access loss
+    tokenMode = 'web_not_enabled';
+    expect(await access.e2ee.contentStreamGcToken!({})).toMatchObject({
+      ok: false,
+      kind: 'not_enabled',
+    });
+    tokenMode = 'web_forbidden';
+    expect(await access.e2ee.contentStreamGcToken!({})).toMatchObject({
+      ok: false,
+      kind: 'forbidden',
+    });
+    expect(removedReasons).toEqual([]);
+    expect(access.e2ee.memberRole.get()).toBe('owner');
+    expect(access.e2ee.isMetaGcReady()).toBe(true);
+
+    // Point 5: onAbort firing during POST /streams/delete aborts scheduler, sends no further requests, writes no cleaned records
+    tokenMode = 'ok';
+    const repo = await LoroRepo.create({});
+    try {
+      await repo.upsertDocMeta('session-s-404', { title: 'a' });
+      await repo.deleteDoc('session-s-404');
+      await repo.upsertDocMeta('session-s-del', { title: 'b' });
+      await repo.deleteDoc('session-s-del');
+      const flock = repo.getMeta();
+      const delTime = flock.getEntry(['e', 'session-s-del'])!.clock.physicalTime;
+      const gcNow = delTime + 10 * DAY_MS;
+      tokenIatSec = Math.floor(gcNow / 1000);
+      flock.set([...SESSION_GC_ENABLED_AT_KEY], { v: 1, at: delTime - DAY_MS }, delTime - DAY_MS);
+      flock.commit();
+
+      const storage = makeMemoryStorage({
+        [DEVELOPER_MODE_STORAGE_KEY]: 'true',
+        [SESSION_STREAM_GC_WORKSPACES_STORAGE_KEY]: JSON.stringify([workspaceId]),
+      });
+      let postDeleteCount = 0;
+      let requestsAfterAbort = 0;
+      let aborted = false;
+
+      const gc = createWorkspaceSessionStreamGc({
+        workspaceId,
+        convexSiteUrl: '',
+        flock,
+        isCloudMetaSynced: () => true,
+        syncCloudMeta: async () => true,
+        isEncryptedWorkspace: () => true,
+        getWorkspaceRole: () => null,
+        getBearerCredential: () => null,
+        fetchEncryptedGcToken: access.e2ee.contentStreamGcToken,
+        getExpectedEncryptedBucketId: () => 'lody-ec',
+        getEncryptedRole: () => access.e2ee.memberRole.get(),
+        isEncryptedReady: () => access.e2ee.isMetaGcReady(),
+        hasActiveLocalSession: () => false,
+        storage,
+        now: () => gcNow,
+        random: () => 0,
+        sleep: async () => {},
+        scanIntervalMs: 60_000,
+        fetchImpl: async (input, init) => {
+          if (aborted) requestsAfterAbort += 1;
+          const method = (init?.method ?? 'GET').toUpperCase();
+          if (method === 'HEAD') {
+            if (input.endsWith(encodeURIComponent(`${workspaceId}:s:s-del`))) {
+              return new Response(null, {
+                status: 200,
+                headers: { 'Stream-Next-Offset': '00000000000000000007' },
+              });
+            }
+            return new Response(null, { status: 404 });
+          }
+          if (method === 'POST' && input.includes('/streams/delete')) {
+            postDeleteCount += 1;
+            aborted = true;
+            // Triggers onAbort -> gc.dispose() while delete request is in flight!
+            void access.close();
+            return new Response(
+              JSON.stringify({ deleted: ['s:s-del'], conflicts: [], notFound: [] }),
+              { status: 200 }
+            );
+          }
+          throw new Error(`Unexpected ${method} ${input}`);
+        },
+      });
+      const unsubAbort = access.e2ee.onAbort(() => {
+        gc.dispose();
+      });
+
+      vi.useFakeTimers();
+      try {
+        gc.notifyMetaSynced();
+        await vi.advanceTimersByTimeAsync(0);
+      } finally {
+        unsubAbort();
+        gc.dispose();
+        vi.useRealTimers();
+      }
+
+      expect(postDeleteCount).toBe(1);
+      expect(requestsAfterAbort).toBe(0);
+      expect(flock.getEntry([...getSessionGcCleanedKey('s-404')])).toBeUndefined();
+      expect(flock.getEntry([...getSessionGcCleanedKey('s-del')])).toBeUndefined();
+    } finally {
+      await access.close();
       await repo.destroy();
     }
   });

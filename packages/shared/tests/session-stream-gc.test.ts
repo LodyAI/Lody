@@ -2462,4 +2462,135 @@ describe('session-stream-gc encrypted workspace support', () => {
     expect(res.status).toBe('completed');
     expect(encryptedTokenCalled).toBe(false);
   });
+
+  it('fails closed in encrypted workspaces if any required encrypted guard hook is omitted', async () => {
+    const ws = 'ws_enc_fail_closed';
+    const runNow = BASE_TIME + 10 * DAY_MS;
+
+    const baseOpts = () => ({
+      workspaceId: ws,
+      convexSiteUrl: 'https://convex.example.test',
+      meta: makeEncryptedMeta({
+        enabledAt: BASE_TIME - DAY_MS,
+        entries: [[['e', 'session-s1'], false, BASE_TIME]],
+      }),
+      isEnabled: () => true,
+      isEncryptedWorkspace: () => true,
+      getWorkspaceRole: () => 'owner',
+      getBearerCredential: () => 'unused',
+      getEncryptedRole: () => 'owner' as const,
+      getExpectedEncryptedBucketId: () => 'lody-ec',
+      isEncryptedReady: () => true,
+      fetchEncryptedGcToken: async () => ({
+        ok: true as const,
+        token: makeTestJwt(Math.floor(runNow / 1000), 'fc'),
+        bucketId: 'lody-ec',
+        gatewayBaseUrl: 'https://streams.example.test',
+        expiresIn: 300,
+        expiresAt: runNow + 300_000,
+      }),
+      now: () => runNow,
+      random: () => 0,
+      sleep: async () => {},
+    });
+
+    for (const omitted of [
+      'isEncryptedReady',
+      'getExpectedEncryptedBucketId',
+      'getEncryptedRole',
+      'fetchEncryptedGcToken',
+    ] as const) {
+      let fetchCalled = false;
+      const opts: Record<string, unknown> = {
+        ...baseOpts(),
+        fetchImpl: async () => {
+          fetchCalled = true;
+          return new Response(null, { status: 404 });
+        },
+      };
+      delete opts[omitted];
+      const res = await createSessionStreamGcRunner(
+        opts as unknown as Parameters<typeof createSessionStreamGcRunner>[0]
+      ).runOnce();
+      expect(res.status, `omitted ${omitted}`).toBe('skipped');
+      expect(res.reason, `omitted ${omitted}`).toBe('encrypted_unsupported');
+      expect(res.backoffMs, `omitted ${omitted}`).toBeUndefined();
+      expect(fetchCalled, `omitted ${omitted}`).toBe(false);
+    }
+  });
+
+  it('writes no cleaned records and sends no further requests when aborted during a delete request', async () => {
+    const ws = 'ws_enc_abort_delete';
+    const runNow = BASE_TIME + 10 * DAY_MS;
+    const meta = makeEncryptedMeta({
+      enabledAt: BASE_TIME - DAY_MS,
+      entries: [
+        [['e', 'session-all-404'], false, BASE_TIME],
+        [['e', 'session-in-flight'], false, BASE_TIME],
+      ],
+    });
+    const abortController = new AbortController();
+    let deleteRequests = 0;
+    let extraRequestsAfterAbort = 0;
+
+    const res = await createSessionStreamGcRunner({
+      workspaceId: ws,
+      convexSiteUrl: 'https://convex.example.test',
+      meta,
+      isEnabled: () => true,
+      isEncryptedWorkspace: () => true,
+      getWorkspaceRole: () => null,
+      getBearerCredential: () => null,
+      getEncryptedRole: () => 'owner',
+      getExpectedEncryptedBucketId: () => 'lody-ec',
+      isEncryptedReady: () => true,
+      fetchEncryptedGcToken: async () => ({
+        ok: true,
+        token: makeTestJwt(Math.floor(runNow / 1000), 'ab-1'),
+        bucketId: 'lody-ec',
+        gatewayBaseUrl: 'https://streams.example.test',
+        expiresIn: 300,
+        expiresAt: runNow + 300_000,
+      }),
+      now: () => runNow,
+      random: () => 0,
+      sleep: async () => {},
+      fetchImpl: async (input, init) => {
+        if (abortController.signal.aborted) {
+          extraRequestsAfterAbort += 1;
+        }
+        const method = (init?.method ?? 'GET').toUpperCase();
+        if (method === 'HEAD') {
+          if (input.endsWith(encodeURIComponent(`${ws}:s:in-flight`))) {
+            return new Response(null, {
+              status: 200,
+              headers: { 'Stream-Next-Offset': '00000000000000000010' },
+            });
+          }
+          return new Response(null, { status: 404 });
+        }
+        if (method === 'POST' && input.includes('/streams/delete')) {
+          deleteRequests += 1;
+          // Abort fires while the delete HTTP request is in flight, before response returns
+          abortController.abort(new Error('e2ee_closed'));
+          return new Response(
+            JSON.stringify({
+              deleted: ['s:in-flight'],
+              conflicts: [],
+              notFound: [],
+              freedBytes: 64,
+            }),
+            { status: 200, headers: { 'content-type': 'application/json' } }
+          );
+        }
+        throw new Error(`Unexpected ${method} ${input}`);
+      },
+    }).runOnce(abortController.signal);
+
+    expect(res.status).toBe('aborted');
+    expect(deleteRequests).toBe(1);
+    expect(extraRequestsAfterAbort).toBe(0);
+    expect(meta.getEntry(getSessionGcCleanedKey('all-404'))).toBeUndefined();
+    expect(meta.getEntry(getSessionGcCleanedKey('in-flight'))).toBeUndefined();
+  });
 });

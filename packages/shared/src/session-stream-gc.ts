@@ -774,32 +774,36 @@ export function createSessionStreamGcRunner(options: SessionStreamGcRunnerOption
     value !== 'default' &&
     isValidResourceSegment(value);
 
+  const hasEncryptedGuards = (): boolean =>
+    typeof options.fetchEncryptedGcToken === 'function' &&
+    typeof options.getEncryptedRole === 'function' &&
+    typeof options.getExpectedEncryptedBucketId === 'function' &&
+    typeof options.isEncryptedReady === 'function';
+
   const checkPreconditions = ():
     | { ok: true }
     | { ok: false; reason: string; temporary: boolean } => {
     if (!options.isEnabled()) return { ok: false, reason: 'disabled', temporary: false };
     if (options.isEncryptedWorkspace()) {
-      if (typeof options.fetchEncryptedGcToken !== 'function') {
+      if (!hasEncryptedGuards()) {
         return { ok: false, reason: 'encrypted_unsupported', temporary: false };
       }
-      const encryptedRole = options.getEncryptedRole?.() ?? null;
+      const encryptedRole = options.getEncryptedRole!() ?? null;
       if (encryptedRole === null) {
         return { ok: false, reason: 'role_unknown', temporary: true };
       }
       if (encryptedRole !== 'owner' && encryptedRole !== 'admin') {
         return { ok: false, reason: 'insufficient_role', temporary: false };
       }
-      if (options.isEncryptedReady && !options.isEncryptedReady()) {
+      if (!options.isEncryptedReady!()) {
         return { ok: false, reason: 'e2ee_not_ready', temporary: true };
       }
-      if (options.getExpectedEncryptedBucketId) {
-        const expectedBucket = options.getExpectedEncryptedBucketId();
-        if (!expectedBucket) {
-          return { ok: false, reason: 'bucket_unavailable', temporary: true };
-        }
-        if (!isValidEncryptedBucketId(expectedBucket)) {
-          return { ok: false, reason: 'invalid_encrypted_bucket', temporary: false };
-        }
+      const expectedBucket = options.getExpectedEncryptedBucketId!();
+      if (!expectedBucket) {
+        return { ok: false, reason: 'bucket_unavailable', temporary: true };
+      }
+      if (!isValidEncryptedBucketId(expectedBucket)) {
+        return { ok: false, reason: 'invalid_encrypted_bucket', temporary: false };
       }
       if (!options.meta.isCloudMetaSynced()) {
         return { ok: false, reason: 'meta_not_synced', temporary: true };
@@ -986,8 +990,8 @@ export function createSessionStreamGcRunner(options: SessionStreamGcRunnerOption
     | { ok: false; kind: 'not_enabled' | 'forbidden' | 'error' | 'no_credential'; reason: string }
   > => {
     if (options.isEncryptedWorkspace()) {
-      if (typeof options.fetchEncryptedGcToken !== 'function') {
-        return { ok: false, kind: 'not_enabled', reason: 'encrypted_unsupported' };
+      if (!hasEncryptedGuards()) {
+        return { ok: false, kind: 'error', reason: 'encrypted_unsupported' };
       }
       return await runWithRequestTimeout(signal, async (requestSignal) => {
         let reply: SessionGcEncryptedTokenResult;
@@ -1009,11 +1013,9 @@ export function createSessionStreamGcRunner(options: SessionStreamGcRunnerOption
         ) {
           return { ok: false, kind: 'error', reason: 'invalid_encrypted_bucket' } as const;
         }
-        if (options.getExpectedEncryptedBucketId) {
-          const expectedBucket = options.getExpectedEncryptedBucketId();
-          if (!isValidEncryptedBucketId(expectedBucket) || expectedBucket !== reply.bucketId) {
-            return { ok: false, kind: 'error', reason: 'encrypted_bucket_mismatch' } as const;
-          }
+        const expectedBucket = options.getExpectedEncryptedBucketId!();
+        if (!isValidEncryptedBucketId(expectedBucket) || expectedBucket !== reply.bucketId) {
+          return { ok: false, kind: 'error', reason: 'encrypted_bucket_mismatch' } as const;
         }
         return buildTokenState({
           token: reply.token,
@@ -1355,12 +1357,11 @@ export function createSessionStreamGcRunner(options: SessionStreamGcRunnerOption
 
     const isTokenBucketSafeForWorkspace = (): boolean => {
       if (!options.isEncryptedWorkspace()) return true;
+      if (!hasEncryptedGuards()) return false;
       if (!isValidEncryptedBucketId(tokenState.bucketId)) return false;
-      if (options.getExpectedEncryptedBucketId) {
-        const expected = options.getExpectedEncryptedBucketId();
-        if (!isValidEncryptedBucketId(expected) || expected !== tokenState.bucketId) {
-          return false;
-        }
+      const expected = options.getExpectedEncryptedBucketId!();
+      if (!isValidEncryptedBucketId(expected) || expected !== tokenState.bucketId) {
+        return false;
       }
       return true;
     };
@@ -1790,6 +1791,18 @@ export function createSessionStreamGcRunner(options: SessionStreamGcRunnerOption
           }
         });
 
+        if (signal?.aborted) {
+          return {
+            status: 'aborted',
+            cleanedSessions,
+            deletedStreams,
+            notFoundStreams,
+            conflictStreams,
+            failedSessions,
+            freedBytes,
+          };
+        }
+
         if (deleteAttempt.outcome === 'retry_401') {
           const refreshed = await ensureFreshToken(tokenState.token);
           if (!refreshed.ok) {
@@ -1893,8 +1906,30 @@ export function createSessionStreamGcRunner(options: SessionStreamGcRunnerOption
     // Write shared cleaned record ONLY for sessions where EVERY stream is
     // settled (deleted or notFound), preconditions still hold, and the deletion
     // mark is still intact.
+    if (signal?.aborted) {
+      return {
+        status: 'aborted',
+        cleanedSessions,
+        deletedStreams,
+        notFoundStreams,
+        conflictStreams,
+        failedSessions,
+        freedBytes,
+      };
+    }
     let writeFailed = false;
     for (const plan of plans) {
+      if (signal?.aborted) {
+        return {
+          status: 'aborted',
+          cleanedSessions,
+          deletedStreams,
+          notFoundStreams,
+          conflictStreams,
+          failedSessions,
+          freedBytes,
+        };
+      }
       if (droppedPlans.has(plan)) {
         continue;
       }

@@ -2019,12 +2019,16 @@ void test('IPC contentStreamGcToken is allowlisted in preload policy, keeps devi
     owner.ipc.contentStreamGcToken(f.workspaceId),
     /^Error: stream_gc_not_enabled$/
   )
+  // Must NOT be treated as access loss or remove the local workspace
+  assert.equal(owner.readers.has(f.workspaceId), true)
 
   f.relay.gcTokenError = new E2eeStreamGcError('e2ee_stream_gc_forbidden')
   await assert.rejects(
     owner.ipc.contentStreamGcToken(f.workspaceId),
     /^Error: e2ee_stream_gc_forbidden$/
   )
+  // Must NOT be treated as access loss or remove the local workspace
+  assert.equal(owner.readers.has(f.workspaceId), true)
 
   f.relay.gcTokenError = null
   f.relay.deviceRevoked = true

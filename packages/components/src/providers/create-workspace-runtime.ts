@@ -352,6 +352,8 @@ export type WorkspaceE2eeTransport = {
   ): ReturnType<typeof createLoroStreamsTokenProviderLegacy>;
   bucketId(): string | null;
   isMetaGcReady?: () => boolean;
+  beginMetaSync?: () => number;
+  completeMetaSync?: (startedAtSeq: number) => void;
   onAbort?: (listener: () => void) => () => void;
   contentStreamGcToken?: SessionStreamGcRunnerOptions['fetchEncryptedGcToken'];
   canReadRetainedPrivateHistory?: (sessionId: SessionId) => Promise<boolean>;
@@ -7839,12 +7841,15 @@ export async function createWorkspaceRuntime(deps: RuntimeDeps): Promise<Workspa
         const transport = cloudStreamsTransport;
         if (!transport || disposePromise || !cloudPlaneEnabled) return false;
         if (repo.metadataMode === 'external' || isMetaRemoteCursorBypassActive()) return false;
-        if (protectedContent && !isEncryptedGcReady()) return false;
+        const metaSyncSeq = protectedContent ? deps.e2ee?.beginMetaSync?.() : undefined;
         const res = await transport.syncMeta(repo.getMeta(), {
           signal,
           timeoutMs: 15_000,
         });
         if (!res.ok) return false;
+        if (protectedContent && metaSyncSeq !== undefined) {
+          deps.e2ee?.completeMetaSync?.(metaSyncSeq);
+        }
         if (protectedContent && !isEncryptedGcReady()) return false;
         return true;
       },

@@ -111,7 +111,8 @@ export function createE2eeContent(input: {
   let statusRotationRequired = Boolean(input.rotationRequired);
   let currentKeyMissing = false;
   let pendingSealKeyUpdate = false;
-  let metaOpenFailed = false;
+  let metaOpenFailureSeq = 0;
+  let metaOpenClearedSeq = 0;
   let lost: E2eeAccessLoss | null = null,
     closed = false;
   // Close and access loss abort a pending key wait; the room never outlives its owner.
@@ -198,7 +199,6 @@ export function createE2eeContent(input: {
   const tokens = new Set<ReturnType<typeof createLoroStreamsTokenProviderLegacy>>();
   const epochReadyListeners = new Set<() => void>();
   const notifyEpochReady = () => {
-    metaOpenFailed = false;
     for (const listener of [...epochReadyListeners]) {
       try {
         listener();
@@ -398,23 +398,19 @@ export function createE2eeContent(input: {
             const open = () => input.runtime.openContent(input.workspaceId, { room, ...request });
             const read = () => (effects ? effects.track('read', open) : open());
             try {
-              const plaintext = await read();
-              if (room.kind === 'meta') metaOpenFailed = false;
-              return plaintext;
+              return await read();
             } catch (error) {
               // Only verified missing-key answers wait; all other failures stay terminal.
               if (closed || lost || !keyPending(error)) {
-                if (room.kind === 'meta') metaOpenFailed = true;
+                if (room.kind === 'meta') metaOpenFailureSeq += 1;
                 throw error;
               }
               await receiveKey();
               assertOpen();
               try {
-                const plaintext = await read();
-                if (room.kind === 'meta') metaOpenFailed = false;
-                return plaintext;
+                return await read();
               } catch (retryError) {
-                if (room.kind === 'meta') metaOpenFailed = true;
+                if (room.kind === 'meta') metaOpenFailureSeq += 1;
                 if (!closed && !lost && keyPending(retryError)) {
                   sawPendingOpen = true;
                 }
@@ -685,10 +681,15 @@ export function createE2eeContent(input: {
         !closed &&
         !lost &&
         !currentKeyMissing &&
-        !sawPendingOpen &&
-        !metaOpenFailed &&
+        metaOpenClearedSeq === metaOpenFailureSeq &&
         !transition.needsUpdate() &&
         transition.phase() === 'ready',
+      beginMetaSync: () => metaOpenFailureSeq,
+      completeMetaSync: (startedAtSeq: number) => {
+        if (metaOpenFailureSeq === startedAtSeq) {
+          metaOpenClearedSeq = startedAtSeq;
+        }
+      },
       onAbort: (listener: () => void) => {
         if (stopped.signal.aborted) {
           listener();
