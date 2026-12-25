@@ -1,5 +1,22 @@
 # Changelog
 
+## [0.125.0](https://github.com/LodyAI/Lody/compare/lody-mobile-v0.124.0...lody-mobile-v0.125.0) (2026-12-25)
+
+
+### Features
+
+* project coordinator mode, observability, and connector triggers ([#2645](https://github.com/LodyAI/Lody/issues/2645)) ([73c269c](https://github.com/LodyAI/Lody/commit/73c269c174b2334e2c30d65c0166ecfb56faf1fd))
+
+
+### Bug Fixes
+
+* **e2ee:** finish partial restores and delete a removed device's keys ([#5112](https://github.com/LodyAI/Lody/issues/5112)) ([83cb9da](https://github.com/LodyAI/Lody/commit/83cb9da2c08ee09c2f5795b7ba0d5be7f8882e20))
+
+
+### Documentation
+
+* align documentation with current code and remove stale content ([#4900](https://github.com/LodyAI/Lody/issues/4900)) ([5279ba3](https://github.com/LodyAI/Lody/commit/5279ba34ee2a7d03dc7f27f9a566db7837084a3d))
+
 ## [0.124.0](https://github.com/LodyAI/Lody/compare/lody-mobile-v0.123.0...lody-mobile-v0.124.0) (2026-12-22)
 
 
