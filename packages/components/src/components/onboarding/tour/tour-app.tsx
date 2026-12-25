@@ -841,6 +841,7 @@ function TourWindow({
                 {...stylex.props(tourSurface.sidePanel, panelOpen && tourSurface.sidePanelOpen)}
               >
                 <SessionSidePanelTabBar
+                  scopeKey="tour"
                   tabs={sidePanelTabs}
                   activeTabId={activeSidePanelTab}
                   availablePanels={availableSidePanels}

@@ -1439,6 +1439,7 @@ export function BotDetail({ botId }: BotDetailProps) {
   const desktopSecondaryPanel = (
     <div {...stylex.props(styles.sidePanelShell)}>
       <SessionSidePanelTabBar
+        scopeKey={botId}
         tabs={sidePanelTabs}
         activeTabId={activePanelTabId}
         onTabSelect={(tabId) => {

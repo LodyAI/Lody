@@ -20,6 +20,7 @@ export const tabPillStyles = stylex.create({
     borderWidth: 0,
     boxShadow: shadow.raised,
     color: themeColors.tabActiveForeground,
+    transitionProperty: 'none',
   },
   inactive: {
     backgroundColor: {
@@ -39,6 +40,15 @@ export const tabPillStyles = stylex.create({
         '@media (hover: hover)': themeColors.tabHoverForeground,
       },
     },
+    transitionProperty: 'none',
+  },
+  solo: {
+    backgroundColor: 'transparent',
+    backgroundImage: 'none',
+    borderWidth: 0,
+    boxShadow: 'none',
+    color: themeColors.tabActiveForeground,
+    transitionProperty: 'none',
   },
 });
 
@@ -64,10 +74,6 @@ const styles = stylex.create({
     paddingInline: space[3],
     fontSize: '0.9em',
     fontWeight: 500,
-    transitionProperty:
-      'color, background-color, border-color, box-shadow, outline-color, text-decoration-color, fill, stroke',
-    transitionDuration: '150ms',
-    transitionTimingFunction: 'cubic-bezier(0.4, 0, 0.2, 1)',
   },
   icon: {
     width: '14px',
