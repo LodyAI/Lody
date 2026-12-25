@@ -27,7 +27,7 @@ use tokio_util::sync::CancellationToken;
 use crate::catalog_sync::{WorkspaceCatalogCoordinator, map_to_flock_rows, scan_flock_room_all};
 use crate::commands::is_precondition_failed;
 use crate::e2ee::{ClientE2eeEngine, E2eeStateV2};
-use crate::error::{is_streams_http_403_client_err, map_client_err};
+use crate::error::{is_streams_http_403_client_err, map_client_err, push_rooms};
 use crate::event_bus::ClientEventBus;
 use crate::port::WorkspaceRolePolicy;
 use crate::rooms::{
@@ -361,7 +361,7 @@ async fn push_and_confirm_rooms_5point(
     }
     let report = match tokio::time::timeout(
         Duration::from_millis(SUPP_DRAIN_PUSH_TIMEOUT_MS),
-        ns.sync_rooms(rooms.to_vec(), Some(DEFAULT_REMOTE_ID), false),
+        push_rooms(ns, rooms, Some(DEFAULT_REMOTE_ID)),
     )
     .await
     {

@@ -127,7 +127,11 @@ pub(crate) fn classify_remote_session_health(
     let session_blocked = status
         .blocked_rooms
         .iter()
-        .any(|b| b.room == roost_room || b.room == doc_room);
+        .any(|b| b.room == roost_room || b.room == doc_room)
+        || status
+            .upload_failures
+            .iter()
+            .any(|f| f.room == roost_room || f.room == doc_room);
     if session_blocked
         || status.paused
         || matches!(
