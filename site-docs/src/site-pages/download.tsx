@@ -106,7 +106,12 @@ export function downloadHead(locale: SiteLocale): SiteHead {
     locale: localeCode(locale),
     alternates: downloadAlternates,
     jsonLd: [
-      articleBreadcrumbs('Lody', localizeSitePath('/', locale), downloadBreadcrumbLabels[locale], downloadPath),
+      articleBreadcrumbs(
+        'Lody',
+        localizeSitePath('/', locale),
+        downloadBreadcrumbLabels[locale],
+        downloadPath
+      ),
       {
         '@context': 'https://schema.org',
         '@type': 'SoftwareApplication',
@@ -118,6 +123,28 @@ export function downloadHead(locale: SiteLocale): SiteHead {
         url: downloadUrl,
         downloadUrl,
         installUrl: downloadUrl,
+        image: absoluteSiteUrl('/_docs-assets/logo-180.png'),
+        description: copy.description,
+        offers: {
+          '@type': 'Offer',
+          url: priceUrl,
+          price: '0',
+          priceCurrency: 'USD',
+        },
+      },
+      {
+        '@context': 'https://schema.org',
+        '@type': 'MobileApplication',
+        '@id': `${homeUrl}#mobile-app`,
+        name: 'Lody Mobile',
+        applicationCategory: 'DeveloperApplication',
+        operatingSystem: 'iOS, Android',
+        inLanguage: localeCode(locale),
+        url: downloadUrl,
+        downloadUrl:
+          locale === 'zh'
+            ? 'https://apps.apple.com/cn/app/lody-%E9%9A%8F%E6%97%B6%E9%9A%8F%E5%9C%B0%E8%BF%90%E8%A1%8C-code-agent/id6761373528'
+            : 'https://apps.apple.com/us/app/lody-run-code-agent-anywhere/id6761373528',
         image: absoluteSiteUrl('/_docs-assets/logo-180.png'),
         description: copy.description,
         offers: {
