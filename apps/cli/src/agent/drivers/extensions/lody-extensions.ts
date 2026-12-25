@@ -60,6 +60,12 @@ const VersionOneSchema = z.object({ version: z.literal(1) });
 const GoalActionSchema = z.enum(['set', 'pause', 'resume', 'clear']);
 const EmptyStrictObjectSchema = z.object({}).strict();
 
+export const LodySteeringCapabilitySchema = VersionOneSchema.extend({
+  transport: z.enum(['request', 'prompt']),
+  upstreamTurn: z.enum(['same', 'handoff']),
+  configPolicy: z.enum(['active', 'apply']),
+});
+
 const LodyCapabilitiesSchema = z
   .object({
     sessionTitle: VersionOneSchema.optional().catch(undefined),
@@ -67,11 +73,7 @@ const LodyCapabilitiesSchema = z
     usage: VersionOneSchema.optional(),
     rateLimits: VersionOneSchema.extend({ query: z.literal(true).optional() }).optional(),
     forkAtTurn: VersionOneSchema.optional(),
-    steering: VersionOneSchema.extend({
-      transport: z.enum(['request', 'prompt']),
-      upstreamTurn: z.enum(['same', 'handoff']),
-      configPolicy: z.enum(['active', 'apply']),
-    }).optional(),
+    steering: LodySteeringCapabilitySchema.optional().catch(undefined),
     tasks: VersionOneSchema.extend({
       background: z.literal(true).optional(),
       scheduled: z.literal(true).optional(),
@@ -213,6 +215,15 @@ export type LodyExtensionEvent =
       readonly event: Extract<DomainActivityChangedEvent, { readonly authority: 'advisory' }>;
     }
   | { readonly type: 'promptSuggestion'; readonly update: LodyPromptSuggestion };
+
+export function parseLodySteeringCapability(
+  meta: Record<string, unknown> | null | undefined
+): NonNullable<LodyExtensionCapabilities['steering']> | null {
+  const raw = readLodyExtensionMeta(meta ?? undefined, 'steering', 'steering');
+  if (raw === undefined) return null;
+  const parsed = LodySteeringCapabilitySchema.safeParse(raw);
+  return parsed.success ? parsed.data : null;
+}
 
 export function parseLodyExtensionCapabilities(
   meta: Record<string, unknown> | null | undefined

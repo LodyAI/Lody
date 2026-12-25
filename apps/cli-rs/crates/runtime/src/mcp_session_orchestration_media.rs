@@ -1,5 +1,6 @@
 use super::{err_resp, err_struct, map_port_err, ok_json};
 use crate::DaemonRuntime;
+use crate::acp_helpers::is_fast_mode_config_id;
 use crate::mcp_catalog_helpers::{
     readable_acp_capability_for_config, resolve_named_or_prefixed_index,
 };
@@ -568,10 +569,6 @@ fn option_values(opt: &Value) -> Vec<String> {
                 .collect()
         })
         .unwrap_or_default()
-}
-
-fn is_fast_mode_config_id(id: &str) -> bool {
-    matches!(id, "fast-mode" | "fast")
 }
 
 fn is_on_off_select(opt: &Value) -> bool {

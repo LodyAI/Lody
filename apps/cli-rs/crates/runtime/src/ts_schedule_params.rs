@@ -1,4 +1,5 @@
 use crate::DaemonRuntime;
+use crate::acp_helpers::is_fast_mode_config_id;
 use crate::app_service::git_hosts::protocol::normalize_repo_path_segments;
 use crate::app_service::git_hosts::types::normalize_git_host_base_url;
 use lody_app::{UserId, WorkspaceId};
@@ -426,10 +427,6 @@ pub(crate) fn resolve_schedule_mcp_server_ids(
         .into_iter()
         .filter(|id| available.contains(id) && seen.insert(id.clone()))
         .collect()
-}
-
-fn is_fast_mode_config_id(id: &str) -> bool {
-    matches!(id, "fast" | "fast-mode")
 }
 
 fn select_option_contains_value(opt: &Value, expected: &Value) -> bool {
