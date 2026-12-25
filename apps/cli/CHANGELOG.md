@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.125.1](https://github.com/LodyAI/Lody/compare/lody-cli-v0.125.0...lody-cli-v0.125.1) (2026-12-25)
+
+
+### Bug Fixes
+
+* **cli,components,shared:** harden ACP/MCP security, inbox recovery, config fencing, and harness UI/a11y ([#5162](https://github.com/LodyAI/Lody/issues/5162)) ([97c18b4](https://github.com/LodyAI/Lody/commit/97c18b4c9c9c6249834a0dfc35be6a4f305be338))
+
 ## [0.125.0](https://github.com/LodyAI/Lody/compare/lody-cli-v0.124.0...lody-cli-v0.125.0) (2026-12-25)
 
 
