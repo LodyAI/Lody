@@ -171,14 +171,15 @@ Operate a remote **iOS Simulator or Android Emulator** next to the thread, or op
 
 ### Let one agent orchestrate others with `@Role`
 
-Save machine, agent harness, model, permissions, and instructions as reusable [`@Role`](https://lody.ai/docs/agent-roles/) presets — then let one coordinator fan out a single prompt across **10 different harnesses** (Claude Code, Codex, Antigravity, Kimi Code, OpenCode, Cursor CLI, Devin CLI, Pi, Copilot CLI, Cline, and more) in isolated Git worktrees (on the same machine for local projects, or across machines for GitHub/GitLab repositories). [Orchestration guide →](https://lody.ai/blog/guides/how-to-orchestrate-any-coding-agent-in-lody/)
+Save machine, agent harness, model, permissions, and instructions as reusable [`@Role`](https://lody.ai/docs/agent-roles/) presets — then let one coordinator fan out sub-conversations across different harnesses and OS targets (macOS, Linux, Windows) in isolated Git worktrees (on the same machine for local projects, or across machines for GitHub/GitLab repositories) and report back once settled. [Orchestration guide →](https://lody.ai/blog/guides/how-to-orchestrate-any-coding-agent-in-lody/)
 
 <p>
-  <a href="https://lody.ai/docs/agent-roles/">
+  <a href="https://lody.ai/blog/guides/how-to-orchestrate-any-coding-agent-in-lody/">
     <picture>
-      <source media="(prefers-color-scheme: dark)" srcset="./site-docs/public/_docs-assets/readme-agent-roles-en.webp" />
-      <source media="(prefers-color-scheme: light)" srcset="./site-docs/public/_docs-assets/readme-agent-roles-en-light.webp" />
-      <img src="./site-docs/public/_docs-assets/readme-agent-roles-en.webp" alt="One Lody coordinator session fanning out 10 parallel worktree child sessions across 10 different coding agent harnesses (Claude Code, Codex, Antigravity, Kimi Code, OpenCode, Cursor CLI, Devin CLI, Pi, Copilot CLI, and Cline) and 5 machines" width="800" />
+      <source media="(prefers-reduced-motion: reduce)" srcset="./site-docs/public/_docs-assets/readme-demos/orchestra-en.poster.jpg" />
+      <source media="(prefers-color-scheme: dark)" srcset="./site-docs/public/_docs-assets/readme-demos/orchestra-en.webp" type="image/webp" />
+      <source media="(prefers-color-scheme: light)" srcset="./site-docs/public/_docs-assets/readme-demos/orchestra-en-light.webp" type="image/webp" />
+      <img src="./site-docs/public/_docs-assets/readme-demos/orchestra-en.poster.jpg" alt="Lody coordinator session fanning out parallel sub-conversations across Claude Code on macOS, DeepSeek on Linux, and Codex on Windows, then reporting the settled summary" width="680" />
     </picture>
   </a>
 </p>
