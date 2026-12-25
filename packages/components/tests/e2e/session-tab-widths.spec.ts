@@ -123,3 +123,29 @@ test('initial multiple tabs paint at their final widths without width animation'
     );
   expect(transitions).toBe(0);
 });
+
+test('keeps the active tab inset catchlight flush with the outer edge in dark mode', async ({
+  page,
+}) => {
+  await page.goto(
+    '/iframe.html?id=sessions-sessiontabbar--parent-active&viewMode=story&globals=theme:dark'
+  );
+  await expect(page.locator('html')).toHaveClass(/\bdark\b/);
+  const active = page.locator('[role="tab"][aria-selected="true"]');
+  await expect(active).toBeVisible();
+  const styles = await active.evaluate((element) => {
+    const computed = getComputedStyle(element);
+    return {
+      borderTopWidth: computed.borderTopWidth,
+      borderRightWidth: computed.borderRightWidth,
+      borderBottomWidth: computed.borderBottomWidth,
+      borderLeftWidth: computed.borderLeftWidth,
+      boxShadow: computed.boxShadow,
+    };
+  });
+  expect(styles.borderTopWidth).toBe('0px');
+  expect(styles.borderRightWidth).toBe('0px');
+  expect(styles.borderBottomWidth).toBe('0px');
+  expect(styles.borderLeftWidth).toBe('0px');
+  expect(styles.boxShadow).toContain('inset');
+});
