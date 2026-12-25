@@ -87,127 +87,141 @@ npx skills add LodyAI/skills --skill lody-cli -g
 
 ## 看看实际效果
 
-<table>
-  <tr>
-    <td width="38%" valign="top">
-      <h3>换个 Agent，不用从头来</h3>
-      <p>遇到 5 小时限额，或想换个模型交叉复核？在同一个会话里保留上下文与未提交改动，直接在 Claude Code、Codex、Gemini、Kimi 或任意 ACP Agent 间切换；也支持一键开启「Claude 限额重置后自动续跑」。</p>
-      <p><a href="https://lody.ai/zh/blog/guides/switch-claude-code-codex-antigravity/">查看完整指南 →</a></p>
-    </td>
-    <td width="62%" valign="top">
+### 换个 Agent，不用从头来
 
-https://github.com/user-attachments/assets/32017453-5585-4a03-bd21-67f6749adb6a
+遇到 5 小时限额，或想换个模型交叉复核？在同一个会话里保留上下文与未提交改动，直接在 Claude Code、Codex、Gemini、Kimi 或任意 ACP Agent 间切换；也支持一键开启「Claude 限额重置后自动续跑」。[查看完整指南 →](https://lody.ai/zh/blog/guides/switch-claude-code-codex-antigravity/)
 
-</td>
-  </tr>
-  <tr>
-    <td width="38%" valign="top">
-      <h3>用 Today 每日大纲驱动 Agent</h3>
-      <p>把正在运行的会话直接拖进 <a href="https://lody.ai/zh/docs/today-notes/">Today</a> 实时看状态，把带子项的待办一键转为新的 Agent 任务，再把 Today 固定在左侧分栏，随时在多个活跃会话间切换。</p>
-      <p><a href="https://lody.ai/zh/docs/today-notes/">了解 Today 大纲 →</a></p>
-    </td>
-    <td width="62%" valign="top">
+<p>
+  <a href="https://lody.ai/zh/blog/guides/switch-claude-code-codex-antigravity/">
+    <picture>
+      <source srcset="./site-docs/public/_docs-assets/readme-demos/switch-agents.webp" type="image/webp" />
+      <img src="./site-docs/public/_docs-assets/readme-demos/switch-agents.poster.jpg" alt="在同一个会话里从 Claude Code 切换到 Codex，保留上下文与未提交改动" width="800" height="513" />
+    </picture>
+  </a>
+</p>
 
-https://github.com/user-attachments/assets/be61d508-1e78-4bb9-b6c7-063f15bdcbe7
+### 用 Today 每日大纲驱动 Agent
 
-</td>
-  </tr>
-  <tr>
-    <td width="38%" valign="top">
-      <h3>Pull Requests 视图与自动交付</h3>
-      <p>在专属 <a href="https://lody.ai/zh/docs/github/">Pull Requests</a> 视图里聚合多仓库 GitHub PR 与 GitLab MR，一眼看到 CI、Merge Queue 状态和关联会话并一键进入。开启 <a href="https://lody.ai/zh/docs/automations/">自动交付（Auto Delivery）</a> 后，即使关掉桌面端也会在后台自动修复失败 CI、解决冲突并完成合入，支持公司内网自建 GitLab。</p>
-      <p><a href="https://lody.ai/zh/docs/automations/">了解自动交付 →</a></p>
-    </td>
-    <td width="62%" valign="top">
+把正在运行的会话直接拖进 [Today](https://lody.ai/zh/docs/today-notes/) 实时看状态，把带子项的待办一键转为新的 Agent 任务，再把 Today 固定在左侧分栏，随时在多个活跃会话间切换。[了解 Today 大纲 →](https://lody.ai/zh/docs/today-notes/)
 
-https://github.com/user-attachments/assets/cd00ddbe-74f2-4263-b854-723bb5c717be
+<p>
+  <a href="https://lody.ai/zh/docs/today-notes/">
+    <picture>
+      <source srcset="./site-docs/public/_docs-assets/readme-demos/today-workflow.webp" type="image/webp" />
+      <img src="./site-docs/public/_docs-assets/readme-demos/today-workflow.poster.jpg" alt="将会话拖入 Today 每日大纲、把大纲条目一键转为 Agent 任务并将 Today 置顶分栏" width="800" height="565" />
+    </picture>
+  </a>
+</p>
 
-</td>
-  </tr>
-  <tr>
-    <td width="38%" valign="top">
-      <h3>右侧工作台：远程文件、改动与终端</h3>
-      <p>不用切出对话，直接在右侧查看远端机器的分支与未提交 Diff、浏览项目文件树，并随时拉起内置终端调试命令。</p>
-      <p><a href="https://lody.ai/zh/docs/diff-viewer/">工作区工具 →</a></p>
-    </td>
-    <td width="62%" valign="top">
+### Pull Requests 视图与自动交付
 
-https://github.com/user-attachments/assets/2e71bfb1-a666-4403-9d4d-35915138a79f
+在专属 [Pull Requests](https://lody.ai/zh/docs/github/) 视图里聚合多仓库 GitHub PR 与 GitLab MR，一眼看到 CI、Merge Queue 状态和关联会话并一键进入。开启 [自动交付（Auto Delivery）](https://lody.ai/zh/docs/automations/) 后，即使关掉桌面端也会在后台自动修复失败 CI、解决冲突并完成合入，支持公司内网自建 GitLab。[了解自动交付 →](https://lody.ai/zh/docs/automations/)
 
-</td>
-  </tr>
-  <tr>
-    <td width="38%" valign="top">
-      <h3>对话旁预览网页与手机模拟器</h3>
-      <p>在对话旁直接操作远端机器上的 <b>iOS 模拟器或 Android 模拟器</b>；也可以用内置浏览器 / <a href="https://lody.ai/zh/docs/preview/">Lody Preview</a>（支持导入本地 Cookie）直接在远端网页上点选元素写批注给 Agent 改。</p>
-      <p><a href="https://lody.ai/zh/docs/preview/">网页预览与模拟器 →</a></p>
-    </td>
-    <td width="62%" valign="top">
-      <picture>
-        <source media="(prefers-color-scheme: dark)" srcset="./site-docs/public/landing/workflow/mobile-zh.webp" />
-        <source media="(prefers-color-scheme: light)" srcset="./site-docs/public/landing/workflow/mobile-zh-light.webp" />
-        <img src="./site-docs/public/landing/workflow/mobile-zh.webp" alt="在 Lody 共享会话旁运行的交互式 iPhone 16 Pro 模拟器" width="100%" />
-      </picture>
-    </td>
-  </tr>
-  <tr>
-    <td width="38%" valign="top">
-      <h3>多 Agent <code>@Role</code> 编排与内置 MCP</h3>
-      <p>把机器、Agent、模型、权限和指令存成 <a href="https://lody.ai/zh/docs/agent-roles/"><code>@Role</code></a> 角色预设，让一个协调者跨机器在独立 Git 工作树里派活与交叉审查。借助 <b>Lody 内置 MCP</b>，Agent 可以直接操作 Lody 自身的大部分能力——创建/打断子会话、查历史、读写 Today、管定时任务、拉起模拟器预览、配置 MCP。</p>
-      <p><a href="https://lody.ai/zh/blog/guides/how-to-orchestrate-any-coding-agent-in-lody/">多 Agent 编排指南 →</a></p>
-    </td>
-    <td width="62%" valign="top">
-      <picture>
-        <source media="(prefers-color-scheme: dark)" srcset="./site-docs/public/landing/workflow/mcp-zh.webp" />
-        <source media="(prefers-color-scheme: light)" srcset="./site-docs/public/landing/workflow/mcp-zh-light.webp" />
-        <img src="./site-docs/public/landing/workflow/mcp-zh.webp" alt="Lody MCP 集成与多 Agent 编排能力" width="100%" />
-      </picture>
-    </td>
-  </tr>
-</table>
+<p>
+  <a href="https://lody.ai/zh/docs/automations/">
+    <picture>
+      <source srcset="./site-docs/public/_docs-assets/readme-demos/prs-delivery.webp" type="image/webp" />
+      <img src="./site-docs/public/_docs-assets/readme-demos/prs-delivery.poster.jpg" alt="Pull Requests 视图聚合多仓库 GitHub PR、CI 状态、Merge Queue 与自动交付" width="800" height="513" />
+    </picture>
+  </a>
+</p>
+
+### 右侧工作台：远程文件、改动与终端
+
+不用切出对话，直接在右侧查看远端机器的分支与未提交 Diff、浏览项目文件树，并随时拉起内置终端调试命令。[工作区工具 →](https://lody.ai/zh/docs/diff-viewer/)
+
+<p>
+  <a href="https://lody.ai/zh/docs/diff-viewer/">
+    <picture>
+      <source srcset="./site-docs/public/_docs-assets/readme-demos/side-panel.webp" type="image/webp" />
+      <img src="./site-docs/public/_docs-assets/readme-demos/side-panel.poster.jpg" alt="右侧工作台无缝切换代码 Diff、远程文件树与内置终端" width="800" height="513" />
+    </picture>
+  </a>
+</p>
+
+### 对话旁预览网页与手机模拟器
+
+在对话旁直接操作远端机器上的 **iOS 模拟器或 Android 模拟器**；也可以用内置浏览器 / [Lody Preview](https://lody.ai/zh/docs/preview/)（支持导入本地 Cookie）直接在远端网页上点选元素写批注给 Agent 改。[网页预览与模拟器 →](https://lody.ai/zh/docs/preview/)
+
+<p>
+  <a href="https://lody.ai/zh/docs/preview/">
+    <picture>
+      <source media="(prefers-color-scheme: dark)" srcset="./site-docs/public/landing/workflow/mobile-zh.webp" />
+      <source media="(prefers-color-scheme: light)" srcset="./site-docs/public/landing/workflow/mobile-zh-light.webp" />
+      <img src="./site-docs/public/landing/workflow/mobile-zh.webp" alt="在 Lody 共享会话旁运行的交互式 iPhone 16 Pro 模拟器" width="800" height="512" />
+    </picture>
+  </a>
+</p>
+
+### 多 Agent `@Role` 编排与内置 MCP
+
+把机器、Agent、模型、权限和指令存成 [`@Role`](https://lody.ai/zh/docs/agent-roles/) 角色预设，让一个协调者跨机器在独立 Git 工作树里派活与交叉审查。借助 **Lody 内置 MCP**，Agent 可以直接操作 Lody 自身的大部分能力——创建/打断子会话、查历史、读写 Today、管定时任务、拉起模拟器预览、配置 MCP。[多 Agent 编排指南 →](https://lody.ai/zh/blog/guides/how-to-orchestrate-any-coding-agent-in-lody/)
+
+<p>
+  <a href="https://lody.ai/zh/docs/mcp/">
+    <picture>
+      <source media="(prefers-color-scheme: dark)" srcset="./site-docs/public/landing/workflow/mcp-zh.webp" />
+      <source media="(prefers-color-scheme: light)" srcset="./site-docs/public/landing/workflow/mcp-zh-light.webp" />
+      <img src="./site-docs/public/landing/workflow/mcp-zh.webp" alt="Lody MCP 集成与多 Agent 编排能力" width="800" height="290" />
+    </picture>
+  </a>
+</p>
 
 ## 日常高频体验
 
-<table>
-  <tr>
-    <td width="50%" valign="top">
+### 状态视图、自定义分组与 Settle / Snooze
 
-https://github.com/user-attachments/assets/f583545e-3a33-44ef-a0af-05cf1e8e7fa4
+在自定义分组间丝滑拖拽对话，把暂时不急的任务 **Snooze（稍后提醒）**，或把已完结的会话一键 **Settle** 收离焦点区。[会话管理文档 →](https://lody.ai/zh/docs/session/)
 
-<b>状态视图、自定义分组与 Settle / Snooze</b><br />
-在自定义分组间丝滑拖拽对话，把暂时不急的任务 <b>Snooze（稍后提醒）</b>，或把已完结的会话一键 <b>Settle</b> 收离焦点区。
+<p>
+  <a href="https://lody.ai/zh/docs/session/">
+    <picture>
+      <source srcset="./site-docs/public/_docs-assets/readme-demos/sidebar-status.webp" type="image/webp" />
+      <img src="./site-docs/public/_docs-assets/readme-demos/sidebar-status.poster.jpg" alt="在侧边栏状态视图的自定义分组间拖拽对话，并使用 Settle 与 Snooze 管理活跃会话" width="420" height="480" />
+    </picture>
+  </a>
+</p>
 
-</td>
-    <td width="50%" valign="top">
+### Fork、实时共享与复制上下文
 
-https://github.com/user-attachments/assets/58d4e68e-b81d-41d6-b3a0-a53ed4c7d573
+在任意消息处 **Fork** 到新标签页或独立工作树探索另一方案，把运行中的会话设为团队只读或可编辑实时共享（含原生 [iOS 与 Android](https://lody.ai/zh/docs/mobile/)），或一键复制完整 Markdown 上下文。[团队共享文档 →](https://lody.ai/zh/docs/team/)
 
-<b>Fork、实时共享与复制上下文</b><br />
-在任意消息处 <b>Fork</b> 到新标签页或独立工作树探索另一方案，把运行中的会话设为团队只读或可编辑实时共享（含原生 <a href="https://lody.ai/zh/docs/mobile/">iOS 与 Android</a>），或一键复制完整 Markdown 上下文。
+<p>
+  <a href="https://lody.ai/zh/docs/team/">
+    <picture>
+      <source srcset="./site-docs/public/_docs-assets/readme-demos/fork-share.webp" type="image/webp" />
+      <img src="./site-docs/public/_docs-assets/readme-demos/fork-share.poster.jpg" alt="从单条消息 Fork 到新标签页或独立 Git 工作树，并实时共享会话给队友" width="800" height="512" />
+    </picture>
+  </a>
+</p>
 
-</td>
-  </tr>
-  <tr>
-    <td width="50%" valign="top">
+### GenUI 原生交互控件
 
-https://github.com/user-attachments/assets/4f34c890-279e-4a04-bb99-151437969451
+Agent 可以在桌面端和移动端原生渲染 [GenUI](https://lody.ai/zh/docs/genui/) 控件——滑块、表格与可视化组件，直接在对话里操作。[了解 GenUI →](https://lody.ai/zh/docs/genui/)
 
-<b>GenUI 原生交互控件</b><br />
-Agent 可以在桌面端和移动端原生渲染 <a href="https://lody.ai/zh/docs/genui/">GenUI</a> 控件——滑块、表格与可视化组件，直接在对话里操作。
+<p>
+  <a href="https://lody.ai/zh/docs/genui/">
+    <picture>
+      <source media="(prefers-color-scheme: dark)" srcset="./site-docs/public/_docs-assets/readme-demos/genui-zh.webp" type="image/webp" />
+      <source media="(prefers-color-scheme: light)" srcset="./site-docs/public/_docs-assets/readme-demos/genui-zh-light.webp" type="image/webp" />
+      <img src="./site-docs/public/_docs-assets/readme-demos/genui-zh.poster.jpg" alt="在 Lody 对话里原生渲染并交互的 GenUI 费用估算滑块控件" width="720" height="548" />
+    </picture>
+  </a>
+</p>
 
-</td>
-    <td width="50%" valign="top">
-      <picture>
-        <source media="(prefers-color-scheme: dark)" srcset="./site-docs/public/_docs-assets/readme-schedules-dark.webp" />
-        <source media="(prefers-color-scheme: light)" srcset="./site-docs/public/_docs-assets/readme-schedules-light.webp" />
-        <img src="./site-docs/public/_docs-assets/readme-schedules-dark.webp" alt="Lody Schedules 定时任务界面，跨 Codex、Claude Code 与 Devin CLI 定期运行巡检" width="100%" />
-      </picture>
-      <br />
-      <b>CLI、Agent Skills 与定时任务</b><br />
-      在终端或 CI 里用 <a href="https://lody.ai/zh/docs/cli/"><code>lody session create --wait</code></a> 派发任务，安装 <code>npx skills add LodyAI/skills --skill lody-cli -g</code> 让外部 Agent 或机器人调度 Lody，或配置跨 Agent 的 <a href="https://lody.ai/zh/docs/scheduled-tasks/">定时任务（Schedules）</a>。
-    </td>
-  </tr>
-</table>
+### 定时任务、CLI 与 Agent Skills
+
+配置跨 Agent 的 [定时任务（Schedules）](https://lody.ai/zh/docs/scheduled-tasks/)，在终端或 CI 里用 [`lody session create --wait`](https://lody.ai/zh/docs/cli/) 派发任务，或安装 `npx skills add LodyAI/skills --skill lody-cli -g` 让外部 Agent 与机器人直接调度 Lody。[CLI 与 Skills 文档 →](https://lody.ai/zh/docs/lody-skills/)
+
+<p>
+  <a href="https://lody.ai/zh/docs/scheduled-tasks/">
+    <picture>
+      <source media="(prefers-color-scheme: dark)" srcset="./site-docs/public/_docs-assets/readme-schedules-dark.webp" />
+      <source media="(prefers-color-scheme: light)" srcset="./site-docs/public/_docs-assets/readme-schedules-light.webp" />
+      <img src="./site-docs/public/_docs-assets/readme-schedules-dark.webp" alt="Lody Schedules 定时任务界面，跨 Codex、Claude Code 与 Devin CLI 定期运行巡检" width="800" height="513" />
+    </picture>
+  </a>
+</p>
 
 ## 加入社区
 

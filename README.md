@@ -87,127 +87,141 @@ npx skills add LodyAI/skills --skill lody-cli -g
 
 ## See it work
 
-<table>
-  <tr>
-    <td width="38%" valign="top">
-      <h3>Switch agents mid-chat</h3>
-      <p>Hit a 5-hour quota limit or want a second model to verify the fix? Hand the same thread and uncommitted files between Claude Code, Codex, Gemini, Kimi, or any ACP agent — or enable one-click recovery when Claude quota resets.</p>
-      <p><a href="https://lody.ai/blog/guides/switch-claude-code-codex-antigravity/">Read the walkthrough →</a></p>
-    </td>
-    <td width="62%" valign="top">
+### Switch agents mid-chat
 
-https://github.com/user-attachments/assets/32017453-5585-4a03-bd21-67f6749adb6a
+Hit a 5-hour quota limit or want a second model to verify the fix? Hand the same thread and uncommitted files between Claude Code, Codex, Gemini, Kimi, or any ACP agent — or enable one-click recovery when Claude quota resets. [Read the walkthrough →](https://lody.ai/blog/guides/switch-claude-code-codex-antigravity/)
 
-</td>
-  </tr>
-  <tr>
-    <td width="38%" valign="top">
-      <h3>Run your day from Today</h3>
-      <p>Drag any running session into <a href="https://lody.ai/docs/today-notes/">Today</a> to watch its live status, convert nested outline bullets into a new agent task in one click, and pin Today beside the workspace to jump straight between active threads.</p>
-      <p><a href="https://lody.ai/docs/today-notes/">Today notes docs →</a></p>
-    </td>
-    <td width="62%" valign="top">
+<p>
+  <a href="https://lody.ai/blog/guides/switch-claude-code-codex-antigravity/">
+    <picture>
+      <source srcset="./site-docs/public/_docs-assets/readme-demos/switch-agents.webp" type="image/webp" />
+      <img src="./site-docs/public/_docs-assets/readme-demos/switch-agents.poster.jpg" alt="Switching mid-chat from Claude Code to Codex while keeping conversation context and uncommitted changes" width="800" height="513" />
+    </picture>
+  </a>
+</p>
 
-https://github.com/user-attachments/assets/be61d508-1e78-4bb9-b6c7-063f15bdcbe7
+### Run your day from Today
 
-</td>
-  </tr>
-  <tr>
-    <td width="38%" valign="top">
-      <h3>Pull Requests view &amp; Auto Delivery</h3>
-      <p>Track open GitHub PRs and GitLab MRs across repositories in one <a href="https://lody.ai/docs/github/">Pull Requests</a> view with live CI, merge-queue status, and linked sessions. Turn on <a href="https://lody.ai/docs/automations/">Auto Delivery</a> to fix failing CI, resolve conflicts, and land PRs in the background — including self-hosted internal GitLab.</p>
-      <p><a href="https://lody.ai/docs/automations/">Auto Delivery docs →</a></p>
-    </td>
-    <td width="62%" valign="top">
+Drag running sessions into [Today](https://lody.ai/docs/today-notes/) to watch live status, turn nested outline bullets into a new agent task in one click, and pin Today beside the workspace to jump straight between active threads. [Docs →](https://lody.ai/docs/today-notes/)
 
-https://github.com/user-attachments/assets/cd00ddbe-74f2-4263-b854-723bb5c717be
+<p>
+  <a href="https://lody.ai/docs/today-notes/">
+    <picture>
+      <source srcset="./site-docs/public/_docs-assets/readme-demos/today-workflow.webp" type="image/webp" />
+      <img src="./site-docs/public/_docs-assets/readme-demos/today-workflow.poster.jpg" alt="Dragging active sessions into Today, converting outline items into agent tasks, and pinning Today beside the chat" width="800" height="565" />
+    </picture>
+  </a>
+</p>
 
-</td>
-  </tr>
-  <tr>
-    <td width="38%" valign="top">
-      <h3>Remote files, diffs &amp; terminal beside the chat</h3>
-      <p>Inspect syntax-highlighted branch and uncommitted diffs on any connected machine, browse remote project files, and drop into the integrated terminal without leaving the conversation.</p>
-      <p><a href="https://lody.ai/docs/diff-viewer/">Workspace tools →</a></p>
-    </td>
-    <td width="62%" valign="top">
+### Pull Requests view & Auto Delivery
 
-https://github.com/user-attachments/assets/2e71bfb1-a666-4403-9d4d-35915138a79f
+Track open GitHub PRs and GitLab MRs across repositories in one [Pull Requests](https://lody.ai/docs/github/) view with live CI, merge-queue status, and linked sessions. Turn on [Auto Delivery](https://lody.ai/docs/automations/) to fix failing CI, resolve conflicts, and land PRs in the background — including self-hosted internal GitLab. [Docs →](https://lody.ai/docs/automations/)
 
-</td>
-  </tr>
-  <tr>
-    <td width="38%" valign="top">
-      <h3>Live mobile simulators &amp; Web Preview</h3>
-      <p>Operate a remote <b>iOS Simulator or Android Emulator</b> next to the thread, or open remote web dev servers in the built-in browser / <a href="https://lody.ai/docs/preview/">Lody Preview</a> (with imported local cookies) to click elements and send annotations straight to your agent.</p>
-      <p><a href="https://lody.ai/docs/preview/">Preview &amp; simulators →</a></p>
-    </td>
-    <td width="62%" valign="top">
-      <picture>
-        <source media="(prefers-color-scheme: dark)" srcset="./site-docs/public/_docs-assets/readme-simulator-en.webp" />
-        <source media="(prefers-color-scheme: light)" srcset="./site-docs/public/_docs-assets/readme-simulator-en-light.webp" />
-        <img src="./site-docs/public/_docs-assets/readme-simulator-en.webp" alt="Interactive iPhone 16 Pro simulator running beside a shared Lody agent session" width="100%" />
-      </picture>
-    </td>
-  </tr>
-  <tr>
-    <td width="38%" valign="top">
-      <h3>Multi-agent <code>@Role</code> &amp; built-in Lody MCP</h3>
-      <p>Save machine, agent, model, permissions, and instructions as reusable <a href="https://lody.ai/docs/agent-roles/"><code>@Role</code></a> presets so one coordinator delegates across machines in isolated Git worktrees. Through <b>Lody's built-in MCP</b>, agents can drive Lody itself — create and steer child sessions, read history, edit Today, manage schedules, start simulator previews, and configure MCPs.</p>
-      <p><a href="https://lody.ai/blog/guides/how-to-orchestrate-any-coding-agent-in-lody/">Orchestration guide →</a></p>
-    </td>
-    <td width="62%" valign="top">
-      <picture>
-        <source media="(prefers-color-scheme: dark)" srcset="./site-docs/public/landing/workflow/mcp-en.webp" />
-        <source media="(prefers-color-scheme: light)" srcset="./site-docs/public/landing/workflow/mcp-en-light.webp" />
-        <img src="./site-docs/public/landing/workflow/mcp-en.webp" alt="Lody MCP integrations and agent orchestration controls" width="100%" />
-      </picture>
-    </td>
-  </tr>
-</table>
+<p>
+  <a href="https://lody.ai/docs/automations/">
+    <picture>
+      <source srcset="./site-docs/public/_docs-assets/readme-demos/prs-delivery.webp" type="image/webp" />
+      <img src="./site-docs/public/_docs-assets/readme-demos/prs-delivery.poster.jpg" alt="Pull Requests view showing open GitHub PRs, failing checks, merge queue status, and Auto Delivery controls" width="800" height="513" />
+    </picture>
+  </a>
+</p>
+
+### Remote files, diffs & terminal beside the chat
+
+Inspect syntax-highlighted branch and uncommitted diffs on any connected machine, browse remote project files, and drop into the integrated terminal without leaving the conversation. [Workspace tools →](https://lody.ai/docs/diff-viewer/)
+
+<p>
+  <a href="https://lody.ai/docs/diff-viewer/">
+    <picture>
+      <source srcset="./site-docs/public/_docs-assets/readme-demos/side-panel.webp" type="image/webp" />
+      <img src="./site-docs/public/_docs-assets/readme-demos/side-panel.poster.jpg" alt="Right-side workspace panel switching across syntax-highlighted diffs, remote file tree, and integrated terminal" width="800" height="513" />
+    </picture>
+  </a>
+</p>
+
+### Live mobile simulators & Web Preview
+
+Operate a remote **iOS Simulator or Android Emulator** next to the thread, or open remote web dev servers in the built-in browser / [Lody Preview](https://lody.ai/docs/preview/) (with imported local cookies) to click elements and send annotations straight to your agent. [Docs →](https://lody.ai/docs/preview/)
+
+<p>
+  <a href="https://lody.ai/docs/preview/">
+    <picture>
+      <source media="(prefers-color-scheme: dark)" srcset="./site-docs/public/_docs-assets/readme-simulator-en.webp" />
+      <source media="(prefers-color-scheme: light)" srcset="./site-docs/public/_docs-assets/readme-simulator-en-light.webp" />
+      <img src="./site-docs/public/_docs-assets/readme-simulator-en.webp" alt="Interactive iPhone 16 Pro simulator running beside a shared Lody agent session" width="800" height="512" />
+    </picture>
+  </a>
+</p>
+
+### Multi-agent `@Role` & built-in Lody MCP
+
+Save machine, agent, model, permissions, and instructions as reusable [`@Role`](https://lody.ai/docs/agent-roles/) presets so one coordinator delegates across machines in isolated Git worktrees. Through **Lody's built-in MCP**, agents can drive Lody itself — create and steer child sessions, read history, edit Today, manage schedules, start simulator previews, and configure MCPs. [Orchestration guide →](https://lody.ai/blog/guides/how-to-orchestrate-any-coding-agent-in-lody/)
+
+<p>
+  <a href="https://lody.ai/docs/mcp/">
+    <picture>
+      <source media="(prefers-color-scheme: dark)" srcset="./site-docs/public/landing/workflow/mcp-en.webp" />
+      <source media="(prefers-color-scheme: light)" srcset="./site-docs/public/landing/workflow/mcp-en-light.webp" />
+      <img src="./site-docs/public/landing/workflow/mcp-en.webp" alt="Lody MCP integrations and agent orchestration controls" width="800" height="290" />
+    </picture>
+  </a>
+</p>
 
 ## Built for daily speed
 
-<table>
-  <tr>
-    <td width="50%" valign="top">
+### Status view, custom groups & Settle / Snooze
 
-https://github.com/user-attachments/assets/f583545e-3a33-44ef-a0af-05cf1e8e7fa4
+Drag conversations smoothly across custom sidebar groups, **Snooze (Later)** work until you need it, or **Settle** finished threads out of Focus. [Sessions docs →](https://lody.ai/docs/session/)
 
-<b>Status view, custom groups &amp; Settle / Snooze</b><br />
-Drag conversations smoothly across custom sidebar groups, <b>Snooze (Later)</b> work until you need it, or <b>Settle</b> finished threads out of Focus.
+<p>
+  <a href="https://lody.ai/docs/session/">
+    <picture>
+      <source srcset="./site-docs/public/_docs-assets/readme-demos/sidebar-status.webp" type="image/webp" />
+      <img src="./site-docs/public/_docs-assets/readme-demos/sidebar-status.poster.jpg" alt="Dragging conversations across custom sidebar groups and using Settle and Snooze in Status view" width="420" height="480" />
+    </picture>
+  </a>
+</p>
 
-</td>
-    <td width="50%" valign="top">
+### Fork, live share & copy context
 
-https://github.com/user-attachments/assets/58d4e68e-b81d-41d6-b3a0-a53ed4c7d573
+**Fork** any turn into a new tab or fresh Git worktree, **Share** live sessions with teammates (read-only or edit, plus native [iOS & Android](https://lody.ai/docs/mobile/)), or copy full context as Markdown. [Team sharing →](https://lody.ai/docs/team/)
 
-<b>Fork, live share &amp; copy context</b><br />
-<b>Fork</b> any turn into a new tab or fresh Git worktree, <b>Share</b> live sessions with teammates (read-only or edit, plus native <a href="https://lody.ai/docs/mobile/">iOS &amp; Android</a>), or copy full context as Markdown.
+<p>
+  <a href="https://lody.ai/docs/team/">
+    <picture>
+      <source srcset="./site-docs/public/_docs-assets/readme-demos/fork-share.webp" type="image/webp" />
+      <img src="./site-docs/public/_docs-assets/readme-demos/fork-share.poster.jpg" alt="Opening the Fork menu to branch a turn into a new tab or Git worktree and sharing live session access" width="800" height="512" />
+    </picture>
+  </a>
+</p>
 
-</td>
-  </tr>
-  <tr>
-    <td width="50%" valign="top">
+### GenUI native widgets
 
-https://github.com/user-attachments/assets/04e1fca3-068a-4f85-ac8e-dc63ab0865fa
+Agents render interactive [GenUI](https://lody.ai/docs/genui/) controls — sliders, tables, and visual previews — natively across desktop and mobile. [Docs →](https://lody.ai/docs/genui/)
 
-<b>GenUI native widgets</b><br />
-Agents render interactive <a href="https://lody.ai/docs/genui/">GenUI</a> controls — sliders, tables, and visual previews — natively across desktop and mobile.
+<p>
+  <a href="https://lody.ai/docs/genui/">
+    <picture>
+      <source media="(prefers-color-scheme: dark)" srcset="./site-docs/public/_docs-assets/readme-demos/genui-en.webp" type="image/webp" />
+      <source media="(prefers-color-scheme: light)" srcset="./site-docs/public/_docs-assets/readme-demos/genui-en-light.webp" type="image/webp" />
+      <img src="./site-docs/public/_docs-assets/readme-demos/genui-en.poster.jpg" alt="Interactive GenUI cost slider rendered natively inside a Lody conversation" width="720" height="548" />
+    </picture>
+  </a>
+</p>
 
-</td>
-    <td width="50%" valign="top">
-      <picture>
-        <source media="(prefers-color-scheme: dark)" srcset="./site-docs/public/_docs-assets/readme-schedules-dark.webp" />
-        <source media="(prefers-color-scheme: light)" srcset="./site-docs/public/_docs-assets/readme-schedules-light.webp" />
-        <img src="./site-docs/public/_docs-assets/readme-schedules-dark.webp" alt="Lody Schedules running recurring tasks across Codex, Claude Code, and Devin CLI" width="100%" />
-      </picture>
-      <br />
-      <b>CLI, Agent Skills &amp; Schedules</b><br />
-      Dispatch roles from scripts or CI with <a href="https://lody.ai/docs/cli/"><code>lody session create --wait</code></a>, install <code>npx skills add LodyAI/skills --skill lody-cli -g</code> so external agents can call Lody, or run recurring <a href="https://lody.ai/docs/scheduled-tasks/">Schedules</a> across agents.
-    </td>
-  </tr>
-</table>
+### Schedules, CLI & Agent Skills
+
+Run recurring [Schedules](https://lody.ai/docs/scheduled-tasks/) across agents, dispatch roles from scripts or CI with [`lody session create --wait`](https://lody.ai/docs/cli/), or install `npx skills add LodyAI/skills --skill lody-cli -g` so external agents can drive Lody directly. [CLI & skills docs →](https://lody.ai/docs/lody-skills/)
+
+<p>
+  <a href="https://lody.ai/docs/scheduled-tasks/">
+    <picture>
+      <source media="(prefers-color-scheme: dark)" srcset="./site-docs/public/_docs-assets/readme-schedules-dark.webp" />
+      <source media="(prefers-color-scheme: light)" srcset="./site-docs/public/_docs-assets/readme-schedules-light.webp" />
+      <img src="./site-docs/public/_docs-assets/readme-schedules-dark.webp" alt="Lody Schedules running recurring tasks across Codex, Claude Code, and Devin CLI" width="800" height="513" />
+    </picture>
+  </a>
+</p>
 
 ---
 
