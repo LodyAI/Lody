@@ -1,4 +1,4 @@
-import { Suspense, lazy, memo, useLayoutEffect, useRef, useState, type ReactNode } from 'react';
+import { Suspense, memo, useLayoutEffect, useRef, useState, type ReactNode } from 'react';
 import { useAtomValue, useSetAtom } from 'jotai';
 import { useReducedMotion } from 'framer-motion';
 import { useLocation } from '@tanstack/react-router';
@@ -26,12 +26,13 @@ import {
 import { CompactNavigationDialog } from './compact-navigation-dialog';
 import { GlobalInboxIsland, WorkspaceInboxProvider } from '../inbox';
 import { WorkspaceCard } from './workspace-frame';
-import { todayPinnedAtom } from '@/atoms/sidebar-state';
-
-const TodayPinnedColumn = lazy(async () => {
-  const module = await import('./today/today-pinned-column');
-  return { default: module.TodayPinnedColumn };
-});
+import {
+  TODAY_COLUMN_MAX_WIDTH,
+  TODAY_COLUMN_MIN_WIDTH,
+  todayColumnWidthAtom,
+  todayPinnedAtom,
+} from '@/atoms/sidebar-state';
+import { getTodayPinnedColumnComponent } from './today/today-pinned-column-code';
 import { useVerticalDivision } from './mobile/use-vertical-division';
 
 const DesktopSidebarContent = memo(function DesktopSidebarContent({
@@ -59,7 +60,13 @@ export function WebWorkspaceLayout({ children }: { children: ReactNode }) {
   const pathname = useLocation({ select: (l) => l.pathname });
   const compact = useIsCompactDesktop();
   const todayPinned = useAtomValue(todayPinnedAtom);
+  const todayColumnWidth = useAtomValue(todayColumnWidthAtom);
   const todayColumnShown = !compact && todayPinned;
+  const TodayPinnedColumn = todayColumnShown ? getTodayPinnedColumnComponent() : null;
+  const clampedTodayColumnWidth = Math.min(
+    Math.max(Math.round(todayColumnWidth), TODAY_COLUMN_MIN_WIDTH),
+    TODAY_COLUMN_MAX_WIDTH
+  );
   const division = useVerticalDivision();
   // Effective on-screen visibility: compact may auto-suppress the sidebar even
   // while the persisted preference says open — see atoms/layout-state.ts.
@@ -174,10 +181,12 @@ export function WebWorkspaceLayout({ children }: { children: ReactNode }) {
               <DesktopSidebarContent pathname={pathname} fitDivision={fold !== null} />
             </div>
           )}
-          {todayColumnShown ? (
+          {todayColumnShown && TodayPinnedColumn ? (
             // Outside the pathname-keyed boundary: navigating the main area keeps Today mounted.
             <ErrorBoundary name="TodayColumn" variant="section">
-              <Suspense fallback={null}>
+              <Suspense
+                fallback={<div style={{ width: clampedTodayColumnWidth, flexShrink: 0 }} />}
+              >
                 <TodayPinnedColumn />
               </Suspense>
             </ErrorBoundary>

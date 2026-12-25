@@ -1325,7 +1325,7 @@ async function main(): Promise<void> {
   if (!args.skipBuild) {
     await runCommandAsync(process.execPath, [join(ELECTRON_DIR, 'scripts', 'build-e2e-fast.mjs')], {
       cwd: ELECTRON_DIR,
-      env: { ...process.env, VITE_LODY_PLATFORM: 'local', LODY_DEMO_AGENT_ICONS: '1' },
+      env: { ...process.env, VITE_LODY_PLATFORM: 'local' },
     });
   }
   if (!existsSync(MAIN_ENTRY) || !existsSync(BUNDLED_CLI_ENTRY)) {
