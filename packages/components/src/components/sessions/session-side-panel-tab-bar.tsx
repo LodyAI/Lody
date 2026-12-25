@@ -12,7 +12,7 @@ import {
 } from 'react';
 import { createPortal } from 'react-dom';
 import * as stylex from '@stylexjs/stylex';
-import { AnimatePresence, LayoutGroup, MotionConfig, motion } from 'framer-motion';
+import { LayoutGroup, MotionConfig, motion } from 'framer-motion';
 import {
   DndContext,
   PointerSensor,
@@ -701,7 +701,12 @@ type SidePanelTabProps = {
   duplicatePanelLabel?: string;
   canDetach: boolean;
   canCloseOthers: boolean;
-  registerElement: (tabId: string, element: HTMLDivElement | null, active: boolean) => void;
+  registerElement: (
+    tabId: string,
+    element: HTMLDivElement | null,
+    previousElement: HTMLDivElement | null,
+    active: boolean
+  ) => void;
   onSelect: (tabId: string) => void;
   onClose: (tabId: string) => void;
   onDetach?: () => void;
@@ -735,10 +740,13 @@ function SidePanelTab({
     id: tab.id,
     disabled: !draggable || busy,
   });
+  const ownElementRef = useRef<HTMLDivElement | null>(null);
   const setTabRef = useCallback(
     (element: HTMLDivElement | null) => {
+      const previousElement = ownElementRef.current;
+      ownElementRef.current = element;
       setNodeRef(element);
-      registerElement(tab.id, element, active);
+      registerElement(tab.id, element, previousElement, active);
     },
     [active, registerElement, setNodeRef, tab.id]
   );
@@ -934,6 +942,10 @@ function SidePanelTabStrip({
   duplicatePanelLabel,
 }: SidePanelTabStripProps) {
   const layoutGroupId = useId();
+  const mountedRef = useRef(false);
+  useEffect(() => {
+    mountedRef.current = true;
+  }, []);
   const tabElementsRef = useRef(new Map<string, HTMLDivElement>());
   const lastScrolledActiveTabIdRef = useRef<string | null>(null);
   const groupRef = useRef<HTMLDivElement>(null);
@@ -1008,9 +1020,20 @@ function SidePanelTabStrip({
   );
 
   const registerElement = useCallback(
-    (tabId: string, element: HTMLDivElement | null, active: boolean) => {
-      if (element) tabElementsRef.current.set(tabId, element);
-      else tabElementsRef.current.delete(tabId);
+    (
+      tabId: string,
+      element: HTMLDivElement | null,
+      previousElement: HTMLDivElement | null,
+      active: boolean
+    ) => {
+      if (element) {
+        tabElementsRef.current.set(tabId, element);
+      } else if (
+        previousElement === null ||
+        tabElementsRef.current.get(tabId) === previousElement
+      ) {
+        tabElementsRef.current.delete(tabId);
+      }
       if (active && element && lastScrolledActiveTabIdRef.current !== tabId) {
         lastScrolledActiveTabIdRef.current = tabId;
         element.scrollIntoView({ block: 'nearest', inline: 'nearest' });
@@ -1314,50 +1337,44 @@ function SidePanelTabStrip({
                 data-lody-side-panel-tab-list="true"
                 {...stylex.props(styles.tabList)}
               >
-                <AnimatePresence initial={false}>
-                  {visualSlots.map((slot) => {
-                    if (slot.kind === 'split') {
-                      const groupActive = slot.items.some((member) => member.id === activeTabId);
-                      return (
-                        <motion.div
-                          key="split-group"
-                          ref={groupRef}
-                          role="group"
-                          layout="position"
-                          initial={{ opacity: 0.6, scale: 0.96 }}
-                          animate={{ opacity: 1, scale: 1 }}
-                          data-side-panel-tab-split=""
-                          {...stylex.props(
-                            styles.group,
-                            groupActive ? styles.groupActive : styles.groupInactive,
-                            dropIntent?.kind === 'unsplit' && styles.groupDetaching
-                          )}
-                        >
-                          {slot.items.map((member) => (
-                            <SidePanelTab
-                              key={member.id}
-                              {...getTabProps(member)}
-                              groupRole={
-                                !groupActive
-                                  ? 'idle'
-                                  : member.id === activeTabId
-                                    ? 'focused'
-                                    : 'background'
-                              }
-                            />
-                          ))}
-                        </motion.div>
-                      );
-                    }
+                {visualSlots.map((slot) => {
+                  if (slot.kind === 'split') {
+                    const groupActive = slot.items.some((member) => member.id === activeTabId);
                     return (
-                      <SidePanelTab
-                        key={slot.item.id}
-                        {...getTabProps(slot.item)}
-                        groupRole={null}
-                      />
+                      <motion.div
+                        key="split-group"
+                        ref={groupRef}
+                        role="group"
+                        layout="position"
+                        initial={mountedRef.current ? { opacity: 0.6, scale: 0.96 } : false}
+                        animate={{ opacity: 1, scale: 1 }}
+                        data-side-panel-tab-split=""
+                        {...stylex.props(
+                          styles.group,
+                          groupActive ? styles.groupActive : styles.groupInactive,
+                          dropIntent?.kind === 'unsplit' && styles.groupDetaching
+                        )}
+                      >
+                        {slot.items.map((member) => (
+                          <SidePanelTab
+                            key={member.id}
+                            {...getTabProps(member)}
+                            groupRole={
+                              !groupActive
+                                ? 'idle'
+                                : member.id === activeTabId
+                                  ? 'focused'
+                                  : 'background'
+                            }
+                          />
+                        ))}
+                      </motion.div>
                     );
-                  })}
-                </AnimatePresence>
+                  }
+                  return (
+                    <SidePanelTab key={slot.item.id} {...getTabProps(slot.item)} groupRole={null} />
+                  );
+                })}
               </div>
             </LayoutGroup>
           </MotionConfig>

@@ -259,4 +259,152 @@ describe('SessionSidePanelTabBar motion projection boundary', () => {
     expect(afterGroup.style.opacity).not.toBe('0.6');
     expect(afterGroup.style.transform).not.toContain('scale(0.96)');
   });
+
+  it('keeps exact tab count across split/unsplit and preserves drag-to-reorder after unsplit', async () => {
+    class TestPointerEvent extends MouseEvent {
+      readonly pointerId: number;
+      readonly isPrimary: boolean;
+      readonly pointerType: string;
+
+      constructor(
+        type: string,
+        init: MouseEventInit & {
+          pointerId?: number;
+          isPrimary?: boolean;
+          pointerType?: string;
+        } = {}
+      ) {
+        super(type, init);
+        this.pointerId = init.pointerId ?? 1;
+        this.isPrimary = init.isPrimary ?? true;
+        this.pointerType = init.pointerType ?? 'mouse';
+      }
+    }
+
+    const originalPointerEvent = globalThis.PointerEvent;
+    Object.defineProperty(globalThis, 'PointerEvent', {
+      configurable: true,
+      value: TestPointerEvent,
+    });
+
+    try {
+      const tabs: SessionSidePanelTabItem[] = [
+        { id: 'ios-simulator', label: 'iOS', kind: 'ios-simulator', closeable: true },
+        { id: 'android-emulator', label: 'Android', kind: 'android-emulator', closeable: true },
+        { id: 'files', label: 'Files', kind: 'files', closeable: true },
+      ];
+      const onTabReorder = vi.fn();
+      container = document.createElement('div');
+      document.body.appendChild(container);
+      root = createRoot(container);
+
+      const renderBar = (split: SidePanelTabSplit | null) =>
+        act(() =>
+          root?.render(
+            createElement(SessionSidePanelTabBar, {
+              scopeKey: 'session-split-drag',
+              tabs,
+              activeTabId: 'ios-simulator',
+              split,
+              onTabSelect: () => undefined,
+              onTabClose: () => undefined,
+              onTabReorder,
+              onTabsSplit: () => undefined,
+              onTabUnsplit: () => undefined,
+              closeTabLabel: (label: string) => `Close ${label}`,
+            })
+          )
+        );
+
+      await renderBar(null);
+      expect(container.querySelectorAll('[role="tab"]')).toHaveLength(3);
+
+      // Split two device tabs: tab count stays exact (no duplicate exiting nodes).
+      await renderBar(['ios-simulator', 'android-emulator']);
+      expect(container.querySelectorAll('[role="tab"]')).toHaveLength(3);
+
+      // Undo the split: tab count stays exact and all tab refs remain registered.
+      await renderBar(null);
+      const renderedTabs = Array.from(container.querySelectorAll<HTMLElement>('[role="tab"]'));
+      expect(renderedTabs).toHaveLength(3);
+
+      // Provide deterministic geometry for the bar and each tab, then drag Files to slot 0.
+      const bar = container.firstElementChild as HTMLElement;
+      vi.spyOn(bar, 'getBoundingClientRect').mockReturnValue({
+        left: 0,
+        top: 0,
+        right: 400,
+        bottom: 40,
+        width: 400,
+        height: 40,
+        x: 0,
+        y: 0,
+        toJSON: () => ({}),
+      });
+      renderedTabs.forEach((tabEl, index) => {
+        const left = index * 100;
+        vi.spyOn(tabEl, 'getBoundingClientRect').mockReturnValue({
+          left,
+          top: 6,
+          right: left + 96,
+          bottom: 34,
+          width: 96,
+          height: 28,
+          x: left,
+          y: 6,
+          toJSON: () => ({}),
+        });
+      });
+
+      const filesTab = renderedTabs[2]!;
+      await act(async () => {
+        filesTab.dispatchEvent(
+          new TestPointerEvent('pointerdown', {
+            bubbles: true,
+            button: 0,
+            clientX: 240,
+            clientY: 20,
+          })
+        );
+      });
+      await act(async () => {
+        document.dispatchEvent(
+          new TestPointerEvent('pointermove', {
+            bubbles: true,
+            button: 0,
+            clientX: 220,
+            clientY: 20,
+          })
+        );
+      });
+      await act(async () => {
+        document.dispatchEvent(
+          new TestPointerEvent('pointermove', {
+            bubbles: true,
+            button: 0,
+            clientX: 10,
+            clientY: 20,
+          })
+        );
+      });
+      expect(document.querySelector('[data-side-panel-drop-indicator]')).not.toBeNull();
+      await act(async () => {
+        document.dispatchEvent(
+          new TestPointerEvent('pointerup', {
+            bubbles: true,
+            button: 0,
+            clientX: 10,
+            clientY: 20,
+          })
+        );
+      });
+
+      expect(onTabReorder).toHaveBeenCalledWith('files', 0);
+    } finally {
+      Object.defineProperty(globalThis, 'PointerEvent', {
+        configurable: true,
+        value: originalPointerEvent,
+      });
+    }
+  });
 });
