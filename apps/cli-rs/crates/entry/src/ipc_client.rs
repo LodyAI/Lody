@@ -76,11 +76,32 @@ pub fn send_unix_http_with_headers(
     extra_headers: &[(String, String)],
     body: Option<&Value>,
 ) -> io::Result<(u16, String)> {
+    send_unix_http_with_timeout(
+        socket_path,
+        method,
+        path,
+        token,
+        extra_headers,
+        body,
+        Duration::from_secs(10),
+    )
+}
+
+#[cfg(unix)]
+pub fn send_unix_http_with_timeout(
+    socket_path: &Path,
+    method: &str,
+    path: &str,
+    token: Option<&str>,
+    extra_headers: &[(String, String)],
+    body: Option<&Value>,
+    timeout: Duration,
+) -> io::Result<(u16, String)> {
     use std::os::unix::net::UnixStream;
 
     let mut stream = UnixStream::connect(socket_path)?;
-    stream.set_read_timeout(Some(Duration::from_secs(10)))?;
-    stream.set_write_timeout(Some(Duration::from_secs(10)))?;
+    stream.set_read_timeout(Some(timeout))?;
+    stream.set_write_timeout(Some(timeout))?;
 
     let (req_bytes, payload) = build_local_http_request(method, path, token, extra_headers, body)?;
     stream.write_all(&req_bytes)?;
@@ -213,6 +234,27 @@ pub fn send_unix_http_with_headers(
     extra_headers: &[(String, String)],
     body: Option<&Value>,
 ) -> io::Result<(u16, String)> {
+    send_unix_http_with_timeout(
+        socket_path,
+        method,
+        path,
+        token,
+        extra_headers,
+        body,
+        Duration::from_secs(10),
+    )
+}
+
+#[cfg(windows)]
+pub fn send_unix_http_with_timeout(
+    socket_path: &Path,
+    method: &str,
+    path: &str,
+    token: Option<&str>,
+    extra_headers: &[(String, String)],
+    body: Option<&Value>,
+    timeout: Duration,
+) -> io::Result<(u16, String)> {
     let pipe_name =
         crate::named_pipe::normalize_pipe_name(&socket_path.to_string_lossy()).to_string();
     let (req_bytes, payload) = build_local_http_request(method, path, token, extra_headers, body)?;
@@ -224,7 +266,7 @@ pub fn send_unix_http_with_headers(
             .build()?;
         rt.block_on(async move {
             tokio::time::timeout(
-                Duration::from_secs(10),
+                timeout,
                 send_named_pipe_http_async(pipe_name, req_bytes, payload),
             )
             .await
@@ -251,6 +293,22 @@ pub fn send_unix_http_with_headers(
     _token: Option<&str>,
     _extra_headers: &[(String, String)],
     _body: Option<&Value>,
+) -> io::Result<(u16, String)> {
+    Err(io::Error::new(
+        io::ErrorKind::Unsupported,
+        "local IPC transport unavailable on this platform",
+    ))
+}
+
+#[cfg(all(not(unix), not(windows)))]
+pub fn send_unix_http_with_timeout(
+    _socket_path: &Path,
+    _method: &str,
+    _path: &str,
+    _token: Option<&str>,
+    _extra_headers: &[(String, String)],
+    _body: Option<&Value>,
+    _timeout: Duration,
 ) -> io::Result<(u16, String)> {
     Err(io::Error::new(
         io::ErrorKind::Unsupported,

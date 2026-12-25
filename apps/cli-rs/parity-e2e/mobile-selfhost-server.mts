@@ -347,6 +347,13 @@ async function resolveRustBinaryOrBuild(
     return p;
   }
 
+  // A binary already under target/ may have been built without the features this server needs
+  // (`cargo test` leaves a `lody` without `connected`), so when building is allowed, build it:
+  // cargo does nothing if it is up to date.
+  if (buildIfMissing) {
+    return await resolveRustDevBinary(name, undefined, signal);
+  }
+
   const candidates = [
     join(repoRoot, 'apps/cli-rs/target/e2ee-local/debug', name),
     join(repoRoot, 'apps/cli-rs/target/debug', name),
@@ -1533,6 +1540,10 @@ export async function startMobileSelfhostServer(
             promotionalEntitlementEndsAt: null,
             checkoutPending: false,
           };
+        }
+
+        if (path === 'billing:getWorkspaceCreationAvailability') {
+          return { canCreateFree: true, current: 1, limit: 2, pendingWorkspace: null };
         }
 
         if (path === 'pushSubscriptions:configuration') {
@@ -3376,6 +3387,39 @@ export async function startMobileSelfhostServer(
           return;
         }
 
+        if (pathname === '/api/auth/organization/get-active-member-role' && method === 'GET') {
+          fakeE2eeCloud.scanHttp(req, url);
+          const resolved = resolveSessionFromRequest(req);
+          if (!resolved) {
+            sendJson(res, 401, { code: 'UNAUTHORIZED', message: 'No active session' });
+            return;
+          }
+          const queryOrgId =
+            url.searchParams.get('organizationId') ?? resolved.session.activeOrganizationId;
+          const org = queryOrgId ? organizations.get(queryOrgId) : undefined;
+          const callerMember = org?.members.find((m) => m.userId === resolved.user.id);
+          if (!org || !callerMember) {
+            sendJson(res, 403, {
+              code: 'YOU_ARE_NOT_A_MEMBER_OF_THIS_ORGANIZATION',
+              message: 'You are not a member of this organization',
+            });
+            return;
+          }
+          const requestedUserId = url.searchParams.get('userId');
+          const targetMember = requestedUserId
+            ? org.members.find((m) => m.userId === requestedUserId)
+            : callerMember;
+          if (!targetMember) {
+            sendJson(res, 403, {
+              code: 'YOU_ARE_NOT_A_MEMBER_OF_THIS_ORGANIZATION',
+              message: 'You are not a member of this organization',
+            });
+            return;
+          }
+          sendJson(res, 200, { role: targetMember.role });
+          return;
+        }
+
         const listMembers = pathname === '/api/auth/organization/list-members';
         if (
           (listMembers || pathname === '/api/auth/organization/get-full-organization') &&
@@ -4378,6 +4422,7 @@ export async function startMobileSelfhostServer(
       dataDir: sandbox.dataDir,
       reset: resetServerState,
       getState: getDiagnosticState,
+      uploadedFiles: () => [...files.values()],
       close,
     };
   } catch (err) {

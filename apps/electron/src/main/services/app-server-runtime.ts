@@ -1,15 +1,26 @@
 import { randomBytes, randomUUID } from 'node:crypto'
+import { readFile } from 'node:fs/promises'
+import { dirname, join } from 'node:path'
 import { app, safeStorage, type IpcMainEvent } from 'electron'
 import type { CliOutputEvent, CliRuntimeState, ElectronCliState } from '@lody/shared'
 import type { LocalE2eeResetRequest } from '@lody/shared/e2ee-local-pairing'
-import { nodeProcessLive, startProcessLegacy } from '@lody/shared/node/process'
+import {
+  nodeProcessLive,
+  runCommandTextLegacy,
+  startProcessLegacy
+} from '@lody/shared/node/process'
 import {
   extractIncompatibleE2eeWorkspaces,
   type IncompatibleE2eeWorkspace
 } from '../../shared/rust-e2ee-incompatibility'
-import type { AppServerWindowScope, InitializeResult } from '../../shared/app-server-wire'
+import {
+  LOCAL_WORKSPACES_SCOPE,
+  type AppServerWindowScope,
+  type InitializeResult
+} from '../../shared/app-server-wire'
 import {
   initAppServerCutoverSwitch,
+  localWorkspacesAvailable,
   type AppServerCutoverSwitch
 } from '../app-server-cutover-switch'
 import { desktopInstallationProfile, isLocalPlatform, readLocalPlatformSnapshot } from '../platform'
@@ -64,7 +75,6 @@ export interface AppServerBridgeStatus {
   readonly accountEpoch: number
   readonly workspaceEpoch: number
   readonly source: AppServerCutoverSwitch['source']
-  readonly modules: AppServerCutoverSwitch['modules']
   readonly ownership: AppServerOwnership
   readonly serverInstanceId: string | null
   readonly connectionEpoch: number | null
@@ -74,12 +84,16 @@ export interface AppServerBridgeStatus {
   readonly activeAgentTurns: number | null
   readonly runningServerVersion: string | null
   readonly targetServerVersion: string | null
+  readonly recovery: BridgeRecoveryEvent | null
 }
 
 export interface BridgeManagerLike {
   readonly isReady: boolean
   start(): Promise<void>
+  retryRecovery?(): Promise<void>
   updateAccessFence(accountEpoch: number, workspaceEpoch: number, reason?: string): void
+  setDataPlaneEnabled?(enabled: boolean): void
+  wakeDataPlane?(): void
   reissueActiveWindowPorts?(
     resolveScopeForSender?: (
       sender: BridgeSenderLike
@@ -104,6 +118,11 @@ export interface HostControlLike {
   stopDaemon?(params?: DaemonStopParams): Promise<DaemonStopResult>
   shutdownServer?(params: ServerShutdownParams): Promise<ServerShutdownResult>
   mintUiToken(params?: { windowLabel?: string; ttlMs?: number }): Promise<{ uiToken: string }>
+  request?<TResult = unknown>(
+    method: string,
+    params?: unknown,
+    options?: { timeoutMs?: number; signal?: AbortSignal }
+  ): Promise<TResult>
   close(reason?: string): void
 }
 
@@ -162,7 +181,10 @@ export interface AppServerRuntimeOptions {
     }) => void
   ) => () => void
   readonly devRendererUrl?: string
+  readonly daemonRunFilePath?: string
+  readonly fallbackTerminalSocketPath?: string
   readonly onRecoveryRequired?: (event: BridgeRecoveryEvent) => void
+  readonly onRecoveryStateChanged?: (event: BridgeRecoveryEvent | null) => void
   readonly onAgentSubsystemStateChanged?: () => void
   readonly logWarn?: (message: string, detail?: unknown) => void
   readonly logInfo?: (message: string, detail?: unknown) => void
@@ -190,27 +212,39 @@ function isRunningVersionOlder(running: string, target: string): boolean {
   if (left[3] === right[3]) return false
   if (left[3] !== '' && right[3] === '') return true
   if (left[3] === '' && right[3] !== '') return false
-  return left[3] < right[3]
+  const leftIds = left[3].split('.')
+  const rightIds = right[3].split('.')
+  const len = Math.min(leftIds.length, rightIds.length)
+  for (let i = 0; i < len; i += 1) {
+    const a = leftIds[i]!
+    const b = rightIds[i]!
+    if (a === b) continue
+    const aNum = /^\d+$/.test(a)
+    const bNum = /^\d+$/.test(b)
+    if (aNum && bNum) return Number(a) < Number(b)
+    if (aNum !== bNum) return aNum
+    return a < b
+  }
+  return leftIds.length < rightIds.length
 }
 
-function defaultQueryBinaryVersion(binaryPath: string): Promise<string | null> {
-  return new Promise((resolve) => {
-    try {
-      const result = nodeProcessLive.spawnSync(binaryPath, ['--version'], {
-        encoding: 'utf8',
-        timeout: 3_000,
-        windowsHide: true
-      })
-      if (result.status !== 0) {
-        resolve(null)
-        return
-      }
-      const out = `${result.stdout?.toString() ?? ''}\n${result.stderr?.toString() ?? ''}`
-      resolve(parseVersionOutput(out))
-    } catch {
-      resolve(null)
-    }
-  })
+async function defaultQueryBinaryVersion(binaryPath: string): Promise<string | null> {
+  try {
+    const sidecar = await readFile(join(dirname(binaryPath), 'lody-app-server.version'), 'utf8')
+    const parsed = parseVersionOutput(sidecar)
+    if (parsed) return parsed
+  } catch {}
+  try {
+    const result = await runCommandTextLegacy({
+      command: binaryPath,
+      args: ['--version'],
+      timeout: 3_000,
+      check: 'exit-0'
+    })
+    return parseVersionOutput(`${result.stdout}\n${result.stderr}`)
+  } catch {
+    return null
+  }
 }
 
 function defaultIsPidAlive(pid: number): boolean {
@@ -236,6 +270,7 @@ export class AppServerRuntime {
   private readonly resetDaemonE2eeIdentity?: (message: LocalE2eeResetRequest) => Promise<unknown>
   private readonly outputBuffer: CliOutputEvent[] = []
   private agentSubsystemE2eeState: Record<string, unknown> | undefined
+  private agentSubsystemIssues: CliRuntimeState['issues'] = []
   private readonly isPidAlive: (pid: number) => boolean
   private readonly waitForServerExitFn?: (
     pid: number | undefined,
@@ -277,7 +312,10 @@ export class AppServerRuntime {
     }) => void
   ) => () => void
   private readonly devRendererUrl?: string
+  private readonly daemonRunFilePath?: string
+  private readonly fallbackTerminalSocketPath?: string
   private readonly onRecoveryRequired?: (event: BridgeRecoveryEvent) => void
+  private readonly onRecoveryStateChanged?: (event: BridgeRecoveryEvent | null) => void
   private readonly onAgentSubsystemStateChanged?: () => void
   private readonly logWarn: (message: string, detail?: unknown) => void
   private readonly logInfo: (message: string, detail?: unknown) => void
@@ -313,6 +351,7 @@ export class AppServerRuntime {
   private runningServerVersion: string | null = null
   private targetServerVersion: string | null = null
   private hostPreempted = false
+  private recoveryRequired: BridgeRecoveryEvent | null = null
 
   constructor(options: AppServerRuntimeOptions = {}) {
     this.getCutoverSwitch = options.getCutoverSwitch ?? (() => initAppServerCutoverSwitch())
@@ -350,6 +389,10 @@ export class AppServerRuntime {
         }
         if (!spawnEnv.LODY_PLATFORM) {
           spawnEnv.LODY_PLATFORM = this.checkLocalPlatform() ? 'local' : 'cloud'
+        }
+        if (spawnEnv.LODY_CA_BUNDLE) {
+          // The engine's cloud sync reads extra roots from this variable only.
+          spawnEnv.LORO_STREAMS_EXTRA_CA_CERTS ??= spawnEnv.LODY_CA_BUNDLE
         }
         const args = [
           'serve',
@@ -430,7 +473,10 @@ export class AppServerRuntime {
       ((mgr, resolveScope) => registerBridgePortBroker(mgr as AppServerBridgeManager, resolveScope))
     this.subscribeNativeEpoch = options.subscribeNativeEpoch ?? onNativeBridgeEpochEvent
     this.devRendererUrl = options.devRendererUrl ?? process.env['ELECTRON_RENDERER_URL']
+    this.daemonRunFilePath = options.daemonRunFilePath
+    this.fallbackTerminalSocketPath = options.fallbackTerminalSocketPath
     this.onRecoveryRequired = options.onRecoveryRequired
+    this.onRecoveryStateChanged = options.onRecoveryStateChanged
     this.onAgentSubsystemStateChanged = options.onAgentSubsystemStateChanged
     this.logWarn = options.logWarn ?? ((msg, detail) => console.warn(msg, detail ?? ''))
     this.logInfo = options.logInfo ?? ((msg, detail) => console.info(msg, detail ?? ''))
@@ -451,12 +497,57 @@ export class AppServerRuntime {
   }
 
   /**
-   * True when `lody-app-server` owns desktop E2EE custody (`e2eeRuntime` cutover
+   * True when `lody-app-server` owns desktop E2EE custody (cutover
    * enabled and HostControl is active), fencing legacy Main `e2ee-account-runtime`.
    */
   isE2eeCutoverActive(): boolean {
     const cutover = this.getCutoverSwitch()
-    return cutover.enabled && cutover.modules.e2eeRuntime && this.isHostControlActive
+    return cutover.enabled && this.isHostControlActive
+  }
+
+  /**
+   * Counts-only diagnostics matching `NativeEngineDiagnosticsSchema` for Bug Reports.
+   * Queries `daemon/debug-snapshot` on the already-active `lody-app-server` and never
+   * starts a host or exposes paths, messages, or identifiers.
+   */
+  async collectDiagnostics(_workspaceId: string) {
+    if (!this.isHostControlActive || !this.hostControl) return null
+    const cutover = this.getCutoverSwitch()
+    const snapshot = this.hostControl.request
+      ? await this.hostControl
+          .request<{ readonly version?: string }>('daemon/debug-snapshot', {}, { timeoutMs: 5_000 })
+          .catch(() => null)
+      : null
+    const rawVersion =
+      typeof snapshot?.version === 'string'
+        ? snapshot.version
+        : typeof this.runningServerVersion === 'string'
+          ? this.runningServerVersion
+          : undefined
+    const version =
+      rawVersion && /^[A-Za-z0-9._:/-]{1,64}$/.test(rawVersion) ? rawVersion : undefined
+    const source =
+      cutover.source === 'environment' ||
+      cutover.source === 'setting' ||
+      cutover.source === 'default'
+        ? cutover.source
+        : 'default'
+    return {
+      version: 1 as const,
+      switch: {
+        workspaceMeta: cutover.enabled,
+        encrypted: cutover.enabled,
+        source: source as 'environment' | 'setting' | 'default'
+      },
+      ...(version ? { engine: { version, build: 'app-server', protocolVersion: 1 } } : {}),
+      connection: (snapshot ? 'connected' : 'reconnecting') as 'connected' | 'reconnecting',
+      events: {},
+      workspace: {
+        attached: Boolean(snapshot),
+        remotes: []
+      },
+      hostLog: []
+    }
   }
 
   getStatus(): AppServerBridgeStatus {
@@ -469,7 +560,6 @@ export class AppServerRuntime {
       accountEpoch: this.accountEpoch,
       workspaceEpoch: this.workspaceEpoch,
       source: cutover.source,
-      modules: cutover.modules,
       ownership: this.ownership,
       serverInstanceId: this.serverInstanceId,
       connectionEpoch: this.connectionEpoch,
@@ -478,7 +568,51 @@ export class AppServerRuntime {
       daemonPid: this.daemonPid,
       activeAgentTurns: this.activeAgentTurns,
       runningServerVersion: this.runningServerVersion,
-      targetServerVersion: this.targetServerVersion
+      targetServerVersion: this.targetServerVersion,
+      recovery: this.recoveryRequired
+    }
+  }
+
+  private setRecoveryRequired(event: BridgeRecoveryEvent | null): void {
+    const unchanged =
+      this.recoveryRequired === event ||
+      (this.recoveryRequired !== null &&
+        event !== null &&
+        this.recoveryRequired.reason === event.reason &&
+        this.recoveryRequired.fatal === event.fatal &&
+        this.recoveryRequired.crashCount === event.crashCount &&
+        this.recoveryRequired.detail === event.detail)
+    this.recoveryRequired = event
+    if (!unchanged) {
+      this.onRecoveryStateChanged?.(event)
+    }
+  }
+
+  /**
+   * Attempts to recover the utility bridge after a circuit-breaker trip or
+   * unexpected stop. Clears recovery state automatically once the bridge is
+   * ready again.
+   */
+  async retryBridgeRecovery(): Promise<{ ok: boolean; error?: string }> {
+    if (!this.getCutoverSwitch().enabled) {
+      return { ok: false, error: 'cutover_disabled' }
+    }
+    try {
+      if (this.manager && this.active && this.manager.retryRecovery) {
+        await this.manager.retryRecovery()
+        this.setRecoveryRequired(null)
+        return { ok: true }
+      }
+      const started = await this.start()
+      if (started) {
+        this.setRecoveryRequired(null)
+        return { ok: true }
+      }
+      return { ok: false, error: 'app_server_unavailable' }
+    } catch (error) {
+      const message = error instanceof Error ? error.message : String(error)
+      this.logWarn('[app-server-runtime] manual bridge recovery failed', error)
+      return { ok: false, error: message }
     }
   }
 
@@ -618,7 +752,8 @@ export class AppServerRuntime {
       this.onAgentSubsystemStateChanged?.()
 
       const confirmedUserId = this.authService?.getCachedSessionIdentity().userId ?? null
-      if (nextUserId !== null && confirmedUserId === nextUserId) {
+      // Without an account the Agent goes on in the local workspaces.
+      if (confirmedUserId === nextUserId) {
         if (this.getLocalAgentAutoStartEnabled()) {
           await this.runAgentSubsystemToggle(true).catch((error) => {
             this.logWarn(
@@ -627,7 +762,7 @@ export class AppServerRuntime {
             )
           })
         } else {
-          await this.startWorkspaceClientLocked(owner, nextUserId)
+          await this.startWorkspaceClientLocked(owner, nextUserId ?? undefined)
         }
       }
     })
@@ -741,6 +876,7 @@ export class AppServerRuntime {
     }
 
     this.hostPreempted = false
+    this.setRecoveryRequired(null)
     this.upgradeState = 'idle'
     this.upgradeMessage = null
     this.activeAgentTurns = null
@@ -946,6 +1082,11 @@ export class AppServerRuntime {
       return {
         endpoint: activeDiscovery.ipcPath,
         uiToken,
+        ...(this.daemonRunFilePath ? { daemonRunFilePath: this.daemonRunFilePath } : {}),
+        ...(this.fallbackTerminalSocketPath
+          ? { fallbackTerminalSocketPath: this.fallbackTerminalSocketPath }
+          : {}),
+        localAgentEnabled: this.getLocalAgentAutoStartEnabled(),
         accountEpoch: this.accountEpoch,
         workspaceEpoch: this.workspaceEpoch
       }
@@ -967,8 +1108,11 @@ export class AppServerRuntime {
         }
       },
       onReady: (info) => {
-        this.connectionEpoch = info.connectionEpoch
+        if (info.connectionEpoch > 0) {
+          this.connectionEpoch = info.connectionEpoch
+        }
         this.serverInstanceId ??= info.assignedConnectionId
+        this.setRecoveryRequired(null)
         this.logInfo('[app-server-runtime] utility bridge ready', info)
       },
       onBridgeRestarted: () => {
@@ -977,6 +1121,7 @@ export class AppServerRuntime {
       },
       onRecoveryRequired: (event) => {
         this.logWarn('[app-server-runtime] utility bridge recovery required', event)
+        this.setRecoveryRequired(event)
         this.onRecoveryRequired?.(event)
       }
     })
@@ -1009,6 +1154,14 @@ export class AppServerRuntime {
     if (reason !== 'account_signed_out') {
       void this.manager?.reissueActiveWindowPorts?.(() => this.resolveWindowScope())
     }
+  }
+
+  setDataPlaneEnabled(enabled: boolean): void {
+    this.manager?.setDataPlaneEnabled?.(enabled)
+  }
+
+  wakeDataPlane(): void {
+    this.manager?.wakeDataPlane?.()
   }
 
   getAgentSubsystemCliState(options: {
@@ -1069,7 +1222,7 @@ export class AppServerRuntime {
           : {}),
         pid,
         updatedAtMs: this.agentSubsystemUpdatedAtMs,
-        issues: [],
+        issues: this.agentSubsystemIssues,
         ...(this.agentSubsystemE2eeState ? { e2ee: this.agentSubsystemE2eeState } : {}),
         ...(this.serverInstanceId
           ? {
@@ -1133,6 +1286,11 @@ export class AppServerRuntime {
             ? ((probedState as Record<string, unknown>).e2ee as Record<string, unknown>)
             : undefined
           : this.agentSubsystemE2eeState
+        const nextIssues = probedState
+          ? Array.isArray((probedState as Record<string, unknown>).issues)
+            ? ((probedState as Record<string, unknown>).issues as CliRuntimeState['issues'])
+            : []
+          : this.agentSubsystemIssues
         const changed =
           this.agentSubsystemPhase !== 'running' ||
           this.agentSubsystemCloudSyncActive !== nextCloudActive ||
@@ -1141,12 +1299,14 @@ export class AppServerRuntime {
           JSON.stringify(this.agentSubsystemConnectedWorkspaces) !==
             JSON.stringify(nextConnectedWorkspaces) ||
           JSON.stringify(this.agentSubsystemE2eeState) !== JSON.stringify(nextE2ee) ||
+          JSON.stringify(this.agentSubsystemIssues) !== JSON.stringify(nextIssues) ||
           this.agentSubsystemMessage !== undefined
         this.daemonPid = nextPid
         this.agentSubsystemMachineId = nextMachineId
         this.agentSubsystemCloudSyncActive = nextCloudActive
         this.agentSubsystemConnectedWorkspaces = nextConnectedWorkspaces
         this.agentSubsystemE2eeState = nextE2ee
+        this.agentSubsystemIssues = nextIssues
         this.agentSubsystemPhase = 'running'
         this.agentSubsystemMessage = undefined
         if (changed) {
@@ -1159,6 +1319,7 @@ export class AppServerRuntime {
         this.agentSubsystemCloudSyncActive = false
         this.agentSubsystemConnectedWorkspaces = undefined
         this.agentSubsystemE2eeState = undefined
+        this.agentSubsystemIssues = []
         this.agentSubsystemPhase = 'stopped'
         this.agentSubsystemMessage = undefined
         this.agentSubsystemUpdatedAtMs = Date.now()
@@ -1387,6 +1548,7 @@ export class AppServerRuntime {
       this.spawnedServer !== null
     this.active = false
     this.started = false
+    this.setRecoveryRequired(null)
 
     for (const unsub of this.unsubscribers.splice(0, this.unsubscribers.length)) {
       try {
@@ -1498,7 +1660,7 @@ export class AppServerRuntime {
     const userId = identity?.userId ?? null
     return {
       accountId: userId ?? 'unauthenticated',
-      workspaceIds: userId ? ['*'] : [],
+      workspaceIds: userId ? ['*'] : localWorkspacesAvailable() ? [LOCAL_WORKSPACES_SCOPE] : [],
       accountEpoch: this.accountEpoch,
       workspaceEpoch: this.workspaceEpoch
     }

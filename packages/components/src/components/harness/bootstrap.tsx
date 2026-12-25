@@ -1,4 +1,4 @@
-import { createContext, useContext, useRef, useState, type ReactNode } from 'react';
+import { createContext, useContext, useEffect, useRef, useState, type ReactNode } from 'react';
 import { useTranslation } from 'react-i18next';
 import { useAtomValue, useSetAtom } from 'jotai';
 import {
@@ -7,6 +7,7 @@ import {
   type ProviderSetupTask,
 } from '@lody/shared';
 import {
+  getAllAgentConfigAtom,
   getAllProviderSetupsAtom,
   cmdCreateProviderSetupAtom,
   cmdRetryProviderSetupAtom,
@@ -14,6 +15,8 @@ import {
 } from '@/atoms/agents';
 import { activeWorkspaceRuntimeAtom } from '@/atoms/runtime';
 import { useHarnessMachine } from './sorbet';
+
+type PreparationOutcome = { ok: true } | { ok: false; error: string };
 
 type Bootstrap = {
   setup?: ProviderSetupTask;
@@ -29,7 +32,7 @@ type Bootstrap = {
   /** Deletes this machine's setup row (with its cancellation intent), so a durable failed/active setup can be cleared from this page. */
   removeSetup: () => Promise<void>;
 };
-const preparations = new WeakMap<object, Map<string, Promise<boolean>>>();
+const preparations = new WeakMap<object, Map<string, Promise<PreparationOutcome>>>();
 const BootstrapContext = createContext<Bootstrap | null>(null);
 export const useProviderBootstrap = () => useContext(BootstrapContext);
 export function ProviderBootstrap({ children }: { children: ReactNode }) {
@@ -45,15 +48,18 @@ function ProviderBootstrapTarget({ children }: { children: ReactNode }) {
   const { t } = useTranslation();
   const runtime = useAtomValue(activeWorkspaceRuntimeAtom);
   const { machine, machineId } = useHarnessMachine();
+  const configs = useAtomValue(getAllAgentConfigAtom);
   const setups = useAtomValue(getAllProviderSetupsAtom);
   const create = useSetAtom(cmdCreateProviderSetupAtom);
   const retry = useSetAtom(cmdRetryProviderSetupAtom);
   const remove = useSetAtom(deleteProviderSetupAtom);
-  const operation = useRef<Promise<boolean> | null>(null);
+  const operation = useRef<Promise<PreparationOutcome> | null>(null);
   // The setup this mount created. Only deduplicates a second create before
-  // the row (or published config) is visible; a click after that is never a
-  // no-op because `prepare` records the selection before consulting it.
+  // the row (or published config) is visible; once a created config has been
+  // published and later removed, `createdId` clears so clicking Sign in can
+  // recreate setup without remounting.
   const createdId = useRef<string | null>(null);
+  const sawPublishedCreatedConfig = useRef(false);
   const [busy, setBusy] = useState(false);
   const [failed, setFailed] = useState(false);
   const [error, setError] = useState<string | null>(null);
@@ -65,9 +71,23 @@ function ProviderBootstrapTarget({ children }: { children: ReactNode }) {
       task.config.cliType === 'builtin' &&
       task.config.agentType === 'sorbet'
   );
+  const hasPublishedConfig = configs.some(
+    (config) =>
+      config.machineId === machineId &&
+      config.cliType === 'builtin' &&
+      config.agentType === 'sorbet'
+  );
+  useEffect(() => {
+    if (hasPublishedConfig && createdId.current) {
+      sawPublishedCreatedConfig.current = true;
+    } else if (!hasPublishedConfig && sawPublishedCreatedConfig.current) {
+      sawPublishedCreatedConfig.current = false;
+      createdId.current = null;
+    }
+  }, [hasPublishedConfig]);
   const supported = !!runtime && !!machineId && machineSupportsProviderSetupProtocol(machine);
   const shared = runtime
-    ? (preparations.get(runtime) ?? new Map<string, Promise<boolean>>())
+    ? (preparations.get(runtime) ?? new Map<string, Promise<PreparationOutcome>>())
     : null;
   if (runtime && shared) preparations.set(runtime, shared);
   if (setup && machineId) shared?.delete(machineId);
@@ -88,18 +108,25 @@ function ProviderBootstrapTarget({ children }: { children: ReactNode }) {
       setBusy(true);
       operation.current = existing;
       try {
-        setFailed(!(await existing));
-      } catch {
+        const outcome = await existing;
+        setFailed(!outcome.ok);
+        if (!outcome.ok) setError(outcome.error);
+      } catch (caught) {
         setFailed(true);
+        setError(
+          caught instanceof Error
+            ? caught.message
+            : t('harness.bootstrap.actionFailed', 'Could not complete setup action.')
+        );
       } finally {
         setBusy(false);
         operation.current = null;
       }
       return;
     }
-    // Already created in this mount and since published out of the setup
-    // list: the selection above is the effect; the published config's sign-in
-    // panel renders from the Sorbet target, not from a new setup row.
+    // Already created in this mount and either awaiting row visibility or still
+    // published: the selection above is the effect; the published config's
+    // sign-in panel renders from the Sorbet target, not from a new setup row.
     if (!setup && createdId.current) return;
     if (!supported || !machineId) {
       setFailed(true);
@@ -114,7 +141,7 @@ function ProviderBootstrapTarget({ children }: { children: ReactNode }) {
     // A setup is already running on this machine; the click retargeted it.
     if (setup && setup.status !== 'failed') return;
     setBusy(true);
-    const work = async () => {
+    const work = async (): Promise<PreparationOutcome> => {
       try {
         if (setup) await retry(setup.id);
         else {
@@ -129,17 +156,18 @@ function ProviderBootstrapTarget({ children }: { children: ReactNode }) {
             env: {},
           });
           createdId.current = id;
+          sawPublishedCreatedConfig.current = false;
         }
-        return true;
+        return { ok: true };
       } catch (caught) {
         shared?.delete(machineId);
-        setFailed(true);
-        setError(
+        const message =
           caught instanceof Error
             ? caught.message
-            : t('harness.bootstrap.actionFailed', 'Could not complete setup action.')
-        );
-        return false;
+            : t('harness.bootstrap.actionFailed', 'Could not complete setup action.');
+        setFailed(true);
+        setError(message);
+        return { ok: false, error: message };
       } finally {
         setBusy(false);
         operation.current = null;
@@ -169,6 +197,7 @@ function ProviderBootstrapTarget({ children }: { children: ReactNode }) {
       return;
     }
     createdId.current = null;
+    sawPublishedCreatedConfig.current = false;
     if (machineId) shared?.delete(machineId);
     setSelectedProvider(null);
     setSelectedMethod(null);

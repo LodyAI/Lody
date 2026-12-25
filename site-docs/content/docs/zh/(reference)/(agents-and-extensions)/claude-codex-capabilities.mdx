@@ -18,7 +18,7 @@ Lody 会在会话初始化时自动探测当前运行时的能力声明，并把
 - **自动引导**：在 **设置 → 偏好设置 → 排队消息行为** 中选择 **引导（Steer）**，Agent 忙碌时发送的新消息会自动尝试引导当前轮次。
 - **按需引导**：默认使用 **Queue（排队）** 时，可对队列中的第一条消息点击 **Steer** 立即切入引导。
 - **确认前保持 Pending**：Lody 会将引导消息标记为 **Pending**，直到 Provider 确认已吸收新指令后，才在同一轮中按新方向继续流式输出。
-- **不支持引导或参数变更时的兜底**：可在 **设置 → 偏好设置** 中开启 **不支持引导时强制中断并发送（Force interrupt and send when steering isn't supported）**，在不支持 Steer 的 Provider 上自动改为中断后发送。即便在支持 Steer 的 Provider 上，如果排队消息切换了模型、模式或运行参数，Lody 也会保留它为排队状态，方便你通过 **中断并发送** 让新配置生效。
+- **不支持引导或参数变更时的兜底**：可在 **设置 → 偏好设置** 中开启 **不支持引导时强制中断并发送（Force interrupt and send when steering isn't supported）**，在不支持 Steer 的 Provider 上自动改为中断后发送。即便在支持 Steer 的 Provider 上，如果排队消息切换了模型、模式或运行参数，Lody 也会保留它为排队状态，方便你通过 **立即发送** 让新配置生效。
 - **保留后台任务**：在 Claude Code 中 Steer 主任务不会自动取消正在跑的后台任务，由 Claude Code 自行判断是否继续保留这些并行进度。
 
 ## AskUserQuestion 结构化提问

@@ -47,7 +47,8 @@
   `E2eeAccessRefusal` (credential-bound, same account), runtime verified-ledger
   `revoked`, exact plain `Error(code)`, or a status missing this device. Confirmed
   under a definite same-account session and matching ready/cancelled pin (or pending
-  during a restore), it cancels that pin (keeping offer/genesis) and retires the entry. A credential
+  during a restore), it cancels that pin (keeping offer/genesis) and retires the entry.
+  Refusal and exact `Error(code)` also [delete its KEK](README.md#key-deletion-after-confirmed-access-loss). A credential
   `e2ee_device_revoked` history or snapshot read fails with that refusal and is never
   re-read under the account login (specs/e2ee/snapshot-join.md). Cloud calls
   time out at 30 s as retryable `unavailable` (never access loss), retrying only

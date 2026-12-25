@@ -8,13 +8,15 @@
 mod convert;
 mod hash;
 mod js_text;
+mod plan;
+pub(crate) mod service;
 mod tasks;
 mod tools;
 mod wire;
 mod wire_v2;
 
-use crate::mcp_catalog_helpers::is_sensitive_acp_config_option_id;
 use chrono::{DateTime, SecondsFormat, Utc};
+use lody_ports::is_sensitive_acp_config_id;
 use lody_ports::{
     AcpLauncherPort, AcpProtocolVersion, AcpSpawnSpec, AgentHistoryListQuery, AgentHistoryReplay,
     AgentHistorySession, PortError,
@@ -114,7 +116,7 @@ fn runtime_config(acp_session_id: &str, options: &[Value]) -> Value {
         };
         let Some(id) = id
             .as_str()
-            .filter(|id| selected && *id != "agent" && !is_sensitive_acp_config_option_id(id))
+            .filter(|id| selected && *id != "agent" && !is_sensitive_acp_config_id(id))
         else {
             continue;
         };

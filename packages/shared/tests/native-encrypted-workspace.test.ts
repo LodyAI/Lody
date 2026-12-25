@@ -670,7 +670,7 @@ describe('native encrypted workspace', () => {
     const nsFile = join(a.dataDir, 'namespaces', `ns_${Buffer.from(ws).toString('hex')}.sqlite3`);
     expect(existsSync(nsFile)).toBe(true);
 
-    const report = snapshotNativeNamespace(a.dataDir, ws);
+    const expectWiped = snapshotNativeNamespace(a.dataDir, ws);
     hostBlocked = true;
     process.kill(await hostPid(a.dataDir), 'SIGKILL');
     await expect.poll(() => a.client.connectionState, { timeout: 30_000 }).not.toBe('connected');
@@ -679,7 +679,7 @@ describe('native encrypted workspace', () => {
 
     hostBlocked = false;
     await expect.poll(() => marker.read(), { timeout: 60_000 }).toBe(false);
-    expect(existsSync(nsFile), report()).toBe(false);
+    expectWiped();
   }, 90_000);
 
   it('revoking the personal device while the machine stays current retires only its writer; the daemon keeps uploading', async () => {
@@ -718,9 +718,9 @@ describe('native encrypted workspace', () => {
     await write(daemon.client, 'before-revocation');
     await daemon.client.keyringSetSealEpoch(ws, 0);
 
-    const report = snapshotNativeNamespace(daemon.dataDir, ws);
+    const expectWiped = snapshotNativeNamespace(daemon.dataDir, ws);
     await revoke(daemon, wd, new Set());
-    expect(existsSync(namespaceFile(daemon.dataDir)), report()).toBe(false);
+    expectWiped();
     await expect(daemon.client.keyringSetSealEpoch(ws, 0)).rejects.toThrow();
     expect(await nativeLocalIdentities(daemon.dataDir, ws).list()).toEqual([]);
     expect(await nativePendingWipeMarker(daemon.dataDir, ws).read()).toBe(false);
@@ -736,7 +736,7 @@ describe('native encrypted workspace', () => {
     await write(daemon.client, 'before-removal');
     expect(existsSync(namespaceFile(daemon.dataDir))).toBe(true);
 
-    const report = snapshotNativeNamespace(daemon.dataDir, ws);
+    const expectWiped = snapshotNativeNamespace(daemon.dataDir, ws);
     await removeNativeLocalIdentity({
       workspaceId: ws,
       reason: 'member_removed',
@@ -746,7 +746,7 @@ describe('native encrypted workspace', () => {
       connect: async () => ({ client: main.client }),
     });
     expect(await nativePendingWipeMarker(daemon.dataDir, ws).read()).toBe(false);
-    expect(existsSync(namespaceFile(daemon.dataDir)), report()).toBe(false);
+    expectWiped();
   }, 60_000);
 
   it('attach waits for initial live-room setup so a subsequent cross-connection wipe cannot be resurrected by in-flight createRoom', async () => {
@@ -798,7 +798,7 @@ describe('native encrypted workspace', () => {
       await write(daemon.client, 'before-removal');
       expect(existsSync(namespaceFile(daemon.dataDir))).toBe(true);
 
-      const report = snapshotNativeNamespace(daemon.dataDir, ws);
+      const expectWiped = snapshotNativeNamespace(daemon.dataDir, ws);
       await removeNativeLocalIdentity({
         workspaceId: ws,
         reason: 'member_removed',
@@ -809,7 +809,7 @@ describe('native encrypted workspace', () => {
       });
       expect(createRoomAfterAttach).toBe(0);
       expect(await nativePendingWipeMarker(daemon.dataDir, ws).read()).toBe(false);
-      expect(existsSync(namespaceFile(daemon.dataDir)), report()).toBe(false);
+      expectWiped();
     } finally {
       releaseDelayedRoom();
       (
@@ -829,7 +829,7 @@ describe('native encrypted workspace', () => {
     await write(main.client, 'before-revocation');
     expect(existsSync(namespaceFile(main.dataDir))).toBe(true);
 
-    const report = snapshotNativeNamespace(main.dataDir, ws);
+    const expectWiped = snapshotNativeNamespace(main.dataDir, ws);
     hostBlocked = true;
     process.kill(await hostPid(main.dataDir), 'SIGKILL');
     await expect.poll(() => main.client.connectionState, { timeout: 30_000 }).not.toBe('connected');
@@ -839,7 +839,7 @@ describe('native encrypted workspace', () => {
 
     hostBlocked = false;
     await expect.poll(() => marker.read(), { timeout: 60_000 }).toBe(false);
-    expect(existsSync(namespaceFile(main.dataDir)), report()).toBe(false);
+    expectWiped();
   }, 90_000);
 
   it('reinstalls keys after the host restarts, and finishes a pending wipe before reopening', async () => {
@@ -1370,6 +1370,8 @@ describe("a desktop's legacy backlog on the native engine", () => {
     expect(
       isPermanentReplayRefusal(new ExternalMetadataNotCommittedError('native_meta_scope_denied'))
     ).toBe(true);
+    expect(isPermanentReplayRefusal(new Error('session_delete_denied'))).toBe(true);
+    expect(isPermanentReplayRefusal(new Error('session_delete_verify_unavailable'))).toBe(false);
   });
 
   it('a refused item stays refused while the rest is replayed, and a second run sends nothing', async () => {
@@ -1688,12 +1690,12 @@ describe("a desktop's legacy backlog on the native engine", () => {
     expect(await nativeSupportsRoost(clientA)).toBe(true);
 
     const roostRoom = { kind: 'roost_stream' as const, id: `${ws}:sh:sess-enc-roost-1` };
-    const roostSeed = new Uint8Array(32).fill(0x52);
+    const roostOwner = { ownerId: new Uint8Array(32).fill(0x52) };
     await clientA.createRoom(ws, roostRoom, 'encrypted');
     const first = await clientA.roostWriteBatch(
       ws,
       roostRoom,
-      roostSeed,
+      roostOwner,
       [{ kind: 'create', contentJson: JSON.stringify({ msg: 'enc-before-ipc-drop' }) }],
       nativeWriteOptions(clientA, ws)
     );
@@ -1728,7 +1730,7 @@ describe("a desktop's legacy backlog on the native engine", () => {
     const second = await clientA.roostWriteBatch(
       ws,
       roostRoom,
-      roostSeed,
+      roostOwner,
       [{ kind: 'create', contentJson: JSON.stringify({ msg: 'enc-after-ipc-recovery' }) }],
       nativeWriteOptions(clientA, ws)
     );
@@ -2053,7 +2055,7 @@ describe("a desktop's legacy backlog on the native engine", () => {
     const created = await rc.roostWriteBatch(
       offlineWs,
       localRoom,
-      new Uint8Array(32).fill(0x55),
+      { ownerId: new Uint8Array(32).fill(0x55) },
       [{ kind: 'create', contentJson: JSON.stringify({ msg: 'offline-encrypted-write' }) }],
       nativeWriteOptions(d.client, offlineWs)
     );

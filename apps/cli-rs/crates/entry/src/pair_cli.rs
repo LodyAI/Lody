@@ -103,6 +103,7 @@ pub struct PairingLocationView<'a> {
 /// Public confirmation metadata rendered while waiting for approval.
 #[derive(Debug, Clone, Copy)]
 pub struct PairConfirmationView<'a> {
+    pub account_id: Option<&'a str>,
     pub workspace_id: &'a str,
     pub workspace_name: Option<&'a str>,
     pub account_email: Option<&'a str>,
@@ -314,6 +315,46 @@ pub fn format_verification_code_box(summary: &str, color: bool) -> String {
     lines.join("\n")
 }
 
+/// Names whose workspace this command joins, printed before anything is claimed. The names
+/// are unsigned, so they are labelled; without them the command's own IDs are shown.
+#[must_use]
+pub fn format_pairing_target(view: &PairConfirmationView<'_>, color: bool) -> String {
+    let style = AnsiStyle::new(color);
+    let named = |name: Option<&'_ str>| name.map(str::trim).is_some_and(|name| !name.is_empty());
+    let row = |label: &str, name: Option<&str>, id: &str| {
+        let shown = name
+            .map(str::trim)
+            .filter(|name| !name.is_empty())
+            .unwrap_or(id);
+        format_kv_row(
+            style,
+            label,
+            &style.bold(&sanitize_terminal_text(shown)),
+            None,
+        )
+    };
+    let note = if named(view.workspace_name) && named(view.account_email) {
+        style.dim("Reported by the Lody server. Press Ctrl+C if this is not yours.")
+    } else {
+        format!(
+            "{} Lody could not confirm these names. Press Ctrl+C if you did not create this command.",
+            style.bold_yellow("!")
+        )
+    };
+    [
+        String::new(),
+        format!("  {}", style.bold("Pairing this machine with")),
+        row(
+            "Account",
+            view.account_email,
+            view.account_id.unwrap_or("unknown"),
+        ),
+        row("Workspace", view.workspace_name, view.workspace_id),
+        format!("  {note}"),
+    ]
+    .join("\n")
+}
+
 /// Renders the primary pairing verification view with status first so the user
 /// immediately sees that this machine is waiting for approval in Lody.
 #[must_use]
@@ -444,7 +485,8 @@ impl<W: Write> PairTerminalPrinter<W> {
         if self.json {
             return PairArgs::write_confirmation_json(&mut self.output, view);
         }
-        Ok(())
+        let target = format_pairing_target(view, self.color);
+        self.write_line(&target)
     }
 
     pub fn on_retrying(&mut self, view: &PairConfirmationView<'_>) -> PortResult<()> {
@@ -640,6 +682,7 @@ impl PairArgs {
         summary: &str,
     ) -> PortResult<()> {
         let view = PairConfirmationView {
+            account_id: None,
             workspace_id: workspace,
             workspace_name: None,
             account_email: None,
@@ -1100,6 +1143,7 @@ mod tests {
     fn formats_structured_pairing_card_with_code_box_location_and_sanitization() {
         let summary = "3f8a1c92 d40b7e11 9a2c4f80 1b6e3d55 7c0a9f24 6e8b1d43 2f5c8a71 e90d4b62";
         let view = PairConfirmationView {
+            account_id: Some("acct-1"),
             workspace_id: "ws-1",
             workspace_name: Some("Acme\x1b[31m Engineering\nInjected"),
             account_email: Some("alice@acme.com"),
@@ -1135,6 +1179,7 @@ mod tests {
     fn terminal_printer_deduplicates_polls_and_preserves_json_mode() {
         let summary = "3f8a1c92 d40b7e11 9a2c4f80 1b6e3d55 7c0a9f24 6e8b1d43 2f5c8a71 e90d4b62";
         let view = PairConfirmationView {
+            account_id: Some("acct-1"),
             workspace_id: "ws-1",
             workspace_name: Some("Acme"),
             account_email: Some("alice@acme.com"),
@@ -1170,5 +1215,36 @@ mod tests {
         assert!(text.contains("Helsinki, FI  (estimated)"));
         assert!(text.contains("Recording approval in Lody..."));
         assert!(text.contains("Approved — installing workspace key..."));
+    }
+
+    /// Protects install Spec decision 13: the terminal names the account and workspace before
+    /// the claim, or prints the command's IDs with a warning when no names are available.
+    #[test]
+    fn terminal_printer_names_the_target_before_the_claim() {
+        let prepared = |workspace_name, account_email| {
+            let mut buf = Vec::new();
+            PairTerminalPrinter::new(&mut buf, false, false, false)
+                .on_prepared(&PairConfirmationView {
+                    account_id: Some("acct-1"),
+                    workspace_id: "ws-1",
+                    workspace_name,
+                    account_email,
+                    machine_id: "m-1",
+                    protection: "file",
+                    confirmation_summary: "3f8a1c92",
+                    location: None,
+                    expires_at: None,
+                    now_ms: None,
+                })
+                .unwrap();
+            String::from_utf8(buf).unwrap()
+        };
+        let named = prepared(Some("Acme\x1b[31m"), Some("alice@acme.com"));
+        assert!(named.contains("Acme\\x1b[31m"));
+        assert!(named.contains("alice@acme.com"));
+        assert!(named.contains("Reported by the Lody server"));
+        let unnamed = prepared(None, None);
+        assert!(unnamed.contains("acct-1") && unnamed.contains("ws-1"));
+        assert!(unnamed.contains("could not confirm"));
     }
 }

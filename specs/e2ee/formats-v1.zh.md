@@ -1,6 +1,6 @@
 # E2EE v1 线缆与持久化字节格式（后量子修订）
 
-Status: draft · 白皮书 0.21 第 1 阶段字节级格式规范（[提案](../../.agents/notes/implemented/architecture/2026-12-03-e2ee-pq-signatures-and-checkpoints.zh.md)、[白皮书](whitepaper.zh.md)）
+Status: approved · 白皮书 0.21 第 1 阶段字节级格式规范（[提案](../../.agents/notes/implemented/architecture/2026-12-03-e2ee-pq-signatures-and-checkpoints.zh.md)、[白皮书](whitepaper.zh.md)） · [批准记录](../../.agents/notes/implemented/architecture/2026-10-28-e2ee-spec-approval.zh.md#2026-12-23-的已实现状态)
 Translation: current
 
 [English](formats-v1.md)

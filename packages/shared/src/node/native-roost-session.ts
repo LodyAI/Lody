@@ -53,6 +53,7 @@ import type {
 } from '../session-data/domain';
 import type { SessionDataChange, SessionHistoryDirectoryPage } from '../session-data/types';
 import {
+  type NativeRoostOwner,
   isNativeNamespaceReceiveHalted,
   nativeNamespaceRemote,
   nativeRoomEncryption,
@@ -62,6 +63,7 @@ import {
 } from './native-repo';
 import {
   isLocalRoostRoomBlocked,
+  nativeRoostOwnerFromLegacySeed,
   roostRoomKey,
   type NativeRoostEventRecord,
   type RepoRoostNativeClient,
@@ -151,7 +153,18 @@ function validateSeed(bytes: Uint8Array, seedPath: string): Uint8Array {
   return new Uint8Array(bytes);
 }
 
-export async function loadOrCreateNativeRoostDesktopSeed(
+/**
+ * This desktop's public Roost owner. The file keeps the seed wire v1 signed with, so existing turns
+ * stay ours and an older build still opens it; only the derived owner may leave this function.
+ */
+export async function loadOrCreateNativeRoostDesktopOwner(
+  dataDir: string,
+  accountScope?: string
+): Promise<NativeRoostOwner> {
+  return nativeRoostOwnerFromLegacySeed(await loadOrCreateDesktopSeed(dataDir, accountScope));
+}
+
+async function loadOrCreateDesktopSeed(
   dataDir: string,
   accountScope?: string
 ): Promise<Uint8Array> {

@@ -8,6 +8,8 @@
 
 #![recursion_limit = "256"]
 
+#[cfg(target_os = "android")]
+mod android_tls;
 pub mod attachments_ffi;
 pub mod callbacks;
 pub mod command_json;
@@ -35,11 +37,10 @@ pub use today::{
     MobileTodaySyncState, MobileTodayTodoState,
 };
 pub use types::{
-    MobileCatalogEvent, MobileClientConfig, MobileClientError, MobileClientEvent,
-    MobileClientEventKind, MobileClientStatus, MobileDeviceInfo, MobileE2eeState,
-    MobileMemoryTrimResult, MobileNotificationSubkey, MobilePasskeyAssertionOutcome,
-    MobilePasskeyRegistrationOutcome, MobilePendingPairing, MobileProductionConfig,
-    MobileSessionEvent, MobileWorkspaceSecurityMode,
+    MobileCatalogEvent, MobileClientError, MobileClientEvent, MobileClientEventKind,
+    MobileClientStatus, MobileDeviceInfo, MobileE2eeState, MobileMemoryTrimResult,
+    MobileNotificationSubkey, MobilePasskeyAssertionOutcome, MobilePasskeyRegistrationOutcome,
+    MobilePendingPairing, MobileProductionConfig, MobileSessionEvent, MobileWorkspaceSecurityMode,
 };
 
 use callbacks::{MobileHostBridgeAdapter, MobileRpcHttp};
@@ -48,8 +49,7 @@ use lody_client::runtime::DEFAULT_REMOTE_ID;
 use lody_client::{
     AtRestKeyRing, ClientCommand, ClientE2eeEngine, ClientEvent, ClientEventKind, ClientHostBridge,
     ClientStartConfig, E2eeStateV2, LodyClientPort, LodyClientRuntime, StreamsRemoteMachineRpc,
-    WorkspaceRolePolicy, check_e2ee_read_pregate_for_engine, check_e2ee_write_pregate_for_policy,
-    check_workspace_e2ee_read_pregate, pregate_workspace_write,
+    WorkspaceRolePolicy, check_workspace_e2ee_read_pregate, pregate_workspace_write,
 };
 use lody_core::{
     BackendCapabilities, BackendNetworkPolicy, LodyControlBackend, OFFICIAL_CLOUD_SERVER_ID,
@@ -58,7 +58,6 @@ use lody_core::{
 use lody_ports::{
     CapabilitySet, ClockPort, PlatformCapability, UserId, WorkspaceId, WorkspaceSecurityMode,
 };
-#[cfg(feature = "sqlite-store")]
 use loro_e2ee::SqliteE2eeStore;
 use loro_repo_client::{ClientOptions, RepoClient};
 use loro_repo_engine::{
@@ -108,30 +107,25 @@ struct ProductionStoragePlan {
     user_id: Option<UserId>,
     repo_client: RwLock<Option<Arc<RepoClient>>>,
     at_rest_keys: Arc<AtRestKeyRing>,
-    #[cfg(feature = "sqlite-store")]
     e2ee_store: Arc<SqliteE2eeStore>,
+}
+
+enum FacadePhase {
+    Starting,
+    Running { active: bool },
+    Suspended,
+    Degraded { reason: String },
+}
+
+struct StartedFacade {
+    bridges: AttachedBridges,
+    event_forwarder: Option<JoinHandle<()>>,
+    phase: FacadePhase,
 }
 
 enum MobileFacadeState {
     Stopped,
-    Starting {
-        bridges: AttachedBridges,
-        event_forwarder: Option<JoinHandle<()>>,
-    },
-    Running {
-        active: bool,
-        bridges: AttachedBridges,
-        event_forwarder: Option<JoinHandle<()>>,
-    },
-    Suspended {
-        bridges: AttachedBridges,
-        event_forwarder: Option<JoinHandle<()>>,
-    },
-    Degraded {
-        reason: String,
-        bridges: AttachedBridges,
-        event_forwarder: Option<JoinHandle<()>>,
-    },
+    Started(StartedFacade),
 }
 
 impl MobileFacadeState {
@@ -140,180 +134,81 @@ impl MobileFacadeState {
     }
 
     fn is_active(&self) -> bool {
-        matches!(self, Self::Running { active: true, .. })
+        matches!(
+            self,
+            Self::Started(StartedFacade {
+                phase: FacadePhase::Running { active: true },
+                ..
+            })
+        )
     }
 
     fn bridges(&self) -> Option<&AttachedBridges> {
         match self {
             Self::Stopped => None,
-            Self::Starting { bridges, .. }
-            | Self::Running { bridges, .. }
-            | Self::Suspended { bridges, .. }
-            | Self::Degraded { bridges, .. } => Some(bridges),
+            Self::Started(started) => Some(&started.bridges),
         }
     }
 
     fn to_mobile_status(&self, active_workspace: Option<&WorkspaceId>) -> MobileClientStatus {
         match self {
             Self::Stopped => MobileClientStatus::Stopped,
-            Self::Starting { .. } => MobileClientStatus::Starting,
-            Self::Running { .. } => MobileClientStatus::Ready {
-                active_workspace: active_workspace.map(|w| w.0.clone()),
-            },
-            Self::Suspended { .. } => MobileClientStatus::Suspended,
-            Self::Degraded { reason, .. } => MobileClientStatus::Degraded {
-                reason: reason.clone(),
+            Self::Started(started) => match &started.phase {
+                FacadePhase::Starting => MobileClientStatus::Starting,
+                FacadePhase::Running { .. } => MobileClientStatus::Ready {
+                    active_workspace: active_workspace.map(|w| w.0.clone()),
+                },
+                FacadePhase::Suspended => MobileClientStatus::Suspended,
+                FacadePhase::Degraded { reason } => MobileClientStatus::Degraded {
+                    reason: reason.clone(),
+                },
             },
         }
     }
 
     fn replace_event_forwarder(&mut self, task: JoinHandle<()>) {
-        let slot = match self {
-            Self::Stopped => {
-                task.abort();
-                return;
+        match self {
+            Self::Stopped => task.abort(),
+            Self::Started(started) => {
+                if let Some(prev) = started.event_forwarder.replace(task) {
+                    prev.abort();
+                }
             }
-            Self::Starting {
-                event_forwarder, ..
-            }
-            | Self::Running {
-                event_forwarder, ..
-            }
-            | Self::Suspended {
-                event_forwarder, ..
-            }
-            | Self::Degraded {
-                event_forwarder, ..
-            } => event_forwarder,
-        };
-        if let Some(prev) = slot.replace(task) {
-            prev.abort();
         }
     }
 
-    fn take_to_stopped(&mut self) -> (bool, Option<JoinHandle<()>>, Option<AttachedBridges>) {
+    fn take_to_stopped(&mut self) -> Option<StartedFacade> {
         match std::mem::replace(self, Self::Stopped) {
-            Self::Stopped => (true, None, None),
-            Self::Starting {
-                bridges,
-                event_forwarder,
-            }
-            | Self::Running {
-                bridges,
-                event_forwarder,
-                ..
-            }
-            | Self::Suspended {
-                bridges,
-                event_forwarder,
-            }
-            | Self::Degraded {
-                bridges,
-                event_forwarder,
-                ..
-            } => (false, event_forwarder, Some(bridges)),
+            Self::Stopped => None,
+            Self::Started(started) => Some(started),
         }
     }
 
     fn transition_to_running(&mut self, active: bool) -> bool {
-        let prev = std::mem::replace(self, Self::Stopped);
-        match prev {
-            Self::Starting {
-                bridges,
-                event_forwarder,
-            }
-            | Self::Running {
-                bridges,
-                event_forwarder,
-                ..
-            }
-            | Self::Suspended {
-                bridges,
-                event_forwarder,
-            }
-            | Self::Degraded {
-                bridges,
-                event_forwarder,
-                ..
-            } => {
-                *self = Self::Running {
-                    active,
-                    bridges,
-                    event_forwarder,
-                };
-                true
-            }
-            Self::Stopped => false,
-        }
+        let Self::Started(started) = self else {
+            return false;
+        };
+        started.phase = FacadePhase::Running { active };
+        true
     }
 
     fn transition_to_degraded(&mut self, reason: String) -> bool {
-        let prev = std::mem::replace(self, Self::Stopped);
-        match prev {
-            Self::Starting {
-                bridges,
-                event_forwarder,
-            }
-            | Self::Running {
-                bridges,
-                event_forwarder,
-                ..
-            }
-            | Self::Suspended {
-                bridges,
-                event_forwarder,
-            }
-            | Self::Degraded {
-                bridges,
-                event_forwarder,
-                ..
-            } => {
-                *self = Self::Degraded {
-                    reason,
-                    bridges,
-                    event_forwarder,
-                };
-                true
-            }
-            Self::Stopped => false,
-        }
+        let Self::Started(started) = self else {
+            return false;
+        };
+        started.phase = FacadePhase::Degraded { reason };
+        true
     }
 
     fn transition_to_suspended(&mut self) -> bool {
-        let prev = std::mem::replace(self, Self::Stopped);
-        match prev {
-            Self::Stopped => false,
-            Self::Suspended {
-                bridges,
-                event_forwarder,
-            } => {
-                *self = Self::Suspended {
-                    bridges,
-                    event_forwarder,
-                };
-                false
-            }
-            Self::Starting {
-                bridges,
-                event_forwarder,
-            }
-            | Self::Running {
-                bridges,
-                event_forwarder,
-                ..
-            }
-            | Self::Degraded {
-                bridges,
-                event_forwarder,
-                ..
-            } => {
-                *self = Self::Suspended {
-                    bridges,
-                    event_forwarder,
-                };
-                true
-            }
+        let Self::Started(started) = self else {
+            return false;
+        };
+        if matches!(started.phase, FacadePhase::Suspended) {
+            return false;
         }
+        started.phase = FacadePhase::Suspended;
+        true
     }
 }
 
@@ -353,12 +248,10 @@ pub struct MobileLodyClient {
     workspace_read_only_by_ws: RwLock<std::collections::BTreeMap<WorkspaceId, bool>>,
     system_clock: Arc<SystemClock>,
     clock: Arc<dyn ClockPort>,
-    client_port: RwLock<Option<Arc<dyn LodyClientPort>>>,
-    owns_production_port: AtomicBool,
     client_runtime: RwLock<Option<Arc<LodyClientRuntime>>>,
     mobile_backend: RwLock<Option<Arc<MobileConvexControlBackend>>>,
-    repo_engine: RwLock<Option<Arc<RepoEngine>>>,
-    production_plan: Option<ProductionStoragePlan>,
+    repo_engine: Arc<RepoEngine>,
+    production_plan: ProductionStoragePlan,
     tokio_runtime: tokio::runtime::Runtime,
     /// Serializes short local `start` setup/commit, `stop`, `suspend`, and `resume` transitions.
     /// Never held across `LodyClientRuntime::start` (foreign auth callbacks / cloud HTTP I/O) or
@@ -389,54 +282,6 @@ fn parse_optional_workspace_id(
         )),
         None => Ok(None),
     }
-}
-
-/// Constructs a bare [`MobileLodyClient`] facade shell for callers that explicitly inject a
-/// [`LodyClientPort`] via `attach_client_port`.
-///
-/// Without an attached `client_port` or production storage (`open_mobile_lody_client_production`),
-/// lifecycle start stays degraded (`Unavailable`) and never emits `Ready` or empty writes.
-#[uniffi::export]
-pub fn create_mobile_lody_client(
-    config: MobileClientConfig,
-) -> Result<Arc<MobileLodyClient>, MobileClientError> {
-    ensure_rustls_crypto_provider();
-    if config.base_data_dir.trim().is_empty() {
-        return Err(MobileClientError::invalid_input(
-            "base_data_dir must not be empty",
-        ));
-    }
-    let server_id = if config.server_id.trim().is_empty() {
-        ServerId::official_cloud()
-    } else {
-        ServerId::new(config.server_id)?
-    };
-    let initial_workspace_id = parse_optional_workspace_id(config.initial_workspace_id)?;
-    let tokio_runtime = build_tokio_runtime()?;
-
-    let system_clock = Arc::new(SystemClock::new());
-    let clock: Arc<dyn ClockPort> = Arc::clone(&system_clock) as Arc<dyn ClockPort>;
-    let today = Arc::new(today::MobileTodayState::new(Arc::clone(&clock)));
-
-    Ok(Arc::new(MobileLodyClient {
-        server_id,
-        base_data_dir: PathBuf::from(config.base_data_dir),
-        read_only_offline: config.read_only_offline,
-        workspace_read_only: AtomicBool::new(false),
-        workspace_read_only_by_ws: RwLock::new(std::collections::BTreeMap::new()),
-        system_clock,
-        clock,
-        client_port: RwLock::new(None),
-        owns_production_port: AtomicBool::new(false),
-        client_runtime: RwLock::new(None),
-        mobile_backend: RwLock::new(None),
-        repo_engine: RwLock::new(None),
-        production_plan: None,
-        tokio_runtime,
-        lifecycle_op_lock: Mutex::new(()),
-        state: Mutex::new(ClientLifecycleState::new(initial_workspace_id)),
-        today,
-    }))
 }
 
 /// Opens a production-backed [`MobileLodyClient`] wired to a real on-disk `RepoEngine`,
@@ -520,7 +365,6 @@ pub fn open_mobile_lody_client_with_ca(
         MobileClientError::unavailable(format!("failed to open mobile RepoEngine: {err}"))
     })?;
 
-    #[cfg(feature = "sqlite-store")]
     let e2ee_store = {
         let store_path = base_dir.join("e2ee.sqlite3");
         Arc::new(SqliteE2eeStore::open(&store_path).map_err(|err| {
@@ -530,11 +374,6 @@ pub fn open_mobile_lody_client_with_ca(
             ))
         })?)
     };
-
-    #[cfg(not(feature = "sqlite-store"))]
-    return Err(MobileClientError::unavailable(
-        "sqlite-store feature is disabled; cannot open production E2EE store",
-    ));
 
     let repo_client = {
         let _guard = tokio_runtime.enter();
@@ -592,19 +431,16 @@ pub fn open_mobile_lody_client_with_ca(
         workspace_read_only_by_ws: RwLock::new(std::collections::BTreeMap::new()),
         system_clock,
         clock,
-        client_port: RwLock::new(None),
-        owns_production_port: AtomicBool::new(false),
         client_runtime: RwLock::new(None),
         mobile_backend: RwLock::new(None),
-        repo_engine: RwLock::new(Some(repo_engine)),
-        production_plan: Some(ProductionStoragePlan {
+        repo_engine,
+        production_plan: ProductionStoragePlan {
             profile,
             user_id,
             repo_client: RwLock::new(Some(repo_client)),
             at_rest_keys,
-            #[cfg(feature = "sqlite-store")]
             e2ee_store,
-        }),
+        },
         tokio_runtime,
         lifecycle_op_lock: Mutex::new(()),
         state: Mutex::new(ClientLifecycleState::new(initial_workspace_id)),
@@ -642,6 +478,18 @@ fn map_runtime_call_error(method: &str, err: lody_ports::PortError) -> MobileCli
     {
         return MobileClientError::new("stale", err.message);
     }
+    if matches!(method, "deleteSession" | "delete")
+        && err.code == lody_ports::ErrorCode::Forbidden
+        && err.message == "session_delete_denied"
+    {
+        return MobileClientError::new("session_delete_denied", err.message);
+    }
+    if matches!(method, "deleteSession" | "delete")
+        && err.code == lody_ports::ErrorCode::UpstreamUnavailable
+        && err.message == "session_delete_verify_unavailable"
+    {
+        return MobileClientError::new("session_delete_verify_unavailable", err.message);
+    }
     if err.code == lody_ports::ErrorCode::CapabilityUnavailable
         && !lody_mobile_projection::is_supported_method(method)
     {
@@ -651,80 +499,9 @@ fn map_runtime_call_error(method: &str, err: lody_ports::PortError) -> MobileCli
 }
 
 impl MobileLodyClient {
-    /// Attaches a concrete [`LodyClientPort`] implementation. If the client has already been
-    /// started in degraded/awaiting-port mode, promotes it to `Ready` and emits `Ready`.
-    pub fn attach_client_port(
-        &self,
-        port: Arc<dyn LodyClientPort>,
-    ) -> Result<(), MobileClientError> {
-        {
-            let mut guard = self
-                .client_port
-                .write()
-                .map_err(|_| MobileClientError::internal("client port lock poisoned"))?;
-            *guard = Some(Arc::clone(&port));
-        }
-        self.owns_production_port.store(false, Ordering::Release);
-        {
-            let mut guard = self
-                .client_runtime
-                .write()
-                .map_err(|_| MobileClientError::internal("client runtime lock poisoned"))?;
-            *guard = None;
-        }
-        self.spawn_event_forwarder_if_started(&port)?;
-        let active_ws = self.resolved_active_workspace();
-        let promote_ready = {
-            let mut state = self
-                .state
-                .lock()
-                .map_err(|_| MobileClientError::internal("client state lock poisoned"))?;
-            if matches!(
-                state.facade,
-                MobileFacadeState::Degraded { .. } | MobileFacadeState::Starting { .. }
-            ) && state.facade.transition_to_running(true)
-            {
-                Some(state.facade.to_mobile_status(active_ws.as_ref()))
-            } else {
-                None
-            }
-        };
-        if let Some(status) = promote_ready {
-            self.emit_status_event(status)?;
-        }
-        Ok(())
-    }
-
-    /// Attaches a concrete [`RepoEngine`] so `suspend()`, `resume()`, and `trim_memory()`
-    /// forward directly to the underlying storage engine.
-    pub fn attach_repo_engine(&self, engine: Arc<RepoEngine>) -> Result<(), MobileClientError> {
-        let mut guard = self
-            .repo_engine
-            .write()
-            .map_err(|_| MobileClientError::internal("repo engine lock poisoned"))?;
-        *guard = Some(engine);
-        Ok(())
-    }
-
-    /// Attaches a full production `RepoEngine`, `RepoClient`, and `LodyClientPort` together,
-    /// wiring `TodayManager` directly onto `RepoClient`.
-    pub fn attach_production_runtime(
-        &self,
-        repo_engine: Arc<RepoEngine>,
-        repo_client: Arc<RepoClient>,
-        e2ee_engine: Option<Arc<dyn ClientE2eeEngine>>,
-        remote_id: Option<String>,
-        port: Arc<dyn LodyClientPort>,
-    ) -> Result<(), MobileClientError> {
-        self.attach_repo_engine(repo_engine)?;
-        self.today
-            .attach_repo_client(repo_client, e2ee_engine, remote_id);
-        self.attach_client_port(port)
-    }
-
     fn spawn_event_forwarder_if_started(
         &self,
-        port: &Arc<dyn LodyClientPort>,
+        runtime: &Arc<LodyClientRuntime>,
     ) -> Result<(), MobileClientError> {
         let (listener, seq_counter) = {
             let state = self
@@ -737,29 +514,29 @@ impl MobileLodyClient {
             (bridges.event_listener.clone(), Arc::clone(&state.next_seq))
         };
 
-        let has_e2ee_v2_sink = if let Some(ref listener_arc) = listener
-            && let Some(e2ee) = port.e2ee_engine()
-        {
+        let has_e2ee_v2_sink = if let Some(ref listener_arc) = listener {
             let l_cb = Arc::clone(listener_arc);
             let clock_cb = Arc::clone(&self.clock);
             let seq_cb = Arc::clone(&seq_counter);
-            e2ee.attach_event_sink_v2(Arc::new(move |state_v2: E2eeStateV2| {
-                let seq = seq_cb.fetch_add(1, Ordering::Relaxed);
-                l_cb.on_client_event(MobileClientEvent {
-                    seq,
-                    timestamp_ms: clock_cb.now_epoch_ms().as_u64(),
-                    kind: MobileClientEventKind::E2ee {
-                        state: state_v2.into(),
-                    },
-                });
-            }));
+            runtime
+                .e2ee_engine()
+                .attach_event_sink_v2(Arc::new(move |state_v2: E2eeStateV2| {
+                    let seq = seq_cb.fetch_add(1, Ordering::Relaxed);
+                    l_cb.on_client_event(MobileClientEvent {
+                        seq,
+                        timestamp_ms: clock_cb.now_epoch_ms().as_u64(),
+                        kind: MobileClientEventKind::E2ee {
+                            state: state_v2.into(),
+                        },
+                    });
+                }));
             true
         } else {
             false
         };
 
-        let mut rx = self.tokio_runtime.block_on(port.subscribe_events())?;
-        let port_for_lag = Arc::clone(port);
+        let mut rx = self.tokio_runtime.block_on(runtime.subscribe_events())?;
+        let runtime_for_lag = Arc::clone(runtime);
         let clock_for_lag = Arc::clone(&self.clock);
         let task = self.tokio_runtime.spawn(async move {
             let mut active_workspace: Option<WorkspaceId> = None;
@@ -824,8 +601,8 @@ impl MobileLodyClient {
                                 });
                             }
                             if let Some(ref ws) = active_workspace
-                                && let Some(e2ee) = port_for_lag.e2ee_engine()
-                                && let Ok(Some(state_v2)) = e2ee.state_v2(ws).await
+                                && let Ok(Some(state_v2)) =
+                                    runtime_for_lag.e2ee_engine().state_v2(ws).await
                             {
                                 listener_arc.on_client_event(MobileClientEvent {
                                     seq: seq_counter.fetch_add(1, Ordering::Relaxed),
@@ -894,33 +671,16 @@ impl MobileLodyClient {
         }
     }
 
-    fn attached_port(&self) -> Result<Option<Arc<dyn LodyClientPort>>, MobileClientError> {
-        let guard = self
-            .client_port
+    fn attached_client_runtime(&self) -> Result<Option<Arc<LodyClientRuntime>>, MobileClientError> {
+        self.client_runtime
             .read()
-            .map_err(|_| MobileClientError::internal("client port lock poisoned"))?;
-        Ok(guard.as_ref().map(Arc::clone))
+            .map(|guard| guard.clone())
+            .map_err(|_| MobileClientError::internal("client runtime lock poisoned"))
     }
 
-    fn require_client_port(&self) -> Result<Arc<dyn LodyClientPort>, MobileClientError> {
-        self.attached_port()?.ok_or_else(|| {
-            MobileClientError::unavailable("client_port is not attached on this mobile client")
-        })
-    }
-
-    fn attached_repo_engine(&self) -> Result<Option<Arc<RepoEngine>>, MobileClientError> {
-        let guard = self
-            .repo_engine
-            .read()
-            .map_err(|_| MobileClientError::internal("repo engine lock poisoned"))?;
-        Ok(guard.as_ref().map(Arc::clone))
-    }
-
-    fn require_repo_engine(&self) -> Result<Arc<RepoEngine>, MobileClientError> {
-        self.attached_repo_engine()?.ok_or_else(|| {
-            MobileClientError::unavailable(
-                "storage RepoEngine is not attached on this mobile client",
-            )
+    fn require_client_runtime(&self) -> Result<Arc<LodyClientRuntime>, MobileClientError> {
+        self.attached_client_runtime()?.ok_or_else(|| {
+            MobileClientError::unavailable("client runtime is not started on this mobile client")
         })
     }
 
@@ -969,13 +729,6 @@ impl MobileLodyClient {
         Ok(())
     }
 
-    fn attached_client_runtime(&self) -> Result<Option<Arc<LodyClientRuntime>>, MobileClientError> {
-        self.client_runtime
-            .read()
-            .map(|guard| guard.clone())
-            .map_err(|_| MobileClientError::internal("client runtime lock poisoned"))
-    }
-
     /// Runs canonical E2EE read pre-gate (`e2ee_upgrade_required` including `ReceiveHalted` >
     /// `e2ee_device_revoked` > `e2ee_workspace_locked`), returning the trimmed `WorkspaceId`.
     pub(crate) fn pregate_workspace_read(
@@ -989,19 +742,9 @@ impl MobileLodyClient {
             ));
         }
         let ws_id = WorkspaceId(trimmed.to_string());
-        if let Some(rt) = self.attached_client_runtime()? {
-            self.tokio_runtime
-                .block_on(check_workspace_e2ee_read_pregate(&rt, &ws_id))?;
-        } else {
-            let port = self.require_client_port()?;
-            let Some(engine) = port.e2ee_engine() else {
-                return Err(MobileClientError::unavailable(
-                    "e2ee_engine is not available on attached client_port",
-                ));
-            };
-            self.tokio_runtime
-                .block_on(check_e2ee_read_pregate_for_engine(engine, &ws_id))?;
-        }
+        let rt = self.require_client_runtime()?;
+        self.tokio_runtime
+            .block_on(check_workspace_e2ee_read_pregate(&rt, &ws_id))?;
         Ok(ws_id)
     }
 
@@ -1019,24 +762,9 @@ impl MobileLodyClient {
             ));
         }
         let ws_id = WorkspaceId(trimmed.to_string());
-        if let Some(rt) = self.attached_client_runtime()? {
-            self.tokio_runtime
-                .block_on(pregate_workspace_write(&rt, &ws_id))?;
-        } else {
-            let port = self.require_client_port()?;
-            let Some(engine) = port.e2ee_engine() else {
-                return Err(MobileClientError::unavailable(
-                    "e2ee_engine is not available on attached client_port",
-                ));
-            };
-            let role_policy = self.effective_role_policy_for(trimmed);
-            self.tokio_runtime
-                .block_on(check_e2ee_write_pregate_for_policy(
-                    engine,
-                    &ws_id,
-                    role_policy,
-                ))?;
-        }
+        let rt = self.require_client_runtime()?;
+        self.tokio_runtime
+            .block_on(pregate_workspace_write(&rt, &ws_id))?;
         self.require_writable_for(trimmed)?;
         Ok(ws_id)
     }
@@ -1069,21 +797,33 @@ impl MobileLodyClient {
             .lock()
             .map_err(|_| MobileClientError::internal("client state lock poisoned"))?;
         match &state.facade {
-            MobileFacadeState::Running { .. } => {
+            MobileFacadeState::Started(StartedFacade {
+                phase: FacadePhase::Running { .. },
+                ..
+            }) => {
                 drop(state);
-                drop(self.require_client_port()?);
+                drop(self.require_client_runtime()?);
                 Ok(())
             }
             MobileFacadeState::Stopped => Err(MobileClientError::conflict(
                 "mobile client is stopped; call start() first",
             )),
-            MobileFacadeState::Starting { .. } => Err(MobileClientError::conflict(
+            MobileFacadeState::Started(StartedFacade {
+                phase: FacadePhase::Starting,
+                ..
+            }) => Err(MobileClientError::conflict(
                 "mobile client is still starting",
             )),
-            MobileFacadeState::Suspended { .. } => Err(MobileClientError::conflict(
+            MobileFacadeState::Started(StartedFacade {
+                phase: FacadePhase::Suspended,
+                ..
+            }) => Err(MobileClientError::conflict(
                 "mobile client is suspended; call resume() first",
             )),
-            MobileFacadeState::Degraded { reason, .. } => {
+            MobileFacadeState::Started(StartedFacade {
+                phase: FacadePhase::Degraded { reason },
+                ..
+            }) => {
                 if reason.starts_with("unavailable:") {
                     Err(MobileClientError::unavailable(reason.clone()))
                 } else {
@@ -1111,14 +851,11 @@ impl MobileLodyClient {
             ));
         }
         self.ensure_ready()?;
-        let port = self.require_client_port()?;
-        let engine = port.e2ee_engine().ok_or_else(|| {
-            MobileClientError::unavailable("e2ee_engine is not available on attached client_port")
-        })?;
+        let runtime = self.require_client_runtime()?;
         op(
             &self.tokio_runtime,
             &WorkspaceId(trimmed.to_string()),
-            engine,
+            runtime.e2ee_engine().as_ref(),
         )
         .map_err(Into::into)
     }
@@ -1137,7 +874,6 @@ impl MobileLodyClient {
             passkey_bridge,
         ));
 
-        #[cfg(feature = "sqlite-store")]
         struct PreparedProductionStart {
             runtime: Arc<LodyClientRuntime>,
             mobile_backend: Arc<MobileConvexControlBackend>,
@@ -1147,9 +883,6 @@ impl MobileLodyClient {
             start_config: ClientStartConfig,
             created_repo_client: bool,
         }
-
-        #[cfg(not(feature = "sqlite-store"))]
-        struct PreparedProductionStart;
 
         // Phase 1 (brief local lock — zero external callbacks or network I/O):
         // validate Stopped -> Starting, resume local storage, and construct unpublished handles.
@@ -1173,14 +906,15 @@ impl MobileLodyClient {
                 let start_stop_gen = state.stop_gen;
                 let (cancel_tx, cancel_rx) = tokio::sync::watch::channel(false);
                 state.start_cancel = Some(cancel_tx);
-                state.facade = MobileFacadeState::Starting {
+                state.facade = MobileFacadeState::Started(StartedFacade {
                     bridges: AttachedBridges {
                         host_bridge: Arc::clone(&host_bridge),
                         kek_custody,
                         event_listener,
                     },
                     event_forwarder: None,
-                };
+                    phase: FacadePhase::Starting,
+                });
                 (
                     state.active_workspace.clone(),
                     start_gen,
@@ -1189,23 +923,20 @@ impl MobileLodyClient {
                 )
             };
 
-            let prepare_res: Result<Option<PreparedProductionStart>, MobileClientError> = (|| {
-                if let Some(repo_engine) = self.attached_repo_engine()?
-                    && repo_engine.lifecycle_state()
-                        == loro_repo_engine::EngineLifecycleState::Suspended
+            let prepare_res: Result<PreparedProductionStart, MobileClientError> = (|| {
+                if self.repo_engine.lifecycle_state()
+                    == loro_repo_engine::EngineLifecycleState::Suspended
                 {
                     self.tokio_runtime
-                        .block_on(repo_engine.resume())
+                        .block_on(self.repo_engine.resume())
                         .map_err(|err| {
                             MobileClientError::unavailable(format!(
                                 "RepoEngine::resume failed: {err}"
                             ))
                         })?;
                 }
-                #[cfg(feature = "sqlite-store")]
-                if let Some(ref plan) = self.production_plan
-                    && plan.e2ee_store.is_suspended()
-                {
+                let plan = &self.production_plan;
+                if plan.e2ee_store.is_suspended() {
                     plan.e2ee_store.resume_storage().map_err(|err| {
                         MobileClientError::unavailable(format!(
                             "SqliteE2eeStore::resume failed: {err}"
@@ -1213,144 +944,132 @@ impl MobileLodyClient {
                     })?;
                 }
 
-                if self.attached_port()?.is_none()
-                    && let Some(ref plan) = self.production_plan
-                {
-                    #[cfg(feature = "sqlite-store")]
-                    {
-                        let host_bridge_dyn: Arc<dyn ClientHostBridge> =
-                            Arc::clone(&host_bridge) as Arc<dyn ClientHostBridge>;
-                        let mobile_backend = Arc::new(MobileConvexControlBackend::new(
-                            plan.profile.clone(),
-                            Arc::clone(&host_bridge_dyn),
-                            Arc::clone(&self.clock),
-                            self.read_only_offline,
-                            plan.user_id.clone(),
-                        )?);
-                        let jwt_broker = mobile_backend.jwt_broker();
-                        let cloud_rpc: Option<Arc<dyn lody_client::E2eeCloudRpcPort>> =
-                            if self.read_only_offline {
-                                None
-                            } else {
-                                Some(Arc::clone(&mobile_backend)
-                                    as Arc<dyn lody_client::E2eeCloudRpcPort>)
-                            };
-                        let backend: Arc<dyn LodyControlBackend> =
-                            Arc::clone(&mobile_backend) as Arc<dyn LodyControlBackend>;
-                        let existing_client = plan
-                            .repo_client
-                            .read()
-                            .map_err(|_| MobileClientError::internal("repo client lock poisoned"))?
-                            .clone();
-                        let (repo_client, created_repo_client) = match existing_client {
-                            Some(client) => (client, false),
-                            None => {
-                                let repo_engine = self.require_repo_engine()?;
-                                let fresh = {
-                                    let _guard = self.tokio_runtime.enter();
-                                    repo_engine.connect_in_process(ClientOptions::default())
-                                };
-                                let mut guard = plan.repo_client.write().map_err(|_| {
-                                    MobileClientError::internal("repo client lock poisoned")
-                                })?;
-                                *guard = Some(Arc::clone(&fresh));
-                                (fresh, true)
-                            }
+                let host_bridge_dyn: Arc<dyn ClientHostBridge> =
+                    Arc::clone(&host_bridge) as Arc<dyn ClientHostBridge>;
+                let mobile_backend = Arc::new(MobileConvexControlBackend::new(
+                    plan.profile.clone(),
+                    Arc::clone(&host_bridge_dyn),
+                    Arc::clone(&self.clock),
+                    self.read_only_offline,
+                    plan.user_id.clone(),
+                )?);
+                let jwt_broker = mobile_backend.jwt_broker();
+                let cloud_rpc: Option<Arc<dyn lody_client::E2eeCloudRpcPort>> =
+                    if self.read_only_offline {
+                        None
+                    } else {
+                        Some(Arc::clone(&mobile_backend) as Arc<dyn lody_client::E2eeCloudRpcPort>)
+                    };
+                let backend: Arc<dyn LodyControlBackend> =
+                    Arc::clone(&mobile_backend) as Arc<dyn LodyControlBackend>;
+                let existing_client = plan
+                    .repo_client
+                    .read()
+                    .map_err(|_| MobileClientError::internal("repo client lock poisoned"))?
+                    .clone();
+                let (repo_client, created_repo_client) = match existing_client {
+                    Some(client) => (client, false),
+                    None => {
+                        let fresh = {
+                            let _guard = self.tokio_runtime.enter();
+                            self.repo_engine
+                                .connect_in_process(ClientOptions::default())
                         };
-                        let lody_e2ee_engine = build_production_e2ee_engine(
-                            Arc::clone(&repo_client),
-                            Arc::clone(&backend),
-                            Arc::clone(&host_bridge_dyn),
-                            Arc::clone(&plan.e2ee_store),
-                            plan.profile.clone(),
-                            self.read_only_offline,
-                            Arc::clone(&self.clock),
-                            jwt_broker,
-                            cloud_rpc,
-                            Arc::clone(&plan.at_rest_keys),
-                        );
-                        let e2ee_engine: Arc<dyn ClientE2eeEngine> = lody_e2ee_engine.clone();
-                        let mut runtime = LodyClientRuntime::new(
-                            Arc::clone(&repo_client),
-                            backend,
-                            host_bridge_dyn,
-                            Arc::clone(&e2ee_engine),
-                            Arc::clone(&self.clock),
-                        );
-                        if !self.read_only_offline {
-                            let rpc_http = match MobileRpcHttp::new(&plan.profile.network) {
-                                Ok(http) => Arc::new(http),
-                                Err(err) => {
-                                    if created_repo_client
-                                        && let Ok(mut guard) = plan.repo_client.write()
-                                        && guard
-                                            .as_ref()
-                                            .is_some_and(|cur| Arc::ptr_eq(cur, &repo_client))
-                                    {
-                                        *guard = None;
-                                        drop(self.tokio_runtime.block_on(repo_client.close()));
-                                    }
-                                    return Err(err.into());
-                                }
-                            };
-                            if let Err(err) = host_bridge.attach_remote_rpc(Arc::new(
-                                StreamsRemoteMachineRpc::new(&lody_e2ee_engine, rpc_http.clone()),
-                            )) {
-                                if created_repo_client
-                                    && let Ok(mut guard) = plan.repo_client.write()
-                                    && guard
-                                        .as_ref()
-                                        .is_some_and(|cur| Arc::ptr_eq(cur, &repo_client))
-                                {
-                                    *guard = None;
-                                    drop(self.tokio_runtime.block_on(repo_client.close()));
-                                }
-                                return Err(err.into());
+                        let mut guard = plan.repo_client.write().map_err(|_| {
+                            MobileClientError::internal("repo client lock poisoned")
+                        })?;
+                        *guard = Some(Arc::clone(&fresh));
+                        (fresh, true)
+                    }
+                };
+                let lody_e2ee_engine = build_production_e2ee_engine(
+                    Arc::clone(&repo_client),
+                    Arc::clone(&backend),
+                    Arc::clone(&host_bridge_dyn),
+                    Arc::clone(&plan.e2ee_store),
+                    plan.profile.clone(),
+                    self.read_only_offline,
+                    Arc::clone(&self.clock),
+                    jwt_broker,
+                    cloud_rpc,
+                    Arc::clone(&plan.at_rest_keys),
+                );
+                let e2ee_engine: Arc<dyn ClientE2eeEngine> = lody_e2ee_engine.clone();
+                let mut runtime = LodyClientRuntime::new(
+                    Arc::clone(&repo_client),
+                    backend,
+                    host_bridge_dyn,
+                    Arc::clone(&e2ee_engine),
+                    Arc::clone(&self.clock),
+                );
+                if !self.read_only_offline {
+                    let rpc_http = match MobileRpcHttp::new(&plan.profile.network) {
+                        Ok(http) => Arc::new(http),
+                        Err(err) => {
+                            if created_repo_client
+                                && let Ok(mut guard) = plan.repo_client.write()
+                                && guard
+                                    .as_ref()
+                                    .is_some_and(|cur| Arc::ptr_eq(cur, &repo_client))
+                            {
+                                *guard = None;
+                                drop(self.tokio_runtime.block_on(repo_client.close()));
                             }
-                            let control = prod_backend::NativeReadControl {
-                                backend: mobile_backend.clone(),
-                                http: rpc_http.clone(),
-                            };
-                            runtime = runtime.with_plain_session_reads(Arc::new(control), rpc_http);
+                            return Err(err.into());
                         }
-                        let runtime = Arc::new(runtime);
-                        runtime.set_workspace_read_only(
-                            self.workspace_read_only.load(Ordering::Acquire),
-                        );
-                        if let Ok(by_ws) = self.workspace_read_only_by_ws.read() {
-                            for (ws_id, ro) in by_ws.iter() {
-                                runtime.set_workspace_read_only_for(ws_id, *ro);
-                            }
-                        }
-                        let remote_id = if self.read_only_offline {
-                            None
-                        } else {
-                            plan.profile
-                                .discovery
-                                .streams_sync_url
+                    };
+                    if let Err(err) = host_bridge.attach_remote_rpc(Arc::new(
+                        StreamsRemoteMachineRpc::new(&lody_e2ee_engine, rpc_http.clone()),
+                    )) {
+                        if created_repo_client
+                            && let Ok(mut guard) = plan.repo_client.write()
+                            && guard
                                 .as_ref()
-                                .map(|_| DEFAULT_REMOTE_ID.to_string())
-                        };
-                        let start_config = ClientStartConfig {
-                            server_profile: plan.profile.clone(),
-                            base_data_dir: self.base_data_dir.clone(),
-                            initial_workspace_id: active_workspace.clone(),
-                            read_only_offline: self.read_only_offline,
-                        };
-                        return Ok(Some(PreparedProductionStart {
-                            runtime,
-                            mobile_backend,
-                            repo_client,
-                            e2ee_engine,
-                            remote_id,
-                            start_config,
-                            created_repo_client,
-                        }));
+                                .is_some_and(|cur| Arc::ptr_eq(cur, &repo_client))
+                        {
+                            *guard = None;
+                            drop(self.tokio_runtime.block_on(repo_client.close()));
+                        }
+                        return Err(err.into());
+                    }
+                    let control = prod_backend::NativeReadControl {
+                        backend: mobile_backend.clone(),
+                        http: rpc_http.clone(),
+                    };
+                    runtime = runtime.with_plain_session_reads(Arc::new(control), rpc_http);
+                }
+                let runtime = Arc::new(runtime);
+                runtime.set_workspace_read_only(self.workspace_read_only.load(Ordering::Acquire));
+                if let Ok(by_ws) = self.workspace_read_only_by_ws.read() {
+                    for (ws_id, ro) in by_ws.iter() {
+                        runtime.set_workspace_read_only_for(ws_id, *ro);
                     }
                 }
-                Ok(None)
-            })(
-            );
+                let remote_id = if self.read_only_offline {
+                    None
+                } else {
+                    plan.profile
+                        .discovery
+                        .streams_sync_url
+                        .as_ref()
+                        .map(|_| DEFAULT_REMOTE_ID.to_string())
+                };
+                let start_config = ClientStartConfig {
+                    server_profile: plan.profile.clone(),
+                    base_data_dir: self.base_data_dir.clone(),
+                    initial_workspace_id: active_workspace.clone(),
+                    read_only_offline: self.read_only_offline,
+                };
+                Ok(PreparedProductionStart {
+                    runtime,
+                    mobile_backend,
+                    repo_client,
+                    e2ee_engine,
+                    remote_id,
+                    start_config,
+                    created_repo_client,
+                })
+            })();
 
             match prepare_res {
                 Ok(prepared) => (
@@ -1365,8 +1084,9 @@ impl MobileLodyClient {
                         && state.lifecycle_gen == start_gen
                     {
                         state.start_cancel = None;
-                        let (_, forwarder, _) = state.facade.take_to_stopped();
-                        if let Some(task) = forwarder {
+                        if let Some(started) = state.facade.take_to_stopped()
+                            && let Some(task) = started.event_forwarder
+                        {
                             task.abort();
                         }
                     }
@@ -1403,22 +1123,12 @@ impl MobileLodyClient {
                         .is_some_and(|st| st.lifecycle_gen == self.start_gen);
                     if current {
                         self.client.today.close_all();
-                        if let Some(ref plan) = self.client.production_plan {
-                            plan.at_rest_keys.forget_all();
-                            if let Some(ref own_client) = self.own_repo_client
-                                && let Ok(mut guard) = plan.repo_client.write()
-                                && guard
-                                    .as_ref()
-                                    .is_some_and(|cur| Arc::ptr_eq(cur, own_client))
-                            {
-                                *guard = None;
-                            }
-                        }
-                        if self
-                            .client
-                            .owns_production_port
-                            .swap(false, Ordering::AcqRel)
-                            && let Ok(mut guard) = self.client.client_port.write()
+                        self.client.production_plan.at_rest_keys.forget_all();
+                        if let Some(ref own_client) = self.own_repo_client
+                            && let Ok(mut guard) = self.client.production_plan.repo_client.write()
+                            && guard
+                                .as_ref()
+                                .is_some_and(|cur| Arc::ptr_eq(cur, own_client))
                         {
                             *guard = None;
                         }
@@ -1430,8 +1140,9 @@ impl MobileLodyClient {
                         }
                         if let Ok(mut state) = self.client.state.lock() {
                             state.start_cancel = None;
-                            let (_, forwarder, _) = state.facade.take_to_stopped();
-                            if let Some(task) = forwarder {
+                            if let Some(started) = state.facade.take_to_stopped()
+                                && let Some(task) = started.event_forwarder
+                            {
                                 task.abort();
                             }
                         }
@@ -1446,168 +1157,115 @@ impl MobileLodyClient {
             }
         }
 
-        #[cfg(feature = "sqlite-store")]
-        let (built_runtime, own_repo_client, created_repo_client) = match prepared.as_ref() {
-            Some(p) => (
-                Some(Arc::clone(&p.runtime)),
-                Some(Arc::clone(&p.repo_client)),
-                p.created_repo_client,
-            ),
-            None => (None, None, false),
-        };
-        #[cfg(not(feature = "sqlite-store"))]
-        let (built_runtime, own_repo_client, created_repo_client) = (None, None, false);
-
         let mut rollback = StartRollbackGuard {
             client: self,
             armed: true,
             start_gen,
-            built_runtime,
-            own_repo_client,
-            created_repo_client,
+            built_runtime: Some(Arc::clone(&prepared.runtime)),
+            own_repo_client: Some(Arc::clone(&prepared.repo_client)),
+            created_repo_client: prepared.created_repo_client,
         };
 
         // Phase 2 (NO `lifecycle_op_lock` held!): run `LodyClientRuntime::start`, which may invoke
         // foreign `MobileAuthBridge::current_auth_token` callbacks and cloud HTTP token minting.
         // Concurrent `stop()` preempts immediately via `cancel_rx`, and `suspend()` runs unblocked.
-        #[cfg(feature = "sqlite-store")]
-        if let Some(ref p) = prepared {
-            let start_res = self.tokio_runtime.block_on(async {
-                tokio::select! {
-                    biased;
-                    _ = cancel_rx.wait_for(|cancelled| *cancelled) => None,
-                    res = p.runtime.start(p.start_config.clone()) => Some(res),
-                }
-            });
-            match start_res {
-                Some(Ok(())) => {}
-                Some(Err(_)) if *cancel_rx.borrow() => {
-                    return Err(MobileClientError::conflict(
-                        "mobile client stopped during start",
-                    ));
-                }
-                Some(Err(err)) => return Err(err.into()),
-                None => {
-                    return Err(MobileClientError::conflict(
-                        "mobile client stopped during start",
-                    ));
-                }
+        let start_res = self.tokio_runtime.block_on(async {
+            tokio::select! {
+                biased;
+                _ = cancel_rx.wait_for(|cancelled| *cancelled) => None,
+                res = prepared.runtime.start(prepared.start_config.clone()) => Some(res),
+            }
+        });
+        match start_res {
+            Some(Ok(())) => {}
+            Some(Err(_)) if *cancel_rx.borrow() => {
+                return Err(MobileClientError::conflict(
+                    "mobile client stopped during start",
+                ));
+            }
+            Some(Err(err)) => return Err(err.into()),
+            None => {
+                return Err(MobileClientError::conflict(
+                    "mobile client stopped during start",
+                ));
             }
         }
-        #[cfg(not(feature = "sqlite-store"))]
-        drop(&mut cancel_rx);
 
         // Phase 3 (brief local commit under `lifecycle_op_lock`, fenced by `stop_gen` & `start_gen`):
         // publish handles only if no `stop()` superseded us, preserving `Suspended` if backgrounded.
-        let phase3_res: Result<Option<MobileClientStatus>, MobileClientError> =
-            (|| {
-                let _phase3_guard = self
-                    .lifecycle_op_lock
+        let phase3_res: Result<Option<MobileClientStatus>, MobileClientError> = (|| {
+            let _phase3_guard = self
+                .lifecycle_op_lock
+                .lock()
+                .map_err(|_| MobileClientError::internal("lifecycle lock poisoned"))?;
+            {
+                let mut state = self
+                    .state
                     .lock()
-                    .map_err(|_| MobileClientError::internal("lifecycle lock poisoned"))?;
+                    .map_err(|_| MobileClientError::internal("client state lock poisoned"))?;
+                if state.stop_gen != start_stop_gen
+                    || state.lifecycle_gen != start_gen
+                    || state.facade.is_stopped()
                 {
-                    let mut state = self
-                        .state
-                        .lock()
-                        .map_err(|_| MobileClientError::internal("client state lock poisoned"))?;
-                    if state.stop_gen != start_stop_gen
-                        || state.lifecycle_gen != start_gen
-                        || state.facade.is_stopped()
-                    {
+                    return Err(MobileClientError::conflict(
+                        "mobile client stopped during start",
+                    ));
+                }
+                state.start_cancel = None;
+            }
+
+            self.today.attach_runtime(
+                Arc::clone(&prepared.repo_client),
+                Some(prepared.e2ee_engine),
+                prepared.remote_id,
+                &prepared.runtime,
+            );
+            {
+                let mut guard = self
+                    .mobile_backend
+                    .write()
+                    .map_err(|_| MobileClientError::internal("mobile backend lock poisoned"))?;
+                *guard = Some(prepared.mobile_backend);
+            }
+            {
+                let mut guard = self
+                    .client_runtime
+                    .write()
+                    .map_err(|_| MobileClientError::internal("client runtime lock poisoned"))?;
+                *guard = Some(Arc::clone(&prepared.runtime));
+            }
+
+            self.spawn_event_forwarder_if_started(&prepared.runtime)?;
+            let ready_status = MobileClientStatus::Ready {
+                active_workspace: active_workspace.map(|w| w.0),
+            };
+            let status = {
+                let mut state = self
+                    .state
+                    .lock()
+                    .map_err(|_| MobileClientError::internal("client state lock poisoned"))?;
+                match &mut state.facade {
+                    MobileFacadeState::Stopped => {
                         return Err(MobileClientError::conflict(
                             "mobile client stopped during start",
                         ));
                     }
-                    state.start_cancel = None;
-                }
-
-                #[cfg(feature = "sqlite-store")]
-                if let Some(p) = prepared {
-                    self.today.attach_runtime(
-                        Arc::clone(&p.repo_client),
-                        Some(p.e2ee_engine),
-                        p.remote_id,
-                        &p.runtime,
-                    );
-                    {
-                        let mut guard = self.mobile_backend.write().map_err(|_| {
-                            MobileClientError::internal("mobile backend lock poisoned")
-                        })?;
-                        *guard = Some(p.mobile_backend);
+                    MobileFacadeState::Started(StartedFacade {
+                        phase: FacadePhase::Suspended,
+                        ..
+                    }) => None,
+                    MobileFacadeState::Started(started) => {
+                        started.phase = FacadePhase::Running { active: true };
+                        Some(ready_status)
                     }
-                    {
-                        let mut guard = self.client_runtime.write().map_err(|_| {
-                            MobileClientError::internal("client runtime lock poisoned")
-                        })?;
-                        *guard = Some(Arc::clone(&p.runtime));
-                    }
-                    let mut guard = self
-                        .client_port
-                        .write()
-                        .map_err(|_| MobileClientError::internal("client port lock poisoned"))?;
-                    *guard = Some(p.runtime);
-                    self.owns_production_port.store(true, Ordering::Release);
                 }
+            };
 
-                let status =
-                    if let Some(port) = self.attached_port()? {
-                        self.spawn_event_forwarder_if_started(&port)?;
-                        let ready_status = MobileClientStatus::Ready {
-                            active_workspace: active_workspace.map(|w| w.0),
-                        };
-                        let mut state = self.state.lock().map_err(|_| {
-                            MobileClientError::internal("client state lock poisoned")
-                        })?;
-                        match &state.facade {
-                            MobileFacadeState::Stopped => {
-                                return Err(MobileClientError::conflict(
-                                    "mobile client stopped during start",
-                                ));
-                            }
-                            MobileFacadeState::Suspended { .. } => None,
-                            _ => {
-                                if !state.facade.transition_to_running(true) {
-                                    return Err(MobileClientError::conflict(
-                                        "mobile client stopped during start",
-                                    ));
-                                }
-                                Some(ready_status)
-                            }
-                        }
-                    } else {
-                        // Audit-3 / Audit-6a: Never emit `Ready` when neither `client_port` nor
-                        // production storage is attached; enter `Degraded` (`Unavailable`) instead.
-                        let reason = "unavailable: client_port or production storage not attached"
-                            .to_string();
-                        let degraded_status = MobileClientStatus::Degraded {
-                            reason: reason.clone(),
-                        };
-                        let mut state = self.state.lock().map_err(|_| {
-                            MobileClientError::internal("client state lock poisoned")
-                        })?;
-                        match &state.facade {
-                            MobileFacadeState::Stopped => {
-                                return Err(MobileClientError::conflict(
-                                    "mobile client stopped during start",
-                                ));
-                            }
-                            MobileFacadeState::Suspended { .. } => None,
-                            _ => {
-                                if !state.facade.transition_to_degraded(reason) {
-                                    return Err(MobileClientError::conflict(
-                                        "mobile client stopped during start",
-                                    ));
-                                }
-                                Some(degraded_status)
-                            }
-                        }
-                    };
-
-                rollback.armed = false;
-                rollback.built_runtime = None;
-                rollback.own_repo_client = None;
-                Ok(status)
-            })();
+            rollback.armed = false;
+            rollback.built_runtime = None;
+            rollback.own_repo_client = None;
+            Ok(status)
+        })();
         let status_to_emit = phase3_res?;
 
         if let Some(status) = status_to_emit {
@@ -1648,14 +1306,13 @@ impl MobileLodyClient {
                     "mobile client is stopped; call start() first",
                 ));
             }
-            MobileFacadeState::Running {
-                active: is_active, ..
-            } => {
+            MobileFacadeState::Started(StartedFacade {
+                phase: FacadePhase::Running { active: is_active },
+                ..
+            }) => {
                 *is_active = active;
             }
-            MobileFacadeState::Starting { .. }
-            | MobileFacadeState::Suspended { .. }
-            | MobileFacadeState::Degraded { .. } => {}
+            MobileFacadeState::Started(_) => {}
         }
         Ok(())
     }
@@ -1666,7 +1323,7 @@ impl MobileLodyClient {
             .lifecycle_op_lock
             .lock()
             .map_err(|_| MobileClientError::internal("lifecycle lock poisoned"))?;
-        let repo_engine = {
+        {
             let state = self
                 .state
                 .lock()
@@ -1676,12 +1333,10 @@ impl MobileLodyClient {
                     "mobile client is stopped; cannot suspend",
                 ));
             }
-            drop(state);
-            self.require_repo_engine()?
-        };
+        }
 
         let report = self
-            .block_on_runtime(repo_engine.suspend(SuspendOptions {
+            .block_on_runtime(self.repo_engine.suspend(SuspendOptions {
                 drain_timeout: Duration::from_millis(drain_timeout_ms),
                 retain: SuspendMemoryBudget::MOBILE_BACKGROUND,
             }))?
@@ -1693,15 +1348,15 @@ impl MobileLodyClient {
             all_storage_released = report.all_storage_released,
             "suspended mobile RepoEngine"
         );
-        #[cfg(feature = "sqlite-store")]
-        if let Some(ref plan) = self.production_plan {
-            let deadline = self
-                .system_clock
-                .deadline_after(Duration::from_millis(drain_timeout_ms.max(100)));
-            plan.e2ee_store.suspend_storage(deadline).map_err(|err| {
+        let deadline = self
+            .system_clock
+            .deadline_after(Duration::from_millis(drain_timeout_ms.max(100)));
+        self.production_plan
+            .e2ee_store
+            .suspend_storage(deadline)
+            .map_err(|err| {
                 MobileClientError::unavailable(format!("SqliteE2eeStore::suspend failed: {err}"))
             })?;
-        }
 
         let should_emit = {
             let mut state = self
@@ -1734,21 +1389,19 @@ impl MobileLodyClient {
                 ));
             }
         }
-        if let Some(repo_engine) = self.attached_repo_engine()? {
-            self.block_on_runtime(repo_engine.resume())?
+        self.block_on_runtime(self.repo_engine.resume())?
+            .map_err(|err| {
+                MobileClientError::unavailable(format!("RepoEngine::resume failed: {err}"))
+            })?;
+        if self.production_plan.e2ee_store.is_suspended() {
+            self.production_plan
+                .e2ee_store
+                .resume_storage()
                 .map_err(|err| {
-                    MobileClientError::unavailable(format!("RepoEngine::resume failed: {err}"))
+                    MobileClientError::unavailable(format!("SqliteE2eeStore::resume failed: {err}"))
                 })?;
         }
-        #[cfg(feature = "sqlite-store")]
-        if let Some(ref plan) = self.production_plan
-            && plan.e2ee_store.is_suspended()
-        {
-            plan.e2ee_store.resume_storage().map_err(|err| {
-                MobileClientError::unavailable(format!("SqliteE2eeStore::resume failed: {err}"))
-            })?;
-        }
-        let has_port = self.attached_port()?.is_some();
+        let has_runtime = self.attached_client_runtime()?.is_some();
         let active_ws = self.resolved_active_workspace();
         let next_status = {
             let mut state = self
@@ -1761,12 +1414,15 @@ impl MobileLodyClient {
                         "mobile client is stopped; call start() first",
                     ));
                 }
-                MobileFacadeState::Running { .. } => None,
-                _ if has_port => {
+                MobileFacadeState::Started(StartedFacade {
+                    phase: FacadePhase::Running { .. },
+                    ..
+                }) => None,
+                MobileFacadeState::Started(_) if has_runtime => {
                     state.facade.transition_to_running(true);
                     Some(state.facade.to_mobile_status(active_ws.as_ref()))
                 }
-                _ => {
+                MobileFacadeState::Started(_) => {
                     let reason =
                         "unavailable: client_port or production storage not attached".to_string();
                     state.facade.transition_to_degraded(reason);
@@ -1799,8 +1455,7 @@ impl MobileLodyClient {
                 ));
             }
         }
-        let repo_engine = self.require_repo_engine()?;
-        let evicted = repo_engine.trim_memory(SuspendMemoryBudget {
+        let evicted = self.repo_engine.trim_memory(SuspendMemoryBudget {
             max_rooms: max_rooms as usize,
             max_bytes: usize::try_from(max_bytes).unwrap_or(usize::MAX),
         });
@@ -1820,7 +1475,7 @@ impl MobileLodyClient {
             .lifecycle_op_lock
             .lock()
             .map_err(|_| MobileClientError::internal("lifecycle lock poisoned"))?;
-        let (was_stopped, forwarder, listener, seq) = {
+        let (stopped, seq) = {
             let mut state = self
                 .state
                 .lock()
@@ -1830,28 +1485,28 @@ impl MobileLodyClient {
             if let Some(cancel_tx) = state.start_cancel.take() {
                 cancel_tx.send_replace(true);
             }
-            let (was_stopped, forwarder, bridges) = state.facade.take_to_stopped();
+            let stopped = state.facade.take_to_stopped();
             let seq = state.allocate_seq();
-            let listener = bridges.and_then(|b| b.event_listener);
-            (was_stopped, forwarder, listener, seq)
+            (stopped, seq)
         };
+        let listener = stopped
+            .as_ref()
+            .and_then(|s| s.bridges.event_listener.clone());
+        let was_stopped = stopped.is_none();
 
-        if let Some(task) = forwarder {
+        if let Some(started) = stopped
+            && let Some(task) = started.event_forwarder
+        {
             task.abort();
         }
         let mut first_err: Option<MobileClientError> = None;
-        if let Some(port) = self.attached_port()? {
-            match self.block_on_runtime(port.stop()) {
+        if let Some(runtime) = self.attached_client_runtime()? {
+            match self.block_on_runtime(runtime.stop()) {
                 Ok(Ok(())) => {}
                 Ok(Err(err)) if first_err.is_none() => first_err = Some(err.into()),
                 Err(err) if first_err.is_none() => first_err = Some(err),
                 _ => {}
             }
-        }
-        if self.owns_production_port.swap(false, Ordering::AcqRel)
-            && let Ok(mut guard) = self.client_port.write()
-        {
-            *guard = None;
         }
         if let Ok(mut guard) = self.client_runtime.write() {
             *guard = None;
@@ -1864,60 +1519,54 @@ impl MobileLodyClient {
         // Scrub cached at-rest keys and close the old in-process `RepoClient` connection so
         // `RepoEngine` releases its connection-scoped writer bindings, keyring participation,
         // and receive holds cleanly before suspension; `start()` reconnects a fresh client.
-        if let Some(ref plan) = self.production_plan {
-            plan.at_rest_keys.forget_all();
-            let old_client = match plan.repo_client.write() {
-                Ok(mut guard) => guard.take(),
-                Err(_) => None,
-            };
-            if let Some(old_client) = old_client
-                && let Ok(Err(err)) = self.block_on_runtime(old_client.close())
-            {
-                tracing::debug!(
-                    error = %err,
-                    "closing in-process RepoClient during stop returned non-fatal error"
-                );
-            }
+        self.production_plan.at_rest_keys.forget_all();
+        let old_client = match self.production_plan.repo_client.write() {
+            Ok(mut guard) => guard.take(),
+            Err(_) => None,
+        };
+        if let Some(old_client) = old_client
+            && let Ok(Err(err)) = self.block_on_runtime(old_client.close())
+        {
+            tracing::debug!(
+                error = %err,
+                "closing in-process RepoClient during stop returned non-fatal error"
+            );
         }
 
-        if let Some(repo_engine) = self.attached_repo_engine()? {
-            match self.block_on_runtime(repo_engine.suspend(SuspendOptions {
-                drain_timeout: Duration::from_millis(2_000),
-                retain: SuspendMemoryBudget::EVICT_ALL,
-            })) {
-                Ok(Ok(report)) => {
-                    tracing::debug!(
-                        evicted_rooms = report.evicted_rooms,
-                        all_storage_released = report.all_storage_released,
-                        directory_lock_released = report.directory_lock_released,
-                        "suspended mobile RepoEngine during stop"
-                    );
-                    if !report.all_storage_released && first_err.is_none() {
-                        first_err = Some(MobileClientError::unavailable(format!(
-                            "RepoEngine::suspend during stop failed to release storage for namespaces: {:?}",
-                            report.failed_namespaces
-                        )));
-                    }
+        match self.block_on_runtime(self.repo_engine.suspend(SuspendOptions {
+            drain_timeout: Duration::from_millis(2_000),
+            retain: SuspendMemoryBudget::EVICT_ALL,
+        })) {
+            Ok(Ok(report)) => {
+                tracing::debug!(
+                    evicted_rooms = report.evicted_rooms,
+                    all_storage_released = report.all_storage_released,
+                    directory_lock_released = report.directory_lock_released,
+                    "suspended mobile RepoEngine during stop"
+                );
+                if !report.all_storage_released && first_err.is_none() {
+                    first_err = Some(MobileClientError::unavailable(format!(
+                        "RepoEngine::suspend during stop failed to release storage for namespaces: {:?}",
+                        report.failed_namespaces
+                    )));
                 }
-                Ok(Err(loro_repo_engine::RepoError::Suspended)) => {}
-                Ok(Err(err)) => {
-                    if first_err.is_none() {
-                        first_err = Some(MobileClientError::unavailable(format!(
-                            "RepoEngine::suspend during stop failed: {err}"
-                        )));
-                    }
+            }
+            Ok(Err(loro_repo_engine::RepoError::Suspended)) => {}
+            Ok(Err(err)) => {
+                if first_err.is_none() {
+                    first_err = Some(MobileClientError::unavailable(format!(
+                        "RepoEngine::suspend during stop failed: {err}"
+                    )));
                 }
-                Err(err) => {
-                    if first_err.is_none() {
-                        first_err = Some(err);
-                    }
+            }
+            Err(err) => {
+                if first_err.is_none() {
+                    first_err = Some(err);
                 }
             }
         }
-        #[cfg(feature = "sqlite-store")]
-        if let Some(ref plan) = self.production_plan
-            && !plan.e2ee_store.is_suspended()
-            && let Err(err) = plan.e2ee_store.suspend_storage(
+        if !self.production_plan.e2ee_store.is_suspended()
+            && let Err(err) = self.production_plan.e2ee_store.suspend_storage(
                 self.system_clock
                     .deadline_after(Duration::from_millis(2_000)),
             )
@@ -1954,8 +1603,8 @@ impl MobileLodyClient {
             } if namespace == "runtime" => Some(action.clone()),
             _ => None,
         };
-        let port = self.require_client_port()?;
-        let reply = match self.tokio_runtime.block_on(port.execute(command)) {
+        let runtime = self.require_client_runtime()?;
+        let reply = match self.tokio_runtime.block_on(runtime.execute(command)) {
             Ok(reply) => reply,
             Err(err) => {
                 if let Some(action) = runtime_action {
@@ -1989,8 +1638,8 @@ impl MobileLodyClient {
             .map(str::trim)
             .filter(|s| !s.is_empty())
             .map(|s| WorkspaceId(s.to_string()));
-        let port = self.require_client_port()?;
-        let data = match self.tokio_runtime.block_on(port.runtime_call(
+        let runtime = self.require_client_runtime()?;
+        let data = match self.tokio_runtime.block_on(runtime.runtime_call(
             ws_id.as_ref(),
             trimmed_method,
             params,
@@ -2219,13 +1868,10 @@ impl MobileLodyClient {
         workspace_id: String,
     ) -> Result<(), MobileClientError> {
         let ws_id = WorkspaceId(workspace_id.trim().to_string());
-        let port = self.require_client_port()?;
-        let Some(engine) = port.e2ee_engine() else {
-            return Err(MobileClientError::unavailable(
-                "e2ee_engine is not available on attached client_port",
-            ));
-        };
-        engine.verify_and_pin_mode(&ws_id, &WorkspaceSecurityMode::Plaintext)?;
+        let runtime = self.require_client_runtime()?;
+        runtime
+            .e2ee_engine()
+            .verify_and_pin_mode(&ws_id, &WorkspaceSecurityMode::Plaintext)?;
         Ok(())
     }
 
@@ -2323,10 +1969,8 @@ impl MobileLodyClient {
             ));
         }
         self.ensure_ready()?;
-        let port = self.require_client_port()?;
-        let engine = port.e2ee_engine().ok_or_else(|| {
-            MobileClientError::unavailable("e2ee_engine is not available on attached client_port")
-        })?;
+        let runtime = self.require_client_runtime()?;
+        let engine = runtime.e2ee_engine().as_ref();
         let backend = self
             .mobile_backend
             .read()
@@ -2345,13 +1989,9 @@ impl MobileLodyClient {
                 ws_id.0
             )));
         }
-        let pregate_res = if let Some(rt) = self.attached_client_runtime()? {
-            self.tokio_runtime
-                .block_on(check_workspace_e2ee_read_pregate(&rt, &ws_id))
-        } else {
-            self.tokio_runtime
-                .block_on(check_e2ee_read_pregate_for_engine(engine, &ws_id))
-        };
+        let pregate_res = self
+            .tokio_runtime
+            .block_on(check_workspace_e2ee_read_pregate(&runtime, &ws_id));
         if let Err(err) = pregate_res {
             drop(backend.evict_attachment_token(&ws_id));
             return Err(err.into());
@@ -2386,5 +2026,7 @@ impl MobileLodyClient {
     }
 }
 
+#[cfg(test)]
+mod entry_gates_tests;
 #[cfg(test)]
 mod lib_tests;

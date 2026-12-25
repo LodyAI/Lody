@@ -81,6 +81,12 @@ export class PersonalHostPlatform extends Context.Service<
   {
     readonly scope: ClientCustodyScope;
     readonly protection: 'web-crypto' | 'os-keystore';
+    /** Lazy, installation-specific sealed originals and device-authenticated delivery.
+     * Never acquired by ordinary document or workspace-key operations. */
+    privateKeys?(
+      binding: ClientCustodyBinding,
+      credential: Uint8Array
+    ): import('./private-sessions').PrivateKeyPorts;
     /** Captures the full binding. create is only called by explicit preparation under the custody writer. */
     custody(
       binding: ClientCustodyBinding,

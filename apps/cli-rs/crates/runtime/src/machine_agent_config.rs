@@ -1,23 +1,104 @@
 //! Local/ordinary workspace `machine/agent-config` control over the machine's private store.
 
-use crate::DaemonRuntime;
+use crate::text::non_empty_str;
+use crate::{DaemonRuntime, ProviderSetupChecker};
+
+impl DaemonRuntime {
+    pub fn set_provider_setup_checker(&self, checker: ProviderSetupChecker) {
+        *self.provider_setup_checker.write() = Some(checker);
+    }
+
+    pub fn enable_default_provider_setup(self: &Arc<Self>) {
+        let host = lody_env::HostEnv::from_process()
+            .map(|env| env.agent_spawn_env(Path::new("npx"), None))
+            .unwrap_or_default();
+        let weak = Arc::downgrade(self);
+        self.set_provider_setup_checker(Arc::new(move |ws, params| {
+            let rt = weak
+                .upgrade()
+                .ok_or_else(|| PortError::new(PortErrorKind::Unavailable, "daemon stopping"))?;
+            rt.provider_rpc(
+                ws,
+                "machine/acp-capabilities-refresh",
+                params,
+                &host,
+                &|_| {},
+                &|_| {},
+            )
+        }));
+    }
+}
 use lody_app::{
     ParsedMachineAgentConfigRpc, authorize_machine_agent_config_caller,
     parse_machine_agent_config_rpc_params,
 };
 use lody_ports::{
-    DataPlaneRoom, DataPlaneSyncPort, PortError, PortErrorKind, PortResult, VerifiedPrincipal,
-    WorkspaceId, WorkspaceSecurityMode,
+    ClockPort, DataPlanePushSink, DataPlaneRoom, DataPlaneSyncPort, PortError, PortErrorKind,
+    PortResult, VerifiedPrincipal, WorkspaceId, WorkspaceSecurityMode,
+    classify_provider_setup_outcome,
 };
 use serde_json::{Value, json};
+use std::collections::BTreeMap;
 use std::fs;
 use std::io::ErrorKind;
-use std::path::Path;
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::time::Duration;
+#[cfg(test)]
+#[path = "capability_parity_tests.rs"]
+mod capability_parity_tests;
 
 const LOCAL_WORKSPACE_ID: &str = "local";
 const LOCAL_AGENT_CONFIG_CAPABILITIES: &[&str] = &["machineAgentConfig"];
+const LOCAL_AGENT_CONFIG_SETUP_CAPABILITIES: &[&str] =
+    &["machineAgentConfig", "providerSetup", "magpieImport"];
 const PROVIDER_SETUP_UNSUPPORTED_MSG: &str =
     "Provider setup is not supported on local machine RPC.";
+const PROVIDER_SETUP_JOB_TIMEOUT: Duration = Duration::from_secs(310);
+pub(crate) fn list_dsh_providers(
+    runtime: &DaemonRuntime,
+    workspace_id: Option<&WorkspaceId>,
+) -> PortResult<Vec<(String, String)>> {
+    let Some(dp) = runtime.data_plane.as_ref() else {
+        return Ok(Vec::new());
+    };
+    let mut workspace_ids: std::collections::BTreeSet<String> = std::collections::BTreeSet::new();
+    workspace_ids.insert(LOCAL_WORKSPACE_ID.to_string());
+    if let Some(ws) = workspace_id
+        && !ws.0.trim().is_empty()
+        && ws.0.trim() != "*"
+    {
+        workspace_ids.insert(ws.0.clone());
+    }
+    if let Some(runner) = &runtime.loro_runner {
+        for ws in runner.known_workspace_ids() {
+            if !ws.trim().is_empty() && ws.trim() != "*" {
+                workspace_ids.insert(ws);
+            }
+        }
+    }
+
+    let machine_id = runtime.deps.machine_id.0.as_str();
+    let mut providers = std::collections::BTreeMap::<String, String>::new();
+    for ws_id in workspace_ids {
+        let Ok(configs) = dp.list_machine_agent_configs(&WorkspaceId(ws_id), machine_id) else {
+            continue;
+        };
+        for cfg in configs {
+            if cfg.get("machineId").and_then(Value::as_str) == Some(machine_id)
+                && cfg.get("cliType").and_then(Value::as_str) == Some("builtin")
+                && cfg.get("agentType").and_then(Value::as_str) == Some("deepseek")
+                && let Some(id) = cfg.get("id").and_then(Value::as_str)
+                && let Some(name) = cfg.get("name").and_then(Value::as_str)
+            {
+                providers.insert(id.to_string(), name.to_string());
+            }
+        }
+    }
+    let mut out: Vec<(String, String)> = providers.into_iter().collect();
+    out.sort_by(|a, b| a.1.cmp(&b.1).then_with(|| a.0.cmp(&b.0)));
+    Ok(out)
+}
 
 pub(crate) fn control_machine_agent_config(
     runtime: &DaemonRuntime,
@@ -64,7 +145,10 @@ pub(crate) fn control_machine_agent_config(
         verify_workspace_and_owner(runtime, dp.as_ref(), caller, workspace_id)?;
     }
 
-    if setup_requested || matches!(action.as_str(), "setup-retry" | "setup-cancel") {
+    let has_setup_checker = runtime.provider_setup_checker.read().is_some();
+    if !has_setup_checker
+        && (setup_requested || matches!(action.as_str(), "setup-retry" | "setup-cancel"))
+    {
         return Ok(json!({
             "ok": false,
             "code": "unavailable",
@@ -73,30 +157,341 @@ pub(crate) fn control_machine_agent_config(
     }
 
     normalized["_now"] = json!(runtime.deps.clock.now_epoch_ms().as_u64());
-
-    let outcome = match dp.control_machine_agents_with_capabilities(
-        workspace_id,
-        normalized,
-        LOCAL_AGENT_CONFIG_CAPABILITIES,
-    ) {
-        Ok(val) => val,
-        Err(err) if err.kind == PortErrorKind::Unavailable => {
-            return Ok(json!({
-                "ok": false,
-                "code": "unavailable",
-                "error": err.message,
-            }));
-        }
-        Err(err) => return Err(err),
+    let capabilities = if has_setup_checker {
+        LOCAL_AGENT_CONFIG_SETUP_CAPABILITIES
+    } else {
+        LOCAL_AGENT_CONFIG_CAPABILITIES
     };
+
+    let outcome =
+        match dp.control_machine_agents_with_capabilities(workspace_id, normalized, capabilities) {
+            Ok(val) => val,
+            Err(err) if err.kind == PortErrorKind::Unavailable => {
+                return Ok(json!({
+                    "ok": false,
+                    "code": "unavailable",
+                    "error": err.message,
+                }));
+            }
+            Err(err) => return Err(err),
+        };
 
     if !matches!(action.as_str(), "list" | "approvals")
         && outcome.get("ok").and_then(Value::as_bool) == Some(true)
     {
+        runtime.schedule_workspace_profile_reconcile(workspace_id);
         notify_agent_config_rooms_changed(runtime, workspace_id);
+        if has_setup_checker
+            && (setup_requested || matches!(action.as_str(), "setup-retry" | "setup-cancel"))
+        {
+            kick_provider_setup_worker(runtime, workspace_id, Arc::clone(dp));
+        }
     }
 
     Ok(outcome)
+}
+
+fn kick_provider_setup_worker(
+    runtime: &DaemonRuntime,
+    workspace_id: &WorkspaceId,
+    dp: Arc<dyn DataPlaneSyncPort>,
+) {
+    let mut workers = runtime.provider_setup_workers.lock();
+    if let Some(notify) = workers.get(workspace_id) {
+        notify.notify_one();
+        return;
+    }
+    let Some(handle) = tokio::runtime::Handle::try_current()
+        .ok()
+        .or_else(|| runtime.owned_tokio.as_ref().map(|rt| rt.handle().clone()))
+    else {
+        return;
+    };
+    let notify = Arc::new(tokio::sync::Notify::new());
+    workers.insert(workspace_id.clone(), Arc::clone(&notify));
+    drop(workers);
+
+    let ws = workspace_id.clone();
+    let cancel = runtime.root_cancel.clone();
+    let checker_slot = Arc::clone(&runtime.provider_setup_checker);
+    let clock: Arc<dyn ClockPort> = Arc::clone(&runtime.deps.clock);
+    let push_sink_slot: Arc<parking_lot::RwLock<Option<Arc<dyn DataPlanePushSink>>>> =
+        Arc::clone(&runtime.push_sink_slot);
+    let runner = runtime.loro_runner.clone();
+    let machine_id = runtime.deps.machine_id.0.clone();
+    let workers_map = Arc::clone(&runtime.provider_setup_workers);
+
+    notify.notify_one();
+    let worker_notify = Arc::clone(&notify);
+    handle.spawn(async move {
+        loop {
+            tokio::select! {
+                _ = cancel.cancelled() => break,
+                _ = worker_notify.notified() => {}
+            }
+            let Some(checker) = checker_slot.read().clone() else {
+                continue;
+            };
+            let dp_jobs = Arc::clone(&dp);
+            let ws_jobs = ws.clone();
+            let now = clock.now_epoch_ms().as_u64();
+            let jobs = tokio::task::spawn_blocking(move || {
+                dp_jobs
+                    .control_machine_agents_with_capabilities(
+                        &ws_jobs,
+                        json!({ "action": "_jobs", "_now": now }),
+                        LOCAL_AGENT_CONFIG_SETUP_CAPABILITIES,
+                    )
+                    .ok()
+            })
+            .await
+            .ok()
+            .flatten();
+            let Some(Value::Array(jobs)) = jobs else {
+                continue;
+            };
+            for job in jobs {
+                if cancel.is_cancelled() {
+                    break;
+                }
+                let check = Arc::clone(&checker);
+                let ws_check = ws.clone();
+                let params = json!({ "configId": job["id"], "force": true });
+                let task = tokio::task::spawn_blocking(move || check(&ws_check, &params));
+                let outcome = tokio::select! {
+                    _ = cancel.cancelled() => break,
+                    v = tokio::time::timeout(PROVIDER_SETUP_JOB_TIMEOUT, task) => {
+                        v.ok().and_then(Result::ok).and_then(Result::ok)
+                    }
+                };
+                if cancel.is_cancelled() {
+                    break;
+                }
+                let (status, failure_code) = classify_provider_setup_outcome(outcome.as_ref());
+                let dp_settle = Arc::clone(&dp);
+                let ws_settle = ws.clone();
+                let settle_now = clock.now_epoch_ms().as_u64();
+                let settle_op = json!({
+                    "action": "_settle",
+                    "id": job["id"],
+                    "attempt": job["attempt"],
+                    "status": status,
+                    "failureCode": failure_code,
+                    "_now": settle_now,
+                });
+                let settled = tokio::task::spawn_blocking(move || {
+                    dp_settle
+                        .control_machine_agents_with_capabilities(
+                            &ws_settle,
+                            settle_op,
+                            LOCAL_AGENT_CONFIG_SETUP_CAPABILITIES,
+                        )
+                        .ok()
+                })
+                .await
+                .ok()
+                .flatten()
+                .is_some_and(|v| v["ok"] == true);
+                if settled {
+                    let mf_room = DataPlaneRoom::FlockDoc {
+                        flock_doc_id: format!("{}:mf:{machine_id}", ws.0),
+                    };
+                    if let Some(sink) = push_sink_slot.read().clone() {
+                        sink.notify_room_updated(&ws.0, mf_room.clone());
+                    }
+                    if let Some(ref r) = runner {
+                        r.notify_room_changed(&ws, &mf_room);
+                    }
+                }
+            }
+        }
+        workers_map.lock().remove(&ws);
+    });
+}
+
+pub(crate) fn pending_provider_setup_attempt(
+    runtime: &DaemonRuntime,
+    workspace_id: &WorkspaceId,
+    config_id: &str,
+) -> Option<Value> {
+    if runtime.provider_setup_checker.read().is_none() {
+        return None;
+    }
+    let dp = runtime.data_plane.as_ref()?;
+    let now = runtime.deps.clock.now_epoch_ms().as_u64();
+    dp.control_machine_agents_with_capabilities(
+        workspace_id,
+        json!({ "action": "_attempt", "id": config_id, "_now": now }),
+        LOCAL_AGENT_CONFIG_SETUP_CAPABILITIES,
+    )
+    .ok()
+    .filter(Value::is_number)
+}
+
+pub(crate) fn settle_provider_setup_after_auth(
+    runtime: &DaemonRuntime,
+    workspace_id: &WorkspaceId,
+    config_id: &str,
+    attempt: Value,
+    status: &str,
+) {
+    if runtime.provider_setup_checker.read().is_none() {
+        return;
+    }
+    let Some(dp) = runtime.data_plane.as_ref() else {
+        return;
+    };
+    let now = runtime.deps.clock.now_epoch_ms().as_u64();
+    if dp
+        .control_machine_agents_with_capabilities(
+            workspace_id,
+            json!({
+                "action": "_settle",
+                "id": config_id,
+                "attempt": attempt,
+                "status": status,
+                "failureCode": Value::Null,
+                "_now": now,
+            }),
+            LOCAL_AGENT_CONFIG_SETUP_CAPABILITIES,
+        )
+        .is_ok_and(|v| v["ok"] == true)
+    {
+        notify_agent_config_rooms_changed(runtime, workspace_id);
+    }
+}
+
+impl DaemonRuntime {
+    pub fn set_default_builtin_cli_types(&self, cli_types: Vec<String>) {
+        *self.default_builtin_cli_types.write() = Some(cli_types);
+    }
+    /// Triggers encrypted private agent store migration and resumes any pending
+    /// provider setup jobs once the workspace is unlocked (gated on first Machine Flock sync).
+    pub fn notify_e2ee_workspace_unlocked(&self, workspace_id: &WorkspaceId) {
+        resume_pending_provider_setups(self, workspace_id);
+    }
+}
+
+/// Detects which default builtin CLI types (`kimi`, `grok`, `claude`, `codex`) have
+/// local credentials/config on this machine, matching TS `apps/cli/src/commands/start.ts`,
+/// `builtin-agent-credentials.ts`, and `packages/shared/src/node/cli-detection.ts`.
+pub fn detect_available_default_builtin_cli_types(
+    home_dir: Option<&Path>,
+    env: &BTreeMap<String, String>,
+) -> Vec<String> {
+    let mut available = Vec::new();
+    let non_empty_env = |key: &str| {
+        env.get(key)
+            .map(String::as_str)
+            .filter(|v| !v.is_empty())
+            .map(PathBuf::from)
+    };
+
+    // kimi: (KIMI_CODE_HOME || home/.kimi-code)/credentials/kimi-code.json
+    if let Some(dir) =
+        non_empty_env("KIMI_CODE_HOME").or_else(|| home_dir.map(|h| h.join(".kimi-code")))
+        && dir.join("credentials").join("kimi-code.json").is_file()
+    {
+        available.push("kimi".to_string());
+    }
+    // grok: (GROK_HOME || home/.grok)/auth.json
+    if let Some(dir) = non_empty_env("GROK_HOME").or_else(|| home_dir.map(|h| h.join(".grok")))
+        && dir.join("auth.json").is_file()
+    {
+        available.push("grok".to_string());
+    }
+    // claude: home/.claude.json (file) || home/.claude (dir)
+    if let Some(home) = home_dir
+        && (home.join(".claude.json").is_file() || home.join(".claude").is_dir())
+    {
+        available.push("claude".to_string());
+    }
+    // codex: (CODEX_HOME || home/.codex)/auth.json
+    if let Some(dir) = non_empty_env("CODEX_HOME").or_else(|| home_dir.map(|h| h.join(".codex")))
+        && dir.join("auth.json").is_file()
+    {
+        available.push("codex".to_string());
+    }
+    available
+}
+
+fn ensure_default_builtin_agents(
+    runtime: &DaemonRuntime,
+    dp: &Arc<dyn DataPlaneSyncPort>,
+    workspace_id: &WorkspaceId,
+) {
+    let cli_types = match runtime.default_builtin_cli_types.read().clone() {
+        Some(configured) => configured,
+        None => detect_available_default_builtin_cli_types(
+            lody_env::home_dir().as_deref(),
+            &lody_env::process_env_map(),
+        ),
+    };
+    if cli_types.is_empty() {
+        return;
+    }
+    let defaults: Vec<Value> = cli_types
+        .into_iter()
+        .map(|cli_type| {
+            json!({
+                "cliType": cli_type,
+                "id": uuid::Uuid::new_v4().to_string(),
+            })
+        })
+        .collect();
+    let now = runtime.deps.clock.now_epoch_ms().as_u64();
+    if let Ok(res) = dp.control_machine_agents_with_capabilities(
+        workspace_id,
+        json!({
+            "action": "_ensure_defaults",
+            "defaults": defaults,
+            "_now": now,
+        }),
+        LOCAL_AGENT_CONFIG_SETUP_CAPABILITIES,
+    ) && res["created"].as_array().is_some_and(|arr| !arr.is_empty())
+    {
+        notify_agent_config_rooms_changed(runtime, workspace_id);
+    }
+}
+pub(crate) fn resume_pending_provider_setups(runtime: &DaemonRuntime, workspace_id: &WorkspaceId) {
+    if runtime.root_cancel.is_cancelled() {
+        return;
+    }
+    let Some(dp) = runtime.data_plane.as_ref() else {
+        return;
+    };
+    if let Err(err) = dp.ensure_machine_agent_store_migrated(workspace_id) {
+        lody_telemetry::tracing::warn!(
+            workspace_id = %workspace_id.0,
+            error = %err,
+            "encrypted machine agent store migration failed on workspace attach"
+        );
+        return;
+    }
+    ensure_default_builtin_agents(runtime, dp, workspace_id);
+    if runtime.provider_setup_checker.read().is_none() {
+        return;
+    }
+    if runtime
+        .provider_setup_workers
+        .lock()
+        .contains_key(workspace_id)
+    {
+        return;
+    }
+    let now = runtime.deps.clock.now_epoch_ms().as_u64();
+    let has_jobs = dp
+        .control_machine_agents_with_capabilities(
+            workspace_id,
+            json!({ "action": "_jobs", "_now": now }),
+            LOCAL_AGENT_CONFIG_SETUP_CAPABILITIES,
+        )
+        .ok()
+        .and_then(|v| v.as_array().map(|arr| !arr.is_empty()))
+        .unwrap_or(false);
+    if has_jobs {
+        kick_provider_setup_worker(runtime, workspace_id, Arc::clone(dp));
+    }
 }
 
 fn verify_workspace_and_owner(
@@ -105,40 +500,33 @@ fn verify_workspace_and_owner(
     caller: &VerifiedPrincipal,
     workspace_id: &WorkspaceId,
 ) -> PortResult<()> {
-    if matches!(
-        runtime
-            .deps
-            .engine
-            .read_workspace_security_mode(workspace_id),
-        Ok(WorkspaceSecurityMode::Encrypted { .. })
-    ) {
-        return Err(PortError::new(
-            PortErrorKind::CapabilityUnavailable,
-            "e2ee_feature_unavailable",
-        ));
-    }
-
     let mounted = {
         let guard = runtime.workspaces.read();
         guard
             .get(workspace_id)
             .map(|mount| mount.security_mode().clone())
     };
-    if let Some(ref mode) = mounted
-        && !matches!(mode, WorkspaceSecurityMode::Plaintext)
-    {
-        return Err(PortError::new(
-            PortErrorKind::CapabilityUnavailable,
-            "e2ee_feature_unavailable",
-        ));
-    }
-
-    let mut known_active_plaintext = workspace_id.0 == LOCAL_WORKSPACE_ID || mounted.is_some();
+    let mut known_active = workspace_id.0 == LOCAL_WORKSPACE_ID
+        || mounted.is_some()
+        || matches!(
+            runtime
+                .deps
+                .engine
+                .read_workspace_security_mode(workspace_id),
+            Ok(WorkspaceSecurityMode::Encrypted { .. })
+        );
     let mut catalog_owner: Option<String> = None;
 
     if let Some(dir) = runtime.project_catalog_data_dir.as_deref() {
         let catalog = read_workspace_catalog(dir)?;
-        catalog_owner = read_catalog_or_local_owner(dir, catalog.as_ref())?;
+        let is_local = lody_ports::is_local_workspace_id(&workspace_id.0);
+        // A logged-in account does not own local workspaces; the machine's identity does.
+        let owner_catalog = catalog.as_ref().filter(|catalog| {
+            !is_local
+                || non_empty_str(catalog.pointer("/identity/userId"))
+                    .is_some_and(|uid| uid.starts_with("local:"))
+        });
+        catalog_owner = read_catalog_or_local_owner(dir, owner_catalog)?;
         if let Some(catalog) = catalog {
             let rows = catalog["workspaces"].as_array().ok_or_else(|| {
                 PortError::new(
@@ -156,12 +544,6 @@ fn verify_workspace_and_owner(
                         format!("workspace '{}' is not active", workspace_id.0),
                     ));
                 }
-                if row_has_e2ee_evidence(row) {
-                    return Err(PortError::new(
-                        PortErrorKind::CapabilityUnavailable,
-                        "e2ee_feature_unavailable",
-                    ));
-                }
                 if is_local_workspace_row(row, &workspace_id.0)
                     && let Some(ws_owner) =
                         non_empty_str(row.pointer("/accessSnapshot/ownerUserId"))
@@ -173,12 +555,12 @@ fn verify_workspace_and_owner(
                         "workspace owner does not match local machine owner",
                     ));
                 }
-                known_active_plaintext = true;
+                known_active = true;
             }
         }
     }
 
-    if !known_active_plaintext {
+    if !known_active {
         return Err(PortError::new(
             PortErrorKind::NotFound,
             format!(
@@ -189,13 +571,7 @@ fn verify_workspace_and_owner(
     }
 
     match runtime.resolve_workspace_mode(workspace_id)? {
-        WorkspaceSecurityMode::Plaintext => {}
-        WorkspaceSecurityMode::Encrypted { .. } => {
-            return Err(PortError::new(
-                PortErrorKind::CapabilityUnavailable,
-                "e2ee_feature_unavailable",
-            ));
-        }
+        WorkspaceSecurityMode::Plaintext | WorkspaceSecurityMode::Encrypted { .. } => {}
         WorkspaceSecurityMode::Unknown => {
             return Err(PortError::new(
                 PortErrorKind::Unavailable,
@@ -252,12 +628,6 @@ fn notify_agent_config_rooms_changed(runtime: &DaemonRuntime, workspace_id: &Wor
     }
 }
 
-fn non_empty_str(val: Option<&Value>) -> Option<&str> {
-    val.and_then(Value::as_str)
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-}
-
 fn read_workspace_catalog(data_dir: &Path) -> PortResult<Option<Value>> {
     let path = data_dir.join("workspace-catalog.json");
     match fs::read_to_string(&path) {
@@ -311,50 +681,6 @@ fn read_catalog_or_local_owner(
 
 fn is_local_workspace_row(row: &Value, ws_id: &str) -> bool {
     ws_id == LOCAL_WORKSPACE_ID
-        || ws_id.starts_with("lw_")
+        || lody_ports::is_local_workspace_id(ws_id)
         || row.get("slug").and_then(Value::as_str) == Some("local")
-}
-
-fn row_has_e2ee_evidence(row: &Value) -> bool {
-    let has_genesis = row
-        .get("genesisHash")
-        .and_then(Value::as_str)
-        .is_some_and(|s| !s.trim().is_empty());
-    let has_e2ee_fields = ["e2eeBinding", "e2ee", "encryption"]
-        .iter()
-        .any(|k| !row[*k].is_null());
-    let non_plaintext_mode = match row.get("contentMode").and_then(Value::as_str) {
-        Some("plaintext") => false,
-        Some(_) => true,
-        None => false,
-    };
-    has_genesis || has_e2ee_fields || non_plaintext_mode
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn row_has_e2ee_evidence_rejects_genesis_bindings_and_non_plaintext() {
-        assert!(!row_has_e2ee_evidence(&json!({
-            "workspaceId": "lw_1",
-            "slug": "local",
-            "contentMode": "plaintext"
-        })));
-        assert!(row_has_e2ee_evidence(&json!({
-            "workspaceId": "ws_e2ee",
-            "contentMode": "e2ee"
-        })));
-        assert!(row_has_e2ee_evidence(&json!({
-            "workspaceId": "ws_gen",
-            "contentMode": "plaintext",
-            "genesisHash": "abcd"
-        })));
-        assert!(row_has_e2ee_evidence(&json!({
-            "workspaceId": "ws_bind",
-            "contentMode": "plaintext",
-            "e2eeBinding": { "v": 1 }
-        })));
-    }
 }

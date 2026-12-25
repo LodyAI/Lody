@@ -42,37 +42,13 @@ export interface ChatShareCardMessage {
 }
 
 /**
- * The card's own size, which is a content decision: it sets the measure, so it
- * decides how much prose fits on a line and whether a line of code survives
- * without wrapping. It is discrete because the useful answers are, and because
- * a measure is not something to nudge.
- *
- * `chat` is 360pt — a handset's own content width, so an image opened in a
- * message thread sets its text at the size the reader's other apps set theirs.
- * `post` is 560pt — room for a ~70-character line of prose and a real line of
- * code, which is what a feed, a README or a slide wants.
- *
- * Named for where the image is going rather than for a number, because the
- * width is chosen by how the image will be read, and the person exporting knows
- * that. It also seeds the mat, which is then free.
- *
- * The device doing the exporting decides nothing here. It used to, as a proxy
- * for the destination, which was wrong in both directions: a desktop user
- * sending a card into a group chat got a wide card, and a phone user posting to
- * a feed got a narrow one.
- *
- * The two differ in measure and interior scale only — type sizes are shared —
- * so a chat card and a post card set the same words at the same size.
+ * Destination presets seed the card width (360px for chat, 560px for a post)
+ * and mat independently. The width slider reflows prose and code within the
+ * chosen preset's gutters while keeping type sizes fixed.
  */
 export type ChatShareCardDestination = 'chat' | 'post';
 
-/**
- * How much ground shows around the card, in CSS pixels, and the one dimension of
- * this template that is continuous. It is not a taste the card can guess: a
- * 560pt card flush in a README wants none of it and the same card on a feed
- * wants a lot, and both are the same destination. `mat` is what the preview's
- * slider writes.
- */
+/** Padding around the card, in CSS pixels. */
 export const MIN_MAT = 0;
 export const MAX_MAT = 96;
 /** The slider lands on the same 4px grid every other dimension sits on. */
@@ -107,6 +83,8 @@ export interface ChatShareCardProps {
   title?: string;
   /** The card's own size; also what the caller seeded `mat` from. */
   destination: ChatShareCardDestination;
+  /** Layout width before the optional mat, in CSS pixels. */
+  cardWidth?: number;
   /** Ground showing around the card, in px. Ignored when `backdrop` is `none`. */
   mat: number;
   /**
@@ -200,13 +178,20 @@ const LAYOUT: Record<ChatShareCardDestination, CardLayout> = {
   post: { ...postLayoutStyles, width: 560, gutterPx: 28, exchangeGap: 28, replyGap: 14 },
 };
 
+export function defaultChatShareCardWidth(destination: ChatShareCardDestination): number {
+  return LAYOUT[destination].width;
+}
+
 /**
  * The conversation band's content width per destination: the card width less
  * its shared gutter. Image budget planning measures against this, because the
  * display height of a screenshot depends on the width the card gives it.
  */
-export function chatShareCardContentWidth(destination: ChatShareCardDestination): number {
-  return LAYOUT[destination].width - LAYOUT[destination].gutterPx * 2;
+export function chatShareCardContentWidth(
+  destination: ChatShareCardDestination,
+  cardWidth: number
+): number {
+  return cardWidth - LAYOUT[destination].gutterPx * 2;
 }
 
 /**
@@ -495,7 +480,7 @@ function SharePromptContent({ text, spans }: { text: string; spans?: readonly Me
  * image. No scrolling container and no virtualization: the card hugs its
  * content, and a long selection simply makes a long image.
  *
- * One fixed template in two sizes, chosen by where the image is going. Every
+ * One template with two destination presets and adjustable width. Every
  * turn is left-aligned against the same gutter — a
  * shared image has no "me" side to hang a bubble from — with the human prompt
  * as a tinted block and the reply as ordinary prose through `MarkdownRenderer`,
@@ -508,6 +493,7 @@ export function ChatShareCard({
   messages,
   title,
   destination,
+  cardWidth = defaultChatShareCardWidth(destination),
   mat,
   theme,
   backdrop,
@@ -547,7 +533,7 @@ export function ChatShareCard({
           styles.cardRing,
           matPx >= MIN_SIGN_OFF_MAT && styles.cardLift
         )}
-        style={{ width: layout.width }}
+        style={{ width: cardWidth }}
       >
         {title ? (
           <div {...stylex.props(layout.gutter, layout.top)}>
@@ -643,8 +629,7 @@ export function ChatShareCard({
   );
 
   // Without a ground there is nothing to inset from and nothing to sign on: the
-  // card itself is the whole exported image. Its width still follows the
-  // destination.
+  // card itself is the whole exported image.
   const rootProps = stylex.props(styles.root);
   if (backdrop === 'none') {
     return <div className={cn(themeScopeClass, rootProps.className, className)}>{card}</div>;

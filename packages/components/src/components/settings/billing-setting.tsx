@@ -1,12 +1,8 @@
 import { BillingIntervalDialog, type IntervalResult } from './billing-interval-dialog';
 import { useReferralPolicyRefresh } from '@/hooks/use-referral-policy-refresh';
-import {
-  readReferral,
-  clearReferral,
-  attachStoredReferral,
-  REFERRAL_ERROR_KEYS,
-} from '@/lib/referral-attribution';
+import { REFERRAL_ERROR_KEYS } from '@/lib/referral-attribution';
 import { ReferralSettings } from './referral-settings';
+import { useCheckoutReferralOffer } from './use-checkout-referral-offer';
 import type { BillingInvoiceDetail } from '@lody/cloud-api';
 import { BillingInvoiceDetails } from './billing-invoice-details';
 import { useEffect, useMemo, useRef, useState } from 'react';
@@ -22,7 +18,7 @@ import { toast } from '@/lib/toast';
 import { currentWorkspaceIdAtom, currentWorkspaceSlugAtom } from '@/atoms';
 import { sessionMetaCountAtom } from '@/atoms/doc-meta';
 import { useAuthenticatedConvex } from '@/hooks/use-authenticated-convex';
-import { useCloudMutation, useCloudQuery, useCloudQueryState } from '@lody/platform/react';
+import { useCloudQuery, useCloudQueryState } from '@lody/platform/react';
 import { Button } from '@lody/ui/button';
 import { isElectronRenderer } from '@/lib/electron';
 import { useAppCapability } from '@/lib/app-platform';
@@ -50,6 +46,7 @@ import {
 import {
   BillingSettingsView,
   formatDate,
+  formatInvoiceAmount,
   formatUsd,
   type BillingOverviewData,
   type BillingInterval,
@@ -130,13 +127,21 @@ function CloudBillingSettings() {
     [authSessionId, workspaceId]
   );
   const cachedOverview = workspaceId ? (persistedOverview ?? OPTIMISTIC_BILLING_OVERVIEW) : null;
-  const [referralCode, setReferralCode] = useState(() => readReferral());
   const [resolvedOverview, setResolvedOverview] = useState<{
     scope: string;
     value: BillingOverviewData | null;
   } | null>(null);
   const overviewResolved = overviewScope !== null && resolvedOverview?.scope === overviewScope;
   const overview = overviewResolved ? resolvedOverview.value : cachedOverview;
+  const referral = useCheckoutReferralOffer({
+    enabled: Boolean(
+      workspaceId &&
+      overview?.referralRewardsSupported &&
+      overview.canManageBilling &&
+      overview.effectivePlanTier === 'free'
+    ),
+    workspaceId: workspaceId ?? undefined,
+  });
   // The optimistic fallback reports no permission; only a server-confirmed
   // overview (live or persisted from an earlier confirmed one) may be shown as
   // "you cannot manage billing".
@@ -156,9 +161,9 @@ function CloudBillingSettings() {
       workspace_id: workspaceId,
       can_manage_billing: overview.canManageBilling,
       current_tier: overview.effectivePlanTier,
-      entry_source: consumeBillingEntrySource(Boolean(referralCode)),
+      entry_source: consumeBillingEntrySource(referral.hasHint),
     });
-  }, [canManageBillingKnown, overview, overviewScope, postHog, referralCode, workspaceId]);
+  }, [canManageBillingKnown, overview, overviewScope, postHog, referral.hasHint, workspaceId]);
 
   useEffect(() => {
     if (!workspaceId || !authSessionId || !overviewScope || fetchedOverview === undefined) return;
@@ -205,6 +210,10 @@ function CloudBillingSettings() {
   const setSubscriptionInterval = useCloudAction(cloudOperations.billing.setSubscriptionInterval);
   const getPaymentStatus = useCloudAction(cloudOperations.billing.getSubscriptionPaymentStatus);
   const getOutstandingInvoice = useCloudAction(cloudOperations.billing.getBillingInvoice);
+  const cancelBillingInvoice = useCloudAction(cloudOperations.billing.cancelBillingInvoice);
+  const cancelOpenCheckoutSession = useCloudAction(
+    cloudOperations.billing.cancelOpenCheckoutSession
+  );
   const getPaymentStatusRef = useRef(getPaymentStatus);
   getPaymentStatusRef.current = getPaymentStatus;
   const previewSubscriptionIntervalChange = useCloudAction(
@@ -212,6 +221,8 @@ function CloudBillingSettings() {
   );
 
   const [pendingAction, setPendingAction] = useState<BillingPendingAction>(null);
+  const [cancelCheckoutPending, setCancelCheckoutPending] = useState(false);
+  const [cancelPendingSwitchPending, setCancelPendingSwitchPending] = useState(false);
   const [pendingExchange, setExchange] = useState<{
     scope: string;
     text: string;
@@ -229,6 +240,8 @@ function CloudBillingSettings() {
   const [cancelDialogOpen, setCancelDialogOpen] = useState(false);
   const [cancelPending, setCancelPending] = useState(false);
   const [switchIntervalDialogOpen, setSwitchIntervalDialogOpen] = useState(false);
+  const switchIntervalDialogOpenRef = useRef(switchIntervalDialogOpen);
+  switchIntervalDialogOpenRef.current = switchIntervalDialogOpen;
   const [switchIntervalPending, setSwitchIntervalPending] = useState(false);
   const [targetInterval, setTargetInterval] = useState<BillingInterval>('month');
   const intervalPreviewAction = useRef(previewSubscriptionIntervalChange);
@@ -520,25 +533,6 @@ function CloudBillingSettings() {
   const handlePaymentMethod = () => openBillingPortal('payment_method_update');
   const handleBillingDetails = () => openBillingPortal('billing_details');
 
-  // Ask the server before promising the newcomer discount: a stored link is only a hint.
-  const [policyRefreshKey, refreshPolicy] = useState(0);
-  const referralOffer = useCloudQuery(
-    cloudOperations.referrals.getCheckoutOffer,
-    workspaceId &&
-      overview?.referralRewardsSupported &&
-      overview.canManageBilling &&
-      overview.effectivePlanTier === 'free'
-      ? { workspaceId, policyRefreshKey, ...(referralCode ? { code: referralCode } : {}) }
-      : 'skip'
-  );
-
-  useReferralPolicyRefresh(
-    Math.min(
-      referralOffer?.policy?.nextChangeAt ?? Infinity,
-      referralOffer?.retained?.expiresAt ?? Infinity
-    ),
-    refreshPolicy
-  );
   useReferralPolicyRefresh(
     Math.min(
       overview?.pricing.promo?.nextChangeAt ?? Infinity,
@@ -549,8 +543,6 @@ function CloudBillingSettings() {
   );
 
   // Credit pays toward the first subscription; members never see the Checkout.
-  const dismissLead = useCloudMutation(cloudOperations.referrals.dismissLead);
-  const attachLead = useCloudMutation(cloudOperations.referrals.attachLead);
   const referralWallet = useCloudQuery(
     cloudOperations.referrals.getOverview,
     workspaceId &&
@@ -566,12 +558,14 @@ function CloudBillingSettings() {
     setPendingAction('checkout');
     trackBilling('billing/checkout_started', { billing_interval: interval, source: 'upgrade' });
     try {
-      if (overview?.referralRewardsSupported) await attachStoredReferral(attachLead);
+      const checkoutReferralCode = await referral.prepareCheckout(
+        Boolean(overview?.referralRewardsSupported)
+      );
       const result = await createCheckoutSession({
         ...(exchangeCampaign ? { exchangeCampaign } : {}),
         workspaceId,
         interval,
-        ...(referralCode && referralOffer?.sendCode ? { referralCode } : {}),
+        ...(checkoutReferralCode ? { referralCode: checkoutReferralCode } : {}),
         ...(isDesktop
           ? { returnTarget: 'desktop' as const }
           : returnUrl
@@ -670,13 +664,16 @@ function CloudBillingSettings() {
         workspaceId,
         interval: targetInterval,
         quoteId: intervalPreview.quoteId,
+        supportsPendingUpdate: true,
       });
       setIntervalResult(result);
       trackBilling('billing/interval_change_result', {
         billing_interval: targetInterval,
-        outcome: 'success',
+        outcome: result.pending ? 'pending_payment' : 'success',
       });
-      toast.success(t('billing.switchIntervalSuccess'));
+      if (!result.pending) {
+        toast.success(t('billing.switchIntervalSuccess'));
+      }
       reloadInvoices();
     } catch (error) {
       console.error('Failed to switch billing interval:', error);
@@ -686,6 +683,7 @@ function CloudBillingSettings() {
         reason_code: 'interval_change_failed',
       });
       setIntervalError(getBillingErrorCode(error) ?? 'unknown');
+      if (!switchIntervalDialogOpenRef.current) toast.error(t('billing.switchIntervalError'));
       reloadInvoices();
     } finally {
       setSwitchIntervalPending(false);
@@ -714,8 +712,9 @@ function CloudBillingSettings() {
       const status = await getPaymentStatus({ workspaceId });
       setIntervalResult(status);
       const outstanding = status.payment?.outstandingInvoices ?? [];
-      if (outstanding[0]) {
-        const detail = await getOutstandingInvoice({ workspaceId, invoiceId: outstanding[0].id });
+      const targetInvoiceId = status.pending ? status.pendingInvoiceId : outstanding[0]?.id;
+      if (targetInvoiceId) {
+        const detail = await getOutstandingInvoice({ workspaceId, invoiceId: targetInvoiceId });
         setSelectedInvoice({ scope: overviewScope, invoice: detail.invoice });
         setSwitchIntervalDialogOpen(false);
       } else if (status.payment?.status === 'settled') {
@@ -727,6 +726,60 @@ function CloudBillingSettings() {
       setIntervalError('payment_status_unavailable');
     } finally {
       setSwitchIntervalPending(false);
+    }
+  };
+
+  const handleCancelPendingSwitch = async (invoiceId: string) => {
+    if (!workspaceId || cancelPendingSwitchPending) return;
+    setCancelPendingSwitchPending(true);
+    try {
+      await cancelBillingInvoice({ workspaceId, invoiceId });
+      toast.success(t('billing.pendingSwitchCanceled'));
+      setSwitchIntervalDialogOpen(false);
+      setIntervalResult(null);
+      setIntervalError(null);
+      reloadInvoices();
+    } catch (error) {
+      console.error('Failed to cancel pending interval switch:', error);
+      toast.error(t('billing.invoiceCancelError'));
+      reloadInvoices();
+    } finally {
+      setCancelPendingSwitchPending(false);
+    }
+  };
+
+  const handleViewPendingSwitch = async (invoiceId: string) => {
+    if (!workspaceId || !overviewScope) return;
+    const existing = invoices?.find((inv) => inv.id === invoiceId);
+    if (existing) {
+      setSelectedInvoice({ scope: overviewScope, invoice: existing });
+      return;
+    }
+    try {
+      const detail = await getOutstandingInvoice({ workspaceId, invoiceId });
+      setSelectedInvoice({ scope: overviewScope, invoice: detail.invoice });
+    } catch {
+      toast.error(t('billing.invoiceDetailsError'));
+    }
+  };
+
+  const handleCancelCheckout = async () => {
+    if (!workspaceId || cancelCheckoutPending) return;
+    setCancelCheckoutPending(true);
+    try {
+      const result = await cancelOpenCheckoutSession({ workspaceId });
+      setExternalCheckoutPending(false);
+      if (result.status === 'already_completed') {
+        toast.info(t('billing.checkoutProcessingError'));
+      } else if (result.status === 'canceled') {
+        toast.success(t('billing.checkoutCanceled'));
+      }
+      reloadInvoices();
+    } catch (error) {
+      console.error('Failed to cancel open checkout session:', error);
+      toast.error(t('billing.checkoutCancelError'));
+    } finally {
+      setCancelCheckoutPending(false);
     }
   };
 
@@ -751,7 +804,14 @@ function CloudBillingSettings() {
       reloadInvoices();
     } catch (error) {
       console.error('Failed to update subscription cancellation:', error);
-      toast.error(t('billing.cancelError'));
+      const code = getBillingErrorCode(error);
+      toast.error(
+        t(
+          code === 'billing_pending_update_exists'
+            ? 'billing.switchPendingExists'
+            : 'billing.cancelError'
+        )
+      );
     } finally {
       setCancelPending(false);
     }
@@ -834,7 +894,19 @@ function CloudBillingSettings() {
       } else if (result.status === 'workspace_already_plus') {
         toast.info(t('billing.redeemWorkspaceAlreadyPlus'));
       } else if (result.status === 'subscription_not_eligible') {
-        toast.error(t('billing.redeemSubscriptionNotEligible'));
+        const notEligibleKeys = {
+          yearly_early_bird: 'billing.redeemConflictYearlyEarlyBird',
+          founder_offer: 'billing.redeemConflictFounder',
+          monthly_discount_active: 'billing.redeemConflictMonthlyActive',
+          gift_subscription: 'billing.redeemConflictGift',
+          existing_discount: 'billing.redeemConflictExistingDiscount',
+        } as const;
+        toast.error(
+          t(
+            (result.reason && notEligibleKeys[result.reason]) ||
+              'billing.redeemSubscriptionNotEligible'
+          )
+        );
       } else if (result.status === 'checkout_in_progress') {
         toast.error(t('billing.redeemCheckoutInProgress'));
       } else if (result.status === 'redemption_in_progress') {
@@ -930,23 +1002,12 @@ function CloudBillingSettings() {
           if (overviewScope) setSelectedInvoice({ scope: overviewScope, invoice });
         }}
         onCancelExternalCheckout={() => setExternalCheckoutPending(false)}
-        referralOffer={
-          referralOffer?.discount
-            ? {
-                policy: referralOffer.policy,
-                retained: referralOffer.retained,
-                // A workspace already bound to a referral keeps it; only a stored link can be dropped.
-                onRemove: referralOffer.bound
-                  ? undefined
-                  : () => {
-                      clearReferral();
-                      // Also decline the link remembered on the account.
-                      void dismissLead({}).catch(() => {});
-                      setReferralCode(undefined);
-                    },
-              }
-            : null
-        }
+        cancelCheckoutPending={cancelCheckoutPending}
+        onCancelCheckout={() => void handleCancelCheckout()}
+        cancelPendingSwitchPending={cancelPendingSwitchPending}
+        onCancelPendingSwitch={(invoiceId) => void handleCancelPendingSwitch(invoiceId)}
+        onViewPendingSwitch={(invoiceId) => void handleViewPendingSwitch(invoiceId)}
+        referralOffer={referral.offer}
         referralCreditCents={referralWallet?.available ?? 0}
         referral={
           workspaceId && overview?.referralRewardsSupported ? (
@@ -975,7 +1036,7 @@ function CloudBillingSettings() {
         onOpenChange={setSwitchIntervalDialogOpen}
         interval={targetInterval}
         preview={intervalPreview}
-        pending={switchIntervalPending}
+        pending={switchIntervalPending || cancelPendingSwitchPending}
         result={intervalResult}
         errorCode={intervalError}
         onConfirm={() => void handleSwitchInterval()}
@@ -985,6 +1046,11 @@ function CloudBillingSettings() {
         }}
         onPaymentMethod={() => void handlePaymentMethod()}
         onViewInvoices={() => void viewOutstandingInvoice()}
+        onCancelSwitch={
+          intervalResult?.pendingInvoiceId
+            ? () => void handleCancelPendingSwitch(intervalResult.pendingInvoiceId!)
+            : undefined
+        }
       />
       <AlertDialog.Root
         open={exchange !== null}
@@ -1055,8 +1121,9 @@ function ManagedBillingInvoiceDetails({
   onClose: () => void;
   onCanceled: () => void;
 }) {
+  const { t } = useTranslation();
   const getDetail = useCloudAction(cloudOperations.billing.getBillingInvoice);
-  const cancelInvoice = useCloudAction(cloudOperations.billing.cancelPendingSeatInvoice);
+  const cancelInvoice = useCloudAction(cloudOperations.billing.cancelBillingInvoice);
   const [detail, setDetail] = useState<BillingInvoiceDetail | null>(null);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState(false);
@@ -1088,21 +1155,30 @@ function ManagedBillingInvoiceDetails({
       current = false;
     };
   }, [workspaceId, invoice.id, getDetail, reload]);
-  const cancel = async () => {
+  const cancel = async (confirmCancelSubscription?: boolean) => {
     if (cancelPending) return;
     setCancelPending(true);
     setCancelError(false);
     try {
-      await cancelInvoice({ workspaceId, invoiceId: invoice.id });
-      if (alive.current) {
-        onCanceled();
-        setReload((value) => value + 1);
+      const result = await cancelInvoice({
+        workspaceId,
+        invoiceId: invoice.id,
+        ...(confirmCancelSubscription ? { confirmCancelSubscription: true } : {}),
+      });
+      if (result.remainingAmountCents && result.remainingAmountCents > 0) {
+        toast.info(
+          t('billing.invoiceCanceledWithRemaining', {
+            amount: formatInvoiceAmount(result.remainingAmountCents, invoice.currency),
+          })
+        );
       }
+      onCanceled();
+      if (alive.current) setReload((value) => value + 1);
     } catch {
       if (alive.current) {
         setCancelError(true);
         setReload((value) => value + 1);
-      }
+      } else toast.error(t('billing.invoiceCancelError'));
     } finally {
       if (alive.current) setCancelPending(false);
     }
@@ -1117,7 +1193,7 @@ function ManagedBillingInvoiceDetails({
       cancelError={cancelError}
       onClose={onClose}
       onRetry={() => setReload((value) => value + 1)}
-      onCancel={() => void cancel()}
+      onCancel={(confirmCancelSubscription) => void cancel(confirmCancelSubscription)}
     />
   );
 }

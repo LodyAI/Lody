@@ -12,8 +12,7 @@ import {
   applyAgentRoleProposal,
   getServerNow,
   getWorkspaceFlockDocId,
-  listWorkspaceAgentRoles,
-  readWorkspaceFlockRowsFromFlock,
+  readWorkspaceAgentRolesFromFlock,
   type AgentRoleProposalMeta,
   type SessionId,
 } from '@lody/shared';
@@ -205,7 +204,7 @@ export function AgentRoleProposalNotice({
           const handle = await runtime.repo.openFlockDoc(
             getWorkspaceFlockDocId(runtime.workspaceId)
           );
-          const roles = listWorkspaceAgentRoles(readWorkspaceFlockRowsFromFlock(handle.flock));
+          const roles = readWorkspaceAgentRolesFromFlock(handle.flock);
           const role = applyAgentRoleProposal(current, roles, user.id, getServerNow());
           await writeWorkspaceAgentRole(runtime, role);
         }

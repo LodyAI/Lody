@@ -1,6 +1,6 @@
 # One-line install and pairing for encrypted-workspace machines
 
-Status: draft
+Status: draft · implemented parts approved ([approval](../../.agents/notes/implemented/architecture/2026-10-28-e2ee-spec-approval.md#implemented-state-as-of-2026-12-23))
 Translation: current
 
 [中文](one-line-machine-install.zh.md)

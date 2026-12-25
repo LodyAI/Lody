@@ -1,6 +1,9 @@
 use crate::DaemonRuntime;
+use crate::app_service::git_hosts::protocol::normalize_repo_path_segments;
+use crate::app_service::git_hosts::types::normalize_git_host_base_url;
 use lody_app::{UserId, WorkspaceId};
 use lody_ports::backend::GithubRepository;
+use lody_ports::is_sensitive_acp_config_id;
 use lody_ports::{DataPlaneRoom, DataPlaneSyncPort, LocalProjectId};
 use serde_json::{Map, Value, json};
 use std::collections::BTreeSet;
@@ -26,6 +29,9 @@ pub(crate) enum ResolvedScheduleProjectMeta {
         project: Value,
         repo_full_name: String,
         base_branch: String,
+    },
+    Gitlab {
+        project: Value,
     },
 }
 
@@ -161,6 +167,49 @@ pub(crate) fn resolve_schedule_local_project_meta(
     };
     match obj.get("kind").and_then(Value::as_str) {
         Some("github") => Ok(None),
+        Some("gitlab") => {
+            let Some(remote_obj) = obj.get("remoteRepo").and_then(Value::as_object) else {
+                return Err("PROJECT_UNAVAILABLE");
+            };
+            if remote_obj.get("provider").and_then(Value::as_str) != Some("gitlab") {
+                return Err("PROJECT_UNAVAILABLE");
+            }
+            let Some(base_url) = remote_obj
+                .get("baseUrl")
+                .and_then(Value::as_str)
+                .and_then(normalize_git_host_base_url)
+            else {
+                return Err("PROJECT_UNAVAILABLE");
+            };
+            let Some(segs) = remote_obj
+                .get("repoPath")
+                .and_then(Value::as_str)
+                .and_then(normalize_repo_path_segments)
+            else {
+                return Err("PROJECT_UNAVAILABLE");
+            };
+            let Some(branch) = obj
+                .get("branch")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|b| {
+                    !b.is_empty() && !b.starts_with('-') && !b.contains(['\0', '\r', '\n'])
+                })
+            else {
+                return Err("PROJECT_UNAVAILABLE");
+            };
+            Ok(Some(ResolvedScheduleProjectMeta::Gitlab {
+                project: json!({
+                    "kind": "gitlab",
+                    "remoteRepo": {
+                        "provider": "gitlab",
+                        "baseUrl": base_url,
+                        "repoPath": segs.join("/"),
+                    },
+                    "branch": branch,
+                }),
+            }))
+        }
         Some("local") => {
             let Some(pid) = obj
                 .get("localProjectId")
@@ -251,6 +300,9 @@ pub(crate) fn apply_resolved_project_to_meta(
             meta_obj.insert("project".to_string(), project);
             meta_obj.insert("repoFullName".to_string(), Value::String(repo_full_name));
             meta_obj.insert("baseBranch".to_string(), Value::String(base_branch));
+        }
+        Some(ResolvedScheduleProjectMeta::Gitlab { project }) => {
+            meta_obj.insert("project".to_string(), project);
         }
     }
 }
@@ -374,20 +426,6 @@ pub(crate) fn resolve_schedule_mcp_server_ids(
         .into_iter()
         .filter(|id| available.contains(id) && seen.insert(id.clone()))
         .collect()
-}
-
-fn is_sensitive_acp_config_id(id: &str) -> bool {
-    let lower = id.to_ascii_lowercase();
-    lower.contains("api_key")
-        || lower.contains("api-key")
-        || lower.contains("apikey")
-        || lower.contains("auth")
-        || lower.contains("bearer")
-        || lower.contains("credential")
-        || lower.contains("password")
-        || lower.contains("passwd")
-        || lower.contains("secret")
-        || lower.contains("token")
 }
 
 fn is_fast_mode_config_id(id: &str) -> bool {
@@ -732,5 +770,31 @@ pub(crate) fn apply_agent_overrides_to_input_config(
         if let Some(ref snapshot) = role.snapshot {
             input_cfg.insert("agentRoleSnapshot".to_string(), snapshot.clone());
         }
+    }
+}
+
+#[cfg(test)]
+mod gitlab_tests {
+    use super::*;
+
+    #[test]
+    fn apply_resolved_gitlab_project_sets_project_without_repo_full_name() {
+        let mut meta = Map::new();
+        apply_resolved_project_to_meta(
+            &mut meta,
+            Some(ResolvedScheduleProjectMeta::Gitlab {
+                project: json!({
+                    "kind": "gitlab",
+                    "remoteRepo": {
+                        "provider": "gitlab",
+                        "baseUrl": "https://git.corp.example",
+                        "repoPath": "team/sub/svc",
+                    },
+                    "branch": "main",
+                }),
+            }),
+        );
+        assert_eq!(meta["project"]["kind"], "gitlab");
+        assert!(meta.get("repoFullName").is_none());
     }
 }

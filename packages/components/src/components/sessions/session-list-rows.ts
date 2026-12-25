@@ -10,6 +10,7 @@ import {
 import {
   getServerNow,
   hasUnseenFailedLatestTurn,
+  isBotSession,
   resolveSessionPrimaryPullRequest,
 } from '@lody/shared';
 import type {
@@ -46,10 +47,11 @@ export function selectSidebarTaskSessions(
 ): SessionMeta[] {
   return sessions.filter(
     (session) =>
-      session.project?.kind !== 'local' ||
-      session.projectRun !== undefined ||
-      (workspaceHistoryReadable &&
-        !visibleLocalProjects.has(`${session.machineId}:${session.project.localProjectId}`))
+      !isBotSession(session) &&
+      (session.project?.kind !== 'local' ||
+        session.projectRun !== undefined ||
+        (workspaceHistoryReadable &&
+          !visibleLocalProjects.has(`${session.machineId}:${session.project.localProjectId}`)))
   );
 }
 
@@ -459,6 +461,12 @@ export function mapSessionMetaToSessionListRow(
     hasFailedTurn: hasUnseenFailedLatestTurn(session),
     deliveryStalled: session.autoDelivery?.state === 'stalled',
     isPinned: Boolean(session.isPinned),
+    ...(typeof session.snoozedUntil === 'number' && Number.isFinite(session.snoozedUntil)
+      ? { snoozedUntil: session.snoozedUntil }
+      : {}),
+    ...(typeof session.settledAt === 'number' && Number.isFinite(session.settledAt)
+      ? { settledAt: session.settledAt }
+      : {}),
     isWorktree: Boolean(session.isWorktree),
     externalHistoryProvider,
     owner,
@@ -688,7 +696,7 @@ export function placeWorkspaceSessionsWithOpeners(
   };
   for (const task of natural.chatSessions) addTask(task, 'chats');
   for (const task of natural.repoSessions)
-    addTask(task, `repo:${(task.repoFullName ?? '').trim()}`);
+    addTask(task, `repo:${(task.repoFullName ?? '').trim().toLowerCase()}`);
   for (const task of natural.projectGroupSessions)
     addTask(task, `group:${task.projectGroup?.id ?? ''}`);
   const sessionById = new Map<string, SessionMeta>();

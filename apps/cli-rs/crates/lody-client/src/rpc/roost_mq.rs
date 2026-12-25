@@ -1,6 +1,7 @@
 //! Pure-Roost `manageMessageQueue` handler covering all 6 actions (`remove`, `reorder`, `lock`,
 //! `unlock`, `save`, `send`) (`REQ-WRITE-07`, `REQ-WRITE-10`).
 
+use lody_ports::is_sensitive_acp_config_id;
 use std::collections::{BTreeMap, HashSet};
 use std::sync::Arc;
 
@@ -81,20 +82,6 @@ struct ResolvedRoleForSave {
     pinned_run_config: RolePinnedRunConfig,
 }
 
-fn is_sensitive_role_option_key(id: &str) -> bool {
-    let lower = id.to_ascii_lowercase();
-    lower.contains("api_key")
-        || lower.contains("api-key")
-        || lower.contains("apikey")
-        || lower.contains("auth")
-        || lower.contains("bearer")
-        || lower.contains("credential")
-        || lower.contains("password")
-        || lower.contains("passwd")
-        || lower.contains("secret")
-        || lower.contains("token")
-}
-
 fn parse_role_pinned_run_config(val: Option<&Value>) -> RolePinnedRunConfig {
     let Some(obj) = val.and_then(Value::as_object) else {
         return RolePinnedRunConfig::default();
@@ -115,7 +102,7 @@ fn parse_role_pinned_run_config(val: Option<&Value>) -> RolePinnedRunConfig {
     if let Some(opts) = obj.get("configOptionValues").and_then(Value::as_object) {
         for (raw_key, opt_val) in opts {
             let key = raw_key.trim();
-            if key.is_empty() || is_sensitive_role_option_key(key) {
+            if key.is_empty() || is_sensitive_acp_config_id(key) {
                 continue;
             }
             match opt_val {
@@ -712,7 +699,7 @@ pub(super) async fn handle_roost_manage_message_queue(
         }
     }
 
-    let burned_writer_seed_b64 = if burned_primary.is_some() {
+    let burned_owner_b64 = if burned_primary.is_some() {
         match load_roost_writer_identity(runtime).await {
             Ok((seed, _)) => Some(seed),
             Err(err) if err.kind == PortErrorKind::Forbidden => {
@@ -870,14 +857,14 @@ pub(super) async fn handle_roost_manage_message_queue(
         if let Some((_, ref burned)) = burned_primary
             && !supersession_written
         {
-            let writer_seed_b64 = burned_writer_seed_b64.as_deref().ok_or_else(|| {
+            let owner_b64 = burned_owner_b64.as_deref().ok_or_else(|| {
                 PortError::new(
                     PortErrorKind::Internal,
-                    "missing preloaded roost writer seed for burned primary",
+                    "missing preloaded roost owner for burned primary",
                 )
             })?;
             if let Err(err) =
-                retire_burned_primary_supersession(ns, ws, sid, writer_seed_b64, burned).await
+                retire_burned_primary_supersession(ns, ws, sid, owner_b64, burned).await
             {
                 if err.kind == PortErrorKind::Forbidden {
                     return encode_mq_forbidden(
@@ -1592,7 +1579,7 @@ async fn promote_roost_queued_item_to_stream(
     if duplicate_in_other_mq {
         return Ok(rejected("message_not_queued"));
     }
-    let (writer_seed_b64, owner_hex) = match load_roost_writer_identity(runtime).await {
+    let (owner_b64, owner_hex) = match load_roost_writer_identity(runtime).await {
         Ok(pair) => pair,
         Err(err) if err.kind == PortErrorKind::Forbidden => {
             let reason = resolve_canonical_forbidden_reason(runtime, ws, &err.message, false).await;
@@ -1699,8 +1686,7 @@ async fn promote_roost_queued_item_to_stream(
         return Ok(unknown(Some(block_reason)));
     }
     if let Some(ref burned) = burned_primary {
-        if let Err(err) =
-            retire_burned_primary_supersession(ns, ws, sid, &writer_seed_b64, burned).await
+        if let Err(err) = retire_burned_primary_supersession(ns, ws, sid, &owner_b64, burned).await
         {
             let reason = resolve_post_commit_error_reason(runtime, ws, &err).await;
             drop(session_coord.refresh_session(sid, false, true).await);
@@ -1736,9 +1722,7 @@ async fn promote_roost_queued_item_to_stream(
         });
         let envelope = build_lody_message_envelope(&identity.turn_id, "primary", &roost_entry);
         let key_b64 = roost_binding_key_b64("message", &identity.turn_id, "primary");
-        match atomic_write_and_seal_roost_turn(ns, ws, sid, &writer_seed_b64, &key_b64, &envelope)
-            .await
-        {
+        match atomic_write_and_seal_roost_turn(ns, ws, sid, &owner_b64, &key_b64, &envelope).await {
             Ok(res) => res,
             Err(err) => {
                 let reason = resolve_post_commit_error_reason(runtime, ws, &err).await;
@@ -1800,7 +1784,7 @@ async fn promote_roost_queued_item_to_stream(
                 ns,
                 ws,
                 sid,
-                &writer_seed_b64,
+                &owner_b64,
                 &stable_mq_key,
                 &write_res,
                 now_ms,

@@ -11,14 +11,14 @@ pub(in crate::session_loro) fn roost_replace_tail_locked(
     from_business_id: &str,
     replacement: &Value,
 ) -> PortResult<()> {
-    let room = resolve_roost_active_room(hub, workspace_id, session_id)?;
-    let seed = hub.roost_writer_seed_b64().to_string();
-    let local_owner_hex = derive_roost_owner_hex(&seed)?;
+    let room = canonical_roost_room(workspace_id, session_id)?;
+    let owner_b64 = hub.roost_owner_b64().to_string();
+    let local_owner_hex = roost_owner_hex(&owner_b64)?;
     let writer = RoostRoomWriter {
         hub,
         workspace_id,
         room: &room,
-        seed: &seed,
+        owner_b64: &owner_b64,
     };
     let mut projection = read_room_projection(hub, workspace_id, &room)?;
     let start = projection
@@ -117,6 +117,6 @@ pub(in crate::session_loro) fn roost_replace_tail_locked(
             expected_next_seq: 1,
         });
     }
-    execute_batch(hub, workspace_id, &room, &seed, writes)?;
+    execute_batch(hub, workspace_id, &room, &owner_b64, writes)?;
     Ok(())
 }

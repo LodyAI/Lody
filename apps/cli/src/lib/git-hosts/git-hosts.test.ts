@@ -2343,4 +2343,154 @@ describe('machine/git-host-control v3 PR and MR listing', () => {
     expect(recovered.ok && recovered.pullRequests).toHaveLength(3);
     expect(userCalls).toBeGreaterThan(callsBefore401);
   });
+
+  it('serves github-pr-get-details, github-pr-get-changes, and github-pr-get-file-content strictly to the verified machine owner with 401 refresh retry', async () => {
+    const dataDir = createTempDir();
+    let tokenIndex = 0;
+    const tokens = ['gho_stale_token', 'gho_fresh_token'];
+    let detailCalls = 0;
+
+    const service = track(
+      new GitHostService({
+        dataDir,
+        store: { readGlabConfigText: () => null },
+        harvestGitHubToken: async () => ({
+          outcome: 'token',
+          token: tokens[Math.min(tokenIndex++, tokens.length - 1)]!,
+        }),
+        githubPrApi: {
+          fetchPullRequestDetails: async (token, repoFullName, prNumber) => {
+            detailCalls += 1;
+            if (token === 'gho_stale_token') {
+              throw new GitHubAuthError('expired');
+            }
+            return {
+              number: prNumber,
+              nodeId: 'PR_661',
+              title: `${repoFullName} #${prNumber}`,
+              body: 'Details via local gh',
+              state: 'open',
+              merged: false,
+              draft: false,
+              htmlUrl: `https://github.com/${repoFullName}/pull/${prNumber}`,
+              baseRef: 'main',
+              baseSha: 'base-sha',
+              headRef: 'feat/branch',
+              headSha: 'head-sha',
+              user: null,
+              createdAt: '2026-12-01T00:00:00Z',
+              updatedAt: '2026-12-01T00:00:00Z',
+              mergedAt: null,
+              closedAt: null,
+              additions: 3,
+              deletions: 1,
+              changedFiles: 1,
+              commits: 1,
+              mergeable: true,
+              mergeableState: 'clean',
+            };
+          },
+          fetchPRReviewComments: async () => [],
+          fetchPullRequestReviews: async () => [],
+          fetchPRIssueComments: async () => [],
+          fetchCheckRuns: async () => ({
+            status: 'completed',
+            conclusion: 'success',
+            total: 1,
+            runs: [],
+          }),
+          fetchPullRequestCommits: async () => [
+            {
+              sha: 'head-sha',
+              message: 'feat: work',
+              authorLogin: 'alice',
+              authoredAt: '2026-12-01T00:00:00Z',
+              htmlUrl: null,
+              parentSha: 'base-sha',
+            },
+          ],
+          compareCommits: async () => ({
+            mergeBaseSha: 'base-sha',
+            files: [
+              {
+                path: 'src/app.ts',
+                previousPath: null,
+                status: 'modified',
+                additions: 3,
+                deletions: 1,
+                changes: 4,
+                sha: 'file-sha',
+                blobUrl: null,
+                rawUrl: null,
+                patch: '@@ -1 +1 @@\n-old\n+new',
+              },
+            ],
+          }),
+          fetchFileBytesAtCommit: async (_token, _repo, _path, ref) =>
+            new TextEncoder().encode(ref === 'base-sha' ? 'old\n' : 'new\n'),
+        },
+      })
+    );
+
+    // Fails closed when caller is not the verified machine owner.
+    const denied = await handleMachineGitHostControl(
+      { action: 'github-pr-get-details', repoFullName: 'recall-org/Recall', prNumber: 661 },
+      service,
+      { allowMachineOwnerGitHubCredentials: false }
+    );
+    expect(denied).toEqual({
+      type: 'machine/git-host-control',
+      ok: false,
+      error: 'Verified machine owner required',
+    });
+
+    // Succeeds after refreshing an expired cached gh token once on 401.
+    const details = await handleMachineGitHostControl(
+      { action: 'github-pr-get-details', repoFullName: 'recall-org/Recall', prNumber: 661 },
+      service,
+      { allowMachineOwnerGitHubCredentials: true }
+    );
+    expect(detailCalls).toBe(2);
+    expect(details.ok).toBe(true);
+    if (details.ok) {
+      expect(details.mrDetails?.pullRequest.title).toBe('recall-org/Recall #661');
+      expect(details.mrDetails?.checkRuns.conclusion).toBe('success');
+    }
+
+    const changes = await handleMachineGitHostControl(
+      {
+        action: 'github-pr-get-changes',
+        repoFullName: 'recall-org/Recall',
+        prNumber: 661,
+        baseRef: 'main',
+        baseSha: 'base-sha',
+        headSha: 'head-sha',
+        selection: { type: 'all' },
+      },
+      service,
+      { allowMachineOwnerGitHubCredentials: true }
+    );
+    expect(changes.ok).toBe(true);
+    if (changes.ok) {
+      expect(changes.mrChanges?.files.map((f) => f.path)).toEqual(['src/app.ts']);
+    }
+
+    const fileContent = await handleMachineGitHostControl(
+      {
+        action: 'github-pr-get-file-content',
+        repoFullName: 'recall-org/Recall',
+        path: 'src/app.ts',
+        baseSha: 'base-sha',
+        headSha: 'head-sha',
+        status: 'modified',
+      },
+      service,
+      { allowMachineOwnerGitHubCredentials: true }
+    );
+    expect(fileContent).toEqual({
+      type: 'machine/git-host-control',
+      ok: true,
+      mrFileContent: { status: 'ready', oldText: 'old\n', newText: 'new\n' },
+    });
+  });
 });

@@ -1481,7 +1481,7 @@ describe('session-detail-presence', () => {
       );
     });
 
-    it('returns not-found when reconnecting (initial sync was completed before)', () => {
+    it('keeps loading when reconnecting so transient disconnects never flash not-found', () => {
       expectState(
         resolveSessionDetailPresenceState({
           hasActiveSession: false,
@@ -1491,8 +1491,24 @@ describe('session-detail-presence', () => {
           currentWorkspaceId: 'workspace-1' as WorkspaceId,
           controlConnectionState: 'reconnecting',
         }),
-        'not-found'
+        'loading'
       );
+    });
+
+    it('keeps loading when offline or errored rather than concluding not-found', () => {
+      for (const controlConnectionState of ['offline', 'error'] as const) {
+        expectState(
+          resolveSessionDetailPresenceState({
+            hasActiveSession: false,
+            docMetaCacheReady: true,
+            runtimeInitializing: false,
+            runtimeWorkspaceId: 'workspace-1' as WorkspaceId,
+            currentWorkspaceId: 'workspace-1' as WorkspaceId,
+            controlConnectionState,
+          }),
+          'loading'
+        );
+      }
     });
   });
 });

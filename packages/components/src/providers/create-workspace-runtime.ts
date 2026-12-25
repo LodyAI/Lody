@@ -120,6 +120,8 @@ import {
 import {
   buildLoroStreamsTokenEndpoint,
   createLoroStreamsTokenProviderLegacy,
+  getCodeCollabFileIndexFlockDocId,
+  getCodeCollabFileIndexSignalFlockDocId,
   getPreviewCommentRoomId,
   createLoroStreamUrl,
   getLoroMetaStreamId,
@@ -258,12 +260,19 @@ import {
 } from '@/hooks/use-machine-flock-rows';
 import { createCodeCollabFileIndexCache } from '@/lib/code-collab-file-index-cache';
 import { nativeCodeCollabFileIndexOpener } from '@/lib/code-collab-file-index-native';
-import { getIpcServices, onIpcEvent, sendLocalSessionControl } from '@/lib/electron-ipc-client';
+import {
+  getElectronIpcBridgeOverride,
+  getIpcServices,
+  onIpcEvent,
+  sendLocalSessionControl,
+} from '@/lib/electron-ipc-client';
 import { createRoostHistoryReplica, type RoostHistoryReplica } from '@/lib/roost-history-replica';
 import { encryptedRoostReplicaDbName } from '@/lib/roost-replica/db-names';
 import { roostReplicaDbName } from '@/lib/roost-replica/storage';
 import { requireEncryptedRoostStreamsOwner } from '@/lib/encrypted-roost-streams';
 import { createRoostSessionDataFactoryForMachine } from '@/lib/roost-session-bridge';
+import { createWorkspaceSessionStreamGc } from './session-stream-gc-wiring';
+import type { SessionStreamGcScheduler } from '@lody/shared/session-stream-gc';
 
 declare global {
   interface Window {
@@ -334,6 +343,7 @@ export type WorkspaceE2eeTransport = {
     signal: AbortSignal
   ): ReturnType<typeof createLoroStreamsTokenProviderLegacy>;
   bucketId(): string | null;
+  canReadRetainedPrivateHistory?: (sessionId: SessionId) => Promise<boolean>;
   resolveRoost?: (sessionId: SessionId) => PayloadProtectionProvider;
   prepareFeatureRpc?: (
     input: import('@lody/shared/e2ee-rpc').E2eeFeatureInput
@@ -398,6 +408,7 @@ type RuntimeDeps = {
    */
   workspaceId: WorkspaceId;
   apiBaseUrl: string;
+  getWorkspaceRole?: () => string | null | undefined;
   streamsReadAccess?: StreamsReadAccess;
   token?: string | null;
   /**
@@ -828,8 +839,13 @@ export async function createWorkspaceRuntime(deps: RuntimeDeps): Promise<Workspa
     (await getIpcServices()?.nativeWorkspaceMeta?.ownsTodayPages({
       workspaceId: deps.workspaceId,
     })) === true;
+  // Only the Rust app-server supports native per-session protection. The
+  // shared TS host uses the paired provider for these documents and history.
+  const externalPrivate = protectedContent && !getElectronIpcBridgeOverride()?.privateSessions;
   const ownsNativeDoc = (docId: string) =>
-    isNativeDocId(docId) && (nativeOwnsToday || !isNativeTodayDocId(docId));
+    !(externalPrivate && docId.startsWith('session-ps1_')) &&
+    isNativeDocId(docId) &&
+    (nativeOwnsToday || !isNativeTodayDocId(docId));
   const legacyOptions = {
     ...repoOptions,
     metaPeerPool: rendererMetaPeers(JSON.stringify([deps.accountId, cacheIdentity.repoDbName])),
@@ -869,7 +885,10 @@ export async function createWorkspaceRuntime(deps: RuntimeDeps): Promise<Workspa
     transportEffects.streamAttached();
   };
   // Removal stays best-effort for its callers; only a confirmed removal ends the count.
-  const removeCloudTransport = () => {
+  const removeCloudTransport = (expected?: typeof cloudStreamsTransport) => {
+    if (expected === undefined || cloudStreamsTransport === expected) {
+      cloudStreamsTransport = null;
+    }
     durableStreamsBaseUrl = null;
     return repo.removeTransport('cloud', { close: true }).then(
       () => {
@@ -921,6 +940,7 @@ export async function createWorkspaceRuntime(deps: RuntimeDeps): Promise<Workspa
       storage: repoStorage,
       docCursors: remoteCursorStore,
       meta: nativeMeta,
+      isSessionDoc: (docId) => isNativeSessionDocId(docId) && ownsNativeDoc(docId),
       isReplicaDoc: (docId) => isNativeReplicaDocId(docId) && ownsNativeDoc(docId),
       signal: legacyBacklogReplay.signal,
       // Warn level so main's log keeps every round: it runs only on the native engine.
@@ -1021,6 +1041,13 @@ export async function createWorkspaceRuntime(deps: RuntimeDeps): Promise<Workspa
   let cloudTransportDetachPromise: Promise<void> | null = null;
   let metaSub: RepoRoomSubscription | null = null;
   let cloudMetaTracker: RoomSyncTracker | null = null;
+  let cloudStreamsTransport: {
+    syncMeta: (
+      flock: ReturnType<LoroRepo['getMeta']>,
+      options?: { signal?: AbortSignal; timeoutMs?: number }
+    ) => Promise<{ ok: boolean }>;
+  } | null = null;
+  let sessionStreamGcScheduler: SessionStreamGcScheduler | null = null;
   let streamsTokenProvider: LoroStreamsTokenProviderLegacy | null = null;
   let streamsTokenAbort: AbortController | null = null;
   // One long-lived auth callback per provider. `createAuthCallback()` remembers
@@ -2802,6 +2829,7 @@ export async function createWorkspaceRuntime(deps: RuntimeDeps): Promise<Workspa
     requestLocalSorbetHostSettings,
     requestLocalSorbetPlugins,
     requestMemoryProvider,
+    requestMemoryRepo,
     requestMachineGitHostControl,
     requestMachineAgentConfig,
     requestMachinePiExtensions,
@@ -4632,6 +4660,7 @@ export async function createWorkspaceRuntime(deps: RuntimeDeps): Promise<Workspa
           if (cloudAttachDroppedSuspectCheckpoint) {
             clearMetaRemoteCursorBypass();
           }
+          sessionStreamGcScheduler?.notifyMetaSynced();
         }
       })
       .catch(() => {
@@ -4698,6 +4727,7 @@ export async function createWorkspaceRuntime(deps: RuntimeDeps): Promise<Workspa
         // generation's transport of the same id.
         throw new SupersededAttachError();
       }
+      cloudStreamsTransport = transportAdapter;
     } catch (error) {
       if (error instanceof SupersededAttachError || options.generation !== webAttachGeneration) {
         // A superseded attach, succeeding or failing, never touches state: its
@@ -4823,6 +4853,7 @@ export async function createWorkspaceRuntime(deps: RuntimeDeps): Promise<Workspa
       if (!protectedContent) createMachineRpcJsonStreamClient(provider, streamsBaseUrl);
       else if (protectedDispatchAvailable && streamsWebSocketEnabled) warmEncryptedRpc();
       cloudAttachDroppedSuspectCheckpoint = false;
+      let dualCloudTransport: ReturnType<typeof createStreamsDurableTransport> | null = null;
       try {
         // addTransport joins routed rooms but does not await their catch-up
         // (per-room first sync stays observable on each cloud binding).
@@ -4830,7 +4861,8 @@ export async function createWorkspaceRuntime(deps: RuntimeDeps): Promise<Workspa
           await dropSuspectMetaCheckpointBeforeAttach(streamsBaseUrl);
           cloudAttachDroppedSuspectCheckpoint = true;
         }
-        await repo.addTransport('cloud', createStreamsDurableTransport(provider, streamsBaseUrl), {
+        dualCloudTransport = createStreamsDurableTransport(provider, streamsBaseUrl);
+        await repo.addTransport('cloud', dualCloudTransport, {
           ephemeral: true,
           forwardingPolicy: {
             delayFromTransports: {
@@ -4840,9 +4872,10 @@ export async function createWorkspaceRuntime(deps: RuntimeDeps): Promise<Workspa
         });
         countCloudStream();
         if (disposePromise || !authToken || !transportAttached) {
-          await removeCloudTransport();
+          await removeCloudTransport(dualCloudTransport);
           return;
         }
+        cloudStreamsTransport = dualCloudTransport;
         attachCloudMetaHealthTracker();
         cloudTransportAttached = true;
         notifyConnectionStateInputsChanged();
@@ -4858,7 +4891,7 @@ export async function createWorkspaceRuntime(deps: RuntimeDeps): Promise<Workspa
           machineMonitorTransport.stop(),
           promptSuggestions.stop(),
         ]);
-        await removeCloudTransport();
+        await removeCloudTransport(dualCloudTransport ?? undefined);
         throw error;
       }
     })();
@@ -5054,6 +5087,9 @@ export async function createWorkspaceRuntime(deps: RuntimeDeps): Promise<Workspa
           // session prefetches never compete with the meta room's first join
           // (liveness invariant). Idempotent across recovery re-syncs.
           startBackgroundSyncCoordinator();
+          if (!electronLocalDataPlane) {
+            sessionStreamGcScheduler?.notifyMetaSynced();
+          }
         })
         .catch((error: unknown) => {
           if (disposePromise || metaSub !== currentMetaAggregate || initialMetaSyncCompleted) {
@@ -5623,10 +5659,7 @@ export async function createWorkspaceRuntime(deps: RuntimeDeps): Promise<Workspa
         }),
       isClosing: () => !!disposePromise,
       rejoin: (entry) =>
-        rejoinTrackedRoomBinding(
-          entry.subscription,
-          `room=${entry.room.kind}:${entry.room.id}`
-        ),
+        rejoinTrackedRoomBinding(entry.subscription, `room=${entry.room.kind}:${entry.room.id}`),
     });
     cloudReconnectLoop = createLocalReconnectLoop({
       canRun: canRunCloudReconnect,
@@ -5708,8 +5741,8 @@ export async function createWorkspaceRuntime(deps: RuntimeDeps): Promise<Workspa
   const ensureDocStream = async (roomId: string): Promise<void> => {
     // The protected Repo creates the stream from its encrypted room session in
     // the background. Local session acceptance never needs network or an empty
-    // standalone document writer.
-    if (protectedContent) return;
+    // standalone document writer. The native engine does the same.
+    if (protectedContent || nativeMeta) return;
     requirePlaintextWorkspaceStreamsContent(deps.content);
     if (electronLocalDataPlane) {
       const plane = await targetRouter.prepareDocTarget(roomId);
@@ -5791,7 +5824,9 @@ export async function createWorkspaceRuntime(deps: RuntimeDeps): Promise<Workspa
    */
   const eagerSyncScope = workspaceId;
   const materializedSessionIds = new Set<SessionId>();
-  eagerSyncWorkerClient = protectedContent
+  // The engine already keeps every Session on disk; a page-side copy would sync it twice.
+  const prefetchesSessions = !protectedContent && !nativeMeta;
+  eagerSyncWorkerClient = !prefetchesSessions
     ? null
     : createEagerSyncWorkerClient({
         content: { mode: deps.content.mode },
@@ -5947,7 +5982,7 @@ export async function createWorkspaceRuntime(deps: RuntimeDeps): Promise<Workspa
 
   const createSessionStore = async (sessionId: SessionId): Promise<SessionDocStore> => {
     const roomId = getSessionRoomId(sessionId);
-    if (nativeMeta && isNativeSessionDocId(roomId)) {
+    if (nativeMeta && isNativeSessionDocId(roomId) && ownsNativeDoc(roomId)) {
       // A first send with attachments navigates before its in-memory draft
       // has a Session row. Main cannot authorize a document until the writer
       // publishes the owning machine. Do not wait for delivery: the writer
@@ -6184,6 +6219,7 @@ export async function createWorkspaceRuntime(deps: RuntimeDeps): Promise<Workspa
                         if (!resolveRoost) throw new Error('e2ee_content_unavailable');
                         return {
                           provider: resolveRoost(targetSessionId),
+                          canReadRetainedPrivateHistory: deps.e2ee?.canReadRetainedPrivateHistory,
                           readPolicy: 'encrypted-only' as const,
                           writePolicy: 'encrypt' as const,
                         };
@@ -7217,7 +7253,7 @@ export async function createWorkspaceRuntime(deps: RuntimeDeps): Promise<Workspa
   };
 
   startBackgroundSyncCoordinator = () => {
-    if (protectedContent || deps.backgroundWork === false) return;
+    if (!prefetchesSessions || deps.backgroundWork === false) return;
     if (
       backgroundSyncCoordinator ||
       backgroundSyncCoordinatorStartPromise ||
@@ -7321,6 +7357,9 @@ export async function createWorkspaceRuntime(deps: RuntimeDeps): Promise<Workspa
         inFlightAcpCapabilitiesRefreshes.clear();
         backgroundSyncCoordinator?.stop();
         backgroundSyncCoordinator = null;
+        sessionStreamGcScheduler?.dispose();
+        sessionStreamGcScheduler = null;
+        cloudStreamsTransport = null;
         backgroundSyncHighWaterStore?.close();
         backgroundSyncHighWaterStore = null;
         eagerSyncWorkerClient?.dispose();
@@ -7583,6 +7622,56 @@ export async function createWorkspaceRuntime(deps: RuntimeDeps): Promise<Workspa
     repo,
     nativeMeta ? nativeCodeCollabFileIndexOpener(deps.workspaceId) : undefined
   );
+  const convexSiteUrlForGc =
+    typeof import.meta.env.VITE_CONVEX_SITE_URL === 'string'
+      ? import.meta.env.VITE_CONVEX_SITE_URL.trim()
+      : '';
+  if (
+    cloudPlaneEnabled &&
+    !protectedContent &&
+    repo.metadataMode !== 'external' &&
+    convexSiteUrlForGc
+  ) {
+    sessionStreamGcScheduler = createWorkspaceSessionStreamGc({
+      workspaceId,
+      convexSiteUrl: convexSiteUrlForGc,
+      flock: repo.getMeta(),
+      persistMetaNow: () => repo.persistMetaNow(),
+      syncCloudMeta: async (signal) => {
+        const transport = cloudStreamsTransport;
+        if (!transport || disposePromise || !cloudPlaneEnabled || protectedContent) return false;
+        if (repo.metadataMode === 'external' || isMetaRemoteCursorBypassActive()) return false;
+        const res = await transport.syncMeta(repo.getMeta(), {
+          signal,
+          timeoutMs: 15_000,
+        });
+        return res.ok;
+      },
+      isCloudMetaSynced: () => {
+        if (disposePromise || !cloudPlaneEnabled || protectedContent) return false;
+        if (repo.metadataMode === 'external' || isMetaRemoteCursorBypassActive()) return false;
+        const tracker = electronLocalDataPlane ? cloudMetaTracker : metaTracker;
+        return tracker?.getSyncState() === 'synced';
+      },
+      isEncryptedWorkspace: () => protectedContent,
+      getWorkspaceRole: () => deps.getWorkspaceRole?.() ?? null,
+      getBearerCredential: () => authToken,
+      hasActiveLocalSession: (sessionId) =>
+        Boolean(sessionStoreCache.peek(sessionId as SessionId)) ||
+        Boolean(previewVisualCommentStoreCache.peek(sessionId as SessionId)) ||
+        pendingSends.hasPendingCreation(sessionId as SessionId) ||
+        codeCollabFileIndexCache.has(
+          getCodeCollabFileIndexFlockDocId(workspaceId, sessionId as SessionId)
+        ) ||
+        codeCollabFileIndexCache.has(
+          getCodeCollabFileIndexSignalFlockDocId(workspaceId, sessionId as SessionId)
+        ),
+      envAllowlistRaw:
+        typeof import.meta.env.VITE_LODY_SESSION_STREAM_GC_WORKSPACES === 'string'
+          ? import.meta.env.VITE_LODY_SESSION_STREAM_GC_WORKSPACES
+          : undefined,
+    });
+  }
   const sendResources = createSessionSendResources({
     acquire: sessionStoreCache.acquire,
     releaseRef: sessionStoreCache.releaseRef,
@@ -7928,6 +8017,7 @@ export async function createWorkspaceRuntime(deps: RuntimeDeps): Promise<Workspa
     requestLocalSorbetHostSettings,
     requestLocalSorbetPlugins,
     requestMemoryProvider,
+    requestMemoryRepo,
     requestMachineGitHostControl,
     requestMachineAgentConfig,
     requestMachinePiExtensions,

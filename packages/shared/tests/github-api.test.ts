@@ -1,7 +1,10 @@
 import { afterEach, describe, expect, it, vi } from 'vitest';
 
 import {
+  clearPublicGitHubEtagCacheForTest,
   GitHubFileTooLargeError,
+  GitHubPermissionError,
+  GitHubRateLimitError,
   githubCreatePRReviewComment,
   githubEnablePullRequestAutoMerge,
   githubFetchBranches,
@@ -21,6 +24,11 @@ import {
   isGitHubAutoMergeCleanStatusError,
   normalizeCheckRunsSummary,
 } from '../src/github-api';
+import {
+  isMachineOwnerGitHubControlAction,
+  MachineGitHostControlOperationSchema,
+  requiredGitHostControlVersion,
+} from '../src/git-host';
 
 describe('GitHub pull request merge', () => {
   const base = 'https://api.github.com/repos/owner/repo/pulls/42/merge';
@@ -1093,5 +1101,112 @@ describe('GitHub branch listing', () => {
 
     expect(all.defaultBranch).toBe('trunk');
     expect(all.branches).toEqual([...branchNames].sort((a, b) => a.localeCompare(b)));
+  });
+});
+
+describe('public GitHub PR ETag caching, rate-limit classification, and v4 git-host control', () => {
+  afterEach(() => {
+    clearPublicGitHubEtagCacheForTest();
+    vi.unstubAllGlobals();
+  });
+
+  const samplePrPayload = {
+    number: 661,
+    node_id: 'PR_kwDO_661',
+    title: 'Fix public PR reliability',
+    body: 'Body text',
+    state: 'open',
+    merged: false,
+    draft: false,
+    html_url: 'https://github.com/org/repo/pull/661',
+    base: { ref: 'main', sha: 'base-sha' },
+    head: { ref: 'feat/fix', sha: 'head-sha' },
+    user: null,
+    created_at: '2026-12-01T00:00:00Z',
+    updated_at: '2026-12-01T01:00:00Z',
+    merged_at: null,
+    closed_at: null,
+    additions: 10,
+    deletions: 2,
+    changed_files: 1,
+    commits: 1,
+    mergeable: true,
+    mergeable_state: 'clean',
+  };
+
+  it('reuses cached unauthenticated GET JSON on 304 Not Modified via If-None-Match', async () => {
+    const seenIfNoneMatch: Array<string | null> = [];
+    let calls = 0;
+    vi.stubGlobal('fetch', async (_url: string, init?: RequestInit) => {
+      calls += 1;
+      const headers = new Headers(init?.headers);
+      seenIfNoneMatch.push(headers.get('if-none-match'));
+      if (calls === 1) {
+        return new Response(JSON.stringify(samplePrPayload), {
+          status: 200,
+          headers: { ETag: 'W/"pr-661-v1"' },
+        });
+      }
+      return new Response(null, { status: 304 });
+    });
+
+    const first = await githubFetchPullRequestDetails('', 'org/repo', 661, { cache: 'reload' });
+    const second = await githubFetchPullRequestDetails('', 'org/repo', 661, { cache: 'reload' });
+
+    expect(first.title).toBe('Fix public PR reliability');
+    expect(second).toEqual(first);
+    expect(seenIfNoneMatch).toEqual([null, 'W/"pr-661-v1"']);
+  });
+
+  it('throws GitHubRateLimitError instead of GitHubPermissionError when check-runs or PR reads hit 403 rate limit', async () => {
+    vi.stubGlobal(
+      'fetch',
+      async () =>
+        new Response(JSON.stringify({ message: 'API rate limit exceeded for 1.2.3.4' }), {
+          status: 403,
+          headers: { 'x-ratelimit-remaining': '0', 'x-ratelimit-reset': '1800000000' },
+        })
+    );
+
+    const prErr = await githubFetchPullRequestDetails('', 'org/repo', 661).catch((e) => e);
+    expect(prErr).toBeInstanceOf(GitHubRateLimitError);
+    expect((prErr as GitHubRateLimitError).resetAtMs).toBe(1_800_000_000_000);
+
+    const checksErr = await githubFetchCheckRuns('', 'org/repo', 'head-sha').catch((e) => e);
+    expect(checksErr).toBeInstanceOf(GitHubRateLimitError);
+    expect(checksErr).not.toBeInstanceOf(GitHubPermissionError);
+  });
+
+  it('validates v4 owner-only GitHub PR control operations and gates them consistently', () => {
+    const detailsOp = MachineGitHostControlOperationSchema.parse({
+      action: 'github-pr-get-details',
+      repoFullName: 'recall-org/Recall',
+      prNumber: 661,
+    });
+    expect(requiredGitHostControlVersion(detailsOp.action)).toBe(4);
+    expect(isMachineOwnerGitHubControlAction(detailsOp.action)).toBe(true);
+
+    const changesOp = MachineGitHostControlOperationSchema.parse({
+      action: 'github-pr-get-changes',
+      repoFullName: 'recall-org/Recall',
+      prNumber: 661,
+      baseRef: 'main',
+      headSha: 'abc123',
+      selection: { type: 'all' },
+    });
+    expect(requiredGitHostControlVersion(changesOp.action)).toBe(4);
+    expect(isMachineOwnerGitHubControlAction(changesOp.action)).toBe(true);
+
+    const fileOp = MachineGitHostControlOperationSchema.parse({
+      action: 'github-pr-get-file-content',
+      repoFullName: 'recall-org/Recall',
+      path: 'src/index.ts',
+      baseSha: 'base123',
+      headSha: 'head123',
+      status: 'modified',
+    });
+    expect(requiredGitHostControlVersion(fileOp.action)).toBe(4);
+    expect(isMachineOwnerGitHubControlAction(fileOp.action)).toBe(true);
+    expect(isMachineOwnerGitHubControlAction('list-gitlab-mrs')).toBe(false);
   });
 });

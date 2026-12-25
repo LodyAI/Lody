@@ -1,4 +1,8 @@
 use crate::commands::is_precondition_failed;
+use crate::deleted_session_purge::{
+    DeletedSessionPurger, extract_meta_delta_session_existence, extract_meta_ops_session_existence,
+    is_session_explicitly_deleted_in_rows,
+};
 use crate::error::map_client_err;
 use crate::event_bus::ClientEventBus;
 use crate::port::ClientEventKind;
@@ -6,6 +10,7 @@ use crate::rooms::{
     DEFAULT_REMOTE_ID, machine_flock_id, parse_session_id_from_doc_id, session_doc_id,
     workspace_flock_id,
 };
+use crate::session_sync::WorkspaceSessionCoordinator;
 use lody_mobile_projection::catalog::{
     StatusViewContext, merge_workspace_catalog_with_status_view,
 };
@@ -26,8 +31,8 @@ use loro_repo_client::{FlockStateDelta, Namespace, Observed, ReadMode, RepoClien
 use parking_lot::{Mutex, RwLock};
 use serde_json::Value;
 use std::collections::{BTreeMap, BTreeSet};
-use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Weak};
 use std::time::Duration;
 use tokio::sync::{Mutex as AsyncMutex, Notify, broadcast, watch};
 use tokio::task::JoinHandle;
@@ -542,6 +547,8 @@ pub(crate) struct WorkspaceCatalogCoordinator {
     recovery_wake: Arc<Notify>,
     change_tx: watch::Sender<u64>,
     meta_notify_tx: broadcast::Sender<WorkspaceId>,
+    deleted_purger: Arc<DeletedSessionPurger>,
+    session_coord: RwLock<Option<Weak<WorkspaceSessionCoordinator>>>,
     tasks: Mutex<Vec<JoinHandle<()>>>,
     machine_tasks: Mutex<BTreeMap<String, JoinHandle<()>>>,
 }
@@ -572,9 +579,27 @@ impl WorkspaceCatalogCoordinator {
             recovery_wake: Arc::new(Notify::new()),
             change_tx,
             meta_notify_tx,
+            deleted_purger: DeletedSessionPurger::new(),
+            session_coord: RwLock::new(None),
             tasks: Mutex::new(Vec::new()),
             machine_tasks: Mutex::new(BTreeMap::new()),
         })
+    }
+
+    pub(crate) fn set_session_coordinator(&self, coord: Weak<WorkspaceSessionCoordinator>) {
+        *self.session_coord.write() = Some(coord);
+    }
+
+    pub(crate) fn is_session_explicitly_deleted(&self, session_id: &str) -> bool {
+        let data = self.data.lock();
+        data.meta.is_ready() && is_session_explicitly_deleted_in_rows(&data.meta.rows, session_id)
+    }
+
+    fn reconcile_deleted_sessions_from_ready_meta(&self) {
+        let data = self.data.lock();
+        if data.meta.is_ready() {
+            self.deleted_purger.reconcile_baseline(&data.meta.rows);
+        }
     }
 
     fn namespace(&self) -> Namespace {
@@ -855,6 +880,7 @@ impl WorkspaceCatalogCoordinator {
             }
         };
         if applied {
+            self.reconcile_deleted_sessions_from_ready_meta();
             self.emit_presence_if_changed(presence_changed, false);
             self.reconcile_machine_observers();
             self.notify_meta_observers();
@@ -981,6 +1007,7 @@ impl WorkspaceCatalogCoordinator {
         if online_pull {
             self.remote_pulled.store(true, Ordering::Release);
         }
+        self.reconcile_deleted_sessions_from_ready_meta();
         self.notify_session_observers();
         self.notify_meta_observers();
         Ok(())
@@ -1012,6 +1039,24 @@ impl WorkspaceCatalogCoordinator {
                 value,
             ))
         })
+        .await
+    }
+
+    /// Publishes already-committed Meta operations (e.g. from `FlockBatchConditional`) into the
+    /// local `MetaRoomCache` and notifies catalog subscribers.
+    pub(crate) async fn publish_committed_meta_ops(
+        self: &Arc<Self>,
+        ops: Vec<FlockOp>,
+        room_tx_id: TxId,
+    ) -> PortResult<()> {
+        self.commit_and_publish_local(
+            None,
+            Some(CommittedMeta {
+                ops,
+                tx_id: room_tx_id,
+            }),
+            &[],
+        )
         .await
     }
 
@@ -1159,30 +1204,36 @@ impl WorkspaceCatalogCoordinator {
             },
         }
 
-        let step = {
+        let (step, scan_applied, deleted_ops, active_ops) = {
             let mut data = self.data.lock();
             let scan_applied = fallback_scan
                 .map(|scan| data.meta.apply_baseline_scan(scan))
                 .unwrap_or(false);
-            let (ops_applied, touches_today, touches_machine) = match committed_meta {
-                Some(committed) => {
-                    let applied = data
-                        .meta
-                        .apply_local_commit(&committed.ops, committed.tx_id)?;
-                    let today = applied
-                        && committed
-                            .ops
-                            .iter()
-                            .any(|op| flock_op_touches_prefix(op, "today-"));
-                    let machine = applied
-                        && committed
-                            .ops
-                            .iter()
-                            .any(|op| flock_op_touches_prefix(op, "machine-"));
-                    (applied, today, machine)
-                }
-                None => (false, false, false),
-            };
+            let (ops_applied, touches_today, touches_machine, deleted_ops, active_ops) =
+                match committed_meta {
+                    Some(committed) => {
+                        let applied = data
+                            .meta
+                            .apply_local_commit(&committed.ops, committed.tx_id)?;
+                        let today = applied
+                            && committed
+                                .ops
+                                .iter()
+                                .any(|op| flock_op_touches_prefix(op, "today-"));
+                        let machine = applied
+                            && committed
+                                .ops
+                                .iter()
+                                .any(|op| flock_op_touches_prefix(op, "machine-"));
+                        let (deleted, active) = if applied {
+                            extract_meta_ops_session_existence(&committed.ops)
+                        } else {
+                            (Vec::new(), Vec::new())
+                        };
+                        (applied, today, machine, deleted, active)
+                    }
+                    None => (false, false, false, Vec::new(), Vec::new()),
+                };
             for op in ws_ops {
                 match op {
                     FlockOp::Put { key, value } => {
@@ -1197,7 +1248,7 @@ impl WorkspaceCatalogCoordinator {
             let meta_changed = scan_applied || ops_applied;
             let notify_meta = scan_applied || touches_today;
             let reconcile_machines = scan_applied || touches_machine;
-            if data.meta.is_ready() {
+            let step = if data.meta.is_ready() {
                 LocalPublishStep::Ready(self.apply_publish_locked(
                     &mut data,
                     now_ms,
@@ -1212,8 +1263,19 @@ impl WorkspaceCatalogCoordinator {
                     notify_meta,
                     emit_presence,
                 }
-            }
+            };
+            (step, scan_applied, deleted_ops, active_ops)
         };
+
+        if !active_ops.is_empty() {
+            self.deleted_purger.cancel_resurrected(active_ops);
+        }
+        if scan_applied {
+            self.reconcile_deleted_sessions_from_ready_meta();
+        }
+        if !deleted_ops.is_empty() {
+            self.deleted_purger.enqueue_deleted(deleted_ops);
+        }
 
         match step {
             LocalPublishStep::Ready(plan) => {
@@ -1249,15 +1311,20 @@ impl WorkspaceCatalogCoordinator {
         )
         .await;
         let now_ms = self.clock.now_epoch_ms().as_u64();
-        let plan = {
+        let (plan, meta_applied) = {
             let mut data = self.data.lock();
             let meta_applied = data.meta.apply_baseline_scan(meta_scan);
             if let Ok(ws) = ws_scan {
                 data.workspace_rows = ws.rows;
                 data.workspace_synced = true;
             }
-            self.apply_publish_locked(&mut data, now_ms, meta_applied, meta_applied, true)?
+            let plan =
+                self.apply_publish_locked(&mut data, now_ms, meta_applied, meta_applied, true)?;
+            (plan, meta_applied)
         };
+        if meta_applied {
+            self.reconcile_deleted_sessions_from_ready_meta();
+        }
         self.finish_publish_unlocked(plan);
         Ok(())
     }
@@ -1654,6 +1721,29 @@ impl WorkspaceCatalogCoordinator {
             }
         }));
 
+        // 7. Bounded background purger for permanently deleted session rooms.
+        let purge_ns_coord = Arc::clone(self);
+        let purge_sess_coord = Arc::clone(self);
+        let purger = Arc::clone(&self.deleted_purger);
+        let purge_ws = self.workspace_id.clone();
+        let purge_repo = Arc::clone(&self.repo_client);
+        spawned.push(tokio::spawn(async move {
+            purger
+                .run_worker(
+                    purge_ws,
+                    purge_repo,
+                    move || purge_ns_coord.namespace(),
+                    move || {
+                        purge_sess_coord
+                            .session_coord
+                            .read()
+                            .as_ref()
+                            .and_then(Weak::upgrade)
+                    },
+                )
+                .await;
+        }));
+
         *self.tasks.lock() = spawned;
     }
 
@@ -1724,17 +1814,27 @@ impl WorkspaceCatalogCoordinator {
     }
 
     fn apply_meta_delta(&self, delta: FlockStateDelta) -> PortResult<bool> {
+        let (deleted_sessions, active_sessions) = extract_meta_delta_session_existence(&delta);
         let now_ms = self.clock.now_epoch_ms().as_u64();
-        let (applied, changed) = {
+        let (applied, is_ready, changed) = {
             let mut data = self.data.lock();
             let applied = data.meta.apply_delta(delta)?;
+            let is_ready = data.meta.is_ready();
             let changed = if applied {
                 data.recompute_presence(now_ms)
             } else {
                 None
             };
-            (applied, changed)
+            (applied, is_ready, changed)
         };
+        if applied {
+            if !active_sessions.is_empty() {
+                self.deleted_purger.cancel_resurrected(active_sessions);
+            }
+            if is_ready && !deleted_sessions.is_empty() {
+                self.deleted_purger.enqueue_deleted(deleted_sessions);
+            }
+        }
         if let Some(p) = changed {
             self.emit_presence_if_changed(Some(p), false);
         }
@@ -2022,967 +2122,5 @@ fn prompt_suggestions_payload(entries: &[(String, Value)]) -> Value {
 }
 
 #[cfg(test)]
-mod tests {
-    use std::sync::atomic::AtomicUsize;
-
-    use super::*;
-    use lody_ports::VirtualClock;
-    use loro_repo_client::loro_repo_types::{
-        ClientEnvelope, ClientRequest, FlockEntry, FlockReadPage, FlockStateEntry, RpcResult,
-        ServerMessage, TxId, decode_json_body, encode_length_prefixed,
-    };
-    use loro_repo_client::{ClientOptions, FramedStreamTransport, NamespaceConfig, RepoClient};
-    use tokio::io::{AsyncReadExt, AsyncWriteExt, duplex};
-
-    #[tokio::test]
-    async fn attach_workspace_rebinds_coordinator_to_promoted_namespace_on_online_upgrade() {
-        let (client_io, server_io) = duplex(256 * 1024);
-        let saw_remote_sync = Arc::new(AtomicBool::new(false));
-        let saw_remote_sync_srv = Arc::clone(&saw_remote_sync);
-        let srv_task = tokio::spawn(async move {
-            let (mut reader, mut writer) = tokio::io::split(server_io);
-            let mut len_buf = [0u8; 4];
-            while reader.read_exact(&mut len_buf).await.is_ok() {
-                let len = u32::from_be_bytes(len_buf) as usize;
-                let mut payload = vec![0u8; len];
-                if reader.read_exact(&mut payload).await.is_err() {
-                    break;
-                }
-                let Ok(env) = decode_json_body::<ClientEnvelope>(&payload) else {
-                    continue;
-                };
-                let data = match env.request {
-                    ClientRequest::SyncRooms { remote_id, .. } => {
-                        if remote_id.as_deref() == Some(DEFAULT_REMOTE_ID) {
-                            saw_remote_sync_srv.store(true, Ordering::SeqCst);
-                        }
-                        RpcResult::SyncReport {
-                            tx_id: TxId(0),
-                            pushed_frames: 0,
-                            pulled_frames: 0,
-                            blocked_rooms: 0,
-                            receiving_held: false,
-                        }
-                    }
-                    ClientRequest::FlockScan { .. } => RpcResult::FlockEntries {
-                        tx_id: TxId(0),
-                        room_tx_id: TxId(0),
-                        entries: Vec::new(),
-                    },
-                    ClientRequest::FlockScanPage { .. } => RpcResult::FlockPage {
-                        tx_id: TxId(0),
-                        room_tx_id: TxId(0),
-                        page: FlockReadPage {
-                            entries: Vec::new(),
-                            cursor: None,
-                            eof: true,
-                            examined_rows: 0,
-                            examined_bytes: 0,
-                        },
-                    },
-                    ClientRequest::GetRemoteStatus { .. } => RpcResult::RemoteStatusSnapshot {
-                        statuses: Vec::new(),
-                    },
-                    _ => RpcResult::Ack {
-                        tx_id: TxId(0),
-                        room_tx_id: TxId(0),
-                        receiving_held: false,
-                    },
-                };
-                let msg = ServerMessage::Ok {
-                    req_id: env.req_id,
-                    data,
-                };
-                if let Ok(frame) = encode_length_prefixed(&msg) {
-                    drop(writer.write_all(&frame).await);
-                }
-            }
-        });
-
-        let repo_client = RepoClient::new(
-            Box::new(FramedStreamTransport::new(client_io)),
-            ClientOptions::default(),
-        );
-        let clock: Arc<dyn ClockPort> = Arc::new(VirtualClock::new(1_000));
-        let bus = Arc::new(ClientEventBus::new(Arc::clone(&clock), 16));
-        let hub = CatalogSyncHub::new(Arc::clone(&repo_client), clock, bus);
-        let ws = WorkspaceId("ws-promote-cat".to_string());
-
-        let offline_ns = repo_client.namespace(
-            &ws.0,
-            NamespaceConfig {
-                remote_id: None,
-                ..NamespaceConfig::default()
-            },
-        );
-        let coord = hub.attach_workspace(&ws, offline_ns, false);
-        coord.ensure_snapshot(true).await.expect("offline snapshot");
-        assert!(!saw_remote_sync.load(Ordering::SeqCst));
-
-        let promoted_ns = repo_client.namespace(
-            &ws.0,
-            NamespaceConfig {
-                remote_id: Some(DEFAULT_REMOTE_ID.to_string()),
-                ..NamespaceConfig::default()
-            },
-        );
-        let promoted_coord = hub.attach_workspace(&ws, promoted_ns, true);
-        assert!(Arc::ptr_eq(&coord, &promoted_coord));
-        promoted_coord
-            .ensure_snapshot(true)
-            .await
-            .expect("promoted online snapshot");
-        assert!(
-            saw_remote_sync.load(Ordering::SeqCst),
-            "promoted coordinator must switch to promoted_ns and sync remote"
-        );
-
-        hub.stop_all();
-        srv_task.abort();
-    }
-
-    #[test]
-    fn meta_room_cache_enforces_monotonic_tx_id_and_reset_baseline() {
-        use crate::rooms::{flock_delete, flock_key, wire_value_from_json};
-        use lody_mobile_projection::doc_fields_from_meta;
-        use loro_repo_client::loro_repo_types::repo_meta::set_doc_meta_field;
-        use serde_json::json;
-
-        let w = |v: Value| wire_value_from_json(&v).expect("wire");
-        let delta = |tx: u64, val: Value| FlockStateDelta {
-            tx_id: TxId(tx),
-            room_tx_id: TxId(tx),
-            entries: vec![FlockStateEntry {
-                key: flock_key(&["m", "session-s1", "title"]),
-                value: w(val),
-                deleted: false,
-            }],
-            origin: None,
-        };
-        let mut rows = BTreeMap::new();
-        for (k, v) in [
-            (vec![json!("e"), json!("session-s1")], json!(true)),
-            (
-                vec![json!("m"), json!("session-s1"), json!("title")],
-                json!("Initial"),
-            ),
-        ] {
-            rows.insert(canonical_flock_key(&k).expect("canon"), (k, v));
-        }
-
-        let mut cache = MetaRoomCache::default();
-        assert!(!cache.is_ready() && cache.cas_seed().is_none());
-        assert!(cache.apply_baseline_scan(FlockScanSnapshot {
-            room_tx_id: TxId(5),
-            rows
-        }));
-        assert_eq!(cache.cas_seed().expect("ready").0, TxId(5));
-
-        assert!(!cache.apply_delta(delta(5, json!("Dup"))).expect("dup"));
-        assert!(!cache.apply_delta(delta(4, json!("Old"))).expect("old"));
-        assert!(
-            cache
-                .apply_delta(delta(7, json!("Remote Newer")))
-                .expect("new")
-        );
-
-        let stale_put = set_doc_meta_field("session-s1", "title", w(json!("Stale Local")));
-        assert!(
-            !cache
-                .apply_local_commit(&[stale_put], TxId(6))
-                .expect("stale")
-        );
-        let (tx, seed_rows) = cache.cas_seed().expect("seed");
-        assert_eq!(tx, TxId(7));
-        assert_eq!(
-            doc_fields_from_meta(&seed_rows, "session-s1").get("title"),
-            Some(&json!("Remote Newer"))
-        );
-
-        assert!(
-            cache
-                .apply_local_commit(&[flock_delete(&["m", "session-s1", "title"])], TxId(8))
-                .expect("del")
-        );
-        let (tx_del, rows_del) = cache.cas_seed().expect("after del");
-        assert_eq!(tx_del, TxId(8));
-        assert_eq!(
-            doc_fields_from_meta(&rows_del, "session-s1").get("title"),
-            None
-        );
-
-        cache.reset_baseline();
-        assert!(
-            !cache.is_ready() && cache.cas_seed().is_none() && !cache.rows.is_empty(),
-            "reset_baseline must drop TxId while retaining cached rows"
-        );
-        // Deltas after a gap/reset update visible rows for browsing without promoting
-        // an unready cache to CAS-ready, even if a stale baseline scan arrives afterward.
-        assert!(
-            cache
-                .apply_delta(delta(9, json!("After Gap")))
-                .expect("delta after reset")
-        );
-        assert!(cache.cas_seed().is_none());
-        let stale_pk = vec![json!("e"), json!("session-stale-scan")];
-        assert!(!cache.apply_baseline_scan(FlockScanSnapshot {
-            room_tx_id: TxId(8),
-            rows: BTreeMap::from([(
-                canonical_flock_key(&stale_pk).expect("canon"),
-                (stale_pk, json!(true)),
-            )]),
-        }));
-        assert!(cache.cas_seed().is_none());
-
-        let pk = vec![json!("e"), json!("session-promoted")];
-        let promoted_rows =
-            BTreeMap::from([(canonical_flock_key(&pk).expect("canon"), (pk, json!(true)))]);
-        assert!(cache.apply_baseline_scan(FlockScanSnapshot {
-            room_tx_id: TxId(10),
-            rows: promoted_rows,
-        }));
-        assert_eq!(cache.cas_seed().expect("promoted").0, TxId(10));
-    }
-
-    struct MockRooms {
-        meta_tx: TxId,
-        meta: BTreeMap<String, FlockStateEntry>,
-        ws: BTreeMap<String, FlockStateEntry>,
-        meta_sub_id: Option<u64>,
-    }
-
-    impl MockRooms {
-        fn put(map: &mut BTreeMap<String, FlockStateEntry>, parts: &[&str], v: Value) {
-            let entry = Self::entry(parts, &v);
-            map.insert(
-                serde_json::to_string(&crate::rooms::flock_key(parts)).expect("k"),
-                entry,
-            );
-        }
-
-        fn entry(parts: &[&str], v: &Value) -> FlockStateEntry {
-            FlockStateEntry {
-                key: crate::rooms::flock_key(parts),
-                value: crate::rooms::wire_value_from_json(v).expect("wire"),
-                deleted: false,
-            }
-        }
-    }
-
-    struct MockMetaHarness {
-        srv_state: Arc<Mutex<MockRooms>>,
-        allow_next_load_baseline: Arc<AtomicBool>,
-        fail_meta_scans: Arc<AtomicBool>,
-        meta_scans: Arc<AtomicUsize>,
-        push_tx: tokio::sync::mpsc::UnboundedSender<ServerMessage>,
-        vclock: Arc<VirtualClock>,
-        bus: Arc<ClientEventBus>,
-        coord: Arc<WorkspaceCatalogCoordinator>,
-        meta_rx: broadcast::Receiver<WorkspaceId>,
-        srv_task: JoinHandle<()>,
-    }
-
-    impl MockMetaHarness {
-        async fn start(ws_id: &str, init_fn: impl FnOnce(&mut MockRooms)) -> Self {
-            use loro_repo_client::loro_repo_types::{RepoError, UpdateOrigin};
-            use serde_json::json;
-
-            let mut init = MockRooms {
-                meta_tx: TxId(5),
-                meta: BTreeMap::new(),
-                ws: BTreeMap::new(),
-                meta_sub_id: None,
-            };
-            init_fn(&mut init);
-            let srv_state = Arc::new(Mutex::new(init));
-            let allow_next_load_baseline = Arc::new(AtomicBool::new(false));
-            let fail_meta_scans = Arc::new(AtomicBool::new(false));
-            let meta_scans = Arc::new(AtomicUsize::new(0));
-            let (push_tx, mut push_rx) = tokio::sync::mpsc::unbounded_channel::<ServerMessage>();
-            let (client_io, server_io) = duplex(256 * 1024);
-            let (st_srv, allow_srv, fail_srv, scans_srv) = (
-                Arc::clone(&srv_state),
-                Arc::clone(&allow_next_load_baseline),
-                Arc::clone(&fail_meta_scans),
-                Arc::clone(&meta_scans),
-            );
-            let apply_ops = |map: &mut BTreeMap<String, FlockStateEntry>, ops: &[FlockOp]| {
-                for op in ops {
-                    match op {
-                        FlockOp::Put { key, value } => {
-                            map.insert(
-                                serde_json::to_string(key).expect("k"),
-                                FlockStateEntry {
-                                    key: key.clone(),
-                                    value: value.clone(),
-                                    deleted: false,
-                                },
-                            );
-                        }
-                        FlockOp::Delete { key } => {
-                            map.remove(&serde_json::to_string(key).expect("k"));
-                        }
-                    }
-                }
-            };
-            let w = |v: &Value| crate::rooms::wire_value_from_json(v).expect("wire");
-            let srv_task = tokio::spawn(async move {
-                let (mut reader, mut writer) = tokio::io::split(server_io);
-                let mut next_sub = 1u64;
-                let mut len_buf = [0u8; 4];
-                loop {
-                    tokio::select! {
-                        biased;
-                        Some(extra) = push_rx.recv() => {
-                            if let Ok(f) = encode_length_prefixed(&extra) { drop(writer.write_all(&f).await); }
-                        }
-                        read = reader.read_exact(&mut len_buf) => {
-                            if read.is_err() { break; }
-                            let mut payload = vec![0u8; u32::from_be_bytes(len_buf) as usize];
-                            if reader.read_exact(&mut payload).await.is_err() { break; }
-                            let Ok(env) = decode_json_body::<ClientEnvelope>(&payload) else { continue; };
-                            let mut extras = Vec::new();
-                            let msg = match env.request {
-                                ClientRequest::FlockSubscribeChanges { room, .. } => {
-                                    let sub_id = next_sub;
-                                    next_sub += 1;
-                                    let mut st = st_srv.lock();
-                                    let head = if room == RoomKey::meta() {
-                                        let is_initial = st.meta_sub_id.is_none();
-                                        st.meta_sub_id = Some(sub_id);
-                                        let from = st.meta_tx;
-                                        if is_initial {
-                                            st.meta_tx = TxId(from.0 + 1);
-                                            extras.push(ServerMessage::FlockChanges {
-                                                sub_id, from_room_tx_id: from, tx_id: st.meta_tx,
-                                                room_tx_id: st.meta_tx, changes: w(&json!([])),
-                                                gap: false, origin: UpdateOrigin::Local,
-                                            });
-                                        }
-                                        from
-                                    } else { TxId(1) };
-                                    ServerMessage::Ok { req_id: env.req_id, data: RpcResult::Subscribed {
-                                        sub_id, tx_id: head, room_tx_id: head, snapshot: w(&json!(null)),
-                                    }}
-                                }
-                                ClientRequest::EphemeralSubscribe { .. } => {
-                                    let sub_id = next_sub;
-                                    next_sub += 1;
-                                    ServerMessage::Ok { req_id: env.req_id, data: RpcResult::EphemeralSubscribed { sub_id, entries: Vec::new() } }
-                                }
-                                ClientRequest::EphemeralRead { .. } => ServerMessage::Ok {
-                                    req_id: env.req_id, data: RpcResult::EphemeralSnapshot { entries: Vec::new() },
-                                },
-                                ClientRequest::FlockScan { room, .. } => {
-                                    let st = st_srv.lock();
-                                    let (tx, map) = if room == RoomKey::meta() { (st.meta_tx, &st.meta) } else { (TxId(2), &st.ws) };
-                                    let entries = map.values().map(|e| FlockEntry { key: e.key.clone(), value: e.value.clone() }).collect();
-                                    ServerMessage::Ok { req_id: env.req_id, data: RpcResult::FlockEntries { tx_id: tx, room_tx_id: tx, entries } }
-                                }
-                                ClientRequest::FlockScanPage { room, .. } => {
-                                    let should_fail = room == RoomKey::meta()
-                                        && !allow_srv.swap(false, Ordering::SeqCst)
-                                        && fail_srv.load(Ordering::SeqCst);
-                                    if should_fail {
-                                        ServerMessage::Err { req_id: env.req_id, error: RepoError::Storage("injected scan failure".into()) }
-                                    } else {
-                                        let st = st_srv.lock();
-                                        let (tx, entries) = if room == RoomKey::meta() {
-                                            scans_srv.fetch_add(1, Ordering::SeqCst);
-                                            (st.meta_tx, st.meta.values().cloned().collect::<Vec<_>>())
-                                        } else {
-                                            (TxId(2), st.ws.values().cloned().collect::<Vec<_>>())
-                                        };
-                                        ServerMessage::Ok { req_id: env.req_id, data: RpcResult::FlockPage {
-                                            tx_id: tx, room_tx_id: tx,
-                                            page: FlockReadPage { examined_rows: entries.len(), examined_bytes: 0, entries, cursor: None, eof: true },
-                                        }}
-                                    }
-                                }
-                                ClientRequest::FlockBatch { room, ops, precondition, .. } => {
-                                    let mut st = st_srv.lock();
-                                    if room == RoomKey::meta() {
-                                        if let Some(WritePrecondition::Cas { expected_room_tx_id }) = precondition
-                                            && expected_room_tx_id != st.meta_tx
-                                        {
-                                            ServerMessage::Err { req_id: env.req_id, error: RepoError::PreconditionFailed { expected: expected_room_tx_id, actual: st.meta_tx } }
-                                        } else {
-                                            apply_ops(&mut st.meta, &ops);
-                                            st.meta_tx = TxId(st.meta_tx.0 + 1);
-                                            ServerMessage::Ok { req_id: env.req_id, data: RpcResult::Ack { tx_id: st.meta_tx, room_tx_id: st.meta_tx, receiving_held: false } }
-                                        }
-                                    } else {
-                                        apply_ops(&mut st.ws, &ops);
-                                        ServerMessage::Ok { req_id: env.req_id, data: RpcResult::Ack { tx_id: TxId(3), room_tx_id: TxId(3), receiving_held: false } }
-                                    }
-                                }
-                                _ => ServerMessage::Ok { req_id: env.req_id, data: RpcResult::Ack { tx_id: TxId(1), room_tx_id: TxId(1), receiving_held: false } },
-                            };
-                            for m in std::iter::once(msg).chain(extras) {
-                                if let Ok(f) = encode_length_prefixed(&m) { drop(writer.write_all(&f).await); }
-                            }
-                        }
-                    }
-                }
-            });
-
-            let repo_client = RepoClient::new(
-                Box::new(FramedStreamTransport::new(client_io)),
-                ClientOptions::default(),
-            );
-            let vclock = Arc::new(VirtualClock::new(2_000));
-            let clock: Arc<dyn ClockPort> = Arc::clone(&vclock) as Arc<dyn ClockPort>;
-            let bus = Arc::new(ClientEventBus::new(Arc::clone(&clock), 64));
-            let ws = WorkspaceId(ws_id.to_string());
-            let ns = repo_client.namespace(
-                &ws.0,
-                NamespaceConfig {
-                    remote_id: None,
-                    ..NamespaceConfig::default()
-                },
-            );
-            let (meta_notify_tx, mut meta_rx) = broadcast::channel(16);
-            let coord = WorkspaceCatalogCoordinator::new(
-                ws,
-                ns,
-                repo_client,
-                clock,
-                Arc::clone(&bus),
-                Arc::new(Mutex::new(1)),
-                meta_notify_tx,
-            );
-            coord.request_catalog(false).await.expect("initial catalog");
-            coord.start(false);
-            tokio::time::timeout(Duration::from_secs(5), async {
-                while coord
-                    .data
-                    .lock()
-                    .meta
-                    .cas_seed()
-                    .is_none_or(|(tx, _)| tx < TxId(6))
-                {
-                    drop(meta_rx.recv().await);
-                }
-            })
-            .await
-            .expect("meta_obs settle");
-
-            Self {
-                srv_state,
-                allow_next_load_baseline,
-                fail_meta_scans,
-                meta_scans,
-                push_tx,
-                vclock,
-                bus,
-                coord,
-                meta_rx,
-                srv_task,
-            }
-        }
-
-        async fn await_runtime_event(
-            bus_rx: &mut broadcast::Receiver<crate::port::ClientEvent>,
-            mut pred: impl FnMut(&str) -> bool,
-            msg: &str,
-        ) {
-            tokio::time::timeout(Duration::from_secs(5), async {
-                loop {
-                    if let Ok(ev) = bus_rx.recv().await
-                        && let ClientEventKind::Runtime { event_json } = ev.kind
-                        && pred(&event_json)
-                    {
-                        break;
-                    }
-                }
-            })
-            .await
-            .expect(msg);
-        }
-
-        fn push_delta(
-            &self,
-            sub_id: u64,
-            from: u64,
-            to: u64,
-            parts: &[&str],
-            val: Value,
-            origin: loro_repo_client::loro_repo_types::UpdateOrigin,
-        ) {
-            let changes = crate::rooms::wire_value_from_json(
-                &serde_json::to_value(vec![MockRooms::entry(parts, &val)]).expect("json"),
-            )
-            .expect("wire");
-            self.push_tx
-                .send(ServerMessage::FlockChanges {
-                    sub_id,
-                    from_room_tx_id: TxId(from),
-                    tx_id: TxId(to),
-                    room_tx_id: TxId(to),
-                    changes,
-                    gap: false,
-                    origin,
-                })
-                .expect("push delta");
-        }
-
-        fn shutdown(self) {
-            self.coord.abort_all();
-            self.srv_task.abort();
-        }
-    }
-
-    #[tokio::test]
-    async fn mutate_catalog_cas_verifies_retries_and_avoids_spurious_scans() {
-        use crate::rooms::{flock_delete, flock_put, wire_value_from_json};
-        use lody_mobile_projection::{doc_fields_from_meta, session_present};
-        use loro_repo_client::loro_repo_types::UpdateOrigin;
-        use loro_repo_client::loro_repo_types::repo_meta::set_doc_meta_field;
-        use serde_json::json;
-
-        let w = |v: &Value| wire_value_from_json(v).expect("wire");
-        let mut h = MockMetaHarness::start("ws-cas-unit", |st| {
-            MockRooms::put(&mut st.meta, &["e", "session-s1"], json!(true));
-            MockRooms::put(&mut st.meta, &["m", "session-s1", "title"], json!("Init"));
-            MockRooms::put(
-                &mut st.ws,
-                &["pinSection", "sec-1"],
-                json!({ "id": "sec-1", "name": "Old", "orderKey": "a0" }),
-            );
-        })
-        .await;
-
-        let mut event_rx = h.bus.subscribe();
-        while h.meta_rx.try_recv().is_ok() {}
-        h.meta_scans.store(0, Ordering::SeqCst);
-
-        // (a) Warm-cache meta_only, ws_only, and meta+ws: 0 Meta scans, immediate delta, no meta_notify_tx.
-        h.coord
-            .mutate_meta_cas("metaOnly", |_| {
-                Ok((
-                    vec![set_doc_meta_field(
-                        "session-s1",
-                        "title",
-                        w(&json!("Warm Title")),
-                    )],
-                    (),
-                ))
-            })
-            .await
-            .expect("meta_only");
-        h.coord
-            .mutate_catalog_cas("wsOnly", |_| {
-                Ok((
-                    CatalogMutationOps {
-                        meta_ops: Vec::new(),
-                        ws_ops: vec![
-                            flock_put(
-                                &["pinSection", "sec-2"],
-                                &json!({ "id": "sec-2", "name": "Sec2", "orderKey": "a1" }),
-                            )
-                            .expect("put"),
-                        ],
-                    },
-                    (),
-                ))
-            })
-            .await
-            .expect("ws_only");
-        h.coord
-            .mutate_catalog_cas("metaAndWs", |_| {
-                Ok((
-                    CatalogMutationOps {
-                        meta_ops: vec![set_doc_meta_field(
-                            "session-s1",
-                            "pinSectionId",
-                            w(&json!("sec-2")),
-                        )],
-                        ws_ops: vec![flock_delete(&["pinSection", "sec-1"])],
-                    },
-                    (),
-                ))
-            })
-            .await
-            .expect("meta+ws");
-        assert_eq!(h.meta_scans.load(Ordering::SeqCst), 0);
-        assert!(
-            h.meta_rx.try_recv().is_err(),
-            "non-today edits must not notify meta_notify_tx"
-        );
-        let mut deltas = Vec::new();
-        while let Ok(ev) = event_rx.try_recv() {
-            if let ClientEventKind::Runtime { event_json } = ev.kind {
-                deltas.push(event_json);
-            }
-        }
-        assert!(
-            deltas.iter().any(|j| j.contains("Warm Title"))
-                && deltas.iter().any(|j| j.contains("Sec2"))
-        );
-
-        // (b) Lagging-cache NotFound triggers 1 verification scan.
-        {
-            let mut st = h.srv_state.lock();
-            MockRooms::put(&mut st.meta, &["e", "session-s2"], json!(true));
-            MockRooms::put(
-                &mut st.meta,
-                &["m", "session-s2", "title"],
-                json!("Unseen S2"),
-            );
-            st.meta_tx = TxId(st.meta_tx.0 + 1);
-        }
-        h.coord
-            .mutate_meta_cas("verify", |rows| {
-                if !session_present(rows, "session-s2") {
-                    return Err(PortError::new(PortErrorKind::NotFound, "missing"));
-                }
-                Ok((
-                    vec![set_doc_meta_field(
-                        "session-s2",
-                        "title",
-                        w(&json!("Verified S2")),
-                    )],
-                    (),
-                ))
-            })
-            .await
-            .expect("verify scan");
-        assert_eq!(h.meta_scans.load(Ordering::SeqCst), 1);
-        assert!(h.meta_rx.try_recv().is_ok());
-        while h.meta_rx.try_recv().is_ok() {}
-        h.meta_scans.store(0, Ordering::SeqCst);
-
-        // (c) CAS PreconditionFailed -> 1 fallback scan, absorbs remote row, fires meta_notify_tx, deduplicates echo.
-        let sub_id = {
-            let mut st = h.srv_state.lock();
-            MockRooms::put(&mut st.meta, &["e", "session-s3"], json!(true));
-            MockRooms::put(
-                &mut st.meta,
-                &["m", "session-s3", "title"],
-                json!("Remote S3"),
-            );
-            st.meta_tx = TxId(st.meta_tx.0 + 1);
-            st.meta_sub_id.expect("sub id")
-        };
-        h.coord
-            .mutate_meta_cas("retry", |_| {
-                Ok((
-                    vec![set_doc_meta_field(
-                        "session-s1",
-                        "title",
-                        w(&json!("After Retry")),
-                    )],
-                    (),
-                ))
-            })
-            .await
-            .expect("cas retry");
-        assert_eq!(h.meta_scans.load(Ordering::SeqCst), 1);
-        assert!(h.meta_rx.try_recv().is_ok());
-        assert_eq!(
-            h.coord.data.lock().meta.cas_seed().expect("seed").0,
-            TxId(12)
-        );
-
-        h.push_delta(
-            sub_id,
-            6,
-            12,
-            &["m", "session-s1", "title"],
-            json!("Echoed Clobber"),
-            UpdateOrigin::Local,
-        );
-        h.push_delta(
-            sub_id,
-            12,
-            13,
-            &["m", "session-s4", "title"],
-            json!("Sentinel S4"),
-            UpdateOrigin::Remote,
-        );
-        tokio::time::timeout(Duration::from_secs(5), async {
-            while h
-                .coord
-                .data
-                .lock()
-                .meta
-                .cas_seed()
-                .is_none_or(|(tx, _)| tx < TxId(13))
-            {
-                drop(h.meta_rx.recv().await);
-            }
-        })
-        .await
-        .expect("sentinel settle");
-        let final_snap = h.coord.snapshot();
-        assert_eq!(
-            doc_fields_from_meta(&final_snap.meta_rows, "session-s1").get("title"),
-            Some(&json!("After Retry"))
-        );
-        assert_eq!(
-            doc_fields_from_meta(&final_snap.meta_rows, "session-s3").get("title"),
-            Some(&json!("Remote S3"))
-        );
-
-        h.shutdown();
-    }
-
-    #[tokio::test]
-    async fn meta_obs_gap_and_snapshot_error_invalidate_cas_seed_so_mutations_rescan() {
-        use crate::rooms::wire_value_from_json;
-        use lody_mobile_projection::{doc_fields_from_meta, lifecycle_session_ids};
-        use loro_repo_client::loro_repo_types::UpdateOrigin;
-        use loro_repo_client::loro_repo_types::repo_meta::set_doc_meta_field;
-        use serde_json::json;
-
-        let w = |v: &Value| wire_value_from_json(v).expect("wire");
-        let mut h = MockMetaHarness::start("ws-gap-unit", |st| {
-            MockRooms::put(&mut st.meta, &["e", "session-s1"], json!(true));
-            MockRooms::put(&mut st.meta, &["m", "session-s1", "lastReadAt"], json!(100));
-        })
-        .await;
-
-        let sub_id = {
-            let mut st = h.srv_state.lock();
-            MockRooms::put(&mut st.meta, &["m", "session-s1", "lastReadAt"], json!(300));
-            MockRooms::put(&mut st.meta, &["e", "session-tab"], json!(true));
-            MockRooms::put(&mut st.meta, &["m", "session-tab", "id"], json!("tab"));
-            MockRooms::put(
-                &mut st.meta,
-                &["m", "session-tab", "parentSessionId"],
-                json!("s1"),
-            );
-            st.meta_tx = TxId(10);
-            st.meta_sub_id.expect("sub id")
-        };
-        let mut bus_rx = h.bus.subscribe();
-        h.allow_next_load_baseline.store(true, Ordering::SeqCst);
-        h.fail_meta_scans.store(true, Ordering::SeqCst);
-        h.push_tx
-            .send(ServerMessage::FlockChanges {
-                sub_id,
-                from_room_tx_id: TxId(7),
-                tx_id: TxId(10),
-                room_tx_id: TxId(10),
-                changes: w(&json!([])),
-                gap: true,
-                origin: UpdateOrigin::Remote,
-            })
-            .expect("push gap");
-        MockMetaHarness::await_runtime_event(
-            &mut bus_rx,
-            |j| j.contains("\"syncError\"") && j.contains("\"meta\""),
-            "meta sync error emitted",
-        )
-        .await;
-        assert!(
-            h.coord.data.lock().meta.cas_seed().is_none(),
-            "scan failure must keep cache unready for CAS"
-        );
-        assert!(!h.coord.snapshot().meta_rows.is_empty());
-
-        let (resub_id, prev_tx) = {
-            let mut st = h.srv_state.lock();
-            let prev = st.meta_tx;
-            st.meta_tx = TxId(prev.0 + 1);
-            (st.meta_sub_id.expect("resub id"), prev)
-        };
-        h.push_delta(
-            resub_id,
-            prev_tx.0,
-            prev_tx.0 + 1,
-            &["m", "session-s1", "title"],
-            json!("Browsing Update"),
-            UpdateOrigin::Remote,
-        );
-        tokio::time::timeout(Duration::from_secs(5), async {
-            while h.coord.data.lock().meta.tx_id() != Some(TxId(prev_tx.0 + 1)) {
-                drop(h.meta_rx.recv().await);
-            }
-        })
-        .await
-        .expect("delta observed");
-        assert!(
-            h.coord.data.lock().meta.cas_seed().is_none(),
-            "delta after failed scan must not promote CAS readiness"
-        );
-
-        h.fail_meta_scans.store(false, Ordering::SeqCst);
-        h.meta_scans.store(0, Ordering::SeqCst);
-        let regressed = h
-            .coord
-            .mutate_meta_cas("markReadNoRegress", |rows| {
-                let cur = doc_fields_from_meta(rows, "session-s1")
-                    .get("lastReadAt")
-                    .and_then(Value::as_i64)
-                    .unwrap_or(0);
-                if cur >= 200 {
-                    Ok((Vec::new(), false))
-                } else {
-                    Ok((
-                        vec![set_doc_meta_field(
-                            "session-s1",
-                            "lastReadAt",
-                            w(&json!(200)),
-                        )],
-                        true,
-                    ))
-                }
-            })
-            .await
-            .expect("mark read");
-        assert!(
-            !regressed,
-            "rescan saw authoritative lastReadAt=300 and refused regression to 200"
-        );
-        assert!(h.meta_scans.load(Ordering::SeqCst) >= 1);
-        assert!(
-            h.coord.data.lock().meta.cas_seed().is_some(),
-            "no-op CAS rescan must restore Meta baseline readiness"
-        );
-
-        let archived_ids = h
-            .coord
-            .mutate_meta_cas("archiveWithRescannedChild", |rows| {
-                let ids = lifecycle_session_ids(rows, "s1");
-                let ops = ids
-                    .iter()
-                    .map(|id| {
-                        set_doc_meta_field(
-                            crate::rooms::session_doc_id(&SessionId(id.clone())),
-                            "isArchived",
-                            w(&json!(true)),
-                        )
-                    })
-                    .collect();
-                Ok((ops, ids))
-            })
-            .await
-            .expect("archive");
-        assert_eq!(archived_ids, vec!["s1".to_string(), "tab".to_string()]);
-
-        h.shutdown();
-    }
-
-    #[tokio::test]
-    async fn meta_obs_recovers_baseline_and_publishes_after_rescan_failure() {
-        use crate::rooms::wire_value_from_json;
-        use lody_mobile_projection::doc_fields_from_meta;
-        use loro_repo_client::loro_repo_types::UpdateOrigin;
-        use serde_json::json;
-
-        let w = |v: &Value| wire_value_from_json(v).expect("wire");
-        let mut h = MockMetaHarness::start("ws-auto-recover", |st| {
-            MockRooms::put(&mut st.meta, &["e", "session-s1"], json!(true));
-            MockRooms::put(&mut st.meta, &["m", "session-s1", "id"], json!("s1"));
-            MockRooms::put(&mut st.meta, &["m", "session-s1", "title"], json!("Init"));
-        })
-        .await;
-        let mut bus_rx = h.bus.subscribe();
-        assert_eq!(
-            doc_fields_from_meta(&h.coord.snapshot().meta_rows, "session-s1").get("title"),
-            Some(&json!("Init"))
-        );
-
-        let sub_id = {
-            let mut st = h.srv_state.lock();
-            st.meta_tx = TxId(10);
-            st.meta_sub_id.expect("sub id")
-        };
-        h.allow_next_load_baseline.store(true, Ordering::SeqCst);
-        h.fail_meta_scans.store(true, Ordering::SeqCst);
-        h.push_tx
-            .send(ServerMessage::FlockChanges {
-                sub_id,
-                from_room_tx_id: TxId(7),
-                tx_id: TxId(10),
-                room_tx_id: TxId(10),
-                changes: w(&json!([])),
-                gap: true,
-                origin: UpdateOrigin::Remote,
-            })
-            .expect("push gap");
-        MockMetaHarness::await_runtime_event(
-            &mut bus_rx,
-            |j| j.contains("\"syncError\"") && j.contains("\"meta\""),
-            "initial scan error emitted",
-        )
-        .await;
-        assert!(h.coord.data.lock().meta.cas_seed().is_none());
-
-        let (resub_id, prev_tx) = {
-            let mut st = h.srv_state.lock();
-            MockRooms::put(
-                &mut st.meta,
-                &["m", "session-s1", "title"],
-                json!("Browsing Update"),
-            );
-            let prev = st.meta_tx;
-            st.meta_tx = TxId(prev.0 + 1);
-            (st.meta_sub_id.expect("resub id"), prev)
-        };
-        h.push_delta(
-            resub_id,
-            prev_tx.0,
-            prev_tx.0 + 1,
-            &["m", "session-s1", "title"],
-            json!("Browsing Update"),
-            UpdateOrigin::Remote,
-        );
-        tokio::time::timeout(Duration::from_secs(5), async {
-            while h.coord.data.lock().meta.tx_id() != Some(TxId(prev_tx.0 + 1)) {
-                drop(h.meta_rx.recv().await);
-            }
-        })
-        .await
-        .expect("browsing delta applied");
-        assert_eq!(
-            doc_fields_from_meta(&h.coord.snapshot().meta_rows, "session-s1").get("title"),
-            Some(&json!("Browsing Update"))
-        );
-        assert!(h.coord.data.lock().meta.cas_seed().is_none());
-        while let Ok(ev) = bus_rx.try_recv() {
-            if let ClientEventKind::Runtime { event_json } = ev.kind {
-                assert!(
-                    !event_json.contains("Browsing Update"),
-                    "Unready cache must not publish incremental updates before baseline recovery"
-                );
-            }
-        }
-
-        h.coord.recovery_wake.notify_one();
-        MockMetaHarness::await_runtime_event(
-            &mut bus_rx,
-            |j| j.contains("\"syncError\"") && j.contains("\"meta\""),
-            "first backoff retry failed as injected",
-        )
-        .await;
-        assert!(h.coord.data.lock().meta.cas_seed().is_none());
-
-        h.vclock.advance_ms(600);
-        h.fail_meta_scans.store(false, Ordering::SeqCst);
-        h.coord.recovery_wake.notify_one();
-        tokio::time::timeout(Duration::from_secs(5), async {
-            while h.coord.data.lock().meta.cas_seed().is_none() {
-                drop(h.meta_rx.recv().await);
-            }
-        })
-        .await
-        .expect("background recovery restored Ready");
-
-        MockMetaHarness::await_runtime_event(
-            &mut bus_rx,
-            |j| j.contains("\"catalogDelta\"") && j.contains("Browsing Update"),
-            "recovered catalog automatically published remote title update",
-        )
-        .await;
-        MockMetaHarness::await_runtime_event(
-            &mut bus_rx,
-            |j| j.contains("\"synced\""),
-            "recovered catalog emitted synced",
-        )
-        .await;
-
-        h.shutdown();
-    }
-}
+#[path = "catalog_sync_tests.rs"]
+mod tests;

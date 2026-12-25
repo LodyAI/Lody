@@ -648,129 +648,12 @@ mod cases {
             .find(|s| s.entry.get("id").and_then(Value::as_str) == Some("t_roost_cas"))
             .expect("cas turn present");
         assert_eq!(after_cas.entry.get("status"), Some(&json!("canceled")));
-        assert!(
-            !roost_test_room_exists(&hub, &ws, &legacy_roost_room(sid))
-                .expect("check legacy room absence"),
-            "canonical {{ws}}:sh:{{sid}} writes and repairs must not double-write legacy room"
-        );
     }
 
     #[test]
-    fn roost_conditional_late_repair_handles_legacy_room_foreign_owner_and_state_overlay() {
+    fn roost_conditional_late_repair_respects_foreign_owner_and_state_overlay() {
         let hub = LoroEngineHub::in_memory(MachineId("m_cross".to_string()));
         let ws = WorkspaceId("ws-cross-repair".to_string());
-        let leg_sid = "sess-leg-cross";
-        write_session_meta_entry(
-            &hub,
-            &ws,
-            leg_sid,
-            true,
-            &BTreeMap::from([
-                ("id".to_string(), json!(leg_sid)),
-                ("machineId".to_string(), json!("m_cross")),
-                ("historyBackend".to_string(), json!("roost")),
-                ("userId".to_string(), json!("u_cross")),
-                ("cliType".to_string(), json!("custom")),
-                ("agentType".to_string(), json!("ok")),
-            ]),
-        )
-        .expect("seed legacy session meta");
-
-        // Legacy `session-{sid}` rawEntry compatibility without creating canonical `{ws}:sh:{sid}`.
-        let leg_open_id = roost_test_seed_legacy_raw_turn(
-            &hub,
-            &ws,
-            leg_sid,
-            &json!({
-                "id": "t_leg_open",
-                "role": "user",
-                "status": "pending",
-                "read": false,
-                "timestamp": "2026-01-01T00:00:01Z",
-            }),
-            false,
-        )
-        .expect("seed legacy open turn");
-        roost_test_seed_legacy_raw_turn(
-            &hub,
-            &ws,
-            leg_sid,
-            &json!({
-                "id": "t_leg_sealed",
-                "role": "user",
-                "status": "pending",
-                "timestamp": "2026-01-01T00:00:02Z",
-            }),
-            true,
-        )
-        .expect("seed legacy sealed turn");
-
-        let leg_open_seq = roost_test_turn_next_seq(&hub, &ws, leg_sid, &leg_open_id)
-            .expect("read legacy open next_seq");
-        let leg_repair = repair_user_turn_status_if_matches(
-            &hub,
-            &ws,
-            leg_sid,
-            &lody_ports::LoroUserTurnStatusRepair {
-                turn_id: "t_leg_open".to_string(),
-                target_status: "handled".to_string(),
-                mark_read: true,
-                expected_machine_id: "m_cross".to_string(),
-                fallback_is_roost: true,
-                expected_row_status: Some("pending".to_string()),
-                exact_row_status: true,
-                expected_turn_stamp: Some(json!("2026-01-01T00:00:01Z")),
-                check_turn_stamp: true,
-            },
-        )
-        .expect("repair legacy open turn");
-        assert!(leg_repair.applied && leg_repair.is_roost);
-        assert!(
-            roost_test_edit_turn_at_seq(
-                &hub,
-                &ws,
-                leg_sid,
-                "t_leg_open",
-                leg_open_seq,
-                &json!({
-                    "id": "t_leg_open",
-                    "role": "user",
-                    "status": "canceled",
-                }),
-            )
-            .is_err(),
-            "stale next_seq on legacy room must be rejected after repair"
-        );
-        let leg_sealed_repair = repair_user_turn_status_if_matches(
-            &hub,
-            &ws,
-            leg_sid,
-            &lody_ports::LoroUserTurnStatusRepair {
-                turn_id: "t_leg_sealed".to_string(),
-                target_status: "handled".to_string(),
-                mark_read: true,
-                expected_machine_id: "m_cross".to_string(),
-                fallback_is_roost: true,
-                expected_row_status: Some("pending".to_string()),
-                exact_row_status: true,
-                expected_turn_stamp: Some(json!("2026-01-01T00:00:02Z")),
-                check_turn_stamp: true,
-            },
-        )
-        .expect("reject sealed legacy turn");
-        assert!(!leg_sealed_repair.applied && leg_sealed_repair.is_roost);
-        let leg_entries = roost_read_raw_entries(&hub, &ws, leg_sid).expect("read legacy");
-        assert_eq!(leg_entries[0]["status"], json!("handled"));
-        assert_eq!(leg_entries[0]["read"], json!(true));
-        assert_eq!(leg_entries[1]["status"], json!("pending"));
-        let canonical_for_legacy =
-            canonical_roost_room(&ws, leg_sid).expect("canonical room for legacy");
-        assert!(
-            !roost_test_room_exists(&hub, &ws, &canonical_for_legacy)
-                .expect("check canonical room absence"),
-            "legacy room repair must not double-write canonical room"
-        );
-
         // Canonical `{ws}:sh:{sid}`: protect foreign-authored primary turns & multi-segment overlays.
         let canon_sid = "sess-canon-guard";
         write_session_meta_entry(
@@ -789,12 +672,12 @@ mod cases {
         )
         .expect("seed canonical meta");
 
-        let foreign_seed_b64 = STANDARD.encode([0x42u8; 32]);
-        roost_test_create_turn_with_seed(
+        let foreign_owner_b64 = STANDARD.encode([0x42u8; 32]);
+        roost_test_create_turn_with_owner(
             &hub,
             &ws,
             canon_sid,
-            &foreign_seed_b64,
+            &foreign_owner_b64,
             &json!({
                 "id": "t_foreign_open",
                 "role": "user",
@@ -911,7 +794,7 @@ mod cases {
         .expect("append unsealed race turn");
         let seq_before = roost_test_turn_next_seq(&hub, &ws, sid, &stored.roost_turn_id)
             .expect("read seq_before");
-        let foreign_seed_b64 = STANDARD.encode([0x43u8; 32]);
+        let foreign_owner_b64 = STANDARD.encode([0x43u8; 32]);
         let request = lody_ports::LoroUserTurnStatusRepair {
             turn_id: "t_race_cancel".to_string(),
             target_status: "handled".to_string(),
@@ -928,11 +811,11 @@ mod cases {
         // the initial projection read so `t_race_cancel`'s primary `next_seq` is unchanged
         // while the room event cursor advances.
         let outcome = roost_test_repair_with_after_read_hook(&hub, &ws, sid, &request, &mut || {
-            roost_test_append_cancel_state_with_seed(
+            roost_test_append_cancel_state_with_owner(
                 &hub,
                 &ws,
                 sid,
-                &foreign_seed_b64,
+                &foreign_owner_b64,
                 "t_race_cancel",
                 &json!({
                     "id": "t_race_cancel",
@@ -996,7 +879,7 @@ mod cases {
         )
         .expect("append turn");
 
-        let foreign_seed_b64 = STANDARD.encode([0x44u8; 32]);
+        let foreign_owner_b64 = STANDARD.encode([0x44u8; 32]);
         let request = lody_ports::LoroUserTurnStatusRepair {
             turn_id: "t_err_turn".to_string(),
             target_status: "handled".to_string(),
@@ -1017,11 +900,11 @@ mod cases {
             sid,
             &request,
             &mut || {
-                roost_test_append_cancel_state_with_seed(
+                roost_test_append_cancel_state_with_owner(
                     &hub,
                     &ws,
                     sid,
-                    &foreign_seed_b64,
+                    &foreign_owner_b64,
                     "t_err_turn",
                     &json!({
                         "id": "t_err_turn",
@@ -1307,6 +1190,48 @@ mod cases {
     }
 
     #[test]
+    fn set_user_turn_status_if_pending_apply_never_overwrites_other_status() {
+        let hub = LoroEngineHub::in_memory(MachineId("m-1".to_string()));
+        let ws = WorkspaceId("ws-pa-guard".to_string());
+        for (sid, is_roost) in [("s-loro-guard", false), ("s-roost-guard", true)] {
+            let apply = |m: &LoroSessionDocMutation| {
+                mutate_loro_session_doc(&hub, &ws, sid, is_roost, m, None).unwrap()
+            };
+            let status = || {
+                let entries = if is_roost {
+                    roost_read_raw_entries(&hub, &ws, sid).unwrap()
+                } else {
+                    read_loro_session_history_entries(&hub, &ws, sid).unwrap()
+                };
+                entries[0]["status"].as_str().unwrap().to_string()
+            };
+            apply(&LoroSessionDocMutation::AppendUserTurn {
+                turn_id: "t-1".into(),
+                user_id: "u-1".into(),
+                author: None,
+                status: "pending_apply".into(),
+                text: "steer me".into(),
+                items: None,
+                input_config: json!({}),
+                timestamp: "2026-12-23T00:00:00.000Z".into(),
+            });
+            let guard = LoroSessionDocMutation::SetUserTurnStatusIfPendingApply {
+                turn_id: "t-1".into(),
+                status: "processing".into(),
+            };
+            apply(&guard);
+            assert_eq!(status(), "processing", "{sid}");
+            apply(&LoroSessionDocMutation::SetUserTurnStatus {
+                turn_id: "t-1".into(),
+                status: "seen".into(),
+                mark_read: true,
+            });
+            apply(&guard);
+            assert_eq!(status(), "seen", "{sid}");
+        }
+    }
+
+    #[test]
     fn map_v2_err_distinguishes_storage_conflict_auth_and_unsupported_errors() {
         use crate::hub::map_v2_err;
         use loro_repo_types::RoostErrorKind;
@@ -1496,14 +1421,14 @@ mod cases {
                             "fileDiff": [],
                         }),
                     )?;
-                    let room = resolve_roost_active_room(&hub, &ws, sid_seal)?;
+                    let room = canonical_roost_room(&ws, sid_seal)?;
                     let stored = roost_read_stored_entries(&hub, &ws, sid_seal)?;
                     let turn_id_hex = stored[0].roost_turn_id.clone();
                     let next_seq = roost_test_turn_next_seq(&hub, &ws, sid_seal, &turn_id_hex)?;
                     let _res = hub.execute(loro_repo_engine::ClientRequest::RoostWriteBatch {
                         namespace: ws.0.clone(),
                         room,
-                        writer_seed_b64: hub.roost_writer_seed_b64().to_string(),
+                        owner_b64: hub.roost_owner_b64().to_string(),
                         writes: vec![loro_repo_types::RoostBatchWrite::Seal {
                             turn_id_hex,
                             expected_next_seq: next_seq,
@@ -1530,12 +1455,12 @@ mod cases {
 
         // 3. Foreign-owner primary with concurrent foreign state update between read and write.
         let sid_foreign = "sess-cas-foreign";
-        let foreign_seed_b64 = STANDARD.encode([0x55u8; 32]);
-        roost_test_create_turn_with_seed(
+        let foreign_owner_b64 = STANDARD.encode([0x55u8; 32]);
+        roost_test_create_turn_with_owner(
             &hub,
             &ws,
             sid_foreign,
-            &foreign_seed_b64,
+            &foreign_owner_b64,
             &json!({
                 "id": "u-foreign",
                 "role": "user",
@@ -1562,11 +1487,11 @@ mod cases {
             &mut |attempt| {
                 foreign_attempts += 1;
                 if attempt == 0 {
-                    let _state_tid = roost_test_append_cancel_state_with_seed(
+                    let _state_tid = roost_test_append_cancel_state_with_owner(
                         &hub,
                         &ws,
                         sid_foreign,
-                        &foreign_seed_b64,
+                        &foreign_owner_b64,
                         "u-foreign",
                         &json!({
                             "id": "u-foreign",
@@ -2295,11 +2220,17 @@ mod cases {
         )
         .unwrap();
         assert_eq!(children().len(), 3);
-        assert_eq!(
+        // Child sessions are listed too, so they inherit PR receipts; only `ab` owns a link.
+        let pr_sessions = || -> Vec<(String, usize)> {
             meta_scan::list_machine_pr_poll_sessions(&hub, &ws, "m1")
                 .unwrap()
-                .len(),
-            1
+                .into_iter()
+                .map(|row| (row.session_id.0, row.linked_pull_requests.len()))
+                .collect()
+        };
+        assert_eq!(
+            pr_sessions(),
+            [("a".into(), 0), ("ab".into(), 1), ("b".into(), 0)]
         );
         hub.flock_delete(&ws, &room, &["e", "session-a"]).unwrap();
         assert_eq!(children().len(), 2);
@@ -2314,11 +2245,7 @@ mod cases {
         assert_eq!(changed.active.len(), 2);
         assert!(changed.tombstoned.is_empty());
         assert_eq!(children().len(), 2);
-        assert!(
-            meta_scan::list_machine_pr_poll_sessions(&hub, &ws, "m1")
-                .unwrap()
-                .is_empty()
-        );
+        assert_eq!(pr_sessions(), [("a".into(), 0)]);
         hub.flock_put(&ws, &room, &["m", "session-a", "deletedAt"], &json!(10000))
             .unwrap();
         assert_eq!(children().len(), 1);
@@ -2330,10 +2257,6 @@ mod cases {
             "b"
         );
         check();
-        hub.flock_sync_cache.detach_watcher(&ws.0, &room);
-        hub.flock_put(&ws, &room, &["m", "session-b", "machineId"], &json!("m1"))
-            .unwrap();
-        assert_eq!(check().active.len(), 3);
     }
 
     #[test]

@@ -30,6 +30,7 @@ import {
   type HostSettingsStatus,
 } from '../src/components/harness/store';
 import type { SorbetHostSettingsState, SorbetState } from '../src/components/harness/sorbet';
+import { HarnessToastHost, harnessToastManager } from '../src/components/harness/toast';
 import type { DeviceCapabilities } from '../src/components/harness/device-capabilities';
 
 // The machine bridge is mocked at the boundary the panel reads: the resolved
@@ -435,6 +436,10 @@ describe('harness models page', () => {
   });
 
   afterEach(() => {
+    agentStore.pendingGate = null;
+    agentStore.refused.clear();
+    harnessToastManager.close();
+    vi.useRealTimers();
     act(() => root.unmount());
     container.remove();
   });
@@ -837,6 +842,138 @@ describe('harness models page', () => {
 
     expect(container.textContent).toContain('Connect a provider first');
   });
+
+  it('reports transient saves in the bottom-right harness toast instead of shifting the panel inline', async () => {
+    vi.useFakeTimers();
+    let release!: () => void;
+    agentStore.pendingGate = () =>
+      new Promise<void>((resolve) => {
+        release = resolve;
+      });
+    withCapabilities({
+      status: 'ready',
+      capability: sorbetEntry({}),
+      models: [{ id: 'anthropic/claude-fable-5', name: 'Claude Fable 5' }],
+      modelOption: {
+        id: 'model',
+        name: 'Model',
+        category: 'model',
+        type: 'select',
+        currentValue: 'anthropic/claude-fable-5',
+        options: [],
+      },
+      effortOption: {
+        id: 'thought_level',
+        name: 'Thinking',
+        category: 'thought_level',
+        type: 'select',
+        currentValue: 'high',
+        options: [
+          { value: 'low', name: 'Low' },
+          { value: 'high', name: 'High' },
+        ],
+      },
+    });
+    await act(async () => {
+      root.render(
+        <HarnessToastHost>
+          <ModelsPanel />
+        </HarnessToastHost>
+      );
+    });
+
+    await act(async () => {
+      (
+        [...container.querySelectorAll('[role="radio"]')].find(
+          (el) => el.textContent === 'Low'
+        ) as HTMLElement
+      ).click();
+    });
+
+    // Never insert an inline "Saving…" banner inside the settings panel.
+    expect(container.textContent).not.toContain('Saving');
+    const loadingToast = document.body.querySelector('[data-type="loading"]');
+    expect(loadingToast).not.toBeNull();
+    expect(loadingToast?.textContent).toContain('Saving…');
+
+    // A loading toast stays visible until the write settles.
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(5000);
+    });
+    expect(document.body.querySelector('[data-type="loading"]')).not.toBeNull();
+
+    // Settling morphs the same toast in place to "Saved", then auto-dismisses.
+    await act(async () => {
+      release();
+      await Promise.resolve();
+    });
+    const savedToast = document.body.querySelector('[data-type="success"]');
+    expect(savedToast).not.toBeNull();
+    expect(savedToast?.textContent).toContain('Saved');
+    expect(document.body.querySelector('[data-type="loading"]')).toBeNull();
+
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(2000);
+    });
+    expect(document.body.querySelector('[data-type="success"]')).toBeNull();
+  });
+
+  it('closes the saving toast instead of showing Saved when a write fails', async () => {
+    let release!: () => void;
+    agentStore.pendingGate = () =>
+      new Promise<void>((resolve) => {
+        release = resolve;
+      });
+    agentStore.refused.set('machine-a', 'unavailable');
+    withCapabilities({
+      status: 'ready',
+      capability: sorbetEntry({}),
+      models: [{ id: 'anthropic/claude-fable-5', name: 'Claude Fable 5' }],
+      modelOption: {
+        id: 'model',
+        name: 'Model',
+        category: 'model',
+        type: 'select',
+        currentValue: 'anthropic/claude-fable-5',
+        options: [],
+      },
+      effortOption: {
+        id: 'thought_level',
+        name: 'Thinking',
+        category: 'thought_level',
+        type: 'select',
+        currentValue: 'high',
+        options: [
+          { value: 'low', name: 'Low' },
+          { value: 'high', name: 'High' },
+        ],
+      },
+    });
+    await act(async () => {
+      root.render(
+        <HarnessToastHost>
+          <ModelsPanel />
+        </HarnessToastHost>
+      );
+    });
+
+    await act(async () => {
+      (
+        [...container.querySelectorAll('[role="radio"]')].find(
+          (el) => el.textContent === 'Low'
+        ) as HTMLElement
+      ).click();
+    });
+    expect(document.body.querySelector('[data-type="loading"]')?.textContent).toContain('Saving…');
+
+    await act(async () => {
+      release();
+      await Promise.resolve();
+    });
+    expect(document.body.querySelector('[data-type="loading"]')).toBeNull();
+    expect(document.body.querySelector('[data-type="success"]')).toBeNull();
+    expect(container.textContent).toContain('Could not save this setting on MyMac.');
+  });
 });
 
 describe('harness providers page: custom endpoints', () => {
@@ -876,6 +1013,10 @@ describe('harness providers page: custom endpoints', () => {
   });
 
   afterEach(() => {
+    agentStore.pendingGate = null;
+    agentStore.refused.clear();
+    harnessToastManager.close();
+    vi.useRealTimers();
     act(() => root.unmount());
     container.remove();
   });
@@ -1023,6 +1164,10 @@ describe('harness permissions and plugins pages', () => {
   });
 
   afterEach(() => {
+    agentStore.pendingGate = null;
+    agentStore.refused.clear();
+    harnessToastManager.close();
+    vi.useRealTimers();
     act(() => root.unmount());
     container.remove();
   });

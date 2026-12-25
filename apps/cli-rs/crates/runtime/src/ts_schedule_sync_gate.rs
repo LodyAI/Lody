@@ -2,9 +2,8 @@ use crate::DaemonRuntime;
 use lody_app::{UserId, WorkspaceId};
 use lody_ports::{
     DataPlaneRoom, DataPlaneSyncPort, LocalProjectId, MachineAccessCheck, MachineAccessDecision,
-    PURE_LOCAL_FORBIDDEN_FILES, RemoteRoomConnectionSyncStatus, StorageLeaseMode,
-    TsExecutableSchedule, WorkspaceSecurityMode, has_e2ee_catalog_evidence,
-    pure_local_catalog_owner,
+    RemoteRoomConnectionSyncStatus, StorageLeaseMode, TsExecutableSchedule, WorkspaceSecurityMode,
+    has_e2ee_catalog_evidence, is_local_workspace_id, pure_local_catalog_owner,
 };
 use serde_json::Value;
 use sha2::{Digest, Sha256};
@@ -50,18 +49,12 @@ fn read_pure_local_owner(
     workspace_id: &WorkspaceId,
     machine_id: &str,
 ) -> Option<String> {
-    if PURE_LOCAL_FORBIDDEN_FILES
-        .iter()
-        .any(|f| data_dir.join(f).try_exists().unwrap_or(true))
-    {
-        return None;
-    }
     let identity = read_json_file(&data_dir.join("local-identity.json"))?;
     let catalog = read_json_file(&data_dir.join("workspace-catalog.json"))?;
     pure_local_catalog_owner(&identity, &catalog, workspace_id, machine_id)
 }
 
-fn is_safe_workspace_segment(id: &str) -> bool {
+pub(crate) fn is_safe_workspace_segment(id: &str) -> bool {
     (1..=128).contains(&id.len())
         && id
             .bytes()
@@ -237,18 +230,17 @@ fn resolve_connected_plaintext_user_id(
 }
 
 /// Proves that `workspace_id` is a purely local, plaintext workspace owned by
-/// the local `local:*` identity on this machine (never inferred from `backend.is_none()`).
+/// the local `local:*` identity on this machine, with or without a logged-in account.
 pub(crate) fn verify_pure_local_ts_workspace_owner(
     runtime: &DaemonRuntime,
     workspace_id: &WorkspaceId,
 ) -> Option<String> {
     if runtime.deps.storage_lease_mode != StorageLeaseMode::OnlineHost
-        || runtime.deps.backend.is_some()
         || runtime.loro_runner.is_none()
     {
         return None;
     }
-    if !workspace_id.0.starts_with("lw_") {
+    if !lody_ports::is_local_workspace_id(&workspace_id.0) {
         return None;
     }
     let dp = runtime.data_plane_slot.read().clone()?;
@@ -316,11 +308,12 @@ pub(crate) fn evaluate_ts_workspace_gate(
     runtime: &DaemonRuntime,
     workspace_id: &WorkspaceId,
 ) -> TsWorkspaceExecutionGate {
-    if runtime.deps.backend.is_none()
-        && !matches!(
-            runtime.resolve_workspace_mode(workspace_id),
-            Ok(WorkspaceSecurityMode::Encrypted { .. })
-        )
+    if is_local_workspace_id(&workspace_id.0)
+        || (runtime.deps.backend.is_none()
+            && !matches!(
+                runtime.resolve_workspace_mode(workspace_id),
+                Ok(WorkspaceSecurityMode::Encrypted { .. })
+            ))
     {
         return match verify_pure_local_ts_workspace_owner(runtime, workspace_id) {
             Some(owner_user_id) => TsWorkspaceExecutionGate::PureLocal { owner_user_id },
@@ -331,7 +324,6 @@ pub(crate) fn evaluate_ts_workspace_gate(
     if runtime.deps.storage_lease_mode != StorageLeaseMode::OnlineHost
         || runtime.loro_runner.is_none()
         || workspace_id.0 == "local"
-        || workspace_id.0.starts_with("lw_")
     {
         return TsWorkspaceExecutionGate::Blocked;
     }
@@ -613,16 +605,20 @@ pub(crate) fn is_schedule_room(workspace_id: &WorkspaceId, room: &DataPlaneRoom)
     }
 }
 
-pub(crate) fn should_auto_attach_connected_schedule_workspace(
+pub(crate) fn should_auto_attach_schedule_workspace(
     runtime: &DaemonRuntime,
     workspace_id: &WorkspaceId,
 ) -> bool {
     let gate = evaluate_ts_workspace_gate(runtime, workspace_id);
-    let TsWorkspaceExecutionGate::ConnectedReady { .. } = &gate else {
+    let is_local = matches!(gate, TsWorkspaceExecutionGate::PureLocal { .. });
+    if !is_local && !matches!(gate, TsWorkspaceExecutionGate::ConnectedReady { .. }) {
         return false;
-    };
+    }
     let Some(dp) = runtime.data_plane_slot.read().clone() else {
         return false;
+    };
+    let is_ready = |schedule_id: &str| {
+        is_local || is_ts_schedule_doc_synced(dp.as_ref(), workspace_id, schedule_id)
     };
     if let Ok(runs) = runtime.deps.schedule_ledger.unfinished_runs(workspace_id)
         && !runs.is_empty()
@@ -640,7 +636,7 @@ pub(crate) fn should_auto_attach_connected_schedule_workspace(
             s.enabled
                 && s.machine_id == runtime.deps.machine_id
                 && ts_schedule_author_matches(&gate, &s.author_user_id)
-                && is_ts_schedule_doc_synced(dp.as_ref(), workspace_id, &s.schedule_id)
+                && is_ready(&s.schedule_id)
         }) {
             return true;
         }
@@ -660,7 +656,7 @@ pub(crate) fn should_auto_attach_connected_schedule_workspace(
                         s.activation_id == req.activation_id
                             && s.machine_id == runtime.deps.machine_id
                             && ts_schedule_author_matches(&gate, &s.author_user_id)
-                            && is_ts_schedule_doc_synced(dp.as_ref(), workspace_id, &s.schedule_id)
+                            && is_ready(&s.schedule_id)
                     })
             })
         {
@@ -685,7 +681,7 @@ pub(crate) fn handle_schedule_room_changed(
     }
     if !runtime.workspaces.read().is_detaching(workspace_id)
         && runtime.ensure_not_shutting_down().is_ok()
-        && should_auto_attach_connected_schedule_workspace(runtime, workspace_id)
+        && should_auto_attach_schedule_workspace(runtime, workspace_id)
     {
         let attach_mode = match evaluate_ts_workspace_gate(runtime, workspace_id) {
             TsWorkspaceExecutionGate::ConnectedReady {

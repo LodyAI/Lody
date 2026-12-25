@@ -15,6 +15,8 @@ import { type FileDownloadRequest, type FileDownloadResponse } from '@lody/share
 import {
   FilePreviewV3ResponseSchema,
   MAIN_SESSION_FILE_ROOT_ID,
+  MachineMemoryRepoRequestSchema,
+  MachineMemoryRepoResponseSchema,
   MemoryProviderResponseSchema,
   ProjectProbeLocalMemberResultSchema,
   isLocalOnlyMemoryProvider,
@@ -24,6 +26,7 @@ import {
   machineSupportsBugReportClientLog,
   machineSupportsLocalProjectBranchListing,
   machineSupportsMemoryProviders,
+  machineSupportsMemoryRepos,
   AgentConfigControlOperationSchema,
   AgentConfigRpcResultSchema,
   machineOwnsAgentConfig,
@@ -38,6 +41,8 @@ import {
   type MachineGitHostControlResult,
   type BugReportClientLog,
   type LocalProjectBranchListResult,
+  type MachineMemoryRepoRequest,
+  type MachineMemoryRepoResponse,
   type MemoryProviderRequest,
   type MemoryProviderResponse,
   type ProjectProbeLocalMemberResult,
@@ -115,6 +120,7 @@ import {
   SORBET_HOST_SETTINGS_LOCALE_PROTOCOL_VERSION,
   SORBET_HOST_SETTINGS_TOOLS_PROTOCOL_VERSION,
   SORBET_PLUGINS_PROTOCOL_VERSION,
+  SORBET_PLUGINS_COMPATIBILITY_PROTOCOL_VERSION,
   SORBET_REMOTE_RPC_PROTOCOL_VERSION,
   MACHINE_PROTOCOL_CAPABILITIES,
   E2EE_SESSION_EDIT_AND_RESEND_PROTOCOL_VERSION,
@@ -3087,6 +3093,55 @@ export function createWorkspaceMachineRpcFacade(deps: WorkspaceMachineRpcFacadeD
     }
   };
 
+  const requestMemoryRepo = async (
+    machineId: MachineId,
+    request: MachineMemoryRepoRequest
+  ): Promise<MachineMemoryRepoResponse> => {
+    const fail = (
+      error: string,
+      errorCode: 'unavailable' | 'invalid_path' = 'unavailable'
+    ): MachineMemoryRepoResponse => ({
+      type: 'machine/memory-repo',
+      ok: false,
+      errorCode,
+      error,
+    });
+    try {
+      const parsed = MachineMemoryRepoRequestSchema.parse(request);
+      await targetRouter.resolvePlaneForMachine(machineId, {
+        timeoutMs: LOCAL_MACHINE_ID_READY_TIMEOUT_MS,
+      });
+      const capabilities = await deps.getMachineProtocolCapabilities(machineId);
+      if (!machineSupportsMemoryRepos({ protocolCapabilities: capabilities ?? undefined })) {
+        return fail('Update Lody on this machine to use Lody Memory.', 'unavailable');
+      }
+      const plane = targetRouter.getPlaneForMachine(machineId);
+      if (plane === null) return fail('Machine RPC routing is not available.');
+      const directSender =
+        plane === 'local' ? getLocalMachineRpcSender() : (deps.requestEncryptedFeature ?? null);
+      if (plane === 'local' && !directSender) return fail('Local Machine RPC is not available.');
+      if (directSender) {
+        const response = await directSender({
+          machineId,
+          workspaceId,
+          method: 'machine/memory-repo',
+          params: parsed,
+          timeoutMs: 60_000,
+        });
+        return response.ok
+          ? MachineMemoryRepoResponseSchema.parse(response.result)
+          : fail(response.error);
+      }
+      if (deps.protectedContent) return fail(workspaceFeatureUnavailableMessage('rpc'));
+      return (
+        (await (await getMachineRpcClient(machineId)).requestMemoryRepo(parsed)) ??
+        fail('Memory repository request timed out.')
+      );
+    } catch (error) {
+      return fail(error instanceof Error ? error.message : String(error));
+    }
+  };
+
   const requestMachinePiExtensions = async (
     machineId: MachineId,
     options?: { configId?: AgentConfigId }
@@ -3366,11 +3421,13 @@ export function createWorkspaceMachineRpcFacade(deps: WorkspaceMachineRpcFacadeD
         )
       ) {
         return fail(
-          requiredVersion >= 3
-            ? 'Update Lody on this machine to list Pull Requests and Merge Requests from machine-local Git hosts.'
-            : requiredVersion > 1
-              ? 'Update Lody on this machine to use GitLab Merge Requests and managed repositories.'
-              : 'Update Lody on this machine to configure Git hosts.'
+          requiredVersion >= 4
+            ? 'Update Lody on this machine to view GitHub Pull Requests with local gh credentials.'
+            : requiredVersion >= 3
+              ? 'Update Lody on this machine to list Pull Requests and Merge Requests from machine-local Git hosts.'
+              : requiredVersion > 1
+                ? 'Update Lody on this machine to use GitLab Merge Requests and managed repositories.'
+                : 'Update Lody on this machine to configure Git hosts.'
         );
       }
       const plane = targetRouter.getPlaneForMachine(machineId);
@@ -3790,13 +3847,12 @@ export function createWorkspaceMachineRpcFacade(deps: WorkspaceMachineRpcFacadeD
       local || ordinaryRemote
         ? MACHINE_PROTOCOL_CAPABILITIES.sorbetPlugins
         : MACHINE_PROTOCOL_CAPABILITIES.sorbetPluginsRemote;
-    if (
-      !machineSupportsProtocolCapability(
-        { protocolCapabilities },
-        capability,
-        SORBET_PLUGINS_PROTOCOL_VERSION
-      )
-    ) {
+    const minimumVersion =
+      request.method === 'sorbet/plugins-scan' &&
+      (request.params.includeCompatibility === true || request.params.locale !== undefined)
+        ? SORBET_PLUGINS_COMPATIBILITY_PROTOCOL_VERSION
+        : SORBET_PLUGINS_PROTOCOL_VERSION;
+    if (!machineSupportsProtocolCapability({ protocolCapabilities }, capability, minimumVersion)) {
       throw new Error('Sorbet plugins are unsupported on this machine.');
     }
     const rpcRequest = { ...request, machineId, workspaceId, timeoutMs: 35_000 };
@@ -3911,6 +3967,7 @@ export function createWorkspaceMachineRpcFacade(deps: WorkspaceMachineRpcFacadeD
     requestLocalProjectControl,
     requestMachineBugReport,
     requestMemoryProvider,
+    requestMemoryRepo,
     requestMachineGitHostControl,
     requestMachinePiExtensions,
   };

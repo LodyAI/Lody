@@ -3,8 +3,10 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { describe, expect, it, vi } from 'vitest';
 
-import type { MemoryProviderRequest } from '@lody/shared';
+import { LODY_MEMORY_PROVIDER_ID, type MemoryProviderRequest } from '@lody/shared';
 import {
+  applyMemoryEnvironment,
+  createLodyMemoryProvider,
   createNowledgeMemoryProvider,
   handleMemoryProviderRequest,
   handleRelayedMemoryProviderRequest,
@@ -101,6 +103,12 @@ describe('Nowledge memory provider', () => {
     expect(() => memoryEnvironment({ providerId: 'missing', memoryId: 'reviewer' })).toThrow(
       'Unsupported memory provider'
     );
+    const inherited = { PATH: '/usr/bin', NMEM_AGENT_ID: 'stale-agent' };
+    expect(applyMemoryEnvironment(inherited, undefined)).toEqual({ PATH: '/usr/bin' });
+    expect(inherited.NMEM_AGENT_ID).toBe('stale-agent');
+    expect(
+      applyMemoryEnvironment(inherited, { providerId: provider.id, memoryId: 'fresh' })
+    ).toEqual({ PATH: '/usr/bin', NMEM_AGENT_ID: 'fresh' });
   });
 });
 
@@ -984,5 +992,54 @@ describe('PowerContext agent connections', () => {
     );
     expect(result.status).toBe('error');
     expect(ran).toEqual([]);
+  });
+});
+
+describe('Lody Memory provider', () => {
+  it('registers as ready with an empty catalog and injects no environment variables', async () => {
+    expect(memoryEnvironment({ providerId: LODY_MEMORY_PROVIDER_ID, memoryId: 'team' })).toEqual(
+      {}
+    );
+    expect(
+      applyMemoryEnvironment(
+        { PATH: '/usr/bin', NMEM_AGENT_ID: 'stale-agent' },
+        { providerId: LODY_MEMORY_PROVIDER_ID, memoryId: 'team' }
+      )
+    ).toEqual({ PATH: '/usr/bin' });
+    expect(
+      await handleMemoryProviderRequest({ action: 'list', providerId: LODY_MEMORY_PROVIDER_ID })
+    ).toEqual({
+      type: 'machine/memory',
+      status: 'ready',
+      memories: [],
+    });
+    expect(
+      await handleRelayedMemoryProviderRequest({
+        action: 'list',
+        providerId: LODY_MEMORY_PROVIDER_ID,
+      })
+    ).toEqual({
+      type: 'machine/memory',
+      status: 'ready',
+      memories: [],
+    });
+  });
+
+  it('rejects legacy create and update mutations in favor of repository management', async () => {
+    const provider = createLodyMemoryProvider();
+    await expect(provider.create({ id: 'team', name: 'Team' })).rejects.toThrow(
+      /repository management/i
+    );
+    await expect(provider.update({ id: 'team', name: 'Team' })).rejects.toThrow(
+      /repository management/i
+    );
+    for (const action of ['create', 'update'] as const) {
+      const reply = await handleMemoryProviderRequest({
+        action,
+        providerId: LODY_MEMORY_PROVIDER_ID,
+        input: { id: 'team', name: 'Team' },
+      });
+      expect(reply).toMatchObject({ type: 'machine/memory', status: 'error', memories: [] });
+    }
   });
 });

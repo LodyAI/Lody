@@ -439,6 +439,9 @@ impl ConnectionSession {
                 );
             }
         }
+        self.subscriptions
+            .release_docs(self.server.ports.client_port.doc_bridge())
+            .await;
     }
 
     /// Cleans up per-connection subscriptions, cancels any remaining connection-scoped tasks,

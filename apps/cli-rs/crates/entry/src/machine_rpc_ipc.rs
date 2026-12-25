@@ -237,7 +237,7 @@ pub(crate) async fn handle_machine_rpc_proxy(
         );
     };
 
-    if requester_machine_id != st.machine_id || requester_user_id != st.current_local_user_id() {
+    if requester_machine_id != st.machine_id || requester_user_id != st.user_id_in(workspace_id) {
         return err_json(
             StatusCode::OK,
             json!({ "ok": false, "code": "daemon_identity_mismatch", "error": "Daemon identity mismatch" }),
@@ -375,7 +375,7 @@ async fn dispatch_local_machine_rpc_payload(
             .unwrap_or("local")
             .to_string(),
     );
-    let local_uid = st.current_local_user_id();
+    let local_uid = st.user_id_in(&workspace_id.0);
     let caller = if method == "session/get-active-invocation-context"
         || method.starts_with("code-collab/v3-")
     {
@@ -699,7 +699,63 @@ async fn dispatch_local_machine_rpc_payload(
             )
             .await
         }
-        "file/preview" | "file/resolve-local" | "file/list-dir" => {
+        "mcp/list-tools" | "mcp/authentication" => {
+            if owner_session_id.is_some() {
+                return rpc_port_err(&PortError::new(
+                    PortErrorKind::Forbidden,
+                    "MCP local authentication scope mismatch.",
+                ));
+            }
+            let local_uid = st.user_id_in(&workspace_id.0);
+            let requester = match parse_optional_nonempty_str(&params, "requesterUserId") {
+                Ok(r) => r,
+                Err(err) => return rpc_port_err(&err),
+            };
+            if method == "mcp/authentication" && requester.is_none() {
+                return rpc_port_err(&PortError::new(
+                    PortErrorKind::InvalidInput,
+                    "missing params.requesterUserId",
+                ));
+            }
+            if let Some(ref req_uid) = requester
+                && req_uid != &local_uid
+            {
+                return rpc_port_err(&PortError::new(
+                    PortErrorKind::Forbidden,
+                    "MCP authentication account mismatch.",
+                ));
+            }
+            let service = Arc::clone(&st.service);
+            let method_owned = method.clone();
+            let params_owned = params.clone();
+            let req_user = requester.map(UserId);
+            match tokio::task::spawn_blocking(move || {
+                if method_owned == "mcp/list-tools" {
+                    service.mcp_list_tools(&caller, &workspace_id, req_user.as_ref(), &params_owned)
+                } else {
+                    let uid = req_user.ok_or_else(|| {
+                        PortError::new(
+                            PortErrorKind::InvalidInput,
+                            "missing params.requesterUserId",
+                        )
+                    })?;
+                    service.mcp_authentication(&caller, &workspace_id, &uid, &params_owned)
+                }
+            })
+            .await
+            {
+                Ok(Ok(val)) => rpc_ok(val),
+                Ok(Err(err)) => rpc_port_err(&err),
+                Err(err) => rpc_port_err(&PortError::new(PortErrorKind::Internal, err.to_string())),
+            }
+        }
+        "file/preview"
+        | "file/resolve-local"
+        | "file/list-dir"
+        | "file/download-chunk"
+        | "code-collab/open-current-diff"
+        | "code-collab/open-all-changes-diff"
+        | "code-collab/open-turn-diff" => {
             let service = Arc::clone(&st.service);
             let method_owned = method.clone();
             let params_owned = params.clone();

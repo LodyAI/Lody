@@ -235,7 +235,7 @@ export const isPermanentReplayRefusal = (error: unknown) => {
     return false;
   if (name === 'ExternalMetadataNotCommittedError')
     return !/disconnected|conflict|handoff|busy|timed? ?out/i.test(message);
-  return /native_doc_patch_denied|native_doc_write_denied|native_doc_read_denied|native_meta_scope_denied|native_doc_deleted|session_deleted|room_deleted/.test(
+  return /native_doc_patch_denied|native_doc_write_denied|native_doc_read_denied|native_meta_scope_denied|native_doc_deleted|session_deleted|session_delete_denied|room_deleted/.test(
     message
   );
 };

@@ -86,6 +86,8 @@ import {
   mintCliSessionHistoryReadProof,
 } from '@/lib/cloud-cli-port';
 import { getCliPlatformKind } from '@/lib/cli-platform';
+import { detectRunningRustDaemon } from '@/lib/rust-daemon-detect';
+import { isLocalOnlyWorkspaceId } from '@/lib/rust-local-session-ipc';
 import type { CloudSessionSharingPort } from '@lody/platform';
 import {
   getSessionHistoryRequester,
@@ -820,7 +822,7 @@ export function createCommandSessionHistoryFactory(
     const meta = await doc.getMetaState();
     if (!meta?.machineId || meta.id !== doc.sessionId)
       throw new Error('Session history owner is unavailable');
-    if (manager.hasNativeRoostHistory?.()) {
+    if (manager.hasNativeRoostHistory?.(doc.sessionId)) {
       const isLocalOwner = meta.machineId === auth.machineId;
       if (manager.isEncryptedWorkspace()) {
         const readAliveOwnerMachine = async (): Promise<MachineMeta | undefined> => {
@@ -1045,6 +1047,14 @@ export async function withWorkspaceManager<T>(
     workspace.contentMode !== 'e2ee'
   )
     throw new Error('workspace_mode_unsupported');
+  if (isLocalOnlyWorkspaceId(workspace.id)) {
+    const rustDaemon = await detectRunningRustDaemon();
+    if (rustDaemon) {
+      throw new Error(
+        `Local workspace '${workspace.id}' is owned by a running Rust daemon, which stores local data separately from the legacy TypeScript CLI. Use the Rust \`lody\` binary, the desktop app, or a supported command (session list/create/chat/status/history/cancel/archive, project add/list) instead.`
+      );
+    }
+  }
   assertRetainedE2eeModeAllowsOpen(auth.userId, workspace);
   const environment = getSessionCommandEnvironment();
   if (environment) {

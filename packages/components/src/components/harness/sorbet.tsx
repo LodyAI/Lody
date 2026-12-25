@@ -10,6 +10,7 @@
 import { useQuery, useQueryClient } from '@tanstack/react-query';
 import { useAtomValue, useSetAtom } from 'jotai';
 import { createContext, useCallback, useContext, useMemo, useRef, type ReactNode } from 'react';
+import { useTranslation } from 'react-i18next';
 import {
   getMachineFlockSorbetStore,
   MACHINE_PROTOCOL_CAPABILITIES,
@@ -21,6 +22,7 @@ import {
   SORBET_HOST_SETTINGS_PROTOCOL_VERSION,
   SORBET_HOST_SETTINGS_TOOLS_PROTOCOL_VERSION,
   SORBET_LOCAL_PROVIDERS_PROTOCOL_VERSION,
+  SORBET_PLUGINS_COMPATIBILITY_PROTOCOL_VERSION,
   SORBET_PLUGINS_PROTOCOL_VERSION,
   SORBET_PROVIDER_ENDPOINTS_PROTOCOL_VERSION,
   SORBET_PROVIDERS_AUTH_MODE_PROTOCOL_VERSION,
@@ -521,14 +523,27 @@ export function supportsSorbetPlugins(
   );
 }
 
+/** Whether the machine's `sorbet/plugins-scan` supports v2 compatibility reports (`'degraded'` status & surfaces). */
+export function supportsSorbetPluginCompatibility(
+  machine: MachineViewMeta,
+  localMachineId: MachineId | null
+) {
+  return supportsSorbetPlugins(
+    machine,
+    localMachineId,
+    SORBET_PLUGINS_COMPATIBILITY_PROTOCOL_VERSION
+  );
+}
+
 export type { SorbetPluginsStatus };
 
 /**
- * Lazily scans external Sorbet & Pi plugins on the currently selected harness
+ * Lazily scans external Lody Agent & Pi plugins on the currently selected harness
  * machine. Mounted only inside `PluginsPanel` so other harness tabs never run
  * filesystem / AST preflight scans unnecessarily.
  */
 export function useSorbetPlugins() {
+  const { i18n } = useTranslation();
   const runtime = useAtomValue(activeWorkspaceRuntimeAtom);
   const localMachineId = useAtomValue(localMachineIdAtom);
   const localProbeAttempted = useAtomValue(localProbeAttemptedAtom);
@@ -537,6 +552,9 @@ export function useSorbetPlugins() {
     (!machine && isLoading) || (isElectronRenderer() && !localProbeAttempted);
   const workspaceScope = runtime?.workspaceId ?? '';
   const pluginsCapable = Boolean(machine && supportsSorbetPlugins(machine, localMachineId));
+  const includeCompatibility = Boolean(
+    machine && supportsSorbetPluginCompatibility(machine, localMachineId)
+  );
 
   return useSorbetPluginsQuery({
     runtime,
@@ -544,6 +562,8 @@ export function useSorbetPlugins() {
     machineId,
     effectiveLoading,
     pluginsCapable,
+    includeCompatibility,
+    locale: i18n.resolvedLanguage || i18n.language,
   });
 }
 

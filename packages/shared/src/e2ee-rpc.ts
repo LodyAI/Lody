@@ -151,6 +151,7 @@ export const E2EE_RPC_POLICIES = {
   'code-collab/init-directory': machineWrite,
   'local-project/control': { ...machineWrite, remoteControl: true },
   'machine/memory': { ...machineWrite, remoteControl: true },
+  'machine/memory-repo': { ...machineWrite, remoteControl: true, ownerOnly: true },
   'machine/git-host-control': { ...machineWrite, remoteControl: true },
   'machine/pi-extensions': { ...machineWrite, remoteControl: true },
   'machine/acp-binary-install': { ...machineWrite, remoteControl: true },

@@ -62,12 +62,6 @@ impl RemovedTombstone {
             removed_at_ms: None,
         }
     }
-
-    pub fn with_reason(mut self, reason: impl Into<String>, removed_at_ms: u64) -> Self {
-        self.reason = Some(reason.into());
-        self.removed_at_ms = Some(removed_at_ms);
-        self
-    }
 }
 
 fn map_io_err(err: std::io::Error) -> PortError {

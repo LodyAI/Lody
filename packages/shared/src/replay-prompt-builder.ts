@@ -258,6 +258,19 @@ function extractTextFromItem(item: MessageContent, pass: GenerationPass): string
   switch (item.type) {
     case 'text':
       return item.text;
+    case 'bot_message': {
+      const parts: string[] = [];
+      if (item.body.trim()) parts.push(item.body);
+      if (item.card) {
+        const lines = [`[Card] ${item.card.title}`];
+        if (item.card.summary) lines.push(item.card.summary);
+        for (const act of item.card.actions) {
+          lines.push(`- ${act.label}${act.description ? `: ${act.description}` : ''}`);
+        }
+        parts.push(lines.join('\n'));
+      }
+      return parts.length > 0 ? parts.join('\n\n') : null;
+    }
     case 'thought':
       return pass.includeThinking ? `<thinking>\n${item.text}\n</thinking>` : null;
     case 'tool_call':

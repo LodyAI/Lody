@@ -86,6 +86,7 @@ pub(crate) fn session_terminate(
     workspace_id: &WorkspaceId,
     params: Value,
 ) -> PortResult<Value> {
+    runtime.ensure_connected_member_plaintext_workspace(principal, workspace_id)?;
     let params: TerminateParams = parse(principal, params, "session/terminate")?;
     require_own_name(principal, params.user_id.as_deref())?;
     let session_id = params.session_id;
@@ -100,7 +101,11 @@ pub(crate) fn session_terminate(
         .as_ref()
         .ok_or_else(|| PortError::capability_unavailable("sessionTerminate"))?;
     runtime.block_on_sync("tokio runtime unavailable", async {
-        runner.stop_session_runtime(workspace_id, &session_id).await;
+        if runner.stop_session_runtime(workspace_id, &session_id).await {
+            runner
+                .reschedule_if_owned_in_meta(workspace_id, &session_id)
+                .await;
+        }
         Ok(())
     })?;
     Ok(json!({ "type": "session/terminate_response", "sessionId": session_id, "success": true }))
@@ -112,13 +117,15 @@ pub(crate) fn session_edit_and_resend(
     workspace_id: &WorkspaceId,
     params: Value,
 ) -> PortResult<Value> {
+    runtime.ensure_connected_member_plaintext_workspace(principal, workspace_id)?;
     let params: EditParams = parse(principal, params, "session/edit-and-resend")?;
     let named = params.user_id.as_deref();
     require_own_name(principal, named)?;
     require_own_name(principal, Some(&params.requested_by_user_id))?;
+    let trust = runtime.e2ee_gateway.trust_port();
     let outcome = runtime.block_on_sync("tokio runtime unavailable", async {
         Ok(match &runtime.loro_runner {
-            Some(runner) => edit_and_resend(runner, workspace_id, &params).await,
+            Some(runner) => edit_and_resend(runner, trust.as_ref(), workspace_id, &params).await,
             None => Err(refusal("INTERNAL_ERROR", "Session storage is unavailable.")),
         })
     })?;
@@ -136,6 +143,7 @@ pub(crate) fn session_edit_and_resend(
 
 async fn edit_and_resend(
     runner: &LoroSessionRunner,
+    trust: &dyn crate::E2eeWorkspaceTrustPort,
     workspace_id: &WorkspaceId,
     params: &EditParams,
 ) -> Result<(), Refusal> {
@@ -174,12 +182,9 @@ async fn edit_and_resend(
         ));
     }
     let is_roost = meta.history_backend.as_deref() == Some("roost");
-    let history = if is_roost {
-        data_plane.roost_read_raw_entries(workspace_id, session_id)
-    } else {
-        data_plane.read_loro_session_history_entries(workspace_id, session_id)
-    }
-    .map_err(internal)?;
+    let history = data_plane
+        .read_history_entries(workspace_id, session_id, is_roost)
+        .map_err(internal)?;
     let last_user = history
         .iter()
         .rev()
@@ -248,6 +253,22 @@ async fn edit_and_resend(
         })
     });
 
+    let input_config_val = Value::Object(input_config);
+    let e2ee_intent = crate::machine_input_intent::maybe_sign_machine_turn_input(
+        runner.deps.engine.as_ref(),
+        trust,
+        workspace_id,
+        &runner.deps.machine_id,
+        &meta.machine_id,
+        session_id,
+        replacement,
+        &input_config_val,
+        None,
+        None,
+        None,
+    )
+    .map_err(|_| refusal("E2EE_SIGNATURE_UNAVAILABLE", "e2ee_signature_unavailable"))?;
+
     runner.stop_session_runtime(workspace_id, session_id).await;
     let now_ms = runner.deps.clock.now_epoch_ms().as_i64();
     let meta_fields = BTreeMap::from([
@@ -274,8 +295,9 @@ async fn edit_and_resend(
                 turn_id: replacement.to_string(),
                 user_id: params.requested_by_user_id.clone(),
                 text: prompt,
-                input_config: Value::Object(input_config),
+                input_config: input_config_val,
                 timestamp: params.timestamp.clone(),
+                e2ee_intent,
             },
             meta_fields,
         )

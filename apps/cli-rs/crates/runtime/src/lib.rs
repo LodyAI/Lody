@@ -6,21 +6,43 @@ mod acp_resume_handover;
 pub mod actor;
 mod agent_switch_handover;
 mod app_service;
+mod attachment_backfill;
 mod attachments;
+pub(crate) mod automation_capacity;
+#[cfg(test)]
+#[path = "automation_capacity_tests.rs"]
+mod automation_capacity_tests;
+pub(crate) mod automation_compact;
+#[cfg(test)]
+#[path = "automation_compact_tests.rs"]
+mod automation_compact_tests;
 pub(crate) mod automation_dispatch;
+pub(crate) mod automation_pr_events;
+#[cfg(test)]
+#[path = "automation_pr_events_tests.rs"]
+mod automation_pr_events_tests;
 pub mod automation_runner;
 mod cloud_provider;
 mod code_collab_rpc;
+mod codex_image_gen;
+mod conversation_parity;
 pub(crate) mod delivery_runner;
 #[cfg(test)]
 #[path = "delivery_runner_tests.rs"]
 mod delivery_runner_tests;
+pub(crate) mod e2ee_acp_interaction;
 pub mod e2ee_gateway;
+pub mod e2ee_workflow_grant;
 mod finalize_runner;
+pub mod gh_shim;
+pub mod git_credential_broker;
+pub mod git_identity;
 pub mod github_poller;
+pub mod gitlab_mr_poller;
 pub mod history_import;
 mod invocation_context;
 mod kernel_action_exec;
+mod live_activity;
 pub mod lock;
 mod loro_cancel;
 mod loro_local_project_delete;
@@ -33,34 +55,68 @@ mod loro_session_lifecycle;
 mod loro_session_runner;
 mod loro_workdir;
 mod machine_agent_config;
+mod machine_input_intent;
+pub mod machine_metadata_prefs;
+#[cfg(test)]
+mod machine_metadata_prefs_tests;
 pub mod machine_monitor;
+pub mod managed_profile;
+mod managed_runtime_updates;
+pub(crate) mod mcp_auth;
 mod mcp_catalog;
 mod mcp_catalog_helpers;
 mod mcp_catalog_official_mcp;
 mod mcp_cloud_wake;
 mod mcp_mounts;
+pub(crate) mod mcp_relay;
 mod mcp_remote_dispatch;
 mod mcp_session_orchestration;
 mod mcp_session_read;
 mod mcp_session_read_helpers;
 mod mcp_tools_extra;
 pub(crate) mod memory_providers;
+mod native_session_archive;
+#[cfg(test)]
+mod native_session_archive_tests;
+mod notifications;
+mod plugin_mcp;
+mod plugin_session_events;
 mod plugin_worker;
-pub use plugin_worker::EncryptedPluginRootResolver;
+mod plugin_workflow_provider;
+mod session_inbox_deliver;
+#[cfg(test)]
+mod session_inbox_deliver_tests;
+pub mod sqlite_repo_maintenance;
+pub(crate) mod subagent_batcher;
+pub use plugin_worker::{DeclaredWorkflowGrantCheck, EncryptedPluginRootResolver};
+mod cloud_mounts;
 pub mod pr_poller_runner;
+mod project_group;
 mod project_ops;
+mod prompt_provenance;
 pub mod pty;
+mod rate_limits;
 mod remote_read_sync;
-pub mod remote_sync_runner;
 mod roost_history;
+mod runtime_query;
 mod runtime_workdir;
 mod schedule_commands;
 pub mod schedule_runner;
 mod session_chat_data_plane;
+mod session_cleanup;
+#[cfg(test)]
+mod session_cleanup_tests;
 mod session_fork;
+mod session_gc;
+mod session_gc_child_activity;
+#[cfg(test)]
+mod session_gc_tests;
 mod session_goal;
 mod session_history_sink;
+mod session_usage;
 pub mod sorbet_bridge;
+mod sorbet_retire;
+mod sorbet_rpc;
 mod startup_supervisors;
 pub mod system_effects;
 pub mod task_scope;
@@ -78,9 +134,26 @@ mod ts_schedule_sync_gate;
 mod ts_schedule_targets;
 mod turn_diff_stats;
 mod turn_execution_content;
+mod turn_file_diff;
+#[cfg(test)]
+#[path = "turn_file_diff_tests.rs"]
+mod turn_file_diff_tests;
+mod turn_file_evidence;
+mod turn_robustness;
+mod wake_resume;
+#[cfg(test)]
+mod wake_resume_tests;
 mod web_preview;
 pub mod workspace;
 mod workspace_bundle;
+mod workspace_git_state;
+mod workspace_move_files;
+mod worktree_archive;
+#[cfg(test)]
+#[path = "worktree_archive_tests.rs"]
+mod worktree_archive_tests;
+mod worktree_script;
+mod worktree_setup;
 
 pub use e2ee_gateway::{
     AuthorizedRemoteE2eeRequest, ContinuationProvenancePort, E2eeLedgerDeviceRecord,
@@ -89,6 +162,10 @@ pub use e2ee_gateway::{
     RealtimeJournal, RealtimeJournalStorePort, UnavailableE2eeWorkspaceTrust,
 };
 pub use github_poller::HttpGithubPollerClient;
+pub use machine_agent_config::detect_available_default_builtin_cli_types;
+pub use machine_input_intent::{
+    DerivationOriginRef, ScheduleRunRef, VerifiedStoredTurnIntent, verify_stored_turn_intent,
+};
 pub use pty::PortablePtyManager;
 pub use sorbet_bridge::{
     DaemonStoreMirrorSink, SORBET_MIRROR_STAMP_RENEWAL_MS, assert_json_has_no_secret_fields,
@@ -110,7 +187,8 @@ use lody_app::{
     DaemonStatusView, ErrorCode, HistoryTurnRecord, LocalE2eeControlPort, LocalProjectId,
     MachineId, McpHttpEndpointConfig, PortError, PortErrorKind, PortResult, ProfileId,
     ScheduleEditPatch, SessionId, SessionRuntimeStatus, StorageLeaseMode, TurnId, UserId,
-    VerifiedPrincipal, WorkspaceId, WorkspaceSecurityMode, enforce_query_policy,
+    VerifiedPrincipal, WorkspaceId, WorkspaceSecurityMode, enforce_command_policy,
+    enforce_query_policy,
 };
 use lody_kernel::SessionPhase;
 use lody_ports::{
@@ -118,19 +196,15 @@ use lody_ports::{
     AdmittedTurnInput, AgentConfigRecord, ArtifactRegistryPort, AutomationProgramContext,
     AutomationSandboxPort, AutomationStorePort, AutomationWorkspaceScope, BackendPort, ClockPort,
     DataPlaneSyncPort, DiffStorePort, EnginePort, GithubPollerClientPort, HistoryPort,
-    IdGeneratorPort, InboxCategory, InboxStorePort, MachineIdentityPort, MachineMonitorSampler,
-    McpServerMount, PrPollerStorePort, PreviewCandidateRecord, ProjectStorePort, PtyPort,
-    ScheduleLedgerPort, ScheduleRepoPort, StorageLeasePort, TerminalOpenSpec, WorktreePort,
+    IdGeneratorPort, InboxCategory, InboxStorePort, MachineIdentityPort, McpServerMount,
+    PrPollerStorePort, PreviewCandidateRecord, ProjectStorePort, PtyPort, ScheduleLedgerPort,
+    ScheduleRepoPort, StorageLeasePort, TerminalOpenSpec, WorktreePort,
     validate_schedule_identifier, validate_schedule_prompt, validate_schedule_title,
 };
 use lody_telemetry::ResultObserveExt as _;
 use parking_lot::RwLock;
 pub use pr_poller_runner::{
     PrPollPassSummary, PrPollTargetSpec, collect_workspace_pr_poll_targets, poll_github_targets,
-};
-pub use remote_sync_runner::{
-    DEFAULT_CLOUD_REMOTE_ID, RemoteSyncWakeReason, WorkspaceRemoteSyncState,
-    tick_workspace_remote_sync, tick_workspace_remote_sync_at,
 };
 use schedule_runner::tick_workspace_schedules;
 use serde_json::{Value, json};
@@ -196,13 +270,18 @@ type AmbientGhTokenCache = Arc<parking_lot::Mutex<Option<(u64, Option<String>)>>
 type FallbackDispatchLockMap =
     Arc<parking_lot::Mutex<BTreeMap<WorkspaceId, Arc<tokio::sync::Mutex<()>>>>>;
 
+pub type ProviderSetupChecker =
+    Arc<dyn Fn(&WorkspaceId, &Value) -> PortResult<Value> + Send + Sync>;
+
 #[derive(Clone)]
 pub struct DaemonRuntime {
-    machine_monitor: Arc<dyn MachineMonitorSampler>,
+    machine_monitor: Arc<machine_monitor::HostMachineMonitorSampler>,
     roost_history: Arc<roost_history::RoostHistoryService>,
     attachments: Arc<attachments::LocalSessionAttachmentStore>,
+    attachment_backfill: Arc<attachment_backfill::AttachmentBackfillCoordinator>,
     project_catalog_data_dir: Option<PathBuf>,
     workspace_bundle: Arc<workspace_bundle::LocalWorkspaceBundleService>,
+    local_workspaces: Option<Arc<dyn lody_ports::LocalWorkspacesPort>>,
     data_plane: Option<Arc<dyn DataPlaneSyncPort>>,
     data_plane_slot: Arc<RwLock<Option<Arc<dyn DataPlaneSyncPort>>>>,
     push_sink_slot: Arc<RwLock<Option<Arc<dyn lody_ports::DataPlanePushSink>>>>,
@@ -228,20 +307,32 @@ pub struct DaemonRuntime {
     auto_title_in_flight: Arc<parking_lot::Mutex<std::collections::BTreeSet<(String, String)>>>,
     fallback_dispatch_locks: FallbackDispatchLockMap,
     gh_token_cache: AmbientGhTokenCache,
+    pub(crate) provider_quota_updates: rate_limits::ProviderQuotaRevisions,
+    pub(crate) gitlab_mr_poller: Arc<gitlab_mr_poller::GitLabMrPollerClient>,
+    pub(crate) git_identity_cache: Arc<git_identity::GitIdentityCache>,
+    pub(crate) git_cred_brokers: Arc<git_credential_broker::WorkspaceBrokerRegistry>,
+    pub(crate) refreshed_project_git_workspaces:
+        Arc<parking_lot::Mutex<std::collections::HashSet<WorkspaceId>>>,
     settling_timeout: Duration,
     permission_timeout: Duration,
     cancel_drain_timeout: Duration,
     launch_mode: String,
     schedules_disabled_override: Arc<std::sync::atomic::AtomicBool>,
     tonbo_hold: Arc<TonboHoldManager>,
+    wake_monitor_started: Arc<std::sync::atomic::AtomicBool>,
     code_collab_v3_host_instance: String,
     code_collab_v3_diff_slots: Arc<Semaphore>,
     code_collab_v3_diff: Arc<parking_lot::Mutex<code_collab_rpc::DiffV3Registry>>,
     code_collab_v3_diff_detail: Arc<parking_lot::Mutex<code_collab_rpc::DiffDetailV3Registry>>,
     code_collab_v3_browse: Arc<code_collab_rpc::BrowseV3Registry>,
     code_collab_v3_files: Arc<code_collab_rpc::FilesV3Registry>,
+    pub(crate) mcp_auth: Arc<mcp_auth::McpAuthService>,
     pub(crate) diff_stats: Arc<turn_diff_stats::DiffStatsCoordinator>,
     memory_providers: Arc<std::sync::OnceLock<Arc<memory_providers::MemoryProviderRegistry>>>,
+    provider_setup_checker: Arc<RwLock<Option<ProviderSetupChecker>>>,
+    default_builtin_cli_types: Arc<RwLock<Option<Vec<String>>>>,
+    provider_setup_workers:
+        Arc<parking_lot::Mutex<BTreeMap<WorkspaceId, Arc<tokio::sync::Notify>>>>,
     owned_tokio: Option<Arc<tokio::runtime::Runtime>>,
     // Keep last so runtime-held data-plane/runner handles drop before `deps.storage_lease`.
     pub(crate) deps: Arc<DaemonDependencies>,
@@ -282,6 +373,13 @@ impl DaemonRuntime {
         let workspaces = Arc::new(RwLock::new(FleetWorkspaceTable::default()));
         let data_plane_slot = Arc::new(RwLock::new(None));
         let push_sink_slot = Arc::new(RwLock::new(None));
+        let mcp_auth = Arc::new(mcp_auth::McpAuthService::new(
+            deps.machine_id.clone(),
+            None,
+            Arc::clone(&deps.clock),
+            Arc::clone(&data_plane_slot),
+            Arc::clone(&push_sink_slot),
+        ));
         let diff_stats = Arc::new(turn_diff_stats::DiffStatsCoordinator::new(
             Arc::clone(&deps),
             Arc::clone(&data_plane_slot),
@@ -289,12 +387,11 @@ impl DaemonRuntime {
             None,
             root_cancel.child_token(),
         ));
-        let machine_monitor: Arc<dyn MachineMonitorSampler> =
-            Arc::new(machine_monitor::HostMachineMonitorSampler::new(
-                deps.machine_id.0.clone(),
-                Arc::clone(&deps.clock),
-                Arc::clone(&deps.ids),
-            ));
+        let machine_monitor = Arc::new(machine_monitor::HostMachineMonitorSampler::new(
+            deps.machine_id.0.clone(),
+            Arc::clone(&deps.clock),
+            Arc::clone(&deps.ids),
+        ));
         let roost_history = Arc::new(roost_history::RoostHistoryService::new());
         let attachments = Arc::new(attachments::LocalSessionAttachmentStore::new(
             deps.machine_id.0.clone(),
@@ -305,6 +402,7 @@ impl DaemonRuntime {
         let workspace_bundle = Arc::new(workspace_bundle::LocalWorkspaceBundleService::new(
             deps.machine_id.0.clone(),
             Arc::clone(&deps.clock),
+            Arc::clone(&push_sink_slot),
         ));
         let store_mirror_sink = Arc::new(DaemonStoreMirrorSink::new(
             deps.machine_id.clone(),
@@ -327,11 +425,14 @@ impl DaemonRuntime {
             machine_monitor,
             roost_history,
             attachments,
+            attachment_backfill: Arc::new(attachment_backfill::AttachmentBackfillCoordinator::new()),
             project_catalog_data_dir: None,
             workspace_bundle,
+            local_workspaces: None,
             data_plane: None,
             data_plane_slot,
             push_sink_slot,
+            provider_quota_updates: Arc::new(parking_lot::Mutex::new(BTreeMap::new())),
             remote_sync_handle: Arc::new(RwLock::new(None)),
             remote_retry_state: Arc::new(mcp_remote_dispatch::RemoteRetryCoordinator::default()),
             store_mirror_sink,
@@ -356,6 +457,12 @@ impl DaemonRuntime {
             )),
             fallback_dispatch_locks: Arc::new(parking_lot::Mutex::new(BTreeMap::new())),
             gh_token_cache: Arc::new(parking_lot::Mutex::new(None)),
+            gitlab_mr_poller: Arc::new(gitlab_mr_poller::GitLabMrPollerClient::default()),
+            git_identity_cache: Arc::new(git_identity::GitIdentityCache::default()),
+            git_cred_brokers: Arc::new(git_credential_broker::WorkspaceBrokerRegistry::default()),
+            refreshed_project_git_workspaces: Arc::new(parking_lot::Mutex::new(
+                std::collections::HashSet::new(),
+            )),
             settling_timeout,
             permission_timeout: permission_timeout_from_env(),
             cancel_drain_timeout: Duration::from_millis(
@@ -365,14 +472,19 @@ impl DaemonRuntime {
             launch_mode: "unknown".to_string(),
             schedules_disabled_override: Arc::new(std::sync::atomic::AtomicBool::new(false)),
             tonbo_hold,
+            wake_monitor_started: Arc::new(std::sync::atomic::AtomicBool::new(false)),
             code_collab_v3_host_instance: uuid::Uuid::new_v4().simple().to_string(),
             code_collab_v3_diff_slots: Arc::new(Semaphore::new(8)),
             code_collab_v3_diff: Arc::default(),
             code_collab_v3_diff_detail: Arc::default(),
             code_collab_v3_browse: Arc::new(code_collab_rpc::BrowseV3Registry::default()),
             code_collab_v3_files: Arc::new(code_collab_rpc::FilesV3Registry::default()),
+            mcp_auth,
             diff_stats,
             memory_providers: Arc::new(std::sync::OnceLock::new()),
+            provider_setup_checker: Arc::new(RwLock::new(None)),
+            default_builtin_cli_types: Arc::new(RwLock::new(None)),
+            provider_setup_workers: Arc::new(parking_lot::Mutex::new(BTreeMap::new())),
             owned_tokio,
         }
     }
@@ -450,9 +562,6 @@ impl DaemonRuntime {
         let sink: Arc<dyn lody_agent::StoreMirrorSink> = Arc::clone(&self.store_mirror_sink) as _;
         let sub = sorbet.subscribe_store_mirror(Arc::clone(&sink)).await?;
         *self.store_mirror_sub.lock() = Some(sub);
-        if let Some(mirror) = sorbet.read_store_mirror().await? {
-            sink.on_store_mirror_changed(mirror);
-        }
         Ok(())
     }
 
@@ -584,16 +693,27 @@ impl DaemonRuntime {
         &self,
         workspace_id: &WorkspaceId,
     ) -> PortResult<WorkspaceSecurityMode> {
-        match self.deps.engine.read_workspace_security_mode(workspace_id) {
-            Ok(mode) => Ok(mode),
-            Err(err)
-                if err.kind == PortErrorKind::Unavailable
-                    && !self.deps.engine.is_connected()
-                    && workspace_id.0 == "local" =>
-            {
-                Ok(WorkspaceSecurityMode::Plaintext)
-            }
-            Err(err) => Err(err),
+        cloud_mounts::resolve_workspace_mode(self.deps.engine.as_ref(), workspace_id)
+    }
+
+    pub(crate) fn ensure_connected_member_plaintext_workspace(
+        &self,
+        caller: &VerifiedPrincipal,
+        workspace_id: &WorkspaceId,
+    ) -> PortResult<()> {
+        if !matches!(caller, VerifiedPrincipal::ConnectedMember { .. }) {
+            return Ok(());
+        }
+        match self.resolve_workspace_mode(workspace_id) {
+            Ok(WorkspaceSecurityMode::Plaintext) => Ok(()),
+            Ok(WorkspaceSecurityMode::Encrypted { .. }) => Err(PortError::new(
+                PortErrorKind::Forbidden,
+                crate::machine_input_intent::E2EE_REFUSAL_SIGNATURE_MISSING,
+            )),
+            Ok(WorkspaceSecurityMode::Unknown) | Err(_) => Err(PortError::new(
+                PortErrorKind::Unavailable,
+                "WORKSPACE_SECURITY_MODE_UNKNOWN",
+            )),
         }
     }
 
@@ -638,6 +758,12 @@ impl DaemonRuntime {
                         turn_id: turn_id.clone(),
                         prompt_text: prompt_text.clone(),
                         adapter_id: adapter_id.clone(),
+                        input_config: Some(json!({
+                            "prompt": prompt_text,
+                            "agentConfigId": adapter_id,
+                        })),
+                        derived_from: None,
+                        schedule_run: None,
                     })
                     .map_err(|_| {
                         PortError::machine_signing_unavailable("E2EE_MACHINE_SIGNING_UNAVAILABLE")
@@ -669,17 +795,70 @@ impl DaemonRuntime {
         workspace_id: &WorkspaceId,
         explicit_mode: Option<WorkspaceSecurityMode>,
     ) -> PortResult<AttachedWorkspaceView> {
+        self.maybe_start_wake_resume_monitor();
         let mode = match explicit_mode {
             Some(m) => m,
             None => self.resolve_workspace_mode(workspace_id)?,
         };
+        // Writing earlier would create a plaintext room in a workspace that turns out encrypted.
+        if mode != WorkspaceSecurityMode::Unknown {
+            self.maybe_publish_machine_dotlody_path(workspace_id);
+        }
         self.ensure_not_shutting_down()?;
         let view = self
             .workspaces
             .write()
             .attach(workspace_id, mode, &self.root_cancel)?;
         self.ensure_workspace_supervisor(workspace_id);
+        project_ops::schedule_workspace_project_git_refresh(self, workspace_id);
+        crate::machine_agent_config::resume_pending_provider_setups(self, workspace_id);
+        self.maybe_enable_attachment_backfill(workspace_id);
         Ok(view)
+    }
+
+    pub(crate) fn maybe_enable_attachment_backfill(&self, workspace_id: &WorkspaceId) {
+        if self.remote_sync_handle.read().is_none() || self.root_cancel.is_cancelled() {
+            return;
+        }
+        let Some(data_plane) = self.data_plane.as_ref().cloned() else {
+            return;
+        };
+        let Some(workspace_encrypted) = attachment_backfill::resolve_backfill_encryption_mode(
+            self.deps.engine.read_workspace_security_mode(workspace_id),
+        ) else {
+            return;
+        };
+        let roost_cb = Arc::downgrade(&self.roost_history);
+        let roost_mutated: Arc<RwLock<Option<session_history_sink::RoostMutatedCallback>>> =
+            Arc::new(RwLock::new(Some(Arc::new(move |ws, sid| {
+                if let Some(roost) = roost_cb.upgrade() {
+                    roost.notify_external_change(ws, &SessionId(sid.to_string()));
+                }
+            }))));
+        self.attachment_backfill
+            .enable_workspace(attachment_backfill::BackfillContext {
+                deps: Arc::clone(&self.deps),
+                data_plane,
+                local_e2ee_control: Arc::clone(&self.local_e2ee_control),
+                push_sink: Arc::clone(&self.push_sink_slot),
+                roost_mutated,
+                session_files_root: self.attachments.root_dir().join("session-files"),
+                workspace_id: workspace_id.clone(),
+                workspace_encrypted,
+            });
+    }
+
+    pub(crate) fn enable_attachment_backfill_for_mounted_workspaces(&self) {
+        let workspace_ids: Vec<WorkspaceId> = self
+            .workspaces
+            .read()
+            .list_views()
+            .into_iter()
+            .map(|v| v.workspace_id)
+            .collect();
+        for ws in workspace_ids {
+            self.maybe_enable_attachment_backfill(&ws);
+        }
     }
 
     pub(crate) fn ensure_workspace_supervisor(&self, workspace_id: &WorkspaceId) {
@@ -721,29 +900,33 @@ impl DaemonRuntime {
         }
     }
 
-    /// Signals an explicit remote-sync reconnect for `workspace_id`, clearing any active
-    /// failure backoff window and waking the workspace supervisor immediately.
-    pub fn request_workspace_remote_reconnect(&self, workspace_id: &WorkspaceId) {
-        let wake_opt = {
-            let table = self.workspaces.read();
-            let Some(mount) = table.get(workspace_id) else {
-                return;
-            };
-            if let Some(sync) = mount.remote_sync_state() {
-                sync.lock().request_reconnect();
-            }
-            mount.supervisor_wake().cloned()
-        };
-        if let Some(wake) = wake_opt {
+    /// Runs once the cloud connection is attached: the state it needs may predate it.
+    pub(crate) fn wake_mounts_after_cloud_attach(&self) {
+        for view in self.workspaces.read().list_views() {
+            self.spawn_restore_machine_document(&view.workspace_id);
+        }
+        for wake in self.workspaces.read().supervisor_wakes() {
             wake.notify_one();
         }
     }
 
-    pub(crate) fn request_all_workspaces_remote_reconnect(&self) {
-        let wakes = self.workspaces.read().request_all_remote_reconnects();
-        for wake in wakes {
-            wake.notify_one();
+    fn spawn_restore_machine_document(&self, workspace_id: &WorkspaceId) {
+        if self.root_cancel.is_cancelled() || tokio::runtime::Handle::try_current().is_err() {
+            return;
         }
+        let Some(dp) = self.data_plane.as_ref().cloned() else {
+            return;
+        };
+        let push_sink = Arc::clone(&self.push_sink_slot);
+        let ws = workspace_id.clone();
+        let mid = self.deps.machine_id.0.clone();
+        drop(tokio::task::spawn_blocking(move || {
+            if let Ok(true) = dp.restore_machine_document(&ws, &mid)
+                && let Some(sink) = push_sink.read().clone()
+            {
+                sink.notify_room_updated(&ws.0, lody_ports::DataPlaneRoom::Meta);
+            }
+        }));
     }
 
     pub(crate) fn automation_dispatch_lock_for(
@@ -790,11 +973,7 @@ impl DaemonRuntime {
         self.archived_sessions
             .write()
             .retain(|(ws, _), _| ws != workspace_id);
-        ignore_unwired(
-            self.deps
-                .engine
-                .remove_workspace_remote(workspace_id, DEFAULT_CLOUD_REMOTE_ID),
-        )?;
+        ignore_unwired(self.deps.engine.remove_workspace_remotes(workspace_id))?;
         self.deps.inbox.erase_workspace_inbox(workspace_id)?;
         self.deps.diff_store.erase_workspace_diffs(workspace_id)?;
         ignore_unwired(
@@ -832,7 +1011,9 @@ impl DaemonRuntime {
         workspace_id: &WorkspaceId,
         erase_local_state: bool,
     ) -> PortResult<usize> {
+        self.attachment_backfill.disable_workspace(workspace_id);
         self.store_mirror_sink.unregister_workspace(workspace_id);
+        self.deps.diff_store.close_workspace(workspace_id);
         self.e2ee_gateway.invalidate_machine_sharing_cache();
         let disposition = self.workspaces.write().begin_detach(workspace_id);
 
@@ -897,6 +1078,30 @@ impl DaemonRuntime {
         explicit_base_branch: Option<String>,
         use_worktree: bool,
         custom_acp: Option<CustomCommandSpec>,
+    ) -> PortResult<SessionHandle> {
+        self.ensure_session_actor_with_config(
+            workspace_id,
+            session_id,
+            local_project_id,
+            explicit_project_root,
+            explicit_base_branch,
+            use_worktree,
+            custom_acp,
+            None,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn ensure_session_actor_with_config(
+        &self,
+        workspace_id: &WorkspaceId,
+        session_id: &SessionId,
+        local_project_id: Option<LocalProjectId>,
+        explicit_project_root: Option<PathBuf>,
+        explicit_base_branch: Option<String>,
+        use_worktree: bool,
+        custom_acp: Option<CustomCommandSpec>,
+        session_config: Option<lody_ports::AcpSessionStartupConfig>,
     ) -> PortResult<SessionHandle> {
         if let Some(existing) = self.session_handle(workspace_id, session_id)
             && !existing.is_closed()
@@ -1008,6 +1213,7 @@ impl DaemonRuntime {
                 base_branch,
                 use_worktree,
                 custom_acp,
+                session_config,
                 settling_timeout: self.settling_timeout,
                 permission_timeout: self.permission_timeout,
                 cancel_drain_timeout: self.cancel_drain_timeout,
@@ -1022,6 +1228,7 @@ impl DaemonRuntime {
             Arc::clone(&self.acp_start_semaphore),
             self.data_plane.clone(),
             Some(self.mcp_workspace_trust()),
+            Some(mcp_auth::build_http_relay_preparer(&self.mcp_auth)),
             Some(Arc::clone(&self.diff_stats)),
         );
         mount.insert_session(session_id.clone(), handle.clone());
@@ -1045,6 +1252,9 @@ impl DaemonRuntime {
         custom_acp: Option<CustomCommandSpec>,
         mcp_server_ids: Vec<String>,
         prompt: String,
+        title: Option<String>,
+        mode_id: Option<String>,
+        model_id: Option<String>,
     ) -> PortResult<AppResponse> {
         if self.is_session_archived(&workspace_id, &session_id) {
             return Err(PortError::session_archived(&session_id.0));
@@ -1076,7 +1286,28 @@ impl DaemonRuntime {
         let custom_acp_persist = custom_acp.clone();
         let local_project_id_persist = local_project_id.clone();
         let explicit_base_branch_persist = explicit_base_branch.clone();
+        let title_persist = title
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(ToOwned::to_owned);
+        let session_config = if mode_id.is_some() || model_id.is_some() {
+            Some(lody_ports::AcpSessionStartupConfig {
+                model_id,
+                mode_id,
+                config_option_values: BTreeMap::new(),
+                resolve_additional_directories: None,
+            })
+        } else {
+            None
+        };
+        let dp_opt = self.data_plane_slot.read().clone();
         tokio::task::spawn_blocking(move || -> PortResult<()> {
+            if let Some(dp) = dp_opt.as_ref()
+                && dp.is_meta_doc_deleted(&ws_persist, &format!("session-{}", sid_persist.0))?
+            {
+                return Err(PortError::session_deleted(&sid_persist.0));
+            }
             deps.inbox.admit_turn(&AdmittedTurnInput {
                 workspace_id: ws_persist.clone(),
                 session_id: sid_persist.clone(),
@@ -1124,6 +1355,9 @@ impl DaemonRuntime {
                         if meta.base_branch.is_none() {
                             meta.base_branch = explicit_base_branch_persist;
                         }
+                        if meta.title.is_none() {
+                            meta.title = title_persist;
+                        }
                         deps.engine
                             .upsert_session_meta(&meta)
                             .log_warn_if_err("runtime.upsert_session_meta");
@@ -1151,7 +1385,7 @@ impl DaemonRuntime {
                                 deleted: false,
                                 local_project_id: local_project_id_persist,
                                 base_branch: explicit_base_branch_persist,
-                                title: None,
+                                title: title_persist,
                                 status: lody_ports::SessionRunStatus::Running,
                                 queue_paused: false,
                                 queued_count: 0,
@@ -1171,7 +1405,7 @@ impl DaemonRuntime {
         .await
         .map_err(|e| PortError::new(PortErrorKind::Internal, e.to_string()))??;
 
-        let handle = self.ensure_session_actor(
+        let handle = self.ensure_session_actor_with_config(
             &workspace_id,
             &session_id,
             local_project_id,
@@ -1179,6 +1413,7 @@ impl DaemonRuntime {
             explicit_base_branch,
             use_worktree,
             custom_acp,
+            session_config,
         )?;
         handle.wake_inbox().await?;
         self.wake_workspace_supervisor(&workspace_id);
@@ -1217,7 +1452,7 @@ impl DaemonRuntime {
             }
             other => other,
         };
-        self.enforce_command_policy_for_workspace(caller, &cmd)?;
+        enforce_command_policy(caller, &cmd)?;
 
         match cmd {
             AppCommand::ConfigureBackendProfile { profile } => Ok(AppResponse::ProfileConfigured {
@@ -1308,6 +1543,9 @@ impl DaemonRuntime {
                 custom_acp,
                 mcp_server_ids,
                 prompt,
+                title,
+                mode_id,
+                model_id,
             } => {
                 self.admit_turn_and_wake(
                     caller,
@@ -1322,6 +1560,9 @@ impl DaemonRuntime {
                     custom_acp,
                     mcp_server_ids,
                     prompt,
+                    title,
+                    mode_id,
+                    model_id,
                 )
                 .await
             }
@@ -1374,6 +1615,9 @@ impl DaemonRuntime {
                         custom_acp,
                         mcp_server_ids,
                         prompt,
+                        None,
+                        mode_id,
+                        model_id,
                     )
                     .await
                 }
@@ -1441,6 +1685,7 @@ impl DaemonRuntime {
                 session_id,
                 decision,
             } => {
+                self.ensure_connected_member_plaintext_workspace(caller, &workspace_id)?;
                 let request_id = decision.request_id.clone();
                 self.tonbo_hold.mark_activity("permission-resolved");
                 if let Some(handle) = self.session_handle(&workspace_id, &session_id) {
@@ -1473,6 +1718,10 @@ impl DaemonRuntime {
                 self.archive_single_session(&workspace_id, &session_id)
                     .await?;
                 Ok(AppResponse::SessionArchived { session_id })
+            }
+            AppCommand::DeliverSessionInbox { req } => {
+                let outcome = self.deliver_session_inbox_async(caller, req).await?;
+                Ok(AppResponse::SessionInboxDelivered(outcome))
             }
             AppCommand::ProposeSchedule {
                 workspace_id,
@@ -1950,6 +2199,10 @@ impl DaemonRuntime {
                                 mode,
                                 &self.root_cancel,
                             ));
+                            crate::machine_agent_config::resume_pending_provider_setups(
+                                self,
+                                &workspace_id,
+                            );
                         }
                         self.managed_runs_for_workspace(&workspace_id)
                     }
@@ -1984,9 +2237,39 @@ impl DaemonRuntime {
                 cols,
                 rows,
             } => {
-                let cwd = self.resolve_terminal_cwd(&session_id).await?;
+                let (cwd, target_meta) = self.resolve_terminal_target(&session_id).await?;
                 let (shell_program, shell_args) = self.deps.shell_command.clone();
-                let env = (self.deps.terminal_env_builder)(&session_id.0);
+                let mut env = (self.deps.terminal_env_builder)(&session_id.0);
+                let patch = match self.git_identity_cache.session_patch(&session_id.0) {
+                    Some(cached) => cached,
+                    None => match (target_meta, &self.data_plane) {
+                        (Some((ws, meta)), Some(dp)) => {
+                            let workspace_encrypted = !matches!(
+                                self.deps.engine.read_workspace_security_mode(&ws),
+                                Ok(WorkspaceSecurityMode::Plaintext)
+                            );
+                            let patch = git_identity::resolve_session_git_identity_patch(
+                                &self.git_identity_cache,
+                                &self.deps.clock,
+                                dp,
+                                self.deps.backend.as_ref(),
+                                self.project_catalog_data_dir.as_deref(),
+                                &ws,
+                                meta.owner_user_id.as_deref(),
+                                workspace_encrypted,
+                                Some(&cwd),
+                            )
+                            .await;
+                            self.git_identity_cache
+                                .record_session_patch(&session_id.0, patch.clone());
+                            patch
+                        }
+                        _ => git_identity::GitIdentityEnvPatch::from_identity(
+                            &git_identity::resolve_session_git_identity(None, false, None, None),
+                        ),
+                    },
+                };
+                patch.apply_to_map(&mut env);
                 let out = self.deps.pty.open_terminal(TerminalOpenSpec {
                     session_id,
                     cwd,
@@ -2076,360 +2359,11 @@ impl DaemonRuntime {
         }
     }
 
-    pub async fn query_async(
-        &self,
-        caller: &VerifiedPrincipal,
-        query: AppQuery,
-    ) -> PortResult<AppResponse> {
-        enforce_query_policy(caller, &query)?;
-
-        match query {
-            AppQuery::GetSessionStatuses {
-                workspace_id,
-                session_ids,
-            } => {
-                let now_ms = self.deps.clock.now_epoch_ms().as_u64();
-                let mut statuses = Vec::with_capacity(session_ids.len());
-                for sid in session_ids {
-                    if let Some(handle) = self.session_handle(&workspace_id, &sid)
-                        && let Ok((phase, live_out_of_turn)) = handle.inspect_status(now_ms).await
-                    {
-                        let (exec_state, phase_str, active_turn_id) = match phase {
-                            SessionPhase::Idle { .. } if live_out_of_turn => {
-                                ("busy", "running", None)
-                            }
-                            SessionPhase::Idle { .. } => ("idle", "idle", None),
-                            SessionPhase::Preparing { invocation, .. } => {
-                                ("busy", "initializing", Some(TurnId(invocation.turn_id)))
-                            }
-                            SessionPhase::Running(running) => {
-                                let p = if running.pending_permissions.is_empty() {
-                                    "running"
-                                } else {
-                                    "waiting_permission"
-                                };
-                                ("busy", p, Some(TurnId(running.invocation.turn_id)))
-                            }
-                            SessionPhase::Settling { invocation, .. } => {
-                                ("busy", "settling", Some(TurnId(invocation.turn_id)))
-                            }
-                            SessionPhase::Archived => ("idle", "archived", None),
-                        };
-                        statuses.push(SessionRuntimeStatus {
-                            session_id: sid,
-                            execution_state: exec_state.to_string(),
-                            phase: phase_str.to_string(),
-                            active_turn_id,
-                        });
-                    } else if let Some(runner) = &self.loro_runner {
-                        let live = runner.live_status(&workspace_id, &sid.0, false);
-                        let (exec_state, phase_str) = match live.state.as_str() {
-                            "initializing" => ("busy", "initializing"),
-                            "running" => ("busy", "running"),
-                            "waiting" => ("busy", "waiting_permission"),
-                            "settling" => ("busy", "settling"),
-                            _ if runner.is_session_archived(&workspace_id, &sid.0) => {
-                                ("idle", "archived")
-                            }
-                            _ => ("idle", "idle"),
-                        };
-                        statuses.push(SessionRuntimeStatus {
-                            session_id: sid,
-                            execution_state: exec_state.to_string(),
-                            phase: phase_str.to_string(),
-                            active_turn_id: None,
-                        });
-                    } else {
-                        statuses.push(SessionRuntimeStatus {
-                            session_id: sid,
-                            execution_state: "idle".to_string(),
-                            phase: "idle".to_string(),
-                            active_turn_id: None,
-                        });
-                    }
-                }
-                Ok(AppResponse::SessionStatuses { statuses })
-            }
-            AppQuery::McpListSessions {
-                workspace_id,
-                params,
-            } => self.mcp_list_sessions(caller, workspace_id, params).await,
-            AppQuery::McpGetSessionStatuses {
-                workspace_id,
-                session_ids,
-            } => {
-                self.mcp_get_session_statuses(caller, workspace_id, session_ids)
-                    .await
-            }
-            AppQuery::McpGetSessionHistory {
-                workspace_id,
-                params,
-            } => {
-                self.mcp_get_session_history(caller, workspace_id, params)
-                    .await
-            }
-            AppQuery::McpListSessionQueue {
-                workspace_id,
-                invoking_session_id,
-                session_id,
-            } => {
-                self.mcp_list_session_queue(caller, workspace_id, invoking_session_id, session_id)
-                    .await
-            }
-            AppQuery::McpCatalog {
-                workspace_id,
-                params,
-            } => self.mcp_catalog(caller, workspace_id, params).await,
-            AppQuery::McpOperationGet { req } => self.mcp_operation_get(caller, req).await,
-            AppQuery::McpOperationList { req } => self.mcp_operation_list(caller, req).await,
-            AppQuery::McpSessionCreateOptions { req } => {
-                self.mcp_session_create_options(caller, req).await
-            }
-            AppQuery::ListSchedules {
-                workspace_id,
-                invoking_session_id,
-                filter_query,
-                limit,
-                offset,
-            } => {
-                let _author = self
-                    .authorize_schedule_caller(caller, &workspace_id, invoking_session_id.as_ref())
-                    .await?;
-                let result = self.deps.schedule_repo.list_schedule_page(
-                    &workspace_id,
-                    filter_query.as_deref(),
-                    limit,
-                    offset,
-                )?;
-                Ok(AppResponse::SchedulesListed { result })
-            }
-            AppQuery::GetSchedule {
-                workspace_id,
-                invoking_session_id,
-                schedule_id,
-            } => {
-                let _author = self
-                    .authorize_schedule_caller(caller, &workspace_id, invoking_session_id.as_ref())
-                    .await?;
-                let valid_id = validate_schedule_identifier("scheduleId", &schedule_id)?;
-                let schedule = self
-                    .deps
-                    .schedule_repo
-                    .get_schedule(&workspace_id, &valid_id)?;
-                Ok(AppResponse::ScheduleRead { schedule })
-            }
-            AppQuery::AutomationSettings {
-                workspace_id,
-                invoking_session_id,
-                target_session_id,
-            } => {
-                let (_, sid_opt) = self
-                    .authorize_automation_context(
-                        caller,
-                        &workspace_id,
-                        invoking_session_id.as_ref(),
-                        target_session_id.as_ref(),
-                        true,
-                    )
-                    .await?;
-                let session_id = sid_opt.expect("require_target enforced");
-                let scope = AutomationWorkspaceScope {
-                    machine_id: self.deps.machine_id.clone(),
-                    workspace_id,
-                };
-                let deps = Arc::clone(&self.deps);
-                let payload = tokio::task::spawn_blocking(move || {
-                    deps.automation_store
-                        .read_session_settings(&scope, &session_id)
-                })
-                .await
-                .map_err(|e| PortError::new(PortErrorKind::Internal, e.to_string()))??;
-                Ok(AppResponse::AutomationResult { payload })
-            }
-            AppQuery::AutomationList {
-                workspace_id,
-                invoking_session_id,
-                target_session_id,
-            } => {
-                let (principal_uid, sid_opt) = self
-                    .authorize_automation_context(
-                        caller,
-                        &workspace_id,
-                        invoking_session_id.as_ref(),
-                        target_session_id.as_ref(),
-                        false,
-                    )
-                    .await?;
-                let scope = AutomationWorkspaceScope {
-                    machine_id: self.deps.machine_id.clone(),
-                    workspace_id,
-                };
-                let rt = self.clone();
-                let items = tokio::task::spawn_blocking(move || -> PortResult<Vec<Value>> {
-                    let owner_filter = sid_opt.is_none().then_some(&principal_uid);
-                    let waits = rt.deps.automation_store.list_waits(
-                        &scope,
-                        owner_filter,
-                        sid_opt.as_ref(),
-                    )?;
-                    let mut items = Vec::with_capacity(waits.len());
-                    for w in &waits {
-                        items.push(rt.public_wait_json(&scope, w)?);
-                    }
-                    Ok(items)
-                })
-                .await
-                .map_err(|e| PortError::new(PortErrorKind::Internal, e.to_string()))??;
-                Ok(AppResponse::AutomationResult {
-                    payload: Value::Array(items),
-                })
-            }
-            AppQuery::AutomationShow {
-                workspace_id,
-                invoking_session_id: _,
-                item_id,
-            } => {
-                let principal_uid = self.resolve_session_dispatch_requester(caller).await?;
-                let scope = AutomationWorkspaceScope {
-                    machine_id: self.deps.machine_id.clone(),
-                    workspace_id: workspace_id.clone(),
-                };
-                let deps = Arc::clone(&self.deps);
-                let scope_lookup = scope.clone();
-                let Some(wait) = tokio::task::spawn_blocking(move || {
-                    deps.automation_store.get_wait(&scope_lookup, &item_id)
-                })
-                .await
-                .map_err(|e| PortError::new(PortErrorKind::Internal, e.to_string()))??
-                else {
-                    return Err(PortError::new(
-                        PortErrorKind::NotFound,
-                        "AUTOMATION_NOT_FOUND",
-                    ));
-                };
-                if wait.owner_machine_id != self.deps.machine_id {
-                    return Err(PortError::new(
-                        PortErrorKind::NotFound,
-                        "AUTOMATION_NOT_FOUND",
-                    ));
-                }
-                self.verify_owned_automation_session(
-                    &workspace_id,
-                    &wait.session_id,
-                    &principal_uid,
-                )
-                .await?;
-                let rt = self.clone();
-                let payload =
-                    tokio::task::spawn_blocking(move || rt.public_wait_json(&scope, &wait))
-                        .await
-                        .map_err(|e| PortError::new(PortErrorKind::Internal, e.to_string()))??;
-                Ok(AppResponse::AutomationResult { payload })
-            }
-            AppQuery::AutomationActivities {
-                workspace_id,
-                invoking_session_id,
-                target_session_id,
-                limit,
-                before,
-            } => {
-                let (principal_uid, sid_opt) = self
-                    .authorize_automation_context(
-                        caller,
-                        &workspace_id,
-                        invoking_session_id.as_ref(),
-                        target_session_id.as_ref(),
-                        false,
-                    )
-                    .await?;
-                let scope = AutomationWorkspaceScope {
-                    machine_id: self.deps.machine_id.clone(),
-                    workspace_id,
-                };
-                let deps = Arc::clone(&self.deps);
-                let page = tokio::task::spawn_blocking(move || {
-                    let owner_filter = sid_opt.is_none().then_some(&principal_uid);
-                    deps.automation_store.list_activities(
-                        &scope,
-                        owner_filter,
-                        sid_opt.as_ref(),
-                        limit,
-                        before.as_ref(),
-                    )
-                })
-                .await
-                .map_err(|e| PortError::new(PortErrorKind::Internal, e.to_string()))??;
-                let payload = serde_json::to_value(&page)
-                    .map_err(|e| PortError::new(PortErrorKind::Internal, e.to_string()))?;
-                Ok(AppResponse::AutomationResult { payload })
-            }
-            AppQuery::ListWorktreeFiles {
-                workspace_id,
-                repo_key,
-                session_id,
-                max_files,
-            } => {
-                let wt_root = match self.session_handle(&workspace_id, &session_id) {
-                    Some(h) => match h.inspect_workdir().await {
-                        Ok(Some(dir)) => dir,
-                        _ => self
-                            .deps
-                            .worktree
-                            .resolve_session_worktree_path(&repo_key, &session_id)?,
-                    },
-                    None => self
-                        .deps
-                        .worktree
-                        .resolve_session_worktree_path(&repo_key, &session_id)?,
-                };
-                let res = self.deps.worktree.list_project_files(&wt_root, max_files)?;
-                Ok(AppResponse::ProjectFilesListed(res))
-            }
-            AppQuery::ReadWorktreeFile {
-                workspace_id,
-                repo_key,
-                session_id,
-                relative_path,
-                max_bytes,
-            } => {
-                let wt_root_opt = match self.session_handle(&workspace_id, &session_id) {
-                    Some(h) => match h.inspect_workdir().await {
-                        Ok(Some(dir)) => Some(dir),
-                        _ => self
-                            .deps
-                            .worktree
-                            .resolve_session_worktree_path(&repo_key, &session_id)
-                            .ok(),
-                    },
-                    None => self
-                        .deps
-                        .worktree
-                        .resolve_session_worktree_path(&repo_key, &session_id)
-                        .ok(),
-                };
-                let file = match wt_root_opt {
-                    Some(wt_root) => self.deps.worktree.read_project_file(
-                        &wt_root,
-                        &relative_path,
-                        max_bytes,
-                        false,
-                    )?,
-                    None => None,
-                };
-                Ok(AppResponse::ProjectFileRead { file })
-            }
-            other @ (AppQuery::DaemonStatus
-            | AppQuery::MachineIdentity
-            | AppQuery::ListAttachedWorkspaces
-            | AppQuery::ListTerminals { .. }
-            | AppQuery::ListPreviewCandidates { .. }) => self.query_sync(caller, other),
-            other => {
-                let rt = self.clone();
-                let caller = caller.clone();
-                tokio::task::spawn_blocking(move || rt.query_sync(&caller, other))
-                    .await
-                    .map_err(|e| PortError::new(PortErrorKind::Internal, e.to_string()))?
-            }
+    pub fn flush_workspace_usage(&self, workspace_id: &WorkspaceId) {
+        if let Some(ref runner) = self.loro_runner {
+            runner
+                .usage
+                .flush_workspace_pending(self.deps.backend.as_ref(), workspace_id);
         }
     }
 
@@ -2441,6 +2375,8 @@ impl DaemonRuntime {
     pub async fn shutdown_with_budget(&self, budget: Duration) {
         self.preview_worker.shutdown();
         self.plugin_worker.shutdown();
+        self.attachment_backfill.disable_all();
+        self.mcp_auth.shutdown();
         self.root_cancel.cancel();
         self.release_all_delegated_operation_watches();
         *self.store_mirror_sub.lock() = None;
@@ -2455,11 +2391,30 @@ impl DaemonRuntime {
             drop(tokio::time::timeout(budget, runner.shutdown()).await);
         }
         self.deps.pty.close_all_terminals();
+        self.git_cred_brokers.shutdown_all();
         let (drained, in_flight) = self.workspaces.write().drain_all();
         shutdown_drained_workspaces(&self.deps, drained, in_flight, budget).await;
         let root_scope = self.root_scope.lock().take();
         if let Some(scope) = root_scope {
             scope.shutdown(budget).await;
+        }
+        let sorbet_dir = self
+            .project_catalog_data_dir
+            .as_ref()
+            .map(|dir| dir.join("sorbet"))
+            .or_else(|| {
+                lody_env::HostEnv::from_process()
+                    .ok()
+                    .map(|host| host.data_dir.join("sorbet"))
+            });
+        if let Some(sorbet_dir) = sorbet_dir {
+            let retire_budget = budget.min(crate::sorbet_retire::SORBET_SERVICE_RETIRE_BUDGET);
+            let retired =
+                crate::sorbet_retire::retire_sorbet_acp_service(&sorbet_dir, retire_budget).await;
+            lody_telemetry::tracing::debug!(
+                retired,
+                "sorbet ACP service retire completed during daemon shutdown"
+            );
         }
         self.tonbo_hold.stop_bounded(budget).await;
     }
@@ -2708,7 +2663,7 @@ impl DaemonRuntime {
                 root_path,
                 skill_dirs,
                 known_fingerprint,
-                ..
+                include_display_names,
             } => {
                 let resolved_root = self.resolve_project_root_for_query(
                     &workspace_id,
@@ -2719,17 +2674,24 @@ impl DaemonRuntime {
                     &resolved_root,
                     &skill_dirs,
                     known_fingerprint.as_deref(),
+                    include_display_names,
                 )?;
                 Ok(AppResponse::ProjectSkillsListed(listing))
             }
             AppQuery::ListGlobalSkills {
                 home_dir,
                 known_fingerprint,
+                data_dir,
+                magpie_gateway_url,
+                include_display_names,
             } => {
-                let listing = self
-                    .deps
-                    .worktree
-                    .list_global_skills(&home_dir, known_fingerprint.as_deref())?;
+                let listing = self.deps.worktree.list_global_skills(
+                    &home_dir,
+                    known_fingerprint.as_deref(),
+                    data_dir.as_deref(),
+                    magpie_gateway_url.as_deref(),
+                    include_display_names,
+                )?;
                 Ok(AppResponse::ProjectSkillsListed(listing))
             }
             AppQuery::ListWorktreeFiles {
@@ -2942,38 +2904,5 @@ impl DaemonRuntime {
                 Ok(AppResponse::PreviewCandidatesListed { candidates })
             }
         }
-    }
-}
-
-impl DaemonRuntime {
-    fn resolve_agent_config(
-        &self,
-        workspace_id: &WorkspaceId,
-        config_id: &str,
-    ) -> PortResult<AgentConfigRecord> {
-        let dp = self.data_plane.as_ref().ok_or_else(|| {
-            PortError::new(
-                PortErrorKind::Unavailable,
-                "local data plane is not attached to runtime",
-            )
-        })?;
-        let raw = dp
-            .read_agent_config(workspace_id, &self.deps.machine_id.0, config_id)?
-            .ok_or_else(|| {
-                PortError::new(
-                    PortErrorKind::NotFound,
-                    format!("agent config '{config_id}' not found on machine"),
-                )
-            })?;
-        Ok(parse_agent_config_record(config_id, &raw))
-    }
-
-    fn run_acp_capability_refresh(
-        &self,
-        request: &AcpCapabilityRefreshRequest,
-        on_progress: &(dyn Fn(AcpBinaryProgress) + Send + Sync),
-    ) -> PortResult<AcpCapabilityRefreshOutcome> {
-        let cfg = self.resolve_agent_config(&request.workspace_id, &request.config_id)?;
-        self.probe_config(request, on_progress, cfg, None)
     }
 }

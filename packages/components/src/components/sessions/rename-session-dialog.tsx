@@ -5,6 +5,7 @@ import { field as fieldTokens } from '@lody/ui/field/field.tokens.stylex';
 import { Loader2, Sparkles } from 'lucide-react';
 import { useAtomValue } from 'jotai';
 import { useTranslation } from 'react-i18next';
+import { runConfirmedAction } from '@/lib/run-confirmed-action';
 import { toast } from '@/lib/toast';
 import { getSessionRoomId, type SessionId } from '@lody/shared';
 import { Dialog } from '@/ui/dialog';
@@ -157,10 +158,7 @@ export type RenameSessionDialogViewProps = {
   aiTitleAction?: SessionAiTitleAction;
 };
 
-type DialogPhase =
-  | { kind: 'idle' }
-  | { kind: 'generating'; requestId: number }
-  | { kind: 'saving' };
+type DialogPhase = { kind: 'idle' } | { kind: 'generating'; requestId: number };
 
 export function RenameSessionDialogView({
   target,
@@ -217,33 +215,25 @@ export function RenameSessionDialogView({
     });
   }, [titleField, resizeTitle]);
 
-  const saving = phase.kind === 'saving';
   const generating = phase.kind === 'generating';
 
   const handleOpenChange = (open: boolean) => {
-    if (!open && !saving) {
+    if (!open) {
       generateRequestIdRef.current += 1;
       setPhase({ kind: 'idle' });
       onClose();
     }
   };
 
-  const handleSubmit = async () => {
+  const handleSubmit = () => {
     if (!target || phase.kind !== 'idle') return;
     const nextTitle = normalizeSessionTitle(draft);
     if (!nextTitle || nextTitle === target.initialTitle.trim()) {
       onClose();
       return;
     }
-    try {
-      setPhase({ kind: 'saving' });
-      await onRename(target.sessionId, nextTitle);
-      onClose();
-    } catch (error: unknown) {
-      toast.error(String(error instanceof Error ? error.message : error));
-    } finally {
-      setPhase((current) => (current.kind === 'saving' ? { kind: 'idle' } : current));
-    }
+    onClose();
+    void runConfirmedAction(t, () => onRename(target.sessionId, nextTitle));
   };
 
   const handleGenerateTitle = async () => {
@@ -314,7 +304,7 @@ export function RenameSessionDialogView({
               onKeyDown={(e) => {
                 if (e.key === 'Enter' && !isImeComposingKeyboardEvent(e)) {
                   e.preventDefault();
-                  void handleSubmit();
+                  handleSubmit();
                 }
               }}
             />
@@ -341,18 +331,13 @@ export function RenameSessionDialogView({
         </div>
 
         <Dialog.Footer xstyle={styles.footer}>
-          <Button
-            variant="secondary"
-            size="small"
-            onClick={() => handleOpenChange(false)}
-            disabled={saving}
-          >
+          <Button variant="secondary" size="small" onClick={() => handleOpenChange(false)}>
             {t('common.cancel', 'Cancel')}
           </Button>
           <Button
             size="small"
             onClick={() => {
-              void handleSubmit();
+              handleSubmit();
             }}
             disabled={phase.kind !== 'idle' || normalizeSessionTitle(draft).length === 0}
           >
@@ -406,7 +391,9 @@ function OpenRenameSessionDialogWithDefaultSave({
   onClose: () => void;
 }) {
   const { updateSessionTitle } = useSessionActions();
-  return <OpenRenameSessionDialog target={target} onClose={onClose} onRename={updateSessionTitle} />;
+  return (
+    <OpenRenameSessionDialog target={target} onClose={onClose} onRename={updateSessionTitle} />
+  );
 }
 
 /**

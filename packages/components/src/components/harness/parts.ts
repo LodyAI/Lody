@@ -58,28 +58,64 @@ export const parts = stylex.create({
   },
   row: {
     display: 'flex',
-    alignItems: 'center',
+    flexDirection: {
+      default: 'row',
+      '@media (max-width: 600px)': 'column',
+    },
+    alignItems: {
+      default: 'center',
+      '@media (max-width: 600px)': 'stretch',
+    },
     justifyContent: 'space-between',
-    gap: '20px',
-    padding: '13px 16px',
+    gap: {
+      default: '20px',
+      '@media (max-width: 600px)': '10px',
+    },
+    padding: {
+      default: '13px 16px',
+      '@media (max-width: 600px)': '12px 14px',
+    },
     minHeight: '58px',
   },
   rowTitle: { display: 'flex', alignItems: 'center', gap: '7px', fontWeight: 540, color: hx.ink },
   rowTitleGlyph: { color: hx.muted },
   rowHint: { marginTop: '2px', fontSize: '12px', lineHeight: 1.45, color: hx.muted },
-  rowControl: { flex: 'none', display: 'inline-flex', alignItems: 'center', gap: '8px' },
+  rowControl: {
+    flex: 'none',
+    display: 'inline-flex',
+    alignItems: 'center',
+    flexWrap: {
+      default: 'nowrap',
+      '@media (max-width: 600px)': 'wrap',
+    },
+    width: {
+      default: 'auto',
+      '@media (max-width: 600px)': '100%',
+    },
+    gap: '8px',
+  },
 
   /** A provider: its mark, what it is and how it is reached, then its one action. */
   prov: {
     display: 'grid',
-    gridTemplateColumns: 'auto 1fr auto',
+    gridTemplateColumns: {
+      default: 'auto 1fr auto',
+      '@media (max-width: 600px)': 'auto 1fr',
+    },
     alignItems: 'center',
     columnGap: '12px',
+    rowGap: {
+      default: '0px',
+      '@media (max-width: 600px)': '10px',
+    },
     padding: '12px 14px',
     minHeight: '58px',
     backgroundColor: {
       default: hx.panel,
-      ':hover': `color-mix(in oklab, ${hx.ink} 2.5%, ${hx.panel})`,
+      '@media (hover: hover)': {
+        default: hx.panel,
+        ':hover': `color-mix(in oklab, ${hx.ink} 2.5%, ${hx.panel})`,
+      },
     },
     transitionProperty: 'background-color',
     transitionDuration: '0.15s',
@@ -88,7 +124,14 @@ export const parts = stylex.create({
     backgroundImage: `linear-gradient(90deg, color-mix(in oklab, ${hx.ok} 8%, transparent), transparent 42%)`,
   },
   provText: { minWidth: 0 },
-  provName: { display: 'flex', alignItems: 'center', gap: '8px', fontWeight: 560, color: hx.ink },
+  provName: {
+    display: 'flex',
+    alignItems: 'center',
+    flexWrap: 'wrap',
+    gap: '8px',
+    fontWeight: 560,
+    color: hx.ink,
+  },
   provSub: {
     fontSize: '12px',
     color: hx.muted,
@@ -97,7 +140,20 @@ export const parts = stylex.create({
     whiteSpace: 'nowrap',
   },
   provMeta: { fontSize: '11.5px', color: hx.faint },
-  provActions: { display: 'flex', alignItems: 'center', gap: '6px' },
+  provActions: {
+    display: 'flex',
+    alignItems: 'center',
+    flexWrap: 'wrap',
+    gap: '6px',
+    gridColumn: {
+      default: 'auto',
+      '@media (max-width: 600px)': '1 / -1',
+    },
+    justifyContent: {
+      default: 'flex-start',
+      '@media (max-width: 600px)': 'flex-end',
+    },
+  },
   provWait: {
     display: 'inline-flex',
     alignItems: 'center',
@@ -125,6 +181,10 @@ export const parts = stylex.create({
     display: 'flex',
     alignItems: 'center',
     justifyContent: 'space-between',
+    flexWrap: {
+      default: 'nowrap',
+      '@media (max-width: 600px)': 'wrap',
+    },
     gap: '12px',
     padding: '10px 12px 10px 13px',
     borderRadius: '11px',
@@ -291,6 +351,9 @@ export const parts = stylex.create({
     // block; without it the thumb lands on whatever ancestor is positioned.
     position: 'relative',
     display: 'inline-flex',
+    maxWidth: '100%',
+    overflowX: 'auto',
+    scrollbarWidth: 'none',
     padding: '2px',
     gap: '1px',
     borderRadius: '9px',
@@ -302,12 +365,18 @@ export const parts = stylex.create({
     height: '28px',
     padding: '0 11px',
     borderRadius: '7px',
-    color: hx.muted,
+    color: {
+      default: hx.muted,
+      '@media (hover: hover)': {
+        default: hx.muted,
+        ':hover': hx.ink,
+      },
+    },
     fontWeight: 500,
     transitionProperty: 'color',
     transitionDuration: '0.15s',
     whiteSpace: 'nowrap',
-    ':hover': { color: hx.ink },
+    WebkitTapHighlightColor: 'transparent',
   },
   segItemSm: { height: '24px', padding: '0 9px', fontSize: '12px' },
   segItemActive: { color: hx.ink },

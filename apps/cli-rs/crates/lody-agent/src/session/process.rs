@@ -163,6 +163,7 @@ impl ProcessSupervisor {
             AcpFailure::ProcessSpawn {
                 command: command.to_string_lossy().into_owned(),
                 detail: e.to_string(),
+                os_errno: e.raw_os_error(),
             }
         })?;
 

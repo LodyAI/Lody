@@ -83,7 +83,7 @@ function InstaboxSettingsHarness({ scenario }: { scenario: Scenario }) {
       sourceKey: 'machine:m-mac',
       machineId: 'm-mac',
       pluginId: 'instabox',
-      digest: 'instabox-v0.1.1',
+      digest: 'instabox-v0.1.2',
       enabled: true,
       inspection: {
         lifecycle: 'Running',
@@ -108,7 +108,7 @@ function InstaboxSettingsHarness({ scenario }: { scenario: Scenario }) {
           autoSuspendSeconds: 1800,
           deleteAfterHours: 12,
         },
-        configured: scenario === 'unconfigured' ? [] : ['apiKey', 'registrationToken'],
+        configured: scenario === 'unconfigured' ? [] : ['apiKey'],
       },
       setSecret: async () => {},
       control: async () => machineHalf.inspection!,
@@ -226,15 +226,25 @@ function InstaboxSettingsHarness({ scenario }: { scenario: Scenario }) {
             presence: 'online',
             agentConfigs: [],
           },
+          ...(scenario === 'running'
+            ? [
+                {
+                  machine: { workspaceId: workspace, machineId: 'm-sbx' } as never,
+                  name: 'instabox-lody-ddd034',
+                  presence: 'online' as const,
+                  agentConfigs: [],
+                },
+              ]
+            : []),
         ],
         plugins: [
           {
             pluginId: 'instabox',
             title: 'InstaBox sandboxes',
-            version: '0.1.1',
+            version: '0.1.2',
             enabled: true,
             state: 'running',
-            clientDigest: 'instabox-v0.1.1',
+            clientDigest: 'instabox-v0.1.2',
             machine: { workspaceId: workspace, machineId: 'm-mac' } as never,
           },
         ],

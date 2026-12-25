@@ -92,7 +92,7 @@ Root rules apply. For `src/**`, read module, IPC and window contracts in
   stays fatal.
 - Nightly and Canary macOS and Linux packages carry the Rust `lody-app-server` for the
   Lody Rust Engine switch. `scripts/app-server-packaging.mjs` builds it with
-  `--features connected`, strips and stages it beside `lody`; macOS signs it like `lody`.
+  `--features connected,embedded-js`, strips and stages it beside `lody`; macOS signs it like `lody`.
   Every other package, including Windows, must contain none, and afterPack fails when one
   does. A Nightly whose build failed ships without it (CI warning, switch hidden). Main never
   writes resolved cutover flags into its own

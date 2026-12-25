@@ -38,6 +38,20 @@ runtime 导出合并已保存的审批原件和本地后缀，每个绝对位置
 - `close()` 停止接纳，取消并等待操作，再释放密钥、credential 和数据库所有者。
   close/logout/清缓存不删除身份。组合不创建定时器、文档 Repo 或普通传输。
 
+## 私密对话首次配置
+
+已获准的个人设备可以通过可选的 `privateKeys` 接口调用 `initializePrivateSessions()`，
+首次创建或接收用户密钥，按版本保存用本机公钥加密的原件。向获准的个人设备或可信机器
+投递时单独调用 `deliverPrivateKeys(version, recipientDeviceId, kind)`。结果未知时传入相同参数重试。
+当前版本尚未向本机投递时保持待领取状态。
+
+`privateConversation(version, machineDeviceId, sessionId)` 从本机已安装的密钥打开初始分享代次，
+无需查询最新版本或等待投递完成。调用方必须独立确认这三个标识。普通 `document()` 使用独立绑定。
+现有对话不会自动转为私聊。支持私聊的机器由个人宿主调用 `preparePrivateConversation` 预留 ID。
+`document` 根据 ID 分别派生控制钥和历史阅读钥。`privateDirectory` 只负责发现，读者须通过 `privateRole` 核验授权。
+后台按工作区合并查询。分享操作先确认签名策略已提交，再按历史代次发阅读钥。中途失败可以重新加载后保存相同读者列表续传。
+已安装的密钥不依赖这次刷新，离线时仍可继续写入。
+
 ## 封装 epoch
 
 新文档、Meta 和 Flock 的 seal 在 core 内部选择当前已验证 epoch。

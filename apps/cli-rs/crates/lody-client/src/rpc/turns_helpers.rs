@@ -11,9 +11,8 @@ use lody_mobile_projection::{
     BillingEntitlement, ClearableString, CreateSessionRejectReason, CreateSessionResult, FlockRow,
     ManageMessageQueueParams, ManageMessageQueueResultState, MessageReference, QuotaReason,
     RetryPendingInputState, SendTurnParams, append_message_quotes, apply_run_config_options,
-    build_queue_task_preview, check_turn_quota_reason, count_billable_turns, doc_fields_from_meta,
-    mq_item_matches_id, mq_item_turn_id, normalize_and_validate_attachments,
-    validate_config_option_values,
+    build_queue_task_preview, check_turn_quota_reason, doc_fields_from_meta, mq_item_matches_id,
+    mq_item_turn_id, normalize_and_validate_attachments, validate_config_option_values,
 };
 use lody_ports::{
     PortError, PortErrorKind, PortResult, SessionId, WorkspaceId, WorkspaceSecurityMode,
@@ -21,10 +20,6 @@ use lody_ports::{
 use loro_repo_client::loro_repo_types::repo_meta::set_doc_meta_field;
 use serde_json::{Map, Value, json};
 
-use super::roost_access::{
-    count_roost_billable_user_turns, read_session_doc_root_strict, roost_read_sync,
-};
-use super::roost_ops::map_roost_read_error;
 use super::steer::push_map_entry_set_op;
 use super::{
     S3_S4_CAS_RETRIES, apply_doc_patch_cas, batch_session_meta_cas, encode_result,
@@ -33,90 +28,15 @@ use super::{
 use crate::e2ee_runtime::SIGN_MEMBER_TURN;
 use crate::rooms::{session_doc_id, wire_value_from_json};
 use crate::runtime::LodyClientRuntime;
-use crate::session_sync::WorkspaceSessionCoordinator;
 
-/// Evaluates the free-tier 30-turn session quota across `checkTurnQuota`, `sendTurn`,
-/// and `editSession(Send)` (`REQ-CONS-02`):
+/// Evaluates turn-send billing admission across `checkTurnQuota`, `sendTurn`,
+/// and `editSession(Send)`:
 /// - `checkout_pending == true` rejects immediately with `WorkspacePaymentRequired`.
-/// - `!checkout_pending && tier != "free"` skips in O(1) without touching Roost or Loro.
-/// - Free-tier Roost calls `count_roost_billable_user_turns` + `mq.len()` without inflating
-///   the session's 40-turn UI window, failing closed on `ReceiveHalted` and read errors.
-#[allow(clippy::too_many_arguments)]
-pub(super) async fn resolve_turn_quota_reason(
-    runtime: &LodyClientRuntime,
-    ws: &WorkspaceId,
-    ns: &loro_repo_client::Namespace,
-    sid: &SessionId,
-    session_coord: &WorkspaceSessionCoordinator,
-    is_roost: bool,
+/// - Free and paid workspaces have no per-session turn limit and are allowed in O(1).
+pub(super) fn resolve_turn_quota_reason(
     entitlement: Option<&BillingEntitlement>,
-    cached_doc_root: Option<&Value>,
-) -> PortResult<Option<QuotaReason>> {
-    if entitlement.is_some_and(|e| e.checkout_pending) {
-        return Ok(Some(QuotaReason::WorkspacePaymentRequired));
-    }
-    if entitlement.map(|e| e.effective_plan_tier.as_str()) != Some("free") {
-        return Ok(None);
-    }
-
-    if is_roost {
-        let encrypted = is_encrypted_workspace(runtime, ws);
-        if encrypted {
-            session_coord.ensure_local_owner_hex().await;
-        }
-        let local_owner_hex = session_coord.roost_projection_options().local_owner_hex;
-        let roost_user_count = match count_roost_billable_user_turns(
-            ns,
-            ws,
-            sid,
-            roost_read_sync(runtime, ws),
-            encrypted,
-            local_owner_hex,
-            Some(runtime.billable_count_cache()),
-        )
-        .await
-        {
-            Ok(n) => n,
-            Err(err) => return Err(map_roost_read_error(runtime, ws, err).await),
-        };
-        let mq_len = match cached_doc_root {
-            Some(root) => root.get("mq").and_then(Value::as_array).map_or(0, Vec::len),
-            None => match read_session_doc_root_strict(runtime, ns, ws, sid).await {
-                Ok((_, root)) => root.get("mq").and_then(Value::as_array).map_or(0, Vec::len),
-                Err(err) if err.kind == PortErrorKind::NotFound => 0,
-                Err(err) => return Err(err),
-            },
-        };
-        let total = roost_user_count.saturating_add(mq_len);
-        return Ok(check_turn_quota_reason(entitlement, Some(total)));
-    }
-
-    let count = match session_coord.billable_turn_count(sid) {
-        Some(n) => Some(n),
-        None => match cached_doc_root {
-            Some(root) => Some(count_billable_from_doc_root(root)),
-            None => match read_session_doc_root_strict(runtime, ns, ws, sid).await {
-                Ok((_, root)) => Some(count_billable_from_doc_root(&root)),
-                Err(err) if err.kind == PortErrorKind::NotFound => Some(0),
-                Err(err) => return Err(err),
-            },
-        },
-    };
-    Ok(check_turn_quota_reason(entitlement, count))
-}
-
-fn count_billable_from_doc_root(root: &Value) -> usize {
-    let history = root
-        .get("history")
-        .and_then(Value::as_array)
-        .map(Vec::as_slice)
-        .unwrap_or(&[]);
-    let mq = root
-        .get("mq")
-        .and_then(Value::as_array)
-        .map(Vec::as_slice)
-        .unwrap_or(&[]);
-    count_billable_turns(history, mq)
+) -> Option<QuotaReason> {
+    check_turn_quota_reason(entitlement, None)
 }
 
 pub(super) fn build_turn_input_config(
@@ -938,9 +858,6 @@ pub(super) fn map_quota_reject(reason: QuotaReason) -> CreateSessionRejectReason
             CreateSessionRejectReason::WorkspacePaymentRequired
         }
         QuotaReason::FreeSessionLimitReached => CreateSessionRejectReason::FreeSessionLimitReached,
-        QuotaReason::FreeSessionTurnLimitReached => {
-            CreateSessionRejectReason::FreeSessionTurnLimitReached
-        }
     }
 }
 

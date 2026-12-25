@@ -9,13 +9,19 @@ import {
   displayRevision,
   isAgentSwitchedEntry,
   isHumanOrLegacyMessageAuthor,
+  isOmittedToolImage,
   normalizePermissionModeId,
+  readToolImageReference,
   readMessageAuthor,
   type AgentSwitchedMeta,
+  type BotProfile,
   type SessionLocalAttachment,
 } from '@lody/shared';
+import { useBotProfileForSession } from '@/hooks/use-workspace-bots-catalog';
 import { AgentRoleProposalNotice } from './agent-role-proposal-notice';
-import type { AgentRoleProposalMeta } from '@lody/shared';
+import { BotCollabRequestCard } from '@/components/bot/bot-collab-request-card';
+import { BotMessageBody } from '@/components/bot/bot-message-body';
+import type { AgentRoleProposalMeta, BotCollabRequestNoticeMeta } from '@lody/shared';
 import {
   ExternalMessageAuthorIdentity,
   formatExternalAuthorOrigin,
@@ -27,7 +33,7 @@ import * as stylex from '@stylexjs/stylex';
 import { tooltip } from '@lody/ui/tooltip/tooltip.tokens.stylex';
 import { button as buttonTokens } from '@lody/ui/button/button.tokens.stylex';
 import { colors } from '@lody/ui/tokens/colors.stylex';
-import { control, space, text as textScale } from '@lody/ui/tokens/scales.stylex';
+import { control, duration, ease, space, text as textScale } from '@lody/ui/tokens/scales.stylex';
 import {
   messageActionButtonTheme,
   messageActionInkTheme,
@@ -155,7 +161,10 @@ import { readSessionTurnTokenUsage, type SessionTurnTokenUsage } from '@lody/sha
 import { formatCompactNumber, formatUsdAmount } from '@/lib/format-compact-number';
 import { toIntlLocaleOrEn } from '@/lib/intl-locale';
 import type { EngineRow, EntryAnchorRequest } from '@/lib/conversation-scroll/types';
-import { EngineConversationScroller } from './conversation-list/engine-conversation-scroller';
+import {
+  EngineConversationScroller,
+  prefersReducedMotion,
+} from './conversation-list/engine-conversation-scroller';
 import type {
   ConversationListHandle,
   ConversationRowComponentProps,
@@ -216,6 +225,7 @@ import {
   Wrench,
 } from 'lucide-react';
 import { Spinner } from '@/ui/spinner';
+import { ScrollToLatestButton } from '../shared/scroll-to-latest-button';
 import { MarkdownRenderer } from './markdown-renderer';
 import { CarbonInProgress } from '@/components/icons/carbon-in-progress';
 import { getGoalStatusPresentation } from '@/lib/session-goal-status';
@@ -256,7 +266,7 @@ import { UserMessageEditor, type UserMessageEditorProps } from './user-message-e
 import type { MentionProjectSource } from '@/components/mentions/mention-project-file-source';
 import type { SkillMentionAgent } from '@/components/mentions/mention-skill-source';
 import type { Mention as MentionRange } from '@/ui/mention/index';
-import { resolvePermissionRecord } from './permission-record';
+import { isPendingPermissionRequest, resolvePermissionRecord } from './permission-record';
 import {
   hasSeparatePlanItem,
   hasUnansweredPlanApproval,
@@ -278,6 +288,7 @@ import {
   formatToolCommand,
   isToolCommandEcho,
   isToolSearchTitle,
+  stripInlineMarkdownBackticks,
 } from './tool-call-command';
 import { formatDurationCompact, getDurationUnitLabels } from '@/lib/format-duration';
 import {
@@ -403,6 +414,7 @@ import {
   formatAssistantTurnOutputTpsNumber,
   formatSilenceCompact,
   formatTurnClockTime,
+  formatWorkedDuration,
   resolveAssistantTurnOutputTps,
   resolveTurnLiveness,
   resolveTurnSilenceMs,
@@ -537,6 +549,14 @@ const TRANSITION_COLORS = {
 } as const;
 
 const viewStyles = stylex.create({
+  userBubbleReactionAnchor: {
+    display: 'flex',
+    flexDirection: 'column',
+    alignItems: 'flex-end',
+    width: 'fit-content',
+    minWidth: 0,
+    maxWidth: '100%',
+  },
   userActionTransition: {
     transitionProperty: 'opacity',
     transitionDuration: '150ms',
@@ -551,27 +571,6 @@ const viewStyles = stylex.create({
         [stylex.when.ancestor(':is([class~="group/usermsg"]):hover')]: 1,
       },
     },
-  },
-  scrollLatest: {
-    pointerEvents: 'auto',
-    borderRadius: '9999px',
-    borderWidth: 0.5,
-    borderStyle: 'solid',
-    borderColor: 'hsl(var(--border) / 1)',
-    backgroundColor: {
-      default: 'var(--color-white)',
-      '@media (hover: hover)': { default: null, ':hover': 'var(--color-white)' },
-    },
-    color: 'hsl(var(--foreground) / 1)',
-    boxShadow: '0 0.5px 1px 1px rgba(0, 0, 0, 0.04)',
-  },
-  scrollLatestDark: {
-    backgroundColor: {
-      default: 'hsl(var(--secondary) / 1)',
-      '@media (hover: hover)': { default: null, ':hover': 'var(--color-white)' },
-    },
-    color: 'hsl(var(--secondary-foreground) / 1)',
-    boxShadow: 'none',
   },
   profilePopup: { overflow: 'hidden' },
   terminalFailed: {
@@ -792,6 +791,32 @@ const viewStyles = stylex.create({
     left: 0,
     right: 0,
     bottom: themeSpace[4],
+    zIndex: 6,
+  },
+  scrollToLatestMotion: {
+    display: 'inline-flex',
+    transformOrigin: 'center bottom',
+    transitionProperty: {
+      default: 'opacity, transform',
+      '@media (prefers-reduced-motion: reduce)': 'opacity',
+    },
+    transitionTimingFunction: ease.standard,
+  },
+  scrollToLatestVisible: {
+    opacity: 1,
+    transform: {
+      default: 'translate3d(0, 0, 0) scale(1)',
+      '@media (prefers-reduced-motion: reduce)': 'none',
+    },
+    transitionDuration: duration.regular,
+  },
+  scrollToLatestHidden: {
+    opacity: 0,
+    transform: {
+      default: 'translate3d(0, 6px, 0) scale(0.95)',
+      '@media (prefers-reduced-motion: reduce)': 'none',
+    },
+    transitionDuration: duration.fast,
   },
   justifyEnd: { display: 'flex', justifyContent: 'flex-end' },
 
@@ -836,7 +861,6 @@ const viewStyles = stylex.create({
   mtHalf: { marginTop: themeSpace[0.5] },
   breakWords: { overflowWrap: 'break-word' },
   roundedMd: { borderRadius: themeRadius.md },
-  resendSpinner: { width: 14, height: 14 },
   spinnerSm: {
     height: themeSpace[3],
     width: themeSpace[3],
@@ -1309,10 +1333,12 @@ const viewStyles = stylex.create({
   },
 
   /* ── The assistant turn's shell ───────────────────────────────────────── */
-  turnShell: { width: '100%' },
+  turnShell: { width: '100%', minWidth: 0, maxWidth: '100%' },
   turnShellWide: { overflowX: 'auto' },
   turnProse: {
-    maxWidth: '800px',
+    width: '100%',
+    minWidth: 0,
+    maxWidth: 'min(800px, 100%)',
     overflowWrap: 'break-word',
   },
   turnProseForeground: { color: themeColors.foreground },
@@ -2096,9 +2122,27 @@ export const SessionChatActionContext = createContext<{
   forkForEdit?: SessionChatStreamViewProps['onForkLastAssistant'];
 }>({});
 const ForkDraftSourceContext = createContext<string | undefined>(undefined);
-const SessionImagePreviewContext = createContext<{
+export const SessionImagePreviewContext = createContext<{
   openImagePreview: (imageKey: string) => void;
 } | null>(null);
+/** The conversation a tool card belongs to, for the session images its tool saved. */
+const ToolImageSessionContext = createContext<SessionId | undefined>(undefined);
+
+const StreamImageContexts = ({
+  preview,
+  sessionId,
+  children,
+}: {
+  preview: { openImagePreview: (imageKey: string) => void } | null;
+  sessionId: SessionId | undefined;
+  children: ReactNode;
+}) => (
+  <SessionImagePreviewContext.Provider value={preview}>
+    <ToolImageSessionContext.Provider value={sessionId}>
+      {children}
+    </ToolImageSessionContext.Provider>
+  </SessionImagePreviewContext.Provider>
+);
 
 /**
  * Everything the liveness labels need to judge a running turn. `clock` is the
@@ -2532,7 +2576,6 @@ const ChatItem = memo(function ChatItem({
   emptyState?: React.ReactNode;
 }) {
   if (item.type === 'message') {
-    // Skip empty agent messages entirely so the padding wrapper doesn't cause visual jitter
     const msg = item.message;
     if (msg.role === 'assistant' && !msg.items.length && !(msg.plan && msg.plan.length > 0)) {
       return null;
@@ -3385,29 +3428,142 @@ const CONVERSATION_VIEWPORT_STYLE = {
   paddingTop: 'calc(var(--conversation-top-inset, 0px) + 1.5rem)',
 } as const;
 
+export const SCROLL_TO_LATEST_THRESHOLD_PX = 120;
+
+const SCROLL_TO_LATEST_EXIT_MS = 140;
+const SCROLL_TO_LATEST_REDUCED_EXIT_MS = 20;
+
+/**
+ * Shows the scroll-to-bottom FAB only when the viewport has genuine scrollable
+ * content beyond the threshold (excluding any synthetic reply-room spacer) AND
+ * either the reader has scrolled meaningfully away from the bottom or temporary
+ * disclosure-collapse reply room is holding follow open near the end of a long
+ * conversation.
+ */
+export function shouldShowScrollToLatestFab({
+  scrollHeight,
+  clientHeight,
+  scrollTop,
+  replyRoomHeight = 0,
+  isSticky,
+}: {
+  scrollHeight: number;
+  clientHeight: number;
+  scrollTop: number;
+  replyRoomHeight?: number;
+  isSticky: boolean;
+}): boolean {
+  if (isSticky) return false;
+  if (
+    !Number.isFinite(scrollHeight) ||
+    !Number.isFinite(clientHeight) ||
+    !Number.isFinite(scrollTop) ||
+    clientHeight <= 0
+  ) {
+    return false;
+  }
+  const safeReplyRoom =
+    Number.isFinite(replyRoomHeight) && replyRoomHeight > 0 ? replyRoomHeight : 0;
+  const effectiveScrollHeight = Math.max(0, scrollHeight - safeReplyRoom);
+  if (effectiveScrollHeight <= clientHeight + SCROLL_TO_LATEST_THRESHOLD_PX) {
+    return false;
+  }
+  if (safeReplyRoom > 0) {
+    return true;
+  }
+  const distanceFromBottom = effectiveScrollHeight - Math.max(0, scrollTop) - clientHeight;
+  return distanceFromBottom > SCROLL_TO_LATEST_THRESHOLD_PX;
+}
+
+function ScrollToLatestFab({
+  visible,
+  isDark,
+  working,
+  ariaLabel,
+  onClick,
+}: {
+  visible: boolean;
+  isDark: boolean;
+  working: boolean;
+  ariaLabel: string;
+  onClick: () => void;
+}) {
+  const [mounted, setMounted] = useState(visible);
+  const [shown, setShown] = useState(visible);
+
+  if (visible && !mounted) {
+    setMounted(true);
+  }
+
+  useEffect(() => {
+    if (!visible) {
+      setShown(false);
+      return undefined;
+    }
+    if (prefersReducedMotion() || typeof requestAnimationFrame === 'undefined') {
+      setShown(true);
+      return undefined;
+    }
+    let innerFrame: number | null = null;
+    const outerFrame = requestAnimationFrame(() => {
+      innerFrame = requestAnimationFrame(() => setShown(true));
+    });
+    return () => {
+      cancelAnimationFrame(outerFrame);
+      if (innerFrame !== null) cancelAnimationFrame(innerFrame);
+    };
+  }, [visible]);
+
+  useEffect(() => {
+    if (visible || !mounted) return undefined;
+    const exitMs = prefersReducedMotion()
+      ? SCROLL_TO_LATEST_REDUCED_EXIT_MS
+      : SCROLL_TO_LATEST_EXIT_MS;
+    const timer = window.setTimeout(() => setMounted(false), exitMs);
+    return () => window.clearTimeout(timer);
+  }, [mounted, visible]);
+
+  if (!mounted) return null;
+
+  return (
+    /* Full-bleed overlay; ConversationColumn carries the shared
+       horizontal gutter so the button lines up with the composer. */
+    <div inert={!visible || undefined} {...stylex.props(viewStyles.scrollToLatestOverlay)}>
+      <ConversationColumn className={stylex.props(viewStyles.justifyEnd).className}>
+        <div
+          data-scroll-to-latest-state={visible && shown ? 'visible' : 'hidden'}
+          onTransitionEnd={(event) => {
+            if (
+              !visible &&
+              event.target === event.currentTarget &&
+              event.propertyName === 'opacity'
+            ) {
+              setMounted(false);
+            }
+          }}
+          {...stylex.props(
+            viewStyles.scrollToLatestMotion,
+            visible && shown ? viewStyles.scrollToLatestVisible : viewStyles.scrollToLatestHidden
+          )}
+        >
+          <ScrollToLatestButton
+            visible={visible}
+            isDark={isDark}
+            working={working}
+            ariaLabel={ariaLabel}
+            onClick={onClick}
+          />
+        </div>
+      </ConversationColumn>
+    </div>
+  );
+}
+
 const INITIAL_SCROLLER_STATE: ConversationScrollerState = {
   scrollElement: null,
   revealed: false,
   isSticky: true,
 };
-
-const scrollToLatestStyles = stylex.create({
-  icon: { width: space[4], height: space[4] },
-  workingSpinner: {
-    display: {
-      default: 'inline-flex',
-      [stylex.when.ancestor(':where([data-scroll-to-latest]):hover')]: 'none',
-      [stylex.when.ancestor(':where([data-scroll-to-latest]):focus-visible')]: 'none',
-    },
-  },
-  workingArrow: {
-    display: {
-      default: 'none',
-      [stylex.when.ancestor(':where([data-scroll-to-latest]):hover')]: 'block',
-      [stylex.when.ancestor(':where([data-scroll-to-latest]):focus-visible')]: 'block',
-    },
-  },
-});
 
 /**
  * The conversation: a virtualized list of keyed rows, rendered and scrolled by
@@ -3670,8 +3826,21 @@ export const SessionChatStreamView = forwardRef<
           : EMPTY_STRING_SET,
       [queuedBehindActiveTurnKey]
     );
+    const isScrollToLatestWorking = Boolean(agentActivityLabel && agentActivityShimmer);
+    const preferFollowOnUnread =
+      liveTurnActivity === 'working' ||
+      (liveTurnActivity !== 'awaitingUser' && isScrollToLatestWorking);
     const entryAnchor = useMemo<EntryAnchorRequest | null>(() => {
       if (!unreadEntry?.active || unreadEntry.token <= 0) return null;
+      if (preferFollowOnUnread) {
+        return {
+          token: unreadEntry.token,
+          rowKey: null,
+          synced: unreadEntry.synced,
+          mode: 'follow',
+          preserveReadIntent: true,
+        };
+      }
       let rowKey: string | null = null;
       for (let i = virtualRows.length - 1; i >= 0; i -= 1) {
         const row = virtualRows[i]!;
@@ -3699,7 +3868,7 @@ export const SessionChatStreamView = forwardRef<
         rowKey,
         synced: unreadEntry.synced,
       };
-    }, [queuedBehindActiveTurnIds, unreadEntry, virtualRows]);
+    }, [preferFollowOnUnread, queuedBehindActiveTurnIds, unreadEntry, virtualRows]);
     const lastLiveAnchorRowIndex = useMemo(() => {
       let index = virtualRows.length - 1;
       while (index >= 0 && isTrailingAwaitingUserRow(virtualRows[index])) {
@@ -3765,6 +3934,7 @@ export const SessionChatStreamView = forwardRef<
     );
     const shouldShowAgentActivityRow =
       shouldShowAgentActivity && liveGroupHeaderRowKey === null && liveStatusRowKey === null;
+    const hasActivityRow = Boolean(shouldShowAgentActivityRow && agentActivityLabel);
     const leadingRowCount = leadingContent == null ? 0 : 1;
 
     /**
@@ -3828,24 +3998,13 @@ export const SessionChatStreamView = forwardRef<
     );
     const { engineRows, selectableRows } = useRowMetadata(virtualRows);
     const engineRowMeta = useMemo(() => {
-      if (
-        leadingContent == null &&
-        !(shouldShowAgentActivityRow && agentActivityLabel) &&
-        trailingContent == null
-      )
-        return engineRows;
+      if (leadingContent == null && !hasActivityRow && trailingContent == null) return engineRows;
       const meta = engineRows.slice();
       if (leadingContent != null) meta.unshift(LEADING_ENGINE_ROW);
-      if (shouldShowAgentActivityRow && agentActivityLabel) meta.push(AGENT_ACTIVITY_ENGINE_ROW);
+      if (hasActivityRow) meta.push(AGENT_ACTIVITY_ENGINE_ROW);
       if (trailingContent != null) meta.push(TRAILING_ENGINE_ROW);
       return meta;
-    }, [
-      agentActivityLabel,
-      leadingContent,
-      shouldShowAgentActivityRow,
-      trailingContent,
-      engineRows,
-    ]);
+    }, [engineRows, hasActivityRow, leadingContent, trailingContent]);
 
     /**
      * A sent message waiting for its row. The send path learns the turn id
@@ -4086,19 +4245,38 @@ export const SessionChatStreamView = forwardRef<
     // conversation content continues past the bottom edge. The reply room under
     // an anchored message is blank space, not content, so it does not count.
     const [hasContentBelow, setHasContentBelow] = useState(false);
+    const [canShowScrollToLatest, setCanShowScrollToLatest] = useState(false);
+    const replyRoomRef = useRef<HTMLElement | null>(null);
+    const isStickyRef = useLatestRef(isSticky);
     const syncHasContentBelow = useCallback(() => {
       const viewport = scrollViewportElement;
-      if (!viewport) return;
-      const replyRoom = viewport.querySelector<HTMLElement>(
-        ':scope > [data-conversation-reply-room]'
-      );
-      const below =
-        viewport.scrollHeight -
-        viewport.scrollTop -
-        viewport.clientHeight -
-        (replyRoom?.offsetHeight ?? 0);
+      if (!viewport) {
+        replyRoomRef.current = null;
+        setHasContentBelow(false);
+        setCanShowScrollToLatest(false);
+        return;
+      }
+      let replyRoom = replyRoomRef.current;
+      if (!replyRoom || replyRoom.parentElement !== viewport) {
+        replyRoom = viewport.querySelector<HTMLElement>(':scope > [data-conversation-reply-room]');
+        replyRoomRef.current = replyRoom;
+      }
+      const scrollHeight = viewport.scrollHeight;
+      const clientHeight = viewport.clientHeight;
+      const scrollTop = viewport.scrollTop;
+      const replyRoomHeight = replyRoom?.offsetHeight ?? 0;
+      const below = scrollHeight - scrollTop - clientHeight - replyRoomHeight;
       setHasContentBelow(below > 1);
-    }, [scrollViewportElement]);
+      setCanShowScrollToLatest(
+        shouldShowScrollToLatestFab({
+          scrollHeight,
+          clientHeight,
+          scrollTop,
+          replyRoomHeight,
+          isSticky: isStickyRef.current,
+        })
+      );
+    }, [isStickyRef, scrollViewportElement]);
 
     // Sticky summary bar for expanded work groups ("Working" / "Worked for …" and
     // expanded tool/thought activity groups). Computed purely from row metadata
@@ -4288,8 +4466,24 @@ export const SessionChatStreamView = forwardRef<
     );
 
     const syncStickyWorkGroupRef = useLatestRef(syncStickyWorkGroup);
+    // Content also grows or shrinks without a scroll (a streaming reply under
+    // an anchored message, a resized window, a reply-room change, or a sticky
+    // transition); re-measure on both desktop and mobile so the scroll-to-latest
+    // FAB and bottom fade stay accurate. Scroll updates themselves flow through
+    // `EngineConversationScroller`'s `onScroll` (`handleStreamScroll`).
+    useLayoutEffect(() => {
+      syncHasContentBelow();
+    }, [isSticky, syncHasContentBelow, virtualRows.length]);
+
     useEffect(() => {
-      if (!scrollViewportElement) return undefined;
+      if (!scrollViewportElement) {
+        replyRoomRef.current = null;
+        return undefined;
+      }
+      const replyRoom = scrollViewportElement.querySelector<HTMLElement>(
+        ':scope > [data-conversation-reply-room]'
+      );
+      replyRoomRef.current = replyRoom;
       const syncMetrics = () => {
         if (typeof window !== 'undefined') {
           const parsedRoot = parseFloat(getComputedStyle(document.documentElement).fontSize);
@@ -4305,23 +4499,22 @@ export const SessionChatStreamView = forwardRef<
         syncStickyWorkGroupRef.current();
       };
       syncMetrics();
-      const observer = new ResizeObserver(syncMetrics);
+      syncHasContentBelow();
+      const observer = new ResizeObserver((entries) => {
+        syncHasContentBelow();
+        if (entries.some((entry) => entry.target !== replyRoom)) {
+          syncMetrics();
+        }
+      });
       observer.observe(scrollViewportElement);
       const content = scrollViewportElement.firstElementChild;
       if (content) observer.observe(content);
-      return () => observer.disconnect();
-    }, [scrollViewportElement, syncStickyWorkGroupRef]);
-
-    // Content also grows or shrinks without a scroll (a streaming reply under
-    // an anchored message, a resized window); re-measure on those too.
-    useEffect(() => {
-      if (isMobile || !scrollViewportElement) return undefined;
-      const observer = new ResizeObserver(syncHasContentBelow);
-      observer.observe(scrollViewportElement);
-      const content = scrollViewportElement.firstElementChild;
-      if (content) observer.observe(content);
-      return () => observer.disconnect();
-    }, [isMobile, scrollViewportElement, syncHasContentBelow]);
+      if (replyRoom) observer.observe(replyRoom);
+      return () => {
+        observer.disconnect();
+        replyRoomRef.current = null;
+      };
+    }, [scrollViewportElement, syncHasContentBelow, syncStickyWorkGroupRef]);
 
     const handleOutlinePreview = useCallback(
       (outlineIndex: number) => {
@@ -4730,7 +4923,7 @@ export const SessionChatStreamView = forwardRef<
       return (
         <GenuiSurfaceScopeContext.Provider value={genuiSurfaceScope}>
           <SessionChatActionContext.Provider value={chatActionContextValue}>
-            <SessionImagePreviewContext.Provider value={imagePreviewContextValue}>
+            <StreamImageContexts preview={imagePreviewContextValue} sessionId={sessionId}>
               <ContainerQueryProvider
                 ref={scrollRootRef}
                 {...withClassName(stylex.props(viewStyles.streamRoot, xstyle), className)}
@@ -4774,7 +4967,7 @@ export const SessionChatStreamView = forwardRef<
                   )}
                 </div>
               </ContainerQueryProvider>
-            </SessionImagePreviewContext.Provider>
+            </StreamImageContexts>
           </SessionChatActionContext.Provider>
         </GenuiSurfaceScopeContext.Provider>
       );
@@ -4882,7 +5075,7 @@ export const SessionChatStreamView = forwardRef<
           </MessageSelectionRow>
         );
       }
-      if (rowIndex === virtualRows.length && shouldShowAgentActivityRow && agentActivityLabel)
+      if (rowIndex === virtualRows.length && hasActivityRow)
         return (
           <div
             key={AGENT_ACTIVITY_ROW_KEY}
@@ -4890,7 +5083,7 @@ export const SessionChatStreamView = forwardRef<
             data-agent-activity-row-spacer=""
           >
             <AgentActivityRow
-              label={agentActivityLabel}
+              label={agentActivityLabel!}
               tone={agentActivityTone}
               shimmer={agentActivityShimmer}
               message={liveAgentActivityMessage}
@@ -4908,7 +5101,7 @@ export const SessionChatStreamView = forwardRef<
     return (
       <GenuiSurfaceScopeContext.Provider value={genuiSurfaceScope}>
         <SessionChatActionContext.Provider value={chatActionContextValue}>
-          <SessionImagePreviewContext.Provider value={imagePreviewContextValue}>
+          <StreamImageContexts preview={imagePreviewContextValue} sessionId={sessionId}>
             <LiveTurnContext.Provider value={liveTurnContextValue}>
               <QueuedUserTurnIdsContext.Provider value={queuedBehindActiveTurnIds}>
                 <QuoteSourceNavigatorProvider
@@ -5053,47 +5246,20 @@ export const SessionChatStreamView = forwardRef<
                         enableArrivalIntent
                       />
                     )}
-                    {showScrollToLatest && !isSticky && (
-                      /* Full-bleed overlay; ConversationColumn carries the shared
-                 horizontal gutter so the button lines up with the composer. */
-                      <div {...stylex.props(viewStyles.scrollToLatestOverlay)}>
-                        <ConversationColumn
-                          className={stylex.props(viewStyles.justifyEnd).className}
-                        >
-                          <Button
-                            variant="secondary"
-                            icon
-                            data-scroll-to-latest=""
-                            xstyle={[
-                              stylex.defaultMarker(),
-                              viewStyles.scrollLatest,
-                              resolvedTheme === 'dark' && viewStyles.scrollLatestDark,
-                            ]}
-                            onClick={scrollToBottom}
-                            aria-label={t('sessions.scrollToLatest')}
-                          >
-                            {agentActivityLabel && agentActivityShimmer ? (
-                              <Spinner
-                                {...stylex.props(
-                                  scrollToLatestStyles.icon,
-                                  scrollToLatestStyles.workingSpinner
-                                )}
-                                aria-hidden="true"
-                              />
-                            ) : null}
-                            <ArrowDown
-                              {...stylex.props(
-                                scrollToLatestStyles.icon,
-                                !!agentActivityLabel &&
-                                  agentActivityShimmer &&
-                                  scrollToLatestStyles.workingArrow
-                              )}
-                              aria-hidden="true"
-                            />
-                          </Button>
-                        </ConversationColumn>
-                      </div>
-                    )}
+                    <ScrollToLatestFab
+                      visible={showScrollToLatest && !isSticky && canShowScrollToLatest}
+                      isDark={resolvedTheme === 'dark'}
+                      working={isScrollToLatestWorking}
+                      ariaLabel={
+                        isScrollToLatestWorking
+                          ? t(
+                              'sessions.scrollToLatestWorking',
+                              'Scroll to latest message (working)'
+                            )
+                          : t('sessions.scrollToLatest')
+                      }
+                      onClick={scrollToBottom}
+                    />
                     <ImagePreviewDialog
                       open={
                         findSessionImageGalleryEntryIndex(activeGalleryEntries, activeImageKey) !==
@@ -5114,7 +5280,7 @@ export const SessionChatStreamView = forwardRef<
                 </QuoteSourceNavigatorProvider>
               </QueuedUserTurnIdsContext.Provider>
             </LiveTurnContext.Provider>
-          </SessionImagePreviewContext.Provider>
+          </StreamImageContexts>
         </SessionChatActionContext.Provider>
       </GenuiSurfaceScopeContext.Provider>
     );
@@ -5248,6 +5414,25 @@ const SystemMessageRowView = ({
   sessionId: SessionId;
   onNavigateSession?: (target: SessionNavigationTarget) => void;
   capacityRetry?: CapacityRetryControl;
+}) => (
+  <SystemMessageRowContent
+    message={message}
+    sessionId={sessionId}
+    onNavigateSession={onNavigateSession}
+    capacityRetry={capacityRetry}
+  />
+);
+
+const SystemMessageRowContent = ({
+  message,
+  sessionId,
+  onNavigateSession,
+  capacityRetry,
+}: {
+  message: SessionHistoryParsed;
+  sessionId: SessionId;
+  onNavigateSession?: (target: SessionNavigationTarget) => void;
+  capacityRetry?: CapacityRetryControl;
 }) => {
   const activitySections = getSessionActivitySections(message, sessionId);
   if (activitySections) {
@@ -5290,6 +5475,11 @@ const SystemMessageRowView = ({
             sessionId={sessionId}
             entryId={message.id}
             itemIndex={itemIndex}
+          />
+        ) : item.type === 'system_notice' && item.name === 'bot_collab_request' && item.meta ? (
+          <BotCollabRequestCard
+            key={`collab-request-${itemIndex}`}
+            meta={item.meta as BotCollabRequestNoticeMeta}
           />
         ) : item.type === 'system_notice' ? (
           <SystemNoticeView
@@ -5716,7 +5906,7 @@ function InlineNoticeDividerRow({
   );
 }
 
-const SystemNoticeView = ({
+export const SystemNoticeView = ({
   notice,
   entryId,
   sessionId,
@@ -6601,12 +6791,23 @@ function getDefaultOpenWorktreeScriptStepIndexes(
 const selectSourceSessionTitle = (session: SessionMeta | null | undefined): string | null =>
   session?.title?.trim() || null;
 
+function useSourceSessionBotProfile(sourceSessionId: SessionId | null): BotProfile | null {
+  const sourceMeta = useAtomValue(
+    sessionMetaAtomFamily(sourceSessionId ? getSessionRoomId(sourceSessionId) : '')
+  );
+  return useBotProfileForSession(sourceMeta, sourceSessionId);
+}
+
 const MessageAuthorSourceLink = memo(function MessageAuthorSourceLink({
   sourceSessionId,
+  displayNameOverride,
+  showSeparator = true,
   isMobile,
   onNavigate,
 }: {
   sourceSessionId: SessionId;
+  displayNameOverride?: string | null;
+  showSeparator?: boolean;
   isMobile: boolean;
   onNavigate: (target: SessionNavigationTarget) => void;
 }) {
@@ -6621,14 +6822,17 @@ const MessageAuthorSourceLink = memo(function MessageAuthorSourceLink({
   );
   const sourceTitle = useAtomValue(titleAtom);
   const openSourceLabel = t('sessions.messageAuthor.source', 'Open source conversation');
-  const displayLabel = sourceTitle ?? openSourceLabel;
-  const accessibleLabel = sourceTitle ? `${openSourceLabel}: ${sourceTitle}` : openSourceLabel;
+  const resolvedName = displayNameOverride?.trim() || sourceTitle;
+  const displayLabel = resolvedName ?? openSourceLabel;
+  const accessibleLabel = resolvedName ? `${openSourceLabel}: ${resolvedName}` : openSourceLabel;
 
   return (
     <>
-      <span {...stylex.props(conversationSurface.metadataSeparator)} aria-hidden="true">
-        ·
-      </span>
+      {showSeparator ? (
+        <span {...stylex.props(conversationSurface.metadataSeparator)} aria-hidden="true">
+          ·
+        </span>
+      ) : null}
       <button
         type="button"
         {...stylex.props(
@@ -6670,10 +6874,19 @@ export function UserMessageAuthorSlot({
   const sessionLinkNavigate = useSessionLinkNavigator();
   const navigateSourceSession = onNavigateSession ?? sessionLinkNavigate ?? undefined;
   const parsedAuthor = readMessageAuthor(author);
+  const agentSourceSessionId =
+    parsedAuthor?.kind === 'agent' && parsedAuthor.sessionId
+      ? (parsedAuthor.sessionId as SessionId)
+      : null;
+  const sourceBotProfile = useSourceSessionBotProfile(agentSourceSessionId);
   return (
     <div {...stylex.props(conversationSurface.author)}>
       {parsedAuthor?.kind === 'agent' ? (
-        <MessageAuthorIdentity author={parsedAuthor} onNavigateSession={navigateSourceSession} />
+        <MessageAuthorIdentity
+          author={parsedAuthor}
+          botProfile={sourceBotProfile}
+          onNavigateSession={navigateSourceSession}
+        />
       ) : parsedAuthor?.kind === 'external' ? (
         <ExternalMessageAuthorIdentity author={parsedAuthor} />
       ) : isHumanOrLegacyMessageAuthor(author) ? (
@@ -6706,9 +6919,35 @@ export function UserMessageMetadataAuthor({
     parsedAuthor?.kind === 'agent' && parsedAuthor.sessionId && parsedAuthor.sessionId !== sessionId
       ? (parsedAuthor.sessionId as SessionId)
       : null;
+  const agentSourceSessionId =
+    parsedAuthor?.kind === 'agent' && parsedAuthor.sessionId
+      ? (parsedAuthor.sessionId as SessionId)
+      : null;
+  const sourceBotProfile = useSourceSessionBotProfile(agentSourceSessionId);
   const senderDisplayName = resolveSenderDisplayName(user);
 
   if (parsedAuthor?.kind === 'agent') {
+    if (sourceBotProfile) {
+      if (sourceSessionId && navigateSourceSession) {
+        return (
+          <MessageAuthorSourceLink
+            sourceSessionId={sourceSessionId}
+            displayNameOverride={sourceBotProfile.name}
+            showSeparator={false}
+            isMobile={isMobile}
+            onNavigate={navigateSourceSession}
+          />
+        );
+      }
+      return (
+        <span
+          {...stylex.props(conversationSurface.metadataSenderName)}
+          title={sourceBotProfile.name}
+        >
+          {sourceBotProfile.name}
+        </span>
+      );
+    }
     const agentLabel = parsedAuthor.role?.name ?? parsedAuthor.name;
     return (
       <>
@@ -6906,6 +7145,7 @@ const UserMessageRowView = ({
     if (inputBlocks.length === 0) {
       return;
     }
+    setResendDialogOpen(false);
     setIsResending(true);
     try {
       const accepted = await onResendUndelivered(message.id, inputBlocks);
@@ -6921,7 +7161,6 @@ const UserMessageRowView = ({
       toast.error(t('sessions.resendUndelivered.failed', 'Failed to resend the message'));
     } finally {
       setIsResending(false);
-      setResendDialogOpen(false);
     }
   }, [isResending, message, onResendUndelivered, sessionId, t]);
 
@@ -6929,11 +7168,13 @@ const UserMessageRowView = ({
     async (submission: UserMessageEditSubmission) => {
       if (!onEdit || isSavingEdit || !submission.text.trim()) return;
       setIsSavingEdit(true);
+      setIsEditing(false);
+      let saved = false;
       try {
-        if (await onEdit(message, submission)) {
-          setIsEditing(false);
-        }
+        saved = await onEdit(message, submission);
       } finally {
+        // A refused edit returns with what the user typed.
+        if (!saved) setIsEditing(true);
         setIsSavingEdit(false);
       }
     },
@@ -7123,8 +7364,6 @@ const UserMessageRowView = ({
             </div>
           </div>
         </div>
-        {/* While editing, the row's own actions (edit/pin/copy) would compete with
-            the editor's Cancel / Save & resend — hide them until it closes. */}
         {(hasTextContent || copyContext) && !isEditing ? (
           <div
             {...stylex.props(
@@ -7398,13 +7637,8 @@ const ResendUndeliveredDialog = ({
             </AlertDialog.Description>
           </AlertDialog.Header>
           <AlertDialog.Footer>
-            <AlertDialog.Cancel disabled={isResending}>
-              {t('common.cancel', 'Cancel')}
-            </AlertDialog.Cancel>
+            <AlertDialog.Cancel>{t('common.cancel', 'Cancel')}</AlertDialog.Cancel>
             <AlertDialog.Action disabled={isResending} onClick={onConfirm}>
-              {isResending ? (
-                <Spinner {...stylex.props(viewStyles.resendSpinner)} strokeWidth={2} />
-              ) : null}
               {t('sessions.resendUndelivered.continue', 'Continue')}
             </AlertDialog.Action>
           </AlertDialog.Footer>
@@ -7433,13 +7667,8 @@ const ResendUndeliveredDialog = ({
           </AlertDialog.Description>
         </AlertDialog.Header>
         <AlertDialog.Footer>
-          <AlertDialog.Cancel disabled={isResending}>
-            {t('common.cancel', 'Cancel')}
-          </AlertDialog.Cancel>
+          <AlertDialog.Cancel>{t('common.cancel', 'Cancel')}</AlertDialog.Cancel>
           <AlertDialog.Action disabled={isResending} onClick={onConfirm}>
-            {isResending ? (
-              <Spinner {...stylex.props(viewStyles.iconSmPlain)} strokeWidth={2} />
-            ) : null}
             {t('sessions.resendUndelivered.action', 'Resend message')}
           </AlertDialog.Action>
         </AlertDialog.Footer>
@@ -8156,6 +8385,20 @@ const ActivityGroupHeader = ({
   if (summary.commandCount > 0) {
     parts.push(t('sessions.toolActivity.commands', { count: summary.commandCount }));
   }
+  if (summary.pendingApprovalCommandCount > 0) {
+    parts.push(
+      t('sessions.toolActivity.pendingCommands', {
+        count: summary.pendingApprovalCommandCount,
+        defaultValue:
+          summary.pendingApprovalCommandCount === 1
+            ? 'Wants to run 1 command'
+            : 'Wants to run {{count}} commands',
+      })
+    );
+  }
+  if (summary.pendingApprovalOtherCount > 0) {
+    parts.push(t('sessions.toolActivity.pendingApproval', 'Pending approval'));
+  }
   if (summary.readFileCount > 0) {
     parts.push(t('sessions.toolActivity.readFiles', { count: summary.readFileCount }));
   }
@@ -8211,10 +8454,7 @@ const WorkedGroupHeader = ({
      so keeping it here too would print the same "Worked for 12s" twice, a few
      rows apart. The header falls back to its existing no-duration copy. */
   const effectiveDurationMs = isMobile ? null : durationMs;
-  const durationLabel =
-    effectiveDurationMs === null
-      ? ''
-      : formatDurationCompact(effectiveDurationMs, durationUnitLabels);
+  const durationLabel = formatWorkedDuration(effectiveDurationMs, durationUnitLabels);
   const label = isLive
     ? t('sessions.working', 'Working')
     : durationLabel
@@ -8569,8 +8809,7 @@ const LiveTurnDurationLabel = ({
      no DOM write. */
   const now = useStableNow(LIVE_TURN_DURATION_SAMPLE_MS);
   const durationMs = resolveLiveSessionHistoryDurationMs(message, now.getTime());
-  if (durationMs === null) return null;
-  const duration = formatDurationCompact(durationMs, getDurationUnitLabels(t));
+  const duration = formatWorkedDuration(durationMs, getDurationUnitLabels(t));
   if (!duration) return null;
   return <>{t('sessions.workedFor', { duration, defaultValue: 'Worked for {{duration}}' })}</>;
 };
@@ -8587,7 +8826,7 @@ const LiveActivityLabel = ({ label, message }: { label: string; message: LiveAct
   const liveness = useRunningTurnLiveness(now.getTime());
   const durationUnitLabels = getDurationUnitLabels(t);
   const durationMs = resolveLiveSessionHistoryDurationMs(message, now.getTime());
-  const duration = durationMs === null ? '' : formatDurationCompact(durationMs, durationUnitLabels);
+  const duration = formatWorkedDuration(durationMs, durationUnitLabels);
   if (!duration) return <>{label}</>;
   /* A long quiet stretch is not proof of a stuck turn (a lint gate can run
      for minutes), so this only states the fact; the turn popover carries the
@@ -8717,8 +8956,7 @@ export const AssistantTurnFooter = ({
   const fileDiffs = fileDiffOverride ?? message.fileDiff ?? EMPTY_EDITED_FILE_ENTRIES;
   const durationUnitLabels = getDurationUnitLabels(t);
   const durationMs = resolveSessionHistoryDurationMs(message);
-  const durationLabel =
-    durationMs === null ? '' : formatDurationCompact(durationMs, durationUnitLabels);
+  const durationLabel = formatWorkedDuration(durationMs, durationUnitLabels);
   const showFinishedMetadata = message.finished === true;
   const showStreamingContextCopy = !showFinishedMetadata && !!copyContext;
   /* Mobile: no completion timestamp — model meta + Worked-for already carry
@@ -9307,11 +9545,7 @@ const AssistantChatItem = memo(function AssistantChatItem({
     </>
   );
 
-  // Progress prose keeps its reading gap even inside expanded work. Only
-  // individual activity details share the compact tool-row pitch.
   const turnSiblingGap = conversationSurface.proseRow;
-  /* Surfaces need more separation than prose, whose leading already supplies
-     part of the visual gap. Keep both gaps in the conversation token group. */
   const cardSiblingGap = conversationSurface.surfaceRow;
   const verticalClass = (() => {
     switch (content.kind) {
@@ -9535,11 +9769,13 @@ export const UserChatBubble = ({
    * so they must stay visible above the editor instead of silently disappearing.
    */
   variant = 'full',
+  reactionBadge,
 }: {
   message: Pick<SessionHistoryParsed, 'id' | 'items'>;
   sessionId: SessionId;
   conversationFontSize: ConversationFontSize;
   variant?: 'full' | 'attachments';
+  reactionBadge?: ReactNode;
 }) => {
   const { t } = useTranslation();
   const stableItems = useSelectionStableValue(message.items);
@@ -9766,10 +10002,23 @@ export const UserChatBubble = ({
     );
   }
 
+  const allGroups = [...attachmentGroups, ...textGroups];
+  const lastGroupIndex = allGroups.length - 1;
+
   return (
     <div {...stylex.props(conversationSurface.attachments)} data-text-selectable>
-      {attachmentGroups.map(renderGroup)}
-      {textGroups.map(renderGroup)}
+      {allGroups.map((group, index) => {
+        const rendered = renderGroup(group);
+        if (!reactionBadge || index !== lastGroupIndex) {
+          return rendered;
+        }
+        return (
+          <div key={group.key} {...stylex.props(viewStyles.userBubbleReactionAnchor)}>
+            {rendered}
+            {reactionBadge}
+          </div>
+        );
+      })}
       {inlinePreviewImageEntry ? (
         <ImagePreviewDialog
           open
@@ -9923,7 +10172,20 @@ const renderAssistantContent = (
         </PluginTool>
       );
     case 'available_commands':
+    case 'bot_status':
+    case 'bot_reaction':
       return null;
+    case 'bot_message':
+      return (
+        <BotMessageBody
+          content={content}
+          sessionId={sessionId}
+          messageId={messageId}
+          itemIndex={itemIndex}
+          size={conversationFontSize}
+          onFilePathClick={options?.onFilePathClick}
+        />
+      );
     // A warning/failure the stream folded back onto its emitting turn. Only the
     // agent's own notices arrive here; `buildChatStreamItems` leaves every other
     // kind on its own system row, where `SystemMessageItems` renders it.
@@ -10029,7 +10291,7 @@ function useImageBlobUrls(
   return blobUrls;
 }
 
-const ImagePreviewDialog = ({
+export const ImagePreviewDialog = ({
   open,
   onOpenChange,
   activeImageKey,
@@ -10944,13 +11206,26 @@ const renderUserContent = (
         </div>
       );
     case 'available_commands':
+    case 'bot_status':
+    case 'bot_reaction':
       return null;
+    case 'bot_message':
+      return (
+        <BotMessageBody
+          content={content}
+          sessionId={sessionId}
+          messageId={options.messageId}
+          itemIndex={options.itemIndex}
+          size={options.conversationFontSize}
+        />
+      );
     default:
       return null;
   }
 };
 
-const sanitizeToolTitle = (title: string) => normalizeWorktreeTitle(title).trim().replace(/`/g, '');
+const sanitizeToolTitle = (title: string) =>
+  stripInlineMarkdownBackticks(normalizeWorktreeTitle(title)).trim();
 
 const extractFilePathFromTitle = (title: string, label: string) => {
   const sanitized = sanitizeToolTitle(title);
@@ -10964,8 +11239,15 @@ const extractFilePathFromTitle = (title: string, label: string) => {
 
 const TOOL_TITLE_LEADING_WORD = /^([A-Z][a-z]+)(?=[\s:(])/;
 
-const toolVerbStatus = (status: ToolCallMessage['status']): ToolVerbStatus =>
-  status === 'pending' || status === 'in_progress' ? 'running' : 'done';
+const toolVerbStatus = (
+  status: ToolCallMessage['status'],
+  isAwaitingApproval = false
+): ToolVerbStatus =>
+  isAwaitingApproval
+    ? 'pending_approval'
+    : status === 'pending' || status === 'in_progress'
+      ? 'running'
+      : 'done';
 
 /** The verb, brightened, shimmering while the step runs. */
 const ToolVerb = ({ word, status }: { word: string; status: ToolVerbStatus }) => {
@@ -11749,7 +12031,9 @@ const ToolCallCard = memo(function ToolCallCard({
       : t('sessions.toolCall.fallbackTitle', 'Tool call');
 
   const isFailed = toolCall.status === 'failed';
-  const isRunning = toolCall.status === 'in_progress';
+  const isAwaitingApproval = isPendingPermissionRequest(toolCall.permissionRequest);
+  const isRunning = !isAwaitingApproval && toolCall.status === 'in_progress';
+  const resolvedVerbStatus = toolVerbStatus(toolCall.status, isAwaitingApproval);
   const titleColorStyle = isFailed ? viewStyles.toolCallStatusDanger : false;
 
   const isFileAction = toolCall.kind === 'read' || toolCall.kind === 'edit';
@@ -11799,7 +12083,7 @@ const ToolCallCard = memo(function ToolCallCard({
       if (text.length > 96) continue;
       if (isToolCommandEcho(text, commandLines)) continue;
       terminalTitleBlockIndex = index;
-      terminalTitleFromContent = text;
+      terminalTitleFromContent = sanitizeToolTitle(text);
       break;
     }
   }
@@ -11996,7 +12280,7 @@ const ToolCallCard = memo(function ToolCallCard({
                 )}
               >
                 {kindMeta && isToolTitleVerb(kindMeta.label) ? (
-                  <ToolVerb word={kindMeta.label} status={toolVerbStatus(toolCall.status)} />
+                  <ToolVerb word={kindMeta.label} status={resolvedVerbStatus} />
                 ) : kindMeta ? (
                   kindMeta.displayLabel(t)
                 ) : (
@@ -12050,7 +12334,7 @@ const ToolCallCard = memo(function ToolCallCard({
           ) : (
             <ToolTitleWithHighlight
               title={displayTitle}
-              status={toolVerbStatus(toolCall.status)}
+              status={resolvedVerbStatus}
               verb={commandVerb}
               className={
                 stylex.props(
@@ -12273,9 +12557,32 @@ const StandardToolContentBlock = ({
 }) => {
   const { t } = useTranslation();
   const readonly = useContext(SessionReadonlyContext);
+  const toolImageSessionId = useContext(ToolImageSessionContext);
   switch (content.type) {
     // Text is laid out by `ToolCallCard`, which owns the verbatim/Markdown split.
     case 'image': {
+      const saved = readToolImageReference(content);
+      if (saved && toolImageSessionId) {
+        // The stream's shared preview lists only message images; this one opens its own.
+        return (
+          <SessionImagePreviewContext.Provider value={null}>
+            <ImageGroupBubble
+              content={{ type: 'image_group', images: [saved] }}
+              sessionId={toolImageSessionId}
+              messageId={`tool-image-${saved.imageId}`}
+              itemIndex={0}
+              align="start"
+            />
+          </SessionImagePreviewContext.Provider>
+        );
+      }
+      if (saved || isOmittedToolImage(content)) {
+        return (
+          <div {...stylex.props(activityTypography.footnote, viewStyles.toolContentLabel)}>
+            {t('sessions.toolContent.imageNotSaved', 'Image not saved')}
+          </div>
+        );
+      }
       const src =
         content.uri && !readonly
           ? sanitizeToolContentHref(content.uri)

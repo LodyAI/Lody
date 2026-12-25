@@ -6,6 +6,7 @@ import { accountPairingOffer, type PersonalPairingOffer } from '@lody/e2ee-clien
 import {
   persistedRecoveryLedgerWithOffset,
   readRecoveryHistory,
+  recoveryRestoreIncomplete,
   restoreOutcome,
   scopedRecoveryVault,
   type VaultWorkspaceRestoreResult,
@@ -56,7 +57,8 @@ export type RecoveryWorkspaceProgress = {
   waiting: boolean;
   pending: boolean;
 };
-/** Non-secret account plan. `covered` workspaces have a usable identity on this device. */
+/** Non-secret account plan. `covered` workspaces have a usable identity on this device and
+ * no unfinished restore; every other listed workspace is `uncovered`. */
 export type RecoveryWorkspacePlan = {
   readonly hasVault: boolean;
   readonly replacing: boolean;
@@ -620,7 +622,12 @@ export function makeRecoveryWorkspaces(options: RecoveryWorkspacesOptions) {
             covered.push({ ...row, status: { kind: 'unknown' } });
             continue;
           }
-          if (!readyIds.has(workspace.id)) {
+          // A partial restore leaves its pin ready but still lacks the newest key. As on
+          // desktop it stays uncovered, so the next restore finishes it.
+          if (
+            !readyIds.has(workspace.id) ||
+            (yield* recoveryRestoreIncomplete(local, workspace.id))
+          ) {
             uncovered.push(row);
             continue;
           }

@@ -64,12 +64,11 @@ pub(crate) enum WorkspaceE2eeSlot {
     Encrypted(Box<EncryptedWorkspaceSlot>),
 }
 
-fn build_runtime_config_with_keyring(
+fn build_runtime_config(
     engine: &LoroE2eeRuntimeEngine,
     workspace_id: &WorkspaceId,
     key_id: &str,
     writer: &str,
-    desktop_detached: bool,
 ) -> E2eeRuntimeConfig {
     let server_id = engine
         .control_backend
@@ -79,27 +78,17 @@ fn build_runtime_config_with_keyring(
         .to_string();
     let backend_adapter = engine.control_adapter(workspace_id);
     let kek_adapter = Arc::new(engine.kek_adapter(workspace_id, "lody-host-kek"));
-    let keyring_sync = if desktop_detached {
-        engine.active_keyring_sync()
-    } else {
-        Arc::clone(&engine.keyring_sync) as Arc<dyn loro_e2ee::KeyringSync>
-    };
-    let wiper = if desktop_detached {
-        engine.active_wiper()
-    } else {
-        Arc::clone(&engine.wiper) as Arc<dyn loro_e2ee::NamespaceWiper>
-    };
     let mut cfg = E2eeRuntimeConfig::new(
         server_id,
         workspace_id.0.clone(),
         Arc::new(backend_adapter),
         Arc::clone(&engine.store),
         kek_adapter,
-        keyring_sync,
+        Arc::clone(&engine.keyring_sync),
     );
     cfg.writer = writer.to_string();
     cfg.key_id = key_id.to_string();
-    cfg.wiper = wiper;
+    cfg.wiper = Arc::clone(&engine.wiper);
     cfg.clock = Arc::new(ClockPortE2eeClock::new(Arc::clone(&engine.clock)));
     cfg.verifier = Arc::clone(&engine.verifier);
     cfg
@@ -110,17 +99,10 @@ fn ensure_encrypted_slot<'a>(
     map: &'a mut BTreeMap<WorkspaceId, WorkspaceE2eeSlot>,
     workspace_id: &WorkspaceId,
     group_id: Option<GroupId>,
-    desktop_detached: bool,
 ) -> PortResult<&'a mut EncryptedWorkspaceSlot> {
     let needs_init = !matches!(map.get(workspace_id), Some(WorkspaceE2eeSlot::Encrypted(_)));
     if needs_init {
-        let cfg = build_runtime_config_with_keyring(
-            engine,
-            workspace_id,
-            DEFAULT_KEK_ID,
-            DEFAULT_WRITER_ID,
-            desktop_detached,
-        );
+        let cfg = build_runtime_config(engine, workspace_id, DEFAULT_KEK_ID, DEFAULT_WRITER_ID);
         let runtime = match group_id {
             Some(gid) => Arc::new(E2eeRuntime::for_group(cfg, gid)),
             None => Arc::new(E2eeRuntime::new(cfg)),
@@ -157,15 +139,6 @@ pub(super) async fn resolve_runtime_for_command(
     workspace_id: &WorkspaceId,
     group_id: Option<GroupId>,
 ) -> PortResult<Arc<E2eeRuntime>> {
-    resolve_runtime_for_command_with_keyring(engine, workspace_id, group_id, false).await
-}
-
-pub(super) async fn resolve_runtime_for_command_with_keyring(
-    engine: &LoroE2eeRuntimeEngine,
-    workspace_id: &WorkspaceId,
-    group_id: Option<GroupId>,
-    desktop_detached: bool,
-) -> PortResult<Arc<E2eeRuntime>> {
     let effective_gid = match group_id {
         Some(gid) => Some(gid),
         None => match engine.pinned_mode(workspace_id) {
@@ -177,25 +150,13 @@ pub(super) async fn resolve_runtime_for_command_with_keyring(
     };
     let existing = {
         let mut guard = engine.workspaces.write();
-        let slot = ensure_encrypted_slot(
-            engine,
-            &mut guard,
-            workspace_id,
-            effective_gid,
-            desktop_detached,
-        )?;
+        let slot = ensure_encrypted_slot(engine, &mut guard, workspace_id, effective_gid)?;
         Arc::clone(&slot.runtime)
     };
     if let Some(gid) = effective_gid
         && existing.scope().await.is_none()
     {
-        let cfg = build_runtime_config_with_keyring(
-            engine,
-            workspace_id,
-            DEFAULT_KEK_ID,
-            DEFAULT_WRITER_ID,
-            desktop_detached,
-        );
+        let cfg = build_runtime_config(engine, workspace_id, DEFAULT_KEK_ID, DEFAULT_WRITER_ID);
         let rebound = Arc::new(E2eeRuntime::for_group(cfg, gid));
         let mut guard = engine.workspaces.write();
         if let Some(WorkspaceE2eeSlot::Encrypted(slot)) = guard.get_mut(workspace_id) {
@@ -422,13 +383,8 @@ impl LoroE2eeRuntimeEngine {
                     }
                     Some(WorkspaceSecurityMode::Encrypted { genesis_hash }) => {
                         if let Ok(gid) = decode_hex_32(&genesis_hash, "genesis_hash")
-                            && let Ok(slot) = ensure_encrypted_slot(
-                                self,
-                                &mut guard,
-                                workspace_id,
-                                Some(gid),
-                                false,
-                            )
+                            && let Ok(slot) =
+                                ensure_encrypted_slot(self, &mut guard, workspace_id, Some(gid))
                         {
                             slot.content_remote_ready = true;
                         }
@@ -603,6 +559,20 @@ impl LoroE2eeRuntimeEngine {
                     workspace_id.clone(),
                     genesis,
                 ))?;
+                // An upgrade halt stops `unlock` after the runtime already opened its keys. The
+                // replay that clears the halt has to finish that unlock.
+                // A deliberate lock keeps the device id, and a device without custody is not locked,
+                // so both are checked.
+                if !self.is_workspace_unlocked(workspace_id)
+                    && rt.device_id().await.is_some()
+                    && !rt
+                        .status_snapshot()
+                        .await
+                        .map_err(|e| self.handle_runtime_err(workspace_id, e))?
+                        .locked
+                {
+                    self.finish_workspace_unlock(workspace_id).await?;
+                }
                 let state = self.refresh_and_emit_status(workspace_id).await?;
                 Ok(json!({
                     "workspaceId": workspace_id.0,
@@ -842,6 +812,7 @@ impl LoroE2eeRuntimeEngine {
             // workspace unlocked=false, and fire the synchronous pre-logout hook (halting
             // session observers + purging decrypted caches & `local_owner_hex`).
             let logout_fence = LogoutFenceGuard::enter(self);
+            self.open_key_rounds.cancel_all();
             self.desktop_readers.write().clear();
             self.desktop_rpc_originals.write().clear();
             self.desktop_local_pairings.write().clear();
@@ -896,7 +867,7 @@ impl LoroE2eeRuntimeEngine {
             }
 
             // Step 2: Acquire the short-held async `seed_lock` fence (never held across network
-            // I/O because `roost_writer_seed_b64` resolves account outside the lock and checks
+            // I/O because `roost_writer_owner_b64` resolves account outside the lock and checks
             // `logout_gen` on entry).
             let _seed_guard = self.seed_lock.lock().await;
 
@@ -976,7 +947,16 @@ impl LoroE2eeRuntimeEngine {
         if let Some(state) = self.legacy_cutover_reply(workspace_id, &rt).await? {
             return Ok(state);
         }
-        match rt.unlock().await {
+        let unlocked = match rt.unlock().await {
+            // The halt may come from an older version of this app. Only replaying the ledger with
+            // this version can tell, and clears the halt if every record is supported now.
+            Err(RuntimeError::UpgradeRequired { .. }) => match rt.sync_ledger().await {
+                Ok(_) => rt.unlock().await,
+                Err(err) => Err(err),
+            },
+            result => result,
+        };
+        match unlocked {
             Ok(()) => {
                 if let Some(scope) = rt.scope().await {
                     let genesis = GenesisHash::from_bytes(scope.group_id);

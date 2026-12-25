@@ -14,9 +14,11 @@ import * as stylex from '@stylexjs/stylex';
 import { AnimatePresence, motion } from 'framer-motion';
 import { useAtomValue } from 'jotai';
 import {
+  AlertTriangle,
   BookOpen,
   Globe,
   HardDrive,
+  Info,
   Lock,
   LogIn,
   LogOut,
@@ -29,6 +31,7 @@ import {
   X,
 } from 'lucide-react';
 import { Input, Select } from '@lody/ui';
+import { Popover } from '@lody/ui/popover';
 
 import {
   describeMcpServer,
@@ -50,6 +53,7 @@ import { formatRuntimeProgress } from '@/components/settings/provider-setup-row'
 import { activeWorkspaceRuntimeAtom } from '@/atoms/runtime';
 import { useMachineAcpBinaryProgress } from '@/hooks/use-machine-acp-binary-progress';
 import { useMachineOnlineStatus } from '@/hooks/use-machine-online-status';
+import { useProviderSetupRuntimeProgress } from '@/hooks/use-provider-setup-runtime-progress';
 
 import {
   AUTONOMY,
@@ -118,6 +122,7 @@ import {
   PROTOCOL_LABEL,
   type LocalGatewayPresetOption,
 } from './endpoint-models';
+import { useHarnessSavingToast } from './toast';
 
 /** A titled section: its name, what it is for, and the block under it. */
 export function Section({
@@ -234,6 +239,18 @@ function ProviderSetupNotice({
   const { machine } = useHarnessMachine();
   const runtime = useAtomValue(activeWorkspaceRuntimeAtom);
   const setup = bootstrap?.setup;
+  const setupList = useMemo(() => (setup ? [setup] : []), [setup]);
+  const installProgressRuntime =
+    runtime &&
+    typeof runtime.waitForMachineAcpBinaryInstallResponse === 'function' &&
+    typeof runtime.sendControl === 'function'
+      ? runtime
+      : null;
+  useProviderSetupRuntimeProgress(
+    installProgressRuntime,
+    installProgressRuntime?.workspaceId ?? null,
+    setupList
+  );
   const progressRuntime =
     runtime && typeof runtime.subscribeMachineAcpBinaryProgress === 'function' ? runtime : null;
   const runtimeProgress = useMachineAcpBinaryProgress(
@@ -2126,9 +2143,10 @@ function WriteFailureNotice({
   );
 }
 
-/** Where a write stands: nothing to say once it landed. */
+/** Where a write stands: transient saves ride the bottom-right harness toast. */
 function DefaultsStatus({ defaults, loading }: { defaults: SessionDefaults; loading?: boolean }) {
   const { t } = useTranslation();
+  useHarnessSavingToast(defaults.saving, Boolean(defaults.writeFailure));
   if (!defaults.available && loading) return null;
   if (!defaults.available) {
     return (
@@ -2142,13 +2160,6 @@ function DefaultsStatus({ defaults, loading }: { defaults: SessionDefaults; load
   }
   if (defaults.writeFailure) {
     return <WriteFailureNotice failure={defaults.writeFailure} onRetry={defaults.retry} />;
-  }
-  if (defaults.saving) {
-    return (
-      <NoticeBanner tone="neutral" icon={<Spinner size={12} />}>
-        {t('harness.defaults.saving', 'Saving…')}
-      </NoticeBanner>
-    );
   }
   return null;
 }
@@ -2176,6 +2187,7 @@ export function ModelsPanel() {
     ? (childPoolEntry?.id ?? `${storedChild.providerId}/${storedChild.modelId}`)
     : '';
   const [hostError, setHostError] = useState<string | null>(null);
+  useHarnessSavingToast(host.saving, Boolean(hostError));
   const setChildModel = (id: string | null) => {
     setHostError(null);
     const entry = id === null ? undefined : capabilities.models.find((model) => model.id === id);
@@ -2549,6 +2561,7 @@ export function PluginsPanel() {
   const deviceMachineId = device ? (device.id as MachineId) : null;
   const defaults = useScopedMcpDefaults(servers, deviceMachineId);
   const [error, setError] = useState('');
+  useHarnessSavingToast(defaults.saving, Boolean(error));
 
   const toggle = async (server: WorkspaceMcpServerMeta, enabledByDefault: boolean) => {
     setError('');
@@ -2681,7 +2694,7 @@ function pluginSourceLabel(sourceId: string, t: TFunction): string {
     case 'pi-workspace':
       return t('harness.plugins.sourcePiWorkspace', 'Pi workspace');
     case 'primary':
-      return t('harness.plugins.sourcePrimary', 'Sorbet dir');
+      return t('harness.plugins.sourcePrimary', 'Lody Agent dir');
     default:
       return sourceId;
   }
@@ -2690,7 +2703,7 @@ function pluginSourceLabel(sourceId: string, t: TFunction): string {
 function pluginFormatDescription(format: SorbetScannedPluginEntry['format'], t: TFunction): string {
   switch (format) {
     case 'sorbet-directory':
-      return t('harness.plugins.formatSorbetDir', 'Sorbet directory plugin');
+      return t('harness.plugins.formatSorbetDir', 'Lody Agent directory plugin');
     case 'pi-package':
       return t('harness.plugins.formatPiPackage', 'Pi extension package');
     case 'pi-bare-directory':
@@ -2700,6 +2713,150 @@ function pluginFormatDescription(format: SorbetScannedPluginEntry['format'], t: 
     case 'pi-skills':
       return t('harness.plugins.formatPiSkills', 'Pi skills package');
   }
+}
+
+function formatCompatibilityFilePath(filePath: string, pluginPath: string): string {
+  const normalizedPlugin = pluginPath.replace(/[\\/]+$/, '');
+  if (
+    normalizedPlugin &&
+    filePath.startsWith(normalizedPlugin) &&
+    (filePath[normalizedPlugin.length] === '/' || filePath[normalizedPlugin.length] === '\\')
+  ) {
+    return filePath.slice(normalizedPlugin.length + 1);
+  }
+  const parts = filePath.split(/[\\/]/);
+  return parts[parts.length - 1] || filePath;
+}
+
+function PluginCompatibilityBadge({
+  entry,
+  isDegraded,
+  t,
+}: {
+  entry: SorbetScannedPluginEntry;
+  isDegraded: boolean;
+  t: TFunction;
+}) {
+  const compatibility = entry.compatibility;
+  const degradedSurfaces = compatibility?.degradedSurfaces ?? [];
+  const unverifiedReasons = compatibility?.unverifiedReasons ?? [];
+  const badgeLabel = isDegraded
+    ? t('harness.plugins.statusDegraded', 'Degraded')
+    : t('harness.plugins.statusReady', 'Ready');
+
+  return (
+    <Popover.Root>
+      <Popover.Trigger
+        openOnHover
+        delay={150}
+        closeDelay={120}
+        render={
+          <button
+            type="button"
+            onClick={(event) => event.stopPropagation()}
+            {...stylex.props(
+              parts.tag,
+              isDegraded ? parts.tagWarn : parts.tagOk,
+              ps.plugBadgeTrigger,
+              !isDegraded && ps.plugBadgeTriggerNeutral
+            )}
+          />
+        }
+      >
+        {isDegraded ? (
+          <AlertTriangle size={11} strokeWidth={2} absoluteStrokeWidth aria-hidden="true" />
+        ) : (
+          <Info size={11} strokeWidth={1.75} absoluteStrokeWidth aria-hidden="true" />
+        )}
+        {badgeLabel}
+      </Popover.Trigger>
+      <Popover.Content
+        side="bottom"
+        align="start"
+        maxWidth="min(380px, calc(100vw - 24px))"
+        maxHeight={300}
+        onClick={(event) => event.stopPropagation()}
+      >
+        <div {...stylex.props(ps.plugCompatPopover)}>
+          <div {...stylex.props(ps.plugCompatHead)}>
+            <span {...stylex.props(ps.plugCompatTitle)}>
+              {degradedSurfaces.length > 0 ? (
+                <AlertTriangle
+                  size={12}
+                  strokeWidth={2}
+                  absoluteStrokeWidth
+                  aria-hidden="true"
+                  {...stylex.props(ps.plugCompatTitleIcon)}
+                />
+              ) : (
+                <Info
+                  size={12}
+                  strokeWidth={1.75}
+                  absoluteStrokeWidth
+                  aria-hidden="true"
+                  {...stylex.props(ps.plugCompatTitleIconNeutral)}
+                />
+              )}
+              {degradedSurfaces.length > 0
+                ? t('harness.plugins.compatDegradedHeading', '{{count}} degraded Pi surface(s)', {
+                    count: degradedSurfaces.length,
+                  })
+                : t(
+                    'harness.plugins.compatUnverifiedHeading',
+                    'Static check could not verify all calls'
+                  )}
+            </span>
+            {compatibility ? (
+              <span {...stylex.props(ps.plugCompatSource)}>
+                {compatibility.source === 'observed'
+                  ? t('harness.plugins.compatSourceObserved', 'Observed at runtime')
+                  : t('harness.plugins.compatSourceStatic', 'Static preflight')}
+              </span>
+            ) : null}
+          </div>
+
+          {degradedSurfaces.length > 0 ? (
+            <ul {...stylex.props(ps.plugCompatList)}>
+              {degradedSurfaces.map((surface, index) => (
+                <li
+                  key={`${entry.entryId}-${surface.code}-${surface.surface}-${index}`}
+                  {...stylex.props(ps.plugCompatRow)}
+                >
+                  <div {...stylex.props(ps.plugCompatRowHead)}>
+                    <code {...stylex.props(ps.plugCompatSurface)}>{surface.surface}</code>
+                    {surface.filePath ? (
+                      <span {...stylex.props(ps.plugCompatFile)} title={surface.filePath}>
+                        {formatCompatibilityFilePath(surface.filePath, entry.path)}
+                      </span>
+                    ) : null}
+                  </div>
+                  <span {...stylex.props(ps.plugCompatMsg)}>{surface.message}</span>
+                </li>
+              ))}
+            </ul>
+          ) : null}
+
+          {unverifiedReasons.length > 0 ? (
+            <div
+              {...stylex.props(
+                ps.plugCompatUnverified,
+                degradedSurfaces.length === 0 && ps.plugCompatUnverifiedStandalone
+              )}
+            >
+              {degradedSurfaces.length > 0 ? (
+                <span {...stylex.props(ps.plugCompatUnverifiedLabel)}>
+                  {t('harness.plugins.compatUnverifiedLabel', 'Also unverified')}
+                </span>
+              ) : null}
+              {unverifiedReasons.map((reason, index) => (
+                <span key={`${entry.entryId}-unverified-${index}`}>{reason}</span>
+              ))}
+            </div>
+          ) : null}
+        </div>
+      </Popover.Content>
+    </Popover.Root>
+  );
 }
 
 function ExternalPluginsSection() {
@@ -2794,7 +2951,7 @@ function ExternalPluginsSection() {
           count={2}
           label={t(
             'harness.plugins.scanningExternal',
-            'Scanning Sorbet and Pi plugins on {{device}}…',
+            'Scanning Lody Agent and Pi plugins on {{device}}…',
             {
               device: machineName,
             }
@@ -2805,7 +2962,7 @@ function ExternalPluginsSection() {
           {machine?.name
             ? t(
                 'harness.plugins.externalUpdateRequired',
-                'Update Lody on {{name}} to scan and configure external Sorbet and Pi plugins.',
+                'Update Lody on {{name}} to scan and configure external Lody Agent and Pi plugins.',
                 { name: machine.name }
               )
             : t(
@@ -2837,7 +2994,6 @@ function ExternalPluginsSection() {
               <Switch
                 label={t('harness.plugins.discoverPiUser', 'Discover Pi user extensions')}
                 checked={piUserEnabled}
-                disabled={plugins.saving}
                 onChange={(next) => void toggleDiscovery('piUser', next)}
               />
             </Row>
@@ -2855,7 +3011,6 @@ function ExternalPluginsSection() {
                     'Discover Pi workspace extensions'
                   )}
                   checked={piWorkspaceEnabled}
-                  disabled={plugins.saving}
                   onChange={(next) => void toggleDiscovery('piWorkspace', next)}
                 />
               </Row>
@@ -2889,16 +3044,34 @@ function ExternalPluginsSection() {
               {scan.entries.map((entry) => {
                 const errors = entry.diagnostics.filter((d) => d.severity === 'error');
                 const warnings = entry.diagnostics.filter((d) => d.severity === 'warning');
+                const compatibility = entry.compatibility;
+                const degradedSurfaces = compatibility?.degradedSurfaces ?? [];
+                const unverifiedReasons = compatibility?.unverifiedReasons ?? [];
+                const hasCompatibilityDetails =
+                  degradedSurfaces.length > 0 || unverifiedReasons.length > 0;
                 const isInvalid = entry.status === 'invalid' || errors.length > 0;
+                const isDegraded =
+                  !isInvalid && (entry.status === 'degraded' || degradedSurfaces.length > 0);
+                // Avoid repeating warning diagnostics that are already represented
+                // in the structured compatibility degraded-surfaces list.
+                const surfaceDiagnosticKeys = new Set(
+                  degradedSurfaces.map((surface) => `${surface.code}\u0000${surface.message}`)
+                );
+                const extraDiagnostics = entry.diagnostics.filter(
+                  (diagnostic) =>
+                    diagnostic.severity === 'error' ||
+                    !surfaceDiagnosticKeys.has(`${diagnostic.code}\u0000${diagnostic.message}`)
+                );
                 const checked = entry.configuredEnabled ?? entry.effectiveEnabled;
-                const canToggleEntry = !plugins.saving && (!isInvalid || checked);
+                const canToggleEntry = !isInvalid || checked;
                 return (
                   <div
                     key={entry.entryId}
                     {...stylex.props(
                       ps.plug,
                       !canToggleEntry && ps.plugStatic,
-                      entry.effectiveEnabled && ps.plugOn,
+                      entry.effectiveEnabled && !isDegraded && ps.plugOn,
+                      isDegraded && ps.plugDegraded,
                       isInvalid && ps.plugInvalid
                     )}
                     onClick={() => {
@@ -2912,7 +3085,9 @@ function ExternalPluginsSection() {
                           <span {...stylex.props(parts.tag)}>v{entry.version}</span>
                         ) : null}
                         <span {...stylex.props(parts.tag)}>
-                          {entry.ecosystem === 'pi' ? 'Pi' : 'Sorbet'}
+                          {entry.ecosystem === 'pi'
+                            ? 'Pi'
+                            : t('harness.plugins.ecosystemNative', 'Lody Agent')}
                         </span>
                         <span {...stylex.props(parts.tag)}>
                           {pluginSourceLabel(entry.sourceId, t)}
@@ -2921,10 +3096,26 @@ function ExternalPluginsSection() {
                           <span {...stylex.props(parts.tag, parts.tagErr)}>
                             {t('harness.plugins.statusBlocked', 'Blocked')}
                           </span>
+                        ) : isDegraded ? (
+                          hasCompatibilityDetails ? (
+                            <PluginCompatibilityBadge entry={entry} isDegraded t={t} />
+                          ) : (
+                            <span {...stylex.props(parts.tag, parts.tagWarn)}>
+                              <AlertTriangle
+                                size={11}
+                                strokeWidth={2}
+                                absoluteStrokeWidth
+                                aria-hidden="true"
+                              />
+                              {t('harness.plugins.statusDegraded', 'Degraded')}
+                            </span>
+                          )
                         ) : warnings.length > 0 ? (
                           <span {...stylex.props(parts.tag, parts.tagWarn)}>
                             {t('harness.plugins.statusWarning', 'Warning')}
                           </span>
+                        ) : hasCompatibilityDetails ? (
+                          <PluginCompatibilityBadge entry={entry} isDegraded={false} t={t} />
                         ) : (
                           <span {...stylex.props(parts.tag, parts.tagOk)}>
                             {t('harness.plugins.statusReady', 'Ready')}
@@ -2939,29 +3130,11 @@ function ExternalPluginsSection() {
                           {entry.path}
                         </span>
                       </div>
-                      {entry.diagnostics.length > 0 ? (
-                        <div {...stylex.props(ps.plugDiags)}>
-                          {entry.diagnostics.map((diagnostic, index) => (
-                            <div
-                              key={`${entry.entryId}-${diagnostic.code}-${index}`}
-                              {...stylex.props(
-                                ps.plugDiagRow,
-                                diagnostic.severity === 'error' ? ps.plugDiagError : ps.plugDiagWarn
-                              )}
-                            >
-                              <span {...stylex.props(ps.plugDiagCode)}>
-                                {diagnostic.severity === 'error'
-                                  ? t('harness.plugins.diagBlocking', 'Blocking')
-                                  : t('harness.plugins.diagWarning', 'Warning')}{' '}
-                                ({diagnostic.code})
-                              </span>
-                              <span>{diagnostic.message}</span>
-                            </div>
-                          ))}
-                        </div>
-                      ) : null}
                     </div>
-                    <div {...stylex.props(ps.plugSide)}>
+                    <div
+                      {...stylex.props(ps.plugSide)}
+                      onClick={(event) => event.stopPropagation()}
+                    >
                       <Switch
                         label={t('harness.plugins.toggleExternalAria', 'Enable {{name}}', {
                           name: entry.name,
@@ -2971,6 +3144,30 @@ function ExternalPluginsSection() {
                         onChange={(next) => void toggleEntry(entry, next)}
                       />
                     </div>
+                    {extraDiagnostics.length > 0 ? (
+                      <div
+                        {...stylex.props(ps.plugDiags)}
+                        onClick={(event) => event.stopPropagation()}
+                      >
+                        {extraDiagnostics.map((diagnostic, index) => (
+                          <div
+                            key={`${entry.entryId}-${diagnostic.code}-${index}`}
+                            {...stylex.props(
+                              ps.plugDiagRow,
+                              diagnostic.severity === 'error' ? ps.plugDiagError : ps.plugDiagWarn
+                            )}
+                          >
+                            <span {...stylex.props(ps.plugDiagCode)}>
+                              {diagnostic.severity === 'error'
+                                ? t('harness.plugins.diagBlocking', 'Blocking')
+                                : t('harness.plugins.diagWarning', 'Warning')}{' '}
+                              ({diagnostic.code})
+                            </span>
+                            <span>{diagnostic.message}</span>
+                          </div>
+                        ))}
+                      </div>
+                    ) : null}
                   </div>
                 );
               })}
@@ -2979,7 +3176,7 @@ function ExternalPluginsSection() {
             <div {...stylex.props(parts.emptyInline)}>
               {t(
                 'harness.plugins.emptyExternal',
-                'No external Sorbet or Pi plugins found on this device.'
+                'No external Lody Agent or Pi plugins found on this device.'
               )}
             </div>
           )}
@@ -3079,6 +3276,7 @@ export function PermissionsPanel() {
   const defaults = useSessionDefaults();
   const host = useHostSettings();
   const [hostError, setHostError] = useState<string | null>(null);
+  useHarnessSavingToast(host.saving, Boolean(hostError));
   const [addingDomain, setAddingDomain] = useState(false);
   const [domainInput, setDomainInput] = useState('');
   const machineName =
@@ -3436,6 +3634,7 @@ export function ToolsPanel() {
   const { t } = useTranslation();
   const host = useHostSettings();
   const [hostError, setHostError] = useState<string | null>(null);
+  useHarnessSavingToast(host.saving, Boolean(hostError));
 
   const runHostUpdate = (patch: SorbetHostSettingsUpdate) => {
     setHostError(null);

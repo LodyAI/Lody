@@ -21,7 +21,7 @@ use lody_core::{
     AuthAndAccessPort, ControlApiUrl, E2eeControlPort, EntitlementControlPort, LodyControlBackend,
     NotificationPort, PreviewTunnelPort, PushDeviceRegistration, ScmControlPort, ServerId,
     ServerProfile, SessionSharePublishRequest, SessionShareRecord, SessionSharingPort,
-    StreamsSyncUrl, StreamsTokenPort,
+    StreamsSyncUrl, StreamsTokenPort, WorkspaceVisibilityFacts, WorkspaceVisibilityPort,
 };
 use lody_ports::{
     ClockPort, EntitlementStatus, IceServerConfig, IrohRelaySet, MachineAccessCheck,
@@ -307,6 +307,33 @@ impl LodyControlBackend for MobileConvexControlBackend {
             .supports(PlatformCapability::Billing)
             .then_some(self as &dyn EntitlementControlPort)
     }
+
+    fn workspace_visibility(&self) -> Option<&dyn WorkspaceVisibilityPort> {
+        self.inner
+            .profile
+            .supports(PlatformCapability::CloudSync)
+            .then_some(self as &dyn WorkspaceVisibilityPort)
+    }
+}
+
+#[async_trait]
+impl WorkspaceVisibilityPort for MobileConvexControlBackend {
+    async fn fetch_workspace_visibility(
+        &self,
+        workspace_id: &WorkspaceId,
+    ) -> PortResult<WorkspaceVisibilityFacts> {
+        if self.inner.read_only_offline {
+            return Err(PortError::capability_unavailable("cloud_sync"));
+        }
+        self.inner
+            .call_convex_with_retry(|backend| async move {
+                let port = backend
+                    .workspace_visibility()
+                    .ok_or_else(|| PortError::capability_unavailable("workspace_visibility"))?;
+                port.fetch_workspace_visibility(workspace_id).await
+            })
+            .await
+    }
 }
 
 #[async_trait]
@@ -370,6 +397,30 @@ impl AuthAndAccessPort for MobileConvexControlBackend {
             .resolve_convex_token(&raw_token)
             .await?;
         Ok(parse_jwt_sub(&resolved).map(UserId))
+    }
+
+    async fn fetch_ordinary_workspace_role(
+        &self,
+        workspace_id: &WorkspaceId,
+        expected_user_id: &UserId,
+    ) -> PortResult<Option<String>> {
+        if self.inner.read_only_offline {
+            return Err(PortError::retryable("client is offline", None));
+        }
+        let (host_token, backend) = self.inner.live_better_auth_backend().await?;
+        let Some(host_token) = host_token
+            .map(|t| t.trim().to_string())
+            .filter(|t| !t.is_empty() && !lody_backend::convex_auth::is_three_segment_jwt(t))
+        else {
+            return Ok(None);
+        };
+        backend
+            .fetch_ordinary_workspace_role_with_host_session(
+                &host_token,
+                workspace_id,
+                expected_user_id,
+            )
+            .await
     }
 
     fn cached_user_id(&self) -> Option<UserId> {
@@ -688,7 +739,6 @@ impl DeviceCredentialResolver for RuntimeDeviceCredentialResolver {
 
 /// Builds the production [`LoroE2eeRuntimeEngine`] wired to [`ConvexE2eeBackend`] with a
 /// dynamic host-session [`ConvexAuthProvider`] and [`RuntimeDeviceCredentialResolver`] injection.
-#[cfg(feature = "sqlite-store")]
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn build_production_e2ee_engine(
     repo_client: Arc<loro_repo_client::RepoClient>,

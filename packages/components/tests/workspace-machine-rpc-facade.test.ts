@@ -2143,6 +2143,18 @@ describe('local MCP discovery routing', () => {
       params: {},
     });
     expect(scanned.type).toBe('sorbet/plugins-scan');
+    await expect(
+      facade.requestLocalSorbetPlugins(remoteMachineId, {
+        method: 'sorbet/plugins-scan',
+        params: { includeCompatibility: true },
+      })
+    ).rejects.toThrow('unsupported on this machine');
+    caps = { sorbetPluginsRemote: 2 };
+    const scannedCompat = await facade.requestLocalSorbetPlugins(remoteMachineId, {
+      method: 'sorbet/plugins-scan',
+      params: { includeCompatibility: true },
+    });
+    expect(scannedCompat.type).toBe('sorbet/plugins-scan');
     const updated = await facade.requestLocalSorbetPlugins(remoteMachineId, {
       method: 'sorbet/plugins-config-update',
       params: { patch: { discovery: { piUser: false } } },
@@ -2151,7 +2163,7 @@ describe('local MCP discovery routing', () => {
       type: 'sorbet/plugins-config-update',
       config: { discovery: { piUser: false } },
     });
-    expect(received).toHaveLength(2);
+    expect(received).toHaveLength(3);
   });
   it('routes sorbet/plugins-entry-configure through sealed machine/sorbet-control on ordinary shared workspaces', async () => {
     const { SorbetRemoteResultEnvelopeSchema } = await import('@lody/shared/local-machine-rpc');
@@ -2234,6 +2246,44 @@ describe('local MCP discovery routing', () => {
       type: 'sorbet/plugins-entry-configure',
       config: { entries: { 'pi:user:helper': { enabled: true } } },
     });
+  });
+
+  it('requires sorbetProviders v3 for sorbet/providers-update on ordinary remote workspaces', async () => {
+    let caps: Record<string, number> = { sorbetRemoteRpc: 1, sorbetProviders: 2 };
+    const facade = createWorkspaceMachineRpcFacade({
+      workspaceId,
+      getMachineProtocolCapabilities: async () => caps,
+      targetRouter: {
+        getPlaneForMachine: () => 'cloud',
+        resolvePlaneForMachine: async () => 'cloud',
+      },
+      getMachineRpcClient: async () => {
+        throw new Error('Unexpected stream RPC before capability check');
+      },
+    });
+
+    await expect(
+      facade.requestLocalSorbetProviders(remoteMachineId, {
+        method: 'sorbet/providers-update',
+        params: {
+          configId: 'cfg-1' as never,
+          providerId: 'gateway',
+          provider: {
+            name: 'Gateway',
+            protocol: 'openai-completions',
+            baseUrl: 'https://example.test/v1',
+          },
+        },
+      })
+    ).rejects.toThrow('Sorbet custom providers are unsupported on this machine.');
+
+    caps = { sorbetRemoteRpc: 1 };
+    await expect(
+      facade.requestLocalSorbetProviders(remoteMachineId, {
+        method: 'sorbet/providers-list',
+        params: { configId: 'cfg-1' as never },
+      })
+    ).rejects.toThrow('Sorbet custom providers are unsupported on this machine.');
   });
   it.each(['sorbet/credentials-list', 'sorbet/credentials-logout'] as const)(
     'routes remote %s only through encrypted feature RPC',

@@ -52,21 +52,6 @@ fn path_to_file_uri(path: &Path, label: &str) -> PortResult<String> {
         })
 }
 
-fn infer_image_mime_from_path(path: &Path) -> Option<&'static str> {
-    match path
-        .extension()
-        .and_then(|s| s.to_str())
-        .map(str::to_ascii_lowercase)
-        .as_deref()
-    {
-        Some("png") => Some("image/png"),
-        Some("jpg" | "jpeg") => Some("image/jpeg"),
-        Some("webp") => Some("image/webp"),
-        Some("gif") => Some("image/gif"),
-        _ => None,
-    }
-}
-
 fn resolve_image_attachment_file_name(
     block: &Value,
     image_id: &str,
@@ -81,15 +66,14 @@ fn resolve_image_attachment_file_name(
     {
         return explicit.to_string();
     }
-    let extension = match mime_type.trim().to_ascii_lowercase().as_str() {
-        "image/jpeg" => ".jpg",
-        "image/png" => ".png",
-        "image/gif" => ".gif",
-        "image/webp" => ".webp",
-        "image/heic" => ".heic",
-        "image/heif" => ".heif",
-        "image/svg+xml" => ".svg",
-        _ => ".img",
+    let extension = match lody_ports::SessionImageMime::parse_hint(mime_type) {
+        Some(mime) => format!(".{}", mime.canonical_ext()),
+        None => match mime_type.trim().to_ascii_lowercase().as_str() {
+            "image/heic" => ".heic".to_string(),
+            "image/heif" => ".heif".to_string(),
+            "image/svg+xml" => ".svg".to_string(),
+            _ => ".img".to_string(),
+        },
     };
     let id_source = if !image_id.is_empty() {
         image_id
@@ -209,7 +193,7 @@ fn resolve_local_attachment_blocks(
     })?;
 
     let mut primary_blocks = Vec::new();
-    let link_size = if attachment_kind == "image" {
+    let (link_size, link_mime) = if attachment_kind == "image" {
         let bytes = std::fs::read(&resolved.path).map_err(|e| {
             let kind = match e.kind() {
                 std::io::ErrorKind::NotFound => PortErrorKind::NotFound,
@@ -225,20 +209,34 @@ fn resolve_local_attachment_blocks(
                 "Local image exceeds image input limit",
             ));
         }
-        primary_blocks.push(AcpPromptBlock::Image {
-            data: STANDARD.encode(&bytes),
-            mime_type: mime_type.to_string(),
-        });
-        actual_size
+        let link_mime = match lody_ports::SessionImageMime::sniff_bytes(&bytes) {
+            lody_ports::ImageSniffOutcome::Disallowed(kind) => {
+                if kind.starts_with("image/") {
+                    kind.to_string()
+                } else {
+                    mime_type.to_string()
+                }
+            }
+            lody_ports::ImageSniffOutcome::Allowed(_) | lody_ports::ImageSniffOutcome::Unknown => {
+                let resolved_mime =
+                    lody_ports::SessionImageMime::heal_from_bytes(&bytes, Some(mime_type));
+                primary_blocks.push(AcpPromptBlock::Image {
+                    data: STANDARD.encode(&bytes),
+                    mime_type: resolved_mime.clone(),
+                });
+                resolved_mime
+            }
+        };
+        (actual_size, link_mime)
     } else {
-        resolved.size_bytes
+        (resolved.size_bytes, mime_type.to_string())
     };
 
     let uri = path_to_file_uri(&resolved.path, "local attachment path")?;
     let link_block = AcpPromptBlock::ResourceLink {
         uri,
         name: file_name.to_string(),
-        mime_type: Some(mime_type.to_string()),
+        mime_type: Some(link_mime),
         size: Some(link_size),
         title: None,
         description: None,
@@ -279,10 +277,7 @@ fn resolve_image_prompt_entry(
         .filter(|s| !s.trim().is_empty())
     {
         return Ok(Some((
-            AcpPromptBlock::Image {
-                data: inline_data.to_string(),
-                mime_type: explicit_mime.unwrap_or("image/png").to_string(),
-            },
+            AcpPromptBlock::image_from_base64(inline_data, explicit_mime),
             None,
         )));
     }
@@ -393,10 +388,11 @@ fn resolve_image_prompt_entry(
             }
         };
 
-        let resolved_mime = explicit_mime
-            .or_else(|| infer_image_mime_from_path(&resolved_path))
-            .unwrap_or("image/png")
-            .to_string();
+        let fallback_mime = explicit_mime.or_else(|| {
+            lody_ports::SessionImageMime::from_path(&resolved_path)
+                .map(lody_ports::SessionImageMime::as_str)
+        });
+        let resolved_mime = lody_ports::SessionImageMime::heal_from_bytes(&bytes, fallback_mime);
         let file_name = resolve_image_attachment_file_name(
             block,
             &image_id,
@@ -486,6 +482,7 @@ pub(crate) async fn build_loro_prompt_blocks(
     .await
 }
 
+#[cfg(test)]
 pub(crate) async fn build_loro_prompt_blocks_with_trusted(
     attachments: &Arc<dyn SessionAttachmentPort>,
     workspace_id: &WorkspaceId,
@@ -495,10 +492,49 @@ pub(crate) async fn build_loro_prompt_blocks_with_trusted(
     machine_owner_user_id: Option<&str>,
     trusted_local_paths: &std::collections::BTreeSet<PathBuf>,
 ) -> PortResult<Vec<AcpPromptBlock>> {
+    build_loro_prompt_blocks_with_decorations(
+        attachments,
+        workspace_id,
+        session_id,
+        turn,
+        workspace_encrypted,
+        machine_owner_user_id,
+        trusted_local_paths,
+        &crate::prompt_provenance::TurnPromptDecorations::default(),
+    )
+    .await
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) async fn build_loro_prompt_blocks_with_decorations(
+    attachments: &Arc<dyn SessionAttachmentPort>,
+    workspace_id: &WorkspaceId,
+    session_id: &str,
+    turn: &LoroPendingUserTurn,
+    workspace_encrypted: bool,
+    machine_owner_user_id: Option<&str>,
+    trusted_local_paths: &std::collections::BTreeSet<PathBuf>,
+    decorations: &crate::prompt_provenance::TurnPromptDecorations,
+) -> PortResult<Vec<AcpPromptBlock>> {
     if turn.input_blocks.is_empty() {
-        return Ok(vec![AcpPromptBlock::Text {
-            text: turn.prompt.clone(),
-        }]);
+        let mut parts = Vec::new();
+        if let Some(header) = decorations.sender_header.as_deref() {
+            parts.push(header.to_owned());
+        }
+        if !turn.prompt.is_empty() {
+            parts.push(turn.prompt.clone());
+        }
+        let with_mentions = crate::prompt_provenance::append_issue_pr_mentions_to_prompt(
+            &parts.join("\n\n"),
+            decorations.issue_pr_mentions.as_ref(),
+        );
+        let text = if decorations.sender_header.is_some() || decorations.issue_pr_mentions.is_some()
+        {
+            with_mentions.trim().to_owned()
+        } else {
+            turn.prompt.clone()
+        };
+        return Ok(vec![AcpPromptBlock::Text { text }]);
     }
     let attachments = Arc::clone(attachments);
     let ws = workspace_id.clone();
@@ -508,6 +544,8 @@ pub(crate) async fn build_loro_prompt_blocks_with_trusted(
     let turn_user_id = turn.user_id.clone();
     let machine_owner = machine_owner_user_id.map(ToOwned::to_owned);
     let trusted_local_paths = trusted_local_paths.clone();
+    let sender_header = decorations.sender_header.clone();
+    let issue_pr_mentions = decorations.issue_pr_mentions.clone();
 
     tokio::task::spawn_blocking(move || -> PortResult<Vec<AcpPromptBlock>> {
         let mut local_attachment_blocks = Vec::new();
@@ -603,8 +641,14 @@ pub(crate) async fn build_loro_prompt_blocks_with_trusted(
             raw_text_parts
         };
 
-        let mut prefix_parts =
-            Vec::with_capacity(comment_ref_texts.len() + visual_annotation_ref_texts.len());
+        let mut prefix_parts = Vec::with_capacity(
+            usize::from(sender_header.is_some())
+                + comment_ref_texts.len()
+                + visual_annotation_ref_texts.len(),
+        );
+        if let Some(header) = sender_header {
+            prefix_parts.push(header);
+        }
         prefix_parts.extend(comment_ref_texts);
         prefix_parts.extend(visual_annotation_ref_texts);
 
@@ -612,7 +656,10 @@ pub(crate) async fn build_loro_prompt_blocks_with_trusted(
         all_text_parts.extend(prefix_parts.iter().cloned());
         all_text_parts.extend(text_parts.iter().cloned());
 
-        let untrimmed_text_prompt = all_text_parts.join("\n\n");
+        let untrimmed_text_prompt = crate::prompt_provenance::append_issue_pr_mentions_to_prompt(
+            &all_text_parts.join("\n\n"),
+            issue_pr_mentions.as_ref(),
+        );
         let text_prompt = untrimmed_text_prompt.trim();
 
         if let Some(interleaved) = try_interleave_inline_attachment_spans(
@@ -1777,6 +1824,101 @@ mod tests {
             AcpPromptBlock::Text {
                 text: " carefully".to_string(),
             }
+        );
+    }
+
+    #[tokio::test]
+    async fn heals_mismatched_jpeg_as_png_across_inline_local_attachment_and_prepared_images() {
+        let dir = tempfile::tempdir().unwrap();
+        let ws = WorkspaceId("ws-qq".to_string());
+        let sid = "sess-qq";
+        let store = make_store(dir.path(), "m-1");
+        let jpeg_bytes: &[u8] = &[
+            0xff, 0xd8, 0xff, 0xe0, 0x00, 0x10, 0x4a, 0x46, 0x49, 0x46, 0x00, 0x01,
+        ];
+        let jpeg_b64 = STANDARD.encode(jpeg_bytes);
+        let local_path = dir.path().join("qq.png");
+        fs::write(&local_path, jpeg_bytes).unwrap();
+        let mut bmp_bytes = vec![0u8; 26];
+        bmp_bytes[0] = 0x42;
+        bmp_bytes[1] = 0x4d;
+        bmp_bytes[14..18].copy_from_slice(&40u32.to_le_bytes());
+        let bmp_path = dir.path().join("legacy.bmp");
+        fs::write(&bmp_path, &bmp_bytes).unwrap();
+
+        let prepared = store
+            .prepare_local_image(&PrepareLocalImageRequest {
+                workspace_id: ws.clone(),
+                session_id: SessionId(sid.to_string()),
+                image_id: "qq-prepared".to_string(),
+                source: LocalImageSource::Base64 {
+                    base64: jpeg_b64.clone(),
+                },
+                file_name: "qq.png".to_string(),
+                mime_type: "image/png".to_string(),
+            })
+            .expect("prepare mislabeled local image");
+        assert_eq!(prepared.mime_type, "image/jpeg");
+
+        let turn = make_turn(
+            Some("u-owner"),
+            "",
+            vec![
+                json!({
+                    "type": "image",
+                    "data": jpeg_b64,
+                    "mimeType": "image/png"
+                }),
+                json!({
+                    "type": "local_attachment",
+                    "machineId": "m-1",
+                    "path": local_path,
+                    "kind": "image",
+                    "fileName": "qq.png",
+                    "mimeType": "image/png",
+                    "sizeBytes": jpeg_bytes.len()
+                }),
+                json!({
+                    "type": "image",
+                    "imageId": prepared.image_id,
+                    "localImageId": prepared.local_image_id,
+                    "machineId": prepared.machine_id,
+                    "transport": "local",
+                    "mimeType": "image/png"
+                }),
+                json!({
+                    "type": "local_attachment",
+                    "machineId": "m-1",
+                    "path": bmp_path,
+                    "kind": "image",
+                    "fileName": "legacy.bmp",
+                    "mimeType": "image/bmp",
+                    "sizeBytes": bmp_bytes.len()
+                }),
+            ],
+        );
+        let blocks = build_loro_prompt_blocks(&store, &ws, sid, &turn, false, Some("u-owner"))
+            .await
+            .expect("build healed image prompt blocks");
+
+        let image_mimes: Vec<&str> = blocks
+            .iter()
+            .filter_map(|b| match b {
+                AcpPromptBlock::Image { mime_type, .. } => Some(mime_type.as_str()),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(image_mimes, vec!["image/jpeg", "image/jpeg", "image/jpeg"]);
+        let link_mimes: Vec<Option<&str>> = blocks
+            .iter()
+            .filter_map(|b| match b {
+                AcpPromptBlock::ResourceLink { mime_type, .. } => Some(mime_type.as_deref()),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(
+            link_mimes,
+            vec![Some("image/jpeg"), Some("image/bmp"), Some("image/jpeg")]
         );
     }
 }

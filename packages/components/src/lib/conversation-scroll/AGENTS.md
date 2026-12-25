@@ -95,10 +95,15 @@ Design, invariants I1–I8 and the coverage lemma:
 - Opening or reshowing an unread conversation feeds a render-phase `entryAnchor`
   request (never a `useEffect` jump) that supersedes stale `savedState` intent
   while keeping cached row sizes, aligns the last non-queued user row to
-  `contentTop` (`align: 'content-top'`) in `read` mode, settles to concrete
-  `screenY` once the viewport height is known so short streaming replies do not
-  drift upward, and allows one live-sync re-target until any reader input or
-  navigation command cancels it.
+  `contentTop` (`align: 'content-top'`) in `read` mode (or enters `follow` at the
+  bottom when `mode: 'follow'`, preserving an existing `read` intent when
+  `preserveReadIntent` is set for live-working unread sessions), settles to concrete
+  `screenY` once the viewport height is known so short streaming replies do not drift
+  upward, and allows one live-sync re-target until any reader input or navigation
+  command cancels it.
+- Pointer scrollbar drags preserve their recorded gesture if `scrollend` fires before
+  release and rearm follow upon pointer release (with `pointermove` `buttons === 0`
+  and `window.blur` fallbacks for dropped `pointerup` events).
 - Change the transaction logic only with a model test in
   `tests/conversation-scroll-engine.test.ts` (seeded sequences included) and, for
   adapter changes, `tests/engine-conversation-scroller.test.tsx`.

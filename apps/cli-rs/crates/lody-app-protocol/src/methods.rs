@@ -32,6 +32,7 @@ pub const METHOD_CLIENT_EXECUTE: &str = "client/execute";
 pub const METHOD_CLIENT_SUBSCRIBE_EVENTS: &str = "client/subscribe-events";
 pub const METHOD_CLIENT_UNSUBSCRIBE_EVENTS: &str = "client/unsubscribe-events";
 pub const METHOD_CLIENT_EVENT: &str = "client/event";
+pub const METHOD_DESKTOP_WORKSPACE_EVENT: &str = "desktop-workspace/event";
 pub const METHOD_DOC_BRIDGE_OPEN: &str = "doc-bridge/open";
 pub const METHOD_DOC_BRIDGE_APPLY_LOCAL_UPDATE: &str = "doc-bridge/apply-local-update";
 pub const METHOD_DOC_BRIDGE_SUBSCRIBE_UPDATES: &str = "doc-bridge/subscribe-updates";
@@ -375,6 +376,14 @@ pub const METHOD_CATALOG: &[MethodDescriptor] = &[
         params_type: "ClientEventDto",
         result_type: None,
         summary: "Server->UiClient ordered ClientEvent push notification.",
+    },
+    MethodDescriptor {
+        method: METHOD_DESKTOP_WORKSPACE_EVENT,
+        direction: MethodDirection::ServerToClientNotification,
+        allowed_roles: &[ClientRole::UiClient],
+        params_type: "DesktopWorkspaceEventDto",
+        result_type: None,
+        summary: "Server->UiClient push for an observation this window opened.",
     },
     MethodDescriptor {
         method: METHOD_DOC_BRIDGE_NEEDS_RESYNC,
@@ -985,6 +994,14 @@ pub struct ClientEventDto {
     pub kind: ClientEventKindDto,
 }
 
+/// `desktop-workspace/event` body: one push for an observation of this connection.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DesktopWorkspaceEventDto {
+    pub channel: String,
+    pub payload: Value,
+}
+
 /// `doc-bridge/open` parameters.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -1369,6 +1386,7 @@ pub const UI_CLIENT_ALLOWED_E2EE_ACTIONS: &[&str] = &[
     "desktop_ledger_view",
     "desktop_reset_identity",
     "desktop_content_streams_token",
+    "desktop_private",
     "desktop_seal",
     "desktop_open_content",
     "desktop_prepare_dispatch",
@@ -1479,6 +1497,7 @@ pub const DESKTOP_HOST_ALLOWED_E2EE_ACTIONS: &[&str] = &[
     "desktop_ledger_view",
     "desktop_reset_identity",
     "desktop_content_streams_token",
+    "desktop_private",
     "desktop_seal",
     "desktop_open_content",
     "desktop_prepare_dispatch",

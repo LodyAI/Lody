@@ -38,7 +38,7 @@ Roost 会话历史迁入工作区统一流，由 Web 浏览器、手机 WebView 
 
 ## 范围与验证边界
 
-- 本规范锁定明文与第二段 A（Stage 2A）加密 Roost 同步（`lody` / `lody-ec`、`@loro-dev/roost` `0.4.0` 与 `specs/native-engine-cloud-e2ee.zh.md` 第 7 节）共用的线缆与密码学契约。
+- 本规范锁定明文与第二段 A（Stage 2A）加密 Roost 同步（`lody` / `lody-ec`、Roost 线上格式 v1 与 v2 的条目，以及 `specs/native-engine-cloud-e2ee.zh.md` 第 7 节）共用的线缆与密码学契约。
 - 本次验证覆盖真实 `e2ee-core` 密码学实现、纯 Python 独立生成的合成测试向量，以及 `@loro-dev/streams-crdt/effect` `makeDurableStream` 的内存 HTTP 端到端测试；不含线上 Streams 服务端或 Rust 引擎的实机运行验证。
 
 ## 证据

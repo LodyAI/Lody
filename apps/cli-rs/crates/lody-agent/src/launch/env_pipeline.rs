@@ -23,26 +23,45 @@ const AGENT_HOME_PATH_ENV_KEYS: [&str; 11] = [
     "XDG_DATA_HOME",
 ];
 
-const CLAUDE_AUTH_ROUTING_KEYS: [&str; 26] = [
+const CLAUDE_AUTH_ROUTING_KEYS: &[&str] = &[
+    // Profile / configuration directory override
     "CLAUDE_CONFIG_DIR",
+    "CLAUDE_SECURESTORAGE_CONFIG_DIR",
+    // OAuth / token / descriptor credentials
+    "CLAUDE_CODE_OAUTH_TOKEN",
+    "CLAUDE_CODE_OAUTH_REFRESH_TOKEN",
+    "CLAUDE_CODE_OAUTH_TOKEN_FILE_DESCRIPTOR",
+    "CLAUDE_CODE_API_KEY_FILE_DESCRIPTOR",
+    "CLAUDE_CODE_GATEWAY_TOKEN_FILE_DESCRIPTOR",
+    "CLAUDE_CODE_CUSTOM_OAUTH_URL",
+    "CLAUDE_CODE_OAUTH_CLIENT_ID",
+    "CLAUDE_CODE_SESSION_ACCESS_TOKEN",
+    "CLAUDE_CODE_HOST_AUTH_ENV_VAR",
+    "CLAUDE_CODE_HOST_CREDS_FILE",
+    // Direct Anthropic API auth
     "ANTHROPIC_API_KEY",
     "ANTHROPIC_AUTH_TOKEN",
     "ANTHROPIC_CUSTOM_HEADERS",
+    // Endpoint overrides
     "ANTHROPIC_BASE_URL",
     "ANTHROPIC_BEDROCK_BASE_URL",
     "ANTHROPIC_VERTEX_BASE_URL",
     "ANTHROPIC_FOUNDRY_BASE_URL",
     "ANTHROPIC_FOUNDRY_RESOURCE",
     "ANTHROPIC_FOUNDRY_API_KEY",
+    // Provider switches
     "CLAUDE_CODE_USE_BEDROCK",
     "CLAUDE_CODE_USE_VERTEX",
     "CLAUDE_CODE_USE_FOUNDRY",
+    // Provider auth bypass
     "CLAUDE_CODE_SKIP_BEDROCK_AUTH",
     "CLAUDE_CODE_SKIP_VERTEX_AUTH",
     "CLAUDE_CODE_SKIP_FOUNDRY_AUTH",
+    // Provider-specific auth/region
     "AWS_BEARER_TOKEN_BEDROCK",
     "ANTHROPIC_VERTEX_PROJECT_ID",
     "CLOUD_ML_REGION",
+    // Model selectors
     "ANTHROPIC_MODEL",
     "ANTHROPIC_DEFAULT_OPUS_MODEL",
     "ANTHROPIC_DEFAULT_SONNET_MODEL",
@@ -52,8 +71,9 @@ const CLAUDE_AUTH_ROUTING_KEYS: [&str; 26] = [
     "ANTHROPIC_SMALL_FAST_MODEL_AWS_REGION",
 ];
 
-const CLAUDE_EXPLICIT_INTENT_TRIGGERS: [&str; 10] = [
+const CLAUDE_EXPLICIT_INTENT_TRIGGERS: &[&str] = &[
     "CLAUDE_CONFIG_DIR",
+    "CLAUDE_CODE_OAUTH_TOKEN",
     "ANTHROPIC_API_KEY",
     "ANTHROPIC_AUTH_TOKEN",
     "ANTHROPIC_BASE_URL",
@@ -258,10 +278,127 @@ pub fn scrub_inherited_claude_auth_env(
     if !has_explicit_intent {
         return;
     }
-    for key in CLAUDE_AUTH_ROUTING_KEYS {
+    for &key in CLAUDE_AUTH_ROUTING_KEYS {
         if !user_explicit_env.contains_key(key) {
             env.remove(key);
         }
+    }
+}
+
+/// Scrubs inherited auth/loader environment variables when a managed account profile
+/// home (`CLAUDE_CONFIG_DIR`, `GROK_HOME`, `MINIMAX_DATA_DIR`) is explicitly provided
+/// on a builtin provider, matching TS `buildProfileEnvironment` + `restoreVerifiedRuntimeEnv`.
+pub fn scrub_managed_profile_env(
+    cli_type: &str,
+    agent_type: &str,
+    env: &mut BTreeMap<String, String>,
+    user_explicit_env: &BTreeMap<String, String>,
+) {
+    if cli_type != "builtin" {
+        return;
+    }
+    let strip_common = |k: &str| {
+        let upper = k.to_ascii_uppercase();
+        upper.starts_with("DYLD_")
+            || upper == "NODE_OPTIONS"
+            || upper == "LD_PRELOAD"
+            || upper == "LD_LIBRARY_PATH"
+    };
+    match agent_type {
+        "claude" if user_explicit_env.contains_key("CLAUDE_CONFIG_DIR") => {
+            let saved_exec = env
+                .get("CLAUDE_CODE_EXECUTABLE")
+                .filter(|s| !s.trim().is_empty())
+                .cloned();
+            env.retain(|k, _| {
+                if user_explicit_env.contains_key(k) {
+                    return true;
+                }
+                let upper = k.to_ascii_uppercase();
+                !strip_common(k)
+                    && !upper.starts_with("CLAUDE_")
+                    && !upper.starts_with("ANTHROPIC_")
+                    && upper != "AWS_BEARER_TOKEN_BEDROCK"
+                    && upper != "CLOUD_ML_REGION"
+            });
+            if let Some(exec) = saved_exec {
+                env.insert("CLAUDE_CODE_EXECUTABLE".to_string(), exec);
+            }
+        }
+        "grok" if user_explicit_env.contains_key("GROK_HOME") => {
+            let saved_path = env
+                .get("GROK_PATH")
+                .filter(|s| !s.trim().is_empty())
+                .cloned();
+            let saved_updater = env
+                .get("GROK_DISABLE_AUTOUPDATER")
+                .filter(|s| !s.trim().is_empty())
+                .cloned();
+            env.retain(|k, _| {
+                if user_explicit_env.contains_key(k) {
+                    return true;
+                }
+                let upper = k.to_ascii_uppercase();
+                !strip_common(k) && !upper.starts_with("GROK_") && !upper.starts_with("XAI_")
+            });
+            if let Some(p) = saved_path {
+                env.insert("GROK_PATH".to_string(), p);
+            }
+            if let Some(u) = saved_updater {
+                env.insert("GROK_DISABLE_AUTOUPDATER".to_string(), u);
+            }
+        }
+        "minimax" if user_explicit_env.contains_key("MINIMAX_DATA_DIR") => {
+            let mut saved_locators = Vec::new();
+            for key in [
+                "MINIMAX_CODE_PATH",
+                "MCODE_PATH",
+                "MINIMAX_CODE_NODE_PATH",
+                "MCODE_INSTALL_DIR",
+            ] {
+                if let Some(v) = env.get(key).filter(|s| {
+                    !s.trim().is_empty()
+                        && *s != lody_ports::AGENT_ACCOUNT_PROFILE_LEGACY_LAUNCH_GUARD
+                }) {
+                    saved_locators.push((key, v.clone()));
+                }
+            }
+            env.retain(|k, _| {
+                if user_explicit_env.contains_key(k) {
+                    return true;
+                }
+                let upper = k.to_ascii_uppercase();
+                !strip_common(k) && !upper.starts_with("MINIMAX_") && !upper.starts_with("MCODE_")
+            });
+            for (k, v) in saved_locators {
+                env.insert(k.to_string(), v);
+            }
+        }
+        "codex"
+            if user_explicit_env.contains_key("CODEX_HOME")
+                && user_explicit_env.contains_key("LODY_CODEX_PROFILE_CONFIG") =>
+        {
+            let saved_path = env
+                .get("CODEX_PATH")
+                .filter(|s| !s.trim().is_empty())
+                .cloned();
+            env.retain(|k, _| {
+                if user_explicit_env.contains_key(k) {
+                    return true;
+                }
+                let upper = k.to_ascii_uppercase();
+                !strip_common(k)
+                    && !upper.starts_with("CODEX_")
+                    && !upper.starts_with("OPENAI_")
+                    && !upper.starts_with("LODY_CODEX_")
+                    && upper != "MODEL_PROVIDER"
+                    && upper != "DEFAULT_AUTH_REQUEST"
+            });
+            if let Some(p) = saved_path {
+                env.insert("CODEX_PATH".to_string(), p);
+            }
+        }
+        _ => {}
     }
 }
 
@@ -467,11 +604,19 @@ pub fn apply_env_pipeline(
         input.gh_shim_session_bin_root,
     );
 
-    // Step 4: Scrub conflicting inherited Claude auth/routing/model vars when user expressed explicit intent.
+    // Step 4: Scrub conflicting inherited Claude auth/routing/model vars and managed profile auth/loader vars.
     if should_scrub_claude_auth_env(input.cli_type, input.agent_type)
         && !input.user_explicit_env.is_empty()
     {
         scrub_inherited_claude_auth_env(&mut env, input.user_explicit_env);
+    }
+    if !input.user_explicit_env.is_empty() {
+        scrub_managed_profile_env(
+            input.cli_type,
+            input.agent_type,
+            &mut env,
+            input.user_explicit_env,
+        );
     }
 
     // Step 5: Overlay launch-resolved env (launch wins).
@@ -516,4 +661,91 @@ pub fn apply_env_pipeline(
     }
 
     Ok(env)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn claude_oauth_token_triggers_scrub_of_all_inherited_claude_auth_keys() {
+        let mut env = BTreeMap::from([
+            ("PATH".to_string(), "/usr/bin".to_string()),
+            (
+                "CLAUDE_CODE_OAUTH_TOKEN".to_string(),
+                "tok-user".to_string(),
+            ),
+            (
+                "CLAUDE_SECURESTORAGE_CONFIG_DIR".to_string(),
+                "/host/sec".to_string(),
+            ),
+            (
+                "CLAUDE_CODE_OAUTH_REFRESH_TOKEN".to_string(),
+                "ref-host".to_string(),
+            ),
+            (
+                "CLAUDE_CODE_OAUTH_TOKEN_FILE_DESCRIPTOR".to_string(),
+                "3".to_string(),
+            ),
+            (
+                "CLAUDE_CODE_API_KEY_FILE_DESCRIPTOR".to_string(),
+                "4".to_string(),
+            ),
+            (
+                "CLAUDE_CODE_GATEWAY_TOKEN_FILE_DESCRIPTOR".to_string(),
+                "5".to_string(),
+            ),
+            (
+                "CLAUDE_CODE_CUSTOM_OAUTH_URL".to_string(),
+                "https://host.example".to_string(),
+            ),
+            (
+                "CLAUDE_CODE_OAUTH_CLIENT_ID".to_string(),
+                "cid-host".to_string(),
+            ),
+            (
+                "CLAUDE_CODE_SESSION_ACCESS_TOKEN".to_string(),
+                "sat-host".to_string(),
+            ),
+            (
+                "CLAUDE_CODE_HOST_AUTH_ENV_VAR".to_string(),
+                "HOST_VAR".to_string(),
+            ),
+            (
+                "CLAUDE_CODE_HOST_CREDS_FILE".to_string(),
+                "/host/creds".to_string(),
+            ),
+            ("ANTHROPIC_API_KEY".to_string(), "sk-host".to_string()),
+            ("ANTHROPIC_MODEL".to_string(), "claude-host".to_string()),
+        ]);
+        let explicit = BTreeMap::from([(
+            "CLAUDE_CODE_OAUTH_TOKEN".to_string(),
+            "tok-user".to_string(),
+        )]);
+        scrub_inherited_claude_auth_env(&mut env, &explicit);
+        assert_eq!(
+            env.get("CLAUDE_CODE_OAUTH_TOKEN").map(String::as_str),
+            Some("tok-user")
+        );
+        assert_eq!(env.get("PATH").map(String::as_str), Some("/usr/bin"));
+        for removed in [
+            "CLAUDE_SECURESTORAGE_CONFIG_DIR",
+            "CLAUDE_CODE_OAUTH_REFRESH_TOKEN",
+            "CLAUDE_CODE_OAUTH_TOKEN_FILE_DESCRIPTOR",
+            "CLAUDE_CODE_API_KEY_FILE_DESCRIPTOR",
+            "CLAUDE_CODE_GATEWAY_TOKEN_FILE_DESCRIPTOR",
+            "CLAUDE_CODE_CUSTOM_OAUTH_URL",
+            "CLAUDE_CODE_OAUTH_CLIENT_ID",
+            "CLAUDE_CODE_SESSION_ACCESS_TOKEN",
+            "CLAUDE_CODE_HOST_AUTH_ENV_VAR",
+            "CLAUDE_CODE_HOST_CREDS_FILE",
+            "ANTHROPIC_API_KEY",
+            "ANTHROPIC_MODEL",
+        ] {
+            assert!(
+                !env.contains_key(removed),
+                "{removed} must be scrubbed when CLAUDE_CODE_OAUTH_TOKEN is explicitly set"
+            );
+        }
+    }
 }

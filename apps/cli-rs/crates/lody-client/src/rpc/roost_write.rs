@@ -42,21 +42,20 @@ use super::turns::sign_member_turn;
 use super::turns_helpers::entries_have_in_flight;
 use super::{
     S3_S4_CAS_RETRIES, apply_doc_patch_cas, batch_session_meta_cas, best_effort_feature_rpc,
-    derive_owner_hex_from_seed, load_session_meta_fields_cas, now_iso, read_session_doc_root,
-    require_user_id, trimmed_str, wire_value_from_json,
+    load_session_meta_fields_cas, now_iso, read_session_doc_root, require_user_id, roost_owner_hex,
+    trimmed_str, wire_value_from_json,
 };
 use crate::catalog_sync::WorkspaceCatalogCoordinator;
-use crate::e2ee_runtime::{ROOST_WRITER_SEED, turn_execution_content};
+use crate::e2ee_runtime::{ROOST_WRITER_OWNER, turn_execution_content};
 use crate::error::map_client_err;
 use crate::rooms::{json_from_wire_value, session_doc_id, session_roost_id};
 use crate::roost_index_client::{
-    McTurnKind, clear_room_unconfirmed_uploads_matching, ensure_client_roost_index_caught_up,
-    load_suppressed_turn_ids, read_reply_turn_ids_for_users, read_state_turn_ids_for_primaries,
-    read_turn_entries_batch, resolve_authoritative_primary_turn_ids,
+    clear_room_unconfirmed_uploads_matching, ensure_client_roost_index_caught_up,
+    load_suppressed_turn_ids, resolve_authoritative_primary_turn_ids,
 };
+use crate::roost_turns::{RoostPrimary, authoritative_replies, read_entries};
 use crate::runtime::LodyClientRuntime;
 use crate::session_sync::WorkspaceSessionCoordinator;
-use crate::session_sync_roost::fetch_roost_turns_batch;
 use crate::util::random_uuid_v4;
 
 /// Bounded wait budget for confirming Roost upload to Loro Streams on direct send.
@@ -91,18 +90,18 @@ pub(crate) fn build_lody_message_envelope(
     })
 }
 
-/// Loads this installation's Ed25519 Roost writer seed and derives its lowercase 64-hex public key.
+/// Loads this installation's Roost owner ID as `(base64, lowercase hex)`.
 pub(crate) async fn load_roost_writer_identity(
     runtime: &LodyClientRuntime,
 ) -> PortResult<(String, String)> {
     let reply = runtime
         .e2ee_engine()
-        .execute_s5_rpc(ROOST_WRITER_SEED, json!({}))
+        .execute_s5_rpc(ROOST_WRITER_OWNER, json!({}))
         .await?;
-    let seed_b64 = trimmed_str(reply.get("seedB64"))
-        .ok_or_else(|| PortError::new(PortErrorKind::Internal, "roost_writer_seed_unavailable"))?;
-    let owner_hex = derive_owner_hex_from_seed(&seed_b64)?;
-    Ok((seed_b64, owner_hex))
+    let owner_b64 = trimmed_str(reply.get("ownerB64"))
+        .ok_or_else(|| PortError::new(PortErrorKind::Internal, "roost_writer_owner_unavailable"))?;
+    let owner_hex = roost_owner_hex(&owner_b64)?;
+    Ok((owner_b64, owner_hex))
 }
 
 /// Normalizes `inputConfig` for a client-authored Roost `primary` user turn so that
@@ -855,7 +854,7 @@ pub(crate) async fn atomic_write_and_seal_roost_turn_with_parents(
     ns: &Namespace,
     ws: &WorkspaceId,
     sid: &SessionId,
-    writer_seed_b64: &str,
+    owner_b64: &str,
     key_b64: &str,
     envelope: &Value,
     parents: Vec<RoostParentRef>,
@@ -881,7 +880,7 @@ pub(crate) async fn atomic_write_and_seal_roost_turn_with_parents(
         },
     ];
     let opts = RoostWriteBatchOpts {
-        writer_seed_b64: writer_seed_b64.to_string(),
+        owner_b64: owner_b64.to_string(),
         index_puts: vec![
             RoostIndexPut {
                 table: CLIENT_ONCE_RECEIPTS_TABLE.to_string(),
@@ -952,20 +951,14 @@ pub(crate) async fn atomic_write_and_seal_roost_turn(
     ns: &Namespace,
     ws: &WorkspaceId,
     sid: &SessionId,
-    writer_seed_b64: &str,
+    owner_b64: &str,
     key_b64: &str,
     envelope: &Value,
 ) -> PortResult<AtomicRoostWriteResult> {
     let roost = ns.roost(session_roost_id(ws, sid));
     let parents = latest_sealed_parent(&roost).await;
     atomic_write_and_seal_roost_turn_with_parents(
-        ns,
-        ws,
-        sid,
-        writer_seed_b64,
-        key_b64,
-        envelope,
-        parents,
+        ns, ws, sid, owner_b64, key_b64, envelope, parents,
     )
     .await
 }
@@ -1070,14 +1063,8 @@ where
     }
 
     if let Some(cur_tid) = resolved.authoritative.get(other_biz) {
-        let is_active_user = roost_turn_is_active_user_turn_raw(
-            roost,
-            cur_tid,
-            other_biz,
-            &roost_opts,
-            &resolved.authoritative,
-        )
-        .await?;
+        let is_active_user =
+            roost_turn_is_active_user_turn_raw(roost, cur_tid, other_biz, &roost_opts).await?;
         let allow = match target_primary_lower {
             Some(target_lower) => !(is_active_user && cur_tid.as_str() > target_lower),
             None => !is_active_user && cur_activity <= now_ms,
@@ -1270,105 +1257,30 @@ pub(crate) struct RoostSendTurnContext<'a> {
 
 /// Returns `true` only when `cur_tid` projects as an active, non-terminal user turn in Roost
 /// (not `handled`/`canceled`/`cancelled`/`failed`/`delivery_unknown`, not an applied steer, and
-/// without an authoritative completed assistant reply).
+/// without an authoritative completed assistant reply). `cur_tid` must be the authoritative primary
+/// of `business_id`.
 pub(crate) async fn roost_turn_is_active_user_turn_raw(
     roost: &RoostHandle,
     cur_tid: &str,
     business_id: &str,
     roost_opts: &RoostProjectionOptions,
-    authoritative_base: &HashMap<String, String>,
 ) -> Result<bool, crate::session_sync_roost::RoostReadError> {
-    let mut primary_tids = vec![cur_tid.to_string()];
-    let mut authoritative = authoritative_base.clone();
-
-    let reply_map = read_reply_turn_ids_for_users(roost, &[business_id.to_string()]).await?;
-    let reply_candidates: Vec<String> = reply_map
-        .get(business_id)
+    // A completed reply ends the turn, so it is projected together with its replies.
+    let mut primaries = vec![RoostPrimary::new(
+        cur_tid.to_string(),
+        Some(business_id.to_string()),
+    )];
+    primaries.extend(
+        authoritative_replies(roost, business_id, roost_opts)
+            .await?
+            .into_iter()
+            .map(|(tid, info)| RoostPrimary::new(tid, info.business_id)),
+    );
+    let entries: Vec<Value> = read_entries(roost, primaries, roost_opts)
+        .await?
         .into_iter()
-        .flatten()
-        .map(|s| s.to_ascii_lowercase())
-        .filter(|tid| !roost_opts.suppressed_turn_ids.contains(tid))
+        .map(|p| p.entry)
         .collect();
-    if !reply_candidates.is_empty() {
-        let reply_entries = read_turn_entries_batch(roost, &reply_candidates).await?;
-        let mut assistant_candidates: Vec<(String, Option<String>)> = Vec::new();
-        let mut reply_biz_set: HashSet<String> = HashSet::new();
-        for tid in reply_candidates {
-            if let Some(info) = reply_entries.get(&tid)
-                && info.kind == McTurnKind::Primary
-                && !info.superseded
-                && info.role.as_deref() == Some("assistant")
-                && info.user_turn_id.as_deref() == Some(business_id)
-            {
-                if let Some(ref biz) = info.business_id {
-                    reply_biz_set.insert(biz.clone());
-                }
-                assistant_candidates.push((tid, info.business_id.clone()));
-            }
-        }
-        if !assistant_candidates.is_empty() {
-            let empty_loaded = HashMap::new();
-            let resolved_replies = resolve_authoritative_primary_turn_ids(
-                roost,
-                &reply_biz_set,
-                &empty_loaded,
-                roost_opts,
-            )
-            .await?;
-            for (tid, biz_opt) in assistant_candidates {
-                if resolved_replies.superseded_turn_ids.contains(&tid) {
-                    continue;
-                }
-                let keep = match biz_opt {
-                    Some(ref biz) => {
-                        !resolved_replies.eliminated_business_ids.contains(biz)
-                            && resolved_replies
-                                .authoritative
-                                .get(biz)
-                                .is_some_and(|auth| auth.eq_ignore_ascii_case(&tid))
-                    }
-                    None => true,
-                };
-                if keep {
-                    if let Some(biz) = biz_opt {
-                        authoritative.insert(biz, tid.clone());
-                    }
-                    primary_tids.push(tid);
-                }
-            }
-        }
-    }
-
-    let state_map = read_state_turn_ids_for_primaries(roost, &primary_tids).await?;
-    let mut fetch_ids: Vec<String> = Vec::new();
-    let mut seen: HashSet<String> = HashSet::new();
-    for tid in &primary_tids {
-        let lower = tid.to_ascii_lowercase();
-        if seen.insert(lower.clone()) {
-            fetch_ids.push(lower);
-        }
-        if let Some(st_ids) = state_map.get(tid) {
-            for st_id in st_ids {
-                let st_lower = st_id.to_ascii_lowercase();
-                if !roost_opts.suppressed_turn_ids.contains(&st_lower)
-                    && seen.insert(st_lower.clone())
-                {
-                    fetch_ids.push(st_lower);
-                }
-            }
-        }
-    }
-
-    let fetched = fetch_roost_turns_batch(roost, fetch_ids, ReadMode::LocalOnly).await?;
-    let mut ordered: Vec<RawRoostTurn> = fetched.into_values().collect();
-    ordered.sort_by(|a, b| a.turn_id.cmp(&b.turn_id));
-    let recon_opts = RoostProjectionOptions {
-        encrypted: roost_opts.encrypted,
-        local_owner_hex: roost_opts.local_owner_hex.clone(),
-        suppressed_turn_ids: roost_opts.suppressed_turn_ids.clone(),
-        authoritative_primary_by_business_id: Some(authoritative),
-    };
-    let entries = reconstruct_roost_entries_with_options(&ordered, &recon_opts);
     let has_user_row = entries.iter().any(|row| {
         row.get("role").and_then(Value::as_str) == Some("user")
             && row.get("id").and_then(Value::as_str) == Some(business_id)
@@ -1559,7 +1471,7 @@ pub(crate) async fn should_queue_roost_send_turn(
 pub(crate) async fn send_roost_direct_turn(
     ctx: RoostSendTurnContext<'_>,
 ) -> PortResult<SendTurnResult> {
-    let (writer_seed_b64, owner_hex) = load_roost_writer_identity(ctx.runtime).await?;
+    let (owner_b64, owner_hex) = load_roost_writer_identity(ctx.runtime).await?;
     let normalized_cfg =
         normalize_roost_input_config(ctx.input_config, ctx.composed_text, ctx.meta_fields);
     let roost_entry = build_roost_user_entry(RoostUserEntryInput {
@@ -1578,15 +1490,9 @@ pub(crate) async fn send_roost_direct_turn(
     });
     let envelope = build_lody_message_envelope(&ctx.turn_id, "primary", &roost_entry);
     let key_b64 = roost_binding_key_b64("message", &ctx.turn_id, "primary");
-    let write_res = atomic_write_and_seal_roost_turn(
-        ctx.ns,
-        ctx.ws,
-        ctx.sid,
-        &writer_seed_b64,
-        &key_b64,
-        &envelope,
-    )
-    .await?;
+    let write_res =
+        atomic_write_and_seal_roost_turn(ctx.ns, ctx.ws, ctx.sid, &owner_b64, &key_b64, &envelope)
+            .await?;
 
     // Immediately fence the sealed turn as uncertain before any secondary write so a post-seal
     // failure can never leak `NotSent` on retry (`INV-4`, `REQ-WRITE-08`).
@@ -1982,7 +1888,7 @@ pub(crate) async fn write_and_sync_roost_initial_turn(
         existing_intent,
     )
     .await?;
-    let (writer_seed_b64, _owner_hex) = load_roost_writer_identity(runtime).await?;
+    let (owner_b64, _owner_hex) = load_roost_writer_identity(runtime).await?;
     let roost_entry = build_roost_user_entry(RoostUserEntryInput {
         turn_id,
         user_id,
@@ -2000,8 +1906,7 @@ pub(crate) async fn write_and_sync_roost_initial_turn(
     let envelope = build_lody_message_envelope(turn_id, "primary", &roost_entry);
     let key_b64 = roost_binding_key_b64("message", turn_id, "primary");
     let write_res =
-        atomic_write_and_seal_roost_turn(ns, ws, sid, &writer_seed_b64, &key_b64, &envelope)
-            .await?;
+        atomic_write_and_seal_roost_turn(ns, ws, sid, &owner_b64, &key_b64, &envelope).await?;
 
     session_coord.mark_uncertain_input(sid, turn_id.to_string());
     let Ok(upload_tracker) = RoostPendingUploadTracker::begin(

@@ -1,7 +1,7 @@
 import { useEffect, useRef, useState, type CSSProperties } from 'react';
 import { useTranslation } from 'react-i18next';
 import * as stylex from '@stylexjs/stylex';
-import { ArrowLeft, Check, ChevronRight, RefreshCw, X } from 'lucide-react';
+import { ArrowLeft, Check, ChevronRight, Plus, RefreshCw, X } from 'lucide-react';
 import { Badge } from '@lody/ui/badge';
 import { Button } from '@lody/ui/button';
 import { Checkbox } from '@lody/ui/checkbox';
@@ -12,6 +12,7 @@ import { Textarea } from '@lody/ui/textarea';
 import { colors } from '@lody/ui/tokens/colors.stylex';
 import { control, corner, radius, space, text } from '@lody/ui/tokens/scales.stylex';
 import {
+  LODY_MEMORY_PROVIDER_ID,
   MemoryCreateInputSchema,
   type MachineId,
   type MemoryAssociation,
@@ -375,8 +376,14 @@ export function MemoryProviderDialog({
   agentConfigs,
   initialProviderId,
   entry,
+  onCreateLodyMemory,
+  lodyMemoryDisabled = false,
+  lodyMemoryUnsupported = false,
+  lodyMemoryActive = false,
   onClose,
   onRefresh,
+  failedDraft,
+  onSaveRole,
   save,
 }: {
   machineId: MachineId;
@@ -385,8 +392,15 @@ export function MemoryProviderDialog({
   agentConfigs: readonly MemoryAgentConfigSummary[];
   initialProviderId?: string;
   entry?: MemoryAssociation;
+  onCreateLodyMemory?: () => void;
+  lodyMemoryDisabled?: boolean;
+  lodyMemoryUnsupported?: boolean;
+  lodyMemoryActive?: boolean;
   onClose: () => void;
   onRefresh: () => void;
+  failedDraft?: RoleMemoryDraft;
+  /** Closes the dialog and saves a Role memory in the background. */
+  onSaveRole: SaveRoleMemory;
   save: (entry: MemoryAssociation, edit: boolean) => Promise<void>;
 }) {
   const { t } = useTranslation();
@@ -398,11 +412,13 @@ export function MemoryProviderDialog({
   );
   const [paneBusy, setPaneBusy] = useState(false);
 
+  const isEditing = Boolean(entry);
+  const isLodySelected =
+    Boolean(onCreateLodyMemory) && !isEditing && selectedId === LODY_MEMORY_PROVIDER_ID;
   const selected =
     controllers.find((controller) => controller.provider.id === selectedId) ?? controllers[0];
-  if (!selected) return null;
+  if (!selected && !isLodySelected) return null;
 
-  const isEditing = Boolean(entry);
   const showPicker = !isNarrow || mobileView === 'picker';
   const showForm = !isNarrow || mobileView === 'form';
   const canGoBack = isNarrow && !isEditing && mobileView === 'form';
@@ -462,8 +478,55 @@ export function MemoryProviderDialog({
                 </div>
               )}
               <nav role="listbox" {...stylex.props(styles.railList)}>
+                {onCreateLodyMemory ? (
+                  <button
+                    type="button"
+                    role="option"
+                    aria-selected={isLodySelected}
+                    disabled={(isEditing || paneBusy) && !isLodySelected}
+                    onClick={() => selectProvider(LODY_MEMORY_PROVIDER_ID)}
+                    {...stylex.props(
+                      surface.listRow,
+                      isLodySelected && surface.listRowSelected,
+                      styles.railItem,
+                      isNarrow && styles.railItemNarrow,
+                      (isEditing || paneBusy) && !isLodySelected && styles.railItemDisabled
+                    )}
+                  >
+                    <span {...stylex.props(styles.railIcon)} aria-hidden="true">
+                      <MemoryProviderLogo
+                        providerId={LODY_MEMORY_PROVIDER_ID}
+                        brandColor
+                        decorative
+                      />
+                    </span>
+                    <span {...stylex.props(styles.railText)}>
+                      <span {...stylex.props(styles.railNameRow)}>
+                        <span {...stylex.props(styles.railName)}>
+                          {t('settings.memory.lodyMemory.title', 'Lody Memory')}
+                        </span>
+                        {lodyMemoryActive ? (
+                          <span
+                            aria-hidden="true"
+                            {...stylex.props(catalog.statusDot, catalog.statusDotOnline)}
+                          />
+                        ) : null}
+                      </span>
+                      <span {...stylex.props(styles.railMeta)}>
+                        {t('settings.memory.lodyMemory.builtIn', 'Built-in')}
+                      </span>
+                    </span>
+                    {isLodySelected && !isNarrow ? (
+                      <Check aria-hidden="true" {...stylex.props(styles.railCheck)} />
+                    ) : null}
+                    {isNarrow ? (
+                      <ChevronRight aria-hidden="true" {...stylex.props(styles.railChevron)} />
+                    ) : null}
+                  </button>
+                ) : null}
                 {controllers.map((controller) => {
-                  const isSelected = controller.provider.id === selected.provider.id;
+                  const isSelected =
+                    !isLodySelected && controller.provider.id === selected?.provider.id;
                   const unavailable = (isEditing || paneBusy) && !isSelected;
                   const active =
                     controller.provider.scope === 'global'
@@ -520,25 +583,143 @@ export function MemoryProviderDialog({
           ) : null}
 
           {showForm ? (
-            <MemoryProviderPane
-              key={`${selected.provider.id}:${entry?.memoryId ?? 'new'}`}
-              machineId={machineId}
-              controller={selected}
-              entries={associations.filter((item) => item.providerId === selected.provider.id)}
-              agentConfigs={agentConfigs}
-              entry={entry}
-              isNarrow={isNarrow}
-              canGoBack={canGoBack}
-              onBack={() => setMobileView('picker')}
-              onClose={onClose}
-              onRefresh={onRefresh}
-              onBusyChange={setPaneBusy}
-              save={save}
-            />
+            isLodySelected && onCreateLodyMemory ? (
+              <LodyMemoryDialogPane
+                machineId={machineId}
+                disabled={lodyMemoryDisabled}
+                unsupported={lodyMemoryUnsupported}
+                isNarrow={isNarrow}
+                canGoBack={canGoBack}
+                onBack={() => setMobileView('picker')}
+                onClose={onClose}
+                onCreate={onCreateLodyMemory}
+              />
+            ) : selected ? (
+              <MemoryProviderPane
+                key={`${selected.provider.id}:${entry?.memoryId ?? 'new'}`}
+                machineId={machineId}
+                controller={selected}
+                entries={associations.filter((item) => item.providerId === selected.provider.id)}
+                agentConfigs={agentConfigs}
+                entry={entry}
+                isNarrow={isNarrow}
+                canGoBack={canGoBack}
+                onBack={() => setMobileView('picker')}
+                onClose={onClose}
+                onRefresh={onRefresh}
+                onBusyChange={setPaneBusy}
+                failedDraft={failedDraft}
+                onSaveRole={onSaveRole}
+                save={save}
+              />
+            ) : null
           ) : null}
         </div>
       </Dialog.Content>
     </Dialog.Root>
+  );
+}
+
+function LodyMemoryDialogPane({
+  machineId,
+  disabled,
+  unsupported,
+  isNarrow,
+  canGoBack,
+  onBack,
+  onClose,
+  onCreate,
+}: {
+  machineId: MachineId;
+  disabled: boolean;
+  unsupported: boolean;
+  isNarrow: boolean;
+  canGoBack: boolean;
+  onBack: () => void;
+  onClose: () => void;
+  onCreate: () => void;
+}) {
+  const { t } = useTranslation();
+  return (
+    <section {...stylex.props(styles.pane, isNarrow && styles.paneNarrow)}>
+      <header {...stylex.props(styles.header, isNarrow && styles.headerNarrow)}>
+        <div {...stylex.props(styles.headerMain)}>
+          {isNarrow ? (
+            <Button
+              type="button"
+              variant="ghost"
+              size="medium"
+              icon
+              onClick={() => (canGoBack ? onBack() : onClose())}
+              aria-label={canGoBack ? t('settings.memory.dialog.back') : t('common.close')}
+            >
+              <ArrowLeft {...stylex.props(styles.glyphFill)} />
+            </Button>
+          ) : null}
+          <span {...stylex.props(styles.headerGlyph)} aria-hidden="true">
+            <MemoryProviderLogo providerId={LODY_MEMORY_PROVIDER_ID} brandColor decorative />
+          </span>
+          <div {...stylex.props(styles.headerText)}>
+            <div {...stylex.props(styles.titleRow)}>
+              <h2 {...stylex.props(styles.title)}>
+                {t('settings.memory.lodyMemory.title', 'Lody Memory')}
+              </h2>
+              <Badge>{t('settings.memory.lodyMemory.builtIn', 'Built-in')}</Badge>
+            </div>
+            <p {...stylex.props(styles.subtitle)}>
+              {t(
+                'settings.memory.lodyMemory.about',
+                'Markdown-backed memory repositories managed directly inside Lody for Bots.'
+              )}
+            </p>
+          </div>
+        </div>
+        {!isNarrow ? (
+          <div {...stylex.props(styles.headerActions)}>
+            <Button
+              type="button"
+              variant="ghost"
+              size="small"
+              icon
+              aria-label={t('common.close')}
+              onClick={onClose}
+            >
+              <X {...stylex.props(styles.glyphFill)} />
+            </Button>
+          </div>
+        ) : null}
+      </header>
+      <div {...stylex.props(styles.body, isNarrow && styles.bodyNarrow)}>
+        <div {...stylex.props(styles.statusBox)}>
+          {disabled ? (
+            <>
+              <span {...stylex.props(catalog.meta)}>
+                {unsupported
+                  ? t(
+                      'settings.memory.lodyMemory.unsupported',
+                      'Update this machine’s Lody agent to create or browse Lody Memory repositories.'
+                    )
+                  : t('settings.memory.offline')}
+              </span>
+              <MachineSettingsLink machineId={machineId} />
+            </>
+          ) : null}
+          <Button
+            type="button"
+            size="small"
+            variant="primary"
+            disabled={disabled}
+            onClick={() => {
+              onClose();
+              onCreate();
+            }}
+          >
+            <Plus {...stylex.props(catalog.icon)} />
+            {t('settings.memory.lodyMemory.createRepository', 'Create repository')}
+          </Button>
+        </div>
+      </div>
+    </section>
   );
 }
 
@@ -554,6 +735,8 @@ function MemoryProviderPane({
   onClose,
   onRefresh,
   onBusyChange,
+  failedDraft,
+  onSaveRole,
   save,
 }: {
   machineId: MachineId;
@@ -567,6 +750,9 @@ function MemoryProviderPane({
   onClose: () => void;
   onRefresh: () => void;
   onBusyChange: (busy: boolean) => void;
+  failedDraft?: RoleMemoryDraft;
+  /** Closes the dialog and saves a Role memory in the background. */
+  onSaveRole: SaveRoleMemory;
   save: (entry: MemoryAssociation, edit: boolean) => Promise<void>;
 }) {
   const { t } = useTranslation();
@@ -577,8 +763,7 @@ function MemoryProviderPane({
     state,
     onUninstalled: controller.clearInstalled,
   });
-  const [roleSaving, setRoleSaving] = useState(false);
-  const busy = roleSaving || uninstall.busy;
+  const busy = uninstall.busy;
   useEffect(() => {
     onBusyChange(busy);
     return () => onBusyChange(false);
@@ -716,7 +901,8 @@ function MemoryProviderPane({
             controller={controller}
             entries={entries}
             entry={entry}
-            onSavingChange={setRoleSaving}
+            failedDraft={failedDraft}
+            onSave={onSaveRole}
             onClose={onClose}
             save={save}
           />
@@ -781,36 +967,58 @@ function MemoryProviderPane({
   );
 }
 
+/** `current` is read after a failure, so the form reopens without what already succeeded. */
+export type SaveRoleMemory = (
+  providerId: string,
+  name: string,
+  run: () => Promise<void>,
+  current: () => RoleMemoryDraft
+) => void;
+
+/** A Role memory form as typed, and what an attempt to save it already finished. */
+export type RoleMemoryDraft = {
+  readonly tab: string;
+  readonly values: Record<string, string>;
+  readonly idEdited: boolean;
+  readonly selected: readonly string[];
+  readonly created?: MemoryIdentity;
+};
+
 function RoleMemoryConfigForm({
+  failedDraft,
   machineId,
   controller,
   entries,
   entry,
-  onSavingChange,
   onClose,
+  onSave,
   save,
 }: {
+  failedDraft?: RoleMemoryDraft;
+  /** Closes the dialog and runs the save in the background. */
+  onSave: SaveRoleMemory;
   machineId: MachineId;
   controller: MemoryProviderController;
   entries: readonly MemoryAssociation[];
   entry?: MemoryAssociation;
-  onSavingChange: (saving: boolean) => void;
   onClose: () => void;
   save: (entry: MemoryAssociation, edit: boolean) => Promise<void>;
 }) {
   const { t } = useTranslation();
   const { provider, stage, state } = controller;
-  const [tab, setTab] = useState('create');
+  const [tab, setTab] = useState(failedDraft?.tab ?? 'create');
   const identity = entry
     ? state.result?.memories.find((memory) => memory.id === entry.memoryId)
     : undefined;
-  const hydrated = useRef(false);
-  const [values, setValues] = useState<Record<string, string>>({
-    id: entry?.memoryId ?? '',
-    role: identity?.role ?? '',
-    name: identity?.name ?? entry?.name ?? '',
-    description: identity?.description ?? entry?.description ?? '',
-  });
+  const hydrated = useRef(failedDraft !== undefined);
+  const [values, setValues] = useState<Record<string, string>>(
+    failedDraft?.values ?? {
+      id: entry?.memoryId ?? '',
+      role: identity?.role ?? '',
+      name: identity?.name ?? entry?.name ?? '',
+      description: identity?.description ?? entry?.description ?? '',
+    }
+  );
   useEffect(() => {
     if (identity && !hydrated.current) {
       hydrated.current = true;
@@ -822,78 +1030,81 @@ function RoleMemoryConfigForm({
       });
     }
   }, [identity]);
-  const [selected, setSelected] = useState<string[]>([]);
-  const [idEdited, setIdEdited] = useState(false);
-  const [created, setCreated] = useState<MemoryIdentity>();
-  const [saving, setSaving] = useState(false);
-  const [error, setError] = useState(false);
-  useEffect(() => {
-    onSavingChange(saving);
-    return () => onSavingChange(false);
-  }, [saving, onSavingChange]);
+  const [selected, setSelected] = useState<string[]>([...(failedDraft?.selected ?? [])]);
+  const [idEdited, setIdEdited] = useState(failedDraft?.idEdited ?? false);
+  const created = failedDraft?.created;
+  const [error, setError] = useState(failedDraft !== undefined);
 
-  const busy = saving || state.busy;
+  const busy = state.busy;
   const available = stage.kind === 'ready';
   const candidates =
     state.result?.memories.filter(
       (memory) => !entries.some((saved) => saved.memoryId === memory.id)
     ) ?? [];
 
-  const submit = async () => {
+  const submit = () => {
     if (busy || !available) return;
-    setError(false);
-    setSaving(true);
-    try {
-      const saveIdentity = (memory: MemoryIdentity) =>
-        save(
-          {
-            machineId,
-            providerId: provider.id,
-            memoryId: memory.id,
-            name: memory.name,
-            description: memory.description,
-          },
-          Boolean(entry)
-        );
-      if (!entry && tab === 'link') {
-        const pending = candidates.filter((memory) => selected.includes(memory.id));
-        if (!pending.length) return;
-        for (const memory of pending) {
-          await saveIdentity(memory);
-          setSelected((ids) => ids.filter((id) => id !== memory.id));
-        }
-        onClose();
-        return;
-      }
-      let savedIdentity: MemoryIdentity | undefined;
-      if (entry) {
-        const result = await state.update(
-          MemoryCreateInputSchema.parse({ ...values, id: entry.memoryId })
-        );
-        savedIdentity =
-          result?.status === 'ready'
-            ? result.memories.find((memory) => memory.id === entry.memoryId)
-            : undefined;
-      } else {
-        savedIdentity = created;
+    const saveIdentity = (memory: MemoryIdentity) =>
+      save(
+        {
+          machineId,
+          providerId: provider.id,
+          memoryId: memory.id,
+          name: memory.name,
+          description: memory.description,
+        },
+        Boolean(entry)
+      );
+    if (!entry && tab === 'link') {
+      let pending = candidates.filter((memory) => selected.includes(memory.id));
+      if (!pending.length) return;
+      onSave(
+        provider.id,
+        pending.map((memory) => memory.name).join(', '),
+        async () => {
+          for (const memory of pending) {
+            await saveIdentity(memory);
+            pending = pending.filter((item) => item.id !== memory.id);
+          }
+        },
+        () => ({ tab, values, idEdited, selected: pending.map((memory) => memory.id) })
+      );
+      return;
+    }
+    const parsed = MemoryCreateInputSchema.safeParse(
+      entry ? { ...values, id: entry.memoryId } : values
+    );
+    if (!parsed.success) {
+      setError(true);
+      return;
+    }
+    const input = parsed.data;
+    // The provider keeps what it created, so another attempt only links it.
+    let identityCreated = created;
+    onSave(
+      provider.id,
+      input.name,
+      async () => {
+        let savedIdentity = identityCreated;
         if (!savedIdentity) {
-          const input = MemoryCreateInputSchema.parse(values);
-          const result = await state.create(input);
+          const result = await (entry ? state.update(input) : state.create(input));
           savedIdentity =
             result?.status === 'ready'
               ? result.memories.find((memory) => memory.id === input.id)
               : undefined;
-          if (savedIdentity) setCreated(savedIdentity);
+          if (!savedIdentity) throw new Error(t('settings.memory.saveError'));
+          if (!entry) identityCreated = savedIdentity;
         }
-      }
-      if (!savedIdentity) throw new Error('Memory identity unavailable');
-      await saveIdentity(savedIdentity);
-      onClose();
-    } catch {
-      setError(true);
-    } finally {
-      setSaving(false);
-    }
+        await saveIdentity(savedIdentity);
+      },
+      () => ({
+        tab,
+        values,
+        idEdited,
+        selected,
+        ...(identityCreated ? { created: identityCreated } : {}),
+      })
+    );
   };
 
   return (
@@ -920,7 +1131,7 @@ function RoleMemoryConfigForm({
         {...stylex.props(styles.form)}
         onSubmit={(event) => {
           event.preventDefault();
-          void submit();
+          submit();
         }}
       >
         <div {...stylex.props(styles.scroll)}>
@@ -951,7 +1162,7 @@ function RoleMemoryConfigForm({
                       <Textarea
                         aria-label={t(`settings.memory.fields.${key}`)}
                         value={values[key] ?? ''}
-                        disabled={saving || Boolean(created) || (Boolean(entry) && !identity)}
+                        disabled={Boolean(created) || (Boolean(entry) && !identity)}
                         onChange={(event) => setValues({ ...values, [key]: event.target.value })}
                       />
                     ) : (
@@ -962,7 +1173,7 @@ function RoleMemoryConfigForm({
                         required={key === 'id' || key === 'name'}
                         readOnly={Boolean(entry) && key === 'id'}
                         value={values[key] ?? ''}
-                        disabled={saving || Boolean(created) || (Boolean(entry) && !identity)}
+                        disabled={Boolean(created) || (Boolean(entry) && !identity)}
                         onChange={(event) => {
                           const value = event.target.value;
                           if (key === 'id') setIdEdited(value !== '');
@@ -997,7 +1208,7 @@ function RoleMemoryConfigForm({
           ) : null}
         </div>
         <Dialog.Footer>
-          <Button type="button" variant="ghost" disabled={saving} onClick={onClose}>
+          <Button type="button" variant="ghost" onClick={onClose}>
             {t('common.cancel')}
           </Button>
           <Button
@@ -1010,7 +1221,6 @@ function RoleMemoryConfigForm({
                   (tab === 'link' && !candidates.some((memory) => selected.includes(memory.id)))))
             }
           >
-            {saving ? <Spinner size="small" /> : null}
             {t(
               entry
                 ? 'common.save'

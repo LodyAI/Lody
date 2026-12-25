@@ -356,14 +356,6 @@ impl CodeCollabV3Capabilities {
         }
     }
 
-    pub fn local_phase1() -> Self {
-        Self {
-            code_collab_v3_local_browse: Some(1),
-            code_collab_v3_local_diff_list: Some(1),
-            ..Self::default()
-        }
-    }
-
     pub fn streams_list() -> Self {
         Self {
             code_collab_v3_streams_browse: Some(1),

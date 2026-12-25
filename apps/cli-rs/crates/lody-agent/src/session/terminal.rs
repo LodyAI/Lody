@@ -201,6 +201,11 @@ impl AcpTerminalManager {
         for blocked in lody_ports::CHILD_CREDENTIAL_ENV_BLOCKLIST {
             cmd.env_remove(blocked);
         }
+        if is_non_owner_session_env(&self.session_env) {
+            for blocked in NON_OWNER_ONLY_CREDENTIAL_ENV_BLOCKLIST {
+                cmd.env_remove(blocked);
+            }
+        }
         cmd.envs(&child_env);
 
         #[cfg(unix)]
@@ -756,6 +761,28 @@ fn resolve_terminal_spawn_target_for_platform(
     }
 }
 
+const NON_OWNER_ONLY_CREDENTIAL_ENV_BLOCKLIST: [&str; 5] = [
+    "LODY_TOKEN",
+    "LODY_API_KEY",
+    "LODY_CONFIG_DIR",
+    "GH_ENTERPRISE_TOKEN",
+    "GITHUB_ENTERPRISE_TOKEN",
+];
+
+fn is_non_owner_session_env(session_env: &BTreeMap<String, String>) -> bool {
+    session_env.get("LODY_DATA_DIR").is_some_and(|v| {
+        Path::new(v)
+            .file_name()
+            .is_some_and(|n| n == "non-owner-lody-data")
+    })
+}
+
+fn is_non_owner_blocked_env_key(key: &str) -> bool {
+    NON_OWNER_ONLY_CREDENTIAL_ENV_BLOCKLIST
+        .iter()
+        .any(|blocked| key.eq_ignore_ascii_case(blocked))
+}
+
 fn is_blocked_terminal_env_key(key: &str) -> bool {
     lody_ports::CHILD_CREDENTIAL_ENV_BLOCKLIST
         .iter()
@@ -784,13 +811,17 @@ pub(crate) fn build_terminal_env(
     overrides: &[(String, String)],
 ) -> BTreeMap<String, String> {
     let mut env = BTreeMap::new();
+    let non_owner = is_non_owner_session_env(session_env);
     for (k, v) in session_env {
-        if !is_blocked_terminal_env_key(k) {
+        if !is_blocked_terminal_env_key(k) && !(non_owner && is_non_owner_blocked_env_key(k)) {
             env.insert(k.clone(), v.clone());
         }
     }
     for (k, v) in overrides {
-        if !is_protected_session_authority_env_key(k) {
+        if !is_protected_session_authority_env_key(k)
+            && !(non_owner
+                && (is_non_owner_blocked_env_key(k) || k.eq_ignore_ascii_case("LODY_DATA_DIR")))
+        {
             env.insert(k.clone(), v.clone());
         }
     }
@@ -1087,5 +1118,59 @@ mod tests {
             .expect("release")
             .expect("active pid must be returned for termination");
         terminate_pid_tree(pid);
+    }
+
+    #[test]
+    fn non_owner_terminal_strips_lody_and_enterprise_tokens_while_owner_keeps_enterprise_tokens() {
+        let non_owner_session = BTreeMap::from([(
+            "LODY_DATA_DIR".to_string(),
+            "/tmp/shim/non-owner-lody-data".to_string(),
+        )]);
+        let overrides = vec![
+            ("LODY_TOKEN".to_string(), "tok_lody".to_string()),
+            ("LODY_API_KEY".to_string(), "tok_api".to_string()),
+            ("LODY_CONFIG_DIR".to_string(), "/owner/cfg".to_string()),
+            ("GH_ENTERPRISE_TOKEN".to_string(), "tok_ghe".to_string()),
+            (
+                "GITHUB_ENTERPRISE_TOKEN".to_string(),
+                "tok_github_e".to_string(),
+            ),
+            ("SAFE_VAR".to_string(), "keep".to_string()),
+        ];
+        let non_owner_env = build_terminal_env(&non_owner_session, &overrides);
+        for key in [
+            "LODY_TOKEN",
+            "LODY_API_KEY",
+            "LODY_CONFIG_DIR",
+            "GH_ENTERPRISE_TOKEN",
+            "GITHUB_ENTERPRISE_TOKEN",
+        ] {
+            assert!(
+                !non_owner_env.contains_key(key),
+                "non-owner terminal must strip {key}"
+            );
+        }
+        assert_eq!(
+            non_owner_env.get("SAFE_VAR").map(String::as_str),
+            Some("keep")
+        );
+
+        // Owner terminals must keep their own enterprise tokens.
+        let owner_session = BTreeMap::from([
+            ("GH_ENTERPRISE_TOKEN".to_string(), "owner_ghe".to_string()),
+            (
+                "GITHUB_ENTERPRISE_TOKEN".to_string(),
+                "owner_github_e".to_string(),
+            ),
+        ]);
+        let owner_env = build_terminal_env(&owner_session, &[]);
+        assert_eq!(
+            owner_env.get("GH_ENTERPRISE_TOKEN").map(String::as_str),
+            Some("owner_ghe")
+        );
+        assert_eq!(
+            owner_env.get("GITHUB_ENTERPRISE_TOKEN").map(String::as_str),
+            Some("owner_github_e")
+        );
     }
 }

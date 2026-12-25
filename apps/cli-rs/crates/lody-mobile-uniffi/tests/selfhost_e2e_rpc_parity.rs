@@ -397,12 +397,12 @@ fn rpc_parity_journey() {
             json!({ "domain": "session", "action": "resolve_permission",
                     "workspace_id": ws, "session_id": sid_perm, "payload": {
                         "requestId": request_id, "optionId": "allow-once",
-                        "writerSeedB64": seed, "ownerHex": "ab".repeat(32),
+                        "ownerB64": seed, "ownerHex": "ab".repeat(32),
                         "assistantId": "assistant-roost-seal" } }),
         );
         let rejected = matches!(
             &resolved,
-            Err(err) if err.contains("CapabilityUnavailable") && err.contains("use unified runtime_call")
+            Err(err) if err.contains("capability_unavailable") && err.contains("use unified runtime_call")
         );
         checks.check(
             "legacy session.resolve_permission rejects Roost sessions with CapabilityUnavailable",

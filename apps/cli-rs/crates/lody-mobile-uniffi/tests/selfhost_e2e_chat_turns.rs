@@ -3,16 +3,15 @@
 //! `lody` daemon and `lody-scripted-acp` only through the production UniFFI client.
 //!
 //! Covers the mobile chat contracts the native apps rely on: Roost permission
-//! answers without a host-supplied writer seed, Roost follow-ups queueing behind an
+//! answers without a host-supplied writer owner, Roost follow-ups queueing behind an
 //! active turn, honest `controlTurn(steer)`, explicit Role clearing, conversation
 //! share text, PR unlink tombstones, parent detach, and signed E2EE member turns.
 //! Every check is recorded and the journey fails once with the complete list, so a
 //! run reports every broken contract rather than only the first.
 //! `LODY_SELFHOST_NODE` overrides `node`; `LODY_PARITY_RUST_BIN` and
 //! `LODY_SCRIPTED_ACP_BIN` select prebuilt binaries.
-//! For encrypted Roost, first run `LODY_PLATFORM=cloud pnpm --filter lody run dev:build`.
-//! Set `LODY_SCRIPTED_ACP_BIN` to an absolute path, then run this test target
-//! with `-- --ignored --exact selfhost_e2e_encrypted_roost`.
+//! Run the encrypted Roost cases explicitly with each peer. The crate README
+//! lists the distinct build requirements for the TypeScript and Rust daemons.
 #![allow(clippy::disallowed_methods)]
 
 use lody_core::{ExecutionIntentV2, IntentKind};
@@ -122,6 +121,12 @@ fn selfhost_e2e_encrypted_roost() {
     run_with_server("encrypted-roost");
 }
 
+#[test]
+#[ignore = "requires connected dev-custody lody and LODY_SCRIPTED_ACP_BIN"]
+fn selfhost_e2e_rust_encrypted_roost() {
+    run_with_server("rust-encrypted-roost");
+}
+
 fn run_with_server(journey: &str) {
     let server = SelfhostServer::start();
     let ready_path = server.dir.path().join("ready.json");
@@ -144,6 +149,13 @@ fn run_with_server(journey: &str) {
         .status()
         .expect("run journey");
     assert!(status.success(), "chat turns journey failed: {status}");
+}
+
+/// Gate 6 of `specs/local-workspaces.zh.md`.
+#[test]
+#[ignore = "requires connected dev-custody lody and LODY_SCRIPTED_ACP_BIN"]
+fn selfhost_e2e_moved_local_workspace() {
+    run_with_server("moved-local-workspace");
 }
 
 #[derive(Default)]
@@ -560,7 +572,8 @@ fn chat_turns_journey() {
         )
         .expect("start client");
 
-    if std::env::var("LODY_SELFHOST_CHAT_JOURNEY").as_deref() == Ok("encrypted-roost") {
+    let journey = std::env::var("LODY_SELFHOST_CHAT_JOURNEY").unwrap();
+    if journey != "chat" {
         client.set_active(true).expect("active");
         let control = url("convexUrl");
         for (label, text) in ROOST_CANARIES {
@@ -573,16 +586,21 @@ fn chat_turns_journey() {
                 .expect("register canary");
             assert_eq!(registered.status().as_u16(), 201);
         }
-        let (ws, sid) = encrypted_roost(&client, &events, &ready);
+        let (ws, sessions) = if journey == "moved-local-workspace" {
+            moved_local_workspace(&client, &events, &ready)
+        } else {
+            encrypted_roost(&client, &events, &ready, journey == "rust-encrypted-roost")
+        };
         client.stop().expect("stop");
         drop(client);
-        reopen_encrypted_offline(config, &ws, sid);
+        reopen_encrypted_offline(config, &ws, &sessions);
         let sandbox = Path::new(
             ready["daemonControl"]["workdir"]
                 .as_str()
                 .expect("server sandbox"),
         );
-        assert_encrypted_storage(sandbox, &ws, sid);
+        // The last conversation is a Roost one in every journey.
+        assert_encrypted_storage(sandbox, &ws, &sessions.last().expect("session").0);
         let violations: Value = rt.block_on(async {
             http.get(format!("{control}/__audit/violations"))
                 .send()
@@ -631,7 +649,7 @@ fn chat_turns_journey() {
         must(&client, "openSession", json!({ "sessionId": sid }));
     };
 
-    // 1. Roost permission answered by a native client that never supplies a writer seed.
+    // 1. Roost permission answered by a native client that never supplies a writer owner.
     let sid_perm = "6b2f6c1e-1d4a-4e0b-9a51-0c1d2e3f4a01";
     let from = events.len();
     create(
@@ -653,7 +671,7 @@ fn chat_turns_journey() {
             json!({ "sessionId": sid_perm, "requestId": request_id, "optionId": "allow-once" }),
         );
         checks.check(
-            "roost respondPermission without writerSeedB64 is accepted",
+            "roost respondPermission without a caller-supplied owner is accepted",
             answer.as_ref().is_ok_and(|a| a["state"] == "accepted"),
             format!("{answer:?}"),
         );
@@ -1077,7 +1095,11 @@ const ROOST_CANARIES: [(&str, &str); 3] = [("prompt", PROMPT), ("tool", TOOL), (
 
 /// A fresh client and listener must recover the visible session without the
 /// daemon, a network grant, a preload via history.read, or a retained snapshot.
-fn reopen_encrypted_offline(mut config: MobileProductionConfig, ws: &str, sid: &str) {
+fn reopen_encrypted_offline(
+    mut config: MobileProductionConfig,
+    ws: &str,
+    sessions: &[(String, [&str; 2])],
+) {
     config.read_only_offline = true;
     config.control_api_url = "https://127.0.0.1:1".into();
     config.streams_sync_url = Some("https://127.0.0.1:1".into());
@@ -1099,24 +1121,26 @@ fn reopen_encrypted_offline(mut config: MobileProductionConfig, ws: &str, sid: &
     );
     client.set_active(true).expect("active offline");
     attach(&client, &events, ws, 1);
-    let from = events.len();
-    must(
-        &client,
-        "openSession",
-        json!({"workspaceId":ws,"sessionId":sid}),
-    );
-    for expected in [REPLY, "Permission outcome: allow-once"] {
-        events
-            .try_wait(|| {
-                projected_assistant_item(&events, from, sid, |item| {
-                    item.to_string().contains(expected)
+    for (sid, texts) in sessions {
+        let from = events.len();
+        must(
+            &client,
+            "openSession",
+            json!({"workspaceId":ws,"sessionId":sid}),
+        );
+        for expected in texts {
+            events
+                .try_wait(|| {
+                    projected_assistant_item(&events, from, sid, |item| {
+                        item.to_string().contains(expected)
+                    })
                 })
-            })
-            .expect("encrypted assistant item restored offline");
+                .expect("encrypted assistant item restored offline");
+        }
     }
     assert!(client.verify_plaintext_workspace(ws.to_owned()).is_err());
     client.stop().expect("stop offline client");
-    eprintln!("[encrypted-roost] offline openSession restored approval and reply");
+    eprintln!("[encrypted-roost] offline openSession restored the conversations");
 }
 
 /// Check the remote store independently of the client's backend flag and local outbox.
@@ -1172,17 +1196,44 @@ fn assert_encrypted_storage(sandbox: &Path, ws: &str, sid: &str) {
     }
 }
 
-fn encrypted_roost(
+/// Encrypted presence only publishes UUID or legacy 64-hex machine IDs.
+const MACHINE: &str = "91313f65-ef14-4078-a003-6aa565312a77";
+
+/// A daemon in an encrypted workspace that the phone created and approved it for.
+struct PairedDaemon {
+    ws: String,
+    home: tempfile::TempDir,
+    peer: Peer,
+    project: String,
+}
+
+impl PairedDaemon {
+    fn refresh_catalog(&self, client: &MobileLodyClient, events: &Events) {
+        events
+            .try_wait(
+                || match call(client, "requestCatalog", json!({"workspaceId":self.ws})) {
+                    Ok(_) => Some(()),
+                    Err(err) if err.contains("upstream_unavailable") => None,
+                    Err(err) => panic!("encrypted catalog: {err}"),
+                },
+            )
+            .expect("encrypted catalog refresh");
+    }
+}
+
+/// `local_prompt` is sent in a local workspace first, which moves to the encrypted one.
+fn pair_daemon(
     client: &MobileLodyClient,
     events: &Events,
     ready: &Value,
-) -> (String, &'static str) {
+    rust: bool,
+    local_prompt: Option<&str>,
+) -> PairedDaemon {
     let created = must(client, "e2eeCreateWorkspace", json!({"name":"Roost Vault"}));
     let ws = created["workspaceId"].as_str().unwrap();
     e2ee(client, ws, "sync_ledger");
     attach(client, events, ws, 1);
-    // Encrypted presence only publishes UUID or legacy 64-hex machine IDs.
-    let mid = "91313f65-ef14-4078-a003-6aa565312a77";
+    let mid = MACHINE;
     let offer = must(
         client,
         "e2eeMachineOffer",
@@ -1196,8 +1247,31 @@ fn encrypted_roost(
     std::fs::create_dir(&data).unwrap();
     let node = std::env::var_os("LODY_SELFHOST_NODE").unwrap_or_else(|| "node".into());
     let root = repo_root();
+    let mut child = Command::new(node);
+    child.env_clear();
+    if rust {
+        // Match the native signed-in machine setup with the isolated server's synthetic account.
+        let account = Path::new(ready["daemonControl"]["workdir"].as_str().unwrap())
+            .join("d/credentials.json");
+        let mut credentials: Value =
+            serde_json::from_slice(&std::fs::read(account).unwrap()).unwrap();
+        assert_eq!(credentials["user"]["id"], ready["testAccount"]["userId"]);
+        credentials["machine"] = json!({"machineId":mid, "machineName":"Rust Roost"});
+        std::fs::write(
+            data.join("credentials.json"),
+            serde_json::to_vec(&credentials).unwrap(),
+        )
+        .unwrap();
+        child.env(
+            "LODY_PARITY_RUST_BIN",
+            std::env::var_os("LODY_PARITY_RUST_BIN").expect("path to connected Rust daemon"),
+        );
+    }
+    if let Some(prompt) = local_prompt {
+        child.env("LODY_E2E_LOCAL_PROMPT", prompt);
+    }
     let mut peer = Peer(
-        Command::new(node)
+        child
             .current_dir(&root)
             .args([
                 "--no-use-env-proxy",
@@ -1205,7 +1279,6 @@ fn encrypted_roost(
                 "./apps/electron/scripts/node-test-ts-resolve.mjs",
                 "apps/cli-rs/parity-e2e/mobile-roost-daemon.mts",
             ])
-            .env_clear()
             .env("PATH", std::env::var_os("PATH").unwrap())
             .env("HOME", home.path())
             .env("LODY_DATA_DIR", &data)
@@ -1269,6 +1342,22 @@ fn encrypted_roost(
                 .filter(|s| !s.is_empty())
         })
         .expect("paired daemon started");
+    PairedDaemon {
+        ws: ws.to_owned(),
+        home,
+        peer,
+        project,
+    }
+}
+
+fn encrypted_roost(
+    client: &MobileLodyClient,
+    events: &Events,
+    ready: &Value,
+    rust: bool,
+) -> (String, Vec<(String, [&'static str; 2])>) {
+    let paired = pair_daemon(client, events, ready, rust, None);
+    let (ws, mid, project) = (paired.ws.as_str(), MACHINE, paired.project.as_str());
     let cfg = "mobile-roost-agent";
     events
         .try_wait(|| {
@@ -1285,19 +1374,8 @@ fn encrypted_roost(
                 .then_some(())
         })
         .expect("agent registered");
-    let refresh_catalog = || {
-        events
-            .try_wait(
-                || match call(client, "requestCatalog", json!({"workspaceId":ws})) {
-                    Ok(_) => Some(()),
-                    Err(err) if err.contains("upstream_unavailable") => None,
-                    Err(err) => panic!("encrypted catalog: {err}"),
-                },
-            )
-            .expect("encrypted catalog refresh");
-    };
-    refresh_catalog();
-    for needle in [cfg, &project] {
+    paired.refresh_catalog(client, events);
+    for needle in [cfg, project] {
         events
             .try_wait(|| {
                 events.find_since(0, |e| {
@@ -1333,7 +1411,7 @@ fn encrypted_roost(
             "[encrypted-roost] refreshing catalog after {}",
             result["reason"]
         );
-        refresh_catalog();
+        paired.refresh_catalog(client, events);
         result = must(client, "createSession", create.clone());
     }
     assert_eq!(result["state"], "created", "{result}");
@@ -1409,6 +1487,7 @@ fn encrypted_roost(
             "duplicate Loro {field}"
         );
     }
+    let PairedDaemon { home, peer, ws, .. } = paired;
     drop(peer);
     let log = std::fs::read_to_string(home.path().join("events.jsonl")).expect("ACP event log");
     let records: Vec<Value> = log
@@ -1437,5 +1516,62 @@ fn encrypted_roost(
         .map(|e| (e["marker"].as_str(), e["outcome"].as_str()))
         .collect();
     assert_eq!(approvals, [(Some(PROMPT), Some("allow-once"))]);
-    (ws.to_owned(), sid)
+    let shown = [REPLY, "Permission outcome: allow-once"];
+    (ws, vec![(sid.to_owned(), shown)])
+}
+
+/// The phone reads what was written on a machine that never saw the cloud, and goes on there.
+fn moved_local_workspace(
+    client: &MobileLodyClient,
+    events: &Events,
+    ready: &Value,
+) -> (String, Vec<(String, [&'static str; 2])>) {
+    let mut paired = pair_daemon(client, events, ready, true, Some(PROMPT));
+    let moved = events
+        .try_wait(|| {
+            assert!(paired.peer.0.try_wait().unwrap().is_none(), "move failed");
+            std::fs::read_to_string(paired.home.path().join("moved")).ok()
+        })
+        .expect("local workspace moved");
+    let ws = paired.ws.clone();
+    let mut sessions = Vec::new();
+    for sid in moved.lines() {
+        let from = events.len();
+        events
+            .try_wait(|| {
+                paired.refresh_catalog(client, events);
+                call(
+                    client,
+                    "openSession",
+                    json!({"workspaceId":ws,"sessionId":sid}),
+                )
+                .ok()
+            })
+            .expect("moved conversation in the catalog");
+        events
+            .try_wait(|| {
+                projected_assistant_item(events, from, sid, |item| {
+                    item.to_string().contains(PROMPT)
+                })
+            })
+            .expect("moved conversation on the phone");
+
+        let from = events.len();
+        let turn = sid.replacen(&sid[..8], "0f1e2d3c", 1);
+        let sent = must(
+            client,
+            "sendTurn",
+            json!({"workspaceId":ws,"machineId":MACHINE,"sessionId":sid,"id":turn,"text":REPLY}),
+        );
+        assert_ne!(sent["state"], "rejected", "{sent}");
+        events
+            .try_wait(|| {
+                projected_assistant_item(events, from, sid, |item| item.to_string().contains(REPLY))
+            })
+            .expect("the Agent's reply to the phone");
+        eprintln!("[moved-local-workspace] read and continued {sid}");
+        sessions.push((sid.to_owned(), [PROMPT, REPLY]));
+    }
+    drop(paired.peer);
+    (ws, sessions)
 }

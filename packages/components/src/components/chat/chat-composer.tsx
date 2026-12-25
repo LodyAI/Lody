@@ -64,6 +64,9 @@ import {
   arePastedTextDraftsEqual,
   getPastedTextCharacterCount,
   getPastedTextLineCount,
+  normalizePastedTextDraft,
+  readPastedTextMentionMeta,
+  toPastedTextMentionMeta,
   updatePastedTextDraftContent,
   removePastedTextDraft,
   type PastedTextDraft,
@@ -415,12 +418,12 @@ const styles = stylex.create({
   },
   bottomBar: { userSelect: 'none', paddingInline: themeSpace[4], paddingTop: themeSpace[1] },
 
-  /* The focus hint, hidden once the box takes focus. */
+  /* Anchor the shortcut to the prompt so it never covers a header action. */
   focusHint: {
     pointerEvents: 'none',
     position: 'absolute',
-    top: themeSpace[3],
-    right: themeSpace[3],
+    top: themeSpace[1],
+    insetInlineEnd: themeSpace[0.5],
     zIndex: 10,
     display: 'flex',
     alignItems: 'center',
@@ -429,6 +432,12 @@ const styles = stylex.create({
     transitionProperty: 'opacity',
     transitionDuration: duration.fast,
     transitionTimingFunction: ease.standard,
+  },
+
+  // The landing prompt has a larger inset than the session prompt.
+  focusHintLanding: {
+    top: `calc(-1 * ${themeSpace[1]})`,
+    insetInlineEnd: `calc(-1 * ${themeSpace[1]})`,
   },
 
   /* The composer's status line. */
@@ -745,6 +754,9 @@ export interface ChatComposerProps {
   skillAgent?: SkillMentionAgent;
   /** Dropped from the `@session:` category — a session never references itself. */
   currentSessionId?: string | null;
+  /** Controls which Bots appear in `@` mentions: `'direct'` (own + shared Team Bots) or `'all'` (also colleague Primary Bots). */
+  botMentionScope?: import('@lody/shared').BotMentionScope;
+  excludeBotId?: import('@lody/shared').BotId | null;
   promptId?: string;
   promptValue: string;
   onPromptChange: (value: string) => void;
@@ -821,6 +833,8 @@ export interface ChatComposerProps {
   visualAnnotationReferenceItems?: VisualAnnotationReferenceChipItem[];
   /** Remove a visual annotation reference by localId */
   onVisualAnnotationReferenceRemove?: (localId: string) => void;
+  /** Optional reply banner rendered at the top inside the composer container. */
+  replyBanner?: ReactNode;
   /** Selector node displayed above the textarea (e.g., repo, agent) */
   topSelector?: ReactNode;
   /**
@@ -894,6 +908,8 @@ export function ChatComposer({
   commandsEnabled = true,
   skillAgent,
   currentSessionId,
+  botMentionScope = 'none',
+  excludeBotId = null,
   promptId,
   promptValue,
   onPromptChange,
@@ -937,6 +953,7 @@ export function ChatComposer({
   revealCommentReferenceRemoveOnClick = false,
   visualAnnotationReferenceItems = [],
   onVisualAnnotationReferenceRemove,
+  replyBanner,
   topSelector,
   headerStrip,
   footerSelector,
@@ -979,6 +996,7 @@ export function ChatComposer({
   );
   const [previewPastedTextDraftId, setPreviewPastedTextDraftId] = useState<string | null>(null);
   const [previewPastedTextEditorValue, setPreviewPastedTextEditorValue] = useState('');
+  const pastedTextModalEditCommittedRef = useRef(false);
   const [previewAttachmentId, setPreviewAttachmentId] = useState<string | null>(null);
   const internalMentionActionsRef = useRef<CombinedMentionTextareaHandle | null>(null);
   const composedMentionActionsRef = useCallback(
@@ -1112,23 +1130,10 @@ export function ChatComposer({
         start: draft.start,
         end: draft.end,
         kind: 'pasted_text' as const,
+        meta: toPastedTextMentionMeta(draft),
       })),
     [pastedTextDrafts]
   );
-  // Range history can restore an atom after deletion. Retain its immutable
-  // payload alongside the editor's bounded history, never in the DOM label.
-  const pastedTextArchive = useRef({ key: draftKey, drafts: new Map<string, PastedTextDraft>() });
-  if (pastedTextArchive.current.key !== draftKey)
-    pastedTextArchive.current = { key: draftKey, drafts: new Map() };
-  for (const draft of pastedTextDrafts) pastedTextArchive.current.drafts.set(draft.id, draft);
-  const quoteUndoEnabled = Array.from(pastedTextArchive.current.drafts.values()).some(
-    (draft) => draft.kind === 'message_quote'
-  );
-  const retainDraftPayloads = useCallback((values: ReadonlySet<string>) => {
-    for (const id of pastedTextArchive.current.drafts.keys()) {
-      if (!values.has(id)) pastedTextArchive.current.drafts.delete(id);
-    }
-  }, []);
   const resolveDraftChip = useCallback<
     NonNullable<Parameters<typeof CombinedMentionTextarea>[0]['getMentionChip']>
   >(
@@ -1141,13 +1146,16 @@ export function ChatComposer({
           inlineAttachmentsPolicy.chipDetail
         );
       }
-      const draft = pastedTextArchive.current.drafts.get(mention.value);
+      const meta = readPastedTextMentionMeta(mention.meta);
+      const isQuote =
+        meta?.kind === 'message_quote' ||
+        pastedTextDrafts.find((item) => item.id === mention.value)?.kind === 'message_quote';
       return getComposerMentionChip(
-        draft?.kind === 'message_quote' ? { ...mention, kind: 'message_quote' } : mention,
+        isQuote ? { ...mention, kind: 'message_quote' } : mention,
         text
       );
     },
-    [attachmentMentionById, attachmentMentionItems, inlineAttachmentsPolicy]
+    [attachmentMentionById, attachmentMentionItems, inlineAttachmentsPolicy, pastedTextDrafts]
   );
   // Live ranges for copy expansion. Send still owns its copy via the parent
   // callback; we mirror here so Cmd/Ctrl+C can expand without waiting on send.
@@ -1164,11 +1172,16 @@ export function ChatComposer({
     skillAgent,
     promptValue,
     currentSessionId,
+    botMentionScope,
+    excludeBotId,
   });
   // Drop stale ranges when the draft identity changes (session swap / remount).
   useEffect(() => {
     setMentionRanges([]);
   }, [draftKey]);
+  useEffect(() => {
+    pastedTextModalEditCommittedRef.current = false;
+  }, [draftKey, previewPastedTextDraftId]);
   const handlePastedTextMentionsChange = useCallback(
     (nextMentions: MentionRange[]) => {
       if (promptDisabled) return;
@@ -1177,7 +1190,18 @@ export function ChatComposer({
       const nextDrafts = nextMentions
         .filter((mention) => mention.kind === 'pasted_text')
         .map((mention) => {
-          const currentDraft = pastedTextArchive.current.drafts.get(mention.value);
+          const meta = readPastedTextMentionMeta(mention.meta);
+          if (meta) {
+            return {
+              id: mention.value,
+              text: meta.text,
+              displayText: meta.displayText,
+              start: mention.start,
+              end: mention.end,
+              ...(meta.kind ? { kind: meta.kind } : {}),
+            } satisfies PastedTextDraft;
+          }
+          const currentDraft = pastedTextDrafts.find((item) => item.id === mention.value);
           if (!currentDraft) {
             return null;
           }
@@ -1207,6 +1231,7 @@ export function ChatComposer({
       }
       if (mention.kind !== 'pasted_text') return;
       const draft = pastedTextDrafts.find((item) => item.id === mention.value);
+      pastedTextModalEditCommittedRef.current = false;
       setPreviewPastedTextEditorValue(draft?.text ?? '');
       setPreviewPastedTextDraftId(mention.value);
     },
@@ -1225,6 +1250,26 @@ export function ChatComposer({
       const text = event.currentTarget.value;
       setPreviewPastedTextEditorValue(text);
       const displayText = formatPastedTextInlineLabel(text);
+      const normalizedText = normalizePastedTextDraft(text);
+      const historyMode = pastedTextModalEditCommittedRef.current ? 'merge' : 'push';
+      if (
+        internalMentionActionsRef.current?.insertExternalMention({
+          text: displayText,
+          id: previewPastedTextDraft.id,
+          at: previewPastedTextDraft.start,
+          replaceEnd: previewPastedTextDraft.end,
+          meta: toPastedTextMentionMeta({
+            text: normalizedText,
+            displayText,
+            kind: previewPastedTextDraft.kind,
+          }),
+          focus: false,
+          history: historyMode,
+        })
+      ) {
+        pastedTextModalEditCommittedRef.current = true;
+        return;
+      }
       const result = updatePastedTextDraftContent({
         currentValue: promptValue,
         drafts: pastedTextDrafts,
@@ -1317,6 +1362,47 @@ export function ChatComposer({
     );
   }, [fileItems, imageItems, inlineAttachmentsPolicy, promptDisabled, promptValue]);
 
+  // The mention input keeps IME preedit text local and commits it only at
+  // compositionend, so `promptValue` stays empty while the user composes.
+  const [promptComposing, setPromptComposing] = useState(false);
+
+  const attachmentHistoryRef = useRef<{
+    key: typeof draftKey;
+    knownIds: Set<string>;
+    removedIds: Set<string>;
+  } | null>(null);
+  if (!attachmentHistoryRef.current || attachmentHistoryRef.current.key !== draftKey) {
+    attachmentHistoryRef.current = {
+      key: draftKey,
+      knownIds: new Set((attachmentMentionItems ?? []).map((item) => item.id)),
+      removedIds: new Set(),
+    };
+  }
+  // If Undo/Redo restores a snapshot referencing an attachment already removed
+  // from the bar, strip that dangling chip in-place before paint.
+  useLayoutEffect(() => {
+    const tracker = attachmentHistoryRef.current;
+    if (!tracker || !inlineAttachmentsPolicy || promptDisabled) return;
+    const currentIds = new Set((attachmentMentionItems ?? []).map((item) => item.id));
+    for (const id of [...tracker.knownIds]) {
+      if (!currentIds.has(id)) {
+        tracker.knownIds.delete(id);
+        tracker.removedIds.add(id);
+      }
+    }
+    for (const id of currentIds) {
+      tracker.knownIds.add(id);
+      tracker.removedIds.delete(id);
+    }
+    if (promptComposing || tracker.removedIds.size === 0) return;
+    const dangling = mentionRanges.find(
+      (mention) => mention.kind === 'attachment' && tracker.removedIds.has(mention.value)
+    );
+    if (dangling) {
+      internalMentionActionsRef.current?.removeAttachmentMentions(dangling.value);
+    }
+  }, [attachmentMentionItems, inlineAttachmentsPolicy, mentionRanges, promptComposing, promptDisabled]);
+
   const handleImageRemoveWithInlineCleanup = useCallback(
     (id: string) => {
       if (inlineAttachmentsPolicy) {
@@ -1339,9 +1425,6 @@ export function ChatComposer({
     [inlineAttachmentsPolicy, onFileRemove, previewAttachmentId]
   );
 
-  // The mention input keeps IME preedit text local and commits it only at
-  // compositionend, so `promptValue` stays empty while the user composes.
-  const [promptComposing, setPromptComposing] = useState(false);
   const visiblePromptSuggestion =
     !promptDisabled &&
     !promptComposing &&
@@ -1677,6 +1760,7 @@ export function ChatComposer({
     .join(' ');
 
   const composerHasAttachments =
+    Boolean(replyBanner) ||
     imageItems.length > 0 ||
     fileItems.length > 0 ||
     commentReferenceItems.length > 0 ||
@@ -1782,6 +1866,9 @@ export function ChatComposer({
             >
               {headerStrip ? (
                 <div {...stylex.props(isSheet && styles.sheetStripInset)}>{headerStrip}</div>
+              ) : null}
+              {replyBanner ? (
+                <div {...stylex.props(isSheet && styles.sheetStripInset)}>{replyBanner}</div>
               ) : null}
               {commentReferenceItems.length > 0 ? (
                 <div {...stylex.props(styles.referenceStrip, isSheet && styles.sheetStripInset)}>
@@ -2049,11 +2136,11 @@ export function ChatComposer({
                   commandsEnabled={commandsEnabled}
                   skillAgent={skillAgent}
                   currentSessionId={currentSessionId}
+                  botMentionScope={botMentionScope}
+                  excludeBotId={excludeBotId}
                   value={promptValue}
                   {...promptInputProps}
                   externalMentions={pastedTextMentions}
-                  atomicUndoHistory={quoteUndoEnabled}
-                  onAtomicHistoryRetainValues={retainDraftPayloads}
                   onExternalMentionsChange={handlePastedTextMentionsChange}
                   onMentionClick={handleMentionClick}
                   getMentionChip={resolveDraftChip}
@@ -2132,20 +2219,20 @@ export function ChatComposer({
                     </span>
                   </div>
                 ) : null}
+                {showFocusHint ? (
+                  <div
+                    {...stylex.props(styles.focusHint, isLanding && styles.focusHintLanding)}
+                    data-testid="composer-focus-hint"
+                    title={t('chat.composer.focusHint', {
+                      defaultValue: 'Press {{shortcut}} to focus',
+                      shortcut: formatKeyBinding(focusHintBinding!),
+                    })}
+                    aria-hidden="true"
+                  >
+                    <Kbd binding={focusHintBinding!} />
+                  </div>
+                ) : null}
               </div>
-
-              {showFocusHint ? (
-                <div
-                  {...stylex.props(styles.focusHint)}
-                  title={t('chat.composer.focusHint', {
-                    defaultValue: 'Press {{shortcut}} to focus',
-                    shortcut: formatKeyBinding(focusHintBinding!),
-                  })}
-                  aria-hidden="true"
-                >
-                  <Kbd binding={focusHintBinding!} />
-                </div>
-              ) : null}
 
               {statusMessage ? (
                 <div
@@ -2246,11 +2333,11 @@ export function ChatComposer({
               commandsEnabled={commandsEnabled}
               skillAgent={skillAgent}
               currentSessionId={currentSessionId}
+              botMentionScope={botMentionScope}
+              excludeBotId={excludeBotId}
               value={promptValue}
               {...promptInputProps}
               externalMentions={pastedTextMentions}
-              atomicUndoHistory={quoteUndoEnabled}
-              onAtomicHistoryRetainValues={retainDraftPayloads}
               onExternalMentionsChange={handlePastedTextMentionsChange}
               onMentionClick={handleMentionClick}
               getMentionChip={resolveDraftChip}
@@ -2312,6 +2399,7 @@ export function ChatComposer({
       {(() => {
         const handlePastedTextOpenChange = (open: boolean) => {
           if (!open) {
+            pastedTextModalEditCommittedRef.current = false;
             setPreviewPastedTextDraftId(null);
             setPreviewPastedTextEditorValue('');
           }
@@ -2339,6 +2427,17 @@ export function ChatComposer({
               size="small"
               onClick={() => {
                 if (promptDisabled) return;
+                if (
+                  internalMentionActionsRef.current?.replaceRange(
+                    previewPastedTextDraft.start,
+                    previewPastedTextDraft.end,
+                    '',
+                    { focus: true }
+                  )
+                ) {
+                  handlePastedTextOpenChange(false);
+                  return;
+                }
                 const result = removePastedTextDraft(
                   promptValue,
                   pastedTextDrafts,

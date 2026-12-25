@@ -33,6 +33,8 @@ struct OriginCheckout<'a> {
     origin: &'a str,
     environment: Option<&'a BTreeMap<String, String>>,
     local_fork_source: Option<&'a str>,
+    /// Project group members live in their group's directory instead of the cache's own.
+    worktree_path: Option<&'a Path>,
 }
 
 /// Matches `GITLAB_REPO_ID_RE = /^gitlab---[a-z0-9](?:[a-z0-9-]{0,31})---[0-9a-f]{12}$/`.
@@ -182,6 +184,24 @@ fn managed_dir(parent: &Path, name: &str, provider: OriginProvider) -> PortResul
     Ok(dir)
 }
 
+/// First free `<namespace>/<name>`; `branches` lists the existing names, one per line.
+pub(super) fn next_branch_name(branches: &str, namespace: &str, name: &str) -> Option<String> {
+    let blocked = branches.lines().any(|branch| branch == namespace);
+    (1..=1000)
+        .map(|n| match n {
+            1 => format!("{namespace}/{name}"),
+            n if blocked => format!("{namespace}-{n}/{name}"),
+            n => format!("{namespace}/{name}-{n}"),
+        })
+        .find(|candidate| {
+            !branches.lines().any(|branch| {
+                branch == candidate
+                    || branch.starts_with(&format!("{candidate}/"))
+                    || candidate.starts_with(&format!("{branch}/"))
+            })
+        })
+}
+
 fn allocate_branch(bare: &Path, sid: &str, provider: OriginProvider) -> PortResult<String> {
     let branches = run_git(
         bare,
@@ -189,23 +209,8 @@ fn allocate_branch(bare: &Path, sid: &str, provider: OriginProvider) -> PortResu
         None,
         provider,
     )?;
-    let short = &sid[..sid.len().min(8)];
-    let blocked = branches.lines().any(|name| name == "session");
-    for n in 1..=1000 {
-        let candidate = if n == 1 {
-            format!("session/{short}")
-        } else if blocked {
-            format!("session-{n}/{short}")
-        } else {
-            format!("session/{short}-{n}")
-        };
-        if !branches.lines().any(|name| {
-            name == candidate
-                || name.starts_with(&format!("{candidate}/"))
-                || candidate.starts_with(&format!("{name}/"))
-        }) {
-            return Ok(candidate);
-        }
+    if let Some(name) = next_branch_name(&branches, "session", &sid[..sid.len().min(8)]) {
+        return Ok(name);
     }
     Err(PortError::new(
         PortErrorKind::Conflict,
@@ -251,6 +256,7 @@ impl GitWorktreeManager {
                 origin: &origin,
                 environment: None,
                 local_fork_source: None,
+                worktree_path: None,
             },
             session,
             branch,
@@ -281,6 +287,38 @@ impl GitWorktreeManager {
                 origin: &origin,
                 environment: Some(&checkout.environment),
                 local_fork_source: checkout.local_fork_source.as_deref(),
+                worktree_path: None,
+            },
+            session,
+            branch,
+            restore,
+        )
+    }
+
+    pub(super) fn prepare_github_group_member(
+        &self,
+        repository: &str,
+        environment: Option<&BTreeMap<String, String>>,
+        session: &SessionId,
+        branch: Option<&str>,
+        restore: Option<&str>,
+        path: &Path,
+    ) -> PortResult<WorktreeLease> {
+        if !GithubRepository::valid_full_name(repository) {
+            return Err(PortError::new(
+                PortErrorKind::InvalidInput,
+                "Invalid GitHub repository or session ID",
+            ));
+        }
+        let repository = repository.to_ascii_lowercase();
+        self.prepare_from_origin(
+            OriginCheckout {
+                provider: OriginProvider::GitHub,
+                repo_id: &format!("github---{}", repository.replace('/', "---")),
+                origin: &format!("https://github.com/{repository}.git"),
+                environment,
+                local_fork_source: None,
+                worktree_path: Some(path),
             },
             session,
             branch,
@@ -302,6 +340,7 @@ impl GitWorktreeManager {
                 origin: &checkout.clone_url,
                 environment: Some(&checkout.environment),
                 local_fork_source: checkout.local_fork_source.as_deref(),
+                worktree_path: None,
             },
             session,
             branch,
@@ -384,7 +423,10 @@ impl GitWorktreeManager {
         lock.try_lock()
             .map_err(|_| PortError::retryable(format!("{label} cache busy"), None))?;
         let bare = dir.join("bare.git");
-        let wt = managed_dir(&dir, "worktrees", provider)?.join(sid);
+        let wt = match checkout.worktree_path {
+            Some(path) => path.to_path_buf(),
+            None => managed_dir(&dir, "worktrees", provider)?.join(sid),
+        };
         reject_symlink(&bare, provider)?;
         reject_symlink(&wt, provider)?;
         let lease = |branch_name, base_branch| WorktreeLease {
@@ -592,6 +634,7 @@ mod tests {
                     origin: origin.to_str().unwrap(),
                     environment: None,
                     local_fork_source: None,
+                    worktree_path: None,
                 },
                 &SessionId(sid.into()),
                 branch,
@@ -629,6 +672,7 @@ mod tests {
                     origin: origin.to_str().unwrap(),
                     environment: None,
                     local_fork_source: None,
+                    worktree_path: None,
                 },
                 &second.session_id,
                 Some("feature/test"),
@@ -672,6 +716,7 @@ mod tests {
                     origin: origin.to_str().unwrap(),
                     environment: None,
                     local_fork_source: Some(&first.branch_name),
+                    worktree_path: None,
                 },
                 &SessionId("forked-gh".into()),
                 Some(&first.branch_name),

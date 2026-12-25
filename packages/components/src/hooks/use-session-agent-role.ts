@@ -52,7 +52,10 @@ export type SessionAgentRoleControl = {
  * Role lives in session-keyed app state because navigation unmounts this
  * composer; accepted choices live in synchronized Turn inputConfig.
  */
+const NOOP_ROLE_SELECT = () => {};
+
 export function useSessionAgentRole({
+  enabled = true,
   sessionId,
   selectionScope,
   provenanceRoleId,
@@ -75,6 +78,8 @@ export function useSessionAgentRole({
   runConfigHasUserEdits = false,
   onConfigOptionChange,
 }: {
+  /** When false (e.g. Bot composers or externally controlled callers), disables effects and returns an empty control. */
+  enabled?: boolean;
   sessionId: SessionId;
   /**
    * Keys the explicit choice and durable snapshot; defaults to the Session. A
@@ -111,14 +116,14 @@ export function useSessionAgentRole({
   const { roles, synced: agentRolesSynced } = useWorkspaceAgentRoles();
   const scopedRoles = useMemo(
     () =>
-      machineId && agentConfigId
+      enabled && machineId && agentConfigId
         ? roles.flatMap((role) => {
             // Bound to this Session's machine: that target is what would run here.
             const bound = bindAgentRoleTarget(role, machineId);
             return bound?.agentConfigId === agentConfigId ? [bound] : [];
           })
         : [],
-    [agentConfigId, machineId, roles]
+    [agentConfigId, enabled, machineId, roles]
   );
   const { resolve: resolveAvailability } = useAgentRoleAvailability(scopedRoles);
   const agentConfigs = useAtomValue(getAllAgentConfigAtom);
@@ -172,7 +177,7 @@ export function useSessionAgentRole({
   const effectiveDurableRoleRevision =
     !durableRoleReady && durableSnapshot ? durableSnapshot.roleRevision : durableRoleRevision;
   useEffect(() => {
-    if (!durableRoleReady) return;
+    if (!enabled || !durableRoleReady) return;
     setDurableSnapshot((current) => {
       if (
         current &&
@@ -210,7 +215,7 @@ export function useSessionAgentRole({
         ? effectiveDurableRoleId
         : (provenanceRoleId ?? null);
   useEffect(() => {
-    if (!durableRoleReady || !selectionOverride || selectionOverrideIsCurrent) {
+    if (!enabled || !durableRoleReady || !selectionOverride || selectionOverrideIsCurrent) {
       return;
     }
     // A newer durable Turn permanently consumes this draft. Otherwise deleting
@@ -319,5 +324,8 @@ export function useSessionAgentRole({
     ]
   );
 
+  if (!enabled) {
+    return { items: [], selectedRoleId: null, turnSelection: undefined, onSelect: NOOP_ROLE_SELECT };
+  }
   return { items, selectedRoleId, turnSelection, onSelect };
 }

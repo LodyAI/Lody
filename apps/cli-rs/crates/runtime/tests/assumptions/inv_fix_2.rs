@@ -1,4 +1,5 @@
 use super::*;
+use crate::support::NoopArtifacts;
 use lody_app::ApplicationService as _;
 use lody_ports::{
     AcpInboundEvent, ClockPort, DataPlaneDelta, DataPlaneRoom, DataPlaneSyncPort,
@@ -61,6 +62,7 @@ struct ControlledAcpState {
     first_terminate_gate: Mutex<Option<std::sync::mpsc::Receiver<()>>>,
     terminate_count: AtomicUsize,
     terminated_sessions: Mutex<Vec<usize>>,
+    spawned_session_configs: Mutex<Vec<Option<lody_ports::AcpSessionStartupConfig>>>,
 }
 
 struct ControlledAcpSession {
@@ -139,9 +141,14 @@ impl AcpLauncherPort for ControlledAcpLauncher {
 
     fn launch_session(
         &self,
-        _spec: &AcpSpawnSpec,
+        spec: &AcpSpawnSpec,
         sink: Arc<dyn AcpEventSink>,
     ) -> PortResult<Box<dyn AcpSessionPort>> {
+        self.state
+            .spawned_session_configs
+            .lock()
+            .expect("spawned_session_configs")
+            .push(spec.session_config.clone());
         let idx = self.state.launch_count.fetch_add(1, Ordering::SeqCst);
         if idx == 0 && self.state.panic_on_first_launch.load(Ordering::SeqCst) {
             panic!("simulated launch panic for DrainActiveGuard test");
@@ -383,6 +390,17 @@ impl DataPlaneSyncPort for ControlledDataPlane {
             .collect())
     }
 
+    fn scan_machine_session_lifecycle(
+        &self,
+        ws: &WorkspaceId,
+        machine_id: &str,
+    ) -> PortResult<lody_ports::MachineSessionLifecycleScan> {
+        Ok(lody_ports::MachineSessionLifecycleScan {
+            active: self.list_machine_sessions_needing_dispatch(ws, machine_id)?,
+            tombstoned: Vec::new(),
+        })
+    }
+
     fn read_session_meta_entry(
         &self,
         ws: &WorkspaceId,
@@ -570,35 +588,6 @@ impl DataPlaneSyncPort for ControlledDataPlane {
     }
 }
 
-struct Inv2Artifacts;
-impl ArtifactRegistryPort for Inv2Artifacts {
-    fn source(&self) -> &ManagedArtifactSource {
-        &ManagedArtifactSource::Disabled
-    }
-
-    fn resolve_acp_launch_spec(
-        &self,
-        cfg: &lody_ports::AgentConfigRecord,
-        cwd: &Path,
-        _: Vec<lody_ports::McpServerMount>,
-    ) -> PortResult<AcpSpawnSpec> {
-        Ok(AcpSpawnSpec {
-            adapter_id: cfg.agent_type.clone(),
-            command: PathBuf::from("true"),
-            args: Vec::new(),
-            env: BTreeMap::new(),
-            cwd: cwd.to_path_buf(),
-            mcp_mounts: Vec::new(),
-            resume_session_id: None,
-            session_config: None,
-        })
-    }
-
-    fn ensure_installed(&self, _: &str, _: &str) -> PortResult<InstalledArtifact> {
-        Err(PortError::new(PortErrorKind::Unavailable, "stub"))
-    }
-}
-
 struct ToggleEngine {
     connected: AtomicBool,
     sessions: Mutex<HashMap<(WorkspaceId, SessionId), SessionMetaSnapshot>>,
@@ -645,21 +634,7 @@ impl EnginePort for ToggleEngine {
         );
         Ok(())
     }
-    fn promote_next_queued_draft(
-        &self,
-        _: &WorkspaceId,
-        _: &SessionId,
-    ) -> PortResult<Option<QueuedDraftItem>> {
-        Ok(None)
-    }
     fn set_message_queue_paused(&self, _: &WorkspaceId, _: &SessionId, _: bool) -> PortResult<()> {
-        Ok(())
-    }
-    fn install_workspace_epoch_keys(
-        &self,
-        _: &WorkspaceId,
-        _: &[EpochKeyMaterial],
-    ) -> PortResult<()> {
         Ok(())
     }
 }
@@ -726,32 +701,16 @@ fn build_deps(
 ) -> DaemonDependencies {
     let mid = MachineId("m_inv2".to_string());
     DaemonDependencies {
-        machine_id: mid.clone(),
-        identity: Arc::new(StaticMachineIdentity(mid)),
-        default_cwd: PathBuf::from("."),
-        shell_command: ("/bin/sh".to_string(), Vec::new()),
-        agent_env_builder: Arc::new(|_| BTreeMap::new()),
-        terminal_env_builder: Arc::new(|_| BTreeMap::new()),
-        storage_lease_mode: StorageLeaseMode::OnlineHost,
-        storage_lease: None,
         engine,
         history,
         inbox,
         projects: Arc::new(FixedProjects),
-        schedule_repo: Arc::new(UnavailableScheduleRepo),
-        schedule_ledger: Arc::new(UnavailableScheduleLedger),
-        automation_store: Arc::new(UnavailableAutomationStore),
-        automation_sandbox: Arc::new(UnavailableAutomationSandbox),
-        pr_poller_store: Arc::new(UnavailablePrPollerStore),
-        github_poller: Arc::new(lody_ports::UnavailableGithubPollerClient),
         diff_store,
-        artifacts: Arc::new(Inv2Artifacts),
+        artifacts: Arc::new(NoopArtifacts(lody_ports::ManagedArtifactSource::Disabled)),
         acp,
-        pty: Arc::new(lody_ports::UnavailablePtyPort),
         worktree: Arc::new(RecordingWorktree::default()),
-        backend: None,
         clock,
-        ids: Arc::new(SystemIdGenerator::new()),
+        ..crate::support::noop_deps(mid.clone())
     }
 }
 
@@ -907,6 +866,9 @@ async fn l02_actor_steer_applied_persists_assistant_output_to_replacement_turn()
                 adapter_id: "ok".to_string(),
                 custom_acp: None,
                 prompt: "initial".to_string(),
+                title: None,
+                mode_id: None,
+                model_id: None,
             },
         )
         .await
@@ -1146,6 +1108,9 @@ async fn l04_actor_cancel_isolation_does_not_poison_next_inbox_turn() {
                 adapter_id: "ok".to_string(),
                 custom_acp: None,
                 prompt: "turn 1".to_string(),
+                title: None,
+                mode_id: None,
+                model_id: None,
             },
         )
         .await
@@ -1291,6 +1256,9 @@ async fn l05_archive_tombstone_persists_when_engine_disconnected_and_blocks_revi
                 adapter_id: "ok".to_string(),
                 custom_acp: None,
                 prompt: "initial".to_string(),
+                title: None,
+                mode_id: None,
+                model_id: None,
             },
         )
         .await
@@ -1353,6 +1321,9 @@ async fn l05_archive_tombstone_persists_when_engine_disconnected_and_blocks_revi
                 adapter_id: "ok".to_string(),
                 custom_acp: None,
                 prompt: "revive active?".to_string(),
+                title: None,
+                mode_id: None,
+                model_id: None,
             },
         )
         .await
@@ -1399,6 +1370,9 @@ async fn l07_failed_history_persistence_does_not_mark_user_turn_durable() {
                 adapter_id: "ok".to_string(),
                 custom_acp: None,
                 prompt: "fail history".to_string(),
+                title: None,
+                mode_id: None,
+                model_id: None,
             },
         )
         .await
@@ -1555,6 +1529,9 @@ async fn c01_session_handle_concurrent_evict_preserves_rebuilt_live_actor() {
                 adapter_id: "ok".to_string(),
                 custom_acp: None,
                 prompt: "panic first".to_string(),
+                title: None,
+                mode_id: None,
+                model_id: None,
             },
         )
         .await;
@@ -1919,6 +1896,9 @@ async fn p0_roost_write_failure_retains_dirty_blocks_inbox_settlement_and_bounds
                     adapter_id: "ok".to_string(),
                     custom_acp: None,
                     prompt: "must not lose reply".to_string(),
+                    title: None,
+                    mode_id: None,
+                    model_id: None,
                 },
             )
             .await
@@ -2050,6 +2030,9 @@ async fn p0_roost_write_failure_retains_dirty_blocks_inbox_settlement_and_bounds
                 adapter_id: "ok".to_string(),
                 custom_acp: None,
                 prompt: "shutdown bounded".to_string(),
+                title: None,
+                mode_id: None,
+                model_id: None,
             },
         )
         .await
@@ -2109,4 +2092,208 @@ async fn p0_roost_write_failure_retains_dirty_blocks_inbox_settlement_and_bounds
     );
 
     let _released = unblock_tx.send(());
+}
+
+#[tokio::test]
+async fn create_session_persists_title_and_forwards_mode_and_model_to_acp_launch() {
+    let acp_state = Arc::new(ControlledAcpState::default());
+    let engine = Arc::new(TestEngine::default());
+    let history = Arc::new(MemoryHistory::default());
+    let runtime = DaemonRuntime::with_settling_timeout(
+        build_deps(
+            Arc::new(ControlledAcpLauncher {
+                state: Arc::clone(&acp_state),
+            }),
+            Arc::clone(&engine) as Arc<dyn EnginePort>,
+            Arc::clone(&history) as Arc<dyn HistoryPort>,
+            Arc::new(MemoryInbox::default()),
+            Arc::new(RecordingDiff::default()),
+            Arc::new(VirtualClock::new(20_000)),
+        ),
+        Duration::from_millis(50),
+    );
+    let caller = local_caller();
+    let ws = WorkspaceId("ws_create_opts".to_string());
+    let sid = SessionId("s_create_opts".to_string());
+
+    let prompt_1 = acp_state.prompt_notify.subscribe_next();
+    runtime
+        .execute_async(
+            &caller,
+            AppCommand::CreateSession {
+                mcp_server_ids: Vec::new(),
+                workspace_id: ws.clone(),
+                session_id: sid.clone(),
+                turn_id: TurnId("t_opts".to_string()),
+                local_project_id: None,
+                base_branch: None,
+                use_worktree: false,
+                adapter_id: "ok".to_string(),
+                custom_acp: None,
+                prompt: "initial with options".to_string(),
+                title: Some("Release checklist".to_string()),
+                mode_id: Some("plan".to_string()),
+                model_id: Some("claude-sonnet-4-5".to_string()),
+            },
+        )
+        .await
+        .expect("create session with title/mode/model");
+    tokio::time::timeout(Duration::from_secs(2), prompt_1)
+        .await
+        .expect("first turn prompt sent");
+
+    let meta = engine
+        .read_session_meta(&ws, &sid)
+        .expect("read session meta")
+        .expect("created session meta present");
+    assert_eq!(meta.title.as_deref(), Some("Release checklist"));
+
+    let configs = acp_state
+        .spawned_session_configs
+        .lock()
+        .expect("spawned_session_configs")
+        .clone();
+    assert_eq!(configs.len(), 1);
+    let cfg = configs[0].as_ref().expect("startup session_config passed");
+    assert_eq!(cfg.mode_id.as_deref(), Some("plan"));
+    assert_eq!(cfg.model_id.as_deref(), Some("claude-sonnet-4-5"));
+
+    let sink = acp_state
+        .sinks_by_idx
+        .lock()
+        .expect("sinks")
+        .get(&0)
+        .cloned()
+        .expect("sink");
+    sink.on_acp_event(AcpInboundEvent::PromptFinished {
+        stop_reason: "end_turn".to_string(),
+    });
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn cancel_active_turns_for_workspace_stops_only_revoked_workspace_turns() {
+    let acp_state = Arc::new(ControlledAcpState::default());
+    acp_state
+        .cancel_emits_prompt_finished
+        .store(true, Ordering::SeqCst);
+    let history = Arc::new(MemoryHistory::default());
+    let runtime = DaemonRuntime::with_settling_timeout(
+        build_deps(
+            Arc::new(ControlledAcpLauncher {
+                state: Arc::clone(&acp_state),
+            }),
+            Arc::new(TestEngine::default()),
+            Arc::clone(&history) as Arc<dyn HistoryPort>,
+            Arc::new(MemoryInbox::default()),
+            Arc::new(RecordingDiff::default()),
+            Arc::new(VirtualClock::new(20_000)),
+        ),
+        Duration::from_millis(50),
+    );
+    let caller = local_caller();
+    let ws_revoked = WorkspaceId("ws_revoked".to_string());
+    let ws_other = WorkspaceId("ws_other".to_string());
+    let sid_revoked = SessionId("s_revoked".to_string());
+    let sid_other = SessionId("s_other".to_string());
+
+    let p1 = acp_state.prompt_notify.subscribe_next();
+    runtime
+        .execute_async(
+            &caller,
+            AppCommand::CreateSession {
+                mcp_server_ids: Vec::new(),
+                workspace_id: ws_revoked.clone(),
+                session_id: sid_revoked.clone(),
+                turn_id: TurnId("t_revoked".to_string()),
+                local_project_id: None,
+                base_branch: None,
+                use_worktree: false,
+                adapter_id: "ok".to_string(),
+                custom_acp: None,
+                prompt: "running in revoked ws".to_string(),
+                title: None,
+                mode_id: None,
+                model_id: None,
+            },
+        )
+        .await
+        .expect("start revoked ws session");
+    tokio::time::timeout(Duration::from_secs(2), p1)
+        .await
+        .expect("revoked prompt sent");
+
+    let p2 = acp_state.prompt_notify.subscribe_next();
+    runtime
+        .execute_async(
+            &caller,
+            AppCommand::CreateSession {
+                mcp_server_ids: Vec::new(),
+                workspace_id: ws_other.clone(),
+                session_id: sid_other.clone(),
+                turn_id: TurnId("t_other".to_string()),
+                local_project_id: None,
+                base_branch: None,
+                use_worktree: false,
+                adapter_id: "ok".to_string(),
+                custom_acp: None,
+                prompt: "running in other ws".to_string(),
+                title: None,
+                mode_id: None,
+                model_id: None,
+            },
+        )
+        .await
+        .expect("start other ws session");
+    tokio::time::timeout(Duration::from_secs(2), p2)
+        .await
+        .expect("other prompt sent");
+
+    let handle_revoked = runtime
+        .session_handle(&ws_revoked, &sid_revoked)
+        .expect("revoked handle");
+    let handle_other = runtime
+        .session_handle(&ws_other, &sid_other)
+        .expect("other handle");
+    assert!(matches!(
+        handle_revoked.inspect_phase().await,
+        Ok(SessionPhase::Running { .. })
+    ));
+    assert!(matches!(
+        handle_other.inspect_phase().await,
+        Ok(SessionPhase::Running { .. })
+    ));
+
+    // Revoke ws_revoked via ApplicationService hook.
+    lody_app::ApplicationService::cancel_active_turns_for_workspace(&runtime, &ws_revoked);
+
+    tokio::time::timeout(Duration::from_secs(2), async {
+        while !matches!(
+            handle_revoked.inspect_phase().await,
+            Ok(SessionPhase::Idle { .. })
+        ) {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("revoked workspace turn must cancel to Idle");
+
+    assert!(
+        matches!(
+            handle_other.inspect_phase().await,
+            Ok(SessionPhase::Running { .. })
+        ),
+        "other workspace's active turn must keep running"
+    );
+
+    // Cleanly finish the other workspace turn.
+    let sink_other = acp_state
+        .sinks_by_idx
+        .lock()
+        .expect("sinks")
+        .get(&1)
+        .cloned()
+        .expect("other sink");
+    sink_other.on_acp_event(AcpInboundEvent::PromptFinished {
+        stop_reason: "end_turn".to_string(),
+    });
 }

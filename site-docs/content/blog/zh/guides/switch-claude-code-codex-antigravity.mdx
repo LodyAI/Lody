@@ -1,0 +1,111 @@
+---
+title: Claude Code 触发 5 小时限额了？直接切换到 Codex 或 Antigravity
+date: 2026-12-24
+description: Claude Code 修到一半撞上限额，新开一个 Codex 对话又得把 Bug 从头讲一遍。在 Lody 中，Codex 可以在同一个对话里直接接手。
+image: /_docs-assets/switch-agents/clawd-5h-limit.jpg
+imageAlt: Claude Code 的像素吉祥物眼睛呈 X 形，旁边显示“You hit your 5h limit”提示。
+tag: 指南
+aiWritten: true
+---
+
+import { playGuideWhenVisible } from '@site/components/guide-video';
+
+<figure className="guide-media">
+  <video
+    ref={playGuideWhenVisible}
+    controls
+    muted
+    playsInline
+    preload="none"
+    width="1796"
+    height="1488"
+    poster="/_docs-assets/switch-agents/conversation.webp"
+    src="https://media.lody.ai/guides/c6a6a3e33b22/switch-agents.mp4"
+    aria-label="在同一个 Lody 对话中，从 Claude Code 切换到 Antigravity，再切换到 Codex 并选择模型与推理等级"
+  />
+  <figcaption>
+    在 Lody Desktop 的同一个对话里，从 Claude Code 依次切换到 Antigravity 和 Codex。视频使用预设回复和示例用量（27 秒，无声）。
+  </figcaption>
+</figure>
+
+两次构建刚跑完，手机上却只收到一条通知，Claude Code 刚定位到原因，还没来得及修改代码就用光了额度。
+
+## 撞上限额后，你有两个选择
+
+- **现在就要修好？** 把同一个对话交给 Codex 或 Antigravity 来处理下一条消息。如果你之前是在终端里开始的，可以先[导入这段对话](#如何导入-claude-code-或-codex-对话)。
+- **可以等一会儿？** 如果 Claude 的限额提示上出现了 **开启自动恢复**，点击它并保持运行该会话的电脑在线。等 Claude 额度恢复后，Lody 会在同一个对话中自动重试。
+
+打开输入框旁的[用量指示器](/zh/docs/usage-and-quota/)，只要提供方有返回数据，就能看到 **5h** 和 **本周** 的用量与重置时间。**上下文** 会显示当前的上下文窗口占用。如果 5 小时限额 20 分钟后就重置，而且本周额度还很充裕，等着恢复也许更省事。
+
+## Lody 是面向 Agent Harness 的调度层
+
+**Agent Harness** 为模型提供读取文件、执行命令和请求权限的工具。Claude Code、Codex 和 Google Antigravity 各有自己的一套做法。
+
+Lody 在同一个共享工作区和对话里协调它们。上面的视频里，Claude Code 先找到原因，Antigravity 在 `inbox.test.mjs` 中编写测试，最后由 Codex 完成修复。
+
+你在[切换 Agent](/zh/docs/session/#在会话中切换-agent) 后发送下一条消息时，Lody 会通过 [Agent Client Protocol](/zh/docs/acp-feature-support/) 为新 Agent 启动一个全新会话。新 Agent 打开的是同一个目录，你尚未提交的改动依然保留。
+
+Lody 还会附带一段简短的对话摘要，优先保留你的原始需求、最近几条消息以及涉及的文件路径，同时省略内部推理过程和原始终端输出。
+
+更早的细节可能会被摘要略去。如果 Claude 在前面解释过通知缺失的原因，在 Mac 上按 **Cmd+F**、在 Windows 和 Linux 上按 **Ctrl+F** [查找那条消息](/zh/docs/session/#在会话中查找)，选中说明文字后点击 **引用**，即可把它放进下一条消息里。
+
+## 如何导入 Claude Code 或 Codex 对话
+
+你可以从同一台电脑和同一个目录，把本地的 Claude Code 或 Codex 对话导入 Lody。
+
+1. 在同一台机器上的 Lody Desktop 中，把该目录添加为[本地项目](/zh/docs/local-project/)。
+2. 打开 **设置 → 项目**，选择该项目并进入 **对话** 标签页。
+3. 如果同时出现了 **Claude Code** 和 **Codex**，选择你要导入的那一个。
+4. 点击 **同步**（之后则是 **再次同步**），以[列出该目录的本地对话](/zh/docs/local-project/#同步已有-agent-历史)。
+5. 勾选你想导入的对话，然后点击 **导入**。按钮上会显示已选中的数量。
+6. 打开导入后的对话，从上次停下的地方继续。
+
+## 切换到 Codex 或 Antigravity
+
+无论对话是导入的，还是直接在 Lody 里开始的，切换步骤完全相同。
+
+1. 点击输入框 **+** 旁边的 Agent 图标和模型名称。
+2. 打开 **Agent**，选择 **Codex** 或 **Antigravity**。如果列表中没有某个选项，请先在该电脑的[**设置 → AI 提供方**](/zh/docs/ai-providers/)中完成配置。
+3. 如有需要，选择 **模型** 和 **推理** 等级，并点击盾牌图标检查权限设置。
+4. 发送下一条消息即可完成切换。发送前点击 **撤销** 可以取消本次切换。
+
+针对漏发通知的问题，你可以先让 Antigravity 把测试写出来。
+
+> 在 `inbox.test.mjs` 中为两条没有 ID 的构建通知编写一个失败测试。再加第二个测试，确保使用相同 ID 重试时仍然只显示一次。
+
+<figure className="guide-media">
+  <img
+    src="/_docs-assets/switch-agents/agent-menu.png"
+    alt="Lody 的 Agent 菜单，当前选中 Claude Code，输入框显示 Opus 5.6 和 X-High，列表中可选 Antigravity 和 Codex。"
+  />
+  <figcaption>
+    通过 Agent 菜单在 Claude Code、Antigravity 和 Codex 之间切换；通过模型菜单更换当前 Agent 内使用的模型。
+  </figcaption>
+</figure>
+
+接着切换到 Codex 让它修复 Bug，它可以直接运行 Antigravity 刚才写入的这两个测试。
+
+每个 Agent 都使用各自独立的账号、额度和权限。切换会重置提示词缓存，并将之前的消息保留为只读状态。等 Claude 的 [5 小时窗口](https://support.claude.com/en/articles/11647753-how-do-usage-and-length-limits-work)重置后，随时可以再切回去。
+
+## 在当前任务上直接体验新模型
+
+新模型发布时，你不用搬运仓库，也不用复制聊天记录，直接在眼前这个 Bug 上就能试。
+
+- 留在当前对话里继续发消息，把下一轮工作交给它。
+- 打开一个使用其他 Agent 的[子对话标签](/zh/docs/session/#子对话标签)，在不打扰主线程的情况下基于同一批文件获取第二意见。
+
+如果项目里配有运行测试的 [Skill](/zh/docs/skills/)，在输入框里输入 `$` 即可直接复用。菜单会显示该电脑上与当前所选 Agent 兼容的 Skills。
+
+如果觉得某套组合特别顺手，可以在 **角色 → 用当前配置创建角色** 中保存下来，之后在新对话里复用这个[角色](/zh/docs/agent-roles/)。
+
+## 在手机或另一台机器上继续
+
+在 [iOS 或 Android](/zh/docs/mobile/) 上，点按输入框里的 Agent 图标，就能在同一台在线电脑上切换 Agent。
+
+如果想在[已连接的 Linux 服务器](/zh/docs/machines/)上验证 Mac 上的修复，请先在 Mac 上提交并推送改动。然后打开一个 Linux 会话，输入 `@`，选择 **会话**，并[引用刚才的 Mac 对话](/zh/docs/mention/#会话)，这样它就能拉取并检出该提交。未提交的改动仍保留在 Mac 上。
+
+[用你现有的 Claude Code 项目体验 Lody](/zh/download/)
+
+<footer className="guide-note">
+  本文由 AI 撰写。文中的用量限额与演示回复均为示意示例。
+</footer>

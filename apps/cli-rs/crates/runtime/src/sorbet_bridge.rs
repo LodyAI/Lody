@@ -588,12 +588,22 @@ fn strip_secret_and_config_keys(val: &Value) -> Value {
     Value::Object(clean)
 }
 
+/// Plugin settings are not part of the published store mirror, so none of these refresh it.
+fn plugin_command(method: &str, params: &Value) -> PortResult<SorbetControlCommand> {
+    let mut command = params.as_object().cloned().unwrap_or_default();
+    command.insert("method".into(), method.into());
+    // The decode error may quote plugin configuration, so it stays out of the message.
+    serde_json::from_value(Value::Object(command))
+        .map_err(|_| PortError::new(PortErrorKind::InvalidInput, "invalid Sorbet plugin request"))
+}
+
 /// Constructs a pure machine-level, `config_id`-free [`SorbetControlCommand`] across all
-/// 10 closed `sorbet/*` variants, returning `(command, is_mutating)`.
+/// 14 closed `sorbet/*` variants, returning `(command, is_mutating)`.
 pub fn build_sorbet_control_command(
     method: &str,
     params: &Value,
 ) -> PortResult<(SorbetControlCommand, bool)> {
+    let flag = |key: &str| params.get(key).and_then(Value::as_bool).unwrap_or(false);
     let (cmd, mutating) = match method {
         "sorbet/credentials-list" => (SorbetControlCommand::CredentialsList, false),
         "sorbet/credentials-logout" => (
@@ -680,10 +690,9 @@ pub fn build_sorbet_control_command(
         "sorbet/local-providers-probe" => (SorbetControlCommand::LocalProvidersProbe, false),
         "sorbet/host-settings-get" => (
             SorbetControlCommand::HostSettingsGet {
-                include_harness_feedback: params
-                    .get("includeHarnessFeedback")
-                    .and_then(Value::as_bool)
-                    .unwrap_or(false),
+                include_harness_feedback: flag("includeHarnessFeedback"),
+                include_locale: flag("includeLocale"),
+                include_tools: flag("includeTools"),
             },
             false,
         ),
@@ -701,8 +710,19 @@ pub fn build_sorbet_control_command(
                         format!("invalid sorbet host settings patch: {err}"),
                     )
                 })?;
-            (SorbetControlCommand::HostSettingsUpdate { patch }, true)
+            (
+                SorbetControlCommand::HostSettingsUpdate {
+                    patch,
+                    include_locale: flag("includeLocale"),
+                    include_tools: flag("includeTools"),
+                },
+                true,
+            )
         }
+        "sorbet/plugins-scan"
+        | "sorbet/plugins-config-get"
+        | "sorbet/plugins-config-update"
+        | "sorbet/plugins-entry-configure" => (plugin_command(method, params)?, false),
         other => {
             return Err(PortError::new(
                 PortErrorKind::Forbidden,
@@ -725,7 +745,14 @@ pub async fn execute_sorbet_control_command(
     unsealed_secrets: BTreeMap<String, Zeroizing<String>>,
 ) -> PortResult<Value> {
     let (cmd, is_mutating) = build_sorbet_control_command(method, params)?;
-    let result: SorbetControlResult = sorbet.execute_with_secrets(cmd, unsealed_secrets).await?;
+    let mut result: SorbetControlResult =
+        sorbet.execute_with_secrets(cmd, unsealed_secrets).await?;
+    // Before a config exists the caller may read the sign-in catalog, not stored credentials.
+    if params.get("configId").is_none()
+        && let SorbetControlResult::CredentialsList { credentials, .. } = &mut result
+    {
+        credentials.clear();
+    }
     if is_mutating && let Ok(Some(mirror)) = sorbet.read_store_mirror().await {
         mirror_sink
             .sync_workspace_mirror(workspace_id, &mirror)

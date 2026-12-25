@@ -29,7 +29,7 @@ use loro_e2ee::loro_e2ee_core::protocol::ledger::types::{
 use loro_e2ee::loro_e2ee_core::{GroupId, ProtocolProfile};
 use loro_e2ee::{
     CustodyContainer, CustodyScope, E2eeBackend, E2eeRuntime, E2eeRuntimeConfig, GroupLocalState,
-    LedgerCheckpointPayload, RuntimeError, SimControlCloud, UpgradeHalt, WipeReason,
+    LedgerCheckpointPayload, RuntimeError, SimControlCloud, StoreError, UpgradeHalt, WipeReason,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -43,32 +43,6 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use tokio::sync::Mutex as AsyncMutex;
 
 const DESKTOP_CREATIONS_FILE: &str = "e2ee_desktop_creations.json";
-
-/// No-op keyring/wiper used when Desktop personal E2EE custody shares a process with an
-/// embedded machine daemon that owns `LoroEngineHub`'s namespace keyrings exclusively.
-pub(super) struct DetachedKeyringSync;
-
-#[async_trait::async_trait]
-impl loro_e2ee::KeyringSync for DetachedKeyringSync {
-    async fn apply(
-        &self,
-        _namespace: &str,
-        _state: &loro_e2ee::NamespaceKeyringState,
-    ) -> Result<(), loro_e2ee::KeyringError> {
-        Ok(())
-    }
-
-    async fn clear(&self, _namespace: &str) -> Result<(), loro_e2ee::KeyringError> {
-        Ok(())
-    }
-}
-
-#[async_trait::async_trait]
-impl loro_e2ee::NamespaceWiper for DetachedKeyringSync {
-    async fn drop_namespace(&self, _namespace: &str) -> Result<(), loro_e2ee::RuntimeError> {
-        Ok(())
-    }
-}
 const DESKTOP_RECORDS_DIR: &str = "e2ee_ledger_records";
 const MAX_HISTORY_PAGE_RECORDS: usize = 512;
 const MAX_RECORD_HEX_CHARS: usize = 16_384;
@@ -296,13 +270,7 @@ impl LoroE2eeRuntimeEngine {
         workspace_id: &WorkspaceId,
         group_id: Option<GroupId>,
     ) -> PortResult<Arc<E2eeRuntime>> {
-        super::lifecycle::resolve_runtime_for_command_with_keyring(
-            self,
-            workspace_id,
-            group_id,
-            true,
-        )
-        .await
+        super::lifecycle::resolve_runtime_for_command(self, workspace_id, group_id).await
     }
 
     pub(super) fn desktop_creation_lock(&self, key: &str) -> Arc<AsyncMutex<()>> {
@@ -536,6 +504,7 @@ impl LoroE2eeRuntimeEngine {
             AccountResolution::Confirmed(current) => {
                 if container.user_id != Self::account_user_id_bytes(current) {
                     self.desktop_readers.write().remove(workspace_id);
+                    self.open_key_rounds.cancel_workspace(workspace_id);
                     return Err(PortError::new(
                         PortErrorKind::NotFound,
                         "e2ee_missing-binding",
@@ -875,7 +844,7 @@ impl LoroE2eeRuntimeEngine {
             Arc::clone(&setup_cloud) as Arc<dyn E2eeBackend>,
             Arc::clone(&self.store),
             Arc::new(self.kek_adapter(&temp_ws, "lody-host-kek")),
-            self.active_keyring_sync(),
+            Arc::new(loro_e2ee::DirectKeyringSync::new()),
         );
         let rt_temp = Arc::new(E2eeRuntime::new(setup_cfg));
         let user_bytes = Self::account_user_id_bytes(&account_id);
@@ -1108,7 +1077,7 @@ impl LoroE2eeRuntimeEngine {
                 Arc::new(SimControlCloud::default()) as Arc<dyn E2eeBackend>,
                 Arc::clone(&self.store),
                 Arc::new(self.kek_adapter(&temp_ws, "lody-host-kek")),
-                self.active_keyring_sync(),
+                Arc::new(loro_e2ee::DirectKeyringSync::new()),
             );
             let rt_temp = E2eeRuntime::for_group(temp_cfg, gid);
             Box::pin(rt_temp.unlock())
@@ -1307,15 +1276,18 @@ impl LoroE2eeRuntimeEngine {
             .write()
             .entry(workspace_id.clone())
             .or_default()
-            .insert(reader_owner.clone(), reader_account);
+            .insert(reader_owner.clone(), reader_account.clone());
 
-        self.build_desktop_runtime_status(
-            workspace_id,
-            Some(reader_owner),
-            expected_account,
-            Some(&acct_res),
-        )
-        .await
+        let status = self
+            .build_desktop_runtime_status(
+                workspace_id,
+                Some(reader_owner),
+                expected_account,
+                Some(&acct_res),
+            )
+            .await?;
+        self.maybe_spawn_open_key_round(workspace_id, reader_account.as_deref(), &status);
+        Ok(status)
     }
 
     pub(super) async fn handle_desktop_close(
@@ -1342,9 +1314,14 @@ impl LoroE2eeRuntimeEngine {
             }
             if entries.is_empty() {
                 readers_map.remove(workspace_id);
+                drop(readers_map);
+                self.open_key_rounds.cancel_workspace(workspace_id);
+            } else {
+                drop(readers_map);
             }
+        } else {
+            drop(readers_map);
         }
-        drop(readers_map);
 
         Ok(json!({ "workspaceId": workspace_id.0, "closed": true }))
     }
@@ -1370,6 +1347,7 @@ impl LoroE2eeRuntimeEngine {
                 let matched = !entries.is_empty();
                 if !matched {
                     readers_map.remove(workspace_id);
+                    self.open_key_rounds.cancel_workspace(workspace_id);
                 }
                 matched
             } else {
@@ -1550,7 +1528,7 @@ impl LoroE2eeRuntimeEngine {
     ) -> PortResult<Value> {
         validate_workspace_id(&workspace_id.0)?;
         let ws_lock = self.desktop_workspace_lock(workspace_id);
-        let _ws_guard = ws_lock.lock().await;
+        let ws_guard = ws_lock.lock().await;
         let page = payload.get("page").unwrap_or(payload);
         let page_ws = require_str(page, "workspaceId")
             .map_err(|_| PortError::new(PortErrorKind::InvalidInput, "e2ee_invalid-input"))?;
@@ -1797,11 +1775,28 @@ impl LoroE2eeRuntimeEngine {
         stored.ledger_checkpoint_cbor = next_ckpt
             .encode()
             .map_err(|e| map_desktop_runtime_err(&e))?;
-        let _rev = self
+        // Records an older version could not read are verified now.
+        stored.safety_flags.upgrade_halts.retain(|halt| {
+            !new_view.has_verified_tip(LedgerTip {
+                head: halt.head,
+                length: halt.position + 1,
+            })
+        });
+        stored.upgrade_required = !stored.safety_flags.upgrade_halts.is_empty();
+        match self
             .store
             .save_atomic(&scope, Some(expected_rev), &stored)
             .await
-            .map_err(|e| PortError::new(PortErrorKind::Internal, e.to_string()))?;
+        {
+            Ok(_rev) => {}
+            // A background key round synced the ledger meanwhile: apply the page to what it saved.
+            Err(StoreError::Conflict { .. }) => {
+                drop(ws_guard);
+                return Box::pin(self.handle_desktop_ingest_ledger_records(workspace_id, payload))
+                    .await;
+            }
+            Err(e) => return Err(PortError::new(PortErrorKind::Internal, e.to_string())),
+        }
 
         for (pos, rec_hex, _) in raw_records {
             known_records.insert(pos, rec_hex);
@@ -1885,6 +1880,7 @@ impl LoroE2eeRuntimeEngine {
                 self.handle_desktop_content_streams_token(workspace_id, payload)
                     .await
             }
+            "desktop_private" => Box::pin(self.desktop_private(workspace_id, payload)).await,
             "desktop_seal" => self.handle_desktop_seal(workspace_id, payload).await,
             "desktop_open_content" => {
                 self.handle_desktop_open_content(workspace_id, payload)

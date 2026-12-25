@@ -463,4 +463,85 @@ describe('SessionHeaderMenu', () => {
     await act(async () => menuItem('Share as image').click());
     expect(exported).toBe(true);
   });
+
+  it('shows Move to Section submenu, disables only the active section, and hides it when archived', async () => {
+    const onMove = vi.fn();
+    const onCreate = vi.fn();
+    const makeMenu = (currentSectionId: string | null | undefined) => ({
+      sections: [
+        { id: null, name: 'Pinned' },
+        { id: 'ops', name: 'Ops' },
+      ],
+      currentSectionId,
+      onMove,
+      onCreate,
+      labels: { moveToSection: 'Move to Section', newSection: 'New Section…' },
+    });
+
+    await act(async () =>
+      root?.render(
+        <SessionHeaderMenu
+          session={session}
+          pinSectionMenu={makeMenu(undefined)}
+          pinSectionTargetId="root-session"
+          t={translate}
+        />
+      )
+    );
+    await openMenu();
+    await act(async () => menuItem('Move to Section').click());
+    expect(menuItem('Pinned').getAttribute('aria-disabled')).not.toBe('true');
+    expect(menuItem('Ops').getAttribute('aria-disabled')).not.toBe('true');
+    await act(async () => menuItem('Ops').click());
+    expect(onMove).toHaveBeenCalledWith('root-session', 'ops');
+
+    await act(async () =>
+      root?.render(
+        <SessionHeaderMenu
+          session={session}
+          pinSectionMenu={makeMenu(null)}
+          pinSectionTargetId="root-session"
+          t={translate}
+        />
+      )
+    );
+    await openMenu();
+    await act(async () => menuItem('Move to Section').click());
+    expect(menuItem('Pinned').getAttribute('aria-disabled')).toBe('true');
+    expect(menuItem('Ops').getAttribute('aria-disabled')).not.toBe('true');
+    await act(async () => menuItem('New Section…').click());
+    expect(onCreate).toHaveBeenCalledWith('root-session');
+
+    await act(async () =>
+      root?.render(
+        <SessionHeaderMenu
+          session={session}
+          pinSectionMenu={makeMenu('ops')}
+          pinSectionTargetId="root-session"
+          t={translate}
+        />
+      )
+    );
+    await openMenu();
+    await act(async () => menuItem('Move to Section').click());
+    expect(menuItem('Pinned').getAttribute('aria-disabled')).not.toBe('true');
+    expect(menuItem('Ops').getAttribute('aria-disabled')).toBe('true');
+    await act(async () => {
+      document.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true }));
+      await vi.advanceTimersByTimeAsync(40);
+    });
+
+    await act(async () =>
+      root?.render(
+        <SessionHeaderMenu
+          session={{ ...session, isArchived: true }}
+          pinSectionMenu={makeMenu(undefined)}
+          pinSectionTargetId="root-session"
+          t={translate}
+        />
+      )
+    );
+    await openMenu();
+    expect(document.querySelector('[role="menu"]')?.textContent).not.toContain('Move to Section');
+  });
 });

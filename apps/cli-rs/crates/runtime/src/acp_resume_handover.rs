@@ -251,15 +251,9 @@ async fn read_replay_entries(
     let dp = Arc::clone(data_plane);
     let ws = workspace_id.clone();
     let sid = session_id.to_string();
-    tokio::task::spawn_blocking(move || {
-        if is_roost {
-            dp.roost_read_raw_entries(&ws, &sid)
-        } else {
-            dp.read_loro_session_history_entries(&ws, &sid)
-        }
-    })
-    .await
-    .map_err(|e| PortError::new(lody_ports::PortErrorKind::Internal, format!("{e}")))?
+    tokio::task::spawn_blocking(move || dp.read_history_entries(&ws, &sid, is_roost))
+        .await
+        .map_err(|e| PortError::new(lody_ports::PortErrorKind::Internal, format!("{e}")))?
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -611,32 +605,61 @@ pub(crate) async fn spawn_or_resume_acp_agent(
         None
     };
 
+    let session_config = {
+        let resolver = crate::project_group::additional_directories_resolver(
+            req.deps,
+            &sink.data_plane,
+            req.workspace_id,
+            req.session_id,
+            req.cwd,
+        );
+        match (req.session_config.clone(), resolver) {
+            (Some(mut cfg), Some(resolver)) => {
+                cfg.resolve_additional_directories = Some(resolver);
+                Some(cfg)
+            }
+            (None, Some(resolver)) => Some(lody_ports::AcpSessionStartupConfig {
+                resolve_additional_directories: Some(resolver),
+                ..Default::default()
+            }),
+            (cfg, None) => cfg,
+        }
+    };
+
     let first_attempt = match pending_fork {
         Some(fork) => {
             crate::session_fork::launch_pending_fork_port(
                 Arc::clone(req.deps),
                 req.cfg.clone(),
+                req.managed_profile.cloned(),
                 req.cwd.to_path_buf(),
                 mcp_mounts.clone(),
                 fork,
-                req.session_config.clone(),
+                session_config.clone(),
                 acp_sink,
                 req.gitlab_config_entries.to_vec(),
+                req.git_identity_patch.clone(),
+                req.github_cred_launch.cloned(),
             )
             .await
         }
         None => {
-            launch_loro_acp_session_port_with_policy(
-                Arc::clone(req.deps),
-                req.cfg.clone(),
-                req.cwd.to_path_buf(),
-                mcp_mounts.clone(),
-                resume_owned.clone(),
-                req.session_config.clone(),
-                acp_sink,
-                !switching_agent && resume_owned.is_some(),
-                req.gitlab_config_entries.to_vec(),
-            )
+            crate::turn_robustness::retry_transient_start(turn_cancel, req.shutdown_token, || {
+                launch_loro_acp_session_port_with_policy(
+                    Arc::clone(req.deps),
+                    req.cfg.clone(),
+                    req.managed_profile.cloned(),
+                    req.cwd.to_path_buf(),
+                    mcp_mounts.clone(),
+                    resume_owned.clone(),
+                    session_config.clone(),
+                    Arc::clone(&acp_sink),
+                    !switching_agent && resume_owned.is_some(),
+                    req.gitlab_config_entries.to_vec(),
+                    req.git_identity_patch.clone(),
+                    req.github_cred_launch.cloned(),
+                )
+            })
             .await
         }
     };
@@ -684,6 +707,7 @@ pub(crate) async fn spawn_or_resume_acp_agent(
                         &format!("session-restore-failed-{trigger_turn_id}"),
                         "session_restore_failed",
                         CONTEXT_FREE_RESTORE_MESSAGE,
+                        None,
                     )
                     .await;
                     return Err(CONTEXT_FREE_RESTORE_MESSAGE.to_string());
@@ -701,13 +725,16 @@ pub(crate) async fn spawn_or_resume_acp_agent(
             let fresh_port = launch_loro_acp_session_port_with_policy(
                 Arc::clone(req.deps),
                 req.cfg.clone(),
+                req.managed_profile.cloned(),
                 req.cwd.to_path_buf(),
                 mcp_mounts,
                 None,
-                req.session_config.clone(),
+                session_config,
                 fresh_sink,
                 false,
                 req.gitlab_config_entries.to_vec(),
+                req.git_identity_patch.clone(),
+                req.github_cred_launch.cloned(),
             )
             .await
             .map_err(|fallback_err| fallback_err.message().to_string())?;
@@ -742,6 +769,7 @@ pub(crate) async fn spawn_or_resume_acp_agent(
                     &format!("acp-auth-required-{trigger_turn_id}"),
                     "acp_auth_required",
                     err.message(),
+                    err.acp_failure(),
                 )
                 .await;
             }
@@ -761,14 +789,18 @@ pub(crate) struct PrepareAgentSpawnArgs {
     pub workspace_id: WorkspaceId,
     pub session_id: String,
     pub cfg: lody_ports::AgentConfigRecord,
+    pub managed_profile: Option<crate::managed_profile::ResolvedManagedProfile>,
     pub meta: LoroMetaSessionInfo,
     pub turn_id: String,
     pub switching_agent: bool,
     pub cwd: PathBuf,
     pub fingerprint: String,
     pub external_mcp_mounts: Vec<McpServerMount>,
+    pub mcp_relay_leases: Vec<Arc<dyn std::any::Any + Send + Sync>>,
     pub mcp_selection_digest: String,
     pub gitlab_config_entries: Vec<(String, String)>,
+    pub git_identity_patch: crate::git_identity::GitIdentityEnvPatch,
+    pub github_cred_launch: Option<crate::gh_shim::GithubSessionEnvLaunch>,
     pub session_config: Option<lody_ports::AcpSessionStartupConfig>,
     pub generation: Generation,
     pub slot: Arc<Mutex<SessionSlot>>,
@@ -800,11 +832,19 @@ pub(crate) async fn run_cancellable_prepare_agent_spawn(
                 workspace_id: &args.workspace_id,
                 session_id: &args.session_id,
                 cfg: &args.cfg,
+                managed_profile: args.managed_profile.as_ref(),
                 cwd: &args.cwd,
                 fingerprint: &args.fingerprint,
                 external_mcp_mounts: &args.external_mcp_mounts,
+                mcp_relay_leases: args.mcp_relay_leases,
                 mcp_selection_digest: &args.mcp_selection_digest,
                 gitlab_config_entries: &args.gitlab_config_entries,
+                git_identity_patch: &args.git_identity_patch,
+                github_cred_launch: args.github_cred_launch.as_ref(),
+                credential_owner_user_id: args
+                    .github_cred_launch
+                    .as_ref()
+                    .and_then(|g| g.bound_owner_user_id.as_deref()),
                 resume_session_id: resume_owned.as_deref(),
                 session_config: args.session_config.clone(),
                 generation: args.generation,

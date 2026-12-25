@@ -58,6 +58,36 @@ pub enum E2eeConvexEndpoint {
     E2eeWorkspacesDeleteWorkspace {
         workspace_id: String,
     },
+    PrivateRead {
+        workspace_id: String,
+        credential: Zeroizing<String>,
+        args: Value,
+    },
+    PrivatePut {
+        workspace_id: String,
+        credential: Zeroizing<String>,
+        args: Value,
+    },
+    PrivateDirectory {
+        workspace_id: String,
+        credential: Zeroizing<String>,
+        args: Value,
+    },
+    PrivatePolicy {
+        workspace_id: String,
+        credential: Zeroizing<String>,
+        args: Value,
+    },
+    PrivateChange {
+        workspace_id: String,
+        credential: Zeroizing<String>,
+        args: Value,
+    },
+    PrivateRelease {
+        workspace_id: String,
+        credential: Zeroizing<String>,
+        args: Value,
+    },
     E2eeContentStreamsToken {
         workspace_id: String,
         credential: Zeroizing<String>,
@@ -168,6 +198,12 @@ pub enum E2eeConvexEndpoint {
         credential: Zeroizing<String>,
         epoch: u32,
     },
+    /// Per-slot status query matching `packages/cloud-api/src/e2ee-device.ts` (`e2eeMailbox:batchStatus`).
+    E2eeMailboxSlotStatuses {
+        workspace_id: String,
+        credential: Zeroizing<String>,
+        slots: Vec<Value>,
+    },
     E2eeMachineSharingReadHead {
         workspace_id: String,
         credential: Zeroizing<String>,
@@ -253,6 +289,12 @@ impl E2eeConvexEndpoint {
     /// Returns the statically-bound Convex HTTP verb for this endpoint.
     pub const fn kind(&self) -> ConvexMethodKind {
         match self {
+            Self::PrivateRead { .. } => ConvexMethodKind::Query,
+            Self::PrivatePut { .. } => ConvexMethodKind::Mutation,
+            Self::PrivateDirectory { .. } => ConvexMethodKind::Query,
+            Self::PrivatePolicy { .. } => ConvexMethodKind::Query,
+            Self::PrivateChange { .. } => ConvexMethodKind::Mutation,
+            Self::PrivateRelease { .. } => ConvexMethodKind::Mutation,
             Self::E2eeWorkspacesDescribe { .. }
             | Self::E2eeMachinePairingInspect { .. }
             | Self::E2eeAutomaticPairingPending { .. }
@@ -265,6 +307,7 @@ impl E2eeConvexEndpoint {
             | Self::E2eeMembersRead { .. }
             | Self::E2eeMailboxFetch { .. }
             | Self::E2eeMailboxBatchStatus { .. }
+            | Self::E2eeMailboxSlotStatuses { .. }
             | Self::E2eeRecoveryVaultReadEntry { .. }
             | Self::E2eeRecoveryVaultReadIndex { .. }
             | Self::E2eeRecoveryVaultHasAccountVault
@@ -308,6 +351,12 @@ impl E2eeConvexEndpoint {
             Self::E2eeWorkspacesAppendRecord { .. } => "e2eeWorkspaces:appendRecord",
             Self::E2eeWorkspacesHistory { .. } => "e2eeWorkspaces:history",
             Self::E2eeWorkspacesDeleteWorkspace { .. } => "e2eeWorkspaces:deleteWorkspace",
+            Self::PrivateRead { .. } => "e2eePrivateKeys:read",
+            Self::PrivatePut { .. } => "e2eePrivateKeys:put",
+            Self::PrivateDirectory { .. } => "e2eePrivateKeys:directory",
+            Self::PrivatePolicy { .. } => "e2eePrivateKeys:policy",
+            Self::PrivateChange { .. } => "e2eePrivateKeys:change",
+            Self::PrivateRelease { .. } => "e2eePrivateKeys:release",
             Self::E2eeContentStreamsToken { .. } => "e2eeContent:contentStreamsToken",
             Self::E2eeMachinePairingBegin { .. } => "e2eeMachinePairing:begin",
             Self::E2eeMachinePairingInspect { .. } => "e2eeMachinePairing:inspect",
@@ -332,7 +381,9 @@ impl E2eeConvexEndpoint {
             Self::E2eeMembersRetire { .. } => "e2eeMembers:retire",
             Self::E2eeMailboxPut { .. } => "e2eeMailbox:put",
             Self::E2eeMailboxFetch { .. } => "e2eeMailbox:fetch",
-            Self::E2eeMailboxBatchStatus { .. } => "e2eeMailbox:batchStatus",
+            Self::E2eeMailboxBatchStatus { .. } | Self::E2eeMailboxSlotStatuses { .. } => {
+                "e2eeMailbox:batchStatus"
+            }
             Self::E2eeMachineSharingReadHead { .. } => "e2eeMachineSharing:readHead",
             Self::E2eeMachineSharingReadVersion { .. } => "e2eeMachineSharing:readVersion",
             Self::E2eeMachineSharingCommit { .. } => "e2eeMachineSharing:commit",
@@ -367,6 +418,12 @@ impl E2eeConvexEndpoint {
             | Self::E2eeWorkspacesAppendRecord { workspace_id, .. }
             | Self::E2eeWorkspacesHistory { workspace_id, .. }
             | Self::E2eeWorkspacesDeleteWorkspace { workspace_id }
+            | Self::PrivateRead { workspace_id, .. }
+            | Self::PrivatePut { workspace_id, .. }
+            | Self::PrivateDirectory { workspace_id, .. }
+            | Self::PrivatePolicy { workspace_id, .. }
+            | Self::PrivateChange { workspace_id, .. }
+            | Self::PrivateRelease { workspace_id, .. }
             | Self::E2eeContentStreamsToken { workspace_id, .. }
             | Self::E2eeMachinePairingBegin { workspace_id, .. }
             | Self::E2eeMachinePairingInspect { workspace_id, .. }
@@ -384,6 +441,7 @@ impl E2eeConvexEndpoint {
             | Self::E2eeMailboxPut { workspace_id, .. }
             | Self::E2eeMailboxFetch { workspace_id, .. }
             | Self::E2eeMailboxBatchStatus { workspace_id, .. }
+            | Self::E2eeMailboxSlotStatuses { workspace_id, .. }
             | Self::E2eeMachineSharingReadHead { workspace_id, .. }
             | Self::E2eeMachineSharingReadVersion { workspace_id, .. }
             | Self::E2eeMachineSharingCommit { workspace_id, .. } => Some(workspace_id.as_str()),
@@ -475,6 +533,40 @@ impl E2eeConvexEndpoint {
             }
             Self::E2eeWorkspacesDeleteWorkspace { workspace_id } => {
                 json!({ "workspaceId": workspace_id })
+            }
+            Self::PrivateRead {
+                workspace_id,
+                credential,
+                mut args,
+            }
+            | Self::PrivatePut {
+                workspace_id,
+                credential,
+                mut args,
+            }
+            | Self::PrivateDirectory {
+                workspace_id,
+                credential,
+                mut args,
+            }
+            | Self::PrivatePolicy {
+                workspace_id,
+                credential,
+                mut args,
+            }
+            | Self::PrivateChange {
+                workspace_id,
+                credential,
+                mut args,
+            }
+            | Self::PrivateRelease {
+                workspace_id,
+                credential,
+                mut args,
+            } => {
+                args["workspaceId"] = json!(workspace_id);
+                args["credential"] = json!(credential.as_str());
+                args
             }
             Self::E2eeContentStreamsToken {
                 workspace_id,
@@ -687,6 +779,15 @@ impl E2eeConvexEndpoint {
                 "workspaceId": workspace_id,
                 "credential": credential.as_str(),
                 "epoch": epoch,
+            }),
+            Self::E2eeMailboxSlotStatuses {
+                workspace_id,
+                credential,
+                slots,
+            } => json!({
+                "workspaceId": workspace_id,
+                "credential": credential.as_str(),
+                "slots": slots,
             }),
             Self::E2eeMachineSharingReadHead {
                 workspace_id,

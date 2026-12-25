@@ -1,5 +1,17 @@
+import { createStore } from 'jotai';
+import {
+  getLodySessionPresenceKey,
+  getSessionRoomId,
+  type LodyPresenceInstanceId,
+  type MachineId,
+  type SessionId,
+  type SessionMeta,
+} from '@lody/shared';
 import { describe, expect, it } from 'vitest';
 
+import { docMetaCacheReadyAtom, sessionMetaCacheAtom } from '../src/atoms/doc-meta';
+import { createHomeNowInputAtom } from '../src/atoms/home-now';
+import { lodyPresenceNowMsAtom, lodyPresenceStatesAtom } from '../src/atoms/presence';
 import {
   HOME_NOW_RECENT_MS,
   HOME_NOW_ROW_HORIZON_MS,
@@ -85,50 +97,139 @@ describe('why a session is on the page', () => {
   });
 });
 
-describe('a settled session whose pull request is still open', () => {
-  it('asks the person to land it, whether open or queued, however long ago it settled', () => {
-    const old = NOW - 30 * 24 * 60 * MINUTE;
-    expect(homeNowReason(row('a', { settled: true, pr: pr('open', 'pending') }), NOW)).toBe(
-      'awaitingMerge'
-    );
-    expect(homeNowReason(row('a', { settled: true, pr: pr('queued', 'pass') }), NOW)).toBe(
-      'awaitingMerge'
-    );
-    expect(homeNowReason(row('a', { settled: true, pr: pr('open', 'pass', true) }), NOW)).toBe(
-      'awaitingMerge'
-    );
-    expect(
-      homeNowReason(row('a', { settled: true, lastAt: old, pr: pr('open', 'pending') }), NOW)
-    ).toBe('awaitingMerge');
-    expect(buildHomeNow({ rows: [row('a', { settled: true, pr: pr('open') })] }, NOW).attention.items)
-      .toMatchObject([{ id: 'a', reason: 'awaitingMerge', prNumber: 812 }]);
+describe('settled sessions', () => {
+  it('stays off the board across PR, unread, and recent states', () => {
+    const settledRows = [
+      row('open', { settled: true, pr: pr('open', 'pending') }),
+      row('queued', { settled: true, pr: pr('queued', 'pass') }),
+      row('ready', { settled: true, pr: pr('open', 'pass', true) }),
+      row('ci', { settled: true, pr: pr('open', 'fail') }),
+      row('draft', { settled: true, pr: pr('draft', 'pass') }),
+      row('merged', { settled: true, pr: pr('merged', 'pass') }),
+      row('closed', { settled: true, pr: pr('closed') }),
+      row('unread', { settled: true, unread: true }),
+      row('recent', { settled: true, lastAt: NOW - MINUTE }),
+    ];
+
+    for (const item of settledRows) {
+      expect(homeNowReason(item, NOW)).toBeNull();
+      expect(homeNowCarriesRow(item, NOW)).toBe(false);
+    }
+
+    const model = buildHomeNow({ rows: settledRows }, NOW);
+    expect(model.attention.total).toBe(0);
+    expect(model.running.total).toBe(0);
+    expect(model.finished.total).toBe(0);
+    expect(model.next.total).toBe(0);
   });
 
-  it('is carried past the horizon that drops other quiet sessions', () => {
+  it('still surfaces a settled session while an agent is running or waiting on the person', () => {
     const old = NOW - HOME_NOW_ROW_HORIZON_MS - 1;
-    expect(homeNowCarriesRow(row('a', { lastAt: old, settled: true, pr: pr('open') }), NOW)).toBe(
-      true
-    );
-    expect(homeNowCarriesRow(row('a', { lastAt: old, settled: true, pr: pr('queued') }), NOW)).toBe(
-      true
-    );
-    expect(homeNowCarriesRow(row('a', { lastAt: old, pr: pr('open') }), NOW)).toBe(false);
-    expect(homeNowCarriesRow(row('a', { lastAt: old, settled: true, pr: pr('merged') }), NOW)).toBe(
-      false
-    );
-    expect(homeNowCarriesRow(row('a', { lastAt: old, working: true }), NOW)).toBe(true);
-    expect(homeNowCarriesRow(row('a', { lastAt: NOW - HOME_NOW_ROW_HORIZON_MS }), NOW)).toBe(true);
+    const running = row('run', { settled: true, working: true, lastAt: old, pr: pr('open') });
+    const waiting = row('wait', { settled: true, waiting: true, lastAt: old, pr: pr('open') });
+
+    expect(homeNowCarriesRow(running, NOW)).toBe(true);
+    expect(homeNowCarriesRow(waiting, NOW)).toBe(true);
+    expect(homeNowReason(running, NOW)).toBe('working');
+    expect(homeNowReason(waiting, NOW)).toBe('waiting');
   });
 
-  it('keeps the more specific reason when there is one, and says nothing once the PR is done', () => {
-    expect(homeNowReason(row('a', { settled: true, pr: pr('open', 'fail') }), NOW)).toBe('ciFailed');
-    expect(homeNowReason(row('a', { settled: true, working: true, pr: pr('open') }), NOW)).toBe(
-      'working'
+  it('keeps non-settled rows within the horizon', () => {
+    const old = NOW - HOME_NOW_ROW_HORIZON_MS - 1;
+    expect(homeNowCarriesRow(row('old-open', { lastAt: old, pr: pr('open') }), NOW)).toBe(false);
+    expect(homeNowCarriesRow(row('edge', { lastAt: NOW - HOME_NOW_ROW_HORIZON_MS }), NOW)).toBe(
+      true
     );
-    expect(homeNowReason(row('a', { settled: true, pr: pr('draft') }), NOW)).toBe('draft');
-    expect(homeNowReason(row('a', { settled: true, pr: pr('merged') }), NOW)).toBeNull();
-    expect(homeNowReason(row('a', { settled: true, pr: pr('closed') }), NOW)).toBeNull();
-    expect(homeNowReason(row('a', { pr: pr('open', 'pending') }), NOW)).toBe('openPr');
+    expect(homeNowReason(row('open', { pr: pr('open', 'pending') }), NOW)).toBe('openPr');
+  });
+});
+
+describe('createHomeNowInputAtom', () => {
+  const userId = 'user-1';
+  const machineId = 'machine-1' as MachineId;
+  const instanceId = 'instance-1' as LodyPresenceInstanceId;
+
+  function sessionMeta(id: string, overrides: Partial<SessionMeta> = {}): SessionMeta {
+    return {
+      id: id as SessionId,
+      title: id,
+      machineId,
+      createdAt: new Date(NOW - 60 * MINUTE).toISOString(),
+      lastMessageAt: NOW - 10 * MINUTE,
+      userId,
+      status: { type: 'idle' },
+      cliType: 'builtin',
+      agentType: 'claude',
+      ...overrides,
+    };
+  }
+
+  it('excludes settled sessions from home now unless live or reactivated by a newer message', () => {
+    const store = createStore();
+    store.set(docMetaCacheReadyAtom, true);
+    store.set(lodyPresenceNowMsAtom, NOW);
+
+    const settledOpenPr = sessionMeta('settled-pr', {
+      settledAt: NOW - 5 * MINUTE,
+      pullRequests: [
+        {
+          url: 'https://github.com/LodyAI/Lody/pull/35795',
+          number: 35795,
+          status: 'open',
+          associatedAt: NOW - 20 * MINUTE,
+        },
+      ],
+      pullRequestState: {
+        'https://github.com/LodyAI/Lody/pull/35795': { c: 'f', u: NOW - 15 * MINUTE },
+      },
+    });
+    const settledRecent = sessionMeta('settled-recent', {
+      settledAt: NOW - 5 * MINUTE,
+    });
+    const settledRunning = sessionMeta('settled-running', {
+      settledAt: NOW - 5 * MINUTE,
+    });
+    const settledWaiting = sessionMeta('settled-waiting', {
+      settledAt: NOW - 5 * MINUTE,
+    });
+    const reopenedByNewMessage = sessionMeta('reopened', {
+      settledAt: NOW - 15 * MINUTE,
+      lastMessageAt: NOW - 5 * MINUTE,
+    });
+
+    store.set(sessionMetaCacheAtom, {
+      [getSessionRoomId(settledOpenPr.id)]: settledOpenPr,
+      [getSessionRoomId(settledRecent.id)]: settledRecent,
+      [getSessionRoomId(settledRunning.id)]: settledRunning,
+      [getSessionRoomId(settledWaiting.id)]: settledWaiting,
+      [getSessionRoomId(reopenedByNewMessage.id)]: reopenedByNewMessage,
+    });
+    store.set(lodyPresenceStatesAtom, {
+      [getLodySessionPresenceKey(settledRunning.id, instanceId)]: {
+        kind: 'session',
+        sessionId: settledRunning.id,
+        machineId,
+        instanceId,
+        status: { type: 'running' },
+        updatedAt: NOW,
+      },
+      [getLodySessionPresenceKey(settledWaiting.id, instanceId)]: {
+        kind: 'session',
+        sessionId: settledWaiting.id,
+        machineId,
+        instanceId,
+        status: { type: 'requestPermission', permissionId: 'perm-1' },
+        updatedAt: NOW,
+      },
+    });
+
+    const input = store.get(createHomeNowInputAtom(userId));
+    const model = buildHomeNow(input, NOW);
+
+    expect(ids(model.attention)).toEqual(['settled-waiting']);
+    expect(ids(model.running)).toEqual(['settled-running']);
+    expect(ids(model.finished)).toEqual(['reopened']);
+    expect(ids(model.next)).toEqual([]);
   });
 });
 

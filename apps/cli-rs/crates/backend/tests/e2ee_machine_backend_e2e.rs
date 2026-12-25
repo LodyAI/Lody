@@ -138,6 +138,25 @@ async fn handle_convex_rpc(
     };
 
     let (status, json_body) = match (kind.as_str(), path.as_str()) {
+        ("query", "e2eePrivateKeys:read") => {
+            let v: Value = serde_json::from_str(include_str!(
+                "../../../../../packages/e2ee-core/test/private-session-vector.json"
+            ))
+            .unwrap();
+            if !check_access(&args) {
+                convex_err(
+                    StatusCode::UNAUTHORIZED,
+                    "e2ee_unauthorized",
+                    "unauthorized",
+                )
+            } else if args["membershipId"] != v["scope"]["member"] {
+                convex_ok(Value::Null)
+            } else {
+                convex_ok(
+                    json!({"version":v["scope"]["version"],"delivery":{"sender":v["sender"],"frameHex":v["envelope"]}}),
+                )
+            }
+        }
         ("query", "deviceAuth:listMyWorkspacesForCliToken") => {
             if args.get("token").and_then(Value::as_str) != Some(&guard.expected_cli_token) {
                 convex_ok(json!({ "valid": false, "userId": null, "workspaces": [] }))
@@ -783,6 +802,32 @@ async fn e2ee_machine_pairing_sharing_and_attachment_routes_align_with_ts_wire_c
     let access_dbg = format!("{access:?}");
     assert!(!access_dbg.contains(&cred_secret));
     assert!(access_dbg.contains("[REDACTED]"));
+
+    // A shared machine fetches one signed original by the session owner's
+    // membership. Missing and mismatched versions must remain distinguishable.
+    let original = client
+        .private_branch_original(&access, &[0xb1; 16], &[0x22; 16])
+        .await
+        .unwrap()
+        .unwrap();
+    let vector: Value = serde_json::from_str(include_str!(
+        "../../../../../packages/e2ee-core/test/private-session-vector.json"
+    ))
+    .unwrap();
+    assert_eq!(hex::encode(original), vector["envelope"]);
+    assert!(
+        client
+            .private_branch_original(&access, &[0x33; 16], &[0x22; 16])
+            .await
+            .unwrap()
+            .is_none()
+    );
+    assert!(
+        client
+            .private_branch_original(&access, &[0xb1; 16], &[0x44; 16])
+            .await
+            .is_err()
+    );
 
     // 1. Machine Pairing v2: begin (mutation) -> claim (POST) -> inspect (query) -> authorizeExisting (mutation) -> complete (mutation + fallback) -> bootstrap/workspaceEntitlement (query) -> cancel (mutation)
     let offer = RemoteMachineOfferV2::sign(

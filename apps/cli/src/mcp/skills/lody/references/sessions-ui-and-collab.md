@@ -18,7 +18,7 @@
 
 - **Message Queue & Steer** — Sending while a turn is running places messages in the session queue above the composer, where you can inspect, edit/replace, withdraw, or steer the active turn (`lody_session_queue` / `lody_session_chat`). Pressing Stop retains paused queue drafts rather than discarding them.
 - **Edit in a new tab** — When this option appears in the fork menu on your earlier plain-text prompt, it starts a tab after the preceding completed reply. Edit the draft and send it when ready. The original conversation keeps its later messages. Both tabs share the current files, so forking does not undo file changes.
-- **Share as image** — In versions with **PNG width**, enter a whole number of pixels to scale the copied or saved image. **Chat** and **Post** control line wrapping. Clear the width to use automatic sizing.
+- **Share as image** — Drag the **Canvas width** slider to adjust the **Chat** or **Post** layout. Text wraps automatically at the same font size. Copied and exported images match the preview.
 - **Quotes & Ask-Question notes** — Quote specific spans of earlier messages into a reply (requires target daemon `messageQuotes` support), and attach free-text notes when answering structured agent multiple-choice questions.
 - **Session Tabs** — Click `+` in the session tab bar to open child chats sharing the parent's machine, branch, worktree, and uncommitted files, or open file and diff tabs beside chat:
   - Drag tabs to reorder (persisted per browser); double-click a chat tab to rename.

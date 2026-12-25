@@ -1390,6 +1390,21 @@ async fn stdio_ndjson_duplex_and_binary_subprocess_roundtrip() {
     stdout.read_line(&mut buf).expect("read mcp resp");
     let mcp_resp: JsonRpcResponse = serde_json::from_str(buf.trim()).expect("parse mcp resp");
     assert!(mcp_resp.error.is_none());
+    let tools = mcp_resp.result.expect("mcp result")["tools"]
+        .as_array()
+        .expect("mcp tools array")
+        .clone();
+    let manage = tools
+        .iter()
+        .find(|t| t["name"] == "lody_session_manage")
+        .expect("lody_session_manage advertised");
+    assert!(
+        manage["description"]
+            .as_str()
+            .unwrap_or_default()
+            .contains("settle (only on explicit user request)"),
+        "app-server mcp/list-tools must gate settle on explicit user request"
+    );
 
     drop(stdin);
     let status = child.wait().expect("wait child");
@@ -2792,9 +2807,7 @@ async fn assembled_four_layer_agent_subsystem_toggle_and_t10_sorbet_gateway_e2e(
         encrypt_rpc_secret_v2,
     };
     use lody_engine::LoroEngineHub;
-    use lody_ports::{
-        DataPlaneDelta, DataPlaneRoom, DataPlaneSyncPort, MachineId, PortResult, UserId,
-    };
+    use lody_ports::{DataPlaneRoom, DataPlaneSyncPort, MachineId, PortResult, UserId};
     use lody_runtime::{
         E2eeLedgerDeviceRecord, E2eeWorkspaceTrustState, InMemoryE2eeWorkspaceTrust,
         sorbet_rpc_secret_context,
@@ -2980,7 +2993,7 @@ async fn assembled_four_layer_agent_subsystem_toggle_and_t10_sorbet_gateway_e2e(
 
     let workspace_id = WorkspaceId("ws-m1b-t10".to_string());
     let machine_id = MachineId("machine-m1b-1".to_string());
-    let hub = LoroEngineHub::in_memory(machine_id.clone());
+    let hub = LoroEngineHub::open_dir(dir.path(), machine_id.clone()).expect("open hub");
     let genesis = [0x11u8; 32];
     hub.configure_workspace_e2ee(&workspace_id, genesis, [0x09u8; 32], &[])
         .expect("configure workspace e2ee");
@@ -3449,31 +3462,27 @@ async fn assembled_four_layer_agent_subsystem_toggle_and_t10_sorbet_gateway_e2e(
     assert_eq!(file_resp.result.expect("res")["exists"], json!(true));
 
     // 8. Verify live T10 E2eeRemoteRpcGateway + rpc-secret v2 unseal inside AppServerState!
-    // Seed cfg-sorbet-1 directly into Machine Flock via `state.agent_subsystem.active_runtime()`.
-    let mut seed_flock =
-        flock::Flock::create(flock::FormatConfig::v1(), "seed-peer").expect("flock");
-    seed_flock
-        .put(
-            vec![json!("agentConfig"), json!("cfg-sorbet-1")],
+    // Save cfg-sorbet-1 into the encrypted workspace's private machine Agent store.
+    let saved_sorbet = hub
+        .control_machine_agents(
+            &workspace_id,
             json!({
-                "id": "cfg-sorbet-1",
-                "machineId": machine_id.0,
-                "cliType": "builtin",
-                "agentType": "sorbet",
-                "name": "Sorbet",
+                "action": "save",
+                "operationId": "00000000-0000-4000-8000-000000000901",
+                "expectedRevision": null,
+                "_now": 1_000,
+                "config": {
+                    "id": "cfg-sorbet-1",
+                    "machineId": machine_id.0,
+                    "cliType": "builtin",
+                    "agentType": "sorbet",
+                    "name": "Sorbet",
+                    "env": {},
+                },
             }),
-            None,
         )
-        .expect("put");
-    let bundle_val = serde_json::to_value(seed_flock.export_json(None, None, None)).expect("val");
-    hub.import_room_delta(
-        &workspace_id,
-        &DataPlaneRoom::FlockDoc {
-            flock_doc_id: format!("{}:mf:{}", workspace_id.0, machine_id.0),
-        },
-        DataPlaneDelta::FlockJson { bundle: bundle_val },
-    )
-    .expect("seed cfg-sorbet-1");
+        .expect("seed cfg-sorbet-1 in private store");
+    assert_eq!(saved_sorbet["ok"], json!(true), "{saved_sorbet}");
 
     let req_id = "req-m1b-sorbet-1";
     let method = "sorbet/providers-create";
@@ -5863,7 +5872,7 @@ async fn daemon_debug_snapshot_all_roles_and_redaction_e2e() {
 async fn lody_daemon_and_app_server_mutually_exclude_same_data_dir() {
     use lody_app::{AppCommand, AppQuery, AppResponse, ApplicationService, MachineId};
     use lody_app_server::lock::DataDirLock;
-    use lody_entry::{DaemonRunMetadata, send_unix_http, serve_local_daemon_with_remote_sync};
+    use lody_entry::{DaemonRunMetadata, LocalDaemonOptions, send_unix_http, serve_local_daemon};
 
     struct StubDaemonService {
         ready_tx: tokio::sync::watch::Sender<bool>,
@@ -5911,7 +5920,7 @@ async fn lody_daemon_and_app_server_mutually_exclude_same_data_dir() {
     let stub_svc1: Arc<dyn ApplicationService> = Arc::new(StubDaemonService {
         ready_tx: unused_tx,
     });
-    let daemon_err = serve_local_daemon_with_remote_sync(
+    let daemon_err = serve_local_daemon(
         dir.path(),
         home.path(),
         "lock-test",
@@ -5920,6 +5929,7 @@ async fn lody_daemon_and_app_server_mutually_exclude_same_data_dir() {
         stub_svc1,
         None,
         None,
+        LocalDaemonOptions::default(),
     )
     .await
     .expect_err("lody daemon must fail with Conflict when DataDirLock is held");
@@ -5932,7 +5942,7 @@ async fn lody_daemon_and_app_server_mutually_exclude_same_data_dir() {
     let dd = dir.path().to_path_buf();
     let hh = home.path().to_path_buf();
     let daemon_task = tokio::spawn(async move {
-        serve_local_daemon_with_remote_sync(
+        serve_local_daemon(
             &dd,
             &hh,
             "lock-test",
@@ -5941,6 +5951,7 @@ async fn lody_daemon_and_app_server_mutually_exclude_same_data_dir() {
             stub_svc2,
             None,
             None,
+            LocalDaemonOptions::default(),
         )
         .await
     });
@@ -7157,6 +7168,7 @@ async fn ui_client_authorizes_desktop_e2ee_lifecycle_actions_and_blocks_key_expo
         "desktop_ledger_view",
         "desktop_reset_identity",
         "desktop_content_streams_token",
+        "desktop_private",
         "desktop_seal",
         "desktop_open_content",
         "desktop_prepare_dispatch",

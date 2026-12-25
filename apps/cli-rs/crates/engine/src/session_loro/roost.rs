@@ -2,22 +2,20 @@ use super::{LoroEngineHub, map_v2_err, wire_to_value};
 use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD;
 use lody_ports::{PortError, PortErrorKind, PortResult, WorkspaceId};
-use loro_repo_engine::{
-    ClientRequest, LodyKeyringProtector, RepoError, RoomKey, RoomKind, RpcResult,
-};
+use loro_repo_engine::{ClientRequest, RepoError, RoomKey, RoomKind, RpcResult};
 use loro_repo_types::{
     RoostBatchWrite, RoostBatchWriteOp, RoostErrorKind, RoostParentRef, RoostPathSegment,
     RoostQuery,
 };
-use parking_lot::Mutex;
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use std::borrow::Cow;
 use std::collections::{BTreeMap, HashMap, HashSet};
-use std::sync::OnceLock;
 
 #[path = "roost_cas.rs"]
 mod roost_cas;
+#[path = "roost_copy.rs"]
+mod roost_copy;
 #[path = "roost_index.rs"]
 mod roost_index;
 #[path = "roost_repair.rs"]
@@ -31,12 +29,13 @@ pub(in crate::session_loro) use roost_cas::{
     retry_roost_locked_write, roost_promote_pending_apply_user_turn_locked,
     roost_update_entry_by_id_locked,
 };
+pub(crate) use roost_copy::roost_copy_history;
 pub(in crate::session_loro) use roost_repair::repair_roost_user_turn_status_if_matches;
 #[cfg(test)]
 pub(in crate::session_loro) use roost_repair::{
-    roost_test_append_cancel_state_with_seed, roost_test_create_turn_with_seed,
+    roost_test_append_cancel_state_with_owner, roost_test_create_turn_with_owner,
     roost_test_edit_turn_at_seq, roost_test_repair_with_after_read_hook,
-    roost_test_repair_with_conditional_write_override, roost_test_seed_legacy_raw_turn,
+    roost_test_repair_with_conditional_write_override,
 };
 pub(in crate::session_loro) use roost_tail::roost_replace_tail_locked;
 
@@ -49,8 +48,6 @@ pub(super) const ROOST_READ_PAGE_LIMIT: usize = 256;
 const MAX_STREAM_ID_BYTES: usize = 512;
 const MAX_IDENTITY_TEXT_BYTES: usize = 1024;
 const MAX_SUPERSESSION_TARGETS: usize = 4096;
-
-static OWNER_HEX_CACHE: OnceLock<Mutex<HashMap<String, String>>> = OnceLock::new();
 
 fn is_valid_space_id(id: &str) -> bool {
     let bytes = id.as_bytes();
@@ -101,108 +98,20 @@ pub(super) fn canonical_roost_room(
     Ok(RoomKey::new(RoomKind::RoostStream, stream_id))
 }
 
-pub(super) fn legacy_roost_room(session_id: &str) -> RoomKey {
-    RoomKey::new(RoomKind::RoostStream, format!("session-{session_id}"))
-}
-
-fn roost_room_has_turns(
-    hub: &LoroEngineHub,
-    workspace_id: &WorkspaceId,
-    room: &RoomKey,
-) -> PortResult<bool> {
-    let Some(snapshot) = roost_read_query(
-        hub,
-        workspace_id,
-        room,
-        RoostQuery::Headers {
-            before: None,
-            after: None,
-            limit: 1,
-        },
-    )?
-    else {
-        return Ok(false);
-    };
-    Ok(snapshot
-        .get("headers")
-        .and_then(Value::as_array)
-        .is_some_and(|arr| !arr.is_empty()))
-}
-
-fn roost_room_exists(
-    hub: &LoroEngineHub,
-    workspace_id: &WorkspaceId,
-    room: &RoomKey,
-) -> PortResult<bool> {
-    Ok(roost_read_query(hub, workspace_id, room, RoostQuery::Changes)?.is_some())
-}
-
-#[cfg(test)]
-pub(super) fn roost_test_room_exists(
-    hub: &LoroEngineHub,
-    workspace_id: &WorkspaceId,
-    room: &RoomKey,
-) -> PortResult<bool> {
-    roost_room_exists(hub, workspace_id, room)
-}
-
-/// Resolves the active `RoostStream` room without migrating or double-writing:
-/// 1. Prefer canonical `{workspaceId}:sh:{sessionId}` when it already has turns.
-/// 2. Fall back to legacy `session-{sessionId}` when legacy has turns (or exists
-///    while canonical does not), keeping pre-upgrade Rust history unified and
-///    preventing re-dispatch of already-completed queued turns.
-/// 3. Otherwise use canonical `{workspaceId}:sh:{sessionId}` for new sessions.
-pub(crate) fn resolve_roost_active_room(
-    hub: &LoroEngineHub,
-    workspace_id: &WorkspaceId,
-    session_id: &str,
-) -> PortResult<RoomKey> {
-    let canonical = canonical_roost_room(workspace_id, session_id)?;
-    if roost_room_has_turns(hub, workspace_id, &canonical)? {
-        return Ok(canonical);
-    }
-    let legacy = legacy_roost_room(session_id);
-    if roost_room_has_turns(hub, workspace_id, &legacy)?
-        || (!roost_room_exists(hub, workspace_id, &canonical)?
-            && roost_room_exists(hub, workspace_id, &legacy)?)
-    {
-        return Ok(legacy);
-    }
-    Ok(canonical)
-}
-
-fn derive_roost_owner_hex(writer_seed_b64: &str) -> PortResult<String> {
-    let cache = OWNER_HEX_CACHE.get_or_init(|| Mutex::new(HashMap::new()));
-    if let Some(cached) = cache.lock().get(writer_seed_b64) {
-        return Ok(cached.clone());
-    }
-    let raw = STANDARD.decode(writer_seed_b64).map_err(|e| {
+fn roost_owner_hex(owner_b64: &str) -> PortResult<String> {
+    let owner = STANDARD.decode(owner_b64).map_err(|e| {
         PortError::new(
             PortErrorKind::InvalidInput,
-            format!("invalid roost writer seed: {e}"),
+            format!("invalid roost owner: {e}"),
         )
     })?;
-    let seed: [u8; 32] = raw.try_into().map_err(|_| {
-        PortError::new(
+    if owner.len() != 32 {
+        return Err(PortError::new(
             PortErrorKind::InvalidInput,
-            "roost writer seed must be 32 bytes",
-        )
-    })?;
-    let protector = LodyKeyringProtector::new();
-    let pubkey = protector
-        .configure_namespace("__roost_owner_derive", [0u8; 32], Some(seed))
-        .map_err(map_v2_err)?
-        .ok_or_else(|| {
-            PortError::new(
-                PortErrorKind::Internal,
-                "failed to derive roost writer owner public key",
-            )
-        })?;
-    let owner_hex = hex::encode(pubkey);
-    cache
-        .lock()
-        .insert(writer_seed_b64.to_string(), owner_hex.clone());
-    Ok(owner_hex)
+            "roost owner must be 32 bytes",
+        ));
+    }
+    Ok(hex::encode(owner))
 }
 
 fn entry_business_id(entry: &Value) -> Option<&str> {
@@ -1606,7 +1515,7 @@ pub(super) fn roost_find_queued_turn_status(
     session_id: &str,
     queued_turn_id: &str,
 ) -> PortResult<(bool, Option<String>, bool)> {
-    let room = resolve_roost_active_room(hub, workspace_id, session_id)?;
+    let room = canonical_roost_room(workspace_id, session_id)?;
     let mut before: Option<String> = None;
     let mut superseded: HashSet<String> = HashSet::new();
     let mut states_newest_first: HashMap<String, Vec<Value>> = HashMap::new();
@@ -1845,7 +1754,7 @@ pub(crate) fn roost_read_stored_entries(
     workspace_id: &WorkspaceId,
     session_id: &str,
 ) -> PortResult<Vec<RoostStoredEntry>> {
-    let room = resolve_roost_active_room(hub, workspace_id, session_id)?;
+    let room = canonical_roost_room(workspace_id, session_id)?;
     let projection = read_room_projection(hub, workspace_id, &room)?;
     Ok(projection
         .visible
@@ -1864,7 +1773,7 @@ fn roost_test_turn_header(
     session_id: &str,
     roost_turn_id: &str,
 ) -> PortResult<(u64, bool)> {
-    let room = resolve_roost_active_room(hub, workspace_id, session_id)?;
+    let room = canonical_roost_room(workspace_id, session_id)?;
     let Some(val) = roost_read_query(
         hub,
         workspace_id,
@@ -1988,7 +1897,7 @@ pub(crate) fn roost_export_visible_entries(
     workspace_id: &WorkspaceId,
     session_id: &str,
 ) -> RoostExportRead {
-    let projection = resolve_roost_active_room(hub, workspace_id, session_id)
+    let projection = canonical_roost_room(workspace_id, session_id)
         .and_then(|room| read_room_projection_with(hub, workspace_id, &room, true));
     let projection = match projection {
         Ok(p) => p,
@@ -2062,14 +1971,14 @@ fn execute_batch_raw(
     hub: &LoroEngineHub,
     workspace_id: &WorkspaceId,
     room: &RoomKey,
-    seed: &str,
+    owner_b64: &str,
     writes: Vec<RoostBatchWrite>,
     expected_event_cursor: Option<u64>,
 ) -> Result<RpcResult, RepoError> {
     hub.engine().execute(ClientRequest::RoostWriteBatch {
         namespace: workspace_id.0.clone(),
         room: room.clone(),
-        writer_seed_b64: seed.to_string(),
+        owner_b64: owner_b64.to_string(),
         writes,
         index_puts: Vec::new(),
         expected_event_cursor: expected_event_cursor.map(|cursor| cursor.to_string()),
@@ -2134,10 +2043,11 @@ fn execute_batch_with_cursor(
     hub: &LoroEngineHub,
     workspace_id: &WorkspaceId,
     room: &RoomKey,
-    seed: &str,
+    owner_b64: &str,
     writes: Vec<RoostBatchWrite>,
 ) -> PortResult<(String, u64, bool, u64, u64)> {
-    let res = execute_batch_raw(hub, workspace_id, room, seed, writes, None).map_err(map_v2_err)?;
+    let res =
+        execute_batch_raw(hub, workspace_id, room, owner_b64, writes, None).map_err(map_v2_err)?;
     parse_batch_commit_result(res)
 }
 
@@ -2145,11 +2055,11 @@ fn execute_batch(
     hub: &LoroEngineHub,
     workspace_id: &WorkspaceId,
     room: &RoomKey,
-    seed: &str,
+    owner_b64: &str,
     writes: Vec<RoostBatchWrite>,
 ) -> PortResult<(String, u64, bool)> {
     let (turn_id_hex, next_seq, sealed, _before, _through) =
-        execute_batch_with_cursor(hub, workspace_id, room, seed, writes)?;
+        execute_batch_with_cursor(hub, workspace_id, room, owner_b64, writes)?;
     Ok((turn_id_hex, next_seq, sealed))
 }
 
@@ -2158,7 +2068,7 @@ struct RoostRoomWriter<'a> {
     hub: &'a LoroEngineHub,
     workspace_id: &'a WorkspaceId,
     room: &'a RoomKey,
-    seed: &'a str,
+    owner_b64: &'a str,
 }
 
 fn create_lody_turn_with_cursor(
@@ -2188,7 +2098,7 @@ fn create_lody_turn_with_cursor(
         writer.hub,
         writer.workspace_id,
         writer.room,
-        writer.seed,
+        writer.owner_b64,
         writes,
     )?;
     Ok((
@@ -2289,7 +2199,7 @@ fn edit_existing_turn_with_cursor(
         writer.hub,
         writer.workspace_id,
         writer.room,
-        writer.seed,
+        writer.owner_b64,
         writes,
     )?;
     Ok((next_seq, seal, before, through))
@@ -2310,7 +2220,7 @@ fn edit_existing_turn_at_cursor(
         writer.hub,
         writer.workspace_id,
         writer.room,
-        writer.seed,
+        writer.owner_b64,
         writes,
         Some(expected_event_cursor),
     ))
@@ -2405,8 +2315,8 @@ fn append_with_projection(
             "Roost turn entry must be a JSON object",
         ));
     }
-    let seed = hub.roost_writer_seed_b64().to_string();
-    let local_owner_hex = derive_roost_owner_hex(&seed)?;
+    let owner_b64 = hub.roost_owner_b64().to_string();
+    let local_owner_hex = roost_owner_hex(&owner_b64)?;
     let target_id = entry_business_id(entry);
 
     if let Some(tid) = target_id
@@ -2427,7 +2337,7 @@ fn append_with_projection(
                         hub,
                         workspace_id,
                         room,
-                        seed: &seed,
+                        owner_b64: &owner_b64,
                     },
                     &existing.roost_turn_id,
                     existing.next_seq,
@@ -2458,7 +2368,7 @@ fn append_with_projection(
             hub,
             workspace_id,
             room,
-            &seed,
+            &owner_b64,
             vec![RoostBatchWrite::Create {
                 parents,
                 content_json,
@@ -2470,7 +2380,7 @@ fn append_with_projection(
                     hub,
                     workspace_id,
                     room,
-                    seed: &seed,
+                    owner_b64: &owner_b64,
                 },
                 &turn_id_hex,
                 next_seq,
@@ -2495,7 +2405,7 @@ fn append_with_projection(
             hub,
             workspace_id,
             room,
-            seed: &seed,
+            owner_b64: &owner_b64,
         },
         business_id,
         &segment_id,
@@ -2530,7 +2440,7 @@ fn roost_append_raw_entry_with_seal_once(
     entry: &Value,
     seal: bool,
 ) -> PortResult<RoostStoredEntry> {
-    let room = resolve_roost_active_room(hub, workspace_id, session_id)?;
+    let room = canonical_roost_room(workspace_id, session_id)?;
     hub.ensure_room(workspace_id, &room, BTreeMap::new())?;
     let (meta, expected_meta_bytes) =
         match roost_index::ensure_roost_index_caught_up(hub, workspace_id, &room)? {
@@ -2623,9 +2533,9 @@ pub(super) fn roost_seed_raw_entries_batch(
     session_id: &str,
     entries: &[Value],
 ) -> PortResult<()> {
-    let room = resolve_roost_active_room(hub, workspace_id, session_id)?;
+    let room = canonical_roost_room(workspace_id, session_id)?;
     hub.ensure_room(workspace_id, &room, BTreeMap::new())?;
-    let seed = hub.roost_writer_seed_b64().to_string();
+    let owner_b64 = hub.roost_owner_b64().to_string();
     for chunk in entries.chunks(512) {
         let mut writes = Vec::with_capacity(chunk.len());
         for entry in chunk {
@@ -2645,7 +2555,7 @@ pub(super) fn roost_seed_raw_entries_batch(
                 content_json,
             });
         }
-        execute_batch(hub, workspace_id, &room, &seed, writes)?;
+        execute_batch(hub, workspace_id, &room, &owner_b64, writes)?;
     }
     Ok(())
 }
@@ -2671,7 +2581,7 @@ fn roost_upsert_raw_entry_with_seal_once(
     entry: &Value,
     seal: bool,
 ) -> PortResult<RoostStoredEntry> {
-    let room = resolve_roost_active_room(hub, workspace_id, session_id)?;
+    let room = canonical_roost_room(workspace_id, session_id)?;
     hub.ensure_room(workspace_id, &room, BTreeMap::new())?;
     let (found, used_segments, tid) =
         match roost_index::ensure_roost_index_caught_up(hub, workspace_id, &room)? {
@@ -2754,8 +2664,8 @@ fn roost_upsert_raw_entry_with_seal_once(
             }
         };
 
-    let seed = hub.roost_writer_seed_b64().to_string();
-    let local_owner_hex = derive_roost_owner_hex(&seed)?;
+    let owner_b64 = hub.roost_owner_b64().to_string();
+    let local_owner_hex = roost_owner_hex(&owner_b64)?;
 
     if found.entry == *entry {
         if seal
@@ -2768,7 +2678,7 @@ fn roost_upsert_raw_entry_with_seal_once(
                     hub,
                     workspace_id,
                     room: &room,
-                    seed: &seed,
+                    owner_b64: &owner_b64,
                 },
                 &found.roost_turn_id,
                 found.next_seq,
@@ -2790,7 +2700,7 @@ fn roost_upsert_raw_entry_with_seal_once(
                     hub,
                     workspace_id,
                     room: &room,
-                    seed: &seed,
+                    owner_b64: &owner_b64,
                 },
                 &st.turn_id,
                 st.next_seq,
@@ -2812,7 +2722,7 @@ fn roost_upsert_raw_entry_with_seal_once(
                 hub,
                 workspace_id,
                 room: &room,
-                seed: &seed,
+                owner_b64: &owner_b64,
             },
             &found.roost_turn_id,
             found.next_seq,
@@ -2850,7 +2760,7 @@ fn roost_upsert_raw_entry_with_seal_once(
                 hub,
                 workspace_id,
                 room: &room,
-                seed: &seed,
+                owner_b64: &owner_b64,
             },
             &st.turn_id,
             st.next_seq,
@@ -2880,7 +2790,7 @@ fn roost_upsert_raw_entry_with_seal_once(
             hub,
             workspace_id,
             room: &room,
-            seed: &seed,
+            owner_b64: &owner_b64,
         },
         tid,
         &segment_id,

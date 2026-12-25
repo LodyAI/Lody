@@ -1,4 +1,17 @@
-import { resolveSessionConversationConfig, type MemoryBinding } from '@lody/shared';
+import {
+  isBotSession,
+  readSessionBotContextKind,
+  resolveSessionConversationConfig,
+  type MemoryBinding,
+  type WorkspaceId,
+} from '@lody/shared';
+import {
+  assertBotSessionExecutionAccess,
+  resolveBotSessionBootstrap,
+  resolveEffectiveTurnMemoryBinding,
+  type BotConnectedChannelsReader,
+  type MemoryBootstrapReader,
+} from '@/bot/bot-catalog';
 import {
   areConcreteAgentIdentitiesEqual,
   buildPendingUserHistoryEntry,
@@ -83,6 +96,8 @@ export class SessionEditAndResendService {
       workspaceId: string;
       machineId: string;
       enqueueDispatch(sessionId: SessionId): void;
+      readMemoryBootstrap?: MemoryBootstrapReader;
+      listBotConnectedChannels?: BotConnectedChannelsReader;
     }
   ) {}
 
@@ -123,6 +138,16 @@ export class SessionEditAndResendService {
         'SESSION_ARCHIVED',
         'Archived sessions cannot be edited.'
       );
+    }
+    try {
+      await assertBotSessionExecutionAccess(
+        this.deps.workspaceDocument.repo,
+        this.deps.workspaceId as WorkspaceId,
+        meta,
+        spec.requestedByUserId
+      );
+    } catch (error) {
+      return sessionEditAndResendFailure(spec, 'MACHINE_ACCESS_DENIED', formatErrorMessage(error));
     }
     if (meta.cliType !== 'builtin' || (meta.agentType !== 'codex' && meta.agentType !== 'claude')) {
       return sessionEditAndResendFailure(
@@ -235,7 +260,9 @@ export class SessionEditAndResendService {
       const acquired = await this.getOrRestoreRuntime(
         meta,
         spec.requestedByUserId,
-        resolveSessionMcpSelection(history),
+        readSessionBotContextKind(meta) === 'collab_request'
+          ? []
+          : resolveSessionMcpSelection(history),
         resolveSessionConversationConfig(history).memory,
         { requireResume: editable.forkTurnId !== undefined }
       );
@@ -561,7 +588,13 @@ export class SessionEditAndResendService {
       }
       const message = formatErrorMessage(error);
       this.deps.logger.error(`[${spec.sessionId}] ACP runtime restore failed: ${message}`);
-      return sessionEditAndResendFailure(spec, 'ACP_SESSION_UNAVAILABLE', message);
+      return sessionEditAndResendFailure(
+        spec,
+        message.includes('BOT_ACCESS_REVOKED')
+          ? 'MACHINE_ACCESS_DENIED'
+          : 'ACP_SESSION_UNAVAILABLE',
+        message
+      );
     } finally {
       releaseBarrier();
       // A watcher may have reached its final ownership check while the barrier
@@ -592,6 +625,7 @@ export class SessionEditAndResendService {
     return {
       ...normalizeSessionTurnInputConfig(original.inputConfig),
       ...replacement,
+      ...(readSessionBotContextKind(meta) === 'collab_request' ? { mcpServerIds: [] } : {}),
       ...(meta.agentConfigId ? { agentConfigId: meta.agentConfigId } : {}),
       cliType: meta.cliType,
       agentType: meta.agentType,
@@ -614,9 +648,27 @@ export class SessionEditAndResendService {
     if (options.requireResume && !meta.acpSessionId) {
       throw new Error('The session has no resumable ACP runtime identity.');
     }
-    const [agentConfig, user] = await Promise.all([
+    await assertBotSessionExecutionAccess(
+      this.deps.workspaceDocument.repo,
+      this.deps.workspaceId as WorkspaceId,
+      meta,
+      requestedByUserId
+    );
+    const isCollabRequest = readSessionBotContextKind(meta) === 'collab_request';
+    const [agentConfig, user, botBootstrap] = await Promise.all([
       this.deps.workspaceDocument.getAgentConfigById(meta.agentConfigId, meta.machineId),
       this.deps.userResolver.resolve(requestedByUserId),
+      resolveBotSessionBootstrap(
+        this.deps.workspaceDocument.repo,
+        this.deps.workspaceId as WorkspaceId,
+        meta,
+        {
+          readMemoryBootstrap: this.deps.readMemoryBootstrap,
+          listConnectedChannels: this.deps.listBotConnectedChannels,
+          requesterUserId: requestedByUserId,
+          explicitMemory: memory,
+        }
+      ),
     ]);
     if (!agentConfig) {
       throw new Error('The session agent configuration is unavailable.');
@@ -625,6 +677,12 @@ export class SessionEditAndResendService {
     if (residentAfterResolve) {
       return { runtime: residentAfterResolve, ownsCreatedRuntime: false };
     }
+    const effectiveMemory = resolveEffectiveTurnMemoryBinding({
+      isBot: isBotSession(meta),
+      isCollabRequest,
+      explicitMemory: memory,
+      defaultMemory: botBootstrap.defaultMemory,
+    });
     const hadPendingCreate = Boolean(this.deps.sessionManager.getPendingSession?.(meta.id));
     const runtime = await this.deps.sessionManager.createSession(
       {
@@ -634,8 +692,10 @@ export class SessionEditAndResendService {
         agentConfigId: meta.agentConfigId,
         agentCliType: meta.cliType,
         agentType: meta.agentType,
-        memory,
-        mcpServerIds,
+        systemPrompt: botBootstrap.systemPrompt,
+        exposeBotTools: botBootstrap.exposeBotTools,
+        memory: effectiveMemory,
+        mcpServerIds: isCollabRequest ? [] : mcpServerIds,
         customAcp: agentConfig.customAcp,
         runtimeOverrides: agentConfig.runtimeOverrides,
         magpieGatewayUrl: agentConfig.magpieGatewayUrl,

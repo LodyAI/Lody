@@ -88,13 +88,8 @@ pub(crate) fn plan_ts_manual_requests(
         {
             continue;
         }
-        if matches!(
-            gate,
-            TsWorkspaceExecutionGate::ConnectedReady {
-                encrypted_genesis_hex: Some(_),
-                ..
-            }
-        ) && (req.actor_id != sched.author_user_id.0 || req.requested_at > now_ms)
+        if matches!(gate, TsWorkspaceExecutionGate::ConnectedReady { .. })
+            && (req.actor_id != sched.author_user_id.0 || req.requested_at > now_ms)
         {
             continue;
         }
@@ -282,13 +277,9 @@ fn is_destination_session_busy(
     {
         return true;
     }
-    let entries = if is_roost {
-        dp.roost_read_raw_entries(workspace_id, &session_id.0)
-            .unwrap_or_default()
-    } else {
-        dp.read_loro_session_history_entries(workspace_id, &session_id.0)
-            .unwrap_or_default()
-    };
+    let entries = dp
+        .read_history_entries(workspace_id, &session_id.0, is_roost)
+        .unwrap_or_default();
     entries.iter().any(|entry| {
         entry.get("role").and_then(Value::as_str) == Some("user")
             && entry.get("id").and_then(Value::as_str) != Some(current_turn_id.0.as_str())
@@ -337,13 +328,9 @@ fn read_session_history_mcp_ids(
     meta: &LoroMetaSessionInfo,
 ) -> Vec<String> {
     let is_roost = meta.history_backend.as_deref() == Some("roost");
-    let entries = if is_roost {
-        dp.roost_read_raw_entries(workspace_id, &meta.session_id)
-            .unwrap_or_default()
-    } else {
-        dp.read_loro_session_history_entries(workspace_id, &meta.session_id)
-            .unwrap_or_default()
-    };
+    let entries = dp
+        .read_history_entries(workspace_id, &meta.session_id, is_roost)
+        .unwrap_or_default();
     let latest_user = entries
         .iter()
         .rev()
@@ -361,6 +348,7 @@ pub(crate) fn apply_scheduled_message_to_prepared_turn(
     message: &Value,
     agent_prompt: Option<&str>,
     expected_machine_id: &str,
+    is_encrypted_workspace: bool,
 ) -> Result<(), &'static str> {
     let Some(msg_obj) = message.as_object() else {
         return Ok(());
@@ -392,12 +380,15 @@ pub(crate) fn apply_scheduled_message_to_prepared_turn(
                 }
             }
             "local_attachment" => {
+                if is_encrypted_workspace {
+                    return Err("SESSION_UNAVAILABLE");
+                }
                 let attachment_machine = block_obj
                     .get("machineId")
                     .and_then(Value::as_str)
                     .map(str::trim)
                     .filter(|s| !s.is_empty());
-                if attachment_machine.is_some_and(|mid| mid != expected_machine_id) {
+                if attachment_machine != Some(expected_machine_id) {
                     return Err("SESSION_UNAVAILABLE");
                 }
                 items.push(block.clone());
@@ -449,6 +440,11 @@ pub(crate) fn materialize_prepared_session_with_backend(
     dp: &Arc<dyn DataPlaneSyncPort>,
     workspace_id: &WorkspaceId,
     prepared: &Value,
+    signer: Option<(
+        &dyn lody_ports::EnginePort,
+        &dyn crate::E2eeWorkspaceTrustPort,
+        &lody_ports::MachineId,
+    )>,
     write_meta_fn: impl FnOnce(
         &dyn DataPlaneSyncPort,
         &WorkspaceId,
@@ -479,7 +475,7 @@ pub(crate) fn materialize_prepared_session_with_backend(
         dp.flock_get_value(workspace_id, &DataPlaneRoom::Meta, &["e", &room_id])?,
         Some(Value::Bool(false))
     ) {
-        return Err(PortError::session_archived(session_id));
+        return Err(PortError::session_deleted(session_id));
     }
 
     let existing = dp.read_session_meta_fields_map(workspace_id, session_id)?;
@@ -492,7 +488,7 @@ pub(crate) fn materialize_prepared_session_with_backend(
             .unwrap_or(false)
             || fields.get("deletedAt").is_some_and(|v| !v.is_null());
         if deleted {
-            return Err(PortError::session_archived(session_id));
+            return Err(PortError::session_deleted(session_id));
         }
         if let Some(existing_id) = fields.get("id").and_then(Value::as_str)
             && !existing_id.is_empty()
@@ -521,10 +517,53 @@ pub(crate) fn materialize_prepared_session_with_backend(
     if let Some(source) = prepared.get("source").filter(|v| !v.is_null()) {
         entries.push(source.clone());
     }
-    let user_turn = prepared
+    let mut user_turn = prepared
         .get("userTurn")
         .cloned()
         .ok_or_else(|| PortError::new(PortErrorKind::Internal, "prepared missing userTurn"))?;
+    if let Some((engine, trust, local_machine_id)) = signer
+        && user_turn.get("role").and_then(Value::as_str) == Some("user")
+    {
+        let existing_intent = user_turn
+            .get("e2eeIntent")
+            .and_then(Value::as_str)
+            .map(ToOwned::to_owned);
+        let turn_id = user_turn
+            .get("id")
+            .and_then(Value::as_str)
+            .ok_or_else(|| PortError::new(PortErrorKind::Internal, "prepared userTurn missing id"))?
+            .to_owned();
+        let input_config = user_turn.get("inputConfig").cloned().ok_or_else(|| {
+            PortError::new(
+                PortErrorKind::Internal,
+                "prepared userTurn missing inputConfig",
+            )
+        })?;
+        let derived_from = user_turn
+            .get("derivedFrom")
+            .filter(|v| !v.is_null())
+            .cloned();
+        let schedule_run = user_turn
+            .get("scheduleRun")
+            .filter(|v| !v.is_null())
+            .cloned();
+        if let Some(intent) = crate::machine_input_intent::maybe_sign_machine_turn_input(
+            engine,
+            trust,
+            workspace_id,
+            local_machine_id,
+            expected_machine,
+            session_id,
+            &turn_id,
+            &input_config,
+            derived_from.as_ref(),
+            schedule_run.as_ref(),
+            existing_intent.as_deref(),
+        )? && let Some(obj) = user_turn.as_object_mut()
+        {
+            obj.insert("e2eeIntent".to_string(), Value::String(intent));
+        }
+    }
     entries.push(user_turn);
 
     drop(dp.mutate_loro_session_doc(
@@ -550,11 +589,7 @@ pub(crate) fn has_session_dispatch_evidence_for_backend(
         return Ok(false);
     }
     let is_roost = meta.history_backend.as_deref() == Some("roost");
-    let history = if is_roost {
-        dp.roost_read_raw_entries(workspace_id, &session_id.0)?
-    } else {
-        dp.read_loro_session_history_entries(workspace_id, &session_id.0)?
-    };
+    let history = dp.read_history_entries(workspace_id, &session_id.0, is_roost)?;
     let has_user = history.iter().any(|entry| {
         entry.get("id").and_then(Value::as_str) == Some(turn_id.0.as_str())
             && entry.get("role").and_then(Value::as_str) == Some("user")
@@ -613,11 +648,13 @@ pub(crate) fn is_session_finished_for_backend(
         return Ok(false);
     }
     let is_roost = meta.history_backend.as_deref() == Some("roost");
-    let history = if is_roost {
-        dp.roost_read_raw_entries(workspace_id, &session_id.0)?
-    } else {
-        dp.read_loro_session_history_entries(workspace_id, &session_id.0)?
-    };
+    if !dp
+        .read_loro_session_mq_entries(workspace_id, &session_id.0)?
+        .is_empty()
+    {
+        return Ok(false);
+    }
+    let history = dp.read_history_entries(workspace_id, &session_id.0, is_roost)?;
     let user_finished = history.iter().any(|entry| {
         entry.get("id").and_then(Value::as_str) == Some(turn_id.0.as_str())
             && entry.get("role").and_then(Value::as_str) == Some("user")
@@ -659,4 +696,287 @@ pub(crate) fn is_session_active_for_backend(
     meta.processing_user_msg_id.as_deref() == Some(turn_id.0.as_str())
         || (meta.latest_user_msg_id.as_deref() == Some(turn_id.0.as_str())
             && meta.last_handled_user_msg_id.as_deref() != Some(turn_id.0.as_str()))
+}
+
+#[cfg(test)]
+mod row56_tests {
+    use super::{apply_scheduled_message_to_prepared_turn, is_session_finished_for_backend};
+
+    use crate::{DaemonDependencies, DaemonRuntime};
+    use lody_app::{MachineId, PortError, PortErrorKind, PortResult, TurnId, WorkspaceId};
+    use lody_engine::{LoroEngineHub, RepoEngineClient};
+    use lody_ports::{
+        DataPlaneSyncPort, EnginePort, LoroMetaSessionInfo, LoroSessionDocMutation, SessionId,
+        SessionMetaSnapshot, SessionRunStatus, UserId,
+    };
+    use serde_json::json;
+    use std::collections::BTreeMap;
+    use std::sync::Arc;
+    use std::time::Duration;
+
+    fn make_runtime(engine: Arc<dyn EnginePort>, mid: &MachineId) -> DaemonRuntime {
+        let temp = tempfile::tempdir().expect("tempdir");
+        let default_cwd = temp.path().to_path_buf();
+        std::mem::forget(temp);
+        DaemonRuntime::with_settling_timeout(
+            DaemonDependencies {
+                default_cwd,
+                engine,
+                ..crate::test_support::noop_deps(mid.clone())
+            },
+            Duration::from_millis(50),
+        )
+    }
+
+    #[test]
+    fn rejects_local_attachment_without_machine_id_or_in_encrypted_workspace() {
+        let msg_missing = json!({
+            "inputBlocks": [{ "type": "local_attachment", "path": "/tmp/a.txt" }]
+        });
+        let mut prepared = json!({ "userTurn": { "inputConfig": {} } });
+        assert_eq!(
+            apply_scheduled_message_to_prepared_turn(
+                &mut prepared,
+                &msg_missing,
+                None,
+                "m1",
+                false
+            ),
+            Err("SESSION_UNAVAILABLE")
+        );
+
+        let msg_wrong = json!({
+            "inputBlocks": [{ "type": "local_attachment", "machineId": "m2", "path": "/tmp/a.txt" }]
+        });
+        assert_eq!(
+            apply_scheduled_message_to_prepared_turn(&mut prepared, &msg_wrong, None, "m1", false),
+            Err("SESSION_UNAVAILABLE")
+        );
+
+        let msg_ok = json!({
+            "inputBlocks": [{ "type": "local_attachment", "machineId": "m1", "path": "/tmp/a.txt" }]
+        });
+        assert_eq!(
+            apply_scheduled_message_to_prepared_turn(&mut prepared, &msg_ok, None, "m1", true),
+            Err("SESSION_UNAVAILABLE")
+        );
+        assert_eq!(
+            apply_scheduled_message_to_prepared_turn(&mut prepared, &msg_ok, None, "m1", false),
+            Ok(())
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn session_finished_ignores_stale_mq_updated_at_and_checks_real_queue() {
+        let mid = MachineId("m_row56_mq".to_string());
+        let ws = WorkspaceId("ws_row56_mq".to_string());
+        let uid = UserId("u_row56_mq".to_string());
+        let hub = LoroEngineHub::in_memory(mid.clone());
+        let engine = Arc::new(RepoEngineClient::new(Arc::clone(&hub)));
+        let runtime = make_runtime(Arc::clone(&engine) as Arc<dyn EnginePort>, &mid);
+
+        for is_roost in [false, true] {
+            let sid = SessionId(if is_roost {
+                "s-roost-mq".to_string()
+            } else {
+                "s-loro-mq".to_string()
+            });
+            let turn_id = TurnId("u-turn-done".to_string());
+            engine
+                .upsert_session_meta(&SessionMetaSnapshot {
+                    workspace_id: ws.clone(),
+                    session_id: sid.clone(),
+                    root_session_id: sid.clone(),
+                    owner_user_id: uid.clone(),
+                    owner_machine_id: mid.clone(),
+                    deleted: false,
+                    local_project_id: None,
+                    base_branch: None,
+                    title: None,
+                    status: SessionRunStatus::Idle,
+                    queue_paused: false,
+                    queued_count: 0,
+                    agent_config_id: None,
+                    agent_config_fingerprint: None,
+                    latest_user_msg_id: Some(turn_id.clone()),
+                    last_handled_user_msg_id: Some(turn_id.clone()),
+                    linked_pull_requests: Vec::new(),
+                })
+                .unwrap();
+            let mut fields = BTreeMap::new();
+            fields.insert("messageQueueUpdatedAt".to_string(), json!(5_000));
+            if is_roost {
+                fields.insert("historyBackend".to_string(), json!("roost"));
+            }
+            DataPlaneSyncPort::update_loro_session_meta_fields(&*hub, &ws, &sid.0, &fields)
+                .unwrap();
+
+            if is_roost {
+                let finished_entry = json!({
+                    "id": turn_id.0,
+                    "role": "user",
+                    "status": "handled",
+                    "task": "done",
+                });
+                DataPlaneSyncPort::roost_append_raw_entry(&*hub, &ws, &sid.0, &finished_entry)
+                    .unwrap();
+            } else {
+                DataPlaneSyncPort::mutate_loro_session_doc(
+                    &*hub,
+                    &ws,
+                    &sid.0,
+                    false,
+                    &LoroSessionDocMutation::AppendUserTurn {
+                        turn_id: turn_id.0.clone(),
+                        user_id: uid.0.clone(),
+                        author: None,
+                        status: "handled".to_string(),
+                        text: "done".to_string(),
+                        items: None,
+                        input_config: json!({}),
+                        timestamp: "2026-12-23T00:00:00.000Z".to_string(),
+                    },
+                )
+                .unwrap();
+            }
+
+            // Drained queue with messageQueueUpdatedAt set and no messageQueueCheckedAt counts as finished.
+            assert!(
+                is_session_finished_for_backend(&runtime, &*hub, &ws, &sid, &turn_id).unwrap(),
+                "is_roost={is_roost}: drained queue with stale messageQueueUpdatedAt must count as finished"
+            );
+
+            // Real queued entry blocks completion for both Loro and Roost.
+            DataPlaneSyncPort::mutate_loro_session_doc(
+                &*hub,
+                &ws,
+                &sid.0,
+                is_roost,
+                &LoroSessionDocMutation::EnqueueMqMessage {
+                    item: json!({
+                        "userTurnId": "u-queued-next",
+                        "operationId": "op-queued-next",
+                        "task": "follow up",
+                        "userId": uid.0,
+                    }),
+                },
+            )
+            .unwrap()
+            .expect("enqueue mq");
+            assert!(
+                !is_session_finished_for_backend(&runtime, &*hub, &ws, &sid, &turn_id).unwrap(),
+                "is_roost={is_roost}: non-empty queue must keep session unfinished"
+            );
+
+            // Withdrawing the queued entry returns the session to finished even without messageQueueCheckedAt.
+            DataPlaneSyncPort::mutate_loro_session_doc(
+                &*hub,
+                &ws,
+                &sid.0,
+                is_roost,
+                &LoroSessionDocMutation::WithdrawMqMessage {
+                    operation_id: "op-queued-next".to_string(),
+                    turn_id: "u-queued-next".to_string(),
+                },
+            )
+            .unwrap()
+            .expect("withdraw mq");
+            assert!(
+                is_session_finished_for_backend(&runtime, &*hub, &ws, &sid, &turn_id).unwrap(),
+                "is_roost={is_roost}: drained queue after withdraw must count as finished"
+            );
+
+            // Paused and editing queue entries also keep the session unfinished, matching TS getMessageQueue().length.
+            for (label, flag_key) in [("paused", "paused"), ("editing", "isEditing")] {
+                let op_id = format!("op-queued-{label}");
+                let mq_turn_id = format!("u-queued-{label}");
+                let mut item = json!({
+                    "userTurnId": mq_turn_id,
+                    "operationId": op_id,
+                    "task": label,
+                    "userId": uid.0,
+                });
+                item[flag_key] = json!(true);
+                DataPlaneSyncPort::mutate_loro_session_doc(
+                    &*hub,
+                    &ws,
+                    &sid.0,
+                    is_roost,
+                    &LoroSessionDocMutation::EnqueueMqMessage { item },
+                )
+                .unwrap()
+                .expect("enqueue flagged mq");
+                assert!(
+                    !is_session_finished_for_backend(&runtime, &*hub, &ws, &sid, &turn_id).unwrap(),
+                    "is_roost={is_roost}: {label} queue entry must keep session unfinished"
+                );
+                DataPlaneSyncPort::mutate_loro_session_doc(
+                    &*hub,
+                    &ws,
+                    &sid.0,
+                    is_roost,
+                    &LoroSessionDocMutation::WithdrawMqMessage {
+                        operation_id: op_id,
+                        turn_id: mq_turn_id,
+                    },
+                )
+                .unwrap()
+                .expect("withdraw flagged mq");
+                assert!(
+                    is_session_finished_for_backend(&runtime, &*hub, &ws, &sid, &turn_id).unwrap(),
+                    "is_roost={is_roost}: drained queue after withdrawing {label} entry must count as finished"
+                );
+            }
+        }
+
+        // Queue read errors must propagate instead of returning Ok(true).
+        struct FailingMqDp {
+            inner: Arc<LoroEngineHub>,
+        }
+        impl DataPlaneSyncPort for FailingMqDp {
+            fn export_room_delta(
+                &self,
+                ws: &WorkspaceId,
+                room: &lody_app::DataPlaneRoom,
+                cursor: Option<&str>,
+            ) -> PortResult<lody_ports::DataPlaneSyncResult> {
+                self.inner.export_room_delta(ws, room, cursor)
+            }
+            fn import_room_delta(
+                &self,
+                ws: &WorkspaceId,
+                room: &lody_app::DataPlaneRoom,
+                delta: lody_app::DataPlaneDelta,
+            ) -> PortResult<Option<String>> {
+                self.inner.import_room_delta(ws, room, delta)
+            }
+            fn read_session_meta_entry(
+                &self,
+                ws: &WorkspaceId,
+                sid: &str,
+            ) -> PortResult<Option<LoroMetaSessionInfo>> {
+                self.inner.read_session_meta_entry(ws, sid)
+            }
+            fn read_loro_session_mq_entries(
+                &self,
+                _ws: &WorkspaceId,
+                _sid: &str,
+            ) -> PortResult<Vec<serde_json::Value>> {
+                Err(PortError::new(PortErrorKind::Unavailable, "mq read failed"))
+            }
+        }
+        let failing_dp = FailingMqDp {
+            inner: Arc::clone(&hub),
+        };
+        let err = is_session_finished_for_backend(
+            &runtime,
+            &failing_dp,
+            &ws,
+            &SessionId("s-loro-mq".to_string()),
+            &TurnId("u-turn-done".to_string()),
+        )
+        .expect_err("mq read error must propagate");
+        assert_eq!(err.kind, PortErrorKind::Unavailable);
+        runtime.shutdown().await;
+    }
 }
