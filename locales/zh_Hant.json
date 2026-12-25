@@ -5034,8 +5034,6 @@
   "settings.mcp.authentication.callbackRejected": "該網址不是本次授權的回呼。請貼上瀏覽器最終停留頁面的完整網址。",
   "settings.mcp.authentication.callbackSubmit": "完成授權",
   "settings.mcp.official.tools_other": "{{count}} 個工具",
-  "session.mcp.noWorkspace": "不載入工作區 MCP",
-  "session.mcp.antigravityHint": "在 Antigravity 裡找不到 Lody 工具？可試試這個選項，保留內建 Lody，暫不載入工作區伺服器。",
   "session.mcp.nextStartHint": "選取變更將於下次啟動 Agent 時生效。",
   "session.mcp.title": "MCP 伺服器",
   "settings.mcp.availability.available": "可用",

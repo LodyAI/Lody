@@ -315,8 +315,7 @@ impl DaemonRuntime {
                     .and_then(Value::as_bool)
             })
             == Some(true);
-        let is_antigravity_quota = (cfg.cli_type == "builtin" && cfg.agent_type == "antigravity")
-            || (cfg.cli_type == "registry" && cfg.agent_type == "antigravity-acp");
+        let is_antigravity_quota = cfg.cli_type == "builtin" && cfg.agent_type == "antigravity";
         if !cap_queryable && !is_antigravity_quota {
             return Ok(false);
         }

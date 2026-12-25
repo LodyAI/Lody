@@ -4752,8 +4752,6 @@
   "settings.mcp.official.tools_other": "{{count}} инструментов",
   "settings.mcp.official.tools_few": "{{count}} инструментов",
   "settings.mcp.official.tools_many": "{{count}} инструментов",
-  "session.mcp.noWorkspace": "Без MCP рабочего пространства",
-  "session.mcp.antigravityHint": "В Antigravity не видны инструменты Lody? Попробуйте отключить серверы рабочего пространства. Встроенный Lody останется включён.",
   "session.mcp.nextStartHint": "Изменения выбора вступят в силу при следующем запуске агента.",
   "session.mcp.title": "MCP-серверы",
   "settings.mcp.availability.available": "Доступен",

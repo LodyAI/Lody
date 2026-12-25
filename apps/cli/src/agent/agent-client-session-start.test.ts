@@ -1005,6 +1005,98 @@ describe('AgentClient session startup', () => {
     });
   });
 
+  it('re-mounts built-in Lody HTTP MCP on Antigravity session/load and uses SEA entrypoint on stdio fallback', async () => {
+    const seaSymbol = Symbol.for('lody.sea.context');
+    const previousSea = Reflect.get(globalThis, seaSymbol);
+    const previousArgv1 = process.argv[1];
+    try {
+      connectionMocks.initialize.mockResolvedValue({
+        agentCapabilities: { loadSession: true, mcpCapabilities: { http: true } },
+      });
+      connectionMocks.loadSession.mockResolvedValue({});
+
+      const httpClient = new AgentClient({
+        logger: createLogger(),
+        sessionId: 'session-agy-http' as SessionId,
+        workspaceId: 'workspace-1' as WorkspaceId,
+        machineId: 'machine-1' as MachineId,
+        terminalManager: {} as never,
+        agentConfig: { cliType: 'builtin', agentType: 'antigravity' },
+        mcpHttpEndpointOverride: () => ({
+          url: 'http://127.0.0.1:47300/mcp',
+          token: 'synthetic-token',
+        }),
+        onUpdateMessage: vi.fn(),
+        onRequestPermission: vi.fn(),
+      });
+      await httpClient.startSession({} as never, '/workdir', 'agy-conv-1' as never);
+      expect(connectionMocks.loadSession).toHaveBeenLastCalledWith(
+        expect.objectContaining({
+          sessionId: 'agy-conv-1',
+          cwd: '/workdir',
+          mcpServers: [
+            expect.objectContaining({
+              type: 'http',
+              name: 'lody',
+              url: 'http://127.0.0.1:47300/mcp',
+            }),
+          ],
+        })
+      );
+
+      Reflect.set(globalThis, seaSymbol, {
+        metadata: {
+          format: 1,
+          product: 'lody-oss',
+          distribution: 'lody-cli',
+          version: '1.0.0',
+          channel: 'stable',
+          platform: 'darwin-arm64',
+          serviceProtocol: 1,
+          payloadSha256: 'a'.repeat(64),
+          node: { sha256: 'b'.repeat(64), size: 1024, version: '26.13.0' },
+        },
+        nodePath: '/sea/runtime/node',
+        releaseDir: '/sea/release',
+        capsulePath: '/sea/capsule',
+      });
+      process.argv[1] = 'start';
+
+      const stdioFallbackClient = new AgentClient({
+        logger: createLogger(),
+        sessionId: 'session-agy-stdio' as SessionId,
+        workspaceId: 'workspace-1' as WorkspaceId,
+        machineId: 'machine-1' as MachineId,
+        terminalManager: {} as never,
+        agentConfig: { cliType: 'builtin', agentType: 'antigravity' },
+        mcpHttpEndpointOverride: () => null,
+        onUpdateMessage: vi.fn(),
+        onRequestPermission: vi.fn(),
+      });
+      await stdioFallbackClient.startSession({} as never, '/workdir', 'agy-conv-1' as never);
+      expect(connectionMocks.loadSession).toHaveBeenLastCalledWith(
+        expect.objectContaining({
+          sessionId: 'agy-conv-1',
+          cwd: '/workdir',
+          mcpServers: [
+            expect.objectContaining({
+              name: 'lody',
+              command: '/sea/runtime/node',
+              args: [join('/sea/release', 'index.js'), '__internal', 'lody-mcp-server'],
+            }),
+          ],
+        })
+      );
+    } finally {
+      process.argv[1] = previousArgv1;
+      if (previousSea === undefined) {
+        Reflect.deleteProperty(globalThis, seaSymbol);
+      } else {
+        Reflect.set(globalThis, seaSymbol, previousSea);
+      }
+    }
+  });
+
   it('delivers the coordinator system prompt on every session establishment', async () => {
     connectionMocks.initialize.mockResolvedValue({
       agentCapabilities: {

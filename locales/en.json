@@ -5035,8 +5035,6 @@
   "settings.mcp.authentication.callbackSubmit": "Finish sign-in",
   "settings.mcp.official.tools_one": "{{count}} tool",
   "settings.mcp.official.tools_other": "{{count}} tools",
-  "session.mcp.noWorkspace": "No workspace MCP servers",
-  "session.mcp.antigravityHint": "Missing Lody tools in Antigravity? Try this option to keep Lody enabled without workspace servers.",
   "session.mcp.nextStartHint": "Selection changes take effect the next time the agent starts.",
   "session.mcp.title": "MCP servers",
   "settings.mcp.availability.available": "Available",
