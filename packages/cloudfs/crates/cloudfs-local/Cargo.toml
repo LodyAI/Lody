@@ -22,5 +22,6 @@ tokio = { workspace = true, features = ["fs", "sync", "io-util"] }
 uuid.workspace = true
 
 [dev-dependencies]
+cloudfs-core = { path = "../cloudfs-core", features = ["test-support"] }
 tempfile.workspace = true
 tokio = { workspace = true, features = ["rt-multi-thread", "macros"] }

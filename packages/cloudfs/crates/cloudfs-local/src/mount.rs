@@ -3,11 +3,11 @@
 use async_trait::async_trait;
 use cloudfs_core::{
     CloudFsError, CloudFsResult, HostMountCapabilities, MountHealth, MountId, MountManager,
-    MountMode, MountRequest, MountStatus, MountedVolume, VolumeTarget,
+    MountMode, MountRequest, MountStatus, MountedVolume,
 };
 use std::collections::HashMap;
 use std::path::PathBuf;
-use std::sync::Mutex;
+use std::sync::{Mutex, MutexGuard};
 use std::time::Duration;
 use uuid::Uuid;
 
@@ -25,6 +25,12 @@ impl LocalMountManager {
     pub fn new() -> Self {
         Self::default()
     }
+
+    fn lock_mounts(&self) -> CloudFsResult<MutexGuard<'_, HashMap<MountId, PathBuf>>> {
+        self.mounts.lock().map_err(|_| CloudFsError::Unavailable {
+            message: "local mount registry lock poisoned".to_owned(),
+        })
+    }
 }
 
 #[async_trait]
@@ -34,15 +40,15 @@ impl MountManager for LocalMountManager {
     }
 
     async fn mount(&self, req: MountRequest) -> CloudFsResult<MountedVolume> {
-        req.target.validate()?;
-        let VolumeTarget::Local { ref root_dir } = req.target else {
+        let Some(local_target) = req.target.as_local() else {
             return Err(CloudFsError::Unsupported {
                 operation: "mount".to_owned(),
                 reason: "LocalMountManager only supports VolumeTarget::Local".to_owned(),
             });
         };
+        let root_dir = local_target.root_dir().to_path_buf();
 
-        if let Ok(meta) = tokio::fs::symlink_metadata(root_dir).await {
+        if let Ok(meta) = tokio::fs::symlink_metadata(&root_dir).await {
             if meta.file_type().is_symlink() {
                 return Err(CloudFsError::InvalidPath {
                     path: root_dir.display().to_string(),
@@ -55,7 +61,7 @@ impl MountManager for LocalMountManager {
                 });
             }
         } else {
-            tokio::fs::create_dir_all(root_dir)
+            tokio::fs::create_dir_all(&root_dir)
                 .await
                 .map_err(|source| CloudFsError::Io {
                     context: format!("create local mount dir {}", root_dir.display()),
@@ -64,31 +70,24 @@ impl MountManager for LocalMountManager {
         }
 
         let id = MountId::new(format!("local-{}", Uuid::new_v4()));
-        {
-            let mut guard = self.mounts.lock().map_err(|_| CloudFsError::Unavailable {
-                message: "local mount registry lock poisoned".to_owned(),
-            })?;
-            guard.insert(id.clone(), root_dir.clone());
-        }
+        self.lock_mounts()?.insert(id.clone(), root_dir.clone());
 
         Ok(MountedVolume {
             id,
-            local_path: root_dir.clone(),
+            local_path: root_dir,
             mode: MountMode::DirectLocal,
             target: req.target,
         })
     }
 
     async fn status(&self, id: &MountId) -> CloudFsResult<MountStatus> {
-        let local_path = {
-            let guard = self.mounts.lock().map_err(|_| CloudFsError::Unavailable {
-                message: "local mount registry lock poisoned".to_owned(),
-            })?;
-            guard.get(id).cloned()
-        }
-        .ok_or_else(|| CloudFsError::NotFound {
-            path: id.to_string(),
-        })?;
+        let local_path =
+            self.lock_mounts()?
+                .get(id)
+                .cloned()
+                .ok_or_else(|| CloudFsError::NotFound {
+                    path: id.to_string(),
+                })?;
 
         let health = match tokio::fs::metadata(&local_path).await {
             Ok(meta) if meta.is_dir() => MountHealth::Active,
@@ -109,13 +108,7 @@ impl MountManager for LocalMountManager {
     }
 
     async fn drain(&self, id: &MountId, _timeout: Duration) -> CloudFsResult<()> {
-        let exists = {
-            let guard = self.mounts.lock().map_err(|_| CloudFsError::Unavailable {
-                message: "local mount registry lock poisoned".to_owned(),
-            })?;
-            guard.contains_key(id)
-        };
-        if !exists {
+        if !self.lock_mounts()?.contains_key(id) {
             return Err(CloudFsError::NotFound {
                 path: id.to_string(),
             });
@@ -124,13 +117,7 @@ impl MountManager for LocalMountManager {
     }
 
     async fn unmount(&self, id: &MountId) -> CloudFsResult<()> {
-        let removed = {
-            let mut guard = self.mounts.lock().map_err(|_| CloudFsError::Unavailable {
-                message: "local mount registry lock poisoned".to_owned(),
-            })?;
-            guard.remove(id)
-        };
-        if removed.is_none() {
+        if self.lock_mounts()?.remove(id).is_none() {
             return Err(CloudFsError::NotFound {
                 path: id.to_string(),
             });

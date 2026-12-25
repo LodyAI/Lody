@@ -7,8 +7,8 @@ use async_trait::async_trait;
 use bytes::Bytes;
 use cloudfs_core::{
     ByteStream, CloudFsError, CloudFsResult, FileContent, FileEntry, FileKind, FileStat, FindQuery,
-    FsStore, SearchHit, SearchQuery, StoreCapabilities, VolumePath, WriteOptions, WriteResult,
-    matches_glob, sha256_hex, walk_files,
+    FsStore, Revision, SearchHit, SearchQuery, VolumePath, WriteCondition, WriteOptions,
+    WriteResult, ensure_non_root, matches_glob, sha256_hex, walk_files,
 };
 use futures_util::stream;
 use std::collections::BTreeMap;
@@ -178,81 +178,145 @@ impl LocalFsStore {
         Ok(())
     }
 
-    async fn hash_disk_file_streaming(abs_path: &Path) -> CloudFsResult<(String, i64)> {
-        use sha2::{Digest, Sha256};
-
+    async fn ensure_regular_file_meta(
+        path: &VolumePath,
+        abs_path: &Path,
+    ) -> CloudFsResult<std::fs::Metadata> {
         let meta = tokio::fs::symlink_metadata(abs_path)
             .await
-            .map_err(|source| map_io_err(abs_path, source))?;
+            .map_err(|err| map_not_found_or_io(path, err))?;
         if meta.file_type().is_symlink() {
             return Err(CloudFsError::InvalidPath {
-                path: abs_path.display().to_string(),
+                path: path.to_string(),
                 reason: "symbolic links are not permitted".to_owned(),
             });
         }
         if meta.is_dir() {
             return Err(CloudFsError::InvalidPath {
-                path: abs_path.display().to_string(),
+                path: path.to_string(),
                 reason: "expected regular file, found directory".to_owned(),
             });
         }
+        Ok(meta)
+    }
+
+    async fn hash_disk_file_streaming(
+        path: &VolumePath,
+        abs_path: &Path,
+    ) -> CloudFsResult<(String, i64)> {
+        use sha2::{Digest, Sha256};
+
+        let meta = Self::ensure_regular_file_meta(path, abs_path).await?;
         let mut file = tokio::fs::File::open(abs_path)
             .await
-            .map_err(|source| map_io_err(abs_path, source))?;
+            .map_err(|err| map_not_found_or_io(path, err))?;
         let mut hasher = Sha256::new();
         let mut buf = vec![0u8; STREAM_CHUNK_BYTES];
         loop {
             let n = file
                 .read(&mut buf)
                 .await
-                .map_err(|source| map_io_err(abs_path, source))?;
+                .map_err(|err| map_not_found_or_io(path, err))?;
             if n == 0 {
                 break;
             }
             hasher.update(&buf[..n]);
         }
-        let mtime_ms = system_time_to_ms(meta.modified().ok());
-        Ok((hex::encode(hasher.finalize()), mtime_ms))
+        Ok((
+            hex::encode(hasher.finalize()),
+            system_time_to_ms(meta.modified().ok()),
+        ))
     }
 
-    async fn read_disk_file_and_hash(abs_path: &Path) -> CloudFsResult<(Bytes, String, i64)> {
-        let meta = tokio::fs::symlink_metadata(abs_path)
-            .await
-            .map_err(|source| map_io_err(abs_path, source))?;
-        if meta.file_type().is_symlink() {
-            return Err(CloudFsError::InvalidPath {
-                path: abs_path.display().to_string(),
-                reason: "symbolic links are not permitted".to_owned(),
-            });
-        }
-        if meta.is_dir() {
-            return Err(CloudFsError::InvalidPath {
-                path: abs_path.display().to_string(),
-                reason: "expected regular file, found directory".to_owned(),
-            });
-        }
+    async fn read_disk_file_and_hash(
+        path: &VolumePath,
+        abs_path: &Path,
+    ) -> CloudFsResult<(Bytes, String, i64)> {
+        let meta = Self::ensure_regular_file_meta(path, abs_path).await?;
         let raw = tokio::fs::read(abs_path)
             .await
-            .map_err(|source| map_io_err(abs_path, source))?;
+            .map_err(|err| map_not_found_or_io(path, err))?;
         let sha = sha256_hex(&raw);
-        let mtime_ms = system_time_to_ms(meta.modified().ok());
-        Ok((Bytes::from(raw), sha, mtime_ms))
+        Ok((
+            Bytes::from(raw),
+            sha,
+            system_time_to_ms(meta.modified().ok()),
+        ))
+    }
+
+    async fn evaluate_write_precondition(
+        ledger: &RevisionLedger,
+        path: &VolumePath,
+        abs: &Path,
+        condition: WriteCondition,
+    ) -> CloudFsResult<Revision> {
+        let current_rev = match tokio::fs::symlink_metadata(abs).await {
+            Ok(meta) => {
+                if meta.file_type().is_symlink() {
+                    return Err(CloudFsError::InvalidPath {
+                        path: path.to_string(),
+                        reason: "symbolic links are not permitted".to_owned(),
+                    });
+                }
+                if meta.is_dir() {
+                    return Err(CloudFsError::AlreadyExists {
+                        path: path.to_string(),
+                    });
+                }
+                let rev = if matches!(condition, WriteCondition::IfRevision(_)) {
+                    let (existing_sha, mtime_ms) =
+                        Self::hash_disk_file_streaming(path, abs).await?;
+                    ledger
+                        .effective_record(path, &existing_sha, mtime_ms)
+                        .revision
+                } else {
+                    ledger.get(path).map_or(Revision::INITIAL, |r| r.revision)
+                };
+                Some(rev)
+            }
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => None,
+            Err(source) => {
+                return Err(CloudFsError::Io {
+                    context: format!("stat `{path}` before write"),
+                    source,
+                });
+            }
+        };
+        condition.evaluate(path, current_rev)
+    }
+
+    async fn commit_write(
+        ledger: &mut RevisionLedger,
+        path: &VolumePath,
+        next_revision: Revision,
+        size_bytes: u64,
+        sha: String,
+        opts: WriteOptions,
+    ) -> CloudFsResult<WriteResult> {
+        let now_ms = system_time_to_ms(Some(SystemTime::now()));
+        ledger.upsert(
+            path,
+            RevisionRecord {
+                revision: next_revision,
+                sha256: sha.clone(),
+                updated_at_ms: now_ms,
+                tags: opts.tags,
+                description: opts.description,
+            },
+        );
+        ledger.persist().await?;
+        Ok(WriteResult {
+            path: path.clone(),
+            size_bytes,
+            revision: Some(next_revision),
+            updated_at_ms: Some(now_ms),
+            sha256: Some(sha),
+        })
     }
 }
 
 #[async_trait]
 impl FsStore for LocalFsStore {
-    fn capabilities(&self) -> StoreCapabilities {
-        StoreCapabilities {
-            semantic_search: false,
-            structured_find: true,
-            batch_ops: false,
-            cas_revisions: true,
-            tags_and_descriptions: true,
-            streaming_uploads: true,
-        }
-    }
-
     async fn stat(&self, path: &VolumePath) -> CloudFsResult<FileStat> {
         let abs = self.resolve_contained(path).await?;
         let meta = tokio::fs::symlink_metadata(&abs)
@@ -284,7 +348,7 @@ impl FsStore for LocalFsStore {
             path: path.clone(),
             kind: FileKind::File,
             size_bytes: meta.len(),
-            revision: Some(rec.map_or(1, |r| r.revision)),
+            revision: Some(rec.map_or(Revision::INITIAL, |r| r.revision)),
             updated_at_ms: Some(rec.map_or(mtime_ms, |r| r.updated_at_ms)),
             // `stat()` does not read file bytes from disk, so leave `sha256` unset rather than
             // returning a potentially stale ledger digest.
@@ -366,9 +430,7 @@ impl FsStore for LocalFsStore {
 
     async fn read(&self, path: &VolumePath) -> CloudFsResult<FileContent> {
         let abs = self.resolve_contained(path).await?;
-        let (bytes, sha, mtime_ms) = Self::read_disk_file_and_hash(&abs)
-            .await
-            .map_err(|err| remap_not_found(path, err))?;
+        let (bytes, sha, mtime_ms) = Self::read_disk_file_and_hash(path, &abs).await?;
         let ledger = self.ledger.lock().await;
         let rec = ledger.effective_record(path, &sha, mtime_ms);
         Ok(FileContent {
@@ -388,21 +450,7 @@ impl FsStore for LocalFsStore {
 
     async fn read_stream(&self, path: &VolumePath) -> CloudFsResult<ByteStream> {
         let abs = self.resolve_contained(path).await?;
-        let meta = tokio::fs::symlink_metadata(&abs)
-            .await
-            .map_err(|err| map_not_found_or_io(path, err))?;
-        if meta.file_type().is_symlink() {
-            return Err(CloudFsError::InvalidPath {
-                path: path.to_string(),
-                reason: "symbolic links are not permitted".to_owned(),
-            });
-        }
-        if meta.is_dir() {
-            return Err(CloudFsError::InvalidPath {
-                path: path.to_string(),
-                reason: "expected regular file, found directory".to_owned(),
-            });
-        }
+        let _ = Self::ensure_regular_file_meta(path, &abs).await?;
         let file = tokio::fs::File::open(&abs)
             .await
             .map_err(|err| map_not_found_or_io(path, err))?;
@@ -431,70 +479,23 @@ impl FsStore for LocalFsStore {
         data: Bytes,
         opts: WriteOptions,
     ) -> CloudFsResult<WriteResult> {
-        if path.is_root() {
-            return Err(CloudFsError::InvalidPath {
-                path: String::new(),
-                reason: "cannot write file at volume root".to_owned(),
-            });
-        }
+        ensure_non_root(path, "write file")?;
         let mut ledger = self.ledger.lock().await;
         let abs = self.resolve_contained(path).await?;
-
-        let current_rev = match tokio::fs::symlink_metadata(&abs).await {
-            Ok(meta) => {
-                if meta.file_type().is_symlink() {
-                    return Err(CloudFsError::InvalidPath {
-                        path: path.to_string(),
-                        reason: "symbolic links are not permitted".to_owned(),
-                    });
-                }
-                if meta.is_dir() {
-                    return Err(CloudFsError::AlreadyExists {
-                        path: path.to_string(),
-                    });
-                }
-                let (_, existing_sha, mtime_ms) = Self::read_disk_file_and_hash(&abs).await?;
-                Some(
-                    ledger
-                        .effective_record(path, &existing_sha, mtime_ms)
-                        .revision,
-                )
-            }
-            Err(err) if err.kind() == std::io::ErrorKind::NotFound => None,
-            Err(source) => {
-                return Err(CloudFsError::Io {
-                    context: format!("stat `{path}` before write"),
-                    source,
-                });
-            }
-        };
-
-        let next_revision = evaluate_cas(path, current_rev, opts.expected_revision)?;
+        let next_revision =
+            Self::evaluate_write_precondition(&ledger, path, &abs, opts.condition).await?;
         self.ensure_parent_dirs(path).await?;
         write_atomic_file(&abs, &data).await?;
-
         let sha = sha256_hex(&data);
-        let now_ms = system_time_to_ms(Some(SystemTime::now()));
-        let size_bytes = data.len() as u64;
-        ledger.upsert(
+        Self::commit_write(
+            &mut ledger,
             path,
-            RevisionRecord {
-                revision: next_revision,
-                sha256: sha.clone(),
-                updated_at_ms: now_ms,
-                tags: opts.tags,
-                description: opts.description,
-            },
-        );
-        ledger.persist().await?;
-
-        Ok(WriteResult {
-            path: path.clone(),
-            size_bytes,
-            revision: next_revision,
-            updated_at_ms: Some(now_ms),
-            sha256: Some(sha),
-        })
+            next_revision,
+            data.len() as u64,
+            sha,
+            opts,
+        )
+        .await
     }
 
     async fn write_stream(
@@ -504,71 +505,14 @@ impl FsStore for LocalFsStore {
         size_bytes: u64,
         opts: WriteOptions,
     ) -> CloudFsResult<WriteResult> {
-        if path.is_root() {
-            return Err(CloudFsError::InvalidPath {
-                path: String::new(),
-                reason: "cannot write file at volume root".to_owned(),
-            });
-        }
+        ensure_non_root(path, "write file")?;
         let mut ledger = self.ledger.lock().await;
         let abs = self.resolve_contained(path).await?;
-
-        let current_rev = match tokio::fs::symlink_metadata(&abs).await {
-            Ok(meta) => {
-                if meta.file_type().is_symlink() {
-                    return Err(CloudFsError::InvalidPath {
-                        path: path.to_string(),
-                        reason: "symbolic links are not permitted".to_owned(),
-                    });
-                }
-                if meta.is_dir() {
-                    return Err(CloudFsError::AlreadyExists {
-                        path: path.to_string(),
-                    });
-                }
-                let rev = if opts.expected_revision.is_some() {
-                    let (existing_sha, mtime_ms) = Self::hash_disk_file_streaming(&abs).await?;
-                    ledger
-                        .effective_record(path, &existing_sha, mtime_ms)
-                        .revision
-                } else {
-                    ledger.get(path).map_or(1, |r| r.revision)
-                };
-                Some(rev)
-            }
-            Err(err) if err.kind() == std::io::ErrorKind::NotFound => None,
-            Err(source) => {
-                return Err(CloudFsError::Io {
-                    context: format!("stat `{path}` before stream write"),
-                    source,
-                });
-            }
-        };
-
-        let next_revision = evaluate_cas(path, current_rev, opts.expected_revision)?;
+        let next_revision =
+            Self::evaluate_write_precondition(&ledger, path, &abs, opts.condition).await?;
         self.ensure_parent_dirs(path).await?;
         let sha = write_stream_atomic_file(&abs, stream, size_bytes, path.as_str()).await?;
-
-        let now_ms = system_time_to_ms(Some(SystemTime::now()));
-        ledger.upsert(
-            path,
-            RevisionRecord {
-                revision: next_revision,
-                sha256: sha.clone(),
-                updated_at_ms: now_ms,
-                tags: opts.tags,
-                description: opts.description,
-            },
-        );
-        ledger.persist().await?;
-
-        Ok(WriteResult {
-            path: path.clone(),
-            size_bytes,
-            revision: next_revision,
-            updated_at_ms: Some(now_ms),
-            sha256: Some(sha),
-        })
+        Self::commit_write(&mut ledger, path, next_revision, size_bytes, sha, opts).await
     }
 
     async fn mkdir(&self, path: &VolumePath) -> CloudFsResult<()> {
@@ -649,7 +593,7 @@ impl FsStore for LocalFsStore {
     async fn copy(&self, from: &VolumePath, to: &VolumePath) -> CloudFsResult<()> {
         let content = self.read(from).await?;
         let opts = WriteOptions {
-            expected_revision: None,
+            condition: WriteCondition::Unconditional,
             tags: content.stat.tags,
             description: content.stat.description,
         };
@@ -660,14 +604,9 @@ impl FsStore for LocalFsStore {
     async fn delete(
         &self,
         path: &VolumePath,
-        expected_revision: Option<i64>,
+        expected_revision: Option<Revision>,
     ) -> CloudFsResult<bool> {
-        if path.is_root() {
-            return Err(CloudFsError::InvalidPath {
-                path: String::new(),
-                reason: "cannot delete volume root".to_owned(),
-            });
-        }
+        ensure_non_root(path, "delete")?;
         let mut ledger = self.ledger.lock().await;
         let abs = self.resolve_contained(path).await?;
         let meta = match tokio::fs::symlink_metadata(&abs).await {
@@ -676,7 +615,7 @@ impl FsStore for LocalFsStore {
                 if let Some(expected) = expected_revision {
                     return Err(CloudFsError::RevisionConflict {
                         path: path.to_string(),
-                        expected: Some(expected),
+                        expected: Some(expected.as_i64()),
                         actual: None,
                         message: "target file does not exist".to_owned(),
                     });
@@ -720,13 +659,13 @@ impl FsStore for LocalFsStore {
         }
 
         if let Some(expected) = expected_revision {
-            let (_, sha, mtime_ms) = Self::read_disk_file_and_hash(&abs).await?;
+            let (sha, mtime_ms) = Self::hash_disk_file_streaming(path, &abs).await?;
             let actual = ledger.effective_record(path, &sha, mtime_ms).revision;
             if actual != expected {
                 return Err(CloudFsError::RevisionConflict {
                     path: path.to_string(),
-                    expected: Some(expected),
-                    actual: Some(actual),
+                    expected: Some(expected.as_i64()),
+                    actual: Some(actual.as_i64()),
                     message: "expected revision does not match current revision".to_owned(),
                 });
             }
@@ -873,39 +812,6 @@ impl FsStore for LocalFsStore {
     }
 }
 
-fn evaluate_cas(
-    path: &VolumePath,
-    current_rev: Option<i64>,
-    expected_revision: Option<i64>,
-) -> CloudFsResult<i64> {
-    match expected_revision {
-        None => Ok(current_rev.unwrap_or(0) + 1),
-        Some(0) => {
-            if let Some(actual) = current_rev {
-                return Err(CloudFsError::RevisionConflict {
-                    path: path.to_string(),
-                    expected: Some(0),
-                    actual: Some(actual),
-                    message: "file already exists".to_owned(),
-                });
-            }
-            Ok(1)
-        }
-        Some(expected) if expected > 0 => match current_rev {
-            Some(actual) if actual == expected => Ok(actual + 1),
-            actual => Err(CloudFsError::RevisionConflict {
-                path: path.to_string(),
-                expected: Some(expected),
-                actual,
-                message: "expected revision does not match current revision".to_owned(),
-            }),
-        },
-        Some(other) => Err(CloudFsError::InvalidArgument {
-            reason: format!("expected_revision must be >= 0, got {other}"),
-        }),
-    }
-}
-
 fn system_time_to_ms(time: Option<SystemTime>) -> i64 {
     time.and_then(|t| t.duration_since(UNIX_EPOCH).ok())
         .map(|d| d.as_millis().min(i64::MAX as u128) as i64)
@@ -922,28 +828,5 @@ fn map_not_found_or_io(path: &VolumePath, err: std::io::Error) -> CloudFsError {
             context: format!("local fs op on `{path}`"),
             source: err,
         }
-    }
-}
-
-fn map_io_err(path: &Path, err: std::io::Error) -> CloudFsError {
-    if err.kind() == std::io::ErrorKind::NotFound {
-        CloudFsError::NotFound {
-            path: path.display().to_string(),
-        }
-    } else {
-        CloudFsError::Io {
-            context: format!("local fs op on {}", path.display()),
-            source: err,
-        }
-    }
-}
-
-fn remap_not_found(path: &VolumePath, err: CloudFsError) -> CloudFsError {
-    if err.is_not_found() {
-        CloudFsError::NotFound {
-            path: path.to_string(),
-        }
-    } else {
-        err
     }
 }

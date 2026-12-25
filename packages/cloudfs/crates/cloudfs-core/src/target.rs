@@ -3,9 +3,9 @@
 use crate::error::{CloudFsError, CloudFsResult};
 use crate::path::VolumePath;
 use async_trait::async_trait;
-use serde::{Deserialize, Serialize};
+use serde::{Deserialize, Deserializer, Serialize};
 use std::fmt;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use url::Url;
 use zeroize::{Zeroize, ZeroizeOnDrop};
 
@@ -64,73 +64,152 @@ pub struct FsCredential {
     pub expires_at_ms: Option<i64>,
 }
 
+/// Validated local filesystem directory target (offline, zero cloud dependencies).
+///
+/// Private fields enforce non-empty `root_dir` at construction and deserialization time.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct LocalTarget {
+    root_dir: PathBuf,
+}
+
+impl LocalTarget {
+    /// Constructs a validated local target.
+    pub fn new(root_dir: impl Into<PathBuf>) -> CloudFsResult<Self> {
+        let root_dir = root_dir.into();
+        if root_dir.as_os_str().is_empty() {
+            return Err(CloudFsError::InvalidTarget {
+                reason: "local root_dir must not be empty".to_owned(),
+            });
+        }
+        Ok(Self { root_dir })
+    }
+
+    /// Returns the validated local directory path.
+    pub fn root_dir(&self) -> &Path {
+        &self.root_dir
+    }
+}
+
+impl<'de> Deserialize<'de> for LocalTarget {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        #[derive(Deserialize)]
+        struct Raw {
+            root_dir: PathBuf,
+        }
+        let raw = Raw::deserialize(deserializer)?;
+        Self::new(raw.root_dir).map_err(serde::de::Error::custom)
+    }
+}
+
+/// Validated regional managed TiDB Cloud Filesystem target.
+///
+/// Private fields enforce non-empty region, HTTPS (or loopback HTTP) origin without
+/// userinfo/query/fragment, and explicit rejection of global `api.drive9.ai` at
+/// construction and deserialization time.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct TiDbFsTarget {
+    region: String,
+    endpoint: Url,
+    root_prefix: VolumePath,
+}
+
+impl TiDbFsTarget {
+    /// Constructs a validated regional TiDB Cloud Filesystem target.
+    pub fn new(
+        region: impl Into<String>,
+        endpoint: Url,
+        root_prefix: VolumePath,
+    ) -> CloudFsResult<Self> {
+        let region = region.into().trim().to_owned();
+        validate_tidbfs_endpoint(&region, &endpoint)?;
+        Ok(Self {
+            region,
+            endpoint,
+            root_prefix,
+        })
+    }
+
+    /// Returns the trimmed cloud region identifier.
+    pub fn region(&self) -> &str {
+        &self.region
+    }
+
+    /// Returns the validated regional endpoint URL.
+    pub fn endpoint(&self) -> &Url {
+        &self.endpoint
+    }
+
+    /// Returns the validated root prefix within the TiDB Cloud Filesystem.
+    pub fn root_prefix(&self) -> &VolumePath {
+        &self.root_prefix
+    }
+}
+
+impl<'de> Deserialize<'de> for TiDbFsTarget {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        #[derive(Deserialize)]
+        struct Raw {
+            region: String,
+            endpoint: Url,
+            root_prefix: VolumePath,
+        }
+        let raw = Raw::deserialize(deserializer)?;
+        Self::new(raw.region, raw.endpoint, raw.root_prefix).map_err(serde::de::Error::custom)
+    }
+}
+
 /// Backend-explicit logical volume locator.
 ///
-/// Business callers construct either a local directory target or a regional
-/// managed TiDB Cloud Filesystem target and pass it uniformly across store,
-/// mount, and migration APIs.
+/// Business callers construct either a validated [`LocalTarget`] or a regional
+/// [`TiDbFsTarget`] and pass it uniformly across store, mount, and migration APIs.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum VolumeTarget {
     /// Pure local filesystem directory (offline, zero cloud dependencies).
-    Local { root_dir: PathBuf },
+    Local(LocalTarget),
     /// Managed TiDB Cloud Filesystem (Drive9 regional endpoint + prefix).
-    TiDbFs {
-        region: String,
-        endpoint: Url,
-        root_prefix: VolumePath,
-    },
+    #[serde(rename = "ti_db_fs")]
+    TiDbFs(TiDbFsTarget),
 }
 
 impl VolumeTarget {
     /// Constructs a validated local volume target.
     pub fn local(root_dir: impl Into<PathBuf>) -> CloudFsResult<Self> {
-        let target = Self::Local {
-            root_dir: root_dir.into(),
-        };
-        target.validate()?;
-        Ok(target)
+        Ok(Self::Local(LocalTarget::new(root_dir)?))
     }
 
     /// Constructs a validated managed TiDB Cloud Filesystem target.
-    ///
-    /// Rejects empty regions, the global `api.drive9.ai` endpoint (which does not
-    /// accept TiDB Cloud Filesystem tokens), non-HTTP(S) schemes, non-loopback
-    /// plain HTTP origins, and endpoints carrying query/fragment components.
     pub fn tidbfs(
         region: impl Into<String>,
         endpoint: Url,
         root_prefix: VolumePath,
     ) -> CloudFsResult<Self> {
-        let target = Self::TiDbFs {
-            region: region.into().trim().to_owned(),
+        Ok(Self::TiDbFs(TiDbFsTarget::new(
+            region,
             endpoint,
             root_prefix,
-        };
-        target.validate()?;
-        Ok(target)
-    }
-
-    /// Validates target invariants (also useful after deserialization).
-    pub fn validate(&self) -> CloudFsResult<()> {
-        match self {
-            Self::Local { root_dir } => {
-                if root_dir.as_os_str().is_empty() {
-                    return Err(CloudFsError::InvalidTarget {
-                        reason: "local root_dir must not be empty".to_owned(),
-                    });
-                }
-                Ok(())
-            }
-            Self::TiDbFs {
-                region, endpoint, ..
-            } => validate_tidbfs_endpoint(region, endpoint),
-        }
+        )?))
     }
 
     /// Returns `true` when this target points at a local directory.
     pub fn is_local(&self) -> bool {
-        matches!(self, Self::Local { .. })
+        matches!(self, Self::Local(_))
+    }
+
+    /// Returns the inner [`LocalTarget`] when this is a local volume.
+    pub fn as_local(&self) -> Option<&LocalTarget> {
+        match self {
+            Self::Local(target) => Some(target),
+            Self::TiDbFs(_) => None,
+        }
+    }
+
+    /// Returns the inner [`TiDbFsTarget`] when this is a TiDB FS volume.
+    pub fn as_tidbfs(&self) -> Option<&TiDbFsTarget> {
+        match self {
+            Self::TiDbFs(target) => Some(target),
+            Self::Local(_) => None,
+        }
     }
 }
 
@@ -207,14 +286,19 @@ pub trait CredentialProvider: Send + Sync {
     ) -> CloudFsResult<FsCredential>;
 }
 
-/// Simple static token provider for tests, CLI tooling, and self-managed tokens.
+/// Simple static token provider for tests (`test-support` feature only).
+///
+/// Fails closed with [`CloudFsError::TokenExpired`] on refresh rather than re-serving
+/// a known-expired credential.
+#[cfg(feature = "test-support")]
 #[derive(Debug, Clone)]
 pub struct StaticCredentialProvider {
     credential: FsCredential,
 }
 
+#[cfg(feature = "test-support")]
 impl StaticCredentialProvider {
-    /// Creates a provider that always returns the given token.
+    /// Creates a provider that returns the given static token.
     pub fn new(token: impl Into<String>) -> Self {
         Self {
             credential: FsCredential {
@@ -225,6 +309,7 @@ impl StaticCredentialProvider {
     }
 }
 
+#[cfg(feature = "test-support")]
 #[async_trait]
 impl CredentialProvider for StaticCredentialProvider {
     async fn get_token(
@@ -240,6 +325,8 @@ impl CredentialProvider for StaticCredentialProvider {
         _target: &VolumeTarget,
         _access: AccessMode,
     ) -> CloudFsResult<FsCredential> {
-        Ok(self.credential.clone())
+        Err(CloudFsError::TokenExpired {
+            message: "static test credential cannot be refreshed".to_owned(),
+        })
     }
 }

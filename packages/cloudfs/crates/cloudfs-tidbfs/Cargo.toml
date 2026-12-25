@@ -25,5 +25,6 @@ url.workspace = true
 
 [dev-dependencies]
 axum.workspace = true
+cloudfs-core = { path = "../cloudfs-core", features = ["test-support"] }
 http.workspace = true
 tokio = { workspace = true, features = ["rt-multi-thread", "macros", "net"] }

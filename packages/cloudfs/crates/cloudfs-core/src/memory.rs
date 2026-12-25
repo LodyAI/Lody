@@ -3,19 +3,20 @@
 use crate::error::{CloudFsError, CloudFsResult};
 use crate::path::{VolumePath, matches_glob};
 use crate::store::{
-    ByteStream, FileContent, FileEntry, FileKind, FileStat, FindQuery, FsStore, SearchHit,
-    SearchQuery, StoreCapabilities, WriteOptions, WriteResult, sha256_hex,
+    ByteStream, FileContent, FileEntry, FileKind, FileStat, FindQuery, FsStore, Revision,
+    SearchHit, SearchQuery, WriteOptions, WriteResult, collect_sized_stream, ensure_non_root,
+    sha256_hex,
 };
 use async_trait::async_trait;
-use bytes::{Bytes, BytesMut};
-use futures_util::{TryStreamExt, stream};
+use bytes::Bytes;
+use futures_util::stream;
 use parking_lot::RwLock;
 use std::collections::{BTreeMap, BTreeSet};
 
 #[derive(Debug, Clone)]
 struct StoredFile {
     bytes: Bytes,
-    revision: i64,
+    revision: Revision,
     updated_at_ms: i64,
     sha256: String,
     tags: BTreeMap<String, String>,
@@ -49,36 +50,6 @@ impl InnerState {
     fn has_dir(&self, path: &VolumePath) -> bool {
         path.is_root() || self.dirs.contains(path)
     }
-
-    fn check_cas(&self, path: &VolumePath, expected_revision: Option<i64>) -> CloudFsResult<i64> {
-        let existing_rev = self.files.get(path).map(|f| f.revision);
-        match expected_revision {
-            None => Ok(existing_rev.unwrap_or(0) + 1),
-            Some(0) => {
-                if let Some(actual) = existing_rev {
-                    return Err(CloudFsError::RevisionConflict {
-                        path: path.to_string(),
-                        expected: Some(0),
-                        actual: Some(actual),
-                        message: "file already exists".to_owned(),
-                    });
-                }
-                Ok(1)
-            }
-            Some(expected) if expected > 0 => match existing_rev {
-                Some(actual) if actual == expected => Ok(actual + 1),
-                actual => Err(CloudFsError::RevisionConflict {
-                    path: path.to_string(),
-                    expected: Some(expected),
-                    actual,
-                    message: "expected revision does not match current revision".to_owned(),
-                }),
-            },
-            Some(other) => Err(CloudFsError::InvalidArgument {
-                reason: format!("expected_revision must be >= 0, got {other}"),
-            }),
-        }
-    }
 }
 
 /// Thread-safe, deterministic in-memory [`FsStore`] honoring CAS revisions, tags, and search/find.
@@ -96,17 +67,6 @@ impl InMemoryFsStore {
 
 #[async_trait]
 impl FsStore for InMemoryFsStore {
-    fn capabilities(&self) -> StoreCapabilities {
-        StoreCapabilities {
-            semantic_search: false,
-            structured_find: true,
-            batch_ops: false,
-            cas_revisions: true,
-            tags_and_descriptions: true,
-            streaming_uploads: true,
-        }
-    }
-
     async fn stat(&self, path: &VolumePath) -> CloudFsResult<FileStat> {
         let state = self.state.read();
         if let Some(file) = state.files.get(path) {
@@ -230,19 +190,15 @@ impl FsStore for InMemoryFsStore {
         data: Bytes,
         opts: WriteOptions,
     ) -> CloudFsResult<WriteResult> {
-        if path.is_root() {
-            return Err(CloudFsError::InvalidPath {
-                path: String::new(),
-                reason: "cannot write file at volume root".to_owned(),
-            });
-        }
+        ensure_non_root(path, "write file")?;
         let mut state = self.state.write();
         if state.dirs.contains(path) {
             return Err(CloudFsError::AlreadyExists {
                 path: path.to_string(),
             });
         }
-        let revision = state.check_cas(path, opts.expected_revision)?;
+        let existing_rev = state.files.get(path).map(|f| f.revision);
+        let revision = opts.condition.evaluate(path, existing_rev)?;
         let ts = state.next_ts();
         let sha = sha256_hex(&data);
         let size_bytes = data.len() as u64;
@@ -261,7 +217,7 @@ impl FsStore for InMemoryFsStore {
         Ok(WriteResult {
             path: path.clone(),
             size_bytes,
-            revision,
+            revision: Some(revision),
             updated_at_ms: Some(ts),
             sha256: Some(sha),
         })
@@ -270,23 +226,12 @@ impl FsStore for InMemoryFsStore {
     async fn write_stream(
         &self,
         path: &VolumePath,
-        mut stream: ByteStream,
+        stream: ByteStream,
         size_bytes: u64,
         opts: WriteOptions,
     ) -> CloudFsResult<WriteResult> {
-        let mut buf = BytesMut::with_capacity(size_bytes.min(1024 * 1024) as usize);
-        while let Some(chunk) = stream.try_next().await? {
-            buf.extend_from_slice(&chunk);
-        }
-        if buf.len() as u64 != size_bytes {
-            return Err(CloudFsError::InvalidArgument {
-                reason: format!(
-                    "stream size mismatch on `{path}`: expected {size_bytes}, received {}",
-                    buf.len()
-                ),
-            });
-        }
-        self.write(path, buf.freeze(), opts).await
+        let bytes = collect_sized_stream(stream, size_bytes, path).await?;
+        self.write(path, bytes, opts).await
     }
 
     async fn mkdir(&self, path: &VolumePath) -> CloudFsResult<()> {
@@ -323,7 +268,7 @@ impl FsStore for InMemoryFsStore {
             });
         }
         if let Some(mut file) = state.files.remove(from) {
-            file.revision += 1;
+            file.revision = file.revision.next();
             file.updated_at_ms = state.next_ts();
             state.ensure_parents(to);
             state.files.insert(to.clone(), file);
@@ -377,13 +322,19 @@ impl FsStore for InMemoryFsStore {
     }
 
     async fn copy(&self, from: &VolumePath, to: &VolumePath) -> CloudFsResult<()> {
+        ensure_non_root(from, "copy")?;
+        ensure_non_root(to, "copy")?;
         let mut state = self.state.write();
         let Some(mut copied) = state.files.get(from).cloned() else {
             return Err(CloudFsError::NotFound {
                 path: from.to_string(),
             });
         };
-        let next_rev = state.files.get(to).map(|f| f.revision).unwrap_or(0) + 1;
+        let next_rev = state
+            .files
+            .get(to)
+            .map(|f| f.revision.next())
+            .unwrap_or(Revision::INITIAL);
         copied.revision = next_rev;
         copied.updated_at_ms = state.next_ts();
         state.ensure_parents(to);
@@ -394,8 +345,9 @@ impl FsStore for InMemoryFsStore {
     async fn delete(
         &self,
         path: &VolumePath,
-        expected_revision: Option<i64>,
+        expected_revision: Option<Revision>,
     ) -> CloudFsResult<bool> {
+        ensure_non_root(path, "delete")?;
         let mut state = self.state.write();
         if let Some(existing) = state.files.get(path) {
             if let Some(expected) = expected_revision
@@ -403,8 +355,8 @@ impl FsStore for InMemoryFsStore {
             {
                 return Err(CloudFsError::RevisionConflict {
                     path: path.to_string(),
-                    expected: Some(expected),
-                    actual: Some(existing.revision),
+                    expected: Some(expected.as_i64()),
+                    actual: Some(existing.revision.as_i64()),
                     message: "expected revision does not match current revision".to_owned(),
                 });
             }
@@ -428,7 +380,7 @@ impl FsStore for InMemoryFsStore {
         if let Some(expected) = expected_revision {
             return Err(CloudFsError::RevisionConflict {
                 path: path.to_string(),
-                expected: Some(expected),
+                expected: Some(expected.as_i64()),
                 actual: None,
                 message: "target file does not exist".to_owned(),
             });

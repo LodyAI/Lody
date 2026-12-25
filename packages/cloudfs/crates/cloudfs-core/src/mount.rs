@@ -31,13 +31,16 @@ impl fmt::Display for MountId {
 }
 
 /// Workload profile controlling durability and local-overlay behavior on FUSE mounts.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "profile", rename_all = "snake_case")]
 pub enum MountProfile {
     /// Small-file workloads (e.g. Artifacts): prioritize cross-device visibility (`close-sync` on FUSE).
     ImmediateSync,
     /// Code workspaces: enable local overlay rules (`coding-agent`) so dependencies and build outputs stay local.
-    CodingWorkspace,
+    CodingWorkspace {
+        /// Optional explicit local overlay directory; when `None`, the mount manager allocates an isolated root.
+        local_overlay_root: Option<PathBuf>,
+    },
 }
 
 /// Caller preference for how a remote volume should be mounted on the host.
@@ -78,10 +81,6 @@ pub struct MountRequest {
     pub requested_mode: RequestedMountMode,
     /// Requested credential access scope for remote mounts.
     pub access: AccessMode,
-    /// Local overlay root directory required when mounting `CodingWorkspace` in FUSE mode.
-    pub local_overlay_root: Option<PathBuf>,
-    /// Optional unique client actor ID attached to remote requests for event self-filtering.
-    pub actor_id: Option<String>,
 }
 
 /// Handle representing an active mounted volume usable as an ordinary host directory.

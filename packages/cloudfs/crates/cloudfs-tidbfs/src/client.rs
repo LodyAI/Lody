@@ -1,27 +1,26 @@
-//! TiDB Cloud Filesystem (Drive9) HTTP data-plane client implementing [`FsStore`] and [`BatchStore`].
+//! TiDB Cloud Filesystem (Drive9) HTTP data-plane client implementing [`FsStore`].
 
 use crate::config::TiDbFsConfig;
 use crate::wire::{
-    WireBatchReadSmallRequest, WireBatchReadSmallResponse, WireBatchStatRequest,
-    WireBatchStatResponse, WireBatchWriteEntry, WireBatchWriteRequest, WireBatchWriteResponse,
     WireListResponse, WireSearchItem, WireWriteResponse, classify_http_error, encoded_fs_path,
-    insert_source_path_header, parse_header_bool, parse_header_i64, parse_header_u64,
-    parse_mtime_ms, rebase_remote_path,
+    insert_source_path_header, normalize_epoch_ms, parse_header_bool, parse_header_revision,
+    parse_header_u64, parse_mtime_ms, rebase_remote_path,
 };
 use async_trait::async_trait;
-use base64::Engine as _;
 use bytes::Bytes;
 use cloudfs_core::{
-    BatchReadItem, BatchStatItem, BatchStore, BatchWriteItem, BatchWriteResult, ByteStream,
-    CloudFsError, CloudFsResult, CredentialProvider, FileContent, FileEntry, FileKind, FileStat,
-    FindQuery, FsCredential, FsStore, SearchHit, SearchQuery, StoreCapabilities, VolumePath,
-    WriteOptions, WriteResult, is_secure_credential_origin, sha256_hex,
+    ByteStream, CloudFsError, CloudFsResult, CredentialProvider, FileContent, FileEntry, FileKind,
+    FileStat, FindQuery, FsCredential, FsStore, Revision, SearchHit, SearchQuery, VolumePath,
+    VolumeTarget, WriteOptions, WriteResult, collect_sized_stream, ensure_non_root,
+    is_secure_credential_origin, sha256_hex,
 };
 use futures_util::{TryStreamExt, stream};
 use reqwest::header::{
     AUTHORIZATION, CONTENT_LENGTH, CONTENT_TYPE, HeaderMap, HeaderName, HeaderValue, RETRY_AFTER,
 };
 use reqwest::{Method, StatusCode};
+use serde::Serialize;
+use serde::de::DeserializeOwned;
 use std::collections::{BTreeMap, HashSet};
 use std::sync::Arc;
 use std::time::Duration;
@@ -35,6 +34,7 @@ const REMOVE_ALL_MAX_RETRY_DELAY_SECS: u64 = 60;
 /// Pure Rust HTTP data-plane store backed by a managed TiDB Cloud Filesystem regional endpoint.
 pub struct TiDbFsStore {
     config: TiDbFsConfig,
+    volume_target: VolumeTarget,
     base_url: String,
     endpoint: Url,
     root_prefix: VolumePath,
@@ -59,11 +59,10 @@ impl TiDbFsStore {
         config: TiDbFsConfig,
         credentials: Arc<dyn CredentialProvider>,
     ) -> CloudFsResult<Self> {
-        config.target.validate()?;
-        let (endpoint, root_prefix) = config.endpoint_and_prefix()?;
-        let endpoint = endpoint.clone();
-        let root_prefix = root_prefix.clone();
+        let endpoint = config.target.endpoint().clone();
+        let root_prefix = config.target.root_prefix().clone();
         let base_url = endpoint.as_str().trim_end_matches('/').to_owned();
+        let volume_target = VolumeTarget::TiDbFs(config.target.clone());
 
         let http = match config.http_client.clone() {
             Some(client) => client,
@@ -78,6 +77,7 @@ impl TiDbFsStore {
 
         Ok(Self {
             config,
+            volume_target,
             base_url,
             endpoint,
             root_prefix,
@@ -109,7 +109,7 @@ impl TiDbFsStore {
         }
         let fresh = self
             .credentials
-            .get_token(&self.config.target, self.config.access)
+            .get_token(&self.volume_target, self.config.access)
             .await?;
         let mut guard = self.cached_credential.write().await;
         *guard = Some(fresh.clone());
@@ -119,7 +119,7 @@ impl TiDbFsStore {
     async fn refresh_credential_once(&self) -> CloudFsResult<FsCredential> {
         let fresh = self
             .credentials
-            .refresh_token(&self.config.target, self.config.access)
+            .refresh_token(&self.volume_target, self.config.access)
             .await?;
         let mut guard = self.cached_credential.write().await;
         *guard = Some(fresh.clone());
@@ -155,6 +155,52 @@ impl TiDbFsStore {
     {
         self.send_auth_request(path_hint, Some(self.config.request_timeout), build_req)
             .await
+    }
+
+    /// Sends an authenticated JSON POST request and deserializes the response body.
+    pub(crate) async fn post_json<Req: Serialize, Resp: DeserializeOwned>(
+        &self,
+        path_hint: Option<&str>,
+        url: &str,
+        body: &Req,
+        label: &str,
+    ) -> CloudFsResult<Resp> {
+        let payload = serde_json::to_vec(body).map_err(|err| CloudFsError::InvalidArgument {
+            reason: format!("serialize {label}: {err}"),
+        })?;
+        let resp = self
+            .send_with_auth_retry(path_hint, |http, mut headers| {
+                headers.insert(CONTENT_TYPE, HeaderValue::from_static("application/json"));
+                http.request(Method::POST, url)
+                    .headers(headers)
+                    .body(payload.clone())
+            })
+            .await?;
+        resp.json().await.map_err(|err| CloudFsError::Unavailable {
+            message: format!("decode {label} response: {}", err.without_url()),
+        })
+    }
+
+    async fn post_with_source_header(
+        &self,
+        to: &VolumePath,
+        full_from: &VolumePath,
+        full_to: &VolumePath,
+        query_flag: &str,
+        header_name: HeaderName,
+    ) -> CloudFsResult<()> {
+        let url = format!("{}?{query_flag}=1", self.fs_url(full_to));
+        let mut src_headers = HeaderMap::new();
+        insert_source_path_header(&mut src_headers, header_name, full_from)?;
+        let _ = self
+            .send_with_auth_retry(Some(to.as_str()), |http, mut headers| {
+                for (k, v) in &src_headers {
+                    headers.insert(k.clone(), v.clone());
+                }
+                http.request(Method::POST, &url).headers(headers)
+            })
+            .await?;
+        Ok(())
     }
 
     async fn send_auth_request<F>(
@@ -260,17 +306,6 @@ impl TiDbFsStore {
 
 #[async_trait]
 impl FsStore for TiDbFsStore {
-    fn capabilities(&self) -> StoreCapabilities {
-        StoreCapabilities {
-            semantic_search: true,
-            structured_find: true,
-            batch_ops: true,
-            cas_revisions: true,
-            tags_and_descriptions: true,
-            streaming_uploads: true,
-        }
-    }
-
     async fn stat(&self, path: &VolumePath) -> CloudFsResult<FileStat> {
         let full = self.resolve_remote(path)?;
         let url = self.fs_url(&full);
@@ -285,7 +320,7 @@ impl FsStore for TiDbFsStore {
         let revision = if is_dir {
             None
         } else {
-            parse_header_i64(headers, "x-dat9-revision")
+            parse_header_revision(headers, "x-dat9-revision")
         };
         let updated_at_ms =
             parse_mtime_ms(headers.get("x-dat9-mtime").and_then(|v| v.to_str().ok()));
@@ -331,7 +366,7 @@ impl FsStore for TiDbFsStore {
                 http.request(Method::GET, &url).headers(headers)
             })
             .await?;
-        let revision = parse_header_i64(resp.headers(), "x-dat9-revision");
+        let revision = parse_header_revision(resp.headers(), "x-dat9-revision");
         let updated_at_ms = parse_mtime_ms(
             resp.headers()
                 .get("x-dat9-mtime")
@@ -384,22 +419,16 @@ impl FsStore for TiDbFsStore {
         data: Bytes,
         opts: WriteOptions,
     ) -> CloudFsResult<WriteResult> {
-        if path.is_root() {
-            return Err(CloudFsError::InvalidPath {
-                path: String::new(),
-                reason: "cannot write file at volume root".to_owned(),
-            });
-        }
+        ensure_non_root(path, "write")?;
         let size_bytes = data.len() as u64;
+        let full = self.resolve_remote(path)?;
         // Drive9 `IsLargeFile` triggers multipart uploads at `size >= inline_threshold_bytes`.
         if size_bytes >= self.config.inline_threshold_bytes {
-            let full = self.resolve_remote(path)?;
             let byte_stream = Box::pin(stream::once(async move { Ok(data) }));
             return self
                 .upload_stream_v2(path, &full, byte_stream, size_bytes, opts)
                 .await;
         }
-        let full = self.resolve_remote(path)?;
         let url = self.fs_url(&full);
 
         let mut extra_headers: Vec<(HeaderName, HeaderValue)> = Vec::new();
@@ -407,12 +436,7 @@ impl FsStore for TiDbFsStore {
             CONTENT_TYPE,
             HeaderValue::from_static("application/octet-stream"),
         ));
-        if let Some(expected_rev) = opts.expected_revision {
-            if expected_rev < 0 {
-                return Err(CloudFsError::InvalidArgument {
-                    reason: format!("expected_revision must be >= 0, got {expected_rev}"),
-                });
-            }
+        if let Some(expected_rev) = opts.condition.to_wire_expected_revision() {
             let hv = HeaderValue::from_str(&expected_rev.to_string()).map_err(|err| {
                 CloudFsError::InvalidArgument {
                     reason: format!("invalid revision header: {err}"),
@@ -446,17 +470,28 @@ impl FsStore for TiDbFsStore {
             })
             .await?;
 
-        let header_rev = parse_header_i64(resp.headers(), "x-dat9-revision");
+        // Drive9 returns 202 Accepted when the server's inline threshold is lower than ours
+        // and expects the client to switch to `/v2/uploads/*` multipart upload instead.
+        if resp.status() == StatusCode::ACCEPTED {
+            drop(resp.bytes().await);
+            let byte_stream = Box::pin(stream::once(async move { Ok(data) }));
+            return self
+                .upload_stream_v2(path, &full, byte_stream, size_bytes, opts)
+                .await;
+        }
+
+        let header_rev = parse_header_revision(resp.headers(), "x-dat9-revision");
         let body_rev = resp
             .json::<WireWriteResponse>()
             .await
             .ok()
-            .and_then(|b| b.revision);
+            .and_then(|b| b.revision)
+            .and_then(Revision::from_i64);
 
         Ok(WriteResult {
             path: path.clone(),
             size_bytes,
-            revision: body_rev.or(header_rev).unwrap_or(0),
+            revision: body_rev.or(header_rev),
             updated_at_ms: None,
             // TiDB FS PUT responses do not echo a server-verified digest; leave `None` so
             // callers requiring checksum verification read back from the target store.
@@ -467,30 +502,14 @@ impl FsStore for TiDbFsStore {
     async fn write_stream(
         &self,
         path: &VolumePath,
-        mut stream: ByteStream,
+        stream: ByteStream,
         size_bytes: u64,
         opts: WriteOptions,
     ) -> CloudFsResult<WriteResult> {
-        if path.is_root() {
-            return Err(CloudFsError::InvalidPath {
-                path: String::new(),
-                reason: "cannot write file at volume root".to_owned(),
-            });
-        }
+        ensure_non_root(path, "write")?;
         if size_bytes < self.config.inline_threshold_bytes {
-            let mut buf = bytes::BytesMut::with_capacity(size_bytes as usize);
-            while let Some(chunk) = stream.try_next().await? {
-                buf.extend_from_slice(&chunk);
-            }
-            if buf.len() as u64 != size_bytes {
-                return Err(CloudFsError::InvalidArgument {
-                    reason: format!(
-                        "stream size mismatch on `{path}`: expected {size_bytes}, received {}",
-                        buf.len()
-                    ),
-                });
-            }
-            return self.write(path, buf.freeze(), opts).await;
+            let data = collect_sized_stream(stream, size_bytes, path).await?;
+            return self.write(path, data, opts).await;
         }
 
         let full = self.resolve_remote(path)?;
@@ -518,12 +537,8 @@ impl FsStore for TiDbFsStore {
         to: &VolumePath,
         overwrite: bool,
     ) -> CloudFsResult<()> {
-        if from.is_root() || to.is_root() {
-            return Err(CloudFsError::InvalidPath {
-                path: String::new(),
-                reason: "cannot rename volume root".to_owned(),
-            });
-        }
+        ensure_non_root(from, "rename")?;
+        ensure_non_root(to, "rename")?;
         if !overwrite {
             match self.stat(to).await {
                 Ok(_) => {
@@ -537,70 +552,46 @@ impl FsStore for TiDbFsStore {
         }
         let full_from = self.resolve_remote(from)?;
         let full_to = self.resolve_remote(to)?;
-        let url = format!("{}?rename=1", self.fs_url(&full_to));
-        let mut src_headers = HeaderMap::new();
-        insert_source_path_header(
-            &mut src_headers,
-            HeaderName::from_static("x-dat9-rename-source"),
+        self.post_with_source_header(
+            to,
             &full_from,
-        )?;
-        let _ = self
-            .send_with_auth_retry(Some(to.as_str()), |http, mut headers| {
-                for (k, v) in &src_headers {
-                    headers.insert(k.clone(), v.clone());
-                }
-                http.request(Method::POST, &url).headers(headers)
-            })
-            .await?;
-        Ok(())
+            &full_to,
+            "rename",
+            HeaderName::from_static("x-dat9-rename-source"),
+        )
+        .await
     }
 
     async fn copy(&self, from: &VolumePath, to: &VolumePath) -> CloudFsResult<()> {
+        ensure_non_root(from, "copy")?;
+        ensure_non_root(to, "copy")?;
         let full_from = self.resolve_remote(from)?;
         let full_to = self.resolve_remote(to)?;
-        let url = format!("{}?copy=1", self.fs_url(&full_to));
-        let mut src_headers = HeaderMap::new();
-        insert_source_path_header(
-            &mut src_headers,
-            HeaderName::from_static("x-dat9-copy-source"),
+        self.post_with_source_header(
+            to,
             &full_from,
-        )?;
-        let _ = self
-            .send_with_auth_retry(Some(to.as_str()), |http, mut headers| {
-                for (k, v) in &src_headers {
-                    headers.insert(k.clone(), v.clone());
-                }
-                http.request(Method::POST, &url).headers(headers)
-            })
-            .await?;
-        Ok(())
+            &full_to,
+            "copy",
+            HeaderName::from_static("x-dat9-copy-source"),
+        )
+        .await
     }
 
     async fn delete(
         &self,
         path: &VolumePath,
-        expected_revision: Option<i64>,
+        expected_revision: Option<Revision>,
     ) -> CloudFsResult<bool> {
-        if path.is_root() {
-            return Err(CloudFsError::InvalidPath {
-                path: String::new(),
-                reason: "cannot delete volume root".to_owned(),
-            });
-        }
+        ensure_non_root(path, "delete")?;
         let full = self.resolve_remote(path)?;
         let (url, rev_header) = match expected_revision {
-            Some(rev) if rev > 0 => {
-                let hv = HeaderValue::from_str(&rev.to_string()).map_err(|err| {
+            Some(rev) => {
+                let hv = HeaderValue::from_str(&rev.get().to_string()).map_err(|err| {
                     CloudFsError::InvalidArgument {
                         reason: format!("invalid revision header: {err}"),
                     }
                 })?;
                 (format!("{}?kind=file", self.fs_url(&full)), Some(hv))
-            }
-            Some(other) => {
-                return Err(CloudFsError::InvalidArgument {
-                    reason: format!("delete expected_revision must be > 0, got {other}"),
-                });
             }
             None => (self.fs_url(&full), None),
         };
@@ -627,9 +618,11 @@ impl FsStore for TiDbFsStore {
         let full = self.resolve_remote(path)?;
         let url = format!("{}?recursive=1", self.fs_url(&full));
         let mut backoff = Duration::from_secs(1);
+        let mut credential = self.get_credential().await?;
+        let mut refreshed_auth = false;
+        let mut service_unavailable_retries = 0u32;
 
-        for attempt in 0..=REMOVE_ALL_MAX_RETRIES {
-            let credential = self.get_credential().await?;
+        loop {
             let headers = self.build_base_headers(&credential)?;
             let resp = self
                 .http
@@ -645,35 +638,19 @@ impl FsStore for TiDbFsStore {
                     ),
                 })?;
 
-            if resp.status() == StatusCode::UNAUTHORIZED {
+            if resp.status() == StatusCode::UNAUTHORIZED && !refreshed_auth {
                 drop(resp.bytes().await);
-                let refreshed = self.refresh_credential_once().await?;
-                let retry_headers = self.build_base_headers(&refreshed)?;
-                let retry_resp = self
-                    .http
-                    .request(Method::DELETE, &url)
-                    .headers(retry_headers)
-                    .timeout(self.config.request_timeout)
-                    .send()
-                    .await
-                    .map_err(|err| CloudFsError::Unavailable {
-                        message: format!(
-                            "recursive delete `{path}` retry transport error: {}",
-                            err.without_url()
-                        ),
-                    })?;
-                if retry_resp.status().is_success() || retry_resp.status() == StatusCode::NOT_FOUND
-                {
-                    return Ok(());
-                }
-                return Err(classify_http_error(retry_resp, Some(path.as_str())).await);
+                credential = self.refresh_credential_once().await?;
+                refreshed_auth = true;
+                continue;
             }
 
             if resp.status().is_success() || resp.status() == StatusCode::NOT_FOUND {
                 return Ok(());
             }
 
-            if resp.status() == StatusCode::SERVICE_UNAVAILABLE && attempt < REMOVE_ALL_MAX_RETRIES
+            if resp.status() == StatusCode::SERVICE_UNAVAILABLE
+                && service_unavailable_retries < REMOVE_ALL_MAX_RETRIES
             {
                 let delay = resp
                     .headers()
@@ -685,15 +662,12 @@ impl FsStore for TiDbFsStore {
                 drop(resp.bytes().await);
                 tokio::time::sleep(delay).await;
                 backoff = (backoff * 2).min(Duration::from_secs(REMOVE_ALL_MAX_RETRY_DELAY_SECS));
+                service_unavailable_retries += 1;
                 continue;
             }
 
             return Err(classify_http_error(resp, Some(path.as_str())).await);
         }
-
-        Err(CloudFsError::Unavailable {
-            message: format!("recursive delete `{path}` exhausted 503 retries"),
-        })
     }
 
     async fn search(&self, query: SearchQuery) -> CloudFsResult<Vec<SearchHit>> {
@@ -781,186 +755,6 @@ impl FsStore for TiDbFsStore {
     }
 }
 
-#[async_trait]
-impl BatchStore for TiDbFsStore {
-    async fn batch_stat(&self, paths: &[VolumePath]) -> CloudFsResult<Vec<BatchStatItem>> {
-        if paths.is_empty() {
-            return Ok(Vec::new());
-        }
-        let wire_paths = paths
-            .iter()
-            .map(|p| Ok(self.resolve_remote(p)?.to_remote_absolute()))
-            .collect::<CloudFsResult<Vec<_>>>()?;
-        let payload =
-            serde_json::to_vec(&WireBatchStatRequest { paths: wire_paths }).map_err(|err| {
-                CloudFsError::InvalidArgument {
-                    reason: format!("serialize batch-stat: {err}"),
-                }
-            })?;
-        let url = format!("{}/v1/fs:batch-stat", self.base_url);
-        let resp = self
-            .send_with_auth_retry(None, |http, mut headers| {
-                headers.insert(CONTENT_TYPE, HeaderValue::from_static("application/json"));
-                http.request(Method::POST, &url)
-                    .headers(headers)
-                    .body(payload.clone())
-            })
-            .await?;
-        let parsed: WireBatchStatResponse =
-            resp.json().await.map_err(|err| CloudFsError::Unavailable {
-                message: format!("decode batch-stat response: {err}"),
-            })?;
-
-        let mut out = Vec::with_capacity(parsed.results.len());
-        for entry in parsed.results {
-            let rel = rebase_remote_path(&entry.path, &self.root_prefix)?;
-            let stat = (entry.status == StatusCode::OK.as_u16()).then(|| FileStat {
-                path: rel.clone(),
-                kind: if entry.is_dir {
-                    FileKind::Directory
-                } else {
-                    FileKind::File
-                },
-                size_bytes: u64::try_from(entry.size).unwrap_or(0),
-                revision: if entry.is_dir { None } else { entry.revision },
-                updated_at_ms: entry.mtime.map(|m| {
-                    if m.abs() < 10_000_000_000 {
-                        m * 1000
-                    } else {
-                        m
-                    }
-                }),
-                sha256: None,
-                tags: BTreeMap::new(),
-                description: None,
-            });
-            out.push(BatchStatItem {
-                path: rel,
-                status: entry.status,
-                stat,
-                error: entry.error,
-            });
-        }
-        Ok(out)
-    }
-
-    async fn batch_read_small(
-        &self,
-        paths: &[VolumePath],
-        max_bytes: Option<u64>,
-    ) -> CloudFsResult<Vec<BatchReadItem>> {
-        if paths.is_empty() {
-            return Ok(Vec::new());
-        }
-        let wire_paths = paths
-            .iter()
-            .map(|p| Ok(self.resolve_remote(p)?.to_remote_absolute()))
-            .collect::<CloudFsResult<Vec<_>>>()?;
-        let payload = serde_json::to_vec(&WireBatchReadSmallRequest {
-            paths: wire_paths,
-            max_bytes,
-        })
-        .map_err(|err| CloudFsError::InvalidArgument {
-            reason: format!("serialize batch-read-small: {err}"),
-        })?;
-        let url = format!("{}/v1/fs:batch-read-small", self.base_url);
-        let resp = self
-            .send_with_auth_retry(None, |http, mut headers| {
-                headers.insert(CONTENT_TYPE, HeaderValue::from_static("application/json"));
-                http.request(Method::POST, &url)
-                    .headers(headers)
-                    .body(payload.clone())
-            })
-            .await?;
-        let parsed: WireBatchReadSmallResponse =
-            resp.json().await.map_err(|err| CloudFsError::Unavailable {
-                message: format!("decode batch-read-small response: {err}"),
-            })?;
-
-        let mut out = Vec::with_capacity(parsed.results.len());
-        for entry in parsed.results {
-            let rel = rebase_remote_path(&entry.path, &self.root_prefix)?;
-            let bytes = if entry.status == StatusCode::OK.as_u16() {
-                match entry.data {
-                    Some(b64) => Some(Bytes::from(
-                        base64::engine::general_purpose::STANDARD
-                            .decode(b64)
-                            .map_err(|err| CloudFsError::Unavailable {
-                                message: format!("decode base64 content for `{rel}`: {err}"),
-                            })?,
-                    )),
-                    // Go's `json:"data,omitempty"` omits `data` for valid 0-byte files.
-                    None if entry.size == 0 => Some(Bytes::new()),
-                    None => {
-                        return Err(CloudFsError::Unavailable {
-                            message: format!(
-                                "batch-read-small returned status 200 without data for `{rel}` (size={})",
-                                entry.size
-                            ),
-                        });
-                    }
-                }
-            } else {
-                None
-            };
-            out.push(BatchReadItem {
-                path: rel,
-                status: entry.status,
-                bytes,
-                revision: entry.revision,
-                error: entry.error,
-            });
-        }
-        Ok(out)
-    }
-
-    async fn batch_write(&self, items: &[BatchWriteItem]) -> CloudFsResult<Vec<BatchWriteResult>> {
-        if items.is_empty() {
-            return Ok(Vec::new());
-        }
-        let mut wire_items = Vec::with_capacity(items.len());
-        for item in items {
-            let full = self.resolve_remote(&item.path)?;
-            wire_items.push(WireBatchWriteEntry {
-                path: full.to_remote_absolute(),
-                data: base64::engine::general_purpose::STANDARD.encode(&item.data),
-                expected_revision: item.expected_revision.unwrap_or(-1),
-            });
-        }
-        let payload =
-            serde_json::to_vec(&WireBatchWriteRequest { items: wire_items }).map_err(|err| {
-                CloudFsError::InvalidArgument {
-                    reason: format!("serialize batch-write: {err}"),
-                }
-            })?;
-        let url = format!("{}/v1/fs:batch-write", self.base_url);
-        let resp = self
-            .send_with_auth_retry(None, |http, mut headers| {
-                headers.insert(CONTENT_TYPE, HeaderValue::from_static("application/json"));
-                http.request(Method::POST, &url)
-                    .headers(headers)
-                    .body(payload.clone())
-            })
-            .await?;
-        let parsed: WireBatchWriteResponse =
-            resp.json().await.map_err(|err| CloudFsError::Unavailable {
-                message: format!("decode batch-write response: {err}"),
-            })?;
-
-        let mut out = Vec::with_capacity(parsed.results.len());
-        for entry in parsed.results {
-            let rel = rebase_remote_path(&entry.path, &self.root_prefix)?;
-            out.push(BatchWriteResult {
-                path: rel,
-                status: entry.status,
-                revision: entry.revision,
-                error: entry.error,
-            });
-        }
-        Ok(out)
-    }
-}
-
 fn map_wire_entries(
     parent_rel: &VolumePath,
     wire: Vec<crate::wire::WireFileInfo>,
@@ -980,14 +774,12 @@ fn map_wire_entries(
                 FileKind::File
             },
             size_bytes: u64::try_from(item.size).unwrap_or(0),
-            revision: item.revision,
-            updated_at_ms: item.mtime.map(|m| {
-                if m.abs() < 10_000_000_000 {
-                    m * 1000
-                } else {
-                    m
-                }
-            }),
+            revision: if item.is_dir {
+                None
+            } else {
+                item.revision.and_then(Revision::from_i64)
+            },
+            updated_at_ms: item.mtime.map(normalize_epoch_ms),
         });
     }
     Ok(out)

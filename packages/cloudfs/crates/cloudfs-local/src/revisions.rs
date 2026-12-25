@@ -1,17 +1,19 @@
 //! Lightweight CAS revision and metadata ledger for [`crate::LocalFsStore`].
 
-use cloudfs_core::{ByteStream, CloudFsError, CloudFsResult, VolumePath};
+use cloudfs_core::{ByteStream, CloudFsError, CloudFsResult, Revision, VolumePath};
 use futures_util::TryStreamExt;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::collections::BTreeMap;
+use std::future::Future;
 use std::path::{Path, PathBuf};
+use tokio::io::AsyncWriteExt;
 use uuid::Uuid;
 
 /// Persisted metadata for one tracked local file.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub(crate) struct RevisionRecord {
-    pub revision: i64,
+    pub revision: Revision,
     pub sha256: String,
     pub updated_at_ms: i64,
     #[serde(default)]
@@ -75,14 +77,14 @@ impl RevisionLedger {
         match self.entries.get(path.as_str()) {
             Some(existing) if existing.sha256 == disk_sha256 => existing.clone(),
             Some(existing) => RevisionRecord {
-                revision: existing.revision.saturating_add(1),
+                revision: existing.revision.next(),
                 sha256: disk_sha256.to_owned(),
                 updated_at_ms: disk_mtime_ms,
                 tags: existing.tags.clone(),
                 description: existing.description.clone(),
             },
             None => RevisionRecord {
-                revision: 1,
+                revision: Revision::INITIAL,
                 sha256: disk_sha256.to_owned(),
                 updated_at_ms: disk_mtime_ms,
                 tags: BTreeMap::new(),
@@ -152,35 +154,64 @@ impl RevisionLedger {
     }
 }
 
-/// Atomically writes `data` to `target` using a unique sibling temp file and rename.
-pub(crate) async fn write_atomic_file(target: &Path, data: &[u8]) -> CloudFsResult<()> {
+/// Runs `write_fn` against a unique sibling temporary file, then flushes, fsyncs, and
+/// atomically renames into `target`, removing the temp file on any error.
+async fn with_atomic_temp_file<T, F, Fut>(target: &Path, write_fn: F) -> CloudFsResult<T>
+where
+    F: FnOnce(tokio::fs::File, PathBuf) -> Fut,
+    Fut: Future<Output = CloudFsResult<(tokio::fs::File, T)>>,
+{
     let parent = target.parent().ok_or_else(|| CloudFsError::InvalidPath {
         path: target.display().to_string(),
         reason: "target file has no parent directory".to_owned(),
     })?;
-    let tmp_name = format!(".cloudfs-tmp-{}", Uuid::new_v4());
-    let tmp_path = parent.join(tmp_name);
+    let tmp_path = parent.join(format!(".cloudfs-tmp-{}", Uuid::new_v4()));
 
-    let write_res: std::io::Result<()> = async {
-        use tokio::io::AsyncWriteExt;
-        let mut file = tokio::fs::File::create(&tmp_path).await?;
-        file.write_all(data).await?;
-        file.flush().await?;
-        file.sync_all().await?;
+    let outcome: CloudFsResult<T> = async {
+        let file = tokio::fs::File::create(&tmp_path)
+            .await
+            .map_err(|source| CloudFsError::Io {
+                context: format!("create temp file {}", tmp_path.display()),
+                source,
+            })?;
+        let (mut file, value) = write_fn(file, tmp_path.clone()).await?;
+        file.flush().await.map_err(|source| CloudFsError::Io {
+            context: format!("flush {}", tmp_path.display()),
+            source,
+        })?;
+        file.sync_all().await.map_err(|source| CloudFsError::Io {
+            context: format!("sync {}", tmp_path.display()),
+            source,
+        })?;
         drop(file);
-        tokio::fs::rename(&tmp_path, target).await?;
-        Ok(())
+        tokio::fs::rename(&tmp_path, target)
+            .await
+            .map_err(|source| CloudFsError::Io {
+                context: format!("atomic rename {}", target.display()),
+                source,
+            })?;
+        Ok(value)
     }
     .await;
 
-    if let Err(source) = write_res {
+    if outcome.is_err() {
         drop(tokio::fs::remove_file(&tmp_path).await);
-        return Err(CloudFsError::Io {
-            context: format!("atomic write {}", target.display()),
-            source,
-        });
     }
-    Ok(())
+    outcome
+}
+
+/// Atomically writes `data` to `target` using a unique sibling temp file and rename.
+pub(crate) async fn write_atomic_file(target: &Path, data: &[u8]) -> CloudFsResult<()> {
+    with_atomic_temp_file(target, |mut file, tmp_path| async move {
+        file.write_all(data)
+            .await
+            .map_err(|source| CloudFsError::Io {
+                context: format!("atomic write {}", tmp_path.display()),
+                source,
+            })?;
+        Ok((file, ()))
+    })
+    .await
 }
 
 /// Atomically streams `stream` into `target` via a sibling temp file, hashing SHA-256
@@ -191,22 +222,7 @@ pub(crate) async fn write_stream_atomic_file(
     expected_size: u64,
     path_label: &str,
 ) -> CloudFsResult<String> {
-    let parent = target.parent().ok_or_else(|| CloudFsError::InvalidPath {
-        path: target.display().to_string(),
-        reason: "target file has no parent directory".to_owned(),
-    })?;
-    let tmp_name = format!(".cloudfs-tmp-{}", Uuid::new_v4());
-    let tmp_path = parent.join(tmp_name);
-
-    let result: CloudFsResult<String> = async {
-        use tokio::io::AsyncWriteExt;
-        let mut file =
-            tokio::fs::File::create(&tmp_path)
-                .await
-                .map_err(|source| CloudFsError::Io {
-                    context: format!("create temp file {}", tmp_path.display()),
-                    source,
-                })?;
+    with_atomic_temp_file(target, |mut file, tmp_path| async move {
         let mut hasher = Sha256::new();
         let mut written = 0u64;
 
@@ -236,27 +252,7 @@ pub(crate) async fn write_stream_atomic_file(
             });
         }
 
-        file.flush().await.map_err(|source| CloudFsError::Io {
-            context: format!("flush {}", tmp_path.display()),
-            source,
-        })?;
-        file.sync_all().await.map_err(|source| CloudFsError::Io {
-            context: format!("sync {}", tmp_path.display()),
-            source,
-        })?;
-        drop(file);
-        tokio::fs::rename(&tmp_path, target)
-            .await
-            .map_err(|source| CloudFsError::Io {
-                context: format!("atomic rename {}", target.display()),
-                source,
-            })?;
-        Ok(hex::encode(hasher.finalize()))
-    }
-    .await;
-
-    if result.is_err() {
-        drop(tokio::fs::remove_file(&tmp_path).await);
-    }
-    result
+        Ok((file, hex::encode(hasher.finalize())))
+    })
+    .await
 }

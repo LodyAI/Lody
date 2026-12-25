@@ -7,7 +7,7 @@
 //! volumes (`cloudfs-tidbfs`, `cloudfs-tidbfs-mount`).
 
 pub mod error;
-pub mod extensions;
+#[cfg(feature = "test-support")]
 pub mod memory;
 pub mod migrator;
 pub mod mount;
@@ -16,10 +16,7 @@ pub mod store;
 pub mod target;
 
 pub use error::{CloudFsError, CloudFsResult};
-pub use extensions::{
-    CreateLayerRequest, EventStream, EventWatcher, FsChangeEvent, FsOp, LayerId, LayerInfo,
-    LayerStore, MergeOutcome, ResetReason, WatchOptions,
-};
+#[cfg(feature = "test-support")]
 pub use memory::InMemoryFsStore;
 pub use migrator::{
     MigrationConflictPolicy, MigrationOptions, MigrationPlan, MigrationProgress, MigrationReport,
@@ -31,11 +28,13 @@ pub use mount::{
 };
 pub use path::{MAX_VOLUME_PATH_BYTES, VolumePath, matches_glob};
 pub use store::{
-    BatchReadItem, BatchStatItem, BatchStore, BatchWriteItem, BatchWriteResult, ByteStream,
-    FileContent, FileEntry, FileKind, FileStat, FindQuery, FsStore, SearchHit, SearchQuery,
-    StoreCapabilities, WriteOptions, WriteResult, sha256_hex, walk_files,
+    ByteStream, FileContent, FileEntry, FileKind, FileStat, FindQuery, FsStore, Revision,
+    SearchHit, SearchQuery, WriteCondition, WriteOptions, WriteResult, collect_sized_stream,
+    ensure_non_root, sha256_hex, walk_files,
 };
+#[cfg(feature = "test-support")]
+pub use target::StaticCredentialProvider;
 pub use target::{
-    AccessMode, CredentialProvider, FsCredential, SecretString, StaticCredentialProvider,
+    AccessMode, CredentialProvider, FsCredential, LocalTarget, SecretString, TiDbFsTarget,
     VolumeTarget, is_secure_credential_origin,
 };

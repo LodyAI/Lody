@@ -8,8 +8,8 @@
 
 pub mod client;
 pub mod config;
-pub mod upload;
-pub mod wire;
+mod upload;
+mod wire;
 
 pub use client::TiDbFsStore;
 pub use config::{DEFAULT_INLINE_THRESHOLD_BYTES, DEFAULT_REQUEST_TIMEOUT, TiDbFsConfig};

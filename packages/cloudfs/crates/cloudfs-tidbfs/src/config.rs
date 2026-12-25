@@ -1,6 +1,6 @@
 //! Configuration for [`crate::TiDbFsStore`].
 
-use cloudfs_core::{AccessMode, CloudFsError, CloudFsResult, VolumePath, VolumeTarget};
+use cloudfs_core::{AccessMode, CloudFsResult, TiDbFsTarget, VolumePath};
 use std::time::Duration;
 use url::Url;
 
@@ -19,8 +19,8 @@ pub const DEFAULT_STREAM_IDLE_TIMEOUT: Duration = Duration::from_secs(60);
 /// Configuration for connecting to one scoped prefix on a managed TiDB Cloud Filesystem.
 #[derive(Debug, Clone)]
 pub struct TiDbFsConfig {
-    /// Validated regional TiDB Cloud Filesystem target (`VolumeTarget::TiDbFs`).
-    pub target: VolumeTarget,
+    /// Validated regional TiDB Cloud Filesystem target.
+    pub target: TiDbFsTarget,
     /// Access scope requested from the injected [`cloudfs_core::CredentialProvider`].
     pub access: AccessMode,
     /// Optional unique actor ID sent via `X-Dat9-Actor`.
@@ -38,15 +38,9 @@ pub struct TiDbFsConfig {
 }
 
 impl TiDbFsConfig {
-    /// Constructs a validated configuration from a [`VolumeTarget::TiDbFs`].
-    pub fn new(target: VolumeTarget) -> CloudFsResult<Self> {
-        target.validate()?;
-        if !matches!(target, VolumeTarget::TiDbFs { .. }) {
-            return Err(CloudFsError::InvalidTarget {
-                reason: "TiDbFsConfig requires VolumeTarget::TiDbFs".to_owned(),
-            });
-        }
-        Ok(Self {
+    /// Constructs a configuration from an already-validated [`TiDbFsTarget`].
+    pub fn new(target: TiDbFsTarget) -> Self {
+        Self {
             target,
             access: AccessMode::ReadWrite,
             actor_id: None,
@@ -55,7 +49,7 @@ impl TiDbFsConfig {
             connect_timeout: DEFAULT_CONNECT_TIMEOUT,
             stream_idle_timeout: DEFAULT_STREAM_IDLE_TIMEOUT,
             http_client: None,
-        })
+        }
     }
 
     /// Convenience constructor from explicit region, regional endpoint URL, and root prefix.
@@ -64,8 +58,7 @@ impl TiDbFsConfig {
         endpoint: Url,
         root_prefix: VolumePath,
     ) -> CloudFsResult<Self> {
-        let target = VolumeTarget::tidbfs(region, endpoint, root_prefix)?;
-        Self::new(target)
+        Ok(Self::new(TiDbFsTarget::new(region, endpoint, root_prefix)?))
     }
 
     /// Sets the requested credential access mode.
@@ -105,18 +98,5 @@ impl TiDbFsConfig {
     pub fn with_http_client(mut self, client: reqwest::Client) -> Self {
         self.http_client = Some(client);
         self
-    }
-
-    pub(crate) fn endpoint_and_prefix(&self) -> CloudFsResult<(&Url, &VolumePath)> {
-        match &self.target {
-            VolumeTarget::TiDbFs {
-                endpoint,
-                root_prefix,
-                ..
-            } => Ok((endpoint, root_prefix)),
-            VolumeTarget::Local { .. } => Err(CloudFsError::InvalidTarget {
-                reason: "TiDbFsConfig requires VolumeTarget::TiDbFs".to_owned(),
-            }),
-        }
     }
 }
