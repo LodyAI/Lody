@@ -36,7 +36,7 @@ Read parent rules and linked context.
   Registry, stacking-context (`desktopPanelShell`), and detached-window invariants live in
   [side-panel/AGENTS.md](side-panel/AGENTS.md).
 - Side Chat is a durable child Session (`childSessionPlacement: 'side-panel'`):
-  no top tab or sidebar row; rolls up into parent. Close stops agent, sets `isTabClosed`;
+  no top tab or sidebar row; rolls up into parent. Close sets `isTabClosed`, stops agent;
   mount lazily.
 - `SessionMeta.openedBySessionId` is presentation-only provenance: never
   `parentSessionId`, never rolled into the opener, never filtered out of the

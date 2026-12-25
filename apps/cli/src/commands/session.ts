@@ -1401,12 +1401,17 @@ export function assertCliSessionDeleteAllowed(args: {
  * Verifies CLI permanent-deletion access for a discovered target. Verified
  * workspace owners and admins skip the machine/project editing access check;
  * plain members and unknown roles still require machine editing access.
+ *
+ * In an encrypted workspace, the server's `workspace.role` is never trusted:
+ * the role is read fresh from the encrypted runtime's own member ledger.
  */
 export async function assertCliSessionDeleteTargetAccess(args: {
-  manager: Pick<LoroDocumentManager, 'repo'>;
+  manager: Pick<LoroDocumentManager, 'repo'> &
+    Partial<Pick<LoroDocumentManager, 'isEncryptedWorkspace' | 'getVerifiedEncryptedMemberRole'>>;
   targetId: SessionId;
   currentUserId: string;
   workspaceRole: string | null | undefined;
+  resolveWorkspaceRole?: () => Promise<string | null | undefined>;
   env?: NodeJS.ProcessEnv;
   assertManagementAccess: (targetId: SessionId) => Promise<SessionMeta>;
 }): Promise<void> {
@@ -1416,7 +1421,12 @@ export async function assertCliSessionDeleteTargetAccess(args: {
       'Permanent deletion is not allowed inside an agent session. Use `lody session archive` instead.'
     );
   }
-  const targetMeta = isWorkspaceAdminRole(args.workspaceRole)
+  const effectiveWorkspaceRole = args.manager.isEncryptedWorkspace?.()
+    ? ((await args.manager.getVerifiedEncryptedMemberRole?.()) ?? null)
+    : args.resolveWorkspaceRole
+      ? await args.resolveWorkspaceRole()
+      : args.workspaceRole;
+  const targetMeta = isWorkspaceAdminRole(effectiveWorkspaceRole)
     ? await resolveSessionMetaOrThrow(args.manager as LoroDocumentManager, args.targetId)
     : await args.assertManagementAccess(args.targetId);
   const parentEntry = targetMeta.parentSessionId
@@ -1433,7 +1443,7 @@ export async function assertCliSessionDeleteTargetAccess(args: {
     session: targetMeta,
     parentSession,
     currentUserId: args.currentUserId,
-    workspaceRole: args.workspaceRole,
+    workspaceRole: effectiveWorkspaceRole,
     env,
   });
 }
@@ -7545,6 +7555,14 @@ const sessionDeleteCommand = new Command('delete')
               targetId,
               currentUserId: auth.userId,
               workspaceRole: workspace.role,
+              resolveWorkspaceRole: async () => {
+                try {
+                  const freshWorkspaces = await listWorkspacesForToken(auth.token);
+                  return freshWorkspaces.find((entry) => entry.id === workspace.id)?.role ?? null;
+                } catch {
+                  return null;
+                }
+              },
               assertManagementAccess: (id) =>
                 assertSessionManagementAccess({
                   auth,

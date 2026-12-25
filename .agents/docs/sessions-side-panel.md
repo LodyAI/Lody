@@ -145,11 +145,16 @@ synchronous merge endpoint. Local PR summary access still opens GitHub externall
   offline rule lives ONLY in `getSideChatLauncherState` — the shared fork entry point stays
   offline-clickable.
   Right-panel selection, collapse, route changes, and component cleanup must never delete it. Explicit
-  tab close (× or the native close action) terminates the ACP runtime and then marks the Side Chat closed
-  via `closePersistedSessionTab` (`isTabClosed: true`), hiding it from the side panel across devices while
-  keeping its content and surfacing it in the Closed conversations list to reopen into the right panel.
-  If termination or closing fails, keep the tab so the user can retry. An unused Side Chat follows the same
-  rule as unused tabs (deleted only if never used and the caller may permanently delete it). Parent-session
+  tab close (× or the native close action) closes immediately via `closeSideChatSession`
+  (optimistically removing the tab, persisting `isTabClosed: true`, and hiding it from the side panel
+  across devices while keeping its content and surfacing it in the Closed conversations list to reopen
+  into the right panel), then requests ACP termination without holding the UI if the Side Chat is still
+  closed. If persisting `isTabClosed` fails, roll back the tab and report the error; if only termination
+  fails or times out, keep the Side Chat closed and show a non-modal warning that its agent may still be
+  running. An unused Side Chat keeps a safe stop-before-delete order (falling back to `isTabClosed: true`
+  if stop fails, and deleting only if never used and the caller may permanently delete it). In an
+  archived workspace, `archivedSideSessionsAtomFamily` keeps open Side Chats visible in the right panel
+  and closed Side Chats reachable in the Closed conversations list, review-only. Parent-session
   permanent deletion instead discovers direct `parentSessionId` children and requires the complete metadata
   cache before it selects that destructive set.
   Native fork handoff keeps the source conversation active after RPC acknowledgement while the

@@ -1330,6 +1330,143 @@ describe('useSessionActions', () => {
     }
   });
 
+  it('deletes children sequentially before their parent when both are passed to deleteSessions', async () => {
+    const repo = await LoroRepo.create({});
+    const sharedMachine = 'shared-machine' as MachineId;
+    const parent = {
+      id: 'order-parent' as SessionId,
+      machineId: sharedMachine,
+      userId: 'member-1',
+      title: 'Parent owned by member-1',
+      createdAt: '2026-08-24T00:00:00.000Z',
+    } as SessionMeta;
+    const child = {
+      id: 'order-child' as SessionId,
+      machineId: sharedMachine,
+      parentSessionId: parent.id,
+      userId: 'member-2',
+      title: 'Child authored by member-2 under member-1 parent',
+      createdAt: '2026-08-24T00:01:00.000Z',
+    } as SessionMeta;
+    for (const meta of [parent, child]) {
+      await repo.upsertDocMeta(getSessionRoomId(meta.id), meta);
+    }
+    visibilityIndexOverride.current = {
+      machines: new Map([[sharedMachine, { id: sharedMachine, sharedWithTeam: true }]]),
+      accessByMachineId: new Map([
+        [sharedMachine, { ownerUserId: 'member-2', sharedWithTeam: true }],
+      ]),
+      isLoading: false,
+    };
+    const deleteOrder: string[] = [];
+    const baseWriter = createDirectWorkspaceWriter({ repo } as never);
+    const writer = {
+      ...baseWriter,
+      deleteDoc: async (roomId: string) => {
+        deleteOrder.push(roomId);
+        await baseWriter.deleteDoc(roomId);
+      },
+    };
+    const runtime = createRuntime({ repo, writer });
+    Object.assign(runtime, { accountId: 'member-1' });
+    try {
+      const actions = await renderActions(runtime, {
+        accountId: 'member-1',
+        workspaceRole: 'member',
+      });
+      // Pass parent BEFORE child; without topological ordering parent deletes first and child fails.
+      await actions.deleteSessions([parent.id, child.id]);
+      expect(deleteOrder).toEqual([getSessionRoomId(child.id), getSessionRoomId(parent.id)]);
+      expect(isLoroRepoDocDeleted(await repo.getDocMeta(getSessionRoomId(child.id)))).toBe(true);
+      expect(isLoroRepoDocDeleted(await repo.getDocMeta(getSessionRoomId(parent.id)))).toBe(true);
+    } finally {
+      await repo.destroy();
+    }
+  });
+
+  it('refuses a demoted admin who owns the conversation but lacks machine access (second machine check) and refuses demotion during cancelSessions before deleteDoc', async () => {
+    const repo = await LoroRepo.create({});
+    const unsharedMachine = 'unshared-machine' as MachineId;
+    const ownedByActor = {
+      id: 'demoted-owner-no-machine' as SessionId,
+      machineId: unsharedMachine,
+      userId: 'actor-user',
+      isArchived: true,
+      title: 'Owned by actor without machine access',
+      createdAt: '2026-08-24T00:00:00.000Z',
+    } as SessionMeta;
+    await repo.upsertDocMeta(getSessionRoomId(ownedByActor.id), ownedByActor);
+    visibilityIndexOverride.current = {
+      machines: new Map(),
+      accessByMachineId: new Map(),
+      isLoading: false,
+    };
+    const workspaceId = 'workspace-1' as WorkspaceId;
+    const roleStore = createPlatformStore<{
+      status: 'ready';
+      activeWorkspaceId: string;
+      workspaces: { id: string; name: string; slug: string; role: string }[];
+    }>({
+      status: 'ready',
+      activeWorkspaceId: workspaceId,
+      workspaces: [{ id: workspaceId, name: 'WS', slug: 'ws', role: 'admin' }],
+    });
+    const runtime = createRuntime({ repo, writer: createDirectWorkspaceWriter({ repo } as never) });
+    Object.assign(runtime, { accountId: 'actor-user' });
+    try {
+      const actions = await renderActions(runtime, {
+        accountId: 'actor-user',
+        workspacesState: roleStore,
+      });
+
+      // Case A: Demoted during getDocMeta. Because ownedByActor.userId === 'actor-user',
+      // canPermanentlyDeleteSession would still pass; ONLY the second assertCanManageSessions catches it.
+      const originalGetDocMeta = repo.getDocMeta.bind(repo);
+      let demotedInGetDocMeta = false;
+      vi.spyOn(repo, 'getDocMeta').mockImplementation(async (roomId) => {
+        const res = await originalGetDocMeta(roomId);
+        if (!demotedInGetDocMeta) {
+          demotedInGetDocMeta = true;
+          roleStore.set({
+            status: 'ready',
+            activeWorkspaceId: workspaceId,
+            workspaces: [{ id: workspaceId, name: 'WS', slug: 'ws', role: 'member' }],
+          });
+        }
+        return res;
+      });
+      await expect(actions.deleteArchivedSession(ownedByActor.id)).rejects.toMatchObject({
+        code: 'session_management_denied',
+      });
+      expect(isLoroRepoDocDeleted(await originalGetDocMeta(getSessionRoomId(ownedByActor.id)))).toBe(
+        false
+      );
+      vi.restoreAllMocks();
+
+      // Case B: Demoted DURING pendingSends.cancelSessions (after first guard passed, right before deleteDoc).
+      roleStore.set({
+        status: 'ready',
+        activeWorkspaceId: workspaceId,
+        workspaces: [{ id: workspaceId, name: 'WS', slug: 'ws', role: 'admin' }],
+      });
+      vi.spyOn(runtime.pendingSends!, 'cancelSessions').mockImplementation(async () => {
+        roleStore.set({
+          status: 'ready',
+          activeWorkspaceId: workspaceId,
+          workspaces: [{ id: workspaceId, name: 'WS', slug: 'ws', role: 'member' }],
+        });
+      });
+      await expect(actions.deleteArchivedSession(ownedByActor.id)).rejects.toMatchObject({
+        code: 'session_management_denied',
+      });
+      expect(isLoroRepoDocDeleted(await repo.getDocMeta(getSessionRoomId(ownedByActor.id)))).toBe(
+        false
+      );
+    } finally {
+      await repo.destroy();
+    }
+  });
+
   it.each(['account', 'workspace', 'runtime', 'logout'] as const)(
     'fences a retained management callback when %s changes during its Repo read',
     async (changed) => {

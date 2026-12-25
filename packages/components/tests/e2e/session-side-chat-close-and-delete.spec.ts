@@ -246,3 +246,84 @@ test('workspace admin without machine access can permanently delete a read-only 
   expect(afterDelete.existenceMark).toBe(false);
   expect(afterDelete.deleted).toBe(true);
 });
+
+test('closing a side chat while the computer does not answer closes immediately and shows a non-modal warning', async ({
+  page,
+}) => {
+  await page.setViewportSize({ width: 1280, height: 800 });
+  await gotoStory(
+    page,
+    '/iframe.html?id=sessions-sidechatcloseanddeleteproof--side-chat-close-while-offline&viewMode=story&globals=locale:en'
+  );
+
+  await expect(
+    page.getByText('Why did the checkout retry loop stall?', { exact: true })
+  ).toBeVisible({ timeout: 45_000 });
+  const showSidebar = page.getByRole('button', { name: 'Show sidebar' });
+  if (await showSidebar.isVisible()) {
+    await showSidebar.click();
+  }
+
+  const sideTab = page.getByRole('tab', { name: /Follow-up on retry backoff/ });
+  await expect(sideTab).toBeVisible({ timeout: 45_000 });
+
+  // Click × on the side chat while remote terminate fails (offline / no answer).
+  await sideTab.hover();
+  await page.getByRole('button', { name: 'Close Follow-up on retry backoff' }).click();
+
+  // Side chat closes immediately, deletion mark is NOT written, and a non-modal toast warns that the agent may still be running.
+  await expect(sideTab).toBeHidden();
+  await expect(
+    page.getByText('Side chat closed, but its agent may still be running.', { exact: true })
+  ).toBeVisible();
+
+  const afterClose = await readLoroState(page, 'side-chat-1');
+  expect(afterClose.existenceMark).toBe(true);
+  expect(afterClose.deleted).toBe(false);
+  expect(afterClose.meta?.isTabClosed).toBe(true);
+  await maybeScreenshot(page, '6-side-chat-close-offline-warning');
+});
+
+test('archived main conversation keeps its open side chats in the right panel and closed side chats in the closed list (review-only)', async ({
+  page,
+}) => {
+  await page.setViewportSize({ width: 1280, height: 800 });
+  await gotoStory(
+    page,
+    '/iframe.html?id=sessions-sidechatcloseanddeleteproof--archived-main-with-side-chats&viewMode=story&globals=locale:en'
+  );
+
+  await expect(
+    page.getByText('Why did the checkout retry loop stall?', { exact: true })
+  ).toBeVisible({ timeout: 45_000 });
+  const showSidebar = page.getByRole('button', { name: 'Show sidebar' });
+  if (await showSidebar.isVisible()) {
+    await showSidebar.click();
+  }
+
+  // Open archived side chat appears in the right panel with its messages and no close button (review-only).
+  const openSideTab = page.getByRole('tab', { name: /Open archived side chat/ });
+  await expect(openSideTab).toBeVisible({ timeout: 45_000 });
+  await openSideTab.click();
+  await expect(
+    page.getByText(
+      'Yes — webhook retries share the same backoff helper, so clamping it to 30s fixes both.'
+    )
+  ).toBeVisible();
+  await expect(page.getByRole('button', { name: 'Close Open archived side chat' })).toHaveCount(0);
+  await maybeScreenshot(page, '7-archived-main-side-chat-open');
+
+  // Closed archived side chat appears in the Closed conversations list and opens back into the right panel.
+  await page.getByRole('button', { name: 'Closed conversations' }).click();
+  const closedItem = page.getByRole('button', { name: /Closed archived side chat/ });
+  await expect(closedItem).toBeVisible();
+  await maybeScreenshot(page, '7-archived-main-closed-side-chat');
+
+  await closedItem.click();
+  await expect(page.getByRole('tab', { name: /Closed archived side chat/ })).toBeVisible();
+  await expect(
+    page.getByText(
+      'Yes — idempotency keys are scoped per checkout attempt and remain valid across retries.'
+    )
+  ).toBeVisible();
+});

@@ -13,9 +13,11 @@ Translation: current
 
 `SessionMeta.isTabClosed?: boolean` 与 `isArchived` 独立，缺失表示打开。
 主 Session 的标记只关闭自身对话标签，不影响子会话、侧栏条目的存在、运行中的 Agent、
-待处理工作、终端或 worktree。关闭 Side Chat 时会先停止其 Agent，再写入 `isTabClosed: true`
-而不删除对话（从未使用的对话遵循 `closePersistedSessionTab`，仅在调用方具备永久删除权限时删除）。
-已关闭的 Side Chat 与已关闭标签一起出现在“已关闭对话”列表中，重新打开时回到右侧面板。
+待处理工作、终端或 worktree。关闭 Side Chat 时会立即写入 `isTabClosed: true` 并关闭面板
+而不删除对话，随后在确认仍为关闭状态时异步通知 Agent 停止（从未使用的对话先尝试停止再删除，
+若停止失败则回退为 `isTabClosed: true`，且仅在调用方具备永久删除权限时删除）。
+已关闭的 Side Chat 与已关闭标签一起出现在“已关闭对话”列表中，重新打开时回到右侧面板；
+已归档工作区同样在右侧面板保留打开的 Side Chat、在已关闭列表中保留已关闭的 Side Chat（仅回顾）。
 
 归档与标签关闭相互正交：关闭不会归档，重新打开不会取消归档，恢复也不修改任何关闭标记。
 已归档工作区（主 Session 已归档）保留归档时打开的标签，因此从归档列表进入时显示该归档

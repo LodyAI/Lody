@@ -3454,6 +3454,9 @@ async function openWorkspaceOwned(
         : run(opened.runtime.status()).then((status) => ({
             ...status,
             epochPhase: epochTransition.phase(),
+            memberRole: status.membershipId
+              ? (latestVerifiedLedgerState?.members.get(status.membershipId)?.role ?? null)
+              : null,
           })),
     refresh: () => refreshInBackground(),
     verifyEncryptedUserPrimary: (input: {

@@ -1239,6 +1239,9 @@ export function useSessionActions(): SessionActions {
       const sessionMeta = (await runtime.repo.getDocMeta(sessionRoomId))?.meta as
         | SessionMeta
         | undefined;
+      // An admin without access to this machine's Flock doc must still write
+      // the deletion mark. A deleted conversation does not reappear on its own,
+      // and the external history catalog corrects itself on the next sync.
       try {
         await invalidateExternalHistoryCatalog(sessionMeta);
       } catch (error) {
@@ -1279,8 +1282,43 @@ export function useSessionActions(): SessionActions {
       if (!runtime) {
         throw new Error('Runtime not ready');
       }
-      await assertCanDeleteSessions(sessionIds);
-      await Promise.all(sessionIds.map((id) => deleteSessionDocuments(id)));
+      const uniqueIds = Array.from(new Set(sessionIds));
+      if (uniqueIds.length === 0) return;
+      await assertCanDeleteSessions(uniqueIds);
+      const idSet = new Set<SessionId>(uniqueIds);
+      const childrenByParent = new Map<SessionId, SessionId[]>();
+      const rootsInBatch: SessionId[] = [];
+      for (const id of uniqueIds) {
+        const meta = (await runtime.repo.getDocMeta(getSessionRoomId(id)))?.meta as
+          | SessionMeta
+          | undefined;
+        const parentId = meta?.parentSessionId;
+        if (parentId && parentId !== id && idSet.has(parentId)) {
+          const list = childrenByParent.get(parentId) ?? [];
+          list.push(id);
+          childrenByParent.set(parentId, list);
+        } else {
+          rootsInBatch.push(id);
+        }
+      }
+      // Delete children before their parents, sequentially, so a child's
+      // permission check still sees its parent metadata and is never left behind.
+      const orderedIds: SessionId[] = [];
+      const visited = new Set<SessionId>();
+      const visit = (id: SessionId) => {
+        if (visited.has(id)) return;
+        visited.add(id);
+        for (const childId of childrenByParent.get(id) ?? []) {
+          visit(childId);
+        }
+        orderedIds.push(id);
+      };
+      for (const rootId of rootsInBatch) visit(rootId);
+      for (const id of uniqueIds) visit(id);
+
+      for (const id of orderedIds) {
+        await deleteSessionDocuments(id);
+      }
     },
     [runtime, deleteSessionDocuments, assertCanDeleteSessions]
   );

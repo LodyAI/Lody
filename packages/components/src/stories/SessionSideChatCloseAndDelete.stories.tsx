@@ -42,6 +42,8 @@ import {
 } from '@/atoms/runtime';
 import { currentWorkspaceIdAtom, currentWorkspaceSlugAtom } from '@/atoms/workspace-context';
 import { workspaceContentModeAtom } from '@/atoms/workspace-content-mode';
+import { Toast } from '@lody/ui';
+import { toastManager } from '@/lib/toast';
 import { createConversationViewFromHistory } from '@/lib/conversation-view';
 import { createDirectWorkspaceWriter } from '@/providers/workspace-writer-impl';
 import { ArchiveView } from '@/components/archive/archive-view';
@@ -52,6 +54,7 @@ const WORKSPACE_SLUG = 'storybook';
 const MACHINE_ID = 'machine-shared-1' as MachineId;
 const MAIN_SESSION_ID = 'main-session-1' as SessionId;
 const SIDE_CHAT_ID = 'side-chat-1' as SessionId;
+const SIDE_CHAT_CLOSED_ID = 'side-chat-closed-2' as SessionId;
 const ARCHIVED_OWN_ID = 'arch-own-1' as SessionId;
 const ARCHIVED_COLLEAGUE_ID = 'arch-colleague-1' as SessionId;
 const MEMBER_USER_ID = 'user-member-1';
@@ -257,6 +260,8 @@ function buildSyntheticHistory(
   ] as unknown as SessionHistory[];
 }
 
+const DEFAULT_TERMINATE_RESULT = { success: true } as const;
+
 function RealLoroHarness({
   accountId,
   workspaceRole,
@@ -265,6 +270,7 @@ function RealLoroHarness({
   initialOpenSideChatId,
   hasMachineAccess = true,
   readSharedSessionIds,
+  terminateResult = DEFAULT_TERMINATE_RESULT,
   children,
 }: {
   accountId: string;
@@ -274,6 +280,7 @@ function RealLoroHarness({
   initialOpenSideChatId?: SessionId;
   hasMachineAccess?: boolean;
   readSharedSessionIds?: readonly string[];
+  terminateResult?: { success: boolean; error?: string };
   children: React.ReactNode;
 }) {
   const [readyState, setReadyState] = useState<{
@@ -367,7 +374,7 @@ function RealLoroHarness({
         ) => readSessionOperationTargets(repo, sessionId, operation),
         requestSessionTerminate: async (_machineId: MachineId, sessionId: SessionId) => {
           terminated.push(sessionId);
-          return { success: true };
+          return terminateResult;
         },
         requestSessionCancel: async () => ({ success: true }),
         requestSessionDispatch: async () => ({ success: true }),
@@ -456,6 +463,7 @@ function RealLoroHarness({
     initialOpenSideChatId,
     hasMachineAccess,
     readSharedSessionIds,
+    terminateResult,
   ]);
 
   if (!readyState) return null;
@@ -463,7 +471,10 @@ function RealLoroHarness({
     <AuthenticatedConvexContext.Provider value={STORY_AUTH_VALUE}>
       <PlatformContext.Provider value={readyState.platform}>
         <JotaiProvider store={readyState.store}>
-          <div {...stylex.props(shellStyles.root)}>{children}</div>
+          <div {...stylex.props(shellStyles.root)}>
+            {children}
+            <Toast.Provider manager={toastManager} />
+          </div>
         </JotaiProvider>
       </PlatformContext.Provider>
     </AuthenticatedConvexContext.Provider>
@@ -574,6 +585,85 @@ export const ArchivePermissionsOwner: Story = {
 };
 
 const ADMIN_NO_ACCESS_READ_SHARED_IDS = [ARCHIVED_COLLEAGUE_ID] as const;
+
+const OFFLINE_TERMINATE_RESULT = { success: false, error: 'Machine offline' } as const;
+
+export const SideChatCloseWhileOffline: Story = {
+  render: () => (
+    <RealLoroHarness
+      accountId={MEMBER_USER_ID}
+      workspaceRole="member"
+      sessions={SIDE_CHAT_SESSIONS}
+      histories={SIDE_CHAT_HISTORIES}
+      initialOpenSideChatId={SIDE_CHAT_ID}
+      terminateResult={OFFLINE_TERMINATE_RESULT}
+    >
+      <SessionDetailWithHistoryAccess sessionId={MAIN_SESSION_ID} />
+    </RealLoroHarness>
+  ),
+};
+
+const ARCHIVED_MAIN_WITH_SIDE_CHATS: readonly SessionMeta[] = [
+  {
+    id: MAIN_SESSION_ID,
+    title: 'Archived checkout retry investigation',
+    machineId: MACHINE_ID,
+    userId: MEMBER_USER_ID,
+    isArchived: true,
+    createdAt: '2026-12-25T01:00:00.000Z',
+    lastMessageAt: 1_766_624_400_000,
+    lastReadAt: 1_766_624_500_000,
+  } as SessionMeta,
+  {
+    id: SIDE_CHAT_ID,
+    title: 'Open archived side chat',
+    machineId: MACHINE_ID,
+    userId: MEMBER_USER_ID,
+    parentSessionId: MAIN_SESSION_ID,
+    childSessionPlacement: 'side-panel',
+    isArchived: true,
+    createdAt: '2026-12-25T01:05:00.000Z',
+    lastMessageAt: 1_766_624_700_000,
+    lastReadAt: 1_766_624_700_000,
+  } as SessionMeta,
+  {
+    id: SIDE_CHAT_CLOSED_ID,
+    title: 'Closed archived side chat',
+    machineId: MACHINE_ID,
+    userId: MEMBER_USER_ID,
+    parentSessionId: MAIN_SESSION_ID,
+    childSessionPlacement: 'side-panel',
+    isArchived: true,
+    isTabClosed: true,
+    createdAt: '2026-12-25T01:10:00.000Z',
+    lastMessageAt: 1_766_625_000_000,
+    lastReadAt: 1_766_625_000_000,
+  } as SessionMeta,
+];
+
+const ARCHIVED_MAIN_SIDE_CHAT_HISTORIES: Record<string, SessionHistory[]> = {
+  [MAIN_SESSION_ID]: SIDE_CHAT_HISTORIES[MAIN_SESSION_ID]!,
+  [SIDE_CHAT_ID]: SIDE_CHAT_HISTORIES[SIDE_CHAT_ID]!,
+  [SIDE_CHAT_CLOSED_ID]: buildSyntheticHistory(
+    'Did we also check idempotency keys?',
+    'Yes — idempotency keys are scoped per checkout attempt and remain valid across retries.',
+    'side-closed'
+  ),
+};
+
+export const ArchivedMainWithSideChats: Story = {
+  render: () => (
+    <RealLoroHarness
+      accountId={MEMBER_USER_ID}
+      workspaceRole="member"
+      sessions={ARCHIVED_MAIN_WITH_SIDE_CHATS}
+      histories={ARCHIVED_MAIN_SIDE_CHAT_HISTORIES}
+      initialOpenSideChatId={SIDE_CHAT_ID}
+    >
+      <SessionDetailWithHistoryAccess sessionId={MAIN_SESSION_ID} />
+    </RealLoroHarness>
+  ),
+};
 
 export const ArchivePermissionsAdminNoMachineAccess: Story = {
   render: () => (

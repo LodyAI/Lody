@@ -548,6 +548,7 @@ export interface LoroDocumentManagerOptions {
         | 'stopRpc'
         | 'verifyEncryptedUserPrimary'
         | 'detachNativeEngine'
+        | 'status'
       >
     >;
   streamsTokens?: CloudStreamsTokenPort | null;
@@ -791,6 +792,7 @@ export class LoroDocumentManager {
         | 'stopRpc'
         | 'verifyEncryptedUserPrimary'
         | 'detachNativeEngine'
+        | 'status'
       >
     >;
   private readonly streamsTokens: CloudStreamsTokenPort | null;
@@ -2209,6 +2211,18 @@ export class LoroDocumentManager {
     return this.encryptedWorkspace !== undefined;
   }
 
+  /** Encrypted workspaces: verified member role from the workspace's own member ledger. */
+  async getVerifiedEncryptedMemberRole(): Promise<'owner' | 'admin' | 'member' | 'guest' | null> {
+    const e2ee = this.encryptedWorkspace;
+    if (!e2ee?.status) return null;
+    try {
+      const status = await e2ee.status();
+      return status.memberRole ?? null;
+    } catch {
+      return null;
+    }
+  }
+
   /** Exact-session read authority for the actual invoking human, with a fresh policy read. */
   async authorizeEncryptedSessionRead(
     target: Parameters<CliE2eeWorkspaceLegacy['authorizeSessionTarget']>[0]
@@ -2330,6 +2344,7 @@ export class LoroDocumentManager {
             | 'subscribeEpochReady'
             | 'stopRpc'
             | 'detachNativeEngine'
+            | 'status'
           >
         >;
       streamsTokens?: CloudStreamsTokenPort | null;

@@ -1538,6 +1538,67 @@ describe('session command helpers', () => {
     }
   });
 
+  it('uses verified encrypted ledger role (never server workspace.role) for E2EE CLI delete and re-reads role per check', async () => {
+    const { assertCliSessionDeleteTargetAccess } = await import('./session');
+    const root = createSessionMeta({ isArchived: true, userId: 'owner-user' });
+    const repo = await LoroRepo.create({});
+    try {
+      await repo.upsertDocMeta(getSessionRoomId(root.id), root);
+      let verifiedRole: 'owner' | 'admin' | 'member' | 'guest' | null = null;
+      const manager = {
+        repo,
+        isEncryptedWorkspace: () => true,
+        getVerifiedEncryptedMemberRole: async () => verifiedRole,
+      } as unknown as Parameters<typeof assertCliSessionDeleteTargetAccess>[0]['manager'];
+      const assertManagement = vi.fn(async () => {
+        throw new Error('machine_access_denied');
+      });
+
+      // Unverified server workspace.role says 'admin', but verified ledger role is null -> must require machine access.
+      await expect(
+        assertCliSessionDeleteTargetAccess({
+          manager,
+          targetId: root.id,
+          currentUserId: 'admin-user',
+          workspaceRole: 'admin',
+          env: {},
+          assertManagementAccess: assertManagement,
+        })
+      ).rejects.toThrow('machine_access_denied');
+      expect(assertManagement).toHaveBeenCalledTimes(1);
+
+      // Once verified ledger role is 'admin', machine access check is skipped.
+      verifiedRole = 'admin';
+      await expect(
+        assertCliSessionDeleteTargetAccess({
+          manager,
+          targetId: root.id,
+          currentUserId: 'admin-user',
+          workspaceRole: 'member',
+          env: {},
+          assertManagementAccess: assertManagement,
+        })
+      ).resolves.toBeUndefined();
+      expect(assertManagement).toHaveBeenCalledTimes(1);
+
+      // Demoted in ledger before write -> next call refuses.
+      verifiedRole = 'member';
+      await expect(
+        assertCliSessionDeleteTargetAccess({
+          manager,
+          targetId: root.id,
+          currentUserId: 'admin-user',
+          workspaceRole: 'admin',
+          env: {},
+          assertManagementAccess: assertManagement,
+        })
+      ).rejects.toThrow('machine_access_denied');
+      expect(assertManagement).toHaveBeenCalledTimes(2);
+    } finally {
+      await repo.destroy();
+    }
+  });
+
   it('filters local project candidates to authorized project ids before selection', () => {
     const authorizedProject = {
       id: 'authorized-project',

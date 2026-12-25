@@ -2452,7 +2452,7 @@ export function ArchiveView() {
               {deleteConfirmSession?.repoFullName
                 ? t(
                     'archive.deleteConfirm.description.codeSession',
-                    "This conversation will disappear from all devices and cannot be restored, and the session branch's worktree directory on your machine will be removed. Images in it are not removed."
+                    'This conversation will disappear from all devices and cannot be restored, and the worktree directory on the computer it ran on will be removed. Images in it are not removed.'
                   )
                 : t(
                     'archive.deleteConfirm.description.chatSession',
@@ -2489,7 +2489,7 @@ export function ArchiveView() {
               {hasCodeSessionInSelection
                 ? t(
                     'archive.bulkDeleteConfirm.description.mixed',
-                    'The selected conversations will disappear from all devices and cannot be restored, and code sessions will have their worktree directories removed from your machine. Images in them are not removed.'
+                    'The selected conversations will disappear from all devices and cannot be restored, and code sessions will have the worktree directories on the computers they ran on removed. Images in them are not removed.'
                   )
                 : t(
                     'archive.bulkDeleteConfirm.description.chatOnly',

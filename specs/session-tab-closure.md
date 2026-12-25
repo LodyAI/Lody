@@ -15,11 +15,14 @@ or a local new-conversation draft inside the same Session workspace.
 `SessionMeta.isTabClosed?: boolean` is independent of `isArchived`. Missing means
 open. The main Session's flag closes only its conversation tab; children, sidebar row
 presence, running agent, pending work, terminal, and worktree remain intact. Closing a
-Side Chat stops its agent first, then writes `isTabClosed: true` without deleting the
-conversation (unused conversations follow `closePersistedSessionTab`, deleting only
-when never used and the caller has permanent-delete rights). Closed Side Chats appear
-in the Closed conversations list alongside closed tabs and reopen back into the right
-side panel.
+Side Chat closes immediately (`isTabClosed: true`) without waiting on the remote
+machine and without deleting the conversation, then asks the agent to stop in the
+background if the Side Chat is still closed (unused conversations stop before
+deleting and fall back to `isTabClosed: true` if stop fails, deleting only when never
+used and the caller has permanent-delete rights). Closed Side Chats appear in the
+Closed conversations list alongside closed tabs and reopen back into the right side
+panel; an archived workspace keeps its open Side Chats in the right panel and its
+closed Side Chats in the Closed conversations list, review-only.
 
 Archive and tab closure are orthogonal: closing never archives, reopening never
 restores, and restoring never changes a close flag. An archived workspace (its main

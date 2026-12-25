@@ -195,6 +195,7 @@ import {
   sessionMetaAtomFamily,
   childSessionsAtomFamily,
   archivedChildSessionsAtomFamily,
+  archivedSideSessionsAtomFamily,
   sideSessionsAtomFamily,
   docMetaCacheReadyAtom,
   sessionMetaCacheSettledAtomFamily,
@@ -398,7 +399,7 @@ import {
 } from '@/lib/session-workspace-path';
 import { GitLabIcon } from '@/lib/git-host-presentation';
 import { getSessionProjectAnalytics } from '@/lib/session-repo';
-import { closePersistedSessionTab } from '@/lib/session-tab-close';
+import { closePersistedSessionTab, closeSideChatSession } from '@/lib/session-tab-close';
 import {
   isSessionDeleteDeniedError,
   useCanPermanentlyDeleteSession,
@@ -1846,6 +1847,11 @@ const SessionDetail = ({
   const childSessions = useAtomValue(childSessionsAtom);
   const sideSessionsAtom = useMemo(() => sideSessionsAtomFamily(sessionId), [sessionId]);
   const sideSessions = useAtomValue(sideSessionsAtom);
+  const archivedSideSessionsAtom = useMemo(
+    () => archivedSideSessionsAtomFamily(sessionId),
+    [sessionId]
+  );
+  const archivedSideSessions = useAtomValue(archivedSideSessionsAtom);
   const archivedChildSessionsAtom = useMemo(
     () => archivedChildSessionsAtomFamily(sessionId),
     [sessionId]
@@ -1864,13 +1870,22 @@ const SessionDetail = ({
         : childSessions,
     [isWorkspaceArchived, childSessions, archivedChildSessions]
   );
+  const workspaceSideSessions = useMemo(
+    () =>
+      isWorkspaceArchived
+        ? [...sideSessions, ...archivedSideSessions].sort((left, right) =>
+            left.createdAt < right.createdAt ? -1 : left.createdAt > right.createdAt ? 1 : 0
+          )
+        : sideSessions,
+    [isWorkspaceArchived, sideSessions, archivedSideSessions]
+  );
   const closedConversations = useMemo(() => {
     const mainAndTopTabs = [
       ...(activeSession ? [activeSession] : []),
       ...childSessions,
       ...archivedChildSessions,
     ];
-    const conversations = [...mainAndTopTabs, ...sideSessions];
+    const conversations = [...mainAndTopTabs, ...workspaceSideSessions];
     const closed = conversations.filter((meta) => isSessionTabClosed(meta, isWorkspaceArchived));
     // An archived workspace is review-only and has no draft to fall back to:
     // with every top tab closed it still shows the main conversation.
@@ -1885,7 +1900,13 @@ const SessionDetail = ({
       return closed.filter((meta) => meta.id !== activeSession.id);
     }
     return closed;
-  }, [activeSession, childSessions, archivedChildSessions, sideSessions, isWorkspaceArchived]);
+  }, [
+    activeSession,
+    childSessions,
+    archivedChildSessions,
+    workspaceSideSessions,
+    isWorkspaceArchived,
+  ]);
   const closedConversationIds = useMemo(
     () => new Set<string>(closedConversations.map((s) => s.id)),
     [closedConversations]
@@ -1909,6 +1930,10 @@ const SessionDetail = ({
   const [closingSideSessionIds, setClosingSideSessionIds] = useState<Set<SessionId>>(
     () => new Set()
   );
+  const closingSideSessionIdsRef = useRef<Set<SessionId>>(new Set());
+  const [optimisticallyClosedSideSessionIds, setOptimisticallyClosedSideSessionIds] = useState<
+    Set<SessionId>
+  >(() => new Set());
   // Every side chat is a durable tab, so mounting them all would open one Loro
   // session doc per side chat on every session-detail mount — even for a user
   // who never expands the panel. A side chat mounts when it is first selected
@@ -1959,6 +1984,8 @@ const SessionDetail = ({
     setWorktreeAvailabilityBySessionId({});
     worktreeAvailabilityRequestRef.current = new Set();
     setClosingSideSessionIds(new Set());
+    closingSideSessionIdsRef.current.clear();
+    setOptimisticallyClosedSideSessionIds(new Set());
     setMountedSideSessionIds(new Set());
     setMountedChatSessionIds(new Set());
     setTabOrderState(readStoredTabOrder(sessionId));
@@ -1986,8 +2013,9 @@ const SessionDetail = ({
   );
 
   const realChildAndSideSessionIds = useMemo(
-    () => new Set([...tabChildSessions.map((s) => s.id), ...sideSessions.map((s) => s.id)]),
-    [sideSessions, tabChildSessions]
+    () =>
+      new Set([...tabChildSessions.map((s) => s.id), ...workspaceSideSessions.map((s) => s.id)]),
+    [workspaceSideSessions, tabChildSessions]
   );
   const { optimisticTabSessions, optimisticSideSessions } = useOptimisticRootForkSessions(
     sessionId,
@@ -2003,9 +2031,33 @@ const SessionDetail = ({
   }, [tabChildSessions, draftTabs, pendingDraftChildSessionIds, optimisticTabSessions]);
   const openSideSessions = useMemo(
     () =>
-      sideSessions.filter((sideSession) => !isSessionTabClosed(sideSession, isWorkspaceArchived)),
-    [sideSessions, isWorkspaceArchived]
+      workspaceSideSessions.filter(
+        (sideSession) =>
+          !optimisticallyClosedSideSessionIds.has(sideSession.id) &&
+          !isSessionTabClosed(sideSession, isWorkspaceArchived)
+      ),
+    [workspaceSideSessions, optimisticallyClosedSideSessionIds, isWorkspaceArchived]
   );
+  useEffect(() => {
+    setOptimisticallyClosedSideSessionIds((current) => {
+      if (current.size === 0) return current;
+      const openInMeta = new Set(
+        workspaceSideSessions
+          .filter((sideSession) => !isSessionTabClosed(sideSession, isWorkspaceArchived))
+          .map((sideSession) => sideSession.id)
+      );
+      let changed = false;
+      const next = new Set<SessionId>();
+      for (const id of current) {
+        if (openInMeta.has(id)) {
+          next.add(id);
+        } else {
+          changed = true;
+        }
+      }
+      return changed ? next : current;
+    });
+  }, [workspaceSideSessions, isWorkspaceArchived]);
   const visibleSideSessions = useMemo(
     () =>
       optimisticSideSessions.length > 0
@@ -2108,11 +2160,17 @@ const SessionDetail = ({
         parentSessionId: sessionId,
         // Side chats never own a top tab, so a URL addressing one (an
         // opened-by link to a side-chat session) renders the parent.
-        childSessionIdsResolvedToParent: [...sideSessions.map((s) => s.id)],
+        childSessionIdsResolvedToParent: [...workspaceSideSessions.map((s) => s.id)],
         draftTabIds: workspaceDraftTabs.map((draft) => draft.id),
         promotedChildSessionIdsByDraftId: pendingDraftChildSessionIds,
       }),
-    [parsedUrlTab, workspaceDraftTabs, pendingDraftChildSessionIds, sessionId, sideSessions]
+    [
+      parsedUrlTab,
+      workspaceDraftTabs,
+      pendingDraftChildSessionIds,
+      sessionId,
+      workspaceSideSessions,
+    ]
   );
   // A draft or `empty` URL resolves to an open conversation in an archived workspace.
   const isArchivedDraftChoice =
@@ -3553,6 +3611,13 @@ const SessionDetail = ({
       const restoresArchivedChild =
         target !== undefined && isArchivedOutsideWorkspace(target, isWorkspaceArchived);
       if (isSideChatTarget) {
+        closingSideSessionIdsRef.current.delete(tabSessionId);
+        setOptimisticallyClosedSideSessionIds((current) => {
+          if (!current.has(tabSessionId)) return current;
+          const next = new Set(current);
+          next.delete(tabSessionId);
+          return next;
+        });
         setPendingTabRestoreNavigation((current) =>
           current?.requestId === requestId ? null : current
         );
@@ -5395,7 +5460,7 @@ const SessionDetail = ({
     // A direct child URL first resolves its parent; let that existing redirect finish.
     if (!activeSession || activeSession.parentSessionId) return;
     const exactId = pendingSessionLink.tabSessionId ?? pendingSessionLink.sessionId;
-    const sideTarget = sideSessions.find((item) => item.id === exactId);
+    const sideTarget = workspaceSideSessions.find((item) => item.id === exactId);
     const isRootTarget = pendingSessionLink.sessionId === sessionId;
     const isChildTarget =
       !pendingSessionLink.tabSessionId &&
@@ -5432,7 +5497,7 @@ const SessionDetail = ({
     allOrderedSessionTabIdSet,
     clearPendingSessionLink,
     handleNavigateSession,
-    sideSessions,
+    workspaceSideSessions,
     selectSidePanelTab,
     revealRightSidebar,
     closedConversations,
@@ -5651,7 +5716,7 @@ const SessionDetail = ({
         id: getSideSessionPanelTabId(sideSession.id),
         label: sideSession.title?.trim() || t('sessions.detailTabs.sideSession', 'Side Chat'),
         kind: 'session',
-        closeable: true,
+        closeable: !isWorkspaceArchived,
         pending: closingSideSessionIds.has(sideSession.id),
       })),
       ...viewerTabItems.map((tab): SessionSidePanelTabItem => ({
@@ -5664,6 +5729,7 @@ const SessionDetail = ({
   }, [
     closingSideSessionIds,
     dynamicSidePanelLabels,
+    isWorkspaceArchived,
     sidePanelFixedOptions,
     sidePanelTabOrder,
     t,
@@ -6392,51 +6458,87 @@ const SessionDetail = ({
         forkController.dismissFork(sideSessionId);
         return;
       }
-      if (!runtime || closingSideSessionIds.has(sideSessionId)) {
+      if (!runtime || closingSideSessionIdsRef.current.has(sideSessionId)) {
         return;
       }
       const sideSession = visibleSideSessions.find((candidate) => candidate.id === sideSessionId);
       if (!sideSession) {
         return;
       }
+      closingSideSessionIdsRef.current.add(sideSessionId);
       setClosingSideSessionIds((current) => new Set(current).add(sideSessionId));
+
+      const sideTabId = getSideSessionPanelTabId(sideSessionId);
+      const prevTabOrder = sidePanelTabOrder;
+      const prevSidebarOpen = isSidebarOpen;
+      const prevActiveTabId =
+        activeSideSessionId !== null
+          ? getSideSessionPanelTabId(activeSideSessionId)
+          : activeSidebarTab;
+
       try {
-        const termination = await runtime.requestSessionTerminate(
-          sideSession.machineId,
-          sideSessionId,
-          { timeoutMs: 30_000 }
-        );
-        if (!termination?.success) {
-          throw new Error(termination?.error ?? 'Side session termination failed');
-        }
-        const sideEntry = await runtime.repo.getDocMeta(getSessionRoomId(sideSessionId));
-        if (isLoroRepoDocDeleted(sideEntry)) throw new Error('Session was deleted');
-        const sideMeta = (sideEntry?.meta as SessionMeta | undefined) ?? sideSession;
-        await closePersistedSessionTab(sideMeta, {
-          canDelete: canDeleteSession(sideMeta, activeSession),
-          deleteSession: () => deleteSessions([sideSessionId]),
+        await closeSideChatSession({
+          fallbackMeta: sideSession,
+          canDelete: canDeleteSession(sideSession, activeSession),
+          onOptimisticClose: () => {
+            setOptimisticallyClosedSideSessionIds((current) => new Set(current).add(sideSessionId));
+            clearDetachedDrillStack(sideTabId);
+            if (detachedPanels.detachedTabIds.has(sideTabId)) {
+              detachedPanels.dockTab(sideTabId);
+            }
+            setSidePanelTabOrder((current) =>
+              current.filter((candidate) => candidate !== sideTabId)
+            );
+            const { fallbackTabId, sidebarOpen } = getSidePanelTabStateAfterClose(
+              sidePanelTabIds,
+              sideTabId
+            );
+            if (!sidebarOpen) {
+              setIsSidebarOpen(false);
+            }
+            if (activeSideSessionId === sideSessionId) {
+              selectSidePanelTab(fallbackTabId);
+            }
+          },
+          onRollback: () => {
+            setOptimisticallyClosedSideSessionIds((current) => {
+              if (!current.has(sideSessionId)) return current;
+              const next = new Set(current);
+              next.delete(sideSessionId);
+              return next;
+            });
+            setSidePanelTabOrder(prevTabOrder);
+            setIsSidebarOpen(prevSidebarOpen);
+            selectSidePanelTab(prevActiveTabId);
+          },
+          onCloseFailed: (error) => {
+            console.error('Failed to close side session', { sideSessionId, error });
+            toast.error(t('sessions.sideSession.closeFailed', 'Unable to close side chat'));
+          },
+          onStopMayStillRun: () => {
+            toast.info(
+              t(
+                'sessions.sideSession.stopMayStillRun',
+                'Side chat closed, but its agent may still be running.'
+              )
+            );
+          },
+          readMeta: async () => {
+            const entry = await runtime.repo.getDocMeta(getSessionRoomId(sideSessionId));
+            return {
+              deleted: isLoroRepoDocDeleted(entry),
+              meta: entry?.meta as SessionMeta | undefined,
+            };
+          },
           markClosed: () => setSessionTabClosed(sideSessionId, true),
+          deleteSession: () => deleteSessions([sideSessionId]),
+          terminateAgent: () =>
+            runtime.requestSessionTerminate(sideSession.machineId, sideSessionId, {
+              timeoutMs: 30_000,
+            }),
         });
-        const sideTabId = getSideSessionPanelTabId(sideSessionId);
-        clearDetachedDrillStack(sideTabId);
-        if (detachedPanels.detachedTabIds.has(sideTabId)) {
-          detachedPanels.dockTab(sideTabId);
-        }
-        setSidePanelTabOrder((current) => current.filter((candidate) => candidate !== sideTabId));
-        const { fallbackTabId, sidebarOpen } = getSidePanelTabStateAfterClose(
-          sidePanelTabIds,
-          sideTabId
-        );
-        if (!sidebarOpen) {
-          setIsSidebarOpen(false);
-        }
-        if (activeSideSessionId === sideSessionId) {
-          selectSidePanelTab(fallbackTabId);
-        }
-      } catch (error) {
-        console.error('Failed to close side session', { sideSessionId, error });
-        toast.error(t('sessions.sideSession.closeFailed', 'Unable to close side chat'));
       } finally {
+        closingSideSessionIdsRef.current.delete(sideSessionId);
         setClosingSideSessionIds((current) => {
           const next = new Set(current);
           next.delete(sideSessionId);
@@ -6447,17 +6549,19 @@ const SessionDetail = ({
     [
       activeSession,
       activeSideSessionId,
+      activeSidebarTab,
       canDeleteSession,
       clearDetachedDrillStack,
-      closingSideSessionIds,
       deleteSessions,
       detachedPanels,
       forkController.dismissFork,
       forkController.isOptimisticFork,
+      isSidebarOpen,
       runtime,
       selectSidePanelTab,
       setSessionTabClosed,
       sidePanelTabIds,
+      sidePanelTabOrder,
       t,
       visibleSideSessions,
     ]
@@ -7231,7 +7335,7 @@ const SessionDetail = ({
       activeTabSessionId
     )}${activeTabIsPendingChild ? '(pending)' : ''} children=[${visibleChildSessions
       .map((s) => shortTraceId(s.id))
-      .join(',')}] side=${sideSessions.length} archived=${archivedChildSessions.length} drafts=${
+      .join(',')}] side=${workspaceSideSessions.length} archived=${archivedChildSessions.length} drafts=${
       draftTabs.length
     } meta=${activeSession ? 'y' : 'n'} presence=${sessionPresenceState} ready=${
       docMetaCacheReady ? 'y' : 'n'
@@ -7446,7 +7550,7 @@ const SessionDetail = ({
             {activeSession?.repoFullName
               ? t(
                   'archive.deleteConfirm.description.codeSession',
-                  "This conversation will disappear from all devices and cannot be restored, and the session branch's worktree directory on your machine will be removed. Images in it are not removed."
+                  'This conversation will disappear from all devices and cannot be restored, and the worktree directory on the computer it ran on will be removed. Images in it are not removed.'
                 )
               : t(
                   'archive.deleteConfirm.description.chatSession',

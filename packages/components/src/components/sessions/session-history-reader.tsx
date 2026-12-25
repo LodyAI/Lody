@@ -56,6 +56,7 @@ import { buildSessionLink } from '@lody/shared/session-link';
 import { activeWorkspaceRuntimeAtom } from '@/atoms/runtime';
 import {
   archivedChildSessionsAtomFamily,
+  archivedSideSessionsAtomFamily,
   childSessionsAtomFamily,
   sessionMetaAtomFamily,
   sessionMetaCacheAtom,
@@ -700,6 +701,7 @@ export function SessionHistoryReader({
   const rawChildren = useAtomValue(childSessionsAtomFamily(rootSessionId));
   const rawArchivedChildren = useAtomValue(archivedChildSessionsAtomFamily(rootSessionId));
   const rawSideSessions = useAtomValue(sideSessionsAtomFamily(rootSessionId));
+  const rawArchivedSideSessions = useAtomValue(archivedSideSessionsAtomFamily(rootSessionId));
   const containedChildren = useMemo(
     () => rawChildren.filter((child) => isContainedSession(child, rootMeta)),
     [rawChildren, rootMeta]
@@ -712,15 +714,32 @@ export function SessionHistoryReader({
     () => rawSideSessions.filter((child) => isContainedSession(child, rootMeta)),
     [rawSideSessions, rootMeta]
   );
+  const containedArchivedSideSessions = useMemo(
+    () => rawArchivedSideSessions.filter((child) => isContainedSession(child, rootMeta)),
+    [rawArchivedSideSessions, rootMeta]
+  );
   const isWorkspaceArchived = rootMeta?.isArchived === true;
+  const workspaceSideSessions = useMemo(
+    () =>
+      isWorkspaceArchived
+        ? [...containedSideSessions, ...containedArchivedSideSessions].sort((left, right) =>
+            left.createdAt < right.createdAt ? -1 : left.createdAt > right.createdAt ? 1 : 0
+          )
+        : containedSideSessions,
+    [isWorkspaceArchived, containedSideSessions, containedArchivedSideSessions]
+  );
   const tabChildSessions = useMemo(
     () =>
       isWorkspaceArchived
-        ? [...containedChildren, ...containedArchivedChildren].sort((left, right) =>
+        ? [
+            ...containedChildren,
+            ...containedArchivedChildren,
+            ...workspaceSideSessions,
+          ].sort((left, right) =>
             left.createdAt < right.createdAt ? -1 : left.createdAt > right.createdAt ? 1 : 0
           )
         : containedChildren,
-    [isWorkspaceArchived, containedChildren, containedArchivedChildren]
+    [isWorkspaceArchived, containedChildren, containedArchivedChildren, workspaceSideSessions]
   );
   const closedConversations = useMemo(() => {
     const mainAndTopTabs = [
@@ -728,7 +747,7 @@ export function SessionHistoryReader({
       ...containedChildren,
       ...containedArchivedChildren,
     ];
-    const all = [...mainAndTopTabs, ...containedSideSessions];
+    const all = [...mainAndTopTabs, ...workspaceSideSessions];
     const closed = all.filter((item) => isSessionTabClosed(item, isWorkspaceArchived));
     const closedMainAndTopTabs = mainAndTopTabs.filter((item) =>
       isSessionTabClosed(item, isWorkspaceArchived)
@@ -741,7 +760,13 @@ export function SessionHistoryReader({
       return closed.filter((item) => item.id !== rootMeta.id);
     }
     return closed;
-  }, [rootMeta, containedChildren, containedArchivedChildren, containedSideSessions, isWorkspaceArchived]);
+  }, [
+    rootMeta,
+    containedChildren,
+    containedArchivedChildren,
+    workspaceSideSessions,
+    isWorkspaceArchived,
+  ]);
 
   const backend = meta ? resolveSessionHistoryBackendKind(meta) : null;
   const onlineStatus = useMachineOnlineStatus(meta?.machineId);
@@ -1163,7 +1188,7 @@ export function SessionHistoryReader({
                 {rootMeta?.repoFullName
                   ? t(
                       'archive.deleteConfirm.description.codeSession',
-                      "This conversation will disappear from all devices and cannot be restored, and the session branch's worktree directory on your machine will be removed. Images in it are not removed."
+                      'This conversation will disappear from all devices and cannot be restored, and the worktree directory on the computer it ran on will be removed. Images in it are not removed.'
                     )
                   : t(
                       'archive.deleteConfirm.description.chatSession',
