@@ -771,6 +771,36 @@ fn parses_posix_ps_cpu_times_and_process_table_lines() {
     assert_eq!(entries[1].cpu_time_micros, 2_500_000);
 }
 
+#[test]
+fn parses_windows_cim_process_table_json() {
+    use crate::session_gc_child_activity::parse_windows_cim_process_output;
+
+    let array_json = "\u{feff}[{\"ProcessId\":100,\"ParentProcessId\":4,\"KernelModeTime\":1500000,\"UserModeTime\":2500000,\"CreationDateMs\":1766520000000},{\"ProcessId\":101,\"ParentProcessId\":100,\"KernelModeTime\":\"5000000\",\"UserModeTime\":\"20000000\",\"CreationDateMs\":1766520005000}]";
+    let entries = parse_windows_cim_process_output(array_json).expect("valid array json");
+    assert_eq!(entries.len(), 2);
+    assert_eq!(entries[0].pid, 100);
+    assert_eq!(entries[0].parent_pid, 4);
+    assert_eq!(entries[0].process_group_id, None);
+    assert_eq!(entries[0].started_at_ms, 1_766_520_000_000);
+    assert_eq!(entries[0].cpu_time_micros, 400_000);
+    assert_eq!(entries[1].pid, 101);
+    assert_eq!(entries[1].parent_pid, 100);
+    assert_eq!(entries[1].cpu_time_micros, 2_500_000);
+
+    let single_json = "{\"ProcessId\":200,\"ParentProcessId\":100,\"KernelModeTime\":100,\"UserModeTime\":200,\"CreationDateMs\":1766520010000}";
+    let single = parse_windows_cim_process_output(single_json).expect("valid single object");
+    assert_eq!(single.len(), 1);
+    assert_eq!(single[0].pid, 200);
+    assert_eq!(single[0].cpu_time_micros, 30);
+
+    assert!(
+        parse_windows_cim_process_output("   ")
+            .expect("empty stdout")
+            .is_empty()
+    );
+    assert!(parse_windows_cim_process_output("{bad json").is_err());
+}
+
 #[tokio::test]
 async fn idle_sweep_spares_busy_child_processes_up_to_two_hour_cap_and_batches_ps_scan() {
     use crate::session_gc_child_activity::{ProcessTableEntry, ProcessTableProbe};
