@@ -10,6 +10,7 @@ import {
   type SessionId,
   type WorkspaceId,
 } from '@lody/shared';
+import type { SessionGcEncryptedTokenResult } from '@lody/shared/session-stream-gc';
 import {
   encryptedRoostHistoryRoom,
   encryptedWorkspaceNamespace,
@@ -110,6 +111,8 @@ export function createE2eeContent(input: {
   let statusRotationRequired = Boolean(input.rotationRequired);
   let currentKeyMissing = false;
   let pendingSealKeyUpdate = false;
+  let metaOpenFailureSeq = 0;
+  let metaOpenClearedSeq = 0;
   let lost: E2eeAccessLoss | null = null,
     closed = false;
   // Close and access loss abort a pending key wait; the room never outlives its owner.
@@ -398,12 +401,16 @@ export function createE2eeContent(input: {
               return await read();
             } catch (error) {
               // Only verified missing-key answers wait; all other failures stay terminal.
-              if (closed || lost || !keyPending(error)) throw error;
+              if (closed || lost || !keyPending(error)) {
+                if (room.kind === 'meta') metaOpenFailureSeq += 1;
+                throw error;
+              }
               await receiveKey();
               assertOpen();
               try {
                 return await read();
               } catch (retryError) {
+                if (room.kind === 'meta') metaOpenFailureSeq += 1;
                 if (!closed && !lost && keyPending(retryError)) {
                   sawPendingOpen = true;
                 }
@@ -670,6 +677,115 @@ export function createE2eeContent(input: {
         },
       },
       bucketId: () => bucketId,
+      isMetaGcReady: () =>
+        !closed &&
+        !lost &&
+        !currentKeyMissing &&
+        metaOpenClearedSeq === metaOpenFailureSeq &&
+        !transition.needsUpdate() &&
+        transition.phase() === 'ready',
+      canAttemptMetaGcRecovery: () =>
+        !closed &&
+        !lost &&
+        !currentKeyMissing &&
+        metaOpenClearedSeq < metaOpenFailureSeq &&
+        !transition.needsUpdate() &&
+        transition.phase() === 'ready',
+      beginMetaSync: () => metaOpenFailureSeq,
+      completeMetaSync: (startedAtSeq: number) => {
+        if (metaOpenFailureSeq === startedAtSeq) {
+          metaOpenClearedSeq = startedAtSeq;
+        }
+      },
+      onAbort: (listener: () => void) => {
+        if (stopped.signal.aborted) {
+          listener();
+          return () => {};
+        }
+        stopped.signal.addEventListener('abort', listener, { once: true });
+        return () => {
+          stopped.signal.removeEventListener('abort', listener);
+        };
+      },
+      ...(typeof input.runtime.contentStreamGcToken === 'function'
+        ? {
+            contentStreamGcToken: async (args: {
+              readonly rejectedToken?: string;
+              readonly signal?: AbortSignal;
+            }): Promise<SessionGcEncryptedTokenResult> => {
+              if (closed || lost || transition.phase() === 'closed') {
+                return { ok: false, kind: 'error', reason: 'e2ee_closed' };
+              }
+              try {
+                const reply = await withinContent(() =>
+                  untilAborted(
+                    input.runtime.contentStreamGcToken!(input.workspaceId, args.rejectedToken),
+                    [stopped.signal, args.signal]
+                  )
+                );
+                if (
+                  !reply.bucketId ||
+                  reply.bucketId === 'lody' ||
+                  reply.bucketId === 'default' ||
+                  !reply.gatewayBaseUrl ||
+                  reply.expiresIn > 900
+                ) {
+                  return { ok: false, kind: 'error', reason: 'invalid_encrypted_bucket' };
+                }
+                return {
+                  ok: true,
+                  token: reply.token,
+                  bucketId: reply.bucketId,
+                  gatewayBaseUrl: reply.gatewayBaseUrl,
+                  ...(reply.shardHostSuffix !== undefined
+                    ? { shardHostSuffix: reply.shardHostSuffix }
+                    : {}),
+                  expiresIn: reply.expiresIn,
+                  expiresAt: reply.expiresAt,
+                };
+              } catch (error) {
+                observeRemoval(error);
+                const extractCode = (err: unknown, depth = 0): string | null => {
+                  if (depth > 6 || !err || typeof err !== 'object') return null;
+                  if ('code' in err && typeof (err as { code?: unknown }).code === 'string') {
+                    const code = (err as { code: string }).code;
+                    if (code === 'stream_gc_not_enabled' || code === 'e2ee_stream_gc_forbidden') {
+                      return code;
+                    }
+                  }
+                  if ('cause' in err) {
+                    const nested = extractCode((err as { cause?: unknown }).cause, depth + 1);
+                    if (nested) return nested;
+                  }
+                  if (err instanceof Error) {
+                    if (/\bstream_gc_not_enabled\b/.test(err.message)) return 'stream_gc_not_enabled';
+                    if (/\be2ee_stream_gc_forbidden\b/.test(err.message))
+                      return 'e2ee_stream_gc_forbidden';
+                    if (
+                      /No handler registered for 'e2ee\.contentStreamGcToken'|IPC channel is not allowed|Could not find public function/.test(
+                        err.message
+                      )
+                    ) {
+                      return 'stream_gc_not_enabled';
+                    }
+                  }
+                  return null;
+                };
+                if (personalHostFailureCode(error) === 'unsupported') {
+                  return { ok: false, kind: 'not_enabled', reason: 'stream_gc_not_enabled' };
+                }
+                const code = extractCode(error);
+                if (code === 'stream_gc_not_enabled') {
+                  return { ok: false, kind: 'not_enabled', reason: 'stream_gc_not_enabled' };
+                }
+                if (code === 'e2ee_stream_gc_forbidden') {
+                  return { ok: false, kind: 'forbidden', reason: 'e2ee_stream_gc_forbidden' };
+                }
+                return { ok: false, kind: 'error', reason: 'encrypted_token_error' };
+              }
+            },
+          }
+        : {}),
       resolveRoost,
       canReadRetainedPrivateHistory: (id: SessionId) =>
         withinContent(

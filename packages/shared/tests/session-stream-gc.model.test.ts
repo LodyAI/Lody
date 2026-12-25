@@ -970,4 +970,309 @@ describe('session-stream-gc seeded model & regression invariants', () => {
     ]);
     expect(outcome).toBe('settled:error');
   });
+
+  it('preserves encrypted workspace safety across seeded runs with missing key, role loss, and epoch change', async () => {
+    const rng = mulberry32(0xe2ee9901);
+    const world = new MockCloudWorld();
+    const enabledAt = BASE_TIME;
+    world.cloudMeta.set(SESSION_GC_ENABLED_AT_KEY, { v: 1, at: enabledAt }, enabledAt);
+
+    const sessionIds = [
+      ...Array.from({ length: 8 }, (_, i) => `enc_${String(i).padStart(2, '0')}`),
+      `ps1_${'a'.repeat(118)}`,
+      `ps1_${'b'.repeat(118)}`,
+    ];
+    for (const sid of sessionIds) {
+      world.createSession(sid, rng);
+    }
+    for (let i = 0; i < 6; i += 1) {
+      world.deleteSession(sessionIds[i]!);
+    }
+
+    type EncRole = 'owner' | 'admin' | 'member' | 'guest' | null;
+    const devices: Array<{
+      id: string;
+      role: EncRole;
+      hasKey: boolean;
+      epochChanging: boolean;
+      bucketId: string | null;
+      metaOpenFailureSeq: number;
+      metaOpenClearedSeq: number;
+    }> = [
+      {
+        id: 'enc_owner',
+        role: 'owner',
+        hasKey: true,
+        epochChanging: false,
+        bucketId: 'lody-ec',
+        metaOpenFailureSeq: 0,
+        metaOpenClearedSeq: 0,
+      },
+      {
+        id: 'enc_admin',
+        role: 'admin',
+        hasKey: true,
+        epochChanging: false,
+        bucketId: 'lody-ec',
+        metaOpenFailureSeq: 0,
+        metaOpenClearedSeq: 0,
+      },
+      {
+        id: 'enc_member',
+        role: 'member',
+        hasKey: true,
+        epochChanging: false,
+        bucketId: 'lody-ec',
+        metaOpenFailureSeq: 0,
+        metaOpenClearedSeq: 0,
+      },
+    ];
+    const replicas = new Map(devices.map((d) => [d.id, new InMemoryFlockReplica(d.id)]));
+    const violations: string[] = [];
+
+    for (let step = 0; step < 40; step += 1) {
+      world.nowMs += randInt(rng, 12 * 60 * 60 * 1000, 36 * 60 * 60 * 1000);
+
+      if (rng() < 0.25) {
+        const sid = pick(rng, sessionIds);
+        const cur = world.cloudMeta.getEntry(['e', `session-${sid}`]);
+        if (cur?.data === false) world.restoreSession(sid);
+        else world.deleteSession(sid);
+      }
+
+      const dev = pick(rng, devices);
+      const replica = replicas.get(dev.id)!;
+      // Inject missing key, role loss, epoch change, and earlier failed metadata open states
+      dev.hasKey = rng() < 0.7;
+      dev.epochChanging = rng() < 0.25;
+      if (!dev.hasKey) {
+        dev.metaOpenFailureSeq += 1;
+      }
+      if (dev.id === 'enc_admin' && rng() < 0.3) {
+        dev.role = pick(rng, ['admin', 'member', null] as const);
+      } else if (dev.id === 'enc_owner' && rng() < 0.15) {
+        dev.role = pick(rng, ['owner', null] as const);
+      }
+
+      const isBaseReady = () => dev.hasKey && !dev.epochChanging;
+      const isFullReady = () => isBaseReady() && dev.metaOpenClearedSeq === dev.metaOpenFailureSeq;
+
+      const meta: SessionStreamGcMetaStore = {
+        isCloudMetaSynced: () => isFullReady(),
+        syncCloudMeta: async () => {
+          const startedAt = dev.metaOpenFailureSeq;
+          if (!dev.hasKey || dev.epochChanging) {
+            if (!dev.hasKey) dev.metaOpenFailureSeq += 1;
+            return false;
+          }
+          replica.mergeFrom(world.cloudMeta);
+          if (dev.metaOpenFailureSeq === startedAt) {
+            dev.metaOpenClearedSeq = startedAt;
+          }
+          return true;
+        },
+        scan: ({ prefix }) => replica.scanPrefix(prefix),
+        getEntry: (key) => replica.getEntry(key),
+        set: (key, value, nowMs) => {
+          if (!isFullReady()) {
+            violations.push(`Wrote meta while not ready (key missing, epoch changing, or unresolved meta open failure) on ${dev.id}`);
+          }
+          replica.set(key, value, nowMs ?? world.nowMs);
+          world.cloudMeta.mergeFrom(replica);
+        },
+        commit: () => {
+          world.cloudMeta.mergeFrom(replica);
+        },
+      };
+
+      await createSessionStreamGcRunner({
+        workspaceId: world.workspaceId,
+        convexSiteUrl: 'https://convex.model.test',
+        meta,
+        isEnabled: () => true,
+        isEncryptedWorkspace: () => true,
+        getWorkspaceRole: () => 'owner', // intentionally misleading; must be ignored
+        getBearerCredential: () => {
+          violations.push('Encrypted workspace read ordinary bearer credential');
+          return 'bad';
+        },
+        getEncryptedRole: () => dev.role,
+        getExpectedEncryptedBucketId: () => dev.bucketId,
+        isEncryptedReady: isFullReady,
+        canAttemptEncryptedMetaRecovery: isBaseReady,
+        fetchEncryptedGcToken: async () => {
+          if (dev.role !== 'owner' && dev.role !== 'admin') {
+            violations.push(`Unauthorized encrypted token call for role=${String(dev.role)}`);
+          }
+          if (!dev.hasKey || dev.epochChanging) {
+            violations.push(`Encrypted token call while not ready on ${dev.id}`);
+          }
+          world.tokenSeq += 1;
+          return {
+            ok: true,
+            token: makeModelJwt(Math.floor(world.nowMs / 1000), world.tokenSeq),
+            bucketId: 'lody-ec',
+            gatewayBaseUrl: 'https://streams.model.test',
+            expiresIn: 300,
+            expiresAt: world.nowMs + 300_000,
+          };
+        },
+        now: () => world.nowMs,
+        random: () => rng(),
+        sleep: async () => {
+          // Mid-run fault injection: role loss or epoch change during jitter wait
+          if (rng() < 0.2) dev.role = 'member';
+          if (rng() < 0.2) dev.epochChanging = true;
+          if (rng() < 0.2) dev.hasKey = false;
+        },
+        fetchImpl: async (input, init) => {
+          const method = (init?.method ?? 'GET').toUpperCase();
+          if (input.includes('/api/loro-streams/stream-gc-token')) {
+            violations.push('Encrypted workspace hit ordinary token endpoint');
+          }
+          if (input.includes('/ds/lody/')) {
+            violations.push(`Encrypted workspace hit ordinary bucket lody: ${input}`);
+          }
+          if (method === 'HEAD') {
+            const full = decodeURIComponent(input.split('/').pop()!);
+            const local = full.slice(`${world.workspaceId}:`.length);
+            const s = world.streams.get(local);
+            if (!s) return new Response(null, { status: 404 });
+            return new Response(null, {
+              status: 200,
+              headers: { 'Stream-Next-Offset': formatOffset(s.offset) },
+            });
+          }
+          if (method === 'POST' && input.includes('/streams/delete')) {
+            if (dev.role !== 'owner' && dev.role !== 'admin') {
+              violations.push(`Delete sent with invalid role ${String(dev.role)}`);
+            }
+            if (!dev.hasKey || dev.epochChanging) {
+              violations.push(`Delete sent while not ready (hasKey=${dev.hasKey}, epochChanging=${dev.epochChanging})`);
+            }
+            const body = JSON.parse(String(init?.body)) as {
+              items: Array<{ localStreamId: string; expectedNextOffset: string }>;
+            };
+            const deleted: string[] = [];
+            const notFound: string[] = [];
+            for (const item of body.items) {
+              const { sessionId } = validateSessionGcLocalStreamId(
+                world.workspaceId,
+                item.localStreamId
+              );
+              const cloudEntry = world.cloudMeta.getEntry(['e', `session-${sessionId}`]);
+              if (!cloudEntry || cloudEntry.data !== false) {
+                violations.push(`Deleted stream of live encrypted session ${sessionId}`);
+              } else if (
+                world.nowMs - Math.max(cloudEntry.clock.physicalTime, enabledAt) <
+                7 * DAY_MS
+              ) {
+                violations.push(`Deleted encrypted session ${sessionId} before 7-day retention`);
+              }
+              if (world.streams.delete(item.localStreamId)) deleted.push(item.localStreamId);
+              else notFound.push(item.localStreamId);
+            }
+            return new Response(JSON.stringify({ deleted, conflicts: [], notFound }), {
+              status: 200,
+            });
+          }
+          throw new Error(`Unexpected ${method} ${input}`);
+        },
+      }).runOnce();
+    }
+
+    expect(violations).toEqual([]);
+    // Restore owner readiness WITH an unresolved earlier meta open failure (no manual completeMetaSync!)
+    // and verify the runner recovers automatically via its single fresh sync and cleans all eligible deleted sessions!
+    const owner = devices[0]!;
+    owner.role = 'owner';
+    owner.hasKey = true;
+    owner.epochChanging = false;
+    owner.metaOpenFailureSeq += 1; // unresolved earlier failure!
+    world.nowMs += 10 * DAY_MS;
+    const ownerReplica = replicas.get(owner.id)!;
+    const ownerBaseReady = () => owner.hasKey && !owner.epochChanging;
+    const ownerFullReady = () =>
+      ownerBaseReady() && owner.metaOpenClearedSeq === owner.metaOpenFailureSeq;
+    const finalRes = await createSessionStreamGcRunner({
+      workspaceId: world.workspaceId,
+      convexSiteUrl: 'https://convex.model.test',
+      meta: {
+        isCloudMetaSynced: () => ownerFullReady(),
+        syncCloudMeta: async () => {
+          const startedAt = owner.metaOpenFailureSeq;
+          ownerReplica.mergeFrom(world.cloudMeta);
+          if (owner.metaOpenFailureSeq === startedAt) {
+            owner.metaOpenClearedSeq = startedAt;
+          }
+          return true;
+        },
+        scan: ({ prefix }) => ownerReplica.scanPrefix(prefix),
+        getEntry: (k) => ownerReplica.getEntry(k),
+        set: (k, v, t) => {
+          ownerReplica.set(k, v, t ?? world.nowMs);
+          world.cloudMeta.mergeFrom(ownerReplica);
+        },
+        commit: () => {
+          world.cloudMeta.mergeFrom(ownerReplica);
+        },
+      },
+      isEnabled: () => true,
+      isEncryptedWorkspace: () => true,
+      getWorkspaceRole: () => 'member',
+      getBearerCredential: () => null,
+      getEncryptedRole: () => 'owner',
+      getExpectedEncryptedBucketId: () => 'lody-ec',
+      isEncryptedReady: ownerFullReady,
+      canAttemptEncryptedMetaRecovery: ownerBaseReady,
+      fetchEncryptedGcToken: async () => {
+        world.tokenSeq += 1;
+        return {
+          ok: true,
+          token: makeModelJwt(Math.floor(world.nowMs / 1000), world.tokenSeq),
+          bucketId: 'lody-ec',
+          gatewayBaseUrl: 'https://streams.model.test',
+          expiresIn: 300,
+          expiresAt: world.nowMs + 300_000,
+        };
+      },
+      now: () => world.nowMs,
+      random: () => 0,
+      sleep: async () => {},
+      fetchImpl: async (input, init) => {
+        const method = (init?.method ?? 'GET').toUpperCase();
+        if (method === 'HEAD') {
+          const full = decodeURIComponent(input.split('/').pop()!);
+          const local = full.slice(`${world.workspaceId}:`.length);
+          const s = world.streams.get(local);
+          if (!s) return new Response(null, { status: 404 });
+          return new Response(null, {
+            status: 200,
+            headers: { 'Stream-Next-Offset': formatOffset(s.offset) },
+          });
+        }
+        if (method === 'POST' && input.includes('/streams/delete')) {
+          const body = JSON.parse(String(init?.body)) as {
+            items: Array<{ localStreamId: string }>;
+          };
+          const deleted: string[] = [];
+          const notFound: string[] = [];
+          for (const item of body.items) {
+            if (world.streams.delete(item.localStreamId)) deleted.push(item.localStreamId);
+            else notFound.push(item.localStreamId);
+          }
+          return new Response(JSON.stringify({ deleted, conflicts: [], notFound }), { status: 200 });
+        }
+        throw new Error(`Unexpected ${method} ${input}`);
+      },
+    }).runOnce();
+    expect(['completed', 'noop']).toContain(finalRes.status);
+    for (const sid of sessionIds) {
+      const entry = world.cloudMeta.getEntry(['e', `session-${sid}`]);
+      if (entry?.data === false) {
+        expect(world.hasAnyStream(sid)).toBe(false);
+        expect(world.cloudMeta.getEntry(getSessionGcCleanedKey(sid))?.data).toBeDefined();
+      }
+    }
+  });
 });

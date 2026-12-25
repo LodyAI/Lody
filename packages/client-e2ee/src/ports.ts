@@ -289,6 +289,10 @@ export function personalCloudHostPorts(
           ),
         contentToken: (binding, credential, request) =>
           guard(binding).pipe(Effect.andThen(network.contentToken(hex(credential), request))),
+        contentStreamGcToken: (binding, credential, request) =>
+          guard(binding).pipe(
+            Effect.andThen(network.contentStreamGcToken(hex(credential), request))
+          ),
         members: network.members,
         ...(options.remoteMachineEndpoints
           ? {

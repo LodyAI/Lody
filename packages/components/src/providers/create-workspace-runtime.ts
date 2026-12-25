@@ -276,8 +276,14 @@ import { encryptedRoostReplicaDbName } from '@/lib/roost-replica/db-names';
 import { roostReplicaDbName } from '@/lib/roost-replica/storage';
 import { requireEncryptedRoostStreamsOwner } from '@/lib/encrypted-roost-streams';
 import { createRoostSessionDataFactoryForMachine } from '@/lib/roost-session-bridge';
-import { createWorkspaceSessionStreamGc } from './session-stream-gc-wiring';
-import type { SessionStreamGcScheduler } from '@lody/shared/session-stream-gc';
+import {
+  createRuntimeSessionStreamGcMetaHooks,
+  createWorkspaceSessionStreamGc,
+} from './session-stream-gc-wiring';
+import type {
+  SessionStreamGcRunnerOptions,
+  SessionStreamGcScheduler,
+} from '@lody/shared/session-stream-gc';
 
 declare global {
   interface Window {
@@ -348,6 +354,12 @@ export type WorkspaceE2eeTransport = {
     signal: AbortSignal
   ): ReturnType<typeof createLoroStreamsTokenProviderLegacy>;
   bucketId(): string | null;
+  isMetaGcReady?: () => boolean;
+  canAttemptMetaGcRecovery?: () => boolean;
+  beginMetaSync?: () => number;
+  completeMetaSync?: (startedAtSeq: number) => void;
+  onAbort?: (listener: () => void) => () => void;
+  contentStreamGcToken?: SessionStreamGcRunnerOptions['fetchEncryptedGcToken'];
   canReadRetainedPrivateHistory?: (sessionId: SessionId) => Promise<boolean>;
   resolveRoost?: (sessionId: SessionId) => PayloadProtectionProvider;
   prepareFeatureRpc?: (
@@ -1055,6 +1067,7 @@ export async function createWorkspaceRuntime(deps: RuntimeDeps): Promise<Workspa
     ) => Promise<{ ok: boolean }>;
   } | null = null;
   let sessionStreamGcScheduler: SessionStreamGcScheduler | null = null;
+  let unsubscribeSessionStreamGcAbort: (() => void) | null = null;
   let streamsTokenProvider: LoroStreamsTokenProviderLegacy | null = null;
   let streamsTokenAbort: AbortController | null = null;
   // One long-lived auth callback per provider. `createAuthCallback()` remembers
@@ -7541,6 +7554,8 @@ export async function createWorkspaceRuntime(deps: RuntimeDeps): Promise<Workspa
         inFlightAcpCapabilitiesRefreshes.clear();
         backgroundSyncCoordinator?.stop();
         backgroundSyncCoordinator = null;
+        unsubscribeSessionStreamGcAbort?.();
+        unsubscribeSessionStreamGcAbort = null;
         sessionStreamGcScheduler?.dispose();
         sessionStreamGcScheduler = null;
         cloudStreamsTransport = null;
@@ -7812,34 +7827,48 @@ export async function createWorkspaceRuntime(deps: RuntimeDeps): Promise<Workspa
       : '';
   if (
     cloudPlaneEnabled &&
-    !protectedContent &&
     repo.metadataMode !== 'external' &&
-    convexSiteUrlForGc
+    (protectedContent ? Boolean(deps.e2ee?.contentStreamGcToken) : Boolean(convexSiteUrlForGc))
   ) {
+    const gcMetaHooks = createRuntimeSessionStreamGcMetaHooks({
+      protectedContent,
+      isDisposed: () => Boolean(disposePromise),
+      isCloudPlaneEnabled: () => cloudPlaneEnabled,
+      isExternalMetadataMode: () => repo.metadataMode === 'external',
+      isMetaRemoteCursorBypassActive,
+      isTrackerSynced: () => {
+        const tracker = electronLocalDataPlane ? cloudMetaTracker : metaTracker;
+        return tracker?.getSyncState() === 'synced';
+      },
+      syncTransportMeta: async (signal) => {
+        const transport = cloudStreamsTransport;
+        if (!transport) return null;
+        return await transport.syncMeta(repo.getMeta(), {
+          signal,
+          timeoutMs: 15_000,
+        });
+      },
+      e2ee: deps.e2ee,
+    });
     sessionStreamGcScheduler = createWorkspaceSessionStreamGc({
       workspaceId,
       convexSiteUrl: convexSiteUrlForGc,
       flock: repo.getMeta(),
       persistMetaNow: () => repo.persistMetaNow(),
-      syncCloudMeta: async (signal) => {
-        const transport = cloudStreamsTransport;
-        if (!transport || disposePromise || !cloudPlaneEnabled || protectedContent) return false;
-        if (repo.metadataMode === 'external' || isMetaRemoteCursorBypassActive()) return false;
-        const res = await transport.syncMeta(repo.getMeta(), {
-          signal,
-          timeoutMs: 15_000,
-        });
-        return res.ok;
-      },
-      isCloudMetaSynced: () => {
-        if (disposePromise || !cloudPlaneEnabled || protectedContent) return false;
-        if (repo.metadataMode === 'external' || isMetaRemoteCursorBypassActive()) return false;
-        const tracker = electronLocalDataPlane ? cloudMetaTracker : metaTracker;
-        return tracker?.getSyncState() === 'synced';
-      },
+      syncCloudMeta: gcMetaHooks.syncCloudMeta,
+      isCloudMetaSynced: gcMetaHooks.isCloudMetaSynced,
       isEncryptedWorkspace: () => protectedContent,
-      getWorkspaceRole: () => deps.getWorkspaceRole?.() ?? null,
-      getBearerCredential: () => authToken,
+      getWorkspaceRole: () => (protectedContent ? null : (deps.getWorkspaceRole?.() ?? null)),
+      getBearerCredential: () => (protectedContent ? null : authToken),
+      ...(protectedContent
+        ? {
+            fetchEncryptedGcToken: deps.e2ee?.contentStreamGcToken,
+            getExpectedEncryptedBucketId: () => deps.e2ee?.bucketId() ?? null,
+            getEncryptedRole: () => deps.e2ee?.memberRole?.get() ?? null,
+            isEncryptedReady: gcMetaHooks.isEncryptedGcReady,
+            canAttemptEncryptedMetaRecovery: gcMetaHooks.canAttemptEncryptedMetaRecovery,
+          }
+        : {}),
       hasActiveLocalSession: (sessionId) =>
         Boolean(sessionStoreCache.peek(sessionId as SessionId)) ||
         Boolean(previewVisualCommentStoreCache.peek(sessionId as SessionId)) ||
@@ -7855,6 +7884,12 @@ export async function createWorkspaceRuntime(deps: RuntimeDeps): Promise<Workspa
           ? import.meta.env.VITE_LODY_SESSION_STREAM_GC_WORKSPACES
           : undefined,
     });
+    if (protectedContent && deps.e2ee?.onAbort) {
+      unsubscribeSessionStreamGcAbort = deps.e2ee.onAbort(() => {
+        sessionStreamGcScheduler?.dispose();
+        sessionStreamGcScheduler = null;
+      });
+    }
   }
   const sendResources = createSessionSendResources({
     acquire: sessionStoreCache.acquire,

@@ -2009,3 +2009,588 @@ describe('session-stream-gc runner behavior', () => {
     }
   });
 });
+
+describe('session-stream-gc encrypted workspace support', () => {
+  const PRIVATE_SESSION_ID = `ps1_${'a'.repeat(118)}`; // 122 characters
+
+  function makeEncryptedMeta(input: {
+    enabledAt: number;
+    entries: Array<[readonly string[], unknown, number]>;
+  }): FakeFlockMetaStore {
+    const store = new FakeFlockMetaStore();
+    store.setRow(SESSION_GC_ENABLED_AT_KEY, { v: 1, at: input.enabledAt }, { physicalTime: input.enabledAt });
+    for (const [key, value, physicalTime] of input.entries) {
+      store.setRow(key, value, { physicalTime });
+    }
+    return store;
+  }
+
+  it('proves private conversation ps1_... (122 chars) real stream names match buildSessionGcLocalStreamIds', async () => {
+    expect(PRIVATE_SESSION_ID.length).toBe(122);
+    const ws = 'ws_enc_priv_1' as import('../src/ids').WorkspaceId;
+    const sid = PRIVATE_SESSION_ID as import('../src/ids').SessionId;
+    const routing = await import('../src/loro-streams-routing');
+    const preview = await import('../src/preview-comment-types');
+
+    const expectedFullStreamIds = [
+      routing.getLoroSessionStreamId(ws, sid),
+      routing.getLoroSessionHistoryStreamId(ws, sid),
+      routing.getCodeCollabFileIndexFlockDocId(ws, sid),
+      routing.getCodeCollabFileIndexSignalFlockDocId(ws, sid),
+      preview.getLoroPreviewCommentStreamId(ws, sid),
+    ];
+    const fromDocIds = [
+      routing.getLoroStreamIdForDocId(ws, routing.getSessionRoomId(sid)),
+      routing.getLoroStreamIdForDocId(ws, preview.getPreviewCommentRoomId(sid)),
+    ];
+    expect(fromDocIds[0]).toBe(expectedFullStreamIds[0]);
+    expect(fromDocIds[1]).toBe(expectedFullStreamIds[4]);
+
+    const built = buildSessionGcLocalStreamIds(ws, sid);
+    expect(built.map((local) => `${ws}:${local}`)).toEqual(expectedFullStreamIds);
+  });
+
+  it('cleans deleted streams in encrypted workspace using encrypted token path and encrypted bucket only', async () => {
+    const ws = 'ws_enc_1';
+    const sessionId = PRIVATE_SESSION_ID;
+    const deleteTime = BASE_TIME;
+    const runNow = BASE_TIME + 10 * DAY_MS;
+
+    const meta = makeEncryptedMeta({
+      enabledAt: deleteTime - DAY_MS,
+      entries: [[['e', `session-${sessionId}`], false, deleteTime]],
+    });
+
+    const fetchCalls: string[] = [];
+    let encryptedTokenCalls = 0;
+    let ordinaryBearerCalled = false;
+    let ordinaryRoleCalled = false;
+
+    const runner = createSessionStreamGcRunner({
+      workspaceId: ws,
+      convexSiteUrl: 'https://convex.example.test',
+      meta,
+      isEnabled: () => true,
+      isEncryptedWorkspace: () => true,
+      getWorkspaceRole: () => {
+        ordinaryRoleCalled = true;
+        return 'owner';
+      },
+      getBearerCredential: () => {
+        ordinaryBearerCalled = true;
+        return 'should-never-be-read';
+      },
+      getEncryptedRole: () => 'owner',
+      getExpectedEncryptedBucketId: () => 'lody-ec',
+      isEncryptedReady: () => true,
+      fetchEncryptedGcToken: async () => {
+        encryptedTokenCalls += 1;
+        return {
+          ok: true,
+          token: makeTestJwt(Math.floor(runNow / 1000), 'enc-1'),
+          bucketId: 'lody-ec',
+          gatewayBaseUrl: 'https://streams.example.test',
+          expiresIn: 300,
+          expiresAt: runNow + 300_000,
+        };
+      },
+      now: () => runNow,
+      random: () => 0,
+      sleep: async () => {},
+      fetchImpl: async (input, init) => {
+        const method = (init?.method ?? 'GET').toUpperCase();
+        fetchCalls.push(`${method} ${input}`);
+        if (input.includes('/api/loro-streams/stream-gc-token')) {
+          throw new Error('Encrypted workspace must never call ordinary token endpoint');
+        }
+        if (method === 'HEAD') {
+          expect(input).toContain('/ds/lody-ec/');
+          if (input.endsWith(encodeURIComponent(`${ws}:s:${sessionId}`))) {
+            return new Response(null, {
+              status: 200,
+              headers: { 'Stream-Next-Offset': '00000000000000000009' },
+            });
+          }
+          return new Response(null, { status: 404 });
+        }
+        if (method === 'POST' && input.includes('/ds/lody-ec/spaces/')) {
+          return new Response(
+            JSON.stringify({
+              deleted: [`s:${sessionId}`],
+              conflicts: [],
+              notFound: [],
+              freedBytes: 512,
+            }),
+            { status: 200, headers: { 'content-type': 'application/json' } }
+          );
+        }
+        throw new Error(`Unexpected request: ${method} ${input}`);
+      },
+    });
+
+    const result = await runner.runOnce();
+    expect(result.status).toBe('completed');
+    expect(result.cleanedSessions).toBe(1);
+    expect(result.deletedStreams).toBe(1);
+    expect(encryptedTokenCalls).toBe(1);
+    expect(ordinaryBearerCalled).toBe(false);
+    expect(ordinaryRoleCalled).toBe(false);
+    expect(fetchCalls.some((c) => c.includes('/api/loro-streams/stream-gc-token'))).toBe(false);
+    expect(fetchCalls.some((c) => c.includes('/ds/lody/'))).toBe(false);
+    expect(meta.getEntry(getSessionGcCleanedKey(sessionId))?.data).toBeDefined();
+  });
+
+  it('rejects missing, ordinary (lody), or mismatched bucket in encrypted workspaces', async () => {
+    const ws = 'ws_enc_bucket';
+    const runNow = BASE_TIME + 10 * DAY_MS;
+
+    for (const scenario of [
+      { name: 'missing expected bucket', expected: null as string | null, reply: 'lody-ec' },
+      { name: 'expected bucket is lody', expected: 'lody', reply: 'lody' },
+      { name: 'reply bucket is lody', expected: 'lody-ec', reply: 'lody' },
+      { name: 'reply bucket differs from transport', expected: 'lody-ec', reply: 'lody-ec-2' },
+    ]) {
+      const meta = makeEncryptedMeta({
+        enabledAt: BASE_TIME - DAY_MS,
+        entries: [[['e', 'session-s1'], false, BASE_TIME]],
+      });
+      let fetchCalled = false;
+      const runner = createSessionStreamGcRunner({
+        workspaceId: ws,
+        convexSiteUrl: 'https://convex.example.test',
+        meta,
+        isEnabled: () => true,
+        isEncryptedWorkspace: () => true,
+        getWorkspaceRole: () => 'owner',
+        getBearerCredential: () => null,
+        getEncryptedRole: () => 'owner',
+        getExpectedEncryptedBucketId: () => scenario.expected,
+        isEncryptedReady: () => true,
+        fetchEncryptedGcToken: async () => ({
+          ok: true,
+          token: makeTestJwt(Math.floor(runNow / 1000), 'enc-1'),
+          bucketId: scenario.reply,
+          gatewayBaseUrl: 'https://streams.example.test',
+          expiresIn: 300,
+          expiresAt: runNow + 300_000,
+        }),
+        now: () => runNow,
+        random: () => 0,
+        sleep: async () => {},
+        fetchImpl: async () => {
+          fetchCalled = true;
+          return new Response(null, { status: 500 });
+        },
+      });
+      const res = await runner.runOnce();
+      expect(res.cleanedSessions, scenario.name).toBe(0);
+      expect(fetchCalled, scenario.name).toBe(false);
+      expect(meta.getEntry(getSessionGcCleanedKey('s1')), scenario.name).toBeUndefined();
+    }
+  });
+
+  it('enforces verified encrypted role (never getWorkspaceRole) and re-checks before delete', async () => {
+    const ws = 'ws_enc_role';
+    const runNow = BASE_TIME + 10 * DAY_MS;
+
+    // Role is null/member/guest -> never runs even if getWorkspaceRole says 'owner'
+    for (const badRole of [null, 'member', 'guest'] as const) {
+      const meta = makeEncryptedMeta({
+        enabledAt: BASE_TIME - DAY_MS,
+        entries: [[['e', 'session-s1'], false, BASE_TIME]],
+      });
+      let tokenCalled = false;
+      const res = await createSessionStreamGcRunner({
+        workspaceId: ws,
+        convexSiteUrl: 'https://convex.example.test',
+        meta,
+        isEnabled: () => true,
+        isEncryptedWorkspace: () => true,
+        getWorkspaceRole: () => 'owner',
+        getBearerCredential: () => null,
+        getEncryptedRole: () => badRole,
+        getExpectedEncryptedBucketId: () => 'lody-ec',
+        isEncryptedReady: () => true,
+        fetchEncryptedGcToken: async () => {
+          tokenCalled = true;
+          return { ok: false, kind: 'error', reason: 'should_not_call' };
+        },
+        now: () => runNow,
+        random: () => 0,
+        sleep: async () => {},
+      }).runOnce();
+      expect(res.status).toBe('skipped');
+      expect(tokenCalled).toBe(false);
+    }
+
+    // Role drops from owner -> member right before delete request (during final syncCloudMeta)
+    let role: 'owner' | 'admin' | 'member' | 'guest' | null = 'owner';
+    let syncCount = 0;
+    let deleteCalled = false;
+    const meta = makeEncryptedMeta({
+      enabledAt: BASE_TIME - DAY_MS,
+      entries: [[['e', 'session-s1'], false, BASE_TIME]],
+    });
+    meta.onSyncCloudMeta = async () => {
+      syncCount += 1;
+      if (syncCount === 2) {
+        // Second syncCloudMeta is right before POST /streams/delete
+        role = 'member';
+      }
+      return true;
+    };
+
+    const res = await createSessionStreamGcRunner({
+      workspaceId: ws,
+      convexSiteUrl: 'https://convex.example.test',
+      meta,
+      isEnabled: () => true,
+      isEncryptedWorkspace: () => true,
+      getWorkspaceRole: () => 'owner',
+      getBearerCredential: () => null,
+      getEncryptedRole: () => role,
+      getExpectedEncryptedBucketId: () => 'lody-ec',
+      isEncryptedReady: () => true,
+      fetchEncryptedGcToken: async () => ({
+        ok: true,
+        token: makeTestJwt(Math.floor(runNow / 1000), 'enc-1'),
+        bucketId: 'lody-ec',
+        gatewayBaseUrl: 'https://streams.example.test',
+        expiresIn: 300,
+        expiresAt: runNow + 300_000,
+      }),
+      now: () => runNow,
+      random: () => 0,
+      sleep: async () => {},
+      fetchImpl: async (input, init) => {
+        const method = (init?.method ?? 'GET').toUpperCase();
+        if (method === 'HEAD') {
+          return new Response(null, {
+            status: 200,
+            headers: { 'Stream-Next-Offset': '00000000000000000001' },
+          });
+        }
+        if (method === 'POST' && input.includes('/streams/delete')) {
+          deleteCalled = true;
+          return new Response(JSON.stringify({ deleted: [], conflicts: [], notFound: [] }), {
+            status: 200,
+          });
+        }
+        throw new Error(`Unexpected ${method} ${input}`);
+      },
+    }).runOnce();
+
+    expect(res.status).toBe('skipped');
+    expect(res.reason).toBe('insufficient_role');
+    expect(deleteCalled).toBe(false);
+    expect(meta.getEntry(getSessionGcCleanedKey('s1'))).toBeUndefined();
+  });
+
+  it('blocks deletion and cleaned record when isEncryptedReady becomes false (missing key / epoch change)', async () => {
+    const ws = 'ws_enc_ready';
+    const runNow = BASE_TIME + 10 * DAY_MS;
+    let ready = true;
+    let syncCount = 0;
+    let deleteCalled = false;
+    const meta = makeEncryptedMeta({
+      enabledAt: BASE_TIME - DAY_MS,
+      entries: [[['e', 'session-s1'], false, BASE_TIME]],
+    });
+    meta.onSyncCloudMeta = async () => {
+      syncCount += 1;
+      if (syncCount === 2) ready = false;
+      return true;
+    };
+
+    const res = await createSessionStreamGcRunner({
+      workspaceId: ws,
+      convexSiteUrl: 'https://convex.example.test',
+      meta,
+      isEnabled: () => true,
+      isEncryptedWorkspace: () => true,
+      getWorkspaceRole: () => 'owner',
+      getBearerCredential: () => null,
+      getEncryptedRole: () => 'owner',
+      getExpectedEncryptedBucketId: () => 'lody-ec',
+      isEncryptedReady: () => ready,
+      fetchEncryptedGcToken: async () => ({
+        ok: true,
+        token: makeTestJwt(Math.floor(runNow / 1000), 'enc-1'),
+        bucketId: 'lody-ec',
+        gatewayBaseUrl: 'https://streams.example.test',
+        expiresIn: 300,
+        expiresAt: runNow + 300_000,
+      }),
+      now: () => runNow,
+      random: () => 0,
+      sleep: async () => {},
+      fetchImpl: async (input, init) => {
+        const method = (init?.method ?? 'GET').toUpperCase();
+        if (method === 'HEAD') {
+          return new Response(null, {
+            status: 200,
+            headers: { 'Stream-Next-Offset': '00000000000000000001' },
+          });
+        }
+        if (method === 'POST' && input.includes('/streams/delete')) {
+          deleteCalled = true;
+        }
+        return new Response(null, { status: 500 });
+      },
+    }).runOnce();
+
+    expect(res.status).toBe('skipped');
+    expect(res.reason).toBe('e2ee_not_ready');
+    expect(deleteCalled).toBe(false);
+    expect(meta.getEntry(getSessionGcCleanedKey('s1'))).toBeUndefined();
+  });
+
+  it('handles stream_gc_not_enabled, e2ee_stream_gc_forbidden, and older host without encrypted token method quietly', async () => {
+    const ws = 'ws_enc_errors';
+    const runNow = BASE_TIME + 10 * DAY_MS;
+
+    // Older host without fetchEncryptedGcToken -> quiet skip
+    const meta1 = makeEncryptedMeta({
+      enabledAt: BASE_TIME - DAY_MS,
+      entries: [[['e', 'session-s1'], false, BASE_TIME]],
+    });
+    const resOlder = await createSessionStreamGcRunner({
+      workspaceId: ws,
+      convexSiteUrl: 'https://convex.example.test',
+      meta: meta1,
+      isEnabled: () => true,
+      isEncryptedWorkspace: () => true,
+      getWorkspaceRole: () => 'owner',
+      getBearerCredential: () => null,
+      getEncryptedRole: () => 'owner',
+      getExpectedEncryptedBucketId: () => 'lody-ec',
+      isEncryptedReady: () => true,
+      now: () => runNow,
+      random: () => 0,
+      sleep: async () => {},
+    }).runOnce();
+    expect(resOlder.status).toBe('skipped');
+    expect(resOlder.reason).toBe('encrypted_unsupported');
+
+    // stream_gc_not_enabled -> not_enabled with backoff
+    const resOff = await createSessionStreamGcRunner({
+      workspaceId: ws,
+      convexSiteUrl: 'https://convex.example.test',
+      meta: meta1,
+      isEnabled: () => true,
+      isEncryptedWorkspace: () => true,
+      getWorkspaceRole: () => 'owner',
+      getBearerCredential: () => null,
+      getEncryptedRole: () => 'owner',
+      getExpectedEncryptedBucketId: () => 'lody-ec',
+      isEncryptedReady: () => true,
+      fetchEncryptedGcToken: async () => ({
+        ok: false,
+        kind: 'not_enabled',
+        reason: 'stream_gc_not_enabled',
+      }),
+      now: () => runNow,
+      random: () => 0,
+      sleep: async () => {},
+    }).runOnce();
+    expect(resOff.status).toBe('not_enabled');
+    expect(resOff.backoffMs).toBeGreaterThan(0);
+
+    // e2ee_stream_gc_forbidden -> forbidden
+    const resForbidden = await createSessionStreamGcRunner({
+      workspaceId: ws,
+      convexSiteUrl: 'https://convex.example.test',
+      meta: meta1,
+      isEnabled: () => true,
+      isEncryptedWorkspace: () => true,
+      getWorkspaceRole: () => 'owner',
+      getBearerCredential: () => null,
+      getEncryptedRole: () => 'owner',
+      getExpectedEncryptedBucketId: () => 'lody-ec',
+      isEncryptedReady: () => true,
+      fetchEncryptedGcToken: async () => ({
+        ok: false,
+        kind: 'forbidden',
+        reason: 'e2ee_stream_gc_forbidden',
+      }),
+      now: () => runNow,
+      random: () => 0,
+      sleep: async () => {},
+    }).runOnce();
+    expect(resForbidden.status).toBe('forbidden');
+  });
+
+  it('ordinary workspace never calls fetchEncryptedGcToken', async () => {
+    const ws = 'ws_plain_1';
+    const runNow = BASE_TIME + 10 * DAY_MS;
+    const meta = makeEncryptedMeta({
+      enabledAt: BASE_TIME - DAY_MS,
+      entries: [[['e', 'session-s1'], false, BASE_TIME]],
+    });
+    let encryptedTokenCalled = false;
+    const res = await createSessionStreamGcRunner({
+      workspaceId: ws,
+      convexSiteUrl: 'https://convex.example.test',
+      meta,
+      isEnabled: () => true,
+      isEncryptedWorkspace: () => false,
+      getWorkspaceRole: () => 'owner',
+      getBearerCredential: () => 'plain-bearer',
+      fetchEncryptedGcToken: async () => {
+        encryptedTokenCalled = true;
+        return { ok: false, kind: 'error', reason: 'must_not_be_called' };
+      },
+      now: () => runNow,
+      random: () => 0,
+      sleep: async () => {},
+      fetchImpl: async (input, init) => {
+        const method = (init?.method ?? 'GET').toUpperCase();
+        if (input.endsWith('/api/loro-streams/stream-gc-token')) {
+          return new Response(
+            JSON.stringify({
+              token: makeTestJwt(Math.floor(runNow / 1000), 'enc-1'),
+              expiresIn: 300,
+              gatewayBaseUrl: 'https://streams.example.test',
+            }),
+            { status: 200 }
+          );
+        }
+        if (method === 'HEAD') return new Response(null, { status: 404 });
+        throw new Error(`Unexpected ${method} ${input}`);
+      },
+    }).runOnce();
+    expect(res.status).toBe('completed');
+    expect(encryptedTokenCalled).toBe(false);
+  });
+
+  it('fails closed in encrypted workspaces if any required encrypted guard hook is omitted', async () => {
+    const ws = 'ws_enc_fail_closed';
+    const runNow = BASE_TIME + 10 * DAY_MS;
+
+    const baseOpts = () => ({
+      workspaceId: ws,
+      convexSiteUrl: 'https://convex.example.test',
+      meta: makeEncryptedMeta({
+        enabledAt: BASE_TIME - DAY_MS,
+        entries: [[['e', 'session-s1'], false, BASE_TIME]],
+      }),
+      isEnabled: () => true,
+      isEncryptedWorkspace: () => true,
+      getWorkspaceRole: () => 'owner',
+      getBearerCredential: () => 'unused',
+      getEncryptedRole: () => 'owner' as const,
+      getExpectedEncryptedBucketId: () => 'lody-ec',
+      isEncryptedReady: () => true,
+      fetchEncryptedGcToken: async () => ({
+        ok: true as const,
+        token: makeTestJwt(Math.floor(runNow / 1000), 'fc'),
+        bucketId: 'lody-ec',
+        gatewayBaseUrl: 'https://streams.example.test',
+        expiresIn: 300,
+        expiresAt: runNow + 300_000,
+      }),
+      now: () => runNow,
+      random: () => 0,
+      sleep: async () => {},
+    });
+
+    for (const omitted of [
+      'isEncryptedReady',
+      'getExpectedEncryptedBucketId',
+      'getEncryptedRole',
+      'fetchEncryptedGcToken',
+    ] as const) {
+      let fetchCalled = false;
+      const opts: Record<string, unknown> = {
+        ...baseOpts(),
+        fetchImpl: async () => {
+          fetchCalled = true;
+          return new Response(null, { status: 404 });
+        },
+      };
+      delete opts[omitted];
+      const res = await createSessionStreamGcRunner(
+        opts as unknown as Parameters<typeof createSessionStreamGcRunner>[0]
+      ).runOnce();
+      expect(res.status, `omitted ${omitted}`).toBe('skipped');
+      expect(res.reason, `omitted ${omitted}`).toBe('encrypted_unsupported');
+      expect(res.backoffMs, `omitted ${omitted}`).toBeUndefined();
+      expect(fetchCalled, `omitted ${omitted}`).toBe(false);
+    }
+  });
+
+  it('writes no cleaned records and sends no further requests when aborted during a delete request', async () => {
+    const ws = 'ws_enc_abort_delete';
+    const runNow = BASE_TIME + 10 * DAY_MS;
+    const meta = makeEncryptedMeta({
+      enabledAt: BASE_TIME - DAY_MS,
+      entries: [
+        [['e', 'session-all-404'], false, BASE_TIME],
+        [['e', 'session-in-flight'], false, BASE_TIME],
+      ],
+    });
+    const abortController = new AbortController();
+    let deleteRequests = 0;
+    let extraRequestsAfterAbort = 0;
+
+    const res = await createSessionStreamGcRunner({
+      workspaceId: ws,
+      convexSiteUrl: 'https://convex.example.test',
+      meta,
+      isEnabled: () => true,
+      isEncryptedWorkspace: () => true,
+      getWorkspaceRole: () => null,
+      getBearerCredential: () => null,
+      getEncryptedRole: () => 'owner',
+      getExpectedEncryptedBucketId: () => 'lody-ec',
+      isEncryptedReady: () => true,
+      fetchEncryptedGcToken: async () => ({
+        ok: true,
+        token: makeTestJwt(Math.floor(runNow / 1000), 'ab-1'),
+        bucketId: 'lody-ec',
+        gatewayBaseUrl: 'https://streams.example.test',
+        expiresIn: 300,
+        expiresAt: runNow + 300_000,
+      }),
+      now: () => runNow,
+      random: () => 0,
+      sleep: async () => {},
+      fetchImpl: async (input, init) => {
+        if (abortController.signal.aborted) {
+          extraRequestsAfterAbort += 1;
+        }
+        const method = (init?.method ?? 'GET').toUpperCase();
+        if (method === 'HEAD') {
+          if (input.endsWith(encodeURIComponent(`${ws}:s:in-flight`))) {
+            return new Response(null, {
+              status: 200,
+              headers: { 'Stream-Next-Offset': '00000000000000000010' },
+            });
+          }
+          return new Response(null, { status: 404 });
+        }
+        if (method === 'POST' && input.includes('/streams/delete')) {
+          deleteRequests += 1;
+          // Abort fires while the delete HTTP request is in flight, before response returns
+          abortController.abort(new Error('e2ee_closed'));
+          return new Response(
+            JSON.stringify({
+              deleted: ['s:in-flight'],
+              conflicts: [],
+              notFound: [],
+              freedBytes: 64,
+            }),
+            { status: 200, headers: { 'content-type': 'application/json' } }
+          );
+        }
+        throw new Error(`Unexpected ${method} ${input}`);
+      },
+    }).runOnce(abortController.signal);
+
+    expect(res.status).toBe('aborted');
+    expect(deleteRequests).toBe(1);
+    expect(extraRequestsAfterAbort).toBe(0);
+    expect(meta.getEntry(getSessionGcCleanedKey('all-404'))).toBeUndefined();
+    expect(meta.getEntry(getSessionGcCleanedKey('in-flight'))).toBeUndefined();
+  });
+});

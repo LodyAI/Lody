@@ -77,6 +77,7 @@ export function isIpcInvokeChannel(channel: string): boolean {
       'updateMachineSharing',
       'acceptDispatchResponse',
       'contentStreamsToken',
+      'contentStreamGcToken',
       'removeMember',
       'setMemberRole',
       'transferOwnership',

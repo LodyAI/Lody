@@ -20,6 +20,7 @@ import {
   makeMailboxStatusCache,
   E2EE_HISTORY_MAX_PAGE_RECORDS,
   type E2eeContentTokenRequest,
+  type E2eeContentStreamGcTokenRequest,
   type E2eeMemberOffer,
 } from '@lody/cloud-api';
 import { decodeMemberKeyPackage, MemberOfferSchema } from '@lody/e2ee-client/member';
@@ -105,6 +106,14 @@ const grant = z.object({
   expiresIn: integer.min(1).max(900),
   expiresAt: integer,
 });
+const gcGrant = z.object({
+  token: z.string().min(1).max(16384),
+  bucketId: z.string().min(1),
+  gatewayBaseUrl: z.string().url(),
+  shardHostSuffix: z.string().max(255).optional(),
+  expiresIn: integer.min(1).max(900),
+  expiresAt: integer,
+});
 const slot = z.object({ genesis: hash, epoch: integer, recipient: hash });
 export const mailboxStatus = slot.extend({
   revision: integer,
@@ -186,6 +195,7 @@ export const refusalCode = (cause: unknown) => {
   return typeof code === 'string' &&
     (/^e2ee_[a-z0-9_-]{1,64}$/.test(code) ||
       code === 'already_member' ||
+      code === 'stream_gc_not_enabled' ||
       code === 'workspace_transfer_active_subscription' ||
       code === 'workspace_transfer_payment_required')
     ? code
@@ -1338,6 +1348,37 @@ export function makePersonalCloudNetwork(
       )
     );
   };
+  const contentStreamGcToken = (
+    credential: string,
+    args: Omit<E2eeContentStreamGcTokenRequest, 'workspaceId' | 'credential' | 'cliToken'>
+  ) => {
+    const original = {
+      ...access(credential),
+      ...(args.rejectedToken === undefined ? {} : { rejectedToken: args.rejectedToken }),
+    };
+    return boundRequest(
+      () =>
+        client.action(api.e2eeContent.contentStreamGcToken, original).catch((error: unknown) => {
+          const message =
+            error instanceof Error ? error.message : typeof error === 'string' ? error : '';
+          if (/Could not find public function|ArgumentValidationError/.test(message)) {
+            throw Object.assign(new Error('stream_gc_not_enabled'), {
+              data: { code: 'stream_gc_not_enabled' },
+            });
+          }
+          throw error;
+        }),
+      gcGrant
+    ).pipe(
+      Effect.flatMap((value) =>
+        value.bucketId !== 'lody' &&
+        value.bucketId !== 'default' &&
+        isAllowedGatewayUrl(value.gatewayBaseUrl)
+          ? Effect.succeed(value)
+          : Effect.fail(failure())
+      )
+    );
+  };
   // Device-authenticated member relay. The credential is the session's own; a reply for
   // another workspace is refused here, and the public host verifies every package.
   const memberAccess = (access: { workspaceId: string; credential: string }) =>
@@ -1567,6 +1608,7 @@ export function makePersonalCloudNetwork(
     mailbox,
     staging,
     contentToken,
+    contentStreamGcToken,
     allHistory,
     members,
     machineSharing,

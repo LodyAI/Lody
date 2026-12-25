@@ -442,6 +442,12 @@ export function CloudPlatformProvider({
               refresh: (workspaceId, options) => native.refresh(workspaceId, options),
               contentStreamsToken: (workspaceId, rejectedToken, rpcOnly) =>
                 native.contentStreamsToken(workspaceId, rejectedToken, rpcOnly),
+              ...(typeof native.contentStreamGcToken === 'function'
+                ? {
+                    contentStreamGcToken: (workspaceId, rejectedToken) =>
+                      native.contentStreamGcToken!(workspaceId, rejectedToken),
+                  }
+                : {}),
               prepareFeatureRpc: (workspaceId, input) =>
                 native.prepareFeatureRpc(workspaceId, input),
               acceptFeatureRpcResponse: (workspaceId, input, frame) =>
