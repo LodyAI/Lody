@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.125.1](https://github.com/LodyAI/Lody/compare/lody-mobile-v0.125.0...lody-mobile-v0.125.1) (2026-12-25)
+
+
+### Chores
+
+* **lody-mobile:** Synchronize lody-clients versions
+
 ## [0.125.0](https://github.com/LodyAI/Lody/compare/lody-mobile-v0.124.0...lody-mobile-v0.125.0) (2026-12-25)
 
 
