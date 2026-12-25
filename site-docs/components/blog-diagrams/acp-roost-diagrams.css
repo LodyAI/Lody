@@ -73,6 +73,10 @@ html.light .ed-fig {
   height: 18px;
 }
 
+.ed-arch__stems--three {
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+}
+
 .ed-arch__stem {
   height: 100%;
   display: flex;
@@ -94,6 +98,10 @@ html.light .ed-fig {
   display: grid;
   grid-template-columns: minmax(0, 1fr) minmax(0, 1fr);
   gap: 14px;
+}
+
+.ed-arch__split--three {
+  grid-template-columns: repeat(3, minmax(0, 1fr));
 }
 
 .ed-arch__box {
@@ -137,15 +145,17 @@ html.light .ed-fig {
 }
 
 @media (max-width: 600px) {
-  .ed-arch__split {
+  .ed-arch__split,
+  .ed-arch__split--three {
     grid-template-columns: minmax(0, 1fr);
     gap: 10px;
   }
-  .ed-arch__stems {
+  .ed-arch__stems,
+  .ed-arch__stems--three {
     grid-template-columns: minmax(0, 1fr);
     gap: 0;
   }
-  .ed-arch__stems > :last-child {
+  .ed-arch__stems > :not(:first-child) {
     display: none;
   }
 }

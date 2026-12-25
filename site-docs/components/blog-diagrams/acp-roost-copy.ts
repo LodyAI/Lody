@@ -109,6 +109,8 @@ export type AcpRoostDiagramCopy = {
   d8: {
     aria: string;
     clients: string;
+    flockTitle: string;
+    flockDesc: string;
     loroTitle: string;
     loroDesc: string;
     roostTitle: string;
@@ -227,12 +229,14 @@ const ZH: AcpRoostDiagramCopy = {
     roost: 'Roost',
   },
   d8: {
-    aria: 'Lody 的 Loro 与 Roost 分层架构',
+    aria: 'Lody 的 Flock、Loro 与 Roost 分层架构',
     clients: '桌面端  ·  iOS / Android  ·  Web',
+    flockTitle: 'Flock',
+    flockDesc: '项目目录 · 会话列表 · 索引 · 配置',
     loroTitle: 'Loro',
-    loroDesc: '项目目录 · 消息队列 · 审批 · Diff 评论 · 配置',
+    loroDesc: '指令队列 · 权限审批 · Diff 评论',
     roostTitle: 'Roost',
-    roostDesc: '流式 Turn · 哈希封存 · 对话分支树 · 按需分页',
+    roostDesc: '流式 Turn · 哈希封存 · 分支树 · 按需分页',
     syncLine: '端到端加密同步 · 云端中继 / 局域网 P2P',
     hostA: 'MacBook Pro',
     hostB: 'Linux · build-01',
@@ -347,12 +351,14 @@ const ZH_HANT: AcpRoostDiagramCopy = {
     roost: 'Roost',
   },
   d8: {
-    aria: 'Lody 的 Loro 與 Roost 分層架構',
+    aria: 'Lody 的 Flock、Loro 與 Roost 分層架構',
     clients: '桌面端  ·  iOS / Android  ·  Web',
+    flockTitle: 'Flock',
+    flockDesc: '專案目錄 · 工作階段列表 · 索引 · 設定',
     loroTitle: 'Loro',
-    loroDesc: '專案目錄 · 訊息佇列 · 審批 · Diff 評論 · 設定',
+    loroDesc: '指令佇列 · 權限審批 · Diff 評論',
     roostTitle: 'Roost',
-    roostDesc: '串流 Turn · 雜湊封存 · 對話分支樹 · 按需分頁',
+    roostDesc: '串流 Turn · 雜湊封存 · 分支樹 · 按需分頁',
     syncLine: '端到端加密同步 · 雲端中繼 / 區域網 P2P',
     hostA: 'MacBook Pro',
     hostB: 'Linux · build-01',
@@ -467,10 +473,12 @@ const EN: AcpRoostDiagramCopy = {
     roost: 'Roost',
   },
   d8: {
-    aria: 'Lody layered sync split between Loro and Roost',
+    aria: 'Lody layered sync split across Flock, Loro, and Roost',
     clients: 'Desktop  ·  iOS / Android  ·  Web',
+    flockTitle: 'Flock',
+    flockDesc: 'Catalogs · Session Lists · Indexes · Config',
     loroTitle: 'Loro',
-    loroDesc: 'Catalog · Queues · Approvals · Diff Comments · Config',
+    loroDesc: 'Prompt Queues · Approvals · Diff Comments',
     roostTitle: 'Roost',
     roostDesc: 'Streaming Turns · Hash Seals · Branch Tree · Tail Paging',
     syncLine: 'End-to-End Encrypted Sync · Cloud Relay / LAN P2P',

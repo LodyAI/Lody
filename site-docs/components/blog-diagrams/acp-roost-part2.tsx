@@ -1013,12 +1013,17 @@ export function LodyLayeredArchDiagram({ locale = 'zh' }: { locale?: DiagramLoca
     <FigureCanvas ariaLabel={copy.aria}>
       <div className="ed-arch">
         <div className="ed-arch__band">{copy.clients}</div>
-        <div aria-hidden="true" className="ed-arch__stems">
+        <div aria-hidden="true" className="ed-arch__stems ed-arch__stems--three">
+          <div className="ed-arch__stem" />
           <div className="ed-arch__stem" />
           <div className="ed-arch__stem ed-arch__stem--accent" />
         </div>
 
-        <div className="ed-arch__split">
+        <div className="ed-arch__split ed-arch__split--three">
+          <div className="ed-arch__box">
+            <div className="ed-arch__title">{copy.flockTitle}</div>
+            <div className="ed-arch__desc">{copy.flockDesc}</div>
+          </div>
           <div className="ed-arch__box">
             <div className="ed-arch__title">{copy.loroTitle}</div>
             <div className="ed-arch__desc">{copy.loroDesc}</div>
@@ -1029,7 +1034,8 @@ export function LodyLayeredArchDiagram({ locale = 'zh' }: { locale?: DiagramLoca
           </div>
         </div>
 
-        <div aria-hidden="true" className="ed-arch__stems">
+        <div aria-hidden="true" className="ed-arch__stems ed-arch__stems--three">
+          <div className="ed-arch__stem" />
           <div className="ed-arch__stem" />
           <div className="ed-arch__stem ed-arch__stem--accent" />
         </div>

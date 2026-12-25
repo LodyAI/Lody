@@ -3,7 +3,7 @@ title: Un CRDT diseñado para sincronizar conversaciones en streaming
 date: 2026-12-24
 author: Lody Team
 authorLink: https://lody.ai
-description: Un recorrido por nuestro particular mecanismo de sincronización con CRDT y por Roost, la estructura de datos diseñada para sesiones de IA.
+description: Por qué Lody usa CRDT para sincronizar agentes multidispositivo y cómo diseñamos Roost para el historial de conversaciones de IA en streaming.
 tag: Ingeniería
 sidebar: false
 aside: false
@@ -27,63 +27,56 @@ import {
   TeamScenariosDiagram,
 } from '@site/components/blog-diagrams';
 
-Nuestro producto [Lody](/es/docs/team) es un espacio de trabajo compartido para equipos y agentes de programación ([Claude Code](https://claude.com/product/claude-code), [Codex](https://github.com/openai/codex), [Antigravity](https://antigravity.google) y más). Una sesión de agente que se ejecuta en tu máquina puede compartirse al mismo tiempo con tu teléfono, tus otros dispositivos o todo tu equipo, para que cualquiera pueda ver qué está pasando y tomar el relevo desde cualquier lugar con una colaboración fluida y segura.
+[Lody](/es/docs/team) es un espacio de trabajo compartido para equipos y agentes de programación ([Claude Code](https://claude.com/product/claude-code), [Codex](https://github.com/openai/codex), [Antigravity](https://antigravity.google) y más). Una sesión de agente que corre en tu máquina se sincroniza con tu teléfono, tus otros dispositivos o tus compañeros para que todos vean las conversaciones de agente de los demás y colaboren en ellas.
 
-Para sostener esa colaboración en tiempo real entre varios dispositivos y personas, Lody se apoya en tecnología [CRDT](https://crdt.tech/) (Conflict-free Replicated Data Type, tipo de dato replicado sin conflictos), todavía poco habitual en este terreno. Este artículo explica por qué usamos CRDTs para sincronizar agentes entre dispositivos y por qué diseñamos una nueva estructura de datos: Roost.
+Lody usa [CRDTs](https://crdt.tech/) (Conflict-free Replicated Data Types) para la sincronización multidispositivo. Esta decisión responde a tres objetivos a largo plazo: **[local-first](https://www.inkandswitch.com/local-first/)**, **propiedad de los datos** y **privacidad**: queremos que los usuarios sean realmente dueños de sus datos en lugar de dejarlos encerrados en un servidor central. Gracias a los CRDTs, el producto puede ser **seguro por defecto**: los datos pueden llevar [cifrado de extremo a extremo (E2EE)](https://www.cloudflare.com/learning/privacy/what-is-end-to-end-encryption/) antes de sincronizarse y viajar mediante conexiones P2P, devolviendo a los usuarios el control real de sus conversaciones. Este artículo explica por qué usamos CRDTs para sincronizar sesiones de agentes y por qué diseñamos [Roost](https://github.com/loro-dev/roost) específicamente para el historial de conversaciones.
 
 ## De un agente local a la colaboración multidispositivo
 
-Los agentes de programación como Claude Code, Codex y Antigravity están pensados para ejecutarse en local, asumiendo **un proceso cliente ↔ un proceso agente local** en el mismo equipo. Dentro de ese alcance, si solo hiciera falta reflejar la salida hacia fuera, sincronizar sería sencillo: bastaría casi con que la máquina del agente hiciera broadcast hacia otros dispositivos.
+Los agentes de programación como Claude Code, Codex y Antigravity están pensados para ejecutarse en local, asumiendo **un proceso cliente ↔ un proceso agente local** en el mismo equipo. Si solo hiciera falta reflejar la salida hacia fuera, sincronizar sería sencillo: bastaría casi con que la máquina del agente hiciera broadcast hacia otros dispositivos.
 
-Dentro de un espacio de trabajo de equipo en Lody las cosas cambian. Una conversación que antes fluía solo entre procesos locales pasa a ser estado compartido leído y escrito al mismo tiempo por varios dispositivos y miembros del equipo. El proceso agente local sigue atendiendo un turno a la vez en orden, mientras que una aprobación desde el teléfono, una instrucción adicional de un compañero y una detención desde el escritorio pueden llegar en el mismo instante.
+Dentro de un espacio de trabajo de equipo en Lody, una conversación que antes fluía solo entre procesos locales pasa a ser estado compartido leído y escrito al mismo tiempo por varios dispositivos y miembros del equipo. El proceso agente local sigue atendiendo un turno a la vez en orden, mientras que una aprobación desde el teléfono, una instrucción adicional de un compañero y una detención desde el escritorio pueden llegar en el mismo instante.
 
 <AcpWorkspaceDiagram locale="es" />
 
 ## Qué es un CRDT y por qué Lody lo usa
 
-Herramientas de agentes como [T3 Code](https://github.com/pingdotgg/t3code) mantienen el estado en un único servidor central, donde los clientes leen y escriben directamente contra ese host conectado, así que un CRDT les aporta un beneficio limitado. Pero en cuanto ese host se desconecta, o otro dispositivo realiza cambios sin conexión, ya no es posible seguir escribiendo offline y fusionar después. En Lody, tanto si cambias entre tus propios portátiles y teléfono como si varios compañeros trabajan online y offline sobre el mismo espacio, cada dispositivo necesita leer y escribir directamente en local.
-
 En una arquitectura centralizada tradicional, cómo se fusionan los cambios y quién gana un conflicto se decide por completo en el servidor. Los clientes envían ediciones, el servidor las escribe en orden en una base de datos central y redistribuye el resultado. Si varios dispositivos editan sin conexión los mismos datos, la fusión genera conflictos, igual que en [Git](https://git-scm.com/) cuando dos personas editan la misma línea sin conexión y todo se detiene con marcadores `<<<<<<<` hasta resolverlo a mano.
 
 <OfflineConflictDiagram locale="es" />
 
-Un CRDT incorpora las reglas de fusión directamente en la propia estructura de datos. Como ocurre en [Figma](https://www.figma.com/) o en un documento colaborativo, varias personas pueden editar el mismo contenido incluso sin conexión y fusionarse automáticamente al volver a conectarse. Cada dispositivo lee y escribe en local, y al sincronizar solo intercambia las operaciones incrementales; lleguen en el orden que lleguen, ambos extremos calculan localmente exactamente el mismo estado.
+Un CRDT incorpora las reglas de fusión directamente en la propia estructura de datos. Cada dispositivo lee y escribe en local, y al sincronizar solo intercambia las operaciones incrementales; lleguen en el orden que lleguen, todos los extremos calculan localmente exactamente el mismo estado.
 
 <GitVsCrdtDiagram locale="es" />
 
-Lody sigue contando con un servidor de sincronización en la nube para retransmitir y almacenar temporalmente datos entre dispositivos en distintas ubicaciones. Como la fusión del estado ocurre siempre en local en cada dispositivo, tres requisitos clave de la colaboración en equipo encajan directamente:
+### Por qué software local-first
 
-- **Edición concurrente entre personas y máquinas**: el catálogo de proyectos, la cola de prompts pendientes, los comentarios en diffs y las aprobaciones de permisos cambian al mismo tiempo desde varios miembros y dispositivos. Sobre un CRDT, las escrituras locales surten efecto al instante y los incrementos que llegan por el servicio de sincronización se fusionan automáticamente.
-- **Redes inestables y trabajo offline**: en el metro, en un vuelo, alternando entre Wi-Fi y 5G o cuando una máquina de desarrollo queda temporalmente offline, la conexión se atasca, cae y reintenta constantemente. Con un CRDT puedes seguir revisando diffs, comentando código, aprobando permisos o encolando el siguiente prompt en local desde tu teléfono o portátil; cuando vuelve la red, la réplica local descarga las operaciones acumuladas y las fusiona de forma automática.
-- **[Cifrado de extremo a extremo (E2EE)](https://www.cloudflare.com/learning/privacy/what-is-end-to-end-encryption/)**: la fusión tradicional en servidor exige leer texto plano para resolver conflictos. Al mover toda la fusión al dispositivo de cada miembro, el servidor de sincronización solo almacena y reenvía incrementos cifrados, por lo que esta arquitectura admite de forma natural el cifrado de extremo a extremo.
+En sentido estricto, Lody sigue apoyándose hoy en un servidor para mantener el estado de sincronización y retransmitir o almacenar temporalmente actualizaciones entre dispositivos remotos. Aun así, los CRDTs permiten que Lody funcione como **software local-first**: las lecturas y escrituras ocurren primero en local en cada dispositivo, y la red solo sincroniza incrementos. Las ventajas del software local-first son directas:
+
+- **Respuesta local instantánea**: todas las lecturas y escrituras atacan directamente la réplica local; cambiar de sesión, revisar diffs, comentar código o encolar prompts sucede sin esperar viajes de ida y vuelta al servidor ni pantallas de carga, incluso con conexiones lentas o intercontinentales.
+- **Edición concurrente y trabajo offline**: el catálogo de proyectos, la cola de prompts, los comentarios en diffs y las aprobaciones cambian a la vez desde distintos dispositivos. En el metro, en un vuelo, alternando entre Wi-Fi y 5G o cuando una máquina de desarrollo queda temporalmente offline, cada dispositivo sigue leyendo y escribiendo en local y fusiona las operaciones automáticamente al volver la red.
+- **Propiedad real de los datos**: cada usuario conserva una réplica local completa y fusionable en su propio dispositivo, en lugar de dejarla encerrada en una base de datos central; incluso si la nube falla temporalmente, puedes seguir abriendo, consultando y registrando trabajo en local.
+- **Cifrado de extremo a extremo (E2EE) y sincronización P2P**: como la fusión ocurre en local, el relay en la nube no necesita entender el contenido de los paquetes y solo guarda y reenvía incrementos cifrados; además, cuando la nube no está disponible, los dispositivos pueden sincronizar directamente por rutas P2P.
 
 <TeamScenariosDiagram locale="es" />
 
-### Por qué el cifrado de extremo a extremo necesita un CRDT
-
-Al hablar de E2EE surge una pregunta lógica: ¿por qué no cifrar el bloque completo en el cliente y subirlo a una base de datos tradicional?
-
-En un entorno multidispositivo y de equipo, subir bloques cifrados completos choca contra un muro en cuanto hay edición offline concurrente. Dos dispositivos editan por separado sin conexión y al reconectar suben dos bloques cifrados distintos al servidor; el servidor no puede descifrarlos para combinar ambos cambios, así que solo puede sobrescribir uno con el que llegue último o prohibir las escrituras sin conexión.
-
-Con un CRDT, el cliente sube operaciones incrementales cifradas. El relay en la nube solo guarda esos paquetes cifrados y los reenvía byte a byte al resto de dispositivos; cada extremo los descifra y aplica exactamente las mismas reglas deterministas para llegar al mismo estado. «Escribir desde cualquier dispositivo en cualquier momento» y «nube de conocimiento cero» encajan de forma natural.
+Conviene precisar que el cifrado de extremo a extremo no exige estrictamente un CRDT, pero un CRDT lo simplifica mucho en colaboración multidispositivo. Si el cliente simplemente cifra todo el bloque y lo sube a una base de datos tradicional, dos dispositivos que editan sin conexión suben dos bloques cifrados distintos al reconectar; el servidor no puede descifrarlos para fusionarlos y solo puede sobrescribir un cambio con el último que llegue o prohibir las escrituras offline. Con un CRDT, los clientes suben operaciones incrementales cifradas: el relay en la nube no necesita entender los paquetes y, mientras todos reciban las mismas actualizaciones, las reglas deterministas locales garantizan un estado idéntico.
 
 <E2eeBlobVsCrdtDiagram locale="es" />
 
 ### Cómo corren las sesiones de agente sobre un CRDT
 
-En el caso concreto de las sesiones de agente, los clientes de Lody escriben prompts, intervenciones de seguimiento, detenciones y respuestas de permisos en el estado CRDT compartido. El [daemon local](/es/docs/cli) de la máquina de desarrollo observa ese estado, toma las instrucciones en cola en orden determinista para alimentar al proceso agente local y vuelve a escribir en el estado compartido la salida en streaming, llamadas a herramientas, diffs y solicitudes de permiso. Ante cortes o redes inestables, las nuevas instrucciones permanecen a salvo en local y en la cola pendiente, y se reanudan en cuanto vuelve la red; dentro de la propia máquina de desarrollo, la app de escritorio sincroniza directamente con el daemon local por un canal de datos local, sin siquiera pasar por la nube.
+En las sesiones de agente, los clientes de Lody escriben prompts, intervenciones de seguimiento, detenciones y respuestas de permisos en el estado CRDT compartido. El [daemon local](/es/docs/cli) de la máquina de desarrollo observa ese estado, toma las instrucciones en cola en orden determinista para alimentar al proceso agente local y vuelve a escribir en el estado compartido la salida en streaming, llamadas a herramientas, diffs y solicitudes de permiso. Ante cortes o redes inestables, las nuevas instrucciones permanecen en local y en la cola pendiente, y se reanudan al volver la red; dentro de la propia máquina de desarrollo, la app de escritorio sincroniza directamente con el daemon local por un canal de datos local, sin pasar por la nube.
 
 <AcpCrdtLoopDiagram locale="es" />
 
-Cada dispositivo conserva una réplica local completa y fusionable ([local-first](https://www.inkandswitch.com/local-first/)): incluso si la nube no está disponible temporalmente, puedes seguir abriendo, consultando y registrando trabajo en local.
-
-La capa de sincronización del espacio de trabajo de Lody está construida sobre el motor CRDT open source [Loro](https://loro.dev).
+La capa de sincronización del espacio de trabajo de Lody se apoya en los motores CRDT que desarrollamos: Flock para catálogos de proyectos, listas de sesiones, índices y configuración compartida, y el motor open source [Loro](https://loro.dev) para colas de prompts, aprobaciones y comentarios en diffs.
 
 ## Por qué no guardar conversaciones en un CRDT genérico
 
-Nosotros mismos somos el equipo fundador y mantenedor de Loro, así que empezar construyendo Lody sobre Loro fue la decisión natural. Catálogos de proyectos, colas de tareas, aprobaciones, comentarios de código y configuración compartida tienen un tamaño moderado y reciben ediciones concurrentes de varias personas en posiciones arbitrarias, igual que un documento colaborativo, y encajan de maravilla en Loro.
+Nosotros mismos somos el equipo fundador y mantenedor de Loro, así que empezar construyendo Lody con nuestros propios motores fue la decisión natural. El estado clave-valor ligero —catálogos de proyectos, listas de sesiones y configuración compartida— encaja en nuestro CRDT clave-valor LWW (Flock), mientras que el estado colaborativo rico con edición concurrente —colas de tareas, aprobaciones y comentarios en diffs— encaja en Loro.
 
-Al principio también guardamos el historial de conversaciones del agente en Loro: gestionar todo con nuestro propio motor era lo más directo. Al ponerlo a prueba con sesiones reales de programación, primero implementamos optimizaciones de escritura dispersa al final dentro de Loro para aliviar el coste del streaming, pero pronto aparecieron tres desajustes estructurales de fondo entre un CRDT de documentos y el historial de conversación.
+Al principio también guardamos el historial de conversaciones del agente en Loro: gestionar todo con un solo motor era lo más directo. Al ponerlo a prueba con sesiones reales de programación, primero implementamos optimizaciones de escritura dispersa al final dentro de Loro para aliviar el coste del streaming, pero pronto aparecieron tres desajustes estructurales entre un CRDT de documentos y el historial de conversación.
 
 ### Historial de solo lectura pagando metadatos de concurrencia por carácter
 
@@ -172,17 +165,26 @@ Comparamos Loro y Roost 0.5.0 en el mismo Apple M4 con datos de negocio idéntic
 
 Al crecer la sesión de `100` a `10,000` mensajes, el tiempo de apertura y el incremento de memoria de Loro suben de forma lineal hasta alcanzar `2,466 ms` de apertura local y `+1,355 MiB` de RSS neto (`1.70 GiB` de RSS total) en `10,000` mensajes. Con exactamente los mismos `10,000` mensajes, Roost mantiene el crecimiento de memoria al abrir casi plano (`+61 → +73 MiB`, `415 MiB` de RSS total), abre **6.6× más rápido** (`372 ms`), acelera **35×** la primera consulta (`111.0 ms → 3.1 ms`) y sostiene el p95 de escritura en `10.5 ms`. Mientras tanto, en estado ligero por debajo de `100` entradas, Loro mantiene `40 ms` de apertura y `+37 MiB`, de modo que cada motor trabaja justo en la zona para la que fue diseñado.
 
-## Cómo trabajan juntos Loro y Roost
+## Cómo trabajan juntos Flock, Loro y Roost
 
-En Lody, **Loro** gestiona el catálogo de proyectos, la lista de sesiones, la cola de prompts, las aprobaciones de permisos, los comentarios en diffs y la configuración compartida: estado ligero y editado con alta concurrencia. **Roost** gestiona el historial de conversaciones, voluminoso, ramificable por turnos y paginado desde el final.
+En Lody, tres capas CRDT reparten el trabajo según el perfil de cada dato:
 
-Incluso cuando un espacio de equipo acumula cientos de sesiones históricas, al abrir el cliente Loro solo sincroniza el catálogo ligero y los punteros activos para mostrar de inmediato la barra lateral, las colas y las aprobaciones; el cuerpo de las conversaciones pasadas permanece en Roost sin ocupar memoria ni ancho de banda hasta que abres una, y aun entonces solo carga primero la última página.
+- **Flock** gestiona el estado clave-valor ligero: catálogos de proyectos, listas de sesiones, índices del espacio de trabajo y configuración compartida.
+- **Loro** gestiona el estado colaborativo rico con edición concurrente: colas de prompts, aprobaciones de permisos y comentarios en diffs.
+- **Roost** gestiona el historial de conversaciones, voluminoso, ramificable por turnos y paginado desde el final.
 
-Ambas capas se cifran de extremo a extremo antes de salir del dispositivo para que la nube solo retransmita texto cifrado, mientras que el entorno de ejecución que lanza agentes, edita código y corre pruebas permanece siempre en la máquina de desarrollo de cada miembro.
+Incluso cuando un espacio de equipo acumula cientos de sesiones históricas, al abrir el cliente Flock y Loro solo sincronizan el catálogo ligero, los índices y el estado activo para mostrar de inmediato la barra lateral, las colas y las aprobaciones; el cuerpo de las conversaciones pasadas permanece en Roost sin ocupar memoria ni ancho de banda hasta que abres una, y aun entonces solo carga primero la última página.
+
+Las tres capas se cifran de extremo a extremo antes de salir del dispositivo para que la nube solo retransmita texto cifrado, mientras que el entorno de ejecución que lanza agentes, edita código y corre pruebas permanece siempre en la máquina de desarrollo de cada miembro.
 
 <LodyLayeredArchDiagram locale="es" />
 
-Tanto Lody como Loro son open source:
+## Conclusión
+
+La capa de sincronización de Lody gira en torno a **local-first**, **propiedad de los datos** y **privacidad**. Elegir el CRDT adecuado para cada carga —Flock para catálogos y configuración, Loro para estado colaborativo rico y Roost para árboles de conversación en streaming— mantiene sencillos el cifrado de extremo a extremo y las escrituras locales, y permite que el relay en la nube y la sincronización P2P compartan el mismo modelo de datos. Con Roost publicado como código abierto, esperamos que esta arquitectura por capas y el diseño de Roost resulten útiles a otros equipos que construyen herramientas local-first o colaborativas con IA.
+
+Repositorios open source:
 
 - Lody: [github.com/LodyAI/Lody](https://github.com/LodyAI/Lody) · [Descargar](/es/download)
+- Roost: [github.com/loro-dev/roost](https://github.com/loro-dev/roost)
 - Loro: [loro.dev](https://loro.dev)
