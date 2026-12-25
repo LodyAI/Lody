@@ -1470,6 +1470,74 @@ describe('session command helpers', () => {
     ).toThrow(/owner|admin/i);
   });
 
+  it('skips machine editing access check for verified workspace owner/admin in CLI delete while requiring it for plain members and unknown roles', async () => {
+    const { assertCliSessionDeleteTargetAccess } = await import('./session');
+    const root = createSessionMeta({ isArchived: true, userId: 'owner-user' });
+    const repo = await LoroRepo.create({});
+    try {
+      await repo.upsertDocMeta(getSessionRoomId(root.id), root);
+      const manager = { repo } as unknown as Parameters<
+        typeof assertCliSessionDeleteTargetAccess
+      >[0]['manager'];
+      const assertManagement = vi.fn(async () => {
+        throw new Error('machine_access_denied');
+      });
+
+      // Workspace admin skips machine access check and succeeds.
+      await expect(
+        assertCliSessionDeleteTargetAccess({
+          manager,
+          targetId: root.id,
+          currentUserId: 'admin-user',
+          workspaceRole: 'admin',
+          env: {},
+          assertManagementAccess: assertManagement,
+        })
+      ).resolves.toBeUndefined();
+      expect(assertManagement).not.toHaveBeenCalled();
+
+      // Plain member (even conversation owner) STILL runs machine access check and is refused without access.
+      await expect(
+        assertCliSessionDeleteTargetAccess({
+          manager,
+          targetId: root.id,
+          currentUserId: 'owner-user',
+          workspaceRole: 'member',
+          env: {},
+          assertManagementAccess: assertManagement,
+        })
+      ).rejects.toThrow('machine_access_denied');
+      expect(assertManagement).toHaveBeenCalledTimes(1);
+
+      // Unknown / empty role is NOT admin and still requires machine access.
+      await expect(
+        assertCliSessionDeleteTargetAccess({
+          manager,
+          targetId: root.id,
+          currentUserId: 'admin-user',
+          workspaceRole: '',
+          env: {},
+          assertManagementAccess: assertManagement,
+        })
+      ).rejects.toThrow('machine_access_denied');
+      expect(assertManagement).toHaveBeenCalledTimes(2);
+
+      // Admin still cannot delete inside an agent session.
+      await expect(
+        assertCliSessionDeleteTargetAccess({
+          manager,
+          targetId: root.id,
+          currentUserId: 'admin-user',
+          workspaceRole: 'admin',
+          env: { LODY_SESSION_ID: 'agent-1' },
+          assertManagementAccess: assertManagement,
+        })
+      ).rejects.toThrow(/archive/i);
+    } finally {
+      await repo.destroy();
+    }
+  });
+
   it('filters local project candidates to authorized project ids before selection', () => {
     const authorizedProject = {
       id: 'authorized-project',

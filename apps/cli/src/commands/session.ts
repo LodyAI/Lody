@@ -115,6 +115,7 @@ import {
   SessionCancelResponseSchema,
   SessionStatusFactory,
   canPermanentlyDeleteSession,
+  isWorkspaceAdminRole,
   readSessionOperationTargets,
   type BillingQuotaAdmission,
   evaluateSessionCreateQuota,
@@ -1394,6 +1395,47 @@ export function assertCliSessionDeleteAllowed(args: {
       'Only the conversation owner, workspace owner, or a workspace admin can permanently delete this session.'
     );
   }
+}
+
+/**
+ * Verifies CLI permanent-deletion access for a discovered target. Verified
+ * workspace owners and admins skip the machine/project editing access check;
+ * plain members and unknown roles still require machine editing access.
+ */
+export async function assertCliSessionDeleteTargetAccess(args: {
+  manager: Pick<LoroDocumentManager, 'repo'>;
+  targetId: SessionId;
+  currentUserId: string;
+  workspaceRole: string | null | undefined;
+  env?: NodeJS.ProcessEnv;
+  assertManagementAccess: (targetId: SessionId) => Promise<SessionMeta>;
+}): Promise<void> {
+  const env = args.env ?? process.env;
+  if (normalizeCliValue(env.LODY_SESSION_ID)) {
+    throw new Error(
+      'Permanent deletion is not allowed inside an agent session. Use `lody session archive` instead.'
+    );
+  }
+  const targetMeta = isWorkspaceAdminRole(args.workspaceRole)
+    ? await resolveSessionMetaOrThrow(args.manager as LoroDocumentManager, args.targetId)
+    : await args.assertManagementAccess(args.targetId);
+  const parentEntry = targetMeta.parentSessionId
+    ? await args.manager.repo.getDocMeta(getSessionRoomId(targetMeta.parentSessionId))
+    : undefined;
+  const parentSession =
+    parentEntry && !isLoroRepoDocDeleted(parentEntry)
+      ? ({
+          ...(parentEntry.meta as SessionMeta),
+          id: targetMeta.parentSessionId!,
+        } as SessionMeta)
+      : null;
+  assertCliSessionDeleteAllowed({
+    session: targetMeta,
+    parentSession,
+    currentUserId: args.currentUserId,
+    workspaceRole: args.workspaceRole,
+    env,
+  });
 }
 
 export async function runSessionOperationWithSyncedMetadata(
@@ -7498,27 +7540,18 @@ const sessionDeleteCommand = new Command('delete')
           sessionId,
           'delete',
           async (targetId) => {
-            const targetMeta = await assertSessionManagementAccess({
-              auth,
-              workspace,
+            await assertCliSessionDeleteTargetAccess({
               manager,
-              sessionId: targetId,
-            });
-            const parentEntry = targetMeta.parentSessionId
-              ? await manager.repo.getDocMeta(getSessionRoomId(targetMeta.parentSessionId))
-              : undefined;
-            const parentSession =
-              parentEntry && !isLoroRepoDocDeleted(parentEntry)
-                ? ({
-                    ...(parentEntry.meta as SessionMeta),
-                    id: targetMeta.parentSessionId!,
-                  } as SessionMeta)
-                : null;
-            assertCliSessionDeleteAllowed({
-              session: targetMeta,
-              parentSession,
+              targetId,
               currentUserId: auth.userId,
               workspaceRole: workspace.role,
+              assertManagementAccess: (id) =>
+                assertSessionManagementAccess({
+                  auth,
+                  workspace,
+                  manager,
+                  sessionId: id,
+                }),
             });
           }
         );

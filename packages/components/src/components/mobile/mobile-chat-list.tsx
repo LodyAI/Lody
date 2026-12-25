@@ -970,8 +970,8 @@ export function MobileChatListCard({
                         : undefined
                     }
                     onDelete={
-                      !conversation.readOnly &&
-                      conversation.canPermanentDelete !== false &&
+                      (conversation.canPermanentDelete === true ||
+                        (!conversation.readOnly && conversation.canPermanentDelete !== false)) &&
                       onRequestDelete
                         ? () => onRequestDelete(conversation.id)
                         : undefined
@@ -1690,10 +1690,15 @@ export function MobileChatList({
 
   /* The full id set for "select-all" computations. Memoized so the
      toolbar can read it cheaply on every render. Only deletable archived
-     rows participate in permanent-delete multi-select. */
+     rows participate in permanent-delete multi-select (admins may delete
+     read-only archived rows they can see). */
   const allIds = useMemo(
     () =>
-      chats.filter((c) => !c.readOnly && c.canPermanentDelete !== false).map((c) => c.id),
+      chats
+        .filter(
+          (c) => c.canPermanentDelete === true || (!c.readOnly && c.canPermanentDelete !== false)
+        )
+        .map((c) => c.id),
     [chats]
   );
   const selectableIdSet = useMemo(() => new Set(allIds), [allIds]);

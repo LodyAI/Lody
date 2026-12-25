@@ -25,7 +25,13 @@ import { useTranslation } from 'react-i18next';
 import * as stylex from '@stylexjs/stylex';
 import { ArrowLeft, AtSign, Eye, Layers } from 'lucide-react';
 import { Button } from '@lody/ui/button';
+import { Dialog } from '@/ui/dialog';
 import { Menu } from '@lody/ui/menu';
+import { useSessionActions } from '@/hooks/use-session-actions';
+import {
+  isSessionDeleteDeniedError,
+  useCanPermanentlyDeleteSession,
+} from '@/hooks/use-session-delete-guard';
 import { ScrollArea } from '@lody/ui/scroll-area';
 import { colors } from '@lody/ui/tokens/colors.stylex';
 import { space, text } from '@lody/ui/tokens/scales.stylex';
@@ -292,6 +298,7 @@ export function SessionHistoryView({
   pinSectionMenu,
   pinSectionTargetId,
   onMarkUnread,
+  onDelete,
   sharing,
 }: {
   sessionId: SessionId;
@@ -325,6 +332,7 @@ export function SessionHistoryView({
   pinSectionMenu?: SidebarPinSectionMenu;
   pinSectionTargetId?: string;
   onMarkUnread?: () => void;
+  onDelete?: () => void;
   sharing?: SessionSharingState;
 }) {
   const { t } = useTranslation();
@@ -469,6 +477,7 @@ export function SessionHistoryView({
         pinSectionMenu={pinSectionMenu}
         pinSectionTargetId={pinSectionTargetId}
         onMarkUnread={onMarkUnread}
+        onDelete={onDelete}
         onCopyConversationHistory={onCopy && ready ? onCopy : undefined}
         onCopyUrl={onCopyUrl}
         onCopyDeepLink={onCopyDeepLink}
@@ -1031,6 +1040,31 @@ export function SessionHistoryReader({
     !onMobileBack && isLeftSidebarHidden ? (
       <SidebarHistoryControls onToggleSidebar={() => showNavigationSidebar()} />
     ) : undefined;
+  const canDeleteSession = useCanPermanentlyDeleteSession();
+  const { deleteArchivedSession } = useSessionActions();
+  const [deleteConfirmOpen, setDeleteConfirmOpen] = useState(false);
+  const canAdminDeleteArchived = Boolean(
+    rootMeta?.isArchived && canDeleteSession(rootMeta, null, { hasMachineAccess: false })
+  );
+  const handleConfirmDeleteArchived = useCallback(async () => {
+    if (!rootMeta) return;
+    setDeleteConfirmOpen(false);
+    try {
+      await deleteArchivedSession(rootMeta.id);
+    } catch (error) {
+      console.error('Failed to permanently delete session', error);
+      toast.error(isSessionDeleteDeniedError(error) ? error.message : t('archive.deleteFailed'));
+      return;
+    }
+    if (onMobileBack) {
+      onMobileBack();
+    } else if (runtime?.workspaceSlug) {
+      void router.navigate({
+        to: '/$workspaceName/archive',
+        params: { workspaceName: runtime.workspaceSlug },
+      });
+    }
+  }, [deleteArchivedSession, onMobileBack, rootMeta, router, runtime?.workspaceSlug, t]);
 
   return (
     <>
@@ -1061,6 +1095,7 @@ export function SessionHistoryReader({
               }
             : undefined
         }
+        onDelete={canAdminDeleteArchived ? () => setDeleteConfirmOpen(true) : undefined}
         title={meta?.title || t('sessions.untitled')}
         parentSession={rootMeta}
         activeSession={meta}
@@ -1118,6 +1153,39 @@ export function SessionHistoryReader({
             await moveToSection(section.id, [...pinSections, section]);
           }}
         />
+      ) : null}
+      {canAdminDeleteArchived ? (
+        <Dialog.Root open={deleteConfirmOpen} onOpenChange={setDeleteConfirmOpen}>
+          <Dialog.Content>
+            <Dialog.Header>
+              <Dialog.Title>{t('archive.deleteConfirm.title', 'Delete permanently?')}</Dialog.Title>
+              <Dialog.Description>
+                {rootMeta?.repoFullName
+                  ? t(
+                      'archive.deleteConfirm.description.codeSession',
+                      "This conversation will disappear from all devices and cannot be restored, and the session branch's worktree directory on your machine will be removed. Images in it are not removed."
+                    )
+                  : t(
+                      'archive.deleteConfirm.description.chatSession',
+                      'This conversation will disappear from all devices and cannot be restored. Images in it are not removed.'
+                    )}
+              </Dialog.Description>
+            </Dialog.Header>
+            <Dialog.Footer>
+              <Button variant="secondary" onClick={() => setDeleteConfirmOpen(false)}>
+                {t('common.cancel', 'Cancel')}
+              </Button>
+              <Button
+                variant="destructive"
+                onClick={() => {
+                  void handleConfirmDeleteArchived();
+                }}
+              >
+                {t('archive.delete', 'Delete permanently')}
+              </Button>
+            </Dialog.Footer>
+          </Dialog.Content>
+        </Dialog.Root>
       ) : null}
     </>
   );

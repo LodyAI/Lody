@@ -6889,7 +6889,11 @@ function WorkspaceChatLanding({
           orderKey: session.orderKey ?? null,
           ...mobileStatusFieldsOf(session),
           readOnly: activeReadOnlyIds.has(session.id) || archivedReadOnlyIds.has(session.id),
-          canPermanentDelete: canDeleteSession(session),
+          canPermanentDelete: canDeleteSession(session, null, {
+            hasMachineAccess: !(
+              activeReadOnlyIds.has(session.id) || archivedReadOnlyIds.has(session.id)
+            ),
+          }),
           machineId: session.machineId,
           /* Provenance for the list's opened-by tree. TWO fields, never
              merged: the precise opener drives navigation, the row id drives
@@ -7881,7 +7885,11 @@ function WorkspaceChatLanding({
           orderKey: session.orderKey ?? null,
           ...mobileStatusFieldsOf(session),
           readOnly: activeReadOnlyIds.has(session.id) || archivedReadOnlyIds.has(session.id),
-          canPermanentDelete: canDeleteSession(session),
+          canPermanentDelete: canDeleteSession(session, null, {
+            hasMachineAccess: !(
+              activeReadOnlyIds.has(session.id) || archivedReadOnlyIds.has(session.id)
+            ),
+          }),
           machineId: session.machineId,
           /* See the home Chat-tab builder: precise opener for navigation, row
              id for nesting. An opener outside this project simply leaves the

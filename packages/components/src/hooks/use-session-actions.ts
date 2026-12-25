@@ -1239,7 +1239,14 @@ export function useSessionActions(): SessionActions {
       const sessionMeta = (await runtime.repo.getDocMeta(sessionRoomId))?.meta as
         | SessionMeta
         | undefined;
-      await invalidateExternalHistoryCatalog(sessionMeta);
+      try {
+        await invalidateExternalHistoryCatalog(sessionMeta);
+      } catch (error) {
+        log('[session-delete] external history catalog invalidation skipped', {
+          sessionId,
+          error,
+        });
+      }
       if (options?.cleanupLaunchConfig !== false && sessionMeta?.machineId) {
         await deleteMachineFlockRowsBestEffort(
           runtime,

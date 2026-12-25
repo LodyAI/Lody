@@ -1789,6 +1789,13 @@ export function ArchiveView() {
   );
   const { restoreSession, deleteArchivedSession, deleteArchivedSessions } = useSessionActions();
   const canDeleteSession = useCanPermanentlyDeleteSession();
+  const canDeleteArchiveSession = useCallback(
+    (session: SessionMeta) =>
+      canDeleteSession(session, null, {
+        hasMachineAccess: !historyOnlySessionIds.has(session.id),
+      }),
+    [canDeleteSession, historyOnlySessionIds]
+  );
   const openMobileDrawer = useSetAtom(setMobileDrawerOpenAtom);
   const [deleteConfirmSession, setDeleteConfirmSession] = useState<SessionMeta | null>(null);
   const [archiveScope, setArchiveScope] = useAtom(archiveScopeAtom);
@@ -2032,8 +2039,7 @@ export function ArchiveView() {
   };
 
   const handleDelete = (session: SessionMeta) => {
-    if (rejectHistoryWrite([session.id])) return;
-    if (!canDeleteSession(session)) {
+    if (!canDeleteArchiveSession(session)) {
       toast.error(
         t(
           'archive.deletePermissionDenied',
@@ -2057,18 +2063,12 @@ export function ArchiveView() {
     const sessionId = deleteConfirmSession?.id;
     setDeleteConfirmSession(null);
     if (!sessionId) return;
-    if (rejectHistoryWrite([sessionId])) return;
     try {
       await deleteArchivedSession(sessionId);
     } catch (error) {
       showPermanentDeleteError(error);
     }
-  }, [
-    deleteArchivedSession,
-    deleteConfirmSession?.id,
-    rejectHistoryWrite,
-    showPermanentDeleteError,
-  ]);
+  }, [deleteArchivedSession, deleteConfirmSession?.id, showPermanentDeleteError]);
 
   const handleNavigateToSession = useCallback(
     (sessionId: SessionId) => {
@@ -2105,9 +2105,9 @@ export function ArchiveView() {
   const hasUndeletableSessionInSelection = useMemo(() => {
     if (selectedCount === 0) return false;
     return scopedArchivedSessions.some(
-      (session) => selectedIds.has(session.id) && !canDeleteSession(session)
+      (session) => selectedIds.has(session.id) && !canDeleteArchiveSession(session)
     );
-  }, [canDeleteSession, scopedArchivedSessions, selectedCount, selectedIds]);
+  }, [canDeleteArchiveSession, scopedArchivedSessions, selectedCount, selectedIds]);
   const bulkDeleteUnavailableLabel = t(
     'archive.bulkDeletePermissionDenied',
     'Some selected conversations can only be permanently deleted by their owner or a workspace admin.'
@@ -2217,7 +2217,6 @@ export function ArchiveView() {
     if (isBulkActionBusy) return;
     const sessionIds = Array.from(selectedIds);
     if (sessionIds.length === 0) return;
-    if (rejectHistoryWrite(sessionIds)) return;
 
     setBulkDeleteConfirmOpen(false);
     exitMultiSelect();
@@ -2236,7 +2235,6 @@ export function ArchiveView() {
     isBulkActionBusy,
     selectedIds,
     deleteArchivedSessions,
-    rejectHistoryWrite,
     exitMultiSelect,
     showPermanentDeleteError,
   ]);
@@ -2423,7 +2421,7 @@ export function ArchiveView() {
           restoreActionLabel={restoreActionLabel}
           deleteLabel={deleteLabel}
           deleteActionLabel={deleteActionLabel}
-          canDeleteSession={canDeleteSession}
+          canDeleteSession={canDeleteArchiveSession}
           chatLabel={chatLabel}
           isMobile={isMobile}
           isMultiSelectMode={isMultiSelectMode}

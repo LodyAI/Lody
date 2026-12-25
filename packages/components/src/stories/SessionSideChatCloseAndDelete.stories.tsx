@@ -56,6 +56,7 @@ const ARCHIVED_OWN_ID = 'arch-own-1' as SessionId;
 const ARCHIVED_COLLEAGUE_ID = 'arch-colleague-1' as SessionId;
 const MEMBER_USER_ID = 'user-member-1';
 const COLLEAGUE_USER_ID = 'user-colleague-2';
+const ADMIN_USER_ID = 'user-admin-3';
 
 const shellStyles = stylex.create({
   root: {
@@ -180,9 +181,29 @@ function createStoryPlatform(options: {
     sharedWithTeam: boolean;
     updatedAt: number;
   }>;
+  readSharedSessionIds?: readonly string[];
 }): PlatformProvider {
+  const sessionAccess: PlatformProvider['sessionAccess'] = options.readSharedSessionIds?.length
+    ? {
+        list: async () => [
+          {
+            machineId: MACHINE_ID,
+            readSharedSessionIds: options.readSharedSessionIds!,
+            canManage: false,
+          },
+        ],
+        read: async () => ({
+          machineId: MACHINE_ID,
+          readSharedSessionIds: options.readSharedSessionIds!,
+          canManage: false,
+        }),
+        set: async () => ({ status: 'saved' as const }),
+        subscribe: () => () => {},
+      }
+    : undefined;
   return {
     kind: 'cloud',
+    sessionAccess,
     identity: {
       session: createStaticStore({
         status: 'authenticated',
@@ -242,6 +263,8 @@ function RealLoroHarness({
   sessions,
   histories,
   initialOpenSideChatId,
+  hasMachineAccess = true,
+  readSharedSessionIds,
   children,
 }: {
   accountId: string;
@@ -249,6 +272,8 @@ function RealLoroHarness({
   sessions: readonly SessionMeta[];
   histories?: Record<string, SessionHistory[]>;
   initialOpenSideChatId?: SessionId;
+  hasMachineAccess?: boolean;
+  readSharedSessionIds?: readonly string[];
   children: React.ReactNode;
 }) {
   const [readyState, setReadyState] = useState<{
@@ -294,7 +319,7 @@ function RealLoroHarness({
         const docs = await repo.listDoc({});
         const nextSessions: Record<string, SessionMeta> = {};
         for (const row of docs) {
-          if (row.docId.startsWith('session-')) {
+          if (row.docId.startsWith('session-') && !isLoroRepoDocDeleted(row)) {
             nextSessions[row.docId] = row.meta as unknown as SessionMeta;
           }
         }
@@ -386,14 +411,17 @@ function RealLoroHarness({
       const platform = createStoryPlatform({
         accountId,
         workspaceRole,
-        visibleMachines: [
-          {
-            machineId: MACHINE_ID,
-            ownerUserId: COLLEAGUE_USER_ID,
-            sharedWithTeam: true,
-            updatedAt: 1,
-          },
-        ],
+        visibleMachines: hasMachineAccess
+          ? [
+              {
+                machineId: MACHINE_ID,
+                ownerUserId: COLLEAGUE_USER_ID,
+                sharedWithTeam: true,
+                updatedAt: 1,
+              },
+            ]
+          : [],
+        readSharedSessionIds,
       });
 
       window.__sideChatCloseProof = {
@@ -420,7 +448,15 @@ function RealLoroHarness({
       cancelled = true;
       void createdRepo?.destroy();
     };
-  }, [accountId, workspaceRole, sessions, histories, initialOpenSideChatId]);
+  }, [
+    accountId,
+    workspaceRole,
+    sessions,
+    histories,
+    initialOpenSideChatId,
+    hasMachineAccess,
+    readSharedSessionIds,
+  ]);
 
   if (!readyState) return null;
   return (
@@ -531,6 +567,22 @@ export const ArchivePermissionsOwner: Story = {
       accountId={COLLEAGUE_USER_ID}
       workspaceRole="member"
       sessions={ARCHIVED_SESSIONS}
+    >
+      <ArchiveView />
+    </RealLoroHarness>
+  ),
+};
+
+const ADMIN_NO_ACCESS_READ_SHARED_IDS = [ARCHIVED_COLLEAGUE_ID] as const;
+
+export const ArchivePermissionsAdminNoMachineAccess: Story = {
+  render: () => (
+    <RealLoroHarness
+      accountId={ADMIN_USER_ID}
+      workspaceRole="admin"
+      sessions={ARCHIVED_SESSIONS}
+      hasMachineAccess={false}
+      readSharedSessionIds={ADMIN_NO_ACCESS_READ_SHARED_IDS}
     >
       <ArchiveView />
     </RealLoroHarness>

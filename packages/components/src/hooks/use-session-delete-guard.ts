@@ -6,6 +6,7 @@ import {
   canPermanentlyDeleteSession,
   getSessionRoomId,
   isLoroRepoDocDeleted,
+  isWorkspaceAdminRole,
   type SessionDeletePermissionRecord,
   type SessionId,
   type SessionMeta,
@@ -71,15 +72,20 @@ export function useCanPermanentlyDeleteSession() {
   return useCallback(
     (
       session: SessionDeletePermissionRecord,
-      parentSession?: SessionDeletePermissionRecord | null
-    ): boolean =>
-      canPermanentlyDeleteSession({
+      parentSession?: SessionDeletePermissionRecord | null,
+      options?: { hasMachineAccess?: boolean }
+    ): boolean => {
+      if (platform.kind === 'local') return true;
+      if (isWorkspaceAdminRole(workspaceRole)) return true;
+      if (options?.hasMachineAccess === false) return false;
+      return canPermanentlyDeleteSession({
         session,
         parentSession,
         currentUserId,
         workspaceRole,
-        isLocalOnly: platform.kind === 'local',
-      }),
+        isLocalOnly: false,
+      });
+    },
     [currentUserId, platform.kind, workspaceRole]
   );
 }
@@ -112,8 +118,6 @@ export function useSessionDeleteGuard(
       const uniqueIds = [...new Set(sessionIds)];
       if (uniqueIds.length === 0) return;
 
-      await latest.current.assertCanManageSessions(uniqueIds);
-
       const assertScope = () => {
         const userId = store.get(userAtom)?.id;
         const session = platform.identity.session.get();
@@ -133,6 +137,14 @@ export function useSessionDeleteGuard(
       };
 
       assertScope();
+      const initialRole = resolveRuntimeWorkspaceRole(platform, runtime);
+      const startedAsAdmin = isWorkspaceAdminRole(initialRole);
+      // Verified workspace owners and admins may permanently delete without
+      // machine/project editing access; plain members and unknown roles still need it.
+      if (!startedAsAdmin) {
+        await latest.current.assertCanManageSessions(uniqueIds);
+        assertScope();
+      }
 
       const entries =
         uniqueIds.length > 1 && typeof runtime.repo.getDocMetaMany === 'function'
@@ -188,7 +200,13 @@ export function useSessionDeleteGuard(
       }
 
       const currentUserId = store.get(userAtom)?.id ?? runtime.accountId ?? null;
+      // Re-read live workspace role right before permitting the write so a
+      // demoted admin cannot complete an in-flight permanent deletion.
       const workspaceRole = resolveRuntimeWorkspaceRole(platform, runtime);
+      if (startedAsAdmin && !isWorkspaceAdminRole(workspaceRole)) {
+        await latest.current.assertCanManageSessions(uniqueIds);
+        assertScope();
+      }
       for (const id of uniqueIds) {
         const meta = metasById.get(id)!;
         const parentMeta = meta.parentSessionId ? (metasById.get(meta.parentSessionId) ?? null) : null;

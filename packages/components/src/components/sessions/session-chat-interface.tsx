@@ -8502,7 +8502,7 @@ export const SessionChatInterface = memo(
           isArchived: true,
           onCopyMarkdown,
           onUnarchive: !readOnlySession ? headerRestoreAction : undefined,
-          onDelete: !readOnlySession ? headerDeleteAction : undefined,
+          onDelete: headerDeleteAction,
         };
       }
 

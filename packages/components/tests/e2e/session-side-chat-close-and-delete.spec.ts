@@ -210,3 +210,39 @@ test('permanent delete dialog copy is plain and accurate in English and Simplifi
   ).toBeVisible();
   await maybeScreenshot(page, '4-delete-dialog-zh-cn');
 });
+
+test('workspace admin without machine access can permanently delete a read-only archived conversation while restore stays blocked', async ({
+  page,
+}) => {
+  await page.setViewportSize({ width: 1280, height: 800 });
+  await gotoStory(
+    page,
+    '/iframe.html?id=sessions-sidechatcloseanddeleteproof--archive-permissions-admin-no-machine-access&viewMode=story&globals=locale:en'
+  );
+
+  // Only the read-shared archived conversation is visible (private unshared conversation stays hidden).
+  const rowTitle = page.getByText('Refactor billing webhooks', { exact: true });
+  await expect(rowTitle).toBeVisible({ timeout: 45_000 });
+  await expect(page.getByText('Fix flaky checkout retry', { exact: true })).toHaveCount(0);
+
+  // Admin without machine access still gets a working Delete permanently button.
+  const deleteButton = page.getByRole('button', { name: 'Delete permanently' });
+  await expect(deleteButton).toHaveCount(1);
+  await rowTitle.hover();
+  await maybeScreenshot(page, '5-admin-no-machine-access-row');
+
+  // Confirm permanent deletion -> writes Loro deletion mark and removes row from Archive.
+  await deleteButton.click();
+  await expect(
+    page.getByText(
+      'This conversation will disappear from all devices and cannot be restored. Images in it are not removed.',
+      { exact: true }
+    )
+  ).toBeVisible();
+  await page.getByRole('button', { name: 'Delete', exact: true }).click();
+  await expect(rowTitle).toBeHidden();
+
+  const afterDelete = await readLoroState(page, 'arch-colleague-1');
+  expect(afterDelete.existenceMark).toBe(false);
+  expect(afterDelete.deleted).toBe(true);
+});
