@@ -26,7 +26,6 @@ import { ConvexClient, ConvexHttpClient } from 'convex/browser';
 import { z } from 'zod';
 import {
   api,
-  createCloudFsControlHttpClient,
   createCloudFsMemoryStoragePort,
   makeBatchMailboxStatus,
   makeInlineMachineComplete,
@@ -1155,11 +1154,8 @@ export function createCloudCliPort(options: CloudCliPortOptions): CloudPort {
           ? (() => {
               const cliFetch = getCliHttpFetch({ logger: options.logger });
               return createCloudFsMemoryStoragePort({
-                controlPlane: createCloudFsControlHttpClient({
-                  apiBaseUrl: authSiteUrl,
-                  getBearerToken: () => options.token,
-                  fetch: cliFetch,
-                }),
+                apiBaseUrl: authSiteUrl,
+                getBearerToken: () => options.token,
                 fetch: cliFetch,
                 defaultActor: { kind: 'daemon', requesterUserId: options.identity.userId },
               });

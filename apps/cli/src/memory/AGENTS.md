@@ -67,13 +67,20 @@ Root and [CLI](../../AGENTS.md) rules apply. Design intent lives in
   searches with `isMemoryRepoAccessibleToUser` (rejecting archived repositories
   and private repositories owned by other users).
 - `updateRepo`, `migrateStorage`, and `deleteRepo` are owner-only (including
-  archived repositories for `deleteRepo`). When `deleteRepo` targets a cloud
-  repository, remove the cloud prefix before deleting the Workspace Flock row;
-  `migrateStorage` serializes per `memoryId`, migrates only validated content
-  files (excluding `.git` and `.history`), and verifies target file presence
-  and byte size before cutting over Flock. Cloud `listHistory` and
-  `revertCommit` delegate to the cloud backend (backed by `.history/` immutable
-  snapshots), accepting `MEMORY_REPO_COMMIT_ID_PATTERN` snapshot IDs.
+  archived repositories for `deleteRepo`). Cloud repositories isolate content
+  and immutable history by `resolveMemoryRepoScope(doc)` and `ownerUserId`;
+  changing visibility or archive state moves the cloud scope before updating
+  Flock. When `deleteRepo` targets a cloud repository, require cloud deletion
+  support and remove the cloud content and history prefixes before deleting the
+  Workspace Flock row (fail closed with `unavailable` when cloud storage cannot
+  delete). `migrateStorage` serializes per `memoryId`, rejects concurrent
+  mutations to the same repository, requires `MEMORY.md` in source, refuses
+  unexpected leftover files on destination, migrates only validated content
+  files (excluding `.git` and `.history`), and verifies unchanged source plus
+  destination file set, byte size, and SHA-256 before cutting over Flock. Cloud
+  `listHistory` and `revertCommit` delegate to the cloud backend (backed by
+  CAS-ordered immutable snapshots), accepting `MEMORY_REPO_COMMIT_ID_PATTERN`
+  snapshot IDs.
 - When `deleteLocalFiles` is `true` on a local repository, require the host
   machine and remove the validated local directory before deleting the
   Workspace Flock row so a failed deletion cannot orphan files on disk.

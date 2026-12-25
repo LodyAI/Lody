@@ -140,10 +140,67 @@ export type MemoryStorageRevertResult = {
   readonly restoredFiles: number;
 };
 
-export type MemoryStorageDeleteRepoInput = {
+export type MemoryStorageRepoScope = 'private' | 'shared';
+
+export type MemoryStorageRepoRef = {
   readonly workspaceId: string;
   readonly memoryId: string;
+  readonly ownerUserId: string;
+  readonly scope: MemoryStorageRepoScope;
 };
+
+export type MemoryStorageDeleteRepoInput = MemoryStorageRepoRef;
+
+export type MemoryStorageMoveScopeInput = {
+  readonly workspaceId: string;
+  readonly memoryId: string;
+  readonly ownerUserId: string;
+  readonly fromScope: MemoryStorageRepoScope;
+  readonly toScope: MemoryStorageRepoScope;
+};
+
+/** Maps a repository's visibility and archive state to its CloudFS isolation namespace. */
+export function resolveMemoryRepoScope(repo: {
+  readonly visibility: 'private' | 'workspace';
+  readonly isArchived?: boolean;
+}): MemoryStorageRepoScope {
+  return repo.isArchived === true || repo.visibility === 'private' ? 'private' : 'shared';
+}
+
+const SAFE_NAMESPACE_SEGMENT_PATTERN = /^[^\s/\\:\x00-\x1f\x7f]{1,128}$/;
+
+function assertNamespaceSegment(value: string, label: string): string {
+  const trimmed = value.trim();
+  if (
+    !trimmed ||
+    trimmed === '.' ||
+    trimmed === '..' ||
+    !SAFE_NAMESPACE_SEGMENT_PATTERN.test(trimmed)
+  ) {
+    throw new CloudMemoryHttpError('invalid_path', `Invalid ${label}`);
+  }
+  return trimmed;
+}
+
+/** Builds the canonical CloudFS content directory prefix for a Memory repository. */
+export function buildCloudMemoryContentPrefix(
+  ref: Pick<MemoryStorageRepoRef, 'scope' | 'ownerUserId' | 'memoryId'>
+): string {
+  const scope = ref.scope === 'shared' ? 'shared' : 'private';
+  const ownerUserId = assertNamespaceSegment(ref.ownerUserId, 'memory ownerUserId');
+  const memoryId = assertNamespaceSegment(ref.memoryId, 'memoryId');
+  return `/memories/${scope}/${ownerUserId}/${memoryId}`;
+}
+
+/** Builds the canonical CloudFS immutable history prefix for a Memory repository. */
+export function buildCloudMemoryHistoryPrefix(
+  ref: Pick<MemoryStorageRepoRef, 'scope' | 'ownerUserId' | 'memoryId'>
+): string {
+  const scope = ref.scope === 'shared' ? 'shared' : 'private';
+  const ownerUserId = assertNamespaceSegment(ref.ownerUserId, 'memory ownerUserId');
+  const memoryId = assertNamespaceSegment(ref.memoryId, 'memoryId');
+  return `/_history/memories/${scope}/${ownerUserId}/${memoryId}`;
+}
 
 export type MemoryStorageTransactionOp =
   | {
@@ -266,9 +323,27 @@ const WireWriteResponseSchema = z.object({
   revision: z.number().int().nonnegative().optional(),
 });
 
+const WireUploadPlanV2Schema = z.object({
+  upload_id: z.string().min(1),
+  part_size: z.number().int().positive(),
+  total_parts: z.number().int().positive(),
+});
+
+const WirePresignedPartSchema = z.object({
+  number: z.number().int().positive(),
+  url: z.string().min(1),
+  size: z.number().int().nonnegative(),
+  headers: z.record(z.string(), z.unknown()).optional(),
+});
+
+const WirePresignBatchResponseSchema = z.object({
+  parts: z.array(WirePresignedPartSchema).default([]),
+});
+
 const SnapshotCommitDocSchema = z.object({
   v: z.literal(1),
   sha: z.string().regex(MEMORY_REPO_COMMIT_ID_PATTERN),
+  parentSha: z.string().regex(MEMORY_REPO_COMMIT_ID_PATTERN).optional(),
   shortSha: z.string().min(1).max(24),
   message: z.string(),
   authorName: z.string(),
@@ -279,6 +354,14 @@ const SnapshotCommitDocSchema = z.object({
 });
 
 type SnapshotCommitDoc = z.infer<typeof SnapshotCommitDocSchema>;
+
+const HistoryHeadDocSchema = z.object({
+  v: z.literal(1),
+  headSha: z.string().regex(MEMORY_REPO_COMMIT_ID_PATTERN),
+  tree: z.record(z.string(), z.string()).default({}),
+});
+
+type HistoryHeadDoc = z.infer<typeof HistoryHeadDocSchema>;
 
 export class CloudMemoryHttpError extends Error {
   readonly code: MemoryStorageErrorCode;
@@ -310,13 +393,16 @@ export interface CloudFsControlHttpClientOptions {
 }
 
 export interface CloudFsMemoryStoragePortOptions {
-  readonly controlPlane: CloudFsControlClient;
   /**
-   * When set, browser clients route Drive9 `/v1/fs/*` requests through this same-origin
-   * passthrough base (`${apiBaseUrl}/api/workspaces/:workspaceId/cloudfs/proxy`) using the
-   * user's session token so `*.drive9.ai` requires no browser CORS headers.
-   * When omitted, requests talk directly to the regional `https://<region>.drive9.ai` endpoint.
+   * Lody backend API base URL hosting `/api/workspaces/:workspaceId/cloudfs/{status,token,proxy/*}`.
+   * All Memory data-plane requests route through `/cloudfs/proxy/*` so private repository
+   * isolation, immutable `/_history/` append-only guarantees, and `MEMORY.md` protection are
+   * enforced server-side without minting workspace-root Drive9 write tokens.
    */
+  readonly apiBaseUrl?: string;
+  readonly getBearerToken?: () => Promise<string | null> | string | null;
+  readonly controlPlane?: CloudFsControlClient;
+  /** Alternative form supplying the proxy base and bearer provider separately from `controlPlane`. */
   readonly proxy?: {
     readonly apiBaseUrl: string;
     readonly getBearerToken: () => Promise<string | null> | string | null;
@@ -325,10 +411,16 @@ export interface CloudFsMemoryStoragePortOptions {
   readonly timeoutMs?: number;
   readonly now?: () => number;
   readonly defaultActor?: MemoryStorageActor;
+  /** Byte threshold at or above which writes use Drive9 `/v2/uploads/*` multipart uploads (default 50,000). */
+  readonly inlineThresholdBytes?: number;
 }
 
 const DEFAULT_TIMEOUT_MS = 15_000;
-const TOKEN_REFRESH_SKEW_MS = 60_000;
+const DEFAULT_INLINE_THRESHOLD_BYTES = 50_000;
+const PRESIGN_BATCH_WINDOW = 8;
+const MAX_CONSISTENT_READ_ATTEMPTS = 3;
+const MAX_HISTORY_CAS_ATTEMPTS = 6;
+const MAX_HISTORY_CHAIN_SCAN = 200;
 const LIST_PAGE_LIMIT = 10_000;
 const DEFAULT_HISTORY_LIMIT = 20;
 const MAX_HISTORY_LIMIT = 50;
@@ -336,6 +428,15 @@ const MAX_WALK_DEPTH = 32;
 const HISTORY_AUTHOR_NAME = 'Lody Memory';
 const HISTORY_AUTHOR_EMAIL = 'memory@lody.local';
 const UTF8_ENCODER = new TextEncoder();
+
+function sanitizeUrlForError(rawUrl: string): string {
+  try {
+    const parsed = new URL(rawUrl);
+    return `${parsed.origin}${parsed.pathname}`;
+  } catch {
+    return '<redacted-url>';
+  }
+}
 
 function combineSignal(signal: AbortSignal | undefined, timeoutMs: number): AbortSignal {
   const timeoutSignal = AbortSignal.timeout(timeoutMs);
@@ -617,19 +718,19 @@ export interface CloudFsMemoryStoragePort {
   getStatus(workspaceId: string, signal?: AbortSignal): Promise<MemoryStorageStatus>;
   ensureProvisioned(workspaceId: string, signal?: AbortSignal): Promise<MemoryStorageStatus>;
   deleteRepo(input: MemoryStorageDeleteRepoInput, signal?: AbortSignal): Promise<void>;
-  openRepo(input: {
-    readonly workspaceId: string;
-    readonly memoryId: string;
-  }): CloudFsMemoryRepoBackend;
+  moveRepoScope(input: MemoryStorageMoveScopeInput, signal?: AbortSignal): Promise<void>;
+  openRepo(input: MemoryStorageRepoRef): CloudFsMemoryRepoBackend;
 }
 
 /**
- * Pure open-source Lody Memory storage adapter talking directly to Drive9 / TiDB Cloud
- * Filesystem `/v1/fs/*` (or through the optional 30-line browser CORS passthrough proxy).
+ * Pure open-source Lody Memory storage adapter talking to Drive9 / TiDB Cloud Filesystem
+ * `/v1/fs/*` and `/v2/uploads/*` through the workspace CloudFS proxy boundary.
  *
- * Keeps all Memory business semantics (`MEMORY.md` protection, `HEAD+GET` definite CAS
- * revisions, Scheme C `.history/` immutable snapshots, forward-commit restore, and
- * `.git`/`.history` filtering) inside Lody without requiring business tables in Convex.
+ * Keeps all Memory business semantics (`MEMORY.md` protection, `HEAD -> GET -> HEAD`
+ * consistent CAS revisions, Drive9 `/v2/uploads/*` multipart uploads at >= 50,000 bytes,
+ * ordered CAS `.history/HEAD.json` snapshots under `/_history/memories/<scope>/<owner>/<id>`,
+ * forward-commit restore, and `.git`/`.history` filtering) in open-source Lody without
+ * requiring business tables in Convex.
  */
 export function createCloudFsMemoryStoragePort(
   options: CloudFsMemoryStoragePortOptions
@@ -637,99 +738,282 @@ export function createCloudFsMemoryStoragePort(
   const runFetch = options.fetch ?? ((input, init) => fetch(input, init));
   const timeoutMs = options.timeoutMs ?? DEFAULT_TIMEOUT_MS;
   const now = options.now ?? (() => Date.now());
-  const proxyBaseOrigin = options.proxy
-    ? assertSecureOrigin(options.proxy.apiBaseUrl, 'CloudFS proxy API base')
-    : null;
-  const tokenCache = new Map<string, CloudFsTokenGrant>();
-
-  async function resolveDirectGrant(
-    workspaceId: string,
-    forceRefresh: boolean,
-    signal?: AbortSignal
-  ): Promise<CloudFsTokenGrant> {
-    const cached = tokenCache.get(workspaceId);
-    if (!forceRefresh && cached && cached.expiresAtMs - TOKEN_REFRESH_SKEW_MS > now()) {
-      return cached;
-    }
-    const fresh = await options.controlPlane.mintToken(
-      { workspaceId, access: 'read_write' },
-      signal
+  const inlineThresholdBytes = Math.max(
+    1,
+    Math.floor(options.inlineThresholdBytes ?? DEFAULT_INLINE_THRESHOLD_BYTES)
+  );
+  const proxyApiBase = options.proxy?.apiBaseUrl ?? options.apiBaseUrl;
+  const rawGetBearer = options.proxy?.getBearerToken ?? options.getBearerToken;
+  if (!proxyApiBase || !rawGetBearer) {
+    throw new CloudMemoryHttpError(
+      'unavailable',
+      'CloudFS memory storage requires apiBaseUrl and getBearerToken (or proxy configuration)'
     );
-    const validatedEndpoint = assertSecureOrigin(
-      fresh.endpoint,
-      'TiDB Cloud Filesystem endpoint',
-      true
-    );
-    const normalized: CloudFsTokenGrant = { ...fresh, endpoint: validatedEndpoint };
-    tokenCache.set(workspaceId, normalized);
-    return normalized;
   }
+  const proxyGetBearer = rawGetBearer;
+  const proxyBaseOrigin = assertSecureOrigin(proxyApiBase, 'CloudFS proxy API base');
+  const controlPlane: CloudFsControlClient =
+    options.controlPlane ??
+    createCloudFsControlHttpClient({
+      apiBaseUrl: proxyBaseOrigin,
+      getBearerToken: proxyGetBearer,
+      fetch: runFetch,
+      timeoutMs,
+    });
 
-  /** Executes one Drive9 HTTP request, refreshing a direct token at most once on 401. */
+  /** Executes one Drive9 HTTP request through the workspace CloudFS proxy boundary. */
   async function drive9Fetch(
     workspaceId: string,
     pathAndQuery: string,
     init: {
       readonly method: 'GET' | 'HEAD' | 'PUT' | 'POST' | 'DELETE';
       readonly headers?: Record<string, string>;
-      readonly body?: string;
+      readonly body?: string | Uint8Array;
       readonly signal?: AbortSignal;
     }
   ): Promise<Response> {
-    if (options.proxy && proxyBaseOrigin) {
-      const bearer = await options.proxy.getBearerToken();
-      if (!bearer) {
-        throw new CloudMemoryHttpError('access_denied', 'CloudFS authentication is unavailable');
-      }
-      const targetUrl = `${proxyBaseOrigin}${cloudFsPaths.proxyBase(workspaceId)}${pathAndQuery}`;
-      try {
-        return await runFetch(targetUrl, {
-          method: init.method,
-          headers: { ...(init.headers ?? {}), Authorization: `Bearer ${bearer}` },
-          ...(init.body !== undefined ? { body: init.body } : {}),
-          signal: combineSignal(init.signal, timeoutMs),
-        });
-      } catch (error) {
-        throw new CloudMemoryHttpError(
-          'unavailable',
-          error instanceof Error ? error.message : 'CloudFS proxy request failed'
-        );
-      }
+    const bearer = await proxyGetBearer();
+    if (!bearer) {
+      throw new CloudMemoryHttpError('access_denied', 'CloudFS authentication is unavailable');
     }
-
-    let grant = await resolveDirectGrant(workspaceId, false, init.signal);
-    for (let attempt = 0; attempt < 2; attempt += 1) {
-      let response: Response;
-      try {
-        response = await runFetch(`${grant.endpoint}${pathAndQuery}`, {
-          method: init.method,
-          headers: {
-            ...(init.headers ?? {}),
-            Authorization: `Bearer ${grant.token}`,
-          },
-          ...(init.body !== undefined ? { body: init.body } : {}),
-          signal: combineSignal(init.signal, timeoutMs),
-        });
-      } catch (error) {
-        throw new CloudMemoryHttpError(
-          'unavailable',
-          error instanceof Error ? error.message : 'TiDB Cloud Filesystem network request failed'
-        );
-      }
-      if (response.status === 401 && attempt === 0) {
-        await response.arrayBuffer().catch(() => {});
-        grant = await resolveDirectGrant(workspaceId, true, init.signal);
-        continue;
-      }
-      return response;
+    const targetUrl = `${proxyBaseOrigin}${cloudFsPaths.proxyBase(workspaceId)}${pathAndQuery}`;
+    try {
+      return await runFetch(targetUrl, {
+        method: init.method,
+        headers: { ...(init.headers ?? {}), Authorization: `Bearer ${bearer}` },
+        ...(init.body !== undefined ? { body: init.body as BodyInit } : {}),
+        signal: combineSignal(init.signal, timeoutMs),
+      });
+    } catch (error) {
+      throw new CloudMemoryHttpError(
+        'unavailable',
+        error instanceof Error ? error.message : 'CloudFS proxy request failed'
+      );
     }
-    throw new CloudMemoryHttpError('access_denied', 'CloudFS token refresh failed');
   }
 
-  async function ensureOk(response: Response): Promise<Response> {
-    if (response.ok) return response;
+  async function ensureOk(response: Response, rejectAccepted = false): Promise<Response> {
+    if (response.ok && (!rejectAccepted || response.status !== 202)) {
+      return response;
+    }
     const raw = await response.json().catch(() => null);
+    if (rejectAccepted && response.status === 202) {
+      throw new CloudMemoryHttpError(
+        'unavailable',
+        'Cloud storage returned 202 Accepted instead of completing write',
+        { status: 202 }
+      );
+    }
     throw mapHttpError(response.status, raw);
+  }
+
+  async function abortUploadV2BestEffort(workspaceId: string, uploadId: string): Promise<void> {
+    try {
+      await drive9Fetch(workspaceId, `/v2/uploads/${encodeURIComponent(uploadId)}/abort`, {
+        method: 'POST',
+      });
+    } catch {
+      // Best-effort abort so server-side upload reservations are released.
+    }
+  }
+
+  async function presignSinglePartV2(
+    workspaceId: string,
+    uploadId: string,
+    partNumber: number,
+    signal?: AbortSignal
+  ): Promise<z.infer<typeof WirePresignedPartSchema>> {
+    const response = await drive9Fetch(
+      workspaceId,
+      `/v2/uploads/${encodeURIComponent(uploadId)}/presign`,
+      {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ part_number: partNumber }),
+        signal,
+      }
+    );
+    await ensureOk(response, true);
+    const parsed = WirePresignedPartSchema.safeParse(await response.json().catch(() => null));
+    if (!parsed.success) {
+      throw new CloudMemoryHttpError('unavailable', 'Malformed Drive9 v2 presign response');
+    }
+    return parsed.data;
+  }
+
+  async function putPresignedPartV2(
+    workspaceId: string,
+    uploadId: string,
+    part: z.infer<typeof WirePresignedPartSchema>,
+    data: Uint8Array,
+    signal?: AbortSignal
+  ): Promise<string> {
+    const sendPut = async (target: z.infer<typeof WirePresignedPartSchema>): Promise<Response> => {
+      const headers: Record<string, string> = {};
+      if (target.headers) {
+        for (const [key, value] of Object.entries(target.headers)) {
+          if (key.toLowerCase() === 'host') continue;
+          if (typeof value === 'string') {
+            headers[key] = value;
+          }
+        }
+      }
+      try {
+        return await runFetch(target.url, {
+          method: 'PUT',
+          headers,
+          body: data as BodyInit,
+          signal: combineSignal(signal, timeoutMs),
+        });
+      } catch (error) {
+        const msg = error instanceof Error ? error.message : 'network error';
+        throw new CloudMemoryHttpError(
+          'unavailable',
+          `Presigned part ${target.number} upload failed (${sanitizeUrlForError(target.url)}): ${msg}`
+        );
+      }
+    };
+
+    let response = await sendPut(part);
+    if (response.status === 403) {
+      await response.arrayBuffer().catch(() => {});
+      const refreshed = await presignSinglePartV2(workspaceId, uploadId, part.number, signal);
+      response = await sendPut(refreshed);
+    }
+    if (!response.ok) {
+      await response.arrayBuffer().catch(() => {});
+      throw new CloudMemoryHttpError(
+        'unavailable',
+        `Presigned part ${part.number} upload failed with HTTP ${response.status} (${sanitizeUrlForError(part.url)})`,
+        { status: response.status }
+      );
+    }
+    return response.headers.get('etag') ?? '';
+  }
+
+  async function uploadMultipartV2(
+    workspaceId: string,
+    absolutePath: string,
+    bytes: Uint8Array,
+    putOptions?: {
+      readonly expectedRevision?: number;
+      readonly tags?: readonly string[];
+      readonly description?: string;
+    },
+    signal?: AbortSignal
+  ): Promise<{ readonly revision: number }> {
+    const initPayload: Record<string, unknown> = {
+      path: absolutePath,
+      total_size: bytes.byteLength,
+    };
+    if (putOptions?.expectedRevision !== undefined && putOptions.expectedRevision >= 0) {
+      initPayload.expected_revision = putOptions.expectedRevision;
+    }
+    if (putOptions?.description !== undefined) {
+      initPayload.description = putOptions.description;
+    }
+    const initResponse = await drive9Fetch(workspaceId, '/v2/uploads/initiate', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(initPayload),
+      signal,
+    });
+    await ensureOk(initResponse, true);
+    const planParsed = WireUploadPlanV2Schema.safeParse(
+      await initResponse.json().catch(() => null)
+    );
+    if (!planParsed.success) {
+      throw new CloudMemoryHttpError('unavailable', 'Malformed Drive9 v2 upload initiate response');
+    }
+    const plan = planParsed.data;
+
+    try {
+      const completedParts: Array<{ readonly number: number; readonly etag: string }> = [];
+      let offset = 0;
+      let nextBatchStart = 1;
+      let presignedQueue: Array<z.infer<typeof WirePresignedPartSchema>> = [];
+
+      for (let partNumber = 1; partNumber <= plan.total_parts; partNumber += 1) {
+        if (presignedQueue.length === 0 && nextBatchStart <= plan.total_parts) {
+          const end = Math.min(plan.total_parts, nextBatchStart + PRESIGN_BATCH_WINDOW - 1);
+          const batchEntries: Array<{ readonly part_number: number }> = [];
+          for (let n = nextBatchStart; n <= end; n += 1) {
+            batchEntries.push({ part_number: n });
+          }
+          const batchResponse = await drive9Fetch(
+            workspaceId,
+            `/v2/uploads/${encodeURIComponent(plan.upload_id)}/presign-batch`,
+            {
+              method: 'POST',
+              headers: { 'Content-Type': 'application/json' },
+              body: JSON.stringify({ parts: batchEntries }),
+              signal,
+            }
+          );
+          await ensureOk(batchResponse, true);
+          const batchParsed = WirePresignBatchResponseSchema.safeParse(
+            await batchResponse.json().catch(() => null)
+          );
+          if (!batchParsed.success) {
+            throw new CloudMemoryHttpError(
+              'unavailable',
+              'Malformed Drive9 v2 presign-batch response'
+            );
+          }
+          presignedQueue = [...batchParsed.data.parts].sort((a, b) => a.number - b.number);
+          nextBatchStart = end + 1;
+        }
+
+        const partSpec = presignedQueue.shift();
+        if (!partSpec || partSpec.number !== partNumber) {
+          throw new CloudMemoryHttpError(
+            'unavailable',
+            `Missing Drive9 presigned part URL for part ${partNumber}`
+          );
+        }
+        const remaining = bytes.byteLength - offset;
+        const targetLen =
+          partSpec.size > 0
+            ? Math.min(partSpec.size, remaining)
+            : Math.min(plan.part_size, remaining);
+        const slice = bytes.subarray(offset, offset + targetLen);
+        offset += targetLen;
+        const etag = await putPresignedPartV2(workspaceId, plan.upload_id, partSpec, slice, signal);
+        completedParts.push({ number: partSpec.number, etag });
+      }
+
+      if (offset !== bytes.byteLength) {
+        throw new CloudMemoryHttpError(
+          'unavailable',
+          `Upload size mismatch for ${absolutePath}: uploaded ${offset} of ${bytes.byteLength} bytes`
+        );
+      }
+
+      const completePayload: Record<string, unknown> = { parts: completedParts };
+      if (putOptions?.tags && putOptions.tags.length > 0) {
+        completePayload.tags = [...putOptions.tags];
+      }
+      const completeResponse = await drive9Fetch(
+        workspaceId,
+        `/v2/uploads/${encodeURIComponent(plan.upload_id)}/complete`,
+        {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify(completePayload),
+          signal,
+        }
+      );
+      await ensureOk(completeResponse, true);
+      const headerRev = parseOptionalIntHeader(completeResponse.headers, 'x-dat9-revision');
+      const parsedBody = WireWriteResponseSchema.safeParse(
+        await completeResponse.json().catch(() => null)
+      );
+      const bodyRev = parsedBody.success ? parsedBody.data.revision : undefined;
+      return { revision: Math.max(1, bodyRev ?? headerRev ?? 1) };
+    } catch (error) {
+      await abortUploadV2BestEffort(workspaceId, plan.upload_id);
+      throw error;
+    }
   }
 
   async function listRawDir(
@@ -769,16 +1053,15 @@ export function createCloudFsMemoryStoragePort(
 
   return {
     async getStatus(workspaceId, signal) {
-      return await options.controlPlane.getStatus(workspaceId, signal);
+      return await controlPlane.getStatus(workspaceId, signal);
     },
 
     async ensureProvisioned(workspaceId, signal) {
-      const grant = await options.controlPlane.mintToken(
-        { workspaceId, provision: true, access: 'read_write' },
+      const grant = await controlPlane.mintToken(
+        { workspaceId, provision: true, prefix: '/memories/shared', access: 'read' },
         signal
       );
       const endpoint = assertSecureOrigin(grant.endpoint, 'TiDB Cloud Filesystem endpoint', true);
-      tokenCache.set(workspaceId, { ...grant, endpoint });
       return {
         available: true,
         provisioned: true,
@@ -787,21 +1070,89 @@ export function createCloudFsMemoryStoragePort(
       };
     },
 
-    async deleteRepo({ workspaceId, memoryId }, signal) {
-      const remotePrefix = `/memories/${memoryId}`;
-      const response = await drive9Fetch(
-        workspaceId,
-        `/v1/fs${encodeRemotePath(remotePrefix)}?recursive=1`,
+    async deleteRepo(ref, signal) {
+      const contentPrefix = buildCloudMemoryContentPrefix(ref);
+      const historyPrefix = buildCloudMemoryHistoryPrefix(ref);
+      const contentResponse = await drive9Fetch(
+        ref.workspaceId,
+        `/v1/fs${encodeRemotePath(contentPrefix)}?recursive=1`,
         { method: 'DELETE', signal }
       );
-      if (response.status === 404) return;
-      await ensureOk(response);
+      if (contentResponse.status !== 404) {
+        await ensureOk(contentResponse, true);
+      }
+      const historyResponse = await drive9Fetch(
+        ref.workspaceId,
+        `/v1/fs${encodeRemotePath(historyPrefix)}?recursive=1`,
+        { method: 'DELETE', signal }
+      );
+      if (historyResponse.status !== 404) {
+        await ensureOk(historyResponse, true);
+      }
     },
 
-    openRepo({ workspaceId, memoryId }) {
-      const repoPrefix = `/memories/${memoryId}`;
-      const blobsDir = `${repoPrefix}/${MEMORY_HISTORY_DIR}/blobs`;
-      const commitsDir = `${repoPrefix}/${MEMORY_HISTORY_DIR}/commits`;
+    async moveRepoScope(input, signal) {
+      if (input.fromScope === input.toScope) return;
+      const fromContent = buildCloudMemoryContentPrefix({
+        scope: input.fromScope,
+        ownerUserId: input.ownerUserId,
+        memoryId: input.memoryId,
+      });
+      const toContent = buildCloudMemoryContentPrefix({
+        scope: input.toScope,
+        ownerUserId: input.ownerUserId,
+        memoryId: input.memoryId,
+      });
+      const fromHistory = buildCloudMemoryHistoryPrefix({
+        scope: input.fromScope,
+        ownerUserId: input.ownerUserId,
+        memoryId: input.memoryId,
+      });
+      const toHistory = buildCloudMemoryHistoryPrefix({
+        scope: input.toScope,
+        ownerUserId: input.ownerUserId,
+        memoryId: input.memoryId,
+      });
+
+      const contentHeaders: Record<string, string> = {};
+      attachSourcePathHeader(contentHeaders, 'X-Dat9-Rename-Source', fromContent);
+      const contentResponse = await drive9Fetch(
+        input.workspaceId,
+        `/v1/fs${encodeRemotePath(toContent)}?rename=1`,
+        { method: 'POST', headers: contentHeaders, signal }
+      );
+      await ensureOk(contentResponse, true);
+
+      const historyHeaders: Record<string, string> = {};
+      attachSourcePathHeader(historyHeaders, 'X-Dat9-Rename-Source', fromHistory);
+      try {
+        const historyResponse = await drive9Fetch(
+          input.workspaceId,
+          `/v1/fs${encodeRemotePath(toHistory)}?rename=1`,
+          { method: 'POST', headers: historyHeaders, signal }
+        );
+        if (historyResponse.status !== 404) {
+          await ensureOk(historyResponse, true);
+        }
+      } catch (error) {
+        // Roll back the content move if moving history fails so content and history stay paired.
+        const rollbackHeaders: Record<string, string> = {};
+        attachSourcePathHeader(rollbackHeaders, 'X-Dat9-Rename-Source', toContent);
+        await drive9Fetch(input.workspaceId, `/v1/fs${encodeRemotePath(fromContent)}?rename=1`, {
+          method: 'POST',
+          headers: rollbackHeaders,
+        }).catch(() => {});
+        throw error;
+      }
+    },
+
+    openRepo(ref) {
+      const workspaceId = ref.workspaceId;
+      const repoPrefix = buildCloudMemoryContentPrefix(ref);
+      const historyPrefix = buildCloudMemoryHistoryPrefix(ref);
+      const headFile = `${historyPrefix}/HEAD.json`;
+      const blobsDir = `${historyPrefix}/blobs`;
+      const commitsDir = `${historyPrefix}/commits`;
 
       const remoteFile = (relPath: string) => `${repoPrefix}/${relPath}`;
 
@@ -841,6 +1192,80 @@ export function createCloudFsMemoryStoragePort(
         return await response.text();
       }
 
+      /**
+       * Reads a file with a proven-consistent `(content, revision)` pair using `HEAD -> GET -> HEAD`
+       * when Drive9 omits `X-Dat9-Revision` on GET, retrying if a concurrent write modified the file
+       * in flight.
+       */
+      async function readRawWithConsistentRevision(
+        absolutePath: string,
+        displayPath: string,
+        signal?: AbortSignal
+      ): Promise<{
+        readonly content: string;
+        readonly revision: number;
+        readonly updatedAt: number;
+      } | null> {
+        for (let attempt = 0; attempt < MAX_CONSISTENT_READ_ATTEMPTS; attempt += 1) {
+          const headBefore = await headRaw(absolutePath, signal);
+          if (headBefore === null) return null;
+          if (headBefore.isDir) {
+            throw new CloudMemoryHttpError(
+              'invalid_path',
+              `Expected file but found directory: ${displayPath}`
+            );
+          }
+
+          const getResponse = await drive9Fetch(
+            workspaceId,
+            `/v1/fs${encodeRemotePath(absolutePath)}`,
+            { method: 'GET', signal }
+          );
+          if (getResponse.status === 404) return null;
+          await ensureOk(getResponse);
+          const content = await getResponse.text();
+
+          const getRev = parseOptionalIntHeader(getResponse.headers, 'x-dat9-revision');
+          if (getRev !== undefined && getRev >= 1) {
+            return {
+              content,
+              revision: getRev,
+              updatedAt:
+                normalizeMtimeMs(getResponse.headers.get('x-dat9-mtime')) ||
+                headBefore.updatedAt ||
+                now(),
+            };
+          }
+
+          if (headBefore.revision === undefined || headBefore.revision < 1) {
+            throw new CloudMemoryHttpError(
+              'unavailable',
+              `Cloud storage omitted revision metadata for ${displayPath}`
+            );
+          }
+
+          const headAfter = await headRaw(absolutePath, signal);
+          if (headAfter === null) return null;
+          if (headAfter.isDir) {
+            throw new CloudMemoryHttpError(
+              'invalid_path',
+              `Expected file but found directory: ${displayPath}`
+            );
+          }
+          if (headAfter.revision === headBefore.revision) {
+            return {
+              content,
+              revision: headAfter.revision,
+              updatedAt: headAfter.updatedAt || headBefore.updatedAt || now(),
+            };
+          }
+        }
+        throw new CloudMemoryHttpError(
+          'conflict',
+          `File changed concurrently while reading ${displayPath}; retry`
+        );
+      }
+
       async function putRawText(
         absolutePath: string,
         content: string,
@@ -851,6 +1276,11 @@ export function createCloudFsMemoryStoragePort(
         },
         signal?: AbortSignal
       ): Promise<{ readonly revision: number }> {
+        const bytes = UTF8_ENCODER.encode(content);
+        if (bytes.byteLength >= inlineThresholdBytes) {
+          return await uploadMultipartV2(workspaceId, absolutePath, bytes, putOptions, signal);
+        }
+
         const headers: Record<string, string> = {
           'Content-Type': 'text/plain; charset=utf-8',
         };
@@ -869,7 +1299,11 @@ export function createCloudFsMemoryStoragePort(
           body: content,
           signal,
         });
-        await ensureOk(response);
+        if (response.status === 202) {
+          await response.arrayBuffer().catch(() => {});
+          return await uploadMultipartV2(workspaceId, absolutePath, bytes, putOptions, signal);
+        }
+        await ensureOk(response, true);
         const headerRev = parseOptionalIntHeader(response.headers, 'x-dat9-revision');
         const parsedBody = WireWriteResponseSchema.safeParse(
           await response.json().catch(() => null)
@@ -879,20 +1313,42 @@ export function createCloudFsMemoryStoragePort(
         return { revision: Math.max(1, revision) };
       }
 
-      async function readLatestCommitDoc(signal?: AbortSignal): Promise<SnapshotCommitDoc | null> {
-        const entries = await listRawDir(workspaceId, commitsDir, signal);
-        const commitFiles = entries
-          .filter((entry) => !entry.isDir && entry.name.endsWith('.json'))
-          .map((entry) => entry.name)
-          .sort()
-          .reverse();
-        for (const fileName of commitFiles) {
-          const text = await readRawText(`${commitsDir}/${fileName}`, signal);
-          if (!text) continue;
-          const parsed = SnapshotCommitDocSchema.safeParse(JSON.parse(text));
-          if (parsed.success) return parsed.data;
+      async function readHistoryHeadDoc(
+        signal?: AbortSignal
+      ): Promise<{ readonly head: HistoryHeadDoc; readonly revision: number } | null> {
+        const raw = await readRawWithConsistentRevision(headFile, 'HEAD.json', signal);
+        if (!raw) return null;
+        const parsed = HistoryHeadDocSchema.safeParse(
+          (() => {
+            try {
+              return JSON.parse(raw.content);
+            } catch {
+              return null;
+            }
+          })()
+        );
+        if (!parsed.success) {
+          throw new CloudMemoryHttpError('unavailable', 'Corrupt cloud memory history HEAD');
         }
-        return null;
+        return { head: parsed.data, revision: raw.revision };
+      }
+
+      async function readCommitDoc(
+        sha: string,
+        signal?: AbortSignal
+      ): Promise<SnapshotCommitDoc | null> {
+        const text = await readRawText(`${commitsDir}/${sha}.json`, signal);
+        if (!text) return null;
+        const parsed = SnapshotCommitDocSchema.safeParse(
+          (() => {
+            try {
+              return JSON.parse(text);
+            } catch {
+              return null;
+            }
+          })()
+        );
+        return parsed.success ? parsed.data : null;
       }
 
       async function writeBlobImmutable(
@@ -900,22 +1356,18 @@ export function createCloudFsMemoryStoragePort(
         content: string,
         signal?: AbortSignal
       ): Promise<void> {
-        const response = await drive9Fetch(
-          workspaceId,
-          `/v1/fs${encodeRemotePath(`${blobsDir}/${blobHash}`)}`,
-          {
-            method: 'PUT',
-            headers: {
-              'Content-Type': 'text/plain; charset=utf-8',
-              'X-Dat9-Expected-Revision': '0',
-            },
-            body: content,
-            signal,
+        try {
+          await putRawText(`${blobsDir}/${blobHash}`, content, { expectedRevision: 0 }, signal);
+        } catch (error) {
+          // 409 means this content-addressed immutable blob already exists.
+          if (
+            error instanceof CloudMemoryHttpError &&
+            (error.code === 'conflict' || error.code === 'already_exists' || error.status === 409)
+          ) {
+            return;
           }
-        );
-        // 409 means this content-addressed immutable blob already exists.
-        if (response.status === 409) return;
-        await ensureOk(response);
+          throw error;
+        }
       }
 
       async function appendSnapshot(
@@ -926,27 +1378,58 @@ export function createCloudFsMemoryStoragePort(
         },
         signal?: AbortSignal
       ): Promise<void> {
-        const prev = await readLatestCommitDoc(signal);
-        const nextTree: Record<string, string> = { ...(prev?.tree ?? {}) };
-        input.applyTree(nextTree);
-        const ts = now();
-        const sha = generateSnapshotId(ts);
-        const commitDoc: SnapshotCommitDoc = {
-          v: 1,
-          sha,
-          shortSha: sha.slice(0, 16),
-          message: input.message,
-          authorName: HISTORY_AUTHOR_NAME,
-          authorEmail: HISTORY_AUTHOR_EMAIL,
-          timestamp: new Date(ts).toISOString(),
-          touchedPaths: [...input.touchedPaths],
-          tree: nextTree,
-        };
-        await putRawText(
-          `${commitsDir}/${sha}.json`,
-          JSON.stringify(commitDoc),
-          { expectedRevision: 0 },
-          signal
+        for (let attempt = 0; attempt < MAX_HISTORY_CAS_ATTEMPTS; attempt += 1) {
+          const current = await readHistoryHeadDoc(signal);
+          const expectedHeadRevision = current?.revision ?? 0;
+          const nextTree: Record<string, string> = { ...(current?.head.tree ?? {}) };
+          input.applyTree(nextTree);
+          const ts = now();
+          const sha = generateSnapshotId(ts);
+          const commitDoc: SnapshotCommitDoc = {
+            v: 1,
+            sha,
+            ...(current?.head.headSha ? { parentSha: current.head.headSha } : {}),
+            shortSha: sha.slice(0, 16),
+            message: input.message,
+            authorName: HISTORY_AUTHOR_NAME,
+            authorEmail: HISTORY_AUTHOR_EMAIL,
+            timestamp: new Date(ts).toISOString(),
+            touchedPaths: [...input.touchedPaths],
+            tree: nextTree,
+          };
+          await putRawText(
+            `${commitsDir}/${sha}.json`,
+            JSON.stringify(commitDoc),
+            { expectedRevision: 0 },
+            signal
+          );
+          const nextHead: HistoryHeadDoc = {
+            v: 1,
+            headSha: sha,
+            tree: nextTree,
+          };
+          try {
+            await putRawText(
+              headFile,
+              JSON.stringify(nextHead),
+              { expectedRevision: expectedHeadRevision },
+              signal
+            );
+            return;
+          } catch (error) {
+            if (
+              error instanceof CloudMemoryHttpError &&
+              (error.code === 'conflict' || error.code === 'already_exists' || error.status === 409)
+            ) {
+              // Another concurrent writer advanced HEAD.json first; re-read, merge, and retry.
+              continue;
+            }
+            throw error;
+          }
+        }
+        throw new CloudMemoryHttpError(
+          'conflict',
+          'Concurrent cloud memory history updates conflicted; please retry'
         );
       }
 
@@ -1012,38 +1495,17 @@ export function createCloudFsMemoryStoragePort(
           throw new CloudMemoryHttpError('invalid_path', validated.error);
         }
         const abs = remoteFile(validated.path);
-        // Drive9 GET does not return X-Dat9-Revision; pair HEAD + GET in one round-trip
-        // so UI/MCP CAS writes always receive a definite revision >= 1.
-        const [meta, getResponse] = await Promise.all([
-          headRaw(abs, signal),
-          drive9Fetch(workspaceId, `/v1/fs${encodeRemotePath(abs)}`, { method: 'GET', signal }),
-        ]);
-        if (getResponse.status === 404 || meta === null) {
+        const result = await readRawWithConsistentRevision(abs, validated.path, signal);
+        if (!result) {
           throw new CloudMemoryHttpError('not_found', `Memory file not found: ${validated.path}`);
         }
-        await ensureOk(getResponse);
-        if (meta.isDir) {
-          throw new CloudMemoryHttpError(
-            'invalid_path',
-            `Expected file but found directory: ${validated.path}`
-          );
-        }
-        const revision =
-          parseOptionalIntHeader(getResponse.headers, 'x-dat9-revision') ?? meta.revision;
-        if (revision === undefined || revision < 1) {
-          throw new CloudMemoryHttpError(
-            'unavailable',
-            `Cloud storage omitted revision metadata for ${validated.path}`
-          );
-        }
-        const content = await getResponse.text();
         return {
           path: validated.path,
-          content,
-          sizeBytes: UTF8_ENCODER.encode(content).byteLength,
-          revision,
-          updatedAt: meta.updatedAt || now(),
-          sha256: await sha256Hex(content),
+          content: result.content,
+          sizeBytes: UTF8_ENCODER.encode(result.content).byteLength,
+          revision: result.revision,
+          updatedAt: result.updatedAt,
+          sha256: await sha256Hex(result.content),
         };
       }
 
@@ -1348,37 +1810,30 @@ export function createCloudFsMemoryStoragePort(
             MAX_HISTORY_LIMIT,
             Math.max(1, Math.floor(historyOptions?.limit ?? DEFAULT_HISTORY_LIMIT))
           );
-          const entries = await listRawDir(workspaceId, commitsDir, signal);
-          const commitFiles = entries
-            .filter((entry) => !entry.isDir && entry.name.endsWith('.json'))
-            .map((entry) => entry.name)
-            .sort()
-            .reverse();
+          const headState = await readHistoryHeadDoc(signal);
+          if (!headState) return [];
           const commits: MemoryStorageCommit[] = [];
-          for (const fileName of commitFiles) {
-            if (commits.length >= limit) break;
-            const text = await readRawText(`${commitsDir}/${fileName}`, signal);
-            if (!text) continue;
-            const parsed = SnapshotCommitDocSchema.safeParse(
-              (() => {
-                try {
-                  return JSON.parse(text);
-                } catch {
-                  return null;
-                }
-              })()
-            );
-            if (!parsed.success) continue;
-            const doc = parsed.data;
-            if (filterPath && !doc.touchedPaths.includes(filterPath.path)) continue;
-            commits.push({
-              sha: doc.sha,
-              shortSha: doc.shortSha,
-              message: doc.message,
-              authorName: doc.authorName,
-              authorEmail: doc.authorEmail,
-              timestamp: doc.timestamp,
-            });
+          const visited = new Set<string>();
+          let cursorSha: string | undefined = headState.head.headSha;
+          let scanned = 0;
+
+          while (cursorSha && commits.length < limit && scanned < MAX_HISTORY_CHAIN_SCAN) {
+            if (visited.has(cursorSha)) break;
+            visited.add(cursorSha);
+            scanned += 1;
+            const doc = await readCommitDoc(cursorSha, signal);
+            if (!doc) break;
+            if (!filterPath || doc.touchedPaths.includes(filterPath.path)) {
+              commits.push({
+                sha: doc.sha,
+                shortSha: doc.shortSha,
+                message: doc.message,
+                authorName: doc.authorName,
+                authorEmail: doc.authorEmail,
+                timestamp: doc.timestamp,
+              });
+            }
+            cursorSha = doc.parentSha;
           }
           return commits;
         },
@@ -1394,23 +1849,30 @@ export function createCloudFsMemoryStoragePort(
           if (targetPath && !targetPath.ok) {
             throw new CloudMemoryHttpError('invalid_path', targetPath.error);
           }
-          const rawCommit = await readRawText(`${commitsDir}/${sha}.json`, signal);
-          if (!rawCommit) {
+          // Only allow reverting snapshots reachable from the CAS-ordered HEAD chain.
+          const headState = await readHistoryHeadDoc(signal);
+          if (!headState) {
             throw new CloudMemoryHttpError('not_found', `Snapshot not found: ${sha}`);
           }
-          const parsed = SnapshotCommitDocSchema.safeParse(
-            (() => {
-              try {
-                return JSON.parse(rawCommit);
-              } catch {
-                return null;
-              }
-            })()
-          );
-          if (!parsed.success) {
-            throw new CloudMemoryHttpError('unavailable', `Corrupt snapshot metadata: ${sha}`);
+          let snapshot: SnapshotCommitDoc | null = null;
+          const visited = new Set<string>();
+          let cursorSha: string | undefined = headState.head.headSha;
+          let scanned = 0;
+          while (cursorSha && scanned < MAX_HISTORY_CHAIN_SCAN) {
+            if (visited.has(cursorSha)) break;
+            visited.add(cursorSha);
+            scanned += 1;
+            const candidate = await readCommitDoc(cursorSha, signal);
+            if (!candidate) break;
+            if (candidate.sha === sha) {
+              snapshot = candidate;
+              break;
+            }
+            cursorSha = candidate.parentSha;
           }
-          const snapshot = parsed.data;
+          if (!snapshot) {
+            throw new CloudMemoryHttpError('not_found', `Snapshot not found: ${sha}`);
+          }
           const touched: string[] = [];
           const nextTreePatch: Record<string, string | null> = {};
           let restoredFiles = 0;

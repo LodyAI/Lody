@@ -12,7 +12,9 @@ import type {
   MemoryStorageFindOptions,
   MemoryStorageHistoryOptions,
   MemoryStorageMoveOptions,
+  MemoryStorageMoveScopeInput,
   MemoryStorageReadResult,
+  MemoryStorageRepoRef,
   MemoryStorageRevertOptions,
   MemoryStorageRevertResult,
   MemoryStorageSearchHit,
@@ -472,11 +474,17 @@ export interface CloudMemoryRepoBackend {
 export interface CloudMemoryStoragePort {
   getStatus(workspaceId: WorkspaceId, signal?: AbortSignal): Promise<MemoryStorageStatus>;
   ensureProvisioned(workspaceId: WorkspaceId, signal?: AbortSignal): Promise<MemoryStorageStatus>;
-  deleteRepo?(input: MemoryStorageDeleteRepoInput, signal?: AbortSignal): Promise<void>;
-  openRepo(input: {
-    readonly workspaceId: WorkspaceId;
-    readonly memoryId: string;
-  }): CloudMemoryRepoBackend;
+  deleteRepo?(
+    input: MemoryStorageDeleteRepoInput & { readonly workspaceId: WorkspaceId },
+    signal?: AbortSignal
+  ): Promise<void>;
+  moveRepoScope?(
+    input: MemoryStorageMoveScopeInput & { readonly workspaceId: WorkspaceId },
+    signal?: AbortSignal
+  ): Promise<void>;
+  openRepo(
+    input: MemoryStorageRepoRef & { readonly workspaceId: WorkspaceId }
+  ): CloudMemoryRepoBackend;
 }
 
 export interface RuntimeArtifactsPort {

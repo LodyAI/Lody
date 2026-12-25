@@ -1,3 +1,4 @@
+import { resolveMemoryRepoScope } from '@lody/cloud-api';
 import type { CloudMemoryStoragePort, PlatformProvider } from '@lody/platform';
 import { PlatformContext } from '@lody/platform/react';
 import {
@@ -26,7 +27,10 @@ import { useAtomValue, useStore } from 'jotai';
 import { useCallback, useContext, useMemo } from 'react';
 import { userAtom } from '@/atoms';
 import { activeWorkspaceRuntimeAtom, type WorkspaceRuntime } from '@/atoms/runtime';
-import { workspaceContentModeAtom, type WorkspaceContentMode } from '@/atoms/workspace-content-mode';
+import {
+  workspaceContentModeAtom,
+  type WorkspaceContentMode,
+} from '@/atoms/workspace-content-mode';
 import { currentWorkspaceIdAtom, currentWorkspaceSlugAtom } from '@/atoms/workspace-context';
 import { useWorkspaceBotsCatalog } from '@/hooks/use-workspace-bots-catalog';
 import { useWorkspaceCatalog } from '@/hooks/use-workspace-catalog';
@@ -284,8 +288,17 @@ async function executeDirectCloudAction(
   cloudMemory: CloudMemoryStoragePort,
   workspaceId: WorkspaceId,
   payload: MemoryRepoActionPayload,
+  targetRepo: MemoryRepoDoc | null,
   accessibleCloudRepos: readonly MemoryRepoDoc[]
 ): Promise<MachineMemoryRepoResponse | null> {
+  const openCloudRepo = (repo: MemoryRepoDoc) =>
+    cloudMemory.openRepo({
+      workspaceId,
+      memoryId: repo.id,
+      ownerUserId: repo.ownerUserId,
+      scope: resolveMemoryRepoScope(repo),
+    });
+
   try {
     switch (payload.action) {
       case 'cloudStatus':
@@ -295,20 +308,26 @@ async function executeDirectCloudAction(
           cloudStatus: await cloudMemory.getStatus(workspaceId),
         };
       case 'listFiles': {
+        if (!targetRepo)
+          return errorResponse('not_found', `Memory repository not found: ${payload.memoryId}`);
         const prefix = validateMemoryPrefix(payload.prefix);
         if (!prefix.ok) return errorResponse('invalid_path', prefix.error);
-        const backend = cloudMemory.openRepo({ workspaceId, memoryId: payload.memoryId });
+        const backend = openCloudRepo(targetRepo);
         const entries = await backend.list(prefix.prefix || undefined);
         return { type: 'machine/memory-repo', ok: true, entries: [...entries] };
       }
       case 'readFile': {
+        if (!targetRepo)
+          return errorResponse('not_found', `Memory repository not found: ${payload.memoryId}`);
         const validated = validateMemoryRelativePath(payload.path);
         if (!validated.ok) return errorResponse('invalid_path', validated.error);
-        const backend = cloudMemory.openRepo({ workspaceId, memoryId: payload.memoryId });
+        const backend = openCloudRepo(targetRepo);
         const file = await backend.read(validated.path);
         return { type: 'machine/memory-repo', ok: true, file };
       }
       case 'writeFile': {
+        if (!targetRepo)
+          return errorResponse('not_found', `Memory repository not found: ${payload.memoryId}`);
         const validated = validateMemoryRelativePath(payload.path);
         if (!validated.ok) return errorResponse('invalid_path', validated.error);
         if (UTF8_ENCODER.encode(payload.content).byteLength > MEMORY_FILE_MAX_BYTES) {
@@ -317,7 +336,7 @@ async function executeDirectCloudAction(
             `Memory file ${validated.path} exceeds ${MEMORY_FILE_MAX_BYTES} bytes`
           );
         }
-        const backend = cloudMemory.openRepo({ workspaceId, memoryId: payload.memoryId });
+        const backend = openCloudRepo(targetRepo);
         const writeResult = await backend.write(validated.path, payload.content, {
           ...(payload.mode !== undefined ? { mode: payload.mode } : {}),
           ...(payload.expectedRevision !== undefined
@@ -329,6 +348,8 @@ async function executeDirectCloudAction(
         return { type: 'machine/memory-repo', ok: true, writeResult };
       }
       case 'moveFile': {
+        if (!targetRepo)
+          return errorResponse('not_found', `Memory repository not found: ${payload.memoryId}`);
         const from = validateMemoryRelativePath(payload.fromPath);
         if (!from.ok) return errorResponse('invalid_path', from.error);
         const to = validateMemoryRelativePath(payload.toPath);
@@ -339,7 +360,7 @@ async function executeDirectCloudAction(
         if (from.path === to.path) {
           return errorResponse('invalid_path', 'Source and destination paths must differ');
         }
-        const backend = cloudMemory.openRepo({ workspaceId, memoryId: payload.memoryId });
+        const backend = openCloudRepo(targetRepo);
         const writeResult = await backend.move(from.path, to.path, {
           ...(payload.overwrite !== undefined ? { overwrite: payload.overwrite } : {}),
           ...(payload.expectedRevision !== undefined
@@ -349,12 +370,14 @@ async function executeDirectCloudAction(
         return { type: 'machine/memory-repo', ok: true, writeResult };
       }
       case 'deleteFile': {
+        if (!targetRepo)
+          return errorResponse('not_found', `Memory repository not found: ${payload.memoryId}`);
         const validated = validateMemoryRelativePath(payload.path);
         if (!validated.ok) return errorResponse('invalid_path', validated.error);
         if (validated.path === MEMORY_INDEX_FILE) {
           return errorResponse('invalid_path', 'MEMORY.md cannot be deleted');
         }
-        const backend = cloudMemory.openRepo({ workspaceId, memoryId: payload.memoryId });
+        const backend = openCloudRepo(targetRepo);
         const { deleted } = await backend.delete(validated.path, {
           ...(payload.expectedRevision !== undefined
             ? { expectedRevision: payload.expectedRevision }
@@ -363,9 +386,11 @@ async function executeDirectCloudAction(
         return { type: 'machine/memory-repo', ok: true, deleted };
       }
       case 'search': {
+        if (!targetRepo)
+          return errorResponse('not_found', `Memory repository not found: ${payload.memoryId}`);
         const prefix = validateMemoryPrefix(payload.prefix);
         if (!prefix.ok) return errorResponse('invalid_path', prefix.error);
-        const backend = cloudMemory.openRepo({ workspaceId, memoryId: payload.memoryId });
+        const backend = openCloudRepo(targetRepo);
         const hits = await backend.search({
           query: payload.query,
           ...(prefix.prefix ? { prefix: prefix.prefix } : {}),
@@ -380,7 +405,7 @@ async function executeDirectCloudAction(
         const hits: NonNullable<MachineMemoryRepoResponse['hits']> = [];
         for (const repo of accessibleCloudRepos) {
           try {
-            const backend = cloudMemory.openRepo({ workspaceId, memoryId: repo.id });
+            const backend = openCloudRepo(repo);
             const repoHits = await backend.search({ query, limit });
             for (const hit of repoHits) {
               hits.push({ ...hit, memoryId: repo.id });
@@ -399,10 +424,12 @@ async function executeDirectCloudAction(
         return { type: 'machine/memory-repo', ok: true, hits: hits.slice(0, limit) };
       }
       case 'listHistory': {
+        if (!targetRepo)
+          return errorResponse('not_found', `Memory repository not found: ${payload.memoryId}`);
         const relPath =
           payload.path !== undefined ? validateMemoryRelativePath(payload.path) : null;
         if (relPath && !relPath.ok) return errorResponse('invalid_path', relPath.error);
-        const backend = cloudMemory.openRepo({ workspaceId, memoryId: payload.memoryId });
+        const backend = openCloudRepo(targetRepo);
         if (typeof backend.listHistory !== 'function') {
           return { type: 'machine/memory-repo', ok: true, commits: [] };
         }
@@ -413,13 +440,15 @@ async function executeDirectCloudAction(
         return { type: 'machine/memory-repo', ok: true, commits: [...commits] };
       }
       case 'revertCommit': {
+        if (!targetRepo)
+          return errorResponse('not_found', `Memory repository not found: ${payload.memoryId}`);
         if (!MEMORY_REPO_COMMIT_ID_PATTERN.test(payload.sha)) {
           return errorResponse('invalid_path', `Invalid commit identifier: ${payload.sha}`);
         }
         const relPath =
           payload.path !== undefined ? validateMemoryRelativePath(payload.path) : null;
         if (relPath && !relPath.ok) return errorResponse('invalid_path', relPath.error);
-        const backend = cloudMemory.openRepo({ workspaceId, memoryId: payload.memoryId });
+        const backend = openCloudRepo(targetRepo);
         if (typeof backend.revertCommit !== 'function') {
           return unavailableResponse('Snapshot restore is not supported by this cloud backend.');
         }
@@ -485,7 +514,9 @@ export function useMemoryRepoActions() {
       machineId: MachineId | null,
       payload: MemoryRepoActionPayload
     ): Promise<MachineMemoryRepoResponse> => {
-      const workspaceId = (currentWorkspaceId ?? runtime?.workspaceId ?? null) as WorkspaceId | null;
+      const workspaceId = (currentWorkspaceId ??
+        runtime?.workspaceId ??
+        null) as WorkspaceId | null;
       if (!workspaceId) {
         return unavailableResponse('Workspace runtime is unavailable.');
       }
@@ -493,8 +524,7 @@ export function useMemoryRepoActions() {
         return unavailableResponse('Workspace runtime is switching.');
       }
 
-      const targetRepo =
-        'memoryId' in payload ? (reposById.get(payload.memoryId) ?? null) : null;
+      const targetRepo = 'memoryId' in payload ? (reposById.get(payload.memoryId) ?? null) : null;
       const targetsCloud =
         payload.action === 'cloudStatus' ||
         (payload.action === 'createRepo' && payload.storageKind === 'cloud') ||
@@ -525,6 +555,7 @@ export function useMemoryRepoActions() {
           cloudMemoryPort,
           workspaceId,
           payload,
+          targetRepo,
           accessibleCloudRepos
         );
         if (directResult !== null) {
@@ -555,7 +586,8 @@ export function useMemoryRepoActions() {
       canUseDirectCloud,
       cloudAdmission,
       request,
-      getCloudStatus: (machineId: MachineId | null) => request(machineId, { action: 'cloudStatus' }),
+      getCloudStatus: (machineId: MachineId | null) =>
+        request(machineId, { action: 'cloudStatus' }),
       createRepo: (machineId: MachineId, input: ActionInput<'createRepo'>) =>
         request(machineId, { action: 'createRepo', ...input }),
       updateRepo: (machineId: MachineId, input: ActionInput<'updateRepo'>) =>

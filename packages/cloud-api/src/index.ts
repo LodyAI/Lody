@@ -89,9 +89,12 @@ export type * from './cloud-machines';
 export {
   CLOUDFS_API_PREFIX,
   CloudMemoryHttpError,
+  buildCloudMemoryContentPrefix,
+  buildCloudMemoryHistoryPrefix,
   cloudFsPaths,
   createCloudFsControlHttpClient,
   createCloudFsMemoryStoragePort,
+  resolveMemoryRepoScope,
 } from './memory-storage';
 export type * from './memory-storage';
 import type {

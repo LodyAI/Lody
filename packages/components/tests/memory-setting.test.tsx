@@ -1569,6 +1569,7 @@ it('browses, edits, and views snapshot history on cloud memory repos without any
   let soulContent = '# Cloud Soul\n';
   let soulRev = 2;
   const directCalls: string[] = [];
+  const openedRefs: Array<{ ownerUserId: string; scope: string; memoryId: string }> = [];
   const cloudMemoryPort: CloudMemoryStoragePort = {
     async getStatus() {
       directCalls.push('status');
@@ -1577,7 +1578,12 @@ it('browses, edits, and views snapshot history on cloud memory repos without any
     async ensureProvisioned() {
       return { available: true, provisioned: true };
     },
-    openRepo() {
+    openRepo(ref) {
+      openedRefs.push({
+        ownerUserId: ref.ownerUserId,
+        scope: ref.scope,
+        memoryId: ref.memoryId,
+      });
       return {
         async stat(filePath) {
           return {
@@ -1727,6 +1733,11 @@ it('browses, edits, and views snapshot history on cloud memory repos without any
 
   expect(directCalls).toContain('list');
   expect(directCalls).toContain('read:SOUL.md');
+  expect(openedRefs).toContainEqual({
+    ownerUserId: 'user-1',
+    scope: 'private',
+    memoryId: 'cloud-notes',
+  });
   expect(document.body.textContent).toContain('Cloud Soul');
   expect(mocks.requestMemoryRepo).not.toHaveBeenCalled();
 
