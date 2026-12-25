@@ -7236,7 +7236,6 @@
   "home.now.next": "Worth continuing",
   "home.now.waiting": "Needs your reply",
   "home.now.ciFailed": "CI failed{{pr}}",
-  "home.now.awaitingMerge": "Awaiting merge{{pr}}",
   "home.now.draft": "Draft{{pr}}",
   "home.now.readyToMerge": "Ready to merge{{pr}}",
   "home.now.openPr": "In review{{pr}}",

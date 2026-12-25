@@ -6958,7 +6958,6 @@
   "home.now.next": "Стоит продолжить",
   "home.now.waiting": "Ждёт вашего ответа",
   "home.now.ciFailed": "Ошибка CI{{pr}}",
-  "home.now.awaitingMerge": "Ожидает слияния{{pr}}",
   "home.now.draft": "Черновик{{pr}}",
   "home.now.readyToMerge": "Готов к слиянию{{pr}}",
   "home.now.openPr": "На ревью{{pr}}",
