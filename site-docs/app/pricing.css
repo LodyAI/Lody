@@ -208,32 +208,46 @@
   overflow-x: auto;
 }
 .pricing-feature-table {
+  width: 100%;
+  border-collapse: separate;
+  border-spacing: 0;
+  table-layout: fixed;
   font-size: 14px;
   line-height: 1.55;
 }
-.pricing-feature-table-head,
-.pricing-feature-row {
-  display: grid;
-  grid-template-columns: minmax(0, 1.72fr) repeat(3, minmax(0, 1fr));
-  align-items: center;
-  border-bottom: 1px solid var(--page-rule);
+.pricing-feature-col-name {
+  width: 36.4%;
+}
+.pricing-feature-col-plan {
+  width: 21.2%;
 }
 .pricing-feature-table-cell {
   padding: 16px;
   overflow-wrap: anywhere;
+  border-bottom: 1px solid var(--page-rule);
+  vertical-align: middle;
 }
-.pricing-feature-table-head,
-.pricing-feature-section-title {
+th.pricing-feature-name {
+  text-align: left;
+  font-weight: 400;
+}
+.pricing-feature-table-head th {
   font-size: 16px;
   font-weight: 550;
+  background: var(--control-fill);
+}
+.pricing-feature-table-head th:first-child {
+  border-top-left-radius: 12px;
+}
+.pricing-feature-table-head th:last-child {
+  border-top-right-radius: 12px;
 }
 .pricing-feature-section-title {
+  text-align: left;
+  font-size: 16px;
+  font-weight: 550;
   padding: 36px 16px 13px;
   border-bottom: 1px solid var(--page-rule);
-}
-.pricing-feature-table-head {
-  background: var(--control-fill);
-  border-radius: 12px 12px 0 0;
 }
 .pricing-feature-plan,
 .pricing-feature-value {
@@ -332,12 +346,14 @@
     font-size: 12px;
     line-height: 1.45;
   }
-  .pricing-feature-table-head {
+  .pricing-feature-table-head th {
     font-size: 12px;
   }
-  .pricing-feature-table-head,
-  .pricing-feature-row {
-    grid-template-columns: 1.6fr 1fr 1fr 1.25fr;
+  .pricing-feature-col-name {
+    width: 33%;
+  }
+  .pricing-feature-col-plan {
+    width: 22.33%;
   }
   .pricing-feature-table-cell {
     padding: 12px 4px;

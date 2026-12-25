@@ -103,6 +103,52 @@ await test('deriveLandingAttribution classifies organic search, AI referrals, UT
       entry_locale: 'en',
       traffic_channel: 'ai_referral',
       referrer_host: 'chatgpt.com',
+      ai_engine: 'chatgpt',
+    }
+  );
+
+  // ChatGPT Search appends ?utm_source=chatgpt.com; it must still classify as ai_referral, not generic utm.
+  assert.deepEqual(
+    deriveLandingAttribution({
+      href: 'https://lody.ai/blog/guides/switch-claude-code-codex-antigravity/?utm_source=chatgpt.com',
+      referrer: 'https://chatgpt.com/',
+    }),
+    {
+      entry_page: '/blog/guides/switch-claude-code-codex-antigravity/',
+      entry_locale: 'en',
+      traffic_channel: 'ai_referral',
+      referrer_host: 'chatgpt.com',
+      ai_engine: 'chatgpt',
+      utm_source: 'chatgpt.com',
+    }
+  );
+
+  // Mobile AI apps often strip document.referrer while keeping utm_source.
+  assert.deepEqual(
+    deriveLandingAttribution({
+      href: 'https://lody.ai/docs/quickstart/?utm_source=perplexity',
+    }),
+    {
+      entry_page: '/docs/quickstart/',
+      entry_locale: 'en',
+      traffic_channel: 'ai_referral',
+      referrer_host: '(none)',
+      ai_engine: 'perplexity',
+      utm_source: 'perplexity',
+    }
+  );
+
+  assert.deepEqual(
+    deriveLandingAttribution({
+      href: 'https://lody.ai/docs/mobile/',
+      referrer: 'https://grok.com/',
+    }),
+    {
+      entry_page: '/docs/mobile/',
+      entry_locale: 'en',
+      traffic_channel: 'ai_referral',
+      referrer_host: 'grok.com',
+      ai_engine: 'grok',
     }
   );
 
