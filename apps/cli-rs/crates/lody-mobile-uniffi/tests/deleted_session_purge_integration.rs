@@ -952,3 +952,1115 @@ async fn partly_purged_conversation_finishes_remaining_rooms_on_next_start() {
     );
     runtime.stop().await.expect("stop runtime");
 }
+
+mod delete_permission_tests {
+    use super::*;
+    use lody_client::ClientCommand;
+    use lody_client::e2ee::{
+        DesktopEncryptedMachineSharing, DesktopEncryptedWorkspaceState, VerifiedWorkspaceRole,
+    };
+    use lody_core::{
+        AuthAndAccessPort, LodyControlBackend, StreamsTokenPort, VisibleLocalProjectRecord,
+        VisibleMachineRecord, WorkspaceVisibilityFacts, WorkspaceVisibilityPort,
+    };
+    use lody_ports::{
+        CapabilitySet, MachineAccessCheck, MachineAccessDecision, PlatformCapability,
+        StreamsSyncToken, UserId,
+    };
+    use std::collections::{HashMap, VecDeque};
+
+    struct PermBackend {
+        profile: lody_core::ServerProfile,
+        user_id: Option<String>,
+        visibility: Option<WorkspaceVisibilityFacts>,
+    }
+
+    impl PermBackend {
+        fn cloud(user_id: Option<&str>, visibility: Option<WorkspaceVisibilityFacts>) -> Self {
+            let mut profile = test_profile("inst-perm-cloud", None);
+            profile.discovery.capabilities.features =
+                CapabilitySet::new([PlatformCapability::CloudSync]);
+            Self {
+                profile,
+                user_id: user_id.map(ToOwned::to_owned),
+                visibility,
+            }
+        }
+
+        fn local_only(user_id: Option<&str>) -> Self {
+            Self {
+                profile: test_profile("inst-perm-local", None),
+                user_id: user_id.map(ToOwned::to_owned),
+                visibility: None,
+            }
+        }
+    }
+
+    #[async_trait]
+    impl AuthAndAccessPort for PermBackend {
+        async fn verify_machine_access(
+            &self,
+            _check: &MachineAccessCheck,
+        ) -> PortResult<MachineAccessDecision> {
+            Ok(MachineAccessDecision::Allowed)
+        }
+
+        async fn register_machine(
+            &self,
+            _workspace_id: &WorkspaceId,
+            _machine_id: &MachineId,
+        ) -> PortResult<()> {
+            Ok(())
+        }
+
+        async fn current_user_id(&self) -> PortResult<Option<UserId>> {
+            Ok(self.user_id.clone().map(UserId))
+        }
+    }
+
+    #[async_trait]
+    impl StreamsTokenPort for PermBackend {
+        async fn mint_streams_sync_token(
+            &self,
+            _workspace_id: &WorkspaceId,
+        ) -> PortResult<StreamsSyncToken> {
+            Err(PortError::capability_unavailable("streams_tokens"))
+        }
+    }
+
+    #[async_trait]
+    impl WorkspaceVisibilityPort for PermBackend {
+        async fn fetch_workspace_visibility(
+            &self,
+            _workspace_id: &WorkspaceId,
+        ) -> PortResult<WorkspaceVisibilityFacts> {
+            self.visibility
+                .clone()
+                .ok_or_else(|| PortError::capability_unavailable("workspace_visibility"))
+        }
+    }
+
+    impl LodyControlBackend for PermBackend {
+        fn profile(&self) -> &lody_core::ServerProfile {
+            &self.profile
+        }
+        fn auth_and_access(&self) -> &dyn AuthAndAccessPort {
+            self
+        }
+        fn streams_tokens(&self) -> &dyn StreamsTokenPort {
+            self
+        }
+        fn workspace_visibility(&self) -> Option<&dyn WorkspaceVisibilityPort> {
+            self.visibility
+                .is_some()
+                .then_some(self as &dyn WorkspaceVisibilityPort)
+        }
+    }
+
+    struct ConfigurableE2eeEngine {
+        modes: Mutex<BTreeMap<WorkspaceId, WorkspaceSecurityMode>>,
+        states: Mutex<BTreeMap<WorkspaceId, E2eeStateV2>>,
+        role_sequence: Mutex<VecDeque<Option<VerifiedWorkspaceRole>>>,
+        sticky_role: Mutex<Option<VerifiedWorkspaceRole>>,
+        workspace_state: Mutex<DesktopEncryptedWorkspaceState>,
+        machine_views: Mutex<HashMap<String, DesktopEncryptedMachineSharing>>,
+    }
+
+    impl ConfigurableE2eeEngine {
+        fn encrypted(
+            ws: &WorkspaceId,
+            role: Option<VerifiedWorkspaceRole>,
+            membership_id: &str,
+        ) -> Self {
+            let mut modes = BTreeMap::new();
+            modes.insert(
+                ws.clone(),
+                WorkspaceSecurityMode::Encrypted {
+                    genesis_hash: "aa".repeat(32),
+                },
+            );
+            let mut states = BTreeMap::new();
+            states.insert(ws.clone(), unlocked_state(ws));
+            Self {
+                modes: Mutex::new(modes),
+                states: Mutex::new(states),
+                role_sequence: Mutex::new(VecDeque::new()),
+                sticky_role: Mutex::new(role),
+                workspace_state: Mutex::new(DesktopEncryptedWorkspaceState {
+                    membership_id: Some(membership_id.to_owned()),
+                    may_write: true,
+                    upgrade_required: false,
+                    ledger_head_hex: Some("bb".repeat(32)),
+                }),
+                machine_views: Mutex::new(HashMap::new()),
+            }
+        }
+
+        fn set_role(&self, role: Option<VerifiedWorkspaceRole>) {
+            *self.sticky_role.lock().expect("lock") = role;
+            self.role_sequence.lock().expect("lock").clear();
+        }
+
+        fn set_role_sequence(&self, seq: Vec<Option<VerifiedWorkspaceRole>>) {
+            *self.role_sequence.lock().expect("lock") = seq.into();
+        }
+
+        fn set_state(&self, ws: &WorkspaceId, state: E2eeStateV2) {
+            self.states.lock().expect("lock").insert(ws.clone(), state);
+        }
+
+        fn set_machine_view(&self, view: DesktopEncryptedMachineSharing) {
+            self.machine_views
+                .lock()
+                .expect("lock")
+                .insert(view.machine_id.clone(), view);
+        }
+    }
+
+    #[async_trait]
+    impl ClientE2eeEngine for ConfigurableE2eeEngine {
+        fn engine_mode_name(&self) -> &'static str {
+            "loro_e2ee"
+        }
+
+        fn pinned_mode(&self, workspace_id: &WorkspaceId) -> Option<WorkspaceSecurityMode> {
+            self.modes.lock().expect("lock").get(workspace_id).cloned()
+        }
+
+        fn verify_and_pin_mode(
+            &self,
+            workspace_id: &WorkspaceId,
+            mode: &WorkspaceSecurityMode,
+        ) -> PortResult<()> {
+            self.modes
+                .lock()
+                .expect("lock")
+                .insert(workspace_id.clone(), mode.clone());
+            Ok(())
+        }
+
+        async fn state_v2(&self, workspace_id: &WorkspaceId) -> PortResult<Option<E2eeStateV2>> {
+            Ok(self.states.lock().expect("lock").get(workspace_id).cloned())
+        }
+
+        async fn open_inbound_bytes(
+            &self,
+            workspace_id: &WorkspaceId,
+            bytes: &[u8],
+        ) -> PortResult<Vec<u8>> {
+            match self.states.lock().expect("lock").get(workspace_id) {
+                Some(E2eeStateV2::Unlocked { .. }) => Ok(bytes.to_vec()),
+                _ => Err(PortError::new(
+                    PortErrorKind::Forbidden,
+                    "e2ee_workspace_locked",
+                )),
+            }
+        }
+
+        async fn seal_outbound_bytes(
+            &self,
+            workspace_id: &WorkspaceId,
+            bytes: &[u8],
+        ) -> PortResult<Vec<u8>> {
+            self.open_inbound_bytes(workspace_id, bytes).await
+        }
+
+        async fn execute_s5_rpc(&self, method: &str, _params: Value) -> PortResult<Value> {
+            if method == "lodyInternal/roostWriterOwner" {
+                return Ok(json!({ "ownerB64": STANDARD.encode([0x22u8; 32]) }));
+            }
+            Err(PortError::capability_unavailable(method))
+        }
+
+        async fn desktop_encrypted_workspace_state(
+            &self,
+            _workspace_id: &WorkspaceId,
+        ) -> PortResult<DesktopEncryptedWorkspaceState> {
+            Ok(self.workspace_state.lock().expect("lock").clone())
+        }
+
+        async fn desktop_read_machine_sharing_cached(
+            &self,
+            _workspace_id: &WorkspaceId,
+            machine_id: &str,
+        ) -> PortResult<DesktopEncryptedMachineSharing> {
+            Ok(self
+                .machine_views
+                .lock()
+                .expect("lock")
+                .get(machine_id)
+                .cloned()
+                .unwrap_or_else(|| DesktopEncryptedMachineSharing {
+                    machine_id: machine_id.to_owned(),
+                    owner_membership_id: "other-member".to_owned(),
+                    shared_with_team: false,
+                    projects: Vec::new(),
+                    sessions: Vec::new(),
+                    denied_reason: None,
+                    removed: false,
+                    unavailable: false,
+                }))
+        }
+
+        async fn verified_encrypted_member_role(
+            &self,
+            _workspace_id: &WorkspaceId,
+        ) -> Option<VerifiedWorkspaceRole> {
+            if let Some(next) = self.role_sequence.lock().expect("lock").pop_front() {
+                return next;
+            }
+            *self.sticky_role.lock().expect("lock")
+        }
+    }
+
+    async fn seed_meta_session(
+        ns: &Namespace,
+        sid: &str,
+        user_id: Option<&str>,
+        parent_session_id: Option<&str>,
+        machine_id: &str,
+        local_project_id: Option<&str>,
+        status: &str,
+    ) {
+        let doc_id = session_doc_id(&SessionId(sid.to_owned()));
+        let mut ops = vec![
+            FlockOp::Put {
+                key: flock_key(&["e", &doc_id]),
+                value: wire_val(&json!(true)),
+            },
+            set_doc_meta_field(&doc_id, "title", wire_val(&json!(format!("Title {sid}")))),
+            set_doc_meta_field(&doc_id, "machineId", wire_val(&json!(machine_id))),
+            set_doc_meta_field(&doc_id, "status", wire_val(&json!({ "type": status }))),
+        ];
+        if let Some(uid) = user_id {
+            ops.push(set_doc_meta_field(&doc_id, "userId", wire_val(&json!(uid))));
+        }
+        if let Some(parent) = parent_session_id {
+            ops.push(set_doc_meta_field(
+                &doc_id,
+                "parentSessionId",
+                wire_val(&json!(parent)),
+            ));
+        }
+        if let Some(pid) = local_project_id {
+            ops.push(set_doc_meta_field(
+                &doc_id,
+                "project",
+                wire_val(&json!({ "kind": "local", "localProjectId": pid })),
+            ));
+        }
+        ns.meta().batch(ops, None).await.expect("seed meta session");
+    }
+
+    async fn is_meta_doc_deleted(ns: &Namespace, sid: &str) -> bool {
+        let doc_id = session_doc_id(&SessionId(sid.to_owned()));
+        let meta = ns
+            .meta()
+            .read(ReadMode::LocalOnly)
+            .await
+            .expect("read meta");
+        meta.docs
+            .get(&doc_id)
+            .expect("session doc entry must exist in meta")
+            .deleted
+    }
+
+    #[tokio::test]
+    async fn delete_session_refuses_member_deleting_another_users_conversation() {
+        let dir = make_temp_dir("delete-perm-member-other");
+        let engine = RepoEngine::open_dir(&dir).expect("open real RepoEngine");
+        let repo_client = engine.connect_in_process(ClientOptions::default());
+        let ws = WorkspaceId("ws-cloud-perm".to_string());
+        let ns = repo_client.namespace(ws.0.clone(), NamespaceConfig::default());
+        seed_meta_session(
+            &ns,
+            "s-other-owner",
+            Some("user-bob"),
+            None,
+            "m-shared",
+            None,
+            "idle",
+        )
+        .await;
+
+        let backend = Arc::new(PermBackend::cloud(
+            Some("user-alice"),
+            Some(WorkspaceVisibilityFacts {
+                machines: vec![VisibleMachineRecord {
+                    machine_id: "m-shared".to_string(),
+                    owner_user_id: "user-alice".to_string(),
+                    shared_with_team: true,
+                    updated_at: 1,
+                }],
+                local_projects: Vec::new(),
+                session_access: Vec::new(),
+            }),
+        ));
+        let e2ee = Arc::new(PlaintextE2eeEngine::new([0x11u8; 32]));
+        e2ee.set_plaintext(&ws);
+        let runtime = Arc::new(LodyClientRuntime::new(
+            repo_client.clone(),
+            backend.clone(),
+            Arc::new(RpcHostBridge {
+                rpc: Arc::new(NoopRpcPort),
+            }),
+            e2ee,
+            Arc::new(VirtualClock::new(1_700_000_000_000)),
+        ));
+        runtime
+            .start(ClientStartConfig {
+                server_profile: backend.profile.clone(),
+                base_data_dir: dir.to_path_buf(),
+                initial_workspace_id: None,
+                read_only_offline: false,
+            })
+            .await
+            .expect("start runtime");
+        attach_workspace(&runtime, &ws).await;
+
+        let err = runtime
+            .runtime_call(
+                Some(&ws),
+                "deleteSession",
+                json!({ "workspaceId": ws.0, "sessionId": "s-other-owner" }),
+            )
+            .await
+            .expect_err("plain member must not permanently delete another member's conversation");
+        assert_eq!(err.kind, PortErrorKind::Forbidden);
+        assert_eq!(err.message, "session_delete_denied");
+        assert!(!is_meta_doc_deleted(&ns, "s-other-owner").await);
+
+        runtime.stop().await.expect("stop runtime");
+    }
+
+    #[tokio::test]
+    async fn delete_session_encrypted_workspace_permission_matrix() {
+        let dir = make_temp_dir("delete-perm-e2ee-matrix");
+        let protector: Arc<dyn ContentProtector> = Arc::new(LodyKeyringProtector::new());
+        let at_rest_keys = AtRestKeyRing::new();
+        let at_rest_ring = Arc::clone(&at_rest_keys);
+        let migration_provider: Arc<dyn AtRestKeyProvider> = Arc::new(move |namespace: &str| {
+            Ok(at_rest_ring
+                .key_for(namespace)
+                .map(AtRestKey::from_zeroizing))
+        });
+        let engine = RepoEngine::open_dir_with_at_rest_migration_keys(
+            &dir,
+            OpenDirOptions {
+                lock_directory: true,
+                protector: Some(protector),
+                default_streams_url: None,
+            },
+            migration_provider,
+        )
+        .expect("open encrypted RepoEngine");
+        let repo_client = engine.connect_in_process(ClientOptions::default());
+        let ws = WorkspaceId("ws-e2ee-matrix".to_string());
+        let ns = repo_client.namespace(ws.0.clone(), encrypted_ns_config(&ws));
+
+        // Seed machine-m-shared in Meta so shared machine views are usable.
+        ns.meta()
+            .batch(
+                vec![FlockOp::Put {
+                    key: flock_key(&["e", "machine-m-ok"]),
+                    value: wire_val(&json!(true)),
+                }],
+                None,
+            )
+            .await
+            .expect("seed machine in meta");
+
+        let e2ee = Arc::new(ConfigurableE2eeEngine::encrypted(
+            &ws,
+            Some(VerifiedWorkspaceRole::Member),
+            "member-alice",
+        ));
+        e2ee.set_machine_view(DesktopEncryptedMachineSharing {
+            machine_id: "m-ok".to_owned(),
+            owner_membership_id: "member-alice".to_owned(),
+            shared_with_team: false,
+            projects: Vec::new(),
+            sessions: Vec::new(),
+            denied_reason: None,
+            removed: false,
+            unavailable: false,
+        });
+        e2ee.set_machine_view(DesktopEncryptedMachineSharing {
+            machine_id: "m-no".to_owned(),
+            owner_membership_id: "member-bob".to_owned(),
+            shared_with_team: false,
+            projects: Vec::new(),
+            sessions: Vec::new(),
+            denied_reason: None,
+            removed: false,
+            unavailable: false,
+        });
+
+        let backend = Arc::new(PermBackend::cloud(Some("user-alice"), None));
+        let runtime = Arc::new(LodyClientRuntime::new(
+            repo_client.clone(),
+            backend.clone(),
+            Arc::new(RpcHostBridge {
+                rpc: Arc::new(NoopRpcPort),
+            }),
+            e2ee.clone(),
+            Arc::new(VirtualClock::new(1_700_000_000_000)),
+        ));
+        runtime
+            .start(ClientStartConfig {
+                server_profile: backend.profile.clone(),
+                base_data_dir: dir.to_path_buf(),
+                initial_workspace_id: None,
+                read_only_offline: false,
+            })
+            .await
+            .expect("start runtime");
+        attach_workspace(&runtime, &ws).await;
+
+        let roles = [
+            ("owner", Some(VerifiedWorkspaceRole::Owner)),
+            ("admin", Some(VerifiedWorkspaceRole::Admin)),
+            ("member", Some(VerifiedWorkspaceRole::Member)),
+            ("unknown", None),
+        ];
+        let owners = [
+            ("self", Some("user-alice")),
+            ("other", Some("user-bob")),
+            ("none", None),
+        ];
+        let accesses = [("access", "m-ok", true), ("noaccess", "m-no", false)];
+        let kinds = [("main", false), ("tab", true)];
+
+        for (role_label, role) in roles {
+            e2ee.set_role(role);
+            for (owner_label, owner_uid) in owners {
+                for (access_label, machine_id, has_access) in accesses {
+                    for (kind_label, is_tab) in kinds {
+                        let case =
+                            format!("{role_label}-{owner_label}-{access_label}-{kind_label}");
+                        let target_sid = if is_tab {
+                            let parent_sid = format!("p-{case}");
+                            let tab_sid = format!("t-{case}");
+                            // Tab's own userId is deliberately inverted to prove tab follows parent!
+                            let tab_own_uid = if owner_uid == Some("user-alice") {
+                                Some("user-bob")
+                            } else {
+                                Some("user-alice")
+                            };
+                            seed_meta_session(
+                                &ns,
+                                &parent_sid,
+                                owner_uid,
+                                None,
+                                machine_id,
+                                None,
+                                "idle",
+                            )
+                            .await;
+                            seed_meta_session(
+                                &ns,
+                                &tab_sid,
+                                tab_own_uid,
+                                Some(&parent_sid),
+                                machine_id,
+                                None,
+                                "idle",
+                            )
+                            .await;
+                            tab_sid
+                        } else {
+                            let main_sid = format!("m-{case}");
+                            seed_meta_session(
+                                &ns, &main_sid, owner_uid, None, machine_id, None, "idle",
+                            )
+                            .await;
+                            main_sid
+                        };
+
+                        let expected_allowed = role.is_some_and(VerifiedWorkspaceRole::is_admin)
+                            || (owner_uid == Some("user-alice") && has_access);
+
+                        let res = runtime
+                            .runtime_call(
+                                Some(&ws),
+                                "deleteSession",
+                                json!({ "workspaceId": ws.0, "sessionId": target_sid }),
+                            )
+                            .await;
+
+                        if expected_allowed {
+                            assert!(res.is_ok(), "case {case} expected allow, got {res:?}");
+                            assert!(
+                                is_meta_doc_deleted(&ns, &target_sid).await,
+                                "case {case}: Meta mark must be deleted=true"
+                            );
+                        } else {
+                            let err = res.expect_err(&format!("case {case} must be denied"));
+                            assert_eq!(err.kind, PortErrorKind::Forbidden, "case {case}");
+                            assert_eq!(err.message, "session_delete_denied", "case {case}");
+                            assert!(
+                                !is_meta_doc_deleted(&ns, &target_sid).await,
+                                "case {case}: Meta mark must remain deleted=false"
+                            );
+                        }
+                    }
+                }
+            }
+        }
+
+        // Verify locked / halted E2EE state treats role as unknown / refuses deletion even for Owner.
+        e2ee.set_role(Some(VerifiedWorkspaceRole::Owner));
+        seed_meta_session(
+            &ns,
+            "s-locked",
+            Some("user-bob"),
+            None,
+            "m-no",
+            None,
+            "idle",
+        )
+        .await;
+        e2ee.set_state(
+            &ws,
+            E2eeStateV2::UpgradeRequired {
+                workspace_id: ws.clone(),
+                upgrade_required: "v99".to_owned(),
+            },
+        );
+        let halted_err = runtime
+            .runtime_call(
+                Some(&ws),
+                "deleteSession",
+                json!({ "workspaceId": ws.0, "sessionId": "s-locked" }),
+            )
+            .await
+            .expect_err("halted encrypted workspace must refuse deletion");
+        assert_eq!(halted_err.kind, PortErrorKind::Forbidden);
+        assert_eq!(halted_err.message, "e2ee_upgrade_required");
+        assert!(!is_meta_doc_deleted(&ns, "s-locked").await);
+
+        runtime.stop().await.expect("stop runtime");
+    }
+
+    #[tokio::test]
+    async fn delete_session_ordinary_cloud_workspace_permission_matrix() {
+        let dir = make_temp_dir("delete-perm-ordinary-matrix");
+        let engine = RepoEngine::open_dir(&dir).expect("open real RepoEngine");
+        let repo_client = engine.connect_in_process(ClientOptions::default());
+        let ws = WorkspaceId("ws-ordinary-matrix".to_string());
+        let ns = repo_client.namespace(ws.0.clone(), NamespaceConfig::default());
+
+        let backend = Arc::new(PermBackend::cloud(
+            Some("user-alice"),
+            Some(WorkspaceVisibilityFacts {
+                machines: vec![VisibleMachineRecord {
+                    machine_id: "m-shared".to_string(),
+                    owner_user_id: "user-bob".to_string(),
+                    shared_with_team: true,
+                    updated_at: 1,
+                }],
+                local_projects: vec![VisibleLocalProjectRecord {
+                    machine_id: "m-shared".to_string(),
+                    local_project_id: "proj-ok".to_string(),
+                }],
+                session_access: Vec::new(),
+            }),
+        ));
+        let e2ee = Arc::new(PlaintextE2eeEngine::new([0x11u8; 32]));
+        e2ee.set_plaintext(&ws);
+        let runtime = Arc::new(LodyClientRuntime::new(
+            repo_client.clone(),
+            backend.clone(),
+            Arc::new(RpcHostBridge {
+                rpc: Arc::new(NoopRpcPort),
+            }),
+            e2ee,
+            Arc::new(VirtualClock::new(1_700_000_000_000)),
+        ));
+        runtime
+            .start(ClientStartConfig {
+                server_profile: backend.profile.clone(),
+                base_data_dir: dir.to_path_buf(),
+                initial_workspace_id: None,
+                read_only_offline: false,
+            })
+            .await
+            .expect("start runtime");
+        attach_workspace(&runtime, &ws).await;
+
+        // 1. Self-owned + project access -> allowed.
+        seed_meta_session(
+            &ns,
+            "s-self-ok",
+            Some("user-alice"),
+            None,
+            "m-shared",
+            Some("proj-ok"),
+            "idle",
+        )
+        .await;
+        runtime
+            .runtime_call(
+                Some(&ws),
+                "deleteSession",
+                json!({ "workspaceId": ws.0, "sessionId": "s-self-ok" }),
+            )
+            .await
+            .expect("self + computer/project access must be allowed");
+        assert!(is_meta_doc_deleted(&ns, "s-self-ok").await);
+
+        // 2. Self-owned + NO project access -> refused.
+        seed_meta_session(
+            &ns,
+            "s-self-noproj",
+            Some("user-alice"),
+            None,
+            "m-shared",
+            Some("proj-denied"),
+            "idle",
+        )
+        .await;
+        let err = runtime
+            .runtime_call(
+                Some(&ws),
+                "deleteSession",
+                json!({ "workspaceId": ws.0, "sessionId": "s-self-noproj" }),
+            )
+            .await
+            .expect_err("self without project access must be refused");
+        assert_eq!(err.kind, PortErrorKind::Forbidden);
+        assert_eq!(err.message, "session_delete_denied");
+        assert!(!is_meta_doc_deleted(&ns, "s-self-noproj").await);
+
+        // 3. Unowned + machine/project access -> refused (role unknown in ordinary cloud).
+        seed_meta_session(
+            &ns,
+            "s-unowned",
+            None,
+            None,
+            "m-shared",
+            Some("proj-ok"),
+            "idle",
+        )
+        .await;
+        let err = runtime
+            .runtime_call(
+                Some(&ws),
+                "deleteSession",
+                json!({ "workspaceId": ws.0, "sessionId": "s-unowned" }),
+            )
+            .await
+            .expect_err("unowned conversation must be refused when role is unknown");
+        assert_eq!(err.kind, PortErrorKind::Forbidden);
+        assert_eq!(err.message, "session_delete_denied");
+        assert!(!is_meta_doc_deleted(&ns, "s-unowned").await);
+
+        // 4. Tab following self-owned main (even with different tab userId) -> allowed.
+        seed_meta_session(
+            &ns,
+            "s-main-self",
+            Some("user-alice"),
+            None,
+            "m-shared",
+            Some("proj-ok"),
+            "idle",
+        )
+        .await;
+        seed_meta_session(
+            &ns,
+            "s-tab-follows-self",
+            Some("user-bob"),
+            Some("s-main-self"),
+            "m-shared",
+            Some("proj-ok"),
+            "idle",
+        )
+        .await;
+        runtime
+            .runtime_call(
+                Some(&ws),
+                "deleteSession",
+                json!({ "workspaceId": ws.0, "sessionId": "s-tab-follows-self" }),
+            )
+            .await
+            .expect("tab following self-owned main with computer access must be allowed");
+        assert!(is_meta_doc_deleted(&ns, "s-tab-follows-self").await);
+        assert!(!is_meta_doc_deleted(&ns, "s-main-self").await);
+
+        // 5. Distinct errors: not_found and busy remain distinguishable from session_delete_denied.
+        let nf = runtime
+            .runtime_call(
+                Some(&ws),
+                "deleteSession",
+                json!({ "workspaceId": ws.0, "sessionId": "s-missing" }),
+            )
+            .await
+            .expect_err("missing session");
+        assert_eq!(nf.kind, PortErrorKind::NotFound);
+
+        seed_meta_session(
+            &ns,
+            "s-self-busy",
+            Some("user-alice"),
+            None,
+            "m-shared",
+            Some("proj-ok"),
+            "running",
+        )
+        .await;
+        let busy = runtime
+            .runtime_call(
+                Some(&ws),
+                "deleteSession",
+                json!({ "workspaceId": ws.0, "sessionId": "s-self-busy" }),
+            )
+            .await
+            .expect_err("busy own session");
+        assert_eq!(busy.kind, PortErrorKind::Conflict);
+        assert_eq!(busy.message, "session_busy");
+        assert!(!is_meta_doc_deleted(&ns, "s-self-busy").await);
+
+        runtime.stop().await.expect("stop runtime");
+    }
+
+    #[tokio::test]
+    async fn delete_session_local_only_workspace_has_no_restriction() {
+        let dir = make_temp_dir("delete-perm-local-only");
+        let engine = RepoEngine::open_dir(&dir).expect("open real RepoEngine");
+        let repo_client = engine.connect_in_process(ClientOptions::default());
+
+        // Case A: `lw_*` local workspace ID even when profile advertises CloudSync.
+        let lw = WorkspaceId("lw_local_only".to_string());
+        let ns_lw = repo_client.namespace(lw.0.clone(), NamespaceConfig::default());
+        seed_meta_session(
+            &ns_lw,
+            "s-other",
+            Some("user-bob"),
+            None,
+            "m-none",
+            None,
+            "idle",
+        )
+        .await;
+        seed_meta_session(&ns_lw, "s-unowned", None, None, "m-none", None, "idle").await;
+
+        let cloud_backend = Arc::new(PermBackend::cloud(Some("user-alice"), None));
+        let e2ee = Arc::new(PlaintextE2eeEngine::new([0x11u8; 32]));
+        e2ee.set_plaintext(&lw);
+        let rt_cloud = Arc::new(LodyClientRuntime::new(
+            repo_client.clone(),
+            cloud_backend.clone(),
+            Arc::new(RpcHostBridge {
+                rpc: Arc::new(NoopRpcPort),
+            }),
+            e2ee,
+            Arc::new(VirtualClock::new(1_700_000_000_000)),
+        ));
+        rt_cloud
+            .start(ClientStartConfig {
+                server_profile: cloud_backend.profile.clone(),
+                base_data_dir: dir.to_path_buf(),
+                initial_workspace_id: None,
+                read_only_offline: false,
+            })
+            .await
+            .expect("start runtime");
+        attach_workspace(&rt_cloud, &lw).await;
+
+        for sid in ["s-other", "s-unowned"] {
+            rt_cloud
+                .runtime_call(
+                    Some(&lw),
+                    "deleteSession",
+                    json!({ "workspaceId": lw.0, "sessionId": sid }),
+                )
+                .await
+                .expect("lw_* local workspace must allow deletion");
+            assert!(is_meta_doc_deleted(&ns_lw, sid).await);
+        }
+        rt_cloud.stop().await.expect("stop runtime");
+
+        // Case B: local-only profile (no CloudSync capability).
+        let ws = WorkspaceId("ws-local-profile".to_string());
+        let ns_local = repo_client.namespace(ws.0.clone(), NamespaceConfig::default());
+        seed_meta_session(
+            &ns_local,
+            "s-any",
+            Some("user-bob"),
+            None,
+            "m-none",
+            None,
+            "idle",
+        )
+        .await;
+        let local_backend = Arc::new(PermBackend::local_only(Some("user-alice")));
+        let e2ee_local = Arc::new(PlaintextE2eeEngine::new([0x11u8; 32]));
+        e2ee_local.set_plaintext(&ws);
+        let rt_local = Arc::new(LodyClientRuntime::new(
+            repo_client.clone(),
+            local_backend.clone(),
+            Arc::new(RpcHostBridge {
+                rpc: Arc::new(NoopRpcPort),
+            }),
+            e2ee_local,
+            Arc::new(VirtualClock::new(1_700_000_000_000)),
+        ));
+        rt_local
+            .start(ClientStartConfig {
+                server_profile: local_backend.profile.clone(),
+                base_data_dir: dir.to_path_buf(),
+                initial_workspace_id: None,
+                read_only_offline: false,
+            })
+            .await
+            .expect("start local runtime");
+        attach_workspace(&rt_local, &ws).await;
+        rt_local
+            .runtime_call(
+                Some(&ws),
+                "deleteSession",
+                json!({ "workspaceId": ws.0, "sessionId": "s-any" }),
+            )
+            .await
+            .expect("local-only profile must allow deletion");
+        assert!(is_meta_doc_deleted(&ns_local, "s-any").await);
+        rt_local.stop().await.expect("stop local runtime");
+    }
+
+    #[tokio::test]
+    async fn delete_session_refuses_when_admin_demoted_between_check_and_write() {
+        let dir = make_temp_dir("delete-perm-demoted");
+        let protector: Arc<dyn ContentProtector> = Arc::new(LodyKeyringProtector::new());
+        let at_rest_keys = AtRestKeyRing::new();
+        let at_rest_ring = Arc::clone(&at_rest_keys);
+        let migration_provider: Arc<dyn AtRestKeyProvider> = Arc::new(move |namespace: &str| {
+            Ok(at_rest_ring
+                .key_for(namespace)
+                .map(AtRestKey::from_zeroizing))
+        });
+        let engine = RepoEngine::open_dir_with_at_rest_migration_keys(
+            &dir,
+            OpenDirOptions {
+                lock_directory: true,
+                protector: Some(protector),
+                default_streams_url: None,
+            },
+            migration_provider,
+        )
+        .expect("open encrypted RepoEngine");
+        let repo_client = engine.connect_in_process(ClientOptions::default());
+        let ws = WorkspaceId("ws-e2ee-demote".to_string());
+        let ns = repo_client.namespace(ws.0.clone(), encrypted_ns_config(&ws));
+
+        seed_meta_session(&ns, "s-other", Some("user-bob"), None, "m-no", None, "idle").await;
+
+        let e2ee = Arc::new(ConfigurableE2eeEngine::encrypted(
+            &ws,
+            Some(VerifiedWorkspaceRole::Member),
+            "member-alice",
+        ));
+        // Preflight sees Admin; pre-write re-read sees Member (demoted in flight!).
+        e2ee.set_role_sequence(vec![
+            Some(VerifiedWorkspaceRole::Admin),
+            Some(VerifiedWorkspaceRole::Member),
+        ]);
+
+        let backend = Arc::new(PermBackend::cloud(Some("user-alice"), None));
+        let runtime = Arc::new(LodyClientRuntime::new(
+            repo_client.clone(),
+            backend.clone(),
+            Arc::new(RpcHostBridge {
+                rpc: Arc::new(NoopRpcPort),
+            }),
+            e2ee,
+            Arc::new(VirtualClock::new(1_700_000_000_000)),
+        ));
+        runtime
+            .start(ClientStartConfig {
+                server_profile: backend.profile.clone(),
+                base_data_dir: dir.to_path_buf(),
+                initial_workspace_id: None,
+                read_only_offline: false,
+            })
+            .await
+            .expect("start runtime");
+        attach_workspace(&runtime, &ws).await;
+
+        let err = runtime
+            .runtime_call(
+                Some(&ws),
+                "deleteSession",
+                json!({ "workspaceId": ws.0, "sessionId": "s-other" }),
+            )
+            .await
+            .expect_err("demoted admin must be refused before writing Meta mark");
+        assert_eq!(err.kind, PortErrorKind::Forbidden);
+        assert_eq!(err.message, "session_delete_denied");
+        assert!(!is_meta_doc_deleted(&ns, "s-other").await);
+
+        runtime.stop().await.expect("stop runtime");
+    }
+
+    #[tokio::test]
+    async fn delete_session_mixed_targets_deletes_nothing_when_any_target_denied() {
+        let dir = make_temp_dir("delete-perm-mixed");
+        let engine = RepoEngine::open_dir(&dir).expect("open real RepoEngine");
+        let repo_client = engine.connect_in_process(ClientOptions::default());
+        let ws = WorkspaceId("ws-mixed".to_string());
+        let ns = repo_client.namespace(ws.0.clone(), NamespaceConfig::default());
+
+        // Main conversation is allowed (self + accessible machine), but its contained tab ran on
+        // a machine without access -> entire deletion must fail and delete NOTHING.
+        seed_meta_session(
+            &ns,
+            "s-main",
+            Some("user-alice"),
+            None,
+            "m-ok",
+            None,
+            "idle",
+        )
+        .await;
+        seed_meta_session(
+            &ns,
+            "s-tab-denied",
+            Some("user-alice"),
+            Some("s-main"),
+            "m-denied",
+            None,
+            "idle",
+        )
+        .await;
+
+        let backend = Arc::new(PermBackend::cloud(
+            Some("user-alice"),
+            Some(WorkspaceVisibilityFacts {
+                machines: vec![VisibleMachineRecord {
+                    machine_id: "m-ok".to_string(),
+                    owner_user_id: "user-alice".to_string(),
+                    shared_with_team: false,
+                    updated_at: 1,
+                }],
+                local_projects: Vec::new(),
+                session_access: Vec::new(),
+            }),
+        ));
+        let e2ee = Arc::new(PlaintextE2eeEngine::new([0x11u8; 32]));
+        e2ee.set_plaintext(&ws);
+        let runtime = Arc::new(LodyClientRuntime::new(
+            repo_client.clone(),
+            backend.clone(),
+            Arc::new(RpcHostBridge {
+                rpc: Arc::new(NoopRpcPort),
+            }),
+            e2ee,
+            Arc::new(VirtualClock::new(1_700_000_000_000)),
+        ));
+        runtime
+            .start(ClientStartConfig {
+                server_profile: backend.profile.clone(),
+                base_data_dir: dir.to_path_buf(),
+                initial_workspace_id: None,
+                read_only_offline: false,
+            })
+            .await
+            .expect("start runtime");
+        attach_workspace(&runtime, &ws).await;
+
+        let err = runtime
+            .runtime_call(
+                Some(&ws),
+                "deleteSession",
+                json!({ "workspaceId": ws.0, "sessionId": "s-main" }),
+            )
+            .await
+            .expect_err("mixed allowed + denied targets must be refused");
+        assert_eq!(err.kind, PortErrorKind::Forbidden);
+        assert_eq!(err.message, "session_delete_denied");
+        assert!(
+            !is_meta_doc_deleted(&ns, "s-main").await,
+            "main conversation must NOT be marked deleted on mixed failure"
+        );
+        assert!(
+            !is_meta_doc_deleted(&ns, "s-tab-denied").await,
+            "tab must NOT be marked deleted on mixed failure"
+        );
+
+        runtime.stop().await.expect("stop runtime");
+    }
+
+    #[tokio::test]
+    async fn session_command_delete_enforces_permission_and_preserves_meta() {
+        let dir = make_temp_dir("delete-perm-session-cmd");
+        let engine = RepoEngine::open_dir(&dir).expect("open real RepoEngine");
+        let repo_client = engine.connect_in_process(ClientOptions::default());
+        let ws = WorkspaceId("ws-cmd-del".to_string());
+        let ns = repo_client.namespace(ws.0.clone(), NamespaceConfig::default());
+
+        seed_meta_session(&ns, "s-other", Some("user-bob"), None, "m-ok", None, "idle").await;
+        seed_meta_session(&ns, "s-own", Some("user-alice"), None, "m-ok", None, "idle").await;
+
+        let backend = Arc::new(PermBackend::cloud(
+            Some("user-alice"),
+            Some(WorkspaceVisibilityFacts {
+                machines: vec![VisibleMachineRecord {
+                    machine_id: "m-ok".to_string(),
+                    owner_user_id: "user-alice".to_string(),
+                    shared_with_team: false,
+                    updated_at: 1,
+                }],
+                local_projects: Vec::new(),
+                session_access: Vec::new(),
+            }),
+        ));
+        let e2ee = Arc::new(PlaintextE2eeEngine::new([0x11u8; 32]));
+        e2ee.set_plaintext(&ws);
+        let runtime = Arc::new(LodyClientRuntime::new(
+            repo_client.clone(),
+            backend.clone(),
+            Arc::new(RpcHostBridge {
+                rpc: Arc::new(NoopRpcPort),
+            }),
+            e2ee,
+            Arc::new(VirtualClock::new(1_700_000_000_000)),
+        ));
+        runtime
+            .start(ClientStartConfig {
+                server_profile: backend.profile.clone(),
+                base_data_dir: dir.to_path_buf(),
+                initial_workspace_id: None,
+                read_only_offline: false,
+            })
+            .await
+            .expect("start runtime");
+        attach_workspace(&runtime, &ws).await;
+
+        let err = runtime
+            .execute(ClientCommand::Session {
+                action: "delete".to_string(),
+                workspace_id: ws.clone(),
+                session_id: Some(SessionId("s-other".to_string())),
+                turn_id: None,
+                payload: json!({}),
+            })
+            .await
+            .expect_err("ClientCommand::Session(delete) must refuse non-owner");
+        assert_eq!(err.kind, PortErrorKind::Forbidden);
+        assert_eq!(err.message, "session_delete_denied");
+        assert!(!is_meta_doc_deleted(&ns, "s-other").await);
+
+        runtime
+            .execute(ClientCommand::Session {
+                action: "delete".to_string(),
+                workspace_id: ws.clone(),
+                session_id: Some(SessionId("s-own".to_string())),
+                turn_id: None,
+                payload: json!({}),
+            })
+            .await
+            .expect("ClientCommand::Session(delete) must allow owner with computer access");
+        assert!(is_meta_doc_deleted(&ns, "s-own").await);
+
+        runtime.stop().await.expect("stop runtime");
+    }
+}

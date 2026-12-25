@@ -456,8 +456,33 @@ async fn commit_inner(
 
     let selectors = command.selectors()?;
     let shared = existing_shared_meta(runtime, ws);
+    let gated_session_id = command
+        .deleted_session_doc_id()
+        .filter(|_| !runtime.is_local_only_workspace(ws))
+        .and_then(|doc_id| doc_id.strip_prefix("session-"))
+        .map(ToOwned::to_owned);
 
     for _ in 0..MAX_CONFLICT_RETRIES {
+        let cas_tx_id = if let Some(ref session_id) = gated_session_id {
+            let scan = crate::catalog_sync::scan_flock_room_all(
+                runtime.repo_client(),
+                ws,
+                RoomKey::meta(),
+            )
+            .await?;
+            let meta_rows = crate::catalog_sync::map_to_flock_rows(&scan.rows);
+            crate::rpc::session_delete::authorize_session_deletion(
+                runtime,
+                ws,
+                std::slice::from_ref(session_id),
+                &meta_rows,
+            )
+            .await?;
+            Some(scan.room_tx_id)
+        } else {
+            None
+        };
+
         let read_res = runtime
             .repo_client()
             .raw_call(ClientRequest::FlockReadMany {
@@ -481,16 +506,31 @@ async fn commit_inner(
             return Ok(json!({ "outcome": "committed", "revision": revision }));
         }
 
-        let write_res = runtime
-            .repo_client()
-            .raw_call(ClientRequest::FlockBatchConditional {
-                namespace: ws.0.clone(),
-                room: RoomKey::meta(),
-                ops,
-                read_set,
-                writer: writer.clone(),
-            })
-            .await;
+        let write_res = if let Some(expected_room_tx_id) = cas_tx_id {
+            runtime
+                .repo_client()
+                .raw_call(ClientRequest::FlockBatch {
+                    namespace: ws.0.clone(),
+                    room: RoomKey::meta(),
+                    ops,
+                    precondition: Some(loro_repo_client::loro_repo_types::WritePrecondition::Cas {
+                        expected_room_tx_id,
+                    }),
+                    writer: writer.clone(),
+                })
+                .await
+        } else {
+            runtime
+                .repo_client()
+                .raw_call(ClientRequest::FlockBatchConditional {
+                    namespace: ws.0.clone(),
+                    room: RoomKey::meta(),
+                    ops,
+                    read_set,
+                    writer: writer.clone(),
+                })
+                .await
+        };
 
         let tx_id = match write_res {
             Ok(RpcResult::Ack { tx_id, .. }) => tx_id,

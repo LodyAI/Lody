@@ -1271,11 +1271,50 @@ async fn execute_session(
             let sid = require_session_id(session_id, &payload)?;
             reject_legacy_session_write_if_roost(runtime, &workspace_id, &ns, &sid).await?;
             let doc_id = session_doc_id(&sid);
-            let ack = ns
-                .meta()
-                .batch(vec![mark_doc_deleted(doc_id)], None)
-                .await
-                .map_err(crate::error::map_client_err)?;
+            let mut tx_id = None;
+            for _attempt in 0..8 {
+                let scan = crate::catalog_sync::scan_flock_room_all(
+                    runtime.repo_client(),
+                    &workspace_id,
+                    RoomKey::meta(),
+                )
+                .await?;
+                let meta_rows = crate::catalog_sync::map_to_flock_rows(&scan.rows);
+                if !lody_mobile_projection::session_present(&meta_rows, &doc_id) {
+                    return Err(PortError::new(
+                        PortErrorKind::NotFound,
+                        format!("session_not_found: {}", sid.0),
+                    ));
+                }
+                crate::rpc::session_delete::authorize_session_deletion(
+                    runtime,
+                    &workspace_id,
+                    std::slice::from_ref(&sid.0),
+                    &meta_rows,
+                )
+                .await?;
+                let pre = WritePrecondition::Cas {
+                    expected_room_tx_id: scan.room_tx_id,
+                };
+                match ns
+                    .meta()
+                    .batch(vec![mark_doc_deleted(doc_id.clone())], Some(pre))
+                    .await
+                {
+                    Ok(ack) => {
+                        tx_id = Some(ack.tx_id.0);
+                        break;
+                    }
+                    Err(err) if is_precondition_failed(&err) => continue,
+                    Err(err) => return Err(crate::error::map_client_err(err)),
+                }
+            }
+            let tx_id = tx_id.ok_or_else(|| {
+                PortError::new(
+                    PortErrorKind::Conflict,
+                    "delete conflicted after CAS retries",
+                )
+            })?;
             drop(runtime.event_bus().emit(ClientEventKind::Catalog(
                 CatalogEvent::SessionListUpdated {
                     workspace_id: workspace_id.clone(),
@@ -1285,7 +1324,7 @@ async fn execute_session(
                 "workspaceId": workspace_id.0,
                 "sessionId": sid.0,
                 "deleted": true,
-                "txId": ack.tx_id.0,
+                "txId": tx_id,
             }))
         }
         "read_presence" => {

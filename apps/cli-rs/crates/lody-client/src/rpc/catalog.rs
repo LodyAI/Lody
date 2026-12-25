@@ -202,43 +202,56 @@ pub(super) async fn handle_delete_session(
         ));
     };
     pregate_workspace_write(runtime, ws_for_gate).await?;
-    let (_ws, _ns, coord) = resolve_s1_ctx(runtime, effective_workspace).await?;
+    let (ws, _ns, coord) = resolve_s1_ctx(runtime, effective_workspace).await?;
 
     let expected_ids: Option<BTreeSet<String>> = if parsed.session_ids.is_empty() {
         None
     } else {
         Some(parsed.session_ids.iter().cloned().collect())
     };
+    let session_id_for_cas = parsed.session_id.clone();
 
     let target_ids = coord
-        .mutate_meta_cas("deleteSession", |meta_rows| {
-            let projected = project_rows(meta_rows, "meta", &CatalogLabels::default());
-            if !projected.sessions.iter().any(|s| s.id == parsed.session_id) {
-                return Err(PortError::new(
-                    PortErrorKind::NotFound,
-                    format!("session_not_found: {}", parsed.session_id),
-                ));
-            }
-            let targets = session_deletion_targets(&projected.sessions, &parsed.session_id);
-            if session_deletion_blocked(&targets) {
-                return Err(PortError::new(PortErrorKind::Conflict, "session_busy"));
-            }
-            let target_ids: Vec<String> = targets.iter().map(|s| s.id.clone()).collect();
-            if let Some(ref expected) = expected_ids {
-                let actual: BTreeSet<String> = target_ids.iter().cloned().collect();
-                if &actual != expected {
+        .mutate_meta_cas_async("deleteSession", |meta_rows| {
+            let ws = ws.clone();
+            let session_id = session_id_for_cas.clone();
+            let expected_ids = expected_ids.clone();
+            async move {
+                let projected = project_rows(&meta_rows, "meta", &CatalogLabels::default());
+                if !projected.sessions.iter().any(|s| s.id == session_id) {
                     return Err(PortError::new(
-                        PortErrorKind::Conflict,
-                        "session_delete_targets_changed",
+                        PortErrorKind::NotFound,
+                        format!("session_not_found: {session_id}"),
                     ));
                 }
-            }
+                let targets = session_deletion_targets(&projected.sessions, &session_id);
+                let target_ids: Vec<String> = targets.iter().map(|s| s.id.clone()).collect();
+                super::session_delete::authorize_session_deletion(
+                    runtime,
+                    &ws,
+                    &target_ids,
+                    &meta_rows,
+                )
+                .await?;
+                if session_deletion_blocked(&targets) {
+                    return Err(PortError::new(PortErrorKind::Conflict, "session_busy"));
+                }
+                if let Some(ref expected) = expected_ids {
+                    let actual: BTreeSet<String> = target_ids.iter().cloned().collect();
+                    if &actual != expected {
+                        return Err(PortError::new(
+                            PortErrorKind::Conflict,
+                            "session_delete_targets_changed",
+                        ));
+                    }
+                }
 
-            let ops: Vec<FlockOp> = target_ids
-                .iter()
-                .map(|id| mark_doc_deleted(session_doc_id(&SessionId(id.clone()))))
-                .collect();
-            Ok((ops, target_ids))
+                let ops: Vec<FlockOp> = target_ids
+                    .iter()
+                    .map(|id| mark_doc_deleted(session_doc_id(&SessionId(id.clone()))))
+                    .collect();
+                Ok((ops, target_ids))
+            }
         })
         .await?;
 

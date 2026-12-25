@@ -29,6 +29,27 @@ mod tests {
             map_runtime_call_error("sendTurn", stale()),
             MobileClientError::conflict("stale")
         );
+        let delete_denied = PortError::new(PortErrorKind::Forbidden, "session_delete_denied");
+        for method in ["deleteSession", "delete"] {
+            assert_eq!(
+                map_runtime_call_error(method, delete_denied.clone()),
+                MobileClientError::new("session_delete_denied", "session_delete_denied")
+            );
+        }
+        assert_eq!(
+            map_runtime_call_error(
+                "deleteSession",
+                PortError::new(PortErrorKind::NotFound, "session_not_found: s1"),
+            ),
+            MobileClientError::not_found("session_not_found: s1")
+        );
+        assert_eq!(
+            map_runtime_call_error(
+                "deleteSession",
+                PortError::new(PortErrorKind::Conflict, "session_busy"),
+            ),
+            MobileClientError::conflict("session_busy")
+        );
     }
 
     struct MockAuthBridge {

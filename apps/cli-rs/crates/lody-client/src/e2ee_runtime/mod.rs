@@ -782,6 +782,13 @@ impl ClientE2eeEngine for LoroE2eeRuntimeEngine {
             .await
     }
 
+    async fn verified_encrypted_member_role(
+        &self,
+        workspace_id: &WorkspaceId,
+    ) -> Option<crate::e2ee::VerifiedWorkspaceRole> {
+        projection::verified_encrypted_member_role(self, workspace_id).await
+    }
+
     async fn execute_e2ee_command(
         &self,
         workspace_id: &WorkspaceId,

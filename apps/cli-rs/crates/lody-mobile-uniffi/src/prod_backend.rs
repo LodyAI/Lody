@@ -21,7 +21,7 @@ use lody_core::{
     AuthAndAccessPort, ControlApiUrl, E2eeControlPort, EntitlementControlPort, LodyControlBackend,
     NotificationPort, PreviewTunnelPort, PushDeviceRegistration, ScmControlPort, ServerId,
     ServerProfile, SessionSharePublishRequest, SessionShareRecord, SessionSharingPort,
-    StreamsSyncUrl, StreamsTokenPort,
+    StreamsSyncUrl, StreamsTokenPort, WorkspaceVisibilityFacts, WorkspaceVisibilityPort,
 };
 use lody_ports::{
     ClockPort, EntitlementStatus, IceServerConfig, IrohRelaySet, MachineAccessCheck,
@@ -306,6 +306,33 @@ impl LodyControlBackend for MobileConvexControlBackend {
             .profile
             .supports(PlatformCapability::Billing)
             .then_some(self as &dyn EntitlementControlPort)
+    }
+
+    fn workspace_visibility(&self) -> Option<&dyn WorkspaceVisibilityPort> {
+        self.inner
+            .profile
+            .supports(PlatformCapability::CloudSync)
+            .then_some(self as &dyn WorkspaceVisibilityPort)
+    }
+}
+
+#[async_trait]
+impl WorkspaceVisibilityPort for MobileConvexControlBackend {
+    async fn fetch_workspace_visibility(
+        &self,
+        workspace_id: &WorkspaceId,
+    ) -> PortResult<WorkspaceVisibilityFacts> {
+        if self.inner.read_only_offline {
+            return Err(PortError::capability_unavailable("cloud_sync"));
+        }
+        self.inner
+            .call_convex_with_retry(|backend| async move {
+                let port = backend
+                    .workspace_visibility()
+                    .ok_or_else(|| PortError::capability_unavailable("workspace_visibility"))?;
+                port.fetch_workspace_visibility(workspace_id).await
+            })
+            .await
     }
 }
 

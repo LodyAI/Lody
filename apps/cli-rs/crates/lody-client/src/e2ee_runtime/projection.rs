@@ -196,6 +196,74 @@ pub(super) fn safety_number_from_hex(hex_str: &str) -> Option<String> {
     Some(format_safety_number_from_bytes(&bytes))
 }
 
+pub(super) async fn verified_encrypted_member_role(
+    engine: &LoroE2eeRuntimeEngine,
+    workspace_id: &WorkspaceId,
+) -> Option<crate::e2ee::VerifiedWorkspaceRole> {
+    let mode = engine.workspace_security_mode(workspace_id);
+    let pinned_gid = match &mode {
+        WorkspaceSecurityMode::Encrypted { genesis_hash } => {
+            decode_hex_32(genesis_hash, "genesis_hash").ok()?
+        }
+        _ => return None,
+    };
+
+    let (runtime_opt, entry_revoked_reason) = {
+        let guard = engine.workspaces.read();
+        match guard.get(workspace_id) {
+            Some(WorkspaceE2eeSlot::Encrypted(slot)) => {
+                (Some(Arc::clone(&slot.runtime)), slot.revoked_reason)
+            }
+            _ => (None, None),
+        }
+    };
+    if entry_revoked_reason.is_some() {
+        return None;
+    }
+
+    let rt = match runtime_opt {
+        Some(rt) => rt,
+        None => engine
+            .resolve_runtime_for_command(workspace_id, Some(pinned_gid))
+            .await
+            .ok()?,
+    };
+
+    let snap = rt.status_snapshot().await.ok()?;
+    if snap.locked
+        || !snap.can_seal_writes
+        || snap.upgrade_required.is_some()
+        || snap.pending_wipe.is_some()
+        || snap.wiped_reason.is_some()
+        || engine.local_data_incompatible(workspace_id, &snap)
+    {
+        return None;
+    }
+
+    if let Some(ref sc) = snap.scope
+        && let Ok(Some(stored)) = engine.store.load(sc).await
+        && (stored.safety_flags.effective_wipe_reason().is_some()
+            || stored.upgrade_required
+            || !stored.safety_flags.upgrade_halts.is_empty())
+    {
+        return None;
+    }
+
+    let ledger_snap = rt.inspect_verified_ledger().await.ok()?;
+    if !snap.installed_epochs.contains(&ledger_snap.epoch) {
+        return None;
+    }
+    let device_id = rt.device_id().await?;
+    let own_device = ledger_snap.devices.get(&device_id)?;
+    let member = ledger_snap.members.get(&own_device.membership_id)?;
+    Some(match member.role {
+        Role::Owner => crate::e2ee::VerifiedWorkspaceRole::Owner,
+        Role::Admin => crate::e2ee::VerifiedWorkspaceRole::Admin,
+        Role::Member => crate::e2ee::VerifiedWorkspaceRole::Member,
+        Role::Guest => crate::e2ee::VerifiedWorkspaceRole::Guest,
+    })
+}
+
 async fn sample_runtime_and_project(
     engine: &LoroE2eeRuntimeEngine,
     workspace_id: &WorkspaceId,
