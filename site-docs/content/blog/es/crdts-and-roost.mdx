@@ -27,13 +27,13 @@ import {
   TeamScenariosDiagram,
 } from '@site/components/blog-diagrams';
 
-Nuestro producto [Lody](/es/docs/team) es un espacio de trabajo compartido para equipos y agentes de programación ([Claude Code](https://claude.com/product/claude-code), [Codex](https://github.com/openai/codex) y más). Una sesión de agente que se ejecuta en tu máquina puede compartirse al mismo tiempo con tu teléfono, tus otros dispositivos o todo tu equipo, para que cualquiera pueda ver qué está pasando y tomar el relevo desde cualquier lugar con una colaboración fluida y segura.
+Nuestro producto [Lody](/es/docs/team) es un espacio de trabajo compartido para equipos y agentes de programación ([Claude Code](https://claude.com/product/claude-code), [Codex](https://github.com/openai/codex), [Antigravity](https://antigravity.google) y más). Una sesión de agente que se ejecuta en tu máquina puede compartirse al mismo tiempo con tu teléfono, tus otros dispositivos o todo tu equipo, para que cualquiera pueda ver qué está pasando y tomar el relevo desde cualquier lugar con una colaboración fluida y segura.
 
-Para sostener esa colaboración en tiempo real entre varios dispositivos y personas, Lody se apoya en tecnología [CRDT](https://crdt.tech/), todavía poco habitual en este terreno. Este artículo explica por qué usamos CRDTs para sincronizar agentes entre dispositivos y por qué diseñamos una nueva estructura de datos: Roost.
+Para sostener esa colaboración en tiempo real entre varios dispositivos y personas, Lody se apoya en tecnología [CRDT](https://crdt.tech/) (Conflict-free Replicated Data Type, tipo de dato replicado sin conflictos), todavía poco habitual en este terreno. Este artículo explica por qué usamos CRDTs para sincronizar agentes entre dispositivos y por qué diseñamos una nueva estructura de datos: Roost.
 
 ## De un agente local a la colaboración multidispositivo
 
-Los agentes de programación como Claude Code, Codex y [Antigravity](https://antigravity.google) están pensados para ejecutarse en local, asumiendo **un proceso cliente ↔ un proceso agente local** en el mismo equipo. Dentro de ese alcance, si solo hiciera falta reflejar la salida hacia fuera, sincronizar sería sencillo: bastaría casi con que la máquina del agente hiciera broadcast hacia otros dispositivos.
+Los agentes de programación como Claude Code, Codex y Antigravity están pensados para ejecutarse en local, asumiendo **un proceso cliente ↔ un proceso agente local** en el mismo equipo. Dentro de ese alcance, si solo hiciera falta reflejar la salida hacia fuera, sincronizar sería sencillo: bastaría casi con que la máquina del agente hiciera broadcast hacia otros dispositivos.
 
 Dentro de un espacio de trabajo de equipo en Lody las cosas cambian. Una conversación que antes fluía solo entre procesos locales pasa a ser estado compartido leído y escrito al mismo tiempo por varios dispositivos y miembros del equipo. El proceso agente local sigue atendiendo un turno a la vez en orden, mientras que una aprobación desde el teléfono, una instrucción adicional de un compañero y una detención desde el escritorio pueden llegar en el mismo instante.
 
@@ -47,7 +47,7 @@ En una arquitectura centralizada tradicional, cómo se fusionan los cambios y qu
 
 <OfflineConflictDiagram locale="es" />
 
-Un CRDT (Conflict-free Replicated Data Type, tipo de dato replicado sin conflictos) incorpora las reglas de fusión directamente en la propia estructura de datos. Como ocurre en [Figma](https://www.figma.com/) o en un documento colaborativo, varias personas pueden editar el mismo contenido incluso sin conexión y fusionarse automáticamente al volver a conectarse. Cada dispositivo lee y escribe en local, y al sincronizar solo intercambia las operaciones incrementales; lleguen en el orden que lleguen, ambos extremos calculan localmente exactamente el mismo estado.
+Un CRDT incorpora las reglas de fusión directamente en la propia estructura de datos. Como ocurre en [Figma](https://www.figma.com/) o en un documento colaborativo, varias personas pueden editar el mismo contenido incluso sin conexión y fusionarse automáticamente al volver a conectarse. Cada dispositivo lee y escribe en local, y al sincronizar solo intercambia las operaciones incrementales; lleguen en el orden que lleguen, ambos extremos calculan localmente exactamente el mismo estado.
 
 <GitVsCrdtDiagram locale="es" />
 
@@ -55,7 +55,7 @@ Lody sigue contando con un servidor de sincronización en la nube para retransmi
 
 - **Edición concurrente entre personas y máquinas**: el catálogo de proyectos, la cola de prompts pendientes, los comentarios en diffs y las aprobaciones de permisos cambian al mismo tiempo desde varios miembros y dispositivos. Sobre un CRDT, las escrituras locales surten efecto al instante y los incrementos que llegan por el servicio de sincronización se fusionan automáticamente.
 - **Redes inestables y trabajo offline**: en el metro, en un vuelo, alternando entre Wi-Fi y 5G o cuando una máquina de desarrollo queda temporalmente offline, la conexión se atasca, cae y reintenta constantemente. Con un CRDT puedes seguir revisando diffs, comentando código, aprobando permisos o encolando el siguiente prompt en local desde tu teléfono o portátil; cuando vuelve la red, la réplica local descarga las operaciones acumuladas y las fusiona de forma automática.
-- **Cifrado de extremo a extremo (E2EE)**: la fusión tradicional en servidor exige leer texto plano para resolver conflictos. Al mover toda la fusión al dispositivo de cada miembro, el servidor de sincronización solo almacena y reenvía incrementos cifrados, por lo que esta arquitectura admite de forma natural el [cifrado de extremo a extremo (E2EE)](https://www.cloudflare.com/learning/privacy/what-is-end-to-end-encryption/).
+- **[Cifrado de extremo a extremo (E2EE)](https://www.cloudflare.com/learning/privacy/what-is-end-to-end-encryption/)**: la fusión tradicional en servidor exige leer texto plano para resolver conflictos. Al mover toda la fusión al dispositivo de cada miembro, el servidor de sincronización solo almacena y reenvía incrementos cifrados, por lo que esta arquitectura admite de forma natural el cifrado de extremo a extremo.
 
 <TeamScenariosDiagram locale="es" />
 
@@ -151,7 +151,7 @@ Gracias a esta carga bajo demanda, móvil y web funcionan como **réplicas parci
 
 ### Almacenamiento desacoplado del transporte
 
-El almacenamiento local de Roost es independiente: cada lote de escritura se confirma de forma atómica dentro de transacciones locales de SQLite o IndexedDB junto con la cola de salida y la posición de recepción. Sincronizar por relay en la nube, red local, P2P o respaldar a la vez en varios remotos es una decisión pura de la capa de transporte. Con cifrado de extremo a extremo, los datos se guardan primero en local, salen cifrados y el otro extremo los descifra y verifica sus hashes antes de integrarlos en su árbol local.
+El almacenamiento local de Roost es independiente: cada lote de escritura se confirma de forma atómica dentro de transacciones locales de [SQLite](https://www.sqlite.org/) o [IndexedDB](https://developer.mozilla.org/en-US/docs/Web/API/IndexedDB_API) junto con la cola de salida y la posición de recepción. Sincronizar por relay en la nube, red local, P2P o respaldar a la vez en varios remotos es una decisión pura de la capa de transporte. Con cifrado de extremo a extremo, los datos se guardan primero en local, salen cifrados y el otro extremo los descifra y verifica sus hashes antes de integrarlos en su árbol local.
 
 <RoostStorageTransportDiagram locale="es" />
 
@@ -174,11 +174,11 @@ Al crecer la sesión de `100` a `10,000` mensajes, el tiempo de apertura y el in
 
 ## Cómo trabajan juntos Loro y Roost
 
-En Lody, **[Loro](https://loro.dev)** gestiona el catálogo de proyectos, la lista de sesiones, la cola de prompts, las aprobaciones de permisos, los comentarios en diffs y la configuración compartida: estado ligero y editado con alta concurrencia. **Roost** gestiona el historial de conversaciones, voluminoso, ramificable por turnos y paginado desde el final.
+En Lody, **Loro** gestiona el catálogo de proyectos, la lista de sesiones, la cola de prompts, las aprobaciones de permisos, los comentarios en diffs y la configuración compartida: estado ligero y editado con alta concurrencia. **Roost** gestiona el historial de conversaciones, voluminoso, ramificable por turnos y paginado desde el final.
 
 Incluso cuando un espacio de equipo acumula cientos de sesiones históricas, al abrir el cliente Loro solo sincroniza el catálogo ligero y los punteros activos para mostrar de inmediato la barra lateral, las colas y las aprobaciones; el cuerpo de las conversaciones pasadas permanece en Roost sin ocupar memoria ni ancho de banda hasta que abres una, y aun entonces solo carga primero la última página.
 
-Ambas capas se cifran de extremo a extremo antes de salir del dispositivo para que la nube solo retransmita texto cifrado, mientras que el [entorno de ejecución](/es/docs/machines) que lanza agentes, edita código y corre pruebas permanece siempre en la máquina de desarrollo de cada miembro.
+Ambas capas se cifran de extremo a extremo antes de salir del dispositivo para que la nube solo retransmita texto cifrado, mientras que el entorno de ejecución que lanza agentes, edita código y corre pruebas permanece siempre en la máquina de desarrollo de cada miembro.
 
 <LodyLayeredArchDiagram locale="es" />
 

@@ -27,13 +27,13 @@ import {
   TeamScenariosDiagram,
 } from '@site/components/blog-diagrams';
 
-Our product [Lody](/docs/team) is a shared workspace for teams and coding agents ([Claude Code](https://claude.com/product/claude-code), [Codex](https://github.com/openai/codex), and more). An agent session running on your machine can be shared at the same time with your phone, your other devices, or everyone on your team. You can follow what everyone is working on and step in from anywhere with a smooth, secure collaboration experience.
+Our product [Lody](/docs/team) is a shared workspace for teams and coding agents ([Claude Code](https://claude.com/product/claude-code), [Codex](https://github.com/openai/codex), [Antigravity](https://antigravity.google), and more). An agent session running on your machine can be shared at the same time with your phone, your other devices, or everyone on your team. You can follow what everyone is working on and step in from anywhere with a smooth, secure collaboration experience.
 
-To power that multi-device, multi-user real-time collaboration, Lody builds on [CRDT](https://crdt.tech/) technology, which is still uncommon in this space. This post explains why we use CRDTs for multi-device agent sync, and why we designed a dedicated data structure called Roost.
+To power that multi-device, multi-user real-time collaboration, Lody builds on [CRDT](https://crdt.tech/) (Conflict-free Replicated Data Type) technology, which is still uncommon in this space. This post explains why we use CRDTs for multi-device agent sync, and why we designed a dedicated data structure called Roost.
 
 ## From Single-Machine Agents to Multi-Device Collaboration
 
-Coding agents like Claude Code, Codex, and [Antigravity](https://antigravity.google) are built for a local setup where **one client process ↔ one local agent process** live on the same computer. Within that scope, if you only need to mirror output outward, syncing is straightforward—having the machine running the agent broadcast to other devices is almost all it takes.
+Coding agents like Claude Code, Codex, and Antigravity are built for a local setup where **one client process ↔ one local agent process** live on the same computer. Within that scope, if you only need to mirror output outward, syncing is straightforward—having the machine running the agent broadcast to other devices is almost all it takes.
 
 Inside a Lody team workspace, things change. What used to be a conversation flowing between two local processes becomes shared state read and written concurrently across multiple devices and teammates. The local agent process still executes one turn at a time in order, while a permission approval from your phone, a follow-up prompt from a colleague, and a stop request from desktop can all arrive at the same instant.
 
@@ -47,7 +47,7 @@ In a conventional server-authoritative architecture, state merging and conflict 
 
 <OfflineConflictDiagram locale="en" />
 
-CRDTs (Conflict-free Replicated Data Types) put the merge rules straight into the data structure. Just like in [Figma](https://www.figma.com/) or a collaborative doc, several people can edit the same content even offline and merge automatically once back online. Every device reads and writes locally; syncing exchanges incremental operations, and both sides compute the exact same state regardless of delivery order.
+CRDTs put the merge rules straight into the data structure. Just like in [Figma](https://www.figma.com/) or a collaborative doc, several people can edit the same content even offline and merge automatically once back online. Every device reads and writes locally; syncing exchanges incremental operations, and both sides compute the exact same state regardless of delivery order.
 
 <GitVsCrdtDiagram locale="en" />
 
@@ -55,7 +55,7 @@ Lody still uses a central cloud sync server to relay and buffer updates across d
 
 - **Concurrent writes across people and machines.** Project catalogs, prompt queues, diff comments, and tool approvals are updated simultaneously by multiple teammates and devices. On a CRDT, local writes apply immediately and relayed increments merge automatically.
 - **Flaky networks and offline work.** On a train, on a flight, switching between Wi-Fi and 5G, or while a dev machine is temporarily offline, connections stall, drop, and retransmit all the time. On a CRDT, you can still inspect diffs, leave comments, approve permissions, or queue the next prompt locally on your phone or laptop; once connectivity returns, each local replica pulls buffered operations from the sync relay and merges automatically.
-- **End-to-end encryption (E2EE).** Conventional server-side merging requires the server to read plaintext fields to resolve conflicts. When merging runs locally on each member's device, the central sync server only stores and forwards encrypted ciphertext increments—[end-to-end encryption (E2EE)](https://www.cloudflare.com/learning/privacy/what-is-end-to-end-encryption/) falls straight out of that architecture.
+- **[End-to-end encryption (E2EE)](https://www.cloudflare.com/learning/privacy/what-is-end-to-end-encryption/).** Conventional server-side merging requires the server to read plaintext fields to resolve conflicts. When merging runs locally on each member's device, the central sync server only stores and forwards encrypted ciphertext increments—end-to-end encryption falls straight out of that architecture.
 
 <TeamScenariosDiagram locale="en" />
 
@@ -151,7 +151,7 @@ That turns mobile and web clients into lightweight **partial replicas**: they ca
 
 ### Storage Decoupled from Transport
 
-Roost's local store is self-contained: every write batch commits atomically inside local SQLite or IndexedDB transactions together with its outbox and receive cursor, while syncing over a cloud relay, LAN/P2P, or multiple remotes is a transport choice on top. Paired with end-to-end encryption, data persists locally, ships encrypted, and decrypts and verifies hashes before merging into the peer's local tree.
+Roost's local store is self-contained: every write batch commits atomically inside local [SQLite](https://www.sqlite.org/) or [IndexedDB](https://developer.mozilla.org/en-US/docs/Web/API/IndexedDB_API) transactions together with its outbox and receive cursor, while syncing over a cloud relay, LAN/P2P, or multiple remotes is a transport choice on top. Paired with end-to-end encryption, data persists locally, ships encrypted, and decrypts and verifies hashes before merging into the peer's local tree.
 
 <RoostStorageTransportDiagram locale="en" />
 
@@ -174,11 +174,11 @@ As sessions grow from `100` to `10,000` messages, Loro's open latency and memory
 
 ## How Loro and Roost Fit Together
 
-In Lody, **[Loro](https://loro.dev)** owns compact, frequently edited collaborative state—project catalogs, session lists, prompt queues, tool approvals, diff comments, and shared config—while **Roost** owns large, branchable, tail-paged conversation histories.
+In Lody, **Loro** owns compact, frequently edited collaborative state—project catalogs, session lists, prompt queues, tool approvals, diff comments, and shared config—while **Roost** owns large, branchable, tail-paged conversation histories.
 
 In a real team workspace with hundreds of accumulated sessions, that split shows up immediately: opening a client lets Loro sync the lightweight catalog and active pointers in milliseconds so sidebars, queues, and approvals are ready right away, while historical session bodies stay untouched in Roost until you open one—and even then only the latest page loads first.
 
-Both layers encrypt end to end before leaving a device so the cloud only relays ciphertext, while the [execution environment](/docs/machines) that spawns agents, edits files, and runs tests always stays on each teammate's own dev machine.
+Both layers encrypt end to end before leaving a device so the cloud only relays ciphertext, while the execution environment that spawns agents, edits files, and runs tests always stays on each teammate's own dev machine.
 
 <LodyLayeredArchDiagram locale="en" />
 

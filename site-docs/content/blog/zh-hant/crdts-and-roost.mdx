@@ -27,13 +27,13 @@ import {
   TeamScenariosDiagram,
 } from '@site/components/blog-diagrams';
 
-我們的產品 [Lody](/zh-hant/docs/team) 是面向團隊和 Coding Agent（[Claude Code](https://claude.com/product/claude-code)、[Codex](https://github.com/openai/codex) 等）的共享工作區。跑在你機器上的 Agent 工作階段，可以同時分享給自己的手機、其他裝置或團隊內的所有人。你們可以在任何地方接手和了解大家做的一切事情，並獲得流暢安全的協作體驗。
+我們的產品 [Lody](/zh-hant/docs/team) 是面向團隊和 Coding Agent（[Claude Code](https://claude.com/product/claude-code)、[Codex](https://github.com/openai/codex)、[Antigravity](https://antigravity.google) 等）的共享工作區。跑在你機器上的 Agent 工作階段，可以同時分享給自己的手機、其他裝置或團隊內的所有人。你們可以在任何地方接手和了解大家做的一切事情，並獲得流暢安全的協作體驗。
 
-為了支撐這種多端、多人的即時協作，Lody 採用了市面上比較少見的 [CRDT](https://crdt.tech/) 技術。這篇文章會介紹我們為什麼用 CRDT 來完成多端 Agent 同步，以及為什麼我們單獨設計了新的資料結構 Roost。
+為了支撐這種多端、多人的即時協作，Lody 採用了市面上比較少見的 [CRDT](https://crdt.tech/)（Conflict-free Replicated Data Type，無衝突複製資料型別）技術。這篇文章會介紹我們為什麼用 CRDT 來完成多端 Agent 同步，以及為什麼我們單獨設計了新的資料結構 Roost。
 
 ## 從單機 Agent 到多端協作
 
-Claude Code、Codex、[Antigravity](https://antigravity.google) 這類 Coding Agent 本來面向的是本機場景，預設**一個用戶端程序 ↔ 一個本機 Agent 程序**都在同一台電腦裡。在這個範圍內，如果只需要順帶把輸出分享出去，同步其實很簡單，把跑 Agent 的機器當作中心往其他裝置廣播即可。
+Claude Code、Codex、Antigravity 這類 Coding Agent 本來面向的是本機場景，預設**一個用戶端程序 ↔ 一個本機 Agent 程序**都在同一台電腦裡。在這個範圍內，如果只需要順帶把輸出分享出去，同步其實很簡單，把跑 Agent 的機器當作中心往其他裝置廣播即可。
 
 到了 Lody 的團隊工作區中，情況發生了一些改變。原本只在本機程序間流轉的對話變成了多台裝置、多位成員同時讀寫的共享狀態，本機 Agent 程序同一時刻只按順序處理一輪任務，而手機上的權限確認、同事發來的補充指令、桌面端的中止操作隨時可能同時到達。
 
@@ -47,7 +47,7 @@ Claude Code、Codex、[Antigravity](https://antigravity.google) 這類 Coding Ag
 
 <OfflineConflictDiagram locale="zh-hant" />
 
-CRDT（Conflict-free Replicated Data Type，無衝突複製資料型別）把「怎麼合併」的規則直接寫進了資料結構本身。像 [Figma](https://www.figma.com/) 或線上協作文件那樣，幾個人同時改同一份內容，哪怕有人斷網在本機繼續寫，重新連上網之後兩邊也能自動合併。每台裝置都在本機直接讀寫，同步時把各自產生的增量發給對方，無論訊息按什麼順序到達，兩邊在本機算出來的結果都完全一致。
+CRDT 把「怎麼合併」的規則直接寫進了資料結構本身。像 [Figma](https://www.figma.com/) 或線上協作文件那樣，幾個人同時改同一份內容，哪怕有人斷網在本機繼續寫，重新連上網之後兩邊也能自動合併。每台裝置都在本機直接讀寫，同步時把各自產生的增量發給對方，無論訊息按什麼順序到達，兩邊在本機算出來的結果都完全一致。
 
 <GitVsCrdtDiagram locale="zh-hant" />
 
@@ -55,7 +55,7 @@ Lody 依然有雲端同步伺服器，用來在不同地點的裝置間中轉和
 
 - **多人多機同時改**：工作區裡的專案目錄、待執行的指令佇列、Diff 上的程式碼評論、權限審批都在被多位成員和多台裝置同時修改。放進 CRDT 裡，本機寫入立刻生效，增量透過同步服務匯過來後自動合併。
 - **弱網與離線繼續工作**：搭地鐵、搭飛機、在 Wi-Fi 與 5G 之間頻繁切網，或某台開發機臨時離線時，網路連線隨時可能卡頓、中斷或重傳。放在 CRDT 裡，你依然可以在手機或電腦上本機直接查看程式碼改動、寫 Diff 評論、批權限，或把下一步指令排進佇列；網路恢復後，本機副本從同步服務拉回期間的新增操作並自動合併。
-- **端到端加密（E2EE）**：傳統的服務端合併必須先讀懂明文才能處理衝突；合併全放到每位成員自己的裝置上之後，雲端同步伺服器只負責儲存和轉發加密後的密文增量，這套架構也就天然支援[端到端加密（E2EE）](https://www.cloudflare.com/learning/privacy/what-is-end-to-end-encryption/)。
+- **[端到端加密（E2EE）](https://www.cloudflare.com/learning/privacy/what-is-end-to-end-encryption/)**：傳統的服務端合併必須先讀懂明文才能處理衝突；合併全放到每位成員自己的裝置上之後，雲端同步伺服器只負責儲存和轉發加密後的密文增量，這套架構也就天然支援端到端加密。
 
 <TeamScenariosDiagram locale="zh-hant" />
 
@@ -151,7 +151,7 @@ Roost 以一整輪對話（Turn）為單位做多端同步。輪與輪之間保�
 
 ### 儲存和傳輸分開
 
-Roost 的本機儲存是獨立的，每批寫入都在本機 SQLite 或 IndexedDB 的交易裡一起提交，同時記好待發佇列和接收位置；同步走雲端中繼、區域網直連還是 P2P，或者同時備份到多個遠端，全部由上層傳輸決定。配合端到端加密時，資料先存進本機、加密發出，對端解密並驗完雜湊後合進本機樹。
+Roost 的本機儲存是獨立的，每批寫入都在本機 [SQLite](https://www.sqlite.org/) 或 [IndexedDB](https://developer.mozilla.org/en-US/docs/Web/API/IndexedDB_API) 的交易裡一起提交，同時記好待發佇列和接收位置；同步走雲端中繼、區域網直連還是 P2P，或者同時備份到多個遠端，全部由上層傳輸決定。配合端到端加密時，資料先存進本機、加密發出，對端解密並驗完雜湊後合進本機樹。
 
 <RoostStorageTransportDiagram locale="zh-hant" />
 
@@ -174,11 +174,11 @@ Roost 的本機儲存是獨立的，每批寫入都在本機 SQLite 或 IndexedD
 
 ## Loro 與 Roost 怎麼配合
 
-在 Lody 裡，**[Loro](https://loro.dev)** 管專案目錄、工作階段列表、待執行指令佇列、權限審批、Diff 評論和共享設定這些體量輕、多人高頻並發修改的協作狀態；**Roost** 管體量大、需要按輪分岔和倒序分頁讀取的對話歷史。
+在 Lody 裡，**Loro** 管專案目錄、工作階段列表、待執行指令佇列、權限審批、Diff 評論和共享設定這些體量輕、多人高頻並發修改的協作狀態；**Roost** 管體量大、需要按輪分岔和倒序分頁讀取的對話歷史。
 
 哪怕一個團隊工作區裡已經攢了幾百條歷史工作階段，打開用戶端時 Loro 也只需同步輕量的目錄和活躍指標，側邊欄、任務佇列和審批狀態馬上就能顯示出來；歷史工作階段的正文都留在 Roost 裡，不點開就不佔記憶體也不耗流量，點開之後也只先拉末尾最新一頁。
 
-兩層資料在離開裝置前都做端到端加密，雲端只中轉密文；真正啟動 Agent、讀寫程式碼和跑測試的[執行環境](/zh-hant/docs/machines)，始終留在每位成員自己的開發機上。
+兩層資料在離開裝置前都做端到端加密，雲端只中轉密文；真正啟動 Agent、讀寫程式碼和跑測試的執行環境，始終留在每位成員自己的開發機上。
 
 <LodyLayeredArchDiagram locale="zh-hant" />
 

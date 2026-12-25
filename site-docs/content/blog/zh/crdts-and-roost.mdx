@@ -27,13 +27,13 @@ import {
   TeamScenariosDiagram,
 } from '@site/components/blog-diagrams';
 
-我们的产品 [Lody](/zh/docs/team) 是面向团队和 Coding Agent（[Claude Code](https://claude.com/product/claude-code)、[Codex](https://github.com/openai/codex) 等）的共享工作区。跑在你机器上的 Agent 会话，可以同时共享给自己的手机、其他设备或者团队内的所有人。你们可以在任何地方接手和了解大家做的一切事情，并且获得流畅安全的协作体验。
+我们的产品 [Lody](/zh/docs/team) 是面向团队和 Coding Agent（[Claude Code](https://claude.com/product/claude-code)、[Codex](https://github.com/openai/codex)、[Antigravity](https://antigravity.google) 等）的共享工作区。跑在你机器上的 Agent 会话，可以同时共享给自己的手机、其他设备或者团队内的所有人。你们可以在任何地方接手和了解大家做的一切事情，并且获得流畅安全的协作体验。
 
-为了支撑这种多端、多人的实时协作，Lody 采用了市面上比较少见的 [CRDT](https://crdt.tech/) 技术。这篇文章会介绍我们为什么用 CRDT 来完成多端 Agent 同步，以及为什么我们单独设计了新的数据结构 Roost。
+为了支撑这种多端、多人的实时协作，Lody 采用了市面上比较少见的 [CRDT](https://crdt.tech/)（Conflict-free Replicated Data Type，无冲突复制数据类型）技术。这篇文章会介绍我们为什么用 CRDT 来完成多端 Agent 同步，以及为什么我们单独设计了新的数据结构 Roost。
 
 ## 从单机 Agent 到多端协作
 
-Claude Code、Codex、[Antigravity](https://antigravity.google) 这类 Coding Agent 本来面向的是本机场景，默认**一个客户端进程 ↔ 一个本地 Agent 进程**都在同一台电脑里。在这个范围内，如果只需要顺带把输出分享出去，同步其实很简单，把跑 Agent 的机器当作中心往其他设备广播即可。
+Claude Code、Codex、Antigravity 这类 Coding Agent 本来面向的是本机场景，默认**一个客户端进程 ↔ 一个本地 Agent 进程**都在同一台电脑里。在这个范围内，如果只需要顺带把输出分享出去，同步其实很简单，把跑 Agent 的机器当作中心往其他设备广播即可。
 
 到了 Lody 的团队工作区中，情况发生了一些改变。原本只在本机进程间流转的对话变成了多台设备、多个成员同时读写的共享状态，本地 Agent 进程同一时刻只按顺序处理一轮任务，而手机上的权限确认、同事发来的补充指令、桌面端的中止操作随时可能同时到达。
 
@@ -47,7 +47,7 @@ Claude Code、Codex、[Antigravity](https://antigravity.google) 这类 Coding Ag
 
 <OfflineConflictDiagram locale="zh" />
 
-CRDT（Conflict-free Replicated Data Type，无冲突复制数据类型）把“怎么合并”的规则直接写进了数据结构本身。像 [Figma](https://www.figma.com/) 或飞书文档那样，几个人同时改同一份内容，哪怕有人断网在本地继续写，重新连上网之后两边也能自动合并。每台设备都在本地直接读写，同步时把各自产生的增量发给对方，无论消息按什么顺序到达，两边在本地算出来的结果都完全一致。
+CRDT 把“怎么合并”的规则直接写进了数据结构本身。像 [Figma](https://www.figma.com/) 或[飞书文档](https://www.feishu.cn/product/docs)那样，几个人同时改同一份内容，哪怕有人断网在本地继续写，重新连上网之后两边也能自动合并。每台设备都在本地直接读写，同步时把各自产生的增量发给对方，无论消息按什么顺序到达，两边在本地算出来的结果都完全一致。
 
 <GitVsCrdtDiagram locale="zh" />
 
@@ -55,7 +55,7 @@ Lody 依然有云端同步服务器，用来在不同地点的设备间中转和
 
 - **多人多机同时改**：工作区里的项目目录、待执行的指令队列、Diff 上的代码评论、权限审批都在被多个成员和多台设备同时修改。放进 CRDT 里，本地写入立刻生效，增量通过同步服务汇过来后自动合并。
 - **弱网与离线继续工作**：坐地铁、坐飞机、在 Wi-Fi 和 5G 之间频繁切网，或者某台开发机临时离线时，网络连接随时可能卡顿、中断或重传。放在 CRDT 里，你依然可以在手机或电脑上本地直接查看代码改动、写 Diff 评论、批权限，或者把下一步指令排进队列；网络恢复后，本地副本从同步服务拉回期间的新增操作并自动合并。
-- **端到端加密（E2EE）**：传统的服务端合并必须先读懂明文才能处理冲突；合并全放到每个成员自己的设备上之后，云端同步服务器只负责存储和转发加密后的密文增量，这套架构也就天然支持[端到端加密（E2EE）](https://www.cloudflare.com/learning/privacy/what-is-end-to-end-encryption/)。
+- **[端到端加密（E2EE）](https://www.cloudflare.com/learning/privacy/what-is-end-to-end-encryption/)**：传统的服务端合并必须先读懂明文才能处理冲突；合并全放到每个成员自己的设备上之后，云端同步服务器只负责存储和转发加密后的密文增量，这套架构也就天然支持端到端加密。
 
 <TeamScenariosDiagram locale="zh" />
 
@@ -151,7 +151,7 @@ Roost 以一整轮对话（Turn）为单位做多端同步。轮与轮之间保�
 
 ### 存储和传输分开
 
-Roost 的本地存储是独立的，每批写入都在本地 SQLite 或 IndexedDB 的事务里一起提交，同时记好待发队列和接收位置；同步走云端中继、局域网直连还是 P2P，或者同时备份到多个远端，全部由上层传输决定。配合端到端加密时，数据先存进本地、加密发出，对端解密并验完哈希后合进本地树。
+Roost 的本地存储是独立的，每批写入都在本地 [SQLite](https://www.sqlite.org/) 或 [IndexedDB](https://developer.mozilla.org/en-US/docs/Web/API/IndexedDB_API) 的事务里一起提交，同时记好待发队列和接收位置；同步走云端中继、局域网直连还是 P2P，或者同时备份到多个远端，全部由上层传输决定。配合端到端加密时，数据先存进本地、加密发出，对端解密并验完哈希后合进本地树。
 
 <RoostStorageTransportDiagram locale="zh" />
 
@@ -174,11 +174,11 @@ Roost 的本地存储是独立的，每批写入都在本地 SQLite 或 IndexedD
 
 ## Loro 与 Roost 怎么配合
 
-在 Lody 里，**[Loro](https://loro.dev)** 管项目目录、会话列表、待执行指令队列、权限审批、Diff 评论和共享配置这些体量轻、多人高频并发修改的协作状态；**Roost** 管体量大、需要按轮分叉和倒序分页读取的对话历史。
+在 Lody 里，**Loro** 管项目目录、会话列表、待执行指令队列、权限审批、Diff 评论和共享配置这些体量轻、多人高频并发修改的协作状态；**Roost** 管体量大、需要按轮分叉和倒序分页读取的对话历史。
 
 哪怕一个团队工作区里已经攒了几百条历史会话，打开客户端时 Loro 也只需同步轻量的目录和活跃指针，侧边栏、任务队列和审批状态马上就能显示出来；历史会话的正文都留在 Roost 里，不点开就不占内存也不耗流量，点开之后也只先拉末尾最新一页。
 
-两层数据在离开设备前都做端到端加密，云端只中转密文；真正启动 Agent、读写代码和跑测试的[运行环境](/zh/docs/machines)，始终留在每个成员自己的开发机上。
+两层数据在离开设备前都做端到端加密，云端只中转密文；真正启动 Agent、读写代码和跑测试的运行环境，始终留在每个成员自己的开发机上。
 
 <LodyLayeredArchDiagram locale="zh" />
 
