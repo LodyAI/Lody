@@ -176,11 +176,9 @@ Save machine, agent harness, model, permissions, and instructions as reusable [`
 <p>
   <a href="https://lody.ai/blog/guides/how-to-orchestrate-any-coding-agent-in-lody/">
     <picture>
-      <source media="(prefers-reduced-motion: reduce) and (prefers-color-scheme: light)" srcset="./site-docs/public/_docs-assets/readme-demos/orchestrate-roles-light.poster.jpg" />
-      <source media="(prefers-reduced-motion: reduce)" srcset="./site-docs/public/_docs-assets/readme-demos/orchestrate-roles.poster.jpg" />
-      <source media="(prefers-color-scheme: dark)" srcset="./site-docs/public/_docs-assets/readme-demos/orchestrate-roles.webp" type="image/webp" />
-      <source media="(prefers-color-scheme: light)" srcset="./site-docs/public/_docs-assets/readme-demos/orchestrate-roles-light.webp" type="image/webp" />
-      <img src="./site-docs/public/_docs-assets/readme-demos/orchestrate-roles.poster.jpg" alt="Lody session mentioning @iOS-Triage and fanning out 10 parallel child sessions nested in the sidebar across Codex, Claude Code, Antigravity, Kimi Code, Pi, and @iOS-Triage to triage open issues, then reporting a prioritized v2.4 cut list" width="800" />
+      <source media="(prefers-color-scheme: dark)" srcset="./site-docs/public/_docs-assets/readme-orchestrate-en.webp" />
+      <source media="(prefers-color-scheme: light)" srcset="./site-docs/public/_docs-assets/readme-orchestrate-en-light.webp" />
+      <img src="./site-docs/public/_docs-assets/readme-orchestrate-en.webp" alt="Lody session mentioning @iOS-Triage and fanning out 10 parallel child sessions nested in the sidebar across Codex, Antigravity, Claude Code, Pi, Kimi Code, and @iOS-Triage" width="800" />
     </picture>
   </a>
 </p>
