@@ -79,7 +79,7 @@ function inputScrollsNestedElement(
   return false;
 }
 
-const prefersReducedMotion = (): boolean => {
+export const prefersReducedMotion = (): boolean => {
   try {
     return globalThis.matchMedia?.('(prefers-reduced-motion: reduce)').matches === true;
   } catch {
@@ -134,7 +134,7 @@ const EngineRowItem = memo(function EngineRowItem({
  */
 export function EngineConversationScroller({
   sessionId,
-  rows,
+  renderRow,
   rowMeta,
   item,
   keepMounted,
@@ -166,8 +166,8 @@ export function EngineConversationScroller({
   const widthRef = useRef(0);
   const [scrollElement, setScrollElement] = useState<HTMLDivElement | null>(null);
   const [isSticky, setIsSticky] = useState(() =>
-    entryAnchor && entryAnchor.token > 0 && entryAnchor.rowKey !== null
-      ? false
+    entryAnchor && entryAnchor.token > 0
+      ? entryAnchor.mode === 'follow' || entryAnchor.rowKey === null
       : getSavedScrollState(sessionId)?.intent.kind !== 'read'
   );
   const [revealed, setRevealed] = useState(false);
@@ -252,9 +252,7 @@ export function EngineConversationScroller({
     scrollDebug('engine-mount', {
       sessionId,
       restored:
-        entryAnchor && entryAnchor.token > 0
-          ? 'entry-anchor'
-          : (saved?.intent.kind ?? 'none'),
+        entryAnchor && entryAnchor.token > 0 ? 'entry-anchor' : (saved?.intent.kind ?? 'none'),
     });
   }
   const controller = controllerRef.current;
@@ -606,6 +604,12 @@ export function EngineConversationScroller({
       }
     };
     const onPointerUp = () => controller.setPointerHeld(false);
+    const onPointerMove = (event: PointerEvent) => {
+      if (event.pointerType !== 'touch' && event.buttons === 0) {
+        controller.setPointerHeld(false);
+      }
+    };
+    const onWindowBlur = () => controller.setPointerHeld(false);
     const onTouchStart = (event: TouchEvent) => {
       dispatchTouch({ type: 'touch-start', touch: singleTouch(event.touches) });
     };
@@ -655,6 +659,9 @@ export function EngineConversationScroller({
     element.addEventListener('touchcancel', onTouchCancel, touchOptions);
     ownerDocument.addEventListener('pointerup', onPointerUp, true);
     ownerDocument.addEventListener('pointercancel', onPointerUp, true);
+    ownerDocument.addEventListener('pointermove', onPointerMove, { passive: true, capture: true });
+    const ownerWindow = ownerDocument.defaultView;
+    ownerWindow?.addEventListener('blur', onWindowBlur);
     ownerDocument.addEventListener('keydown', onKeyDown);
     ownerDocument.addEventListener('focusin', onOutsideInput, true);
     ownerDocument.addEventListener('pointerdown', onOutsideInput, true);
@@ -672,6 +679,8 @@ export function EngineConversationScroller({
       element.removeEventListener('touchcancel', onTouchCancel, touchOptions);
       ownerDocument.removeEventListener('pointerup', onPointerUp, true);
       ownerDocument.removeEventListener('pointercancel', onPointerUp, true);
+      ownerDocument.removeEventListener('pointermove', onPointerMove, true);
+      ownerWindow?.removeEventListener('blur', onWindowBlur);
       ownerDocument.removeEventListener('keydown', onKeyDown);
       ownerDocument.removeEventListener('focusin', onOutsideInput, true);
       ownerDocument.removeEventListener('pointerdown', onOutsideInput, true);
@@ -729,7 +738,7 @@ export function EngineConversationScroller({
         style={{ position: 'relative', width: '100%', overflowY: 'clip', overflowAnchor: 'none' }}
       >
         {plan.indices.map((index, position) => {
-          const element = rows[index];
+          const element = renderRow(index);
           if (!element) return null;
           return (
             <EngineRowItem

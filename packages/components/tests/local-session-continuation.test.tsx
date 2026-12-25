@@ -4,8 +4,10 @@ import { createRoot } from 'react-dom/client';
 import { createStore, getDefaultStore, Provider } from 'jotai';
 import { getMachineMetaByIdAtomFamily } from '../src/atoms/machines';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import type { MachineId } from '@lody/shared';
 
 import { useLocalSessionContinuation } from '../src/components/sessions/use-local-session-continuation';
+import { sessionContinuationTarget } from '../src/components/sessions/session-continuation-target';
 
 vi.mock('../src/atoms/machines', async () => {
   const { atom } = await import('jotai');
@@ -287,5 +289,158 @@ describe('local Session continuation', () => {
       { autoDeliver: { fixCi: true, resolveConflicts: true, merge: true } },
     ]);
     expect(container.textContent).toBe('{"fixCi":true,"resolveConflicts":true,"merge":true}');
+  });
+  it('shows a setting change before the Host answers and rolls it back when it fails', async () => {
+    let fail!: () => void;
+    automation.mockImplementation(async ({ command }) => {
+      if (command.type === 'list') return { type: 'list', waits: [] };
+      if (command.type === 'settings')
+        return { type: 'settings', settings: { autoDeliver: false } };
+      await new Promise<void>((_, reject) => {
+        fail = () => reject(new Error('unreachable'));
+      });
+      return undefined;
+    });
+    let latest!: ReturnType<typeof useLocalSessionContinuation>;
+    function View() {
+      latest = useLocalSessionContinuation(target, true, 'Fix login');
+      return <output>{String(latest.value?.autoDeliver)}</output>;
+    }
+    await act(async () => root.render(<View />));
+    expect(container.textContent).toBe('false');
+    let result!: Promise<boolean>;
+    await act(async () => {
+      result = latest.setAutoDeliver({ fixCi: true, resolveConflicts: true, merge: true });
+    });
+    expect(container.textContent).toBe('true');
+    await act(async () => {
+      fail();
+      expect(await result).toBe(false);
+    });
+    expect(container.textContent).toBe('false');
+    expect(toastError).toHaveBeenCalledWith('sessions.continuation.settingsUnknown', {
+      description: 'Fix login',
+    });
+  });
+  it('still sends a queued change, and reports its failure, after the user opens another Session', async () => {
+    let releaseFirst!: () => void;
+    const firstBlocked = new Promise<void>((resolve) => {
+      releaseFirst = resolve;
+    });
+    const configured: string[] = [];
+    automation.mockImplementation(async ({ sessionId, command }) => {
+      if (command.type === 'list') return { type: 'list', waits: [] };
+      if (command.type === 'settings')
+        return { type: 'settings', settings: { recoverCapacity: false } };
+      configured.push(`${sessionId}:${Object.keys(command.settings)[0]}`);
+      if (configured.length === 1) await firstBlocked;
+      if (command.settings.archiveAfterMerge) throw new Error('unreachable');
+      return { type: 'settings', settings: command.settings };
+    });
+    let latest!: ReturnType<typeof useLocalSessionContinuation>;
+    function View({ sessionId }: { sessionId: string }) {
+      latest = useLocalSessionContinuation({ ...target, sessionId }, true);
+      return <output>{String(latest.recoveryEnabled)}</output>;
+    }
+    await act(async () => root.render(<View sessionId="session" />));
+    await act(async () => {
+      void latest.setTweak('recoverCapacity', true);
+      void latest.setTweak('archiveAfterMerge', true);
+    });
+    await act(async () => root.render(<View sessionId="other" />));
+    expect(container.textContent).toBe('false');
+    // The other Session's own change does not wait behind the first one's request.
+    await act(async () => void latest.setTweak('compactWhenIdle', true));
+    expect(configured).toEqual(['session:recoverCapacity', 'other:compactWhenIdle']);
+    await act(async () => releaseFirst());
+    expect(configured).toContain('session:archiveAfterMerge');
+    expect(toastError).toHaveBeenCalledTimes(1);
+  });
+  it('ignores a settings read that started before a confirmed change', async () => {
+    let settings: Record<string, unknown> = { recoverCapacity: false };
+    let releaseRead: (() => void) | undefined;
+    let holdRead = false;
+    automation.mockImplementation(async ({ command }) => {
+      if (command.type === 'list') return { type: 'list', waits: [] };
+      if (command.type === 'settings') {
+        const stale = settings;
+        if (holdRead) await new Promise<void>((resolve) => (releaseRead = resolve));
+        return { type: 'settings', settings: stale };
+      }
+      settings = { ...settings, ...command.settings };
+      return { type: 'settings', settings };
+    });
+    let latest!: ReturnType<typeof useLocalSessionContinuation>;
+    function View() {
+      latest = useLocalSessionContinuation(target, true);
+      return <output>{String(latest.recoveryEnabled)}</output>;
+    }
+    await act(async () => root.render(<View />));
+    holdRead = true;
+    await act(async () => void window.dispatchEvent(new Event('focus')));
+    await act(async () => void (await latest.setTweak('recoverCapacity', true)));
+    await act(async () => releaseRead?.());
+    expect(container.textContent).toBe('true');
+  });
+});
+
+describe('Session continuation target', () => {
+  type WorkspaceRuntime = import('../src/atoms/runtime').WorkspaceRuntime;
+  const runtime = (mode: 'plaintext' | 'e2ee' = 'plaintext') =>
+    ({ workspaceId: 'workspace', contentMode: mode }) as WorkspaceRuntime;
+  const base = {
+    runtime: runtime(),
+    workspaceId: 'workspace',
+    machineId: 'machine',
+    sessionId: 'session',
+    localMachineId: null,
+    lastKnownLocalMachineId: null,
+    requesterUserId: 'user',
+    hasAutomationProofIssuer: true,
+  };
+  it('talks to the desktop CLI over local IPC for its own machine', () => {
+    expect(
+      sessionContinuationTarget({
+        ...base,
+        runtime: runtime('e2ee'),
+        localMachineId: 'machine',
+        hasAutomationProofIssuer: false,
+        requesterUserId: null,
+      })
+    ).toEqual({ workspaceId: 'workspace', machineId: 'machine', sessionId: 'session' });
+  });
+  it('controls another machine remotely, including from a web client with no local machine', () => {
+    const clients: Array<{ local: MachineId | null; lastKnown: MachineId | null }> = [
+      { local: null, lastKnown: null },
+      { local: 'desktop-machine' as MachineId, lastKnown: 'desktop-machine' as MachineId },
+    ];
+    for (const client of clients) {
+      const target = sessionContinuationTarget({
+        ...base,
+        localMachineId: client.local,
+        lastKnownLocalMachineId: client.lastKnown,
+      });
+      expect(target).toMatchObject({
+        workspaceId: 'workspace',
+        machineId: 'machine',
+        sessionId: 'session',
+        remote: { requesterUserId: 'user' },
+      });
+    }
+  });
+  it('keeps the desktop machine on local IPC during a CLI outage instead of calling it remote', () => {
+    expect(
+      sessionContinuationTarget({
+        ...base,
+        localMachineId: null,
+        lastKnownLocalMachineId: 'machine',
+      })
+    ).toBeNull();
+  });
+  it('withholds remote control without a cloud proof issuer, a requester, or plaintext RPC', () => {
+    expect(sessionContinuationTarget({ ...base, hasAutomationProofIssuer: false })).toBeNull();
+    expect(sessionContinuationTarget({ ...base, requesterUserId: null })).toBeNull();
+    expect(sessionContinuationTarget({ ...base, requesterUserId: '' })).toBeNull();
+    expect(sessionContinuationTarget({ ...base, runtime: runtime('e2ee') })).toBeNull();
   });
 });

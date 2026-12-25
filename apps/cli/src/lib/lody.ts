@@ -21,6 +21,7 @@ import { ensureOrdinaryAgentFile, MachineAgentStore } from '@/lib/machine-agent-
 import { MachineRuntime } from '@/lib/machine-runtime';
 import { createSorbetCredentialsHandler } from '@/lib/sorbet-credentials';
 import { startSorbetStoreMirrorLoop, type SorbetStoreMirrorLoop } from '@/lib/sorbet-store-mirror';
+import { retireSorbetAcpService } from '@/lib/sorbet-service-retire';
 import { Logger } from '@/utils/logger';
 import {
   getServerNow,
@@ -73,6 +74,8 @@ const BUILTIN_AGENT_CONFIG_MAX_RETRY_DELAY_MS = 5 * 60_000;
 interface LodyOptions {
   resolveStandalonePluginOperation?: ResolveStandalonePluginOperation;
   localPlugin?: () => PluginRuntime | undefined;
+  /** Starts a local-IPC-only plugin host for non-E2EE workspaces without a fleet-owned host. */
+  enableLocalPlugin?: boolean;
   /** A successful authenticated ledger read of this encrypted workspace; see Fleet. */
   onEncryptedAuthorityConfirmed?: (startedAt: AuthorityStamp) => void;
   /** True while execution relies on an outage window, with that window's ends. */
@@ -135,6 +138,8 @@ interface LodyOptions {
   workspaceWatchCoordinator?: WorkspaceWatchCoordinatorApi;
   readWorkspaceAccess?: () => DaemonWorkspaceAccess;
   tonboHold?: TonboHoldHandle;
+  /** Multi-workspace hosts (`LodyFleet`) retire the machine-wide Sorbet service once on global shutdown. */
+  retireSorbetOnCleanup?: boolean;
   cloudPort: CloudPort;
   /** A verified encrypted owner promoted in place by local pairing activation. `create`
    * takes ownership: it closes this handle itself if it fails before returning. */
@@ -153,6 +158,7 @@ export class Lody {
   private cleanedUp = false;
   private startingEncryptedHost?: PluginRuntime;
   private encryptedPlugin?: Promise<PluginRuntime | undefined>;
+  private localPluginHost?: Promise<PluginRuntime | undefined>;
   private encryptedWorkspace?: CliE2eeWorkspaceLegacy;
   private stopDeviceNote?: () => void;
   private encryptedRevocation: 'e2ee_member_removed' | 'e2ee_device_revoked' | undefined;
@@ -513,7 +519,7 @@ export class Lody {
         return undefined;
       return options.contentMode === 'e2ee'
         ? (this.startingEncryptedHost ?? (await this.encryptedPlugin))
-        : options.localPlugin?.();
+        : (options.localPlugin?.() ?? (await this.localPluginHost));
     };
     this.runtime = new MachineRuntime({
       sessionManagerFactory: () =>
@@ -532,7 +538,9 @@ export class Lody {
           if (this.cleanedUp || process.env.LODY_PLUGIN_SAFE_MODE === '1')
             throw new Error('Plugin host unavailable');
           const daemon =
-            options.contentMode === 'e2ee' ? await this.encryptedPlugin : options.localPlugin?.();
+            options.contentMode === 'e2ee'
+              ? await this.encryptedPlugin
+              : (options.localPlugin?.() ?? (await this.localPluginHost));
           if (
             !daemon ||
             this.cleanedUp ||
@@ -660,6 +668,44 @@ export class Lody {
       { workspaceId: this.workspaceId },
       async () => await this.runtime.initialize()
     );
+    if (
+      this.options.enableLocalPlugin &&
+      !this.encryptedWorkspace &&
+      !this.options.localPlugin &&
+      process.env.LODY_PLUGIN_SAFE_MODE !== '1'
+    ) {
+      this.localPluginHost ??= (async () => {
+        const [{ makePluginRuntime, Registry }, { getLodyDataDir }] = await Promise.all([
+          import('../plugins/plugin-runtime'),
+          import('@lody/shared/node/installation-profile'),
+        ]);
+        if (this.cleanedUp) return undefined;
+        const host: PluginRuntime = makePluginRuntime(
+          path.join(getLodyDataDir(), 'plugins', encodeURIComponent(this.workspaceId)),
+          this.workspaceId,
+          this.machineId,
+          (m) => this.logger.warn(m),
+          undefined,
+          composeMachineHostDispatch(this.options.resolveStandalonePluginOperation),
+          (frame) => this.admitPluginEvent(frame),
+          projectConfigStore(() => this.documentManager, this.workspaceId, this.machineId)
+        );
+        try {
+          await host.runPromise(Effect.flatMap(Registry, (r) => r.start));
+          if (this.cleanedUp) {
+            await host.dispose();
+            return undefined;
+          }
+          return host;
+        } catch (error) {
+          await host.dispose().catch(() => this.logger.warn('Local plugin cleanup failed'));
+          throw error;
+        }
+      })().catch(() => {
+        this.logger.warn('Local plugin host unavailable');
+        return undefined;
+      });
+    }
     if (this.encryptedWorkspace && process.env.LODY_PLUGIN_SAFE_MODE !== '1') {
       const identity = this.encryptedWorkspace;
       this.encryptedPlugin ??= (async () => {
@@ -961,10 +1007,29 @@ export class Lody {
       try {
         await this.runtime.cleanup();
       } finally {
+        if (this.options.retireSorbetOnCleanup !== false) {
+          // The Sorbet ACP service is a detached daemon, not a child of this
+          // process; only an explicit retire releases its install-tree file
+          // locks (the NSIS upgrade path) instead of waiting out its idle
+          // timeout. Unconditional and best-effort: the drain behavior is the
+          // service's own, and an exit path must never fail.
+          try {
+            const retired = await retireSorbetAcpService();
+            this.logger.debug(
+              `[sorbet-acp-service] Retire ${retired ? 'acknowledged' : 'not acknowledged'}`
+            );
+          } catch (error) {
+            this.logger.debug(`[sorbet-acp-service] Retire failed: ${formatErrorMessage(error)}`);
+          }
+        }
         try {
           if (!this.startReceipt) await this.documentManager.cleanUp?.();
         } finally {
-          await (await this.encryptedPlugin)?.dispose();
+          try {
+            await (await this.encryptedPlugin)?.dispose();
+          } finally {
+            await (await this.localPluginHost)?.dispose();
+          }
         }
       }
     }
@@ -992,6 +1057,32 @@ export class Lody {
   ): Promise<LocalSessionControlResponse[]> {
     const responses = await this.runtime.dispatchLocalMessageForResponse(message, options);
     return responses as LocalSessionControlResponse[];
+  }
+
+  setBotTriggers(
+    service: import('@/automations/connectors/service').BotTriggerService | undefined
+  ): void {
+    this.runtime.setBotTriggers(service);
+  }
+
+  setBotCollabRequests(
+    service: import('@/bot/bot-collab-request-service').BotCollabRequestService | undefined
+  ): void {
+    this.runtime.setBotCollabRequests(service);
+  }
+
+  enqueueSessionCheck(sessionId: SessionId): void {
+    this.runtime.enqueueSessionCheck(sessionId);
+  }
+
+  readBotStoreDiagnostics(sessionId: SessionId) {
+    return this.runtime.readBotStoreDiagnostics(sessionId);
+  }
+
+  getBotChannelMediaStore():
+    | import('@/automations/connectors/types').BotChannelMediaStore
+    | undefined {
+    return this.runtime.getBotChannelMediaStore();
   }
 
   async dispatchLocalMachineRpc(

@@ -18,7 +18,7 @@
 
 - **Message Queue & Steer** — Sending while a turn is running places messages in the session queue above the composer, where you can inspect, edit/replace, withdraw, or steer the active turn (`lody_session_queue` / `lody_session_chat`). Pressing Stop retains paused queue drafts rather than discarding them.
 - **Edit in a new tab** — When this option appears in the fork menu on your earlier plain-text prompt, it starts a tab after the preceding completed reply. Edit the draft and send it when ready. The original conversation keeps its later messages. Both tabs share the current files, so forking does not undo file changes.
-- **Share as image** — In versions with **PNG width**, enter a whole number of pixels to scale the copied or saved image. **Chat** and **Post** control line wrapping. Clear the width to use automatic sizing.
+- **Share as image** — Drag the **Canvas width** slider to adjust the **Chat** or **Post** layout. Text wraps automatically at the same font size. Copied and exported images match the preview.
 - **Quotes & Ask-Question notes** — Quote specific spans of earlier messages into a reply (requires target daemon `messageQuotes` support), and attach free-text notes when answering structured agent multiple-choice questions.
 - **Session Tabs** — Click `+` in the session tab bar to open child chats sharing the parent's machine, branch, worktree, and uncommitted files, or open file and diff tabs beside chat:
   - Drag tabs to reorder (persisted per browser); double-click a chat tab to rename.
@@ -42,8 +42,8 @@
 - **Files & Editor** — Browse the session file tree in the right panel. Small workspace text files open in the editable viewer (`Mod+S` to save); large files open in a bounded paged read-only viewer; paths outside the workspace open read-only. On desktop local sessions, use **Open in** in the header to launch VS Code, Zed, Xcode, Sublime Text, or custom templates (`Settings -> Preferences -> Path launchers` using `{path}`).
 - **Diff Viewer & Diff Comments** — Inspect single-round or full-session (`Changes`) diffs. Hover a line number and click `+` (or tap on mobile) to add Markdown **Diff Comments** (`Cmd/Ctrl+Enter`). Reply, **Resolve**/**Unresolve**, send a thread back to chat, or turn on **Sync to GitHub** on PR-linked sessions.
 - **Lody Preview (Web)** — When an agent starts a dev server and reports it via `lody_report_preview_candidate`, open the **Preview** / **Browser** panel:
-  - Local desktop sessions can use **Design mode** directly without a tunnel.
-  - Remote or shared sessions use **Preview Remote -> Create connection**.
+  - Reports only register candidates. Same-machine desktop viewing stays local even if sharing fails.
+  - Remote access or **Share preview** creates a Quick Tunnel on demand.
   - Includes desktop/tablet/mobile viewports, rotation, zoom/pan, share URL copy, and **Visual Annotations** (click any UI element to attach a comment and send the element target + feedback into chat).
 - **Simulator & Emulator Preview** — Preview running iOS Simulators (macOS hosts) or Android Emulators inside Lody via `lody_simulator_preview` (`list`, `start`, `status`, `stop`). The tool streams/controls device preview state; building and installing the app remains separate.
 - **Lody Review (`lody review`)** — Renders a `.review.md` or `.review.json[.gz|.br]` code review into a standalone local `file://` HTML report without requiring Lody sign-in:

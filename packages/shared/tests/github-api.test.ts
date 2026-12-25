@@ -1,7 +1,10 @@
 import { afterEach, describe, expect, it, vi } from 'vitest';
 
 import {
+  clearPublicGitHubEtagCacheForTest,
   GitHubFileTooLargeError,
+  GitHubPermissionError,
+  GitHubRateLimitError,
   githubCreatePRReviewComment,
   githubEnablePullRequestAutoMerge,
   githubFetchBranches,
@@ -21,6 +24,11 @@ import {
   isGitHubAutoMergeCleanStatusError,
   normalizeCheckRunsSummary,
 } from '../src/github-api';
+import {
+  isMachineOwnerGitHubControlAction,
+  MachineGitHostControlOperationSchema,
+  requiredGitHostControlVersion,
+} from '../src/git-host';
 
 describe('GitHub pull request merge', () => {
   const base = 'https://api.github.com/repos/owner/repo/pulls/42/merge';
@@ -653,6 +661,257 @@ description: Checks diffs
     expect(result.contentFingerprint).toBe('commit-sha');
     expect(result.treeTruncated).toBe(false);
   });
+
+  it('discovers root skills-lock.json in the tree path, enriches in-repo local skills, and skips cross-repo fetches', async () => {
+    const localSkillMarkdown = `---
+name: workspace-helper
+description: Local skill declared via skills-lock.json
+version: 1.3.0
+author: repo-team
+---
+## Usage
+Run the workspace helper.
+`;
+    const lockJson = JSON.stringify({
+      version: 2,
+      skills: {
+        'external-review': {
+          commit: 'de86a3b8461833376ede9c1ad03cf267d9056432',
+          ref: 'v1.14.5',
+          skillPath: 'skills/external-review/SKILL.md',
+          source: 'example-org/external-review',
+          sourceType: 'github',
+        },
+        'workspace-helper': {
+          source: './skills',
+          sourceType: 'local',
+        },
+        'escaped-local': {
+          source: '../outside-repo',
+          sourceType: 'local',
+        },
+      },
+    });
+    const requestedUrls: string[] = [];
+    const fetchMock = vi.fn(async (input: string | URL | Request) => {
+      const url = String(input);
+      requestedUrls.push(url);
+      if (url.includes('/git/trees/commit-sha?recursive=1')) {
+        return new Response(
+          JSON.stringify({
+            truncated: false,
+            tree: [
+              { path: 'skills-lock.json', type: 'blob', sha: 'lock-sha', mode: '100644' },
+              { path: 'skills', type: 'tree', sha: 'skills-tree' },
+              { path: 'skills/workspace-helper', type: 'tree', sha: 'helper-tree' },
+              {
+                path: 'skills/workspace-helper/SKILL.md',
+                type: 'blob',
+                sha: 'helper-md',
+                mode: '100644',
+              },
+            ],
+          })
+        );
+      }
+      if (url.includes('/contents/skills-lock.json')) {
+        return new Response(lockJson);
+      }
+      if (url.includes('/contents/skills/workspace-helper/SKILL.md')) {
+        return new Response(localSkillMarkdown);
+      }
+      return new Response('not found', { status: 404 });
+    });
+    vi.stubGlobal('fetch', fetchMock);
+
+    const result = await githubFetchProjectSkillsAtCommit('token', 'owner/repo', 'commit-sha', [
+      '.agents/skills',
+      'skills',
+    ]);
+
+    expect(requestedUrls.some((url) => url.includes('example-org/external-review'))).toBe(false);
+    expect(
+      requestedUrls.filter((url) => url.includes('/contents/skills/workspace-helper/SKILL.md'))
+    ).toHaveLength(1);
+
+    const lockGroup = result.groups.find((group) => group.dir === 'skills-lock.json');
+    expect(lockGroup).toEqual({
+      scope: 'project',
+      dir: 'skills-lock.json',
+      sourceKind: 'lockfile',
+      truncated: false,
+      skills: [
+        {
+          id: 'skills-lock.json/escaped-local',
+          name: 'escaped-local',
+          relativePath: '../outside-repo',
+          isSymlink: false,
+          lockfile: {
+            source: '../outside-repo',
+            sourceType: 'local',
+          },
+        },
+        {
+          id: 'skills-lock.json/external-review',
+          name: 'external-review',
+          relativePath: 'skills/external-review/SKILL.md',
+          isSymlink: false,
+          lockfile: {
+            source: 'example-org/external-review',
+            sourceType: 'github',
+            ref: 'v1.14.5',
+            commit: 'de86a3b8461833376ede9c1ad03cf267d9056432',
+            skillPath: 'skills/external-review/SKILL.md',
+          },
+        },
+        {
+          id: 'skills-lock.json/workspace-helper',
+          name: 'workspace-helper',
+          description: 'Local skill declared via skills-lock.json',
+          version: '1.3.0',
+          author: 'repo-team',
+          relativePath: 'skills/workspace-helper/SKILL.md',
+          isSymlink: false,
+          content: '## Usage\nRun the workspace helper.',
+          lockfile: {
+            source: './skills',
+            sourceType: 'local',
+          },
+        },
+      ],
+    });
+  });
+
+  it('discovers root skills-lock.json in the truncated tree contents fallback path', async () => {
+    const localSkillMarkdown = `---
+name: catalog-helper
+description: Loaded via contents fallback
+---
+Body text
+`;
+    const lockJson = JSON.stringify({
+      version: 2,
+      skills: {
+        'catalog-helper': {
+          source: './custom-skills',
+          sourceType: 'local',
+        },
+        'remote-lint': {
+          commit: '1234567890abcdef',
+          source: 'example-org/remote-lint',
+          sourceType: 'github',
+        },
+      },
+    });
+    const fetchMock = vi.fn(async (input: string | URL | Request, init?: RequestInit) => {
+      const url = String(input);
+      const accept = new Headers(init?.headers).get('accept') ?? '';
+      if (url.includes('/git/trees/commit-sha?recursive=1')) {
+        return new Response(JSON.stringify({ truncated: true, tree: [] }));
+      }
+      if (url.includes('/contents/skills-lock.json')) {
+        if (accept.includes('vnd.github.raw')) {
+          return new Response(lockJson);
+        }
+        return new Response(
+          JSON.stringify({ name: 'skills-lock.json', path: 'skills-lock.json', type: 'file' })
+        );
+      }
+      if (url.includes('/contents/custom-skills/catalog-helper/SKILL.md')) {
+        if (accept.includes('vnd.github.raw')) {
+          return new Response(localSkillMarkdown);
+        }
+        return new Response(
+          JSON.stringify({
+            name: 'SKILL.md',
+            path: 'custom-skills/catalog-helper/SKILL.md',
+            type: 'file',
+          })
+        );
+      }
+      return new Response('not found', { status: 404 });
+    });
+    vi.stubGlobal('fetch', fetchMock);
+
+    const result = await githubFetchProjectSkillsAtCommit('token', 'owner/repo', 'commit-sha', [
+      '.agents/skills',
+    ]);
+
+    expect(result.treeTruncated).toBe(true);
+    expect(result.groups).toEqual([
+      {
+        scope: 'project',
+        dir: 'skills-lock.json',
+        sourceKind: 'lockfile',
+        truncated: false,
+        skills: [
+          {
+            id: 'skills-lock.json/catalog-helper',
+            name: 'catalog-helper',
+            description: 'Loaded via contents fallback',
+            relativePath: 'custom-skills/catalog-helper/SKILL.md',
+            isSymlink: false,
+            content: 'Body text',
+            lockfile: {
+              source: './custom-skills',
+              sourceType: 'local',
+            },
+          },
+          {
+            id: 'skills-lock.json/remote-lint',
+            name: 'remote-lint',
+            relativePath: 'example-org/remote-lint',
+            isSymlink: false,
+            lockfile: {
+              source: 'example-org/remote-lint',
+              sourceType: 'github',
+              commit: '1234567890abcdef',
+            },
+          },
+        ],
+      },
+    ]);
+  });
+
+  it('ignores malformed skills-lock.json without breaking normal skill discovery', async () => {
+    const fetchMock = vi.fn(async (input: string | URL | Request) => {
+      const url = String(input);
+      if (url.includes('/git/trees/commit-sha?recursive=1')) {
+        return new Response(
+          JSON.stringify({
+            truncated: false,
+            tree: [
+              { path: 'skills-lock.json', type: 'blob', sha: 'bad-lock', mode: '100644' },
+              { path: '.agents/skills', type: 'tree', sha: 'tree-agents' },
+              { path: '.agents/skills/review', type: 'tree', sha: 'tree-review' },
+              {
+                path: '.agents/skills/review/SKILL.md',
+                type: 'blob',
+                sha: 'skill-md',
+                mode: '100644',
+              },
+            ],
+          })
+        );
+      }
+      if (url.includes('/contents/skills-lock.json')) {
+        return new Response('{ malformed json');
+      }
+      if (url.includes('/contents/.agents/skills/review/SKILL.md')) {
+        return new Response('---\nname: review\n---\nCheck diff');
+      }
+      return new Response('not found', { status: 404 });
+    });
+    vi.stubGlobal('fetch', fetchMock);
+
+    const result = await githubFetchProjectSkillsAtCommit('token', 'owner/repo', 'commit-sha', [
+      '.agents/skills',
+    ]);
+
+    expect(result.groups).toHaveLength(1);
+    expect(result.groups[0]?.dir).toBe('.agents/skills');
+    expect(result.groups[0]?.skills[0]?.name).toBe('review');
+  });
 });
 
 describe('githubFetchIssuesAndPRs', () => {
@@ -842,5 +1101,112 @@ describe('GitHub branch listing', () => {
 
     expect(all.defaultBranch).toBe('trunk');
     expect(all.branches).toEqual([...branchNames].sort((a, b) => a.localeCompare(b)));
+  });
+});
+
+describe('public GitHub PR ETag caching, rate-limit classification, and v4 git-host control', () => {
+  afterEach(() => {
+    clearPublicGitHubEtagCacheForTest();
+    vi.unstubAllGlobals();
+  });
+
+  const samplePrPayload = {
+    number: 661,
+    node_id: 'PR_kwDO_661',
+    title: 'Fix public PR reliability',
+    body: 'Body text',
+    state: 'open',
+    merged: false,
+    draft: false,
+    html_url: 'https://github.com/org/repo/pull/661',
+    base: { ref: 'main', sha: 'base-sha' },
+    head: { ref: 'feat/fix', sha: 'head-sha' },
+    user: null,
+    created_at: '2026-12-01T00:00:00Z',
+    updated_at: '2026-12-01T01:00:00Z',
+    merged_at: null,
+    closed_at: null,
+    additions: 10,
+    deletions: 2,
+    changed_files: 1,
+    commits: 1,
+    mergeable: true,
+    mergeable_state: 'clean',
+  };
+
+  it('reuses cached unauthenticated GET JSON on 304 Not Modified via If-None-Match', async () => {
+    const seenIfNoneMatch: Array<string | null> = [];
+    let calls = 0;
+    vi.stubGlobal('fetch', async (_url: string, init?: RequestInit) => {
+      calls += 1;
+      const headers = new Headers(init?.headers);
+      seenIfNoneMatch.push(headers.get('if-none-match'));
+      if (calls === 1) {
+        return new Response(JSON.stringify(samplePrPayload), {
+          status: 200,
+          headers: { ETag: 'W/"pr-661-v1"' },
+        });
+      }
+      return new Response(null, { status: 304 });
+    });
+
+    const first = await githubFetchPullRequestDetails('', 'org/repo', 661, { cache: 'reload' });
+    const second = await githubFetchPullRequestDetails('', 'org/repo', 661, { cache: 'reload' });
+
+    expect(first.title).toBe('Fix public PR reliability');
+    expect(second).toEqual(first);
+    expect(seenIfNoneMatch).toEqual([null, 'W/"pr-661-v1"']);
+  });
+
+  it('throws GitHubRateLimitError instead of GitHubPermissionError when check-runs or PR reads hit 403 rate limit', async () => {
+    vi.stubGlobal(
+      'fetch',
+      async () =>
+        new Response(JSON.stringify({ message: 'API rate limit exceeded for 1.2.3.4' }), {
+          status: 403,
+          headers: { 'x-ratelimit-remaining': '0', 'x-ratelimit-reset': '1800000000' },
+        })
+    );
+
+    const prErr = await githubFetchPullRequestDetails('', 'org/repo', 661).catch((e) => e);
+    expect(prErr).toBeInstanceOf(GitHubRateLimitError);
+    expect((prErr as GitHubRateLimitError).resetAtMs).toBe(1_800_000_000_000);
+
+    const checksErr = await githubFetchCheckRuns('', 'org/repo', 'head-sha').catch((e) => e);
+    expect(checksErr).toBeInstanceOf(GitHubRateLimitError);
+    expect(checksErr).not.toBeInstanceOf(GitHubPermissionError);
+  });
+
+  it('validates v4 owner-only GitHub PR control operations and gates them consistently', () => {
+    const detailsOp = MachineGitHostControlOperationSchema.parse({
+      action: 'github-pr-get-details',
+      repoFullName: 'recall-org/Recall',
+      prNumber: 661,
+    });
+    expect(requiredGitHostControlVersion(detailsOp.action)).toBe(4);
+    expect(isMachineOwnerGitHubControlAction(detailsOp.action)).toBe(true);
+
+    const changesOp = MachineGitHostControlOperationSchema.parse({
+      action: 'github-pr-get-changes',
+      repoFullName: 'recall-org/Recall',
+      prNumber: 661,
+      baseRef: 'main',
+      headSha: 'abc123',
+      selection: { type: 'all' },
+    });
+    expect(requiredGitHostControlVersion(changesOp.action)).toBe(4);
+    expect(isMachineOwnerGitHubControlAction(changesOp.action)).toBe(true);
+
+    const fileOp = MachineGitHostControlOperationSchema.parse({
+      action: 'github-pr-get-file-content',
+      repoFullName: 'recall-org/Recall',
+      path: 'src/index.ts',
+      baseSha: 'base123',
+      headSha: 'head123',
+      status: 'modified',
+    });
+    expect(requiredGitHostControlVersion(fileOp.action)).toBe(4);
+    expect(isMachineOwnerGitHubControlAction(fileOp.action)).toBe(true);
+    expect(isMachineOwnerGitHubControlAction('list-gitlab-mrs')).toBe(false);
   });
 });

@@ -22,6 +22,7 @@ import type { ElectronIpcServices } from '../../../../apps/electron/src/main/ipc
 export type IpcServices = ElectronIpcServices;
 
 export type LodyIpcInvokeBridge = {
+  privateSessions?: boolean;
   nativeWorkspaceMeta?: boolean;
   invoke: (channel: string, ...args: unknown[]) => Promise<unknown>;
   on?: (channel: string, listener: (payload: unknown) => void) => () => void;
@@ -120,6 +121,9 @@ const getIpcPushSchemas = (): Partial<{ [K in keyof IpcPushMap]: z.ZodType<IpcPu
     'e2ee.accessLost': z
       .object({ workspaceId: z.string().min(1), reason: z.literal('reader-dropped').optional() })
       .passthrough(),
+    'e2ee.sealingHeld': z
+      .object({ workspaceId: z.string().min(1), held: z.boolean() })
+      .passthrough(),
   };
   return ipcPushSchemas;
 };
@@ -210,6 +214,7 @@ export function getPublicBrowserBridge() {
         visible,
         ...(trackInteraction === undefined ? {} : { trackInteraction }),
       }),
+    captureSnapshot: (browserId: string) => pub.captureSnapshot({ browserId }),
     destroy: (browserId: string) => pub.destroy({ browserId }),
     clearSiteData: (browserId: string, url: string) => pub.clearSiteData({ browserId, url }),
     listExternalProfiles: () => pub.listExternalProfiles(),

@@ -1,6 +1,6 @@
 # Static conversation sharing
 
-Status: draft
+Status: approved · [approval](../.agents/notes/implemented/architecture/2026-10-28-e2ee-spec-approval.md#implemented-state-as-of-2026-12-23)
 Translation: current
 
 [中文](session-sharing.zh.md)
@@ -232,8 +232,7 @@ are issued only from published deployments.
 
 ## Implementation status and evidence
 
-This is an in-progress breaking cutover, not a released or fully verified feature.
-The portable package/export/client and management surfaces are implemented locally.
+The portable package/export/client and management surfaces are implemented.
 The anonymous reader now pins a deployment, reads JSON without a Loro subscription,
 and presents the opened-by tree, child Tabs and side conversations. Markdown uses
 the existing copy builder on demand; the app and reader share omission notices.
@@ -246,7 +245,8 @@ Typed resources are copied; arbitrary Markdown/ACP resource URIs remain text and
 are disclosed before confirmation, never fetched with workspace authority.
 Reader production-build browser checks cover layout, pinned deployments,
 credential changes, revocation and inert media. Service integration is validated
-separately; no hosted deployment or native-device acceptance is asserted here.
+separately. Hosted sharing is live in production (owner-confirmed on 2026-12-23);
+no native-device acceptance is asserted here.
 
 The conversation header reads the same management row read-only to state
 publication; it is capability-gated, so a local build makes no such request.
@@ -255,5 +255,6 @@ publication; it is capability-gated, so a local build makes no such request.
 [exporter](../packages/shared/src/session-share-export.ts),
 [management DTOs](../packages/cloud-api/src/session-sharing.ts),
 [Settings surface](../packages/components/src/components/settings/share-management-setting.tsx).
-Service authorization and deployment acceptance cannot be established by this
-public repository alone. This revision has no linked human spec approval.
+Shares are static copies rather than grants on the source stream
+([decision](../.agents/notes/implemented/architecture/2026-09-12-static-session-sharing.md)).
+Service authorization cannot be verified from this public repository alone.

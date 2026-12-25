@@ -1,5 +1,18 @@
 import { useRouter } from '@tanstack/react-router';
 
+export function buildPluginPanelCloseNavigation(
+  pathname: string,
+  panelParams: URLSearchParams
+): { href: string; replace: true } {
+  const next = new URLSearchParams(panelParams);
+  next.delete('panel');
+  const query = next.toString();
+  return {
+    href: pathname + (query ? `?${query}` : ''),
+    replace: true,
+  };
+}
+
 export function usePluginNavigation() {
   const router = useRouter({ warn: false });
   const navigate = (
@@ -21,14 +34,14 @@ export function usePluginNavigation() {
           ? ['projects', target!.machineId, target!.projectId!, 'p', plugin, item]
           : ['p', plugin, item];
     const path = '/' + [workspace, ...segments].map(encodeURIComponent).join('/');
-    const search = new URLSearchParams(
-      kind === 'panel' && path === router.state.location.pathname
-        ? router.state.location.searchStr
-        : ''
-    );
+    const samePathPanel = kind === 'panel' && path === router.state.location.pathname;
+    const search = new URLSearchParams(samePathPanel ? router.state.location.searchStr : '');
     for (const [key, value] of Object.entries(params)) search.set(key, value);
     if (kind === 'panel') search.set('panel', `${plugin}:${item}`);
-    void router.navigate({ href: path + (search.size ? '?' + search : '') });
+    void router.navigate({
+      href: path + (search.size ? '?' + search : ''),
+      ...(samePathPanel ? { replace: true } : {}),
+    });
   };
   return Object.assign(navigate, {
     setParams(caller: string, next: Readonly<Record<string, string>>, replace = false) {

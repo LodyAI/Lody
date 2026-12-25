@@ -31,7 +31,7 @@
   HTTP probe, await edge registration and query DNS records through an isolated
   Resolver, not OS hostname lookup: early NXDOMAIN can poison proxy/TUN caches.
   Registration, DNS and HTTP share the startup deadline. DNS publication has a
-  3-second budget with progressive retry backoff: persistent negative answers (including filtered/split DNS)
+  1.5-second budget with progressive retry backoff: persistent negative answers (including filtered/split DNS)
   then fall back to the public `/__lody_preview_health` probe, as do transport failures. Never
   hardcode public IPs or treat DNS/registration as readiness. Local viewing skips this gate.
   Public probes hit `/__lody_preview_health` in memory (never the user app) and do not renew idle time.
@@ -98,24 +98,22 @@
 - Loopback means a literal address or the exact name `localhost`. `classifyBrowserHostname` reads
   the hostname text, so any `*.localhost` name passes it while a search domain or rebinding record
   can point that name at a LAN host.
-- `preview-target-transport.ts` binds probes and forwarding to the same literal loopback
+- `createPreviewTargetTransport` in `local-preview-proxy.ts` binds probes and forwarding to the same literal loopback
   address, retaining the approved Host/TLS identity. HTTP uses an endpoint-owned keep-alive
   `node:http`/`node:https` Agent (zero forced decompression, `TCP_NODELAY`) and WS the same
   fixed lookup; ambient DNS and global HTTP proxies cannot retarget it.
   Closing an endpoint destroys its agent. IPv4/IPv6-only localhost services are
   probed in parallel so either works without changing the user's listener configuration.
-- User-triggered remote controls still require fresh target approval. A valid local
-  Agent report may start preparation using ONLY the active execution's user identity,
-  which must pass Session access authorization; never infer it from session/daemon ownership.
-  Keep this trusted entry separate from remote report payloads. Coalesce same-origin
-  preparation and cancel queued work on replacement, revoke and Session cleanup.
-  `reportedStarts` owns eager cancellation; `cancelled` is only for manual creation.
+- Agent reports only validate and record candidates. Same-machine desktop
+  viewing uses the local proxy even when sharing fails. Only an approved remote
+  visit or explicit sharing may start a Quick Tunnel. Validate the target and
+  fresh user approval before creating or reusing a remote endpoint.
   Keep generation guards inside serialized preview-state writes and invalidate
   reports still validating during full cleanup.
   Validate path-relative targets here.
 - The local preview proxy must never forward an OBSERVED WebSocket close code into a Close frame.
   RFC 6455 reserves 1005/1006 for local observation, so `ws` throws from a TCP callback and kills
-  the CLI with the active Agent session. Mirror the shape instead (`mirrorWebSocketClose` in
+  the CLI with the active Agent session. Mirror the shape instead (`mirrorWsClose` in
   `local-preview-proxy.ts`): `terminate()` for 1006, code-less `close()` for 1005. Both
   directions, plus the local-socket `error` handler, which must not pre-empt that mirror once the
   connection is open.

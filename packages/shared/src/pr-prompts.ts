@@ -106,12 +106,28 @@ const mergeMethodPhrase = (method: MergePrMethod | undefined): string => {
 };
 
 /** English text of the Fix CI request; the UI sends its localized copy. */
-export const buildFixCiRequest = (target: PrPromptTarget): string =>
-  `Fix the failing CI checks of ${prSubject(target)}`;
+export const buildFixCiRequest = (
+  target: PrPromptTarget & { mergeQueueFailure?: { commitSha?: string | null } }
+): string => {
+  if (target.mergeQueueFailure) {
+    const commitSuffix = target.mergeQueueFailure.commitSha
+      ? ` (merge queue commit ${target.mergeQueueFailure.commitSha})`
+      : '';
+    return `Fix the failing merge queue CI checks of ${prSubject(target)}${commitSuffix}`;
+  }
+  return `Fix the failing CI checks of ${prSubject(target)}`;
+};
 
 /** English text of the Resolve Conflicts request; the UI sends its localized copy. */
 export const buildResolveConflictsRequest = (target: PrPromptTarget): string =>
   `Resolve the merge conflicts of ${prSubject(target)}`;
+
+const ghAuthSuffix = (provider?: PrPromptProvider): string =>
+  !provider || provider === 'github' ? ` ${GH_AUTH_FACT}` : '';
+
+/** Auto delivery's request to convert a draft PR/MR to ready for review. */
+export const buildMarkReadyPrRequest = (target: PrPromptTarget): string =>
+  `Mark ${prSubject(target)} as ready for review.${ghAuthSuffix(target.provider)}`;
 
 /**
  * Auto delivery's merge request: the request plus the commit whose checks Lody
@@ -119,10 +135,8 @@ export const buildResolveConflictsRequest = (target: PrPromptTarget): string =>
  */
 export const buildMergePrRequest = (
   target: PrPromptTarget & { headSha: string; mergeMethod?: MergePrMethod }
-): string => {
-  const authNote = !target.provider || target.provider === 'github' ? ` ${GH_AUTH_FACT}` : '';
-  return `Merge ${prSubject(target)}${mergeMethodPhrase(target.mergeMethod)}. Its checks passed on head commit ${target.headSha}.${authNote}`;
-};
+): string =>
+  `Merge ${prSubject(target)}${mergeMethodPhrase(target.mergeMethod)}. Its checks passed on head commit ${target.headSha}.${ghAuthSuffix(target.provider)}`;
 
 /** Origin line of every request Auto delivery sends, like the Info Bar's button lines. */
 export const AUTO_DELIVERY_ORIGIN_PROMPT =

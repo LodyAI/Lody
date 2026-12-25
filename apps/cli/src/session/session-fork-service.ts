@@ -7,13 +7,16 @@ import {
   resolveSessionAcpRuntimeConfig,
   resolveSessionConversationConfig,
   getSessionRoomId,
+  isBotSession,
   isLoroRepoDocDeleted,
+  readSessionBotContextKind,
   SessionId,
   LEGACY_SESSION_HISTORY_BACKEND,
   sessionForkFailure,
   SessionStatusFactory,
   type AgentConfigId,
   type MachineId,
+  type MemoryBinding,
   type MessageContent,
   type SessionForkErrorCode,
   type SessionForkResponse,
@@ -28,6 +31,14 @@ import {
   resolveSessionMcpSelection,
 } from '@lody/shared';
 import type { Logger } from '@/utils/logger';
+import {
+  assertBotSessionExecutionAccess,
+  resolveBotSessionBootstrap,
+  resolveEffectiveTurnMemoryBinding,
+  type BotSessionBootstrap,
+  type BotConnectedChannelsReader,
+  type MemoryBootstrapReader,
+} from '@/bot/bot-catalog';
 import { formatErrorMessage } from '@/utils/format-error';
 import { runCommandTextLegacy } from '@lody/shared/node/process';
 
@@ -110,6 +121,20 @@ class SessionForkOperationError extends Error {
 
 function hasCommittedForkOrigin(meta: SessionMeta | undefined): boolean {
   return Boolean(meta?.acpSessionId || meta?.pendingAcpFork);
+}
+
+function isEmptyForkTarget(input: {
+  meta: SessionMeta | undefined;
+  operation: SessionForkOperation | undefined;
+  historyRowCount: number;
+}): boolean {
+  const hasSessionMeta = typeof input.meta?.id === 'string' && input.meta.id.length > 0;
+  return (
+    !input.operation &&
+    input.historyRowCount === 0 &&
+    !hasCommittedForkOrigin(input.meta) &&
+    !hasSessionMeta
+  );
 }
 
 function buildForkTargetMetaBase(input: {
@@ -311,10 +336,54 @@ export class SessionForkService {
       isSourceBusy(sessionId: SessionId): boolean;
       inspectGitWorkdir?: (workdir: string) => Promise<{ dirty: boolean; headSha: string }>;
       resolveGitBranch?: (workdir: string) => Promise<string | undefined>;
+      readMemoryBootstrap?: MemoryBootstrapReader;
+      listBotConnectedChannels?: BotConnectedChannelsReader;
     }
   ) {}
 
+  private logForkResponse(spec: SessionForkInput, response: SessionForkResponse): void {
+    const outcome = response.success
+      ? (response.disposition ?? 'completed')
+      : response.disposition === 'confirmation-required'
+        ? 'confirmation-required'
+        : 'failed';
+    const details = [
+      `source=${spec.sourceSessionId}`,
+      `target=${spec.targetSessionId}`,
+      `outcome=${outcome}`,
+      ...(response.operationId ? [`operationId=${response.operationId}`] : []),
+      ...(response.error?.code ? [`code=${response.error.code}`] : []),
+      ...(response.reason ? [`reason=${response.reason}`] : []),
+    ].join(' ');
+    this.deps.logger.debug(`[session-fork] session/fork ${details}`);
+  }
+
+  private async inspectExistingWorktreeTarget(
+    targetSessionId: SessionId,
+    targetMeta: SessionMeta | undefined
+  ): Promise<{ operation: SessionForkOperation | undefined; historyRowCount: number }> {
+    return await this.deps.workspaceDocument.readSessionDocTransiently(
+      targetSessionId,
+      async (targetDoc) => {
+        const operation = targetDoc.getForkOperation();
+        if (operation || hasCommittedForkOrigin(targetMeta)) {
+          return { operation, historyRowCount: 0 };
+        }
+        const backend = await createSessionBackend(targetDoc, targetMeta);
+        const history = await backend.readHistoryQuery();
+        return { operation, historyRowCount: history.length };
+      },
+      { remoteSyncTimeoutMs: 0 }
+    );
+  }
+
   async fork(spec: SessionForkInput): Promise<SessionForkResponse> {
+    if (spec.sourceSessionId.startsWith('ps1_') || spec.targetSessionId.startsWith('ps1_'))
+      return sessionForkFailure(
+        spec,
+        'FORK_UNAVAILABLE',
+        'Private conversations cannot be forked.'
+      );
     const key = spec.targetSessionId;
     const existing = this.inFlight.get(key);
     if (existing) {
@@ -326,19 +395,33 @@ export class SessionForkService {
         existing.spec.targetContext?.kind !== spec.targetContext?.kind ||
         existing.spec.targetPlacement !== spec.targetPlacement
       ) {
-        return sessionForkFailure(
+        const failure = sessionForkFailure(
           spec,
           'TARGET_SESSION_CONFLICT',
           'Target session id is already reserved by another fork.'
         );
+        this.logForkResponse(spec, failure);
+        return failure;
       }
       return await existing.promise;
     }
-    const operation = this.forkInner(spec).finally(() => this.inFlight.delete(key));
+    const operation = this.forkInner(spec)
+      .then(
+        (response) => {
+          this.logForkResponse(spec, response);
+          return response;
+        },
+        (error: unknown) => {
+          this.deps.logger.debug(
+            `[session-fork] session/fork failed source=${spec.sourceSessionId} target=${spec.targetSessionId} error=${formatErrorMessage(error)}`
+          );
+          throw error;
+        }
+      )
+      .finally(() => this.inFlight.delete(key));
     this.inFlight.set(key, { spec, promise: operation });
     return await operation;
   }
-
   /**
    * Recover fork operations interrupted by a process restart.
    *
@@ -541,6 +624,16 @@ export class SessionForkService {
         'Archived sessions cannot be forked.'
       );
     }
+    try {
+      await assertBotSessionExecutionAccess(
+        this.deps.workspaceDocument.repo,
+        this.deps.workspaceId as WorkspaceId,
+        source,
+        executionRequester(spec)
+      );
+    } catch (error) {
+      return sessionForkFailure(spec, 'MACHINE_ACCESS_DENIED', formatErrorMessage(error));
+    }
     const sourceBusy = this.deps.isSourceBusy(sourceSessionId);
     const forkOrigin = resolveForkableAcpOrigin(source);
     if (!forkOrigin || !source.agentConfigId) {
@@ -563,11 +656,13 @@ export class SessionForkService {
       this.deps.workspaceDocument.getAgentConfigById(source.agentConfigId, source.machineId),
       sourceDoc.getDocState(),
     ]);
-    if (worktreeFork) {
-      const targetDoc = await this.deps.workspaceDocument.getOrCreateSessionDoc(targetSessionId, {
-        historyBackend: source.historyBackend ?? LEGACY_SESSION_HISTORY_BACKEND,
-      });
-      const existingOperation = targetDoc.getForkOperation();
+    const liveTarget =
+      targetExisting && !('deletedAt' in targetExisting) ? targetExisting : undefined;
+    let adoptEmptyWorktreeTarget = false;
+    if (worktreeFork && liveTarget) {
+      const targetMeta = liveTarget.meta as SessionMeta | undefined;
+      const existingTarget = await this.inspectExistingWorktreeTarget(targetSessionId, targetMeta);
+      const existingOperation = existingTarget.operation;
       if (existingOperation) {
         if (
           existingOperation.sourceSessionId !== sourceSessionId ||
@@ -603,20 +698,27 @@ export class SessionForkService {
           operationId: existingOperation.id,
         };
       }
-      if (targetExisting && !('deletedAt' in targetExisting)) {
-        const targetMeta = targetExisting.meta as SessionMeta | undefined;
-        if (hasCommittedForkOrigin(targetMeta)) {
-          return {
-            type: 'session/fork_response',
-            sourceSessionId,
-            targetSessionId,
-            success: true,
-            partial: false,
-            warnings: [],
-            disposition: 'completed',
-            operationId: `session-fork:${targetSessionId}`,
-          };
-        }
+      if (hasCommittedForkOrigin(targetMeta)) {
+        return {
+          type: 'session/fork_response',
+          sourceSessionId,
+          targetSessionId,
+          success: true,
+          partial: false,
+          warnings: [],
+          disposition: 'completed',
+          operationId: `session-fork:${targetSessionId}`,
+        };
+      }
+      if (
+        isEmptyForkTarget({
+          meta: targetMeta,
+          operation: existingOperation,
+          historyRowCount: existingTarget.historyRowCount,
+        })
+      ) {
+        adoptEmptyWorktreeTarget = true;
+      } else {
         return sessionForkFailure(
           spec,
           'TARGET_SESSION_CONFLICT',
@@ -624,7 +726,7 @@ export class SessionForkService {
         );
       }
     }
-    if (targetExisting && !('deletedAt' in targetExisting)) {
+    if (liveTarget && !adoptEmptyWorktreeTarget) {
       return sessionForkFailure(
         spec,
         'TARGET_SESSION_CONFLICT',
@@ -752,11 +854,48 @@ export class SessionForkService {
     });
   }
 
+  private async resolveForkBootstrap(
+    spec: SessionForkInput,
+    source: SessionMeta,
+    history: readonly SessionHistoryInput[]
+  ): Promise<{
+    botBootstrap: BotSessionBootstrap;
+    memory: MemoryBinding | undefined;
+    systemPrompt: string | undefined;
+  }> {
+    const isCollabRequest = readSessionBotContextKind(source) === 'collab_request';
+    const explicitMemory = isCollabRequest
+      ? undefined
+      : resolveSessionConversationConfig(history).memory;
+    const requesterUserId = executionRequester(spec);
+    const botBootstrap = await resolveBotSessionBootstrap(
+      this.deps.workspaceDocument.repo,
+      this.deps.workspaceId as WorkspaceId,
+      source,
+      {
+        readMemoryBootstrap: this.deps.readMemoryBootstrap,
+        listConnectedChannels: this.deps.listBotConnectedChannels,
+        requesterUserId,
+        explicitMemory,
+      }
+    );
+    const memory = resolveEffectiveTurnMemoryBinding({
+      isBot: isBotSession(source),
+      isCollabRequest,
+      explicitMemory,
+      defaultMemory: botBootstrap.defaultMemory,
+    });
+    return { botBootstrap, memory, systemPrompt: botBootstrap.systemPrompt };
+  }
+
   private buildEagerForkSessionConfig(input: {
     spec: SessionForkInput;
     source: SessionMeta;
     targetMeta: SessionMeta;
     history: SessionHistoryInput[];
+    botBootstrap: BotSessionBootstrap;
+    memory: MemoryBinding | undefined;
+    systemPrompt: string | undefined;
     agentConfig: NonNullable<Awaited<ReturnType<LoroDocumentManager['getAgentConfigById']>>>;
     user: { name: string; email: string };
     parentSessionId?: SessionId;
@@ -768,8 +907,19 @@ export class SessionForkService {
       workdir?: string;
     };
   }): SessionConfig {
-    const { spec, source, targetMeta, history, agentConfig, user, parentSessionId, worktree } =
-      input;
+    const {
+      spec,
+      source,
+      targetMeta,
+      history,
+      botBootstrap,
+      memory,
+      systemPrompt,
+      agentConfig,
+      user,
+      parentSessionId,
+      worktree,
+    } = input;
     return {
       workspaceId: this.deps.workspaceId as WorkspaceId,
       requesterUserId: executionRequester(spec),
@@ -777,8 +927,13 @@ export class SessionForkService {
       agentConfigId: source.agentConfigId,
       agentCliType: source.cliType,
       agentType: source.agentType,
-      memory: resolveSessionConversationConfig(history).memory,
-      mcpServerIds: resolveSessionMcpSelection(history),
+      systemPrompt,
+      exposeBotTools: botBootstrap.exposeBotTools,
+      memory,
+      mcpServerIds:
+        readSessionBotContextKind(source) === 'collab_request'
+          ? []
+          : resolveSessionMcpSelection(history),
       customAcp: agentConfig.customAcp,
       runtimeOverrides: agentConfig.runtimeOverrides,
       magpieGatewayUrl: agentConfig.magpieGatewayUrl,
@@ -973,6 +1128,7 @@ export class SessionForkService {
       repoFullName: targetRepoFullName,
       baseBranch: branch,
       isWorktree: true,
+      ...(source.bot ? { bot: source.bot } : {}),
     };
     const marker: SessionForkOperationMarker = {
       version: 1,
@@ -1103,6 +1259,7 @@ export class SessionForkService {
         historyBackend: source.historyBackend,
         agentConfigId: source.agentConfigId!,
       }),
+      ...(source.bot ? { bot: source.bot } : {}),
       project: source.project,
       repoFullName: source.repoFullName,
       baseBranch: source.baseBranch,
@@ -1156,6 +1313,17 @@ export class SessionForkService {
       // in-flight ACP create immediately if local history import fails first.
       let acpFailedFirst = false;
       let historyTriggeredCancel = false;
+      await assertBotSessionExecutionAccess(
+        this.deps.workspaceDocument.repo,
+        this.deps.workspaceId as WorkspaceId,
+        source,
+        executionRequester(spec)
+      );
+      const { botBootstrap, memory, systemPrompt } = await this.resolveForkBootstrap(
+        spec,
+        source,
+        historyResult.history
+      );
       const acpPromise = this.deps.sessionManager
         .createSession(
           this.buildEagerForkSessionConfig({
@@ -1163,6 +1331,9 @@ export class SessionForkService {
             source,
             targetMeta,
             history: historyResult.history,
+            botBootstrap,
+            memory,
+            systemPrompt,
             agentConfig,
             user: acpStrategy.user,
             parentSessionId,
@@ -1357,12 +1528,26 @@ export class SessionForkService {
         preparedBranchName = prepared.branchName;
         outcome = { kind: 'deferred', pendingAcpFork: acpStrategy.pendingAcpFork };
       } else {
+        await assertBotSessionExecutionAccess(
+          this.deps.workspaceDocument.repo,
+          this.deps.workspaceId as WorkspaceId,
+          source,
+          executionRequester(spec)
+        );
+        const { botBootstrap, memory, systemPrompt } = await this.resolveForkBootstrap(
+          spec,
+          source,
+          historyResult.history
+        );
         await this.deps.sessionManager.createSession(
           this.buildEagerForkSessionConfig({
             spec,
             source,
             targetMeta,
             history: historyResult.history,
+            botBootstrap,
+            memory,
+            systemPrompt,
             agentConfig,
             user: acpStrategy.user,
             worktree: {

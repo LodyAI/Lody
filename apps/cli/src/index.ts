@@ -21,6 +21,7 @@ import { makeApplicationRuntime } from '@lody/shared/node/application-runtime';
 import {
   LoginShellCacheLive,
   LoginShellCacheReporter,
+  isRecoverableLoginShellProbeTimeout,
   loginShellEnvLayer,
   recoverLoginShellCacheShutdown,
 } from '@lody/shared/node/login-shell-env';
@@ -60,8 +61,16 @@ const shellCache = LoginShellCacheLive.pipe(
       Layer.succeed(LoginShellCacheReporter, (cause) =>
         Effect.sync(() => {
           const error = Cause.squash(cause);
+          const errorName = error instanceof Error ? error.name : 'unknown';
+          if (isRecoverableLoginShellProbeTimeout(cause)) {
+            cliLogger.warn(
+              'Login-shell probe timed out after non-interactive fallback; using inherited environment until retry',
+              { errorName }
+            );
+            return;
+          }
           cliLogger.error('Login-shell probe failed; retaining its failure for launchers', {
-            errorName: error instanceof Error ? error.name : 'unknown',
+            errorName,
           });
         })
       )
@@ -97,7 +106,6 @@ if (registerUserCommands) {
 } else {
   program.addCommand((await import('./commands/internal')).internalCommand);
 }
-// Configure commander to show help when no arguments provided
 program.configureHelp({
   sortSubcommands: true,
   subcommandTerm: (cmd) => cmd.name() + ' ' + cmd.usage(),
@@ -112,14 +120,12 @@ void (async () => {
     const userArgs = process.argv.slice(2);
     if (userArgs.length === 1 && userArgs[0] === '--safe-mode') userArgs.push('start');
 
-    // Handle case where no command is provided
     if (!userArgs.length) {
       program.outputHelp();
       await closeLoginShellApplicationLegacy();
       process.exit(0);
     }
 
-    // Parse command line arguments. Use parseAsync so async command actions are awaited.
     await program.parseAsync(userArgs, { from: 'user' });
     await closeLoginShellApplicationLegacy();
   } catch (error) {
@@ -132,10 +138,7 @@ void (async () => {
         'CLI failed and application cleanup failed'
       );
     }
-    // Handle Commander errors gracefully
     if (error instanceof Error && error.name === 'CommanderError') {
-      // Commander errors are usually from help or invalid commands
-      // Let them display normally and exit
       process.exit(1);
     } else {
       await reportError('cli', failure, {

@@ -624,12 +624,17 @@ export async function boot(
             }),
           retire: (input) =>
             Effect.sync(() => {
-              memberRelay.calls.push('retire');
-              // Like the real relay: only an ended request is cancelled; a live one stays.
+              memberRelay.calls.push(input.cancelPending ? 'retire:cancel-pending' : 'retire');
+              // Like the real relay: only an ended or applicant-cancelled request ends.
               const state = memberRequestFor(
                 input.keyPackageHex,
                 recoveryAccount ?? 'account'
               ).state;
+              if (input.cancelPending && state === 'pending') {
+                const { request } = decodeMemberKeyPackage(input.keyPackageHex);
+                (memberRelay.rejected ??= new Set()).add(toHex(request.requestId.toBytes()));
+                return { state: 'cancelled' as const };
+              }
               return { state: state === 'rejected' ? ('cancelled' as const) : state };
             }),
         },
@@ -2376,6 +2381,17 @@ export async function joinInvoke(action: string, accountId: string) {
       case 'retires':
         value = memberRelay.calls.filter((call) => call === 'retire').length;
         break;
+      case 'cancelPending': {
+        const pending = await joiner.pendingMemberJoin!(offer.workspaceId);
+        value = await joiner.cancelPendingMemberJoin!(offer.workspaceId, pending!.requestId!);
+        break;
+      }
+      case 'cancelPendingWrongRequest':
+        value = await joiner.cancelPendingMemberJoin!(offer.workspaceId, '00'.repeat(32));
+        break;
+      case 'cancelRetires':
+        value = memberRelay.calls.filter((call) => call === 'retire:cancel-pending').length;
+        break;
       case 'signingKey':
         value = toHex(
           decodeMemberKeyPackage(memberRelay.submitted!.at(-1)!).request.keyBundle
@@ -2834,14 +2850,16 @@ export async function runtimeInvoke(action: string) {
         value = await runtime.approveMemberJoin!(
           offer.workspaceId,
           memberRelay.item!.requestId,
-          'explicit'
+          'explicit',
+          memberRelay.item!.keyPackageHex
         );
         break;
       case 'memberAutomatic':
         value = await runtime.approveMemberJoin!(
           offer.workspaceId,
           memberRelay.item!.requestId,
-          'automatic'
+          'automatic',
+          memberRelay.item!.keyPackageHex
         );
         break;
       case 'memberEmailInvite':

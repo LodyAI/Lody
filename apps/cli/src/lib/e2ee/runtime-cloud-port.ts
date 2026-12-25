@@ -109,9 +109,11 @@ export function encryptedRuntimeCloudPort(port: CloudPort, accountId?: string): 
         throw new Error('Remote preview authorization is unavailable.');
       },
     },
+    ensureCloudMachineAwake: undefined,
     remoteAutomation: undefined,
     sessionSharing: null,
     prAssociation: null,
+    memoryStorage: null,
     githubTokens: encryptedGithubTokenPort(port.githubTokens, accountId),
   };
 }

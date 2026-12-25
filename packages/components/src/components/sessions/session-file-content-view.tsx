@@ -3,7 +3,19 @@ import { tooltip } from '@lody/ui/tooltip/tooltip.tokens.stylex';
 import { ReadOnlyHtmlPreview } from './read-only-html-preview';
 import { PagedFileViewer } from './paged-file-viewer';
 import * as stylex from '@stylexjs/stylex';
-import { memo, useCallback, useEffect, useMemo, useRef, useState, type ReactNode } from 'react';
+import {
+  memo,
+  useCallback,
+  useEffect,
+  useLayoutEffect,
+  useMemo,
+  useReducer,
+  useRef,
+  useState,
+  type ReactNode,
+} from 'react';
+import { eventRefs } from '../../plugins/session-events';
+import { usePluginFileEditor } from '../../plugins/shell-surfaces';
 import {
   Copy,
   Download,
@@ -31,7 +43,15 @@ import {
 } from '@lody/shared';
 import { useAtomValue, useSetAtom } from 'jotai';
 import { getIpcServices } from '@/lib/electron-ipc-client';
-import { useWindowClipboard } from '@/lib/popup-window-context';
+import { usePopupWindow, useWindowClipboard } from '@/lib/popup-window-context';
+import {
+  clearFileViewerUnsavedDraft,
+  getFileViewerViewStateEpoch,
+  peekFileViewerUnsavedDraft,
+  readFileViewerScrollTop,
+  saveFileViewerScrollTop,
+  saveFileViewerUnsavedDraft,
+} from './side-panel/file-viewer-view-state-cache';
 import { useActiveVSCodeTheme, useResolvedTheme } from '../../theme-provider';
 import {
   conversationFontSizeAtom,
@@ -109,6 +129,7 @@ import {
 } from '@/hooks/use-code-collab-save-text';
 import { Button } from '@lody/ui/button';
 import { Tooltip } from '@lody/ui/tooltip';
+import { DiffFileViewModeTabs } from './session-panel-segmented-tabs';
 import { useCodeCollabLsp, type CodeCollabLspState } from '@/hooks/use-code-collab-lsp';
 import { useLatestRef } from '@/hooks/use-latest-ref';
 import {
@@ -223,25 +244,44 @@ const styles = stylex.create({
     flexDirection: 'column',
     overflow: 'hidden',
   },
-  /* The surface's own edge (the side-panel tab strip, the mobile drawer header)
-     already separates it; the bar is the same surface as the body, not a frame. */
   toolbar: {
     display: 'flex',
-    height: '2rem',
+    width: '100%',
+    height: '36px',
+    minHeight: '36px',
     flexShrink: 0,
     alignItems: 'center',
-    gap: '4px',
+    gap: '12px',
+    borderBottomWidth: '1px',
+    borderBottomStyle: 'solid',
+    borderBottomColor: 'color-mix(in oklab, hsl(var(--border)) 60%, transparent)',
     backgroundColor: 'hsl(var(--background))',
-    paddingInline: '8px',
+    paddingInline: '12px',
   },
-  toolbarActions: { display: 'flex', marginInlineStart: 'auto', alignItems: 'center', gap: '4px' },
+  toolbarPath: {
+    minWidth: 0,
+    flex: '1 1 0%',
+    overflow: 'hidden',
+    textOverflow: 'ellipsis',
+    whiteSpace: 'nowrap',
+    fontSize: '12px',
+    lineHeight: '16px',
+    color: 'hsl(var(--muted-foreground))',
+  },
+  toolbarActions: {
+    display: 'flex',
+    marginInlineStart: 'auto',
+    flexShrink: 0,
+    alignItems: 'center',
+    gap: '2px',
+  },
   toolButton: {
     display: 'flex',
-    width: '24px',
-    height: '24px',
+    width: '26px',
+    height: '26px',
     alignItems: 'center',
     justifyContent: 'center',
-    borderRadius: '4px',
+    borderRadius: '6px',
     color: {
       default: 'hsl(var(--muted-foreground))',
       ':hover': 'hsl(var(--foreground))',
@@ -250,7 +290,7 @@ const styles = stylex.create({
     transitionDuration: '150ms',
     backgroundColor: {
       default: null,
-      ':hover': 'hsl(var(--accent))',
+      ':hover': 'hsl(var(--hover))',
     },
     cursor: {
       default: null,
@@ -544,6 +584,8 @@ export type SessionFileContentViewProps = {
     readonly line?: number;
     readonly character?: number;
   }) => void;
+  /** Switch to the diff view for this file when it has workspace changes. */
+  onOpenDiff?: (filePath: string) => void;
   visualAnnotationReferenceKeys?: readonly string[];
   onAddVisualAnnotationToChat?: (reference: VisualAnnotationReferencePayload) => boolean | void;
   onAddSelectionToChat?: (selection: DocumentSelection) => boolean;
@@ -589,6 +631,7 @@ function SessionFileContentViewImpl({
   fileProviderRole,
   onSaveStateChange,
   onOpenFile,
+  onOpenDiff,
   visualAnnotationReferenceKeys,
   onAddVisualAnnotationToChat,
   onAddSelectionToChat,
@@ -666,8 +709,80 @@ function SessionFileContentViewImpl({
   const shouldWaitForFileProvider = fileContentSource === 'provider-pending';
   const shouldShowUnavailableFileContent = fileContentSource === 'unavailable';
   const isActiveSurface = active !== false;
-  const [data, setData] = useState<ViewData>({ status: 'loading' });
-  const [providerEntry, setProviderEntry] = useState<SessionFileProviderEntry | null>(null);
+  const normalizedPath = useMemo(() => filePath.trim(), [filePath]);
+  const contentSourceFamily =
+    shouldUseProviderFileContent || shouldWaitForFileProvider
+      ? 'provider'
+      : shouldUseLocalFileContent
+        ? 'local'
+        : 'unavailable';
+  const contentTargetKey =
+    contentSourceFamily === 'local'
+      ? [
+          'local',
+          currentUserId ?? '',
+          effectiveWorkspaceId ?? '',
+          sessionId,
+          session.machineId,
+          localFileSourceKind ?? '',
+          localProjectWorkspaceId ?? '',
+          localProjectId ?? '',
+          localWorktreeRepoKey ?? '',
+          localWorktreeSessionId ?? '',
+          normalizedPath,
+          fileId ?? '',
+        ].join('\u0000')
+      : [
+          contentSourceFamily,
+          currentUserId ?? '',
+          effectiveWorkspaceId ?? '',
+          sessionId,
+          session.machineId,
+          normalizedPath,
+          fileId ?? '',
+        ].join('\u0000');
+  const contentTargetKeyRef = useLatestRef(contentTargetKey);
+  const [dataState, setDataState] = useState<{
+    readonly targetKey: string;
+    readonly value: ViewData;
+  }>(() => ({
+    targetKey: contentTargetKey,
+    value: { status: 'loading' },
+  }));
+  const [providerEntryState, setProviderEntryState] = useState<{
+    readonly targetKey: string;
+    readonly value: SessionFileProviderEntry | null;
+  }>(() => ({
+    targetKey: contentTargetKey,
+    value: null,
+  }));
+  const data: ViewData =
+    dataState.targetKey === contentTargetKey ? dataState.value : { status: 'loading' };
+  const providerEntry: SessionFileProviderEntry | null =
+    providerEntryState.targetKey === contentTargetKey ? providerEntryState.value : null;
+  const setDataForTarget = useCallback(
+    (targetKey: string, next: ViewData | ((current: ViewData) => ViewData)) => {
+      setDataState((current) => {
+        const baseline: ViewData =
+          current.targetKey === targetKey ? current.value : { status: 'loading' };
+        const value = typeof next === 'function' ? next(baseline) : next;
+        if (current.targetKey === targetKey && current.value === value) return current;
+        return { targetKey, value };
+      });
+    },
+    []
+  );
+  const setProviderEntryForTarget = useCallback(
+    (targetKey: string, value: SessionFileProviderEntry | null) => {
+      setProviderEntryState((current) =>
+        current.targetKey === targetKey && current.value === value ? current : { targetKey, value }
+      );
+    },
+    []
+  );
+  const hasRetainedProviderContent =
+    shouldWaitForFileProvider && data.status === 'ready' && data.snapshot.kind !== 'missing';
+  const isProviderContentSurface = shouldUseProviderFileContent || hasRetainedProviderContent;
   // SVG is text, so it is shown in the code viewer by default but can be toggled
   // to a rendered preview.
   const [svgRenderMode, setSvgRenderMode] = useState<'rendered' | 'code'>('rendered');
@@ -705,8 +820,8 @@ function SessionFileContentViewImpl({
   const providerEditorDirtyTargetKeyRef = useRef<string | null>(null);
   const markProviderConflictPendingRef = useRef<((message?: string) => void) | null>(null);
 
-  const normalizedPath = useMemo(() => filePath.trim(), [filePath]);
   const [retryRevision, setRetryRevision] = useState(0);
+  const [fullEditRequestedPath, setFullEditRequestedPath] = useState<string | null>(null);
   const [lastOpenRequest, setLastOpenRequest] = useState({ path: normalizedPath, focusRequestSeq });
   // Reopening an already-active failed tab is a new read, not just cursor focus.
   // Successful previews (especially unsaved drafts) retain their current snapshot.
@@ -720,13 +835,13 @@ function SessionFileContentViewImpl({
       (data.status === 'error' || (data.status === 'ready' && data.snapshot.kind === 'missing'))
     ) {
       setRetryRevision((revision) => revision + 1);
-      setData({ status: 'loading' });
+      setDataForTarget(contentTargetKey, { status: 'loading' });
     }
   }
   const retryFile = useCallback(() => {
-    setData({ status: 'loading' });
+    setDataForTarget(contentTargetKeyRef.current, { status: 'loading' });
     setRetryRevision((revision) => revision + 1);
-  }, []);
+  }, [contentTargetKeyRef, setDataForTarget]);
   const selectedLines = useMemo<SessionMonacoSelectedLines>(
     () => createSelectedLines(startLine, endLine, focusRequestSeq),
     [endLine, focusRequestSeq, startLine]
@@ -739,37 +854,16 @@ function SessionFileContentViewImpl({
   // menu and the side panel ⋯ menu: copying the path works anywhere, handing
   // the file to the OS needs the desktop bridge and this machine.
   const fileErrorActions = sessionFileActions.buildErrorActions(normalizedPath);
-  const contentTargetKey = [
-    fileContentSource,
-    localFileSourceKind ?? '',
-    localProjectWorkspaceId ?? '',
-    localProjectId ?? '',
-    localWorktreeRepoKey ?? '',
-    localWorktreeSessionId ?? '',
-    normalizedPath,
-    fileId ?? '',
-  ].join('\u0000');
   if (providerEditorDirtyTargetKeyRef.current !== contentTargetKey) {
     providerEditorDirtyTargetKeyRef.current = contentTargetKey;
     providerEditorDirtyRef.current = false;
   }
 
   useEffect(() => {
-    setData({ status: 'loading' });
-    setProviderEntry(null);
+    setDataForTarget(contentTargetKey, { status: 'loading' });
+    setProviderEntryForTarget(contentTargetKey, null);
     setIsRefreshing(false);
-  }, [
-    localFileSourceKind,
-    localProjectWorkspaceId,
-    localProjectId,
-    localWorktreeRepoKey,
-    localWorktreeSessionId,
-    normalizedPath,
-    fileId,
-    shouldUseLocalFileContent,
-    shouldUseProviderFileContent,
-    shouldWaitForFileProvider,
-  ]);
+  }, [contentTargetKey, setDataForTarget, setProviderEntryForTarget]);
 
   useEffect(() => {
     if (!isActiveSurface || data.status !== 'ready') return undefined;
@@ -794,12 +888,26 @@ function SessionFileContentViewImpl({
     return () => window.cancelAnimationFrame(frame);
   }, [data, fileId, isActiveSurface, normalizedPath, sessionId]);
 
+  const activeLocalFileSourceKind = shouldUseLocalFileContent ? localFileSourceKind : null;
+  const activeLocalMachineId = shouldUseLocalFileContent ? localMachineId : null;
+  const activeLocalProjectMachineId = shouldUseLocalFileContent ? localProjectMachineId : null;
+  const activeLocalProjectWorkspaceId = shouldUseLocalFileContent ? localProjectWorkspaceId : null;
+  const activeLocalProjectId = shouldUseLocalFileContent ? localProjectId : null;
+  const activeLocalWorktreeRepoKey = shouldUseLocalFileContent ? localWorktreeRepoKey : null;
+  const activeLocalWorktreeSessionId = shouldUseLocalFileContent ? localWorktreeSessionId : null;
+  const activeLocalUserId = shouldUseLocalFileContent ? currentUserId : null;
+  const activeLocalWorkspaceRuntime = shouldUseLocalFileContent ? workspaceRuntime : null;
+  const activeUnavailableMessage = shouldShowUnavailableFileContent
+    ? fileProviderMessage
+    : undefined;
+
   useEffect(() => {
     if (!normalizedPath) return undefined;
+    const targetKey = contentTargetKey;
     if (!isActiveSurface) {
       // Hidden tabs stay mounted. Release the bytes and any viewer-owned blob
       // instead of retaining a complete large file per inactive tab.
-      setData((current) =>
+      setDataForTarget(targetKey, (current) =>
         current.status === 'ready' && current.snapshot.kind === 'binary' && current.snapshot.bytes
           ? { status: 'loading' }
           : current
@@ -809,10 +917,10 @@ function SessionFileContentViewImpl({
     if (shouldWaitForFileProvider) return undefined;
 
     if (shouldShowUnavailableFileContent) {
-      setData({
+      setDataForTarget(targetKey, {
         status: 'error',
         message:
-          fileProviderMessage ??
+          activeUnavailableMessage ??
           tRef.current('sessions.codeSession.files.unavailable', 'Files are unavailable.'),
       });
       return undefined;
@@ -832,28 +940,35 @@ function SessionFileContentViewImpl({
     void (async () => {
       try {
         if (shouldUseLocalFileContent) {
-          if (!localFileSourceKind) {
+          if (!activeLocalFileSourceKind) {
             throw new Error(
               tRef.current('sessions.codeSession.files.unavailable', 'Files are unavailable.')
             );
           }
 
           const readResult =
-            localFileSourceKind === 'local-project' && localProjectWorkspaceId && localProjectId
+            activeLocalFileSourceKind === 'local-project' &&
+            activeLocalProjectWorkspaceId &&
+            activeLocalProjectId
               ? (() => {
                   const canUseIpc =
                     Boolean(getIpcServices()) &&
-                    (!localProjectMachineId || localProjectMachineId === localMachineId);
+                    (!activeLocalProjectMachineId ||
+                      activeLocalProjectMachineId === activeLocalMachineId);
                   if (canUseIpc) {
                     return createLocalProjectIpcFileTransport({
-                      workspaceId: localProjectWorkspaceId,
-                      localProjectId,
+                      workspaceId: activeLocalProjectWorkspaceId,
+                      localProjectId: activeLocalProjectId,
                     }).readFile({
                       relativePath: normalizedPath,
                       maxBytes: LOCAL_FILE_VIEWER_READ_MAX_BYTES,
                     });
                   }
-                  if (!workspaceRuntime || !currentUserId || !localProjectMachineId) {
+                  if (
+                    !activeLocalWorkspaceRuntime ||
+                    !activeLocalUserId ||
+                    !activeLocalProjectMachineId
+                  ) {
                     throw new Error(
                       tRef.current(
                         'sessions.localProject.files.apiUnavailable',
@@ -862,12 +977,15 @@ function SessionFileContentViewImpl({
                     );
                   }
                   return createLocalProjectRpcFileTransport({
-                    workspaceId: localProjectWorkspaceId,
-                    machineId: localProjectMachineId,
-                    localProjectId,
-                    requestedByUserId: currentUserId,
+                    workspaceId: activeLocalProjectWorkspaceId,
+                    machineId: activeLocalProjectMachineId,
+                    localProjectId: activeLocalProjectId,
+                    requestedByUserId: activeLocalUserId,
                     requestLocalProjectControl: (request, requestOptions) =>
-                      workspaceRuntime.requestLocalProjectControl(request, requestOptions),
+                      activeLocalWorkspaceRuntime.requestLocalProjectControl(
+                        request,
+                        requestOptions
+                      ),
                   }).readFile({
                     relativePath: normalizedPath,
                     maxBytes: LOCAL_FILE_VIEWER_READ_MAX_BYTES,
@@ -885,7 +1003,7 @@ function SessionFileContentViewImpl({
                       )
                     );
                   }
-                  if (!localWorktreeRepoKey || !localWorktreeSessionId) {
+                  if (!activeLocalWorktreeRepoKey || !activeLocalWorktreeSessionId) {
                     throw new Error(
                       tRef.current(
                         'sessions.worktree.files.unavailable',
@@ -893,9 +1011,14 @@ function SessionFileContentViewImpl({
                       )
                     );
                   }
-                  return reader(localWorktreeRepoKey, localWorktreeSessionId, normalizedPath, {
-                    maxBytes: LOCAL_FILE_VIEWER_READ_MAX_BYTES,
-                  });
+                  return reader(
+                    activeLocalWorktreeRepoKey,
+                    activeLocalWorktreeSessionId,
+                    normalizedPath,
+                    {
+                      maxBytes: LOCAL_FILE_VIEWER_READ_MAX_BYTES,
+                    }
+                  );
                 })();
 
           const result = await readResult;
@@ -907,7 +1030,7 @@ function SessionFileContentViewImpl({
             textLength: result?.content?.length,
             truncated: result?.truncated,
           });
-          setData({
+          setDataForTarget(targetKey, {
             status: 'ready',
             snapshot: result
               ? { kind: 'text', text: result.content ?? '', truncated: result.truncated }
@@ -949,7 +1072,10 @@ function SessionFileContentViewImpl({
             providerSourceState: providerState.sourceState,
           });
           const result = normalizePinnedProviderOpenResult(
-            await fileProvider.openFile(fileId ?? normalizedPath, { previewSignal: signal }),
+            await fileProvider.openFile(fileId ?? normalizedPath, {
+              previewSignal: signal,
+              ...(fullEditRequestedPath === normalizedPath ? { fullEdit: true } : {}),
+            }),
             {
               ...(fileId === undefined ? {} : { fileId }),
               path: normalizedPath,
@@ -970,8 +1096,9 @@ function SessionFileContentViewImpl({
             providerDurationMs: Date.now() - providerOpenStartedAt,
             durationMs: Date.now() - loadStartedAt,
           });
-          setProviderEntry(result.entry ?? null);
-          setData(sessionFileOpenResultToContentLoadResult(result));
+          hasAcceptedLocalContentChangeRef.current = false;
+          setProviderEntryForTarget(targetKey, result.entry ?? null);
+          setDataForTarget(targetKey, sessionFileOpenResultToContentLoadResult(result));
           return;
         }
       } catch (error) {
@@ -982,7 +1109,7 @@ function SessionFileContentViewImpl({
           durationMs: Date.now() - loadStartedAt,
           message,
         });
-        setData({ status: 'error', message });
+        setDataForTarget(targetKey, { status: 'error', message });
       }
     })();
 
@@ -991,42 +1118,75 @@ function SessionFileContentViewImpl({
     };
   }, [
     retryRevision,
+    contentTargetKey,
     fileContentSource,
-    fileProviderMessage,
-    currentUserId,
-    localFileSourceKind,
-    localMachineId,
-    localProjectMachineId,
-    localProjectWorkspaceId,
-    localProjectId,
-    localWorktreeRepoKey,
-    localWorktreeSessionId,
+    activeUnavailableMessage,
+    activeLocalUserId,
+    activeLocalFileSourceKind,
+    activeLocalMachineId,
+    activeLocalProjectMachineId,
+    activeLocalProjectWorkspaceId,
+    activeLocalProjectId,
+    activeLocalWorktreeRepoKey,
+    activeLocalWorktreeSessionId,
     normalizedPath,
+    fullEditRequestedPath,
     fileProvider,
     fileId,
     isActiveSurface,
+    setDataForTarget,
+    setProviderEntryForTarget,
     shouldShowUnavailableFileContent,
     shouldUseLocalFileContent,
     shouldUseProviderFileContent,
     shouldWaitForFileProvider,
     sessionId,
     tRef,
-    workspaceRuntime,
+    activeLocalWorkspaceRuntime,
   ]);
+
+  const isLspEnabled =
+    isActiveSurface &&
+    shouldUseProviderFileContent &&
+    providerEntry?.kind === 'text' &&
+    providerEntry.unavailableReason === undefined &&
+    hasSessionFileLspProvider(fileProvider);
+  const retainedProviderMetaRef = useRef<{
+    readonly targetKey: string;
+    readonly role: SessionFileContentViewProps['fileProviderRole'];
+    readonly lspEnabled: boolean;
+  } | null>(null);
+  if (shouldUseProviderFileContent && data.status === 'ready' && data.snapshot.kind !== 'missing') {
+    retainedProviderMetaRef.current = {
+      targetKey: contentTargetKey,
+      role: fileProviderRole,
+      lspEnabled: isLspEnabled,
+    };
+  } else if (retainedProviderMetaRef.current?.targetKey !== contentTargetKey) {
+    retainedProviderMetaRef.current = null;
+  }
+  const retainedProviderMeta =
+    hasRetainedProviderContent && retainedProviderMetaRef.current?.targetKey === contentTargetKey
+      ? retainedProviderMetaRef.current
+      : null;
+  const effectiveFileProviderRole = retainedProviderMeta
+    ? (fileProviderRole ?? retainedProviderMeta.role)
+    : fileProviderRole;
 
   // Compute editability for the provider Monaco surface. The viewer stays
   // read-only unless every condition below holds:
-  // 1. provider currently sources content (code-collab live path),
+  // 1. provider currently sources content (code-collab live path, or retained
+  //    ready content across a transient provider re-handshake),
   // 2. file is text + not flagged readonly + has no unavailable reason,
   // 3. source is `live-collaborative` (serving machine reachable),
   // 4. caller role authorises writes (`host` or `write`).
   const isProviderFileWritable =
-    shouldUseProviderFileContent &&
+    isProviderContentSurface &&
     providerEntry?.kind === 'text' &&
     providerEntry.readonly !== true &&
     providerEntry.sourceState === 'live-collaborative' &&
     providerEntry.unavailableReason === undefined &&
-    (fileProviderRole === 'host' || fileProviderRole === 'write');
+    (effectiveFileProviderRole === 'host' || effectiveFileProviderRole === 'write');
   const [editingTarget, setEditingTarget] = useState<string | null>(null);
   const editingEnabled = !defaultReadOnly || editingTarget === contentTargetKey;
   // Drawers stay mounted when closed; every subsequent open starts read-only.
@@ -1040,7 +1200,7 @@ function SessionFileContentViewImpl({
   // Text feed for the provider surface. In v2 this is driven by the
   // path-keyed provider cache plus explicit refresh/save RPC responses.
   const liveFileId =
-    shouldUseProviderFileContent && providerEntry?.kind === 'text'
+    isProviderContentSurface && providerEntry?.kind === 'text'
       ? (providerEntry.fileId ?? fileId ?? null)
       : null;
   const [externalTextUpdate, setExternalTextUpdate] = useState<
@@ -1089,7 +1249,7 @@ function SessionFileContentViewImpl({
   }, [liveFileId]);
 
   const openedLiveSnapshot =
-    shouldUseProviderFileContent && data.status === 'ready' && data.snapshot.kind === 'text'
+    isProviderContentSurface && data.status === 'ready' && data.snapshot.kind === 'text'
       ? data.snapshot
       : undefined;
   const openedLiveText = openedLiveSnapshot?.text;
@@ -1146,6 +1306,10 @@ function SessionFileContentViewImpl({
     });
   }, [liveFileId, liveTextUpdate, normalizedPath, sessionId]);
 
+  const openedSnapshotTextRef = useRef<string | undefined>(undefined);
+  openedSnapshotTextRef.current =
+    data.status === 'ready' && data.snapshot.kind === 'text' ? data.snapshot.text : undefined;
+
   const handleProviderEditorContentChange = useCallback(
     (text: string) => {
       if (latestEditorTextRef.current === text) return;
@@ -1156,10 +1320,24 @@ function SessionFileContentViewImpl({
       hasAcceptedLocalContentChangeRef.current = true;
       latestEditorTextRef.current = text;
       recentLocalTextEchoTrackerRef.current.remember(text);
+      const baseText = openedSnapshotTextRef.current;
+      if (effectiveWorkspaceId && baseText !== undefined) {
+        if (text === baseText) {
+          clearFileViewerUnsavedDraft(sessionId, normalizedPath);
+        } else {
+          saveFileViewerUnsavedDraft({
+            workspaceId: effectiveWorkspaceId,
+            sessionId,
+            filePath: normalizedPath,
+            baseText,
+            text,
+          });
+        }
+      }
       providerEditorDirtyRef.current = true;
       handleEditorContentChange(text);
     },
-    [handleEditorContentChange, openedLiveText]
+    [effectiveWorkspaceId, handleEditorContentChange, normalizedPath, openedLiveText, sessionId]
   );
 
   const handleExternalTextUpdateApplied = useCallback(
@@ -1249,6 +1427,59 @@ function SessionFileContentViewImpl({
   );
 
   const isTextFileReady = data.status === 'ready' && data.snapshot.kind === 'text';
+  const fileEditor = usePluginFileEditor(
+    workspaceId &&
+      data.status === 'ready' &&
+      data.snapshot.kind === 'text' &&
+      !data.snapshot.truncated
+      ? eventRefs(workspaceId, session).session
+      : undefined,
+    normalizedPath
+  );
+  const [sourcePath, setSourcePath] = useState<string>();
+  const showFileEditor = !!fileEditor && sourcePath !== normalizedPath;
+  const [, refreshEditor] = useReducer((n: number) => n + 1, 0);
+  const handlePluginChange = useCallback(
+    (text: string) => {
+      if (text === latestEditorTextRef.current) return;
+      handleProviderEditorContentChange(text);
+      refreshEditor();
+    },
+    [handleProviderEditorContentChange]
+  );
+  useEffect(() => {
+    if (showFileEditor && externalTextUpdate) handleExternalTextUpdateApplied('applied');
+  }, [showFileEditor, externalTextUpdate, handleExternalTextUpdateApplied]);
+  const isProviderEditorDirty =
+    saveStatus.kind === 'pending' ||
+    saveStatus.kind === 'saving' ||
+    saveStatus.kind === 'error' ||
+    saveStatus.kind === 'conflict_pending' ||
+    saveStatus.kind === 'conflict';
+  const resolveProviderEditorMountText = useCallback(
+    (snapshot: { text: string }): string => {
+      if (hasAcceptedLocalContentChangeRef.current || isProviderEditorDirty) {
+        return latestEditorTextRef.current ?? snapshot.text;
+      }
+      if (isProviderFileWritable && effectiveWorkspaceId) {
+        const cachedDraft = peekFileViewerUnsavedDraft(
+          effectiveWorkspaceId,
+          sessionId,
+          normalizedPath,
+          snapshot.text
+        );
+        if (cachedDraft !== null) {
+          return cachedDraft;
+        }
+      }
+      const acked = lastAckedExternalTextRef.current;
+      if (acked && acked.snapshot === snapshot) {
+        return acked.text;
+      }
+      return snapshot.text;
+    },
+    [effectiveWorkspaceId, isProviderEditorDirty, isProviderFileWritable, normalizedPath, sessionId]
+  );
   const htmlScriptSupport = getExecutableHtmlPreviewSupport();
   const isHtmlFile = isHtmlPath(normalizedPath);
   const htmlPreviewSource =
@@ -1256,7 +1487,7 @@ function SessionFileContentViewImpl({
     data.snapshot.kind === 'text' &&
     data.snapshot.truncated !== true &&
     isHtmlFile
-      ? (latestEditorTextRef.current ?? data.snapshot.text)
+      ? resolveProviderEditorMountText(data.snapshot)
       : null;
   // WebKit has no credentialless frames, so HTML there runs scripts only after an
   // explicit opt-in for this exact text; leaving rendered mode revokes it.
@@ -1281,7 +1512,8 @@ function SessionFileContentViewImpl({
       localHtmlHostPath !== null &&
       data.status === 'ready' &&
       data.snapshot.kind === 'paged-text');
-  const showHtmlRendered = isActiveSurface && canPreviewHtml && htmlRenderMode === 'rendered';
+  const showHtmlRendered =
+    !fileEditor && isActiveSurface && canPreviewHtml && htmlRenderMode === 'rendered';
   const handleLocalHtmlCancel = useCallback(() => setHtmlRenderMode('code'), []);
   const handleLocalHtmlUnavailable = useCallback(
     () => setLocalHtmlUnavailablePath(normalizedPath),
@@ -1339,28 +1571,56 @@ function SessionFileContentViewImpl({
       )
     );
   }, [revokeHtmlScriptsOptIn, tRef]);
-  const isProviderEditorDirty =
-    saveStatus.kind === 'pending' ||
-    saveStatus.kind === 'saving' ||
-    saveStatus.kind === 'error' ||
-    saveStatus.kind === 'conflict_pending' ||
-    saveStatus.kind === 'conflict';
-  const resolveProviderEditorMountText = (snapshot: { text: string }): string => {
-    if (hasAcceptedLocalContentChangeRef.current || isProviderEditorDirty) {
-      return latestEditorTextRef.current ?? snapshot.text;
-    }
-    const acked = lastAckedExternalTextRef.current;
-    if (acked && acked.snapshot === snapshot) {
-      return acked.text;
-    }
-    return snapshot.text;
-  };
   markProviderConflictPendingRef.current = markProviderConflictPending;
   useEffect(() => {
     providerEditorDirtyRef.current = isProviderEditorDirty;
-  }, [isProviderEditorDirty]);
+    if (saveStatus.kind === 'saved') {
+      clearFileViewerUnsavedDraft(sessionId, normalizedPath);
+    }
+  }, [isProviderEditorDirty, normalizedPath, saveStatus.kind, sessionId]);
+  const restoredDraftTargetKeyRef = useRef<string | null>(null);
+  useEffect(() => {
+    if (
+      !isProviderFileWritable ||
+      !effectiveWorkspaceId ||
+      data.status !== 'ready' ||
+      data.snapshot.kind !== 'text' ||
+      restoredDraftTargetKeyRef.current === contentTargetKey
+    ) {
+      return;
+    }
+    const cachedDraft = peekFileViewerUnsavedDraft(
+      effectiveWorkspaceId,
+      sessionId,
+      normalizedPath,
+      data.snapshot.text
+    );
+    restoredDraftTargetKeyRef.current = contentTargetKey;
+    if (cachedDraft === null) return;
+    if (cachedDraft === data.snapshot.text) {
+      clearFileViewerUnsavedDraft(sessionId, normalizedPath);
+      return;
+    }
+    handleProviderEditorContentChange(cachedDraft);
+    preservePendingOnNextExternalTextAppliedRef.current = true;
+    externalSeqRef.current += 1;
+    setExternalTextUpdate({
+      seq: externalSeqRef.current,
+      text: cachedDraft,
+    });
+  }, [
+    contentTargetKey,
+    data,
+    effectiveWorkspaceId,
+    handleProviderEditorContentChange,
+    isProviderFileWritable,
+    normalizedPath,
+    sessionId,
+  ]);
   const canSaveProviderEditor =
     isActiveSurface &&
+    shouldUseProviderFileContent &&
+    Boolean(fileProvider) &&
     isProviderFileWritable &&
     (saveStatus.kind === 'pending' ||
       saveStatus.kind === 'error' ||
@@ -1396,7 +1656,7 @@ function SessionFileContentViewImpl({
       );
       return;
     }
-    const markdown = latestEditorTextRef.current ?? data.snapshot.text;
+    const markdown = resolveProviderEditorMountText(data.snapshot);
     const copied = await writeTextToClipboard(markdown);
     if (copied) {
       toast.success(tRef.current('sessions.fileViewer.markdownCopied', 'Markdown copied'));
@@ -1405,7 +1665,7 @@ function SessionFileContentViewImpl({
         tRef.current('sessions.fileViewer.markdownCopyFailed', 'Failed to copy Markdown')
       );
     }
-  }, [writeTextToClipboard, data, normalizedPath, tRef]);
+  }, [writeTextToClipboard, data, normalizedPath, resolveProviderEditorMountText, tRef]);
   const lastCopyMarkdownRequestSeqRef = useRef(copyMarkdownRequestSeq ?? 0);
   useEffect(() => {
     if (
@@ -1426,7 +1686,7 @@ function SessionFileContentViewImpl({
   }, [copyMarkdownRequestSeq, data, handleCopyMarkdown, normalizedPath]);
   const handleDownloadHtml = useCallback(async () => {
     if (data.status !== 'ready' || data.snapshot.kind !== 'text') return;
-    const content = latestEditorTextRef.current ?? data.snapshot.text;
+    const content = resolveProviderEditorMountText(data.snapshot);
     const bytes = new TextEncoder().encode(content);
     try {
       const { saved } = await saveBytesAsFile(normalizedPath, bytes);
@@ -1441,7 +1701,7 @@ function SessionFileContentViewImpl({
       file_kind: getAnalyticsFileKind(normalizedPath),
       source: 'file_viewer',
     });
-  }, [data, normalizedPath, postHog]);
+  }, [data, normalizedPath, postHog, resolveProviderEditorMountText]);
   const saveViewState = useMemo<SessionFileSaveViewState>(
     () => ({
       dirty: isProviderEditorDirty,
@@ -1464,18 +1724,21 @@ function SessionFileContentViewImpl({
   const handleProviderRefresh = useCallback(() => {
     if (!fileProvider || !shouldUseProviderFileContent || !isTextFileReady) return;
     if (isProviderEditorDirty || isRefreshing) return;
+    const startedTargetKey = contentTargetKey;
     setIsRefreshing(true);
     void fileProvider
       .openFile(fileId ?? normalizedPath)
       .then((result) => {
+        if (contentTargetKeyRef.current !== startedTargetKey) return;
         const normalized = normalizePinnedProviderOpenResult(result, {
           ...(fileId === undefined ? {} : { fileId }),
           path: normalizedPath,
           providerState: fileProvider.getState(),
         });
-        setProviderEntry(normalized.entry ?? null);
+        hasAcceptedLocalContentChangeRef.current = false;
+        setProviderEntryForTarget(startedTargetKey, normalized.entry ?? null);
         const next = sessionFileOpenResultToContentLoadResult(normalized);
-        setData(next);
+        setDataForTarget(startedTargetKey, next);
         // Editable Monaco ignores plain `text` prop updates (local model is
         // source of truth). Push an external snapshot so refresh still lands
         // while the editor stays mounted (no full-page loading swap).
@@ -1489,9 +1752,10 @@ function SessionFileContentViewImpl({
         }
       })
       .catch((error) => {
+        if (contentTargetKeyRef.current !== startedTargetKey) return;
         // Soft-fail: keep the previous ready body when one exists so a
         // transient refresh error does not blank the file view.
-        setData((current) =>
+        setDataForTarget(startedTargetKey, (current) =>
           current.status === 'ready'
             ? current
             : {
@@ -1501,15 +1765,21 @@ function SessionFileContentViewImpl({
         );
       })
       .finally(() => {
-        setIsRefreshing(false);
+        if (contentTargetKeyRef.current === startedTargetKey) {
+          setIsRefreshing(false);
+        }
       });
   }, [
+    contentTargetKey,
+    contentTargetKeyRef,
     fileId,
     fileProvider,
     isProviderEditorDirty,
     isRefreshing,
     isTextFileReady,
     normalizedPath,
+    setDataForTarget,
+    setProviderEntryForTarget,
     shouldUseProviderFileContent,
   ]);
 
@@ -1528,12 +1798,6 @@ function SessionFileContentViewImpl({
   // still request LSP per spec L651). The hook handles the RPC round
   // trip and exposes a small state machine the inline panel renders.
   const lspFileId = providerEntry?.fileId ?? fileId ?? null;
-  const isLspEnabled =
-    isActiveSurface &&
-    shouldUseProviderFileContent &&
-    providerEntry?.kind === 'text' &&
-    providerEntry.unavailableReason === undefined &&
-    hasSessionFileLspProvider(fileProvider);
   const {
     state: lspState,
     onGoToDefinition: handleGoToDefinition,
@@ -1553,10 +1817,13 @@ function SessionFileContentViewImpl({
   // changes so a stale entry can't intercept a different mount.
   // The URI is a serialized `code-collab://` string built without
   // `monaco-editor`; the lazy viewer parses it once its chunk loads.
+  const keepLspModelUri = isLspEnabled || retainedProviderMeta?.lspEnabled === true;
   const lspModelUri = useMemo(
     () =>
-      isLspEnabled && lspFileId ? buildCodeCollabMonacoUri(lspFileId, normalizedPath) : undefined,
-    [isLspEnabled, lspFileId, normalizedPath]
+      keepLspModelUri && lspFileId
+        ? buildCodeCollabMonacoUri(lspFileId, normalizedPath)
+        : undefined,
+    [keepLspModelUri, lspFileId, normalizedPath]
   );
 
   useEffect(() => {
@@ -1566,10 +1833,10 @@ function SessionFileContentViewImpl({
 
   let body: ReactNode;
   const showLocalLoading = shouldUseLocalFileContent && data.status === 'loading';
-  const showProviderConnecting = shouldWaitForFileProvider;
+  const showProviderConnecting = shouldWaitForFileProvider && !hasRetainedProviderContent;
   const isSvgTextFile =
     data.status === 'ready' && data.snapshot.kind === 'text' && isSvgPath(normalizedPath);
-  const showSvgRendered = isSvgTextFile && svgRenderMode === 'rendered';
+  const showSvgRendered = !fileEditor && isSvgTextFile && svgRenderMode === 'rendered';
   const isMarkdownTextFile =
     data.status === 'ready' &&
     data.snapshot.kind === 'text' &&
@@ -1591,13 +1858,14 @@ function SessionFileContentViewImpl({
     data.snapshot.kind === 'text' &&
     isSessionMarkdownPath(normalizedPath) &&
     data.snapshot.truncated !== true;
-  const showMarkdownRendered = isMarkdownTextFile && markdownRenderMode === 'rendered';
+  const showMarkdownRendered =
+    !fileEditor && isMarkdownTextFile && markdownRenderMode === 'rendered';
   const isCsvTextFile =
     data.status === 'ready' &&
     data.snapshot.kind === 'text' &&
     data.snapshot.truncated !== true &&
     /\.(csv|tsv)$/i.test(normalizedPath);
-  const showCsvRendered = isCsvTextFile && csvRenderMode === 'rendered';
+  const showCsvRendered = !fileEditor && isCsvTextFile && csvRenderMode === 'rendered';
   // Source text for the rendered Markdown preview. Prefer the latest text the
   // editor has committed (local edits + applied live syncs) over the opened
   // snapshot, so toggling to `rendered` after editing shows the current
@@ -1606,7 +1874,7 @@ function SessionFileContentViewImpl({
   // back to `code`, where Monaco applies the latest provider text.
   const markdownPreviewText =
     data.status === 'ready' && data.snapshot.kind === 'text'
-      ? (latestEditorTextRef.current ?? data.snapshot.text)
+      ? resolveProviderEditorMountText(data.snapshot)
       : '';
   // The rendered surface for a previewable text file (Markdown doc / SVG image).
   // Only shown after the user clicks the preview toggle — hover never mounts it.
@@ -1615,19 +1883,15 @@ function SessionFileContentViewImpl({
   const previewSurface: ReactNode = isMarkdownTextFile ? (
     <div {...stylex.props(styles.markdownPreview)} data-text-selectable>
       <SessionLinkProvider enabled={sessionLinksEnabled}>
-        {fileProvider ? (
-          <MarkdownFileResources
-            key={`${session.machineId}:${sessionId}`}
-            provider={fileProvider}
-            documentPath={providerEntry?.path ?? normalizedPath}
-            automatic={Boolean(sessionFileActions.localHost)}
-            active={isActiveSurface && showMarkdownRendered}
-          >
-            <MarkdownRenderer text={markdownPreviewText} size={conversationFontSize} />
-          </MarkdownFileResources>
-        ) : (
+        <MarkdownFileResources
+          key={`${session.machineId}:${sessionId}`}
+          provider={fileProvider ?? null}
+          documentPath={providerEntry?.path ?? normalizedPath}
+          automatic={Boolean(sessionFileActions.localHost)}
+          active={isActiveSurface && showMarkdownRendered}
+        >
           <MarkdownRenderer text={markdownPreviewText} size={conversationFontSize} />
-        )}
+        </MarkdownFileResources>
       </SessionLinkProvider>
     </div>
   ) : isSvgTextFile && data.status === 'ready' && data.snapshot.kind === 'text' ? (
@@ -1643,7 +1907,7 @@ function SessionFileContentViewImpl({
           ? 'binary'
           : data.snapshot.kind === 'missing'
             ? 'missing'
-            : shouldUseProviderFileContent
+            : isProviderContentSurface
               ? 'provider-content'
               : 'local-content';
   const localFileLoadingLabel =
@@ -1761,8 +2025,28 @@ function SessionFileContentViewImpl({
         key={normalizedPath}
         source={data.snapshot.source}
         active={isActiveSurface}
+        targetLine={startLine}
+        focusRequestSeq={focusRequestSeq}
+        onLoadFullForEdit={
+          shouldUseProviderFileContent && fileProvider
+            ? () => {
+                setFullEditRequestedPath(normalizedPath);
+                setDataForTarget(contentTargetKey, { status: 'loading' });
+                setRetryRevision((revision) => revision + 1);
+              }
+            : undefined
+        }
         onOpenExternal={fileErrorActions?.localHost?.onOpen}
       />
+    );
+  } else if (showFileEditor) {
+    body = fileEditor(
+      {
+        active: isActiveSurface,
+        text: externalTextUpdate?.text ?? resolveProviderEditorMountText(data.snapshot),
+        onChange: isProviderFileEditable ? handlePluginChange : undefined,
+      },
+      () => setSourcePath(normalizedPath)
     );
   } else if (showHtmlRendered && !supportsHtmlPreview && htmlPreviewSource !== null) {
     body = <ReadOnlyHtmlPreview text={htmlPreviewSource} />;
@@ -1801,15 +2085,16 @@ function SessionFileContentViewImpl({
       </div>
     );
   } else if (showCsvRendered && data.snapshot.kind === 'text') {
+    const csvPreviewText = resolveProviderEditorMountText(data.snapshot);
     body = (
       <DocumentSelectionSurface
         path={normalizedPath}
-        source={latestEditorTextRef.current ?? data.snapshot.text}
+        source={csvPreviewText}
         active={isActiveSurface}
         onAdd={onAddSelectionToChat}
       >
         <SessionFileCsvPreview
-          text={latestEditorTextRef.current ?? data.snapshot.text}
+          text={csvPreviewText}
           path={normalizedPath}
           active={isActiveSurface}
         />
@@ -1818,7 +2103,7 @@ function SessionFileContentViewImpl({
   } else if (showSvgRendered || showMarkdownRendered) {
     body = previewSurface;
   } else {
-    if (shouldUseProviderFileContent) {
+    if (isProviderContentSurface) {
       body = (
         <div {...stylex.props(styles.contentColumn)}>
           <div {...stylex.props(styles.contentFlexible)}>
@@ -1939,47 +2224,151 @@ function SessionFileContentViewImpl({
 
   // PDF and Office own their scrollports and need a definite height; the outer
   // ScrollArea content wrapper sizes itself from its children instead.
+  const popupWindow = usePopupWindow();
+  const scrollViewportRef = useRef<HTMLDivElement | null>(null);
+  const restoredScrollKeyRef = useRef<string | null>(null);
   const bodyUsesNativeScrolling =
     useLocalHtml ||
     (isTextFileReady && !showSvgRendered && !showMarkdownRendered) ||
     (data.status === 'ready' &&
       data.snapshot.kind === 'binary' &&
       (isPdfFilePath(normalizedPath) || getOfficePreviewKind(normalizedPath) !== null));
-  const showRealtimeStatusBar = shouldUseProviderFileContent || showProviderConnecting;
+
+  useEffect(() => {
+    if (bodyUsesNativeScrolling || data.status !== 'ready' || !effectiveWorkspaceId) {
+      return undefined;
+    }
+    const viewport = scrollViewportRef.current;
+    if (!viewport) return undefined;
+    const mountEpoch = getFileViewerViewStateEpoch();
+    const onScroll = () => {
+      saveFileViewerScrollTop(effectiveWorkspaceId, sessionId, normalizedPath, viewport.scrollTop);
+    };
+    viewport.addEventListener('scroll', onScroll, { passive: true });
+    return () => {
+      viewport.removeEventListener('scroll', onScroll);
+      if (viewport.scrollTop > 0) {
+        saveFileViewerScrollTop(
+          effectiveWorkspaceId,
+          sessionId,
+          normalizedPath,
+          viewport.scrollTop,
+          mountEpoch
+        );
+      }
+    };
+  }, [bodyUsesNativeScrolling, data.status, effectiveWorkspaceId, normalizedPath, sessionId]);
+
+  useLayoutEffect(() => {
+    if (
+      bodyUsesNativeScrolling ||
+      data.status !== 'ready' ||
+      startLine != null ||
+      !effectiveWorkspaceId
+    ) {
+      return undefined;
+    }
+    const viewport = scrollViewportRef.current;
+    if (!viewport) return undefined;
+    const scrollRestoreKey = `${contentTargetKey}:${showMarkdownRendered ? 'md' : 'other'}`;
+    if (restoredScrollKeyRef.current === scrollRestoreKey) return undefined;
+    const savedScrollTop = readFileViewerScrollTop(effectiveWorkspaceId, sessionId, normalizedPath);
+    if (savedScrollTop === undefined || savedScrollTop <= 0) {
+      restoredScrollKeyRef.current = scrollRestoreKey;
+      return undefined;
+    }
+    const apply = () => {
+      const maxScroll = Math.max(0, viewport.scrollHeight - viewport.clientHeight);
+      if (maxScroll <= 0) return false;
+      viewport.scrollTop = Math.min(savedScrollTop, maxScroll);
+      restoredScrollKeyRef.current = scrollRestoreKey;
+      return true;
+    };
+    if (apply()) {
+      return undefined;
+    }
+    const ownerWindow = popupWindow?.ownerWindow ?? (typeof window !== 'undefined' ? window : null);
+    if (!ownerWindow) return undefined;
+    let disposed = false;
+    let rafId: number | null = null;
+    let settleTimer: ReturnType<typeof ownerWindow.setTimeout> | null = null;
+    let observer: ResizeObserver | null = null;
+    const cleanup = () => {
+      if (disposed) return;
+      disposed = true;
+      if (rafId !== null) {
+        ownerWindow.cancelAnimationFrame(rafId);
+        rafId = null;
+      }
+      if (settleTimer !== null) {
+        ownerWindow.clearTimeout(settleTimer);
+        settleTimer = null;
+      }
+      observer?.disconnect();
+      observer = null;
+      viewport.removeEventListener('wheel', cleanup);
+      viewport.removeEventListener('pointerdown', cleanup);
+    };
+    const tryApply = () => {
+      if (disposed) return;
+      if (apply()) cleanup();
+    };
+    viewport.addEventListener('wheel', cleanup, { passive: true, once: true });
+    viewport.addEventListener('pointerdown', cleanup, { passive: true, once: true });
+    settleTimer = ownerWindow.setTimeout(cleanup, 1500);
+    rafId = ownerWindow.requestAnimationFrame(() => {
+      rafId = null;
+      tryApply();
+    });
+    const ResizeObserverCtor = (
+      ownerWindow as Window & { readonly ResizeObserver?: typeof ResizeObserver }
+    ).ResizeObserver;
+    if (typeof ResizeObserverCtor === 'function') {
+      const nextObserver = new ResizeObserverCtor(tryApply);
+      observer = nextObserver;
+      nextObserver.observe(viewport);
+      const firstChild = viewport.firstElementChild;
+      if (firstChild) nextObserver.observe(firstChild);
+    }
+    return cleanup;
+  }, [
+    bodyUsesNativeScrolling,
+    contentTargetKey,
+    data.status,
+    effectiveWorkspaceId,
+    normalizedPath,
+    popupWindow,
+    sessionId,
+    showMarkdownRendered,
+    startLine,
+  ]);
+  const showRealtimeStatusBar = shouldUseProviderFileContent || shouldWaitForFileProvider;
   // Top toolbar controls. The render-mode toggle moved here from the bottom
   // status bar (which now only carries save/live/offline state). The search
   // button only appears when a Monaco editor is mounted — a rendered SVG/Markdown
   // preview has no editor to search.
-  const showPreviewToggle = isSvgTextFile || isMarkdownTextFile || canPreviewHtml || isCsvTextFile;
-  const filePreviewActive = isSvgTextFile
-    ? svgRenderMode === 'rendered'
-    : isMarkdownTextFile
-      ? markdownRenderMode === 'rendered'
-      : isCsvTextFile
-        ? csvRenderMode === 'rendered'
-        : htmlRenderMode === 'rendered';
+  const showPreviewToggle =
+    !!fileEditor || isSvgTextFile || isMarkdownTextFile || canPreviewHtml || isCsvTextFile;
+  const filePreviewActive =
+    showFileEditor ||
+    showSvgRendered ||
+    showMarkdownRendered ||
+    showCsvRendered ||
+    showHtmlRendered;
+  const showWordWrapButton = isTextFileReady && !filePreviewActive;
   const showSearchButton =
-    isTextFileReady &&
-    !showSvgRendered &&
-    !showMarkdownRendered &&
-    !showCsvRendered &&
-    !showHtmlRendered &&
+    showWordWrapButton &&
     !useProviderShikiViewer &&
     !(isMarkdownTextFile && preferNativeMarkdownSelection);
-  const showWordWrapButton =
-    isTextFileReady &&
-    !showSvgRendered &&
-    !showMarkdownRendered &&
-    !showCsvRendered &&
-    !showHtmlRendered;
   const showEditModeButton = defaultReadOnly && isProviderFileWritable && isTextFileReady;
   const showSaveButton =
     isActiveSurface &&
     isProviderFileWritable &&
     isTextFileReady &&
     (editingEnabled || isProviderEditorDirty);
-  const showRefreshButton = shouldUseProviderFileContent && isTextFileReady && !showHtmlRendered;
+  const showRefreshButton = isProviderContentSurface && isTextFileReady && !showHtmlRendered;
   const showViewerTopBar =
+    Boolean(onOpenDiff) ||
     showPreviewToggle ||
     isMarkdownTextFile ||
     (isHtmlFile && isTextFileReady) ||
@@ -1993,11 +2382,23 @@ function SessionFileContentViewImpl({
     <div className={[viewerRootClassName, className].filter(Boolean).join(' ')}>
       {showViewerTopBar ? (
         <div {...stylex.props(styles.toolbar)}>
+          {onOpenDiff ? (
+            <>
+              <DiffFileViewModeTabs value="file" onSelectDiff={() => onOpenDiff(normalizedPath)} />
+              <span {...stylex.props(styles.toolbarPath)} title={normalizedPath}>
+                {normalizedPath}
+              </span>
+            </>
+          ) : null}
           <div {...stylex.props(styles.toolbarActions)}>
             {showPreviewToggle ? (
               <FilePreviewToggle
                 active={filePreviewActive}
                 onToggle={() => {
+                  if (fileEditor) {
+                    setSourcePath(showFileEditor ? normalizedPath : undefined);
+                    return;
+                  }
                   if (!filePreviewActive) {
                     capturePostHogEvent(postHog, 'file_preview/opened', {
                       file_kind: getAnalyticsFileKind(normalizedPath),
@@ -2016,7 +2417,10 @@ function SessionFileContentViewImpl({
                   }
                 }}
                 showLabel={
-                  canPreviewHtml && !localHtmlHostPath && htmlScriptSupport === 'automatic'
+                  !fileEditor &&
+                  canPreviewHtml &&
+                  !localHtmlHostPath &&
+                  htmlScriptSupport === 'automatic'
                     ? t('sessions.fileViewer.htmlPreview.show', 'Preview HTML (runs scripts)')
                     : t('sessions.fileViewer.preview.show', 'Preview')
                 }
@@ -2200,7 +2604,12 @@ function SessionFileContentViewImpl({
               <button
                 type="button"
                 onClick={handleProviderRefresh}
-                disabled={isProviderEditorDirty || isRefreshing}
+                disabled={
+                  isProviderEditorDirty ||
+                  isRefreshing ||
+                  !shouldUseProviderFileContent ||
+                  !fileProvider
+                }
                 title={
                   isProviderEditorDirty
                     ? t(
@@ -2228,7 +2637,7 @@ function SessionFileContentViewImpl({
         {bodyUsesNativeScrolling ? (
           <div {...stylex.props(styles.fullSize)}>{body}</div>
         ) : (
-          <ScrollArea {...stylex.props(styles.fullSize)}>
+          <ScrollArea viewportRef={scrollViewportRef} {...stylex.props(styles.fullSize)}>
             <div {...stylex.props(styles.fullMinContent)}>{body}</div>
           </ScrollArea>
         )}
@@ -2242,7 +2651,9 @@ function SessionFileContentViewImpl({
           liveStatus={liveStatus}
           showSaveStatus={isActiveSurface && isProviderFileWritable}
           machineOffline={
-            showProviderConnecting || shouldUseProviderFileContent ? isSessionMachineOffline : false
+            shouldWaitForFileProvider || shouldUseProviderFileContent
+              ? isSessionMachineOffline
+              : false
           }
           t={t}
         />
@@ -2539,7 +2950,7 @@ function saveStatusItem(
       return {
         key: 'save',
         label: t('sessions.fileSave.compactError', 'Save failed'),
-        title: `${t('sessions.fileSave.compactError', 'Save failed')}: ${status.message}`,
+        title: `${t('sessions.fileSave.compactError', 'Save failed')}: ${saveErrorDetail(status, t)}`,
         tone: 'danger',
       };
     case 'conflict_pending':
@@ -2557,6 +2968,28 @@ function saveStatusItem(
       };
   }
   return assertNever(status);
+}
+
+function saveErrorDetail(
+  status: Extract<SessionFileSaveStatus, { kind: 'error' }>,
+  t: SessionFileContentViewTranslation
+): string {
+  switch (status.messageCode) {
+    case 'save-unavailable':
+      return t('sessions.fileSave.unavailable', 'The file could not be saved right now.');
+    case 'conflict-resolution-unsupported':
+      return t(
+        'sessions.fileSave.conflictResolutionUnsupported',
+        'This file source cannot resolve save conflicts.'
+      );
+    case 'conflict-id-missing':
+      return t(
+        'sessions.fileSave.conflictIdMissing',
+        'The save conflict changed. Save again to see the latest conflict.'
+      );
+    case undefined:
+      return status.message;
+  }
 }
 
 function liveStatusItem(
@@ -2578,7 +3011,10 @@ function liveStatusItem(
       return {
         key: 'live-sync',
         label: t('sessions.fileLiveSync.compactDelayed', 'Live sync delayed'),
-        title: status.message,
+        title: t(
+          'sessions.fileLiveSync.delayedDetail',
+          'Realtime sync is delayed; disk save will still retry.'
+        ),
         tone: 'warning',
       };
   }

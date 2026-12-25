@@ -1283,7 +1283,17 @@ describe('session history storage (integration)', () => {
         (item): item is Extract<typeof item, { type: 'tool_call' }> =>
           item.type === 'tool_call' && item.toolCallId === 'sub-other'
       );
-      expect(subTool?.content).toHaveLength(1);
+      // The image's bytes never reach history; only its "not saved" marker remains.
+      expect(subTool?.content).toHaveLength(2);
+      expect(subTool?.content?.[1]).toEqual({
+        type: 'content',
+        content: {
+          type: 'image',
+          data: '',
+          mimeType: 'image/png',
+          _meta: { lody: { imageOmitted: true } },
+        },
+      });
       const subBlock = subTool?.content?.[0];
       if (
         subBlock?.type === 'content' &&

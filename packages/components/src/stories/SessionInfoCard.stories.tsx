@@ -117,7 +117,7 @@ type Story = StoryObj<typeof meta>;
 const githubArgs = {
   kind: 'github',
   isWorktree: true,
-  repoFullName: 'loro-dev/lody',
+  repo: { fullName: 'loro-dev/lody', provider: 'github' },
   machineName: 'Studio Mac',
   branchName: 'feat/persistence-race',
   prStatus: 'open',

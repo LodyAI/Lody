@@ -40,9 +40,9 @@ Prior intent:
 
 Queue-bound sends held in memory (`runtime.pendingSends`) while attachments
 prepare render here as local rows (`pending-queue-row.tsx`) after the real items,
-never in `mq` and never in the conversation stream. They are display-only (retry
-and cancel only; no drag, edit or steer) and are hidden by `userTurnId` once the
-real item exists. A failed local row shows its failure reason under its text, so
+never in `mq` and never in the conversation stream. They have no drag or steer
+and are hidden by `userTurnId` once the real item exists; failed local rows and
+failed held queue edits can retry, cancel, or return to the composer for editing. A failed local row shows its failure reason under its text, so
 the sender can see what failed and what to do before choosing Continue sending.
 Continue sending replaces the button with a loading status for at least a short
 interval, so a retry that fails again at once still visibly registers; a
@@ -59,7 +59,8 @@ held save renews it from the runtime until it lands. A vanished row turns the ed
 into a draft. Untouched saves cancel and preserve any external author; real changes clear `author` so the editor becomes the author and
 keep a frozen Role revision when the run config is unchanged. Local writes never
 wait for remote synchronization. One row is edited at a time, and the edited row
-offers no drag, steer, move or delete.
+offers no drag, steer, move or delete. The composer confirms deletion by row id,
+keeps the lock through removal and restores the previous draft on success.
 [Decision](../../../../../../.agents/notes/implemented/feature/2026-11-27-queued-message-composer-edit.md).
 
 Details show the full message and frozen run config. External-origin rows show their source tag and details origin without a human sender avatar. Avatars appear only when

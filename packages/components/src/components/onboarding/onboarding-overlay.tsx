@@ -3,7 +3,12 @@ import { useCallback, useEffect, useMemo, useRef, useState, type ReactNode } fro
 import * as stylex from '@stylexjs/stylex';
 import { useAtom, useAtomValue, useSetAtom } from 'jotai';
 import { usePlatformCapability } from '@lody/platform/react';
-import type { AgentConfigMeta, ManagedBuiltinAgentType, ProviderSetupTask } from '@lody/shared';
+import type {
+  AgentConfigMeta,
+  MachineId,
+  ManagedBuiltinAgentType,
+  ProviderSetupTask,
+} from '@lody/shared';
 import {
   desktopOnboardingDraftAtom,
   desktopOnboardingPhaseAtom,
@@ -16,8 +21,10 @@ import {
   getAllProviderSetupsAtom,
 } from '@/atoms/agents';
 import { localMachineIdAtom } from '@/atoms/local-probe';
-import { lodyAgentFeatureEnabledAtom, lodyAgentSpotlightSeenAtom } from '@/atoms/settings';
+import { lodyAgentSpotlightEnabledAtom, lodyAgentSpotlightSeenAtom } from '@/atoms/settings';
 import { useMachineFlockAgentConfigsForMachineIds } from '@/hooks/use-machine-flock-agent-configs';
+import { signInRequestStore } from '@/lib/app-composition';
+import { StartChoiceScreen } from './screens/start-choice-screen';
 import { getDesktopOnboardingSteps, OnboardingStepsProvider } from './onboarding-steps';
 import { OnboardingCeremony } from './ceremony/ceremony';
 import { useOnboardingAudio } from './ceremony/use-onboarding-audio';
@@ -51,9 +58,13 @@ const styles = stylex.create({
 export type DesktopOnboardingCompletion = {
   sessionId?: string;
   workspaceSlug?: string;
-  entryPoint?: 'first_task' | 'first_task_skip' | 'summary';
+  entryPoint?: 'first_task' | 'first_task_skip' | 'lody_agent_setup' | 'summary';
   sourceStep?: DesktopOnboardingResumePhase;
   sourceStepDurationMs?: number | null;
+  openSettings?: {
+    tab: 'lody-agent';
+    machineId?: MachineId;
+  };
 };
 
 export function resolveDesktopOnboardingSummaryAgent(
@@ -84,10 +95,16 @@ export function resolveDesktopOnboardingSummaryAgent(
 
 export function resolveDesktopOnboardingPhase(
   phase: DesktopOnboardingResumePhase | null,
-  input: { cloudAccount: boolean; multiWorkspace: boolean; hasAgent: boolean; hasProject: boolean }
+  input: {
+    cloudAccount: boolean;
+    multiWorkspace: boolean;
+    localWorkspaces: boolean;
+    hasAgent: boolean;
+    hasProject: boolean;
+  }
 ): DesktopOnboardingResumePhase {
   if (!phase) return 'ceremony';
-  if (phase === 'login' && !input.cloudAccount) return 'providers';
+  if (phase === 'login' && !input.cloudAccount && !input.localWorkspaces) return 'providers';
   if (phase === 'workspace' && !input.multiWorkspace) return 'providers';
   if (phase === 'firstTask' && (!input.hasAgent || !input.hasProject)) return 'projects';
   return phase;
@@ -101,6 +118,8 @@ export function OnboardingOverlay({
 }) {
   const cloudAccount = usePlatformCapability('cloudAccount');
   const multiWorkspace = usePlatformCapability('multiWorkspace');
+  const localWorkspaces = usePlatformCapability('localWorkspaces');
+  const hasLoginStep = cloudAccount || localWorkspaces;
   const [persistedPhase, setPersistedPhase] = useAtom(desktopOnboardingPhaseAtom);
   const [draft, setDraft] = useAtom(desktopOnboardingDraftAtom);
   const [preferredBuiltinRuntime, setPreferredBuiltinRuntime] =
@@ -113,12 +132,13 @@ export function OnboardingOverlay({
   useOnboardingBuiltinRuntimePrefetch(preferredBuiltinRuntime);
 
   const steps = useMemo(
-    () => getDesktopOnboardingSteps({ cloudAccount, multiWorkspace }),
-    [cloudAccount, multiWorkspace]
+    () => getDesktopOnboardingSteps({ cloudAccount, multiWorkspace, localWorkspaces }),
+    [cloudAccount, localWorkspaces, multiWorkspace]
   );
   const phase = resolveDesktopOnboardingPhase(persistedPhase, {
     cloudAccount,
     multiWorkspace,
+    localWorkspaces,
     hasAgent: draft.provider?.kind === 'agentConfig',
     hasProject: draft.project !== null,
   });
@@ -161,16 +181,20 @@ export function OnboardingOverlay({
   );
   const goAfterCeremony = useCallback(
     () =>
-      advanceTo(cloudAccount ? 'login' : multiWorkspace ? 'workspace' : 'providers', 'continue'),
-    [advanceTo, cloudAccount, multiWorkspace]
+      advanceTo(hasLoginStep ? 'login' : multiWorkspace ? 'workspace' : 'providers', 'continue'),
+    [advanceTo, hasLoginStep, multiWorkspace]
   );
   const goAfterLogin = useCallback(
     () => advanceTo(multiWorkspace ? 'workspace' : 'providers', 'authenticated'),
     [advanceTo, multiWorkspace]
   );
+  const startWithoutAccount = useCallback(() => {
+    advanceTo('providers', 'skip');
+    signInRequestStore.set('none');
+  }, [advanceTo]);
   const goBeforeProviders = useCallback(
-    () => advanceTo(multiWorkspace ? 'workspace' : cloudAccount ? 'login' : 'ceremony', 'back'),
-    [advanceTo, cloudAccount, multiWorkspace]
+    () => advanceTo(multiWorkspace ? 'workspace' : hasLoginStep ? 'login' : 'ceremony', 'back'),
+    [advanceTo, hasLoginStep, multiWorkspace]
   );
 
   // The summary must tell the truth about a pending setup: a failed task is
@@ -180,7 +204,7 @@ export function OnboardingOverlay({
   const providerSetups = useAtomValue(getAllProviderSetupsAtom);
   const agentConfigs = useAtomValue(getAllAgentConfigAtom);
   const retryProviderSetup = useSetAtom(cmdRetryProviderSetupAtom);
-  const lodyAgentEnabled = useAtomValue(lodyAgentFeatureEnabledAtom);
+  const lodyAgentSpotlightEnabled = useAtomValue(lodyAgentSpotlightEnabledAtom);
   const setLodyAgentSpotlightSeen = useSetAtom(lodyAgentSpotlightSeenAtom);
   const selectedSetupId =
     draft.provider?.kind === 'providerSetup' ? draft.provider.providerSetupId : null;
@@ -286,17 +310,21 @@ export function OnboardingOverlay({
   }, [analytics, failedProviderSetup, phase, selectedSetupId, summaryAgent.state]);
 
   const completeOnboarding = useCallback(
-    async (entryPoint: NonNullable<DesktopOnboardingCompletion['entryPoint']>) => {
-      if (lodyAgentEnabled) {
+    async (
+      entryPoint: NonNullable<DesktopOnboardingCompletion['entryPoint']>,
+      extra?: Pick<DesktopOnboardingCompletion, 'openSettings'>
+    ) => {
+      if (lodyAgentSpotlightEnabled || entryPoint === 'lody_agent_setup') {
         setLodyAgentSpotlightSeen(true);
       }
       return onCompleted({
         entryPoint,
         sourceStep: phase,
         sourceStepDurationMs: analytics.durationSince(stepStartedAtRef.current),
+        ...extra,
       });
     },
-    [analytics, lodyAgentEnabled, onCompleted, phase, setLodyAgentSpotlightSeen]
+    [analytics, lodyAgentSpotlightEnabled, onCompleted, phase, setLodyAgentSpotlightSeen]
   );
 
   useEffect(() => {
@@ -319,8 +347,24 @@ export function OnboardingOverlay({
         onFinish={goAfterCeremony}
       />
     ),
-    login: (
-      <LoginScreen key="login" onBack={() => advanceTo('ceremony', 'back')} onNext={goAfterLogin} />
+    login: cloudAccount ? (
+      <LoginScreen
+        key="login"
+        onBack={() => {
+          // Back to the choice, which the local tree shows.
+          if (localWorkspaces) signInRequestStore.set('none');
+          else advanceTo('ceremony', 'back');
+        }}
+        onNext={goAfterLogin}
+        onUseLocally={localWorkspaces ? startWithoutAccount : undefined}
+      />
+    ) : (
+      <StartChoiceScreen
+        key="start"
+        onBack={() => advanceTo('ceremony', 'back')}
+        onSignIn={() => signInRequestStore.set('requested')}
+        onUseLocally={startWithoutAccount}
+      />
     ),
     workspace: (
       <WorkspaceScreen
@@ -340,6 +384,11 @@ export function OnboardingOverlay({
         onNext={(provider) => {
           setDraft({ provider, project: null });
           advanceTo('projects', 'continue', { provider_selection_kind: provider.kind });
+        }}
+        onSetupLodyAgent={(machineId) => {
+          void completeOnboarding('lody_agent_setup', {
+            openSettings: { tab: 'lody-agent', machineId },
+          });
         }}
         onManagedRuntimeSelected={setPreferredBuiltinRuntime}
       />

@@ -1,6 +1,9 @@
 import i18next from 'i18next';
 import { resolveAttachmentRoute } from './session-attachment-routing';
-import { prepareElectronLocalAttachment } from './electron-local-attachment';
+import {
+  prepareElectronLocalAttachment,
+  type ElectronLocalAttachmentDraft,
+} from './electron-local-attachment';
 import { isElectronRenderer } from './electron';
 import { assertProtectedAttachmentReferences } from './encrypted-session-attachment';
 import type { WorkspaceStreamsMode } from '@lody/shared/workspace-streams-content';
@@ -12,8 +15,9 @@ import {
   type SessionInputBlock,
 } from '@lody/shared';
 import { formatAttachmentWorkspaceAccessError } from './attachment-workspace-access';
+import { compressSessionImage, type CanonicalSessionImageFile } from './session-image-compression';
 import { prepareSessionFile } from './session-file-preparation';
-import { uploadSessionImage, validateSessionImageFile } from './session-image-upload';
+import { uploadSessionImage } from './session-image-upload';
 import { throwIfSendAborted, type SessionSendResources } from './session-send-resources';
 import { preparedDraftInput } from './session-attachment-draft';
 import type { PendingSessionSend } from './session-pending-sends';
@@ -41,6 +45,80 @@ export function finalizePreparedSend(record: DraftAttachmentSend): PreparedSend 
           },
         }
       : {}),
+  };
+}
+
+type ResolvedAttachmentPayload =
+  | { kind: 'image'; file: CanonicalSessionImageFile; localSourcePath?: string }
+  | { kind: 'file'; file: File; localSourcePath?: string };
+
+async function resolveAttachmentPayload(
+  attachment: DraftAttachmentSend['attachments'][number],
+  source: Blob,
+  resources: SessionSendResources,
+  signal: AbortSignal
+): Promise<ResolvedAttachmentPayload> {
+  const sourceFile = new File([source], attachment.name, {
+    type: attachment.mimeType,
+    lastModified: attachment.lastModified,
+  });
+  if (attachment.kind !== 'image') {
+    return { kind: 'file', file: sourceFile, localSourcePath: attachment.localSourcePath };
+  }
+  const prepared = await resources.run(
+    (stepSignal) => compressSessionImage(sourceFile, { signal: stepSignal }),
+    signal
+  );
+  throwIfSendAborted(signal);
+  switch (prepared.kind) {
+    case 'fallback-file':
+      return { kind: 'file', file: sourceFile, localSourcePath: attachment.localSourcePath };
+    case 'compressed':
+      // Omit localSourcePath so Electron hands off compressed bytes rather than the disk original.
+      return { kind: 'image', file: prepared.file };
+    case 'kept':
+      return { kind: 'image', file: prepared.file, localSourcePath: attachment.localSourcePath };
+  }
+}
+
+function toElectronLocalDraft(
+  resolved: ResolvedAttachmentPayload,
+  localImageId: string | undefined
+): ElectronLocalAttachmentDraft {
+  if (resolved.kind === 'image') {
+    if (!localImageId) throw new Error('Local image identifier is unavailable');
+    if (resolved.localSourcePath) {
+      return {
+        kind: 'image',
+        localImageId,
+        name: resolved.file.name,
+        mimeType: resolved.file.type,
+        localSourcePath: resolved.localSourcePath,
+        source: resolved.file,
+      };
+    }
+    return {
+      kind: 'image',
+      localImageId,
+      name: resolved.file.name,
+      mimeType: resolved.file.type,
+      source: resolved.file,
+    };
+  }
+  if (resolved.localSourcePath) {
+    return {
+      kind: 'file',
+      name: resolved.file.name,
+      mimeType: resolved.file.type,
+      localSourcePath: resolved.localSourcePath,
+      source: resolved.file,
+    };
+  }
+  return {
+    kind: 'file',
+    name: resolved.file.name,
+    mimeType: resolved.file.type,
+    source: resolved.file,
   };
 }
 
@@ -83,22 +161,21 @@ export async function prepareDraftAttachments(args: {
     throwIfSendAborted(args.signal);
     try {
       if (!attachment.source) throw new Error('Attachment source is unavailable');
-      const file = new File([attachment.source], attachment.name, {
-        type: attachment.mimeType,
-        lastModified: attachment.lastModified,
-      });
+      const resolved = await resolveAttachmentPayload(
+        attachment,
+        attachment.source,
+        args.resources,
+        args.signal
+      );
       let ready: SessionInputBlock;
       if (route === 'local') {
         if (args.content.mode === 'protected')
           throw new Error('Protected local attachment preparation is unavailable');
-        if (attachment.kind === 'image' && !attachment.localImageId) {
+        if (resolved.kind === 'image' && !attachment.localImageId) {
           attachment.localImageId = crypto.randomUUID();
           args.update(attachments);
         }
-        if (attachment.kind === 'image') {
-          const validationError = validateSessionImageFile(file);
-          if (validationError) throw new Error(validationError);
-        }
+        const localDraft = toElectronLocalDraft(resolved, attachment.localImageId);
         ready = await args.resources
           .run<SessionInputBlock>(
             (signal) =>
@@ -106,7 +183,7 @@ export async function prepareDraftAttachments(args: {
                 workspaceId: args.record.workspaceId,
                 sessionId: args.record.sessionId,
                 machineId: machineId!,
-                attachment,
+                attachment: localDraft,
                 signal,
               }),
             args.signal
@@ -122,7 +199,7 @@ export async function prepareDraftAttachments(args: {
               { cause: error }
             );
           });
-      } else if (attachment.kind === 'image') {
+      } else if (resolved.kind === 'image') {
         const image = await args.resources.run(
           (signal) =>
             uploadSessionImage({
@@ -132,7 +209,7 @@ export async function prepareDraftAttachments(args: {
               sessionId: args.record.sessionId,
               token: args.token(),
               attachmentToken: args.attachmentToken,
-              file,
+              file: resolved.file,
               signal,
               onProgress: (progress) => report(attachment.id, progress),
             }),
@@ -147,7 +224,7 @@ export async function prepareDraftAttachments(args: {
           sessionId: args.record.sessionId as SessionId,
           token: args.token(),
           attachmentToken: args.attachmentToken,
-          file,
+          file: resolved.file,
           signal: args.signal,
           onProgress: (progress) => report(attachment.id, progress.percent),
         });
@@ -166,7 +243,7 @@ export async function prepareDraftAttachments(args: {
               transport: ready.transport,
               machineId: ready.machineId,
             },
-            attachment.source,
+            resolved.file,
             isNativeIOSAppShell(),
             args.signal
           );

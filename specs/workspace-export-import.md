@@ -117,9 +117,11 @@ records the importer as provenance.
 ### Into an E2EE workspace
 
 Import runs on an admitted owner/admin device. Writes go through its protected
-namespace, resealed with the target's current epoch key; attachments get fresh file
-keys. Signed execution intents in the bundle fail verification and never run, and the
-importer never re-signs them. Ledger, members, devices and sharing policies are
+namespace, resealed with the target's current epoch key. The import puts bundled session
+files into this device's local file store and uploads none of them. When this machine's
+daemon later uploads such a file, it encrypts it under a new file key. A signed execution
+intent binds its workspace and genesis, so in another workspace it fails verification and
+never runs, and the importer never re-signs it. Ledger, members, devices and sharing policies are
 outside the bundle.
 
 ## Authorization
@@ -130,7 +132,8 @@ exporter can already sync, so its role check is product policy plus audit. Impor
 real defense is per-row validation: an existing target row changes only where the
 importer could change it through the ordinary product rules (Roles, machine rows,
 sharing grants). One violation rejects the whole room, because raw Flock bytes cannot
-be merged partially. Both recheck the role before each room and stop on revocation.
+be merged partially. By design, both check the role before the work starts and again before
+each room, and stop on revocation.
 
 The cloud composition registers each export and import for audit, without bodies. The
 local OSS composition makes no cloud requests.

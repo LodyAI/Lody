@@ -37,6 +37,7 @@ import type {
   BuiltinRuntimeOverrides,
   CustomAcpLaunchSpec,
   CommentReferencePayload,
+  LineChange,
   SessionId,
   SessionMeta,
   SessionInputBlock,
@@ -46,11 +47,14 @@ import {
   buildSessionTurnInputConfig,
   extractPromptPreviewFromInputBlocks,
   getMachineFlockLocalProjects,
+  isAcpPlanModeConfigOption,
   resolveSessionConversationConfig,
 } from '@lody/shared';
 
 import { getAllAgentConfigAtom } from '@/atoms';
 import { docMetaCacheReadyAtom } from '@/atoms/doc-meta';
+import { localHomeDirAtom, localMachineIdAtom } from '@/atoms/local-probe';
+import { sessionProjectMemberSelectionAtomFamily } from '@/atoms/session-project-member-selection';
 import {
   extractIssuePRMentionsFromText,
   useKnownIssuePrItems,
@@ -64,16 +68,20 @@ import {
   type SessionSendMessageOptions,
 } from './session-chat-input-area';
 import { useSessionAcpSelectorContext } from '@/hooks/use-session-acp-selector-context';
+import { useIsMobile } from '@/hooks/use-mobile';
+import { getSessionGitHubState } from '@/lib/session-github-state';
+import { resolveSessionRepoIdentity } from '@/lib/session-repo';
 import {
-  resolveSessionLocalProjectRootPath,
-  resolveSessionRepoFullName,
-} from '@/lib/session-local-file-source';
+  resolveMachineDotlodyPath,
+  resolveSessionWorkspacePath,
+} from '@/lib/session-workspace-path';
 import type { AgentSelection } from '@/components/shared/agent-selector';
 import type { ComposerAgentState } from '@/lib/session-agent-switch';
 import { buildDraftSessionAgentRolePatch, type DraftSessionTab } from '@/lib/session-draft-tabs';
 import { readAgentStartDefaults } from '@/lib/local-storage-cache';
 import {
   isThoughtLevelSelector,
+  type AcpBooleanConfigOptionSelector,
   type AcpConfigOptionSelector,
   type AcpSelectConfigOptionSelector,
 } from '@/components/shared/acp-selector-options';
@@ -87,6 +95,12 @@ import {
 } from '@/lib/acp-session-config-selection';
 import { useComposerCycleCommands } from '@/hooks/use-composer-cycle-commands';
 import { ChildTabEmptyState } from './child-tab-empty-state';
+import { SessionInfoBar } from './session-info-bar';
+import { resolveSessionInfoBarContext } from './session-info-action-state';
+import {
+  buildSessionProjectMemberRows,
+  resolveSessionProjectMemberRow,
+} from '@/lib/session-project-members';
 import { useSessionDoc } from '@/hooks/use-session-doc';
 import { useConversationTail, useConversationVersion } from '@/hooks/use-conversation-view';
 import { collectConversationConfigSources } from '@/lib/conversation-view';
@@ -147,6 +161,8 @@ export interface DraftSessionChatInterfaceProps {
   parentSession: SessionMeta;
   isRepoPublic?: boolean;
   isRepoLinked?: boolean;
+  changesDiffStat?: LineChange | null;
+  onOpenAllChanges?: () => void;
   commandsEnabled?: boolean;
   onDraftChange: (draftId: DraftSessionTab['id'], patch: Partial<DraftSessionTab>) => void;
   onSendDraft: (payload: DraftSessionSendPayload) => Promise<boolean>;
@@ -170,6 +186,8 @@ export const DraftSessionChatInterface = memo(
         parentSession,
         isRepoPublic,
         isRepoLinked,
+        changesDiffStat,
+        onOpenAllChanges,
         commandsEnabled = true,
         onDraftChange,
         onSendDraft,
@@ -179,6 +197,9 @@ export const DraftSessionChatInterface = memo(
     ) {
       const resolvedTheme = useResolvedTheme();
       const isDark = resolvedTheme === 'dark';
+      const isMobile = useIsMobile();
+      const localMachineId = useAtomValue(localMachineIdAtom);
+      const localHomeDir = useAtomValue(localHomeDirAtom);
       const inputAreaRef = useRef<SessionChatInputAreaHandle>(null);
       const sessionConfigTargetKey = `${draft.id}:${draft.agentConfigId ?? ''}:${draft.cliType}:${draft.agentType}`;
       const agentConfigs = useAtomValue(getAllAgentConfigAtom);
@@ -220,7 +241,12 @@ export const DraftSessionChatInterface = memo(
       const acceptMcpSend = mcpSelection.acceptSend;
       // Same resolution the composer uses: a local project may carry its repo
       // only in project.githubRepoFullName, not in repoFullName.
-      const parentRepoFullName = resolveSessionRepoFullName(parentSession);
+      const parentRepoIdentity = resolveSessionRepoIdentity(
+        parentSession.project,
+        parentSession.repoFullName
+      );
+      const parentRepoFullName =
+        parentRepoIdentity?.provider === 'github' ? parentRepoIdentity.fullName : '';
       const issuePrRepoFullName =
         parentSession.project?.kind === 'local'
           ? isRepoLinked
@@ -350,8 +376,26 @@ export const DraftSessionChatInterface = memo(
       const thinkEffortCurrent = thinkEffortSelector
         ? configOptionValues[thinkEffortSelector.configId]
         : undefined;
+      const planModeSelector = useMemo(
+        () =>
+          configOptionSelectors.find(
+            (selector): selector is AcpBooleanConfigOptionSelector =>
+              selector.type === 'boolean' &&
+              isAcpPlanModeConfigOption({ id: selector.configId, category: selector.category })
+          ),
+        [configOptionSelectors]
+      );
       useComposerCycleCommands({
         enabled: commandsEnabled,
+        plan: planModeSelector
+          ? {
+              current:
+                typeof configOptionValues[planModeSelector.configId] === 'boolean'
+                  ? (configOptionValues[planModeSelector.configId] as boolean)
+                  : planModeSelector.currentValue,
+              onSelect: (value) => selectConfigOption(planModeSelector.configId, value),
+            }
+          : null,
         mode: {
           values: modeOptions.map((option) => option.value),
           current: selectedModeId,
@@ -486,10 +530,65 @@ export const DraftSessionChatInterface = memo(
         }),
         [machineFlockRows, sessionMachine?.localProjects]
       );
-      const sessionLocalProjectRootPath = useMemo(
-        () => resolveSessionLocalProjectRootPath(transientSession, sessionMachineLocalProjects),
-        [sessionMachineLocalProjects, transientSession]
+      const resolvedLocalProjectMeta =
+        parentSession.project?.kind === 'local'
+          ? sessionMachineLocalProjects[parentSession.project.localProjectId]
+          : undefined;
+      const sessionLocalProjectRootPath = resolvedLocalProjectMeta?.rootPath?.trim() || null;
+      const parentProjectRun = parentSession.projectRun;
+      const parentProjectMemberRows = useMemo(
+        () =>
+          buildSessionProjectMemberRows(parentSession, {
+            machineId: parentSession.machineId,
+            localProjects: sessionMachineLocalProjects,
+          }),
+        [parentSession, sessionMachineLocalProjects]
       );
+      const selectedProjectMemberId = useAtomValue(
+        sessionProjectMemberSelectionAtomFamily(parentSession.id)
+      );
+      const selectedProjectMemberRow = useMemo(
+        () =>
+          resolveSessionProjectMemberRow(
+            parentProjectMemberRows,
+            selectedProjectMemberId,
+            parentRepoIdentity?.fullName
+          ),
+        [parentProjectMemberRows, parentRepoIdentity?.fullName, selectedProjectMemberId]
+      );
+      const activeProjectRepository = parentProjectRun
+        ? (selectedProjectMemberRow?.repoFullName ?? null)
+        : undefined;
+      const draftGitHubState = useMemo(
+        () => getSessionGitHubState(parentSession, undefined, activeProjectRepository),
+        [activeProjectRepository, parentSession]
+      );
+      const isLocalSession = Boolean(localMachineId && parentSession.machineId === localMachineId);
+      const draftDotlodyPath = resolveMachineDotlodyPath(
+        machineFlockRows,
+        isLocalSession ? localHomeDir : null
+      );
+      const draftWorkspacePath = resolveSessionWorkspacePath({
+        sessionId: parentSession.id,
+        ownerSessionId: parentSession.id,
+        isWorktree: parentSession.isWorktree,
+        dotlodyPath: draftDotlodyPath,
+        project: parentSession.project,
+        localProjectRootPath: sessionLocalProjectRootPath,
+        repoFullName: draftGitHubState.repoFullName || parentRepoIdentity?.fullName,
+        legacyWorkspacePath: sessionMachine?.workspacePaths?.[parentSession.id],
+      });
+      const draftInfoBarContext = resolveSessionInfoBarContext({
+        isProjectRun: Boolean(parentProjectRun),
+        selectedProjectMemberRow,
+        repoFullName: draftGitHubState.repoFullName || parentRepoIdentity?.fullName,
+        isGitLabContext: draftGitHubState.provider === 'gitlab',
+        isWorktree: parentSession.isWorktree,
+        workspacePath: draftWorkspacePath,
+        localProjectName: resolvedLocalProjectMeta?.name,
+        branchName: parentSession.branchName?.trim() || null,
+        changesDiffStat,
+      });
       useLayoutEffect(() => {
         if (
           !parentSessionDocReady ||
@@ -677,10 +776,21 @@ export const DraftSessionChatInterface = memo(
           <div {...stylex.props(draftStyles.body)}>
             <ChildTabEmptyState onSuggest={(text) => inputAreaRef.current?.setInputText(text)} />
           </div>
+          <SessionInfoBar
+            status={null}
+            projectName={draftInfoBarContext.projectName}
+            branch={isMobile ? null : draftInfoBarContext.branch}
+            workspaceLocation={draftInfoBarContext.workspaceLocation}
+            diffStat={draftInfoBarContext.diffStat}
+            onOpenAllChanges={onOpenAllChanges}
+            protectFromEdgeBackZone={isMobile}
+          />
           <SessionChatInputArea
             ref={inputAreaRef}
+            hideTopSpacer
             firstTurnPromptPrefix={activeAgentRole?.promptPrefix}
             session={transientSession}
+            botMentionScope="direct"
             sessionLocalProjectRootPath={sessionLocalProjectRootPath}
             isMachineRemoved={!sessionMachine && docMetaCacheReady}
             isAgentBusy={false}
@@ -715,6 +825,7 @@ export const DraftSessionChatInterface = memo(
             onConfigOptionChange={selectConfigOption}
             mcp={mcpSelection.menu}
             mcpSelectionReady={mcpSelection.ready}
+            mcpAttention={mcpSelection.attention}
             mcpDefaultsFailed={mcpSelection.defaultsFailed}
             onRetryMcpDefaults={mcpSelection.retryDefaults}
             onSendMessage={handleSendMessage}

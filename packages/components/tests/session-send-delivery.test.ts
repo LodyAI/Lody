@@ -10,8 +10,10 @@ import {
 import {
   activateUserTurn,
   dispatchUserTurn,
+  e2eeSendErrorKey,
   prepareSignedIntent,
   steerUserTurn,
+  writeUserTurn,
   type SessionSendRuntime,
 } from '../src/lib/session-send-delivery';
 import { SessionInputNotSentError } from '../src/lib/session-accepted-inputs';
@@ -63,6 +65,77 @@ describe('prepareSignedIntent error classification', () => {
     ).rejects.toEqual(new SessionInputNotSentError('sessions.sendError.e2eeNotReady'));
     expect(spy).toHaveBeenCalledWith('sessions.sendError.e2eeNotReady');
     expect(getSessionRoomId('sess-1' as SessionId)).toBeTruthy();
+  });
+
+  it.each([
+    { code: 'sealing-held' },
+    { code: 'sealing_held' },
+    { code: 'e2ee_sealing_held' },
+    new Error('e2ee_sealing_held'),
+    new Error('e2ee_sealing_held:epoch=1'),
+    { code: 'key-pending' },
+    new Error("Error invoking remote method 'e2ee.openContent': Error: e2ee_key-pending"),
+    { code: 'keys-unavailable' },
+    { code: 'key_unavailable' },
+    { code: 'key-update-required' },
+    new Error("Error invoking remote method 'e2ee.seal': Error: e2ee_key-update-required"),
+    'e2ee_sealing_held',
+  ])('maps key-wait / sealing-held failure %j to e2eeSealingHeld', async (err) => {
+    const spy = vi.spyOn(i18next, 't').mockImplementation((key) => String(key));
+    expect(e2eeSendErrorKey(err)).toBe('sessions.sendError.e2eeSealingHeld');
+    const runtime = makeRuntime(err);
+    await expect(
+      prepareSignedIntent(runtime, 'sess-1' as SessionId, {
+        id: 'turn-1',
+        userId: 'user-1',
+        timestamp: '2026-11-26T00:00:00.000Z',
+        machineId: 'machine-1' as MachineId,
+        inputConfig: {
+          cliType: 'builtin',
+          agentType: 'codex',
+          inputBlocks: [{ type: 'text', text: 'hello' }],
+        },
+      })
+    ).rejects.toEqual(new SessionInputNotSentError('sessions.sendError.e2eeSealingHeld'));
+    expect(spy).toHaveBeenCalledWith('sessions.sendError.e2eeSealingHeld');
+  });
+
+  it('maps sealing-held thrown from writeUserTurn writer to SessionInputNotSentError', async () => {
+    vi.spyOn(i18next, 't').mockImplementation((key) => String(key));
+    const runtime = {
+      contentMode: 'e2ee',
+      repo: { getDocMeta: async () => ({ meta: { id: 'sess-1', machineId: 'machine-1' } }) },
+      writer: {
+        appendSessionTurn: async () => {
+          throw new Error('e2ee_sealing_held');
+        },
+      },
+      sendResources: {
+        withSessionStore: async (_id: SessionId, fn: (store: unknown) => unknown) =>
+          fn({
+            getState: () => ({ humanInputReceipts: { 'turn-1': { userId: 'user-1' } } }),
+          }),
+      },
+      requestSessionDispatchTurn: async () => null,
+      requestSessionSteer: async () => null,
+      prepareEncryptedDispatch: async () => ({ original: { e2eeIntent: 'sig-1' } }),
+    } as unknown as SessionSendRuntime;
+    await expect(
+      writeUserTurn(runtime, {
+        sessionId: 'sess-1' as SessionId,
+        delivery: { kind: 'history' },
+        entry: {
+          id: 'turn-1',
+          userId: 'user-1',
+          timestamp: '2026-11-26T00:00:00.000Z',
+          inputConfig: {
+            cliType: 'builtin',
+            agentType: 'codex',
+            inputBlocks: [{ type: 'text', text: 'hello' }],
+          },
+        } as SessionHistory,
+      })
+    ).rejects.toEqual(new SessionInputNotSentError('sessions.sendError.e2eeSealingHeld'));
   });
 
   it.each([
@@ -311,6 +384,27 @@ describe('M4 Roost activation, upload-ACK gated dispatch, and steer semantics', 
         patch: { latestUserMsgId: 'u-new-tail' },
       },
     ]);
+  });
+
+  it('activates private turns without sending their prompt through either dispatch accelerator', async () => {
+    const turn = userTurn('private-input');
+    const h = makeRoostRuntime({ turn });
+    const prepare = vi.fn();
+    const runtime = {
+      ...h.runtime,
+      contentMode: 'e2ee' as const,
+      prepareEncryptedDispatch: prepare,
+    };
+    await dispatchUserTurn(runtime, 'ps1_reserved' as SessionId, turn.id, {
+      entry: turn,
+      machineId: 'machine-1' as MachineId,
+    });
+    expect(prepare).not.toHaveBeenCalled();
+    expect(h.dispatchCalls).toEqual([]);
+    expect(h.upserts).toContainEqual({
+      roomId: 'session-ps1_reserved',
+      patch: { latestUserMsgId: turn.id },
+    });
   });
 
   it('dispatchUserTurn gates Roost fast-path RPC on waitForUploadAck while always advancing latestUserMsgId', async () => {

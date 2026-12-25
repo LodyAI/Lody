@@ -1,4 +1,5 @@
 import { localeCode, localizeSitePath, type SiteLocale } from '@site/src/site-pages/shared';
+import { SITE_URL, absolutePageUrl, isBlogGuideSource, mdxSlug } from './site-url.mjs';
 import { blogReadingMinutes } from './blog-reading-time.generated';
 
 export type BlogLocale = SiteLocale;
@@ -10,7 +11,10 @@ type BlogFrontmatter = {
   authorLink?: string;
   description?: string;
   image?: string;
+  imageAlt?: string;
   tag?: string;
+  featured?: boolean;
+  aiWritten?: boolean;
   draft?: boolean;
 };
 
@@ -25,7 +29,7 @@ export type BlogEntry = Omit<BlogFrontmatter, 'date' | 'image'> & {
   readingMinutes?: number;
   locale: BlogLocale;
   slug: string;
-  slugSegments: string[];
+  translations?: BlogLocale[];
   date?: string;
   image?: string;
   url: string;
@@ -55,10 +59,6 @@ function dateToTimestamp(date?: string): number {
   return Number.isFinite(parsed) ? parsed : Number.NEGATIVE_INFINITY;
 }
 
-function getSlug(entry: BlogSourceEntry): string {
-  return entry.info.path.replace(/\.(md|mdx)$/u, '').replace(/\/index$/u, '');
-}
-
 function normalizeImagePath(image: string | undefined): string | undefined {
   if (image === undefined || image.length === 0) return undefined;
   if (/^(?:[a-z]+:)?\/\//iu.test(image)) return image;
@@ -67,26 +67,32 @@ function normalizeImagePath(image: string | undefined): string | undefined {
   return image;
 }
 
+// A published guide can have a pre-existing URL outside the guides directory.
+export function isBlogGuide(entry: BlogEntry): boolean {
+  return isBlogGuideSource(entry.docPath);
+}
+
 export function normalizeBlogEntries(locale: BlogLocale, entries: BlogSourceEntry[]): BlogEntry[] {
   return entries
     .filter((entry) => entry.draft !== true)
     .map((entry): BlogEntry => {
-      const slug = getSlug(entry);
-      const slugSegments = slug.split('/').filter((segment) => segment.length > 0);
+      const slug = mdxSlug(entry.info.path);
       const date = asDateString(entry.date);
 
       return {
         title: entry.title,
         author: entry.author,
-        authorLink: entry.authorLink,
+        authorLink: entry.authorLink === SITE_URL ? absolutePageUrl('/') : entry.authorLink,
         description: entry.description,
         tag: entry.tag,
+        featured: entry.featured,
+        aiWritten: entry.aiWritten,
         draft: entry.draft,
         locale,
         slug,
-        slugSegments,
         date,
         image: normalizeImagePath(entry.image),
+        imageAlt: entry.imageAlt,
         readingMinutes: blogReadingMinutes[locale]?.[slug],
         url: localizeSitePath(`/blog/${slug}`, locale),
         docPath: entry.info.path,

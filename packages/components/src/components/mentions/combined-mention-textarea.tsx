@@ -37,10 +37,15 @@ import {
   useAgentRoleMentionItems,
   type AgentRoleMentionItem,
 } from '@/components/mentions/mention-agent-role-source';
+import {
+  hydrateBotMentionsFromText,
+  useBotMentionItems,
+  type BotMentionItem,
+} from '@/components/mentions/mention-bot-source';
 import { applyAgentRoleEmojiChip } from '@/components/mentions/mention-chips';
 import {
   buildAttachmentMentionInsertRequests,
-  removeAttachmentMentionsFromDraft,
+  getAttachmentMentionRemovalSpans,
   type ComposerAttachmentMentionItem,
 } from '@/components/mentions/mention-attachment-source';
 import { toPathMentionInsertion, type PathMentionInsertion } from '@/lib/dropped-local-path';
@@ -75,13 +80,22 @@ import {
 } from '@/components/mentions/mention-skill-source';
 import { getAgentRoleEmoji, type AcpCommandSummary, type MachineId } from '@lody/shared';
 import { Mention, MentionInput, MentionLabel, useMentionContext } from '@/ui/mention';
-import type { Mention as MentionRange, MentionChipResolver } from '@/ui/mention/index';
+import type {
+  Mention as MentionRange,
+  MentionChipResolver,
+  PreparedMention,
+} from '@/ui/mention/index';
 import { Textarea, type TextareaProps } from '@lody/ui/textarea';
 import type { ComposerInputElement } from '@/ui/mention/composer-input';
 import { parseMentionNamespaceSearch } from '@/ui/mention/mention-trigger';
 import { getCommandKeybindings, useCommand } from '@/lib/commands';
 import type { PromptShortcutScope } from '@lody/shared/prompt-shortcuts';
 import { shortcutTemplateCategories } from './mention-shortcut-template';
+import {
+  DesktopSlashCommandHub,
+  type DesktopSlashCommandHubHandle,
+} from './desktop-slash-command-hub';
+import type { SlashHubController, SlashHubRoleItem } from './slash-hub-types';
 
 /**
  * Whether a lazy source has nothing to show yet. `idle` is "nobody has asked",
@@ -119,6 +133,8 @@ function TwoLevelMentionMenu({
   commandsEnabled,
   enableAgentRoleMentions,
   agentRoleItems,
+  enableBotMentions,
+  botItems,
   attachmentItems,
   pinAttachmentsOnRoot,
   surface,
@@ -154,6 +170,8 @@ function TwoLevelMentionMenu({
   commandsEnabled: boolean;
   enableAgentRoleMentions: boolean;
   agentRoleItems: readonly AgentRoleMentionItem[];
+  enableBotMentions: boolean;
+  botItems: readonly BotMentionItem[];
   attachmentItems?: readonly ComposerAttachmentMentionItem[];
   pinAttachmentsOnRoot?: boolean;
   surface: MentionSurface;
@@ -352,6 +370,11 @@ function TwoLevelMentionMenu({
     [agentRoleItems, enableAgentRoleMentions]
   );
 
+  const botSource = React.useMemo<NonNullable<MentionCategorySources['bot']>>(
+    () => ({ enabled: enableBotMentions, items: botItems }),
+    [botItems, enableBotMentions]
+  );
+
   const referencedAttachmentIds = React.useMemo(
     () =>
       new Set(
@@ -388,6 +411,7 @@ function TwoLevelMentionMenu({
         skill: templateScope ? { ...skillSource, enabled: true } : skillSource,
         session: sessionSource,
         agentRole: templateScope ? { ...agentRoleSource, enabled: true } : agentRoleSource,
+        bot: templateScope ? undefined : botSource,
         command:
           isCommandMenuTrigger(context.trigger) && !/^[/、]\S*$/.test(context.inputValue)
             ? undefined
@@ -397,6 +421,7 @@ function TwoLevelMentionMenu({
       [
         attachmentSource,
         agentRoleSource,
+        botSource,
         context.trigger,
         context.inputValue,
         promptShortcutSource,
@@ -634,6 +659,28 @@ function AgentRoleMentionHydrator({
   return null;
 }
 
+function BotMentionHydrator({
+  getKnownFileTokens,
+  text,
+  items,
+  enabled,
+}: {
+  /** Paths the file source knows; they win a token both sources claim. */
+  getKnownFileTokens: () => ReadonlySet<string>;
+  text: string;
+  items: readonly BotMentionItem[];
+  enabled: boolean;
+}) {
+  const hydrate = React.useCallback(
+    (value: string) =>
+      value.includes('@') ? hydrateBotMentionsFromText(value, items, getKnownFileTokens()) : null,
+    [getKnownFileTokens, items]
+  );
+  useMentionHydration('BotMentionHydrator', { text, enabled, hydrate });
+
+  return null;
+}
+
 /**
  * What a surface outside the composer may write into it.
  *
@@ -649,9 +696,25 @@ export type CombinedMentionTextareaHandle = {
     text: string;
     id: string;
     at: number;
+    replaceEnd?: number;
+    /** Plain text written right before the atom in the same transaction. */
+    prefix?: string;
     /** Plain text written right after the atom in the same transaction. */
     suffix?: string;
+    /** Immutable opaque payload retained on the Lexical node across undo/redo. */
+    meta?: unknown;
+    /** Whether to focus the input after inserting. @default true */
+    focus?: boolean;
+    /** History grouping for this edit. @default 'push' */
+    history?: 'push' | 'merge';
   }) => boolean;
+  /** Replace `[start, end)` with plain text inside the editor's single undo transaction. */
+  replaceRange: (
+    start: number,
+    end: number,
+    text: string,
+    options?: { history?: 'push' | 'merge'; focus?: boolean }
+  ) => boolean;
   /**
    * Append a session mention. Returns false when nothing was written: an
    * unknown/archived/own session, or one the draft already mentions.
@@ -685,6 +748,34 @@ export type CombinedMentionTextareaHandle = {
    * Drop current mention ranges and re-arm hydrators on an in-place draft swap without replacing the DOM input.
    */
   resetMentionsForDraftSwap: () => void;
+  /**
+   * Insert a committed `@role` mention replacing `[at, replaceEnd]` (used by ⌥Enter on a Role in Slash Hub).
+   */
+  insertAgentRoleMention: (request: {
+    text: string;
+    value: string;
+    at: number;
+    replaceEnd: number;
+  }) => boolean;
+  /**
+   * Replace `[at, replaceEnd]` with prepared text and its own ranges (used by
+   * Slash Hub Prompt Shortcuts), so a body's Role, file or skill references stay
+   * mentions instead of plain text.
+   */
+  insertPreparedMentions: (request: {
+    prepared: PreparedMention;
+    at: number;
+    replaceEnd: number;
+  }) => boolean;
+  /**
+   * Insert a committed `/command` mention replacing `[at, replaceEnd]` (used by Slash Hub ACP commands).
+   */
+  insertCommandMention: (request: {
+    text: string;
+    value: string;
+    at: number;
+    replaceEnd: number;
+  }) => boolean;
 };
 
 /**
@@ -707,10 +798,25 @@ function MentionActionsBridge({
   React.useImperativeHandle(
     actionsRef,
     () => ({
-      insertExternalMention: ({ text, id, at, suffix }) => {
+      insertExternalMention: ({ text, id, at, replaceEnd, prefix, suffix, meta, focus, history }) => {
         if (context.disabled || context.readonly || !text) return false;
-        onMentionInsert({ text, value: id, kind: 'pasted_text', at, suffix });
+        onMentionInsert({
+          text,
+          value: id,
+          kind: 'pasted_text',
+          at,
+          replaceEnd,
+          prefix,
+          suffix,
+          meta,
+          focus,
+          history,
+        });
         return true;
+      },
+      replaceRange: (start, end, text, options) => {
+        if (context.disabled || context.readonly) return false;
+        return context.onReplaceRange(start, end, text, options);
       },
       insertSessionMention: (sessionId, options) => {
         // Session mentions being disabled IS an empty list, so the lookup is
@@ -749,18 +855,57 @@ function MentionActionsBridge({
       },
       removeAttachmentMentions: (attachmentId) => {
         if (context.disabled || context.readonly || !attachmentId) return false;
-        const result = removeAttachmentMentionsFromDraft({
+        const cuts = getAttachmentMentionRemovalSpans({
           text: context.inputValue,
           mentions,
           attachmentId,
         });
-        if (!result.changed) return false;
-        context.onMentionsChange(result.mentions);
-        context.onInputValueChange(result.text);
+        if (cuts.length === 0) return false;
+        // Removing an attachment outside the editor is irreversible; merge the
+        // chip cleanup into the current history entry so Undo never resurrects
+        // a dangling chip for a deleted attachment.
+        for (const { start, end } of cuts) {
+          context.onReplaceRange(start, end, '', { history: 'merge' });
+        }
         return true;
       },
       resetMentionsForDraftSwap: () => {
         onResetMentions();
+      },
+      insertAgentRoleMention: ({ text, value, at, replaceEnd }) => {
+        if (context.disabled || context.readonly || !text || !value) return false;
+        onMentionInsert({
+          text,
+          value,
+          kind: 'agent_role',
+          at,
+          replaceEnd,
+          suffix: ' ',
+        });
+        return true;
+      },
+      insertPreparedMentions: ({ prepared, at, replaceEnd }) => {
+        if (context.disabled || context.readonly) return false;
+        onMentionInsert({
+          text: prepared.text,
+          value: '',
+          mentions: prepared.mentions,
+          at,
+          replaceEnd,
+        });
+        return true;
+      },
+      insertCommandMention: ({ text, value, at, replaceEnd }) => {
+        if (context.disabled || context.readonly || !text || !value) return false;
+        onMentionInsert({
+          text,
+          value,
+          kind: 'command',
+          at,
+          replaceEnd,
+          suffix: ' ',
+        });
+        return true;
       },
     }),
     [context, items, mentions, onMentionInsert, onResetMentions]
@@ -826,8 +971,6 @@ export interface CombinedMentionTextareaProps
   label?: string;
   resetOnEmpty?: boolean;
   externalMentions?: MentionRange[];
-  atomicUndoHistory?: boolean;
-  onAtomicHistoryRetainValues?: (values: ReadonlySet<string>) => void;
   onExternalMentionsChange?: (mentions: MentionRange[]) => void;
   onMentionClick?: (mention: MentionRange) => void;
   /** Renders matching ranges as icon chips instead of plain highlights. */
@@ -869,6 +1012,11 @@ export interface CombinedMentionTextareaProps
   /** Draft attachments offered as inline `@` mentions when inline-attachments is active. */
   attachmentMentionItems?: readonly ComposerAttachmentMentionItem[];
   pinAttachmentsOnRoot?: boolean;
+  /** Controls which Bots appear in `@` mentions: `'direct'` (own + shared Team Bots) or `'all'` (also colleague Primary Bots). */
+  botMentionScope?: import('@lody/shared').BotMentionScope;
+  excludeBotId?: import('@lody/shared').BotId | null;
+  /** Desktop Composer Slash Command Hub controller. When present, owns `/` and `、` triggers on desktop. */
+  slashHub?: SlashHubController;
 }
 
 export const CombinedMentionTextarea = React.forwardRef<
@@ -898,8 +1046,6 @@ export const CombinedMentionTextarea = React.forwardRef<
       label = 'Message',
       resetOnEmpty = true,
       externalMentions = [],
-      atomicUndoHistory = false,
-      onAtomicHistoryRetainValues,
       onExternalMentionsChange,
       onMentionClick,
       getMentionChip,
@@ -909,6 +1055,9 @@ export const CombinedMentionTextarea = React.forwardRef<
       mentionActionsRef,
       attachmentMentionItems,
       pinAttachmentsOnRoot = true,
+      botMentionScope = 'none',
+      excludeBotId = null,
+      slashHub,
       className,
       xstyle,
       focusRing,
@@ -1007,6 +1156,7 @@ export const CombinedMentionTextarea = React.forwardRef<
     const agentRoleItems = useAgentRoleMentionItems(
       (skillAgent?.machineId as MachineId | undefined) ?? null
     );
+    const botItems = useBotMentionItems({ scope: botMentionScope, excludeBotId });
     // A committed range carries only the Role id, so the caller's chip resolver
     // cannot reach the Role's emoji on its own. The composer already owns the
     // mentionable list, so it upgrades the glyph on the way through.
@@ -1080,6 +1230,7 @@ export const CombinedMentionTextarea = React.forwardRef<
     const [uncontrolledMentionValues, setUncontrolledMentionValues] = React.useState<string[]>([]);
     const mentionValues = mentionValuesProp ?? uncontrolledMentionValues;
     const [internalMentions, setInternalMentions] = React.useState<MentionRange[]>([]);
+    const [hasLiveMentionSnapshot, setHasLiveMentionSnapshot] = React.useState(false);
 
     const handleMentionValuesChange = React.useCallback(
       (next: string[]) => {
@@ -1090,6 +1241,7 @@ export const CombinedMentionTextarea = React.forwardRef<
     );
     const handleMentionsChange = React.useCallback(
       (nextMentions: MentionRange[]) => {
+        setHasLiveMentionSnapshot(true);
         onMentionRangesChange?.(nextMentions);
         const nextInternalMentions = nextMentions.filter(
           (mention) => mention.kind !== 'pasted_text'
@@ -1114,6 +1266,13 @@ export const CombinedMentionTextarea = React.forwardRef<
           return true;
         });
     }, [externalMentions, internalMentions]);
+    const slashHubCommittedMentions = React.useMemo(
+      () =>
+        mergedMentions.length > 0 || hasLiveMentionSnapshot
+          ? mergedMentions
+          : sanitizeMentionRanges(value, persistedMentions),
+      [hasLiveMentionSnapshot, mergedMentions, persistedMentions, value]
+    );
 
     const prevValueRef = React.useRef(value);
     const [hydrationKey, setHydrationKey] = React.useState(0);
@@ -1127,6 +1286,7 @@ export const CombinedMentionTextarea = React.forwardRef<
     if (renderedDraftKey !== draftKey) {
       setRenderedDraftKey(draftKey);
       setInternalMentions([]);
+      setHasLiveMentionSnapshot(false);
       setMenuOpen(false);
       // The swap is not an edit, so it must not read as one: an incoming empty
       // draft would otherwise trip the cleared-input reset below and report the
@@ -1143,6 +1303,7 @@ export const CombinedMentionTextarea = React.forwardRef<
       if (!resetOnEmpty) return;
       if (prevValue !== '' && value === '') {
         setInternalMentions([]);
+        setHasLiveMentionSnapshot(true);
         handleMentionValuesChange([]);
         onExternalMentionsChange?.([]);
         onMentionRangesChange?.([]);
@@ -1169,6 +1330,7 @@ export const CombinedMentionTextarea = React.forwardRef<
     // filtered by visibility, so an empty one means there is nothing this
     // composer could offer.
     const enableAgentRoleMentions = agentRoleItems.length > 0;
+    const enableBotMentions = !templateScope && botItems.length > 0;
     const enableAttachmentMentions =
       !templateScope && Boolean(attachmentMentionItems && attachmentMentionItems.length > 0);
     const enableShortcutMentions = !templateScope && Boolean(promptShortcutSource?.enabled);
@@ -1180,14 +1342,88 @@ export const CombinedMentionTextarea = React.forwardRef<
       enableSkillMentions ||
       enableSessionMentions ||
       enableAgentRoleMentions ||
+      enableBotMentions ||
       enableShortcutMentions;
+    const enableDesktopSlashHub = !templateScope && Boolean(slashHub);
+    const slashHubRef = React.useRef<DesktopSlashCommandHubHandle | null>(null);
+    const internalActionsBridgeRef = React.useRef<CombinedMentionTextareaHandle | null>(null);
+    const composedActionsBridgeRef = React.useCallback(
+      (handle: CombinedMentionTextareaHandle | null) => {
+        internalActionsBridgeRef.current = handle;
+        if (!mentionActionsRef) return;
+        if (typeof mentionActionsRef === 'function') {
+          mentionActionsRef(handle);
+        } else {
+          (mentionActionsRef as { current: CombinedMentionTextareaHandle | null }).current = handle;
+        }
+      },
+      [mentionActionsRef]
+    );
+    const [promptElement, setPromptElement] = React.useState<ComposerInputElement | null>(null);
+    const composedInputRef = React.useCallback(
+      (node: ComposerInputElement | null) => {
+        setPromptElement(node);
+        if (!ref) return;
+        if (typeof ref === 'function') {
+          ref(node);
+        } else {
+          (ref as { current: ComposerInputElement | null }).current = node;
+        }
+      },
+      [ref]
+    );
+    const handleInsertAgentRoleMention = React.useCallback(
+      (roleItem: SlashHubRoleItem, replaceStart: number, replaceEnd: number) => {
+        if (!roleItem.mentionInsertText || !roleItem.mentionValue) return false;
+        return (
+          internalActionsBridgeRef.current?.insertAgentRoleMention({
+            text: roleItem.mentionInsertText,
+            value: roleItem.mentionValue,
+            at: replaceStart,
+            replaceEnd,
+          }) ?? false
+        );
+      },
+      []
+    );
+    const handleInsertCommandMention = React.useCallback(
+      (commandToken: string, replaceStart: number, replaceEnd: number) => {
+        const clean = commandToken.replace(/^\/+/, '');
+        if (!clean) return false;
+        return (
+          internalActionsBridgeRef.current?.insertCommandMention({
+            text: `/${clean}`,
+            value: clean,
+            at: replaceStart,
+            replaceEnd,
+          }) ?? false
+        );
+      },
+      []
+    );
+    const handleInsertPreparedPrompt = React.useCallback(
+      (prepared: PreparedMention, replaceStart: number, replaceEnd: number) =>
+        internalActionsBridgeRef.current?.insertPreparedMentions({
+          prepared,
+          at: replaceStart,
+          replaceEnd,
+        }) ?? false,
+      []
+    );
+    const handleReplaceRange = React.useCallback(
+      (start: number, end: number, text: string) =>
+        internalActionsBridgeRef.current?.replaceRange(start, end, text) ?? false,
+      []
+    );
     const enableMentions =
       enableAtMentions ||
       enableCommandMentions ||
       enableShortcutMentions ||
+      enableDesktopSlashHub ||
       hasExternalMentionSupport;
 
     // Command triggers require the whole input; shortcuts can also appear inline.
+    // When Desktop Slash Hub is active, `/` and `、` are owned by DesktopSlashCommandHub.
     const isSlashOnly = !value || /^[/、]\S*$/.test(value);
     const triggers = React.useMemo(() => {
       const nextTriggers: string[] = [];
@@ -1197,12 +1433,16 @@ export const CombinedMentionTextarea = React.forwardRef<
       if (enableAtMentions) nextTriggers.push('@');
       if (enableSkillMentions)
         nextTriggers.push(SKILL_MENTION_TRIGGER, ...SKILL_MENTION_TRIGGER_ALIASES);
-      if (enableShortcutMentions || (enableCommandMentions && isSlashOnly))
+      if (
+        !enableDesktopSlashHub &&
+        (enableShortcutMentions || (enableCommandMentions && isSlashOnly))
+      )
         nextTriggers.push('/', '、');
       return nextTriggers;
     }, [
       enableAtMentions,
       enableCommandMentions,
+      enableDesktopSlashHub,
       enableShortcutMentions,
       enableSkillMentions,
       isSlashOnly,
@@ -1249,8 +1489,6 @@ export const CombinedMentionTextarea = React.forwardRef<
         key={draftKey}
         disabled={props.disabled}
         readonly={props.readOnly}
-        undoHistory={atomicUndoHistory}
-        onHistoryRetainValues={onAtomicHistoryRetainValues}
         open={value !== '' && menuOpen}
         onOpenChange={setMenuOpen}
         triggers={triggers}
@@ -1291,9 +1529,15 @@ export const CombinedMentionTextarea = React.forwardRef<
             items={agentRoleItems}
             enabled={enableAgentRoleMentions && !templateScope}
           />
-          {mentionActionsRef ? (
+          <BotMentionHydrator
+            getKnownFileTokens={getKnownFileTokens}
+            text={value}
+            items={botItems}
+            enabled={enableBotMentions}
+          />
+          {mentionActionsRef || enableDesktopSlashHub ? (
             <MentionActionsBridge
-              actionsRef={mentionActionsRef}
+              actionsRef={composedActionsBridgeRef}
               items={sessionItems}
               onResetMentions={() => {
                 setInternalMentions([]);
@@ -1327,7 +1571,7 @@ export const CombinedMentionTextarea = React.forwardRef<
         </React.Fragment>
         <MentionLabel xstyle={styles.label}>{label}</MentionLabel>
         <MentionInput
-          ref={ref as React.Ref<HTMLDivElement>}
+          ref={composedInputRef as React.Ref<HTMLDivElement>}
           // See the data attribute note above — scopes the ⇧Tab mode cycle.
           data-lody-composer-input=""
           value={value}
@@ -1338,7 +1582,48 @@ export const CombinedMentionTextarea = React.forwardRef<
           focusRing={focusRing}
           xstyle={[styles.input, fillHeight && styles.fillHeight, xstyle]}
           {...(props as Omit<React.ComponentProps<typeof MentionInput>, 'ref'>)}
+          onKeyDown={(event) => {
+            if (enableDesktopSlashHub && slashHubRef.current?.handleKeyDown(event)) {
+              return;
+            }
+            props.onKeyDown?.(event);
+          }}
+          onClick={(event) => {
+            props.onClick?.(event);
+            if (enableDesktopSlashHub) {
+              slashHubRef.current?.syncSelection();
+            }
+          }}
+          onFocus={(event) => {
+            props.onFocus?.(event);
+            if (enableDesktopSlashHub) {
+              slashHubRef.current?.syncSelection();
+            }
+          }}
+          onKeyUp={(event) => {
+            (props as { onKeyUp?: React.KeyboardEventHandler<HTMLDivElement> }).onKeyUp?.(event);
+            if (enableDesktopSlashHub) {
+              slashHubRef.current?.syncSelection();
+            }
+          }}
         />
+        {enableDesktopSlashHub && slashHub ? (
+          <DesktopSlashCommandHub
+            ref={slashHubRef}
+            controller={slashHub}
+            promptValue={value}
+            onPromptChange={onValueChange}
+            promptElement={promptElement}
+            availableCommands={availableCommands}
+            committedMentionRanges={slashHubCommittedMentions}
+            promptShortcutSource={promptShortcutSource}
+            onInsertAgentRoleMention={handleInsertAgentRoleMention}
+            onInsertCommandMention={handleInsertCommandMention}
+            onInsertPreparedPrompt={handleInsertPreparedPrompt}
+            onReplaceRange={handleReplaceRange}
+            disabled={props.disabled || props.readOnly}
+          />
+        ) : null}
         <TwoLevelMentionMenu
           templateScope={templateScope}
           promptShortcutSource={promptShortcutSource}
@@ -1364,6 +1649,8 @@ export const CombinedMentionTextarea = React.forwardRef<
           commandsEnabled={commandsEnabled}
           enableAgentRoleMentions={enableAgentRoleMentions}
           agentRoleItems={agentRoleItems}
+          enableBotMentions={enableBotMentions}
+          botItems={botItems}
           attachmentItems={attachmentMentionItems}
           pinAttachmentsOnRoot={pinAttachmentsOnRoot}
           surface={mentionSurface}

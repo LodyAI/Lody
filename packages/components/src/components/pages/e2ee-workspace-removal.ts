@@ -1,6 +1,6 @@
 import { useMemo } from 'react';
+import { useIsLocalComposition } from '@/lib/app-composition';
 import { useOrganization } from '@/hooks/useOrganization';
-import { isLocalAppPlatform } from '@/lib/app-platform';
 import { cloudOperations } from '@/lib/cloud-api-operations';
 import { useCloudPlatformClient } from '../../providers/cloud-platform-api';
 import { useAuthClient } from '../../providers/convex-provider';
@@ -21,10 +21,10 @@ export interface E2eeWorkspaceRemoval {
   refresh(): void;
 }
 
-/** Undefined on the local-only platform, which has no account workspaces to remove. */
+/** Undefined in a local workspace, which has no account workspaces to remove. */
 export function useE2eeWorkspaceRemoval(): E2eeWorkspaceRemoval | undefined {
-  // The platform kind is a build-time constant, so hook order stays stable.
-  if (isLocalAppPlatform()) return undefined;
+  // One provider tree never changes its platform kind, so hook order stays stable.
+  if (useIsLocalComposition()) return undefined;
   // oxlint-disable-next-line rules-of-hooks
   return useCloudWorkspaceRemoval();
 }

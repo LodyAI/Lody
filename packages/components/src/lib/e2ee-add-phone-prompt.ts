@@ -13,7 +13,12 @@ export function offerAddPhonePrompt(storage: Storage, accountId: string, workspa
   }
 }
 
-export function addPhonePromptOffered(storage: Storage, accountId: string, workspaceId: string) {
+export function addPhonePromptOffered(
+  storage: Storage | null,
+  accountId: string,
+  workspaceId: string
+) {
+  if (!storage) return false;
   try {
     return storage.getItem(promptKey(accountId, workspaceId)) === 'offered';
   } catch {
@@ -22,7 +27,12 @@ export function addPhonePromptOffered(storage: Storage, accountId: string, works
 }
 
 /** Dismissed, or a phone was added. */
-export function finishAddPhonePrompt(storage: Storage, accountId: string, workspaceId: string) {
+export function finishAddPhonePrompt(
+  storage: Storage | null,
+  accountId: string,
+  workspaceId: string
+) {
+  if (!storage) return;
   try {
     storage.setItem(promptKey(accountId, workspaceId), 'done');
   } catch {

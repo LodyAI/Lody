@@ -1,3 +1,5 @@
+import { PrivateSessions as P, VerifiedLedger } from '@lody/e2ee-core';
+import { DeviceIdentity } from '@lody/e2ee-core/services';
 import { reuseRuntimeKeyPairs } from './e2ee-runtime-key-pairs';
 import { createDaemonLossRegistry } from '../src/lib/e2ee/client-loss-observer';
 import { getLogger } from '../src/utils/logger';
@@ -16,7 +18,7 @@ import * as fs from 'node:fs/promises';
 import { mkdtemp, readFile, readdir, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { DatabaseSync } from 'node:sqlite';
-import { join } from 'node:path';
+import { dirname, join } from 'node:path';
 import {
   Clock,
   Context,
@@ -88,7 +90,6 @@ import {
   execute,
   hex,
   memberAccount,
-  noKeyring,
   ownerAccount,
   page,
   queuedConfig,
@@ -176,7 +177,6 @@ describe('machine E2EE local runtime', () => {
         genesisHash: hex(fixture.genesis.toBytes()),
         membershipId: '0a'.repeat(16),
         ...fixture.approverPins,
-        keyring: noKeyring,
       };
       const material = await prepareCliE2eeMachineLegacy({
         ...input,
@@ -210,7 +210,6 @@ describe('machine E2EE local runtime', () => {
         const openRuntime = Effect.gen(function* () {
           const custody = yield* makeCliE2eeCustody({
             directory: join(directory, 'machine'),
-            keyring: noKeyring,
           });
           const device = yield* custody.openDevice(fixture.genesis);
           return yield* makeCliE2eeRuntime({
@@ -272,7 +271,6 @@ describe('machine E2EE local runtime', () => {
         const openRuntime = Effect.gen(function* () {
           const custody = yield* makeCliE2eeCustody({
             directory: join(directory, 'machine'),
-            keyring: noKeyring,
           });
           const device = yield* custody.openDevice(fixture.genesis);
           return yield* makeCliE2eeRuntime({
@@ -330,7 +328,6 @@ describe('machine E2EE local runtime', () => {
         const openRuntime = Effect.gen(function* () {
           const custody = yield* makeCliE2eeCustody({
             directory: join(directory, 'machine'),
-            keyring: noKeyring,
           });
           const device = yield* custody.openDevice(fixture.genesis);
           return yield* makeCliE2eeRuntime({
@@ -373,7 +370,6 @@ describe('machine E2EE local runtime', () => {
         Effect.gen(function* () {
           const custody = yield* makeCliE2eeCustody({
             directory: join(directory, 'machine'),
-            keyring: noKeyring,
           });
           const device = yield* custody.openDevice(fixture.genesis);
           const runtime = yield* makeCliE2eeRuntime({
@@ -394,7 +390,6 @@ describe('machine E2EE local runtime', () => {
         Effect.gen(function* () {
           const custody = yield* makeCliE2eeCustody({
             directory: join(directory, 'machine'),
-            keyring: noKeyring,
           });
           const device = yield* custody.openDevice(fixture.genesis);
           const runtime = yield* makeCliE2eeRuntime({
@@ -423,7 +418,6 @@ describe('machine E2EE local runtime', () => {
         Effect.gen(function* () {
           const custody = yield* makeCliE2eeCustody({
             directory: join(directory, 'machine'),
-            keyring: noKeyring,
           });
           const device = yield* custody.openDevice(fixture.genesis);
           const runtime = yield* makeCliE2eeRuntime({
@@ -442,7 +436,6 @@ describe('machine E2EE local runtime', () => {
           Effect.gen(function* () {
             const custody = yield* makeCliE2eeCustody({
               directory: join(directory, 'machine'),
-              keyring: noKeyring,
             });
             const device = yield* custody.openDevice(fixture.genesis);
             const runtime = yield* makeCliE2eeRuntime({
@@ -483,7 +476,6 @@ describe('machine E2EE local runtime', () => {
           Effect.gen(function* () {
             const custody = yield* makeCliE2eeCustody({
               directory: join(directory, 'machine'),
-              keyring: noKeyring,
             });
             const device = yield* custody.openDevice(fixture.genesis);
             const runtime = yield* Effect.result(
@@ -565,7 +557,6 @@ describe('machine E2EE local runtime', () => {
         genesisHash: hex(fixture.genesis.toBytes()),
         membershipId: '0a'.repeat(16),
         pairingSessionId: '0b'.repeat(16),
-        keyring: noKeyring,
       });
       expect(material.protection).toBe('file');
       const credentialPath = await soleCredentialFile(
@@ -589,7 +580,6 @@ describe('machine E2EE local runtime', () => {
           genesisHash: hex(fixture.genesis.toBytes()),
           membershipId: '0a'.repeat(16),
           pairingSessionId: '0b'.repeat(16),
-          keyring: noKeyring,
         })
       ).rejects.toThrow();
       await expect(fs.stat(credentialPath)).rejects.toMatchObject({ code: 'ENOENT' });
@@ -609,7 +599,6 @@ describe('machine E2EE local runtime', () => {
             genesisHash: hex(fixture.genesis.toBytes()),
             membershipId: '0a'.repeat(16),
             pairingSessionId: '0b'.repeat(16),
-            keyring: noKeyring,
             ...changed,
           })
         ).rejects.toThrow();
@@ -646,7 +635,6 @@ describe('machine E2EE local runtime', () => {
           genesisHash: hex(fixture.genesis.toBytes()),
           membershipId: '0a'.repeat(16),
           pairingSessionId: '0b'.repeat(16),
-          keyring: noKeyring,
         })
       );
       const admission = await execute(
@@ -702,7 +690,6 @@ describe('machine E2EE local runtime', () => {
         workspaceId: 'workspace',
         genesisHash: hex(fixture.genesis.toBytes()),
         cloud,
-        keyring: noKeyring,
         onUnavailable: () => {
           throw new Error('unexpected background failure');
         },
@@ -802,7 +789,6 @@ describe('machine E2EE local runtime', () => {
           };
           const acquire = makeCliE2eeCustody({
             directory: join(machineDirectory, 'custody'),
-            keyring: noKeyring,
           });
           const prepare = (input: typeof context) =>
             Effect.scoped(
@@ -1033,7 +1019,6 @@ describe('machine E2EE local runtime', () => {
         approverDeviceId: fixture.context.approverDeviceId,
         expectedDeviceId: fixture.material.deviceId,
         cloud,
-        keyring: noKeyring,
         onUnavailable: () => undefined,
       };
       await expect(
@@ -1109,7 +1094,6 @@ describe('machine E2EE local runtime', () => {
         ...binding,
         membershipId: '0a'.repeat(16),
         pairingSessionId: '72'.repeat(16),
-        keyring: noKeyring,
       });
       const first = {
         ...page(fixture.records, 0, 64),
@@ -1178,7 +1162,6 @@ describe('machine E2EE local runtime', () => {
         workspaceId: binding.workspaceId,
         genesisHash: binding.genesisHash,
         cloud,
-        keyring: noKeyring,
         onUnavailable: () => {
           diagnostics.push('background-unavailable');
         },
@@ -1236,11 +1219,10 @@ describe('machine E2EE local runtime', () => {
         machineId: 'machine',
         deploymentUrl: 'https://cloud.synthetic.test',
       };
-      await retainCliE2eeMachineBootstrapLegacy(routing, noKeyring);
+      await retainCliE2eeMachineBootstrapLegacy(routing);
       const legacyLoaded = await loadCliE2eeMachineBootstrapLegacy(
         `${accountId}/${binding.workspaceId}`,
-        'machine',
-        noKeyring
+        'machine'
       );
       expect(legacyLoaded.credential).toBe(fixture.credential);
       expect(legacyLoaded.bootstrap.ingressUrl).toBeUndefined();
@@ -1248,11 +1230,10 @@ describe('machine E2EE local runtime', () => {
         ...routing,
         ingressUrl: 'https://edge.synthetic.test',
       };
-      await retainCliE2eeMachineBootstrapLegacy(routingWithIngress, noKeyring);
+      await retainCliE2eeMachineBootstrapLegacy(routingWithIngress);
       const loadedWithIngress = await loadCliE2eeMachineBootstrapLegacy(
         `${accountId}/${binding.workspaceId}`,
-        'machine',
-        noKeyring
+        'machine'
       );
       expect(loadedWithIngress.credential).toBe(fixture.credential);
       expect(loadedWithIngress.bootstrap.ingressUrl).toBe('https://edge.synthetic.test');
@@ -1265,13 +1246,9 @@ describe('machine E2EE local runtime', () => {
       );
       try {
         await expect(
-          loadCliE2eeMachineBootstrapLegacy(
-            `${accountId}/${binding.workspaceId}`,
-            'machine',
-            noKeyring
-          )
+          loadCliE2eeMachineBootstrapLegacy(`${accountId}/${binding.workspaceId}`, 'machine')
         ).rejects.toThrow('e2ee_identity-busy');
-        await expect(retainCliE2eeMachineBootstrapLegacy(routing, noKeyring)).rejects.toThrow(
+        await expect(retainCliE2eeMachineBootstrapLegacy(routing)).rejects.toThrow(
           'e2ee_identity-busy'
         );
       } finally {
@@ -1287,11 +1264,7 @@ describe('machine E2EE local runtime', () => {
         })
       );
       await expect(
-        loadCliE2eeMachineBootstrapLegacy(
-          `${accountId}/${binding.workspaceId}`,
-          'machine',
-          noKeyring
-        )
+        loadCliE2eeMachineBootstrapLegacy(`${accountId}/${binding.workspaceId}`, 'machine')
       ).rejects.toThrow('e2ee_binding_conflict');
       await fs.writeFile(routingPath, retainedRouting);
       const originalFs =
@@ -1369,7 +1342,6 @@ describe('machine E2EE local runtime', () => {
         genesisHash,
         membershipId: '0a'.repeat(16),
         pairingSessionId: '73'.repeat(16),
-        keyring: noKeyring,
       });
       if ('superseded' in prepared) throw new Error('unexpected superseded preparation');
       const historyReads: Parameters<CloudE2eePort['getHistory']>[0][] = [];
@@ -1414,7 +1386,6 @@ describe('machine E2EE local runtime', () => {
         approverDeviceId: fixture.approverPins.approverDeviceId,
         expectedDeviceId: prepared.deviceId,
         cloud,
-        keyring: noKeyring,
         onUnavailable: () => undefined,
       };
       const leaseFree = () =>
@@ -1536,7 +1507,6 @@ describe('machine E2EE local runtime', () => {
           Effect.gen(function* () {
             const custody = yield* makeCliE2eeCustody({
               directory: join(directory, 'late-machine'),
-              keyring: noKeyring,
             });
             const device = yield* custody.createDevice(fixture.genesis);
             const ownerCustody = yield* makeNodeE2eeCustody({
@@ -1709,7 +1679,6 @@ describe('machine E2EE local runtime', () => {
           );
           const custody = yield* makeCliE2eeCustody({
             directory: join(directory, 'machine'),
-            keyring: noKeyring,
           });
           const device = yield* custody.openDevice(fixture.genesis);
           const backend = yield* makeSqliteKeyMailbox({
@@ -1771,7 +1740,6 @@ describe('machine E2EE local runtime', () => {
           );
           const custody = yield* makeCliE2eeCustody({
             directory: join(directory, 'machine'),
-            keyring: noKeyring,
           });
           const device = yield* custody.openDevice(fixture.genesis);
           const mailboxPath = join(directory, 'mailbox.sqlite');
@@ -1871,7 +1839,6 @@ describe('machine E2EE local runtime', () => {
           Effect.gen(function* () {
             const custody = yield* makeCliE2eeCustody({
               directory: join(directory, 'machine'),
-              keyring: noKeyring,
             });
             const device = yield* custody.openDevice(fixture.genesis);
             const runtime = yield* makeCliE2eeRuntime({
@@ -1932,6 +1899,104 @@ describe('machine E2EE local runtime', () => {
     }
   });
 
+  it('uses one verified private machine delivery for both streams and reopens the signed ciphertext from SQLite offline', async () => {
+    const directory = await mkdtemp(join(tmpdir(), 'cli-private-'));
+    try {
+      let reads = 0;
+      const context = {
+        protocol: 'loro-streams-crdt-payload-protection',
+        version: 2,
+        kind: 'update_batch',
+      } as const;
+      const plaintext = Uint8Array.of(31, 32),
+        aad = Uint8Array.of(1);
+      const saved = await execute(
+        Effect.gen(function* () {
+          const fixture = yield* setup(directory);
+          const custody = yield* makeCliE2eeCustody({ directory: join(directory, 'machine') });
+          const device = yield* custody.openDevice(fixture.genesis);
+          let delivery: string | undefined;
+          const runtime = yield* makeCliE2eeRuntime({
+            directory: join(directory, 'runtime'),
+            workspaceId: 'workspace',
+            custody,
+            device,
+            genesisRecord: fixture.genesisRecord,
+            readBranch: async (member, version) => {
+              expect(member).toBe(hex(fixture.membershipId.toBytes()));
+              reads++;
+              return delivery
+                ? { version, delivery: { sender: fixture.senderDeviceId, frameHex: delivery } }
+                : null;
+            },
+            mailbox: {
+              fetch: () =>
+                Effect.succeed({
+                  items: [{ sender: fixture.senderDeviceId, frame: fixture.frame }],
+                  next: null,
+                }),
+              status: (slot) => Effect.succeed({ ...slot, revision: 0, status: 'EnvelopeStored' }),
+              report: () => Effect.void,
+              put: () => Effect.void,
+              read: () => Effect.succeed(null),
+              repair: () => Effect.void,
+            },
+          });
+          yield* runtime.ingest(page(fixture.records));
+          yield* runtime.receiveKeys();
+          const user = Result.getOrThrow(
+            P.createUserSecret(hex(fixture.genesis.toBytes()), hex(fixture.membershipId.toBytes()))
+          );
+          const machine = hex(device.ledgerSigner.deviceId);
+          const pair = Result.getOrThrow(P.forMachine(user, machine));
+          const session = Result.getOrThrow(P.newSessionId(pair.scope));
+          const view = yield* runtime.executionLedger();
+          delivery = hex(
+            yield* P.prepareDelivery(pair, machine).pipe(
+              Effect.provideService(VerifiedLedger, {
+                current: () => Effect.succeed(view),
+                ensureCurrent: () => Effect.void,
+                upgradeRequired: () => Effect.succeed(null),
+              }),
+              Effect.provideService(DeviceIdentity, {
+                signer: fixture.owner,
+                ledgerSigner: fixture.owner.ledgerSigner,
+                encryptionKeyPair: fixture.owner.encryption,
+              })
+            )
+          );
+          P.dispose(pair);
+          P.dispose(user);
+          const history = 'roost:workspace:sh:' + session;
+          const room = yield* runtime.binding(history, 'roost', 'current');
+          yield* runtime.binding('doc:session-' + session, 'loro', 'current');
+          const frame = yield* room.seal({ context, plaintext, additionalData: () => aad });
+          return { history, genesis: fixture.genesis, genesisRecord: fixture.genesisRecord, frame };
+        })
+      );
+      expect(reads).toBe(1);
+      await execute(
+        Effect.gen(function* () {
+          const custody = yield* makeCliE2eeCustody({ directory: join(directory, 'machine') });
+          const device = yield* custody.openDevice(saved.genesis);
+          const runtime = yield* makeCliE2eeRuntime({
+            directory: join(directory, 'runtime'),
+            workspaceId: 'workspace',
+            custody,
+            device,
+            genesisRecord: saved.genesisRecord,
+          });
+          const room = yield* runtime.binding(saved.history, 'roost', 'current');
+          expect(yield* room.open({ ...saved.frame, context, additionalData: aad })).toEqual(
+            plaintext
+          );
+        })
+      );
+    } finally {
+      await rm(directory, { recursive: true, force: true });
+    }
+  });
+
   it('installs a real signed envelope, reports it, and protects content after reopening', async () => {
     const directory = await mkdtemp(join(tmpdir(), 'cli-e2ee-receive-'));
     try {
@@ -1967,7 +2032,6 @@ describe('machine E2EE local runtime', () => {
         Effect.gen(function* () {
           const custody = yield* makeCliE2eeCustody({
             directory: join(directory, 'machine'),
-            keyring: noKeyring,
           });
           const device = yield* custody.openDevice(fixture.genesis);
           const runtime = yield* makeCliE2eeRuntime({
@@ -1995,7 +2059,6 @@ describe('machine E2EE local runtime', () => {
         Effect.gen(function* () {
           const custody = yield* makeCliE2eeCustody({
             directory: join(directory, 'machine'),
-            keyring: noKeyring,
           });
           const device = yield* custody.openDevice(fixture.genesis);
           const runtime = yield* makeCliE2eeRuntime({
@@ -2040,7 +2103,6 @@ describe('machine E2EE local runtime', () => {
         Effect.gen(function* () {
           const custody = yield* makeCliE2eeCustody({
             directory: join(directory, 'machine'),
-            keyring: noKeyring,
           });
           const device = yield* custody.openDevice(fixture.genesis);
           const runtime = yield* makeCliE2eeRuntime({
@@ -2087,7 +2149,6 @@ describe('machine E2EE local runtime', () => {
         Effect.gen(function* () {
           const custody = yield* makeCliE2eeCustody({
             directory: join(directory, 'machine'),
-            keyring: noKeyring,
           });
           const device = yield* custody.openDevice(fixture.genesis);
           const runtime = yield* makeCliE2eeRuntime({
@@ -2145,7 +2206,6 @@ it('records an exact device revocation so the next offer uses a fresh identity o
       Effect.gen(function* () {
         const custody = yield* makeCliE2eeCustody({
           directory: join(root, 'custody'),
-          keyring: noKeyring,
         });
         return hex((yield* custody.openDevice(fixture.genesis)).publicKey.toBytes());
       })
@@ -2155,12 +2215,11 @@ it('records an exact device revocation so the next offer uses a fresh identity o
       JSON.stringify({ genesisHash: binding.genesisHash, signingPublicKey: key })
     );
     let revoked = false;
-    let confirmed = false;
+    let refusal: Error = new Error('unauthorized');
     const removed: string[] = [];
     host = await openCliE2eeWorkspaceLegacy({
       accountId,
       ...binding,
-      keyring: noKeyring,
       onUnavailable: () => {},
       onRemoved: async (reason) => {
         removed.push(String(reason));
@@ -2171,8 +2230,7 @@ it('records an exact device revocation so the next offer uses a fresh identity o
           return page(fixture.records);
         },
         getContentToken: async () => {
-          if (confirmed) throw new CloudE2eeDeviceRevoked();
-          throw new Error('unauthorized');
+          throw refusal;
         },
         mailboxCall: async (method: string) => {
           if (method === 'fetch') return { items: [], next: null };
@@ -2217,15 +2275,32 @@ it('records an exact device revocation so the next offer uses a fresh identity o
     ])
       await fs.writeFile(join(history, name), 'synthetic');
     await fs.writeFile(join(sibling, 'history.sqlite3'), 'sibling history');
+    // The epoch keys this identity installed live with its runtime.
+    const keys = join(root, 'runtime', key);
+    const otherKeys = join(root, 'runtime', 'aa'.repeat(32));
+    await fs.mkdir(otherKeys, { recursive: true });
+    await fs.access(keys);
     revoked = true;
-    await host.settleRejectedMachineAccess();
+    // None of these is the service's typed answer about this device's credential.
+    for (const unproven of [
+      new Error('unauthorized'),
+      Object.assign(new Error('expired login'), { status: 401 }),
+      Object.assign(new Error('timed out'), { name: 'TimeoutError' }),
+      new Error('e2ee_device_revoked'),
+    ]) {
+      refusal = unproven;
+      await host.settleRejectedMachineAccess().catch(() => undefined);
+      await fs.access(keys);
+    }
     expect(await fs.readFile(join(history, 'history.sqlite3'), 'utf8')).toBe('synthetic');
     await expect(fs.access(join(root, 'revoked-device.json'))).rejects.toMatchObject({
       code: 'ENOENT',
     });
-    confirmed = true;
+    refusal = new CloudE2eeDeviceRevoked();
     await host.settleRejectedMachineAccess();
     await expect(fs.stat(history)).rejects.toMatchObject({ code: 'ENOENT' });
+    await expect(fs.stat(keys)).rejects.toMatchObject({ code: 'ENOENT' });
+    await fs.access(otherKeys);
     expect(await fs.readFile(join(sibling, 'history.sqlite3'), 'utf8')).toBe('sibling history');
     expect(credentials).toEqual(
       new Set(otherRoots.map((owner) => JSON.stringify(['encrypted-plugin-config', owner])))
@@ -2244,16 +2319,17 @@ it('records an exact device revocation so the next offer uses a fresh identity o
     host = undefined;
     await fs.mkdir(history, { recursive: true });
     await fs.writeFile(join(history, 'history.sqlite3-wal'), 'pending');
+    await fs.mkdir(keys, { recursive: true });
     await expect(
       openCliE2eeWorkspaceLegacy({
         accountId,
         ...binding,
-        keyring: noKeyring,
         cloud: {} as CloudE2eePort,
         onUnavailable: () => {},
       })
     ).rejects.toThrow('e2ee_device_revoked');
     await expect(fs.stat(history)).rejects.toMatchObject({ code: 'ENOENT' });
+    await expect(fs.stat(keys)).rejects.toMatchObject({ code: 'ENOENT' });
     const next = await prepareCliE2eeMachineLegacy({
       accountId,
       ...binding,
@@ -2261,15 +2337,22 @@ it('records an exact device revocation so the next offer uses a fresh identity o
       ...fixture.approverPins,
       membershipId: 'ef'.repeat(16),
       pairingSessionId: 'ef'.repeat(16),
-      keyring: noKeyring,
     });
     if ('superseded' in next) throw new Error('unexpected supersession');
     expect(materialTransport(next)).not.toBe(key);
-    expect(
-      await fs.readFile(
-        join(root, 'custody', `${binding.genesisHash}-${key}.machine-revoked.device`)
-      )
-    ).toBeInstanceOf(Buffer);
+    // Requesting a new pairing sets the old identity aside, named so that activating the
+    // new one can delete its key file and its credential. Until then both stay.
+    const custodyFiles = await fs.readdir(join(root, 'custody'));
+    const archived = custodyFiles.flatMap((name) => {
+      const match = new RegExp(
+        `^${binding.genesisHash}-${key}-([0-9a-f]{64})\\.machine-revoked\\.device$`
+      ).exec(name);
+      return match ? [match[1]!] : [];
+    });
+    expect(archived).toHaveLength(1);
+    expect(custodyFiles).toContain(
+      `device-credential-${binding.genesisHash}-${archived[0]}.sealed`
+    );
   } finally {
     await host?.close().catch(() => undefined);
     erase.mockRestore();
@@ -2317,7 +2400,6 @@ it('discovers device revocation from the bounded authority check without a calle
       Effect.gen(function* () {
         const custody = yield* makeCliE2eeCustody({
           directory: join(root, 'custody'),
-          keyring: noKeyring,
         });
         return hex((yield* custody.openDevice(fixture.genesis)).publicKey.toBytes());
       })
@@ -2331,7 +2413,6 @@ it('discovers device revocation from the bounded authority check without a calle
     host = await openCliE2eeWorkspaceLegacy({
       accountId,
       ...binding,
-      keyring: noKeyring,
       onUnavailable: () => {},
       onRemoved: async (reason) => {
         removed.push(String(reason));
@@ -2404,7 +2485,6 @@ it('stops appending a feature request once an unsupported capability declaration
       Effect.gen(function* () {
         const custody = yield* makeCliE2eeCustody({
           directory: join(root, 'custody'),
-          keyring: noKeyring,
         });
         return hex((yield* custody.openDevice(fixture.genesis)).publicKey.toBytes());
       })
@@ -2435,7 +2515,6 @@ it('stops appending a feature request once an unsupported capability declaration
     host = await openCliE2eeWorkspaceLegacy({
       accountId,
       ...binding,
-      keyring: noKeyring,
       onUnavailable: () => {},
       cloud: {
         createContentTokenProvider: () =>
@@ -2569,7 +2648,6 @@ it('retries a transient history refresh without waiting for the periodic check',
       Effect.gen(function* () {
         const custody = yield* makeCliE2eeCustody({
           directory: join(root, 'custody'),
-          keyring: noKeyring,
         });
         return hex((yield* custody.openDevice(fixture.genesis)).publicKey.toBytes());
       })
@@ -2585,7 +2663,6 @@ it('retries a transient history refresh without waiting for the periodic check',
     host = await openCliE2eeWorkspaceLegacy({
       accountId,
       ...binding,
-      keyring: noKeyring,
       onUnavailable: () => {},
       cloud: {
         getHistory: async () => {
@@ -2733,7 +2810,6 @@ it.each(['history', 'renewal', 'account-race', 'close-race', 'receipt-error'] as
         Effect.gen(function* () {
           const custody = yield* makeCliE2eeCustody({
             directory: join(root, 'custody'),
-            keyring: noKeyring,
           });
           return hex((yield* custody.openDevice(fixture.genesis)).publicKey.toBytes());
         })
@@ -2797,7 +2873,6 @@ it.each(['history', 'renewal', 'account-race', 'close-race', 'receipt-error'] as
         accountId,
         ...binding,
         cloud,
-        keyring: noKeyring,
         onUnavailable: () => {},
         onRemoved: async () => {
           await store?.sqliteStore.close();
@@ -2912,7 +2987,6 @@ it.each(['history', 'renewal', 'account-race', 'close-race', 'receipt-error'] as
           Effect.gen(function* () {
             const custody = yield* makeCliE2eeCustody({
               directory: join(nextRoot, 'custody'),
-              keyring: noKeyring,
             });
             return hex((yield* custody.openDevice(nextFixture.genesis)).publicKey.toBytes());
           })
@@ -3018,7 +3092,6 @@ async function createRemovedMemberFixture(directory: string, accountId: string) 
     Effect.gen(function* () {
       const custody = yield* makeCliE2eeCustody({
         directory: join(root, 'custody'),
-        keyring: noKeyring,
       });
       const device = yield* custody.openDevice(fixture.genesis);
       const ownerCustody = yield* makeNodeE2eeCustody({
@@ -3079,7 +3152,6 @@ it('erases custody and roost on member removal when ledger already refreshed to 
       accountId,
       ...binding,
       cloud,
-      keyring: noKeyring,
       onUnavailable: () => {},
     });
     await host.refresh();
@@ -3148,7 +3220,6 @@ it('erases roost and custody on cold-start corrupt journal, fails closed on busy
       accountId,
       ...binding,
       cloud,
-      keyring: noKeyring,
       onUnavailable: () => {},
     };
     host = await openCliE2eeWorkspaceLegacy(options);
@@ -3184,13 +3255,13 @@ it('erases roost and custody on cold-start corrupt journal, fails closed on busy
         yield* acquirePairingMutex(root);
         yield* Effect.promise(() =>
           expect(
-            loadCliE2eeMachineBootstrapLegacy(`${accountId}/workspace`, 'machine', noKeyring)
+            loadCliE2eeMachineBootstrapLegacy(`${accountId}/workspace`, 'machine')
           ).rejects.toMatchObject({ code: 'busy' })
         );
       })
     );
     await expect(
-      loadCliE2eeMachineBootstrapLegacy(`${accountId}/workspace`, 'machine', noKeyring)
+      loadCliE2eeMachineBootstrapLegacy(`${accountId}/workspace`, 'machine')
     ).rejects.toThrow('e2ee_member_removed');
     await expect(fs.stat(roost)).rejects.toMatchObject({ code: 'ENOENT' });
   } finally {
@@ -3225,7 +3296,6 @@ describe('remote machine command', () => {
         machineId: 'machine',
         cloud: {} as CloudE2eePort,
         signal: new AbortController().signal,
-        keyring: noKeyring,
         claim: async (body) => {
           const { material } = JSON.parse(body);
           return {
@@ -3285,7 +3355,6 @@ describe('remote machine command', () => {
         machineId: 'machine',
         cloud: {} as CloudE2eePort,
         signal: new AbortController().signal,
-        keyring: noKeyring,
         claim: async (body) => {
           claimCalls += 1;
           if (claimCalls === 1)
@@ -3349,7 +3418,6 @@ describe('remote machine command', () => {
           machineId: 'machine',
           cloud: {} as CloudE2eePort,
           signal: new AbortController().signal,
-          keyring: noKeyring,
           claim: async () => {
             claimCalls += 1;
             throw Object.assign(new Error('e2ee_pairing_unavailable_retry_same_command'), {
@@ -3373,7 +3441,6 @@ describe('remote machine command', () => {
           machineId: 'machine',
           cloud: {} as CloudE2eePort,
           signal: new AbortController().signal,
-          keyring: noKeyring,
           claim: async () => {
             permanentCalls += 1;
             throw Object.assign(new Error('http_401'), { status: 401 });
@@ -3410,7 +3477,6 @@ describe('remote machine command', () => {
       const prepared = await prepareCliE2eeMachineLegacy({
         ...offer,
         machineId: 'machine',
-        keyring: noKeyring,
       });
       if ('superseded' in prepared) throw new Error('unexpected superseded');
 
@@ -3440,7 +3506,6 @@ describe('remote machine command', () => {
         expectedDeviceId: prepared.deviceId,
         cloud,
         onUnavailable: () => undefined,
-        keyring: noKeyring,
         signal: controller.signal,
         timeoutMs: 60_000,
       });
@@ -3466,7 +3531,6 @@ describe('remote machine command', () => {
           expectedDeviceId: prepared.deviceId,
           cloud,
           onUnavailable: () => undefined,
-          keyring: noKeyring,
           timeoutMs: 0,
           now: () => clock,
         })
@@ -3503,7 +3567,6 @@ describe('remote machine command', () => {
           machineId: 'machine',
           cloud: {} as CloudE2eePort,
           signal: new AbortController().signal,
-          keyring: noKeyring,
           claim: async (body) => ({
             pairingSessionId: offer.pairingSessionId,
             status: 'admitted',
@@ -3525,11 +3588,7 @@ describe('remote machine command', () => {
       expect(clock).toBeGreaterThanOrEqual(30_000);
       expect(clock).toBeLessThan(10 * 60_000);
 
-      const waiting = await loadCliE2eeMachineBootstrapLegacy(
-        handedOver.reference,
-        'machine',
-        noKeyring
-      );
+      const waiting = await loadCliE2eeMachineBootstrapLegacy(handedOver.reference, 'machine');
       expect(waiting.pendingActivation).toMatchObject({
         pairingSessionId: offer.pairingSessionId,
         approverDeviceId: offer.approverDeviceId,
@@ -3552,7 +3611,6 @@ describe('remote machine command', () => {
           activation: pendingActivation,
           cloud: {} as CloudE2eePort,
           signal: new AbortController().signal,
-          keyring: noKeyring,
           onRetry: (_code, delayMs) => delays.push(delayMs),
           wait: async () => {},
         })
@@ -3565,7 +3623,6 @@ describe('remote machine command', () => {
           activation: pendingActivation,
           cloud: {} as CloudE2eePort,
           signal: new AbortController().signal,
-          keyring: noKeyring,
           wait: async () => {},
         })
       ).resolves.toEqual({ status: 'stopped', code: 'e2ee_binding_conflict' });
@@ -3581,7 +3638,6 @@ describe('remote machine command', () => {
           activation: pendingActivation,
           cloud: {} as CloudE2eePort,
           signal: shutdown.signal,
-          keyring: noKeyring,
           wait: async (signal) => {
             shutdown.abort(new Error('daemon_stopping'));
             signal.throwIfAborted();
@@ -3617,7 +3673,6 @@ describe('remote machine command', () => {
           machineId: 'machine',
           cloud: {} as CloudE2eePort,
           signal: new AbortController().signal,
-          keyring: noKeyring,
           claim: async (body) => ({
             pairingSessionId: offer.pairingSessionId,
             status: 'admitted',
@@ -3635,11 +3690,7 @@ describe('remote machine command', () => {
         }
         const handedOver = await pairing;
         expect(handedOver).toMatchObject({ keyInstalled: false, retryingAfterError: true });
-        const retained = await loadCliE2eeMachineBootstrapLegacy(
-          handedOver.reference,
-          'machine',
-          noKeyring
-        );
+        const retained = await loadCliE2eeMachineBootstrapLegacy(handedOver.reference, 'machine');
         expect(retained.pendingActivation).toMatchObject({
           pairingSessionId: offer.pairingSessionId,
         });
@@ -3669,7 +3720,6 @@ describe('remote machine command', () => {
             machineId: 'machine',
             cloud: {} as CloudE2eePort,
             signal: new AbortController().signal,
-            keyring: noKeyring,
             claim: async (body) => {
               const { material } = JSON.parse(body);
               return scenario === 'earlier claim by another machine'
@@ -3780,7 +3830,7 @@ describe('remote machine command', () => {
           };
           const first = yield* remote.offer(args);
           const original = yield* Effect.promise(() =>
-            prepareCliE2eeMachineLegacy({ ...first, machineId: 'machine', keyring: noKeyring })
+            prepareCliE2eeMachineLegacy({ ...first, machineId: 'machine' })
           );
           if ('superseded' in original) throw new Error('unexpected supersession');
           const material = (value: typeof original) => ({
@@ -3813,7 +3863,7 @@ describe('remote machine command', () => {
           );
           const unknowing = yield* remote.offer(args);
           const reused = yield* Effect.promise(() =>
-            prepareCliE2eeMachineLegacy({ ...unknowing, machineId: 'machine', keyring: noKeyring })
+            prepareCliE2eeMachineLegacy({ ...unknowing, machineId: 'machine' })
           );
           if ('superseded' in reused) throw new Error('unexpected supersession');
           expect(materialTransport(reused)).toBe(materialTransport(original));
@@ -3831,7 +3881,6 @@ describe('remote machine command', () => {
             pairRemoteMachineLegacy({
               encodedOffer: Buffer.from(JSON.stringify(next)).toString('base64url'),
               machineId: 'machine',
-              keyring: noKeyring,
               signal: new AbortController().signal,
               cloud: {
                 getContentToken: async (input: { credential: string }) => {
@@ -3967,7 +4016,7 @@ describe('remote machine command', () => {
             );
           }
           const preparedMachine = yield* Effect.promise(() =>
-            prepareCliE2eeMachineLegacy({ ...offer, machineId: 'machine', keyring: noKeyring })
+            prepareCliE2eeMachineLegacy({ ...offer, machineId: 'machine' })
           );
           if ('superseded' in preparedMachine) throw new Error('unexpected supersession');
           const material = {
@@ -4000,7 +4049,6 @@ describe('remote machine command', () => {
             prepareCliE2eeMachineLegacy({
               ...resumedOffer,
               machineId: 'machine',
-              keyring: noKeyring,
             })
           );
           if ('superseded' in resumed) throw new Error('unexpected supersession');
@@ -4032,7 +4080,7 @@ describe('remote machine command', () => {
           const next = yield* remote.offer(args);
           expect(next.pairingSessionId).not.toBe(offer.pairingSessionId);
           const retried = yield* Effect.promise(() =>
-            prepareCliE2eeMachineLegacy({ ...next, machineId: 'machine', keyring: noKeyring })
+            prepareCliE2eeMachineLegacy({ ...next, machineId: 'machine' })
           );
           if ('superseded' in retried) throw new Error('unexpected supersession');
           expect(materialTransport(retried)).toBe(materialTransport(material));
@@ -4561,7 +4609,6 @@ describe('5C-3a machine pairing and local handoff checkpoint join', () => {
                   checkpointHash: fx.checkpointHash,
                   membershipId: hex(fx.membershipId.toBytes()),
                   pairingSessionId: sessionId,
-                  keyring: noKeyring,
                 })
               );
               expect('superseded' in prepared).toBe(false);
@@ -4654,9 +4701,46 @@ describe('5C-3a machine pairing and local handoff checkpoint join', () => {
                 checkpointPosition: fx.checkpointPosition,
                 checkpointHash: fx.checkpointHash,
                 cloud,
-                keyring: noKeyring,
                 onUnavailable: () => undefined,
               };
+              const root = join(
+                getLodyDataDir(),
+                'e2ee',
+                createHash('sha256').update('account').digest('hex'),
+                'workspace'
+              );
+              /** Which of these synthetic originals of earlier identities still exist. */
+              const remaining = (paths: readonly string[]) =>
+                Effect.promise(async () => {
+                  const found = await Promise.all(
+                    paths.map((path) =>
+                      fs.access(join(root, path)).then(
+                        () => [path],
+                        () => []
+                      )
+                    )
+                  );
+                  return found.flat();
+                });
+              const seed = (paths: readonly string[]) =>
+                Effect.promise(async () => {
+                  for (const path of paths) {
+                    await fs.mkdir(dirname(join(root, path)), { recursive: true });
+                    await fs.writeFile(join(root, path), 'synthetic');
+                  }
+                });
+              const [oldKey, oldId, legacyKey] = ['a7', 'b7', 'c7'].map((v) => v.repeat(32));
+              const replaced = [
+                `custody/${fx.genesisHex}-${oldKey}-${oldId}.machine-revoked.device`,
+                `custody/device-credential-${fx.genesisHex}-${oldId}.sealed`,
+                `runtime/${oldKey}/installed-keys.sqlite`,
+              ];
+              const unrelated = [
+                `custody/${'d7'.repeat(32)}-${oldKey}-${oldId}.machine-revoked.device`,
+                `custody/device-credential-${fx.genesisHex}-${'e7'.repeat(32)}.sealed`,
+                `runtime/${'e7'.repeat(32)}/installed-keys.sqlite`,
+              ];
+              yield* seed([...replaced, ...unrelated]);
               if (mode === 'remote') {
                 yield* Effect.promise(() =>
                   retainCliE2eeMachineBootstrapLegacy(
@@ -4668,16 +4752,11 @@ describe('5C-3a machine pairing and local handoff checkpoint join', () => {
                       machineId: 'machine-remote',
                       deploymentUrl: 'https://cloud.synthetic.test',
                     },
-                    noKeyring,
                     { pendingPairingSessionId: sessionId }
                   )
                 );
                 const waiting = yield* Effect.promise(() =>
-                  loadCliE2eeMachineBootstrapLegacy(
-                    'account/workspace',
-                    'machine-remote',
-                    noKeyring
-                  )
+                  loadCliE2eeMachineBootstrapLegacy('account/workspace', 'machine-remote')
                 );
                 const pendingActivation = waiting.pendingActivation;
                 expect(pendingActivation).toMatchObject({
@@ -4686,22 +4765,31 @@ describe('5C-3a machine pairing and local handoff checkpoint join', () => {
                   checkpointPosition: fx.checkpointPosition,
                 });
                 if (!pendingActivation) throw new Error('expected a pending activation');
+                const offline = yield* Effect.promise(() =>
+                  activateCliE2eeWorkspaceLegacy({
+                    ...activationOpts,
+                    cloud: {
+                      ...cloud,
+                      getHistory: async () => {
+                        throw new Error('offline');
+                      },
+                    },
+                  }).catch((error: unknown) => error)
+                );
+                expect(offline).toBeInstanceOf(Error);
+                expect(yield* remaining(replaced)).toEqual(replaced);
+                historyFromIndexes.length = 0;
                 expect(
                   yield* Effect.promise(() =>
                     finishRemoteMachineActivation({
                       activation: pendingActivation,
                       cloud,
                       signal: new AbortController().signal,
-                      keyring: noKeyring,
                     })
                   )
                 ).toEqual({ status: 'installed' });
                 const activated = yield* Effect.promise(() =>
-                  loadCliE2eeMachineBootstrapLegacy(
-                    'account/workspace',
-                    'machine-remote',
-                    noKeyring
-                  )
+                  loadCliE2eeMachineBootstrapLegacy('account/workspace', 'machine-remote')
                 );
                 expect(activated.pendingActivation).toBeUndefined();
                 expect(activated.credential).toBe(waiting.credential);
@@ -4716,6 +4804,14 @@ describe('5C-3a machine pairing and local handoff checkpoint join', () => {
                 yield* Effect.promise(() => promoted!.close());
                 promoted = undefined;
               }
+              // The new identity is active: only the replaced one's key material goes.
+              expect(yield* remaining([...replaced, ...unrelated])).toEqual(unrelated);
+              // An earlier version named no device, and a deletion may have been cut short.
+              const interrupted = [
+                `custody/${fx.genesisHex}-${legacyKey}.machine-revoked.device`,
+                `runtime/${legacyKey}/installed-keys.sqlite`,
+              ];
+              yield* seed(interrupted);
               expect(historyFromIndexes).not.toContain(0);
               expect(historyFromIndexes[0]).toBe(129);
               expect(seenPaths.some((p) => p.endsWith('/manifest'))).toBe(true);
@@ -4732,7 +4828,6 @@ describe('5C-3a machine pairing and local handoff checkpoint join', () => {
                       throw new Error('offline');
                     },
                   },
-                  keyring: noKeyring,
                   onUnavailable: () => undefined,
                 })
               );
@@ -4742,6 +4837,7 @@ describe('5C-3a machine pairing and local handoff checkpoint join', () => {
               });
               yield* Effect.promise(() => reopened!.close());
               reopened = undefined;
+              expect(yield* remaining([...interrupted, ...unrelated])).toEqual(unrelated);
             } finally {
               yield* Effect.promise(async () => {
                 await promoted?.close();
@@ -4778,7 +4874,6 @@ describe('5C-3a machine pairing and local handoff checkpoint join', () => {
         checkpointHash: fx.checkpointHash,
         membershipId: hex(fx.membershipId.toBytes()),
         pairingSessionId: session1,
-        keyring: noKeyring,
       });
       if ('superseded' in prepared1) throw new Error('unexpected superseded');
 
@@ -4817,7 +4912,6 @@ describe('5C-3a machine pairing and local handoff checkpoint join', () => {
           checkpointPosition: fx.checkpointPosition,
           checkpointHash: '00'.repeat(32),
           cloud: cloudWithoutAdmission,
-          keyring: noKeyring,
           onUnavailable: () => undefined,
         })
       ).rejects.toThrow('e2ee_binding_conflict');
@@ -4833,7 +4927,6 @@ describe('5C-3a machine pairing and local handoff checkpoint join', () => {
           checkpointPosition: fx.checkpointPosition,
           checkpointHash: fx.checkpointHash,
           cloud: cloudWithoutAdmission,
-          keyring: noKeyring,
           onUnavailable: () => undefined,
         })
       ).rejects.toThrow();
@@ -4874,7 +4967,6 @@ describe('5C-3a machine pairing and local handoff checkpoint join', () => {
         checkpointHash: fx.genesisHex,
         membershipId: hex(fx.membershipId.toBytes()),
         pairingSessionId: session2,
-        keyring: noKeyring,
       });
       if ('superseded' in prepared2) throw new Error('unexpected superseded');
       const retainedAnchor = await Effect.runPromise(
@@ -5054,7 +5146,6 @@ describe('5C-3a machine pairing and local handoff checkpoint join', () => {
         Effect.gen(function* () {
           const custody = yield* makeCliE2eeCustody({
             directory: join(directory, 'setup-busy', 'machine'),
-            keyring: noKeyring,
           });
           const device = yield* custody.openDevice(busyFixture.genesis);
           const runtime = yield* makeCliE2eeRuntime({

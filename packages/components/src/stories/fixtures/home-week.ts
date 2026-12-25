@@ -145,7 +145,7 @@ function nowRow(
   id: string,
   title: string,
   minutesAgo: number,
-  state: Partial<Pick<HomeNowRow, 'working' | 'waiting' | 'unread' | 'pr'>> = {}
+  state: Partial<Pick<HomeNowRow, 'working' | 'waiting' | 'unread' | 'settled' | 'pr'>> = {}
 ): HomeNowRow {
   return {
     id,
@@ -156,6 +156,7 @@ function nowRow(
     working: false,
     waiting: false,
     unread: false,
+    settled: false,
     pr: null,
     ...state,
   };

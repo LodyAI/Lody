@@ -1,0 +1,125 @@
+---
+title: 連接 Magpie
+description: 透過桌面端匯入連結或伺服器端一條 CLI 指令，將本機 Magpie 模型閘道一鍵匯入 Lody AI Providers。
+---
+
+# 連接 Magpie
+
+<Callout type="info" title="什麼是 Magpie？">
+**Magpie** 是一個本機模型閘道伴侶工具，把多家上游模型服務商的 API Key 與模型目錄聚合到本機迴路位址。匯入 Lody 後，你可以把所有上游金鑰集中留在 Magpie 中，無需逐個複製到每個 Agent 設定裡。
+
+Magpie 匯入需要**已啟用雲端服務的工作區**，在純本機開源模式（local-only OSS）下不可用。
+</Callout>
+
+## 選擇匯入方式
+
+<Tabs items={['桌面端（匯入連結）', '無頭伺服器（CLI）']}>
+<Tab value="桌面端（匯入連結）">
+
+當 Lody 桌面端與 Magpie 執行在同一台電腦上時：
+
+<Steps>
+<Step>
+
+確保本機 Magpie 正在執行且至少啟用了一個模型，同時 Lody 桌面端已登入雲端工作區。
+
+</Step>
+<Step>
+
+直接開啟 Magpie 產生的匯入連結（`lody://provider/import?v=1&data=…`）。
+
+</Step>
+<Step>
+
+在 Lody 彈出的確認框中核對目標清單並確認。匯入的設定會自動出現在本機的 **設定 → AI Providers** 中。
+
+</Step>
+</Steps>
+
+</Tab>
+<Tab value="無頭伺服器（CLI）">
+
+直接在同時執行 Magpie 與 Lody Daemon 的**目標伺服器**上執行以下指令（指令不接受 `--machine` 參數，`127.0.0.1` 始終指代目前伺服器）：
+
+```bash
+# 1. 確認 CLI 支援匯入、啟動 Daemon 並檢視工作區識別
+lody agent-config import-magpie --help
+lody daemon start
+lody workspace list
+
+# 2. 從預設迴路連接埠（3425）一次性匯入全部 7 個 Provider
+lody agent-config import-magpie --workspace my-team --json
+```
+
+請將 `my-team` 替換為你的工作區 ID、名稱或 Slug。
+
+</Tab>
+</Tabs>
+
+## 支援的 7 個 `--targets` 目標
+
+預設連線 `http://127.0.0.1:3425` 並匯入以下 7 個 Provider：
+
+| `--targets` 取值 | 產生的 Provider 名稱 | 說明 |
+| --- | --- | --- |
+| `claude` | `Claude-magpie` | Lody 託管 Claude Code 執行環境 |
+| `codex` | `Codex-magpie` | Lody 託管 Codex 執行環境 |
+| `kimi` | `Kimi Code-magpie` | Lody 託管 Kimi Code 執行環境 |
+| `dsh` | `DSH-magpie` | DeepSeek Harness 執行環境 |
+| `pi` | `Pi-magpie` | Lody 託管 Pi 執行環境 |
+| `grok` | `Grok-magpie` | Lody 託管 Grok 執行環境 |
+| `bub` | `Bub-magpie` | 需要本機預先安裝 `bub acp` 指令與 ACP 外掛 |
+
+### 常用 CLI 參數
+
+```bash
+# 僅匯入指定 Provider（逗號分隔）
+lody agent-config import-magpie --workspace my-team --targets pi,codex --json
+
+# 指定其他本機 Magpie 連接埠（填閘道根位址，不要帶 /v1）
+lody agent-config import-magpie --workspace my-team --gateway http://127.0.0.1:4000 --json
+
+# 直接匯入 Magpie 連結而非閘道位址
+lody agent-config import-magpie --workspace my-team --link 'lody://provider/import?v=1&data=…' --json
+```
+
+- `--link` 與 `--gateway` 二選一，不能同時傳入。
+- 使用 `--link` 時預設匯入連結內宣告的全部目標，`--targets` 只能從中進一步篩選。
+- 出於安全限制，`--gateway` 必須為本機 HTTP 迴路位址：`127.0.0.1`、`localhost` 或 `[::1]`。
+
+## 檢視匯入結果與狀態
+
+可在 **設定 → AI Providers** 中檢視就緒進度，或讀取 `--json` 輸出裡的 `providers` 陣列：
+
+| 狀態 | 含義 |
+| --- | --- |
+| `queued` | 設定已儲存，本機 Daemon 將繼續下載或校驗執行環境 |
+| `preparing-runtime` / `verifying` | 既有設定正在準備執行環境或校驗能力 |
+| `ready` | 已校驗就緒，可在新建工作階段時直接選用 |
+| `awaiting-auth` | 該設定仍需要完成驗證 |
+| `created` | 設定已儲存，尚未驗證上游推理請求 |
+| `existing` | 該閘道與 Agent 類型對應的設定已存在，已自動保留 |
+
+<Callout type="idea" title="用真實訊息驗證推理連通性">
+匯入成功僅表示本機設定已寫入，不代表 Magpie 裡的上游 API Key 一定可用。請在就緒後選擇對應 Provider 傳送一條測試訊息確認端對端推理正常。
+</Callout>
+
+## 更新模型與重複匯入
+
+- 在 Magpie 中增刪模型後，Lody 會在下次啟動工作階段時讀取最新目錄（正在執行中的工作階段不會自動重新整理）。
+- 匯入產生的原生設定由 Lody 自動維護，手動修改產生檔案可能在下次啟動時被覆蓋。
+- 重複執行 `import-magpie` 會保留既有正常設定，並重試之前失敗的項目；執行期間本機 Lody Daemon 必須處於執行狀態。
+
+## 下一步
+
+<Cards>
+  <Card href="/zh-hant/docs/ai-providers" title="AI Providers">
+    檢視全部 11 個內建 Provider、相容預設與機器級設定管理。
+  </Card>
+  <Card href="/zh-hant/docs/cli-automation" title="CLI：Agent、MCP、Today 與自動化">
+    查閱 `lody agent-config` 的完整指令參考。
+  </Card>
+  <Card href="/zh-hant/docs/machines" title="機器與連線">
+    管理無頭 Linux 伺服器與背景 Daemon 狀態。
+  </Card>
+</Cards>

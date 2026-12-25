@@ -778,6 +778,32 @@ export const pinPhase = async (workspaceId: string) =>
   (await run(personalEntryPins('lody-e2ee:web:v1:entry-pins').read('abc', workspaceId)))?.phase ??
   null;
 
+/** How many identity protection keys this browser stores for a workspace. */
+export async function protectionKeys(workspaceId: string) {
+  const prefix = `lody-e2ee:web:v1:${JSON.stringify(['abc', workspaceId]).slice(0, -1)},`;
+  const names = (await indexedDB.databases()).flatMap(({ name }) =>
+    name?.startsWith(prefix) && name.endsWith(':custody') ? [name] : []
+  );
+  const counts = await Promise.all(
+    names.map(
+      (name) =>
+        new Promise<number>((resolve, reject) => {
+          const opened = indexedDB.open(name);
+          opened.onerror = () => reject(opened.error);
+          opened.onsuccess = () => {
+            const count = opened.result.transaction('keys').objectStore('keys').count();
+            count.onerror = () => reject(count.error);
+            count.onsuccess = () => {
+              opened.result.close();
+              resolve(count.result);
+            };
+          };
+        })
+    )
+  );
+  return counts.reduce((total, count) => total + count, 0);
+}
+
 /** The owner revokes every personal device but its own; returns the revoked keys. */
 export const revokePersonalDevices = (workspaceId: string) =>
   revokeDevices(workspaceId, 'personal');

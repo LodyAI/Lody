@@ -25,7 +25,9 @@ import { turnNotificationAudience } from '../notifications/turn-notification-aud
 import { describe, expect, it, vi } from 'vitest';
 import {
   buildScheduleRegistryRow,
+  extractScheduleAgentRunConfig,
   getSessionRoomId,
+  resolveScheduleRoleBinding,
   ScheduleAgentSchema,
   ScheduleDefinitionSchema,
   type AcpCapabilityCacheEntry,
@@ -85,6 +87,7 @@ const agentConfig = {
 /** No billing entitlement, so the quota check returns before any scan. */
 const manager = {
   repo: {
+    getMeta: () => undefined,
     getDocMeta: async () => undefined,
     getWorkspaceMeta: async () => undefined,
     openFlockDoc: async () => ({ flock: { scan: () => [] } }),
@@ -195,6 +198,7 @@ describe('Schedule ACP values reach ordinary Session preparation', () => {
   const localManager = {
     syncMetaOrThrow: async () => {},
     repo: {
+      getMeta: () => undefined,
       getDocMeta: async () => undefined,
       getWorkspaceMeta: async () => undefined,
       openFlockDoc: async () => ({
@@ -261,6 +265,59 @@ describe('Schedule ACP values reach ordinary Session preparation', () => {
     });
   });
 
+  it('applies frozen Agent Role metadata and promptPrefix through the production schedule session-create path', async () => {
+    const snapshot = { id: 'role-reviewer', revision: 4, name: 'Reviewer', emoji: '🔍' };
+    const stored = ScheduleAgentSchema.parse({
+      agentConfigId: 'agent',
+      modelId: 'opus',
+      agentRole: {
+        id: 'role-reviewer',
+        revision: 4,
+        snapshot,
+        promptPrefix: 'Review every diff for regressions.',
+      },
+    });
+    const agent = await resolveScheduleAgentRunConfig(
+      localManager,
+      'workspace' as WorkspaceId,
+      targetMachine.id,
+      stored
+    );
+    const role = resolveScheduleRoleBinding({ definition: { agent } });
+    const prepared = await prepareSessionInput(
+      auth,
+      workspace,
+      localManager,
+      'Check nightly build',
+      buildScheduleSessionCreateOptions({
+        sessionId: 'session-role-1' as SessionId,
+        userTurnId: 'turn-role-1',
+        agentConfigId: 'agent',
+        title: 'Nightly review',
+        role,
+      }),
+      {
+        ...resolveTurnDispatchConfig({}),
+        ...extractScheduleAgentRunConfig(agent),
+        inheritSessionDefaults: false,
+      },
+      buildScheduleRunTarget({
+        targetMachine,
+        agentConfig: { ...config, prompt: 'System agent instructions.' },
+      })
+    );
+
+    expect(prepared.meta.agentRoleId).toBe('role-reviewer');
+    expect(prepared.meta.agentRoleRevision).toBe(4);
+    expect(prepared.userTurn.inputConfig?.agentRoleId).toBe('role-reviewer');
+    expect(prepared.userTurn.inputConfig?.agentRoleRevision).toBe(4);
+    expect(prepared.userTurn.inputConfig?.agentRoleSnapshot).toEqual(snapshot);
+    expect(prepared.userTurn.inputConfig?.prompt).toBe(
+      'System agent instructions.\n\nReview every diff for regressions.\n\nCheck nightly build'
+    );
+    expect(prepared.userTurn.items).toEqual([{ type: 'text', text: 'Check nightly build' }]);
+  });
+
   it('blocks deterministic run-config mismatches without consuming attempts, while transient failures retry with backoff', async () => {
     const piConfig: AgentConfigMeta = {
       ...agentConfig,
@@ -310,6 +367,7 @@ describe('Schedule ACP values reach ordinary Session preparation', () => {
     const piManager = {
       syncMetaOrThrow: async () => {},
       repo: {
+        getMeta: () => undefined,
         getDocMeta: async () => undefined,
         getWorkspaceMeta: async () => undefined,
         openFlockDoc: async () => ({
@@ -388,6 +446,7 @@ describe('Schedule ACP values reach ordinary Session preparation', () => {
     const missingCapManager = {
       syncMetaOrThrow: async () => {},
       repo: {
+        getMeta: () => undefined,
         getDocMeta: async () => undefined,
         getWorkspaceMeta: async () => undefined,
         openFlockDoc: async () => ({ flock: { scan: () => [] } }),
@@ -1053,6 +1112,7 @@ describe('Schedule MCP resolution at run preparation', () => {
         }
       },
       repo: {
+        getMeta: () => undefined,
         getDocMeta: async (roomId: string) =>
           sessionExists && roomId.startsWith('session-')
             ? {

@@ -26,16 +26,22 @@ import {
 } from 'lucide-react';
 import { PreviewCard } from '@lody/ui/preview-card';
 import { Separator } from '@lody/ui/separator';
+import { InteractionArmedProvider, useInteractionArm } from '@/ui/interaction-arm';
 import { colors, shadow } from '@lody/ui/tokens/colors.stylex';
 import { corner, focus, radius, space, text } from '@lody/ui/tokens/scales.stylex';
 import { useTranslation } from 'react-i18next';
-import type { PrStatus, SessionHistoryBackendKind, SessionPullRequestCiState } from '@lody/shared';
+import type {
+  PrDisplayStatus,
+  SessionHistoryBackendKind,
+  SessionPullRequestCiState,
+} from '@lody/shared';
 import { writeTextToClipboard } from '@/lib/clipboard';
 import { CachedAvatarImg } from '@/components/cached-avatar-img';
 
 import { resolveGitHostPresentationFromUrl } from '@/lib/git-host-presentation';
 import { summarizePrCiRuns, type PrCiRun } from '@/components/sessions/session-info-chips';
-import { GitHubOwnerIcon, type SidebarRowKind } from '@/components/sidebar-row-shared';
+import { RemoteRepoIcon, type SidebarRowKind } from '@/components/sidebar-row-shared';
+import type { SessionRepoIdentity } from '@/lib/session-repo';
 import { WorktreeIcon } from '@/components/icons/worktree-icon';
 import { useStableNow } from '@/hooks/use-stable-now';
 import { formatCompactRelativeTime, type RelativeTimeValue } from '@/lib/format-relative-time';
@@ -106,6 +112,13 @@ const styles = stylex.create({
     lineHeight: text.footnoteLeading,
     fontVariantNumeric: 'tabular-nums',
     color: colors.tertiaryLabel,
+  },
+  /** Belongs to the title: closer to it than the card's own rhythm. */
+  note: {
+    marginBlockStart: `calc(-1 * ${space[2]})`,
+    fontSize: text.footnoteSize,
+    lineHeight: '18px',
+    color: colors.secondaryLabel,
   },
   /**
    * The facts, one kind per row, each behind a 14px mark in one column so a
@@ -234,13 +247,15 @@ const styles = stylex.create({
   prMerged: { color: 'hsl(var(--github-merged))' },
   prClosed: { color: 'hsl(var(--github-closed))' },
   prDraft: { color: 'hsl(var(--github-draft))' },
+  prQueued: { color: 'hsl(var(--github-queued))' },
 });
 
-const PR_TONE: Record<PrStatus, stylex.StyleXStyles> = {
+const PR_TONE: Record<PrDisplayStatus, stylex.StyleXStyles> = {
   open: styles.prOpen,
   merged: styles.prMerged,
   closed: styles.prClosed,
   draft: styles.prDraft,
+  queued: styles.prQueued,
 };
 
 function CopyableBranch({
@@ -356,10 +371,13 @@ export type SessionInfoCardProps = {
   author?: { name?: string | null; image?: string | null } | null;
   /** Optional session title shown as the card header. */
   title?: string;
+  /** One quiet line under the title, for what the row itself cannot say. */
+  note?: string;
   isWorktree?: boolean;
   latestMessageAt: RelativeTimeValue;
   now: Date;
-  repoFullName?: string | null;
+  /** Remote repository identity (path + host), including local projects linked to a remote. */
+  repo?: SessionRepoIdentity | null;
   /** Local project folder name (shown as "Folder" for local-project sessions). */
   folderName?: string | null;
   /** Name of the machine the session runs on. */
@@ -367,7 +385,7 @@ export type SessionInfoCardProps = {
   /** Resolved from the session's persisted choice, independently of the experiment switch. */
   historyBackend?: SessionHistoryBackendKind;
   branchName?: string | null;
-  prStatus?: PrStatus | null;
+  prStatus?: PrDisplayStatus | null;
   /** Compact CI rollup written by the CLI poller for the selected PR. */
   prCiState?: SessionPullRequestCiState | null;
   prNumber?: number | null;
@@ -403,10 +421,11 @@ export function SessionInfoCard({
   kind,
   author,
   title,
+  note,
   isWorktree,
   latestMessageAt,
   now,
-  repoFullName,
+  repo,
   folderName,
   machineName,
   historyBackend,
@@ -452,20 +471,25 @@ export function SessionInfoCard({
   const BranchIcon = isWorktree ? WorktreeIcon : GitBranch;
   const glyph = stylex.props(styles.glyph);
 
+  const repoFullName = repo?.fullName.trim() || null;
+
   // Where the work lives, then on which branch, then whose it is and on which
   // machine, then its history backend, then who may open it.
   const rows: { key: string; mark: ReactNode; label: string; value: ReactNode }[] = [];
   if (repoFullName || folderName) {
     rows.push({
       key: 'place',
-      mark: repoFullName ? (
-        <GitHubOwnerIcon
-          repoFullName={repoFullName}
-          className={stylex.props(styles.avatar).className}
-        />
-      ) : (
-        <Folder {...glyph} aria-hidden="true" />
-      ),
+      mark:
+        repo && repoFullName ? (
+          <RemoteRepoIcon
+            repoFullName={repoFullName}
+            provider={repo.provider}
+            className={glyph.className}
+            avatarClassName={stylex.props(styles.avatar).className}
+          />
+        ) : (
+          <Folder {...glyph} aria-hidden="true" />
+        ),
       label: repoFullName
         ? t('sessions.infoCard.repository', 'Repository')
         : t('sessions.infoCard.folder', 'Folder'),
@@ -594,6 +618,7 @@ export function SessionInfoCard({
         ) : null}
         <span {...stylex.props(styles.time)}>{relative}</span>
       </div>
+      {note ? <div {...stylex.props(styles.note)}>{note}</div> : null}
 
       {rows.length > 0 ? (
         <div {...stylex.props(styles.facts)}>
@@ -737,12 +762,12 @@ export function SessionInfoHoverCard({
     <SidebarHoverCard
       disabled={disabled}
       menuOpen={menuOpen}
-      content={
+      content={() => (
         <>
           <SessionInfoCardWithNow {...cardProps} now={now} />
           {extraContent}
         </>
-      }
+      )}
     >
       {children}
     </SidebarHoverCard>
@@ -754,8 +779,13 @@ export function SessionInfoHoverCard({
  * headers so only one card is ever open across both. The first hover warms up
  * (~650ms) before opening; while the pointer keeps hitting cards, later opens
  * are instant. A short close grace lets the cursor travel from the trigger into
- * the card without it closing. `content` mounts only while the card is open,
- * on `PreviewCard`'s surface: it lays out its facts and draws no frame.
+ * the card without it closing.
+ *
+ * At rest, no Base UI `PreviewCard` mounts — only the plain trigger wrapper
+ * renders, and it also serves as the row's `useInteractionArm` boundary so
+ * closed row context menus and action tooltips stay unarmed until pointer
+ * entry or focus. When open, `PreviewCard.Root` mounts anchored to the trigger
+ * node without remounting `children`.
  */
 export function SidebarHoverCard({
   children,
@@ -769,16 +799,19 @@ export function SidebarHoverCard({
   /** Skip the hover card entirely (e.g. on touch devices with no hover). */
   disabled?: boolean;
   menuOpen?: boolean;
-  content: ReactNode;
+  content: ReactNode | (() => ReactNode);
   /** Layout of the hover area around `children` (e.g. to fill a flex row). */
   triggerClassName?: string;
 }) {
+  const { armed, armHandlers } = useInteractionArm();
   const [open, setOpen] = useState(false);
   // True while this card is one step of a run down the list: it appears and
   // leaves in place instead of fading, so the pointer reads one card moving.
   const [inRun, setInRun] = useState(false);
+  const triggerRef = useRef<HTMLDivElement | null>(null);
   const openRef = useRef(false);
   const openTimer = useRef<number | null>(null);
+  const closeTimer = useRef<number | null>(null);
 
   const clearOpen = useCallback(() => {
     if (openTimer.current) {
@@ -787,15 +820,33 @@ export function SidebarHoverCard({
     }
   }, []);
 
+  const clearClose = useCallback(() => {
+    if (closeTimer.current) {
+      window.clearTimeout(closeTimer.current);
+      closeTimer.current = null;
+    }
+  }, []);
+
   const closeSelf = useCallback(() => {
     clearOpen();
+    clearClose();
     setInRun(false);
     // Only a card that was actually shown counts as an interaction (keeps the warm
     // window alive); an aborted warmup must not.
     if (openRef.current) lastCardInteractionAt = performance.now();
     openRef.current = false;
     setOpen(false);
-  }, [clearOpen]);
+  }, [clearClose, clearOpen]);
+
+  const scheduleClose = useCallback(() => {
+    clearOpen();
+    if (!openRef.current) return;
+    clearClose();
+    closeTimer.current = window.setTimeout(() => {
+      closeTimer.current = null;
+      closeSelf();
+    }, CLOSE_DELAY_MS);
+  }, [clearClose, clearOpen, closeSelf]);
 
   // Another card opening takes over: this one leaves at once, with no fade.
   const handOff = useCallback(() => {
@@ -809,6 +860,7 @@ export function SidebarHoverCard({
   const openNow = useCallback(
     (warm: boolean) => {
       clearOpen();
+      clearClose();
       if (activeClose && activeClose !== handOff) activeClose();
       activeClose = handOff;
       lastCardInteractionAt = performance.now();
@@ -816,20 +868,25 @@ export function SidebarHoverCard({
       setInRun(warm);
       setOpen(true);
     },
-    [clearOpen, handOff]
+    [clearClose, clearOpen, handOff]
   );
 
   // Hover intent: instant while warm, otherwise wait out the warmup delay.
-  const requestOpen = useCallback(() => {
-    if (menuOpen || openRef.current || pressSuppression) return;
-    const warm = performance.now() - lastCardInteractionAt < WARM_WINDOW_MS;
-    if (warm) {
-      openNow(true);
-      return;
-    }
-    clearOpen();
-    openTimer.current = window.setTimeout(() => openNow(false), WARMUP_DELAY_MS);
-  }, [clearOpen, menuOpen, openNow]);
+  const requestOpen = useCallback(
+    (event: ReactPointerEvent<HTMLDivElement>) => {
+      armHandlers.onPointerEnter(event);
+      clearClose();
+      if (menuOpen || openRef.current || pressSuppression) return;
+      const warm = performance.now() - lastCardInteractionAt < WARM_WINDOW_MS;
+      if (warm) {
+        openNow(true);
+        return;
+      }
+      clearOpen();
+      openTimer.current = window.setTimeout(() => openNow(false), WARMUP_DELAY_MS);
+    },
+    [armHandlers, clearClose, clearOpen, menuOpen, openNow]
+  );
 
   const handlePointerDown = useCallback(
     (event: ReactPointerEvent) => {
@@ -852,47 +909,52 @@ export function SidebarHoverCard({
   useEffect(
     () => () => {
       clearOpen();
+      clearClose();
       if (activeClose === handOff) activeClose = null;
     },
-    [clearOpen, handOff]
+    [clearClose, clearOpen, handOff]
   );
 
   if (disabled) return <>{children}</>;
 
+  const showPopup = open && !menuOpen;
+
   return (
-    <PreviewCard.Root
-      open={open && !menuOpen}
-      onOpenChange={(next) => {
-        if (!next) closeSelf();
-        else if (!menuOpen && !pressSuppression) {
-          openNow(performance.now() - lastCardInteractionAt < WARM_WINDOW_MS);
-        }
-      }}
-    >
-      <PreviewCard.Trigger
-        render={<div />}
-        delay={WARMUP_DELAY_MS}
-        closeDelay={CLOSE_DELAY_MS}
+    <InteractionArmedProvider value={armed}>
+      <div
+        ref={triggerRef}
         className={triggerClassName}
         onPointerEnter={requestOpen}
-        onPointerLeave={clearOpen}
+        onPointerLeave={scheduleClose}
         onPointerDown={handlePointerDown}
+        onPointerDownCapture={armHandlers.onPointerDownCapture}
+        onFocusCapture={armHandlers.onFocusCapture}
       >
         {children}
-      </PreviewCard.Trigger>
-      {!menuOpen && (
-        <PreviewCard.Content
-          side="right"
-          align="start"
-          sideOffset={6}
-          collisionPadding={12}
-          noAnimation={inRun}
-          className={stylex.props(styles.size).className}
+      </div>
+      {showPopup ? (
+        <PreviewCard.Root
+          open
+          onOpenChange={(next) => {
+            if (!next) closeSelf();
+          }}
         >
-          {content}
-        </PreviewCard.Content>
-      )}
-    </PreviewCard.Root>
+          <PreviewCard.Content
+            anchor={triggerRef}
+            side="right"
+            align="start"
+            sideOffset={6}
+            collisionPadding={12}
+            noAnimation={inRun}
+            onPointerEnter={clearClose}
+            onPointerLeave={scheduleClose}
+            className={stylex.props(styles.size).className}
+          >
+            {typeof content === 'function' ? content() : content}
+          </PreviewCard.Content>
+        </PreviewCard.Root>
+      ) : null}
+    </InteractionArmedProvider>
   );
 }
 

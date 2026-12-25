@@ -1,119 +1,106 @@
 ---
-title: "Partager une session d'agent de code"
-description: "Invitez un coéquipier dans une session d'agent de code Lody existante pour poursuivre le travail — conversation, diffs et worktree — au lieu d'envoyer une transcription en lecture seule."
+title: Partager et passer le relais sur une session
+description: Choisissez le bon mode de partage dans Lody — passage de relais en direct en équipe, lien public en lecture seule, capture image ou Markdown — et invitez vos coéquipiers dans une session de code active.
 ---
 
-# Partager une session d'agent de code avec votre équipe
+# Partager et passer le relais sur une session
 
-Dans Lody, un **transfert de session d'agent de code** signifie qu'un coéquipier ouvre la **même** session que celle que vous avez déjà démarrée et la poursuit. Il accède à la conversation en direct, aux diffs de fichiers produits par l'agent et au [worktree](/fr/docs/worktrees) de la session — et non à une capture d'écran, un export Markdown ou un lien de partage de type ChatGPT qui permet uniquement de _lire_ ce qui s'est passé.
+Lorsque vous passez le relais sur une session d'agent de code dans Lody, un coéquipier ouvre **exactement la même session en direct** — avec l'historique complet de conversation, les [diffs](/fr/docs/diff-viewer) par tour et le [worktree](/fr/docs/worktrees) actif — et continue de piloter l'agent exactement là où vous vous êtes arrêté.
 
-C'est ce qui le distingue de la plupart des workflows « partager ma session Claude Code », qui publient généralement une simple transcription. Lody invite une personne dans la session existante afin qu'elle puisse continuer à discuter et à guider l'agent.
+Pour une analyse détaillée de la différence entre instantanés statiques et passage de relais collaboratif, consultez [Lien de partage vs passage de relais en direct](/fr/docs/compare/share-link-vs-live-handoff).
 
-Voir aussi [Sessions](/fr/docs/session), [Fonctionnalités d'équipe](/fr/docs/team), [Configuration d'agent](/fr/docs/quickstart), ainsi que la comparaison des définitions dans [Lien de partage vs transfert en direct](/fr/docs/compare/share-link-vs-live-handoff).
+## Choisir le bon mode de partage
 
-<Callout title="Ce que signifie « poursuivre »">
-  Les membres de l'espace de travail qui peuvent ouvrir la session peuvent poursuivre la conversation à partir du même contexte.
-  Lody ne transforme pas la session en une rediffusion en lecture seule. Le partage reste soumis à la visibilité de la machine et du projet —
-  voir [permissions](#permissions) ci-dessous.
+| Mode | Action du menu | Expérience du destinataire | Diffs et worktree en direct ? | Idéal pour |
+| --- | --- | --- | --- | --- |
+| **Passage de relais en équipe** | **Partager avec l'équipe…** | Ouvre exactement la même session dans votre espace de travail et poursuit le chat | **Oui** | Débogage à deux, suivis de revue de code, passage de relais entre fuseaux |
+| **Lien public en lecture seule** | **Lien public…** | Consulte un instantané statique dans n'importe quel navigateur sans connexion (géré dans **Paramètres → Liens partagés**) | Non | Partager une démonstration publiquement ou avec des interlocuteurs externes |
+| **Partager en image** | **Partager en image…** | Télécharge ou copie un PNG mis en page (format **Discussion** ou **Publication**, largeur en pixels facultative) | Non | Poster un extrait compact sur Slack, Linear ou les réseaux sociaux |
+| **Copier en Markdown** | **Copier en Markdown** | Texte Markdown statique de la conversation | Non | Archiver des notes dans des descriptions de PR, des issues ou des wikis |
+
+## Passer le relais sur une session en direct en 4 étapes
+
+<Steps>
+<Step>
+
+### 1. Inviter votre coéquipier dans l'espace de travail
+
+Le passage de relais en direct s'effectue dans un espace de travail d'équipe : le destinataire doit donc d'abord en être membre. Allez dans **Paramètres → Membres → Inviter un membre** et envoyez une invitation par e-mail ou un lien d'invitation. Consultez [Inviter des membres](/fr/docs/team#inviter-des-membres).
+
+</Step>
+<Step>
+
+### 2. Partager la session et les ressources requises
+
+<SessionActionSpotlightPreview locale="fr" target="share" />
+
+Les machines et projets locaux sont **privés par défaut**. Une session ne devient visible aux coéquipiers qu'après le partage de la machine sous-jacente (et du projet local, le cas échéant).
+
+1. Ouvrez le menu `⋯` de la session ou cliquez sur le badge **Privé** dans l'en-tête de session sur ordinateur.
+2. Choisissez **Partager avec l'équipe…** (si une autorisation préalable manque, le libellé précise **Partager l'appareil avec l'équipe…** ou **Partager le projet avec l'équipe…**).
+3. Vérifiez la portée affichée dans la boîte de dialogue de confirmation puis confirmez. Lody applique l'autorisation et copie le lien de session.
+
+Seul le **propriétaire de la machine** peut accorder ou révoquer le partage. Vous pouvez aussi activer **Partager la machine** directement dans **Paramètres → Machines** (voir [Visibilité des machines d'équipe](/fr/docs/team#visibilité-des-machines-déquipe)).
+
+<Callout type="warn" title="Partager une session peut exposer d'autres sessions sur cet appareil">
+  Lorsque **Partager avec l'équipe…** active le partage sur une machine privée ou un projet local, d'autres conversations exécutées sur cette même ressource peuvent également devenir visibles aux membres de l'espace de travail. Vérifiez la boîte de dialogue de confirmation avant de valider.
 </Callout>
 
-## Pourquoi un lien de transcription n'est pas un transfert
+</Step>
+<Step>
 
-Plusieurs façons de partager le travail d'un agent existent déjà. La plupart se limitent à « regarde ceci ». Le transfert, c'est « prends le relais ».
+### 3. Envoyer le lien ou filtrer Toutes les tâches
 
-| Approche                        | Ce que reçoit le destinataire                                   | Même session en direct ?                 | Diffs et worktree                                                              |
-| ------------------------------- | --------------------------------------------------------------- | ---------------------------------------- | ------------------------------------------------------------------------------ |
-| Capture d'écran                 | Une image de la discussion                                      | Non                                      | Non                                                                            |
-| Export Markdown / transcription | Du texte statique que vous pouvez coller ailleurs               | Non — il démarre une nouvelle discussion | Non                                                                            |
-| Lien de partage de type ChatGPT | Un instantané en lecture seule de la conversation               | Non                                      | Non                                                                            |
-| **Lody**                        | La [session](/fr/docs/session) existante de l'espace de travail | **Oui** — ouvrez-la et poursuivez        | **Oui** — [diffs](/fr/docs/diff-viewer) en direct et le worktree de la session |
+Transmettez l'URL de session copiée à votre coéquipier, ou demandez-lui de l'ouvrir depuis la barre latérale gauche :
 
-La distinction entre lien de partage et transfert en direct est détaillée dans [Lien de partage vs transfert en direct](/fr/docs/compare/share-link-vs-live-handoff). Lody permet toujours d'exporter une conversation en Markdown lorsque vous avez simplement besoin d'une trace écrite. Il s'agit d'une autre action : [Copier les conversations](/fr/docs/copy-md). Copier l'URL d'une session sans la partager ne donne pas non plus accès à l'équipe — le lien continue de fonctionner uniquement pour le propriétaire.
+- Basculez le filtre de la barre latérale de **Mes tâches** à **Toutes les tâches** (sur mobile, **Tâches de l'équipe**).
+- Les avatars des membres indiquent qui a démarré chaque session.
 
-## Comment transférer une session
+Copier l'URL d'une session *sans* partager la machine ou le projet sous-jacent n'accorde aucun accès aux coéquipiers (le lien continue de fonctionner pour vous).
 
-### 1. Inviter le coéquipier dans l'espace de travail
+</Step>
+<Step>
 
-Le transfert est une action propre aux espaces de travail d'équipe. L'autre personne doit déjà être membre.
+### 4. Poursuivre dans le même worktree
 
-1. Ouvrez **Paramètres** -> **Membres**.
-2. Cliquez sur **Inviter un membre**.
-3. Saisissez son adresse e-mail et choisissez un rôle.
-4. Elle peut accepter depuis l'e-mail, ou vous pouvez copier le lien d'invitation et le lui envoyer vous-même.
+Une fois que votre coéquipier ouvre la session, il accède à tout l'historique de conversation, aux [diffs](/fr/docs/diff-viewer) actuels et à la branche/[worktree](/fr/docs/worktrees) active, et peut immédiatement envoyer les prompts suivants au même agent.
 
-Détails : [Inviter des membres](/fr/docs/team#inviter-des-membres).
+Si vous voulez plutôt une branche personnelle séparée de la conversation au lieu de continuer ensemble, utilisez **Forker la session** ([Sessions](/fr/docs/session)) — le fork crée une nouvelle session au lieu d'inviter quelqu'un dans la session d'origine.
 
-### 2. Rendre la session visible pour l'équipe
+</Step>
+</Steps>
 
-Les nouvelles machines restent **privées**. Une session n'est visible par l'équipe que lorsque les ressources sur lesquelles elle s'exécute sont partagées.
+## Partage de machine et confidentialité
 
-Depuis la session :
-
-1. Ouvrez le menu `...` de la session ou le contrôle **Privé** dans l'en-tête de session de l'application de bureau.
-2. Choisissez **Partager avec l'équipe…** (le libellé peut indiquer **Partager l'appareil avec l'équipe…** ou **Partager le projet avec l'équipe…** lorsque ce sont ces autorisations qui manquent).
-3. Confirmez. Lody partage la machine requise ainsi que, dans le cas d'un projet local, le projet, puis copie un lien.
-
-Seul le **propriétaire de l'appareil** peut partager. Si l'appareil n'est pas enregistré pour l'accès en équipe, enregistrez-le d'abord. Vous pouvez également partager une machine depuis **Paramètres** -> **Machines** -> **Partager la machine** sans ouvrir une session particulière. Voir [Visibilité des machines en équipe](/fr/docs/team#visibilité-des-machines-déquipe).
-
-<Callout type="warn" title="Le partage peut élargir la visibilité au-delà d'une seule conversation">
-  Le partage d'une session peut partager sa machine et/ou son projet local avec tous les membres de l'espace de travail.
-  D'autres conversations présentes sur cet appareil peuvent également devenir visibles. La boîte de dialogue de confirmation
-  précise la portée avant que vous ne validiez.
-</Callout>
-
-### 3. Lui indiquer où trouver la session
-
-Une fois la session visible pour l'équipe :
-
-- Envoyez-lui le lien de session copié, ou
-- Demandez-lui d'ouvrir la liste des sessions sur la page d'accueil. Si elle ne voit que ses propres conversations, passez le filtre de la barre latérale de **Mes tâches** à **Toutes les tâches** (sur mobile, **Tâches d'équipe**). Les avatars indiquent qui a démarré chaque session. La liste affiche **Toutes les tâches** par défaut.
-
-Elle ouvre **cette** session — ni un fork, ni un nouveau fil de discussion.
-
-### 4. Poursuivre le travail
-
-Une fois dans la session, votre coéquipier peut :
-
-- Lire l'intégralité de la conversation déjà menée avec l'agent
-- Passer en revue les [diffs](/fr/docs/diff-viewer) actuels
-- Continuer à travailler dans le même [worktree](/fr/docs/worktrees) et sur la même branche
-- Envoyer le prompt suivant et orienter la même [configuration d'agent](/fr/docs/quickstart)
-
-Forker une session est un autre outil : cela copie l'historique dans une **nouvelle** session. **Espace de travail actuel** conserve les mêmes fichiers ; **Nouveau worktree** (lorsqu'il est proposé) s'isole à partir du `HEAD` validé. Utilisez le fork lorsque vous souhaitez une branche privée de la conversation, et non lorsque vous voulez faire entrer un coéquipier dans la session d'origine. Voir [Forker une session](/fr/docs/session#forker-une-session).
-
-Pour exécuter plusieurs sessions isolées en équipe, voir [Agents de code en parallèle](/fr/docs/parallel-agents).
-Pour coordonner plusieurs conversations depuis un seul agent, voir [Contrôle de session par l'agent](/fr/docs/session-orchestration).
-
-## Permissions
-
-| Contrôle                           | À qui il s'applique                                                                                      | Effet                                                                                                                                                  |
-| ---------------------------------- | -------------------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------ |
-| Appartenance à l'espace de travail | Toute personne que vous invitez                                                                          | Requise avant que quiconque puisse ouvrir des sessions d'équipe                                                                                         |
-| Rôle de membre                     | Les propriétaires et administrateurs gèrent les membres                                                  | Détermine qui peut inviter, modifier ou supprimer des personnes — voir [Modifier les permissions des membres](/fr/docs/team#modifier-les-permissions-des-membres) |
-| Partage de machine                 | Propriétaire de la machine uniquement                                                                    | Les sessions sur une machine non partagée n'apparaissent pas dans la barre latérale des autres membres                                                 |
-| Partage de projet local            | Propriétaire de la machine, lorsque la session utilise un projet local                                   | Les coéquipiers ont besoin de l'autorisation sur le projet en plus de celle sur la machine                                                             |
-| URL de session                     | Toujours pour le propriétaire ; pour les coéquipiers uniquement une fois la session visible par l'équipe | Copier l'URL n'équivaut pas à **Partager avec l'équipe…**                                                                                              |
-
-Rejoindre un espace de travail **n'expose pas** votre ordinateur portable. Les machines restent privées tant que vous ne les partagez pas. Les configurations d'agent peuvent être partagées séparément afin que vos coéquipiers exécutent la même configuration CLI ; voir [Configuration d'agent](/fr/docs/quickstart) et [Fonctionnalités d'équipe](/fr/docs/team).
+- **Privé tant que vous ne l'autorisez pas :** rejoindre l'espace de travail de quelqu'un d'autre n'expose jamais votre ordinateur portable ni vos dossiers locaux. Le partage de machine et le partage de [Rôles d'agent](/fr/docs/agent-roles) restent sous le contrôle explicite de chaque propriétaire.
 
 ## Questions fréquentes
 
-### Puis-je partager une session Claude Code afin qu'un coéquipier la poursuive ?
+### Puis-je passer le relais sur une session Claude Code ou Codex en direct à un coéquipier ?
 
-Oui, si la session s'exécute dans un espace de travail Lody. Invitez-le, partagez la session (ainsi que la machine ou le projet local dont elle dépend), puis demandez-lui d'ouvrir cette session et de continuer à discuter. Il ne s'agit ni d'un export de transcription Claude Code en lecture seule, ni d'un lien d'instantané public.
+Oui. Tant que la session tourne dans un espace de travail Lody et que sa machine propriétaire (ainsi que le projet local, le cas échéant) est partagée avec l'équipe, un coéquipier peut ouvrir cette session et continuer directement à envoyer des prompts au même agent dans le même worktree.
 
-### Est-ce identique à un lien de partage ChatGPT ?
+### Pourquoi mon coéquipier n'arrive-t-il pas à ouvrir le lien de session que je lui ai envoyé ?
 
-Non. Un lien de partage ChatGPT est un **enregistrement consultable** — un instantané en lecture seule. Lody transfère la **session d'agent de code existante** dans l'espace de travail d'équipe : même conversation, mêmes diffs et même worktree. Voir [Lien de partage vs transfert en direct](/fr/docs/compare/share-link-vs-live-handoff).
+Vérifiez trois points : il a accepté l'invitation à l'espace de travail, la machine propriétaire (et le projet local, si utilisé) est partagée avec l'espace de travail, et il a basculé sa barre latérale sur **Toutes les tâches** au lieu de **Mes tâches**.
 
-### Que faire si mon coéquipier ne voit pas la session ?
+### Partager une session partage-t-il définitivement toute ma machine ?
 
-Vérifiez trois points : qu'il a bien accepté l'invitation à l'espace de travail, que la machine (et le projet local, le cas échéant) est partagée, et qu'il consulte bien **Toutes les tâches** plutôt que **Mes tâches**. Les machines non partagées ne synchronisent jamais leurs conversations dans la barre latérale des autres membres.
+Non. Vous pouvez désactiver **Partager la machine** à tout moment dans **Paramètres → Machines**. Une fois désactivé, la machine disparaît des listes des coéquipiers et ses conversations cessent immédiatement de se synchroniser dans leurs barres latérales.
 
-### Le partage d'une session partage-t-il toute ma machine ?
+## Pour continuer
 
-Cela peut être le cas. Si la machine n'est pas déjà partagée, **Partager avec l'équipe…** la partage afin que vos coéquipiers puissent ouvrir et poursuivre des conversations sur cet appareil. D'autres sessions présentes sur la même machine peuvent alors devenir visibles. Vous pourrez désactiver **Partager la machine** ultérieurement dans **Paramètres** -> **Machines**.
-
-### Puis-je simplement envoyer une transcription à la place ?
-
-Oui. Copiez un message ou utilisez **Copier en Markdown** depuis le menu de la session lorsque vous avez simplement besoin d'une trace écrite. Cela ne permet pas à quelqu'un de poursuivre la session en direct. Voir [Copier les conversations](/fr/docs/copy-md).
+<Cards>
+  <Card href="/fr/docs/team" title="Fonctionnalités d'équipe">
+    Gérez les rôles de l'espace de travail, la visibilité des machines, les filtres par coéquipier et la répartition de l'utilisation.
+  </Card>
+  <Card href="/fr/docs/compare/share-link-vs-live-handoff" title="Lien de partage vs passage de relais en direct">
+    Comparez en détail les liens de transcription statiques et le passage de relais en temps réel.
+  </Card>
+  <Card href="/fr/docs/session" title="Sessions">
+    Découvrez le fork de session, Side Chat, le changement d'agent et l'archivage.
+  </Card>
+  <Card href="/fr/docs/machines" title="Machines et connexions">
+    Gérez les contrôles de partage pour vos ordinateurs personnels, serveurs distants et machines d'équipe.
+  </Card>
+</Cards>

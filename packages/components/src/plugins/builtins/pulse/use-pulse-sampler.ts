@@ -9,10 +9,18 @@ import {
 const MAX_CONCURRENT_SESSION_READS = 3;
 const MAX_CACHE_ENTRIES = 240;
 const TURNS_PER_SESSION_SAMPLE = 80;
+/**
+ * Active sessions churn `updatedAt` continuously; without a freshness floor the
+ * sampler refetches them every render pass and the recap numbers flap as the
+ * trailing 80-turn window slides. Active entries are re-read at most this often;
+ * idle entries revalidate on any `updatedAt` change because they rarely move.
+ */
+const ACTIVE_SAMPLE_FRESH_MS = 15_000;
 
 type CacheEntry = {
   readonly updatedAt: number;
   readonly status: SessionSummary['status'];
+  readonly fetchedAt: number;
   readonly turns: readonly SessionTurnRecord[];
 };
 
@@ -34,6 +42,41 @@ function writeCache(key: string, entry: CacheEntry): void {
 
 export function clearPulseTurnSampleCache(): void {
   turnSampleCache.clear();
+}
+
+/**
+ * Folds a freshly fetched page into the cached turns, keyed by `turnId`.
+ * Refreshed copies replace the stale record in place; genuinely new turns append.
+ * This makes the sample grow monotonically instead of sliding — turns that age
+ * out of the fetched 80-turn window stay in the sample, so aggregate hours
+ * cannot shrink between refetches.
+ */
+export function mergeSampledTurns(
+  cached: readonly SessionTurnRecord[],
+  fresh: readonly SessionTurnRecord[]
+): readonly SessionTurnRecord[] {
+  if (cached.length === 0) return fresh;
+  if (fresh.length === 0) return cached;
+  const freshById = new Map(fresh.map((t) => [t.turnId, t]));
+  const merged = cached.map((t) => freshById.get(t.turnId) ?? t);
+  const cachedIds = new Set(cached.map((t) => t.turnId));
+  for (const t of fresh) {
+    if (!cachedIds.has(t.turnId)) merged.push(t);
+  }
+  return merged;
+}
+
+/** Whether a cached entry must be re-read for the given session summary. */
+export function sampleEntryStale(
+  entry: CacheEntry | undefined,
+  session: Pick<SessionSummary, 'updatedAt' | 'status'>,
+  nowMs: number
+): boolean {
+  if (!entry) return true;
+  if (entry.updatedAt === session.updatedAt && entry.status === session.status) return false;
+  const active = session.status === 'busy' || session.status === 'waiting';
+  if (!active) return true;
+  return nowMs - entry.fetchedAt >= ACTIVE_SAMPLE_FRESH_MS;
 }
 
 export function usePulseTurnSampler(options: {
@@ -73,17 +116,33 @@ export function usePulseTurnSampler(options: {
     [orderedCandidates, effectiveLimit]
   );
 
+  // The scan keys off this fingerprint rather than the array identity:
+  // callers rebuild the candidate list on every clock tick, and keying on
+  // membership alone would miss status/updatedAt transitions. The TTL gate in
+  // sampleEntryStale is what keeps this from thrashing — scans are cheap, and
+  // only stale entries are actually refetched.
+  const fingerprint = useMemo(
+    () =>
+      targetSessions
+        .map((s) => s.session.sessionId + ':' + s.status + ':' + s.updatedAt)
+        .join('|'),
+    [targetSessions]
+  );
+
   useEffect(() => {
     if (!enabled || targetSessions.length === 0) {
       setIsSampling(false);
       return;
     }
 
-    const queue = targetSessions.filter((s) => {
-      const cached = turnSampleCache.get(makeCacheKey(workspaceId, s.session.sessionId));
-      if (!cached) return true;
-      return cached.updatedAt !== s.updatedAt || cached.status !== s.status;
-    });
+    const nowMs = Date.now();
+    const queue = targetSessions.filter((s) =>
+      sampleEntryStale(
+        turnSampleCache.get(makeCacheKey(workspaceId, s.session.sessionId)),
+        s,
+        nowMs
+      )
+    );
 
     if (queue.length === 0) {
       setIsSampling(false);
@@ -105,10 +164,13 @@ export function usePulseTurnSampler(options: {
             limit: TURNS_PER_SESSION_SAMPLE,
           });
           if (cancelled) return;
-          writeCache(makeCacheKey(workspaceId, target.session.sessionId), {
+          const key = makeCacheKey(workspaceId, target.session.sessionId);
+          const prior = turnSampleCache.get(key);
+          writeCache(key, {
             updatedAt: target.updatedAt,
             status: target.status,
-            turns: page.items,
+            fetchedAt: Date.now(),
+            turns: mergeSampledTurns(prior?.turns ?? [], page.items),
           });
           setVersion((v) => v + 1);
         } catch {
@@ -128,7 +190,8 @@ export function usePulseTurnSampler(options: {
     return () => {
       cancelled = true;
     };
-  }, [enabled, lody, targetSessions, workspaceId]);
+    // eslint-disable-next-line react-hooks/exhaustive-deps -- fingerprint captures target state; version intentionally excluded so completing one fetch does not restart in-flight workers
+  }, [enabled, lody, fingerprint, workspaceId]);
 
   const sampledTurnsBySessionId = useMemo(() => {
     void version;

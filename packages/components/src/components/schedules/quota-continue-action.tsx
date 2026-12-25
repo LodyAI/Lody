@@ -2,20 +2,20 @@ import { memo, useContext } from 'react';
 import { useAtomValue } from 'jotai';
 import { useTranslation } from 'react-i18next';
 import * as stylex from '@stylexjs/stylex';
-import { BatteryCharging, Check, Loader2 } from 'lucide-react';
+import { BatteryCharging, Check } from 'lucide-react';
 import { Button } from '@lody/ui/button';
 import { colors } from '@lody/ui/tokens/colors.stylex';
 import { space, text } from '@lody/ui/tokens/scales.stylex';
-import { workspaceSupports } from '@lody/shared/workspace-streams-content';
 import type { SessionMeta } from '@lody/shared';
 import { userAtom } from '@/atoms';
-import { localMachineIdAtom } from '@/atoms/local-probe';
+import { lastKnownLocalMachineIdAtom, localMachineIdAtom } from '@/atoms/local-probe';
 import { activeWorkspaceRuntimeAtom } from '@/atoms/runtime';
 import { useResolvedWorkspaceScope } from '@/hooks/use-resolved-workspace-scope';
 import { useSessionDoc } from '@/hooks/use-session-doc';
 import { useConversationTail } from '@/hooks/use-conversation-view';
 import { getAutomationProofIssuer } from '@/lib/cloud-http-port';
 import { useLocalSessionContinuation } from '@/components/sessions/use-local-session-continuation';
+import { sessionContinuationTarget } from '@/components/sessions/session-continuation-target';
 import { SessionReadonlyContext } from '@/components/ai-gui/session-readonly-context';
 import { findClaudeSessionLimit } from './quota-continue';
 
@@ -64,6 +64,7 @@ function SessionLimitContinueOwner({
 }) {
   const user = useAtomValue(userAtom);
   const localMachineId = useAtomValue(localMachineIdAtom);
+  const lastKnownLocalMachineId = useAtomValue(lastKnownLocalMachineIdAtom);
   const active = useAtomValue(activeWorkspaceRuntimeAtom);
   const scope = useResolvedWorkspaceScope();
   const runtime = scope.enabled && scope.workspaceId === active?.workspaceId ? active : null;
@@ -72,22 +73,18 @@ function SessionLimitContinueOwner({
   const failure = findClaudeSessionLimit(turns);
   const current = failure?.noticeId === entryId;
   const readonly = useContext(SessionReadonlyContext);
-  const local = !!localMachineId && session.machineId === localMachineId;
-  const content = { mode: runtime?.contentMode === 'e2ee' ? 'protected' : 'plaintext' } as const;
   const target =
-    !readonly &&
-    runtime &&
-    session.machineId &&
-    user?.id &&
-    workspaceSupports(content, 'automations') &&
-    (local ||
-      (!!localMachineId && !!getAutomationProofIssuer() && workspaceSupports(content, 'rpc')))
-      ? {
-          workspaceId: runtime.workspaceId,
+    !readonly && user?.id
+      ? sessionContinuationTarget({
+          runtime,
+          workspaceId: runtime?.workspaceId,
           machineId: session.machineId,
           sessionId: session.id,
-          ...(!local ? { remote: { runtime, requesterUserId: user.id } } : {}),
-        }
+          localMachineId,
+          lastKnownLocalMachineId,
+          requesterUserId: user.id,
+          hasAutomationProofIssuer: !!getAutomationProofIssuer(),
+        })
       : null;
   const continuation = useLocalSessionContinuation(target, current);
   if (
@@ -99,7 +96,7 @@ function SessionLimitContinueOwner({
     return null;
   return (
     <SessionLimitContinueRow
-      state={continuation.busy ? 'pending' : continuation.recoveryEnabled ? 'enabled' : 'idle'}
+      state={continuation.recoveryEnabled ? 'enabled' : 'idle'}
       onEnable={() => continuation.setTweak('recoverCapacity', true)}
     />
   );
@@ -109,12 +106,12 @@ export function SessionLimitContinueRow({
   state,
   onEnable,
 }: {
-  state: 'idle' | 'pending' | 'enabled';
+  state: 'idle' | 'enabled';
   onEnable: () => void;
 }) {
   const { t } = useTranslation();
   const enabled = state === 'enabled';
-  const Icon = enabled ? Check : state === 'pending' ? Loader2 : BatteryCharging;
+  const Icon = enabled ? Check : BatteryCharging;
   return (
     <div {...stylex.props(styles.row)}>
       <Icon size={14} aria-hidden="true" />
@@ -130,13 +127,7 @@ export function SessionLimitContinueRow({
             )}
       </span>
       {!enabled && (
-        <Button
-          variant="secondary"
-          size="small"
-          shape="pill"
-          disabled={state === 'pending'}
-          onClick={onEnable}
-        >
+        <Button variant="secondary" size="small" shape="pill" onClick={onEnable}>
           {t('sessions.continuation.failureEnable', 'Enable automatic recovery')}
         </Button>
       )}

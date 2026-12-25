@@ -1,5 +1,6 @@
 import { describe, it, expect } from 'vitest';
 import {
+  FORKED_CONVERSATION_MIME_TYPE,
   buildReplayPromptFromHistory,
   createReplayPromptBuilder,
   type SessionHistoryInput,
@@ -33,6 +34,49 @@ describe('buildReplayPromptFromHistory', () => {
     expect(result.promptText).not.toContain('Second message - should be excluded');
     expect(result.stats.messagesIncluded).toBe(1);
   });
+
+  it.each(['resume', 'agent_switch'] as const)(
+    'points a %s replay to the forked history and ignores other files',
+    (mode) => {
+      const uploaded = {
+        type: 'file' as const,
+        fileId: '0123456789abcdef',
+        fileName: 'Synthetic source.md',
+        mimeType: FORKED_CONVERSATION_MIME_TYPE,
+        sizeBytes: 12,
+        sha256: 'a'.repeat(64),
+        transport: 'r2' as const,
+      };
+      const history: SessionHistoryInput[] = [
+        {
+          id: '1',
+          role: 'user',
+          timestamp: '2024-01-01T00:00:00Z',
+          fileDiff: [],
+          items: [
+            uploaded,
+            { ...uploaded, fileName: 'notes.md', mimeType: 'text/markdown' },
+            {
+              type: 'local_attachment',
+              kind: 'file',
+              machineId: 'machine-1',
+              path: '/tmp/other/Local source.md',
+              fileName: 'Local source.md',
+              mimeType: FORKED_CONVERSATION_MIME_TYPE,
+              sizeBytes: 12,
+            },
+            { type: 'text', text: 'Continue' },
+          ],
+        },
+      ];
+
+      const { promptText } = buildReplayPromptFromHistory({ history, mode });
+
+      expect(promptText).toContain('forked from: .lody/attachments/01234567-Synthetic source.md]');
+      expect(promptText).toContain('forked from: /tmp/other/Local source.md]');
+      expect(promptText).not.toContain('notes.md');
+    }
+  );
 
   it('should exclude the assistant entry owned by the specified user turn', () => {
     const history: SessionHistoryInput[] = [

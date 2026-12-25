@@ -7,6 +7,7 @@ import {
   SquareCheck,
   Trash2,
   Type,
+  ImageOff,
 } from 'lucide-react';
 import {
   useEffect,
@@ -97,7 +98,7 @@ export function TodaySelectionBar(props: {
     const bounds = surface.getBoundingClientRect();
     const top = first.getBoundingClientRect().top - BAR_HEIGHT - BAR_GAP;
     const below = last.getBoundingClientRect().bottom + BAR_GAP;
-    const bullet = first.querySelector('[data-today-bullet]') ?? first;
+    const bullet = first.querySelector('[data-today-bullet], [role="checkbox"]') ?? first;
     const width = ref.current?.offsetWidth ?? 0;
     const left = Math.max(
       bounds.left + 4,
@@ -167,6 +168,14 @@ export function TodaySelectionBar(props: {
         >
           <Copy size={16} />
         </BarButton>
+        {controller.selectionHasImages() ? (
+          <BarButton
+            label={t('today.copy.withoutImages', 'Copy without images')}
+            onClick={() => controller.copySelection({ images: false })}
+          >
+            <ImageOff size={16} />
+          </BarButton>
+        ) : null}
         <BarButton
           label={t('common.delete', 'Delete')}
           shortcut="⌫"

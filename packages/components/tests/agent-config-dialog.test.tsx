@@ -7,6 +7,7 @@ import { mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { toastManager } from '../src/lib/toast';
 import { createRoot, type Root } from 'react-dom/client';
 import { createStore, Provider } from 'jotai';
 import {
@@ -14,6 +15,7 @@ import {
   ACP_CAPABILITY_CACHE_VERSION,
   PROVIDER_SETUP_PROTOCOL_VERSION,
   getAcpCapabilityCacheKey,
+  getMachineRoomId,
   machineFlockKeys,
   serializeMachineFlockKey,
   serializeCustomAcpLaunchSpec,
@@ -33,6 +35,7 @@ import {
   getAllAgentConfigAtom,
 } from '../src/atoms/agents';
 import { userAtom } from '../src/atoms';
+import { machineMetaCacheAtom } from '../src/atoms/doc-meta';
 import { setMachineFlockRowsForMachineAtom } from '../src/atoms/machine-flock';
 import { runtimeAtom, type WorkspaceRuntime } from '../src/atoms/runtime';
 import { currentWorkspaceIdAtom, currentWorkspaceSlugAtom } from '../src/atoms/workspace-context';
@@ -279,7 +282,8 @@ describe('AgentConfigDialog', () => {
     onManagedRuntimeSelected?: ComponentProps<typeof AgentConfigDialog>['onManagedRuntimeSelected'],
     onScanPiExtensions?: ComponentProps<typeof AgentConfigDialog>['onScanPiExtensions'],
     onOpenChange = vi.fn(),
-    existingConfigs?: AgentConfigMeta[]
+    existingConfigs?: AgentConfigMeta[],
+    onReopen?: ComponentProps<typeof AgentConfigDialog>['onReopen']
   ) => {
     await act(async () => {
       root?.render(
@@ -292,6 +296,7 @@ describe('AgentConfigDialog', () => {
               machine={machine}
               existingConfigs={existingConfigs}
               onSubmit={onSubmit}
+              onReopen={onReopen}
               onRefreshCapabilities={onRefreshCapabilities}
               {...(typeof binary === 'function' ? { onCheckBinaryStatus: binary } : binary)}
               onManagedRuntimeSelected={onManagedRuntimeSelected}
@@ -405,7 +410,7 @@ describe('AgentConfigDialog', () => {
       cliType: 'custom',
       agentType: 'custom-stored',
       customAcp: { command: 'fixture-agent' },
-      env: { SERVICE_BASE_URL: 'https://example.com' },
+      env: {},
     };
     const buttonNamed = (label: string) =>
       Array.from(document.querySelectorAll('button')).find(
@@ -497,7 +502,7 @@ describe('AgentConfigDialog', () => {
         {
           kind: 'edit',
           config: customConfig,
-          edit: { revision: 3, keepEnv: ['API_KEY', 'OLD_TOKEN'] },
+          edit: { revision: 3, keepEnv: ['API_KEY', 'OLD_TOKEN', 'SERVICE_BASE_URL'] },
         },
         testedMachine(),
         async (payload) => {
@@ -510,12 +515,89 @@ describe('AgentConfigDialog', () => {
       expect(section.textContent).toContain('3');
       await act(async () => section.click());
       expect(document.body.textContent).toContain('API_KEY');
+      expect(document.body.textContent).toContain('SERVICE_BASE_URL');
+      expect(document.body.textContent).toContain('=••••••');
+      expect(document.body.textContent).toContain('Add or replace');
+      expect(document.body.textContent).not.toContain('example.com');
+      expect(buttonNamed('Copy')).toBeUndefined();
+      expect(buttonNamed('Copy entered variables')).toBeUndefined();
+
+      const storedCode = Array.from(document.querySelectorAll('code')).find(
+        (el) => el.textContent === 'SERVICE_BASE_URL'
+      )!;
+      const envTextArea = Array.from(document.querySelectorAll('textarea')).at(-1)!;
+      expect(envTextArea.value).toBe('');
+      expect(envTextArea.placeholder).toBe('KEY=VALUE');
+      expect(envTextArea.getAttribute('spellcheck')).toBe('false');
+      expect(envTextArea.getAttribute('autocomplete')).toBe('off');
+      const storedClasses = new Set(storedCode.className.split(/\s+/).filter(Boolean));
+      const textareaClasses = envTextArea.className.split(/\s+/).filter(Boolean);
+      const sharedTypographyClasses = textareaClasses.filter((cls) => storedClasses.has(cls));
+      expect(sharedTypographyClasses.length).toBeGreaterThanOrEqual(5);
+
+      await act(async () => buttonNamed('Remove OLD_TOKEN')!.click());
+      expect(document.body.textContent).toContain('OLD_TOKEN');
+      expect(document.body.textContent).toContain('Will be removed');
+      expect(section.textContent).toContain('2');
+
+      await act(async () => buttonNamed('Restore OLD_TOKEN')!.click());
+      expect(document.body.textContent).not.toContain('Will be removed');
+      expect(section.textContent).toContain('3');
+
       await act(async () => buttonNamed('Remove OLD_TOKEN')!.click());
       await act(async () => getPrimaryAction('Save').click());
       expect(saved).toHaveLength(1);
       expect(saved[0]).toMatchObject({
-        env: { SERVICE_BASE_URL: 'https://example.com' },
-        edit: { revision: 3, keepEnv: ['API_KEY'] },
+        env: {},
+        edit: { revision: 3, keepEnv: ['API_KEY', 'SERVICE_BASE_URL'] },
+      });
+    });
+
+    it('lets the owner prepare, undo, or submit a replacement for a stored env value', async () => {
+      const saved: AgentConfigSubmitPayload[] = [];
+      await renderDialog(
+        {
+          kind: 'edit',
+          config: customConfig,
+          edit: { revision: 3, keepEnv: ['API_KEY', 'SERVICE_BASE_URL'] },
+        },
+        testedMachine(),
+        async (payload) => {
+          saved.push(payload);
+        }
+      );
+      const section = Array.from(document.querySelectorAll('button')).find((button) =>
+        button.textContent?.includes('Environment variables')
+      )!;
+      await act(async () => section.click());
+      const envTextArea = Array.from(document.querySelectorAll('textarea')).at(-1)!;
+
+      await act(async () => buttonNamed('Replace API_KEY')!.click());
+      expect(envTextArea.value).toBe('API_KEY=');
+      expect(document.activeElement).toBe(envTextArea);
+      expect(envTextArea.selectionStart).toBe('API_KEY='.length);
+      expect(envTextArea.selectionEnd).toBe('API_KEY='.length);
+      expect(document.body.textContent).toContain('Replacing');
+      expect(section.textContent).toContain('2');
+      expect(buttonNamed('Copy entered variables')).toBeDefined();
+
+      await act(async () => buttonNamed('Undo replacing API_KEY')!.click());
+      expect(envTextArea.value).toBe('');
+      expect(document.body.textContent).not.toContain('Replacing');
+      expect(buttonNamed('Copy entered variables')).toBeUndefined();
+
+      await act(async () => buttonNamed('Replace API_KEY')!.click());
+      await act(async () => {
+        setNativeTextAreaValue(envTextArea, 'API_KEY=sk-new');
+      });
+      expect(document.body.textContent).toContain('Replacing');
+      expect(section.textContent).toContain('2');
+
+      await act(async () => getPrimaryAction('Save').click());
+      expect(saved).toHaveLength(1);
+      expect(saved[0]).toMatchObject({
+        env: { API_KEY: 'sk-new' },
+        edit: { revision: 3, keepEnv: ['API_KEY', 'SERVICE_BASE_URL'] },
       });
     });
 
@@ -541,7 +623,57 @@ describe('AgentConfigDialog', () => {
       ]);
     });
 
-    it('accepts a stored DeepSeek key without asking for it again', async () => {
+    it('closes on save and reopens with the edits when the machine refuses them', async () => {
+      const save = Promise.withResolvers<number>();
+      const onOpenChange = vi.fn();
+      const reopened: AgentConfigDialogMode[] = [];
+      const show = (
+        mode: AgentConfigDialogMode,
+        onSubmit: ComponentProps<typeof AgentConfigDialog>['onSubmit']
+      ) =>
+        renderDialog(
+          mode,
+          testedMachine(),
+          onSubmit,
+          undefined,
+          undefined,
+          undefined,
+          undefined,
+          onOpenChange,
+          undefined,
+          (next) => {
+            reopened.push(next);
+            return true;
+          }
+        );
+      const nameInput = (value: string) =>
+        Array.from(document.querySelectorAll('input')).find((input) => input.value === value);
+      await show(
+        { kind: 'edit', config: customConfig, edit: { revision: 3, keepEnv: [] } },
+        () => save.promise
+      );
+      await act(async () => setNativeInputValue(nameInput('Stored agent')!, 'Renamed'));
+      const addToast = vi.spyOn(toastManager, 'add');
+      await act(async () => getPrimaryAction('Save').click());
+      expect(onOpenChange).toHaveBeenLastCalledWith(false);
+
+      await act(async () => save.reject(new Error('machine offline')));
+      const failure = addToast.mock.lastCall?.[0];
+      addToast.mockRestore();
+      await act(async () => failure?.actionProps?.onClick?.({} as never));
+      const retried: AgentConfigSubmitPayload[] = [];
+      await show(reopened[0]!, async (payload) => {
+        retried.push(payload);
+      });
+      expect(nameInput('Renamed')).toBeTruthy();
+      expect(document.querySelector('[role="alert"]')).not.toBeNull();
+      await act(async () => getPrimaryAction('Save').click());
+      expect(retried.map((payload) => [payload.id, payload.name, payload.edit?.revision])).toEqual([
+        [customConfig.id, 'Renamed', 3],
+      ]);
+    });
+
+    it('accepts a stored DeepSeek key and endpoint without asking for them again', async () => {
       const saved: AgentConfigSubmitPayload[] = [];
       await renderDialog(
         {
@@ -551,9 +683,9 @@ describe('AgentConfigDialog', () => {
             cliType: 'builtin',
             agentType: 'deepseek',
             customAcp: undefined,
-            env: { DEEPSEEK_BASE_URL: 'https://api.deepseek.com/anthropic' },
+            env: {},
           },
-          edit: { revision: 1, keepEnv: ['DEEPSEEK_API_KEY'] },
+          edit: { revision: 1, keepEnv: ['DEEPSEEK_API_KEY', 'DEEPSEEK_BASE_URL'] },
         },
         createMachine('Stored'),
         async (payload) => {
@@ -561,9 +693,45 @@ describe('AgentConfigDialog', () => {
         }
       );
       expect(document.querySelector<HTMLInputElement>('#deepseek-api-key')?.value).toBe('');
-      await act(async () => getPrimaryAction('Save').click());
-      expect(saved[0]?.edit?.keepEnv).toEqual(['DEEPSEEK_API_KEY']);
+      expect(document.body.textContent).toContain('Saved (hidden)');
+      expect(document.querySelector<HTMLInputElement>('#deepseek-endpoint')).toBeNull();
+      expect(document.querySelector('[role="tab"]')).toBeNull();
+      const saveButton = getPrimaryAction('Save');
+      expect(saveButton.disabled).toBe(false);
+      await act(async () => saveButton.click());
+      expect(saved[0]?.edit?.keepEnv).toEqual(['DEEPSEEK_API_KEY', 'DEEPSEEK_BASE_URL']);
       expect(saved[0]?.env).not.toHaveProperty('DEEPSEEK_API_KEY');
+      expect(saved[0]?.env).not.toHaveProperty('DEEPSEEK_BASE_URL');
+
+      // Clicking Change exposes the endpoint mode tabs and lets the owner revert to Keep current.
+      await act(async () => buttonNamed('Change API endpoint')!.click());
+      expect(document.body.textContent).toContain('Replacing saved endpoint');
+      const keepStoredButton = Array.from(document.querySelectorAll('button')).find(
+        (button) => button.textContent?.trim() === 'Keep current'
+      )!;
+      await act(async () => keepStoredButton.click());
+      expect(document.body.textContent).toContain('Saved (hidden)');
+      expect(document.querySelector('[role="tab"]')).toBeNull();
+
+      // Replacing with a new custom URL requires a valid URL and replaces DEEPSEEK_BASE_URL.
+      await act(async () => buttonNamed('Change API endpoint')!.click());
+      await selectTab('Custom endpoint');
+      const endpointInput = document.querySelector<HTMLInputElement>('#deepseek-endpoint');
+      expect(endpointInput?.value).toBe('');
+      expect(endpointInput?.placeholder).toBe('https://example.com');
+      expect(getPrimaryAction('Save').disabled).toBe(true);
+
+      await act(async () => {
+        setNativeInputValue(endpointInput!, 'https://llm.example.com/v1');
+      });
+      expect(getPrimaryAction('Save').disabled).toBe(false);
+      await act(async () => getPrimaryAction('Save').click());
+      expect(saved[1]?.env).toEqual({ DEEPSEEK_BASE_URL: 'https://llm.example.com/v1' });
+
+      // Switching to official replaces DEEPSEEK_BASE_URL with the official endpoint.
+      await selectTab('DeepSeek official');
+      await act(async () => getPrimaryAction('Save').click());
+      expect(saved[2]?.env).toEqual({ DEEPSEEK_BASE_URL: 'https://api.deepseek.com/anthropic' });
     });
   });
 
@@ -1923,6 +2091,110 @@ describe('AgentConfigDialog', () => {
     expect(document.body.textContent).toContain('Claude Code 4.0 is installed');
     expect(document.body.textContent).not.toContain('download failed');
     expect(document.body.textContent).not.toContain('Downloading…');
+  });
+
+  it('shows the sign-in button automatically after downloading Antigravity during creation', async () => {
+    const transfer = Promise.withResolvers<void>();
+    let installed = false;
+    const onSubmit = vi.fn(async (_payload: AgentConfigSubmitPayload) => undefined);
+    const onRefreshCapabilities = vi.fn<RefreshCapabilities>();
+    const machine = createMachine('Fresh workstation', {
+      managedRuntimeUpdates: 1,
+      providerSetup: PROVIDER_SETUP_PROTOCOL_VERSION,
+      acpAuthenticationInteractions: 2,
+    });
+    store.set(machineMetaCacheAtom, { [getMachineRoomId(machine.id)]: machine });
+    await renderDialog(
+      {
+        kind: 'create',
+        initialForm: { name: 'Antigravity', cliType: 'builtin', agentType: 'antigravity' },
+      },
+      machine,
+      onSubmit,
+      {
+        onCheckBinaryStatus: async () =>
+          installed
+            ? { status: 'installed', version: '1.5.29' }
+            : {
+                status: 'not-installed',
+                version: '1.5.29',
+                runtimeUpdate: { targetVersion: '1.5.29', phase: 'available' },
+              },
+        onInstallBinary: async (args) => {
+          if (args.machineId !== machineId || args.agentType !== 'antigravity') {
+            throw new Error('wrong runtime');
+          }
+          await transfer.promise;
+          installed = true;
+        },
+      },
+      onRefreshCapabilities
+    );
+
+    expect(runtimeButton('Download 1.5.29')).toBeDefined();
+    expect(runtimeButton('Sign in with Google')).toBeUndefined();
+
+    await act(async () => runtimeButton('Download 1.5.29')?.click());
+    expect(document.body.textContent).toContain('Downloading…');
+    expect(runtimeButton('Sign in with Google')).toBeUndefined();
+
+    await act(async () => transfer.resolve());
+    expect(document.body.textContent).toContain('Antigravity 1.5.29 is installed');
+    const signInButton = runtimeButton('Sign in with Google');
+    expect(signInButton).toBeDefined();
+    expect(signInButton?.disabled).toBe(false);
+    expect(runtimeButton('Sign in again')).toBeUndefined();
+    expect(document.body.textContent).not.toContain(
+      'Sign in again if this provider stopped accepting your account.'
+    );
+    expect(onSubmit).not.toHaveBeenCalled();
+    expect(onRefreshCapabilities).not.toHaveBeenCalled();
+
+    const input = document.querySelector<HTMLInputElement>('#builtin-runtime-path');
+    if (!input) throw new Error('Expected a runtime path');
+    await act(async () => setNativeInputValue(input, '/fixture/agy'));
+    expect(runtimeButton('Sign in with Google')).toBeUndefined();
+    await act(async () => setNativeInputValue(input, ''));
+    expect(runtimeButton('Sign in with Google')).toBeDefined();
+  });
+
+  it('keeps builtin sign-in hidden on create for env-authenticated Claude and Pi even when installed', async () => {
+    await renderDialog(
+      {
+        kind: 'create',
+        initialForm: {
+          name: 'Claude API',
+          cliType: 'builtin',
+          agentType: 'claude',
+          env: { ANTHROPIC_API_KEY: 'sk-ant-fixture' },
+        },
+      },
+      createMachine('Ready workstation', {
+        managedRuntimeUpdates: 1,
+        acpAuthenticationInteractions: 2,
+      }),
+      undefined,
+      vi.fn(async () => ({ status: 'installed' as const, version: '2.1.0' }))
+    );
+    expect(runtimeButton('Sign in with Claude')).toBeUndefined();
+
+    await renderDialog(
+      {
+        kind: 'create',
+        initialForm: { name: 'Pi', cliType: 'builtin', agentType: 'pi' },
+      },
+      createMachine('Ready workstation', {
+        managedRuntimeUpdates: 1,
+        acpAuthenticationInteractions: 2,
+      }),
+      undefined,
+      vi.fn(async () => ({ status: 'installed' as const, version: '1.0.0' }))
+    );
+    expect(
+      Array.from(document.body.querySelectorAll('button')).find((button) =>
+        button.textContent?.includes('Sign in')
+      )
+    ).toBeUndefined();
   });
 
   it('persists a managed builtin setup without waiting for its runtime download', async () => {

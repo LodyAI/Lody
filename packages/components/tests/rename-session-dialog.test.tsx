@@ -5,6 +5,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import type { SessionId } from '@lody/shared';
 
 import { RenameSessionDialogView } from '../src/components/sessions/rename-session-dialog';
+import { resolveSessionAiTitleAction } from '../src/lib/session-ai-title';
 import { initI18n } from '../src/i18n';
 
 (
@@ -108,7 +109,8 @@ describe('RenameSessionDialogView', () => {
   });
 
   it('focuses the title and ignores Enter while the IME is composing', async () => {
-    const onRename = vi.fn();
+    // The write never answers: the dialog must not wait for it.
+    const onRename = vi.fn(() => new Promise<void>(() => {}));
     const onClose = vi.fn();
 
     await act(async () => {
@@ -329,5 +331,77 @@ describe('RenameSessionDialogView', () => {
     expect(document.body.querySelector<HTMLTextAreaElement>('textarea')?.value).toBe(
       'Second session draft'
     );
+  });
+
+  it('resolves shared AI title availability across presence, archived, capability, and RPC failure cases', async () => {
+    const t = ((_key: string, fallback?: string) =>
+      fallback ?? _key) as unknown as import('i18next').TFunction;
+    const machineId = 'machine-1' as import('@lody/shared').MachineId;
+    const runtime = {
+      accountId: 'user-1',
+      requestSessionGenerateTitle: vi.fn(),
+    };
+
+    expect(
+      resolveSessionAiTitleAction({
+        runtime,
+        machineId,
+        machineMeta: null,
+        machineOnlineStatus: 'unknown',
+        fallbackUserId: undefined,
+        t,
+      })?.status
+    ).toBe('available');
+
+    expect(
+      resolveSessionAiTitleAction({
+        runtime,
+        machineId,
+        machineMeta: null,
+        machineOnlineStatus: 'offline',
+        fallbackUserId: undefined,
+        t,
+      })
+    ).toEqual({ status: 'unavailable', reason: 'Machine is offline.' });
+
+    expect(
+      resolveSessionAiTitleAction({
+        runtime,
+        machineId,
+        machineMeta: { protocolCapabilities: { sessionTitleRegeneration: false } } as never,
+        machineOnlineStatus: 'online',
+        fallbackUserId: undefined,
+        t,
+      })
+    ).toEqual({ status: 'unavailable', reason: 'Update Lody on this machine to generate titles.' });
+
+    expect(
+      resolveSessionAiTitleAction({
+        runtime,
+        machineId,
+        machineMeta: null,
+        machineOnlineStatus: 'online',
+        fallbackUserId: undefined,
+        isArchived: true,
+        t,
+      })?.status
+    ).toBe('unavailable');
+
+    runtime.requestSessionGenerateTitle.mockResolvedValueOnce({
+      success: true,
+      title: '  Clean\nTitle  ',
+    });
+    const available = resolveSessionAiTitleAction({
+      runtime,
+      machineId,
+      machineMeta: null,
+      machineOnlineStatus: 'online',
+      fallbackUserId: undefined,
+      t,
+    });
+    expect(available?.status).toBe('available');
+    if (available?.status === 'available') {
+      await expect(available.onGenerate('sess-1' as SessionId)).resolves.toBe('Clean Title');
+    }
   });
 });

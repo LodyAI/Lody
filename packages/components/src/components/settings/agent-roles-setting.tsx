@@ -1,5 +1,6 @@
 import { useEffect, useMemo, useRef, useState } from 'react';
 import * as stylex from '@stylexjs/stylex';
+import { runConfirmedAction } from '@/lib/run-confirmed-action';
 import { useAtom, useAtomValue } from 'jotai';
 import { Plus, Trash2 } from 'lucide-react';
 import { Spinner } from '@lody/ui/spinner';
@@ -29,7 +30,7 @@ import {
   buildAcpSelectorOptions,
   type AcpSelectorOptions,
 } from '@/components/shared/acp-selector-options';
-import { localizeBuiltinGrokSelectorOptions } from '@/lib/grok-acp-selector-i18n';
+import { localizeAcpSelectorOptions } from '@/lib/acp-selector-i18n';
 import { AgentIcon } from '@/components/icons/agent-icon';
 import { buildAgentRoleRunConfigSummary, createAgentRoleFormValue } from '@/lib/agent-role-form';
 import { AGENT_ROLE_UNAVAILABLE_REASON_KEYS } from '@/lib/composer-agent-roles';
@@ -77,7 +78,6 @@ export function AgentRolesSetting() {
 
   const [editor, setEditor] = useState<AgentRoleEditorState | null>(null);
   const [pendingRemoval, setPendingRemoval] = useState<AgentRole | null>(null);
-  const [removing, setRemoving] = useState(false);
 
   // One list of Roles, by name. A Role may run on several machines, so the
   // machine is a fact each row states rather than what the list is grouped by.
@@ -107,10 +107,7 @@ export function AgentRolesSetting() {
           availability: resolve(bound),
           runConfig: target.runConfig,
           agentConfig,
-          selectorOptions:
-            agentConfig?.cliType === 'builtin' && agentConfig.agentType.toLowerCase() === 'grok'
-              ? localizeBuiltinGrokSelectorOptions(options, t)
-              : options,
+          selectorOptions: localizeAcpSelectorOptions(options, t, agentConfig),
         };
       });
       const allMachines =
@@ -188,17 +185,13 @@ export function AgentRolesSetting() {
     }
   });
 
-  const confirmRemoval = async () => {
+  const confirmRemoval = () => {
     if (!pendingRemoval) return;
-    setRemoving(true);
-    try {
-      await remove(pendingRemoval.id);
-    } catch (cause) {
-      console.error('Failed to delete agent role', cause);
-    } finally {
-      setRemoving(false);
-      setPendingRemoval(null);
-    }
+    const role = pendingRemoval;
+    setPendingRemoval(null);
+    void runConfirmedAction(t, () => remove(role.id), {
+      failureTitle: t('common.removeNamedFailed', { name: role.name }),
+    });
   };
 
   const addLabel = t('settings.agentRoles.add');
@@ -267,7 +260,7 @@ export function AgentRolesSetting() {
       <AlertDialog.Root
         open={pendingRemoval !== null}
         onOpenChange={(open) => {
-          if (!open && !removing) setPendingRemoval(null);
+          if (!open) setPendingRemoval(null);
         }}
       >
         <AlertDialog.Content>
@@ -278,15 +271,8 @@ export function AgentRolesSetting() {
             </AlertDialog.Description>
           </AlertDialog.Header>
           <AlertDialog.Footer>
-            <AlertDialog.Cancel disabled={removing}>{t('common.cancel')}</AlertDialog.Cancel>
-            <Button
-              disabled={removing}
-              variant="destructive"
-              onClick={() => {
-                void confirmRemoval();
-              }}
-            >
-              {removing ? <Spinner size="small" /> : null}
+            <AlertDialog.Cancel>{t('common.cancel')}</AlertDialog.Cancel>
+            <Button variant="destructive" onClick={confirmRemoval}>
               {t('common.remove')}
             </Button>
           </AlertDialog.Footer>

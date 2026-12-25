@@ -105,6 +105,10 @@ jobs:
       npm_config_msvs_version: ${{ matrix.target == 'win' && '2022' || '' }}
       LODY_PLATFORM: cloud
       VITE_LODY_PLATFORM: cloud
+      LODY_REQUIRE_RUST_CLI: '1'
+      CARGO_TERM_COLOR: always
+      CARGO_NET_GIT_FETCH_WITH_CLI: 'true'
+      GIT_TERMINAL_PROMPT: '0'
     steps:
       - name: Checkout
         uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
@@ -174,6 +178,63 @@ jobs:
           bun-version: 1.4.4
       - name: Install dependencies
         run: corepack pnpm install --frozen-lockfile --prefer-offline
+      - name: Check loro-dev App credential availability
+        id: loro-app-creds
+        env:
+          APP_ID: ${{ vars.PRIVATE_SOURCE_APP_ID }}
+          PRIVATE_KEY: ${{ secrets.PRIVATE_SOURCE_APP_PRIVATE_KEY }}
+        shell: bash
+        run: |
+          echo "LODY_RUST_CLI_STAGE_DIR=${RUNNER_TEMP}/lody-rust-cli" >> "$GITHUB_ENV"
+          if [ -n "$APP_ID" ] && [ -n "$PRIVATE_KEY" ]; then
+            echo "ready=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "ready=false" >> "$GITHUB_OUTPUT"
+          fi
+      - name: Mint read-only token for loro-dev git dependencies
+        id: loro-app-token
+        if: steps.loro-app-creds.outputs.ready == 'true'
+        continue-on-error: true
+        uses: actions/create-github-app-token@fee1f7d63c2ff003460e3d139729b119787bc349 # v2
+        with:
+          app-id: ${{ vars.PRIVATE_SOURCE_APP_ID }}
+          private-key: ${{ secrets.PRIVATE_SOURCE_APP_PRIVATE_KEY }}
+          owner: loro-dev
+          permission-contents: read
+      - name: Configure git credentials for loro-dev repositories
+        env:
+          LORO_GIT_TOKEN: ${{ steps.loro-app-token.outputs.token || secrets.LORO_REPO_TOKEN }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          if [ -n "$LORO_GIT_TOKEN" ]; then
+            git config --global "url.https://x-access-token:${LORO_GIT_TOKEN}@github.com/loro-dev/.insteadOf" "https://github.com/loro-dev/"
+          fi
+      - name: Set up Rust
+        shell: bash
+        run: |
+          set -euo pipefail
+          rustup toolchain install stable --profile minimal
+          rustup default stable
+          rustc --version
+          cargo --version
+      - name: Install glibc 2.28 Linux Rust toolchain
+        if: startsWith(matrix.target, 'linux')
+        shell: bash
+        run: |
+          set -euo pipefail
+          python3 -m venv "$RUNNER_TEMP/zig-toolchain"
+          "$RUNNER_TEMP/zig-toolchain/bin/pip" install --require-hashes -r apps/electron/scripts/linux-zig-toolchain.txt
+          echo "$RUNNER_TEMP/zig-toolchain/bin" >> "$GITHUB_PATH"
+      - name: Build and stage Rust lody CLI (--features connected)
+        shell: bash
+        run: |
+          set -euo pipefail
+          rm -rf -- "${LODY_RUST_CLI_STAGE_DIR}"
+          node apps/electron/scripts/rust-cli-packaging.mjs build-stage \
+            --target "${{ matrix.target }}" \
+            --build-script "${{ matrix.build_script }}" \
+            --stage-dir "${LODY_RUST_CLI_STAGE_DIR}"
       - name: Prepare macOS signing and notarization credentials
         if: matrix.target == 'mac'
         shell: bash
@@ -245,6 +306,37 @@ jobs:
         if: matrix.target == 'mac' && github.ref_name == 'release'
         shell: bash
         run: bash .github/scripts/verify-macos-passkey-archive.sh
+      - name: Verify signed macOS embedded Rust CLI
+        if: matrix.target == 'mac'
+        shell: bash
+        run: |
+          set -euo pipefail
+          found=0
+          while IFS= read -r -d '' app; do
+            found=1
+            lody_bin="${app}/Contents/Resources/app.asar.unpacked/resources/cli/lody"
+            if [[ ! -x "${lody_bin}" ]]; then
+              echo "::error::Missing or non-executable embedded Rust CLI binary at ${lody_bin}"
+              exit 1
+            fi
+            codesign --verify --strict --verbose=2 "${lody_bin}"
+            codesign_info="$(codesign -dvv "${lody_bin}" 2>&1)"
+            if ! grep -qE 'flags=.*runtime' <<< "${codesign_info}"; then
+              echo "::error::Embedded Rust CLI missing hardened runtime signature: ${lody_bin}"
+              echo "${codesign_info}"
+              exit 1
+            fi
+            if ! grep -q 'Authority=Developer ID Application:' <<< "${codesign_info}"; then
+              echo "::error::Embedded Rust CLI missing Developer ID signature: ${lody_bin}"
+              echo "${codesign_info}"
+              exit 1
+            fi
+            codesign --verify --deep --strict -R='anchor apple generic' "${app}"
+          done < <(find apps/electron/dist -maxdepth 2 -type d -name '*.app' -print0)
+          if [[ "${found}" -eq 0 ]]; then
+            echo "::error::No packaged .app bundle found under apps/electron/dist to verify Rust CLI codesign"
+            exit 1
+          fi
       - name: Generate signed Sparkle appcast and deltas (staging)
         if: matrix.target == 'mac' && github.ref_name != 'release'
         uses: ./.github/actions/generate-sparkle-appcast
@@ -358,6 +450,13 @@ jobs:
             "${RUNNER_TEMP}/AuthKey_${APPLE_API_KEY_ID}.p8" \
             "${RUNNER_TEMP}/macos-passkey.provisionprofile" \
             "${RUNNER_TEMP}/macos-passkey.provisionprofile.plist"
+      - name: Clean up git credential rewrite
+        if: always()
+        shell: bash
+        run: |
+          while IFS= read -r key; do
+            [ -n "$key" ] && git config --global --unset-all "$key" || true
+          done < <(git config --global --name-only --get-regexp '^url\..*github\.com/loro-dev/\.insteadOf$' || true)
     needs:
       - validate-target
   upload-electron-to-r2:
@@ -378,6 +477,10 @@ jobs:
         }}
       LODY_PLATFORM: cloud
       VITE_LODY_PLATFORM: cloud
+      LODY_REQUIRE_RUST_CLI: '1'
+      CARGO_TERM_COLOR: always
+      CARGO_NET_GIT_FETCH_WITH_CLI: 'true'
+      GIT_TERMINAL_PROMPT: '0'
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
@@ -487,93 +590,7 @@ jobs:
           AWS_ACCESS_KEY_ID: ${{ secrets.R2_ACCESS_KEY_ID }}
           AWS_SECRET_ACCESS_KEY: ${{ secrets.R2_SECRET_ACCESS_KEY }}
         shell: bash
-        run: |
-          set -euo pipefail
-
-          endpoint_url="https://${R2_ACCOUNT_ID}.r2.cloudflarestorage.com"
-          prefix="${R2_ELECTRON_UPDATE_PREFIX#/}"
-          prefix="${prefix%/}"
-
-          metadata_file=""
-          for f in electron-release-assets/latest-mac.yml \
-                   electron-release-assets/latest.yml \
-                   electron-release-assets/next-mac.yml \
-                   electron-release-assets/next.yml; do
-            if [[ -f "$f" ]]; then
-              metadata_file="$f"
-              break
-            fi
-          done
-
-          if [[ -z "$metadata_file" ]]; then
-            echo "No metadata file found - skipping download aliases"
-            exit 0
-          fi
-
-          version=$(grep '^version:' "$metadata_file" | head -1 | sed 's/^version: *//')
-          release_date=$(grep '^releaseDate:' "$metadata_file" | head -1 \
-            | sed "s/^releaseDate: *//" | sed "s/^'//" | sed "s/'$//")
-
-          echo "Creating download aliases for v${version} (${release_date})"
-
-          mkdir -p download-aliases
-
-          shopt -s nullglob
-          downloads_json=""
-          for file in electron-release-assets/Lody-*.{dmg,exe,AppImage,deb,snap}; do
-            filename=$(basename "$file")
-            alias_name="${filename/Lody-${version}-/Lody-latest-}"
-            cp "$file" "download-aliases/${alias_name}"
-            if [[ "$alias_name" != "$filename" ]]; then
-              if [[ -n "$downloads_json" ]]; then
-                downloads_json+=","
-              fi
-              downloads_json+="\"${alias_name}\":\"${filename}\""
-            fi
-          done
-
-          files_json="["
-          first=true
-          for f in download-aliases/Lody-*; do
-            fname=$(basename "$f")
-            if [[ "$first" == "true" ]]; then
-              first=false
-            else
-              files_json+=","
-            fi
-            files_json+="\"${fname}\""
-          done
-          files_json+="]"
-
-          cat > download-aliases/version.json <<VEOF
-          {
-            "version": "${version}",
-            "releaseDate": "${release_date}",
-            "files": ${files_json},
-            "downloads": {${downloads_json}}
-          }
-          VEOF
-
-          echo "Download aliases:"
-          ls -la download-aliases/
-
-          for file in download-aliases/*; do
-            filename=$(basename "$file")
-            if [[ -n "${prefix}" ]]; then
-              object_key="${prefix}/${filename}"
-            else
-              object_key="${filename}"
-            fi
-            extra_args=()
-            if [[ "$filename" == "version.json" ]]; then
-              extra_args=(--content-type application/json)
-            fi
-            aws s3 cp "$file" "s3://${R2_BUCKET}/${object_key}" \
-              --endpoint-url "${endpoint_url}" \
-              --no-progress \
-              --cache-control "no-cache" \
-              "${extra_args[@]}"
-          done
+        run: bash .github/scripts/upload-electron-download-aliases.sh
   attach-electron-release:
     needs:
       - validate-target

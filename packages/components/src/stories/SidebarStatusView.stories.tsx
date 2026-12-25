@@ -5,7 +5,7 @@ import type { Meta, StoryObj } from '@storybook/react';
 import { useState } from 'react';
 import type { PinSection } from '@lody/shared';
 import { LoroSidebar } from '@/components/loro-sidebar';
-import { SidebarIdleSessionsContext } from '@/components/sidebar-row-shared';
+import { SidebarIdleSessionsSync } from '@/components/sidebar-row-shared';
 import { isSidebarBucketCollapsed } from '@/lib/sidebar-status-group';
 import type {
   SidebarUpdatedBucketKey,
@@ -32,6 +32,7 @@ type DemoSession = {
   snoozedUntil?: number;
   settledAt?: number;
   focusRestoredAt?: number;
+  openedByRowSessionId?: string;
   prStatus?: 'open' | 'draft' | 'merged' | 'closed';
   prCiState?: 's' | 'f' | 'p';
   prUrl?: string;
@@ -158,6 +159,28 @@ const INITIAL_SESSIONS: DemoSession[] = [
   },
 ];
 
+/** An orchestrator with sub-conversations: they follow it wherever it is moved. */
+const SUB_CONVERSATION_SESSIONS: DemoSession[] = [
+  ...INITIAL_SESSIONS,
+  ...(
+    [
+      ['child-tests', 'Add sidebar regression tests', {}],
+      ['child-docs', 'Update the sidebar docs', {}],
+      ['child-done', 'Survey how other apps nest rows', { settledAt: NOW - 60_000 }],
+    ] as const
+  ).map(([id, title, fields]) => ({
+    ...INITIAL_SESSIONS.find((session) => session.id === 'focus-1')!,
+    id,
+    title,
+    orderKey: undefined,
+    isWorking: false,
+    hasUnreadMessages: false,
+    latestMessageAt: NOW - 5 * 60_000,
+    openedByRowSessionId: 'focus-1',
+    ...fields,
+  })),
+];
+
 const toItem = (session: DemoSession): SidebarUpdatedItem => ({
   id: session.id,
   kind: 'github',
@@ -173,6 +196,7 @@ const toItem = (session: DemoSession): SidebarUpdatedItem => ({
   hasUnreadMessages: session.hasUnreadMessages,
   snoozedUntil: session.snoozedUntil ?? null,
   settledAt: session.settledAt ?? null,
+  openedByRowSessionId: session.openedByRowSessionId ?? null,
   focusRestoredAt: session.focusRestoredAt ?? null,
   prStatus: session.prStatus,
   prCiState: session.prCiState,
@@ -181,10 +205,12 @@ const toItem = (session: DemoSession): SidebarUpdatedItem => ({
 
 function StatusViewPlayground({
   initialCollapsedBuckets = {},
+  initialSessions = INITIAL_SESSIONS,
 }: {
+  initialSessions?: DemoSession[];
   initialCollapsedBuckets?: Partial<Record<SidebarUpdatedBucketKey, boolean>>;
 }) {
-  const state = useStatusViewStoryState(INITIAL_SESSIONS, INITIAL_PIN_SECTIONS, toItem);
+  const state = useStatusViewStoryState(initialSessions, INITIAL_PIN_SECTIONS, toItem);
   const { conversations: sessions, setConversations: setSessions } = state;
   const [selectedId, setSelectedId] = useState<string>('focus-1');
   const [pinnedCollapsed, setPinnedCollapsed] = useState(false);
@@ -196,49 +222,48 @@ function StatusViewPlayground({
 
   return (
     <div {...stylex.props(themeStyles.row)}>
-      <SidebarIdleSessionsContext.Provider value={state.idleSessionIds}>
-        <LoroSidebar
-          workspaceName="Lody"
-          userEmail="alex@lody.ai"
-          workspaces={[{ id: 'ws-1', name: 'Lody' }]}
-          currentWorkspaceId="ws-1"
-          organizeMode="status"
-          showUpdatedProjectNames
-          pinnedSections={state.pinnedSections}
-          pinnedSectionCollapsed={pinnedCollapsed}
-          onTogglePinnedSection={() => setPinnedCollapsed((prev) => !prev)}
-          collapsedPinSectionIds={collapsedPinSectionIds}
-          onTogglePinSection={(id) =>
-            setCollapsedPinSectionIds((prev) => ({ ...prev, [id]: !prev[id] }))
-          }
-          pinSectionActions={state.pinSectionActions}
-          updatedItems={state.updatedItems}
-          statusTiers={state.statusTiers}
-          updatedSelectedItemId={selectedId}
-          updatedBucketsCollapsed={collapsedBuckets}
-          onToggleUpdatedBucket={(key) =>
-            setCollapsedBuckets((prev) => ({
-              ...prev,
-              [key]: !isSidebarBucketCollapsed(key, prev),
-            }))
-          }
-          onSelectUpdatedItem={(id) => setSelectedId(id)}
-          onToggleUpdatedItemPinned={state.togglePin}
-          onSnoozeUpdatedItem={state.snooze}
-          onSettleUpdatedItem={state.settle}
-          onMoveUpdatedItemToFocus={state.moveToFocus}
-          onDropFocusItem={state.onDropFocusItem}
-          onRenameUpdatedItem={(id, nextTitle) =>
-            setSessions((prev) => prev.map((s) => (s.id === id ? { ...s, title: nextTitle } : s)))
-          }
-          onArchiveUpdatedItem={(id) => setSessions((prev) => prev.filter((s) => s.id !== id))}
-          onMarkUpdatedItemUnread={(id) =>
-            setSessions((prev) =>
-              prev.map((s) => (s.id === id ? { ...s, hasUnreadMessages: true } : s))
-            )
-          }
-        />
-      </SidebarIdleSessionsContext.Provider>
+      <SidebarIdleSessionsSync idleSessionIds={state.idleSessionIds} />
+      <LoroSidebar
+        workspaceName="Lody"
+        userEmail="alex@lody.ai"
+        workspaces={[{ id: 'ws-1', name: 'Lody' }]}
+        currentWorkspaceId="ws-1"
+        organizeMode="status"
+        showUpdatedProjectNames
+        pinnedSections={state.pinnedSections}
+        pinnedSectionCollapsed={pinnedCollapsed}
+        onTogglePinnedSection={() => setPinnedCollapsed((prev) => !prev)}
+        collapsedPinSectionIds={collapsedPinSectionIds}
+        onTogglePinSection={(id) =>
+          setCollapsedPinSectionIds((prev) => ({ ...prev, [id]: !prev[id] }))
+        }
+        pinSectionActions={state.pinSectionActions}
+        updatedItems={state.updatedItems}
+        statusTiers={state.statusTiers}
+        updatedSelectedItemId={selectedId}
+        updatedBucketsCollapsed={collapsedBuckets}
+        onToggleUpdatedBucket={(key) =>
+          setCollapsedBuckets((prev) => ({
+            ...prev,
+            [key]: !isSidebarBucketCollapsed(key, prev),
+          }))
+        }
+        onSelectUpdatedItem={(id) => setSelectedId(id)}
+        onToggleUpdatedItemPinned={state.togglePin}
+        onSnoozeUpdatedItem={state.snooze}
+        onSettleUpdatedItem={state.settle}
+        onMoveUpdatedItemToFocus={state.moveToFocus}
+        onDropFocusItem={state.onDropFocusItem}
+        onRenameUpdatedItem={(id, nextTitle) =>
+          setSessions((prev) => prev.map((s) => (s.id === id ? { ...s, title: nextTitle } : s)))
+        }
+        onArchiveUpdatedItem={(id) => setSessions((prev) => prev.filter((s) => s.id !== id))}
+        onMarkUpdatedItemUnread={(id) =>
+          setSessions((prev) =>
+            prev.map((s) => (s.id === id ? { ...s, hasUnreadMessages: true } : s))
+          )
+        }
+      />
 
       <div {...stylex.props(previewStyles.column)}>
         <div {...stylex.props(themeStyles.copy)}>
@@ -287,6 +312,14 @@ export const ExpandedLaterAndSettled: Story = {
       later: false,
       settled: false,
     },
+  },
+};
+
+/** Sub-conversations nest under their parent and move with it; a settled one stays in Settled. */
+export const SubConversations: Story = {
+  args: {
+    initialSessions: SUB_CONVERSATION_SESSIONS,
+    initialCollapsedBuckets: { later: false, settled: false },
   },
 };
 

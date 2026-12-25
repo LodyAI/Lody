@@ -4,7 +4,18 @@ import {
   CURRENT_MACHINE_PROTOCOL_CAPABILITIES,
   MACHINE_PROTOCOL_CAPABILITIES,
   MANAGED_CLOUD_SCHEDULES_PROTOCOL_VERSION,
+  MEMORY_PROVIDERS_PROTOCOL_VERSION,
+  MEMORY_REPOS_PROTOCOL_VERSION,
+  machineSupportsCodeCollabV3Feature,
+  machineSupportsCodeCollabV3LocalBinary,
+  machineSupportsCodeCollabV3LocalBrowse,
+  machineSupportsCodeCollabV3LocalDiff,
+  machineSupportsCodeCollabV3LocalDiffList,
+  machineSupportsCodeCollabV3LocalFiles,
+  machineSupportsCodeCollabV3LocalSave,
+  machineSupportsFreshMemoryRead,
   machineSupportsManagedCloudSchedules,
+  machineSupportsMemoryRepos,
   machineSupportsSchedulesProtocol,
   negotiatedAcpCapabilitiesRefreshForce,
   negotiatedAcpModelOptionsRead,
@@ -134,5 +145,136 @@ describe('managed cloud schedules protocol capability', () => {
     expect(machineSupportsSchedulesProtocol(preUpgradeDaemon)).toBe(true);
     expect(machineSupportsManagedCloudSchedules(preUpgradeDaemon)).toBe(false);
     expect(machineSupportsManagedCloudSchedules(undefined)).toBe(false);
+  });
+});
+
+describe('memory repo protocol capability', () => {
+  it('advertises memoryProviders v5 while keeping fresh-read gating at v4', () => {
+    expect(MEMORY_PROVIDERS_PROTOCOL_VERSION).toBe(5);
+    expect(MEMORY_REPOS_PROTOCOL_VERSION).toBe(5);
+    expect(
+      CURRENT_MACHINE_PROTOCOL_CAPABILITIES[MACHINE_PROTOCOL_CAPABILITIES.memoryProviders]
+    ).toBe(5);
+    expect(machineSupportsFreshMemoryRead({ protocolCapabilities: { memoryProviders: 3 } })).toBe(
+      false
+    );
+    expect(machineSupportsFreshMemoryRead({ protocolCapabilities: { memoryProviders: 4 } })).toBe(
+      true
+    );
+    expect(machineSupportsMemoryRepos({ protocolCapabilities: { memoryProviders: 4 } })).toBe(
+      false
+    );
+    expect(machineSupportsMemoryRepos({ protocolCapabilities: { memoryProviders: 5 } })).toBe(true);
+    expect(machineSupportsMemoryRepos(undefined)).toBe(false);
+  });
+});
+
+describe('Code Collab v3 local capability keys', () => {
+  it('omits Rust-only v3 capabilities from TS CURRENT_MACHINE_PROTOCOL_CAPABILITIES and matches exact v1', () => {
+    expect(
+      CURRENT_MACHINE_PROTOCOL_CAPABILITIES[MACHINE_PROTOCOL_CAPABILITIES.codeCollabV3LocalBrowse]
+    ).toBeUndefined();
+    expect(
+      CURRENT_MACHINE_PROTOCOL_CAPABILITIES[MACHINE_PROTOCOL_CAPABILITIES.codeCollabV3LocalDiffList]
+    ).toBeUndefined();
+
+    expect(
+      machineSupportsCodeCollabV3LocalBrowse({
+        protocolCapabilities: { codeCollabV3LocalBrowse: 1, unknownFutureKey: 99 },
+      })
+    ).toBe(true);
+    expect(
+      machineSupportsCodeCollabV3LocalBrowse({
+        protocolCapabilities: { codeCollabV3LocalBrowse: 2 },
+      })
+    ).toBe(false);
+    expect(
+      machineSupportsCodeCollabV3LocalDiffList({
+        protocolCapabilities: { codeCollabV3LocalDiffList: 1 },
+      })
+    ).toBe(true);
+    expect(
+      machineSupportsCodeCollabV3LocalDiffList({
+        protocolCapabilities: { codeCollabV3LocalDiffList: 0 },
+      })
+    ).toBe(false);
+
+    const allV3Keys = [
+      MACHINE_PROTOCOL_CAPABILITIES.codeCollabV3LocalBrowse,
+      MACHINE_PROTOCOL_CAPABILITIES.codeCollabV3LocalDiffList,
+      MACHINE_PROTOCOL_CAPABILITIES.codeCollabV3LocalFiles,
+      MACHINE_PROTOCOL_CAPABILITIES.codeCollabV3LocalDiff,
+      MACHINE_PROTOCOL_CAPABILITIES.codeCollabV3LocalSave,
+      MACHINE_PROTOCOL_CAPABILITIES.codeCollabV3LocalBinary,
+      MACHINE_PROTOCOL_CAPABILITIES.codeCollabV3StreamsBrowse,
+      MACHINE_PROTOCOL_CAPABILITIES.codeCollabV3StreamsDiffList,
+      MACHINE_PROTOCOL_CAPABILITIES.codeCollabV3StreamsFiles,
+      MACHINE_PROTOCOL_CAPABILITIES.codeCollabV3StreamsDiff,
+      MACHINE_PROTOCOL_CAPABILITIES.codeCollabV3StreamsSave,
+      MACHINE_PROTOCOL_CAPABILITIES.codeCollabV3E2eeBrowse,
+      MACHINE_PROTOCOL_CAPABILITIES.codeCollabV3E2eeDiffList,
+      MACHINE_PROTOCOL_CAPABILITIES.codeCollabV3E2eeFiles,
+      MACHINE_PROTOCOL_CAPABILITIES.codeCollabV3E2eeDiff,
+      MACHINE_PROTOCOL_CAPABILITIES.codeCollabV3E2eeSave,
+    ];
+    for (const key of allV3Keys) {
+      expect(CURRENT_MACHINE_PROTOCOL_CAPABILITIES[key]).toBeUndefined();
+    }
+
+    expect(
+      machineSupportsCodeCollabV3LocalBrowse({
+        protocolCapabilities: { codeCollabV3LocalFiles: 1 },
+      })
+    ).toBe(true);
+    expect(
+      machineSupportsCodeCollabV3LocalFiles({
+        protocolCapabilities: { codeCollabV3LocalBrowse: 1 },
+      })
+    ).toBe(false);
+    expect(
+      machineSupportsCodeCollabV3LocalDiffList({
+        protocolCapabilities: { codeCollabV3LocalDiff: 1 },
+      })
+    ).toBe(true);
+    expect(
+      machineSupportsCodeCollabV3LocalDiff({
+        protocolCapabilities: { codeCollabV3LocalDiffList: 1 },
+      })
+    ).toBe(false);
+    expect(
+      machineSupportsCodeCollabV3LocalSave({ protocolCapabilities: { codeCollabV3LocalSave: 1 } })
+    ).toBe(false);
+    expect(
+      machineSupportsCodeCollabV3LocalSave({
+        protocolCapabilities: { codeCollabV3LocalFiles: 1, codeCollabV3LocalSave: 1 },
+      })
+    ).toBe(true);
+    expect(
+      machineSupportsCodeCollabV3LocalBinary({
+        protocolCapabilities: { codeCollabV3LocalBinary: 1 },
+      })
+    ).toBe(true);
+
+    expect(
+      machineSupportsCodeCollabV3Feature(
+        { protocolCapabilities: { codeCollabV3StreamsFiles: 1, codeCollabV3StreamsSave: 1 } },
+        'streams',
+        'save'
+      )
+    ).toBe(true);
+    expect(
+      machineSupportsCodeCollabV3Feature(
+        { protocolCapabilities: { codeCollabV3StreamsFiles: 1, codeCollabV3StreamsSave: 1 } },
+        'e2ee',
+        'save'
+      )
+    ).toBe(false);
+    expect(
+      machineSupportsCodeCollabV3Feature(
+        { protocolCapabilities: { codeCollabV3E2eeDiff: 1 } },
+        'e2ee',
+        'diffList'
+      )
+    ).toBe(true);
   });
 });

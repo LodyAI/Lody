@@ -48,7 +48,7 @@ is removed and has no fallback; the layout is documented in
   long-poll fallback and its diagnostics.
 - `src/machine-rpc-server.ts` — CLI-side request loop and dispatch to machine/session
   handlers.
-- `README.md` — package smoke-test notes.
+- `README.md` — package front page: Code Collab v3, encrypted dispatch, deadlines and tests.
 
 ## Request scheduling
 
@@ -147,6 +147,40 @@ the existing identity, membership and metadata guards. Plain acceptance and guid
 application keep their separate contracts. See the
 [owner protocol](../../apps/cli/src/session/README.md#immutable-input-acceptance).
 
+## Ordinary session control
+
+For a Rust host with `verifiedSessionControl: 1`, the CLI sends an ordinary
+`session/cancel`, `session/steer` or `session/withdraw-input` envelope with
+`params = { intent, requestToken }`. The intent is the exact UTF-8 JSON of the
+original envelope, including its parameters. The CLI obtains the existing
+session edit proof for that request ID and SHA-256 of the UTF-8 domain
+`lody.session-control.v1`, one zero byte, then the intent bytes. Only the
+short-lived proof travels over Streams. A proxy would change the signed ID.
+
+For Electron Stop and Steer, main resolves the account and local machine.
+It sends a typed command over authenticated local IPC with
+`verifiedSessionControl: true`. The Node daemon checks workspace access,
+machine capability and ownership, then uses the CLI sender above. Older
+daemons reject the extra field. With the local agent disabled or unavailable,
+the desktop cannot obtain this proof. Never retry a failed handoff unsigned.
+Withdraw remains an invoking-session operation. The desktop has no verified
+invoking Session for a human input.
+
+The Rust receiver checks envelope equality, uses local target metadata for
+`verify-edit`, and requires the verified CLI issuer and requester to match
+the host account and session owner. Withdrawal also binds the invoking
+session to the source machine and checks authorship of the queued input.
+The host records the claim through proof expiry before dispatch, and checks
+the deadline and session again. An unconfirmed result requires observing
+session state. E2EE continues through its separate authenticated transport.
+
+Web and mobile clients send the plain parameters without `requestToken`, as the
+TS CLI accepts them after its session and machine access check. On a plaintext
+workspace the Rust receiver then admits only the machine owner's own live session
+on that machine (not deleted or archived, with a root owned by the same user),
+before the deadline. A `userId` naming anyone else is refused. Cancel drops
+`userId`; steer and withdrawal carry the owner's.
+
 ## Remote lifecycle acknowledgements
 
 For accepted restart/upgrade responses, `settleMachineLifecycleResponse` attempts
@@ -168,13 +202,23 @@ See the [draft ACK contract](../../specs/machine-lifecycle-ack.md).
 
 ## Why the live-read watchdog exists
 
-The streams client (0.5.0) applies `connectTimeoutMs` only to the initial SSE
-fetch and has no read timeout, so a server that holds the connection open
-silently would hang forever — the documented "SSE stall, no watchdog" failure
-class. A compliant server closes about every 60s and emits `up_to_date` on
-connect, so the 120s default never fires on a healthy connection. The watchdog
-aborts with a plain `AbortError` because any custom reason is read downstream as
-a real error rather than a clean end of read.
+The SDK connect deadline covers the initial SSE fetch. An open body can
+stall later. The SDK has its own idle checks, and the JSON adapter also watches
+for delivered events. Its default 120-second watchdog uses a plain `AbortError`
+so a silent stream can end cleanly. A caller stop or transport switch cancels
+the current read independently.
+
+Web readers pass `LoroStreamsLiveModePolicy` as `liveModePolicy` to the
+dispatcher. It picks the mode per read and falls back to long-poll on unsupported
+SSE, read failures or response starvation. A new subscription retains the
+[response retry delay](../notes/implemented/bug-fix/2026-12-17-rpc-response-retries.md)
+and the last processed position. While calls await receipts after append, they
+share early reads with wake and foreground recovery. Without progress, allow
+one early read per ten seconds and one extra per ten seconds if the next read
+would leave too little time for delivery. Measure intervals from read start and
+server delays from failure. A deadline probe retains the ordinary read and
+background retry times, subject to new server delays. Before an early read for
+pending calls, recheck that at least one still needs a reply. Idle history watches keep the regular backoff.
 
 Stable shard selection exists for the same kind of reason: a randomly picked
 write shard re-runs the cross-origin CORS preflight on every append, while a
@@ -198,7 +242,7 @@ It never re-appends input, confirms delivery or needs a new daemon protocol. A
 slow owner still has to produce a real receipt. Two seconds is a recovery trigger,
 not a delivery bound or evidence that SSE caused a particular delay. A normal
 owner taking longer can also trigger long-poll and its CORS cost for the existing
-five-minute SSE cooldown. [Evidence and limits](../notes/proposed/bug-fix/2026-10-18-roost-remote-receipt-latency.md).
+five-minute SSE cooldown. [Evidence and limits](../notes/implemented/bug-fix/2026-10-18-roost-remote-receipt-latency.md).
 
 ## Why `file/preview` sits outside `code-collab/`
 
@@ -213,7 +257,8 @@ through `isOwnerScopedEncryptedRpcMethod`.
 folder of the session's own workspace, in the same envelope and owner check, so a
 listed file is always one `file/preview` can open. `local-project/list-dir` lists the
 project's original folder instead, which differs from a worktree conversation's
-workspace. Encrypted workspaces answer `unsupported_protocol` for now.
+workspace. Encrypted workspaces serve `file/list-dir` over the encrypted feature
+RPC as a machine read (`E2EE_RPC_POLICIES`).
 
 ## Project group member probing
 

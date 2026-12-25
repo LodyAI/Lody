@@ -2,8 +2,9 @@ import {
   getCurrentPullRequestsByRepository,
   getSessionRoomId,
   isLoroRepoDocDeleted,
+  knownGitHostInstancesFromSession,
   LODY_MAX_CHAIN_DEPTH,
-  parseGitHubPullRequestUrl,
+  parsePullRequestUrl,
   resolveSessionPullRequests,
   type AgentConfigId,
   type MachineId,
@@ -262,12 +263,14 @@ export async function observeCurrentPr(
   const meta = await readPullRequestOwnerMeta(deps.manager, sessionId);
   if (!meta) return { value: 'unknown', reason: 'source_session_unavailable' };
   const linked = resolveSessionPullRequests(meta);
-  const repository = parseGitHubPullRequestUrl(prUrl)?.repoFullName.toLowerCase();
-  const pr = linked
-    .filter(
-      (item) => parseGitHubPullRequestUrl(item.url)?.repoFullName.toLowerCase() === repository
-    )
-    .at(-1);
+  const knownInstances = knownGitHostInstancesFromSession(meta);
+  const prRepoIdentity = (url: string): string | null => {
+    const parsed = parsePullRequestUrl(url, knownInstances);
+    if (!parsed) return null;
+    return `${parsed.provider}|${parsed.baseUrl.toLowerCase()}|${parsed.repoFullName.toLowerCase()}`;
+  };
+  const repository = prRepoIdentity(prUrl);
+  const pr = linked.filter((item) => prRepoIdentity(item.url) === repository).at(-1);
   if (!repository || !pr) return { value: 'unknown', reason: 'pr_link_unconfirmed' };
   if (pr.url !== prUrl) return { value: 'no', reason: 'pr_superseded' };
   const observation = deps.ledger.checkpoint(pullRequestCheckpointId(sessionId, prUrl));
@@ -319,7 +322,9 @@ export async function evaluateAutomationCondition(
     case 'automation.wait.ready': {
       const wait =
         typeof parameters.waitId === 'string' ? ledger.wait(parameters.waitId) : undefined;
-      if (!wait || wait.state !== 'matched' || wait.invocationId !== receipt.id)
+      // A terminal check failure is an outcome too ('failed'): its continuation
+      // carries the frozen error and joins admission on the same receipt identity.
+      if (!wait || !['matched', 'failed'].includes(wait.state) || wait.invocationId !== receipt.id)
         return { value: 'no', reason: 'wait_revoked' };
       return { value: 'yes', reason: 'wait_matched' };
     }

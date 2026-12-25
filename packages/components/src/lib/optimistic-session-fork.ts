@@ -12,15 +12,35 @@ import type { ConversationView } from '@/lib/conversation-view';
 
 export type OptimisticForkPlacement = 'tab' | 'side-panel' | 'worktree';
 
-export type OptimisticForkFailureOrigin = 'rpc' | 'worktree-saga' | 'sync';
+/** Terminal creation failures where retrying resends `session/fork`. */
+export type OptimisticForkFailureOrigin = 'rpc' | 'worktree-saga';
 
+/**
+ * Type-enforced lifecycle invariants:
+ * - `(docReady: true, metaReady: true)` is unrepresentable — it settles and leaves `active`.
+ * - `(docReady: true, syncError: string)` is unrepresentable — real history supersedes sync errors.
+ * - `failed` is strictly terminal creation failure (`rpc` | `worktree-saga`); recoverable
+ *   post-commit room sync stalls live on `awaiting-ready.syncError` so `metaReady` and
+ *   auto-recovery never split across parallel status variants.
+ */
 export type OptimisticForkStatus =
   | { readonly kind: 'requesting' }
-  | { readonly kind: 'awaiting-ready'; readonly docReady: boolean; readonly metaReady: boolean }
+  | {
+      readonly kind: 'awaiting-ready';
+      readonly docReady: false;
+      readonly metaReady: boolean;
+      readonly syncError: string | null;
+    }
+  | {
+      readonly kind: 'awaiting-ready';
+      readonly docReady: true;
+      readonly metaReady: false;
+      readonly syncError: null;
+    }
   | {
       readonly kind: 'failed';
-      readonly errorMessage: string;
       readonly origin: OptimisticForkFailureOrigin;
+      readonly errorMessage: string;
     };
 
 export type OptimisticForkRecord = {
@@ -42,7 +62,7 @@ export type OptimisticForkRegistry = {
 
 const MAX_SETTLED_OUTCOMES = 32;
 
-export const EMPTY_OPTIMISTIC_FORK_REGISTRY: OptimisticForkRegistry = {
+const EMPTY_OPTIMISTIC_FORK_REGISTRY: OptimisticForkRegistry = {
   active: {},
   settled: {},
 };
@@ -50,6 +70,12 @@ export const EMPTY_OPTIMISTIC_FORK_REGISTRY: OptimisticForkRegistry = {
 export const optimisticForkRegistryAtom = atom<OptimisticForkRegistry>(
   EMPTY_OPTIMISTIC_FORK_REGISTRY
 );
+
+export function getOptimisticForkError(status: OptimisticForkStatus): string | null {
+  if (status.kind === 'failed') return status.errorMessage;
+  if (status.kind === 'awaiting-ready') return status.syncError;
+  return null;
+}
 
 function recordSettledOutcome(
   settled: Readonly<Record<string, boolean>>,
@@ -61,6 +87,33 @@ function recordSettledOutcome(
   const trimmed =
     entries.length > MAX_SETTLED_OUTCOMES ? entries.slice(-MAX_SETTLED_OUTCOMES) : entries;
   return Object.fromEntries(trimmed);
+}
+
+function settleRecord(
+  registry: OptimisticForkRegistry,
+  targetSessionId: SessionId,
+  ready: boolean
+): OptimisticForkRegistry {
+  const nextActive = { ...registry.active };
+  delete nextActive[targetSessionId];
+  return {
+    active: nextActive,
+    settled: recordSettledOutcome(registry.settled, targetSessionId, ready),
+  };
+}
+
+function updateRecordStatus(
+  registry: OptimisticForkRegistry,
+  existing: OptimisticForkRecord,
+  status: OptimisticForkStatus
+): OptimisticForkRegistry {
+  return {
+    ...registry,
+    active: {
+      ...registry.active,
+      [existing.targetSessionId]: { ...existing, status },
+    },
+  };
 }
 
 export function startOptimisticFork(
@@ -87,30 +140,13 @@ export function acceptOptimisticFork(
   options: { metaReady?: boolean } = {}
 ): OptimisticForkRegistry {
   const existing = registry.active[targetSessionId];
-  if (!existing) return registry;
-  const docReady =
-    existing.status.kind === 'awaiting-ready' ? existing.status.docReady : false;
-  const metaReady =
-    options.metaReady === true ||
-    (existing.status.kind === 'awaiting-ready' && existing.status.metaReady);
-  if (docReady && metaReady) {
-    const nextActive = { ...registry.active };
-    delete nextActive[targetSessionId];
-    return {
-      active: nextActive,
-      settled: recordSettledOutcome(registry.settled, targetSessionId, true),
-    };
-  }
-  return {
-    ...registry,
-    active: {
-      ...registry.active,
-      [targetSessionId]: {
-        ...existing,
-        status: { kind: 'awaiting-ready', docReady, metaReady },
-      },
-    },
-  };
+  if (!existing || existing.status.kind !== 'requesting') return registry;
+  return updateRecordStatus(registry, existing, {
+    kind: 'awaiting-ready',
+    docReady: false,
+    metaReady: options.metaReady === true,
+    syncError: null,
+  });
 }
 
 export function markOptimisticForkDocReady(
@@ -122,23 +158,14 @@ export function markOptimisticForkDocReady(
     return registry;
   }
   if (existing.status.metaReady) {
-    const nextActive = { ...registry.active };
-    delete nextActive[targetSessionId];
-    return {
-      active: nextActive,
-      settled: recordSettledOutcome(registry.settled, targetSessionId, true),
-    };
+    return settleRecord(registry, targetSessionId, true);
   }
-  return {
-    ...registry,
-    active: {
-      ...registry.active,
-      [targetSessionId]: {
-        ...existing,
-        status: { kind: 'awaiting-ready', docReady: true, metaReady: false },
-      },
-    },
-  };
+  return updateRecordStatus(registry, existing, {
+    kind: 'awaiting-ready',
+    docReady: true,
+    metaReady: false,
+    syncError: null,
+  });
 }
 
 export function markOptimisticForkMetaReady(
@@ -150,23 +177,30 @@ export function markOptimisticForkMetaReady(
     return registry;
   }
   if (existing.status.docReady) {
-    const nextActive = { ...registry.active };
-    delete nextActive[targetSessionId];
-    return {
-      active: nextActive,
-      settled: recordSettledOutcome(registry.settled, targetSessionId, true),
-    };
+    return settleRecord(registry, targetSessionId, true);
   }
-  return {
-    ...registry,
-    active: {
-      ...registry.active,
-      [targetSessionId]: {
-        ...existing,
-        status: { kind: 'awaiting-ready', docReady: false, metaReady: true },
-      },
-    },
-  };
+  return updateRecordStatus(registry, existing, {
+    ...existing.status,
+    metaReady: true,
+  });
+}
+
+export function setOptimisticForkSyncError(
+  registry: OptimisticForkRegistry,
+  targetSessionId: SessionId,
+  errorMessage: string | null
+): OptimisticForkRegistry {
+  const existing = registry.active[targetSessionId];
+  if (!existing || existing.status.kind !== 'awaiting-ready' || existing.status.docReady) {
+    return registry;
+  }
+  if (existing.status.syncError === errorMessage) {
+    return registry;
+  }
+  return updateRecordStatus(registry, existing, {
+    ...existing.status,
+    syncError: errorMessage,
+  });
 }
 
 export function failOptimisticFork(
@@ -184,16 +218,11 @@ export function failOptimisticFork(
   ) {
     return registry;
   }
-  return {
-    ...registry,
-    active: {
-      ...registry.active,
-      [targetSessionId]: {
-        ...existing,
-        status: { kind: 'failed', errorMessage, origin },
-      },
-    },
-  };
+  return updateRecordStatus(registry, existing, {
+    kind: 'failed',
+    errorMessage,
+    origin,
+  });
 }
 
 export function dismissOptimisticFork(
@@ -201,12 +230,7 @@ export function dismissOptimisticFork(
   targetSessionId: SessionId
 ): OptimisticForkRegistry {
   if (!(targetSessionId in registry.active)) return registry;
-  const nextActive = { ...registry.active };
-  delete nextActive[targetSessionId];
-  return {
-    active: nextActive,
-    settled: recordSettledOutcome(registry.settled, targetSessionId, false),
-  };
+  return settleRecord(registry, targetSessionId, false);
 }
 
 export function hasForkOriginNotice(
@@ -219,6 +243,11 @@ export function hasForkOriginNotice(
 
 type JotaiStoreLike = Pick<ReturnType<typeof createStore>, 'get' | 'sub'>;
 
+/**
+ * Resolves `true` once the fork settles cleanly, or `false` immediately on any
+ * visible failure (creation failure or sync error), dismiss, or abort so the
+ * composer never stays wedged behind an error banner.
+ */
 export function waitForOptimisticForkSettlement(
   store: JotaiStoreLike,
   targetSessionId: SessionId,
@@ -228,7 +257,7 @@ export function waitForOptimisticForkSettlement(
     const registry = store.get(optimisticForkRegistryAtom);
     const record = registry.active[targetSessionId];
     if (!record) return registry.settled[targetSessionId] ?? true;
-    if (record.status.kind === 'failed') return false;
+    if (getOptimisticForkError(record.status) !== null) return false;
     return null;
   };
 
@@ -266,55 +295,42 @@ export function buildOptimisticForkMeta(
   }
 ): SessionMeta {
   const now = options.now ?? Date.now();
-  const title = source.title?.trim() || 'Untitled session';
-  const historyBackend = source.historyBackend ?? LEGACY_SESSION_HISTORY_BACKEND;
-
-  if (options.placement === 'worktree') {
-    const targetProject: ProjectRef | undefined =
-      source.project?.kind === 'local' ? { ...source.project, useWorktree: true } : source.project;
-    const targetRepoFullName = source.repoFullName ?? resolveProjectGitHubRepo(targetProject);
-    return {
-      id: options.targetSessionId,
-      machineId: source.machineId,
-      createdAt: new Date(now).toISOString(),
-      lastMessageAt: now,
-      title,
-      titleSource: 'generated',
-      userId: options.requestedByUserId,
-      status: SessionStatusFactory.idle(),
-      isArchived: false,
-      cliType: source.cliType,
-      agentType: source.agentType,
-      historyBackend,
-      agentConfigId: source.agentConfigId,
-      project: targetProject,
-      repoFullName: targetRepoFullName,
-      baseBranch: source.branchName ?? source.baseBranch,
-      isWorktree: true,
-    };
-  }
-
-  const parentSessionId = source.parentSessionId ?? source.id;
-  return {
+  const base: SessionMeta = {
     id: options.targetSessionId,
     machineId: source.machineId,
     createdAt: new Date(now).toISOString(),
     lastMessageAt: now,
-    title,
+    title: source.title?.trim() || 'Untitled session',
     titleSource: 'generated',
     userId: options.requestedByUserId,
     status: SessionStatusFactory.idle(),
     isArchived: false,
     cliType: source.cliType,
     agentType: source.agentType,
-    historyBackend,
+    historyBackend: source.historyBackend ?? LEGACY_SESSION_HISTORY_BACKEND,
     agentConfigId: source.agentConfigId,
+  };
+
+  if (options.placement === 'worktree') {
+    const targetProject: ProjectRef | undefined =
+      source.project?.kind === 'local' ? { ...source.project, useWorktree: true } : source.project;
+    return {
+      ...base,
+      project: targetProject,
+      repoFullName: source.repoFullName ?? resolveProjectGitHubRepo(targetProject),
+      baseBranch: source.branchName ?? source.baseBranch,
+      isWorktree: true,
+    };
+  }
+
+  return {
+    ...base,
     project: source.project,
     repoFullName: source.repoFullName,
     baseBranch: source.baseBranch,
     branchName: source.branchName,
     isWorktree: source.isWorktree,
-    parentSessionId,
+    parentSessionId: source.parentSessionId ?? source.id,
     ...(options.placement === 'side-panel' ? { childSessionPlacement: 'side-panel' as const } : {}),
   };
 }

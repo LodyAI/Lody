@@ -8,6 +8,7 @@
  */
 
 export type PrStatus = 'open' | 'closed' | 'merged' | 'draft';
+export type PrDisplayStatus = PrStatus | 'queued';
 
 export type SessionPullRequestMeta = {
   url: string;
@@ -31,7 +32,11 @@ export type SessionPullRequestMetaWithLegacy = SessionPullRequestMeta &
   Partial<SessionPullRequestLegacyMetaFields>;
 
 export function getSessionPullRequestLegacyFields(
-  pr: SessionPullRequestMeta | null | undefined
+  pr:
+    | SessionPullRequestMeta
+    | (Omit<SessionPullRequestMeta, 'status'> & { status: PrDisplayStatus })
+    | null
+    | undefined
 ): Partial<SessionPullRequestLegacyMetaFields> {
   return (pr ?? {}) as Partial<SessionPullRequestLegacyMetaFields>;
 }
@@ -53,10 +58,14 @@ export function normalizeSessionPullRequestMeta(value: unknown): SessionPullRequ
 }
 
 /**
- * Auto delivery progress. `pr`: waiting for the requested pull request; `ci`:
- * waiting for checks; `fix`/`conflict`/`merge`: the matching request was sent;
- * `ready`: checks passed and merge is left to the user; `stalled`: Lody stopped
- * and needs the user, with `reason`.
+ * Auto delivery progress. `pr`: waiting for a requested pull request to be
+ * created (no `prUrl`) or marking a linked draft pull request ready for review
+ * (`prUrl` present); `ci`: waiting for checks; `fix`/`conflict`/`merge`: the
+ * matching request was sent; `ready`: checks passed and merge is left to the
+ * user; `stalled`: Lody stopped and needs the user, with `reason`.
+ *
+ * Keep this 8-state wire vocabulary aligned with `lody-mobile-projection`
+ * (`apps/cli-rs/crates/lody-mobile-projection/src/catalog.rs`).
  */
 export type SessionAutoDeliveryState =
   | 'pr'
@@ -96,9 +105,9 @@ export type SessionAutoDeliveryStall =
 
 type SessionAutoDeliveryPrRef = {
   prUrl?: string;
-  /** 1-based position of `prUrl` when delivering multiple PRs sequentially. */
+  /** 1-based position of `prUrl` when delivering multiple PRs sequentially (only set with `prUrl`). */
   prIndex?: number;
-  /** Total PRs tracked by the current Auto delivery enablement when > 1. */
+  /** Total PRs tracked by the current Auto delivery enablement when > 1 (only set with `prUrl`). */
   prTotal?: number;
 };
 
@@ -117,16 +126,21 @@ export type SessionAutoDelivery = SessionAutoDeliveryStatus & {
   updatedAt: number;
 };
 
+/** Whether a `pr` status represents marking a linked draft PR ready rather than creating one. */
+export const isAutoDeliveryMarkingPrReady = (status: SessionAutoDeliveryStatus): boolean =>
+  status.state === 'pr' && Boolean(status.prUrl);
+
 /** Rollup CI state of a PR's head commit: success/failure/pending/error/expected. */
 export type SessionPullRequestCiState = 's' | 'f' | 'p' | 'e' | 'x';
 
 /**
  * Merge readiness reported by the provider (GitHub `mergeStateStatus`):
  * clean / blocked (protection rules) / dirty (conflicts) / behind (needs
- * rebase) / unstable (checks failing but mergeable). Absent = unknown
- * (provider still computing); drafts are already covered by `PrStatus`.
+ * rebase) / unstable (checks failing but mergeable) / queued (in GitHub merge
+ * queue). Absent = unknown (provider still computing); drafts are already
+ * covered by `PrStatus`.
  */
-export type SessionPullRequestMergeState = 'c' | 'b' | 'd' | 'h' | 'u';
+export type SessionPullRequestMergeState = 'c' | 'b' | 'd' | 'h' | 'u' | 'q';
 
 /**
  * Product-level merge readiness. `y` means the PR is cleanly mergeable with
@@ -164,6 +178,18 @@ export function deriveSessionPullRequestReadiness(
     return null;
   }
   return state.s === undefined || state.s === 's' ? 'y' : null;
+}
+
+/**
+ * Derive the UI display status from persisted `PrStatus` and compact merge state.
+ * Only an `open` PR with `m === 'q'` displays as `'queued'`, so terminal or
+ * draft lifecycle updates immediately override a stale queue flag.
+ */
+export function resolveSessionPullRequestDisplayStatus(
+  status: PrStatus,
+  merge: SessionPullRequestMergeState | null | undefined
+): PrDisplayStatus {
+  return status === 'open' && merge === 'q' ? 'queued' : status;
 }
 
 export type SessionPullRequestLifecycle = { s: PrStatus; u: number };

@@ -1,10 +1,9 @@
 import { describe, expect, it } from 'vitest';
 import {
-  countBillableSessionTurns,
   evaluateBillingQuota,
   evaluateSessionCreateQuota,
+  evaluateSessionTurnQuota,
   FREE_SESSION_LIMIT_PER_WORKSPACE,
-  FREE_SESSION_TURN_LIMIT,
   isBillingQuotaExempt,
 } from '../src/billing';
 import { shouldBypassSessionQuota } from '../src/session-orchestration';
@@ -14,14 +13,14 @@ describe('evaluateBillingQuota', () => {
     expect(
       evaluateBillingQuota({
         effectivePlanTier: 'free',
-        current: FREE_SESSION_TURN_LIMIT,
-        limit: FREE_SESSION_TURN_LIMIT,
+        current: FREE_SESSION_LIMIT_PER_WORKSPACE,
+        limit: FREE_SESSION_LIMIT_PER_WORKSPACE,
       })
     ).toEqual({
       allowed: false,
       reason: 'limit_reached',
-      current: FREE_SESSION_TURN_LIMIT,
-      limit: FREE_SESSION_TURN_LIMIT,
+      current: FREE_SESSION_LIMIT_PER_WORKSPACE,
+      limit: FREE_SESSION_LIMIT_PER_WORKSPACE,
     });
   });
 
@@ -29,8 +28,8 @@ describe('evaluateBillingQuota', () => {
     expect(
       evaluateBillingQuota({
         effectivePlanTier: undefined,
-        current: FREE_SESSION_TURN_LIMIT,
-        limit: FREE_SESSION_TURN_LIMIT,
+        current: FREE_SESSION_LIMIT_PER_WORKSPACE,
+        limit: FREE_SESSION_LIMIT_PER_WORKSPACE,
       })
     ).toEqual({ allowed: true });
   });
@@ -39,8 +38,8 @@ describe('evaluateBillingQuota', () => {
     expect(
       evaluateBillingQuota({
         effectivePlanTier: 'plus',
-        current: FREE_SESSION_TURN_LIMIT + 1,
-        limit: FREE_SESSION_TURN_LIMIT,
+        current: FREE_SESSION_LIMIT_PER_WORKSPACE + 1,
+        limit: FREE_SESSION_LIMIT_PER_WORKSPACE,
       })
     ).toEqual({ allowed: true });
   });
@@ -51,13 +50,13 @@ describe('evaluateBillingQuota', () => {
         effectivePlanTier: undefined,
         checkoutPending: true,
         current: 0,
-        limit: FREE_SESSION_TURN_LIMIT,
+        limit: FREE_SESSION_LIMIT_PER_WORKSPACE,
       })
     ).toEqual({
       allowed: false,
       reason: 'checkout_pending',
       current: 0,
-      limit: FREE_SESSION_TURN_LIMIT,
+      limit: FREE_SESSION_LIMIT_PER_WORKSPACE,
     });
   });
 });
@@ -108,6 +107,37 @@ describe('evaluateSessionCreateQuota', () => {
   });
 });
 
+describe('evaluateSessionTurnQuota', () => {
+  it('allows free and paid workspaces without a per-session turn limit', () => {
+    expect(evaluateSessionTurnQuota({ effectivePlanTier: 'free', checkoutPending: false })).toEqual(
+      { allowed: true }
+    );
+    expect(evaluateSessionTurnQuota({ effectivePlanTier: 'plus', checkoutPending: false })).toEqual(
+      { allowed: true }
+    );
+    expect(evaluateSessionTurnQuota({ effectivePlanTier: undefined })).toEqual({ allowed: true });
+  });
+
+  it('still blocks checkout-pending workspaces from sending turns', () => {
+    expect(
+      evaluateSessionTurnQuota({ effectivePlanTier: 'free', checkoutPending: true })
+    ).toEqual({
+      allowed: false,
+      reason: 'checkout_pending',
+      current: 0,
+      limit: 0,
+    });
+    expect(
+      evaluateSessionTurnQuota({ effectivePlanTier: 'plus', checkoutPending: true })
+    ).toEqual({
+      allowed: false,
+      reason: 'checkout_pending',
+      current: 0,
+      limit: 0,
+    });
+  });
+});
+
 describe('isBillingQuotaExempt', () => {
   it('exempts only paid workspaces with no pending checkout', () => {
     expect(isBillingQuotaExempt({ effectivePlanTier: 'plus' })).toBe(true);
@@ -115,16 +145,5 @@ describe('isBillingQuotaExempt', () => {
     expect(isBillingQuotaExempt({ effectivePlanTier: 'free' })).toBe(false);
     // Unknown entitlement fails open, matching evaluateBillingQuota.
     expect(isBillingQuotaExempt({ effectivePlanTier: undefined })).toBe(true);
-  });
-});
-
-describe('countBillableSessionTurns', () => {
-  it('counts user history entries and queued prompts', () => {
-    expect(
-      countBillableSessionTurns({
-        history: [{ role: 'user' }, { role: 'assistant' }, { role: 'user' }],
-        queue: [{ task: 'queued one' }, { task: 'queued two' }],
-      })
-    ).toBe(4);
   });
 });

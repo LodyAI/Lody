@@ -54,22 +54,30 @@ export function placeProjectGroups<
 }
 
 /**
- * The machine sections the Project view lists. With `hideEmptyProjects` on, a
- * project is listed only while it has Session rows after pinned-tree separation
- * and opener placement, and a machine section stays only while it still lists a
+ * The machine sections the Project view lists. When `machineIds` is set, only
+ * those machine sections remain. With `hideEmptyProjects` on, a project is
+ * listed only while it has Session rows after pinned-tree separation and
+ * opener placement, and a machine section stays only while it still lists a
  * project or holds a multi-repository project with conversations. With it off,
- * every registered project of every catalog section is listed, empty or not.
+ * every registered project of each matching section is listed, empty or not.
  */
 export function selectVisibleLocalProjectSections<
   Section extends { machineId?: MachineId | null; projects: readonly { id: string }[] },
 >(input: {
   sections: readonly Section[];
   hideEmptyProjects: boolean;
+  machineIds?: ReadonlySet<string> | null;
   sessionCountOf: (machineId: MachineId | null | undefined, projectId: string) => number;
   projectGroupSessionCountOf: (machineId: MachineId) => number;
 }): Section[] {
-  if (!input.hideEmptyProjects) return [...input.sections];
-  return input.sections
+  const machineFilter = input.machineIds ?? null;
+  const scopedSections = machineFilter
+    ? input.sections.filter(
+        (section) => Boolean(section.machineId) && machineFilter.has(section.machineId!)
+      )
+    : [...input.sections];
+  if (!input.hideEmptyProjects) return scopedSections;
+  return scopedSections
     .map((section) => ({
       ...section,
       projects: section.projects.filter(

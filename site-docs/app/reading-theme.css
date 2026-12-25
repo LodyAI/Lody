@@ -1,50 +1,166 @@
-/* Shared dark reading palette for the long-form surfaces (blog + docs).
- *
- * The stock grounds are heavily saturated blue — the marketing tokens sit at
- * hsl(222 55% 9.6%) and the Fumadocs ocean preset at hsl(220 60% 8%). At that
- * saturation the page competes with cover art and code, so reading surfaces
- * drop to a calmer ink-blue. This is the single source of truth: `blog.css`
- * maps the `--landing-*` tokens onto it and the block below maps Fumadocs'
- * `--color-fd-*` onto it. Light mode deliberately keeps its stock values.
- *
- * Marketing (landing / pricing / changelog / download) is untouched: those
- * pages use `--landing-*` and `--mkt-*` and reference no `fd-` token.
- */
-
-html.dark {
-  --ink-bg: 220 24% 10%;
-  --ink-surface-1: 220 16% 15.5%;
-  --ink-surface-2: 220 15% 19%;
-  --ink-border: 220 14% 21%;
-  --ink-fg: 210 14% 94%;
-  --ink-fg-muted: 214 11% 65%;
-  --ink-accent: 202 74% 63%;
-}
-
-/* Overrides the `.dark` block in fumadocs-ui/css/ocean.css. Imported after it,
- * and `html.dark` outranks `.dark`, so these win. */
-html.dark {
-  --color-fd-background: hsl(var(--ink-bg));
-  --color-fd-foreground: hsl(var(--ink-fg));
-  --color-fd-muted: hsl(var(--ink-surface-1));
-  --color-fd-muted-foreground: hsl(var(--ink-fg-muted));
-  --color-fd-popover: hsl(var(--ink-surface-1));
-  --color-fd-popover-foreground: hsl(var(--ink-fg));
-  --color-fd-card: hsl(var(--ink-surface-1) / 0.5);
-  --color-fd-card-foreground: hsl(var(--ink-fg));
-  --color-fd-border: hsl(var(--ink-border));
-  --color-fd-primary: hsl(var(--ink-accent));
-  --color-fd-secondary: hsl(var(--ink-surface-2));
-  --color-fd-secondary-foreground: hsl(var(--ink-fg));
-  --color-fd-accent: hsl(var(--ink-surface-2));
-  --color-fd-accent-foreground: hsl(var(--ink-fg));
-  --color-fd-ring: hsl(var(--ink-accent));
-}
-
-/* The ocean preset washes a blue glow across the top of every dark page
- * (`linear-gradient(rgba(5, 105, 255, 0.15), transparent 20rem)`). The blog
- * hides it behind its own opaque ground; on docs it is the loudest blue on the
- * page, so the reading surfaces drop it. */
+/* Keep the reading surface, panels and controls in the same palette as
+   the first paint. Portalled search results inherit the document palette. */
 html.dark body {
   background-image: none;
+}
+html.dark {
+  --color-fd-background: #07080a;
+  --color-fd-foreground: #f9fafb;
+  --color-fd-popover: #15171b;
+  --color-fd-popover-foreground: #f9fafb;
+  --color-fd-border: #ffffff1a;
+  --color-fd-muted-foreground: #aeb4be;
+  --color-fd-accent: #ffffff0e;
+}
+.site-page {
+  --color-fd-background: hsl(var(--landing-bg));
+  --color-fd-foreground: hsl(var(--landing-ink));
+  --color-fd-muted: hsl(var(--landing-surface-2));
+  --color-fd-muted-foreground: hsl(var(--landing-ink-muted));
+  --color-fd-popover: hsl(var(--landing-surface-1));
+  --color-fd-popover-foreground: hsl(var(--landing-ink));
+  --color-fd-card: hsl(var(--landing-surface-1));
+  --color-fd-card-foreground: hsl(var(--landing-ink));
+  --color-fd-border: var(--page-rule);
+  --color-fd-primary: var(--page-focus);
+  --color-fd-secondary: hsl(var(--landing-surface-2));
+  --color-fd-secondary-foreground: hsl(var(--landing-ink));
+  --color-fd-accent: var(--control-hover);
+  --color-fd-accent-foreground: hsl(var(--landing-ink));
+  --color-fd-ring: var(--page-focus);
+}
+
+.site-page > main.docs-content {
+  --fd-banner-height: calc(var(--page-header-bottom) + 18px);
+  --fd-layout-width: 1260px;
+  width: min(var(--fd-layout-width), 96vw);
+  padding-block: calc(var(--fd-banner-height) + 12px) 64px;
+}
+.docs-content #nd-docs-layout {
+  --fd-docs-height: calc(100dvh - 12px);
+}
+@media (min-width: 768px) {
+  .docs-content #nd-docs-layout {
+    --fd-sidebar-width: 248px;
+  }
+}
+#nd-sidebar:not([data-collapsed='true']) {
+  background: transparent;
+  border-radius: 0;
+  border-right-color: var(--page-rule);
+}
+#nd-sidebar {
+  border-radius: 16px;
+  border-color: var(--page-rule);
+}
+:is(#nd-sidebar, #nd-sidebar-mobile) a[data-active='true'] {
+  --selection: hsl(var(--landing-primary) / 0.11);
+  background: var(--selection);
+  color: hsl(var(--landing-ink));
+}
+/* Nested rows keep Fumadocs' inset-s-2.5 marker and full click target. */
+:is(#nd-sidebar, #nd-sidebar-mobile) [data-open] a[data-active='true'] {
+  --rail: calc(2.5 * var(--spacing));
+  background: linear-gradient(to right, transparent var(--rail), var(--selection) var(--rail));
+}
+#nd-sidebar a,
+#nd-toc a {
+  line-height: 1.5;
+}
+.docs-content #nd-page {
+  min-width: 0;
+  max-width: 800px;
+  margin-inline: auto;
+  width: 100%;
+  padding: 16px clamp(24px, 3.4vw, 56px) 40px;
+}
+#nd-page > h1 {
+  font-family: inherit;
+  font-size: clamp(32px, 3vw, 42px);
+  letter-spacing: -0.036em;
+  line-height: 1.17;
+  font-weight: 590;
+  text-wrap: balance;
+}
+#nd-page .prose {
+  font: inherit;
+  color: hsl(var(--landing-ink) / 0.86);
+  line-height: 1.78;
+  overflow-wrap: anywhere;
+}
+/* Fumadocs draws the callout stripe as a decorative child. */
+#nd-page .prose [data-callout] {
+  padding-inline-start: 0.75rem;
+}
+#nd-page .prose [data-callout] > [role='none']:first-child {
+  display: none;
+}
+#nd-page .prose :is(h2, h3, h4):not(.lody-app-preview *, .not-prose *) {
+  color: hsl(var(--landing-ink));
+  font-weight: 570;
+  letter-spacing: -0.022em;
+}
+#nd-page
+  .prose
+  a:not([data-card], .lody-app-preview *, .not-prose *, :is(h1, h2, h3, h4, h5, h6) *) {
+  color: var(--page-focus);
+  font-weight: 500;
+  text-decoration: underline;
+  text-decoration-color: hsl(var(--landing-primary) / 0.42);
+  text-decoration-thickness: 1px;
+  text-underline-offset: 0.22em;
+  transition:
+    color 0.15s ease,
+    text-decoration-color 0.15s ease;
+}
+#nd-page
+  .prose
+  a:not([data-card], .lody-app-preview *, .not-prose *, :is(h1, h2, h3, h4, h5, h6) *):hover {
+  text-decoration-color: var(--page-focus);
+}
+#nd-page .prose a[data-card],
+#nd-page .prose :is(h1, h2, h3, h4, h5, h6) a {
+  text-decoration: none;
+  color: inherit;
+}
+#nd-page [id],
+.docs-content #nd-page > h1 {
+  scroll-margin-top: calc(var(--fd-docs-row-3) + 24px);
+}
+#nd-toc {
+  font-size: 14px;
+}
+.docs-content #nd-subnav {
+  -webkit-backdrop-filter: none;
+  backdrop-filter: none;
+  background: hsl(var(--landing-surface-1));
+  border: 1px solid var(--landing-glass-edge);
+  border-radius: 14px;
+}
+@media (max-width: 767px) {
+  .site-page > main.docs-content {
+    --fd-banner-height: calc(var(--page-header-bottom) + 8px);
+    width: 100%;
+    padding-top: var(--fd-banner-height);
+  }
+  .docs-content #nd-docs-layout {
+    --fd-header-height: 46px;
+  }
+  .docs-content #nd-subnav {
+    margin-inline: 3vw;
+  }
+  .docs-content #nd-subnav button {
+    width: 40px;
+    height: 40px;
+  }
+  .site-page:has(.docs-content) .site-nav__backdrop {
+    z-index: 34;
+  }
+  .docs-content #nd-page {
+    padding-inline: 20px;
+    padding-top: 28px;
+  }
+  .site-page:has(.docs-content) .site-nav {
+    z-index: 35;
+  }
 }

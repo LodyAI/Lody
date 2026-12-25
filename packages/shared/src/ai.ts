@@ -1,7 +1,11 @@
+import type { AgentAccountKind } from './agent-account-profile';
 import { decodeSessionFilePath } from './project-path';
+import { sha256Hex } from './incremental-sha256';
 import type { AgentRoleProposalMeta } from './agent-role-proposal';
 import type { LodyRateLimitsCapability } from 'acp-extension-core';
 import type { MemoryBinding } from './memory-provider';
+import type { BotReplyRef } from './bot-threads';
+import type { BotActionResolution, BotProactiveCardSpec } from './bot-actions';
 import type { AcpModelControls } from './acp-model-capabilities';
 import {
   AvailableCommand,
@@ -162,6 +166,12 @@ export type BuiltinRuntimeOverrides = {
   piPath?: string;
   piExtensions?: string[];
   /**
+   * Path-free SHA-256 digest of `piExtensions`, published on projected Machine
+   * Flock rows so extension edits invalidate cached catalogs without exposing
+   * local filesystem paths.
+   */
+  overrideDigest?: string;
+  /**
    * Builtin Antigravity only: launch `agy acp --dangerously-skip-permissions`,
    * which approves every tool permission request inside agy. This is a launch
    * policy, not a runtime replacement, so it does not count as an override in
@@ -172,6 +182,37 @@ export type BuiltinRuntimeOverrides = {
 
 export const PI_EXTENSIONS_MAX_SELECTIONS = 32;
 export const PI_EXTENSION_PATH_MAX_LENGTH = 4096;
+const OVERRIDE_DIGEST_PATTERN = /^[0-9a-f]{64}$/;
+
+/**
+ * Validates a `runtimeOverrides.piExtensions` entry per `specs/builtin-pi.md`:
+ * trimmed non-empty string without NUL bytes or leading `-` CLI flags, and
+ * either an absolute path (`/`, `\\`, `C:\`, `C:/`) or home-relative `~/...`.
+ */
+export const isValidPiExtensionPath = (value: string): boolean => {
+  const trimmed = value.trim();
+  if (
+    trimmed.length === 0 ||
+    trimmed.length > PI_EXTENSION_PATH_MAX_LENGTH ||
+    trimmed.includes('\0') ||
+    trimmed.startsWith('-')
+  ) {
+    return false;
+  }
+  return (
+    trimmed.startsWith('/') ||
+    trimmed.startsWith('\\\\') ||
+    /^[A-Za-z]:[\\/]/u.test(trimmed) ||
+    ((trimmed.startsWith('~/') || trimmed.startsWith('~\\')) && trimmed.length > 2)
+  );
+};
+
+export const computePiExtensionsOverrideDigest = (
+  piExtensions: readonly string[] | undefined
+): string | undefined => {
+  if (!piExtensions || piExtensions.length === 0) return undefined;
+  return sha256Hex(new TextEncoder().encode(JSON.stringify(piExtensions)));
+};
 
 export const isBuiltinRuntimeOverrides = (value: unknown): value is BuiltinRuntimeOverrides => {
   if (!value || typeof value !== 'object' || Array.isArray(value)) {
@@ -186,11 +227,15 @@ export const isBuiltinRuntimeOverrides = (value: unknown): value is BuiltinRunti
     devinPath?: unknown;
     piPath?: unknown;
     piExtensions?: unknown;
+    overrideDigest?: unknown;
     antigravitySkipPermissions?: unknown;
   };
   return (
     (record.antigravitySkipPermissions === undefined ||
       typeof record.antigravitySkipPermissions === 'boolean') &&
+    (record.overrideDigest === undefined ||
+      (typeof record.overrideDigest === 'string' &&
+        OVERRIDE_DIGEST_PATTERN.test(record.overrideDigest))) &&
     (record.antigravityPath === undefined || typeof record.antigravityPath === 'string') &&
     (record.codexPath === undefined || typeof record.codexPath === 'string') &&
     (record.claudeCodeExecutable === undefined ||
@@ -203,10 +248,7 @@ export const isBuiltinRuntimeOverrides = (value: unknown): value is BuiltinRunti
       (Array.isArray(record.piExtensions) &&
         record.piExtensions.length <= PI_EXTENSIONS_MAX_SELECTIONS &&
         record.piExtensions.every(
-          (entry) =>
-            typeof entry === 'string' &&
-            entry.trim().length > 0 &&
-            entry.length <= PI_EXTENSION_PATH_MAX_LENGTH
+          (entry) => typeof entry === 'string' && isValidPiExtensionPath(entry)
         )))
   );
 };
@@ -222,8 +264,12 @@ export const hasBuiltinRuntimeOverrideValues = (
   runtimeOverrides: BuiltinRuntimeOverrides | undefined
 ): boolean =>
   !!runtimeOverrides &&
-  Object.values(runtimeOverrides).some((value) =>
-    Array.isArray(value) ? value.length > 0 : typeof value === 'string' && value.trim().length > 0
+  Object.entries(runtimeOverrides).some(([key, value]) =>
+    key === 'overrideDigest'
+      ? false
+      : Array.isArray(value)
+        ? value.length > 0
+        : typeof value === 'string' && value.trim().length > 0
   );
 
 /** Whether `runtimeOverrides` carries anything a stored Provider must keep. */
@@ -486,6 +532,12 @@ export type AcpCapabilityCacheEntry = {
    * capability row itself; see `acp-model-config-options.ts`.
    */
   observedModelConfigOptions?: Record<string, AcpConfigOptionSummary[]>;
+  /**
+   * The source version that recorded each `observedModelConfigOptions` list.
+   * Attached beside it, so destructive maintenance can ignore an answer an
+   * older runtime gave; absent when the lists came from the probe itself.
+   */
+  observedModelConfigOptionSourceVersions?: Record<string, string>;
   /** Probe commands shown before a session reports its own list; [] confirms an empty probe. */
   availableCommands?: AcpCommandSummary[];
   /**
@@ -501,6 +553,11 @@ export type AcpCapabilityCacheEntry = {
   sessionFork?: boolean;
   /** Runtime advertised Core sessionTitle v1 (automatic, tagged title updates). */
   sessionTitle?: boolean;
+  /**
+   * True only when the runtime advertised standard ACP `sessionCapabilities.systemPrompt`,
+   * which a coordinator conversation requires. Absent means unknown or unsupported.
+   */
+  systemPrompt?: boolean;
   rateLimits?: LodyRateLimitsCapability;
   /** True only when the runtime advertised Lody's acknowledged steering extension. */
   acknowledgedSteer?: boolean;
@@ -581,6 +638,41 @@ export const getReadableAcpCapabilityCacheEntry = (
   return entry;
 };
 
+const extractPiExtensionsDigestFromOverridePayload = (payload: string): string | undefined => {
+  try {
+    const parsed: unknown = JSON.parse(payload);
+    if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) return undefined;
+    const record = parsed as { overrideDigest?: unknown; piExtensions?: unknown };
+    if (
+      typeof record.overrideDigest === 'string' &&
+      OVERRIDE_DIGEST_PATTERN.test(record.overrideDigest)
+    ) {
+      return record.overrideDigest;
+    }
+    if (
+      Array.isArray(record.piExtensions) &&
+      record.piExtensions.length > 0 &&
+      record.piExtensions.every((item): item is string => typeof item === 'string')
+    ) {
+      return computePiExtensionsOverrideDigest(record.piExtensions);
+    }
+  } catch {
+    return undefined;
+  }
+  return undefined;
+};
+
+export const extractSourceVersionPiExtensionsDigest = (
+  sourceVersion: string | undefined
+): string | undefined => {
+  if (!sourceVersion) return undefined;
+  const markerIndex = sourceVersion.indexOf('+override:');
+  if (markerIndex < 0) return undefined;
+  return extractPiExtensionsDigestFromOverridePayload(
+    sourceVersion.slice(markerIndex + '+override:'.length)
+  );
+};
+
 export const getReadableAcpCapabilityCacheEntryForRuntimeOverrides = (
   entry: AcpCapabilityCacheEntry | undefined,
   runtimeOverrides: BuiltinRuntimeOverrides | undefined
@@ -590,6 +682,33 @@ export const getReadableAcpCapabilityCacheEntryForRuntimeOverrides = (
     return undefined;
   }
   const sourceVersionSuffix = getBuiltinRuntimeOverrideSourceVersionSuffix(runtimeOverrides);
+  if (sourceVersionSuffix && readableEntry.sourceVersion?.endsWith(sourceVersionSuffix) === true) {
+    return readableEntry;
+  }
+  const expectedPiDigest =
+    runtimeOverrides?.overrideDigest ??
+    computePiExtensionsOverrideDigest(runtimeOverrides?.piExtensions);
+  const entryPiDigest = extractSourceVersionPiExtensionsDigest(readableEntry.sourceVersion);
+  if (expectedPiDigest !== undefined || entryPiDigest !== undefined) {
+    // When either side carries a Pi extension digest (including projected Machine
+    // Flock rows where local paths were replaced with SHA-256), require exact
+    // extension digest equality if no raw local override path is also present.
+    const hasOtherRawOverride =
+      !!runtimeOverrides &&
+      Object.entries(runtimeOverrides).some(
+        ([key, value]) =>
+          key !== 'piExtensions' &&
+          key !== 'overrideDigest' &&
+          key !== 'antigravitySkipPermissions' &&
+          typeof value === 'string' &&
+          value.trim().length > 0
+      );
+    if (!hasOtherRawOverride) {
+      return expectedPiDigest !== undefined && expectedPiDigest === entryPiDigest
+        ? readableEntry
+        : undefined;
+    }
+  }
   const matches = sourceVersionSuffix
     ? readableEntry.sourceVersion?.endsWith(sourceVersionSuffix) === true
     : readableEntry.cliType !== 'builtin' ||
@@ -650,6 +769,20 @@ export const hasEmptyModelSelectOption = (
     (option) =>
       option.type === 'select' && option.category === 'model' && option.options.length === 0
   );
+
+/**
+ * Whether a capability reports no usable catalog: no model, mode or config option at
+ * all, or a model select with no choices. Agents report this when a network blip or an
+ * auth lag prevented them from reading their catalog, so such a result must never
+ * replace a usable entry of the same launch (`MachineDocument.updateAcpCapabilities`).
+ */
+export const isEmptyAcpCapabilityCatalog = (entry: {
+  modes: readonly unknown[];
+  models: readonly unknown[];
+  configOptions?: AcpConfigOptionSummary[];
+}): boolean =>
+  hasEmptyModelSelectOption(entry.configOptions) ||
+  (entry.modes.length === 0 && entry.models.length === 0 && !entry.configOptions?.length);
 
 export type AcpCapabilityCacheStaleReason =
   | 'missing'
@@ -1039,6 +1172,7 @@ const CLAUDE_STATIC_MODES: StaticBuiltinAcpCapabilities['modes'] = [
  *   short name fits better than a glyph).
  *
  * Classification is by semantics (see each mode's description), NOT by name.
+ * Mode IDs are normalized across vendor spellings before classification.
  */
 export type PermissionModeFaceKind =
   | 'read-only'
@@ -1052,8 +1186,26 @@ export type PermissionModeFace =
   | { kind: 'hidden' }
   | { kind: PermissionModeFaceKind; tone: 'neutral' | 'warning'; render: 'icon' | 'auto-label' };
 
+/**
+ * Mode IDs come from each ACP agent's own vocabulary: Claude Code uses
+ * camelCase (`acceptEdits`, `dontAsk`, `bypassPermissions`) while Antigravity
+ * and other ACP agents use kebab-case (`accept-edits`, ...). Normalize known
+ * spellings to one canonical kebab-case form so every mode face, icon, and
+ * label reads the same semantic mode identically. Unknown IDs pass through.
+ */
+const PERMISSION_MODE_ID_ALIASES: Readonly<Record<string, string>> = {
+  acceptEdits: 'accept-edits',
+  dontAsk: 'dont-ask',
+  bypassPermissions: 'bypass-permissions',
+};
+
+export function normalizePermissionModeId(modeId: string): string {
+  return PERMISSION_MODE_ID_ALIASES[modeId] ?? modeId;
+}
+
 export function classifyPermissionModeFace(modeId: string | null | undefined): PermissionModeFace {
-  switch (modeId) {
+  if (!modeId) return { kind: 'hidden' };
+  switch (normalizePermissionModeId(modeId)) {
     // Codex (CODEX_STATIC_MODES)
     case 'read-only':
       return { kind: 'read-only', tone: 'neutral', render: 'icon' };
@@ -1063,20 +1215,21 @@ export function classifyPermissionModeFace(modeId: string | null | undefined): P
       return { kind: 'auto', tone: 'neutral', render: 'auto-label' };
     case 'agent-full-access':
     case 'danger-full-access':
+    case 'full-access':
       return { kind: 'full-access', tone: 'warning', render: 'icon' };
-    // Claude (CLAUDE_STATIC_MODES)
+    // Claude (CLAUDE_STATIC_MODES), including Antigravity's kebab-case spellings
     case 'auto':
       return { kind: 'auto', tone: 'neutral', render: 'auto-label' };
     case 'default':
       return { kind: 'hidden' };
-    case 'acceptEdits':
+    case 'accept-edits':
       return { kind: 'accept-edits', tone: 'neutral', render: 'icon' };
     case 'plan':
       return { kind: 'plan', tone: 'neutral', render: 'icon' };
-    case 'dontAsk':
+    case 'dont-ask':
       // "Don't Ask" skips the human approval prompt — flag it like full access.
       return { kind: 'deny', tone: 'warning', render: 'icon' };
-    case 'bypassPermissions':
+    case 'bypass-permissions':
       return { kind: 'full-access', tone: 'warning', render: 'icon' };
     case 'yolo':
     case 'always-approve':
@@ -1377,11 +1530,31 @@ export function getBuiltinTitleGenerationDefaults(
 }
 
 const leastPermissionModeRank = (value: string, name: string): number => {
-  const normalized = `${value} ${name}`.toLowerCase().replace(/[\s_-]+/g, '-');
+  const canonicalId = normalizePermissionModeId(value).toLowerCase();
+  const normalized = `${canonicalId} ${value} ${name}`
+    .toLowerCase()
+    .replace(/['’]/g, '')
+    .replace(/[\s_-]+/g, '-');
+  if (
+    normalized.includes('dontask') ||
+    normalized.includes('dont-ask') ||
+    normalized.includes('no-ask') ||
+    normalized.includes('bypass') ||
+    normalized.includes('full') ||
+    normalized.includes('yolo') ||
+    normalized.includes('always') ||
+    normalized.includes('auto-accept') ||
+    normalized.includes('accept-edits') ||
+    normalized.includes('acceptedits')
+  ) {
+    return 99;
+  }
   if (normalized.includes('read-only') || normalized.includes('readonly')) return 0;
-  if (normalized.includes('ask')) return 1;
-  if (normalized.includes('plan')) return 2;
-  if (normalized.includes('auto') || normalized.includes('default')) return 3;
+  if (normalized.includes('plan')) return 1;
+  if (normalized.includes('ask') || normalized.includes('manual') || canonicalId === 'default') {
+    return 2;
+  }
+  if (normalized.includes('auto')) return 3;
   return 50;
 };
 
@@ -1422,9 +1595,17 @@ const selectByLowestRank = (
 export function computeTitleGenerationDefaults(
   cliType: AgentConfigCliType,
   agentType: AgentType,
-  configOptions: AcpConfigOptionSummary[]
+  configOptions: AcpConfigOptionSummary[],
+  context?: { magpieGatewayUrl?: string; accountKind?: AgentAccountKind }
 ): Record<string, AcpConfigOptionValue> {
   if (cliType === 'builtin' && agentType === 'codex') {
+    if (
+      context?.magpieGatewayUrl ||
+      context?.accountKind === 'gateway' ||
+      context?.accountKind === 'custom-api'
+    ) {
+      return { reasoning_effort: 'low', mode: 'agent-full-access' };
+    }
     return { model: 'gpt-5.6-luna', reasoning_effort: 'low', mode: 'agent-full-access' };
   }
   const defaults: Record<string, AcpConfigOptionValue> = {};
@@ -1433,7 +1614,7 @@ export function computeTitleGenerationDefaults(
       continue;
     }
 
-    if (opt.category === 'mode') {
+    if (opt.category === 'mode' || opt.category === '_permission') {
       defaults[opt.id] =
         selectByLowestRank(opt.options, leastPermissionModeRank) ?? opt.currentValue;
     } else if (opt.id === 'reasoning_effort' || opt.category === 'thought_level') {
@@ -1507,7 +1688,10 @@ export type SystemNoticeName =
   | 'plugin_proposal'
   | 'agent_role_proposal'
   | 'session_fork_origin'
-  | 'agent_switched';
+  | 'agent_switched'
+  | 'bot_trigger_receipt'
+  | 'bot_collab_request'
+  | 'session_settled';
 
 /**
  * Metadata for the agent_switched system notice emitted when a session switches to another agent.
@@ -1566,6 +1750,8 @@ export type ChatFailedReason =
   | 'acp_internal_error' // -32603: Internal JSON-RPC error
   | 'acp_upstream_api_error' // -32603 with upstream API error (500/529) - transient, retryable
   | 'acp_provider_overloaded' // provider capacity exhausted; safe to continue in a new turn
+  | 'acp_quota_exhausted' // provider quota window exhausted; wait for the reset before retrying
+  | 'acp_billing_exhausted' // provider balance/credits exhausted; top up or switch credentials
   | 'acp_session_storage_incompatible' // -32603 from an incompatible session-persistence root
   | 'acp_resource_not_found' // -32002: Resource not found
   | 'acp_request_cancelled' // -32800: Request cancelled
@@ -1575,7 +1761,7 @@ export type ChatFailedReason =
   | 'acp_parse_error' // -32700: Parse error (invalid JSON)
   | 'acp_unknown_error'; // Other ACP errors not in the predefined list
 
-export type ChatFailedCode = 'git_executable_not_found';
+export type ChatFailedCode = 'git_executable_not_found' | 'antigravity_verification_required';
 
 /**
  * Metadata for the chat_failed system notice
@@ -1605,6 +1791,9 @@ export type AgentWarningMeta = {
   branch?: string;
 };
 
+/** `agent_warning` source: a resumed conversation continued although its workspace could not be fully prepared. */
+export const SESSION_WORKSPACE_RESUME_WARNING_SOURCE = 'sessionWorkspaceResumeDegraded';
+
 /** `agent_warning` sources for a fresh local worktree whose base differs from its remote. */
 export const LOCAL_WORKTREE_BASE_WARNING_SOURCES = {
   remoteAhead: 'localWorktreeBaseFromRemote',
@@ -1621,6 +1810,24 @@ export type SessionForkOriginMeta = {
   sourceSessionId: SessionId;
   sourceTurnId: string;
   sourceTitle: string;
+};
+
+export type SessionSettledTarget = {
+  sessionId: SessionId;
+  title?: string;
+  settledAt: number;
+  deferred?: boolean;
+};
+
+export type SessionSettledSourceSession = {
+  sessionId: SessionId;
+  title?: string;
+};
+
+export type SessionSettledMeta = {
+  targets: SessionSettledTarget[];
+  sourceSession?: SessionSettledSourceSession;
+  sourceTurnId?: string;
 };
 
 /**
@@ -1725,6 +1932,48 @@ export type ScheduleEditProposalMeta = {
 };
 
 /**
+ * Compact main-chat receipt emitted when a Bot's isolated background trigger
+ * context settles a run. Routine outcomes render as a quiet 1-line collapsible
+ * strip; runs needing human input surface their decision card inline.
+ */
+export type BotTriggerReceiptMeta = {
+  readonly receiptId: string;
+  readonly triggerId: string;
+  readonly pluginId: import('./bot-connectors').ConnectorPluginId;
+  readonly triggerTitle: string;
+  readonly workItemId: string;
+  readonly contextSessionId: SessionId;
+  readonly contextTurnId?: string;
+  readonly outcome: 'completed' | 'needs_decision' | 'failed';
+  readonly eventCount: number;
+  readonly summary: string;
+  readonly detailMarkdown?: string;
+  readonly card?: import('./bot-actions').BotProactiveCardSpec;
+  readonly actionResolutions?: Record<string, BotActionResolution>;
+  readonly externalRefs?: import('./bot-work-items').BotExternalRef[];
+  readonly deliveryError?: string;
+  readonly createdAt: number;
+};
+
+export type BotCollabRequestNoticeMeta = {
+  readonly requestId: string;
+  readonly kind?: import('./bot-requests').BotCollabRequestKind;
+  readonly toBotId: import('./ids').BotId;
+  readonly toBotName: string;
+  readonly toOwnerUserId: string;
+  readonly toOwnerName?: string;
+  readonly direction?: 'outgoing' | 'incoming';
+  readonly fromUserId?: string;
+  readonly fromUserName?: string;
+  readonly prompt: string;
+  readonly status?: import('./bot-requests').BotCollabRequestStatus;
+  readonly replyText?: string;
+  readonly rejectionReason?: string;
+  readonly error?: string;
+  readonly createdAt: number;
+};
+
+/**
  * System notice metadata by notice name
  */
 export type SystemNoticeMeta = {
@@ -1738,6 +1987,9 @@ export type SystemNoticeMeta = {
   agent_role_proposal: AgentRoleProposalMeta;
   session_fork_origin: SessionForkOriginMeta;
   agent_switched: AgentSwitchedMeta;
+  bot_trigger_receipt: BotTriggerReceiptMeta;
+  bot_collab_request: BotCollabRequestNoticeMeta;
+  session_settled: SessionSettledMeta;
 };
 
 export const SESSION_IMAGE_MAX_SIZE_BYTES = 5 * 1024 * 1024;
@@ -2116,7 +2368,30 @@ export type MessageContent =
     } & CommentReferencePayload)
   | ({
       type: 'visual_annotation_reference';
-    } & VisualAnnotationReferencePayload);
+    } & VisualAnnotationReferencePayload)
+  | {
+      type: 'bot_message';
+      id: string;
+      body: string;
+      images?: SessionImagePayload[];
+      files?: SessionFilePayload[];
+      replyTo?: BotReplyRef;
+      linkedSessionIds?: SessionId[];
+      card?: BotProactiveCardSpec;
+      actionResolutions?: Record<string, BotActionResolution>;
+      createdAt?: number;
+    }
+  | {
+      type: 'bot_status';
+      status: string;
+      updatedAt?: number;
+    }
+  | {
+      type: 'bot_reaction';
+      emoji: string;
+      targetTurnId?: string;
+      createdAt?: number;
+    };
 
 export type TerminalExitStatus = {
   exitCode?: number | null;
@@ -2200,6 +2475,8 @@ export type ACPTurnConfig = {
   agentRoleRevision?: number;
   agentRoleSnapshot?: import('./message-author').AgentRoleSnapshot;
   issuePRMentions?: IssuePRMention[];
+  /** Coordinator bubble/message reply reference chosen in the composer. */
+  replyTo?: BotReplyRef;
   // continue to chat
   resume?: ACPSessionId;
   /** Lody-originated execution-chain depth. Human input omits this or uses zero. */
@@ -2226,5 +2503,7 @@ export type SessionTurnInputConfig = Partial<ACPTurnConfig> & {
   _lodyDeliveryKind?: import('./message-schemas').SessionHistoryDeliveryKind;
   /** Standalone fire-and-forget creation: no completion receipt returns to the creator, so completion alerts the human. */
   _lodyStandaloneCreate?: true;
+  /** Source of a conversation forked as text. Display only and unsigned; never an execution input. */
+  forkContext?: import('./forked-conversation').ForkedConversationContext;
 };
 import type { OperationCompletionContent, OperationProgressContent } from './session-orchestration';

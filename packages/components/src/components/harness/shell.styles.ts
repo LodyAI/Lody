@@ -46,7 +46,12 @@ export const shell = stylex.create({
     padding: '0 9px 0 6px',
     borderRadius: '9px',
     backgroundColor: hx.panel,
-    boxShadow: `${hx.raise}, inset 0 0 0 1px ${hx.lineSoft}`,
+    boxShadow: {
+      default: `${hx.raise}, inset 0 0 0 1px ${hx.lineSoft}`,
+      ':hover': `${hx.raise}, inset 0 0 0 1px ${hx.line}`,
+      ':focus-visible': `0 0 0 2px ${hx.accent}`,
+    },
+    outline: { default: 'none', ':focus-visible': '2px solid transparent' },
     color: hx.ink,
     fontWeight: 520,
     transitionProperty: 'box-shadow, transform, background-color',
@@ -54,7 +59,6 @@ export const shell = stylex.create({
     transitionTimingFunction: hx.ease,
     ':hover': {
       backgroundColor: `color-mix(in oklab, ${hx.ink} 3%, ${hx.panel})`,
-      boxShadow: `${hx.raise}, inset 0 0 0 1px ${hx.line}`,
     },
     ':active': { transform: 'scale(0.985)' },
   },

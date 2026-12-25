@@ -17,7 +17,7 @@ import { normalizeAgentProcessEnv } from '@/agent/setting';
 import type { ManagedRuntimeProgressCallback } from '@/agent/managed-agent-runtime';
 import { AcpAuthenticationRequiredError } from '@/agent/agent-client';
 import type { ManagedProfileExecution } from './managed-profile';
-import { startCodexCredentialBroker } from './codex-credential-broker';
+import { verifyCodexApiKeyEndpoint } from './codex-credential-broker';
 import { mkdtemp, rm } from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
@@ -270,6 +270,7 @@ export async function fetchAcpCapabilities(
     cliType,
     agentType,
     runtimeOverrides,
+    magpieGatewayUrl: options.magpieGatewayUrl,
     env: probeEnv,
     userExplicitEnv: env,
     managedProfile: options.managedProfile,
@@ -325,6 +326,15 @@ export async function fetchAcpCapabilities(
       onRequestPermission: async () => ({ outcome: { outcome: 'cancelled' } }),
     });
 
+    const codexVerification =
+      options.verifyCodexCredential && options.managedProfile?.kind === 'codex-api-key'
+        ? {
+            baseUrl: options.managedProfile.profile.profile.baseUrl,
+            apiKey: options.managedProfile.candidateKey,
+          }
+        : undefined;
+
+    let fetchedCapabilities: FetchedAcpCapabilities;
     try {
       const sessionResponse = await applyProbeSessionDefaults({
         client,
@@ -334,84 +344,18 @@ export async function fetchAcpCapabilities(
         logger,
         signal: options.signal,
       });
-      // Started before verification and model reads so the wait overlaps them.
+      if (codexVerification && !codexVerification.apiKey) {
+        throw new Error('Codex credential verification requires a candidate key');
+      }
+      // Started before model reads so the wait overlaps them.
       const advertisedCommands = client.waitForAvailableCommands(
         ACP_PROBE_COMMANDS_WAIT_MS,
         options.signal
       );
-      if (options.verifyCodexCredential && options.managedProfile?.kind === 'codex-api-key') {
-        const key = options.managedProfile.candidateKey;
-        if (!key) throw new Error('Codex credential verification requires a candidate key');
-        const broker = await startCodexCredentialBroker({
-          baseUrl: options.managedProfile.profile.profile.baseUrl,
-          apiKey: key,
-          signal: options.signal,
-        });
-        try {
-          const models = normalizeAcpSessionCapabilities(sessionResponse, {
-            agent: { cliType, agentType },
-          }).models;
-          const model = models[0]?.modelId.replace(/\[[^\]]+\]$/, '');
-          if (!model) throw new Error('Codex endpoint did not advertise a model');
-          const response = await fetch(`${broker.baseUrl}/responses`, {
-            method: 'POST',
-            headers: {
-              authorization: `Bearer ${broker.capability}`,
-              'content-type': 'application/json',
-            },
-            body: JSON.stringify({
-              model,
-              input: 'Reply with OK only.',
-              max_output_tokens: 16,
-              tools: [],
-              store: false,
-            }),
-            redirect: 'error',
-            signal: options.signal,
-          });
-          if (!response.ok) {
-            await response.body?.cancel();
-            throw new Error('Codex endpoint could not verify this API Key');
-          }
-          const reader = response.body?.getReader();
-          let text = '';
-          const decoder = new TextDecoder();
-          if (reader) {
-            try {
-              for (;;) {
-                const part = await reader.read();
-                if (part.done) break;
-                text += decoder.decode(part.value, { stream: true });
-                if (text.length > 65_536)
-                  throw new Error('Codex verification response is too large');
-              }
-            } finally {
-              await reader.cancel();
-            }
-          }
-          let value: unknown;
-          try {
-            value = JSON.parse(text);
-          } catch {
-            throw new Error('Codex endpoint did not return a Responses result');
-          }
-          if (
-            !value ||
-            typeof value !== 'object' ||
-            !('object' in value) ||
-            value.object !== 'response' ||
-            !('output' in value) ||
-            !Array.isArray(value.output)
-          ) {
-            throw new Error('Codex endpoint did not return a Responses result');
-          }
-        } finally {
-          await broker.close();
-        }
-      }
       const capabilities = normalizeAcpSessionCapabilities(sessionResponse, {
         sessionFork: client.supportsSessionFork?.() === true,
         sessionTitle: client.supportsSessionTitleGeneration(),
+        systemPrompt: client.supportsSystemPrompt(),
         rateLimits: client.getRateLimitsCapability(),
         acknowledgedSteer: client.supportsAcknowledgedSteer(),
         goalActions: client.getGoalCapability()?.actions.slice(),
@@ -433,7 +377,7 @@ export async function fetchAcpCapabilities(
       // AgentClient already holds response commands, so this resolves at once for them.
       const availableCommands = (await advertisedCommands) ?? capabilities.availableCommands;
       options.signal?.throwIfAborted();
-      return {
+      fetchedCapabilities = {
         ...capabilities,
         availableCommands,
         capabilitySourceVersion,
@@ -449,6 +393,17 @@ export async function fetchAcpCapabilities(
         sessionLabel: `acp-capabilities:${cliType}/${agentType}`,
       });
     }
+
+    if (codexVerification?.apiKey) {
+      await verifyCodexApiKeyEndpoint({
+        baseUrl: codexVerification.baseUrl,
+        apiKey: codexVerification.apiKey,
+        advertisedModels: fetchedCapabilities.models.map((item) => item.modelId),
+        signal: options.signal,
+        logger,
+      });
+    }
+    return fetchedCapabilities;
   } finally {
     try {
       await rm(workdir, { recursive: true, force: true });

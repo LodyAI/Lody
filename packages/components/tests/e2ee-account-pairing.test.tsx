@@ -1,4 +1,5 @@
 // @vitest-environment jsdom
+import { toastManager } from '../src/lib/toast';
 import {
   postHogPrivacy,
   installWorkspaceTelemetryScope,
@@ -14,9 +15,15 @@ import type {
   E2eeWorkspaceRuntime,
 } from '@lody/platform';
 import {
+  CopyCodeButton,
   E2eeAccountPairingApprove,
   E2eeAccountPairingRequest,
 } from '../src/components/pages/e2ee-account-pairing';
+import {
+  E2eeAutomaticPairingInbox,
+  E2eeAutomaticPairingPage,
+  E2eeDeviceRequestsButton,
+} from '../src/components/pages/e2ee-automatic-pairing';
 import { withAccountPairingCode } from '../src/lib/e2ee-account-pairing-ipc';
 import {
   CODE,
@@ -50,7 +57,7 @@ vi.mock('../src/components/pages/e2ee-ledger-verification', () => ({
   },
 }));
 
-let root: Root, container: HTMLDivElement;
+let root: Root | undefined, container: HTMLDivElement | undefined;
 beforeEach(() => {
   Object.assign(globalThis, { IS_REACT_ACT_ENVIRONMENT: true });
   vi.useFakeTimers({ toFake: ['setInterval', 'clearInterval', 'Date'] });
@@ -62,9 +69,16 @@ beforeEach(() => {
   root = createRoot(container);
 });
 afterEach(async () => {
-  await act(async () => root.unmount());
-  container.remove();
-  vi.useRealTimers();
+  const currentRoot = root;
+  const currentContainer = container;
+  root = undefined;
+  container = undefined;
+  try {
+    if (currentRoot) await act(async () => currentRoot.unmount());
+  } finally {
+    currentContainer?.remove();
+    vi.useRealTimers();
+  }
 });
 const text = () => container.textContent ?? '';
 const button = (label: string) => {
@@ -487,16 +501,10 @@ describe('automatic pairing product flow', () => {
     await act(async () => found.click());
   };
   const testId = (id: string) => document.body.querySelector(`[data-testid="${id}"]`);
-  type LostAccess = NonNullable<
-    Parameters<
-      typeof import('../src/components/pages/e2ee-automatic-pairing').E2eeAutomaticPairingPage
-    >[0]['lostAccess']
-  >;
+  type LostAccess = NonNullable<Parameters<typeof E2eeAutomaticPairingPage>[0]['lostAccess']>;
   const renderWaiting = async (runtime: E2eeWorkspaceRuntime, lostAccess?: LostAccess) => {
-    const { E2eeAutomaticPairingPage } =
-      await import('../src/components/pages/e2ee-automatic-pairing');
     await act(async () =>
-      root.render(
+      root!.render(
         <E2eeAutomaticPairingPage
           runtime={runtime}
           workspaceId="w1"
@@ -882,11 +890,6 @@ describe('automatic pairing product flow', () => {
     const phase = () => testId('e2ee-lost-access-confirm')?.getAttribute('data-lost-access-phase');
     await tick(LOST_ACCESS_SLOW_MS);
     expect(text() + document.body.textContent).toContain('e2ee.lostAccess.slow');
-    // An unanswered request cannot be dismissed while its result is pending.
-    await act(async () =>
-      document.body.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true }))
-    );
-    expect(testId('e2ee-lost-access-confirm')).not.toBeNull();
     await tick(LOST_ACCESS_BOUND_MS - LOST_ACCESS_SLOW_MS);
     // Still listed after the bound: unknown, never failed or deleted.
     expect(phase()).toBe('unknown');
@@ -922,9 +925,31 @@ describe('automatic pairing product flow', () => {
     expect(second.submits).toHaveLength(2);
   });
 
+  it('lets a pending deletion be closed and still reports how it ended', async () => {
+    const port = removalPort(async () => true);
+    await renderWaiting(waitingRuntime([]), {
+      workspaceName: 'Alpha',
+      accountRole: 'owner',
+      removal: port.removal,
+      onBackToWorkspaces: () => {},
+      onRemoved: () => {},
+    });
+    await click('e2ee.lostAccess.entry');
+    await act(async () => (testId('e2ee-lost-access-delete') as HTMLButtonElement).click());
+    await typeName('Alpha');
+    await act(async () => (testId('e2ee-lost-access-submit') as HTMLButtonElement).click());
+    await act(async () =>
+      document.body.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true }))
+    );
+    expect(testId('e2ee-lost-access-confirm')).toBeNull();
+    const reported = vi.spyOn(toastManager, 'add');
+    await act(async () => port.settle!.resolve());
+    expect(reported.mock.lastCall?.[0].title).toContain('e2ee.lostAccess.deleted');
+    expect(port.refreshes).toBe(1);
+    reported.mockRestore();
+  });
+
   it('discards a late recovery result after switching account runtime and workspace', async () => {
-    const { E2eeAutomaticPairingPage } =
-      await import('../src/components/pages/e2ee-automatic-pairing');
     let release!: (state: import('@lody/platform').E2eeAutomaticPairingState) => void;
     const pending = new Promise<import('@lody/platform').E2eeAutomaticPairingState>((resolve) => {
       release = resolve;
@@ -993,8 +1018,6 @@ describe('automatic pairing product flow', () => {
   });
 
   it('allows cancel and manual switch while restart is hanging and ignores the late result', async () => {
-    const { E2eeAutomaticPairingPage } =
-      await import('../src/components/pages/e2ee-automatic-pairing');
     let release!: (state: import('@lody/platform').E2eeAutomaticPairingState) => void;
     const pending = new Promise<import('@lody/platform').E2eeAutomaticPairingState>((resolve) => {
       release = resolve;
@@ -1062,8 +1085,6 @@ describe('automatic pairing product flow', () => {
   it.each(['restart', 'replacement', 'during-confirmation', 'legacy'] as const)(
     'requires explicit confirmation for an existing device request and preserves replacements: %s',
     async (scenario) => {
-      const { E2eeAutomaticPairingPage } =
-        await import('../src/components/pages/e2ee-automatic-pairing');
       let native: E2eeAccountPairingRequestState = {
         lookupId: scenario === 'legacy' ? undefined : 'a1'.repeat(16),
         direction: 'approver-shows',
@@ -1147,8 +1168,6 @@ describe('automatic pairing product flow', () => {
     }
   );
   it('shows the native request immediately and advances after verified admission without a check button', async () => {
-    const { E2eeAutomaticPairingPage } =
-      await import('../src/components/pages/e2ee-automatic-pairing');
     let saved: import('@lody/platform').E2eeAutomaticPairingState | null = null;
     let opened = false;
     const waiting: import('@lody/platform').E2eeAutomaticPairingState = {
@@ -1189,8 +1208,6 @@ describe('automatic pairing product flow', () => {
   it.each(['revoked', 'removed'] as const)(
     'stops showing an approved device as syncing once the runtime reports it %s',
     async (phase) => {
-      const { E2eeAutomaticPairingPage } =
-        await import('../src/components/pages/e2ee-automatic-pairing');
       const syncing: import('@lody/platform').E2eeAutomaticPairingState = {
         id: 'request',
         workspaceId: 'w1',
@@ -1245,8 +1262,6 @@ describe('automatic pairing product flow', () => {
     }
   );
   it('retains a deferred approval behind the device requests entry and authorizes only after the new device code is checked', async () => {
-    const { E2eeAutomaticPairingInbox, E2eeDeviceRequestsButton } =
-      await import('../src/components/pages/e2ee-automatic-pairing');
     const focus = vi.spyOn(document, 'hasFocus').mockReturnValue(true);
     const removeTelemetryScope = installWorkspaceTelemetryScope(() => 'ordinary-under-approval');
     setTelemetryRouteTarget('ordinary-under-approval', true);
@@ -1351,8 +1366,6 @@ describe('automatic pairing product flow', () => {
     }
   });
   it('keeps a partly typed approval code across a poll that briefly omits the request', async () => {
-    const { E2eeAutomaticPairingInbox } =
-      await import('../src/components/pages/e2ee-automatic-pairing');
     const focus = vi.spyOn(document, 'hasFocus').mockReturnValue(true);
     const review = {
       id: 'request',
@@ -1408,6 +1421,174 @@ describe('automatic pairing product flow', () => {
       expect(checked).toEqual([CODE]);
     } finally {
       focus.mockRestore();
+    }
+  });
+
+  it('renders unavailable workspaces below the checklist after verifying the pairing code', async () => {
+    const { E2eeAutomaticPairingInbox } =
+      await import('../src/components/pages/e2ee-automatic-pairing');
+    const review = {
+      id: 'request-unavail',
+      workspaceId: 'w1',
+      workspaceName: 'Synthetic team',
+      deviceName: 'Phone',
+      expiresAt: Date.now() + 600_000,
+      phase: 'waiting' as const,
+    };
+    const verified = {
+      ...review,
+      requestId: 'native-request',
+      workspaces: [
+        { workspaceId: 'w1', name: 'Synthetic team' },
+        { workspaceId: 'w2', name: 'Other team' },
+      ],
+      unavailable: [{ workspaceId: 'w3', name: 'Unavailable team' }],
+    };
+    let done = false;
+    const runtime = {
+      pendingAutomaticPairing: async () => [done ? verified : review],
+      verifyAutomaticPairingCode: async () => {
+        done = true;
+        return verified;
+      },
+      approveAutomaticPairing: async () => {},
+      declineAutomaticPairing: async () => {},
+    } as unknown as E2eeWorkspaceRuntime;
+    await act(async () =>
+      root.render(
+        <E2eeAutomaticPairingInbox runtime={runtime}>
+          <div />
+        </E2eeAutomaticPairingInbox>
+      )
+    );
+    const input = document.querySelector<HTMLInputElement>('[data-testid="e2ee-approval-code"]')!;
+    await act(async () => {
+      Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value')!.set!.call(input, CODE);
+      input.dispatchEvent(new Event('input', { bubbles: true }));
+    });
+    await act(async () =>
+      document.querySelector<HTMLButtonElement>('[data-testid="e2ee-approval-check"]')!.click()
+    );
+    const list = document.querySelector('[data-testid="e2ee-approval-workspaces"]');
+    const note = document.querySelector('[data-testid="e2ee-approval-unavailable"]');
+    expect(list).not.toBeNull();
+    expect(note).not.toBeNull();
+    expect(note!.textContent).toContain('e2ee.accountPair.approve.unavailable');
+    expect(list!.compareDocumentPosition(note!) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
+  });
+
+  it('resets pairing inbox requests and open approval dialog when accountKey changes without remounting children', async () => {
+    const { useEffect } = await import('react');
+    const { useE2eeDeviceRequests } = await import('../src/components/pages/e2ee-device-requests');
+    let childMounts = 0;
+    let childUnmounts = 0;
+    let observedCount = -1;
+    function ChildConsumer() {
+      const ui = useE2eeDeviceRequests();
+      observedCount = ui?.count ?? -1;
+      useEffect(() => {
+        childMounts += 1;
+        return () => {
+          childUnmounts += 1;
+        };
+      }, []);
+      return <span data-testid="inbox-count">{ui?.count ?? -1}</span>;
+    }
+
+    const reviewA = {
+      id: 'req-account-a',
+      workspaceId: 'w-a',
+      workspaceName: 'Vault A',
+      deviceName: 'Alice Laptop',
+      expiresAt: Date.now() + 600_000,
+      phase: 'waiting' as const,
+    };
+    let resolveLatePollA!: (rows: (typeof reviewA)[]) => void;
+    let pollCallsA = 0;
+    // Partial runtime fixture exercising only the automatic-pairing inbox surface.
+    const runtimeA = {
+      pendingAutomaticPairing: vi.fn(async () => {
+        pollCallsA += 1;
+        if (pollCallsA === 1) return [reviewA];
+        return new Promise<(typeof reviewA)[]>((resolve) => {
+          resolveLatePollA = resolve;
+        });
+      }),
+      subscribeAutomaticPairing: (onChange: () => void) => {
+        triggerPollA = onChange;
+        return () => {};
+      },
+    } as unknown as E2eeWorkspaceRuntime;
+    let triggerPollA: (() => void) | undefined;
+    // Partial runtime fixture for the switched-to account with no pending requests.
+    const runtimeB = {
+      pendingAutomaticPairing: vi.fn(async () => []),
+    } as unknown as E2eeWorkspaceRuntime;
+
+    await act(async () =>
+      root.render(
+        <E2eeAutomaticPairingInbox accountKey="user-a" runtime={runtimeA}>
+          <ChildConsumer />
+        </E2eeAutomaticPairingInbox>
+      )
+    );
+    expect(childMounts).toBe(1);
+    expect(childUnmounts).toBe(0);
+    expect(observedCount).toBe(1);
+    expect(document.querySelector('[data-testid="e2ee-approval-code"]')).not.toBeNull();
+
+    // Start a second poll for user-a that will resolve only after switching to user-b.
+    await act(async () => {
+      triggerPollA?.();
+    });
+
+    await act(async () =>
+      root.render(
+        <E2eeAutomaticPairingInbox accountKey="user-b" runtime={runtimeB}>
+          <ChildConsumer />
+        </E2eeAutomaticPairingInbox>
+      )
+    );
+    expect(childMounts).toBe(1);
+    expect(childUnmounts).toBe(0);
+    expect(observedCount).toBe(0);
+    expect(container.querySelector('[data-testid="inbox-count"]')?.textContent).toBe('0');
+    expect(document.querySelector('[data-testid="e2ee-approval-code"]')).toBeNull();
+
+    // Late poll from user-a must not leak into user-b.
+    await act(async () => {
+      resolveLatePollA?.([reviewA]);
+      await Promise.resolve();
+    });
+    expect(observedCount).toBe(0);
+    expect(document.querySelector('[data-testid="e2ee-approval-code"]')).toBeNull();
+  });
+
+  it('falls back to execCommand copy and shows manual copy hint when every clipboard path fails', async () => {
+    const originalClipboard = Object.getOwnPropertyDescriptor(navigator, 'clipboard');
+    const originalExecCommand = Object.getOwnPropertyDescriptor(document, 'execCommand');
+    Object.defineProperty(navigator, 'clipboard', {
+      configurable: true,
+      value: { writeText: vi.fn().mockRejectedValue(new Error('insecure context')) },
+    });
+    const execCommand = vi.fn().mockReturnValueOnce(true).mockReturnValueOnce(false);
+    Object.defineProperty(document, 'execCommand', {
+      configurable: true,
+      value: execCommand,
+    });
+    try {
+      await act(async () => root.render(<CopyCodeButton value={CODE} />));
+      await act(async () => container.querySelector('button')!.click());
+      expect(container.textContent).toContain('e2ee.accountPair.copied');
+      expect(container.textContent).not.toContain('e2ee.accountPair.copyFailed');
+
+      await act(async () => container.querySelector('button')!.click());
+      expect(container.textContent).toContain('e2ee.accountPair.copyFailed');
+    } finally {
+      if (originalClipboard) Object.defineProperty(navigator, 'clipboard', originalClipboard);
+      else Reflect.deleteProperty(navigator, 'clipboard');
+      if (originalExecCommand) Object.defineProperty(document, 'execCommand', originalExecCommand);
+      else Reflect.deleteProperty(document, 'execCommand');
     }
   });
 });

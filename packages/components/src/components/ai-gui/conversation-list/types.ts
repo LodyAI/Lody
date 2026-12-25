@@ -54,8 +54,8 @@ export interface ConversationScrollerState {
 export interface ConversationScrollerProps {
   sessionId: SessionId;
   /** Keyed row elements in list order: leading row, conversation rows, activity row. */
-  rows: readonly ReactElement[];
-  /** What the engine knows about each row, aligned with `rows`. */
+  renderRow: (index: number) => ReactElement | null;
+  /** What the engine knows about each row, aligned with `renderRow`. */
   rowMeta: readonly EngineRow[];
   item: ConversationRowComponent;
   /** List indexes native selection needs mounted; must commit synchronously. */

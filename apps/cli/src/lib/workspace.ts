@@ -2,7 +2,7 @@ import { ConvexHttpClient } from 'convex/browser';
 import { makeFunctionReference } from 'convex/server';
 import { CloudE2eeDeviceRevoked } from './cloud-e2ee-errors';
 import { z } from 'zod';
-import { api } from '@lody/cloud-api';
+import { api, type CloudMachineLifecycleState, type CloudMachinePowerState } from '@lody/cloud-api';
 import { BILLING_PLAN_TIERS, type ScheduleTrigger } from '@lody/shared';
 import { LODY_AUTH_URL } from '@/utils/const';
 
@@ -205,12 +205,16 @@ const LEGACY_REQUESTER_USER_ID_VALIDATOR_ERROR =
   /ArgumentValidationError[\s\S]*extra field `requesterUserId`/;
 
 export async function registerMachineAccessForCliToken(input: {
+  codeCollabV3StreamsContext?: import('@lody/shared/code-collab-v3').CodeCollabV3TrustedRemoteContext;
   token: string;
   workspaceId: string;
   machineId: string;
 }): Promise<RegisterMachineAccessResult> {
   const client = createAuthConvexClient();
   const raw = await client.mutation(api.machines.upsertMachineRegistrationFromCliToken, {
+    ...(input.codeCollabV3StreamsContext && {
+      codeCollabV3StreamsContext: input.codeCollabV3StreamsContext,
+    }),
     cliToken: input.token,
     workspaceId: input.workspaceId,
     machineId: input.machineId,
@@ -324,6 +328,84 @@ export async function deleteScheduleAlarmForCliToken(
   const client = createAuthConvexClient();
   const raw = await client.mutation(deleteScheduleAlarmForCliMutation, input);
   return DeleteScheduleAlarmResultSchema.parse(raw);
+}
+
+const CLOUD_MACHINE_LIFECYCLE_STATES = [
+  'provisioning',
+  'ready',
+  'updating_spec',
+  'error',
+  'removing',
+  'removed',
+] as const satisfies readonly CloudMachineLifecycleState[];
+
+const CLOUD_MACHINE_POWER_STATES = [
+  'asleep',
+  'waking',
+  'awake',
+  'stopping',
+  'unknown',
+] as const satisfies readonly CloudMachinePowerState[];
+
+export type EnsureCloudMachineAwakeForCliInput = {
+  cliToken: string;
+  workspaceId: string;
+  lodyMachineId: string;
+  requesterUserId?: string;
+  localProjectId?: string;
+  callerObservedOffline?: boolean;
+};
+
+const EnsureCloudMachineAwakeForCliResultSchema = z.discriminatedUnion('kind', [
+  z
+    .object({
+      kind: z.literal('not_cloud_machine'),
+      wakeScheduled: z.literal(false),
+    })
+    .passthrough(),
+  z
+    .object({
+      kind: z.literal('cloud_machine'),
+      wakeable: z.boolean(),
+      wakeScheduled: z.boolean(),
+      lifecycleState: z.enum(CLOUD_MACHINE_LIFECYCLE_STATES),
+      powerState: z.enum(CLOUD_MACHINE_POWER_STATES),
+    })
+    .passthrough(),
+]);
+
+export type EnsureCloudMachineAwakeForCliResult = z.infer<
+  typeof EnsureCloudMachineAwakeForCliResultSchema
+>;
+
+const ensureCloudMachineAwakeForCliMutation = makeFunctionReference<
+  'mutation',
+  EnsureCloudMachineAwakeForCliInput,
+  unknown
+>('cloudMachines:ensureAwakeForCli');
+
+export async function ensureCloudMachineAwakeForCliToken(
+  input: EnsureCloudMachineAwakeForCliInput
+): Promise<EnsureCloudMachineAwakeForCliResult | null> {
+  const client = createAuthConvexClient();
+  try {
+    const raw = await client.mutation(ensureCloudMachineAwakeForCliMutation, {
+      cliToken: input.cliToken,
+      workspaceId: input.workspaceId,
+      lodyMachineId: input.lodyMachineId,
+      ...(input.requesterUserId !== undefined ? { requesterUserId: input.requesterUserId } : {}),
+      ...(input.localProjectId !== undefined ? { localProjectId: input.localProjectId } : {}),
+      ...(input.callerObservedOffline !== undefined
+        ? { callerObservedOffline: input.callerObservedOffline }
+        : {}),
+    });
+    return EnsureCloudMachineAwakeForCliResultSchema.parse(raw);
+  } catch (error) {
+    if (error instanceof Error && MISSING_PUBLIC_FUNCTION_ERROR.test(error.message)) {
+      return null;
+    }
+    throw error;
+  }
 }
 
 /**

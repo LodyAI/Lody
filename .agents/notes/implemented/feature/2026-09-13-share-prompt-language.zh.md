@@ -11,7 +11,7 @@ Translation: current
 按需求改用同一个 i18n 实例生成 Prompt。静态客户端返回已校验的访问元信息，
 访客界面负责翻译文案。授权和过期规则保持不变。
 
-此决定仅替代[静态分享提案](../../proposed/architecture/2026-09-12-static-session-sharing.md)
+此决定仅替代[静态分享提案](../architecture/2026-09-12-static-session-sharing.md)
 中的固定英文策略。若在传输客户端维护翻译，会重复界面的语言规则，
 因此 `createAgentAccess` 改为返回已校验 URL 和过期时间。
 中英文模板保留相同的“仅供参考”“禁止转发给无关服务”及过期提示。

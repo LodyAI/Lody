@@ -172,24 +172,12 @@ export const queueSurface = stylex.create({
     boxShadow: { default: 'none', ':focus-visible': `inset 0 0 0 2px ${colors.accent}` },
     outline: 'none',
   },
-  steer: {
-    display: 'inline-flex',
+  primaryActions: {
+    display: 'flex',
     alignItems: 'center',
     flexShrink: 0,
-    height: 20,
-    paddingInline: space[2],
-    borderRadius: radius.full,
-    borderWidth: 0,
-    backgroundColor: { default: colors.trayBackground, ':hover': colors.selectedFill },
-    color: colors.secondaryLabel,
-    fontSize: text.captionSize,
-    fontWeight: 500,
-    letterSpacing: text.controlTracking,
-    cursor: 'pointer',
-    transitionProperty: 'background-color, color',
-    transitionDuration: duration.fast,
-    boxShadow: { default: 'none', ':focus-visible': `0 0 0 2px ${colors.accent}` },
-    outline: 'none',
+    gap: space[1],
+    marginInlineEnd: space[1],
   },
 
   sectionLabel: {

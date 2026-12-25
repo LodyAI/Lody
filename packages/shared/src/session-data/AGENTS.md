@@ -74,12 +74,13 @@
   nested transcript streaming fields in `schema.ts`; legacy rows stay unchanged.
 - Root and normalized child ACP tools share `buildToolCallMessageForHistory` and
   `mergeToolCallMessage` in `acp/history-apply.ts`: omit read bodies/edit diff text,
-  strip images/unused resource bytes, and bound terminal commands/output identically.
+  strip image/unused resource bytes, and bound terminal commands/output identically.
   Derive paths before filtering; preserve omitted vs explicitly cleared lists and
   monotonic status. Keep only displayed switch-mode plans and scheduling raw fields,
   not generic raw or provider metadata copies. Permission enrichment preserves stored
   content except unanswered switch-mode reviews, whose supplied review content replaces
-  streamed argument previews; malformed new retained values reach writer validation. CLI edit evidence
+  streamed argument previews; malformed new retained values reach writer validation.
+  Permission targeting shares `permission-request.ts` predicates; finished entries require `finalized-continuation`. CLI edit evidence
   consumes enriched notifications with the original owning turn, not stored diff bodies.
 
 - Submissions append on the live doc as local commits; transports upload only
@@ -112,3 +113,4 @@
   mutation, and compare content independent of object key order for no-op writes.
   Keep canonical metadata when merging aliases; repair an alias-only card's id in
   place even when its content is unchanged. Stored extensions must remain no-ops.
+- Store `SessionEntry.threadRoots` as a newline-delimited primitive string (never a nested `LoroList`) bounded by `BOT_THREAD_ROOTS_MAX_CHARS`, updated via `parseThreadRootsScalar` and `mergeThreadRootsScalar` (`bot-threads.ts`) so shallow directory reads stay O(1).

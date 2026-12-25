@@ -1,4 +1,5 @@
-import { Download, Laptop, MonitorDown, Smartphone } from 'lucide-react';
+import { Download } from 'lucide-react';
+import { PlatformIcon } from './platform-icon';
 import { useEffect, useState } from 'react';
 import { SiteAnchor } from '@site/components/site-anchor';
 import type { SiteLocale } from '@site/src/site-pages/shared';
@@ -192,13 +193,7 @@ function NightlyDownloadsForPlatform({
               .map((downloadPlatform) => (
                 <article className="download-card" key={downloadPlatform}>
                   <div className="download-card__header">
-                    {downloadPlatform === 'android' ? (
-                      <Smartphone aria-hidden="true" />
-                    ) : downloadPlatform === 'win' ? (
-                      <MonitorDown aria-hidden="true" />
-                    ) : (
-                      <Laptop aria-hidden="true" />
-                    )}
+                    <PlatformIcon platform={downloadPlatform} />
                     <h3>
                       {downloadPlatform === 'mac'
                         ? 'macOS'
@@ -244,7 +239,9 @@ function NightlyDownloadsForPlatform({
           )}
         </div>
       )}
-      {platform === 'desktop' && <p className="download-nightly__switching">{t.switching}</p>}
+      {platform === 'desktop' && release && (
+        <p className="download-nightly__switching">{t.switching}</p>
+      )}
     </div>
   );
 }

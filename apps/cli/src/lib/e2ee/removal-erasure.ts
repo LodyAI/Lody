@@ -1,11 +1,11 @@
 import { eraseIdentityPluginCustody } from '../../plugins/identity-plugin-vault';
 import { randomBytes } from 'node:crypto';
-import { lstat, open, readFile, rename, rm, unlink } from 'node:fs/promises';
+import { lstat, open, readdir, readFile, rename, rm, unlink } from 'node:fs/promises';
 import { join } from 'node:path';
 import { Effect, Result } from 'effect';
 import { z } from 'zod';
 import { leaseE2eeIdentity } from '@lody/shared/node/e2ee-identity';
-import { clearCachedCliE2eeKeyring, makeCliE2eeCustody, type MachineKeyring } from './custody';
+import { makeCliE2eeCustody } from './custody';
 import { CLI_E2EE_REMOTE_ACTIVATION_FILE, cliE2eeIdentityDirectory } from './retained-binding';
 import {
   acquirePairingMutex,
@@ -200,12 +200,80 @@ export async function wipeRevokedRoost(directory: string, receipt: DeviceRevoked
   );
 }
 
+const runtimeDirectoryFor = (directory: string, signingPublicKey: string) =>
+  join(directory, 'runtime', signingPublicKey);
+
+/** Removes the epoch keys and runtime journals of exactly the revoked identity the receipt
+ * names, after its owners drain. Its own open is refused from the receipt alone, so a busy
+ * lease or a failed deletion only leaves them for the next open. */
+export async function wipeRevokedRuntime(directory: string, receipt: DeviceRevokedReceipt) {
+  const path = runtimeDirectoryFor(directory, receipt.signingPublicKey);
+  try {
+    if (!(await roostDirectoryExists(path))) return;
+    await Effect.runPromise(
+      Effect.scoped(
+        Effect.gen(function* () {
+          yield* leaseE2eeIdentity(directory, true);
+          yield* Effect.tryPromise(() => rm(path, { recursive: true, force: true }));
+        })
+      )
+    );
+  } catch {
+    undefined;
+  }
+}
+
+/** Where a confirmed-revoked machine identity waits until its replacement is active. The
+ * device ID locates its credential; earlier versions left it out. */
+export const revokedMachineDevicePath = (
+  directory: string,
+  genesisHash: string,
+  signingPublicKey: string,
+  deviceId: string
+) =>
+  join(
+    directory,
+    'custody',
+    `${genesisHash}-${signingPublicKey}-${deviceId}.machine-revoked.device`
+  );
+const revokedMachineDevice =
+  /^([0-9a-f]{64})-([0-9a-f]{64})(?:-([0-9a-f]{64}))?\.machine-revoked\.device$/;
+
+/** Deletes the key material of revoked identities this machine has replaced. Call under the
+ * identity lease once `activation.json` names the new identity. Only a confirmed revocation
+ * gives a file that name, and it is deleted last, so an interrupted deletion resumes at the
+ * next open. The new identity is already usable: a failure never stops it. */
+export async function eraseReplacedMachineIdentities(
+  directory: string,
+  active: { readonly genesisHash: string; readonly signingPublicKey: string }
+) {
+  const custody = join(directory, 'custody');
+  for (const name of await readdir(custody).catch(() => [])) {
+    const [, genesisHash, signingPublicKey, deviceId] = revokedMachineDevice.exec(name) ?? [];
+    if (
+      genesisHash !== active.genesisHash ||
+      !signingPublicKey ||
+      signingPublicKey === active.signingPublicKey
+    )
+      continue;
+    try {
+      await rm(runtimeDirectoryFor(directory, signingPublicKey), { recursive: true, force: true });
+      if (deviceId)
+        await rm(join(custody, `device-credential-${genesisHash}-${deviceId}.sealed`), {
+          force: true,
+        });
+      await rm(join(custody, name), { force: true });
+    } catch {
+      undefined;
+    }
+  }
+}
+
 /** Only after the caller's workspace owners drain. Acquires both the identity lease
  * and pairing mutex (fail-closed on busy), then wipes roost and custody before markers. */
 export async function eraseRemovedWorkspace(options: {
   accountId: string;
   workspaceId: string;
-  keyring?: MachineKeyring;
   expectedSigningPublicKey?: string;
 }): Promise<boolean> {
   const directory = cliE2eeIdentityDirectory(options.accountId, options.workspaceId);
@@ -239,7 +307,6 @@ export async function eraseRemovedWorkspace(options: {
             Effect.gen(function* () {
               const custody = yield* makeCliE2eeCustody({
                 directory: join(directory, 'custody'),
-                keyring: options.keyring,
               });
               const { Bytes } = yield* Effect.promise(() => import('@lody/e2ee-core/protocol'));
               const genesis = yield* Effect.fromResult(
@@ -264,7 +331,6 @@ export async function eraseRemovedWorkspace(options: {
           });
           for (const name of ['custody', 'runtime'])
             await rm(join(directory, name), { recursive: true, force: true });
-          clearCachedCliE2eeKeyring(join(directory, 'custody'));
           for (const name of [
             CLI_E2EE_REMOTE_ACTIVATION_FILE,
             'remote-bootstrap.json',

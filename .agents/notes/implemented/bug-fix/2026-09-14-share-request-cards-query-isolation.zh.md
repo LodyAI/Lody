@@ -37,7 +37,7 @@ Convex 报告查询失败的常规方式：在查询恢复之前，每次渲染�
 ## 决定
 
 该功能自身的决策仍记录在
-[分享笔记](../feature/2026-09-09-session-sharing.zh.md)中，这里只关心其失败落在哪里。
+[分享笔记](../../archived/feature/2026-09-09-session-sharing.zh.md)中，这里只关心其失败落在哪里。
 `SessionShareRequestCards` 将 `RequestCards` 包在一个内联 `ErrorBoundary` 中
 （`resetKeys` 取用户、工作区与会话，与既有的重挂载 key 一致）。回退 UI 是一行状态提示
 加 **Retry**：点击后重置边界并重新订阅；若后端仍然故障，提示会立即回来，而由于边界没有

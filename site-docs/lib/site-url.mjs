@@ -13,6 +13,23 @@ const PAGE_PATH = new RegExp(
 const FILE_EXTENSION =
   /\.(?:avif|css|csv|gif|html?|ico|jpe?g|js|json|map|mdx?|mp[34]|pdf|png|svg|tar|tgz|txt|wasm|webm|webp|woff2?|xml|zip)$/iu;
 
+/** Fumadocs route groups organize content without changing published URLs. */
+export function mdxSlug(relative) {
+  const segments = relative.replace(/\.mdx?$/u, '').split('/');
+  const page = segments.pop();
+  const routeSegments = segments.filter((segment) => !/^\(.+\)$/u.test(segment));
+
+  if (page && page !== 'index') {
+    routeSegments.push(page);
+  }
+
+  return routeSegments.join('/');
+}
+
+export function isBlogGuideSource(relative) {
+  return relative.startsWith('guides/') || relative.startsWith('(guides)/');
+}
+
 /** Directory URL for a known page; a dot in a page slug is not a file extension. */
 export function pageHref(href) {
   const pathname = href.split(/[?#]/u, 1)[0];

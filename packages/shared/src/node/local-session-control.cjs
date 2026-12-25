@@ -553,6 +553,24 @@ function isLocalSessionControlRequest(value) {
     );
   }
 
+  if (value.type === 'session/bot-diagnostics') {
+    return (
+      typeof value.sessionId === 'string' &&
+      typeof value.machineId === 'string' &&
+      typeof value.workspaceId === 'string'
+    );
+  }
+
+  if (value.type === 'session/bot-triggers' || value.type === 'session/bot-requests') {
+    return (
+      typeof value.sessionId === 'string' &&
+      typeof value.machineId === 'string' &&
+      typeof value.workspaceId === 'string' &&
+      isObjectRecord(value.action) &&
+      typeof value.action.kind === 'string'
+    );
+  }
+
   if (value.type === 'machine/dsh-providers') {
     return (
       typeof value.machineId === 'string' &&
@@ -728,6 +746,25 @@ function isLocalSessionControlRequest(value) {
         (typeof source.base64 === 'string' &&
           source.base64.length > 0 &&
           source.base64.length <= 27962028))
+    );
+  }
+
+  if (value.type === 'today/asset-store-local' || value.type === 'today/asset-resolve-local') {
+    if (
+      !['machineId', 'workspaceId'].every(
+        (key) => typeof value[key] === 'string' && value[key].trim().length > 0
+      ) ||
+      typeof value.assetId !== 'string' ||
+      !/^ta_[0-9A-HJKMNP-TV-Z]{26}$/.test(value.assetId)
+    )
+      return false;
+    if (value.type === 'today/asset-resolve-local') return true;
+    return (
+      typeof value.mime === 'string' &&
+      SESSION_IMAGE_ALLOWED_MIME_TYPES.has(value.mime) &&
+      typeof value.base64 === 'string' &&
+      value.base64.length > 0 &&
+      value.base64.length <= 13981016
     );
   }
 
@@ -908,6 +945,37 @@ function isLocalSessionControlResponse(value) {
       typeof value.sessionId === 'string' &&
       typeof value.success === 'boolean' &&
       isOptionalString(value.error)
+    );
+  }
+
+  if (value.type === 'session/bot-diagnostics_response') {
+    return (
+      typeof value.sessionId === 'string' &&
+      typeof value.observedAt === 'number' &&
+      Array.isArray(value.cursors) &&
+      Array.isArray(value.operations) &&
+      Array.isArray(value.waits)
+    );
+  }
+
+  if (value.type === 'session/bot-triggers_response') {
+    return (
+      typeof value.sessionId === 'string' &&
+      typeof value.ok === 'boolean' &&
+      isOptionalString(value.error) &&
+      isOptionalString(value.triggerId) &&
+      isOptionalString(value.connectionId)
+    );
+  }
+
+  if (value.type === 'session/bot-requests_response') {
+    return (
+      typeof value.sessionId === 'string' &&
+      typeof value.ok === 'boolean' &&
+      isOptionalString(value.error) &&
+      isOptionalString(value.requestId) &&
+      isOptionalString(value.status) &&
+      isOptionalString(value.draftReplyText)
     );
   }
 
@@ -1220,6 +1288,19 @@ function isLocalSessionControlResponse(value) {
   if (value.type === 'session/image-resolve-local_response') {
     return (
       typeof value.sessionId === 'string' &&
+      typeof value.success === 'boolean' &&
+      isOptionalString(value.error) &&
+      isOptionalString(value.path) &&
+      (!value.success || (typeof value.path === 'string' && value.path.trim().length > 0))
+    );
+  }
+
+  if (value.type === 'today/asset-store-local_response') {
+    return typeof value.success === 'boolean' && isOptionalString(value.error);
+  }
+
+  if (value.type === 'today/asset-resolve-local_response') {
+    return (
       typeof value.success === 'boolean' &&
       isOptionalString(value.error) &&
       isOptionalString(value.path) &&

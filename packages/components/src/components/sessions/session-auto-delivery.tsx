@@ -9,6 +9,7 @@ import {
   Clock,
   GitMerge,
   GitPullRequestArrow,
+  Info,
   Plus,
   Rocket,
   Wrench,
@@ -19,9 +20,17 @@ import { Dialog } from '@lody/ui/dialog';
 import { Toggle } from '@lody/ui/toggle';
 import { colors } from '@lody/ui/tokens/colors.stylex';
 import { space, text } from '@lody/ui/tokens/scales.stylex';
-import type { SessionAutoDelivery } from '@lody/shared';
+import {
+  formatPullRequestShortLabel,
+  isAutoDeliveryMarkingPrReady,
+  type GitHostKind,
+  type SessionAutoDelivery,
+} from '@lody/shared';
 import type { AutoDeliverMergeMethod, AutoDeliverOptions } from '@lody/shared/automations';
 import { formatLocalizedRelativeTime } from '@/lib/format-relative-time';
+import type { SessionInfoBarAutoDeliveryDisabledReason } from './session-info-action-state';
+import { themeColors } from '../../style/theme-colors.stylex';
+import { themeFontWeight, themeRadius } from '../../style/theme-scale.stylex';
 import {
   SessionAutomationNoteFooterSpacer,
   SessionAutomationNoteNudge,
@@ -116,6 +125,56 @@ const styles = stylex.create({
     display: 'flex',
     flexDirection: 'column',
     gap: space[2],
+  },
+  noPrCallout: {
+    display: 'flex',
+    alignItems: 'flex-start',
+    gap: space[2],
+    paddingBlock: '10px',
+    paddingInline: space[3],
+    borderRadius: themeRadius.lg,
+    borderWidth: '1px',
+    borderStyle: 'solid',
+    borderColor: themeColors.border,
+    backgroundColor: 'hsl(var(--muted) / 0.55)',
+    color: themeColors.mutedForeground,
+  },
+  noPrCalloutIcon: {
+    flexShrink: 0,
+    marginTop: '2px',
+    color: colors.secondaryLabel,
+  },
+  noPrCalloutContent: {
+    display: 'flex',
+    flexDirection: 'column',
+    gap: '2px',
+    minWidth: 0,
+  },
+  noPrCalloutTitle: {
+    fontSize: text.captionSize,
+    lineHeight: text.captionLeading,
+    fontWeight: themeFontWeight.semibold,
+    color: themeColors.foreground,
+  },
+  noPrCalloutBody: {
+    fontSize: text.captionSize,
+    lineHeight: text.captionLeading,
+    color: themeColors.mutedForeground,
+  },
+  dialogTitleRow: {
+    display: 'inline-flex',
+    alignItems: 'center',
+    gap: space[1.5],
+  },
+  dialogTitleIcon: {
+    color: themeColors.mutedForeground,
+    flexShrink: 0,
+  },
+  dialogTitleIconActive: {
+    color: themeColors.statusSuccess,
+  },
+  dialogRowsMuted: {
+    opacity: 0.55,
   },
 });
 
@@ -212,31 +271,166 @@ export type AutoDeliveryPullRequestChoice = {
   label: string;
 };
 
-/** Opened from the Info Bar: choose steps, merge method, and optional target PRs. */
-export function AutoDeliveryDialog({
-  open,
-  onOpenChange,
-  onStart,
-  openPullRequests,
-  busy,
-}: {
-  open: boolean;
+export type AutoDeliveryStartPrState =
+  | {
+      kind: 'linked';
+      openPullRequests: readonly [
+        AutoDeliveryPullRequestChoice,
+        ...AutoDeliveryPullRequestChoice[],
+      ];
+    }
+  | {
+      kind: 'no-pr-has-changes';
+      onCreatePrOnly?: () => void;
+      createPrDisabled?: boolean;
+    }
+  | { kind: 'no-pr-no-changes' };
+
+type AutoDeliveryDialogBodyProps = {
   onOpenChange: (open: boolean) => void;
-  onStart: (options: AutoDeliverOptions) => void | Promise<boolean | void>;
-  openPullRequests?: readonly AutoDeliveryPullRequestChoice[];
-  busy?: boolean;
-}) {
+  provider?: GitHostKind;
+} & (
+  | {
+      mode: 'manage';
+      initialOptions?: AutoDeliverOptions | null;
+      openPullRequests?: readonly AutoDeliveryPullRequestChoice[];
+      onSave: (options: AutoDeliverOptions) => void;
+      onTurnOff: () => void;
+    }
+  | {
+      mode: 'start';
+      initialOptions?: AutoDeliverOptions | null;
+      prState: AutoDeliveryStartPrState;
+      onStart: (options: AutoDeliverOptions) => void;
+    }
+);
+
+export type AutoDeliveryDialogProps = AutoDeliveryDialogBodyProps & {
+  open: boolean;
+};
+
+type AutoDeliveryDialogMode = 'manage' | 'linked' | 'no-pr-has-changes' | 'no-pr-no-changes';
+
+function getAutoDeliveryDialogCopy(
+  t: TFunction,
+  provider: GitHostKind,
+  mode: AutoDeliveryDialogMode
+) {
+  const isGitLab = provider === 'gitlab';
+  const description = isGitLab
+    ? t(
+        'sessions.autoDelivery.descriptionMr',
+        'The agent keeps this MR moving. Turns off after the merge.'
+      )
+    : t(
+        'sessions.autoDelivery.description',
+        'The agent keeps this PR moving. Turns off after the merge.'
+      );
+  const targetPrsLabel = isGitLab
+    ? t('sessions.autoDelivery.targetMrs', 'Merge requests')
+    : t('sessions.autoDelivery.targetPrs', 'Pull requests');
+  const closeLabel =
+    mode === 'no-pr-no-changes' ? t('common.close', 'Close') : t('common.cancel', 'Cancel');
+  const createOnlyLabel = isGitLab
+    ? t('sessions.autoDelivery.createMrOnly', 'Create MR only')
+    : t('sessions.autoDelivery.createPrOnly', 'Create PR only');
+
+  const callout =
+    mode === 'no-pr-has-changes'
+      ? {
+          icon: GitPullRequestArrow,
+          title: isGitLab
+            ? t('sessions.autoDelivery.noMrTitle', 'This conversation is not linked to an MR yet')
+            : t('sessions.autoDelivery.noPrTitle', 'This conversation is not linked to a PR yet'),
+          body: isGitLab
+            ? t(
+                'sessions.autoDelivery.noMrHasChangesBody',
+                'Changes were detected on this branch. Create an MR first, or start now to have the agent open one and continue automatically.'
+              )
+            : t(
+                'sessions.autoDelivery.noPrHasChangesBody',
+                'Changes were detected on this branch. Create a PR first, or start now to have the agent open one and continue automatically.'
+              ),
+        }
+      : mode === 'no-pr-no-changes'
+        ? {
+            icon: Info,
+            title: isGitLab
+              ? t(
+                  'sessions.autoDelivery.noMrNoChangesTitle',
+                  'No MR is linked and there are no changes yet'
+                )
+              : t(
+                  'sessions.autoDelivery.noPrNoChangesTitle',
+                  'No PR is linked and there are no changes yet'
+                ),
+            body: isGitLab
+              ? t(
+                  'sessions.autoDelivery.noMrNoChangesBody',
+                  'Auto delivery watches CI and merge status on a linked MR. Make changes or create an MR first, then turn it on.'
+                )
+              : t(
+                  'sessions.autoDelivery.noPrNoChangesBody',
+                  'Auto delivery watches CI and merge status on a linked PR. Make changes or create a PR first, then turn it on.'
+                ),
+          }
+        : null;
+
+  let submitLabel: string;
+  switch (mode) {
+    case 'manage':
+      submitLabel = t('common.save', 'Save');
+      break;
+    case 'no-pr-no-changes':
+      submitLabel = isGitLab
+        ? t('sessions.autoDelivery.needChangesOrMr', 'Create changes or an MR first')
+        : t('sessions.autoDelivery.needChangesOrPr', 'Create changes or a PR first');
+      break;
+    case 'no-pr-has-changes':
+      submitLabel = isGitLab
+        ? t('sessions.autoDelivery.createMrAndStart', 'Create MR & Start')
+        : t('sessions.autoDelivery.createPrAndStart', 'Create PR & Start');
+      break;
+    case 'linked':
+      submitLabel = t('sessions.autoDelivery.start', 'Start');
+      break;
+  }
+
+  return { description, targetPrsLabel, closeLabel, createOnlyLabel, callout, submitLabel };
+}
+
+function AutoDeliveryDialogBody(props: AutoDeliveryDialogBodyProps) {
+  const { onOpenChange, provider = 'github' } = props;
   const { t } = useTranslation();
-  const [options, setOptions] = useState(DEFAULT_AUTO_DELIVER_OPTIONS);
-  const [selectedPrUrls, setSelectedPrUrls] = useState<string[] | null>(null);
-  const [submitting, setSubmitting] = useState(false);
-  const disabled = busy || submitting;
+  const [options, setOptions] = useState<AutoDeliverOptions>(
+    () => props.initialOptions ?? DEFAULT_AUTO_DELIVER_OPTIONS
+  );
+  const [selectedPrUrls, setSelectedPrUrls] = useState<string[] | null>(
+    () => props.initialOptions?.prUrls ?? null
+  );
+
+  const dialogMode: AutoDeliveryDialogMode =
+    props.mode === 'manage' ? 'manage' : props.prState.kind;
+  const openPullRequests =
+    props.mode === 'manage'
+      ? props.openPullRequests
+      : props.prState.kind === 'linked'
+        ? props.prState.openPullRequests
+        : undefined;
+
+  const blockedWithoutChanges = dialogMode === 'no-pr-no-changes';
 
   const multiPr = (openPullRequests?.length ?? 0) > 1;
+  const validOpenUrls = multiPr ? new Set(openPullRequests!.map((pr) => pr.url)) : null;
   const activePrUrls = multiPr
-    ? (selectedPrUrls ?? openPullRequests!.map((pr) => pr.url))
+    ? selectedPrUrls === null
+      ? openPullRequests!.map((pr) => pr.url)
+      : selectedPrUrls.filter((url) => validOpenUrls!.has(url))
     : undefined;
-  const canStart = !disabled && (!multiPr || (activePrUrls?.length ?? 0) > 0);
+  const canSubmit = !blockedWithoutChanges && (!multiPr || (activePrUrls?.length ?? 0) > 0);
+
+  const copy = getAutoDeliveryDialogCopy(t, provider, dialogMode);
+  const CalloutIcon = copy.callout?.icon;
 
   const togglePr = (url: string, pressed: boolean) => {
     const base = activePrUrls ?? [];
@@ -248,93 +442,174 @@ export function AutoDeliveryDialog({
     setSelectedPrUrls(next);
   };
 
-  const handleStart = async () => {
-    setSubmitting(true);
-    try {
-      const payload: AutoDeliverOptions =
-        multiPr && activePrUrls && activePrUrls.length < openPullRequests!.length
-          ? { ...options, prUrls: activePrUrls }
-          : options;
-      const ok = await onStart(payload);
-      if (ok !== false) onOpenChange(false);
-    } finally {
-      setSubmitting(false);
+  // The choice shows in the conversation at once and a failure reports there, so
+  // the dialog never waits for the machine that owns the setting.
+  const handleSubmit = () => {
+    const { prUrls: _ignoredPrUrls, ...baseOptions } = options;
+    const payload: AutoDeliverOptions =
+      multiPr && activePrUrls && activePrUrls.length < openPullRequests!.length
+        ? { ...baseOptions, prUrls: activePrUrls }
+        : baseOptions;
+    onOpenChange(false);
+    if (props.mode === 'manage') props.onSave(payload);
+    else props.onStart(payload);
+  };
+
+  const handleTurnOff = () => {
+    if (props.mode !== 'manage') return;
+    onOpenChange(false);
+    props.onTurnOff();
+  };
+
+  const handleCreatePrOnly = () => {
+    if (
+      props.mode !== 'start' ||
+      props.prState.kind !== 'no-pr-has-changes' ||
+      !props.prState.onCreatePrOnly
+    ) {
+      return;
     }
+    onOpenChange(false);
+    props.prState.onCreatePrOnly();
   };
 
   return (
-    <Dialog.Root open={open} onOpenChange={onOpenChange}>
-      <Dialog.Content width="24rem">
-        <Dialog.Header>
-          <Dialog.Title>{t('sessions.autoDelivery.title', 'Auto delivery')}</Dialog.Title>
-          <Dialog.Description>
-            {t(
-              'sessions.autoDelivery.description',
-              'The agent keeps this PR moving. Turns off after the merge.'
-            )}
-          </Dialog.Description>
-        </Dialog.Header>
-        <div {...stylex.props(styles.dialogRows)}>
-          {OPTION_ROWS.map((row) => (
-            <div key={row.key}>
-              <SessionAutomationTweakRow
-                icon={row.icon}
-                title={t(row.labelKey, row.label)}
-                checked={options[row.key]}
-                disabled={disabled}
-                onCheckedChange={(checked) => setOptions({ ...options, [row.key]: checked })}
-                dataAttributes={{ 'data-auto-delivery-option': row.key }}
-              />
-              {row.key === 'merge' && options.merge ? (
-                <MergeMethodSelector
-                  indented
-                  size="mini"
-                  value={options.mergeMethod ?? 'auto'}
-                  disabled={disabled}
-                  onChange={(mergeMethod) => setOptions({ ...options, mergeMethod })}
-                />
-              ) : null}
-            </div>
-          ))}
-          {multiPr && openPullRequests ? (
-            <div {...stylex.props(styles.dialogPrSection)}>
-              <span {...stylex.props(styles.subLabel)}>
-                {t('sessions.autoDelivery.targetPrs', 'Pull requests')}
-              </span>
-              <div {...stylex.props(styles.options)}>
-                {openPullRequests.map((pr) => {
-                  const pressed = activePrUrls?.includes(pr.url) ?? true;
-                  return (
-                    <Toggle
-                      key={pr.url}
-                      size="mini"
-                      shape="pill"
-                      pressed={pressed}
-                      disabled={disabled}
-                      onPressedChange={(next) => togglePr(pr.url, next)}
-                    >
-                      {pressed ? (
-                        <Check size={12} strokeWidth={2.25} aria-hidden="true" />
-                      ) : (
-                        <Plus size={12} strokeWidth={2.25} aria-hidden="true" />
-                      )}
-                      {pr.label}
-                    </Toggle>
-                  );
-                })}
-              </div>
-            </div>
-          ) : null}
+    <Dialog.Content width="26rem">
+      <Dialog.Header>
+        <Dialog.Title>
+          <span {...stylex.props(styles.dialogTitleRow)}>
+            <Rocket
+              size={15}
+              strokeWidth={2}
+              aria-hidden="true"
+              {...stylex.props(
+                styles.dialogTitleIcon,
+                props.mode === 'manage' && styles.dialogTitleIconActive
+              )}
+            />
+            {t('sessions.autoDelivery.title', 'Auto delivery')}
+          </span>
+        </Dialog.Title>
+        <Dialog.Description>{copy.description}</Dialog.Description>
+      </Dialog.Header>
+      {copy.callout && CalloutIcon ? (
+        <div
+          data-auto-delivery-no-pr={
+            dialogMode === 'no-pr-has-changes' ? 'has-changes' : 'no-changes'
+          }
+          {...stylex.props(styles.noPrCallout)}
+        >
+          <CalloutIcon
+            size={14}
+            strokeWidth={2}
+            aria-hidden="true"
+            {...stylex.props(styles.noPrCalloutIcon)}
+          />
+          <div {...stylex.props(styles.noPrCalloutContent)}>
+            <div {...stylex.props(styles.noPrCalloutTitle)}>{copy.callout.title}</div>
+            <div {...stylex.props(styles.noPrCalloutBody)}>{copy.callout.body}</div>
+          </div>
         </div>
-        <Dialog.Footer>
-          <Dialog.Close render={<Button variant="ghost" />}>
-            {t('common.cancel', 'Cancel')}
-          </Dialog.Close>
-          <Button disabled={!canStart} onClick={() => void handleStart()}>
-            {t('sessions.autoDelivery.start', 'Start')}
+      ) : null}
+      <div {...stylex.props(styles.dialogRows, blockedWithoutChanges && styles.dialogRowsMuted)}>
+        {OPTION_ROWS.map((row) => (
+          <div key={row.key}>
+            <SessionAutomationTweakRow
+              icon={row.icon}
+              title={t(row.labelKey, row.label)}
+              checked={options[row.key]}
+              disabled={blockedWithoutChanges}
+              onCheckedChange={(checked) => setOptions({ ...options, [row.key]: checked })}
+              dataAttributes={{ 'data-auto-delivery-option': row.key }}
+            />
+            {row.key === 'merge' && options.merge ? (
+              <MergeMethodSelector
+                indented
+                size="mini"
+                value={options.mergeMethod ?? 'auto'}
+                disabled={blockedWithoutChanges}
+                onChange={(mergeMethod) => setOptions({ ...options, mergeMethod })}
+              />
+            ) : null}
+          </div>
+        ))}
+        {multiPr && openPullRequests ? (
+          <div {...stylex.props(styles.dialogPrSection)}>
+            <span {...stylex.props(styles.subLabel)}>{copy.targetPrsLabel}</span>
+            <div {...stylex.props(styles.options)}>
+              {openPullRequests.map((pr) => {
+                const pressed = activePrUrls?.includes(pr.url) ?? true;
+                return (
+                  <Toggle
+                    key={pr.url}
+                    size="mini"
+                    shape="pill"
+                    pressed={pressed}
+                    disabled={blockedWithoutChanges}
+                    onPressedChange={(next) => togglePr(pr.url, next)}
+                  >
+                    {pressed ? (
+                      <Check size={12} strokeWidth={2.25} aria-hidden="true" />
+                    ) : (
+                      <Plus size={12} strokeWidth={2.25} aria-hidden="true" />
+                    )}
+                    {pr.label}
+                  </Toggle>
+                );
+              })}
+            </div>
+          </div>
+        ) : null}
+      </div>
+      <Dialog.Footer>
+        <Dialog.Close render={<Button variant="ghost" />}>{copy.closeLabel}</Dialog.Close>
+        {props.mode === 'manage' ? (
+          <Button variant="secondary" onClick={handleTurnOff}>
+            {t('sessions.autoDelivery.turnOff', 'Turn off')}
           </Button>
-        </Dialog.Footer>
-      </Dialog.Content>
+        ) : props.prState.kind === 'no-pr-has-changes' && props.prState.onCreatePrOnly ? (
+          <Button
+            variant="secondary"
+            disabled={Boolean(props.prState.createPrDisabled)}
+            onClick={handleCreatePrOnly}
+          >
+            {copy.createOnlyLabel}
+          </Button>
+        ) : null}
+        <Button disabled={!canSubmit} onClick={handleSubmit}>
+          {copy.submitLabel}
+        </Button>
+      </Dialog.Footer>
+    </Dialog.Content>
+  );
+}
+
+export function formatAutoDeliveryDisabledReason(
+  reason: SessionInfoBarAutoDeliveryDisabledReason | null | undefined,
+  t: TFunction
+): string | undefined {
+  switch (reason) {
+    case 'encrypted-workspace':
+      return t(
+        'sessions.autoDelivery.encryptedUnavailable',
+        'Encrypted workspaces do not observe pull requests yet.'
+      );
+    case 'machine-unreachable':
+      return t(
+        'sessions.autoDelivery.machineUnreachable',
+        'Connect to the machine running this conversation to change Auto delivery.'
+      );
+    case null:
+    case undefined:
+      return undefined;
+  }
+}
+
+/** Opened from the Info Bar More menu: checks PR linkage, edits options, or turns off an active delivery. */
+export function AutoDeliveryDialog(props: AutoDeliveryDialogProps) {
+  return (
+    <Dialog.Root open={props.open} onOpenChange={props.onOpenChange}>
+      {props.open ? <AutoDeliveryDialogBody {...props} /> : null}
     </Dialog.Root>
   );
 }
@@ -369,7 +644,9 @@ function autoDeliveryStallReasonLabel(
 export function autoDeliveryStatusLabel(status: SessionAutoDelivery, t: TFunction): string {
   switch (status.state) {
     case 'pr':
-      return t('sessions.autoDelivery.state.pr', '等待创建 PR');
+      return isAutoDeliveryMarkingPrReady(status)
+        ? t('sessions.autoDelivery.state.markingReady', '正在将 PR 标记为可审阅')
+        : t('sessions.autoDelivery.state.pr', '等待创建 PR');
     case 'ci':
       return t('sessions.autoDelivery.state.ci', '等待 CI');
     case 'fix':
@@ -409,14 +686,6 @@ function autoDeliveryIcon(status: SessionAutoDelivery): LucideIcon {
   return Rocket;
 }
 
-function shortPrLabel(url: string): string {
-  const gh = url.match(/\/([^/]+\/[^/]+)\/pull\/(\d+)/i);
-  if (gh) return `${gh[1]}#${gh[2]}`;
-  const gl = url.match(/\/([^/]+\/[^/]+)\/-\/merge_requests\/(\d+)/i);
-  if (gl) return `${gl[1]}!${gl[2]}`;
-  return url;
-}
-
 /**
  * In-conversation status chip for Auto delivery, built on the same automation
  * note shell and nudge banner as `SessionContinuationNote`.
@@ -431,7 +700,7 @@ export function SessionAutoDeliveryNote({
   onDismiss,
   onResume,
   onOpenTweaks,
-  busy,
+  starting = false,
 }: {
   status: SessionAutoDelivery;
   /** Stable product clock; when provided, shows last update time in the popover. */
@@ -445,7 +714,8 @@ export function SessionAutoDeliveryNote({
   /** Restores collaboration when delivery paused because the Session was stopped. */
   onResume?: () => void;
   onOpenTweaks?: () => void;
-  busy?: boolean;
+  /** Just turned on: the Host has not published a status yet. */
+  starting?: boolean;
 }) {
   const { t } = useTranslation();
   const baseTitle = t('sessions.autoDelivery.title', 'Auto delivery');
@@ -453,7 +723,9 @@ export function SessionAutoDeliveryNote({
     status.prTotal && status.prTotal > 1
       ? `${baseTitle} (${status.prIndex ?? 1}/${status.prTotal})`
       : baseTitle;
-  const detail = autoDeliveryStatusLabel(status, t);
+  const detail = starting
+    ? t('sessions.autoDelivery.starting', 'Starting…')
+    : autoDeliveryStatusLabel(status, t);
   const merged = status.state === 'merged';
 
   if (status.state === 'stalled' && status.reason === 'stopped' && onResume) {
@@ -464,11 +736,11 @@ export function SessionAutoDeliveryNote({
         dataAttributes={{ 'data-auto-delivery-state': status.state }}
         actions={
           <>
-            <Button type="button" variant="primary" size="mini" disabled={busy} onClick={onResume}>
+            <Button type="button" variant="primary" size="mini" onClick={onResume}>
               {t('sessions.continuation.resume', '恢复会话')}
             </Button>
             {onTurnOff ? (
-              <Button type="button" variant="ghost" size="mini" disabled={busy} onClick={onTurnOff}>
+              <Button type="button" variant="ghost" size="mini" onClick={onTurnOff}>
                 {t('sessions.autoDelivery.turnOff', 'Turn off')}
               </Button>
             ) : null}
@@ -480,13 +752,12 @@ export function SessionAutoDeliveryNote({
 
   const primaryAction = merged
     ? onDismiss
-      ? { label: t('common.dismiss', 'Dismiss'), onClick: onDismiss, disabled: busy }
+      ? { label: t('common.dismiss', 'Dismiss'), onClick: onDismiss }
       : null
     : onTurnOff
       ? {
           label: t('sessions.autoDelivery.turnOff', 'Turn off'),
           onClick: onTurnOff,
-          disabled: busy,
         }
       : null;
 
@@ -507,7 +778,7 @@ export function SessionAutoDeliveryNote({
       compact={compact}
       showDetailInCompact
       inlineAction={primaryAction}
-      dataAttributes={{ 'data-auto-delivery-state': status.state }}
+      dataAttributes={{ 'data-auto-delivery-state': starting ? 'starting' : status.state }}
       role="status"
       popoverBody={
         hasPrUrl || hasUpdatedAt || Boolean(blockReason) || showOptions ? (
@@ -516,7 +787,7 @@ export function SessionAutoDeliveryNote({
               <SessionAutomationNoteRow
                 icon={GitPullRequestArrow}
                 label={t('sessions.autoDelivery.currentPr', 'Current PR')}
-                value={shortPrLabel(status.prUrl)}
+                value={formatPullRequestShortLabel(status.prUrl)}
               />
             ) : null}
             {blockReason ? (
@@ -537,7 +808,7 @@ export function SessionAutoDeliveryNote({
               <AutoDeliveryOptionsFields
                 size="mini"
                 value={options}
-                disabled={busy}
+
                 onChange={onOptionsChange}
               />
             ) : null}
@@ -548,13 +819,7 @@ export function SessionAutoDeliveryNote({
         primaryAction || onOpenTweaks ? (
           <>
             {primaryAction ? (
-              <Button
-                type="button"
-                variant="ghost"
-                size="mini"
-                disabled={primaryAction.disabled}
-                onClick={primaryAction.onClick}
-              >
+              <Button type="button" variant="ghost" size="mini" onClick={primaryAction.onClick}>
                 {primaryAction.label}
               </Button>
             ) : null}

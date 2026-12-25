@@ -2,7 +2,8 @@
 import { act, createElement } from 'react';
 import { createRoot, type Root } from 'react-dom/client';
 import { I18nextProvider } from 'react-i18next';
-import { afterEach, describe, expect, it } from 'vitest';
+import { afterEach, describe, expect, it, vi } from 'vitest';
+import { toastManager } from '../src/lib/toast';
 import {
   WorkspaceDataSettingContent,
   type WorkspaceBundleApi,
@@ -68,7 +69,7 @@ afterEach(() => {
   host = null;
 });
 
-function render(api: WorkspaceBundleApi, canManage = true) {
+function render(api: WorkspaceBundleApi, canManage = true, encrypted = false) {
   host = document.createElement('div');
   document.body.append(host);
   root = createRoot(host);
@@ -82,6 +83,7 @@ function render(api: WorkspaceBundleApi, canManage = true) {
           workspaceId: 'ws_b',
           workspaceName: 'Team',
           canManage,
+          encrypted,
           api,
         })
       )
@@ -139,6 +141,40 @@ describe('workspace data settings', () => {
     expect(byTestId('workspace-bundle-import-result')?.textContent).toContain('3');
   });
 
+  it('reports a refused import on the page, or as a toast once the page was left', async () => {
+    const reported = vi.spyOn(toastManager, 'add');
+    try {
+      let refuse!: () => void;
+      const api = () =>
+        fakeApi({
+          importWorkspace: () =>
+            new Promise((resolve) => {
+              refuse = () => resolve({ status: 'error', message: 'disk is full' });
+            }),
+        });
+      const start = async () => {
+        render(api());
+        await click('workspace-bundle-choose');
+        await click('workspace-bundle-confirm');
+      };
+      await start();
+      await act(async () => refuse());
+      expect(byTestId('workspace-bundle-error')?.textContent).toBe('disk is full');
+      expect(reported).not.toHaveBeenCalled();
+      act(() => root!.unmount());
+      host!.remove();
+
+      await start();
+      act(() => root!.unmount());
+      await act(async () => refuse());
+      expect(reported).toHaveBeenCalledWith(
+        expect.objectContaining({ description: 'disk is full' })
+      );
+    } finally {
+      reported.mockRestore();
+    }
+  });
+
   it('keeps nothing when the person cancels the review', async () => {
     render(
       fakeApi({ importWorkspace: async () => ({ status: 'error', message: 'should not run' }) })
@@ -154,5 +190,14 @@ describe('workspace data settings', () => {
     expect(byTestId('workspace-bundle-export')).toBeNull();
     expect(byTestId('workspace-bundle-choose')).toBeNull();
     expect(byTestId('workspace-bundle-members-note')).not.toBeNull();
+  });
+
+  it('explains unavailability and offers no actions in encrypted workspaces', () => {
+    render(fakeApi(), true, true);
+    expect(byTestId('workspace-bundle-export')).toBeNull();
+    expect(byTestId('workspace-bundle-choose')).toBeNull();
+    expect(byTestId('workspace-bundle-e2ee-note')?.textContent).toContain(
+      'settings.workspaceData.e2eeUnavailable'
+    );
   });
 });

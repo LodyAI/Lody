@@ -37,14 +37,12 @@ const require = createRequire(import.meta.url)
 // declares them (.pnpm/<pkg>/node_modules/<dep>), not under apps/cli.
 const CLI_RUNTIME_PACKAGE_CHAIN = [
   { name: '@loro-dev/roost-node', from: 'cli', entry: '@loro-dev/roost-node/native' },
-  { name: '@napi-rs/keyring', from: 'cli' },
   { name: '@loro-dev/loro-repo-engine', from: 'cli' },
   { name: 'better-sqlite3', from: 'cli' },
   { name: 'loro-crdt', from: 'cli' },
   { name: '@lydell/node-pty', from: 'cli' },
   // tinypool drives the diff line-count worker pool; it stays external because it
   // resolves its own entry/worker.js relative to its package dir. Pure JS, no deps.
-  { name: '@lody/plugin-sdk', from: 'cli' },
   { name: 'esbuild', from: 'cli' },
   { name: 'zod', from: 'cli' },
   { name: 'tinypool', from: 'cli' }
@@ -172,10 +170,6 @@ export function nodePtyBinaryPackageName({ platform, arch }) {
 const napiTargetSuffix = ({ platform, arch }) =>
   `${platform}-${arch}${platform === 'linux' ? '-gnu' : platform === 'win32' ? '-msvc' : ''}`
 
-export function keyringBinaryPackageName(target) {
-  return `@napi-rs/keyring-${napiTargetSuffix(target)}`
-}
-
 export function nativeRepoEngineBinaryPackageName(target) {
   return `@loro-dev/loro-repo-engine-${napiTargetSuffix(target)}`
 }
@@ -244,10 +238,6 @@ export function stageEsbuildBinary(
   } finally {
     downloaded?.cleanup()
   }
-}
-
-export function installEmbeddedKeyringBinding(target) {
-  installEmbeddedNapiBinding('@napi-rs/keyring', keyringBinaryPackageName(target), target)
 }
 
 export function installEmbeddedNativeRepoEngineBinding(target) {
@@ -415,7 +405,12 @@ function collectSorbetEntryPoints(sorbetDir, sorbetPkg) {
     if (typeof target !== 'string') return
     if (!target.startsWith('./dist/') || !target.endsWith('.js')) return
     const relFromDist = target.slice('./dist/'.length)
-    if (relFromDist === 'filesystem-worker.js' || relFromDist.startsWith('plugin/')) return
+    if (
+      relFromDist === 'filesystem-worker.js' ||
+      relFromDist === 'image-worker.js' ||
+      relFromDist.startsWith('plugin/')
+    )
+      return
     const fullPath = path.join(sorbetDir, target)
     if (fs.existsSync(fullPath)) {
       entryPoints[relFromDist.replace(/\.js$/u, '')] = fullPath
@@ -580,7 +575,9 @@ function assertSorbetBundleMetafile(metafile, outDistDir) {
 /**
  * Bundles `@sorbetai/acp` entrypoints with esbuild and stages only the minimal
  * external packages (`effect`, bundled `@anthropic-ai/sandbox-runtime`, and
- * `@silvia-odwyer/photon-node`) as dereferenced real files.
+ * `@silvia-odwyer/photon-node`) as dereferenced real files. Platform-specific
+ * binaries (connectors, sandbox-runtime vendor files, and win32-only `koffi`)
+ * are staged per target by `installSorbetTargetBinaries`.
  */
 export async function stageSorbetRuntimePackage(
   sourceRoot = cliAppRoot,
@@ -613,12 +610,18 @@ export async function stageSorbetRuntimePackage(
 
   copyFileIfPresent(path.join(srcDistDir, 'build-id'), path.join(outDistDir, 'build-id'))
 
-  // Standalone `node:*` worker with a dead `./koffi-ZW8Bi2Jc.js` dynamic import that fails bundling.
+  // Standalone workers copied from sibling packages in @sorbetai/acp dist.
   const fsWorkerSrc = path.join(srcDistDir, 'filesystem-worker.js')
   if (!fs.existsSync(fsWorkerSrc)) {
     throw new Error(`@sorbetai/acp filesystem-worker is missing: ${fsWorkerSrc}`)
   }
   fs.copyFileSync(fsWorkerSrc, path.join(outDistDir, 'filesystem-worker.js'))
+
+  const imageWorkerSrc = path.join(srcDistDir, 'image-worker.js')
+  if (!fs.existsSync(imageWorkerSrc)) {
+    throw new Error(`@sorbetai/acp image-worker is missing: ${imageWorkerSrc}`)
+  }
+  fs.copyFileSync(imageWorkerSrc, path.join(outDistDir, 'image-worker.js'))
 
   const isolateWorkerSrc = path.join(srcDistDir, 'isolate-worker.mjs')
   if (!fs.existsSync(isolateWorkerSrc)) {
@@ -736,6 +739,20 @@ export async function stageSorbetRuntimePackage(
   copyFileIfPresent(path.join(photonDir, 'LICENSE'), path.join(outPhotonDir, 'LICENSE'))
 }
 
+const KOFFI_RUNTIME_FILES = [
+  'package.json',
+  'index.js',
+  'index.cjs',
+  'indirect.js',
+  'indirect.cjs',
+  path.join('src', 'koffi', 'index.js'),
+  path.join('src', 'koffi', 'index.cjs'),
+  path.join('src', 'koffi', 'indirect.js'),
+  path.join('src', 'koffi', 'indirect.cjs'),
+  path.join('src', 'koffi', 'src', 'static.js'),
+  path.join('src', 'koffi', 'src', 'static.cjs')
+]
+
 function clearStagedSorbetConnectors(scopeDir, keepName) {
   if (!fs.existsSync(scopeDir)) return
   for (const entry of fs.readdirSync(scopeDir, { withFileTypes: true })) {
@@ -744,13 +761,144 @@ function clearStagedSorbetConnectors(scopeDir, keepName) {
   }
 }
 
-/** Stages target Sorbet connector and sandbox-runtime vendor binaries. */
+function clearStagedKoromixKoffiPackages(scopeDir, keepName) {
+  if (!fs.existsSync(scopeDir)) return
+  for (const entry of fs.readdirSync(scopeDir, { withFileTypes: true })) {
+    if (!entry.isDirectory() || !entry.name.startsWith('koffi-') || entry.name === keepName)
+      continue
+    fs.rmSync(path.join(scopeDir, entry.name), { recursive: true, force: true })
+  }
+}
+
+function removeStagedSorbetKoffi(sorbetRoot) {
+  fs.rmSync(path.join(sorbetRoot, 'node_modules', 'koffi'), { recursive: true, force: true })
+  fs.rmSync(path.join(sorbetRoot, 'node_modules', '@koromix'), { recursive: true, force: true })
+}
+
+function hasCompleteKoffiRuntime(dir, expectedVersion) {
+  const manifestPath = path.join(dir, 'package.json')
+  if (!fs.existsSync(manifestPath)) return false
+  const pkg = JSON.parse(fs.readFileSync(manifestPath, 'utf8'))
+  if (pkg.name !== 'koffi' || pkg.version !== expectedVersion) return false
+  return KOFFI_RUNTIME_FILES.every((relPath) => fs.existsSync(path.join(dir, relPath)))
+}
+
+function stageSorbetWindowsKoffi({
+  arch,
+  sorbetRoot,
+  sorbetPkg,
+  sorbetSourceDir,
+  sourceRoot,
+  koffiSourceDir,
+  fetchPackage
+}) {
+  const koffiSrcDir =
+    koffiSourceDir ??
+    (sorbetSourceDir ? resolveInstalledPackageDir('koffi', sorbetSourceDir) : undefined)
+  if (!koffiSrcDir || !fs.existsSync(path.join(koffiSrcDir, 'package.json'))) {
+    throw new Error(`Missing koffi source package for @sorbetai/acp from ${sourceRoot}`)
+  }
+  const koffiPkg = JSON.parse(fs.readFileSync(path.join(koffiSrcDir, 'package.json'), 'utf8'))
+  const declaredKoffiVersion = sorbetPkg.dependencies?.koffi
+  if (
+    koffiPkg.name !== 'koffi' ||
+    (typeof declaredKoffiVersion === 'string' &&
+      /^\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?$/u.test(declaredKoffiVersion) &&
+      koffiPkg.version !== declaredKoffiVersion)
+  ) {
+    throw new Error(
+      `Invalid koffi source package: expected koffi@${declaredKoffiVersion ?? koffiPkg.version}, found ${koffiPkg.name}@${koffiPkg.version}`
+    )
+  }
+  const missingKoffiFiles = KOFFI_RUNTIME_FILES.filter(
+    (relPath) => !fs.existsSync(path.join(koffiSrcDir, relPath))
+  )
+  if (missingKoffiFiles.length > 0) {
+    throw new Error(
+      `Invalid koffi source package at ${koffiSrcDir}: missing ${missingKoffiFiles.join(', ')}`
+    )
+  }
+
+  const binDirName = `koffi-win32-${arch}`
+  const binPackageName = `@koromix/${binDirName}`
+  const expectedBinVersion = koffiPkg.optionalDependencies?.[binPackageName]
+  if (!expectedBinVersion) {
+    throw new Error(`No koffi native binary package for win32-${arch}`)
+  }
+  const binRelPath = path.join(`win32_${arch}`, 'koffi.node')
+  const koffiDestDir = path.join(sorbetRoot, 'node_modules', 'koffi')
+  const koromixScopeDir = path.join(sorbetRoot, 'node_modules', '@koromix')
+  const binTargetDir = path.join(koromixScopeDir, binDirName)
+  const binTargetManifestPath = path.join(binTargetDir, 'package.json')
+  const binTargetEntryPath = path.join(binTargetDir, 'index.js')
+  const binTargetNodePath = path.join(binTargetDir, binRelPath)
+
+  if (
+    hasCompleteKoffiRuntime(koffiDestDir, koffiPkg.version) &&
+    fs.existsSync(binTargetManifestPath) &&
+    fs.existsSync(binTargetEntryPath) &&
+    fs.existsSync(binTargetNodePath)
+  ) {
+    const installedBin = JSON.parse(fs.readFileSync(binTargetManifestPath, 'utf8'))
+    if (installedBin.name === binPackageName && installedBin.version === expectedBinVersion) {
+      clearStagedKoromixKoffiPackages(koromixScopeDir, binDirName)
+      return
+    }
+  }
+
+  const installedBinDir = resolveInstalledPackageDir(binPackageName, koffiSrcDir)
+  const downloaded = installedBinDir ? undefined : fetchPackage(binPackageName, expectedBinVersion)
+  try {
+    const sourceBinDir = downloaded?.packageDir ?? installedBinDir
+    const sourceBinManifestPath = path.join(sourceBinDir, 'package.json')
+    const sourceBinEntryPath = path.join(sourceBinDir, 'index.js')
+    const sourceBinNodePath = path.join(sourceBinDir, binRelPath)
+    const sourceBinPkg = fs.existsSync(sourceBinManifestPath)
+      ? JSON.parse(fs.readFileSync(sourceBinManifestPath, 'utf8'))
+      : undefined
+    if (
+      sourceBinPkg?.name !== binPackageName ||
+      sourceBinPkg?.version !== expectedBinVersion ||
+      !fs.existsSync(sourceBinEntryPath) ||
+      !fs.existsSync(sourceBinNodePath)
+    ) {
+      throw new Error(
+        `Invalid koffi binary package: expected ${binPackageName}@${expectedBinVersion}`
+      )
+    }
+
+    fs.rmSync(koffiDestDir, { recursive: true, force: true })
+    for (const relPath of KOFFI_RUNTIME_FILES) {
+      const destPath = path.join(koffiDestDir, relPath)
+      fs.mkdirSync(path.dirname(destPath), { recursive: true })
+      fs.copyFileSync(path.join(koffiSrcDir, relPath), destPath)
+    }
+    copyFileIfPresent(path.join(koffiSrcDir, 'LICENSE.txt'), path.join(koffiDestDir, 'LICENSE.txt'))
+    copyFileIfPresent(path.join(koffiSrcDir, 'LICENSE'), path.join(koffiDestDir, 'LICENSE'))
+
+    fs.rmSync(koromixScopeDir, { recursive: true, force: true })
+    fs.mkdirSync(path.dirname(binTargetNodePath), { recursive: true })
+    fs.copyFileSync(sourceBinManifestPath, binTargetManifestPath)
+    fs.copyFileSync(sourceBinEntryPath, binTargetEntryPath)
+    fs.copyFileSync(sourceBinNodePath, binTargetNodePath)
+    copyFileIfPresent(
+      path.join(sourceBinDir, 'LICENSE.txt'),
+      path.join(binTargetDir, 'LICENSE.txt')
+    )
+    copyFileIfPresent(path.join(sourceBinDir, 'LICENSE'), path.join(binTargetDir, 'LICENSE'))
+  } finally {
+    downloaded?.cleanup()
+  }
+}
+
+/** Stages target Sorbet connector, sandbox-runtime vendor binaries, and win32 koffi. */
 export function installSorbetTargetBinaries(
   { platform, arch },
   {
     sorbetRoot = path.join(stagedNodeModulesDir, '@sorbetai', 'acp'),
     sourceRoot = cliAppRoot,
     sandboxRuntimeSourceDir,
+    koffiSourceDir,
     fetchPackage = fetchNativeBinaryPackage
   } = {}
 ) {
@@ -764,7 +912,48 @@ export function installSorbetTargetBinaries(
   const sorbetSourceDir = resolveInstalledPackageDir('@sorbetai/acp', sourceRoot)
 
   const scopeDir = path.join(sorbetRoot, 'node_modules', '@sorbetai')
+  const srtDestDir = path.join(sorbetRoot, 'node_modules', '@anthropic-ai', 'sandbox-runtime')
+  if (!fs.existsSync(path.join(srtDestDir, 'package.json'))) {
+    throw new Error(`Staged @anthropic-ai/sandbox-runtime not found at ${srtDestDir}`)
+  }
+  const srtSrcDir =
+    sandboxRuntimeSourceDir ??
+    (sorbetSourceDir
+      ? resolveInstalledPackageDir('@anthropic-ai/sandbox-runtime', sorbetSourceDir)
+      : undefined)
+  if (!srtSrcDir) {
+    throw new Error(`Missing @anthropic-ai/sandbox-runtime source package from ${sourceRoot}`)
+  }
+
+  const vendorFiles = []
+  const proxyAgentRel = path.join('vendor', 'java-proxy-agent', 'srt-proxy-agent.jar')
+  if (fs.existsSync(path.join(srtSrcDir, proxyAgentRel))) {
+    vendorFiles.push({ relPath: proxyAgentRel, executable: false })
+  }
+  if (platform === 'linux') {
+    const seccompRel = path.join('vendor', 'seccomp', arch, 'apply-seccomp')
+    if (!fs.existsSync(path.join(srtSrcDir, seccompRel))) {
+      throw new Error(`Missing sandbox-runtime seccomp binary: ${path.join(srtSrcDir, seccompRel)}`)
+    }
+    vendorFiles.push({ relPath: seccompRel, executable: true })
+  } else if (platform === 'win32') {
+    const srtWinRel = path.join('vendor', 'srt-win', arch, 'srt-win.exe')
+    if (!fs.existsSync(path.join(srtSrcDir, srtWinRel))) {
+      throw new Error(`Missing sandbox-runtime Windows binary: ${path.join(srtSrcDir, srtWinRel)}`)
+    }
+    vendorFiles.push({ relPath: srtWinRel, executable: false })
+  }
+
   if (platform === 'win32') {
+    stageSorbetWindowsKoffi({
+      arch,
+      sorbetRoot,
+      sorbetPkg,
+      sorbetSourceDir,
+      sourceRoot,
+      koffiSourceDir,
+      fetchPackage
+    })
     clearStagedSorbetConnectors(scopeDir)
   } else {
     const dirName = `acp-${platform}-${arch}`
@@ -816,38 +1005,7 @@ export function installSorbetTargetBinaries(
         downloaded?.cleanup()
       }
     }
-  }
-
-  const srtDestDir = path.join(sorbetRoot, 'node_modules', '@anthropic-ai', 'sandbox-runtime')
-  if (!fs.existsSync(path.join(srtDestDir, 'package.json'))) {
-    throw new Error(`Staged @anthropic-ai/sandbox-runtime not found at ${srtDestDir}`)
-  }
-  const srtSrcDir =
-    sandboxRuntimeSourceDir ??
-    (sorbetSourceDir
-      ? resolveInstalledPackageDir('@anthropic-ai/sandbox-runtime', sorbetSourceDir)
-      : undefined)
-  if (!srtSrcDir) {
-    throw new Error(`Missing @anthropic-ai/sandbox-runtime source package from ${sourceRoot}`)
-  }
-
-  const vendorFiles = []
-  const proxyAgentRel = path.join('vendor', 'java-proxy-agent', 'srt-proxy-agent.jar')
-  if (fs.existsSync(path.join(srtSrcDir, proxyAgentRel))) {
-    vendorFiles.push({ relPath: proxyAgentRel, executable: false })
-  }
-  if (platform === 'linux') {
-    const seccompRel = path.join('vendor', 'seccomp', arch, 'apply-seccomp')
-    if (!fs.existsSync(path.join(srtSrcDir, seccompRel))) {
-      throw new Error(`Missing sandbox-runtime seccomp binary: ${path.join(srtSrcDir, seccompRel)}`)
-    }
-    vendorFiles.push({ relPath: seccompRel, executable: true })
-  } else if (platform === 'win32') {
-    const srtWinRel = path.join('vendor', 'srt-win', arch, 'srt-win.exe')
-    if (!fs.existsSync(path.join(srtSrcDir, srtWinRel))) {
-      throw new Error(`Missing sandbox-runtime Windows binary: ${path.join(srtSrcDir, srtWinRel)}`)
-    }
-    vendorFiles.push({ relPath: srtWinRel, executable: false })
+    removeStagedSorbetKoffi(sorbetRoot)
   }
 
   const srtVendorDest = path.join(srtDestDir, 'vendor')

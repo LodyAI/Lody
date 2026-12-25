@@ -91,6 +91,21 @@ describe('git-host normalization and remote matching', () => {
       repoPath: 'team/sub/service',
     });
 
+    // SSH remotes never include the HTTP relative_url_root (`gitlab`), so a group named `gitlab`
+    // must not be stripped; leading underscores in GitLab group/project names are also valid.
+    expect(resolveRemoteRepoFromUrl('git@intra.corp.com:gitlab/platform.git', instances)).toEqual({
+      provider: 'gitlab',
+      baseUrl: 'https://intra.corp.com/gitlab',
+      repoPath: 'gitlab/platform',
+    });
+    expect(
+      resolveRemoteRepoFromUrl('git@intra.corp.com:_internal/sub_team/_service.git', instances)
+    ).toEqual({
+      provider: 'gitlab',
+      baseUrl: 'https://intra.corp.com/gitlab',
+      repoPath: '_internal/sub_team/_service',
+    });
+
     expect(
       resolveRemoteRepoFromUrl('https://git.corp.internal:8443/eng/app.git', instances)
     ).toEqual({

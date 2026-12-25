@@ -1,3 +1,5 @@
+import { X509Certificate } from 'node:crypto'
+import { resolveSelfhost, selfhostVerifier } from './e2e-selfhost.ts'
 import assert from 'node:assert/strict'
 import test from 'node:test'
 import { createDesktopAuthFetch } from './auth-fetch.ts'
@@ -126,4 +128,80 @@ test('createDesktopAuthFetch preserves abort behavior and URL stringification', 
 
   await fetch(new URL('https://example.test/url'), { signal: new AbortController().signal })
   assert.equal(calls[0].input, 'https://example.test/url')
+})
+
+test('self-host Chromium trust requires a current, directly signed server certificate for this host', () => {
+  const ca = `-----BEGIN CERTIFICATE-----
+MIIBrDCCAVOgAwIBAgIUEEOSYTGV2Naf+rkqVr3HUIrvILYwCgYIKoZIzj0EAwIw
+JDEiMCAGA1UEAwwZRWxlY3Ryb24gU2VsZmhvc3QgVGVzdCBDQTAeFw0yNjEyMTYw
+NDE2NTdaFw0zNjEyMTMwNDE2NTdaMCQxIjAgBgNVBAMMGUVsZWN0cm9uIFNlbGZo
+b3N0IFRlc3QgQ0EwWTATBgcqhkjOPQIBBggqhkjOPQMBBwNCAATjviF+PCKnpgQM
+XXy4abprmzGA4mTStgiaDCTOgHtyyR6r8rAjjtTv611CfOlknl/hZoN3zytSYNf5
+GtuXYPgvo2MwYTAdBgNVHQ4EFgQUgZTTRIUjcxSLvbKZlAF+tEuxqikwHwYDVR0j
+BBgwFoAUgZTTRIUjcxSLvbKZlAF+tEuxqikwDwYDVR0TAQH/BAUwAwEB/zAOBgNV
+HQ8BAf8EBAMCAQYwCgYIKoZIzj0EAwIDRwAwRAIgb4WIHy4DHn46xCv0mOgpO122
+1pIrKDD+XYizKA5DOYcCICsiu0hYoRGLQPoj7Z6ggCHcWaleqVQG6sUOfYZBrEVb
+-----END CERTIFICATE-----`
+  const leaf = `-----BEGIN CERTIFICATE-----
+MIIByTCCAXCgAwIBAgIUXJJiJYzvSvEVIyFBKyfuTMbG5CcwCgYIKoZIzj0EAwIw
+JDEiMCAGA1UEAwwZRWxlY3Ryb24gU2VsZmhvc3QgVGVzdCBDQTAeFw0yNjEyMTYw
+NDE2NTdaFw0yNzEyMTYwNDE2NTdaMBQxEjAQBgNVBAMMCTEyNy4wLjAuMTBZMBMG
+ByqGSM49AgEGCCqGSM49AwEHA0IABLgHQhcoB4oCiOd4RVRg1qOk6fhC5mxYofPz
+Jpf06ZxF7ZCNUaj9YuoS1kw75QH722ivq/A1qf74JUPVcTps/UOjgY8wgYwwCQYD
+VR0TBAIwADAaBgNVHREEEzARhwR/AAABgglsb2NhbGhvc3QwEwYDVR0lBAwwCgYI
+KwYBBQUHAwEwDgYDVR0PAQH/BAQDAgWgMB0GA1UdDgQWBBQ7xdSFRQ7fyIflLP5g
+29ZcaIgE1DAfBgNVHSMEGDAWgBSBlNNEhSNzFIu9spmUAX60S7GqKTAKBggqhkjO
+PQQDAgNHADBEAiAZ9ScXBN7T0lk99oPfRJf28RYrV0KllpS7jXVZUWVOPwIgePyQ
+naqSA8OeAvIxTHm2ttIuYkOYe0ku4GpAD4K1p2A=
+-----END CERTIFICATE-----`
+  const endpoints = resolveSelfhost('cloud', false, {
+    LODY_E2E_SELFHOST_URL: 'https://127.0.0.1:8443',
+    LODY_E2E_SELFHOST_SITE_URL: 'https://other.localhost:8444',
+    LODY_E2E_SELFHOST_WORKER_URL: 'http://localhost:8080'
+  })
+  let time = Date.UTC(2027, 0, 1)
+  const verify = selfhostVerifier(endpoints, ca, () => time)
+  function result(hostname, data, errorCode = -202) {
+    let code
+    verify({ hostname, certificate: { data }, errorCode }, (value) => {
+      code = value
+    })
+    return code
+  }
+  assert.equal(result('127.0.0.1', leaf), 0)
+  assert.equal(result('localhost', leaf), -3)
+  assert.equal(result('example.org', leaf), -3)
+  assert.equal(result('other.localhost', leaf), -2)
+  assert.equal(result('127.0.0.1', leaf, -206), -2)
+  assert.equal(result('127.0.0.1', 'malformed'), -2)
+  assert.equal(result('127.0.0.1', ca), -2)
+  const forged = new X509Certificate(leaf).raw
+  forged[forged.length - 1] ^= 1
+  assert.equal(result('127.0.0.1', new X509Certificate(forged).toString(), 0), -2)
+  time = Date.UTC(2028, 0, 1)
+  assert.equal(result('127.0.0.1', leaf), -2)
+  assert.throws(() => selfhostVerifier(endpoints, leaf), /self-signed CA/)
+})
+
+test('unpackaged cloud selfhost accepts a distinct loopback Streams origin only', () => {
+  const local = {
+    LODY_E2E_SELFHOST_URL: 'https://127.0.0.1:4530',
+    LODY_E2E_SELFHOST_WORKER_URL: 'https://127.0.0.1:4533'
+  }
+  assert.equal(
+    resolveSelfhost('cloud', false, local).VITE_LORO_STREAMS_BASE_URL,
+    local.LODY_E2E_SELFHOST_WORKER_URL
+  )
+  const split = { ...local, LODY_E2E_SELFHOST_STREAMS_URL: 'https://127.0.0.1:19383/' }
+  const resolved = resolveSelfhost('cloud', false, split)
+  assert.equal(resolved.VITE_LORO_STREAMS_BASE_URL, 'https://127.0.0.1:19383')
+  assert.equal(resolved.VITE_SERVER_URL, local.LODY_E2E_SELFHOST_WORKER_URL)
+  assert.equal(resolveSelfhost('cloud', true, split), null)
+  assert.equal(resolveSelfhost('local', false, split), null)
+  for (const url of ['https://streams.example.com:443', 'https://127.0.0.1:1234/path']) {
+    assert.throws(
+      () => resolveSelfhost('cloud', false, { ...local, LODY_E2E_SELFHOST_STREAMS_URL: url }),
+      /loopback/
+    )
+  }
 })

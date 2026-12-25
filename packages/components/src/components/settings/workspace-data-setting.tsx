@@ -1,5 +1,6 @@
 import { useState } from 'react';
 import { useTranslation } from 'react-i18next';
+import { usePageFailure } from '@/hooks/use-page-failure';
 import * as stylex from '@stylexjs/stylex';
 import { Button } from '@lody/ui/button';
 import { Spinner } from '@lody/ui/spinner';
@@ -8,6 +9,7 @@ import { space, text } from '@lody/ui/tokens/scales.stylex';
 import { AlertDialog } from '@/ui/dialog';
 import { getIpcServices } from '@/lib/electron-ipc-client';
 import { useOrganization } from '@/hooks/useOrganization';
+import { useIsEncryptedWorkspace } from '@/hooks/use-workspace-feature';
 import { CompactRow, CompactSection } from './compact-layout';
 import { SettingsPageLead } from './settings-page-header';
 import { settingsSurface } from './surface';
@@ -145,16 +147,19 @@ export function WorkspaceDataSettingContent({
   workspaceId,
   workspaceName,
   canManage,
+  encrypted = false,
   api,
 }: {
   workspaceId: string;
   workspaceName: string;
   canManage: boolean;
+  encrypted?: boolean;
   api: WorkspaceBundleApi;
 }) {
   const { t } = useTranslation();
   const [busy, setBusy] = useState<Busy>(null);
   const [error, setError] = useState<string | null>(null);
+  const reportFailure = usePageFailure();
   const [exported, setExported] = useState<{ file: string; rooms: number; gaps: number } | null>(
     null
   );
@@ -195,22 +200,34 @@ export function WorkspaceDataSettingContent({
           .map(([key, count]) => t(`settings.workspaceData.review.${key}`, { count }))
           .join(' · ');
 
+  const fail = (kind: Exclude<Busy, null>, message: string) =>
+    reportFailure(
+      () => setError(message),
+      t(
+        kind === 'export'
+          ? 'settings.workspaceData.export.label'
+          : 'settings.workspaceData.import.label'
+      ),
+      message
+    );
+
   const run = async (kind: Exclude<Busy, null>, work: () => Promise<void>) => {
     setBusy(kind);
     setError(null);
     try {
       await work();
     } catch (cause) {
-      setError(cause instanceof Error ? cause.message : String(cause));
+      fail(kind, cause instanceof Error ? cause.message : String(cause));
     } finally {
       setBusy(null);
     }
   };
 
-  const onExport = () =>
-    run('export', async () => {
+  const onExport = () => {
+    if (encrypted) return;
+    void run('export', async () => {
       const result = await api.exportWorkspace({ workspaceId, workspaceName });
-      if (result.status === 'error') setError(describeError(result.message));
+      if (result.status === 'error') fail('export', describeError(result.message));
       if (result.status !== 'done') return;
       setExported({
         file: result.summary.file,
@@ -218,9 +235,11 @@ export function WorkspaceDataSettingContent({
         gaps: result.summary.gaps.length,
       });
     });
+  };
 
-  const onChoose = () =>
-    run('choose', async () => {
+  const onChoose = () => {
+    if (encrypted) return;
+    void run('choose', async () => {
       setImported(null);
       const chosen = await api.chooseImportFile();
       if (chosen.status === 'error') setError(describeError(chosen.message));
@@ -236,14 +255,15 @@ export function WorkspaceDataSettingContent({
         summary: summarizeImportPlan(preview.plan),
       });
     });
+  };
 
   const onConfirm = () => {
-    if (!review) return;
+    if (encrypted || !review) return;
+    setReview(null);
     void run('import', async () => {
       const result = await api.importWorkspace({ workspaceId, token: review.token });
-      setReview(null);
       if (result.status === 'error') {
-        setError(describeError(result.message));
+        fail('import', describeError(result.message));
         return;
       }
       const { result: counts, uploadPending } = result.outcome;
@@ -258,7 +278,14 @@ export function WorkspaceDataSettingContent({
   return (
     <div {...stylex.props(settingsSurface.container)}>
       <SettingsPageLead>{t('settings.workspaceData.lead')}</SettingsPageLead>
-      {!canManage ? (
+      {encrypted ? (
+        <p data-testid="workspace-bundle-e2ee-note" {...stylex.props(styles.result)}>
+          {t(
+            'settings.workspaceData.e2eeUnavailable',
+            'Workspace bundle export and import are not yet available for end-to-end encrypted workspaces.'
+          )}
+        </p>
+      ) : !canManage ? (
         <p data-testid="workspace-bundle-members-note" {...stylex.props(styles.result)}>
           {t('settings.workspaceData.ownersOnly')}
         </p>
@@ -320,7 +347,7 @@ export function WorkspaceDataSettingContent({
       <AlertDialog.Root
         open={review !== null}
         onOpenChange={(open) => {
-          if (!open && busy !== 'import') setReview(null);
+          if (!open) setReview(null);
         }}
       >
         {review ? (
@@ -377,18 +404,10 @@ export function WorkspaceDataSettingContent({
               ) : null}
             </div>
             <AlertDialog.Footer>
-              <AlertDialog.Cancel
-                data-testid="workspace-bundle-cancel"
-                disabled={busy === 'import'}
-              >
+              <AlertDialog.Cancel data-testid="workspace-bundle-cancel">
                 {t('common.cancel')}
               </AlertDialog.Cancel>
-              <Button
-                data-testid="workspace-bundle-confirm"
-                disabled={busy === 'import'}
-                onClick={onConfirm}
-              >
-                {busy === 'import' ? <Spinner size="small" /> : null}
+              <Button data-testid="workspace-bundle-confirm" onClick={onConfirm}>
                 {t('settings.workspaceData.review.confirm')}
               </Button>
             </AlertDialog.Footer>
@@ -402,6 +421,7 @@ export function WorkspaceDataSettingContent({
 /** Desktop entry: the main-process bundle service and the active workspace. */
 export function WorkspaceDataSetting() {
   const { activeOrganization, role } = useOrganization();
+  const encrypted = useIsEncryptedWorkspace();
   const api = getIpcServices()?.workspaceBundle;
   if (!api || !activeOrganization) return null;
   return (
@@ -409,6 +429,7 @@ export function WorkspaceDataSetting() {
       workspaceId={activeOrganization.id}
       workspaceName={activeOrganization.name}
       canManage={role === 'owner' || role === 'admin'}
+      encrypted={encrypted}
       api={api}
     />
   );

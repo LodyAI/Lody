@@ -90,7 +90,6 @@ import {
   executionFixture,
   hex,
   memberAccount,
-  noKeyring,
   ownerAccount,
   page,
   queuedInputHarness,
@@ -1503,7 +1502,6 @@ describe('machine execution authorization freshness', () => {
         Effect.gen(function* () {
           const custody = yield* makeCliE2eeCustody({
             directory: join(directory, 'machine'),
-            keyring: noKeyring,
           });
           const device = yield* custody.openDevice(
             Result.getOrThrow(Bytes.genesisHash(hashRecordBytes(genesisRecord).toBytes()))
@@ -1594,7 +1592,6 @@ describe('machine execution authorization freshness', () => {
         Effect.gen(function* () {
           const custody = yield* makeCliE2eeCustody({
             directory: join(directory, 'machine'),
-            keyring: noKeyring,
           });
           const device = yield* custody.openDevice(
             Result.getOrThrow(Bytes.genesisHash(hashRecordBytes(genesisRecord).toBytes()))
@@ -4613,6 +4610,7 @@ describe('5E fork claims and owner resolution (formats-v1 §8.2, §15.1)', () =>
           >({
             workspaceId: 'workspace',
             requesterDevice: hex(fixture.owner.publicKey.toBytes()),
+            requesterDeviceId: hex(fixture.owner.deviceId),
             client: streamsClient as unknown as Parameters<
               typeof makeEncryptedRpcListener
             >[0]['client'],
@@ -6495,7 +6493,7 @@ describe('encrypted permissionResponse verification and local IPC fail-closed gu
     const { encodeRoostContent, encodeRoostContentText } =
       await import('../src/session/roost-history-port');
     const { createRoostMessageState } = await import('../src/session/roost-message-state');
-    const { loadRoostOwnerSeedLegacy } = await import('../src/session/roost-writer-identity');
+    const { loadRoostOwnerLegacy } = await import('../src/session/roost-writer-identity');
 
     const rootDir = mkdtempSync(join(tmpdir(), 'lody-e2ee-roost-hardening-'));
     const repoDir = join(rootDir, 'repo');
@@ -6505,7 +6503,7 @@ describe('encrypted permissionResponse verification and local IPC fail-closed gu
     const streamId = getLoroSessionHistoryStreamId(workspaceId, sessionId);
     const dbPath = join(repoDir, 'roost', 'history.sqlite3');
     const foreignSeed = new Uint8Array(32).fill(0x7a);
-    const foreignOwner = Identity.fromSeed(foreignSeed).owner();
+    const foreignOwner = Identity.fromLegacySeed(foreignSeed).owner();
     const remoteId = new Uint8Array(16).fill(0x3c);
 
     const fakeDoc = {
@@ -6522,17 +6520,17 @@ describe('encrypted permissionResponse verification and local IPC fail-closed gu
     } as unknown as SessionDocument;
 
     const backend = await createRoostNodeSessionBackendFactory()(fakeDoc);
-    const ownerSeed = await loadRoostOwnerSeedLegacy(dbPath);
+    const { ownerId: localOwner } = await loadRoostOwnerLegacy(dbPath);
     const foreignClient = new RoostNativeClient({
       dbPath: foreignDbPath,
-      seed: foreignSeed,
+      owner: Identity.fromLegacySeed(foreignSeed).owner(),
       allowedOwners: 'any',
       maxQueuedRequests: 32,
       maxQueuedBytes: 8 * 1024 * 1024,
     });
     const importerClient = new RoostNativeClient({
       dbPath,
-      seed: ownerSeed,
+      owner: localOwner,
       allowedOwners: 'any',
       maxQueuedRequests: 32,
       maxQueuedBytes: 8 * 1024 * 1024,
@@ -7428,7 +7426,7 @@ describe('encrypted permissionResponse verification and local IPC fail-closed gu
       const thirdPartySeed = new Uint8Array(32).fill(0x55);
       const thirdPartyClient = new RoostNativeClient({
         dbPath: thirdPartyDbPath,
-        seed: thirdPartySeed,
+        owner: Identity.fromLegacySeed(thirdPartySeed).owner(),
         allowedOwners: 'any',
         clockMs: 1n,
         maxQueuedRequests: 32,
@@ -7436,7 +7434,7 @@ describe('encrypted permissionResponse verification and local IPC fail-closed gu
       });
       try {
         await thirdPartyClient.ready;
-        const thirdPartyOwner = Identity.fromSeed(thirdPartySeed).owner();
+        const thirdPartyOwner = Identity.fromLegacySeed(thirdPartySeed).owner();
         const thirdPartyOwnerHex = Buffer.from(thirdPartyOwner).toString('hex');
         const thirdPartyHistory = new NodeLodyHistory(
           thirdPartyClient.stream(streamId),
@@ -7775,7 +7773,7 @@ describe('encrypted permissionResponse verification and local IPC fail-closed gu
     const { createRoostSessionBackendFactory } =
       await import('../src/session/roost-session-backend');
     const { encodeRoostContent } = await import('../src/session/roost-history-port');
-    const { loadRoostOwnerSeedLegacy } = await import('../src/session/roost-writer-identity');
+    const { loadRoostOwnerLegacy } = await import('../src/session/roost-writer-identity');
 
     const rootDir = mkdtempSync(join(tmpdir(), 'lody-e2ee-roost-verify-'));
     const repoDir = join(rootDir, 'repo');
@@ -7789,8 +7787,8 @@ describe('encrypted permissionResponse verification and local IPC fail-closed gu
     const dbPath = join(repoDir, 'roost', 'history.sqlite3');
     const foreignSeed = new Uint8Array(32).fill(0x61);
     const attackerSeed = new Uint8Array(32).fill(0x62);
-    const foreignOwner = Identity.fromSeed(foreignSeed).owner();
-    const attackerOwner = Identity.fromSeed(attackerSeed).owner();
+    const foreignOwner = Identity.fromLegacySeed(foreignSeed).owner();
+    const attackerOwner = Identity.fromLegacySeed(attackerSeed).owner();
     const remoteId = new Uint8Array(16).fill(0x4d);
     const peerRemoteId = new Uint8Array(16).fill(0x4e);
 
@@ -7881,18 +7879,18 @@ describe('encrypted permissionResponse verification and local IPC fail-closed gu
     const remotePeerBackend = await createRoostSessionBackendFactory(
       async () => remotePeerServices
     )(remotePeerDoc);
-    const execSeed = await loadRoostOwnerSeedLegacy(dbPath);
-    const remotePeerSeed = await loadRoostOwnerSeedLegacy(remotePeerDbPath);
+    const execOwner = await loadRoostOwnerLegacy(dbPath);
+    const remotePeerOwner = await loadRoostOwnerLegacy(remotePeerDbPath);
     const foreignClient = new RoostNativeClient({
       dbPath: foreignDbPath,
-      seed: foreignSeed,
+      owner: Identity.fromLegacySeed(foreignSeed).owner(),
       allowedOwners: 'any',
       maxQueuedRequests: 32,
       maxQueuedBytes: 8 * 1024 * 1024,
     });
     const attackerClient = new RoostNativeClient({
       dbPath: attackerDbPath,
-      seed: attackerSeed,
+      owner: Identity.fromLegacySeed(attackerSeed).owner(),
       allowedOwners: 'any',
       clockMs: 1n,
       maxQueuedRequests: 32,
@@ -7900,14 +7898,14 @@ describe('encrypted permissionResponse verification and local IPC fail-closed gu
     });
     const importerClient = new RoostNativeClient({
       dbPath,
-      seed: execSeed,
+      owner: execOwner.ownerId,
       allowedOwners: 'any',
       maxQueuedRequests: 32,
       maxQueuedBytes: 8 * 1024 * 1024,
     });
     const peerImporterClient = new RoostNativeClient({
       dbPath: remotePeerDbPath,
-      seed: remotePeerSeed,
+      owner: remotePeerOwner.ownerId,
       allowedOwners: 'any',
       maxQueuedRequests: 32,
       maxQueuedBytes: 8 * 1024 * 1024,
@@ -8715,7 +8713,7 @@ describe('encrypted permissionResponse verification and local IPC fail-closed gu
     const { ROOST_MESSAGE_STATE_FORMAT } = await import('@lody/shared/session-data');
     const { encodeRoostContent } = await import('../src/session/roost-history-port');
     const { createRoostNodeSessionServices } = await import('../src/session/roost-node-session');
-    const { loadRoostOwnerSeedLegacy } = await import('../src/session/roost-writer-identity');
+    const { loadRoostOwnerLegacy } = await import('../src/session/roost-writer-identity');
     const { createRoostSessionBackendFactory } =
       await import('../src/session/roost-session-backend');
     const { extendLedger, hashRecordBytes } = await import('@lody/e2ee-core/protocol');
@@ -8903,26 +8901,26 @@ describe('encrypted permissionResponse verification and local IPC fail-closed gu
 
     const execServices = await createRoostNodeSessionServices(execDoc);
     const execBackend = await createRoostSessionBackendFactory(async () => execServices)(execDoc);
-    const execSeed = await loadRoostOwnerSeedLegacy(dbPath);
+    const execOwner = await loadRoostOwnerLegacy(dbPath);
     const aliceSeed = new Uint8Array(32).fill(81);
     const bobSeed = new Uint8Array(32).fill(82);
     const aliceClient = new RoostNativeClient({
       dbPath: peerDbPath,
-      seed: aliceSeed,
+      owner: Identity.fromLegacySeed(aliceSeed).owner(),
       allowedOwners: 'any',
       maxQueuedRequests: 32,
       maxQueuedBytes: 40 * 1024 * 1024,
     });
     const bobClient = new RoostNativeClient({
       dbPath: bobDbPath,
-      seed: bobSeed,
+      owner: Identity.fromLegacySeed(bobSeed).owner(),
       allowedOwners: 'any',
       maxQueuedRequests: 32,
       maxQueuedBytes: 40 * 1024 * 1024,
     });
     const importerClient = new RoostNativeClient({
       dbPath,
-      seed: execSeed,
+      owner: execOwner.ownerId,
       allowedOwners: 'any',
       maxQueuedRequests: 32,
       maxQueuedBytes: 40 * 1024 * 1024,
@@ -8931,11 +8929,11 @@ describe('encrypted permissionResponse verification and local IPC fail-closed gu
 
     const aliceHistory = new NodeLodyHistory(
       aliceClient.stream(streamId),
-      Identity.fromSeed(aliceSeed).owner()
+      Identity.fromLegacySeed(aliceSeed).owner()
     );
     const bobHistory = new NodeLodyHistory(
       bobClient.stream(streamId),
-      Identity.fromSeed(bobSeed).owner()
+      Identity.fromLegacySeed(bobSeed).owner()
     );
     const remoteId = new Uint8Array(16).fill(0x5a);
     const syncClientTo = async (
@@ -9127,7 +9125,7 @@ describe('encrypted permissionResponse verification and local IPC fail-closed gu
           businessId: 'user-post-exec-1',
           segmentId: stateSegmentId(
             bobCommittedPrimary.turnId,
-            Identity.fromSeed(bobSeed).owner(),
+            Identity.fromLegacySeed(bobSeed).owner(),
             'regress'
           ),
           turnId: makeBackdatedTurnId(1_700_000_009_000, 9),

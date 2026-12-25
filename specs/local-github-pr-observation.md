@@ -99,8 +99,8 @@ A link becomes an association only after the provider returns that PR; the
 reconciler then appends it like a discovered PR. A PR the provider cannot read stays
 listed with a reason and never becomes an association. An unlinked URL is hidden by
 every reader and branch discovery never adds it back; a later link wins. PR identity
-is provider-neutral; only GitHub is supported, and other URLs are refused as not yet
-supported. Linking never changes the Session's working directory or branch state.
+is provider-neutral; GitHub pull requests and merge requests on known GitLab
+instances are supported, and other URLs are refused as not yet supported. Linking never changes the Session's working directory or branch state.
 
 ## Evidence
 

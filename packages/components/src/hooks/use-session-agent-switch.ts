@@ -11,7 +11,6 @@ import {
   type SessionConversationConfig,
   type SessionId,
   type SessionMeta,
-  type SessionTurnInputConfig,
 } from '@lody/shared';
 import { getAgentConfigsByMachineAtomFamily } from '@/atoms/agents';
 import { getMachineMetaByIdAtomFamily } from '@/atoms/machines';
@@ -19,11 +18,14 @@ import type { AgentSelection } from '@/components/shared/agent-selector';
 import { useLatestRef } from '@/hooks/use-latest-ref';
 import { useStableCallback } from '@/hooks/use-stable-callback';
 import type { QueuedMessageEditState } from '@/components/sessions/message-queue/queued-message-edit';
+import type { AcpSessionConfigPreferences } from '@/lib/acp-session-config-selection';
 import {
+  resolveSessionAgentSwitchPreferences,
   resolveSessionSwitchBaseAgentConfigId,
   resolveTurnInputAgentSwitchFields,
   type ComposerAgentState,
   type SessionAgentTarget,
+  type SessionSwitchConversationConfig,
   type SessionTurnAgentOverride,
   type TurnSendAgentPlan,
 } from '@/lib/session-agent-switch';
@@ -33,12 +35,6 @@ type PendingAgentSwitchState = {
   readonly targetAgentConfigId: AgentConfigId;
   readonly revision: number;
 };
-
-const EMPTY_CONFIG_PREFERENCES = {
-  modeId: undefined,
-  modelId: undefined,
-  configOptionValues: undefined,
-} as const;
 
 function toSessionAgentIdentity(config: AgentConfigMeta): SessionAgentIdentity {
   return {
@@ -60,16 +56,13 @@ export function useSessionAgentSwitch(args: {
     | undefined;
   inFlightHistoryAgentConfigId?: AgentConfigId;
   hasPendingConfig: boolean;
-  conversationConfig: Pick<
-    SessionTurnInputConfig,
-    'agentConfigId' | 'cliType' | 'agentType' | 'modeId' | 'modelId' | 'configOptionValues'
-  >;
+  conversationConfig: SessionSwitchConversationConfig;
   sessionRuntimeConfig: SessionConversationConfig | null;
   sessionRuntimeAvailableCommands?: AcpCommandSummary[];
   isEmptyConversation: boolean;
-  isChildSession: boolean;
+  allowEmptyAgentSelection: boolean;
   hasRuntime: boolean;
-  onUpdateEmptyChildAgent: (config: AgentConfigMeta) => void;
+  onUpdateEmptyAgent: (config: AgentConfigMeta) => void;
 }) {
   const {
     session,
@@ -81,13 +74,13 @@ export function useSessionAgentSwitch(args: {
     sessionRuntimeConfig,
     sessionRuntimeAvailableCommands,
     isEmptyConversation,
-    isChildSession,
+    allowEmptyAgentSelection,
     hasRuntime,
   } = args;
 
   const sessionMachine = useAtomValue(getMachineMetaByIdAtomFamily(session.machineId));
   const machineAgentConfigs = useAtomValue(getAgentConfigsByMachineAtomFamily(session.machineId));
-  const stableUpdateEmptyChildAgent = useStableCallback(args.onUpdateEmptyChildAgent);
+  const stableUpdateEmptyAgent = useStableCallback(args.onUpdateEmptyAgent);
 
   const pendingRevisionRef = useRef(0);
   const [trackedSessionId, setTrackedSessionId] = useState(session.id);
@@ -129,10 +122,10 @@ export function useSessionAgentSwitch(args: {
 
   const canSwitchAgent = Boolean(
     !isEmptyConversation &&
-      session.isArchived !== true &&
-      session.machineId &&
-      machineSupportsSessionAgentSwitch(sessionMachine) &&
-      machineAgentConfigs.length > 1
+    session.isArchived !== true &&
+    session.machineId &&
+    machineSupportsSessionAgentSwitch(sessionMachine) &&
+    machineAgentConfigs.length > 1
   );
 
   const pendingTargetConfig = useMemo(() => {
@@ -151,7 +144,14 @@ export function useSessionAgentSwitch(args: {
       return null;
     }
     return target;
-  }, [baseAgentConfigId, baseAgentType, baseCliType, machineAgentConfigs, pendingState, session.id]);
+  }, [
+    baseAgentConfigId,
+    baseAgentType,
+    baseCliType,
+    machineAgentConfigs,
+    pendingState,
+    session.id,
+  ]);
 
   const isSwitchingAgent = pendingTargetConfig !== null;
   const activeAgentConfigId = pendingTargetConfig?.id ?? baseAgentConfigId;
@@ -173,38 +173,19 @@ export function useSessionAgentSwitch(args: {
     isSwitchingAgent ||
     isAgentIdentityDifferent({
       base: session,
-      candidate: {
-        agentConfigId: activeAgentConfigId,
-        cliType: activeCliType,
-        agentType: activeAgentType,
-      },
+      candidate: activeTarget,
     });
 
-  const preferences = useMemo(() => {
-    const matchesActive =
-      !isSwitchingAgent &&
-      !isAgentIdentityDifferent({
-        base: {
-          agentConfigId: activeAgentConfigId,
-          cliType: activeCliType,
-          agentType: activeAgentType,
-        },
-        candidate: conversationConfig,
-      });
-    return matchesActive
-      ? {
-          modeId: conversationConfig.modeId,
-          modelId: conversationConfig.modelId,
-          configOptionValues: conversationConfig.configOptionValues,
-        }
-      : EMPTY_CONFIG_PREFERENCES;
-  }, [
-    activeAgentConfigId,
-    activeAgentType,
-    activeCliType,
-    conversationConfig,
-    isSwitchingAgent,
-  ]);
+  const preferences = useMemo<AcpSessionConfigPreferences>(
+    () =>
+      resolveSessionAgentSwitchPreferences({
+        isSwitchingAgent,
+        isEmptyConversation,
+        activeTarget,
+        conversationConfig,
+      }),
+    [activeTarget, conversationConfig, isEmptyConversation, isSwitchingAgent]
+  );
 
   const clearPendingSwitch = useCallback(() => {
     setPendingState((current) => (current?.sessionId === session.id ? null : current));
@@ -215,9 +196,19 @@ export function useSessionAgentSwitch(args: {
       if (!hasRuntime) return;
       const config = machineAgentConfigs.find((item) => item.id === selection.agentId);
       if (!config) return;
-      if (isEmptyConversation && isChildSession) {
+      if (isEmptyConversation) {
+        if (!allowEmptyAgentSelection || session.isArchived === true) return;
         clearPendingSwitch();
-        stableUpdateEmptyChildAgent(config);
+        if (
+          areConcreteAgentIdentitiesEqual(toSessionAgentIdentity(config), {
+            agentConfigId: baseAgentConfigId,
+            cliType: baseCliType,
+            agentType: baseAgentType,
+          })
+        ) {
+          return;
+        }
+        stableUpdateEmptyAgent(config);
         return;
       }
       if (!canSwitchAgent) return;
@@ -239,17 +230,18 @@ export function useSessionAgentSwitch(args: {
       });
     },
     [
+      allowEmptyAgentSelection,
       baseAgentConfigId,
       baseAgentType,
       baseCliType,
       canSwitchAgent,
       clearPendingSwitch,
       hasRuntime,
-      isChildSession,
       isEmptyConversation,
       machineAgentConfigs,
       session.id,
-      stableUpdateEmptyChildAgent,
+      session.isArchived,
+      stableUpdateEmptyAgent,
     ]
   );
 
@@ -305,7 +297,8 @@ export function useSessionAgentSwitch(args: {
   const resolveTarget = useCallback(
     (queuedEdit?: QueuedMessageEditState): SessionAgentTarget => {
       if (!queuedEdit) return activeTarget;
-      const agentConfigId = queuedEdit.original.acpSessionConfig?.agentConfigId ?? session.agentConfigId;
+      const agentConfigId =
+        queuedEdit.original.acpSessionConfig?.agentConfigId ?? session.agentConfigId;
       return {
         agentConfigId,
         agentConfig: agentConfigId
@@ -325,11 +318,14 @@ export function useSessionAgentSwitch(args: {
         return { target, mode: { kind: 'locked' } };
       }
       if (isEmptyConversation) {
+        if (session.isArchived === true) {
+          return { target, mode: { kind: 'locked' } };
+        }
         return {
           target,
           mode: {
             kind: 'unlocked',
-            onSelectAgent: hasRuntime && isChildSession ? selectAgentConfig : undefined,
+            onSelectAgent: hasRuntime && allowEmptyAgentSelection ? selectAgentConfig : undefined,
           },
         };
       }
@@ -346,13 +342,14 @@ export function useSessionAgentSwitch(args: {
       return { target, mode: { kind: 'locked' } };
     },
     [
+      allowEmptyAgentSelection,
       canSwitchAgent,
       hasRuntime,
-      isChildSession,
       isEmptyConversation,
       pendingSwitchNotice,
       resolveTarget,
       selectAgentConfig,
+      session.isArchived,
     ]
   );
 

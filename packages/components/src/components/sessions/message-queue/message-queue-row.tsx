@@ -22,6 +22,7 @@ import type { MessageQueueItem, SessionId, SessionInputBlock } from '@lody/share
 import { MessageTextWithChips } from '@/components/mentions/message-text-chips';
 import { formatExternalAuthorOrigin } from '@/components/ai-gui/message-author-identity';
 import { normalizeSessionInputBlocks, readMessageAuthor } from '@lody/shared';
+import { Button } from '@lody/ui/button';
 import { Menu } from '@lody/ui/menu';
 import { useIsMobile } from '@/hooks/use-mobile';
 import { Popover } from '@lody/ui/popover';
@@ -29,7 +30,7 @@ import { Tooltip } from '@lody/ui/tooltip';
 import { SessionSendProgressRing } from '@/components/sidebar-row-shared';
 import { QueuedImagePreview, type QueuedImageBlock } from './queued-image-preview';
 import { QUEUE_LINE, queuePreviewStyle, queueSurface } from './surface';
-import { shouldShowQueuedItemSteer } from './queued-message-steer';
+import { resolveQueuedItemPrimaryAction, shouldShowQueuedItemSteer } from './queued-message-steer';
 import { QueuedMessageDetails, type QueuedRunConfigSummary } from './queued-message-details';
 import { themeFontWeight, themeShadow, themeSpace } from '../../../style/theme-scale.stylex';
 
@@ -310,6 +311,7 @@ export type QueuedRowPendingEdit = {
   error?: string;
   busy: boolean;
   onRetry: () => void;
+  onEdit?: () => void;
   onCancel: () => void;
 };
 
@@ -331,7 +333,7 @@ export type MessageQueueRowProps = {
   /** The held row's "Editing" label returns to the composer. */
   onFocusEdit?: (item: MessageQueueItem) => void;
   onRemove: (cid: string) => void | Promise<void>;
-  onSteer: (item: MessageQueueItem) => void | Promise<void>;
+  onSteer: (item: MessageQueueItem, forceInterrupt?: boolean) => void | Promise<void>;
   onMoveToTop?: () => void | Promise<void>;
   footer?: ReactNode;
   footerPosition?: 'below' | 'start' | 'end' | 'inline';
@@ -534,7 +536,7 @@ function RowBody(props: MessageQueueRowProps & { imageBlocks: QueuedImageBlock[]
             (props.roomy || props.touch) && queueRowStyles.roomySender,
             dim
           )}
-          title={item.userName}
+          title={externalAuthor?.kind === 'agent' ? undefined : item.userName}
         >
           {senderAvatar}
         </span>
@@ -612,6 +614,11 @@ function CompactHeldStatus({ props }: { props: MessageQueueRowProps }) {
           <Menu.Item icon={Send} onClick={pendingEdit.onRetry}>
             {t('sessions.retryPendingSend')}
           </Menu.Item>
+          {pendingEdit.onEdit ? (
+            <Menu.Item icon={Pencil} onClick={pendingEdit.onEdit}>
+              {t('sessions.editPendingSend')}
+            </Menu.Item>
+          ) : null}
           <Menu.Item icon={Trash2} tone="destructive" onClick={pendingEdit.onCancel}>
             {t('sessions.messageQueue.discardEdit', 'Discard this edit')}
           </Menu.Item>
@@ -676,6 +683,13 @@ function HeldStatus({ props }: { props: MessageQueueRowProps }) {
             ariaLabel={t('sessions.retryPendingSend')}
             onClick={pendingEdit.onRetry}
           />
+          {pendingEdit.onEdit ? (
+            <IconAction
+              icon={Pencil}
+              label={t('sessions.editPendingSend')}
+              onClick={pendingEdit.onEdit}
+            />
+          ) : null}
           <IconAction
             icon={X}
             label={t('sessions.messageQueue.discardEdit', 'Discard this edit')}
@@ -772,6 +786,29 @@ function RowActions(props: MessageQueueRowProps & { held: boolean; onOpenDetails
       nativeSteerAvailable || props.sendWhileIdle === true || item.paused === true,
   });
 
+  const primaryAction = resolveQueuedItemPrimaryAction({
+    sendWhileIdle: props.sendWhileIdle === true,
+    nativeSteerAvailable,
+  });
+  const offerInterrupt = steer && primaryAction === 'steer' && (isFirst || item.paused === true);
+  const interruptText = t('sessions.messageQueue.interruptAndSendAction', 'Send now');
+  const interruptLabel = t(
+    'sessions.messageQueue.interruptAndSend',
+    'Interrupt the active response and send this message'
+  );
+  const primaryActionText =
+    primaryAction === 'send'
+      ? t('sessions.messageQueue.sendAction', 'Send')
+      : primaryAction === 'steer'
+        ? t('sessions.messageQueue.guideAction', 'Steer')
+        : interruptText;
+  const primaryActionAriaLabel =
+    primaryAction === 'send'
+      ? primaryActionText
+      : primaryAction === 'steer'
+        ? t('sessions.messageQueue.guide', 'Steer the active response with this message')
+        : interruptLabel;
+
   // Phones, native Capacitor shells, coarse-pointer devices, and any sheet too
   // narrow for inline actions fold every action into More.
   if (useMenu) {
@@ -788,9 +825,12 @@ function RowActions(props: MessageQueueRowProps & { held: boolean; onOpenDetails
           <Menu.Content align="end" width="compact">
             {steer ? (
               <Menu.Item icon={Send} onClick={() => void onSteer(item)}>
-                {props.sendWhileIdle
-                  ? t('sessions.messageQueue.sendAction', 'Send')
-                  : t('sessions.messageQueue.guideAction', 'Steer')}
+                {primaryActionText}
+              </Menu.Item>
+            ) : null}
+            {offerInterrupt ? (
+              <Menu.Item icon={Send} onClick={() => void onSteer(item, true)}>
+                {interruptText}
               </Menu.Item>
             ) : null}
             {props.onMoveToTop ? (
@@ -834,22 +874,24 @@ function RowActions(props: MessageQueueRowProps & { held: boolean; onOpenDetails
       )}
     >
       {steer ? (
-        <button
-          type="button"
-          aria-label={
-            props.sendWhileIdle
-              ? t('sessions.messageQueue.sendAction', 'Send')
-              : t('sessions.messageQueue.guide', 'Steer the active response with this message')
-          }
-          {...stylex.props(queueSurface.steer)}
-          onClick={() => {
-            void onSteer(item);
-          }}
-        >
-          {props.sendWhileIdle
-            ? t('sessions.messageQueue.sendAction', 'Send')
-            : t('sessions.messageQueue.guideAction', 'Steer')}
-        </button>
+        <div {...stylex.props(queueSurface.primaryActions)}>
+          <QueueActionButton
+            variant="secondary"
+            label={primaryActionText}
+            tooltip={primaryActionAriaLabel}
+            onClick={() => {
+              void onSteer(item);
+            }}
+          />
+          {offerInterrupt ? (
+            <QueueActionButton
+              variant="ghost"
+              label={interruptText}
+              tooltip={interruptLabel}
+              onClick={() => void onSteer(item, true)}
+            />
+          ) : null}
+        </div>
       ) : null}
       <IconAction roomy={props.roomy} icon={Info} label={detailsLabel} onClick={onOpenDetails} />
       <IconAction
@@ -869,6 +911,31 @@ function RowActions(props: MessageQueueRowProps & { held: boolean; onOpenDetails
         }}
       />
     </div>
+  );
+}
+
+function QueueActionButton({
+  variant,
+  label,
+  tooltip,
+  onClick,
+}: {
+  variant: 'secondary' | 'ghost';
+  label: string;
+  tooltip: string;
+  onClick: () => void;
+}) {
+  const button = (
+    <Button type="button" variant={variant} size="mini" aria-label={tooltip} onClick={onClick}>
+      {label}
+    </Button>
+  );
+  if (tooltip === label) return button;
+  return (
+    <Tooltip.Root>
+      <Tooltip.Trigger delay={300} render={button} />
+      <Tooltip.Content side="top">{tooltip}</Tooltip.Content>
+    </Tooltip.Root>
   );
 }
 

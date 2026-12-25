@@ -47,7 +47,8 @@ export const feedbackSurface = stylex.create({
     alignItems: 'flex-start',
     gap: feedback.gap,
     boxSizing: 'border-box',
-    padding: feedback.padding,
+    paddingBlock: feedback.padding,
+    paddingInline: feedback.padding,
     borderRadius: feedback.noticeRadius,
     cornerShape: corner.shape,
   },
@@ -82,6 +83,7 @@ export const feedbackSurface = stylex.create({
   toast: {
     width: feedback.toastWidth,
     maxWidth: '100%',
+    paddingBlock: space[4],
     backgroundColor: feedback.toastBackground,
     boxShadow: feedback.toastShadow,
     // The list is laid out by the viewport; a toast that is being dragged
@@ -109,6 +111,18 @@ export const feedbackSurface = stylex.create({
    * below the words nor sets the toast's height.
    */
   toastClose: { flexShrink: 0, marginBlock: '-5px', marginInlineEnd: '-4px' },
+  /**
+   * When a toast has a single-line title and an action without a description,
+   * the action rides the same title line beside the close button rather than
+   * dropping onto an empty second row.
+   */
+  toastInlineAction: { marginBlock: '-5px' },
+  toastTrailing: {
+    display: 'inline-flex',
+    alignItems: 'center',
+    gap: space[1],
+    flexShrink: 0,
+  },
   /**
    * The two ends of a toast's arrival, which is the rise rule applied from the
    * edge the toast appears at: 4px above, at opacity 0. It arrives from above

@@ -1,13 +1,17 @@
 import { describe, expect, it } from 'vitest';
 import {
   AgentConfigControlOperationSchema,
+  AgentConfigControlResultSchema,
   acceptSharedAgentConfig,
   applyAgentConfigDraft,
   projectMachineAgentRow,
   toOwnerAgentConfigView,
 } from '../src/agent-config-control';
 import { machineFlockKeys, parseMachineFlockRow } from '../src/machine-flock';
-import { getReadableAcpCapabilityCacheEntryForRuntimeOverrides } from '../src/ai';
+import {
+  getBuiltinRuntimeOverrideSourceVersionSuffix,
+  getReadableAcpCapabilityCacheEntryForRuntimeOverrides,
+} from '../src/ai';
 import type { AgentConfigId, AgentConfigMeta, MachineId } from '../src';
 
 const SECRET = 'synthetic-secret-value';
@@ -128,6 +132,74 @@ describe('published Agent rows', () => {
     }
   });
 
+  it('invalidates projected Pi capability caches when piExtensions change without leaking local paths', () => {
+    const extA = { piExtensions: [`/Users/owner/${SECRET}/ext-a.ts`] };
+    const extB = { piExtensions: [`/Users/owner/${SECRET}/ext-b.ts`] };
+    const sourceVersionA = `builtin-pi:1.0.0${getBuiltinRuntimeOverrideSourceVersionSuffix(extA)}`;
+    const capRow = parseMachineFlockRow(machineFlockKeys.acpCapability(id), {
+      cliType: 'builtin',
+      agentType: 'pi',
+      cacheVersion: 14,
+      provenance: 'runtime',
+      sourceVersion: sourceVersionA,
+      modes: [],
+      models: [{ modelId: 'ext-a/model', name: 'Ext A Model' }],
+      fetchedAt: 1,
+    })!;
+    const cfgRowA = parseMachineFlockRow(machineFlockKeys.agentConfig(id), {
+      ...config,
+      cliType: 'builtin',
+      agentType: 'pi',
+      customAcp: undefined,
+      runtimeOverrides: extA,
+    })!;
+    const cfgRowB = parseMachineFlockRow(machineFlockKeys.agentConfig(id), {
+      ...config,
+      cliType: 'builtin',
+      agentType: 'pi',
+      customAcp: undefined,
+      runtimeOverrides: extB,
+    })!;
+    const cfgRowCleared = parseMachineFlockRow(machineFlockKeys.agentConfig(id), {
+      ...config,
+      cliType: 'builtin',
+      agentType: 'pi',
+      customAcp: undefined,
+    })!;
+
+    const projectedCap = projectMachineAgentRow(capRow)?.value as Parameters<
+      typeof getReadableAcpCapabilityCacheEntryForRuntimeOverrides
+    >[0];
+    const projectedCfgA = projectMachineAgentRow(cfgRowA)?.value as AgentConfigMeta;
+    const projectedCfgB = projectMachineAgentRow(cfgRowB)?.value as AgentConfigMeta;
+    const projectedCfgCleared = projectMachineAgentRow(cfgRowCleared)?.value as AgentConfigMeta;
+
+    expect(
+      JSON.stringify({ projectedCap, projectedCfgA, projectedCfgB, projectedCfgCleared })
+    ).not.toContain(SECRET);
+    expect(
+      getReadableAcpCapabilityCacheEntryForRuntimeOverrides(
+        projectedCap,
+        projectedCfgA.runtimeOverrides,
+        projectedCfgA.runtimeOverridesDigest
+      )?.models
+    ).toHaveLength(1);
+    expect(
+      getReadableAcpCapabilityCacheEntryForRuntimeOverrides(
+        projectedCap,
+        projectedCfgB.runtimeOverrides,
+        projectedCfgB.runtimeOverridesDigest
+      )
+    ).toBeUndefined();
+    expect(
+      getReadableAcpCapabilityCacheEntryForRuntimeOverrides(
+        projectedCap,
+        projectedCfgCleared.runtimeOverrides,
+        projectedCfgCleared.runtimeOverridesDigest
+      )
+    ).toBeUndefined();
+  });
+
   it('does not publish private bookkeeping', () => {
     const row = parseMachineFlockRow(machineFlockKeys.builtinAgentOptOut('codex'), {
       v: 1,
@@ -143,15 +215,45 @@ describe('owner view and edits', () => {
     expect(view.revision).toBe(3);
     expect(view.env).toEqual({
       API_KEY: { set: true },
-      ANTHROPIC_BASE_URL: { set: true, value: 'https://models.example.test/v1' },
+      ANTHROPIC_BASE_URL: { set: true },
     });
-    expect(JSON.stringify(view)).not.toContain(SECRET);
+    const serialized = JSON.stringify(view);
+    expect(serialized).not.toContain(SECRET);
+    expect(serialized).not.toContain('models.example.test');
   });
 
-  it('withholds a base URL that carries credentials', () => {
-    for (const url of [`https://user:${SECRET}@x.test`, `https://x.test/?key=${SECRET}`, SECRET]) {
+  it('withholds all base URL values and strips legacy value fields when parsing', () => {
+    for (const url of [
+      'http://127.0.0.1:3425',
+      'https://models.example.test/v1',
+      `https://user:${SECRET}@x.test`,
+      `https://x.test/?key=${SECRET}`,
+      SECRET,
+    ]) {
       const view = toOwnerAgentConfigView({ ...config, env: { OPENAI_BASE_URL: url } }, 1);
       expect(view.env).toEqual({ OPENAI_BASE_URL: { set: true } });
+    }
+
+    const legacy = {
+      ok: true as const,
+      configs: [
+        {
+          ...toOwnerAgentConfigView({ ...config, customAcp: { command: 'agent' } }, 3),
+          env: {
+            API_KEY: { set: true as const },
+            ANTHROPIC_BASE_URL: { set: true as const, value: 'http://127.0.0.1:3425' },
+          },
+        },
+      ],
+    };
+    const parsed = AgentConfigControlResultSchema.parse(legacy);
+    expect(parsed.ok).toBe(true);
+    if (parsed.ok) {
+      expect(parsed.configs?.[0]?.env).toEqual({
+        API_KEY: { set: true },
+        ANTHROPIC_BASE_URL: { set: true },
+      });
+      expect(JSON.stringify(parsed)).not.toContain('127.0.0.1:3425');
     }
   });
 

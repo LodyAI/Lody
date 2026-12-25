@@ -1,3 +1,5 @@
+import { createStreamsAttribution } from '@lody/shared/streams-attribution';
+import { cliStreamsHost } from '@/utils/streams-attribution';
 import { createHash } from 'node:crypto';
 import {
   Cause,
@@ -21,7 +23,6 @@ import {
   StreamsAuth,
   makeDurableStream,
   type ExplicitDurableAdapter,
-  type ExplicitDurableCursor,
   type ExplicitDurablePersistence,
   type ExplicitDurableStream,
   type ExplicitDurableSubscription,
@@ -38,9 +39,13 @@ import {
   ROOST_STREAM_MAX_BATCH_PLAINTEXT_BYTES,
   createLoroStreamUrl,
   createLoroStreamsWebSocketAuth,
+  decodeRoostDownloadCursor,
+  encodeRoostDownloadCursor,
   getLoroSessionHistoryStreamId,
   getLoroStreamsShardUrls,
+  isOutdatedRoostDownloadState,
   loroStreamsWebSocketOptions,
+  outdatedRoostCursorSawStream,
   type SessionId,
   type WorkspaceId,
 } from '@lody/shared';
@@ -214,13 +219,6 @@ export type RoostStreamsSyncOptions = {
   readonly maxHoleRepairs?: number;
 };
 
-type StoredExplicitCursor = {
-  readonly version: 1;
-  readonly streamUrl: string;
-  readonly nextOffset: string;
-  readonly updatedAtMs: number;
-};
-
 /** Deterministic 16-byte explicit sync scope key bound to bucket and physical stream ID. */
 export function roostStreamsSyncRemoteId(bucketId: string, physicalStreamId: string): Uint8Array {
   return new Uint8Array(
@@ -231,30 +229,13 @@ export function roostStreamsSyncRemoteId(bucketId: string, physicalStreamId: str
   );
 }
 
-function decodeStoredCursor(
-  raw: Uint8Array | null,
-  expectedStreamUrl: string
-): ExplicitDurableCursor | null {
-  if (!raw || raw.byteLength === 0) return null;
+/** Reads one stored download row; an unreadable one counts as outdated, not absent. */
+export function parseRoostDownloadRow(raw: Uint8Array | null | undefined): unknown {
+  if (!raw || raw.byteLength === 0) return undefined;
   try {
-    const parsed = JSON.parse(textDecoder.decode(raw)) as Partial<StoredExplicitCursor>;
-    if (
-      parsed.version !== 1 ||
-      parsed.streamUrl !== expectedStreamUrl ||
-      typeof parsed.nextOffset !== 'string' ||
-      parsed.nextOffset.length === 0 ||
-      typeof parsed.updatedAtMs !== 'number' ||
-      !Number.isFinite(parsed.updatedAtMs)
-    ) {
-      return null;
-    }
-    return {
-      streamUrl: parsed.streamUrl,
-      nextOffset: parsed.nextOffset,
-      updatedAtMs: parsed.updatedAtMs,
-    };
+    return JSON.parse(textDecoder.decode(raw)) ?? {};
   } catch {
-    return null;
+    return {};
   }
 }
 
@@ -316,21 +297,15 @@ export function createRoostExplicitCursorPersistence(
     load: (io) =>
       io.fromPromise(async (signal) => {
         const [raw] = await localStream.readIndex([key], { signal });
-        return decodeStoredCursor(raw ?? null, expectedStreamUrl);
+        return decodeRoostDownloadCursor(parseRoostDownloadRow(raw), expectedStreamUrl);
       }),
     checkpoint: ({ cursor }, io) =>
       io.fromPromise(async (signal) => {
-        const payload: StoredExplicitCursor = {
-          version: 1,
-          streamUrl: cursor.streamUrl,
-          nextOffset: cursor.nextOffset,
-          updatedAtMs: cursor.updatedAtMs,
-        };
         await casWriteIndexValue(
           localStream,
           ROOST_STREAMS_EXPLICIT_CURSOR_TABLE,
           remoteId,
-          textEncoder.encode(JSON.stringify(payload)),
+          textEncoder.encode(JSON.stringify(encodeRoostDownloadCursor(cursor))),
           signal
         );
         if (cursor.nextOffset !== '-1') {
@@ -1197,7 +1172,7 @@ export const makeRoostStreamsSync = Effect.fnUntraced(function* (
                         if (!generationBlockedSessions.has(sessionId)) {
                           generationBlockedSessions.add(sessionId);
                           options.logger.warn(
-                            `[${sessionId}] Roost local generation (${localStreamId}) diverges from canonical stream ${physicalStreamId}; pausing sync to preserve Ed25519 seal verification`
+                            `[${sessionId}] Roost local generation (${localStreamId}) diverges from canonical stream ${physicalStreamId}; pausing sync to preserve seal verification`
                           );
                         }
                         return { status: 'generation-incompatible' as const };
@@ -1220,6 +1195,19 @@ export const makeRoostStreamsSync = Effect.fnUntraced(function* (
                       remoteId,
                       streamUrl,
                       markSyncedToCloud
+                    );
+
+                    const cursorRow = yield* restore(
+                      Effect.tryPromise({
+                        try: async (signal) => {
+                          const [raw] = await localStream.readIndex(
+                            [{ table: ROOST_STREAMS_EXPLICIT_CURSOR_TABLE, key: remoteId }],
+                            { signal }
+                          );
+                          return parseRoostDownloadRow(raw);
+                        },
+                        catch: (error) => error,
+                      })
                     );
 
                     const roomScope = yield* Scope.make();
@@ -1285,12 +1273,22 @@ export const makeRoostStreamsSync = Effect.fnUntraced(function* (
                               streamUrl,
                               adapter,
                               persistence: cursorPersistence,
-                              initialReadStrategy: partial ? 'tail-join' : 'full',
-                              allowMissingStream: true,
+                              initialReadStrategy:
+                                partial && !isOutdatedRoostDownloadState(cursorRow)
+                                  ? 'tail-join'
+                                  : 'full',
+                              allowMissingStream: !outdatedRoostCursorSawStream(
+                                cursorRow,
+                                streamUrl
+                              ),
                               maxBatchPlaintextBytes: ROOST_STREAM_MAX_BATCH_PLAINTEXT_BYTES,
                               releaseTimeoutMs,
                               shardUrls,
-                              fetch: fetchImpl,
+                              fetch: createStreamsAttribution(cliStreamsHost, {
+                                target: streamUrl,
+                                shardUrls,
+                                fetch: fetchImpl,
+                              }).fetch,
                               ...(options.payloadProtection
                                 ? {
                                     payloadProtectionRequired: true,
@@ -1918,7 +1916,7 @@ export const makeRoostStreamsSync = Effect.fnUntraced(function* (
             if (!generationBlockedSessions.has(sessionId)) {
               generationBlockedSessions.add(sessionId);
               options.logger.warn(
-                `[${sessionId}] Roost local generation (${localStreamId}) diverges from canonical stream ${physicalStreamId}; pausing sync to preserve Ed25519 seal verification`
+                `[${sessionId}] Roost local generation (${localStreamId}) diverges from canonical stream ${physicalStreamId}; pausing sync to preserve seal verification`
               );
             }
             return;

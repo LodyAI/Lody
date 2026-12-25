@@ -2244,6 +2244,7 @@ function ProjectWindow({
                         machineId={localRow?.machineId}
                         machineName={localRow?.machineName}
                         onOpenMachineSettings={onOpenMachineSettings}
+                        onOpenWorktreeSetup={githubRow ? () => setPage('worktree') : undefined}
                       />
                     </div>
                   </CompactSection>

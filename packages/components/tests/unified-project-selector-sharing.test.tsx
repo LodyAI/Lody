@@ -253,9 +253,12 @@ describe('UnifiedProjectSelector project sharing', () => {
     expect(mocks.requestAuthRecovery).toHaveBeenCalledTimes(1);
     expect(mocks.toastError).toHaveBeenCalledWith('Failed to update project sharing', {
       description: 'Refreshing your session. Please try again in a moment.',
+      id: expect.any(String),
+      duration: 0,
+      action: { label: 'Retry', onClick: expect.any(Function) },
     });
     expect(JSON.stringify(mocks.toastError.mock.calls)).not.toContain('[CONVEX');
-    expect(document.querySelector('[role="alertdialog"]')).not.toBeNull();
+    expect(document.querySelector('[role="alertdialog"]')).toBeNull();
   });
 
   it.each([

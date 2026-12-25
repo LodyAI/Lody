@@ -6,7 +6,7 @@ import { ChevronDownGlyph, ChevronUpGlyph, TickGlyph } from '../internal/glyphs'
 import { appendClassName } from '../internal/class-name';
 import { portalClassName, usePopupContainer, type PopupContainer } from '../popup/portal-container';
 import { useForcedThemeClassNames } from '../theme/theme';
-import { surface } from '../popup/surface';
+import { popupTransition, surface } from '../popup/surface';
 import { rowLabel } from '../popup/row-label';
 import { isInvalid } from './invalid';
 import { trigger, triggerSizes } from './trigger';
@@ -294,19 +294,9 @@ export const SelectContent = forwardRef<HTMLDivElement, SelectContentProps>(func
       >
         <BaseSelect.Popup
           className={(state) => {
-            // StyleX cannot express `[data-starting-style]`, so the two ends
-            // of the rise are read off Base UI's transition status here.
-            const hidden =
-              state.transitionStatus === 'starting' || state.transitionStatus === 'ending';
+            const { ending, hidden } = popupTransition(state);
             return appendClassName(
-              stylex.props(
-                surface.popup,
-                hidden &&
-                  // `side="none"` means the popup is overlapping its trigger
-                  // to line the selected row up with the value; sliding it
-                  // would pull that alignment out from under the pointer.
-                  (state.side === 'none' ? surface.popupHiddenInPlace : surface.popupHidden)
-              ).className,
+              stylex.props(surface.popup, ending, hidden).className,
               className
             );
           }}

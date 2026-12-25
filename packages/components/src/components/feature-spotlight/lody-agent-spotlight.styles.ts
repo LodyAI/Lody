@@ -42,6 +42,35 @@ export const lodyAgentSpotlightStyles = stylex.create({
     color: hx.ink,
   },
 
+  headerActions: {
+    display: 'inline-flex',
+    alignItems: 'center',
+    gap: '6px',
+  },
+
+  pauseBtn: {
+    width: '28px',
+    height: '28px',
+    display: 'inline-grid',
+    placeItems: 'center',
+    borderRadius: '8px',
+    backgroundColor: hx.panel,
+    boxShadow: {
+      default: `0 0 0 0.5px hsl(var(--foreground) / 0.12), 0 1px 2px hsl(0 0% 0% / 0.06)`,
+      ':focus-visible': `0 0 0 2px ${hx.accent}`,
+    },
+    outline: { default: 'none', ':focus-visible': '2px solid transparent' },
+    color: hx.muted,
+    cursor: 'pointer',
+    transitionProperty: 'background-color, color, box-shadow',
+    transitionDuration: '200ms',
+    transitionTimingFunction: EASE_OUT,
+    ':hover': {
+      color: hx.ink,
+      backgroundColor: `color-mix(in oklab, ${hx.ink} 3.5%, ${hx.panel})`,
+    },
+  },
+
   switcher: {
     height: '28px',
     display: 'inline-flex',
@@ -50,7 +79,11 @@ export const lodyAgentSpotlightStyles = stylex.create({
     padding: '0 8px 0 5px',
     borderRadius: '8px',
     backgroundColor: hx.panel,
-    boxShadow: `0 0 0 0.5px hsl(var(--foreground) / 0.12), 0 1px 2px hsl(0 0% 0% / 0.06)`,
+    boxShadow: {
+      default: `0 0 0 0.5px hsl(var(--foreground) / 0.12), 0 1px 2px hsl(0 0% 0% / 0.06)`,
+      ':focus-visible': `0 0 0 2px ${hx.accent}`,
+    },
+    outline: { default: 'none', ':focus-visible': '2px solid transparent' },
     color: hx.ink,
     fontSize: '12px',
     fontWeight: 520,
@@ -89,8 +122,10 @@ export const lodyAgentSpotlightStyles = stylex.create({
 
   nav: {
     minWidth: 0,
-    overflow: 'hidden',
-    maskImage: 'linear-gradient(90deg, #000 0%, #000 88%, transparent 100%)',
+    overflowX: 'auto',
+    overflowY: 'hidden',
+    scrollbarWidth: 'thin',
+    paddingBlockEnd: '2px',
   },
 
   tabs: {
@@ -99,6 +134,7 @@ export const lodyAgentSpotlightStyles = stylex.create({
     alignItems: 'center',
     gap: '2px',
     width: 'max-content',
+    minWidth: '100%',
   },
 
   navItem: {
@@ -116,6 +152,8 @@ export const lodyAgentSpotlightStyles = stylex.create({
     color: hx.muted,
     cursor: 'pointer',
     whiteSpace: 'nowrap',
+    outline: { default: 'none', ':focus-visible': '2px solid transparent' },
+    boxShadow: { default: 'none', ':focus-visible': `inset 0 0 0 2px ${hx.accent}` },
     transitionProperty: 'color',
     transitionDuration: '250ms',
     transitionTimingFunction: EASE_OUT,
@@ -220,43 +258,6 @@ export const lodyAgentSpotlightStyles = stylex.create({
     whiteSpace: 'nowrap',
   },
 
-  overridePill: {
-    display: 'inline-flex',
-    alignItems: 'center',
-    height: '20px',
-    padding: '0 8px',
-    borderRadius: '999px',
-    fontSize: '12px',
-    fontWeight: 520,
-    color: hx.accent,
-    backgroundColor: hx.accentSoft,
-    whiteSpace: 'nowrap',
-  },
-
-  scopeBar: {
-    display: 'flex',
-    alignItems: 'center',
-    gap: '10px',
-    padding: '7px 11px 7px 13px',
-    borderRadius: '10px',
-    backgroundColor: hx.panel,
-    boxShadow: '0 0 0 0.5px hsl(var(--foreground) / 0.1), 0 1px 2px hsl(0 0% 0% / 0.05)',
-  },
-
-  scopeLabel: {
-    fontSize: '12px',
-    fontWeight: 550,
-    color: hx.muted,
-    whiteSpace: 'nowrap',
-  },
-
-  scopeMeta: {
-    marginInlineStart: 'auto',
-    fontSize: '12px',
-    color: hx.muted,
-    whiteSpace: 'nowrap',
-  },
-
   settingRow: {
     display: 'flex',
     alignItems: 'center',
@@ -288,7 +289,11 @@ export const lodyAgentSpotlightStyles = stylex.create({
     padding: '0 9px 0 6px',
     borderRadius: '8px',
     backgroundColor: hx.sunken,
-    boxShadow: 'inset 0 0 0 0.5px hsl(var(--foreground) / 0.12)',
+    boxShadow: {
+      default: 'inset 0 0 0 0.5px hsl(var(--foreground) / 0.12)',
+      ':focus-visible': `0 0 0 2px ${hx.accent}`,
+    },
+    outline: { default: 'none', ':focus-visible': '2px solid transparent' },
     fontSize: '12px',
     fontWeight: 520,
     color: hx.ink,
@@ -316,7 +321,11 @@ export const lodyAgentSpotlightStyles = stylex.create({
     borderRadius: '10px',
     textAlign: 'start',
     backgroundColor: hx.panel,
-    boxShadow: '0 0 0 0.5px hsl(var(--foreground) / 0.1), 0 1px 2px hsl(0 0% 0% / 0.05)',
+    boxShadow: {
+      default: '0 0 0 0.5px hsl(var(--foreground) / 0.1), 0 1px 2px hsl(0 0% 0% / 0.05)',
+      ':focus-visible': `0 0 0 2px ${hx.accent}`,
+    },
+    outline: { default: 'none', ':focus-visible': '2px solid transparent' },
     cursor: 'pointer',
     transitionProperty: 'background-color, box-shadow',
     transitionDuration: '250ms',
@@ -391,7 +400,11 @@ export const lodyAgentSpotlightStyles = stylex.create({
     padding: '11px 12px',
     borderRadius: '10px',
     backgroundColor: hx.panel,
-    boxShadow: '0 0 0 0.5px hsl(var(--foreground) / 0.1), 0 1px 2px hsl(0 0% 0% / 0.05)',
+    boxShadow: {
+      default: '0 0 0 0.5px hsl(var(--foreground) / 0.1), 0 1px 2px hsl(0 0% 0% / 0.05)',
+      ':focus-visible': `0 0 0 2px ${hx.accent}`,
+    },
+    outline: { default: 'none', ':focus-visible': '2px solid transparent' },
   },
 
   miniCardLead: {

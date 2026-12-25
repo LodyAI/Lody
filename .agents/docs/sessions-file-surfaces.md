@@ -9,15 +9,44 @@ pointer to this page live in
 [that directory's AGENTS.md](../../packages/components/src/components/sessions/AGENTS.md);
 this page is the full text of the rules summarised there.
 
-Same-machine Electron previews read directly through desktop IPC after checking
+Same-machine Electron previews outside negotiated v3 Files read directly through desktop IPC after checking
 persistent local machine identity. Neither daemon liveness, protocol metadata nor
 the file index gates opening a known path. Relative paths use the cached owner
 session's workspace root; absolute/home paths need no root. Remote targets retain
 bounded Machine RPC reads. Indexing and saving still require the daemon. See the
 [implementation decision](../notes/implemented/bug-fix/2026-10-16-daemon-independent-local-file-preview.md).
 
+For a confirmed local Electron target the provider negotiates `code-collab/v3-context`
+with the daemon. Version 1 of `codeCollabV3LocalBrowse` selects paged directory,
+search and path checks. Version 1 of `codeCollabV3LocalDiffList` selects paged
+Changes metadata. Each replaces its own demand for the FI index. A legacy Host
+can decline either capability independently. Denials, timeouts and invalid
+responses do not grant permission to switch to FI. A changed Host instance
+invalidates outstanding pages while open editor drafts survive.
+
+With Local Files, opening a large text file shows a read-only page. Choosing
+“Load full file to edit” requests the remaining content and verifies the complete
+digest before editing. A page cannot be submitted as the complete draft. A
+conflicting save keeps the draft and fetches the disk version only on demand.
+Local Diff obtains bodies for visible changes independently of Local Save.
+
+For ordinary cloud targets the Files tree waits for login and the first successful
+Session access list. A registered owner's [Streams v3 advertisement](../../packages/loro-streams-rpc/README.md#code-collab-v3-reads-and-saves)
+selects read-only pages and files. An older Host or shared machine keeps its
+existing provider on initial lookup. An invalid advertisement, failed lookup or
+subsequent loss of ownership or v3 access hides the tree and blocks legacy RPC. Restoring the same login rechecks the directory before showing files again.
+
+On encrypted workspaces the client checks the target's advertised read capabilities
+and the current role. Owners can request file pages. Eligible members can read
+retained Turn comparisons and current diffs on session-exclusive roots. The host
+rechecks the signed identity and access before returning data. A writable owner uses signed v3 Save when
+the encrypted worker advertises both Files and Save. Lost replies are resolved
+by save ID. An unknown outcome preserves the draft until refresh. Only a host
+without initial Save support can use the legacy encrypted conditional save. Neither daemon writes FI or FIS. Full changes statistics remain in Session
+Meta and opaque per-path Diff generations stay in memory.
+
 Conversation Markdown treats relative paths as candidates until the owning Session
-confirms an exact file; absolute paths need no index. When the target daemon advertises
+confirms an exact file; absolute paths need no index. When v3 Browse is unavailable and the target daemon advertises
 `codeCollabOnDemandQueries`, conversation Markdown batches candidate relative paths into
 `code-collab/check-paths` via `code-collab-on-demand.ts` (`createFileLinkPathCheckController`
 and `checkMultiRootSessionPaths`) without opening the `:fi:` Flock; older daemons fall back
@@ -31,6 +60,15 @@ error instead of silently returning `[]` or falling through to Flock-only `initD
 so mention caches stay retryable and the Files tree renders an explicit retry control.
 Multi-root on-demand search and path checks use `Promise.allSettled` and wire-limit chunking
 (`maxCheckPaths = 128`) so one unhealthy root never discards answers from healthy roots.
+A historical Turn uses the retained manifest even when the current workspace changes.
+When on-demand queries are available, opening that viewer alone skips FI acquisition.
+Historical manifest requests never renew the writer's `init-directory` watch.
+A TS Host advertising both on-demand queries and Diff blobs serves Files and
+Changes through RPC even when both panels are open. The client requests up to
+128 directory entries per page, refreshes visible directories on focus and loads
+Changes through the paged manifest without renewing an index watch. Older Hosts
+can still supply FI. Clients limited to FI subscriptions cannot receive updates
+from current daemons. Restricted readers retain their existing RPC permissions.
 In `SessionConversationDiffPanel`, `isPathExpanded` is the single source of truth for both
 `useDiffViewport` loading and controlled `DiffFileBlock` open state, preventing desync when
 focus/mode changes reset overrides. `diff-blob-client.ts` binds verified memory-cache skips
@@ -62,13 +100,15 @@ viewers default to inert links. [Decision and limits](../notes/implemented/bug-f
 - The Changes sidebar's Types view keeps the filename prominent and shows its
   parent workspace path beneath it, so similarly named files remain identifiable
   without relying on a hover-only title.
-  Opening the desktop list or mobile files-level changes sheet requests the complete
-  Branch manifest through the existing paged transport. This also applies to visible
-  split panels and reopening a list. Loading and failed/incomplete comparisons remain
-  explicit; the bounded file index only seeds the provider. File bodies stay deferred
-  until opened. The existing supported-file limit bounds manifest collection, and
-  older daemons retain their inline transport, whose `truncated` flag describes
-  deferred file bodies while its file list remains complete.
+  Local v3 Changes and All Changes request the first page for each root. Users
+  can request further pages. The client refreshes visible views by revision,
+  discards pages after access loss and labels partial or limited results.
+  Only completed lists across all roots supply totals. Selecting a file still
+  uses the existing content transport.
+  Legacy desktop and mobile lists collect the Branch manifest through the
+  existing paged transport. Loading and incomplete comparisons remain explicit.
+  The bounded index only seeds the provider. Older daemons retain their inline
+  transport whose `truncated` flag describes deferred file bodies.
   The legacy client combines the main and additional roots into one displayed
   path set. Non-Git additional roots are omitted from the uncommitted scope.
   A completed list supplies its text totals and file count to the composer. Unknown
@@ -76,7 +116,7 @@ viewers default to inert links. [Decision and limits](../notes/implemented/bug-f
   publication path.
   Mobile change-stat presses open this same Types/Files list in
   `SessionMobileDiffDrawer`; selecting a canonical path enters the All Changes diff
-  with the full path set and a fresh focus request. First-level browsing does not
+  with a fresh focus request for the selected path. First-level browsing does not
   mount a diff panel. Back retains the list's view/expansion/scroll and the mounted
   diff's state, with its hidden reads paused. Direct conversation-file and comment
   navigation still enters the precise diff directly. Both levels share one modal

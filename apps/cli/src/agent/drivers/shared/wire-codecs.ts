@@ -5,6 +5,7 @@
  * without importing either `@agentclientprotocol/sdk` entrypoint or provider IDs.
  */
 
+import { resolveSessionImageMimeType } from '@lody/shared';
 import type {
   DomainAuthMethod,
   DomainConfigOption,
@@ -31,12 +32,15 @@ export const toSendOptions = (
   signal ? { cancellationSignal: signal, stopWaitingOnCancel: true } : undefined;
 
 /** Serialize async tasks strictly in arrival order without letting one failure stall the queue. */
-export const createSerialQueue = (): ((task: () => Promise<void>) => Promise<void>) => {
+export const createSerialQueue = () => {
   let chain: Promise<void> = Promise.resolve();
-  return async (task) => {
-    const next = chain.then(task);
-    chain = next.catch(() => {});
-    await next;
+  return {
+    enqueue(task: () => Promise<void>): Promise<void> {
+      const next = chain.then(task);
+      chain = next.catch(() => {});
+      return next;
+    },
+    drainReceived: (): Promise<void> => chain,
   };
 };
 
@@ -194,7 +198,8 @@ export const encodeNonSkillContentBlockToWire = (
       return {
         type: 'image',
         data: block.data,
-        mimeType: block.mimeType,
+        // Self-heal legacy/external image blocks before crossing the ACP V2 wire.
+        mimeType: resolveSessionImageMimeType({ base64: block.data }, block.mimeType),
         ...(block.uri != null ? { uri: block.uri } : {}),
         ...(block.meta ? { _meta: block.meta } : {}),
       };

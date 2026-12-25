@@ -1,5 +1,6 @@
 import { readdirSync, readFileSync, statSync } from 'node:fs';
 import path from 'node:path';
+import { isBlogGuideSource, mdxSlug } from '../lib/site-url.mjs';
 
 export { SITE_URL, absoluteSiteUrl } from '../lib/site-url.mjs';
 
@@ -49,11 +50,11 @@ const BASE_STATIC_PATHS = [
 const STATIC_ROUTE_SOURCES = {
   '/': [
     'lib/landing-seo.ts',
+    'lib/stable-downloads.ts',
     'components/landing-copy.ts',
     'components/landing.tsx',
-    'components/landing-feature-tabs.tsx',
-    'components/landing-power-i18n.ts',
-    'components/landing-preview-data.ts',
+    'components/landing-hero-download.tsx',
+    'components/landing-platform-download.ts',
     'src/site-pages/landing.tsx',
   ],
   '/price': [
@@ -61,7 +62,11 @@ const STATIC_ROUTE_SOURCES = {
     'components/pricing-copy.ts',
     'components/pricing-page.tsx',
   ],
-  '/download': ['src/site-pages/download.tsx', 'components/download-page.tsx'],
+  '/download': [
+    'lib/stable-downloads.ts',
+    'src/site-pages/download.tsx',
+    'components/download-page.tsx',
+  ],
   '/download/nightly': [
     'src/site-pages/download.tsx',
     'components/nightly-download-page.tsx',
@@ -110,7 +115,7 @@ function exists(p) {
   }
 }
 
-function listMdxFiles(dir) {
+export function listMdxFiles(dir) {
   if (!exists(dir)) return [];
 
   const files = [];
@@ -134,16 +139,7 @@ function hasDraftFrontmatter(file) {
 }
 
 export function slugFromMdxFile(file, rootDir) {
-  const relative = path.relative(rootDir, file).replace(/\\/gu, '/');
-  const segments = relative.replace(/\.mdx$/u, '').split('/');
-  const page = segments.pop();
-  const routeSegments = segments.filter((segment) => !/^\(.+\)$/u.test(segment));
-
-  if (page && page !== 'index') {
-    routeSegments.push(page);
-  }
-
-  return routeSegments.join('/');
+  return mdxSlug(toPosixRelative(rootDir, file));
 }
 
 function toPosixRelative(packageRoot, file) {
@@ -176,6 +172,7 @@ function collectionEntries(packageRoot, collection, locale) {
       return {
         path: slug.length === 0 ? base : `${base}/${slug}`,
         source: toPosixRelative(packageRoot, file),
+        guide: collection === 'blog' && isBlogGuideSource(toPosixRelative(dir, file)),
       };
     });
 }
@@ -198,7 +195,18 @@ export function collectSitePathSources(packageRoot) {
     for (const entry of docs) addSources(entry.path, [entry.source]);
 
     const blog = collectionEntries(packageRoot, 'blog', locale);
-    for (const entry of blog) addSources(entry.path, [entry.source]);
+    const guideSources = [];
+    const teamSources = [];
+    for (const entry of blog) {
+      addSources(entry.path, [entry.source]);
+      (entry.guide ? guideSources : teamSources).push(entry.source);
+    }
+    if (guideSources.length > 0) {
+      addSources(localizePath('/blog/guides', locale), [
+        ...STATIC_ROUTE_SOURCES['/blog'],
+        ...guideSources,
+      ]);
+    }
 
     const changelog = collectionEntries(packageRoot, 'changelog', locale);
     for (const entry of changelog) addSources(entry.path, [entry.source]);
@@ -220,7 +228,7 @@ export function collectSitePathSources(packageRoot) {
 
       const staticSources = STATIC_ROUTE_SOURCES[basePath] ?? [];
       if (basePath === '/blog') {
-        addSources(localized, [...staticSources, ...blog.map((entry) => entry.source)]);
+        addSources(localized, [...staticSources, ...teamSources]);
       } else if (basePath === '/changelog') {
         addSources(localized, [...staticSources, ...changelog.map((entry) => entry.source)]);
       } else {
@@ -233,16 +241,7 @@ export function collectSitePathSources(packageRoot) {
 }
 
 export function collectSitePaths(packageRoot) {
-  const paths = [
-    ...STATIC_PATHS,
-    ...SITE_LOCALES.flatMap((locale) => docsEntries(packageRoot, locale).map((e) => e.path)),
-    ...SITE_LOCALES.flatMap((locale) =>
-      collectionEntries(packageRoot, 'blog', locale).map((e) => e.path)
-    ),
-    ...SITE_LOCALES.flatMap((locale) =>
-      collectionEntries(packageRoot, 'changelog', locale).map((e) => e.path)
-    ),
-  ];
+  const paths = [...STATIC_PATHS, ...collectSitePathSources(packageRoot).keys()];
 
   return Array.from(new Set(paths)).sort((a, b) => a.localeCompare(b));
 }

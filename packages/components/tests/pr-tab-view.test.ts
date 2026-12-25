@@ -2,7 +2,7 @@
 import { createElement } from 'react';
 import { flushSync } from 'react-dom';
 import { createRoot, type Root } from 'react-dom/client';
-import { afterAll, afterEach, describe, expect, it, vi } from 'vitest';
+import { afterEach, describe, expect, it, vi } from 'vitest';
 import type {
   GitHubCheckRunsSummary,
   GitHubPullRequestDetails,
@@ -19,13 +19,6 @@ import { PrLinkProvider, type PrLinkTarget } from '../src/components/ai-gui/pr-l
 import { createTestI18n, withTestI18n } from './test-i18n';
 
 const testI18n = createTestI18n();
-
-// Markdown mounts start browser-only lazy imports (including KaTeX copy-tex).
-// Keep this suite's document alive until those imports finish, even when a
-// synchronous layout assertion immediately unmounts the rendered PR view.
-afterAll(async () => {
-  await vi.dynamicImportSettled();
-});
 
 const pullRequest: GitHubPullRequestDetails = {
   number: 42,
@@ -368,10 +361,14 @@ describe('PrTabView load failure', () => {
     state: PrTabViewState;
     data?: PrTabViewData | null;
     error?: string;
-
+    isAssociated?: boolean;
     isRefreshing?: boolean;
     onRefresh?: () => void | Promise<unknown>;
     onPostComment?: (body: string) => Promise<void> | void;
+    onPreferExternalBrowser?: () => void;
+    onOpenGitHostSettings?: () => void;
+    onOpenLinkSettings?: () => void;
+    onGrantChecksPermission?: () => void;
   }) => {
     if (!container) {
       container = document.createElement('div');
@@ -461,6 +458,72 @@ describe('PrTabView load failure', () => {
 
     render({ state: 'ready', data, onPostComment });
     expect(container?.querySelector('textarea')?.value).toBe('still reviewing this');
+  });
+
+  it('uses unassociated copy for clicked external PR links and offers recovery actions for GitHub settings, gh auth login, and link settings', () => {
+    const onPreferExternalBrowser = vi.fn();
+    const onOpenGitHostSettings = vi.fn();
+    const onOpenLinkSettings = vi.fn();
+    const writeText = vi.fn().mockResolvedValue(undefined);
+    const originalClipboard = globalThis.navigator.clipboard;
+    Object.defineProperty(globalThis.navigator, 'clipboard', {
+      value: { writeText },
+      configurable: true,
+    });
+    try {
+      render({
+        state: 'error',
+        data: null,
+        isAssociated: false,
+        error: 'Repository "recall-org/Recall" is not linked to your workspace.',
+        onPreferExternalBrowser,
+        onOpenGitHostSettings,
+        onOpenLinkSettings,
+      });
+
+      expect(panel()?.textContent).not.toContain('A pull request was found for this branch');
+      expect(panel()?.textContent).toContain(
+        'Lody can’t show this pull request’s details right now'
+      );
+
+      const guide = container?.querySelector<HTMLElement>('[data-pr-recovery-guide]');
+      expect(guide).not.toBeNull();
+      expect(guide?.textContent).toContain('Ways to avoid this error');
+      expect(guide?.textContent).toContain('gh auth login');
+
+      const githubSettingsBtn = [...(guide?.querySelectorAll('button') ?? [])].find((button) =>
+        button.textContent?.includes('GitHub settings')
+      );
+      expect(githubSettingsBtn).not.toBeUndefined();
+      flushSync(() => githubSettingsBtn?.click());
+      expect(onOpenGitHostSettings).toHaveBeenCalledTimes(1);
+
+      const copyGhBtn = guide?.querySelector<HTMLButtonElement>(
+        'button[aria-label="Copy gh auth login"]'
+      );
+      expect(copyGhBtn).not.toBeNull();
+      flushSync(() => copyGhBtn?.click());
+      expect(writeText).toHaveBeenCalledWith('gh auth login');
+
+      const alwaysBrowserBtn = [...(panel()?.querySelectorAll('button') ?? [])].find(
+        (button) => button.textContent === 'Always open in browser'
+      );
+      expect(alwaysBrowserBtn).not.toBeUndefined();
+      flushSync(() => alwaysBrowserBtn?.click());
+      expect(onPreferExternalBrowser).toHaveBeenCalledTimes(1);
+
+      const linkSettingsBtn = [...(guide?.querySelectorAll('button') ?? [])].find((button) =>
+        button.textContent?.includes('Link settings')
+      );
+      expect(linkSettingsBtn).not.toBeUndefined();
+      flushSync(() => linkSettingsBtn?.click());
+      expect(onOpenLinkSettings).toHaveBeenCalledTimes(1);
+    } finally {
+      Object.defineProperty(globalThis.navigator, 'clipboard', {
+        value: originalClipboard,
+        configurable: true,
+      });
+    }
   });
 });
 
@@ -565,5 +628,85 @@ describe('PrTabView merge card', () => {
       (button) => button.textContent === 'Merge'
     );
     expect(merge?.disabled).toBe(true);
+  });
+
+  it('renders Queued state pill and badge when the PR is in the merge queue', () => {
+    const queuedPr: GitHubPullRequestDetails = {
+      ...pullRequest,
+      mergeQueue: {
+        enabled: true,
+        inQueue: true,
+        mergeMethod: 'squash',
+        entry: { id: 'mq-1', position: 2, state: 'AWAITING_CHECKS' },
+      },
+    };
+    const { card } = render(queuedPr);
+    const statePill = container?.querySelector<HTMLElement>('[data-pr-state="queued"]');
+    expect(statePill?.textContent).toBe('Queued');
+    expect(statePill?.querySelector('.lucide-git-merge-queue')).not.toBeNull();
+    expect(card?.getAttribute('data-pr-merge-card')).toBe('queued');
+
+    flushSync(() => root?.unmount());
+    root = undefined;
+    container?.remove();
+    container = undefined;
+
+    render(queuedPr, { embedded: true });
+    expect(container?.querySelector('.lucide-git-merge-queue')).not.toBeNull();
+  });
+
+  it('renders a single safe environment URL link in the tab row next to Summary/Changes', () => {
+    const { card } = render(pullRequest, {
+      provider: 'gitlab',
+      data: {
+        ...data,
+        environments: [
+          {
+            id: 11,
+            name: 'review/feat-preview',
+            url: 'https://feat-preview.example.com',
+            status: 'success',
+          },
+          {
+            id: 12,
+            name: 'review/unsafe',
+            url: 'javascript:alert(1)',
+            status: 'success',
+          },
+        ],
+      },
+    });
+    const tabRow = container?.querySelector<HTMLElement>('[data-pr-tab-row]');
+    expect(tabRow).not.toBeNull();
+    const envLink = tabRow?.querySelector<HTMLAnchorElement>('[data-pr-environment-link]');
+    expect(envLink).not.toBeNull();
+    expect(envLink?.href).toBe('https://feat-preview.example.com/');
+    expect(envLink?.target).toBe('_blank');
+    expect(envLink?.title).toBe('review/feat-preview — https://feat-preview.example.com');
+    expect(card?.querySelector('[data-pr-environment-link]')).toBeNull();
+  });
+
+  it('renders an environments menu trigger in the tab row when multiple safe environments are present', () => {
+    const { card } = render(pullRequest, {
+      provider: 'gitlab',
+      data: {
+        ...data,
+        environments: [
+          { id: 1, name: 'review/web', url: 'https://web.preview.example.com', status: 'success' },
+          {
+            id: 2,
+            name: 'review/docs',
+            url: 'https://docs.preview.example.com',
+            status: 'success',
+          },
+        ],
+      },
+    });
+    const tabRow = container?.querySelector<HTMLElement>('[data-pr-tab-row]');
+    expect(tabRow?.querySelector('[data-pr-environment-link]')).toBeNull();
+    const menuTrigger = tabRow?.querySelector<HTMLButtonElement>('[data-pr-environment-menu]');
+    expect(menuTrigger).not.toBeNull();
+    expect(menuTrigger?.textContent).toContain('Environments (2)');
+    expect(card?.querySelector('[data-pr-environment-menu]')).toBeNull();
   });
 });

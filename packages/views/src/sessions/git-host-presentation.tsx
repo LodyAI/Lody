@@ -10,6 +10,8 @@ import {
 
 export type GitHostKind = 'github' | 'gitlab';
 export type PrStatus = 'open' | 'merged' | 'closed' | 'draft';
+/** `PrStatus` plus `queued`: an open change request waiting in the host's merge queue. */
+export type PrDisplayStatus = PrStatus | 'queued';
 
 export type ParsedPullRequestUrl = {
   provider: GitHostKind;
@@ -56,8 +58,8 @@ type GitHostPresentationBase = {
   readonly BrandIcon: GitHostIconComponent;
   formatNumber(number: number): string;
   formatShortRef(number: number): string;
-  readonly statusVisuals: Record<PrStatus, ChangeRequestStatusVisual>;
-  getStatusVisual(status: PrStatus): ChangeRequestStatusVisual;
+  readonly statusVisuals: Record<PrDisplayStatus, ChangeRequestStatusVisual>;
+  getStatusVisual(status: PrDisplayStatus): ChangeRequestStatusVisual;
   readonly openExternalLabelKey: string;
   readonly openExternalLabelFallback: string;
 };
@@ -77,6 +79,7 @@ const statusToneStyles = stylex.create({
   merged: { color: 'hsl(var(--github-merged))' },
   closed: { color: 'hsl(var(--github-closed) / 1)' },
   draft: { color: 'hsl(var(--github-draft) / 1)' },
+  queued: { color: 'hsl(var(--github-queued) / 1)' },
 });
 
 function SvgIcon({
@@ -143,7 +146,25 @@ const GitLabMergeRequestClosedIcon: GitHostIconComponent = (props) => (
   </SvgIcon>
 );
 
-const STATUS_META: Record<PrStatus, Omit<ChangeRequestStatusVisual, 'icon'>> = {
+/**
+ * GitHub Primer `git-merge-queue` silhouette on Lucide's 24x24 stroke grid, so it
+ * matches the other status marks in size and weight and works under the sidebar's
+ * CI verdict mask.
+ */
+export const GitMergeQueueIcon: GitHostIconComponent = ({ className, ...props }) => (
+  <SvgIcon
+    {...props}
+    className={
+      className ? `lucide lucide-git-merge-queue ${className}` : 'lucide lucide-git-merge-queue'
+    }
+  >
+    <circle cx="5" cy="5" r="2.25" fill="currentColor" stroke="none" />
+    <circle cx="10.5" cy="10.5" r="2.25" fill="currentColor" stroke="none" />
+    <circle cx="17.5" cy="17.5" r="3.5" />
+  </SvgIcon>
+);
+
+const STATUS_META: Record<PrDisplayStatus, Omit<ChangeRequestStatusVisual, 'icon'>> = {
   open: {
     iconXstyle: statusToneStyles.open,
     labelKey: 'sessions.pr.statusOpen',
@@ -164,16 +185,22 @@ const STATUS_META: Record<PrStatus, Omit<ChangeRequestStatusVisual, 'icon'>> = {
     labelKey: 'sessions.pr.statusDraft',
     labelFallback: 'Draft',
   },
+  queued: {
+    iconXstyle: statusToneStyles.queued,
+    labelKey: 'sessions.pr.statusQueued',
+    labelFallback: 'Queued',
+  },
 };
 
 function makeStatusVisuals(
-  icons: Record<PrStatus, GitHostIconComponent>
-): Record<PrStatus, ChangeRequestStatusVisual> {
+  icons: Record<PrDisplayStatus, GitHostIconComponent>
+): Record<PrDisplayStatus, ChangeRequestStatusVisual> {
   return {
     open: { icon: icons.open, ...STATUS_META.open },
     merged: { icon: icons.merged, ...STATUS_META.merged },
     closed: { icon: icons.closed, ...STATUS_META.closed },
     draft: { icon: icons.draft, ...STATUS_META.draft },
+    queued: { icon: icons.queued, ...STATUS_META.queued },
   };
 }
 
@@ -182,6 +209,7 @@ const GITHUB_STATUS_VISUALS = makeStatusVisuals({
   merged: GitMerge,
   closed: GitPullRequestClosed,
   draft: GitPullRequestDraft,
+  queued: GitMergeQueueIcon,
 });
 
 const GITLAB_STATUS_VISUALS = makeStatusVisuals({
@@ -189,6 +217,7 @@ const GITLAB_STATUS_VISUALS = makeStatusVisuals({
   merged: GitMerge,
   closed: GitLabMergeRequestClosedIcon,
   draft: GitLabMergeRequestDraftIcon,
+  queued: GitMergeQueueIcon,
 });
 
 const PRESENTATIONS: Record<GitHostKind, GitHostPresentation> = {

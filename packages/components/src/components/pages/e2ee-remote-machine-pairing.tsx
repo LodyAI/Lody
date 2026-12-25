@@ -4,6 +4,7 @@ import {
   isRequestUnavailable,
   requestFailureCode,
 } from '@/lib/e2ee-actionable-failure';
+import { useAtomValue } from 'jotai';
 import { useEffect, useMemo, useReducer, useRef, useState, type ReactNode } from 'react';
 import { useTranslation } from 'react-i18next';
 import * as stylex from '@stylexjs/stylex';
@@ -19,6 +20,7 @@ import { Check, ChevronDown, Copy, Server } from 'lucide-react';
 import { usePoll } from '@/hooks/use-poll';
 import { copyTextToClipboard } from '@/lib/clipboard';
 import { buildDaemonInstallCommands } from '@/lib/daemon-installation';
+import { rustDaemonDeveloperGateAtom } from '@/atoms/settings';
 import { Dialog } from '@/ui/dialog';
 type Runtime = Pick<
   E2eeWorkspaceRuntime,
@@ -114,12 +116,13 @@ function useE2eeRemoteMachinePairing(workspaceId: string, runtime: Runtime, visi
     expiresAt: number;
   } | null>(null);
   const [form, setForm] = useState<CommandForm>('unix');
+  const rustDaemon = useAtomValue(rustDaemonDeveloperGateAtom);
   /** The installer installs Lody and pairs in one line; `command` is for an existing install. */
   const commands = useMemo(() => {
     if (!session) return null;
-    const install = buildDaemonInstallCommands({ e2eeOffer: session.payload });
+    const install = buildDaemonInstallCommands({ e2eeOffer: session.payload, rustDaemon });
     return { unix: install.command, windows: install.windowsCommand, installed: session.command };
-  }, [session]);
+  }, [session, rustDaemon]);
   const [preview, setPreview] = useState<Preview | null>(null);
   const [busy, setBusy] = useState(false);
   const [copied, setCopied] = useState(false);
@@ -313,7 +316,10 @@ function E2eeRemoteMachinePairingBody({ controller }: { controller: PairingContr
     renew,
   } = controller;
   const terminal = preview && isTerminal(preview.status);
-  const commandUsable = session && !terminal && !expired;
+  const claimedOrLater = Boolean(
+    preview && ['claimed', 'admitting', 'admitted'].includes(preview.status)
+  );
+  const commandUsable = session && !terminal && !expired && !claimedOrLater;
   const location =
     [preview?.location?.city, preview?.location?.country].filter(Boolean).join(', ') ||
     t('e2ee.remoteMachine.unknown');
@@ -401,19 +407,19 @@ function E2eeRemoteMachinePairingBody({ controller }: { controller: PairingContr
           </Button>
         )}
         {commandUsable && (
-          <>
-            <Button variant={preview?.summary ? 'secondary' : 'primary'} onClick={copyCommand}>
-              {copied ? (
-                <Check size={14} aria-hidden="true" />
-              ) : (
-                <Copy size={14} aria-hidden="true" />
-              )}
-              {t(copied ? 'e2ee.verify.copied' : 'e2ee.remoteMachine.copyCommand')}
-            </Button>
-            <Button variant="secondary" disabled={busy} onClick={check}>
-              {t('e2ee.remoteMachine.check')}
-            </Button>
-          </>
+          <Button variant={preview?.summary ? 'secondary' : 'primary'} onClick={copyCommand}>
+            {copied ? (
+              <Check size={14} aria-hidden="true" />
+            ) : (
+              <Copy size={14} aria-hidden="true" />
+            )}
+            {t(copied ? 'e2ee.verify.copied' : 'e2ee.remoteMachine.copyCommand')}
+          </Button>
+        )}
+        {(commandUsable || (session && !terminal && !expired && preview?.status === 'claimed')) && (
+          <Button variant="secondary" disabled={busy} onClick={check}>
+            {t('e2ee.remoteMachine.check')}
+          </Button>
         )}
         {session && expired && (
           <Button disabled={busy} onClick={renew}>
@@ -435,7 +441,7 @@ function E2eeRemoteMachinePairingBody({ controller }: { controller: PairingContr
         {session &&
           !expired &&
           (!preview || !['admitting', 'admitted'].includes(preview.status)) && (
-            <Button variant="secondary" disabled={busy} onClick={cancelPairing}>
+            <Button variant="secondary" disabled={busy} onClick={terminal ? renew : cancelPairing}>
               {t(terminal ? 'e2ee.remoteMachine.newCommand' : 'common.cancel')}
             </Button>
           )}

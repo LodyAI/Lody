@@ -4,17 +4,17 @@
  * It has three lives, chosen by state rather than by route:
  *   1. no device   → nothing else is possible yet; machines join from their
  *     own side (the CLI install or encrypted pairing command), never here
- *   2. paired      → the setup wizard, which writes the shared profile
- *   3. configured  → overview and pages, scoped to the profile or one device
+ *   2. paired      → the setup wizard, for the selected device
+ *   3. configured  → pages, scoped to the selected device
  *
  * The settings pane owns the frame, the page title and the close affordance, so
  * this surface draws no chrome of its own: its navigation sits inside the pane,
  * under the pane's header, and the device switcher rides at the top of it.
  */
-import { useEffect, useRef, useState } from 'react';
+import { useEffect, useRef, useState, type KeyboardEvent as ReactKeyboardEvent } from 'react';
 import { useTranslation } from 'react-i18next';
 import * as stylex from '@stylexjs/stylex';
-import { AnimatePresence, motion } from 'framer-motion';
+import { AnimatePresence, motion, useReducedMotion } from 'framer-motion';
 import { Check, ChevronsUpDown, Settings2 } from 'lucide-react';
 
 import { SettingsPageActions } from '@/components/settings/settings-page-header';
@@ -24,19 +24,34 @@ import { DeviceGlyph, NoticeBanner, StatusDot, spring } from './primitives';
 import { parts } from './parts';
 import { Settings, type HarnessPage, type HarnessStage } from './settings';
 import { Setup, type SetupProps } from './setup';
-import { SorbetBridge, useHarnessMachine } from './sorbet';
+import { SorbetBridge, useHarnessMachine, useSorbetState } from './sorbet';
 import { useAtomValue } from 'jotai';
 import { getAllAgentConfigAtom, getAllProviderSetupsAtom } from '@/atoms/agents';
-import { useSessionDefaults } from './session-defaults';
 import { deviceSetupStep, harness, isDeviceSetupDone, useHarness } from './store';
+import { HarnessToastHost } from './toast';
 import { shell } from './shell.styles';
 
 export type { HarnessPage } from './settings';
 
-export function Harness({ onFinish }: Pick<SetupProps, 'onFinish'> = {}) {
+export function Harness({
+  onFinish,
+  initialPage = 'providers',
+}: Pick<SetupProps, 'onFinish'> & { initialPage?: HarnessPage } = {}) {
+  return (
+    <SorbetBridge>
+      <HarnessSurface onFinish={onFinish} initialPage={initialPage} />
+    </SorbetBridge>
+  );
+}
+
+function HarnessSurface({
+  onFinish,
+  initialPage = 'providers',
+}: Pick<SetupProps, 'onFinish'> & { initialPage?: HarnessPage } = {}) {
   const state = useHarness();
+  const sorbetState = useSorbetState();
   const { devices, isLoading: devicesLoading } = useHarnessDevices();
-  const [page, setPage] = useState<HarnessPage>('providers');
+  const [page, setPage] = useState<HarnessPage>(initialPage);
   const [setupOpen, setSetupOpen] = useState(false);
 
   const { machineId } = useHarnessMachine();
@@ -54,7 +69,7 @@ export function Harness({ onFinish }: Pick<SetupProps, 'onFinish'> = {}) {
       setup.config.cliType === 'builtin' &&
       setup.config.agentType === 'sorbet'
   );
-  const hasCredentials = Object.keys(state.credentials).length > 0;
+  const hasCredentials = Object.keys(sorbetState.credentials).length > 0;
   const setupDone = isDeviceSetupDone(state, machineId);
   const setupStep = deviceSetupStep(state, machineId);
 
@@ -62,33 +77,30 @@ export function Harness({ onFinish }: Pick<SetupProps, 'onFinish'> = {}) {
   // Step 1 keeps the wizard open through Steps 2–5, while opening a fresh
   // browser / Web session against an already-configured machine enters Settings
   // directly once its connected credentials arrive.
-  const wizardSessionRef = useRef<{ machineId: string | null; active: boolean }>({
-    machineId: null,
-    active: false,
-  });
-  if (wizardSessionRef.current.machineId !== (machineId ?? null)) {
-    wizardSessionRef.current = {
-      machineId: machineId ?? null,
-      active: false,
-    };
-  }
-  if (
+  const [latchedWizardMachineId, setLatchedWizardMachineId] = useState<string | null>(null);
+  // Only enter the Setup wizard for an already-configured machine when the
+  // daemon affirmatively reports zero credentials (`status === 'ready'`). When
+  // the store RPC errors or the machine is unreadable/offline, stay in Settings
+  // so the honest error/read-only banner renders instead of restarting setup.
+  const shouldStartWizard =
     !setupDone &&
     (setupStep > 0 ||
       hasPendingSetup ||
       !configured ||
-      (configured && state.status !== 'loading' && state.status !== 'no-agent' && !hasCredentials))
-  ) {
-    wizardSessionRef.current.active = true;
-  }
+      (configured && sorbetState.status === 'ready' && !hasCredentials));
 
-  const wizardActive = wizardSessionRef.current.active;
+  useEffect(() => {
+    if (shouldStartWizard && machineId && latchedWizardMachineId !== machineId) {
+      setLatchedWizardMachineId(machineId);
+    } else if (setupDone && machineId && latchedWizardMachineId === machineId) {
+      setLatchedWizardMachineId(null);
+    }
+  }, [latchedWizardMachineId, machineId, setupDone, shouldStartWizard]);
+
+  const wizardActive =
+    shouldStartWizard || (Boolean(machineId) && latchedWizardMachineId === machineId);
   const checkingExistingMachine =
-    !setupDone &&
-    !wizardActive &&
-    configured &&
-    !hasCredentials &&
-    (state.status === 'loading' || state.status === 'no-agent');
+    !setupDone && !wizardActive && configured && !hasCredentials && sorbetState.status !== 'ready';
   const alreadyReadyOnMachine = !setupDone && !wizardActive && configured && hasCredentials;
 
   useEffect(() => {
@@ -114,8 +126,8 @@ export function Harness({ onFinish }: Pick<SetupProps, 'onFinish'> = {}) {
   }, [stage, machineId]);
 
   return (
-    <SorbetBridge>
-      <div {...stylex.props(shell.surface)}>
+    <HarnessToastHost>
+      <div {...stylex.props(shell.surface)} data-native-tab-scope="">
         {/*
          * Which device the surface is scoped to is a page-level target, so it
          * sits in the settings pane's own header beside the page title — not in
@@ -149,40 +161,95 @@ export function Harness({ onFinish }: Pick<SetupProps, 'onFinish'> = {}) {
           )}
         </div>
       </div>
-    </SorbetBridge>
+    </HarnessToastHost>
   );
 }
 
 function DeviceSwitcher({ onManage }: { onManage: () => void }) {
   const { t } = useTranslation();
-  const defaults = useSessionDefaults('profile');
+  const reducedMotion = useReducedMotion();
   const { devices, activeDevice, select } = useHarnessDevices();
   const [open, setOpen] = useState(false);
   const ref = useRef<HTMLDivElement>(null);
+  const triggerRef = useRef<HTMLButtonElement>(null);
+  const itemRefs = useRef<Array<HTMLButtonElement | null>>([]);
   const active = devices.find((d) => d.id === activeDevice) ?? devices[0];
+
+  const formatDeviceName = (device: (typeof devices)[number]) =>
+    !device.name.trim() || device.unnamed
+      ? t('harness.devices.unnamed', 'Unnamed device')
+      : device.name;
+
+  const closeAndRestoreFocus = () => {
+    setOpen(false);
+    triggerRef.current?.focus();
+  };
 
   useEffect(() => {
     if (!open) return;
+    const activeIndex = devices.findIndex((d) => d.id === active?.id);
+    const initialIndex = activeIndex >= 0 ? activeIndex : 0;
+    const frame = window.requestAnimationFrame(() => {
+      itemRefs.current[initialIndex]?.focus();
+    });
     const close = (event: PointerEvent) =>
       !ref.current?.contains(event.target as Node) && setOpen(false);
-    const esc = (event: KeyboardEvent) => event.key === 'Escape' && setOpen(false);
-    document.addEventListener('pointerdown', close);
-    document.addEventListener('keydown', esc);
-    return () => {
-      document.removeEventListener('pointerdown', close);
-      document.removeEventListener('keydown', esc);
+    const esc = (event: KeyboardEvent) => {
+      if (event.key === 'Escape') {
+        event.preventDefault();
+        event.stopPropagation();
+        closeAndRestoreFocus();
+      }
     };
-  }, [open]);
+    document.addEventListener('pointerdown', close);
+    document.addEventListener('keydown', esc, true);
+    return () => {
+      window.cancelAnimationFrame(frame);
+      document.removeEventListener('pointerdown', close);
+      document.removeEventListener('keydown', esc, true);
+    };
+  }, [active?.id, devices, open]);
 
   if (!active) return null;
 
+  const totalItems = devices.length + 1;
+  const focusMenuItem = (nextIndex: number) => {
+    if (totalItems === 0) return;
+    const bounded = ((nextIndex % totalItems) + totalItems) % totalItems;
+    itemRefs.current[bounded]?.focus();
+  };
+
+  const handleMenuKeyDown = (event: ReactKeyboardEvent<HTMLDivElement>) => {
+    const currentIndex = itemRefs.current.findIndex((el) => el === document.activeElement);
+    if (event.key === 'ArrowDown') {
+      event.preventDefault();
+      focusMenuItem(currentIndex >= 0 ? currentIndex + 1 : 0);
+    } else if (event.key === 'ArrowUp') {
+      event.preventDefault();
+      focusMenuItem(currentIndex >= 0 ? currentIndex - 1 : totalItems - 1);
+    } else if (event.key === 'Home') {
+      event.preventDefault();
+      focusMenuItem(0);
+    } else if (event.key === 'End') {
+      event.preventDefault();
+      focusMenuItem(totalItems - 1);
+    }
+  };
+
   return (
-    <div {...stylex.props(shell.switcherWrap)} ref={ref}>
+    <div {...stylex.props(shell.switcherWrap)} ref={ref} data-native-tab-scope="">
       <button
+        ref={triggerRef}
         type="button"
         {...stylex.props(shell.switcher)}
         aria-haspopup="menu"
         aria-expanded={open}
+        onKeyDown={(event) => {
+          if (!open && (event.key === 'ArrowDown' || event.key === 'ArrowUp')) {
+            event.preventDefault();
+            setOpen(true);
+          }
+        }}
         onClick={() => setOpen((o) => !o)}
       >
         <span {...stylex.props(shell.switcherGlyph)}>
@@ -195,12 +262,13 @@ function DeviceSwitcher({ onManage }: { onManage: () => void }) {
           <motion.span
             key={active.id}
             {...stylex.props(shell.switcherName)}
-            initial={{ opacity: 0, y: 6 }}
+            title={formatDeviceName(active)}
+            initial={reducedMotion ? false : { opacity: 0, y: 6 }}
             animate={{ opacity: 1, y: 0 }}
-            exit={{ opacity: 0, y: -6 }}
-            transition={spring}
+            exit={reducedMotion ? undefined : { opacity: 0, y: -6 }}
+            transition={reducedMotion ? { duration: 0 } : spring}
           >
-            {active.name}
+            <bdi dir="auto">{formatDeviceName(active)}</bdi>
           </motion.span>
         </AnimatePresence>
         <ChevronsUpDown size={12} {...stylex.props(shell.switcherChev)} />
@@ -211,31 +279,32 @@ function DeviceSwitcher({ onManage }: { onManage: () => void }) {
           <motion.div
             {...stylex.props(parts.pop, shell.switcherMenu)}
             role="menu"
-            initial={{ opacity: 0, y: -6, scale: 0.97 }}
+            onKeyDown={handleMenuKeyDown}
+            initial={reducedMotion ? false : { opacity: 0, y: -6, scale: 0.97 }}
             animate={{ opacity: 1, y: 0, scale: 1 }}
-            exit={{ opacity: 0, y: -6, scale: 0.97 }}
-            transition={{ duration: 0.15, ease: [0.22, 1, 0.36, 1] }}
+            exit={reducedMotion ? undefined : { opacity: 0, y: -6, scale: 0.97 }}
+            transition={
+              reducedMotion ? { duration: 0 } : { duration: 0.15, ease: [0.22, 1, 0.36, 1] }
+            }
           >
             <div {...stylex.props(parts.popLabel)}>
               {t('harness.switcher.runOn', 'Run agents on')}
             </div>
-            {devices.map((device) => {
-              const overrides = defaults.overridesFor(device.id);
-              const overrideText = overrides
-                ? overrides > 1
-                  ? t('harness.switcher.overrideMany', '{{count}} overrides', { count: overrides })
-                  : t('harness.switcher.overrideOne', '{{count}} override', { count: overrides })
-                : t('harness.switcher.profile', 'Default profile');
+            {devices.map((device, index) => {
+              const displayName = formatDeviceName(device);
               return (
                 <button
                   key={device.id}
+                  ref={(node) => {
+                    itemRefs.current[index] = node;
+                  }}
                   type="button"
                   role="menuitemradio"
                   aria-checked={device.id === active.id}
                   {...stylex.props(parts.popItem, parts.popItemDevice)}
                   onClick={() => {
                     select(device.id as Parameters<typeof select>[0]);
-                    setOpen(false);
+                    closeAndRestoreFocus();
                   }}
                 >
                   <span {...stylex.props(parts.popGlyph)}>
@@ -245,11 +314,12 @@ function DeviceSwitcher({ onManage }: { onManage: () => void }) {
                     </span>
                   </span>
                   <span {...stylex.props(parts.popTwo)}>
-                    <span {...stylex.props(parts.popTwoName)}>{device.name}</span>
-                    <span {...stylex.props(parts.popTwoMeta)}>
-                      {device.os ? `${device.os} · ` : ''}
-                      {overrideText}
+                    <span {...stylex.props(parts.popTwoName)}>
+                      <bdi dir="auto">{displayName}</bdi>
                     </span>
+                    {device.os ? (
+                      <span {...stylex.props(parts.popTwoMeta)}>{device.os}</span>
+                    ) : null}
                   </span>
                   <span {...stylex.props(parts.popCheck)}>
                     {device.id === active.id ? <Check size={13} strokeWidth={2.4} /> : null}
@@ -259,11 +329,14 @@ function DeviceSwitcher({ onManage }: { onManage: () => void }) {
             })}
             <div {...stylex.props(parts.popSep)} />
             <button
+              ref={(node) => {
+                itemRefs.current[devices.length] = node;
+              }}
               type="button"
               role="menuitem"
               {...stylex.props(parts.popItem)}
               onClick={() => {
-                setOpen(false);
+                closeAndRestoreFocus();
                 onManage();
               }}
             >

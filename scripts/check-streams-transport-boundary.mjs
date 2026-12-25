@@ -30,7 +30,6 @@ const SYNC_ONCE_ALLOWLIST = new Set([
   // At most two row writes per device; the notes document is not a live room.
   'packages/shared/src/e2ee-device-notes.ts',
   'apps/cli/src/lib/agent-config-machine-flock.ts',
-  'apps/cli/src/lib/code-collab/code-collab-flock-publish.ts',
   'apps/cli/src/lib/local-project-meta.ts',
   'apps/cli/src/lib/loro/doc.ts',
   'apps/cli/src/lib/loro/machine-flock-sync-coordinator.ts',
@@ -175,9 +174,13 @@ const observedMachineFlockOpen = new Set();
 
 for (const file of files) {
   const content = await readFile(path.join(root, file), 'utf8');
+  const hasStreamsCrdt = content.includes('StreamsCrdt');
+  const hasSyncOnce = content.includes('syncOnce');
+  const hasOpenFlockDoc = content.includes('openFlockDoc');
+  if (!hasStreamsCrdt && !hasSyncOnce && !hasOpenFlockDoc) continue;
   const scriptKind = file.endsWith('x') ? ts.ScriptKind.TSX : ts.ScriptKind.TS;
   const ast = ts.createSourceFile(file, content, ts.ScriptTarget.Latest, true, scriptKind);
-  const machineFlockVars = collectMachineFlockVarNames(ast);
+  const machineFlockVars = hasOpenFlockDoc ? collectMachineFlockVarNames(ast) : new Set();
 
   walk(ast, (node) => {
     if (ts.isNewExpression(node)) {

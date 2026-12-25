@@ -35,6 +35,8 @@ type UseChatLandingDefaultsArgs = {
   selectedAgent: AgentSelection | null;
   setSelectedAgent: (selection: AgentSelection | null) => void;
   selectedMachineId: MachineId | null;
+  /** Optional hard machine constraint (e.g. a selected GitLab project) that fallback must not leave. */
+  pinnedMachineId?: MachineId | null;
   selectedRepo?: string;
   setSelectedRepo: (repo?: string) => void;
   selectedBranch: string | null;
@@ -85,6 +87,7 @@ export function useChatLandingDefaults({
   selectedAgent,
   setSelectedAgent,
   selectedMachineId,
+  pinnedMachineId = null,
   selectedRepo,
   setSelectedRepo,
   selectedBranch,
@@ -148,9 +151,10 @@ export function useChatLandingDefaults({
     const storedLocalMachineId = stored?.localMachineId as MachineId | null | undefined;
     const storedLocalProjectId = stored?.localProjectId as LocalProjectId | null | undefined;
     const requiredMachineId =
-      contextType === 'local'
+      pinnedMachineId ??
+      (contextType === 'local'
         ? (selectedLocalProject?.machineId ?? selectedMachineId ?? storedLocalMachineId ?? null)
-        : null;
+        : null);
     const hasStoredRepo = Boolean(stored?.repoFullName);
     const isRepoReady = !hasStoredRepo || repositories !== undefined;
     setRepoDefaultsReady(isRepoReady);
@@ -243,6 +247,7 @@ export function useChatLandingDefaults({
     repositories,
     selectedAgent,
     selectedMachineId,
+    pinnedMachineId,
     selectedRepo,
     selectedBranch,
     selectedLocalProject,
@@ -312,10 +317,11 @@ export function useChatLandingDefaults({
   // next chat starts.
   const requiredMachineId = useMemo(
     () =>
-      contextType === 'local'
+      pinnedMachineId ??
+      (contextType === 'local'
         ? (selectedLocalProject?.machineId ?? selectedMachineId ?? null)
-        : null,
-    [contextType, selectedLocalProject, selectedMachineId]
+        : null),
+    [contextType, pinnedMachineId, selectedLocalProject, selectedMachineId]
   );
   const hasSelectableAgent = useMemo(() => {
     if (!selectedAgent) return false;

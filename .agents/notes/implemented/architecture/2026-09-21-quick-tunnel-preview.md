@@ -54,7 +54,7 @@ owned sockets and aborts requests. Preserve the reasons behind the earlier
 [Fetch Metadata decision](../../implemented/bug-fix/2026-09-20-preview-fetch-metadata.md)
 and [optional annotation decision](../../implemented/bug-fix/2026-09-15-preview-optional-annotation.md).
 
-`cloudflared-native.ts` owns a fixed-release child, an isolated explicit config,
+`cloudflared-worker.ts` owns a fixed-release child, an isolated explicit config,
 bounded address allocation, cancellation, and confirmed-exit cleanup. The actual
 2026.9.1 JSON flag is `--output json`; a native smoke caught an incorrect flag
 before integration. Public readiness retries only transient network/DNS or
@@ -103,7 +103,7 @@ separate from CLI-owned viewer capabilities and does not restore a data gateway.
 The old shared wire protocol and Preview domain/build parameters are removed;
 Cloud CSP allows Quick origins while the public desktop retains local-only frames.
 This replaces the configuration need recorded by the historical
-[gateway environment fix](../../implemented/bug-fix/2026-09-17-preview-gateway-env-pass-through.md).
+[gateway environment fix](../../archived/bug-fix/2026-09-17-preview-gateway-env-pass-through.md).
 Status reads now verify active public routes within five seconds. They share
 in-flight probes, do not renew or retry, and fail/clean up only their own endpoint.
 Forwarded application 4xx/5xx remain healthy transport responses. Deterministic
@@ -111,10 +111,10 @@ tests cover failure despite a live child, unchanged local access, explicit resto
 concurrent observations, cancellation and late results after replacement; the
 26 lifecycle/service/round-trip tests and CLI typecheck pass.
 
-Loopback probes and forwarding now share `preview-target-transport.ts`: bind the
-selected literal address while preserving the approved Host/TLS identity. Each
-endpoint owns its direct Undici pool and WS lookup, so global proxy configuration
-cannot redirect target traffic. Real local HTTP/WS tests cover IPv4-only and
+Loopback probes and forwarding now share `createPreviewTargetTransport`
+(`local-preview-proxy.ts`): bind the selected literal address while preserving the
+approved Host/TLS identity. Each endpoint owns its direct Node HTTP agent and WS
+lookup, so global proxy configuration cannot redirect target traffic. Real local HTTP/WS tests cover IPv4-only and
 IPv6-only localhost servers with a rejecting global dispatcher. Closing releases
 the pool as well as sockets. The seven surface tests now cover exact Quick origin
 and iframe-source checks, including stale-origin rejection after restoration.
@@ -357,23 +357,14 @@ registration, cancellation/deadline, proxy-only DNS failure, and process/IPC cle
 coverage. CLI type checking and repository documentation checks pass. The running
 desktop application was not replaced by these source-level validations.
 
-## Prepare on Agent report and preserve Browser content (2026-09-26)
+## On-demand tunnels and Browser content
 
-The requested interaction now starts the remote endpoint when an active Agent
-reports its loopback server, rather than making the first Browser click pay the
-entire startup cost. This changes the earlier explicit-click-only policy. The
-local dispatch boundary supplies the active execution user separately from the
-report; only the Session initiator qualifies. Remote reports and missing invocation
-identity cannot trigger preparation, and local-only platforms keep candidate-only
-behavior. No wire fields or persisted metadata are added.
-
-Background preparation uses the existing per-Session lifecycle queue, target
-validation, endpoint capabilities, machine slots, rate limits and idle expiry.
-Same-origin reports join/reuse; replacing the origin, revoke and cleanup cancel
-obsolete preparation. Browser clicks join pending preparation before their normal
-authorization/reuse path. The trade-off is opening a capability-protected endpoint
-and occupying a machine slot even if the user never opens Browser; idle expiry
-remains the bound. This avoids making renderer mounting the owner of preparation.
+Preparing a tunnel on every owner report reduced first-open latency but consumed
+machine slots and Cloudflare provisioning quota for local-only work. A report can
+also expose a service before the user chooses to share it. Reports now only probe
+and record candidates. Remote navigation and explicit sharing retain the existing
+approval and cancellation path. They pay the startup cost on first use. A failed
+tunnel releases its slot independently of the local listener.
 
 Inspection also found that the navigation-progress branch temporarily unmounted
 existing content, and a failed status RPC cleared the viewer URL. Keep the current
@@ -381,17 +372,8 @@ page in both cases, while authoritative closed/failed states still invalidate it
 The existing frame cache remains browser-dependent across a full panel unmount;
 this does not promise persistence across app reload or idle expiry.
 
-PR preparation adds independent authorization, race, scope and simplification
-reviews. They found two lifecycle gaps: late candidate writes could overwrite a
-newer report, and global cleanup missed reports still probing. Candidate writes
-now use generation guards inside a shared serialized preview-state write queue;
-global cleanup invalidates those reports before cancelling queued preparation.
-Cross-review and a fresh adversarial review found no remaining blocking issue.
-
-Initial verification covered CLI/UI type checks, CLI production build,
-formatting, documentation and static/boundary checks. The subsequent behavioral
-verification and review corrections are recorded below; live UI/network
-validation of the eager-start policy remains outstanding.
+Serialized candidate writes check the report generation after document reads.
+Cleanup invalidates reports still probing so they cannot republish stale targets.
 
 ## Review correction and cancellation ablation (2026-09-26)
 
@@ -410,26 +392,8 @@ mechanism at a time and restoring rejected variants immediately:
 
 | Variant | Observation | Decision |
 | --- | --- | --- |
-| Remove eager task registration in the manual `cancelled` map | Lifecycle suite passed before and after; revoke during download/readiness and queued cleanup still cancel through `reportedStarts` | Keep deletion: one cancellation owner for eager work |
 | Remove the final report-generation check after an awaited document read | Controlled stale-write regression fails immediately | Restore/retain guard |
 | Remove full-cleanup report invalidation | Controlled report-resume-after-cleanup regression fails immediately | Restore/retain invalidation |
-
-The extra `reportedStarts` keys in full cleanup are retained: the operation queue
-can remove a completed operation before the reported entry's later microtask
-cleanup, while a Browser caller still needs its cancellation state. The first
-write guard is also retained to avoid reading documents for already obsolete
-reports. No simplification is justified solely by a line appearing redundant.
-
-Coverage adds explicit-signal cases for background startup, same-origin coalescing,
-early Browser joining, pending and queued cancellation, cleanup during validation,
-and stale candidate publication. DNS coverage includes proxy fallback, marker
-rejection and in-flight query cancellation without bypassing edge registration.
-No live network performance claim is made for this correction.
-
-Final verification passed: all 95 preview tests; full OSS `pnpm check` (including
-2,976 CLI, 4,107 components and 194 Electron tests); CLI production build;
-formatting and documentation checks. Fresh adversarial review found no remaining
-P0/P1. Live UI/network validation of the eager-start policy remains outstanding.
 
 The second ablation pass removes duplicate failed-connection construction and
 publication in `createPreviewExclusive`, delegating to the existing
@@ -455,8 +419,8 @@ formatting and documentation checks passed. Independent review found no P0/P1.
 
 ## Bounded client page preparation (2026-09-28)
 
-Agent reports already prepare tunnels, but a later Browser click still loads the
-application's resources and executes its initial JavaScript. The visible conversation
+Preloading can reduce first-open latency when a remote endpoint already exists.
+The visible conversation
 now supplies its existing preview state to a small preparation component. It confirms
 the advertised endpoint with one non-renewing status request and preloads the exact
 candidate page only on remote-capable clients with atomic iframe reparenting.

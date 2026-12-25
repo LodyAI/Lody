@@ -13,7 +13,11 @@ import {
 } from '../src/components/mentions/mention-registry';
 
 import { buildSkillMentionItems } from '../src/components/mentions/mention-skill-source';
-import { rankSlashMatch } from '../src/lib/command-slash-search';
+import {
+  compareSlashMatchRanks,
+  rankSlashItems,
+  rankSlashMatch,
+} from '../src/lib/command-slash-search';
 import {
   createShortcutDependencyResolver,
   selectPromptShortcutCandidates,
@@ -476,4 +480,61 @@ it('keeps pending and failed sources visible in aggregate search without stale c
   file.status = 'ready';
   const view = selectMentionMenuView([file], 'composer');
   expect(view.level === 'aggregate' && view.groups).toEqual([]);
+});
+
+describe('command-slash-search VS Code fuzzy matching', () => {
+  it('matches loro-dev/loro with loroloro and prefers separator/consecutive matches over scattered subsequences', () => {
+    const strong = rankSlashMatch({ token: 'loro-dev/loro' }, 'loroloro');
+    const scattered = rankSlashMatch({ token: 'alxoxrxoxlxoxrxo' }, 'loroloro');
+    const longer = rankSlashMatch({ token: 'loro-dev/loro-crdt' }, 'loroloro');
+
+    expect(strong).not.toBeNull();
+    expect(strong?.tier).toBe(4);
+    expect(strong?.fuzzyScore).toBeGreaterThan(0);
+    expect(scattered?.tier).toBe(4);
+    expect(strong!.fuzzyScore).toBeGreaterThan(scattered!.fuzzyScore);
+    expect(compareSlashMatchRanks(strong!, scattered!)).toBeLessThan(0);
+    expect(compareSlashMatchRanks(strong!, longer!)).toBeLessThan(0);
+
+    const ranked = rankSlashItems(
+      ['alxoxrxoxlxoxrxo', 'loro-dev/loro-crdt', 'loro-dev/loro', 'unrelated/repo'],
+      'loroloro',
+      (token) => ({ token })
+    );
+    expect(ranked.map((entry) => entry.item)).toEqual([
+      'loro-dev/loro',
+      'loro-dev/loro-crdt',
+      'alxoxrxoxlxoxrxo',
+    ]);
+  });
+
+  it('preserves camelCase and exact-case bonuses via scoreFuzzy while keeping tier precedence', () => {
+    const camel = rankSlashMatch({ token: 'NullPointerException' }, 'NPE');
+    const flat = rankSlashMatch({ token: 'anapae' }, 'NPE');
+    expect(camel?.tier).toBe(4);
+    expect(flat?.tier).toBe(4);
+    expect(camel!.fuzzyScore).toBeGreaterThan(flat!.fuzzyScore);
+    expect(compareSlashMatchRanks(camel!, flat!)).toBeLessThan(0);
+
+    const exact = rankSlashMatch({ token: 'loro' }, 'loro');
+    const prefix = rankSlashMatch({ token: 'loro-dev/loro' }, 'loro');
+    const wordPrefix = rankSlashMatch({ token: 'dev/loro' }, 'loro');
+    const substring = rankSlashMatch({ token: 'my-aloro-repo' }, 'loro');
+    const fuzzy = rankSlashMatch({ token: 'l-o-r-o' }, 'loro');
+    expect([exact?.tier, prefix?.tier, wordPrefix?.tier, substring?.tier, fuzzy?.tier]).toEqual([
+      0, 1, 2, 3, 4,
+    ]);
+  });
+
+  it('fuzzy-matches ACP commands with non-contiguous queries', () => {
+    const candidates = buildCommandCandidates(
+      [
+        { name: 'compact', description: 'Compact conversation history' },
+        { name: 'clear-cache', description: 'Clear local cache' },
+        { name: 'status', description: 'Show status' },
+      ],
+      'cmpt'
+    );
+    expect(candidates.map((c) => c.insertText)).toEqual(['/compact']);
+  });
 });

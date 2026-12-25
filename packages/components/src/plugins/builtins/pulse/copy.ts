@@ -1,3 +1,5 @@
+import { DEFAULT_PULSE_MODEL_LABELS, type PulseModelLabels } from './model';
+
 export interface PulseCopy {
   readonly title: string;
   readonly subtitle: string;
@@ -114,7 +116,11 @@ export interface PulseCopy {
     readonly subagentSteps: (count: number) => string;
     readonly unreportedNote: (count: number) => string;
     readonly emptySteps: string;
+    readonly stepsListLabel: string;
+    readonly idleBadge: string;
   };
+  readonly close: string;
+  readonly modelLabels: PulseModelLabels;
   readonly methodology: {
     readonly title: string;
     readonly body: (sampled: number, total: number, isSampling: boolean) => string;
@@ -252,7 +258,11 @@ const EN_COPY: PulseCopy = {
     unreportedNote: (count) =>
       `${count} older tool steps predated per-tool timestamps and are placed across their owning turn.`,
     emptySteps: 'No tool calls, subagents, or delegations recorded in this conversation yet.',
+    stepsListLabel: 'Execution steps',
+    idleBadge: 'Idle',
   },
+  close: 'Close',
+  modelLabels: DEFAULT_PULSE_MODEL_LABELS,
   methodology: {
     title: 'How this is counted',
     body: (sampled, total, isSampling) =>
@@ -393,6 +403,18 @@ const ZH_COPY: PulseCopy = {
     unreportedNote: (count) =>
       `有 ${count} 个旧历史工具步骤早于精细时间戳埋点，已按所属轮次区间对齐展示。`,
     emptySteps: '该会话目前还没有工具调用、子代理或跨会话委派记录。',
+    stepsListLabel: '执行步骤',
+    idleBadge: '空闲',
+  },
+  close: '关闭',
+  modelLabels: {
+    unknownModel: '未知模型',
+    contextCompacted: '上下文已压缩',
+    runtimeRetry: '运行时重试',
+    waitingOnAnswer: '等待你的回复',
+    delegatedSession: '委派的会话',
+    agent: 'Agent',
+    subagent: '子 Agent',
   },
   methodology: {
     title: '统计口径说明',

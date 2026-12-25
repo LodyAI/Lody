@@ -35,6 +35,9 @@ export function toSorbetMirrorProvider(provider: CustomProviderDefinition): Sorb
     name: provider.name,
     protocol: provider.protocol,
     baseUrl: provider.baseUrl,
+    ...(provider.authMode !== undefined ? { authMode: provider.authMode } : {}),
+    ...(provider.kind !== undefined ? { kind: provider.kind } : {}),
+    ...(provider.presetId !== undefined ? { presetId: provider.presetId } : {}),
     models: provider.models.map((model) => ({
       id: model.id,
       ...(model.name ? { name: model.name } : {}),
@@ -47,7 +50,7 @@ export function toSorbetMirrorProvider(provider: CustomProviderDefinition): Sorb
  * handle so a single read cannot interleave a Provider list with a catalog that
  * already includes a Provider it does not (or the other way round).
  */
-async function readSorbetStore(
+export async function readSorbetStore(
   dataDirectory: string,
   signal?: AbortSignal
 ): Promise<SorbetStoreMirror> {
@@ -120,15 +123,62 @@ export function startSorbetStoreMirrorLoop(
   options: SorbetStoreMirrorOptions
 ): SorbetStoreMirrorLoop {
   const run = createSorbetStoreMirror(options);
-  let inFlight: Promise<boolean> | null = null;
+  type RefreshBatch = {
+    readStarted: boolean;
+    promise: Promise<boolean>;
+    resolve: (changed: boolean) => void;
+    reject: (error: unknown) => void;
+  };
+  let activeBatch: RefreshBatch | null = null;
+  let queuedBatch: RefreshBatch | null = null;
   let timer: ReturnType<typeof setInterval> | null = null;
 
-  const refresh = (): Promise<boolean> => {
-    if (inFlight) return inFlight;
-    inFlight = run().finally(() => {
-      inFlight = null;
+  const createBatch = (): RefreshBatch => {
+    let resolve!: (changed: boolean) => void;
+    let reject!: (error: unknown) => void;
+    const promise = new Promise<boolean>((res, rej) => {
+      resolve = res;
+      reject = rej;
     });
-    return inFlight;
+    return { readStarted: false, promise, resolve, reject };
+  };
+
+  const pump = (initial: RefreshBatch): void => {
+    let current: RefreshBatch | null = initial;
+    activeBatch = initial;
+    void (async () => {
+      while (current) {
+        activeBatch = current;
+        // Coalesce same-tick callers before the store read actually starts; any
+        // caller arriving after `readStarted = true` gets a fresh post-mutation read.
+        await Promise.resolve();
+        current.readStarted = true;
+        try {
+          current.resolve(await run());
+        } catch (error) {
+          current.reject(error);
+        }
+        current = queuedBatch;
+        queuedBatch = null;
+      }
+    })().finally(() => {
+      activeBatch = null;
+    });
+  };
+
+  const refresh = (): Promise<boolean> => {
+    if (!activeBatch) {
+      const batch = createBatch();
+      pump(batch);
+      return batch.promise;
+    }
+    if (!activeBatch.readStarted) {
+      return activeBatch.promise;
+    }
+    if (!queuedBatch) {
+      queuedBatch = createBatch();
+    }
+    return queuedBatch.promise;
   };
 
   return {

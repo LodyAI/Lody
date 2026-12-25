@@ -1,4 +1,10 @@
 import {
+  leaseMetaPeer,
+  rendererMetaPeers,
+  destroyWorkspaceRepo,
+} from '@lody/shared/meta-peer-lease';
+import { enableStreamsSharing } from '../src/lib/streams-host';
+import {
   createWorkspaceRepoStorage,
   createWorkspaceIncompleteRecoveryStore,
 } from '../src/providers/workspace-repo-storage';
@@ -103,11 +109,13 @@ function createMetaServer() {
   server.put(keyA, 'A');
   const snapshot = server.exportFile();
   const requests: URL[] = [];
+  const diagnosticHeaders: Headers[] = [];
   vi.stubGlobal(
     'fetch',
     vi.fn(async (input: string | URL | Request, init?: RequestInit) => {
       const url = new URL(input instanceof Request ? input.url : input);
       requests.push(url);
+      diagnosticHeaders.push(new Headers(init?.headers));
       if (init?.method === 'POST') {
         const headers = new Headers(init.headers);
         return new Response(null, {
@@ -146,7 +154,7 @@ function createMetaServer() {
     })
   );
   const bootstraps = () => requests.filter((url) => url.pathname.endsWith('/bootstrap')).length;
-  return { bootstraps };
+  return { bootstraps, diagnosticHeaders };
 }
 
 type Tab = { repo: LoroRepo; workspaceId: WorkspaceId; cursorDbName: string };
@@ -169,6 +177,104 @@ async function openTab(
   openTabs.add(tab);
   return tab;
 }
+
+describe('Workspace Meta peer leases', () => {
+  it('hands off after close, fences retained references and refuses a second checkout', async () => {
+    const id = ('lease-' + sequence++) as WorkspaceId;
+    const open = async () => {
+      const { repo } = await openTab(id);
+      await leaseMetaPeer(repo, rendererMetaPeers(id));
+      return repo;
+    };
+    const first = await open();
+    const stale = first.getMeta();
+    const peer = stale.peerId();
+    stale.set(keyA, 'A', 100);
+    await Promise.all([destroyWorkspaceRepo(first), destroyWorkspaceRepo(first)]);
+    const second = await open();
+    expect(second.getMeta().peerId()).toBe(peer);
+    stale.set(['m', 'late'], 'after close', 100);
+    expect(stale.getEntry(['m', 'late'])?.clock.peerId).not.toBe(peer);
+    await destroyWorkspaceRepo(first);
+    const third = await open();
+    expect(third.getMeta().peerId()).not.toBe(peer);
+    second.getMeta().set(keyA, 'B', 1);
+    expect(second.getMeta().getEntry(keyA)?.clock).toEqual({
+      peerId: peer,
+      physicalTime: 100,
+      logicalCounter: 1,
+    });
+    await destroyWorkspaceRepo(second);
+    await destroyWorkspaceRepo(third);
+  });
+
+  it('uploads both offline generations to an empty stream on the next sync', async () => {
+    createByteServer();
+    const id = ('offline-lease-' + sequence++) as WorkspaceId;
+    const pool = rendererMetaPeers(id);
+    const first = await openTab(id);
+    await leaseMetaPeer(first.repo, pool);
+    const peer = first.repo.getMeta().peerId();
+    first.repo.getMeta().set(keyA, 'offline', 100);
+    await destroyWorkspaceRepo(first.repo);
+    const next = await openTab(id);
+    await leaseMetaPeer(next.repo, pool);
+    const keyB = ['m', 'doc-b', 'title'];
+    next.repo.getMeta().set(keyB, 'after reopen', 99);
+    expect(next.repo.getMeta().peerId()).toBe(peer);
+    expect((await transportFor(next).syncMeta(next.repo.getMeta())).ok).toBe(true);
+    const reader = await openTab(('independent-' + sequence++) as WorkspaceId);
+    reader.workspaceId = id;
+    const received = reader.repo.getMeta();
+    expect((await transportFor(reader).syncMeta(received)).ok).toBe(true);
+    expect(received.get(keyA)).toBe('offline');
+    expect(received.get(keyB)).toBe('after reopen');
+    expect(Object.keys(received.version())).toEqual([peer]);
+  });
+
+  it('never recycles a peer after failed persistence, even on duplicate close', async () => {
+    const id = ('failed-lease-' + sequence++) as WorkspaceId;
+    const storage = new FailingStorage({
+      dbName: resolveWorkspaceRuntimeCacheIdentity(id, '').repoDbName,
+    });
+    const pool = rendererMetaPeers(id);
+    const { repo } = await openTab(id, storage);
+    await leaseMetaPeer(repo, pool);
+    const old = repo.getMeta();
+    const peer = old.peerId();
+    old.set(keyA, 'unconfirmed', 100);
+    storage.fail = true;
+    await expect(destroyWorkspaceRepo(repo)).rejects.toThrow();
+    await destroyWorkspaceRepo(repo);
+    const retry = await LoroRepo.create({ metaDebounceCommitMs: 0 });
+    retry.getMeta().importJson(old.exportJson());
+    await leaseMetaPeer(retry, pool);
+    expect(retry.getMeta().peerId()).not.toBe(peer);
+    await destroyWorkspaceRepo(retry);
+  });
+
+  it('rejects a partial replica even with a matching maximum clock', async () => {
+    const id = ('partial-' + sequence++) as WorkspaceId;
+    const pool = rendererMetaPeers(id);
+    const { repo } = await openTab(id);
+    await leaseMetaPeer(repo, pool);
+    const meta = repo.getMeta();
+    const peer = meta.peerId();
+    meta.set(keyA, 'old', 100);
+    meta.delete(keyA, 101);
+    const keyB = ['m', 'doc-b', 'title'];
+    meta.set(keyB, 'new', 102);
+    const full = meta.exportJson();
+    await destroyWorkspaceRepo(repo);
+    delete full.entries[JSON.stringify(keyA)];
+    const partial = await LoroRepo.create({ metaDebounceCommitMs: 0 });
+    partial.getMeta().importJson(full);
+    expect(partial.getMeta().version()[peer]).toEqual(meta.version()[peer]);
+    await leaseMetaPeer(partial, pool);
+    expect(partial.getMeta().peerId()).not.toBe(peer);
+    await destroyWorkspaceRepo(partial);
+  });
+});
 
 async function syncMeta(tab: Tab) {
   const transport = createWorkspaceStreamsTransport({
@@ -210,6 +316,11 @@ afterEach(async () => {
 
 describe('renderer Streams checkpoints are bound to the replica that loaded them', () => {
   it.each(['meta', 'flock'] as const)('resumes %s after a gateway alias switch', async (kind) => {
+    vi.stubGlobal(
+      'window',
+      Object.assign(new EventTarget(), { localStorage: { getItem: () => null } })
+    );
+    const stop = enableStreamsSharing();
     const server = createMetaServer();
     const workspace = `alias-${++sequence}` as WorkspaceId;
     const sync = async (tab: Tab, baseUrl: string) => {
@@ -236,7 +347,18 @@ describe('renderer Streams checkpoints are bound to the replica that loaded them
       await tab.repo.flush();
     };
     const first = await openTab(workspace);
-    await sync(first, LEGACY_LORO_STREAMS_BASE_URL);
+    try {
+      await sync(first, LEGACY_LORO_STREAMS_BASE_URL);
+    } finally {
+      stop();
+    }
+    expect(
+      server.diagnosticHeaders.some(
+        (headers) =>
+          headers.get('X-Loro-Client')?.includes('runtime=renderer') &&
+          headers.get('X-Loro-Context')?.includes('cursor=empty_store')
+      )
+    ).toBe(true);
     await first.repo.destroy();
     openTabs.delete(first);
     await sync(await openTab(workspace), DEFAULT_LORO_STREAMS_BASE_URL);

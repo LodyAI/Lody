@@ -4,13 +4,47 @@ import {
   ManagedDaemonUpgradeOptionsSchema,
 } from './daemon-update';
 import { EncryptedAttachmentSchema } from './encrypted-attachment';
+import {
+  TODAY_ASSET_ID_PATTERN,
+  TODAY_IMAGE_MAX_BYTES,
+  TODAY_IMAGE_MIME_TYPES,
+} from './today-rich-node';
 import { GitLabRepoRefSchema, RemoteRepoRefSchema } from './git-host';
 import { ProjectLocalMemberProbeSchema, SessionProjectRunSchema } from './workspace-project';
 import { automationOriginSchema } from './automations/contracts';
 import { AgentRoleProposalMetaSchema } from './agent-role-proposal';
 import { isMagpieGatewayUrl } from './magpie-import';
 import { MemoryBindingSchema } from './memory-provider';
+import {
+  BOT_ANCHOR_ID_MAX_CHARS,
+  BotLinkedSessionIdsSchema,
+  BotReplyRefSchema,
+} from './bot-threads';
+import {
+  BotProactiveCardSpecSchema,
+  normalizeBotActionResolutions,
+  normalizeBotProactiveCard,
+} from './bot-actions';
+import {
+  BotChannelContextSummarySchema,
+  BotConnectionDocSchema,
+  BotConnectionGroupSummarySchema,
+  BotConnectionPendingPairingSchema,
+  BotConnectionRuntimeStatusSchema,
+  ConnectorPluginIdSchema,
+} from './bot-connectors';
+import {
+  BotConnectorStatusSummarySchema,
+  BotTriggerActionSchema,
+  BotTriggerDocSchema,
+} from './bot-triggers';
+import { BOT_COLLAB_REQUEST_STATUSES, BotCollabRequestActionSchema } from './bot-requests';
+import { BotExternalRefSchema } from './bot-work-items';
 import { AgentRoleSnapshotSchema } from './message-author';
+import {
+  ForkedConversationContextSchema,
+  readForkedConversationContext,
+} from './forked-conversation';
 import { z } from 'zod';
 import { SessionHistoryContentPatchSchema } from './session-data/history-patches';
 import { BugReportClientLogSchema } from './bug-report';
@@ -30,11 +64,12 @@ import {
   SESSION_IMAGE_MAX_COUNT,
   SESSION_IMAGE_MAX_SIZE_BYTES,
   isSessionFileSourcePath,
+  isValidPiExtensionPath,
   type ACPSessionId,
   type SessionTurnInputConfig,
 } from './ai';
 import { SESSION_GOAL_ACTIONS } from './goal';
-import type { AgentConfigId, AgentRoleId, SessionId } from './ids';
+import type { AgentConfigId, AgentRoleId, BotId, SessionId } from './ids';
 import type { ProjectRef } from './project';
 import { MAX_MESSAGE_TEXT_SPAN_MARK_LENGTH, MESSAGE_TEXT_SPAN_KINDS } from './message-text-spans';
 import { RpcSecretPublicKeyV2Schema } from './rpc-secret';
@@ -59,6 +94,7 @@ const TrimmedAgentConfigIdSchema = SharedTrimmedNonEmptyStringSchema.transform(
 );
 
 export const SessionIdSchema = z.string().transform((value) => value as SessionId);
+const BotIdSchema = SharedTrimmedNonEmptyStringSchema.transform((value) => value as BotId);
 export const MachineIdSchema = z.string();
 export const WorkspaceIdSchema = z.string();
 export const AgentConfigIdSchema = z.string();
@@ -109,7 +145,17 @@ export const BuiltinRuntimeOverridesSchema = z
     devinPath: SharedOptionalStringSchema,
     piPath: SharedOptionalStringSchema,
     piExtensions: z
-      .array(z.string().trim().min(1).max(PI_EXTENSION_PATH_MAX_LENGTH))
+      .array(
+        z
+          .string()
+          .trim()
+          .min(1)
+          .max(PI_EXTENSION_PATH_MAX_LENGTH)
+          .refine(isValidPiExtensionPath, {
+            message:
+              'Pi extension path must be an absolute path or start with ~/ without NUL bytes or leading -',
+          })
+      )
       .max(PI_EXTENSIONS_MAX_SELECTIONS)
       .optional(),
     antigravitySkipPermissions: z.boolean().optional(),
@@ -450,6 +496,7 @@ export const ACPTurnConfigSchema = z
     agentRoleRevision: z.number().int().nonnegative().optional(),
     agentRoleSnapshot: AgentRoleSnapshotSchema.optional(),
     issuePRMentions: z.array(IssuePRMentionSchema).optional(),
+    replyTo: BotReplyRefSchema.optional(),
     resume: ACPSessionIdSchema.optional(),
     chainDepth: z.number().int().nonnegative().optional(),
   })
@@ -471,6 +518,7 @@ export const SessionHistoryInputConfigSchema = ACPTurnConfigSchema.partial()
     _lodyDeliveryKind: SessionHistoryDeliveryKindSchema.optional(),
     _lodyAutomation: automationOriginSchema.optional(),
     _lodyStandaloneCreate: z.literal(true).optional(),
+    forkContext: ForkedConversationContextSchema.optional(),
   })
   .strip();
 
@@ -601,6 +649,11 @@ export const normalizeSessionTurnInputConfig = (
     normalized.issuePRMentions = issuePRMentions;
   }
 
+  const replyTo = maybeParseField(BotReplyRefSchema, record.replyTo);
+  if (replyTo) {
+    normalized.replyTo = replyTo;
+  }
+
   const resume = maybeParseField(ACPSessionIdSchema, record.resume, (parsed) => {
     const trimmed = parsed.trim();
     return trimmed ? (trimmed as ACPSessionId) : undefined;
@@ -621,6 +674,11 @@ export const normalizeSessionTurnInputConfig = (
 
   if (record._lodyStandaloneCreate === true) {
     normalized._lodyStandaloneCreate = true;
+  }
+
+  const forkContext = readForkedConversationContext(record.forkContext);
+  if (forkContext) {
+    normalized.forkContext = forkContext;
   }
 
   const looseParsed = LooseSessionTurnInputConfigSchema.safeParse(record);
@@ -1362,6 +1420,7 @@ const AcpCapabilityCacheEntrySchema = z.object({
   sessionFork: z.boolean().optional(),
   acknowledgedSteer: z.boolean().optional(),
   sessionTitle: z.boolean().optional(),
+  systemPrompt: z.boolean().optional(),
   rateLimits: z.object({ version: z.literal(1), query: z.literal(true).optional() }).optional(),
   goalActions: z.array(z.enum(SESSION_GOAL_ACTIONS)).optional(),
   sessionForkWorktree: z.boolean().optional(),
@@ -1901,6 +1960,44 @@ export const SessionImageResolveLocalResponseSchema = z
   .object({
     type: z.literal('session/image-resolve-local_response'),
     sessionId: SessionIdSchema,
+    success: z.boolean(),
+    error: SharedOptionalStringSchema,
+    path: SharedOptionalStringSchema,
+  })
+  .strict();
+
+/** Local-only workspaces: the daemon keeps Today image bytes in its data dir. */
+export const TodayAssetStoreLocalRequestSchema = z
+  .object({
+    type: z.literal('today/asset-store-local'),
+    machineId: MachineIdSchema,
+    workspaceId: WorkspaceIdSchema,
+    assetId: z.string().regex(TODAY_ASSET_ID_PATTERN),
+    mime: z.enum(TODAY_IMAGE_MIME_TYPES),
+    base64: z
+      .string()
+      .min(1)
+      .max(Math.ceil(TODAY_IMAGE_MAX_BYTES / 3) * 4),
+  })
+  .strict();
+export const TodayAssetStoreLocalResponseSchema = z
+  .object({
+    type: z.literal('today/asset-store-local_response'),
+    success: z.boolean(),
+    error: SharedOptionalStringSchema,
+  })
+  .strict();
+export const TodayAssetResolveLocalRequestSchema = z
+  .object({
+    type: z.literal('today/asset-resolve-local'),
+    machineId: MachineIdSchema,
+    workspaceId: WorkspaceIdSchema,
+    assetId: z.string().regex(TODAY_ASSET_ID_PATTERN),
+  })
+  .strict();
+export const TodayAssetResolveLocalResponseSchema = z
+  .object({
+    type: z.literal('today/asset-resolve-local_response'),
     success: z.boolean(),
     error: SharedOptionalStringSchema,
     path: SharedOptionalStringSchema,
@@ -2593,6 +2690,8 @@ export const LocalSessionControlRequestSchema = z.discriminatedUnion('type', [
   SessionFileSendLocalRequestSchema,
   SessionImagePrepareLocalRequestSchema,
   SessionImageResolveLocalRequestSchema,
+  TodayAssetStoreLocalRequestSchema,
+  TodayAssetResolveLocalRequestSchema,
   SessionAttachmentPrepareRequestSchema,
   SessionHistoryReadRequestSchema,
   SessionHistorySubscriptionRequestSchema,
@@ -2601,6 +2700,32 @@ export const LocalSessionControlRequestSchema = z.discriminatedUnion('type', [
   SessionPreviewCreateRequestSchema,
   SessionPreviewRevokeRequestSchema,
   SessionPreviewStatusRequestSchema,
+  z
+    .object({
+      type: z.literal('session/bot-diagnostics'),
+      machineId: MachineIdSchema,
+      workspaceId: WorkspaceIdSchema,
+      sessionId: SessionIdSchema,
+    })
+    .strict(),
+  z
+    .object({
+      type: z.literal('session/bot-triggers'),
+      machineId: MachineIdSchema,
+      workspaceId: WorkspaceIdSchema,
+      sessionId: SessionIdSchema,
+      action: BotTriggerActionSchema,
+    })
+    .strict(),
+  z
+    .object({
+      type: z.literal('session/bot-requests'),
+      machineId: MachineIdSchema,
+      workspaceId: WorkspaceIdSchema,
+      sessionId: SessionIdSchema,
+      action: BotCollabRequestActionSchema,
+    })
+    .strict(),
 ]);
 
 export const LocalSessionControlResponseSchema = z.discriminatedUnion('type', [
@@ -2633,6 +2758,8 @@ export const LocalSessionControlResponseSchema = z.discriminatedUnion('type', [
   SessionFileSendLocalResponseSchema,
   SessionImagePrepareLocalResponseSchema,
   SessionImageResolveLocalResponseSchema,
+  TodayAssetStoreLocalResponseSchema,
+  TodayAssetResolveLocalResponseSchema,
   SessionAttachmentPrepareResponseSchema,
   SessionHistoryReadResponseSchema,
   SessionHistorySubscriptionResponseSchema,
@@ -2641,6 +2768,107 @@ export const LocalSessionControlResponseSchema = z.discriminatedUnion('type', [
   SessionPreviewCreateResponseSchema,
   SessionPreviewRevokeResponseSchema,
   SessionPreviewStatusResponseSchema,
+  z
+    .object({
+      type: z.literal('session/bot-diagnostics_response'),
+      sessionId: SessionIdSchema,
+      observedAt: z.number(),
+      cursors: z.array(
+        z
+          .object({
+            targetSessionId: z.string(),
+            latestUserMsgId: z.string().optional(),
+            lastMessageAt: z.number(),
+            statusSignature: z.string(),
+            prSignature: z.string(),
+            updatedAt: z.number(),
+          })
+          .strict()
+      ),
+      lastTurnDelta: z
+        .object({
+          userTurnId: z.string(),
+          deltaText: z.string(),
+          updatedAt: z.number(),
+        })
+        .strict()
+        .optional(),
+      operations: z.array(
+        z
+          .object({
+            operationId: z.string(),
+            kind: z.string(),
+            state: z.enum(['active', 'finished']),
+            createdAt: z.string(),
+            finishedAt: z.string().optional(),
+            targets: z.array(
+              z
+                .object({
+                  sessionId: z.string().optional(),
+                  status: z.string(),
+                })
+                .strict()
+            ),
+          })
+          .strict()
+      ),
+      waits: z.array(
+        z
+          .object({
+            id: z.string(),
+            reason: z.string().optional(),
+            program: z.string().optional(),
+            state: z.string(),
+            checks: z.number(),
+            consecutiveErrors: z.number(),
+            lastError: z.string().optional(),
+            nextCheckAt: z.number(),
+            expiresAt: z.number().optional(),
+            reads: z.array(z.string()).optional(),
+            continuation: z
+              .object({
+                state: z.string(),
+                reason: z.string().optional(),
+              })
+              .strict()
+              .optional(),
+          })
+          .strict()
+      ),
+    })
+    .strict(),
+  z
+    .object({
+      type: z.literal('session/bot-triggers_response'),
+      sessionId: SessionIdSchema,
+      ok: z.boolean(),
+      error: z.string().optional(),
+      triggerId: z.string().optional(),
+      connectionId: z.string().optional(),
+      matchedCount: z.number().optional(),
+      remoteBotName: z.string().optional(),
+      remoteBotId: z.string().optional(),
+      connectors: BotConnectorStatusSummarySchema.optional(),
+      lastCheckAtByTriggerId: z.record(z.string(), z.number()).optional(),
+      triggers: z.array(BotTriggerDocSchema).optional(),
+      connections: z.array(BotConnectionDocSchema).optional(),
+      connectionRuntimeById: z.record(z.string(), BotConnectionRuntimeStatusSchema).optional(),
+      pendingPairings: z.array(BotConnectionPendingPairingSchema).optional(),
+      channelContexts: z.array(BotChannelContextSummarySchema).optional(),
+      knownGroups: z.array(BotConnectionGroupSummarySchema).optional(),
+    })
+    .strict(),
+  z
+    .object({
+      type: z.literal('session/bot-requests_response'),
+      sessionId: SessionIdSchema,
+      ok: z.boolean(),
+      error: z.string().optional(),
+      requestId: z.string().optional(),
+      status: z.enum(BOT_COLLAB_REQUEST_STATUSES).optional(),
+      draftReplyText: z.string().optional(),
+    })
+    .strict(),
 ]);
 
 export const LocalProjectAddRequestSchema = z
@@ -2989,6 +3217,16 @@ const LocalProjectDirectoryListResultSchema = z
   })
   .strict();
 
+const ProjectSkillLockfileMetaSchema = z
+  .object({
+    source: SharedStringSchema,
+    sourceType: SharedStringSchema,
+    ref: SharedOptionalStringSchema,
+    commit: SharedOptionalStringSchema,
+    skillPath: SharedOptionalStringSchema,
+  })
+  .strict();
+
 const ProjectSkillSchema = z
   .object({
     id: SharedStringSchema,
@@ -3002,6 +3240,7 @@ const ProjectSkillSchema = z
     isSymlink: z.boolean(),
     symlinkTarget: SharedOptionalStringSchema,
     content: SharedOptionalStringSchema,
+    lockfile: ProjectSkillLockfileMetaSchema.optional(),
   })
   .strict();
 
@@ -3009,6 +3248,7 @@ const ProjectSkillGroupSchema = z
   .object({
     scope: z.enum(['project', 'global', 'system']),
     dir: SharedStringSchema,
+    sourceKind: z.enum(['directory', 'lockfile']).optional(),
     skills: z.array(ProjectSkillSchema),
     truncated: z.boolean(),
     skippedExternalSymlinks: z.number().int().nonnegative().optional(),
@@ -3951,6 +4191,8 @@ export const ChatFailedReasonSchema = z.enum([
   'acp_internal_error',
   'acp_upstream_api_error',
   'acp_provider_overloaded',
+  'acp_quota_exhausted',
+  'acp_billing_exhausted',
   'acp_session_storage_incompatible',
   'acp_resource_not_found',
   'acp_request_cancelled',
@@ -3961,7 +4203,10 @@ export const ChatFailedReasonSchema = z.enum([
   'acp_unknown_error',
 ]);
 
-export const ChatFailedCodeSchema = z.enum(['git_executable_not_found']);
+export const ChatFailedCodeSchema = z.enum([
+  'git_executable_not_found',
+  'antigravity_verification_required',
+]);
 
 export const ChatFailedMetaSchema = z.object({
   reason: ChatFailedReasonSchema,
@@ -4048,6 +4293,7 @@ export const OperationCompletionContentSchema = z.object({
     'session_chat_many',
   ]),
   progressMessageId: z.string().trim().min(1).optional(),
+  originThreadId: z.string().trim().min(1).max(BOT_ANCHOR_ID_MAX_CHARS).optional(),
   completion: LodyOperationCompletionSchema,
 });
 
@@ -4155,6 +4401,7 @@ export const NonSystemNoticeMessageContentSchema = z.discriminatedUnion('type', 
       'session_chat',
       'session_chat_many',
     ]),
+    originThreadId: z.string().trim().min(1).max(BOT_ANCHOR_ID_MAX_CHARS).optional(),
     items: z.array(
       z
         .object({
@@ -4170,12 +4417,72 @@ export const NonSystemNoticeMessageContentSchema = z.discriminatedUnion('type', 
         .strict()
     ),
   }),
+  z
+    .object({
+      type: z.literal('bot_message'),
+      id: SharedTrimmedNonEmptyStringSchema.max(128),
+      body: SharedStringSchema.max(64 * 1024),
+      images: z.array(SessionImagePayloadSchema).min(1).max(SESSION_FILE_MAX_COUNT).optional(),
+      files: z.array(SessionFileBlockSchema).min(1).max(SESSION_FILE_MAX_COUNT).optional(),
+      replyTo: BotReplyRefSchema.optional(),
+      linkedSessionIds: BotLinkedSessionIdsSchema.optional(),
+      card: z
+        .unknown()
+        .transform((raw) => normalizeBotProactiveCard(raw))
+        .optional(),
+      actionResolutions: z
+        .record(z.string(), z.unknown())
+        .transform((entries) => normalizeBotActionResolutions(entries))
+        .optional(),
+      createdAt: z.number().finite().optional(),
+    })
+    .strict(),
+  z
+    .object({
+      type: z.literal('bot_status'),
+      status: SharedStringSchema.max(240),
+      updatedAt: z.number().finite().optional(),
+    })
+    .strict(),
+  z
+    .object({
+      type: z.literal('bot_reaction'),
+      emoji: SharedTrimmedNonEmptyStringSchema.max(16),
+      targetTurnId: SharedTrimmedNonEmptyStringSchema.max(128).optional(),
+      createdAt: z.number().finite().optional(),
+    })
+    .strict(),
 ]);
 
 export const SessionForkOriginMetaSchema = z.object({
   sourceSessionId: SessionIdSchema,
   sourceTurnId: SharedStringSchema,
   sourceTitle: SharedStringSchema,
+});
+
+export const MAX_SESSION_SETTLED_TARGETS = 100;
+
+const SessionSettledTitleSchema = SharedStringSchema.trim()
+  .max(500)
+  .transform((value) => value || undefined)
+  .optional();
+
+export const SessionSettledTargetSchema = z.object({
+  sessionId: SessionIdSchema,
+  title: SessionSettledTitleSchema,
+  settledAt: z.number().finite().positive(),
+  deferred: z.boolean().optional(),
+});
+
+export const SessionSettledSourceSessionSchema = z.object({
+  sessionId: SessionIdSchema,
+  title: SessionSettledTitleSchema,
+});
+
+export const SessionSettledMetaSchema = z.object({
+  targets: z.array(SessionSettledTargetSchema).min(1).max(MAX_SESSION_SETTLED_TARGETS),
+  sourceSession: SessionSettledSourceSessionSchema.optional(),
+  sourceTurnId: SharedTrimmedNonEmptyStringSchema.optional(),
 });
 
 export const AgentSwitchedMetaSchema = z.object({
@@ -4250,6 +4557,63 @@ export const SystemNoticeSchema = z.discriminatedUnion('name', [
     type: z.literal('system_notice'),
     name: z.literal('agent_switched'),
     meta: AgentSwitchedMetaSchema.optional(),
+  }),
+  z.object({
+    type: z.literal('system_notice'),
+    name: z.literal('bot_trigger_receipt'),
+    meta: z
+      .object({
+        receiptId: SharedTrimmedNonEmptyStringSchema,
+        triggerId: SharedTrimmedNonEmptyStringSchema,
+        pluginId: ConnectorPluginIdSchema,
+        triggerTitle: SharedStringSchema,
+        workItemId: SharedTrimmedNonEmptyStringSchema,
+        contextSessionId: SessionIdSchema,
+        contextTurnId: SharedOptionalStringSchema,
+        outcome: z.enum(['completed', 'needs_decision', 'failed']),
+        eventCount: z.number().int().nonnegative(),
+        summary: SharedStringSchema,
+        detailMarkdown: SharedOptionalStringSchema,
+        card: BotProactiveCardSpecSchema.optional(),
+        actionResolutions: z
+          .record(z.string(), z.unknown())
+          .transform((entries) => normalizeBotActionResolutions(entries))
+          .optional(),
+        externalRefs: z.array(BotExternalRefSchema).optional(),
+        deliveryError: SharedOptionalStringSchema,
+        createdAt: z.number(),
+      })
+      .strict()
+      .optional(),
+  }),
+  z.object({
+    type: z.literal('system_notice'),
+    name: z.literal('bot_collab_request'),
+    meta: z
+      .object({
+        requestId: SharedTrimmedNonEmptyStringSchema,
+        kind: z.enum(['request', 'notify']).optional(),
+        toBotId: BotIdSchema,
+        toBotName: SharedStringSchema,
+        toOwnerUserId: SharedTrimmedNonEmptyStringSchema,
+        toOwnerName: SharedOptionalStringSchema,
+        direction: z.enum(['outgoing', 'incoming']).optional(),
+        fromUserId: SharedOptionalStringSchema,
+        fromUserName: SharedOptionalStringSchema,
+        prompt: SharedStringSchema,
+        status: z.enum(BOT_COLLAB_REQUEST_STATUSES).optional(),
+        replyText: SharedOptionalStringSchema,
+        rejectionReason: SharedOptionalStringSchema,
+        error: SharedOptionalStringSchema,
+        createdAt: z.number(),
+      })
+      .strict()
+      .optional(),
+  }),
+  z.object({
+    type: z.literal('system_notice'),
+    name: z.literal('session_settled'),
+    meta: SessionSettledMetaSchema.optional(),
   }),
 ]);
 

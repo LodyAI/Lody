@@ -1,4 +1,5 @@
 import { useEffect, useRef, type ComponentType } from 'react';
+import type { QueryClient } from '@tanstack/react-query';
 import {
   createRouter as createTanstackRouter,
   type ErrorComponentProps,
@@ -7,6 +8,7 @@ import { redactedTelemetryException } from '@lody/platform/telemetry';
 import { routeTree } from './routeTree.gen';
 import type { E2eeRuntimeFactory, PlatformE2eeWorkspaces } from '@lody/platform';
 import type { LodyAuthClient } from './lib/auth';
+import { createLodyQueryClient } from './lib/query-client';
 import { setTelemetryRouteTarget } from './lib/posthog-privacy';
 import { deferredPostHog } from './lib/deferred-posthog';
 import { recordClientError } from './lib/client-log';
@@ -67,6 +69,7 @@ export type StartupAssets = {
 export type RouterContext = {
   startupAssets?: StartupAssets;
   authClient: LodyAuthClient;
+  queryClient: QueryClient;
   recoveryPage?: ComponentType;
   /** Optional application-owned browser/native-shell host; local and Electron keep their owners. */
   createE2eeRuntime?: E2eeRuntimeFactory;
@@ -77,6 +80,7 @@ export type RouterContext = {
 type CreateRouterOptions = {
   startupAssets?: StartupAssets;
   authClient: LodyAuthClient;
+  queryClient?: QueryClient;
   recoveryPage?: ComponentType;
   /** Optional application-owned browser/native-shell host; local and Electron keep their owners. */
   createE2eeRuntime?: E2eeRuntimeFactory;
@@ -99,6 +103,7 @@ export function shouldRouterRestoreScroll(pathname: string): boolean {
 }
 
 export const createRouter = (options: CreateRouterOptions) => {
+  const queryClient = options.queryClient ?? createLodyQueryClient();
   const router = createTanstackRouter({
     routeTree,
     basepath: options.basepath ?? '',
@@ -108,6 +113,7 @@ export const createRouter = (options: CreateRouterOptions) => {
     scrollRestoration: ({ location }) => shouldRouterRestoreScroll(location.pathname),
     context: {
       authClient: options.authClient,
+      queryClient,
       startupAssets: options.startupAssets,
       recoveryPage: options.recoveryPage,
       createE2eeRuntime: options.createE2eeRuntime,

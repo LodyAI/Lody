@@ -2,10 +2,10 @@ import * as stylex from '@stylexjs/stylex';
 import { hx } from './harness.tokens.stylex';
 
 /**
- * The page frame the harness lives in: its tab row, the bar saying which device
- * an edit lands on, a section's heading, and the cards a device is drawn as.
- * Ported from the design source; the pane's own overrides — one column, no side
- * padding, a tab row instead of a sidebar — are stated here as the only layout.
+ * The page frame the harness lives in: its tab row, a section's heading, and
+ * the cards a device is drawn as. Ported from the design source; the pane's
+ * own overrides — one column, no side padding, a tab row instead of a sidebar
+ * — are stated here as the only layout.
  */
 export const settingsStyles = stylex.create({
   page: {
@@ -23,8 +23,9 @@ export const settingsStyles = stylex.create({
   nav: {
     minWidth: 0,
     overflowX: 'auto',
-    scrollbarWidth: 'none',
-    '::-webkit-scrollbar': { display: 'none' },
+    overflowY: 'hidden',
+    scrollbarWidth: 'thin',
+    paddingBlockEnd: '2px',
   },
   tabs: {
     position: 'relative',
@@ -52,6 +53,8 @@ export const settingsStyles = stylex.create({
     transitionProperty: 'color',
     transitionDuration: '0.15s',
     whiteSpace: 'nowrap',
+    outline: { default: 'none', ':focus-visible': '2px solid transparent' },
+    boxShadow: { default: 'none', ':focus-visible': `inset 0 0 0 2px ${hx.accent}` },
     ':hover': { color: hx.ink },
   },
   navItemActive: { color: hx.ink },
@@ -65,18 +68,6 @@ export const settingsStyles = stylex.create({
   },
 
   main: { display: 'grid', gap: '16px', minWidth: 0 },
-  scope: { minWidth: 0 },
-  scopeInner: {
-    display: 'flex',
-    alignItems: 'center',
-    gap: '12px',
-    flexWrap: 'wrap',
-    padding: '8px 12px 8px 14px',
-    borderRadius: '12px',
-    backgroundColor: hx.panel,
-    boxShadow: `${hx.card}, 0 0 0 1px ${hx.lineSoft}`,
-  },
-  scopeLabel: { fontSize: '12px', fontWeight: 560, color: hx.muted },
 
   section: { display: 'grid', gap: '14px' },
   sectionHead: {
@@ -149,15 +140,23 @@ export const settingsStyles = stylex.create({
     fontSize: '15px',
     fontWeight: 600,
     color: hx.ink,
-    backgroundColor: 'transparent',
-    outline: 'none',
+    backgroundColor: {
+      default: 'transparent',
+      ':hover': hx.hover,
+      ':focus-visible': hx.panel,
+    },
+    boxShadow: {
+      default: 'none',
+      ':focus-visible': `0 0 0 1px ${hx.accent}, 0 0 0 4px ${hx.accentSoft}`,
+    },
+    outline: { default: 'none', ':focus-visible': '2px solid transparent' },
     transitionProperty: 'box-shadow, background',
     transitionDuration: '0.15s',
-    ':hover': { backgroundColor: hx.hover },
-    ':focus': {
-      backgroundColor: hx.panel,
-      boxShadow: `0 0 0 1px ${hx.accent}, 0 0 0 4px ${hx.accentSoft}`,
-    },
+    minWidth: 0,
+    overflowWrap: 'anywhere',
+  },
+  deviceNameInput: {
+    fontSize: { default: '15px', '@media (max-width: 639px)': '16px' },
   },
   /** The name drawn as a button that enters rename mode. */
   deviceNameButton: {

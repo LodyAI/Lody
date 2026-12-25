@@ -19,7 +19,9 @@ import {
   LocalProjectHistoryProviderSchema,
   SessionAttachmentPrepareRequestSchema,
   SessionImagePrepareLocalRequestSchema,
-  SessionImageResolveLocalRequestSchema
+  SessionImageResolveLocalRequestSchema,
+  TodayAssetResolveLocalRequestSchema,
+  TodayAssetStoreLocalRequestSchema
 } from '@lody/shared/message-schemas'
 import type { LocalProjectHistoryProvider, LocalProjectId } from '@lody/shared/project'
 import { formatUnknownError } from '../../utils'
@@ -181,6 +183,66 @@ export class LocalProjectsIpc extends ProductWindowIpcService {
     )
     if (!response?.success || !response.path)
       throw new Error(response?.error ?? 'local_image_unavailable')
+    return response.path
+  }
+
+  /** Local-only workspaces: keep a Today image in this machine's daemon store. */
+  @IpcMethod()
+  async storeTodayAsset(payload: {
+    workspaceId: string
+    machineId: string
+    assetId: string
+    mime: string
+    bytes: ArrayBuffer
+  }) {
+    try {
+      if (!(payload?.bytes instanceof ArrayBuffer) || payload.bytes.byteLength === 0)
+        throw new Error('invalid_image_bytes')
+      const request = TodayAssetStoreLocalRequestSchema.parse({
+        type: 'today/asset-store-local',
+        workspaceId: payload.workspaceId,
+        machineId: payload.machineId,
+        assetId: payload.assetId,
+        mime: payload.mime,
+        base64: Buffer.from(payload.bytes).toString('base64')
+      })
+      const result = await getIpcServiceDeps().cliService.sendLocalSessionControl({
+        ...request,
+        machineId: request.machineId as import('@lody/shared/ids').MachineId,
+        workspaceId: request.workspaceId as WorkspaceId
+      })
+      if (!result.ok) return { ok: false as const, error: result.error }
+      const response = result.responses.find(
+        (item) => item.type === 'today/asset-store-local_response'
+      )
+      if (!response?.success)
+        return { ok: false as const, error: response?.error ?? 'today_asset_not_supported' }
+      return { ok: true as const }
+    } catch (error) {
+      return { ok: false as const, error: formatUnknownError(error) }
+    }
+  }
+
+  /** The stored path of a local Today image, for the ordinary file preview. */
+  @IpcMethod()
+  async resolveTodayAsset(payload: { workspaceId: string; machineId: string; assetId: string }) {
+    const request = TodayAssetResolveLocalRequestSchema.parse({
+      type: 'today/asset-resolve-local',
+      workspaceId: payload?.workspaceId,
+      machineId: payload?.machineId,
+      assetId: payload?.assetId
+    })
+    const result = await getIpcServiceDeps().cliService.sendLocalSessionControl({
+      ...request,
+      machineId: request.machineId as import('@lody/shared/ids').MachineId,
+      workspaceId: request.workspaceId as WorkspaceId
+    })
+    if (!result.ok) throw new Error(result.error)
+    const response = result.responses.find(
+      (item) => item.type === 'today/asset-resolve-local_response'
+    )
+    if (!response?.success || !response.path)
+      throw new Error(response?.error ?? 'today_asset_unavailable')
     return response.path
   }
 

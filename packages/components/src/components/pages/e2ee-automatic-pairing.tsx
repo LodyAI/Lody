@@ -10,7 +10,15 @@ import {
 } from '@lody/ui/tokens/scales.stylex';
 import { themeSpace as appSpace } from '../../style/theme-scale.stylex';
 import * as stylex from '@stylexjs/stylex';
-import { useCallback, useEffect, useMemo, useRef, useState, type ReactNode } from 'react';
+import {
+  useCallback,
+  useEffect,
+  useLayoutEffect,
+  useMemo,
+  useRef,
+  useState,
+  type ReactNode,
+} from 'react';
 import { useTranslation } from 'react-i18next';
 import { Camera, ChevronDown, ChevronLeft, CircleCheck, Smartphone } from 'lucide-react';
 import { Button } from '@lody/ui/button';
@@ -36,6 +44,7 @@ import {
 } from './e2ee-account-pairing';
 import {
   clock,
+  isWebE2eeShell,
   PrivatePairingSurface,
   usePairingPrivacy,
   useSecondsLeft,
@@ -44,7 +53,11 @@ import { LedgerQrCode, useQrCamera } from './e2ee-ledger-verification';
 import { useIsHandheldScanner } from '@/hooks/use-mobile';
 import { canScanToJoin, E2eeScanToJoinDialog } from './e2ee-scan-to-join';
 import { canAddPhone, E2eeAddPhoneDialog } from './e2ee-add-phone';
-import { E2eeDeviceRequestsContext, useE2eeDeviceRequests } from './e2ee-device-requests';
+import {
+  E2eeDeviceRequestsContext,
+  useE2eeDeviceRequests,
+  type E2eeDeviceRequestsUi,
+} from './e2ee-device-requests';
 import { toIntlLocaleOrEn } from '@/lib/intl-locale';
 import { E2eeLostAccessEntry, type E2eeLostAccessProps } from './e2ee-lost-access';
 import { E2eeDevicePairArt } from '../e2ee/e2ee-illustrations';
@@ -318,7 +331,7 @@ export function E2eeAutomaticPairingPage({
     } catch (cause) {
       if (!sameOwner(owner)) return;
       setConfirmRestart(null);
-      setError(`e2ee.accountPair.error.${accountPairingErrorCode(cause) ?? 'failed'}`);
+      setError(automaticPairingErrorKey(cause));
       try {
         const retained = await runtime.accountPairingRequest?.();
         if (!sameOwner(owner)) return;
@@ -353,8 +366,7 @@ export function E2eeAutomaticPairingPage({
         setGeneration((g) => g + 1);
       }
     } catch (cause) {
-      if (sameOwner(owner))
-        setError(`e2ee.accountPair.error.${accountPairingErrorCode(cause) ?? 'failed'}`);
+      if (sameOwner(owner)) setError(automaticPairingErrorKey(cause));
     } finally {
       if (sameOwner(owner)) setBusy(false);
     }
@@ -462,7 +474,9 @@ export function E2eeAutomaticPairingPage({
         <h1 {...stylex.props(themeStyles.copy)}>
           {t(
             state?.phase === 'upgrade-required'
-              ? 'e2ee.team.updateClient'
+              ? isWebE2eeShell()
+                ? 'e2ee.web.refreshTitle'
+                : 'e2ee.team.updateClient'
               : terminal
                 ? `e2ee.auto.${state.phase}.title`
                 : receiving
@@ -491,10 +505,17 @@ export function E2eeAutomaticPairingPage({
             <p {...stylex.props(themeStyles.hint3)}>
               {t(
                 state.phase === 'upgrade-required'
-                  ? 'e2ee.team.joinUpgrade'
+                  ? isWebE2eeShell()
+                    ? 'e2ee.accountPair.upgrade.web'
+                    : 'e2ee.accountPair.upgrade.help'
                   : `e2ee.auto.${state.phase}.help`
               )}
             </p>
+            {state.phase === 'upgrade-required' && isWebE2eeShell() && (
+              <Button xstyle={themeStyles.spaced} onClick={() => window.location.reload()}>
+                {t('common.refresh')}
+              </Button>
+            )}
             {/* A removed member needs a new invitation; this device cannot ask for one. */}
             {state.phase !== 'removed' && state.phase !== 'upgrade-required' && (
               <Button
@@ -731,12 +752,64 @@ const hasVisiblePairingSurface = () =>
 const nameSource = (request: E2eeAutomaticPairingReview) =>
   request.workspaces?.length ? 'e2ee.auto.deviceNameProvided' : 'e2ee.auto.deviceNameUnverified';
 
+const EMPTY_DEVICE_REQUESTS_UI: E2eeDeviceRequestsUi = {
+  count: 0,
+  open: () => {},
+  review: () => {},
+};
+
 export function E2eeAutomaticPairingInbox({
+  accountKey,
   runtime,
   children,
 }: {
+  /** Resets inbox polling and dialog state on account transitions without remounting `children`. */
+  accountKey?: string;
   runtime?: E2eeWorkspaceRuntime;
-  children: ReactNode;
+  children?: ReactNode;
+}) {
+  const resolvedAccountKey = accountKey ?? 'default';
+  const activeAccountKeyRef = useRef(resolvedAccountKey);
+  activeAccountKeyRef.current = resolvedAccountKey;
+  const [requestsState, setRequestsState] = useState<{
+    accountKey: string;
+    ui: E2eeDeviceRequestsUi;
+  }>(() => ({
+    accountKey: resolvedAccountKey,
+    ui: EMPTY_DEVICE_REQUESTS_UI,
+  }));
+  const requestsUi =
+    requestsState.accountKey === resolvedAccountKey ? requestsState.ui : EMPTY_DEVICE_REQUESTS_UI;
+  const handleRequestsUiChange = useCallback((hostAccountKey: string, ui: E2eeDeviceRequestsUi) => {
+    if (activeAccountKeyRef.current !== hostAccountKey) return;
+    setRequestsState((prev) =>
+      prev.accountKey === hostAccountKey && prev.ui === ui
+        ? prev
+        : { accountKey: hostAccountKey, ui }
+    );
+  }, []);
+
+  return (
+    <E2eeDeviceRequestsContext.Provider value={requestsUi}>
+      {children}
+      <E2eeAutomaticPairingInboxHost
+        key={resolvedAccountKey}
+        accountKey={resolvedAccountKey}
+        runtime={runtime}
+        onRequestsUiChange={handleRequestsUiChange}
+      />
+    </E2eeDeviceRequestsContext.Provider>
+  );
+}
+
+function E2eeAutomaticPairingInboxHost({
+  accountKey,
+  runtime,
+  onRequestsUiChange,
+}: {
+  accountKey: string;
+  runtime?: E2eeWorkspaceRuntime;
+  onRequestsUiChange: (hostAccountKey: string, ui: E2eeDeviceRequestsUi) => void;
 }) {
   const { t } = useTranslation();
   const requestedName = useRequestedDeviceName();
@@ -998,9 +1071,11 @@ export function E2eeAutomaticPairingInbox({
     }),
     [openRequest, requestCount]
   );
+  useLayoutEffect(() => {
+    onRequestsUiChange(accountKey, requestsUi);
+  }, [accountKey, onRequestsUiChange, requestsUi]);
   return (
-    <E2eeDeviceRequestsContext.Provider value={requestsUi}>
-      {children}
+    <>
       <Drawer.Root open={inbox} onOpenChange={setInbox}>
         <Drawer.Content side="end" xstyle={themeStyles.glyph3}>
           <PrivatePairingSurface>
@@ -1186,6 +1261,16 @@ export function E2eeAutomaticPairingInbox({
                         <span {...stylex.props(themeStyles.infoWorkspace)}>
                           {current.workspaceName}
                         </span>
+                      )}
+                      {current.unavailable && current.unavailable.length > 0 && (
+                        <p
+                          data-testid="e2ee-approval-unavailable"
+                          {...stylex.props(themeStyles.infoSecondary)}
+                        >
+                          {t('e2ee.accountPair.approve.unavailable', {
+                            names: current.unavailable.map((item) => item.name).join(', '),
+                          })}
+                        </p>
                       )}
                       <span {...stylex.props(themeStyles.infoSecondary)}>
                         {t('e2ee.auto.scope')}
@@ -1376,7 +1461,7 @@ export function E2eeAutomaticPairingInbox({
           </PrivatePairingSurface>
         </Dialog.Content>
       </Dialog.Root>
-    </E2eeDeviceRequestsContext.Provider>
+    </>
   );
 }
 

@@ -22,6 +22,8 @@ import {
   IndentIncrease,
   KeyboardOff,
   Link2,
+  ImageOff,
+  ImagePlus,
   ListChecks,
   Mail,
   MailOpen,
@@ -38,6 +40,7 @@ import {
 } from 'lucide-react';
 import { useEffect, useMemo, useRef, useState, useSyncExternalStore } from 'react';
 import { useTranslation } from 'react-i18next';
+import { pickTodayImageFiles } from './today-image-assets';
 import {
   TODAY_MENTION_CHAR,
   getServerNow,
@@ -1084,8 +1087,7 @@ export function TodayMobileBatchBar(props: {
           type="button"
           {...stylex.props(styles.batchBtn)}
           onClick={() => {
-            controller.copySelection();
-            toast.success(t('common.copied', 'Copied'));
+            if (controller.copySelection() === 0) toast.success(t('common.copied', 'Copied'));
             controller.clearBlockSelection();
           }}
         >
@@ -1319,15 +1321,19 @@ export function TodayMobileNodeMenuSheet(props: {
           },
         ]
       : []),
-    {
-      id: 'todo',
-      icon: todo.icon,
-      label: todo.label,
-      onClick: () => {
-        store.undo.structural(() => store.outline.cycleTodo([nodeId]));
-        close(false);
-      },
-    },
+    ...(node.block || controller.readOnly
+      ? []
+      : [
+          {
+            id: 'todo',
+            icon: todo.icon,
+            label: todo.label,
+            onClick: () => {
+              controller.cycleNodeTodo(store, nodeId);
+              close(false);
+            },
+          },
+        ]),
     {
       id: 'convert',
       icon: <MessageSquarePlus size={16} />,
@@ -1367,17 +1373,65 @@ export function TodayMobileNodeMenuSheet(props: {
           },
         ]
       : []),
+    ...(controller.imageEnv && !node.block
+      ? [
+          node.image
+            ? {
+                id: 'remove-image',
+                icon: <ImageOff size={16} />,
+                label: t('today.image.remove', 'Remove image'),
+                onClick: () => {
+                  close(false);
+                  controller.removeNodeImage(store, nodeId);
+                },
+              }
+            : {
+                id: 'add-image',
+                icon: <ImagePlus size={16} />,
+                label: t('today.image.add', 'Add image…'),
+                onClick: () => {
+                  close(false);
+                  void pickTodayImageFiles().then((files) =>
+                    controller.insertImages(store, nodeId, files)
+                  );
+                },
+              },
+        ]
+      : []),
+    {
+      id: 'copy-link',
+      icon: <Link2 size={16} />,
+      label: t('today.copyLink', 'Copy link'),
+      separatorBefore: isZoomRoot,
+      onClick: () => {
+        close(false);
+        void controller.copyNodeLink(store, nodeId).then((copied) => {
+          if (copied) toast.success(t('today.linkCopied', 'Link copied'));
+        });
+      },
+    },
     {
       id: 'copy',
       icon: <Copy size={16} />,
       label: t('common.copy', 'Copy'),
-      separatorBefore: isZoomRoot,
       onClick: () => {
-        controller.copySelection();
-        toast.success(t('common.copied', 'Copied'));
+        if (controller.copySelection() === 0) toast.success(t('common.copied', 'Copied'));
         close(false);
       },
     },
+    ...(controller.selectionHasImages()
+      ? [
+          {
+            id: 'copy-without-images',
+            icon: <ImageOff size={16} />,
+            label: t('today.copy.withoutImages', 'Copy without images'),
+            onClick: () => {
+              controller.copySelection({ images: false });
+              close(false);
+            },
+          },
+        ]
+      : []),
     ...(!isZoomRoot
       ? [
           {
@@ -1412,6 +1466,8 @@ export function TodayMobileSessionMentionSheet(props: {
   workspaceId: string | null;
   actions: TodayMentionStatusActions;
   canManage: boolean;
+  /** Its parent places it: no Later, and Move to Focus only out of Done. */
+  followsParent?: boolean;
   onOpenSession: (sessionId: SessionId) => void;
   onClose: () => void;
 }) {
@@ -1493,7 +1549,7 @@ export function TodayMobileSessionMentionSheet(props: {
                   </button>
                 )}
 
-                {props.canManage ? (
+                {props.canManage && !props.followsParent ? (
                   <button
                     type="button"
                     {...stylex.props(styles.statusChipBtn)}
@@ -1518,7 +1574,8 @@ export function TodayMobileSessionMentionSheet(props: {
                   </button>
                 ) : null}
 
-                {props.canManage && display.group !== 'focus' ? (
+                {props.canManage &&
+                (props.followsParent ? display.group === 'settled' : display.group !== 'focus') ? (
                   <button
                     type="button"
                     {...stylex.props(styles.statusChipBtn)}

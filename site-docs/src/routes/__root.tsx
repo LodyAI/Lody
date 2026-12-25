@@ -32,20 +32,15 @@ export const Route = createRootRoute({
       { name: 'twitter:image', content: 'https://lody.ai/og-image.png' },
     ],
     links: [
-      { rel: 'icon', href: '/favicon.ico', sizes: 'any' },
-      { rel: 'icon', href: '/favicon-light.svg', type: 'image/svg+xml' },
-      {
-        rel: 'icon',
-        href: '/favicon-dark.svg',
-        type: 'image/svg+xml',
-        media: '(prefers-color-scheme: dark)',
-      },
+      { rel: 'icon', href: '/favicon.svg', type: 'image/svg+xml', sizes: 'any' },
       { rel: 'apple-touch-icon', href: '/_docs-assets/logo-180.png' },
+      ...(import.meta.env.DEV ? [{ rel: 'stylesheet', href: '/virtual:stylex.css' }] : []),
     ],
     scripts: [
       {
         children: gaConsentModeV2Script,
       },
+      ...(import.meta.env.DEV ? [{ type: 'module', src: '/@id/virtual:stylex:runtime' }] : []),
     ],
   }),
   component: RootDocument,
@@ -61,7 +56,19 @@ function RootDocument() {
       <head>
         <HeadContent />
       </head>
-      <body className="flex min-h-screen flex-col">
+      <body
+        className="flex min-h-screen flex-col"
+        onDragStartCapture={(event) => {
+          // Firefox can start a native drag from the image or its enclosing link.
+          const target = event.target;
+          if (
+            target instanceof HTMLImageElement ||
+            (target instanceof HTMLAnchorElement && target.querySelector('img'))
+          ) {
+            event.preventDefault();
+          }
+        }}
+      >
         <SiteRootProvider>
           <Outlet />
         </SiteRootProvider>

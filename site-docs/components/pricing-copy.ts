@@ -1,4 +1,3 @@
-import { founderCallUrl } from '@site/lib/founder-call';
 import { localizeSitePath, type SiteLocale } from '@site/src/site-pages/shared';
 
 export type PlanId = 'free' | 'plus' | 'enterprise';
@@ -19,8 +18,6 @@ export type PricingPlan = {
   featured?: boolean;
   cta: string;
   href: string;
-  /** Optional low-key link under the primary CTA (e.g. book a founder call). */
-  secondaryCta?: { label: string; href: string };
   tone: PlanTone;
   features: readonly PlanFeature[];
 };
@@ -36,11 +33,8 @@ export type FeatureSection = {
 };
 
 export type PricingCopy = {
-  kicker: string;
   title: string;
   lead: string;
-  leadEmphasis: string;
-  leadRest: string;
   billing: {
     yearly: string;
     monthly: string;
@@ -73,12 +67,8 @@ const REGULAR_PLUS_MONTHLY = '10';
 
 export const PRICING_COPY: Record<SiteLocale, PricingCopy> = {
   en: {
-    kicker: 'Pricing',
-    title: 'Bring every agent run into one team workspace.',
-    lead: 'Start free. Upgrade a workspace when unlimited sessions and shared team operations become how your team ships.',
-    leadEmphasis: 'Start free.',
-    leadRest:
-      'Upgrade a workspace when unlimited sessions and shared team operations become how your team ships.',
+    title: 'Pricing',
+    lead: 'Start free and upgrade when you need unlimited sessions',
     billing: {
       yearly: 'Yearly',
       monthly: 'Monthly',
@@ -109,14 +99,14 @@ export const PRICING_COPY: Record<SiteLocale, PricingCopy> = {
         unit: '',
         yearlyNote: 'Free forever',
         monthlyNote: 'Free forever',
-        description: 'Run real agents in a small workspace footprint. Always free.',
+        description: 'For personal projects and small teams getting started with Lody',
         cta: 'Get started',
         href: localizeSitePath('/download', 'en'),
         tone: 'calm',
         features: [
           '2 workspaces',
           '200 sessions per workspace',
-          '30 turns per session',
+          'Unlimited turns per session',
           'Up to 3 team members',
           'Mobile access',
           '40+ agent support, BYOK',
@@ -134,18 +124,16 @@ export const PRICING_COPY: Record<SiteLocale, PricingCopy> = {
         unit: '/ seat / month',
         yearlyNote: 'Billed yearly',
         monthlyNote: 'Billed monthly',
-        description:
-          'For teams that keep one Lody workspace open all day and want fewer coordination gaps.',
+        description: 'For teams that work together across projects every day',
         featured: true,
         cta: 'Upgrade in web app',
         href: '/login',
         tone: 'bright',
         features: [
           'Unlimited conversations',
-          'Unlimited turns per conversation',
           'Unlimited team members',
           'Seat billing for accepted members in this workspace',
-          'End-to-end encryption (coming soon)',
+          'End-to-end encryption (coming soon). Upgrading to Plus won’t turn it on.',
         ],
       },
       {
@@ -158,10 +146,9 @@ export const PRICING_COPY: Record<SiteLocale, PricingCopy> = {
         unit: '',
         yearlyNote: 'Procurement and security review',
         monthlyNote: 'Procurement and security review',
-        description: 'For organizations with contracts, governance, and deployment requirements.',
+        description: 'For organizations with custom security and deployment needs',
         cta: 'Contact us',
         href: 'mailto:sales@lody.ai',
-        secondaryCta: { label: 'Book a founder call', href: founderCallUrl('pricing') },
         tone: 'deep',
         features: [
           'Custom contracts and invoicing',
@@ -183,7 +170,7 @@ export const PRICING_COPY: Record<SiteLocale, PricingCopy> = {
           },
           {
             feature: 'Turns per session',
-            availability: ['Up to 30', 'Unlimited', 'Unlimited'],
+            availability: ['Unlimited', 'Unlimited', 'Unlimited'],
           },
           {
             feature: 'Team members',
@@ -283,6 +270,11 @@ export const PRICING_COPY: Record<SiteLocale, PricingCopy> = {
           'Yes. You can change the billing cadence at any time. The new billing period starts immediately, with unused time credited by Stripe.',
       },
       {
+        question: 'Does upgrading to Plus let me create an end-to-end encrypted workspace?',
+        answer:
+          'Upgrading to Plus alone doesn’t give you permission to create an encrypted workspace. It also won’t convert an existing workspace into an encrypted one.',
+      },
+      {
         question: 'When should we contact you?',
         answer:
           'Choose Enterprise if you need procurement support, security review, custom terms, or rollout planning for a larger organization. Email us at contact@lody.ai.',
@@ -290,11 +282,8 @@ export const PRICING_COPY: Record<SiteLocale, PricingCopy> = {
     ],
   },
   zh: {
-    kicker: '价格',
-    title: '让你的团队和 Agent 一起协作',
-    lead: '免费开始。当某个 workspace 需要无限 session 和稳定协作流程时，再升级到按席位付费。',
-    leadEmphasis: '免费开始。',
-    leadRest: '当某个 workspace 需要无限 session 和稳定协作流程时，再升级到按席位付费。',
+    title: '价格',
+    lead: '先免费使用，需要更多会话时再升级',
     billing: {
       yearly: '年付',
       monthly: '月付',
@@ -324,17 +313,17 @@ export const PRICING_COPY: Record<SiteLocale, PricingCopy> = {
         unit: '',
         yearlyNote: '永久免费',
         monthlyNote: '永久免费',
-        description: '在小型 workspace 中用真实 Agent 试用 Lody，永久免费。',
+        description: '适合个人项目和刚开始使用 Lody 的小团队',
         cta: '开始使用',
         href: localizeSitePath('/download', 'zh'),
         tone: 'calm',
         features: [
-          '2 个 workspace',
-          '每个 workspace 200 条 session',
-          '每个 session 30 轮对话',
+          '2 个工作区',
+          '每个工作区 200 个会话',
+          '每个会话不限对话轮次',
           '最多 3 名团队成员',
           '移动端访问',
-          '40+ Agent 支持，BYOK',
+          '支持 40 多种 Agent，可自带 API 密钥',
           '多设备管理',
           { label: '更多功能', href: '#included-features' },
         ],
@@ -349,17 +338,16 @@ export const PRICING_COPY: Record<SiteLocale, PricingCopy> = {
         unit: '/ 席位 / 月',
         yearlyNote: '按年计费',
         monthlyNote: '按月计费',
-        description: '把一个 Lody workspace 作为日常协作入口的团队，减少沟通断层。',
+        description: '适合每天在多个项目里协作的团队',
         featured: true,
-        cta: '在 Web 应用中升级',
+        cta: '在网页版升级',
         href: '/login',
         tone: 'bright',
         features: [
-          '无限对话数量',
-          '无限对话轮次',
+          '会话数量不限',
           '团队成员不限',
-          '只按当前 workspace 已接受成员计 seat',
-          '端到端加密（即将到来）',
+          '仅已加入工作区的成员占用席位',
+          '端到端加密（即将推出，权限另行开放）',
         ],
       },
       {
@@ -372,10 +360,9 @@ export const PRICING_COPY: Record<SiteLocale, PricingCopy> = {
         unit: '',
         yearlyNote: '采购及安全审查',
         monthlyNote: '采购及安全审查',
-        description: '为有合同、治理、安全审查和部署需求的组织设计。',
+        description: '适合有定制合同、安全审查或部署需求的企业',
         cta: '联系我们',
         href: 'mailto:sales@lody.ai',
-        secondaryCta: { label: '和创始人聊聊', href: founderCallUrl('pricing') },
         tone: 'deep',
         features: [
           '定制合同与发票',
@@ -390,14 +377,14 @@ export const PRICING_COPY: Record<SiteLocale, PricingCopy> = {
       {
         title: '工作区与团队',
         rows: [
-          { feature: 'workspace 数量', availability: ['2 个', '不限', '不限'] },
+          { feature: '工作区数量', availability: ['2 个', '不限', '不限'] },
           {
-            feature: '每个 workspace 的 session 对话',
+            feature: '每个工作区的会话数',
             availability: ['最多 200 个', '不限', '不限'],
           },
           {
-            feature: '每个 session 的对话轮次',
-            availability: ['最多 30 轮', '不限', '不限'],
+            feature: '每个会话的对话轮次',
+            availability: ['不限', '不限', '不限'],
           },
           { feature: '团队成员', availability: ['最多 3 人', '不限', '不限'] },
           { feature: '私人对话与私人项目', availability: [true, true, true] },
@@ -419,7 +406,7 @@ export const PRICING_COPY: Record<SiteLocale, PricingCopy> = {
         title: 'Agent 运行时',
         rows: [
           {
-            feature: '支持 Claude Code、Codex、OpenCode、Kimi 等 40+ Coding Agents',
+            feature: '支持 Codex、Claude Code、OpenCode、Kimi 等 40 多种 Agent',
             availability: [true, true, true],
           },
           { feature: '自定义 ACP Agent', availability: [true, true, true] },
@@ -441,7 +428,7 @@ export const PRICING_COPY: Record<SiteLocale, PricingCopy> = {
       {
         question: 'Lody 会对 AI token 收费吗？',
         answer:
-          '不会。Lody 只对协作 workspace 收费。你继续使用自己的 Claude Code、Codex 或模型供应商账号，零加价。',
+          '不会。你可以继续使用自己的 Codex、Claude Code 或其他模型账号，Lody 不对 Token 加价。',
       },
       {
         question: '新增成员怎么收费？',
@@ -469,11 +456,16 @@ export const PRICING_COPY: Record<SiteLocale, PricingCopy> = {
       {
         question: '可以先免费试用，之后再升级吗？',
         answer:
-          '可以。免费版适合用真实工作流评估。当 workspace 或 session 限制开始成为瓶颈时再升级，数据与 session 不会受影响。',
+          '可以。先用免费版跑一个项目，需要更多工作区或会话时再升级，已有数据和会话都会保留。',
       },
       {
         question: '可以在月付和年付之间切换吗？',
         answer: '可以。计费周期随时可切换，新周期立即开始，未使用的原周期金额由 Stripe 抵扣。',
+      },
+      {
+        question: '升级 Plus 后就能新建端到端加密工作区吗？',
+        answer:
+          '新建加密工作区需要单独的权限。升级 Plus 不会自动获得这项权限，也不会把普通工作区转为加密工作区。',
       },
       {
         question: '什么时候应该联系我们？',
@@ -483,11 +475,8 @@ export const PRICING_COPY: Record<SiteLocale, PricingCopy> = {
     ],
   },
   'zh-hant': {
-    kicker: '定價',
-    title: '將每一次 Agent 執行納入同一個團隊工作區。',
-    lead: '免費開始。當工作區需要無限工作階段與穩定的團隊協作流程時，再依席次升級。',
-    leadEmphasis: '免費開始。',
-    leadRest: '當工作區需要無限工作階段與穩定的團隊協作流程時，再依席次升級。',
+    title: '定價',
+    lead: '先免費使用，需要更多工作階段時再升級',
     billing: {
       yearly: '年繳',
       monthly: '月繳',
@@ -524,7 +513,7 @@ export const PRICING_COPY: Record<SiteLocale, PricingCopy> = {
         features: [
           '2 個工作區',
           '每個工作區 200 個工作階段',
-          '每個工作階段 30 輪對話',
+          '每個工作階段不限對話輪次',
           '最多 3 位團隊成員',
           '行動裝置存取',
           '支援 40+ Agent，自備金鑰（BYOK）',
@@ -549,10 +538,9 @@ export const PRICING_COPY: Record<SiteLocale, PricingCopy> = {
         tone: 'bright',
         features: [
           '無限對話次數',
-          '每場對話無限輪次',
           '團隊成員人數無上限',
           '僅針對此工作區已接受邀請的成員計費',
-          '端對端加密（即將推出）',
+          '端對端加密（即將推出，權限另行開放）',
         ],
       },
       {
@@ -568,7 +556,6 @@ export const PRICING_COPY: Record<SiteLocale, PricingCopy> = {
         description: '為需要客製合約、治理規範與部署支援的組織設計。',
         cta: '聯絡我們',
         href: 'mailto:sales@lody.ai',
-        secondaryCta: { label: '與創辦人聊聊', href: founderCallUrl('pricing') },
         tone: 'deep',
         features: [
           '客製合約與發票開立',
@@ -590,7 +577,7 @@ export const PRICING_COPY: Record<SiteLocale, PricingCopy> = {
           },
           {
             feature: '每個工作階段的對話輪次',
-            availability: ['最多 30 輪', '無上限', '無上限'],
+            availability: ['無上限', '無上限', '無上限'],
           },
           { feature: '團隊成員', availability: ['最多 3 人', '無上限', '無上限'] },
           { feature: '私人對話與私人專案', availability: [true, true, true] },
@@ -671,6 +658,11 @@ export const PRICING_COPY: Record<SiteLocale, PricingCopy> = {
           '可以。您隨時都能變更計費週期，新週期將立即生效，原週期未使用的金額將由 Stripe 自動折抵。',
       },
       {
+        question: '升級至 Plus 後就能建立端對端加密工作區嗎？',
+        answer:
+          '建立加密工作區需要另外取得權限。升級至 Plus 不會自動取得這項權限，也不會將現有的一般工作區轉為加密工作區。',
+      },
+      {
         question: '什麼時候應該聯絡我們？',
         answer:
           '若您的組織需要採購支援、資安審查、客製合約條款或大規模導入規劃，請選擇企業版並寄信至 contact@lody.ai。',
@@ -678,12 +670,8 @@ export const PRICING_COPY: Record<SiteLocale, PricingCopy> = {
     ],
   },
   ja: {
-    kicker: '料金',
-    title: 'すべてのエージェント実行を、ひとつのチームワークスペースへ。',
-    lead: 'まずは無料で。無制限のセッションとチーム全体での運用が必要になったタイミングでアップグレードできます。',
-    leadEmphasis: 'まずは無料で。',
-    leadRest:
-      '無制限のセッションとチーム全体での運用が必要になったタイミングでアップグレードできます。',
+    title: '料金',
+    lead: '無料で始めて、セッション数を無制限にしたいときにアップグレード',
     billing: {
       yearly: '年額',
       monthly: '月額',
@@ -722,7 +710,7 @@ export const PRICING_COPY: Record<SiteLocale, PricingCopy> = {
         features: [
           'ワークスペース 2 つまで',
           'ワークスペースあたり 200 セッション',
-          '1 セッションあたり 30 ターン',
+          '1 セッションあたりのターン数無制限',
           'チームメンバー最大 3 名',
           'モバイルアクセス',
           '40+ エージェント対応・BYOK',
@@ -748,10 +736,9 @@ export const PRICING_COPY: Record<SiteLocale, PricingCopy> = {
         tone: 'bright',
         features: [
           '無制限の会話数',
-          '会話あたりのターン数無制限',
           'チームメンバー無制限',
           '参加承認済みメンバー数に応じたシート課金',
-          'エンドツーエンド暗号化（近日公開）',
+          'エンドツーエンド暗号化（近日公開。アップグレードでは有効になりません）',
         ],
       },
       {
@@ -767,7 +754,6 @@ export const PRICING_COPY: Record<SiteLocale, PricingCopy> = {
         description: '個別契約、ガバナンス、セキュリティ審査、導入支援が必要な組織向け。',
         cta: 'お問い合わせ',
         href: 'mailto:sales@lody.ai',
-        secondaryCta: { label: '創業者と話す', href: founderCallUrl('pricing') },
         tone: 'deep',
         features: [
           '個別契約・請求書払い',
@@ -789,7 +775,7 @@ export const PRICING_COPY: Record<SiteLocale, PricingCopy> = {
           },
           {
             feature: 'セッションあたりのターン数',
-            availability: ['最大 30', '無制限', '無制限'],
+            availability: ['無制限', '無制限', '無制限'],
           },
           { feature: 'チームメンバー', availability: ['最大 3 名', '無制限', '無制限'] },
           {
@@ -877,6 +863,12 @@ export const PRICING_COPY: Record<SiteLocale, PricingCopy> = {
           'はい。請求サイクルはいつでも変更できます。新しい請求期間は即座に開始され、未使用期間の金額は Stripe によりクレジット精算されます。',
       },
       {
+        question:
+          'Plus にアップグレードすると、エンドツーエンド暗号化されたワークスペースを作成できますか？',
+        answer:
+          '作成には別途権限が必要です。Plus にアップグレードしても、この権限は付与されず、既存の通常のワークスペースが暗号化されることもありません。',
+      },
+      {
         question: 'どのようなときに問い合わせればよいですか？',
         answer:
           '調達支援、セキュリティ審査、個別契約、大規模導入計画が必要な場合は Enterprise をお選びのうえ contact@lody.ai までご連絡ください。',
@@ -884,12 +876,8 @@ export const PRICING_COPY: Record<SiteLocale, PricingCopy> = {
     ],
   },
   ko: {
-    kicker: '요금',
-    title: '모든 에이전트 실행을 하나의 팀 워크스페이스에서.',
-    lead: '무료로 시작하세요. 무제한 세션과 팀 단위 협업 운영이 필요해질 때 워크스페이스를 업그레이드할 수 있습니다.',
-    leadEmphasis: '무료로 시작하세요.',
-    leadRest:
-      '무제한 세션과 팀 단위 협업 운영이 필요해질 때 워크스페이스를 업그레이드할 수 있습니다.',
+    title: '요금',
+    lead: '무료로 시작하고 무제한 세션이 필요할 때 업그레이드하세요',
     billing: {
       yearly: '연간 결제',
       monthly: '월간 결제',
@@ -928,7 +916,7 @@ export const PRICING_COPY: Record<SiteLocale, PricingCopy> = {
         features: [
           '워크스페이스 2개',
           '워크스페이스당 세션 200개',
-          '세션당 30턴',
+          '세션당 무제한 턴',
           '팀 멤버 최대 3명',
           '모바일 앱 접근',
           '40+ 에이전트 지원, BYOK',
@@ -954,10 +942,9 @@ export const PRICING_COPY: Record<SiteLocale, PricingCopy> = {
         tone: 'bright',
         features: [
           '무제한 대화',
-          '대화당 무제한 턴',
           '무제한 팀 멤버',
           '워크스페이스에 합류한 멤버 기준 시트 과금',
-          '종단 간 암호화(출시 예정)',
+          '종단 간 암호화(출시 예정, 업그레이드 시 자동 활성화되지 않음)',
         ],
       },
       {
@@ -973,7 +960,6 @@ export const PRICING_COPY: Record<SiteLocale, PricingCopy> = {
         description: '맞춤 계약, 거버넌스, 보안 검토 및 배포 요건이 있는 조직을 위한 요금제.',
         cta: '문의하기',
         href: 'mailto:sales@lody.ai',
-        secondaryCta: { label: '창업자와 통화 예약', href: founderCallUrl('pricing') },
         tone: 'deep',
         features: [
           '맞춤 계약 및 세금계산서/인보이스',
@@ -995,7 +981,7 @@ export const PRICING_COPY: Record<SiteLocale, PricingCopy> = {
           },
           {
             feature: '세션당 턴 수',
-            availability: ['최대 30턴', '무제한', '무제한'],
+            availability: ['무제한', '무제한', '무제한'],
           },
           { feature: '팀 멤버', availability: ['최대 3명', '무제한', '무제한'] },
           { feature: '비공개 대화 및 비공개 프로젝트', availability: [true, true, true] },
@@ -1077,6 +1063,11 @@ export const PRICING_COPY: Record<SiteLocale, PricingCopy> = {
           '네. 언제든지 결제 주기를 변경할 수 있습니다. 새 결제 주기는 즉시 시작되며 남은 기간의 금액은 Stripe에서 크레딧으로 정산됩니다.',
       },
       {
+        question: 'Plus로 업그레이드하면 종단 간 암호화 워크스페이스를 만들 수 있나요?',
+        answer:
+          '암호화 워크스페이스를 만들려면 별도 권한이 필요합니다. Plus로 업그레이드해도 이 권한이 자동으로 부여되거나 기존 일반 워크스페이스가 암호화되지는 않습니다.',
+      },
+      {
         question: '언제 영업팀에 문의해야 하나요?',
         answer:
           '대규모 조직을 위한 조달 지원, 보안 검토, 맞춤 계약 조건 또는 도입 계획이 필요하다면 Enterprise를 선택하고 contact@lody.ai로 이메일을 보내주세요.',
@@ -1084,12 +1075,8 @@ export const PRICING_COPY: Record<SiteLocale, PricingCopy> = {
     ],
   },
   es: {
-    kicker: 'Precios',
-    title: 'Reúne cada ejecución de agente en un solo espacio de equipo.',
-    lead: 'Empieza gratis. Actualiza tu espacio de trabajo cuando las sesiones ilimitadas y la colaboración compartida sean parte del ritmo de tu equipo.',
-    leadEmphasis: 'Empieza gratis.',
-    leadRest:
-      'Actualiza tu espacio de trabajo cuando las sesiones ilimitadas y la colaboración compartida sean parte del ritmo de tu equipo.',
+    title: 'Precios',
+    lead: 'Empieza gratis y cambia de plan cuando necesites sesiones ilimitadas',
     billing: {
       yearly: 'Anual',
       monthly: 'Mensual',
@@ -1129,7 +1116,7 @@ export const PRICING_COPY: Record<SiteLocale, PricingCopy> = {
         features: [
           '2 espacios de trabajo',
           '200 sesiones por espacio de trabajo',
-          '30 turnos por sesión',
+          'Turnos ilimitados por sesión',
           'Hasta 3 miembros del equipo',
           'Acceso móvil',
           'Más de 40 agentes compatibles, BYOK',
@@ -1155,10 +1142,9 @@ export const PRICING_COPY: Record<SiteLocale, PricingCopy> = {
         tone: 'bright',
         features: [
           'Conversaciones ilimitadas',
-          'Turnos ilimitados por conversación',
           'Miembros del equipo ilimitados',
           'Facturación por puesto según miembros aceptados en el espacio',
-          'Cifrado de extremo a extremo (próximamente)',
+          'Cifrado de extremo a extremo (próximamente). Pasar a Plus no lo activa.',
         ],
       },
       {
@@ -1174,7 +1160,6 @@ export const PRICING_COPY: Record<SiteLocale, PricingCopy> = {
         description: 'Para organizaciones con requisitos de contratos, gobierno y despliegue.',
         cta: 'Contáctanos',
         href: 'mailto:sales@lody.ai',
-        secondaryCta: { label: 'Hablar con un fundador', href: founderCallUrl('pricing') },
         tone: 'deep',
         features: [
           'Contratos y facturación a medida',
@@ -1196,7 +1181,7 @@ export const PRICING_COPY: Record<SiteLocale, PricingCopy> = {
           },
           {
             feature: 'Turnos por sesión',
-            availability: ['Hasta 30', 'Ilimitados', 'Ilimitados'],
+            availability: ['Ilimitados', 'Ilimitados', 'Ilimitados'],
           },
           {
             feature: 'Miembros del equipo',
@@ -1311,6 +1296,12 @@ export const PRICING_COPY: Record<SiteLocale, PricingCopy> = {
           'Sí. Puedes cambiar la frecuencia en cualquier momento. El nuevo periodo comienza de inmediato y Stripe acredita el tiempo no utilizado.',
       },
       {
+        question:
+          '¿Puedo crear un espacio de trabajo con cifrado de extremo a extremo al pasar a Plus?',
+        answer:
+          'Necesitas un permiso aparte para crearlo. Pasar a Plus no te da ese permiso ni convierte los espacios de trabajo existentes en espacios cifrados.',
+      },
+      {
         question: '¿Cuándo conviene contactarlos?',
         answer:
           'Elige Enterprise si necesitas soporte de compras, revisión de seguridad, términos personalizados o planificación de despliegue para una organización grande. Escríbenos a contact@lody.ai.',
@@ -1318,12 +1309,8 @@ export const PRICING_COPY: Record<SiteLocale, PricingCopy> = {
     ],
   },
   fr: {
-    kicker: 'Tarifs',
-    title: "Réunissez chaque exécution d'agent dans un seul espace d'équipe.",
-    lead: "Commencez gratuitement. Passez à l'offre supérieure lorsqu'un nombre illimité de sessions et des opérations d'équipe partagées deviennent votre quotidien.",
-    leadEmphasis: 'Commencez gratuitement.',
-    leadRest:
-      "Passez à l'offre supérieure lorsqu'un nombre illimité de sessions et des opérations d'équipe partagées deviennent votre quotidien.",
+    title: 'Tarifs',
+    lead: 'Commencez gratuitement et passez à Plus pour des sessions illimitées',
     billing: {
       yearly: 'Annuel',
       monthly: 'Mensuel',
@@ -1362,7 +1349,7 @@ export const PRICING_COPY: Record<SiteLocale, PricingCopy> = {
         features: [
           '2 espaces de travail',
           '200 sessions par espace de travail',
-          '30 tours par session',
+          'Tours illimités par session',
           "Jusqu'à 3 membres d'équipe",
           'Accès mobile',
           '40+ agents pris en charge, BYOK',
@@ -1388,10 +1375,9 @@ export const PRICING_COPY: Record<SiteLocale, PricingCopy> = {
         tone: 'bright',
         features: [
           'Conversations illimitées',
-          'Tours illimités par conversation',
           "Membres d'équipe illimités",
           'Facturation au siège pour les membres acceptés dans cet espace',
-          'Chiffrement de bout en bout (bientôt disponible)',
+          'Chiffrement de bout en bout (à venir). Le passage à Plus ne l’active pas.',
         ],
       },
       {
@@ -1408,7 +1394,6 @@ export const PRICING_COPY: Record<SiteLocale, PricingCopy> = {
           'Pour les organisations ayant des exigences de contrat, gouvernance et déploiement.',
         cta: 'Nous contacter',
         href: 'mailto:sales@lody.ai',
-        secondaryCta: { label: 'Échanger avec un fondateur', href: founderCallUrl('pricing') },
         tone: 'deep',
         features: [
           'Contrats et facturation sur mesure',
@@ -1430,7 +1415,7 @@ export const PRICING_COPY: Record<SiteLocale, PricingCopy> = {
           },
           {
             feature: 'Tours par session',
-            availability: ["Jusqu'à 30", 'Illimités', 'Illimités'],
+            availability: ['Illimités', 'Illimités', 'Illimités'],
           },
           {
             feature: "Membres d'équipe",
@@ -1536,6 +1521,12 @@ export const PRICING_COPY: Record<SiteLocale, PricingCopy> = {
           'Oui. Vous pouvez changer de rythme de facturation à tout moment. La nouvelle période démarre immédiatement et le temps non utilisé est crédité par Stripe.',
       },
       {
+        question:
+          'Le passage à Plus permet-il de créer un espace de travail chiffré de bout en bout ?',
+        answer:
+          'Il faut une autorisation distincte pour en créer un. Le passage à Plus ne donne pas cette autorisation et ne chiffre pas les espaces de travail existants.',
+      },
+      {
         question: 'Quand faut-il vous contacter ?',
         answer:
           'Choisissez Enterprise si vous avez besoin de support achats, revue sécurité, conditions sur mesure ou déploiement à grande échelle. Écrivez-nous à contact@lody.ai.',
@@ -1543,12 +1534,8 @@ export const PRICING_COPY: Record<SiteLocale, PricingCopy> = {
     ],
   },
   ru: {
-    kicker: 'Тарифы',
-    title: 'Соберите все запуски агентов в одном рабочем пространстве команды.',
-    lead: 'Начните бесплатно. Переходите на платный тариф, когда неограниченные сессии и совместная работа станут основой процессов вашей команды.',
-    leadEmphasis: 'Начните бесплатно.',
-    leadRest:
-      'Переходите на платный тариф, когда неограниченные сессии и совместная работа станут основой процессов вашей команды.',
+    title: 'Тарифы',
+    lead: 'Начните бесплатно и перейдите на Plus, когда понадобится неограниченное число сессий',
     billing: {
       yearly: 'Ежегодно',
       monthly: 'Ежемесячно',
@@ -1588,7 +1575,7 @@ export const PRICING_COPY: Record<SiteLocale, PricingCopy> = {
         features: [
           '2 рабочих пространства',
           '200 сессий на рабочее пространство',
-          '30 ходов в сессии',
+          'Неограниченное число ходов в сессии',
           'До 3 участников команды',
           'Доступ с мобильных устройств',
           '40+ агентов, BYOK',
@@ -1614,10 +1601,9 @@ export const PRICING_COPY: Record<SiteLocale, PricingCopy> = {
         tone: 'bright',
         features: [
           'Неограниченное число диалогов',
-          'Неограниченное число ходов в диалоге',
           'Неограниченное число участников команды',
           'Оплата только за принявших приглашение участников пространства',
-          'Сквозное шифрование (скоро)',
+          'Сквозное шифрование (скоро). Переход на Plus его не включает.',
         ],
       },
       {
@@ -1634,7 +1620,6 @@ export const PRICING_COPY: Record<SiteLocale, PricingCopy> = {
           'Для организаций с требованиями к договорам, управлению доступом и развёртыванию.',
         cta: 'Связаться с нами',
         href: 'mailto:sales@lody.ai',
-        secondaryCta: { label: 'Созвониться с основателем', href: founderCallUrl('pricing') },
         tone: 'deep',
         features: [
           'Индивидуальные договоры и счета',
@@ -1659,7 +1644,7 @@ export const PRICING_COPY: Record<SiteLocale, PricingCopy> = {
           },
           {
             feature: 'Ходов в сессии',
-            availability: ['До 30', 'Без ограничений', 'Без ограничений'],
+            availability: ['Без ограничений', 'Без ограничений', 'Без ограничений'],
           },
           {
             feature: 'Участники команды',
@@ -1766,6 +1751,12 @@ export const PRICING_COPY: Record<SiteLocale, PricingCopy> = {
         question: 'Можно ли переключаться между помесячной и годовой оплатой?',
         answer:
           'Да. Период оплаты можно сменить в любой момент. Новый период начинается сразу, а неиспользованный остаток засчитывается через Stripe.',
+      },
+      {
+        question:
+          'Смогу ли я создать рабочее пространство со сквозным шифрованием после перехода на Plus?',
+        answer:
+          'Для этого нужно отдельное разрешение. Переход на Plus не даёт такого разрешения и не включает сквозное шифрование в существующих рабочих пространствах.',
       },
       {
         question: 'Когда стоит связаться с нами?',

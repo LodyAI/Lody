@@ -1,5 +1,13 @@
 import { expect, type Locator, type Page } from '@playwright/test';
-import type { ElectronHarness, ElectronLaunchOptions } from '../support/electron-harness.js';
+import type {
+  E2eBridgeState,
+  ElectronHarness,
+  ElectronLaunchOptions,
+  SeedBotCollabRequestInput,
+  SeedBotInput,
+  SeedBotResult,
+  SeedBotWorkItemInput,
+} from '../support/electron-harness.js';
 import { openSidebarArchive } from '../support/pages/sidebar-footer.js';
 import type { ScriptedAcpServer } from './scripted-acp-server.js';
 
@@ -106,6 +114,91 @@ export class DesktopApp {
       await this.selectAgent(seeded.id, seeded.name);
     }
     return seeded;
+  }
+
+  async waitForAgentConfig(agentConfigId: string, timeoutMs = 15_000): Promise<void> {
+    await expect
+      .poll(
+        async () =>
+          await this.page.evaluate(
+            (id) =>
+              window.__LODY_E2E_BRIDGE__?.getState().agentConfigs.some((cfg) => cfg.id === id) ??
+              false,
+            agentConfigId
+          ),
+        { timeout: timeoutMs, intervals: [50, 100, 200] }
+      )
+      .toBe(true);
+  }
+
+  async deleteAgentConfig(agentConfigId: string): Promise<void> {
+    await this.page.evaluate(
+      async (id) => await window.__LODY_E2E_BRIDGE__?.deleteAgentConfig(id),
+      agentConfigId
+    );
+  }
+
+  async getBridgeState(): Promise<E2eBridgeState> {
+    return await this.page.evaluate(() => {
+      const bridge = window.__LODY_E2E_BRIDGE__;
+      if (!bridge) throw new Error('window.__LODY_E2E_BRIDGE__ is not mounted');
+      return bridge.getState();
+    });
+  }
+
+  async seedBot(input: SeedBotInput): Promise<SeedBotResult> {
+    const seeded = await this.page.evaluate(async (payload) => {
+      const bridge = window.__LODY_E2E_BRIDGE__;
+      if (!bridge) throw new Error('window.__LODY_E2E_BRIDGE__ is not mounted');
+      return await bridge.seedBot(payload);
+    }, input);
+    await expect
+      .poll(
+        async () =>
+          await this.page.evaluate(
+            (id) =>
+              window.__LODY_E2E_BRIDGE__?.getState().bots.some((bot) => bot.id === id) ?? false,
+            seeded.id
+          ),
+        { timeout: 15_000, intervals: [50, 100, 200] }
+      )
+      .toBe(true);
+    return seeded;
+  }
+
+  async seedBotWorkItem(
+    botId: string,
+    workItem: SeedBotWorkItemInput
+  ): Promise<{ id: string; botId: string }> {
+    return await this.page.evaluate(
+      async ({ targetBotId, payload }) => {
+        const bridge = window.__LODY_E2E_BRIDGE__;
+        if (!bridge) throw new Error('window.__LODY_E2E_BRIDGE__ is not mounted');
+        return await bridge.seedBotWorkItem(targetBotId, payload);
+      },
+      { targetBotId: botId, payload: workItem }
+    );
+  }
+
+  async seedBotCollabRequest(
+    request: SeedBotCollabRequestInput
+  ): Promise<{ id: string; toBotId: string }> {
+    return await this.page.evaluate(async (payload) => {
+      const bridge = window.__LODY_E2E_BRIDGE__;
+      if (!bridge) throw new Error('window.__LODY_E2E_BRIDGE__ is not mounted');
+      return await bridge.seedBotCollabRequest(payload);
+    }, request);
+  }
+
+  async navigate(to: string, params?: Record<string, string>): Promise<void> {
+    await this.page.evaluate(
+      async ({ path, routeParams }) => {
+        const bridge = window.__LODY_E2E_BRIDGE__;
+        if (!bridge) throw new Error('window.__LODY_E2E_BRIDGE__ is not mounted');
+        await bridge.navigate(path, routeParams);
+      },
+      { path: to, routeParams: params }
+    );
   }
 
   async seedProject(rootPath: string, options: { select?: boolean } = {}): Promise<SeededProject> {

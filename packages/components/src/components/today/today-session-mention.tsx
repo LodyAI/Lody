@@ -1,15 +1,18 @@
 import * as stylex from '@stylexjs/stylex';
 import { useAtomValue } from 'jotai';
-import { useContext, useRef } from 'react';
+import { useCallback, useContext, useRef, useSyncExternalStore } from 'react';
 import type React from 'react';
-import { Hand } from 'lucide-react';
+import { Hand, NotebookPen } from 'lucide-react';
 import { useTranslation } from 'react-i18next';
 import { getSessionRoomId, type SessionId, type TodayMentionTarget } from '@lody/shared';
+import { parseTodayLink } from '@lody/shared/session-link';
+import { openTodayDeepLink } from '@/lib/session-deep-link';
 import { colors } from '@lody/ui/tokens/colors.stylex';
 import { radius, space, text } from '@lody/ui/tokens/scales.stylex';
 import { sessionMetaAtomFamily, sessionMetaCacheSettledAtomFamily } from '@/atoms/doc-meta';
 import { sessionLiveStatusAtomFamily } from '@/atoms/presence';
 import { startSessionMentionDrag } from '@/lib/session-mention-drag';
+import { StaticWorkingMark } from '@/ui/working-status-mark';
 import { useTodayEditor } from './editor/today-editor-context';
 import { TodayMobileContext, todayOutline } from './outline.stylex';
 import {
@@ -245,6 +248,7 @@ export function todayStatusLabel(
 
 function StatusGlyph(props: { status: TodaySessionState }) {
   const { status } = props;
+  if (status === 'running') return <StaticWorkingMark />;
   const style = stylex.props(styles.mark, status === 'done' && styles.markDone);
   // Waiting for you: the sidebar's hand, at the family's size and stroke.
   if (status === 'waiting') return <Hand size={12} strokeWidth={1.75} aria-hidden {...style} />;
@@ -270,14 +274,8 @@ const STROKE = {
   strokeLinecap: 'round',
   strokeLinejoin: 'round',
 } as const;
-const STATUS_SHAPES: Record<Exclude<TodaySessionState, 'waiting'>, React.ReactNode> = {
+const STATUS_SHAPES: Record<Exclude<TodaySessionState, 'waiting' | 'running'>, React.ReactNode> = {
   idle: <circle {...RING} strokeDasharray="2.2 1.8" />,
-  running: (
-    <>
-      <circle {...RING} />
-      <path d="M6 2.5 A3.5 3.5 0 0 1 6 9.5 Z" fill="currentColor" />
-    </>
-  ),
   // A ring like every other state, with a dot inside: a bare dot beside the
   // bullet of a line that starts with the mention read as a second bullet.
   unread: (
@@ -333,6 +331,9 @@ export function TodayMention(props: {
   if (mention.kind === 'member' && mention.id) {
     return <TodayMemberMention userId={mention.id} selected={selected} />;
   }
+  if (mention.kind === 'today' && mention.id) {
+    return <TodayNodeMention link={mention.id} label={mention.label} selected={selected} />;
+  }
   if (mention.kind !== 'session' || !mention.id) {
     return (
       <span
@@ -387,6 +388,57 @@ function TodayMemberMention(props: { userId: string; selected: boolean }) {
         showIcon={!member}
       />
       {name}
+    </button>
+  );
+}
+
+const noSubscription = () => () => undefined;
+
+/**
+ * A link to a Today node: the target's current text while its page is open,
+ * the label stored when it was pasted otherwise; a click opens the node
+ * (.agents/docs/today-rich-nodes.md §2).
+ */
+function TodayNodeMention(props: { link: string; label?: string; selected: boolean }) {
+  const { t } = useTranslation();
+  const controller = useTodayEditor();
+  const mobile = useContext(TodayMobileContext);
+  const target = parseTodayLink(props.link);
+  const page = target && controller ? controller.todayLinkPage(target) : null;
+  const subscribe = useCallback(
+    (listener: () => void) => page?.subscribe(listener) ?? (() => undefined),
+    [page]
+  );
+  const live = useSyncExternalStore(page ? subscribe : noSubscription, () =>
+    target && controller ? controller.todayLinkText(target) : null
+  );
+  const label = live || props.label || target?.date || t('today.nav', 'Today');
+  return (
+    <button
+      type="button"
+      tabIndex={-1}
+      {...stylex.props(
+        styles.member,
+        mobile && styles.memberMobile,
+        props.selected && styles.memberSelected
+      )}
+      data-today-mention=""
+      data-today-node-link={props.link}
+      contentEditable={false}
+      aria-label={t('today.nodeLinkOpen', 'Open {{label}} in Today', { label })}
+      onPointerDown={(event) => {
+        event.preventDefault();
+        event.stopPropagation();
+      }}
+      onClick={(event) => {
+        event.stopPropagation();
+        if (!target) return;
+        if (controller) void controller.openTodayLink(target);
+        else openTodayDeepLink(target);
+      }}
+    >
+      <NotebookPen size={12} aria-hidden />
+      {label}
     </button>
   );
 }

@@ -1,103 +1,63 @@
 ---
-title: "Concepts et glossaire"
-description: "Le modèle mental derrière Lody — sessions, rounds, configurations d'agent, rôles, runtimes, worktrees et pull requests — ainsi qu'un glossaire des termes utilisés dans cette documentation."
+title: Concepts et glossaire
+description: Le modèle mental concis derrière chaque écran de Lody — espaces de travail, machines, projets, fournisseurs d'IA, sessions, tours, worktrees et termes courants.
 ---
 
 # Concepts et glossaire
 
-L'essentiel de Lody repose sur un petit ensemble d'objets agencés de la même manière sur chaque écran. Lisez cette page une fois et vous situerez les guides beaucoup plus facilement.
+Chaque écran de Lody s'articule autour de six objets fondamentaux. Prenez deux minutes pour parcourir la carte ci-dessous et le fonctionnement de l'ensemble du produit deviendra limpide.
 
-## Le modèle mental
+## Modèle mental interactif
 
-```text
-workspace
-├── projects / repositories
-│   └── session            une tâche, une conversation, une branche / un worktree
-│       ├── round          un tour d'agent + les modifications apportées
-│       ├── side chat      une question forkée qui n'interrompt pas la tâche principale
-│       └── pull request   transfert GitHub optionnel après revue
-├── agent configs          runtime + authentification + machine
-│   └── agent roles        machine + configuration + modèle + permissions enregistrés
-└── teammates              voient les sessions partagées, pas les machines privées
-```
+<ConceptMapPreview locale="fr" />
 
-La session est l'objet dans lequel vous passez le plus clair de votre temps. Tout le reste soit l'alimente (projet, dépôt, configuration d'agent, rôle), soit en découle (diff, pull request, transfert).
+## Les six objets fondamentaux
 
-## Le cycle de vie d'une tâche
-
-1. **Ajoutez un projet ou un dépôt.** Un [Projet local](/fr/docs/local-project) est un répertoire ; un [dépôt GitHub](/fr/docs/github) ajoute les pull requests, la CI et la synchronisation des revues.
-2. **Choisissez ce qui s'exécute.** Une [Configuration d'agent](/fr/docs/quickstart) associe un runtime à une machine et à ses identifiants. Un [Rôle d'agent](/fr/docs/agent-roles) enregistre une combinaison récurrente.
-3. **Ouvrez une session.** Depuis le composeur de la page d'accueil, choisissez le projet, la branche, la configuration, le modèle et la portée des permissions. Voir [Sessions](/fr/docs/session).
-4. **Travaillez par rounds.** Chaque round correspond à un tour d'agent plus un diff. Passez-le en revue avec la [Visionneuse de diff](/fr/docs/diff-viewer) et commentez avec les [Commentaires de diff](/fr/docs/diff-comments).
-5. **Terminez la tâche.** Créez une pull request, conservez la branche ou archivez la session. Voir le [Workflow recommandé](/fr/docs/workflow).
-
-## Objets fondamentaux
-
-| Terme | Ce que c'est | En savoir plus |
+| Objet | Ce que c'est | En savoir plus |
 | --- | --- | --- |
-| **Workspace** | Le conteneur au niveau de l'équipe : membres, machines partagées, sessions et paramètres. | [Fonctionnalités d'équipe](/fr/docs/team) |
-| **Projet / dépôt** | Le code sur lequel travaille une session — un répertoire local ou un dépôt GitHub. | [Projets locaux](/fr/docs/local-project) · [Intégration GitHub](/fr/docs/github) |
-| **Session** | Une tâche avec une conversation, une branche et généralement un worktree. | [Sessions](/fr/docs/session) |
-| **Round** | Un tour d'agent plus les modifications de fichiers qu'il a produites. | [Visionneuse de diff](/fr/docs/diff-viewer) |
-| **Worktree** | Une copie de travail isolée permettant à deux sessions de modifier le même dépôt sans conflit. | [Worktrees](/fr/docs/worktrees) |
-| **Configuration d'agent (Agent Config)** | Un runtime (Claude Code, Codex, Kimi, ACP et autres) accompagné de son authentification et de sa machine d'exécution. | [Configuration d'agent](/fr/docs/quickstart) · [Types de runtimes CLI](/fr/docs/cli-runtimes) |
-| **Rôle d'agent (Agent Role)** | Un préréglage enregistré qui combine une machine, une configuration d'agent, un modèle, un niveau de raisonnement, des permissions et une instruction optionnelle. | [Rôles d'agent](/fr/docs/agent-roles) |
+| **Espace de travail (Workspace)** | Cadre d'équipe regroupant les membres, les machines partagées, les projets, les rôles d'agent, les serveurs MCP et les sessions. | [Équipe et permissions](/fr/docs/team) |
+| **Machine** | L'endroit où les agents s'exécutent réellement : le daemon intégré de votre ordinateur, une CLI sur serveur distant ou la machine partagée d'un collègue. | [Machines et connexions](/fr/docs/machines) |
+| **Projet / Dépôt** | La base de code sur laquelle travaille une session — un dossier local, un dépôt GitHub ou un dépôt GitLab. | [Projets locaux](/fr/docs/local-project) · [GitHub](/fr/docs/github) · [GitLab](/fr/docs/gitlab) |
+| **Fournisseur d'IA et Rôle d'agent** | Le **Fournisseur d'IA** définit quel runtime s'exécute sur une machine et comment il s'authentifie. Le **Rôle d'agent** enregistre des préréglages réutilisables (machines cibles + fournisseur + modèle + permissions + prompt) invocables avec `@role`. | [Fournisseurs d'IA](/fr/docs/ai-providers) · [Rôles d'agent](/fr/docs/agent-roles) |
+| **Session et Tour** | Une **Session** correspond à une tâche (discussion, onglets, aperçus, worktree). Chaque **Tour** (round) est une réponse de l'assistant accompagnée de son diff de fichiers. | [Sessions](/fr/docs/session) · [Visionneuse de diffs](/fr/docs/diff-viewer) |
+| **Worktree** | Un checkout Git isolé par session permettant à plusieurs agents d'éditer le même dépôt en parallèle sans entrer en collision. | [Worktrees](/fr/docs/worktrees) |
 
-## Comment les éléments s'articulent
+## Glossaire rapide
 
-<Accordions>
-<Accordion title="Session vs round vs tour">
-Une **session** représente l'ensemble de la tâche et de son historique. Un **round** correspond à un tour d'agent plus son diff. Lorsque cette documentation indique « passer en revue le round », cela signifie lire le diff produit par ce tour avant de poursuivre.
-</Accordion>
-<Accordion title="Configuration d'agent vs Rôle d'agent">
-Une **configuration d'agent** répond à la question « qu'est-ce qui peut s'exécuter sur cette machine, et comment s'authentifie-t-il ? ». Un **rôle d'agent** répond à la question « lorsque je démarre ce type de tâche, quels machine, configuration, modèle et permissions doivent être sélectionnés ? ». Les rôles référencent des configurations ; les configurations ne référencent pas de rôles.
-</Accordion>
-<Accordion title="Fork vs Side Chat vs transfert (handoff)">
-- **Fork** copie la conversation dans une nouvelle session afin que vous puissiez explorer une autre piste.
-- **Side Chat** est un fork épinglé à côté du fil principal pour poser une question rapide.
-- **Transfert (Handoff)** invite un coéquipier dans la même session ; cela ne crée pas de copie. Voir [Partager une session d'agent de code](/fr/docs/session-handoff).
-</Accordion>
-<Accordion title="Sessions parallèles vs Contrôle de session par l'agent">
-- **Sessions parallèles** : vous les démarrez vous-même, chacune avec sa propre tâche et son propre worktree. Voir [Agents de code en parallèle](/fr/docs/parallel-agents).
-- **Contrôle de session par l'agent** : un agent crée, oriente et recueille les résultats d'autres sessions via les outils MCP de Lody. Voir [Contrôle de session par l'agent](/fr/docs/session-orchestration).
-</Accordion>
-</Accordions>
-
-## Glossaire des termes rencontrés
-
-| Terme | Signification |
+| Terme | Signification en langage clair |
 | --- | --- |
-| **ACP** | Agent Client Protocol, l'interface utilisée par Lody pour lancer et communiquer avec de nombreuses CLI d'agents de code. Voir [Types de runtimes CLI](/fr/docs/cli-runtimes). |
-| **MCP** | Model Context Protocol. Lody expose des outils MCP intégrés afin qu'un agent puisse agir sur les conversations Lody et d'autres ressources. |
-| **Daemon** | Le processus CLI Lody en arrière-plan qui exécute concrètement les agents sur une machine. Voir [Commandes CLI](/fr/docs/cli). |
-| **Portée des permissions** | Ce que l'agent est autorisé à faire sans demander confirmation, comme modifier des fichiers ou exécuter des commandes shell. Elle se définit par session dans le composeur. |
-| **Fenêtre de contexte** | La quantité de conversation que le modèle peut retenir en une fois. Lody affiche la capacité restante dans le fil de discussion. Voir [Contexte, jetons et quota](/fr/docs/usage-and-quota). |
-| **Transfert (Handoff)** | Inviter un coéquipier dans une session active afin qu'il poursuive la même conversation, avec les mêmes diffs et le même worktree. |
-| **Orchestration** | Faire en sorte qu'un agent crée d'autres sessions, leur envoie des messages et en collecte les résultats. |
+| **ACP** | Agent Client Protocol — le protocole ouvert utilisé par Lody pour lancer les runtimes d'agents de code et communiquer avec eux. Consultez [Prise en charge des fonctionnalités ACP](/fr/docs/acp-feature-support). |
+| **Daemon** | Processus `lody` exécuté en arrière-plan sur une machine pour faire tourner les agents, worktrees, aperçus et tâches planifiées. Consultez la [Référence CLI](/fr/docs/cli#mode-daemon). |
+| **Fork vs Side Chat vs Passage de relais** | Le **Fork** crée une nouvelle branche de la conversation pour vous-même ; le **Side Chat** ouvre un fork rapide à côté de la discussion principale dans le panneau de droite ; le **Passage de relais (Handoff)** fait entrer un coéquipier dans la *même session en direct* sans la copier. |
+| **MCP** | Model Context Protocol — connecte des outils externes (catalogue officiel ou serveurs personnalisés) et alimente les outils inter-sessions intégrés de Lody. Consultez [Serveurs MCP](/fr/docs/mcp). |
+| **Steer** | Envoyer une consigne en cours de tour à un agent actif sans annuler son exécution. |
+| **Today** | Votre espace de notes quotidiennes structurées pour vos idées, vos plans et la conversion directe de puces en sessions d'agent. Consultez [Today](/fr/docs/today-notes). |
+| **Auto Delivery** | Automatisation permanente par session qui prépare les brouillons de PR/MR et répare les échecs CI ou de Merge Queue. Consultez [Automatisations](/fr/docs/automations). |
 
 ## Questions fréquentes
 
-### Quelle est la différence entre une configuration d'agent et un rôle d'agent ?
+### Dois-je maîtriser les worktrees Git avant d'utiliser Lody ?
 
-Une configuration d'agent (Agent Config) associe un runtime à son authentification et à sa machine d'exécution. Un rôle d'agent (Agent Role) est un préréglage enregistré qui sélectionne une machine, une configuration d'agent, un modèle, un niveau de raisonnement et des permissions, ainsi qu'une instruction optionnelle, afin de réutiliser la même configuration au démarrage d'une session. Voir [Configuration d'agent](/fr/docs/quickstart) et [Rôles d'agent](/fr/docs/agent-roles).
+Non. Vous pouvez travailler sur un dossier local sans jamais manipuler de worktrees. Les worktrees deviennent utiles dès que vous lancez plusieurs sessions en même temps sur un même dépôt — Lody les crée et les nettoie automatiquement pour vous.
 
-### Quelle est la différence entre forker une session et la transférer ?
+### Quelle est la différence entre un Fournisseur d'IA et un Rôle d'agent ?
 
-Forker copie la conversation dans une nouvelle session dont vous êtes propriétaire. Transférer (handoff) invite une autre personne dans la session existante afin que vous voyiez tous deux le même fil en direct, les mêmes diffs et le même worktree. Forker n'ajoute personne à la session d'origine. Voir [Sessions](/fr/docs/session) et [Partager une session d'agent de code](/fr/docs/session-handoff).
+Un **Fournisseur d'IA** (configuré par machine dans **Paramètres → Fournisseurs d'IA**) répond à la question *« quel runtime peut s'exécuter ici et quel compte utilise-t-il ? »*. Un **Rôle d'agent** répond à la question *« quel préréglage de machine(s), fournisseur, modèle, permissions et instructions doit traiter ce type de tâche ? »*.
 
-### Dois-je comprendre les worktrees pour utiliser Lody ?
+### Quelle est la différence entre les sessions parallèles et l'orchestration multi-agents ?
 
-Vous pouvez utiliser Lody sans jamais ouvrir le répertoire du worktree. Cela n'a d'importance que lorsque vous exécutez plusieurs sessions en même temps : chaque worktree permet d'isoler leurs modifications respectives. Voir [Worktrees](/fr/docs/worktrees).
+Avec les **sessions parallèles**, *vous* démarrez plusieurs tâches côte à côte ([Workflow recommandé](/fr/docs/workflow)). Avec l'**orchestration multi-agents**, un agent principal utilise les outils MCP intégrés de Lody pour lancer, orienter et collecter les résultats d'autres sessions ([Collaboration multi-agents](/fr/docs/agent-collaboration)).
 
-### Une « tâche » est-elle identique à une session ?
-
-Dans cette documentation, oui — une tâche correspond normalement à une session, une branche et une pull request. Le [Workflow recommandé](/fr/docs/workflow) explique pourquoi des tâches plus petites fonctionnent mieux.
-
-## Pour aller plus loin
+## Pour continuer
 
 <Cards>
-  <Card href="/fr/docs/session" title="Sessions" />
-  <Card href="/fr/docs/quickstart" title="Configuration d'agent" />
-  <Card href="/fr/docs/worktrees" title="Worktrees" />
-  <Card href="/fr/docs/first-session" title="Votre première session" />
+  <Card href="/fr/docs/machines" title="Machines et connexions">
+    Comprenez les machines locales, distantes et partagées en équipe.
+  </Card>
+  <Card href="/fr/docs/session" title="Sessions et onglets">
+    Maîtrisez le fork, le changement d'agent en cours de session, les vues de statut et l'archivage.
+  </Card>
+  <Card href="/fr/docs/first-session" title="Votre première session">
+    Mettez ces concepts en pratique en 5 minutes.
+  </Card>
 </Cards>

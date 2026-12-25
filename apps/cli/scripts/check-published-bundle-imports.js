@@ -26,8 +26,6 @@ const workspacePackageNames = new Set();
 const requiredPublishedRuntimeDependencies = [
   '@loro-dev/roost-node',
   '@loro-dev/loro-repo-engine',
-  '@napi-rs/keyring',
-  '@lody/plugin-sdk',
   'esbuild',
   'zod',
   'better-sqlite3',
@@ -46,9 +44,9 @@ const requiredPublishedRuntimeDependencies = [
 const requiredExactPublishedRuntimeDependencies = ['loro-crdt'];
 const requiredPinnedPublishedRuntimeDependencies = new Map([
   ['@lydell/node-pty', '1.2.0-beta.14'],
-  ['@sorbetai/acp', '0.1.0-alpha.44'],
-  ['@sorbetai/control', '0.1.0-alpha.44'],
-  ['@loro-dev/roost-node', '0.4.0'],
+  ['@sorbetai/acp', '0.1.0-alpha.53'],
+  ['@sorbetai/control', '0.1.0-alpha.53'],
+  ['@loro-dev/roost-node', '0.5.0'],
 ]);
 
 for (const block of dependencyBlocks) {
@@ -59,8 +57,7 @@ for (const block of dependencyBlocks) {
 
   for (const [name, version] of Object.entries(dependencies)) {
     if (typeof version === 'string' && version.startsWith('workspace:')) {
-      // prepare-publish ships this public dependency inside the npm package.
-      if (name !== '@lody/plugin-sdk') workspacePackageNames.add(name);
+      workspacePackageNames.add(name);
     }
   }
 }

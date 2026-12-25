@@ -39,19 +39,26 @@ import {
   createNativeRemoteHistoryPort,
   observeNativeDoc,
 } from '../src/node/native-docs';
-import { nativeRoomEncryption, nativeWriteOptions } from '../src/node/native-repo';
+import {
+  nativeRoomEncryption,
+  nativeWriteOptions,
+  nativeWriterState,
+} from '../src/node/native-repo';
 import { Flock } from '@loro-dev/flock-wasm';
 import { nativeFlockDocIds } from '../src/native-workspace-meta-ipc';
 import {
   attachNativeEncryptedWorkspace,
+  finishNativeWipe,
   NATIVE_CONTENT_REMOTE_ID,
   nativeEncryptedPendingUpload,
   nativeLocalIdentities,
   nativePendingWipeMarker,
   removeNativeLocalIdentity,
+  wipeNativeNamespace,
   type NativeEncryptedWorkspace,
   type NativePendingWipe,
 } from '../src/node/native-encrypted-workspace';
+import { snapshotNativeNamespace } from './fixtures/native-namespace-file';
 import { createLoroStreamUrl, getLoroStreamIdForDocId, type WorkspaceId } from '../src';
 import { isNativeLoroStreamsWebSocketEnabled } from '../src/loro-streams-websocket';
 import { ExternalMetadataNotCommittedError, LoroRepo, type JsonObject } from 'loro-repo';
@@ -663,6 +670,7 @@ describe('native encrypted workspace', () => {
     const nsFile = join(a.dataDir, 'namespaces', `ns_${Buffer.from(ws).toString('hex')}.sqlite3`);
     expect(existsSync(nsFile)).toBe(true);
 
+    const expectWiped = snapshotNativeNamespace(a.dataDir, ws);
     hostBlocked = true;
     process.kill(await hostPid(a.dataDir), 'SIGKILL');
     await expect.poll(() => a.client.connectionState, { timeout: 30_000 }).not.toBe('connected');
@@ -671,7 +679,7 @@ describe('native encrypted workspace', () => {
 
     hostBlocked = false;
     await expect.poll(() => marker.read(), { timeout: 60_000 }).toBe(false);
-    expect(existsSync(nsFile)).toBe(false);
+    expectWiped();
   }, 90_000);
 
   it('revoking the personal device while the machine stays current retires only its writer; the daemon keeps uploading', async () => {
@@ -710,8 +718,9 @@ describe('native encrypted workspace', () => {
     await write(daemon.client, 'before-revocation');
     await daemon.client.keyringSetSealEpoch(ws, 0);
 
+    const expectWiped = snapshotNativeNamespace(daemon.dataDir, ws);
     await revoke(daemon, wd, new Set());
-    expect(existsSync(namespaceFile(daemon.dataDir))).toBe(false);
+    expectWiped();
     await expect(daemon.client.keyringSetSealEpoch(ws, 0)).rejects.toThrow();
     expect(await nativeLocalIdentities(daemon.dataDir, ws).list()).toEqual([]);
     expect(await nativePendingWipeMarker(daemon.dataDir, ws).read()).toBe(false);
@@ -727,6 +736,7 @@ describe('native encrypted workspace', () => {
     await write(daemon.client, 'before-removal');
     expect(existsSync(namespaceFile(daemon.dataDir))).toBe(true);
 
+    const expectWiped = snapshotNativeNamespace(daemon.dataDir, ws);
     await removeNativeLocalIdentity({
       workspaceId: ws,
       reason: 'member_removed',
@@ -736,7 +746,78 @@ describe('native encrypted workspace', () => {
       connect: async () => ({ client: main.client }),
     });
     expect(await nativePendingWipeMarker(daemon.dataDir, ws).read()).toBe(false);
-    expect(existsSync(namespaceFile(daemon.dataDir))).toBe(false);
+    expectWiped();
+  }, 60_000);
+
+  it('attach waits for initial live-room setup so a subsequent cross-connection wipe cannot be resurrected by in-flight createRoom', async () => {
+    const baseUrl = await streamsServer();
+    const daemon = await device('a', baseUrl, { kind: 'machine' });
+    const main = await device('b', baseUrl, { kind: 'personal', dataDir: daemon.dataDir });
+    const delayedLiveRoomId = nativeFlockDocIds(ws)[0]!;
+    let markReached!: () => void;
+    const delayedRoomReached = new Promise<void>((resolve) => {
+      markReached = resolve;
+    });
+    let releaseDelayedRoom!: () => void;
+    const delayedRoomGate = new Promise<void>((resolve) => {
+      releaseDelayedRoom = resolve;
+    });
+
+    const origCreateRoom = daemon.client.createRoom.bind(daemon.client);
+    let createRoomAfterAttach = 0;
+    let attachSettled = false;
+    (
+      daemon.client as unknown as {
+        createRoom: typeof daemon.client.createRoom;
+      }
+    ).createRoom = async (...args) => {
+      if (attachSettled && args[0] === ws && args[1].id !== room.id) {
+        createRoomAfterAttach += 1;
+      }
+      if (args[0] === ws && args[1].kind === 'flock' && args[1].id === delayedLiveRoomId) {
+        markReached();
+        await delayedRoomGate;
+      }
+      return origCreateRoom(...args);
+    };
+
+    try {
+      const attaching = daemon.attach(nativePendingWipeMarker(daemon.dataDir, ws));
+      void attaching.finally(() => {
+        attachSettled = true;
+      });
+
+      await delayedRoomReached;
+      expect(attachSettled).toBe(false);
+
+      releaseDelayedRoom();
+      const wd = await attaching;
+      cleanups.push(async () => wd.close());
+
+      await createDocRoom(daemon.client, ws, room.id);
+      await write(daemon.client, 'before-removal');
+      expect(existsSync(namespaceFile(daemon.dataDir))).toBe(true);
+
+      const expectWiped = snapshotNativeNamespace(daemon.dataDir, ws);
+      await removeNativeLocalIdentity({
+        workspaceId: ws,
+        reason: 'member_removed',
+        dataDir: main.dataDir,
+        writer: main.writer,
+        stillCurrent: async () => false,
+        connect: async () => ({ client: main.client }),
+      });
+      expect(createRoomAfterAttach).toBe(0);
+      expect(await nativePendingWipeMarker(daemon.dataDir, ws).read()).toBe(false);
+      expectWiped();
+    } finally {
+      releaseDelayedRoom();
+      (
+        daemon.client as unknown as {
+          createRoom: typeof daemon.client.createRoom;
+        }
+      ).createRoom = origCreateRoom;
+    }
   }, 60_000);
 
   it('revoking the last identity while the host is down drops the namespace once it is back', async () => {
@@ -748,6 +829,7 @@ describe('native encrypted workspace', () => {
     await write(main.client, 'before-revocation');
     expect(existsSync(namespaceFile(main.dataDir))).toBe(true);
 
+    const expectWiped = snapshotNativeNamespace(main.dataDir, ws);
     hostBlocked = true;
     process.kill(await hostPid(main.dataDir), 'SIGKILL');
     await expect.poll(() => main.client.connectionState, { timeout: 30_000 }).not.toBe('connected');
@@ -757,7 +839,7 @@ describe('native encrypted workspace', () => {
 
     hostBlocked = false;
     await expect.poll(() => marker.read(), { timeout: 60_000 }).toBe(false);
-    expect(existsSync(namespaceFile(main.dataDir))).toBe(false);
+    expectWiped();
   }, 90_000);
 
   it('reinstalls keys after the host restarts, and finishes a pending wipe before reopening', async () => {
@@ -1288,6 +1370,8 @@ describe("a desktop's legacy backlog on the native engine", () => {
     expect(
       isPermanentReplayRefusal(new ExternalMetadataNotCommittedError('native_meta_scope_denied'))
     ).toBe(true);
+    expect(isPermanentReplayRefusal(new Error('session_delete_denied'))).toBe(true);
+    expect(isPermanentReplayRefusal(new Error('session_delete_verify_unavailable'))).toBe(false);
   });
 
   it('a refused item stays refused while the rest is replayed, and a second run sends nothing', async () => {
@@ -1606,12 +1690,12 @@ describe("a desktop's legacy backlog on the native engine", () => {
     expect(await nativeSupportsRoost(clientA)).toBe(true);
 
     const roostRoom = { kind: 'roost_stream' as const, id: `${ws}:sh:sess-enc-roost-1` };
-    const roostSeed = new Uint8Array(32).fill(0x52);
+    const roostOwner = { ownerId: new Uint8Array(32).fill(0x52) };
     await clientA.createRoom(ws, roostRoom, 'encrypted');
     const first = await clientA.roostWriteBatch(
       ws,
       roostRoom,
-      roostSeed,
+      roostOwner,
       [{ kind: 'create', contentJson: JSON.stringify({ msg: 'enc-before-ipc-drop' }) }],
       nativeWriteOptions(clientA, ws)
     );
@@ -1646,7 +1730,7 @@ describe("a desktop's legacy backlog on the native engine", () => {
     const second = await clientA.roostWriteBatch(
       ws,
       roostRoom,
-      roostSeed,
+      roostOwner,
       [{ kind: 'create', contentJson: JSON.stringify({ msg: 'enc-after-ipc-recovery' }) }],
       nativeWriteOptions(clientA, ws)
     );
@@ -1971,7 +2055,7 @@ describe("a desktop's legacy backlog on the native engine", () => {
     const created = await rc.roostWriteBatch(
       offlineWs,
       localRoom,
-      new Uint8Array(32).fill(0x55),
+      { ownerId: new Uint8Array(32).fill(0x55) },
       [{ kind: 'create', contentJson: JSON.stringify({ msg: 'offline-encrypted-write' }) }],
       nativeWriteOptions(d.client, offlineWs)
     );
@@ -2484,4 +2568,343 @@ describe("a desktop's legacy backlog on the native engine", () => {
       })
     ).rejects.toThrow(/retire_storage_error/);
   }, 60_000);
+
+  it('arms a single bounded timer for retained-epoch graceRemainingMs, emits sealingHeld transitions, and clears on close', async () => {
+    vi.useFakeTimers();
+    try {
+      const heldEvents: Array<{ held: boolean; missingEpochs?: readonly number[] }> = [];
+      let holdSealingCalls = 0;
+      const syncReports: Array<{
+        mayWrite: boolean;
+        graceRemainingMs?: number;
+        sealingHeld?: boolean;
+        missingEpochs?: readonly number[];
+      }> = [
+        { mayWrite: true, graceRemainingMs: 5_000, missingEpochs: [1] },
+        { mayWrite: false, sealingHeld: true, missingEpochs: [1] },
+        { mayWrite: true, missingEpochs: [] },
+      ];
+      let syncIndex = 0;
+      const fakeClient = {
+        getNamespaceEncryption: async () => ({ mode: 'encrypted' as const, genesisHash }),
+        setNamespaceEncryption: async () => {},
+        getRemoteStatus: async () => [],
+        keyringReleaseReceiving: async () => {},
+        keyringHoldSealing: async () => {
+          holdSealingCalls += 1;
+        },
+        keyringHoldReceiving: async () => {},
+        setSnapshotPolicy: async () => {},
+        setLiveTransport: async () => {},
+        setTokenProvider: async () => {},
+        getCapabilities: async () => ({}),
+        configureRemote: async () => {},
+        createRoom: async () => {},
+        flockBatch: async () => {},
+        beginFlockChangesSubscription: () => ({
+          ready: Promise.resolve(),
+          handle: { release: async () => ({ status: 'ok' }) },
+        }),
+        subscribeRemoteStatus: async () => ({ unsubscribe: async () => {} }),
+        onConnectionStateChange: () => () => {},
+      } as unknown as RepoClient;
+      const handle = await attachNativeEncryptedWorkspace({
+        client: fakeClient,
+        workspaceId: 'ws-grace-timer',
+        genesisHash,
+        writer: 'personal:abc',
+        contentToken: async () => ({
+          token: 'tok',
+          bucketId,
+          gatewayBaseUrl: baseUrl,
+          expiresIn: 300,
+        }),
+        syncKeyring: async () => syncReports[Math.min(syncIndex++, syncReports.length - 1)]!,
+        onSealingHeldChange: (held, report) => {
+          heldEvents.push({ held, missingEpochs: report.missingEpochs });
+        },
+        pendingWipe: memoryWipe(),
+        identities: {
+          record: async () => {},
+          list: async () => [],
+          decideRevocation: async () => true,
+          clear: async () => {},
+        },
+        offline: true,
+      });
+
+      expect(syncIndex).toBe(1);
+      expect(heldEvents).toEqual([]);
+
+      await vi.advanceTimersByTimeAsync(4_999);
+      expect(syncIndex).toBe(1);
+      expect(heldEvents).toEqual([]);
+
+      await vi.advanceTimersByTimeAsync(1);
+      expect(syncIndex).toBe(2);
+      expect(holdSealingCalls).toBe(1);
+      expect(nativeWriterState(fakeClient, 'ws-grace-timer')).toBe('read-only');
+      expect(heldEvents).toEqual([{ held: true, missingEpochs: [1] }]);
+
+      // Receiving the current key clears sealingHeld and emits held: false once.
+      await handle.refresh();
+      expect(syncIndex).toBe(3);
+      expect(nativeWriterState(fakeClient, 'ws-grace-timer')).toBe('bound');
+      expect(heldEvents).toEqual([
+        { held: true, missingEpochs: [1] },
+        { held: false, missingEpochs: [] },
+      ]);
+      // Close cancels any armed timer so no post-close syncKeyring or holdSealing fires.
+      syncIndex = 0;
+      syncReports.splice(0, syncReports.length, {
+        mayWrite: true,
+        graceRemainingMs: 10_000,
+        missingEpochs: [2],
+      });
+      await handle.refresh();
+      expect(syncIndex).toBe(1);
+      handle.close();
+      await vi.advanceTimersByTimeAsync(20_000);
+      expect(syncIndex).toBe(1);
+      expect(holdSealingCalls).toBe(1);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it('immediately holds sealing and leaves bound state at the 15-min deadline even while a serial reinstall is stalled', async () => {
+    vi.useFakeTimers();
+    try {
+      const heldEvents: Array<{ held: boolean; missingEpochs?: readonly number[] }> = [];
+      let holdSealingCalls = 0;
+      let holdReceivingCalls = 0;
+      let resolveStalledSync!: (report: {
+        mayWrite: boolean;
+        graceRemainingMs?: number;
+        missingEpochs?: readonly number[];
+      }) => void;
+      let syncCall = 0;
+      const wsId = 'ws-grace-stalled-reinstall';
+      const fakeClient = {
+        getNamespaceEncryption: async () => ({ mode: 'encrypted' as const, genesisHash }),
+        setNamespaceEncryption: async () => {},
+        getRemoteStatus: async () => [],
+        keyringReleaseReceiving: async () => {},
+        keyringHoldSealing: async () => {
+          holdSealingCalls += 1;
+        },
+        keyringHoldReceiving: async () => {
+          holdReceivingCalls += 1;
+        },
+        setSnapshotPolicy: async () => {},
+        setLiveTransport: async () => {},
+        setTokenProvider: async () => {},
+        getCapabilities: async () => ({}),
+        configureRemote: async () => {},
+        createRoom: async () => {},
+        flockBatch: async () => {},
+        beginFlockChangesSubscription: () => ({
+          ready: Promise.resolve(),
+          handle: { release: async () => ({ status: 'ok' }) },
+        }),
+        subscribeRemoteStatus: async () => ({ unsubscribe: async () => {} }),
+        onConnectionStateChange: () => () => {},
+      } as unknown as RepoClient;
+
+      const handle = await attachNativeEncryptedWorkspace({
+        client: fakeClient,
+        workspaceId: wsId,
+        genesisHash,
+        writer: 'personal:stalled',
+        contentToken: async () => ({
+          token: 'tok',
+          bucketId,
+          gatewayBaseUrl: baseUrl,
+          expiresIn: 300,
+        }),
+        syncKeyring: async () => {
+          syncCall += 1;
+          if (syncCall === 1) {
+            return { mayWrite: true, graceRemainingMs: 15 * 60_000, missingEpochs: [1] };
+          }
+          if (syncCall === 2) {
+            return await new Promise((resolve) => {
+              resolveStalledSync = resolve;
+            });
+          }
+          return { mayWrite: false, sealingHeld: true, missingEpochs: [1] };
+        },
+        onSealingHeldChange: (held, report) => {
+          heldEvents.push({ held, missingEpochs: report.missingEpochs });
+        },
+        pendingWipe: memoryWipe(),
+        identities: {
+          record: async () => {},
+          list: async () => [],
+          decideRevocation: async () => true,
+          clear: async () => {},
+        },
+        offline: true,
+      });
+
+      expect(nativeWriterState(fakeClient, wsId)).toBe('bound');
+      expect(holdSealingCalls).toBe(0);
+      expect(heldEvents).toEqual([]);
+
+      // Start a refresh whose syncKeyring() stalls past the 15-minute budget.
+      const stalledRefresh = handle.refresh();
+      await vi.advanceTimersByTimeAsync(15 * 60_000 - 1);
+      expect(syncCall).toBe(2);
+      expect(nativeWriterState(fakeClient, wsId)).toBe('bound');
+      expect(holdSealingCalls).toBe(0);
+      expect(heldEvents).toEqual([]);
+
+      // Crossing the deadline immediately transitions out of bound and holds sealing
+      // without waiting for the stalled serial reinstall and without halting receiving.
+      await vi.advanceTimersByTimeAsync(1);
+      expect(nativeWriterState(fakeClient, wsId)).toBe('read-only');
+      expect(holdSealingCalls).toBe(1);
+      expect(holdReceivingCalls).toBe(0);
+      expect(isNativeNamespaceReceiveHalted(fakeClient, wsId)).toBe(false);
+      expect(heldEvents).toEqual([{ held: true, missingEpochs: [1] }]);
+
+      // Even if the stalled pre-expiry syncKeyring resolves with a stale mayWrite: true,
+      // the invalidated epoch cannot restore bound state; the queued reinstall settles read-only.
+      resolveStalledSync({ mayWrite: true, graceRemainingMs: 60_000, missingEpochs: [1] });
+      await stalledRefresh;
+      await vi.waitFor(() => expect(syncCall).toBe(3));
+      expect(nativeWriterState(fakeClient, wsId)).toBe('read-only');
+      expect(holdReceivingCalls).toBe(0);
+      expect(heldEvents).toEqual([{ held: true, missingEpochs: [1] }]);
+
+      handle.close();
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+});
+
+/**
+ * The engine answers `NAMESPACE_DROP_BUSY` only after its own ten-second limit, so
+ * these script that reply on a connection that stays up.
+ */
+describe('a wipe the engine cannot finish yet', () => {
+  function busyWipe() {
+    const drops: { succeed: () => void; refuse: () => void }[] = [];
+    let dropSent = () => {};
+    const stateListeners = new Set<(state: string) => void>();
+    let finisherStopped!: () => void;
+    const stopped = new Promise<void>((resolve) => (finisherStopped = resolve));
+    const client = {
+      connectionState: 'connected',
+      removeRemote: async () => {},
+      dropNamespace: () =>
+        new Promise<void>((resolve, reject) => {
+          drops.push({
+            succeed: resolve,
+            refuse: () =>
+              reject(new RepoRpcError('storage', 'NAMESPACE_DROP_BUSY: namespace is still in use')),
+          });
+          dropSent();
+        }),
+      onConnectionStateChange: (listener: (state: string) => void) => {
+        stateListeners.add(listener);
+        return () => {
+          stateListeners.delete(listener);
+          finisherStopped();
+        };
+      },
+    };
+    const retries: (() => void)[] = [];
+    let retryScheduled = () => {};
+    const pendingWipe = memoryWipe();
+    const options = {
+      client: client as unknown as RepoClient,
+      workspaceId: ws,
+      pendingWipe,
+      identities: nativeLocalIdentities(join(tmpdir(), 'lody-never-created'), ws),
+      scheduleRetry: (retry: () => void) => {
+        retries.push(retry);
+        retryScheduled();
+        return () => {};
+      },
+    };
+    const nextDrop = () => new Promise<void>((resolve) => (dropSent = resolve));
+    /** The first attempt, refused. */
+    const startRefused = async () => {
+      const sent = nextDrop();
+      const wipe = wipeNativeNamespace(options);
+      await sent;
+      drops[0]!.refuse();
+      await expect(wipe).rejects.toThrow('NAMESPACE_DROP_BUSY');
+    };
+    return {
+      options,
+      client,
+      drops,
+      retries,
+      pendingWipe,
+      stopped,
+      nextDrop,
+      nextRetry: () => new Promise<void>((resolve) => (retryScheduled = resolve)),
+      startRefused,
+    };
+  }
+
+  it('is retried until the drop succeeds, without waiting for a reconnect', async () => {
+    const w = busyWipe();
+    await w.startRefused();
+    expect(w.retries).toHaveLength(1);
+
+    let sent = w.nextDrop();
+    w.retries[0]!();
+    await sent;
+    const rescheduled = w.nextRetry();
+    w.drops[1]!.refuse();
+    await rescheduled;
+    expect(w.pendingWipe.pending).toBe(true);
+
+    sent = w.nextDrop();
+    w.retries[1]!();
+    await sent;
+    w.drops[2]!.succeed();
+    await w.stopped;
+    expect(w.pendingWipe.pending).toBe(false);
+    expect(w.retries).toHaveLength(2);
+  });
+
+  it('runs one attempt at a time, and leaves a namespace alone once another attempt wiped it', async () => {
+    const w = busyWipe();
+    await w.startRefused();
+    let sent = w.nextDrop();
+    w.retries[0]!();
+    await sent;
+
+    /** A new pairing attaches while the retry is under way: attach finishes the wipe first. */
+    const attaching = finishNativeWipe(w.options);
+    await new Promise((resolve) => setImmediate(resolve));
+    expect(w.drops).toHaveLength(2);
+    sent = w.nextDrop();
+    const rescheduled = w.nextRetry();
+    w.drops[1]!.refuse();
+    await Promise.all([sent, rescheduled]);
+    w.drops[2]!.succeed();
+    await attaching;
+
+    /** What the new pairing writes from here on must survive the still scheduled retry. */
+    w.retries[1]!();
+    await new Promise((resolve) => setImmediate(resolve));
+    expect(w.drops).toHaveLength(3);
+    await w.stopped;
+  });
+
+  it('stops retrying once the client is closed', async () => {
+    const w = busyWipe();
+    await w.startRefused();
+    w.client.connectionState = 'closed';
+    w.retries[0]!();
+    await w.stopped;
+    expect(w.drops).toHaveLength(1);
+    expect(w.pendingWipe.pending).toBe(true);
+  });
 });

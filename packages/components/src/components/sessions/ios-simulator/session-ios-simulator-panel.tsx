@@ -1,9 +1,11 @@
 import {
+  useCallback,
   useEffect,
   useId,
   useLayoutEffect,
   useRef,
   useState,
+  useSyncExternalStore,
   type ComponentType,
   type FormEvent,
   type ReactElement,
@@ -39,6 +41,7 @@ import { useWindowClipboard } from '@/lib/popup-window-context';
 import { saveBytesAsFile } from '@/lib/download-file';
 import { toast } from '@/lib/toast';
 import { usePopupWindow } from '@/lib/popup-window-portal';
+import { protectedPreviewControlDeniedMessage } from '@/lib/workspace-feature';
 import * as M from '@/lib/ios-simulator/ios-simulator-model';
 import { PreviewDisconnectButton } from '../preview-disconnect-button';
 import * as cache from './device-preview-cache';
@@ -57,7 +60,8 @@ export type IosSimulatorPanelViewProps = {
   quality?: { onChange: (v: shared.AndroidEmulatorQuality) => void };
   deviceExterior?: { udid: string; geometry: shared.IosSimulatorExterior; imageUrl: string };
   machineName: string;
-  blocker: 'upgrade-required' | 'offline' | null;
+  blocker: 'upgrade-required' | 'offline' | 'read-only' | null;
+  tunnelDisclosure?: boolean;
   catalog: IosSimulatorCatalogState;
   refreshing?: boolean;
   selectedUdid: string | null;
@@ -252,6 +256,14 @@ const s = stylex.create({
   },
   stCur: { color: colors.label, fontWeight: 500 },
   list: { margin: 0, padding: 0, listStyle: 'none' },
+  disclosure: {
+    paddingInline: space[2],
+    paddingBottom: space[1.5],
+    fontSize: text.captionSize,
+    lineHeight: text.captionLeading,
+    color: colors.secondaryLabel,
+    textAlign: 'start',
+  },
 });
 
 const btn = (
@@ -527,8 +539,10 @@ function InputDialog(p: {
   const ti = (k: string, v?: Record<string, unknown>) => t(`sessions.iosSimulator.input.${k}`, v);
   const fieldId = useId();
   const [st, setSt] = useState({ v: '', t: false, p: false });
+  const refused = useRef<{ kind: 'text' | 'url'; v: string } | null>(null);
   useEffect(() => {
-    if (p.kind !== null) setSt({ v: '', t: false, p: false });
+    if (p.kind !== null)
+      setSt({ v: refused.current?.kind === p.kind ? refused.current.v : '', t: false, p: false });
   }, [p.kind]);
 
   const isUrl = p.kind === 'url';
@@ -555,13 +569,13 @@ function InputDialog(p: {
   const submit = async (e: FormEvent) => {
     e.preventDefault();
     setSt((x) => ({ ...x, t: true }));
-    if (
-      p.kind &&
-      prob === null &&
-      !p.busy &&
-      (await p.onSubmit(p.kind, isUrl ? st.v.trim() : st.v)) !== false
-    )
-      p.onClose();
+    if (!p.kind || prob !== null || p.busy) return;
+    const { kind } = p;
+    const sent = p.onSubmit(kind, isUrl ? st.v.trim() : st.v);
+    refused.current = null;
+    p.onClose();
+    // The control reports its own failure; the next open starts from what was refused.
+    if ((await sent) === false) refused.current = { kind, v: st.v };
   };
 
   return (
@@ -808,6 +822,9 @@ export function IosSimulatorPanelView(p: IosSimulatorPanelViewProps) {
     (status.phase === 'ready' && (viewerState === 'error' || viewerState === 'disconnected'));
 
   const stage = (): ReactNode => {
+    if (blocker === 'read-only') {
+      return msg(protectedPreviewControlDeniedMessage(t));
+    }
     if (blocker) {
       const pre = blocker === 'upgrade-required' ? 'upgrade' : 'offline';
       return msg(ts(`blocker.${pre}Title`, { machine: machineName }), ts(`blocker.${pre}Detail`));
@@ -1169,6 +1186,18 @@ export function IosSimulatorPanelView(p: IosSimulatorPanelViewProps) {
           stopBtn('small', 'device-preview-disconnect-button')}
         {ctrlProps && controlsLayout === 'menu' && <ControlsBar layout="menu" {...ctrlProps} />}
       </div>
+      {p.tunnelDisclosure && (
+        <p
+          {...stylex.props(s.txt, s.disclosure)}
+          role="note"
+          data-testid="device-preview-tunnel-disclosure"
+        >
+          {t(
+            'sessions.devicePreview.tunnelDisclosure',
+            'Preview video and controls pass through the relay or tunnel service and are not end-to-end encrypted.'
+          )}
+        </p>
+      )}
       {ctrlProps && controlsLayout === 'toolbar' && <ControlsBar layout="toolbar" {...ctrlProps} />}
       <div {...stylex.props(s.col, s.grow, s.stage)}>{stage()}</div>
       {controls && (
@@ -1260,12 +1289,24 @@ function PanelController(p: PanelProps) {
     : shared.machineSupportsIosSimulatorShutdown(machine);
   const supportsQuality = isAndroid && shared.machineSupportsAndroidEmulatorQuality(machine);
   const supportsExterior = !isAndroid && shared.machineSupportsIosSimulatorExterior(machine);
+  const roleSrc = runtime?.contentMode === 'e2ee' ? runtime.protectedCodeCollabRole : undefined;
+  const subRole = useCallback(
+    (listener: () => void) => roleSrc?.subscribe(listener) ?? (() => {}),
+    [roleSrc]
+  );
+  const getRole = useCallback(() => roleSrc?.get() ?? null, [roleSrc]);
+  const protectedRole = useSyncExternalStore(subRole, getRole, getRole);
+  const readOnlyGuest =
+    runtime?.contentMode === 'e2ee' && protectedRole !== null && protectedRole !== 'write';
   const blocker =
     availability === 'upgrade-required'
       ? ('upgrade-required' as const)
-      : machineOnline === 'offline' && !isLocal
-        ? ('offline' as const)
-        : null;
+      : readOnlyGuest
+        ? ('read-only' as const)
+        : machineOnline === 'offline' && !isLocal
+          ? ('offline' as const)
+          : null;
+  const tunnelDisclosure = runtime?.contentMode === 'e2ee' && !isLocal && blocker === null;
   const scopedSessionId = instanceId ? `${session.id}:${instanceId}` : session.id;
   const prefScope: M.SimScope | null = runtime
     ? {
@@ -1275,7 +1316,15 @@ function PanelController(p: PanelProps) {
         sessionId: isAndroid ? `android:${scopedSessionId}` : scopedSessionId,
       }
     : null;
-  const cacheKey = `${platform}:${user?.id ?? ''}:${runtime?.workspaceId ?? ''}:${scopedSessionId}:${session.machineId}`;
+  const cacheScope: cache.DevicePreviewCacheScope = {
+    platform,
+    userId: user?.id ?? '',
+    workspaceId: runtime?.workspaceId ?? null,
+    sessionId: session.id,
+    ...(instanceId ? { instanceId } : {}),
+    machineId: session.machineId,
+  };
+  const cacheKey = cache.buildDevicePreviewCacheKey(cacheScope);
   const defaultQuality: shared.AndroidEmulatorQuality = isLocal ? 'clear' : 'balanced';
 
   const [initial] = useState(() => cache.readDevicePreviewSnapshot<Partial<PanelState>>(cacheKey));
@@ -1296,7 +1345,7 @@ function PanelController(p: PanelProps) {
     cmd: shared.IosSimulatorCommand,
     quality: shared.AndroidEmulatorQuality = defaultQuality
   ) => {
-    if (!runtime || !uid) return null;
+    if (!runtime || !uid || readOnlyGuest) return null;
     const base = { machineId: session.machineId, sessionId: session.id, requestedByUserId: uid };
     if (isAndroid) {
       if (cmd.action === 'exterior') return null;
@@ -1419,21 +1468,35 @@ function PanelController(p: PanelProps) {
       if (was === 'preparing' && st.status.phase !== 'preparing' && live)
         void refs.current.refreshCatalog();
     }
-    if (st.status.phase !== 'ready') cache.clearDevicePreviewFrame(cacheKey);
-  }, [cacheKey, live, operationId, st.status.phase]);
+    if (st.status.phase !== 'ready' || blocker === 'read-only')
+      cache.clearDevicePreviewFrame(cacheKey);
+  }, [blocker, cacheKey, live, operationId, st.status.phase]);
 
   useEffect(() => {
     const { catalog, status, viewerState, viewerDiagnostics, chosenUdid, turns, viewMode } = st;
-    cache.rememberDevicePreviewSnapshot(cacheKey, {
-      catalog,
-      status,
-      viewerState,
-      viewerDiagnostics,
-      chosenUdid,
-      turns,
-      viewMode,
-    });
-  }, [cacheKey, st]);
+    cache.rememberDevicePreviewSnapshot(
+      cacheKey,
+      {
+        catalog,
+        status,
+        viewerState,
+        viewerDiagnostics,
+        chosenUdid,
+        turns,
+        viewMode,
+      },
+      cacheScope
+    );
+  }, [
+    cacheKey,
+    cacheScope.instanceId,
+    cacheScope.machineId,
+    cacheScope.platform,
+    cacheScope.sessionId,
+    cacheScope.userId,
+    cacheScope.workspaceId,
+    st,
+  ]);
 
   const devices = st.catalog.phase === 'ready' ? st.catalog.devices : [];
   const selectedUdid = M.resolveIosSimulatorSelection(devices, {
@@ -1631,7 +1694,7 @@ function PanelController(p: PanelProps) {
 
   if (availability === 'hidden') return null;
 
-  const showing = st.status.phase === 'ready' && statusUdid === selectedUdid;
+  const showing = blocker === null && st.status.phase === 'ready' && statusUdid === selectedUdid;
   const refreshAll = () => {
     void refreshCatalog();
     if (autoAttachExisting) void refreshStatus();
@@ -1654,6 +1717,7 @@ function PanelController(p: PanelProps) {
       deviceExterior={deviceExterior}
       machineName={machineName}
       blocker={blocker}
+      tunnelDisclosure={tunnelDisclosure}
       selectedUdid={selectedUdid}
       cacheKey={cacheKey}
       active={active}

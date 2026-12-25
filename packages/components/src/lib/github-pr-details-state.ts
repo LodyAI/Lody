@@ -1,4 +1,4 @@
-import type { GitHubPullRequestDetails, PrStatus } from '@lody/shared';
+import type { GitHubPullRequestDetails, PrDisplayStatus, PrStatus } from '@lody/shared';
 
 /**
  * A PR counts as draft when GitHub reports it via the explicit `draft` flag or
@@ -23,12 +23,48 @@ export function derivePrStatusFromDetails(pullRequest: GitHubPullRequestDetails)
   return 'open';
 }
 
+/**
+ * Derive the UI display status from live GitHub PR details, surfacing active
+ * merge-queue membership as `'queued'` while keeping `derivePrStatusFromDetails`
+ * restricted to the 4 persisted `PrStatus` values.
+ */
+export function derivePrDisplayStatusFromDetails(
+  pullRequest: GitHubPullRequestDetails
+): PrDisplayStatus {
+  const status = derivePrStatusFromDetails(pullRequest);
+  return status === 'open' && pullRequest.mergeQueue?.inQueue ? 'queued' : status;
+}
+
 export function isPullRequestMergeabilityPending(
   pullRequest: GitHubPullRequestDetails | null | undefined
 ): boolean {
   if (!pullRequest) return false;
   if (pullRequest.merged || pullRequest.state === 'closed' || pullRequest.draft) return false;
   return pullRequest.mergeable === null || pullRequest.mergeableState === 'unknown';
+}
+
+export type MergeKind =
+  | 'ready'
+  | 'queued'
+  | 'auto-merge'
+  | 'conflict'
+  | 'checking'
+  | 'blocked'
+  | 'draft'
+  | 'merged'
+  | 'closed';
+
+export function resolveMergeKind(pr: GitHubPullRequestDetails): MergeKind {
+  if (pr.merged) return 'merged';
+  if (pr.state === 'closed') return 'closed';
+  if (isDraftPr(pr)) return 'draft';
+  if (pr.mergeQueue?.inQueue) return 'queued';
+  if (pr.autoMerge?.enabled) return 'auto-merge';
+  if (isPullRequestMergeabilityPending(pr)) return 'checking';
+  if (pr.mergeable === false || pr.mergeableState === 'dirty') return 'conflict';
+  if (pr.mergeableState === 'blocked') return 'blocked';
+  if (pr.mergeableState === 'behind') return pr.mergeQueue?.enabled ? 'ready' : 'blocked';
+  return 'ready';
 }
 
 export function isPullRequestReadyForReviewTransitionPending(

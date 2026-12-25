@@ -38,12 +38,14 @@ import {
   type WorkspaceMcpServerMeta,
 } from '@lody/shared';
 import { settingsActionIntentAtom, userAtom } from '@/atoms';
+import { useConfirmedForm } from '@/hooks/use-confirmed-form';
 import { useDialogExitSnapshot } from '@/hooks/use-dialog-exit-snapshot';
 import {
   useWorkspaceMcpCatalog,
   useWorkspaceMcpCatalogActions,
 } from '@/hooks/use-workspace-mcp-catalog';
 import { capturePostHogEvent } from '@/lib/posthog-analytics';
+import { runConfirmedAction } from '@/lib/run-confirmed-action';
 import { openExternalUrl } from '@/lib/native-browser';
 import { MCP_TRANSPORT_LABELS, McpTransportIcon } from '@/components/shared/mcp-transport';
 import { AlertDialog } from '@/ui/dialog';
@@ -53,15 +55,22 @@ import { Dialog } from '@/ui/dialog';
 import { Switch } from '@lody/ui/switch';
 import { colors } from '@lody/ui/tokens/colors.stylex';
 import { space, text } from '@lody/ui/tokens/scales.stylex';
-import { McpConnectionForm, type McpConnectionFormValue } from './mcp-connection-form';
-import { McpAuthenticationPanel } from './mcp-authentication-panel';
-import { LocalAction, MachineStack, OfficialMcpGallery } from './mcp-official-catalog';
 import {
+  McpConnectionForm,
+  type McpConnectionFormDraft,
+  type McpConnectionFormValue,
+} from './mcp-connection-form';
+import { McpAuthenticationPanel } from './mcp-authentication-panel';
+import { LocalAction, OfficialMcpGallery } from './mcp-official-catalog';
+import { McpAvailabilityDot, McpHereStatus, McpMachineDetail } from './mcp-machine-access';
+import {
+  deriveMcpAvailability,
   deriveMcpLocalState,
-  liveMachineState,
+  mcpRemoteSignInCommand,
   type McpLocalState,
   type McpMachineState,
 } from './mcp-row-state';
+import { lodyPresenceSyncStateAtom } from '@/atoms/presence';
 import { useLocalMcpProbes } from './use-local-mcp-probes';
 import { OfficialMcpIcon } from './mcp-official-icons';
 import { Tabs } from '@lody/ui/tabs';
@@ -120,6 +129,46 @@ const styles = stylex.create({
     cursor: 'default',
     opacity: 0.65,
   },
+  sharedScope: { display: 'block', marginTop: space[1] },
+  /** Which machine the page is reading, said once above the list. */
+  context: {
+    display: 'flex',
+    flexDirection: 'column',
+    gap: space[1],
+    paddingBlock: space[2],
+    paddingInline: space[3],
+    borderRadius: '10px',
+    backgroundColor: `color-mix(in oklab, transparent, ${colors.label} 4%)`,
+  },
+  contextHead: {
+    display: 'flex',
+    flexWrap: 'wrap',
+    alignItems: 'center',
+    columnGap: space[2],
+    rowGap: space[1],
+    minWidth: 0,
+  },
+  contextName: {
+    minWidth: 0,
+    overflow: 'hidden',
+    textOverflow: 'ellipsis',
+    whiteSpace: 'nowrap',
+    fontSize: text.bodySize,
+    fontWeight: 600,
+    color: colors.label,
+  },
+  contextPresence: {
+    display: 'inline-flex',
+    alignItems: 'center',
+    gap: space[1],
+    fontSize: text.footnoteSize,
+    color: colors.secondaryLabel,
+  },
+  contextNote: {
+    fontSize: text.footnoteSize,
+    lineHeight: 1.4,
+    color: colors.secondaryLabel,
+  },
   /** The word beside the switch is dropped on a narrow panel; the switch keeps its label. */
   defaultText: { display: { default: 'none', '@media (min-width: 640px)': 'inline' } },
 });
@@ -131,10 +180,17 @@ const MCP_ADD_DIALOG_WIDTH = '860px';
  * `pick` is the add dialog's tabs, whose Custom tab is a blank editor; `add`
  * configures an official service before it is saved; `edit` an existing entry.
  */
-type EditorState =
-  | { mode: 'pick'; tab: AddTab }
+type EditorState = (
+  | { mode: 'pick'; tab: AddTab; draftId: McpServerId }
   | { mode: 'add'; template: OfficialMcpTemplate; draft: WorkspaceMcpServerMeta }
-  | { mode: 'edit'; entry: WorkspaceMcpServerMeta };
+  | { mode: 'edit'; entry: WorkspaceMcpServerMeta }
+) & {
+  /** What the user typed before a save that failed. */
+  typed?: McpConnectionFormDraft;
+};
+
+const editorServerId = (state: EditorState): McpServerId =>
+  state.mode === 'edit' ? state.entry.id : state.mode === 'add' ? state.draft.id : state.draftId;
 
 export function McpSetting() {
   const { t, i18n } = useTranslation();
@@ -143,6 +199,7 @@ export function McpSetting() {
   const runtime = useAtomValue(activeWorkspaceRuntimeAtom);
   const localMachineId = useAtomValue(localMachineIdAtom);
   const onlineIds = useOnlineMachineIds();
+  const presenceSynced = useAtomValue(lodyPresenceSyncStateAtom) === 'synced';
   const inPane = useInSettingsPane();
   const { servers, synced } = useWorkspaceMcpCatalog();
   const { upsert, remove } = useWorkspaceMcpCatalogActions();
@@ -161,8 +218,9 @@ export function McpSetting() {
   const [error, setError] = useState<string>();
   const [defaultError, setDefaultError] = useState<string>();
   const [pendingRemoval, setPendingRemoval] = useState<WorkspaceMcpServerMeta | null>(null);
-  const [removing, setRemoving] = useState(false);
-  const draftId = useRef<McpServerId | undefined>(undefined);
+  const saveForm = useConfirmedForm();
+  const editorRef = useRef(editor);
+  editorRef.current = editor;
 
   /** The first entry made from each official template shows as that service. */
   const { cardEntries, officialByServerId } = useMemo(() => {
@@ -195,8 +253,12 @@ export function McpSetting() {
     () =>
       [...machines.values()]
         .filter((machine) => canManageMachine(machine))
-        .sort((left, right) => left.name.localeCompare(right.name)),
-    [canManageMachine, machines]
+        .sort(
+          (left, right) =>
+            Number(right.id === localMachineId) - Number(left.id === localMachineId) ||
+            left.name.localeCompare(right.name)
+        ),
+    [canManageMachine, localMachineId, machines]
   );
   const sortedMachines = useMemo(
     () =>
@@ -242,11 +304,21 @@ export function McpSetting() {
     () =>
       sortedMachines.map((machine) => ({
         id: machine.id,
-        label: machine.name || machine.id,
+        label:
+          machine.id === localMachineId
+            ? t('settings.mcp.machineTabLocal', { machine: machine.name || machine.id })
+            : machine.name || machine.id,
         online: onlineIds.has(machine.id),
       })),
-    [onlineIds, sortedMachines]
+    [localMachineId, onlineIds, sortedMachines, t]
   );
+  const selectedPresence: 'online' | 'offline' | 'unknown' = !selectedMachine
+    ? 'unknown'
+    : onlineIds.has(selectedMachine.id)
+      ? 'online'
+      : presenceSynced
+        ? 'offline'
+        : 'unknown';
   const viewingRemoteMachine = Boolean(
     selectedMachine && localMachineId && selectedMachine.id !== localMachineId
   );
@@ -265,10 +337,11 @@ export function McpSetting() {
   }, [runtime, localMachineId, user?.id]);
 
   const openEditor = (next: EditorState) => {
-    draftId.current = next.mode === 'pick' ? (crypto.randomUUID() as McpServerId) : undefined;
     setError(undefined);
     setEditor(next);
   };
+  const openAddDialog = (tab: AddTab = 'integrations') =>
+    openEditor({ mode: 'pick', tab, draftId: crypto.randomUUID() as McpServerId });
 
   const [actionIntent, setActionIntent] = useAtom(settingsActionIntentAtom);
   useEffect(() => {
@@ -280,7 +353,7 @@ export function McpSetting() {
     }
     if (act.create) {
       setActionIntent(null);
-      openEditor({ mode: 'pick', tab: 'integrations' });
+      openAddDialog('integrations');
       return;
     }
     if (act.serverId) {
@@ -291,7 +364,7 @@ export function McpSetting() {
     }
   });
 
-  const save = async (value: McpConnectionFormValue) => {
+  const save = async (value: McpConnectionFormValue, typed: McpConnectionFormDraft) => {
     const requestScope = scope.current;
     const duplicate = servers.find(
       (server) =>
@@ -303,15 +376,13 @@ export function McpSetting() {
       return;
     }
 
-    setSubmitting(true);
-    setError(undefined);
     const now = getServerNow();
     const createdEditor = editor && editor.mode !== 'edit' ? editor : null;
     const existing = editor?.mode === 'edit' ? editor.entry : undefined;
     const entry: WorkspaceMcpServerMeta = {
       id:
         existing?.id ??
-        (editor?.mode === 'add' ? editor.draft.id : draftId.current) ??
+        (editor ? editorServerId(editor) : undefined) ??
         (crypto.randomUUID() as McpServerId),
       name: value.name,
       transport: value.transport,
@@ -326,20 +397,25 @@ export function McpSetting() {
       updatedAt: now,
       ...(existing?.createdBy || user?.id ? { createdBy: existing?.createdBy ?? user?.id } : {}),
     };
-    try {
-      // Resolves on durability: the row exists, so switch the editor to edit
-      // mode immediately so a retry after a later failure updates this entry.
+    // Sign-in continues in this dialog, on the row this write creates.
+    const continuesToSignIn =
+      createdEditor?.mode === 'add' &&
+      createdEditor.template.authentication === 'oauth' &&
+      entry.connection?.authentication === 'local';
+    const wasDefault = existing ? scopedDefaults.isDefaultEnabled(entry.id) : false;
+    // Set once the row exists, so a retry after a later failure updates it.
+    let saved = false;
+    const write = async () => {
       await upsert(entry);
+      saved = true;
       if (requestScope !== scope.current) return;
-      if (createdEditor) setEditor({ mode: 'edit', entry });
       await scopedDefaults.syncMachineDefaultForServer(
         entry.id,
         value.enabledByDefault,
-        existing ? scopedDefaults.isDefaultEnabled(entry.id) : false
+        wasDefault
       );
       if (requestScope !== scope.current) return;
       if (value.localAuthentication) {
-        setEditor({ mode: 'edit', entry });
         if (!runtime || !localMachineId)
           throw new Error(t('settings.mcp.authentication.localRequired'));
         const result = await runtime.requestLocalMcpAuthentication(localMachineId, {
@@ -359,23 +435,52 @@ export function McpSetting() {
           enabled_by_default: value.enabledByDefault,
           has_description: Boolean(entry.description),
         });
-        if (
-          createdEditor.mode === 'add' &&
-          createdEditor.template.authentication === 'oauth' &&
-          entry.connection?.authentication === 'local'
-        ) {
-          setEditor({ mode: 'edit', entry });
-          return;
-        }
       }
-      setEditor(null);
-      if (entry.connection) void probes.check(entry);
-    } catch (cause) {
-      if (requestScope === scope.current)
+      if (entry.connection && !continuesToSignIn) void probes.check(entry);
+    };
+
+    setError(undefined);
+    if (continuesToSignIn) {
+      setSubmitting(true);
+      try {
+        await write();
+        // Closed while the write ran: the user left, so nothing reopens.
+        if (requestScope === scope.current && editorRef.current === editor)
+          setEditor({ mode: 'edit', entry });
+      } catch (cause) {
+        if (requestScope !== scope.current || editorRef.current !== editor) return;
+        if (saved) setEditor({ mode: 'edit', entry, typed });
         setError(cause instanceof Error ? cause.message : String(cause));
-    } finally {
-      if (requestScope === scope.current) setSubmitting(false);
+      } finally {
+        if (requestScope === scope.current) setSubmitting(false);
+      }
+      return;
     }
+    setEditor(null);
+    await saveForm(
+      async () => {
+        try {
+          await write();
+        } catch (cause) {
+          if (requestScope === scope.current) throw cause;
+        }
+      },
+      {
+        failureTitle: t('common.saveNamedFailed', { name: entry.name }),
+        reopen: (message) => {
+          if (!editor || editorRef.current || requestScope !== scope.current) return false;
+          setError(message);
+          setEditor(
+            saved
+              ? { mode: 'edit', entry, typed }
+              : editor.mode === 'pick'
+                ? { ...editor, tab: 'custom', typed }
+                : { ...editor, typed }
+          );
+          return true;
+        },
+      }
+    );
   };
 
   const toggleDefault = async (entry: WorkspaceMcpServerMeta, enabledByDefault: boolean) => {
@@ -388,17 +493,13 @@ export function McpSetting() {
     }
   };
 
-  const confirmRemoval = async () => {
+  const confirmRemoval = () => {
     if (!pendingRemoval) return;
-    setRemoving(true);
-    try {
-      await remove(pendingRemoval.id);
-    } catch (cause) {
-      console.error('Failed to remove MCP server', cause);
-    } finally {
-      setRemoving(false);
-      setPendingRemoval(null);
-    }
+    const server = pendingRemoval;
+    setPendingRemoval(null);
+    void runConfirmedAction(t, () => remove(server.id), {
+      failureTitle: t('common.removeNamedFailed', { name: server.name }),
+    });
   };
 
   const rowState = (entry: WorkspaceMcpServerMeta) => {
@@ -413,22 +514,63 @@ export function McpSetting() {
             ...(authentication ? { authentication } : {}),
             observed: observedOn(localMachineId),
           });
+    const now = getServerNow();
+    const signIn = mcpSignIn(entry, officialByServerId.get(entry.id));
     const machineStates = ownMachines.map((machine): McpMachineState => {
       const isLocal = machine.id === localMachineId;
-      const live = isLocal ? liveMachineState(local, authentication) : undefined;
       const observed = observedOn(machine.id);
-      const toolCount = live ? live.toolCount : observed?.toolCount;
-      const defaultEnabled = defaultIdsByOwnMachine.get(machine.id)?.has(entry.id) === true;
+      const state = deriveMcpAvailability({
+        online: onlineIds.has(machine.id) ? 'online' : presenceSynced ? 'offline' : 'unknown',
+        viewerOwnsMachine: true,
+        machine,
+        ...(observed ? { observed } : {}),
+        ...(isLocal && local.kind !== 'unavailable' ? { local } : {}),
+        ...(isLocal && authentication ? { authentication } : {}),
+        now,
+      });
+      const toolCount = isLocal && local.kind === 'ready' ? local.toolCount : observed?.toolCount;
+      const signInCommand = isLocal
+        ? undefined
+        : mcpRemoteSignInCommand({
+            machine,
+            serverId: entry.id,
+            workspaceId: runtime?.workspaceId,
+            transport: entry.connection?.transport,
+            signIn,
+          });
       return {
         id: machine.id,
-        name: machine.name,
-        state: live?.state ?? observed?.state ?? 'unknown',
+        name: machine.name || machine.id,
+        state,
         ...(toolCount !== undefined ? { toolCount } : {}),
+        ...(observed ? { observedAt: observed.observedAt } : {}),
         ...(isLocal ? { local: true } : {}),
-        defaultEnabled,
+        defaultEnabled: defaultIdsByOwnMachine.get(machine.id)?.has(entry.id) === true,
+        ...(machine.cliVersion ? { version: machine.cliVersion } : {}),
+        ...(signInCommand ? { signInCommand } : {}),
       };
     });
-    return { local, machines: machineStates };
+    // The machine the page is looking at, even one the viewer does not own:
+    // its state is then never claimed on the viewer's behalf.
+    const here: McpMachineState | undefined = selectedMachine
+      ? (machineStates.find((machine) => machine.id === selectedMachine.id) ?? {
+          id: selectedMachine.id,
+          name: selectedMachine.name || selectedMachine.id,
+          state: deriveMcpAvailability({
+            online: onlineIds.has(selectedMachine.id)
+              ? 'online'
+              : presenceSynced
+                ? 'offline'
+                : 'unknown',
+            viewerOwnsMachine: false,
+            machine: selectedMachine,
+            now,
+          }),
+          ...(selectedMachine.id === localMachineId ? { local: true } : {}),
+          ...(selectedMachine.cliVersion ? { version: selectedMachine.cliVersion } : {}),
+        })
+      : undefined;
+    return { local, machines: machineStates, here };
   };
 
   const addFromTemplate = (template: OfficialMcpTemplate) => {
@@ -448,13 +590,10 @@ export function McpSetting() {
     });
   };
 
+  const editorState = shownEditor?.mode === 'edit' ? rowState(shownEditor.entry) : undefined;
   const addLabel = t('settings.mcp.add');
   const addButton = (
-    <Button
-      size="small"
-      variant="secondary"
-      onClick={() => openEditor({ mode: 'pick', tab: 'integrations' })}
-    >
+    <Button size="small" variant="secondary" onClick={() => openAddDialog('integrations')}>
       <Plus {...stylex.props(catalog.icon)} />
       {addLabel}
     </Button>
@@ -505,6 +644,39 @@ export function McpSetting() {
         )
       ) : null}
 
+      {selectedMachine ? (
+        <div {...stylex.props(styles.context)} data-mcp-machine-context={selectedMachine.id}>
+          <span {...stylex.props(styles.contextHead)}>
+            <span {...stylex.props(styles.contextName)}>
+              {selectedMachine.name || selectedMachine.id}
+            </span>
+            {selectedMachine.id === localMachineId ? (
+              <Badge>{t('settings.mcp.access.thisMachine')}</Badge>
+            ) : null}
+            <span
+              {...stylex.props(styles.contextPresence)}
+              data-machine-presence={selectedPresence}
+            >
+              <McpAvailabilityDot
+                state={
+                  selectedPresence === 'online'
+                    ? 'available'
+                    : selectedPresence === 'offline'
+                      ? 'offline'
+                      : 'unchecked'
+                }
+              />
+              {t(`settings.mcp.machine.${selectedPresence}`)}
+            </span>
+          </span>
+          <span {...stylex.props(styles.contextNote)}>
+            {t('settings.mcp.machine.note', {
+              machine: selectedMachine.name || selectedMachine.id,
+            })}
+          </span>
+        </div>
+      ) : null}
+
       {selectedMachine && !scopedDefaults.canManage ? (
         <div {...stylex.props(styles.scopeNote, styles.scopeNoteWithAction)}>
           <span>
@@ -552,16 +724,15 @@ export function McpSetting() {
                     server={server}
                     {...(template ? { template } : {})}
                     {...rowState(server)}
+                    {...(localMachineId
+                      ? { localName: machines.get(localMachineId as MachineId)?.name }
+                      : {})}
                     defaultChecked={scopedDefaults.isDefaultEnabled(server.id)}
                     defaultDisabled={defaultSwitchDisabled}
                     {...(defaultMachineName ? { defaultMachineName } : {})}
                     hideLocalAction={viewingRemoteMachine}
                     onCheck={() => void probes.check(server)}
                     onEdit={() => openEditor({ mode: 'edit', entry: server })}
-                    onSelectMachine={(machineId) => {
-                      setDefaultError(undefined);
-                      setSelectedMachineIdState(machineId);
-                    }}
                     onToggleDefault={(enabled) => void toggleDefault(server, enabled)}
                     onRemove={() => setPendingRemoval(server)}
                   />
@@ -628,6 +799,10 @@ export function McpSetting() {
               ) : (
                 t('settings.mcp.dialogDescription')
               )}
+              {/* An existing entry says this inside its folded shared configuration. */}
+              {picker === 'integrations' || shownEditor?.mode === 'edit' ? null : (
+                <span {...stylex.props(styles.sharedScope)}>{t('settings.mcp.sharedScope')}</span>
+              )}
             </Dialog.Description>
           </Dialog.Header>
           {picker === 'integrations' ? (
@@ -641,11 +816,7 @@ export function McpSetting() {
             </div>
           ) : shownEditor ? (
             <McpConnectionForm
-              key={
-                shownEditor.mode === 'edit'
-                  ? shownEditor.entry.id
-                  : `new:${shownEditor.mode === 'add' ? shownEditor.template.id : ''}`
-              }
+              key={`${shownEditor.mode}:${editorServerId(shownEditor)}`}
               {...(shownEditor.mode === 'edit'
                 ? {
                     initialEntry: shownEditor.entry,
@@ -657,30 +828,47 @@ export function McpSetting() {
               {...(selectedMachine && machinePills.length > 1
                 ? { defaultMachineName: selectedMachine.name || selectedMachine.id }
                 : {})}
+              {...(shownEditor.typed ? { initialDraft: shownEditor.typed } : {})}
               defaultDisabled={defaultSwitchDisabled}
+              machineFirst={shownEditor.mode === 'edit'}
               {...(shownOfficial ? { official: shownOfficial } : {})}
               submitting={submitting}
               error={error}
               onSubmit={save}
               authentication={(dirty, transport) =>
                 shownEditor.mode === 'edit' ? (
-                  <McpAuthenticationPanel
-                    server={shownEditor.entry}
-                    httpControls={transport === 'http'}
-                    disabled={dirty || submitting || editor === null}
-                    onEnable={async (entry) => {
-                      if (!entry.connection) throw new Error('MCP connection is missing.');
-                      const next: WorkspaceMcpServerMeta = {
-                        ...entry,
-                        connection: { ...entry.connection, authentication: 'local' },
-                        updatedAt: getServerNow(),
-                      };
-                      await upsert(next);
-                      setEditor({ mode: 'edit', entry: next });
-                      return next;
-                    }}
-                    onConnected={(entry) => void probes.check(entry)}
-                    onStatus={(status) => probes.setAuthentication(shownEditor.entry, status)}
+                  <McpMachineDetail
+                    serverName={shownEditor.entry.name}
+                    current={editorState?.here}
+                    others={(editorState?.machines ?? []).filter(
+                      (machine) => machine.id !== editorState?.here?.id
+                    )}
+                    {...(mcpSignIn(shownEditor.entry, shownOfficial)
+                      ? { signIn: mcpSignIn(shownEditor.entry, shownOfficial) }
+                      : {})}
+                    localPanel={
+                      <McpAuthenticationPanel
+                        server={shownEditor.entry}
+                        {...(localMachineId && machines.get(localMachineId as MachineId)
+                          ? { machineName: machines.get(localMachineId as MachineId)?.name }
+                          : {})}
+                        httpControls={transport === 'http'}
+                        disabled={dirty || submitting || editor === null}
+                        onEnable={async (entry) => {
+                          if (!entry.connection) throw new Error('MCP connection is missing.');
+                          const next: WorkspaceMcpServerMeta = {
+                            ...entry,
+                            connection: { ...entry.connection, authentication: 'local' },
+                            updatedAt: getServerNow(),
+                          };
+                          await upsert(next);
+                          setEditor({ mode: 'edit', entry: next });
+                          return next;
+                        }}
+                        onConnected={(entry) => void probes.check(entry)}
+                        onStatus={(status) => probes.setAuthentication(shownEditor.entry, status)}
+                      />
+                    }
                   />
                 ) : shownOfficial?.authentication === 'token' ? null : (
                   <p {...stylex.props(catalog.blockHint)}>
@@ -702,7 +890,7 @@ export function McpSetting() {
       <AlertDialog.Root
         open={pendingRemoval !== null}
         onOpenChange={(open) => {
-          if (!open && !removing) setPendingRemoval(null);
+          if (!open) setPendingRemoval(null);
         }}
       >
         <AlertDialog.Content>
@@ -713,15 +901,8 @@ export function McpSetting() {
             </AlertDialog.Description>
           </AlertDialog.Header>
           <AlertDialog.Footer>
-            <AlertDialog.Cancel disabled={removing}>{t('common.cancel')}</AlertDialog.Cancel>
-            <Button
-              disabled={removing}
-              variant="destructive"
-              onClick={() => {
-                void confirmRemoval();
-              }}
-            >
-              {removing ? <Spinner size="small" /> : null}
+            <AlertDialog.Cancel>{t('common.cancel')}</AlertDialog.Cancel>
+            <Button variant="destructive" onClick={confirmRemoval}>
               {t('common.remove')}
             </Button>
           </AlertDialog.Footer>
@@ -729,6 +910,15 @@ export function McpSetting() {
       </AlertDialog.Root>
     </div>
   );
+}
+
+/** How an entry signs in on a machine, if it needs to at all. */
+function mcpSignIn(
+  server: WorkspaceMcpServerMeta,
+  template: OfficialMcpTemplate | undefined
+): 'oauth' | 'token' | undefined {
+  if (template) return template.authentication === 'none' ? undefined : template.authentication;
+  return server.connection?.authentication === 'local' ? 'oauth' : undefined;
 }
 
 /**
@@ -741,21 +931,24 @@ export function McpServerRow({
   server,
   template,
   local,
-  machines,
+  here,
   defaultChecked,
   defaultDisabled = false,
   defaultMachineName,
   hideLocalAction = false,
   onEdit,
   onCheck,
-  onSelectMachine,
   onToggleDefault,
   onRemove,
 }: {
   server: WorkspaceMcpServerMeta;
   template?: OfficialMcpTemplate;
   local: McpLocalState;
-  machines: McpMachineState[];
+  /** Every machine of the viewer's; the row shows only `here`. */
+  machines?: McpMachineState[];
+  /** This service on the machine the page is looking at. */
+  here?: McpMachineState;
+  localName?: string;
   /** Effective default state for the currently selected machine (falls back to `server.enabledByDefault`). */
   defaultChecked?: boolean;
   defaultDisabled?: boolean;
@@ -763,7 +956,6 @@ export function McpServerRow({
   hideLocalAction?: boolean;
   onEdit: () => void;
   onCheck: () => void;
-  onSelectMachine?: (machineId: MachineId) => void;
   onToggleDefault: (enabled: boolean) => void;
   onRemove: () => void;
 }) {
@@ -779,9 +971,7 @@ export function McpServerRow({
     ? t('settings.mcp.form.defaultEnabledForMachineHint', { machine: defaultMachineName })
     : t('settings.mcp.form.defaultEnabledHint');
   const description = describeMcpServer(server, i18n.language);
-  const signIn =
-    template?.authentication ??
-    (server.connection?.authentication === 'local' ? 'oauth' : undefined);
+  const signIn = mcpSignIn(server, template);
   return (
     <div {...stylex.props(catalog.row, surface.pressableLine)}>
       <button
@@ -814,18 +1004,19 @@ export function McpServerRow({
               <span {...stylex.props(catalog.truncate)}>{description}</span>
             </span>
           ) : null}
+          {here ? (
+            <McpHereStatus
+              machine={here}
+              {...(!here.local &&
+              signIn &&
+              (here.state === 'needs_sign_in' || here.state === 'expired')
+                ? { hint: t('settings.mcp.here.signInThere', { machine: here.name }) }
+                : {})}
+            />
+          ) : null}
         </span>
       </button>
       <div {...stylex.props(catalog.actions, styles.actions)}>
-        <MachineStack
-          machines={machines}
-          onSelectMachine={onSelectMachine}
-          command={
-            signIn === 'oauth' || signIn === 'token'
-              ? `lody mcp auth ${signIn === 'token' ? 'token' : 'login'} ${server.id}`
-              : undefined
-          }
-        />
         {hideLocalAction ? null : (
           <LocalAction
             local={local}

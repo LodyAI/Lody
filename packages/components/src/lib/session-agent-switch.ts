@@ -7,9 +7,15 @@ import {
   type AgentConfigMeta,
   type MachineViewMeta,
   type SessionAgentIdentity,
+  type SessionConversationConfig,
   type SessionMeta,
 } from '@lody/shared';
 import type { AgentSelection } from '@/components/shared/agent-selector';
+import {
+  EMPTY_ACP_SESSION_CONFIG_PREFERENCES,
+  type AcpSessionConfigPreferences,
+} from '@/lib/acp-session-config-selection';
+import { readAgentStartDefaults } from '@/lib/local-storage-cache';
 
 export type AgentLockMode = 'unlocked' | 'switch-only' | 'locked';
 
@@ -58,6 +64,69 @@ export type TurnSendAgentPlan =
       readonly switchesCommittedAgent: boolean;
       readonly onAccepted: () => void;
     };
+
+export type SessionSwitchConversationConfig = Pick<
+  SessionConversationConfig,
+  | 'sourceConfigKey'
+  | 'agentConfigId'
+  | 'cliType'
+  | 'agentType'
+  | 'modeId'
+  | 'modelId'
+  | 'configOptionValues'
+>;
+
+function hasSessionSwitchConversationConfig(
+  conversationConfig: SessionSwitchConversationConfig
+): boolean {
+  return (
+    conversationConfig.sourceConfigKey !== undefined ||
+    conversationConfig.agentConfigId !== undefined ||
+    conversationConfig.cliType !== undefined ||
+    conversationConfig.agentType !== undefined ||
+    conversationConfig.modeId !== undefined ||
+    conversationConfig.modelId !== undefined ||
+    conversationConfig.configOptionValues !== undefined
+  );
+}
+
+/**
+ * Derive Composer run-config preferences for the active handover target.
+ *
+ * Invariants:
+ * - Source-agent permissions never carry over across a staged switch or an
+ *   agent-identity mismatch: fall back to the target's own saved start defaults
+ *   (`readAgentStartDefaults`), never `conversationConfig`.
+ * - An empty conversation (`isEmptyConversation === true`) without turn/queue
+ *   config also seeds from the target's saved start defaults. While the session
+ *   document is still hydrating (`isEmptyConversation === false` with `{}`),
+ *   keep the matching path so start defaults are not injected prematurely.
+ * - `readAgentStartDefaults` runs lazily only on the fallback branch so active
+ *   streaming frames avoid repeated `localStorage` JSON/Zod parsing.
+ */
+export function resolveSessionAgentSwitchPreferences(args: {
+  readonly isSwitchingAgent: boolean;
+  readonly isEmptyConversation: boolean;
+  readonly activeTarget: SessionAgentTarget;
+  readonly conversationConfig: SessionSwitchConversationConfig;
+}): AcpSessionConfigPreferences {
+  const { isSwitchingAgent, isEmptyConversation, activeTarget, conversationConfig } = args;
+  const matchesActive =
+    !isSwitchingAgent &&
+    (!isEmptyConversation || hasSessionSwitchConversationConfig(conversationConfig)) &&
+    !isAgentIdentityDifferent({
+      base: activeTarget,
+      candidate: conversationConfig,
+    });
+  if (matchesActive) {
+    return {
+      modeId: conversationConfig.modeId,
+      modelId: conversationConfig.modelId,
+      configOptionValues: conversationConfig.configOptionValues,
+    };
+  }
+  return readAgentStartDefaults(activeTarget.agentConfig) ?? EMPTY_ACP_SESSION_CONFIG_PREFERENCES;
+}
 
 export function resolveRunConfigAgentLock(args: {
   readonly agentLockMode: AgentLockMode;

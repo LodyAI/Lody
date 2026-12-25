@@ -187,7 +187,9 @@ export function MentionMobilePanel({
     <div
       role="listbox"
       aria-orientation="vertical"
-      {...withClassName(stylex.props(mentionSurface.surface, styles.panel))}
+      {...withClassName(
+        stylex.props(mentionSurface.surface, mentionSurface.mobileEnter, styles.panel)
+      )}
       style={{
         position: isInModal ? 'absolute' : 'fixed',
         pointerEvents: 'auto',

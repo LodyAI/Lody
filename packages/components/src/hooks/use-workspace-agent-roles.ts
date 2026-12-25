@@ -1,6 +1,6 @@
 import { useWorkspaceClientPlugins } from '../plugins/client-host-provider';
 import { useCallback, useMemo, useSyncExternalStore } from 'react';
-import { useAtomValue } from 'jotai';
+import { atom, useAtomValue } from 'jotai';
 import { selectAtom } from 'jotai/utils';
 import {
   getAgentRoleTargets,
@@ -21,7 +21,7 @@ import { presumedOnlineMachineIdsAtom } from '@/atoms/presence';
 import { activeWorkspaceRuntimeAtom } from '@/atoms/runtime';
 import { useMachineFlockAgentConfigsForMachineIds } from '@/hooks/use-machine-flock-agent-configs';
 import { useVisibleMachineMetas } from '@/hooks/use-visible-machine-metas';
-import { useWorkspaceCatalog } from '@/hooks/use-workspace-catalog';
+import { useWorkspaceCatalogSelector } from '@/hooks/use-workspace-catalog';
 import { createAgentRoleCapabilityResolver } from '@/lib/composer-agent-roles';
 import { deleteWorkspaceAgentRole, writeWorkspaceAgentRole } from '@/lib/workspace-catalog-write';
 
@@ -42,6 +42,7 @@ export type WorkspaceAgentRolesSnapshot = {
  */
 const noPluginSubscription = () => () => {};
 const zero = () => 0;
+const EMPTY_ONLINE_MACHINE_IDS_ATOM = atom<ReadonlySet<MachineId>>(new Set<MachineId>());
 function useWorkflowInstallations() {
   const host = useWorkspaceClientPlugins();
   const revision = useSyncExternalStore(
@@ -55,7 +56,10 @@ function useWorkflowInstallations() {
   );
 }
 export function useWorkspaceAgentRoles(): WorkspaceAgentRolesSnapshot {
-  const { roles, synced } = useWorkspaceCatalog();
+  const { roles, synced } = useWorkspaceCatalogSelector(
+    (snapshot) => ({ roles: snapshot.roles, synced: snapshot.synced }),
+    (a, b) => a.roles === b.roles && a.synced === b.synced
+  );
   const currentUserId = useWorkspaceLocalAccountId();
   const installations = useWorkflowInstallations(),
     configs = useAtomValue(getAllAgentConfigAtom);
@@ -123,7 +127,8 @@ export type AgentRoleAvailabilityResolver = {
  * to another config.
  */
 export function useAgentRoleAvailability(
-  roles: readonly AgentRole[]
+  roles: readonly AgentRole[],
+  options?: { ignoreOfflineMachines?: boolean }
 ): AgentRoleAvailabilityResolver {
   const roleMachineIdsKey = useMemo(
     () =>
@@ -144,7 +149,12 @@ export function useAgentRoleAvailability(
   useMachineFlockAgentConfigsForMachineIds(roleMachineIds);
 
   const { machines } = useVisibleMachineMetas();
-  const onlineMachineIds = useAtomValue(presumedOnlineMachineIdsAtom);
+  const ignoreOfflineMachines = options?.ignoreOfflineMachines === true;
+  // Subscribe to a static atom when offline machines are allowed so presence
+  // heartbeats do not recompute Role availability for surfaces like schedules.
+  const onlineMachineIds = useAtomValue(
+    ignoreOfflineMachines ? EMPTY_ONLINE_MACHINE_IDS_ATOM : presumedOnlineMachineIdsAtom
+  );
   const agentConfigs = useAtomValue(getAllAgentConfigAtom);
   const runtime = useAtomValue(activeWorkspaceRuntimeAtom);
 
@@ -188,12 +198,12 @@ export function useAgentRoleAvailability(
           .map(([id]) => id)
       ),
       authorizedMachineIds: new Set(machines.keys()),
-      onlineMachineIds,
+      onlineMachineIds: ignoreOfflineMachines ? new Set(machines.keys()) : onlineMachineIds,
       agentConfigMachineIds,
       loadedAgentConfigMachineIds: new Set(loadedMachineIds),
       runConfigCapability: createAgentRoleCapabilityResolver(agentConfigs, machines),
     };
-  }, [agentConfigs, loadedMachineIds, machines, onlineMachineIds, workflow]);
+  }, [agentConfigs, ignoreOfflineMachines, loadedMachineIds, machines, onlineMachineIds, workflow]);
 
   const resolve = useCallback(
     (role: AgentRole) => resolveAgentRoleAvailability(role, context),

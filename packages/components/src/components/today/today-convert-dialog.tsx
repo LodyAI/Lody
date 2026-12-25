@@ -1,7 +1,7 @@
 import { useCallback, useContext, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import { useAtomValue, useStore } from 'jotai';
 import { useTranslation } from 'react-i18next';
-import type { SessionId } from '@lody/shared';
+import type { MachineId, SessionId, TodayImageRef } from '@lody/shared';
 import { userAtom } from '@/atoms';
 import { buildChatLandingSurfaceDraftKey } from '@/atoms/chat-landing-draft';
 import { chatLandingSessionStateAtomFamily } from '@/atoms/local-storage-cache';
@@ -19,6 +19,8 @@ import {
   TodayConvertDialogHeader,
 } from './today-convert-dialog-header';
 import { TodayMobileContext } from './outline.stylex';
+import { TodayConvertImages } from './today-convert-images';
+import type { TodayImageEnvironment } from './today-image-assets';
 
 export type TodayConvertDialogProps = {
   open: boolean;
@@ -30,10 +32,14 @@ export type TodayConvertDialogProps = {
    * the prompt is unedited.
    */
   promptWithAncestors?: string | null;
-  /** Called once `startSession` has accepted the first turn, before the dialog closes. */
+  /** Called once `startSession` has accepted the first turn, after the dialog closed. */
   onAccepted: (sessionId: SessionId) => void;
   onOpenChange: (open: boolean) => void;
   onPresented?: () => void;
+  /** The images the prompt links to (the node's and its subtree's), shown as thumbnails. */
+  images?: readonly TodayImageRef[];
+  /** Where those images are stored, to draw their thumbnails. */
+  imageEnv?: TodayImageEnvironment | null;
 };
 
 const SURFACE = 'today-convert' as const;
@@ -65,7 +71,8 @@ const styles = stylex.create({
  * selectors as a pill row and a footer with Cancel and Start task. The
  * landing runs on its own surface draft, so the page's draft is untouched,
  * and it releases that draft when it unmounts; each open starts from
- * `prompt`. Closing is refused while a send is in flight.
+ * `prompt`. Starting the task closes the dialog at once; the landing finishes
+ * the send on its own and reports a failure as a toast.
  */
 export function TodayConvertDialog({
   open,
@@ -74,6 +81,8 @@ export function TodayConvertDialog({
   onAccepted,
   onOpenChange,
   onPresented,
+  images = [],
+  imageEnv = null,
 }: TodayConvertDialogProps) {
   const { t } = useTranslation();
   const store = useStore();
@@ -84,8 +93,6 @@ export function TodayConvertDialog({
     user?.id ?? (runtime?.contentMode === 'e2ee' ? (runtime.accountId ?? undefined) : undefined);
   const workspaceSlug = runtime?.workspaceSlug ?? null;
 
-  const [pending, setPending] = useState(false);
-  const pendingRef = useRef(false);
   // Whether the landing is mounted, and whether this open still needs its seed.
   const [landingMounted, setLandingMounted] = useState(false);
   const [seedPending, setSeedPending] = useState(false);
@@ -119,8 +126,13 @@ export function TodayConvertDialog({
     setLandingMounted(true);
   }, [landingMounted, owner, seedPending, store, workspaceSlug]);
 
+  // The machine the landing would start the task on, and its switch.
+  const [machineId, setMachineId] = useState<MachineId | null>(null);
+  const machineControl = useRef<((machineId: MachineId) => void) | null>(null);
+
   const onAcceptedRef = useRef(onAccepted);
   onAcceptedRef.current = onAccepted;
+  const submittedRef = useRef<typeof onAccepted | null>(null);
   const onOpenChangeRef = useRef(onOpenChange);
   onOpenChangeRef.current = onOpenChange;
   const onPresentedRef = useRef(onPresented);
@@ -131,18 +143,17 @@ export function TodayConvertDialog({
       surface: SURFACE,
       submitLabel,
       onSessionAccepted: ({ sessionId }) => {
-        onAcceptedRef.current(sessionId);
+        submittedRef.current?.(sessionId);
+      },
+      // The host may open the dialog on another node before this send settles.
+      onSubmitStarted: () => {
+        submittedRef.current = onAcceptedRef.current;
         onOpenChangeRef.current(false);
       },
-      onPendingChange: (next) => {
-        pendingRef.current = next;
-        setPending(next);
-      },
-      // Cancel is disabled while a send is in flight; the guard repeats it.
-      onCancel: () => {
-        if (!pendingRef.current) onOpenChangeRef.current(false);
-      },
+      onCancel: () => onOpenChangeRef.current(false),
       onPresented: () => onPresentedRef.current?.(),
+      onMachineChange: setMachineId,
+      machineControl,
     }),
     [submitLabel]
   );
@@ -153,8 +164,6 @@ export function TodayConvertDialog({
         onOpenChange(true);
         return;
       }
-      // A send in flight must settle before the draft can be released.
-      if (pendingRef.current) return;
       // An Esc that ends an IME composition belongs to the input method.
       const event = details?.event;
       if (
@@ -176,12 +185,22 @@ export function TodayConvertDialog({
 
   const mobile = useContext(TodayMobileContext);
 
+  const imagesControl =
+    images.length > 0 ? (
+      <TodayConvertImages
+        images={images}
+        env={imageEnv}
+        machineId={machineId}
+        onUseMachine={(next) => machineControl.current?.(next)}
+      />
+    ) : null;
+
   const ancestorsControl =
     promptWithAncestors !== null ? (
       <label {...stylex.props(styles.ancestors)} data-testid="today-convert-ancestors">
         <Checkbox
           checked={ancestorsIncluded}
-          disabled={!ancestorsSwitchable || pending}
+          disabled={!ancestorsSwitchable}
           onCheckedChange={(checked) =>
             store.set(draftAtom, (previous) => ({
               ...previous,
@@ -204,7 +223,6 @@ export function TodayConvertDialog({
       <Drawer
         open={open}
         onOpenChange={(nextOpen) => {
-          if (!nextOpen && pendingRef.current) return;
           if (!nextOpen) setLandingMounted(false);
           onOpenChange(nextOpen);
         }}
@@ -221,7 +239,12 @@ export function TodayConvertDialog({
               embedding={{
                 ...embedding,
                 title: t('today.convertTitle', 'Convert to task'),
-                accessory: ancestorsControl,
+                accessory: (
+                  <>
+                    {ancestorsControl}
+                    {imagesControl}
+                  </>
+                ),
               }}
             />
           ) : null}
@@ -240,7 +263,6 @@ export function TodayConvertDialog({
     >
       <Dialog.Content
         width={TODAY_CONVERT_DIALOG_WIDTH}
-        closeButton={!pending}
         closeLabel={t('common.close', 'Close')}
         data-testid="today-convert-dialog"
       >
@@ -249,6 +271,7 @@ export function TodayConvertDialog({
           title={t('today.convertTitle', 'Convert to task')}
         />
         {ancestorsControl}
+        {imagesControl}
         {landingMounted && workspaceSlug ? (
           <ChatLanding workspaceSlug={workspaceSlug} embedding={embedding} />
         ) : null}

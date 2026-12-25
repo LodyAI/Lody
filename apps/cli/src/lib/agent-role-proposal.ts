@@ -7,8 +7,7 @@ import {
   applyAgentRoleProposal,
   getServerNow,
   getWorkspaceFlockDocId,
-  listWorkspaceAgentRoles,
-  readWorkspaceFlockRowsFromFlock,
+  readWorkspaceAgentRolesFromFlock,
   type AgentRoleProposalCommand,
   type AgentRoleProposalMeta,
   type SessionId,
@@ -93,7 +92,7 @@ export async function proposeAgentRole(args: {
       }
     }
     const handle = await manager.repo.openFlockDoc(docId);
-    const roles = listWorkspaceAgentRoles(readWorkspaceFlockRowsFromFlock(handle.flock));
+    const roles = readWorkspaceAgentRolesFromFlock(handle.flock);
     const existing =
       command.action === 'update' ? roles.find((role) => role.id === command.roleId) : undefined;
     if (command.action === 'create')

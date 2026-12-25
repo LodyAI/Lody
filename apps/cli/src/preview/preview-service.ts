@@ -34,7 +34,8 @@ type Deps = {
     localProjectId?: string;
   }) => Promise<{ allowed: boolean; message?: string }>;
   now?: () => number;
-  stopTargetProcess?: (t: S.PreviewTarget) => Promise<unknown>;
+  runtimeNonce?: string;
+  stopTargetProcess?: (t: S.PreviewTarget, sessionId?: S.SessionId) => Promise<unknown>;
 };
 type Fail = { code: S.PreviewErrorCode; message: string; retryable: boolean };
 type AccessOpts = {
@@ -174,10 +175,6 @@ async function probeLoopback(t: S.PreviewTarget): Promise<Fail | { connectionAdd
 export class PreviewService {
   private readonly tunnels = new Map<S.SessionId, QuickTunnelSession>();
   private readonly reports = new Map<S.SessionId, object>();
-  private readonly reported = new Map<
-    S.SessionId,
-    { target: S.PreviewTarget; ac: AbortController; done: Promise<unknown> }
-  >();
   private readonly ops = new Map<S.SessionId, Promise<unknown>>();
   private readonly writes = new Map<S.SessionId, Promise<unknown>>();
   private readonly cancelled = new Map<S.SessionId, AbortController>();
@@ -185,13 +182,13 @@ export class PreviewService {
   private readonly attempts: number[] = [];
   private readonly localProxy: LocalPreviewProxyManager;
   /** Remote-only admission nonce; restart invalidates retained RPCs. */
-  readonly controlAuthority = { runtimeNonce: randomUUID() } as const;
+  readonly controlAuthority: { readonly runtimeNonce: string };
   constructor(private readonly deps: Deps) {
+    this.controlAuthority = { runtimeNonce: deps.runtimeNonce ?? randomUUID() };
     this.localProxy = new LocalPreviewProxyManager({ logger: deps.logger, now: deps.now });
   }
   async reportCandidate(
-    req: S.PreviewCandidateReportRequest,
-    userId?: string
+    req: S.PreviewCandidateReportRequest
   ): Promise<S.PreviewCandidateReportResponse> {
     const sid = req.sessionId;
     const base = { type: 'session/preview-candidate-report_response' as const, sessionId: sid };
@@ -219,45 +216,50 @@ export class PreviewService {
       };
       await this.patch(sid, { cand: candidate }, cur);
       if (f) return bad(base, f, { candidate });
-      const { remotePreview, runtimeBaseUrl } = this.deps;
-      const can =
-        cur() && userId && remotePreview && runtimeBaseUrl && !isFail(meta) && !isFail(norm);
-      if (can && !(await this.checkAccess(sid, userId, meta)) && cur())
-        this.startReported(req, norm, userId);
       return { ...base, success: true, candidate };
     } finally {
       if (cur()) this.reports.delete(sid);
     }
   }
-  private startReported(
-    req: S.PreviewCandidateReportRequest,
-    target: S.PreviewTarget,
-    uid: string
-  ) {
-    const sid = req.sessionId;
-    const prev = this.reported.get(sid);
-    if (prev && !prev.ac.signal.aborted && sameOrigin(prev.target, target)) return;
-    prev?.ac.abort(new Error('Replaced'));
-    if (prev) this.tunnels.get(sid)?.cancel('replaced');
-    const ac = new AbortController();
-    const done = this.serialize(sid, async () => {
-      ac.signal.throwIfAborted();
-      const m = await this.getMeta(sid);
-      ac.signal.throwIfAborted();
-      if (isFail(m) || m.cand?.status !== 'available' || !sameOrigin(m.cand.target, target)) return;
-      const cr = {
-        ...req,
-        type: 'session/preview-create' as const,
-        requestedByUserId: uid,
-        target,
+  private async validateCreateRequest(
+    req: S.SessionPreviewCreateRequest,
+    opts?: AccessOpts
+  ): Promise<
+    | { ok: true; meta: Awaited<ReturnType<PreviewService['getMeta']>>; target: S.PreviewTarget }
+    | { ok: false; response: S.SessionPreviewCreateResponse }
+  > {
+    const { sessionId: sid, requestedByUserId: uid, approval: app } = req;
+    const base = { type: 'session/preview-create_response' as const, sessionId: sid };
+    if (this.badScope(req))
+      return { ok: false, response: bad(base, fail('session_mismatch', SCOPE)) };
+    const now = this.now();
+    const rej = (f: Fail, t?: S.PreviewTarget): S.SessionPreviewCreateResponse =>
+      bad(base, f, { connection: failConn('create', f, now, undefined, t) });
+    const meta = await this.getMeta(sid, req, opts);
+    if (isFail(meta)) return { ok: false, response: rej(meta) };
+    if (
+      !app ||
+      app.confirmedByUserId !== uid ||
+      app.confirmedAt < now - 300_000 ||
+      app.confirmedAt > now + 60_000
+    )
+      return {
+        ok: false,
+        response: rej(fail('user_confirmation_required', 'Confirmation required.'), req.target),
       };
-      await this.createExclusive(cr, ac.signal, 'agent-report');
-    });
-    const entry = { target, ac, done };
-    this.reported.set(sid, entry);
-    void done
-      .catch((e) => !ac.signal.aborted && this.deps.logger.error('Failed to prepare preview', e))
-      .finally(() => this.reported.get(sid) === entry && this.reported.delete(sid));
+    const target = normalizeTarget(req.target);
+    if (isFail(target)) return { ok: false, response: rej(target, req.target) };
+    const ok = normalizeTarget(app.target);
+    if (
+      isFail(ok) ||
+      S.classifyBrowserHostname(target.host) !== app.targetClass ||
+      !sameOrigin(ok, target)
+    )
+      return {
+        ok: false,
+        response: rej(fail('target_changed', 'Approved target origin mismatch.'), target),
+      };
+    return { ok: true, meta, target };
   }
   async createPreview(
     req: S.SessionPreviewCreateRequest,
@@ -265,58 +267,33 @@ export class PreviewService {
   ): Promise<S.SessionPreviewCreateResponse> {
     const sid = req.sessionId;
     const base = { type: 'session/preview-create_response' as const, sessionId: sid };
-    const rep = this.reported.get(sid);
-    if (rep) {
-      await rep.done.catch(() => {});
-      if (rep.ac.signal.aborted)
-        return bad(base, fail('preview_already_active', 'Preparation cancelled.'));
-    }
+    const pre = await this.validateCreateRequest(req, opts);
+    if (!pre.ok) return pre.response;
     if (this.ops.has(sid))
       return bad(base, fail('preview_already_active', 'Operation in progress.'));
     const ac = new AbortController();
     this.cancelled.set(sid, ac);
     const run = async () =>
       withLegacyPreviewToken(
-        await this.createExclusive(req, ac.signal, 'user', opts),
+        await this.createExclusive(req, ac.signal, opts),
         opts?.includeLegacyToken
       );
     return this.serialize(sid, run).finally(() => this.cancelled.delete(sid));
   }
   private async createExclusive(
-    req: Omit<S.SessionPreviewCreateRequest, 'approval'> & {
-      approval?: S.SessionPreviewCreateRequest['approval'];
-    },
+    req: S.SessionPreviewCreateRequest,
     sig: AbortSignal,
-    src: 'user' | 'agent-report',
     opts?: AccessOpts
   ): Promise<S.SessionPreviewCreateResponse> {
-    const { sessionId: sid, requestedByUserId: uid, approval: app } = req;
+    const { sessionId: sid, requestedByUserId: uid } = req;
     const base = { type: 'session/preview-create_response' as const, sessionId: sid };
-    if (this.badScope(req)) return bad(base, fail('session_mismatch', SCOPE));
+    const validated = await this.validateCreateRequest(req, opts);
+    if (!validated.ok) return validated.response;
     const now = this.now();
     const rej = (f: Fail, t?: S.PreviewTarget) =>
       bad(base, f, { connection: failConn('create', f, now, undefined, t) });
-    const meta = await this.getMeta(sid, req, opts);
+    const { meta, target } = validated;
     if (isFail(meta)) return rej(meta);
-    if (
-      src === 'user' &&
-      (!app ||
-        app.confirmedByUserId !== uid ||
-        app.confirmedAt < now - 300_000 ||
-        app.confirmedAt > now + 60_000)
-    )
-      return rej(fail('user_confirmation_required', 'Confirmation required.'), req.target);
-    const target = normalizeTarget(req.target);
-    if (isFail(target)) return rej(target, req.target);
-    if (src === 'user' && app) {
-      const ok = normalizeTarget(app.target);
-      if (
-        isFail(ok) ||
-        S.classifyBrowserHostname(target.host) !== app.targetClass ||
-        !sameOrigin(ok, target)
-      )
-        return rej(fail('target_changed', 'Approved target origin mismatch.'), target);
-    }
     sig.throwIfAborted();
     const probe = await probeLoopback(target);
     sig.throwIfAborted();
@@ -396,7 +373,7 @@ export class PreviewService {
       });
       const msg = `Preview tunnel failed: ${formatErrorMessage(err)}`;
       logger.warn(
-        `[${sid}] ${msg} (source=${src} target=${target.protocol}://${target.host}:${target.port})`
+        `[${sid}] ${msg} (source=${req.approval.source} target=${target.protocol}://${target.host}:${target.port})`
       );
       return failC(fail('tunnel_creation_failed', msg, true));
     }
@@ -479,7 +456,7 @@ export class PreviewService {
   }
   async closeAllActiveTunnelsForCleanup(reason: string) {
     this.reports.clear();
-    const ids = new Set([...this.tunnels.keys(), ...this.ops.keys(), ...this.reported.keys()]);
+    const ids = new Set([...this.tunnels.keys(), ...this.ops.keys()]);
     const ps = [...ids].map((id) => this.closeSessionPreviewForCleanup(id, reason));
     await settleAll([...ps, this.localProxy.closeAll(reason)], 'Preview shutdown failed');
   }
@@ -514,7 +491,7 @@ export class PreviewService {
         else if (norm) {
           const stop = this.deps.stopTargetProcess;
           const p = stop
-            ? stop(norm)
+            ? stop(norm, sid)
             : stopPreviewTargetProcess(norm, { logger: this.deps.logger });
           await p.catch((e) => (stopErr = formatErrorMessage(e)));
         }
@@ -597,7 +574,6 @@ export class PreviewService {
   }
   private cancelWork(sid: S.SessionId, msg: string, reason: PreviewCloseReason) {
     this.reports.delete(sid);
-    this.reported.get(sid)?.ac.abort(new Error(msg));
     this.cancelled.get(sid)?.abort(new Error(msg));
     this.tunnels.get(sid)?.cancel(reason);
   }

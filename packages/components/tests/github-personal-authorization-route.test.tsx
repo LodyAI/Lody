@@ -30,11 +30,14 @@ vi.mock('@tanstack/react-router', () => ({
 }));
 vi.mock('jotai', async (original) => ({
   ...(await original<typeof import('jotai')>()),
+  useAtomValue: (key: string) => state.atoms.get(key) ?? false,
   useSetAtom: (key: string) => (value: unknown) => {
     state.atoms.set(key, value);
   },
 }));
 vi.mock('../src/atoms', () => ({
+  botModeFeatureEnabledAtom: 'bot-mode-enabled',
+  lodyAgentFeatureEnabledAtom: 'lody-agent-enabled',
   settingsPluginTargetAtom: 'plugin',
   settingsActiveTabAtom: 'tab',
   settingsDialogOpenAtom: 'open',

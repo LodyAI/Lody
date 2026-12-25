@@ -1,5 +1,6 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import type { CodeCollabAllChangesScope, SessionId } from '@lody/shared';
+import type { SessionFileMessageCode } from '@/lib/session-file-messages';
 import { sessionFileProviderDiffResultToFileDiffData } from '@/lib/session-file-provider-diff';
 import type { SessionFileProvider } from '@/lib/session-file-provider';
 import type { FileDiffData } from './session-conversation-diff-types';
@@ -44,6 +45,7 @@ export function useSessionAllChangesDiffData({
   enabled = true,
   scope = 'branch',
   refreshToken = 0,
+  refreshTrigger = null,
   viewport,
 }: {
   sessionId: SessionId;
@@ -55,6 +57,7 @@ export function useSessionAllChangesDiffData({
   enabled?: boolean;
   scope?: CodeCollabAllChangesScope;
   refreshToken?: number;
+  refreshTrigger?: string | number | null;
   viewport?: Omit<Parameters<typeof useDiffViewport>[0], 'active' | 'paths'>;
 }): {
   cacheKey: string | null;
@@ -67,9 +70,14 @@ export function useSessionAllChangesDiffData({
   base: string | null;
   unavailableScopeReason: 'not_a_git_worktree' | 'no_commits' | null;
   unavailableMessage: string | null;
+  unavailableMessageCode: SessionFileMessageCode | null;
   viewport: ReturnType<typeof useDiffViewport>;
   reload: () => void;
   refreshing: boolean;
+  hasMore: boolean;
+  loadingMore: boolean;
+  coverage: 'partial' | 'complete' | 'limited';
+  loadMore: () => void;
 } {
   const normalizedInputPaths = useMemo(
     () => Array.from(new Set(filePaths.filter(Boolean))).toSorted((a, b) => a.localeCompare(b)),
@@ -82,13 +90,37 @@ export function useSessionAllChangesDiffData({
 
   const [reloadSeq, setReloadSeq] = useState(0);
   const [providerChangeSeq, setProviderChangeSeq] = useState(0);
+  const [loadMoreLoading, setLoadMoreLoading] = useState(false);
+  const selfUpdatingProviderRef = useRef(false);
+  const loadMoreControllerRef = useRef<AbortController | null>(null);
+  const refreshTriggerRef = useRef<string | number | null>(refreshTrigger);
   const reload = useCallback(() => setReloadSeq((value) => value + 1), []);
   useEffect(() => {
     if (!enabled || !fileProvider?.subscribeChangedFiles) return undefined;
     return fileProvider.subscribeChangedFiles(() => {
+      if (selfUpdatingProviderRef.current) return;
       setProviderChangeSeq((value) => value + 1);
     });
   }, [enabled, fileProvider]);
+  useEffect(() => {
+    if (refreshTriggerRef.current === refreshTrigger) return;
+    refreshTriggerRef.current = refreshTrigger;
+    if (!enabled || !fileProvider?.supportsV3DiffList) return;
+    reload();
+  }, [enabled, fileProvider?.supportsV3DiffList, refreshTrigger, reload]);
+  useEffect(() => {
+    if (!enabled || !fileProvider?.supportsV3DiffList) return undefined;
+    const handleVisibilityOrFocus = () => {
+      if (typeof document !== 'undefined' && document.visibilityState === 'hidden') return;
+      reload();
+    };
+    window.addEventListener('focus', handleVisibilityOrFocus);
+    document.addEventListener('visibilitychange', handleVisibilityOrFocus);
+    return () => {
+      window.removeEventListener('focus', handleVisibilityOrFocus);
+      document.removeEventListener('visibilitychange', handleVisibilityOrFocus);
+    };
+  }, [enabled, fileProvider?.supportsV3DiffList, reload]);
   const [batch, setBatch] = useState<{
     reloadSeq: number;
     refreshToken: number;
@@ -102,6 +134,7 @@ export function useSessionAllChangesDiffData({
     base: string | null;
     unavailableScopeReason: 'not_a_git_worktree' | 'no_commits' | null;
     unavailableMessage: string | null;
+    unavailableMessageCode: SessionFileMessageCode | null;
   } | null>(null);
   const currentBatch =
     batch !== null && batch.provider === fileProvider && batch.scope === scope ? batch : null;
@@ -116,11 +149,12 @@ export function useSessionAllChangesDiffData({
     scrollContainer: viewport?.scrollContainer ?? null,
     isPathOpen: viewport?.isPathOpen,
   });
+  const viewportLoadPaths = viewport ? batchViewport.loadPaths : loadFilePaths;
   const deferredData = useSessionConversationDiffData({
     sessionId,
     mode: 'base',
     filePaths: currentBatch?.deferred ?? EMPTY_PATHS,
-    loadFilePaths: viewport ? batchViewport.loadPaths : loadFilePaths,
+    loadFilePaths: viewportLoadPaths,
     priorityFilePath: focusPath,
     fileProvider,
     fileProviderPending,
@@ -128,6 +162,7 @@ export function useSessionAllChangesDiffData({
     allChangesScope: scope,
     enabled: enabled && currentBatch !== null && currentBatch.deferred.length > 0,
   });
+
   const resolvedByPath = useMemo(
     () =>
       currentBatch === null
@@ -173,6 +208,7 @@ export function useSessionAllChangesDiffData({
         base?: string | null;
         unavailableScopeReason?: 'not_a_git_worktree' | 'no_commits' | null;
         unavailableMessage?: string | null;
+        unavailableMessageCode?: SessionFileMessageCode | null;
       } = {}
     ): void => {
       if (!cancelled)
@@ -189,15 +225,24 @@ export function useSessionAllChangesDiffData({
           base: extra.base ?? null,
           unavailableScopeReason: extra.unavailableScopeReason ?? null,
           unavailableMessage: extra.unavailableMessage ?? null,
+          unavailableMessageCode: extra.unavailableMessageCode ?? null,
         });
     };
 
     const run = async (): Promise<void> => {
       const focus = focusPathRef.current ?? undefined;
       const requestScope = scope === 'branch' ? undefined : scope;
-      let result = await (controller
-        ? getAllChangesDiff(focus, requestScope, controller.signal)
-        : getAllChangesDiff(focus, requestScope));
+      const callGetAllChanges = async () => {
+        selfUpdatingProviderRef.current = true;
+        try {
+          return await (controller
+            ? getAllChangesDiff(focus, requestScope, controller.signal)
+            : getAllChangesDiff(focus, requestScope));
+        } finally {
+          selfUpdatingProviderRef.current = false;
+        }
+      };
+      let result = await callGetAllChanges();
       if (
         !cancelled &&
         result.status === 'unavailable' &&
@@ -205,9 +250,7 @@ export function useSessionAllChangesDiffData({
       ) {
         await delay(RETRY_DELAY_MS);
         if (cancelled) return;
-        result = await (controller
-          ? getAllChangesDiff(focus, requestScope, controller.signal)
-          : getAllChangesDiff(focus, requestScope));
+        result = await callGetAllChanges();
       }
       if (cancelled) return;
 
@@ -216,6 +259,7 @@ export function useSessionAllChangesDiffData({
           publish({}, [], {
             unavailableScopeReason: result.scopeReason ?? null,
             unavailableMessage: result.message ?? null,
+            unavailableMessageCode: result.messageCode ?? null,
           });
           return;
         }
@@ -226,10 +270,14 @@ export function useSessionAllChangesDiffData({
             status: 'unavailable',
             path,
             reason: result.reason,
+            ...(result.messageCode === undefined ? {} : { messageCode: result.messageCode }),
             ...(result.message === undefined ? {} : { message: result.message }),
           });
         }
-        publish(next, [], { unavailableMessage: result.message ?? null });
+        publish(next, [], {
+          unavailableMessage: result.message ?? null,
+          unavailableMessageCode: result.messageCode ?? null,
+        });
         return;
       }
 
@@ -311,6 +359,102 @@ export function useSessionAllChangesDiffData({
     unavailableMessage === null &&
     (currentBatch.unavailableScopeReason ?? null) === null;
 
+  useEffect(
+    () => () => {
+      loadMoreControllerRef.current?.abort();
+    },
+    [enabled, fileProvider, scope]
+  );
+
+  const loadMore = useCallback(() => {
+    if (!enabled || !fileProvider?.loadMoreAllChangesDiff) return;
+    loadMoreControllerRef.current?.abort();
+    const controller = new AbortController();
+    loadMoreControllerRef.current = controller;
+    setLoadMoreLoading(true);
+    const requestScope = scope === 'branch' ? undefined : scope;
+    void (async () => {
+      selfUpdatingProviderRef.current = true;
+      let result;
+      try {
+        result = await fileProvider.loadMoreAllChangesDiff!(requestScope, controller.signal);
+      } finally {
+        selfUpdatingProviderRef.current = false;
+      }
+      if (controller.signal.aborted) return;
+      setLoadMoreLoading(false);
+      if (result.status !== 'ready') {
+        if (result.reason === 'permission-denied') {
+          setBatch((previous) =>
+            previous?.provider === fileProvider && previous.scope === scope
+              ? {
+                  ...previous,
+                  inline: {},
+                  deferred: [],
+                  entryPaths: [],
+                  unavailableMessage: result.message ?? result.reason,
+                  unavailableMessageCode: result.messageCode ?? null,
+                }
+              : previous
+          );
+        }
+        return;
+      }
+      const previous = previousResults.current;
+      const reusable = (path: string, contentKey?: string): FileDiffData | undefined => {
+        const data =
+          previous.fileProvider === fileProvider && previous.scope === scope
+            ? previous.resolvedByPath[path]
+            : undefined;
+        return contentKey && data && 'contentKey' in data && data.contentKey === contentKey
+          ? data
+          : undefined;
+      };
+      const deferredPaths: string[] = [];
+      const next: Record<string, FileDiffData> = {};
+      for (const entry of result.entries) {
+        if (entry.diff.status === 'deferred') {
+          const data = reusable(entry.path, entry.diff.contentKey);
+          if (data) next[entry.path] = data;
+          else deferredPaths.push(entry.path);
+          continue;
+        }
+        next[entry.path] =
+          reusable(entry.path, 'contentKey' in entry.diff ? entry.diff.contentKey : undefined) ??
+          sessionFileProviderDiffResultToFileDiffData(entry.diff);
+      }
+      setBatch({
+        provider: fileProvider,
+        reloadSeq,
+        refreshToken,
+        providerChangeSeq,
+        pathsKey: normalizedPathsKey,
+        scope,
+        inline: next,
+        deferred: deferredPaths,
+        entryPaths: [...Object.keys(next), ...deferredPaths],
+        base: result.base ?? null,
+        unavailableScopeReason: null,
+        unavailableMessage: null,
+        unavailableMessageCode: null,
+      });
+    })().catch(() => {
+      if (!controller.signal.aborted) {
+        setLoadMoreLoading(false);
+      }
+    });
+  }, [
+    enabled,
+    fileProvider,
+    normalizedPathsKey,
+    providerChangeSeq,
+    refreshToken,
+    reloadSeq,
+    scope,
+  ]);
+
+  const pagingState = fileProvider?.getAllChangesPagingState?.(scope) ?? null;
+
   return {
     cacheKey: null,
     normalizedPaths,
@@ -322,6 +466,7 @@ export function useSessionAllChangesDiffData({
     base: currentBatch?.base ?? null,
     unavailableScopeReason: currentBatch?.unavailableScopeReason ?? null,
     unavailableMessage,
+    unavailableMessageCode: currentBatch?.unavailableMessageCode ?? null,
     viewport: batchViewport,
     reload,
     refreshing:
@@ -331,5 +476,9 @@ export function useSessionAllChangesDiffData({
         currentBatch.refreshToken !== refreshToken ||
         currentBatch.providerChangeSeq !== providerChangeSeq ||
         currentBatch.pathsKey !== normalizedPathsKey),
+    hasMore: pagingState?.hasMore ?? false,
+    loadingMore: loadMoreLoading || (pagingState?.loadingMore ?? false),
+    coverage: pagingState?.coverage ?? (currentBatch ? 'complete' : 'partial'),
+    loadMore,
   };
 }

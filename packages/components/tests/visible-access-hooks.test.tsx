@@ -39,7 +39,11 @@ const machineFlockMocks = vi.hoisted(() => {
 });
 const sharedMachineProjectIndexProbeRender = vi.fn();
 const catalogMocks = vi.hoisted(() => ({ roles: [] as unknown[], synced: false }));
-vi.mock('../src/hooks/use-workspace-catalog', () => ({ useWorkspaceCatalog: () => catalogMocks }));
+vi.mock('../src/hooks/use-workspace-catalog', () => ({
+  useWorkspaceCatalog: () => catalogMocks,
+  useWorkspaceCatalogSelector: <T,>(selector: (snapshot: typeof catalogMocks) => T) =>
+    selector(catalogMocks),
+}));
 
 vi.mock('../src/hooks/use-authenticated-convex', () => ({
   useAuthenticatedConvex: () => ({ isAuthenticated: true, isLoading: false }),
@@ -87,6 +91,7 @@ import { PlatformContext } from '@lody/platform/react';
 import type { PlatformProvider } from '@lody/platform';
 import {
   notifyE2eeLedgerChanged,
+  notifyE2eeMachineSharingChanged,
   subscribeE2eeLedgerChanges,
 } from '../src/providers/e2ee-runtime-notifications';
 import { ENCRYPTED_SHARED_MACHINE_REFRESH_MS } from '../src/lib/encrypted-shared-machines';
@@ -930,9 +935,18 @@ describe('encrypted shared machine visibility', () => {
   let reads: string[];
   // A machine whose policy read waits here until the test releases it.
   let held: Map<string, Promise<void>>;
-  let snapshot: { machines: string[]; projects: string[]; managed?: string[] } | undefined;
+  let snapshot:
+    | {
+        machines: string[];
+        projects: string[];
+        managed?: string[];
+        ownShared?: boolean;
+      }
+    | undefined;
 
   let renderTree: (node: ReactNode) => Promise<void>;
+  const privateDirectory = vi.fn(async (_workspace: string) => ({ member, sessions: [] }));
+  const privateRole = vi.fn<(workspace: string, session: string) => Promise<'owner' | 'reader'>>();
   const consumer: Record<string, string[]> = {};
   function Consumer({ name, enabled }: { name: string; enabled: boolean }) {
     const index = useVisibleMachineMetas({ includeMachineFlock: false, enabled });
@@ -949,6 +963,7 @@ describe('encrypted shared machine visibility', () => {
         machines: [...machines.machines.keys()].sort(),
         projects: [...projects.projects.keys()].sort(),
         managed: [...withoutEncryptedSharedMachines(machines.machines, machines).keys()].sort(),
+        ownShared: machines.accessByMachineId.get('own-machine' as MachineId)?.sharedWithTeam,
       };
     }, [machines, projects]);
     return null;
@@ -1022,6 +1037,8 @@ describe('encrypted shared machine visibility', () => {
       e2eeWorkspaces: {
         ...TEST_CLOUD_PLATFORM.e2eeWorkspaces,
         runtime: {
+          privateRole,
+          privateDirectory,
           readMachineSharing: async (id: string, machineId: string) => {
             // Reads for another workspace are recorded apart and never share its views.
             reads.push(id === workspaceId ? machineId : `${id}/${machineId}`);
@@ -1063,8 +1080,30 @@ describe('encrypted shared machine visibility', () => {
         'shared-machine:shared-project',
       ],
     });
-    // Own machines are never read through the sharing port.
-    expect(reads.sort()).toEqual(['failing-machine', 'private-machine', 'shared-machine']);
+    // Own machines are read for their verified sharing badge, while staying out of sharedProjectIdsByMachineId.
+    expect(reads.sort()).toEqual([
+      'failing-machine',
+      'own-machine',
+      'private-machine',
+      'shared-machine',
+    ]);
+    expect(snapshot?.ownShared).toBe(false);
+  });
+
+  it('reflects verified sharedWithTeam state for an owned machine and refreshes on sharing save', async () => {
+    views.set('own-machine', view('own-machine', { canManage: true, sharedWithTeam: true }));
+    await act(async () => notifyE2eeMachineSharingChanged(member, workspaceId));
+    expect(snapshot?.ownShared).toBe(true);
+    expect(snapshot?.managed).toEqual(['own-machine']);
+    expect(snapshot?.projects).toEqual([
+      'own-machine:private-project',
+      'own-machine:shared-project',
+      'shared-machine:shared-project',
+    ]);
+
+    views.set('own-machine', view('own-machine', { canManage: true, sharedWithTeam: false }));
+    await act(async () => notifyE2eeMachineSharingChanged(member, workspaceId));
+    expect(snapshot?.ownShared).toBe(false);
   });
 
   it('hides encrypted history on an unshared machine by default without adding execution access', async () => {
@@ -1228,6 +1267,54 @@ describe('encrypted shared machine visibility', () => {
       expect(container.querySelector('article')?.textContent).toBe(parent.id);
     }
   );
+
+  it('keeps a private chat editable through offline refresh and retries without a sidebar', async () => {
+    privateRole.mockResolvedValue('owner');
+    privateDirectory.mockClear().mockRejectedValueOnce(new Error('offline'));
+    await renderTree(
+      <SessionHistoryAccessBoundary sessionId={'ps1_private-draft' as SessionId}>
+        <input aria-label="Execution composer" />
+      </SessionHistoryAccessBoundary>
+    );
+    const composer = container.querySelector('input');
+    expect(composer).not.toBeNull();
+    expect(privateDirectory).toHaveBeenCalledWith(workspaceId);
+    privateDirectory.mockClear();
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(60_000);
+    });
+    expect(privateDirectory).toHaveBeenCalledWith(workspaceId);
+    expect(container.querySelector('input')).toBe(composer);
+    await renderTree(null);
+    privateDirectory.mockClear();
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(60_000);
+    });
+    expect(privateDirectory).not.toHaveBeenCalled();
+  });
+
+  it('owning a machine gives no private history and a later read grant never mounts the composer', async () => {
+    const chat = {
+      ...createCachedSession(owner),
+      id: 'ps1_private-on-my-machine' as SessionId,
+      machineId: 'own-machine' as MachineId,
+    };
+    store.set(sessionMetaCacheAtom, { [getSessionRoomId(chat.id)]: chat });
+    privateRole.mockRejectedValue(new Error('unauthorized'));
+    await renderTree(
+      <SessionHistoryAccessBoundary sessionId={chat.id}>
+        <input aria-label="Execution composer" />
+      </SessionHistoryAccessBoundary>
+    );
+    expect(container.querySelector('input, article')).toBeNull();
+    const retry = [...container.querySelectorAll('button')].find(
+      (button) => button.textContent === 'common.retry'
+    )!;
+    privateRole.mockResolvedValue('reader');
+    await act(async () => retry.click());
+    expect(container.querySelector('article')?.textContent).toBe(chat.id);
+    expect(container.querySelector('input')).toBeNull();
+  });
 
   it('says a failed sharing check failed, not that the session is unshared, and retries it', async () => {
     const shared = {

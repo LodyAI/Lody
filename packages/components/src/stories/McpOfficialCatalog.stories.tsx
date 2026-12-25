@@ -70,7 +70,7 @@ const rows: Array<{
   {
     id: 'context7',
     local: { kind: 'ready', toolCount: 2 },
-    machines: [laptop('ready', 2), server('ready')],
+    machines: [laptop('available', 2), server('available')],
     enabledByDefault: true,
   },
   {
@@ -96,16 +96,16 @@ const rows: Array<{
         { name: 'search_documentation', description: 'Search Linear’s product documentation.' },
       ],
     },
-    machines: [laptop('ready', 6), server('authorization_required')],
+    machines: [laptop('available', 6), server('needs_sign_in')],
   },
   {
     id: 'notion',
     local: { kind: 'authorization_required' },
-    machines: [laptop('authorization_required'), server('unknown')],
+    machines: [laptop('needs_sign_in'), server('offline')],
   },
-  { id: 'github', local: { kind: 'authorization_required' }, machines: [laptop('unknown')] },
-  { id: 'sentry', local: { kind: 'waiting' }, machines: [laptop('unknown')] },
-  { id: 'playwright', local: { kind: 'failed' }, machines: [laptop('unavailable')] },
+  { id: 'github', local: { kind: 'authorization_required' }, machines: [laptop('unchecked')] },
+  { id: 'sentry', local: { kind: 'waiting' }, machines: [laptop('unchecked')] },
+  { id: 'playwright', local: { kind: 'failed' }, machines: [laptop('connection_failed')] },
   { id: 'deepwiki', local: { kind: 'unchecked' }, machines: [] },
 ];
 const custom: WorkspaceMcpServerMeta = {
@@ -142,7 +142,7 @@ export const SettingsList: StoryObj = {
             <McpServerRow
               server={custom}
               local={{ kind: 'ready', toolCount: 3 }}
-              machines={[laptop('ready', 3)]}
+              machines={[laptop('available', 3)]}
               onCheck={() => undefined}
               onEdit={() => undefined}
               onToggleDefault={() => undefined}

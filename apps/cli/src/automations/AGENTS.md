@@ -1,6 +1,6 @@
 # Automations
 
-[Module guide](README.md); Session and Inbox own resource execution.
+[Module guide](README.md); [connectors](connectors/AGENTS.md); Session and Inbox own resource execution.
 
 - Keep the ledger machine-local and private. Freeze rule revision, authenticated
   author, scope, grants and event at acceptance; intersect current grants at dispatch.
@@ -96,8 +96,9 @@
   [Decision](../../../../.agents/notes/implemented/bug-fix/2026-12-05-automation-policies-per-tab-scope.md).
 - Auto delivery sends only quick-action text and undiscoverable facts after the
   Session and its Tabs settle and the PR head is rechecked.
-  The daemon never mutates GitHub. Keep its per-kind repair limit and one merge
-  request per head; exhausted limits stop with a reason, never retry. Non-busy
+  The daemon never mutates GitHub. Keep repair limits, one `mark_ready` per draft
+  PR, one merge per head, and the 8-state wire status vocabulary; exhausted limits
+  stop with a reason, never retry. Non-busy
   receipt blocks surface as `stalled` (`request_blocked` + `blockReason`) without
   ending the enablement (60-second grace for transient blocks); agents without
   Core `sessionActivity` v1 follow the shared `lateActivity` contract rather than
@@ -109,6 +110,8 @@
   including terminal PRs, under existing quota/fairness gates. Actions denial cools
   only Actions reads. Source data belongs in this ledger, not poller scheduling state.
   Revalidate owner metadata before publishing.
+
+- `bot.workItems` reads (`context/bot-watch-gate.ts`) are restricted to Bot sessions (`AUTOMATION_READ_UNAVAILABLE` otherwise) and read `ownerUserId`-scoped items via `readMergedBotWorkItems`. When `evaluateBotWakeGate` suppresses a wake, return `WaitEvaluationOutcome` `{ suppressed: true, retryDelayMs }` so the engine reschedules via `finishWait(claimed, false, at, retryDelayMs)` instead of recording a match or error.
 
 - Encrypted workspaces run Automations locally. Session actions sign their queued input
   as this machine before the write; encrypted admission refuses unsigned automation input.

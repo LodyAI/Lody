@@ -31,6 +31,7 @@ export function makeEncryptedFeatureAuthorization(options: {
   /** Every local project a session's execution can reach, resolved on this machine. */
   resolveSessionExecutionScope?: (sessionId: string) => Promise<readonly string[]>;
   /** The verified signer's account and execution identity, from the ledger. */
+  privateAccess?: (session: string, requester: string) => Effect.Effect<boolean, unknown>;
   requesterIdentity?: (
     requesterDevice: string
   ) => Effect.Effect<EncryptedFeatureRequester | undefined, unknown>;
@@ -46,6 +47,11 @@ export function makeEncryptedFeatureAuthorization(options: {
       boundProjectId?: string,
       requireFresh = false
     ) {
+      if (
+        sessionId.startsWith('ps1_') &&
+        (!options.privateAccess || !(yield* options.privateAccess(sessionId, requester)))
+      )
+        return { _tag: 'Denied' as const, reason: 'not-authorized' as const };
       if (!resolveSessionExecutionScope)
         return { _tag: 'Denied' as const, reason: 'not-authorized' as const };
       const scope = yield* Effect.tryPromise({
@@ -100,6 +106,13 @@ export function makeEncryptedFeatureAuthorization(options: {
         catch: (cause) => cause,
       }).pipe(Effect.orElseSucceed(() => undefined));
       if (!target) return { _tag: 'Denied' as const, reason: 'not-authorized' as const };
+      for (const id of [sessionId, target.rootSessionId]) {
+        if (
+          id.startsWith('ps1_') &&
+          (!options.privateAccess || !(yield* options.privateAccess(id, requester)))
+        )
+          return { _tag: 'Denied' as const, reason: 'not-authorized' as const };
+      }
       const editing = yield* authorization.authorizeExecution(
         workspaceId,
         requester,
@@ -138,6 +151,9 @@ export type EncryptedFeatureContext = {
   authority?: { isCurrent(): boolean; signal: AbortSignal };
   /** Only the ledger authorization decision may identify this machine's owner. */
   grantSignature?: string;
+  /** True only when the verified ledger names the signer this machine's own membership.
+   * Owner-only methods (`E2eeRpcPolicy.ownerOnly`) must gate on this, never on request fields. */
+  machineOwner?: boolean;
   pluginMachineOwner?: boolean;
   pluginScope?: { projectId?: string; sessionId?: string };
   /** Set for Session and project work (`e2eeFeatureTarget`) after its scope authorization. */
@@ -233,7 +249,9 @@ export const makeEncryptedFeatureReceiver = Effect.fnUntraced(function* (options
       opened.input.request.method === 'ios-simulator/control' ||
       opened.input.request.method === 'android-emulator/control';
     const sharedWork = target.kind === 'session' || target.kind === 'project';
-    const ownerOnlyRead = read && e2eeRpcPolicy(opened.input.request.method)?.ownerOnly === true;
+    const policy = e2eeRpcPolicy(opened.input.request.method);
+    const ownerOnlyRead = read && policy?.ownerOnly === true;
+    const ownerOnlyWrite = !read && policy?.ownerOnly === true;
     const refused = Effect.succeed({ _tag: 'Denied' as const, reason: 'not-authorized' as const });
     const plugin = isPluginMachineRequest(opened.input.request) ? opened.input.request : undefined;
     const invocation = plugin && 'scope' in plugin.params ? plugin.params : undefined;
@@ -298,6 +316,7 @@ export const makeEncryptedFeatureReceiver = Effect.fnUntraced(function* (options
                     : options.authorizeRead
                   : options.authorize;
     let requester: EncryptedFeatureRequester | undefined;
+    let machineOwner = false;
     let pluginMachineOwner = false;
     let pluginScope: EncryptedFeatureContext['pluginScope'];
     const invoke = (authority: { isCurrent(): boolean; signal: AbortSignal } | undefined) =>
@@ -324,6 +343,7 @@ export const makeEncryptedFeatureReceiver = Effect.fnUntraced(function* (options
                 expiresAt: opened.expiresAt,
                 signal: owner.controller.signal,
                 authority,
+                machineOwner,
                 ...(requester ? { requester } : {}),
                 ...(plugin ? { pluginMachineOwner, pluginScope } : {}),
               }));
@@ -356,33 +376,42 @@ export const makeEncryptedFeatureReceiver = Effect.fnUntraced(function* (options
       const clock = yield* Clock.Clock;
       const authority = yield* authorize(options.workspaceId, opened.requesterDevice);
       const authoritySignal = options.authoritySignal?.();
+      // Owner-only writes arrive Authorized for shared members: sharing granted machine
+      // write, but the policy table, never the request, still refuses them like an
+      // owner-only read.
+      const ownerOnlyDenied =
+        ownerOnlyWrite === true &&
+        authority._tag === 'Authorized' &&
+        authority.principal !== 'owner';
       if (
-        (sharedWork || plugin || ownerOnlyRead) &&
-        authority._tag === 'Denied' &&
-        (authority.reason === 'e2ee_machine_not_shared' ||
-          ((plugin?.method === 'plugin/control' || ownerOnlyRead) &&
-            authority.reason === 'e2ee_machine_not_owned')) &&
+        (((sharedWork || plugin || ownerOnlyRead) &&
+          authority._tag === 'Denied' &&
+          (authority.reason === 'e2ee_machine_not_shared' ||
+            ((plugin?.method === 'plugin/control' || ownerOnlyRead) &&
+              authority.reason === 'e2ee_machine_not_owned'))) ||
+          ownerOnlyDenied) &&
         options.isOpen() &&
         (yield* Clock.currentTimeMillis) < opened.expiresAt
       ) {
         // A verified member refused by the sharing policy (machine or project) or an
         // owner-only read gets a definite answer instead of waiting out its deadline.
         yield* options.native.retainFeatureRequest(options.machineId, opened);
+        const ownerRefusal = ownerOnlyRead || ownerOnlyWrite;
         const refusal = yield* options.native.sealFeatureResult(options.machineId, opened, {
           ok: false,
-          code: ownerOnlyRead
+          code: ownerRefusal
             ? 'e2ee_machine_not_owned'
             : plugin?.method === 'plugin/control'
               ? 'forbidden'
               : 'e2ee_machine_not_shared',
           error:
-            ownerOnlyRead || plugin?.method === 'plugin/control'
+            ownerRefusal || plugin?.method === 'plugin/control'
               ? 'Machine owner required'
               : 'This machine or one of its projects is not shared with you.',
         });
         yield* options.native.verifyFeatureRequest(opened);
         if (!sink && !delivery) return yield* Effect.fail(new Error('e2ee_rpc_unavailable'));
-        const stream = options.native.responseStream(opened.requesterDevice);
+        const stream = options.native.responseStream(opened);
         if (!sink) yield* delivery!.ensure(stream);
         for (const frame of refusal) {
           if (!options.isOpen() || (yield* Clock.currentTimeMillis) >= opened.expiresAt)
@@ -420,8 +449,9 @@ export const makeEncryptedFeatureReceiver = Effect.fnUntraced(function* (options
           : undefined;
       const currentAdmission = () =>
         !admittedAuthority || (!admittedAuthority.signal.aborted && admittedAuthority.isCurrent());
+      machineOwner = authority.principal === 'owner';
       if (plugin) {
-        pluginMachineOwner = authority.principal === 'owner';
+        pluginMachineOwner = machineOwner;
         if (invocation)
           pluginScope = {
             projectId: invocation.scope !== 'machine' ? invocation.target.projectId : undefined,
@@ -571,7 +601,7 @@ export const makeEncryptedFeatureReceiver = Effect.fnUntraced(function* (options
         return yield* Effect.void;
       yield* options.native.verifyFeatureRequest(opened);
       if (!sink && !delivery) return yield* Effect.fail(new Error('e2ee_rpc_unavailable'));
-      const stream = options.native.responseStream(opened.requesterDevice);
+      const stream = options.native.responseStream(opened);
       if (!sink) yield* delivery!.ensure(stream);
       for (const frame of frames) {
         // Metadata can change without a ledger/policy revision (for example an

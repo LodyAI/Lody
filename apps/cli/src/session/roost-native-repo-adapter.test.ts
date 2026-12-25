@@ -65,6 +65,7 @@ import {
   createNativeRoostSessionServices,
   guardRemoteEncryptedNativeRoostServices,
 } from './roost-native-repo-adapter';
+import { nativeRoostOwnerFromLegacySeed } from '@lody/shared/node/native-roost-client';
 import { describeRoostHistoryFailure } from './roost-history-diagnostics';
 import { encodeRoostContentText } from './roost-history-port';
 import { RoostStreamsSyncLegacy } from './roost-streams-sync';
@@ -280,7 +281,11 @@ describe('Slice 1 zero-mock native Roost adapter (real NAPI host + real LoroDocu
     const sessionId = 'session-prim-1' as SessionId;
     const streamId = getLoroSessionHistoryStreamId(workspaceId, sessionId);
     const seed = new Uint8Array(32).fill(0x21);
-    const adapter = new RepoRoostNativeClient(host.client, workspaceId, seed);
+    const adapter = new RepoRoostNativeClient(
+      host.client,
+      workspaceId,
+      nativeRoostOwnerFromLegacySeed(seed)
+    );
     cleanups.push(() => adapter.closeAsync());
 
     const withRoost = withNativeRoostRoute(workspaceId, [], true);
@@ -470,7 +475,11 @@ describe('Slice 1 zero-mock native Roost adapter (real NAPI host + real LoroDocu
     const host = await openRealNativeHost('races');
     const workspaceId = 'ws-native-races' as WorkspaceId;
     const seed = new Uint8Array(32).fill(0x29);
-    const adapter = new RepoRoostNativeClient(host.client, workspaceId, seed);
+    const adapter = new RepoRoostNativeClient(
+      host.client,
+      workspaceId,
+      nativeRoostOwnerFromLegacySeed(seed)
+    );
     cleanups.push(() => adapter.closeAsync());
 
     for (let i = 0; i < 6; i += 1) {
@@ -556,12 +565,12 @@ describe('Slice 1 zero-mock native Roost adapter (real NAPI host + real LoroDocu
     const adapterA = new RepoRoostNativeClient(
       hostA.client,
       workspaceId,
-      new Uint8Array(32).fill(0x31)
+      nativeRoostOwnerFromLegacySeed(new Uint8Array(32).fill(0x31))
     );
     const adapterB = new RepoRoostNativeClient(
       hostB.client,
       workspaceId,
-      new Uint8Array(32).fill(0x32)
+      nativeRoostOwnerFromLegacySeed(new Uint8Array(32).fill(0x32))
     );
     cleanups.push(() => adapterA.closeAsync());
     cleanups.push(() => adapterB.closeAsync());
@@ -651,7 +660,7 @@ describe('Slice 1 zero-mock native Roost adapter (real NAPI host + real LoroDocu
     expect(await adapterA.syncStream(streamId, { timeoutMs: 5_000 })).toBe(false);
   }, 45_000);
 
-  it('enforces E2EE halt/resume, finishNativeWipe non-resurrection with zero plaintext in riverrun, and cross-interops native content-v1 <-> @lody/e2ee-core over lody-ec only', async () => {
+  it('enforces E2EE halt/resume, wipe non-resurrection with zero plaintext in riverrun, and cross-interops native content-v1 <-> @lody/e2ee-core over lody-ec only', async () => {
     const streams = await startRealStreamsServer(['lody', 'lody-ec']);
     const proxy = await startRecordingProxy(streams.baseUrl);
     const hostNative = await openRealNativeHost('e2ee-native');
@@ -713,7 +722,7 @@ describe('Slice 1 zero-mock native Roost adapter (real NAPI host + real LoroDocu
     const nativeAdapter = new RepoRoostNativeClient(
       hostNative.client,
       workspaceId,
-      nativeRoostSeed
+      nativeRoostOwnerFromLegacySeed(nativeRoostSeed)
     );
     cleanups.push(() => nativeAdapter.closeAsync());
 
@@ -788,7 +797,7 @@ describe('Slice 1 zero-mock native Roost adapter (real NAPI host + real LoroDocu
     expect(await peerRemoteRead.syncSession(sessionId, { timeoutMs: 15_000 })).toBe(true);
     const peerReaderClient = new RoostNativeClient({
       dbPath: remoteReadDb,
-      seed: new Uint8Array(32).fill(0x62),
+      owner: Identity.fromLegacySeed(new Uint8Array(32).fill(0x62)).owner(),
       allowedOwners: 'any',
       maxQueuedRequests: 32,
       maxQueuedBytes: 40 * 1024 * 1024,
@@ -813,7 +822,7 @@ describe('Slice 1 zero-mock native Roost adapter (real NAPI host + real LoroDocu
     const peerWriteSeed = new Uint8Array(32).fill(0x63);
     const peerWriteClient = new RoostNativeClient({
       dbPath: peerWriteDb,
-      seed: peerWriteSeed,
+      owner: Identity.fromLegacySeed(peerWriteSeed).owner(),
       allowedOwners: 'any',
       maxQueuedRequests: 32,
       maxQueuedBytes: 40 * 1024 * 1024,
@@ -826,7 +835,7 @@ describe('Slice 1 zero-mock native Roost adapter (real NAPI host + real LoroDocu
       payloadProtection: { resolveProvider: () => peerProvider },
       acquireOwner: async () => ({
         client: peerWriteClient,
-        owner: Identity.fromSeed(peerWriteSeed).owner(),
+        owner: Identity.fromLegacySeed(peerWriteSeed).owner(),
         release: async () => undefined,
       }),
       webSocketEnabled: false,
@@ -895,12 +904,7 @@ describe('Slice 1 zero-mock native Roost adapter (real NAPI host + real LoroDocu
 
     const nsFile = namespaceFilePath(hostNative.dataDir, workspaceId);
     expect(existsSync(nsFile)).toBe(true);
-    await finishNativeWipe({
-      client: hostNative.client,
-      workspaceId,
-      pendingWipe: nativePendingWipeMarker(hostNative.dataDir, workspaceId),
-      identities: nativeLocalIdentities(hostNative.dataDir, workspaceId),
-    });
+    await e2eeHandle.wipe();
     await expect(
       nativeAdapter.stream(streamId).create([], JSON.stringify({ afterWipe: true }))
     ).rejects.toSatisfy((err: unknown) => err instanceof StoreError && err.code === 'closed');
@@ -971,8 +975,16 @@ describe('Slice 1 zero-mock native Roost adapter (real NAPI host + real LoroDocu
     await waitForCondition(() => nativeNamespaceRemote(hostA.client, workspaceId) !== undefined);
     await waitForCondition(() => nativeNamespaceRemote(hostB.client, workspaceId) !== undefined);
 
-    const adapterA = new RepoRoostNativeClient(hostA.client, workspaceId, fillSeed(41));
-    const adapterB = new RepoRoostNativeClient(hostB.client, workspaceId, fillSeed(42));
+    const adapterA = new RepoRoostNativeClient(
+      hostA.client,
+      workspaceId,
+      nativeRoostOwnerFromLegacySeed(fillSeed(41))
+    );
+    const adapterB = new RepoRoostNativeClient(
+      hostB.client,
+      workspaceId,
+      nativeRoostOwnerFromLegacySeed(fillSeed(42))
+    );
     cleanups.push(() => adapterA.closeAsync());
     cleanups.push(() => adapterB.closeAsync());
 
@@ -1002,7 +1014,7 @@ describe('Slice 1 zero-mock native Roost adapter (real NAPI host + real LoroDocu
     await hostA.client.roostWriteBatch(
       workspaceId,
       sealBlockedRoom,
-      fillSeed(44),
+      { ownerId: fillSeed(44) },
       [{ kind: 'create', contentJson: JSON.stringify({ unrelatedSealBlock: true }) }],
       { writer: 'other-temp-writer' }
     );
@@ -1153,7 +1165,11 @@ describe('Slice 3 zero-mock integration (real LoroDocumentManager + real Session
       webSocket: false,
     });
     cleanups.push(async () => peerCloud.close());
-    const peerAdapter = new RepoRoostNativeClient(hostPeer.client, workspaceId, fillSeed(0x81));
+    const peerAdapter = new RepoRoostNativeClient(
+      hostPeer.client,
+      workspaceId,
+      nativeRoostOwnerFromLegacySeed(fillSeed(0x81))
+    );
     cleanups.push(() => peerAdapter.closeAsync());
 
     const remoteSessionId = 'session-remote-plain-1' as SessionId;
@@ -1346,7 +1362,11 @@ describe('Slice 3 zero-mock integration (real LoroDocumentManager + real Session
     await manager.repo.flush();
     expect(await roostRoomExists(env.client, workspaceId, resurrectStreamId)).toBe(true);
 
-    const checkAdapter = new RepoRoostNativeClient(env.client, workspaceId, fillSeed(0x82));
+    const checkAdapter = new RepoRoostNativeClient(
+      env.client,
+      workspaceId,
+      nativeRoostOwnerFromLegacySeed(fillSeed(0x82))
+    );
     cleanups.push(() => checkAdapter.closeAsync());
     expect(
       (await checkAdapter.stream(resurrectStreamId).latestTurnHeaders(10n)).length
@@ -1785,7 +1805,12 @@ describe('Slice 3 zero-mock integration (real LoroDocumentManager + real Session
     setNativeNamespaceWriter(host.client, ws, 'device:a');
     setNativeWriterState(host.client, ws, 'bound');
 
-    const adapter = new RepoRoostNativeClient(host.client, ws, seed, { expectsCloudSync: false });
+    const adapter = new RepoRoostNativeClient(
+      host.client,
+      ws,
+      nativeRoostOwnerFromLegacySeed(seed),
+      { expectsCloudSync: false }
+    );
     cleanups.push(() => adapter.closeAsync());
     const stream = adapter.stream(streamId);
     await stream.create([], encodeRoostContentText('before-wipe'));
@@ -1874,12 +1899,22 @@ describe('Slice 3 zero-mock integration (real LoroDocumentManager + real Session
     });
     cleanups.push(async () => cloudB.close());
 
-    const adapterA = new RepoRoostNativeClient(hostA.client, ws, new Uint8Array(32).fill(0x62), {
-      expectsCloudSync: true,
-    });
-    const adapterB = new RepoRoostNativeClient(hostB.client, ws, new Uint8Array(32).fill(0x63), {
-      expectsCloudSync: true,
-    });
+    const adapterA = new RepoRoostNativeClient(
+      hostA.client,
+      ws,
+      nativeRoostOwnerFromLegacySeed(new Uint8Array(32).fill(0x62)),
+      {
+        expectsCloudSync: true,
+      }
+    );
+    const adapterB = new RepoRoostNativeClient(
+      hostB.client,
+      ws,
+      nativeRoostOwnerFromLegacySeed(new Uint8Array(32).fill(0x63)),
+      {
+        expectsCloudSync: true,
+      }
+    );
     cleanups.push(
       () => adapterA.closeAsync(),
       () => adapterB.closeAsync()
@@ -1905,9 +1940,9 @@ describe('Slice 3 zero-mock integration (real LoroDocumentManager + real Session
   it('syncStream({ pullOnly: true }) returns false when remote is paused even under sticky error, and closeAsync drains in-flight purge/dispose without post-wipe resurrection', async () => {
     const bucket = 'lody';
     const streams = await startRealStreamsServer([bucket]);
-    let rejectWith401 = false;
+    let rejectWritesWith401 = false;
     const gateProxy = createServer((req, res) => {
-      if (rejectWith401) {
+      if (rejectWritesWith401 && req.method !== 'GET' && req.method !== 'HEAD') {
         res.writeHead(401);
         res.end();
         return;
@@ -1953,11 +1988,19 @@ describe('Slice 3 zero-mock integration (real LoroDocumentManager + real Session
       webSocket: false,
     });
     cleanups.push(async () => cloud.close());
-    const adapter = new RepoRoostNativeClient(host.client, ws, new Uint8Array(32).fill(0x67), {
-      expectsCloudSync: true,
-    });
+    const adapter = new RepoRoostNativeClient(
+      host.client,
+      ws,
+      nativeRoostOwnerFromLegacySeed(new Uint8Array(32).fill(0x67)),
+      {
+        expectsCloudSync: true,
+      }
+    );
     cleanups.push(() => adapter.closeAsync());
 
+    // Keep write 401 rejection active before pausing through pullOnly verification so an
+    // in-flight background outbox push cannot succeed in between and flip health to catching_up/paused.
+    rejectWritesWith401 = true;
     await host.client.configureRemote(ws, {
       remote_id: NATIVE_CLOUD_REMOTE_ID,
       base_url: proxyBaseUrl,
@@ -1970,13 +2013,12 @@ describe('Slice 3 zero-mock integration (real LoroDocumentManager + real Session
       await adapter.stream(streamId).create([], encodeRoostContentText('paused-drain'))
     ).updates[0]!.turnId;
     await adapter.stream(streamId).seal(pausedTurn, 1n);
-    rejectWith401 = true;
     await host.client.syncNamespace(ws, NATIVE_CLOUD_REMOTE_ID).catch(() => undefined);
-    rejectWith401 = false;
     const statuses = await host.client.getRemoteStatus(ws, NATIVE_CLOUD_REMOTE_ID);
     expect(statuses[0]?.paused).toBe(true);
     expect(statuses[0]?.health).toBe('auth_required');
     expect(await adapter.syncStream(streamId, { pullOnly: true })).toBe(false);
+    rejectWritesWith401 = false;
 
     const nsFile = namespaceFilePath(host.dataDir, ws);
     await adapter.stream(streamId).create([], encodeRoostContentText('before-wipe-drain'));
@@ -2275,14 +2317,14 @@ describe('Slice 3 zero-mock integration (real LoroDocumentManager + real Session
     await mkdir(legacyRoostDir, { recursive: true });
     const legacyRoostPath = join(legacyRoostDir, 'history.sqlite3');
     const legacySeed = fillSeed(95);
-    const { loadRoostOwnerSeedLegacy } = await import('./roost-writer-identity');
-    await loadRoostOwnerSeedLegacy(legacyRoostPath, legacySeed);
+    const { loadRoostOwnerLegacy } = await import('./roost-writer-identity');
+    await loadRoostOwnerLegacy(legacyRoostPath, legacySeed);
     const firstSessionId = 'sess-defer-first' as SessionId;
     const firstStreamId = getLoroSessionHistoryStreamId(wsEnc, firstSessionId);
     const writeLegacyTurn = async (streamId: string, text: string): Promise<Uint8Array> => {
       const legacyClient = new RoostNativeClient({
         dbPath: legacyRoostPath,
-        seed: legacySeed,
+        owner: Identity.fromLegacySeed(legacySeed).owner(),
         allowedOwners: 'any',
         maxQueuedRequests: 16,
         maxQueuedBytes: 16 * 1024 * 1024,
@@ -2327,7 +2369,11 @@ describe('Slice 3 zero-mock integration (real LoroDocumentManager + real Session
     await initialMgr.cleanUp({ fast: true, preserveSessionStatus: true });
     fakeEncWorkspace.detachNativeEngine();
     expect(existsSync(join(encRepoDir, 'native-meta-published'))).toBe(true);
-    const verifyFirst = new RepoRoostNativeClient(env.client, wsEnc, legacySeed);
+    const verifyFirst = new RepoRoostNativeClient(
+      env.client,
+      wsEnc,
+      nativeRoostOwnerFromLegacySeed(legacySeed)
+    );
     cleanups.push(() => verifyFirst.closeAsync());
     expect((await verifyFirst.stream(firstStreamId).readTurnHeader(firstTurnId)).kind).toBe(
       'found'
@@ -2378,7 +2424,11 @@ describe('Slice 3 zero-mock integration (real LoroDocumentManager + real Session
       encryptedWorkspace: fakeEncWorkspace as never,
     });
     expect(boundMgr.hasNativeRoostHistory()).toBe(true);
-    const verifyAdapter = new RepoRoostNativeClient(env.client, wsEnc, legacySeed);
+    const verifyAdapter = new RepoRoostNativeClient(
+      env.client,
+      wsEnc,
+      nativeRoostOwnerFromLegacySeed(legacySeed)
+    );
     cleanups.push(() => verifyAdapter.closeAsync());
     expect((await verifyAdapter.stream(legacyStreamId).readTurnHeader(legacyTurnId)).kind).toBe(
       'found'

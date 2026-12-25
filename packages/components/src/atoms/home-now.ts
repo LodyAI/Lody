@@ -1,12 +1,18 @@
 import { isSessionInMyScope } from '@/lib/session-visibility';
 import { atom } from 'jotai';
-import { findFreshSessionPresenceState, type SessionMeta, type SessionStatus } from '@lody/shared';
+import {
+  findFreshSessionPresenceState,
+  statusViewTier,
+  type SessionMeta,
+  type SessionStatus,
+} from '@lody/shared';
 import {
   getEffectiveSessionActivitySummary,
   getLatestPullRequestInfo,
 } from '@/components/sessions/session-list-rows';
 import {
   EMPTY_HOME_NOW_INPUT,
+  homeNowCarriesRow,
   homeNowInputEqual,
   type HomeNowInput,
   type HomeNowPr,
@@ -15,9 +21,6 @@ import {
 import { docMetaCacheReadyAtom } from './doc-meta';
 import { lodyPresenceNowMsAtom, lodyPresenceStatesAtom } from './presence';
 import { createSessionListAtom } from './session-meta-cache';
-
-/** Quiet sessions older than this cannot be on the page, so they are not carried. */
-const ROW_HORIZON_MS = 14 * 24 * 60 * 60_000;
 
 let previous: HomeNowInput = EMPTY_HOME_NOW_INPUT;
 
@@ -79,14 +82,24 @@ export const createHomeNowInputAtom = (userId: string | null) => {
       if (status) live.set(session.id, status);
     }
 
-    const horizon = nowMs - ROW_HORIZON_MS;
     const rows: HomeNowRow[] = [];
     for (const session of sessions) {
       if (session.parentSessionId) continue;
-      const activity = getEffectiveSessionActivitySummary(session, children, live);
+      const activity = getEffectiveSessionActivitySummary(session, children, live, nowMs);
       const lastAt = activity.latestMessageAt || toMs(session.createdAt) || 0;
-      if (!activity.isWorking && !activity.isWaitingPermission && lastAt < horizon) continue;
-      rows.push({
+      const settled =
+        statusViewTier(
+          {
+            activityAt: lastAt,
+            isWorking: activity.isWorking,
+            isWaitingPermission: activity.isWaitingPermission,
+            snoozedUntil: session.snoozedUntil ?? null,
+            settledAt: session.settledAt ?? null,
+            focusRestoredAt: session.focusRestoredAt ?? null,
+          },
+          nowMs
+        ) === 'settled';
+      const row: HomeNowRow = {
         id: session.id,
         title: session.title?.trim() || null,
         cliType: session.cliType,
@@ -95,8 +108,10 @@ export const createHomeNowInputAtom = (userId: string | null) => {
         working: activity.isWorking,
         waiting: activity.isWaitingPermission,
         unread: activity.hasUnreadMessages,
+        settled,
         pr: latestPr(session),
-      });
+      };
+      if (homeNowCarriesRow(row, nowMs)) rows.push(row);
     }
 
     const next: HomeNowInput = {

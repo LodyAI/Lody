@@ -62,7 +62,8 @@ children and releases resources before returning `LabScenarioError/watchdog`
 (CLI exit1). Final evidence is written only after successful owner cleanup;
 this watchdog is not a performance pass threshold or strict freshness B.
 The test suite uses a 180-second outer watchdog (120 seconds for hooks) instead of per-case
-5/10/15/20-second arrival budgets. Tests wait for explicit events or actual
+5/10/15/20-second arrival budgets. `plan-snapshot` and `scenario-properties` set no outer
+limit and rely on the scenario watchdog. Tests wait for explicit events or actual
 operation completion; an operation ending before its required event is a harness
 failure. The outer bound leaves cleanup time after the inner 120-second scenario
 watchdog. Slow execution alone is not evidence for a protocol refusal. After
@@ -71,17 +72,17 @@ it does not release resources merely because five seconds passed.
 
 ## Entry points and owners
 
-| Entry                                                                    | Responsibility                                                                                                                                    |
-| ------------------------------------------------------------------------ | ------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `./workspace-session`, `./full-session`                                  | Existing admitted control/[P09](../e2ee-core/README.md#terms), identity, keys and per-document owners; reauthentication closes the previous owner |
-| `./workspace-creation`, `./workspace-creation-request`, `./host-session` | Durable genesis-first creation and complete HTTP/Riverrun/SQLite restart with independent minima                                                  |
-| `./repro`, `./repro-runner`, `./attacks`, `./attack-transport`           | Captured reads, original-input replay/shrink, actual response controls and bounded attack measurements                                            |
-| `./join-session`                                                         | Durable original signed join intent; retry after lost receipt, then ordinary startup after genuine admission                                      |
-| `./key-round`                                                            | One finite repair/receive/report/distribution pass; blocked tasks and page cursors remain explicit                                                |
-| `./content-session`, `src/platform/flock-session.ts`                     | Loro/Flock adapters sharing one document lifecycle and atomic native-state/cursor storage                                                         |
-| `./host`, `./http-identity`                                              | Synthetic challenge/bearer HTTP, signed genesis discovery, joins, mailbox and bounded control/content transport                                   |
-| `./driver`, `./actions`, `./scenarios`                                   | Native Effect permits, finite actions, real process crashes and measured evidence                                                                 |
-| `./reference-model`, `./replay`                                          | Independent predictions and inert-material comparison                                                                                             |
+| Entry                                                                    | Responsibility                                                                                                    |
+| ------------------------------------------------------------------------ | ----------------------------------------------------------------------------------------------------------------- |
+| `./workspace-session`, `./full-session`                                  | Existing admitted control/P09, identity, keys and per-document owners; reauthentication closes the previous owner |
+| `./workspace-creation`, `./workspace-creation-request`, `./host-session` | Durable genesis-first creation and complete HTTP/Riverrun/SQLite restart with independent minima                  |
+| `./repro`, `./repro-runner`, `./attacks`, `./attack-transport`           | Captured reads, original-input replay/shrink, actual response controls and bounded attack measurements            |
+| `./join-session`                                                         | Durable original signed join intent; retry after lost receipt, then ordinary startup after genuine admission      |
+| `./key-round`                                                            | One finite repair/receive/report/distribution pass; blocked tasks and page cursors remain explicit                |
+| `./content-session`, `src/platform/flock-session.ts`                     | Loro/Flock adapters sharing one document lifecycle and atomic native-state/cursor storage                         |
+| `./host`, `./http-identity`                                              | Synthetic challenge/bearer HTTP, signed genesis discovery, joins, mailbox and bounded control/content transport   |
+| `./driver`, `./actions`, `./scenarios`                                   | Native Effect permits, finite actions, real process crashes and measured evidence                                 |
+| `./reference-model`, `./replay`                                          | Independent predictions and inert-material comparison                                                             |
 
 The receiver owns one protected installed-key store. The distributor and full
 session borrow its `installedEpochKeys`; they do not reopen duplicate owners.
@@ -100,7 +101,8 @@ A blocked first page does not prevent explicitly continuing to later work.
 
 Call `enqueueRepair(stableId, rejectedDigest?)` explicitly: reject only an exact
 known-bad frame, and retry local storage/native failures without inventing a new
-request ID. `receiveResults`, `repairResults` and `deliveryResults` expose retained
+request ID. The one repair a round queues itself is `retired:<digest>`, for a received
+envelope its receive phase reports as retired. `receiveResults`, `repairResults` and `deliveryResults` expose retained
 outcomes. After consuming one, call the matching `acknowledgeReceive`,
 `acknowledgeRepair` or `acknowledgeDelivery` with its exact ID. Rounds never ACK
 automatically. Delivery ACK frees active task capacity; all original rows remain.
@@ -124,8 +126,7 @@ owner is added.
 
 ## Authority, persistence and shutdown
 
-Existing sessions require independent local/network checkpoint pins. Read startup
-may use an explicitly qualified snapshot origin; P09 writes still require the
+Existing sessions require independent local/network checkpoint pins. P09 writes require the
 already published full signed control prefix, including original genesis.
 Discovery, SQL rows, offsets and IPC observations cannot select authority.
 Private IPC points are checked against independently witnessed signed originals.
@@ -136,8 +137,7 @@ Stored credentials bind the actual device and Org; JSON cannot choose a sender.
 Recovery devices can receive/repair and authorize their own new personal device,
 but cannot send epoch envelopes or write content. Current sender eligibility is
 checked separately from lawful historical content authentication. Join receipt is
-inert. Snapshot cache reads reverify caller-pinned qualification; eligibility alone
-never admits a snapshot or establishes current authority.
+inert.
 
 Each document commits native state and its exact SDK cursor atomically. Remote
 authentication/decryption/format failure or local corruption stops only that
@@ -147,9 +147,10 @@ SQLite stores share the current-format connection helper. Opening validates the
 file identity and bindings; local hostile-process mutation audits are outside the
 threat model. Signed history is still verified on reopen and transaction/target-row
 readback semantics remain in place.
-Rejected native snapshots first replay verified retained history; if that prefix is
-trimmed, repair-enabled sessions retry the next authentic snapshot. The validated
-410 recovery cause stays retryable, including when a prior provider check failed.
+A rejected native snapshot makes the SDK replay retained history first. If that prefix is
+trimmed, the read fails with a 410 `protocol_error`; the document stays active and an explicit
+recovery bootstraps again. That
+410 cause stays retryable, including when a prior provider check failed.
 Explicit recovery rebuilds the native owner and uses the patched SDK's available
 history or authenticated content snapshot plus suffix. An ordinary read from the
 beginning can return HTTP 410 after native snapshot retention while bootstrap still
@@ -176,7 +177,7 @@ genuine read result rather than replaying the same history twice.
 
 - Production checkpoint qualification acquisition; the current synthetic host now persists verified originals/checkpoints and resumes creation or lost-ACK gaps.
 - Production qualification and retention policy for content snapshots; the current content-v1 field authenticates the exact continuation position.
-- Recovery vault and production/native candidate protection.
+- Production/native candidate protection.
 - Full adversarial/live collaboration exploration. Original-input replay/shrink, captured reads and measured backend/insider probes have explicit coverage; freshly resealed ciphertext equality is not promised.
 - Comparison-note authority, strict freshness B, native key custody and product wiring.
 
@@ -189,7 +190,7 @@ See the [manifest](https://github.com/LodyAI/Lody/blob/5f97599e60700d6185834632d
 and [provenance](https://github.com/LodyAI/Lody/blob/5f97599e60700d6185834632df85922ea0d73ec6/packages/e2ee-lab/migration-provenance.json). Full earlier checkpoints remain in
 [Git at 5ab9394](https://github.com/LodyAI/Lody/blob/5ab9394392a3577a76b14ab0552c33f755b3ce48/packages/e2ee-lab/README.md).
 
-## Local publication and explicit snapshot startup
+## Local publication
 
 An optional `epochRotation: { path, mode, protector }` initializes a separate local
 candidate owner in the full workspace session. `rotateEpoch`, `resumeEpochRotation`
@@ -197,13 +198,6 @@ and `acknowledgeEpochRotation` reuse the control actor's P09 journal and the one
 receiver-owned installed-key store. Document seals select the current genuine
 epoch. This combines local candidate recovery with the complete staged publication
 described below; vault and production/native protection remain separate.
-
-An optional `snapshot: { bytes, trust, offset }` selects an independently qualified
-ledger/auth snapshot origin in existing-workspace startup. Capture/verify precedes authentication;
-metadata cannot choose authority. Reopening requires the same explicit origin and
-an independent expected endpoint. Read startup avoids the old control prefix;
-P09 writes still require full-history verification. Production trust acquisition,
-production snapshot qualification acquisition and snapshot-only P09 writes remain incomplete.
 
 ## Checkpoint snapshots and joins
 
@@ -226,16 +220,17 @@ Document configuration explicitly enables `snapshotUpload: true` before
 `uploadSnapshotForTesting`, not a public production upload API. Provider header4 is
 exactly `[4]`. Content v1 carries a u16be byte length and raw ASCII continuation
 offset immediately after its 32-byte `signerDeviceId`; the entire field enters the device P-384
-signature and AEAD. All four document purposes share the same leaf key and retain
+signature and AEAD. The Loro and Flock update and snapshot purposes share the same document key and retain
 docEpoch=0. Update content-frame overhead is 175 bytes (96-byte P-384 signature); snapshots add 2 bytes plus
 the offset byte count. The gateway checks an actual record boundary no later than the native
 head, without interpreting opaque caller offsets. Readers compare the exact
 continuation after decryption; native document state and cursor commit together.
 The [three-role plan](test/plan-snapshot.test.ts) bootstraps Loro/Flock snapshot plus
 tail, rejects a moved response offset, observes the real trimmed-history 410, and
-automatically retries an authentic native bootstrap before reopening its durable
-result. The SQL failure case still proves that neither half of the durable pair
-advances when replay persistence is refused. It preserves native retention and ordinary HTTP 410.
+then recovers through an explicit new bootstrap before reopening its durable
+result. The failed pull advances neither half of the durable pair; the SQL failure case in
+`test/snapshot-content.test.ts` shows the same when persistence is
+refused. It preserves native retention and ordinary HTTP 410.
 
 `removeMemberAndRotate(member)` shares the existing candidate publisher/P09 and
 writes one removal+epoch record. A real admitted R now exercises personal-device
@@ -322,7 +317,7 @@ withheld prefix is pending synchronization, not automatic proof of a signed fork
 requires an exact tuple obtained over an independent channel. Three-member rotation/exclusion, offline
 continuation and original-byte reads have separate measurements, not a blanket attack-coverage claim.
 
-## Staged publication and terminology
+## Staged publication
 
 Rotation durably retains the candidate, original signed record and every post-state
 recipient frame, stages the whole group, verifies exact readback, then invokes P09
@@ -333,8 +328,6 @@ permanent publisher loss without its disk. This replaces the old independent
 publisher-backup options; it does not approve a vault or native custody. Direct CAS
 without staging remains a measured manager-withholding availability limitation.
 
-[P07–P14, D12, strict B and RestrictedA glossary](../e2ee-core/README.md#terms).
-
 Staging deletion is limited to the original record's authenticated device. The
 SQLite port is opaque: it does not verify a client's occupied claim against the
 ledger. The honest publisher checks that condition separately; another manager
@@ -342,7 +335,7 @@ cannot delete its group even when providing a genuine occupied tuple.
 
 ## Current integration round
 
-`full-session` consumes public `E2eeWorkspace`. Inviter-pinned snapshots travel through the authenticated join mailbox and reopen from the retained origin plus verified suffix. Historical devices may read only the control ledger to observe their own revocation; this grants no content, key, mailbox or write access. The SQLite vault adapter implements the opaque immutable-entry/index-CAS port. Synthetic protection is not desktop custody evidence.
+`full-session` consumes public `E2eeWorkspace`. Historical devices may read only the control ledger, to observe their own revocation, and checkpoint snapshots from before it; this grants no content, key, mailbox or write access. The SQLite vault adapter implements the opaque immutable-entry/index-CAS port. Synthetic protection is not desktop custody evidence.
 
 Every action records an independent pre-action prediction and measured comparison. Transport/storage failures are not permission-refusal proofs; missing observations remain unavailable. `explore <directory> <goal-and-actors.json>` is optional and manual, using `OPENAI_API_KEY` and `E2EE_LAB_MODEL`. It sends only the explicit synthetic goal, actor configuration and action schema, and never runs in CI. Model expectations are discarded; actual property violations count only after fresh deterministic replay. Tests use recorded replies and no model network. See [Responses JSON mode](https://developers.openai.com/api/docs/guides/structured-outputs).
 
@@ -372,4 +365,4 @@ local HTTP, captures request bodies, scans native entries and file-backed snapsh
 that an injected plaintext regression fails. Full product acceptance still needs
 all Convex/Worker/Streams requests captured while using the actual application.
 
-The control gateway reserves per-membership self-service quota (rolling 10/hour, 30/day) in a separate SQLite file at `quotaPath`. Unknown CAS outcomes retain reservations; exact-original retries are charged once and management records are exempt. HTTP limits return 429, `self-service-rate-limited` and `retryAt`. This does not establish private Cloud deployment.
+The control gateway reserves per-membership self-service quota (sliding 96 KiB/hour, 256 KiB/day) in a separate SQLite file at `quotaPath`. Unknown CAS outcomes retain reservations; exact-original retries are charged once and management records are exempt. HTTP limits return 429, `self-service-rate-limited` and `retryAt`. This does not establish private Cloud deployment.

@@ -30,6 +30,13 @@ import {
 } from '@lody/shared';
 
 import { getRunnableAgentConfigsAtom } from '@/atoms';
+import { getMachineMetaMapAtom } from '@/atoms/machines';
+import { onlineMachineResourcesAtom } from '@/atoms/presence';
+import {
+  AgentQuotaHoverCard,
+  AgentWeeklyQuotaChip,
+} from '@/components/sessions/agent-quota-indicator';
+import { resolveAgentConfigQuotaSummary, type AgentQuotaSummary } from '@/lib/session-usage';
 import { RefreshGlyph } from '@/components/shared/refresh-glyph';
 import { useAgentConfigRefresh } from '@/hooks/use-agent-config-refresh';
 import { getModeIcon as getPermissionModeIcon } from '@/components/chat/chat-landing-selectors';
@@ -54,6 +61,7 @@ import {
 import type { AcpSessionSelectOption } from '@/components/shared/acp-session-select';
 import type { AgentSelection } from '@/components/shared/agent-selector';
 import { composerSurface as surface } from '@/components/shared/composer-surface';
+import { ComposerFooterTrigger } from '@/components/shared/composer-footer-trigger';
 import {
   CloudMachineSpecBadge,
   CloudMachineStatusIndicator,
@@ -82,7 +90,7 @@ import { Badge } from '@lody/ui/badge';
 import { Button } from '@lody/ui/button';
 import { Switch } from '@lody/ui/switch';
 import { colors } from '@lody/ui/tokens/colors.stylex';
-import { control, duration, ease, focus, space, text } from '@lody/ui/tokens/scales.stylex';
+import { control, duration, ease, focus, radius, space, text } from '@lody/ui/tokens/scales.stylex';
 import { Tooltip } from '@lody/ui/tooltip';
 import { tooltip } from '@lody/ui/tooltip/tooltip.tokens.stylex';
 import { Menu } from '@/ui/menu';
@@ -107,6 +115,26 @@ const styles = stylex.create({
   visualSwitch: { pointerEvents: 'none' },
   machineTooltip: { [tooltip.maxWidth]: 'calc(var(--spacing) * 64)' },
   permissionTooltip: { whiteSpace: 'pre-wrap', [tooltip.maxWidth]: 'calc(var(--spacing) * 72)' },
+  agentQuotaTooltip: {
+    [tooltip.paddingX]: '0px',
+    [tooltip.paddingY]: '0px',
+    [tooltip.radius]: radius.large,
+    [tooltip.maxWidth]: '240px',
+  },
+  agentRowEnd: {
+    display: 'inline-flex',
+    alignItems: 'center',
+    gap: space[2],
+    flexShrink: 0,
+  },
+  agentCheckSlot: {
+    width: '14px',
+    height: '14px',
+    display: 'inline-flex',
+    alignItems: 'center',
+    justifyContent: 'center',
+    flexShrink: 0,
+  },
   /** A row's current value, after its name: the secondary label, truncating. */
   rowValue: {
     display: 'flex',
@@ -205,14 +233,6 @@ const styles = stylex.create({
     flexDirection: 'column',
     minHeight: 0,
     maxHeight: 'min(20rem, var(--available-height, 20rem))',
-  },
-  /** The permission trigger is always the compact face: its icon alone. */
-  iconOnly: {
-    flexShrink: 0,
-    width: control.small,
-    gap: 0,
-    paddingInline: 0,
-    justifyContent: 'center',
   },
   /**
    * The model shows in full while the face has room, and only truncates once
@@ -340,6 +360,89 @@ function OptionItem({
   );
 }
 
+/* Agent option row with optional weekly quota ring + fixed-width check slot +
+   on-hover full quota card (5-hour & Weekly + machine CPU/RAM). */
+function AgentOptionItem({
+  config,
+  selected,
+  onSelect,
+  quotaSummary,
+  machineName,
+  machineResources,
+  reserveCheckSlot,
+}: {
+  config: AgentConfigMeta;
+  selected: boolean;
+  onSelect: () => void;
+  quotaSummary: AgentQuotaSummary | null;
+  machineName?: string | null;
+  machineResources?: LodyMachinePresenceResources | null;
+  reserveCheckSlot: boolean;
+}) {
+  const weekly = quotaSummary?.weekly ?? null;
+  const endContent =
+    weekly || selected || reserveCheckSlot ? (
+      <span {...stylex.props(styles.agentRowEnd)}>
+        {weekly ? (
+          <AgentWeeklyQuotaChip usedPercent={weekly.usedPercent} tone={weekly.tone} />
+        ) : null}
+        {reserveCheckSlot || selected ? (
+          <span {...stylex.props(styles.agentCheckSlot)}>
+            {selected ? <Check {...stylex.props(surface.glyph14)} aria-hidden="true" /> : null}
+          </span>
+        ) : null}
+      </span>
+    ) : null;
+
+  const item = (
+    <Menu.Item
+      data-testid="chat-agent-option"
+      data-agent-config-id={config.id}
+      data-machine-id={config.machineId}
+      role="menuitemradio"
+      aria-checked={selected}
+      closeOnClick={false}
+      onClick={onSelect}
+      icon={
+        <AgentIcon
+          cliType={config.cliType}
+          agentType={config.agentType}
+          brandId={config.brandId}
+          env={config.env}
+          className={stylex.props(surface.glyph16).className}
+        />
+      }
+      endContent={endContent}
+    >
+      {config.name}
+    </Menu.Item>
+  );
+
+  if (!quotaSummary || quotaSummary.windows.length === 0) {
+    return item;
+  }
+
+  return (
+    <Tooltip.Root>
+      <Tooltip.Trigger delay={150} render={item} />
+      <Tooltip.Content
+        side="right"
+        align="start"
+        sideOffset={8}
+        className={stylex.props(styles.agentQuotaTooltip).className}
+      >
+        <AgentQuotaHoverCard
+          agentName={config.name}
+          summary={quotaSummary}
+          machineName={machineName}
+          machineResources={machineResources}
+          bare
+        />
+      </Tooltip.Content>
+    </Tooltip.Root>
+  );
+}
+
 /* Submenu row: label left, current value + chevron right. */
 function ValueSubTrigger({
   label,
@@ -399,21 +502,6 @@ function ToggleItem({
     </Menu.Item>
   );
 }
-
-/* Shared trigger chrome for both footer buttons: the composer's ghost trigger.
-   Its compact (label-hidden) face is a 28px square so plus / model / mode share
-   the same hit box and gap. */
-const triggerClassName = (state: { open: boolean }) =>
-  stylex.props(surface.trigger, surface.triggerCompact, state.open && surface.triggerOpen)
-    .className ?? '';
-
-const iconOnlyTriggerClassName = (state: { open: boolean }) =>
-  stylex.props(
-    surface.trigger,
-    surface.triggerCompact,
-    styles.iconOnly,
-    state.open && surface.triggerOpen
-  ).className ?? '';
 
 export type DesktopMachineMenuOption = {
   value: MachineId;
@@ -708,9 +796,9 @@ export type DesktopRunConfigMenuProps = {
   onRecentRunConfigSelect?: (id: string) => void;
   /**
    * Agent Roles, shown above Agent. The caller scopes them to what this
-   * surface can apply: full configuration on new chats, run configuration
-   * only in existing sessions. Omit for non-Role surfaces such as schedules
-   * and review-policy settings.
+   * surface can apply: full configuration on new chats and schedules, run
+   * configuration only in existing sessions. Omit for non-Role surfaces such
+   * as review-policy settings.
    */
   agentRoles?: {
     items: ReadonlyArray<ComposerAgentRoleItem>;
@@ -765,6 +853,8 @@ export function DesktopRunConfigMenu({
     collisionAvoidance: { side: 'flip', align: 'shift', fallbackAxisSide: 'none' },
   } satisfies Pick<ComponentProps<typeof Menu.Content>, 'align' | 'collisionAvoidance'>;
   const executorConfigs = useAtomValue(getRunnableAgentConfigsAtom);
+  const machineMetaMap = useAtomValue(getMachineMetaMapAtom);
+  const onlineMachineResources = useAtomValue(onlineMachineResourcesAtom);
   const onlineMachines = useOnlineMachines(allowedMachineIds);
   const selectableAgentConfigs = availableAgentConfigs ?? executorConfigs;
   const {
@@ -913,7 +1003,11 @@ export function DesktopRunConfigMenu({
   const configFaceParts: ReactNode[] = [];
   if (modelLabel) {
     configFaceParts.push(
-      <span key="model" {...stylex.props(surface.faceText, styles.modelName)}>
+      <span
+        key="model"
+        data-run-config-truncate=""
+        {...stylex.props(surface.faceText, styles.modelName)}
+      >
         <span dir="ltr">{modelLabel}</span>
       </span>
     );
@@ -1034,11 +1128,13 @@ export function DesktopRunConfigMenu({
           configuration, so its values belong beside the button rather than
           crowding the one thing there is to click. */}
       {selectedRole ? (
-        <span {...stylex.props(surface.faceText, styles.roleName)}>{selectedRole.name}</span>
+        <span data-run-config-truncate="" {...stylex.props(surface.faceText, styles.roleName)}>
+          {selectedRole.name}
+        </span>
       ) : (
         <>
           {showAgentNameInTrigger ? (
-            <span {...stylex.props(surface.faceText, styles.agentName)}>
+            <span data-run-config-truncate="" {...stylex.props(surface.faceText, styles.agentName)}>
               {selectedAgentConfig?.name ?? emptyAgentLabel ?? agentLabel}
             </span>
           ) : null}
@@ -1057,18 +1153,18 @@ export function DesktopRunConfigMenu({
           <Tooltip.Trigger
             delay={300}
             render={
-              <button
-                type="button"
+              <ComposerFooterTrigger
+                compact
+                inert
                 aria-label={runConfigButtonAriaLabel}
                 aria-disabled
                 data-testid="run-config-trigger"
                 data-run-config-trigger=""
                 data-agent-config-id={selectedAgentConfig?.id}
                 data-machine-id={selectedAgentConfig?.machineId}
-                {...stylex.props(surface.trigger, surface.triggerCompact, surface.triggerInert)}
               >
                 {triggerFace}
-              </button>
+              </ComposerFooterTrigger>
             }
           />
           <Tooltip.Content side="top">{disabledReason}</Tooltip.Content>
@@ -1080,8 +1176,7 @@ export function DesktopRunConfigMenu({
           data-run-config-trigger=""
           data-agent-config-id={selectedAgentConfig?.id}
           data-machine-id={selectedAgentConfig?.machineId}
-          className={triggerClassName}
-          render={<button type="button" />}
+          render={<ComposerFooterTrigger compact />}
         >
           {triggerFace}
         </Menu.Trigger>
@@ -1188,32 +1283,46 @@ export function DesktopRunConfigMenu({
                   {...COMPACT_OPTION_SUBMENU_BOUNDS}
                   xstyle={styles.compactOption}
                 >
-                  {agentOptions.map(({ config }) => (
-                    <OptionItem
-                      key={`${config.id}:${config.machineId}`}
-                      identity={config}
-                      icon={
-                        <AgentIcon
-                          cliType={config.cliType}
-                          agentType={config.agentType}
-                          brandId={config.brandId}
-                          env={config.env}
-                          className={stylex.props(surface.glyph16).className}
-                        />
-                      }
-                      label={config.name}
-                      selected={
+                  {(() => {
+                    const resolvedAgentRows = agentOptions.map(({ config }) => {
+                      const isSelected =
                         config.id === agentSelection?.agentId &&
-                        config.machineId === agentSelection.machineId
-                      }
-                      onSelect={() =>
-                        onAgentConfigChange?.({
-                          agentId: config.id as AgentSelection['agentId'],
-                          machineId: config.machineId as MachineId,
-                        })
-                      }
-                    />
-                  ))}
+                        config.machineId === agentSelection.machineId;
+                      const machine = machineMetaMap.get(config.machineId);
+                      const quotaSummary = resolveAgentConfigQuotaSummary({
+                        config,
+                        machine,
+                        modelId: isSelected ? modelValue : null,
+                      });
+                      return {
+                        config,
+                        isSelected,
+                        machineName: machine?.name ?? null,
+                        machineResources: onlineMachineResources.get(config.machineId) ?? null,
+                        quotaSummary,
+                      };
+                    });
+                    const hasAnyWeeklyQuota = resolvedAgentRows.some(
+                      (row) => row.quotaSummary?.weekly != null
+                    );
+                    return resolvedAgentRows.map((row) => (
+                      <AgentOptionItem
+                        key={`${row.config.id}:${row.config.machineId}`}
+                        config={row.config}
+                        selected={row.isSelected}
+                        quotaSummary={row.quotaSummary}
+                        machineName={row.machineName}
+                        machineResources={row.machineResources}
+                        reserveCheckSlot={hasAnyWeeklyQuota}
+                        onSelect={() =>
+                          onAgentConfigChange?.({
+                            agentId: row.config.id as AgentSelection['agentId'],
+                            machineId: row.config.machineId as MachineId,
+                          })
+                        }
+                      />
+                    ));
+                  })()}
                   {agentRefresh.available && selectedAgentConfig ? (
                     <>
                       <Menu.Separator />
@@ -1230,7 +1339,8 @@ export function DesktopRunConfigMenu({
                         icon={
                           <RefreshGlyph
                             spinning={agentRefresh.refreshing}
-                            xstyle={surface.glyph14}
+                            strokeWidth={1.5}
+                            xstyle={surface.glyph16}
                           />
                         }
                         endContent={
@@ -1413,7 +1523,7 @@ export function DesktopRunConfigMenu({
               icon={
                 <ListChecks
                   {...stylex.props(surface.glyph16)}
-                  strokeWidth={1.8}
+                  strokeWidth={1.5}
                   aria-hidden="true"
                 />
               }
@@ -1432,7 +1542,7 @@ export function DesktopRunConfigMenu({
           ) : null}
           {fastSelector ? (
             <ToggleItem
-              icon={<Zap {...stylex.props(surface.glyph16)} strokeWidth={1.8} aria-hidden="true" />}
+              icon={<Zap {...stylex.props(surface.glyph16)} strokeWidth={1.5} aria-hidden="true" />}
               label={fastRowLabel}
               checked={fastOn}
               onToggle={() =>
@@ -1457,7 +1567,7 @@ export function DesktopRunConfigMenu({
                 icon={
                   <Sparkles
                     {...stylex.props(surface.glyph16)}
-                    strokeWidth={1.8}
+                    strokeWidth={1.5}
                     aria-hidden="true"
                   />
                 }
@@ -1547,7 +1657,7 @@ function permissionModeIcon(modeId: string | null): ReactNode {
   if (face.kind !== 'hidden' && face.tone === 'warning') {
     return (
       <ShieldAlert
-        {...stylex.props(surface.glyph14, surface.faceWarning)}
+        {...stylex.props(surface.glyph16, surface.faceWarning)}
         strokeWidth={1.5}
         aria-hidden="true"
       />
@@ -1623,10 +1733,9 @@ export function DesktopPermissionModeButton({
         disabled={disabled}
         aria-label={ariaLabel}
         title={ariaLabel}
-        className={iconOnlyTriggerClassName}
-        render={<button type="button" />}
+        render={<ComposerFooterTrigger icon />}
       >
-        <span {...stylex.props(surface.glyph)}>{permissionModeIcon(value ?? null)}</span>
+        {permissionModeIcon(value ?? null)}
       </Menu.Trigger>
       <Menu.Content
         align="start"
@@ -1648,11 +1757,25 @@ export function DesktopPermissionModeButton({
             <>
               <Menu.Separator />
               {permissionDefault.value(source) === value ? (
-                <Menu.Item icon={PinOff} onClick={() => permissionDefault.onChange(source, null)}>
+                <Menu.Item
+                  icon={
+                    <PinOff
+                      {...stylex.props(surface.glyph16)}
+                      strokeWidth={1.5}
+                      aria-hidden="true"
+                    />
+                  }
+                  onClick={() => permissionDefault.onChange(source, null)}
+                >
                   {t('chat.runConfig.permissionDefaultClear', 'Stop using as default')}
                 </Menu.Item>
               ) : (
-                <Menu.Item icon={Pin} onClick={() => permissionDefault.onChange(source, value)}>
+                <Menu.Item
+                  icon={
+                    <Pin {...stylex.props(surface.glyph16)} strokeWidth={1.5} aria-hidden="true" />
+                  }
+                  onClick={() => permissionDefault.onChange(source, value)}
+                >
                   {t('chat.runConfig.permissionDefaultSet', 'Use for new conversations')}
                 </Menu.Item>
               )}

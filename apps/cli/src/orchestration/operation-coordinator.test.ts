@@ -3,8 +3,9 @@ import { Cause, Effect, Exit, FiberMap, Semaphore } from 'effect';
 import { CoordinatorWorkflow } from './coordinator-workflow';
 import { progressIsSettled } from './coordinator-model';
 import { operationInboxCompletion } from './inbox/rules';
+import type { InboxBatch } from './inbox/model';
 import type { CoordinatorActivity } from './coordinator-activity';
-import type { CoordinatorPorts } from './coordinator-ports';
+import type { CoordinatorHistory, CoordinatorPorts } from './coordinator-ports';
 import { OperationRepository } from './operation-repository';
 import { operationRepositoryLayer } from './platform/operations';
 import Database from 'better-sqlite3';
@@ -21,6 +22,7 @@ import {
   getSessionRoomId,
   LODY_MAX_CHAIN_DEPTH,
   machineFlockKeys,
+  OperationCompletionContentSchema,
   type AgentConfigMeta,
   type MachineId,
   type SessionHistoryInput,
@@ -30,6 +32,8 @@ import {
 } from '@lody/shared';
 
 import { projectTurnAttention, type TurnResultAudience } from '@lody/shared/notifications';
+import { batchHistoryMembers } from './inbox/model';
+import { buildDirectChildCompletionOperationId } from './inbox/sqlite';
 import { LodyOperationCoordinator } from './operation-coordinator';
 import { LodyOperationStore } from './operation-store';
 
@@ -258,6 +262,9 @@ const makeHarness = async (options?: {
       if (batch && executionStore) {
         expect(executionStore.inbox.begin(batch, assistantTurnId)).toBe(true);
         expect(executionStore.inbox.fence(batch, assistantTurnId)).toBe(true);
+        for (const member of batchHistoryMembers(batch, executionStore.inbox.members(batch))) {
+          OperationCompletionContentSchema.parse(member);
+        }
       }
       histories.set(typedMessage.sessionId, [
         ...(histories.get(typedMessage.sessionId) ?? []),
@@ -2457,6 +2464,491 @@ describe('native coordinator failure boundaries', () => {
       }
     }
   );
+
+  it('isolates an undecodable receipt batch so healthy receipts, active Operations, and wakeInbox still progress, then recovers once readable', async () => {
+    const store = new LodyOperationStore(':memory:', () => TEST_NOW_MS);
+    const warnings: Array<{ message: string; cause: unknown }> = [];
+    const appliedActions: Array<{ sessionId: SessionId; batchId: string; status: string }> = [];
+    let wakeInboxCount = 0;
+    let badSessionBroken = true;
+
+    const badSessionId = 'session-corrupt' as SessionId;
+    const goodReceiptSessionId = 'session-healthy-receipt' as SessionId;
+    const requesterSessionId = 'requester-healthy' as SessionId;
+    const targetSessionId = 'target-healthy' as SessionId;
+    const decodeError = new Error(
+      'Decode error: (text diff retains 80 items but state only has 0)'
+    );
+
+    const batches: InboxBatch[] = [
+      {
+        workspaceId: 'workspace-1',
+        sessionId: badSessionId,
+        userId: 'user-1',
+        inputId: 'input-bad',
+        kind: 'automatic',
+        config: {},
+        batchId: 'batch-corrupt',
+        revision: 1,
+        owner: 'owner-1',
+        watermark: 1,
+        memberCount: 1,
+        chainDepth: 1,
+        state: 'settled',
+      },
+      {
+        workspaceId: 'workspace-1',
+        sessionId: goodReceiptSessionId,
+        userId: 'user-1',
+        inputId: 'input-good',
+        kind: 'automatic',
+        config: {},
+        batchId: 'batch-healthy',
+        revision: 1,
+        owner: 'owner-1',
+        watermark: 2,
+        memberCount: 1,
+        chainDepth: 1,
+        state: 'settled',
+      },
+    ];
+
+    const op = store.accept({
+      workspaceId: 'workspace-1' as WorkspaceId,
+      ownerMachineId: 'machine-1' as MachineId,
+      requesterSessionId,
+      requesterUserId: 'user-1',
+      operationId: 'healthy-op',
+      kind: 'session_chat',
+      canonicalCommand: { prompt: 'ping' },
+      frozenContinuationConfig: { inputConfig: {} },
+      initiatorChainDepth: 0,
+      createdAt: new Date(TEST_NOW_MS).toISOString(),
+      deadlineAt: new Date(TEST_NOW_MS + 60_000).toISOString(),
+      items: [
+        {
+          status: 'active',
+          target: { sessionId: targetSessionId, userTurnId: 'turn-1' },
+          inputDurable: true,
+        },
+      ],
+    }).operation;
+
+    const makeSessionHistory = (sessionId: SessionId): CoordinatorHistory => ({
+      meta: { id: sessionId } as SessionMeta,
+      readTurn: () => Effect.succeed({ state: 'missing' }),
+      readTurnOutput: () =>
+        Effect.succeed(
+          sessionId === targetSessionId
+            ? ([
+                {
+                  id: 'turn-1',
+                  role: 'user',
+                  status: 'completed',
+                  timestamp: new Date(TEST_NOW_MS).toISOString(),
+                  items: [{ type: 'text', text: 'ping' }],
+                  fileDiff: [],
+                },
+                {
+                  id: 'assistant-1',
+                  role: 'assistant',
+                  userTurnId: 'turn-1',
+                  status: 'completed',
+                  finished: true,
+                  timestamp: new Date(TEST_NOW_MS + 1000).toISOString(),
+                  items: [{ type: 'text', text: 'done' }],
+                  fileDiff: [],
+                },
+              ] as SessionHistoryInput[])
+            : []
+        ),
+      applyHistoryAction: (action) =>
+        Effect.sync(() => {
+          if (action.kind === 'operation-batch-status') {
+            appliedActions.push({
+              sessionId,
+              batchId: action.batchId,
+              status: action.status,
+            });
+          }
+        }),
+      flushLocalWrites: Effect.void,
+      observe: () => Effect.succeed(Effect.void),
+    });
+
+    const activity: CoordinatorActivity['Service'] = {
+      wake: () => Effect.void,
+      signal: () => Effect.void,
+      arm: () => Effect.void,
+      cancel: () => Effect.void,
+      cancelWhere: () => Effect.void,
+      has: () => false,
+      hasPending: () => false,
+      drain: Effect.void,
+    };
+    const ports: CoordinatorPorts['Service'] = {
+      active: () => true,
+      now: () => TEST_NOW_MS,
+      claimToken: 'claim',
+      metadata: (id) => Effect.succeed({ meta: { id } as SessionMeta }),
+      session: (id) =>
+        id === badSessionId && badSessionBroken
+          ? Effect.fail(decodeError)
+          : Effect.succeed(makeSessionHistory(id)),
+      execution: () => ({}),
+      receipts: Effect.succeed(batches),
+      depthLimited: Effect.succeed([]),
+      acknowledgeDepthLimited: () => Effect.void,
+      wakeInbox: Effect.sync(() => {
+        wakeInboxCount += 1;
+      }),
+      confirmReadable: () => Effect.void,
+      materialize: () => Effect.void,
+      warn: (message, cause) =>
+        Effect.sync(() => {
+          warnings.push({ message, cause });
+        }),
+    };
+
+    try {
+      await Effect.runPromise(
+        Effect.scoped(
+          Effect.gen(function* () {
+            const repository = yield* OperationRepository;
+            const scope = yield* Effect.scope;
+            const materializations = yield* FiberMap.make<string, void, never>();
+            const permits = yield* Semaphore.make(5);
+            const core = new CoordinatorWorkflow(
+              { workspaceId: op.workspaceId, machineId: op.ownerMachineId },
+              ports,
+              repository,
+              activity,
+              scope,
+              materializations,
+              permits
+            );
+
+            yield* core.reconcile('wake-1');
+            expect(appliedActions).toEqual([
+              { sessionId: goodReceiptSessionId, batchId: 'batch-healthy', status: 'settled' },
+            ]);
+            expect(yield* repository.get(requesterSessionId, op.operationId)).toMatchObject({
+              state: 'finished',
+            });
+            expect(wakeInboxCount).toBe(1);
+            expect(warnings).toHaveLength(1);
+            expect(warnings[0]?.message).toContain('batch-corrupt');
+            expect(warnings[0]?.message).toContain(badSessionId);
+
+            yield* core.reconcile('wake-2');
+            expect(warnings).toHaveLength(1);
+            expect(wakeInboxCount).toBe(2);
+
+            badSessionBroken = false;
+            yield* core.reconcile('wake-3');
+            expect(appliedActions).toEqual([
+              { sessionId: goodReceiptSessionId, batchId: 'batch-healthy', status: 'settled' },
+              { sessionId: badSessionId, batchId: 'batch-corrupt', status: 'settled' },
+            ]);
+          }).pipe(Effect.provide(operationRepositoryLayer(store)))
+        )
+      );
+    } finally {
+      store.close();
+    }
+  });
+
+  it('isolates an active Operation whose target cannot decode so sibling Operations still settle', async () => {
+    const store = new LodyOperationStore(':memory:', () => TEST_NOW_MS);
+    const warnings: Array<{ message: string; cause: unknown }> = [];
+    let wakeInboxCount = 0;
+    let badTargetBroken = true;
+
+    const badTargetId = 'target-corrupt' as SessionId;
+    const goodTargetId = 'target-healthy' as SessionId;
+    const badOp = store.accept({
+      workspaceId: 'workspace-1' as WorkspaceId,
+      ownerMachineId: 'machine-1' as MachineId,
+      requesterSessionId: 'requester-bad' as SessionId,
+      requesterUserId: 'user-1',
+      operationId: 'op-bad',
+      kind: 'session_chat',
+      canonicalCommand: { prompt: 'bad' },
+      frozenContinuationConfig: { inputConfig: {} },
+      initiatorChainDepth: 0,
+      createdAt: new Date(TEST_NOW_MS).toISOString(),
+      deadlineAt: new Date(TEST_NOW_MS + 60_000).toISOString(),
+      items: [
+        {
+          status: 'active',
+          target: { sessionId: badTargetId, userTurnId: 'turn-bad' },
+          inputDurable: true,
+        },
+      ],
+    }).operation;
+    const goodOp = store.accept({
+      workspaceId: 'workspace-1' as WorkspaceId,
+      ownerMachineId: 'machine-1' as MachineId,
+      requesterSessionId: 'requester-good' as SessionId,
+      requesterUserId: 'user-1',
+      operationId: 'op-good',
+      kind: 'session_chat',
+      canonicalCommand: { prompt: 'good' },
+      frozenContinuationConfig: { inputConfig: {} },
+      initiatorChainDepth: 0,
+      createdAt: new Date(TEST_NOW_MS).toISOString(),
+      deadlineAt: new Date(TEST_NOW_MS + 60_000).toISOString(),
+      items: [
+        {
+          status: 'active',
+          target: { sessionId: goodTargetId, userTurnId: 'turn-good' },
+          inputDurable: true,
+        },
+      ],
+    }).operation;
+
+    const makeSessionHistory = (sessionId: SessionId, userTurnId: string): CoordinatorHistory => ({
+      meta: { id: sessionId } as SessionMeta,
+      readTurn: () => Effect.succeed({ state: 'missing' }),
+      readTurnOutput: () =>
+        Effect.succeed([
+          {
+            id: userTurnId,
+            role: 'user',
+            status: 'completed',
+            timestamp: new Date(TEST_NOW_MS).toISOString(),
+            items: [{ type: 'text', text: 'hi' }],
+            fileDiff: [],
+          },
+          {
+            id: `assistant-${userTurnId}`,
+            role: 'assistant',
+            userTurnId,
+            status: 'completed',
+            finished: true,
+            timestamp: new Date(TEST_NOW_MS + 1000).toISOString(),
+            items: [{ type: 'text', text: 'ok' }],
+            fileDiff: [],
+          },
+        ] as SessionHistoryInput[]),
+      applyHistoryAction: () => Effect.void,
+      flushLocalWrites: Effect.void,
+      observe: () => Effect.succeed(Effect.void),
+    });
+
+    const activity: CoordinatorActivity['Service'] = {
+      wake: () => Effect.void,
+      signal: () => Effect.void,
+      arm: () => Effect.void,
+      cancel: () => Effect.void,
+      cancelWhere: () => Effect.void,
+      has: () => false,
+      hasPending: () => false,
+      drain: Effect.void,
+    };
+    const ports: CoordinatorPorts['Service'] = {
+      active: () => true,
+      now: () => TEST_NOW_MS,
+      claimToken: 'claim',
+      metadata: (id) => Effect.succeed({ meta: { id } as SessionMeta }),
+      session: (id) => {
+        if (id === badTargetId && badTargetBroken) {
+          return Effect.fail(new Error('Decode error: target state corrupt'));
+        }
+        return Effect.succeed(
+          makeSessionHistory(id, id === badTargetId ? 'turn-bad' : 'turn-good')
+        );
+      },
+      execution: () => ({}),
+      receipts: Effect.succeed([]),
+      depthLimited: Effect.succeed([]),
+      acknowledgeDepthLimited: () => Effect.void,
+      wakeInbox: Effect.sync(() => {
+        wakeInboxCount += 1;
+      }),
+      confirmReadable: () => Effect.void,
+      materialize: () => Effect.void,
+      warn: (message, cause) =>
+        Effect.sync(() => {
+          warnings.push({ message, cause });
+        }),
+    };
+
+    try {
+      await Effect.runPromise(
+        Effect.scoped(
+          Effect.gen(function* () {
+            const repository = yield* OperationRepository;
+            const scope = yield* Effect.scope;
+            const materializations = yield* FiberMap.make<string, void, never>();
+            const permits = yield* Semaphore.make(5);
+            const core = new CoordinatorWorkflow(
+              { workspaceId: badOp.workspaceId, machineId: badOp.ownerMachineId },
+              ports,
+              repository,
+              activity,
+              scope,
+              materializations,
+              permits
+            );
+
+            yield* core.reconcile('wake-1');
+            expect(
+              yield* repository.get(badOp.requesterSessionId, badOp.operationId)
+            ).toMatchObject({
+              state: 'active',
+            });
+            expect(
+              yield* repository.get(goodOp.requesterSessionId, goodOp.operationId)
+            ).toMatchObject({
+              state: 'finished',
+            });
+            expect(wakeInboxCount).toBe(1);
+            expect(warnings).toHaveLength(1);
+            expect(warnings[0]?.message).toContain('op-bad');
+            expect(warnings[0]?.message).toContain('requester-bad');
+
+            yield* core.reconcile('wake-2');
+            expect(warnings).toHaveLength(1);
+
+            badTargetBroken = false;
+            yield* core.reconcile('wake-3');
+            expect(
+              yield* repository.get(badOp.requesterSessionId, badOp.operationId)
+            ).toMatchObject({
+              state: 'finished',
+            });
+          }).pipe(Effect.provide(operationRepositoryLayer(store)))
+        )
+      );
+    } finally {
+      store.close();
+    }
+  });
+
+  it.each([
+    ['receipt', 'pure'],
+    ['receipt', 'mixed'],
+    ['operation', 'pure'],
+    ['operation', 'mixed'],
+  ] as const)(
+    'propagates %s %s interrupts out of reconcile without swallowing them',
+    async (boundary, kind) => {
+      const store = new LodyOperationStore(':memory:', () => TEST_NOW_MS);
+      const warnings: unknown[] = [];
+      const interruptCause =
+        kind === 'mixed'
+          ? Cause.combine(Cause.fail(new Error('decode failure')), Cause.interrupt(99))
+          : Cause.interrupt(99);
+
+      if (boundary === 'operation') {
+        store.accept({
+          workspaceId: 'workspace-1' as WorkspaceId,
+          ownerMachineId: 'machine-1' as MachineId,
+          requesterSessionId: 'requester-int' as SessionId,
+          requesterUserId: 'user-1',
+          operationId: 'op-int',
+          kind: 'session_chat',
+          canonicalCommand: { prompt: 'int' },
+          frozenContinuationConfig: { inputConfig: {} },
+          initiatorChainDepth: 0,
+          createdAt: new Date(TEST_NOW_MS).toISOString(),
+          deadlineAt: new Date(TEST_NOW_MS + 60_000).toISOString(),
+          items: [
+            {
+              status: 'active',
+              target: { sessionId: 'target-int' as SessionId, userTurnId: 'turn-int' },
+              inputDurable: true,
+            },
+          ],
+        });
+      }
+
+      const batches: InboxBatch[] =
+        boundary === 'receipt'
+          ? [
+              {
+                workspaceId: 'workspace-1',
+                sessionId: 'session-int',
+                userId: 'user-1',
+                inputId: 'input-int',
+                kind: 'automatic',
+                config: {},
+                batchId: 'batch-int',
+                revision: 1,
+                owner: 'owner-1',
+                watermark: 1,
+                memberCount: 1,
+                chainDepth: 1,
+                state: 'settled',
+              },
+            ]
+          : [];
+
+      const activity: CoordinatorActivity['Service'] = {
+        wake: () => Effect.void,
+        signal: () => Effect.void,
+        arm: () => Effect.void,
+        cancel: () => Effect.void,
+        cancelWhere: () => Effect.void,
+        has: () => false,
+        hasPending: () => false,
+        drain: Effect.void,
+      };
+      const ports: CoordinatorPorts['Service'] = {
+        active: () => true,
+        now: () => TEST_NOW_MS,
+        claimToken: 'claim',
+        metadata: () => Effect.failCause(interruptCause),
+        session: () => Effect.fail(new Error('unexpected session access')),
+        execution: () => ({}),
+        receipts: Effect.succeed(batches),
+        depthLimited: Effect.succeed([]),
+        acknowledgeDepthLimited: () => Effect.void,
+        wakeInbox: Effect.void,
+        confirmReadable: () => Effect.void,
+        materialize: () => Effect.void,
+        warn: (_message, cause) =>
+          Effect.sync(() => {
+            warnings.push(cause);
+          }),
+      };
+
+      try {
+        await Effect.runPromise(
+          Effect.scoped(
+            Effect.gen(function* () {
+              const repository = yield* OperationRepository;
+              const scope = yield* Effect.scope;
+              const materializations = yield* FiberMap.make<string, void, never>();
+              const permits = yield* Semaphore.make(5);
+              const core = new CoordinatorWorkflow(
+                {
+                  workspaceId: 'workspace-1' as WorkspaceId,
+                  machineId: 'machine-1' as MachineId,
+                },
+                ports,
+                repository,
+                activity,
+                scope,
+                materializations,
+                permits
+              );
+
+              const exit = yield* Effect.exit(core.reconcile('interrupt-check'));
+              expect(Exit.isFailure(exit)).toBe(true);
+              if (Exit.isFailure(exit)) {
+                expect(Cause.hasInterrupts(exit.cause)).toBe(true);
+              }
+              expect(warnings).toEqual([]);
+            }).pipe(Effect.provide(operationRepositoryLayer(store)))
+          )
+        );
+      } finally {
+        store.close();
+      }
+    }
+  );
 });
 
 it('closes Inbox and SQLite even when an execution drain has a release failure', async () => {
@@ -2479,6 +2971,181 @@ it('closes Inbox and SQLite even when an execution drain has a release failure',
   await expect(h.coordinator.stop()).resolves.toBeUndefined();
   expect(internal.store).toBeNull();
   await expect(inbox.wake()).rejects.toBeDefined();
+});
+
+it('wakes coordinator on child turn completion even while child is viewed or after human intervention', async () => {
+  let resolveSecondContinuation: (() => void) | undefined;
+  const secondContinuationDone = new Promise<void>((resolve) => {
+    resolveSecondContinuation = resolve;
+  });
+  let continuationCount = 0;
+  const h = await makeHarness({
+    afterTurnComplete: () => {
+      continuationCount += 1;
+      if (continuationCount === 2) resolveSecondContinuation?.();
+    },
+  });
+
+  h.metas.set(h.requesterSessionId, {
+    ...h.metas.get(h.requesterSessionId)!,
+    bot: { version: 1 },
+    latestUserMsgId: 'coord-root-turn',
+    lastHandledUserMsgId: 'coord-root-turn',
+  });
+  h.metas.set(h.targetSessionId, {
+    ...h.metas.get(h.targetSessionId)!,
+    title: 'Fix button alignment',
+    openedBySessionId: h.requesterSessionId,
+    processingUserMsgId: 'turn-1',
+  });
+
+  (
+    h.coordinatorOptions.workspaceDocument as unknown as {
+      getPresenceStates: () => Record<string, unknown>;
+    }
+  ).getPresenceStates = () => ({
+    viewer1: {
+      kind: 'session-viewing',
+      userId: 'user-1',
+      instanceId: 'inst-1',
+      sessionId: h.targetSessionId,
+      since: TEST_NOW_MS - 1_000,
+      updatedAt: TEST_NOW_MS,
+    },
+  });
+  h.coordinatorOptions.listSessionMetas = async () => [...h.metas.values()];
+  h.coordinatorOptions.readBotWorkItems = async () => ({});
+
+  h.coordinator.start();
+  await h.coordinator.idle();
+
+  h.histories.set(h.targetSessionId, [
+    {
+      id: 'turn-1',
+      role: 'user',
+      timestamp: '2026-07-20T00:00:00.000Z',
+      items: [{ type: 'text', text: 'work' }],
+      fileDiff: [],
+      status: 'handled',
+    },
+    {
+      id: 'assistant:turn-1',
+      role: 'assistant',
+      userTurnId: 'turn-1',
+      timestamp: '2026-07-20T00:00:02.000Z',
+      items: [{ type: 'text', text: 'Initial delegated implementation done.' }],
+      fileDiff: [],
+      finished: true,
+    },
+  ]);
+  h.metas.set(h.targetSessionId, {
+    ...h.metas.get(h.targetSessionId)!,
+    processingUserMsgId: undefined,
+    lastHandledUserMsgId: 'turn-1',
+  });
+
+  await h.coordinator.wake('target-finished-1');
+  await h.coordinator.idle();
+  await vi.waitFor(() => {
+    expect(h.continueSession).toHaveBeenCalledTimes(1);
+  });
+
+  h.histories.set(h.targetSessionId, [
+    ...(h.histories.get(h.targetSessionId) ?? []),
+    {
+      id: 'human-turn-2',
+      role: 'user',
+      userId: 'user-1',
+      timestamp: '2026-07-20T00:01:00.000Z',
+      items: [{ type: 'text', text: 'Also update the hover state and open a PR.' }],
+      fileDiff: [],
+      status: 'handled',
+    },
+    {
+      id: 'assistant:human-turn-2',
+      role: 'assistant',
+      userTurnId: 'human-turn-2',
+      timestamp: '2026-07-20T00:01:05.000Z',
+      items: [{ type: 'text', text: 'Updated hover state and opened PR #42.' }],
+      fileDiff: [],
+      finished: true,
+    },
+  ]);
+  h.metas.set(h.targetSessionId, {
+    ...h.metas.get(h.targetSessionId)!,
+    latestUserMsgId: 'human-turn-2',
+    lastHandledUserMsgId: 'human-turn-2',
+    processingUserMsgId: undefined,
+  });
+
+  await h.coordinator.wake('direct-human-turn-finished');
+  await h.coordinator.idle();
+  await secondContinuationDone;
+
+  expect(h.continueSession).toHaveBeenCalledTimes(2);
+  const secondDispatch = h.continueSession.mock.calls[1]?.[1] as {
+    inboxBatch?: { batchId: string; chainDepth: number };
+  };
+  expect(secondDispatch.inboxBatch?.chainDepth).toBe(0);
+
+  const expectedOpId = buildDirectChildCompletionOperationId(h.targetSessionId, 'human-turn-2');
+  const inspectStore = new LodyOperationStore(h.storePath, () => TEST_NOW_MS, {
+    maintenance: false,
+  });
+  const directRow = (inspectStore as unknown as { db: Database.Database }).db
+    .prepare(
+      'SELECT operation_id, chain_depth, source_turn_id, completion_json FROM inbox_results WHERE session_id = ? AND operation_id = ?'
+    )
+    .get(h.requesterSessionId, expectedOpId) as {
+    operation_id: string;
+    chain_depth: number;
+    source_turn_id: string | null;
+    completion_json: string;
+  };
+  inspectStore.close();
+  expect(directRow.operation_id).toMatch(/^[A-Za-z0-9._-]{1,64}$/);
+  expect(directRow.chain_depth).toBe(0);
+  expect(directRow.source_turn_id).toBe('coord-root-turn');
+  expect(JSON.parse(directRow.completion_json)).toMatchObject({
+    type: 'result',
+    value: {
+      items: [
+        {
+          status: 'succeeded',
+          label: 'Fix button alignment',
+          target: { sessionId: h.targetSessionId, userTurnId: 'human-turn-2' },
+          assistantTurnId: 'assistant:human-turn-2',
+          output: { text: 'Updated hover state and opened PR #42.' },
+        },
+      ],
+    },
+  });
+
+  h.histories.set(h.targetSessionId, [
+    ...(h.histories.get(h.targetSessionId) ?? []),
+    {
+      id: 'human-turn-3-cancelled',
+      role: 'user',
+      userId: 'user-1',
+      timestamp: '2026-07-20T00:02:00.000Z',
+      items: [{ type: 'text', text: 'Never mind' }],
+      fileDiff: [],
+      status: 'canceled',
+      cancellationReason: 'user_stop',
+    },
+  ]);
+  h.metas.set(h.targetSessionId, {
+    ...h.metas.get(h.targetSessionId)!,
+    latestUserMsgId: 'human-turn-3-cancelled',
+    lastHandledUserMsgId: 'human-turn-3-cancelled',
+    processingUserMsgId: undefined,
+  });
+
+  await h.coordinator.wake('direct-human-turn-cancelled');
+  await h.coordinator.idle();
+  expect(h.continueSession).toHaveBeenCalledTimes(2);
+
+  await h.coordinator.stop();
 });
 
 it('finalizes standalone session_create items as fire-and-forget without waiting or enqueueing an inbox wake', async () => {

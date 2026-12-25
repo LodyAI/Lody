@@ -113,6 +113,7 @@ describe('SessionConversationDiffPanel All Changes scope', () => {
 
   let container: HTMLDivElement;
   let root: Root;
+  let originalScrollTo: typeof HTMLElement.prototype.scrollTo;
 
   beforeEach(async () => {
     localStorage.clear();
@@ -122,6 +123,8 @@ describe('SessionConversationDiffPanel All Changes scope', () => {
       unobserve() {}
       disconnect() {}
     };
+    originalScrollTo = HTMLElement.prototype.scrollTo;
+    HTMLElement.prototype.scrollTo = vi.fn();
     container = document.createElement('div');
     document.body.appendChild(container);
     root = createRoot(container);
@@ -130,6 +133,7 @@ describe('SessionConversationDiffPanel All Changes scope', () => {
   afterEach(() => {
     act(() => root.unmount());
     container.remove();
+    HTMLElement.prototype.scrollTo = originalScrollTo;
   });
 
   const render = async (
@@ -227,18 +231,12 @@ describe('SessionConversationDiffPanel All Changes scope', () => {
 
     // Switching focusFilePath resets user-expanded overrides across BOTH viewport loading
     // and card UI state so beta.txt does not stay stranded open while unloaded.
-    const originalScrollTo = HTMLElement.prototype.scrollTo;
-    HTMLElement.prototype.scrollTo = () => {};
-    try {
-      await render({
-        scope: 'branch',
-        filePaths: ['alpha.txt', 'beta.txt'],
-        focusFilePath: 'alpha.txt',
-        fileProvider: provider,
-      });
-    } finally {
-      HTMLElement.prototype.scrollTo = originalScrollTo;
-    }
+    await render({
+      scope: 'branch',
+      filePaths: ['alpha.txt', 'beta.txt'],
+      focusFilePath: 'alpha.txt',
+      fileProvider: provider,
+    });
     const betaAfterFocus = container.querySelector('[data-diff-path="beta.txt"] [aria-expanded]');
     const alphaAfterFocus = container.querySelector('[data-diff-path="alpha.txt"] [aria-expanded]');
     expect(betaAfterFocus?.getAttribute('aria-expanded')).toBe('false');
@@ -290,5 +288,145 @@ describe('SessionConversationDiffPanel All Changes scope', () => {
       await Promise.resolve();
     });
     expect(container.textContent).toContain('v3.txt');
+  });
+
+  it('paginates All Changes via v3 DiffList on click without draining cursor or calling initDirectory', async () => {
+    const initDirectory = vi.fn(async () => ({ status: 'ok' as const, files: [] }));
+    const transportActivateFlags: boolean[] = [];
+    const { CodeCollabV3ContextClient } = await import('../src/lib/code-collab-v3');
+    const { CodeCollabSessionFileProvider } =
+      await import('../src/lib/code-collab-session-file-provider');
+    const { createCodeCollabRuntime } = await import('./code-collab-test-helpers');
+
+    const { EMPTY_SESSION_FILE_ROOT_MOUNTS } = await import('../src/lib/session-file-root-mounts');
+    const v3Client = new CodeCollabV3ContextClient({
+      sessionId: 'session-1' as SessionId,
+      initialContext: {
+        status: 'ok',
+        hostInstance: 'a'.repeat(32),
+        capabilityGeneration: 1,
+        capabilities: { codeCollabV3LocalDiffList: 1 },
+      },
+      transport: {
+        requestContext: async () => ({
+          status: 'ok',
+          hostInstance: 'a'.repeat(32),
+          capabilityGeneration: 1,
+          capabilities: { codeCollabV3LocalDiffList: 1 },
+        }),
+        query: async () => null,
+        diff: async (params: import('@lody/shared/code-collab-v3').CodeCollabV3DiffRequest) => {
+          if (params.cursor === 'page-2') {
+            return {
+              status: 'ok',
+              revision: 'r1',
+              comparisonId: 'c1',
+              base: branchBase,
+              entries: [{ path: 'second-diff.ts', status: 'ok', add: 1, del: 0 }],
+              nextCursor: null,
+              coverage: 'complete',
+              consistency: 'snapshot',
+            };
+          }
+          return {
+            status: 'ok',
+            revision: 'r1',
+            comparisonId: 'c1',
+            base: branchBase,
+            entries: [{ path: 'first-diff.ts', status: 'ok', add: 2, del: 1 }],
+            nextCursor: 'page-2',
+            coverage: 'partial',
+            consistency: 'snapshot',
+          };
+        },
+      },
+    });
+
+    const provider = new CodeCollabSessionFileProvider({
+      runtime: {
+        ...createCodeCollabRuntime({ initDirectory }),
+        diffBlobTransportOptions: async (opts: { activateDiffIndex?: boolean }) => {
+          transportActivateFlags.push(Boolean(opts.activateDiffIndex));
+          return { supported: true, scope: 'branch', persist: false };
+        },
+        readDiffFile: async () => ({ status: 'unavailable' as const, reason: 'missing' }),
+        v3: { client: v3Client, mounts: EMPTY_SESSION_FILE_ROOT_MOUNTS },
+      } as never,
+    });
+
+    await render({
+      scope: 'branch',
+      filePaths: [],
+      fileProvider: provider,
+    });
+
+    expect(container.textContent).toContain('first-diff.ts');
+    expect(container.textContent).not.toContain('second-diff.ts');
+    const loadMoreButton = [...container.querySelectorAll('button')].find((button) =>
+      button.textContent?.includes('Load more')
+    );
+    expect(loadMoreButton).toBeDefined();
+
+    await act(async () => {
+      loadMoreButton?.click();
+      await Promise.resolve();
+      await Promise.resolve();
+    });
+    expect(container.textContent).toContain('second-diff.ts');
+    expect(initDirectory).not.toHaveBeenCalled();
+    expect(transportActivateFlags.every((flag) => flag === false)).toBe(true);
+  });
+
+  it('shows a Diff | File segmented toggle in the header and switches to full file on click', async () => {
+    const onOpenFile = vi.fn();
+    await render({
+      scope: 'uncommitted',
+      focusFilePath: 'worktree.txt',
+      onOpenFile,
+    });
+
+    const viewModeTabs = container.querySelector('[role="tablist"][aria-label="View mode"]');
+    expect(viewModeTabs).not.toBeNull();
+    const diffTab = [...viewModeTabs!.querySelectorAll<HTMLButtonElement>('[role="tab"]')].find(
+      (btn) => btn.textContent === 'Diff'
+    );
+    const fileTab = [...viewModeTabs!.querySelectorAll<HTMLButtonElement>('[role="tab"]')].find(
+      (btn) => btn.textContent === 'File'
+    );
+    expect(diffTab?.getAttribute('aria-selected')).toBe('true');
+    expect(fileTab?.getAttribute('aria-selected')).toBe('false');
+
+    await act(async () => {
+      diffTab?.click();
+    });
+    expect(onOpenFile).not.toHaveBeenCalled();
+
+    await act(async () => {
+      fileTab?.click();
+    });
+    expect(onOpenFile).toHaveBeenCalledWith('worktree.txt');
+  });
+
+  it('keeps the Diff | File header when diff is unavailable and normalizes blank focusFilePath', async () => {
+    const onOpenFile = vi.fn();
+    await render({
+      mode: 'conversation',
+      filePaths: ['src/auth.ts'],
+      focusFilePath: '   ',
+      fileProvider: null,
+      fileProviderPending: false,
+      onOpenFile,
+    });
+
+    expect(container.textContent).toContain('Diff unavailable');
+    const viewModeTabs = container.querySelector('[role="tablist"][aria-label="View mode"]');
+    expect(viewModeTabs).not.toBeNull();
+    const fileTab = [...viewModeTabs!.querySelectorAll<HTMLButtonElement>('[role="tab"]')].find(
+      (btn) => btn.textContent === 'File'
+    );
+    await act(async () => {
+      fileTab?.click();
+    });
+    expect(onOpenFile).toHaveBeenCalledWith('src/auth.ts');
   });
 });

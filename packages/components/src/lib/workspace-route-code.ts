@@ -12,11 +12,17 @@ export const loadAnnualReviewPage = () =>
     default: AnnualReviewPage,
   }));
 
+export const loadPrOverviewView = () =>
+  import('@/components/prs/pr-overview-view').then(({ PrOverviewView }) => ({
+    default: PrOverviewView,
+  }));
+
 export function* workspaceRouteCode(router: RegisteredRouter): Iterable<() => Promise<unknown>> {
   yield preloadSessionDetail;
   yield loadTodayPage;
   yield loadArchiveView;
   yield loadAnnualReviewPage;
+  yield loadPrOverviewView;
   for (const route of Object.values(router.routesById)) {
     // Import the registered module without starting a route match or caching a failed match.
     if (route.lazyFn) yield route.lazyFn;

@@ -1,62 +1,85 @@
 ---
-title: "行動裝置存取"
-description: "安裝 Lody 原生行動 App，接收程式開發 Agent 通知、監控進度、檢視 diff 並核准變更。"
+title: 行動端存取
+description: 安裝 Lody 100% 原生 iOS（Swift）與 Android（Kotlin/Compose）應用程式，在手機與平板上發起對話、審閱 Diff、互動 GenUI、管理 PR 與自動化、編輯每日筆記並設定工作區。
 ---
 
-# 行動裝置存取
+# 行動端存取
 
-Lody 提供原生的 iOS 與 Android App，讓你隨時隨地都能繼續撰寫程式碼。
+Lody 的 **iOS** 與 **Android** 用戶端現已全面升級為 **100% 原生應用程式**——iOS 採用 Swift（UIKit 與 SwiftUI）打造並支援 iPhone 與 iPad，Android 採用 Kotlin（Jetpack Compose）打造並支援手機與平板。你可以在行動裝置上完成完整研發工作流：發起與引導對話、審閱 Diff、操作原生 GenUI 卡片、處理 PR 與自動化、編輯每日筆記以及管理工作區設定，同時由在線的電腦或遠端伺服器在背景執行任務。
 
-## 安裝 App
+## 安裝與平台亮點
 
-### iOS
+<Tabs items={['iOS', 'Android']}>
+<Tab value="iOS">
 
-在 iPhone 或 iPad 上安裝 Lody：
+- **安裝方式：** [在 App Store 下載](https://apps.apple.com/us/app/lody-run-code-agent-anywhere/id6761373528)（支援 iPhone 與 iPad），或加入 [TestFlight](https://testflight.apple.com/join/unptfXM3) 搶先體驗新版本。
+- **即時動態與動態島：** 在鎖定畫面與動態島即時展示 Agent 執行狀態，遇到權限請求時可直接從通知核准或拒絕，無需反覆開啟 App。
+- **系統分享延伸功能與 Universal Links：** 從任意 iOS App 直接把文字、連結、截圖或檔案分享進 Lody（離線時也會暫存本機收件匣）；輕點 `https://lody.ai/<工作區>/sessions/<id>` 連結可直達對應工作階段與分頁。
+- **原生 iOS / iPadOS 體驗：** Liquid Glass 液態玻璃導覽、iPad 自適應版面、歸檔清單雙指滑動多選、**朗讀回覆**（**設定 → 偏好設定 → 朗讀語言**），以及 **設定 → 偏好設定** 自訂應用程式圖示。
 
-- [前往 App Store 下載](https://apps.apple.com/us/app/lody-run-code-agent-anywhere/id6761373528)
+</Tab>
+<Tab value="Android">
 
-### Android
+- **安裝方式：** [在 Google Play 取得](https://play.google.com/store/apps/details?id=ai.lody.android)、從[下載頁面](/zh-hant/download)安裝最新簽章 APK，或在 [Lody Nightly](/zh-hant/download/nightly) 搶先體驗新功能。
+- **Android 16 Live Updates 與快捷核准：** 在通知欄即時追蹤 Agent 進度，並直接回應權限審批請求。
+- **系統分享面板與 App Links：** 從其他應用程式直接將文字、連結或截圖分享進 Lody；輕點 `https://lody.ai/<工作區>/sessions/<id>` 工作階段連結直接由原生 App 開啟。
+- **原生 Compose 與平板體驗：** 原生液態玻璃選單與底欄鏡頭互動、工作階段內全文搜尋、平板自適應彈窗設定與滿版鍵盤避讓。
 
-從[下載頁面](/zh-hant/download)取得最新簽章的 APK 安裝檔。
+</Tab>
+</Tabs>
 
-## 功能
+## 在原生行動端能做什麼
 
-### iOS 即時動態
+### 發起、引導與管理對話
 
-在 iPhone 上，Lody 可以在鎖定畫面與動態島顯示正在執行的 Agent 狀態。你無需重新開啟 App，就能追蹤進度。
+- **隨時開新工作階段與遠端加目錄：** 選擇任意在線機器發起對話、呼叫已儲存的 [Agent 角色](/zh-hant/docs/agent-roles)，或直接在新建對話的專案選擇器中瀏覽並新增遠端電腦上的本機資料夾。
+- **工作階段分頁、Fork 與中途切換 Agent：** 在對話內切換、左滑關閉與還原**分頁（Tabs）**；點擊輸入框的 Agent 圖示即可在同一台機器上中途切換其他 Provider；支援將任意回覆 **Fork** 到新分頁或獨立 Git Worktree（不支援原生 Fork 時可**複製上下文為 Markdown**）。
+- **後續提示建議與訊息引用：** 一鍵套用輸入框中的灰字後續建議（**Prompt suggestions**），或選取任意 Agent 回覆中的文字點擊**引用（Quote）**附帶你的註解繼續追問。
+- **排隊訊息管理面板：** Agent 仍在執行時可提前將後續指令排入佇列，在輸入框上方的折疊佇列面板中支援**立即介入（Steer / Send now）**、回到主輸入框**就地編輯**、調整順序或刪除。
+- **核准權限與回答提問：** 隨時透過原生彈窗回應指令審批與 Agent 提問，不讓背景任務乾等。
 
-當 Agent 請求權限時，Lody 也可以傳送可直接操作的即時動態提醒，讓你從 iOS 快速回應。
+### 審閱程式碼、媒體、PR 與自動化
 
-### 推播通知
+- **Diff 審閱、行評論與瀏覽專案檔案：** 檢視逐輪 [Diff](/zh-hant/docs/diff-viewer) 並新增行評論，或在 **專案 → 檔案（Projects → Files）** 中直接瀏覽目錄樹並預覽原始碼文字，無需先開工作階段。
+- **原生 GenUI 互動卡片：** 在對話中直接以原生 iOS / Android 控制項操作 [GenUI](/zh-hant/docs/genui) 測算器、圖表、流程圖與動作按鈕。
+- **圖片疊卡、原生影片播放與對話生成長圖：** 左右滑動瀏覽 Agent 傳送的圖片疊卡、全螢幕雙指縮放並複製/儲存/分享原圖；點擊本機影片卡片以系統原生播放器播放；支援大檔分塊下載，並可在對話選單中選取輪次匯出**對話分享圖片（Share as image）** PNG 卡片。
+- **PR、遠端預覽與 Automations：** 檢視關聯的 GitHub / GitLab PR（含 **Merge Queue `Queued`** 狀態、合併、Ready for review、評論與解除關聯），在 App 內直接開啟 Quick Tunnel 遠端[即時預覽](/zh-hant/docs/preview)，並檢視或恢復對話內的[自動交付與 Automation 等待](/zh-hant/docs/automations)。
 
-在以下情況接收通知：
+### 管理 Today、排程任務與工作區設定
 
-- 任務完成
-- Agent 需要核准
-- PR 已可審查
+- **Today 每日筆記與排程任務：** 從首頁頂欄開啟 [Today 每日筆記](/zh-hant/docs/today-notes)編輯大綱、插入 `@` 提及並一鍵**轉換為任務**；隨時檢視、新增、暫停或編輯[排程任務](/zh-hant/docs/scheduled-tasks)。
+- **與桌面端對齊的完整設定：** 在手機上即可直接管理**工作區一般設定與成員**、**機器（Machines）**（在線狀態、團隊共享開關、即時延遲 **Ping**）、**專案（Projects）**（Worktree 初始化/清理腳本、專案預設 MCP 覆寫、本機歷史匯入同步）、**Git 整合**（GitHub 與 GitLab）、**AI Providers**（即時額度條、重新整理模型、ACP 登入）、**Agent 角色**（多機器目標與模型/推理設定編輯）、**Prompts 快捷提示詞**與 **AI 用量**。*（新增或編輯工作區 MCP 伺服器定義仍在桌面端、Web 或 CLI 完成；對話內與專案級 MCP 開關可在行動端直接切換。）*
+- **團隊檢視、離線閱讀與無感重連：** 在**我的任務**與**團隊任務**之間切換（支援依隊友篩選）、批次清理已封存工作階段；斷網時仍可閱讀已快取對話與 Diff，切回前景時自動恢復同步，無需手動重新整理。
 
-在「設定」>「偏好設定」中啟用通知。
+## 推播通知
 
-### 監控進度
+前往 **設定 → 偏好設定 → 通知** 開啟推播，及時掌握任務完成與權限待核准。完整通知策略見[通知設定](/zh-hant/docs/notification)。
 
-即時查看 Agent 的運作情況：
+<NotificationPreview locale="zh-hant" variant="mobile" />
 
-- 即時終端機輸出
-- 檔案變更
-- 工作階段 diff 與審查意見
-- 圖片預覽，支援長按分享與儲存操作
+## 診斷與 Nightly 當機回報
 
-### 瀏覽專案檔案
+在 iOS 與 Android 上，隨時可前往 **設定 → 診斷** 匯出脫敏後的本機診斷日誌。
 
-在行動裝置的 **Projects** 分頁開啟專案，接著切換至 **Files**，即可瀏覽目錄樹並預覽文字檔案。你不需要先建立對話。
+<Accordions>
+  <Accordion title="Android Nightly 當機回報">
+    在 **Android Nightly** 測試版中，若開啟了 **設定 → 偏好設定 → 分享應用程式使用資料**，在你重新開啟 Lody 並驗證同一帳號後，應用程式會自動向 Firebase Crashlytics 上傳當機報告（可能包含例外資訊、檔案路徑與裝置資訊）。關閉該開關即可停止後續回報（SDK 仍可能在本機保留舊紀錄）。**設定 → 診斷** 中的本機診斷匯出與此相互獨立。
+  </Accordion>
+</Accordions>
 
-只要所屬機器或儲存庫提供者可用，本機專案與 GitHub 儲存庫皆支援專案檔案瀏覽。目前桌面端已支援即時檔案編輯；行動裝置編輯功能即將推出。
+## 下一步
 
-## 離線支援
-
-Lody 行動 App 在離線狀態下支援：
-
-- 檢視快取的對話
-- 檢視已儲存的 diff
-
-恢復連線後，變更會自動同步。
+<Cards>
+  <Card href="/zh-hant/docs/notification" title="通知設定">
+    設定桌面端、瀏覽器與行動端的任務完成與核准提醒。
+  </Card>
+  <Card href="/zh-hant/docs/today-notes" title="Today 每日筆記">
+    在桌面端、網頁端與手機上隨時記筆記並一鍵轉換為任務。
+  </Card>
+  <Card href="/zh-hant/docs/agent-roles" title="Agent 角色">
+    把常用設定存成一鍵預設，在手機上開任務無需逐項點選。
+  </Card>
+  <Card href="/zh-hant/docs/machines" title="機器與連線">
+    了解桌面端、遠端伺服器與團隊共享機器如何在背景執行行動端任務。
+  </Card>
+</Cards>

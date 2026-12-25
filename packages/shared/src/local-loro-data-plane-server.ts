@@ -11,18 +11,30 @@ import type { TransportRoomStatus } from 'loro-repo';
 import {
   base64ToBytes,
   buildDocUpdateChunkPayloads,
+  buildFlockDirtyKeyBundle,
   bytesToBase64,
   chunkFlockBundle,
+  computeDataPlanePayloadBudget,
   createDocUpdateTransferId,
   decodeFlockVersion,
   DocUpdateChunkAssembler,
+  encodeFlockKey,
   encodeFlockVersion,
+  extractFlockBundleEntryClocks,
+  extractFlockBundleVersion,
+  formatFlockClock,
   isEmptyFlockBundle,
+  LOCAL_LORO_DATA_PLANE_MAX_FRAME_BYTES,
   LOCAL_LORO_DATA_PLANE_MAX_PAYLOAD_BYTES,
   LOCAL_LORO_DATA_PLANE_PAYLOAD_TOO_LARGE,
   LOCAL_LORO_DATA_PLANE_PROTOCOL_VERSION,
+  measureDataPlaneFrameBytes,
+  measureDataPlaneJsonBytes,
   mergeFlockVersions,
   roomKey,
+  type FlockEntryInfoLike,
+  type FlockKeyPart,
+  type FlockSubscribeBatchLike,
   type FlockVersionVector,
   type LocalLoroDataPlaneClientMessage,
   type LocalLoroDataPlaneRoom,
@@ -31,19 +43,14 @@ import {
   type LocalLoroUpdateMessage,
 } from './local-loro-data-plane';
 
-/**
- * Flock-like CRDT (loro-repo Flock). Flock entries are self-contained LWW
- * records, so `exportJson(from)` deltas are independently importable — flock
- * rooms sync incrementally, exactly like doc rooms (per-peer version-vector
- * frontier), just with a JSON version-vector encoding.
- */
 export type LocalLoroFlockLike = {
   exportJson(from: FlockVersionVector): unknown | Promise<unknown>;
   importJson(bundle: unknown): void | Promise<void>;
   /** Exclusive/visible flock version vector — the incremental-export baseline. */
   version(): FlockVersionVector;
+  getEntry?: (key: FlockKeyPart[]) => FlockEntryInfoLike | undefined;
   commit?: () => void;
-  subscribe(listener: (batch: { source?: string }) => void): () => void;
+  subscribe(listener: (batch: FlockSubscribeBatchLike) => void): () => void;
 };
 
 /**
@@ -101,6 +108,7 @@ export type LocalLoroMachineMonitorSource = {
 
 export type LocalLoroDocRoomJoinHandler = (docId: string) => void | Promise<void>;
 export type LocalLoroFlockRoomHandler = (flockDocId: string) => void | Promise<void>;
+export type LocalLoroMetaFlockUpdateHandler = () => void | Promise<void>;
 
 export type LocalLoroDataPlaneServerOptions = {
   workspaceId: string;
@@ -121,10 +129,13 @@ export type LocalLoroDataPlaneServerOptions = {
   // are sliced into `doc-update-chunk` frames the peer reassembles before one
   // import. Only a single flock ENTRY above the budget is terminal.
   maxPayloadBytes?: number;
+  maxFrameBytes?: number;
   onDocRoomJoin?: LocalLoroDocRoomJoinHandler;
   onDocRoomLeave?: LocalLoroDocRoomJoinHandler;
   onFlockRoomJoin?: LocalLoroFlockRoomHandler;
   onFlockRoomLeave?: LocalLoroFlockRoomHandler;
+  onMetaFlockUpdate?: LocalLoroMetaFlockUpdateHandler;
+  onFlockRoomUpdate?: LocalLoroFlockRoomHandler;
   onError?: (error: unknown, context: string) => void;
   // Share one scheduler across workspace engines so no workspace's bulk export
   // can monopolize another workspace's local control path.
@@ -151,14 +162,11 @@ type DocSubscriber = {
 type FlockSubscriber = {
   peerId: string;
   connection: LocalLoroDataPlaneServerConnection;
-  // See DocSubscriber.latestJoinRequestId.
   latestJoinRequestId: string;
-  // Flock frontier the peer is known to hold — same write-time delta contract
-  // as `lastSentVV`. Advanced by MERGE only (a frontier never regresses):
-  // merged with the flock version captured before each export, and with the
-  // peer's reported version when it uploads. Fail-open: a peer whose frontier
-  // under-reports gets redundant-but-idempotent entries, never a starve.
   lastSentVersion: FlockVersionVector;
+  pendingDirtyKeys: Map<string, FlockKeyPart[]>;
+  needsFullDeltaExport: boolean;
+  uploadedClocks: Map<string, string>;
 };
 
 type DocRoomEntry = {
@@ -178,6 +186,7 @@ type FlockRoomEntry = {
   room: LocalLoroDataPlaneRoom;
   flock: LocalLoroFlockLike;
   unsubscribe: () => void;
+  changeSeq: number;
   subscribers: Map<string, FlockSubscriber>;
 };
 
@@ -237,6 +246,8 @@ export class LocalLoroDataPlaneServerLegacy {
   private docRoomLeaveHandler: LocalLoroDocRoomJoinHandler | null = null;
   private flockRoomJoinHandler: LocalLoroFlockRoomHandler | null = null;
   private flockRoomLeaveHandler: LocalLoroFlockRoomHandler | null = null;
+  private metaFlockUpdateHandler: LocalLoroMetaFlockUpdateHandler | null = null;
+  private flockRoomUpdateHandler: LocalLoroFlockRoomHandler | null = null;
   private readonly writerLegacy: LocalLoroWriterLegacy;
   private disposed = false;
   private disposeReceipt: Promise<void> | null = null;
@@ -248,6 +259,8 @@ export class LocalLoroDataPlaneServerLegacy {
     this.docRoomLeaveHandler = options.onDocRoomLeave ?? null;
     this.flockRoomJoinHandler = options.onFlockRoomJoin ?? null;
     this.flockRoomLeaveHandler = options.onFlockRoomLeave ?? null;
+    this.metaFlockUpdateHandler = options.onMetaFlockUpdate ?? null;
+    this.flockRoomUpdateHandler = options.onFlockRoomUpdate ?? null;
     if (options.presenceSource) {
       this.presenceUnsubscribe = options.presenceSource.subscribeLocalOrigin(() =>
         this.broadcastPresence()
@@ -281,6 +294,14 @@ export class LocalLoroDataPlaneServerLegacy {
 
   setFlockRoomLeaveHandler(handler: LocalLoroFlockRoomHandler | null): void {
     this.flockRoomLeaveHandler = handler;
+  }
+
+  setMetaFlockUpdateHandler(handler: LocalLoroMetaFlockUpdateHandler | null): void {
+    this.metaFlockUpdateHandler = handler;
+  }
+
+  setFlockRoomUpdateHandler(handler: LocalLoroFlockRoomHandler | null): void {
+    this.flockRoomUpdateHandler = handler;
   }
 
   publishRoomStatus(room: LocalLoroDataPlaneRoom, status: TransportRoomStatus): void {
@@ -362,6 +383,10 @@ export class LocalLoroDataPlaneServerLegacy {
 
   private get maxPayloadBytes(): number {
     return this.options.maxPayloadBytes ?? LOCAL_LORO_DATA_PLANE_MAX_PAYLOAD_BYTES;
+  }
+
+  private get maxFrameBytes(): number {
+    return this.options.maxFrameBytes ?? LOCAL_LORO_DATA_PLANE_MAX_FRAME_BYTES;
   }
 
   async handleMessage(
@@ -605,6 +630,9 @@ export class LocalLoroDataPlaneServerLegacy {
           connection,
           latestJoinRequestId: message.requestId,
           lastSentVersion: decodeFlockVersion(message.haveVersion),
+          pendingDirtyKeys: new Map(),
+          needsFullDeltaExport: false,
+          uploadedClocks: new Map(),
         });
       }
       this.enqueueJoinReply(connection, key, message.peerId, message.requestId);
@@ -633,6 +661,32 @@ export class LocalLoroDataPlaneServerLegacy {
     void Promise.resolve(this.flockRoomJoinHandler(flockDocId)).catch((error) => {
       this.options.onError?.(error, 'onFlockRoomJoin');
     });
+  }
+
+  private notifyMetaFlockUpdate(): void {
+    if (!this.metaFlockUpdateHandler) {
+      return;
+    }
+    try {
+      void Promise.resolve(this.metaFlockUpdateHandler()).catch((error) => {
+        this.options.onError?.(error, 'onMetaFlockUpdate');
+      });
+    } catch (error) {
+      this.options.onError?.(error, 'onMetaFlockUpdate');
+    }
+  }
+
+  private notifyFlockRoomUpdate(flockDocId: string): void {
+    if (!this.flockRoomUpdateHandler) {
+      return;
+    }
+    try {
+      void Promise.resolve(this.flockRoomUpdateHandler(flockDocId)).catch((error) => {
+        this.options.onError?.(error, 'onFlockRoomUpdate');
+      });
+    } catch (error) {
+      this.options.onError?.(error, 'onFlockRoomUpdate');
+    }
   }
 
   private notifyDocRoomLeave(room: LocalLoroDataPlaneRoom): void {
@@ -720,21 +774,51 @@ export class LocalLoroDataPlaneServerLegacy {
       });
       return;
     }
-    // Advance the sender's frontier with what it reports holding, so the
-    // import-triggered dirty pass exports (near-)nothing back to it. Merge, not
-    // set: a flock frontier never regresses.
     const subscriber = entry.subscribers.get(message.peerId);
+    const hasPointLookup = typeof entry.flock.getEntry === 'function';
     if (subscriber) {
-      subscriber.lastSentVersion = mergeFlockVersions(
-        subscriber.lastSentVersion,
-        decodeFlockVersion(message.haveVersion)
-      );
+      if (message.haveVersion) {
+        subscriber.lastSentVersion = mergeFlockVersions(
+          subscriber.lastSentVersion,
+          decodeFlockVersion(message.haveVersion)
+        );
+      } else if (!hasPointLookup) {
+        const bundleVersion = extractFlockBundleVersion(message.payload.bundle);
+        if (bundleVersion) {
+          subscriber.lastSentVersion = mergeFlockVersions(
+            subscriber.lastSentVersion,
+            bundleVersion
+          );
+        }
+      }
     }
-    // Dirty-marking is driven solely by the room's flock subscription: an import
-    // that actually changes the flock fires it (source 'import'), and a no-op
-    // import fires nothing — so subscribers are only synced on real change.
-    await entry.flock.importJson(message.payload.bundle);
-    entry.flock.commit?.();
+    const uploadedClocks =
+      subscriber && hasPointLookup ? extractFlockBundleEntryClocks(message.payload.bundle) : null;
+    if (subscriber && uploadedClocks) {
+      for (const [encodedKey, clockStr] of uploadedClocks) {
+        subscriber.uploadedClocks.set(encodedKey, clockStr);
+      }
+    }
+    const beforeSeq = entry.changeSeq;
+    try {
+      await entry.flock.importJson(message.payload.bundle);
+      entry.flock.commit?.();
+    } finally {
+      if (subscriber && uploadedClocks) {
+        for (const [encodedKey, clockStr] of uploadedClocks) {
+          if (subscriber.uploadedClocks.get(encodedKey) === clockStr) {
+            subscriber.uploadedClocks.delete(encodedKey);
+          }
+        }
+      }
+    }
+    if (entry.changeSeq !== beforeSeq) {
+      if (entry.room.scope === 'meta') {
+        this.notifyMetaFlockUpdate();
+      } else if (entry.room.scope === 'flock-doc') {
+        this.notifyFlockRoomUpdate(entry.room.flockDocId);
+      }
+    }
   }
 
   private async ensureRoom(room: LocalLoroDataPlaneRoom): Promise<RoomEntry> {
@@ -818,10 +902,67 @@ export class LocalLoroDataPlaneServerLegacy {
       room,
       flock,
       unsubscribe: () => {},
+      changeSeq: 0,
       subscribers: new Map(),
     };
-    entry.unsubscribe = flock.subscribe(() => this.markRoomDirty(entry));
+    entry.unsubscribe = flock.subscribe((batch: FlockSubscribeBatchLike) => {
+      entry.changeSeq += 1;
+      this.markFlockRoomDirty(entry, batch);
+    });
     return entry;
+  }
+
+  private markFlockRoomDirty(entry: FlockRoomEntry, batch: FlockSubscribeBatchLike): void {
+    if (this.disposed) {
+      return;
+    }
+    const key = roomKey(entry.room);
+    const getEntry = entry.flock.getEntry;
+    if (typeof getEntry === 'function' && Array.isArray(batch?.events)) {
+      const changedKeys = new Map<string, FlockKeyPart[]>();
+      let hasAllKeys = true;
+      for (const event of batch.events) {
+        if (Array.isArray(event?.key)) {
+          changedKeys.set(encodeFlockKey(event.key), event.key);
+        } else {
+          hasAllKeys = false;
+          break;
+        }
+      }
+      if (hasAllKeys) {
+        if (changedKeys.size === 0) {
+          this.releaseRoomIfEmptyLegacy(key, entry);
+          return;
+        }
+        for (const subscriber of entry.subscribers.values()) {
+          let addedAny = false;
+          for (const [encodedKey, keyParts] of changedKeys) {
+            if (subscriber.uploadedClocks.size > 0) {
+              const uploadedClock = subscriber.uploadedClocks.get(encodedKey);
+              if (uploadedClock !== undefined) {
+                const current = getEntry.call(entry.flock, keyParts);
+                if (current?.clock && formatFlockClock(current.clock) === uploadedClock) {
+                  subscriber.pendingDirtyKeys.delete(encodedKey);
+                  continue;
+                }
+              }
+            }
+            subscriber.pendingDirtyKeys.set(encodedKey, keyParts);
+            addedAny = true;
+          }
+          if (addedAny || subscriber.needsFullDeltaExport) {
+            this.enqueueSync(subscriber.connection, key, subscriber.peerId);
+          }
+        }
+        this.releaseRoomIfEmptyLegacy(key, entry);
+        return;
+      }
+    }
+    for (const subscriber of entry.subscribers.values()) {
+      subscriber.needsFullDeltaExport = true;
+      this.enqueueSync(subscriber.connection, key, subscriber.peerId);
+    }
+    this.releaseRoomIfEmptyLegacy(key, entry);
   }
 
   /**
@@ -1052,7 +1193,31 @@ export class LocalLoroDataPlaneServerLegacy {
         const serverVersion = bytesToBase64(serverVV.encode());
         const dataBase64 = delta.length > 0 ? bytesToBase64(delta) : null;
         docSubscriber.lastSentVV = serverVV;
-        if (dataBase64 && dataBase64.length > self.maxPayloadBytes) {
+        const primaryEnvelope =
+          joinRequestId !== null
+            ? {
+                type: 'joined' as const,
+                protocolVersion: LOCAL_LORO_DATA_PLANE_PROTOCOL_VERSION,
+                workspaceId: self.options.workspaceId,
+                peerId,
+                requestId: joinRequestId,
+                room: entry.room,
+                serverVersion,
+              }
+            : {
+                type: 'update' as const,
+                protocolVersion: LOCAL_LORO_DATA_PLANE_PROTOCOL_VERSION,
+                workspaceId: self.options.workspaceId,
+                peerId,
+                room: entry.room,
+                serverVersion,
+              };
+        const singleFrameBudget = computeDataPlanePayloadBudget({
+          maxPayloadBytes: self.maxPayloadBytes,
+          maxFrameBytes: self.maxFrameBytes,
+          envelope: primaryEnvelope,
+        });
+        if (dataBase64 && dataBase64.length > singleFrameBudget) {
           // A Loro update blob is causally dependent, so it cannot be split into
           // independently importable pieces — but it CAN be sliced at the
           // transport layer: the peer reassembles `doc-update-chunk` frames (in
@@ -1062,9 +1227,35 @@ export class LocalLoroDataPlaneServerLegacy {
           // room failure. On join the `joined` reply goes first (no payload) so
           // the client reconciles its up-sync against `serverVersion` while the
           // chunked catch-up streams in behind it.
+          if (
+            joinRequestId !== null &&
+            measureDataPlaneFrameBytes(primaryEnvelope) > self.maxFrameBytes
+          ) {
+            entry.subscribers.delete(peerId);
+            self.releaseRoomIfEmptyLegacy(key, entry);
+            return [self.payloadTooLargeError(peerId, entry.room, joinRequestId)];
+          }
+          const chunkEnvelope = {
+            type: 'update' as const,
+            protocolVersion: LOCAL_LORO_DATA_PLANE_PROTOCOL_VERSION as 7,
+            workspaceId: self.options.workspaceId,
+            peerId,
+            room: entry.room,
+            serverVersion,
+          };
+          const chunkBudget = computeDataPlanePayloadBudget({
+            maxPayloadBytes: self.maxPayloadBytes,
+            maxFrameBytes: self.maxFrameBytes,
+            envelope: chunkEnvelope,
+          });
+          if (chunkBudget <= 0) {
+            entry.subscribers.delete(peerId);
+            self.releaseRoomIfEmptyLegacy(key, entry);
+            return [self.payloadTooLargeError(peerId, entry.room, joinRequestId ?? undefined)];
+          }
           const chunkPayloads = buildDocUpdateChunkPayloads(
             dataBase64,
-            self.maxPayloadBytes,
+            chunkBudget,
             createDocUpdateTransferId()
           );
           const frames: LocalLoroDataPlaneServerMessage[] = [];
@@ -1079,20 +1270,26 @@ export class LocalLoroDataPlaneServerLegacy {
               serverVersion,
             });
           }
-          for (const payload of chunkPayloads) {
+          const lastChunkIndex = chunkPayloads.length - 1;
+          for (const [index, payload] of chunkPayloads.entries()) {
             frames.push({
               type: 'update',
               protocolVersion: LOCAL_LORO_DATA_PLANE_PROTOCOL_VERSION,
               workspaceId: self.options.workspaceId,
               peerId,
               room: entry.room,
-              serverVersion,
+              ...(index === lastChunkIndex ? { serverVersion } : {}),
               payload,
             });
           }
           return frames;
         }
         if (joinRequestId !== null) {
+          if (measureDataPlaneFrameBytes(primaryEnvelope) > self.maxFrameBytes) {
+            entry.subscribers.delete(peerId);
+            self.releaseRoomIfEmptyLegacy(key, entry);
+            return [self.payloadTooLargeError(peerId, entry.room, joinRequestId)];
+          }
           return [
             {
               type: 'joined',
@@ -1122,9 +1319,63 @@ export class LocalLoroDataPlaneServerLegacy {
         ];
       }
       const flockSubscriber = subscriber as FlockSubscriber;
-      // Same capture-before-export contract as docs, with merge-only advance.
+      if (
+        joinRequestId === null &&
+        !flockSubscriber.needsFullDeltaExport &&
+        typeof entry.flock.getEntry === 'function'
+      ) {
+        if (flockSubscriber.pendingDirtyKeys.size === 0) {
+          return [];
+        }
+        const dirtyKeys = flockSubscriber.pendingDirtyKeys;
+        flockSubscriber.pendingDirtyKeys = new Map();
+        let bundle: unknown;
+        try {
+          bundle = buildFlockDirtyKeyBundle(entry.flock, dirtyKeys);
+        } catch (error) {
+          flockSubscriber.needsFullDeltaExport = true;
+          return yield* Effect.fail(error);
+        }
+        if (isEmptyFlockBundle(bundle)) {
+          return [];
+        }
+        const updateEnvelope = {
+          type: 'update' as const,
+          protocolVersion: LOCAL_LORO_DATA_PLANE_PROTOCOL_VERSION as 7,
+          workspaceId: self.options.workspaceId,
+          peerId,
+          room: entry.room,
+        };
+        const payloadBudget = computeDataPlanePayloadBudget({
+          maxPayloadBytes: self.maxPayloadBytes,
+          maxFrameBytes: self.maxFrameBytes,
+          envelope: updateEnvelope,
+        });
+        const chunks = chunkFlockBundle(bundle, payloadBudget);
+        if (!chunks) {
+          entry.subscribers.delete(peerId);
+          self.releaseRoomIfEmptyLegacy(key, entry);
+          return [self.payloadTooLargeError(peerId, entry.room)];
+        }
+        return chunks.map((chunk) => ({
+          ...updateEnvelope,
+          payload: { kind: 'flock-json', bundle: chunk },
+        }));
+      }
+
+      const hadFullFlag = flockSubscriber.needsFullDeltaExport;
+      flockSubscriber.needsFullDeltaExport = false;
+      flockSubscriber.pendingDirtyKeys = new Map();
       const have = entry.flock.version();
-      const bundle = yield* exportLocalFlock(entry.flock, flockSubscriber.lastSentVersion);
+      const bundle = yield* exportLocalFlock(entry.flock, flockSubscriber.lastSentVersion).pipe(
+        Effect.tapError(() =>
+          Effect.sync(() => {
+            if (hadFullFlag) {
+              flockSubscriber.needsFullDeltaExport = true;
+            }
+          })
+        )
+      );
 
       // exportJson may yield. A newer join can replace this subscriber while the
       // export is running, including on the same connection. Do not send the old
@@ -1153,56 +1404,116 @@ export class LocalLoroDataPlaneServerLegacy {
       // baseline (`exportJson(from = serverVersion)` would then skip client-ahead
       // entries forever, e.g. after a dropped upload frame).
       const serverVersion = encodeFlockVersion(have);
-      if (isEmptyFlockBundle(bundle)) {
-        if (joinRequestId !== null) {
+      if (joinRequestId !== null) {
+        const joinedEnvelope = {
+          type: 'joined' as const,
+          protocolVersion: LOCAL_LORO_DATA_PLANE_PROTOCOL_VERSION as 7,
+          workspaceId: self.options.workspaceId,
+          peerId,
+          requestId: joinRequestId,
+          room: entry.room,
+          serverVersion,
+        };
+        if (measureDataPlaneFrameBytes(joinedEnvelope) > self.maxFrameBytes) {
+          entry.subscribers.delete(peerId);
+          self.releaseRoomIfEmptyLegacy(key, entry);
+          return [self.payloadTooLargeError(peerId, entry.room, joinRequestId)];
+        }
+        if (isEmptyFlockBundle(bundle)) {
+          return [joinedEnvelope];
+        }
+        const joinedPayloadBudget = computeDataPlanePayloadBudget({
+          maxPayloadBytes: self.maxPayloadBytes,
+          maxFrameBytes: self.maxFrameBytes,
+          envelope: joinedEnvelope,
+        });
+        if (
+          joinedPayloadBudget > 0 &&
+          measureDataPlaneJsonBytes(bundle) <= joinedPayloadBudget
+        ) {
           return [
             {
-              type: 'joined',
-              protocolVersion: LOCAL_LORO_DATA_PLANE_PROTOCOL_VERSION,
-              workspaceId: self.options.workspaceId,
-              peerId,
-              requestId: joinRequestId,
-              room: entry.room,
-              serverVersion,
+              ...joinedEnvelope,
+              payload: { kind: 'flock-json', bundle },
             },
           ];
         }
-        return [];
-      }
-      const chunks = chunkFlockBundle(bundle, self.maxPayloadBytes);
-      if (!chunks) {
-        // A single flock ENTRY above the frame budget — pathological (chunking
-        // already replaced every realistic oversize). Terminal, like docs.
-        entry.subscribers.delete(peerId);
-        self.releaseRoomIfEmptyLegacy(key, entry);
-        return [self.payloadTooLargeError(peerId, entry.room, joinRequestId ?? undefined)];
-      }
-      const frames: LocalLoroDataPlaneServerMessage[] = [];
-      for (const [index, chunk] of chunks.entries()) {
-        if (joinRequestId !== null && index === 0) {
-          frames.push({
-            type: 'joined',
-            protocolVersion: LOCAL_LORO_DATA_PLANE_PROTOCOL_VERSION,
-            workspaceId: self.options.workspaceId,
-            peerId,
-            requestId: joinRequestId,
-            room: entry.room,
-            serverVersion,
-            payload: { kind: 'flock-json', bundle: chunk },
-          });
-          continue;
-        }
-        frames.push({
-          type: 'update',
-          protocolVersion: LOCAL_LORO_DATA_PLANE_PROTOCOL_VERSION,
+        // Multi-chunk catch-up (or a single bundle that only fits once separated
+        // from a large `serverVersion`): send `joined` first without a payload
+        // (advertising `catchUpChunks`) so the reply frame stays small and cannot
+        // overflow the relay cap, then stream chunked `update` frames tagged with
+        // `requestId` behind it without repeating `serverVersion` on every chunk.
+        const updateEnvelope = {
+          type: 'update' as const,
+          protocolVersion: LOCAL_LORO_DATA_PLANE_PROTOCOL_VERSION as 7,
           workspaceId: self.options.workspaceId,
           peerId,
+          requestId: joinRequestId,
           room: entry.room,
-          serverVersion,
-          payload: { kind: 'flock-json', bundle: chunk },
+        };
+        const updatePayloadBudget = computeDataPlanePayloadBudget({
+          maxPayloadBytes: self.maxPayloadBytes,
+          maxFrameBytes: self.maxFrameBytes,
+          envelope: updateEnvelope,
         });
+        const chunks = chunkFlockBundle(bundle, updatePayloadBudget);
+        if (!chunks) {
+          // A single flock ENTRY above the frame budget — pathological (chunking
+          // already replaced every realistic oversize). Terminal, like docs.
+          entry.subscribers.delete(peerId);
+          self.releaseRoomIfEmptyLegacy(key, entry);
+          return [self.payloadTooLargeError(peerId, entry.room, joinRequestId)];
+        }
+        const joinedWithCatchUp = {
+          ...joinedEnvelope,
+          catchUpChunks: chunks.length,
+        };
+        if (measureDataPlaneFrameBytes(joinedWithCatchUp) > self.maxFrameBytes) {
+          entry.subscribers.delete(peerId);
+          self.releaseRoomIfEmptyLegacy(key, entry);
+          return [self.payloadTooLargeError(peerId, entry.room, joinRequestId)];
+        }
+        const frames: LocalLoroDataPlaneServerMessage[] = [joinedWithCatchUp];
+        for (const chunk of chunks) {
+          frames.push({
+            ...updateEnvelope,
+            payload: { kind: 'flock-json', bundle: chunk },
+          });
+        }
+        return frames;
       }
-      return frames;
+
+      if (isEmptyFlockBundle(bundle)) {
+        return [];
+      }
+      const updateEnvelopeWithVersion = {
+        type: 'update' as const,
+        protocolVersion: LOCAL_LORO_DATA_PLANE_PROTOCOL_VERSION,
+        workspaceId: self.options.workspaceId,
+        peerId,
+        room: entry.room,
+        serverVersion,
+      };
+      const payloadBudget = computeDataPlanePayloadBudget({
+        maxPayloadBytes: self.maxPayloadBytes,
+        maxFrameBytes: self.maxFrameBytes,
+        envelope: updateEnvelopeWithVersion,
+      });
+      const chunks = chunkFlockBundle(bundle, payloadBudget);
+      if (!chunks) {
+        entry.subscribers.delete(peerId);
+        self.releaseRoomIfEmptyLegacy(key, entry);
+        return [self.payloadTooLargeError(peerId, entry.room)];
+      }
+      return chunks.map((chunk, index) => ({
+        type: 'update',
+        protocolVersion: LOCAL_LORO_DATA_PLANE_PROTOCOL_VERSION,
+        workspaceId: self.options.workspaceId,
+        peerId,
+        room: entry.room,
+        ...(index === 0 ? { serverVersion } : {}),
+        payload: { kind: 'flock-json', bundle: chunk },
+      }));
     });
   }
 

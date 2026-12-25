@@ -2,14 +2,18 @@
 import { act } from 'react';
 import { createRoot, type Root } from 'react-dom/client';
 import { createStore, Provider } from 'jotai';
-import { afterEach, beforeEach, describe, expect, it } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
 import {
+  botModeBetaEnabledAtom,
+  botModeFeatureEnabledAtom,
   developerModeEnabledAtom,
   inboxBetaEnabledAtom,
   inboxFeatureEnabledAtom,
   internalExtensionsBetaEnabledAtom,
   internalExtensionsFeatureEnabledAtom,
+  lodyAgentBetaEnabledAtom,
+  lodyAgentFeatureEnabledAtom,
 } from '../src/atoms/settings';
 import { MobileAboutSettings } from '../src/components/mobile/mobile-about-settings';
 
@@ -18,6 +22,7 @@ import { PlatformContext } from '@lody/platform/react';
 import { useVisibleSettingsTabs } from '../src/components/settings/settings-tabs';
 import { TEST_CLOUD_PLATFORM, TestCloudPlatformProvider } from './test-platform';
 import { initI18n } from '../src/i18n';
+import { setElectronIpcBridgeOverride } from '../src/lib/electron-ipc-client';
 
 (
   globalThis as typeof globalThis & { IS_REACT_ACT_ENVIRONMENT?: boolean }
@@ -86,6 +91,8 @@ beforeEach(async () => {
 afterEach(() => {
   act(() => root.unmount());
   container.remove();
+  setElectronIpcBridgeOverride(null);
+  vi.unstubAllGlobals();
 });
 
 describe('MobileAboutSettings developer mode', () => {
@@ -208,6 +215,43 @@ describe('MobileAboutSettings developer mode', () => {
     expect(store.get(inboxFeatureEnabledAtom)).toBe(true);
     expect(switchLabelled('Inbox')?.getAttribute('aria-checked')).toBe('true');
   });
+
+  it('ignores Electron runtime version from updater and surfaces Runtime diagnostics under Developer mode', async () => {
+    vi.stubGlobal('__APP_VERSION__', '0.113.1');
+    vi.stubGlobal('__LODY_ELECTRON__', true);
+    vi.stubGlobal('__LODY_PLATFORM__', {
+      os: 'darwin',
+      homeDir: '/Users/dev',
+      electronVersion: '44.12.1',
+      chromiumVersion: '134.0.6998.205',
+    });
+    setElectronIpcBridgeOverride({
+      async invoke(channel) {
+        if (channel === 'updater.getState') {
+          return {
+            phase: 'disabled',
+            currentVersion: '44.12.1',
+            disabledReason: 'updater_disabled_in_dev',
+          };
+        }
+        return { ok: true };
+      },
+    });
+
+    const store = createStore();
+    render(store);
+    await act(async () => {});
+
+    expect(container.textContent).toContain('0.113.1');
+    expect(container.textContent).not.toContain('44.12.1');
+    expect(container.textContent).not.toContain('Runtime');
+
+    for (let i = 0; i < 7; i += 1) act(() => revealRow().click());
+    act(() => switchLabelled('Developer mode')?.click());
+
+    expect(container.textContent).toContain('Runtime');
+    expect(container.textContent).toContain('Electron 44.12.1 · Chromium 134.0.6998.205');
+  });
 });
 
 it('requires both developer and internal-extension opt-ins for settings discovery', () => {
@@ -240,6 +284,63 @@ it('requires both developer and internal-extension opt-ins for settings discover
   act(() => store.set(developerModeEnabledAtom, false));
   expect(container.textContent).not.toContain('plugins');
   expect(store.get(internalExtensionsBetaEnabledAtom)).toBe(true);
+});
+
+it('gates Bot beta independently behind Developer mode and defaults it to off', () => {
+  const store = createStore();
+  render(store);
+
+  expect(store.get(botModeBetaEnabledAtom)).toBe(false);
+  expect(store.get(botModeFeatureEnabledAtom)).toBe(false);
+  expect(switchLabelled('Bot')).toBeNull();
+
+  // Enabling Developer mode and Lody Agent alone does not enable Bot mode.
+  act(() => {
+    store.set(developerModeEnabledAtom, true);
+    store.set(lodyAgentBetaEnabledAtom, true);
+  });
+  expect(store.get(lodyAgentFeatureEnabledAtom)).toBe(true);
+  expect(store.get(botModeFeatureEnabledAtom)).toBe(false);
+
+  // Bot switch works independently even when Lody Agent is off.
+  act(() => store.set(lodyAgentBetaEnabledAtom, false));
+  const botSwitch = switchLabelled('Bot');
+  expect(botSwitch).not.toBeNull();
+  expect(botSwitch?.disabled).toBe(false);
+  expect(botSwitch?.getAttribute('aria-checked')).toBe('false');
+
+  act(() => botSwitch?.click());
+  expect(store.get(botModeBetaEnabledAtom)).toBe(true);
+  expect(store.get(botModeFeatureEnabledAtom)).toBe(true);
+  expect(botSwitch?.getAttribute('aria-checked')).toBe('true');
+
+  // Turning off Developer mode disables Bot immediately while preserving opt-in.
+  act(() => store.set(developerModeEnabledAtom, false));
+  expect(store.get(botModeBetaEnabledAtom)).toBe(true);
+  expect(store.get(botModeFeatureEnabledAtom)).toBe(false);
+
+  function Entries() {
+    return (
+      <>
+        {useVisibleSettingsTabs().map((tab) => (
+          <span key={tab.id}>{tab.id}</span>
+        ))}
+      </>
+    );
+  }
+  act(() =>
+    root.render(
+      <TestCloudPlatformProvider>
+        <Provider store={store}>
+          <Entries />
+        </Provider>
+      </TestCloudPlatformProvider>
+    )
+  );
+  expect(container.textContent).not.toContain('bot');
+
+  act(() => store.set(developerModeEnabledAtom, true));
+  expect(container.textContent).toContain('bot');
 });
 
 it('does not let extension deep links or retained workflow catalogs bypass the disabled master switch', async () => {
@@ -285,6 +386,72 @@ it('opts into Internal extensions through the Beta switch without enabling other
   act(() => toggle?.click());
   expect(store.get(internalExtensionsFeatureEnabledAtom)).toBe(true);
   expect(store.get(inboxBetaEnabledAtom)).toBe(false);
+  expect(store.get(lodyAgentBetaEnabledAtom)).toBe(false);
   act(() => toggle?.click());
   expect(store.get(internalExtensionsFeatureEnabledAtom)).toBe(false);
+});
+
+it('toggles Lody Agent from Mobile Beta features and keeps the opt-in across Developer mode toggles', () => {
+  const store = createStore();
+  render(store);
+
+  for (let i = 0; i < 7; i += 1) act(() => revealRow().click());
+  expect(switchLabelled('Lody Agent')).toBeNull();
+
+  act(() => switchLabelled('Developer mode')?.click());
+  const toggle = switchLabelled('Lody Agent');
+  expect(toggle).not.toBeNull();
+  expect(store.get(lodyAgentBetaEnabledAtom)).toBe(false);
+  expect(store.get(lodyAgentFeatureEnabledAtom)).toBe(false);
+
+  act(() => toggle?.click());
+  expect(store.get(lodyAgentBetaEnabledAtom)).toBe(true);
+  expect(store.get(lodyAgentFeatureEnabledAtom)).toBe(true);
+  expect(toggle?.getAttribute('aria-checked')).toBe('true');
+
+  // Turning Developer mode off disables the feature while preserving the opt-in.
+  act(() => switchLabelled('Developer mode')?.click());
+  expect(store.get(lodyAgentBetaEnabledAtom)).toBe(true);
+  expect(store.get(lodyAgentFeatureEnabledAtom)).toBe(false);
+  expect(switchLabelled('Lody Agent')).toBeNull();
+
+  // Re-enabling Developer mode restores Lody Agent availability and switch state.
+  for (let i = 0; i < 7; i += 1) act(() => revealRow().click());
+  act(() => switchLabelled('Developer mode')?.click());
+  expect(store.get(lodyAgentFeatureEnabledAtom)).toBe(true);
+  expect(switchLabelled('Lody Agent')?.getAttribute('aria-checked')).toBe('true');
+
+  act(() => switchLabelled('Lody Agent')?.click());
+  expect(store.get(lodyAgentBetaEnabledAtom)).toBe(false);
+  expect(store.get(lodyAgentFeatureEnabledAtom)).toBe(false);
+});
+
+it('requires both Developer mode and Lody Agent Beta opt-in to expose the Lody Agent settings tab', () => {
+  const store = createStore();
+  function Entries() {
+    return (
+      <>
+        {useVisibleSettingsTabs().map((tab) => (
+          <span key={tab.id}>{tab.id}</span>
+        ))}
+      </>
+    );
+  }
+  act(() =>
+    root.render(
+      <TestCloudPlatformProvider>
+        <Provider store={store}>
+          <Entries />
+        </Provider>
+      </TestCloudPlatformProvider>
+    )
+  );
+  expect(container.textContent).not.toContain('lody-agent');
+  act(() => store.set(developerModeEnabledAtom, true));
+  expect(container.textContent).not.toContain('lody-agent');
+  act(() => store.set(lodyAgentBetaEnabledAtom, true));
+  expect(container.textContent).toContain('lody-agent');
+  act(() => store.set(developerModeEnabledAtom, false));
+  expect(container.textContent).not.toContain('lody-agent');
+  expect(store.get(lodyAgentBetaEnabledAtom)).toBe(true);
 });

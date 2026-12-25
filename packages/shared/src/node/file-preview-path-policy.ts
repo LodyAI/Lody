@@ -340,6 +340,9 @@ const LODY_UNCONDITIONAL_SECRET_ENTRIES = new Set([
   'sorbet',
   'codex-profiles',
   'agent-profiles',
+  'mcp-auth',
+  'plugin-config',
+  'bot-connectors',
   'magpie',
   'deepseek-harness',
   'share-delivery-keys',
@@ -347,6 +350,7 @@ const LODY_UNCONDITIONAL_SECRET_ENTRIES = new Set([
   'gh-session-bin',
   'shell-env',
   'loro-repo',
+  'memories',
 ]);
 
 function isMissing(code: string): boolean {
@@ -450,7 +454,10 @@ function isWindowsStylePath(value: string): boolean {
 function relativeSegmentsFromBase(baseRoot: string, targetPath: string): readonly string[] | null {
   if (isWindowsStylePath(baseRoot) || isWindowsStylePath(targetPath)) {
     const normalizeWin = (input: string) =>
-      path.resolve(input).replace(/[\\/]+$/u, '').toLocaleLowerCase('en-US');
+      path
+        .resolve(input)
+        .replace(/[\\/]+$/u, '')
+        .toLocaleLowerCase('en-US');
     const normBase = normalizeWin(baseRoot);
     const normTarget = normalizeWin(targetPath);
     if (normTarget === normBase) return [];
@@ -601,6 +608,21 @@ function collectLinkedRuleTargets(
   }
 }
 
+// Remote Collab additionally protects credential paths when a project root is
+// itself a home directory. Project .env files keep the Rust Host's policy.
+const COLLAB_ROOT_RULES = compileSubpathRules(
+  HOME_SENSITIVE_SUBPATHS.filter(([first]) => first !== '.env' && first !== '.env.local')
+);
+export function collabPathRestricted(root: string) {
+  const sensitive = createSensitivePathMatcher({
+    homeDir: os.homedir(),
+    env: process.env,
+    sessionRoots: [root],
+  });
+  return (target: string) =>
+    sensitive(target) || matchesCompiledRules([root], COLLAB_ROOT_RULES, target);
+}
+
 function createSensitivePathMatcher(args: {
   readonly homeDir: string;
   readonly env: NodeJS.ProcessEnv;
@@ -692,7 +714,9 @@ function createSensitivePathMatcher(args: {
     path.sep === '\\'
       ? [
           {
-            roots: expandBaseVariants([env.SystemRoot?.trim() || env.WINDIR?.trim() || 'C:\\Windows']),
+            roots: expandBaseVariants([
+              env.SystemRoot?.trim() || env.WINDIR?.trim() || 'C:\\Windows',
+            ]),
             rawRules: [['System32', 'config']] as readonly PathSegments[],
             rules: compileSubpathRules([['System32', 'config']]),
           },
@@ -704,7 +728,12 @@ function createSensitivePathMatcher(args: {
         ]
       : [];
 
-  collectLinkedRuleTargets(homeRoots, HOME_SENSITIVE_SUBPATHS, COMPILED_HOME_RULES, linkedSecretTargets);
+  collectLinkedRuleTargets(
+    homeRoots,
+    HOME_SENSITIVE_SUBPATHS,
+    COMPILED_HOME_RULES,
+    linkedSecretTargets
+  );
   collectLinkedRuleTargets(
     xdgConfigRoots,
     XDG_CONFIG_SENSITIVE_SUBPATHS,
@@ -825,12 +854,12 @@ function toLexicalPath(
 }
 
 /**
-  * The spellings of one request we are willing to look for on disk, in priority
-  * order. The verbatim string always wins: a file really can be named `" a.md"`
-  * or `"draft .md"`, and trimming first would make it permanently unopenable.
-  * The trimmed spelling is only a fallback, for whitespace a caller picked up in
-  * transit rather than from the filename.
-  */
+ * The spellings of one request we are willing to look for on disk, in priority
+ * order. The verbatim string always wins: a file really can be named `" a.md"`
+ * or `"draft .md"`, and trimming first would make it permanently unopenable.
+ * The trimmed spelling is only a fallback, for whitespace a caller picked up in
+ * transit rather than from the filename.
+ */
 function buildLexicalCandidates(
   requested: string,
   workspaceRoot: string | null,

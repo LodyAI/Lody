@@ -1,3 +1,7 @@
+import fs from 'node:fs';
+import http from 'node:http';
+import os from 'node:os';
+import path from 'node:path';
 import { describe, expect, vi } from 'vitest';
 import { it } from '@effect/vitest';
 import { Effect, Exit, Scope } from 'effect';
@@ -7,9 +11,11 @@ import {
   type MachineId,
   type SessionId,
   type SessionStatus,
+  type WorkspaceId,
 } from '@lody/shared';
 import type { Logger } from '@/utils/logger';
 import { captureMessage, isErrorReportingEnabled } from '@/instrument';
+import { TonboHoldManager } from '../tonbo-hold';
 import {
   makeSessionActivePresence,
   SessionPresenceHost,
@@ -334,6 +340,50 @@ describe('native session presence leases', () => {
         })
       )
   );
+
+  it.effect(
+    'scopes out-of-turn permission waits with refcounting, heartbeat persistence, and active-lease shadowing',
+    () =>
+      Effect.scoped(
+        Effect.gen(function* () {
+          const h = yield* harness({ intervalMs: 3_000 });
+          h.owner.setNativeWork(sessionId, 'running');
+          yield* TestClock.adjust(1_000);
+          expect(h.entries.get(sessionId)).toEqual({ type: 'running' });
+
+          const wait1 = yield* Scope.make();
+          const wait2 = yield* Scope.make();
+          yield* Scope.provide(h.owner.holdPermissionWait(sessionId), wait1);
+          yield* Scope.provide(h.owner.holdPermissionWait(sessionId), wait2);
+          expect(h.entries.get(sessionId)).toEqual({ type: 'requestPermission' });
+          expect(h.owner.activeSessionCount()).toBe(1);
+
+          // Reconciler keeps requestPermission heartbeating past intervalMs.
+          const writesBefore = h.writes.length;
+          yield* TestClock.adjust(4_000);
+          expect(h.writes.length).toBeGreaterThan(writesBefore);
+          expect(h.entries.get(sessionId)).toEqual({ type: 'requestPermission' });
+
+          // Closing one overlapping wait preserves requestPermission until the last closes.
+          yield* close(wait1);
+          expect(h.entries.get(sessionId)).toEqual({ type: 'requestPermission' });
+
+          // An active turn lease shadows the out-of-turn wait; releasing it restores requestPermission.
+          const turnLease = yield* Scope.make();
+          yield* Scope.provide(h.owner.hold(sessionId, 'thinking'), turnLease);
+          expect(h.entries.get(sessionId)).toEqual({ type: 'running' });
+          yield* close(turnLease);
+          expect(h.entries.get(sessionId)).toEqual({ type: 'requestPermission' });
+
+          // Closing the last wait falls back to native work, or clears when idle.
+          h.owner.setNativeWork(sessionId, null);
+          yield* close(wait2);
+          expect(h.entries.has(sessionId)).toBe(false);
+          expect(h.owner.getStatus(sessionId)).toBeNull();
+          expect(h.owner.activeSessionCount()).toBe(0);
+        })
+      )
+  );
 });
 
 describe('Legacy entry ownership', () => {
@@ -430,6 +480,163 @@ describe('Legacy entry ownership', () => {
       expect(entries.size).toBe(0);
     } finally {
       vi.useRealTimers();
+    }
+  });
+
+  it('keeps Tonbo cloud hold alive across post-turn native work and late updates, but releases during permission waits', async () => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'lody-presence-tonbo-'));
+    const socketPath = path.join(dir, 'hold.sock');
+    const requests: Array<{ method: string; url: string; body: string }> = [];
+    const server = http.createServer((req, res) => {
+      const chunks: Buffer[] = [];
+      req.on('data', (chunk: Buffer) => chunks.push(chunk));
+      req.on('end', () => {
+        requests.push({
+          method: req.method ?? '',
+          url: req.url ?? '',
+          body: Buffer.concat(chunks).toString('utf8'),
+        });
+        res.writeHead(200, { 'Content-Type': 'application/json' });
+        res.end('{"ok":true}');
+      });
+    });
+    await new Promise<void>((resolve, reject) => {
+      server.once('error', reject);
+      server.listen(socketPath, () => {
+        server.off('error', reject);
+        resolve();
+      });
+    });
+
+    vi.useFakeTimers();
+    const hold = new TonboHoldManager({
+      env: { LODY_TONBO_HOLD_SOCKET: socketPath },
+      timers: {
+        now: () => Date.now(),
+        setTimeout: (fn, ms) => globalThis.setTimeout(fn, ms),
+        clearTimeout: (handle) => globalThis.clearTimeout(handle),
+        setInterval: (fn, ms) => globalThis.setInterval(fn, ms),
+        clearInterval: (handle) => globalThis.clearInterval(handle),
+      },
+    });
+    const entries = new Map<SessionId, SessionStatus>();
+    const controller = new SessionActivePresenceControllerLegacy(
+      {
+        publishSessionPresence: (id, _machine, status) => {
+          entries.set(id, status);
+        },
+        clearSessionPresence: (id) => {
+          entries.delete(id);
+        },
+      },
+      machineId,
+      logger,
+      {
+        intervalMs: 30_000,
+        lateStreamActivityTtlMs: 30_000,
+        now: () => Date.now(),
+        tonboHold: hold,
+        workspaceId: 'ws-presence-hold' as WorkspaceId,
+      }
+    );
+
+    try {
+      // 1. Active turn starts -> acquires 10-minute (600s) hold.
+      const lease = Effect.runSync(Scope.make());
+      await Effect.runPromise(Scope.provide(controller.native.hold(sessionId, 'thinking'), lease));
+      await hold.flush();
+      expect(requests).toEqual([
+        { method: 'PUT', url: '/holds/lody-active', body: '{"seconds":600}' },
+      ]);
+
+      // 2. Permission wait does NOT keep active hold; after 10 minutes idle window expires -> DELETE.
+      controller.setPhase(sessionId, 'requestPermission');
+      await hold.flush();
+      await vi.advanceTimersByTimeAsync(600_000);
+      await hold.flush();
+      expect(requests.at(-1)?.method).toBe('DELETE');
+
+      // 3. Resuming thinking immediately re-acquires hold with PUT.
+      const countAfterPermSleep = requests.length;
+      controller.setPhase(sessionId, 'thinking');
+      await hold.flush();
+      expect(requests.length).toBe(countAfterPermSleep + 1);
+      expect(requests.at(-1)?.method).toBe('PUT');
+
+      // 4. Turn ends while subagent / native work is still running -> hold MUST stay active past 10 minutes!
+      controller.native.setNativeWork(sessionId, 'running');
+      await Effect.runPromise(close(lease));
+      expect(entries.get(sessionId)).toEqual({ type: 'running' });
+
+      const countBeforeSubagentWait = requests.length;
+      await vi.advanceTimersByTimeAsync(720_000); // 12 minutes (> 10 minute idle window)
+      await hold.flush();
+      expect(requests.slice(countBeforeSubagentWait).every((r) => r.method === 'PUT')).toBe(true);
+      expect(requests.length).toBeGreaterThan(countBeforeSubagentWait);
+
+      // 5. Post-turn native work waiting on permission (`requires_action`) publishes `requestPermission`
+      //    and MUST release the active hold instead of keeping the machine awake forever.
+      controller.native.setNativeWork(sessionId, 'requires_action');
+      await vi.advanceTimersByTimeAsync(1_000);
+      await hold.flush();
+      expect(entries.get(sessionId)).toEqual({ type: 'requestPermission' });
+
+      await vi.advanceTimersByTimeAsync(598_000);
+      await hold.flush();
+      expect(requests.at(-1)?.method).toBe('PUT');
+
+      await vi.advanceTimersByTimeAsync(2_000);
+      await hold.flush();
+      expect(requests.at(-1)?.method).toBe('DELETE');
+
+      // Resuming native running work re-acquires PUT immediately, then finishing clears presence & sleeps after 10m.
+      const countAfterNativePermSleep = requests.length;
+      controller.native.setNativeWork(sessionId, 'running');
+      await vi.advanceTimersByTimeAsync(1_000);
+      await hold.flush();
+      expect(entries.get(sessionId)).toEqual({ type: 'running' });
+      expect(requests.slice(countAfterNativePermSleep).map((r) => r.method)).toEqual(['PUT']);
+
+      controller.native.setNativeWork(sessionId, null);
+      await vi.advanceTimersByTimeAsync(1_000);
+      await hold.flush();
+      expect(entries.has(sessionId)).toBe(false);
+
+      await vi.advanceTimersByTimeAsync(598_000);
+      await hold.flush();
+      expect(requests.at(-1)?.method).toBe('PUT');
+
+      await vi.advanceTimersByTimeAsync(2_000);
+      await hold.flush();
+      expect(requests.at(-1)?.method).toBe('DELETE');
+
+      // 6. Late ACP update after turn finished re-activates working presence and re-acquires hold!
+      const countBeforeLate = requests.length;
+      controller.native.noteLateActivity(sessionId, Date.now());
+      await vi.advanceTimersByTimeAsync(1_000);
+      await hold.flush();
+      expect(entries.get(sessionId)).toEqual({ type: 'running' });
+      expect(requests.slice(countBeforeLate).map((r) => r.method)).toEqual(['PUT']);
+
+      // Late activity expires after 30s -> clears presence -> holds for another 10 minutes, then DELETE.
+      await vi.advanceTimersByTimeAsync(30_000);
+      await hold.flush();
+      expect(entries.has(sessionId)).toBe(false);
+
+      await vi.advanceTimersByTimeAsync(598_000);
+      await hold.flush();
+      expect(requests.at(-1)?.method).toBe('PUT');
+
+      await vi.advanceTimersByTimeAsync(2_000);
+      await hold.flush();
+      expect(requests.at(-1)?.method).toBe('DELETE');
+
+      await controller.close();
+    } finally {
+      vi.useRealTimers();
+      await hold.stop();
+      await new Promise<void>((resolve) => server.close(() => resolve()));
+      fs.rmSync(dir, { recursive: true, force: true });
     }
   });
 });

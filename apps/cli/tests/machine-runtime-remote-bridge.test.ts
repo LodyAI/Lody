@@ -28,6 +28,7 @@ const createHarness = (encrypted = false) => {
   // Stateful shared-resource model: attach/detach flip the same booleans the
   // real LoroDocumentManager transport + MessageHandler backfill gate flip.
   const state = { transportAttached: false, backfillEnabled: false };
+  let registrationActive = false;
   const workspaceDocument = {
     attachRemoteStreamsTransport: vi.fn(async () => {
       state.transportAttached = true;
@@ -37,7 +38,12 @@ const createHarness = (encrypted = false) => {
     }),
   };
   const handler = {
-    activateRemoteServices: vi.fn(() => {}),
+    activateRemoteServices: vi.fn(() => {
+      registrationActive = true;
+    }),
+    pauseMachineAccessRegistration: vi.fn(() => {
+      registrationActive = false;
+    }),
     enableRemoteBackfillAndScan: vi.fn(async () => {
       state.backfillEnabled = true;
     }),
@@ -62,7 +68,7 @@ const createHarness = (encrypted = false) => {
     logger: createSilentLogger(),
   } satisfies MachineRuntimeOptions);
   (runtime as unknown as { handler: unknown }).handler = handler;
-  return { runtime, workspaceDocument, handler, state };
+  return { runtime, workspaceDocument, handler, state, isRegistrationActive: () => registrationActive };
 };
 
 describe('MachineRuntime remote bridge transitions', () => {
@@ -114,7 +120,7 @@ describe('MachineRuntime remote bridge transitions', () => {
   });
 
   it('a detach queued behind an in-flight attach nets out detached (offline debounce path)', async () => {
-    const { runtime, workspaceDocument, state } = createHarness();
+    const { runtime, workspaceDocument, state, isRegistrationActive } = createHarness();
     const streamsAttach = deferred<void>();
     workspaceDocument.attachRemoteStreamsTransport.mockImplementation(async () => {
       await streamsAttach.promise;
@@ -130,10 +136,35 @@ describe('MachineRuntime remote bridge transitions', () => {
     expect(runtime.isRemoteBridgeAttached()).toBe(false);
     expect(state.transportAttached).toBe(false);
     expect(state.backfillEnabled).toBe(false);
+    expect(isRegistrationActive()).toBe(false);
 
     await runtime.attachRemoteBridge();
     expect(state.transportAttached).toBe(true);
     expect(state.backfillEnabled).toBe(true);
+    expect(isRegistrationActive()).toBe(true);
+  });
+
+  it('pauses machine access registration on detach/revoke and re-activates on next attach', async () => {
+    const { runtime, workspaceDocument, handler, isRegistrationActive } = createHarness();
+    workspaceDocument.attachRemoteStreamsTransport.mockRejectedValueOnce(
+      new Error('streams unavailable')
+    );
+
+    await expect(runtime.attachRemoteBridge()).rejects.toThrow('streams unavailable');
+    expect(runtime.isRemoteBridgeAttached()).toBe(false);
+
+    // Retry after failed attach re-runs activateRemoteServices rather than staying locked out.
+    await runtime.attachRemoteBridge();
+    expect(runtime.isRemoteBridgeAttached()).toBe(true);
+    expect(isRegistrationActive()).toBe(true);
+    expect(handler.activateRemoteServices).toHaveBeenCalledTimes(2);
+
+    await runtime.detachRemoteBridge();
+    expect(isRegistrationActive()).toBe(false);
+
+    await runtime.attachRemoteBridge();
+    expect(isRegistrationActive()).toBe(true);
+    expect(handler.activateRemoteServices).toHaveBeenCalledTimes(3);
   });
 });
 
@@ -179,17 +210,112 @@ it.each(Object.keys(sorbetRemoteRequests) as Array<keyof typeof sorbetRemoteRequ
         return { ok: true };
       },
     });
+    // Shared members are refused before dispatch even with a full context;
+    // only the verified machine owner reaches the local handler.
     await expect(
       runtime.handleEncryptedFeatureRpc(request, {
         requestId: 'request',
         expiresAt: 1,
         signal: controller.signal,
       })
+    ).rejects.toThrow('Verified machine owner required');
+    await expect(
+      runtime.handleEncryptedFeatureRpc(request, {
+        requestId: 'request',
+        expiresAt: 1,
+        signal: controller.signal,
+        machineOwner: true,
+      })
     ).resolves.toEqual({ ok: true });
     controller.abort();
     expect(receivedSignal?.aborted).toBe(true);
   }
 );
+
+it('restricts encrypted machine/git-host-control list-github-prs to the verified machine owner while passing fail-closed owner flag for list-gitlab-mrs', async () => {
+  const { runtime, handler } = createHarness(true);
+  const calls: Array<{
+    action: string;
+    options?: { allowMachineOwnerGitHubCredentials?: boolean };
+  }> = [];
+  Object.assign(handler, {
+    handleLocalMachineRpc: async (
+      request: import('@lody/shared/local-machine-rpc').LocalMachineRpcRequest,
+      _signal?: AbortSignal,
+      options?: { allowMachineOwnerGitHubCredentials?: boolean }
+    ) => {
+      if (request.method === 'machine/git-host-control') {
+        calls.push({ action: request.params.action, options });
+      }
+      return { ok: true, result: { type: 'machine/git-host-control', ok: true, pullRequests: [] } };
+    },
+  });
+
+  const githubRequest = {
+    method: 'machine/git-host-control' as const,
+    workspaceId: 'workspace',
+    machineId: 'machine',
+    params: { action: 'list-github-prs' as const, repoFullName: 'LodyAI/Lody' },
+  };
+  const gitlabRequest = {
+    method: 'machine/git-host-control' as const,
+    workspaceId: 'workspace',
+    machineId: 'machine',
+    params: {
+      action: 'list-gitlab-mrs' as const,
+      remoteRepo: {
+        provider: 'gitlab' as const,
+        baseUrl: 'https://gitlab.com',
+        repoPath: 'team/app',
+      },
+    },
+  };
+
+  await expect(runtime.handleEncryptedFeatureRpc(githubRequest)).rejects.toThrow(
+    'e2ee_feature_unavailable'
+  );
+
+  const controller = new AbortController();
+  const nonOwnerRes = await runtime.handleEncryptedFeatureRpc(githubRequest, {
+    requestId: 'req-non-owner',
+    requesterDevice: 'member-device',
+    expiresAt: Date.now() + 60_000,
+    signal: controller.signal,
+    machineOwner: false,
+  });
+  expect(nonOwnerRes).toEqual({
+    ok: false,
+    code: 'e2ee_machine_not_owned',
+    error: 'Verified machine owner required',
+  });
+  expect(calls).toEqual([]);
+
+  const ownerRes = await runtime.handleEncryptedFeatureRpc(githubRequest, {
+    requestId: 'req-owner',
+    requesterDevice: 'owner-device',
+    expiresAt: Date.now() + 60_000,
+    signal: controller.signal,
+    machineOwner: true,
+  });
+  expect(ownerRes).toMatchObject({ ok: true });
+  expect(calls[0]).toEqual({
+    action: 'list-github-prs',
+    options: { allowMachineOwnerGitHubCredentials: true },
+  });
+
+  const sharedGitLabRes = await runtime.handleEncryptedFeatureRpc(gitlabRequest, {
+    requestId: 'req-shared-gitlab',
+    requesterDevice: 'member-device',
+    expiresAt: Date.now() + 60_000,
+    signal: controller.signal,
+    machineOwner: false,
+  });
+  expect(sharedGitLabRes).toMatchObject({ ok: true });
+  expect(calls[1]).toEqual({
+    action: 'list-gitlab-mrs',
+    options: { allowMachineOwnerGitHubCredentials: false },
+  });
+});
 
 it('admits encrypted file and preview features through machine dispatch while rejecting foreign routing and requester identity', async () => {
   const { runtime, handler } = createHarness(true);

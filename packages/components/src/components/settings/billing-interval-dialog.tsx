@@ -31,6 +31,7 @@ const errorKeys: Record<string, string> = {
   no_active_subscription: 'billing.switchNoSubscription',
   billing_payment_required: 'billing.switchPaymentRequired',
   billing_payment_method_required: 'billing.switchPaymentMethodRequired',
+  billing_pending_update_exists: 'billing.switchPendingExists',
   billing_settlement_history_required: 'billing.switchSettlementHistoryRequired',
   billing_seat_settlement_required: 'billing.switchSeatSettlementRequired',
 };
@@ -47,6 +48,7 @@ export function BillingIntervalDialog({
   onRetry,
   onPaymentMethod,
   onViewInvoices,
+  onCancelSwitch,
 }: {
   open: boolean;
   onOpenChange: (value: boolean) => void;
@@ -59,6 +61,7 @@ export function BillingIntervalDialog({
   onRetry: () => void;
   onPaymentMethod: () => void;
   onViewInvoices: () => void;
+  onCancelSwitch?: () => void;
 }) {
   const { t, i18n } = useTranslation();
   const money = (value: number, currency = preview?.currency ?? 'usd') =>
@@ -68,9 +71,36 @@ export function BillingIntervalDialog({
   const date = (value: number) =>
     new Intl.DateTimeFormat(i18n.language.replace('_', '-'), { dateStyle: 'medium' }).format(value);
   const payment = result?.payment;
+  const isPendingSwitch = result?.pending === true;
+  const pendingTargetInterval = result?.pendingTargetInterval ?? interval;
   const outstanding = payment?.outstandingInvoices ?? [];
-  const paymentUrl =
-    payment?.invoiceUrl ?? outstanding.find((invoice) => invoice.invoiceUrl)?.invoiceUrl;
+  const pendingInvoiceMatch =
+    isPendingSwitch && result?.pendingInvoiceId
+      ? outstanding.find((invoice) => invoice.id === result.pendingInvoiceId)
+      : undefined;
+  // Never fall back to an unrelated open invoice when pendingInvoiceId is known
+  // but absent from `outstandingInvoices`; only trust exact ID match (or
+  // direct payment fields when `outstandingInvoices` was not supplied).
+  const hasUnmatchedPendingId =
+    isPendingSwitch &&
+    Boolean(result?.pendingInvoiceId) &&
+    outstanding.length > 0 &&
+    !pendingInvoiceMatch;
+  const pendingAmountRemaining = isPendingSwitch
+    ? hasUnmatchedPendingId
+      ? undefined
+      : (pendingInvoiceMatch?.amountRemaining ?? payment?.amountRemaining)
+    : payment?.amountRemaining;
+  const pendingCurrency = isPendingSwitch
+    ? hasUnmatchedPendingId
+      ? undefined
+      : (pendingInvoiceMatch?.currency ?? payment?.currency)
+    : payment?.currency;
+  const paymentUrl = isPendingSwitch
+    ? hasUnmatchedPendingId
+      ? null
+      : (pendingInvoiceMatch?.invoiceUrl ?? payment?.invoiceUrl ?? null)
+    : (payment?.invoiceUrl ?? outstanding.find((invoice) => invoice.invoiceUrl)?.invoiceUrl);
   const terminalError =
     errorCode === 'managed_subscription_interval' || errorCode === 'no_active_subscription';
   const paymentRequired =
@@ -120,42 +150,55 @@ export function BillingIntervalDialog({
     rows.push([t('billing.switchLineDueNow'), preview.amountDueNow]);
   }
   return (
-    <Dialog.Root
-      open={open}
-      onOpenChange={(value) => {
-        if (!pending) onOpenChange(value);
-      }}
-    >
+    <Dialog.Root open={open} onOpenChange={onOpenChange}>
       <Dialog.Content>
         <Dialog.Header>
           <Dialog.Title>
-            {t(result ? 'billing.switchCompletedTitle' : 'billing.switchIntervalDialogTitle')}
+            {t(
+              isPendingSwitch
+                ? 'billing.switchPendingTitle'
+                : result
+                  ? 'billing.switchCompletedTitle'
+                  : 'billing.switchIntervalDialogTitle'
+            )}
           </Dialog.Title>
           <Dialog.Description>
-            {result
+            {isPendingSwitch
               ? t(
-                  result.billingInterval === 'month'
-                    ? 'billing.switchCompletedMonth'
-                    : 'billing.switchCompletedYear'
+                  pendingTargetInterval === 'year'
+                    ? 'billing.switchPendingDescriptionYear'
+                    : 'billing.switchPendingDescriptionMonth'
                 )
-              : t('billing.switchReviewDescription')}
+              : result
+                ? t(
+                    result.billingInterval === 'month'
+                      ? 'billing.switchCompletedMonth'
+                      : 'billing.switchCompletedYear'
+                  )
+                : t('billing.switchReviewDescription')}
           </Dialog.Description>
         </Dialog.Header>
         <div {...stylex.props(styles.stack)}>
           {result ? (
             <>
               <p role="status" {...stylex.props(styles.note)}>
-                {payment?.status === 'required'
-                  ? payment.amountRemaining === undefined
-                    ? t('billing.switchOutstandingUncombined')
-                    : t('billing.switchOutstanding', {
-                        amount: money(payment.amountRemaining, payment.currency),
+                {isPendingSwitch
+                  ? payment?.status === 'required' && pendingAmountRemaining !== undefined
+                    ? t('billing.switchPendingOutstanding', {
+                        amount: money(pendingAmountRemaining, pendingCurrency),
                       })
-                  : t(
-                      payment?.status === 'checking'
-                        ? 'billing.switchPaymentChecking'
-                        : 'billing.switchPaymentSettled'
-                    )}
+                    : t('billing.switchPendingChecking')
+                  : payment?.status === 'required'
+                    ? payment.amountRemaining === undefined
+                      ? t('billing.switchOutstandingUncombined')
+                      : t('billing.switchOutstanding', {
+                          amount: money(payment.amountRemaining, payment.currency),
+                        })
+                    : t(
+                        payment?.status === 'checking'
+                          ? 'billing.switchPaymentChecking'
+                          : 'billing.switchPaymentSettled'
+                      )}
               </p>
               {errorCode && (
                 <p role="alert" {...stylex.props(styles.note, styles.error)}>
@@ -167,7 +210,7 @@ export function BillingIntervalDialog({
                   {t('billing.switchPaymentLinkUnavailable')}
                 </p>
               )}
-              {(outstanding.length > 1 || payment?.hasMore) && (
+              {!isPendingSwitch && (outstanding.length > 1 || payment?.hasMore) && (
                 <div {...stylex.props(styles.stack)}>
                   <p {...stylex.props(styles.note)}>
                     {t(
@@ -191,7 +234,7 @@ export function BillingIntervalDialog({
                   ))}
                 </div>
               )}
-              {payment?.status !== 'settled' && (
+              {payment?.status !== 'settled' && !isPendingSwitch && (
                 <div {...stylex.props(styles.actions)}>
                   <Button variant="ghost" size="small" disabled={pending} onClick={onViewInvoices}>
                     {t('billing.switchViewInvoices')}
@@ -276,9 +319,16 @@ export function BillingIntervalDialog({
           )}
         </div>
         <Dialog.Footer>
-          <Button variant="ghost" disabled={pending} onClick={() => onOpenChange(false)}>
-            {t(result ? 'common.close' : 'common.cancel')}
-          </Button>
+          {!(isPendingSwitch && onCancelSwitch) && (
+            <Button variant="ghost" onClick={() => onOpenChange(false)}>
+              {t(result ? 'common.close' : 'common.cancel')}
+            </Button>
+          )}
+          {isPendingSwitch && onCancelSwitch && (
+            <Button variant="secondary" disabled={pending} onClick={onCancelSwitch}>
+              {t('billing.switchCancelPending')}
+            </Button>
+          )}
           {!result && needsRecovery && !terminalError && (
             <Button variant="secondary" disabled>
               {t('billing.switchIntervalConfirm')}
@@ -292,9 +342,11 @@ export function BillingIntervalDialog({
                 render={<a href={paymentUrl} target="_blank" rel="noopener noreferrer" />}
               >
                 {t(
-                  outstanding.length > 1
-                    ? 'billing.switchPayNextInvoice'
-                    : 'billing.switchPayInvoice'
+                  isPendingSwitch
+                    ? 'billing.invoicePay'
+                    : outstanding.length > 1
+                      ? 'billing.switchPayNextInvoice'
+                      : 'billing.switchPayInvoice'
                 )}
               </Button>
             ) : (

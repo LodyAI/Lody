@@ -90,6 +90,43 @@ export function makeEpochWriteGrace(pins: LedgerPinStore['Service'], clock: Cloc
     const now = result.success;
     first.set(epoch, { epoch, ...now, lastWall: now.wall, lastMono: now.mono, spent: 0 });
   });
+  const remaining = Effect.fnUntraced(
+    function* (epoch: number) {
+      if (
+        !journal ||
+        [...unknown].some((observed) => observed > epoch) ||
+        [...first.keys()].some((observed) => observed > epoch && !persisted.has(observed))
+      )
+        return 0;
+      const now = yield* attempt(sample);
+      return yield* edit((points) => {
+        // A later rotation cannot restart the old key's original budget.
+        const index = points.findIndex((point) => point.epoch > epoch);
+        if (index < 0) return { points, result: 0 };
+        const point = points[index]!;
+        // Unknown monotonic continuity (including a new process/page) grants no new window.
+        if (point.clock !== now.clock) return { points, result: 0 };
+        const spent =
+          now.wall < point.lastWall || now.mono < point.lastMono
+            ? EPOCH_WRITE_GRACE_MS
+            : Math.min(
+                EPOCH_WRITE_GRACE_MS,
+                Math.max(point.spent, now.wall - point.wall, now.mono - point.mono)
+              );
+        const next = {
+          ...point,
+          spent,
+          lastWall: Math.max(point.lastWall, now.wall),
+          lastMono: Math.max(point.lastMono, now.mono),
+        };
+        return {
+          points: points.map((p, i) => (i === index ? next : p)),
+          result: Math.max(0, EPOCH_WRITE_GRACE_MS - spent),
+        };
+      });
+    },
+    Effect.catch(() => Effect.succeed(0))
+  );
   return {
     capture,
     observe: Effect.fnUntraced(
@@ -109,42 +146,9 @@ export function makeEpochWriteGrace(pins: LedgerPinStore['Service'], clock: Cloc
       },
       Effect.catch(() => Effect.void)
     ),
-    allowed: Effect.fnUntraced(
-      function* (epoch: number) {
-        if (
-          !journal ||
-          [...unknown].some((observed) => observed > epoch) ||
-          [...first.keys()].some((observed) => observed > epoch && !persisted.has(observed))
-        )
-          return false;
-        const now = yield* attempt(sample);
-        return yield* edit((points) => {
-          // A later rotation cannot restart the old key's original budget.
-          const index = points.findIndex((point) => point.epoch > epoch);
-          if (index < 0) return { points, result: false };
-          const point = points[index]!;
-          // Unknown monotonic continuity (including a new process/page) grants no new window.
-          if (point.clock !== now.clock) return { points, result: false };
-          const spent =
-            now.wall < point.lastWall || now.mono < point.lastMono
-              ? EPOCH_WRITE_GRACE_MS
-              : Math.min(
-                  EPOCH_WRITE_GRACE_MS,
-                  Math.max(point.spent, now.wall - point.wall, now.mono - point.mono)
-                );
-          const next = {
-            ...point,
-            spent,
-            lastWall: Math.max(point.lastWall, now.wall),
-            lastMono: Math.max(point.lastMono, now.mono),
-          };
-          return {
-            points: points.map((p, i) => (i === index ? next : p)),
-            result: spent < EPOCH_WRITE_GRACE_MS,
-          };
-        });
-      },
-      Effect.catch(() => Effect.succeed(false))
-    ),
+    remaining,
+    allowed: Effect.fnUntraced(function* (epoch: number) {
+      return (yield* remaining(epoch)) > 0;
+    }),
   };
 }

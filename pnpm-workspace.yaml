@@ -30,9 +30,10 @@ catalog:
   '@effect/vitest': 4.0.2
   '@loro-dev/flock-wasm': ^0.5.0
   '@loro-dev/loro-cli': 0.6.0
-  '@loro-dev/roost': 0.4.0
+  '@loro-dev/roost': 0.5.0
   '@loro-dev/streams-client': 0.17.2
   '@loro-dev/streams-crdt': 0.26.2
+  '@tanstack/react-query': 5.108.7
   '@tanstack/react-router': ^1.127.9
   '@tanstack/react-router-devtools': ^1.127.9
   '@tanstack/router-plugin': ^1.127.9
@@ -54,8 +55,8 @@ catalog:
   loro-mirror-jotai: 2.3.2
   loro-mirror-react: 2.3.2
   loro-repo: 0.29.2
-  '@loro-dev/loro-repo-client': 0.2.0-next.11
-  '@loro-dev/loro-repo-engine': 0.2.0-next.11
+  '@loro-dev/loro-repo-client': 0.3.0
+  '@loro-dev/loro-repo-engine': 0.3.0
   loro-websocket: ^0.6.2
   lucide-react: ^0.523.0
   react: 19.2.0
@@ -71,6 +72,7 @@ ignoredBuiltDependencies:
   - node-pty
   - better-sqlite3
   - cpu-features
+  - ssh2
 
 managePackageManagerVersions: true
 
@@ -78,11 +80,11 @@ minimumReleaseAge: 10080
 
 minimumReleaseAgeExclude:
   # Explicit GA delivery: only the selected ACP release bypasses the seven-day window.
-  - '@sorbetai/acp@0.1.0-alpha.44'
-  - '@sorbetai/acp-darwin-arm64@0.1.0-alpha.44'
-  - '@sorbetai/acp-darwin-x64@0.1.0-alpha.44'
-  - '@sorbetai/acp-linux-arm64@0.1.0-alpha.44'
-  - '@sorbetai/acp-linux-x64@0.1.0-alpha.44'
+  - '@sorbetai/acp@0.1.0-alpha.53'
+  - '@sorbetai/acp-darwin-arm64@0.1.0-alpha.53'
+  - '@sorbetai/acp-darwin-x64@0.1.0-alpha.53'
+  - '@sorbetai/acp-linux-arm64@0.1.0-alpha.53'
+  - '@sorbetai/acp-linux-x64@0.1.0-alpha.53'
   - '@loro-dev/sqlite-riverrun@0.5.0'
   - '@loro-dev/sqlite-riverrun-darwin-arm64@0.5.0'
   - '@loro-dev/sqlite-riverrun-darwin-x64@0.5.0'
@@ -93,10 +95,16 @@ minimumReleaseAgeExclude:
   - '@sorbetai/control'
   - '@sorbetai/artifacts'
   - '@sorbetai/context'
+  - '@sorbetai/i18n'
   - '@sorbetai/plugins'
   - '@sorbetai/runtime'
   - '@sorbetai/schema'
   - '@sorbetai/providers'
+  # Control alpha.49 pins @babel/parser 7.29.20 for Pi plugin AST preflight.
+  - '@babel/parser@7.29.20'
+  - '@babel/types@7.29.20'
+  - '@babel/helper-string-parser@7.29.20'
+  - '@babel/helper-validator-identifier@7.29.20'
   - 'effect@4.1.0'
   - 'acorn@8.19.0'
   - 'openai@7.59.0'
@@ -104,15 +112,15 @@ minimumReleaseAgeExclude:
   - '@earendil-works/pi-schema@1.6.0'
   - '@earendil-works/pi-telemetry@1.6.0'
   # Keep Claude SDK exceptions exact and in one rule per package.
-  - '@anthropic-ai/claude-agent-sdk@0.3.341 || 0.3.337 || 0.3.316 || 0.3.321 || 0.3.327 || 0.3.331 || 0.3.333'
-  - '@anthropic-ai/claude-agent-sdk-darwin-arm64@0.3.341 || 0.3.337 || 0.3.316 || 0.3.321 || 0.3.327 || 0.3.331 || 0.3.333'
-  - '@anthropic-ai/claude-agent-sdk-darwin-x64@0.3.341 || 0.3.337 || 0.3.316 || 0.3.321 || 0.3.327 || 0.3.331 || 0.3.333'
-  - '@anthropic-ai/claude-agent-sdk-linux-arm64@0.3.341 || 0.3.337 || 0.3.316 || 0.3.321 || 0.3.327 || 0.3.331 || 0.3.333'
-  - '@anthropic-ai/claude-agent-sdk-linux-arm64-musl@0.3.341 || 0.3.337 || 0.3.316 || 0.3.321 || 0.3.327 || 0.3.331 || 0.3.333'
-  - '@anthropic-ai/claude-agent-sdk-linux-x64@0.3.341 || 0.3.337 || 0.3.316 || 0.3.321 || 0.3.327 || 0.3.331 || 0.3.333'
-  - '@anthropic-ai/claude-agent-sdk-linux-x64-musl@0.3.341 || 0.3.337 || 0.3.316 || 0.3.321 || 0.3.327 || 0.3.331 || 0.3.333'
-  - '@anthropic-ai/claude-agent-sdk-win32-arm64@0.3.341 || 0.3.337 || 0.3.316 || 0.3.321 || 0.3.327 || 0.3.331 || 0.3.333'
-  - '@anthropic-ai/claude-agent-sdk-win32-x64@0.3.341 || 0.3.337 || 0.3.316 || 0.3.321 || 0.3.327 || 0.3.331 || 0.3.333'
+  - '@anthropic-ai/claude-agent-sdk@0.3.354 || 0.3.341 || 0.3.337 || 0.3.316 || 0.3.321 || 0.3.327 || 0.3.331 || 0.3.333'
+  - '@anthropic-ai/claude-agent-sdk-darwin-arm64@0.3.354 || 0.3.341 || 0.3.337 || 0.3.316 || 0.3.321 || 0.3.327 || 0.3.331 || 0.3.333'
+  - '@anthropic-ai/claude-agent-sdk-darwin-x64@0.3.354 || 0.3.341 || 0.3.337 || 0.3.316 || 0.3.321 || 0.3.327 || 0.3.331 || 0.3.333'
+  - '@anthropic-ai/claude-agent-sdk-linux-arm64@0.3.354 || 0.3.341 || 0.3.337 || 0.3.316 || 0.3.321 || 0.3.327 || 0.3.331 || 0.3.333'
+  - '@anthropic-ai/claude-agent-sdk-linux-arm64-musl@0.3.354 || 0.3.341 || 0.3.337 || 0.3.316 || 0.3.321 || 0.3.327 || 0.3.331 || 0.3.333'
+  - '@anthropic-ai/claude-agent-sdk-linux-x64@0.3.354 || 0.3.341 || 0.3.337 || 0.3.316 || 0.3.321 || 0.3.327 || 0.3.331 || 0.3.333'
+  - '@anthropic-ai/claude-agent-sdk-linux-x64-musl@0.3.354 || 0.3.341 || 0.3.337 || 0.3.316 || 0.3.321 || 0.3.327 || 0.3.331 || 0.3.333'
+  - '@anthropic-ai/claude-agent-sdk-win32-arm64@0.3.354 || 0.3.341 || 0.3.337 || 0.3.316 || 0.3.321 || 0.3.327 || 0.3.331 || 0.3.333'
+  - '@anthropic-ai/claude-agent-sdk-win32-x64@0.3.354 || 0.3.341 || 0.3.337 || 0.3.316 || 0.3.321 || 0.3.327 || 0.3.331 || 0.3.333'
   - '@typescript-eslint/project-service@8.72.2 || 8.74.0'
   - '@typescript-eslint/scope-manager@8.72.2 || 8.74.0'
   - '@typescript-eslint/tsconfig-utils@8.72.2 || 8.74.0'
@@ -124,6 +132,16 @@ minimumReleaseAgeExclude:
   - mcp-hello-world@1.1.2
   - esbuild@0.28.2
   - '@types/cross-spawn@6.0.6'
+  # Typecheck toolchain: tsrs 7.1.0 replaces @typescript/native-preview before the seven-day window.
+  - tsrs@7.1.0
+  - '@tsrs/darwin-arm64@7.1.0'
+  - '@tsrs/darwin-x64@7.1.0'
+  - '@tsrs/linux-arm64-gnu@7.1.0'
+  - '@tsrs/linux-arm64-musl@7.1.0'
+  - '@tsrs/linux-x64-gnu@7.1.0'
+  - '@tsrs/linux-x64-musl@7.1.0'
+  - '@tsrs/win32-arm64@7.1.0'
+  - '@tsrs/win32-x64@7.1.0'
   - typescript@6.0.3 || 7.0.2
   - globals@17.14.0 || 17.15.0
   - eslint-config-prettier@10.1.8 || 10.1.9
@@ -151,15 +169,15 @@ minimumReleaseAgeExclude:
   - effect@4.0.2
   - '@effect/vitest@4.0.2'
   - '@effect/platform-node-shared@4.0.2'
-  - '@loro-dev/roost-node@0.4.0'
-  - '@loro-dev/roost-node-darwin-arm64@0.4.0'
-  - '@loro-dev/roost-node-darwin-x64@0.4.0'
-  - '@loro-dev/roost-node-linux-arm64-gnu@0.4.0'
-  - '@loro-dev/roost-node-linux-x64-gnu@0.4.0'
-  - '@loro-dev/roost-node-win32-arm64-msvc@0.4.0'
-  - '@loro-dev/roost-node-win32-x64-msvc@0.4.0'
-  - '@loro-dev/roost@0.4.0'
-  - '@openai/codex@0.177.3 || 0.177.3-darwin-arm64 || 0.177.3-darwin-x64 || 0.177.3-linux-arm64 || 0.177.3-linux-x64 || 0.177.3-win32-arm64 || 0.177.3-win32-x64 || 0.177.1 || 0.177.1-darwin-arm64 || 0.177.1-darwin-x64 || 0.177.1-linux-arm64 || 0.177.1-linux-x64 || 0.177.1-win32-arm64 || 0.177.1-win32-x64 || 0.174.0 || 0.174.0-darwin-arm64 || 0.174.0-darwin-x64 || 0.174.0-linux-arm64 || 0.174.0-linux-x64 || 0.174.0-win32-arm64 || 0.174.0-win32-x64 || 0.172.0 || 0.172.0-darwin-arm64 || 0.172.0-darwin-x64 || 0.172.0-linux-arm64 || 0.172.0-linux-x64 || 0.172.0-win32-arm64 || 0.172.0-win32-x64 || 0.169.1 || 0.169.1-darwin-arm64 || 0.169.1-darwin-x64 || 0.169.1-linux-arm64 || 0.169.1-linux-x64 || 0.169.1-win32-arm64 || 0.169.1-win32-x64'
+  - '@loro-dev/roost-node@0.5.0'
+  - '@loro-dev/roost-node-darwin-arm64@0.5.0'
+  - '@loro-dev/roost-node-darwin-x64@0.5.0'
+  - '@loro-dev/roost-node-linux-arm64-gnu@0.5.0'
+  - '@loro-dev/roost-node-linux-x64-gnu@0.5.0'
+  - '@loro-dev/roost-node-win32-arm64-msvc@0.5.0'
+  - '@loro-dev/roost-node-win32-x64-msvc@0.5.0'
+  - '@loro-dev/roost@0.5.0'
+  - '@openai/codex@0.179.0 || 0.179.0-darwin-arm64 || 0.179.0-darwin-x64 || 0.179.0-linux-arm64 || 0.179.0-linux-x64 || 0.179.0-win32-arm64 || 0.179.0-win32-x64 || 0.177.3 || 0.177.3-darwin-arm64 || 0.177.3-darwin-x64 || 0.177.3-linux-arm64 || 0.177.3-linux-x64 || 0.177.3-win32-arm64 || 0.177.3-win32-x64 || 0.177.1 || 0.177.1-darwin-arm64 || 0.177.1-darwin-x64 || 0.177.1-linux-arm64 || 0.177.1-linux-x64 || 0.177.1-win32-arm64 || 0.177.1-win32-x64 || 0.174.0 || 0.174.0-darwin-arm64 || 0.174.0-darwin-x64 || 0.174.0-linux-arm64 || 0.174.0-linux-x64 || 0.174.0-win32-arm64 || 0.174.0-win32-x64 || 0.172.0 || 0.172.0-darwin-arm64 || 0.172.0-darwin-x64 || 0.172.0-linux-arm64 || 0.172.0-linux-x64 || 0.172.0-win32-arm64 || 0.172.0-win32-x64 || 0.169.1 || 0.169.1-darwin-arm64 || 0.169.1-darwin-x64 || 0.169.1-linux-arm64 || 0.169.1-linux-x64 || 0.169.1-win32-arm64 || 0.169.1-win32-x64'
   - '@peculiar/asn1-x509@2.10.0'
   - '@peculiar/asn1-x509-attr@2.10.0'
   - '@peculiar/asn1-rsa@2.10.0'
@@ -207,15 +225,15 @@ minimumReleaseAgeExclude:
   - '@loro-dev/streams-crdt@0.22.1 || 0.23.0 || 0.24.0 || 0.25.0 || 0.26.1 || 0.26.2'
   - '@loro-dev/streams-client@0.14.0 || 0.15.0 || 0.16.0 || 0.17.0 || 0.17.1 || 0.17.2'
   - loro-repo@0.26.0 || 0.28.0 || 0.29.0 || 0.29.1 || 0.29.2
-  - '@loro-dev/json-patch@0.2.0-next.11'
-  - '@loro-dev/loro-repo-client@0.2.0-next.11'
-  - '@loro-dev/loro-repo-engine@0.2.0-next.11'
-  - '@loro-dev/loro-repo-engine-darwin-arm64@0.2.0-next.11'
-  - '@loro-dev/loro-repo-engine-darwin-x64@0.2.0-next.11'
-  - '@loro-dev/loro-repo-engine-linux-x64-gnu@0.2.0-next.11'
-  - '@loro-dev/loro-repo-engine-linux-arm64-gnu@0.2.0-next.11'
-  - '@loro-dev/loro-repo-engine-win32-x64-msvc@0.2.0-next.11'
-  - '@loro-dev/loro-repo-engine-win32-arm64-msvc@0.2.0-next.11'
+  - '@loro-dev/json-patch@0.3.0'
+  - '@loro-dev/loro-repo-client@0.3.0'
+  - '@loro-dev/loro-repo-engine@0.3.0'
+  - '@loro-dev/loro-repo-engine-darwin-arm64@0.3.0'
+  - '@loro-dev/loro-repo-engine-darwin-x64@0.3.0'
+  - '@loro-dev/loro-repo-engine-linux-x64-gnu@0.3.0'
+  - '@loro-dev/loro-repo-engine-linux-arm64-gnu@0.3.0'
+  - '@loro-dev/loro-repo-engine-win32-x64-msvc@0.3.0'
+  - '@loro-dev/loro-repo-engine-win32-arm64-msvc@0.3.0'
   - '@loro-dev/flock-wasm@0.5.0'
   - '@lobehub/streamdown@1.4.0'
   - virtua@0.52.7
@@ -248,7 +266,6 @@ onlyBuiltDependencies:
   - prisma
   - protobufjs
   - sharp
-  - ssh2
   - workerd
 
 overrides:
@@ -289,6 +306,9 @@ packageExtensions:
 packageManagerStrictVersion: true
 
 patchedDependencies:
+  '@loro-dev/streams-crdt@0.26.2': patches/@loro-dev__streams-crdt@0.26.2.patch
+  '@loro-dev/streams-client@0.17.2': patches/@loro-dev__streams-client@0.17.2.patch
+  'loro-repo@0.29.2': patches/loro-repo@0.29.2.patch
   '@better-auth/api-key@1.7.29': patches/@better-auth__api-key@1.7.29.patch
   '@lobehub/streamdown@1.4.0': patches/@lobehub__streamdown@1.4.0.patch
   '@pierre/diffs@1.6.1': patches/@pierre__diffs@1.6.1.patch

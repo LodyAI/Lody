@@ -138,6 +138,55 @@ class Projection {
 }
 
 type Listener = (update: IncrementalExternalMetadataUpdate<JsonObject>) => void;
+type PendingLocalKey = `doc:${string}` | `flock:${string}`;
+
+/** Attributes Meta Flock change events to this adapter's commits vs peer/sync writes. */
+class LocalCommitTracker {
+  private readonly pending = new Map<PendingLocalKey, number>();
+  private readonly txIds = new Set<number>();
+  private lastObservedTxId = -1;
+
+  async trackCommit<R extends { txId: number }>(
+    key: PendingLocalKey,
+    run: () => Promise<R>
+  ): Promise<R> {
+    this.pending.set(key, (this.pending.get(key) ?? 0) + 1);
+    try {
+      const res = await run();
+      if (res.txId > this.lastObservedTxId) this.txIds.add(res.txId);
+      return res;
+    } finally {
+      const next = (this.pending.get(key) ?? 0) - 1;
+      if (next > 0) this.pending.set(key, next);
+      else this.pending.delete(key);
+    }
+  }
+
+  classify(
+    txId: number,
+    docIds: ReadonlySet<string>,
+    flockIds: ReadonlySet<string>
+  ): 'local' | 'sync' {
+    if (txId > this.lastObservedTxId) this.lastObservedTxId = txId;
+    const isLocal =
+      this.txIds.delete(txId) ||
+      ((docIds.size > 0 || flockIds.size > 0) &&
+        [...docIds].every((id) => (this.pending.get(`doc:${id}`) ?? 0) > 0) &&
+        [...flockIds].every((id) => (this.pending.get(`flock:${id}`) ?? 0) > 0));
+    for (const tx of this.txIds) if (tx <= txId) this.txIds.delete(tx);
+    return isLocal ? 'local' : 'sync';
+  }
+
+  resetObservation() {
+    this.txIds.clear();
+    this.lastObservedTxId = -1;
+  }
+
+  clear() {
+    this.resetObservation();
+    this.pending.clear();
+  }
+}
 
 const selectorsFor = (command: ExternalMetadataCommand<JsonObject>): FlockReadSelector[] => {
   if ('flockDocId' in command)
@@ -191,8 +240,17 @@ function opsFor(
           const current = live(results[index + 1]);
           if (value === undefined) {
             if (current) ops.push({ op: 'delete', key: ['m', id, field] });
-          } else if (!current || JSON.stringify(current.value) !== JSON.stringify(value)) {
-            ops.push({ op: 'put', key: ['m', id, field], value: value as JsonValue });
+          } else {
+            // Top-level undefined deletes the register. Nested optional fields must
+            // follow JSON encoding before entering the native patch encoder.
+            const encoded = JSON.stringify(value);
+            if (!current || JSON.stringify(current.value) !== encoded) {
+              ops.push({
+                op: 'put',
+                key: ['m', id, field],
+                value: JSON.parse(encoded) as JsonValue,
+              });
+            }
           }
         });
         return ops;
@@ -275,6 +333,7 @@ export function createNativeWorkspaceMeta(
     resolve: () => void;
     reject: (error: unknown) => void;
   }>();
+  const localCommits = new LocalCommitTracker();
 
   const assertOpen = () => {
     if (closed) throw new Error('native_meta_closed');
@@ -306,12 +365,14 @@ export function createNativeWorkspaceMeta(
       const nextObservation = observeFlock(client, namespace, META_ROOM, [], (event) => {
         if (closed || observation !== nextObservation) return;
         if (event.kind === 'invalidated') {
+          localCommits.resetObservation();
           for (const waiter of reloadWaiters) waiter.invalidated = true;
           return;
         }
         const docIds = new Set<string>();
         const flockIds = new Set<string>();
         if (event.kind === 'snapshot') {
+          localCommits.resetObservation();
           projection.docs.clear();
           projection.flocks.clear();
         }
@@ -346,7 +407,7 @@ export function createNativeWorkspaceMeta(
         emit({
           kind: 'changes',
           changes: { revision, docs, flockDocs, removedDocIds, removedFlockDocIds },
-          by: 'sync',
+          by: localCommits.classify(event.txId, docIds, flockIds),
         });
       });
       if (closed) {
@@ -415,6 +476,8 @@ export function createNativeWorkspaceMeta(
       );
       const ops = opsFor(command, read.results);
       if (ops.length === 0) return { outcome: 'committed' as const, revision };
+      const commitKey: PendingLocalKey =
+        'docId' in command ? `doc:${command.docId}` : `flock:${command.flockDocId}`;
       let txId: number;
       try {
         txId = (
@@ -423,12 +486,14 @@ export function createNativeWorkspaceMeta(
             namespace,
             () => {
               assertOpen();
-              return client.flockBatchConditional(
-                namespace,
-                META_ROOM,
-                ops,
-                read.readSet,
-                nativeWriteOptions(client, namespace)
+              return localCommits.trackCommit(commitKey, () =>
+                client.flockBatchConditional(
+                  namespace,
+                  META_ROOM,
+                  ops,
+                  read.readSet,
+                  nativeWriteOptions(client, namespace)
+                )
               );
             },
             { signal: closeController.signal }
@@ -553,6 +618,7 @@ export function createNativeWorkspaceMeta(
         notifyClosed(error);
       }
       listeners.clear();
+      localCommits.clear();
       for (const waiter of reloadWaiters) {
         reloadWaiters.delete(waiter);
         waiter.reject(new Error('native_meta_closed'));

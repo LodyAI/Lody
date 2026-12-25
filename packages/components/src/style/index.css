@@ -335,6 +335,17 @@ pre {
     );
   }
 
+  .markdown-renderer
+    [data-markdown-diff-block='true']:where(.dark, .dark *, .dark-scope, .dark-scope *):not(
+      :where(.light-scope, .light-scope *)
+    ) {
+    --markdown-diff-deletion-bg: color-mix(
+      in oklab,
+      hsl(var(--code-removed)) 20%,
+      var(--markdown-code-block-bg)
+    );
+  }
+
   .markdown-renderer [data-markdown-diff-block='true'] [data-streamdown='code-block-body'] {
     padding-inline: 0 !important;
   }
@@ -678,6 +689,7 @@ pre {
     --github-merged: 261 69% 59%;
     --github-closed: 356 72% 47%;
     --github-draft: 213 8% 47%;
+    --github-queued: 40 100% 30%;
     --github-addition: var(--github-open);
     --github-deletion: var(--github-closed);
     --primary-content: 225 7% 11%;
@@ -728,23 +740,36 @@ pre {
     --terminal-ansi-bright-magenta: var(--vscode-terminal-ansiBrightMagenta, #bc05bc);
     --terminal-ansi-bright-cyan: var(--vscode-terminal-ansiBrightCyan, #0598bc);
     --terminal-ansi-bright-white: var(--vscode-terminal-ansiBrightWhite, #a5a5a5);
-    /* macOS draws Latin runs in SF Pro Display; it has no CJK glyphs, so Chinese
-       falls through per glyph to PingFang SC (macOS / iOS, Apple's system font,
-       which cannot be bundled) or Microsoft YaHei on Windows. Where SF Pro is
-       absent (other platforms, unpatched macOS) the self-hosted Inter Variable
-       takes over, then the remaining system faces. PingFang first rendered Latin
-       too, with wide hyphens in file and repo names. */
+    /* Put macOS / iOS optical system sizing (-apple-system / BlinkMacSystemFont)
+       first so macOS automatically selects SF Pro Text below 20px and SF Pro
+       Display at 20px+ instead of forcing Display metrics on small UI copy. On
+       other platforms the self-hosted Inter face takes over, then PingFang SC /
+       Microsoft YaHei per glyph for CJK (keeping PingFang after Latin faces so
+       file and repo names do not inherit wide Latin hyphens). */
     --font-sans-default:
-      'SF Pro Display', 'Inter Variable', 'PingFang SC', -apple-system, BlinkMacSystemFont,
+      -apple-system, BlinkMacSystemFont, 'Inter Variable', 'Inter', 'PingFang SC',
       'Hiragino Sans GB', 'Segoe UI', 'Microsoft YaHei', 'Helvetica Neue', Arial,
       'Apple Color Emoji', 'Segoe UI Emoji', sans-serif;
-    --font-sans: var(--lody-interface-font-family, var(--font-sans-default));
+    --font-sans: var(
+      --lody-interface-font-family,
+      var(--lody-theme-font-sans, var(--font-sans-default))
+    );
     --font-serif: serif;
     --font-wordmark:
       'Iowan Old Style', 'Palatino Linotype', Palatino, 'Book Antiqua', Georgia, serif;
-    --font-mono:
-      'JetBrains Mono', ui-monospace, 'SF Mono', 'SFMono-Regular', 'Monaco', 'Menlo', 'Consolas',
-      'Liberation Mono', 'Courier New', monospace;
+    --font-mono: var(
+      --lody-theme-font-mono,
+      'JetBrains Mono',
+      ui-monospace,
+      'SF Mono',
+      'SFMono-Regular',
+      'Monaco',
+      'Menlo',
+      'Consolas',
+      'Liberation Mono',
+      'Courier New',
+      monospace
+    );
     --font-terminal:
       'SF Mono', 'JetBrains Mono', 'Fira Code', 'Inconsolata', 'Source Code Pro', ui-monospace,
       'SFMono-Regular', 'Monaco', 'Menlo', 'Consolas', 'Liberation Mono', 'Courier New', monospace;
@@ -868,6 +893,7 @@ pre {
     --github-merged: 262 89% 71%;
     --github-closed: 3 93% 63%;
     --github-draft: 212 8% 58%;
+    --github-queued: 41 72% 52%;
     --github-addition: var(--github-open);
     --github-deletion: var(--github-closed);
     --primary-content: 210 40% 96%;

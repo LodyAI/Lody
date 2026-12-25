@@ -3,15 +3,36 @@ import { act } from 'react';
 import { createRoot, type Root } from 'react-dom/client';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { Provider, createStore } from 'jotai';
+import type { GetNotificationPermissionStatusResult } from '@lody/shared/electron-ipc';
 
 import { GeneralSettingsComponent } from '../src/components/settings/general-setting';
-import { EarlyAccessSection } from '../src/components/settings/about-setting';
+import {
+  AboutSettingsComponent,
+  EarlyAccessSection,
+} from '../src/components/settings/about-setting';
+import {
+  formatRuntimeDiagnostics,
+  resolveAboutDisplayVersion,
+} from '../src/components/settings/about-version';
+import {
+  botModeBetaEnabledAtom,
+  developerModeEnabledAtom,
+  hiddenSidebarNavItemsAtom,
+} from '../src/atoms/settings';
 import { ForceDesktopLayoutProvider, ForceMobileLayoutProvider } from '../src/hooks/use-mobile';
 import { initI18n } from '../src/i18n';
+import { setElectronIpcBridgeOverride } from '../src/lib/electron-ipc-client';
 import { settingContainerClass } from '../src/components/settings';
 import { PlatformContext } from '@lody/platform/react';
-import type { CloudApi, PlatformProvider } from '@lody/platform';
+import { LOCAL_PLATFORM_CAPABILITIES, type CloudApi, type PlatformProvider } from '@lody/platform';
 import { TEST_CLOUD_PLATFORM } from './test-platform';
+
+const localPlatform: PlatformProvider = {
+  ...TEST_CLOUD_PLATFORM,
+  kind: 'local',
+  capabilities: LOCAL_PLATFORM_CAPABILITIES,
+  cloudApi: undefined,
+};
 
 const platform: PlatformProvider = {
   ...TEST_CLOUD_PLATFORM,
@@ -47,16 +68,24 @@ describe('Preferences page', () => {
     if (root) await act(async () => root?.unmount());
     root = undefined;
     container?.remove();
+    setElectronIpcBridgeOverride(null);
+    vi.unstubAllGlobals();
+    window.localStorage.clear();
   });
 
-  async function render(node: React.ReactNode, mobile = false) {
+  async function render(
+    node: React.ReactNode,
+    mobile = false,
+    platformOverride: PlatformProvider = platform,
+    store = createStore()
+  ) {
     container = document.createElement('div');
     document.body.appendChild(container);
     root = createRoot(container);
     await act(async () => {
       root?.render(
-        <PlatformContext.Provider value={platform}>
-          <Provider store={createStore()}>
+        <PlatformContext.Provider value={platformOverride}>
+          <Provider store={store}>
             {mobile ? (
               <ForceMobileLayoutProvider force>{node}</ForceMobileLayoutProvider>
             ) : (
@@ -69,6 +98,172 @@ describe('Preferences page', () => {
   }
 
   const text = () => container!.textContent ?? '';
+
+  const notificationSwitch = () =>
+    container!.querySelector<HTMLButtonElement>('#notification-toggle')!;
+  const toggle = async () => act(async () => notificationSwitch().click());
+  const refocus = async () =>
+    act(async () => {
+      window.dispatchEvent(new Event('focus'));
+    });
+
+  function installMacNotifications(permission: NotificationPermission) {
+    // The product page has Chromium permission even when the app is blocked by macOS.
+    vi.stubGlobal('__LODY_ELECTRON__', true);
+    vi.stubGlobal('__LODY_PLATFORM__', { os: 'darwin' });
+    vi.stubGlobal(
+      'Notification',
+      class {
+        static permission = 'granted';
+        static requestPermission = async () => 'granted';
+      }
+    );
+    const system = {
+      permission,
+      promptAnswer: 'granted' as NotificationPermission,
+      settingsOpen: false,
+      read: async (): Promise<GetNotificationPermissionStatusResult> => ({
+        supported: true,
+        permission: system.permission,
+        source: 'system',
+        appName: 'Lody Nightly',
+      }),
+    };
+    setElectronIpcBridgeOverride({
+      async invoke(channel) {
+        if (channel === 'notifications.getPermissionStatus') return system.read();
+        if (channel === 'notifications.requestPermission') {
+          system.permission = system.promptAnswer;
+          return system.read();
+        }
+        if (channel === 'notifications.openSystemSettings') {
+          system.settingsOpen = true;
+          return { opened: true, platform: 'darwin' };
+        }
+        return { supported: false };
+      },
+    });
+    return system;
+  }
+
+  it.each([false, true])(
+    'opens macOS settings when re-enabling blocked notifications (compact=%s)',
+    async (compact) => {
+      const system = installMacNotifications('granted');
+      await render(<GeneralSettingsComponent />, compact);
+      expect(notificationSwitch().getAttribute('aria-checked')).toBe('true');
+      await toggle();
+      expect(notificationSwitch().getAttribute('aria-checked')).toBe('false');
+      system.permission = 'denied';
+      await toggle();
+      expect(system.settingsOpen).toBe(true);
+      expect(system.permission).toBe('denied');
+      expect(notificationSwitch().getAttribute('aria-checked')).toBe('false');
+      expect(text()).toContain('Notifications are blocked by system settings');
+      expect(text()).toContain('Lody Nightly');
+      system.permission = 'granted';
+      await refocus();
+      expect(notificationSwitch().getAttribute('aria-checked')).toBe('true');
+      system.permission = 'denied';
+      await refocus();
+      expect(notificationSwitch().getAttribute('aria-checked')).toBe('false');
+    }
+  );
+
+  it('asks macOS only on explicit enable and respects the first refusal', async () => {
+    const system = installMacNotifications('default');
+    system.promptAnswer = 'denied';
+    await render(<GeneralSettingsComponent />);
+    await refocus();
+    expect(system.permission).toBe('default');
+    await toggle();
+    expect(system.permission).toBe('denied');
+    expect(system.settingsOpen).toBe(false);
+    expect(notificationSwitch().getAttribute('aria-checked')).toBe('false');
+    await toggle();
+    expect(system.settingsOpen).toBe(true);
+  });
+
+  it('keeps the desktop preference off across focus until the user opts back in', async () => {
+    const system = installMacNotifications('default');
+    await render(<GeneralSettingsComponent />);
+    await toggle();
+    expect(system.permission).toBe('granted');
+    expect(notificationSwitch().getAttribute('aria-checked')).toBe('true');
+    await toggle();
+    await refocus();
+    expect(notificationSwitch().getAttribute('aria-checked')).toBe('false');
+    expect(system.settingsOpen).toBe(false);
+  });
+
+  it('never treats a Chromium grant as evidence when the Mac permission could not be read', async () => {
+    const system = installMacNotifications('denied');
+    system.read = async () => ({ supported: true, source: 'renderer', permission: 'default' });
+    await render(<GeneralSettingsComponent />);
+    expect(notificationSwitch().getAttribute('aria-checked')).toBe('false');
+    system.read = async () => {
+      throw new Error('IPC unavailable');
+    };
+    await toggle();
+    expect(system.settingsOpen).toBe(true);
+    expect(notificationSwitch().getAttribute('aria-checked')).toBe('false');
+  });
+
+  it('ignores a pre-grant focus read that completes after returning from System Settings', async () => {
+    const system = installMacNotifications('denied');
+    await render(<GeneralSettingsComponent />);
+    await toggle();
+    const earlier = Promise.withResolvers<GetNotificationPermissionStatusResult>();
+    const read = system.read;
+    system.read = () => earlier.promise;
+    await refocus();
+    system.read = read;
+    system.permission = 'granted';
+    await refocus();
+    expect(notificationSwitch().getAttribute('aria-checked')).toBe('true');
+    await act(async () =>
+      earlier.resolve({ supported: true, source: 'system', permission: 'denied' })
+    );
+    expect(notificationSwitch().getAttribute('aria-checked')).toBe('true');
+  });
+
+  it('does not open System Settings after leaving Preferences during a permission check', async () => {
+    const system = installMacNotifications('denied');
+    await render(<GeneralSettingsComponent />);
+    const pending = Promise.withResolvers<GetNotificationPermissionStatusResult>();
+    system.read = () => pending.promise;
+    await toggle();
+    await act(async () => root?.render(null));
+    await act(async () =>
+      pending.resolve({ supported: true, source: 'system', permission: 'denied' })
+    );
+    expect(system.settingsOpen).toBe(false);
+  });
+
+  it('still uses the renderer permission when enabling Windows notifications', async () => {
+    vi.stubGlobal('__LODY_ELECTRON__', true);
+    vi.stubGlobal('__LODY_PLATFORM__', { os: 'win32' });
+    class WindowsNotification {
+      static permission: NotificationPermission = 'default';
+      static async requestPermission() {
+        return (this.permission = 'granted');
+      }
+    }
+    vi.stubGlobal('Notification', WindowsNotification);
+    setElectronIpcBridgeOverride({
+      async invoke(channel) {
+        return channel === 'notifications.getPermissionStatus'
+          ? { supported: true, source: 'renderer', permission: 'default' }
+          : { supported: false };
+      },
+    });
+    await render(<GeneralSettingsComponent />);
+    expect(notificationSwitch().getAttribute('aria-checked')).toBe('false');
+    await toggle();
+    await refocus();
+    expect(WindowsNotification.permission).toBe('granted');
+    expect(notificationSwitch().getAttribute('aria-checked')).toBe('true');
+  });
 
   it('starts with appearance', async () => {
     await render(<GeneralSettingsComponent />);
@@ -118,5 +313,158 @@ describe('Preferences page', () => {
     expect(text()).toContain('Theme');
     expect(text()).toContain('Language');
     expect(text()).toContain('Font ligatures');
+  });
+
+  it('persists Sidebar navigation item toggles in Preferences across desktop and mobile', async () => {
+    const store = createStore();
+    await render(<GeneralSettingsComponent />, false, platform, store);
+
+    const prsSwitch = container!.querySelector<HTMLButtonElement>('#sidebar-nav-prs-toggle')!;
+    const todaySwitch = container!.querySelector<HTMLButtonElement>('#sidebar-nav-today-toggle')!;
+    const schedulesSwitch = container!.querySelector<HTMLButtonElement>(
+      '#sidebar-nav-schedules-toggle'
+    )!;
+    expect(prsSwitch.getAttribute('aria-checked')).toBe('true');
+    expect(todaySwitch.getAttribute('aria-checked')).toBe('true');
+    expect(schedulesSwitch.getAttribute('aria-checked')).toBe('true');
+    expect(container!.querySelector('#sidebar-nav-bot-toggle')).toBeNull();
+
+    await act(async () => prsSwitch.click());
+    expect(prsSwitch.getAttribute('aria-checked')).toBe('false');
+    expect(store.get(hiddenSidebarNavItemsAtom)).toEqual(['prs']);
+
+    await act(async () => todaySwitch.click());
+    expect(store.get(hiddenSidebarNavItemsAtom)).toEqual(['prs', 'today']);
+
+    // Enabling Bot mode reveals the Bot sidebar toggle
+    await act(async () => {
+      store.set(developerModeEnabledAtom, true);
+      store.set(botModeBetaEnabledAtom, true);
+    });
+    const botSwitch = container!.querySelector<HTMLButtonElement>('#sidebar-nav-bot-toggle')!;
+    expect(botSwitch.getAttribute('aria-checked')).toBe('true');
+    await act(async () => botSwitch.click());
+    expect(store.get(hiddenSidebarNavItemsAtom)).toEqual(['prs', 'today', 'bot']);
+
+    // Re-enabling Pull Requests removes it from the hidden list
+    await act(async () => prsSwitch.click());
+    expect(store.get(hiddenSidebarNavItemsAtom)).toEqual(['today', 'bot']);
+
+    // Mobile Preferences shares the same persisted state
+    await act(async () => root?.unmount());
+    container?.remove();
+    await render(<GeneralSettingsComponent />, true, platform, store);
+    const mobilePrsSwitch = container!.querySelector<HTMLButtonElement>(
+      '#mobile-sidebar-nav-prs-toggle'
+    )!;
+    expect(mobilePrsSwitch.getAttribute('aria-checked')).toBe('true');
+    await act(async () => mobilePrsSwitch.click());
+    expect(store.get(hiddenSidebarNavItemsAtom)).toEqual(['today', 'bot', 'prs']);
+  });
+
+  it('displays the build-time Lody version instead of the Electron runtime version and reveals Runtime diagnostics in Developer mode', async () => {
+    vi.stubGlobal('__APP_VERSION__', '0.113.1');
+    vi.stubGlobal('__LODY_ELECTRON__', true);
+    vi.stubGlobal('__LODY_PLATFORM__', {
+      os: 'darwin',
+      homeDir: '/Users/dev',
+      electronVersion: '44.12.1',
+      chromiumVersion: '134.0.6998.205',
+    });
+    setElectronIpcBridgeOverride({
+      async invoke(channel) {
+        if (channel === 'updater.getState') {
+          return {
+            phase: 'disabled',
+            currentVersion: '44.12.1',
+            disabledReason: 'updater_disabled_in_dev',
+          };
+        }
+        if (channel === 'app.getDefaultLinkHandler') return { isDefault: true };
+        if (channel === 'app.getDevbarConfig') return { enabled: false, devframe: null };
+        if (channel === 'app.getWindowWarmup') return { enabled: false };
+        return { ok: true };
+      },
+    });
+
+    await render(<AboutSettingsComponent />, false, localPlatform);
+
+    expect(text()).toContain('Lody 0.113.1');
+    expect(text()).not.toContain('Lody 44.12.1');
+    expect(text()).not.toContain('Electron 44.12.1');
+
+    const licensesRow = [...container!.querySelectorAll('button')].find((button) =>
+      button.textContent?.includes('Open Source Licenses')
+    );
+    expect(licensesRow).toBeDefined();
+    await act(async () => {
+      licensesRow?.dispatchEvent(new MouseEvent('dblclick', { bubbles: true }));
+    });
+
+    const devModeSwitch = container!.querySelector<HTMLButtonElement>(
+      'button[role="switch"][aria-label="Developer mode"]'
+    );
+    expect(devModeSwitch).not.toBeNull();
+    // Revealed but still off: runtime diagnostics stay hidden until enabled.
+    expect(text()).not.toContain('Electron 44.12.1');
+
+    await act(async () => {
+      devModeSwitch?.click();
+    });
+
+    expect(text()).toContain('Runtime');
+    expect(text()).toContain('Electron 44.12.1 · Chromium 134.0.6998.205');
+    const runtimeNode = [...container!.querySelectorAll('[data-text-selectable]')].find((node) =>
+      node.textContent?.includes('Electron 44.12.1 · Chromium 134.0.6998.205')
+    );
+    expect(runtimeNode).toBeDefined();
+
+    await act(async () => {
+      devModeSwitch?.click();
+    });
+    expect(text()).not.toContain('Electron 44.12.1');
+  });
+
+  it('prefers a packaged updater version distinct from Electron and omits runtime diagnostics when absent', async () => {
+    vi.stubGlobal('__APP_VERSION__', '0.113.1');
+    vi.stubGlobal('__LODY_ELECTRON__', true);
+    vi.stubGlobal('__LODY_PLATFORM__', {
+      os: 'darwin',
+      homeDir: '/Users/dev',
+      electronVersion: '44.12.1',
+    });
+    setElectronIpcBridgeOverride({
+      async invoke(channel) {
+        if (channel === 'updater.getState') {
+          return { phase: 'up_to_date', currentVersion: '0.113.2' };
+        }
+        if (channel === 'app.getDefaultLinkHandler') return { isDefault: true };
+        return { ok: true };
+      },
+    });
+
+    await render(<AboutSettingsComponent />, false, localPlatform);
+    expect(text()).toContain('Lody 0.113.2');
+    expect(text()).not.toContain('Lody 0.113.1');
+
+    expect(
+      resolveAboutDisplayVersion({
+        updaterVersion: ' 44.12.1 ',
+        appVersion: null,
+        electronVersion: '44.12.1',
+      })
+    ).toBeNull();
+    expect(formatRuntimeDiagnostics({ electronVersion: '44.12.1', chromiumVersion: '   ' })).toBe(
+      'Electron 44.12.1'
+    );
+
+    // Web (no Electron/Chromium versions on platform): Runtime row is omitted in Developer mode.
+    await act(async () => root?.unmount());
+    container?.remove();
+    vi.stubGlobal('__LODY_PLATFORM__', undefined);
+    const store = createStore();
+    store.set(developerModeEnabledAtom, true);
+    await render(<EarlyAccessSection />, false, platform, store);
+    expect(text()).not.toContain('Runtime');
   });
 });

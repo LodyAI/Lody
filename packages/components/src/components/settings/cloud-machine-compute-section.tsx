@@ -11,6 +11,8 @@ import { AlertDialog } from '@/ui/dialog';
 import { CloudMachineStatusIndicator } from '@/components/shared/cloud-machine-status';
 import {
   CLOUD_MACHINE_SHAPE_OPTIONS,
+  canSleepCloudMachineDisplayState,
+  canWakeCloudMachineDisplayState,
   formatCloudMachineDisplayStateLabel,
   formatCloudMachineLastError,
   formatCloudMachineProvisionStage,
@@ -114,6 +116,7 @@ export function CloudMachineComputeSection({
     'wake' | 'sleep' | 'spec' | 'retry' | 'remove' | null
   >(null);
   const [pendingShape, setPendingShape] = useState<CloudMachineShape | null>(null);
+  const [savingShape, setSavingShape] = useState<CloudMachineShape | null>(null);
   const [removeConfirmOpen, setRemoveConfirmOpen] = useState(false);
   const [powerError, setPowerError] = useState<string | null>(null);
 
@@ -182,10 +185,11 @@ export function CloudMachineComputeSection({
   const handleConfirmSpec = async () => {
     if (!onUpdateSpec || !pendingShape || busyAction) return;
     const nextShape = pendingShape;
+    setPendingShape(null);
+    setSavingShape(nextShape);
     setBusyAction('spec');
     try {
       await onUpdateSpec(cloudMachine.lodyMachineId, nextShape);
-      setPendingShape(null);
       toast.success(
         t('cloudMachines.compute.specUpdated', 'Compute size updated to {{shape}}.', {
           shape: formatCloudMachineShapeLabel(nextShape, t),
@@ -200,16 +204,17 @@ export function CloudMachineComputeSection({
         )
       );
     } finally {
+      setSavingShape(null);
       setBusyAction(null);
     }
   };
 
   const handleConfirmRemove = async () => {
     if (!onRemove || busyAction) return;
+    setRemoveConfirmOpen(false);
     setBusyAction('remove');
     try {
       await onRemove(cloudMachine.lodyMachineId);
-      setRemoveConfirmOpen(false);
     } catch (error) {
       toast.error(
         mapCloudMachineOperationError(
@@ -319,7 +324,8 @@ export function CloudMachineComputeSection({
                   {t('cloudMachines.retryCreation', 'Retry creation')}
                 </Button>
               ) : null}
-              {!isError && (displayState === 'asleep' || displayState === 'stopping') && onWake ? (
+              {canWakeCloudMachineDisplayState(displayState, cloudMachine.lifecycleState) &&
+              onWake ? (
                 <Button
                   type="button"
                   variant="secondary"
@@ -331,7 +337,8 @@ export function CloudMachineComputeSection({
                   {t('cloudMachines.compute.wakeAction', 'Wake')}
                 </Button>
               ) : null}
-              {!isError && (displayState === 'awake' || displayState === 'waking') && onSleep ? (
+              {canSleepCloudMachineDisplayState(displayState, cloudMachine.lifecycleState) &&
+              onSleep ? (
                 <Button
                   type="button"
                   variant="secondary"
@@ -358,7 +365,7 @@ export function CloudMachineComputeSection({
               {...stylex.props(styles.segmentedTray)}
             >
               {shapeItems.map((item) => {
-                const selected = item.value === cloudMachine.shape;
+                const selected = item.value === (savingShape ?? cloudMachine.shape);
                 return (
                   <Button
                     key={item.value}
@@ -408,6 +415,7 @@ export function CloudMachineComputeSection({
               disabled={busyAction !== null}
               onClick={() => setRemoveConfirmOpen(true)}
             >
+              {busyAction === 'remove' ? <Spinner size="small" /> : null}
               {t('workspace.machines.removeAction', 'Remove')}
             </Button>
           </CompactRow>
@@ -417,7 +425,7 @@ export function CloudMachineComputeSection({
       <AlertDialog.Root
         open={pendingShape !== null}
         onOpenChange={(nextOpen) => {
-          if (!nextOpen && busyAction !== 'spec') {
+          if (!nextOpen) {
             setPendingShape(null);
           }
         }}
@@ -468,25 +476,15 @@ export function CloudMachineComputeSection({
             ) : null}
           </AlertDialog.Header>
           <AlertDialog.Footer>
-            <AlertDialog.Cancel disabled={busyAction === 'spec'}>
-              {t('common.cancel', 'Cancel')}
-            </AlertDialog.Cancel>
-            <Button disabled={busyAction === 'spec'} onClick={() => void handleConfirmSpec()}>
-              {busyAction === 'spec' ? <Spinner size="small" /> : null}
+            <AlertDialog.Cancel>{t('common.cancel', 'Cancel')}</AlertDialog.Cancel>
+            <Button onClick={() => void handleConfirmSpec()}>
               {t('cloudMachines.compute.confirmSpecButton', 'Change & Restart')}
             </Button>
           </AlertDialog.Footer>
         </AlertDialog.Content>
       </AlertDialog.Root>
 
-      <AlertDialog.Root
-        open={removeConfirmOpen}
-        onOpenChange={(nextOpen) => {
-          if (!nextOpen && busyAction !== 'remove') {
-            setRemoveConfirmOpen(false);
-          }
-        }}
-      >
+      <AlertDialog.Root open={removeConfirmOpen} onOpenChange={setRemoveConfirmOpen}>
         <AlertDialog.Content>
           <AlertDialog.Header>
             <AlertDialog.Title>
@@ -501,15 +499,8 @@ export function CloudMachineComputeSection({
             </AlertDialog.Description>
           </AlertDialog.Header>
           <AlertDialog.Footer>
-            <AlertDialog.Cancel disabled={busyAction === 'remove'}>
-              {t('common.cancel', 'Cancel')}
-            </AlertDialog.Cancel>
-            <Button
-              variant="destructive"
-              disabled={busyAction === 'remove'}
-              onClick={() => void handleConfirmRemove()}
-            >
-              {busyAction === 'remove' ? <Spinner size="small" /> : null}
+            <AlertDialog.Cancel>{t('common.cancel', 'Cancel')}</AlertDialog.Cancel>
+            <Button variant="destructive" onClick={() => void handleConfirmRemove()}>
               {t('workspace.machines.removeAction', 'Remove')}
             </Button>
           </AlertDialog.Footer>

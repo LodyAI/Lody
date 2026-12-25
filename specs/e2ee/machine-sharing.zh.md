@@ -1,6 +1,6 @@
 # 加密机器共享
 
-Status: approved · 白皮书 0.21 后量子策略签名修订（[提案](../../.agents/notes/proposed/architecture/2026-12-03-e2ee-pq-signatures-and-checkpoints.zh.md)） · [批准记录](../../.agents/notes/implemented/architecture/2026-10-28-e2ee-spec-approval.zh.md#后量子签名与带检查点账本白皮书-021)
+Status: approved · 白皮书 0.21 后量子策略签名修订（[提案](../../.agents/notes/implemented/architecture/2026-12-03-e2ee-pq-signatures-and-checkpoints.zh.md)） · [批准记录](../../.agents/notes/implemented/architecture/2026-10-28-e2ee-spec-approval.zh.md#后量子签名与带检查点账本白皮书-021)
 Previously approved revision: [approval](https://github.com/LodyAI/Lody/pull/2228) (merge `9b24c65ee`) · [记录](../../.agents/notes/implemented/architecture/2026-10-28-e2ee-spec-approval.zh.md#机器共享)
 Translation: current
 
@@ -21,16 +21,17 @@ Translation: current
 - 机器默认私有。
 - 主人对每台机器、每个项目各有一个开关。打开项目会同时打开机器；关掉机器时保留项目选择。
 - 共享给团队也包括之后加入的成员。Guest 和恢复设备永远不能在共享机器上运行任务。
+- 同一份签名策略（v4 格式）还保存主人给出的只读会话授权，对象是整个团队或某一位成员。它们不受机器和项目开关影响，也不允许运行任务；见[会话访问](../session-access.zh.md)。
 
 ## 执行
 
-接收任务的机器只在当前策略共享了这台机器、以及任务用到的每个项目时，才运行成员的任务；否则拒绝，并给出具体原因，例如"机器未共享""项目未共享"。主人自己的任务不需要策略。
+接收任务的机器只在当前策略共享了这台机器、以及任务用到的每个项目时，才运行成员的任务；否则拒绝。策略判断会区分"机器未共享"和"项目未共享"，但成员的任务通常只显示一条合并的原因：机器或项目未共享。主人自己的任务不需要策略。
 
 ## 撤回
 
 撤回后不能再启动新任务，也不能做任何需要授权的后续动作；已经在跑的命令不会被强制终止。
 
-机器可以复用一次验证过的策略，时长不超过 15 分钟，所以撤回通常在这个窗口内生效。撤回生效没有严格上限：如果服务端一直扣住更新的策略，撤回就会被推迟。owner 已在 2026-10-28 接受这个风险，信任服务端不会这样做。
+机器可以复用一次验证过的策略，时长不到 15 分钟，所以撤回通常在这个窗口内生效。撤回生效没有严格上限：如果服务端一直扣住更新的策略，撤回就会被推迟。owner 已在 2026-10-28 接受这个风险，信任服务端不会这样做。
 
 ## 移除和重新配对
 
@@ -52,7 +53,6 @@ Translation: current
 
 不声称做过两名成员、两台机器的真实产品运行。
 
-- 笔记：[机器共享](../../.agents/notes/proposed/architecture/2026-10-28-e2ee-machine-sharing.zh.md)（细节、上限和攻击者模型）、[账本绑定](../../.agents/notes/proposed/architecture/2026-10-27-e2ee-machine-ledger-binding.zh.md)、[派生工作](../../.agents/notes/implemented/architecture/2026-10-31-e2ee-shared-member-derivation.zh.md)。
+- 笔记：[机器共享](../../.agents/notes/implemented/architecture/2026-10-28-e2ee-machine-sharing.zh.md)（细节、上限和攻击者模型）、[账本绑定](../../.agents/notes/implemented/architecture/2026-10-27-e2ee-machine-ledger-binding.zh.md)、[派生工作](../../.agents/notes/implemented/architecture/2026-10-31-e2ee-shared-member-derivation.zh.md)。
 - PR：[#2014](https://github.com/LodyAI/Lody/pull/2014)、[#2018](https://github.com/LodyAI/Lody/pull/2018)、[#2033](https://github.com/LodyAI/Lody/pull/2033)、[#2144](https://github.com/LodyAI/Lody/pull/2144)、[#2147](https://github.com/LodyAI/Lody/pull/2147)、[#2171](https://github.com/LodyAI/Lody/pull/2171)、[#2175](https://github.com/LodyAI/Lody/pull/2175)。
 - 测试：[core](../../packages/e2ee-core/test/machine-sharing.test.ts)、[host](../../packages/e2ee-machine-sharing/test/host.test.ts)、[可见性](../../packages/components/tests/encrypted-shared-machines.test.ts)、[CLI 执行](../../apps/cli/tests/session-execution-service.test.ts)。
-- 差距：控制签名和签发者公钥是提案内容，尚未实现；现有代码只用加密帧上的 Ed25519 设备签名认证策略（[提案 §5](../../.agents/notes/proposed/architecture/2026-12-03-e2ee-pq-signatures-and-checkpoints.zh.md#5-设备签名)）。

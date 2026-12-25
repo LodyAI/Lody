@@ -7,6 +7,8 @@ import {
   getPullRequestRepoFullName,
   getSessionGitHubState,
 } from '../src/lib/session-github-state';
+import { prViewToSelectedTab } from '../src/components/sessions/pr-tab-target';
+import { mapSessionMetaToSessionListRow } from '../src/components/sessions/session-list-rows';
 
 const createPullRequest = (
   overrides: Partial<SessionPullRequestMeta> = {}
@@ -247,4 +249,39 @@ it('keeps repository-qualified PR selection while a webhook updates another repo
     hasExistingPr: true,
     latestPr: { url: b, status: 'merged' },
   });
+});
+
+it('preserves subpath self-hosted GitLab MR tab targets and groups managed GitLab sessions by repo', () => {
+  const mrUrl = 'https://git.corp.internal/gitlab/org/team/app/-/merge_requests/19';
+  const session = createSession({
+    project: {
+      kind: 'gitlab',
+      branch: 'main',
+      remoteRepo: {
+        provider: 'gitlab',
+        baseUrl: 'https://git.corp.internal/gitlab',
+        repoPath: 'org/team/app',
+      },
+    },
+    pullRequests: [{ url: mrUrl, status: 'open' }],
+  });
+
+  const state = getSessionGitHubState(session);
+  expect(state.provider).toBe('gitlab');
+  expect(state.repoFullName).toBe('org/team/app');
+  expect(state.latestPrView).toMatchObject({
+    provider: 'gitlab',
+    baseUrl: 'https://git.corp.internal/gitlab',
+    repoFullName: 'org/team/app',
+    number: 19,
+  });
+  expect(prViewToSelectedTab(state.latestPrView!)).toEqual({
+    provider: 'gitlab',
+    baseUrl: 'https://git.corp.internal/gitlab',
+    repoFullName: 'org/team/app',
+    prNumber: 19,
+  });
+
+  const row = mapSessionMetaToSessionListRow(session, 'Untitled');
+  expect(row.repoFullName).toBe('org/team/app');
 });

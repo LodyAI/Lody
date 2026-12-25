@@ -177,6 +177,8 @@ export type MobileChatCardStatus = {
   canManage: (chatId: string) => boolean;
   /** Rows the person may pin or unpin. */
   canPrefer: (chatId: string) => boolean;
+  /** Rows the person may Later. */
+  canSnooze: (chatId: string) => boolean;
   onLater: (chatId: string) => void;
   onSettle: (chatId: string) => void;
   /** True while a long press holds a row; swipes stand down. */
@@ -928,7 +930,7 @@ export function MobileChatListCard({
                  page so exit-collapse never flashes a seam. */
               {...stylex.props(styles.rowShell)}
               data-chat-row-id={conversation.id}
-              {...(status
+              {...(status && (preserveOrder || status.area === 'settled')
                 ? {
                     'data-status-row-id': conversation.id,
                     'data-status-root-id': rootId,
@@ -943,10 +945,14 @@ export function MobileChatListCard({
                 <MobileStatusSwipeRow
                   liftAboveEdgeSwipeZone={showsTreeToggle}
                   isLocked={status.isLocked}
-                  isPinned={conversation.isPinned ?? false}
+                  isPinned={status.area === 'pinned' && status.sectionId === null}
                   onTogglePin={
                     rowActions?.onTogglePin && status.canPrefer(conversation.id)
-                      ? () => rowActions.onTogglePin!(conversation.id, !conversation.isPinned)
+                      ? () =>
+                          rowActions.onTogglePin!(
+                            conversation.id,
+                            !(status.area === 'pinned' && status.sectionId === null)
+                          )
                       : undefined
                   }
                   trailing={statusSwipeActions(status, conversation, rowActions)}
@@ -964,7 +970,9 @@ export function MobileChatListCard({
                         : undefined
                     }
                     onDelete={
-                      !conversation.readOnly && onRequestDelete
+                      (conversation.canPermanentDelete === true ||
+                        (!conversation.readOnly && conversation.canPermanentDelete !== false)) &&
+                      onRequestDelete
                         ? () => onRequestDelete(conversation.id)
                         : undefined
                     }
@@ -1026,11 +1034,7 @@ const STATUS_ROW_TOUCH_STYLE = {
   WebkitTouchCallout: 'none',
 } as const;
 
-/**
- * Trailing swipe per tier (note's phone table): Settle + Later, or Archive. A
- * pinned row in a named pin section swipes to Settle, which unpins it, while the
- * default Pinned section keeps Archive (the desktop hover slot's rule).
- */
+/** Archive is a swipe shortcut only inside Settled. */
 function statusSwipeActions(
   status: MobileChatCardStatus,
   conversation: MobileConversationItem,
@@ -1040,18 +1044,15 @@ function statusSwipeActions(
     !conversation.readOnly && rowActions?.onArchive
       ? [{ id: 'archive' as const, onSelect: () => rowActions.onArchive!(conversation.id) }]
       : [];
-  if (status.area === 'pinned') {
-    return status.sectionId !== null &&
-      conversation.isPinned === true &&
-      status.canManage(conversation.id)
-      ? [{ id: 'settle', onSelect: () => status.onSettle(conversation.id) }]
-      : archive;
-  }
+  if (!status.canManage(conversation.id)) return [];
   if (status.area === 'settled') return archive;
-  if (!status.canManage(conversation.id)) return archive;
+  if (status.area === 'pinned')
+    return [{ id: 'settle', onSelect: () => status.onSettle(conversation.id) }];
   return [
     { id: 'settle', onSelect: () => status.onSettle(conversation.id) },
-    { id: 'later', onSelect: () => status.onLater(conversation.id) },
+    ...(status.canSnooze(conversation.id)
+      ? [{ id: 'later' as const, onSelect: () => status.onLater(conversation.id) }]
+      : []),
   ];
 }
 
@@ -1159,9 +1160,9 @@ const bucketIdOfSection = (sectionId: string | null) =>
   sectionId === null ? PINNED_BUCKET_ID : `${PIN_SECTION_BUCKET_PREFIX}${sectionId}`;
 
 /**
- * Build ordered list sections from the shared Status view layout. The Pinned
- * area comes from the layout in every grouping: pinned rows and the visible
- * rows they opened, split into pin sections in their manual order. Named
+ * Build ordered list sections from the shared Status view layout. Every
+ * grouping uses explicit membership for Pinned and named sections. Children
+ * nest only within their own section. Named
  * sections stay listed while empty so they remain a drop target and their
  * header menu stays reachable. The remaining rows then follow:
  * - `status`: Focus, Later and Settled in the layout's order (Focus always,
@@ -1195,15 +1196,21 @@ export function groupChats(
   splitSettled = true
 ): MobileChatBucket[] {
   const byId = new Map(chats.map((chat) => [chat.id, chat]));
-  const itemsOf = (rows: readonly StatusViewRow[]) =>
+  const itemsOf = (rows: readonly StatusViewRow[], defaultPin = false) =>
     flattenStatusViewRows(rows).flatMap((row) => {
       const item = byId.get(row.id);
       if (!item) return [];
       const unread = row.unread && !item.hasUnreadMessages;
-      if (!unread && !row.idle) return [item];
+      const isPinned = defaultPin && !row.followsParent;
+      // The wake-up time belongs to the row that was snoozed, not to those under it.
+      const staleSnooze = row.followsParent && item.snoozedUntil != null;
+      if (!unread && !row.idle && !staleSnooze && Boolean(item.isPinned) === isPinned)
+        return [item];
       return [
         {
           ...item,
+          isPinned,
+          ...(staleSnooze ? { snoozedUntil: null } : {}),
           ...(unread ? { hasUnreadMessages: true } : {}),
           ...(row.idle ? { isIdle: true } : {}),
         },
@@ -1213,7 +1220,7 @@ export function groupChats(
   const ordered: MobileChatBucket[] = [];
   const pinnedIds = new Set<string>();
   for (const section of layout.pinned) {
-    const items = itemsOf(section.rows);
+    const items = itemsOf(section.rows, section.sectionId === null);
     for (const item of items) pinnedIds.add(item.id);
     if (items.length === 0 && section.sectionId === null && section.hiddenCount === 0) continue;
     ordered.push({
@@ -1236,8 +1243,7 @@ export function groupChats(
     ordered.push({ id: STATUS_BUCKET_FOCUS, items: itemsOf(layout.focus), tier: 'focus' });
     if (later.length > 0) ordered.push({ id: STATUS_BUCKET_LATER, items: later, tier: 'later' });
     const settled = itemsOf(layout.settled);
-    if (settled.length > 0)
-      ordered.push({ id: STATUS_BUCKET_SETTLED, items: settled, tier: 'settled' });
+    ordered.push({ id: STATUS_BUCKET_SETTLED, items: settled, tier: 'settled' });
     return ordered;
   }
 
@@ -1258,12 +1264,17 @@ export function groupChats(
       ? { ...chat, isIdle: true }
       : chat;
   const unpinned = chats
-    .filter((chat) => !pinnedIds.has(chat.id) && !chat.isPinned && !settledIds.has(chat.id))
-    .map(withIdle);
+    .filter(
+      (chat) =>
+        !pinnedIds.has(chat.id) &&
+        !settledIds.has(chat.id) &&
+        (sectionsLoaded || !chat.isPinned || !chat.pinSectionId)
+    )
+    .map((chat) => withIdle(chat.isPinned ? { ...chat, isPinned: false } : chat));
   /* One Settled section ends every non-status grouping. It mixes projects, so
      its rows name their own (except in the flat list, which is one project's). */
   const pushSettled = () => {
-    if (settledRows.length === 0) return;
+    if (!splitSettled) return;
     const items = itemsOf(layout.settled).map((item) =>
       groupBy !== 'none' && item.projectLabel ? { ...item, contextLabel: item.projectLabel } : item
     );
@@ -1676,11 +1687,21 @@ export function MobileChatList({
     ids: string[];
     fromSelection: boolean;
   } | null>(null);
-  const [isDeleting, setIsDeleting] = useState(false);
 
   /* The full id set for "select-all" computations. Memoized so the
-     toolbar can read it cheaply on every render. */
-  const allIds = useMemo(() => chats.filter((c) => !c.readOnly).map((c) => c.id), [chats]);
+     toolbar can read it cheaply on every render. Only deletable archived
+     rows participate in permanent-delete multi-select (admins may delete
+     read-only archived rows they can see). */
+  const allIds = useMemo(
+    () =>
+      chats
+        .filter(
+          (c) => c.canPermanentDelete === true || (!c.readOnly && c.canPermanentDelete !== false)
+        )
+        .map((c) => c.id),
+    [chats]
+  );
+  const selectableIdSet = useMemo(() => new Set(allIds), [allIds]);
 
   /* When the underlying chat set changes (e.g. user flips the archive
      toggle off, or a delete completes), drop any ids that are no
@@ -1706,10 +1727,12 @@ export function MobileChatList({
      gesture take effect immediately (rather than a two-step "mode
      on, now tap to actually select"). */
   const enterModeWithSelection = (chatId: string) => {
+    if (!selectableIdSet.has(chatId)) return;
     setSelectionMode(true);
     setSelectedIds(new Set([chatId]));
   };
   const toggleOne = (chatId: string) => {
+    if (!selectableIdSet.has(chatId)) return;
     setSelectedIds((prev) => {
       const next = new Set(prev);
       if (next.has(chatId)) next.delete(chatId);
@@ -1730,16 +1753,11 @@ export function MobileChatList({
   const handleDelete = async () => {
     if (!onPermanentDelete || !pendingDelete || pendingDelete.ids.length === 0) return;
     const { ids, fromSelection } = pendingDelete;
-    setIsDeleting(true);
-    try {
-      await onPermanentDelete(ids);
-    } finally {
-      setIsDeleting(false);
-      setPendingDelete(null);
-      /* Only the multi-select entry point owns selection state; a swipe
-         delete never entered selection mode, so leave it untouched. */
-      if (fromSelection) exitMode();
-    }
+    setPendingDelete(null);
+    /* Only the multi-select entry point owns selection state; a swipe
+       delete never entered selection mode, so leave it untouched. */
+    if (fromSelection) exitMode();
+    await onPermanentDelete(ids);
   };
   /* Swipe delete on a single archived row → same confirm-then-delete
      flow as the toolbar, scoped to that one id. Guard on
@@ -1822,12 +1840,11 @@ export function MobileChatList({
     const expanded = isBucketExpanded(id, tier);
     const isPinnedBucket = pinSectionId !== undefined;
     const dropTarget = statusList.dropTarget;
-    /* The Status grouping's lists, and outside it the one Settled section,
-       which keeps the Status grouping's Settled actions in every grouping. */
+    // Swipe actions follow the section in every grouping.
     const cardStatus: MobileChatCardStatus | undefined =
-      statusCommands && !archived && (statusMode ? tier || isPinnedBucket : tier === 'settled')
+      statusCommands && !archived
         ? {
-            area: tier ?? 'pinned',
+            area: tier ?? (isPinnedBucket ? 'pinned' : 'focus'),
             sectionId: pinSectionId ?? null,
             dropBeforeId:
               dropTarget &&
@@ -1839,6 +1856,7 @@ export function MobileChatList({
                 : undefined,
             canManage: statusList.canManage,
             canPrefer: statusList.canPrefer,
+            canSnooze: statusList.canSnooze,
             onLater: statusList.openLater,
             onSettle: statusCommands.settle,
             isLocked: statusList.drag.isLifted,
@@ -1919,6 +1937,7 @@ export function MobileChatList({
             onRequestDelete={selectionEnabled ? requestSwipeDelete : undefined}
             selection={selectionState}
             preview={bucketPreview}
+            status={cardStatus}
             shownIds={shownIds}
           />
         </Fragment>
@@ -2079,7 +2098,7 @@ export function MobileChatList({
       {statusList.overlays}
       <AlertDialog.Root
         open={pendingDelete != null}
-        onOpenChange={(open) => !isDeleting && !open && setPendingDelete(null)}
+        onOpenChange={(open) => !open && setPendingDelete(null)}
       >
         <AlertDialog.Content>
           <AlertDialog.Header>
@@ -2089,24 +2108,16 @@ export function MobileChatList({
             <AlertDialog.Description>
               {(
                 selectionLabels?.confirmDescription ??
-                '将永久删除选中的 {count} 个对话，此操作不可恢复。'
+                '选中的 {count} 个对话将从所有设备上消失且无法恢复，其中的图片不会被删除。'
               ).replace('{count}', String(pendingDeleteCount))}
             </AlertDialog.Description>
           </AlertDialog.Header>
           <AlertDialog.Footer>
-            <AlertDialog.Cancel disabled={isDeleting}>
-              {selectionLabels?.cancel ?? '取消'}
-            </AlertDialog.Cancel>
+            <AlertDialog.Cancel>{selectionLabels?.cancel ?? '取消'}</AlertDialog.Cancel>
             <Button
               onClick={() => {
-                /* Don't auto-close — `handleDelete` does it after the
-                   delete promise resolves. Without this, Radix closes
-                   synchronously and the user sees the destructive
-                   action complete with no feedback that anything is
-                   happening on slow networks. */
                 void handleDelete();
               }}
-              disabled={isDeleting}
               variant="destructive"
             >
               {selectionLabels?.confirmDelete ?? '删除'}

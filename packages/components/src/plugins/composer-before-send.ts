@@ -103,9 +103,13 @@ export async function prepareFirstComposerInput(options: {
   isCurrent: () => boolean;
 }) {
   const authored = extractPromptPreviewFromInputBlocks(options.inputBlocks);
-  const effective = [options.configPrompt, options.rolePrompt, authored]
-    .filter((part) => part?.trim())
-    .join('\n\n');
+  // An authored slash command is dispatched to the agent verbatim — it must
+  // keep its leading `/` for command parsing, so instructions never precede it.
+  const effective = authored.trimStart().startsWith('/')
+    ? authored
+    : [options.configPrompt, options.rolePrompt, authored]
+        .filter((part) => part?.trim())
+        .join('\n\n');
   const result = await prepareInteractivePrompt(
     options.workspace,
     effective,

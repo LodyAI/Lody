@@ -85,6 +85,7 @@ import { lodyPresenceStatesAtom } from '@/atoms/presence';
 import { authTokenAtom, runtimeAtom, type WorkspaceRuntime } from '@/atoms/runtime';
 import type { PendingSessionSend } from '@/lib/session-pending-sends';
 import { MessageRowView, SessionChatStreamView } from '@/components/ai-gui/view';
+import { createTourRepo } from '@/components/onboarding/tour/tour-repo';
 import {
   MessageSelectionContext,
   MessageSelectionToolbar,
@@ -264,8 +265,6 @@ const previewFrameStyles = stylex.create({
   },
 });
 
-const storyOverrides = stylex.create({ stream: { height: '100%' } });
-
 const storyLayoutStyles = stylex.create({
   frame: {
     height: 'calc(var(--spacing) * 3.5)',
@@ -387,6 +386,8 @@ type StableSessionValue = NonNullable<
 const storyRuntime = {
   workspaceId: STORY_WORKSPACE_ID,
   workspaceSlug: STORY_WORKSPACE_SLUG,
+  // The real composer reads the catalog even in a frozen session.
+  repo: createTourRepo(),
   // Frozen preview runtimes have no live prediction source.
   subscribePromptSuggestion: ((_machineId, _sessionId, listener) => {
     listener(null);
@@ -1552,12 +1553,13 @@ const renderMessageRow = (
     message: SessionHistoryParsed;
     sessionId: SessionId;
   },
-  showSenderIdentity = false
+  showSenderIdentity = false,
+  authors = usersById
 ) => (
   <MessageRowView
     message={message}
     sessionId={sessionId}
-    user={message.userId ? usersById[message.userId] : undefined}
+    user={message.userId ? authors[message.userId] : undefined}
     showSenderIdentity={showSenderIdentity}
     capacityRetry={
       message.id === 'capacity-failure'
@@ -1926,8 +1928,19 @@ function MaybeQueueEdit({
   );
 }
 
+type SharedProjectExample = {
+  history: SessionHistoryParsed[];
+  authors: typeof usersById;
+  tabTitle?: string;
+  deliveryNote?: ReactNode;
+  machine: string;
+  changes: { add: number; del: number };
+  pr: SessionPullRequestMeta;
+};
+
 function StoryInfoBar({
   session,
+  sharedExample,
   queued,
   reading = false,
   machine,
@@ -1936,6 +1949,7 @@ function StoryInfoBar({
   onOpenAllChanges = action,
 }: {
   session: SessionMeta;
+  sharedExample?: SharedProjectExample;
   machine?: SessionMachineInfo | null;
   machineOnly?: boolean;
   mobile?: boolean;
@@ -1955,7 +1969,7 @@ function StoryInfoBar({
         protectFromEdgeBackZone={mobile}
       />
     );
-  if (reading) {
+  if (reading || sharedExample) {
     return (
       <SessionInfoBar
         status={null}
@@ -1964,15 +1978,21 @@ function StoryInfoBar({
         protectFromEdgeBackZone={mobile}
         projectName={session.repoFullName}
         branch={mobile ? null : session.branchName}
-        pr={{ url: 'https://github.com/LodyAI/Lody/pull/3656', status: 'merged' }}
+        pr={
+          sharedExample?.pr ?? { url: 'https://github.com/LodyAI/Lody/pull/3656', status: 'merged' }
+        }
         onOpenPr={action}
-        prCiRuns={[
-          { name: 'Static checks', status: 'success', durationMs: 184_000 },
-          { name: 'Tests', status: 'success', durationMs: 412_000 },
-          { name: 'Desktop E2E (smoke)', status: 'success', durationMs: 655_000 },
-        ]}
+        prCiRuns={
+          sharedExample
+            ? undefined
+            : [
+                { name: 'Static checks', status: 'success', durationMs: 184_000 },
+                { name: 'Tests', status: 'success', durationMs: 412_000 },
+                { name: 'Desktop E2E (smoke)', status: 'success', durationMs: 655_000 },
+              ]
+        }
         onOpenPrCiRun={action}
-        diffStat={{ add: 365, del: 102 }}
+        diffStat={sharedExample?.changes ?? { add: 365, del: 102 }}
         onOpenAllChanges={onOpenAllChanges}
       />
     );
@@ -2038,6 +2058,7 @@ function StoryComposer({
   onSendMessage,
   initialInputText = 'Tighten the mobile spacing after the permission flow is stable.',
   modelLabel,
+  modeId,
   claimNavigationFocus,
 }: {
   session: SessionMeta;
@@ -2045,6 +2066,7 @@ function StoryComposer({
   onSendMessage?: ComponentProps<typeof SessionChatInputArea>['onSendMessage'];
   initialInputText?: string;
   modelLabel?: string;
+  modeId?: string;
   claimNavigationFocus?: () => boolean;
 }) {
   const baseOptions = session.agentType === 'deepseek' ? readingSelectorOptions : selectorOptions;
@@ -2052,7 +2074,9 @@ function StoryComposer({
     ? {
         ...baseOptions,
         modelOptions: [{ value: modelLabel, label: modelLabel }],
-        modeOptions: [{ value: 'auto', label: 'Auto' }],
+        modeOptions: modeId
+          ? baseOptions.modeOptions.filter((option) => option.value === modeId)
+          : [{ value: 'auto', label: 'Auto' }],
         configOptionSelectors: [],
       }
     : baseOptions;
@@ -2074,12 +2098,19 @@ function StoryComposer({
       queueEdit={
         editing && queueEdit
           ? {
+              cid: editing.$cid,
               position: queueEdit.items.indexOf(editing) + 1,
               keptBlocks: [],
               onRemoveKeptBlock: () => undefined,
             }
           : null
       }
+      onQueueEditDelete={async () => {
+        if (!editing || !queueEdit) return;
+        queueEdit.setItems((rows) => rows.filter((row) => row.$cid !== editing.$cid));
+        queueEdit.end();
+        queueEdit.composerRef.current?.finishQueueEdit('restore');
+      }}
       onQueueEditCancel={queueEdit?.end}
       claimNavigationFocus={claimNavigationFocus}
       // The info bar above owns this gap, as on the session page.
@@ -2278,6 +2309,7 @@ function ReadingReviewDiffLayout({
       secondaryPanel={
         <div {...stylex.props(mergedStoryLayout.part1)}>
           <SessionSidePanelTabBar
+            scopeKey="story-conversation-page"
             tabs={[
               { id: 'reading-panel', label, kind: isPreview ? 'browser' : 'diff', closeable: true },
             ]}
@@ -2298,6 +2330,7 @@ function ReadingReviewDiffLayout({
 export function SessionConversationStoryHarness({
   state,
   frame,
+  sharedExample,
   embedded = false,
   sessionTitle,
   repoFullName,
@@ -2315,6 +2348,7 @@ export function SessionConversationStoryHarness({
   firstUserMessage,
   onPresented,
   composerModelLabel,
+  composerModeId,
   claimNavigationFocus,
   queueEdit,
 }: {
@@ -2325,6 +2359,8 @@ export function SessionConversationStoryHarness({
   queueEdit?: 'idle' | 'editing' | 'saving' | 'failed';
   state: PageState;
   frame: DeviceFrame;
+  /** An optional team conversation with its own participants, tabs and PR. */
+  sharedExample?: SharedProjectExample;
   embedded?: boolean;
   sessionTitle?: string;
   repoFullName?: string;
@@ -2341,6 +2377,7 @@ export function SessionConversationStoryHarness({
   firstUserMessage?: string;
   onPresented?: () => void;
   composerModelLabel?: string;
+  composerModeId?: string;
   claimNavigationFocus?: () => boolean;
   /** Mirrors the Settings > Appearance "Full width" switch. */
   wide?: boolean;
@@ -2416,7 +2453,7 @@ export function SessionConversationStoryHarness({
     );
     return () => window.clearInterval(interval);
   }, [state]);
-  const history = useMemo(
+  const defaultHistory = useMemo(
     () =>
       firstUserMessage !== undefined
         ? [
@@ -2444,6 +2481,10 @@ export function SessionConversationStoryHarness({
       readingLiveTimestamp,
     ]
   );
+  const history = sharedExample?.history ?? defaultHistory;
+  const sharing: SessionSharingState = sharedExample
+    ? { ...storySharing, visibility: 'team', access: 'edit', privateReason: undefined }
+    : storySharing;
   const permissionHistory = history as unknown as SessionDoc['history'];
   const lastReadingAssistant = isReadingState(state)
     ? history.findLast((message) => message.role === 'assistant')?.id
@@ -2469,7 +2510,7 @@ export function SessionConversationStoryHarness({
   const childSession = {
     ...session,
     id: `${session.id}-child` as SessionId,
-    title: 'Review mobile layout',
+    title: sharedExample?.tabTitle ?? 'Review mobile layout',
     parentSessionId: session.id,
     status: { type: 'idle' as const },
   };
@@ -2606,7 +2647,7 @@ export function SessionConversationStoryHarness({
       machineName={machineInfo?.name ?? machineMeta.name}
       onCopyConversationHistory={action}
       onCopyUrl={action}
-      sharing={storySharing}
+      sharing={sharing}
       onShareWithTeam={action}
       onShareAsImage={
         shareImage
@@ -2694,7 +2735,11 @@ export function SessionConversationStoryHarness({
                         <SessionTabBar
                           variant="session"
                           parentSession={session}
-                          childSessions={shareImage ? [] : [childSession]}
+                          childSessions={
+                            shareImage || (sharedExample && !sharedExample.tabTitle)
+                              ? []
+                              : [childSession]
+                          }
                           draftTabs={[]}
                           archivedChildSessions={[]}
                           activeTabSessionId={session.id}
@@ -2705,7 +2750,7 @@ export function SessionConversationStoryHarness({
                           tabOrder={[childSession.id]}
                           rightSlot={
                             <div {...stylex.props(mergedStoryLayout.part5)}>
-                              <SessionAccessControl state={storySharing} onShareWithTeam={action} />
+                              <SessionAccessControl state={sharing} onShareWithTeam={action} />
                               {headerMenuNode}
                             </div>
                           }
@@ -2719,7 +2764,13 @@ export function SessionConversationStoryHarness({
                             <SessionChatStreamView
                               sessionId={session.id}
                               items={toStreamItems(session.id, history)}
-                              renderMessageRow={(row) => renderMessageRow(row, showCollaborators)}
+                              renderMessageRow={(row) =>
+                                renderMessageRow(
+                                  row,
+                                  showCollaborators || !!sharedExample,
+                                  sharedExample?.authors
+                                )
+                              }
                               onFileDiffClick={isReadingState(state) ? openReadingDiff : undefined}
                               lastAssistantMessageId={lastReadingAssistant}
                               lastCompletedAssistantMessageId={lastCompletedReadingAssistant}
@@ -2728,7 +2779,10 @@ export function SessionConversationStoryHarness({
                                 isWorking
                                   ? translate('sessions.statusIndicator.thinking', 'Thinking')
                                   : shouldShowPermissionSurface
-                                    ? 'Waiting for your response'
+                                    ? translate(
+                                        'sessions.statusIndicator.requestPermission',
+                                        'Waiting for your permission'
+                                      )
                                     : null
                               }
                               agentActivityTone={
@@ -2750,8 +2804,10 @@ export function SessionConversationStoryHarness({
                               <div hidden={selection.active}>
                                 {/* Mirrors the production info bar (cluster + stage)
                               glued above the composer — desktop AND mobile. */}
+                                {sharedExample?.deliveryNote}
                                 <StoryInfoBar
                                   session={session}
+                                  sharedExample={sharedExample}
                                   queued={queued}
                                   reading={isReadingState(state)}
                                   onOpenAllChanges={
@@ -2762,7 +2818,7 @@ export function SessionConversationStoryHarness({
                                   machine={
                                     machineInfo ?? {
                                       machineId: STORY_MACHINE_ID,
-                                      name: machineMeta.name,
+                                      name: sharedExample?.machine ?? machineMeta.name,
                                       isOwn: true,
                                       isCurrent: frame === 'desktop' ? true : undefined,
                                       onlineStatus: 'online',
@@ -2774,6 +2830,7 @@ export function SessionConversationStoryHarness({
                                   session={session}
                                   isAgentBusy={isWorking}
                                   modelLabel={composerModelLabel}
+                                  modeId={composerModeId}
                                   initialInputText={
                                     shareImage
                                       ? 'Can we compare the profiler results next?'

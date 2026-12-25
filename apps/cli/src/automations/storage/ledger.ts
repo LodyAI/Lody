@@ -279,16 +279,20 @@ export class AutomationLedger {
   wait(id: string): AutomationWait | undefined {
     return this.read('waits', id);
   }
-  waits(userId: string | undefined, sessionId?: string): AutomationWait[] {
+  waits(userId: string | undefined, sessionId?: string, limit?: number): AutomationWait[] {
     const filters = [
       ...(userId === undefined ? [] : ['owner_user_id=?']),
       ...(sessionId === undefined ? [] : ['session_id=?']),
     ];
-    const args = [userId, sessionId].filter((value): value is string => value !== undefined);
+    const args: Array<string | number> = [userId, sessionId].filter(
+      (value): value is string => value !== undefined
+    );
+    const hasLimit = typeof limit === 'number' && Number.isSafeInteger(limit) && limit > 0;
+    if (hasLimit) args.push(limit);
     return (
       this.connection.raw
         .prepare(
-          `SELECT payload FROM waits ${filters.length ? `WHERE ${filters.join(' AND ')}` : ''} ORDER BY created_at DESC,id`
+          `SELECT payload FROM waits ${filters.length ? `WHERE ${filters.join(' AND ')}` : ''} ORDER BY created_at DESC,id${hasLimit ? ' LIMIT ?' : ''}`
         )
         .all(...args) as JsonRow[]
     ).map((row) => JSON.parse(row.payload) as AutomationWait);
@@ -483,7 +487,8 @@ export class AutomationLedger {
   finishWait(
     wait: AutomationWait,
     result: AutomationResult,
-    now: number
+    now: number,
+    retryDelayMs?: number
   ): AutomationWait | undefined {
     result = automationResultSchema.parse(result);
     return this.connection.withImmediate(() => {
@@ -497,7 +502,9 @@ export class AutomationLedger {
           'checking',
           {
             state: 'waiting',
-            nextCheckAt: current.run?.exit ? now : now + wait.intervalMs,
+            nextCheckAt: current.run?.exit
+              ? now
+              : now + (retryDelayMs !== undefined ? Math.max(250, retryDelayMs) : wait.intervalMs),
             consecutiveErrors: 0,
             lastError: undefined,
           },
@@ -564,8 +571,9 @@ export class AutomationLedger {
   cancelWait(id: string, now: number): AutomationWait | undefined {
     return this.connection.withImmediate(() => {
       const prior = this.wait(id);
-      if (!prior || ['cancelled', 'expired', 'failed', 'superseded'].includes(prior.state))
-        return prior;
+      if (!prior || ['cancelled', 'expired', 'superseded'].includes(prior.state)) return prior;
+      // A wait that already ended matched or failed has nothing left to check; the
+      // user cancel dismisses that outcome card too, alongside its continuation.
       const rule = this.rule(id);
       if (rule) {
         const {
@@ -578,6 +586,10 @@ export class AutomationLedger {
           ...draft
         } = rule;
         this.upsert({ ...draft, enabled: false }, ownerUserId, now, revision);
+      }
+      if (['matched', 'failed'].includes(prior.state)) {
+        this.writeWait({ ...prior, state: 'cancelled', updatedAt: now });
+        return this.wait(id);
       }
       return this.updateWait(id, prior.state, { state: 'cancelled' }, now);
     });

@@ -1,4 +1,5 @@
 import { ConvexError } from 'convex/values';
+import { toastManager } from '../src/lib/toast';
 import { WorkspaceOwnershipTransfer } from '../src/components/settings/workspace-ownership-transfer';
 import en from '../../../locales/en.json';
 import zhCN from '../../../locales/zh_CN.json';
@@ -7,6 +8,9 @@ import { ClientCustodyError } from '@lody/e2ee-core/services';
 import { classifyE2eeControlFailure } from '../src/lib/e2ee-control-failure';
 import { E2eeMemberActions } from '../src/components/pages/e2ee-member-actions';
 import { E2eeLostAccess } from '../src/components/pages/e2ee-lost-access';
+import { E2eeIdentityRecovery } from '../src/components/pages/e2ee-identity-recovery';
+import { E2eeLostAllRecovery } from '../src/components/pages/e2ee-lost-all-recovery';
+import { E2eeLedgerAudit } from '../src/components/pages/e2ee-ledger-audit';
 
 import { act } from 'react';
 import { createRoot, type Root } from 'react-dom/client';
@@ -447,6 +451,107 @@ describe('encrypted workspace control page reading', () => {
     expect(notice()).toBeNull();
   });
 
+  it('reports a refused removal as a toast once the members page was left', async () => {
+    const before = history(vector.anchor);
+    const target = ledgerOverview(before).members.find((m) => m.role !== 'owner')!;
+    let refuse!: (error: Error) => void;
+    const remove = () => new Promise<void>((_, reject) => (refuse = reject));
+    container = document.createElement('div');
+    document.body.append(container);
+    root = createRoot(container);
+    act(() =>
+      root!.render(
+        withTestI18n(
+          <E2eeWorkspaceControlPage
+            workspaceId="w"
+            presentation="members"
+            history={before}
+            loading={false}
+            failure={null}
+            memberManagement={{ actorRole: 'owner', remove, setRole: async () => {} }}
+            diagnostics={() => '{}'}
+            onRepairLocal={vi.fn()}
+            onResetProgress={vi.fn()}
+            onLoadMore={vi.fn()}
+            onRefresh={vi.fn()}
+            onBack={vi.fn()}
+          />,
+          testI18n
+        )
+      )
+    );
+    const press = (selector: string) =>
+      act(async () => document.querySelector<HTMLElement>(selector)!.click());
+    await press(`[data-testid="e2ee-member-manage"][data-membership-id="${target.membershipId}"]`);
+    await press('[data-testid="e2ee-member-remove"]');
+    await press('[data-testid="e2ee-member-remove-confirm"]');
+    const reported = vi.spyOn(toastManager, 'add');
+    try {
+      act(() => root!.unmount());
+      root = null;
+      await act(async () => refuse(new Error('offline')));
+      expect(reported).toHaveBeenCalledTimes(1);
+      expect(String(reported.mock.calls[0]![0].title)).toContain('e2ee.members.');
+    } finally {
+      reported.mockRestore();
+    }
+  });
+
+  it('hides the rotate checkbox and skips a second rotate() call when removalRotatesKey is true', async () => {
+    const before = history(vector.anchor);
+    const target = ledgerOverview(before).members.find((m) => m.role !== 'owner')!;
+    const remove = vi.fn(async () => {});
+    const rotate = vi.fn(async () => {});
+    container = document.createElement('div');
+    document.body.append(container);
+    root = createRoot(container);
+    act(() =>
+      root!.render(
+        withTestI18n(
+          <E2eeWorkspaceControlPage
+            workspaceId="w"
+            presentation="members"
+            history={before}
+            loading={false}
+            failure={null}
+            memberManagement={{
+              actorRole: 'owner',
+              removalRotatesKey: true,
+              remove,
+              setRole: async () => {},
+              rotate,
+            }}
+            diagnostics={() => '{}'}
+            onRepairLocal={vi.fn()}
+            onResetProgress={vi.fn()}
+            onLoadMore={vi.fn()}
+            onRefresh={vi.fn()}
+            onBack={vi.fn()}
+          />,
+          testI18n
+        )
+      )
+    );
+    await act(async () =>
+      (
+        document.querySelector(
+          `[data-testid="e2ee-member-manage"][data-membership-id="${target.membershipId}"]`
+        ) as HTMLButtonElement
+      ).click()
+    );
+    await act(async () =>
+      (document.querySelector('[data-testid="e2ee-member-remove"]') as HTMLElement).click()
+    );
+    expect(document.querySelector('[data-testid="e2ee-member-remove-rotate"]')).toBeNull();
+    await act(async () =>
+      (
+        document.querySelector('[data-testid="e2ee-member-remove-confirm"]') as HTMLButtonElement
+      ).click()
+    );
+    expect(remove).toHaveBeenCalledWith(target.membershipId);
+    expect(rotate).not.toHaveBeenCalled();
+  });
+
   it('shows a key replacement running and failing with a retry, each workspace keeping its own', async () => {
     const store = createStore();
     const attempts: { workspaceId: string; fail: (code: string) => void; done: () => void }[] = [];
@@ -606,6 +711,42 @@ it('requires confirmation, carries the member incarnation, and hides forbidden m
   expect(document.querySelector('[role="dialog"]')).toBeNull();
 });
 
+it('offers Make member and Make admin choices for a guest member', async () => {
+  const member = {
+    ordinal: 2,
+    membershipId: '78'.repeat(16),
+    userId: '89'.repeat(32),
+    role: 'guest' as const,
+    devices: [],
+  };
+  const setRole = vi.fn(async () => {});
+  container = document.createElement('div');
+  document.body.append(container);
+  root = createRoot(container);
+  await act(() =>
+    root!.render(
+      withTestI18n(
+        <E2eeMemberActions
+          member={member}
+          name="Taylor"
+          management={{ actorRole: 'owner', remove: vi.fn(async () => {}), setRole }}
+          replaceKey={async () => {}}
+        />,
+        testI18n
+      )
+    )
+  );
+  await act(async () => container!.querySelector('button')!.click());
+  const makeMember = document.querySelector<HTMLElement>(
+    '[data-testid="e2ee-member-role-member"]'
+  )!;
+  const makeAdmin = document.querySelector<HTMLElement>('[data-testid="e2ee-member-role-admin"]')!;
+  expect(makeMember.textContent).toBe('e2ee.members.makeMember');
+  expect(makeAdmin.textContent).toBe('e2ee.members.promote');
+  await act(async () => makeMember.click());
+  expect(setRole.mock.calls).toEqual([[member.membershipId, 'member']]);
+});
+
 it('lets only the owner transfer ownership, after a confirmation that states the outcome', async () => {
   const workspace = { owner: 'self' };
   const member = {
@@ -728,8 +869,12 @@ describe.each([
         (button) => button.textContent === i18n.t('workspace.transfer.confirm')
       )!;
       expect(confirm.disabled).toBe(false);
+      const addToast = vi.spyOn(toastManager, 'add');
       await act(async () => confirm.click());
-      expect(document.querySelector('[role="alert"]')?.textContent).toBe(copy[key]);
+      const reported = addToast.mock.lastCall?.[0];
+      addToast.mockRestore();
+      expect(document.querySelector('[role="dialog"]')).toBeNull();
+      expect(reported?.title).toBe(copy[key]);
       await act(async () => root!.render(null));
 
       await act(async () =>
@@ -771,10 +916,8 @@ describe.each([
           ) as HTMLButtonElement
         ).click()
       );
-      expect(
-        document.querySelector('[data-testid="e2ee-member-transfer-dialog"]')?.textContent
-      ).toContain(copy[key]);
-      expect(document.querySelector('[data-testid="e2ee-member-transfer-confirm"]')).not.toBeNull();
+      expect(document.querySelector('[data-testid="e2ee-member-transfer-dialog"]')).toBeNull();
+      expect(container!.textContent).toContain(copy[key]);
     }
   );
 });
@@ -919,5 +1062,254 @@ describe('E2eeWorkspaceControlPage without WebAssembly', () => {
     } finally {
       setXWingHpkeWasmEnabled(true);
     }
+  });
+});
+
+describe('distinct recoverable control failures and P2 recovery UX', () => {
+  it.each([
+    ['storage', 'e2ee.failure.storage.title', 'e2ee.failure.storage.body', 'refresh'],
+    [
+      'identity-busy',
+      'e2ee.failure.identityBusy.title',
+      'e2ee.failure.identityBusy.body',
+      'refresh',
+    ],
+    ['permissions', 'e2ee.identity.permissionsTitle', 'e2ee.identity.permissionsHelp', 'refresh'],
+    [
+      'protection-unavailable',
+      'e2ee.failure.protectionUnavailable.title',
+      'e2ee.failure.protectionUnavailable.body',
+      'refresh',
+    ],
+    ['restart-required', 'e2ee.identity.restartTitle', 'e2ee.identity.restartHelp', undefined],
+  ] as const)(
+    'renders distinct card for %s without re-pair/reset guidance',
+    (kind, title, body, action) => {
+      render({ failure: { kind, code: `e2ee_${kind}` } });
+      const alert = container!.querySelector(`[data-failure-kind="${kind}"]`);
+      expect(alert).not.toBeNull();
+      expect(alert!.textContent).toContain(title);
+      expect(alert!.textContent).toContain(body);
+      expect(alert!.textContent).not.toContain('e2ee.failure.identity.title');
+      expect(alert!.querySelector('[data-failure-action="devices"]')).toBeNull();
+      expect(alert!.querySelector('[data-failure-action="recovery"]')).toBeNull();
+      if (action) {
+        expect(alert!.querySelector(`[data-failure-action="${action}"]`)).not.toBeNull();
+      } else {
+        expect(alert!.querySelector('[data-failure-action="refresh"]')).toBeNull();
+      }
+    }
+  );
+
+  it('never offers client reset in E2eeIdentityRecovery on e2ee_conflict', () => {
+    container = document.createElement('div');
+    document.body.append(container);
+    root = createRoot(container);
+    act(() =>
+      root!.render(
+        withTestI18n(
+          <E2eeIdentityRecovery
+            workspaceId="ws-conflict"
+            error="e2ee_conflict"
+            runtime={{ resetIdentity: vi.fn(), resetLocalAgent: vi.fn() }}
+            onReset={() => {}}
+          />,
+          testI18n
+        )
+      )
+    );
+    expect(container.textContent).toBe('');
+  });
+
+  it('reads structured error code in E2eeLostAllRecovery', async () => {
+    container = document.createElement('div');
+    document.body.append(container);
+    root = createRoot(container);
+    await act(async () =>
+      root!.render(
+        withTestI18n(
+          <E2eeLostAllRecovery
+            workspaceId="ws-1"
+            passkeyAvailable={false}
+            restore={async () => {
+              throw Object.assign(new Error('opaque failure'), {
+                code: 'e2ee_recovery_missing',
+              });
+            }}
+            onRecovered={() => {}}
+          />,
+          testI18n
+        )
+      )
+    );
+    const input = container.querySelector(
+      '[data-testid="e2ee-lost-all-password"]'
+    ) as HTMLInputElement;
+    await act(async () => {
+      Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value')!.set!.call(
+        input,
+        'twelve-chars-pass'
+      );
+      input.dispatchEvent(new Event('input', { bubbles: true }));
+    });
+    await act(async () => {
+      button('e2ee.lostAll.continue')!.click();
+      await Promise.resolve();
+    });
+    expect(container.textContent).toContain('e2ee.lostAll.missing');
+  });
+
+  it('puts server refusal detail inside E2eeDiagnosticCode and adds Check again when role is unknown', async () => {
+    container = document.createElement('div');
+    document.body.append(container);
+    root = createRoot(container);
+    const refresh = vi.fn();
+    await act(async () =>
+      root!.render(
+        withTestI18n(
+          <E2eeLostAccess
+            workspaceId="ws-unknown-role"
+            workspaceName="Beta"
+            accountRole={undefined}
+            removal={{
+              submit: async () => {},
+              listed: async () => true,
+              refresh,
+            }}
+            onBackToWorkspaces={() => {}}
+            onRemoved={() => {}}
+          />,
+          testI18n
+        )
+      )
+    );
+    const checkAgain = container.querySelector(
+      '[data-testid="e2ee-lost-access-check-again"]'
+    ) as HTMLButtonElement;
+    expect(checkAgain).not.toBeNull();
+    expect(checkAgain.textContent).toBe('e2ee.failure.action.refresh');
+    await act(async () => checkAgain.click());
+    expect(refresh).toHaveBeenCalledTimes(1);
+
+    await act(async () =>
+      root!.render(
+        withTestI18n(
+          <E2eeLostAccess
+            workspaceId="ws-refused"
+            workspaceName="Beta"
+            accountRole="owner"
+            removal={{
+              submit: async () => {
+                throw {
+                  status: 402,
+                  code: 'billing_past_due',
+                  message: 'Raw server invoice error',
+                };
+              },
+              listed: async () => true,
+              refresh: vi.fn(),
+            }}
+            onBackToWorkspaces={() => {}}
+            onRemoved={() => {}}
+          />,
+          testI18n
+        )
+      )
+    );
+    await act(async () =>
+      container!
+        .querySelector<HTMLButtonElement>('[data-testid="e2ee-lost-access-delete"]')!
+        .click()
+    );
+    const nameInput = container.querySelector('#e2ee-lost-access-name') as HTMLInputElement;
+    await act(async () => {
+      Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value')!.set!.call(
+        nameInput,
+        'Beta'
+      );
+      nameInput.dispatchEvent(new Event('input', { bubbles: true }));
+    });
+    await act(async () => {
+      container!
+        .querySelector<HTMLButtonElement>('[data-testid="e2ee-lost-access-submit"]')!
+        .click();
+      await Promise.resolve();
+    });
+    const refused = container.querySelector('[data-testid="e2ee-lost-access-refused"]')!;
+    expect(refused.textContent).toContain('e2ee.lostAccess.refused.billing');
+    expect(refused.querySelector('details code')?.textContent).toBe('billing_past_due');
+    expect(refused.querySelector('details')?.open).toBe(false);
+  });
+
+  it('distinguishes network errors from replay mismatches in E2eeLedgerAudit', async () => {
+    const vector = ledgerVector;
+    const history = appendLedgerHistory(
+      null,
+      {
+        workspaceId: 'w',
+        genesisHash: vector.anchor,
+        checkpoint: { headHash: vector.records[0]!.hash, length: 1 },
+        startIndex: 0,
+        nextCursor: null,
+        recordsHex: [vector.records[0]!.hex],
+      },
+      { workspaceId: 'w', genesisHash: vector.anchor, localPin: vector.anchor }
+    );
+    container = document.createElement('div');
+    document.body.append(container);
+    root = createRoot(container);
+
+    await act(async () =>
+      root!.render(
+        withTestI18n(
+          <E2eeLedgerAudit
+            workspaceId="w"
+            history={history}
+            read={async () => {
+              throw new TypeError('Failed to fetch');
+            }}
+          />,
+          testI18n
+        )
+      )
+    );
+    await act(async () => {
+      button('e2ee.audit.start')!.click();
+      await Promise.resolve();
+    });
+    expect(container.querySelector('[data-audit-phase="network-error"]')?.textContent).toContain(
+      'e2ee.audit.networkError'
+    );
+    expect(container.querySelector('details code')).toBeNull();
+
+    await act(async () =>
+      root!.render(
+        withTestI18n(
+          <E2eeLedgerAudit
+            workspaceId="w"
+            history={history}
+            read={async () => ({
+              workspaceId: 'w',
+              genesisHash: vector.anchor,
+              checkpoint: { headHash: 'ff'.repeat(32), length: 1 },
+              startIndex: 0,
+              nextCursor: null,
+              recordsHex: [vector.records[0]!.hex],
+            })}
+          />,
+          testI18n
+        )
+      )
+    );
+    await act(async () => {
+      button('e2ee.audit.start')!.click();
+      await Promise.resolve();
+    });
+    expect(container.querySelector('[data-audit-phase="mismatch"]')?.textContent).toContain(
+      'e2ee.audit.mismatch'
+    );
+    expect(container.querySelector('details code')?.textContent).toBe(
+      'e2ee_audit_endpoint_conflict'
+    );
   });
 });

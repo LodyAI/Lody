@@ -1,0 +1,1435 @@
+//! Stdout JSON-RPC reader loop dispatching responses, notifications, and inbound requests.
+
+use super::process::SignalOnDrop;
+use super::router::route_session_update;
+use super::rpc::{
+    JSONRPC_INVALID_PARAMS_CODE, JSONRPC_INVALID_REQUEST_CODE, JSONRPC_UNAVAILABLE_CODE,
+    RpcChannel, RpcId, SteerWaiter,
+};
+use super::terminal::{TerminalRpcError, terminate_pid_tree};
+use super::{ConnEffect, ConnEvent, ConnPhase, classify_prompt_rpc_error, execute_effects};
+use crate::extensions::{normalize_lody_extension_method, parse_session_activity_update};
+use lody_ports::{AcpFailure, AcpInboundEvent, AcpProtocolVersion, SteerVerdict};
+use lody_telemetry::ResultObserveExt as _;
+use serde_json::{Value, json};
+use std::io::{BufRead, BufReader};
+use std::process::ChildStdout;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, mpsc};
+use std::thread::{self, JoinHandle};
+use std::time::Duration;
+
+const LIVENESS_WATCHDOG_INTERVAL: Duration = Duration::from_millis(25);
+pub(crate) const MAX_ACP_STDOUT_LINE_BYTES: usize = 32 * 1024 * 1024;
+const MAX_INBOUND_RPC_WORKERS: usize = 8;
+const MAX_INBOUND_RPC_QUEUE: usize = 128;
+
+type InboundRpcTask = Box<dyn FnOnce() + Send + 'static>;
+
+/// Bounded worker pool for blocking inbound ACP requests (`terminal/create`,
+/// `terminal/kill`, `terminal/release`, `mcp/message`, `elicitation/create`).
+/// Caps both queued tasks and OS thread count per session, draining cleanly when dropped.
+pub(crate) struct InboundRpcPool {
+    tx: mpsc::SyncSender<InboundRpcTask>,
+    rx: Arc<parking_lot::Mutex<mpsc::Receiver<InboundRpcTask>>>,
+    active_workers: Arc<AtomicUsize>,
+    idle_workers: Arc<AtomicUsize>,
+}
+
+impl InboundRpcPool {
+    pub(crate) fn new() -> Self {
+        let (tx, rx) = mpsc::sync_channel(MAX_INBOUND_RPC_QUEUE);
+        Self {
+            tx,
+            rx: Arc::new(parking_lot::Mutex::new(rx)),
+            active_workers: Arc::new(AtomicUsize::new(0)),
+            idle_workers: Arc::new(AtomicUsize::new(0)),
+        }
+    }
+
+    pub(crate) fn dispatch<F>(&self, task: F) -> Result<(), &'static str>
+    where
+        F: FnOnce() + Send + 'static,
+    {
+        if self.idle_workers.load(Ordering::Acquire) == 0
+            && Self::try_claim_worker_slot(&self.active_workers)
+        {
+            let rx = Arc::clone(&self.rx);
+            let active = Arc::clone(&self.active_workers);
+            let idle = Arc::clone(&self.idle_workers);
+            if let Err(err) = thread::Builder::new()
+                .name("acp-inbound-rpc".to_string())
+                .spawn(move || {
+                    struct WorkerActiveGuard(Arc<AtomicUsize>);
+                    impl Drop for WorkerActiveGuard {
+                        fn drop(&mut self) {
+                            self.0.fetch_sub(1, Ordering::AcqRel);
+                        }
+                    }
+                    let _active_guard = WorkerActiveGuard(active);
+                    loop {
+                        idle.fetch_add(1, Ordering::AcqRel);
+                        let next = {
+                            let guard = rx.lock();
+                            guard.recv()
+                        };
+                        idle.fetch_sub(1, Ordering::AcqRel);
+                        match next {
+                            Ok(job) => job(),
+                            Err(_) => break,
+                        }
+                    }
+                })
+            {
+                let remaining = self.active_workers.fetch_sub(1, Ordering::AcqRel) - 1;
+                lody_telemetry::tracing::warn!(
+                    error = %err,
+                    active_workers = remaining,
+                    "failed to spawn acp inbound rpc worker thread"
+                );
+                if remaining == 0 {
+                    return Err("Inbound RPC worker pool unavailable");
+                }
+            }
+        }
+
+        match self.tx.try_send(Box::new(task)) {
+            Ok(()) => Ok(()),
+            Err(mpsc::TrySendError::Full(_)) => Err("Inbound RPC worker pool is saturated"),
+            Err(mpsc::TrySendError::Disconnected(_)) => Err("Inbound RPC worker pool is closed"),
+        }
+    }
+
+    fn try_claim_worker_slot(active_workers: &AtomicUsize) -> bool {
+        let mut count = active_workers.load(Ordering::Acquire);
+        while count < MAX_INBOUND_RPC_WORKERS {
+            match active_workers.compare_exchange_weak(
+                count,
+                count + 1,
+                Ordering::AcqRel,
+                Ordering::Acquire,
+            ) {
+                Ok(_) => return true,
+                Err(observed) => count = observed,
+            }
+        }
+        false
+    }
+
+    #[cfg(test)]
+    pub(crate) fn active_worker_count(&self) -> usize {
+        self.active_workers.load(Ordering::Acquire)
+    }
+}
+
+pub(crate) enum BoundedLine {
+    Line(Vec<u8>),
+    Oversized,
+    Eof,
+}
+
+/// Reads a single `\n`-terminated line up to `max_bytes` without unbounded allocation.
+pub(crate) fn read_bounded_line<R: BufRead>(
+    reader: &mut R,
+    max_bytes: usize,
+) -> std::io::Result<BoundedLine> {
+    let mut buf = Vec::new();
+    let mut discarding = false;
+    loop {
+        let avail = match reader.fill_buf() {
+            Ok(b) => b,
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(e) => return Err(e),
+        };
+        if avail.is_empty() {
+            if discarding {
+                return Ok(BoundedLine::Oversized);
+            }
+            if buf.is_empty() {
+                return Ok(BoundedLine::Eof);
+            }
+            return Ok(BoundedLine::Line(buf));
+        }
+        if let Some(pos) = avail.iter().position(|&b| b == b'\n') {
+            if discarding {
+                reader.consume(pos + 1);
+                return Ok(BoundedLine::Oversized);
+            }
+            if buf.len().saturating_add(pos + 1) > max_bytes {
+                reader.consume(pos + 1);
+                return Ok(BoundedLine::Oversized);
+            }
+            buf.extend_from_slice(&avail[..=pos]);
+            reader.consume(pos + 1);
+            return Ok(BoundedLine::Line(buf));
+        }
+        let len = avail.len();
+        if !discarding {
+            if buf.len().saturating_add(len) > max_bytes {
+                buf.clear();
+                buf.shrink_to_fit();
+                discarding = true;
+            } else {
+                buf.extend_from_slice(avail);
+            }
+        }
+        reader.consume(len);
+    }
+}
+
+pub(crate) type ElicitationHandler = Arc<dyn Fn(Value, Value, Arc<RpcChannel>) + Send + Sync>;
+pub(crate) type CancelHandler = Arc<dyn Fn(&str) + Send + Sync>;
+pub(crate) type HistoryUpdateHandler = Arc<dyn Fn(Value) + Send + Sync>;
+
+#[derive(Default, Clone)]
+pub(crate) struct ReaderCallbacks {
+    pub on_elicitation: Option<ElicitationHandler>,
+    pub on_remote_cancel: Option<CancelHandler>,
+    /// Set while reading a stored conversation: receives every `session/update` instead of the
+    /// live turn state, and permission requests are answered `cancelled`.
+    pub on_history_update: Option<HistoryUpdateHandler>,
+}
+
+pub(crate) fn spawn_stdout_reader(
+    stdout: ChildStdout,
+    rpc: Arc<RpcChannel>,
+    callbacks: ReaderCallbacks,
+) -> JoinHandle<()> {
+    let rpc_watchdog = Arc::clone(&rpc);
+    drop(thread::spawn(move || run_liveness_watchdog(rpc_watchdog)));
+    thread::spawn(move || run_stdout_reader(stdout, rpc, callbacks))
+}
+
+fn emit_disconnected_subagents(rpc: &RpcChannel) {
+    let disconnected_events = {
+        let mut st = rpc.state.lock();
+        if let Some(sid) = st.acp_session_id().map(ToOwned::to_owned) {
+            st.subagent_tracker.mark_disconnected(&sid)
+        } else {
+            Vec::new()
+        }
+    };
+    for event in disconnected_events {
+        rpc.sink
+            .on_acp_event(AcpInboundEvent::SubagentEvent { event });
+    }
+}
+
+fn finalize_leader_exit(rpc: &RpcChannel, exit_code: Option<i32>, stderr_tail: String) {
+    let is_closing = matches!(
+        rpc.state.lock().phase,
+        ConnPhase::Closing { .. } | ConnPhase::Closed { .. }
+    );
+    let (effects, op_phase, was_in_flight) = {
+        let mut st = rpc.state.lock();
+        let op_phase = st.last_op_phase;
+        let was_in_flight = matches!(
+            st.phase,
+            ConnPhase::InTurn { .. } | ConnPhase::Cancelling { .. }
+        );
+        let effs = st
+            .apply(ConnEvent::ProcessExited {
+                exit_code,
+                stderr_tail: stderr_tail.clone(),
+            })
+            .unwrap_or_default();
+        (effs, op_phase, was_in_flight)
+    };
+
+    if !is_closing && !effects.is_empty() {
+        lody_telemetry::tracing::warn!(
+            adapter_id = %rpc.supervisor.adapter_id(),
+            pid = rpc.supervisor.pid(),
+            exit_code = ?exit_code,
+            phase = %op_phase,
+            prompt_was_in_flight = was_in_flight,
+            stderr_bytes = stderr_tail.len(),
+            "acp process exited unexpectedly"
+        );
+    }
+
+    if let Some(tm) = &rpc.terminal_manager {
+        tm.dispose_all();
+    }
+
+    execute_effects(&rpc.supervisor, rpc.sink.as_ref(), effects);
+}
+
+fn run_liveness_watchdog(rpc: Arc<RpcChannel>) {
+    let stop_signal = rpc.supervisor.watchdog_stop_signal();
+    let (lock, cvar) = &*stop_signal;
+    loop {
+        if let Some(exit_code) = rpc.supervisor.poll_exit_status() {
+            let is_closing = matches!(
+                rpc.state.lock().phase,
+                ConnPhase::Closing { .. } | ConnPhase::Closed { .. }
+            );
+            let stderr_tail = if is_closing {
+                String::new()
+            } else {
+                rpc.supervisor.finish_stderr_and_summary()
+            };
+            emit_disconnected_subagents(&rpc);
+            finalize_leader_exit(&rpc, exit_code, stderr_tail);
+            return;
+        }
+
+        let mut stopped = lock.lock();
+        if *stopped {
+            return;
+        }
+        let wait = cvar.wait_for(&mut stopped, LIVENESS_WATCHDOG_INTERVAL);
+        if *stopped {
+            return;
+        }
+        if wait.timed_out() {
+            continue;
+        }
+    }
+}
+
+fn is_jsonrpc_client_rejection(err: &Value) -> bool {
+    matches!(
+        err.get("code").and_then(Value::as_i64),
+        Some(JSONRPC_INVALID_REQUEST_CODE | JSONRPC_INVALID_PARAMS_CODE)
+    )
+}
+
+fn handle_steer_rpc_response(rpc: &RpcChannel, rpc_id: u64, msg: &Value) -> bool {
+    let verdict_to_send: Option<(SteerWaiter, Result<SteerVerdict, AcpFailure>)> = {
+        let mut st = rpc.state.lock();
+        let Some(key) = st
+            .steer_waiters
+            .waiters
+            .iter()
+            .find_map(|(k, w)| (w.rpc_id == rpc_id).then(|| k.clone()))
+        else {
+            return false;
+        };
+
+        if let Some(err) = msg.get("error") {
+            st.steer_waiters.waiters.remove(&key).map(|waiter| {
+                let verdict = if is_jsonrpc_client_rejection(err) {
+                    Ok(SteerVerdict::NotApplied)
+                } else {
+                    Ok(SteerVerdict::Unknown)
+                };
+                (waiter, verdict)
+            })
+        } else {
+            let res = msg.get("result").cloned().unwrap_or(Value::Null);
+            let is_prompt_transport = st
+                .steer_waiters
+                .waiters
+                .get(&key)
+                .is_some_and(|w| w.is_prompt_transport);
+            if is_prompt_transport {
+                st.steer_waiters
+                    .waiters
+                    .remove(&key)
+                    .map(|waiter| (waiter, Ok(SteerVerdict::Unknown)))
+            } else {
+                match res.get("outcome").and_then(Value::as_str) {
+                    Some("failed") => st
+                        .steer_waiters
+                        .waiters
+                        .remove(&key)
+                        .map(|waiter| (waiter, Ok(SteerVerdict::NotApplied))),
+                    Some("injected") => {
+                        let settle_unknown =
+                            if let Some(waiter) = st.steer_waiters.waiters.get_mut(&key) {
+                                waiter.submission_settled = true;
+                                waiter.turn_completed
+                            } else {
+                                false
+                            };
+                        if settle_unknown {
+                            st.steer_waiters
+                                .waiters
+                                .remove(&key)
+                                .map(|waiter| (waiter, Ok(SteerVerdict::Unknown)))
+                        } else {
+                            None
+                        }
+                    }
+                    _ => st
+                        .steer_waiters
+                        .waiters
+                        .remove(&key)
+                        .map(|waiter| (waiter, Ok(SteerVerdict::Unknown))),
+                }
+            }
+        }
+    };
+
+    if let Some((waiter, verdict)) = verdict_to_send {
+        waiter
+            .verdict_tx
+            .send(verdict)
+            .log_trace_if_err("acp.steer_verdict_send");
+    }
+    true
+}
+
+fn try_apply_steer_notification(rpc: &RpcChannel, normalized_method: &str, params: &Value) -> bool {
+    let Some(session_id) = params
+        .get("sessionId")
+        .and_then(Value::as_str)
+        .filter(|s| !s.is_empty())
+    else {
+        return false;
+    };
+    let Some(steer_id) = params
+        .get("steerId")
+        .and_then(Value::as_str)
+        .filter(|s| !s.is_empty())
+    else {
+        return false;
+    };
+
+    let matched = {
+        let mut st = rpc.state.lock();
+        let matches_waiter = st.steer_waiters.waiters.get(steer_id).is_some_and(|w| {
+            w.session_id == session_id && w.applied_notification_method == normalized_method
+        });
+        if !matches_waiter {
+            return false;
+        }
+        st.steer_waiters.waiters.remove(steer_id).inspect(|waiter| {
+            if waiter.is_prompt_transport
+                && let ConnPhase::InTurn {
+                    ref mut prompt_rpc_id,
+                    ..
+                } = st.phase
+            {
+                *prompt_rpc_id = waiter.rpc_id;
+            }
+        })
+    };
+
+    if let Some(waiter) = matched {
+        waiter
+            .verdict_tx
+            .send(Ok(SteerVerdict::Applied))
+            .log_trace_if_err("acp.steer_verdict_send");
+    }
+    true
+}
+
+fn handle_rpc_response(rpc: &RpcChannel, msg: &Value) {
+    let Some(rpc_id) = RpcId::from_value(msg.get("id")) else {
+        return;
+    };
+    let id_num_opt = rpc_id.as_u64_lossy();
+    if let Some(id_num) = id_num_opt
+        && handle_steer_rpc_response(rpc, id_num, msg)
+    {
+        return;
+    }
+
+    let pending_waiter = rpc.state.lock().pending_rpc.remove_matching(&rpc_id);
+    if let Some(waiter) = pending_waiter {
+        if let Some(err) = msg.get("error") {
+            let code = err.get("code").and_then(Value::as_i64).unwrap_or(-32603);
+            let message = err
+                .get("message")
+                .and_then(Value::as_str)
+                .unwrap_or("ACP request error")
+                .to_string();
+            let data = err.get("data").cloned();
+            let mut failure = crate::quirks::normalize_open_error(
+                rpc.supervisor.adapter_id(),
+                AcpFailure::from_rpc_error(waiter.method, code, message, data),
+            );
+            if rpc.supervisor.has_external_mcp_credentials() {
+                // An agent may echo connection parameters in its error message or data.
+                match &mut failure {
+                    AcpFailure::AgentRpc { message, data, .. } => {
+                        "[REDACTED]".clone_into(message);
+                        *data = None;
+                    }
+                    AcpFailure::AuthRequired {
+                        method_hint,
+                        detail,
+                    } => {
+                        "[REDACTED]".clone_into(detail);
+                        *method_hint = None;
+                    }
+                    _ => {}
+                }
+            }
+            waiter
+                .tx
+                .send(Err(failure))
+                .log_trace_if_err("acp.rpc_err_reply_send");
+        } else {
+            waiter
+                .tx
+                .send(Ok(msg.get("result").cloned().unwrap_or(Value::Null)))
+                .log_trace_if_err("acp.rpc_ok_reply_send");
+        }
+        return;
+    }
+
+    let Some(id_num) = id_num_opt else {
+        return;
+    };
+
+    let effects: Option<Vec<ConnEffect>> = {
+        let mut st = rpc.state.lock();
+        let is_active_prompt = matches!(
+            st.phase,
+            ConnPhase::InTurn { prompt_rpc_id, .. } | ConnPhase::Cancelling { prompt_rpc_id, .. }
+            if prompt_rpc_id == id_num
+        );
+        if !is_active_prompt {
+            None
+        } else if let Some(err) = msg.get("error") {
+            let code = err.get("code").and_then(Value::as_i64).unwrap_or(-32603);
+            let message = err
+                .get("message")
+                .and_then(Value::as_str)
+                .unwrap_or("ACP prompt failed")
+                .to_string();
+            let data = err.get("data").cloned();
+            let stderr_tail = rpc.supervisor.stderr_summary();
+            lody_telemetry::tracing::warn!(
+                adapter_id = %rpc.supervisor.adapter_id(),
+                pid = rpc.supervisor.pid(),
+                code = code,
+                error = %message,
+                stderr_bytes = stderr_tail.len(),
+                "acp prompt returned rpc error"
+            );
+            let failure = classify_prompt_rpc_error(st.acp_session_id(), code, message, data);
+            st.apply(ConnEvent::FinishTurn {
+                rpc_id: Some(id_num),
+                outcome: Err(failure),
+            })
+            .ok()
+        } else {
+            let explicit_stop_reason = msg
+                .get("result")
+                .and_then(|r| r.get("stopReason"))
+                .and_then(Value::as_str);
+            let is_v2 = matches!(
+                st.phase,
+                ConnPhase::InTurn {
+                    version: AcpProtocolVersion::V2,
+                    ..
+                } | ConnPhase::Cancelling {
+                    version: AcpProtocolVersion::V2,
+                    ..
+                }
+            );
+            if let Some(sr) = explicit_stop_reason {
+                let outcome = match st.antigravity_verification_error.take() {
+                    Some(detail) => Err(AcpFailure::AuthRequired {
+                        method_hint: None,
+                        detail: detail.to_string(),
+                    }),
+                    None => Ok(sr.to_string()),
+                };
+                st.apply(ConnEvent::FinishTurn {
+                    rpc_id: Some(id_num),
+                    outcome,
+                })
+                .ok()
+            } else if is_v2 {
+                st.apply(ConnEvent::V2PromptAccepted { rpc_id: id_num })
+                    .ok()
+            } else {
+                let outcome = match st.antigravity_verification_error.take() {
+                    Some(detail) => Err(AcpFailure::AuthRequired {
+                        method_hint: None,
+                        detail: detail.to_string(),
+                    }),
+                    None => Ok("end_turn".to_string()),
+                };
+                st.apply(ConnEvent::FinishTurn {
+                    rpc_id: Some(id_num),
+                    outcome,
+                })
+                .ok()
+            }
+        }
+    };
+
+    if let Some(effs) = effects {
+        rpc.apply_effects(effs);
+    }
+}
+
+fn handle_session_update(rpc: &RpcChannel, params: &Value) {
+    let Some(update) = params.get("update") else {
+        return;
+    };
+    let update_sid = params.get("sessionId").and_then(Value::as_str);
+
+    let (events, finish_effects) = {
+        let mut st = rpc.state.lock();
+        let is_opening = matches!(st.phase, ConnPhase::Opening { .. });
+        let (active_sid, is_v2, in_turn_can_finish) = match &st.phase {
+            ConnPhase::Opening { version, .. } => (None, *version == AcpProtocolVersion::V2, false),
+            ConnPhase::Ready {
+                version,
+                session_id,
+            } => (
+                Some(session_id.as_str()),
+                *version == AcpProtocolVersion::V2,
+                false,
+            ),
+            ConnPhase::InTurn {
+                version,
+                session_id,
+                v2_prompt_accepted,
+                ..
+            }
+            | ConnPhase::Cancelling {
+                version,
+                session_id,
+                v2_prompt_accepted,
+                ..
+            } => (
+                Some(session_id.as_str()),
+                *version == AcpProtocolVersion::V2,
+                *v2_prompt_accepted,
+            ),
+            _ => (None, false, false),
+        };
+
+        let is_v2_subagent_update =
+            is_v2 && update.get("sessionUpdate").and_then(Value::as_str) == Some("subagent_update");
+        let is_other_session =
+            matches!((update_sid, active_sid), (Some(got), Some(expected)) if got != expected);
+
+        if is_v2_subagent_update || is_other_session {
+            if !is_v2 {
+                return;
+            }
+            let root_sid = active_sid.or(update_sid).unwrap_or("").to_string();
+            let translation = if is_other_session {
+                let child_sid = update_sid.unwrap_or("").trim();
+                // Mirror TS `isAcceptedV2SessionId`: drop updates from unannounced sessions
+                // so unknown sessions never create subagent cards or gain permission trust.
+                if child_sid.is_empty() || !st.v2_child_session_ids.contains(child_sid) {
+                    return;
+                }
+                let super::ConnState {
+                    ref subagent_tracker,
+                    ref mut router_obs,
+                    ..
+                } = *st;
+                crate::v2_subagents::translate_v2_child_session_update(
+                    subagent_tracker,
+                    &mut router_obs.v2_streamed_messages,
+                    &mut router_obs.v2_tool_call_content,
+                    &root_sid,
+                    child_sid,
+                    update,
+                )
+            } else {
+                let owner_sid = update_sid.unwrap_or(&root_sid);
+                crate::v2_subagents::translate_v2_subagent_update(
+                    &st.subagent_tracker,
+                    &root_sid,
+                    owner_sid,
+                    update,
+                )
+            };
+            if let Some(child_id) = translation.child_session_id {
+                st.v2_child_session_ids.insert(child_id);
+            }
+            let mut emitted = Vec::new();
+            for ev in translation.events {
+                if is_opening {
+                    st.subagent_tracker.seed_replayed_snapshot(&ev);
+                } else if let Some(accepted) = st.subagent_tracker.accept(&ev, &root_sid) {
+                    emitted.push(AcpInboundEvent::SubagentEvent { event: accepted });
+                }
+            }
+            (emitted, Vec::new())
+        } else {
+            let sid_owned = active_sid.unwrap_or("").to_string();
+            if let Some(turn_id) = super::handshake::read_adapter_turn_id(update) {
+                st.last_adapter_turn_id = Some(turn_id);
+            }
+            let in_active_turn = !is_opening
+                && matches!(
+                    st.phase,
+                    ConnPhase::InTurn { .. } | ConnPhase::Cancelling { .. }
+                );
+            if in_active_turn
+                && st.quirks.provider_id() == crate::quirks::ProviderId::Antigravity
+                && !st.turn_saw_assistant_output
+                && let Some(msg) = crate::quirks::antigravity::read_verification_error(update)
+            {
+                st.antigravity_verification_error = Some(msg);
+                lody_telemetry::tracing::debug!(
+                    adapter_id = %rpc.supervisor.adapter_id(),
+                    "intercepted Antigravity account verification error"
+                );
+                return;
+            }
+            let mut routed = {
+                let super::ConnState {
+                    ref mut quirks,
+                    ref mut router_obs,
+                    ..
+                } = *st;
+                route_session_update(quirks, router_obs, &sid_owned, update, is_v2)
+            };
+
+            if in_active_turn
+                && routed.events.iter().any(|event| {
+                    matches!(
+                        event,
+                        AcpInboundEvent::MessageChunk { .. }
+                            | AcpInboundEvent::ThoughtChunk { .. }
+                            | AcpInboundEvent::ToolStatus { .. }
+                            | AcpInboundEvent::ToolCallDetail { .. }
+                            | AcpInboundEvent::PlanUpdated { .. }
+                    )
+                })
+            {
+                st.turn_saw_assistant_output = true;
+            }
+
+            // Load/resume can replay prior turns before the first prompt. Keep session
+            // metadata, but never publish replayed content as output of that prompt.
+            if is_opening {
+                routed.events.retain(|event| {
+                    !matches!(
+                        event,
+                        AcpInboundEvent::MessageChunk { .. }
+                            | AcpInboundEvent::PhasedMessageChunk { .. }
+                            | AcpInboundEvent::ThoughtChunk { .. }
+                            | AcpInboundEvent::ToolStatus { .. }
+                            | AcpInboundEvent::ToolCallDetail { .. }
+                            | AcpInboundEvent::PlanUpdated { .. }
+                            | AcpInboundEvent::SubagentEvent { .. }
+                    )
+                });
+            }
+
+            let mut finish_effects = Vec::new();
+            if let Some(outcome) = routed.v2_idle_finish {
+                let has_stop_reason = update.get("stopReason").is_some();
+                if is_v2
+                    && (in_turn_can_finish || has_stop_reason)
+                    && let Ok(effs) = st.apply(ConnEvent::FinishTurn {
+                        rpc_id: None,
+                        outcome,
+                    })
+                {
+                    finish_effects.extend(effs);
+                }
+            }
+            (routed.events, finish_effects)
+        }
+    };
+
+    for ev in events {
+        rpc.sink.on_acp_event(ev);
+    }
+    rpc.apply_effects(finish_effects);
+}
+
+fn handle_remote_cancel_request(rpc: &RpcChannel, params: &Value, callbacks: &ReaderCallbacks) {
+    let Some(raw_req_id) = params.get("requestId").or_else(|| params.get("id")) else {
+        return;
+    };
+    if let Some(tm) = &rpc.terminal_manager
+        && let Some(rpc_id) = RpcId::from_value(Some(raw_req_id))
+    {
+        tm.cancel_wait_request(&rpc_id);
+    }
+    let req_id = raw_req_id
+        .as_str()
+        .map(ToOwned::to_owned)
+        .unwrap_or_else(|| raw_req_id.to_string());
+
+    if let Some(cb) = &callbacks.on_remote_cancel {
+        cb(&req_id);
+    }
+    drop(rpc.apply_and_run(ConnEvent::RemoteCancelRequest { request_id: req_id }));
+}
+
+fn handle_permission_request(rpc: &RpcChannel, raw_id: Value, params: &Value) {
+    let (rejected_v2_session, auto_outcome) = {
+        let st = rpc.state.lock();
+        let rejected = if let Some(req_sid) = params
+            .get("sessionId")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            match &st.phase {
+                ConnPhase::Ready {
+                    version: AcpProtocolVersion::V2,
+                    session_id,
+                }
+                | ConnPhase::InTurn {
+                    version: AcpProtocolVersion::V2,
+                    session_id,
+                    ..
+                }
+                | ConnPhase::Cancelling {
+                    version: AcpProtocolVersion::V2,
+                    session_id,
+                    ..
+                } => req_sid != session_id && !st.v2_child_session_ids.contains(req_sid),
+                _ => false,
+            }
+        } else {
+            false
+        };
+        let auto = if rejected {
+            None
+        } else {
+            st.quirks.auto_permission_outcome(params, false)
+        };
+        (rejected, auto)
+    };
+    if rejected_v2_session {
+        rpc.write_json(&json!({
+            "jsonrpc": "2.0",
+            "id": raw_id,
+            "result": { "outcome": { "outcome": "cancelled" } },
+        }))
+        .log_warn_if_err("acp.unknown_v2_permission_reply_write");
+        return;
+    }
+    if let Some(outcome) = auto_outcome {
+        rpc.write_json(&json!({
+            "jsonrpc": "2.0",
+            "id": raw_id,
+            "result": { "outcome": outcome },
+        }))
+        .log_warn_if_err("acp.auto_permission_reply_write");
+        return;
+    }
+
+    let req_id = raw_id
+        .as_str()
+        .map(ToOwned::to_owned)
+        .unwrap_or_else(|| raw_id.to_string());
+    let tool_call = params
+        .get("toolCall")
+        .or_else(|| params.pointer("/subject/toolCall"))
+        .cloned()
+        .unwrap_or(Value::Null);
+    let tool_call_id = tool_call
+        .get("toolCallId")
+        .and_then(Value::as_str)
+        .unwrap_or("tool-1")
+        .to_string();
+    let title = tool_call
+        .get("title")
+        .or_else(|| params.get("title"))
+        .and_then(Value::as_str)
+        .unwrap_or("Permission request")
+        .to_string();
+    let options = params
+        .get("options")
+        .and_then(Value::as_array)
+        .cloned()
+        .unwrap_or_default();
+
+    drop(rpc.apply_and_run(ConnEvent::PermissionRequested {
+        request_id: req_id,
+        raw_id,
+        tool_call_id,
+        title,
+        options,
+        meta: params.get("_meta").cloned(),
+    }));
+}
+
+fn handle_elicitation_request(rpc: &RpcChannel, raw_id: Value, params: Value, raw_line: &str) {
+    let rejected_v2_session = {
+        let st = rpc.state.lock();
+        if let Some(req_sid) = params
+            .get("sessionId")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            match &st.phase {
+                ConnPhase::Ready {
+                    version: AcpProtocolVersion::V2,
+                    session_id,
+                }
+                | ConnPhase::InTurn {
+                    version: AcpProtocolVersion::V2,
+                    session_id,
+                    ..
+                }
+                | ConnPhase::Cancelling {
+                    version: AcpProtocolVersion::V2,
+                    session_id,
+                    ..
+                } => req_sid != session_id && !st.v2_child_session_ids.contains(req_sid),
+                ConnPhase::Ready {
+                    version: AcpProtocolVersion::V1,
+                    session_id,
+                }
+                | ConnPhase::InTurn {
+                    version: AcpProtocolVersion::V1,
+                    session_id,
+                    ..
+                }
+                | ConnPhase::Cancelling {
+                    version: AcpProtocolVersion::V1,
+                    session_id,
+                    ..
+                } => req_sid != session_id,
+                _ => false,
+            }
+        } else {
+            false
+        }
+    };
+    if rejected_v2_session {
+        rpc.write_json(&json!({
+            "jsonrpc": "2.0",
+            "id": raw_id,
+            "result": { "action": "decline" },
+        }))
+        .log_warn_if_err("acp.elicitation_decline_reply_write");
+        return;
+    }
+    let request_id = raw_id
+        .as_str()
+        .map(ToOwned::to_owned)
+        .unwrap_or_else(|| raw_id.to_string());
+    let property_order = super::elicitation::extract_requested_schema_property_order(raw_line);
+    // Wall-clock deadline is computed in runtime using injected ClockPort.
+    drop(rpc.apply_and_run(ConnEvent::ElicitationRequested {
+        request_id,
+        raw_id,
+        params,
+        property_order,
+        now_ms: 0,
+    }));
+}
+
+fn write_terminal_ok(rpc: &RpcChannel, raw_id: Value, result: Value) {
+    rpc.write_json(&json!({
+        "jsonrpc": "2.0",
+        "id": raw_id,
+        "result": result,
+    }))
+    .log_warn_if_err("acp.terminal_reply_write");
+}
+
+fn write_terminal_err(rpc: &RpcChannel, raw_id: Value, err: TerminalRpcError) {
+    let mut err_obj = serde_json::Map::new();
+    err_obj.insert("code".to_string(), json!(err.code));
+    err_obj.insert("message".to_string(), json!(err.message));
+    if let Some(data) = err.data {
+        err_obj.insert("data".to_string(), data);
+    }
+    rpc.write_json(&json!({
+        "jsonrpc": "2.0",
+        "id": raw_id,
+        "error": Value::Object(err_obj),
+    }))
+    .log_warn_if_err("acp.terminal_err_reply_write");
+}
+
+fn write_terminal_result<T: serde::Serialize>(
+    rpc: &Arc<RpcChannel>,
+    raw_id: Value,
+    res: Result<T, TerminalRpcError>,
+) {
+    match res.and_then(|v| {
+        serde_json::to_value(v).map_err(|e| TerminalRpcError::internal(e.to_string()))
+    }) {
+        Ok(val) => write_terminal_ok(rpc, raw_id, val),
+        Err(err) => write_terminal_err(rpc, raw_id, err),
+    }
+}
+
+fn write_unavailable_error(rpc: &RpcChannel, raw_id: Value, message: &str) {
+    rpc.write_json(&json!({
+        "jsonrpc": "2.0",
+        "id": raw_id,
+        "error": {
+            "code": JSONRPC_UNAVAILABLE_CODE,
+            "message": message,
+        }
+    }))
+    .log_warn_if_err("acp.unavailable_reply_write");
+}
+
+fn terminal_unavailable_err(message: impl Into<String>) -> TerminalRpcError {
+    TerminalRpcError {
+        code: JSONRPC_UNAVAILABLE_CODE,
+        message: message.into(),
+        data: None,
+    }
+}
+
+fn handle_fs_request(
+    rpc: &Arc<RpcChannel>,
+    pool: &InboundRpcPool,
+    method: &str,
+    raw_id: Value,
+    params: Value,
+) {
+    let (expected_sid, workdir) = {
+        let st = rpc.state.lock();
+        let sid = match &st.phase {
+            ConnPhase::Ready { session_id, .. }
+            | ConnPhase::InTurn { session_id, .. }
+            | ConnPhase::Cancelling { session_id, .. } => session_id.clone(),
+            ConnPhase::Closing { .. } | ConnPhase::Closed { .. } => {
+                drop(st);
+                write_unavailable_error(rpc, raw_id, "ACP session is closing or closed");
+                return;
+            }
+            _ => {
+                drop(st);
+                write_unavailable_error(rpc, raw_id, "ACP session has not been initialized yet.");
+                return;
+            }
+        };
+        let dir = st
+            .session_workdir
+            .clone()
+            .or_else(|| std::env::current_dir().ok())
+            .unwrap_or_else(|| std::path::PathBuf::from("."));
+        (sid, dir)
+    };
+
+    let Some(got_sid) = params
+        .get("sessionId")
+        .and_then(Value::as_str)
+        .filter(|s| !s.is_empty())
+    else {
+        let err = super::client_fs::FsRpcError::invalid_params("Missing or invalid sessionId");
+        rpc.write_json(&json!({ "jsonrpc": "2.0", "id": raw_id, "error": err.to_json() }))
+            .log_warn_if_err("acp.fs_reply_write");
+        return;
+    };
+    if got_sid != expected_sid {
+        let err = super::client_fs::FsRpcError::invalid_params(format!(
+            "Mismatched ACP session. Expected {expected_sid} but got {got_sid}"
+        ));
+        rpc.write_json(&json!({ "jsonrpc": "2.0", "id": raw_id, "error": err.to_json() }))
+            .log_warn_if_err("acp.fs_reply_write");
+        return;
+    }
+
+    let is_write = method == "fs/write_text_file";
+    let rpc_clone = Arc::clone(rpc);
+    let reply_id = raw_id.clone();
+    if let Err(msg) = pool.dispatch(move || {
+        let outcome = if is_write {
+            super::client_fs::handle_write_text_file(&workdir, &params)
+        } else {
+            super::client_fs::handle_read_text_file(&workdir, &params)
+        };
+        let reply = match outcome {
+            Ok(result) => json!({ "jsonrpc": "2.0", "id": reply_id, "result": result }),
+            Err(err) => json!({ "jsonrpc": "2.0", "id": reply_id, "error": err.to_json() }),
+        };
+        rpc_clone
+            .write_json(&reply)
+            .log_warn_if_err("acp.fs_reply_write");
+    }) {
+        write_unavailable_error(rpc, raw_id, msg);
+    }
+}
+
+fn handle_terminal_request(
+    rpc: &Arc<RpcChannel>,
+    pool: &InboundRpcPool,
+    method: &str,
+    raw_id: Value,
+    params: Value,
+) {
+    let Some(tm) = rpc.terminal_manager.clone() else {
+        rpc.reply_method_not_found(raw_id, method);
+        return;
+    };
+
+    let expected_sid = {
+        let st = rpc.state.lock();
+        if st.protocol_version() != Some(AcpProtocolVersion::V1) {
+            drop(st);
+            rpc.reply_method_not_found(raw_id, method);
+            return;
+        }
+        match &st.phase {
+            ConnPhase::Ready { session_id, .. }
+            | ConnPhase::InTurn { session_id, .. }
+            | ConnPhase::Cancelling { session_id, .. } => session_id.clone(),
+            ConnPhase::Closing { .. } | ConnPhase::Closed { .. } => {
+                drop(st);
+                write_terminal_err(
+                    rpc,
+                    raw_id,
+                    terminal_unavailable_err("ACP session is closing or closed"),
+                );
+                return;
+            }
+            _ => {
+                drop(st);
+                write_terminal_err(
+                    rpc,
+                    raw_id,
+                    terminal_unavailable_err("ACP session is not active yet."),
+                );
+                return;
+            }
+        }
+    };
+
+    let Some(got_sid) = params
+        .get("sessionId")
+        .and_then(Value::as_str)
+        .filter(|s| !s.is_empty())
+    else {
+        write_terminal_err(
+            rpc,
+            raw_id,
+            TerminalRpcError::invalid_params("Missing or invalid sessionId"),
+        );
+        return;
+    };
+    if got_sid != expected_sid {
+        write_terminal_err(
+            rpc,
+            raw_id,
+            TerminalRpcError::invalid_params(format!(
+                "ACP session mismatch for terminal request: {got_sid}"
+            )),
+        );
+        return;
+    }
+
+    match method {
+        "terminal/create" => {
+            let rpc_clone = Arc::clone(rpc);
+            let reply_id = raw_id.clone();
+            if let Err(msg) = pool.dispatch(move || match tm.create(&params) {
+                Ok(terminal_id) => {
+                    write_terminal_ok(&rpc_clone, reply_id, json!({ "terminalId": terminal_id }))
+                }
+                Err(err) => write_terminal_err(&rpc_clone, reply_id, err),
+            }) {
+                write_terminal_err(rpc, raw_id, terminal_unavailable_err(msg));
+            }
+        }
+        "terminal/output" => match tm.output(&params) {
+            Ok(res) => write_terminal_result(rpc, raw_id, Ok(res)),
+            Err(err) => write_terminal_err(rpc, raw_id, err),
+        },
+        "terminal/wait_for_exit" => {
+            let Some(rpc_id) = RpcId::from_value(Some(&raw_id)) else {
+                write_terminal_err(
+                    rpc,
+                    raw_id,
+                    TerminalRpcError {
+                        code: JSONRPC_INVALID_PARAMS_CODE,
+                        message: "Missing or invalid JSON-RPC request id".to_string(),
+                        data: None,
+                    },
+                );
+                return;
+            };
+            // Parked waiters live inside the terminal manager the channel owns; a weak
+            // handle keeps that from forming an `RpcChannel` <-> manager cycle.
+            let rpc_weak = Arc::downgrade(rpc);
+            let reply_id = raw_id.clone();
+            let reply = Box::new(move |res| {
+                if let Some(rpc) = rpc_weak.upgrade() {
+                    write_terminal_result(&rpc, reply_id, res);
+                }
+            });
+            if let Err(err) = tm.register_wait_for_exit(&params, rpc_id, reply) {
+                write_terminal_err(rpc, raw_id, err);
+            }
+        }
+        "terminal/kill" => match tm.prepare_kill(&params) {
+            Ok(Some(pid)) => {
+                let rpc_clone = Arc::clone(rpc);
+                let reply_id = raw_id.clone();
+                if let Err(msg) = pool.dispatch(move || {
+                    terminate_pid_tree(pid);
+                    write_terminal_ok(&rpc_clone, reply_id, json!({}));
+                }) {
+                    write_terminal_err(rpc, raw_id, terminal_unavailable_err(msg));
+                }
+            }
+            Ok(None) => write_terminal_ok(rpc, raw_id, json!({})),
+            Err(err) => write_terminal_err(rpc, raw_id, err),
+        },
+        "terminal/release" => match tm.prepare_release(&params) {
+            Ok(Some(pid)) => {
+                let rpc_clone = Arc::clone(rpc);
+                let reply_id = raw_id.clone();
+                if let Err(msg) = pool.dispatch(move || {
+                    terminate_pid_tree(pid);
+                    write_terminal_ok(&rpc_clone, reply_id, json!({}));
+                }) {
+                    write_terminal_err(rpc, raw_id, terminal_unavailable_err(msg));
+                }
+            }
+            Ok(None) => write_terminal_ok(rpc, raw_id, json!({})),
+            Err(err) => write_terminal_err(rpc, raw_id, err),
+        },
+        _ => rpc.reply_method_not_found(raw_id, method),
+    }
+}
+
+fn handle_mcp_message(rpc: &Arc<RpcChannel>, pool: &InboundRpcPool, raw_id: Value, params: Value) {
+    let server_id = params
+        .get("serverId")
+        .and_then(Value::as_str)
+        .unwrap_or("lody")
+        .to_string();
+    let Some(target) = rpc.state.lock().mcp_http_bridges.get(&server_id).cloned() else {
+        rpc.write_json(&json!({
+            "jsonrpc": "2.0",
+            "id": raw_id,
+            "error": {
+                "code": JSONRPC_INVALID_PARAMS_CODE,
+                "message": format!("Unknown MCP bridge serverId: {server_id}"),
+            }
+        }))
+        .log_warn_if_err("acp.mcp_bridge_reply_write");
+        return;
+    };
+    let rpc_clone = Arc::clone(rpc);
+    let reply_id = raw_id.clone();
+
+    if let Err(msg) = pool.dispatch(move || {
+        let outcome = rpc_clone.mcp_client.forward(&target, &params);
+        let mut reply = serde_json::Map::new();
+        reply.insert("jsonrpc".to_string(), json!("2.0"));
+        reply.insert("id".to_string(), reply_id);
+        if let Some(err) = outcome.get("error") {
+            reply.insert("error".to_string(), err.clone());
+        } else {
+            reply.insert(
+                "result".to_string(),
+                outcome.get("result").cloned().unwrap_or_else(|| json!({})),
+            );
+        }
+        rpc_clone
+            .write_json(&Value::Object(reply))
+            .log_warn_if_err("acp.mcp_bridge_reply_write");
+    }) {
+        write_unavailable_error(rpc, raw_id, msg);
+    }
+}
+
+fn run_stdout_reader_with_limit<R: BufRead>(
+    mut reader: R,
+    rpc: &Arc<RpcChannel>,
+    callbacks: &ReaderCallbacks,
+    pool: &InboundRpcPool,
+    max_line_bytes: usize,
+) {
+    loop {
+        if matches!(rpc.state.lock().phase, ConnPhase::Closed { .. }) {
+            break;
+        }
+        let line_bytes = match read_bounded_line(&mut reader, max_line_bytes) {
+            Ok(BoundedLine::Line(bytes)) => bytes,
+            Ok(BoundedLine::Oversized) => {
+                lody_telemetry::tracing::warn!(
+                    adapter_id = %rpc.supervisor.adapter_id(),
+                    pid = rpc.supervisor.pid(),
+                    max_bytes = max_line_bytes,
+                    "acp stdout frame exceeded maximum line size; rejecting oversized line"
+                );
+                continue;
+            }
+            Ok(BoundedLine::Eof) => break,
+            Err(err) => {
+                lody_telemetry::tracing::debug!(
+                    adapter_id = %rpc.supervisor.adapter_id(),
+                    pid = rpc.supervisor.pid(),
+                    error = %err,
+                    "acp stdout reader stopped on io error"
+                );
+                break;
+            }
+        };
+        let line = String::from_utf8_lossy(&line_bytes);
+        let trimmed = line.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        let Ok(msg) = serde_json::from_str::<Value>(trimmed) else {
+            continue;
+        };
+
+        let is_response = msg.get("method").is_none()
+            && (msg.get("result").is_some() || msg.get("error").is_some());
+        if is_response {
+            handle_rpc_response(rpc, &msg);
+            continue;
+        }
+
+        let method = msg.get("method").and_then(Value::as_str).unwrap_or("");
+        let params = msg.get("params").cloned().unwrap_or(Value::Null);
+
+        if method == "$/cancel_request" {
+            handle_remote_cancel_request(rpc, &params, callbacks);
+            continue;
+        }
+
+        let normalized_method = normalize_lody_extension_method(method);
+        if try_apply_steer_notification(rpc, normalized_method, &params) {
+            continue;
+        }
+
+        if let Some(on_history_update) = &callbacks.on_history_update {
+            match (normalized_method, msg.get("id").filter(|id| !id.is_null())) {
+                ("session/update", _) => {
+                    on_history_update(params);
+                    continue;
+                }
+                ("session/request_permission", Some(raw_id)) => {
+                    rpc.write_json(&json!({
+                        "jsonrpc": "2.0",
+                        "id": raw_id,
+                        "result": { "outcome": { "outcome": "cancelled" } },
+                    }))
+                    .log_warn_if_err("acp.history_permission_reply_write");
+                    continue;
+                }
+                _ => {}
+            }
+        }
+
+        match normalized_method {
+            "session/update" => handle_session_update(rpc, &params),
+            "lody/session/usage_update" => {
+                rpc.sink
+                    .on_acp_event(AcpInboundEvent::SessionUsageUpdated { payload: params });
+            }
+            "lody/rate_limits/update" => {
+                let rate_limits = crate::rate_limits::extract_rate_limits_array(&params);
+                if !rate_limits.is_empty() {
+                    rpc.sink
+                        .on_acp_event(AcpInboundEvent::RateLimitsUpdated { rate_limits });
+                }
+            }
+            "lody/session/activity_update" => {
+                let maybe_activity = {
+                    let st = rpc.state.lock();
+                    if st.advertises_session_activity
+                        && let Some(expected_sid) = st.acp_session_id()
+                    {
+                        parse_session_activity_update(&params, expected_sid)
+                    } else {
+                        None
+                    }
+                };
+                if let Some(activity) = maybe_activity {
+                    rpc.sink
+                        .on_acp_event(AcpInboundEvent::SessionActivity { activity });
+                }
+            }
+            "lody/subagents/event" => {
+                let maybe_event = {
+                    let mut st = rpc.state.lock();
+                    if !st.advertises_subagent_events {
+                        None
+                    } else if matches!(st.phase, ConnPhase::Opening { .. }) {
+                        // Never replay prior output during session load/resume; only seed
+                        // snapshot state so still-running runs can receive live events later.
+                        st.subagent_tracker.seed_replayed_snapshot(&params);
+                        None
+                    } else if let Some(expected_sid) = st.acp_session_id().map(ToOwned::to_owned) {
+                        st.subagent_tracker.accept(&params, &expected_sid)
+                    } else {
+                        None
+                    }
+                };
+                if let Some(event) = maybe_event {
+                    rpc.sink
+                        .on_acp_event(AcpInboundEvent::SubagentEvent { event });
+                }
+            }
+            "mcp/message" => {
+                if let Some(raw_id) = msg.get("id").filter(|id| !id.is_null()).cloned() {
+                    handle_mcp_message(rpc, pool, raw_id, params);
+                }
+            }
+            "session/request_permission" => {
+                if let Some(raw_id) = msg.get("id").filter(|id| !id.is_null()).cloned() {
+                    handle_permission_request(rpc, raw_id, &params);
+                }
+            }
+            "elicitation/create" => {
+                if let Some(raw_id) = msg.get("id").filter(|id| !id.is_null()).cloned() {
+                    if let Some(handler) = &callbacks.on_elicitation {
+                        let handler_clone = Arc::clone(handler);
+                        let rpc_clone = Arc::clone(rpc);
+                        let reply_id = raw_id.clone();
+                        if let Err(err_msg) =
+                            pool.dispatch(move || handler_clone(reply_id, params, rpc_clone))
+                        {
+                            write_unavailable_error(rpc, raw_id, err_msg);
+                        }
+                    } else {
+                        handle_elicitation_request(rpc, raw_id, params, trimmed);
+                    }
+                }
+            }
+            "fs/read_text_file" | "fs/write_text_file" => {
+                if let Some(raw_id) = msg.get("id").filter(|id| !id.is_null()).cloned() {
+                    handle_fs_request(rpc, pool, normalized_method, raw_id, params);
+                }
+            }
+            "terminal/create"
+            | "terminal/output"
+            | "terminal/release"
+            | "terminal/wait_for_exit"
+            | "terminal/kill" => {
+                if let Some(raw_id) = msg.get("id").filter(|id| !id.is_null()).cloned() {
+                    handle_terminal_request(rpc, pool, normalized_method, raw_id, params);
+                }
+            }
+            _ => {
+                if let Some(raw_id) = msg.get("id").filter(|id| !id.is_null()).cloned() {
+                    rpc.reply_method_not_found(raw_id, method);
+                }
+            }
+        }
+    }
+}
+
+fn run_stdout_reader(stdout: ChildStdout, rpc: Arc<RpcChannel>, callbacks: ReaderCallbacks) {
+    let _stop_watchdog = SignalOnDrop(rpc.supervisor.watchdog_stop_signal());
+    let pool = InboundRpcPool::new();
+    let reader = BufReader::new(stdout);
+    run_stdout_reader_with_limit(reader, &rpc, &callbacks, &pool, MAX_ACP_STDOUT_LINE_BYTES);
+    drop(pool);
+
+    let is_closing = matches!(
+        rpc.state.lock().phase,
+        ConnPhase::Closing { .. } | ConnPhase::Closed { .. }
+    );
+    let (exit_code, stderr_tail) = if is_closing {
+        (None, String::new())
+    } else {
+        (
+            rpc.supervisor.wait_exit_code(),
+            rpc.supervisor.finish_stderr_and_summary(),
+        )
+    };
+    emit_disconnected_subagents(&rpc);
+    finalize_leader_exit(&rpc, exit_code, stderr_tail);
+}
+
+#[cfg(test)]
+#[path = "reader_tests.rs"]
+mod tests;

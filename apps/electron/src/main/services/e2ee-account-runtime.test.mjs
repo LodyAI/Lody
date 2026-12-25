@@ -468,6 +468,7 @@ void test('quit retains a supervisor whose stop failed so recovery retries the s
       electron: { app: {}, powerSaveBlocker: {} },
       '../platform': { mainPlatformKind: 'cloud' },
       '../native-engine-switch': { nativeEngineDaemonEnv: () => ({}) },
+      '../app-server-cutover-switch': { appServerCutoverChildEnv: () => ({}) },
       '@lody/shared/node/installation-profile': { getLodyDataDir: () => '/synthetic-data' },
       '@lody/shared/node/local-cli-host-lease': {
         getLocalCliHostEndpoint: () => '/synthetic-host'
@@ -483,6 +484,7 @@ void test('quit retains a supervisor whose stop failed so recovery retries the s
       './system-proxy-env': {},
       '../desktop-log': {},
       '../desktop-log-core': {},
+      '../utils': await import('../utils.ts'),
       './desktop-execution-host': {},
       './local-session-control-budget': {}
     },
@@ -521,6 +523,7 @@ void test('local pairing timeout remains an unknown outcome and does not poison 
     electron: { app: {}, powerSaveBlocker: {} },
     '../platform': { mainPlatformKind: 'cloud' },
     '../native-engine-switch': { nativeEngineDaemonEnv: () => ({}) },
+    '../app-server-cutover-switch': { appServerCutoverChildEnv: () => ({}) },
     '@lody/shared/node/installation-profile': { getLodyDataDir: () => '/synthetic-data' },
     '@lody/shared/node/local-cli-host-lease': { getLocalCliHostEndpoint: () => '/synthetic-host' },
     '@lody/shared/node/local-ipc': { getLocalDaemonRunFilePath: () => '/synthetic-run' },
@@ -534,6 +537,7 @@ void test('local pairing timeout remains an unknown outcome and does not poison 
     './system-proxy-env': {},
     '../desktop-log': {},
     '../desktop-log-core': {},
+    '../utils': await import('../utils.ts'),
     './desktop-execution-host': {},
     './local-session-control-budget': {}
   })
@@ -853,6 +857,7 @@ void test('confirmed identity reopens offline after restart, matches bearer or c
         }
       },
       '../platform': { desktopInstallationProfile: { releaseChannel: 'stable' } },
+      '../app-server-cutover-switch': { localWorkspacesAvailable: () => false },
       '@lody/shared/electron-ipc': {}
     },
     { warn: () => {} }
@@ -925,6 +930,7 @@ void test('offline identity survives CLI cookie bootstrap and matches the signed
         }
       },
       '../platform': { desktopInstallationProfile: { releaseChannel: 'stable' } },
+      '../app-server-cutover-switch': { localWorkspacesAvailable: () => false },
       '@lody/shared/electron-ipc': {}
     },
     { warn: () => {} }
@@ -991,6 +997,7 @@ void test('getSessionToken forwards AbortSignal to authClient.getSession and abo
         }
       },
       '../platform': { desktopInstallationProfile: { releaseChannel: 'stable' } },
+      '../app-server-cutover-switch': { localWorkspacesAvailable: () => false },
       '@lody/shared/electron-ipc': {}
     },
     { warn: () => {} }
@@ -1043,6 +1050,7 @@ void test('getSessionToken forwards AbortSignal to authClient.getSession and abo
         }
       },
       '../platform': { desktopInstallationProfile: { releaseChannel: 'stable' } },
+      '../app-server-cutover-switch': { localWorkspacesAvailable: () => false },
       '@lody/shared/electron-ipc': {}
     },
     { warn: () => {} }
@@ -1962,8 +1970,86 @@ void test('workspace-scoped cold identity IPC composes with isolated custody wit
   await ipc.close('workspace')
 })
 
+void test('every management command that publishes an epoch distributes it to remaining recipients', async () => {
+  const sender = Object.assign(new EventEmitter(), {
+    id: 19,
+    isDestroyed: () => false,
+    send: () => {}
+  })
+  let epoch = 0
+  // Per command: the native outcome and whether its run published a new epoch.
+  let next = { outcome: 'Committed', publishes: false }
+  const owner = {
+    accountId: 'acc1',
+    bootstrap: { deviceCredential: () => Effect.succeed('synthetic-credential') },
+    readers: new Map([['workspace', new Set([sender.id])]]),
+    host: {
+      status: () => Effect.sync(() => ({ epoch })),
+      manage: () =>
+        Effect.sync(() => {
+          if (next.publishes) epoch++
+          return next.outcome
+        })
+    }
+  }
+  const { E2eeIpc } = await load('../ipc/services/e2ee-ipc.ts', {
+    '../ipc-service-deps': { getIpcServiceDeps: () => ({}) },
+    '../product-window-ipc-service': { ProductWindowIpcService: class {} },
+    'electron-ipc-decorator': {
+      IpcMethod: () => (_target, _name, descriptor) => descriptor,
+      getIpcContext: () => ({ event: { sender } })
+    },
+    '../../platform': { isLocalPlatform: () => false },
+    '../../services/e2ee-bootstrap.mjs': {},
+    '../../services/e2ee-account-runtime': {
+      withDesktopE2eeAccount: (work) => Effect.runPromise(work(owner)),
+      runDesktopE2eeOperation: (_accountId, work) => Effect.runPromise(work),
+      peekDesktopE2eeReader: (_workspaceId, _reader, work) => Effect.runPromise(work(owner)),
+      desktopE2eeCloudClient: async () => ({ accountId: 'acc1', client: {} })
+    },
+    '../assert-sender': { assertProductWindowSender: () => {} }
+  })
+  const ipc = new E2eeIpc()
+  const rounds = []
+  ipc.refreshLedger = async (_workspaceId, options) => {
+    rounds.push(options.keyMode)
+  }
+  const run = async (publishes, call, outcome = 'Committed') => {
+    next = { outcome, publishes }
+    rounds.length = 0
+    await call()
+    return [...rounds]
+  }
+  const member = 'ab'.repeat(16)
+  const device = 'cd'.repeat(32)
+  assert.deepEqual(await run(true, () => ipc.updateKeys('workspace')), ['distribute'])
+  assert.deepEqual(await run(true, () => ipc.revokeDeviceAndRotate('workspace', device)), [
+    'distribute'
+  ])
+  assert.deepEqual(
+    await run(true, () => ipc.manage('workspace', { type: 'revokeCloudMachine', target: device })),
+    ['distribute']
+  )
+  // An explicit rotate whose epoch was already published still offers the round.
+  assert.deepEqual(await run(false, () => ipc.updateKeys('workspace')), ['distribute'])
+  // Membership/device commands publish no epoch themselves...
+  assert.deepEqual(await run(false, () => ipc.revokeDevice('workspace', device)), [])
+  assert.deepEqual(await run(false, () => ipc.removeMember('workspace', member)), [])
+  assert.deepEqual(await run(false, () => ipc.setMemberRole('workspace', member, 'admin')), [])
+  assert.deepEqual(await run(false, () => ipc.transferOwnership('workspace', member)), [])
+  // ...but each first finishes a rotation an interrupted command left pending.
+  assert.deepEqual(await run(true, () => ipc.removeMember('workspace', member)), ['distribute'])
+  assert.deepEqual(await run(true, () => ipc.revokeDevice('workspace', device)), ['distribute'])
+  // A lost CAS publishes nothing and reports the conflict without a round.
+  await assert.rejects(
+    run(false, () => ipc.updateKeys('workspace'), 'Conflict'),
+    /e2ee_management_conflict/
+  )
+  assert.deepEqual(rounds, [])
+})
+
 void test('real preload bridge admits only confirmed trusted reset IPC and archives native originals', async (t) => {
-  const { api } = await nativeAccountFixture(t)
+  const { api, identity } = await nativeAccountFixture(t)
   const first = await createAccountWorkspace(api, 'workspace')
   const sender = Object.assign(new EventEmitter(), {
     id: 18,
@@ -1974,6 +2060,7 @@ void test('real preload bridge admits only confirmed trusted reset IPC and archi
   const { E2eeIpc } = await load('../ipc/services/e2ee-ipc.ts', {
     '../ipc-service-deps': {
       getIpcServiceDeps: () => ({
+        authService: { getCachedSessionIdentity: () => ({ ...identity }) },
         cliService: {
           getLocalMachineId: async () => 'machine',
           resetLocalE2eeIdentity: async () => {}
@@ -2386,4 +2473,59 @@ void test('E2eeIpc.close emits single-sender workspace close while sibling reade
   await ipc.close('ws-multi')
   assert.deepEqual(senderClosed, ['101:ws-multi'])
   assert.deepEqual([...new Set(detached)], ['ws-multi'])
+})
+
+void test('legacy Main e2ee-account-runtime is fenced with zero custody writes when app-server e2eeRuntime cutover is active', async () => {
+  let custodyOpens = 0
+  let bootstrapOpens = 0
+  const { api } = await account({
+    appServerRuntime: {
+      isE2eeCutoverActive: () => true
+    },
+    custody: () =>
+      Effect.sync(() => {
+        custodyOpens++
+        return {}
+      }),
+    bootstrap: () =>
+      Effect.sync(() => {
+        bootstrapOpens++
+        return {
+          prepareCreation: () => Effect.succeed({}),
+          recordCreated: () => Effect.void
+        }
+      })
+  })
+
+  assert.equal(await api.desktopE2eeHasWorkspaceIdentity('acc1', 'ws-1'), false)
+  await assert.rejects(
+    api.withDesktopE2eeAccount(() => Effect.succeed('should-not-run'), 'ws-1'),
+    /e2ee_missing-binding/
+  )
+  await assert.rejects(
+    api.prepareDesktopE2eeCreation({
+      accountId: 'acc1',
+      requestId: 'req-1234567890123456',
+      name: 'Vault',
+      slug: 'vault'
+    }),
+    /e2ee_missing-binding/
+  )
+  await assert.rejects(
+    api.recordDesktopE2eeCreated({
+      workspaceId: 'ws-1',
+      genesisHash: 'a'.repeat(64),
+      requestId: 'req-1234567890123456'
+    }),
+    /e2ee_missing-binding/
+  )
+  await assert.rejects(
+    api.resetDesktopE2eeIdentity({
+      workspaceId: 'ws-1',
+      resetId: '11111111-2222-4333-8444-555555555555'
+    }),
+    /e2ee_missing-binding/
+  )
+  assert.equal(custodyOpens, 0)
+  assert.equal(bootstrapOpens, 0)
 })

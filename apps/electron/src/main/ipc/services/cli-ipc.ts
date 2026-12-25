@@ -7,14 +7,25 @@ export class CliIpc extends ProductWindowIpcService {
 
   @IpcMethod()
   async getOutputBacklog() {
-    return getIpcServiceDeps().cliService.getOutputBacklog()
+    const { cliService, appServerRuntime } = getIpcServiceDeps()
+    if (appServerRuntime?.isHostControlActive) {
+      return appServerRuntime.getOutputBacklog()
+    }
+    return cliService.getOutputBacklog()
   }
 
   @IpcMethod()
   async getState() {
     const { event } = getIpcContext()
-    const { cliService } = getIpcServiceDeps()
+    const { cliService, appServerRuntime } = getIpcServiceDeps()
     cliService.attachCliStateSender(event.sender)
+    if (appServerRuntime?.isHostControlActive) {
+      await appServerRuntime.refreshAgentSubsystemStatus()
+      return appServerRuntime.getAgentSubsystemCliState({
+        localAgentEnabled: cliService.getCliAutoStartEnabled(),
+        preventSleepEnabled: cliService.getCliState().preventSleepEnabled
+      })
+    }
     return cliService.getCliState()
   }
 
@@ -24,10 +35,7 @@ export class CliIpc extends ProductWindowIpcService {
     const { cliService, appServerRuntime } = getIpcServiceDeps()
     cliService.attachCliStateSender(event.sender)
     if (appServerRuntime?.isHostControlActive) {
-      await appServerRuntime.setAgentSubsystemEnabled(false)
-      if (cliService.getCliAutoStartEnabled()) {
-        await appServerRuntime.setAgentSubsystemEnabled(true)
-      }
+      await appServerRuntime.restartAgentSubsystem(() => cliService.getCliAutoStartEnabled())
       return { ok: true }
     }
     return await cliService.restartAutoStart()
@@ -65,12 +73,75 @@ export class CliIpc extends ProductWindowIpcService {
     cliService.attachCliStateSender(event.sender)
     if (appServerRuntime?.isHostControlActive) {
       cliService.setCliAutoStartPreference(enabledRaw)
-      loroDataPlaneRelay.setEnabled(enabledRaw)
+      appServerRuntime.setDataPlaneEnabled(enabledRaw)
       await appServerRuntime.setAgentSubsystemEnabled(enabledRaw)
       return { ok: true, enabled: enabledRaw }
     }
     cliService.setCliAutoStartEnabled(enabledRaw)
     loroDataPlaneRelay.setEnabled(enabledRaw)
     return { ok: true, enabled: enabledRaw }
+  }
+
+  @IpcMethod()
+  async getIncompatibleE2eeWorkspaces() {
+    const { event } = getIpcContext()
+    const { cliService, appServerRuntime } = getIpcServiceDeps()
+    cliService.attachCliStateSender(event.sender)
+    if (appServerRuntime?.isHostControlActive) {
+      await appServerRuntime.refreshAgentSubsystemStatus()
+      return appServerRuntime.getIncompatibleE2eeWorkspaces({
+        localAgentEnabled: cliService.getCliAutoStartEnabled(),
+        preventSleepEnabled: cliService.getCliState().preventSleepEnabled
+      })
+    }
+    return cliService.getIncompatibleE2eeWorkspaces()
+  }
+
+  @IpcMethod()
+  async resetIncompatibleLocalE2ee(input: { workspaceId: string; resetId: string }) {
+    const { event } = getIpcContext()
+    const { authService, cliService, appServerRuntime } = getIpcServiceDeps()
+    cliService.attachCliStateSender(event.sender)
+    if (
+      !input ||
+      typeof input.workspaceId !== 'string' ||
+      typeof input.resetId !== 'string' ||
+      !/^[A-Za-z0-9_-]{1,128}$/.test(input.workspaceId) ||
+      !/^[a-f0-9-]{36}$/.test(input.resetId)
+    ) {
+      throw new Error('e2ee_invalid-input')
+    }
+    const accountId =
+      authService.getVerifiedSessionAccountId?.() ?? authService.getCachedSessionIdentity().userId
+    if (!accountId) {
+      throw new Error('e2ee_account_unavailable')
+    }
+    if (appServerRuntime?.isHostControlActive) {
+      return await appServerRuntime.resetIncompatibleLocalE2ee({
+        accountId,
+        workspaceId: input.workspaceId,
+        resetId: input.resetId,
+        localAgentEnabled: cliService.getCliAutoStartEnabled(),
+        preventSleepEnabled: cliService.getCliState().preventSleepEnabled,
+        fallbackReset: (msg) => cliService.resetLocalE2eeIdentity(msg),
+        fallbackMachineId: () => cliService.getLocalMachineId({ forceRefresh: true })
+      })
+    }
+    const machineId = await cliService.getLocalMachineId({ forceRefresh: true })
+    if (!machineId) {
+      throw new Error('e2ee_local_agent_unavailable')
+    }
+    await cliService.resetLocalE2eeIdentity({
+      accountId,
+      machineId,
+      workspaceId: input.workspaceId,
+      resetId: input.resetId
+    })
+    return {
+      ok: true as const,
+      workspaceId: input.workspaceId,
+      resetId: input.resetId,
+      incompatibleWorkspaces: cliService.getIncompatibleE2eeWorkspaces()
+    }
   }
 }

@@ -11,11 +11,11 @@
 
 import * as v2 from '@agentclientprotocol/sdk/experimental/v2/unstable';
 import type { SendRequestOptions } from '@agentclientprotocol/sdk/experimental/v2/unstable';
+import { isAbsoluteMcpCommandPath } from '@lody/shared';
 import {
   asAgentWireSessionId,
   type AgentSessionPorts,
   type DomainMcpServerConfig,
-  type DomainSystemPromptInput,
   type EstablishedAgentSession,
   type NegotiatedAgentCapabilities,
 } from '@lody/shared/agent-domain';
@@ -25,6 +25,7 @@ import {
   encodeSessionSetupExtensionMeta,
 } from '../extensions/lody-extensions';
 import type { WireConnectionHandle } from '../protocol-driver';
+import { encodeSystemPrompt } from '../system-prompt';
 import {
   asRecord,
   classifyPromptSubmissionError,
@@ -146,7 +147,7 @@ export const connectV2WireDriver = (
   target: V2ConnectTarget,
   callbacks: V2ClientHostCallbacks
 ): V2WireConnection => {
-  const enqueueUpdate = createSerialQueue();
+  const updates = createSerialQueue();
   let mcpOverAcpProvider: v2.McpOverAcpProvider | null = null;
   const getMcpProvider = (): v2.McpOverAcpProvider => {
     mcpOverAcpProvider ??= new v2.McpOverAcpProvider();
@@ -161,7 +162,7 @@ export const connectV2WireDriver = (
         params.update.sessionUpdate,
         params.sessionId
       );
-      return enqueueUpdate(() => callbacks.sessionUpdate(params, receivedSeq));
+      return updates.enqueue(() => callbacks.sessionUpdate(params, receivedSeq));
     })
     .onRequest(v2.methods.client.session.requestPermission, async ({ params, signal }) => {
       if (signal.aborted) return { outcome: { outcome: 'cancelled' } };
@@ -267,12 +268,12 @@ export const connectV2WireDriver = (
   };
 };
 
-const isAbsoluteWirePath = (candidate: string): boolean =>
-  /^(?:[\\/]|[A-Za-z]:[\\/])/.test(candidate);
-
 /**
  * Filter and encode `DomainMcpServerConfig[]` strictly against negotiated V2
- * `capabilities.mcpTransports` and absolute-path `stdio` constraints.
+ * `capabilities.mcpTransports` and absolute-path `stdio` wire constraints.
+ *
+ * Remains 100% pure: callers resolve bare `stdio` commands via `PATH` before
+ * crossing into the V2 wire driver.
  */
 export const encodeMcpServersForV2 = (
   servers: readonly DomainMcpServerConfig[],
@@ -300,12 +301,13 @@ export const encodeMcpServersForV2 = (
           : {}),
       });
     } else if (server.type === 'stdio') {
-      if (!capabilities.mcpTransports.stdio || !isAbsoluteWirePath(server.command)) continue;
+      const command = server.command.trim();
+      if (!capabilities.mcpTransports.stdio || !isAbsoluteMcpCommandPath(command)) continue;
       seenNames.add(server.name);
       out.push({
         type: 'stdio',
         name: server.name,
-        command: server.command,
+        command,
         ...(server.args.length > 0 ? { args: [...server.args] } : {}),
         ...(server.env.length > 0
           ? { env: server.env.map((e) => ({ name: e.name, value: e.value })) }
@@ -330,21 +332,6 @@ export const encodeInitialConfigOptionsForV2 = (
       ? { configId, type: 'boolean' as const, value }
       : { configId, type: 'id' as const, value }
   );
-};
-
-const encodeSystemPromptForV2 = (
-  systemPrompt: DomainSystemPromptInput | undefined,
-  capabilities: NegotiatedAgentCapabilities,
-  supportsSystemPromptAppend: boolean
-): v2.SystemPrompt | undefined => {
-  if (!systemPrompt || systemPrompt.content.trim().length === 0 || !supportsSystemPromptAppend) {
-    return undefined;
-  }
-  const mode = systemPrompt.mode === 'replace' ? 'override' : 'append';
-  if (mode === 'override' && !capabilities.session.systemPromptReplace) {
-    return undefined;
-  }
-  return { mode, content: [{ type: 'text', text: systemPrompt.content }] };
 };
 
 const projectV2SessionResult = (
@@ -405,10 +392,10 @@ export const assembleV2SessionPorts = (args: {
         params.initialConfigValues,
         capabilities.session.optionsProbe
       );
-      const systemPrompt = encodeSystemPromptForV2(
+      const systemPrompt = encodeSystemPrompt(
         params.systemPrompt,
-        capabilities,
-        supportsSystemPrompt
+        supportsSystemPrompt,
+        capabilities.session.systemPromptReplace
       );
       const res = await connection.newSession(
         {
@@ -440,10 +427,10 @@ export const assembleV2SessionPorts = (args: {
               params.initialConfigValues,
               capabilities.session.optionsProbe
             );
-            const systemPrompt = encodeSystemPromptForV2(
+            const systemPrompt = encodeSystemPrompt(
               params.systemPrompt,
-              capabilities,
-              supportsSystemPrompt
+              supportsSystemPrompt,
+              capabilities.session.systemPromptReplace
             );
             const res = await connection.resumeSession(
               {
@@ -498,6 +485,11 @@ export const assembleV2SessionPorts = (args: {
               configOptionValues: params.initialConfigValues,
               includeSessionConfigInMeta: true,
             });
+            const systemPrompt = encodeSystemPrompt(
+              params.systemPrompt,
+              supportsSystemPrompt,
+              capabilities.session.systemPromptReplace
+            );
             const res = await connection.forkSession(
               {
                 sessionId: params.sourceSessionId,
@@ -508,6 +500,7 @@ export const assembleV2SessionPorts = (args: {
                   : {}),
                 ...(params.cursorId ? { cursorId: params.cursorId } : {}),
                 ...(initialConfigOptions ? { configOptions: initialConfigOptions } : {}),
+                ...(systemPrompt ? { systemPrompt } : {}),
                 ...(meta ? { _meta: meta } : {}),
               },
               toSendOptions(params.signal)

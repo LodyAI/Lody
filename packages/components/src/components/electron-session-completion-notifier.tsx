@@ -1,22 +1,26 @@
 import { LegacyElectronSessionNotifier } from './legacy-electron-session-notifier';
 import { activeWorkspaceRuntimeAtom } from '@/atoms/runtime';
 import { machineMetaCacheAtom } from '@/atoms/doc-meta';
-import { lodyPresenceSyncStateAtom } from '@/atoms/presence';
 import { createTerminalNotificationConsumer } from '@/lib/terminal-notification-consumer';
-import { getServerNow } from '@lody/shared';
+import { getServerNow, readSessionBotId } from '@lody/shared';
 import { WorkspaceWindowOwnerContext } from '@/lib/desktop-window';
 import { useContext, useEffect, useRef } from 'react';
 import { useRouter } from '@tanstack/react-router';
 import { useAtomValue } from 'jotai';
 import { useTranslation } from 'react-i18next';
 import {
+  botModeFeatureEnabledAtom,
   currentWorkspaceSlugAtom,
   electronSessionCompletionNotificationsEnabledAtom,
   userAtom,
 } from '@/atoms';
 import { useVisibleSessionMetas } from '@/hooks/use-visible-session-metas';
-import { isAppForeground } from '@/lib/session-completion-notification';
-import { getIpcServices, onIpcEvent } from '@/lib/electron-ipc-client';
+import { isElectronRenderer } from '@/lib/electron';
+import {
+  isAppForeground,
+  showDesktopSessionNotification,
+} from '@/lib/session-completion-notification';
+import { onIpcEvent } from '@/lib/electron-ipc-client';
 
 function isNonEmptyString(value: string | undefined | null): value is string {
   return value != null && value !== '';
@@ -29,49 +33,49 @@ export function ElectronSessionCompletionNotifier() {
   const { sessions, allActiveSessions, isLoading } = useVisibleSessionMetas();
   const runtime = useAtomValue(activeWorkspaceRuntimeAtom);
   const machines = useAtomValue(machineMetaCacheAtom);
-  const presenceSync = useAtomValue(lodyPresenceSyncStateAtom);
   const user = useAtomValue(userAtom);
   const currentUserId = typeof user?.id === 'string' ? user.id.trim() : '';
   const workspaceSlug = useAtomValue(currentWorkspaceSlugAtom);
   const enabled = useAtomValue(electronSessionCompletionNotificationsEnabledAtom);
-  const isElectron = typeof window !== 'undefined' && window.__LODY_ELECTRON__ === true;
+  const botModeEnabled = useAtomValue(botModeFeatureEnabledAtom);
+  const isElectron = isElectronRenderer();
   const terminalConsumerRef = useRef<ReturnType<typeof createTerminalNotificationConsumer> | null>(
     null
   );
   const latestRef = useRef({
     allActiveSessions,
     enabled,
+    botModeEnabled,
     currentUserId,
     workspaceSlug,
     runtime,
+    isLoading,
+    router,
+    t,
   });
   latestRef.current = {
     allActiveSessions,
     enabled,
+    botModeEnabled,
     currentUserId,
     workspaceSlug,
     runtime,
+    isLoading,
+    router,
+    t,
   };
 
+  // Terminal notifications travel over DocMeta (`notificationId`) and the
+  // session control doc, not cloud presence. Bind consumer lifecycle only to
+  // ownership/scope boundaries so local-only sessions, cloud presence
+  // reconnects, and transient loading/router/i18n churn never dispose
+  // in-flight reads or reset the baseline.
   useEffect(() => {
-    if (
-      !owner ||
-      !isElectron ||
-      !runtime ||
-      !currentUserId ||
-      isLoading ||
-      presenceSync !== 'synced'
-    )
-      return undefined;
+    if (!owner || !isElectron || !runtime || !currentUserId) return undefined;
     const consumer = createTerminalNotificationConsumer({
       recipientId: currentUserId,
       now: getServerNow,
-      read: (sessionId, signal) =>
-        runtime.withSessionStore(sessionId, async (store) => {
-          signal.throwIfAborted();
-          await store.waitUntilSynced(signal);
-          return store.getState().notification;
-        }),
+      withStore: (sessionId, fn) => runtime.withSessionStore(sessionId, fn),
       show: async (sessionId, notification) => {
         const latest = latestRef.current;
         const session = latest.allActiveSessions.find((s) => s.id === sessionId && !s.isArchived);
@@ -82,42 +86,50 @@ export function ElectronSessionCompletionNotifier() {
           !session
         )
           return;
-        const route = `/${encodeURIComponent(latest.workspaceSlug ?? '')}/sessions/${encodeURIComponent(sessionId)}`;
-        if (isAppForeground() && router.state.location.pathname === route) return;
-        await getIpcServices()?.notifications.showSessionCompletion({
-          sessionId,
-          workspaceSlug: latest.workspaceSlug ?? undefined,
-          // Notification formatting pulls the session PR/schema helpers, which
-          // reach loro-mirror through @lody/shared/schema. Load it on the show
-          // path so the boot chunk stays free of the loro graph.
-          ...(await import('@lody/shared/notifications').then(
-            ({ formatNotification, resolveNotificationPresentation }) =>
-              formatNotification(
-                notification.outcome,
-                notification.presentation ?? resolveNotificationPresentation(session, []),
-                (key) => t(key)
-              )
-          )),
+        const sessionRoute = `/${encodeURIComponent(latest.workspaceSlug ?? '')}/sessions/${encodeURIComponent(sessionId)}`;
+        const botId = readSessionBotId(session);
+        if (botId && !latest.botModeEnabled) {
+          return;
+        }
+        const botRoute = botId
+          ? `/${encodeURIComponent(latest.workspaceSlug ?? '')}/bots/${encodeURIComponent(botId)}`
+          : null;
+        if (
+          isAppForeground() &&
+          (latest.router.state.location.pathname === sessionRoute ||
+            (botRoute !== null && latest.router.state.location.pathname === botRoute))
+        ) {
+          return;
+        }
+        await showDesktopSessionNotification({
+          session,
+          outcome: notification.outcome,
+          presentation: notification.presentation,
+          workspaceSlug: latest.workspaceSlug,
+          translate: (key) => latest.t(key),
           allowWhileForeground: true,
         });
       },
       onError: () => console.debug('[notifications] Terminal notification attempt failed'),
     });
     terminalConsumerRef.current = consumer;
-    // Establish a baseline before reacting to any later index change.
-    void consumer.observe(latestRef.current.allActiveSessions);
+    if (!latestRef.current.isLoading) {
+      // Establish a baseline before reacting to any later index change.
+      void consumer.observe(latestRef.current.allActiveSessions);
+    }
     return () => {
       consumer.dispose();
       terminalConsumerRef.current = null;
     };
-  }, [owner, isElectron, runtime, currentUserId, isLoading, presenceSync, router, t]);
+  }, [owner, isElectron, runtime, currentUserId]);
 
   useEffect(() => {
+    if (isLoading) return;
     void terminalConsumerRef.current?.observe(allActiveSessions);
-  }, [allActiveSessions]);
+  }, [allActiveSessions, isLoading]);
 
   useEffect(() => {
-    if (!isElectron || typeof window === 'undefined') {
+    if (!isElectron) {
       return undefined;
     }
     return onIpcEvent('app.sessionCompletionClick', (payload) => {
@@ -131,6 +143,22 @@ export function ElectronSessionCompletionNotifier() {
           ? payload.workspaceSlug.trim()
           : workspaceSlug;
       if (!isNonEmptyString(targetWorkspaceSlug)) {
+        return;
+      }
+
+      const matchedSession = latestRef.current.allActiveSessions.find((s) => s.id === sessionId);
+      const botId = matchedSession ? readSessionBotId(matchedSession) : null;
+      if (botId) {
+        if (!latestRef.current.botModeEnabled) {
+          return;
+        }
+        void router.navigate({
+          to: '/$workspaceName/bots/$botId',
+          params: {
+            workspaceName: targetWorkspaceSlug,
+            botId,
+          },
+        });
         return;
       }
 

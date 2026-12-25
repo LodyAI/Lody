@@ -116,7 +116,7 @@ it('shows the deferred fee and refreshes the ordinary member list only after app
     (button) => button.textContent === 'Approve'
   )!;
   await act(async () => confirm.click());
-  expect(refresh).toHaveBeenCalledOnce();
+  expect(refresh).not.toHaveBeenCalled();
   expect(approve).toHaveBeenCalledWith({ requestId: 'request', decision: 'approved' });
   expect(memberList()).toBe('Owner, Member');
 });

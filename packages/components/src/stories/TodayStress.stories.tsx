@@ -42,7 +42,17 @@ export function buildStressOutline(count: number, maxDepth: number, chars: numbe
     while (text.length < target) text += `${WORDS[Math.floor(random() * WORDS.length)]} `;
     text = text.trimEnd();
     total += text.length;
-    const fragment: TodayFragment = { text, children: [] };
+    // Every 400th node is a code block and every 1000th a table: blocks render as static rows too.
+    const fragment: TodayFragment =
+      index % 1000 === 999
+        ? { text: '| a | b |\n| --- | --- |\n| 1 | 2 |', block: { kind: 'table' }, children: [] }
+        : index % 400 === 399
+          ? {
+              text: `const x = ${index};\n${text}`,
+              block: { kind: 'code', lang: 'ts' },
+              children: [],
+            }
+          : { text, children: [] };
     (stack.at(-1)?.children ?? roots).push(fragment);
     stack.push(fragment);
   }

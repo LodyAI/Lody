@@ -15,6 +15,8 @@ import { type FileDownloadRequest, type FileDownloadResponse } from '@lody/share
 import {
   FilePreviewV3ResponseSchema,
   MAIN_SESSION_FILE_ROOT_ID,
+  MachineMemoryRepoRequestSchema,
+  MachineMemoryRepoResponseSchema,
   MemoryProviderResponseSchema,
   ProjectProbeLocalMemberResultSchema,
   isLocalOnlyMemoryProvider,
@@ -24,6 +26,7 @@ import {
   machineSupportsBugReportClientLog,
   machineSupportsLocalProjectBranchListing,
   machineSupportsMemoryProviders,
+  machineSupportsMemoryRepos,
   AgentConfigControlOperationSchema,
   AgentConfigRpcResultSchema,
   machineOwnsAgentConfig,
@@ -38,18 +41,53 @@ import {
   type MachineGitHostControlResult,
   type BugReportClientLog,
   type LocalProjectBranchListResult,
+  type MachineMemoryRepoRequest,
+  type MachineMemoryRepoResponse,
   type MemoryProviderRequest,
   type MemoryProviderResponse,
   type ProjectProbeLocalMemberResult,
 } from '@lody/shared';
 import {
+  LocalMachineRpcRequestSchema,
   SorbetCredentialsResultSchema,
   SorbetHostSettingsResultSchema,
+  SorbetPluginsResultSchema,
   SorbetProvidersResultSchema,
   SorbetRemoteControlOperationSchema,
   SorbetRemoteControlResultSchema,
   SorbetRemoteResultEnvelopeSchema,
 } from '@lody/shared/local-machine-rpc';
+import {
+  CODE_COLLAB_V3_MAX_MESSAGE_BYTES,
+  CodeCollabV3ContextRequestSchema,
+  CodeCollabV3ContextResponseSchema,
+  CodeCollabV3DiffReadRequestSchema,
+  CodeCollabV3DiffRequestSchema,
+  CodeCollabV3QueryRequestSchema,
+  CodeCollabV3ReadRequestSchema,
+  CodeCollabV3SaveRequestSchema,
+  measureCodeCollabV3MessageBytes,
+  safeParseCodeCollabV3DiffReadResponseForRequest,
+  safeParseCodeCollabV3DiffResponseForRequest,
+  safeParseCodeCollabV3QueryResponseForRequest,
+  safeParseCodeCollabV3ReadResponseForRequest,
+  safeParseCodeCollabV3SaveResponseForRequest,
+  type CodeCollabV3ContextRequest,
+  type CodeCollabV3ContextResponse,
+  type CodeCollabV3DiffReadRequest,
+  type CodeCollabV3DiffReadResponse,
+  type CodeCollabV3DiffRequest,
+  type CodeCollabV3DiffResponse,
+  type CodeCollabV3ErrorResponse,
+  type CodeCollabV3Method,
+  type CodeCollabV3QueryRequest,
+  type CodeCollabV3QueryResponse,
+  type CodeCollabV3ReadRequest,
+  type CodeCollabV3ReadResponse,
+  type CodeCollabV3SaveRequest,
+  type CodeCollabV3SaveResponse,
+} from '@lody/shared/code-collab-v3';
+import type { CodeCollabV3Plane } from '@lody/shared';
 import {
   createRpcSecretRecipient,
   encryptRpcSecret,
@@ -65,6 +103,7 @@ import type {
   LoroStreamsMachineRpcClient,
   LocalProjectGitStateRpcResponse,
   LocalProjectListBranchesRpcResponse,
+  SealedControlRpcFailure,
 } from '@lody/loro-streams-rpc';
 import {
   McpToolListResultSchema,
@@ -73,9 +112,15 @@ import {
   SORBET_CREDENTIALS_PROTOCOL_VERSION,
   SORBET_PROVIDERS_CATALOG_PROTOCOL_VERSION,
   SORBET_PROVIDERS_UPDATE_PROTOCOL_VERSION,
+  SORBET_PROVIDER_ENDPOINTS_PROTOCOL_VERSION,
+  SORBET_LOCAL_PROVIDERS_PROTOCOL_VERSION,
   SORBET_HOST_SETTINGS_PROTOCOL_VERSION,
   SORBET_HOST_SETTINGS_HARNESS_FEEDBACK_PROTOCOL_VERSION,
   SORBET_HOST_SETTINGS_CLEAR_PROTOCOL_VERSION,
+  SORBET_HOST_SETTINGS_LOCALE_PROTOCOL_VERSION,
+  SORBET_HOST_SETTINGS_TOOLS_PROTOCOL_VERSION,
+  SORBET_PLUGINS_PROTOCOL_VERSION,
+  SORBET_PLUGINS_COMPATIBILITY_PROTOCOL_VERSION,
   SORBET_REMOTE_RPC_PROTOCOL_VERSION,
   MACHINE_PROTOCOL_CAPABILITIES,
   E2EE_SESSION_EDIT_AND_RESEND_PROTOCOL_VERSION,
@@ -202,12 +247,50 @@ export type EncryptedFeatureRequestOptions = {
   onPrepared?: (requesterDevice: string) => void;
 };
 
+export type CodeCollabV3RemotePlane = Exclude<CodeCollabV3Plane, 'local'>;
+export type CodeCollabV3DataMethod = Exclude<CodeCollabV3Method, 'code-collab/v3-context'>;
+export type CodeCollabV3DataParams =
+  | CodeCollabV3QueryRequest
+  | CodeCollabV3ReadRequest
+  | CodeCollabV3DiffRequest
+  | CodeCollabV3DiffReadRequest
+  | CodeCollabV3SaveRequest;
+
+/**
+ * Injection point for verified remote Code Collab v3 plane transports (Streams / E2EE).
+ * The caller supplies both the verified target context snapshot provider and the
+ * plane-specific request sender that enforces <= 262,144 byte wire budgets and per-call auth.
+ */
+export type CodeCollabV3RemotePlaneAdapter = {
+  readonly getVerifiedContext: (input: {
+    readonly plane: CodeCollabV3RemotePlane;
+    readonly machineId: MachineId;
+    readonly params: CodeCollabV3ContextRequest;
+    readonly options?: CodeCollabRequestOptions;
+  }) => Promise<CodeCollabV3ContextResponse | null>;
+  readonly sendRequest: (input: {
+    readonly plane: CodeCollabV3RemotePlane;
+    readonly machineId: MachineId;
+    readonly method: CodeCollabV3DataMethod;
+    readonly params: CodeCollabV3DataParams;
+    readonly options?: CodeCollabRequestOptions;
+  }) => Promise<unknown>;
+};
+
 export type WorkspaceMachineRpcFacadeDeps = {
   waitForContentAdmission?: () => Promise<void>;
+  /**
+   * Optional verified remote plane adapters for Streams and E2EE Code Collab v3.
+   * Omitted by default so remote planes stay on legacy protocols until verified end-to-end.
+   */
+  codeCollabV3Remote?: Partial<Record<CodeCollabV3RemotePlane, CodeCollabV3RemotePlaneAdapter>>;
   requestEncryptedFeature?: (
     request: LocalMachineRpcRequest,
     options?: EncryptedFeatureRequestOptions
   ) => Promise<import('@lody/shared/local-machine-rpc').LocalMachineRpcResponse>;
+  desktopSessionControl?: NonNullable<
+    ReturnType<typeof getIpcServices>
+  >['sessionControl']['remote'];
   getSessionToken?: () => string | null;
   /** Encrypted content: remote file work uses only `requestEncryptedFeature`, when the host has it. */
   protectedContent?: boolean;
@@ -232,6 +315,21 @@ const toCodeCollabTransportError = (error: unknown): CodeCollabV2Error => ({
 
 const getPlatformLocalMachineRpcSender = (): LocalMachineRpcSender | undefined =>
   getIpcServices()?.machineRpc.send;
+
+const isSealedControlFailure = (response: object): response is SealedControlRpcFailure =>
+  'success' in response && response.success === false;
+
+/** Why a sealed control request (Sorbet, Git host) did not reach a working machine handler. */
+function sealedControlFailureMessage(
+  label: string,
+  failure: SealedControlRpcFailure | null
+): string {
+  if (!failure) return `${label}: the machine did not respond in time.`;
+  if (failure.error === 'machine_rpc_unavailable') {
+    return `${label}: the machine is not accepting requests. A cloud machine may be asleep; wake it and try again.`;
+  }
+  return `${label} request failed on the machine: ${failure.message}`;
+}
 
 export function createWorkspaceMachineRpcFacade(deps: WorkspaceMachineRpcFacadeDeps) {
   /** Refuses with an update message when the machine cannot take part in `rpc-secret`. */
@@ -581,6 +679,445 @@ export function createWorkspaceMachineRpcFacade(deps: WorkspaceMachineRpcFacadeD
       return toCodeCollabTransportError(error);
     }
   };
+
+  const CODE_COLLAB_V3_CONTEXT_TIMEOUT_MS = 15_000;
+  const CODE_COLLAB_V3_LIST_TIMEOUT_MS = 25_000;
+
+  const canUseLocalCodeCollabV3 = async (machineId: MachineId): Promise<boolean> => {
+    if (typeof machineId !== 'string' || !machineId.trim()) return false;
+    await deps.waitForContentAdmission?.();
+    if (typeof window === 'undefined' || !window.__LODY_ELECTRON__ || !getLocalMachineRpcSender()) {
+      return false;
+    }
+    if (deps.isLocalControlMachine) {
+      return deps.isLocalControlMachine(machineId);
+    }
+    await waitForMachineRoute(machineId);
+    return targetRouter.getPlaneForMachine(machineId) === 'local';
+  };
+
+  const CODE_COLLAB_V3_PERMISSION_ERROR_TOKENS = new Set([
+    'permission_denied',
+    'forbidden',
+    'unauthorized',
+    'local_ipc_unauthorized',
+    'access_denied',
+    'e2ee_feature_unavailable',
+    'machine_mismatch',
+  ]);
+
+  const isExplicitUnsupportedCodeCollabV3Response = (
+    response: Extract<SendLocalMachineRpcResult, { ok: false }>,
+    method: CodeCollabV3Method
+  ): boolean =>
+    response.code === 'method_unavailable' ||
+    response.code === 'unsupported_before_dispatch' ||
+    (response.code === undefined &&
+      (response.error === 'method_unavailable' ||
+        response.error === 'unsupported_before_dispatch')) ||
+    (response.code === 'invalid_input' &&
+      response.error === `unsupported machine-rpc method '${method}'`);
+
+  const toCodeCollabV3FailureResponse = (
+    response: Extract<SendLocalMachineRpcResult, { ok: false }>
+  ): CodeCollabV3ErrorResponse => {
+    if (
+      (response.code && CODE_COLLAB_V3_PERMISSION_ERROR_TOKENS.has(response.code)) ||
+      CODE_COLLAB_V3_PERMISSION_ERROR_TOKENS.has(response.error)
+    ) {
+      return { status: 'error', code: 'permission_denied' };
+    }
+    if (
+      response.code === 'timeout' ||
+      response.error === 'request_timeout' ||
+      response.error === 'timeout' ||
+      /timed out/i.test(response.error)
+    ) {
+      return { status: 'error', code: 'unavailable', retryable: true };
+    }
+    return { status: 'error', code: 'unavailable' };
+  };
+
+  const toCodeCollabV3ThrownError = (error: unknown): CodeCollabV3ErrorResponse => {
+    const message = error instanceof Error ? error.message : String(error);
+    if (CODE_COLLAB_V3_PERMISSION_ERROR_TOKENS.has(message)) {
+      return { status: 'error', code: 'permission_denied' };
+    }
+    if (/timed out|\btimeout\b/i.test(message)) {
+      return { status: 'error', code: 'unavailable', retryable: true };
+    }
+    return { status: 'error', code: 'unavailable' };
+  };
+
+  const sendLocalCodeCollabV3Request = async <TParams, TResponse>(
+    machineId: MachineId,
+    method: CodeCollabV3Method,
+    params: TParams,
+    requestSchema: {
+      safeParse: (
+        input: unknown
+      ) => { success: true; data: TParams } | { success: false; error: unknown };
+    },
+    parseResponse: (raw: unknown, parsedParams: TParams) => TResponse | null,
+    options: CodeCollabRequestOptions | undefined,
+    defaultTimeoutMs: number
+  ): Promise<TResponse | CodeCollabV3ErrorResponse | null> => {
+    let canUseLocal = false;
+    try {
+      canUseLocal = await canUseLocalCodeCollabV3(machineId);
+    } catch (error) {
+      return toCodeCollabV3ThrownError(error);
+    }
+    if (!canUseLocal) {
+      return null;
+    }
+    const parsedParams = requestSchema.safeParse(params);
+    if (!parsedParams.success) {
+      return { status: 'error', code: 'invalid_request' };
+    }
+    const sender = getLocalMachineRpcSender();
+    if (!sender) {
+      return null;
+    }
+    const parsedRequest = LocalMachineRpcRequestSchema.safeParse({
+      machineId,
+      workspaceId,
+      method,
+      params: parsedParams.data,
+      ...ownerSessionFields(options),
+      timeoutMs: options?.timeoutMs ?? defaultTimeoutMs,
+    });
+    if (!parsedRequest.success) {
+      return { status: 'error', code: 'invalid_request' };
+    }
+    if (measureCodeCollabV3MessageBytes(parsedRequest.data) > CODE_COLLAB_V3_MAX_MESSAGE_BYTES) {
+      return { status: 'error', code: 'invalid_request' };
+    }
+    try {
+      const response = await sender(parsedRequest.data);
+      if (measureCodeCollabV3MessageBytes(response) > CODE_COLLAB_V3_MAX_MESSAGE_BYTES) {
+        return { status: 'error', code: 'unavailable' };
+      }
+      if (!response.ok) {
+        const failure = toCodeCollabV3FailureResponse(response);
+        if (
+          method === 'code-collab/v3-context' &&
+          failure.code === 'unavailable' &&
+          !failure.retryable &&
+          isExplicitUnsupportedCodeCollabV3Response(response, method)
+        ) {
+          return null;
+        }
+        return failure;
+      }
+      const parsedResponse = parseResponse(response.result, parsedParams.data);
+      if (parsedResponse === null) {
+        return { status: 'error', code: 'unavailable' };
+      }
+      return parsedResponse;
+    } catch (error) {
+      return toCodeCollabV3ThrownError(error);
+    }
+  };
+
+  const requestLocalCodeCollabV3Context = (
+    machineId: MachineId,
+    params: CodeCollabV3ContextRequest,
+    options?: CodeCollabRequestOptions
+  ): Promise<CodeCollabV3ContextResponse | null> =>
+    sendLocalCodeCollabV3Request(
+      machineId,
+      'code-collab/v3-context',
+      params,
+      CodeCollabV3ContextRequestSchema,
+      (raw) => {
+        const parsed = CodeCollabV3ContextResponseSchema.safeParse(raw);
+        return parsed.success ? parsed.data : null;
+      },
+      options,
+      CODE_COLLAB_V3_CONTEXT_TIMEOUT_MS
+    );
+
+  const requestLocalCodeCollabV3Query = (
+    machineId: MachineId,
+    params: CodeCollabV3QueryRequest,
+    options?: CodeCollabRequestOptions
+  ): Promise<CodeCollabV3QueryResponse | null> =>
+    sendLocalCodeCollabV3Request(
+      machineId,
+      'code-collab/v3-query',
+      params,
+      CodeCollabV3QueryRequestSchema,
+      (raw, parsedParams) => {
+        const parsed = safeParseCodeCollabV3QueryResponseForRequest(parsedParams, raw);
+        return parsed.success ? parsed.data : null;
+      },
+      options,
+      CODE_COLLAB_V3_LIST_TIMEOUT_MS
+    );
+
+  const requestLocalCodeCollabV3Diff = (
+    machineId: MachineId,
+    params: CodeCollabV3DiffRequest,
+    options?: CodeCollabRequestOptions
+  ): Promise<CodeCollabV3DiffResponse | null> =>
+    sendLocalCodeCollabV3Request(
+      machineId,
+      'code-collab/v3-diff',
+      params,
+      CodeCollabV3DiffRequestSchema,
+      (raw, parsedParams) => {
+        const parsed = safeParseCodeCollabV3DiffResponseForRequest(parsedParams, raw);
+        return parsed.success ? parsed.data : null;
+      },
+      options,
+      CODE_COLLAB_V3_LIST_TIMEOUT_MS
+    );
+
+  const CODE_COLLAB_V3_CONTENT_TIMEOUT_MS = 30_000;
+
+  const requestLocalCodeCollabV3Read = (
+    machineId: MachineId,
+    params: CodeCollabV3ReadRequest,
+    options?: CodeCollabRequestOptions
+  ): Promise<CodeCollabV3ReadResponse | null> =>
+    sendLocalCodeCollabV3Request(
+      machineId,
+      'code-collab/v3-read',
+      params,
+      CodeCollabV3ReadRequestSchema,
+      (raw, parsedParams) => {
+        const parsed = safeParseCodeCollabV3ReadResponseForRequest(parsedParams, raw);
+        return parsed.success ? parsed.data : null;
+      },
+      options,
+      CODE_COLLAB_V3_CONTENT_TIMEOUT_MS
+    );
+
+  const requestLocalCodeCollabV3DiffRead = (
+    machineId: MachineId,
+    params: CodeCollabV3DiffReadRequest,
+    options?: CodeCollabRequestOptions
+  ): Promise<CodeCollabV3DiffReadResponse | null> =>
+    sendLocalCodeCollabV3Request(
+      machineId,
+      'code-collab/v3-diff-read',
+      params,
+      CodeCollabV3DiffReadRequestSchema,
+      (raw, parsedParams) => {
+        const parsed = safeParseCodeCollabV3DiffReadResponseForRequest(parsedParams, raw);
+        return parsed.success ? parsed.data : null;
+      },
+      options,
+      CODE_COLLAB_V3_CONTENT_TIMEOUT_MS
+    );
+
+  const requestLocalCodeCollabV3Save = (
+    machineId: MachineId,
+    params: CodeCollabV3SaveRequest,
+    options?: CodeCollabRequestOptions
+  ): Promise<CodeCollabV3SaveResponse | null> =>
+    sendLocalCodeCollabV3Request(
+      machineId,
+      'code-collab/v3-save',
+      params,
+      CodeCollabV3SaveRequestSchema,
+      (raw, parsedParams) => {
+        const parsed = safeParseCodeCollabV3SaveResponseForRequest(parsedParams, raw);
+        return parsed.success ? parsed.data : null;
+      },
+      options,
+      CODE_COLLAB_V3_CONTENT_TIMEOUT_MS
+    );
+
+  const sendRemoteCodeCollabV3Request = async <TParams extends CodeCollabV3DataParams, TResponse>(
+    plane: CodeCollabV3RemotePlane,
+    machineId: MachineId,
+    method: CodeCollabV3DataMethod,
+    params: TParams,
+    requestSchema: {
+      safeParse: (
+        input: unknown
+      ) => { success: true; data: TParams } | { success: false; error: unknown };
+    },
+    parseResponse: (raw: unknown, parsedParams: TParams) => TResponse | null,
+    options: CodeCollabRequestOptions | undefined
+  ): Promise<TResponse | CodeCollabV3ErrorResponse | null> => {
+    if (deps.protectedContent && plane === 'streams') {
+      return { status: 'error', code: 'permission_denied' };
+    }
+    const adapter = deps.codeCollabV3Remote?.[plane];
+    if (!adapter) {
+      return null;
+    }
+    const parsedParams = requestSchema.safeParse(params);
+    if (!parsedParams.success) {
+      return { status: 'error', code: 'invalid_request' };
+    }
+    if (measureCodeCollabV3MessageBytes(parsedParams.data) > CODE_COLLAB_V3_MAX_MESSAGE_BYTES) {
+      return { status: 'error', code: 'invalid_request' };
+    }
+    try {
+      await deps.waitForContentAdmission?.();
+      const raw = await adapter.sendRequest({
+        plane,
+        machineId,
+        method,
+        params: parsedParams.data,
+        options,
+      });
+      if (raw == null) return null;
+      if (measureCodeCollabV3MessageBytes(raw) > CODE_COLLAB_V3_MAX_MESSAGE_BYTES) {
+        return { status: 'error', code: 'unavailable' };
+      }
+      const parsedResponse = parseResponse(raw, parsedParams.data);
+      return parsedResponse ?? { status: 'error', code: 'unavailable' };
+    } catch (error) {
+      return toCodeCollabV3ThrownError(error);
+    }
+  };
+
+  const requestCodeCollabV3Context = async (
+    plane: CodeCollabV3Plane,
+    machineId: MachineId,
+    params: CodeCollabV3ContextRequest,
+    options?: CodeCollabRequestOptions
+  ): Promise<CodeCollabV3ContextResponse | null> => {
+    if (plane === 'local') {
+      return await requestLocalCodeCollabV3Context(machineId, params, options);
+    }
+    if (deps.protectedContent && plane === 'streams') {
+      return { status: 'error', code: 'permission_denied' };
+    }
+    const adapter = deps.codeCollabV3Remote?.[plane];
+    if (!adapter) return null;
+    const parsedParams = CodeCollabV3ContextRequestSchema.safeParse(params);
+    if (!parsedParams.success) {
+      return { status: 'error', code: 'invalid_request' };
+    }
+    try {
+      await deps.waitForContentAdmission?.();
+      const raw = await adapter.getVerifiedContext({
+        plane,
+        machineId,
+        params: parsedParams.data,
+        options,
+      });
+      if (raw == null) return null;
+      if (measureCodeCollabV3MessageBytes(raw) > CODE_COLLAB_V3_MAX_MESSAGE_BYTES) {
+        return { status: 'error', code: 'unavailable' };
+      }
+      const parsed = CodeCollabV3ContextResponseSchema.safeParse(raw);
+      return parsed.success ? parsed.data : { status: 'error', code: 'unavailable' };
+    } catch (error) {
+      return toCodeCollabV3ThrownError(error);
+    }
+  };
+
+  const requestCodeCollabV3Query = (
+    plane: CodeCollabV3Plane,
+    machineId: MachineId,
+    params: CodeCollabV3QueryRequest,
+    options?: CodeCollabRequestOptions
+  ): Promise<CodeCollabV3QueryResponse | null> =>
+    plane === 'local'
+      ? requestLocalCodeCollabV3Query(machineId, params, options)
+      : sendRemoteCodeCollabV3Request(
+          plane,
+          machineId,
+          'code-collab/v3-query',
+          params,
+          CodeCollabV3QueryRequestSchema,
+          (raw, parsedParams) => {
+            const parsed = safeParseCodeCollabV3QueryResponseForRequest(parsedParams, raw);
+            return parsed.success ? parsed.data : null;
+          },
+          options
+        );
+
+  const requestCodeCollabV3Read = (
+    plane: CodeCollabV3Plane,
+    machineId: MachineId,
+    params: CodeCollabV3ReadRequest,
+    options?: CodeCollabRequestOptions
+  ): Promise<CodeCollabV3ReadResponse | null> =>
+    plane === 'local'
+      ? requestLocalCodeCollabV3Read(machineId, params, options)
+      : sendRemoteCodeCollabV3Request(
+          plane,
+          machineId,
+          'code-collab/v3-read',
+          params,
+          CodeCollabV3ReadRequestSchema,
+          (raw, parsedParams) => {
+            const parsed = safeParseCodeCollabV3ReadResponseForRequest(parsedParams, raw);
+            return parsed.success ? parsed.data : null;
+          },
+          options
+        );
+
+  const requestCodeCollabV3Diff = (
+    plane: CodeCollabV3Plane,
+    machineId: MachineId,
+    params: CodeCollabV3DiffRequest,
+    options?: CodeCollabRequestOptions
+  ): Promise<CodeCollabV3DiffResponse | null> =>
+    plane === 'local'
+      ? requestLocalCodeCollabV3Diff(machineId, params, options)
+      : sendRemoteCodeCollabV3Request(
+          plane,
+          machineId,
+          'code-collab/v3-diff',
+          params,
+          CodeCollabV3DiffRequestSchema,
+          (raw, parsedParams) => {
+            const parsed = safeParseCodeCollabV3DiffResponseForRequest(parsedParams, raw);
+            return parsed.success ? parsed.data : null;
+          },
+          options
+        );
+
+  const requestCodeCollabV3DiffRead = (
+    plane: CodeCollabV3Plane,
+    machineId: MachineId,
+    params: CodeCollabV3DiffReadRequest,
+    options?: CodeCollabRequestOptions
+  ): Promise<CodeCollabV3DiffReadResponse | null> =>
+    plane === 'local'
+      ? requestLocalCodeCollabV3DiffRead(machineId, params, options)
+      : sendRemoteCodeCollabV3Request(
+          plane,
+          machineId,
+          'code-collab/v3-diff-read',
+          params,
+          CodeCollabV3DiffReadRequestSchema,
+          (raw, parsedParams) => {
+            const parsed = safeParseCodeCollabV3DiffReadResponseForRequest(parsedParams, raw);
+            return parsed.success ? parsed.data : null;
+          },
+          options
+        );
+
+  const requestCodeCollabV3Save = (
+    plane: CodeCollabV3Plane,
+    machineId: MachineId,
+    params: CodeCollabV3SaveRequest,
+    options?: CodeCollabRequestOptions
+  ): Promise<CodeCollabV3SaveResponse | null> =>
+    plane === 'local'
+      ? requestLocalCodeCollabV3Save(machineId, params, options)
+      : sendRemoteCodeCollabV3Request(
+          plane,
+          machineId,
+          'code-collab/v3-save',
+          params,
+          CodeCollabV3SaveRequestSchema,
+          (raw, parsedParams) => {
+            const parsed = safeParseCodeCollabV3SaveResponseForRequest(parsedParams, raw);
+            return parsed.success ? parsed.data : null;
+          },
+          options
+        );
 
   const requestCodeCollabRefreshText = (
     machineId: MachineId,
@@ -983,6 +1520,17 @@ export function createWorkspaceMachineRpcFacade(deps: WorkspaceMachineRpcFacadeD
     }
   };
 
+  const desktopControlFor = async (machineId: MachineId) =>
+    !deps.protectedContent &&
+    deps.desktopSessionControl &&
+    targetRouter.getPlaneForMachine(machineId) !== 'local' &&
+    machineSupportsProtocolCapability(
+      { protocolCapabilities: await deps.getMachineProtocolCapabilities(machineId) },
+      'verifiedSessionControl'
+    )
+      ? deps.desktopSessionControl
+      : undefined;
+
   const requestSessionCancel = async (
     machineId: MachineId,
     sessionId: SessionId,
@@ -1028,6 +1576,25 @@ export function createWorkspaceMachineRpcFacade(deps: WorkspaceMachineRpcFacadeD
         if (response?.ok) return response.result as SessionCancelResponse;
         if (requiredLocalControl || options?.subagentTaskId)
           throw new Error('Local machine RPC is unavailable.');
+      }
+      const remote = await desktopControlFor(machineId);
+      if (remote) {
+        const response = await remote({
+          machineId,
+          workspaceId,
+          method: 'session/cancel',
+          params: {
+            sessionId,
+            turnId,
+            subagentTaskId: options?.subagentTaskId,
+            cancelId: options?.cancelId,
+            pauseInbox: options?.pauseInbox,
+          },
+        });
+        if (!response.ok) throw new Error(response.error);
+        if (response.result.type !== 'session/cancel_response')
+          throw new Error('invalid_session_control');
+        return response.result;
       }
       return await (
         await getMachineRpcClient(machineId)
@@ -1172,6 +1739,19 @@ export function createWorkspaceMachineRpcFacade(deps: WorkspaceMachineRpcFacadeD
           };
         }
         if (response?.ok) return response.result as SessionSteerResponse;
+      }
+      const remote = await desktopControlFor(machineId);
+      if (remote) {
+        const response = await remote({
+          machineId,
+          workspaceId,
+          method: 'session/steer',
+          params: args,
+        });
+        if (!response.ok) throw new Error(response.error);
+        if (response.result.type !== 'session/steer_response')
+          throw new Error('invalid_session_control');
+        return response.result;
       }
       if (deps.protectedContent && !deps.requestEncryptedFeature)
         return {
@@ -2513,6 +3093,55 @@ export function createWorkspaceMachineRpcFacade(deps: WorkspaceMachineRpcFacadeD
     }
   };
 
+  const requestMemoryRepo = async (
+    machineId: MachineId,
+    request: MachineMemoryRepoRequest
+  ): Promise<MachineMemoryRepoResponse> => {
+    const fail = (
+      error: string,
+      errorCode: 'unavailable' | 'invalid_path' = 'unavailable'
+    ): MachineMemoryRepoResponse => ({
+      type: 'machine/memory-repo',
+      ok: false,
+      errorCode,
+      error,
+    });
+    try {
+      const parsed = MachineMemoryRepoRequestSchema.parse(request);
+      await targetRouter.resolvePlaneForMachine(machineId, {
+        timeoutMs: LOCAL_MACHINE_ID_READY_TIMEOUT_MS,
+      });
+      const capabilities = await deps.getMachineProtocolCapabilities(machineId);
+      if (!machineSupportsMemoryRepos({ protocolCapabilities: capabilities ?? undefined })) {
+        return fail('Update Lody on this machine to use Lody Memory.', 'unavailable');
+      }
+      const plane = targetRouter.getPlaneForMachine(machineId);
+      if (plane === null) return fail('Machine RPC routing is not available.');
+      const directSender =
+        plane === 'local' ? getLocalMachineRpcSender() : (deps.requestEncryptedFeature ?? null);
+      if (plane === 'local' && !directSender) return fail('Local Machine RPC is not available.');
+      if (directSender) {
+        const response = await directSender({
+          machineId,
+          workspaceId,
+          method: 'machine/memory-repo',
+          params: parsed,
+          timeoutMs: 60_000,
+        });
+        return response.ok
+          ? MachineMemoryRepoResponseSchema.parse(response.result)
+          : fail(response.error);
+      }
+      if (deps.protectedContent) return fail(workspaceFeatureUnavailableMessage('rpc'));
+      return (
+        (await (await getMachineRpcClient(machineId)).requestMemoryRepo(parsed)) ??
+        fail('Memory repository request timed out.')
+      );
+    } catch (error) {
+      return fail(error instanceof Error ? error.message : String(error));
+    }
+  };
+
   const requestMachinePiExtensions = async (
     machineId: MachineId,
     options?: { configId?: AgentConfigId }
@@ -2688,6 +3317,7 @@ export function createWorkspaceMachineRpcFacade(deps: WorkspaceMachineRpcFacadeD
             Awaited<ReturnType<typeof createRpcSecretRecipient>>['decrypt']
           >[0];
         }
+      | SealedControlRpcFailure
       | null
     >;
     parseResult: (raw: unknown) => TResult;
@@ -2705,7 +3335,10 @@ export function createWorkspaceMachineRpcFacade(deps: WorkspaceMachineRpcFacadeD
       requestId,
       rpcSecretVersion: 2 as const,
     });
-    if (!prepared || prepared.action !== 'prepare' || prepared.machineId !== args.machineId) {
+    if (!prepared || isSealedControlFailure(prepared)) {
+      throw new Error(sealedControlFailureMessage(args.label, prepared));
+    }
+    if (prepared.action !== 'prepare' || prepared.machineId !== args.machineId) {
       throw new Error(`${args.label} remote request could not be prepared.`);
     }
     const responseRecipient = await createRpcSecretRecipient();
@@ -2730,8 +3363,10 @@ export function createWorkspaceMachineRpcFacade(deps: WorkspaceMachineRpcFacadeD
         operationEnvelope,
         responseKey: responseRecipient.publicKey,
       });
+      if (!executed || isSealedControlFailure(executed)) {
+        throw new Error(sealedControlFailureMessage(args.label, executed));
+      }
       if (
-        !executed ||
         executed.action !== 'execute' ||
         executed.machineId !== args.machineId ||
         executed.requestId !== requestId
@@ -2786,9 +3421,13 @@ export function createWorkspaceMachineRpcFacade(deps: WorkspaceMachineRpcFacadeD
         )
       ) {
         return fail(
-          requiredVersion > 1
-            ? 'Update Lody on this machine to use GitLab Merge Requests and managed repositories.'
-            : 'Update Lody on this machine to configure Git hosts.'
+          requiredVersion >= 4
+            ? 'Update Lody on this machine to view GitHub Pull Requests with local gh credentials.'
+            : requiredVersion >= 3
+              ? 'Update Lody on this machine to list Pull Requests and Merge Requests from machine-local Git hosts.'
+              : requiredVersion > 1
+                ? 'Update Lody on this machine to use GitLab Merge Requests and managed repositories.'
+                : 'Update Lody on this machine to configure Git hosts.'
         );
       }
       const plane = targetRouter.getPlaneForMachine(machineId);
@@ -2807,6 +3446,9 @@ export function createWorkspaceMachineRpcFacade(deps: WorkspaceMachineRpcFacadeD
         return response.ok
           ? MachineGitHostControlResultSchema.parse(response.result)
           : fail(response.error);
+      }
+      if (deps.protectedContent) {
+        return fail(workspaceFeatureUnavailableMessage('rpc'));
       }
       return await executeSealedMachineRpc({
         machineId,
@@ -2971,6 +3613,22 @@ export function createWorkspaceMachineRpcFacade(deps: WorkspaceMachineRpcFacadeD
           'method' | 'params'
         >
       | Pick<Extract<LocalMachineRpcRequest, { method: 'sorbet/models-list' }>, 'method' | 'params'>
+      | Pick<
+          Extract<LocalMachineRpcRequest, { method: 'sorbet/provider-endpoints-list' }>,
+          'method' | 'params'
+        >
+      | Pick<
+          Extract<LocalMachineRpcRequest, { method: 'sorbet/provider-endpoints-set' }>,
+          'method' | 'params'
+        >
+      | Pick<
+          Extract<LocalMachineRpcRequest, { method: 'sorbet/provider-endpoints-reset' }>,
+          'method' | 'params'
+        >
+      | Pick<
+          Extract<LocalMachineRpcRequest, { method: 'sorbet/local-providers-probe' }>,
+          'method' | 'params'
+        >
   ) => {
     const protocolCapabilities = await deps.getMachineProtocolCapabilities(machineId);
     const local = await canUseLocalMachineRpc(machineId);
@@ -2982,23 +3640,51 @@ export function createWorkspaceMachineRpcFacade(deps: WorkspaceMachineRpcFacadeD
       MACHINE_PROTOCOL_CAPABILITIES.sorbetRemoteRpc,
       SORBET_REMOTE_RPC_PROTOCOL_VERSION
     );
+    const isEndpointMethod =
+      request.method === 'sorbet/provider-endpoints-list' ||
+      request.method === 'sorbet/provider-endpoints-set' ||
+      request.method === 'sorbet/provider-endpoints-reset';
+    const isLocalProbeMethod = request.method === 'sorbet/local-providers-probe';
+    const featureCapability = isEndpointMethod
+      ? MACHINE_PROTOCOL_CAPABILITIES.sorbetProviderEndpoints
+      : isLocalProbeMethod
+        ? MACHINE_PROTOCOL_CAPABILITIES.sorbetLocalProviders
+        : MACHINE_PROTOCOL_CAPABILITIES.sorbetProviders;
+    const featureVersion = isEndpointMethod
+      ? SORBET_PROVIDER_ENDPOINTS_PROTOCOL_VERSION
+      : isLocalProbeMethod
+        ? SORBET_LOCAL_PROVIDERS_PROTOCOL_VERSION
+        : request.method === 'sorbet/providers-update'
+          ? SORBET_PROVIDERS_UPDATE_PROTOCOL_VERSION
+          : SORBET_PROVIDERS_CATALOG_PROTOCOL_VERSION;
     const capability = local
-      ? MACHINE_PROTOCOL_CAPABILITIES.sorbetProviders
+      ? featureCapability
       : supportsSorbetRpc
         ? MACHINE_PROTOCOL_CAPABILITIES.sorbetRemoteRpc
-        : 'sorbetProvidersRemote';
-    if (
-      !machineSupportsProtocolCapability(
-        { protocolCapabilities },
-        capability,
-        // Editing an endpoint arrived later than the rest of the catalog.
-        !local && supportsSorbetRpc
-          ? SORBET_REMOTE_RPC_PROTOCOL_VERSION
-          : request.method === 'sorbet/providers-update'
-            ? SORBET_PROVIDERS_UPDATE_PROTOCOL_VERSION
-            : SORBET_PROVIDERS_CATALOG_PROTOCOL_VERSION
-      )
-    ) {
+        : isEndpointMethod
+          ? MACHINE_PROTOCOL_CAPABILITIES.sorbetProviderEndpointsRemote
+          : isLocalProbeMethod
+            ? MACHINE_PROTOCOL_CAPABILITIES.sorbetLocalProvidersRemote
+            : 'sorbetProvidersRemote';
+    const hasFeatureSupport = local
+      ? machineSupportsProtocolCapability(
+          { protocolCapabilities },
+          featureCapability,
+          featureVersion
+        )
+      : supportsSorbetRpc
+        ? machineSupportsProtocolCapability(
+            { protocolCapabilities },
+            MACHINE_PROTOCOL_CAPABILITIES.sorbetRemoteRpc,
+            SORBET_REMOTE_RPC_PROTOCOL_VERSION
+          ) &&
+          machineSupportsProtocolCapability(
+            { protocolCapabilities },
+            featureCapability,
+            featureVersion
+          )
+        : machineSupportsProtocolCapability({ protocolCapabilities }, capability, featureVersion);
+    if (!hasFeatureSupport) {
       throw new Error('Sorbet custom providers are unsupported on this machine.');
     }
     const rpcRequest = { ...request, machineId, workspaceId, timeoutMs: 35_000 };
@@ -3055,12 +3741,28 @@ export function createWorkspaceMachineRpcFacade(deps: WorkspaceMachineRpcFacadeD
     const supportsFeedback = supportsVersion(
       SORBET_HOST_SETTINGS_HARNESS_FEEDBACK_PROTOCOL_VERSION
     );
+    const supportsLocale = supportsVersion(SORBET_HOST_SETTINGS_LOCALE_PROTOCOL_VERSION);
+    const supportsTools = supportsVersion(SORBET_HOST_SETTINGS_TOOLS_PROTOCOL_VERSION);
     if (
       request.method === 'sorbet/host-settings-update' &&
       request.params.patch.harnessFeedback &&
       !supportsFeedback
     ) {
       throw new Error('Harness feedback is unsupported on this machine.');
+    }
+    if (
+      request.method === 'sorbet/host-settings-update' &&
+      request.params.patch.locale !== undefined &&
+      !supportsLocale
+    ) {
+      throw new Error('Language setting is unsupported on this machine.');
+    }
+    if (
+      request.method === 'sorbet/host-settings-update' &&
+      request.params.patch.tools !== undefined &&
+      !supportsTools
+    ) {
+      throw new Error('Tool policy is unsupported on this machine.');
     }
     if (
       request.method === 'sorbet/host-settings-update' &&
@@ -3076,9 +3778,20 @@ export function createWorkspaceMachineRpcFacade(deps: WorkspaceMachineRpcFacadeD
       request.method === 'sorbet/host-settings-get'
         ? {
             method: request.method,
-            params: supportsFeedback ? { includeHarnessFeedback: true as const } : {},
+            params: {
+              ...(supportsFeedback ? { includeHarnessFeedback: true as const } : {}),
+              ...(supportsLocale ? { includeLocale: true as const } : {}),
+              ...(supportsTools ? { includeTools: true as const } : {}),
+            },
           }
-        : request;
+        : {
+            method: request.method,
+            params: {
+              ...request.params,
+              ...(supportsLocale ? { includeLocale: true as const } : {}),
+              ...(supportsTools ? { includeTools: true as const } : {}),
+            },
+          };
     const rpcRequest = { ...operation, machineId, workspaceId, timeoutMs: 35_000 };
     let rawResult: unknown;
     if (local) {
@@ -3095,6 +3808,68 @@ export function createWorkspaceMachineRpcFacade(deps: WorkspaceMachineRpcFacadeD
     const result = SorbetHostSettingsResultSchema.parse(rawResult);
     if (result.type !== request.method)
       throw new Error('Unexpected Sorbet Host settings response.');
+    return result;
+  };
+
+  /** Machine-wide Sorbet/Pi plugin discovery and `plugins.json` configuration. */
+  const requestLocalSorbetPlugins = async (
+    machineId: MachineId,
+    request:
+      | Pick<
+          Extract<LocalMachineRpcRequest, { method: 'sorbet/plugins-scan' }>,
+          'method' | 'params'
+        >
+      | Pick<
+          Extract<LocalMachineRpcRequest, { method: 'sorbet/plugins-config-get' }>,
+          'method' | 'params'
+        >
+      | Pick<
+          Extract<LocalMachineRpcRequest, { method: 'sorbet/plugins-config-update' }>,
+          'method' | 'params'
+        >
+      | Pick<
+          Extract<LocalMachineRpcRequest, { method: 'sorbet/plugins-entry-configure' }>,
+          'method' | 'params'
+        >
+  ) => {
+    const protocolCapabilities = await deps.getMachineProtocolCapabilities(machineId);
+    const local = await canUseLocalMachineRpc(machineId);
+    if (!local && targetRouter.getPlaneForMachine(machineId) !== 'cloud') {
+      throw new Error('Local Machine RPC is not available.');
+    }
+    const supportsSorbetRpc = machineSupportsProtocolCapability(
+      { protocolCapabilities },
+      MACHINE_PROTOCOL_CAPABILITIES.sorbetRemoteRpc,
+      SORBET_REMOTE_RPC_PROTOCOL_VERSION
+    );
+    const ordinaryRemote = !local && supportsSorbetRpc;
+    const capability =
+      local || ordinaryRemote
+        ? MACHINE_PROTOCOL_CAPABILITIES.sorbetPlugins
+        : MACHINE_PROTOCOL_CAPABILITIES.sorbetPluginsRemote;
+    const minimumVersion =
+      request.method === 'sorbet/plugins-scan' &&
+      (request.params.includeCompatibility === true || request.params.locale !== undefined)
+        ? SORBET_PLUGINS_COMPATIBILITY_PROTOCOL_VERSION
+        : SORBET_PLUGINS_PROTOCOL_VERSION;
+    if (!machineSupportsProtocolCapability({ protocolCapabilities }, capability, minimumVersion)) {
+      throw new Error('Sorbet plugins are unsupported on this machine.');
+    }
+    const rpcRequest = { ...request, machineId, workspaceId, timeoutMs: 35_000 };
+    let rawResult: unknown;
+    if (local) {
+      rawResult = await sendLocalMachineRpcRequest(rpcRequest);
+    } else if (ordinaryRemote) {
+      rawResult = await requestSorbetRemoteRpc(machineId, request);
+    } else {
+      if (!deps.requestEncryptedFeature)
+        throw new Error('Protected Sorbet plugins transport unavailable.');
+      const response = await deps.requestEncryptedFeature(rpcRequest);
+      if (!response.ok) throw new Error(response.error);
+      rawResult = response.result;
+    }
+    const result = SorbetPluginsResultSchema.parse(rawResult);
+    if (result.type !== request.method) throw new Error('Unexpected Sorbet plugins response.');
     return result;
   };
 
@@ -3115,7 +3890,11 @@ export function createWorkspaceMachineRpcFacade(deps: WorkspaceMachineRpcFacadeD
     if (!local && options?.requireLocal) throw Error('Local plugin route unavailable');
     options?.signal?.throwIfAborted();
     const send = local ? getLocalMachineRpcSender() : deps.requestEncryptedFeature;
-    if (!send) throw new Error('Plugin transport unavailable');
+    if (!send) {
+      throw Object.assign(new Error('Plugin transport unavailable'), {
+        code: !deps.protectedContent ? 'local_only' : 'transport_unavailable',
+      });
+    }
     const reply = local
       ? await send(request)
       : await deps.requestEncryptedFeature!(request, { signal: options?.signal });
@@ -3131,6 +3910,7 @@ export function createWorkspaceMachineRpcFacade(deps: WorkspaceMachineRpcFacadeD
     requestLocalSorbetCredentials,
     requestLocalSorbetProviders,
     requestLocalSorbetHostSettings,
+    requestLocalSorbetPlugins,
     requestSessionAutomationControl,
     requestLocalMcpTools,
     requestLocalMcpAuthentication,
@@ -3146,6 +3926,18 @@ export function createWorkspaceMachineRpcFacade(deps: WorkspaceMachineRpcFacadeD
     requestFilePreview,
     requestFileDownloadChunk,
     requestLocalCodeCollabFileIndex,
+    requestLocalCodeCollabV3Context,
+    requestLocalCodeCollabV3Query,
+    requestLocalCodeCollabV3Read,
+    requestLocalCodeCollabV3Diff,
+    requestLocalCodeCollabV3DiffRead,
+    requestLocalCodeCollabV3Save,
+    requestCodeCollabV3Context,
+    requestCodeCollabV3Query,
+    requestCodeCollabV3Read,
+    requestCodeCollabV3Diff,
+    requestCodeCollabV3DiffRead,
+    requestCodeCollabV3Save,
     requestCodeCollabOpenText,
     requestCodeCollabRefreshText,
     requestCodeCollabSaveText,
@@ -3175,6 +3967,7 @@ export function createWorkspaceMachineRpcFacade(deps: WorkspaceMachineRpcFacadeD
     requestLocalProjectControl,
     requestMachineBugReport,
     requestMemoryProvider,
+    requestMemoryRepo,
     requestMachineGitHostControl,
     requestMachinePiExtensions,
   };

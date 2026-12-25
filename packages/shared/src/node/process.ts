@@ -14,7 +14,7 @@ import {
   type SpawnSyncOptions,
   type SpawnSyncReturns,
 } from 'node:child_process';
-import { readdirSync, readFileSync, statSync } from 'node:fs';
+import { accessSync, constants, readdirSync, readFileSync, statSync } from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 
@@ -143,6 +143,47 @@ const isFile = (filePath: string): boolean => {
   } catch {
     return false;
   }
+};
+
+const isPosixExecutableFile = (filePath: string): boolean => {
+  try {
+    if (!statSync(filePath).isFile()) return false;
+    accessSync(filePath, constants.X_OK);
+    return true;
+  } catch {
+    return false;
+  }
+};
+
+/**
+ * Resolves a bare command name (no path separators) to an absolute executable
+ * path through absolute `PATH` entries only, never searching the working
+ * directory or relative `PATH` entries.
+ */
+export const resolveCommandFromPath = (
+  command: string,
+  options?: {
+    readonly env?: NodeJS.ProcessEnv;
+    readonly platform?: NodeJS.Platform;
+    /** Optional executable check override for deterministic tests. */
+    readonly isExecutable?: (filePath: string) => boolean;
+  }
+): string | null => {
+  const trimmed = command.trim();
+  if (!trimmed || trimmed.includes('\0') || /[\\/]/u.test(trimmed)) return null;
+  const env = options?.env ?? process.env;
+  const platform = options?.platform ?? process.platform;
+  if (platform === 'win32') {
+    return resolveWindowsCommand(trimmed, { env }, options?.isExecutable ?? isFile);
+  }
+  const checkExecutable = options?.isExecutable ?? isPosixExecutableFile;
+  for (const entry of (env.PATH ?? '').split(':')) {
+    const directory = entry.trim();
+    if (!directory || !path.posix.isAbsolute(directory)) continue;
+    const candidate = path.posix.join(directory, trimmed);
+    if (checkExecutable(candidate)) return candidate;
+  }
+  return null;
 };
 
 /**
@@ -1433,6 +1474,8 @@ export interface CommandSpec {
   readonly timeout?: Duration.Input;
   /** Combined ceiling per stream; exceeding it fails with `CommandOutputTooLarge`. */
   readonly maxOutputBytes?: number;
+  /** Completes early with exit 0 when stdout matches; Scope still terminates the tree under `abandonPolicy`. */
+  readonly completeWhenStdout?: (stdout: Buffer) => boolean;
   /** Runs right after the OS call, for a caller that must record the pid. */
   readonly onSpawned?: (child: ChildProcess) => void;
   /**
@@ -1514,7 +1557,7 @@ export const runCommand = (
           onSpawned: spec.onSpawned,
         },
         spec.abandonPolicy ?? ABANDONED_COMMAND_POLICY,
-        true
+        spec.completeWhenStdout === undefined
       );
       const handle = yield* spawner.spawn(command).pipe(
         Effect.catchCause((cause) =>
@@ -1531,8 +1574,10 @@ export const runCommand = (
           )
         )
       );
+      const early = spec.completeWhenStdout ? yield* Deferred.make<CommandOutput>() : undefined;
       const collect = Effect.fnUntraced(function* (
-        stream: Stream.Stream<Uint8Array, PlatformError.PlatformError>
+        stream: Stream.Stream<Uint8Array, PlatformError.PlatformError>,
+        onSnapshot?: (stdout: Buffer) => boolean
       ) {
         let bytes = 0;
         const chunks: Buffer[] = [];
@@ -1547,6 +1592,20 @@ export const runCommand = (
                 })
               );
             chunks.push(Buffer.from(chunk));
+            if (onSnapshot && early) {
+              const snapshot = Buffer.concat(chunks);
+              if (onSnapshot(snapshot)) {
+                Deferred.doneUnsafe(
+                  early,
+                  Effect.succeed({
+                    code: 0,
+                    signal: null,
+                    stdout: snapshot,
+                    stderr: Buffer.alloc(0),
+                  })
+                );
+              }
+            }
             return Effect.void;
           })
         ).pipe(
@@ -1573,7 +1632,7 @@ export const runCommand = (
       }
       const wait = Effect.gen(function* () {
         const [stdout, stderr] = yield* Effect.all(
-          [collect(handle.stdout), collect(handle.stderr)],
+          [collect(handle.stdout, spec.completeWhenStdout), collect(handle.stderr)],
           { concurrency: 'unbounded' }
         );
         const exit = yield* processDetails in handle
@@ -1591,8 +1650,9 @@ export const runCommand = (
             );
         return { ...exit, stdout, stderr };
       });
+      const outcome = early ? Effect.raceFirst(wait, Deferred.await(early)) : wait;
       return yield* spec.timeout
-        ? wait.pipe(
+        ? outcome.pipe(
             Effect.timeoutOrElse({
               duration: spec.timeout,
               orElse: () =>
@@ -1604,7 +1664,7 @@ export const runCommand = (
                 ),
             })
           )
-        : wait;
+        : outcome;
     })
   );
 

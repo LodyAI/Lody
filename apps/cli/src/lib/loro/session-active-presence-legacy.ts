@@ -1,9 +1,16 @@
 import { Cause, Clock, Effect, Exit, Scope } from 'effect';
-import { hashAnalyticsId, type MachineId, type SessionId } from '@lody/shared';
+import {
+  hashAnalyticsId,
+  type MachineId,
+  type SessionId,
+  type SessionStatus,
+  type WorkspaceId,
+} from '@lody/shared';
 import type { Logger } from '@/utils/logger';
 import { captureMessage, isErrorReportingEnabled } from '@/instrument';
 import { formatErrorMessage } from '@/utils/format-error';
 import { captureCli } from '../analytics/posthog';
+import type { TonboHoldHandle } from '../tonbo-hold';
 import type { LoroDocumentManager } from './doc';
 import {
   makeSessionActivePresence,
@@ -22,12 +29,20 @@ export class SessionPresenceLegacyFailure extends Error {
   }
 }
 
+function isWorkingSessionPresenceStatus(status: SessionStatus): boolean {
+  return status.type === 'running' || status.type === 'initializing';
+}
+
 /** @deprecated MessageHandler execution/observability entry. Remove when its owner is native.
  * Visible Turns compose `hold` directly; synchronous callbacks only update that lease.
  */
 export class SessionActivePresenceControllerLegacy {
   private readonly scope = Effect.runSync(Scope.make());
   private readonly legacyScopes = new Map<SessionId, Scope.Closeable>();
+  private readonly heldWorkingSessions = new Set<SessionId>();
+  private readonly tonboHold?: TonboHoldHandle;
+  private readonly holdScope: string;
+  private readonly permissionWaitScopes = new Map<SessionId, Set<Scope.Closeable>>();
   private readonly monitoring = new Set<Promise<void>>();
   private closing?: Promise<void>;
   readonly native: SessionActivePresenceService;
@@ -38,12 +53,21 @@ export class SessionActivePresenceControllerLegacy {
     private readonly logger: Logger,
     options: SessionActivePresenceOptions & {
       now?: () => number;
+      tonboHold?: TonboHoldHandle;
+      workspaceId?: WorkspaceId;
     } = {}
   ) {
+    this.tonboHold = options.tonboHold;
+    this.holdScope = options.workspaceId ?? machineId;
     const host = SessionPresenceHost.of({
-      publish: (id, status, lastOutputAt) =>
-        workspaceDocument.publishSessionPresence(id, machineId, status, lastOutputAt),
-      clear: (id) => workspaceDocument.clearSessionPresence(id),
+      publish: (id, status, lastOutputAt) => {
+        workspaceDocument.publishSessionPresence(id, machineId, status, lastOutputAt);
+        this.syncWorkingPresenceHold(id, isWorkingSessionPresenceStatus(status));
+      },
+      clear: (id) => {
+        workspaceDocument.clearSessionPresence(id);
+        this.syncWorkingPresenceHold(id, false);
+      },
       report: (event) => this.report(event),
     });
     const program = Scope.provide(makeSessionActivePresence(options), this.scope).pipe(
@@ -89,8 +113,44 @@ export class SessionActivePresenceControllerLegacy {
     }
   }
 
+  /**
+   * Mark a permission wait for Legacy callers. Sets active-turn phase to
+   * `requestPermission` when leased AND holds a scoped out-of-turn fallback so
+   * background continuations still publish `requestPermission`. Returns an
+   * idempotent release callback.
+   */
+  beginPermissionWait(sessionId: SessionId): () => void {
+    this.setPhase(sessionId, 'requestPermission');
+    const scope = Effect.runSync(Scope.make());
+    Effect.runSync(Scope.provide(this.native.holdPermissionWait(sessionId), scope));
+    const scopes = this.permissionWaitScopes.get(sessionId) ?? new Set<Scope.Closeable>();
+    scopes.add(scope);
+    this.permissionWaitScopes.set(sessionId, scopes);
+    let released = false;
+    return () => {
+      if (released) return;
+      released = true;
+      const tracked = this.permissionWaitScopes.get(sessionId);
+      tracked?.delete(scope);
+      if (tracked && tracked.size === 0) {
+        this.permissionWaitScopes.delete(sessionId);
+      }
+      Effect.runSync(Scope.close(scope, Exit.void));
+    };
+  }
+
+  private clearPermissionWaits(sessionId: SessionId): void {
+    const scopes = this.permissionWaitScopes.get(sessionId);
+    if (!scopes) return;
+    this.permissionWaitScopes.delete(sessionId);
+    for (const scope of scopes) {
+      Effect.runSync(Scope.close(scope, Exit.void));
+    }
+  }
+
   /** An exit/archive/GC callback cannot release a visible Turn's native lease. */
   clearUnleased(sessionId: SessionId): void {
+    this.clearPermissionWaits(sessionId);
     const scope = this.legacyScopes.get(sessionId);
     if (!scope) return;
     Effect.runSync(Scope.close(scope, Exit.void));
@@ -98,7 +158,12 @@ export class SessionActivePresenceControllerLegacy {
   }
 
   clearAllUnleased(): void {
-    for (const sessionId of this.legacyScopes.keys()) this.clearUnleased(sessionId);
+    for (const sessionId of new Set([
+      ...this.legacyScopes.keys(),
+      ...this.permissionWaitScopes.keys(),
+    ])) {
+      this.clearUnleased(sessionId);
+    }
   }
 
   setPhase(sessionId: SessionId, phase: SessionActivePresencePhase | null, detail?: string): void {
@@ -119,6 +184,7 @@ export class SessionActivePresenceControllerLegacy {
     if (this.closing) return this.closing;
     this.native.retire();
     this.clearAllUnleased();
+    this.releaseAllWorkingPresenceHolds();
     const program = Effect.gen({ self: this }, function* () {
       yield* this.native.awaitIdle(5_000);
       yield* Effect.promise(() => Promise.all(this.monitoring)).pipe(
@@ -130,12 +196,36 @@ export class SessionActivePresenceControllerLegacy {
       yield* Scope.close(this.scope, Exit.void);
     });
     this.closing = Effect.runPromiseExit(program).then((exit) => {
+      this.releaseAllWorkingPresenceHolds();
       if (Exit.isFailure(exit)) {
         this.closing = undefined;
         throw new SessionPresenceLegacyFailure(exit.cause);
       }
     });
     return this.closing;
+  }
+
+  private workingPresenceHoldId(sessionId: SessionId): string {
+    return `session-presence:${this.holdScope}:${sessionId}`;
+  }
+
+  private syncWorkingPresenceHold(sessionId: SessionId, working: boolean): void {
+    if (!this.tonboHold) return;
+    const holdId = this.workingPresenceHoldId(sessionId);
+    if (working) {
+      this.heldWorkingSessions.add(sessionId);
+      this.tonboHold.beginWork(holdId);
+    } else if (this.heldWorkingSessions.delete(sessionId)) {
+      this.tonboHold.endWork(holdId);
+    }
+  }
+
+  private releaseAllWorkingPresenceHolds(): void {
+    if (!this.tonboHold || this.heldWorkingSessions.size === 0) return;
+    for (const sessionId of [...this.heldWorkingSessions]) {
+      this.heldWorkingSessions.delete(sessionId);
+      this.tonboHold.endWork(this.workingPresenceHoldId(sessionId));
+    }
   }
 
   private report(event: SessionPresenceDiagnostic): void {

@@ -67,6 +67,8 @@ import {
   selectTurnOutput,
   selectHistoryActionRows,
   selectAgentHistoryRows,
+  canAttachPermissionToEntry,
+  isActivePermissionEntry,
   type HistoryAction,
   type HistoryQueryRow,
   selectTranscriptHistoryPositions,
@@ -96,7 +98,7 @@ import {
   type VisibleMessageEntry,
   type VisiblePrimaryPage,
 } from '@loro-dev/roost/lody-history';
-import { Identity, StoreError, type ParentRef } from '@loro-dev/roost';
+import { StoreError, type ParentRef } from '@loro-dev/roost';
 import {
   RoostNativeClient,
   type Write,
@@ -158,7 +160,7 @@ import {
   roostMessageStatePatches,
 } from './roost-message-state';
 import { reportRoostHistoryFailure } from './roost-history-diagnostics';
-import { loadRoostOwnerSeedLegacy } from './roost-writer-identity';
+import { loadRoostOwnerLegacy } from './roost-writer-identity';
 import {
   projectLatestGoal,
   projectChangedGoal,
@@ -170,7 +172,8 @@ import {
 
 type RoostNativeOptions = {
   readonly dbPath?: string;
-  readonly seed?: Uint8Array;
+  /** Initial stored identity for a new database; existing databases must already hold the same one. */
+  readonly legacySeed?: Uint8Array;
   readonly allowedOwners?: 'any' | 'owner-only';
   readonly maxQueuedRequests?: number;
   readonly maxQueuedBytes?: number;
@@ -214,8 +217,7 @@ const ownerPools = new Map<string, OwnerPool>();
 
 const acquireOwnerUnlocked = async (options: RoostNativeOptions): Promise<OwnerLease> => {
   const dbPath = resolve(options.dbPath ?? defaultDatabase());
-  const seed = await loadRoostOwnerSeedLegacy(dbPath, options.seed);
-  const owner = Identity.fromSeed(seed).owner();
+  const { ownerId: owner } = await loadRoostOwnerLegacy(dbPath, options.legacySeed);
   const key = dbPath;
   const makeLease = (
     client: RoostNativeClient,
@@ -243,7 +245,7 @@ const acquireOwnerUnlocked = async (options: RoostNativeOptions): Promise<OwnerL
   await mkdir(dirname(dbPath), { recursive: true });
   const client = new RoostNativeClient({
     dbPath,
-    seed,
+    owner,
     allowedOwners: options.allowedOwners === 'owner-only' ? [owner] : 'any',
     maxQueuedRequests: options.maxQueuedRequests ?? 32,
     maxQueuedBytes: options.maxQueuedBytes ?? 40 * 1024 * 1024,
@@ -442,6 +444,13 @@ const createNodeServicesForLease = async (
   const pendingChangedIds = new Set<string>();
   const pendingRemovedIds = new Set<string>();
   let pendingStructuralFrom: number | undefined;
+  let commandPrimarySetState: 'none' | 'preserved' | 'changed' = 'none';
+  const markCommandPreservedPrimarySet = (): void => {
+    if (commandPrimarySetState === 'none') commandPrimarySetState = 'preserved';
+  };
+  const markCommandChangedPrimarySet = (): void => {
+    commandPrimarySetState = 'changed';
+  };
 
   const bytesEqual = (left: Uint8Array, right: Uint8Array): boolean =>
     left.length === right.length && left.every((value, index) => value === right[index]);
@@ -818,6 +827,7 @@ const createNodeServicesForLease = async (
         pendingRemovedIds.delete(id);
       }
     } else {
+      markCommandChangedPrimarySet();
       const from = change.from ?? 0;
       pendingStructuralFrom = Math.min(pendingStructuralFrom ?? from, from);
       for (const id of change.removedIds ?? []) {
@@ -1193,6 +1203,33 @@ const createNodeServicesForLease = async (
         excludedTurnIds: ReadonlySet<string>;
       }
     | undefined;
+  const advanceNonStructuralCursor = (
+    host: RoostNodeStream,
+    fromCursor: bigint,
+    toCursor: bigint
+  ): void => {
+    if (toCursor <= fromCursor) return;
+    if (
+      previousRawWindowState?.host === host &&
+      previousRawWindowState.cursor >= fromCursor &&
+      previousRawWindowState.cursor < toCursor
+    ) {
+      previousRawWindowState = {
+        ...previousRawWindowState,
+        cursor: toCursor,
+      };
+    }
+    if (
+      dedupedCursorCount?.host === host &&
+      dedupedCursorCount.cursor >= fromCursor &&
+      dedupedCursorCount.cursor < toCursor
+    ) {
+      dedupedCursorCount = {
+        ...dedupedCursorCount,
+        cursor: toCursor,
+      };
+    }
+  };
   const hasOnlySafeIncrementalEvents = async (
     host: RoostNodeStream,
     fromCursor: bigint,
@@ -1283,6 +1320,7 @@ const createNodeServicesForLease = async (
   const performBranchReload = async (
     preserveDispatchMembership = false
   ): Promise<RoostHistoryChange | undefined> => {
+    markCommandChangedPrimarySet();
     if (operationCursor !== undefined && !preserveDispatchMembership) {
       dispatchMembershipKnown = false;
     }
@@ -1329,6 +1367,12 @@ const createNodeServicesForLease = async (
     const rawTurnIds = new Set(
       logicalPageResult.rawEntries.map((item) => bytesHex(item.primary.turnId))
     );
+    const windowEventTurnIds = new Set(rawTurnIds);
+    for (const item of logicalPageResult.rawEntries) {
+      for (const state of item.states) {
+        windowEventTurnIds.add(bytesHex(state.turnId));
+      }
+    }
     const dedupedTurnIds = new Set(dedupedPageEntries.map((item) => bytesHex(item.primary.turnId)));
     const excludedTurnIds = new Set<string>();
     for (const hex of rawTurnIds) {
@@ -1398,7 +1442,7 @@ const createNodeServicesForLease = async (
                 historyHost,
                 prevWindow.cursor,
                 cursor,
-                rawTurnIds
+                windowEventTurnIds
               ))
             ) {
               let hasExternalDup = newRawEntries.some((item) =>
@@ -2643,6 +2687,9 @@ const createNodeServicesForLease = async (
       goalProjection = undefined;
       await reloadBranch({ publish: true });
     }
+    if (owned && commandPrimarySetState === 'preserved' && pendingStructuralFrom === undefined) {
+      advanceNonStructuralCursor(historyHost, commandStartCursor, cursor);
+    }
     const dispatch = dispatchIndex();
     const dispatchBase = dispatch.current();
     if (
@@ -2730,6 +2777,7 @@ const createNodeServicesForLease = async (
         let operationCompleted = false;
         try {
           pendingDispatchUpdates.clear();
+          commandPrimarySetState = 'none';
           const warm = Boolean(
             idempotent?.optimistic &&
             !needsRefresh &&
@@ -2814,6 +2862,7 @@ const createNodeServicesForLease = async (
           evidence?.stop();
           operationCursor = undefined;
           pendingDispatchUpdates.clear();
+          commandPrimarySetState = 'none';
         }
       }
     });
@@ -3654,6 +3703,16 @@ const createNodeServicesForLease = async (
         patchIds,
         stagedReady && currentWindow() === win && readGeneration === generation ? staged : undefined
       );
+      if (
+        stagedReady &&
+        commit.before === operationCursor &&
+        commit.through === through &&
+        through !== undefined &&
+        [...staged.values()].every((value) => isValidPrimary(value.message))
+      ) {
+        advanceNonStructuralCursor(commitHost, commit.before, through);
+      }
+      markCommandPreservedPrimarySet();
       for (const update of dispatchUpdates) rememberDispatch(update);
       for (const entry of stagedPrepared) {
         const resolved = resolvedEntries.get(entry.id);
@@ -3768,6 +3827,7 @@ const createNodeServicesForLease = async (
     }
     if (!changed.length && !extra.length) return false;
     await refreshTurnProjections(changed);
+    markCommandPreservedPrimarySet();
     for (const entry of prepared) {
       if (!changed.includes(entry.id)) continue;
       const pos = positionById.get(entry.id);
@@ -3833,6 +3893,7 @@ const createNodeServicesForLease = async (
         .map((entry) => (storedCopy ? entry : prepareTurn(undefined, entry)));
       if (!modifiedAfter.length && !appended.length && !extra.length) return false;
       if ((await verifyPendingAgentReceipts(extra)) === 'replayed') return false;
+      if (appended.length > 0) markCommandChangedPrimarySet();
       const appendedAccepted: {
         entry: SessionHistoryInput;
         turnId: Uint8Array;
@@ -3897,6 +3958,7 @@ const createNodeServicesForLease = async (
         if (resolvedModified.length) {
           const modifiedIds = resolvedModified.map(({ entry }) => entry.id);
           await refreshTurnProjections(modifiedIds);
+          if (appended.length === 0) markCommandPreservedPrimarySet();
           for (const { before, entry, visible } of resolvedModified) {
             const pos = positionById.get(entry.id);
             rememberDispatch({
@@ -3971,6 +4033,8 @@ const createNodeServicesForLease = async (
       }
       return true;
     }
+
+    markCommandChangedPrimarySet();
 
     // Check if this is an in-order subset removal (e.g. `remove-turn`), which
     // Roost 0.4.0 commits in place via `supersede` without replacing the stream.
@@ -4538,6 +4602,15 @@ const createNodeServicesForLease = async (
           const before = await inspectAtCursor(
             operationCursor!,
             async (index, checkpoint, source) => {
+              const candidateFor = (row: RoostDispatchRow) => {
+                const scalars = index.inspection(row).scalars;
+                return {
+                  id: row.entry.id,
+                  role: scalars.role,
+                  finished: scalars.finished,
+                  endedAt: scalars.endedAt,
+                };
+              };
               const rawOwners = await index.owners(
                 checkpoint,
                 'tool',
@@ -4546,12 +4619,27 @@ const createNodeServicesForLease = async (
               const owners = isEncryptedExecutionSession
                 ? await filterLocalOwnedDispatchRows(source, rawOwners)
                 : rawOwners;
-              const selected = owners.filter((row) => {
-                const scalars = index.inspection(row).scalars;
-                return scalars.finished !== true && typeof scalars.endedAt !== 'number';
-              });
-              if (!owners.length && totalHistoryCount) {
-                if (isEncryptedExecutionSession) {
+              const selected = owners.filter((row) =>
+                canAttachPermissionToEntry(candidateFor(row), action.target)
+              );
+              if (!selected.length && totalHistoryCount) {
+                if (action.target) {
+                  const candidate = await index.row(action.target.assistantEntryId, checkpoint);
+                  if (candidate) {
+                    const allowed = isEncryptedExecutionSession
+                      ? (await filterLocalOwnedDispatchRows(source, [candidate]))[0]
+                      : candidate;
+                    if (allowed) {
+                      const targetCandidate = candidateFor(allowed);
+                      if (
+                        targetCandidate.role === 'assistant' &&
+                        canAttachPermissionToEntry(targetCandidate, action.target)
+                      ) {
+                        selected.push(allowed);
+                      }
+                    }
+                  }
+                } else {
                   for (let end = totalHistoryCount; end > 0 && !selected.length; end -= 64) {
                     const start = Math.max(0, end - 64);
                     const slice = await index.range(checkpoint, start, end);
@@ -4559,31 +4647,16 @@ const createNodeServicesForLease = async (
                       (row) => index.inspection(row).scalars.role === 'assistant'
                     );
                     if (!assistantRows.length) continue;
-                    const localAssistants = await filterLocalOwnedDispatchRows(
-                      source,
-                      assistantRows
-                    );
-                    const latestLocalAssistant = localAssistants.at(-1);
-                    if (!latestLocalAssistant) continue;
-                    const scalars = index.inspection(latestLocalAssistant).scalars;
-                    if (scalars.finished !== true && typeof scalars.endedAt !== 'number') {
-                      selected.push(latestLocalAssistant);
+                    const ownedAssistants = isEncryptedExecutionSession
+                      ? await filterLocalOwnedDispatchRows(source, assistantRows)
+                      : assistantRows;
+                    const latestAssistant = ownedAssistants.at(-1);
+                    if (!latestAssistant) continue;
+                    if (isActivePermissionEntry(candidateFor(latestAssistant))) {
+                      selected.push(latestAssistant);
                     }
                     break;
                   }
-                } else {
-                  const [last] = await index.range(
-                    checkpoint,
-                    totalHistoryCount - 1,
-                    totalHistoryCount
-                  );
-                  const scalars = index.inspection(last!).scalars;
-                  if (
-                    scalars.role === 'assistant' &&
-                    scalars.finished !== true &&
-                    typeof scalars.endedAt !== 'number'
-                  )
-                    selected.push(last!);
                 }
               }
               return readIndexedEntries(source, selected);
@@ -4774,6 +4847,7 @@ const createNodeServicesForLease = async (
         });
         permissionCache.delete(requestId);
         await refreshTurnProjections([turn.id]);
+        markCommandPreservedPrimarySet();
         recordChange({ kind: 'changed', businessIds: [turn.id] });
         matched = true;
         return true;

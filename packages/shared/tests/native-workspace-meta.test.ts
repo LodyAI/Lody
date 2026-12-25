@@ -6,6 +6,7 @@ import { fileURLToPath } from 'node:url';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { META_ROOM, RepoRpcError, type RepoClient } from '@loro-dev/loro-repo-client';
 import {
+  PROTOCOL_VERSION,
   connectEngine,
   engineIsOlder,
   engineSatisfies,
@@ -347,6 +348,20 @@ describe('native Workspace Meta', () => {
     });
   });
 
+  it('commits session state with omitted nested fields and still clears top-level fields', async () => {
+    const { connection } = await setup();
+    const { repo } = await nativeRepo(connection.client);
+    await repo.upsertDocMeta('session-ps1_example', { processingUserMsgId: 'turn' });
+    const status = { type: 'running', detail: undefined };
+    await repo.upsertDocMeta('session-ps1_example', {
+      processingUserMsgId: undefined,
+      status: status as unknown as JsonObject,
+    });
+    expect((await repo.getDocMeta('session-ps1_example'))?.meta).toEqual({
+      status: { type: 'running' },
+    });
+  });
+
   it('shares one host between processes; one side closing leaves the other working', async () => {
     const { dataDir, connection } = await setup();
     const other = await peer(dataDir);
@@ -413,6 +428,50 @@ describe('native Workspace Meta', () => {
     await earlierMeta.commit({ kind: 'upsert-doc', docId: 'session-2', patch: { title: 'after' } });
     await seen;
     expect((await current.repo.getDocMeta('session-2'))?.meta).toEqual({ title: 'after' });
+  });
+
+  it('starts its own host to replace one that speaks an earlier protocol, but never a later one', async () => {
+    const dataDir = await mkdtemp(join(tmpdir(), 'lody-native-protocol-'));
+    cleanups.push(() => rm(dataDir, { recursive: true, force: true }));
+    cleanups.push(() => killHost(dataDir, 'SIGTERM'));
+    startProcessLegacy({
+      command: process.execPath,
+      args: [hostScript, dataDir],
+      options: { stdio: 'ignore' },
+    }).child.once('error', () => {});
+    const earlier = await connectEngine(dataDir, { waitForEndpointMs: 10_000 });
+    const earlierPid = await hostPid(dataDir);
+    const { repo } = await nativeRepo(earlier);
+    await repo.upsertDocMeta('session-1', { title: 'before' });
+    await earlier.close();
+    const publishProtocol = async (protocol: number) => {
+      const file = join(dataDir, 'engine.json');
+      const endpoint = JSON.parse(await readFile(file, 'utf8')) as Record<string, unknown>;
+      await writeFile(file, JSON.stringify({ ...endpoint, protocol_version: protocol }));
+    };
+
+    // The SDK hands the directory over between real releases; here the earlier host just leaves.
+    let launches = 0;
+    const replacing = async () => {
+      launches += 1;
+      await killHost(dataDir, 'SIGTERM');
+      return launcher();
+    };
+
+    await publishProtocol(PROTOCOL_VERSION + 1);
+    await expect(connectNativeRepo({ launcher: replacing, dataDir })).rejects.toThrow(
+      'ENGINE_PROTOCOL_MISMATCH'
+    );
+    expect(launches).toBe(0);
+    expect(alive(earlierPid)).toBe(true);
+
+    await publishProtocol(PROTOCOL_VERSION - 1);
+    const connection = await connectNativeRepo({ launcher: replacing, dataDir });
+    cleanups.push(() => connection.close());
+    expect(launches).toBe(1);
+    expect(await hostPid(dataDir)).not.toBe(earlierPid);
+    const current = await nativeRepo(connection.client);
+    expect((await current.repo.getDocMeta('session-1'))?.meta).toEqual({ title: 'before' });
   });
 
   it('moves to its own release when an earlier release with the same capabilities still runs', async () => {
@@ -919,6 +978,101 @@ describe('native Workspace Meta', () => {
         }
       ).importRoomState = origImport;
     }
+  });
+
+  it("emits by: 'local' for commits from this meta instance and by: 'sync' for external commits", async () => {
+    const { dataDir, connection } = await setup();
+    const peerClient = await peer(dataDir);
+    const testNs = 'ws-meta-local-vs-sync';
+    const metaA = createNativeWorkspaceMeta(connection.client, testNs, notCommitted);
+    const metaB = createNativeWorkspaceMeta(peerClient, testNs, notCommitted);
+    cleanups.push(
+      () => metaA.close(),
+      () => metaB.close()
+    );
+
+    const recordChanges = async (meta: typeof metaA) => {
+      type MetaUpdate = Parameters<Parameters<typeof meta.open>[0]>[0];
+      type ChangeUpdate = Extract<MetaUpdate, { kind: 'changes' }>;
+      const log: ChangeUpdate[] = [];
+      const waiters: Array<(u: ChangeUpdate) => void> = [];
+      await meta.open((update) => {
+        if (update.kind !== 'changes') return;
+        log.push(update);
+        for (const waiter of [...waiters]) waiter(update);
+      });
+      return {
+        log,
+        waitFor: (match: (u: ChangeUpdate) => boolean) => {
+          const existing = log.find(match);
+          if (existing) return Promise.resolve(existing);
+          return new Promise<ChangeUpdate>((resolve) => {
+            const check = (u: ChangeUpdate) => {
+              if (!match(u)) return;
+              const idx = waiters.indexOf(check);
+              if (idx >= 0) waiters.splice(idx, 1);
+              resolve(u);
+            };
+            waiters.push(check);
+          });
+        },
+      };
+    };
+
+    const a = await recordChanges(metaA);
+    const b = await recordChanges(metaB);
+
+    const bSeesLocalDoc = b.waitFor((u) =>
+      u.changes.docs.some((doc) => doc.docId === 'session-local')
+    );
+    await metaA.commit({ kind: 'upsert-doc', docId: 'session-local', patch: { title: 'local' } });
+    expect(a.log.find((u) => u.changes.docs.some((d) => d.docId === 'session-local'))?.by).toBe(
+      'local'
+    );
+    expect((await bSeesLocalDoc).by).toBe('sync');
+
+    const bSeesLocalFlock = b.waitFor((u) =>
+      u.changes.flockDocs.some((doc) => doc.flockDocId === 'ws:wf:local-flock')
+    );
+    await metaA.commit({ kind: 'ensure-flock', flockDocId: 'ws:wf:local-flock' });
+    expect(
+      a.log.find((u) => u.changes.flockDocs.some((d) => d.flockDocId === 'ws:wf:local-flock'))?.by
+    ).toBe('local');
+    expect((await bSeesLocalFlock).by).toBe('sync');
+
+    const aSeesRemoteDoc = a.waitFor((u) =>
+      u.changes.docs.some((doc) => doc.docId === 'session-remote')
+    );
+    await metaB.commit({
+      kind: 'upsert-doc',
+      docId: 'session-remote',
+      patch: { title: 'remote' },
+    });
+    expect(b.log.find((u) => u.changes.docs.some((d) => d.docId === 'session-remote'))?.by).toBe(
+      'local'
+    );
+    expect((await aSeesRemoteDoc).by).toBe('sync');
+
+    const batchSpy = vi
+      .spyOn(connection.client, 'flockBatchConditional')
+      .mockRejectedValueOnce(new Error('rpc failed'));
+    try {
+      await expect(
+        metaA.commit({ kind: 'upsert-doc', docId: 'session-fail', patch: { title: 'fail' } })
+      ).rejects.toThrow('rpc failed');
+    } finally {
+      batchSpy.mockRestore();
+    }
+
+    const aSeesFailDoc = a.waitFor((u) =>
+      u.changes.docs.some((doc) => doc.docId === 'session-fail')
+    );
+    await metaB.commit({
+      kind: 'upsert-doc',
+      docId: 'session-fail',
+      patch: { title: 'from-peer' },
+    });
+    expect((await aSeesFailDoc).by).toBe('sync');
   });
 });
 

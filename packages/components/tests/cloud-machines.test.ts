@@ -25,7 +25,10 @@ import {
   buildMobileProjectMachines,
   canMachineRunScheduledMessages,
   canMachineRunSchedules,
+  canManageCloudMachinePower,
+  canSleepCloudMachineDisplayState,
   canUserRunScheduleOnMachine,
+  canWakeCloudMachineDisplayState,
   createCloudMachineProvisionTrackerState,
   detectCloudMachineProvisionTransitions,
   formatCloudMachineDisplayStateLabel,
@@ -57,6 +60,7 @@ import {
   CLOUD_MACHINE_WAKE_COOLDOWN_MS,
   CLOUD_MACHINE_WAKE_TIMEOUT_MS,
   createCloudMachineWakeCoordinator,
+  prepareCloudMachineForRequest,
 } from '../src/hooks/use-ensure-cloud-machine-awake';
 import { resolveSessionStatusStripState } from '../src/components/sessions/session-status-strip';
 
@@ -749,6 +753,126 @@ describe('Home branch RPC real heartbeat gating', () => {
   });
 });
 
+describe('prepareCloudMachineForRequest', () => {
+  afterEach(() => {
+    vi.useRealTimers();
+  });
+
+  const cloudId = 'cloud-request-1' as MachineId;
+  const heartbeat = (store: ReturnType<typeof createStore>) =>
+    store.set(setLodyPresenceStatesAtom, {
+      [getLodyMachinePresenceKey(cloudId, 'inst-request-1' as LodyPresenceInstanceId)]: {
+        kind: 'machine',
+        machineId: cloudId,
+        instanceId: 'inst-request-1' as LodyPresenceInstanceId,
+        updatedAt: getServerNow(),
+      },
+    });
+  const asleep = makeCloudMachine({
+    lodyMachineId: cloudId,
+    lifecycleState: 'ready',
+    powerState: 'asleep',
+  });
+
+  it('wakes a sleeping cloud machine and waits for its heartbeat before the request', async () => {
+    vi.useFakeTimers();
+    const store = createStore();
+    store.set(setLodyPresenceStatesAtom, {});
+    let settled: unknown;
+    const events: string[] = [];
+    const pending = prepareCloudMachineForRequest({
+      store,
+      machineId: cloudId,
+      cloudAccountAvailable: true,
+      cloudMachine: asleep,
+      wake: async () => {
+        events.push('wake');
+      },
+      // The caller can tell the user before the wait starts.
+      onWaking: () => events.push('waking'),
+    }).then((result) => (settled = result));
+    expect(events).toEqual(['waking', 'wake']);
+    await vi.advanceTimersByTimeAsync(10_000);
+    // Awake is not enough: the daemon has not recreated its RPC request stream yet.
+    expect(settled).toBeUndefined();
+    heartbeat(store);
+    await expect(pending).resolves.toEqual({ ok: true });
+  });
+
+  it('reports a failed wake instead of sending to a sleeping machine', async () => {
+    const store = createStore();
+    store.set(setLodyPresenceStatesAtom, {});
+    await expect(
+      prepareCloudMachineForRequest({
+        store,
+        machineId: cloudId,
+        cloudAccountAvailable: true,
+        cloudMachine: asleep,
+        wake: async () => {
+          throw new Error('wake refused');
+        },
+      })
+    ).resolves.toEqual({ ok: false, reason: 'wake_failed' });
+  });
+
+  it('gives up when the machine never comes online', async () => {
+    vi.useFakeTimers();
+    const store = createStore();
+    store.set(setLodyPresenceStatesAtom, {});
+    const pending = prepareCloudMachineForRequest({
+      store,
+      machineId: cloudId,
+      cloudAccountAvailable: true,
+      cloudMachine: asleep,
+      wake: async () => {},
+      timeoutMs: 5_000,
+    });
+    await vi.advanceTimersByTimeAsync(5_000);
+    await expect(pending).resolves.toEqual({ ok: false, reason: 'wake_timeout' });
+  });
+
+  it('sends straight away to an online machine or a machine it cannot wake', async () => {
+    const store = createStore();
+    const neverWake = async () => {
+      throw new Error('must not wake');
+    };
+    store.set(setLodyPresenceStatesAtom, {});
+    // Not a cloud machine: the request reports its own availability.
+    await expect(
+      prepareCloudMachineForRequest({
+        store,
+        machineId: cloudId,
+        cloudAccountAvailable: true,
+        cloudMachine: undefined,
+        wake: neverWake,
+      })
+    ).resolves.toEqual({ ok: true });
+    // Local-only builds have no cloud account to wake with.
+    await expect(
+      prepareCloudMachineForRequest({
+        store,
+        machineId: cloudId,
+        cloudAccountAvailable: false,
+        cloudMachine: asleep,
+        wake: neverWake,
+      })
+    ).resolves.toEqual({ ok: true });
+    heartbeat(store);
+    await expect(
+      prepareCloudMachineForRequest({
+        store,
+        machineId: cloudId,
+        cloudAccountAvailable: true,
+        cloudMachine: asleep,
+        wake: neverWake,
+        onWaking: () => {
+          throw new Error('an online machine is not woken');
+        },
+      })
+    ).resolves.toEqual({ ok: true });
+  });
+});
+
 describe('resolveCloudMachineDisplayState and status strip sleeping state', () => {
   it('resolves error, updating_spec, waking, stopping, asleep, and awake distinctly', () => {
     expect(
@@ -768,7 +892,7 @@ describe('resolveCloudMachineDisplayState and status strip sleeping state', () =
     expect(
       resolveCloudMachineDisplayState({
         cloudMachine: { lifecycleState: 'ready', powerState: 'asleep' },
-        isRealOnline: true,
+        isRealOnline: false,
         isWaking: true,
       })
     ).toBe('waking');
@@ -807,6 +931,32 @@ describe('resolveCloudMachineDisplayState and status strip sleeping state', () =
         isWaking: false,
       })
     ).toBe('awake');
+  });
+
+  it('shows a machine whose daemon heartbeat is live as awake even when a wake is still recorded', () => {
+    // The backend may leave `powerState: 'waking'` behind when Tonbo finishes waking
+    // after its bounded wait; a live daemon heartbeat is stronger evidence.
+    expect(
+      resolveCloudMachineDisplayState({
+        cloudMachine: { lifecycleState: 'ready', powerState: 'waking' },
+        isRealOnline: true,
+        isWaking: false,
+      })
+    ).toBe('awake');
+    expect(
+      resolveCloudMachineDisplayState({
+        cloudMachine: { lifecycleState: 'ready', powerState: 'waking' },
+        isRealOnline: true,
+        isWaking: true,
+      })
+    ).toBe('awake');
+    expect(
+      resolveCloudMachineDisplayState({
+        cloudMachine: { lifecycleState: 'ready', powerState: 'waking' },
+        isRealOnline: false,
+        isWaking: false,
+      })
+    ).toBe('waking');
   });
 
   it('allows ready hosted cloud machines for schedules in standard workspaces only', () => {
@@ -1487,5 +1637,24 @@ describe('cloud machine provisioning lifecycle, decoding, error mapping, notific
       cloud: expect.objectContaining({ displayState: 'awake', provisionStage: null }),
     });
     expect(afterReady[1]?.disabled).toBeUndefined();
+  });
+
+  it('gates cloud machine wake, sleep, and admin power permissions across display and lifecycle states', () => {
+    expect(canWakeCloudMachineDisplayState('asleep', 'ready')).toBe(true);
+    expect(canWakeCloudMachineDisplayState('stopping', 'ready')).toBe(true);
+    expect(canWakeCloudMachineDisplayState('awake', 'ready')).toBe(false);
+    expect(canWakeCloudMachineDisplayState('waking', 'ready')).toBe(false);
+    expect(canWakeCloudMachineDisplayState('asleep', 'provisioning')).toBe(false);
+
+    expect(canSleepCloudMachineDisplayState('awake', 'ready')).toBe(true);
+    expect(canSleepCloudMachineDisplayState('waking', 'ready')).toBe(true);
+    expect(canSleepCloudMachineDisplayState('asleep', 'ready')).toBe(false);
+    expect(canSleepCloudMachineDisplayState('stopping', 'ready')).toBe(false);
+    expect(canSleepCloudMachineDisplayState('awake', 'updating_spec')).toBe(false);
+
+    expect(canManageCloudMachinePower('owner')).toBe(true);
+    expect(canManageCloudMachinePower('admin')).toBe(true);
+    expect(canManageCloudMachinePower('member')).toBe(false);
+    expect(canManageCloudMachinePower(null)).toBe(false);
   });
 });

@@ -166,20 +166,32 @@ describe('Agents kept by their machine', () => {
   });
 
   it('edits from what the machine holds and keeps the keys that were not replaced', async () => {
-    await store.set(cmdCreateAgentConfigAtom, agent({ env: { API_KEY: SECRET, OTHER: 'x' } }));
+    await store.set(
+      cmdCreateAgentConfigAtom,
+      agent({
+        env: {
+          API_KEY: SECRET,
+          ANTHROPIC_BASE_URL: 'http://127.0.0.1:3425',
+          OTHER: 'x',
+        },
+      })
+    );
     const [shown] = store.get(getAllAgentConfigAtom);
     const { config, edit } = await loadMachineAgentForEdit(runtime, shown!);
     expect(config.customAcp).toEqual({ command: 'node', args: ['server.js'] });
     expect(config.env).toEqual({});
-    expect(edit.keepEnv).toEqual(['API_KEY', 'OTHER']);
+    expect(edit.keepEnv).toEqual(['API_KEY', 'ANTHROPIC_BASE_URL', 'OTHER']);
     const revision = await store.set(cmdSubmitAgentConfigAtom, {
       config: { ...config, name: 'Renamed', env: { ADDED: 'new' } },
       isNew: false,
-      edit: { ...edit, keepEnv: ['API_KEY'] },
+      edit: { ...edit, keepEnv: ['API_KEY', 'ANTHROPIC_BASE_URL'] },
     });
     expect(revision).toBe(2);
-    expect(stored()).toMatchObject({ name: 'Renamed', env: { API_KEY: SECRET, ADDED: 'new' } });
-    expect(Object.keys(stored()!.env).sort()).toEqual(['ADDED', 'API_KEY']);
+    expect(stored()).toMatchObject({
+      name: 'Renamed',
+      env: { API_KEY: SECRET, ANTHROPIC_BASE_URL: 'http://127.0.0.1:3425', ADDED: 'new' },
+    });
+    expect(Object.keys(stored()!.env).sort()).toEqual(['ADDED', 'ANTHROPIC_BASE_URL', 'API_KEY']);
   });
 
   it('refuses an edit that another device overtook', async () => {

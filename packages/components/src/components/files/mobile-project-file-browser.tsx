@@ -48,6 +48,7 @@ import { useMobileBackHandler } from '@/hooks/use-mobile-back-handler';
 import { isNativeAppShell } from '@/lib/native-platform';
 import type { FileWorkspaceProvider, FileWorkspaceSnapshot } from '@/lib/file-workspace-provider';
 import { getImageMimeTypeForPath, isSvgPath } from '@/lib/image-file-preview';
+import { getSessionFileErrorPresentation } from '@/components/sessions/session-file-error-state';
 import { getMediaMimeTypeForPath } from '@/lib/video-file-preview';
 import {
   getSessionFileLanguageId,
@@ -378,6 +379,7 @@ function FilesBreadcrumb({
   readonly onNavigateRoot: () => void;
   readonly onNavigateSegment: (index: number) => void;
 }) {
+  const { t } = useTranslation();
   const scrollRef = useRef<HTMLDivElement>(null);
   const [overflowing, setOverflowing] = useState(false);
   useEffect(() => {
@@ -394,7 +396,7 @@ function FilesBreadcrumb({
       <button
         type="button"
         onClick={onNavigateRoot}
-        aria-label="Root"
+        aria-label={t('sessions.codeSession.files.rootCrumb', 'Root')}
         {...stylex.props(styles.rootCrumb)}
       >
         <Home {...stylex.props(styles.smallIcon)} aria-hidden="true" />
@@ -572,6 +574,8 @@ function MobileDirectoryList({
     );
   }
 
+  const paging = provider.getDirectoryPagingState?.(path) ?? null;
+
   return (
     <div
       className={cn(stylex.props(styles.directoryScroller).className, bottomClearanceClassName)}
@@ -583,6 +587,26 @@ function MobileDirectoryList({
           <FileRow item={item} onOpenDir={onOpenDir} onOpenFile={onOpenFile} />
         </Fragment>
       ))}
+      {paging?.hasMore ? (
+        <div {...stylex.props(styles.pagingFooter)}>
+          <Button
+            type="button"
+            variant="secondary"
+            size="small"
+            disabled={paging.loadingMore}
+            onClick={() => void provider.loadMoreDirectory?.(path)}
+          >
+            {paging.loadingMore
+              ? t('common.loading', 'Loading…')
+              : t('localProjects.add.loadMore', 'Load more')}
+          </Button>
+        </div>
+      ) : null}
+      {paging?.coverage === 'limited' ? (
+        <div {...stylex.props(styles.pagingNote)}>
+          {t('sessions.worktree.files.truncated', 'Session file list was truncated.')}
+        </div>
+      ) : null}
     </div>
   );
 }
@@ -654,7 +678,7 @@ function MobileFilePreview({
           setContent({
             status: 'error',
             path,
-            message: result.message ?? t('workspace.projects.fileUnavailable', 'File unavailable'),
+            message: getSessionFileErrorPresentation(result.message ?? '', result.reason, t).title,
           });
           return;
         }
@@ -1099,4 +1123,16 @@ const styles = stylex.create({
   statusIcon: { width: themeSpace[6], height: themeSpace[6] },
   statusTitle: { fontSize: '0.95rem' },
   statusDescription: { fontSize: '0.8125rem', color: themeColors.mutedForeground },
+  pagingFooter: {
+    display: 'flex',
+    justifyContent: 'center',
+    padding: themeSpace[3],
+  },
+  pagingNote: {
+    paddingInline: themeSpace[4],
+    paddingBottom: themeSpace[3],
+    textAlign: 'center',
+    fontSize: '0.75rem',
+    color: themeColors.mutedForeground,
+  },
 });

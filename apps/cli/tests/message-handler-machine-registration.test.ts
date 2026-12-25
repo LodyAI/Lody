@@ -253,8 +253,8 @@ describe('MessageHandler machine registration', () => {
         magpieCodexSkills: 1,
         dshProviderIsolation: 1,
         terminalNotifications: 1,
-        memoryProviders: 4,
-        gitHostControl: 2,
+        memoryProviders: 5,
+        gitHostControl: 4,
         sessionHistory: 5,
         sessionHistoryIncremental: 2,
         sessionHistoryInspection: 2,
@@ -279,6 +279,7 @@ describe('MessageHandler machine registration', () => {
               e2eeSessionFork: 1,
               e2eeSessionEditAndResend: 1,
               e2eeRemoteControl: 1,
+              e2eePrivateSessions: 1,
               e2eeRoostStreams: 1,
             }
           : {}),
@@ -305,7 +306,7 @@ describe('MessageHandler machine registration', () => {
         antigravitySkipPermissions: 1,
         subagentCancellation: 1,
         subagentEvents: 1,
-        schedules: 4,
+        schedules: 5,
         managedCloudSchedules: 1,
         sessionAutomations: 1,
         preparedSessionInput: 1,
@@ -316,6 +317,7 @@ describe('MessageHandler machine registration', () => {
         sessionDirectoryListing: 1,
         bugReportClientLog: 1,
         sessionLiveActivity: 1,
+        botSessions: 1,
         sessionTitleRegeneration: 1,
         sessionAgentSwitch: 1,
         localProjectFileSearch: 1,
@@ -327,58 +329,85 @@ describe('MessageHandler machine registration', () => {
     }
   );
 
-  it('contains backend access registration failures after remote services activate', async () => {
-    const registerMachineAccess = vi.fn(async () => {
-      throw new Error('registration unavailable');
-    });
-    const machineId = 'machine-retry' as MachineId;
-    const workspaceDocument = {
-      sessions: new Map<SessionId, unknown>(),
-      restoreMachineDocument: vi.fn(async () => {}),
-      watchMachineDocumentExistence: vi.fn(() => {}),
-      registerMachine: vi.fn(async () => {}),
-      repo: {
-        watch: vi.fn(() => ({ unsubscribe: vi.fn() })),
-        getDocMeta: vi.fn(async () => undefined),
-      },
-    };
-    const sessionManager = {
-      on: vi.fn(),
-      setRequestPermissionHandler: vi.fn(),
-      getSession: vi.fn(),
-      finishSession: vi.fn(),
-      cleanUp: vi.fn(async () => {}),
-      setSessionError: vi.fn(),
-      terminateSession: vi.fn(),
-      hasSession: vi.fn(),
-      initialize: vi.fn(),
-      createSession: vi.fn(),
-      releaseGitHubRepoOwner: vi.fn(),
-    };
-    const handler = new MessageHandler(
-      sessionManager as unknown as SessionManager,
-      workspaceDocument as unknown as LoroDocumentManager,
-      createSilentLogger(),
-      {
-        token: 'token',
-        workspaceId: 'workspace-1' as WorkspaceId,
-        userId: 'user-1',
-        machineId,
-        machineName: 'machine-name',
-        cliVersion: '1.2.3',
-        cloudPort: createTestCloudPort({
-          access: { registerMachineAccess },
-        }),
-      }
-    );
+  it('retries transient backend access registration failures and stops retrying when paused or cleaned up', async () => {
+    vi.useFakeTimers();
+    try {
+      let attempt = 0;
+      const registerMachineAccess = vi.fn(async () => {
+        attempt += 1;
+        if (attempt < 3) {
+          throw new Error(`registration unavailable #${attempt}`);
+        }
+      });
+      const machineId = 'machine-retry' as MachineId;
+      const workspaceDocument = {
+        sessions: new Map<SessionId, unknown>(),
+        restoreMachineDocument: vi.fn(async () => {}),
+        watchMachineDocumentExistence: vi.fn(() => {}),
+        registerMachine: vi.fn(async () => {}),
+        repo: {
+          watch: vi.fn(() => ({ unsubscribe: vi.fn() })),
+          getDocMeta: vi.fn(async () => ({ meta: { id: machineId } })),
+        },
+      };
+      const sessionManager = {
+        on: vi.fn(),
+        setRequestPermissionHandler: vi.fn(),
+        getSession: vi.fn(),
+        finishSession: vi.fn(),
+        cleanUp: vi.fn(async () => {}),
+        setSessionError: vi.fn(),
+        terminateSession: vi.fn(),
+        hasSession: vi.fn(),
+        initialize: vi.fn(),
+        createSession: vi.fn(),
+        releaseGitHubRepoOwner: vi.fn(),
+      };
+      const handler = new MessageHandler(
+        sessionManager as unknown as SessionManager,
+        workspaceDocument as unknown as LoroDocumentManager,
+        createSilentLogger(),
+        {
+          token: 'token',
+          workspaceId: 'workspace-1' as WorkspaceId,
+          userId: 'user-1',
+          machineId,
+          machineName: 'machine-name',
+          cliVersion: '1.2.3',
+          cloudPort: createTestCloudPort({
+            access: { registerMachineAccess },
+          }),
+        }
+      );
 
-    await expect(handler.registerMachine()).resolves.toBeUndefined();
-    expect(registerMachineAccess).not.toHaveBeenCalled();
+      await expect(handler.registerMachine()).resolves.toBeUndefined();
+      expect(registerMachineAccess).not.toHaveBeenCalled();
 
-    await expect(handler.activateRemoteServices()).resolves.toBeUndefined();
-    expect(registerMachineAccess).toHaveBeenCalledTimes(1);
+      // First failure schedules a 2s backoff retry without rejecting activateRemoteServices.
+      await expect(handler.activateRemoteServices()).resolves.toBeUndefined();
+      expect(attempt).toBe(1);
 
-    await handler.cleanup();
+      // Pausing cancels the pending retry (e.g. remote bridge detached or revoked).
+      handler.pauseMachineAccessRegistration();
+      await vi.advanceTimersByTimeAsync(10_000);
+      expect(attempt).toBe(1);
+
+      // Re-activating resumes registration immediately, fails once more, then succeeds after backoff.
+      await expect(handler.activateRemoteServices()).resolves.toBeUndefined();
+      expect(attempt).toBe(2);
+
+      await vi.advanceTimersByTimeAsync(2_000);
+      expect(attempt).toBe(3);
+
+      // Once registered within TTL, further time progression or reconnect does not re-register.
+      await vi.advanceTimersByTimeAsync(60_000);
+      await handler.ensureMachineRegistered();
+      expect(attempt).toBe(3);
+
+      await handler.cleanup();
+    } finally {
+      vi.useRealTimers();
+    }
   });
 
   it('publishes hostType from LODY_MACHINE_HOST_TYPE on registerMachine and ensureMachineRegistered', async () => {

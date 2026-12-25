@@ -4,10 +4,15 @@ import type {
   SessionPullRequestCiState,
   SessionPullRequestMergeState,
 } from '@lody/shared';
-import type { PrObservation } from '@/lib/pr-poller/pr-poll-provider';
+import type { PrMergeQueueFailure, PrObservation } from '@/lib/pr-poller/pr-poll-provider';
 import { AutomationLedger, automationIdentity } from '../storage/ledger';
 
+export type { PrMergeQueueFailure };
+
 export type PullRequestCheckStatus = 'passed' | 'failed' | 'pending' | 'none';
+export type PullRequestCheckOutcome =
+  | { checks: 'passed' | 'pending' | 'none'; mergeQueueFailure?: undefined }
+  | { checks: 'failed'; mergeQueueFailure?: PrMergeQueueFailure };
 export type PullRequestMergeability =
   | 'clean'
   | 'conflicts'
@@ -25,11 +30,10 @@ export type NormalizedPullRequestObservation = {
   headSha?: string;
   branch?: string;
   headRepository?: string;
-  checks: PullRequestCheckStatus;
   mergeability: PullRequestMergeability;
   observedAt: number;
   providerUpdatedAt?: number;
-};
+} & PullRequestCheckOutcome;
 
 export const pullRequestCheckpointId = (sessionId: string, url: string) =>
   automationIdentity('github.pr', sessionId, url);
@@ -58,6 +62,7 @@ export function mapGitHubCiState(
 export function mapGitHubMergeState(
   mergeState: SessionPullRequestMergeState | null | undefined
 ): PullRequestMergeability {
+  if (mergeState === 'q') return 'queued';
   if (mergeState === 'c' || mergeState === 'u') return 'clean';
   if (mergeState === 'd') return 'conflicts';
   if (mergeState === 'h') return 'behind';
@@ -89,10 +94,13 @@ export function observeNormalizedPullRequest(
   const updatedKey = extra?.updatedAtRaw ?? String(providerUpdatedAt);
   const repoFullName = observation.repoFullName ?? observation.url;
   const prNumber = observation.number ?? 0;
+  const mqFailureKey = observation.mergeQueueFailure
+    ? `mqfail:${observation.mergeQueueFailure.commitSha ?? ''}`
+    : '';
   ledger.observe(
     checkpointId,
     {
-      revision: `${updatedKey}:${observation.status}:${observation.headSha ?? ''}:${observation.checks}:${observation.mergeability}`,
+      revision: `${updatedKey}:${observation.status}:${observation.headSha ?? ''}:${observation.checks}:${observation.mergeability}${mqFailureKey ? `:${mqFailureKey}` : ''}`,
       observedAt: observation.observedAt,
       data: {
         provider: observation.provider,
@@ -106,6 +114,9 @@ export function observeNormalizedPullRequest(
         headRepository: observation.headRepository ?? null,
         checks: observation.checks,
         mergeability: observation.mergeability,
+        ...(observation.mergeQueueFailure
+          ? { mergeQueueFailure: observation.mergeQueueFailure }
+          : {}),
         ...(extra?.ciState !== undefined ? { ciState: extra.ciState } : {}),
         ...(extra?.mergeState !== undefined ? { mergeState: extra.mergeState } : {}),
       },
@@ -183,10 +194,15 @@ export function observePullRequests(
           ...(observation.headSha ? { headSha: observation.headSha } : {}),
           branch: observation.headRefName,
           ...(observation.headRepository ? { headRepository: observation.headRepository } : {}),
-          checks: mapGitHubCiState(observation.ciState),
-          mergeability: observation.queuedForMerge
-            ? 'queued'
-            : mapGitHubMergeState(observation.mergeState),
+          ...(observation.mergeQueueFailure
+            ? { checks: 'failed' as const, mergeQueueFailure: observation.mergeQueueFailure }
+            : { checks: mapGitHubCiState(observation.ciState) }),
+          mergeability:
+            observation.mergeState === 'd'
+              ? 'conflicts'
+              : observation.queuedForMerge
+                ? 'queued'
+                : mapGitHubMergeState(observation.mergeState),
           observedAt: now,
           providerUpdatedAt,
         },

@@ -1,0 +1,1381 @@
+use super::{LoroSessionRunner, OfferAuthority};
+use crate::kernel_action_exec::execute_or_classify_loro_action;
+use crate::kernel_action_exec::{LoroActionStep, SessionSlot};
+use lody_app::SessionSteerRpcOutcome;
+use lody_kernel::{
+    FrozenTurnInvocation, KernelEvent, SessionPhase, SteerOutcome, TurnSourceKind,
+    turn_id_matches_target,
+};
+use lody_ports::{
+    DataPlaneRoom, LoroMetaSessionInfo, LoroPendingUserTurn, PortError, PortErrorKind, PortResult,
+    SteerVerdict, WorkspaceId,
+};
+use lody_telemetry::ResultObserveExt as _;
+use serde_json::{Map, Value, json};
+use std::collections::{BTreeMap, BTreeSet};
+use std::sync::Arc;
+use tokio::sync::Mutex as AsyncMutex;
+
+enum SlotSteerSnapshot {
+    IdleOrAbsent,
+    Preparing {
+        turn_id: String,
+        assistant_id: Option<String>,
+    },
+    Running {
+        turn_id: String,
+        assistant_id: Option<String>,
+        cancelling: bool,
+        interrupt_cancel: bool,
+        warm_alive: bool,
+    },
+}
+
+enum RoostHistorySteerState {
+    AwaitingHistory,
+    PendingApply { updated_entry: Value },
+    AlreadyPending,
+    DeliveryUnknown,
+    AlreadySettled,
+}
+
+impl LoroSessionRunner {
+    pub(crate) async fn steer_session(
+        &self,
+        workspace_id: &WorkspaceId,
+        session_id: &str,
+        invocation: FrozenTurnInvocation,
+    ) -> PortResult<SteerVerdict> {
+        self.steer_session_targeted(workspace_id, session_id, invocation, None)
+            .await
+    }
+    async fn steer_session_targeted(
+        &self,
+        workspace_id: &WorkspaceId,
+        session_id: &str,
+        invocation: FrozenTurnInvocation,
+        expected: Option<&str>,
+    ) -> PortResult<SteerVerdict> {
+        let targets = self.existing_targets(workspace_id, session_id);
+        let Some((_, slot)) = targets.into_iter().next() else {
+            return Err(PortError::new(
+                PortErrorKind::NotFound,
+                "session not active",
+            ));
+        };
+        let (actions, port) = {
+            let mut guard = slot.lock();
+            // Session state may change while the peer obtains and verifies its proof.
+            // Test the active turn and reserve the steer in the same critical section.
+            if let Some(expected) = expected {
+                let SessionPhase::Running(running) = &guard.state.phase else {
+                    return Ok(SteerVerdict::NotApplied);
+                };
+                if !expected_turn_matches_active(
+                    Some(expected),
+                    &running.invocation.turn_id,
+                    guard.active_assistant_id.as_deref(),
+                ) {
+                    return Ok(SteerVerdict::NotApplied);
+                }
+            }
+            let port = guard.warm.as_ref().map(|w| Arc::clone(&w.port));
+            let actions = self.step_locked(
+                &mut guard,
+                session_id,
+                KernelEvent::RequestSteer { invocation },
+                "request_steer",
+            );
+            (actions, port)
+        };
+        let is_roost = slot.lock().is_roost;
+        let sink = self.history_sink_for(workspace_id, session_id, is_roost);
+        let mut verdict = SteerVerdict::NotApplied;
+        for action in actions {
+            match execute_or_classify_loro_action(&sink, &self.deps.clock, None, false, action)
+                .await
+            {
+                LoroActionStep::SteerRejected { reason } => {
+                    let kind = match reason {
+                        "session_not_running" | "session_cancelling" => PortErrorKind::NotFound,
+                        _ => PortErrorKind::Conflict,
+                    };
+                    return Err(PortError::new(kind, reason));
+                }
+                LoroActionStep::SendAgentSteer {
+                    generation,
+                    steer_turn_id,
+                    prompt_text,
+                } => {
+                    let res = match &port {
+                        Some(p) => {
+                            if is_roost {
+                                self.record_roost_steer_attempt_started(
+                                    workspace_id,
+                                    session_id,
+                                    &steer_turn_id,
+                                )
+                                .await;
+                            }
+                            let p_clone = Arc::clone(p);
+                            let prompt = prompt_text.clone();
+                            let out = tokio::task::spawn_blocking(move || p_clone.steer(&prompt))
+                                .await
+                                .map_err(|e| {
+                                    PortError::new(PortErrorKind::Internal, e.to_string())
+                                })?;
+                            if is_roost && matches!(out, Ok(SteerVerdict::NotApplied)) {
+                                self.clear_dispatched_roost_steer_attempt(
+                                    workspace_id,
+                                    session_id,
+                                    &steer_turn_id,
+                                )
+                                .await;
+                            }
+                            out
+                        }
+                        None => Ok(SteerVerdict::NotApplied),
+                    };
+                    let (v, outcome) = match res {
+                        Ok(SteerVerdict::Applied) => (SteerVerdict::Applied, SteerOutcome::Applied),
+                        Ok(SteerVerdict::NotApplied) => {
+                            (SteerVerdict::NotApplied, SteerOutcome::NotApplied)
+                        }
+                        Ok(SteerVerdict::Unknown) | Err(_) => {
+                            (SteerVerdict::Unknown, SteerOutcome::Unknown)
+                        }
+                    };
+                    verdict = v;
+                    let steer_tid_for_release = steer_turn_id.clone();
+                    if outcome == SteerOutcome::Applied {
+                        slot.lock().absorbed_turn_ids.push(steer_turn_id.clone());
+                        drop(self.step_slot(
+                            &slot,
+                            session_id,
+                            KernelEvent::UserTurnBecameDurable {
+                                turn_id: steer_turn_id,
+                            },
+                            "steer_turn_durable",
+                        ));
+                    }
+                    drop(self.step_slot(
+                        &slot,
+                        session_id,
+                        KernelEvent::SteerVerdictReceived {
+                            generation,
+                            outcome,
+                        },
+                        "steer_verdict",
+                    ));
+                    if outcome == SteerOutcome::NotApplied {
+                        Self::release_rejected_steer_inbox_turn(&slot, &steer_tid_for_release);
+                    }
+                }
+                LoroActionStep::Done
+                | LoroActionStep::PrepareNewAgent { .. }
+                | LoroActionStep::ReuseWarmAgent { .. }
+                | LoroActionStep::RetireAgent { .. }
+                | LoroActionStep::DetachAgentBackgroundCleanup { .. }
+                | LoroActionStep::PublishRunningPresence { .. }
+                | LoroActionStep::StartAgentPrompt { .. }
+                | LoroActionStep::AppendAssistantOutput { .. }
+                | LoroActionStep::AppendAssistantThought { .. }
+                | LoroActionStep::PublishPermissionPrompt
+                | LoroActionStep::ForwardPermissionReply { .. }
+                | LoroActionStep::CancelPendingPermission { .. }
+                | LoroActionStep::InterruptAgent
+                | LoroActionStep::BeginSettling { .. }
+                | LoroActionStep::FinalizeTurn { .. } => {}
+            }
+        }
+        Ok(verdict)
+    }
+
+    pub(crate) async fn steer_session_rpc(
+        &self,
+        workspace_id: &WorkspaceId,
+        session_id: &str,
+        expected_turn_id: Option<&str>,
+        turn: LoroPendingUserTurn,
+        authority: &OfferAuthority,
+    ) -> PortResult<SessionSteerRpcOutcome> {
+        let (resolved_ws, meta) = self
+            .resolve_steer_workspace_and_meta(workspace_id, session_id)
+            .await?;
+        let is_roost = meta.as_ref().and_then(|m| m.history_backend.as_deref()) == Some("roost");
+        if !is_roost {
+            if let Some(ref meta_info) = meta
+                && (meta_info.is_archived
+                    || meta_info.is_deleted
+                    || meta_info.machine_id != self.deps.machine_id.0)
+            {
+                return Ok(steer_rpc_outcome(false, false, "no-active-turn", None));
+            }
+            let invocation = FrozenTurnInvocation {
+                turn_id: turn.turn_id,
+                requester_user_id: turn.user_id.unwrap_or_else(|| "local-host".to_string()),
+                prompt_text: turn.prompt,
+                source: TurnSourceKind::Human,
+                adapter_id: "default".to_string(),
+                mcp_selection_digest: "default".to_string(),
+                signed_intent_verified: *authority != OfferAuthority::Unverified,
+                from_inbox: false,
+            };
+            return SessionSteerRpcOutcome::from_unowned_verdict_result(
+                self.steer_session_targeted(&resolved_ws, session_id, invocation, expected_turn_id)
+                    .await,
+            );
+        }
+
+        let Some(meta_info) = meta else {
+            return Ok(steer_rpc_outcome(false, false, "no-active-turn", None));
+        };
+        if meta_info.is_archived
+            || meta_info.is_deleted
+            || meta_info.machine_id != self.deps.machine_id.0
+        {
+            return Ok(steer_rpc_outcome(false, false, "no-active-turn", None));
+        }
+
+        let lock = self.steer_lock_for(&resolved_ws, session_id);
+        let _steer_guard = lock.lock().await;
+
+        let slot_snapshot = self.snapshot_slot_for_steer(&resolved_ws, session_id);
+        match slot_snapshot {
+            SlotSteerSnapshot::IdleOrAbsent => {
+                self.requeue_roost_undelivered_steer(
+                    &resolved_ws,
+                    session_id,
+                    expected_turn_id,
+                    &turn,
+                    "no-active-turn",
+                    authority,
+                )
+                .await
+            }
+            SlotSteerSnapshot::Preparing {
+                turn_id,
+                assistant_id,
+            } => {
+                let disposition = if expected_turn_matches_active(
+                    expected_turn_id,
+                    &turn_id,
+                    assistant_id.as_deref(),
+                ) {
+                    "no-active-turn"
+                } else {
+                    "stale-turn"
+                };
+                self.requeue_roost_undelivered_steer(
+                    &resolved_ws,
+                    session_id,
+                    expected_turn_id,
+                    &turn,
+                    disposition,
+                    authority,
+                )
+                .await
+            }
+            SlotSteerSnapshot::Running {
+                turn_id,
+                assistant_id,
+                cancelling,
+                interrupt_cancel,
+                warm_alive,
+            } => {
+                if turn_id == turn.turn_id {
+                    return self
+                        .inspect_roost_existing_steer_outcome(
+                            &resolved_ws,
+                            session_id,
+                            &turn.turn_id,
+                        )
+                        .await;
+                }
+                if !expected_turn_matches_active(
+                    expected_turn_id,
+                    &turn_id,
+                    assistant_id.as_deref(),
+                ) {
+                    return self
+                        .requeue_roost_undelivered_steer(
+                            &resolved_ws,
+                            session_id,
+                            expected_turn_id,
+                            &turn,
+                            "stale-turn",
+                            authority,
+                        )
+                        .await;
+                }
+                if cancelling {
+                    if !interrupt_cancel {
+                        return self
+                            .preserve_roost_canceled_steer(
+                                &resolved_ws,
+                                session_id,
+                                expected_turn_id,
+                                &turn.turn_id,
+                            )
+                            .await;
+                    }
+                    return self
+                        .requeue_roost_undelivered_steer(
+                            &resolved_ws,
+                            session_id,
+                            expected_turn_id,
+                            &turn,
+                            "no-active-turn",
+                            authority,
+                        )
+                        .await;
+                }
+                if !warm_alive {
+                    return self
+                        .requeue_roost_undelivered_steer(
+                            &resolved_ws,
+                            session_id,
+                            expected_turn_id,
+                            &turn,
+                            "no-active-turn",
+                            authority,
+                        )
+                        .await;
+                }
+
+                if let Some(existing_outcome) = self
+                    .check_roost_steer_already_decided(
+                        &resolved_ws,
+                        session_id,
+                        &turn.turn_id,
+                        "no-active-turn",
+                    )
+                    .await?
+                {
+                    return Ok(existing_outcome);
+                }
+
+                let invocation = FrozenTurnInvocation {
+                    turn_id: turn.turn_id.clone(),
+                    requester_user_id: turn
+                        .user_id
+                        .clone()
+                        .unwrap_or_else(|| "local-host".to_string()),
+                    prompt_text: turn.prompt.clone(),
+                    source: TurnSourceKind::Human,
+                    adapter_id: "default".to_string(),
+                    mcp_selection_digest: "default".to_string(),
+                    signed_intent_verified: *authority != OfferAuthority::Unverified,
+                    from_inbox: false,
+                };
+                match self
+                    .steer_session_targeted(&resolved_ws, session_id, invocation, expected_turn_id)
+                    .await
+                {
+                    Ok(SteerVerdict::Applied) => {
+                        self.record_roost_steer_applied(
+                            &resolved_ws,
+                            session_id,
+                            expected_turn_id,
+                            &turn.turn_id,
+                        )
+                        .await;
+                        Ok(steer_rpc_outcome(true, false, "applied", None))
+                    }
+                    Ok(SteerVerdict::NotApplied) => {
+                        self.requeue_roost_undelivered_steer(
+                            &resolved_ws,
+                            session_id,
+                            expected_turn_id,
+                            &turn,
+                            "no-active-turn",
+                            authority,
+                        )
+                        .await
+                    }
+                    Ok(SteerVerdict::Unknown) => {
+                        self.record_roost_steer_delivery_unknown(
+                            &resolved_ws,
+                            session_id,
+                            expected_turn_id,
+                            &turn.turn_id,
+                        )
+                        .await;
+                        Ok(steer_rpc_outcome(false, true, "delivery-unknown", None))
+                    }
+                    Err(err) if err.kind == PortErrorKind::NotFound => {
+                        self.requeue_roost_undelivered_steer(
+                            &resolved_ws,
+                            session_id,
+                            expected_turn_id,
+                            &turn,
+                            "no-active-turn",
+                            authority,
+                        )
+                        .await
+                    }
+                    Err(err) if err.kind == PortErrorKind::Conflict => {
+                        if matches!(
+                            err.message.as_str(),
+                            "session_not_running" | "session_cancelling"
+                        ) {
+                            self.requeue_roost_undelivered_steer(
+                                &resolved_ws,
+                                session_id,
+                                expected_turn_id,
+                                &turn,
+                                "no-active-turn",
+                                authority,
+                            )
+                            .await
+                        } else {
+                            Ok(steer_rpc_outcome(false, false, "busy", Some(err.message)))
+                        }
+                    }
+                    Err(err) => Err(err),
+                }
+            }
+        }
+    }
+
+    pub(super) async fn has_pending_roost_steer(
+        &self,
+        workspace_id: &WorkspaceId,
+        info: &LoroMetaSessionInfo,
+    ) -> bool {
+        if info.history_backend.as_deref() != Some("roost") {
+            return false;
+        }
+        let dp = Arc::clone(&self.data_plane);
+        let ws = workspace_id.clone();
+        let sid = info.session_id.clone();
+        tokio::task::spawn_blocking(move || dp.read_session_meta_fields_map(&ws, &sid))
+            .await
+            .ok()
+            .and_then(Result::ok)
+            .flatten()
+            .and_then(|fields| fields.get("steerTurnStatuses").cloned())
+            .and_then(|v| v.as_object().cloned())
+            .is_some_and(|statuses| statuses.values().any(|s| s.as_str() == Some("pending")))
+    }
+
+    /// Recovers an orphaned local pre-ACP `pending_apply` turn under the execution
+    /// steer lock without re-steering or modifying settled, active, or unknown turns.
+    pub(crate) async fn recover_local_pre_acp_steer(
+        &self,
+        workspace_id: &WorkspaceId,
+        session_id: &str,
+        turn: &LoroPendingUserTurn,
+    ) -> PortResult<()> {
+        let (resolved_ws, meta) = self
+            .resolve_steer_workspace_and_meta(workspace_id, session_id)
+            .await?;
+        let Some(meta_info) = meta else {
+            return Ok(());
+        };
+        if meta_info.history_backend.as_deref() != Some("roost")
+            || meta_info.is_archived
+            || meta_info.is_deleted
+            || meta_info.machine_id != self.deps.machine_id.0
+        {
+            return Ok(());
+        }
+        let lock = self.steer_lock_for(&resolved_ws, session_id);
+        let _steer_guard = lock.lock().await;
+        match self.snapshot_slot_for_steer(&resolved_ws, session_id) {
+            SlotSteerSnapshot::Preparing { turn_id, .. }
+            | SlotSteerSnapshot::Running { turn_id, .. }
+                if turn_id == turn.turn_id =>
+            {
+                return Ok(());
+            }
+            SlotSteerSnapshot::IdleOrAbsent
+            | SlotSteerSnapshot::Preparing { .. }
+            | SlotSteerSnapshot::Running { .. } => {}
+        }
+        let (fields, entries) = self
+            .read_roost_steer_meta_and_entries(&resolved_ws, session_id)
+            .await?;
+        let op_id = format!("steer:{}", turn.turn_id);
+        let ledger_decided = fields
+            .get("steerOperationLedger")
+            .and_then(|l| l.get(&op_id))
+            .filter(|op| op["phase"].as_str() != Some("prepared"));
+        if ledger_decided.is_some_and(|op| {
+            matches!(op["delivery"].as_str(), Some("applied" | "unknown"))
+                || op["cancellationPolicy"].as_str() == Some("preserve")
+        }) {
+            return Ok(());
+        }
+        match classify_roost_history_steer(&fields, &entries, &resolved_ws, &turn.turn_id) {
+            RoostHistorySteerState::PendingApply { .. }
+            | RoostHistorySteerState::AlreadyPending => {
+                let outcome = self
+                    .requeue_roost_undelivered_steer(
+                        &resolved_ws,
+                        session_id,
+                        None,
+                        turn,
+                        "no-active-turn",
+                        &OfferAuthority::Unverified,
+                    )
+                    .await?;
+                if outcome.disposition == "promotion-failed" {
+                    return Err(PortError::new(
+                        PortErrorKind::Unavailable,
+                        outcome
+                            .error
+                            .unwrap_or_else(|| "pending_apply promotion failed".to_string()),
+                    ));
+                }
+                if outcome.applied || outcome.disposition != "no-active-turn" {
+                    return Ok(());
+                }
+                let is_latest_user = entries
+                    .iter()
+                    .rev()
+                    .find(|e| e["role"] == "user")
+                    .and_then(|e| e["id"].as_str())
+                    == Some(turn.turn_id.as_str());
+                let latest_matches = fields.get("latestUserMsgId").and_then(Value::as_str)
+                    == Some(turn.turn_id.as_str());
+                if is_latest_user && !latest_matches {
+                    let now_ms = self.deps.clock.now_epoch_ms().as_i64();
+                    let mut meta_patch = BTreeMap::new();
+                    meta_patch.insert("latestUserMsgId".to_string(), json!(turn.turn_id));
+                    meta_patch.insert("lastMessageAt".to_string(), json!(now_ms));
+                    meta_patch.insert("lastActivityAt".to_string(), json!(now_ms));
+                    let dp = Arc::clone(&self.data_plane);
+                    let ws = resolved_ws.clone();
+                    let sid = session_id.to_string();
+                    tokio::task::spawn_blocking(move || {
+                        dp.update_loro_session_meta_fields(&ws, &sid, &meta_patch)
+                    })
+                    .await
+                    .map_err(|e| PortError::new(PortErrorKind::Internal, e.to_string()))??;
+                    self.notify_room(&resolved_ws.0, DataPlaneRoom::Meta);
+                }
+            }
+            RoostHistorySteerState::AwaitingHistory
+            | RoostHistorySteerState::DeliveryUnknown
+            | RoostHistorySteerState::AlreadySettled => {}
+        }
+        Ok(())
+    }
+
+    pub(crate) fn steer_lock_for(
+        &self,
+        workspace_id: &WorkspaceId,
+        session_id: &str,
+    ) -> Arc<AsyncMutex<()>> {
+        let mut guard = self.steer_locks.lock();
+        Arc::clone(
+            guard
+                .entry((workspace_id.0.clone(), session_id.to_string()))
+                .or_insert_with(|| Arc::new(AsyncMutex::new(()))),
+        )
+    }
+
+    pub(crate) async fn resolve_steer_workspace_and_meta(
+        &self,
+        workspace_id: &WorkspaceId,
+        session_id: &str,
+    ) -> PortResult<(WorkspaceId, Option<LoroMetaSessionInfo>)> {
+        let mut candidates: Vec<WorkspaceId> = Vec::new();
+        let mut seen = BTreeSet::new();
+        let mut push_ws = |ws: WorkspaceId| {
+            if !ws.0.is_empty() && ws.0 != "*" && seen.insert(ws.0.clone()) {
+                candidates.push(ws);
+            }
+        };
+        if workspace_id.0 != "*" && !workspace_id.0.is_empty() {
+            push_ws(workspace_id.clone());
+        } else {
+            for (ws, _) in self.existing_targets(workspace_id, session_id) {
+                push_ws(ws);
+            }
+            for ws_id in self.known_workspace_ids() {
+                push_ws(WorkspaceId(ws_id));
+            }
+            push_ws(WorkspaceId("local".to_string()));
+        }
+        let dp = Arc::clone(&self.data_plane);
+        let sid = session_id.to_string();
+        tokio::task::spawn_blocking(
+            move || -> PortResult<(WorkspaceId, Option<LoroMetaSessionInfo>)> {
+                for ws in &candidates {
+                    if let Some(meta) = dp.read_session_meta_entry(ws, &sid)? {
+                        return Ok((ws.clone(), Some(meta)));
+                    }
+                }
+                Ok((
+                    candidates
+                        .into_iter()
+                        .next()
+                        .unwrap_or_else(|| WorkspaceId("local".to_string())),
+                    None,
+                ))
+            },
+        )
+        .await
+        .map_err(|e| PortError::new(PortErrorKind::Internal, e.to_string()))?
+    }
+
+    fn snapshot_slot_for_steer(
+        &self,
+        workspace_id: &WorkspaceId,
+        session_id: &str,
+    ) -> SlotSteerSnapshot {
+        let Some((_, slot)) = self
+            .existing_targets(workspace_id, session_id)
+            .into_iter()
+            .next()
+        else {
+            return SlotSteerSnapshot::IdleOrAbsent;
+        };
+        let guard = slot.lock();
+        let assistant_id = guard.active_assistant_id.clone();
+        match &guard.state.phase {
+            SessionPhase::Preparing { invocation, .. } => SlotSteerSnapshot::Preparing {
+                turn_id: invocation.turn_id.clone(),
+                assistant_id,
+            },
+            SessionPhase::Running(running) => SlotSteerSnapshot::Running {
+                turn_id: running.invocation.turn_id.clone(),
+                assistant_id,
+                cancelling: running.cancelling,
+                interrupt_cancel: guard.interrupt_cancel,
+                warm_alive: guard
+                    .warm
+                    .as_ref()
+                    .is_some_and(|w| !w.exited.load(std::sync::atomic::Ordering::SeqCst)),
+            },
+            SessionPhase::Idle { .. } | SessionPhase::Settling { .. } | SessionPhase::Archived => {
+                SlotSteerSnapshot::IdleOrAbsent
+            }
+        }
+    }
+
+    async fn read_roost_steer_meta_and_entries(
+        &self,
+        workspace_id: &WorkspaceId,
+        session_id: &str,
+    ) -> PortResult<(Map<String, Value>, Vec<Value>)> {
+        let dp = Arc::clone(&self.data_plane);
+        let ws = workspace_id.clone();
+        let sid = session_id.to_string();
+        tokio::task::spawn_blocking(move || {
+            let fields = dp
+                .read_session_meta_fields_map(&ws, &sid)?
+                .unwrap_or_default();
+            let entries = dp.roost_read_raw_entries(&ws, &sid)?;
+            Ok((fields, entries))
+        })
+        .await
+        .map_err(|e| PortError::new(PortErrorKind::Internal, e.to_string()))?
+    }
+
+    async fn inspect_roost_existing_steer_outcome(
+        &self,
+        workspace_id: &WorkspaceId,
+        session_id: &str,
+        user_turn_id: &str,
+    ) -> PortResult<SessionSteerRpcOutcome> {
+        let (fields, entries) = self
+            .read_roost_steer_meta_and_entries(workspace_id, session_id)
+            .await?;
+        let op_id = format!("steer:{user_turn_id}");
+        if let Some(op) = fields
+            .get("steerOperationLedger")
+            .and_then(|l| l.get(&op_id))
+        {
+            if op["delivery"].as_str() == Some("applied") {
+                return Ok(steer_rpc_outcome(true, false, "applied", None));
+            }
+            if op["delivery"].as_str() == Some("unknown") {
+                return Ok(steer_rpc_outcome(false, true, "delivery-unknown", None));
+            }
+            if op["cancellationPolicy"].as_str() == Some("preserve") {
+                return Ok(steer_rpc_outcome(false, true, "stale-turn", None));
+            }
+            return Ok(steer_rpc_outcome(false, true, "no-active-turn", None));
+        }
+        let steered = entries
+            .iter()
+            .rev()
+            .find(|e| e["role"] == "user" && e["id"].as_str() == Some(user_turn_id))
+            .is_some_and(|e| e["inputConfig"]["_lodyDeliveryKind"].as_str() == Some("steer"));
+        if steered {
+            Ok(steer_rpc_outcome(true, false, "applied", None))
+        } else {
+            Ok(steer_rpc_outcome(false, true, "no-active-turn", None))
+        }
+    }
+
+    async fn check_roost_steer_already_decided(
+        &self,
+        workspace_id: &WorkspaceId,
+        session_id: &str,
+        user_turn_id: &str,
+        fallback_disposition: &'static str,
+    ) -> PortResult<Option<SessionSteerRpcOutcome>> {
+        let (fields, entries) = self
+            .read_roost_steer_meta_and_entries(workspace_id, session_id)
+            .await?;
+        let op_id = format!("steer:{user_turn_id}");
+        if let Some(op) = fields
+            .get("steerOperationLedger")
+            .and_then(|l| l.get(&op_id))
+            && op["phase"].as_str() != Some("prepared")
+        {
+            return Ok(Some(match op["delivery"].as_str() {
+                Some("applied") => steer_rpc_outcome(true, false, "applied", None),
+                Some("unknown") => steer_rpc_outcome(false, true, "delivery-unknown", None),
+                _ if op["cancellationPolicy"].as_str() == Some("preserve") => {
+                    steer_rpc_outcome(false, true, "stale-turn", None)
+                }
+                _ => {
+                    self.schedule_session_drain(workspace_id.clone(), session_id.to_string());
+                    steer_rpc_outcome(false, true, fallback_disposition, None)
+                }
+            }));
+        }
+        match classify_roost_history_steer(&fields, &entries, workspace_id, user_turn_id) {
+            RoostHistorySteerState::DeliveryUnknown => Ok(Some(steer_rpc_outcome(
+                false,
+                true,
+                "delivery-unknown",
+                None,
+            ))),
+            RoostHistorySteerState::AlreadySettled => Ok(Some(steer_rpc_outcome(
+                false,
+                true,
+                fallback_disposition,
+                None,
+            ))),
+            RoostHistorySteerState::AlreadyPending => {
+                self.schedule_session_drain(workspace_id.clone(), session_id.to_string());
+                Ok(Some(steer_rpc_outcome(
+                    false,
+                    true,
+                    fallback_disposition,
+                    None,
+                )))
+            }
+            RoostHistorySteerState::AwaitingHistory
+            | RoostHistorySteerState::PendingApply { .. } => Ok(None),
+        }
+    }
+
+    async fn requeue_roost_undelivered_steer(
+        &self,
+        workspace_id: &WorkspaceId,
+        session_id: &str,
+        expected_turn_id: Option<&str>,
+        turn: &LoroPendingUserTurn,
+        reject_disposition: &'static str,
+        authority: &OfferAuthority,
+    ) -> PortResult<SessionSteerRpcOutcome> {
+        let (fields, entries) = self
+            .read_roost_steer_meta_and_entries(workspace_id, session_id)
+            .await?;
+        let op_id = format!("steer:{}", turn.turn_id);
+        if let Some(op) = fields
+            .get("steerOperationLedger")
+            .and_then(|l| l.get(&op_id))
+            && op["phase"].as_str() != Some("prepared")
+        {
+            match op["delivery"].as_str() {
+                Some("applied") => return Ok(steer_rpc_outcome(true, false, "applied", None)),
+                Some("unknown") => {
+                    return Ok(steer_rpc_outcome(false, true, "delivery-unknown", None));
+                }
+                _ if op["cancellationPolicy"].as_str() == Some("preserve") => {
+                    return Ok(steer_rpc_outcome(false, true, "stale-turn", None));
+                }
+                _ => {
+                    // Already promoted/settled as not_applied; only repair any untouched pending_apply row
+                    // and wake drain if still awaiting execution, never resurrecting a started/terminal turn.
+                    if let RoostHistorySteerState::PendingApply { updated_entry } =
+                        classify_roost_history_steer(&fields, &entries, workspace_id, &turn.turn_id)
+                    {
+                        if let Err(err) = self
+                            .persist_roost_entry_update(workspace_id, session_id, updated_entry)
+                            .await
+                        {
+                            return Ok(steer_rpc_outcome(
+                                false,
+                                true,
+                                "promotion-failed",
+                                Some(err.to_string()),
+                            ));
+                        }
+                        self.schedule_session_drain(workspace_id.clone(), session_id.to_string());
+                    } else if matches!(
+                        classify_roost_history_steer(
+                            &fields,
+                            &entries,
+                            workspace_id,
+                            &turn.turn_id
+                        ),
+                        RoostHistorySteerState::AlreadyPending
+                    ) {
+                        self.schedule_session_drain(workspace_id.clone(), session_id.to_string());
+                    }
+                    return Ok(steer_rpc_outcome(false, true, reject_disposition, None));
+                }
+            }
+        }
+
+        let hist_state =
+            classify_roost_history_steer(&fields, &entries, workspace_id, &turn.turn_id);
+        match hist_state {
+            RoostHistorySteerState::DeliveryUnknown => {
+                Ok(steer_rpc_outcome(false, true, "delivery-unknown", None))
+            }
+            RoostHistorySteerState::AlreadySettled => {
+                Ok(steer_rpc_outcome(false, true, reject_disposition, None))
+            }
+            RoostHistorySteerState::AlreadyPending => {
+                if let Err(err) = self
+                    .upsert_steer_meta_status(
+                        workspace_id,
+                        session_id,
+                        &fields,
+                        &turn.turn_id,
+                        expected_turn_id,
+                        "promote",
+                        "settled",
+                        "not_applied",
+                        "pending",
+                    )
+                    .await
+                {
+                    return Ok(steer_rpc_outcome(
+                        false,
+                        true,
+                        "promotion-failed",
+                        Some(err.to_string()),
+                    ));
+                }
+                self.schedule_session_drain(workspace_id.clone(), session_id.to_string());
+                Ok(steer_rpc_outcome(false, true, reject_disposition, None))
+            }
+            RoostHistorySteerState::PendingApply { updated_entry } => {
+                if let Err(err) = self
+                    .persist_roost_entry_update(workspace_id, session_id, updated_entry)
+                    .await
+                {
+                    return Ok(steer_rpc_outcome(
+                        false,
+                        true,
+                        "promotion-failed",
+                        Some(err.to_string()),
+                    ));
+                }
+                if let Err(err) = self
+                    .upsert_steer_meta_status(
+                        workspace_id,
+                        session_id,
+                        &fields,
+                        &turn.turn_id,
+                        expected_turn_id,
+                        "promote",
+                        "settled",
+                        "not_applied",
+                        "pending",
+                    )
+                    .await
+                {
+                    return Ok(steer_rpc_outcome(
+                        false,
+                        true,
+                        "promotion-failed",
+                        Some(err.to_string()),
+                    ));
+                }
+                self.schedule_session_drain(workspace_id.clone(), session_id.to_string());
+                Ok(steer_rpc_outcome(false, true, reject_disposition, None))
+            }
+            RoostHistorySteerState::AwaitingHistory => {
+                if let Err(err) = self
+                    .upsert_steer_meta_status(
+                        workspace_id,
+                        session_id,
+                        &fields,
+                        &turn.turn_id,
+                        expected_turn_id,
+                        "promote",
+                        "settled",
+                        "not_applied",
+                        "pending",
+                    )
+                    .await
+                {
+                    return Ok(steer_rpc_outcome(
+                        false,
+                        true,
+                        "promotion-failed",
+                        Some(err.to_string()),
+                    ));
+                }
+                if !turn.prompt.trim().is_empty() || !turn.input_blocks.is_empty() {
+                    drop(self.offer_rpc_turn_with_verification(
+                        workspace_id,
+                        session_id,
+                        turn.clone(),
+                        None,
+                        authority.clone(),
+                    )?);
+                } else {
+                    self.schedule_session_drain(workspace_id.clone(), session_id.to_string());
+                }
+                Ok(steer_rpc_outcome(false, true, reject_disposition, None))
+            }
+        }
+    }
+
+    async fn preserve_roost_canceled_steer(
+        &self,
+        workspace_id: &WorkspaceId,
+        session_id: &str,
+        expected_turn_id: Option<&str>,
+        user_turn_id: &str,
+    ) -> PortResult<SessionSteerRpcOutcome> {
+        let (fields, _) = self
+            .read_roost_steer_meta_and_entries(workspace_id, session_id)
+            .await?;
+        self.upsert_steer_meta_status(
+            workspace_id,
+            session_id,
+            &fields,
+            user_turn_id,
+            expected_turn_id,
+            "preserve",
+            "settled",
+            "not_applied",
+            "pending",
+        )
+        .await
+        .log_warn_if_err("roost_steer.preserve_meta");
+        Ok(steer_rpc_outcome(
+            false,
+            true,
+            "stale-turn",
+            Some("The target turn was cancelled without promoting pending input".to_string()),
+        ))
+    }
+
+    pub(crate) async fn record_roost_steer_attempt_started(
+        &self,
+        workspace_id: &WorkspaceId,
+        session_id: &str,
+        user_turn_id: &str,
+    ) {
+        if let Ok((fields, _)) = self
+            .read_roost_steer_meta_and_entries(workspace_id, session_id)
+            .await
+        {
+            self.upsert_steer_meta_status(
+                workspace_id,
+                session_id,
+                &fields,
+                user_turn_id,
+                None,
+                "promote",
+                "dispatched",
+                "unknown",
+                "delivery_unknown",
+            )
+            .await
+            .log_warn_if_err("roost_steer.mark_attempt_started");
+        }
+    }
+
+    async fn clear_dispatched_roost_steer_attempt(
+        &self,
+        workspace_id: &WorkspaceId,
+        session_id: &str,
+        user_turn_id: &str,
+    ) {
+        let Ok((fields, _)) = self
+            .read_roost_steer_meta_and_entries(workspace_id, session_id)
+            .await
+        else {
+            return;
+        };
+        let op_id = format!("steer:{user_turn_id}");
+        let is_dispatched_unknown = fields
+            .get("steerOperationLedger")
+            .and_then(|l| l.get(&op_id))
+            .is_some_and(|op| {
+                op["phase"].as_str() == Some("dispatched")
+                    && op["delivery"].as_str() == Some("unknown")
+            });
+        if !is_dispatched_unknown {
+            return;
+        }
+        let mut statuses = fields
+            .get("steerTurnStatuses")
+            .and_then(Value::as_object)
+            .cloned()
+            .unwrap_or_default();
+        if statuses.get(user_turn_id).and_then(Value::as_str) == Some("delivery_unknown") {
+            statuses.remove(user_turn_id);
+        }
+        let mut ledger = fields
+            .get("steerOperationLedger")
+            .and_then(Value::as_object)
+            .cloned()
+            .unwrap_or_default();
+        ledger.remove(&op_id);
+        let mut meta_updates = BTreeMap::new();
+        meta_updates.insert("steerTurnStatuses".to_string(), Value::Object(statuses));
+        meta_updates.insert("steerOperationLedger".to_string(), Value::Object(ledger));
+        let dp = Arc::clone(&self.data_plane);
+        let ws = workspace_id.clone();
+        let sid = session_id.to_string();
+        if let Err(err) = tokio::task::spawn_blocking(move || {
+            dp.update_loro_session_meta_fields(&ws, &sid, &meta_updates)
+        })
+        .await
+        .map_err(|e| PortError::new(PortErrorKind::Internal, e.to_string()))
+        .and_then(|r| r)
+        {
+            Err::<(), _>(err).log_warn_if_err("roost_steer.clear_dispatched_attempt");
+        } else {
+            self.notify_room(&workspace_id.0, DataPlaneRoom::Meta);
+        }
+    }
+
+    pub(crate) async fn record_roost_steer_not_applied(
+        &self,
+        workspace_id: &WorkspaceId,
+        session_id: &str,
+        expected_turn_id: Option<&str>,
+        user_turn_id: &str,
+    ) {
+        if let Ok((fields, _)) = self
+            .read_roost_steer_meta_and_entries(workspace_id, session_id)
+            .await
+        {
+            self.upsert_steer_meta_status(
+                workspace_id,
+                session_id,
+                &fields,
+                user_turn_id,
+                expected_turn_id,
+                "promote",
+                "settled",
+                "not_applied",
+                "pending",
+            )
+            .await
+            .log_warn_if_err("roost_steer.mark_not_applied_meta");
+        }
+    }
+
+    pub(crate) async fn record_roost_steer_applied(
+        &self,
+        workspace_id: &WorkspaceId,
+        session_id: &str,
+        expected_turn_id: Option<&str>,
+        user_turn_id: &str,
+    ) {
+        if let Ok((fields, entries)) = self
+            .read_roost_steer_meta_and_entries(workspace_id, session_id)
+            .await
+        {
+            if let Some(mut entry) = entries
+                .into_iter()
+                .rev()
+                .find(|e| e["role"] == "user" && e["id"].as_str() == Some(user_turn_id))
+                && matches!(
+                    entry["status"].as_str(),
+                    Some("pending_apply" | "processing")
+                )
+            {
+                if let Some(obj) = entry.as_object_mut() {
+                    obj.insert("status".to_string(), json!("processing"));
+                    obj.insert("read".to_string(), json!(true));
+                    let ic = obj
+                        .entry("inputConfig".to_string())
+                        .or_insert_with(|| json!({}));
+                    if let Some(ic_obj) = ic.as_object_mut() {
+                        ic_obj.insert("_lodyDeliveryKind".to_string(), json!("steer"));
+                    }
+                }
+                self.persist_roost_entry_update(workspace_id, session_id, entry)
+                    .await
+                    .log_warn_if_err("roost_steer.mark_applied_entry");
+            }
+            self.upsert_steer_meta_status(
+                workspace_id,
+                session_id,
+                &fields,
+                user_turn_id,
+                expected_turn_id,
+                "promote",
+                "submitted",
+                "applied",
+                "processing",
+            )
+            .await
+            .log_warn_if_err("roost_steer.mark_applied_meta");
+        }
+    }
+
+    pub(crate) async fn record_roost_steer_delivery_unknown(
+        &self,
+        workspace_id: &WorkspaceId,
+        session_id: &str,
+        expected_turn_id: Option<&str>,
+        user_turn_id: &str,
+    ) {
+        if let Ok((fields, entries)) = self
+            .read_roost_steer_meta_and_entries(workspace_id, session_id)
+            .await
+        {
+            if let Some(mut entry) = entries
+                .into_iter()
+                .rev()
+                .find(|e| e["role"] == "user" && e["id"].as_str() == Some(user_turn_id))
+                && matches!(
+                    entry["status"].as_str(),
+                    Some("pending_apply" | "processing")
+                )
+            {
+                if let Some(obj) = entry.as_object_mut() {
+                    obj.insert("status".to_string(), json!("delivery_unknown"));
+                    obj.insert("read".to_string(), json!(true));
+                }
+                self.persist_roost_entry_update(workspace_id, session_id, entry)
+                    .await
+                    .log_warn_if_err("roost_steer.mark_unknown_entry");
+            }
+            self.upsert_steer_meta_status(
+                workspace_id,
+                session_id,
+                &fields,
+                user_turn_id,
+                expected_turn_id,
+                "promote",
+                "settled",
+                "unknown",
+                "delivery_unknown",
+            )
+            .await
+            .log_warn_if_err("roost_steer.mark_unknown_meta");
+        }
+    }
+
+    async fn persist_roost_entry_update(
+        &self,
+        workspace_id: &WorkspaceId,
+        session_id: &str,
+        entry: Value,
+    ) -> PortResult<()> {
+        let dp = Arc::clone(&self.data_plane);
+        let ws = workspace_id.clone();
+        let sid = session_id.to_string();
+        tokio::task::spawn_blocking(move || dp.roost_upsert_raw_entry(&ws, &sid, &entry))
+            .await
+            .map_err(|e| PortError::new(PortErrorKind::Internal, e.to_string()))??;
+        if let Some(cb) = self.roost_mutated.read().clone() {
+            cb(workspace_id, session_id);
+        }
+        self.notify_room(
+            &workspace_id.0,
+            DataPlaneRoom::Doc {
+                doc_id: format!("session-{session_id}"),
+            },
+        );
+        Ok(())
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn upsert_steer_meta_status(
+        &self,
+        workspace_id: &WorkspaceId,
+        session_id: &str,
+        existing_fields: &Map<String, Value>,
+        user_turn_id: &str,
+        expected_turn_id: Option<&str>,
+        cancellation_policy: &str,
+        phase: &str,
+        delivery: &str,
+        status: &str,
+    ) -> PortResult<()> {
+        let now_ms = self.deps.clock.now_epoch_ms().as_u64();
+        let op_id = format!("steer:{user_turn_id}");
+
+        let mut statuses = existing_fields
+            .get("steerTurnStatuses")
+            .and_then(Value::as_object)
+            .cloned()
+            .unwrap_or_default();
+        if cancellation_policy == "preserve" {
+            statuses.remove(user_turn_id);
+        } else {
+            statuses.insert(user_turn_id.to_string(), json!(status));
+        }
+
+        let mut ledger = existing_fields
+            .get("steerOperationLedger")
+            .and_then(Value::as_object)
+            .cloned()
+            .unwrap_or_default();
+        let existing_expected = ledger
+            .get(&op_id)
+            .and_then(|v| v.get("expectedTurnId"))
+            .and_then(Value::as_str)
+            .map(ToOwned::to_owned);
+        let resolved_expected = expected_turn_id
+            .filter(|s| !s.is_empty())
+            .map(ToOwned::to_owned)
+            .or(existing_expected)
+            .unwrap_or_default();
+        ledger.insert(
+            op_id.clone(),
+            json!({
+                "operationId": op_id,
+                "userTurnId": user_turn_id,
+                "expectedTurnId": resolved_expected,
+                "cancellationPolicy": cancellation_policy,
+                "phase": phase,
+                "delivery": delivery,
+                "status": status,
+                "updatedAt": now_ms,
+            }),
+        );
+
+        let mut meta_updates = BTreeMap::new();
+        meta_updates.insert("steerTurnStatuses".to_string(), Value::Object(statuses));
+        meta_updates.insert("steerOperationLedger".to_string(), Value::Object(ledger));
+
+        let dp = Arc::clone(&self.data_plane);
+        let ws = workspace_id.clone();
+        let sid = session_id.to_string();
+        tokio::task::spawn_blocking(move || {
+            dp.update_loro_session_meta_fields(&ws, &sid, &meta_updates)
+        })
+        .await
+        .map_err(|e| PortError::new(PortErrorKind::Internal, e.to_string()))??;
+        self.notify_room(&workspace_id.0, DataPlaneRoom::Meta);
+        Ok(())
+    }
+}
+
+pub(super) fn clear_slot_active_assistant_id(slot: &Arc<parking_lot::Mutex<SessionSlot>>) {
+    slot.lock().active_assistant_id = None;
+}
+
+fn steer_rpc_outcome(
+    applied: bool,
+    recovery_owned: bool,
+    disposition: &'static str,
+    error: Option<String>,
+) -> SessionSteerRpcOutcome {
+    SessionSteerRpcOutcome {
+        applied,
+        recovery_owned,
+        disposition,
+        error,
+    }
+}
+
+fn expected_turn_matches_active(
+    expected_turn_id: Option<&str>,
+    active_turn_id: &str,
+    active_assistant_id: Option<&str>,
+) -> bool {
+    let Some(exp) = expected_turn_id.map(str::trim).filter(|s| !s.is_empty()) else {
+        return true;
+    };
+    turn_id_matches_target(active_turn_id, exp)
+        || active_assistant_id.is_some_and(|aid| aid == exp || turn_id_matches_target(aid, exp))
+}
+
+fn classify_roost_history_steer(
+    fields: &Map<String, Value>,
+    entries: &[Value],
+    workspace_id: &WorkspaceId,
+    user_turn_id: &str,
+) -> RoostHistorySteerState {
+    if fields
+        .get("steerTurnStatuses")
+        .and_then(|m| m.get(user_turn_id))
+        .and_then(Value::as_str)
+        == Some("delivery_unknown")
+    {
+        return RoostHistorySteerState::DeliveryUnknown;
+    }
+
+    let copies: Vec<&Value> = entries
+        .iter()
+        .filter(|e| e["role"] == "user" && e["id"].as_str() == Some(user_turn_id))
+        .collect();
+
+    if copies
+        .iter()
+        .any(|c| c["status"].as_str() == Some("delivery_unknown"))
+    {
+        return RoostHistorySteerState::DeliveryUnknown;
+    }
+
+    let handled_by_meta = fields.get("lastHandledUserMsgId").and_then(Value::as_str)
+        == Some(user_turn_id)
+        || fields
+            .get("settledActivationUserMsgId")
+            .and_then(Value::as_str)
+            == Some(user_turn_id)
+        || fields
+            .get("lastMissingHistoryUserMsgId")
+            .and_then(Value::as_str)
+            == Some(user_turn_id)
+        || fields
+            .get("missingHistoryUserMsgIds")
+            .and_then(|m| m.get(user_turn_id))
+            .and_then(Value::as_bool)
+            == Some(true)
+        || fields.get("lastCanceledTurn").and_then(Value::as_str) == Some(user_turn_id);
+    let fenced_in_import = fields.get("importFence").is_some_and(|f| {
+        f["workspaceId"].as_str() == Some(workspace_id.0.as_str())
+            && f["turnIds"]
+                .as_array()
+                .is_some_and(|arr| arr.iter().any(|v| v.as_str() == Some(user_turn_id)))
+    });
+    let completed_by_assistant = entries.iter().any(|e| {
+        e["role"] == "assistant"
+            && e["userTurnId"].as_str() == Some(user_turn_id)
+            && (e["finished"].as_bool() == Some(true) || e["endedAt"].is_number())
+    });
+    let vetoed_status = copies.iter().any(|c| {
+        !matches!(
+            c["status"].as_str(),
+            Some("pending_apply" | "pending" | "seen")
+        )
+    });
+
+    if handled_by_meta || fenced_in_import || completed_by_assistant || vetoed_status {
+        return RoostHistorySteerState::AlreadySettled;
+    }
+
+    let Some(canonical) = copies.last().copied() else {
+        return RoostHistorySteerState::AwaitingHistory;
+    };
+    match canonical["status"].as_str() {
+        Some("pending_apply") => {
+            let mut updated = canonical.clone();
+            if let Some(obj) = updated.as_object_mut() {
+                obj.insert("status".to_string(), json!("pending"));
+                obj.insert("read".to_string(), json!(false));
+            }
+            RoostHistorySteerState::PendingApply {
+                updated_entry: updated,
+            }
+        }
+        Some("pending" | "seen") => RoostHistorySteerState::AlreadyPending,
+        _ => RoostHistorySteerState::AlreadySettled,
+    }
+}

@@ -1,0 +1,124 @@
+---
+title: Contrôle des sessions d'agent
+description: 'Référence complète des 23 outils MCP publics intégrés à Lody : modes de livraison (queue, steer, interrupt), hiérarchie parent-enfant et standalone, confirmations humaines et limite de 16 sauts.'
+---
+
+# Contrôle des sessions d'agent
+
+Chaque agent Lody dispose automatiquement d'**outils MCP intégrés** pour coordonner des sessions, explorer l'espace de travail, proposer des Rôles et des Schedules, lancer des automatisations en arrière-plan, modifier des notes Today, téléverser des pièces jointes et gérer les aperçus.
+
+<Callout type="info" title="Quelle page consulter ?">
+
+- Lancer vous-même plusieurs sessions indépendantes en parallèle → [Flux de travail recommandé](/fr/docs/workflow)
+- Playbooks multi-agents (coordinateur + mentions `@session` + rôles inter-machines) → [Collaboration multi-agents](/fr/docs/agent-collaboration)
+- Transférer une session active à un collègue → [Transfert de session](/fr/docs/session-handoff)
+- Référence complète des outils MCP intégrés, modes de livraison, hiérarchie et limites → **cette page**
+
+</Callout>
+
+<Callout type="idea" title="Les outils MCP sont appelés par les agents">
+  Inutile de saisir `lody_session_create` ou `lody_session_chat` dans le champ de message. Décrivez
+  la répartition du travail en langage naturel et le coordinateur appelle les outils ci-dessous pour
+  vous.
+</Callout>
+
+## Outils MCP intégrés (23 outils publics)
+
+### Création et messagerie de sessions
+
+| Outil MCP                     | Actions / rôle                                                                                                                                                                                                                                         |
+| ----------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
+| `lody_session_create_options` | Inspecter le mode de session/worktree actuel et découvrir les machines, projets, modes, modèles et options valides avant création                                                                                                                      |
+| `lody_session_create`         | Créer une ou un lot de sessions enfants, imbriquées (`parentConversationId`), d'onglets partageant le répertoire (`useCurrentSessionAsParent: true`) ou de sessions indépendantes sans accusé (`standalone: true`) sur une machine/un projet autorisés |
+| `lody_session_chat`           | Envoyer un message (ou un lot) à des sessions existantes avec `queue` (par défaut), `steer` ou `interrupt`                                                                                                                                             |
+| `lody_session_queue`          | Gérer vos propres entrées encore en attente sans annuler le tour actif : `list`, `withdraw` ou `replace` (au mieux)                                                                                                                                    |
+| `lody_session_cancel`         | Demander l'arrêt du tour actif d'une session ; conserve les entrées en file et n'annule ni les autres sessions ni les modifications                                                                                                                    |
+| `lody_session_manage`         | `rename`, `archive`, `settle` (uniquement sur demande explicite de l'utilisateur), `set_parent` (rattacher ou passer `null` pour détacher en standalone), `share` (lien statique approuvé par l'utilisateur) et `pr_link`, `pr_unlink`, `pr_list` (session appelante uniquement)                           |
+
+### Inspection et Opérations asynchrones
+
+| Outil MCP                  | Actions / rôle                                                                                                                                                                                                                                                                                                                             |
+| -------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
+| `lody_session_list`        | Lister et filtrer les sessions par projet, agent, créateur `openedBy`, parent logique `parentConversation`, onglet contenu `parent`, archivage ou exécution (20 par défaut, max 100, pagination `nextCursor`)                                                                                                                              |
+| `lody_session_status_many` | Consulter l'état d'exécution, la disponibilité machine, les échecs récents et les Opérations terminées non réclamées sur plusieurs sessions                                                                                                                                                                                                |
+| `lody_session_history`     | Lire les messages visibles bornés d'une session ou d'un onglet (du plus ancien au plus récent par page, curseur avant/arrière, ou entrée unique via `turnId` + `offset`). Lire tous les tours assistant réussis d'une Opération déléguée non réclamée acquitte sa notification Inbox                                                       |
+| `lody_operation`           | Lecture seule des Opérations asynchrones détenues : `get` (un instantané ; lire une Opération terminée acquitte sa notification Inbox), `batch` (paginer un lot annoncé par `batchId`) et `list` (résumés). Aussi consultable via [`lody operation list`](/fr/docs/cli-automation#lody-operation). N'attend, ne reprend et ne renvoie rien |
+| `lody_operation_cancel`    | Annuler une Opération active détenue (`completion.type=cancelled`). Tente d'arrêter au mieux les tours cibles matérialisés sans annuler récursivement les autres files, Opérations ou délégations                                                                                                                                          |
+
+### Découverte et aide de schéma
+
+| Outil MCP      | Actions / rôle                                                                                                                                                                                                                                                    |
+| -------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `lody_catalog` | Listes en lecture seule : `machines`, `projects`, `mcp_servers`, `agent_configs`, `agent_roles`, `schedules` et `members`. `agent_configs`, `agent_roles` et `schedules` lisent aussi un élément par `id`. Pagination `nextCursor` (`schedules` utilise `offset`) |
+| `lody_help`    | Consulter les schémas exacts, règles de paramètres et conseils de reprise à la demande (`detail: "full"` pour la signature complète). À lire avant le premier appel à `lody_session_create` ou `lody_automation`                                                  |
+
+### Rôles, Schedules et Automatisations
+
+| Outil MCP         | Actions / rôle                                                                                                                                                                                                                                                                                      |
+| ----------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `lody_agent_role` | Propositions `create` ou `update` d'Agent Role. Rien n'est enregistré tant que l'utilisateur n'a pas cliqué sur **Save** dans Lody                                                                                                                                                                  |
+| `lody_schedule`   | `propose` (l'utilisateur clique sur **Create**), `propose_edit` (clique sur **Apply**) ou `pause` d'un Schedule détenu (la reprise exige un humain). Lecture via `lody_catalog` → `schedules`                                                                                                       |
+| `lody_automation` | `register` (conditions JS durables via `ctx.exec({ command, args })`), `run` (commandes dépassant le tour courant qui reprennent la session à la sortie), `list`, `show`, `activities`, `cancel`, `settings` et `configure`. La reprise réutilise les permissions de la session et consomme un saut |
+
+### Notes hiérarchiques Today
+
+| Outil MCP         | Actions / rôle                                                                                                                                                                                       |
+| ----------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `lody_today`      | Accès en lecture seule aux notes Today de l'espace : `read`, `list`, `search` (requête et/ou statut de tâche) et `getImage`                                                                          |
+| `lody_today_edit` | Modification des notes Today : `add`, `edit`, `todo` (`toggle`/`open`/`done`/`clear`), `move` (même page), `rm` (`recursive: true` si non vide), `uploadImage`, `cell`, `editImage` et `removeImage` |
+
+### Artefacts, aperçus, configuration MCP et retours
+
+| Outil MCP                       | Actions / rôle                                                                                                                                                                                                                                                                                                  |
+| ------------------------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `lody_upload`                   | Publier 1–8 images locales en ligne (`kind="images"`, PNG/JPG/JPEG/WEBP/GIF, max 5 Mo chacune) ou joindre 1–8 fichiers téléchargeables (`kind="files"`, max 100 Mo chacun ; texte brut prévisualisable) sur demande explicite. Ne renvoie aucune URL réutilisable et n'écrit pas dans les fichiers du workspace |
+| `lody_report_preview_candidate` | Signaler un serveur de dev web actif (`protocol`, `host`, `port`, `path`/métadonnées optionnels) pour afficher le bouton d'aperçu Browser                                                                                                                                                                       |
+| `lody_simulator_preview`        | `list`, `start`, `status` ou `stop` d'aperçus natifs (`ios` et `android` sur macOS ; `android` ailleurs). Ne compile ni n'installe d'application                                                                                                                                                                |
+| `lody_mcp_configure`            | Ajouter un serveur MCP stdio ou Streamable HTTP au catalogue partagé uniquement sur demande explicite. Désélectionné par défaut : à valider dans l'UI/CLI de confiance ; s'applique aux tours/sessions suivants                                                                                                 |
+| `lody_feedback`                 | Envoyer un retour concis sur Lody sans secrets, prompts, contenu de conversation, chemins ni journaux                                                                                                                                                                                                           |
+
+<Callout type="info" title="Disponibilité et portée">
+  Les sessions standard exposent les 23 outils publics ci-dessus. `lody_simulator_preview` propose
+  `ios` uniquement sur macOS (`android` sur tous les systèmes pris en charge).
+</Callout>
+
+## Modes de livraison des messages (`lody_session_chat`)
+
+| Mode                       | Comportement si la cible est occupée                                                                 | Confirmation / ordre                                                                                       |
+| -------------------------- | ---------------------------------------------------------------------------------------------------- | ---------------------------------------------------------------------------------------------------------- |
+| **`queue`** _(par défaut)_ | Ajoute le message à la file pour exécution après le tour actif                                       | Renvoie `queued` sans confirmation d'arrêt ; préserve l'ordre de la file                                   |
+| **`steer`**                | Demande à l'agent de réorienter le tour actif en cours                                               | Renvoie `steered` si accepté ; bascule vers `queue` si non supporté ou si les réglages diffèrent           |
+| **`interrupt`**            | Met d'abord en file puis demande l'arrêt **uniquement** du tour actif observé (droit d'arrêt requis) | Renvoie `interrupt_requested` (arrêt éventuellement en cours) ; les messages antérieurs gardent leur place |
+
+## Hiérarchie parent-enfant, `standalone: true` et `settle`
+
+- **Retour automatique des résultats :** les sessions enfants enregistrent leurs résultats et les renvoient automatiquement au coordinateur à la prochaine frontière d'entrée autorisée. Ne faites pas de polling sur `lody_operation` ni `lody_session_status_many`.
+- **Fin silencieuse :** une fin normale n'allume pas de point non lu pour l'humain ; les demandes de permission et les échecs alertent immédiatement.
+- **Onglets à répertoire partagé (`useCurrentSessionAsParent: true`) :** créent un onglet enfant sur la même machine partageant le répertoire/worktree et les fichiers non validés ; le partage du répertoire de travail ne copie pas l'historique de la conversation. Incompatible avec `workContext`, `standalone: true` et `parentConversationId`.
+- **Fire-and-forget (`standalone: true`) :** crée une conversation racine indépendante sans accusé ni réveil automatique de l'appelant. Incompatible avec `useCurrentSessionAsParent: true` et `parentConversationId`.
+- **Réorganisation (`set_parent`) :** vous et l'agent (`lody_session_manage` → `set_parent`) pouvez rattacher une conversation racine non archivée ou passer `null` pour la détacher en standalone (`openedBySessionId` conservé). Les onglets partagés ne peuvent pas être déplacés.
+- **Indicateurs repliés et `settle` :** replier un parent regroupe les statuts (`waiting`, `working`, `failed`, `unread`). Les sous-conversations terminées restent dans Focus pour que vous puissiez les consulter et les agents ne les marquent pas automatiquement comme réglées ; marquez-les **`settle`** (ou archivez-les) vous-même, ou demandez explicitement à un agent d'appeler `lody_session_manage` → `settle` lorsque vous souhaitez les retirer de l'attention active.
+
+## Permissions, limites et garde-fous
+
+- **Confirmation humaine requise :** `lody_agent_role` exige **Save** ; `lody_schedule` exige **Create** / **Apply** (et la reprise est humaine) ; `lody_session_manage` → `share` affiche une carte de consentement ; `lody_mcp_configure` exige une demande explicite et une activation manuelle dans l'UI/CLI de confiance.
+- **Limite de 16 sauts :** chaque tour délégué consomme 1 saut (max **16**). À partir du saut **8**, un avertissement `chainBudget` apparaît sur les instantanés d'Opération. Au saut **16**, `CHAIN_DEPTH_EXCEEDED` bloque nouvelles créations et messages (lecture et rapport restent possibles). Un nouveau message humain démarre une nouvelle chaîne.
+- **Portée limitée :** accès restreint aux catalogues et conversations autorisés ; `pr_link`, `pr_unlink` et `pr_list` concernent uniquement la session appelante.
+- **Reprises :** réutilisez le même `operationId` et une entrée identique pour retenter `lody_session_create` ou `lody_session_chat`. Pour la planification ou l'attente conditionnelle, utilisez [Tâches planifiées](/fr/docs/scheduled-tasks) et [Automatisations](/fr/docs/automations).
+
+## Ensuite
+
+<Cards>
+  <Card href="/fr/docs/agent-collaboration" title="Collaboration multi-agents">
+    Playbooks pratiques de coordination, multi-dépôts et revue/correctifs.
+  </Card>
+  <Card href="/fr/docs/agent-roles" title="Rôles d'agent">
+    Préréglages réutilisables machine + fournisseur + modèle + prompt.
+  </Card>
+  <Card href="/fr/docs/automations" title="Automatisations">
+    Conditions JavaScript, commandes longues et règles de livraison automatique.
+  </Card>
+  <Card href="/fr/docs/mcp" title="Serveurs MCP">
+    Connectez des serveurs MCP externes aux côtés des outils intégrés de Lody.
+  </Card>
+</Cards>

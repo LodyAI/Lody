@@ -12,6 +12,7 @@
 
 import type { MessageContent, ToolCallContent, ResumeFromExternalChatHistoryMeta } from './ai';
 import type { SessionHistoryInput } from './schema';
+import { describeForkedConversationForReplay } from './forked-conversation';
 import { isAgentSwitchedEntry } from './session-agent-switch';
 
 const DEFAULT_MAX_CHARS = 100_000;
@@ -257,6 +258,19 @@ function extractTextFromItem(item: MessageContent, pass: GenerationPass): string
   switch (item.type) {
     case 'text':
       return item.text;
+    case 'bot_message': {
+      const parts: string[] = [];
+      if (item.body.trim()) parts.push(item.body);
+      if (item.card) {
+        const lines = [`[Card] ${item.card.title}`];
+        if (item.card.summary) lines.push(item.card.summary);
+        for (const act of item.card.actions) {
+          lines.push(`- ${act.label}${act.description ? `: ${act.description}` : ''}`);
+        }
+        parts.push(lines.join('\n'));
+      }
+      return parts.length > 0 ? parts.join('\n\n') : null;
+    }
     case 'thought':
       return pass.includeThinking ? `<thinking>\n${item.text}\n</thinking>` : null;
     case 'tool_call':
@@ -265,6 +279,9 @@ function extractTextFromItem(item: MessageContent, pass: GenerationPass): string
       return item.entries?.length
         ? `[Plan]\n${item.entries.map((e) => `- [${e.status}] ${e.content}`).join('\n')}`
         : null;
+    case 'file':
+    case 'local_attachment':
+      return describeForkedConversationForReplay(item);
     default:
       return null;
   }
@@ -275,8 +292,7 @@ function collectPathsFromToolCall(
 ): CollectedPath[] {
   const paths: CollectedPath[] = [];
   if (item.locations) {
-    const kind: PathKind =
-      item.kind === 'read' ? 'read' : item.kind === 'edit' ? 'edit' : 'other';
+    const kind: PathKind = item.kind === 'read' ? 'read' : item.kind === 'edit' ? 'edit' : 'other';
     for (const location of item.locations) {
       paths.push({ path: location.path, kind });
     }
@@ -541,7 +557,9 @@ function assembleAgentSwitchPrompt(args: {
   const buildEmptyResult = () =>
     makeReplayPromptResult('', {
       truncated:
-        args.totalEligibleMessages > 0 || args.rawToolContentOmitted || args.paths.overflowCount > 0,
+        args.totalEligibleMessages > 0 ||
+        args.rawToolContentOmitted ||
+        args.paths.overflowCount > 0,
       terminalOmitted: args.rawToolContentOmitted,
       terminalTailApplied: false,
       thinkingOmitted: true,
@@ -742,9 +760,7 @@ function extractAgentSwitchRawParts(
       const structuredParts: string[] = [];
       const toolLabel = item.toolName || item.kind;
       if (toolLabel) {
-        structuredParts.push(
-          `[Tool: ${toolLabel}${item.status === 'failed' ? ' (failed)' : ''}]`
-        );
+        structuredParts.push(`[Tool: ${toolLabel}${item.status === 'failed' ? ' (failed)' : ''}]`);
       }
       if (item.title) rawToolContentOmitted = true;
       for (const block of item.content ?? []) {
@@ -1072,10 +1088,7 @@ export function buildReplayPromptFromHistory(
 }
 
 /** Check if the last entry before the latest user message is already a resume notice. */
-export function hasRecentResumeNotice(
-  history: SessionHistoryInput[],
-  _lookbackCount = 5
-): boolean {
+export function hasRecentResumeNotice(history: SessionHistoryInput[], _lookbackCount = 5): boolean {
   let lastUserIndex = -1;
   for (let i = history.length - 1; i >= 0; i--) {
     const entry = history[i];

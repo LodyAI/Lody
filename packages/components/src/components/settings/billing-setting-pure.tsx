@@ -1,9 +1,4 @@
-import type {
-  MonthlyDiscount,
-  PromoCheckoutOffer,
-  ReferralCheckoutOffer,
-  ReferralPolicy,
-} from '@lody/cloud-api';
+import type { BillingPendingUpdate, MonthlyDiscount, PromoCheckoutOffer } from '@lody/cloud-api';
 import { control, text as uiText } from '@lody/ui/tokens/scales.stylex';
 import { useState, type ReactNode } from 'react';
 import { useTranslation } from 'react-i18next';
@@ -24,12 +19,9 @@ import { PricingPageLink } from '../shared/pricing-page-link';
 import { FounderCallLink } from '../shared/founder-call-link';
 import { SubscribeConsentNotice } from '../shared/subscribe-consent-notice';
 import { CompactLinkRow, CompactRow, CompactSection } from './compact-layout';
+import { resolveCheckoutOffer, type CheckoutReferralOffer } from './checkout-offer';
 import { discountBadgeValues, resolvePromoCampaignName } from './discount-badge-values';
-import {
-  PromoOfferNotice,
-  ReferralCreditNotice,
-  ReferralOfferNotice,
-} from './referral-settings-pure';
+import { CheckoutOfferNotice, ReferralCreditNotice } from './referral-settings-pure';
 import { settingsSurface as surface } from './surface';
 import { settingContainerClass } from '.';
 import { settingsType as type } from './type.stylex';
@@ -191,6 +183,7 @@ const styles = stylex.create({
   },
   priceUnit: { fontSize: uiText.footnoteSize, color: colors.secondaryLabel },
   action: { display: 'flex', flexDirection: 'column', alignItems: 'flex-start', gap: space[2] },
+  actionRow: { display: 'flex', flexWrap: 'wrap', alignItems: 'center', gap: space[2] },
   perks: {
     display: 'grid',
     gridTemplateColumns: { default: 'minmax(0, 1fr)', [WIDE]: 'repeat(2, minmax(0, 1fr))' },
@@ -327,6 +320,8 @@ export interface BillingOverviewData {
   /** A setup Checkout is collecting a payment method for post-gift billing. */
   subscriptionSetupPending: boolean;
   checkoutPending: boolean;
+  /** True when Stripe has an open unpaid Checkout Session that can be canceled. */
+  hasOpenCheckout?: boolean;
   /** Interval chosen when the pending paid-workspace checkout was created. */
   checkoutInterval: BillingInterval | null;
   subscriptionStatus: string | null;
@@ -339,6 +334,7 @@ export interface BillingOverviewData {
   /** Backend has a dedicated billing-details-only Stripe Billing Portal configuration enabled. */
   billingDetailsPortalSupported?: boolean;
   referralRewardsSupported?: boolean;
+  pendingUpdate?: BillingPendingUpdate | null;
   pricing: {
     monthlyAmountCents: number;
     yearlyAmountCents: number;
@@ -445,16 +441,16 @@ export interface BillingSettingsViewProps {
   onRetryInvoices: () => void;
   onViewInvoice?: (invoice: BillingInvoice) => void;
   onCancelExternalCheckout?: () => void;
+  cancelCheckoutPending?: boolean;
+  onCancelCheckout?: () => void;
+  cancelPendingSwitchPending?: boolean;
+  onCancelPendingSwitch?: (invoiceId: string) => void;
+  onViewPendingSwitch?: (invoiceId: string) => void;
   /**
-   * The server confirmed a first checkout now would get the referral discount.
-   * `onRemove` checks out at the regular price instead; absent once the
-   * workspace is bound to its referral.
+   * Normalized referral state for checkout confirmation (see `checkout-offer.ts`).
+   * Only `'eligible'` and `'bound'` variants grant a discount; bound variants never carry `onRemove`.
    */
-  referralOffer?: {
-    onRemove?: () => void;
-    policy?: ReferralPolicy;
-    retained?: ReferralCheckoutOffer['retained'];
-  } | null;
+  referralOffer?: CheckoutReferralOffer | null;
   /** The workspace's referral card, placed right under the plan. */
   referral?: ReactNode;
   /** Available referral credit (cents), spent on the first subscription payment. */
@@ -615,6 +611,11 @@ export function BillingSettingsView({
   onRetryInvoices,
   onViewInvoice,
   onCancelExternalCheckout,
+  cancelCheckoutPending = false,
+  onCancelCheckout,
+  cancelPendingSwitchPending = false,
+  onCancelPendingSwitch,
+  onViewPendingSwitch,
   referralOffer = null,
   referral = null,
   referralCreditCents = 0,
@@ -635,6 +636,7 @@ export function BillingSettingsView({
   const isPaid =
     overview.effectivePlanTier === 'plus' || overview.effectivePlanTier === 'enterprise';
   const checkoutInProgress = overview.checkoutPending || overview.subscriptionSetupPending;
+  const hasCancelableCheckout = overview.hasOpenCheckout ?? checkoutInProgress;
   const paidCheckoutPending = overview.checkoutPending && !overview.subscriptionSetupPending;
   // A successful web checkout keeps the page on the pre-payment free overview
   // until the webhook/reconcile lands. Treat that window as the Plus plan being
@@ -653,8 +655,17 @@ export function BillingSettingsView({
   // owner never briefly reads "you can't upgrade this workspace".
   const permissionBlocked = !canManage && canManageBillingKnown;
   const isPastDue = overview.subscriptionStatus === 'past_due';
+  const livePendingUpdate =
+    overview.pendingUpdate && overview.pendingUpdate.expiresAt > Date.now()
+      ? overview.pendingUpdate
+      : null;
+  const showPendingSwitchBanner =
+    canManage && livePendingUpdate !== null && !externalCheckoutPending && !paymentProcessing;
   const openInvoices = (invoices ?? []).filter(
-    (invoice) => invoice.status === 'open' && (invoiceDisplayAmount(invoice) ?? 0) > 0
+    (invoice) =>
+      (invoice.status === 'open' || invoice.status === 'uncollectible') &&
+      (invoiceDisplayAmount(invoice) ?? 0) > 0 &&
+      !(showPendingSwitchBanner && livePendingUpdate?.invoiceId === invoice.id)
   );
   const primaryOpenInvoice = openInvoices[0] ?? null;
   const primaryOpenInvoicePayUrl = primaryOpenInvoice?.hostedInvoiceUrl?.startsWith('https://')
@@ -699,65 +710,31 @@ export function BillingSettingsView({
   const exchangePercent =
     interval === 'month' ? monthly?.exchangeOffer?.monthly : monthly?.exchangeOffer?.yearly;
   const monthlyPrice = formatUsd(overview.pricing.monthlyAmountCents);
-  const yearlyPerMonthPrice = formatUsd(Math.round(overview.pricing.yearlyAmountCents / 12));
   const selectedOfferLabel =
     interval === 'month' && overview.pricing.monthlyOfferKey ? t('billing.founderPrice') : null;
   const selectedOfferKey =
     interval === 'year' ? overview.pricing.yearlyOfferKey : overview.pricing.monthlyOfferKey;
   const promoOffer = overview.pricing.promo ?? null;
-  const promoPercent = !selectedOfferKey
-    ? interval === 'year'
-      ? (promoOffer?.yearlyDiscountPercent ?? 0)
-      : (promoOffer?.monthlyDiscountPercent ?? 0)
-    : 0;
-  const retainedPromoPercent =
-    !selectedOfferKey && promoOffer?.retained?.interval === interval
-      ? promoOffer.retained.discountPercent
-      : 0;
-  const effectivePromoPercent = promoPercent > 0 ? promoPercent : retainedPromoPercent;
-  const referralPercent =
-    referralOffer && !canScheduleAfterGift ? (referralOffer.policy?.discountPercent ?? 10) : 0;
-  const showPromoOffer =
-    effectivePromoPercent > 0 &&
-    (canScheduleAfterGift || !referralOffer || effectivePromoPercent > referralPercent);
-  const showReferralOffer =
-    !monthly &&
-    Boolean(referralOffer) &&
-    !selectedOfferKey &&
-    !canScheduleAfterGift &&
-    !showPromoOffer;
-  const activeFirstDiscountPercent = showPromoOffer
-    ? effectivePromoPercent
-    : showReferralOffer
-      ? (referralOffer?.policy?.discountPercent ?? 10)
-      : 0;
-  const regularPerSeatMonthPrice = interval === 'year' ? yearlyPerMonthPrice : monthlyPrice;
+  const checkoutOffer = resolveCheckoutOffer({
+    interval,
+    pricing: overview.pricing,
+    referralOffer,
+    blocksReferralDiscount: Boolean(monthly || canScheduleAfterGift),
+    blocksReferralNotice: canScheduleAfterGift,
+  });
+  const regularPerSeatMonthPrice = formatUsd(checkoutOffer.regularPerSeatMonthCents ?? 0);
   const discountedPerSeatMonthPrice =
-    activeFirstDiscountPercent > 0
-      ? formatUsd(
-          interval === 'year'
-            ? Math.round(
-                Math.round(
-                  (overview.pricing.yearlyAmountCents * (100 - activeFirstDiscountPercent)) / 100
-                ) / 12
-              )
-            : Math.round(
-                (overview.pricing.monthlyAmountCents * (100 - activeFirstDiscountPercent)) / 100
-              )
-        )
+    checkoutOffer.discountedPerSeatMonthCents !== null
+      ? formatUsd(checkoutOffer.discountedPerSeatMonthCents)
       : null;
   // Checkout takes one discount: credit pays toward a first payment with no other offer.
   // An open Checkout already holds its credit, so the notice is only for a new one.
-  const firstPaymentCents =
-    (interval === 'year'
-      ? overview.pricing.yearlyAmountCents
-      : overview.pricing.monthlyAmountCents) * Math.max(1, overview.seatCount);
+  const firstPaymentCents = checkoutOffer.regularCents * Math.max(1, overview.seatCount);
   const creditCents = Math.min(referralCreditCents, firstPaymentCents);
   const showReferralCredit =
     !monthly &&
     creditCents > 0 &&
-    !showPromoOffer &&
-    !showReferralOffer &&
+    checkoutOffer.discountPercent === 0 &&
     !selectedOfferKey &&
     !canScheduleAfterGift &&
     !checkoutInProgress;
@@ -778,15 +755,12 @@ export function BillingSettingsView({
   const showIntervalSwitch =
     isPaid &&
     overview.entitlementSource === 'stripe' &&
-    (!overview.scheduleManaged ||
-      (overview.billingInterval === 'month' &&
-        overview.autoRenewAfterGift &&
-        giftEnd !== null &&
-        !hasGiftTimeline)) &&
+    !overview.scheduleManaged &&
     overview.offerKey !== 'founder_monthly_500_forever' &&
     canManage &&
     !overview.cancelAtPeriodEnd &&
     !checkoutInProgress &&
+    livePendingUpdate === null &&
     !!overview.billingInterval;
   const planStatusDetail = overview.subscriptionSetupPending
     ? t('billing.subscriptionSetupPendingDescription')
@@ -954,6 +928,53 @@ export function BillingSettingsView({
                   ? t('billing.subscriptionSetupProcessingDescription')
                   : t('billing.paymentProcessingDescription')}
               </p>
+            </div>
+          </div>
+        </CompactSection>
+      ) : null}
+
+      {/* Pending interval switch (pending_if_incomplete): active plan stays
+          unchanged until paid; users can pay or cancel directly from here. */}
+      {showPendingSwitchBanner && livePendingUpdate ? (
+        <CompactSection>
+          <div role="status" {...stylex.props(styles.banner)}>
+            <AlertCircle aria-hidden="true" {...stylex.props(styles.bannerMark)} />
+            <div {...stylex.props(styles.bannerText)}>
+              <p {...stylex.props(surface.rowLabel)}>
+                {livePendingUpdate.targetInterval === 'year'
+                  ? t('billing.pendingSwitchBannerTitleYear')
+                  : livePendingUpdate.targetInterval === 'month'
+                    ? t('billing.pendingSwitchBannerTitleMonth')
+                    : t('billing.pendingSwitchBannerTitle')}
+              </p>
+              <p {...stylex.props(surface.rowHelper)}>
+                {t('billing.pendingSwitchBannerDescription', {
+                  date: formatDate(livePendingUpdate.expiresAt),
+                })}
+              </p>
+            </div>
+            <div {...stylex.props(styles.bannerActions)}>
+              {livePendingUpdate.invoiceId && onCancelPendingSwitch ? (
+                <Button
+                  variant="secondary"
+                  size="small"
+                  disabled={cancelPendingSwitchPending}
+                  onClick={() => onCancelPendingSwitch(livePendingUpdate.invoiceId!)}
+                >
+                  {cancelPendingSwitchPending ? <Spinner size="small" /> : null}
+                  {t('billing.switchCancelPending')}
+                </Button>
+              ) : null}
+              {livePendingUpdate.invoiceId && onViewPendingSwitch ? (
+                <Button
+                  variant="primary"
+                  size="small"
+                  disabled={cancelPendingSwitchPending}
+                  onClick={() => onViewPendingSwitch(livePendingUpdate.invoiceId!)}
+                >
+                  {t('billing.pendingSwitchReviewPay')}
+                </Button>
+              ) : null}
             </div>
           </div>
         </CompactSection>
@@ -1268,34 +1289,7 @@ export function BillingSettingsView({
               </Tabs.Panel>
             </Tabs.Root>
 
-            {showPromoOffer ? (
-              <PromoOfferNotice
-                interval={interval}
-                regularCents={
-                  interval === 'year'
-                    ? overview.pricing.yearlyAmountCents
-                    : overview.pricing.monthlyAmountCents
-                }
-                discountPercent={promoPercent}
-                policy={promoOffer?.policy}
-                retained={promoOffer?.retained}
-              />
-            ) : null}
-
-            {referralOffer && showReferralOffer ? (
-              <ReferralOfferNotice
-                interval={interval}
-                regularCents={
-                  interval === 'year'
-                    ? overview.pricing.yearlyAmountCents
-                    : overview.pricing.monthlyAmountCents
-                }
-                disabled={pendingAction !== null}
-                onRemove={referralOffer.onRemove}
-                policy={referralOffer.policy}
-                retained={referralOffer.retained}
-              />
-            ) : null}
+            <CheckoutOfferNotice notice={checkoutOffer.notice} disabled={pendingAction !== null} />
 
             {showReferralCredit ? (
               <ReferralCreditNotice
@@ -1317,22 +1311,37 @@ export function BillingSettingsView({
               </div>
             ) : (
               <div {...stylex.props(styles.action)}>
-                <Button
-                  disabled={
-                    !canManage ||
-                    pendingAction !== null ||
-                    paymentProcessing ||
-                    externalCheckoutPending
-                  }
-                  onClick={onUpgrade}
-                >
-                  {pendingAction === 'checkout' ? <Spinner size="small" /> : null}
-                  {checkoutInProgress
-                    ? t('billing.continueCheckout')
-                    : canScheduleAfterGift
-                      ? t('billing.subscribeAfterGift')
-                      : t('billing.upgrade')}
-                </Button>
+                <div {...stylex.props(styles.actionRow)}>
+                  <Button
+                    disabled={
+                      !canManage ||
+                      pendingAction !== null ||
+                      cancelCheckoutPending ||
+                      paymentProcessing ||
+                      externalCheckoutPending
+                    }
+                    onClick={onUpgrade}
+                  >
+                    {pendingAction === 'checkout' ? <Spinner size="small" /> : null}
+                    {checkoutInProgress
+                      ? t('billing.continueCheckout')
+                      : canScheduleAfterGift
+                        ? t('billing.subscribeAfterGift')
+                        : t('billing.upgrade')}
+                  </Button>
+                  {hasCancelableCheckout && canManage && onCancelCheckout ? (
+                    <Button
+                      variant="secondary"
+                      disabled={
+                        pendingAction !== null || cancelCheckoutPending || paymentProcessing
+                      }
+                      onClick={onCancelCheckout}
+                    >
+                      {cancelCheckoutPending ? <Spinner size="small" /> : null}
+                      {t('billing.cancelCheckout')}
+                    </Button>
+                  ) : null}
+                </div>
                 <SubscribeConsentNotice />
               </div>
             )}
@@ -1340,7 +1349,6 @@ export function BillingSettingsView({
             <ul {...stylex.props(styles.perks)}>
               {[
                 t('billing.perkUnlimitedSessions'),
-                t('billing.perkUnlimitedTurns'),
                 t('billing.perkUnlimitedMembers'),
                 t('billing.perkSeatBilling'),
               ].map((perk) => (
@@ -1494,7 +1502,9 @@ export function BillingSettingsView({
                     event.key === 'Enter' &&
                     code.trim() &&
                     !redeemPending &&
-                    !checkoutInProgress
+                    !overview.subscriptionSetupPending &&
+                    !paymentProcessing &&
+                    !externalCheckoutPending
                   ) {
                     onRedeemCode(code.trim());
                   }
@@ -1507,7 +1517,13 @@ export function BillingSettingsView({
             <Button
               variant="secondary"
               size="small"
-              disabled={redeemPending || checkoutInProgress || !code.trim()}
+              disabled={
+                redeemPending ||
+                overview.subscriptionSetupPending ||
+                paymentProcessing ||
+                externalCheckoutPending ||
+                !code.trim()
+              }
               onClick={() => onRedeemCode(code.trim())}
             >
               {redeemPending ? <Spinner size="small" /> : null}
@@ -1595,7 +1611,7 @@ export function BillingSettingsView({
           ) : (
             <button
               type="button"
-              disabled={cancelPending}
+              disabled={cancelPending || livePendingUpdate !== null}
               onClick={onCancelSubscription}
               {...stylex.props(styles.quietAction, styles.quietActionDanger)}
             >

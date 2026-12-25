@@ -14,9 +14,15 @@ product IPC authority. Public browser views and preview frames have no product
 IPC authority. Launch requests carry only a launcher id and absolute target path;
 main resolves built-ins and natively approved, main-stored custom commands. Never
 accept command specifications from a launch or probe request.
-Default-application opening accepts only known document suffixes or ordinary
-folders and opens the policy-checked real path. Unknown file types return
-`unsupported_file_type`; Reveal and configured editors remain available. On macOS,
+For ordinary remote Session control, expose only Stop and Steer to product
+windows. Keep proofs and CLI credentials out of the renderer. The authenticated
+daemon checks ownership and constructs the final [request](../../../../../.agents/docs/rpc-loro-streams-rpc.md#ordinary-session-control).
+Default-application opening refuses types whose default handler runs them
+(programs, installers, scripts with an interpreter launcher, shortcuts and URL
+locators, Linux launchers; `.js` on Windows) and, outside Windows, untyped files
+with an execute bit; every other file or ordinary folder opens at the
+policy-checked real path. Refusals return `unsupported_file_type`, and the
+renderer says why; Reveal and configured editors remain available. On macOS,
 refuse bundle targets by their own name and documents inside ancestors with a
 bundle suffix and an `Info.plist` marker; bundle-like repository names alone do
 not block their documents.

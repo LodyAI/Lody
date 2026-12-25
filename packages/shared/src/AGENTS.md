@@ -49,19 +49,20 @@ Parent contracts apply. Before changing MCP catalog serialization, also read
 ## Encrypted feature RPC
 
 - `e2ee-rpc.ts` `E2EE_RPC_POLICIES` is the one exhaustive table of admitted methods: its
-  lane (read, or write with an execution claim) and its scope decide who may sign and
-  which authority the receiving machine applies. Signer preparation, reply verification
-  and the receiver all derive from it; a new Machine RPC method must be classified there
-  or named local-only. `machine` work stays the machine owner's own membership.
+  lane (read, or write with an execution claim) and scope decide who may sign and which
+  authority the receiving machine applies. Signer preparation, reply verification and
+  the receiver derive from it; a new Machine RPC method must be classified there
+  or named local-only. `machine` work stays the machine owner's membership;
+  `ownerOnly` entries refuse shared members with `e2ee_machine_not_owned`.
   `session` and `project` work may come from a shared member, is authorized against what
-  it names and runs as the verified signer, passed beside the signed request, never a
+  it names and runs as the verified signer passed beside the request, never a
   requested user. `session-read` methods also accept a current, revocable Session read
-  grant ([session access](../../../specs/session-access.md)), rechecked per reply frame;
+  grant ([session access](../../../specs/session-access.md)), rechecked per frame;
   an unknown Session is a denial. Guests never sign writes or project reads.
 - `remoteControl` methods need the target's `e2eeRemoteControl` capability: the shared
   adapter refuses before signing, because an older machine drops the frame unread. A
   steer refused that way returns `unsupported`, a proven non-delivery that becomes a
-  follow-up. CLI senders of an encrypted workspace use only its signed channel and never
+  follow-up message. CLI senders of an encrypted workspace use only its signed channel and never
   the plaintext Machine RPC token.
 
 Encrypted Roost syncs directly over `lody-ec` (`LSCE v2` `roost-update`, updates only),
@@ -71,16 +72,16 @@ permission responses (`outcome.e2eeIntent`, kind `4`) verify at execution.
 
 ## Code Collab
 
-- `codeCollabDiffBlobs` v1 gates the additive manifest/blob methods and opaque
-  `[path, 'v']` generation siblings. Legacy file rows stay strict and unchanged;
-  content hashes travel only through owner-scoped RPC, never the shared index.
-- Encrypted manifest/blob calls are `session-read` methods without execution claims or
-  write-operation logs, so a Guest with a current read grant may view them; every
-  write-lane Code Collab method stays refused for Guests. Manifest file-read failures, including path
-  containment refusals, are per-file; request authorization and validation still reject
-  the request.
-- File-index generation siblings count toward whole-state row/byte limits and
-  every publication batch budget. Reserve their space before selecting file paths.
+- [Code Collab v3](../../../specs/code-collab-v3.md) requires per-plane negotiation.
+  Keep context local. E2EE Save requires Files, Save and journaled machine-owner writes.
+  Cap envelopes at 256 KiB. Only confirmed pre-dispatch incompatibility permits
+  fallback. Reconcile writes by save ID.
+- `codeCollabDiffBlobs` v1 gates manifest/blob RPCs and opaque `[path, 'v']` siblings.
+  Preserve strict legacy rows. Only owner-scoped RPCs carry hashes. Reserve siblings
+  against index row/byte and every publication batch budget before selecting paths.
+- Encrypted manifest/blob reads use `session-read` without execution claims or write logs.
+  Guests need current read grants and cannot write. File failures, including containment,
+  affect individual files. Authorization and validation failures reject the request.
   [Rationale](../../../.agents/notes/implemented/architecture/2026-10-31-remote-diff-transport.md).
 
 ## Workspace MCP / Roles
@@ -117,6 +118,15 @@ permission responses (`outcome.e2eeIntent`, kind `4`) verify at execution.
 - Wire schemas are strict: unknown fields fail validation, never pass through.
   `.brand()` marks branded id types; transport-local DTOs stay separate from
   durable history shapes.
+- `planSessionImageCompression` keeps screenshots, PNG, WebP, transparent,
+  animated, and long (`>= 3:1`) images lossless at original dimensions (`supportsTrueLossless`
+  only for verified bit-exact encoders, never browser Canvas WebP) and routes
+  oversized protected or animated inputs above `SESSION_IMAGE_PROMPT_MAX_RAW_BYTES`
+  (`3.75 MiB` raw / `5 MiB` Base64) to `fallback-file`, while keeping
+  `SESSION_IMAGE_MAX_SIZE_BYTES` at `5 MiB` for storage/wire compatibility.
+  Keep `image-sniff.ts` and Rust `lody-ports::image_sniff` aligned: bytes win
+  over declared MIME, non-images/disallowed rasters fail or degrade, and
+  unrecognized bytes preserve normalized hints.
 - ACP extension dictionaries retain declared `_meta`/extension keys; closed
   execution configuration still selects declared fields.
 - `resolveSessionAcpTargetId` never returns `pendingAcpFork` (prevents resume/archive hijacking parent threads); use `resolveForkableAcpOrigin` for native fork and `resolveSessionAcpIdentity` for dispatch mode.
@@ -151,6 +161,13 @@ permission responses (`outcome.e2eeIntent`, kind `4`) verify at execution.
 - `computeActivityWatermarkPatch` in `status-view/meta.ts` is the sole monotonic
   patch planner for `lastMessageAt`, `unreadMessageAt`, `settledAt`, and
   `snoozedUntil`.
+
+## Bots
+
+- Update `SessionMeta.bot` with `patchSessionBotMarker` (`bot-session.ts`) to preserve `botId`, `contextKind`, and `contextKey` (`null` clears pending-decision fields; `undefined` retains them).
+- Verify Workspace Flock `WorkspaceBot` rows with `verifyWorkspaceBot` (`workspace-bot.ts`, returning branded `VerifiedWorkspaceBot`) before trusting `kind`, `ownerUserId`, or primary `workspaceId`.
+- Normalize persisted MCP selections with `normalizeMcpServerIdSelection` (`workspace-mcp.ts`) so absent (`undefined`) stays distinct from empty (`[]`).
+- Serialize JSON inside XML prompt envelopes with `escapeJsonForXmlTag` or `formatJsonTagEnvelope` (`bot-envelope.ts`), escaping `<` as `\u003c`.
 
 ## ACP history application
 

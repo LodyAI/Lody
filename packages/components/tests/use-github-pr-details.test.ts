@@ -10,10 +10,23 @@ import {
 } from '../src/atoms/session-pr-merge-status';
 import {
   GitHubMergeError,
+  GitHubRateLimitError,
   type GitHubCheckRunsSummary,
   type GitHubMergeResult,
   type GitHubPullRequestDetails,
+  type MachineId,
 } from '@lody/shared';
+import { userAtom } from '../src/atoms';
+import { runtimeAtom } from '../src/atoms/runtime';
+import { setWorkspaceContextAtom } from '../src/atoms/workspace-context';
+import {
+  LOCAL_PLATFORM_CAPABILITIES,
+  createStaticStore,
+  type PlatformProvider,
+} from '@lody/platform';
+import { PlatformContext } from '@lody/platform/react';
+import { resolveGitHubPrFallbackMachineId } from '../src/hooks/use-machine-github-pr-fallback';
+import { clearPublicGitHubRepoProbeCacheForTest } from '../src/hooks/use-github-pr-identity';
 
 const githubMocks = vi.hoisted(() => ({
   githubBranchExists: vi.fn(),
@@ -156,9 +169,10 @@ import type {
   UseGitHubPrDetailsResult,
 } from '../src/hooks/use-github-pr-details';
 
-const { getAuthRecoveryBackoffMs, useGitHubPrDetails } =
+const { clearPublicPrMemoryCacheForTest, getAuthRecoveryBackoffMs, useGitHubPrDetails } =
   await import('../src/hooks/use-github-pr-details');
-const { useGitHubPrDiff } = await import('../src/hooks/use-github-pr-diff');
+const { reconstructTextPairFromUnifiedPatch, useGitHubPrDiff } =
+  await import('../src/hooks/use-github-pr-diff');
 const { TestCloudPlatformProvider, TestOrdinaryWorkspaceProvider } =
   await import('./test-platform');
 
@@ -297,6 +311,8 @@ describe('useGitHubPrDetails target isolation', () => {
   };
 
   beforeEach(() => {
+    clearPublicGitHubRepoProbeCacheForTest();
+    clearPublicPrMemoryCacheForTest();
     vi.stubGlobal(
       'fetch',
       vi.fn(async () => new Response(null, { status: 404 }))
@@ -888,6 +904,47 @@ describe('useGitHubPrDetails target isolation', () => {
     });
   });
 
+  it('sets optimistic queued session merge status on enqueue and clears it on dequeue', async () => {
+    identityMocks.versions = { repositoryId: 123, repoFullName: 'loro-dev/lody' };
+    await renderHook({
+      sessionId: 'session-queue',
+      workspaceId: 'workspace-1',
+      repoFullName: 'loro-dev/lody',
+      prNumber: 1,
+    });
+    await waitForResult((result) => result.state === 'ready' && !result.isRevalidating);
+    const store = currentStore!;
+
+    githubMocks.githubMergePullRequest.mockResolvedValueOnce({
+      queued: true,
+      merged: false,
+      message: 'Added to the merge queue',
+    });
+    let outcome: unknown;
+    await act(async () => {
+      outcome = await currentResult?.mergePullRequest('merge');
+    });
+    expect(outcome).toBe('enqueued');
+    expect(store.get(sessionPrMergeStatusesAtom)['session-queue']).toEqual({
+      phase: 'queued',
+      prNumber: 1,
+      repoFullName: 'loro-dev/lody',
+    });
+
+    githubMocks.githubDequeuePullRequest.mockResolvedValueOnce(undefined);
+    let dequeued: unknown;
+    await act(async () => {
+      dequeued = await currentResult?.dequeuePullRequest();
+    });
+    expect(dequeued).toBe(true);
+    expect(store.get(sessionPrMergeStatusesAtom)['session-queue']).toBeUndefined();
+    expect(currentResult?.data?.pullRequest.mergeQueue).toMatchObject({
+      enabled: true,
+      inQueue: false,
+      entry: null,
+    });
+  });
+
   it('reports ready-for-review as not done when the PR cannot be addressed', async () => {
     githubMocks.githubFetchPullRequestDetails.mockImplementation(
       async (_token: string, _repoFullName: string, prNumber: number) =>
@@ -1298,6 +1355,8 @@ describe('useGitHubPrDetails target isolation', () => {
       }
       expect(latest?.state).toBe('error');
       expect(latest?.error).toBeInstanceOf(Error);
+      // E2EE workspaces must never leak private repo names to unauthenticated api.github.com.
+      expect(fetchSpy).not.toHaveBeenCalled();
     } finally {
       fetchSpy.mockRestore();
     }
@@ -1343,6 +1402,337 @@ describe('useGitHubPrDetails target isolation', () => {
       expect(fetchSpy).not.toHaveBeenCalled();
       expect(latest?.error).toBeNull();
       expect(latest?.state).not.toBe('error');
+    } finally {
+      fetchSpy.mockRestore();
+    }
+  });
+
+  it('surfaces a rate-limit error instead of repo_not_linked when the public-repo probe hits 403 rate limit', async () => {
+    clearPublicGitHubRepoProbeCacheForTest();
+    clearPublicPrMemoryCacheForTest();
+    identityMocks.versions = null;
+    cacheMocks.readPrCacheEntry.mockResolvedValue(null);
+    const unlinkedError = Object.assign(new Error('Repository is not linked to this workspace'), {
+      code: 'repo_not_linked',
+    });
+    githubTokenMockModule.withGitHubTokenRetry.mockRejectedValueOnce(unlinkedError);
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(
+        async () =>
+          new Response(JSON.stringify({ message: 'API rate limit exceeded' }), {
+            status: 403,
+            headers: { 'x-ratelimit-remaining': '0', 'x-ratelimit-reset': '1800000000' },
+          })
+      )
+    );
+
+    await renderHook({
+      workspaceId: 'workspace-1',
+      repoFullName: 'oss-org/rate-limited-repo',
+      prNumber: 77,
+    });
+    await waitForResult((result) => result.state === 'error');
+
+    expect(currentResult?.error).toBeInstanceOf(GitHubRateLimitError);
+    expect(currentResult?.error?.message).toContain('rate limit');
+  });
+
+  it('follows same-host redirects for unassociated renamed public repositories and renders patch diffs without contents API calls', async () => {
+    clearPublicGitHubRepoProbeCacheForTest();
+    clearPublicPrMemoryCacheForTest();
+    identityMocks.versions = null;
+    cacheMocks.readPrCacheEntry.mockResolvedValue(null);
+    const unlinkedError = Object.assign(new Error('Repository is not linked to this workspace'), {
+      code: 'repo_not_linked',
+    });
+    githubTokenMockModule.withGitHubTokenRetry.mockRejectedValueOnce(unlinkedError);
+    const fetchSpy = vi.fn(async () => {
+      const response = new Response(
+        JSON.stringify({ id: 555, private: false, full_name: 'oss-org/new-name' }),
+        { status: 200 }
+      );
+      Object.defineProperty(response, 'url', {
+        value: 'https://api.github.com/repos/oss-org/new-name',
+      });
+      return response;
+    });
+    vi.stubGlobal('fetch', fetchSpy);
+    githubMocks.githubFetchPullRequestDetails.mockResolvedValueOnce(
+      createPullRequest(305, { title: 'Renamed repo PR' })
+    );
+
+    await renderHook({
+      workspaceId: 'workspace-1',
+      repoFullName: 'oss-org/old-name',
+      prNumber: 305,
+    });
+    await waitForResult((result) => result.state === 'ready');
+
+    expect(currentResult?.data?.pullRequest.title).toBe('Renamed repo PR');
+    expect(currentResult?.readSource).toBe('public');
+    expect(githubMocks.githubFetchPullRequestDetails.mock.calls.at(-1)?.[1]).toBe(
+      'oss-org/new-name'
+    );
+
+    const reconstructed = reconstructTextPairFromUnifiedPatch(
+      '@@ -1,3 +1,3 @@\n line1\n-oldLine\n+newLine\n line3'
+    );
+    expect(reconstructed).toEqual({
+      oldText: 'line1\noldLine\nline3',
+      newText: 'line1\nnewLine\nline3',
+    });
+  });
+
+  it('falls back to machine-local gh RPC before unauthenticated API for unlinked repos, and drops to public API if gh is missing', async () => {
+    clearPublicGitHubRepoProbeCacheForTest();
+    clearPublicPrMemoryCacheForTest();
+    identityMocks.versions = null;
+    cacheMocks.readPrCacheEntry.mockResolvedValue(null);
+    const unlinkedError = Object.assign(new Error('Repository is not linked to this workspace'), {
+      code: 'repo_not_linked',
+    });
+    githubTokenMockModule.withGitHubTokenRetry.mockRejectedValueOnce(unlinkedError);
+    const fetchSpy = vi.fn(async () => new Response(null, { status: 404 }));
+    vi.stubGlobal('fetch', fetchSpy);
+
+    const machineId = 'machine-local-1' as MachineId;
+    const requestMachineGitHostControl = vi.fn(async () => ({
+      type: 'machine/git-host-control' as const,
+      ok: true as const,
+      mrDetails: {
+        pullRequest: createPullRequest(661, { title: 'Private repo via local gh' }),
+        reviewThreads: [],
+        reviews: [],
+        issueComments: [],
+        checkRuns: EMPTY_CHECK_RUNS,
+      },
+    }));
+
+    const store = createStore();
+    store.set(userAtom, { id: 'test-cloud-account' } as never);
+    store.set(setWorkspaceContextAtom, {
+      workspaceId: 'workspace-1' as never,
+      slug: 'workspace-1',
+    });
+    store.set(workspaceContentModeAtom, {
+      accountId: 'test-cloud-account',
+      workspaceId: 'workspace-1',
+      workspaceSlug: 'workspace-1',
+      descriptor: { workspaceId: 'workspace-1', contentMode: 'plaintext', contentModeVersion: 1 },
+    });
+    store.set(runtimeAtom, {
+      workspaceId: 'workspace-1',
+      workspaceSlug: 'workspace-1',
+      requestMachineGitHostControl,
+    } as never);
+
+    let latest: UseGitHubPrDetailsResult | null = null;
+    function FallbackProbe() {
+      const result = useGitHubPrDetails({
+        workspaceId: 'workspace-1',
+        repoFullName: 'recall-org/Recall',
+        prNumber: 661,
+        fallbackMachineId: machineId,
+      });
+      useEffect(() => {
+        latest = result;
+      }, [result]);
+      return null;
+    }
+
+    container = document.createElement('div');
+    document.body.appendChild(container);
+    root = createRoot(container);
+    await act(async () => {
+      root?.render(
+        createElement(
+          TestCloudPlatformProvider,
+          null,
+          createElement(Provider, { store }, createElement(FallbackProbe))
+        )
+      );
+    });
+    for (let i = 0; i < 30 && latest?.state !== 'ready'; i++) {
+      await act(async () => {
+        await Promise.resolve();
+      });
+    }
+
+    expect(latest?.state).toBe('ready');
+    expect(latest?.readSource).toBe('machine-gh');
+    expect(latest?.canWrite).toBe(false);
+    expect(latest?.data?.pullRequest.title).toBe('Private repo via local gh');
+    expect(requestMachineGitHostControl).toHaveBeenCalledWith(machineId, {
+      action: 'github-pr-get-details',
+      repoFullName: 'recall-org/Recall',
+      prNumber: 661,
+    });
+    // Must not burn an unauthenticated browser probe when machine gh succeeded.
+    expect(fetchSpy).not.toHaveBeenCalled();
+  });
+
+  it('enforces local IPC and E2EE owned-machine boundaries when selecting a GitHub PR fallback machine', () => {
+    const localId = 'm-local' as MachineId;
+    const remoteOwnedId = 'm-remote-owned' as MachineId;
+    const remoteSharedId = 'm-remote-shared' as MachineId;
+    const visibleMachines = new Map([
+      [localId, { id: localId, protocolCapabilities: { gitHostControl: 4 } }],
+      [
+        remoteOwnedId,
+        { id: remoteOwnedId, protocolCapabilities: { gitHostControl: 4, e2eeRemoteControl: 1 } },
+      ],
+      [
+        remoteSharedId,
+        { id: remoteSharedId, protocolCapabilities: { gitHostControl: 4, e2eeRemoteControl: 1 } },
+      ],
+    ]);
+
+    // Plaintext cloud workspace: remote machine must NOT be used for ambient gh credentials.
+    expect(
+      resolveGitHubPrFallbackMachineId({
+        isLocalPlatform: false,
+        workspaceId: 'ws-1',
+        legacyStatus: 'allowed',
+        runtimeWorkspaceId: 'ws-1',
+        runtimeContentMode: 'ordinary',
+        runtimeProtectedRpcAvailable: false,
+        preferredMachineId: remoteOwnedId,
+        localMachineId: null,
+        localCliStarting: false,
+        realOnlineMachineIds: new Set([remoteOwnedId]),
+        visibleMachines,
+        ownedMachineIds: new Set([remoteOwnedId]),
+      })
+    ).toBeNull();
+
+    // Unlocked E2EE workspace: owned remote machine is eligible, encrypted shared machine is never eligible.
+    expect(
+      resolveGitHubPrFallbackMachineId({
+        isLocalPlatform: false,
+        workspaceId: 'ws-e2ee',
+        legacyStatus: 'blocked',
+        runtimeWorkspaceId: 'ws-e2ee',
+        runtimeContentMode: 'e2ee',
+        runtimeProtectedRpcAvailable: true,
+        preferredMachineId: remoteSharedId,
+        localMachineId: null,
+        localCliStarting: false,
+        realOnlineMachineIds: new Set([remoteOwnedId, remoteSharedId]),
+        visibleMachines,
+        ownedMachineIds: new Set([remoteOwnedId, remoteSharedId]),
+        encryptedSharedMachineIds: new Set([remoteSharedId]),
+      })
+    ).toBe(remoteOwnedId);
+  });
+
+  it('loads PR details via local machine gh in local-only builds without cloud queries or public GitHub probes, and settles to error when gh is unavailable', async () => {
+    clearPublicGitHubRepoProbeCacheForTest();
+    clearPublicPrMemoryCacheForTest();
+    const fetchSpy = vi
+      .spyOn(globalThis, 'fetch')
+      .mockResolvedValue(new Response(null, { status: 404 }));
+
+    const localPlatform: PlatformProvider = {
+      kind: 'local',
+      identity: {
+        session: createStaticStore({ status: 'unauthenticated' }),
+        signOut: async () => {},
+      },
+      workspaces: {
+        state: createStaticStore({
+          status: 'ready',
+          workspaces: [],
+          activeWorkspaceId: null,
+        }),
+        setActive: async () => {},
+      },
+      capabilities: LOCAL_PLATFORM_CAPABILITIES,
+      cloudApi: null,
+      sync: { mode: 'local' },
+    };
+
+    const machineId = 'machine-local-only' as MachineId;
+    const requestMachineGitHostControl = vi.fn(async () => ({
+      type: 'machine/git-host-control' as const,
+      ok: true as const,
+      mrDetails: {
+        pullRequest: createPullRequest(901, { title: 'Local-only desktop PR via gh' }),
+        reviewThreads: [],
+        reviews: [],
+        issueComments: [],
+        checkRuns: EMPTY_CHECK_RUNS,
+      },
+    }));
+
+    const store = createStore();
+    store.set(setWorkspaceContextAtom, {
+      workspaceId: 'lw_local_only' as never,
+      slug: 'local',
+    });
+    store.set(runtimeAtom, {
+      workspaceId: 'lw_local_only',
+      workspaceSlug: 'local',
+      requestMachineGitHostControl,
+    } as never);
+
+    let latest: UseGitHubPrDetailsResult | null = null;
+    function LocalProbe({ fallback }: { fallback: MachineId | null }) {
+      const value = useGitHubPrDetails({
+        workspaceId: 'lw_local_only',
+        repoFullName: 'corp/local-private',
+        prNumber: 901,
+        fallbackMachineId: fallback,
+      });
+      useEffect(() => {
+        latest = value;
+      }, [value]);
+      return null;
+    }
+
+    container = document.createElement('div');
+    document.body.appendChild(container);
+    root = createRoot(container);
+    try {
+      await act(async () => {
+        root?.render(
+          createElement(
+            PlatformContext.Provider,
+            { value: localPlatform },
+            createElement(Provider, { store }, createElement(LocalProbe, { fallback: machineId }))
+          )
+        );
+      });
+      for (let i = 0; i < 30 && latest?.state !== 'ready'; i++) {
+        await act(async () => {
+          await Promise.resolve();
+        });
+      }
+
+      expect(latest?.state).toBe('ready');
+      expect(latest?.readSource).toBe('machine-gh');
+      expect(latest?.data?.pullRequest.title).toBe('Local-only desktop PR via gh');
+      expect(fetchSpy).not.toHaveBeenCalled();
+
+      // Without a local gh fallback machine, local-only builds must settle cleanly to error instead of hanging.
+      await act(async () => {
+        root?.render(
+          createElement(
+            PlatformContext.Provider,
+            { value: localPlatform },
+            createElement(Provider, { store }, createElement(LocalProbe, { fallback: null }))
+          )
+        );
+      });
+      for (let i = 0; i < 20 && latest?.state !== 'error'; i++) {
+        await act(async () => {
+          await Promise.resolve();
+        });
+      }
+
+      expect(latest?.state).toBe('error');
+      expect(latest?.error?.message).toContain('GitHub CLI (gh)');
+      expect(fetchSpy).not.toHaveBeenCalled();
     } finally {
       fetchSpy.mockRestore();
     }

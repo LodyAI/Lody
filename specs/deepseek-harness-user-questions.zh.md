@@ -28,7 +28,7 @@ Harness 保留精确存活实例与运行时根 Agent 校验。adapter 只接管
 
 ## 限制与证据
 
-SDK 1.3 的旧 AgentSideConnection 无法取消单个已发出的表单请求。工具 abort 会
+适配器使用的旧 AgentSideConnection 不会取消单个已发出的表单请求。工具 abort 会
 释放 adapter 等待，但已发送的卡片可能保留到用户关闭或整轮取消。本修订不保证
 独立工具 abort 时立即移除卡片。
 

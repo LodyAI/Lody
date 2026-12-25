@@ -1,0 +1,1812 @@
+#![forbid(unsafe_code)]
+
+use crate::task_scope::TaskSpawner;
+use crate::{DaemonDependencies, DaemonRuntime};
+use lody_app::{PortError, PortErrorKind, PortResult, SessionId, StorageLeaseMode, WorkspaceId};
+use lody_kernel::{
+    ManagedRunExitOutcome, ManagedRunSummaryInput, WaitCheckInput, WaitTransitionDecision,
+    decide_wait_transition, evaluate_capacity_observation, format_managed_run_summary,
+    parse_pull_request_url, pull_request_checkpoint_id, workflow_checkpoint_id,
+};
+use lody_ports::{
+    AutomationEvidenceEntry, AutomationHostOps, AutomationMatchResult, AutomationProgramContext,
+    AutomationReadObservation, AutomationRunExit, AutomationRunOutcome, AutomationWaitCompletion,
+    AutomationWaitRecord, AutomationWorkspaceScope, SessionMetaSnapshot, SessionPullRequestLink,
+    SessionRunStatus,
+};
+use lody_telemetry::ResultObserveExt as _;
+use parking_lot::Mutex;
+use serde_json::{Value, json};
+use std::collections::{BTreeMap, HashMap, HashSet};
+use std::fs::{self, File, OpenOptions};
+use std::io::Write;
+use std::path::{Path, PathBuf};
+use std::process::Stdio;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::Duration;
+use tokio::io::AsyncReadExt;
+use tokio::process::Command;
+use tokio::sync::{Notify, watch};
+
+pub const MANAGED_RUN_LOG_LIMIT_BYTES: usize = 16 * 1024 * 1024;
+pub const MANAGED_RUN_TAIL_BYTES: usize = 4 * 1024;
+const MANAGED_RUN_LOG_RETENTION_MS: i64 = 7 * 24 * 60 * 60_000;
+const TERMINAL_WAIT_RETENTION_MS: i64 = 48 * 60 * 60_000;
+const POST_EXIT_PIPE_DRAIN_TIMEOUT: Duration = Duration::from_millis(250);
+const WORKFLOW_OBSERVATION_FRESHNESS_MS: i64 = 120_000;
+pub(crate) const SIGNING_RETRY_DELAY_MS: i64 = 15_000;
+pub(crate) const DISPATCH_RECONCILE_DELAY_MS: i64 = 5_000;
+
+fn pull_request_repo_key(url: &str) -> Option<String> {
+    let (provider, base, repo, _) = parse_pull_request_url(url)?;
+    Some(format!(
+        "{provider}|{}|{}",
+        base.to_ascii_lowercase(),
+        repo.to_ascii_lowercase()
+    ))
+}
+
+/// Keep only the last linked PR per repository, matching the TS reader selection.
+fn current_pull_requests_by_repository(
+    links: &[SessionPullRequestLink],
+) -> Vec<&SessionPullRequestLink> {
+    let mut last_idx_by_repo: HashMap<String, usize> = HashMap::new();
+    for (idx, link) in links.iter().enumerate() {
+        if let Some(key) = pull_request_repo_key(&link.url) {
+            last_idx_by_repo.insert(key, idx);
+        }
+    }
+    links
+        .iter()
+        .enumerate()
+        .filter(|(idx, link)| {
+            pull_request_repo_key(&link.url)
+                .and_then(|key| last_idx_by_repo.get(&key).copied())
+                .is_none_or(|last| last == *idx)
+        })
+        .map(|(_, link)| link)
+        .collect()
+}
+
+/// Current per-repository PR links that can still supply workflow evidence.
+pub(crate) fn current_workflow_pull_requests(
+    links: &[SessionPullRequestLink],
+) -> Vec<&SessionPullRequestLink> {
+    current_pull_requests_by_repository(links)
+        .into_iter()
+        .filter(|link| matches!(link.status.as_str(), "open" | "draft"))
+        .collect()
+}
+
+struct ManagedRunEntry {
+    gen_id: u64,
+    cancel_tx: watch::Sender<bool>,
+    done_tx: watch::Sender<bool>,
+}
+
+struct ManagedRunOutputState {
+    tail: Vec<u8>,
+    bytes_written: usize,
+    truncated: bool,
+    log_file: Option<File>,
+}
+
+#[derive(Default)]
+pub struct ManagedRunRegistry {
+    next_gen: AtomicU64,
+    active: Mutex<HashMap<String, ManagedRunEntry>>,
+}
+
+pub struct ManagedRunLaunchSpec {
+    pub scope: AutomationWorkspaceScope,
+    pub wait_id: String,
+    pub command: String,
+    pub args: Vec<String>,
+    pub cwd: PathBuf,
+    pub env: BTreeMap<String, String>,
+    pub log_path: PathBuf,
+    pub tonbo_hold: Option<Arc<crate::tonbo_hold::TonboHoldManager>>,
+}
+
+#[cfg(unix)]
+async fn terminate_process_group(pgid: Option<u32>) {
+    let Some(pid) = pgid.filter(|p| *p > 0) else {
+        return;
+    };
+    let neg = format!("-{pid}");
+    // Pass `--` before the negative PGID so procps-ng >= 4 treats `-<pgid>` as a PGID, not flags.
+    Command::new("/bin/kill")
+        .args(["-TERM", "--", &neg])
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status()
+        .await
+        .log_trace_if_err("automation.kill_pgid_term");
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    Command::new("/bin/kill")
+        .args(["-KILL", "--", &neg])
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status()
+        .await
+        .log_trace_if_err("automation.kill_pgid_kill");
+}
+
+#[cfg(not(unix))]
+async fn terminate_process_group(_pgid: Option<u32>) {}
+
+impl ManagedRunRegistry {
+    pub fn is_live(&self, wait_id: &str) -> bool {
+        self.active.lock().contains_key(wait_id)
+    }
+
+    pub fn stop(&self, wait_id: &str) {
+        if let Some(entry) = self.active.lock().remove(wait_id) {
+            entry
+                .cancel_tx
+                .send(true)
+                .log_trace_if_err("automation.stop_send");
+        }
+    }
+
+    pub async fn stop_and_wait(&self, wait_id: &str) {
+        let mut rx_opt = self.active.lock().remove(wait_id).map(|entry| {
+            entry
+                .cancel_tx
+                .send(true)
+                .log_trace_if_err("automation.stop_send");
+            entry.done_tx.subscribe()
+        });
+        if let Some(ref mut rx) = rx_opt
+            && !*rx.borrow_and_update()
+        {
+            tokio::time::timeout(Duration::from_millis(500), rx.changed())
+                .await
+                .log_trace_if_err("automation.stop_wait_timeout");
+        }
+    }
+
+    pub fn stop_all(&self) {
+        let handles: Vec<watch::Sender<bool>> = self
+            .active
+            .lock()
+            .drain()
+            .map(|(_, entry)| entry.cancel_tx)
+            .collect();
+        for cancel_tx in handles {
+            cancel_tx
+                .send(true)
+                .log_trace_if_err("automation.stop_all_send");
+        }
+    }
+
+    fn remove_if_gen(&self, wait_id: &str, gen_id: u64) {
+        let mut guard = self.active.lock();
+        if guard.get(wait_id).is_some_and(|e| e.gen_id == gen_id) {
+            guard.remove(wait_id);
+        }
+    }
+
+    pub fn spawn_managed_run(
+        self: &Arc<Self>,
+        spawner: &TaskSpawner,
+        deps: Arc<DaemonDependencies>,
+        wake_notify: Arc<Notify>,
+        spec: ManagedRunLaunchSpec,
+    ) {
+        let (cancel_tx, mut cancel_rx) = watch::channel(false);
+        let (done_tx, _done_rx) = watch::channel(false);
+        let run_gen = {
+            let mut guard = self.active.lock();
+            if guard.contains_key(&spec.wait_id) {
+                return;
+            }
+            let gen_id = self.next_gen.fetch_add(1, Ordering::Relaxed) + 1;
+            guard.insert(
+                spec.wait_id.clone(),
+                ManagedRunEntry {
+                    gen_id,
+                    cancel_tx,
+                    done_tx: done_tx.clone(),
+                },
+            );
+            gen_id
+        };
+
+        let registry = Arc::clone(self);
+        let spawner_inner = spawner.clone();
+        let hold_guard = spec.tonbo_hold.as_ref().map(|hold| {
+            hold.enter_work(format!(
+                "managed-run:{}:{}",
+                spec.scope.workspace_id.0, spec.wait_id
+            ))
+        });
+        drop(spawner.spawn_cooperative(move |scope_cancel| async move {
+            let _hold_guard = hold_guard;
+            let wait_id = spec.wait_id.clone();
+            let scope = spec.scope.clone();
+            let now_start = deps.clock.now_epoch_ms().as_i64();
+            if let Some(parent) = spec.log_path.parent() {
+                fs::create_dir_all(parent).log_debug_if_err("automation.create_log_dir");
+                prune_old_logs(parent, now_start);
+            }
+
+            let log_file = open_private_log_file(&spec.log_path);
+
+            if *cancel_rx.borrow_and_update() || scope_cancel.is_cancelled() {
+                registry.remove_if_gen(&wait_id, run_gen);
+                done_tx
+                    .send(true)
+                    .log_trace_if_err("automation.run_done_signal");
+                return;
+            }
+
+            let mut cmd = Command::new(&spec.command);
+            cmd.args(&spec.args)
+                .current_dir(&spec.cwd)
+                .env_clear()
+                .envs(&spec.env)
+                .stdin(Stdio::null())
+                .stdout(Stdio::piped())
+                .stderr(Stdio::piped())
+                .kill_on_drop(true);
+            #[cfg(unix)]
+            {
+                cmd.process_group(0);
+            }
+
+            let mut child = match cmd.spawn() {
+                Ok(c) => c,
+                Err(err) => {
+                    lody_telemetry::tracing::warn!(
+                        workspace_id = %scope.workspace_id.0,
+                        wait_id = %wait_id,
+                        command = %spec.command,
+                        error = %err,
+                        "automation managed run spawn failed"
+                    );
+                    registry.remove_if_gen(&wait_id, run_gen);
+                    deps.automation_store
+                        .record_run_exit(
+                            &scope,
+                            &wait_id,
+                            &AutomationRunExit {
+                                ended_at: deps.clock.now_epoch_ms().as_i64(),
+                                outcome: AutomationRunOutcome::SpawnFailed,
+                                exit_code: None,
+                                signal: None,
+                                error: Some(err.to_string().chars().take(2_000).collect()),
+                                tail: String::new(),
+                                log_truncated: false,
+                            },
+                            deps.clock.now_epoch_ms().as_i64(),
+                        )
+                        .log_warn_if_err("automation.record_spawn_failed");
+                    wake_notify.notify_one();
+                    done_tx
+                        .send(true)
+                        .log_trace_if_err("automation.run_done_signal");
+                    return;
+                }
+            };
+
+            let child_pid = child.id();
+            if let Some(pid) = child_pid {
+                deps.automation_store
+                    .record_run_pid(&scope, &wait_id, pid, deps.clock.now_epoch_ms().as_i64())
+                    .log_warn_if_err("automation.record_run_pid");
+            }
+
+            let mut stdout = child.stdout.take();
+            let mut stderr = child.stderr.take();
+            let shared_buf = Arc::new(Mutex::new(ManagedRunOutputState {
+                tail: Vec::new(),
+                bytes_written: 0,
+                truncated: false,
+                log_file,
+            }));
+
+            let out_buf = Arc::clone(&shared_buf);
+            let mut stdout_task = spawner_inner.spawn_tracked(async move {
+                if let Some(mut r) = stdout.take() {
+                    let mut chunk = [0u8; 4096];
+                    while let Ok(n) = r.read(&mut chunk).await {
+                        if n == 0 {
+                            break;
+                        }
+                        append_run_output(&out_buf, &chunk[..n]);
+                    }
+                }
+            });
+
+            let err_buf = Arc::clone(&shared_buf);
+            let mut stderr_task = spawner_inner.spawn_tracked(async move {
+                if let Some(mut r) = stderr.take() {
+                    let mut chunk = [0u8; 4096];
+                    while let Ok(n) = r.read(&mut chunk).await {
+                        if n == 0 {
+                            break;
+                        }
+                        append_run_output(&err_buf, &chunk[..n]);
+                    }
+                }
+            });
+
+            let wait_outcome = if *cancel_rx.borrow_and_update() || scope_cancel.is_cancelled() {
+                None
+            } else {
+                tokio::select! {
+                    biased;
+                    _ = scope_cancel.cancelled() => None,
+                    changed = cancel_rx.changed() => {
+                        if changed.is_ok() && *cancel_rx.borrow_and_update() {
+                            None
+                        } else {
+                            Some(child.wait().await)
+                        }
+                    }
+                    status_res = child.wait() => Some(status_res),
+                }
+            };
+
+            match wait_outcome {
+                Some(status_res) => {
+                    if tokio::time::timeout(POST_EXIT_PIPE_DRAIN_TIMEOUT, &mut stdout_task)
+                        .await
+                        .is_err()
+                    {
+                        stdout_task.abort();
+                    }
+                    if tokio::time::timeout(POST_EXIT_PIPE_DRAIN_TIMEOUT, &mut stderr_task)
+                        .await
+                        .is_err()
+                    {
+                        stderr_task.abort();
+                    }
+                    registry.remove_if_gen(&wait_id, run_gen);
+                    let ended_at = deps.clock.now_epoch_ms().as_i64();
+                    let (tail_bytes, truncated) = {
+                        let mut guard = shared_buf.lock();
+                        if let Some(ref mut f) = guard.log_file {
+                            f.flush().log_trace_if_err("automation.log_flush");
+                        }
+                        (guard.tail.clone(), guard.truncated)
+                    };
+                    let tail = String::from_utf8_lossy(&tail_bytes)
+                        .trim_start_matches('\u{fffd}')
+                        .to_string();
+                    let exit = match status_res {
+                        Ok(st) => AutomationRunExit {
+                            ended_at,
+                            outcome: AutomationRunOutcome::Exited,
+                            exit_code: st.code(),
+                            signal: extract_unix_signal(&st),
+                            error: None,
+                            tail,
+                            log_truncated: truncated,
+                        },
+                        Err(err) => AutomationRunExit {
+                            ended_at,
+                            outcome: AutomationRunOutcome::SpawnFailed,
+                            exit_code: None,
+                            signal: None,
+                            error: Some(err.to_string()),
+                            tail,
+                            log_truncated: truncated,
+                        },
+                    };
+                    deps.automation_store
+                        .record_run_exit(&scope, &wait_id, &exit, ended_at)
+                        .log_warn_if_err("automation.record_run_exit");
+                    wake_notify.notify_one();
+                }
+                None => {
+                    terminate_process_group(child_pid).await;
+                    child
+                        .kill()
+                        .await
+                        .log_trace_if_err("automation.cancel_kill");
+                    child
+                        .wait()
+                        .await
+                        .log_trace_if_err("automation.cancel_wait");
+                    stdout_task.abort();
+                    stderr_task.abort();
+                    registry.remove_if_gen(&wait_id, run_gen);
+                }
+            }
+            done_tx
+                .send(true)
+                .log_trace_if_err("automation.run_done_signal");
+        }));
+    }
+}
+
+#[cfg(unix)]
+fn extract_unix_signal(status: &std::process::ExitStatus) -> Option<String> {
+    use std::os::unix::process::ExitStatusExt;
+    status.signal().map(|sig| format!("SIG{sig}"))
+}
+
+#[cfg(not(unix))]
+fn extract_unix_signal(_status: &std::process::ExitStatus) -> Option<String> {
+    None
+}
+
+fn open_private_log_file(log_path: &Path) -> Option<File> {
+    let mut opts = OpenOptions::new();
+    opts.create(true).append(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.mode(0o600);
+    }
+    opts.open(log_path).ok()
+}
+
+fn append_run_output(state: &Arc<Mutex<ManagedRunOutputState>>, chunk: &[u8]) {
+    let mut guard = state.lock();
+    guard.tail.extend_from_slice(chunk);
+    if guard.tail.len() > MANAGED_RUN_TAIL_BYTES {
+        let drop_len = guard.tail.len() - MANAGED_RUN_TAIL_BYTES;
+        guard.tail.drain(0..drop_len);
+    }
+    if guard.truncated {
+        return;
+    }
+    let next_len = guard.bytes_written.saturating_add(chunk.len());
+    if next_len > MANAGED_RUN_LOG_LIMIT_BYTES {
+        guard.truncated = true;
+        if let Some(ref mut file) = guard.log_file {
+            writeln!(
+                file,
+                "\n[Lody: log limit of {MANAGED_RUN_LOG_LIMIT_BYTES} bytes reached]"
+            )
+            .log_trace_if_err("automation.log_limit_write");
+        }
+    } else {
+        guard.bytes_written = next_len;
+        if let Some(ref mut file) = guard.log_file {
+            file.write_all(chunk)
+                .log_trace_if_err("automation.log_chunk_write");
+        }
+    }
+}
+
+fn prune_old_logs(dir: &Path, now_ms: i64) {
+    let Ok(entries) = fs::read_dir(dir) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let path = entry.path();
+        if path.extension().and_then(|e| e.to_str()) != Some("log") {
+            continue;
+        }
+        if let Ok(meta) = entry.metadata()
+            && let Ok(modified) = meta.modified()
+            && let Ok(dur) = modified.duration_since(std::time::UNIX_EPOCH)
+        {
+            let mtime_ms = i64::try_from(dur.as_millis()).unwrap_or(now_ms);
+            if now_ms.saturating_sub(mtime_ms) > MANAGED_RUN_LOG_RETENTION_MS {
+                fs::remove_file(path).log_trace_if_err("automation.prune_old_log");
+            }
+        }
+    }
+}
+
+pub fn resolve_contained_workdir(root: &Path, relative_cwd: Option<&str>) -> PortResult<PathBuf> {
+    let rel = relative_cwd.unwrap_or(".");
+    if Path::new(rel).is_absolute() {
+        return Err(PortError::new(
+            PortErrorKind::InvalidInput,
+            "AUTOMATION_EXEC_INVALID_CWD",
+        ));
+    }
+    let canonical_root = root
+        .canonicalize()
+        .map_err(|_| PortError::new(PortErrorKind::InvalidInput, "AUTOMATION_EXEC_INVALID_CWD"))?;
+    let candidate = canonical_root
+        .join(rel)
+        .canonicalize()
+        .map_err(|_| PortError::new(PortErrorKind::InvalidInput, "AUTOMATION_EXEC_INVALID_CWD"))?;
+    if !candidate.starts_with(&canonical_root) || !candidate.is_dir() {
+        return Err(PortError::new(
+            PortErrorKind::InvalidInput,
+            "AUTOMATION_EXEC_INVALID_CWD",
+        ));
+    }
+    Ok(candidate)
+}
+
+struct ActiveCheckGuard {
+    set: Arc<Mutex<HashSet<String>>>,
+    wait_id: String,
+}
+
+impl Drop for ActiveCheckGuard {
+    fn drop(&mut self) {
+        self.set.lock().remove(&self.wait_id);
+    }
+}
+
+struct RuntimeAutomationHostOps {
+    deps: Arc<DaemonDependencies>,
+    scope: AutomationWorkspaceScope,
+    session_id: SessionId,
+    now_ms: i64,
+    workdir: Option<PathBuf>,
+    command_env: BTreeMap<String, String>,
+    session_meta: Option<SessionMetaSnapshot>,
+    session_read_json: Value,
+    session_group_json: Value,
+}
+
+fn ensure_empty_read_params(resource: &str, query: &Value) -> PortResult<()> {
+    match query {
+        Value::Null => Ok(()),
+        Value::Object(map) if map.is_empty() => Ok(()),
+        _ => Err(PortError::new(
+            PortErrorKind::InvalidInput,
+            format!("AUTOMATION_INVALID_READ_PARAMETERS:{resource}"),
+        )),
+    }
+}
+
+fn parse_events_read_params(query: &Value) -> PortResult<(Option<i64>, usize)> {
+    match query {
+        Value::Null => Ok((None, 50)),
+        Value::Object(map) => {
+            let mut since = None;
+            let mut limit = 50usize;
+            for (k, v) in map {
+                match k.as_str() {
+                    "since" => {
+                        if !v.is_null() {
+                            let ts = v.as_i64().filter(|n| *n >= 0).ok_or_else(|| {
+                                PortError::new(
+                                    PortErrorKind::InvalidInput,
+                                    "AUTOMATION_INVALID_READ_PARAMETERS:events",
+                                )
+                            })?;
+                            since = Some(ts);
+                        }
+                    }
+                    "limit" => {
+                        if !v.is_null() {
+                            let raw =
+                                v.as_u64()
+                                    .filter(|n| (1..=100).contains(n))
+                                    .ok_or_else(|| {
+                                        PortError::new(
+                                            PortErrorKind::InvalidInput,
+                                            "AUTOMATION_INVALID_READ_PARAMETERS:events",
+                                        )
+                                    })?;
+                            limit = raw as usize;
+                        }
+                    }
+                    _ => {
+                        return Err(PortError::new(
+                            PortErrorKind::InvalidInput,
+                            "AUTOMATION_INVALID_READ_PARAMETERS:events",
+                        ));
+                    }
+                }
+            }
+            Ok((since, limit))
+        }
+        _ => Err(PortError::new(
+            PortErrorKind::InvalidInput,
+            "AUTOMATION_INVALID_READ_PARAMETERS:events",
+        )),
+    }
+}
+
+pub(crate) struct UnwrappedCheckpoint<'a> {
+    pub(crate) data: &'a serde_json::Map<String, Value>,
+    pub(crate) observed_at: Option<i64>,
+    pub(crate) revision: Option<&'a str>,
+}
+
+pub(crate) fn unwrap_source_checkpoint(cp: &Value) -> Option<UnwrappedCheckpoint<'_>> {
+    let outer = cp.as_object()?;
+    let data = outer
+        .get("data")
+        .and_then(Value::as_object)
+        .unwrap_or(outer);
+    let observed_at = outer
+        .get("observedAt")
+        .and_then(Value::as_i64)
+        .or_else(|| data.get("updatedAt").and_then(Value::as_i64))
+        .or_else(|| data.get("providerUpdatedAt").and_then(Value::as_i64));
+    let revision = outer
+        .get("revision")
+        .and_then(Value::as_str)
+        .or_else(|| data.get("revision").and_then(Value::as_str));
+    Some(UnwrappedCheckpoint {
+        data,
+        observed_at,
+        revision,
+    })
+}
+
+impl RuntimeAutomationHostOps {
+    fn read_pull_requests(&self) -> PortResult<AutomationReadObservation> {
+        let links = self
+            .session_meta
+            .as_ref()
+            .map(|m| m.linked_pull_requests.as_slice())
+            .unwrap_or(&[]);
+        let mut out = Vec::with_capacity(links.len());
+        let mut oldest_observed_at: Option<i64> = None;
+
+        for link in links {
+            let parsed = parse_pull_request_url(&link.url);
+            let cp_id = pull_request_checkpoint_id(&self.session_id.0, &link.url);
+            let cp = self
+                .deps
+                .automation_store
+                .read_source_checkpoint(&self.scope, &cp_id)?;
+            let unwrapped = cp.as_ref().and_then(unwrap_source_checkpoint);
+            let cp_obj = unwrapped.as_ref().map(|u| u.data);
+            let observed_ts = unwrapped.as_ref().and_then(|u| u.observed_at);
+            let updated_at = cp_obj
+                .and_then(|o| o.get("updatedAt").or_else(|| o.get("providerUpdatedAt")))
+                .and_then(Value::as_i64)
+                .or(observed_ts);
+            if let Some(ts) = observed_ts.or(updated_at) {
+                oldest_observed_at = Some(oldest_observed_at.map_or(ts, |cur| cur.min(ts)));
+            }
+            let repository = cp_obj
+                .and_then(|o| o.get("repository").or_else(|| o.get("repoFullName")))
+                .and_then(Value::as_str)
+                .map(ToOwned::to_owned)
+                .or_else(|| parsed.as_ref().map(|(_, _, r, _)| r.clone()));
+            let pr_number = cp_obj
+                .and_then(|o| o.get("prNumber"))
+                .and_then(Value::as_u64)
+                .or_else(|| parsed.as_ref().map(|(_, _, _, n)| *n));
+            let state = cp_obj
+                .and_then(|o| o.get("state").or_else(|| o.get("status")))
+                .and_then(Value::as_str)
+                .unwrap_or(link.status.as_str());
+            let draft = cp_obj
+                .and_then(|o| o.get("draft"))
+                .and_then(Value::as_bool)
+                .unwrap_or_else(|| state == "draft" || link.status == "draft");
+            let merged = cp_obj
+                .and_then(|o| o.get("merged"))
+                .and_then(Value::as_bool)
+                .unwrap_or_else(|| state == "merged" || link.status == "merged");
+            let head_sha = cp_obj
+                .and_then(|o| o.get("headSha"))
+                .and_then(Value::as_str);
+            let branch = cp_obj.and_then(|o| o.get("branch")).and_then(Value::as_str);
+            let head_repository = cp_obj
+                .and_then(|o| o.get("headRepository"))
+                .and_then(Value::as_str);
+
+            out.push(json!({
+                "url": link.url,
+                "linkStatus": link.status,
+                "repository": repository,
+                "prNumber": pr_number,
+                "state": state,
+                "draft": draft,
+                "merged": merged,
+                "headSha": head_sha,
+                "branch": branch,
+                "headRepository": head_repository,
+                "updatedAt": updated_at,
+                "observedAt": observed_ts,
+            }));
+        }
+
+        Ok(AutomationReadObservation {
+            value: Value::Array(out),
+            observed_at: oldest_observed_at.unwrap_or(self.now_ms),
+            evidence: Vec::new(),
+        })
+    }
+
+    fn read_workflow_runs(&self) -> PortResult<AutomationReadObservation> {
+        let links = self
+            .session_meta
+            .as_ref()
+            .map(|m| m.linked_pull_requests.as_slice())
+            .unwrap_or(&[]);
+        let open_links = current_workflow_pull_requests(links);
+        if open_links.is_empty() {
+            return Ok(AutomationReadObservation {
+                value: json!({
+                    "status": "unknown",
+                    "reason": "no_linked_pull_request",
+                }),
+                observed_at: self.now_ms,
+                evidence: Vec::new(),
+            });
+        }
+
+        let mut pull_requests = Vec::new();
+        let mut evidence = Vec::new();
+        let mut oldest_observed_at = self.now_ms;
+
+        for link in open_links {
+            let Some((_, _, parsed_repo, parsed_num)) = parse_pull_request_url(&link.url) else {
+                return Ok(AutomationReadObservation {
+                    value: json!({
+                        "status": "unknown",
+                        "reason": "current_ci_evidence_unavailable",
+                    }),
+                    observed_at: self.now_ms,
+                    evidence: Vec::new(),
+                });
+            };
+            let pr_cp_id = pull_request_checkpoint_id(&self.session_id.0, &link.url);
+            let Some(pr_cp) = self
+                .deps
+                .automation_store
+                .read_source_checkpoint(&self.scope, &pr_cp_id)?
+            else {
+                return Ok(AutomationReadObservation {
+                    value: json!({
+                        "status": "unknown",
+                        "reason": "current_ci_evidence_unavailable",
+                    }),
+                    observed_at: self.now_ms,
+                    evidence: Vec::new(),
+                });
+            };
+            let Some(UnwrappedCheckpoint {
+                data: pr_obj,
+                observed_at: Some(pr_updated_at),
+                ..
+            }) = unwrap_source_checkpoint(&pr_cp)
+            else {
+                return Ok(AutomationReadObservation {
+                    value: json!({
+                        "status": "unknown",
+                        "reason": "current_ci_evidence_unavailable",
+                    }),
+                    observed_at: self.now_ms,
+                    evidence: Vec::new(),
+                });
+            };
+            if self.now_ms.saturating_sub(pr_updated_at) > WORKFLOW_OBSERVATION_FRESHNESS_MS {
+                return Ok(AutomationReadObservation {
+                    value: json!({
+                        "status": "unknown",
+                        "reason": "current_ci_evidence_unavailable",
+                    }),
+                    observed_at: pr_updated_at,
+                    evidence: Vec::new(),
+                });
+            }
+            let pr_state = pr_obj
+                .get("state")
+                .or_else(|| pr_obj.get("status"))
+                .and_then(Value::as_str)
+                .unwrap_or(link.status.as_str());
+            let pr_merged = pr_obj
+                .get("merged")
+                .and_then(Value::as_bool)
+                .unwrap_or_else(|| pr_state == "merged");
+            if pr_merged || !matches!(pr_state, "open" | "draft") {
+                continue;
+            }
+            let Some(head_sha) = pr_obj
+                .get("headSha")
+                .and_then(Value::as_str)
+                .filter(|s| !s.is_empty())
+            else {
+                return Ok(AutomationReadObservation {
+                    value: json!({
+                        "status": "unknown",
+                        "reason": "current_ci_evidence_unavailable",
+                    }),
+                    observed_at: pr_updated_at,
+                    evidence: Vec::new(),
+                });
+            };
+            let repository = pr_obj
+                .get("repository")
+                .or_else(|| pr_obj.get("repoFullName"))
+                .and_then(Value::as_str)
+                .unwrap_or(parsed_repo.as_str());
+            if let Some(head_repo) = pr_obj.get("headRepository").and_then(Value::as_str)
+                && !head_repo.eq_ignore_ascii_case(repository)
+            {
+                return Ok(AutomationReadObservation {
+                    value: json!({
+                        "status": "unknown",
+                        "reason": "current_ci_evidence_unavailable",
+                    }),
+                    observed_at: pr_updated_at,
+                    evidence: Vec::new(),
+                });
+            }
+            let pr_number = pr_obj
+                .get("prNumber")
+                .and_then(Value::as_u64)
+                .unwrap_or(parsed_num);
+
+            let wf_source_id = workflow_checkpoint_id(&self.session_id.0, repository, head_sha);
+            let Some(wf_cp) = self
+                .deps
+                .automation_store
+                .read_source_checkpoint(&self.scope, &wf_source_id)?
+            else {
+                return Ok(AutomationReadObservation {
+                    value: json!({
+                        "status": "unknown",
+                        "reason": "current_ci_evidence_unavailable",
+                    }),
+                    observed_at: pr_updated_at,
+                    evidence: Vec::new(),
+                });
+            };
+            let Some(UnwrappedCheckpoint {
+                data: wf_obj,
+                observed_at: Some(wf_updated_at),
+                revision: wf_rev,
+            }) = unwrap_source_checkpoint(&wf_cp)
+            else {
+                return Ok(AutomationReadObservation {
+                    value: json!({
+                        "status": "unknown",
+                        "reason": "current_ci_evidence_unavailable",
+                    }),
+                    observed_at: pr_updated_at,
+                    evidence: Vec::new(),
+                });
+            };
+            if self.now_ms.saturating_sub(wf_updated_at) > WORKFLOW_OBSERVATION_FRESHNESS_MS {
+                return Ok(AutomationReadObservation {
+                    value: json!({
+                        "status": "unknown",
+                        "reason": "current_ci_evidence_unavailable",
+                    }),
+                    observed_at: wf_updated_at,
+                    evidence: Vec::new(),
+                });
+            }
+            if let Some(wf_sha) = wf_obj.get("headSha").and_then(Value::as_str)
+                && wf_sha != head_sha
+            {
+                return Ok(AutomationReadObservation {
+                    value: json!({
+                        "status": "unknown",
+                        "reason": "current_ci_evidence_unavailable",
+                    }),
+                    observed_at: wf_updated_at,
+                    evidence: Vec::new(),
+                });
+            }
+            if wf_obj
+                .get("gap")
+                .is_some_and(|g| !g.is_null() && g != &Value::Bool(false))
+            {
+                return Ok(AutomationReadObservation {
+                    value: json!({
+                        "status": "unknown",
+                        "reason": "workflow_coverage_incomplete",
+                    }),
+                    observed_at: wf_updated_at,
+                    evidence: Vec::new(),
+                });
+            }
+            let runs: Vec<Value> = match wf_obj.get("runs") {
+                Some(Value::Array(arr)) => arr.clone(),
+                Some(Value::Object(map)) => map
+                    .values()
+                    .filter(|item| {
+                        item.get("headSha")
+                            .and_then(Value::as_str)
+                            .is_none_or(|s| s == head_sha)
+                    })
+                    .cloned()
+                    .collect(),
+                _ => {
+                    return Ok(AutomationReadObservation {
+                        value: json!({
+                            "status": "unknown",
+                            "reason": "current_ci_evidence_unavailable",
+                        }),
+                        observed_at: wf_updated_at,
+                        evidence: Vec::new(),
+                    });
+                }
+            };
+            if runs.is_empty() {
+                return Ok(AutomationReadObservation {
+                    value: json!({
+                        "status": "unknown",
+                        "reason": "workflow_coverage_incomplete",
+                    }),
+                    observed_at: wf_updated_at,
+                    evidence: Vec::new(),
+                });
+            }
+            let revision = wf_rev
+                .map(ToOwned::to_owned)
+                .unwrap_or_else(|| format!("{head_sha}:{wf_updated_at}"));
+
+            oldest_observed_at = oldest_observed_at.min(pr_updated_at).min(wf_updated_at);
+            evidence.push(AutomationEvidenceEntry {
+                source_id: wf_source_id,
+                revision,
+                session_id: self.session_id.0.clone(),
+                pr_url: link.url.clone(),
+                repository: repository.to_string(),
+                head_sha: head_sha.to_string(),
+            });
+            pull_requests.push(json!({
+                "url": link.url,
+                "prUrl": link.url,
+                "repository": repository,
+                "prNumber": pr_number,
+                "headSha": head_sha,
+                "runs": runs,
+            }));
+        }
+
+        if pull_requests.is_empty() {
+            return Ok(AutomationReadObservation {
+                value: json!({
+                    "status": "unknown",
+                    "reason": "no_linked_pull_request",
+                }),
+                observed_at: self.now_ms,
+                evidence: Vec::new(),
+            });
+        }
+
+        Ok(AutomationReadObservation {
+            value: json!({
+                "status": "observed",
+                "pullRequests": pull_requests,
+            }),
+            observed_at: oldest_observed_at,
+            evidence,
+        })
+    }
+}
+
+impl AutomationHostOps for RuntimeAutomationHostOps {
+    fn read_resource(
+        &self,
+        resource: &str,
+        query: &Value,
+    ) -> PortResult<AutomationReadObservation> {
+        match resource {
+            "session" => {
+                ensure_empty_read_params(resource, query)?;
+                Ok(AutomationReadObservation {
+                    value: self.session_read_json.clone(),
+                    observed_at: self.now_ms,
+                    evidence: Vec::new(),
+                })
+            }
+            "session.group" => {
+                ensure_empty_read_params(resource, query)?;
+                Ok(AutomationReadObservation {
+                    value: self.session_group_json.clone(),
+                    observed_at: self.now_ms,
+                    evidence: Vec::new(),
+                })
+            }
+            "events" => {
+                let (since, limit) = parse_events_read_params(query)?;
+                let items = self.deps.automation_store.read_session_events(
+                    &self.scope,
+                    &self.session_id,
+                    since.unwrap_or(0),
+                    limit,
+                )?;
+                Ok(AutomationReadObservation {
+                    value: Value::Array(items),
+                    observed_at: self.now_ms,
+                    evidence: Vec::new(),
+                })
+            }
+            "provider.capacity" => {
+                ensure_empty_read_params(resource, query)?;
+                let binding_id = self
+                    .session_meta
+                    .as_ref()
+                    .and_then(|m| m.agent_config_id.as_deref());
+                let binding_fp = self
+                    .session_meta
+                    .as_ref()
+                    .and_then(|m| m.agent_config_fingerprint.as_deref());
+                let snap = match binding_id {
+                    Some(bid) if !bid.is_empty() => self
+                        .deps
+                        .automation_store
+                        .read_capacity_snapshot(&self.scope, bid)?,
+                    _ => None,
+                };
+                let (val, observed_at) = evaluate_capacity_observation(
+                    snap.as_ref(),
+                    binding_id,
+                    binding_fp,
+                    self.now_ms,
+                );
+                Ok(AutomationReadObservation {
+                    value: val,
+                    observed_at,
+                    evidence: Vec::new(),
+                })
+            }
+            "github.pullRequests" => {
+                ensure_empty_read_params(resource, query)?;
+                self.read_pull_requests()
+            }
+            "github.workflowRuns" => {
+                ensure_empty_read_params(resource, query)?;
+                self.read_workflow_runs()
+            }
+            other => Err(PortError::new(
+                PortErrorKind::InvalidInput,
+                format!("AUTOMATION_UNKNOWN_READ_RESOURCE:{other}"),
+            )),
+        }
+    }
+
+    fn session_workdir(&self) -> Option<PathBuf> {
+        self.workdir.clone()
+    }
+
+    fn command_env(&self) -> BTreeMap<String, String> {
+        self.command_env.clone()
+    }
+}
+
+pub fn build_sanitized_automation_env(
+    deps: &DaemonDependencies,
+    session_id: &SessionId,
+    extra: Option<&BTreeMap<String, String>>,
+) -> BTreeMap<String, String> {
+    let base = (deps.terminal_env_builder)(&session_id.0);
+    let mut env = BTreeMap::new();
+    for key in [
+        "PATH",
+        "HOME",
+        "USERPROFILE",
+        "SystemRoot",
+        "TMPDIR",
+        "TEMP",
+        "TMP",
+        "HTTP_PROXY",
+        "HTTPS_PROXY",
+        "ALL_PROXY",
+        "NO_PROXY",
+        "http_proxy",
+        "https_proxy",
+        "all_proxy",
+        "no_proxy",
+    ] {
+        if let Some(val) = base.get(key) {
+            env.insert(key.to_string(), val.clone());
+        }
+    }
+    if let Some(overrides) = extra {
+        for (k, v) in overrides {
+            env.insert(k.clone(), v.clone());
+        }
+    }
+    env
+}
+
+async fn build_session_read_views(
+    runtime: &DaemonRuntime,
+    workspace_id: &WorkspaceId,
+    session_id: &SessionId,
+    now_ms: i64,
+) -> (Option<SessionMetaSnapshot>, Value, Value) {
+    let mut meta_opt = runtime
+        .deps
+        .engine
+        .read_session_meta(workspace_id, session_id)
+        .ok()
+        .flatten();
+    if let Some(meta) = meta_opt.as_mut()
+        && let Ok(Some(links)) = runtime
+            .deps
+            .engine
+            .read_effective_linked_pull_requests(workspace_id, session_id)
+    {
+        meta.linked_pull_requests = links;
+    }
+    let status_json = runtime
+        .build_automation_session_snapshot(workspace_id, session_id, now_ms)
+        .await;
+    let exec_state = status_json
+        .get("executionState")
+        .and_then(Value::as_str)
+        .unwrap_or("idle");
+    let phase_str = status_json
+        .get("phase")
+        .and_then(Value::as_str)
+        .unwrap_or("idle");
+
+    let live_paused = match runtime.session_handle(workspace_id, session_id) {
+        Some(handle) => handle.inspect_inbox_paused().await.unwrap_or(false),
+        None => false,
+    };
+    let archived = meta_opt
+        .as_ref()
+        .is_some_and(|m| m.deleted || m.status == SessionRunStatus::Archived);
+    let stopped = live_paused || meta_opt.as_ref().is_some_and(|m| m.queue_paused);
+    let latest_input = meta_opt
+        .as_ref()
+        .and_then(|m| m.latest_user_msg_id.as_ref())
+        .map(|t| Value::String(t.0.clone()))
+        .unwrap_or(Value::Null);
+    let last_handled = meta_opt
+        .as_ref()
+        .and_then(|m| m.last_handled_user_msg_id.as_ref())
+        .map(|t| Value::String(t.0.clone()))
+        .unwrap_or(Value::Null);
+
+    let session_read = json!({
+        "id": session_id.0,
+        "latestInputId": latest_input,
+        "lastHandledInputId": last_handled,
+        "archived": archived,
+        "stopped": stopped,
+        "executionState": exec_state,
+        "phase": phase_str,
+    });
+
+    let root_id = meta_opt
+        .as_ref()
+        .map(|m| m.root_session_id.0.clone())
+        .unwrap_or_else(|| session_id.0.clone());
+    let queued_pending = meta_opt
+        .as_ref()
+        .is_some_and(|m| !m.queue_paused && m.queued_count > 0);
+    let settled = exec_state == "idle" && !queued_pending;
+    let mut group_obj = serde_json::Map::new();
+    group_obj.insert("rootSessionId".to_string(), Value::String(root_id));
+    group_obj.insert("settled".to_string(), Value::Bool(settled));
+    if !settled {
+        let reason = if exec_state != "idle" {
+            "turn_running"
+        } else {
+            "queued_input_pending"
+        };
+        group_obj.insert("reason".to_string(), Value::String(reason.to_string()));
+    }
+    group_obj.insert(
+        "sessions".to_string(),
+        Value::Array(vec![session_read.clone()]),
+    );
+
+    (meta_opt, session_read, Value::Object(group_obj))
+}
+
+#[allow(clippy::too_many_arguments)]
+pub async fn tick_workspace_automations(
+    runtime: &DaemonRuntime,
+    workspace_id: &WorkspaceId,
+    spawner: &TaskSpawner,
+    managed_runs: &Arc<ManagedRunRegistry>,
+    active_checks: &Arc<Mutex<HashSet<String>>>,
+    wake_notify: &Arc<Notify>,
+    startup_reconciled: &mut bool,
+    now_ms: i64,
+) -> PortResult<Option<i64>> {
+    if runtime.deps.storage_lease_mode != StorageLeaseMode::OnlineHost {
+        return Ok(None);
+    }
+    let scope = AutomationWorkspaceScope {
+        machine_id: runtime.deps.machine_id.clone(),
+        workspace_id: workspace_id.clone(),
+    };
+    let deps_init = Arc::clone(&runtime.deps);
+    let scope_init = scope.clone();
+    let already_reconciled = *startup_reconciled;
+    let (now_reconciled, due_opt) = tokio::task::spawn_blocking(move || -> PortResult<_> {
+        let mut reconciled = already_reconciled;
+        if !reconciled {
+            match deps_init
+                .automation_store
+                .orphan_started_runs(&scope_init, now_ms)
+            {
+                Ok(_) => reconciled = true,
+                Err(err) if err.kind == PortErrorKind::Unavailable => {
+                    return Ok((reconciled, None));
+                }
+                Err(err) => return Err(err),
+            }
+            deps_init
+                .automation_store
+                .prune_terminal_waits(
+                    &scope_init,
+                    now_ms.saturating_sub(TERMINAL_WAIT_RETENTION_MS),
+                )
+                .log_warn_if_err("automation.prune_terminal_waits");
+        }
+        let due = match deps_init
+            .automation_store
+            .due_waits(&scope_init, now_ms, 32)
+        {
+            Ok(rows) => rows,
+            Err(err) if err.kind == PortErrorKind::Unavailable => return Ok((reconciled, None)),
+            Err(err) => return Err(err),
+        };
+        Ok((reconciled, Some(due)))
+    })
+    .await
+    .map_err(|e| PortError::new(PortErrorKind::Internal, e.to_string()))??;
+
+    *startup_reconciled = now_reconciled;
+    let Some(due) = due_opt else {
+        return Ok(None);
+    };
+
+    for candidate in due {
+        {
+            let mut guard = active_checks.lock();
+            if !guard.insert(candidate.id.clone()) {
+                continue;
+            }
+        }
+        let _active_guard = ActiveCheckGuard {
+            set: Arc::clone(active_checks),
+            wait_id: candidate.id.clone(),
+        };
+
+        let deps_claim = Arc::clone(&runtime.deps);
+        let scope_claim = scope.clone();
+        let cand_id = candidate.id.clone();
+        let claimed_opt = tokio::task::spawn_blocking(move || -> PortResult<_> {
+            let Some(claimed) =
+                deps_claim
+                    .automation_store
+                    .claim_wait(&scope_claim, &cand_id, now_ms)?
+            else {
+                return Ok(None);
+            };
+            if claimed.expires_at.is_some_and(|exp| exp <= now_ms) {
+                deps_claim
+                    .automation_store
+                    .expire_wait(&scope_claim, &claimed.id, now_ms)?;
+                return Ok(None);
+            }
+            if claimed.run.is_none() && claimed.program.is_none() {
+                deps_claim
+                    .automation_store
+                    .expire_wait(&scope_claim, &claimed.id, now_ms)?;
+                return Ok(None);
+            }
+            Ok(Some(claimed))
+        })
+        .await
+        .map_err(|e| PortError::new(PortErrorKind::Internal, e.to_string()))??;
+
+        let Some(claimed) = claimed_opt else {
+            continue;
+        };
+
+        if claimed.run.is_some() {
+            evaluate_claimed_managed_run(
+                runtime,
+                &scope,
+                &claimed,
+                spawner,
+                managed_runs,
+                wake_notify,
+                now_ms,
+            )
+            .await?;
+            continue;
+        }
+
+        let Some(program) = claimed.program.clone() else {
+            continue;
+        };
+
+        let workdir = runtime
+            .resolve_automation_session_workdir(workspace_id, &claimed.session_id)
+            .await;
+        let (session_meta, session_read_json, session_group_json) =
+            build_session_read_views(runtime, workspace_id, &claimed.session_id, now_ms).await;
+        let command_env = build_sanitized_automation_env(&runtime.deps, &claimed.session_id, None);
+        let host_ops: Arc<dyn AutomationHostOps> = Arc::new(RuntimeAutomationHostOps {
+            deps: Arc::clone(&runtime.deps),
+            scope: scope.clone(),
+            session_id: claimed.session_id.clone(),
+            now_ms,
+            workdir,
+            command_env,
+            session_meta,
+            session_read_json,
+            session_group_json,
+        });
+        let eval_ctx = AutomationProgramContext {
+            session_id: claimed.session_id.clone(),
+            workspace_id: workspace_id.clone(),
+            now_ms,
+        };
+        let sandbox = Arc::clone(&runtime.deps.automation_sandbox);
+        let eval_future = tokio::task::spawn_blocking(move || {
+            sandbox.evaluate_program(&program, &eval_ctx, host_ops)
+        });
+        let eval_res = match claimed.expires_at {
+            Some(exp) => {
+                let remaining_ms = exp.saturating_sub(now_ms).max(1) as u64;
+                match tokio::time::timeout(Duration::from_millis(remaining_ms), eval_future).await {
+                    Ok(joined) => joined
+                        .map_err(|e| PortError::new(PortErrorKind::Internal, e.to_string()))?,
+                    Err(_) => Err(PortError::new(
+                        PortErrorKind::Timeout,
+                        "AUTOMATION_CHECK_TIMEOUT",
+                    )),
+                }
+            }
+            None => eval_future
+                .await
+                .map_err(|e| PortError::new(PortErrorKind::Internal, e.to_string()))?,
+        };
+
+        let (check_input, reads, evidence) = match eval_res {
+            Ok(eval) => match eval.matched {
+                Some(m) => (
+                    WaitCheckInput::Matched {
+                        resume_text: m.resume_text,
+                        payload: m.payload,
+                    },
+                    eval.reads,
+                    eval.evidence,
+                ),
+                None => (WaitCheckInput::NotReady, eval.reads, eval.evidence),
+            },
+            Err(err) => (
+                WaitCheckInput::CheckFailed {
+                    error_message: err.message,
+                },
+                Vec::new(),
+                Vec::new(),
+            ),
+        };
+
+        let completion = AutomationWaitCompletion {
+            wait_id: claimed.id.clone(),
+            reads,
+            evidence,
+            now_ms,
+        };
+        let cancel_immediately = match &check_input {
+            WaitCheckInput::CheckFailed { error_message } => {
+                error_message.contains("AUTOMATION_SESSION_ARCHIVED")
+                    || error_message.contains("AUTOMATION_SESSION_UNAVAILABLE")
+            }
+            _ => false,
+        };
+        if cancel_immediately {
+            let deps_cancel = Arc::clone(&runtime.deps);
+            let scope_cancel = scope.clone();
+            let wait_id = claimed.id.clone();
+            tokio::task::spawn_blocking(move || -> PortResult<()> {
+                drop(
+                    deps_cancel
+                        .automation_store
+                        .cancel_item(&scope_cancel, &wait_id, now_ms)?,
+                );
+                Ok(())
+            })
+            .await
+            .map_err(|e| PortError::new(PortErrorKind::Internal, e.to_string()))??;
+            continue;
+        }
+        let immediate_terminal_err = match &check_input {
+            WaitCheckInput::CheckFailed { error_message } => {
+                error_message.contains("AUTOMATION_RESULT_WITHOUT_OBSERVATION")
+                    || error_message.contains("AUTOMATION_CHECK_INPUT_INVALID")
+                    || error_message.contains("AUTOMATION_PROGRAM_INVALID")
+            }
+            _ => false,
+        };
+        let decision = if immediate_terminal_err {
+            if claimed.expires_at.is_some_and(|exp| exp <= now_ms) {
+                WaitTransitionDecision::Expire
+            } else {
+                let last_error = match check_input {
+                    WaitCheckInput::CheckFailed { error_message } => {
+                        error_message.chars().take(2_000).collect()
+                    }
+                    _ => String::new(),
+                };
+                WaitTransitionDecision::FinalizeFailed {
+                    consecutive_errors: claimed.consecutive_errors.saturating_add(1),
+                    last_error,
+                }
+            }
+        } else {
+            decide_wait_transition(
+                now_ms,
+                claimed.interval_ms,
+                claimed.expires_at,
+                claimed.consecutive_errors,
+                check_input,
+            )
+        };
+        let deps_done = Arc::clone(&runtime.deps);
+        let scope_done = scope.clone();
+        let wait_id = claimed.id.clone();
+        tokio::task::spawn_blocking(move || -> PortResult<()> {
+            match decision {
+                WaitTransitionDecision::Expire => {
+                    deps_done
+                        .automation_store
+                        .expire_wait(&scope_done, &wait_id, now_ms)?;
+                }
+                WaitTransitionDecision::RescheduleWaiting {
+                    next_check_at_ms,
+                    last_error: None,
+                    ..
+                } => {
+                    deps_done.automation_store.finish_wait_not_ready(
+                        &scope_done,
+                        &completion,
+                        next_check_at_ms,
+                    )?;
+                }
+                WaitTransitionDecision::RescheduleWaiting {
+                    next_check_at_ms,
+                    last_error: Some(err_msg),
+                    ..
+                } => {
+                    deps_done.automation_store.finish_wait_error(
+                        &scope_done,
+                        &wait_id,
+                        &err_msg,
+                        false,
+                        next_check_at_ms,
+                        now_ms,
+                    )?;
+                }
+                WaitTransitionDecision::FinalizeFailed { last_error, .. } => {
+                    deps_done.automation_store.finish_wait_error(
+                        &scope_done,
+                        &wait_id,
+                        &last_error,
+                        true,
+                        now_ms,
+                        now_ms,
+                    )?;
+                }
+                WaitTransitionDecision::FinalizeMatched {
+                    resume_text,
+                    payload,
+                } => {
+                    drop(deps_done.automation_store.finish_wait_matched(
+                        &scope_done,
+                        &completion,
+                        &AutomationMatchResult {
+                            resume_text,
+                            payload,
+                        },
+                    )?);
+                }
+            }
+            Ok(())
+        })
+        .await
+        .map_err(|e| PortError::new(PortErrorKind::Internal, e.to_string()))??;
+    }
+
+    crate::automation_dispatch::dispatch_actionable_receipts(runtime, &scope, now_ms).await?;
+    let deps_due = Arc::clone(&runtime.deps);
+    tokio::task::spawn_blocking(move || deps_due.automation_store.next_due_at(&scope))
+        .await
+        .map_err(|e| PortError::new(PortErrorKind::Internal, e.to_string()))?
+}
+
+async fn evaluate_claimed_managed_run(
+    runtime: &DaemonRuntime,
+    scope: &AutomationWorkspaceScope,
+    claimed: &AutomationWaitRecord,
+    spawner: &TaskSpawner,
+    managed_runs: &Arc<ManagedRunRegistry>,
+    wake_notify: &Arc<Notify>,
+    now_ms: i64,
+) -> PortResult<()> {
+    let deps_pre = Arc::clone(&runtime.deps);
+    let scope_pre = scope.clone();
+    let claimed_pre = claimed.clone();
+    let runs_pre = Arc::clone(managed_runs);
+    let run_to_launch = tokio::task::spawn_blocking(move || -> PortResult<Option<_>> {
+        let latest = deps_pre
+            .automation_store
+            .get_wait(&scope_pre, &claimed_pre.id)?
+            .unwrap_or_else(|| claimed_pre.clone());
+        let Some(run) = latest.run.clone() else {
+            return Ok(None);
+        };
+
+        if let Some(exit) = &run.exit {
+            let summary = format_managed_run_summary(&ManagedRunSummaryInput {
+                command: run.command.clone(),
+                args: run.args.clone(),
+                cwd: run.cwd.clone(),
+                log_path: run.log_path.clone(),
+                started_at_ms: run.started_at,
+                pid: run.pid,
+                ended_at_ms: exit.ended_at,
+                outcome: match exit.outcome {
+                    AutomationRunOutcome::Exited => ManagedRunExitOutcome::Exited,
+                    AutomationRunOutcome::SpawnFailed => ManagedRunExitOutcome::SpawnFailed,
+                    AutomationRunOutcome::Interrupted => ManagedRunExitOutcome::Interrupted,
+                },
+                exit_code: exit.exit_code,
+                signal: exit.signal.clone(),
+                error: exit.error.clone(),
+                tail: exit.tail.clone(),
+                log_truncated: exit.log_truncated,
+            });
+            drop(deps_pre.automation_store.finish_wait_matched(
+                &scope_pre,
+                &AutomationWaitCompletion {
+                    wait_id: claimed_pre.id.clone(),
+                    reads: Vec::new(),
+                    evidence: Vec::new(),
+                    now_ms,
+                },
+                &AutomationMatchResult {
+                    resume_text: summary.resume_text,
+                    payload: Some(summary.payload),
+                },
+            )?);
+            return Ok(None);
+        }
+
+        if runs_pre.is_live(&claimed_pre.id) {
+            deps_pre.automation_store.finish_wait_not_ready(
+                &scope_pre,
+                &AutomationWaitCompletion {
+                    wait_id: claimed_pre.id.clone(),
+                    reads: Vec::new(),
+                    evidence: Vec::new(),
+                    now_ms,
+                },
+                now_ms.saturating_add(60_000),
+            )?;
+            return Ok(None);
+        }
+
+        if run.started_at.is_some() {
+            let interrupted_exit = AutomationRunExit {
+                ended_at: now_ms,
+                outcome: AutomationRunOutcome::Interrupted,
+                exit_code: None,
+                signal: None,
+                error: None,
+                tail: String::new(),
+                log_truncated: false,
+            };
+            drop(deps_pre.automation_store.record_run_exit(
+                &scope_pre,
+                &claimed_pre.id,
+                &interrupted_exit,
+                now_ms,
+            )?);
+            let summary = format_managed_run_summary(&ManagedRunSummaryInput {
+                command: run.command.clone(),
+                args: run.args.clone(),
+                cwd: run.cwd.clone(),
+                log_path: run.log_path.clone(),
+                started_at_ms: run.started_at,
+                pid: run.pid,
+                ended_at_ms: now_ms,
+                outcome: ManagedRunExitOutcome::Interrupted,
+                exit_code: None,
+                signal: None,
+                error: None,
+                tail: String::new(),
+                log_truncated: false,
+            });
+            drop(deps_pre.automation_store.finish_wait_matched(
+                &scope_pre,
+                &AutomationWaitCompletion {
+                    wait_id: claimed_pre.id.clone(),
+                    reads: Vec::new(),
+                    evidence: Vec::new(),
+                    now_ms,
+                },
+                &AutomationMatchResult {
+                    resume_text: summary.resume_text,
+                    payload: Some(summary.payload),
+                },
+            )?);
+            return Ok(None);
+        }
+
+        if !deps_pre
+            .automation_store
+            .claim_run_start(&scope_pre, &claimed_pre.id, now_ms)?
+        {
+            deps_pre.automation_store.finish_wait_not_ready(
+                &scope_pre,
+                &AutomationWaitCompletion {
+                    wait_id: claimed_pre.id.clone(),
+                    reads: Vec::new(),
+                    evidence: Vec::new(),
+                    now_ms,
+                },
+                now_ms.saturating_add(60_000),
+            )?;
+            return Ok(None);
+        }
+
+        Ok(Some(run))
+    })
+    .await
+    .map_err(|e| PortError::new(PortErrorKind::Internal, e.to_string()))??;
+
+    let Some(run) = run_to_launch else {
+        return Ok(());
+    };
+
+    let root_opt = runtime
+        .resolve_automation_session_workdir(&scope.workspace_id, &claimed.session_id)
+        .await;
+    let resolved_cwd = match root_opt {
+        Some(root) => resolve_contained_workdir(&root, run.cwd.as_deref()),
+        None => Err(PortError::new(
+            PortErrorKind::Unavailable,
+            "AUTOMATION_EXEC_WORKSPACE_UNAVAILABLE",
+        )),
+    };
+
+    match resolved_cwd {
+        Ok(cwd) => {
+            let env = build_sanitized_automation_env(
+                &runtime.deps,
+                &claimed.session_id,
+                run.env.as_ref(),
+            );
+            managed_runs.spawn_managed_run(
+                spawner,
+                Arc::clone(&runtime.deps),
+                Arc::clone(wake_notify),
+                ManagedRunLaunchSpec {
+                    scope: scope.clone(),
+                    wait_id: claimed.id.clone(),
+                    command: run.command.clone(),
+                    args: run.args.clone(),
+                    cwd,
+                    env,
+                    log_path: PathBuf::from(&run.log_path),
+                    tonbo_hold: Some(Arc::clone(&runtime.tonbo_hold)),
+                },
+            );
+            let deps_post = Arc::clone(&runtime.deps);
+            let scope_post = scope.clone();
+            let wait_id = claimed.id.clone();
+            tokio::task::spawn_blocking(move || {
+                deps_post.automation_store.finish_wait_not_ready(
+                    &scope_post,
+                    &AutomationWaitCompletion {
+                        wait_id,
+                        reads: Vec::new(),
+                        evidence: Vec::new(),
+                        now_ms,
+                    },
+                    now_ms.saturating_add(60_000),
+                )
+            })
+            .await
+            .map_err(|e| PortError::new(PortErrorKind::Internal, e.to_string()))??;
+        }
+        Err(err) => {
+            lody_telemetry::tracing::warn!(
+                workspace_id = %scope.workspace_id.0,
+                wait_id = %claimed.id,
+                command = %run.command,
+                error = %err.message,
+                "automation managed run preparation failed"
+            );
+            let deps_fail = Arc::clone(&runtime.deps);
+            let scope_fail = scope.clone();
+            let wait_id = claimed.id.clone();
+            tokio::task::spawn_blocking(move || -> PortResult<()> {
+                let failed_exit = AutomationRunExit {
+                    ended_at: now_ms,
+                    outcome: AutomationRunOutcome::SpawnFailed,
+                    exit_code: None,
+                    signal: None,
+                    error: Some(err.message.clone()),
+                    tail: String::new(),
+                    log_truncated: false,
+                };
+                drop(deps_fail.automation_store.record_run_exit(
+                    &scope_fail,
+                    &wait_id,
+                    &failed_exit,
+                    now_ms,
+                )?);
+                let summary = format_managed_run_summary(&ManagedRunSummaryInput {
+                    command: run.command,
+                    args: run.args,
+                    cwd: run.cwd,
+                    log_path: run.log_path,
+                    started_at_ms: Some(now_ms),
+                    pid: None,
+                    ended_at_ms: now_ms,
+                    outcome: ManagedRunExitOutcome::SpawnFailed,
+                    exit_code: None,
+                    signal: None,
+                    error: Some(err.message),
+                    tail: String::new(),
+                    log_truncated: false,
+                });
+                drop(deps_fail.automation_store.finish_wait_matched(
+                    &scope_fail,
+                    &AutomationWaitCompletion {
+                        wait_id,
+                        reads: Vec::new(),
+                        evidence: Vec::new(),
+                        now_ms,
+                    },
+                    &AutomationMatchResult {
+                        resume_text: summary.resume_text,
+                        payload: Some(summary.payload),
+                    },
+                )?);
+                Ok(())
+            })
+            .await
+            .map_err(|e| PortError::new(PortErrorKind::Internal, e.to_string()))??;
+        }
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn managed_run_registry_uses_generation_to_prevent_stale_cleanup() {
+        let registry = ManagedRunRegistry::default();
+        let (tx1, _rx1) = watch::channel(false);
+        let (done1, _drx1) = watch::channel(false);
+        let gen1 = registry.next_gen.fetch_add(1, Ordering::Relaxed) + 1;
+        registry.active.lock().insert(
+            "wait-1".to_string(),
+            ManagedRunEntry {
+                gen_id: gen1,
+                cancel_tx: tx1,
+                done_tx: done1,
+            },
+        );
+        let (tx2, _rx2) = watch::channel(false);
+        let (done2, _drx2) = watch::channel(false);
+        let gen2 = registry.next_gen.fetch_add(1, Ordering::Relaxed) + 1;
+        registry.active.lock().insert(
+            "wait-1".to_string(),
+            ManagedRunEntry {
+                gen_id: gen2,
+                cancel_tx: tx2,
+                done_tx: done2,
+            },
+        );
+        assert_ne!(gen1, gen2);
+        registry.remove_if_gen("wait-1", gen1);
+        assert!(
+            registry.is_live("wait-1"),
+            "stale generation cleanup must not evict replacement run"
+        );
+        registry.remove_if_gen("wait-1", gen2);
+        assert!(
+            !registry.is_live("wait-1"),
+            "matching generation cleanup must remove finished run"
+        );
+    }
+}

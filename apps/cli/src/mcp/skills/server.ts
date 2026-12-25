@@ -14,7 +14,7 @@ const cacheSchema = z.object({
 });
 const metadata = z.record(z.string(), z.json()).optional();
 export const LODY_SKILL_INSTRUCTIONS =
-  'Skills are available on this MCP server: skill://lody-automations/SKILL.md for automation guidance, skill://genui/SKILL.md for authoring interactive `genui` surfaces, skill://lody/SKILL.md for answering questions about using, configuring, or troubleshooting Lody.';
+  'Skills are available on this MCP server: skill://lody-automations/SKILL.md for automation guidance, skill://genui/SKILL.md for authoring interactive `genui` tools and visual explainers (derived calculators, sliders, segmented controls, filterable tables, bar/line/pie charts, KPIs, timelines, flows, wireframes, and inline Markdown visuals), skill://lody/SKILL.md for answering questions about using, configuring, or troubleshooting Lody.';
 
 /** Skill manifests and resource reads share the same immutable bundle. */
 export function registerLodySkills(server: McpServer): void {

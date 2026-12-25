@@ -6,8 +6,7 @@ import {
   deleteWorkspaceAgentRoleFromFlock,
   workspaceFlockKeys,
   getWorkspaceFlockDocId,
-  readWorkspaceFlockRowsFromFlock,
-  listWorkspaceAgentRoles,
+  readWorkspaceAgentRolesFromFlock,
   canManageAgentRole,
   validateScheduleTrigger,
   ScheduleDefinitionSchema,
@@ -111,7 +110,7 @@ export class WorkflowSharing {
     const handle = await this.runtime.repo.openFlockDoc(
       getWorkspaceFlockDocId(this.runtime.workspaceId)
     );
-    return listWorkspaceAgentRoles(readWorkspaceFlockRowsFromFlock(handle.flock));
+    return readWorkspaceAgentRolesFromFlock(handle.flock);
   }
 
   private async readRow(row: ReceiptRow): Promise<unknown | undefined> {

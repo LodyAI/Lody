@@ -1,4 +1,52 @@
 import {
+  classifyJsonStreamReadFailure,
+  compareJsonStreamOffsets,
+  isInitialJsonStreamOffset,
+  isPositiveJsonStreamOffset,
+  isStreamTailBehindOffset,
+  LORO_JSON_STREAM_START_OFFSET,
+  resetJsonStreamReadState,
+  type LoroJsonStreamState,
+} from './stream-recovery';
+import { createStreamsAttribution, type StreamsHost } from '@lody/shared/streams-attribution';
+import {
+  CODE_COLLAB_V3_MAX_MESSAGE_BYTES,
+  CodeCollabV3CommonRoutingFieldsSchema,
+  CodeCollabV3DiffReadRequestSchema,
+  CodeCollabV3DiffRequestSchema,
+  CodeCollabV3ErrorCodeSchema,
+  CodeCollabV3ErrorResponseSchema,
+  CodeCollabV3QueryRequestSchema,
+  CodeCollabV3ReadRequestSchema,
+  CodeCollabV3SaveRequestSchema,
+  safeParseCodeCollabV3SaveResponseForRequest,
+  type CodeCollabV3SaveRequest,
+  type CodeCollabV3SaveResponse,
+  CodeCollabV3StreamsRequestProofSchema,
+  isCodeCollabV3RemoteMethod,
+  measureCodeCollabV3MessageBytes,
+  safeParseCodeCollabV3DiffReadResponseForRequest,
+  safeParseCodeCollabV3DiffResponseForRequest,
+  safeParseCodeCollabV3QueryResponseForRequest,
+  safeParseCodeCollabV3ReadResponseForRequest,
+  type CodeCollabV3DiffReadRequest,
+  type CodeCollabV3DiffReadResponse,
+  type CodeCollabV3DiffRequest,
+  type CodeCollabV3DiffResponse,
+  type CodeCollabV3ErrorResponse,
+  type CodeCollabV3QueryRequest,
+  type CodeCollabV3QueryResponse,
+  type CodeCollabV3ReadRequest,
+  type CodeCollabV3ReadResponse,
+  type CodeCollabV3RemoteMethod,
+} from '@lody/shared/code-collab-v3';
+import {
+  computeCodeCollabV3IntentDigest,
+  isValidPlainStreamsCodeCollabV3ReplyTo,
+  splitTopLevelJsonItemByteLengths,
+  type CodeCollabV3StreamsProofSigner,
+} from './code-collab-v3-streams';
+import {
   ManagedDaemonUpgradeOptionsSchema,
   type LoroStreamsWebSocketOptions,
   type ManagedDaemonUpgradeOptions,
@@ -48,8 +96,12 @@ import {
 } from '@lody/shared';
 import { BugReportClientLogSchema, type BugReportClientLog } from '@lody/shared';
 import {
+  MachineMemoryRepoRequestSchema,
+  MachineMemoryRepoResponseSchema,
   MemoryProviderRequestSchema,
   MemoryProviderResponseSchema,
+  type MachineMemoryRepoRequest,
+  type MachineMemoryRepoResponse,
   type MemoryProviderRequest,
   type MemoryProviderResponse,
 } from '@lody/shared';
@@ -269,6 +321,9 @@ export const LORO_STREAMS_RPC_RETENTION_SECONDS = 86400;
 // for this long. Firing here means the connection stalled; we reconnect. See
 // `liveIdleTimeoutMs` on `createLoroStreamsJsonStreamClient`.
 export const DEFAULT_LIVE_IDLE_TIMEOUT_MS = 120_000;
+export const DEFAULT_LORO_STREAMS_RPC_CONNECT_TIMEOUT_MS = 30_000;
+const LIVE_RECREATED_STREAM_HEAD_PROBE_MIN_INTERVAL_MS = 5_000;
+const LONG_POLL_RECREATED_STREAM_HEAD_PROBE_MIN_INTERVAL_MS = 30_000;
 
 // Wire-protocol error codes shared between server and clients. Treat as a
 // stable contract: clients pattern-match `code` to render localized messages
@@ -347,6 +402,7 @@ export const LoroStreamsRpcMethodSchema = z.enum([
   'machine/acp-binary-status',
   'machine/acp-binary-install',
   'machine/memory',
+  'machine/memory-repo',
   'machine/pi-extensions',
   'machine/bug-report',
   'code-collab/open-text',
@@ -363,6 +419,11 @@ export const LoroStreamsRpcMethodSchema = z.enum([
   'code-collab/check-paths',
   'code-collab/lsp-definition',
   'code-collab/lsp-references',
+  'code-collab/v3-query',
+  'code-collab/v3-read',
+  'code-collab/v3-diff',
+  'code-collab/v3-diff-read',
+  'code-collab/v3-save',
   // File Preview v3. Deliberately outside the `code-collab/` namespace: it is a
   // plain read and must never activate Code Collab on the machine.
   'file/preview',
@@ -581,6 +642,21 @@ const GitHostSealedControlRpcParamsSchema = createSealedControlRpcParamsSchema(
 );
 type SealedControlRpcParams = z.infer<typeof SealedControlRpcParamsSchema>;
 
+/**
+ * A sealed control request (Sorbet, Git host) that the machine refused or that never
+ * reached it. `error` is the RPC error code and `message` its text, so callers can say
+ * why instead of reporting a generic preparation failure.
+ */
+export type SealedControlRpcFailure = {
+  type: 'machine/sorbet-control_response' | 'machine/git-host-control_response';
+  machineId: string;
+  success: false;
+  /** Absent, so `response.action` narrows a sealed control response without a guard. */
+  action?: never;
+  error: string;
+  message: string;
+};
+
 export const LoroMachineSorbetControlRpcRequestSchema = BaseRpcRequestSchema.extend({
   method: z.literal('machine/sorbet-control'),
   params: SealedControlRpcParamsSchema,
@@ -619,6 +695,11 @@ export const LoroMachineAcpBinaryInstallRpcRequestSchema = BaseRpcRequestSchema.
 export const LoroMemoryProviderRpcRequestSchema = BaseRpcRequestSchema.extend({
   method: z.literal('machine/memory'),
   params: MemoryProviderRequestSchema,
+}).strict();
+
+export const LoroMemoryRepoRpcRequestSchema = BaseRpcRequestSchema.extend({
+  method: z.literal('machine/memory-repo'),
+  params: MachineMemoryRepoRequestSchema,
 }).strict();
 
 export const LoroMachinePiExtensionsRpcRequestSchema = BaseRpcRequestSchema.extend({
@@ -722,6 +803,31 @@ export const LoroCodeCollabV2LspReferencesRpcRequestSchema = BaseRpcRequestSchem
   params: CodeCollabV2RpcContentEnvelopeSchema,
 }).strict();
 
+export const LoroCodeCollabV3QueryRpcRequestSchema = BaseRpcRequestSchema.extend({
+  method: z.literal('code-collab/v3-query'),
+  params: CodeCollabV2RpcContentEnvelopeSchema,
+}).strict();
+
+export const LoroCodeCollabV3ReadRpcRequestSchema = BaseRpcRequestSchema.extend({
+  method: z.literal('code-collab/v3-read'),
+  params: CodeCollabV2RpcContentEnvelopeSchema,
+}).strict();
+
+export const LoroCodeCollabV3DiffRpcRequestSchema = BaseRpcRequestSchema.extend({
+  method: z.literal('code-collab/v3-diff'),
+  params: CodeCollabV2RpcContentEnvelopeSchema,
+}).strict();
+
+export const LoroCodeCollabV3DiffReadRpcRequestSchema = BaseRpcRequestSchema.extend({
+  method: z.literal('code-collab/v3-diff-read'),
+  params: CodeCollabV2RpcContentEnvelopeSchema,
+}).strict();
+
+export const LoroCodeCollabV3SaveRpcRequestSchema = BaseRpcRequestSchema.extend({
+  method: z.literal('code-collab/v3-save'),
+  params: CodeCollabV2RpcContentEnvelopeSchema,
+}).strict();
+
 /**
  * File Preview v3 reuses the owner-session-scoped encrypted content envelope: the
  * requested path and returned bytes are user content and must not sit in the
@@ -750,7 +856,7 @@ export const LoroFileListDirRpcRequestSchema = BaseRpcRequestSchema.extend({
  * new method that reuses the envelope.
  */
 export const isOwnerScopedEncryptedRpcMethod = (method: string): boolean =>
-  method.startsWith('code-collab/') ||
+  (method.startsWith('code-collab/') && method !== 'code-collab/v3-context') ||
   method === 'session/automation-control' ||
   method === 'file/preview' ||
   method === 'file/download-chunk' ||
@@ -1034,6 +1140,7 @@ export const LoroStreamsRpcRequestSchema = z.discriminatedUnion('method', [
   LoroMachineAcpBinaryStatusRpcRequestSchema,
   LoroMachineAcpBinaryInstallRpcRequestSchema,
   LoroMemoryProviderRpcRequestSchema,
+  LoroMemoryRepoRpcRequestSchema,
   LoroMachinePiExtensionsRpcRequestSchema,
   LoroMachineBugReportRpcRequestSchema,
   LoroCodeCollabV2OpenTextRpcRequestSchema,
@@ -1050,6 +1157,11 @@ export const LoroStreamsRpcRequestSchema = z.discriminatedUnion('method', [
   LoroCodeCollabV2CheckPathsRpcRequestSchema,
   LoroCodeCollabV2LspDefinitionRpcRequestSchema,
   LoroCodeCollabV2LspReferencesRpcRequestSchema,
+  LoroCodeCollabV3QueryRpcRequestSchema,
+  LoroCodeCollabV3ReadRpcRequestSchema,
+  LoroCodeCollabV3DiffRpcRequestSchema,
+  LoroCodeCollabV3DiffReadRpcRequestSchema,
+  LoroCodeCollabV3SaveRpcRequestSchema,
   LoroFilePreviewRpcRequestSchema,
   LoroFileDownloadRpcRequestSchema,
   LoroFileListDirRpcRequestSchema,
@@ -1209,20 +1321,19 @@ export class LoroStreamsGatewayError extends Error {
   constructor(
     message: string,
     readonly status: number,
-    readonly detail?: string
+    readonly detail?: string,
+    readonly retryAfterMs?: number
   ) {
     super(message);
     this.name = 'LoroStreamsGatewayError';
   }
 }
 
-export type LoroJsonStreamState = {
-  nextOffset?: string;
-  cursor?: string;
-};
+export type { LoroJsonStreamState };
 
 export type LoroJsonStreamBatch = {
   messages: unknown[];
+  messageByteLengths?: readonly number[];
   nextOffset?: string;
   cursor?: string;
   upToDate: boolean;
@@ -1236,6 +1347,8 @@ export type LoroJsonLiveAutoCreateOptions = {
 };
 
 export type LoroJsonLiveReadOptions = {
+  /** The response loop owns retries across SDK subscriptions and transport changes. */
+  retryOwner?: 'response-dispatcher';
   signal?: AbortSignal;
   /**
    * SSE-first transport policy for this live stream. When provided it picks the
@@ -1251,6 +1364,7 @@ export type LoroStreamsJsonStreamClient = {
   readonly webSocketEnabled?: boolean;
   ensureJsonStream: (streamId: string, retentionSeconds?: number) => Promise<void>;
   appendJson: (streamId: string, value: unknown) => Promise<string | undefined>;
+  appendRawJson?: (streamId: string, serializedBody: string) => Promise<string | undefined>;
   readJsonLive: (
     streamId: string,
     state: LoroJsonStreamState,
@@ -1325,6 +1439,19 @@ const formatStreamErrorContext = (
   return parts.length > 0 ? ` (${parts.join(', ')})` : '';
 };
 
+function streamRetryAfterMs(error: StreamError): number | undefined {
+  if (error.code === 'rate_limited') return error.retryAfterMs;
+  if (error.code !== 'unknown') return undefined;
+  const headers = error.headers;
+  const ms = headers?.['stream-retry-after-ms'];
+  if (ms && /^\d+$/.test(ms)) return Number(ms);
+  const after = headers?.['retry-after'];
+  if (!after) return undefined;
+  if (/^\d+$/.test(after)) return Number(after) * 1000;
+  const until = Date.parse(after);
+  return Number.isFinite(until) ? until - Date.now() : undefined;
+}
+
 const toLoroGatewayError = (
   action: string,
   streamId: string,
@@ -1337,7 +1464,8 @@ const toLoroGatewayError = (
     return new LoroStreamsGatewayError(
       `Failed to ${action} ${streamId}${contextSuffix}: ${error.message}`,
       error.status,
-      detail
+      detail,
+      streamRetryAfterMs(error)
     );
   }
 
@@ -1382,13 +1510,19 @@ const parseJsonPayload = (payload: StreamPart, streamId: string, context: string
   }
 };
 
-const parseJsonLivePayload = (
+const parseJsonLivePayloadWithSizes = (
   payload: StreamPart,
   streamId: string,
   context: string
-): unknown[] => {
+): { messages: unknown[]; messageByteLengths?: readonly number[] } => {
+  const rawByteLengths =
+    payload.body instanceof Uint8Array ? splitTopLevelJsonItemByteLengths(payload.body) : null;
   const parsed = parseJsonPayload(payload, streamId, context);
-  return Array.isArray(parsed) ? parsed : [parsed];
+  const messages = Array.isArray(parsed) ? parsed : [parsed];
+  if (rawByteLengths && rawByteLengths.length === messages.length) {
+    return { messages, messageByteLengths: rawByteLengths };
+  }
+  return { messages };
 };
 
 const normalizeRetentionSeconds = (retentionSeconds?: number): number | undefined => {
@@ -1420,6 +1554,7 @@ const isCompatibleExistingJsonStream = (
 };
 
 export function createLoroStreamsJsonStreamClient(options: {
+  host?: StreamsHost;
   bucketId: string;
   getToken: () => Promise<string>;
   auth?: (context?: StreamsAuthContext) => Promise<string | undefined>;
@@ -1427,17 +1562,7 @@ export function createLoroStreamsJsonStreamClient(options: {
   baseUrl?: string;
   fetchImpl?: FetchLike;
   liveMode?: JsonStreamLiveMode;
-  /**
-   * Idle watchdog for live reads. The underlying streams client (0.5.0) applies
-   * `connectTimeoutMs` only to the initial SSE fetch — once the `text/event-stream`
-   * body is open there is NO read timeout, so a server that holds the connection
-   * open but sends nothing (silent stall) hangs the read forever. When a live read
-   * yields no event (data / up_to_date / reconnect) for this many ms we abort the
-   * current iteration; the caller's read loop then reconnects from the saved offset.
-   * A protocol-compliant server closes ~every 60s and sends `up_to_date` on connect,
-   * so the default leaves >=2x margin and never fires on a healthy connection.
-   * Pass `0` to disable. Defaults to {@link DEFAULT_LIVE_IDLE_TIMEOUT_MS}.
-   */
+  /** Abort after this many ms without a live event. Defaults to 120s, 0 disables. */
   liveIdleTimeoutMs?: number;
   webSocket?:
     | StreamsClientWebSocketOptions
@@ -1453,7 +1578,27 @@ export function createLoroStreamsJsonStreamClient(options: {
     readonly other?: readonly string[];
   };
 }): LoroStreamsJsonStreamClient {
-  const fetchImpl = options.fetchImpl ?? fetch;
+  const rawFetch = options.fetchImpl ?? fetch;
+  const fetchResponse: FetchLike = async (input, init) => {
+    const response = await rawFetch(input, init);
+    // A non-final page with no movement would spin *inside* SDK pagination
+    // even with maxAttempts=0. Never deliver it as a new response page.
+    if (init?.method === 'GET' && response.status === 200) {
+      const query = new URL(input).searchParams;
+      const offset = query.get('offset');
+      if (
+        offset !== null &&
+        !query.has('live') &&
+        response.headers.get('Stream-Next-Offset') === offset &&
+        response.headers.get('Stream-Up-To-Date') !== 'true' &&
+        response.headers.get('Stream-Closed') !== 'true'
+      ) {
+        void response.body?.cancel().catch(() => {});
+        throw new Error('RPC catch-up page did not advance');
+      }
+    }
+    return response;
+  };
   const wsEnabled = options.webSocket?.enabled === true;
   const STREAM_CLIENT_CACHE_LIMIT = 128;
   const ENSURED_STREAM_CACHE_LIMIT = 256;
@@ -1464,8 +1609,10 @@ export function createLoroStreamsJsonStreamClient(options: {
     { readonly streamId: string; readonly expiresAt: number }
   >();
   const inFlightEnsures = new Map<string, Promise<void>>();
+  const lastTailProbeByStream = new Map<string, number>();
 
   const evictEnsuredStream = (streamId: string): void => {
+    lastTailProbeByStream.delete(streamId);
     for (const [key, entry] of ensuredStreams) {
       if (entry.streamId === streamId) {
         ensuredStreams.delete(key);
@@ -1488,7 +1635,8 @@ export function createLoroStreamsJsonStreamClient(options: {
 
   const getStreamClient = (
     streamId: string,
-    operation: JsonStreamOperation = 'ensure'
+    operation: JsonStreamOperation = 'ensure',
+    retryOwner?: LoroJsonLiveReadOptions['retryOwner']
   ): JsonStreamClientBinding & { webSocket?: StreamsClientWebSocketOptions } => {
     const baseUrl = normalizeLoroGatewayBaseUrl(options.getBaseUrl?.() ?? options.baseUrl);
     const url = getStreamUrl(streamId, operation);
@@ -1499,14 +1647,22 @@ export function createLoroStreamsJsonStreamClient(options: {
           url: options.webSocket?.url ?? baseUrl,
         } as StreamsClientWebSocketOptions)
       : undefined;
-    const cacheKey = `${operation}\0${url}\0${resolvedWebSocket?.url ?? ''}`;
+    const cacheKey = `${retryOwner ?? 'sdk'}\0${operation}\0${url}\0${resolvedWebSocket?.url ?? ''}`;
     let client = streamClientCache.get(cacheKey);
     if (client) {
       streamClientCache.delete(cacheKey);
       streamClientCache.set(cacheKey, client);
     } else {
+      const connectTimeoutMs =
+        options.timeout?.connectTimeoutMs ?? DEFAULT_LORO_STREAMS_RPC_CONNECT_TIMEOUT_MS;
+      const baseTimeout: Partial<TimeoutConfig> = {
+        ...options.timeout,
+        connectTimeoutMs,
+      };
+      const fetchImpl = retryOwner === 'response-dispatcher' ? fetchResponse : rawFetch;
       client = new StreamsClient({
         url,
+        ...(retryOwner === 'response-dispatcher' ? { retry: { maxAttempts: 0 } } : {}),
         auth: options.auth
           ? async (context) => {
               const token = await options.auth!(context);
@@ -1514,17 +1670,23 @@ export function createLoroStreamsJsonStreamClient(options: {
               return token;
             }
           : async () => await options.getToken(),
-        fetch: fetchImpl as typeof fetch,
+        fetch: (options.host
+          ? createStreamsAttribution(options.host, {
+              target: baseUrl,
+              shardUrls: options.shardUrls,
+              fetch: fetchImpl,
+              action: 'machine_rpc',
+            }).fetch
+          : fetchImpl) as typeof fetch,
         ...(resolvedWebSocket ? { webSocket: resolvedWebSocket } : {}),
         // RPC appends retain their request deadline; SDK bulk uploads default to 60s.
         timeout:
           operation === 'append'
             ? {
-                ...options.timeout,
-                uploadTimeoutMs:
-                  options.timeout?.uploadTimeoutMs ?? options.timeout?.connectTimeoutMs ?? 10_000,
+                ...baseTimeout,
+                uploadTimeoutMs: options.timeout?.uploadTimeoutMs ?? connectTimeoutMs,
               }
-            : options.timeout,
+            : baseTimeout,
       });
       if (streamClientCache.size >= STREAM_CLIENT_CACHE_LIMIT) {
         const oldestKey = streamClientCache.keys().next().value;
@@ -1632,13 +1794,40 @@ export function createLoroStreamsJsonStreamClient(options: {
       return result.nextOffset;
     },
 
+    appendRawJson: async (
+      streamId: string,
+      serializedBody: string
+    ): Promise<string | undefined> => {
+      const { client: streamClient, context } = getStreamClient(streamId, 'append');
+      const appendResult = await streamClient.append({
+        part: {
+          contentType: JSON_STREAM_CONTENT_TYPE,
+          body: serializedBody,
+        },
+      });
+      if (
+        !appendResult.ok &&
+        'status' in appendResult.result &&
+        (appendResult.result.status === 404 || appendResult.result.status === 410)
+      ) {
+        evictEnsuredStream(streamId);
+      }
+      const result = unwrapStreamResult('append to stream', streamId, appendResult, context);
+
+      return result.nextOffset;
+    },
+
     readJsonLive: async (
       streamId: string,
       state: LoroJsonStreamState,
       onBatch: LoroJsonLiveBatchHandler,
       liveOptions?: LoroJsonLiveReadOptions
     ): Promise<void> => {
-      const { client: streamClient, context, webSocket } = getStreamClient(streamId, 'live');
+      const {
+        client: streamClient,
+        context,
+        webSocket,
+      } = getStreamClient(streamId, 'live', liveOptions?.retryOwner);
 
       const modePolicy = liveOptions?.modePolicy;
       const requestedMode = modePolicy?.selectRequestMode() ?? options.liveMode ?? 'sse';
@@ -1647,17 +1836,14 @@ export function createLoroStreamsJsonStreamClient(options: {
           ? 'long-poll'
           : 'auto'
         : requestedMode;
-      // Reported back to the policy so it can distinguish "SSE worked" from
-      // "SSE failed" and from "the server downgraded us to long-poll".
       let observedTransport: LoroStreamsLiveTransport | undefined;
       let deliveredBatch = false;
       let readError: unknown;
+      let observedOffset = state.nextOffset;
+      let sawDataSinceLastUpToDate = false;
+      const allowAutoCreate =
+        liveOptions?.autoCreate !== undefined && isInitialJsonStreamOffset(state.nextOffset);
 
-      // Guard the live read with an idle watchdog (see `liveIdleTimeoutMs`). We
-      // abort with a plain AbortError so the streams client treats it as a clean
-      // "done" and this function returns normally; the caller's `while (!stopped)`
-      // read loop then reconnects from `state.nextOffset`. The watchdog is linked
-      // to the caller's stop signal so a real stop still propagates.
       const watchdog = createLiveIdleWatchdog(
         options.liveIdleTimeoutMs ?? DEFAULT_LIVE_IDLE_TIMEOUT_MS,
         liveOptions?.signal,
@@ -1668,7 +1854,7 @@ export function createLoroStreamsJsonStreamClient(options: {
           offset: state.nextOffset ?? 'now',
           mode: liveMode,
           ...(webSocket ? { webSocket } : {}),
-          ...(liveOptions?.autoCreate !== undefined ? { autoCreate: liveOptions.autoCreate } : {}),
+          ...(allowAutoCreate ? { autoCreate: liveOptions.autoCreate } : {}),
           signal: watchdog.signal,
         })) {
           if (event.mode === 'ws') {
@@ -1680,42 +1866,113 @@ export function createLoroStreamsJsonStreamClient(options: {
           modePolicy?.noteObservedTransport?.(event.mode);
           switch (event.type) {
             case 'data':
-              deliveredBatch = true;
-              state.nextOffset = event.nextOffset;
-              state.cursor = event.cursor;
-              await onBatch({
-                messages: parseJsonLivePayload(event.payload, streamId, 'live read'),
-                nextOffset: event.nextOffset,
-                cursor: event.cursor,
-                upToDate: false,
-              });
-              break;
-            case 'up_to_date': {
-              deliveredBatch = true;
-              state.nextOffset = event.nextOffset;
-              state.cursor = event.cursor;
-              await onBatch({
-                messages: [],
-                nextOffset: event.nextOffset,
-                cursor: event.cursor,
-                upToDate: true,
-              });
-              break;
-            }
+            case 'up_to_date':
             case 'eof': {
-              deliveredBatch = true;
-              state.nextOffset = event.nextOffset;
-              state.cursor = undefined;
+              let effectiveNextOffset = event.nextOffset;
+              if (event.type === 'data') {
+                sawDataSinceLastUpToDate = true;
+                observedOffset = event.nextOffset;
+                lastTailProbeByStream.delete(streamId);
+              } else if (event.type === 'up_to_date') {
+                const priorOffset = observedOffset;
+                const offsetComparison =
+                  priorOffset !== undefined
+                    ? compareJsonStreamOffsets(event.nextOffset, priorOffset)
+                    : undefined;
+                const isEmptyPositiveUpToDate =
+                  !sawDataSinceLastUpToDate &&
+                  isPositiveJsonStreamOffset(priorOffset) &&
+                  offsetComparison !== undefined &&
+                  offsetComparison <= 0;
+                sawDataSinceLastUpToDate = false;
+                if (isEmptyPositiveUpToDate) {
+                  const minIntervalMs =
+                    event.mode === 'long-poll'
+                      ? LONG_POLL_RECREATED_STREAM_HEAD_PROBE_MIN_INTERVAL_MS
+                      : LIVE_RECREATED_STREAM_HEAD_PROBE_MIN_INTERVAL_MS;
+                  const nowMs = Date.now();
+                  const lastTailProbeAtMs = lastTailProbeByStream.get(streamId) ?? -Infinity;
+                  if (nowMs - lastTailProbeAtMs >= minIntervalMs) {
+                    if (
+                      lastTailProbeByStream.size >= ENSURED_STREAM_CACHE_LIMIT &&
+                      !lastTailProbeByStream.has(streamId)
+                    ) {
+                      const oldestStreamId = lastTailProbeByStream.keys().next().value;
+                      if (oldestStreamId !== undefined) {
+                        lastTailProbeByStream.delete(oldestStreamId);
+                      }
+                    }
+                    lastTailProbeByStream.delete(streamId);
+                    lastTailProbeByStream.set(streamId, nowMs);
+                    let headResult: Awaited<ReturnType<StreamsClient['head']>> | undefined;
+                    try {
+                      headResult = await streamClient.head({ signal: watchdog.signal });
+                    } catch (probeError) {
+                      if (watchdog.signal.aborted) throw probeError;
+                      headResult = undefined;
+                    }
+                    if (headResult && typeof headResult === 'object' && 'ok' in headResult) {
+                      if (!headResult.ok) {
+                        if (
+                          'status' in headResult.result &&
+                          (headResult.result.status === 404 || headResult.result.status === 410)
+                        ) {
+                          evictEnsuredStream(streamId);
+                          throw toLoroGatewayError(
+                            'read live updates from',
+                            streamId,
+                            headResult.result,
+                            {
+                              ...context,
+                              operation: 'json.live.head',
+                              method: 'HEAD',
+                            }
+                          );
+                        }
+                      } else if (
+                        isStreamTailBehindOffset(headResult.result.nextOffset, priorOffset!)
+                      ) {
+                        evictEnsuredStream(streamId);
+                        throw new LoroStreamsGatewayError(
+                          `Failed to read live updates from stream "${streamId}": stream tail offset ${headResult.result.nextOffset} is behind saved offset ${priorOffset} (status=410, code=offset_gone, operation=json.live.head, method=HEAD, url=${redactUrlForError(context.url)})`,
+                          410
+                        );
+                      }
+                    }
+                  }
+                }
+                effectiveNextOffset =
+                  offsetComparison !== undefined &&
+                  offsetComparison < 0 &&
+                  priorOffset !== undefined
+                    ? priorOffset
+                    : event.nextOffset;
+                observedOffset = effectiveNextOffset;
+              }
+              const cursor = event.type === 'eof' ? undefined : event.cursor;
+              // Other readers retain their existing intake semantics. A request
+              // reader in particular must not replay partially dispatched writes.
+              const commit = () => {
+                deliveredBatch = true;
+                state.nextOffset = effectiveNextOffset;
+                state.cursor = cursor;
+              };
+              if (!liveOptions?.retryOwner) commit();
               await onBatch({
-                messages: [],
-                nextOffset: event.nextOffset,
-                cursor: undefined,
-                upToDate: true,
+                ...(event.type === 'data'
+                  ? parseJsonLivePayloadWithSizes(event.payload, streamId, 'live read')
+                  : { messages: [] }),
+                nextOffset: effectiveNextOffset,
+                cursor,
+                upToDate: event.type !== 'data',
               });
-              return;
+              if (liveOptions?.retryOwner) commit();
+              if (event.type === 'eof') return;
+              break;
             }
             case 'reconnecting':
             case 'reconnected':
+              sawDataSinceLastUpToDate = false;
               break;
             case 'error':
               if (
@@ -1866,10 +2123,6 @@ export type LoggerLike = {
 };
 
 export type LoroStreamsMachineRpcTrace = (event: string, details: Record<string, unknown>) => void;
-
-const delay = async (ms: number): Promise<void> => {
-  await new Promise((resolve) => setTimeout(resolve, ms));
-};
 
 const CODE_COLLAB_V2_RPC_PAYLOAD_AAD_LABEL = 'lody-code-collab-v2-machine-rpc-payload-v1';
 
@@ -2055,6 +2308,26 @@ const base64UrlToBytes = (value: string): Uint8Array => {
 export type LoroMachineRpcResult =
   | CodeCollabOpenDiffManifestResponse
   | CodeCollabReadBlobResponse
+  | CodeCollabV3QueryResponse
+  | CodeCollabV3ReadResponse
+  | CodeCollabV3DiffResponse
+  | CodeCollabV3DiffReadResponse
+  | CodeCollabV3SaveResponse
+  | CodeCollabV3ErrorResponse
+  | {
+      readonly type?: never;
+      readonly status:
+        | 'ok'
+        | 'unchanged'
+        | 'conflict'
+        | 'uploading'
+        | 'aborted'
+        | 'committing'
+        | 'upload_expired'
+        | 'content_matches'
+        | 'unknown';
+      readonly [key: string]: unknown;
+    }
   | RemoteAutomationHandshake
   | RemoteAutomationRpcResult
   | RemoteAutomationEncryptedResponse
@@ -2076,10 +2349,12 @@ export type LoroMachineRpcResult =
   | MachineAcpBinaryInstallResponse
   | MachineAcpBinaryProgressMessage
   | MemoryProviderResponse
+  | MachineMemoryRepoResponse
   | MachinePiExtensionsResponse
   | MachineBugReportResponse
   | SorbetRemoteControlResponse
   | MachineGitHostRemoteControlResponse
+  | SealedControlRpcFailure
   | AgentConfigRpcResult
   | SessionCancelResponse
   | LoroSessionLiveStatusRpcResponse
@@ -2152,6 +2427,14 @@ const toLegacyRpcErrorResponse = (
   historyContext?: { sessionId: string; operation?: SessionHistoryWriteOperation },
   historyFailure?: SessionHistoryRpcFailure
 ): LoroMachineRpcResult => {
+  if (method === 'machine/sorbet-control' || method === 'machine/git-host-control')
+    return {
+      type: `${method}_response`,
+      machineId,
+      success: false,
+      error: error.code,
+      message: error.message,
+    };
   if (method === 'machine/automation-control')
     return {
       type: 'machine/automation-control_response',
@@ -2266,6 +2549,15 @@ const toLegacyRpcErrorResponse = (
 
   if (method === 'machine/memory')
     return { type: 'machine/memory', status: 'error', memories: [], error: error.message };
+
+  if (method === 'machine/memory-repo') {
+    return {
+      type: 'machine/memory-repo',
+      ok: false,
+      errorCode: 'unavailable',
+      error: error.message,
+    };
+  }
 
   if (method === 'machine/pi-extensions') {
     return { success: false, error: error.message };
@@ -2405,6 +2697,30 @@ const toLegacyRpcErrorResponse = (
     };
   }
 
+  if (isCodeCollabV3RemoteMethod(method)) {
+    const parsedData = CodeCollabV3ErrorResponseSchema.safeParse(error.data);
+    if (parsedData.success) {
+      return parsedData.data;
+    }
+    const parsedCode = CodeCollabV3ErrorCodeSchema.safeParse(error.code);
+    if (parsedCode.success) {
+      return {
+        status: 'error',
+        code: parsedCode.data,
+        ...(parsedCode.data === 'busy' ? { retryable: true } : {}),
+      };
+    }
+    if (error.code === 'forbidden' || error.code === 'unauthorized') {
+      return { status: 'error', code: 'permission_denied' };
+    }
+    const retryable = error.code === 'request_failed' || error.code === 'machine_rpc_unavailable';
+    return {
+      status: 'error',
+      code: 'unavailable',
+      ...(retryable ? { retryable: true } : {}),
+    };
+  }
+
   if (method.startsWith('code-collab/')) {
     const parsedData = CodeCollabV2ErrorSchema.safeParse(error.data);
     if (parsedData.success) {
@@ -2502,10 +2818,93 @@ const toLegacyRpcErrorResponse = (
   };
 };
 
+type V3PendingReply = {
+  key?: CryptoKey;
+  popSignature?: string;
+};
+
+/** Authenticated errors also travel in result. A workspace peer can forge
+ * transport errors and owner-derived envelopes, so neither completes a v3 read. */
+async function parseV3Reply(
+  response: LoroStreamsRpcResponse,
+  pending: LoroStreamsRpcPendingRequest
+): Promise<LoroMachineRpcResult | null> {
+  const reply = pending.v3Reply;
+  const owner = pending.codeCollabOwnerSessionId;
+  const codeCollabV3Context = pending.codeCollabV3Context;
+  if (!reply?.key || !reply.popSignature || !owner || response.error) return null;
+  const parsedEnvelope = CodeCollabV2RpcContentEnvelopeSchema.safeParse(response.result);
+  if (!parsedEnvelope.success) return null;
+  const envelope = parsedEnvelope.data;
+  if (envelope.ownerSessionId !== owner || envelope.keyId !== deriveCodeCollabV2ContentKeyId(owner))
+    return null;
+  const iv = base64UrlToBytes(envelope.iv);
+  const body = base64UrlToBytes(envelope.ciphertext);
+  if (
+    iv.length !== 12 ||
+    bytesToBase64Url(iv) !== envelope.iv ||
+    bytesToBase64Url(body) !== envelope.ciphertext
+  )
+    return null;
+  const bytes = await getSubtleCryptoOrThrow().decrypt(
+    {
+      name: 'AES-GCM',
+      iv: copyToArrayBuffer(iv),
+      additionalData: sharedRpcTextEncoder.encode(`lody.rpc.reply.v1\0${reply.popSignature}`),
+    },
+    reply.key,
+    copyToArrayBuffer(body)
+  );
+  const decrypted: unknown = JSON.parse(new TextDecoder('utf-8', { fatal: true }).decode(bytes));
+  if (response.method === 'code-collab/v3-query') {
+    if (!codeCollabV3Context?.queryRequest) return null;
+    const parsed = safeParseCodeCollabV3QueryResponseForRequest(
+      codeCollabV3Context.queryRequest,
+      decrypted
+    );
+    return parsed.success ? parsed.data : null;
+  }
+  if (response.method === 'code-collab/v3-read') {
+    if (!codeCollabV3Context?.readRequest) return null;
+    const parsed = safeParseCodeCollabV3ReadResponseForRequest(
+      codeCollabV3Context.readRequest,
+      decrypted
+    );
+    return parsed.success ? parsed.data : null;
+  }
+  if (response.method === 'code-collab/v3-diff') {
+    if (!codeCollabV3Context?.diffRequest) return null;
+    const parsed = safeParseCodeCollabV3DiffResponseForRequest(
+      codeCollabV3Context.diffRequest,
+      decrypted
+    );
+    return parsed.success ? parsed.data : null;
+  }
+  if (response.method === 'code-collab/v3-save') {
+    if (!codeCollabV3Context?.saveRequest) return null;
+    const parsed = safeParseCodeCollabV3SaveResponseForRequest(
+      codeCollabV3Context.saveRequest,
+      decrypted
+    );
+    return parsed.success ? parsed.data : null;
+  }
+  if (response.method === 'code-collab/v3-diff-read') {
+    if (!codeCollabV3Context?.diffReadRequest) return null;
+    const parsed = safeParseCodeCollabV3DiffReadResponseForRequest(
+      codeCollabV3Context.diffReadRequest,
+      decrypted
+    );
+    return parsed.success ? parsed.data : null;
+  }
+
+  return null;
+}
+
 const parseRpcSuccessResult = async (
   response: LoroStreamsRpcResponse,
   expectedCodeCollabOwnerSessionId?: string
 ): Promise<LoroMachineRpcResult | null> => {
+  if (isCodeCollabV3RemoteMethod(response.method)) return null;
   if (response.result === undefined) {
     return null;
   }
@@ -2578,6 +2977,10 @@ const parseRpcSuccessResult = async (
   }
   if (response.method === 'machine/memory') {
     const parsed = MemoryProviderResponseSchema.safeParse(response.result);
+    return parsed.success ? parsed.data : null;
+  }
+  if (response.method === 'machine/memory-repo') {
+    const parsed = MachineMemoryRepoResponseSchema.safeParse(response.result);
     return parsed.success ? parsed.data : null;
   }
   if (response.method === 'machine/pi-extensions') {
@@ -2762,6 +3165,14 @@ export type LoroStreamsRpcPendingRegistration = {
   dispatchContext?: { sessionId: string; userTurnId: string };
   historyContext?: { sessionId: string; operation?: SessionHistoryWriteOperation };
   codeCollabOwnerSessionId?: string;
+  v3Reply?: V3PendingReply;
+  codeCollabV3Context?: {
+    readonly queryRequest?: CodeCollabV3QueryRequest;
+    readonly readRequest?: CodeCollabV3ReadRequest;
+    readonly diffRequest?: CodeCollabV3DiffRequest;
+    readonly diffReadRequest?: CodeCollabV3DiffReadRequest;
+    readonly saveRequest?: CodeCollabV3SaveRequest;
+  };
   onAcpBinaryProgress?: (message: MachineAcpBinaryProgressMessage) => void;
   onAcpAuthenticationProgress?: (message: MachineAcpAuthenticationProgressMessage) => void;
   historySubscription?: {
@@ -2789,15 +3200,22 @@ export type LoroStreamsRpcPendingRequest = LoroStreamsRpcPendingRegistration & {
 
 /** Renew a stalled response read before an interactive input's RPC expires. */
 export const HISTORY_INPUT_RESPONSE_RECOVERY_MS = 2_000;
+const RESPONSE_PROBE_INTERVAL_MS = 10_000;
 
 export class LoroStreamsRpcResponseDispatcher {
   readonly responseStreamId: string;
-  private readonly responseState: LoroJsonStreamState = { nextOffset: '-1' };
+  private readonly responseState: LoroJsonStreamState = {
+    nextOffset: LORO_JSON_STREAM_START_OFFSET,
+  };
   private readonly pending = new Map<string, LoroStreamsRpcPendingRequest>();
   private readonly stopController = new AbortController();
   private readonly liveModePolicy: LoroStreamsLiveModePolicy | undefined;
   /** Aborts only the current live read so a transport switch takes effect now. */
   private currentReadController: AbortController | null = null;
+  private requestProbe?: (source: 'wake' | 'append' | 'recovery') => void;
+  private nextProbeAtMs = 0;
+  private nextDeadlineProbeAtMs = 0;
+  private interruptedRetry?: { retryAt: number; probeAt: number; woken: boolean };
   private lastReportedTransport: LoroStreamsLiveTransport | undefined;
   private startedPromise: Promise<void> | null = null;
   private stopped = false;
@@ -2889,7 +3307,7 @@ export class LoroStreamsRpcResponseDispatcher {
     return setTimeout(() => {
       const pending = this.takePending(requestId);
       const now = Date.now();
-      this.options.trace?.('machine rpc transport response timeout', {
+      this.traceResponse('machine rpc transport response timeout', {
         workspaceId: this.options.workspaceId,
         machineId: registration.machineId,
         method: registration.method,
@@ -2967,6 +3385,8 @@ export class LoroStreamsRpcResponseDispatcher {
       ) {
         pending.responseRecoveryAtMs = appendFinishedAtMs + HISTORY_INPUT_RESPONSE_RECOVERY_MS;
         this.scheduleResponseRecovery();
+      } else if (pending.method !== 'session/history-subscribe') {
+        this.requestProbe?.('append');
       }
     }
   }
@@ -3016,6 +3436,7 @@ export class LoroStreamsRpcResponseDispatcher {
         }
         // Renew an already long-polling read too: its connection may be stuck.
         // The same dispatcher still owns offsets and pending calls.
+        this.requestProbe?.('recovery');
         this.currentReadController?.abort();
       },
       Math.max(0, nextAtMs - Date.now())
@@ -3054,7 +3475,78 @@ export class LoroStreamsRpcResponseDispatcher {
     if (this.stopped || !this.startedPromise) {
       return;
     }
+    this.requestProbe?.('wake');
     this.currentReadController?.abort();
+  }
+
+  private waitForResponseRetry(
+    readStartedAt: number,
+    retryMs: number,
+    retryAfterMs: number
+  ): Promise<void> {
+    const stop = this.stopController.signal;
+    return new Promise((resolve) => {
+      if (stop.aborted) return resolve();
+      const failedAt = Date.now();
+      const serverAt = failedAt + retryAfterMs;
+      const resume = this.interruptedRetry;
+      this.interruptedRetry = undefined;
+      const retryAt = Math.max(resume?.retryAt ?? failedAt + retryMs, serverAt);
+      const earliestProbe = Math.max(serverAt, this.nextProbeAtMs);
+      const deadlineFloor = Math.max(serverAt, readStartedAt + 1_000, this.nextDeadlineProbeAtMs);
+      let probeAt = Math.max(
+        earliestProbe,
+        resume?.probeAt ?? readStartedAt + RESPONSE_PROBE_INTERVAL_MS
+      );
+      let woken = resume?.woken ?? false;
+      let timer: ReturnType<typeof setTimeout>;
+      const finish = () => {
+        clearTimeout(timer);
+        stop.removeEventListener('abort', finish);
+        this.requestProbe = undefined;
+        resolve();
+      };
+      const schedule = () => {
+        clearTimeout(timer);
+        const now = Date.now();
+        if (now >= retryAt) return finish();
+        let next = woken ? Math.min(retryAt, probeAt) : retryAt;
+        let deadlineProbe = Infinity;
+        for (const pending of this.pending.values()) {
+          if (
+            pending.appendFinishedAtMs === undefined ||
+            pending.method === 'session/history-subscribe' ||
+            pending.responseRecoveryAtMs !== undefined
+          )
+            continue;
+          const expires = pending.timeoutArmedAtMs + pending.timeoutMs;
+          if (expires <= now) continue;
+          next = Math.min(next, probeAt);
+          const reserve = Math.min(2_000, Math.floor(pending.timeoutMs / 3));
+          const at = Math.max(deadlineFloor, expires - reserve);
+          if (at < expires) deadlineProbe = Math.min(deadlineProbe, at);
+        }
+        const due = Math.min(next, deadlineProbe);
+        if (due > now) {
+          timer = setTimeout(due === retryAt ? finish : schedule, due - now);
+          return;
+        }
+        if (deadlineProbe < next) {
+          this.interruptedRetry = { retryAt, probeAt, woken };
+          this.nextDeadlineProbeAtMs = now + RESPONSE_PROBE_INTERVAL_MS;
+        } else {
+          this.nextProbeAtMs = now + RESPONSE_PROBE_INTERVAL_MS;
+        }
+        finish();
+      };
+      stop.addEventListener('abort', finish, { once: true });
+      this.requestProbe = (source) => {
+        woken ||= source === 'wake';
+        if (source !== 'append' || retryMs > RESPONSE_PROBE_INTERVAL_MS) probeAt = earliestProbe;
+        schedule();
+      };
+      schedule();
+    });
   }
 
   stop(): void {
@@ -3095,19 +3587,43 @@ export class LoroStreamsRpcResponseDispatcher {
     }
     this.lastReportedTransport = diagnostics.transport;
     const label = this.options.logLabel ?? this.options.workspaceId;
-    this.options.trace?.('machine rpc live transport changed', {
+    this.traceResponse('machine rpc live transport changed', {
       workspaceId: this.options.workspaceId,
       responseStreamId: this.responseStreamId,
       ...diagnostics,
     });
-    this.options.logger?.warn?.(
+    this.warn(
       `[rpc-client:${label}] live transport -> ${diagnostics.transport} (${diagnostics.reason})`
     );
     return true;
   }
 
+  private traceResponse(event: string, details: Record<string, unknown>): void {
+    try {
+      this.options.trace?.(event, details);
+    } catch {
+      // Diagnostic sinks cannot own completion of the shared read or its calls.
+    }
+  }
+
+  private warn(message: string): void {
+    try {
+      this.options.logger?.warn?.(message);
+    } catch {
+      return;
+    }
+  }
+
   private async runResponseLoop(): Promise<void> {
+    let retryMs = 1_000;
+    let committedPosition = 0;
+    let notifications = new WeakMap<LoroStreamsRpcPendingRequest, number>();
+    let resetAttempted = false;
     while (!this.stopped) {
+      const readStartedAt = Date.now();
+      const startOffset = this.responseState.nextOffset;
+      let position = committedPosition;
+      let retryAfterMs = 0;
       // One controller per read iteration: `stop()` ends the loop, while a
       // transport switch only aborts the read in flight.
       const readController = new AbortController();
@@ -3118,7 +3634,9 @@ export class LoroStreamsRpcResponseDispatcher {
         this.options.retentionSeconds ?? LORO_STREAMS_RPC_RETENTION_SECONDS
       );
       const useWsAutoCreate =
-        this.shouldPrecreateResponseStream && this.options.streamClient.webSocketEnabled === true;
+        this.shouldPrecreateResponseStream &&
+        this.options.streamClient.webSocketEnabled === true &&
+        isInitialJsonStreamOffset(this.responseState.nextOffset);
       try {
         if (this.shouldPrecreateResponseStream && !this.responseStreamEnsured && !useWsAutoCreate) {
           await this.options.streamClient.ensureJsonStream(
@@ -3129,16 +3647,35 @@ export class LoroStreamsRpcResponseDispatcher {
         }
         await this.options.streamClient.readJsonLive(
           this.responseStreamId,
-          this.responseState,
+          { ...this.responseState },
           async (batch) => {
-            this.responseState.nextOffset = batch.nextOffset ?? this.responseState.nextOffset;
-            this.responseState.cursor = batch.cursor;
-
-            for (const raw of batch.messages) {
-              await this.handleRawResponse(raw);
+            // The SDK splits JSON pages into events at the starting offset
+            // until the last item. A retry may group that same prefix differently.
+            for (const [index, raw] of batch.messages.entries()) {
+              if (this.stopped) return;
+              await this.handleRawResponse(raw, {
+                notifications,
+                position: ++position,
+                rawByteLength: batch.messageByteLengths?.[index],
+              });
+            }
+            if (
+              batch.nextOffset !== undefined &&
+              batch.nextOffset !== this.responseState.nextOffset
+            ) {
+              this.responseStreamEnsured = true;
+              this.responseState.nextOffset = batch.nextOffset;
+              this.responseState.cursor = batch.cursor;
+              committedPosition = position;
+              retryMs = 1_000;
+              this.nextProbeAtMs = 0;
+              this.nextDeadlineProbeAtMs = 0;
+              this.interruptedRetry = undefined;
+              resetAttempted = false;
             }
           },
           {
+            retryOwner: 'response-dispatcher',
             signal: readController.signal,
             modePolicy: this.liveModePolicy,
             ...(useWsAutoCreate
@@ -3151,44 +3688,62 @@ export class LoroStreamsRpcResponseDispatcher {
               : {}),
           }
         );
+        if (readController.signal.aborted || this.responseState.nextOffset !== startOffset)
+          continue;
       } catch (error) {
-        if (this.stopped) {
-          return;
-        }
+        if (this.stopped) return;
         if (readController.signal.aborted) continue;
 
         let failure: unknown = error;
-        if (error instanceof LoroStreamsGatewayError) {
-          if (error.status === 404) {
-            try {
+        const recovery =
+          error instanceof LoroStreamsGatewayError ? classifyJsonStreamReadFailure(error) : 'none';
+        if (recovery !== 'none') {
+          try {
+            if (recovery === 'recreate_and_reset') {
+              this.responseStreamEnsured = false;
               await this.options.streamClient.ensureJsonStream(
                 this.responseStreamId,
                 this.options.retentionSeconds ?? LORO_STREAMS_RPC_RETENTION_SECONDS
               );
-              this.responseState.nextOffset = '-1';
-              this.responseState.cursor = undefined;
-              continue;
-            } catch (ensureError) {
-              // Retry like any other loop error; never let it end the loop.
-              failure = ensureError;
+              this.responseStreamEnsured = true;
             }
-          } else if (error.status === 410) {
-            this.responseState.nextOffset = '-1';
-            this.responseState.cursor = undefined;
-            continue;
+            resetJsonStreamReadState(this.responseState);
+            committedPosition = 0;
+            notifications = new WeakMap();
+            if (!resetAttempted) {
+              resetAttempted = true;
+              continue;
+            }
+          } catch (ensureError) {
+            failure = ensureError;
           }
         }
 
         const message = failure instanceof Error ? failure.message : String(failure);
-        this.options.logger?.warn?.(
+        this.warn(
           `[rpc-client:${this.options.logLabel ?? this.options.workspaceId}] response loop error: ${message}`
         );
-        await delay(1000);
+        if (failure instanceof LoroStreamsGatewayError && failure.retryAfterMs !== undefined) {
+          retryAfterMs = Math.min(3_600_000, failure.retryAfterMs);
+        }
       } finally {
         this.stopController.signal.removeEventListener('abort', onStop);
         this.currentReadController = null;
         this.reportLiveModeChange();
       }
+      await this.waitForResponseRetry(readStartedAt, retryMs, retryAfterMs);
+      if (!this.interruptedRetry) retryMs = Math.min(60_000, retryMs * 2);
+    }
+  }
+
+  private notify<T>(observer: ((value: T) => void) | undefined, value: T): void {
+    if (!observer) return;
+    const failed = () => this.warn('[rpc-client] response observer failed');
+    try {
+      const result: unknown = observer(value);
+      if (result !== undefined) void Promise.resolve(result).catch(failed);
+    } catch {
+      failed();
     }
   }
 
@@ -3197,10 +3752,17 @@ export class LoroStreamsRpcResponseDispatcher {
     await this.handleRawResponse(raw);
   }
 
-  private async handleRawResponse(raw: unknown): Promise<void> {
+  private async handleRawResponse(
+    raw: unknown,
+    delivery?: {
+      notifications: WeakMap<LoroStreamsRpcPendingRequest, number>;
+      position: number;
+      rawByteLength?: number;
+    }
+  ): Promise<void> {
     const parsed = LoroStreamsRpcResponseSchema.safeParse(raw);
     if (!parsed.success) {
-      this.options.logger?.warn?.(
+      this.warn(
         `[rpc-client:${this.options.logLabel ?? this.options.workspaceId}] ignored invalid RPC response`
       );
       return;
@@ -3212,16 +3774,26 @@ export class LoroStreamsRpcResponseDispatcher {
     }
 
     if (
-      pending.historySubscription &&
+      (pending.historySubscription || isCodeCollabV3RemoteMethod(pending.method)) &&
       (pending.method !== parsed.data.method || pending.machineId !== parsed.data.machineId)
     )
       return;
 
-    // The live stream is delivering responses; clear the starvation counter.
+    if (isCodeCollabV3RemoteMethod(pending.method)) {
+      const effectiveByteLength = delivery?.rawByteLength ?? measureCodeCollabV3MessageBytes(raw);
+      if (effectiveByteLength > CODE_COLLAB_V3_MAX_MESSAGE_BYTES) return;
+      const result = await parseV3Reply(parsed.data, pending).catch(() => null);
+      if (result && this.pending.get(parsed.data.id) === pending) {
+        this.liveModePolicy?.noteResponseReceived();
+        this.takePending(parsed.data.id)?.resolve(result);
+      }
+      return;
+    }
+
     this.liveModePolicy?.noteResponseReceived();
 
     const receivedAtMs = Date.now();
-    this.options.trace?.('machine rpc transport response received', {
+    this.traceResponse('machine rpc transport response received', {
       workspaceId: this.options.workspaceId,
       machineId: parsed.data.machineId,
       method: parsed.data.method,
@@ -3233,6 +3805,13 @@ export class LoroStreamsRpcResponseDispatcher {
           : receivedAtMs - pending.appendFinishedAtMs,
       responseStreamId: this.responseStreamId,
     });
+
+    const alreadyNotified = (): boolean => {
+      if (!delivery) return false;
+      if ((delivery.notifications.get(pending) ?? 0) >= delivery.position) return true;
+      delivery.notifications.set(pending, delivery.position);
+      return false;
+    };
 
     if (pending.historySubscription) {
       const subscription = pending.historySubscription;
@@ -3257,7 +3836,8 @@ export class LoroStreamsRpcResponseDispatcher {
       )
         return;
       if (result.event === 'publication') {
-        subscription.onPublication?.(result.publication);
+        if (alreadyNotified()) return;
+        this.notify(subscription.onPublication, result.publication);
       } else {
         this.takePending(parsed.data.id)?.resolve(result);
       }
@@ -3270,16 +3850,19 @@ export class LoroStreamsRpcResponseDispatcher {
         // The machine is alive and working. Restart the silence deadline
         // before handing the frame on, so a long runtime download cannot
         // expire the call that is reporting it.
+        if (alreadyNotified()) return;
         this.renewPending(parsed.data.id, pending);
-        pending.onAcpBinaryProgress?.(progress.data as MachineAcpBinaryProgressMessage);
+        this.notify(pending.onAcpBinaryProgress, progress.data as MachineAcpBinaryProgressMessage);
         return;
       }
       const authenticationProgress = MachineAcpAuthenticationProgressMessageSchema.safeParse(
         parsed.data.result
       );
       if (authenticationProgress.success) {
+        if (alreadyNotified()) return;
         this.renewPending(parsed.data.id, pending);
-        pending.onAcpAuthenticationProgress?.(
+        this.notify(
+          pending.onAcpAuthenticationProgress,
           authenticationProgress.data as MachineAcpAuthenticationProgressMessage
         );
         return;
@@ -3293,14 +3876,14 @@ export class LoroStreamsRpcResponseDispatcher {
 
     if (finalPending.onRawResponse) {
       if (parsed.data.error) {
-        finalPending.onRawResponse({
+        this.notify(finalPending.onRawResponse, {
           ok: false,
           error: parsed.data.error.message,
           code: parsed.data.error.code,
           ...(parsed.data.error.data !== undefined ? { data: parsed.data.error.data } : {}),
         });
       } else {
-        finalPending.onRawResponse({ ok: true, result: parsed.data.result });
+        this.notify(finalPending.onRawResponse, { ok: true, result: parsed.data.result });
       }
       finalPending.resolve(null);
       return;
@@ -3413,6 +3996,8 @@ export class LoroStreamsMachineRpcClient {
       workspaceId: string;
       machineId: string;
       streamClient?: LoroStreamsJsonStreamClient;
+      /** Sign the final ordinary envelope. Proxying would replace the signed request id. */
+      signSessionControl?: (intent: string, requestId: string) => Promise<string>;
       /** Native-authorized encrypted read transport; ordinary Streams are never opened. */
       encryptedQuery?: (
         method: string,
@@ -3481,7 +4066,8 @@ export class LoroStreamsMachineRpcClient {
     expiresAt?: number;
     signal?: AbortSignal;
   }): Promise<LoroStreamsMachineRpcRawOutcome | null> {
-    if (this.stopped || args.signal?.aborted) return null;
+    if (this.stopped || args.signal?.aborted || isCodeCollabV3RemoteMethod(args.method))
+      return null;
     if (!this.options.streamClient) throw new Error('RPC transport unavailable');
     await this.responseDispatcher.start();
     if (this.stopped || args.signal?.aborted) return null;
@@ -3736,23 +4322,23 @@ export class LoroStreamsMachineRpcClient {
           responseKey: z.infer<typeof RpcSecretPublicKeyV2Schema>;
         },
     timeoutMs = 35_000
-  ): Promise<SorbetRemoteControlResponse | null> {
+  ): Promise<SorbetRemoteControlResponse | SealedControlRpcFailure | null> {
     return (await this.sendRequest({
       method: 'machine/sorbet-control',
       params,
       timeoutMs,
-    })) as SorbetRemoteControlResponse | null;
+    })) as SorbetRemoteControlResponse | SealedControlRpcFailure | null;
   }
 
   async requestMachineGitHostControl(
     params: SealedControlRpcParams,
     timeoutMs = 35_000
-  ): Promise<MachineGitHostRemoteControlResponse | null> {
+  ): Promise<MachineGitHostRemoteControlResponse | SealedControlRpcFailure | null> {
     return (await this.sendRequest({
       method: 'machine/git-host-control',
       params,
       timeoutMs,
-    })) as MachineGitHostRemoteControlResponse | null;
+    })) as MachineGitHostRemoteControlResponse | SealedControlRpcFailure | null;
   }
 
   /** This route names no requesting device, so both sides bind an empty one. */
@@ -3988,6 +4574,17 @@ export class LoroStreamsMachineRpcClient {
     })) as MemoryProviderResponse | null;
   }
 
+  async requestMemoryRepo(
+    params: MachineMemoryRepoRequest,
+    options?: { readonly timeoutMs?: number }
+  ): Promise<MachineMemoryRepoResponse | null> {
+    return (await this.sendRequest({
+      method: 'machine/memory-repo',
+      timeoutMs: options?.timeoutMs ?? 60_000,
+      params,
+    })) as MachineMemoryRepoResponse | null;
+  }
+
   async requestMachinePiExtensions(options: {
     configId?: AgentConfigId;
     timeoutMs: number;
@@ -4079,6 +4676,11 @@ export class LoroStreamsMachineRpcClient {
     })) as SessionWithdrawInputResponse | null;
   }
 
+  get sessionSteerTimeoutMs(): number {
+    // Signed requests include cloud verification and a 15s adapter verdict.
+    return this.options.signSessionControl ? 30_000 : 5_000;
+  }
+
   async requestSessionSteer(options: {
     sessionId: string;
     expectedTurnId: string;
@@ -4090,7 +4692,7 @@ export class LoroStreamsMachineRpcClient {
   }): Promise<SessionSteerResponse | null> {
     return (await this.sendRequest({
       method: 'session/steer',
-      timeoutMs: options.timeoutMs ?? 5_000,
+      timeoutMs: options.timeoutMs ?? this.sessionSteerTimeoutMs,
       params: {
         sessionId: options.sessionId,
         expectedTurnId: options.expectedTurnId,
@@ -4559,6 +5161,163 @@ export class LoroStreamsMachineRpcClient {
     })) as CodeCollabV2LspUnsupported | CodeCollabV2Error | null;
   }
 
+  async requestCodeCollabV3Query(options: {
+    readonly params: CodeCollabV3QueryRequest;
+    readonly ownerSessionId?: string;
+    readonly signProof: CodeCollabV3StreamsProofSigner;
+    readonly timeoutMs?: number;
+  }): Promise<CodeCollabV3QueryResponse | null> {
+    const parsedParams = CodeCollabV3QueryRequestSchema.safeParse(options.params);
+    if (!parsedParams.success) {
+      return { status: 'error', code: 'invalid_request' };
+    }
+    return (await this.sendRequest({
+      method: 'code-collab/v3-query',
+      timeoutMs: options.timeoutMs ?? 30_000,
+      ownerSessionId: options.ownerSessionId ?? parsedParams.data.sessionId,
+      sessionId: parsedParams.data.sessionId,
+      signProof: options.signProof,
+      params: parsedParams.data,
+    })) as CodeCollabV3QueryResponse | null;
+  }
+
+  async requestCodeCollabV3Read(options: {
+    readonly params: CodeCollabV3ReadRequest;
+    readonly ownerSessionId?: string;
+    readonly signProof: CodeCollabV3StreamsProofSigner;
+    readonly timeoutMs?: number;
+  }): Promise<CodeCollabV3ReadResponse | null> {
+    if ('responseFormat' in (options.params as Record<string, unknown>)) {
+      return { status: 'error', code: 'invalid_request' };
+    }
+    const parsedParams = CodeCollabV3ReadRequestSchema.safeParse(options.params);
+    if (!parsedParams.success) {
+      return { status: 'error', code: 'invalid_request' };
+    }
+    return (await this.sendRequest({
+      method: 'code-collab/v3-read',
+      timeoutMs: options.timeoutMs ?? 30_000,
+      ownerSessionId: options.ownerSessionId ?? parsedParams.data.sessionId,
+      sessionId: parsedParams.data.sessionId,
+      signProof: options.signProof,
+      params: parsedParams.data,
+    })) as CodeCollabV3ReadResponse | null;
+  }
+
+  async requestCodeCollabV3Diff(options: {
+    readonly params: CodeCollabV3DiffRequest;
+    readonly ownerSessionId?: string;
+    readonly signProof: CodeCollabV3StreamsProofSigner;
+    readonly timeoutMs?: number;
+  }): Promise<CodeCollabV3DiffResponse | null> {
+    if ('responseFormat' in (options.params as Record<string, unknown>)) {
+      return { status: 'error', code: 'invalid_request' };
+    }
+    const parsedParams = CodeCollabV3DiffRequestSchema.safeParse(options.params);
+    if (!parsedParams.success) {
+      return { status: 'error', code: 'invalid_request' };
+    }
+    return (await this.sendRequest({
+      method: 'code-collab/v3-diff',
+      timeoutMs: options.timeoutMs ?? 30_000,
+      ownerSessionId: options.ownerSessionId ?? parsedParams.data.sessionId,
+      sessionId: parsedParams.data.sessionId,
+      signProof: options.signProof,
+      params: parsedParams.data,
+    })) as CodeCollabV3DiffResponse | null;
+  }
+
+  async requestCodeCollabV3DiffRead(options: {
+    readonly params: CodeCollabV3DiffReadRequest;
+    readonly ownerSessionId?: string;
+    readonly signProof: CodeCollabV3StreamsProofSigner;
+    readonly timeoutMs?: number;
+  }): Promise<CodeCollabV3DiffReadResponse | null> {
+    if ('responseFormat' in (options.params as Record<string, unknown>)) {
+      return { status: 'error', code: 'invalid_request' };
+    }
+    const parsedParams = CodeCollabV3DiffReadRequestSchema.safeParse(options.params);
+    if (!parsedParams.success) {
+      return { status: 'error', code: 'invalid_request' };
+    }
+    return (await this.sendRequest({
+      method: 'code-collab/v3-diff-read',
+      timeoutMs: options.timeoutMs ?? 30_000,
+      ownerSessionId: options.ownerSessionId ?? parsedParams.data.sessionId,
+      sessionId: parsedParams.data.sessionId,
+      signProof: options.signProof,
+      params: parsedParams.data,
+    })) as CodeCollabV3DiffReadResponse | null;
+  }
+
+  async requestCodeCollabV3Remote(options: {
+    readonly isRevoked?: () => boolean;
+    readonly method: CodeCollabV3RemoteMethod;
+    readonly params: Record<string, unknown>;
+    readonly ownerSessionId?: string;
+    readonly signProof: CodeCollabV3StreamsProofSigner;
+    readonly timeoutMs?: number;
+  }): Promise<unknown> {
+    if (!isCodeCollabV3RemoteMethod(options.method)) {
+      return { status: 'error', code: 'invalid_request' } satisfies CodeCollabV3ErrorResponse;
+    }
+    if ('deltaFrom' in options.params || 'responseFormat' in options.params) {
+      return { status: 'error', code: 'invalid_request' } satisfies CodeCollabV3ErrorResponse;
+    }
+    const parsedRouting = CodeCollabV3CommonRoutingFieldsSchema.safeParse(options.params);
+    if (!parsedRouting.success) {
+      return { status: 'error', code: 'invalid_request' } satisfies CodeCollabV3ErrorResponse;
+    }
+    if (options.method === 'code-collab/v3-query') {
+      return await this.requestCodeCollabV3Query({
+        params: options.params as CodeCollabV3QueryRequest,
+        ownerSessionId: options.ownerSessionId,
+        signProof: options.signProof,
+        timeoutMs: options.timeoutMs,
+      });
+    }
+    if (options.method === 'code-collab/v3-read') {
+      return await this.requestCodeCollabV3Read({
+        params: options.params as CodeCollabV3ReadRequest,
+        ownerSessionId: options.ownerSessionId,
+        signProof: options.signProof,
+        timeoutMs: options.timeoutMs,
+      });
+    }
+    if (options.method === 'code-collab/v3-diff') {
+      return await this.requestCodeCollabV3Diff({
+        params: options.params as CodeCollabV3DiffRequest,
+        ownerSessionId: options.ownerSessionId,
+        signProof: options.signProof,
+        timeoutMs: options.timeoutMs,
+      });
+    }
+    if (options.method === 'code-collab/v3-diff-read') {
+      return await this.requestCodeCollabV3DiffRead({
+        params: options.params as CodeCollabV3DiffReadRequest,
+        ownerSessionId: options.ownerSessionId,
+        signProof: options.signProof,
+        timeoutMs: options.timeoutMs,
+      });
+    }
+    const save = CodeCollabV3SaveRequestSchema.safeParse(options.params);
+    if (
+      !save.success ||
+      measureCodeCollabV3MessageBytes(save.data) > CODE_COLLAB_V3_MAX_MESSAGE_BYTES
+    )
+      return { status: 'error', code: 'invalid_request' };
+    if (options.isRevoked?.()) return { status: 'error', code: 'permission_denied' };
+    return await this.sendRequest({
+      method: options.method,
+      timeoutMs: options.timeoutMs ?? 30_000,
+      ownerSessionId: options.ownerSessionId ?? parsedRouting.data.sessionId,
+      sessionId: parsedRouting.data.sessionId,
+      signProof: options.signProof,
+      params: save.data,
+      isRevoked: options.isRevoked,
+    });
+  }
+
   async requestSessionPreviewCreate(options: {
     sessionId: string;
     requestedByUserId: string;
@@ -4870,6 +5629,7 @@ export class LoroStreamsMachineRpcClient {
           };
         }
       | { method: 'machine/memory'; timeoutMs: number; params: MemoryProviderRequest }
+      | { method: 'machine/memory-repo'; timeoutMs: number; params: MachineMemoryRepoRequest }
       | {
           method: 'machine/pi-extensions';
           timeoutMs: number;
@@ -5181,6 +5941,39 @@ export class LoroStreamsMachineRpcClient {
           };
         }
       | {
+          method: 'code-collab/v3-query';
+          timeoutMs: number;
+          ownerSessionId: string;
+          sessionId: string;
+          signProof: CodeCollabV3StreamsProofSigner;
+          params: CodeCollabV3QueryRequest;
+        }
+      | {
+          method: 'code-collab/v3-diff';
+          timeoutMs: number;
+          ownerSessionId: string;
+          sessionId: string;
+          signProof: CodeCollabV3StreamsProofSigner;
+          params: CodeCollabV3DiffRequest;
+        }
+      | {
+          method: 'code-collab/v3-save';
+          timeoutMs: number;
+          ownerSessionId: string;
+          sessionId: string;
+          signProof: CodeCollabV3StreamsProofSigner;
+          params: CodeCollabV3SaveRequest;
+          isRevoked?: () => boolean;
+        }
+      | {
+          method: 'code-collab/v3-read' | 'code-collab/v3-diff-read';
+          timeoutMs: number;
+          ownerSessionId: string;
+          sessionId: string;
+          signProof: CodeCollabV3StreamsProofSigner;
+          params: Record<string, unknown>;
+        }
+      | {
           method: 'local-project/control';
           timeoutMs: number;
           params: {
@@ -5231,6 +6024,11 @@ export class LoroStreamsMachineRpcClient {
       args.method === 'code-collab/check-paths' ||
       args.method === 'code-collab/lsp-definition' ||
       args.method === 'code-collab/lsp-references' ||
+      args.method === 'code-collab/v3-query' ||
+      args.method === 'code-collab/v3-read' ||
+      args.method === 'code-collab/v3-diff' ||
+      args.method === 'code-collab/v3-diff-read' ||
+      args.method === 'code-collab/v3-save' ||
       args.method === 'file/preview' ||
       args.method === 'file/download-chunk' ||
       args.method === 'file/list-dir' ||
@@ -5242,7 +6040,11 @@ export class LoroStreamsMachineRpcClient {
         ? args.ownerSessionId
         : undefined;
     this.options.trace?.('machine rpc transport request start', traceContext);
+    const v3Reply: V3PendingReply | undefined = isCodeCollabV3RemoteMethod(args.method)
+      ? {}
+      : undefined;
     const promise = this.responseDispatcher.registerPending(requestId, {
+      v3Reply,
       ownerId: this.pendingOwnerId,
       machineId: this.options.machineId,
       method: args.method,
@@ -5329,6 +6131,18 @@ export class LoroStreamsMachineRpcClient {
             }
           : undefined,
       codeCollabOwnerSessionId,
+      codeCollabV3Context:
+        args.method === 'code-collab/v3-query'
+          ? { queryRequest: args.params }
+          : args.method === 'code-collab/v3-read'
+            ? { readRequest: args.params as CodeCollabV3ReadRequest }
+            : args.method === 'code-collab/v3-diff'
+              ? { diffRequest: args.params }
+              : args.method === 'code-collab/v3-diff-read'
+                ? { diffReadRequest: args.params as CodeCollabV3DiffReadRequest }
+                : args.method === 'code-collab/v3-save'
+                  ? { saveRequest: args.params }
+                  : undefined,
       historySubscription:
         args.method === 'session/history-subscribe' || args.method === 'session/history-unsubscribe'
           ? {
@@ -5391,8 +6205,6 @@ export class LoroStreamsMachineRpcClient {
         sentAt: now,
         expiresAt: now + timeoutMs,
       } as const;
-      // Discriminated-union narrowing happens per case so the literal `method`/`params`
-      // pair stays type-safe against future method additions.
       let request: LoroStreamsRpcRequest;
       switch (args.method) {
         case 'machine/status':
@@ -5437,6 +6249,9 @@ export class LoroStreamsMachineRpcClient {
           request = { ...envelope, method: args.method, params: args.params };
           break;
         case 'machine/memory':
+          request = { ...envelope, method: args.method, params: args.params };
+          break;
+        case 'machine/memory-repo':
           request = { ...envelope, method: args.method, params: args.params };
           break;
         case 'machine/pi-extensions':
@@ -5553,6 +6368,93 @@ export class LoroStreamsMachineRpcClient {
             params: await encryptCodeCollabV2RpcPayload(args.ownerSessionId, args.params),
           };
           break;
+        case 'code-collab/v3-query':
+        case 'code-collab/v3-read':
+        case 'code-collab/v3-diff':
+        case 'code-collab/v3-diff-read':
+        case 'code-collab/v3-save': {
+          if (
+            !isValidPlainStreamsCodeCollabV3ReplyTo(
+              envelope.replyTo,
+              envelope.workspaceId,
+              envelope.machineId
+            )
+          ) {
+            this.responseDispatcher.takePending(requestId)?.resolve(null);
+            return { status: 'error', code: 'invalid_request' };
+          }
+          const requiredKind =
+            args.method === 'code-collab/v3-save'
+              ? ('machine-write-pop-v1' as const)
+              : ('session-read-pop-v1' as const);
+          // Session members can open the outer content envelope. Never put plaintext
+          // path, draft, digest or upload metadata in that shared envelope.
+          let wireParams: Record<string, unknown> | undefined =
+            args.method === 'code-collab/v3-save' ? undefined : args.params;
+          let intentDigest = wireParams ? await computeCodeCollabV3IntentDigest(wireParams) : '';
+          const rawProof = await args.signProof({
+            sealSave:
+              args.method === 'code-collab/v3-save'
+                ? async (key) => {
+                    const nonce = crypto.getRandomValues(new Uint8Array(12));
+                    const ciphertext = await crypto.subtle.encrypt(
+                      {
+                        name: 'AES-GCM',
+                        iv: nonce,
+                        additionalData: sharedRpcTextEncoder.encode(args.method),
+                      },
+                      key,
+                      sharedRpcTextEncoder.encode(JSON.stringify(args.params))
+                    );
+                    wireParams = {
+                      sessionId: args.sessionId,
+                      nonce: bytesToBase64Url(nonce),
+                      ciphertext: bytesToBase64Url(new Uint8Array(ciphertext)),
+                    };
+                    intentDigest = await computeCodeCollabV3IntentDigest(wireParams);
+                    return intentDigest;
+                  }
+                : undefined,
+            bindReplyKey: (key) => {
+              if (v3Reply) v3Reply.key = key;
+            },
+            method: args.method,
+            requiredKind,
+            workspaceId: envelope.workspaceId,
+            machineId: envelope.machineId,
+            sessionId: args.sessionId,
+            ownerSessionId: args.ownerSessionId,
+            requestId: envelope.id,
+            replyTo: envelope.replyTo,
+            expiresAt: envelope.expiresAt,
+            intentDigest,
+          });
+          const parsedProof = CodeCollabV3StreamsRequestProofSchema.safeParse(rawProof);
+          if (
+            !wireParams ||
+            !v3Reply?.key ||
+            !parsedProof.success ||
+            parsedProof.data.requestId !== envelope.id ||
+            parsedProof.data.replyTo !== envelope.replyTo ||
+            parsedProof.data.expiresAt !== envelope.expiresAt ||
+            parsedProof.data.intentDigest !== intentDigest ||
+            (requiredKind === 'machine-write-pop-v1' &&
+              parsedProof.data.kind !== 'machine-write-pop-v1')
+          ) {
+            this.responseDispatcher.takePending(requestId)?.resolve(null);
+            return { status: 'error', code: 'permission_denied' };
+          }
+          v3Reply.popSignature = parsedProof.data.popSignature;
+          request = {
+            ...envelope,
+            method: args.method,
+            params: await encryptCodeCollabV2RpcPayload(args.ownerSessionId, {
+              v3Proof: parsedProof.data,
+              params: wireParams,
+            }),
+          };
+          break;
+        }
         case 'file/download-chunk':
         case 'file/preview':
         case 'file/list-dir':
@@ -5623,7 +6525,13 @@ export class LoroStreamsMachineRpcClient {
             });
           return;
         }
-        if (this.options.proxyCall && !cancellable && !hasProgressCallbacks) {
+        const sign = this.options.signSessionControl;
+        const signedControl =
+          sign &&
+          (request.method === 'session/cancel' ||
+            request.method === 'session/steer' ||
+            request.method === 'session/withdraw-input');
+        if (!signedControl && this.options.proxyCall && !cancellable && !hasProgressCallbacks) {
           const outcome = await this.options.proxyCall(request.method, request.params, timeoutMs);
           if (outcome !== 'fallback') {
             if (outcome && !this.stopped) {
@@ -5654,12 +6562,57 @@ export class LoroStreamsMachineRpcClient {
         }
         const streamClient = this.options.streamClient;
         if (!streamClient) throw new Error('RPC transport unavailable');
+        if (signedControl) {
+          const intent = JSON.stringify(request);
+          const requestToken = await sign(intent, requestId);
+          if (
+            this.stopped ||
+            Date.now() - startedAtMs >= timeoutMs ||
+            (this.options.now?.() ?? Date.now()) >= request.expiresAt
+          )
+            return;
+          await streamClient.appendJson(this.requestStreamId, {
+            ...envelope,
+            method: request.method,
+            params: { intent, requestToken },
+          });
+          this.responseDispatcher.markAppendFinished(requestId);
+          return;
+        }
+        if (
+          args.method === 'code-collab/v3-save' &&
+          (this.stopped ||
+            args.isRevoked?.() ||
+            Date.now() - startedAtMs >= timeoutMs ||
+            (this.options.now?.() ?? Date.now()) >= request.expiresAt)
+        ) {
+          this.responseDispatcher
+            .takePending(requestId)
+            ?.resolve({ status: 'error', code: 'permission_denied' });
+          return;
+        }
+        const serializedV3Request = isCodeCollabV3RemoteMethod(request.method)
+          ? JSON.stringify(request)
+          : undefined;
+        if (
+          serializedV3Request !== undefined &&
+          utf8ByteLength(serializedV3Request) > CODE_COLLAB_V3_MAX_MESSAGE_BYTES
+        ) {
+          this.responseDispatcher
+            .takePending(requestId)
+            ?.resolve({ status: 'error', code: 'invalid_request' });
+          return;
+        }
         const retryDelays = TRANSIENT_APPEND_RETRY_METHODS.has(request.method)
           ? TRANSIENT_GATEWAY_RETRY_DELAYS_MS
           : [];
         for (let attempt = 0; ; attempt += 1) {
           try {
-            await streamClient.appendJson(this.requestStreamId, request);
+            if (serializedV3Request !== undefined && streamClient.appendRawJson) {
+              await streamClient.appendRawJson(this.requestStreamId, serializedV3Request);
+            } else {
+              await streamClient.appendJson(this.requestStreamId, request);
+            }
             break;
           } catch (error) {
             const baseDelay = retryDelays[attempt];

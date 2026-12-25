@@ -1,5 +1,6 @@
 import { Plus } from 'lucide-react';
 import * as stylex from '@stylexjs/stylex';
+import { useTranslation } from 'react-i18next';
 import { withClassName } from '../lib/stylex';
 import { themeColors } from '../tokens/theme-colors.stylex';
 import { themeDuration, themeRadius, themeShadow, themeSpace } from '../tokens/theme-scale.stylex';
@@ -41,6 +42,7 @@ export function SessionCommentAddButton({
   className,
   xstyle,
 }: SessionCommentAddButtonProps) {
+  const { t } = useTranslation();
   return (
     <button
       type="button"
@@ -49,7 +51,7 @@ export function SessionCommentAddButton({
         onClick();
       }}
       {...withClassName(stylex.props(styles.button, xstyle), className)}
-      aria-label="Add comment"
+      aria-label={t('sessions.fileDiff.addComment', 'Add comment')}
     >
       <Plus {...stylex.props(styles.glyph)} />
     </button>

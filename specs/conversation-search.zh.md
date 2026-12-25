@@ -6,7 +6,7 @@ Translation: current
 [English](conversation-search.md)
 
 用户记得之前某次对话里说过的话，比如一个决定、一条报错或一句原话，但不记得在哪个会话里。
-对话内容搜索在当前工作区的会话里找到它，并打开会话定位到那条消息。目前侧边栏和命令面板只匹配
+对话内容搜索在当前工作区的会话里找到它，并打开会话定位到那条消息。没有它时，侧边栏和命令面板只匹配
 标题和元数据，会话内搜索一次只覆盖一个会话。
 
 下面的产品决定由 owner 于 2026-12-05 在原生引擎接入的协调会话里确定。引擎侧的设计是 loro-repo 的
@@ -76,6 +76,8 @@ Time Machine）中，不做排除。
   `secure_delete`），在原生引擎协调会话中转达。
 - 引擎设计和实测：loro-repo [#378](https://github.com/loro-dev/loro-repo/pull/378)
   （`rust/docs/text-index.md`，路线图 M4.11）。实测由作者在本机完成，没有经过独立复跑。
-- 尚未实现。现有搜索：`packages/components/src/components/commands/command-palette.tsx`、
+- 实现：`packages/shared/src/node/native-conversation-search.ts`、
+  `packages/components/src/lib/conversation-search-native.ts`、
+  `packages/components/src/components/commands/command-palette.tsx`。会话内搜索：
   `packages/components/src/hooks/use-incremental-search-blocks.ts`。读权限：
   `apps/electron/src/main/services/native-session-read.ts`。

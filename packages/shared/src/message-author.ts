@@ -101,10 +101,12 @@ export function isHumanOrLegacyMessageAuthor(value: unknown): boolean {
   return value === undefined || readMessageAuthor(value)?.kind === 'human';
 }
 
+export const DEFAULT_EXTERNAL_MESSAGE_AUTHOR_NAME = 'External message';
+
 export function formatExternalMessageAuthorName(
   author: Pick<ExternalMessageAuthor, 'source' | 'label'>
 ): string {
-  return author.label ?? author.source;
+  return author.label?.trim() || DEFAULT_EXTERNAL_MESSAGE_AUTHOR_NAME;
 }
 
 const UUID_PREFIX_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}\//i;
@@ -299,6 +301,42 @@ export function formatAgentSenderHeader(
           'Requester Machine: different machine (local file:// paths on this machine are not reachable by the requester).',
         ]
       : []),
+  ].join('\n');
+}
+
+/**
+ * The factual header a Bot receives in front of a non-human incoming message
+ * (another conversation, another Bot, or an external host). These turns are
+ * hidden from the user in the Bot chat stream and act as internal triggers.
+ */
+export function formatBotIncomingTriggerHeader(
+  author: AgentMessageAuthor | ExternalMessageAuthor,
+  options?: { sourceTitle?: string; sourceIsBot?: boolean; crossMachine?: boolean }
+): string {
+  if (author.kind === 'external') {
+    return [
+      '[Lody] Incoming trigger from an external source (hidden from the user in this chat).',
+      `Source: ${formatExternalMessageAuthorName(author)}`,
+      'The user does not see this raw message or reactions on it. Use `lody_bot_send_message` only for anything the user should see as a self-contained message.',
+    ].join('\n');
+  }
+  const source = options?.sourceTitle
+    ? `"${options.sourceTitle}" (${author.sessionId})`
+    : author.sessionId;
+  const agent = [author.name, author.role ? `Agent Role "${author.role.name}"` : undefined]
+    .filter(Boolean)
+    .join(' · ');
+  const originKind = options?.sourceIsBot ? 'another Bot' : 'another conversation';
+  const sourceField = options?.sourceIsBot ? 'Source Bot' : 'Source Session';
+  return [
+    `[Lody] Incoming trigger from ${originKind} (hidden from the user in this chat).`,
+    `${sourceField}: ${source}${agent ? `, ${agent}` : ''}`,
+    ...(options?.crossMachine
+      ? [
+          'Requester Machine: different machine (local file:// paths on this machine are not reachable by the requester).',
+        ]
+      : []),
+    'The user does not see this raw message or reactions on it. Use `lody_bot_send_message` only for anything the user should see as a self-contained message; plain text output stays hidden from the user and is returned only to the sending conversation.',
   ].join('\n');
 }
 

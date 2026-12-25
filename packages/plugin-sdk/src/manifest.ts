@@ -114,14 +114,82 @@ export interface PluginThemeSeedColors {
 }
 
 /**
- * Optional non-color design tokens applied as stable root CSS variables alongside a theme's colors,
- * allowing themes to reshape typography, corner geometry, and UI density without fragile DOM selectors.
+ * Optional paints for component materials that a seed palette cannot express:
+ * gradients, sheens, edges and shadows. Each value is applied as a documented
+ * root custom property (`--lody-paint-<kebab-name>`) while the theme is
+ * selected; host components read it through their own token groups. Themes
+ * never write DOM selectors.
+ */
+export interface PluginThemePaintTokens {
+  readonly buttonPrimaryBackground?: string;
+  readonly buttonPrimaryLabel?: string;
+  readonly buttonPrimaryEdge?: string;
+  readonly buttonPrimarySheen?: string;
+  readonly buttonPrimarySheenActive?: string;
+  readonly buttonPrimaryBackgroundDisabled?: string;
+  readonly buttonPrimaryLabelDisabled?: string;
+  readonly buttonPrimaryEdgeDisabled?: string;
+  readonly buttonPrimarySheenDisabled?: string;
+  readonly buttonSecondaryBackground?: string;
+  readonly buttonSecondaryLabel?: string;
+  readonly buttonSecondaryShadow?: string;
+  readonly buttonSecondarySheen?: string;
+  readonly buttonSecondarySheenActive?: string;
+  readonly buttonSecondaryBackgroundDisabled?: string;
+  readonly buttonSecondaryLabelDisabled?: string;
+  readonly buttonSecondaryShadowDisabled?: string;
+  readonly buttonSecondarySheenDisabled?: string;
+  readonly buttonSolidSheen?: string;
+  readonly buttonSolidSheenActive?: string;
+  readonly buttonSolidEdge?: string;
+  readonly buttonSolidSheenDisabled?: string;
+  readonly buttonDestructiveBackground?: string;
+  readonly buttonDestructiveLabel?: string;
+  readonly buttonDestructiveEdge?: string;
+  readonly buttonDestructiveSheen?: string;
+  readonly buttonDestructiveSheenActive?: string;
+  readonly buttonDestructiveBackgroundDisabled?: string;
+  readonly buttonDestructiveLabelDisabled?: string;
+  readonly buttonDestructiveEdgeDisabled?: string;
+  readonly buttonDestructiveSheenDisabled?: string;
+  readonly buttonHoverFilter?: string;
+  readonly buttonActiveFilter?: string;
+  readonly fieldFillImage?: string;
+  readonly fieldCheckedFill?: string;
+  readonly fieldCheckedSheen?: string;
+  readonly fieldCheckedEdge?: string;
+  readonly fieldThumb?: string;
+  readonly fieldThumbSheen?: string;
+  readonly fieldThumbShadow?: string;
+  readonly cardFillImage?: string;
+  readonly dialogFillImage?: string;
+  readonly popupFillImage?: string;
+  readonly popupShadow?: string;
+  readonly popupHighlightImage?: string;
+  readonly popupDestructiveHighlightImage?: string;
+  readonly sidebarInnerImage?: string;
+  readonly sidebarSelectedImage?: string;
+  readonly sidebarSelectedInk?: string;
+  readonly sidebarHeaderImage?: string;
+}
+
+/** Corner radii a theme may state per control role; layout sizes stay host-owned. */
+export interface PluginThemeGeometryTokens {
+  readonly buttonRadiusMini?: string;
+  readonly buttonRadiusSmall?: string;
+  readonly buttonRadiusMedium?: string;
+}
+
+/**
+ * Optional design tokens applied as stable root CSS variables alongside a theme's colors.
+ * Typography is a fallback under the user's interface-font preference; paint and geometry
+ * tokens are the documented component slots read without fragile DOM selectors.
  */
 export interface PluginThemeTokens {
   readonly fontSans?: string;
   readonly fontMono?: string;
-  readonly radius?: string;
-  readonly density?: 'compact' | 'comfortable' | 'spacious';
+  readonly geometry?: PluginThemeGeometryTokens;
+  readonly paint?: PluginThemePaintTokens;
 }
 
 /**
@@ -129,8 +197,6 @@ export interface PluginThemeTokens {
  * JSON in `assets/` (`path`) or a compact seed palette (`seed`), plus optional `tokens`.
  */
 export type PluginThemeContribution = {
-  /** Packaged CSS paths, in cascade order, active only while this theme is selected. */
-  readonly styles?: readonly string[];
   readonly id: string;
   readonly label: string;
   readonly appearance: 'dark' | 'light';

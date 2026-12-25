@@ -24,8 +24,10 @@ mobile supplies the same narrow custody shape with real native lifetime handling
 Factories receive a borrowed credential valid only in their owning Scope. Their
 finalizers must abort/drain actual calls before release. They cannot replace the
 host's fixed identity, verifier or installed/candidate protectors through extra
-Layer outputs. The host returns neither private keys, credentials nor a generic
-signing capability.
+Layer outputs. The host returns neither private keys nor a generic signing
+capability. Its `deviceCredential()` and the session's `accountApproval.access()` hand
+the device credential to trusted cloud and pairing composition only; no product
+runtime method returns it.
 
 - `prepare(offer)` explicitly retains one identity/request before network;
   `begin`, `claim` and `cancel` exchange that exact original. Pending, admitting,
@@ -39,13 +41,40 @@ signing capability.
   not silently reconcile a different intent or re-sign an unknown submission.
 - `close()` fences admission, interrupts/joins operations, then releases key,
   credential and database owners. Close/logout/cache cleanup never delete identity.
+  Replacing an identity the verified ledger shows removed deletes its KEK.
   The composition creates no timer, document Repo or ordinary transport.
+
+## Private conversation bootstrap
+
+An admitted personal host with the optional `privateKeys` port can call
+`initializePrivateSessions()` for first use or to receive an approved delivery.
+It retains a self-encrypted original per version. Call
+`deliverPrivateKeys(version, recipientDeviceId, kind)` separately for an approved
+personal device or trusted machine. Retry an unknown outcome with the same target.
+An existing owner version with no delivery for this device remains pending.
+
+`privateConversation(version, machineDeviceId, sessionId)` opens the initial cut
+from the local installation. It never waits for delivery or requests a head.
+The caller must pin those identifiers independently. Ordinary `document()`
+bindings are separate. The product uses preparePrivateConversation to reserve
+a ps1_ ID on a capable machine. Both control and history resolve through
+document. Control uses a distinct non-shareable key. Read-only clients use
+privateRole to verify the history grant before mounting the reader.
+
+The privateDirectory result is a discovery hint. The background job coalesces
+workspace reads and retries delivery to eligible devices. setPrivateSharing
+checks the expected request, commits a signed snapshot and only then releases
+the historical cuts. After an interrupted publication, reload privateSharing
+and resubmit the same audience to resume. Writers continue on their installed
+cut until a signed replacement is available locally.
 
 ## Sealing epoch
 
 New document/Meta/Flock seals select the current verified epoch inside core.
-An old caller epoch is only a hint; missing current keys fail for retry rather
-than producing new ciphertext at a retained epoch. Already sealed old frames
+An old caller epoch is only a hint. Only when the current key is genuinely missing may
+core seal with the newest installed, non-abandoned earlier key, and only within its durable
+fifteen-minute budget after this device first observes the new epoch; after that, or
+without a budget record, the seal fails for retry (`key-update-required`). Already sealed old frames
 and historical reads remain valid. A future epoch hint fails until verified catch-up.
 
 ## Bounded retirement
@@ -132,21 +161,14 @@ tracks the owned close and bridge adoption together.
 
 ## Approval, replacement and failures
 
-Snapshot approval uses the independently transferred endorser and the fixed core
-verifier. Full history replays every signature from the independently pinned
-genesis. Both must admit the exact personal signing/encryption keys and member.
+Checkpoint approval joins from the pinned anchor
+([Spec](../../specs/e2ee/snapshot-join.md)). Full history replays every signature from the independently pinned
+genesis. A vault restore retains a third kind, `retained`: the ledger state this device
+verified during the restore, bound to its head, length and state digest. Reopening checks
+that digest and does not replay its signatures again. All must admit the exact personal
+signing/encryption keys and member.
 The protected credential packet also authenticates immutable offer pins. Raw
 approval pages and their checksums remain evidence to replay, never authority.
-
-Compositions that supply `PersonalHostRemote.history` qualify a snapshot's earlier
-prefix from complete signed originals before claim reports success. The host retains
-those public pages in the existing identity/session-bound approval-evidence store;
-it replays signatures and checks the original snapshot's head, count and state on
-every reopen. Approval originals, snapshot bytes/offset, feed and rollback pins stay
-unchanged. An older snapshot installation needs one online qualification when this
-capability is first added; subsequent reopens use the saved proof offline. A failed
-proof is never saved or treated as permission to reset. Hosts without this optional
-capability retain their existing snapshot-only contract.
 
 Control-page continuity checks use the genuine ledger view, including its verified
 prefix hashes. Runtime exports merge retained approval originals with the local suffix;
@@ -160,7 +182,7 @@ observations; it neither supplies missing proof nor removes the host's durable p
 injected `LedgerFeedStore`, `LedgerPinStore`, `SubmissionJournal`, `LedgerLog`,
 `LedgerFeedSource` and `WorkspaceScope`. Keep the feed/pins in a stable database;
 use a separate submission slot per incarnation. Refresh is bounded and verifies
-every suffix before persisting its position. An installed full-history approval can
+every suffix before persisting its position. An installed approval can
 reopen offline when the locally re-verified feed already contains its checkpoint.
 A valid older prefix must refresh; a conflicting prefix is rejected. The feed receives
 both independent pins and the source so an old or corrupt cache can be rebuilt only
@@ -169,16 +191,15 @@ are preserved; a cache reset never grants admission.
 
 Explicit `prepare(offer, true)` prepares a wrapped replacement candidate while the
 old pointer remains current. A second unresolved candidate is refused. Replacement
-opening requires new full-history desktop approval and successful pin/origin
+opening requires the candidate's own new approval of any kind above and successful pin/origin
 qualification, then actual `drainOld` and the approved atomic retired archive/current
-switch. The host retains the first snapshot origin in the new approval original.
-On cold reopen its historical manager/signature/state are requalified from the
-new signed full history; a cached old label or lost KEK cannot confer trust.
+switch. A cached old label or lost KEK cannot confer trust.
 Missing or indeterminate originals require fresh approval, never KEK recreation.
 
 Key acquisition is lazy and independent of ledger ownership. Temporary key/repair
 failures remain retryable without sealing the ledger. Status and document sends
-may select a valid admitted retained epoch when the current key is missing;
+may select a valid admitted retained epoch when the current key is missing, within the
+[sealing budget](#sealing-epoch);
 rotation advice does not block permitted sends. Revocation, a changed local
 incarnation, rollback or wrong scope still blocks key/RPC/content operations.
 For a missing committed epoch, the host first attempts the original staged group
@@ -194,6 +215,13 @@ runs afterwards under the existing session, reports failures, and cannot reopen 
 closed reader. Automatic pairing borrows its own temporary reader when activation
 has already closed, then releases only that reader after checking or receiving keys.
 
+A joining device can switch to another invitation while its earlier request still waits
+for approval. `cancelPendingMemberJoin(workspaceId, expectedRequestId)` refuses with
+`conflict` unless the retained request is the one the page observed, then asks the relay
+to retire it with `cancelPending`. Only a `cancelled` reply writes the terminal claim
+receipt, so the next invitation prepares a replacement identity; an `admitting` or
+`committed` reply is returned unchanged and the earlier join continues.
+
 ## Post-quantum identities and possession evidence
 
 A client identity holds four wrapped originals: the 32-byte signature seed, the Ed25519
@@ -204,9 +232,8 @@ identity unwraps the seed into a scoped `ledgerSigner` (`openLedgerSigner`) that
 ledger records and possession evidence; it is wiped when the session Scope closes.
 
 Ledger records name devices by deviceId. Credential bindings are v2 (formats-v1 §15): the
-device signs them with its P-384 device key and they name its deviceId. Until phase 4,
-content, envelopes, installation reports and machine sharing still name the transport key, so hosts
-map between the two only through the verified view (`deviceTransportKey`, or a current
+device signs them with its P-384 device key and they name its deviceId. Hosts
+map between transport keys and deviceIds only through the verified view (`deviceTransportKey`, or a current
 device entry's `deviceId`).
 
 Member invitations are already `version: 2` (formats-v1 §18.1): `endorser` is the inviting
@@ -228,7 +255,8 @@ of an inline proof:
   membership before signing; the approval names `approverDeviceId` and binds each
   row's v2 admission record hash as `[genesis, admissionRecordHash]` (formats-v1
   §17.2). No snapshot invitation is carried: the new device installs every approved
-  workspace from its verified history. The approver reports a row only when that exact
+  workspace from its verified full history or a checkpoint join that proves that admission
+  record. The approver reports a row only when that exact
   record is on its verified chain and its device is still a current personal device of
   the signer's membership. When the row's device is already admitted (an expired or
   replaced request for the same keys), the approver verifies the row's evidence and
@@ -243,22 +271,21 @@ of an inline proof:
 - A member key package is `version: 2`, one JSON object without an outer hex layer,
   carrying `join-evidence/v1` evidence (formats-v1 §18.1).
 
-The admission append receives the row's exact evidence. No submission port carries it
-to the service yet; that contract lands with the ledger v2 submission change.
+The admission append receives the row's exact evidence.
 
 ## Account-wide pairing workflow
 
 Upgraded hosts use one batch ledger append, one relay publication with locally
-prepared outbox envelopes, and one claim with live mailbox previews. Member-only
-approvals also batch their required full-history reads. With stable heads and
-single-page histories, the approval-to-current-key path uses three requests for
-snapshot approvals, or four when full history is required, for 1–64 workspaces.
+prepared outbox envelopes, and one claim with live mailbox previews. The new device
+then reads the histories in one batch. With stable heads and
+single-page histories, that is four workflow requests for 1–64 workspaces, or five when
+the approver must first refresh its ledgers. Opening a workspace may send more.
 Long histories, conflicts and retries retain ordinary pagination and may need more
 requests. Advisory checkpoint equality skips a refresh without advancing a pin.
 Verified request bytes are cached in memory, bounded and expiry-checked; every
-signature still rechecks their MAC. Inline admission originals must match the
-MAC-authenticated record hash and cached verified genesis/member before snapshot
-acceptance. KeyReceiver verifies each preview frame and installs the actual key.
+signature still rechecks their MAC. The approver also publishes the admission originals
+inline, but the new device does not use them: it takes each admission from its verified
+ledger by the MAC-authenticated record hash. KeyReceiver verifies each preview frame and installs the actual key.
 Absent capabilities, unusable previews and older relays retain ordinary reads and
 idempotent original delivery. No key material is added to the relay.
 
@@ -272,8 +299,8 @@ terminal states. Hosts supply four things:
 - the per-workspace ports;
 - optional `diagnostics`.
 
-The pairing secret stays in memory. The desktop uses a SQLite store; a browser store is
-separate work. Identity protection is a per-workspace port decision, never this
+The pairing secret stays in memory. The desktop uses a SQLite store; the browser store
+is below. Identity protection is a per-workspace port decision, never this
 workflow's.
 
 `@lody/e2ee-client/account-pairing/browser` adds the browser pieces:
@@ -288,28 +315,35 @@ workflow's.
 `@lody/e2ee-client/account-requester` is the portable new-device side:
 
 - **`AccountPairingIdentityHost`** is the per-workspace host port. It prepares or reuses
-  this workspace's identity for a verified genesis record and membership, reports an
-  unfinished per-workspace join, installs a snapshot invitation for a given endorser,
-  optionally installs from verified full history (`acceptAccountHistory`, for rows a
-  Member approved without an invitation), and can optionally activate the workspace.
+  this workspace's identity for a genesis record and membership, reports an
+  unfinished per-workspace join, installs from verified full history
+  (`acceptAccountHistory`) or optionally from a checkpoint join
+  (`acceptAccountCheckpoint`), and can optionally activate the workspace. A host with
+  `joinSource` needs `acceptAccountCheckpoint`: a history that does not fit one complete
+  prefetched page is installed only that way, and fails as `unsupported` without it.
 - **`makePortableAccountPairingRequester`** turns such hosts into the shared workflow's
   requester ports:
-  - It verifies the full history and finds this account's single membership.
-  - On accept, it takes the endorser from the signer of the admission record whose
-    ledger hash the approval tag authenticated.
+  - Before requesting, it verifies the full history, or with `joinSource` a checkpoint
+    join, and finds this account's single membership. With `joinSource` and no retained
+    identity it may instead take the membership from the server's hint or the genesis
+    founder, after checking only the genesis hash. A wrong hint only makes the possession
+    proof fail; it is never pinned.
+  - On accept, it always verifies the ledger. It takes the endorser from the signer of the
+    admission record whose ledger hash the approval tag authenticated.
   - It reports an unrelated pending join as `pairing-journal-busy`, which the workflow
-    shows as `blocked`.
+    shows as `blocked`. The portable host never reports one today: its
+    `pendingPersonalJoin` always returns `null`.
 - **`makePortableAccountPairingApprover`** is the approver side. A device with an
   open, admitted session in a workspace (`session.accountApproval`) can approve there:
   - it signs the personal `AdmitDevice` locally, with no network;
   - it appends the journaled original with the new device's credential hash through
     the injected account-authenticated `appendRecord`, then settles the outcome from
     the verified ledger (committed, lost, or not yet decided);
-  - it delivers a signed snapshot invitation as Owner or Admin. A Member gets `null`,
-    so its row carries no invitation and the new device verifies the full history;
   - after the admission commits, it starts the session's existing key round in the
-    background (`deliverKeys`) so the new device receives the current epoch key, which
-    the invitation does not carry. Approval does not wait for it. Each attempt ends
+    background (`deliverKeys`) so the new device receives the current epoch key.
+    The approval waits for first attempts for at most 400 ms before it publishes and never
+    fails on them. When the relay supports it, the approver instead publishes a prepared
+    envelope with the approval and starts `deliverKeys` only if that was not delivered. Each attempt ends
     with mailbox evidence (`keyDeliveryEvidence`); anything short of `delivered` is
     retried on a bounded backoff, and a retry first refreshes the ledger, for at most
     30 seconds, because the mailbox refuses a sender behind it. Each attempt acquires the session, releases it when
@@ -326,7 +360,9 @@ Identity protection comes from each host's platform (`PersonalHostPlatform.prote
 
 ## Automatic pairing by code
 
-`./automatic-pairing` owns a ten-minute, current-workspace request. The new device asks
+`./automatic-pairing` owns a ten-minute request opened from one workspace. It asks for
+every workspace the account lists, naming the opened one as primary; after an
+`upgrade-required` request from another workspace it asks for the opened one only. The new device asks
 its host for a `requester-shows` account pairing request with that deadline and no
 pairing string, so the host draws the 128-bit secret and journals the request before
 any network step; the page shows the resulting code, and a computer also shows it as the
@@ -339,7 +375,8 @@ announcement. Nothing is signed until the person types, pastes or scans the new 
 code: `verifyAutomaticPairingCode(id, code)` has the host fetch and authenticate the
 request under that code, and accepts it only if it names the announced workspace with
 the announced deadline (`pairing-code-mismatch` otherwise). The verified review lists the
-approvable workspaces, and `approveAutomaticPairing(id, workspaceIds?)` signs that set
+approvable workspaces, and `approveAutomaticPairing(id, workspaceIds?)` signs that set,
+always including the announced workspace,
 once through the existing request/approval HMAC workflow. Approval does not inspect the request again:
 the native workflow rechecks its MAC and expiry before signing and answers a retry with
 the exact completion receipt, which a fresh inspection would wrongly refuse. A wrong code ends nothing:
@@ -368,6 +405,7 @@ that still reads as present and a late key cannot turn it back into an admission
 and other workspaces are unaffected. Only an explicit new start pairs a revoked
 device again, as a fresh request without the retained-credential shortcut; a
 removed member needs a new invitation, and a new start only re-verifies.
+A ledger this version cannot read ends the request as `upgrade-required`.
 
 A renderer reload can lose its automatic request while the native account owner
 still holds the previous request. Recovery shows that request's workspace names
@@ -380,20 +418,20 @@ never calls unscoped cancellation. Retired advisory discovery rows expire natura
 the server's indexed cleanup owns erasure, so an unavailable cleanup write cannot
 undo native cancellation or prevent a fresh safe request.
 
-See the [code-only pairing decision](../../.agents/notes/proposed/architecture/2026-11-01-e2ee-account-personal-pairing.md#code-only-approval-2026-12-04).
+See the [code-only pairing decision](../../.agents/notes/implemented/architecture/2026-11-01-e2ee-account-personal-pairing.md#code-only-approval-2026-12-04).
 
 ## Restore from a vault
 
 `prepareVaultRestore` builds a restore plan from an unlocked vault on a device that knows
 nothing about the workspace. The genesis comes only from the authenticated package, and
 the platform's ports open after that. Core then verifies the ledger, the package checkpoint
-and a committed epoch commitment before R admits the new device. No product flow calls it
-yet. [Spec](../../specs/e2ee/recovery-vault.md).
+and a committed epoch commitment before R admits the new device. [Spec](../../specs/e2ee/recovery-vault.md).
 
 ## Replace a whole vault
 
 `replaceAccountVault` proves a new R for every workspace before revoking any old R, and
-makes the new vault current last. Every step resumes from its own journal, so rerunning is
+makes the new vault current last. With `compromised` it revokes the old Rs first, accepting
+a gap in recovery. A workspace that proves this device lost access is skipped. Every step resumes from its own journal, so rerunning is
 safe. `abandonVaultReplacement` gives up on the device that started, and
 `planVaultReplacement` names workspaces the device cannot act on.
 `recoverySubmitOriginal` and `recoveryFetchEnvelope` adapt the service to core.
@@ -436,7 +474,17 @@ IndexedDB `strict` is a durability hint. Web trusts the code served to the page
 with private-key use, as the [approved custody Spec](../../specs/e2ee/client-custody.md)
 requires. The runtime factory is opt-in; no product composition is enabled by its export. [Ownership rationale](../../.agents/notes/implemented/architecture/2026-10-16-e2ee-core-service-architecture.md#personal-device-product-composition).
 
-Automatic requests never replace another window's pending native request. Each request fixes its workspace before identity preparation; automatic cancellation and expiry cleanup carry the original lookup ID, so a refused or stale window cannot cancel a different request. Explicit manual cancellation keeps its existing account-wide behavior.
+Automatic requests never replace another window's pending native request. Each request fixes the workspace it was opened from before identity preparation; automatic cancellation and expiry cleanup carry the original lookup ID, so a refused or stale window cannot cancel a different request. Explicit manual cancellation keeps its existing account-wide behavior.
+
+## Member key delivery
+
+After approving a member, the approver sends that member the current key. The first
+attempt only distributes to the new device. While the mailbox has no evidence of delivery,
+later attempts refresh the ledger and run a full round, up to eight retries spaced from
+0.5 s to 5 minutes. The delivery ends as `failed`, for a manual retry, when the retries run
+out, the ledger no longer lets this device send, or the runtime is retired. A task left by
+an earlier session is also listed as `failed` until that retry. Its task stays in the core
+distribution journal, so any later key round on this device also sends it.
 
 ## Vault admission
 
@@ -451,7 +499,8 @@ Recovery remains opt-in; opening an existing identity does not trigger it. A mis
 
 An admitted session exposes explicit `setupRecovery`: signing and installed keys
 stay inside its owned boundary, and the result is recoverable only after core's
-real recovery test. Its key maintenance reads the latest verified epoch after setup
+real recovery test. The same closed commands also revoke other recovery devices
+(`revokeOtherRecoveryDevices`) and this device's journaled one (`abandonRecovery`). Its key maintenance reads the latest verified epoch after setup
 advances the ledger. Recovery history rejects empty/incomplete pages and verifies
 the first page's declared checkpoint against the complete signed history. `restoreRecovery` accepts an exact retained offer for a device
 whose protected identity remains but workspace keys are missing; package pins still

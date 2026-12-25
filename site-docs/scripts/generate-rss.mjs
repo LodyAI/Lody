@@ -125,6 +125,7 @@ function sortKey(value) {
 }
 
 function collectPosts(feed) {
+  // Only team posts belong to this subscription. Neither guides/ nor (guides)/ feeds RSS.
   if (!statSync(feed.dir, { throwIfNoEntry: false })?.isDirectory()) return [];
 
   return readdirSync(feed.dir, { withFileTypes: true })

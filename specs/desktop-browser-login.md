@@ -94,7 +94,7 @@ post-authentication action, not a login prerequisite.
 
 The browser still confirms which account to transfer. Both its automatic handoff
 and manual app link can deliver the same callback safely. Starting a fresh desktop
-attempt generates fresh state and verifier. The pinned Better Auth 1.6.33
+attempt generates fresh state and verifier. The pinned Better Auth 1.7.29
 `/electron/token` contract and cookie/session plugins remain the exchange boundary;
 the desktop owns PKCE bookkeeping instead of the SDK's separate in-memory attempt
 map. The browser's callback payload remains `{ identifier, state }` in base64url.

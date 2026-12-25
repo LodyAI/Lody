@@ -1,4 +1,7 @@
 // @vitest-environment jsdom
+import { createLocalPlatformProvider, createStaticStore } from '@lody/platform';
+import { PlatformContext } from '@lody/platform/react';
+import { Tooltip } from '@lody/ui/tooltip';
 import { Provider, createStore } from 'jotai';
 import { act, useState } from 'react';
 import { createRoot, type Root } from 'react-dom/client';
@@ -8,14 +11,23 @@ import {
   getServerNow,
   SESSION_GOAL_COMMANDS,
   type LodyPresenceInstanceId,
+  type MachineId,
   type RoostHistorySyncState,
   type SessionGoalMessage,
+  type SessionId,
+  type SessionMeta,
 } from '@lody/shared';
 import { toastManager } from '../src/lib/toast';
 import { setLodyPresenceStatesAtom } from '../src/atoms/presence';
+import { DraftSessionChatInterface } from '../src/components/sessions/draft-session-chat-interface';
 import { SessionInfoBar } from '../src/components/sessions/session-info-bar';
 import type { SessionMachineInfo } from '../src/components/sessions/session-machine-info';
 import { SessionStatusStrip } from '../src/components/sessions/session-status-strip';
+import {
+  AuthenticatedConvexContext,
+  type AuthenticatedConvexContextValue,
+} from '../src/hooks/use-authenticated-convex';
+import { createDraftSessionTab } from '../src/lib/session-draft-tabs';
 import { createTestI18n, withTestI18n } from './test-i18n';
 
 const testI18n = createTestI18n();
@@ -452,7 +464,9 @@ describe('SessionInfoBar ambient information', () => {
 
       act(() =>
         container
-          .querySelector<HTMLButtonElement>(`button[aria-label="Machine details: ${MACHINE.name}"]`)!
+          .querySelector<HTMLButtonElement>(
+            `button[aria-label="Machine details: ${MACHINE.name}"]`
+          )!
           .click()
       );
       const card = document.body.querySelector('[role="dialog"]')!;
@@ -807,7 +821,9 @@ describe('SessionInfoBar ambient information', () => {
       )
     );
 
-    const statusWakeBtns = container.querySelectorAll<HTMLButtonElement>('button[aria-label="Wake"]');
+    const statusWakeBtns = container.querySelectorAll<HTMLButtonElement>(
+      'button[aria-label="Wake"]'
+    );
     expect(statusWakeBtns).toHaveLength(2);
     const barWakeBtn = statusWakeBtns[0]!;
     const stripWakeBtn = statusWakeBtns[1]!;
@@ -860,5 +876,83 @@ describe('SessionInfoBar ambient information', () => {
     ).toBeUndefined();
     toastSpy.mockRestore();
     void resolveWake;
+  });
+
+  it('preserves parent project, branch, diff stat, and All Changes entry on a new draft child tab', async () => {
+    const platform = createLocalPlatformProvider({
+      session: createStaticStore({ status: 'unauthenticated' }),
+      workspaces: createStaticStore({ status: 'ready', workspaces: [], activeWorkspaceId: null }),
+    });
+    const authConvexValue: AuthenticatedConvexContextValue = {
+      canQuery: false,
+      isLoading: false,
+      isAuthenticated: false,
+      authSessionId: null,
+      confirmedUnauthenticated: true,
+      isRecovering: false,
+      claimAutomaticCommand: () => false,
+      requestAuthRecovery: () => {},
+    };
+    const onOpenAllChanges = vi.fn();
+    const draftTab = createDraftSessionTab({
+      cliType: 'builtin',
+      agentType: 'codex',
+      modeId: null,
+      modelId: null,
+    });
+    const parentWithBranch: SessionMeta = {
+      id: 'session-parent' as SessionId,
+      machineId: 'machine-1' as MachineId,
+      createdAt: '2026-08-26T00:00:00.000Z',
+      title: 'Main session',
+      userId: 'user-1',
+      status: { type: 'idle' },
+      cliType: 'builtin',
+      agentType: 'codex',
+      repoFullName: 'loro-dev/lody',
+      project: { kind: 'github', repoFullName: 'loro-dev/lody', branch: 'main' },
+      branchName: 'feat/child-tab-context',
+      isWorktree: true,
+    };
+
+    await act(async () => {
+      root.render(
+        <PlatformContext.Provider value={platform}>
+          <AuthenticatedConvexContext.Provider value={authConvexValue}>
+            <Provider store={createStore()}>
+              <Tooltip.Provider>
+                {withTestI18n(
+                  <DraftSessionChatInterface
+                    draft={draftTab}
+                    parentSession={parentWithBranch}
+                    changesDiffStat={{ add: 42, del: 12, files: 4 }}
+                    onOpenAllChanges={onOpenAllChanges}
+                    onDraftChange={vi.fn()}
+                    onSendDraft={vi.fn().mockResolvedValue(true)}
+                  />,
+                  testI18n
+                )}
+              </Tooltip.Provider>
+            </Provider>
+          </AuthenticatedConvexContext.Provider>
+        </PlatformContext.Provider>
+      );
+    });
+
+    const infoBar = container.querySelector<HTMLElement>('[data-info-bar-surface]');
+    expect(infoBar).not.toBeNull();
+    expect(infoBar?.textContent).toContain('loro-dev/lody');
+    expect(infoBar?.textContent).toContain('feat/child-tab-context');
+
+    const allChangesButton = container.querySelector<HTMLButtonElement>(
+      'button[aria-label="All Changes"]'
+    );
+    expect(allChangesButton).not.toBeNull();
+    expect(allChangesButton?.textContent).toBe('+42−12');
+
+    await act(async () => {
+      allChangesButton!.click();
+    });
+    expect(onOpenAllChanges).toHaveBeenCalledTimes(1);
   });
 });

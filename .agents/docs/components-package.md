@@ -15,7 +15,7 @@ Its [content boundary](../../specs/workspace-streams-content.md) keeps ordinary 
 and persistence intact while exposing protection and snapshot handling to future callers.
 The protected seam is not a product E2EE entry point or a persisted-mode resolver.
 The owning transport suite also composes merged P07 signature/AEAD and P08 current
-ledger replay through the published Repo 0.22.0 interfaces, using a synthetic
+ledger replay through the published Repo interfaces, using a synthetic
 native test signer. It checks v0 batches, compressed snapshots, safe error reasons
 and durable state/cursor retention. This [P10 preparation](../notes/implemented/testing/2026-10-11-e2ee-sdk-preparation.md)
 does not supply historical-author authorization, a production signer, host snapshot
@@ -377,7 +377,7 @@ leases. Native text copy can still retain their mounted UI without fabricating a
 history body. Local ordinary input displays truthful sending activity while its
 outcome is unresolved and error-free; actual presence and formal pre-start take
 priority. Startup/Stop derivation still requires the existing formal evidence. The
-[current send comparison](../notes/proposed/architecture/2026-10-13-backend-independent-send-acceptance.md#current-lororoost-send-comparison-2026-10-15)
+[current send comparison](../notes/implemented/architecture/2026-10-13-backend-independent-send-acceptance.md#current-lororoost-send-comparison-2026-10-15)
 records the original integration gap, controlled ordering probes and repair limits.
 
 The metadata circle is separate from the loading spinner beside the bubble.
@@ -426,7 +426,7 @@ execution delivery follows only its owner receipt. The projection stays until
 the authoritative view contains the same ID. Control queues keep the Loro writer
 and wait behind earlier input under the same lease. Unprepared attachments remain
 in the existing memory queue. Cache recovery preserves saved input; full reset
-may delete it. See the [owning decision](../notes/proposed/architecture/2026-10-13-backend-independent-send-acceptance.md).
+may delete it. See the [owning decision](../notes/implemented/architecture/2026-10-13-backend-independent-send-acceptance.md).
 
 An unresolved input holds every later input of its conversation, in every window,
 because they share storage and the session lease. The client log records this
@@ -580,7 +580,7 @@ identity, detaches the channel abort signal from `/ds/ws` probes, and pre-warms 
 `online`) when WS and dispatch are enabled.
 Presence retains its sharded HTTP URL for fallback. Disposable eager-sync workers
 receive no WS option. The pinned `loro-repo` 0.29.2, `@loro-dev/streams-crdt` 0.26.2,
-and `@loro-dev/streams-client` 0.17.1 packages implement URL override, Repo
+and `@loro-dev/streams-client` 0.17.2 packages implement URL override, Repo
 forwarding, per-lease WS pool auth failover, startup/outage WS recovery, wake
 liveness probing (`verifyLive`), and ephemeral error self-healing while keeping
 WS default off. Physical connection reuse is not proven by HTTP compatibility
@@ -623,3 +623,41 @@ scopes and background metadata updates. Three leaks caused them:
 hook in Workspace, Updated and Status modes. Focus moves render no row, and renaming one
 session renders only that row. Per-row overlay mounting (`ui/armed-overlays.tsx`) is not
 applied to sidebar rows yet, so a change that does reach every row is still expensive.
+
+## Session image upload compression
+
+`packages/shared/src/session-image.ts` owns the conservative upload-compression policy
+shared across Web/Electron (and mirrored on iOS/Android), while
+`packages/components/src/lib/session-image-compression.ts` executes it at send time
+inside `session-attachment-preparation.ts`:
+
+- **Browser Canvas is never lossless**: `canvas.toBlob('image/webp', 1)` runs lossy VP8
+  and can inflate screenshots. `browserSessionImageCodec` omits `encodeLossless`, so
+  allowlisted PNG/WebP screenshots, transparent assets, long screenshots (`>= 3:1`),
+  and animated GIF/WebP/APNG stay untouched in Web/Electron without decoding.
+- **Draft intake vs send-time fallback**: `getSessionImageDraftMaxBytes` allows
+  compressible photos (`image/jpeg`) up to 50 MiB into image drafts while gating
+  PNG/WebP/GIF at 5 MiB (`SESSION_IMAGE_MAX_SIZE_BYTES`, kept unchanged for storage/wire
+  compatibility). Send-time compression and oversized screenshot fallback enforce the
+  5 MiB Base64 prompt ceiling (`SESSION_IMAGE_PROMPT_MAX_RAW_BYTES`, 3.75 MiB raw),
+  returning `kind: 'fallback-file'` for uncompressible screenshots or animations above
+  that bound so they upload intact through the file path rather than dropping frames,
+  alpha, or resolution.
+- **Magic-byte sniffing and reconciliation**: `@lody/shared` (`image-sniff.ts`) and Rust
+  `lody-ports` (`image_sniff.rs`) both override mismatched declared MIME types and
+  extensions whenever leading bytes match an allowed session raster (`PNG`, `JPEG`, `WebP`,
+  `GIF`), reject or degrade known non-image/active payloads (`PDF`, `ZIP`, `SVG`, `XML`,
+  `HTML`, `<script>`) and non-allowlisted rasters (`BMP`, `TIFF`, `AVIF`, `HEIC`, `HEIF`,
+  `ICO`), and fall back to normalized hints for unrecognized synthetic bytes. Client
+  send-time preparation (`compressSessionImage`) sniffs leading
+  bytes once and returns a branded `CanonicalSessionImageFile` required by
+  `uploadSessionImage` (preserving synchronous `authorizePlaintextAttachmentUpload`
+  initiation). Both TS and Rust CLIs enforce strict sniffing on upload/prepare ingestion
+  (including E2EE IPC and encrypted MCP uploads) and permissive self-healing on
+  read/download and ACP V1+V2 wire egress so legacy, E2EE, bot, and MCP history self-heal
+  before reaching model APIs. Legacy `local_attachment` images whose leading bytes are a
+  recognized unsupported raster or non-image omit the ACP `image` block and preserve their
+  resource-link MIME type instead of relabeling to `image/png`.
+- **Electron local handoff invariant**: `ElectronLocalAttachmentDraft` makes
+  `localSourcePath` mutually exclusive with compressed image bytes, so `prepareDraftAttachments`
+  cannot silently read the uncompressed disk file after compressing a dropped photo.

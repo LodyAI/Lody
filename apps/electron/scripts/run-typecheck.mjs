@@ -12,7 +12,7 @@ function runConfig(config) {
   return new Promise((resolve) => {
     const child = spawn(
       pnpm.command,
-      [...pnpm.args, 'exec', 'tsgo', '--noEmit', '-p', config, '--composite', 'false'],
+      [...pnpm.args, 'exec', 'tsrs', '--noEmit', '--fast', '-p', config, '--composite', 'false'],
       {
         cwd: fileURLToPath(new URL('..', import.meta.url)),
         stdio: 'inherit',

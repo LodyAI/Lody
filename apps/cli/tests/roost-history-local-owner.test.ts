@@ -5,7 +5,7 @@ import { join } from 'node:path';
 import { pathToFileURL } from 'node:url';
 import { Worker } from 'node:worker_threads';
 import Database from 'better-sqlite3';
-import { describe, expect, it, vi } from 'vitest';
+import { describe, expect, it } from 'vitest';
 import { Identity } from '@loro-dev/roost';
 import { fromApplicationJson } from '@loro-dev/roost/lody-history';
 import { createRoostHistoryReader } from '@lody/shared/session-data';
@@ -13,14 +13,18 @@ import { createRoostReadPort } from '../src/session/roost-history-port';
 import { RoostNativeClient } from '@loro-dev/roost-node';
 import { reportRoostHistoryFailure } from '../src/session/roost-history-diagnostics';
 import {
-  loadRoostOwnerSeedLegacy,
+  loadRoostOwnerLegacy,
   roostIdentityDatabasePath,
 } from '../src/session/roost-writer-identity';
 
-// Any return to a mandatory credential-store path must fail these real opens.
-vi.mock('@napi-rs/keyring', () => {
-  throw new Error('Synthetic headless host: system credential store is unavailable');
-});
+function readStoredSeedHex(dbPath: string): string {
+  const db = new Database(roostIdentityDatabasePath(dbPath), { readonly: true });
+  try {
+    return (db.prepare('SELECT seedHex FROM writer_identity').get() as { seedHex: string }).seedHex;
+  } finally {
+    db.close();
+  }
+}
 
 describe('application-managed Roost writer identity', () => {
   it('persists a replica identity and reopens sealed, branched history without a credential store', async () => {
@@ -29,11 +33,10 @@ describe('application-managed Roost writer identity', () => {
     const dbPath = join(directory, 'history.db');
     let client: RoostNativeClient | undefined;
     try {
-      const seed = await loadRoostOwnerSeedLegacy(dbPath);
-      const owner = Identity.fromSeed(seed).owner();
+      const { ownerId: owner } = await loadRoostOwnerLegacy(dbPath);
       client = new RoostNativeClient({
         dbPath,
-        seed,
+        owner,
         allowedOwners: [owner],
         clockMs: 1_700_000_000_000n,
         maxQueuedRequests: 16,
@@ -69,11 +72,16 @@ describe('application-managed Roost writer identity', () => {
       await client.close();
       client = undefined;
 
-      const restored = await loadRoostOwnerSeedLegacy(dbPath);
-      expect(restored).toEqual(seed);
+      const { ownerId: restored } = await loadRoostOwnerLegacy(dbPath);
+      expect(restored).toEqual(owner);
+      // The stored seed signed wire v1. Every frame publishes its owner, so only the derived
+      // public key may leave the identity database.
+      const storedSeed = readStoredSeedHex(dbPath);
+      expect(Buffer.from(restored).toString('hex')).not.toBe(storedSeed);
+      expect(restored).toEqual(Identity.fromLegacySeed(Buffer.from(storedSeed, 'hex')).owner());
       client = new RoostNativeClient({
         dbPath,
-        seed: restored,
+        owner: restored,
         allowedOwners: [owner],
         clockMs: 1_700_000_000_000n,
         maxQueuedRequests: 16,
@@ -118,15 +126,15 @@ describe('application-managed Roost writer identity', () => {
               import { once } from 'node:events';
               import { parentPort, workerData } from 'node:worker_threads';
               import { tsImport } from ${JSON.stringify(tsxUrl)};
-              const { loadRoostOwnerSeedLegacy } = await tsImport(workerData.moduleUrl, {
+              const { loadRoostOwnerLegacy } = await tsImport(workerData.moduleUrl, {
                 parentURL: workerData.moduleUrl,
                 tsconfig: false,
               });
               const start = once(parentPort, 'message');
               parentPort.postMessage({ kind: 'ready' });
               await start;
-              const seed = await loadRoostOwnerSeedLegacy(workerData.dbPath);
-              parentPort.postMessage({ kind: 'seed', value: Buffer.from(seed).toString('hex') });
+              const { ownerId: owner } = await loadRoostOwnerLegacy(workerData.dbPath);
+              parentPort.postMessage({ kind: 'owner', value: Buffer.from(owner).toString('hex') });
               parentPort.close();
             `)}`
           ),
@@ -137,11 +145,11 @@ describe('application-managed Roost writer identity', () => {
       await Promise.all(workers.map((worker) => once(worker, 'message')));
       const results = workers.map((worker) => once(worker, 'message'));
       for (const worker of workers) worker.postMessage('start');
-      const seeds = (await Promise.all(results)).map(([message]) => message.value as string);
-      const restored = await loadRoostOwnerSeedLegacy(dbPath);
-      expect(seeds).toEqual(Array(3).fill(Buffer.from(restored).toString('hex')));
-      const another = await loadRoostOwnerSeedLegacy(join(directory, 'another.db'));
-      expect(Identity.fromSeed(another).owner()).not.toEqual(Identity.fromSeed(restored).owner());
+      const owners = (await Promise.all(results)).map(([message]) => message.value as string);
+      const restored = await loadRoostOwnerLegacy(dbPath);
+      expect(owners).toEqual(Array(3).fill(Buffer.from(restored.ownerId).toString('hex')));
+      const another = await loadRoostOwnerLegacy(join(directory, 'another.db'));
+      expect(another.ownerId).not.toEqual(restored.ownerId);
     } finally {
       await Promise.all(workers.map((worker) => worker.terminate()));
       await rm(directory, { recursive: true, force: true });
@@ -154,7 +162,8 @@ describe('application-managed Roost writer identity', () => {
       const directory = await mkdtemp(join(tmpdir(), 'lody-roost-identity-invalid-'));
       const dbPath = join(directory, 'history.db');
       try {
-        const seed = await loadRoostOwnerSeedLegacy(dbPath);
+        await loadRoostOwnerLegacy(dbPath);
+        const seedHex = readStoredSeedHex(dbPath);
         const filename = roostIdentityDatabasePath(dbPath);
         const db = new Database(filename);
         try {
@@ -167,7 +176,7 @@ describe('application-managed Roost writer identity', () => {
           db.close();
         }
         const before = await readFile(filename);
-        const error = await loadRoostOwnerSeedLegacy(dbPath).catch((failure: unknown) => failure);
+        const error = await loadRoostOwnerLegacy(dbPath).catch((failure: unknown) => failure);
         expect(error).toMatchObject({ code: 'identityInvalid' });
         const records: unknown[] = [];
         const diagnostic = reportRoostHistoryFailure(
@@ -179,7 +188,7 @@ describe('application-managed Roost writer identity', () => {
         );
         expect(diagnostic.code).toBe('identityInvalid');
         expect(diagnostic.message).toContain('diagnostic=');
-        expect(JSON.stringify(records)).not.toContain(Buffer.from(seed).toString('hex'));
+        expect(JSON.stringify(records)).not.toContain(seedHex);
         expect(diagnostic.message).not.toContain(directory);
         expect(await readFile(filename)).toEqual(before);
       } finally {
@@ -194,8 +203,8 @@ describe('application-managed Roost writer identity', () => {
     try {
       const old = new RoostNativeClient({
         dbPath,
-        seed: new Uint8Array(32).fill(13),
-        allowedOwners: [Identity.fromSeed(new Uint8Array(32).fill(13)).owner()],
+        owner: Identity.fromLegacySeed(new Uint8Array(32).fill(13)).owner(),
+        allowedOwners: [Identity.fromLegacySeed(new Uint8Array(32).fill(13)).owner()],
         clockMs: 1_700_000_000_000n,
         maxQueuedRequests: 16,
         maxQueuedBytes: 8 * 1024 * 1024,
@@ -207,19 +216,19 @@ describe('application-managed Roost writer identity', () => {
         await old.close();
       }
       const before = await readFile(dbPath);
-      await expect(loadRoostOwnerSeedLegacy(dbPath)).rejects.toMatchObject({
+      await expect(loadRoostOwnerLegacy(dbPath)).rejects.toMatchObject({
         code: 'identityMissing',
       });
       expect(await readFile(dbPath)).toEqual(before);
       const freshPath = join(directory, 'fresh.db');
-      const seed = await loadRoostOwnerSeedLegacy(freshPath);
+      const { ownerId: owner } = await loadRoostOwnerLegacy(freshPath);
       await expect(
-        loadRoostOwnerSeedLegacy(freshPath, new Uint8Array(32).fill(23))
+        loadRoostOwnerLegacy(freshPath, new Uint8Array(32).fill(23))
       ).rejects.toMatchObject({ code: 'identityConflict' });
-      expect(await loadRoostOwnerSeedLegacy(freshPath)).toEqual(seed);
+      expect(await loadRoostOwnerLegacy(freshPath)).toEqual({ ownerId: owner });
       await writeFile(freshPath, 'synthetic existing history');
       await rm(roostIdentityDatabasePath(freshPath));
-      await expect(loadRoostOwnerSeedLegacy(freshPath)).rejects.toMatchObject({
+      await expect(loadRoostOwnerLegacy(freshPath)).rejects.toMatchObject({
         code: 'identityMissing',
       });
       expect(await readFile(freshPath, 'utf8')).toBe('synthetic existing history');
@@ -233,7 +242,7 @@ describe('application-managed Roost writer identity', () => {
     try {
       const blocked = join(directory, 'not-a-directory');
       await writeFile(blocked, 'synthetic blocked application data');
-      await expect(loadRoostOwnerSeedLegacy(join(blocked, 'history.db'))).rejects.toMatchObject({
+      await expect(loadRoostOwnerLegacy(join(blocked, 'history.db'))).rejects.toMatchObject({
         code: 'identityStorage',
       });
       expect(await readFile(blocked, 'utf8')).toBe('synthetic blocked application data');
@@ -247,7 +256,7 @@ describe('local Roost owner adapter', () => {
   const workerClient = (workerUrl: URL) =>
     new RoostNativeClient({
       dbPath: join(tmpdir(), 'synthetic-roost-worker.db'),
-      seed: new Uint8Array(32).fill(7),
+      owner: Identity.fromLegacySeed(new Uint8Array(32).fill(7)).owner(),
       allowedOwners: [],
       maxQueuedRequests: 4,
       maxQueuedBytes: 1024 * 1024,
@@ -359,10 +368,10 @@ describe('local Roost owner adapter', () => {
     const { NodeLodyHistory } = await import('@loro-dev/roost/lody-history');
     const directory = await mkdtemp(join(tmpdir(), 'lody-roost-local-'));
     const seed = new Uint8Array(32).fill(7);
-    const identity = Identity.fromSeed(seed);
+    const identity = Identity.fromLegacySeed(seed);
     const client = new RoostNativeClient({
       dbPath: join(directory, 'history.db'),
-      seed,
+      owner: Identity.fromLegacySeed(seed).owner(),
       allowedOwners: [identity.owner()],
       clockMs: 1_700_000_000_000n,
       maxQueuedRequests: 16,

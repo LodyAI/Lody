@@ -17,6 +17,7 @@ import {
   type DesktopOnboardingTraceProperties,
 } from '@/components/onboarding/onboarding-analytics';
 import { useOnboardingThemeLifecycle } from '@/components/onboarding/use-onboarding-theme-lifecycle';
+import { useOpenSettings } from '@/hooks/use-open-settings';
 import { isElectronRenderer } from '@/lib/electron';
 import { getIpcServices } from '@/lib/electron-ipc-client';
 
@@ -43,6 +44,7 @@ function DesktopOnboardingExperience() {
   const inFlightCompletion = useRef<Promise<boolean> | null>(null);
   const completionAttempt = useRef(0);
   const completeThemeLifecycle = useOnboardingThemeLifecycle();
+  const { openSettings } = useOpenSettings();
   const analytics = useOnboardingAnalytics();
 
   const complete = useCallback(
@@ -88,6 +90,11 @@ function DesktopOnboardingExperience() {
         },
         onProductEntered: () => {
           completeThemeLifecycle();
+          if (completion.openSettings && targetWorkspace) {
+            openSettings(completion.openSettings.tab, {
+              machineId: completion.openSettings.machineId,
+            });
+          }
           analytics.capture('onboarding/step_exited', {
             step: completion.sourceStep ?? 'unknown',
             next_step: 'product',
@@ -144,6 +151,7 @@ function DesktopOnboardingExperience() {
       completeThemeLifecycle,
       navigate,
       notifyCompletion,
+      openSettings,
       setDraft,
       setPhase,
       t,

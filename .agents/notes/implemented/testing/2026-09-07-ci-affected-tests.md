@@ -279,7 +279,7 @@ export function writeGithubOutput(scope, stream) {}
   runTypecheck: boolean,
   runCheckQuick: boolean,
   prepareAcpAdapters: boolean, // true whenever runTests || runTypecheck; YAML always prepares if those steps run
-  runScriptTests: boolean,     // true on full; false on affected (scripts/ is always-full)
+  runScriptTests: boolean,     // true on full or when affected reaches @lody/plugin-sdk or its dependents
   testPackages: string[],      // packages with a "test" script, minus excluded
   typecheckPackages: string[], // packages with a "typecheck" script, minus excluded
   seedPackages: string[],
@@ -484,7 +484,7 @@ packages/code-review-helper/prompts/**
 
 | Path | Kind | Seeds |
 | --- | --- | --- |
-| `site-docs/content/**`, `site-docs/public/**`, `site-docs/context/**` | **test-only** (no fan-out) | `@lody/site-docs`. Required because `lib/docs-faq.test.ts` reads `content/docs/en/(features)/session-handoff.mdx` and the zh counterpart. MDX must hit this row **before** `**/*.{md,mdx}`. |
+| `site-docs/content/**`, `site-docs/public/**`, `site-docs/context/**` | **test-only** (no fan-out) | `@lody/site-docs`. Required because `lib/docs-faq.test.ts` reads `content/docs/en/(guides)/session-handoff.mdx` and the zh counterpart. MDX must hit this row **before** `**/*.{md,mdx}`. |
 | `locales/**` | source (fan-out) | `@lody/components`, `@lody/electron` |
 | `e2e/**` | seed only | `@lody/e2e` (no `test`/`typecheck` scripts → may yield empty those sets; `runCheckQuick=true`) |
 
@@ -549,11 +549,11 @@ if mode == full OR scope invalid:
   exec exactly: pnpm test:ci
   (env GIT_CONFIG_* already set by the workflow)
 
-if runTests == false:          # YAML should not even invoke the runner in this case
+if runTests == false AND runScriptTests == false:
   print skip reason; exit 0    # defensive only
 
 # affected
-if runScriptTests:  # only full, so this branch is unused; keep the flag for clarity
+if runScriptTests:             # full, or @lody/plugin-sdk / dependent affected scope
   pnpm test:scripts
 
 nonElectron = testPackages.filter(p => p !== '@lody/electron')
@@ -894,7 +894,7 @@ Implement these cases (names are the test titles):
 12. **empty** — `files=[]` without `gitError` → `skip-tests`, `reason=empty_diff`.
 13. **shallow-clone / git failure** — `gitError='git_diff_failed'` even with docs files → `full`.
 14. **site-docs public asset** — `site-docs/public/favicon.ico` alone → `affected`, `testPackages=['@lody/site-docs']`, `fanoutPackages=[]`.
-14a. **site-docs MDX only** — **only** `site-docs/content/docs/en/(features)/session-handoff.mdx` (no favicon, no other files) → `affected`, `testPackages=['@lody/site-docs']`, `fanoutPackages=[]`, `runCheckQuick=true`, `runTypecheck=true`. This fixture fails if `**/*.{md,mdx}` runs before the extra map.
+14a. **site-docs MDX only** — **only** `site-docs/content/docs/en/(guides)/session-handoff.mdx` (no favicon, no other files) → `affected`, `testPackages=['@lody/site-docs']`, `fanoutPackages=[]`, `runCheckQuick=true`, `runTypecheck=true`. This fixture fails if `**/*.{md,mdx}` runs before the extra map.
 15. **site-docs code** — `site-docs/lib/metadata.ts` → `affected`, `testPackages=['@lody/site-docs']`.
 16. **locales** — `locales/en.json` → seeds components + electron, fan-out includes helper/cli/site-docs.
 17. **e2e only** — `e2e/src/steps/lifecycle.steps.ts` → `affected`, `runTests=false`, `runTypecheck=false`, `runCheckQuick=true`.

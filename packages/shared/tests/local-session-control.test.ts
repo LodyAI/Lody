@@ -123,6 +123,40 @@ describe('local session control node validators', () => {
     }
   });
 
+  it('admits local Today asset store and resolve in both validators and the schema', () => {
+    const scope = {
+      machineId: 'machine-1',
+      workspaceId: 'workspace-1',
+      assetId: 'ta_01JF0000000000000000000000',
+    };
+    const store = {
+      ...scope,
+      type: 'today/asset-store-local',
+      mime: 'image/png',
+      base64: 'iVBORw0KGgo=',
+    };
+    const resolve = { ...scope, type: 'today/asset-resolve-local' };
+    for (const validate of [isLocalSessionControlRequest, isLocalSessionControlRequestCjs]) {
+      expect(validate(store)).toBe(true);
+      expect(validate(resolve)).toBe(true);
+      expect(validate({ ...store, mime: 'image/svg+xml' })).toBe(false);
+      expect(validate({ ...store, base64: '' })).toBe(false);
+      expect(validate({ ...resolve, assetId: '../escape' })).toBe(false);
+      expect(validate({ ...resolve, workspaceId: '' })).toBe(false);
+    }
+    expect(LocalSessionControlRequestSchema.safeParse(store).success).toBe(true);
+    expect(
+      LocalSessionControlRequestSchema.safeParse({ ...resolve, assetId: 'ta_x' }).success
+    ).toBe(false);
+    for (const validate of [isLocalSessionControlResponse, isLocalSessionControlResponseCjs]) {
+      expect(validate({ type: 'today/asset-store-local_response', success: true })).toBe(true);
+      expect(
+        validate({ type: 'today/asset-resolve-local_response', success: true, path: '/x/ta' })
+      ).toBe(true);
+      expect(validate({ type: 'today/asset-resolve-local_response', success: true })).toBe(false);
+    }
+  });
+
   it('accepts a selected authentication method only on start in both validators', () => {
     const base = {
       type: 'machine/acp-authenticate',
@@ -391,6 +425,117 @@ it('carries local-only attachment preparation through both native validators', (
     expect(
       validate({ type: 'session/attachment-prepare_response', sessionId: 'session', success: true })
     ).toBe(false);
+  }
+});
+
+it('validates coordinator triggers requests and responses across both IPC guards', () => {
+  const scope = { machineId: 'machine-1', workspaceId: 'workspace-1', sessionId: 'coord-1' };
+  for (const validate of [isLocalSessionControlRequest, isLocalSessionControlRequestCjs]) {
+    expect(
+      validate({
+        ...scope,
+        type: 'session/bot-triggers',
+        action: { kind: 'status' },
+      })
+    ).toBe(true);
+    expect(
+      validate({
+        ...scope,
+        type: 'session/bot-triggers',
+        action: {},
+      })
+    ).toBe(false);
+  }
+  for (const validate of [isLocalSessionControlResponse, isLocalSessionControlResponseCjs]) {
+    expect(
+      validate({
+        type: 'session/bot-triggers_response',
+        sessionId: 'coord-1',
+        ok: true,
+        triggerId: 'trg_1',
+      })
+    ).toBe(true);
+    expect(
+      validate({
+        type: 'session/bot-triggers_response',
+        sessionId: 'coord-1',
+      })
+    ).toBe(false);
+  }
+});
+
+it('validates bot collaboration request IPC messages across both guards', () => {
+  const scope = { machineId: 'machine-1', workspaceId: 'workspace-1', sessionId: 'bot-1' };
+  for (const validate of [isLocalSessionControlRequest, isLocalSessionControlRequestCjs]) {
+    expect(
+      validate({
+        ...scope,
+        type: 'session/bot-requests',
+        action: { kind: 'approve', toBotId: 'bot:primary:ws-1:alice', requestId: 'req_1' },
+      })
+    ).toBe(true);
+    expect(
+      validate({
+        ...scope,
+        type: 'session/bot-requests',
+        action: {},
+      })
+    ).toBe(false);
+  }
+  for (const validate of [isLocalSessionControlResponse, isLocalSessionControlResponseCjs]) {
+    expect(
+      validate({
+        type: 'session/bot-requests_response',
+        sessionId: 'bot-1',
+        ok: true,
+        requestId: 'req_1',
+        status: 'draft_ready',
+        draftReplyText: 'Draft answer',
+      })
+    ).toBe(true);
+    expect(
+      validate({
+        type: 'session/bot-requests_response',
+        sessionId: 'bot-1',
+      })
+    ).toBe(false);
+  }
+});
+
+it('validates bot diagnostics requests and responses across both IPC guards', () => {
+  const request = {
+    type: 'session/bot-diagnostics',
+    machineId: 'machine-1',
+    workspaceId: 'workspace-1',
+    sessionId: 'bot-1',
+  };
+  for (const validate of [
+    isLocalSessionControlRequest,
+    isLocalSessionControlRequestCjs,
+    (value: unknown) => LocalSessionControlRequestSchema.safeParse(value).success,
+  ]) {
+    expect(validate(request)).toBe(true);
+    expect(validate({ ...request, sessionId: undefined })).toBe(false);
+    expect(validate({ ...request, workspaceId: 123 })).toBe(false);
+  }
+  const response = {
+    type: 'session/bot-diagnostics_response',
+    sessionId: 'bot-1',
+    observedAt: 1_700_000_000_000,
+    cursors: [],
+    operations: [],
+    waits: [],
+  };
+  for (const validate of [
+    isLocalSessionControlResponse,
+    isLocalSessionControlResponseCjs,
+    (value: unknown) => LocalSessionControlResponseSchema.safeParse(value).success,
+  ]) {
+    expect(validate(response)).toBe(true);
+    expect(validate({ ...response, observedAt: 'now' })).toBe(false);
+    expect(validate({ ...response, cursors: 'invalid' })).toBe(false);
+    expect(validate({ ...response, operations: null })).toBe(false);
+    expect(validate({ ...response, waits: undefined })).toBe(false);
   }
 });
 

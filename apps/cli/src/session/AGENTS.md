@@ -50,8 +50,9 @@ and the isolation of Roost reads alongside authorization, execution, and handove
 - Never replay late history; recovery is a new send. Use last row per ID; stop no-progress repairs.
 - `hasPendingUserTurnActivation` is the ONLY pending-turn predicate; consumers never compare
   pointers.
-- Cancel data (Stop/interrupt): control doc; meta: pointer (`sessionCancelPolicy` gates durable interrupt). Never scan old docs for work or change active presence
-  here (`../lib/loro/session-active-presence.ts`).
+- Store cancel data in control, pointers in meta (`sessionCancelPolicy` gates durable interrupt).
+  Interrupt rechecks queues on release. Stop pauses. Avoid scans and presence writes
+  (`../lib/loro/session-active-presence.ts`).
 - Bound reconciliation per README (no per-trigger scans/throttles); close
   [dead turns](README.md#dead-turns); ack empty queues only with causal proof.
 
@@ -64,8 +65,8 @@ and the isolation of Roost reads alongside authorization, execution, and handove
 - Gate LIST writes on user-entry sync (`turn-history-gate.ts`, 60s), including pre-open
   writes, never status/meta. Timeout preserves live metadata creation; disposal aborts it and releases waiters.
 - Goals obey [this contract](../../../../specs/session-goal-control.md).
-- Stop ends steer waits, not the owner fiber. Drain raw ACP or confirm termination before
-  reusing an Agent. If release fails, detach that Agent, return the turn slot and report
+- Stop ends steer and permission waits, preserving the owner fiber. Before Agent reuse,
+  drain raw ACP or confirm termination. On release failure, detach the Agent, return the slot and report
   bounded background cleanup; the next input creates a new ACP. [Inbox admission](../orchestration/AGENTS.md); execution IDs stay fixed.
   Assistant ids use `userTurnId`; `invocation` owns source/requester/config; steer replaces it.
 - Only dispatch producers publish `latestUserMsgId`, with history in `appendUserTurn`
@@ -98,14 +99,14 @@ and the isolation of Roost reads alongside authorization, execution, and handove
 
 ## Lifecycle
 
-- Only committed archive transitions authorize [native synchronization](../../../../.agents/notes/proposed/feature/2026-11-03-agent-session-archive.md).
+- Only committed archive transitions authorize [native synchronization](../../../../.agents/notes/implemented/feature/2026-11-03-agent-session-archive.md).
 
 - Workspace-reading turn results finish before release within one bounded budget; timeout or shutdown cancels remaining statistics and prevents late result writes. Presentation and turn-bound image uploads may follow release with bounded owned waits. Shutdown prioritizes active release receipts; its final second bypasses stuck finalizers with failed Inbox releases and clears live execution IDs. Never force this release during normal operation.
   Every release/shutdown wait comes from `turn-budgets.ts`; keep its tested ordering and Desktop's larger quit grace. A turn frees its slot only through `freeTurnSlot`.
 
 - [Roost](README.md#roost-history-paging): gate owner/backend. Writers forbid keyring/rotation/fallback,
   removed-history revival, uncertain steer replay/retry and log/receipt pruning. Atomic edits/digests/metadata;
-  agent v2/renderer v3. Roost 0.4.0 `NodeLodyHistory` owns multi-writer input, `adoptPermissionOutcome` and
+  agent v2/renderer v3. Roost `NodeLodyHistory` owns multi-writer input, `adoptPermissionOutcome` and
   `supersede`/`supersedeAndAppend` (rollback unsupported); local causes+RPC stage/code/ID.
   Native proofs gate path reuse/goal read elision; head/watch replaces Loro cursor.
   Scan catch-up receipts outside the writer queue and yield between body pages.

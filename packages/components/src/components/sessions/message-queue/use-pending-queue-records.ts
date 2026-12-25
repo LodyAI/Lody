@@ -87,21 +87,40 @@ export function usePendingQueueActions() {
   const pending = useAtomValue(activeWorkspaceRuntimeAtom)?.pendingSends;
   const [busyId, setBusyId] = useState<string | null>(null);
   const run = useCallback(
-    async (send: PendingSessionSend, kind: 'retry' | 'cancel') => {
-      if (!pending) return;
+    async (send: PendingSessionSend, kind: 'retry' | 'cancel'): Promise<boolean> => {
+      if (!pending) return false;
       setBusyId(send.id);
       try {
         if (kind === 'cancel') await pending.cancel(send.id);
         else pending.retry(send.id);
+        return true;
       } catch (error) {
         toast.error(error instanceof Error ? error.message : t('sessions.sendError'), {
           id: `pending-queue-${send.id}`,
         });
+        return false;
       } finally {
         setBusyId(null);
       }
     },
     [pending, t]
   );
-  return { busyId, run };
+  const runAction = useCallback(
+    async (id: string, work: () => void | Promise<unknown>): Promise<boolean> => {
+      setBusyId(id);
+      try {
+        await work();
+        return true;
+      } catch (error) {
+        toast.error(error instanceof Error ? error.message : t('sessions.sendError'), {
+          id: `pending-queue-${id}`,
+        });
+        return false;
+      } finally {
+        setBusyId(null);
+      }
+    },
+    [t]
+  );
+  return { busyId, run, runAction };
 }

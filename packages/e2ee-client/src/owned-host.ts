@@ -275,6 +275,13 @@ export const makeOwnedPersonalDeviceHost = Effect.fnUntraced(function* <E>(
         }),
         acknowledgeRotation: (...args: Parameters<RawSession['acknowledgeRotation']>) =>
           call(raw.acknowledgeRotation(...args)),
+        privateRole: (session: string) => call(raw.privateRole(session)),
+        privateDirectory: () => call(raw.privateDirectory()),
+        privateSharing: (session: string) => call(raw.privateSharing(session)),
+        setPrivateSharing: (...args: Parameters<RawSession['setPrivateSharing']>) =>
+          call(raw.setPrivateSharing(...args)),
+        preparePrivateConversation: (machineId: string) =>
+          call(raw.preparePrivateConversation(machineId)),
         prepareDispatch: (...args: Parameters<RawSession['prepareDispatch']>) =>
           call(raw.prepareDispatch(...args)),
         signScheduleDeclaration: (...args: Parameters<RawSession['signScheduleDeclaration']>) =>
@@ -370,6 +377,8 @@ export const makeOwnedPersonalDeviceHost = Effect.fnUntraced(function* <E>(
     prepareMember: (...args: Parameters<RawHost['prepareMember']>) =>
       run(host!.prepareMember(...args)),
     claimMember: (...args: Parameters<RawHost['claimMember']>) => run(host!.claimMember(...args)),
+    cancelMember: (...args: Parameters<RawHost['cancelMember']>) =>
+      run(host!.cancelMember(...args)),
     memberJoin: (...args: Parameters<RawHost['memberJoin']>) => run(host!.memberJoin(...args)),
     open: (...args: Parameters<RawHost['open']>) =>
       run(

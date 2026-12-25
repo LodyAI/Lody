@@ -14,7 +14,7 @@ import {
   type ProviderSetupTask,
   type WorkspaceId,
 } from '@lody/shared';
-import { currentWorkspaceIdAtom, currentWorkspaceSlugAtom } from '../src/atoms';
+import { currentWorkspaceIdAtom, currentWorkspaceSlugAtom, userAtom } from '../src/atoms';
 import {
   cloudMachinesBetaEnabledAtom,
   developerModeEnabledAtom,
@@ -190,20 +190,25 @@ describe('MachineDetailPane revoke machine access', () => {
     vi.restoreAllMocks();
   });
 
-  it('keeps the confirm dialog open when revoking fails', async () => {
-    const onRevokeCredentials = vi.fn(async () => {
-      throw new Error('auth expired');
-    });
+  it('closes the confirm dialog at once and allows another attempt after a failure', async () => {
+    let reject!: (error: Error) => void;
+    const onRevokeCredentials = vi.fn(
+      () =>
+        new Promise<void>((_, fail) => {
+          reject = fail;
+        })
+    );
     await renderPane(onRevokeCredentials);
 
     await click(findRevokeTrigger());
     const dialog = findConfirmDialog();
     await click(findConfirmButton(dialog));
 
-    await vi.waitFor(() => expect(onRevokeCredentials).toHaveBeenCalledTimes(1));
-    // The rejection must not close the dialog — the machine is still not revoked.
-    expect(document.body.querySelector('[role="alertdialog"]')).not.toBeNull();
-    expect(document.body.textContent).toContain('Revoke machine access?');
+    // The request has not answered yet.
+    await vi.waitFor(() => expect(document.body.querySelector('[role="alertdialog"]')).toBeNull());
+    expect(findRevokeTrigger().disabled).toBe(true);
+    await act(async () => reject(new Error('auth expired')));
+    expect(findRevokeTrigger().disabled).toBe(false);
   });
 
   it('removes an offline owned machine from the current workspace after confirmation', async () => {
@@ -1394,8 +1399,19 @@ describe('CloudMachinesBetaPanel active lifecycle views', () => {
 
   it('renders empty, provisioning, error (member vs admin), and ready views without auto-creating', async () => {
     const store = createStore();
+    store.set(userAtom, { id: 'user-1' } as never);
     store.set(currentWorkspaceIdAtom, 'ws-beta' as WorkspaceId);
     store.set(currentWorkspaceSlugAtom, 'acme');
+    store.set(workspaceContentModeAtom, {
+      accountId: 'user-1',
+      workspaceId: 'ws-beta',
+      workspaceSlug: 'acme',
+      descriptor: {
+        workspaceId: 'ws-beta',
+        contentMode: 'plaintext',
+        contentModeVersion: 1,
+      },
+    });
     store.set(settingsDialogOpenAtom, true);
     store.set(developerModeEnabledAtom, true);
     store.set(cloudMachinesBetaEnabledAtom, true);

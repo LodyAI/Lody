@@ -10,7 +10,7 @@ import type {
   AcpConfigOptionSelector,
   AcpConfigOptionValue,
 } from '@/components/shared/acp-selector-options';
-import { type MachineId } from '@lody/shared';
+import { normalizePermissionModeId, type MachineId } from '@lody/shared';
 import { useTranslation } from 'react-i18next';
 import { useOnlineMachines } from '@/hooks/use-online-machines';
 
@@ -26,18 +26,18 @@ const styles = stylex.create({
  * Get icon for permission mode
  */
 export const getModeIcon = (modeId: string | null): ReactNode => {
-  const glyph = stylex.props(composerSurface.glyph14);
-  switch (modeId) {
+  const glyph = stylex.props(composerSurface.glyph16);
+  switch (modeId ? normalizePermissionModeId(modeId) : modeId) {
     case 'plan':
-      return <Compass {...glyph} strokeWidth={MODE_ICON_STROKE_WIDTH} />;
-    case 'acceptEdits':
-      return <PenLine {...glyph} strokeWidth={MODE_ICON_STROKE_WIDTH} />;
-    case 'dontAsk':
-      return <ShieldOff {...glyph} strokeWidth={MODE_ICON_STROKE_WIDTH} />;
+      return <Compass {...glyph} strokeWidth={MODE_ICON_STROKE_WIDTH} aria-hidden="true" />;
+    case 'accept-edits':
+      return <PenLine {...glyph} strokeWidth={MODE_ICON_STROKE_WIDTH} aria-hidden="true" />;
+    case 'dont-ask':
+      return <ShieldOff {...glyph} strokeWidth={MODE_ICON_STROKE_WIDTH} aria-hidden="true" />;
     case 'read-only':
-      return <Eye {...glyph} strokeWidth={MODE_ICON_STROKE_WIDTH} />;
+      return <Eye {...glyph} strokeWidth={MODE_ICON_STROKE_WIDTH} aria-hidden="true" />;
     default:
-      return <ShieldCheck {...glyph} strokeWidth={MODE_ICON_STROKE_WIDTH} />;
+      return <ShieldCheck {...glyph} strokeWidth={MODE_ICON_STROKE_WIDTH} aria-hidden="true" />;
   }
 };
 
@@ -59,9 +59,13 @@ export function ModeSelector({
   tone,
   disabled = false,
 }: ModeSelectorProps) {
+  const { t } = useTranslation();
   if (options.length === 0) {
     return null;
   }
+  const modeLabel = t('chat.runConfig.modeLabel', 'Mode');
+  const currentModeLabel = options.find((option) => option.value === value)?.label;
+  const triggerTitle = currentModeLabel ? `${modeLabel}: ${currentModeLabel}` : modeLabel;
 
   return (
     <AcpSessionSelect
@@ -70,15 +74,15 @@ export function ModeSelector({
       value={value}
       onChange={onChange}
       options={options}
-      placeholder="Mode"
+      placeholder={modeLabel}
       disabled={disabled || options.length === 0}
       align="start"
       icon={getModeIcon(value)}
       // Icon only (every mode has one): the mode's name is the tooltip. A label
       // such as "Bypass permissions" otherwise took most of the control row.
       iconOnly
-      ariaLabel="Mode"
-      triggerTitle="Mode"
+      ariaLabel={modeLabel}
+      triggerTitle={triggerTitle}
     />
   );
 }
@@ -101,10 +105,11 @@ export function ModelSelector({
   onChange,
   options,
   tone = 'light',
-  placeholder = 'Model',
-  ariaLabel = 'Model',
+  placeholder,
+  ariaLabel,
   disabled = false,
 }: ModelSelectorProps) {
+  const { t } = useTranslation();
   if (options.length === 0) {
     return null;
   }
@@ -115,10 +120,10 @@ export function ModelSelector({
       value={value}
       onChange={onChange}
       options={options}
-      placeholder={placeholder}
+      placeholder={placeholder ?? t('chat.runConfig.modelLabel', 'Model')}
       disabled={disabled || options.length === 0}
       align="start"
-      ariaLabel={ariaLabel}
+      ariaLabel={ariaLabel ?? t('chat.runConfig.modelLabel', 'Model')}
     />
   );
 }
@@ -192,12 +197,12 @@ export function BranchSelector({
   value,
   onChange,
   options,
-  placeholder = 'Branch',
+  placeholder: placeholderProp,
   searchPlaceholder,
   emptyText,
   disabled = false,
   loading = false,
-  loadingText = 'Loading branches...',
+  loadingText: loadingTextProp,
   className,
   xstyle,
   contentClassName,
@@ -210,6 +215,9 @@ export function BranchSelector({
   onReachEnd,
   footer,
 }: BranchSelectorProps) {
+  const { t } = useTranslation();
+  const placeholder = placeholderProp ?? t('chat.mobileNewChat.branchLabel', 'Branch');
+  const loadingText = loadingTextProp ?? t('chat.branchLoading', 'Loading branches...');
   const showTriggerLoading = loading && options.length === 0 && !value;
   return (
     <OptionSelector

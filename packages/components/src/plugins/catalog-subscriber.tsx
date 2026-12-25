@@ -406,9 +406,11 @@ export function PluginCatalogSubscriber() {
     let active = true;
     let timer: ReturnType<typeof setTimeout> | undefined;
     const snapshots = new Map<string, Awaited<ReturnType<typeof readPluginCatalog>>>();
+    const localOnly = new Set<string>();
     const publish = async () => {
       if (!active) return;
       try {
+        owner!.setLocalOnlyMachines([...localOnly]);
         for (const entry of entries) {
           entry.enabled = isBuiltinClientPluginEnabled(runtime.workspaceId, entry.pluginId);
         }
@@ -433,11 +435,25 @@ export function PluginCatalogSubscriber() {
               (entry) => createWorkspacePluginRegistry(entry, reads, owner!)
             );
             if (active) {
+              localOnly.delete(target.machineId);
               snapshots.set(target.machineId, catalog);
               await publish();
             }
           } catch (error) {
-            if (active) console.error('Built-in machine catalog unavailable', error);
+            if (!active) return;
+            if (
+              typeof error === 'object' &&
+              error !== null &&
+              'code' in error &&
+              error.code === 'local_only'
+            ) {
+              const changed =
+                !localOnly.has(target.machineId) || snapshots.delete(target.machineId);
+              localOnly.add(target.machineId);
+              if (changed) await publish();
+              return;
+            }
+            console.error('Built-in machine catalog unavailable', error);
           }
         })
       );

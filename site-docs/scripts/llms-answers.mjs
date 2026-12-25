@@ -38,8 +38,8 @@ export const LLMS_ANSWERS = [
       'Members pick a config per session. The team workspace, session list, and sharing rules stay the same across those runtimes.',
     ].join('\n\n'),
     links: [
-      { title: 'Quick Start', sitePath: '/docs/quickstart' },
-      { title: 'CLI Runtime Types', sitePath: '/docs/cli-runtimes' },
+      { title: 'AI Providers', sitePath: '/docs/ai-providers' },
+      { title: 'ACP Feature Support', sitePath: '/docs/acp-feature-support' },
       { title: 'Team Features', sitePath: '/docs/team' },
     ],
   },
@@ -52,7 +52,43 @@ export const LLMS_ANSWERS = [
     links: [
       { title: 'Share Link vs Live Handoff', sitePath: '/docs/compare/share-link-vs-live-handoff' },
       { title: 'Share a Coding Agent Session', sitePath: '/docs/session-handoff' },
-      { title: 'Copy Conversations', sitePath: '/docs/copy-md' },
+      { title: 'Sessions & Tabs', sitePath: '/docs/session' },
+    ],
+  },
+  {
+    question: 'Can I switch between Claude Code, Codex, and Antigravity mid-task?',
+    answer: [
+      'Yes. You can switch agents mid-session from the composer run-config menu on the same machine. Lody starts a fresh native runtime on the target agent in the same workspace folder with your uncommitted files intact, preserving the thread with bounded context replay.',
+      'This lets you start planning or debugging with one agent and finish implementation or review with another without rebuilding context from scratch.',
+    ].join('\n\n'),
+    links: [
+      { title: 'Sessions & Tabs', sitePath: '/docs/session' },
+      { title: 'ACP Feature Support', sitePath: '/docs/acp-feature-support' },
+      { title: 'Coming from Codex or Claude Code', sitePath: '/docs/from-codex-claude-code' },
+    ],
+  },
+  {
+    question: 'Can I use my existing Codex or Claude Code subscriptions without double-paying?',
+    answer: [
+      'Yes. Lody uses a bring-your-own-account (BYOK) model and charges $0 markup on AI tokens. You connect your existing Claude Code, Codex, Antigravity, or API provider credentials directly on your own machines.',
+      'Lody only charges for collaboration workspace plans (Free forever for personal projects and up to 3 members, or Plus for unlimited conversations and team members).',
+    ].join('\n\n'),
+    links: [
+      { title: 'AI Providers', sitePath: '/docs/ai-providers' },
+      { title: 'Coming from Codex or Claude Code', sitePath: '/docs/from-codex-claude-code' },
+      { title: 'Usage and Quota', sitePath: '/docs/usage-and-quota' },
+    ],
+  },
+  {
+    question: 'Can I control coding agents running on my Mac or Linux machine from my phone?',
+    answer: [
+      'Yes. The native iOS and Android apps connect to your workspace so you can monitor running sessions, receive push notifications (and iOS Live Activities), review live diffs, approve permission prompts, switch agents mid-session, and send follow-up instructions remotely.',
+      'Your code and agent runtimes stay on your Mac, Linux, or Windows machine; your phone stays synchronized in real time via Loro CRDTs.',
+    ].join('\n\n'),
+    links: [
+      { title: 'Mobile App', sitePath: '/docs/mobile' },
+      { title: 'Machines', sitePath: '/docs/machines' },
+      { title: 'Diff Viewer', sitePath: '/docs/diff-viewer' },
     ],
   },
 ];

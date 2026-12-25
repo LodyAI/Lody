@@ -36,8 +36,8 @@
     "test:kek:android": "node scripts/test-kek-android.mjs",
     "test:kek:ios": "node scripts/test-kek-ios.mjs",
     "test:e2ee": "vitest run --config vitest.e2ee.config.ts",
-    "typecheck:e2ee": "tsgo --noEmit -p tsconfig.e2ee.json",
-    "typecheck": "tsgo --noEmit -p tsconfig.app.json && pnpm typecheck:e2ee",
+    "typecheck:e2ee": "tsrs --noEmit --fast -p tsconfig.e2ee.json",
+    "typecheck": "node ../../scripts/run-tsrs-parallel.mjs tsconfig.app.json tsconfig.e2ee.json",
     "format": "oxfmt --threads=1 --config ../../.oxfmtrc.json 'src/**/*.{ts,tsx,mjs}' 'tests/**/*.{ts,mjs}' 'scripts/*.mjs' '*.{ts,mjs,json}'",
     "format:check": "oxfmt --check --threads=1 --config ../../.oxfmtrc.json 'src/**/*.{ts,tsx,mjs}' 'tests/**/*.{ts,mjs}' 'scripts/*.mjs' '*.{ts,mjs,json}'"
   },

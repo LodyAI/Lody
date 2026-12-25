@@ -1,3 +1,4 @@
+import { privateRoom } from '../private-session/route';
 import { Deferred, Effect, Option, Result } from 'effect';
 import type {
   PayloadProtectionOpenInput,
@@ -35,6 +36,15 @@ import {
   sealDocument,
 } from './index';
 import { bytesEqual } from '../foundation/cbor';
+import {
+  checkTarget,
+  checkAuthor,
+  openPrivate,
+  PRIVATE_OVERHEAD,
+  sealPrivate,
+  type PrivateSessionKeyring,
+} from '../private-session/content';
+import { captureDeviceKeySigner } from '../crypto/device-signer';
 
 const STREAMS_AAD_DOMAIN = new TextEncoder().encode('loro-streams-crdt-payload-protection/v2\0');
 const error = (code: string) => new ContentError({ code });
@@ -46,6 +56,10 @@ const STREAMS_MAX_SNAPSHOT_OFFSET_BYTES =
 /** Header3 marks updates; header4 marks Loro/Flock snapshots (Roost rejects snapshots).
  * The authoritative snapshot position lives in the signed content header, never the provider marker. */
 export function makeStreamsUpdateBinding(input: {
+  /** Explicit, local-only protection for a private conversation. Never inferred from a remote frame. */
+  readonly privateSession?: PrivateSessionKeyring;
+  /** Only after a signed, authorized frame names an unknown cut. Never used to seal. */
+  readonly refreshPrivate?: Effect.Effect<unknown, unknown>;
   readonly genesis: Bytes.GenesisHash;
   readonly resource: string;
   readonly model: 'loro' | 'flock' | 'roost';
@@ -68,7 +82,16 @@ export function makeStreamsUpdateBinding(input: {
     const model = input.model;
     if (model !== 'loro' && model !== 'flock' && model !== 'roost')
       return yield* error('invalid-streams-model');
-    const signer = input.signer;
+    const privateSession = input.privateSession;
+    if (privateSession === undefined && privateRoom(resource) !== undefined)
+      return yield* error('missing-private-key');
+    if (privateSession !== undefined)
+      yield* Effect.fromResult(
+        checkTarget(privateSession, keyId(anchor.toBytes()), resource, model)
+      );
+    const signer =
+      privateSession === undefined ? input.signer : captureDeviceKeySigner(input.signer);
+    const extra = privateSession === undefined ? 0 : PRIVATE_OVERHEAD;
     const verified = yield* Effect.serviceOption(VerifiedLedger);
     const allowRetained = (epoch: number) =>
       Option.isSome(verified) && verified.value.canWriteRetainedEpoch
@@ -136,7 +159,7 @@ export function makeStreamsUpdateBinding(input: {
       if (
         value.kind === 'snapshot' &&
         typeof value.continuationOffset === 'string' &&
-        value.continuationOffset.length <= STREAMS_MAX_SNAPSHOT_OFFSET_BYTES
+        value.continuationOffset.length <= STREAMS_MAX_SNAPSHOT_OFFSET_BYTES - extra
       )
         return Result.map(encodeSnapshotContinuationOffset(value.continuationOffset), () => ({
           kind: 'snapshot' as const,
@@ -168,7 +191,10 @@ export function makeStreamsUpdateBinding(input: {
       number: number,
       kind: 'update_batch' | 'snapshot',
       owned: Bytes.EpochKey,
-      use: (key: import('./document-key').DocumentKey) => Effect.Effect<A, E, R>
+      use: (
+        key: import('./document-key').DocumentKey,
+        workspaceKey: Bytes.EpochKey
+      ) => Effect.Effect<A, E, R>
     ) =>
       Effect.scoped(
         Effect.gen(function* () {
@@ -177,14 +203,17 @@ export function makeStreamsUpdateBinding(input: {
           const commitment = yield* Effect.fromResult(commitEpochKey(anchor, number, owned));
           if (!packet.commitment.equals(commitment)) return yield* error('commitment-mismatch');
           const key = yield* scopedDocumentKey(scope(number, kind), owned);
-          return yield* use(key);
+          return yield* use(key, owned);
         })
       );
     const withKey = <A, E, R>(
       view: LedgerView,
       number: number,
       kind: 'update_batch' | 'snapshot',
-      use: (key: import('./document-key').DocumentKey) => Effect.Effect<A, E, R>
+      use: (
+        key: import('./document-key').DocumentKey,
+        workspaceKey: Bytes.EpochKey
+      ) => Effect.Effect<A, E, R>
     ) =>
       Effect.acquireUseRelease(
         readKey(number).pipe(Effect.mapError(() => error('missing-read-key'))),
@@ -208,7 +237,11 @@ export function makeStreamsUpdateBinding(input: {
     const withWriteKey = <A, E, R>(
       view: LedgerView,
       kind: 'update_batch' | 'snapshot',
-      use: (epoch: number, key: import('./document-key').DocumentKey) => Effect.Effect<A, E, R>
+      use: (
+        epoch: number,
+        key: import('./document-key').DocumentKey,
+        workspaceKey: Bytes.EpochKey
+      ) => Effect.Effect<A, E, R>
     ) =>
       Effect.acquireUseRelease(
         selectWriteKey(view),
@@ -217,7 +250,7 @@ export function makeStreamsUpdateBinding(input: {
             const current = view.inspectState().epoch.number;
             if (writeEpoch !== 'current' || selected.epoch === current)
               return yield* useKey(view, selected.epoch, kind, selected.owned, (key) =>
-                use(selected.epoch, key)
+                use(selected.epoch, key, selected.owned)
               );
             // Installation while an older key was opening must win before encryption.
             return yield* Effect.acquireUseRelease(
@@ -226,13 +259,13 @@ export function makeStreamsUpdateBinding(input: {
                 Effect.gen(function* () {
                   if (Result.isSuccess(result))
                     return yield* useKey(view, current, kind, result.success, (key) =>
-                      use(current, key)
+                      use(current, key, result.success)
                     );
                   if (!missing(result.failure)) return yield* error('missing-read-key');
                   if (!(yield* allowRetained(selected.epoch)))
                     return yield* error('key-update-required');
                   const output = yield* useKey(view, selected.epoch, kind, selected.owned, (key) =>
-                    use(selected.epoch, key)
+                    use(selected.epoch, key, selected.owned)
                   );
                   if (!(yield* allowRetained(selected.epoch)))
                     return yield* error('key-update-required');
@@ -246,7 +279,7 @@ export function makeStreamsUpdateBinding(input: {
           }),
         (selected) => Effect.sync(() => disposeEpochKey(selected.owned))
       );
-    const openAuthenticated = (request: PayloadProtectionOpenInput) =>
+    const openOnce = (request: PayloadProtectionOpenInput) =>
       lease(
         Effect.gen(function* () {
           const selected = yield* Effect.fromResult(context(request.context));
@@ -266,7 +299,11 @@ export function makeStreamsUpdateBinding(input: {
           const frameScope = scope(metadata.epoch, selected.kind);
           // Untrusted epoch metadata cannot trigger key lookup until fixed historical authentication succeeds.
           const authenticated = yield* authenticateDocument(view, frameScope, frame, binding);
-          return yield* withKey(view, metadata.epoch, selected.kind, (key) =>
+          if (privateSession !== undefined)
+            yield* Effect.fromResult(
+              checkAuthor(privateSession, view, authenticated.author.deviceId.toBytes())
+            );
+          return yield* withKey(view, metadata.epoch, selected.kind, (key, workspaceKey) =>
             Effect.gen(function* () {
               const opened = yield* Effect.fromResult(
                 openAuthenticatedDocument(authenticated, key)
@@ -288,13 +325,31 @@ export function makeStreamsUpdateBinding(input: {
                         error('unauthorized')
                       )
                     );
-                    return { plaintext: new Uint8Array(plaintext), author: authenticated.author };
+                    const body =
+                      privateSession === undefined
+                        ? new Uint8Array(plaintext)
+                        : yield* Effect.fromResult(
+                            openPrivate(privateSession, workspaceKey, frameScope, plaintext)
+                          );
+                    return { plaintext: body, author: authenticated.author };
                   }),
                 (plaintext) => Effect.sync(() => plaintext.fill(0))
               );
             })
           );
         })
+      );
+    const refresh =
+      input.privateSession && input.refreshPrivate
+        ? yield* Effect.cachedWithTTL(input.refreshPrivate.pipe(Effect.ignore), '1 second')
+        : undefined;
+    const openAuthenticated = (request: PayloadProtectionOpenInput) =>
+      openOnce(request).pipe(
+        Effect.catchIf(
+          (cause) =>
+            cause instanceof ContentError && cause.code === 'missing-private-key' && !!refresh,
+          () => Effect.andThen(refresh!, () => openOnce(request))
+        )
       );
     return Object.freeze({
       maxSealOverheadBytes: STREAMS_MAX_SEAL_OVERHEAD_BYTES,
@@ -304,7 +359,7 @@ export function makeStreamsUpdateBinding(input: {
             const selected = yield* Effect.fromResult(context(request.context));
             if (
               !(request.plaintext instanceof Uint8Array) ||
-              request.plaintext.byteLength > MAX_CONTENT_BYTES
+              request.plaintext.byteLength > MAX_CONTENT_BYTES - extra
             )
               return yield* error('content-too-large');
             const header = selected.header;
@@ -319,18 +374,37 @@ export function makeStreamsUpdateBinding(input: {
               (plaintext) =>
                 Effect.gen(function* () {
                   const view = yield* ledger();
-                  const sealed = yield* withWriteKey(view, selected.kind, (epoch, key) =>
-                    sealDocument({
-                      scope: scope(epoch, selected.kind),
-                      documentKey: key,
-                      signer,
-                      ledger,
-                      plaintext,
-                      additionalData: binding,
-                      ...(selected.kind === 'snapshot'
-                        ? { continuationOffset: selected.continuationOffset }
-                        : {}),
-                    })
+                  if (privateSession !== undefined)
+                    yield* Effect.fromResult(checkAuthor(privateSession, view, signer.deviceId));
+                  const sealed = yield* withWriteKey(
+                    view,
+                    selected.kind,
+                    (epoch, key, workspaceKey) => {
+                      const sign = (body: Uint8Array) =>
+                        sealDocument({
+                          scope: scope(epoch, selected.kind),
+                          documentKey: key,
+                          signer,
+                          ledger,
+                          plaintext: body,
+                          additionalData: binding,
+                          ...(selected.kind === 'snapshot'
+                            ? { continuationOffset: selected.continuationOffset }
+                            : {}),
+                        });
+                      if (privateSession === undefined) return sign(plaintext);
+                      return Effect.flatMap(
+                        Effect.fromResult(
+                          sealPrivate(
+                            privateSession,
+                            workspaceKey,
+                            scope(epoch, selected.kind),
+                            plaintext
+                          )
+                        ),
+                        sign
+                      );
+                    }
                   );
                   yield* guard();
                   return { header, sealed } satisfies PayloadProtectionSealResult;

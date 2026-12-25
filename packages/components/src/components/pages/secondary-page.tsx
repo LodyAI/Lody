@@ -74,7 +74,7 @@ const styles = stylex.create({
   main: {
     flexGrow: 1,
     display: 'flex',
-    alignItems: 'center',
+    alignItems: 'flex-start',
     justifyContent: 'center',
   },
   column: {
@@ -83,8 +83,10 @@ const styles = stylex.create({
     gap: space[8],
     width: '100%',
     maxWidth: 360,
-    // Optically centred: a little above the middle of the window.
-    paddingBottom: '8vh',
+    // Fixed optical top anchor so the tiles and heading stay put when state
+    // transitions add or remove wells, forms, actions, or notes.
+    paddingTop: 'clamp(24px, 26dvh, 280px)',
+    paddingBottom: space[8],
   },
   mark: {
     display: 'flex',

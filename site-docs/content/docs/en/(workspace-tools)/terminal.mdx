@@ -1,0 +1,55 @@
+---
+title: Embedded Terminal
+description: Open up to 8 interactive terminal tabs inside local Lody desktop sessions with automatic worktree working directories, VS Code theme synchronization, and custom fonts.
+---
+
+# Embedded Terminal
+
+The Lody desktop app includes a built-in interactive terminal for local sessions. Each terminal opens directly in the session's working directory so you can run tests, inspect Git status, or invoke local tooling without leaving Lody.
+
+## Availability
+
+The embedded terminal is available for:
+
+- **Desktop App** (Electron)
+- **Local sessions** owned by the current computer (active or inactive, as long as the workspace directory exists and the session is not archived or deleted)
+
+Remote sessions, the web app, and mobile clients do not expose an embedded terminal.
+
+## Open and manage terminal tabs
+
+<SessionActionSpotlightPreview locale="en" target="terminal" />
+
+Click the **bottom terminal panel toggle icon** in the top-right corner of the session bar, or press `` Ctrl+` `` or `Cmd/Ctrl+J`, to open or hide the bottom terminal dock below the conversation.
+
+You can run up to **8 terminal tabs** per session:
+
+- Click `+` in the terminal tab strip to open another shell tab.
+- While the terminal is focused, press `Alt+N` to open a new terminal tab (when focus is outside the terminal, `Alt+N` opens a new session tab instead).
+- Close any individual tab to terminate its shell process.
+- Drag the panel divider to adjust height.
+
+## Working directory & daemon lifecycle
+
+- **Session-scoped working directory:** Lody resolves the working directory directly from the session — the isolated Git worktree for repository sessions, or the project folder for local projects.
+- **Owned by the local daemon:** Shell processes are owned by Lody's background daemon, so terminals stay alive when you switch sessions or reload the interface.
+- **Cleanup:** Terminal processes close when the session is archived or deleted, or when the local daemon stops. Scrollback history is not persisted across daemon restarts.
+
+## Theme sync & typography
+
+- **Color theme synchronization:** The terminal automatically tracks Lody's light/dark mode as well as bundled and custom **VS Code color themes**, including ANSI palette colors.
+- **Font family & font size:** On desktop, open **Settings → Preferences → Advanced** to customize the embedded terminal's **font family** and **font size** independently of the main interface font. Select **Default** to return to Lody's built-in font stack.
+
+## Next
+
+<Cards>
+  <Card href="/docs/keyboard-shortcuts" title="Keyboard Shortcuts">
+    See all terminal, session, and global desktop shortcuts in one searchable reference.
+  </Card>
+  <Card href="/docs/file-list" title="Files & Live Editor">
+    Browse the worktree, preview files, edit live, or open the folder in an external editor.
+  </Card>
+  <Card href="/docs/worktrees" title="Worktrees">
+    Learn how Lody isolates each Git session in its own checkout and runs setup/cleanup scripts.
+  </Card>
+</Cards>

@@ -1,6 +1,13 @@
 import { useSessionSharing } from '@/hooks/use-session-sharing';
 import { useWorkspaceMembers } from '@/hooks/use-workspace-members';
-import { useCallback, useEffect, useMemo, type ComponentProps, type ReactNode } from 'react';
+import {
+  useCallback,
+  useEffect,
+  useMemo,
+  useState,
+  type ComponentProps,
+  type ReactNode,
+} from 'react';
 import { useAtomValue, useSetAtom, useStore } from 'jotai';
 import { userAtom } from '@/atoms';
 import { useSessionAccess } from '@/hooks/use-session-access';
@@ -18,17 +25,28 @@ import { useTranslation } from 'react-i18next';
 import * as stylex from '@stylexjs/stylex';
 import { ArrowLeft, AtSign, Eye, Layers } from 'lucide-react';
 import { Button } from '@lody/ui/button';
+import { Dialog } from '@/ui/dialog';
 import { Menu } from '@lody/ui/menu';
+import { useSessionActions } from '@/hooks/use-session-actions';
+import {
+  isSessionDeleteDeniedError,
+  useCanPermanentlyDeleteSession,
+} from '@/hooks/use-session-delete-guard';
+import { ScrollArea } from '@lody/ui/scroll-area';
 import { colors } from '@lody/ui/tokens/colors.stylex';
 import { space, text } from '@lody/ui/tokens/scales.stylex';
 import {
   buildConversationMarkdown,
+  buildPinnedSectionLayout,
   getSessionRoomId,
+  normalizePinSection,
+  planNewPinSectionOrderKey,
+  planPinnedSessionMove,
   resolveProjectGitHubRepo,
   resolveSessionEffectiveUnreadAt,
   resolveSessionHistoryBackendKind,
-  resolveSessionPullRequests,
   type MachineId,
+  type PinSection,
   type RoostHistorySyncState,
   type SessionId,
   type SessionMeta,
@@ -38,17 +56,33 @@ import { buildSessionLink } from '@lody/shared/session-link';
 import { activeWorkspaceRuntimeAtom } from '@/atoms/runtime';
 import {
   archivedChildSessionsAtomFamily,
+  archivedSideSessionsAtomFamily,
   childSessionsAtomFamily,
   sessionMetaAtomFamily,
+  sessionMetaCacheAtom,
+  sideSessionsAtomFamily,
 } from '@/atoms/doc-meta';
+import { pinSectionsHiddenAtom } from '@/atoms/sidebar-state';
+import { useOptionalWorkspacePinSections } from '@/hooks/use-pin-section-actions';
+import { useSessionFollowsParent } from '@/hooks/use-session-follows-parent';
+import { useStatusViewWritable } from '@/hooks/use-status-view-writable';
+import { writeWorkspacePinSection } from '@/lib/workspace-catalog-write';
+import {
+  PinSectionNameDialog,
+  resolveSessionPinSectionId,
+  type PinSectionNameDialogTarget,
+  type SidebarPinSectionMenu,
+} from '../pin-section-menu';
+import { pinSectionKey } from '../pinned-rows-dnd';
+import { sessionLiveStatusAtomFamily } from '@/atoms/presence';
 import { useSessionDoc } from '@/hooks/use-session-doc';
-import { useConversationVersion } from '@/hooks/use-conversation-view';
+import { useConversationTail, useConversationVersion } from '@/hooks/use-conversation-view';
 import { usePlaintextCopy } from '@/hooks/use-plaintext-copy';
 import { useWorkspaceFeature } from '@/hooks/use-workspace-feature';
 import { readConversationCopySource } from '@/lib/conversation-copy-source';
 import { describeCopiedConversation } from '@/lib/describe-copied-conversation';
 import { buildAppSessionUrl } from '@/lib/session-app-url';
-import { getPullRequestNumber } from '@/lib/session-github-state';
+import { getPullRequestNumber, getSessionGitHubState } from '@/lib/session-github-state';
 import { formatExplicitSessionTabSearch, isSessionTabClosed } from '@/lib/session-tab-url';
 import { openExternalUrl } from '@/lib/native-browser';
 import { toast } from '@/lib/toast';
@@ -71,6 +105,13 @@ import {
 } from '@/components/chat/composer-surface';
 import { ConversationColumn } from '@/components/shared/conversation-column';
 import { SidebarHistoryControls } from '../sidebar-history-controls';
+import { AskUserQuestionCard } from './ask-user-question-card';
+import {
+  findPendingAskUserQuestions,
+  isSessionAwaitingPendingQuestions,
+  RequestQueueStrip,
+  usePendingRequestQueue,
+} from './pending-permission-queue';
 import { SessionHeaderMenu } from './session-chat-interface';
 import { SessionInfoBar } from './session-info-bar';
 import { SessionTabBar } from './session-tab-bar';
@@ -167,6 +208,15 @@ const styles = stylex.create({
   },
   readonlyComposerIcon: { width: 15, height: 15, flexShrink: 0, color: colors.secondaryLabel },
   buttonGlyph: { width: 14, height: 14, flexShrink: 0 },
+  pendingQuestionScroll: {
+    flexShrink: 0,
+    marginInline: space[3],
+    marginBottom: space[2],
+    maxHeight: 'min(50dvh, 420px)',
+  },
+  pendingQuestionViewport: {
+    overscrollBehavior: 'contain',
+  },
 });
 
 const attachments = {
@@ -179,6 +229,43 @@ const attachments = {
   ) => <WorkspaceSessionFileGroup files={files} sessionId={sessionId} />,
 };
 
+function ReadonlyPendingAskUserQuestions({
+  sessionId,
+  history,
+}: {
+  sessionId: SessionId;
+  history: NonNullable<ComponentProps<typeof SessionChatStream>['view']>;
+}) {
+  // Mounted only while awaiting user input so idle read-only sessions hold no
+  // tail hydration lease and scan nothing.
+  const { availableTurns } = useConversationTail(history, { extendToLastUserTurn: true });
+  const pendingQuestions = useMemo(
+    () => findPendingAskUserQuestions(availableTurns),
+    [availableTurns]
+  );
+  const { current, position } = usePendingRequestQueue(
+    pendingQuestions,
+    (entry) => entry.permission.requestId
+  );
+  if (!current) return null;
+
+  return (
+    <ScrollArea
+      className={stylex.props(styles.pendingQuestionScroll).className}
+      viewportClassName={stylex.props(styles.pendingQuestionViewport).className}
+    >
+      <ConversationColumn>
+        <RequestQueueStrip position={position} />
+        <AskUserQuestionCard
+          key={`${sessionId}:${current.permission.requestId}`}
+          meta={current.askQuestionMeta}
+          mode={{ kind: 'readonly_pending' }}
+        />
+      </ConversationColumn>
+    </ScrollArea>
+  );
+}
+
 /** Existing document/attachment readers only; no composer, machine catalogs or RPC hooks. */
 export function SessionHistoryView({
   sessionId,
@@ -190,6 +277,7 @@ export function SessionHistoryView({
   childSessions,
   closedConversations,
   history,
+  awaitingUser = false,
   ready,
   onCopy,
   onCopyUrl,
@@ -208,7 +296,10 @@ export function SessionHistoryView({
   onReference,
   onTogglePin,
   pinned = false,
+  pinSectionMenu,
+  pinSectionTargetId,
   onMarkUnread,
+  onDelete,
   sharing,
 }: {
   sessionId: SessionId;
@@ -220,6 +311,7 @@ export function SessionHistoryView({
   childSessions?: readonly SessionMeta[];
   closedConversations?: readonly SessionMeta[];
   history: ComponentProps<typeof SessionChatStream>['view'];
+  awaitingUser?: boolean;
   ready: boolean;
   onCopy?: () => void;
   onCopyUrl?: () => void;
@@ -238,7 +330,10 @@ export function SessionHistoryView({
   onReference?: () => void;
   onTogglePin?: () => void;
   pinned?: boolean;
+  pinSectionMenu?: SidebarPinSectionMenu;
+  pinSectionTargetId?: string;
   onMarkUnread?: () => void;
+  onDelete?: () => void;
   sharing?: SessionSharingState;
 }) {
   const { t } = useTranslation();
@@ -273,6 +368,18 @@ export function SessionHistoryView({
     [closedConversations]
   );
   const headerSession = activeSession ?? resolvedParentSession;
+  // A newer cut may be unavailable after unsharing. Describe what is visible
+  // without inferring revocation from a failed sync or changing its retry state.
+  const showingRetainedHistory =
+    sessionId.startsWith('ps1_') &&
+    ready &&
+    !!history?.turnCount &&
+    !requiresMachine &&
+    !historyOpenFailed &&
+    historySync?.source === 'streams' &&
+    historySync.phase === 'retrying' &&
+    historySync.httpStatus === undefined &&
+    !historySync.newerVersionPending;
 
   const workspaceArchived = resolvedParentSession.isArchived === true;
   const allClosed =
@@ -333,10 +440,12 @@ export function SessionHistoryView({
     return list;
   }, [resolvedParentSession, resolvedChildSessions, resolvedClosedConversations]);
 
-  const latestPr = useMemo(
-    () => resolveSessionPullRequests(headerSession).at(-1) ?? null,
+  const { latestPrView, latestPr } = useMemo(
+    () => getSessionGitHubState(headerSession),
     [headerSession]
   );
+  const infoBarPr =
+    latestPr && latestPrView ? { ...latestPr, status: latestPrView.displayStatus } : latestPr;
   const infoBarProjectName = useMemo(
     () =>
       resolveProjectGitHubRepo(headerSession.project) ??
@@ -366,7 +475,10 @@ export function SessionHistoryView({
         sharing={sharing}
         pinned={pinned}
         onTogglePin={onTogglePin}
+        pinSectionMenu={pinSectionMenu}
+        pinSectionTargetId={pinSectionTargetId}
         onMarkUnread={onMarkUnread}
+        onDelete={onDelete}
         onCopyConversationHistory={onCopy && ready ? onCopy : undefined}
         onCopyUrl={onCopyUrl}
         onCopyDeepLink={onCopyDeepLink}
@@ -375,7 +487,7 @@ export function SessionHistoryView({
             ? {
                 url: latestPr.url,
                 number: getPullRequestNumber(latestPr) ?? null,
-                status: latestPr.status,
+                status: latestPrView?.displayStatus ?? latestPr.status,
                 onOpen: () => {
                   void openExternalUrl(latestPr.url);
                 },
@@ -497,15 +609,18 @@ export function SessionHistoryView({
           />
         </SessionReadonlyContext.Provider>
       )}
+      {!requiresMachine && !historyOpenFailed && awaitingUser && history ? (
+        <ReadonlyPendingAskUserQuestions key={sessionId} sessionId={sessionId} history={history} />
+      ) : null}
       <SessionInfoBar
         status={null}
         machine={infoBarMachine}
         compactMachineInfo={nativeApp || Boolean(onBack)}
         projectName={infoBarProjectName}
         branch={nativeApp || Boolean(onBack) ? null : infoBarBranch}
-        pr={latestPr}
+        pr={infoBarPr}
         onOpenPr={latestPr?.url ? () => void openExternalUrl(latestPr.url) : undefined}
-        historySync={historySync}
+        historySync={showingRetainedHistory ? undefined : historySync}
         protectFromEdgeBackZone={nativeApp}
       />
       <footer
@@ -524,7 +639,12 @@ export function SessionHistoryView({
             <div {...stylex.props(styles.readonlyComposerBody)}>
               <Eye {...stylex.props(styles.readonlyComposerIcon)} aria-hidden="true" />
               <p role="status" {...stylex.props(styles.readonlyComposerText)}>
-                {t('sessions.access.readonlyComposer', 'This conversation is read-only')}
+                {showingRetainedHistory
+                  ? t(
+                      'sessions.access.retainedHistory',
+                      'This conversation is read-only. Only previously synced messages are shown.'
+                    )
+                  : t('sessions.access.readonlyComposer', 'This conversation is read-only')}
               </p>
             </div>
             {onReference ? (
@@ -580,6 +700,8 @@ export function SessionHistoryReader({
   const meta = useAtomValue(sessionMetaAtomFamily(getSessionRoomId(sessionId)));
   const rawChildren = useAtomValue(childSessionsAtomFamily(rootSessionId));
   const rawArchivedChildren = useAtomValue(archivedChildSessionsAtomFamily(rootSessionId));
+  const rawSideSessions = useAtomValue(sideSessionsAtomFamily(rootSessionId));
+  const rawArchivedSideSessions = useAtomValue(archivedSideSessionsAtomFamily(rootSessionId));
   const containedChildren = useMemo(
     () => rawChildren.filter((child) => isContainedSession(child, rootMeta)),
     [rawChildren, rootMeta]
@@ -588,28 +710,63 @@ export function SessionHistoryReader({
     () => rawArchivedChildren.filter((child) => isContainedSession(child, rootMeta)),
     [rawArchivedChildren, rootMeta]
   );
+  const containedSideSessions = useMemo(
+    () => rawSideSessions.filter((child) => isContainedSession(child, rootMeta)),
+    [rawSideSessions, rootMeta]
+  );
+  const containedArchivedSideSessions = useMemo(
+    () => rawArchivedSideSessions.filter((child) => isContainedSession(child, rootMeta)),
+    [rawArchivedSideSessions, rootMeta]
+  );
   const isWorkspaceArchived = rootMeta?.isArchived === true;
+  const workspaceSideSessions = useMemo(
+    () =>
+      isWorkspaceArchived
+        ? [...containedSideSessions, ...containedArchivedSideSessions].sort((left, right) =>
+            left.createdAt < right.createdAt ? -1 : left.createdAt > right.createdAt ? 1 : 0
+          )
+        : containedSideSessions,
+    [isWorkspaceArchived, containedSideSessions, containedArchivedSideSessions]
+  );
   const tabChildSessions = useMemo(
     () =>
       isWorkspaceArchived
-        ? [...containedChildren, ...containedArchivedChildren].sort((left, right) =>
+        ? [
+            ...containedChildren,
+            ...containedArchivedChildren,
+            ...workspaceSideSessions,
+          ].sort((left, right) =>
             left.createdAt < right.createdAt ? -1 : left.createdAt > right.createdAt ? 1 : 0
           )
         : containedChildren,
-    [isWorkspaceArchived, containedChildren, containedArchivedChildren]
+    [isWorkspaceArchived, containedChildren, containedArchivedChildren, workspaceSideSessions]
   );
   const closedConversations = useMemo(() => {
-    const all = [
+    const mainAndTopTabs = [
       ...(rootMeta ? [rootMeta] : []),
       ...containedChildren,
       ...containedArchivedChildren,
     ];
+    const all = [...mainAndTopTabs, ...workspaceSideSessions];
     const closed = all.filter((item) => isSessionTabClosed(item, isWorkspaceArchived));
-    if (isWorkspaceArchived && rootMeta && closed.length === all.length) {
+    const closedMainAndTopTabs = mainAndTopTabs.filter((item) =>
+      isSessionTabClosed(item, isWorkspaceArchived)
+    );
+    if (
+      isWorkspaceArchived &&
+      rootMeta &&
+      closedMainAndTopTabs.length === mainAndTopTabs.length
+    ) {
       return closed.filter((item) => item.id !== rootMeta.id);
     }
     return closed;
-  }, [rootMeta, containedChildren, containedArchivedChildren, isWorkspaceArchived]);
+  }, [
+    rootMeta,
+    containedChildren,
+    containedArchivedChildren,
+    workspaceSideSessions,
+    isWorkspaceArchived,
+  ]);
 
   const backend = meta ? resolveSessionHistoryBackendKind(meta) : null;
   const onlineStatus = useMachineOnlineStatus(meta?.machineId);
@@ -621,13 +778,20 @@ export function SessionHistoryReader({
     backend === 'roost' && onlineStatus === 'offline' && !canReadThroughStreams;
   const { history, historySync, ready, synced, loadError } = useSessionDoc(sessionId, {
     enabled: !!backend && !machineUnavailable,
+    // A private reader gets the Roost history key only. Never join the owner's control room.
+    syncEnabled: !sessionId.startsWith('ps1_') && !!backend && !machineUnavailable,
   });
   const ownedHistory = runtime?.peekSessionStore?.(sessionId)?.history === history ? history : null;
   const historyReady =
     ready && ownedHistory !== null && (backend === 'roost' || ownedHistory.turnCount > 0 || synced);
   useConversationVersion(ownedHistory);
+  const liveSessionStatus = useAtomValue(sessionLiveStatusAtomFamily(sessionId));
+  const awaitingUser = isSessionAwaitingPendingQuestions(
+    liveSessionStatus,
+    meta?.awaitingUserSince
+  );
   const exportAllowed = useWorkspaceFeature('export');
-  const { run, confirmation } = usePlaintextCopy(runtime, sessionId, exportAllowed);
+  const { run } = usePlaintextCopy(runtime, sessionId, exportAllowed);
   useEffect(() => {
     if (historyReady) onMobilePresented?.(rootSessionId);
   }, [onMobilePresented, historyReady, rootSessionId]);
@@ -727,6 +891,111 @@ export function SessionHistoryReader({
     }
   };
 
+  const statusViewWritable = useStatusViewWritable();
+  const canPrefer = Boolean(sessionAccess.port || (!!accountId && rootMeta?.userId === accountId));
+  const followsParent = useSessionFollowsParent(rootSessionId);
+  const canMoveToSection = Boolean(
+    rootMeta &&
+    !followsParent &&
+    !rootMeta.isArchived &&
+    rootMeta.settledAt == null &&
+    rootMeta.snoozedUntil == null &&
+    statusViewWritable &&
+    canPrefer &&
+    typeof runtime?.repo?.openFlockDoc === 'function'
+  );
+  const pinSections = useOptionalWorkspacePinSections(canMoveToSection);
+  const [createPinSectionTarget, setCreatePinSectionTarget] =
+    useState<PinSectionNameDialogTarget | null>(null);
+
+  const moveToSection = useCallback(
+    async (sectionId: string | null, sectionsOverride?: readonly PinSection[]) => {
+      if (!runtime) return;
+      const entry = await runtime.repo.getDocMeta(getSessionRoomId(rootSessionId));
+      if (!entry || store.get(activeWorkspaceRuntimeAtom) !== runtime) return;
+      const source = { ...(entry.meta as SessionMeta), id: rootSessionId };
+      if (source.isArchived || source.settledAt != null || source.snoozedUntil != null) return;
+      const assigned = !!accountId && source.userId === accountId;
+      const view = !assigned
+        ? await sessionAccess.port?.read(runtime.workspaceId, source.machineId)
+        : undefined;
+      const current = await runtime.repo.getDocMeta(getSessionRoomId(rootSessionId));
+      if (
+        !current ||
+        current.meta.machineId !== source.machineId ||
+        current.meta.parentSessionId !== source.parentSessionId
+      )
+        return;
+      if (
+        store.get(activeWorkspaceRuntimeAtom) !== runtime ||
+        (!(!!accountId && current.meta.userId === accountId) &&
+          !(
+            view &&
+            isSessionReadShared(source, new Map([[view.machineId, view]]), undefined, accountId)
+          ))
+      )
+        return;
+      const sections = sectionsOverride ?? pinSections;
+      const pinnedPlacements = Object.values(store.get(sessionMetaCacheAtom))
+        .filter(
+          (item) => item.isArchived !== true && !item.parentSessionId && item.isPinned === true
+        )
+        .map((item) => ({
+          id: item.id,
+          pinSectionId: item.pinSectionId ?? null,
+          orderKey: item.orderKey ?? null,
+          recency:
+            typeof item.lastMessageAt === 'number' && Number.isFinite(item.lastMessageAt)
+              ? item.lastMessageAt
+              : Date.parse(item.createdAt ?? '') || 0,
+        }));
+      const layout = buildPinnedSectionLayout(
+        pinnedPlacements,
+        sections,
+        (placement) => placement,
+        { sectionsLoaded: true }
+      );
+      const writes = planPinnedSessionMove(layout, {
+        sessionId: rootSessionId,
+        toSectionId: sectionId,
+        toIndex: 0,
+      });
+      const targetWrite = writes.find((write) => write.sessionId === rootSessionId);
+      if (!targetWrite) return;
+      const key = pinSectionKey(sectionId);
+      const hidden = store.get(pinSectionsHiddenAtom);
+      if (hidden[key]) {
+        const { [key]: _removed, ...rest } = hidden;
+        store.set(pinSectionsHiddenAtom, rest);
+      }
+      await runtime.writer.upsertDocMeta(getSessionRoomId(rootSessionId), {
+        isPinned: true,
+        pinSectionId: sectionId ?? undefined,
+        orderKey: targetWrite.orderKey,
+      });
+    },
+    [accountId, pinSections, rootSessionId, runtime, sessionAccess.port, store]
+  );
+
+  const pinSectionMenu = useMemo<SidebarPinSectionMenu | undefined>(() => {
+    if (!canMoveToSection || !rootMeta) return undefined;
+    return {
+      sections: [
+        { id: null, name: t('sidebar.pinned', 'Pinned') },
+        ...pinSections.map((section) => ({ id: section.id, name: section.name })),
+      ],
+      currentSectionId: resolveSessionPinSectionId(rootMeta, pinSections),
+      onMove: (_itemId, sectionId) => {
+        void moveToSection(sectionId).catch(() => toast.error(t('sessions.access.failed')));
+      },
+      onCreate: (itemId) => setCreatePinSectionTarget({ kind: 'create', moveItemId: itemId }),
+      labels: {
+        moveToSection: t('sidebar.pinSections.moveToSection', 'Move to Section'),
+        newSection: t('sidebar.pinSections.newSection', 'New Section…'),
+      },
+    };
+  }, [canMoveToSection, moveToSection, pinSections, rootMeta, t]);
+
   const reference = async () => {
     if (!runtime || !rootMeta) return;
     try {
@@ -796,6 +1065,31 @@ export function SessionHistoryReader({
     !onMobileBack && isLeftSidebarHidden ? (
       <SidebarHistoryControls onToggleSidebar={() => showNavigationSidebar()} />
     ) : undefined;
+  const canDeleteSession = useCanPermanentlyDeleteSession();
+  const { deleteArchivedSession } = useSessionActions();
+  const [deleteConfirmOpen, setDeleteConfirmOpen] = useState(false);
+  const canAdminDeleteArchived = Boolean(
+    rootMeta?.isArchived && canDeleteSession(rootMeta, null, { hasMachineAccess: false })
+  );
+  const handleConfirmDeleteArchived = useCallback(async () => {
+    if (!rootMeta) return;
+    setDeleteConfirmOpen(false);
+    try {
+      await deleteArchivedSession(rootMeta.id);
+    } catch (error) {
+      console.error('Failed to permanently delete session', error);
+      toast.error(isSessionDeleteDeniedError(error) ? error.message : t('archive.deleteFailed'));
+      return;
+    }
+    if (onMobileBack) {
+      onMobileBack();
+    } else if (runtime?.workspaceSlug) {
+      void router.navigate({
+        to: '/$workspaceName/archive',
+        params: { workspaceName: runtime.workspaceSlug },
+      });
+    }
+  }, [deleteArchivedSession, onMobileBack, rootMeta, router, runtime?.workspaceSlug, t]);
 
   return (
     <>
@@ -811,12 +1105,14 @@ export function SessionHistoryReader({
           void reference();
         }}
         onTogglePin={
-          sessionAccess.port || (!!accountId && rootMeta?.userId === accountId)
+          !followsParent && (sessionAccess.port || (!!accountId && rootMeta?.userId === accountId))
             ? () => {
                 void preference('pin');
               }
             : undefined
         }
+        pinSectionMenu={pinSectionMenu}
+        pinSectionTargetId={rootSessionId}
         onMarkUnread={
           sessionAccess.port || (!!accountId && rootMeta?.userId === accountId)
             ? () => {
@@ -824,12 +1120,14 @@ export function SessionHistoryReader({
               }
             : undefined
         }
+        onDelete={canAdminDeleteArchived ? () => setDeleteConfirmOpen(true) : undefined}
         title={meta?.title || t('sessions.untitled')}
         parentSession={rootMeta}
         activeSession={meta}
         childSessions={tabChildSessions}
         closedConversations={closedConversations}
         history={ownedHistory}
+        awaitingUser={awaitingUser}
         historySync={ownedHistory ? historySync : undefined}
         ready={historyReady}
         onCopy={exportAllowed && historyReady && ownedHistory?.turnCount ? copy : undefined}
@@ -864,7 +1162,56 @@ export function SessionHistoryReader({
             });
         }}
       />
-      {confirmation}
+      {canMoveToSection ? (
+        <PinSectionNameDialog
+          target={createPinSectionTarget}
+          onClose={() => setCreatePinSectionTarget(null)}
+          onSubmit={async (name) => {
+            if (!runtime) return;
+            const section = normalizePinSection({
+              id: crypto.randomUUID(),
+              name,
+              orderKey: planNewPinSectionOrderKey(pinSections),
+            });
+            if (!section) return;
+            await writeWorkspacePinSection(runtime, section);
+            await moveToSection(section.id, [...pinSections, section]);
+          }}
+        />
+      ) : null}
+      {canAdminDeleteArchived ? (
+        <Dialog.Root open={deleteConfirmOpen} onOpenChange={setDeleteConfirmOpen}>
+          <Dialog.Content>
+            <Dialog.Header>
+              <Dialog.Title>{t('archive.deleteConfirm.title', 'Delete permanently?')}</Dialog.Title>
+              <Dialog.Description>
+                {rootMeta?.repoFullName
+                  ? t(
+                      'archive.deleteConfirm.description.codeSession',
+                      'This conversation will disappear from all devices and cannot be restored, and the worktree directory on the computer it ran on will be removed. Images in it are not removed.'
+                    )
+                  : t(
+                      'archive.deleteConfirm.description.chatSession',
+                      'This conversation will disappear from all devices and cannot be restored. Images in it are not removed.'
+                    )}
+              </Dialog.Description>
+            </Dialog.Header>
+            <Dialog.Footer>
+              <Button variant="secondary" onClick={() => setDeleteConfirmOpen(false)}>
+                {t('common.cancel', 'Cancel')}
+              </Button>
+              <Button
+                variant="destructive"
+                onClick={() => {
+                  void handleConfirmDeleteArchived();
+                }}
+              >
+                {t('archive.delete', 'Delete permanently')}
+              </Button>
+            </Dialog.Footer>
+          </Dialog.Content>
+        </Dialog.Root>
+      ) : null}
     </>
   );
 }

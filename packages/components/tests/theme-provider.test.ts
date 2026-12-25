@@ -9,6 +9,13 @@ import {
   useResolvedTheme,
   useTheme,
 } from '../src/theme-provider';
+import {
+  THEME_TRANSITION_GUARD_ATTR,
+  applyVSCodeThemeCssVariables,
+  beginThemeTransitionSuppression,
+  cancelThemeTransitionSuppression,
+  getBundledVSCodeThemeByIdSync,
+} from '../src/lib/vscode-theme';
 
 import {
   activatePluginTheme,
@@ -22,6 +29,37 @@ import { WorkspacePluginReads } from '../src/plugins/workspace-client';
 import { createWorkspacePluginRegistry } from '../src/plugins/workspace-plugin-registry';
 const FIXED_LIGHT_THEME_ID = 'lody-light';
 const FIXED_DARK_THEME_ID = 'vesper';
+const THEME_TRANSITION_GUARD_SELECTOR = `style[${THEME_TRANSITION_GUARD_ATTR}="true"]`;
+
+function installAnimationFrameMock() {
+  const originalRaf = window.requestAnimationFrame;
+  const originalCancelRaf = window.cancelAnimationFrame;
+  let nextRafId = 1;
+  const pendingFrames = new Map<number, FrameRequestCallback>();
+
+  window.requestAnimationFrame = (callback: FrameRequestCallback) => {
+    const id = nextRafId++;
+    pendingFrames.set(id, callback);
+    return id;
+  };
+  window.cancelAnimationFrame = (id: number) => {
+    pendingFrames.delete(id);
+  };
+
+  return {
+    pendingCount: () => pendingFrames.size,
+    flush: () => {
+      for (const [id, callback] of [...pendingFrames]) {
+        pendingFrames.delete(id);
+        callback(16);
+      }
+    },
+    restore: () => {
+      window.requestAnimationFrame = originalRaf;
+      window.cancelAnimationFrame = originalCancelRaf;
+    },
+  };
+}
 
 function ThemeProbe() {
   const { theme, previewTheme, setTheme } = useTheme();
@@ -162,11 +200,14 @@ describe('ThemeProvider', () => {
     const key = { workspaceId: 'w', sourceKey: 'machine:m', pluginId: 'example' };
     const spec = {
       id: 'saffron',
-      styles: ['saffron.css'],
       label: 'Saffron',
       appearance: 'dark' as const,
       seed: { bg: '#102030', fg: '#eeddaa', accent: '#fff' },
-      tokens: { radius: '12px' },
+      tokens: {
+        fontSans: "'Lucida Grande', sans-serif",
+        geometry: { buttonRadiusSmall: '999px' },
+        paint: { buttonPrimaryBackground: 'linear-gradient(#102030, #304050)' },
+      },
     };
     const manifest = {
       id: 'example',
@@ -193,15 +234,27 @@ describe('ThemeProvider', () => {
         expect(rootStyle.getPropertyValue('--vscode-editor-background').toLowerCase()).toBe(
           '#102030'
         );
-        expect(rootStyle.getPropertyValue('--radius')).toBe('12px');
-        expect(document.querySelectorAll('style[data-lody-plugin="example"]')).toHaveLength(3);
+        expect(rootStyle.getPropertyValue('--lody-theme-font-sans')).toContain('Lucida Grande');
+        expect(rootStyle.getPropertyValue('--font-sans')).toBe('');
+        expect(rootStyle.getPropertyValue('--lody-paint-button-primary-background')).toBe(
+          'linear-gradient(#102030, #304050)'
+        );
+        expect(rootStyle.getPropertyValue('--lody-geometry-button-radius-small')).toBe('999px');
+        expect(rootStyle.getPropertyValue('--radius')).toBe('');
+        // A theme paints through token variables; it never mounts host CSS.
+        expect(document.querySelectorAll('style[data-lody-plugin="example"]')).toHaveLength(2);
         expect(isPluginThemeActive(key, 'saffron')).toBe(true);
         expect(isPluginThemeActive({ ...key, sourceKey: 'workspace' }, 'saffron')).toBe(false);
         flushSync(() => deactivatePluginTheme({ ...key, pluginId: 'other' }, 'saffron'));
-        expect(rootStyle.getPropertyValue('--radius')).toBe('12px');
+        expect(rootStyle.getPropertyValue('--lody-paint-button-primary-background')).toBe(
+          'linear-gradient(#102030, #304050)'
+        );
         flushSync(() => deactivatePluginTheme(key, 'saffron'));
         expect(isPluginThemeActive(key, 'saffron')).toBe(false);
         expect(rootStyle.getPropertyValue('--vscode-editor-background')).toBe(previousColor);
+        expect(rootStyle.getPropertyValue('--lody-theme-font-sans')).toBe('');
+        expect(rootStyle.getPropertyValue('--lody-paint-button-primary-background')).toBe('');
+        expect(rootStyle.getPropertyValue('--lody-geometry-button-radius-small')).toBe('');
         expect(document.querySelectorAll('style[data-lody-plugin="example"]')).toHaveLength(2);
         flushSync(() => activatePluginTheme(key, 'saffron'));
       } finally {
@@ -209,7 +262,7 @@ describe('ThemeProvider', () => {
       }
       expect(document.querySelectorAll('style[data-lody-plugin="example"]')).toHaveLength(0);
       expect(rootStyle.getPropertyValue('--vscode-editor-background')).toBe(previousColor);
-      expect(rootStyle.getPropertyValue('--radius')).not.toBe('12px');
+      expect(rootStyle.getPropertyValue('--lody-paint-button-primary-background')).toBe('');
     }
   });
 
@@ -231,19 +284,22 @@ describe('ThemeProvider', () => {
     const catalog = builtinClientCatalog('w', 'workspace', (entry) =>
       createWorkspacePluginRegistry(entry, reads, workspace)
     );
-    const aquaStyle = () =>
-      document.head.querySelector<HTMLStyleElement>('style[data-lody-plugin="aqua"]');
+    const rootStyle = document.documentElement.style;
     try {
       await workspace.update(catalog);
       const entry = workspace.installations().find((e) => e.pluginId === 'aqua')!;
-      expect(aquaStyle()).toBeNull();
+      expect(rootStyle.getPropertyValue('--lody-paint-button-primary-sheen')).toBe('');
       flushSync(() => activatePluginTheme(entry, entry.dev.manifest.themes![0]!.id));
-      expect(document.documentElement.style.colorScheme).toBe('light');
-      expect(aquaStyle()?.sheet?.cssRules.length).toBeGreaterThan(0);
+      expect(rootStyle.colorScheme).toBe('light');
+      expect(rootStyle.getPropertyValue('--lody-paint-button-primary-sheen')).toContain(
+        'linear-gradient'
+      );
+      expect(rootStyle.getPropertyValue('--lody-paint-button-primary-background')).toBe('#2f7de0');
+      expect(document.head.querySelector('style[data-lody-plugin="aqua"]')).toBeNull();
     } finally {
       await workspace.close();
     }
-    expect(aquaStyle()).toBeNull();
+    expect(rootStyle.getPropertyValue('--lody-paint-button-primary-sheen')).toBe('');
   });
 
   it('pins the fixed VS Code theme per mode and persists the explicit mode', () => {
@@ -441,5 +497,141 @@ describe('ThemeProvider', () => {
     expect(probe?.dataset.resolvedTheme).toBe('dark');
     expect(document.documentElement.classList.contains('dark')).toBe(true);
     expect(document.documentElement.style.colorScheme).toBe('light dark');
+  });
+
+  it('suppresses CSS transitions synchronously on committed, preview, and OS system-follow switches and cleans up on the next frame', () => {
+    const media = installMatchMediaMock(false);
+    const raf = installAnimationFrameMock();
+
+    try {
+      container = document.createElement('div');
+      document.body.appendChild(container);
+      root = createRoot(container);
+
+      flushSync(() => {
+        root?.render(
+          React.createElement(
+            React.StrictMode,
+            null,
+            React.createElement(
+              ThemeProvider,
+              { defaultTheme: 'light', storageKey: 'theme-provider-transition-guard' },
+              React.createElement(ThemeProbe)
+            )
+          )
+        );
+      });
+
+      // Initial mount (including React StrictMode double-effect) applies the theme without suppressing transitions.
+      expect(document.head.querySelectorAll(THEME_TRANSITION_GUARD_SELECTOR)).toHaveLength(0);
+      expect(raf.pendingCount()).toBe(0);
+
+      // Committed light -> dark switch injects one guard style synchronously.
+      flushSync(() => {
+        container?.querySelector<HTMLButtonElement>('#set-dark-theme')?.click();
+      });
+      const committedGuards = document.head.querySelectorAll(THEME_TRANSITION_GUARD_SELECTOR);
+      expect(committedGuards).toHaveLength(1);
+      expect(committedGuards[0]?.textContent).toContain('transition: none !important');
+      expect(committedGuards[0]?.textContent).toContain('animation-duration: 0s !important');
+      expect(raf.pendingCount()).toBe(1);
+
+      // Rapid switch before the frame fires coalesces onto the same guard node.
+      flushSync(() => {
+        container?.querySelector<HTMLButtonElement>('#set-light-theme')?.click();
+      });
+      expect(document.head.querySelectorAll(THEME_TRANSITION_GUARD_SELECTOR)).toHaveLength(1);
+      expect(raf.pendingCount()).toBe(1);
+
+      // Running the next animation frame removes the guard.
+      raf.flush();
+      expect(document.head.querySelectorAll(THEME_TRANSITION_GUARD_SELECTOR)).toHaveLength(0);
+
+      // Switch to system mode (still light) and verify OS dark switch installs the guard
+      // before next-themes adds `.dark` to <html>.
+      flushSync(() => {
+        container?.querySelector<HTMLButtonElement>('#set-system-theme')?.click();
+      });
+      raf.flush();
+      expect(document.head.querySelectorAll(THEME_TRANSITION_GUARD_SELECTOR)).toHaveLength(0);
+
+      const originalClassListAdd = document.documentElement.classList.add.bind(
+        document.documentElement.classList
+      );
+      let guardActiveWhenDarkClassAdded = false;
+      document.documentElement.classList.add = (...tokens: string[]) => {
+        if (tokens.includes('dark') && !guardActiveWhenDarkClassAdded) {
+          guardActiveWhenDarkClassAdded =
+            document.head.querySelectorAll(THEME_TRANSITION_GUARD_SELECTOR).length === 1;
+        }
+        originalClassListAdd(...tokens);
+      };
+      try {
+        flushSync(() => {
+          media.setMatches(true);
+        });
+      } finally {
+        document.documentElement.classList.add = originalClassListAdd;
+      }
+      expect(guardActiveWhenDarkClassAdded).toBe(true);
+      expect(document.documentElement.classList.contains('dark')).toBe(true);
+      expect(document.head.querySelectorAll(THEME_TRANSITION_GUARD_SELECTOR)).toHaveLength(1);
+      expect(raf.pendingCount()).toBe(1);
+      raf.flush();
+      expect(document.head.querySelectorAll(THEME_TRANSITION_GUARD_SELECTOR)).toHaveLength(0);
+
+      // Preview switches also install the guard and clean up on unmount if a frame is still pending.
+      flushSync(() => {
+        container?.querySelector<HTMLButtonElement>('#set-light-theme')?.click();
+      });
+      raf.flush();
+      flushSync(() => {
+        container?.querySelector<HTMLButtonElement>('#preview-dark-theme')?.click();
+      });
+      expect(document.head.querySelectorAll(THEME_TRANSITION_GUARD_SELECTOR)).toHaveLength(1);
+      expect(raf.pendingCount()).toBe(1);
+
+      flushSync(() => {
+        root?.unmount();
+      });
+      root = undefined;
+      expect(document.head.querySelectorAll(THEME_TRANSITION_GUARD_SELECTOR)).toHaveLength(0);
+      expect(raf.pendingCount()).toBe(0);
+    } finally {
+      raf.restore();
+    }
+  });
+
+  it('guards direct VS Code theme swaps and ignores stale finish calls after cancellation', () => {
+    const raf = installAnimationFrameMock();
+
+    try {
+      const light = getBundledVSCodeThemeByIdSync(FIXED_LIGHT_THEME_ID)!;
+      const dark = getBundledVSCodeThemeByIdSync(FIXED_DARK_THEME_ID)!;
+
+      const first = applyVSCodeThemeCssVariables(document.documentElement, light);
+      expect(document.head.querySelectorAll(THEME_TRANSITION_GUARD_SELECTOR)).toHaveLength(0);
+
+      const second = applyVSCodeThemeCssVariables(document.documentElement, dark);
+      expect(document.head.querySelectorAll(THEME_TRANSITION_GUARD_SELECTOR)).toHaveLength(1);
+      expect(raf.pendingCount()).toBe(1);
+
+      raf.flush();
+      expect(document.head.querySelectorAll(THEME_TRANSITION_GUARD_SELECTOR)).toHaveLength(0);
+
+      // Cancelling an open suppression scope leaves no leaked guard or pending rAF when its stale finish runs.
+      const finishStale = beginThemeTransitionSuppression(document.documentElement);
+      expect(document.head.querySelectorAll(THEME_TRANSITION_GUARD_SELECTOR)).toHaveLength(1);
+      cancelThemeTransitionSuppression(document.documentElement);
+      expect(document.head.querySelectorAll(THEME_TRANSITION_GUARD_SELECTOR)).toHaveLength(0);
+      finishStale();
+      expect(document.head.querySelectorAll(THEME_TRANSITION_GUARD_SELECTOR)).toHaveLength(0);
+      expect(raf.pendingCount()).toBe(0);
+
+      first.dispose();
+      second.dispose();
+    } finally {
+      raf.restore();
+    }
   });
 });

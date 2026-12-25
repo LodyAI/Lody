@@ -56,7 +56,7 @@ describe('local encrypted agent approval', () => {
     await act(async () => root.unmount());
     container.remove();
   });
-  const render = (enabled = true, localAgentRunning: boolean | null = false) =>
+  const render = (enabled = true, localAgentRunning: boolean | null = false, askNow = false) =>
     act(async () =>
       root.render(
         withTestI18n(
@@ -65,6 +65,7 @@ describe('local encrypted agent approval', () => {
             runtime={runtime}
             enabled={enabled}
             localAgentRunning={localAgentRunning}
+            askNow={askNow}
           />,
           testI18n
         )
@@ -292,6 +293,27 @@ describe('local encrypted agent approval', () => {
     expect(admitted).toBe(true);
     expect(container.textContent).toBe('');
   });
+  it('asks by itself during a move, once, and leaves consent to the user', async () => {
+    await render(true, null, true);
+    expect(prepared).toBe(false);
+    await render(true, false, true);
+    expect(document.body.textContent).toContain('e2ee.localAgent.confirmHelp');
+    expect(admitted).toBe(false);
+    await click('common.cancel');
+    prepared = false;
+    await render(true, null, true);
+    await render(true, false, true);
+    expect(prepared).toBe(false);
+    expect(admitted).toBe(false);
+  });
+
+  it('does not ask by itself for a machine that is already admitted', async () => {
+    admitted = true;
+    await render(true, false, true);
+    expect(prepared).toBe(true);
+    expect(document.body.textContent).not.toContain('e2ee.localAgent.confirmHelp');
+  });
+
   it('cancels before approval without admitting', async () => {
     await render();
     await click('e2ee.localAgent.enable');
@@ -485,7 +507,7 @@ describe('remote encrypted machine approval', () => {
     const root = createRoot(container);
     const pairingSessionId = '11'.repeat(16),
       summary = Array(8).fill('12345678').join(' ');
-    let state: 'claimed' | 'admitted' = 'claimed';
+    let state: 'pending' | 'claimed' | 'admitted' = 'pending';
     const material = {
       ok: true as const,
       type: 'prepare' as const,
@@ -548,8 +570,10 @@ describe('remote encrypted machine approval', () => {
       expect(shown()).toContain(" -E2eeOffer 'synthetic-command'");
       await click('e2ee.remoteMachine.alreadyInstalled');
       expect(shown()).toBe('lody machine pair --offer synthetic-command');
+      state = 'claimed';
       await click('e2ee.remoteMachine.check');
       expect(state).toBe('claimed');
+      expect(shown()).toBeUndefined();
       expect(
         container.querySelector('[data-testid="e2ee-remote-machine-summary"]')?.textContent
       ).toBe(summary);
@@ -863,16 +887,21 @@ describe('remote encrypted machine approval', () => {
       try {
         expect(page.status()).toBe('e2ee.remoteMachine.status.pending');
         expect(page.button('e2ee.remoteMachine.allow')).toBeUndefined();
+        expect(document.querySelector('[aria-label="e2ee.remoteMachine.command"]')).not.toBeNull();
+        expect(page.button('e2ee.remoteMachine.copyCommand')).toBeDefined();
 
         page.relay.status = 'claimed';
         await page.pass();
         expect(page.status()).toBe('e2ee.remoteMachine.status.claimed');
         expect(page.shownSummary()).toBe(summary);
+        expect(document.querySelector('[aria-label="e2ee.remoteMachine.command"]')).toBeNull();
+        expect(page.button('e2ee.remoteMachine.copyCommand')).toBeUndefined();
         await page.pass(10 * refreshMs);
         expect(page.relay.status).toBe('claimed');
 
         await act(async () => page.button('e2ee.remoteMachine.allow')!.click());
         expect(page.status()).toBe('e2ee.remoteMachine.status.admitted');
+        expect(document.querySelector('[aria-label="e2ee.remoteMachine.command"]')).toBeNull();
 
         page.relay.status = 'ready';
         await page.pass();
@@ -880,6 +909,11 @@ describe('remote encrypted machine approval', () => {
         const reads = page.relay.reads;
         await page.pass(10 * refreshMs);
         expect(page.relay.reads).toBe(reads);
+
+        page.relay.status = 'pending';
+        await act(async () => page.button('e2ee.remoteMachine.newCommand')!.click());
+        expect(page.status()).toBe('e2ee.remoteMachine.status.pending');
+        expect(document.querySelector('[aria-label="e2ee.remoteMachine.command"]')).not.toBeNull();
       } finally {
         await page.close();
       }

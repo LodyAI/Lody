@@ -1,7 +1,6 @@
 /*
- * The harness after setup: an overview plus one page per area. Editing scope
- * is explicit — the shared profile, or the device selected in the navigation —
- * so multi-device inheritance is something you can see, not guess.
+ * The harness after setup: one page per area, all scoped to the device
+ * selected in the pane header's device switcher.
  *
  * The settings pane owns the page title and the close affordance; this surface
  * lives in the pane's body and keeps its own navigation, so the device the
@@ -10,7 +9,7 @@
 import { useTranslation } from 'react-i18next';
 import { useHostSettings } from './host-settings';
 import { useAtomValue } from 'jotai';
-import { useState, type ReactNode } from 'react';
+import { useEffect, useRef, useState, type ReactNode } from 'react';
 import * as stylex from '@stylexjs/stylex';
 import { AnimatePresence, motion, useReducedMotion } from 'framer-motion';
 import {
@@ -18,6 +17,7 @@ import {
   Blocks,
   Boxes,
   KeyRound,
+  Languages,
   LifeBuoy,
   MonitorSmartphone,
   Pencil,
@@ -25,16 +25,25 @@ import {
   ShieldCheck,
   Sparkles,
   Trash2,
+  Wrench,
   type LucideIcon,
 } from 'lucide-react';
 import type { MachineId, MachineViewMeta } from '@lody/shared';
+import { normalizeSorbetLocale } from '@lody/shared/local-machine-rpc';
 
 import { localMachineIdAtom } from '@/atoms/local-probe';
 import { presumedOnlineMachineIdsAtom } from '@/atoms/presence';
 import { useMachineActions } from '@/hooks/use-machine-actions';
 import { canDeleteOfflineMachine } from '@/lib/machine-deletion';
 
-import { ModelsPanel, PermissionsPanel, PluginsPanel, ProvidersPanel, Section } from './panels';
+import {
+  ModelsPanel,
+  PermissionsPanel,
+  PluginsPanel,
+  ProvidersPanel,
+  Section,
+  ToolsPanel,
+} from './panels';
 import {
   useActiveDevice,
   useDeviceManagement,
@@ -47,26 +56,25 @@ import {
   DeviceGlyph,
   NoticeBanner,
   Row,
+  Segmented,
   Spinner,
   Switch,
-  Segmented,
   SelectionIndicator,
   StatusDot,
   soft,
   useSlidingSelection,
 } from './primitives';
 import { parts } from './parts';
-import { useSessionDefaults } from './session-defaults';
 import { useHarnessMachine } from './sorbet';
 import { harness } from './store';
 import { settingsStyles } from './settings.styles';
-
-import type { Scope } from './store';
+import { useHarnessSavingToast } from './toast';
 
 export type HarnessPage =
   | 'devices'
   | 'providers'
   | 'models'
+  | 'tools'
   | 'plugins'
   | 'permissions'
   | 'support';
@@ -76,9 +84,6 @@ export interface NavItem {
   label: string;
   icon: LucideIcon;
 }
-
-/** Pages whose values differ per device (Models, Plugins MCP defaults, Permissions). */
-const SCOPED = new Set(['models', 'plugins', 'permissions']);
 
 /**
  * The pairing/empty and setup states a harness page can be in. `settings` is
@@ -103,13 +108,17 @@ export function Settings({
   const { t } = useTranslation();
   const reducedMotion = useReducedMotion();
   const { device, devices } = useActiveDevice();
-  const [scopeKind, setScopeKind] = useState<'profile' | 'device'>('profile');
-  const scope: Scope = scopeKind === 'device' && device ? { device: device.id } : 'profile';
   const tabs = useSlidingSelection(page);
+  const navRef = useRef<HTMLElement | null>(null);
+  const deviceDisplayName =
+    device && (!device.name.trim() || device.unnamed)
+      ? t('harness.devices.unnamed', 'Unnamed device')
+      : device?.name;
 
   const navItems: NavItem[] = [
     { id: 'providers', label: t('harness.nav.providers', 'Providers'), icon: KeyRound },
     { id: 'models', label: t('harness.nav.models', 'Models'), icon: Boxes },
+    { id: 'tools', label: t('harness.nav.tools', 'Tools'), icon: Wrench },
     { id: 'plugins', label: t('harness.nav.plugins', 'Plugins'), icon: Blocks },
     { id: 'permissions', label: t('harness.nav.permissions', 'Permissions'), icon: ShieldCheck },
     { id: 'devices', label: t('harness.nav.devices', 'Devices'), icon: MonitorSmartphone },
@@ -119,6 +128,7 @@ export function Settings({
   return (
     <div {...stylex.props(settingsStyles.page)}>
       <nav
+        ref={navRef}
         {...stylex.props(settingsStyles.nav)}
         aria-label={t('harness.nav.ariaLabel', 'Lody Agent')}
       >
@@ -129,6 +139,7 @@ export function Settings({
             page={page}
             onPage={onPage}
             deviceCount={devices.length}
+            navRef={navRef}
             register={tabs.register}
           />
         </div>
@@ -140,7 +151,7 @@ export function Settings({
             tone="info"
             icon={<Sparkles size={14} />}
             title={t('harness.setupBanner.title', 'Finish setting up Lody Agent on {{device}}', {
-              device: device.name,
+              device: deviceDisplayName,
             })}
             action={
               <Button size="sm" variant="primary" onClick={onResumeSetup}>
@@ -153,33 +164,6 @@ export function Settings({
               'Connect a provider and confirm readiness so new conversations can start on this device.'
             )}
           </NoticeBanner>
-        ) : null}
-
-        {SCOPED.has(page) && device && stage === 'settings' ? (
-          <div {...stylex.props(settingsStyles.scope)}>
-            <div {...stylex.props(settingsStyles.scopeInner)}>
-              <span {...stylex.props(settingsStyles.scopeLabel)}>
-                {t('harness.scope.editing', 'Editing')}
-              </span>
-              <Segmented
-                size="sm"
-                label={t('harness.scope.ariaLabel', 'Editing scope')}
-                value={scopeKind}
-                onChange={setScopeKind}
-                options={[
-                  { id: 'profile', label: t('harness.scope.allDevices', 'All devices') },
-                  {
-                    id: 'device',
-                    label: (
-                      <>
-                        <DeviceGlyph kind={device.kind} size={13} /> {device.name}
-                      </>
-                    ),
-                  },
-                ]}
-              />
-            </div>
-          </div>
         ) : null}
 
         <motion.div
@@ -210,7 +194,17 @@ export function Settings({
                 'Default models and reasoning depth new conversations start with.'
               )}
             >
-              <ModelsPanel scope={scope} />
+              <ModelsPanel />
+            </Section>
+          ) : page === 'tools' ? (
+            <Section
+              title={t('harness.nav.tools', 'Tools')}
+              hint={t(
+                'harness.tools.hint',
+                'How the agent reads, searches and edits files on the selected device.'
+              )}
+            >
+              <ToolsPanel />
             </Section>
           ) : page === 'plugins' ? (
             <Section
@@ -220,7 +214,7 @@ export function Settings({
                 'MCP servers and built-in capabilities new conversations start with.'
               )}
             >
-              <PluginsPanel scope={scope} />
+              <PluginsPanel />
             </Section>
           ) : page === 'support' ? (
             <SupportPanel key={device?.id} />
@@ -232,7 +226,7 @@ export function Settings({
                 'How much Lody Agent can do on its own, and the boundaries of its sandbox.'
               )}
             >
-              <PermissionsPanel scope={scope} />
+              <PermissionsPanel />
             </Section>
           ) : null}
         </motion.div>
@@ -245,24 +239,35 @@ function SupportPanel() {
   const { t } = useTranslation();
   const host = useHostSettings();
   const { machine } = useHarnessMachine();
-  const [saving, setSaving] = useState(false);
   const [failed, setFailed] = useState(false);
+  useHarnessSavingToast(host.saving, failed);
   const label = t('harness.support.feedback', 'Lody Agent tool feedback');
+  const languageLabel = t('harness.support.language', 'Agent language');
   const isLoading = host.status === 'loading';
   const isReadError = host.status === 'error' && host.settings === null;
   const available =
     host.supported &&
     (host.settings?.harnessFeedback !== undefined || (isLoading && host.feedbackSupported));
+  const localeAvailable = host.supported && host.localeSupported;
+  const localeSelection: 'system' | 'en' | 'zh' = host.settings?.locale
+    ? normalizeSorbetLocale(host.settings.locale)
+    : 'system';
 
   async function change(enabled: boolean) {
-    setSaving(true);
     setFailed(false);
     try {
       await host.update({ harnessFeedback: { enabled } });
     } catch {
       setFailed(true);
-    } finally {
-      setSaving(false);
+    }
+  }
+
+  async function changeLocale(value: 'system' | 'en' | 'zh') {
+    setFailed(false);
+    try {
+      await host.update({ locale: value === 'system' ? null : value });
+    } catch {
+      setFailed(true);
     }
   }
 
@@ -271,7 +276,7 @@ function SupportPanel() {
       title={t('harness.support.tab', 'Support')}
       hint={t(
         'harness.support.sectionHint',
-        'Diagnostics and feedback tools for Lody Agent on the selected device.'
+        'Diagnostics, language, and feedback tools for Lody Agent on the selected device.'
       )}
     >
       <div {...stylex.props(parts.panel)}>
@@ -283,14 +288,47 @@ function SupportPanel() {
               'Allow Lody Agent to report tool or runtime issues from conversations to Lody engineering.'
             )}
           >
-            {isLoading || saving ? <Spinner size={12} /> : null}
+            {isLoading ? <Spinner size={12} /> : null}
             <Switch
               label={label}
               checked={host.settings?.harnessFeedback?.enabled === true}
-              disabled={!available || isLoading || saving}
+              disabled={!available || isLoading}
               onChange={(enabled) => void change(enabled)}
             />
           </Row>
+          <div {...stylex.props(parts.listRuled)}>
+            <Row
+              title={
+                <>
+                  <Languages size={13} {...stylex.props(parts.rowTitleGlyph)} /> {languageLabel}
+                </>
+              }
+              hint={t(
+                'harness.support.languageHint',
+                'Preferred language for Lody Agent messages on this device. Changes apply to new sessions.'
+              )}
+              badge={
+                !localeAvailable && !isLoading ? (
+                  <span {...stylex.props(parts.tag)}>
+                    {t('harness.common.unsupportedByAgent', 'Not supported by Lody Agent yet')}
+                  </span>
+                ) : undefined
+              }
+            >
+              <Segmented
+                label={languageLabel}
+                size="sm"
+                value={localeSelection}
+                disabled={!localeAvailable || isLoading || !host.settings}
+                onChange={(value) => void changeLocale(value as 'system' | 'en' | 'zh')}
+                options={[
+                  { id: 'system', label: t('harness.support.localeSystem', 'System') },
+                  { id: 'en', label: 'English' },
+                  { id: 'zh', label: '中文' },
+                ]}
+              />
+            </Row>
+          </div>
         </div>
         {isReadError ? (
           <NoticeBanner
@@ -329,23 +367,44 @@ function NavRows({
   page,
   onPage,
   deviceCount,
+  navRef,
   register,
 }: {
   items: NavItem[];
   page: HarnessPage;
   onPage: (page: HarnessPage) => void;
   deviceCount?: number;
+  navRef: { readonly current: HTMLElement | null };
   register: (id: string) => (element: HTMLElement | null) => void;
 }) {
+  const activeTabRef = useRef<HTMLButtonElement | null>(null);
+
+  useEffect(() => {
+    const nav = navRef.current;
+    const tabEl = activeTabRef.current;
+    if (!nav || !tabEl || nav.scrollWidth <= nav.clientWidth) return;
+    const start = tabEl.offsetLeft;
+    const end = start + tabEl.offsetWidth;
+    if (start < nav.scrollLeft) {
+      nav.scrollLeft = start;
+    } else if (end > nav.scrollLeft + nav.clientWidth) {
+      nav.scrollLeft = end - nav.clientWidth;
+    }
+  }, [navRef, page]);
+
   return (
     <>
       {items.map((item) => {
         const Icon = item.icon;
         const active = page === item.id;
+        const setSlideRef = register(item.id);
         return (
           <button
             key={item.id}
-            ref={register(item.id)}
+            ref={(node) => {
+              if (active) activeTabRef.current = node;
+              setSlideRef(node);
+            }}
             type="button"
             {...stylex.props(settingsStyles.navItem, active && settingsStyles.navItemActive)}
             aria-current={active ? 'page' : undefined}
@@ -369,16 +428,12 @@ function NavRows({
 
 function Devices() {
   const { t } = useTranslation();
-  const defaults = useSessionDefaults('profile');
   const { devices, machines, activeDevice, select, isLoading } = useHarnessDevices();
 
   return (
     <Section
       title={t('harness.nav.devices', 'Devices')}
-      hint={t(
-        'harness.devices.hint',
-        'Every machine running Lody Agent in this workspace. Each inherits your defaults unless overridden.'
-      )}
+      hint={t('harness.devices.hint', 'Every machine running Lody Agent in this workspace.')}
     >
       <div {...stylex.props(settingsStyles.devices)}>
         <AnimatePresence initial={false}>
@@ -397,7 +452,6 @@ function Devices() {
               device={device}
               machine={machines.get(device.id as MachineId)}
               active={device.id === activeDevice}
-              overrides={defaults.overridesFor(device.id)}
               onSelect={() => select(device.id as MachineId)}
             />
           ))}
@@ -411,17 +465,20 @@ function DeviceCard({
   device,
   machine,
   active,
-  overrides,
   onSelect,
 }: {
   device: Device;
   machine: MachineViewMeta | undefined;
   active: boolean;
-  overrides: number;
   onSelect: () => void;
 }) {
   const { t } = useTranslation();
+  const reducedMotion = useReducedMotion();
   const online = useDeviceStatus(device.id as MachineId);
+  const displayName =
+    !device.name.trim() || device.unnamed
+      ? t('harness.devices.unnamed', 'Unnamed device')
+      : device.name;
   const { accountId, canManageOthers } = useDeviceManagement();
   const localMachineId = useAtomValue(localMachineIdAtom);
   const presumedOnline = useAtomValue(presumedOnlineMachineIdsAtom);
@@ -459,16 +516,6 @@ function DeviceCard({
         ? t('harness.devices.offline', 'Offline')
         : t('harness.devices.unknown', 'Status unknown');
 
-  const configSummary = overrides
-    ? overrides > 1
-      ? t('harness.devices.configOverridesMany', 'Default + {{count}} overrides', {
-          count: overrides,
-        })
-      : t('harness.devices.configOverridesOne', 'Default + {{count}} override', {
-          count: overrides,
-        })
-    : t('harness.devices.configProfile', 'Default profile');
-
   const rename = async (name: string) => {
     setEditing(false);
     const trimmed = name.trim();
@@ -489,7 +536,7 @@ function DeviceCard({
     setPending(true);
     try {
       await actions.deleteMachine(machine!);
-      // The row disappears with the doc; drop its overrides and selection.
+      // The row disappears with the doc; drop its setup progress and selection.
       harness.forgetDevice(device.id);
     } catch (cause) {
       setError(cause instanceof Error ? cause.message : String(cause));
@@ -501,19 +548,20 @@ function DeviceCard({
 
   return (
     <motion.div
-      layout
+      layout={!reducedMotion}
       {...stylex.props(
         settingsStyles.device,
         !active && !editing && settingsStyles.deviceInteractive,
         active && settingsStyles.deviceActive
       )}
-      onClick={() => {
+      onClick={(event) => {
+        if ((event.target as HTMLElement).closest('button, input, a')) return;
         if (!active && !editing && !confirm) onSelect();
       }}
-      initial={{ opacity: 0, scale: 0.97 }}
-      animate={{ opacity: 1, scale: 1 }}
-      exit={{ opacity: 0, scale: 0.97 }}
-      transition={soft}
+      initial={reducedMotion ? false : { opacity: 0, scale: 0.97 }}
+      animate={{ opacity: 1, y: 0, scale: 1 }}
+      exit={reducedMotion ? undefined : { opacity: 0, scale: 0.97 }}
+      transition={reducedMotion ? { duration: 0 } : soft}
     >
       <div {...stylex.props(settingsStyles.deviceTop)}>
         <span {...stylex.props(settingsStyles.deviceGlyph)}>
@@ -538,8 +586,8 @@ function DeviceCard({
       </div>
       {editing ? (
         <input
-          {...stylex.props(settingsStyles.deviceName)}
-          defaultValue={device.name}
+          {...stylex.props(settingsStyles.deviceName, settingsStyles.deviceNameInput)}
+          defaultValue={device.unnamed ? '' : device.name}
           aria-label={t('harness.devices.nameAria', 'Device name')}
           autoFocus
           disabled={pending}
@@ -548,7 +596,7 @@ function DeviceCard({
           onKeyDown={(event) => {
             if (event.key === 'Enter') event.currentTarget.blur();
             if (event.key === 'Escape') {
-              event.currentTarget.value = device.name;
+              event.currentTarget.value = device.unnamed ? '' : device.name;
               event.currentTarget.blur();
             }
           }}
@@ -563,12 +611,16 @@ function DeviceCard({
             setEditing(true);
           }}
         >
-          <span>{device.name}</span>
+          <span>
+            <bdi dir="auto">{displayName}</bdi>
+          </span>
           <Pencil size={11} {...stylex.props(settingsStyles.deviceRenameIcon)} aria-hidden="true" />
         </button>
       ) : (
         <div {...stylex.props(settingsStyles.deviceName)}>
-          <span>{device.name}</span>
+          <span>
+            <bdi dir="auto">{displayName}</bdi>
+          </span>
         </div>
       )}
       <div {...stylex.props(settingsStyles.deviceMeta)}>
@@ -578,7 +630,12 @@ function DeviceCard({
           />
         </span>{' '}
         {onlineWord}
-        {device.host && device.host !== device.name ? ` · ${device.host}` : ''}
+        {device.host && !device.unnamed && device.host !== displayName ? (
+          <>
+            {' · '}
+            <bdi dir="auto">{device.host}</bdi>
+          </>
+        ) : null}
       </div>
       <dl {...stylex.props(settingsStyles.deviceFacts)}>
         <div {...stylex.props(settingsStyles.deviceFact)}>
@@ -594,12 +651,6 @@ function DeviceCard({
           <dd {...stylex.props(settingsStyles.deviceFactValue)}>
             {device.version ? `v${device.version}` : '—'}
           </dd>
-        </div>
-        <div {...stylex.props(settingsStyles.deviceFact)}>
-          <dt {...stylex.props(settingsStyles.deviceFactLabel)}>
-            {t('harness.devices.config', 'Configuration')}
-          </dt>
-          <dd {...stylex.props(settingsStyles.deviceFactValue)}>{configSummary}</dd>
         </div>
       </dl>
       {error ? <p {...stylex.props(settingsStyles.deviceFootText)}>{error}</p> : null}

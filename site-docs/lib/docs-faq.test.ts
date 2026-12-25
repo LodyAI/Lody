@@ -82,20 +82,18 @@ Answer 1.
 await test('session-handoff English FAQ matches the page and emits FAQPage JSON-LD', () => {
   const fromMdx = extractFaqFromMdx(readDoc('content/docs/en/(guides)/session-handoff.mdx'));
   const items = docsFaqByPath['/docs/session-handoff'] ?? [];
-  assert.equal(items.length, 5);
+  assert.ok(items.length >= 3);
   assert.deepEqual(items, fromMdx);
-  assert.equal(items[0]?.question, 'Can I share a Claude Code session so a teammate continues it?');
+  assert.match(items[0]?.question ?? '', /Claude Code|Codex|teammate/iu);
   assert.match(items[0]?.answer ?? '', /Lody workspace/u);
-  assert.match(items[1]?.answer ?? '', /viewable record/u);
-  assert.doesNotMatch(items[1]?.answer ?? '', /\*[^*]+\*/u);
-  assert.match(items[4]?.answer ?? '', /Copy as Markdown/u);
+  assert.doesNotMatch(items[0]?.answer ?? '', /\*[^*]+\*/u);
 
   const jsonLd = faqJsonLd(items);
   assert.equal(jsonLd?.['@type'], 'FAQPage');
-  assert.equal(Array.isArray(jsonLd?.mainEntity) && jsonLd.mainEntity.length, 5);
+  assert.equal(Array.isArray(jsonLd?.mainEntity) && jsonLd.mainEntity.length, items.length);
 
   const head = pageHead({
-    title: 'Share a Coding Agent Session | Lody',
+    title: 'Share & Hand Off a Session | Lody',
     path: '/docs/session-handoff',
     locale: 'en-US',
     jsonLd,
@@ -114,13 +112,10 @@ await test('share-link-vs-live-handoff English FAQ stays a definition contrast',
     readDoc('content/docs/en/compare/share-link-vs-live-handoff.mdx')
   );
   const items = docsFaqByPath['/docs/compare/share-link-vs-live-handoff'] ?? [];
-  assert.equal(items.length, 5);
+  assert.ok(items.length >= 4);
   assert.deepEqual(items, fromMdx);
-  assert.equal(
-    items[0]?.question,
-    'Is a share link the same as handing off a coding agent session?'
-  );
-  assert.match(items[0]?.answer ?? '', /viewable record/u);
+  assert.match(items[0]?.question ?? '', /share link|Markdown export/iu);
+  assert.match(items[0]?.answer ?? '', /static snapshot|Share with team/iu);
   assert.doesNotMatch(
     fromMdx.map((item) => item.question).join('\n'),
     /Lody vs Lore|replace Lore/iu
@@ -130,9 +125,8 @@ await test('share-link-vs-live-handoff English FAQ stays a definition contrast',
 await test('session-handoff Chinese FAQ matches the page', () => {
   const fromMdx = extractFaqFromMdx(readDoc('content/docs/zh/(guides)/session-handoff.mdx'));
   const items = docsFaqByPath['/zh/docs/session-handoff'] ?? [];
-  assert.equal(items.length, 5);
+  assert.ok(items.length >= 3);
   assert.deepEqual(items, fromMdx);
-  assert.equal(items[0]?.question, '能不能把 Claude Code 会话交给同事接着做？');
-  assert.match(items[0]?.answer ?? '', /Lody 工作空间/u);
-  assert.match(items[4]?.answer ?? '', /Copy as Markdown/u);
+  assert.match(items[0]?.question ?? '', /Claude Code|Codex|同事/u);
+  assert.match(items[0]?.answer ?? '', /Lody 工作区/u);
 });

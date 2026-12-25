@@ -4,6 +4,7 @@ import type {
 } from './local-loro-data-plane';
 import type { TerminalDataEvent, TerminalExitEvent, TerminalTitleEvent } from './terminal-protocol';
 import type {
+  AppServerBridgeRecoveryEvent,
   ElectronCliState,
   ElectronLoginState,
   ElectronLocalSessionControlResponseEvent,
@@ -57,8 +58,12 @@ export type IpcPushMap = {
   /** Re-read hint only: the renderer learns the exact reason from its own refresh.
    * `reader-dropped`: the window's reader closed with its account owner; open it again. */
   'e2ee.accessLost': { workspaceId: string; reason?: 'reader-dropped' };
+  /** Native engine keyring transitioned into or out of sealing held due to a missing current key. */
+  'e2ee.sealingHeld': { workspaceId: string; held: boolean };
   /** OS sleep/lock transitions; lock events exist on macOS and Windows only. */
   'app.powerState': ElectronPowerState;
+  /** Rust `app-server-bridge` circuit-breaker / fatal recovery state, or null once recovered. */
+  'app.appServerRecovery': AppServerBridgeRecoveryEvent | null;
   /** Only the requesting document receives these adopted, non-secret outcomes. */
   'e2ee.recoveryProgress': {
     operationId: string;
@@ -78,6 +83,7 @@ export type IpcSendMap = {
   'app.windowReady': null;
   'app.windowContentReady': ElectronWindowTarget;
   'app.preparedWindowState': PreparedWindowTarget & { ready: boolean };
+  'app.editableHistory': { active: boolean; canUndo: boolean; canRedo: boolean };
 };
 
 export const IPC_PUSH_CHANNELS = {
@@ -111,7 +117,9 @@ export const IPC_PUSH_CHANNELS = {
   appActivatePreparedWindow: 'app.activatePreparedWindow',
   appTodayWindowTarget: 'app.todayWindowTarget',
   e2eeAccessLost: 'e2ee.accessLost',
+  e2eeSealingHeld: 'e2ee.sealingHeld',
   appPowerState: 'app.powerState',
+  appServerRecovery: 'app.appServerRecovery',
   e2eeRecoveryProgress: 'e2ee.recoveryProgress',
 } as const satisfies { [K: string]: keyof IpcPushMap };
 
@@ -127,6 +135,7 @@ export const IPC_SEND_CHANNELS = {
   appWindowReady: 'app.windowReady',
   appWindowContentReady: 'app.windowContentReady',
   appPreparedWindowState: 'app.preparedWindowState',
+  appEditableHistory: 'app.editableHistory',
 } as const satisfies { [K: string]: keyof IpcSendMap };
 
 /**
@@ -140,6 +149,8 @@ export const E2EE_CLIENT_LOSS_PROBE = {
 } as const;
 
 export const NATIVE_WORKSPACE_META_IPC_ARGUMENT = '--lody-native-workspace-meta-ipc';
+/** Set in a cloud build that runs the Rust engine: local workspaces open next to cloud ones. */
+export const LOCAL_WORKSPACES_ARGUMENT = '--lody-local-workspaces';
 
 const PUSH_CHANNEL_VALUES: readonly string[] = Object.values(IPC_PUSH_CHANNELS);
 const SEND_CHANNEL_VALUES: readonly string[] = Object.values(IPC_SEND_CHANNELS);

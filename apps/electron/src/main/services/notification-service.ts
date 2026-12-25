@@ -1,15 +1,19 @@
 import { productWindows } from '../window-state'
-import { Notification, shell, systemPreferences, type BrowserWindow } from 'electron'
+import { app, Notification, shell, type BrowserWindow } from 'electron'
 import type { DevicePairingNotificationLanguage } from '@lody/shared/electron-ipc'
 import { normalizeSupportedLanguage, type SupportedLanguage } from '@lody/shared/language'
 import type {
-  GetNotificationPermissionStatusResult,
-  NotificationPermissionState,
   OpenSystemNotificationSettingsResult,
   ShowSessionCompletionNotificationInput,
   ShowSessionCompletionNotificationResult
 } from '../types'
 import { formatUnknownError } from '../utils'
+import { desktopInstallationProfile } from '../platform'
+import {
+  loadMacNotificationPermission,
+  notificationPermission,
+  notificationSettingsUrls
+} from './notification-permission'
 import { showNativeNotification } from './notification-delivery'
 
 const DEVICE_PAIRING_COPY: Record<SupportedLanguage, { title: string; body: string }> = {
@@ -47,94 +51,37 @@ const DEVICE_PAIRING_COPY: Record<SupportedLanguage, { title: string; body: stri
   }
 }
 
-function getNotificationSettingsUrls(platform: NodeJS.Platform): string[] {
-  if (platform === 'darwin') {
-    return [
-      'x-apple.systempreferences:com.apple.Notifications-Settings.extension',
-      'x-apple.systempreferences:com.apple.preference.notifications'
-    ]
-  }
-  if (platform === 'win32') {
-    return ['ms-settings:notifications']
-  }
-  return []
-}
-
-function normalizeNotificationAuthorizationStatus(
-  authorizationStatus: string | undefined
-): NotificationPermissionState {
-  if (!authorizationStatus) {
-    return 'default'
-  }
-
-  const normalized = authorizationStatus.toLowerCase()
-  if (normalized === 'authorized' || normalized === 'granted') {
-    return 'granted'
-  }
-  if (normalized === 'denied' || normalized === 'restricted') {
-    return 'denied'
-  }
-  return 'default'
-}
-
-function focusWindow(window: BrowserWindow): void {
-  if (window.isMinimized()) {
-    window.restore()
-  }
-  if (!window.isVisible()) {
-    window.show()
-  }
-  window.focus()
-}
-
 export class NotificationService {
   private readonly activeNotifications = new Set<Notification>()
 
-  constructor(private readonly getMainWindow: () => BrowserWindow | null) {}
+  constructor(
+    private readonly getTargetWindow: (options?: {
+      workspaceSlug?: string | null
+    }) => BrowserWindow | null,
+    private readonly focusTargetWindow: (window: BrowserWindow) => void
+  ) {}
 
-  getPermissionStatus(): GetNotificationPermissionStatusResult {
-    const supported = Notification.isSupported()
-    if (!supported) {
-      return { supported: false, permission: 'default', source: 'renderer' }
-    }
+  private readonly permissionHost = {
+    platform: process.platform,
+    appName: app.isPackaged ? desktopInstallationProfile.desktopProductName : 'Electron',
+    isSupported: () => Notification.isSupported(),
+    loadMac: () => loadMacNotificationPermission(app.isPackaged, app.getAppPath())
+  }
 
-    const maybeGetter = (
-      systemPreferences as unknown as {
-        getNotificationSettings?: () => {
-          authorizationStatus?: string
-        }
-      }
-    ).getNotificationSettings
+  getPermissionStatus() {
+    return notificationPermission(this.permissionHost, 'read')
+  }
 
-    if (typeof maybeGetter === 'function') {
-      try {
-        const settings = maybeGetter.call(systemPreferences)
-        const permission = normalizeNotificationAuthorizationStatus(settings?.authorizationStatus)
-        return {
-          supported: true,
-          permission,
-          source: 'system'
-        }
-      } catch (error) {
-        return {
-          supported: true,
-          permission: 'default',
-          source: 'system',
-          error: formatUnknownError(error)
-        }
-      }
-    }
-
-    return {
-      supported: true,
-      permission: 'default',
-      source: 'renderer'
-    }
+  requestPermission() {
+    return notificationPermission(this.permissionHost, 'request')
   }
 
   async openSystemSettings(): Promise<OpenSystemNotificationSettingsResult> {
     const platform = process.platform
-    const urls = getNotificationSettingsUrls(platform)
+    const urls = notificationSettingsUrls(
+      platform,
+      app.isPackaged ? desktopInstallationProfile.desktopAppId : undefined
+    )
     if (urls.length === 0) {
       return {
         opened: false,
@@ -181,8 +128,8 @@ export class NotificationService {
       silent: true
     })
     notification.on('click', () => {
-      const window = this.getMainWindow()
-      if (window && !window.isDestroyed()) focusWindow(window)
+      const window = this.getTargetWindow()
+      if (window && !window.isDestroyed()) this.focusTargetWindow(window)
     })
     return showNativeNotification(notification, this.activeNotifications)
   }
@@ -209,13 +156,13 @@ export class NotificationService {
     })
 
     notification.on('click', () => {
-      const mainWindow = this.getMainWindow()
-      if (!mainWindow || mainWindow.isDestroyed()) {
+      const targetWindow = this.getTargetWindow({ workspaceSlug: input.workspaceSlug })
+      if (!targetWindow || targetWindow.isDestroyed()) {
         return
       }
 
-      focusWindow(mainWindow)
-      const contents = mainWindow.webContents
+      this.focusTargetWindow(targetWindow)
+      const contents = targetWindow.webContents
       if (!contents || contents.isDestroyed()) {
         return
       }

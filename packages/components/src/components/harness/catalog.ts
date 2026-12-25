@@ -1,20 +1,18 @@
 /* Presentation types and pairing choices. Provider availability comes from Sorbet. */
 
-/** The product the copy and shell name. */
-export const BRAND = 'Lody';
-export const CLI = 'lody';
-
 export type DeviceKind = 'laptop' | 'desktop' | 'server' | 'cloud';
 export type DeviceStatus = 'online' | 'idle' | 'offline';
 
 /**
  * The drawn machine row. `id` is the machine's `MachineId` — the harness
- * store keys selection and per-device overrides by it. `MachineViewMeta`
+ * store keys selection and setup progress by it. `MachineViewMeta`
  * carries no `arch`, so the drawn "System" fact is the OS label alone.
  */
 export interface Device {
   id: string;
   name: string;
+  /** True when the underlying machine record has no custom name (`machine.name` is empty). */
+  unnamed?: boolean;
   kind: DeviceKind;
   os: string;
   host: string;
@@ -36,15 +34,32 @@ export interface Provider {
   methods: AuthenticationMethod[];
 }
 
+const graphemeSegmenter =
+  typeof Intl !== 'undefined' && typeof Intl.Segmenter === 'function'
+    ? new Intl.Segmenter(undefined, { granularity: 'grapheme' })
+    : null;
+
+/** Extracts the first full Unicode grapheme cluster so emoji surrogate pairs never split into `""`. */
+export function firstGrapheme(value: string, fallback = '?'): string {
+  const trimmed = value.trim();
+  if (!trimmed) return fallback;
+  if (graphemeSegmenter) {
+    const first = graphemeSegmenter.segment(trimmed)[Symbol.iterator]().next().value;
+    if (first?.segment) return first.segment;
+  }
+  return Array.from(trimmed)[0] ?? fallback;
+}
+
 /** Presentation only: every advertised provider gets a row, including unknown ids. */
 export function providerAppearance(id: string, name: string) {
-  return { id, name, mark: name.slice(0, 1).toUpperCase() || '?', tint: '#64748b' };
+  return { id, name, mark: firstGrapheme(name, '?').toUpperCase(), tint: '#64748b' };
 }
 
 export function providerRows(
   methods: AuthenticationMethod[],
   connectedIds: string[] = [],
-  customIds: string[] = []
+  customIds: string[] = [],
+  overriddenIds: string[] = []
 ): Provider[] {
   const rows = new Map<string, Provider>();
   for (const method of methods) {
@@ -65,7 +80,7 @@ export function providerRows(
     ...customIds,
     ...methods.filter((method) => method.isCustom).map((method) => method.providerId),
   ]);
-  for (const id of connectedIds) {
+  for (const id of [...connectedIds, ...overriddenIds]) {
     if (!rows.has(id) && !custom.has(id)) {
       rows.set(id, { ...providerAppearance(id, id), kind: 'token', methods: [] });
     }
@@ -115,9 +130,6 @@ export const AUTONOMY: { id: Autonomy; title: string; body: string; example: str
   },
 ];
 
-export type FsScope = 'workspace' | 'home' | 'full';
-export type Network = 'off' | 'allowlist' | 'on';
-
 export const GUARDED_ACTIONS: { id: string; label: string }[] = [
   { id: 'push', label: 'git push' },
   { id: 'delete', label: 'Delete files' },
@@ -126,10 +138,3 @@ export const GUARDED_ACTIONS: { id: string; label: string }[] = [
   { id: 'spend', label: 'Spend money' },
   { id: 'deploy', label: 'Deploy' },
 ];
-
-/**
- * The stored effort pick. The values an agent advertises are its own
- * (`minimal`..`max` on some, `low`..`ultra` on others), so this is any option
- * value — the classic ladder stays as the type's documentation.
- */
-export type Effort = string;

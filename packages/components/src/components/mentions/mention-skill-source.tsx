@@ -7,8 +7,10 @@ import {
   getRegisteredSkillDirs,
   getRegisteredSystemSkillDirs,
   isRegisteredSkillAgentType,
+  type AgentAccountKind,
   type AgentConfigCliType,
   type ProjectSkill,
+  type ProjectSkillGroup,
   type ProjectSkillScope,
   type TextRewrite,
 } from '@lody/shared';
@@ -51,6 +53,7 @@ export type SkillMentionAgent = {
   agentType: string;
   machineId?: string;
   magpieGatewayUrl?: string;
+  accountKind?: AgentAccountKind;
 };
 
 export type SkillMentionItem = {
@@ -80,13 +83,26 @@ export function getSkillMentionToken(skill: Pick<ProjectSkill, 'name' | 'relativ
 }
 
 export function buildSkillMentionItems(
-  groups: ReadonlyArray<{ scope: ProjectSkillScope; dir: string; skills: readonly ProjectSkill[] }>
+  groups: ReadonlyArray<{
+    scope: ProjectSkillScope;
+    dir: string;
+    sourceKind?: ProjectSkillGroup['sourceKind'];
+    skills: readonly ProjectSkill[];
+  }>
 ): SkillMentionItem[] {
-  // One item per skill (NOT deduped here — duplicates/symlinks are kept so the
-  // provider filter and token dedup below run over the full set).
+  // One item per materialized skill (NOT deduped here — duplicates/symlinks are
+  // kept so the provider filter and token dedup below run over the full set).
+  // Read-only `skills-lock.json` entries are excluded because they are not on
+  // disk in a fresh worktree unless Worktree setup installs them.
   const items: SkillMentionItem[] = [];
   for (const group of groups) {
+    if (group.sourceKind === 'lockfile') {
+      continue;
+    }
     for (const skill of group.skills) {
+      if (skill.lockfile) {
+        continue;
+      }
       const token = getSkillMentionToken(skill);
       if (!token) {
         continue;
@@ -196,10 +212,12 @@ export function getAllowedSkillMentionDirs(
     return null;
   }
   const agent = { cliType: skillAgent.cliType, agentType: skillAgent.agentType };
+  const isMagpieCodex =
+    agent.cliType === 'builtin' &&
+    agent.agentType === 'codex' &&
+    (Boolean(skillAgent.magpieGatewayUrl) || skillAgent.accountKind === 'gateway');
   return new Set([
-    ...(agent.cliType === 'builtin' && agent.agentType === 'codex' && skillAgent.magpieGatewayUrl
-      ? MAGPIE_CODEX_SKILLS.map((name) => '~/.codex/skills/' + name)
-      : []),
+    ...(isMagpieCodex ? MAGPIE_CODEX_SKILLS.map((name) => '~/.codex/skills/' + name) : []),
     ...getRegisteredSkillDirs([agent]),
     ...getRegisteredGlobalSkillDirs([agent]),
     ...getRegisteredSystemSkillDirs([agent]),
@@ -491,9 +509,11 @@ export function useMentionProjectSkills(
   const groups = React.useMemo(
     () => [
       ...projectSkillState.groups.filter(
-        (group) => !localProject || !globalSkillsSource || group.scope === 'project'
+        (group) =>
+          group.sourceKind !== 'lockfile' &&
+          (!localProject || !globalSkillsSource || group.scope === 'project')
       ),
-      ...globalSkillState.groups,
+      ...globalSkillState.groups.filter((group) => group.sourceKind !== 'lockfile'),
     ],
     [localProject, globalSkillsSource, projectSkillState.groups, globalSkillState.groups]
   );

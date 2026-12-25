@@ -23,13 +23,34 @@ const DEFAULT_DISCOVERY_BUDGET_MS = 15_000;
 
 const SKIPPED_NON_GITLAB_HOSTS = new Set([
   'github.com',
-  'www.github.com',
   'bitbucket.org',
-  'www.bitbucket.org',
-  'ssh.dev.azure.com',
-  'dev.azure.com',
   'source.developers.google.com',
+  'gitee.com',
+  'codeberg.org',
+  'gitea.com',
+  'git.sr.ht',
 ]);
+
+const SKIPPED_NON_GITLAB_SUFFIXES = ['codeup.aliyun.com', 'coding.net', 'dev.azure.com'] as const;
+
+export function isSkippedNonGitLabHost(hostname: string): boolean {
+  const bare = hostname
+    .trim()
+    .toLowerCase()
+    .replace(/^www\./, '');
+  if (!bare) return false;
+  if (SKIPPED_NON_GITLAB_HOSTS.has(bare)) return true;
+  return SKIPPED_NON_GITLAB_SUFFIXES.some(
+    (suffix) => bare === suffix || bare.endsWith(`.${suffix}`)
+  );
+}
+
+const SOURCE_CONFIDENCE: Record<DiscoveredGitHostSource, 'explicit' | 'inferred'> = {
+  glab: 'explicit',
+  env: 'explicit',
+  'local-project': 'inferred',
+  'ssh-config': 'inferred',
+};
 
 export type LocalProjectDiscoveryHint = {
   name: string;
@@ -126,7 +147,7 @@ function deriveCandidateFromRemoteUrl(
   if (!parsed) return null;
 
   const hostname = parsed.hostname.toLowerCase();
-  if (SKIPPED_NON_GITLAB_HOSTS.has(hostname)) return null;
+  if (isSkippedNonGitLabHost(hostname)) return null;
 
   if (parsed.scheme === 'http' || parsed.scheme === 'https') {
     const origin = `${parsed.scheme}://${parsed.host}`;
@@ -141,7 +162,7 @@ function deriveCandidateFromRemoteUrl(
 
   const mappedHost = sshAliasToHost.get(hostname);
   const effectiveHost = mappedHost ?? hostname;
-  if (SKIPPED_NON_GITLAB_HOSTS.has(effectiveHost)) return null;
+  if (isSkippedNonGitLabHost(effectiveHost)) return null;
   const base = normalizeGitHostBaseUrl(`https://${effectiveHost}`);
   if (!base) return null;
   return {
@@ -266,7 +287,7 @@ export async function discoverGitLabHostCandidates(args: {
     if (
       entry.hostName === 'gitlab.com' ||
       entry.hostName === 'www.gitlab.com' ||
-      SKIPPED_NON_GITLAB_HOSTS.has(entry.hostName)
+      isSkippedNonGitLabHost(entry.hostName)
     ) {
       continue;
     }
@@ -293,7 +314,7 @@ export async function discoverGitLabHostCandidates(args: {
   const resolved = await mapWithConcurrency(
     [...candidates.values()],
     4,
-    async (acc): Promise<DiscoveredGitHostCandidate> => {
+    async (acc): Promise<DiscoveredGitHostCandidate | null> => {
       const alreadyConfigured = manualIds.has(acc.id);
       const existing = storedById.get(acc.id);
       const instanceConfig: GitLabInstanceConfig =
@@ -322,7 +343,7 @@ export async function discoverGitLabHostCandidates(args: {
           timeoutMs: probeTimeoutMs,
           signal: budgetSignal,
         });
-        serverVersion = probe.serverVersion;
+        if ('serverVersion' in probe) serverVersion = probe.serverVersion;
         if (probe.status === 'connected') {
           probeStatus = 'gitlab-ready';
           account = probe.account;
@@ -330,8 +351,26 @@ export async function discoverGitLabHostCandidates(args: {
           probeStatus = 'gitlab-auth-required';
           error = probe.error;
         } else {
-          probeStatus = probe.tlsError ? 'tls-error' : 'unreachable';
-          error = probe.error;
+          switch (probe.reason) {
+            case 'not-gitlab': {
+              // Drop unconfigured inferred remotes whose HTTP probe confirms a non-GitLab server.
+              const isExplicitSource =
+                Boolean(existing) ||
+                [...acc.sources].some((source) => SOURCE_CONFIDENCE[source] === 'explicit');
+              if (!isExplicitSource) return null;
+              probeStatus = 'unreachable';
+              error = probe.error;
+              break;
+            }
+            case 'tls-error':
+              probeStatus = 'tls-error';
+              error = probe.error;
+              break;
+            case 'network-or-http':
+              probeStatus = 'unreachable';
+              error = probe.error;
+              break;
+          }
         }
       }
 
@@ -353,13 +392,15 @@ export async function discoverGitLabHostCandidates(args: {
     }
   );
 
-  return resolved.sort((a, b) => {
-    if (a.alreadyConfigured !== b.alreadyConfigured) return a.alreadyConfigured ? 1 : -1;
-    const statusDelta = PROBE_ORDER[a.probeStatus] - PROBE_ORDER[b.probeStatus];
-    if (statusDelta !== 0) return statusDelta;
-    if (b.projectNames.length !== a.projectNames.length) {
-      return b.projectNames.length - a.projectNames.length;
-    }
-    return a.baseUrl.localeCompare(b.baseUrl);
-  });
+  return resolved
+    .filter((item): item is DiscoveredGitHostCandidate => item !== null)
+    .sort((a, b) => {
+      if (a.alreadyConfigured !== b.alreadyConfigured) return a.alreadyConfigured ? 1 : -1;
+      const statusDelta = PROBE_ORDER[a.probeStatus] - PROBE_ORDER[b.probeStatus];
+      if (statusDelta !== 0) return statusDelta;
+      if (b.projectNames.length !== a.projectNames.length) {
+        return b.projectNames.length - a.projectNames.length;
+      }
+      return a.baseUrl.localeCompare(b.baseUrl);
+    });
 }

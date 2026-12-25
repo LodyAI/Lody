@@ -1,83 +1,99 @@
 ---
 title: "Funciones de equipo"
-description: "Usa las funciones de equipo de Lody para invitar miembros, gestionar permisos, compartir sesiones, consultar el uso y controlar la visibilidad de las máquinas."
+description: "Invita miembros al espacio de trabajo, configura permisos de Propietario/Administrador/Miembro, controla la visibilidad de máquinas y recursos, filtra sesiones de compañeros, haz seguimiento del uso de IA y exporta datos del espacio de trabajo."
 ---
 
 # Funciones de equipo
 
-Lody ha admitido la colaboración en equipo desde el primer día. Puedes compartir configuraciones de agente y el
-contexto completo de la conversación con tu equipo. Hay más capacidades de equipo planificadas, como documentos compartidos,
-menciones a miembros y gestión de tareas.
-
-Para invitar a un compañero de equipo **a una sesión de agente de programación existente** y que pueda continuar la misma
-conversación, diffs y worktree —no solo leer una transcripción—, consulta
-[Compartir una sesión de agente de programación](/es/docs/session-handoff). Un enlace para compartir es un registro, no esa
-transferencia en vivo: [Enlace para compartir vs. transferencia en vivo](/es/docs/compare/share-link-vs-live-handoff).
-
-Para ejecutar varios agentes a la vez —worktrees aislados, modelos combinados y sesiones visibles para el equipo—, consulta
-[Agentes de programación en paralelo](/es/docs/parallel-agents).
+Los espacios de trabajo de Lody permiten a los equipos colaborar alrededor de proyectos compartidos, [Roles de agente](/es/docs/agent-roles), [traspasos de sesiones](/es/docs/session-handoff) en vivo y notas de [Today](/es/docs/today-notes), manteniendo al mismo tiempo privado el portátil personal de cada miembro hasta que decida compartirlo explícitamente.
 
 ## Invitar miembros
 
-Ve a **Configuración** -> **Miembros** y haz clic en **Invitar miembro**.
-Introduce el correo electrónico del miembro y elige su rol antes de enviar la invitación.
+<SettingsSpotlightPreview locale="es" target="members" />
 
-Después de invitarlo, el miembro recibe una invitación por correo electrónico. También puedes copiar el enlace de invitación y enviarlo
-manualmente.
+Los **Propietarios** y **Administradores** del espacio de trabajo gestionan la membresía en **Configuración → Miembros**:
 
-## Cambiar permisos de miembros
+1. Haz clic en **Invitar miembro**, introduce el correo electrónico del compañero y elige su rol.
+2. Recibirá una invitación por correo electrónico, o puedes copiar el enlace de invitación y enviárselo directamente.
+3. Usa las acciones de fila a la derecha de la lista de miembros para cambiar el rol de un miembro o eliminarlo del espacio de trabajo.
 
-Los propietarios y administradores del espacio de trabajo pueden cambiar los permisos de un miembro desde la acción de editar en el lado derecho
-de la lista de miembros.
+## Roles y permisos
 
-## Eliminar miembros
+| Capacidad | Propietario (Owner) | Administrador (Admin) | Miembro (Member) |
+| --- | --- | --- | --- |
+| Iniciar sesiones, usar máquinas compartidas y roles compartidos, editar Today | Sí | Sí | Sí |
+| Compartir o dejar de compartir máquinas **propias**, proyectos locales y roles privados | Sí | Sí | Sí |
+| Invitar y eliminar miembros, cambiar roles de Miembro/Administrador | Sí | Sí | No |
+| Gestionar ajustes del espacio de trabajo, facturación e integraciones | Sí | Sí | No |
+| **Importar y exportar** datos del espacio de trabajo | Sí | Sí | No |
+| Transferir o eliminar el espacio de trabajo / gestionar el rol de Propietario | Sí | No | No |
 
-Los propietarios y administradores del espacio de trabajo pueden eliminar miembros mediante la acción de eliminar en el lado derecho de la
-lista de miembros.
+## Matriz de visibilidad de recursos
 
-## Ver sesiones de otros miembros
+Unirse a un espacio de trabajo nunca expone tu máquina local ni tus secretos. Cada recurso tiene un límite predeterminado claro:
 
-En la página de inicio, usa el filtro de la barra lateral para alternar entre **Mis tareas** y **Todas las tareas** (en
-móvil, **Tareas del equipo**). De forma predeterminada, la lista muestra **Todas las tareas**. Los avatares indican quién inició cada
-sesión.
-
-## Uso de tokens por miembro
-
-En **Configuración** -> **Uso de IA**, puedes ver el uso total de tokens de IA y los gráficos de tendencias. Usa
-**Por miembro** para revisar el desglose de uso por cada miembro.
-
-<img src="/_docs-assets/token-by-member.png" alt="" />
+| Recurso | Visibilidad predeterminada | Cómo funciona la compartición |
+| --- | --- | --- |
+| **Máquinas** | Privada | El propietario activa **Compartir máquina** en **Configuración → Máquinas** |
+| **Proyectos locales** | Privado | El propietario de la máquina activa la visibilidad en equipo del proyecto (o mediante **Compartir con el equipo…**) |
+| **Sesiones** | Privada si corre en una máquina privada | Visible en **Todas las tareas** cuando se comparten la máquina propietaria (y el proyecto local) |
+| **Roles de agente** | Privado | El creador activa **Compartir con el espacio de trabajo** (se ejecuta en su máquina vinculada; no guarda secretos) |
+| **Proveedores de IA** | Configuración local por máquina | Las credenciales permanecen en la máquina; los compañeros solo los invocan si esa máquina está compartida |
+| **Servidores MCP** | Configuración por máquina / espacio de trabajo | Configurados por máquina o adjuntados por sesión/programación |
 
 ## Visibilidad de máquinas del equipo
 
-Cada máquina que registras es **privada de forma predeterminada**. Unirte al espacio de trabajo de otra persona no
-expone tu propia máquina de desarrollo, y otros miembros no pueden verla en su lista de máquinas ni iniciar
-sesiones en ella.
+Cada máquina que conectas a Lody es **privada por defecto**. Unirte al espacio de trabajo de otro equipo no hace visible tu ordenador personal para los compañeros y nadie más puede ejecutar tareas en él salvo que lo autorices expresamente.
 
-Cuando quieras que tus compañeros de equipo accedan a una máquina específica —por ejemplo, un servidor de compilación compartido o un
-worker en la nube—, puedes compartirla explícitamente con el espacio de trabajo.
+### Compartir o dejar de compartir una máquina
 
-### Compartir una máquina
+<SettingsSpotlightPreview locale="es" target="machines-share" />
 
-1. Ve a **Configuración** -> **Máquinas**.
-2. Busca la máquina en **Mis máquinas**.
-3. Activa el interruptor **Compartir máquina**.
+1. Abre **Configuración → Máquinas**.
+2. Localiza el dispositivo en **Mis máquinas**.
+3. Activa **Compartir máquina** (solo el propietario de la máquina puede cambiar este ajuste).
 
-La máquina aparecerá entonces en **Máquinas del equipo** para los demás miembros, quienes podrán seleccionarla al
-crear una sesión. Puedes desactivar el interruptor en cualquier momento; una vez que deja de compartirse, la máquina
-desaparece de las listas de máquinas de los demás miembros y sus barras laterales de sesiones dejan de recibir las
-conversaciones que se ejecutan en ella.
+Qué cambia inmediatamente al compartirla:
 
-Solo el propietario de una máquina puede cambiar su estado de uso compartido.
+- **Lista de máquinas:** la máquina aparece en **Máquinas del equipo** para todos los miembros del espacio de trabajo. Los dispositivos privados permanecen exclusivamente en **Mis máquinas** de su propietario.
+- **Creación de sesiones:** los miembros solo pueden lanzar sesiones en sus propias máquinas y en las máquinas del equipo actualmente compartidas.
+- **Sincronización en la barra lateral:** las conversaciones en máquinas privadas nunca se sincronizan en las barras laterales de otros miembros. Desactivar **Compartir máquina** oculta la máquina y detiene de inmediato la sincronización de sus sesiones con los compañeros.
 
-### Qué significa «compartida»
+## Filtrar sesiones de compañeros en Todas las tareas
 
-- **Visibilidad en la lista**: las máquinas compartidas aparecen en la sección `Team Machines` de la configuración de máquinas de cada
-  miembro. Las máquinas no compartidas permanecen únicamente en `My Machines` del propietario.
-- **Accesibilidad de sesiones**: las sesiones solo pueden crearse en máquinas a las que el creador tiene acceso:
-  sus propias máquinas, más cualquier máquina de equipo compartida en ese momento.
-- **Barra lateral de conversaciones**: las sesiones que se ejecutan en una máquina no compartida no se sincronizan en las
-  barras laterales de otros miembros.
+En la barra lateral de inicio, cambia entre **Mis tareas** y **Todas las tareas** (en móvil, **Tareas del equipo**); la lista muestra **Todas las tareas** por defecto, con avatares de miembros que indican quién es el propietario de cada sesión.
 
-Unirse a un espacio de trabajo y conceder acceso a tus máquinas están completamente desacoplados: puedes invitar a
-compañeros de equipo sin preocuparte de que tu portátil personal se convierta en un worker compartido.
+En escritorio, abre el submenú de filtro **Tareas** (o pulsa `F` en la barra lateral) para marcar compañeros específicos; escribe unas letras para saltar directo a un nombre. La barra lateral muestra una barra de filtro activo como **El propietario es alguno de Alice, Bob +3**; haz clic en los nombres para ajustar o en `×` para volver a **Todas las tareas**.
+
+<SessionListPreview locale="es" />
+
+## Supervisa el uso de IA por miembro
+
+Abre **Configuración → Uso de IA** para revisar totales de tokens, desgloses de coste estimado y tendencias por rango temporal (`24h`, `7d`, `30d`, todo el historial), desglosados por **modelo** y **miembro**. Consulta [Uso y cuota](/es/docs/usage-and-quota) para notas sobre precios y costes parciales.
+
+<UsagePreview locale="es" />
+
+## Exportación e importación del espacio de trabajo
+
+Los Propietarios y Administradores pueden respaldar o migrar un espacio de trabajo desde **Configuración → Espacio de trabajo → Importar y exportar** (escritorio) o mediante la CLI (`lody workspace export --out <archivo>` y `lody workspace import <archivo>`).
+
+<Callout type="warn" title="Los paquetes de exportación están en texto plano">
+  Un paquete de exportación de espacio de trabajo incluye conversaciones, metadatos, notas de Today y adjuntos en texto plano. Guarda los archivos exportados de forma segura y borra las copias temporales al terminar.
+</Callout>
+
+## Siguiente paso
+
+<Cards>
+  <Card href="/es/docs/session-handoff" title="Compartir y traspasar una sesión">
+    Invita a un compañero a una sesión existente para que continúe en el worktree y diffs en vivo.
+  </Card>
+  <Card href="/es/docs/usage-and-quota" title="Uso y cuota">
+    Supervisa ventanas de límite de tasa de proveedores, consumo de tokens y gasto estimado.
+  </Card>
+  <Card href="/es/docs/machines" title="Máquinas">
+    Conecta portátiles, servidores Linux y máquinas compartidas de compilación a tu espacio de trabajo.
+  </Card>
+  <Card href="/es/docs/agent-roles" title="Roles de agente">
+    Comparte preajustes reutilizables de máquina, modelo y prompt en todo tu espacio de trabajo.
+  </Card>
+</Cards>

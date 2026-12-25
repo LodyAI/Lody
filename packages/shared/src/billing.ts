@@ -1,5 +1,3 @@
-import type { MessageQueueItem, SessionHistory } from './schema';
-
 export const BILLING_PLAN_TIERS = ['free', 'plus', 'enterprise'] as const;
 export type BillingPlanTier = (typeof BILLING_PLAN_TIERS)[number];
 export type PaidBillingPlanTier = Exclude<BillingPlanTier, 'free'>;
@@ -7,8 +5,6 @@ export type PaidBillingPlanTier = Exclude<BillingPlanTier, 'free'>;
 export const FREE_WORKSPACE_LIMIT = 2;
 export const FREE_WORKSPACE_MEMBER_LIMIT = 3;
 export const FREE_SESSION_LIMIT_PER_WORKSPACE = 200;
-export const FREE_SESSION_TURN_LIMIT = 30;
-export const FREE_SESSION_TURN_WARNING_REMAINING = 5;
 
 export type SessionQuotaKind = 'session_create' | 'session_turn';
 
@@ -32,14 +28,12 @@ export function formatSessionQuotaRejection(
   kind: SessionQuotaKind,
   rejection: BillingQuotaRejection
 ): string {
-  if (rejection.reason === 'checkout_pending') {
+  if (rejection.reason === 'checkout_pending' || kind === 'session_turn') {
     return kind === 'session_create'
       ? 'Complete checkout before creating sessions in this workspace.'
       : 'Complete checkout before sending messages in this workspace.';
   }
-  return kind === 'session_create'
-    ? `Free workspaces can create up to ${rejection.limit} sessions (currently ${rejection.current}).`
-    : `Free sessions can accept up to ${rejection.limit} user turns (currently ${rejection.current}).`;
+  return `Free workspaces can create up to ${rejection.limit} sessions (currently ${rejection.current}).`;
 }
 
 /**
@@ -96,19 +90,20 @@ export function evaluateSessionCreateQuota(
   });
 }
 
-export function countSessionUserTurns(history: readonly Pick<SessionHistory, 'role'>[]): number {
-  return history.reduce((count, entry) => count + (entry.role === 'user' ? 1 : 0), 0);
-}
-
-export function countPendingQueuedUserTurns(
-  queue: readonly Pick<MessageQueueItem, 'task'>[] | null | undefined
-): number {
-  return queue?.length ?? 0;
-}
-
-export function countBillableSessionTurns(args: {
-  history: readonly Pick<SessionHistory, 'role'>[];
-  queue?: readonly Pick<MessageQueueItem, 'task'>[] | null;
-}): number {
-  return countSessionUserTurns(args.history) + countPendingQueuedUserTurns(args.queue);
+/**
+ * Per-turn send admission. Free workspaces have no per-session turn cap;
+ * only workspaces with an incomplete checkout are blocked from sending.
+ */
+export function evaluateSessionTurnQuota(
+  entitlement: BillingQuotaEntitlement
+): BillingQuotaAdmission {
+  if (entitlement.checkoutPending) {
+    return {
+      allowed: false,
+      reason: 'checkout_pending',
+      current: 0,
+      limit: 0,
+    };
+  }
+  return { allowed: true };
 }

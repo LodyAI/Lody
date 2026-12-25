@@ -172,6 +172,10 @@ function createForkHarness(
     getOrCreateSessionDoc: vi.fn(async (sessionId: SessionId) =>
       sessionId === sourceSessionId ? sourceDoc : targetDoc
     ),
+    readSessionDocTransiently: vi.fn(
+      async (sessionId: SessionId, read: (doc: unknown) => Promise<unknown>) =>
+        await read(sessionId === sourceSessionId ? sourceDoc : targetDoc)
+    ),
     getAgentConfigById: vi.fn(async () => ({
       customAcp: undefined,
       runtimeOverrides: undefined,
@@ -237,7 +241,7 @@ function createForkHarness(
     })),
     cleanupForkWorktree: vi.fn(async () => undefined),
   };
-  const logger = { error: vi.fn(), warn: vi.fn() };
+  const logger = { debug: vi.fn(), info: vi.fn(), warn: vi.fn(), error: vi.fn() };
   const userResolver = {
     resolve: vi.fn(async (_userId: string) => ({ name: 'User', email: 'user@example.com' })),
   };
@@ -442,6 +446,17 @@ const importedHistory: NonNullable<SessionMeta['externalHistory']> = {
 };
 
 describe('SessionForkService durability boundary', () => {
+  it('never copies a private source into a team conversation', async () => {
+    const h = createForkHarness();
+    expect(
+      await h.service.fork({ ...forkSpec, sourceSessionId: 'ps1_private' as SessionId })
+    ).toMatchObject({
+      success: false,
+      error: { code: 'FORK_UNAVAILABLE' },
+    });
+    expect(h.repo.upsertDocMeta).not.toHaveBeenCalled();
+  });
+
   it('refuses a conflicted imported source before creating a target', async () => {
     const h = createForkHarness(undefined, {
       sourceMeta: {
@@ -912,7 +927,7 @@ describe('SessionForkService durability boundary', () => {
     expect(harness.persistPendingChanges).toHaveBeenLastCalledWith('session-fork-rollback');
   });
 
-  it('requires confirmation for a dirty source without reserving the target', async () => {
+  it('requires confirmation for a dirty source without creating or reserving the target', async () => {
     const harness = createForkHarness(undefined, {
       worktree: { dirty: true, headSha: 'a'.repeat(40) },
     });
@@ -927,8 +942,211 @@ describe('SessionForkService durability boundary', () => {
       disposition: 'confirmation-required',
       reason: 'SOURCE_WORKTREE_DIRTY',
     });
+    expect(harness.workspaceDocument.getOrCreateSessionDoc.mock.calls.map(([id]) => id)).toEqual([
+      sourceSessionId,
+    ]);
+    expect(harness.workspaceDocument.readSessionDocTransiently).not.toHaveBeenCalled();
+    expect(await harness.repo.getDocMeta(getSessionRoomId(targetSessionId))).toBeUndefined();
     expect(harness.targetDoc.setForkOperation).not.toHaveBeenCalled();
     expect(harness.sessionManager.createSession).not.toHaveBeenCalled();
+    expect(harness.logger.debug).toHaveBeenCalledWith(
+      expect.stringContaining(
+        `source=${sourceSessionId} target=${targetSessionId} outcome=confirmation-required`
+      )
+    );
+  });
+
+  it('completes a dirty-source worktree fork on confirmation retry without leaving orphans', async () => {
+    const harness = createForkHarness(undefined, {
+      worktree: { dirty: true, headSha: 'a'.repeat(40) },
+    });
+    const worktreeSpec = { ...forkSpec, targetContext: { kind: 'new-worktree' as const } };
+
+    for (let attempt = 0; attempt < 2; attempt += 1) {
+      expect(await harness.service.fork(worktreeSpec)).toMatchObject({
+        success: false,
+        disposition: 'confirmation-required',
+      });
+    }
+    expect(harness.workspaceDocument.getOrCreateSessionDoc.mock.calls.map(([id]) => id)).toEqual([
+      sourceSessionId,
+      sourceSessionId,
+    ]);
+
+    const retry = await harness.service.fork({
+      ...forkSpec,
+      targetContext: { kind: 'new-worktree', acknowledgeDirtySource: true },
+    });
+    expect(retry).toMatchObject({ success: true, disposition: 'accepted' });
+    await vi.waitFor(() =>
+      expect(harness.persistPendingChanges).toHaveBeenCalledWith('session-fork-commit')
+    );
+    await vi.waitFor(() => expect(harness.markers).toEqual([]));
+    expect(harness.repo.upsertDocMeta).toHaveBeenCalledWith(
+      getSessionRoomId(targetSessionId),
+      expect.objectContaining({
+        id: targetSessionId,
+        acpSessionId: 'acp-target',
+      })
+    );
+    expect(harness.targetDoc.setForkOperation).toHaveBeenLastCalledWith(undefined);
+    expect(harness.forkOperationStore.record).toHaveBeenCalledWith(
+      expect.objectContaining({
+        targetSessionId,
+        operationId: `session-fork:${targetSessionId}`,
+      })
+    );
+    expect(harness.logger.debug).toHaveBeenCalledWith(
+      expect.stringContaining(`outcome=accepted operationId=session-fork:${targetSessionId}`)
+    );
+  });
+
+  it('adopts an empty orphan target document on confirmation retry', async () => {
+    const harness = createForkHarness(undefined, {
+      worktree: { dirty: true, headSha: 'b'.repeat(40) },
+      targetDocMetaRecord: { meta: {}, deleted: false },
+    });
+
+    const result = await harness.service.fork({
+      ...forkSpec,
+      targetContext: { kind: 'new-worktree', acknowledgeDirtySource: true },
+    });
+
+    expect(result).toMatchObject({ success: true, disposition: 'accepted' });
+    expect(harness.workspaceDocument.readSessionDocTransiently).toHaveBeenCalledWith(
+      targetSessionId,
+      expect.any(Function),
+      { remoteSyncTimeoutMs: 0 }
+    );
+    await vi.waitFor(() =>
+      expect(harness.persistPendingChanges).toHaveBeenCalledWith('session-fork-commit')
+    );
+    await vi.waitFor(() => expect(harness.markers).toEqual([]));
+    expect(harness.repo.upsertDocMeta).toHaveBeenCalledWith(
+      getSessionRoomId(targetSessionId),
+      expect.objectContaining({
+        id: targetSessionId,
+        acpSessionId: 'acp-target',
+      })
+    );
+    expect(harness.targetDoc.setForkOperation).toHaveBeenLastCalledWith(undefined);
+  });
+
+  it('still rejects a real target session collision', async () => {
+    const harness = createForkHarness(undefined, {
+      worktree: { dirty: false, headSha: 'a'.repeat(40) },
+      targetDocMetaRecord: {
+        meta: { id: targetSessionId, title: 'Existing session' },
+        deleted: false,
+      },
+    });
+
+    const result = await harness.service.fork({
+      ...forkSpec,
+      targetContext: { kind: 'new-worktree' },
+    });
+
+    expect(result).toMatchObject({
+      success: false,
+      error: { code: 'TARGET_SESSION_CONFLICT', message: 'Target session id already exists.' },
+    });
+    expect(harness.targetDoc.setForkOperation).not.toHaveBeenCalled();
+    expect(harness.sessionManager.createSession).not.toHaveBeenCalled();
+    expect(harness.forkOperationStore.record).not.toHaveBeenCalled();
+    expect(harness.workspaceDocument.getOrCreateSessionDoc.mock.calls.map(([id]) => id)).toEqual([
+      sourceSessionId,
+    ]);
+    expect(harness.workspaceDocument.readSessionDocTransiently).toHaveBeenCalledTimes(1);
+  });
+
+  it('rejects a target document that already has history instead of adopting it', async () => {
+    const harness = createForkHarness(undefined, {
+      worktree: { dirty: false, headSha: 'a'.repeat(40) },
+      targetDocMetaRecord: { meta: {}, deleted: false },
+      targetHistory: sourceHistory,
+    });
+
+    const result = await harness.service.fork({
+      ...forkSpec,
+      targetContext: { kind: 'new-worktree' },
+    });
+
+    expect(result).toMatchObject({
+      success: false,
+      error: { code: 'TARGET_SESSION_CONFLICT' },
+    });
+    expect(harness.targetDoc.setForkOperation).not.toHaveBeenCalled();
+    expect(harness.forkOperationStore.record).not.toHaveBeenCalled();
+  });
+
+  it('rejects an existing fork operation reserved by another fork spec', async () => {
+    const operation = {
+      id: `session-fork:${targetSessionId}`,
+      sourceSessionId,
+      sourceTurnId: 'different-turn',
+      requestedByUserId: 'user-1',
+      targetContext: 'new-worktree' as const,
+      capturedHeadSha: 'a'.repeat(40),
+      state: 'preparing' as const,
+      phase: 'preparing-worktree' as const,
+      createdAt: '2026-08-16T00:00:00.000Z',
+      updatedAt: '2026-08-16T00:00:00.000Z',
+    };
+    const harness = createForkHarness(undefined, {
+      worktree: { dirty: false, headSha: 'a'.repeat(40) },
+      targetDocMetaRecord: { meta: {}, deleted: false },
+      forkOperation: operation,
+    });
+
+    const result = await harness.service.fork({
+      ...forkSpec,
+      targetContext: { kind: 'new-worktree' },
+    });
+
+    expect(result).toMatchObject({
+      success: false,
+      error: {
+        code: 'TARGET_SESSION_CONFLICT',
+        message: 'Target session id is already reserved by another fork.',
+      },
+    });
+    expect(harness.targetDoc.setForkOperation).not.toHaveBeenCalled();
+    expect(harness.forkOperationStore.record).not.toHaveBeenCalled();
+  });
+
+  it('returns the existing operation for a same-spec worktree fork retry', async () => {
+    const operation = {
+      id: `session-fork:${targetSessionId}`,
+      sourceSessionId,
+      sourceTurnId: 'assistant-1',
+      requestedByUserId: 'user-1',
+      targetContext: 'new-worktree' as const,
+      capturedHeadSha: 'a'.repeat(40),
+      state: 'preparing' as const,
+      phase: 'preparing-worktree' as const,
+      createdAt: '2026-08-16T00:00:00.000Z',
+      updatedAt: '2026-08-16T00:00:00.000Z',
+    };
+    const harness = createForkHarness(undefined, {
+      worktree: { dirty: false, headSha: 'a'.repeat(40) },
+      targetDocMetaRecord: { meta: {}, deleted: false },
+      forkOperation: operation,
+    });
+
+    const result = await harness.service.fork({
+      ...forkSpec,
+      targetContext: { kind: 'new-worktree' },
+    });
+
+    expect(result).toMatchObject({
+      success: true,
+      disposition: 'accepted',
+      operationId: `session-fork:${targetSessionId}`,
+    });
+    expect(harness.workspaceDocument.getOrCreateSessionDoc.mock.calls.map(([id]) => id)).toEqual([
+      sourceSessionId,
+    ]);
+    expect(harness.forkOperationStore.record).not.toHaveBeenCalled();
   });
 
   it('keeps the fork snapshot alive while the source unloads during worktree creation', async () => {

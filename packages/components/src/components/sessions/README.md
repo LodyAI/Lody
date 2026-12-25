@@ -19,7 +19,7 @@ outside the tab order. Pointer opening focuses the menu surface without
 highlighting an action, while keyboard opening and arrow navigation focus rows.
 Both the row and the switch toggle the preference without dismissing the menu.
 
-`ask-user-question-card.tsx` owns interactive and read-only question presentation,
+`ask-user-question-card.tsx` owns interactive, answered read-only, and pending read-only (`readonly_pending`) question presentation,
 including distinct short headers, independent optional notes and secret masking. Its dedicated
 `AskUserQuestionCard` stories cover editing, replay, multiple questions and legacy
 replacement answers. The [answer notes Spec](../../../../../specs/ask-question-answer-notes.md)
@@ -63,7 +63,8 @@ records the label budget, interaction trade-off, and verification limits.
 | `desktop-run-config-menu.tsx`                                   | Desktop run-config dropdown + permission-mode button                                                                                                                                                                                                    |
 | `recent-run-config-menu-group.tsx`                              | "Recently used" run-config entries                                                                                                                                                                                                                      |
 | `composer-agent-role-panel.tsx`, `agent-role-detail-pane.tsx`   | Agent Role selection and the single Role detail pane                                                                                                                                                                                                    |
-| `floating-permission-request.tsx`, `ask-user-question-card.tsx` | Permission/question queue, draft continuity, and answer recovery                                                                                                                                                                                        |
+| `pending-permission-queue.tsx`                                  | Write-free pending permission/question extraction, awaiting-status checks, and queue position navigation shared with read-only readers                                                                                                                 |
+| `floating-permission-request.tsx`, `ask-user-question-card.tsx` | Interactive permission/question composer surface, draft continuity, answer recovery, and question card presentation                                                                                                                                    |
 | `notification-permission-prompt.tsx`                            | Notification permission ask                                                                                                                                                                                                                             |
 | `session-fork-destination-menu.tsx`                             | Fork target choice (shared workspace tab vs. new worktree)                                                                                                                                                                                              |
 | `rename-session-dialog.tsx`                                     | Session rename dialog                                                                                                                                                                                                                                   |
@@ -93,12 +94,12 @@ with the full access description in its accessible name/title.
 | `session-info-bar.tsx`, `session-info-chips.tsx`, `info-chip.tsx`            | Canonical cluster + fixed stage bar above the composer                                               |
 | `session-machine-info.tsx`                                                   | Execution target and its on-demand ownership details                                                 |
 | `session-info-action-state.ts`                                               | Which repository action the context stage offers                                                     |
-| `session-status-strip.tsx`                                                   | Priority-ordered connection/machine status (story coverage only)                                     |
+| `session-status-strip.tsx`                                                   | Priority-ordered connection/machine status; the component itself is rendered only in stories         |
 | `session-syncing-indicator.tsx`                                              | Catch-up spinner pinned to the bar's right edge                                                      |
 | `session-goal-banner.tsx`, `session-goal-control.ts`                         | Goal actions reused by the goal chip                                                                 |
 | `session-plan-bar.tsx`, `session-tasklist-mapping.ts`                        | Plan/tasklist presentation                                                                           |
 | `scheduled-tasks-panel.tsx`                                                  | Scheduled task list reused by the schedule chip                                                      |
-| `session-usage-popover.tsx`                                                  | Context and subscription usage ([display note](../../../../../.agents/notes/implemented/bug-fix/2026-10-01-five-hour-usage-indicator.md)) |
+| `session-usage-popover.tsx`, `use-desktop-composer-footer-budget.ts`, `agent-quota-indicator.tsx` | Context and subscription `% used` indicators and adaptive desktop-strip footer budget ([display note](../../../../../.agents/notes/implemented/bug-fix/2026-10-01-five-hour-usage-indicator.md)) |
 | `pull-request-badge.tsx`, `pr-merge-button.tsx`, `pr-merge-method.ts`        | PR identity and merge split-button                                                                   |
 | `pr-tab-container.tsx`, `pr-tab-view.tsx`, `pr-tab-target.ts`                | PR side-panel tab and target resolution (any GitHub PR, session-isolated)                            |
 | `create-pr-prompt.ts`, `session-pr-prompts.ts`, `session-pr-agent-action.ts` | Agent prompts behind Create PR / Fix CI / Resolve Conflicts                                          |
@@ -203,7 +204,11 @@ MOV, and OGV. It consumes authorized bytes or resource URLs, pauses and releases
 the player when inactive, and preserves file actions on failure. Both
 conversation video attachments and the mobile project browser share this player.
 
-## Usage reset time
+## Usage display and reset time
+
+Quota windows, summary lines, and `% used` tone helpers live in `lib/session-usage.ts` (`buildAgentQuotaDisplayWindows`, `formatUsageSummaryLine`, `formatQuotaResetRelativeTime`, `resolveDesktopStripUsagePlan`); see `AGENTS.md` for the binding Used % and threshold contract.
+
+In desktop composers, `useDesktopComposerFooterBudget` measures the left run-config controls independently of `SessionUsagePopover` (so toggling pills never oscillates) and clips overflowing trigger labels. `desktop-strip` shows 5h/Weekly pills alongside Context when footer space is plentiful (`containerWidth > 280px` with breathing room) or when a window is urgent (`<15%` remaining / `>85%` used) and fits without crushing run-config controls; otherwise it collapses to Context only (or a compact `%` button in ultra-narrow panes, or hidden on new chats with non-urgent quotas), while clicking the trigger still opens the full usage popover.
 
 Each reported reset time in `SessionUsagePopover` has an `ArrowLeftRight` button
 that toggles that row between relative time (the default) and a local date/time

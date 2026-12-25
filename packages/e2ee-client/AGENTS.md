@@ -14,9 +14,10 @@ and [platform rules](../platform/AGENTS.md) before changing these boundaries.
 - Retain first request, approval and claim originals before network; reverify keys,
   credentials and approval on reopen. Never re-sign or switch a session on unknown
   results. Only independently verified current ledger admission permits receiving keys.
-- Optional history qualification retains signed pages under the same identity/session,
-  rechecks the original snapshot and preserves its origin and rollback pin. A cached
-  proof or checksum is never authority; missing raw bodies do not imply a fork.
+- History qualification (`PersonalHostRemote.history`, no caller today) must retain
+  signed pages under the same identity/session, recheck the original snapshot and preserve its
+  origin and rollback pin. A cached proof or checksum is never authority; missing raw bodies
+  do not imply a fork.
 - Keep genuine ledger and historical reads usable under independent key/repair failures.
   New seals prefer the installed current epoch inside core, never a cached hint.
   Only a genuinely missing key permits retained-published-key writes within core’s
@@ -31,7 +32,8 @@ and [platform rules](../platform/AGENTS.md) before changing these boundaries.
   Plaintext copies made before executor entry require immediate cleanup ownership:
   release on rejection before entry, then transfer exclusively to the entered program
   until actual native settlement. Reject delayed execution of a released copy.
-- Replacement verifies new desktop approval, drains the old incarnation and uses
+- Replacement verifies the candidate's own new approval (desktop or account pairing,
+  member join or recovery), drains the old incarnation and uses
   the approved atomic archive/current switch. Preserve old pins, wrappers and
   journals. Logout, close and ordinary cache cleanup never delete identity.
 - Exact access loss comes only from the session's verified ledger classifying its own
@@ -40,10 +42,11 @@ and [platform rules](../platform/AGENTS.md) before changing these boundaries.
   or `e2ee_member_removed`. Messages, codes and transport, JWT or parse failures never
   do. Opens and admitted operations refuse such a device; ledger reads stay usable, and
   a confirmed self-revocation still reports success.
-- A revoked device keeps its identity until replaced. A new personal offer prepares a
-  replacement identity. Account pairing prepares one only when the complete history,
-  verified from the pinned genesis, classifies the current identity as lost; its offer
-  session derives from the replaced key, so the revoked key is never reused.
+- A revoked device keeps its identity until replaced; activation deletes its KEK only
+  on verified loss. New personal offers prepare a replacement; account pairing does only
+  when a view verified from the pinned genesis (complete history or checkpoint join) shows
+  that identity lost; its offer session derives from the replaced key, so revoked keys
+  are never reused.
 - Each remote round under a serial permit is bounded (`boundedBy`, injectable sleep):
   at the deadline it is interrupted, releases the permit and fails as `network`. Its
   outcome is unknown: retained originals and journals stay, and the retry resends or
@@ -71,9 +74,10 @@ and [platform rules](../platform/AGENTS.md) before changing these boundaries.
   Account change retires the assembly permanently. Only real optional port Layers
   advertise RPC or machine sharing; no unsupported channel becomes plaintext.
 
-- `personalRuntimeRecovery` exposes only closed setup/restore commands on the
-  existing owned host. Setup requires an active reader; callers release only
-  their own reader. Recovery failure never retires unrelated content readers.
+- `personalRuntimeRecovery` exposes only closed setup, restore, old-recovery-device
+  revocation and abandonment on the existing owned host. All but restore
+  require an active reader; callers release only their own. Recovery failure never
+  retires unrelated content readers.
   Setup serializes per session without holding the session round permit across
   caller vault or submission I/O; caller restore page streams own their transport deadlines.
 
@@ -81,15 +85,12 @@ and [platform rules](../platform/AGENTS.md) before changing these boundaries.
   the session's own credential. A listed key package is pinned per session; approval
   signs only that pinned package through the session's ledger journal, never re-signs on
   a lost reply, and key delivery afterwards never holds or undoes the admission.
-  The first attempt only distributes; a delivery short of mailbox evidence retries full
-  rounds on a bounded backoff, holding
-  the reader only during an attempt and never opening one; only an exhausted schedule or
-  an ineligible sender ends it `failed` for a manual retry. Its task stays in the core
-  distribution journal, so any later key round on this device also sends it. An open on
+  Delivery holds the reader only during an attempt, never opens one, and ends `failed` only
+  for a manual retry ([schedule](README.md#member-key-delivery)). An open on
   an active member's non-recovery device schedules one delayed background installing key
   round, even before the current key is installed: it receives and installs before it
   distributes. At most one is in flight, spaced by an interval; it borrows the reader
-  only while it runs, never opens one, and only reports failure.
+  only while it runs and only reports failure.
   Unattended automatic approval is disabled on both portable and desktop hosts:
   `approveMemberJoin` accepts only `'explicit'` and refuses `'automatic'` with
   `invalid-input`. Retained joins, links and lists still read offers without signatures,
@@ -102,13 +103,16 @@ and [platform rules](../platform/AGENTS.md) before changing these boundaries.
   `memberPairingOffer`, whose request id is the admitted membership and the pairing
   session of the credential binding. The key package is retained before submission and
   resubmitted unchanged on retry. The relay's `committed` is a hint: only this device's
-  admission in the verified full signed history is accepted, as a history approval.
+  admission in a view verified by a checkpoint join is accepted, as a checkpoint
+  approval. The join starts from the link's checkpoint, which the view must contain,
+  or, for an email invitation, from its genesis alone (`first-use`).
   The retained join reports `joined` once that approval original exists, so a reopened
   join page shows it joined before its confirming claim; the hint grants nothing.
 - A new invitation after an ended join first retires the old request through the relay;
   only `cancelled` writes the terminal receipt that settles it. The old credential is
   pinned to that membership, so the new one gets a replacement identity, activated only
   after its own verified admission. An admitted or still-live join keeps refusing.
+  Its applicant may cancel it only before admission.
 - Automatic pairing approval signs only the ticked workspaces of a request the host
   verified under the entered 128-bit code; the relay never carries that code, and a
   wrong code ends nothing. Under an approver-shown code, scanning

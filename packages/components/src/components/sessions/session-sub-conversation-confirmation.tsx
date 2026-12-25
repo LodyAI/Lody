@@ -3,11 +3,23 @@ import { atom, useAtomValue, useStore } from 'jotai';
 import { useTranslation } from 'react-i18next';
 import {
   findFreshSessionPresenceState,
+  getServerNow,
+  statusViewFollowers,
   type LodyPresenceStateMap,
   type SessionId,
   type SessionMeta,
 } from '@lody/shared';
+import {
+  readRepoArchiveTreeTargets,
+  readWarmArchiveTreeTargets,
+  type RepoArchiveTreeTargets,
+} from '@/atoms/doc-meta';
 import { activeWorkspaceRuntimeAtom } from '@/atoms/runtime';
+import {
+  buildStatusViewSessionsWithPresence,
+  readActiveStatusViewState,
+  summarizeVisibleOpenedSubConversations,
+} from '@/atoms/status-view-state';
 import { useLatestRef } from '@/hooks/use-latest-ref';
 import { lodyPresenceNowMsAtom, lodyPresenceStatesAtom } from '@/atoms/presence';
 import { Button } from '@lody/ui/button';
@@ -97,13 +109,19 @@ export function useArchiveConfirmationRequest(): (
 }
 
 /**
- * Reads the opened-sub-conversation summary from one Repo snapshot and runs
- * `run` directly when there is nothing to ask about, unless `confirm` forces
- * the question anyway.
+ * Reads the opened-sub-conversation summary and runs `run` directly when
+ * there is nothing to ask about, unless `confirm` forces the question anyway.
+ * Archive always reads one ready Repo snapshot (`packages/shared/AGENTS.md`);
+ * status actions can use the warm UI cache when ready.
  */
 function useConfirmedSessionAction<Args extends unknown[]>(
   action: SubConversationAction,
-  run: (sessionId: SessionId, includeOpenedSessions: boolean, ...args: Args) => Promise<void>
+  run: (
+    sessionId: SessionId,
+    includeOpenedSessions: boolean,
+    prefetchedTargets: RepoArchiveTreeTargets | undefined,
+    ...args: Args
+  ) => Promise<void>
 ): (sessionId: SessionId, confirm: boolean, ...args: Args) => Promise<boolean> {
   const store = useStore();
   const requestConfirmation = useConfirmationRequest(action);
@@ -114,23 +132,62 @@ function useConfirmedSessionAction<Args extends unknown[]>(
     async (sessionId: SessionId, confirm: boolean, ...args: Args) => {
       const runtime = store.get(activeWorkspaceRuntimeAtom);
       // A held creation has no metadata yet, so nothing can have been opened from it.
-      const summary =
-        !runtime || runtime.pendingSends?.hasPendingCreation(sessionId)
+      const hasPending = !runtime || runtime.pendingSends?.hasPendingCreation(sessionId);
+      const presenceStates = store.get(lodyPresenceStatesAtom);
+      const presenceNowMs = store.get(lodyPresenceNowMsAtom);
+      // Sub-conversations that follow the target need no question about Focus.
+      const withoutCarried = (metas: readonly SessionMeta[]) => {
+        const { carried } = statusViewFollowers(
+          buildStatusViewSessionsWithPresence(metas, presenceStates, presenceNowMs, {
+            keepArchivedId: sessionId,
+          }),
+          getServerNow()
+        );
+        return metas.filter((meta) => meta.id === sessionId || !carried.has(meta.id));
+      };
+      const isVisiblePartitionAction = action === 'settle' || action === 'snooze';
+      const visibleState =
+        !hasPending && isVisiblePartitionAction
+          ? readActiveStatusViewState(store, runtime.workspaceId)
+          : null;
+      const hasVisibleStateForSession =
+        visibleState !== null && visibleState.sessions.some((session) => session.id === sessionId);
+      const repoTargets =
+        hasPending || action !== 'archive'
+          ? undefined
+          : await readRepoArchiveTreeTargets(runtime, sessionId);
+      const targets =
+        hasPending || hasVisibleStateForSession
+          ? undefined
+          : (repoTargets?.targets ?? (await readWarmArchiveTreeTargets(store, runtime, sessionId)));
+      const summary = isVisiblePartitionAction
+        ? hasPending
           ? NO_SUB_CONVERSATIONS
-          : summarizeOpenedSubConversations(
-              await runtime.readSessionOperationTargets(sessionId, 'archive-tree'),
-              isSessionWorking(store.get(lodyPresenceStatesAtom), store.get(lodyPresenceNowMsAtom))
-            );
+          : summarizeVisibleOpenedSubConversations(sessionId, getServerNow(), {
+              visibleState: hasVisibleStateForSession ? visibleState : null,
+              targets,
+              presenceStates,
+              presenceNowMs,
+              action,
+            })
+        : targets
+          ? summarizeOpenedSubConversations(
+              action === 'focus' ? withoutCarried(targets) : targets,
+              isSessionWorking(presenceStates, presenceNowMs)
+            )
+          : NO_SUB_CONVERSATIONS;
       if (summary.count === 0 && !confirm) {
-        await runRef.current(sessionId, false, ...args);
+        await runRef.current(sessionId, false, repoTargets, ...args);
         return true;
       }
       const choice = await requestConfirmation(summary);
       if (choice === null) return false;
-      await runRef.current(sessionId, choice === 'tree', ...args);
+      // After a modal wait, re-read fresh targets inside the action (e.g., if tabs
+      // opened while the dialog was open, and for Archive's fresh Repo snapshot).
+      await runRef.current(sessionId, choice === 'tree', undefined, ...args);
       return true;
     },
-    [requestConfirmation, runRef, store]
+    [action, requestConfirmation, runRef, store]
   );
 }
 
@@ -142,11 +199,16 @@ function useConfirmedSessionAction<Args extends unknown[]>(
 export function useArchiveSessionWithConfirmation(
   archiveSession: (
     sessionId: SessionId,
-    options?: { includeOpenedSessions?: boolean }
+    options?: { includeOpenedSessions?: boolean; prefetchedTargets?: RepoArchiveTreeTargets }
   ) => Promise<void>
 ): (sessionId: SessionId, options?: { confirm?: boolean }) => Promise<boolean> {
-  const confirmed = useConfirmedSessionAction('archive', (sessionId, includeOpenedSessions) =>
-    archiveSession(sessionId, { includeOpenedSessions })
+  const confirmed = useConfirmedSessionAction(
+    'archive',
+    (sessionId, includeOpenedSessions, prefetchedTargets) =>
+      archiveSession(sessionId, {
+        includeOpenedSessions,
+        ...(prefetchedTargets ? { prefetchedTargets } : {}),
+      })
   );
   return useCallback(
     (sessionId, options) => confirmed(sessionId, options?.confirm === true),
@@ -161,8 +223,10 @@ export function useSettleSessionWithConfirmation(
     options?: { includeOpenedSessions?: boolean }
   ) => Promise<void>
 ): (sessionId: SessionId) => Promise<boolean> {
-  const confirmed = useConfirmedSessionAction('settle', (sessionId, includeOpenedSessions) =>
-    settleSession(sessionId, { includeOpenedSessions })
+  const confirmed = useConfirmedSessionAction(
+    'settle',
+    (sessionId, includeOpenedSessions, _prefetchedTargets) =>
+      settleSession(sessionId, { includeOpenedSessions })
   );
   return useCallback((sessionId) => confirmed(sessionId, false), [confirmed]);
 }
@@ -177,7 +241,7 @@ export function useSnoozeSessionWithConfirmation(
 ): (sessionId: SessionId, snoozedUntil: number) => Promise<boolean> {
   const confirmed = useConfirmedSessionAction(
     'snooze',
-    (sessionId, includeOpenedSessions, snoozedUntil: number) =>
+    (sessionId, includeOpenedSessions, _prefetchedTargets, snoozedUntil: number) =>
       snoozeSession(sessionId, snoozedUntil, { includeOpenedSessions })
   );
   return useCallback(
@@ -193,8 +257,10 @@ export function useMoveToFocusWithConfirmation(
     options?: { includeOpenedSessions?: boolean }
   ) => Promise<void>
 ): (sessionId: SessionId) => Promise<boolean> {
-  const confirmed = useConfirmedSessionAction('focus', (sessionId, includeOpenedSessions) =>
-    moveSessionToFocus(sessionId, { includeOpenedSessions })
+  const confirmed = useConfirmedSessionAction(
+    'focus',
+    (sessionId, includeOpenedSessions, _prefetchedTargets) =>
+      moveSessionToFocus(sessionId, { includeOpenedSessions })
   );
   return useCallback((sessionId) => confirmed(sessionId, false), [confirmed]);
 }

@@ -1,6 +1,5 @@
 import type { CliE2eeRemoteActivation } from '@/lib/e2ee/workspace-legacy';
 import { ManagedDaemonUpgradeOptionsSchema } from '@lody/shared';
-import { configureLoroWasmBudget } from '@lody/shared/loro-wasm-budget';
 import { EXIT_CODE_REMOTE_UPGRADE } from '@/lib/machine-lifecycle';
 import {
   confirmManagedProcessTreesGone,
@@ -49,7 +48,11 @@ import {
 } from '@/lib/cli-platform';
 import { normalizeCurrentProcessResourceProfile } from '@/utils/process-resource-profile';
 import { startEventLoopLagMonitor } from '@/utils/event-loop-lag-monitor';
-import { installWasmFaultMonitor, startWasmHeapMonitor } from '@/lib/loro/wasm-runtime-health';
+import {
+  configureCliLoroWasmBudget,
+  installWasmFaultMonitor,
+  startWasmHeapMonitor,
+} from '@/lib/loro/wasm-runtime-health';
 import {
   loroMemoryRestartDrainMs,
   loroWasmMemoryRecovery,
@@ -78,6 +81,10 @@ import {
   acquireLocalCliHostLease,
   type LocalCliHostLease,
 } from '@lody/shared/node/local-cli-host-lease';
+import {
+  detectRunningRustDaemon,
+  formatRustDaemonOwnershipMessage,
+} from '@/lib/rust-daemon-detect';
 import {
   acquireLocalCliWorkerLease,
   type LocalCliWorkerLease,
@@ -156,7 +163,7 @@ export const startCommand = new Command('start')
   )
   .option('--auth <credential>', 'Connect with a CLI API key or machine connection token')
   .action(async (options: StartOptions) => {
-    configureLoroWasmBudget();
+    configureCliLoroWasmBudget();
     createHybridLogger({ level: options.debug ? 'debug' : 'info' });
     const logger = getLogger('start');
     registerProcessExitTrace({ scope: 'start' });
@@ -225,6 +232,11 @@ export const startCommand = new Command('start')
 
     let foregroundHostLease: LocalCliHostLease | null = null;
     if (!supervisorIdentity) {
+      const rustDaemon = await detectRunningRustDaemon();
+      if (rustDaemon) {
+        logger.error(`Cannot start: ${formatRustDaemonOwnershipMessage(rustDaemon)}`);
+        process.exit(EXIT_CODE_ALREADY_RUNNING);
+      }
       const leaseResult = await acquireLocalCliHostLease({
         instanceId: randomUUID(),
         mode: 'foreground',
@@ -1025,7 +1037,6 @@ async function startAgentService(
     }
     logger.info(`Press ${chalk.yellow('Ctrl+C')} to stop`);
 
-    // 保持进程活跃
     await new Promise<void>(() => {});
   } catch (error) {
     let failure = error;

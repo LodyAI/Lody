@@ -5,15 +5,18 @@ import {
 import { getSessionGitHubState } from '../src/lib/session-github-state';
 import { describe, expect, test } from 'vitest';
 
-import type { MachineId, SessionId, SessionMeta, SessionStatus } from '@lody/shared';
+import { planPullRequestLifecycle, type MachineId, type SessionId, type SessionMeta, type SessionStatus } from '@lody/shared';
 
 import {
   buildChildSessionsByParent,
   buildSessionListRows,
+  getLatestPullRequestInfo,
+  partitionRepoSessionsByMachine,
   planSidebarMarkAllRead,
   selectSidebarTaskSessions,
   getEffectiveSessionActivitySummary,
 } from '../src/components/sessions/session-list-rows';
+import { buildGroups, type SessionListRow } from '../src/components/session-list';
 
 const machineId = 'machine-1' as MachineId;
 
@@ -385,6 +388,49 @@ describe('buildSessionListRows repo + PR mapping', () => {
 
     expect(tasks[0]?.prReadiness).toBeNull();
   });
+
+  test('projects m="q" to queued status with null readiness and clears when lifecycle merges', () => {
+    const url = 'https://github.com/loro-dev/lody/pull/42';
+    const queuedSession = makeSession({
+      id: 'queued',
+      title: 'Queued PR',
+      project: { kind: 'github', repoFullName: 'loro-dev/lody', branch: 'main' },
+      pullRequests: [{ url, status: 'open' }],
+      pullRequestState: {
+        [url]: { s: 's', m: 'q', t: 1_752_000_000 },
+      },
+    });
+    expect(getLatestPullRequestInfo(queuedSession)).toMatchObject({
+      url,
+      number: 42,
+      status: 'queued',
+      ciState: 's',
+      readiness: null,
+    });
+    const [row] = buildSessionListRows([queuedSession], {
+      scope: 'my',
+      currentUserId: 'user-1',
+      defaultTitle: 'Untitled',
+    });
+    expect(row).toMatchObject({ prStatus: 'queued', prReadiness: null });
+
+    const mergedWrite = planPullRequestLifecycle(
+      { url, status: 'merged', updatedAt: '2026-07-17T10:05:00Z' },
+      undefined,
+      'webhook'
+    )!;
+    const mergedSession = makeSession({
+      ...queuedSession,
+      [mergedWrite.field]: mergedWrite.value,
+    });
+    expect(getLatestPullRequestInfo(mergedSession).status).toBe('merged');
+    const [mergedRow] = buildSessionListRows([mergedSession], {
+      scope: 'my',
+      currentUserId: 'user-1',
+      defaultTitle: 'Untitled',
+    });
+    expect(mergedRow?.prStatus).toBe('merged');
+  });
 });
 
 describe('buildSessionListRows opened-by provenance', () => {
@@ -550,5 +596,177 @@ describe('planSidebarMarkAllRead', () => {
       [{ sessionId: wokenSnooze.id, lastMessageAt: 8_000 }],
       [{ sessionId: futureSnoozeWithNewReply.id, lastMessageAt: 3_500 }],
     ]);
+  });
+});
+
+describe('buildSessionListRows machine filter', () => {
+  test('filters by machineIds in both my and team scopes, including cross-machine opened sessions', () => {
+    const parentOnA = makeSession({
+      id: 'parent-a',
+      userId: 'user-1',
+      machineId: 'machine-a' as SessionMeta['machineId'],
+    });
+    const childOnB = makeSession({
+      id: 'child-b',
+      userId: 'user-1',
+      machineId: 'machine-b' as SessionMeta['machineId'],
+      openedBySessionId: 'parent-a' as SessionId,
+    });
+    const teammateOnB = makeSession({
+      id: 'teammate-b',
+      userId: 'user-2',
+      machineId: 'machine-b' as SessionMeta['machineId'],
+    });
+    const all = [parentOnA, childOnB, teammateOnB];
+
+    expect(
+      buildSessionListRows(
+        all,
+        {
+          scope: 'my',
+          machineIds: new Set(['machine-b']),
+          currentUserId: 'user-1',
+          defaultTitle: 'Untitled',
+        },
+        all
+      ).map((row) => row.sessionId)
+    ).toEqual(['child-b']);
+
+    expect(
+      buildSessionListRows(
+        all,
+        {
+          scope: 'team',
+          ownerIds: new Set(['user-2']),
+          machineIds: new Set(['machine-b']),
+          currentUserId: 'user-1',
+          defaultTitle: 'Untitled',
+        },
+        all
+      ).map((row) => row.sessionId)
+    ).toEqual(['teammate-b']);
+
+    expect(
+      buildSessionListRows(
+        all,
+        {
+          scope: 'team',
+          machineIds: new Set(['machine-a']),
+          currentUserId: 'user-1',
+          defaultTitle: 'Untitled',
+        },
+        all
+      ).map((row) => row.sessionId)
+    ).toEqual(['parent-a']);
+  });
+});
+
+describe('partitionRepoSessionsByMachine', () => {
+  const cloud = 'cloud-machine' as MachineId;
+  const laptop = 'laptop' as MachineId;
+  const repoRow = (
+    sessionId: string,
+    rowMachineId: MachineId | undefined,
+    openedByRowSessionId: string | null = null
+  ): SessionListRow =>
+    ({
+      sessionId,
+      title: sessionId,
+      branchName: 'main',
+      repoFullName: 'fe/ai-canvas',
+      machineId: rowMachineId,
+      openedByRowSessionId,
+    }) as SessionListRow;
+  const groupedMachines = new Set<MachineId>([cloud]);
+  const ids = (rows: readonly SessionListRow[] | undefined) =>
+    (rows ?? []).map((row) => row.sessionId);
+
+  test('files a session under the group of the machine it runs on', () => {
+    const { byMachine, rest } = partitionRepoSessionsByMachine(
+      [repoRow('on-cloud', cloud), repoRow('on-laptop', laptop), repoRow('unknown', undefined)],
+      (id) => groupedMachines.has(id)
+    );
+    expect([...byMachine.keys()]).toEqual([cloud]);
+    expect(ids(byMachine.get(cloud))).toEqual(['on-cloud']);
+    expect(ids(rest)).toEqual(['on-laptop', 'unknown']);
+  });
+
+  test('keeps an opened session in the group of its opener tree', () => {
+    const { byMachine, rest } = partitionRepoSessionsByMachine(
+      [
+        repoRow('cloud-opener', cloud),
+        repoRow('laptop-child', laptop, 'cloud-opener'),
+        repoRow('laptop-opener', laptop),
+        repoRow('cloud-child', cloud, 'laptop-opener'),
+        repoRow('cloud-grandchild', laptop, 'laptop-child'),
+      ],
+      (id) => groupedMachines.has(id)
+    );
+    expect(ids(byMachine.get(cloud))).toEqual([
+      'cloud-opener',
+      'laptop-child',
+      'cloud-grandchild',
+    ]);
+    expect(ids(rest)).toEqual(['laptop-opener', 'cloud-child']);
+  });
+
+  test('ends an opener cycle at the row itself', () => {
+    const { byMachine, rest } = partitionRepoSessionsByMachine(
+      [repoRow('a', cloud, 'b'), repoRow('b', laptop, 'a')],
+      (id) => groupedMachines.has(id)
+    );
+    expect(ids(byMachine.get(cloud)).length + ids(rest).length).toBe(2);
+  });
+});
+
+describe('GitLab sidebar repo group navigation target', () => {
+  test('derives GitLab host and machineId from the latest-activity session in a multi-machine group', () => {
+    const olderSession = makeSession({
+      id: 'gl-old',
+      machineId: 'old-machine' as MachineId,
+      lastMessageAt: 1_000,
+      project: {
+        kind: 'gitlab',
+        remoteRepo: {
+          provider: 'gitlab',
+          baseUrl: 'https://old.corp.internal',
+          repoPath: 'platform/web',
+        },
+        branch: 'main',
+      },
+      isWorktree: true,
+    });
+    const newerSession = makeSession({
+      id: 'gl-new',
+      machineId: 'new-machine' as MachineId,
+      lastMessageAt: 5_000,
+      project: {
+        kind: 'gitlab',
+        remoteRepo: {
+          provider: 'gitlab',
+          baseUrl: 'https://git.corp.internal/gitlab',
+          repoPath: 'platform/web',
+        },
+        branch: 'main',
+      },
+      isWorktree: true,
+    });
+    const rows = buildSessionListRows([olderSession, newerSession], {
+      scope: 'my',
+      currentUserId: 'user-1',
+      defaultTitle: 'Untitled',
+    });
+
+    const groups = buildGroups(rows, [], false);
+    expect(groups).toHaveLength(1);
+    expect(groups[0]?.repoNavigationTarget).toEqual({
+      provider: 'gitlab',
+      remoteRepo: {
+        provider: 'gitlab',
+        baseUrl: 'https://git.corp.internal/gitlab',
+        repoPath: 'platform/web',
+      },
+      machineId: 'new-machine',
+    });
   });
 });

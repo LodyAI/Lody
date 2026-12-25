@@ -1,4 +1,5 @@
 import { makeRemoteMachinePairing } from './remote-machine';
+import { privateSessions, type PrivateRoom } from './private-sessions';
 import { makePersonalKeyMaintenance, type PersonalKeyRoundMode } from './maintenance';
 import {
   Cause,
@@ -11,9 +12,11 @@ import {
   Layer,
   Scope,
   Semaphore,
+  Schedule,
   Result,
 } from 'effect';
 import {
+  PrivateSessions as P,
   abandonWorkspaceRecovery,
   makeWorkspaceRecovery,
   InstalledEpochHistory,
@@ -961,25 +964,238 @@ export const openPersonalSession = Effect.fnUntraced(function* (
         input: Parameters<Document['openAuthenticated']>[0]
       ) => Effect.Effect<Effect.Success<ReturnType<Document['openAuthenticated']>>, unknown>;
     }>;
+    const privateAccess = <A, E, R>(
+      task: (keys: ReturnType<typeof privateSessions>) => Effect.Effect<A, E, R>
+    ) =>
+      Effect.gen(function* () {
+        if (!platform.privateKeys) return yield* fail('unsupported');
+        yield* admitted();
+        const keys = privateSessions(platform.privateKeys(prepared.binding, credential));
+        const value = yield* task(keys).pipe(
+          Effect.provideService(VerifiedLedger, verified),
+          Effect.provideService(DeviceIdentity, {
+            signer: device,
+            ledgerSigner,
+            encryptionKeyPair: device.encryption,
+          })
+        );
+        yield* admitted();
+        return value;
+      });
+    const deliveryJobs = new Set<string>();
+    const scheduleDelivery = Effect.fnUntraced(function* (
+      version: string,
+      recipient: string,
+      kind: 'machine' | 'personal'
+    ) {
+      const key = version + ':' + recipient;
+      if (deliveryJobs.has(key)) return;
+      deliveryJobs.add(key);
+      yield* bounded(privateAccess((keys) => keys.deliver(version, recipient, kind))).pipe(
+        Effect.retry({ times: 3, schedule: Schedule.exponential('2 seconds') }),
+        Effect.catch(() =>
+          Effect.sync(() => {
+            deliveryJobs.delete(key);
+          })
+        ),
+        Effect.forkIn(operationsScope)
+      );
+    });
+    const targets = new Map<string, Set<string>>();
+    const maintainDeliveries = Effect.fnUntraced(function* (version: string, machine?: string) {
+      const state = (yield* admitted()).inspectState();
+      const self = state.devices.get(selfDevice);
+      if (!self || self.kind !== 'personal') return;
+      const machines = targets.get(version) ?? new Set<string>();
+      if (machine) machines.add(machine);
+      targets.set(version, machines);
+      for (const [recipient, entry] of state.devices) {
+        if (entry.kind === 'machine' && machines.has(recipient))
+          yield* scheduleDelivery(version, recipient, 'machine');
+        if (
+          recipient !== selfDevice &&
+          entry.kind === 'personal' &&
+          entry.membershipId.equals(self.membershipId)
+        )
+          yield* scheduleDelivery(version, recipient, 'personal');
+      }
+    });
+    const preparePrivateConversation = Effect.fnUntraced(function* (machineId: string) {
+      const state = (yield* admitted()).inspectState();
+      const me = state.devices.get(selfDevice);
+      const matches = [...state.devices.values()].filter(
+        (entry) => entry.kind === 'machine' && entry.machineId === machineId
+      );
+      const target = matches[0];
+      if (!me || me.kind !== 'personal' || !target || matches.length !== 1)
+        return yield* fail('unauthorized');
+      const member = toHex(me.membershipId.toBytes()),
+        machine = toHex(target.deviceId.toBytes());
+      const version = yield* privateAccess((keys) => keys.resume());
+      const session = yield* Effect.fromResult(
+        P.newSessionId({
+          member,
+          machine,
+          version,
+          genesis: toHex(prepared.binding.genesis.toBytes()),
+        })
+      );
+      // Persist the signed packet before handing out the route. Delivery stays asynchronous.
+      yield* privateAccess((keys) => keys.deliver(version, machine, 'machine', true));
+      yield* maintainDeliveries(version, machine);
+      return session;
+    });
+    const privateRings = new Map<string, PrivateRoom>();
+    const privatePermits = new Map<string, Semaphore.Semaphore>();
+    const privatePermit = (session: string) => {
+      let lock = privatePermits.get(session);
+      if (!lock) {
+        lock = Semaphore.makeUnsafe(1);
+        privatePermits.set(session, lock);
+      }
+      return lock;
+    };
+    const withHistory = <A, E, R>(task: Effect.Effect<A, E, R>) =>
+      Effect.gen(function* () {
+        const ctx = yield* keys();
+        return yield* task.pipe(
+          Effect.provideService(InstalledEpochHistory, Context.get(ctx, InstalledEpochHistory))
+        );
+      });
+    // Share discovery is coalesced across UI consumers and active rooms.
+    const resumeDeliveries = Effect.gen(function* () {
+      const previous = yield* privateAccess((k) => k.deliveryTargets);
+      if (!previous) return;
+      const machines = targets.get(previous.version) ?? new Set<string>();
+      for (const machine of previous.machines) machines.add(machine);
+      targets.set(previous.version, machines);
+      yield* maintainDeliveries(previous.version);
+    });
+    const directory = yield* Effect.cachedWithTTL(
+      Effect.andThen(
+        resumeDeliveries.pipe(Effect.ignore, Effect.forkIn(operationsScope)),
+        bounded(privateAccess((k) => k.directory()))
+      ),
+      '30 seconds'
+    );
+    let syncingPrivate = false;
+    const refreshPrivate = Effect.gen(function* () {
+      for (const version of targets.keys()) yield* maintainDeliveries(version);
+      const { heads } = yield* directory;
+      yield* Effect.forEach(
+        [...privateRings],
+        ([session, active]) => {
+          const hint = heads.get(session);
+          if (!hint || hint === active.request) return Effect.void;
+          return bounded(
+            Scope.provide(withHistory(privateAccess((k) => k.sync(session, true, active))), owner)
+          ).pipe(Effect.ignore);
+        },
+        { concurrency: 4, discard: true }
+      );
+    });
+    const openPrivate = Effect.fnUntraced(function* (
+      route: { session: string; member: string; machine: string; version: string },
+      model: string
+    ) {
+      const { session, member, version, machine } = route;
+      const me = (yield* admitted()).inspectState().devices.get(selfDevice);
+      const writer = me && toHex(me.membershipId.toBytes()) === member;
+      if (writer) {
+        yield* privateAccess((k) => k.ensureInstalled(version));
+        yield* maintainDeliveries(version, machine);
+      }
+      if (model === 'loro') {
+        if (!writer) return yield* fail('unauthorized');
+        return yield* Scope.provide(
+          privateAccess((k) => k.localRing(version, machine, session, true)),
+          owner
+        );
+      }
+      const cached = privateRings.get(session);
+      if (cached) return cached.ring;
+      const active = yield* Scope.provide(
+        withHistory(privateAccess((k) => k.sync(session, false))),
+        owner
+      );
+      privateRings.set(session, active);
+      if (!syncingPrivate) {
+        syncingPrivate = true;
+        yield* refreshPrivate.pipe(
+          Effect.ignore,
+          Effect.repeat(Schedule.spaced('60 seconds')),
+          Effect.forkIn(operationsScope)
+        );
+      } else
+        yield* directory.pipe(
+          Effect.flatMap(({ heads }) =>
+            heads.has(session) && heads.get(session) !== active.request
+              ? bounded(
+                  Scope.provide(
+                    withHistory(privateAccess((k) => k.sync(session, true, active))),
+                    owner
+                  )
+                )
+              : Effect.void
+          ),
+          Effect.ignore,
+          Effect.forkIn(operationsScope)
+        );
+      return active.ring;
+    });
     const documents = new Map<string, DocumentWrapper>(),
       documentSerial = yield* Semaphore.make(1);
     clearDocuments = () => documents.clear();
     const document = Effect.fnUntraced(function* (
       resource: string,
       model: 'loro' | 'flock' | 'roost',
-      epoch: number | 'current' = 'current'
+      epoch: number | 'current' = 'current',
+      explicit?: { version: string; machine: string; session: string }
     ) {
       if (closed) return yield* fail('closed');
-      const id = JSON.stringify([resource, model, epoch]);
+      const reserved = P.privateRoom(resource);
+      const route =
+        reserved === undefined ? undefined : yield* Effect.fromResult(P.parseSessionId(reserved));
+      const privateTarget = route ?? explicit;
+      const id = privateTarget
+        ? JSON.stringify([resource, model, epoch, privateTarget.version, privateTarget.machine])
+        : JSON.stringify([resource, model, epoch]);
       const cached = documents.get(id);
       if (cached) return cached;
-      return yield* documentSerial.withPermit(
+      return yield* (
+        privateTarget ? privatePermit(privateTarget.session) : documentSerial
+      ).withPermit(
         Effect.gen(function* () {
           yield* admitted();
           const existing = documents.get(id);
           if (existing) return existing;
+          const privateSession = route
+            ? yield* openPrivate(route, model)
+            : privateTarget
+              ? yield* Scope.provide(
+                  privateAccess((keys) =>
+                    keys.localRing(
+                      privateTarget.version,
+                      privateTarget.machine,
+                      privateTarget.session
+                    )
+                  ),
+                  owner
+                )
+              : undefined;
+          const room = route && model === 'roost' ? privateRings.get(route.session) : undefined;
           const original = yield* Scope.provide(
             makeStreamsUpdateBinding({
+              privateSession,
+              refreshPrivate:
+                route && room
+                  ? bounded(
+                      Scope.provide(
+                        withHistory(privateAccess((k) => k.sync(route.session, true, room))),
+                        owner
+                      )
+                    )
+                  : undefined,
               genesis: prepared.binding.genesis,
               resource,
               model,
@@ -1575,9 +1791,10 @@ export const openPersonalSession = Effect.fnUntraced(function* (
       /** The verified device of this explicitly approved request and the ledger command
        * admitting it with the exact evidence it must be submitted with, or a null command
        * when the verified ledger already admits it. The relay's package must equal, byte
-       * for byte, the one this session previewed for the request before either is decided.
+       * for byte, the one this session previewed for the request and the one the
+       * administrator reviewed before either is decided.
        * Unattended automatic admission is refused. */
-      admission: (requestId: string, mode: 'automatic' | 'explicit') =>
+      admission: (requestId: string, mode: 'automatic' | 'explicit', keyPackageHex: string) =>
         run(
           Effect.gen(function* () {
             if (mode !== 'explicit') return yield* fail('invalid-input');
@@ -1586,6 +1803,7 @@ export const openPersonalSession = Effect.fnUntraced(function* (
             if (
               material.workspaceId !== prepared.binding.workspaceId ||
               material.requestId !== requestId ||
+              material.keyPackageHex !== keyPackageHex ||
               memberPreviews.get(requestId) !== material.keyPackageHex
             )
               return yield* fail('conflict');
@@ -1899,6 +2117,52 @@ export const openPersonalSession = Effect.fnUntraced(function* (
       keyPending: (epoch: number, unknownAuthority?: boolean) =>
         run(keyPending(epoch, unknownAuthority)),
       status: () => run(status()),
+      /** First use / receive only. Never holds the workspace round or document permit. */
+      privateRole: (session: string) =>
+        run(
+          bounded(
+            Effect.gen(function* () {
+              const route = yield* Effect.fromResult(P.parseSessionId(session));
+              const self = (yield* admitted()).inspectState().devices.get(selfDevice);
+              if (!self || self.kind !== 'personal') return yield* fail('unauthorized');
+              if (toHex(self.membershipId.toBytes()) === route.member) return 'owner' as const;
+              yield* privatePermit(session).withPermit(openPrivate(route, 'roost'));
+              return 'reader' as const;
+            })
+          )
+        ),
+      privateDirectory: () =>
+        run(directory.pipe(Effect.map(({ member, sessions }) => ({ member, sessions })))),
+      privateSharing: (session: string) => run(bounded(privateAccess((k) => k.describe(session)))),
+      setPrivateSharing: (session: string, expected: string, audience: readonly string[]) =>
+        run(
+          bounded(
+            Scope.provide(
+              withHistory(
+                privateAccess((k) =>
+                  k.share(session, expected, audience, privateRings.get(session))
+                )
+              ),
+              owner
+            )
+          )
+        ),
+      preparePrivateConversation: (machineId: string) =>
+        run(bounded(preparePrivateConversation(machineId))),
+      initializePrivateSessions: () => run(bounded(privateAccess((keys) => keys.initialize()))),
+      /** Explicitly approved destinations only. No per-conversation or per-write fanout. */
+      deliverPrivateKeys: (version: string, recipient: string, kind: 'personal' | 'machine') =>
+        run(bounded(privateAccess((keys) => keys.deliver(version, recipient, kind)))),
+      /** Initial private conversation on a trusted target. This local-only binding
+       * stays separate from all workspace documents, even at the same resource. */
+      privateConversation: (version: string, machine: string, session: string) =>
+        run(
+          document('roost:' + prepared.binding.workspaceId + ':sh:' + session, 'roost', 'current', {
+            version,
+            machine,
+            session,
+          })
+        ),
       document: (
         resource: string,
         model: 'loro' | 'flock' | 'roost',
@@ -2003,6 +2267,16 @@ export const openPersonalSession = Effect.fnUntraced(function* (
         run(
           Effect.gen(function* () {
             const view = yield* admitted();
+            const state = view.inspectState();
+            const own = state.devices.get(deviceIdHex(ledgerSigner.deviceId));
+            const member = own ? state.members.get(toHex(own.membershipId.toBytes())) : undefined;
+            if (
+              (own?.kind !== 'personal' && own?.kind !== 'machine') ||
+              !member ||
+              member.role === 'guest'
+            ) {
+              return yield* fail('unauthorized');
+            }
             const subject = yield* Effect.try({
               try: () => scheduleDeclarationSubject(document, manualRunKey),
               catch: () => fail('invalid-input'),

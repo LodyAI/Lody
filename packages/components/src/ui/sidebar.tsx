@@ -1,10 +1,12 @@
 import { control } from '@lody/ui/tokens/scales.stylex';
 import { colors } from '@lody/ui/tokens/colors.stylex';
 import * as React from 'react';
+import { useTranslation } from 'react-i18next';
 import { Slot } from '@radix-ui/react-slot';
 import { PanelLeftIcon } from 'lucide-react';
 import * as stylex from '@stylexjs/stylex';
 import { themeColors } from '../style/theme-colors.stylex';
+import { sidebar } from '../components/sidebar.tokens.stylex';
 import {
   themeFontSize,
   themeFontWeight,
@@ -99,6 +101,7 @@ const styles = stylex.create({
   borderTrailing: { borderLeftWidth: 1 },
   inner: {
     backgroundColor: themeColors.sidebar,
+    backgroundImage: sidebar.innerImage,
     display: 'flex',
     height: '100%',
     width: '100%',
@@ -202,6 +205,7 @@ const styles = stylex.create({
     gap: themeSpace[2],
     padding: themeSpace[2],
   },
+  header: { backgroundImage: sidebar.headerImage },
   separator: { marginInline: themeSpace[2], width: 'auto' },
   content: {
     display: 'flex',
@@ -601,6 +605,7 @@ function Sidebar({
     collapsible?: 'offcanvas' | 'icon' | 'none';
   }) {
   const { isMobile, state, openMobile, setOpenMobile } = useSidebar();
+  const { t } = useTranslation();
 
   if (collapsible === 'none') {
     return (
@@ -639,8 +644,10 @@ function Sidebar({
           side={side === 'left' ? 'start' : 'end'}
         >
           <Drawer.Header visuallyHidden>
-            <Drawer.Title>Sidebar</Drawer.Title>
-            <Drawer.Description>Displays the mobile sidebar.</Drawer.Description>
+            <Drawer.Title>{t('sidebar.mobile.title', 'Sidebar')}</Drawer.Title>
+            <Drawer.Description>
+              {t('sidebar.mobile.description', 'Displays the mobile sidebar.')}
+            </Drawer.Description>
           </Drawer.Header>
           <div {...stylex.props(styles.mobileColumn)}>{children}</div>
         </Drawer.Content>
@@ -711,6 +718,7 @@ function Sidebar({
 }
 
 function SidebarTrigger({ className, onClick, ...props }: React.ComponentProps<typeof Button>) {
+  const { t } = useTranslation();
   const { toggleSidebar } = useSidebar();
 
   return (
@@ -728,7 +736,9 @@ function SidebarTrigger({ className, onClick, ...props }: React.ComponentProps<t
       {...props}
     >
       <PanelLeftIcon {...stylex.props(styles.triggerGlyph)} />
-      <span {...stylex.props(styles.accessibleLabel)}>Toggle Sidebar</span>
+      <span {...stylex.props(styles.accessibleLabel)}>
+        {t('commands.sidebar.toggle', 'Toggle Sidebar')}
+      </span>
     </Button>
   );
 }
@@ -739,15 +749,16 @@ function SidebarRail({
   ...props
 }: React.ComponentProps<'button'> & SidebarStyleProps) {
   const { toggleSidebar } = useSidebar();
+  const { t } = useTranslation();
 
   return (
     <button
       data-sidebar="rail"
       data-slot="sidebar-rail"
-      aria-label="Toggle Sidebar"
+      aria-label={t('commands.sidebar.toggle', 'Toggle Sidebar')}
       tabIndex={-1}
       onClick={toggleSidebar}
-      title="Toggle Sidebar"
+      title={t('commands.sidebar.toggle', 'Toggle Sidebar')}
       className={cn(stylex.props(styles.rail, styles.railOffcanvas, xstyle).className, className)}
       {...props}
     />
@@ -790,7 +801,7 @@ function SidebarHeader({
     <div
       data-slot="sidebar-header"
       data-sidebar="header"
-      className={cn(stylex.props(styles.stack, xstyle).className, className)}
+      className={cn(stylex.props(styles.stack, styles.header, xstyle).className, className)}
       {...props}
     />
   );

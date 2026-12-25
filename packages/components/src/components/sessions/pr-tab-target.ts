@@ -60,7 +60,8 @@ export function prViewToSelectedTab(view: SessionPullRequestView): SelectedPrTab
   const headCommitSha = getSessionPullRequestLegacyFields(view.pr).headCommitSha;
   if (view.provider === 'gitlab') {
     const baseUrl =
-      normalizeOptionalBaseUrl(parsePullRequestUrl(view.url)?.baseUrl) ?? DEFAULT_GITLAB_BASE_URL;
+      normalizeOptionalBaseUrl(view.baseUrl ?? parsePullRequestUrl(view.url)?.baseUrl) ??
+      DEFAULT_GITLAB_BASE_URL;
     return {
       provider: 'gitlab',
       baseUrl,
@@ -89,9 +90,17 @@ export function canMachineHandleGitLabMrRpc(
 
 export function canOpenPrTargetInApp(
   target: Pick<PrTarget, 'provider'>,
-  caps: { hasHostedGitHub: boolean; canUseGitLabMrRpc: boolean }
+  caps: {
+    hasHostedGitHub: boolean;
+    canUseGitLabMrRpc: boolean;
+    canUseGitHubMachinePrRpc?: boolean;
+    prLinkOpenDestination?: 'built-in' | 'browser';
+  }
 ): boolean {
-  return target.provider === 'gitlab' ? caps.canUseGitLabMrRpc : caps.hasHostedGitHub;
+  if (caps.prLinkOpenDestination === 'browser') return false;
+  return target.provider === 'gitlab'
+    ? caps.canUseGitLabMrRpc
+    : caps.hasHostedGitHub || Boolean(caps.canUseGitHubMachinePrRpc);
 }
 
 export function parsePrRepoSearchParam(value: unknown): string | undefined {
@@ -191,10 +200,10 @@ export function resolveActivePrTab({
     );
     const isCurrentWorkPr = Boolean(
       latestPr &&
-        latestPrNumber === prNumber &&
-        latestPrRepoFullName &&
-        latestPrRepoFullName.toLowerCase() === normalizedRepo &&
-        matchHost(latestPr)
+      latestPrNumber === prNumber &&
+      latestPrRepoFullName &&
+      latestPrRepoFullName.toLowerCase() === normalizedRepo &&
+      matchHost(latestPr)
     );
     const canonicalRepo =
       associatedMatch?.repoFullName ??

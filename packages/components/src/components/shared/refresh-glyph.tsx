@@ -21,10 +21,18 @@ const styles = stylex.create({
 /** The Provider refresh mark, shared by Settings rows and the composer's Agent list. */
 export function RefreshGlyph({
   spinning = false,
+  strokeWidth,
   xstyle,
 }: {
   spinning?: boolean;
+  strokeWidth?: number;
   xstyle?: stylex.StyleXStyles;
 }) {
-  return <RefreshCw aria-hidden="true" {...stylex.props(xstyle, spinning && styles.spinning)} />;
+  return (
+    <RefreshCw
+      aria-hidden="true"
+      strokeWidth={strokeWidth}
+      {...stylex.props(xstyle, spinning && styles.spinning)}
+    />
+  );
 }
