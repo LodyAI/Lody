@@ -11,14 +11,15 @@ import { getLodyDataDir } from '@lody/shared/node/installation-profile';
 import {
   SorbetPluginScanResultSchema,
   SorbetPluginsConfigSchema,
+  type SorbetConfigurableProvider,
   type SorbetConfigurePluginEntryInput,
   type SorbetCustomProviderEdit,
   type SorbetCustomProviderInput,
   type SorbetHostSettingsUpdate,
+  type SorbetLocalGatewayProbeResult,
   type SorbetPluginScanOptions,
   type SorbetPluginsConfig,
 } from '@lody/shared/local-machine-rpc';
-
 import type { LoroDocumentManager } from '@/lib/loro/doc';
 
 export type { SorbetHostSettings, SorbetHostSettingsUpdate };
@@ -259,6 +260,9 @@ export function createSorbetCredentialsHandler(
           name: provider.name,
           protocol: provider.protocol,
           baseUrl: provider.baseUrl,
+          ...(provider.authMode !== undefined ? { authMode: provider.authMode } : {}),
+          ...(provider.kind !== undefined ? { kind: provider.kind } : {}),
+          ...(provider.presetId !== undefined ? { presetId: provider.presetId } : {}),
           models: provider.models.map((model) => ({
             id: model.id,
             ...(model.name?.trim() ? { name: model.name } : {}),
@@ -298,6 +302,9 @@ export function createSorbetCredentialsHandler(
         return await updateLocalSorbetProvider(
           {
             providerId,
+            ...(stored.authMode !== undefined ? { authMode: stored.authMode } : {}),
+            ...(stored.kind !== undefined ? { kind: stored.kind } : {}),
+            ...(stored.presetId !== undefined ? { presetId: stored.presetId } : {}),
             ...edit,
             models: stored.models,
             ...(stored.catalogRefs ? { catalogRefs: stored.catalogRefs } : {}),
@@ -341,6 +348,80 @@ export function createSorbetCredentialsHandler(
           providerId: model.providerId,
           modelId: model.modelId,
           displayName: model.displayName,
+        }));
+      } finally {
+        await control.close();
+      }
+    },
+    async listProviderEndpoints(
+      configId: AgentConfigId | undefined,
+      signal?: AbortSignal
+    ): Promise<SorbetConfigurableProvider[]> {
+      if (configId) await validate(configId);
+      const control = await openSorbetControl({ dataDirectory, signal });
+      try {
+        const list = await control.providers.listConfigurable({ signal });
+        return list.map((entry) => ({
+          providerId: entry.providerId,
+          supported: [...entry.supported],
+          required: entry.required,
+          current: entry.current ? { ...entry.current } : null,
+          ...(entry.defaultConfiguration !== undefined
+            ? { defaultConfiguration: { ...entry.defaultConfiguration } }
+            : {}),
+          ...(entry.overridden !== undefined ? { overridden: entry.overridden } : {}),
+        }));
+      } finally {
+        await control.close();
+      }
+    },
+    async setProviderEndpoint(
+      configId: AgentConfigId | undefined,
+      providerId: string,
+      apiType: string,
+      baseUrl: string,
+      signal?: AbortSignal
+    ) {
+      if (configId) await validate(configId);
+      const control = await openSorbetControl({ dataDirectory, signal });
+      try {
+        await control.providers.setEndpoint(providerId, { apiType, baseUrl }, { signal });
+      } finally {
+        await control.close();
+      }
+    },
+    async resetProviderEndpoint(
+      configId: AgentConfigId | undefined,
+      providerId: string,
+      signal?: AbortSignal
+    ) {
+      if (configId) await validate(configId);
+      const control = await openSorbetControl({ dataDirectory, signal });
+      try {
+        await control.providers.resetEndpoint(providerId, { signal });
+      } finally {
+        await control.close();
+      }
+    },
+    async probeLocalProviders(signal?: AbortSignal): Promise<SorbetLocalGatewayProbeResult[]> {
+      const control = await openSorbetControl({ dataDirectory, signal });
+      try {
+        return (await control.providers.probeLocal({ signal })).map((entry) => ({
+          presetId: entry.presetId,
+          name: entry.name,
+          category: entry.category,
+          defaultProtocol: entry.defaultProtocol,
+          defaultBaseUrl: entry.defaultBaseUrl,
+          protocolOptions: entry.protocolOptions.map((option) => ({
+            protocol: option.protocol,
+            baseUrl: option.baseUrl,
+          })),
+          defaultAuthMode: entry.defaultAuthMode,
+          status: entry.status,
+          ...(entry.discoveredModelCount !== undefined
+            ? { discoveredModelCount: entry.discoveredModelCount }
+            : {}),
+          ...(entry.sampleModels !== undefined ? { sampleModels: [...entry.sampleModels] } : {}),
         }));
       } finally {
         await control.close();
@@ -399,18 +480,20 @@ export function createSorbetCredentialsHandler(
     async scanPlugins(options?: SorbetPluginScanOptions, signal?: AbortSignal) {
       const control = await openSorbetControl({ dataDirectory, signal });
       try {
-        const scanOptions: Parameters<typeof control.plugins.scan>[0] & { locale?: string } = {
-          ...(options?.workspace !== undefined ? { workspace: options.workspace } : {}),
-          ...(options?.skipPiPreflight !== undefined
-            ? { skipPiPreflight: options.skipPiPreflight }
-            : {}),
-          ...(options?.locale !== undefined ? { locale: options.locale } : {}),
-          signal,
-        };
         return SorbetPluginScanResultSchema.parse(
-          projectPluginScanResult(await control.plugins.scan(scanOptions), {
-            includeCompatibility: options?.includeCompatibility === true,
-          })
+          projectPluginScanResult(
+            await control.plugins.scan({
+              ...(options?.workspace !== undefined ? { workspace: options.workspace } : {}),
+              ...(options?.skipPiPreflight !== undefined
+                ? { skipPiPreflight: options.skipPiPreflight }
+                : {}),
+              ...(options?.locale !== undefined ? { locale: options.locale } : {}),
+              signal,
+            }),
+            {
+              includeCompatibility: options?.includeCompatibility === true,
+            }
+          )
         );
       } finally {
         await control.close();

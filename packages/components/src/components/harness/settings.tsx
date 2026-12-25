@@ -9,7 +9,7 @@
 import { useTranslation } from 'react-i18next';
 import { useHostSettings } from './host-settings';
 import { useAtomValue } from 'jotai';
-import { useState, type ReactNode } from 'react';
+import { useEffect, useRef, useState, type ReactNode } from 'react';
 import * as stylex from '@stylexjs/stylex';
 import { AnimatePresence, motion, useReducedMotion } from 'framer-motion';
 import {
@@ -109,6 +109,11 @@ export function Settings({
   const reducedMotion = useReducedMotion();
   const { device, devices } = useActiveDevice();
   const tabs = useSlidingSelection(page);
+  const navRef = useRef<HTMLElement | null>(null);
+  const deviceDisplayName =
+    device && (!device.name.trim() || device.unnamed)
+      ? t('harness.devices.unnamed', 'Unnamed device')
+      : device?.name;
 
   const navItems: NavItem[] = [
     { id: 'providers', label: t('harness.nav.providers', 'Providers'), icon: KeyRound },
@@ -123,6 +128,7 @@ export function Settings({
   return (
     <div {...stylex.props(settingsStyles.page)}>
       <nav
+        ref={navRef}
         {...stylex.props(settingsStyles.nav)}
         aria-label={t('harness.nav.ariaLabel', 'Lody Agent')}
       >
@@ -133,6 +139,7 @@ export function Settings({
             page={page}
             onPage={onPage}
             deviceCount={devices.length}
+            navRef={navRef}
             register={tabs.register}
           />
         </div>
@@ -144,7 +151,7 @@ export function Settings({
             tone="info"
             icon={<Sparkles size={14} />}
             title={t('harness.setupBanner.title', 'Finish setting up Lody Agent on {{device}}', {
-              device: device.name,
+              device: deviceDisplayName,
             })}
             action={
               <Button size="sm" variant="primary" onClick={onResumeSetup}>
@@ -360,23 +367,44 @@ function NavRows({
   page,
   onPage,
   deviceCount,
+  navRef,
   register,
 }: {
   items: NavItem[];
   page: HarnessPage;
   onPage: (page: HarnessPage) => void;
   deviceCount?: number;
+  navRef: { readonly current: HTMLElement | null };
   register: (id: string) => (element: HTMLElement | null) => void;
 }) {
+  const activeTabRef = useRef<HTMLButtonElement | null>(null);
+
+  useEffect(() => {
+    const nav = navRef.current;
+    const tabEl = activeTabRef.current;
+    if (!nav || !tabEl || nav.scrollWidth <= nav.clientWidth) return;
+    const start = tabEl.offsetLeft;
+    const end = start + tabEl.offsetWidth;
+    if (start < nav.scrollLeft) {
+      nav.scrollLeft = start;
+    } else if (end > nav.scrollLeft + nav.clientWidth) {
+      nav.scrollLeft = end - nav.clientWidth;
+    }
+  }, [navRef, page]);
+
   return (
     <>
       {items.map((item) => {
         const Icon = item.icon;
         const active = page === item.id;
+        const setSlideRef = register(item.id);
         return (
           <button
             key={item.id}
-            ref={register(item.id)}
+            ref={(node) => {
+              if (active) activeTabRef.current = node;
+              setSlideRef(node);
+            }}
             type="button"
             {...stylex.props(settingsStyles.navItem, active && settingsStyles.navItemActive)}
             aria-current={active ? 'page' : undefined}
@@ -445,7 +473,12 @@ function DeviceCard({
   onSelect: () => void;
 }) {
   const { t } = useTranslation();
+  const reducedMotion = useReducedMotion();
   const online = useDeviceStatus(device.id as MachineId);
+  const displayName =
+    !device.name.trim() || device.unnamed
+      ? t('harness.devices.unnamed', 'Unnamed device')
+      : device.name;
   const { accountId, canManageOthers } = useDeviceManagement();
   const localMachineId = useAtomValue(localMachineIdAtom);
   const presumedOnline = useAtomValue(presumedOnlineMachineIdsAtom);
@@ -515,19 +548,20 @@ function DeviceCard({
 
   return (
     <motion.div
-      layout
+      layout={!reducedMotion}
       {...stylex.props(
         settingsStyles.device,
         !active && !editing && settingsStyles.deviceInteractive,
         active && settingsStyles.deviceActive
       )}
-      onClick={() => {
+      onClick={(event) => {
+        if ((event.target as HTMLElement).closest('button, input, a')) return;
         if (!active && !editing && !confirm) onSelect();
       }}
-      initial={{ opacity: 0, scale: 0.97 }}
-      animate={{ opacity: 1, scale: 1 }}
-      exit={{ opacity: 0, scale: 0.97 }}
-      transition={soft}
+      initial={reducedMotion ? false : { opacity: 0, scale: 0.97 }}
+      animate={{ opacity: 1, y: 0, scale: 1 }}
+      exit={reducedMotion ? undefined : { opacity: 0, scale: 0.97 }}
+      transition={reducedMotion ? { duration: 0 } : soft}
     >
       <div {...stylex.props(settingsStyles.deviceTop)}>
         <span {...stylex.props(settingsStyles.deviceGlyph)}>
@@ -552,8 +586,8 @@ function DeviceCard({
       </div>
       {editing ? (
         <input
-          {...stylex.props(settingsStyles.deviceName)}
-          defaultValue={device.name}
+          {...stylex.props(settingsStyles.deviceName, settingsStyles.deviceNameInput)}
+          defaultValue={device.unnamed ? '' : device.name}
           aria-label={t('harness.devices.nameAria', 'Device name')}
           autoFocus
           disabled={pending}
@@ -562,7 +596,7 @@ function DeviceCard({
           onKeyDown={(event) => {
             if (event.key === 'Enter') event.currentTarget.blur();
             if (event.key === 'Escape') {
-              event.currentTarget.value = device.name;
+              event.currentTarget.value = device.unnamed ? '' : device.name;
               event.currentTarget.blur();
             }
           }}
@@ -577,12 +611,16 @@ function DeviceCard({
             setEditing(true);
           }}
         >
-          <span>{device.name}</span>
+          <span>
+            <bdi dir="auto">{displayName}</bdi>
+          </span>
           <Pencil size={11} {...stylex.props(settingsStyles.deviceRenameIcon)} aria-hidden="true" />
         </button>
       ) : (
         <div {...stylex.props(settingsStyles.deviceName)}>
-          <span>{device.name}</span>
+          <span>
+            <bdi dir="auto">{displayName}</bdi>
+          </span>
         </div>
       )}
       <div {...stylex.props(settingsStyles.deviceMeta)}>
@@ -592,7 +630,12 @@ function DeviceCard({
           />
         </span>{' '}
         {onlineWord}
-        {device.host && device.host !== device.name ? ` · ${device.host}` : ''}
+        {device.host && !device.unnamed && device.host !== displayName ? (
+          <>
+            {' · '}
+            <bdi dir="auto">{device.host}</bdi>
+          </>
+        ) : null}
       </div>
       <dl {...stylex.props(settingsStyles.deviceFacts)}>
         <div {...stylex.props(settingsStyles.deviceFact)}>

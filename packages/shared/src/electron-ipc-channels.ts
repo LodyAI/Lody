@@ -4,6 +4,7 @@ import type {
 } from './local-loro-data-plane';
 import type { TerminalDataEvent, TerminalExitEvent, TerminalTitleEvent } from './terminal-protocol';
 import type {
+  AppServerBridgeRecoveryEvent,
   ElectronCliState,
   ElectronLoginState,
   ElectronLocalSessionControlResponseEvent,
@@ -61,6 +62,8 @@ export type IpcPushMap = {
   'e2ee.sealingHeld': { workspaceId: string; held: boolean };
   /** OS sleep/lock transitions; lock events exist on macOS and Windows only. */
   'app.powerState': ElectronPowerState;
+  /** Rust `app-server-bridge` circuit-breaker / fatal recovery state, or null once recovered. */
+  'app.appServerRecovery': AppServerBridgeRecoveryEvent | null;
   /** Only the requesting document receives these adopted, non-secret outcomes. */
   'e2ee.recoveryProgress': {
     operationId: string;
@@ -116,6 +119,7 @@ export const IPC_PUSH_CHANNELS = {
   e2eeAccessLost: 'e2ee.accessLost',
   e2eeSealingHeld: 'e2ee.sealingHeld',
   appPowerState: 'app.powerState',
+  appServerRecovery: 'app.appServerRecovery',
   e2eeRecoveryProgress: 'e2ee.recoveryProgress',
 } as const satisfies { [K: string]: keyof IpcPushMap };
 

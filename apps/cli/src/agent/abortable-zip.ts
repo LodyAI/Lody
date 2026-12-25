@@ -1,5 +1,6 @@
 import { createWriteStream } from 'node:fs';
-import { mkdir, realpath, symlink } from 'node:fs/promises';
+import type { Stats } from 'node:fs';
+import { lstat, mkdir, realpath, symlink, unlink } from 'node:fs/promises';
 import { dirname, isAbsolute, relative, resolve, sep } from 'node:path';
 import { PassThrough, type Readable, type Writable } from 'node:stream';
 import { pipeline } from 'node:stream/promises';
@@ -146,6 +147,54 @@ function waitForZipReaderClose(zipFile: ZipFile): Promise<void> {
   });
 }
 
+async function lstatIfPresent(targetPath: string): Promise<Stats | undefined> {
+  try {
+    return await lstat(targetPath);
+  } catch (error) {
+    const code = (error as NodeJS.ErrnoException).code;
+    if (code === 'ENOENT') return undefined;
+    throw error;
+  }
+}
+
+async function assertSymlinkTargetInsideRoot(
+  rootDir: string,
+  linkParentRealPath: string,
+  rawTarget: string,
+  entryName: string
+): Promise<void> {
+  if (
+    !rawTarget ||
+    rawTarget.includes('\0') ||
+    isAbsolute(rawTarget) ||
+    rawTarget.startsWith('\\\\') ||
+    /^[A-Za-z]:[\\/]/u.test(rawTarget)
+  ) {
+    throw new Error(`Out of bound symlink target found while processing ZIP entry ${entryName}`);
+  }
+  const resolvedTarget = resolve(linkParentRealPath, rawTarget);
+  if (!isInside(rootDir, resolvedTarget)) {
+    throw new Error(`Out of bound symlink target found while processing ZIP entry ${entryName}`);
+  }
+  // Walk up to the deepest existing ancestor on disk and ensure its realpath stays inside rootDir.
+  let cursor = resolvedTarget;
+  for (;;) {
+    const cursorStat = await lstatIfPresent(cursor);
+    if (cursorStat) {
+      const canonicalCursor = await realpath(cursor).catch(() => undefined);
+      if (canonicalCursor && !isInside(rootDir, canonicalCursor)) {
+        throw new Error(
+          `Out of bound symlink target found while processing ZIP entry ${entryName}`
+        );
+      }
+      break;
+    }
+    const parent = dirname(cursor);
+    if (parent === cursor) break;
+    cursor = parent;
+  }
+}
+
 async function extractEntry(
   zipFile: ZipFile,
   entry: Entry,
@@ -163,17 +212,41 @@ async function extractEntry(
   }
 
   const { isDirectory, isSymlink, mode } = entryKind(entry);
-  const destinationDir = isDirectory ? destination : dirname(destination);
-  await mkdir(destinationDir, { recursive: true, ...(isDirectory ? { mode } : {}) });
-
-  // A prior symlink entry could otherwise redirect a later entry outside the
-  // extraction root even when its lexical path looks safe.
-  const canonicalDestinationDir = await realpath(destinationDir);
-  if (!isInside(rootDir, canonicalDestinationDir)) {
+  if (!isDirectory && destination === rootDir) {
     throw new Error(`Out of bound path found while processing ZIP entry ${entry.fileName}`);
   }
+
+  const parentDir = destination === rootDir ? rootDir : dirname(destination);
+  await mkdir(parentDir, { recursive: true });
+  const canonicalParentDir = await realpath(parentDir);
+  if (!isInside(rootDir, canonicalParentDir)) {
+    throw new Error(`Out of bound path found while processing ZIP entry ${entry.fileName}`);
+  }
+
+  const existing = destination === rootDir ? undefined : await lstatIfPresent(destination);
+  if (existing?.isSymbolicLink()) {
+    throw new Error(
+      `Refusing to overwrite symbolic link while processing ZIP entry ${entry.fileName}`
+    );
+  }
+
+  if (isDirectory) {
+    if (existing && !existing.isDirectory()) {
+      throw new Error(`Cannot overwrite non-directory with directory ZIP entry ${entry.fileName}`);
+    }
+    await mkdir(destination, { recursive: true, mode });
+    const canonicalDestinationDir = await realpath(destination);
+    if (!isInside(rootDir, canonicalDestinationDir)) {
+      throw new Error(`Out of bound path found while processing ZIP entry ${entry.fileName}`);
+    }
+    signal.throwIfAborted();
+    return;
+  }
+
+  if (existing?.isDirectory()) {
+    throw new Error(`Cannot overwrite directory with file ZIP entry ${entry.fileName}`);
+  }
   signal.throwIfAborted();
-  if (isDirectory) return;
 
   const readStream = await openEntryStream(zipFile, entry);
   setActiveStream(readStream);
@@ -181,16 +254,32 @@ async function extractEntry(
   try {
     signal.throwIfAborted();
     if (isSymlink) {
+      if (existing) {
+        throw new Error(
+          `Refusing to overwrite existing path with symlink ZIP entry ${entry.fileName}`
+        );
+      }
       const chunks: Buffer[] = [];
       for await (const chunk of relayed.stream) {
         signal.throwIfAborted();
         chunks.push(Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk));
       }
       signal.throwIfAborted();
-      await symlink(Buffer.concat(chunks).toString(), destination);
+      const linkTarget = Buffer.concat(chunks).toString('utf8');
+      await assertSymlinkTargetInsideRoot(rootDir, canonicalParentDir, linkTarget, entry.fileName);
+      await symlink(linkTarget, destination);
       return;
     }
 
+    const latestBeforeWrite = await lstatIfPresent(destination);
+    if (latestBeforeWrite?.isSymbolicLink() || latestBeforeWrite?.isDirectory()) {
+      throw new Error(
+        `Refusing to overwrite non-regular file while processing ZIP entry ${entry.fileName}`
+      );
+    }
+    if (latestBeforeWrite) {
+      await unlink(destination);
+    }
     await pipeline(relayed.stream, createEntryWriteStream(destination, { mode }), { signal });
   } finally {
     relayed.cleanup();
@@ -209,7 +298,7 @@ export async function extractAbortableZip(
   signal: AbortSignal,
   openZipImplementation: OpenZip = openYauzl,
   createEntryWriteStream: CreateEntryWriteStream = (path, options) =>
-    createWriteStream(path, options)
+    createWriteStream(path, { ...options, flags: 'wx' })
 ): Promise<void> {
   signal.throwIfAborted();
   await mkdir(destinationDir, { recursive: true });

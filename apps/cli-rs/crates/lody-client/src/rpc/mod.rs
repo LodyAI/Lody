@@ -11,6 +11,7 @@ pub(crate) mod roost_upload_confirm;
 pub(crate) mod roost_write;
 mod send_replay;
 mod session;
+pub(crate) mod session_delete;
 mod session_preview;
 mod settings;
 mod steer;

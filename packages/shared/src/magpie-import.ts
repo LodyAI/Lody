@@ -5,19 +5,35 @@ export const MAGPIE_TARGETS = ['claude', 'codex', 'pi', 'dsh', 'kimi', 'grok', '
 export type MagpieTarget = (typeof MAGPIE_TARGETS)[number];
 export type MagpieImport = { gatewayUrl: string; targets: MagpieTarget[] };
 
+function parseValidPort(portDigits: string | undefined): boolean {
+  if (portDigits === undefined) return true;
+  const port = Number(portDigits);
+  return Number.isInteger(port) && port >= 1 && port <= 65_535;
+}
+
 /** Import never authorizes arbitrary hosts, paths, credentials, or launch fields. */
 export function normalizeMagpieGateway(value: string): string {
   if (value.length > 256) throw new Error('Invalid Magpie gateway');
-  const url = new URL(value);
-  if (
-    !/^http:\/\/(127\.0\.0\.1|localhost|\[::1\])(?::[0-9]+)?\/?$/.test(value) ||
-    url.username ||
-    url.password ||
-    url.search ||
-    url.hash
-  )
+  const match = /^http:\/\/(127\.0\.0\.1|localhost|\[::1\])(?::([0-9]+))?\/?$/.exec(value);
+  if (!match || !parseValidPort(match[2])) {
     throw new Error('Magpie requires a local HTTP gateway');
+  }
+  const url = new URL(value);
+  if (url.username || url.password || url.search || url.hash) {
+    throw new Error('Magpie requires a local HTTP gateway');
+  }
   return url.origin;
+}
+
+function normalizeMagpieModelsUrl(value: unknown): string | null {
+  if (typeof value !== 'string' || value.length > 256) return null;
+  const match = /^http:\/\/(127\.0\.0\.1|localhost|\[::1\])(?::([0-9]+))?\/v1\/models$/.exec(value);
+  if (!match || !parseValidPort(match[2])) return null;
+  const url = new URL(value);
+  if (url.username || url.password || url.search || url.hash || url.pathname !== '/v1/models') {
+    return null;
+  }
+  return `${url.origin}/v1/models`;
 }
 
 export function isMagpieGatewayUrl(value: unknown): value is string {
@@ -111,9 +127,11 @@ export function parseMagpieImportLink(value: string): MagpieImport {
     )
       throw new Error('Invalid Magpie protocol');
     const base = endpoint.baseUrl;
-    if (!anthropic && !base.endsWith('/v1')) throw new Error('Invalid Magpie API path');
+    if (!anthropic && (!base.endsWith('/v1') || base.endsWith('//v1')))
+      throw new Error('Invalid Magpie API path');
     const gateway = normalizeMagpieGateway(anthropic ? base : base.slice(0, -3));
-    if ((gatewayUrl && gatewayUrl !== gateway) || endpoint.modelsUrl !== `${gateway}/v1/models`)
+    const normalizedModelsUrl = normalizeMagpieModelsUrl(endpoint.modelsUrl);
+    if ((gatewayUrl && gatewayUrl !== gateway) || normalizedModelsUrl !== `${gateway}/v1/models`)
       throw new Error('Magpie endpoints must use the same local gateway');
     gatewayUrl = gateway;
     const allowed: Record<string, MagpieTarget> = anthropic

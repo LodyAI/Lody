@@ -1,9 +1,34 @@
+import os from 'node:os';
+import path from 'node:path';
 import { getCliNodeExecutable } from '@/lib/managed-daemon-release';
 import { toShared } from '@/platform/process-options';
-import { PiExtensionDiscoverySchema, type PiExtensionDiscovery } from '@lody/shared';
+import {
+  isValidPiExtensionPath,
+  PiExtensionDiscoverySchema,
+  type PiExtensionDiscovery,
+} from '@lody/shared';
 import { runCommandTextLegacy } from '@lody/shared/node/process';
 
 import { getManagedAgentRuntimeManager, PI_EXTENSIONS_SUPPORTED } from './managed-agent-runtime';
+
+/**
+ * Expands leading `~/` or `~\` against `homeDir` and resolves an absolute Pi
+ * extension path per `specs/builtin-pi.md`. Rejects relative paths, CLI flags,
+ * and NUL bytes so session `cwd` can never change which extension runs.
+ */
+export function resolvePiExtensionPath(rawPath: string, homeDir: string = os.homedir()): string {
+  const trimmed = rawPath.trim();
+  if (!isValidPiExtensionPath(trimmed)) {
+    throw new Error(`Invalid Pi extension path: ${rawPath}`);
+  }
+  if (trimmed.startsWith('~/') || trimmed.startsWith('~\\')) {
+    return path.resolve(homeDir, trimmed.slice(2).replace(/\\/g, path.sep));
+  }
+  if (/^[A-Za-z]:[\\/]/u.test(trimmed) || trimmed.startsWith('\\\\')) {
+    return trimmed;
+  }
+  return path.resolve(trimmed);
+}
 
 const SCAN_ENV_KEYS = [
   'PATH',
@@ -66,7 +91,18 @@ export async function discoverManagedPiExtensions(
       },
       toShared()
     );
-    return PiExtensionDiscoverySchema.parse(JSON.parse(stdout));
+    const parsed = PiExtensionDiscoverySchema.parse(JSON.parse(stdout));
+    const effectiveHome = env.HOME || env.USERPROFILE || os.homedir();
+    return {
+      ...parsed,
+      extensions: parsed.extensions.map((ext) => ({
+        ...ext,
+        path:
+          ext.path.startsWith('~/') || ext.path.startsWith('~\\')
+            ? resolvePiExtensionPath(ext.path, effectiveHome)
+            : ext.path,
+      })),
+    };
   } catch {
     throw new Error(
       'Pi extension scan failed. Check the saved Pi profile on the execution machine.'

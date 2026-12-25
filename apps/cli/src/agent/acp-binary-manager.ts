@@ -1,6 +1,6 @@
 import { createReadStream, createWriteStream, existsSync } from 'node:fs';
-import { chmod, mkdir, mkdtemp, rename, rm, writeFile } from 'node:fs/promises';
-import { basename, join, resolve } from 'node:path';
+import { chmod, mkdir, mkdtemp, realpath, rename, rm, writeFile } from 'node:fs/promises';
+import { dirname, isAbsolute, join, relative, resolve, sep } from 'node:path';
 import { Readable } from 'node:stream';
 import { pipeline } from 'node:stream/promises';
 import type { ReadableStream as NodeReadableStream } from 'node:stream/web';
@@ -117,7 +117,41 @@ export function mapPlatformArch(
 function sanitizeSegment(segment: string): string {
   // Defense-in-depth against `..`/separators sneaking into a cache path from
   // registry-controlled id/version strings.
-  return segment.replace(/[^a-zA-Z0-9._-]/g, '_');
+  const trimmed = segment.trim();
+  if (!trimmed || trimmed === '.' || trimmed === '..') {
+    throw new AcpBinaryDownloadError(`Invalid ACP binary cache path segment '${segment}'`);
+  }
+  const sanitized = trimmed.replace(/[^a-zA-Z0-9._-]/g, '_');
+  if (!sanitized || sanitized === '.' || sanitized === '..') {
+    throw new AcpBinaryDownloadError(`Invalid ACP binary cache path segment '${segment}'`);
+  }
+  return sanitized;
+}
+
+function assertStrictChildPath(rootDir: string, candidatePath: string, label: string): string {
+  const resolvedRoot = resolve(rootDir);
+  const resolvedCandidate = resolve(candidatePath);
+  const rel = relative(resolvedRoot, resolvedCandidate);
+  if (!rel || rel === '.' || rel === '..' || rel.startsWith(`..${sep}`) || isAbsolute(rel)) {
+    throw new AcpBinaryDownloadError(`${label} escapes '${resolvedRoot}'`);
+  }
+  return resolvedCandidate;
+}
+
+function resolveContainedCommandPath(baseDir: string, cmd: string): string {
+  const trimmed = cmd.trim();
+  if (
+    !trimmed ||
+    trimmed.includes('\0') ||
+    isAbsolute(trimmed) ||
+    trimmed.startsWith('\\\\') ||
+    /^[A-Za-z]:[\\/]/u.test(trimmed)
+  ) {
+    throw new AcpBinaryDownloadError(
+      `Executable '${cmd}' must be a relative path inside the unpacked directory`
+    );
+  }
+  return assertStrictChildPath(baseDir, resolve(baseDir, trimmed), `Executable '${cmd}'`);
 }
 
 type ArchiveKind = 'tar.gz' | 'zip' | 'raw';
@@ -149,12 +183,13 @@ export class AcpBinaryManager {
 
   /** `<id>/<version>/<platform-arch>` cache dir for an agent. */
   private targetDir(agentId: string, version: string, platformArch: string): string {
-    return join(
+    const dir = join(
       this.rootDir,
       sanitizeSegment(agentId),
       sanitizeSegment(version),
       sanitizeSegment(platformArch)
     );
+    return assertStrictChildPath(this.rootDir, dir, 'ACP binary install directory');
   }
 
   private resolveEntry(
@@ -182,11 +217,12 @@ export class AcpBinaryManager {
       return { kind: 'unsupported-platform', platformArch: resolved.platformArch };
     }
     const dir = this.targetDir(agent.id, agent.version, resolved.platformArch);
+    const command = resolveContainedCommandPath(dir, resolved.entry.cmd);
     if (existsSync(join(dir, COMPLETE_MARKER))) {
       return {
         kind: 'installed',
         platformArch: resolved.platformArch,
-        command: resolve(dir, resolved.entry.cmd),
+        command,
       };
     }
     return { kind: 'not-installed', platformArch: resolved.platformArch };
@@ -208,9 +244,11 @@ export class AcpBinaryManager {
     }
     const { entry, platformArch } = resolved;
     const dir = this.targetDir(agent.id, agent.version, platformArch);
+    // Validate `entry.cmd` containment upfront before any network download or cache read.
+    resolveContainedCommandPath(dir, entry.cmd);
 
     if (existsSync(join(dir, COMPLETE_MARKER))) {
-      return this.launchFor(dir, entry);
+      return await this.verifiedLaunchFor(dir, entry);
     }
 
     let install = this.inFlight.get(dir);
@@ -309,10 +347,21 @@ export class AcpBinaryManager {
 
   private launchFor(dir: string, entry: RegistryBinaryEntry): ResolvedBinaryLaunch {
     return {
-      command: resolve(dir, entry.cmd),
+      command: resolveContainedCommandPath(dir, entry.cmd),
       args: entry.args ?? [],
       env: entry.env,
     };
+  }
+
+  private async verifiedLaunchFor(
+    dir: string,
+    entry: RegistryBinaryEntry
+  ): Promise<ResolvedBinaryLaunch> {
+    const launch = this.launchFor(dir, entry);
+    const realDir = await realpath(dir);
+    const realCommand = await realpath(launch.command);
+    assertStrictChildPath(realDir, realCommand, `Executable '${entry.cmd}'`);
+    return launch;
   }
 
   private async downloadAndPublish(
@@ -322,25 +371,30 @@ export class AcpBinaryManager {
     signal: AbortSignal
   ): Promise<ResolvedBinaryLaunch> {
     signal.throwIfAborted();
+    assertStrictChildPath(this.rootDir, dir, 'ACP binary install directory');
+    resolveContainedCommandPath(dir, entry.cmd);
     await mkdir(this.rootDir, { recursive: true });
     const scratch = await mkdtemp(join(this.rootDir, 'tmp-'));
     const artifactPath = join(scratch, 'artifact');
     const unpackDir = join(scratch, 'unpack');
     try {
       await mkdir(unpackDir, { recursive: true });
+      const cmdPath = resolveContainedCommandPath(unpackDir, entry.cmd);
       await this.download(entry.archive, artifactPath, signal);
       signal.throwIfAborted();
       await this.unpack(entry, artifactPath, unpackDir, signal);
       signal.throwIfAborted();
 
-      const cmdPath = resolve(unpackDir, entry.cmd);
       if (!existsSync(cmdPath)) {
         throw new AcpBinaryDownloadError(
           `Executable '${entry.cmd}' not found after unpacking ${agent.id}`
         );
       }
+      const realUnpackDir = await realpath(unpackDir);
+      const realCmdPath = await realpath(cmdPath);
+      assertStrictChildPath(realUnpackDir, realCmdPath, `Executable '${entry.cmd}'`);
       if (this.platform !== 'win32') {
-        await chmod(cmdPath, 0o755);
+        await chmod(realCmdPath, 0o755);
       }
 
       signal.throwIfAborted();
@@ -349,7 +403,7 @@ export class AcpBinaryManager {
       // Marker last: its presence is the sole "installed" signal.
       await writeFile(join(dir, COMPLETE_MARKER), '');
       signal.throwIfAborted();
-      return this.launchFor(dir, entry);
+      return await this.verifiedLaunchFor(dir, entry);
     } finally {
       await rm(scratch, { recursive: true, force: true });
     }
@@ -402,15 +456,26 @@ export class AcpBinaryManager {
       await extractAbortableZip(artifactPath, unpackDir, signal);
       return;
     }
-    // Raw binary: place it where `cmd` expects it.
+    // Raw binary: place it at the validated relative `entry.cmd` path inside `unpackDir`.
     signal.throwIfAborted();
-    const target = join(unpackDir, basename(entry.cmd));
+    const target = resolveContainedCommandPath(unpackDir, entry.cmd);
+    await mkdir(dirname(target), { recursive: true });
+    const realUnpackDir = await realpath(unpackDir);
+    const realTargetParent = await realpath(dirname(target));
+    if (realTargetParent !== realUnpackDir) {
+      assertStrictChildPath(
+        realUnpackDir,
+        realTargetParent,
+        `Executable parent for '${entry.cmd}'`
+      );
+    }
     await rename(artifactPath, target);
   }
 
   /** Atomically move `unpackDir` into the final `dir`, replacing any stale dir. */
   private async publish(unpackDir: string, dir: string): Promise<void> {
-    const parent = join(dir, '..');
+    assertStrictChildPath(this.rootDir, dir, 'ACP binary install directory');
+    const parent = dirname(dir);
     await mkdir(parent, { recursive: true });
     if (existsSync(dir)) {
       // A previous incomplete attempt (no marker) — replace it.
@@ -421,11 +486,7 @@ export class AcpBinaryManager {
     } catch (error) {
       // Lost a publish race: another caller may have finished first.
       if (existsSync(join(dir, COMPLETE_MARKER))) return;
-      // The directory now exists from a concurrent unpack — keep it if usable,
-      // otherwise surface the rename failure.
-      if (!existsSync(dir)) {
-        throw error;
-      }
+      throw error;
     }
   }
 }

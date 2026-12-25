@@ -1041,6 +1041,17 @@ impl LodyClientRuntime {
         )
     }
 
+    pub(crate) fn is_local_only_workspace(&self, workspace_id: &WorkspaceId) -> bool {
+        if self.is_workspace_e2ee(workspace_id) {
+            return false;
+        }
+        is_local_workspace_id(&workspace_id.0)
+            || !self
+                .control_backend
+                .profile()
+                .supports(lody_ports::PlatformCapability::CloudSync)
+    }
+
     pub(crate) async fn resolved_user_id(&self) -> Option<String> {
         match self
             .control_backend

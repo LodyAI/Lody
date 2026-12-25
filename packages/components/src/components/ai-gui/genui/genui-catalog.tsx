@@ -1748,6 +1748,38 @@ function flexJustify(value: unknown): CSSProperties['justifyContent'] {
   }
 }
 
+function textScale(value: unknown): {
+  fontSize?: CSSProperties['fontSize'];
+  lineHeight?: CSSProperties['lineHeight'];
+} {
+  if (typeof value === 'number' && Number.isFinite(value) && value > 0) {
+    return { fontSize: value };
+  }
+  switch (value) {
+    case 'xs':
+    case 'caption':
+      return { fontSize: text.captionSize, lineHeight: text.captionLeading };
+    case 'sm':
+    case 'small':
+    case 'footnote':
+      return { fontSize: text.footnoteSize, lineHeight: text.footnoteLeading };
+    case 'md':
+    case 'medium':
+    case 'base':
+    case 'body':
+      return { fontSize: text.bodySize, lineHeight: text.bodyLeading };
+    case 'lg':
+    case 'large':
+    case 'headline':
+      return { fontSize: text.headlineSize, lineHeight: text.headlineLeading };
+    case 'xl':
+    case 'title':
+      return { fontSize: text.titleSize, lineHeight: text.titleLeading };
+    default:
+      return {};
+  }
+}
+
 function textWeight(value: unknown): CSSProperties['fontWeight'] {
   switch (value) {
     case 'normal':
@@ -2037,8 +2069,10 @@ export const GENUI_CATALOG: Record<string, GenuiRenderer> = {
       bool(underline) && styles.textUnderline,
       bool(strikethrough) && styles.textStrike
     );
+    const scale = textScale(size);
     const inlineStyle: CSSProperties = {
-      fontSize: size === undefined ? undefined : num(size),
+      fontSize: scale.fontSize,
+      lineHeight: isInline ? undefined : scale.lineHeight,
       fontWeight: textWeight(weight),
       textAlign: isInline ? undefined : textAlignValue(align),
     };
@@ -2054,6 +2088,7 @@ export const GENUI_CATALOG: Record<string, GenuiRenderer> = {
   },
   Span: ({ children, muted, size, weight, tone, tabular, italic, underline, strikethrough }) => {
     const toneVal = str(tone);
+    const scale = textScale(size);
     return (
       <span
         {...stylex.props(
@@ -2069,7 +2104,7 @@ export const GENUI_CATALOG: Record<string, GenuiRenderer> = {
           bool(strikethrough) && styles.textStrike
         )}
         style={{
-          fontSize: size === undefined ? undefined : num(size),
+          fontSize: scale.fontSize,
           fontWeight: textWeight(weight),
         }}
       >

@@ -353,6 +353,30 @@ impl AuthIssuerUrl {
     pub fn convex_token_exchange_url(&self) -> String {
         format!("{}/api/auth/convex/token", self.0)
     }
+
+    /// Returns the Better Auth session lookup URL (`/api/auth/get-session`).
+    pub fn get_session_url(&self) -> String {
+        format!("{}/api/auth/get-session", self.0)
+    }
+
+    /// Returns the Better Auth active member role URL for one workspace
+    /// (`/api/auth/organization/get-active-member-role?organizationId=<workspace_id>`).
+    pub fn organization_active_member_role_url(&self, workspace_id: &str) -> PortResult<String> {
+        let mut parsed = Url::parse(&format!(
+            "{}/api/auth/organization/get-active-member-role",
+            self.0
+        ))
+        .map_err(|e| {
+            PortError::new(
+                PortErrorKind::InvalidInput,
+                format!("invalid auth_issuer_url '{}': {e}", self.0),
+            )
+        })?;
+        parsed
+            .query_pairs_mut()
+            .append_pair("organizationId", workspace_id);
+        Ok(parsed.to_string())
+    }
 }
 
 define_origin_newtype! {

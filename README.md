@@ -308,6 +308,8 @@ npx skills add LodyAI/skills --skill lody-cli -g
   ·
   <a href="https://lody.ai/privacy/">Privacy</a>
   ·
+  <a href="https://lody.ai/llms.txt">llms.txt</a>
+  ·
   <a href="./CONTRIBUTING.md">Contributing</a>
   ·
   <a href="./SECURITY.md">Security</a>

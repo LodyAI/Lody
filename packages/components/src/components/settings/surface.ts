@@ -235,8 +235,15 @@ export const settingsSurface = stylex.create({
       ':hover': `color-mix(in oklab, transparent, ${colors.label} 6%)`,
       ':focus-visible': `color-mix(in oklab, transparent, ${colors.label} 6%)`,
     },
-    boxShadow: { default: null, ':focus-visible': 'none' },
-    outline: { default: null, ':focus-visible': 'none' },
+    boxShadow: {
+      default: 'none',
+      ':focus-visible': `inset 0 0 0 ${focus.ringWidth} ${colors.accent}`,
+    },
+    outline: {
+      default: 'none',
+      ':focus-visible': '2px solid transparent',
+    },
+    outlineOffset: '-2px',
     color: colors.label,
     fontFamily: 'inherit',
     fontSize: text.bodySize,
@@ -540,6 +547,7 @@ export const settingsCatalog = stylex.create({
   },
   meta: {
     display: 'flex',
+    flexWrap: 'wrap',
     alignItems: 'center',
     gap: space[1.5],
     minWidth: 0,

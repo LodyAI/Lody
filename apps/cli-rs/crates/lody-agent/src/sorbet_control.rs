@@ -217,6 +217,15 @@ impl SorbetControlHost {
                 next.insert("name".into(), json!(edit.name));
                 next.insert("protocol".into(), json!(edit.protocol));
                 next.insert("baseUrl".into(), json!(edit.base_url));
+                if let Some(auth_mode) = edit.auth_mode {
+                    next.insert("authMode".into(), json!(auth_mode));
+                }
+                if let Some(kind) = edit.kind {
+                    next.insert("kind".into(), json!(kind));
+                }
+                if let Some(preset_id) = edit.preset_id {
+                    next.insert("presetId".into(), json!(preset_id));
+                }
                 let reply = call("_sorbet/providers/custom/update", Value::Object(next))?;
                 Ok(SorbetControlResult::ProvidersUpdate {
                     provider: provider(reply)?,

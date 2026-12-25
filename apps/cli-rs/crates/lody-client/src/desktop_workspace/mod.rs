@@ -20,7 +20,7 @@ mod search;
 #[cfg(test)]
 #[path = "test_support.rs"]
 mod test_support;
-mod visibility;
+pub(crate) mod visibility;
 
 use crate::runtime::LodyClientRuntime;
 use base64::Engine as _;

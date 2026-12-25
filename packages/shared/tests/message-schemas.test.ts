@@ -1,6 +1,7 @@
 import { describe, expect, it } from 'vitest';
 
 import {
+  BuiltinRuntimeOverridesSchema,
   MessageContentSchema,
   normalizeSessionTurnInputConfig,
   SessionHistoryInputConfigSchema,
@@ -866,5 +867,38 @@ describe('operation_progress message schema', () => {
       normalizeSessionTurnInputConfig({ _lodyStandaloneCreate: true })?._lodyStandaloneCreate
     ).toBe(true);
     expect(normalizeSessionTurnInputConfig({ _lodyStandaloneCreate: false })).toBeUndefined();
+  });
+});
+
+describe('BuiltinRuntimeOverridesSchema piExtensions validation', () => {
+  it('accepts absolute and home-relative extension paths and rejects relative, flag, or NUL paths', () => {
+    for (const valid of [
+      '/Users/alice/.pi/agent/extensions/my-ext.ts',
+      '~/extensions/my-ext.ts',
+      '~\\extensions\\my-ext.ts',
+      'C:\\Users\\alice\\ext.ts',
+      '\\\\server\\share\\ext.ts',
+    ]) {
+      expect(
+        BuiltinRuntimeOverridesSchema.safeParse({ piExtensions: [valid] }).success,
+        valid
+      ).toBe(true);
+    }
+
+    for (const invalid of [
+      '',
+      '   ',
+      './evil.js',
+      '../evil.js',
+      'relative/ext.ts',
+      '--inspect=0.0.0.0:9229',
+      '-e',
+      '/tmp/ext\0.ts',
+    ]) {
+      expect(
+        BuiltinRuntimeOverridesSchema.safeParse({ piExtensions: [invalid] }).success,
+        invalid
+      ).toBe(false);
+    }
   });
 });

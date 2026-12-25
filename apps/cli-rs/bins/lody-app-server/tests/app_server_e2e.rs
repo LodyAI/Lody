@@ -2847,6 +2847,9 @@ async fn assembled_four_layer_agent_subsystem_toggle_and_t10_sorbet_gateway_e2e(
                         name: provider.name,
                         protocol: provider.protocol,
                         base_url: provider.base_url,
+                        auth_mode: provider.auth_mode,
+                        kind: provider.kind,
+                        preset_id: provider.preset_id,
                         models: provider.models,
                     };
                     let snapshot = SorbetStoreMirror {
@@ -2880,6 +2883,9 @@ async fn assembled_four_layer_agent_subsystem_toggle_and_t10_sorbet_gateway_e2e(
                         name: "noop".to_string(),
                         protocol: lody_agent::SorbetCustomProviderProtocol::OpenaiResponses,
                         base_url: String::new(),
+                        auth_mode: None,
+                        kind: None,
+                        preset_id: None,
                         models: Vec::new(),
                     }],
                 }),

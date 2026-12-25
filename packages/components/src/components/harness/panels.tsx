@@ -7,11 +7,19 @@ import { Button as AuthButton } from '@lody/ui/button';
  * Every panel targets the device selected in the header's device switcher.
  */
 import { ProviderBootstrap, useProviderBootstrap } from './bootstrap';
-import { useLayoutEffect, useRef, useMemo, useState, type ReactNode } from 'react';
+import {
+  useId,
+  useLayoutEffect,
+  useRef,
+  useMemo,
+  useState,
+  type KeyboardEvent as ReactKeyboardEvent,
+  type ReactNode,
+} from 'react';
 import { useTranslation } from 'react-i18next';
 import type { TFunction } from 'i18next';
 import * as stylex from '@stylexjs/stylex';
-import { AnimatePresence, motion } from 'framer-motion';
+import { AnimatePresence, motion, useReducedMotion } from 'framer-motion';
 import { useAtomValue } from 'jotai';
 import {
   AlertTriangle,
@@ -57,6 +65,7 @@ import { useProviderSetupRuntimeProgress } from '@/hooks/use-provider-setup-runt
 
 import {
   AUTONOMY,
+  firstGrapheme,
   // GUARDED_ACTIONS,
   providerAppearance,
   providerRows,
@@ -92,6 +101,9 @@ import { panelStyles as ps } from './panels.styles';
 import { settingsStyles as page } from './settings.styles';
 import {
   supportsSorbetEndpointEdit,
+  supportsSorbetLocalProviders,
+  supportsSorbetProviderAuthMode,
+  supportsSorbetProviderEndpoints,
   useHarnessMachine,
   useSorbetActions,
   useSorbetManagementTarget,
@@ -105,10 +117,20 @@ import {
   storeLocked,
   storeMirrored,
   storeUnreadable,
+  type ConfigurableEndpoint,
   type CustomProvider,
+  type EndpointAuthMode,
+  type EndpointKind,
   type EndpointProtocol,
+  type LocalGatewayProbeResult,
 } from './store';
-import { ENDPOINT_PROTOCOLS, PROTOCOL_LABEL } from './endpoint-models';
+import {
+  ENDPOINT_AUTH_MODES,
+  ENDPOINT_PROTOCOLS,
+  LOCAL_GATEWAY_UI_PRESETS,
+  formatEndpointProtocol,
+  type LocalGatewayPresetOption,
+} from './endpoint-models';
 import { useHarnessSavingToast } from './toast';
 
 /** A titled section: its name, what it is for, and the block under it. */
@@ -159,8 +181,11 @@ function providerGroups(t: TFunction): { kind: ProviderKind; label: string; hint
     },
     {
       kind: 'local',
-      label: t('harness.providers.groupLocal', 'Local runtimes'),
-      hint: t('harness.providers.groupLocalHint', 'Models on the paired device.'),
+      label: t('harness.providers.groupLocal', 'Local runtimes & gateways'),
+      hint: t(
+        'harness.providers.groupLocalHint',
+        'Local models and gateways on the paired device (Ollama, LM Studio, Magpie, CLIProxy, LiteLLM).'
+      ),
     },
     {
       kind: 'custom',
@@ -170,7 +195,12 @@ function providerGroups(t: TFunction): { kind: ProviderKind; label: string; hint
   ];
 }
 
-function formatLocalizedMirrorAge(mirroredAt: number, t: TFunction, nowMs = Date.now()): string {
+export function formatLocalizedMirrorAge(
+  mirroredAt: number,
+  t: TFunction,
+  nowMs = Date.now()
+): string {
+  if (!Number.isFinite(mirroredAt)) return '';
   const elapsedMs = Math.max(0, nowMs - mirroredAt);
   if (elapsedMs < 60_000) return t('harness.mirror.ageJustNow', 'just now');
   const minutes = Math.floor(elapsedMs / 60_000);
@@ -429,37 +459,71 @@ function ProvidersContent() {
   const state = useSorbetState();
   const sorbetActions = useSorbetActions();
   const [adding, setAdding] = useState(false);
+  const [addingLocal, setAddingLocal] = useState(false);
+  const [localPresetDraft, setLocalPresetDraft] = useState<LocalGatewayPresetOption | null>(null);
   const bootstrap = useProviderBootstrap();
   const managementTarget = useSorbetManagementTarget();
   const unreadable = storeUnreadable(state);
   const mirrored = storeMirrored(state);
   const locked = storeLocked(state);
   const { machine } = useHarnessMachine();
+  const localMachineId = useAtomValue(localMachineIdAtom);
   const machineName =
-    machine?.name || machine?.id || t('harness.device.thisMachine', 'this machine');
+    machine?.name?.trim() || machine?.id || t('harness.device.thisMachine', 'this machine');
+  const canProbeLocal = Boolean(machine && supportsSorbetLocalProviders(machine, localMachineId));
+  const canAuthMode = Boolean(machine && supportsSorbetProviderAuthMode(machine, localMachineId));
+  const canOverrideEndpoint = Boolean(
+    machine && supportsSorbetProviderEndpoints(machine, localMachineId)
+  );
 
   const allProviders = providerRows(
     state.authenticationMethods,
     Object.keys(state.credentials),
-    state.customs.map((custom) => custom.id)
+    state.customs.map((custom) => custom.id),
+    state.configurableEndpoints.filter((entry) => entry.overridden).map((entry) => entry.providerId)
   );
-  const hasAnyRows = allProviders.length > 0 || state.customs.length > 0;
+  const localCustoms = state.customs.filter((custom) => custom.kind === 'local');
+  const remoteCustoms = state.customs.filter((custom) => custom.kind !== 'local');
+  const detectedLocal = state.localProbeResults
+    .filter((result) => result.status !== 'offline')
+    .map((result) => ({
+      result,
+      availableProtocolOptions: result.protocolOptions.filter(
+        (option) =>
+          !localCustoms.some(
+            (custom) => custom.baseUrl === option.baseUrl && custom.protocol === option.protocol
+          )
+      ),
+    }))
+    .filter(({ availableProtocolOptions }) => availableProtocolOptions.length > 0);
+  const configurableByProviderId = useMemo(
+    () => new Map(state.configurableEndpoints.map((entry) => [entry.providerId, entry])),
+    [state.configurableEndpoints]
+  );
+  const hasAnyRows =
+    allProviders.length > 0 || state.customs.length > 0 || detectedLocal.length > 0;
   const isLoading = state.status === 'loading' || state.authenticationStatus === 'loading';
   const hasError = state.status === 'error' || state.authenticationStatus === 'error';
   const groups = providerGroups(t);
 
   return (
     <div {...stylex.props(parts.panel)}>
-      {mirrored && state.mirroredAt !== null ? (
+      {mirrored ? (
         <NoticeBanner tone="info" icon={<Lock size={14} />}>
-          {t(
-            'harness.mirror.banner',
-            'Read-only · synced from {{name}} {{age}}. Sign in, add or edit a connection on that machine.',
-            {
-              name: machineName,
-              age: formatLocalizedMirrorAge(state.mirroredAt, t),
-            }
-          )}
+          {state.mirroredAt !== null && Number.isFinite(state.mirroredAt)
+            ? t(
+                'harness.mirror.banner',
+                'Read-only · synced from {{name}} {{age}}. Sign in, add or edit a connection on that machine.',
+                {
+                  name: machineName,
+                  age: formatLocalizedMirrorAge(state.mirroredAt, t),
+                }
+              )
+            : t(
+                'harness.mirror.bannerNoAge',
+                'Read-only · synced from {{name}}. Sign in, add or edit a connection on that machine.',
+                { name: machineName }
+              )}
         </NoticeBanner>
       ) : hasError ? (
         <NoticeBanner
@@ -533,14 +597,58 @@ function ProvidersContent() {
 
       {groups.map((group) => {
         const providers = allProviders.filter((provider) => provider.kind === group.kind);
-        const customs = group.kind === 'custom' ? state.customs : [];
-        if (!providers.length && !customs.length && group.kind !== 'custom') return null;
+        const customs =
+          group.kind === 'custom' ? remoteCustoms : group.kind === 'local' ? localCustoms : [];
+        const detected = group.kind === 'local' ? detectedLocal : [];
+        const showLocalGroup =
+          group.kind === 'local' &&
+          (customs.length > 0 ||
+            detected.length > 0 ||
+            canProbeLocal ||
+            canAuthMode ||
+            addingLocal);
+        if (
+          !providers.length &&
+          !customs.length &&
+          !detected.length &&
+          group.kind !== 'custom' &&
+          !showLocalGroup
+        ) {
+          return null;
+        }
         return (
           <section key={group.kind} {...stylex.props(ps.plugroup)}>
             <header {...stylex.props(ps.plugroupHead)}>
               <h4 {...stylex.props(ps.plugroupTitle)}>{group.label}</h4>
               <span {...stylex.props(ps.plugroupHint)}>{group.hint}</span>
-              {group.kind === 'custom' ? (
+              {group.kind === 'local' ? (
+                <span {...stylex.props(ps.plugroupActions)}>
+                  {canProbeLocal ? (
+                    <Button
+                      size="sm"
+                      variant="ghost"
+                      disabled={state.localProbeScanning || locked}
+                      onClick={() => void sorbetActions.scanLocalProviders()}
+                    >
+                      {state.localProbeScanning ? <Spinner size={12} /> : <RefreshCw size={12} />}{' '}
+                      {t('harness.local.scan', 'Scan local services')}
+                    </Button>
+                  ) : null}
+                  <Button
+                    size="sm"
+                    variant="secondary"
+                    disabled={locked && !(state.status === 'no-agent' && bootstrap?.supported)}
+                    title={locked && !bootstrap?.supported ? lockedReason(state, t) : undefined}
+                    onClick={() => {
+                      setLocalPresetDraft(null);
+                      setAddingLocal(true);
+                      if (!managementTarget) void bootstrap?.prepare(null, null);
+                    }}
+                  >
+                    <Plus size={13} /> {t('harness.local.add', 'Add local gateway')}
+                  </Button>
+                </span>
+              ) : group.kind === 'custom' ? (
                 <span style={{ marginInlineStart: 'auto' }}>
                   <Button
                     size="sm"
@@ -559,7 +667,14 @@ function ProvidersContent() {
             </header>
             <div {...stylex.props(parts.list)}>
               {providers.map((provider, index) => (
-                <ProviderRow key={provider.id} provider={provider} ruled={index > 0} />
+                <ProviderRow
+                  key={provider.id}
+                  provider={provider}
+                  ruled={index > 0}
+                  configurableEndpoint={
+                    canOverrideEndpoint ? configurableByProviderId.get(provider.id) : undefined
+                  }
+                />
               ))}
               {customs.map((custom, index) => (
                 <CustomRow
@@ -568,8 +683,70 @@ function ProvidersContent() {
                   ruled={index > 0 || providers.length > 0}
                 />
               ))}
+              {detected.map(({ result, availableProtocolOptions }, index) => (
+                <DetectedLocalGatewayRow
+                  key={result.presetId}
+                  detected={result}
+                  availableProtocolOptions={availableProtocolOptions}
+                  ruled={index > 0 || customs.length > 0 || providers.length > 0}
+                  onNeedsBootstrap={(draft) => {
+                    setLocalPresetDraft(draft);
+                    setAddingLocal(true);
+                    void bootstrap?.prepare(null, null);
+                  }}
+                />
+              ))}
+              {group.kind === 'local' && addingLocal ? (
+                <AddEndpointForm
+                  kind="local"
+                  preset={localPresetDraft ?? undefined}
+                  onSelectPreset={(preset) => setLocalPresetDraft(preset)}
+                  onDone={() => {
+                    setAddingLocal(false);
+                    setLocalPresetDraft(null);
+                  }}
+                />
+              ) : null}
+              {group.kind === 'local' && !customs.length && !detected.length && !addingLocal ? (
+                <div {...stylex.props(parts.emptyInline)}>
+                  <div>
+                    {mirrored
+                      ? t(
+                          'harness.providers.emptyLocalMirrored',
+                          'No local runtimes or gateways configured on this machine.'
+                        )
+                      : unreadable
+                        ? t(
+                            'harness.providers.emptyLocalUnreadable',
+                            'Local runtimes on this machine cannot be read from this app.'
+                          )
+                        : t(
+                            'harness.providers.emptyLocal',
+                            'No running local runtimes or gateways detected. Start Ollama, LM Studio, Magpie, CLIProxy, or LiteLLM — or add one below.'
+                          )}
+                  </div>
+                  {!locked || (state.status === 'no-agent' && bootstrap?.supported) ? (
+                    <div {...stylex.props(ps.provModels)} style={{ marginTop: 8 }}>
+                      {LOCAL_GATEWAY_UI_PRESETS.map((preset) => (
+                        <button
+                          key={preset.presetId}
+                          type="button"
+                          {...stylex.props(parts.link)}
+                          onClick={() => {
+                            setLocalPresetDraft(preset);
+                            setAddingLocal(true);
+                            if (!managementTarget) void bootstrap?.prepare(null, null);
+                          }}
+                        >
+                          <Plus size={11} /> {preset.name}
+                        </button>
+                      ))}
+                    </div>
+                  ) : null}
+                </div>
+              ) : null}
               {group.kind === 'custom' && adding ? (
-                <AddEndpointForm onDone={() => setAdding(false)} />
+                <AddEndpointForm kind="custom" onDone={() => setAdding(false)} />
               ) : null}
               {group.kind === 'custom' && !customs.length && !adding ? (
                 <div {...stylex.props(parts.emptyInline)}>
@@ -721,16 +898,28 @@ function providerSubtitle(provider: Provider, t: TFunction): string {
   return key === undefined ? methods.join(' · ') : t(key, methods.join(' · '));
 }
 
-function ProviderRow({ provider, ruled }: { provider: Provider; ruled: boolean }) {
+function ProviderRow({
+  provider,
+  ruled,
+  configurableEndpoint,
+}: {
+  provider: Provider;
+  ruled: boolean;
+  configurableEndpoint?: ConfigurableEndpoint;
+}) {
   const state = useSorbetState();
   const sorbetActions = useSorbetActions();
   const { t } = useTranslation();
+  const reducedMotion = useReducedMotion();
   const credential = state.credentials[provider.id];
   const [pending, setPending] = useState(false);
   const [confirmDisconnect, setConfirmDisconnect] = useState(false);
+  const [editingEndpoint, setEditingEndpoint] = useState(false);
   const bootstrap = useProviderBootstrap();
   const target = useSorbetTarget();
   const locked = storeLocked(state) && (!!target || !bootstrap?.supported);
+  const isOverridden = Boolean(configurableEndpoint?.overridden && configurableEndpoint.current);
+  const canEditOverride = Boolean(configurableEndpoint && !locked);
 
   const providerModels = state.models.filter((model) => model.providerId === provider.id).length;
   const modelsCountText = providerModels
@@ -738,120 +927,329 @@ function ProviderRow({ provider, ruled }: { provider: Provider; ruled: boolean }
       ? t('harness.providers.modelsCountOne', '{{count}} model', { count: providerModels })
       : t('harness.providers.modelsCountMany', '{{count}} models', { count: providerModels })
     : null;
+  const subtitle = credential
+    ? [localizeMethodSummary(credential.account, t), modelsCountText].filter(Boolean).join(' · ')
+    : providerSubtitle(provider, t);
+  const displayName =
+    provider.name.trim() || t('lodyAgentConnections.unnamedProvider', 'Unnamed provider');
 
   return (
-    <div {...stylex.props(parts.prov, ruled && parts.listRuled, credential && parts.provConnected)}>
-      <ProviderMark provider={provider} />
-      <div {...stylex.props(parts.provText)}>
-        <div {...stylex.props(parts.provName)}>
-          {provider.name}
-          <AnimatePresence initial={false}>
-            {credential ? (
-              <motion.span
-                {...stylex.props(parts.tag, parts.tagOk)}
-                initial={{ opacity: 0, x: -4 }}
-                animate={{ opacity: 1, x: 0 }}
-                exit={{ opacity: 0 }}
-                transition={spring}
+    <div {...stylex.props(ruled && parts.listRuled)}>
+      <div {...stylex.props(parts.prov, (credential || isOverridden) && parts.provConnected)}>
+        <div {...stylex.props(parts.provLead)}>
+          <ProviderMark provider={provider} />
+          <div {...stylex.props(parts.provText)}>
+            <div {...stylex.props(parts.provName)}>
+              <span {...stylex.props(parts.provTitleText)}>
+                <bdi dir="auto">{displayName}</bdi>
+              </span>
+              <AnimatePresence initial={false}>
+                {credential ? (
+                  <motion.span
+                    {...stylex.props(parts.tag, parts.tagOk)}
+                    initial={reducedMotion ? false : { opacity: 0, x: -4 }}
+                    animate={{ opacity: 1, x: 0 }}
+                    exit={reducedMotion ? undefined : { opacity: 0 }}
+                    transition={reducedMotion ? { duration: 0 } : spring}
+                  >
+                    <DrawnCheck size={10} />
+                    {credential.method === 'oauth'
+                      ? t('harness.providers.methodSignedIn', 'Signed in')
+                      : credential.method === 'key'
+                        ? t('harness.providers.methodApiKey', 'API key')
+                        : t('harness.providers.methodLocal', 'Local')}
+                  </motion.span>
+                ) : null}
+              </AnimatePresence>
+              {isOverridden ? (
+                <span {...stylex.props(parts.tag)}>
+                  {t('harness.providers.customGatewayBadge', 'Custom gateway')}
+                </span>
+              ) : null}
+            </div>
+            <div {...stylex.props(parts.provSub)} title={subtitle}>
+              <bdi dir="auto">{subtitle}</bdi>
+            </div>
+            {isOverridden && configurableEndpoint?.current?.baseUrl ? (
+              <div
+                {...stylex.props(parts.provSub)}
+                style={{ fontFamily: 'var(--font-mono)' }}
+                title={configurableEndpoint.current.baseUrl}
               >
-                <DrawnCheck size={10} />
-                {credential.method === 'oauth'
-                  ? t('harness.providers.methodSignedIn', 'Signed in')
-                  : credential.method === 'key'
-                    ? t('harness.providers.methodApiKey', 'API key')
-                    : t('harness.providers.methodLocal', 'Local')}
-              </motion.span>
+                <bdi dir="auto">{configurableEndpoint.current.baseUrl}</bdi>
+              </div>
             ) : null}
-          </AnimatePresence>
+          </div>
         </div>
-        <div {...stylex.props(parts.provSub)}>
-          {credential
-            ? [localizeMethodSummary(credential.account, t), modelsCountText]
-                .filter(Boolean)
-                .join(' · ')
-            : providerSubtitle(provider, t)}
-        </div>
-      </div>
 
-      <div {...stylex.props(parts.provActions)}>
-        {credential ? (
-          confirmDisconnect ? (
-            <>
-              <Button
-                size="sm"
-                variant="ghost"
-                disabled={pending}
-                onClick={() => setConfirmDisconnect(false)}
-              >
-                {t('common.cancel', 'Cancel')}
-              </Button>
-              <Button
-                size="sm"
-                variant="danger"
-                disabled={pending || locked}
-                onClick={() => {
-                  setPending(true);
-                  sorbetActions.disconnect(provider.id).finally(() => {
-                    setPending(false);
-                    setConfirmDisconnect(false);
-                  });
-                }}
-              >
-                {pending ? <Spinner size={12} /> : null}{' '}
-                {t('harness.providers.disconnect', 'Disconnect')}
-              </Button>
-            </>
+        <div {...stylex.props(parts.provActions)}>
+          {credential ? (
+            confirmDisconnect ? (
+              <>
+                <Button
+                  size="sm"
+                  variant="ghost"
+                  disabled={pending}
+                  onClick={() => setConfirmDisconnect(false)}
+                >
+                  {t('common.cancel', 'Cancel')}
+                </Button>
+                <Button
+                  size="sm"
+                  variant="danger"
+                  disabled={pending || locked}
+                  onClick={() => {
+                    setPending(true);
+                    sorbetActions.disconnect(provider.id).finally(() => {
+                      setPending(false);
+                      setConfirmDisconnect(false);
+                    });
+                  }}
+                >
+                  {pending ? <Spinner size={12} /> : null}{' '}
+                  {t('harness.providers.disconnect', 'Disconnect')}
+                </Button>
+              </>
+            ) : (
+              <>
+                {!locked
+                  ? (() => {
+                      const matching = provider.methods.filter((method) =>
+                        credential.method === 'key'
+                          ? method.type === 'api_key'
+                          : credential.method === 'oauth'
+                            ? method.type === 'oauth'
+                            : true
+                      );
+                      const reauthMethods = matching.length ? matching : provider.methods;
+                      return reauthMethods.map((method) => (
+                        <SignInAction
+                          key={method.id}
+                          provider={provider}
+                          method={method}
+                          reauthentication
+                        />
+                      ));
+                    })()
+                  : null}
+                {canEditOverride ? (
+                  <button
+                    type="button"
+                    {...stylex.props(parts.iconBtn)}
+                    aria-label={t(
+                      'harness.providers.overrideEndpointAria',
+                      'Custom gateway URL for {{name}}',
+                      {
+                        name: displayName,
+                      }
+                    )}
+                    title={t('harness.providers.overrideEndpoint', 'Custom gateway URL')}
+                    onClick={() => setEditingEndpoint((value) => !value)}
+                  >
+                    <Globe size={13} />
+                  </button>
+                ) : null}
+                <button
+                  type="button"
+                  {...stylex.props(parts.iconBtn)}
+                  aria-label={t('harness.providers.disconnectAria', 'Disconnect {{name}}', {
+                    name: displayName,
+                  })}
+                  title={
+                    locked
+                      ? lockedReason(state, t)
+                      : t('harness.providers.disconnect', 'Disconnect')
+                  }
+                  disabled={pending || locked}
+                  onClick={() => setConfirmDisconnect(true)}
+                >
+                  <LogOut size={13} />
+                </button>
+              </>
+            )
+          ) : locked && state.status !== 'error' ? (
+            <Button size="sm" variant="secondary" disabled title={lockedReason(state, t)}>
+              <LogIn size={13} /> {t('agents.authentication.signInShort', 'Sign in')}
+            </Button>
           ) : (
             <>
-              {!locked
-                ? (() => {
-                    const matching = provider.methods.filter((method) =>
-                      credential.method === 'key'
-                        ? method.type === 'api_key'
-                        : credential.method === 'oauth'
-                          ? method.type === 'oauth'
-                          : true
-                    );
-                    const reauthMethods = matching.length ? matching : provider.methods;
-                    return reauthMethods.map((method) => (
-                      <SignInAction
-                        key={method.id}
-                        provider={provider}
-                        method={method}
-                        reauthentication
-                      />
-                    ));
-                  })()
-                : null}
-              <button
-                type="button"
-                {...stylex.props(parts.iconBtn)}
-                aria-label={t('harness.providers.disconnectAria', 'Disconnect {{name}}', {
-                  name: provider.name,
-                })}
-                title={
-                  locked ? lockedReason(state, t) : t('harness.providers.disconnect', 'Disconnect')
-                }
-                disabled={pending || locked}
-                onClick={() => setConfirmDisconnect(true)}
-              >
-                <LogOut size={13} />
-              </button>
+              {provider.methods.map((method) => (
+                <SignInAction key={method.id} provider={provider} method={method} />
+              ))}
+              {canEditOverride ? (
+                <button
+                  type="button"
+                  {...stylex.props(parts.iconBtn)}
+                  aria-label={t(
+                    'harness.providers.overrideEndpointAria',
+                    'Custom gateway URL for {{name}}',
+                    {
+                      name: displayName,
+                    }
+                  )}
+                  title={t('harness.providers.overrideEndpoint', 'Custom gateway URL')}
+                  onClick={() => setEditingEndpoint((value) => !value)}
+                >
+                  <Globe size={13} />
+                </button>
+              ) : null}
             </>
-          )
-        ) : locked && state.status !== 'error' ? (
-          <Button size="sm" variant="secondary" disabled title={lockedReason(state, t)}>
-            <LogIn size={13} /> {t('agents.authentication.signInShort', 'Sign in')}
-          </Button>
-        ) : (
-          <>
-            {provider.methods.map((method) => (
-              <SignInAction key={method.id} provider={provider} method={method} />
-            ))}
-          </>
-        )}
+          )}
+        </div>
       </div>
+      {editingEndpoint && configurableEndpoint ? (
+        <OfficialEndpointOverrideForm
+          providerName={provider.name}
+          configurable={configurableEndpoint}
+          onDone={() => setEditingEndpoint(false)}
+        />
+      ) : null}
     </div>
+  );
+}
+
+function OfficialEndpointOverrideForm({
+  providerName,
+  configurable,
+  onDone,
+}: {
+  providerName: string;
+  configurable: ConfigurableEndpoint;
+  onDone: () => void;
+}) {
+  const { t } = useTranslation();
+  const sorbetActions = useSorbetActions();
+  const defaultApiType =
+    configurable.current?.apiType ??
+    configurable.defaultConfiguration?.apiType ??
+    configurable.supported[0] ??
+    '';
+  const [apiType, setApiType] = useState(defaultApiType);
+  const [baseUrl, setBaseUrl] = useState(
+    configurable.overridden && configurable.current?.baseUrl ? configurable.current.baseUrl : ''
+  );
+  const [busy, setBusy] = useState(false);
+  const [error, setError] = useState('');
+  const valid = Boolean(apiType) && isValidHttpEndpointUrl(baseUrl.trim());
+
+  const save = async () => {
+    if (!valid || busy) return;
+    setBusy(true);
+    setError('');
+    try {
+      await sorbetActions.setProviderEndpoint(configurable.providerId, apiType, baseUrl.trim());
+      onDone();
+    } catch {
+      setError(
+        t('harness.providers.overrideSaveFailed', 'Could not save gateway URL for {{name}}.', {
+          name: providerName,
+        })
+      );
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const reset = async () => {
+    if (busy) return;
+    setBusy(true);
+    setError('');
+    try {
+      await sorbetActions.resetProviderEndpoint(configurable.providerId);
+      onDone();
+    } catch {
+      setError(
+        t('harness.providers.overrideResetFailed', 'Could not restore official URL for {{name}}.', {
+          name: providerName,
+        })
+      );
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  return (
+    <form
+      {...stylex.props(ps.endpointForm)}
+      onSubmit={(event) => {
+        event.preventDefault();
+        void save();
+      }}
+    >
+      <div {...stylex.props(ps.endpointFields)}>
+        {configurable.supported.length > 1 ? (
+          <label {...stylex.props(ps.field)}>
+            <span {...stylex.props(ps.fieldLabel)}>{t('harness.endpoint.protocol')}</span>
+            <Select.Root
+              disabled={busy}
+              items={configurable.supported.map((value) => ({ value, label: value }))}
+              value={apiType}
+              onValueChange={(value) => setApiType(String(value))}
+            >
+              <Select.Trigger size="small">
+                <Select.Value />
+              </Select.Trigger>
+              <Select.Content align="end">
+                {configurable.supported.map((value) => (
+                  <Select.Item key={value} value={value}>
+                    {value}
+                  </Select.Item>
+                ))}
+              </Select.Content>
+            </Select.Root>
+          </label>
+        ) : null}
+        <label {...stylex.props(ps.field)}>
+          <span {...stylex.props(ps.fieldLabel)}>
+            {t('harness.providers.overrideUrlLabel', 'Gateway base URL')}
+          </span>
+          <Input
+            size="small"
+            disabled={busy}
+            value={baseUrl}
+            placeholder={configurable.defaultConfiguration?.baseUrl ?? 'http://127.0.0.1:3425'}
+            autoFocus
+            onValueChange={(value) => setBaseUrl(normalizeEndpointBaseUrlInput(value))}
+          />
+        </label>
+      </div>
+      <div {...stylex.props(ps.endpointFoot)}>
+        <span {...stylex.props(parts.provMeta)}>
+          {configurable.defaultConfiguration?.baseUrl
+            ? t('harness.providers.overrideDefaultHint', 'Official default: {{url}}', {
+                url: configurable.defaultConfiguration.baseUrl,
+              })
+            : t(
+                'harness.providers.overrideHint',
+                'Route this official provider through a local or custom gateway.'
+              )}
+        </span>
+        {error ? (
+          <span {...stylex.props(parts.error)} role="alert">
+            {error}
+          </span>
+        ) : null}
+        <div {...stylex.props(ps.endpointActions)}>
+          {configurable.overridden !== false && configurable.current !== null ? (
+            <Button
+              size="sm"
+              variant="ghost"
+              type="button"
+              disabled={busy}
+              onClick={() => void reset()}
+            >
+              {t('harness.providers.overrideReset', 'Restore official URL')}
+            </Button>
+          ) : null}
+          <Button size="sm" variant="ghost" type="button" disabled={busy} onClick={onDone}>
+            {t('common.cancel')}
+          </Button>
+          <Button size="sm" variant="primary" type="submit" disabled={!valid || busy}>
+            {busy ? <Spinner size={12} /> : null} {t('common.save')}
+          </Button>
+        </div>
+      </div>
+    </form>
   );
 }
 
@@ -887,8 +1285,11 @@ function CustomRow({ custom, ruled }: { custom: CustomProvider; ruled: boolean }
   const discovered = state.models
     .filter((model) => model.providerId === custom.id)
     .map((model) => ({ id: model.modelId, name: model.displayName }));
-  const models = discovered.length ? discovered : custom.models;
+  const rawModels = discovered.length ? discovered : custom.models;
+  const models = rawModels.filter((model) => Boolean(model.name?.trim() || model.id.trim()));
   const shown = showAll ? models : models.slice(0, ENDPOINT_MODEL_PREVIEW);
+  const customDisplayName =
+    custom.name.trim() || t('lodyAgentConnections.unnamedEndpoint', 'Unnamed endpoint');
 
   const refresh = async (actions: SorbetActions = actionsRef.current) => {
     setRefreshing(true);
@@ -905,11 +1306,15 @@ function CustomRow({ custom, ruled }: { custom: CustomProvider; ruled: boolean }
     }
   };
 
+  const effectiveAuthMode: EndpointAuthMode = custom.authMode ?? 'api_key';
+  const keylessReady = effectiveAuthMode === 'none' || effectiveAuthMode === 'optional';
+
   if (editing) {
     return (
       <div {...stylex.props(ruled && parts.listRuled)}>
         <EndpointForm
           initial={custom}
+          kind={custom.kind ?? 'custom'}
           submitLabel={t('common.save')}
           busyLabel={t('harness.endpoint.saving')}
           hint={t('harness.endpoint.editHint')}
@@ -927,76 +1332,107 @@ function CustomRow({ custom, ruled }: { custom: CustomProvider; ruled: boolean }
   }
 
   return (
-    <div {...stylex.props(parts.prov, ruled && parts.listRuled, credential && parts.provConnected)}>
-      <ProviderMark
-        provider={{
-          id: custom.id,
-          name: custom.name,
-          mark: custom.name[0] ?? 'E',
-          tint: '#64748b',
-        }}
-      />
-      <div {...stylex.props(parts.provText)}>
-        <div {...stylex.props(parts.provName)}>
-          {custom.name}
-          <span {...stylex.props(parts.tag)}>{PROTOCOL_LABEL[custom.protocol]}</span>
-          {credential ? (
-            <span {...stylex.props(parts.tag, parts.tagOk)}>
-              {t('harness.endpoint.connected', 'Connected')}
+    <div
+      {...stylex.props(
+        parts.prov,
+        ruled && parts.listRuled,
+        (credential || keylessReady) && parts.provConnected
+      )}
+    >
+      <div {...stylex.props(parts.provLead)}>
+        <ProviderMark
+          provider={{
+            id: custom.presetId ?? custom.id,
+            name: customDisplayName,
+            mark: firstGrapheme(custom.name, 'E'),
+            tint: '#64748b',
+          }}
+        />
+        <div {...stylex.props(parts.provText)}>
+          <div {...stylex.props(parts.provName)}>
+            <span {...stylex.props(parts.provTitleText)}>
+              <bdi dir="auto">{customDisplayName}</bdi>
+            </span>
+            <span {...stylex.props(parts.tag)}>{formatEndpointProtocol(custom.protocol, t)}</span>
+            {credential ? (
+              <span {...stylex.props(parts.tag, parts.tagOk)}>
+                {t('harness.endpoint.connected', 'Connected')}
+              </span>
+            ) : effectiveAuthMode === 'none' ? (
+              <span {...stylex.props(parts.tag, parts.tagOk)}>
+                {t('harness.endpoint.authModeNoneTag', 'No key needed')}
+              </span>
+            ) : effectiveAuthMode === 'optional' ? (
+              <span {...stylex.props(parts.tag, parts.tagOk)}>
+                {t('harness.endpoint.authModeOptionalTag', 'Key optional')}
+              </span>
+            ) : null}
+          </div>
+          {custom.baseUrl.trim() ? (
+            <div
+              {...stylex.props(parts.provSub)}
+              style={{ fontFamily: 'var(--font-mono)' }}
+              title={custom.baseUrl}
+            >
+              <bdi dir="auto">{custom.baseUrl}</bdi>
+            </div>
+          ) : null}
+          <div {...stylex.props(ps.provModels)}>
+            {models.length ? (
+              <>
+                {shown.map((model, modelIndex) => {
+                  const chipLabel = model.name?.trim() || model.id.trim();
+                  return (
+                    <span
+                      key={model.id || `${chipLabel}-${modelIndex}`}
+                      {...stylex.props(ps.modelChip)}
+                      title={model.id || chipLabel}
+                    >
+                      <bdi dir="auto">{chipLabel}</bdi>
+                    </span>
+                  );
+                })}
+                {models.length > ENDPOINT_MODEL_PREVIEW ? (
+                  <button
+                    type="button"
+                    {...stylex.props(parts.link)}
+                    onClick={() => setShowAll((value) => !value)}
+                  >
+                    {showAll
+                      ? t('harness.endpoint.showFewer', 'Show fewer')
+                      : t('harness.endpoint.showMore', '+{{count}} more', {
+                          count: models.length - ENDPOINT_MODEL_PREVIEW,
+                        })}
+                  </button>
+                ) : null}
+              </>
+            ) : (
+              <span {...stylex.props(parts.provMeta)}>
+                {locked
+                  ? t(
+                      'harness.endpoint.modelsLocked',
+                      'Models on this endpoint are read on the machine that owns it.'
+                    )
+                  : refreshing
+                    ? t('harness.endpoint.discovering', 'Discovering models…')
+                    : credential || keylessReady
+                      ? t(
+                          'harness.endpoint.noModelsDiscovered',
+                          'No models discovered yet — refresh to ask the endpoint again.'
+                        )
+                      : t(
+                          'harness.endpoint.addKeyToDiscover',
+                          'Add a key, then refresh to discover models.'
+                        )}
+              </span>
+            )}
+          </div>
+          {error ? (
+            <span {...stylex.props(parts.error)} role="alert">
+              {error}
             </span>
           ) : null}
         </div>
-        <div {...stylex.props(parts.provSub)} style={{ fontFamily: 'var(--font-mono)' }}>
-          {custom.baseUrl}
-        </div>
-        <div {...stylex.props(ps.provModels)}>
-          {models.length ? (
-            <>
-              {shown.map((model) => (
-                <span key={model.id} {...stylex.props(ps.modelChip)} title={model.id}>
-                  {model.name ?? model.id}
-                </span>
-              ))}
-              {models.length > ENDPOINT_MODEL_PREVIEW ? (
-                <button
-                  type="button"
-                  {...stylex.props(parts.link)}
-                  onClick={() => setShowAll((value) => !value)}
-                >
-                  {showAll
-                    ? t('harness.endpoint.showFewer', 'Show fewer')
-                    : t('harness.endpoint.showMore', '+{{count}} more', {
-                        count: models.length - ENDPOINT_MODEL_PREVIEW,
-                      })}
-                </button>
-              ) : null}
-            </>
-          ) : (
-            <span {...stylex.props(parts.provMeta)}>
-              {locked
-                ? t(
-                    'harness.endpoint.modelsLocked',
-                    'Models on this endpoint are read on the machine that owns it.'
-                  )
-                : refreshing
-                  ? t('harness.endpoint.discovering', 'Discovering models…')
-                  : credential
-                    ? t(
-                        'harness.endpoint.noModelsDiscovered',
-                        'No models discovered yet — refresh to ask the endpoint again.'
-                      )
-                    : t(
-                        'harness.endpoint.addKeyToDiscover',
-                        'Add a key, then refresh to discover models.'
-                      )}
-            </span>
-          )}
-        </div>
-        {error ? (
-          <span {...stylex.props(parts.error)} role="alert">
-            {error}
-          </span>
-        ) : null}
       </div>
       <div {...stylex.props(parts.provActions)}>
         {confirmDelete ? (
@@ -1027,19 +1463,19 @@ function CustomRow({ custom, ruled }: { custom: CustomProvider; ruled: boolean }
         ) : (
           <>
             {locked ? (
-              credential ? null : (
+              credential || effectiveAuthMode === 'none' ? null : (
                 <Button size="sm" variant="secondary" disabled title={lockedReason(state, t)}>
                   <LogIn size={13} /> {t('harness.endpoint.addKeyShort', 'Add key')}
                 </Button>
               )
-            ) : (
+            ) : effectiveAuthMode === 'none' ? null : (
               <>
                 {state.authenticationMethods
                   .filter((method) => method.providerId === custom.id)
                   .map((method) => (
                     <SignInAction
                       key={method.id}
-                      provider={custom}
+                      provider={{ id: custom.id, name: customDisplayName }}
                       method={method}
                       reauthentication={Boolean(credential)}
                     />
@@ -1050,7 +1486,7 @@ function CustomRow({ custom, ruled }: { custom: CustomProvider; ruled: boolean }
               type="button"
               {...stylex.props(parts.iconBtn)}
               aria-label={t('harness.endpoint.refreshAria', 'Refresh models for {{name}}', {
-                name: custom.name,
+                name: customDisplayName,
               })}
               title={
                 locked
@@ -1066,8 +1502,8 @@ function CustomRow({ custom, ruled }: { custom: CustomProvider; ruled: boolean }
               <button
                 type="button"
                 {...stylex.props(parts.iconBtn)}
-                aria-label={t('harness.endpoint.edit', { name: custom.name })}
-                title={t('harness.endpoint.edit', { name: custom.name })}
+                aria-label={t('harness.endpoint.edit', { name: customDisplayName })}
+                title={t('harness.endpoint.edit', { name: customDisplayName })}
                 onClick={() => setEditing(true)}
               >
                 <Pencil size={13} />
@@ -1077,7 +1513,7 @@ function CustomRow({ custom, ruled }: { custom: CustomProvider; ruled: boolean }
               type="button"
               {...stylex.props(parts.iconBtn)}
               aria-label={t('harness.endpoint.removeAria', 'Remove {{name}}', {
-                name: custom.name,
+                name: customDisplayName,
               })}
               title={locked ? lockedReason(state, t) : t('harness.endpoint.remove', 'Remove')}
               disabled={locked}
@@ -1092,12 +1528,160 @@ function CustomRow({ custom, ruled }: { custom: CustomProvider; ruled: boolean }
   );
 }
 
+function DetectedLocalGatewayRow({
+  detected,
+  availableProtocolOptions,
+  ruled,
+  onNeedsBootstrap,
+}: {
+  detected: LocalGatewayProbeResult;
+  availableProtocolOptions: readonly { protocol: EndpointProtocol; baseUrl: string }[];
+  ruled: boolean;
+  onNeedsBootstrap: (draft: LocalGatewayPresetOption) => void;
+}) {
+  const { t } = useTranslation();
+  const state = useSorbetState();
+  const sorbetActions = useSorbetActions();
+  const bootstrap = useProviderBootstrap();
+  const managementTarget = useSorbetManagementTarget();
+  const locked = storeLocked(state) && !(state.status === 'no-agent' && bootstrap?.supported);
+  const firstOption = availableProtocolOptions[0] ?? {
+    protocol: detected.defaultProtocol,
+    baseUrl: detected.defaultBaseUrl,
+  };
+  const [selectedProtocol, setSelectedProtocol] = useState<EndpointProtocol>(firstOption.protocol);
+  const [connecting, setConnecting] = useState(false);
+  const [error, setError] = useState('');
+
+  const chosenOption =
+    availableProtocolOptions.find((option) => option.protocol === selectedProtocol) ?? firstOption;
+
+  const connect = async () => {
+    if (connecting || locked) return;
+    const authMode: EndpointAuthMode =
+      detected.status === 'requires_auth' ? 'api_key' : detected.defaultAuthMode;
+    if (!managementTarget) {
+      // Hand off to AddEndpointForm which waits for bootstrap completion and uses live actionsRef.
+      onNeedsBootstrap({
+        presetId: detected.presetId,
+        name: detected.name,
+        category: detected.category,
+        defaultProtocol: chosenOption.protocol,
+        defaultBaseUrl: chosenOption.baseUrl,
+        protocolOptions: availableProtocolOptions,
+        defaultAuthMode: authMode,
+      });
+      return;
+    }
+    setConnecting(true);
+    setError('');
+    try {
+      const createdId = await sorbetActions.createEndpoint({
+        name: detected.name,
+        protocol: chosenOption.protocol,
+        baseUrl: chosenOption.baseUrl,
+        authMode,
+        kind: 'local',
+        presetId: detected.presetId,
+      });
+      if (authMode !== 'none') {
+        await sorbetActions.reloadMethods(createdId).catch(() => undefined);
+      }
+      if (authMode !== 'api_key') {
+        await sorbetActions.refresh(createdId).catch(() => undefined);
+      }
+    } catch {
+      setError(t('harness.local.connectFailed', 'Could not connect local service.'));
+    } finally {
+      setConnecting(false);
+    }
+  };
+
+  return (
+    <div {...stylex.props(parts.prov, ruled && parts.listRuled)}>
+      <ProviderMark
+        provider={{
+          id: detected.presetId,
+          name: detected.name,
+          mark: detected.name[0] ?? 'L',
+          tint: '#64748b',
+        }}
+      />
+      <div {...stylex.props(parts.provText)}>
+        <div {...stylex.props(parts.provName)}>
+          {detected.name}
+          <span {...stylex.props(parts.tag)}>
+            {detected.status === 'requires_auth'
+              ? t('harness.local.detectedRequiresAuth', 'Running · API key required')
+              : detected.discoveredModelCount !== undefined
+                ? t('harness.local.detectedWithCount', 'Running · {{count}} models', {
+                    count: detected.discoveredModelCount,
+                  })
+                : t('harness.local.detected', 'Running locally')}
+          </span>
+        </div>
+        <div {...stylex.props(parts.provSub)} style={{ fontFamily: 'var(--font-mono)' }}>
+          {chosenOption.baseUrl}
+        </div>
+        {error ? (
+          <span {...stylex.props(parts.error)} role="alert">
+            {error}
+          </span>
+        ) : null}
+      </div>
+      <div {...stylex.props(parts.provActions)}>
+        {availableProtocolOptions.length > 1 ? (
+          <Select.Root
+            disabled={connecting || locked}
+            items={availableProtocolOptions.map((option) => ({
+              value: option.protocol,
+              label: formatEndpointProtocol(option.protocol, t),
+            }))}
+            value={chosenOption.protocol}
+            onValueChange={(value) => setSelectedProtocol(String(value) as EndpointProtocol)}
+          >
+            <Select.Trigger size="small">
+              <Select.Value />
+            </Select.Trigger>
+            <Select.Content align="end">
+              {availableProtocolOptions.map((option) => (
+                <Select.Item key={option.protocol} value={option.protocol}>
+                  {formatEndpointProtocol(option.protocol, t)}
+                </Select.Item>
+              ))}
+            </Select.Content>
+          </Select.Root>
+        ) : null}
+        <Button
+          size="sm"
+          variant="secondary"
+          disabled={connecting || locked}
+          onClick={() => void connect()}
+        >
+          {connecting ? <Spinner size={12} /> : <Plus size={12} />}{' '}
+          {t('harness.local.connect', 'Connect')}
+        </Button>
+      </div>
+    </div>
+  );
+}
+
 /**
  * Adding an endpoint grows the group instead of opening a second dialog: the
  * settings dialog already is one. Nothing here asks for a model — the endpoint
  * is discovered once it answers, and edited afterwards on its row.
  */
-function AddEndpointForm({ onDone }: { onDone: () => void }) {
+function AddEndpointForm({
+  kind = 'custom',
+  preset,
+  onSelectPreset,
+  onDone,
+}: {
+  kind?: EndpointKind;
+  preset?: LocalGatewayPresetOption;
+  onSelectPreset?: (preset: LocalGatewayPresetOption) => void;
+  onDone: () => void;
+}) {
   const { t } = useTranslation();
   const bootstrap = useProviderBootstrap();
   const target = useSorbetManagementTarget();
@@ -1121,14 +1705,24 @@ function AddEndpointForm({ onDone }: { onDone: () => void }) {
       name: string;
       protocol: EndpointProtocol;
       baseUrl: string;
+      authMode?: EndpointAuthMode;
+      kind?: EndpointKind;
+      presetId?: string;
       models?: { id: string }[];
     };
   } | null>(null);
   async function reload() {
     if (!operation.current?.providerId || !mounted.current) return;
+    const authMode = operation.current.endpoint.authMode ?? 'api_key';
+    const providerId = operation.current.providerId;
     setPhase('loading');
     try {
-      await operation.current.actions.reloadMethods(operation.current.providerId);
+      if (authMode !== 'none') {
+        await operation.current.actions.reloadMethods(providerId);
+      }
+      if (authMode !== 'api_key') {
+        await operation.current.actions.refresh(providerId).catch(() => undefined);
+      }
       if (mounted.current) onDone();
     } catch {
       if (mounted.current) setPhase('saved');
@@ -1168,9 +1762,27 @@ function AddEndpointForm({ onDone }: { onDone: () => void }) {
     );
   return (
     <EndpointForm
+      key={preset?.presetId ?? kind}
+      kind={kind}
+      preset={preset}
+      onSelectPreset={onSelectPreset}
+      initial={
+        preset
+          ? {
+              name: preset.name,
+              protocol: preset.defaultProtocol,
+              baseUrl: preset.defaultBaseUrl,
+              authMode: preset.defaultAuthMode,
+              kind: 'local',
+              presetId: preset.presetId,
+            }
+          : undefined
+      }
       allowInitialModels
       fieldsLocked={phase !== 'edit' && phase !== 'absent'}
-      submitLabel={t('harness.endpoint.add')}
+      submitLabel={
+        kind === 'local' ? t('harness.local.add', 'Add local gateway') : t('harness.endpoint.add')
+      }
       disabled={!target || (phase !== 'edit' && phase !== 'absent')}
       preparation={
         phase !== 'edit' ? (
@@ -1265,6 +1877,9 @@ function parseManualModelIds(raw: string): { id: string }[] {
 /** The endpoint fields, shared by adding a new endpoint and editing a stored one. */
 function EndpointForm({
   initial,
+  kind = 'custom',
+  preset,
+  onSelectPreset,
   submitLabel,
   busyLabel,
   hint,
@@ -1280,7 +1895,17 @@ function EndpointForm({
   disabled?: boolean;
   fieldsLocked?: boolean;
   preparation?: ReactNode;
-  initial?: { name: string; protocol: EndpointProtocol; baseUrl: string };
+  kind?: EndpointKind;
+  preset?: LocalGatewayPresetOption;
+  onSelectPreset?: (preset: LocalGatewayPresetOption) => void;
+  initial?: {
+    name: string;
+    protocol: EndpointProtocol;
+    baseUrl: string;
+    authMode?: EndpointAuthMode;
+    kind?: EndpointKind;
+    presetId?: string;
+  };
   submitLabel: string;
   busyLabel: string;
   hint: string;
@@ -1290,21 +1915,44 @@ function EndpointForm({
     name: string;
     protocol: EndpointProtocol;
     baseUrl: string;
+    authMode?: EndpointAuthMode;
+    kind?: EndpointKind;
+    presetId?: string;
     models?: { id: string }[];
   }) => Promise<void>;
 }) {
   const { t } = useTranslation();
+  const fieldId = useId();
+  const { machine } = useHarnessMachine();
+  const localMachineId = useAtomValue(localMachineIdAtom);
+  const canAuthMode = Boolean(machine && supportsSorbetProviderAuthMode(machine, localMachineId));
   const [name, setName] = useState(initial?.name ?? '');
   const [protocol, setProtocol] = useState<EndpointProtocol>(
-    initial?.protocol ?? 'openai-completions'
+    initial?.protocol ?? (kind === 'local' ? 'openai-completions' : 'openai-completions')
   );
-  const [baseUrl, setBaseUrl] = useState(initial?.baseUrl ?? 'https://');
+  const [baseUrl, setBaseUrl] = useState(
+    initial?.baseUrl ?? (kind === 'local' ? 'http://127.0.0.1:' : 'https://')
+  );
+  const [authMode, setAuthMode] = useState<EndpointAuthMode>(
+    initial?.authMode ?? (kind === 'local' ? 'optional' : 'api_key')
+  );
   const [showManualModels, setShowManualModels] = useState(false);
   const [modelsText, setModelsText] = useState('');
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState('');
 
-  const valid = Boolean(name.trim()) && isValidHttpEndpointUrl(baseUrl.trim());
+  const authModeLabel = (mode: EndpointAuthMode) =>
+    mode === 'none'
+      ? t('harness.endpoint.authModeNone', 'No API key')
+      : mode === 'optional'
+        ? t('harness.endpoint.authModeOptional', 'Optional API key')
+        : t('harness.endpoint.authModeApiKey', 'API key required');
+
+  const trimmedUrl = baseUrl.trim();
+  const urlValid = isValidHttpEndpointUrl(trimmedUrl);
+  const urlInvalid =
+    trimmedUrl.length > 0 && trimmedUrl !== 'https://' && trimmedUrl !== 'http://' && !urlValid;
+  const valid = Boolean(name.trim()) && urlValid;
 
   const submit = async () => {
     if (!valid || busy || disabled) return;
@@ -1312,10 +1960,15 @@ function EndpointForm({
     setError('');
     try {
       const manualModels = allowInitialModels ? parseManualModelIds(modelsText) : [];
+      const effectiveKind = initial?.kind ?? kind;
       await onSubmit({
         name: name.trim(),
         protocol,
         baseUrl: baseUrl.trim(),
+        ...(canAuthMode ? { authMode, kind: effectiveKind } : {}),
+        ...(canAuthMode && (initial?.presetId ?? preset?.presetId)
+          ? { presetId: initial?.presetId ?? preset?.presetId }
+          : {}),
         ...(manualModels.length ? { models: manualModels } : {}),
       });
     } catch {
@@ -1334,6 +1987,21 @@ function EndpointForm({
       }}
     >
       {preparation}
+      {kind === 'local' && onSelectPreset ? (
+        <div {...stylex.props(ps.provModels)} style={{ marginBottom: 4 }}>
+          {LOCAL_GATEWAY_UI_PRESETS.map((option) => (
+            <button
+              key={option.presetId}
+              type="button"
+              {...stylex.props(parts.link, preset?.presetId === option.presetId && parts.tagOk)}
+              disabled={busy || fieldsLocked}
+              onClick={() => onSelectPreset(option)}
+            >
+              {option.name}
+            </button>
+          ))}
+        </div>
+      ) : null}
       <div {...stylex.props(ps.endpointFields)}>
         <label {...stylex.props(ps.field)}>
           <span {...stylex.props(ps.fieldLabel)}>{t('harness.endpoint.name')}</span>
@@ -1341,40 +2009,88 @@ function EndpointForm({
             size="small"
             disabled={busy || fieldsLocked}
             value={name}
-            placeholder={t('harness.endpoint.example')}
+            placeholder={
+              kind === 'local'
+                ? t('harness.local.example', 'e.g. Ollama, Magpie, CLIProxy, LiteLLM')
+                : t('harness.endpoint.example')
+            }
             autoFocus
             onValueChange={(value) => setName(value)}
           />
         </label>
-        <label {...stylex.props(ps.field)}>
-          <span {...stylex.props(ps.fieldLabel)}>{t('harness.endpoint.protocol')}</span>
+        <div {...stylex.props(ps.field)}>
+          <span id={`${fieldId}-protocol`} {...stylex.props(ps.fieldLabel)}>
+            {t('harness.endpoint.protocol')}
+          </span>
           <Select.Root
             disabled={busy || fieldsLocked}
-            items={ENDPOINT_PROTOCOLS.map((value) => ({ value, label: PROTOCOL_LABEL[value] }))}
+            items={ENDPOINT_PROTOCOLS.map((value) => ({
+              value,
+              label: formatEndpointProtocol(value, t),
+            }))}
             value={protocol}
-            onValueChange={(value) => setProtocol(String(value) as EndpointProtocol)}
+            onValueChange={(value) => {
+              const nextProtocol = String(value) as EndpointProtocol;
+              setProtocol(nextProtocol);
+              const matchedPresetUrl = preset?.protocolOptions.find(
+                (opt) => opt.protocol === nextProtocol
+              )?.baseUrl;
+              if (matchedPresetUrl) setBaseUrl(matchedPresetUrl);
+            }}
           >
-            <Select.Trigger size="small">
+            <Select.Trigger size="small" aria-labelledby={`${fieldId}-protocol`}>
               <Select.Value />
             </Select.Trigger>
             <Select.Content align="end">
               {ENDPOINT_PROTOCOLS.map((value) => (
                 <Select.Item key={value} value={value}>
-                  {PROTOCOL_LABEL[value]}
+                  {formatEndpointProtocol(value, t)}
                 </Select.Item>
               ))}
             </Select.Content>
           </Select.Root>
-        </label>
+        </div>
         <label {...stylex.props(ps.field)}>
           <span {...stylex.props(ps.fieldLabel)}>{t('harness.endpoint.url')}</span>
           <Input
             size="small"
+            type="url"
             disabled={busy || fieldsLocked}
+            aria-invalid={urlInvalid || undefined}
+            aria-describedby={urlInvalid ? `${fieldId}-url-error` : undefined}
             value={baseUrl}
             onValueChange={(value) => setBaseUrl(normalizeEndpointBaseUrlInput(value))}
           />
+          {urlInvalid ? (
+            <span id={`${fieldId}-url-error`} {...stylex.props(parts.error)} role="alert">
+              {t('lodyAgentConnections.invalidUrl', 'Enter a valid http:// or https:// URL.')}
+            </span>
+          ) : null}
         </label>
+        {canAuthMode ? (
+          <label {...stylex.props(ps.field)}>
+            <span {...stylex.props(ps.fieldLabel)}>
+              {t('harness.endpoint.authModeLabel', 'Authentication')}
+            </span>
+            <Select.Root
+              disabled={busy || fieldsLocked}
+              items={ENDPOINT_AUTH_MODES.map((value) => ({ value, label: authModeLabel(value) }))}
+              value={authMode}
+              onValueChange={(value) => setAuthMode(String(value) as EndpointAuthMode)}
+            >
+              <Select.Trigger size="small">
+                <Select.Value />
+              </Select.Trigger>
+              <Select.Content align="end">
+                {ENDPOINT_AUTH_MODES.map((value) => (
+                  <Select.Item key={value} value={value}>
+                    {authModeLabel(value)}
+                  </Select.Item>
+                ))}
+              </Select.Content>
+            </Select.Root>
+          </label>
+        ) : null}
         {allowInitialModels && showManualModels ? (
           <label {...stylex.props(ps.field)}>
             <span {...stylex.props(ps.fieldLabel)}>
@@ -1959,13 +2675,15 @@ export function PluginsPanel() {
                 <div
                   key={server.id}
                   {...stylex.props(ps.plug, !canToggle && ps.plugStatic, on && ps.plugOn)}
-                  onClick={() => {
+                  onClick={(event) => {
+                    if ((event.target as HTMLElement).closest('button, input, a, [role="switch"]'))
+                      return;
                     if (canToggle) void toggle(server, !on);
                   }}
                 >
                   <div {...stylex.props(ps.plugText)}>
                     <b {...stylex.props(ps.plugName)}>
-                      {server.name}
+                      <bdi dir="auto">{server.name}</bdi>
                       <span {...stylex.props(parts.tag)}>
                         {server.transport === 'http'
                           ? 'HTTP'
@@ -2426,13 +3144,19 @@ function ExternalPluginsSection() {
                       isDegraded && ps.plugDegraded,
                       isInvalid && ps.plugInvalid
                     )}
-                    onClick={() => {
+                    onClick={(event) => {
+                      if (
+                        (event.target as HTMLElement).closest('button, input, a, [role="switch"]')
+                      )
+                        return;
                       if (canToggleEntry) void toggleEntry(entry, !checked);
                     }}
                   >
                     <div {...stylex.props(ps.plugText)}>
                       <b {...stylex.props(ps.plugName)}>
-                        <span>{entry.name}</span>
+                        <span>
+                          <bdi dir="auto">{entry.name}</bdi>
+                        </span>
                         {entry.version && entry.version !== '0.0.0' ? (
                           <span {...stylex.props(parts.tag)}>v{entry.version}</span>
                         ) : null}
@@ -2646,6 +3370,7 @@ export function PermissionsPanel() {
   };
 
   const current = defaults.values.autonomy;
+  const autonomyRefs = useRef<Array<HTMLButtonElement | null>>([]);
   const autonomyLabel = t('harness.permissions.autonomy', 'Autonomy');
   const reviewerLabel = t('harness.permissions.reviewerTitle', 'Reviewer model');
   const fileAccessLabel = t('harness.permissions.fileAccess', 'File access');
@@ -2736,37 +3461,83 @@ export function PermissionsPanel() {
         <span>{autonomyLabel}</span>
       </div>
       <div {...stylex.props(ps.auto)} role="radiogroup" aria-label={autonomyLabel}>
-        {AUTONOMY.map((level) => {
-          const active = current === level.id;
-          const offered = !defaults.autonomyOffered || defaults.autonomyOffered.has(level.id);
-          const copy = localizeAutonomy(level.id, t);
-          return (
-            <button
-              key={level.id}
-              type="button"
-              role="radio"
-              aria-checked={active}
-              disabled={!offered || !defaults.available}
-              {...stylex.props(ps.autoCard, active && ps.autoCardActive)}
-              onClick={() => void defaults.set('autonomy', level.id)}
-            >
-              {active ? <span {...stylex.props(ps.autoRing)} aria-hidden="true" /> : null}
-              <AutonomyGlyph level={level.id} active={active} />
-              <b {...stylex.props(ps.autoName)}>{copy.title}</b>
-              <span {...stylex.props(ps.autoBody)}>{copy.body}</span>
-              <small {...stylex.props(ps.autoExample)}>
-                {offered
-                  ? copy.example
-                  : level.id === 'smart' && sandboxUnavailable
-                    ? t(
-                        'harness.permissions.requiresSandbox',
-                        'Requires OS sandboxing on this device.'
-                      )
-                    : t('harness.permissions.notOffered', 'Not offered by this device’s agent.')}
-              </small>
-            </button>
-          );
-        })}
+        {(() => {
+          const enabledIndices = AUTONOMY.map((level, index) => ({
+            level,
+            index,
+            enabled:
+              defaults.available &&
+              (!defaults.autonomyOffered || defaults.autonomyOffered.has(level.id)),
+          })).filter((entry) => entry.enabled);
+          const activeEnabled = enabledIndices.find((entry) => entry.level.id === current);
+          const tabbableIndex = activeEnabled?.index ?? enabledIndices[0]?.index ?? -1;
+
+          const handleAutonomyKeyDown = (
+            currentIdx: number,
+            event: ReactKeyboardEvent<HTMLButtonElement>
+          ) => {
+            if (enabledIndices.length === 0) return;
+            const pos = enabledIndices.findIndex((entry) => entry.index === currentIdx);
+            const basePos = pos >= 0 ? pos : 0;
+            let nextEntry: (typeof enabledIndices)[number] | undefined;
+            if (event.key === 'ArrowRight' || event.key === 'ArrowDown') {
+              event.preventDefault();
+              nextEntry = enabledIndices[(basePos + 1) % enabledIndices.length];
+            } else if (event.key === 'ArrowLeft' || event.key === 'ArrowUp') {
+              event.preventDefault();
+              nextEntry =
+                enabledIndices[(basePos - 1 + enabledIndices.length) % enabledIndices.length];
+            } else if (event.key === 'Home') {
+              event.preventDefault();
+              nextEntry = enabledIndices[0];
+            } else if (event.key === 'End') {
+              event.preventDefault();
+              nextEntry = enabledIndices[enabledIndices.length - 1];
+            }
+            if (nextEntry) {
+              void defaults.set('autonomy', nextEntry.level.id);
+              autonomyRefs.current[nextEntry.index]?.focus();
+            }
+          };
+
+          return AUTONOMY.map((level, index) => {
+            const active = current === level.id;
+            const offered = !defaults.autonomyOffered || defaults.autonomyOffered.has(level.id);
+            const enabled = offered && defaults.available;
+            const copy = localizeAutonomy(level.id, t);
+            return (
+              <button
+                key={level.id}
+                ref={(node) => {
+                  autonomyRefs.current[index] = node;
+                }}
+                type="button"
+                role="radio"
+                aria-checked={active}
+                tabIndex={enabled && index === tabbableIndex ? 0 : -1}
+                disabled={!enabled}
+                {...stylex.props(ps.autoCard, active && ps.autoCardActive)}
+                onKeyDown={(event) => handleAutonomyKeyDown(index, event)}
+                onClick={() => void defaults.set('autonomy', level.id)}
+              >
+                {active ? <span {...stylex.props(ps.autoRing)} aria-hidden="true" /> : null}
+                <AutonomyGlyph level={level.id} active={active} />
+                <b {...stylex.props(ps.autoName)}>{copy.title}</b>
+                <span {...stylex.props(ps.autoBody)}>{copy.body}</span>
+                <small {...stylex.props(ps.autoExample)}>
+                  {offered
+                    ? copy.example
+                    : level.id === 'smart' && sandboxUnavailable
+                      ? t(
+                          'harness.permissions.requiresSandbox',
+                          'Requires OS sandboxing on this device.'
+                        )
+                      : t('harness.permissions.notOffered', 'Not offered by this device’s agent.')}
+                </small>
+              </button>
+            );
+          });
+        })()}
       </div>
 
       <div {...stylex.props(parts.rows)}>
@@ -2888,7 +3659,7 @@ export function PermissionsPanel() {
               <div {...stylex.props(ps.provModels)}>
                 {allowedDomains.map((domain) => (
                   <span key={domain} {...stylex.props(ps.modelChip)}>
-                    {domain}
+                    <bdi dir="auto">{domain}</bdi>
                     <button
                       type="button"
                       {...stylex.props(ps.modelChipRemove)}

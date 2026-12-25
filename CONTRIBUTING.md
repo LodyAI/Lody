@@ -154,7 +154,7 @@ Pull requests are automatically labeled with one or more `scope:*` labels based 
 - `packages/ui` — Base UI primitives and StyleX design tokens
 - `packages/views` — Shared view tokens and surface primitives
 - `site-docs` — Website, documentation, and blog
-- [`skills`](https://github.com/LodyAI/skills) — Official Agent skills submodule (`LodyAI/skills`), including `lody` and `lody-cli`
+- [`skills`](https://github.com/LodyAI/skills) — Official Agent skills submodule (`LodyAI/skills`), including `lody` and `lody-cli` (`npx skills add LodyAI/skills`)
 
 ## Releases
 

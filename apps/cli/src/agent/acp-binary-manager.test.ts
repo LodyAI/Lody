@@ -232,4 +232,67 @@ describe('AcpBinaryManager', () => {
     expect(launch.command).toBe(join(dir, 'foo'));
     expect(fetchImpl).not.toHaveBeenCalled();
   });
+
+  it('rejects dot-segment traversal without deleting sibling directories and rejects escaping entry.cmd', async () => {
+    const sentinel = join(rootDir, 'sentinel', 'keep.txt');
+    await mkdir(join(rootDir, 'sentinel'), { recursive: true });
+    await writeFile(sentinel, 'INTACT');
+
+    const fetchImpl = vi.fn(async () => okResponse(new Uint8Array([1, 2, 3])));
+    const m = manager(fetchImpl);
+
+    for (const badAgent of [
+      { ...rawAgent, id: '..' },
+      { ...rawAgent, version: '.' },
+      {
+        ...rawAgent,
+        id: 'escape-cmd',
+        distribution: {
+          binary: {
+            'linux-x86_64': {
+              archive: 'https://example.test/raw',
+              cmd: '../../../sentinel/keep.txt',
+            },
+          },
+        },
+      },
+      {
+        ...rawAgent,
+        id: 'abs-cmd',
+        distribution: {
+          binary: {
+            'linux-x86_64': {
+              archive: 'https://example.test/raw',
+              cmd: '/bin/sh',
+            },
+          },
+        },
+      },
+    ] as RegistryAcpAgent[]) {
+      await expect(m.ensureBinary(badAgent)).rejects.toThrow();
+    }
+
+    expect(await readFile(sentinel, 'utf8')).toBe('INTACT');
+  });
+
+  it('installs a raw binary at a nested relative cmd path like ./bin/my-agent', async () => {
+    const nestedRaw: RegistryAcpAgent = {
+      ...rawAgent,
+      id: 'nested-raw',
+      distribution: {
+        binary: {
+          'linux-x86_64': {
+            archive: 'https://example.test/nested-raw-linux-x86_64',
+            cmd: './bin/my-agent',
+          },
+        },
+      },
+    };
+    const fetchImpl = vi.fn(async () => okResponse(new Uint8Array([0x7f, 0x45, 0x4c, 0x46])));
+    const launch = await manager(fetchImpl).ensureBinary(nestedRaw);
+    expect(launch.command).toBe(
+      join(rootDir, 'nested-raw', '1.0.0', 'linux-x86_64', 'bin', 'my-agent')
+    );
+    expect(existsSync(launch.command)).toBe(true);
+  });
 });
