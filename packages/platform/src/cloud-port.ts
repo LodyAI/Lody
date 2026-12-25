@@ -7,9 +7,7 @@ import type {
   E2eeMailboxReplies,
   MemoryStorageCommit,
   MemoryStorageDeleteOptions,
-  MemoryStorageDeleteRepoInput,
   MemoryStorageEntry,
-  MemoryStorageFindOptions,
   MemoryStorageHistoryOptions,
   MemoryStorageMoveOptions,
   MemoryStorageMoveScopeInput,
@@ -21,7 +19,6 @@ import type {
   MemoryStorageSearchOptions,
   MemoryStorageStat,
   MemoryStorageStatus,
-  MemoryStorageTransactionOp,
   MemoryStorageWriteOptions,
   MemoryStorageWriteResult,
 } from '@lody/cloud-api';
@@ -455,30 +452,25 @@ export interface CloudMemoryRepoBackend {
     options: MemoryStorageSearchOptions,
     signal?: AbortSignal
   ): Promise<readonly MemoryStorageSearchHit[]>;
-  find(
-    options?: MemoryStorageFindOptions,
-    signal?: AbortSignal
-  ): Promise<readonly MemoryStorageEntry[]>;
-  listHistory?(
+  listHistory(
     options?: MemoryStorageHistoryOptions,
     signal?: AbortSignal
   ): Promise<readonly MemoryStorageCommit[]>;
-  revertCommit?(
+  revertCommit(
     sha: string,
     options?: MemoryStorageRevertOptions,
     signal?: AbortSignal
   ): Promise<MemoryStorageRevertResult>;
-  transaction?(ops: readonly MemoryStorageTransactionOp[], signal?: AbortSignal): Promise<void>;
 }
 
 export interface CloudMemoryStoragePort {
   getStatus(workspaceId: WorkspaceId, signal?: AbortSignal): Promise<MemoryStorageStatus>;
   ensureProvisioned(workspaceId: WorkspaceId, signal?: AbortSignal): Promise<MemoryStorageStatus>;
-  deleteRepo?(
-    input: MemoryStorageDeleteRepoInput & { readonly workspaceId: WorkspaceId },
+  deleteRepo(
+    input: MemoryStorageRepoRef & { readonly workspaceId: WorkspaceId },
     signal?: AbortSignal
   ): Promise<void>;
-  moveRepoScope?(
+  moveRepoScope(
     input: MemoryStorageMoveScopeInput & { readonly workspaceId: WorkspaceId },
     signal?: AbortSignal
   ): Promise<void>;

@@ -26,7 +26,6 @@ import { ConvexClient, ConvexHttpClient } from 'convex/browser';
 import { z } from 'zod';
 import {
   api,
-  createCloudFsMemoryStoragePort,
   makeBatchMailboxStatus,
   makeInlineMachineComplete,
   makeInlineMailboxFetch,
@@ -51,6 +50,7 @@ import {
   normalizeBaseUrl,
 } from '@lody/shared';
 import {
+  createCloudFsMemoryStoragePort,
   resolveRuntimeArtifactsBaseUrl,
   createLocalCloudPort,
   type CloudE2eePort,
@@ -1157,7 +1157,6 @@ export function createCloudCliPort(options: CloudCliPortOptions): CloudPort {
                 apiBaseUrl: authSiteUrl,
                 getBearerToken: () => options.token,
                 fetch: cliFetch,
-                defaultActor: { kind: 'daemon', requesterUserId: options.identity.userId },
               });
             })()
           : null,

@@ -1,19 +1,19 @@
-import { resolveMemoryRepoScope } from '@lody/cloud-api';
-import type { CloudMemoryStoragePort, PlatformProvider } from '@lody/platform';
+import {
+  executeMemoryContentAction,
+  memoryErrorResponse,
+  toCloudMemoryRepoRef,
+  type MemoryContentActionRequest,
+  type PlatformProvider,
+} from '@lody/platform';
 import { PlatformContext } from '@lody/platform/react';
 import {
   DEFAULT_MEMORY_INDEX_CONTENT,
   LODY_MEMORY_PROVIDER_ID,
-  MEMORY_FILE_MAX_BYTES,
-  MEMORY_INDEX_FILE,
-  MEMORY_REPO_COMMIT_ID_PATTERN,
-  MemoryRepoErrorCodeSchema,
   buildDefaultSoulMarkdown,
+  isCloudMemoryRepo,
   isLodyMemoryBinding,
   isMemoryRepoAccessibleToUser,
   normalizeMemoryRepoDoc,
-  validateMemoryPrefix,
-  validateMemoryRelativePath,
   type MachineId,
   type MachineMemoryRepoRequest,
   type MachineMemoryRepoResponse,
@@ -35,10 +35,7 @@ import { currentWorkspaceIdAtom, currentWorkspaceSlugAtom } from '@/atoms/worksp
 import { useWorkspaceBotsCatalog } from '@/hooks/use-workspace-bots-catalog';
 import { useWorkspaceCatalog } from '@/hooks/use-workspace-catalog';
 import { useWorkspaceLocalAccountId } from '@/lib/e2ee-account';
-import {
-  resolveLegacyWorkspaceQueryStatus,
-  type LegacyWorkspaceQueryStatus,
-} from '@/lib/legacy-workspace-admission';
+import { resolveLegacyWorkspaceQueryStatus } from '@/lib/legacy-workspace-admission';
 import { useWorkspaceRouteTargetSlug } from '@/providers/workspace-route-target';
 
 /** Bots currently linked to a Lody Memory repository. */
@@ -69,62 +66,34 @@ type ActionInput<Action extends MachineMemoryRepoRequest['action']> = Omit<
   'action' | 'workspaceId'
 >;
 
-const VALID_ERROR_CODES = new Set<string>(MemoryRepoErrorCodeSchema.options);
-const UTF8_ENCODER = new TextEncoder();
+/** Distinct Cloud Memory admission states so local OSS and E2EE workspaces are never conflated. */
+export type CloudMemoryAdmissionStatus = 'allowed' | 'pending' | 'blocked_e2ee' | 'blocked_local';
 
-const errorResponse = (
-  errorCode: NonNullable<MachineMemoryRepoResponse['errorCode']>,
-  error: string,
-  revision?: number
-): MachineMemoryRepoResponse => ({
-  type: 'machine/memory-repo',
-  ok: false,
-  errorCode,
-  error,
-  ...(revision !== undefined ? { revision } : {}),
-});
+const DIRECT_CLOUD_ACTIONS = new Set<MachineMemoryRepoRequest['action']>([
+  'cloudStatus',
+  'listFiles',
+  'readFile',
+  'writeFile',
+  'moveFile',
+  'deleteFile',
+  'search',
+  'searchAll',
+  'listHistory',
+  'revertCommit',
+]);
 
-const unavailableResponse = (error: string): MachineMemoryRepoResponse =>
-  errorResponse('unavailable', error);
-
-function normalizeCloudMemoryError(error: unknown): MachineMemoryRepoResponse {
-  if (error && typeof error === 'object') {
-    const record = error as {
-      code?: unknown;
-      currentRevision?: unknown;
-      revision?: unknown;
-      message?: unknown;
-    };
-    const revision =
-      typeof record.currentRevision === 'number' && Number.isInteger(record.currentRevision)
-        ? record.currentRevision
-        : typeof record.revision === 'number' && Number.isInteger(record.revision)
-          ? record.revision
-          : undefined;
-    const message =
-      typeof record.message === 'string' && record.message
-        ? record.message
-        : 'Cloud memory request failed.';
-    if (typeof record.code === 'string' && VALID_ERROR_CODES.has(record.code)) {
-      return errorResponse(
-        record.code as NonNullable<MachineMemoryRepoResponse['errorCode']>,
-        message,
-        revision
-      );
-    }
-    return unavailableResponse(message);
-  }
-  return unavailableResponse(
-    error instanceof Error ? error.message : 'Cloud memory request failed.'
-  );
+function isDirectCloudAction(
+  request: MachineMemoryRepoRequest
+): request is MemoryContentActionRequest {
+  return DIRECT_CLOUD_ACTIONS.has(request.action);
 }
 
 /**
  * Evaluates whether hosted plaintext Cloud Memory operations are admitted for `workspaceId`.
  *
- * Reuses the authoritative `resolveLegacyWorkspaceQueryStatus` verdict so confirmed E2EE
- * workspaces (`blocked`) and unverified/unknown modes (`pending`) fail closed across
- * status probes, creation, migration, and direct cloud reads/writes.
+ * Delegates directly to the authoritative `resolveLegacyWorkspaceQueryStatus` verdict and
+ * requires a confirmed `plaintext` v1 descriptor, so local builds (`blocked_local`), E2EE
+ * workspaces (`blocked_e2ee`), and unverified/unclassified modes (`pending`) all fail closed.
  */
 export function resolveCloudMemoryAdmissionStatus(input: {
   readonly workspaceId: string | null | undefined;
@@ -134,47 +103,34 @@ export function resolveCloudMemoryAdmissionStatus(input: {
   readonly accountId: string | null;
   readonly currentWorkspaceId: string | null;
   readonly routeSlug: string | null;
-}): LegacyWorkspaceQueryStatus {
+}): CloudMemoryAdmissionStatus {
   const { workspaceId, platform, mode, runtime, accountId, currentWorkspaceId, routeSlug } = input;
-  if (platform) {
-    if (platform.kind === 'local') return 'blocked';
-    return resolveLegacyWorkspaceQueryStatus({
-      workspaceId,
-      platformKind: platform.kind,
-      mode,
-      runtime,
-      accountId,
-      currentWorkspaceId,
-      routeSlug,
-      workspacesState: platform.workspaces.state.get(),
-    });
-  }
-  if (!workspaceId) return 'pending';
-  if (
-    (mode?.workspaceId === workspaceId &&
-      mode.descriptor &&
-      'contentMode' in mode.descriptor &&
-      mode.descriptor.contentMode === 'e2ee') ||
-    (runtime?.workspaceId === workspaceId && runtime.contentMode === 'e2ee')
-  ) {
-    return 'blocked';
-  }
-  if (!mode || !mode.descriptor || mode.workspaceId !== workspaceId) {
-    return 'pending';
-  }
-  const descriptor = mode.descriptor;
-  return ('contentMode' in descriptor &&
+  if (platform?.kind === 'local') return 'blocked_local';
+  const legacyStatus = resolveLegacyWorkspaceQueryStatus({
+    workspaceId,
+    platformKind: platform?.kind ?? 'cloud',
+    mode,
+    runtime,
+    accountId,
+    currentWorkspaceId,
+    routeSlug,
+    workspacesState: platform?.workspaces.state.get() ?? { status: 'loading' },
+  });
+  if (legacyStatus === 'blocked') return 'blocked_e2ee';
+  if (legacyStatus === 'pending') return 'pending';
+  const descriptor = mode?.descriptor;
+  return descriptor &&
+    'contentMode' in descriptor &&
     descriptor.contentMode === 'plaintext' &&
-    descriptor.contentModeVersion === 1) ||
-    ('admission' in descriptor && descriptor.admission === 'legacy-unclassified')
+    descriptor.contentModeVersion === 1
     ? 'allowed'
     : 'pending';
 }
 
-/** Reactive Cloud Memory admission verdict for the active workspace (`allowed` | `pending` | `blocked`). */
+/** Reactive Cloud Memory admission verdict for the active workspace. */
 export function useCloudMemoryAdmissionStatus(
   workspaceId?: string | null
-): LegacyWorkspaceQueryStatus {
+): CloudMemoryAdmissionStatus {
   const platform = useContext(PlatformContext);
   const mode = useAtomValue(workspaceContentModeAtom);
   const runtime = useAtomValue(activeWorkspaceRuntimeAtom);
@@ -274,195 +230,17 @@ export async function createBotMemoryRepo(deps: {
     initialSoul: soul !== undefined ? soul : buildDefaultSoulMarkdown({ name }),
     initialIndex: DEFAULT_MEMORY_INDEX_CONTENT,
   });
-  const repo = response.repo ? normalizeMemoryRepoDoc(response.repo) : null;
-  if (!response.ok || !repo) {
+  if (!response.ok) {
     throw new Error(response.error || 'Could not create memory repository.');
+  }
+  const repo = response.repo ? normalizeMemoryRepoDoc(response.repo) : null;
+  if (!repo) {
+    throw new Error('Could not create memory repository.');
   }
   return {
     binding: { providerId: LODY_MEMORY_PROVIDER_ID, memoryId: repo.id },
     repo,
   };
-}
-
-async function executeDirectCloudAction(
-  cloudMemory: CloudMemoryStoragePort,
-  workspaceId: WorkspaceId,
-  payload: MemoryRepoActionPayload,
-  targetRepo: MemoryRepoDoc | null,
-  accessibleCloudRepos: readonly MemoryRepoDoc[]
-): Promise<MachineMemoryRepoResponse | null> {
-  const openCloudRepo = (repo: MemoryRepoDoc) =>
-    cloudMemory.openRepo({
-      workspaceId,
-      memoryId: repo.id,
-      ownerUserId: repo.ownerUserId,
-      scope: resolveMemoryRepoScope(repo),
-    });
-
-  try {
-    switch (payload.action) {
-      case 'cloudStatus':
-        return {
-          type: 'machine/memory-repo',
-          ok: true,
-          cloudStatus: await cloudMemory.getStatus(workspaceId),
-        };
-      case 'listFiles': {
-        if (!targetRepo)
-          return errorResponse('not_found', `Memory repository not found: ${payload.memoryId}`);
-        const prefix = validateMemoryPrefix(payload.prefix);
-        if (!prefix.ok) return errorResponse('invalid_path', prefix.error);
-        const backend = openCloudRepo(targetRepo);
-        const entries = await backend.list(prefix.prefix || undefined);
-        return { type: 'machine/memory-repo', ok: true, entries: [...entries] };
-      }
-      case 'readFile': {
-        if (!targetRepo)
-          return errorResponse('not_found', `Memory repository not found: ${payload.memoryId}`);
-        const validated = validateMemoryRelativePath(payload.path);
-        if (!validated.ok) return errorResponse('invalid_path', validated.error);
-        const backend = openCloudRepo(targetRepo);
-        const file = await backend.read(validated.path);
-        return { type: 'machine/memory-repo', ok: true, file };
-      }
-      case 'writeFile': {
-        if (!targetRepo)
-          return errorResponse('not_found', `Memory repository not found: ${payload.memoryId}`);
-        const validated = validateMemoryRelativePath(payload.path);
-        if (!validated.ok) return errorResponse('invalid_path', validated.error);
-        if (UTF8_ENCODER.encode(payload.content).byteLength > MEMORY_FILE_MAX_BYTES) {
-          return errorResponse(
-            'payload_too_large',
-            `Memory file ${validated.path} exceeds ${MEMORY_FILE_MAX_BYTES} bytes`
-          );
-        }
-        const backend = openCloudRepo(targetRepo);
-        const writeResult = await backend.write(validated.path, payload.content, {
-          ...(payload.mode !== undefined ? { mode: payload.mode } : {}),
-          ...(payload.expectedRevision !== undefined
-            ? { expectedRevision: payload.expectedRevision }
-            : {}),
-          ...(payload.tags !== undefined ? { tags: payload.tags } : {}),
-          ...(payload.description !== undefined ? { description: payload.description } : {}),
-        });
-        return { type: 'machine/memory-repo', ok: true, writeResult };
-      }
-      case 'moveFile': {
-        if (!targetRepo)
-          return errorResponse('not_found', `Memory repository not found: ${payload.memoryId}`);
-        const from = validateMemoryRelativePath(payload.fromPath);
-        if (!from.ok) return errorResponse('invalid_path', from.error);
-        const to = validateMemoryRelativePath(payload.toPath);
-        if (!to.ok) return errorResponse('invalid_path', to.error);
-        if (from.path === MEMORY_INDEX_FILE) {
-          return errorResponse('invalid_path', 'MEMORY.md cannot be moved');
-        }
-        if (from.path === to.path) {
-          return errorResponse('invalid_path', 'Source and destination paths must differ');
-        }
-        const backend = openCloudRepo(targetRepo);
-        const writeResult = await backend.move(from.path, to.path, {
-          ...(payload.overwrite !== undefined ? { overwrite: payload.overwrite } : {}),
-          ...(payload.expectedRevision !== undefined
-            ? { expectedRevision: payload.expectedRevision }
-            : {}),
-        });
-        return { type: 'machine/memory-repo', ok: true, writeResult };
-      }
-      case 'deleteFile': {
-        if (!targetRepo)
-          return errorResponse('not_found', `Memory repository not found: ${payload.memoryId}`);
-        const validated = validateMemoryRelativePath(payload.path);
-        if (!validated.ok) return errorResponse('invalid_path', validated.error);
-        if (validated.path === MEMORY_INDEX_FILE) {
-          return errorResponse('invalid_path', 'MEMORY.md cannot be deleted');
-        }
-        const backend = openCloudRepo(targetRepo);
-        const { deleted } = await backend.delete(validated.path, {
-          ...(payload.expectedRevision !== undefined
-            ? { expectedRevision: payload.expectedRevision }
-            : {}),
-        });
-        return { type: 'machine/memory-repo', ok: true, deleted };
-      }
-      case 'search': {
-        if (!targetRepo)
-          return errorResponse('not_found', `Memory repository not found: ${payload.memoryId}`);
-        const prefix = validateMemoryPrefix(payload.prefix);
-        if (!prefix.ok) return errorResponse('invalid_path', prefix.error);
-        const backend = openCloudRepo(targetRepo);
-        const hits = await backend.search({
-          query: payload.query,
-          ...(prefix.prefix ? { prefix: prefix.prefix } : {}),
-          ...(payload.limit !== undefined ? { limit: payload.limit } : {}),
-        });
-        return { type: 'machine/memory-repo', ok: true, hits: [...hits] };
-      }
-      case 'searchAll': {
-        const query = payload.query.trim();
-        if (!query) return { type: 'machine/memory-repo', ok: true, hits: [] };
-        const limit = Math.min(100, Math.max(1, Math.floor(payload.limit ?? 30)));
-        const hits: NonNullable<MachineMemoryRepoResponse['hits']> = [];
-        for (const repo of accessibleCloudRepos) {
-          try {
-            const backend = openCloudRepo(repo);
-            const repoHits = await backend.search({ query, limit });
-            for (const hit of repoHits) {
-              hits.push({ ...hit, memoryId: repo.id });
-            }
-          } catch {
-            // Skip unreachable repositories during cross-repository search.
-          }
-        }
-        hits.sort(
-          (left, right) =>
-            (right.score ?? 0) - (left.score ?? 0) ||
-            (left.memoryId ?? '').localeCompare(right.memoryId ?? '') ||
-            left.path.localeCompare(right.path) ||
-            (left.line ?? 0) - (right.line ?? 0)
-        );
-        return { type: 'machine/memory-repo', ok: true, hits: hits.slice(0, limit) };
-      }
-      case 'listHistory': {
-        if (!targetRepo)
-          return errorResponse('not_found', `Memory repository not found: ${payload.memoryId}`);
-        const relPath =
-          payload.path !== undefined ? validateMemoryRelativePath(payload.path) : null;
-        if (relPath && !relPath.ok) return errorResponse('invalid_path', relPath.error);
-        const backend = openCloudRepo(targetRepo);
-        if (typeof backend.listHistory !== 'function') {
-          return { type: 'machine/memory-repo', ok: true, commits: [] };
-        }
-        const commits = await backend.listHistory({
-          ...(relPath ? { path: relPath.path } : {}),
-          ...(payload.limit !== undefined ? { limit: payload.limit } : {}),
-        });
-        return { type: 'machine/memory-repo', ok: true, commits: [...commits] };
-      }
-      case 'revertCommit': {
-        if (!targetRepo)
-          return errorResponse('not_found', `Memory repository not found: ${payload.memoryId}`);
-        if (!MEMORY_REPO_COMMIT_ID_PATTERN.test(payload.sha)) {
-          return errorResponse('invalid_path', `Invalid commit identifier: ${payload.sha}`);
-        }
-        const relPath =
-          payload.path !== undefined ? validateMemoryRelativePath(payload.path) : null;
-        if (relPath && !relPath.ok) return errorResponse('invalid_path', relPath.error);
-        const backend = openCloudRepo(targetRepo);
-        if (typeof backend.revertCommit !== 'function') {
-          return unavailableResponse('Snapshot restore is not supported by this cloud backend.');
-        }
-        const { restoredFiles } = await backend.revertCommit(payload.sha, {
-          ...(relPath ? { path: relPath.path } : {}),
-        });
-        return { type: 'machine/memory-repo', ok: true, restoredFiles };
-      }
-      default:
-        return null;
-    }
-  } catch (error) {
-    return normalizeCloudMemoryError(error);
-  }
 }
 
 /** Memoized `machine/memory-repo` and direct Cloud Memory helpers bound to the active workspace. */
@@ -489,14 +267,14 @@ export function useMemoryRepoActions() {
   const accessibleCloudRepos = useMemo(() => {
     const userId = currentUserId ?? '';
     return allRepos.filter(
-      (repo) => repo.storage.kind === 'cloud' && isMemoryRepoAccessibleToUser(repo, userId)
+      (repo) => isCloudMemoryRepo(repo) && isMemoryRepoAccessibleToUser(repo, userId)
     );
   }, [allRepos, currentUserId]);
 
   const canUseDirectCloud = Boolean(cloudMemoryPort && cloudAdmission === 'allowed');
 
   const checkLiveCloudAdmission = useCallback(
-    (workspaceId: WorkspaceId): LegacyWorkspaceQueryStatus =>
+    (workspaceId: WorkspaceId): CloudMemoryAdmissionStatus =>
       resolveCloudMemoryAdmissionStatus({
         workspaceId,
         platform,
@@ -518,10 +296,10 @@ export function useMemoryRepoActions() {
         runtime?.workspaceId ??
         null) as WorkspaceId | null;
       if (!workspaceId) {
-        return unavailableResponse('Workspace runtime is unavailable.');
+        return memoryErrorResponse('unavailable', 'Workspace runtime is unavailable.');
       }
       if (runtime && runtime.workspaceId !== workspaceId) {
-        return unavailableResponse('Workspace runtime is switching.');
+        return memoryErrorResponse('unavailable', 'Workspace runtime is switching.');
       }
 
       const targetRepo = 'memoryId' in payload ? (reposById.get(payload.memoryId) ?? null) : null;
@@ -529,52 +307,61 @@ export function useMemoryRepoActions() {
         payload.action === 'cloudStatus' ||
         (payload.action === 'createRepo' && payload.storageKind === 'cloud') ||
         (payload.action === 'migrateStorage' && payload.targetKind === 'cloud') ||
-        targetRepo?.storage.kind === 'cloud';
+        (targetRepo !== null && isCloudMemoryRepo(targetRepo));
+      const wantsDirectSearchAll =
+        Boolean(cloudMemoryPort) && payload.action === 'searchAll' && machineId === null;
 
-      if (targetsCloud) {
-        const admission = checkLiveCloudAdmission(workspaceId);
-        if (admission !== 'allowed') {
-          return errorResponse(
-            admission === 'blocked' ? 'access_denied' : 'unavailable',
-            admission === 'blocked'
+      let admission: CloudMemoryAdmissionStatus | null = null;
+      if (targetsCloud || wantsDirectSearchAll) {
+        admission = checkLiveCloudAdmission(workspaceId);
+        if (targetsCloud && admission !== 'allowed') {
+          return memoryErrorResponse(
+            admission === 'blocked_e2ee' || admission === 'blocked_local'
+              ? 'access_denied'
+              : 'unavailable',
+            admission === 'blocked_e2ee'
               ? 'Cloud memory is unavailable in end-to-end encrypted workspaces.'
-              : 'Workspace security mode is still being verified. Please try again.'
+              : admission === 'blocked_local'
+                ? 'Cloud memory is unavailable in local-only builds.'
+                : 'Workspace security mode is still being verified. Please try again.'
           );
         }
       }
 
-      const canRouteDirect =
-        Boolean(cloudMemoryPort) &&
-        checkLiveCloudAdmission(workspaceId) === 'allowed' &&
-        (payload.action === 'cloudStatus' ||
-          (payload.action === 'searchAll' && machineId === null) ||
-          targetRepo?.storage.kind === 'cloud');
-
-      if (canRouteDirect && cloudMemoryPort) {
-        const directResult = await executeDirectCloudAction(
-          cloudMemoryPort,
-          workspaceId,
-          payload,
-          targetRepo,
-          accessibleCloudRepos
-        );
-        if (directResult !== null) {
-          return directResult;
-        }
+      const fullRequest = { ...payload, workspaceId } as MachineMemoryRepoRequest;
+      if (
+        cloudMemoryPort &&
+        admission === 'allowed' &&
+        isDirectCloudAction(fullRequest) &&
+        (fullRequest.action === 'cloudStatus' ||
+          wantsDirectSearchAll ||
+          (targetRepo !== null && isCloudMemoryRepo(targetRepo)))
+      ) {
+        return await executeMemoryContentAction(fullRequest, {
+          requesterUserId: currentUserId ?? '',
+          getCloudStatus: (sig) => cloudMemoryPort.getStatus(workspaceId, sig),
+          getRepoDoc: (id) => reposById.get(id) ?? null,
+          listAccessibleRepos: () => accessibleCloudRepos,
+          resolveBackend: (repo) =>
+            isCloudMemoryRepo(repo)
+              ? cloudMemoryPort.openRepo(toCloudMemoryRepoRef(workspaceId, repo))
+              : null,
+        });
       }
 
       if (!runtime || !machineId) {
-        return unavailableResponse('No online machine is available for this memory repository.');
+        return memoryErrorResponse(
+          'unavailable',
+          'No online machine is available for this memory repository.'
+        );
       }
-      return await runtime.requestMemoryRepo(machineId, {
-        ...payload,
-        workspaceId,
-      } as MachineMemoryRepoRequest);
+      return await runtime.requestMemoryRepo(machineId, fullRequest);
     },
     [
       accessibleCloudRepos,
       checkLiveCloudAdmission,
       cloudMemoryPort,
+      currentUserId,
       currentWorkspaceId,
       reposById,
       runtime,

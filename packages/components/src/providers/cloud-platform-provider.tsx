@@ -772,7 +772,7 @@ export function CloudPlatformProvider({
           return toWorkspaceSummary(created, 'owner');
         },
       },
-      cloudMemory: enableCloudMemory || cloudMemory ? cloudMemory : null,
+      cloudMemory: cloudMemory ?? null,
       capabilities:
         enableCloudMemory || Boolean(cloudMemory)
           ? CLOUD_PLATFORM_CAPABILITIES

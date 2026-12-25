@@ -44,6 +44,21 @@ telemetry, or managed-runtime downloads, as routed by the root instructions.
   close. A failed token release retains its owner/Cause and blocks handoff until
   explicit recovery. Contract: [token ownership](../shared/src/loro-streams-token/AGENTS.md).
 
+## Cloud Memory data plane
+
+- Local OSS (`createLocalCloudPort`, `createLocalPlatformProvider`) and E2EE
+  compositions keep `memoryStorage` / `cloudMemory` strictly `null`; never mint
+  workspace-root write tokens or probe cloud reachability on local startup.
+- `createCloudFsMemoryStoragePort` routes all Memory operations through the
+  workspace CloudFS proxy (`/api/workspaces/:id/cloudfs/proxy/*`), rejects
+  non-HTTPS remote origins and `https://api.drive9.ai`, pairs revisions with
+  bodies via `HEAD -> GET -> HEAD`, uploads payloads `>= inlineThresholdBytes`
+  (and `202 Accepted` fallbacks) via `/v2/uploads/*` without sending Lody auth
+  to presigned S3 URLs, orders snapshots through CAS on `HEAD.json`, and
+  surfaces rollback errors rather than swallowing them.
+- `executeMemoryContentAction` enforces `isMemoryRepoAccessibleToUser`,
+  `MEMORY.md` protection, and `MEMORY_FILE_MAX_BYTES` across both CLI and UI.
+
 ## Managed runtime channel
 
 - Managed runtime downloads default to the public R2-backed channel owned by

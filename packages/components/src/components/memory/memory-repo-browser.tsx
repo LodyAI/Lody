@@ -4,9 +4,10 @@ import {
   extractMemoryWikiLinks,
   validateMemoryRelativePath,
   type MachineId,
-  type MachineMemoryRepoResponse,
   type MemoryRepoCommit,
   type MemoryRepoDoc,
+  type MemoryRepoEntry,
+  type MemoryRepoSearchHit,
 } from '@lody/shared';
 import { Badge, Button, Input, Spinner, Textarea } from '@lody/ui';
 import { colors, shadow } from '@lody/ui/tokens/colors.stylex';
@@ -61,9 +62,6 @@ import {
   resolveSessionFileActionAvailability,
 } from '@/lib/session-file-actions';
 import { toast } from '@/lib/toast';
-
-type MemoryRepoEntry = NonNullable<MachineMemoryRepoResponse['entries']>[number];
-type MemoryRepoSearchHit = NonNullable<MachineMemoryRepoResponse['hits']>[number];
 
 type FileTreeFolder = {
   readonly kind: 'folder';
@@ -866,7 +864,10 @@ export function MemoryRepoBrowser({
         if (fileGenRef.current !== gen) return;
         setFileLoading(false);
         if (!response.ok || !response.file) {
-          setError(response.error || t('memoryBrowser.readFailed', 'Could not read file.'));
+          setError(
+            (!response.ok ? response.error : undefined) ||
+              t('memoryBrowser.readFailed', 'Could not read file.')
+          );
           return;
         }
         loadedFilePathRef.current = response.file.path;
@@ -1066,7 +1067,15 @@ export function MemoryRepoBrowser({
           : t('memoryBrowser.historyLoadFailed', 'Could not load history.')
       );
     }
-  }, [actions, canUseDirectCloud, canViewHistory, effectiveMachineId, historyTargetPath, repo.id, t]);
+  }, [
+    actions,
+    canUseDirectCloud,
+    canViewHistory,
+    effectiveMachineId,
+    historyTargetPath,
+    repo.id,
+    t,
+  ]);
 
   useEffect(() => {
     if (!active || !canViewHistory || !historyOpen) {

@@ -562,7 +562,7 @@ export function BotSetting() {
           setInitialSoul(response.file.content);
           setSoulDisabled(false);
           setSoulHelperNote(null);
-        } else if (response.errorCode === 'not_found') {
+        } else if (!response.ok && response.errorCode === 'not_found') {
           loadedMemoryKeyRef.current = scopeKey;
           setInitialSoul('');
           setSoulDisabled(false);

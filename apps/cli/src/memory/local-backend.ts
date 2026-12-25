@@ -6,13 +6,11 @@ import { z } from 'zod';
 import type {
   MemoryStorageDeleteOptions,
   MemoryStorageEntry,
-  MemoryStorageFindOptions,
   MemoryStorageMoveOptions,
   MemoryStorageReadResult,
   MemoryStorageSearchHit,
   MemoryStorageSearchOptions,
   MemoryStorageStat,
-  MemoryStorageTransactionOp,
   MemoryStorageWriteOptions,
   MemoryStorageWriteResult,
 } from '@lody/cloud-api';
@@ -1029,7 +1027,11 @@ export class LocalFsMemoryBackend implements MemoryRepoBackend {
   }
 
   async find(
-    options?: MemoryStorageFindOptions,
+    options?: {
+      readonly prefix?: string;
+      readonly name?: string;
+      readonly tag?: string;
+    },
     signal?: AbortSignal
   ): Promise<readonly MemoryStorageEntry[]> {
     throwIfAborted(signal);
@@ -1048,7 +1050,25 @@ export class LocalFsMemoryBackend implements MemoryRepoBackend {
   }
 
   async transaction(
-    ops: readonly MemoryStorageTransactionOp[],
+    ops: ReadonlyArray<
+      | {
+          readonly op: 'write';
+          readonly path: string;
+          readonly content: string;
+          readonly options?: MemoryStorageWriteOptions;
+        }
+      | {
+          readonly op: 'move';
+          readonly fromPath: string;
+          readonly toPath: string;
+          readonly options?: MemoryStorageMoveOptions;
+        }
+      | {
+          readonly op: 'delete';
+          readonly path: string;
+          readonly options?: MemoryStorageDeleteOptions;
+        }
+    >,
     signal?: AbortSignal
   ): Promise<void> {
     if (ops.length === 0) return;
@@ -1299,9 +1319,20 @@ export class LocalFsMemoryBackend implements MemoryRepoBackend {
     autoCommit: boolean
   ): Promise<{ readonly deleted: boolean }> {
     throwIfAborted(signal);
+    const expectedRevision = options?.expectedRevision;
+    if (
+      expectedRevision !== undefined &&
+      expectedRevision !== -1 &&
+      (!Number.isInteger(expectedRevision) || expectedRevision < 1)
+    ) {
+      throw new MemoryRepoError(
+        'conflict',
+        `Delete expectedRevision must be a positive integer (got ${expectedRevision})`
+      );
+    }
     const resolved = await this.resolveSafePath(relPath, { allowMissing: true });
     if (!resolved.exists || !resolved.stat) {
-      if (options?.expectedRevision !== undefined && options.expectedRevision > 0) {
+      if (expectedRevision !== undefined && expectedRevision > 0) {
         throw new MemoryRepoError('conflict', `Memory file not found: ${relPath}`, 0);
       }
       return { deleted: false };
@@ -1311,14 +1342,14 @@ export class LocalFsMemoryBackend implements MemoryRepoBackend {
     }
 
     const revisions = await this.loadRevisionIndexUnlocked();
-    if (options?.expectedRevision !== undefined && options.expectedRevision !== -1) {
+    if (expectedRevision !== undefined && expectedRevision !== -1) {
       const buffer = await readFileNoFollow(resolved.absPath);
       const current = computeEffectiveRevision(
         revisions[relPath],
         sha256Hex(buffer),
         resolved.stat.mtimeMs
       );
-      assertExpectedRevision(options.expectedRevision, true, current.revision, relPath);
+      assertExpectedRevision(expectedRevision, true, current.revision, relPath);
     }
 
     await fs.unlink(resolved.absPath);

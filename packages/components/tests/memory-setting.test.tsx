@@ -44,6 +44,10 @@ import {
   EMPTY_WORKSPACE_CATALOG,
   type WorkspaceCatalogSnapshot,
 } from '../src/lib/workspace-catalog-room';
+import {
+  resolveCloudMemoryAdmissionStatus,
+  resolveMemoryRepoTargetMachineId,
+} from '../src/hooks/use-memory-catalog';
 import { MemorySetting, RoleMemoryPicker } from '../src/components/settings/memory-setting';
 import { MemoryAgentConnectList } from '../src/components/settings/memory-agent-connect';
 import { MemoryInstallCard } from '../src/components/settings/memory-install';
@@ -1578,6 +1582,8 @@ it('browses, edits, and views snapshot history on cloud memory repos without any
     async ensureProvisioned() {
       return { available: true, provisioned: true };
     },
+    async deleteRepo() {},
+    async moveRepoScope() {},
     openRepo(ref) {
       openedRefs.push({
         ownerUserId: ref.ownerUserId,
@@ -1641,9 +1647,6 @@ it('browses, edits, and views snapshot history on cloud memory repos without any
           return { deleted: true };
         },
         async search() {
-          return [];
-        },
-        async find() {
           return [];
         },
         async listHistory() {
@@ -1746,4 +1749,111 @@ it('browses, edits, and views snapshot history on cloud memory repos without any
   await act(async () => historyBtn!.click());
   expect(directCalls).toContain('history');
   expect(document.body.textContent).toContain('Updated SOUL.md');
+});
+
+it('classifies Cloud Memory admission across local, E2EE, pending/unclassified, and plaintext states', () => {
+  const baseMode = {
+    accountId: 'user-1',
+    workspaceSlug: 'ws',
+    workspaceId: 'ws-1',
+  };
+  const cloudPlatform: PlatformProvider = {
+    kind: 'cloud',
+    identity: {
+      session: createPlatformStore({ status: 'authenticated', user: { id: 'user-1' } }),
+      signOut: async () => {},
+    },
+    workspaces: {
+      state: createPlatformStore({
+        status: 'ready',
+        workspaces: [{ id: 'ws-1', name: 'WS', slug: 'ws', role: 'owner' }],
+        activeWorkspaceId: 'ws-1',
+      }),
+      setActive: async () => {},
+    },
+    cloudMemory: null,
+    capabilities: CLOUD_PLATFORM_CAPABILITIES,
+    cloudApi: null,
+    sync: { mode: 'cloud' },
+  };
+  const baseArgs = {
+    workspaceId: 'ws-1',
+    platform: cloudPlatform,
+    runtime: makeFakeRuntime({ contentMode: 'ordinary' }),
+    accountId: 'user-1',
+    currentWorkspaceId: 'ws-1',
+    routeSlug: 'ws',
+  };
+
+  expect(
+    resolveCloudMemoryAdmissionStatus({
+      ...baseArgs,
+      platform: { ...cloudPlatform, kind: 'local' },
+      mode: {
+        ...baseMode,
+        descriptor: {
+          workspaceId: 'ws-1',
+          contentMode: 'plaintext',
+          contentModeVersion: 1,
+        } as never,
+      },
+    })
+  ).toBe('blocked_local');
+
+  expect(
+    resolveCloudMemoryAdmissionStatus({
+      ...baseArgs,
+      mode: { ...baseMode, descriptor: { workspaceId: 'ws-1', contentMode: 'e2ee' } as never },
+    })
+  ).toBe('blocked_e2ee');
+
+  expect(
+    resolveCloudMemoryAdmissionStatus({
+      ...baseArgs,
+      mode: { ...baseMode, descriptor: null },
+    })
+  ).toBe('pending');
+
+  // Unclassified workspaces must NOT be admitted for CloudFS (backend rejects non-plaintext).
+  expect(
+    resolveCloudMemoryAdmissionStatus({
+      ...baseArgs,
+      mode: {
+        ...baseMode,
+        descriptor: { workspaceId: 'ws-1', admission: 'legacy-unclassified' } as never,
+      },
+    })
+  ).toBe('pending');
+
+  expect(
+    resolveCloudMemoryAdmissionStatus({
+      ...baseArgs,
+      mode: {
+        ...baseMode,
+        descriptor: {
+          workspaceId: 'ws-1',
+          contentMode: 'plaintext',
+          contentModeVersion: 1,
+        } as never,
+      },
+    })
+  ).toBe('allowed');
+
+  // Target machine selection prefers host machine for local repos and online local -> preferred -> any for cloud.
+  expect(
+    resolveMemoryRepoTargetMachineId(
+      { storage: { kind: 'local', machineId: remoteId } },
+      { localMachineId: localId, onlineMachineIds: new Set([localId]) }
+    )
+  ).toBe(remoteId);
+  expect(
+    resolveMemoryRepoTargetMachineId(
+      { storage: { kind: 'cloud' } },
+      {
+        localMachineId: localId,
+        preferredMachineId: remoteId,
+        onlineMachineIds: new Set([remoteId]),
+      }
+    )
+  ).toBe(remoteId);
 });

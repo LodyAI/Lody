@@ -2,9 +2,10 @@ import {
   LODY_MEMORY_PROVIDER_ID,
   machineSupportsMemoryRepos,
   type MachineId,
-  type MachineMemoryRepoResponse,
   type MemoryRepoDoc,
   type MemoryRepoId,
+  type MemoryRepoSearchHit,
+  type MemoryRepoStatus,
   type MemoryRepoVisibility,
 } from '@lody/shared';
 import { Badge } from '@lody/ui/badge';
@@ -72,8 +73,8 @@ import {
 } from './surface';
 import { settingsType as type } from './type.stylex';
 
-type CloudStatus = NonNullable<MachineMemoryRepoResponse['cloudStatus']>;
-type SearchHit = NonNullable<MachineMemoryRepoResponse['hits']>[number];
+type CloudStatus = MemoryRepoStatus;
+type SearchHit = MemoryRepoSearchHit;
 type StorageKind = 'local' | 'cloud';
 
 type BrowseState = {
@@ -459,7 +460,7 @@ export function LodyMemorySection({
 
   const canCreate = Boolean(selectedMachineId && selectedMachineOnline && selectedMachineSupported);
   const cloudAdmissionAllowed = actions.cloudAdmission === 'allowed';
-  const cloudAdmissionBlocked = actions.cloudAdmission === 'blocked' || isEncryptedWorkspace;
+  const cloudAdmissionBlocked = actions.cloudAdmission === 'blocked_e2ee' || isEncryptedWorkspace;
   const canProbeCloud =
     cloudMemoryCapability && cloudAdmissionAllowed && (actions.canUseDirectCloud || canCreate);
 

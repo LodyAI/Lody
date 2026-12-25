@@ -88,12 +88,23 @@ export type * from './e2ee-machine-sharing';
 export type * from './cloud-machines';
 export {
   CLOUDFS_API_PREFIX,
+  CloudFsHistoryHeadDocSchema,
+  CloudFsSnapshotCommitDocSchema,
+  CloudFsStatusResponseSchema,
+  CloudFsTokenGrantSchema,
+  CloudFsWireErrorBodySchema,
+  CloudFsWireListEntrySchema,
+  CloudFsWireListResponseSchema,
+  CloudFsWirePresignBatchResponseSchema,
+  CloudFsWirePresignedPartSchema,
+  CloudFsWireSearchItemSchema,
+  CloudFsWireSearchListSchema,
+  CloudFsWireUploadPlanV2Schema,
+  CloudFsWireWriteResponseSchema,
   CloudMemoryHttpError,
   buildCloudMemoryContentPrefix,
   buildCloudMemoryHistoryPrefix,
   cloudFsPaths,
-  createCloudFsControlHttpClient,
-  createCloudFsMemoryStoragePort,
   resolveMemoryRepoScope,
 } from './memory-storage';
 export type * from './memory-storage';

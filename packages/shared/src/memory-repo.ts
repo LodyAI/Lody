@@ -138,6 +138,22 @@ export type MemoryRepoDoc = {
   readonly revision: number;
 };
 
+export type CloudMemoryRepoDoc = MemoryRepoDoc & {
+  readonly storage: { readonly kind: 'cloud' };
+};
+
+export type LocalMemoryRepoDoc = MemoryRepoDoc & {
+  readonly storage: { readonly kind: 'local'; readonly machineId: MachineId };
+};
+
+export function isCloudMemoryRepo(repo: MemoryRepoDoc): repo is CloudMemoryRepoDoc {
+  return repo.storage.kind === 'cloud';
+}
+
+export function isLocalMemoryRepo(repo: MemoryRepoDoc): repo is LocalMemoryRepoDoc {
+  return repo.storage.kind === 'local';
+}
+
 export function normalizeMemoryRepoDoc(raw: unknown): MemoryRepoDoc | null {
   const parsed = MemoryRepoDocSchema.safeParse(raw);
   if (!parsed.success) return null;
@@ -362,6 +378,26 @@ export function formatMemoryPromptContext(input: {
 }
 
 export const MemoryRepoWriteModeSchema = z.enum(['replace', 'create', 'append']);
+export type MemoryRepoWriteMode = z.infer<typeof MemoryRepoWriteModeSchema>;
+
+/** Typed compare-and-swap precondition parsed from wire `expectedRevision` and `mode`. */
+export type MemoryRepoWriteCondition =
+  | { readonly kind: 'unconditional' }
+  | { readonly kind: 'create_only' }
+  | { readonly kind: 'if_revision'; readonly revision: number };
+
+/** Converts optional wire `expectedRevision` (`undefined`/`-1`, `0`, or `>= 1`) into a typed condition. */
+export function resolveMemoryWriteCondition(
+  expectedRevision: number | undefined,
+  mode?: MemoryRepoWriteMode
+): MemoryRepoWriteCondition {
+  if (mode === 'create') return { kind: 'create_only' };
+  if (expectedRevision === undefined || expectedRevision === -1) {
+    return { kind: 'unconditional' };
+  }
+  if (expectedRevision === 0) return { kind: 'create_only' };
+  return { kind: 'if_revision', revision: expectedRevision };
+}
 
 export const MemoryRepoErrorCodeSchema = z.enum([
   'not_found',
@@ -372,6 +408,7 @@ export const MemoryRepoErrorCodeSchema = z.enum([
   'unavailable',
   'payload_too_large',
 ]);
+export type MemoryRepoErrorCode = z.infer<typeof MemoryRepoErrorCodeSchema>;
 
 export const MemoryRepoEntrySchema = z
   .object({
@@ -384,6 +421,7 @@ export const MemoryRepoEntrySchema = z
     description: z.string().optional(),
   })
   .strict();
+export type MemoryRepoEntry = z.infer<typeof MemoryRepoEntrySchema>;
 
 export const MemoryRepoStatSchema = z
   .object({
@@ -397,8 +435,9 @@ export const MemoryRepoStatSchema = z
     description: z.string().optional(),
   })
   .strict();
+export type MemoryRepoStat = z.infer<typeof MemoryRepoStatSchema>;
 
-const MemoryRepoFileSchema = z
+export const MemoryRepoFileSchema = z
   .object({
     path: z.string(),
     content: z.string(),
@@ -410,8 +449,9 @@ const MemoryRepoFileSchema = z
     description: z.string().optional(),
   })
   .strict();
+export type MemoryRepoFile = z.infer<typeof MemoryRepoFileSchema>;
 
-const MemoryRepoWriteResultSchema = z
+export const MemoryRepoWriteResultSchema = z
   .object({
     path: z.string(),
     sizeBytes: z.number().int().nonnegative(),
@@ -420,6 +460,7 @@ const MemoryRepoWriteResultSchema = z
     changed: z.boolean(),
   })
   .strict();
+export type MemoryRepoWriteResult = z.infer<typeof MemoryRepoWriteResultSchema>;
 
 export const MemoryRepoSearchHitSchema = z
   .object({
@@ -432,14 +473,18 @@ export const MemoryRepoSearchHitSchema = z
     memoryId: z.string().optional(),
   })
   .strict();
+export type MemoryRepoSearchHit = z.infer<typeof MemoryRepoSearchHitSchema>;
 
 export const MemoryRepoStatusSchema = z
   .object({
     available: z.boolean(),
     provisioned: z.boolean(),
+    region: z.string().min(1).optional(),
+    endpoint: z.string().min(1).optional(),
     reason: z.string().optional(),
   })
   .strict();
+export type MemoryRepoStatus = z.infer<typeof MemoryRepoStatusSchema>;
 
 export const MemoryRepoCommitSchema = z
   .object({
@@ -603,12 +648,10 @@ export const MachineMemoryRepoRequestSchema = z.discriminatedUnion('action', [
 
 export type MachineMemoryRepoRequest = z.infer<typeof MachineMemoryRepoRequestSchema>;
 
-export const MachineMemoryRepoResponseSchema = z
+const MachineMemoryRepoSuccessResponseSchema = z
   .object({
     type: z.literal('machine/memory-repo'),
-    ok: z.boolean(),
-    errorCode: MemoryRepoErrorCodeSchema.optional(),
-    error: z.string().optional(),
+    ok: z.literal(true),
     cloudStatus: MemoryRepoStatusSchema.optional(),
     repo: MemoryRepoDocSchema.optional(),
     entries: z.array(MemoryRepoEntrySchema).optional(),
@@ -623,5 +666,20 @@ export const MachineMemoryRepoResponseSchema = z
     restoredFiles: z.number().int().min(0).optional(),
   })
   .strict();
+
+const MachineMemoryRepoErrorResponseSchema = z
+  .object({
+    type: z.literal('machine/memory-repo'),
+    ok: z.literal(false),
+    errorCode: MemoryRepoErrorCodeSchema,
+    error: z.string(),
+    revision: z.number().int().nonnegative().optional(),
+  })
+  .strict();
+
+export const MachineMemoryRepoResponseSchema = z.discriminatedUnion('ok', [
+  MachineMemoryRepoSuccessResponseSchema,
+  MachineMemoryRepoErrorResponseSchema,
+]);
 
 export type MachineMemoryRepoResponse = z.infer<typeof MachineMemoryRepoResponseSchema>;
