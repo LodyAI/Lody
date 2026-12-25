@@ -101,16 +101,15 @@ npx skills add LodyAI/skills --skill lody-cli -g
 
 ### 换个 Agent，不用从头来
 
-遇到 5 小时限额，或想换个模型复核？在同一个会话里保留未提交改动，直接切换到其他 Agent；也可以在同一个工作树上开子对话原地交叉审查，或一键开启「Claude 限额重置后自动续跑」。[观看 27 秒切换演示](https://lody.ai/zh/blog/guides/switch-claude-code-codex-antigravity/)。
+遇到 5 小时限额，或想换个模型复核？在同一个会话里保留未提交改动，直接切换到其他 Agent；也可以在同一个工作树上开子对话原地交叉审查，或一键开启「Claude 限额重置后自动续跑」。[查看完整指南](https://lody.ai/zh/blog/guides/switch-claude-code-codex-antigravity/)。
 
-<!-- Video demo: switch-agents -->
-<p align="center">
-  <picture>
-    <source media="(prefers-color-scheme: dark)" srcset="./site-docs/public/_docs-assets/readme-switch-dark.webp" />
-    <source media="(prefers-color-scheme: light)" srcset="./site-docs/public/_docs-assets/readme-switch-light.webp" />
-    <img src="./site-docs/public/_docs-assets/readme-switch-dark.webp" alt="在 Lody 会话中途从 Claude Code 切换到 Codex，并在右侧同步查看新生成的测试文件 Diff" width="100%" />
-  </picture>
-</p>
+https://github.com/user-attachments/assets/010b0540-c440-48cf-b800-71c76bc1ec8b
+
+### 用 Today 每日大纲直接驱动 Agent
+
+把侧边栏里正在运行的会话直接拖进 [Today](https://lody.ai/zh/docs/today-notes/) 实时跟踪状态，选中带子项的待办一键转为新的 Agent 任务，再把 Today 固定在左侧分栏，随时在多个 Claude Code 和 Codex 会话间切换。
+
+https://github.com/user-attachments/assets/578c8a65-5d83-4ec7-b89a-1b61be33cd46
 
 ### 在对话旁预览网页和手机模拟器
 
@@ -130,19 +129,12 @@ npx skills add LodyAI/skills --skill lody-cli -g
 - **[GenUI](https://lody.ai/zh/docs/genui/)：** Agent 可以在桌面端和移动端原生渲染可交互控件。
 - **[自动交付（Auto Delivery）与内网 GitLab](https://lody.ai/zh/docs/automations/)：** 即使关掉桌面 App，也会在后台持续跟进 GitHub Merge Queue 和 GitLab MR，自动修复失败的 CI 和合并冲突；公司内网自建 GitLab 由本机直连，无需暴露到公网。
 - **[条件自动化与 Goal 模式](https://lody.ai/zh/docs/automations/)：** 可监听外部条件（如等预发 `/health` 返回 200 再跑冒烟测试）、托管长耗时测试并在跑完后唤醒 Agent，或用 Goal 模式让长任务跨多轮持续推进直到全部通过。
-- **[Today](https://lody.ai/zh/docs/today-notes/)：** 每日大纲笔记，支持实时 `@session` 引用，还能一键转为 Agent 任务。
 - **[命令行与官方 Skill](https://lody.ai/zh/docs/cli/)：** 用 `lody session create --wait` / `--steer` 从脚本或 CI 派发角色任务，或安装 `npx skills add LodyAI/skills --skill lody-cli -g` 让其他 Agent 和聊天机器人直接调用 Lody。
 
 <details>
-<summary>界面预览：Today 每日大纲与定时任务（Schedules）</summary>
+<summary>更多演示：侧边 Diff 检视与定时任务（Schedules）</summary>
 
-<p align="center">
-  <picture>
-    <source media="(prefers-color-scheme: dark)" srcset="./site-docs/public/_docs-assets/readme-today-dark.webp" />
-    <source media="(prefers-color-scheme: light)" srcset="./site-docs/public/_docs-assets/readme-today-light.webp" />
-    <img src="./site-docs/public/_docs-assets/readme-today-dark.webp" alt="Lody Today 每日大纲笔记，左侧展示实时会话列表，右侧管理待办与代码记录" width="100%" />
-  </picture>
-</p>
+https://github.com/user-attachments/assets/69799742-231c-4045-9677-3c65df5460b2
 
 <p align="center">
   <picture>

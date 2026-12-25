@@ -101,16 +101,15 @@ Save reusable `@Role` presets (machine, agent, model, permissions, and instructi
 
 ### Switch agents without starting over
 
-Hit a 5-hour limit or want a second model? Hand the same thread and uncommitted files to another agent, open a child chat on the same worktree for an in-place review, or turn on one-click recovery after Claude quota resets. [Watch the 27s walkthrough](https://lody.ai/blog/guides/switch-claude-code-codex-antigravity/).
+Hit a 5-hour limit or want a second model? Hand the same thread and uncommitted files to another agent, open a child chat on the same worktree for an in-place review, or turn on one-click recovery after Claude quota resets. [Read the walkthrough](https://lody.ai/blog/guides/switch-claude-code-codex-antigravity/).
 
-<!-- Video demo: switch-agents -->
-<p align="center">
-  <picture>
-    <source media="(prefers-color-scheme: dark)" srcset="./site-docs/public/_docs-assets/readme-switch-dark.webp" />
-    <source media="(prefers-color-scheme: light)" srcset="./site-docs/public/_docs-assets/readme-switch-light.webp" />
-    <img src="./site-docs/public/_docs-assets/readme-switch-dark.webp" alt="Switching mid-conversation from Claude Code to Codex in Lody with the new test file diff open beside the thread" width="100%" />
-  </picture>
-</p>
+https://github.com/user-attachments/assets/010b0540-c440-48cf-b800-71c76bc1ec8b
+
+### Run your day from a live outline
+
+Drag any running conversation into [Today](https://lody.ai/docs/today-notes/) to track its live status, turn nested outline bullets into a new agent task in one click, and pin Today beside the workspace to jump straight between active Claude Code and Codex threads.
+
+https://github.com/user-attachments/assets/578c8a65-5d83-4ec7-b89a-1b61be33cd46
 
 ### Preview web apps and mobile simulators beside the chat
 
@@ -130,19 +129,12 @@ Check real mobile layouts in a live remote **iOS Simulator or Android Emulator**
 - **[GenUI](https://lody.ai/docs/genui/):** Agents render interactive widgets natively across desktop and mobile.
 - **[Auto Delivery](https://lody.ai/docs/automations/) & private GitLab:** Keeps watching GitHub Merge Queues and GitLab MRs (including self-hosted internal GitLab connected directly from your machine, with no public exposure) to fix failing CI and merge conflicts even after you close the app.
 - **[Automations](https://lody.ai/docs/automations/) & Goal mode:** Wait on external conditions (like a staging `/health` check), supervise long-running test commands that wake the agent when done, or keep a persistent Goal across turns until checks pass.
-- **[Today](https://lody.ai/docs/today-notes/):** Daily outlines with live `@session` mentions and one-click conversion to agent tasks.
 - **[CLI & Agent Skill](https://lody.ai/docs/cli/):** Dispatch roles from scripts or CI with `lody session create --wait` / `--steer`, or install `npx skills add LodyAI/skills --skill lody-cli -g` so other agents and bots can delegate to Lody.
 
 <details>
-<summary>Preview: Today daily outliner & scheduled runs</summary>
+<summary>More demos: side-by-side diff review & scheduled runs</summary>
 
-<p align="center">
-  <picture>
-    <source media="(prefers-color-scheme: dark)" srcset="./site-docs/public/_docs-assets/readme-today-dark.webp" />
-    <source media="(prefers-color-scheme: light)" srcset="./site-docs/public/_docs-assets/readme-today-light.webp" />
-    <img src="./site-docs/public/_docs-assets/readme-today-dark.webp" alt="Lody Today daily outliner with task checklists and inline code notes alongside active workspace sessions" width="100%" />
-  </picture>
-</p>
+https://github.com/user-attachments/assets/69799742-231c-4045-9677-3c65df5460b2
 
 <p align="center">
   <picture>
