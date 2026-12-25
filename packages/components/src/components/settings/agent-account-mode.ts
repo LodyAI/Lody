@@ -43,14 +43,17 @@ export type BuiltinAccountModeState = {
 
 export function countExistingNativeBuiltinProviders(
   configs: ReadonlyArray<
-    Pick<AgentConfigMeta, 'id' | 'machineId' | 'cliType' | 'agentType' | 'brandId' | 'magpieGatewayUrl'>
+    Pick<
+      AgentConfigMeta,
+      'id' | 'machineId' | 'cliType' | 'agentType' | 'brandId' | 'magpieGatewayUrl' | 'accountKind'
+    >
   >,
   setups: ReadonlyArray<{
     readonly id: string;
     readonly machineId: string;
     readonly config: Pick<
       ProviderSetupTask['config'],
-      'cliType' | 'agentType' | 'brandId' | 'magpieGatewayUrl'
+      'cliType' | 'agentType' | 'brandId' | 'magpieGatewayUrl' | 'accountKind'
     >;
   }>,
   machineId: string,
@@ -66,6 +69,7 @@ export function countExistingNativeBuiltinProviders(
       agentType: string;
       brandId?: string;
       magpieGatewayUrl?: string;
+      accountKind?: AgentConfigMeta['accountKind'];
     }
   ) =>
     id !== excludeId &&
@@ -73,7 +77,8 @@ export function countExistingNativeBuiltinProviders(
     config.cliType === 'builtin' &&
     config.agentType === agentType &&
     !config.brandId &&
-    !config.magpieGatewayUrl;
+    !config.magpieGatewayUrl &&
+    config.accountKind !== 'gateway';
 
   for (const config of configs) {
     if (matches(config.id, config.machineId, config)) seen.add(config.id);

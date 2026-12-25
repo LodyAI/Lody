@@ -29,6 +29,7 @@ import {
 } from '@lody/shared';
 
 import { getAcpBinaryManager } from '@/agent/acp-binary-manager';
+import { resolvePiExtensionPath } from '@/agent/pi-extensions';
 import {
   BUILTIN_CLAUDE_CAPABILITY_SOURCE_VERSION,
   BUILTIN_CODEX_CAPABILITY_SOURCE_VERSION,
@@ -764,7 +765,9 @@ async function resolveBuiltinACPProcessLaunch(
   }
   if (input.agentType === 'pi') {
     const spec = getBuiltinLaunchSpec('pi');
-    const extensions = input.runtimeOverrides?.piExtensions ?? [];
+    const extensions = (input.runtimeOverrides?.piExtensions ?? []).map((extPath) =>
+      resolvePiExtensionPath(extPath)
+    );
     if (extensions.length && !PI_EXTENSIONS_SUPPORTED) {
       throw new Error(
         'This Pi runtime does not support selected extensions. Update the managed runtime.'

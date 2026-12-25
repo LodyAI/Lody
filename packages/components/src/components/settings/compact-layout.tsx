@@ -34,6 +34,8 @@ interface CompactSectionProps {
   tone?: 'default' | 'danger';
   /** A collection of records rather than preferences keeps its card on a flat page. */
   boxed?: boolean;
+  /** Marks the section as actively loading or refreshing for assistive technologies. */
+  ariaBusy?: boolean;
   children: ReactNode;
   className?: string;
 }
@@ -74,6 +76,7 @@ export function CompactSection({
   headerRightUnclipped = false,
   tone = 'default',
   boxed = false,
+  ariaBusy,
   children,
   className,
 }: CompactSectionProps) {
@@ -82,6 +85,7 @@ export function CompactSection({
   const lines = React.Children.toArray(children);
   return (
     <section
+      aria-busy={ariaBusy || undefined}
       {...stylex.props(
         surface.section,
         Boolean(title || headerRight) && surface.sectionTitled,

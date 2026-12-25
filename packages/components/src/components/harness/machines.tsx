@@ -55,12 +55,14 @@ export function deviceStatus(online: MachineOnlineStatus): DeviceStatus {
 }
 
 export function machineToDevice(machine: MachineViewMeta, online: MachineOnlineStatus): Device {
+  const trimmedName = typeof machine.name === 'string' ? machine.name.trim() : '';
   return {
     id: machine.id,
-    name: machine.name || machine.id,
+    name: trimmedName || machine.id,
+    unnamed: trimmedName.length === 0,
     kind: machineKind(machine),
     os: OS_LABELS[machine.os] ?? machine.os ?? '',
-    host: machine.name || machine.id,
+    host: trimmedName || machine.id,
     version: machine.cliVersion || '',
     status: deviceStatus(online),
   };

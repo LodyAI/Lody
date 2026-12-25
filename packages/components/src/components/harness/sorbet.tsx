@@ -463,12 +463,15 @@ export function useSorbetPlugins() {
  */
 function mirroredStore(
   mirror: MachineFlockSorbetStore
-): (Pick<SorbetState, 'credentials' | 'customs' | 'models'> & { mirroredAt: number }) | null {
+):
+  | (Pick<SorbetState, 'credentials' | 'customs' | 'models'> & { mirroredAt: number | null })
+  | null {
   if (!mirror.credentials) return null;
   const credentials = mirror.credentials;
   const stamps = [credentials, mirror.providers, mirror.models]
     .filter((row) => row !== undefined)
-    .map((row) => row.mirroredAt);
+    .map((row) => row.mirroredAt)
+    .filter((stamp): stamp is number => typeof stamp === 'number' && Number.isFinite(stamp));
   return {
     credentials: credentialRows(credentials.credentials),
     customs: (mirror.providers?.providers ?? []).map((provider) => ({
@@ -484,12 +487,13 @@ function mirroredStore(
       modelId: model.modelId,
       displayName: model.displayName,
     })),
-    mirroredAt: Math.min(...stamps),
+    mirroredAt: stamps.length > 0 ? Math.min(...stamps) : null,
   };
 }
 
 /** How old a machine's mirrored read is, in the page's own words. */
 export function formatMirrorAge(mirroredAt: number, nowMs = Date.now()): string {
+  if (!Number.isFinite(mirroredAt)) return '';
   const elapsedMs = Math.max(0, nowMs - mirroredAt);
   if (elapsedMs < 60_000) return 'just now';
   const minutes = Math.floor(elapsedMs / 60_000);

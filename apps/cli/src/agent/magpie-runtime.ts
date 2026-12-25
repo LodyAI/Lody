@@ -126,7 +126,14 @@ export function buildMagpiePiCatalog(gateway: string, models: readonly MagpieMod
 
 // JSON string escaping is also valid for TOML basic strings. Catalog text is
 // always quoted, including table keys, so model IDs cannot inject configuration.
-const quoted = (value: string) => JSON.stringify(value).replace(/\u007f/g, '\\u007f');
+// Replace lone UTF-16 surrogates with U+FFFD before JSON.stringify so TOML never receives illegal \ud800..\udfff escapes.
+const toWellFormedUtf16 = (value: string): string =>
+  value.replace(
+    /[\uD800-\uDBFF](?![\uDC00-\uDFFF])|(?<![\uD800-\uDBFF])[\uDC00-\uDFFF]/g,
+    '\uFFFD'
+  );
+const quoted = (value: string) =>
+  JSON.stringify(toWellFormedUtf16(value)).replace(/\u007f/g, '\\u007f');
 const stringArray = (values: readonly string[]) => `[${values.map(quoted).join(', ')}]`;
 
 export function buildMagpieKimiConfig(gateway: string, models: readonly MagpieModel[]): string {

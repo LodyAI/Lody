@@ -23,8 +23,9 @@ export const settingsStyles = stylex.create({
   nav: {
     minWidth: 0,
     overflowX: 'auto',
-    scrollbarWidth: 'none',
-    '::-webkit-scrollbar': { display: 'none' },
+    overflowY: 'hidden',
+    scrollbarWidth: 'thin',
+    paddingBlockEnd: '2px',
   },
   tabs: {
     position: 'relative',
@@ -52,6 +53,8 @@ export const settingsStyles = stylex.create({
     transitionProperty: 'color',
     transitionDuration: '0.15s',
     whiteSpace: 'nowrap',
+    outline: { default: 'none', ':focus-visible': '2px solid transparent' },
+    boxShadow: { default: 'none', ':focus-visible': `inset 0 0 0 2px ${hx.accent}` },
     ':hover': { color: hx.ink },
   },
   navItemActive: { color: hx.ink },
@@ -137,15 +140,23 @@ export const settingsStyles = stylex.create({
     fontSize: '15px',
     fontWeight: 600,
     color: hx.ink,
-    backgroundColor: 'transparent',
-    outline: 'none',
+    backgroundColor: {
+      default: 'transparent',
+      ':hover': hx.hover,
+      ':focus-visible': hx.panel,
+    },
+    boxShadow: {
+      default: 'none',
+      ':focus-visible': `0 0 0 1px ${hx.accent}, 0 0 0 4px ${hx.accentSoft}`,
+    },
+    outline: { default: 'none', ':focus-visible': '2px solid transparent' },
     transitionProperty: 'box-shadow, background',
     transitionDuration: '0.15s',
-    ':hover': { backgroundColor: hx.hover },
-    ':focus': {
-      backgroundColor: hx.panel,
-      boxShadow: `0 0 0 1px ${hx.accent}, 0 0 0 4px ${hx.accentSoft}`,
-    },
+    minWidth: 0,
+    overflowWrap: 'anywhere',
+  },
+  deviceNameInput: {
+    fontSize: { default: '15px', '@media (max-width: 639px)': '16px' },
   },
   /** The name drawn as a button that enters rename mode. */
   deviceNameButton: {

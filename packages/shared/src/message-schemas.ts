@@ -64,6 +64,7 @@ import {
   SESSION_IMAGE_MAX_COUNT,
   SESSION_IMAGE_MAX_SIZE_BYTES,
   isSessionFileSourcePath,
+  isValidPiExtensionPath,
   type ACPSessionId,
   type SessionTurnInputConfig,
 } from './ai';
@@ -144,7 +145,17 @@ export const BuiltinRuntimeOverridesSchema = z
     devinPath: SharedOptionalStringSchema,
     piPath: SharedOptionalStringSchema,
     piExtensions: z
-      .array(z.string().trim().min(1).max(PI_EXTENSION_PATH_MAX_LENGTH))
+      .array(
+        z
+          .string()
+          .trim()
+          .min(1)
+          .max(PI_EXTENSION_PATH_MAX_LENGTH)
+          .refine(isValidPiExtensionPath, {
+            message:
+              'Pi extension path must be an absolute path or start with ~/ without NUL bytes or leading -',
+          })
+      )
       .max(PI_EXTENSIONS_MAX_SELECTIONS)
       .optional(),
     antigravitySkipPermissions: z.boolean().optional(),

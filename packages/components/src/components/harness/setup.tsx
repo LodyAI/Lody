@@ -250,7 +250,13 @@ export function Setup({ onSkip, onFinish }: SetupProps = {}) {
                     <Review
                       onEdit={go}
                       onChecked={() => setReviewRevealed(true)}
-                      deviceName={device?.name}
+                      deviceName={
+                        device
+                          ? !device.name.trim() || device.unnamed
+                            ? t('harness.devices.unnamed', 'Unnamed device')
+                            : device.name
+                          : undefined
+                      }
                     />
                   ) : null}
                 </motion.div>
@@ -483,8 +489,10 @@ function Review({
       sorbet.customs.map((custom) => custom.id)
     )
       .filter((p) => sorbet.credentials[p.id])
-      .map((p) => p.name),
-    ...sorbet.customs.filter((c) => sorbet.credentials[c.id]).map((c) => c.name),
+      .map((p) => p.name.trim() || t('lodyAgentConnections.unnamedProvider', 'Unnamed provider')),
+    ...sorbet.customs
+      .filter((c) => sorbet.credentials[c.id])
+      .map((c) => c.name.trim() || t('lodyAgentConnections.unnamedEndpoint', 'Unnamed endpoint')),
   ];
   const providersValue = providers.length
     ? providers.join(', ')
@@ -555,7 +563,9 @@ function Review({
             {...stylex.props(panel.summaryRow, index > 0 && panel.summaryRowRuled)}
           >
             <dt {...stylex.props(panel.summaryTerm)}>{row.label}</dt>
-            <dd {...stylex.props(panel.summaryValue)}>{row.value}</dd>
+            <dd {...stylex.props(panel.summaryValue)}>
+              <bdi dir="auto">{row.value}</bdi>
+            </dd>
             <button type="button" {...stylex.props(parts.link)} onClick={() => onEdit(row.step)}>
               {t('common.edit', 'Edit')}
             </button>
