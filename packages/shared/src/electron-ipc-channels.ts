@@ -80,6 +80,7 @@ export type IpcSendMap = {
   'app.windowReady': null;
   'app.windowContentReady': ElectronWindowTarget;
   'app.preparedWindowState': PreparedWindowTarget & { ready: boolean };
+  'app.editableHistory': { active: boolean; canUndo: boolean; canRedo: boolean };
 };
 
 export const IPC_PUSH_CHANNELS = {
@@ -130,6 +131,7 @@ export const IPC_SEND_CHANNELS = {
   appWindowReady: 'app.windowReady',
   appWindowContentReady: 'app.windowContentReady',
   appPreparedWindowState: 'app.preparedWindowState',
+  appEditableHistory: 'app.editableHistory',
 } as const satisfies { [K: string]: keyof IpcSendMap };
 
 /**

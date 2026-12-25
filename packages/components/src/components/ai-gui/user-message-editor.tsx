@@ -1,6 +1,10 @@
 import { useCallback, useLayoutEffect, useRef, useState } from 'react';
 import { Dialog } from '@/ui/dialog';
-import type { PastedTextDraft } from '@/lib/pasted-text-draft';
+import {
+  readPastedTextMentionMeta,
+  toPastedTextMentionMeta,
+  type PastedTextDraft,
+} from '@/lib/pasted-text-draft';
 import { useTranslation } from 'react-i18next';
 import * as stylex from '@stylexjs/stylex';
 import { Spinner } from '@lody/ui/spinner';
@@ -152,8 +156,6 @@ function UserMessageEditorContent({
   // Live ranges the before-send rewrite needs; they only leave the component
   // on save, alongside the text they were measured against.
   const mentionRangesRef = useRef<MentionRange[]>([]);
-  const archive = useRef(new Map<string, PastedTextDraft>());
-  for (const draft of quoteDrafts) archive.current.set(draft.id, draft);
   const [preview, setPreview] = useState<PastedTextDraft | null>(null);
   const canSave = value.trim().length > 0 && !isSaving;
   const { expand: expandMentions } = useMentionPromptExpansion({
@@ -253,8 +255,12 @@ function UserMessageEditorContent({
               inlineAttachmentsPolicy.chipDetail
             );
           }
+          const meta = readPastedTextMentionMeta(range.meta);
+          const isQuote =
+            meta?.kind === 'message_quote' ||
+            quoteDrafts.some((draft) => draft.id === range.value);
           return getComposerMentionChip(
-            archive.current.has(range.value) ? { ...range, kind: 'message_quote' } : range,
+            isQuote ? { ...range, kind: 'message_quote' } : range,
             text
           );
         }}
@@ -263,19 +269,46 @@ function UserMessageEditorContent({
           end: draft.end,
           value: draft.id,
           kind: 'pasted_text',
+          meta: toPastedTextMentionMeta(draft),
         }))}
-        atomicUndoHistory={archive.current.size > 0}
         onExternalMentionsChange={(ranges) =>
           onQuoteDraftsChange?.(
             ranges.flatMap((range) => {
-              const draft = archive.current.get(range.value);
+              const meta = readPastedTextMentionMeta(range.meta);
+              if (meta) {
+                return [
+                  {
+                    id: range.value,
+                    text: meta.text,
+                    displayText: meta.displayText,
+                    start: range.start,
+                    end: range.end,
+                    ...(meta.kind ? { kind: meta.kind } : {}),
+                  } satisfies PastedTextDraft,
+                ];
+              }
+              const draft = quoteDrafts.find((item) => item.id === range.value);
               return draft ? [{ ...draft, start: range.start, end: range.end }] : [];
             })
           )
         }
         onMentionClick={(range) => {
-          const draft = archive.current.get(range.value);
-          if (draft) setPreview(draft);
+          const draft = quoteDrafts.find((item) => item.id === range.value);
+          if (draft) {
+            setPreview(draft);
+            return;
+          }
+          const meta = readPastedTextMentionMeta(range.meta);
+          if (meta) {
+            setPreview({
+              id: range.value,
+              text: meta.text,
+              displayText: meta.displayText,
+              start: range.start,
+              end: range.end,
+              ...(meta.kind ? { kind: meta.kind } : {}),
+            });
+          }
         }}
         onKeyDown={(event) => {
           if (isImeComposingKeyboardEvent(event)) return;

@@ -180,7 +180,6 @@ export function useMentionHydration(
     if (!hydrated || hydrated.mentions.length === 0) return;
 
     hydratedRef.current = true;
-    context.onMentionsChange((prev) => mergeHydratedMentions(prev, hydrated.mentions));
-    context.onValueChange((prev) => Array.from(new Set([...(prev ?? []), ...hydrated.values])));
+    context.onHydrateMentions(initialText, hydrated.mentions, hydrated.values);
   }, [context, enabled, hydrate, text]);
 }

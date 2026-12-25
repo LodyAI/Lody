@@ -8706,6 +8706,7 @@ function WorkspaceChatLanding({
                   onPastedTextDraftsChange={submitting ? undefined : setPastedTextDrafts}
                   onMentionRangesChange={handleMentionRangesChange}
                   persistedMentions={persistedMentionRanges}
+                  draftKey={chatLandingDraftKey}
                   imageItems={submitting ? [] : imageItems}
                   attachmentAddDisabled={submitting || (!canAddMoreImages && !canAddMoreFiles)}
                   onAttachmentAddClick={handleOpenAttachmentPicker}
@@ -9330,6 +9331,7 @@ function WorkspaceChatLanding({
             onPastedTextDraftsChange={setPastedTextDrafts}
             onMentionRangesChange={handleMentionRangesChange}
             persistedMentions={persistedMentionRanges}
+            draftKey={chatLandingDraftKey}
             imageItems={imageItems}
             attachmentAddDisabled={submitting || (!canAddMoreImages && !canAddMoreFiles)}
             onAttachmentAddClick={handleOpenAttachmentPicker}

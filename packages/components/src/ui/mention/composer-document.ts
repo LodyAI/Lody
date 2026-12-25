@@ -12,13 +12,23 @@ import {
   $isRangeSelection,
   $isTextNode,
   $setSelection,
+  CLEAR_HISTORY_COMMAND,
+  HISTORY_MERGE_TAG,
+  HISTORY_PUSH_TAG,
+  SKIP_DOM_SELECTION_TAG,
   type ElementNode,
   type LexicalEditor,
   type LexicalNode,
   type PointType,
   type TextNode,
 } from 'lexical';
+import type { HistoryState } from '@lexical/history';
 import { dropOverlappingRanges } from '@lody/shared';
+import {
+  applyMentionSplice,
+  areMentionsEqual,
+  resolveMentionInsertPrefix,
+} from './mention-input-core';
 import {
   $createMentionNode,
   $isMentionNode,
@@ -29,11 +39,25 @@ import {
 /**
  * The one boundary between the composer's string model (text plus UTF-16,
  * half-open mention ranges) and its Lexical document: a single paragraph of
- * text, line breaks and mention nodes. Every offset the composer computes goes
- * through these functions, so the string and the document cannot disagree.
+ * text, line breaks and mention nodes. Every offset and programmatic edit the
+ * composer computes goes through these functions, so the string, ranges,
+ * selection and `@lexical/history` cannot disagree.
+ *
+ * Invariants owned here:
+ * - `@lexical/history` (bounded by `COMPOSER_HISTORY_MAX_DEPTH`) is the single
+ *   undo/redo owner for every composer edit.
+ * - `reset` is the ONLY transaction that clears history, and it immediately
+ *   re-anchors `history.current` to the newly written `EditorState` so the
+ *   next user edit is always undoable.
+ * - `hydrate-mentions` never clears history, aborts while composing or when
+ *   `expectedText` no longer matches, and merges into `history.current`.
  */
 
+export const COMPOSER_HISTORY_MAX_DEPTH = 100;
+
 export type ComposerMentionRange = MentionNodeRange;
+
+export type ComposerMentionSpec = Omit<ComposerMentionRange, 'start' | 'end'>;
 
 export type ComposerValue<M extends ComposerMentionRange = ComposerMentionRange> = {
   text: string;
@@ -41,6 +65,51 @@ export type ComposerValue<M extends ComposerMentionRange = ComposerMentionRange>
 };
 
 export type SelectionOffsets = { start: number; end: number };
+
+export type ComposerSpliceEdit = {
+  /** Start of replaced span; defaults to end of the live text. */
+  readonly replaceStart?: number;
+  /** End of replaced span; defaults to `replaceStart` (pure insert). */
+  readonly replaceEnd?: number;
+  /** Insert a leading space unless preceded by whitespace or at start of text. */
+  readonly separate?: boolean;
+  readonly prefix?: string;
+  readonly text: string;
+  readonly suffix?: string;
+  /** Committed chip covering `text` (excluding `prefix`/`suffix`). */
+  readonly commitMention?: ComposerMentionSpec;
+  /** Ranges relative to `text`, committed without an enclosing mention. */
+  readonly mentions?: readonly ComposerMentionRange[];
+};
+
+export type ComposerTransaction =
+  | ({
+      readonly kind: 'splice';
+      readonly history: 'push' | 'merge';
+    } & ComposerSpliceEdit)
+  | {
+      readonly kind: 'batch-splice';
+      readonly splices: readonly ComposerSpliceEdit[];
+      readonly history: 'push';
+    }
+  | {
+      readonly kind: 'reset';
+      readonly text: string;
+      readonly mentions: readonly ComposerMentionRange[];
+      readonly selection?: SelectionOffsets;
+    }
+  | {
+      readonly kind: 'hydrate-mentions';
+      readonly expectedText: string;
+      readonly mentions: readonly ComposerMentionRange[];
+    };
+
+export type ComposerTransactionOptions = {
+  /** Tag attached only to `reset` updates so update listeners can skip echo publishing. */
+  readonly syncTag?: string;
+  /** When false, attaches `SKIP_DOM_SELECTION_TAG` so background updates do not steal focus. */
+  readonly focusDomSelection?: boolean;
+};
 
 const isOffset = (value: unknown): value is number =>
   typeof value === 'number' && Number.isInteger(value) && value >= 0;
@@ -344,4 +413,157 @@ export function $domPointToOffset(
     return offset;
   }
   return null;
+}
+
+/**
+ * Ensure `@lexical/history` holds the current `EditorState` as its baseline.
+ * Without an anchored `current`, `@lexical/history`'s `getUndoEntry` returns
+ * `null` and drops the very next edit's pre-state, making the first edit
+ * impossible to undo.
+ */
+export function anchorComposerHistory(editor: LexicalEditor, history: HistoryState): void {
+  if (history.current === null) {
+    history.current = { editor, editorState: editor.getEditorState() };
+  }
+}
+
+/** Clear undo/redo stacks and anchor the current state as the new undo base. */
+export function resetComposerHistory(editor: LexicalEditor, history: HistoryState): void {
+  editor.dispatchCommand(CLEAR_HISTORY_COMMAND, undefined);
+  history.current = { editor, editorState: editor.getEditorState() };
+}
+
+function mergeHydratedComposerMentions<M extends ComposerMentionRange>(
+  text: string,
+  existing: readonly M[],
+  incoming: readonly M[]
+): M[] {
+  const validIncoming = sanitizeComposerMentions(text, incoming);
+  if (validIncoming.length === 0) return [...existing];
+  const kept = [...existing];
+  const overlapsExisting = (start: number, end: number) =>
+    kept.some((range) => start < range.end && end > range.start);
+  for (const mention of validIncoming) {
+    if (overlapsExisting(mention.start, mention.end)) continue;
+    kept.push(mention);
+  }
+  return kept.sort((a, b) => a.start - b.start);
+}
+
+function applySpliceEdits(
+  initial: ComposerValue,
+  edits: readonly ComposerSpliceEdit[]
+): { value: string; mentions: ComposerMentionRange[]; caret: number } {
+  let result = {
+    value: initial.text,
+    mentions: initial.mentions,
+    caret: initial.text.length,
+  };
+  for (const edit of edits) {
+    const replaceStart = Math.max(
+      0,
+      Math.min(result.value.length, edit.replaceStart ?? result.value.length)
+    );
+    const replaceEnd = Math.max(
+      replaceStart,
+      Math.min(result.value.length, edit.replaceEnd ?? replaceStart)
+    );
+    const separator = resolveMentionInsertPrefix(result.value, replaceStart, edit.separate);
+    const prefix = `${separator}${edit.prefix ?? ''}`;
+    result = applyMentionSplice(result.value, result.mentions, {
+      replaceStart,
+      replaceEnd,
+      prefix,
+      text: edit.text,
+      suffix: edit.suffix,
+      value: edit.commitMention?.value ?? '',
+      kind: edit.commitMention?.kind,
+      meta: edit.commitMention?.meta,
+      commitRange: Boolean(edit.commitMention),
+      mentions: edit.mentions,
+    });
+  }
+  return result;
+}
+
+/**
+ * Execute one typed composer transaction against Lexical and its single
+ * `HistoryState`. Returns `true` when the editor state was updated.
+ */
+export function applyComposerTransaction(
+  editor: LexicalEditor,
+  history: HistoryState,
+  tx: ComposerTransaction,
+  options: ComposerTransactionOptions = {}
+): boolean {
+  const selectionTags = options.focusDomSelection ? [] : [SKIP_DOM_SELECTION_TAG];
+
+  switch (tx.kind) {
+    case 'reset': {
+      const sanitized = sanitizeComposerMentions(tx.text, tx.mentions);
+      const end = tx.text.length;
+      const selection = tx.selection ?? { start: end, end };
+      editor.update(
+        () => {
+          $writeComposerValue(tx.text, sanitized);
+          $setSelectionOffsets(Math.min(selection.start, end), Math.min(selection.end, end));
+        },
+        {
+          discrete: true,
+          tag: [...(options.syncTag ? [options.syncTag] : []), ...selectionTags],
+        }
+      );
+      resetComposerHistory(editor, history);
+      return true;
+    }
+
+    case 'hydrate-mentions': {
+      if (editor.isComposing()) return false;
+      const current = editor.getEditorState().read(() => ({
+        doc: $readComposerValue(),
+        selection: $readSelectionOffsets(),
+      }));
+      if (current.doc.text !== tx.expectedText) return false;
+      const merged = mergeHydratedComposerMentions(
+        current.doc.text,
+        current.doc.mentions,
+        tx.mentions
+      );
+      if (areMentionsEqual(current.doc.mentions, merged)) return false;
+      anchorComposerHistory(editor, history);
+      editor.update(
+        () => {
+          $writeComposerValue(current.doc.text, merged);
+          if (current.selection) {
+            $setSelectionOffsets(current.selection.start, current.selection.end);
+          }
+        },
+        {
+          discrete: true,
+          tag: [HISTORY_MERGE_TAG, ...selectionTags],
+        }
+      );
+      return true;
+    }
+
+    case 'splice':
+    case 'batch-splice': {
+      const edits = tx.kind === 'splice' ? [tx] : tx.splices;
+      if (edits.length === 0) return false;
+      const current = editor.getEditorState().read(() => $readComposerValue());
+      const next = applySpliceEdits(current, edits);
+      anchorComposerHistory(editor, history);
+      editor.update(
+        () => {
+          $writeComposerValue(next.value, next.mentions);
+          $setSelectionOffsets(next.caret, next.caret);
+        },
+        {
+          discrete: true,
+          tag: [tx.history === 'merge' ? HISTORY_MERGE_TAG : HISTORY_PUSH_TAG, ...selectionTags],
+        }
+      );
+      return true;
+    }
+  }
 }

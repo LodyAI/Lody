@@ -6,7 +6,8 @@ import { registerPlainText } from '@lexical/plain-text';
 import { mergeRegister } from '@lexical/utils';
 import {
   BEFORE_INPUT_COMMAND,
-  CLEAR_HISTORY_COMMAND,
+  CAN_REDO_COMMAND,
+  CAN_UNDO_COMMAND,
   COMMAND_PRIORITY_CRITICAL,
   COPY_COMMAND,
   CUT_COMMAND,
@@ -25,6 +26,10 @@ import * as React from 'react';
 import { createPortal } from 'react-dom';
 import * as stylex from '@stylexjs/stylex';
 import { getPlatform } from '@/lib/commands/platform';
+import {
+  notifyEditableHistoryChange,
+  registerEditableHistoryOwner,
+} from '@/lib/editable-history-registry';
 import { isImeComposingKeyboardEvent } from '@/lib/ime';
 import {
   $domPointToOffset,
@@ -35,7 +40,11 @@ import {
   $readSelectionOffsets,
   $setSelectionOffsets,
   $writeComposerValue,
+  anchorComposerHistory,
+  applyComposerTransaction,
+  COMPOSER_HISTORY_MAX_DEPTH,
   sanitizeComposerMentions,
+  type ComposerTransaction,
 } from './composer-document';
 import {
   type ComposerController,
@@ -50,7 +59,6 @@ import {
   findAdjacentMentionForHorizontalNavigation,
   findMentionBeforeCursorForDeletion,
   getMentionValuesFromMentions,
-  removeMentionText,
 } from './mention-input-core';
 import { type MentionDecoration, MentionDecoratorNode } from './mention-node';
 import { findTriggerCandidates, isMentionNavigationPrefix } from './mention-trigger';
@@ -67,12 +75,6 @@ const inputStyles = stylex.create({
 });
 
 type InputElement = ComposerEditorElement;
-
-type PendingSelection = {
-  start: number;
-  end: number;
-  expectedValue?: string;
-};
 
 type VirtualAnchorSnapshot = {
   element: InputElement;
@@ -425,7 +427,9 @@ const MentionInput = React.forwardRef<InputElement, MentionInputProps>((props, f
   const documentRef = React.useRef<ComposerDocument>(EMPTY_DOCUMENT);
   const pointerDownRef = React.useRef<{ x: number; y: number; anchor: number } | null>(null);
   const selectionRef = React.useRef<ComposerSelection | null>(null);
-  const pendingSelectionRef = React.useRef<PendingSelection | null>(null);
+  const suppressMenuUpdateRef = React.useRef(false);
+  const canUndoRef = React.useRef(false);
+  const canRedoRef = React.useRef(false);
   const virtualAnchorSnapshotRef = React.useRef<VirtualAnchorSnapshot | null>(null);
   const ownerValueRef = React.useRef('');
   ownerValueRef.current = valueProp ?? context.inputValue ?? '';
@@ -648,7 +652,9 @@ const MentionInput = React.forwardRef<InputElement, MentionInputProps>((props, f
         ctx.onValueChange(nextMentionValues);
       }
       ctx.onInputValueChange?.(document.text);
-      onMentionUpdate(document.text, caret);
+      if (!suppressMenuUpdateRef.current) {
+        onMentionUpdate(document.text, caret);
+      }
     },
     [onMentionUpdate]
   );
@@ -661,20 +667,25 @@ const MentionInput = React.forwardRef<InputElement, MentionInputProps>((props, f
     });
   }, []);
 
-  const applyInputValue = React.useCallback(
-    (nextValue: string, selectionStart: number, options?: { mentionsToRemove?: Mention[] }) => {
-      const ctx = contextRef.current;
-      if (options?.mentionsToRemove?.length) {
-        ctx.onMentionsRemove(options.mentionsToRemove);
+  /**
+   * Single gateway for all programmatic composer edits (mention commits, chip
+   * deletion, hydration, external resets). Runs inside Lexical so text,
+   * mention nodes, selection, and `@lexical/history` move atomically.
+   */
+  const dispatchTransaction = React.useCallback(
+    (tx: ComposerTransaction, options?: { suppressMenuUpdate?: boolean }) => {
+      const prevSuppress = suppressMenuUpdateRef.current;
+      if (options?.suppressMenuUpdate) suppressMenuUpdateRef.current = true;
+      try {
+        return applyComposerTransaction(editor, history, tx, {
+          syncTag: SYNC_TAG,
+          focusDomSelection: isFocused(),
+        });
+      } finally {
+        suppressMenuUpdateRef.current = prevSuppress;
       }
-      ctx.onInputValueChange?.(nextValue);
-      pendingSelectionRef.current = {
-        start: selectionStart,
-        end: selectionStart,
-        expectedValue: nextValue,
-      };
     },
-    []
+    [editor, history, isFocused]
   );
 
   /** Backward deletion reaching a chip from Lexical (mobile `beforeinput`). */
@@ -692,12 +703,15 @@ const MentionInput = React.forwardRef<InputElement, MentionInputProps>((props, f
       );
       if (!mention) return false;
       const includeTrailingSpace = isBackward && value[mention.end] === ' ';
-      applyInputValue(removeMentionText(value, mention, includeTrailingSpace), mention.start, {
-        mentionsToRemove: [mention],
+      return dispatchTransaction({
+        kind: 'splice',
+        replaceStart: mention.start,
+        replaceEnd: mention.end + (includeTrailingSpace ? 1 : 0),
+        text: '',
+        history: 'push',
       });
-      return true;
     },
-    [applyInputValue, readSelection]
+    [dispatchTransaction, readSelection]
   );
 
   const controller = React.useMemo<ComposerController | null>(
@@ -776,7 +790,34 @@ const MentionInput = React.forwardRef<InputElement, MentionInputProps>((props, f
       editor.registerEditableListener(syncEditable),
       registerPlainText(editor),
       editor.registerNodeTransform(MentionDecoratorNode, $ensureMentionCaretTarget),
-      registerHistory(editor, history, 300),
+      registerHistory(editor, history, 300, Date.now, undefined, COMPOSER_HISTORY_MAX_DEPTH),
+      editor.registerCommand(
+        CAN_UNDO_COMMAND,
+        (canUndo) => {
+          canUndoRef.current = canUndo;
+          notifyEditableHistoryChange();
+          return false;
+        },
+        COMMAND_PRIORITY_CRITICAL
+      ),
+      editor.registerCommand(
+        CAN_REDO_COMMAND,
+        (canRedo) => {
+          canRedoRef.current = canRedo;
+          notifyEditableHistoryChange();
+          return false;
+        },
+        COMMAND_PRIORITY_CRITICAL
+      ),
+      registerEditableHistoryOwner({
+        element,
+        canUndo: () => canUndoRef.current,
+        canRedo: () => canRedoRef.current,
+        isComposing: isComposingNow,
+        undo: () => editor.dispatchCommand(UNDO_COMMAND, undefined),
+        redo: () => editor.dispatchCommand(REDO_COMMAND, undefined),
+      }),
+      contextRef.current.registerTransactionDispatcher(dispatchTransaction),
       editor.registerCommand(
         KEY_DOWN_COMMAND,
         (event) => {
@@ -831,16 +872,6 @@ const MentionInput = React.forwardRef<InputElement, MentionInputProps>((props, f
         COMMAND_PRIORITY_CRITICAL
       ),
       editor.registerCommand(
-        UNDO_COMMAND,
-        () => contextRef.current.onHistoryMove(-1),
-        COMMAND_PRIORITY_CRITICAL
-      ),
-      editor.registerCommand(
-        REDO_COMMAND,
-        () => contextRef.current.onHistoryMove(1),
-        COMMAND_PRIORITY_CRITICAL
-      ),
-      editor.registerCommand(
         DELETE_CHARACTER_COMMAND,
         (isBackward) => deleteMentionCharacter(isBackward),
         COMMAND_PRIORITY_CRITICAL
@@ -881,6 +912,9 @@ const MentionInput = React.forwardRef<InputElement, MentionInputProps>((props, f
       }),
       registerComposerController(element, controller)
     );
+    // `mountRoot` wrote the initial document before `registerHistory` attached;
+    // anchor `history.current` now so the very first edit has a baseline to undo to.
+    anchorComposerHistory(editor, history);
     // The first content was written before this listener existed.
     editor.getEditorState().read(() => {
       const document = $readComposerValue<Mention>();
@@ -897,9 +931,11 @@ const MentionInput = React.forwardRef<InputElement, MentionInputProps>((props, f
   }, [
     controller,
     deleteMentionCharacter,
+    dispatchTransaction,
     editor,
     element,
     history,
+    isComposingNow,
     isPublished,
     mountRoot,
     onMentionUpdate,
@@ -917,62 +953,35 @@ const MentionInput = React.forwardRef<InputElement, MentionInputProps>((props, f
   }, [element]);
 
   const ownerValue = valueProp ?? context.inputValue;
-  const pendingSelectionFromRoot = context.pendingSelection;
-  const onPendingSelectionFromRootChange = context.onPendingSelectionChange;
 
-  // Copy the owner's value into the editor whenever it differs from what the
-  // editor holds, then restore the caret the owner asked for.
+  // Copy an external owner reset (clearing a sent draft, switching/restoring
+  // drafts) into the editor whenever it differs from what the editor holds.
+  // Programmatic user edits go through `dispatchTransaction` instead so they
+  // stay in `@lexical/history` rather than triggering a reset here.
   React.useLayoutEffect(() => {
     if (!element) return;
-    if (pendingSelectionFromRoot) {
-      pendingSelectionRef.current = pendingSelectionFromRoot;
-      onPendingSelectionFromRootChange(null);
-    }
     if (isComposingNow()) return;
 
     const incoming: ComposerDocument = {
       text: ownerValue ?? '',
       mentions: sanitizeComposerMentions(ownerValue ?? '', context.mentions),
     };
-    const pending = pendingSelectionRef.current;
-    const pendingApplies =
-      !!pending && (pending.expectedValue === undefined || pending.expectedValue === incoming.text);
     const isInitial = documentRef.current === EMPTY_DOCUMENT;
 
     if (!isSameDocument(documentRef.current, incoming) || isInitial) {
-      const focusedNow = isFocused();
-      // As when a textarea's value is assigned, a new value puts the caret at
-      // its end unless the primitive asked for a particular caret.
-      const end = incoming.text.length;
-      const keep = pendingApplies ? pending! : { start: end, end };
-      editor.update(
-        () => {
-          $writeComposerValue(incoming.text, incoming.mentions);
-          $setSelectionOffsets(Math.min(keep.start, end), Math.min(keep.end, end));
+      applyComposerTransaction(
+        editor,
+        history,
+        {
+          kind: 'reset',
+          text: incoming.text,
+          mentions: incoming.mentions,
         },
         {
-          discrete: true,
-          tag: [
-            SYNC_TAG,
-            ...(isInitial ? [HISTORY_MERGE_TAG] : []),
-            ...(focusedNow ? [] : [SKIP_DOM_SELECTION_TAG]),
-          ],
+          syncTag: SYNC_TAG,
+          focusDomSelection: isFocused(),
         }
       );
-      // Assigning a textarea's value drops its native undo history; an owner's
-      // write (clearing a sent draft, a committed chip) is not undoable here either.
-      // Clearing also forgets the current state, so the written value becomes the
-      // base the next edit undoes to; without it that edit could not be undone.
-      editor.dispatchCommand(CLEAR_HISTORY_COMMAND, undefined);
-      history.current = { editor, editorState: editor.getEditorState() };
-      if (pendingApplies) pendingSelectionRef.current = null;
-      return;
-    }
-
-    if (pending && pendingApplies) {
-      pendingSelectionRef.current = null;
-      const max = incoming.text.length;
-      writeSelection(Math.min(pending.start, max), Math.min(pending.end, max));
     }
   });
 
@@ -993,15 +1002,6 @@ const MentionInput = React.forwardRef<InputElement, MentionInputProps>((props, f
     (event: React.KeyboardEvent<InputElement>) => {
       const ctx = contextRef.current;
       if (isImeComposingKeyboardEvent(event)) {
-        return;
-      }
-
-      if ((event.metaKey || event.ctrlKey) && !event.altKey && event.key.toLowerCase() === 'z') {
-        if (ctx.onHistoryMove(event.shiftKey ? 1 : -1)) event.preventDefault();
-        return;
-      }
-      if (event.ctrlKey && !event.altKey && event.key.toLowerCase() === 'y') {
-        if (ctx.onHistoryMove(1)) event.preventDefault();
         return;
       }
 
@@ -1067,8 +1067,12 @@ const MentionInput = React.forwardRef<InputElement, MentionInputProps>((props, f
         );
         if (next) {
           event.preventDefault();
-          applyInputValue(removeMentionText(value, next, false), next.start, {
-            mentionsToRemove: [next],
+          dispatchTransaction({
+            kind: 'splice',
+            replaceStart: next.start,
+            replaceEnd: next.end,
+            text: '',
+            history: 'push',
           });
           return;
         }
@@ -1088,29 +1092,29 @@ const MentionInput = React.forwardRef<InputElement, MentionInputProps>((props, f
           const isCursorInsideMention =
             cursorPosition > mentionBeforeCursor.start && cursorPosition <= mentionBeforeCursor.end;
 
-          if (isCursorInsideMention || isCtrlOrCmd) {
+          if (hasTrailingSpace && cursorPosition === mentionBeforeCursor.end + 1 && !isCtrlOrCmd) {
             event.preventDefault();
-            const newValue = removeMentionText(value, mentionBeforeCursor, hasTrailingSpace);
-            applyInputValue(newValue, mentionBeforeCursor.start, {
-              mentionsToRemove: [mentionBeforeCursor],
+            dispatchTransaction({
+              kind: 'splice',
+              replaceStart: mentionBeforeCursor.end,
+              replaceEnd: mentionBeforeCursor.end + 1,
+              text: '',
+              history: 'push',
             });
             return;
           }
 
-          if (hasTrailingSpace && cursorPosition === mentionBeforeCursor.end + 1 && !isCtrlOrCmd) {
+          if (isCursorInsideMention || isCtrlOrCmd || cursorPosition === mentionBeforeCursor.end) {
             event.preventDefault();
-            const newValue =
-              value.slice(0, mentionBeforeCursor.end) + value.slice(mentionBeforeCursor.end + 1);
-            applyInputValue(newValue, mentionBeforeCursor.end);
+            dispatchTransaction({
+              kind: 'splice',
+              replaceStart: mentionBeforeCursor.start,
+              replaceEnd: mentionBeforeCursor.end + (hasTrailingSpace ? 1 : 0),
+              text: '',
+              history: 'push',
+            });
             return;
           }
-
-          event.preventDefault();
-          const newValue = removeMentionText(value, mentionBeforeCursor, hasTrailingSpace);
-          applyInputValue(newValue, mentionBeforeCursor.start, {
-            mentionsToRemove: [mentionBeforeCursor],
-          });
-          return;
         }
       }
 
@@ -1304,7 +1308,7 @@ const MentionInput = React.forwardRef<InputElement, MentionInputProps>((props, f
         }
       }
     },
-    [applyInputValue, readSelection, writeSelection]
+    [dispatchTransaction, readSelection, writeSelection]
   );
 
   // Native, not React: chips render through portals, and React routes a

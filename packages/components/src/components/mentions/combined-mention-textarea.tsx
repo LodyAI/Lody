@@ -45,7 +45,7 @@ import {
 import { applyAgentRoleEmojiChip } from '@/components/mentions/mention-chips';
 import {
   buildAttachmentMentionInsertRequests,
-  removeAttachmentMentionsFromDraft,
+  getAttachmentMentionRemovalSpans,
   type ComposerAttachmentMentionItem,
 } from '@/components/mentions/mention-attachment-source';
 import { toPathMentionInsertion, type PathMentionInsertion } from '@/lib/dropped-local-path';
@@ -696,9 +696,25 @@ export type CombinedMentionTextareaHandle = {
     text: string;
     id: string;
     at: number;
+    replaceEnd?: number;
+    /** Plain text written right before the atom in the same transaction. */
+    prefix?: string;
     /** Plain text written right after the atom in the same transaction. */
     suffix?: string;
+    /** Immutable opaque payload retained on the Lexical node across undo/redo. */
+    meta?: unknown;
+    /** Whether to focus the input after inserting. @default true */
+    focus?: boolean;
+    /** History grouping for this edit. @default 'push' */
+    history?: 'push' | 'merge';
   }) => boolean;
+  /** Replace `[start, end)` with plain text inside the editor's single undo transaction. */
+  replaceRange: (
+    start: number,
+    end: number,
+    text: string,
+    options?: { history?: 'push' | 'merge'; focus?: boolean }
+  ) => boolean;
   /**
    * Append a session mention. Returns false when nothing was written: an
    * unknown/archived/own session, or one the draft already mentions.
@@ -782,10 +798,25 @@ function MentionActionsBridge({
   React.useImperativeHandle(
     actionsRef,
     () => ({
-      insertExternalMention: ({ text, id, at, suffix }) => {
+      insertExternalMention: ({ text, id, at, replaceEnd, prefix, suffix, meta, focus, history }) => {
         if (context.disabled || context.readonly || !text) return false;
-        onMentionInsert({ text, value: id, kind: 'pasted_text', at, suffix });
+        onMentionInsert({
+          text,
+          value: id,
+          kind: 'pasted_text',
+          at,
+          replaceEnd,
+          prefix,
+          suffix,
+          meta,
+          focus,
+          history,
+        });
         return true;
+      },
+      replaceRange: (start, end, text, options) => {
+        if (context.disabled || context.readonly) return false;
+        return context.onReplaceRange(start, end, text, options);
       },
       insertSessionMention: (sessionId, options) => {
         // Session mentions being disabled IS an empty list, so the lookup is
@@ -824,14 +855,16 @@ function MentionActionsBridge({
       },
       removeAttachmentMentions: (attachmentId) => {
         if (context.disabled || context.readonly || !attachmentId) return false;
-        const result = removeAttachmentMentionsFromDraft({
+        const cuts = getAttachmentMentionRemovalSpans({
           text: context.inputValue,
           mentions,
           attachmentId,
         });
-        if (!result.changed) return false;
-        context.onMentionsChange(result.mentions);
-        context.onInputValueChange(result.text);
+        if (cuts.length === 0) return false;
+        // Apply descending cuts in one undo step (first pushes, rest merge).
+        cuts.forEach(({ start, end }, index) => {
+          context.onReplaceRange(start, end, '', { history: index === 0 ? 'push' : 'merge' });
+        });
         return true;
       },
       resetMentionsForDraftSwap: () => {
@@ -936,8 +969,6 @@ export interface CombinedMentionTextareaProps
   label?: string;
   resetOnEmpty?: boolean;
   externalMentions?: MentionRange[];
-  atomicUndoHistory?: boolean;
-  onAtomicHistoryRetainValues?: (values: ReadonlySet<string>) => void;
   onExternalMentionsChange?: (mentions: MentionRange[]) => void;
   onMentionClick?: (mention: MentionRange) => void;
   /** Renders matching ranges as icon chips instead of plain highlights. */
@@ -1013,8 +1044,6 @@ export const CombinedMentionTextarea = React.forwardRef<
       label = 'Message',
       resetOnEmpty = true,
       externalMentions = [],
-      atomicUndoHistory = false,
-      onAtomicHistoryRetainValues,
       onExternalMentionsChange,
       onMentionClick,
       getMentionChip,
@@ -1379,6 +1408,11 @@ export const CombinedMentionTextarea = React.forwardRef<
         }) ?? false,
       []
     );
+    const handleReplaceRange = React.useCallback(
+      (start: number, end: number, text: string) =>
+        internalActionsBridgeRef.current?.replaceRange(start, end, text) ?? false,
+      []
+    );
     const enableMentions =
       enableAtMentions ||
       enableCommandMentions ||
@@ -1453,8 +1487,6 @@ export const CombinedMentionTextarea = React.forwardRef<
         key={draftKey}
         disabled={props.disabled}
         readonly={props.readOnly}
-        undoHistory={atomicUndoHistory}
-        onHistoryRetainValues={onAtomicHistoryRetainValues}
         open={value !== '' && menuOpen}
         onOpenChange={setMenuOpen}
         triggers={triggers}
@@ -1586,6 +1618,7 @@ export const CombinedMentionTextarea = React.forwardRef<
             onInsertAgentRoleMention={handleInsertAgentRoleMention}
             onInsertCommandMention={handleInsertCommandMention}
             onInsertPreparedPrompt={handleInsertPreparedPrompt}
+            onReplaceRange={handleReplaceRange}
             disabled={props.disabled || props.readOnly}
           />
         ) : null}

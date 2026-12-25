@@ -33,6 +33,7 @@ import {
   recordSlashHubUsage,
 } from '@/lib/slash-hub-usage';
 import { toast } from '@/lib/toast';
+import { getTextDiff } from '@/ui/mention/mention-input-core';
 import {
   getComposerSelection,
   getComposerText,
@@ -541,6 +542,8 @@ export type DesktopSlashCommandHubProps = {
     replaceStart: number,
     replaceEnd: number
   ) => boolean;
+  /** Route plain text span rewrites through the editor's single undo transaction. */
+  onReplaceRange?: (start: number, end: number, text: string) => boolean;
   disabled?: boolean;
 };
 
@@ -745,6 +748,7 @@ export const DesktopSlashCommandHub = React.forwardRef<
     onInsertAgentRoleMention,
     onInsertCommandMention,
     onInsertPreparedPrompt,
+    onReplaceRange,
     disabled = false,
   },
   forwardedRef
@@ -862,11 +866,23 @@ export const DesktopSlashCommandHub = React.forwardRef<
 
   const applyRewrite = React.useCallback(
     (nextValue: string, nextCaret: number) => {
+      const currentText = promptElement ? getComposerText(promptElement) : promptValue;
+      const diff = getTextDiff(currentText, nextValue);
+      if (
+        diff &&
+        onReplaceRange?.(diff.start, diff.prevEnd, nextValue.slice(diff.start, diff.nextEnd))
+      ) {
+        setCaret(nextCaret);
+        if (nextCaret !== diff.nextEnd) {
+          pendingCaretRef.current = { value: nextValue, position: nextCaret };
+        }
+        return;
+      }
       pendingCaretRef.current = { value: nextValue, position: nextCaret };
       setCaret(nextCaret);
       onPromptChange(nextValue);
     },
-    [onPromptChange]
+    [onPromptChange, onReplaceRange, promptElement, promptValue]
   );
 
   const enterScope = React.useCallback(

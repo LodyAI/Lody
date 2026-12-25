@@ -252,6 +252,7 @@ export interface ChatLandingViewProps {
   onPastedTextDraftsChange?: (drafts: PastedTextDraft[]) => void;
   onMentionRangesChange?: (ranges: MentionRange[]) => void;
   persistedMentions?: readonly PersistedMentionRange[];
+  draftKey?: string;
   /** Pending image drafts shown above the textarea */
   imageItems?: ChatComposerImageItem[];
   /** Whether the unified attachment picker should be disabled */
@@ -409,6 +410,7 @@ export function ChatLandingView({
   onPastedTextDraftsChange,
   onMentionRangesChange,
   persistedMentions,
+  draftKey,
   imageItems = [],
   attachmentAddDisabled = false,
   onAttachmentAddClick,
@@ -707,6 +709,7 @@ export function ChatLandingView({
         onMentionRangesChange={onMentionRangesChange}
         mentionActionsRef={mentionActionsRef}
         persistedMentions={persistedMentions}
+        draftKey={draftKey}
         imageItems={submissionPending ? [] : imageItems}
         attachmentAddDisabled={submissionPending || attachmentAddDisabled}
         onAttachmentAddClick={onAttachmentAddClick}

@@ -64,6 +64,9 @@ import {
   arePastedTextDraftsEqual,
   getPastedTextCharacterCount,
   getPastedTextLineCount,
+  normalizePastedTextDraft,
+  readPastedTextMentionMeta,
+  toPastedTextMentionMeta,
   updatePastedTextDraftContent,
   removePastedTextDraft,
   type PastedTextDraft,
@@ -1126,23 +1129,10 @@ export function ChatComposer({
         start: draft.start,
         end: draft.end,
         kind: 'pasted_text' as const,
+        meta: toPastedTextMentionMeta(draft),
       })),
     [pastedTextDrafts]
   );
-  // Range history can restore an atom after deletion. Retain its immutable
-  // payload alongside the editor's bounded history, never in the DOM label.
-  const pastedTextArchive = useRef({ key: draftKey, drafts: new Map<string, PastedTextDraft>() });
-  if (pastedTextArchive.current.key !== draftKey)
-    pastedTextArchive.current = { key: draftKey, drafts: new Map() };
-  for (const draft of pastedTextDrafts) pastedTextArchive.current.drafts.set(draft.id, draft);
-  const quoteUndoEnabled = Array.from(pastedTextArchive.current.drafts.values()).some(
-    (draft) => draft.kind === 'message_quote'
-  );
-  const retainDraftPayloads = useCallback((values: ReadonlySet<string>) => {
-    for (const id of pastedTextArchive.current.drafts.keys()) {
-      if (!values.has(id)) pastedTextArchive.current.drafts.delete(id);
-    }
-  }, []);
   const resolveDraftChip = useCallback<
     NonNullable<Parameters<typeof CombinedMentionTextarea>[0]['getMentionChip']>
   >(
@@ -1155,13 +1145,16 @@ export function ChatComposer({
           inlineAttachmentsPolicy.chipDetail
         );
       }
-      const draft = pastedTextArchive.current.drafts.get(mention.value);
+      const meta = readPastedTextMentionMeta(mention.meta);
+      const isQuote =
+        meta?.kind === 'message_quote' ||
+        pastedTextDrafts.find((item) => item.id === mention.value)?.kind === 'message_quote';
       return getComposerMentionChip(
-        draft?.kind === 'message_quote' ? { ...mention, kind: 'message_quote' } : mention,
+        isQuote ? { ...mention, kind: 'message_quote' } : mention,
         text
       );
     },
-    [attachmentMentionById, attachmentMentionItems, inlineAttachmentsPolicy]
+    [attachmentMentionById, attachmentMentionItems, inlineAttachmentsPolicy, pastedTextDrafts]
   );
   // Live ranges for copy expansion. Send still owns its copy via the parent
   // callback; we mirror here so Cmd/Ctrl+C can expand without waiting on send.
@@ -1193,7 +1186,18 @@ export function ChatComposer({
       const nextDrafts = nextMentions
         .filter((mention) => mention.kind === 'pasted_text')
         .map((mention) => {
-          const currentDraft = pastedTextArchive.current.drafts.get(mention.value);
+          const meta = readPastedTextMentionMeta(mention.meta);
+          if (meta) {
+            return {
+              id: mention.value,
+              text: meta.text,
+              displayText: meta.displayText,
+              start: mention.start,
+              end: mention.end,
+              ...(meta.kind ? { kind: meta.kind } : {}),
+            } satisfies PastedTextDraft;
+          }
+          const currentDraft = pastedTextDrafts.find((item) => item.id === mention.value);
           if (!currentDraft) {
             return null;
           }
@@ -1241,6 +1245,24 @@ export function ChatComposer({
       const text = event.currentTarget.value;
       setPreviewPastedTextEditorValue(text);
       const displayText = formatPastedTextInlineLabel(text);
+      const normalizedText = normalizePastedTextDraft(text);
+      if (
+        internalMentionActionsRef.current?.insertExternalMention({
+          text: displayText,
+          id: previewPastedTextDraft.id,
+          at: previewPastedTextDraft.start,
+          replaceEnd: previewPastedTextDraft.end,
+          meta: toPastedTextMentionMeta({
+            text: normalizedText,
+            displayText,
+            kind: previewPastedTextDraft.kind,
+          }),
+          focus: false,
+          history: 'merge',
+        })
+      ) {
+        return;
+      }
       const result = updatePastedTextDraftContent({
         currentValue: promptValue,
         drafts: pastedTextDrafts,
@@ -2074,8 +2096,6 @@ export function ChatComposer({
                   value={promptValue}
                   {...promptInputProps}
                   externalMentions={pastedTextMentions}
-                  atomicUndoHistory={quoteUndoEnabled}
-                  onAtomicHistoryRetainValues={retainDraftPayloads}
                   onExternalMentionsChange={handlePastedTextMentionsChange}
                   onMentionClick={handleMentionClick}
                   getMentionChip={resolveDraftChip}
@@ -2273,8 +2293,6 @@ export function ChatComposer({
               value={promptValue}
               {...promptInputProps}
               externalMentions={pastedTextMentions}
-              atomicUndoHistory={quoteUndoEnabled}
-              onAtomicHistoryRetainValues={retainDraftPayloads}
               onExternalMentionsChange={handlePastedTextMentionsChange}
               onMentionClick={handleMentionClick}
               getMentionChip={resolveDraftChip}
@@ -2363,6 +2381,17 @@ export function ChatComposer({
               size="small"
               onClick={() => {
                 if (promptDisabled) return;
+                if (
+                  internalMentionActionsRef.current?.replaceRange(
+                    previewPastedTextDraft.start,
+                    previewPastedTextDraft.end,
+                    '',
+                    { focus: true }
+                  )
+                ) {
+                  handlePastedTextOpenChange(false);
+                  return;
+                }
                 const result = removePastedTextDraft(
                   promptValue,
                   pastedTextDrafts,
