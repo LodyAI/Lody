@@ -269,8 +269,10 @@ import {
   normalizePastedTextDraft,
   sanitizePastedTextDrafts,
   shouldCapturePastedTextDraft,
+  toPastedTextMentionMeta,
   type PastedTextDraft,
 } from '@/lib/pasted-text-draft';
+import type { CombinedMentionTextareaHandle } from '@/components/mentions/combined-mention-textarea';
 import { wrapPastedTextChipLabel } from '@/components/mentions/mention-chips';
 
 import { ErrorBoundary } from '@/components/error-boundary';
@@ -1713,6 +1715,7 @@ function WorkspaceChatLanding({
   const [debouncedBranchQuery, setDebouncedBranchQuery] = useState('');
 
   const promptTextareaRef = useRef<ComposerInputElement>(null);
+  const mentionActionsRef = useRef<CombinedMentionTextareaHandle | null>(null);
   // Scope root for the keyboard-nav controller (arrow roving over the desktop landing's
   // config + composer column). Mobile/touch keeps native focus behavior.
   const keyboardNavRef = useRef<HTMLDivElement>(null);
@@ -2067,6 +2070,19 @@ function WorkspaceChatLanding({
         result.draft.start,
         Math.min(selectionEnd ?? result.draft.start, currentValue.length)
       );
+
+      if (
+        mentionActionsRef.current?.insertExternalMention({
+          text: result.draft.displayText,
+          id: result.draft.id,
+          at: result.draft.start,
+          replaceEnd: editEnd,
+          meta: toPastedTextMentionMeta(result.draft),
+        })
+      ) {
+        setComposerStatus(null);
+        return true;
+      }
 
       setSessionState((prev) => ({
         ...prev,
@@ -8720,7 +8736,9 @@ function WorkspaceChatLanding({
                   pastedTextDrafts={submitting ? [] : pastedTextDrafts}
                   onPastedTextDraftsChange={submitting ? undefined : setPastedTextDrafts}
                   onMentionRangesChange={handleMentionRangesChange}
+                  mentionActionsRef={mentionActionsRef}
                   persistedMentions={persistedMentionRanges}
+                  draftKey={chatLandingDraftKey}
                   imageItems={submitting ? [] : imageItems}
                   attachmentAddDisabled={submitting || (!canAddMoreImages && !canAddMoreFiles)}
                   onAttachmentAddClick={handleOpenAttachmentPicker}
@@ -9344,7 +9362,9 @@ function WorkspaceChatLanding({
             pastedTextDrafts={pastedTextDrafts}
             onPastedTextDraftsChange={setPastedTextDrafts}
             onMentionRangesChange={handleMentionRangesChange}
+            mentionActionsRef={mentionActionsRef}
             persistedMentions={persistedMentionRanges}
+            draftKey={chatLandingDraftKey}
             imageItems={imageItems}
             attachmentAddDisabled={submitting || (!canAddMoreImages && !canAddMoreFiles)}
             onAttachmentAddClick={handleOpenAttachmentPicker}

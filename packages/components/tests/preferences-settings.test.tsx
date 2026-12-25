@@ -14,7 +14,11 @@ import {
   formatRuntimeDiagnostics,
   resolveAboutDisplayVersion,
 } from '../src/components/settings/about-version';
-import { developerModeEnabledAtom } from '../src/atoms/settings';
+import {
+  botModeBetaEnabledAtom,
+  developerModeEnabledAtom,
+  hiddenSidebarNavItemsAtom,
+} from '../src/atoms/settings';
 import { ForceDesktopLayoutProvider, ForceMobileLayoutProvider } from '../src/hooks/use-mobile';
 import { initI18n } from '../src/i18n';
 import { setElectronIpcBridgeOverride } from '../src/lib/electron-ipc-client';
@@ -309,6 +313,53 @@ describe('Preferences page', () => {
     expect(text()).toContain('Theme');
     expect(text()).toContain('Language');
     expect(text()).toContain('Font ligatures');
+  });
+
+  it('persists Sidebar navigation item toggles in Preferences across desktop and mobile', async () => {
+    const store = createStore();
+    await render(<GeneralSettingsComponent />, false, platform, store);
+
+    const prsSwitch = container!.querySelector<HTMLButtonElement>('#sidebar-nav-prs-toggle')!;
+    const todaySwitch = container!.querySelector<HTMLButtonElement>('#sidebar-nav-today-toggle')!;
+    const schedulesSwitch = container!.querySelector<HTMLButtonElement>(
+      '#sidebar-nav-schedules-toggle'
+    )!;
+    expect(prsSwitch.getAttribute('aria-checked')).toBe('true');
+    expect(todaySwitch.getAttribute('aria-checked')).toBe('true');
+    expect(schedulesSwitch.getAttribute('aria-checked')).toBe('true');
+    expect(container!.querySelector('#sidebar-nav-bot-toggle')).toBeNull();
+
+    await act(async () => prsSwitch.click());
+    expect(prsSwitch.getAttribute('aria-checked')).toBe('false');
+    expect(store.get(hiddenSidebarNavItemsAtom)).toEqual(['prs']);
+
+    await act(async () => todaySwitch.click());
+    expect(store.get(hiddenSidebarNavItemsAtom)).toEqual(['prs', 'today']);
+
+    // Enabling Bot mode reveals the Bot sidebar toggle
+    await act(async () => {
+      store.set(developerModeEnabledAtom, true);
+      store.set(botModeBetaEnabledAtom, true);
+    });
+    const botSwitch = container!.querySelector<HTMLButtonElement>('#sidebar-nav-bot-toggle')!;
+    expect(botSwitch.getAttribute('aria-checked')).toBe('true');
+    await act(async () => botSwitch.click());
+    expect(store.get(hiddenSidebarNavItemsAtom)).toEqual(['prs', 'today', 'bot']);
+
+    // Re-enabling Pull Requests removes it from the hidden list
+    await act(async () => prsSwitch.click());
+    expect(store.get(hiddenSidebarNavItemsAtom)).toEqual(['today', 'bot']);
+
+    // Mobile Preferences shares the same persisted state
+    await act(async () => root?.unmount());
+    container?.remove();
+    await render(<GeneralSettingsComponent />, true, platform, store);
+    const mobilePrsSwitch = container!.querySelector<HTMLButtonElement>(
+      '#mobile-sidebar-nav-prs-toggle'
+    )!;
+    expect(mobilePrsSwitch.getAttribute('aria-checked')).toBe('true');
+    await act(async () => mobilePrsSwitch.click());
+    expect(store.get(hiddenSidebarNavItemsAtom)).toEqual(['today', 'bot', 'prs']);
   });
 
   it('displays the build-time Lody version instead of the Electron runtime version and reveals Runtime diagnostics in Developer mode', async () => {

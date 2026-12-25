@@ -22,6 +22,27 @@ to the preceding line or the other side of the reference.
 `Chat/MessageQuotes/QuoteSelection` and `SelectedQuote` cover the interaction and
 selected appearance; browser tests also cover snapshot copying and replacement.
 
+## Single History & Transaction Boundary
+
+`@lexical/history` (bounded by `COMPOSER_HISTORY_MAX_DEPTH = 100`) is the sole
+undo/redo stack for composer text, mentions, quotes, and pasted-text chips:
+
+- `splice` / `batch-splice` execute menu commits, external inserts, chip
+  deletions, trailing-space deletions, and back-navigation inside Lexical with
+  `HISTORY_PUSH_TAG` (or `HISTORY_MERGE_TAG` for coalesced edits), keeping
+  offsets and selection atomic without clearing undo history.
+- `hydrate-mentions` upgrades matching plain tokens in place with
+  `HISTORY_MERGE_TAG`, aborts during IME composition or when `expectedText`
+  diverges, and never calls `CLEAR_HISTORY_COMMAND`.
+- `reset` is the only path that clears history (post-send clear, draft swap,
+  external owner override), and immediately re-anchors `history.current` via
+  `resetComposerHistory` / `anchorComposerHistory` so the first edit after mount
+  or reset always has an undo baseline.
+- `MentionNodeRange.meta` holds optional, product-neutral **immutable** pure JS
+  payloads (such as frozen pasted-text or quote bodies). Lexical's copy-on-write
+  `EditorState` snapshots retain them across undo/redo and V8 GC reclaims them
+  on history eviction — never store mutable objects or `blob:` URLs in `meta`.
+
 ## Files
 
 - `mention-root.tsx`: open state, triggers, values/ranges, registration and insertion.

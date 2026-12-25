@@ -19,6 +19,12 @@ import {
 import { userAtom } from '../src/atoms';
 import { runtimeAtom } from '../src/atoms/runtime';
 import { setWorkspaceContextAtom } from '../src/atoms/workspace-context';
+import {
+  LOCAL_PLATFORM_CAPABILITIES,
+  createStaticStore,
+  type PlatformProvider,
+} from '@lody/platform';
+import { PlatformContext } from '@lody/platform/react';
 import { resolveGitHubPrFallbackMachineId } from '../src/hooks/use-machine-github-pr-fallback';
 import { clearPublicGitHubRepoProbeCacheForTest } from '../src/hooks/use-github-pr-identity';
 
@@ -1349,6 +1355,8 @@ describe('useGitHubPrDetails target isolation', () => {
       }
       expect(latest?.state).toBe('error');
       expect(latest?.error).toBeInstanceOf(Error);
+      // E2EE workspaces must never leak private repo names to unauthenticated api.github.com.
+      expect(fetchSpy).not.toHaveBeenCalled();
     } finally {
       fetchSpy.mockRestore();
     }
@@ -1616,5 +1624,117 @@ describe('useGitHubPrDetails target isolation', () => {
         encryptedSharedMachineIds: new Set([remoteSharedId]),
       })
     ).toBe(remoteOwnedId);
+  });
+
+  it('loads PR details via local machine gh in local-only builds without cloud queries or public GitHub probes, and settles to error when gh is unavailable', async () => {
+    clearPublicGitHubRepoProbeCacheForTest();
+    clearPublicPrMemoryCacheForTest();
+    const fetchSpy = vi
+      .spyOn(globalThis, 'fetch')
+      .mockResolvedValue(new Response(null, { status: 404 }));
+
+    const localPlatform: PlatformProvider = {
+      kind: 'local',
+      identity: {
+        session: createStaticStore({ status: 'unauthenticated' }),
+        signOut: async () => {},
+      },
+      workspaces: {
+        state: createStaticStore({
+          status: 'ready',
+          workspaces: [],
+          activeWorkspaceId: null,
+        }),
+        setActive: async () => {},
+      },
+      capabilities: LOCAL_PLATFORM_CAPABILITIES,
+      cloudApi: null,
+      sync: { mode: 'local' },
+    };
+
+    const machineId = 'machine-local-only' as MachineId;
+    const requestMachineGitHostControl = vi.fn(async () => ({
+      type: 'machine/git-host-control' as const,
+      ok: true as const,
+      mrDetails: {
+        pullRequest: createPullRequest(901, { title: 'Local-only desktop PR via gh' }),
+        reviewThreads: [],
+        reviews: [],
+        issueComments: [],
+        checkRuns: EMPTY_CHECK_RUNS,
+      },
+    }));
+
+    const store = createStore();
+    store.set(setWorkspaceContextAtom, {
+      workspaceId: 'lw_local_only' as never,
+      slug: 'local',
+    });
+    store.set(runtimeAtom, {
+      workspaceId: 'lw_local_only',
+      workspaceSlug: 'local',
+      requestMachineGitHostControl,
+    } as never);
+
+    let latest: UseGitHubPrDetailsResult | null = null;
+    function LocalProbe({ fallback }: { fallback: MachineId | null }) {
+      const value = useGitHubPrDetails({
+        workspaceId: 'lw_local_only',
+        repoFullName: 'corp/local-private',
+        prNumber: 901,
+        fallbackMachineId: fallback,
+      });
+      useEffect(() => {
+        latest = value;
+      }, [value]);
+      return null;
+    }
+
+    container = document.createElement('div');
+    document.body.appendChild(container);
+    root = createRoot(container);
+    try {
+      await act(async () => {
+        root?.render(
+          createElement(
+            PlatformContext.Provider,
+            { value: localPlatform },
+            createElement(Provider, { store }, createElement(LocalProbe, { fallback: machineId }))
+          )
+        );
+      });
+      for (let i = 0; i < 30 && latest?.state !== 'ready'; i++) {
+        await act(async () => {
+          await Promise.resolve();
+        });
+      }
+
+      expect(latest?.state).toBe('ready');
+      expect(latest?.readSource).toBe('machine-gh');
+      expect(latest?.data?.pullRequest.title).toBe('Local-only desktop PR via gh');
+      expect(fetchSpy).not.toHaveBeenCalled();
+
+      // Without a local gh fallback machine, local-only builds must settle cleanly to error instead of hanging.
+      await act(async () => {
+        root?.render(
+          createElement(
+            PlatformContext.Provider,
+            { value: localPlatform },
+            createElement(Provider, { store }, createElement(LocalProbe, { fallback: null }))
+          )
+        );
+      });
+      for (let i = 0; i < 20 && latest?.state !== 'error'; i++) {
+        await act(async () => {
+          await Promise.resolve();
+        });
+      }
+
+      expect(latest?.state).toBe('error');
+      expect(latest?.error?.message).toContain('GitHub CLI (gh)');
+      expect(fetchSpy).not.toHaveBeenCalled();
+    } finally {
+      fetchSpy.mockRestore();
+    }
   });
 });

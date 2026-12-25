@@ -26,13 +26,15 @@ export type MentionSplice = {
   /** Payload recorded on the range. Ignored when `commitRange` is false. */
   value: string;
   kind?: MentionKind;
+  /** Optional immutable opaque payload retained on the committed node across undo/redo. */
+  readonly meta?: unknown;
   /**
    * Whether the edit records a range at all. A navigation step rewrites the
    * trigger span without committing a mention.
    */
   commitRange: boolean;
   /** Ranges relative to text, inserted without an enclosing mention. */
-  mentions?: Mention[];
+  mentions?: readonly Mention[];
 };
 
 /**
@@ -71,7 +73,7 @@ export type MentionSpliceResult = {
  */
 export function applyMentionSplice(
   value: string,
-  mentions: Mention[],
+  mentions: readonly Mention[],
   splice: MentionSplice
 ): MentionSpliceResult {
   const prefix = splice.prefix ?? '';
@@ -96,6 +98,7 @@ export function applyMentionSplice(
             start: rangeStart,
             end: rangeStart + splice.text.length,
             kind: splice.kind ?? 'mention',
+            ...(splice.meta === undefined ? {} : { meta: splice.meta }),
           },
         ].sort((a, b) => a.start - b.start)
       : [
@@ -161,7 +164,26 @@ export function getMentionValuesFromMentions(mentions: Mention[]) {
   return values;
 }
 
-export function areMentionsEqual(current: Mention[], next: Mention[]) {
+function isPlainObject(value: unknown): value is Record<string, unknown> {
+  if (typeof value !== 'object' || value === null || Array.isArray(value)) return false;
+  const proto = Object.getPrototypeOf(value);
+  return proto === Object.prototype || proto === null;
+}
+
+export function areMentionMetaEqual(current: unknown, next: unknown): boolean {
+  if (Object.is(current, next)) return true;
+  if (!isPlainObject(current) || !isPlainObject(next)) return false;
+  const currentKeys = Object.keys(current);
+  const nextKeys = Object.keys(next);
+  if (currentKeys.length !== nextKeys.length) return false;
+  for (const key of currentKeys) {
+    if (!Object.prototype.hasOwnProperty.call(next, key)) return false;
+    if (!Object.is(current[key], next[key])) return false;
+  }
+  return true;
+}
+
+export function areMentionsEqual(current: readonly Mention[], next: readonly Mention[]) {
   if (current === next) return true;
   if (current.length !== next.length) return false;
 
@@ -175,7 +197,8 @@ export function areMentionsEqual(current: Mention[], next: Mention[]) {
       currentMention.start !== nextMention.start ||
       currentMention.end !== nextMention.end ||
       currentMention.value !== nextMention.value ||
-      currentMention.kind !== nextMention.kind
+      currentMention.kind !== nextMention.kind ||
+      !areMentionMetaEqual(currentMention.meta, nextMention.meta)
     ) {
       return false;
     }
@@ -199,13 +222,13 @@ export function areStringArraysEqual(current: string[] | undefined, next: string
 }
 
 export function applyTextEditToMentions(
-  mentions: Mention[],
+  mentions: readonly Mention[],
   start: number,
   prevEnd: number,
   delta: number
-) {
+): Mention[] {
   if (mentions.length === 0) {
-    return mentions;
+    return [];
   }
 
   const next: Mention[] = [];
@@ -236,7 +259,7 @@ export function applyTextEditToMentions(
   }
 
   if (!hasChanges) {
-    return mentions;
+    return [...mentions];
   }
 
   next.sort((a, b) => a.start - b.start);
@@ -324,8 +347,4 @@ export function findMentionBeforeCursorForDeletion({
       return mention.end <= cursorPosition && /^\s*$/.test(textBetween);
     }) ?? null
   );
-}
-
-export function removeMentionText(value: string, mention: Mention, includeTrailingSpace: boolean) {
-  return value.slice(0, mention.start) + value.slice(mention.end + (includeTrailingSpace ? 1 : 0));
 }
