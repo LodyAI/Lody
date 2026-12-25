@@ -80,6 +80,7 @@ mod room_sync;
 mod roost_steer;
 mod rpc_turns;
 mod settlement;
+pub(crate) mod steer_config;
 
 pub(crate) use accessors::resident_agents;
 use pending_evidence::{PendingEvidenceBackoffState, TurnExecOutcome};

@@ -118,6 +118,7 @@ import {
   decodeNoticeFromSessionInfoMeta,
   parseLodyExtensionCapabilities,
   parseLodyExtensionMessage,
+  parseLodySteeringCapability,
   resolveAuthoritativeSessionTitle,
 } from './drivers/extensions/lody-extensions';
 import { parseSorbetPromptCacheMeta } from './sorbet-prompt-cache';
@@ -2183,15 +2184,7 @@ export class AgentClient {
       }
     }
 
-    const modelOption = this.findConfigOptionByCategory('model');
-    if (modelOption?.type === 'select' && typeof modelOption.currentValue === 'string') {
-      this.currentModel = this.resolveModelInfo(modelOption.currentValue);
-    } else if (this.currentModel) {
-      this.currentModel = this.resolveModelInfo(this.currentModel.modelId);
-    } else {
-      this.currentModel = undefined;
-    }
-    for (const listener of this.configOptionsListeners) listener();
+    this.syncCurrentModelAndNotify();
   }
 
   private retainLegacyConfigOptionValue(configId: string, value: AcpConfigOptionValue): void {
@@ -2206,6 +2199,18 @@ export class AgentClient {
       }
       return option;
     });
+    this.syncCurrentModelAndNotify();
+  }
+
+  private syncCurrentModelAndNotify(): void {
+    const modelOption = this.findConfigOptionByCategory('model');
+    if (modelOption?.type === 'select' && typeof modelOption.currentValue === 'string') {
+      this.currentModel = this.resolveModelInfo(modelOption.currentValue);
+    } else if (this.currentModel) {
+      this.currentModel = this.resolveModelInfo(this.currentModel.modelId);
+    } else {
+      this.currentModel = undefined;
+    }
     for (const listener of this.configOptionsListeners) listener();
   }
 
@@ -2529,7 +2534,7 @@ export class AgentClient {
         | null
         | undefined;
       const lodyCapabilities = parseLodyExtensionCapabilities(extensionMeta);
-      const v2AcknowledgedSteer = parseAcknowledgedSteerCapability(extensionMeta);
+      const v2Steering = parseLodySteeringCapability(extensionMeta);
       const capabilities = mapV2NegotiatedCapabilities({
         initResponse,
         lodyCapabilities,
@@ -2559,7 +2564,10 @@ export class AgentClient {
           transport: 'prompt',
           appliedNotificationMethod: '',
           upstreamTurn: 'same',
-          configPolicy: v2AcknowledgedSteer?.configPolicy ?? 'apply',
+          // Standard ACP v2 steering injects into the active turn without guaranteeing
+          // that mid-turn `set_config_option` switches the running turn's model/config.
+          // Fail closed (`active`) unless the adapter explicitly advertises `apply`.
+          configPolicy: v2Steering?.configPolicy ?? 'active',
         },
         mcpBridgeRegistration: null,
         closeListener,
@@ -3135,7 +3143,7 @@ export class AgentClient {
 
     let completion: Promise<acp.PromptResponse | undefined>;
     let submission: Promise<unknown>;
-    if (capability.requestMethod) {
+    if (capability.transport === 'request') {
       const activePrompt = this.activePromptCompletion;
       if (!activePrompt || activePrompt.sessionId !== sessionId) {
         this.steerApplicationWaiters.delete(steerId);

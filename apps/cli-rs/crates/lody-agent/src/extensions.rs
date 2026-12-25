@@ -2,7 +2,7 @@
 
 use lody_ports::{
     AcpGoalCapability, AcpNativeActivity, AcpProtocolVersion, AcpSessionArchiveMode,
-    AcpSessionStartupConfig,
+    AcpSessionStartupConfig, SteerConfigPolicy,
 };
 use serde_json::{Map, Value, json};
 
@@ -97,6 +97,7 @@ pub enum SteerTransport {
 pub struct AcknowledgedSteerCapability {
     pub transport: SteerTransport,
     pub applied_notification_method: String,
+    pub config_policy: SteerConfigPolicy,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
@@ -240,10 +241,10 @@ pub fn parse_acknowledged_steer_capability(
             steering.get("upstreamTurn").and_then(Value::as_str),
             Some("same" | "handoff")
         )
-        && matches!(
-            steering.get("configPolicy").and_then(Value::as_str),
-            Some("active" | "apply")
-        )
+        && let Some(config_policy) = steering
+            .get("configPolicy")
+            .and_then(Value::as_str)
+            .and_then(SteerConfigPolicy::parse)
     {
         let applied =
             normalize_lody_extension_method(lody_extension_methods::SESSION_STEER_APPLIED);
@@ -254,6 +255,7 @@ pub fn parse_acknowledged_steer_capability(
                         method: lody_extension_methods::SESSION_STEER.to_string(),
                     },
                     applied_notification_method: applied.to_string(),
+                    config_policy,
                 });
             }
             Some("prompt") => {
@@ -262,6 +264,7 @@ pub fn parse_acknowledged_steer_capability(
                         meta_namespace: "lody",
                     },
                     applied_notification_method: applied.to_string(),
+                    config_policy,
                 });
             }
             _ => {}
@@ -285,6 +288,7 @@ pub fn parse_acknowledged_steer_capability(
                     method: "_session/steering".to_string(),
                 },
                 applied_notification_method: normalized.to_string(),
+                config_policy: SteerConfigPolicy::Active,
             });
         }
     }
@@ -303,6 +307,7 @@ pub fn parse_acknowledged_steer_capability(
                     meta_namespace: "claudeCode",
                 },
                 applied_notification_method: normalized.to_string(),
+                config_policy: SteerConfigPolicy::Apply,
             });
         }
     }

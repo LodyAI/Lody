@@ -719,6 +719,29 @@ pub(crate) fn run_authenticate_acp(
     Ok(outcome)
 }
 
+pub(crate) fn is_fast_mode_config_id(config_id: &str) -> bool {
+    matches!(
+        config_id.trim().to_ascii_lowercase().as_str(),
+        "fast-mode" | "fast" | "fast_mode"
+    )
+}
+
+pub(crate) fn fast_mode_tier_state(value: &Value) -> Option<&'static str> {
+    if let Some(b) = value.as_bool() {
+        return Some(if b { "fast" } else { "off" });
+    }
+    match value
+        .as_str()
+        .map(|s| s.trim().to_ascii_lowercase())
+        .as_deref()
+    {
+        Some("fast" | "on" | "priority") => Some("fast"),
+        Some("ultrafast") => Some("ultrafast"),
+        Some("off" | "normal" | "standard" | "default") => Some("off"),
+        _ => None,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

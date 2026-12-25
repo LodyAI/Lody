@@ -2,7 +2,7 @@
 
 `CLAUDE.md` links here; edit this file.
 
-The 1,500-word ceiling preserves dispatch identity, commit identity precedence, output lifetime,
+The 1,570-word ceiling preserves dispatch identity, commit identity precedence, output lifetime,
 and the isolation of Roost reads alongside authorization, execution, and handover boundaries.
 
 [Docs](README.md); [worktree rules](worktree/AGENTS.md).
@@ -81,6 +81,9 @@ and the isolation of Roost reads alongside authorization, execution, and handove
   Unknown never replays; RPC ACKs never revive history. Encrypted recovery preserves terminal
   decisions and newer pointers, closes partial replies with one notice, and isolates unrelated failures.
 - MCP selection or mounted-configuration changes retire ACP between prompts; such steers become new turns.
+- Steer fails closed when requested agent, MCP, model, mode, or config options differ from the
+  active turn's live config (including after `configPolicy: 'apply'` rejections), promoting the
+  message to a new turn; publish deferred steer config side effects only after `applied`.
 - Config uses its owner signal; fence mutations after interrupt.
 - Resume must REOPEN the in-progress assistant entry, clearing
   `finished`/`endedAt`/`permissionWaitMs` there only; never write `finished=false` from teardown.

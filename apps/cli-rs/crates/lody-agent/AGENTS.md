@@ -36,3 +36,7 @@ authentication flows, and launch resolution for Rust Lody.
 - Reconcile outgoing ACP `image` block `mimeType` from Base64 bytes via
   `lody_ports::SessionImageMime::heal_from_base64` before writing JSON-RPC
   frames so legacy history self-heals.
+- ACP v2 steering fails closed to `SteerConfigPolicy::Active` unless
+  `ai.lody/steering` or `lody.steering` explicitly advertises `apply`;
+  `current_config_options()` returns normalized `AcpLiveConfigOption` values so
+  V1/V2 wire keys (`id`/`configId`) never leak across `AcpSessionPort`.
