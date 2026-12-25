@@ -180,7 +180,7 @@ lody session chat <会话ID> --steer "先看 token 刷新的竞态"
       <source media="(prefers-reduced-motion: reduce)" srcset="./site-docs/public/_docs-assets/readme-demos/orchestrate-roles.poster.jpg" />
       <source media="(prefers-color-scheme: dark)" srcset="./site-docs/public/_docs-assets/readme-demos/orchestrate-roles.webp" type="image/webp" />
       <source media="(prefers-color-scheme: light)" srcset="./site-docs/public/_docs-assets/readme-demos/orchestrate-roles-light.webp" type="image/webp" />
-      <img src="./site-docs/public/_docs-assets/readme-demos/orchestrate-roles.poster.jpg" alt="在 Lody 中使用 @iOS-Triage 并行拉起 16 个子会话跨 Codex、Claude Code、Antigravity、Kimi Code、Pi 与 @iOS-Triage 排查未分类 Issue，最后自动汇总 v2.4 发布清单" width="800" />
+      <img src="./site-docs/public/_docs-assets/readme-demos/orchestrate-roles.poster.jpg" alt="在 Lody 中使用 @iOS-Triage 并在左侧边栏直接展开 10 个子会话，跨 Codex、Claude Code、Antigravity、Kimi Code、Pi 与 @iOS-Triage 并行排查未分类 Issue，最后自动汇总 v2.4 发布清单" width="800" />
     </picture>
   </a>
 </p>
