@@ -42,6 +42,8 @@ use zeroize::Zeroizing;
 pub struct RemoteDesktopHostBridge {
     coordinator: Arc<DesktopHostCoordinator>,
     default_target_origin: RwLock<Option<String>>,
+    rpc_streams_http: RwLock<Option<Arc<dyn lody_client::streams_remote_rpc::RpcStreamsHttp>>>,
+    remote_machine_rpc: std::sync::OnceLock<Arc<dyn lody_client::RemoteMachineRpcPort>>,
 }
 
 impl RemoteDesktopHostBridge {
@@ -50,7 +52,22 @@ impl RemoteDesktopHostBridge {
         Self {
             coordinator,
             default_target_origin: RwLock::new(None),
+            rpc_streams_http: RwLock::new(None),
+            remote_machine_rpc: std::sync::OnceLock::new(),
         }
+    }
+
+    /// Attaches the profile-configured HTTP client for Durable Streams JSON RPCs.
+    pub fn set_rpc_streams_http(
+        &self,
+        http: Arc<dyn lody_client::streams_remote_rpc::RpcStreamsHttp>,
+    ) {
+        *self.rpc_streams_http.write() = Some(http);
+    }
+
+    /// Attaches the remote machine RPC port backed by `StreamsRemoteMachineRpc`.
+    pub fn set_remote_machine_rpc(&self, rpc: Arc<dyn lody_client::RemoteMachineRpcPort>) {
+        drop(self.remote_machine_rpc.set(rpc));
     }
 
     /// Sets the default canonical origin attached to `host/auth-token` requests that do not pass
@@ -573,6 +590,16 @@ impl ClientHostBridge for RemoteDesktopHostBridge {
 
     fn recovery_file_dialog(&self) -> Option<&dyn RecoveryFileDialogPort> {
         Some(self)
+    }
+
+    fn rpc_streams_http(
+        &self,
+    ) -> Option<Arc<dyn lody_client::streams_remote_rpc::RpcStreamsHttp>> {
+        self.rpc_streams_http.read().clone()
+    }
+
+    fn remote_machine_rpc(&self) -> Option<&dyn lody_client::RemoteMachineRpcPort> {
+        self.remote_machine_rpc.get().map(Arc::as_ref)
     }
 }
 

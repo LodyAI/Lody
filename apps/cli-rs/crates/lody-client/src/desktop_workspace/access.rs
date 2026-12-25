@@ -357,7 +357,7 @@ fn denied_error(access: SessionAccess) -> PortError {
     )
 }
 
-enum WorkspaceAccessMode {
+pub(super) enum WorkspaceAccessMode {
     LocalOnly,
     PlaintextCloud {
         account_id: String,
@@ -535,7 +535,7 @@ impl DesktopWindow {
         account
     }
 
-    async fn resolve_workspace_access_mode(
+    pub(super) async fn resolve_workspace_access_mode(
         &self,
         workspace_id: &WorkspaceId,
     ) -> PortResult<WorkspaceAccessMode> {

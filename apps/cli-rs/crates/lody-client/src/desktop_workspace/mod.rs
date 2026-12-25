@@ -10,12 +10,14 @@
 
 mod access;
 mod docs;
+mod ephemeral;
 mod flock;
 mod meta;
 #[cfg(test)]
 #[path = "meta_flock_tests.rs"]
 mod meta_flock_tests;
 mod roost;
+mod rpc;
 mod search;
 #[cfg(test)]
 #[path = "test_support.rs"]
@@ -52,6 +54,8 @@ pub enum DesktopChannel {
     DocPaths,
     FileIndex,
     Roost,
+    Ephemeral,
+    Rpc,
 }
 
 impl DesktopChannel {
@@ -63,6 +67,8 @@ impl DesktopChannel {
             Self::DocPaths => "docPaths",
             Self::FileIndex => "fileIndex",
             Self::Roost => "roost",
+            Self::Ephemeral => "ephemeral",
+            Self::Rpc => "rpc",
         }
     }
 
@@ -151,6 +157,15 @@ impl DesktopWindow {
             | "waitForContentRemote" => flock::execute(self, action, payload).await,
             "openDoc" | "commitDoc" | "readDocPath" | "readDocListFields" | "observeDocPaths"
             | "applyDocPatch" | "sessionVersion" => docs::execute(self, action, payload).await,
+            "observeEphemeral" | "setEphemeral" => {
+                ephemeral::execute(self, action, payload).await
+            }
+            "warmEncryptedRpc"
+            | "sendEncryptedDispatch"
+            | "sendEncryptedFeatureRpc"
+            | "ensurePlaintextRpcStream"
+            | "appendPlaintextRpcRequest"
+            | "observePlaintextRpcResponse" => rpc::execute(self, action, payload).await,
             "searchConversations"
             | "cancelConversationSearch"
             | "conversationSearchStatus"

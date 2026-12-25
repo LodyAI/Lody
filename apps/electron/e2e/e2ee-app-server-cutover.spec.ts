@@ -538,6 +538,230 @@ test('Electron DesktopHost serves KEKs and the current Better Auth session to a 
 })
 
 type Desktop = Awaited<ReturnType<typeof import('./e2ee-selfhost-fixture.mts').createDesktop>>
+
+test('Rust engine owns all Loro Streams traffic for encrypted and plaintext cloud workspaces', async () => {
+  const { createDesktop } = await fixture()
+  const d = await createDesktop({ binary })
+  const riverrunOrigin = d.server.riverrunOrigin
+  const rendererStreamRequests: string[] = []
+  const rendererStreamWebSockets: string[] = []
+  const isStreamsUrl = (raw: string) =>
+    raw.startsWith(riverrunOrigin) || /(?:^|\/)ds\//.test(raw) || raw.includes('streams-api')
+  const attachNetworkWatch = () => {
+    d.page.on('request', (req) => {
+      const url = req.url()
+      if (isStreamsUrl(url)) rendererStreamRequests.push(`${req.method()} ${url}`)
+    })
+    d.page.on('websocket', (ws) => {
+      const url = ws.url()
+      if (isStreamsUrl(url)) rendererStreamWebSockets.push(url)
+    })
+  }
+  const bridge = <T>(method: string, ...args: unknown[]): Promise<T> =>
+    d.page.evaluate(
+      ({ method, args }) => Reflect.get(window, '__LODY_E2E_BRIDGE__')[method](...args),
+      { method, args }
+    ) as Promise<T>
+  const noCredentials = async () =>
+    expect(
+      (await readdir(d.box.dataDir, { recursive: true })).filter((file) =>
+        file.endsWith('credentials.json')
+      )
+    ).toEqual([])
+
+  try {
+    const {
+      convexUrl: url,
+      workspaceId: plainWsId,
+      workspaceSlug: plainSlug,
+      testAccount: { email, password, userId }
+    } = d.server.readyInfo
+
+    await d.launch()
+    attachNetworkWatch()
+    const login = await d.invoke<{ data: { user: { id: string } } }>(
+      'auth.signInWithDevEmailPassword',
+      { email, password, rememberMe: true }
+    )
+    expect(login.data?.user.id).toBe(userId)
+    await noCredentials()
+
+    // 1. E2EE workspace: create, pair local daemon, open in real UI, exercise presence + encrypted RPC.
+    const {
+      data: { token }
+    } = await d.invoke<{ data: { token: string } }>('auth.convexToken')
+    const { genesisHashHex, ...intent } = await d.invoke<{
+      genesisHashHex: string
+      requestId: string
+    }>('e2ee.prepareCreation', {
+      accountId: userId,
+      name: 'Streams Cutover Vault',
+      slug: 'streams-cutover',
+      requestId: randomUUID()
+    })
+    const createdRes = await fetch(url + '/api/action', {
+      method: 'POST',
+      headers: { 'content-type': 'application/json', authorization: 'Bearer ' + token },
+      body: JSON.stringify({
+        path: 'e2eeWorkspaces:create',
+        args: [{ ...intent, developerMode: true }],
+        format: 'json'
+      })
+    })
+    const receipt = (await createdRes.json()) as {
+      status: string
+      value: { workspaceId: string }
+    }
+    expect(receipt.status).toBe('success')
+    const e2eeWsId = receipt.value.workspaceId
+    await d.invoke('e2ee.recordCreated', {
+      workspaceId: e2eeWsId,
+      requestId: intent.requestId,
+      genesisHash: genesisHashHex
+    })
+    await d.invoke('e2ee.open', e2eeWsId)
+    expect(await d.invoke('nativeWorkspaceMeta.available', { workspaceId: e2eeWsId })).toBe(true)
+    const material = await d.invoke<{ pairingSessionId: string }>(
+      'e2ee.prepareLocalAgent',
+      e2eeWsId
+    )
+    expect(
+      await d.invoke('e2ee.admitLocalAgent', e2eeWsId, material.pairingSessionId)
+    ).toMatchObject({ admitted: true })
+    await expect
+      .poll(
+        async () =>
+          (await d.invoke<{ runtime?: { e2ee?: { workspaces?: unknown[] } } }>('cli.getState'))
+            .runtime?.e2ee?.workspaces ?? [],
+        { timeout: 25000 }
+      )
+      .toContainEqual(expect.objectContaining({ workspaceId: e2eeWsId, state: 'unlocked' }))
+    await d.invoke('auth.setActive', { organizationId: e2eeWsId })
+    await d.presetPage()
+    await d.page.waitForFunction(
+      () => Reflect.get(window, '__LODY_E2E_BRIDGE__')?.getState().runtimeReady
+    )
+    await bridge('navigate', '/streams-cutover/chat')
+    await expect
+      .poll(() => bridge('getState'), { timeout: 20000 })
+      .toMatchObject({ workspaceId: e2eeWsId, runtimeReady: true })
+
+    expect(
+      await d.invoke('nativeWorkspaceMeta.waitForContentRemote', {
+        workspaceId: e2eeWsId,
+        timeoutMs: 15000
+      })
+    ).toBe(true)
+    const e2eeObsId = randomUUID()
+    const e2eePresence = await d.invoke<{ syncState: string }>(
+      'nativeWorkspaceMeta.observeEphemeral',
+      {
+        workspaceId: e2eeWsId,
+        observationId: e2eeObsId,
+        channel: 'presence'
+      }
+    )
+    expect(e2eePresence.syncState).toBe('synced')
+    await d.invoke('nativeWorkspaceMeta.setEphemeral', {
+      workspaceId: e2eeWsId,
+      channel: 'presence',
+      key: `desktop:${encodeURIComponent(userId)}:e2e-cutover`,
+      value: {
+        kind: 'desktop-foreground',
+        userId,
+        instanceId: 'e2e-cutover',
+        updatedAt: Date.now()
+      }
+    })
+    await d.invoke('nativeWorkspaceMeta.release', { observationId: e2eeObsId })
+    expect(await d.invoke('nativeWorkspaceMeta.warmEncryptedRpc', { workspaceId: e2eeWsId })).toBe(
+      true
+    )
+    const machineId = (await d.invoke<{ runtime?: { machineId?: string } }>('cli.getState')).runtime
+      ?.machineId
+    expect(machineId).toMatch(/\S/)
+    const pingRes = await d.invoke<{ response?: { ok?: boolean } }>(
+      'nativeWorkspaceMeta.sendEncryptedFeatureRpc',
+      {
+        workspaceId: e2eeWsId,
+        requestId: randomBytes(16).toString('hex'),
+        request: {
+          workspaceId: e2eeWsId,
+          machineId,
+          method: 'machine/ping',
+          params: {}
+        },
+        timeoutMs: 15000
+      }
+    )
+    expect(pingRes.response?.ok).toBe(true)
+
+    // 2. Plaintext cloud workspace (still with zero credentials.json on disk):
+    //    presence and plaintext RPC go through lody-app-server using host auth token exchange.
+    await noCredentials()
+    await d.invoke('auth.setActive', { organizationId: plainWsId })
+    await bridge('navigate', `/${plainSlug}/chat`)
+    await expect
+      .poll(() => bridge('getState'), { timeout: 20000 })
+      .toMatchObject({ workspaceId: plainWsId, runtimeReady: true })
+    expect(
+      await d.invoke('nativeWorkspaceMeta.waitForContentRemote', {
+        workspaceId: plainWsId,
+        timeoutMs: 15000
+      })
+    ).toBe(true)
+    const plainObsId = randomUUID()
+    const plainPresence = await d.invoke<{ syncState: string }>(
+      'nativeWorkspaceMeta.observeEphemeral',
+      {
+        workspaceId: plainWsId,
+        observationId: plainObsId,
+        channel: 'presence'
+      }
+    )
+    expect(plainPresence.syncState).toBe('synced')
+    await d.invoke('nativeWorkspaceMeta.release', { observationId: plainObsId })
+
+    const reqStreamId = `${plainWsId}:rpc:req:e2e-cutover`
+    const resStreamId = `${plainWsId}:rpc:res:e2e-cutover`
+    await d.invoke('nativeWorkspaceMeta.ensurePlaintextRpcStream', {
+      workspaceId: plainWsId,
+      streamId: reqStreamId
+    })
+    await d.invoke('nativeWorkspaceMeta.appendPlaintextRpcRequest', {
+      workspaceId: plainWsId,
+      streamId: reqStreamId,
+      payload: { workspaceId: plainWsId, id: 'cutover-ping', method: 'machine/ping' }
+    })
+    const plainRpcObsId = randomUUID()
+    await d.invoke('nativeWorkspaceMeta.observePlaintextRpcResponse', {
+      workspaceId: plainWsId,
+      observationId: plainRpcObsId,
+      streamId: resStreamId,
+      offset: '-1'
+    })
+    await d.invoke('nativeWorkspaceMeta.release', { observationId: plainRpcObsId })
+
+    await expect
+      .poll(
+        async () => {
+          const res = await fetch(
+            `${riverrunOrigin}/ds/lody/${encodeURIComponent(reqStreamId)}?offset=-1`
+          )
+          return res.ok ? (await res.text()).includes('cutover-ping') : false
+        },
+        { timeout: 15000 }
+      )
+      .toBe(true)
+
+    expect(rendererStreamRequests).toEqual([])
+    expect(rendererStreamWebSockets).toEqual([])
+    await noCredentials()
+  } finally {
+    await d.dispose()
+  }
+})
+
 function selfhostServerId(serverOrigin: string) {
   return (
     new URL(serverOrigin).host.replace(/[^a-z0-9]+/g, '-') +

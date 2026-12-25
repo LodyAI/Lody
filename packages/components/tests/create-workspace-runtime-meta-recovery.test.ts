@@ -11,6 +11,7 @@ import {
 import type { LoroRepo, TransportAdapter, TransportSubscription } from 'loro-repo';
 import type { E2eeWorkspaceRuntime } from '@lody/platform';
 import { createE2eeContent } from '../src/providers/desktop-e2ee-content';
+import { setElectronIpcBridgeOverride } from '../src/lib/electron-ipc-client';
 
 const mocks = vi.hoisted(() => {
   const setTransportAdapter = vi.fn(async () => {});
@@ -168,28 +169,28 @@ const enableElectronLocalDataPlane = (): void => {
 
 vi.mock('loro-repo', async (importOriginal) => {
   const actual = await importOriginal<typeof import('loro-repo')>();
+  const makeMockRepo = async () =>
+    mocks.repoOverride ?? {
+      setTransportAdapter: mocks.setTransportAdapter,
+      addTransport: mocks.addTransport,
+      removeTransport: mocks.removeTransport,
+      refreshTransportRoutes: mocks.refreshTransportRoutes,
+      transportRooms: mocks.transportRooms,
+      joinMetaRoom: mocks.joinMetaRoom,
+      flush: mocks.flush,
+      destroy: mocks.destroy,
+      reconnect: mocks.reconnect,
+      listDoc: mocks.listDoc,
+      getDocMeta: mocks.getDocMeta,
+      watch: mocks.watch,
+      getMeta: () => mocks.metaFlock,
+      getReplicaCheckpointStore: mocks.getReplicaCheckpointStore,
+    };
   return {
     ...actual,
     LoroRepo: {
-      create: vi.fn(
-        async () =>
-          mocks.repoOverride ?? {
-            setTransportAdapter: mocks.setTransportAdapter,
-            addTransport: mocks.addTransport,
-            removeTransport: mocks.removeTransport,
-            refreshTransportRoutes: mocks.refreshTransportRoutes,
-            transportRooms: mocks.transportRooms,
-            joinMetaRoom: mocks.joinMetaRoom,
-            flush: mocks.flush,
-            destroy: mocks.destroy,
-            reconnect: mocks.reconnect,
-            listDoc: mocks.listDoc,
-            getDocMeta: mocks.getDocMeta,
-            watch: mocks.watch,
-            getMeta: () => mocks.metaFlock,
-            getReplicaCheckpointStore: mocks.getReplicaCheckpointStore,
-          }
-      ),
+      create: vi.fn(makeMockRepo),
+      createWithExternalMetadata: vi.fn(makeMockRepo),
     },
   };
 });
@@ -2069,6 +2070,80 @@ describe('createWorkspaceRuntime meta recovery lifecycle', () => {
       runtime.releaseSessionStoreRef(sessionId);
     } finally {
       await runtime.dispose();
+    }
+  });
+
+  it('routes plaintext presence and RPC through app-server without JS Streams when appServerStreams is true', async () => {
+    const invocations: Array<{ channel: string; payload: unknown }> = [];
+    const bridge = {
+      nativeWorkspaceMeta: true,
+      appServerStreams: true,
+      invoke: vi.fn(async (channel: string, payload?: unknown) => {
+        invocations.push({ channel, payload });
+        if (channel === 'nativeWorkspaceMeta.available') return true;
+        if (channel === 'nativeWorkspaceMeta.ownsTodayPages') return true;
+        if (channel === 'nativeWorkspaceMeta.ensurePlaintextRpcStream') return null;
+        if (channel === 'nativeWorkspaceMeta.observePlaintextRpcResponse') return null;
+        if (channel === 'loro.isConnected') return false;
+        return undefined;
+      }),
+      on: vi.fn(() => () => {}),
+      send: vi.fn(),
+    };
+    setElectronIpcBridgeOverride(bridge);
+    Object.assign(window, { __LODY_ELECTRON__: true, ipc: bridge });
+
+    mocks.repoOverride = {
+      metadataMode: 'external' as const,
+      setTransportAdapter: mocks.setTransportAdapter,
+      addTransport: mocks.addTransport,
+      removeTransport: mocks.removeTransport,
+      refreshTransportRoutes: mocks.refreshTransportRoutes,
+      transportRooms: mocks.transportRooms,
+      flush: mocks.flush,
+      destroy: mocks.destroy,
+      reconnect: mocks.reconnect,
+      listDoc: mocks.listDoc,
+      getDocMeta: mocks.getDocMeta,
+      watch: mocks.watch,
+      joinMetaRoom: mocks.joinMetaRoom,
+      getMeta: () => mocks.metaFlock,
+      getReplicaCheckpointStore: mocks.getReplicaCheckpointStore,
+      openFlockDoc: vi.fn(async () => ({
+        flock: { scan: vi.fn(() => []) },
+        syncOnce: vi.fn(async () => ({ ok: true, outcome: 'no-route', transports: [] })),
+      })),
+    } as unknown as LoroRepo;
+
+    const runtime = await createWorkspaceRuntime({
+      content: { mode: 'plaintext' },
+      streamsWebSocketEnabled: true,
+      workspaceSlug: 'workspace',
+      workspaceId: 'workspace-app-srv-plain' as WorkspaceId,
+      accountId: 'account-a',
+      apiBaseUrl: 'https://api.example.test',
+      syncMode: 'cloud',
+    });
+
+    try {
+      expect(runtime.streamsWebSocketEnabled).toBe(false);
+      await runtime.setAuthToken('synthetic-auth');
+      await flushPromises();
+
+      expect(mocks.streamsTransportConstructors).not.toHaveBeenCalled();
+      expect(vi.mocked(createLoroStreamsJsonStreamClient)).not.toHaveBeenCalled();
+      expect(mocks.presenceStart).toHaveBeenCalledWith(
+        expect.objectContaining({
+          webSocketEnabled: false,
+          baseUrl: 'https://app-server.invalid',
+        })
+      );
+      await expect(runtime.getWorkspaceStreamsGrant?.()).rejects.toThrow(
+        'app_server_owns_streams'
+      );
+    } finally {
+      await runtime.dispose();
+      setElectronIpcBridgeOverride(null);
     }
   });
 });
