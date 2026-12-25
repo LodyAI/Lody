@@ -95,8 +95,6 @@ export interface CloudCliPortOptions {
   runtimeArtifactsBaseUrl?: string;
   /** Explicit override for the cloud memory adapter (`null` disables it). */
   memoryStorage?: CloudMemoryStoragePort | null;
-  /** Opts into the public Cloud Memory HTTP transport against `authSiteUrl` when `memoryStorage` is omitted. */
-  cloudMemoryEnabled?: boolean;
   logger: Logger;
 }
 
@@ -1150,16 +1148,11 @@ export function createCloudCliPort(options: CloudCliPortOptions): CloudPort {
     memoryStorage:
       options.memoryStorage !== undefined
         ? options.memoryStorage
-        : options.cloudMemoryEnabled === true
-          ? (() => {
-              const cliFetch = getCliHttpFetch({ logger: options.logger });
-              return createCloudFsMemoryStoragePort({
-                apiBaseUrl: authSiteUrl,
-                getBearerToken: () => options.token,
-                fetch: cliFetch,
-              });
-            })()
-          : null,
+        : createCloudFsMemoryStoragePort({
+            apiBaseUrl: authSiteUrl,
+            getBearerToken: () => options.token,
+            fetch: getCliHttpFetch({ logger: options.logger }),
+          }),
     remoteAutomation: {
       verifyControl: async (input) => {
         const response = await getCliHttpFetch({ logger: options.logger })(
