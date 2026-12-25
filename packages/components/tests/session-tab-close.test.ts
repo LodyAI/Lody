@@ -343,6 +343,112 @@ describe('closeSideChatSession', () => {
     expect(markClosedCount).toBe(1);
     expect(reopenEvents).toEqual(['optimistic-close', 'mark-closed', 'terminate-started']);
   });
+
+  it('never deletes an unused side chat when the first readMeta or post-stop readMeta fails', async () => {
+    const { closeSideChatSession } = await import('../src/lib/session-tab-close');
+
+    // Case 1: first readMeta throws -> must NOT delete from fallbackMeta; only markClosed.
+    const firstFailEvents: string[] = [];
+    await closeSideChatSession({
+      fallbackMeta: { childSessionPlacement: 'side-panel', title: 'Unused' },
+      canDelete: true,
+      onOptimisticClose: () => firstFailEvents.push('optimistic-close'),
+      onRollback: () => firstFailEvents.push('rollback'),
+      onCloseFailed: () => firstFailEvents.push('close-failed'),
+      onStopMayStillRun: () => firstFailEvents.push('stop-warning'),
+      readMeta: async () => {
+        throw new Error('repo read failed');
+      },
+      markClosed: async () => {
+        firstFailEvents.push('mark-closed');
+      },
+      deleteSession: async () => {
+        firstFailEvents.push('delete');
+      },
+      terminateAgent: async () => {
+        firstFailEvents.push('terminate');
+        return { success: true };
+      },
+    });
+    expect(firstFailEvents).toEqual(['optimistic-close', 'mark-closed', 'terminate']);
+
+    // Case 2: first readMeta succeeds (unused), terminate succeeds, but post-stop readMeta throws -> must NOT delete; only markClosed.
+    const postStopFailEvents: string[] = [];
+    let reads = 0;
+    await closeSideChatSession({
+      fallbackMeta: { childSessionPlacement: 'side-panel', title: 'Unused' },
+      canDelete: true,
+      onOptimisticClose: () => postStopFailEvents.push('optimistic-close'),
+      onRollback: () => postStopFailEvents.push('rollback'),
+      onCloseFailed: () => postStopFailEvents.push('close-failed'),
+      onStopMayStillRun: () => postStopFailEvents.push('stop-warning'),
+      readMeta: async () => {
+        reads += 1;
+        if (reads === 1) {
+          return { deleted: false, meta: { childSessionPlacement: 'side-panel', title: 'Unused' } };
+        }
+        throw new Error('post-stop read failed');
+      },
+      markClosed: async () => {
+        postStopFailEvents.push('mark-closed');
+      },
+      deleteSession: async () => {
+        postStopFailEvents.push('delete');
+      },
+      terminateAgent: async () => {
+        postStopFailEvents.push('terminate-ok');
+        return { success: true };
+      },
+    });
+    expect(postStopFailEvents).toEqual(['optimistic-close', 'terminate-ok', 'mark-closed']);
+  });
+
+  it('invokes onClosePersisted once the close write settles (before remote stop finishes) and reinserts only the failed tab on rollback', async () => {
+    const { closeSideChatSession, reinsertSidePanelTabOnRollback } = await import(
+      '../src/lib/session-tab-close'
+    );
+    const events: string[] = [];
+    let resolveStop!: (r: { success: boolean }) => void;
+    const stopPromise = new Promise<{ success: boolean }>((resolve) => {
+      resolveStop = resolve;
+    });
+
+    const run = closeSideChatSession({
+      fallbackMeta: { childSessionPlacement: 'side-panel', lastMessageAt: 1_000 },
+      canDelete: true,
+      onOptimisticClose: () => events.push('optimistic-close'),
+      onClosePersisted: () => events.push('close-persisted'),
+      onRollback: () => events.push('rollback'),
+      onCloseFailed: () => events.push('close-failed'),
+      onStopMayStillRun: () => events.push('stop-warning'),
+      readMeta: async () => ({
+        deleted: false,
+        meta: { childSessionPlacement: 'side-panel', lastMessageAt: 1_000, isTabClosed: false },
+      }),
+      markClosed: async () => {
+        events.push('mark-closed');
+      },
+      deleteSession: async () => {
+        events.push('delete');
+      },
+      terminateAgent: () => {
+        events.push('terminate-started');
+        return stopPromise;
+      },
+    });
+
+    resolveStop({ success: true });
+    await run;
+    expect(events).toEqual(['optimistic-close', 'mark-closed', 'close-persisted']);
+
+    // Rollback only puts back the single failed tab without discarding tabs opened/reordered meanwhile.
+    expect(
+      reinsertSidePanelTabOnRollback(['viewer:a', 'session:other'], 'session:failed', 1)
+    ).toEqual(['viewer:a', 'session:failed', 'session:other']);
+    expect(
+      reinsertSidePanelTabOnRollback(['session:failed', 'viewer:a'], 'session:failed', 0)
+    ).toEqual(['session:failed', 'viewer:a']);
+  });
 });
 
 describe('archivedSideSessionsAtomFamily', () => {

@@ -1599,6 +1599,140 @@ describe('session command helpers', () => {
     }
   });
 
+  it('returns null from resolveVerifiedEncryptedMemberRole when upgrade is required, workspace is locked/missing key, refresh fails, or member was demoted/removed remotely', async () => {
+    const { resolveVerifiedEncryptedMemberRole } = await import('@/lib/e2ee/workspace-legacy');
+
+    // 1. Upgrade required -> null (never trusts stale role).
+    await expect(
+      resolveVerifiedEncryptedMemberRole({
+        isClosed: () => false,
+        refreshAndConfirm: async () => true,
+        readStatus: async () => ({
+          upgradeRequired: 42,
+          hasCurrentKey: true,
+          membershipId: 'm-1',
+        }),
+        readLedgerRole: async () => 'admin',
+      })
+    ).resolves.toBeNull();
+
+    // 2. No current key (locked / waiting for key) -> null.
+    await expect(
+      resolveVerifiedEncryptedMemberRole({
+        isClosed: () => false,
+        refreshAndConfirm: async () => true,
+        readStatus: async () => ({
+          upgradeRequired: null,
+          hasCurrentKey: false,
+          membershipId: 'm-1',
+        }),
+        readLedgerRole: async () => 'owner',
+      })
+    ).resolves.toBeNull();
+
+    // 3. Fresh ledger refresh fails / cannot be confirmed -> null.
+    await expect(
+      resolveVerifiedEncryptedMemberRole({
+        isClosed: () => false,
+        refreshAndConfirm: async () => false,
+        readStatus: async () => ({
+          upgradeRequired: null,
+          hasCurrentKey: true,
+          membershipId: 'm-1',
+        }),
+        readLedgerRole: async () => 'admin',
+      })
+    ).resolves.toBeNull();
+
+    // 4. Demoted or removed remotely since workspace was opened -> fresh catch-up sees member/null.
+    let remoteRole: 'owner' | 'admin' | 'member' | 'guest' | null = 'admin';
+    const readFresh = () =>
+      resolveVerifiedEncryptedMemberRole({
+        isClosed: () => false,
+        refreshAndConfirm: async () => true,
+        readStatus: async () => ({
+          upgradeRequired: null,
+          hasCurrentKey: true,
+          membershipId: 'm-1',
+        }),
+        readLedgerRole: async () => remoteRole,
+      });
+    await expect(readFresh()).resolves.toBe('admin');
+    remoteRole = 'member';
+    await expect(readFresh()).resolves.toBe('member');
+    remoteRole = null;
+    await expect(readFresh()).resolves.toBeNull();
+  });
+
+  it('fetches plain workspace role once before preflight and once before the first write across a multi-child delete', async () => {
+    const { assertCliSessionDeleteTargetAccess } = await import('./session');
+    const repo = await LoroRepo.create({});
+    const rootId = 'plain-root' as SessionId;
+    const childIds = ['plain-c1', 'plain-c2', 'plain-c3', 'plain-c4'] as SessionId[];
+    await repo.upsertDocMeta(getSessionRoomId(rootId), {
+      id: rootId,
+      title: 'Root',
+      userId: 'other-user',
+      machineId: 'm1',
+      isArchived: true,
+      createdAt: '2026-12-01T00:00:00.000Z',
+    });
+    for (const cid of childIds) {
+      await repo.upsertDocMeta(getSessionRoomId(cid), {
+        id: cid,
+        parentSessionId: rootId,
+        title: cid,
+        userId: 'other-user',
+        machineId: 'm1',
+        isArchived: true,
+        createdAt: '2026-12-01T00:01:00.000Z',
+      });
+    }
+    const manager = {
+      repo,
+      sync: async () => {},
+      syncMetaOrThrow: async () => {},
+      waitUntilMetaSynced: async () => true,
+      flush: async () => {},
+      cleanSessionDoc: async () => {},
+    } as unknown as LoroDocumentManager;
+
+    try {
+      let fetchCalls = 0;
+      let cachedRole: string | null = null;
+      await runSessionOperationWithSyncedMetadata(
+        manager,
+        rootId,
+        'delete',
+        async (targetId) => {
+          await assertCliSessionDeleteTargetAccess({
+            manager,
+            targetId,
+            currentUserId: 'admin-user',
+            workspaceRole: cachedRole,
+            env: {},
+            assertManagementAccess: async () => {
+              throw new Error('no machine access');
+            },
+          });
+        },
+        {
+          onBeforePhase: async () => {
+            fetchCalls += 1;
+            cachedRole = 'admin';
+          },
+        }
+      );
+      expect(fetchCalls).toBe(2);
+      expect(isLoroRepoDocDeleted(await repo.getDocMeta(getSessionRoomId(rootId)))).toBe(true);
+      for (const cid of childIds) {
+        expect(isLoroRepoDocDeleted(await repo.getDocMeta(getSessionRoomId(cid)))).toBe(true);
+      }
+    } finally {
+      await repo.destroy();
+    }
+  });
+
   it('filters local project candidates to authorized project ids before selection', () => {
     const authorizedProject = {
       id: 'authorized-project',

@@ -549,6 +549,7 @@ export interface LoroDocumentManagerOptions {
         | 'verifyEncryptedUserPrimary'
         | 'detachNativeEngine'
         | 'status'
+        | 'readVerifiedMemberRole'
       >
     >;
   streamsTokens?: CloudStreamsTokenPort | null;
@@ -793,6 +794,7 @@ export class LoroDocumentManager {
         | 'verifyEncryptedUserPrimary'
         | 'detachNativeEngine'
         | 'status'
+        | 'readVerifiedMemberRole'
       >
     >;
   private readonly streamsTokens: CloudStreamsTokenPort | null;
@@ -2214,9 +2216,14 @@ export class LoroDocumentManager {
   /** Encrypted workspaces: verified member role from the workspace's own member ledger. */
   async getVerifiedEncryptedMemberRole(): Promise<'owner' | 'admin' | 'member' | 'guest' | null> {
     const e2ee = this.encryptedWorkspace;
-    if (!e2ee?.status) return null;
+    if (!e2ee) return null;
+    if (e2ee.readVerifiedMemberRole) {
+      return await e2ee.readVerifiedMemberRole();
+    }
+    if (!e2ee.status) return null;
     try {
       const status = await e2ee.status();
+      if (status.upgradeRequired !== null || !status.hasCurrentKey) return null;
       return status.memberRole ?? null;
     } catch {
       return null;
@@ -2345,6 +2352,7 @@ export class LoroDocumentManager {
             | 'stopRpc'
             | 'detachNativeEngine'
             | 'status'
+            | 'readVerifiedMemberRole'
           >
         >;
       streamsTokens?: CloudStreamsTokenPort | null;

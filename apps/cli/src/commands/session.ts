@@ -1452,7 +1452,10 @@ export async function runSessionOperationWithSyncedMetadata(
   manager: LoroDocumentManager,
   sessionId: SessionId,
   operation: Extract<SessionOperation, 'archive' | 'restore' | 'delete'>,
-  assertCanManage: (sessionId: SessionId) => Promise<unknown>
+  assertCanManage: (sessionId: SessionId) => Promise<unknown>,
+  options?: {
+    onBeforePhase?: (phase: 'preflight' | 'write') => Promise<void>;
+  }
 ): Promise<SessionId[]> {
   const reason = `session.${operation}:${sessionId}`;
   await syncWorkspaceMetaForRead(manager, `${reason}:prewrite`);
@@ -1462,9 +1465,11 @@ export async function runSessionOperationWithSyncedMetadata(
     throw new Error(`Session ${sessionId} is not archived.`);
   }
   // Preflight the entire discovered set before any write or cleanup.
+  await options?.onBeforePhase?.('preflight');
   for (const target of targets) await assertCanManage(target.id);
   // Keep the root discoverable if deleting a child fails. Writes are not a
   // transaction; each owning machine observes state and reconciles resources.
+  await options?.onBeforePhase?.('write');
   for (const target of operation === 'delete' ? [...targets].reverse() : targets) {
     await assertCanManage(target.id);
     const roomId = getSessionRoomId(target.id);
@@ -7545,24 +7550,37 @@ const sessionDeleteCommand = new Command('delete')
         reason: `session.delete:${sessionId}:resolve`,
       });
       await withWorkspaceManager(auth, workspace, async (manager) => {
+        let phaseWorkspaceRole: string | null = null;
+        const refreshPhaseRole = async () => {
+          if (manager.isEncryptedWorkspace()) {
+            phaseWorkspaceRole = await manager.getVerifiedEncryptedMemberRole();
+            return;
+          }
+          try {
+            const freshWorkspaces = await listWorkspacesForToken(auth.token);
+            phaseWorkspaceRole =
+              freshWorkspaces.find((entry) => entry.id === workspace.id)?.role ?? null;
+          } catch {
+            phaseWorkspaceRole = null;
+          }
+        };
         const childSessionIds = await runSessionOperationWithSyncedMetadata(
           manager,
           sessionId,
           'delete',
           async (targetId) => {
             await assertCliSessionDeleteTargetAccess({
-              manager,
+              manager: manager.isEncryptedWorkspace()
+                ? {
+                    repo: manager.repo,
+                    isEncryptedWorkspace: () => true,
+                    getVerifiedEncryptedMemberRole: async () =>
+                      phaseWorkspaceRole as 'owner' | 'admin' | 'member' | 'guest' | null,
+                  }
+                : manager,
               targetId,
               currentUserId: auth.userId,
-              workspaceRole: workspace.role,
-              resolveWorkspaceRole: async () => {
-                try {
-                  const freshWorkspaces = await listWorkspacesForToken(auth.token);
-                  return freshWorkspaces.find((entry) => entry.id === workspace.id)?.role ?? null;
-                } catch {
-                  return null;
-                }
-              },
+              workspaceRole: phaseWorkspaceRole,
               assertManagementAccess: (id) =>
                 assertSessionManagementAccess({
                   auth,
@@ -7571,7 +7589,8 @@ const sessionDeleteCommand = new Command('delete')
                   sessionId: id,
                 }),
             });
-          }
+          },
+          { onBeforePhase: refreshPhaseRole }
         );
 
         if (options.json) {

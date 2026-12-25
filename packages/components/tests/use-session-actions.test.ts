@@ -1467,6 +1467,98 @@ describe('useSessionActions', () => {
     }
   });
 
+  it('useSessionDeleteGuard directly calls assertCanManageSessions when an admin who owns the conversation is demoted during getDocMeta (mutation M4)', async () => {
+    const { useSessionDeleteGuard } = await import('../src/hooks/use-session-delete-guard');
+    const repo = await LoroRepo.create({});
+    const ownedByActor = {
+      id: 'm4-owned-by-actor' as SessionId,
+      machineId: 'no-access-machine',
+      userId: 'actor-user',
+      isArchived: true,
+      title: 'Owned by actor without machine access',
+      createdAt: '2026-08-24T00:00:00.000Z',
+    } as SessionMeta;
+    await repo.upsertDocMeta(getSessionRoomId(ownedByActor.id), ownedByActor);
+
+    const workspaceId = 'workspace-1' as WorkspaceId;
+    const roleStore = createPlatformStore<{
+      status: 'ready';
+      activeWorkspaceId: string;
+      workspaces: { id: string; name: string; slug: string; role: string }[];
+    }>({
+      status: 'ready',
+      activeWorkspaceId: workspaceId,
+      workspaces: [{ id: workspaceId, name: 'WS', slug: 'ws', role: 'admin' }],
+    });
+    const runtime = createRuntime({ repo, writer: createDirectWorkspaceWriter({ repo } as never) });
+    Object.assign(runtime, { accountId: 'actor-user' });
+
+    const store = createStore();
+    store.set(runtimeAtom, runtime);
+    store.set(currentWorkspaceIdAtom, runtime.workspaceId);
+    store.set(userAtom, { id: 'actor-user', email: 'a@example.test', name: 'Actor' } as never);
+    const platform: PlatformProvider = {
+      ...testPlatform,
+      workspaces: {
+        ...testPlatform.workspaces,
+        state: roleStore as never,
+      },
+      identity: {
+        ...testPlatform.identity,
+        session: createStaticStore({ status: 'authenticated', user: { id: 'actor-user' } }),
+      },
+    };
+
+    let guardFn: ((sessionIds: readonly SessionId[]) => Promise<void>) | null = null;
+    const assertCanManageSessions = vi.fn(async () => {
+      throw Object.assign(new Error('No machine access'), { code: 'session_management_denied' });
+    });
+
+    function GuardProbe() {
+      guardFn = useSessionDeleteGuard(runtime, assertCanManageSessions);
+      return null;
+    }
+
+    const container = document.createElement('div');
+    document.body.appendChild(container);
+    const root = createRoot(container);
+    try {
+      await act(async () => {
+        root.render(
+          createElement(
+            PlatformContext.Provider,
+            { value: platform },
+            createElement(Provider, { store }, createElement(GuardProbe))
+          )
+        );
+      });
+
+      const originalGetDocMeta = repo.getDocMeta.bind(repo);
+      vi.spyOn(repo, 'getDocMeta').mockImplementation(async (roomId) => {
+        const res = await originalGetDocMeta(roomId);
+        // Demote DURING useSessionDeleteGuard's own getDocMeta read (after startedAsAdmin === true).
+        roleStore.set({
+          status: 'ready',
+          activeWorkspaceId: workspaceId,
+          workspaces: [{ id: workspaceId, name: 'WS', slug: 'ws', role: 'member' }],
+        });
+        return res;
+      });
+
+      await expect(guardFn!([ownedByActor.id])).rejects.toMatchObject({
+        code: 'session_management_denied',
+      });
+      expect(assertCanManageSessions).toHaveBeenCalledTimes(1);
+    } finally {
+      await act(async () => {
+        root.unmount();
+      });
+      container.remove();
+      vi.restoreAllMocks();
+      await repo.destroy();
+    }
+  });
+
   it.each(['account', 'workspace', 'runtime', 'logout'] as const)(
     'fences a retained management callback when %s changes during its Repo read',
     async (changed) => {

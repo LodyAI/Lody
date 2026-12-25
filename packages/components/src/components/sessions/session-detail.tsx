@@ -196,6 +196,7 @@ import {
   childSessionsAtomFamily,
   archivedChildSessionsAtomFamily,
   archivedSideSessionsAtomFamily,
+  setDocMetaByRoomIdAtom,
   sideSessionsAtomFamily,
   docMetaCacheReadyAtom,
   sessionMetaCacheSettledAtomFamily,
@@ -399,7 +400,11 @@ import {
 } from '@/lib/session-workspace-path';
 import { GitLabIcon } from '@/lib/git-host-presentation';
 import { getSessionProjectAnalytics } from '@/lib/session-repo';
-import { closePersistedSessionTab, closeSideChatSession } from '@/lib/session-tab-close';
+import {
+  closePersistedSessionTab,
+  closeSideChatSession,
+  reinsertSidePanelTabOnRollback,
+} from '@/lib/session-tab-close';
 import {
   isSessionDeleteDeniedError,
   useCanPermanentlyDeleteSession,
@@ -1930,10 +1935,24 @@ const SessionDetail = ({
   const [closingSideSessionIds, setClosingSideSessionIds] = useState<Set<SessionId>>(
     () => new Set()
   );
-  const closingSideSessionIdsRef = useRef<Set<SessionId>>(new Set());
-  const [optimisticallyClosedSideSessionIds, setOptimisticallyClosedSideSessionIds] = useState<
-    Set<SessionId>
-  >(() => new Set());
+  const sideChatCloseOpSeqRef = useRef(0);
+  const activeSideChatCloseOpByIdRef = useRef<Map<SessionId, number>>(new Map());
+  const [optimisticallyClosedSideSessions, setOptimisticallyClosedSideSessions] = useState<
+    Map<SessionId, number>
+  >(() => new Map());
+  const activeViewContextRef = useRef<{
+    sessionId: SessionId;
+    runtime: typeof runtime;
+    mounted: boolean;
+  }>({ sessionId, runtime, mounted: true });
+  activeViewContextRef.current.sessionId = sessionId;
+  activeViewContextRef.current.runtime = runtime;
+  useEffect(() => {
+    activeViewContextRef.current.mounted = true;
+    return () => {
+      activeViewContextRef.current.mounted = false;
+    };
+  }, []);
   // Every side chat is a durable tab, so mounting them all would open one Loro
   // session doc per side chat on every session-detail mount — even for a user
   // who never expands the panel. A side chat mounts when it is first selected
@@ -1984,8 +2003,8 @@ const SessionDetail = ({
     setWorktreeAvailabilityBySessionId({});
     worktreeAvailabilityRequestRef.current = new Set();
     setClosingSideSessionIds(new Set());
-    closingSideSessionIdsRef.current.clear();
-    setOptimisticallyClosedSideSessionIds(new Set());
+    activeSideChatCloseOpByIdRef.current.clear();
+    setOptimisticallyClosedSideSessions(new Map());
     setMountedSideSessionIds(new Set());
     setMountedChatSessionIds(new Set());
     setTabOrderState(readStoredTabOrder(sessionId));
@@ -2033,31 +2052,11 @@ const SessionDetail = ({
     () =>
       workspaceSideSessions.filter(
         (sideSession) =>
-          !optimisticallyClosedSideSessionIds.has(sideSession.id) &&
+          !optimisticallyClosedSideSessions.has(sideSession.id) &&
           !isSessionTabClosed(sideSession, isWorkspaceArchived)
       ),
-    [workspaceSideSessions, optimisticallyClosedSideSessionIds, isWorkspaceArchived]
+    [workspaceSideSessions, optimisticallyClosedSideSessions, isWorkspaceArchived]
   );
-  useEffect(() => {
-    setOptimisticallyClosedSideSessionIds((current) => {
-      if (current.size === 0) return current;
-      const openInMeta = new Set(
-        workspaceSideSessions
-          .filter((sideSession) => !isSessionTabClosed(sideSession, isWorkspaceArchived))
-          .map((sideSession) => sideSession.id)
-      );
-      let changed = false;
-      const next = new Set<SessionId>();
-      for (const id of current) {
-        if (openInMeta.has(id)) {
-          next.add(id);
-        } else {
-          changed = true;
-        }
-      }
-      return changed ? next : current;
-    });
-  }, [workspaceSideSessions, isWorkspaceArchived]);
   const visibleSideSessions = useMemo(
     () =>
       optimisticSideSessions.length > 0
@@ -3611,10 +3610,10 @@ const SessionDetail = ({
       const restoresArchivedChild =
         target !== undefined && isArchivedOutsideWorkspace(target, isWorkspaceArchived);
       if (isSideChatTarget) {
-        closingSideSessionIdsRef.current.delete(tabSessionId);
-        setOptimisticallyClosedSideSessionIds((current) => {
+        activeSideChatCloseOpByIdRef.current.delete(tabSessionId);
+        setOptimisticallyClosedSideSessions((current) => {
           if (!current.has(tabSessionId)) return current;
-          const next = new Set(current);
+          const next = new Map(current);
           next.delete(tabSessionId);
           return next;
         });
@@ -6454,34 +6453,57 @@ const SessionDetail = ({
   ]);
   const handleCloseSideSession = useCallback(
     async (sideSessionId: SessionId) => {
+      if (isWorkspaceArchived) {
+        return;
+      }
       if (forkController.isOptimisticFork(sideSessionId)) {
         forkController.dismissFork(sideSessionId);
         return;
       }
-      if (!runtime || closingSideSessionIdsRef.current.has(sideSessionId)) {
+      if (!runtime || activeSideChatCloseOpByIdRef.current.has(sideSessionId)) {
         return;
       }
       const sideSession = visibleSideSessions.find((candidate) => candidate.id === sideSessionId);
       if (!sideSession) {
         return;
       }
-      closingSideSessionIdsRef.current.add(sideSessionId);
+      const opId = ++sideChatCloseOpSeqRef.current;
+      const originSessionId = sessionId;
+      const originRuntime = runtime;
+      const isCurrentOp = () => activeSideChatCloseOpByIdRef.current.get(sideSessionId) === opId;
+      const isSameView = () =>
+        activeViewContextRef.current.mounted &&
+        activeViewContextRef.current.sessionId === originSessionId &&
+        activeViewContextRef.current.runtime === originRuntime;
+      const isSameWorkspaceMounted = () =>
+        activeViewContextRef.current.mounted &&
+        activeViewContextRef.current.runtime === originRuntime;
+
+      activeSideChatCloseOpByIdRef.current.set(sideSessionId, opId);
       setClosingSideSessionIds((current) => new Set(current).add(sideSessionId));
 
       const sideTabId = getSideSessionPanelTabId(sideSessionId);
-      const prevTabOrder = sidePanelTabOrder;
-      const prevSidebarOpen = isSidebarOpen;
-      const prevActiveTabId =
-        activeSideSessionId !== null
-          ? getSideSessionPanelTabId(activeSideSessionId)
-          : activeSidebarTab;
+      const originalTabIndex = sidePanelTabOrder.indexOf(sideTabId);
+
+      const clearOptimisticForOp = () => {
+        setOptimisticallyClosedSideSessions((current) => {
+          if (current.get(sideSessionId) !== opId) return current;
+          const next = new Map(current);
+          next.delete(sideSessionId);
+          return next;
+        });
+      };
 
       try {
         await closeSideChatSession({
           fallbackMeta: sideSession,
           canDelete: canDeleteSession(sideSession, activeSession),
           onOptimisticClose: () => {
-            setOptimisticallyClosedSideSessionIds((current) => new Set(current).add(sideSessionId));
+            setOptimisticallyClosedSideSessions((current) => {
+              const next = new Map(current);
+              next.set(sideSessionId, opId);
+              return next;
+            });
             clearDetachedDrillStack(sideTabId);
             if (detachedPanels.detachedTabIds.has(sideTabId)) {
               detachedPanels.dockTab(sideTabId);
@@ -6500,22 +6522,33 @@ const SessionDetail = ({
               selectSidePanelTab(fallbackTabId);
             }
           },
+          onClosePersisted: (snapshot) => {
+            if (!isSameWorkspaceMounted()) return;
+            if (snapshot && !snapshot.deleted && snapshot.meta) {
+              jotaiStore.set(
+                setDocMetaByRoomIdAtom,
+                getSessionRoomId(sideSessionId),
+                snapshot.meta
+              );
+            }
+            if (isSameView()) {
+              clearOptimisticForOp();
+            }
+          },
           onRollback: () => {
-            setOptimisticallyClosedSideSessionIds((current) => {
-              if (!current.has(sideSessionId)) return current;
-              const next = new Set(current);
-              next.delete(sideSessionId);
-              return next;
-            });
-            setSidePanelTabOrder(prevTabOrder);
-            setIsSidebarOpen(prevSidebarOpen);
-            selectSidePanelTab(prevActiveTabId);
+            if (!isCurrentOp() || !isSameView()) return;
+            clearOptimisticForOp();
+            setSidePanelTabOrder((current) =>
+              reinsertSidePanelTabOnRollback(current, sideTabId, originalTabIndex)
+            );
           },
           onCloseFailed: (error) => {
             console.error('Failed to close side session', { sideSessionId, error });
+            if (!isCurrentOp() || !isSameWorkspaceMounted()) return;
             toast.error(t('sessions.sideSession.closeFailed', 'Unable to close side chat'));
           },
           onStopMayStillRun: () => {
+            if (!isCurrentOp() || !isSameView()) return;
             toast.info(
               t(
                 'sessions.sideSession.stopMayStillRun',
@@ -6524,7 +6557,7 @@ const SessionDetail = ({
             );
           },
           readMeta: async () => {
-            const entry = await runtime.repo.getDocMeta(getSessionRoomId(sideSessionId));
+            const entry = await originRuntime.repo.getDocMeta(getSessionRoomId(sideSessionId));
             return {
               deleted: isLoroRepoDocDeleted(entry),
               meta: entry?.meta as SessionMeta | undefined,
@@ -6533,32 +6566,39 @@ const SessionDetail = ({
           markClosed: () => setSessionTabClosed(sideSessionId, true),
           deleteSession: () => deleteSessions([sideSessionId]),
           terminateAgent: () =>
-            runtime.requestSessionTerminate(sideSession.machineId, sideSessionId, {
+            originRuntime.requestSessionTerminate(sideSession.machineId, sideSessionId, {
               timeoutMs: 30_000,
             }),
         });
       } finally {
-        closingSideSessionIdsRef.current.delete(sideSessionId);
-        setClosingSideSessionIds((current) => {
-          const next = new Set(current);
-          next.delete(sideSessionId);
-          return next;
-        });
+        if (isCurrentOp()) {
+          activeSideChatCloseOpByIdRef.current.delete(sideSessionId);
+          if (isSameView()) {
+            clearOptimisticForOp();
+            setClosingSideSessionIds((current) => {
+              if (!current.has(sideSessionId)) return current;
+              const next = new Set(current);
+              next.delete(sideSessionId);
+              return next;
+            });
+          }
+        }
       }
     },
     [
       activeSession,
       activeSideSessionId,
-      activeSidebarTab,
       canDeleteSession,
       clearDetachedDrillStack,
       deleteSessions,
       detachedPanels,
       forkController.dismissFork,
       forkController.isOptimisticFork,
-      isSidebarOpen,
+      isWorkspaceArchived,
+      jotaiStore,
       runtime,
       selectSidePanelTab,
+      sessionId,
       setSessionTabClosed,
       sidePanelTabIds,
       sidePanelTabOrder,

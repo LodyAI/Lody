@@ -47,18 +47,36 @@ export type SideChatCloseMetaSnapshot = {
 export type CloseSideChatOutcome = 'closed' | 'deleted' | 'already-deleted' | 'failed';
 
 /**
+ * Reinserts only the failed side-chat tab on rollback without overwriting tab
+ * additions, removals, or reorderings the user made while the close was in flight.
+ */
+export function reinsertSidePanelTabOnRollback(
+  currentOrder: readonly string[],
+  tabId: string,
+  originalIndex: number
+): string[] {
+  if (currentOrder.includes(tabId)) return [...currentOrder];
+  const next = [...currentOrder];
+  const insertAt =
+    originalIndex >= 0 ? Math.min(originalIndex, next.length) : next.length;
+  next.splice(insertAt, 0, tabId);
+  return next;
+}
+
+/**
  * Closes a persisted side chat without holding the UI on remote agent
  * termination. For a used side chat, `onOptimisticClose` runs synchronously,
  * `isTabClosed: true` is persisted first, and agent termination runs only
  * afterwards if the side chat is still closed. An unused side chat that can be
  * deleted keeps the safe stop-before-delete order so an active start is not
  * deleted out from under a running agent, falling back to `markClosed` if stop
- * fails.
+ * fails or if current metadata cannot be read.
  */
 export async function closeSideChatSession(options: {
   fallbackMeta: TabUsageMeta | undefined;
   canDelete?: boolean;
   onOptimisticClose: () => void;
+  onClosePersisted?: (snapshot: SideChatCloseMetaSnapshot | null) => void;
   onRollback: () => void;
   onCloseFailed: (error: unknown) => void;
   onStopMayStillRun: () => void;
@@ -88,14 +106,22 @@ export async function closeSideChatSession(options: {
 
   const initial = await tryReadMeta();
   if (initial?.deleted) {
+    options.onClosePersisted?.(initial);
     return 'already-deleted';
   }
-  const initialMeta = initial?.meta ?? options.fallbackMeta;
+  // Never take the permanent-delete path from fallback metadata when the live
+  // metadata could not be read: a message may have arrived meanwhile.
+  const canTryUnusedDelete =
+    initial !== null &&
+    initial.meta !== undefined &&
+    isUnusedSessionTab(initial.meta) &&
+    options.canDelete !== false;
 
-  if (initialMeta && isUnusedSessionTab(initialMeta) && options.canDelete !== false) {
+  if (canTryUnusedDelete) {
     const stopped = await tryTerminate();
     const afterStop = await tryReadMeta();
     if (afterStop?.deleted) {
+      options.onClosePersisted?.(afterStop);
       return 'already-deleted';
     }
     if (!stopped) {
@@ -104,24 +130,29 @@ export async function closeSideChatSession(options: {
       } catch (error) {
         const afterFailure = await tryReadMeta();
         if (afterFailure?.deleted) {
+          options.onClosePersisted?.(afterFailure);
           return 'already-deleted';
         }
         options.onRollback();
         options.onCloseFailed(error);
         return 'failed';
       }
+      options.onClosePersisted?.(await tryReadMeta());
       options.onStopMayStillRun();
       return 'closed';
     }
 
-    const latestMeta = afterStop?.meta ?? initialMeta;
-    if (latestMeta && isUnusedSessionTab(latestMeta)) {
+    // If the post-stop read failed (`afterStop === null`), do not fall back to
+    // earlier metadata to delete: mark closed instead.
+    if (afterStop !== null && afterStop.meta && isUnusedSessionTab(afterStop.meta)) {
       try {
         await options.deleteSession();
+        options.onClosePersisted?.({ deleted: true, meta: undefined });
         return 'deleted';
       } catch (error) {
         const afterFailure = await tryReadMeta();
         if (afterFailure?.deleted) {
+          options.onClosePersisted?.(afterFailure);
           return 'already-deleted';
         }
         options.onRollback();
@@ -132,10 +163,12 @@ export async function closeSideChatSession(options: {
 
     try {
       await options.markClosed();
+      options.onClosePersisted?.(await tryReadMeta());
       return 'closed';
     } catch (error) {
       const afterFailure = await tryReadMeta();
       if (afterFailure?.deleted) {
+        options.onClosePersisted?.(afterFailure);
         return 'already-deleted';
       }
       options.onRollback();
@@ -149,6 +182,7 @@ export async function closeSideChatSession(options: {
   } catch (error) {
     const afterFailure = await tryReadMeta();
     if (afterFailure?.deleted) {
+      options.onClosePersisted?.(afterFailure);
       return 'already-deleted';
     }
     options.onRollback();
@@ -158,8 +192,10 @@ export async function closeSideChatSession(options: {
 
   // Never write `isTabClosed` again after the first write. Before asking the
   // remote agent to stop, verify the side chat was not deleted or reopened
-  // meanwhile on this or another device.
+  // meanwhile on this or another device, and settle the optimistic mark from
+  // the stored snapshot.
   const beforeStop = await tryReadMeta();
+  options.onClosePersisted?.(beforeStop);
   if (beforeStop?.deleted) {
     return 'already-deleted';
   }
