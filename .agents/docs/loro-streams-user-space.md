@@ -28,6 +28,9 @@ Loro Streams splits each stream path segment on the **first `:`** into
 | Code Collab Flock indexes             | `{workspaceId}:fi:{owner}`, `{workspaceId}:fis:{owner}`              | `getCodeCollabFileIndexFlockDocId` / `SignalFlockDocId`                                                           |
 | Prompt Shortcuts                      | `{workspaceId}:shortcut-index`, `{workspaceId}:shortcut:{bodyDocId}` | [`prompt-shortcuts/access.ts`](../../packages/shared/src/prompt-shortcuts/access.ts)                              |
 | Encrypted workspace device notes      | `{workspaceId}:dn`                                                   | `getE2eeDeviceNotesFlockDocId` in [`e2ee-device-notes.ts`](../../packages/shared/src/e2ee-device-notes.ts)        |
+| Bot per-Bot operational state         | `{workspaceId}:bot:{botKey}`                                         | `getBotStateFlockDocId` in [`bot-flock.ts`](../../packages/shared/src/bot-flock.ts)                               |
+| Bot cross-member collaboration inbox  | `{workspaceId}:br`                                                   | `getBotRequestsFlockDocId` in [`bot-flock.ts`](../../packages/shared/src/bot-flock.ts)                            |
+| Bot custom avatar blobs               | `{workspaceId}:ba`                                                   | `getBotAvatarsFlockDocId` in [`bot-flock.ts`](../../packages/shared/src/bot-flock.ts)                             |
 | Encrypted content and control ledgers | `{workspaceId}:...`, `{workspaceId}:ledger:{genesisHash}`            | Workspace E2EE stream builders                                                                                    |
 
 ## Forbidden anti-pattern

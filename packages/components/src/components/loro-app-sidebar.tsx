@@ -4430,6 +4430,7 @@ export function LoroAppSidebar({
   );
   const {
     primaryBot,
+    primaryBotAvatarUrl,
     primaryBotBadgeCount: botBadgeCount,
     specialistBots,
     specialistBotItems,
@@ -5718,7 +5719,7 @@ export function LoroAppSidebar({
         }
         botBadge={botBadgeCount}
         botName={primaryBot?.name ?? null}
-        botAvatarUrl={primaryBot?.avatarUrl ?? null}
+        botAvatarUrl={primaryBotAvatarUrl}
         hasBot={Boolean(primaryBot)}
         specialistBotsSlot={
           botModeEnabled ? (

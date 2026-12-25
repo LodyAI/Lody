@@ -15,6 +15,7 @@ import {
   readWorkspaceBotForSession,
   resolveBotSessionBootstrap,
   resolveEffectiveTurnMemoryBinding,
+  type BotConnectedChannelsReader,
   type MemoryBootstrapReader,
 } from '@/bot/bot-catalog';
 import { verifyAutomationWorktreeHeads } from './automation-worktree';
@@ -991,6 +992,7 @@ export type SessionExecutionServiceDeps = {
   /** Evict idle sessions if system memory is under pressure */
   evictForMemoryPressure: (excludeSessionId?: SessionId) => Promise<MemoryPressureEvictionResult>;
   readMemoryBootstrap?: MemoryBootstrapReader;
+  listBotConnectedChannels?: BotConnectedChannelsReader;
 };
 
 const shouldRedactEnvKey = (key: string): boolean => /token|secret|password|passwd|key/i.test(key);
@@ -8212,6 +8214,7 @@ export class SessionExecutionService {
       const restoreBotBootstrap = yield* self.tryPromise(() =>
         resolveBotSessionBootstrap(self.deps.workspaceDocument.repo, message.workspaceId, meta, {
           readMemoryBootstrap: self.deps.readMemoryBootstrap,
+          listConnectedChannels: self.deps.listBotConnectedChannels,
           requesterUserId: userId,
           explicitMemory: acpSessionConfig.memory,
         })
@@ -9378,6 +9381,7 @@ export class SessionExecutionService {
       existingMeta,
       {
         readMemoryBootstrap: this.deps.readMemoryBootstrap,
+        listConnectedChannels: this.deps.listBotConnectedChannels,
         requesterUserId: message.userId,
         explicitMemory: acpSessionConfig.memory,
       }

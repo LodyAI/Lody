@@ -105,6 +105,8 @@ vi.mock('../src/lib/app-platform', () => ({
 }));
 vi.mock('../src/hooks/use-workspace-catalog', () => ({
   useWorkspaceCatalog: () => mocks.catalog ?? EMPTY_WORKSPACE_CATALOG,
+  useWorkspaceCatalogSelector: <T,>(selector: (snapshot: typeof EMPTY_WORKSPACE_CATALOG) => T) =>
+    selector(mocks.catalog ?? EMPTY_WORKSPACE_CATALOG),
 }));
 vi.mock('../src/hooks/use-machine-flock-agent-configs', () => ({
   useMachineFlockAgentConfigsForMachineIds: () => {},

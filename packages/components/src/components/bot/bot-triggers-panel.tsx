@@ -89,11 +89,7 @@ import { usePoll } from '@/hooks/use-poll';
 import { useSchedules } from '@/hooks/use-schedules';
 import { useStableNow } from '@/hooks/use-stable-now';
 import { useWorkspaceAgentRoles } from '@/hooks/use-workspace-agent-roles';
-import {
-  useWorkspaceBotById,
-  useWorkspaceBotConnections,
-  useWorkspaceBotTriggers,
-} from '@/hooks/use-workspace-bots-catalog';
+import { useWorkspaceBotById } from '@/hooks/use-workspace-bots-catalog';
 import { feishuConnectionUiPlugin, type ConnectionPluginUiDefinition } from './feishu-connector-ui';
 import {
   connectorStyles,
@@ -1627,9 +1623,6 @@ export function BotConnectorsPanel({
   const currentUserId = useWorkspaceLocalAccountId();
   const runtime = useAtomValue(activeWorkspaceRuntimeAtom);
   const resolvedBot = useWorkspaceBotById(botId ?? coordinatorSessionId);
-  const effectiveBotId = botId ?? resolvedBot?.id;
-  const flockTriggers = useWorkspaceBotTriggers(effectiveBotId);
-  const flockConnections = useWorkspaceBotConnections(effectiveBotId);
   const coordinatorSession = useAtomValue(
     sessionMetaAtomFamily(getSessionRoomId(coordinatorSessionId))
   ) as SessionMeta | undefined;
@@ -1640,7 +1633,8 @@ export function BotConnectorsPanel({
   const [view, setView] = useState<PanelView>({ kind: 'list' });
   const [connectorsStatus, setConnectorsStatus] = useState<BotConnectorStatusSummary | null>(null);
   const [lastCheckAtByTriggerId, setLastCheckAtByTriggerId] = useState<Record<string, number>>({});
-  const [daemonConnections, setDaemonConnections] = useState<BotConnectionDoc[] | null>(null);
+  const [daemonTriggers, setDaemonTriggers] = useState<BotTriggerDoc[]>([]);
+  const [daemonConnections, setDaemonConnections] = useState<BotConnectionDoc[]>([]);
   const [connectionRuntimeById, setConnectionRuntimeById] = useState<
     Record<string, BotConnectionRuntimeStatus>
   >({});
@@ -1660,32 +1654,19 @@ export function BotConnectorsPanel({
     agentConfigId: resolvedBot?.agentConfigId ?? coordinatorSession?.agentConfigId,
   });
 
-  const mountedConnections = useMemo(() => {
-    const merged = new Map<string, BotConnectionDoc>();
-    for (const conn of Object.values(flockConnections)) {
-      if (
-        daemonConnections !== null &&
-        effectiveMachineId &&
-        conn.machineId === effectiveMachineId
-      ) {
-        continue;
-      }
-      merged.set(conn.id, conn);
-    }
-    if (daemonConnections !== null) {
-      for (const conn of daemonConnections) {
-        merged.set(conn.id, conn);
-      }
-    }
-    return [...merged.values()].sort(
-      (a, b) => (a.createdAt || 0) - (b.createdAt || 0) || a.id.localeCompare(b.id)
-    );
-  }, [daemonConnections, effectiveMachineId, flockConnections]);
+  const mountedConnections = useMemo(
+    () =>
+      [...daemonConnections].sort(
+        (a, b) => (a.createdAt || 0) - (b.createdAt || 0) || a.id.localeCompare(b.id)
+      ),
+    [daemonConnections]
+  );
 
   useEffect(() => {
     setView({ kind: 'list' });
     setLastCheckAtByTriggerId({});
-    setDaemonConnections(null);
+    setDaemonTriggers([]);
+    setDaemonConnections([]);
     setConnectionRuntimeById({});
     setPendingPairings([]);
     setChannelContexts([]);
@@ -1700,8 +1681,10 @@ export function BotConnectorsPanel({
       }
     }
 
+    const triggersById = new Map<string, BotTriggerDoc>();
     const items: UnifiedMountedItem[] = [];
-    for (const doc of Object.values(flockTriggers)) {
+    for (const doc of daemonTriggers) {
+      triggersById.set(doc.id, doc);
       if (doc.id.startsWith('sched:')) continue;
       const liveCheckAt = Math.max(doc.lastCheckAt ?? 0, lastCheckAtByTriggerId[doc.id] ?? 0);
       const localizedSummary =
@@ -1724,7 +1707,7 @@ export function BotConnectorsPanel({
     }
 
     for (const row of schedules.rows) {
-      const policyDoc = flockTriggers[schedulePolicyTriggerId(row.scheduleId)];
+      const policyDoc = triggersById.get(schedulePolicyTriggerId(row.scheduleId));
       const targetsCurrentSession =
         row.destination.kind === 'existing_session' &&
         row.destination.sessionId === coordinatorSessionId;
@@ -1750,7 +1733,7 @@ export function BotConnectorsPanel({
     return items;
   }, [
     coordinatorSessionId,
-    flockTriggers,
+    daemonTriggers,
     i18n.language,
     lastCheckAtByTriggerId,
     schedules.rows,
@@ -1768,6 +1751,7 @@ export function BotConnectorsPanel({
             : reply.lastCheckAtByTriggerId
         );
       }
+      if (reply.triggers) setDaemonTriggers(reply.triggers);
       if (reply.connections) setDaemonConnections(reply.connections);
       if (reply.connectionRuntimeById) setConnectionRuntimeById(reply.connectionRuntimeById);
       if (reply.pendingPairings) setPendingPairings(reply.pendingPairings);

@@ -29,6 +29,7 @@ import { useVisibleMachineMetas } from '@/hooks/use-visible-machine-metas';
 import { useWorkspaceBotActions } from '@/hooks/use-workspace-bots-catalog';
 import { useWorkspaceLocalAccountId } from '@/lib/e2ee-account';
 import { toast } from '@/lib/toast';
+import { writeWorkspaceBotAvatar } from '@/lib/workspace-catalog-write';
 import {
   BotAvatarPicker,
   BotMachineAgentPicker,
@@ -469,6 +470,9 @@ export function BotOnboarding({
         agentConfig,
       });
 
+      const avatarRev = avatarUrl
+        ? await writeWorkspaceBotAvatar(runtime, botId, avatarUrl)
+        : undefined;
       const now = Date.now();
       await upsertBot({
         v: 1,
@@ -477,7 +481,7 @@ export function BotOnboarding({
         ownerUserId: userId,
         visibility: 'workspace',
         name,
-        ...(avatarUrl ? { avatarUrl } : {}),
+        ...(avatarRev ? { avatarRev } : {}),
         activeSessionId: created.sessionId,
         machineId,
         agentConfigId: agentConfig.id,

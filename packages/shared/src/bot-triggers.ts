@@ -1,6 +1,6 @@
 import { z } from 'zod';
 import { escapeJsonForXmlTag, formatJsonTagEnvelope, parseJsonTagEnvelope } from './bot-envelope';
-import { isPlainRecord, normalizeNonNegativeTimestamp } from './bot-normalize';
+import { isPlainRecord } from './bot-normalize';
 import {
   BotConnectionConfigSchema,
   BotConnectionSecretInputSchema,
@@ -250,26 +250,30 @@ export function resolveEffectivePrimaryChatDelivery(policy: {
   return policy.primaryChatDelivery ?? 'fallback_on_failure';
 }
 
-export interface BotTriggerDoc {
-  id: string;
-  pluginId: ConnectorPluginId;
-  scheduleId?: string;
-  title: string;
-  enabled: boolean;
-  summary?: string;
-  config?: ConnectorTriggerConfig;
-  instruction: string;
-  policyMode: BotTriggerPolicyMode;
-  allowedRoleIds?: string[];
-  maxChildrenPerRun?: number;
-  deliveryTargets?: BotTriggerDeliveryTarget[];
-  primaryChatDelivery?: BotTriggerPrimaryChatDelivery;
-  lastCheckAt?: number;
-  lastTriggeredAt?: number;
-  lastError?: string;
-  createdAt: number;
-  updatedAt: number;
-}
+export const BotTriggerDocSchema = z
+  .object({
+    id: z.string().trim().min(1).max(128),
+    pluginId: ConnectorPluginIdSchema,
+    scheduleId: z.string().trim().min(1).max(128).optional(),
+    title: z.string().max(160),
+    enabled: z.boolean(),
+    summary: z.string().max(1024).optional(),
+    config: ConnectorTriggerConfigSchema.optional(),
+    instruction: z.string().max(8192),
+    policyMode: BotTriggerPolicyModeSchema,
+    allowedRoleIds: z.array(z.string().trim().min(1).max(128)).max(16).optional(),
+    maxChildrenPerRun: z.number().int().min(1).max(10).optional(),
+    deliveryTargets: z.array(BotTriggerDeliveryTargetSchema).max(8).optional(),
+    primaryChatDelivery: BotTriggerPrimaryChatDeliverySchema.optional(),
+    lastCheckAt: z.number().finite().nonnegative().optional(),
+    lastTriggeredAt: z.number().finite().nonnegative().optional(),
+    lastError: z.string().max(1000).optional(),
+    createdAt: z.number().finite().nonnegative(),
+    updatedAt: z.number().finite().nonnegative(),
+  })
+  .strict();
+
+export type BotTriggerDoc = z.infer<typeof BotTriggerDocSchema>;
 
 export function schedulePolicyTriggerId(scheduleId: string): string {
   return `sched:${scheduleId}`;
@@ -306,70 +310,6 @@ export function formatConnectorTriggerSummary(config: ConnectorTriggerConfig): s
       return `${repoSummary} · ${config.events.join(', ')}${labelsSuffix}`;
     }
   }
-}
-
-export function normalizeBotTriggerDoc(
-  raw: unknown,
-  fallbackId?: string
-): BotTriggerDoc | undefined {
-  if (!isPlainRecord(raw)) return undefined;
-  const id =
-    typeof raw.id === 'string' && raw.id.trim()
-      ? raw.id.trim()
-      : typeof fallbackId === 'string' && fallbackId.trim()
-        ? fallbackId.trim()
-        : '';
-  const pluginParsed = ConnectorPluginIdSchema.safeParse(raw.pluginId);
-  if (!id || !pluginParsed.success) return undefined;
-  const policyParsed = BotTriggerPolicyModeSchema.safeParse(raw.policyMode);
-  const primaryChatDeliveryParsed = BotTriggerPrimaryChatDeliverySchema.safeParse(
-    raw.primaryChatDelivery
-  );
-  const deliveryTargets: BotTriggerDeliveryTarget[] = [];
-  if (Array.isArray(raw.deliveryTargets)) {
-    for (const candidate of raw.deliveryTargets) {
-      const parsedTarget = BotTriggerDeliveryTargetSchema.safeParse(candidate);
-      if (parsedTarget.success) {
-        deliveryTargets.push(parsedTarget.data);
-      }
-    }
-  }
-  const configParsed =
-    raw.config !== undefined ? ConnectorTriggerConfigSchema.safeParse(raw.config) : undefined;
-  const lastCheckAt = normalizeNonNegativeTimestamp(raw.lastCheckAt);
-  const lastTriggeredAt = normalizeNonNegativeTimestamp(raw.lastTriggeredAt);
-  return {
-    id,
-    pluginId: pluginParsed.data,
-    ...(typeof raw.scheduleId === 'string' && raw.scheduleId.trim()
-      ? { scheduleId: raw.scheduleId.trim() }
-      : {}),
-    title: typeof raw.title === 'string' ? raw.title : id,
-    enabled: raw.enabled !== false,
-    ...(typeof raw.summary === 'string' && raw.summary ? { summary: raw.summary } : {}),
-    ...(configParsed?.success ? { config: configParsed.data } : {}),
-    instruction: typeof raw.instruction === 'string' ? raw.instruction : '',
-    policyMode: policyParsed.success ? policyParsed.data : 'summarize_and_notify',
-    ...(Array.isArray(raw.allowedRoleIds)
-      ? {
-          allowedRoleIds: raw.allowedRoleIds.filter(
-            (entry): entry is string => typeof entry === 'string' && entry.trim().length > 0
-          ),
-        }
-      : {}),
-    ...(typeof raw.maxChildrenPerRun === 'number' && Number.isFinite(raw.maxChildrenPerRun)
-      ? { maxChildrenPerRun: raw.maxChildrenPerRun }
-      : {}),
-    ...(deliveryTargets.length > 0 ? { deliveryTargets } : {}),
-    ...(deliveryTargets.length > 0 && primaryChatDeliveryParsed.success
-      ? { primaryChatDelivery: primaryChatDeliveryParsed.data }
-      : {}),
-    ...(lastCheckAt !== undefined ? { lastCheckAt } : {}),
-    ...(lastTriggeredAt !== undefined ? { lastTriggeredAt } : {}),
-    ...(typeof raw.lastError === 'string' && raw.lastError ? { lastError: raw.lastError } : {}),
-    createdAt: normalizeNonNegativeTimestamp(raw.createdAt, 0),
-    updatedAt: normalizeNonNegativeTimestamp(raw.updatedAt, 0),
-  };
 }
 
 const NormalizedTriggerEventSchema = z
