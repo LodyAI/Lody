@@ -739,10 +739,6 @@ pub(crate) fn read_loro_session_control(
     })
 }
 
-/// Tri-state session metadata fields where JSON `null` has distinct semantics from an
-/// absent (`undefined`) key and must be persisted verbatim rather than deleted:
-/// - `parentConversationId`: `null` detaches as standalone; absent falls back to `openedBySessionId`.
-/// - `unreadMessageAt`: `null` suppresses human unread; absent falls back to `lastMessageAt`.
 fn merge_json_objects(existing: &mut Value, incoming: &Value) {
     if let (Some(dst), Some(src)) = (existing.as_object_mut(), incoming.as_object()) {
         for (k, v) in src {

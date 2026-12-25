@@ -2742,4 +2742,213 @@ mod tests {
             "Meta read error must not synthesize and upsert a fresh live record"
         );
     }
+
+    #[tokio::test]
+    async fn admit_turn_and_wake_rejects_deleted_session_without_blocking_live_sessions() {
+        use lody_app::{AppCommand, TurnId, VerifiedPrincipal};
+        use lody_engine::{LoroEngineHub, RepoEngineClient};
+        use lody_ports::{
+            DataPlaneRoom, DataPlaneSyncPort, EnginePort, ErrorCode, InboxStorePort, MachineId,
+        };
+
+        let ws = WorkspaceId("ws_admit_deleted".to_string());
+        let mid = MachineId("m_admit_deleted".to_string());
+        let deleted_sid = SessionId("sess_admit_deleted".to_string());
+        let live_sid = SessionId("sess_admit_live".to_string());
+
+        let hub = LoroEngineHub::in_memory(mid.clone());
+        let engine = Arc::new(RepoEngineClient::new(Arc::clone(&hub)));
+
+        let make_snap = |sid: &SessionId, deleted: bool| SessionMetaSnapshot {
+            workspace_id: ws.clone(),
+            session_id: sid.clone(),
+            root_session_id: sid.clone(),
+            owner_user_id: UserId("u_owner".to_string()),
+            owner_machine_id: mid.clone(),
+            deleted,
+            local_project_id: None,
+            base_branch: None,
+            title: Some("Title".to_string()),
+            status: SessionRunStatus::Idle,
+            queue_paused: false,
+            queued_count: 0,
+            agent_config_id: None,
+            agent_config_fingerprint: None,
+            latest_user_msg_id: None,
+            last_handled_user_msg_id: None,
+            linked_pull_requests: Vec::new(),
+        };
+
+        engine
+            .upsert_session_meta(&make_snap(&deleted_sid, false))
+            .unwrap();
+        engine
+            .upsert_session_meta(&make_snap(&deleted_sid, true))
+            .unwrap();
+
+        let inbox = GatedInboxStore::new(None, None).0;
+        let deps = crate::DaemonDependencies {
+            engine: Arc::clone(&engine) as Arc<dyn EnginePort>,
+            history: Arc::new(TestStubHistory),
+            inbox: Arc::clone(&inbox) as Arc<dyn InboxStorePort>,
+            acp: Arc::new(InstantCompleteAcpLauncher),
+            clock: Arc::new(lody_ports::VirtualClock::new(1_000)),
+            ids: Arc::new(lody_ports::SequentialIdGenerator::new(1)),
+            ..crate::test_support::noop_deps(mid.clone())
+        };
+        let rt = crate::DaemonRuntime::with_settling_timeout(deps, Duration::from_millis(200))
+            .with_data_plane(Arc::clone(&hub) as Arc<dyn DataPlaneSyncPort>);
+        let caller = VerifiedPrincipal::LocalHost {
+            caller_pid: None,
+            account_id: None,
+        };
+
+        // 1. Submitting a turn to a permanently deleted session must fail with SessionDeleted,
+        // leave e = false, and not enqueue anything into inbox.
+        let err = rt
+            .execute_async(
+                &caller,
+                AppCommand::CreateSession {
+                    workspace_id: ws.clone(),
+                    session_id: deleted_sid.clone(),
+                    turn_id: TurnId("turn-del-1".to_string()),
+                    local_project_id: None,
+                    base_branch: None,
+                    use_worktree: false,
+                    adapter_id: "default".to_string(),
+                    custom_acp: None,
+                    mcp_server_ids: Vec::new(),
+                    prompt: "should not resurrect".to_string(),
+                    title: Some("Resurrect?".to_string()),
+                    mode_id: None,
+                    model_id: None,
+                },
+            )
+            .await
+            .expect_err("admit_turn_and_wake must reject a permanently deleted session");
+        assert_eq!(err.code(), ErrorCode::SessionDeleted);
+        assert_eq!(
+            hub.flock_get_value(
+                &ws,
+                &DataPlaneRoom::Meta,
+                &["e", "session-sess_admit_deleted"]
+            )
+            .unwrap(),
+            Some(json!(false))
+        );
+        assert!(
+            inbox
+                .list_pending_inbox_inputs(&ws, &deleted_sid)
+                .unwrap()
+                .is_empty(),
+            "deleted session must not enqueue a turn into inbox"
+        );
+
+        // 2. Another live/new session in the same workspace is unaffected and succeeds.
+        rt.execute_async(
+            &caller,
+            AppCommand::CreateSession {
+                workspace_id: ws.clone(),
+                session_id: live_sid.clone(),
+                turn_id: TurnId("turn-live-1".to_string()),
+                local_project_id: None,
+                base_branch: None,
+                use_worktree: false,
+                adapter_id: "default".to_string(),
+                custom_acp: None,
+                mcp_server_ids: Vec::new(),
+                prompt: "hello live".to_string(),
+                title: Some("Live".to_string()),
+                mode_id: None,
+                model_id: None,
+            },
+        )
+        .await
+        .expect("live session must still succeed after deleted session rejection");
+        assert_eq!(
+            hub.flock_get_value(&ws, &DataPlaneRoom::Meta, &["e", "session-sess_admit_live"])
+                .unwrap(),
+            Some(json!(true))
+        );
+    }
+
+    #[test]
+    fn scheduled_run_materialization_refuses_deleted_session_without_resurrection() {
+        use lody_engine::{LoroEngineHub, RepoEngineClient};
+        use lody_ports::{DataPlaneRoom, DataPlaneSyncPort, EnginePort, ErrorCode, MachineId};
+        use std::collections::BTreeMap;
+
+        let ws = WorkspaceId("ws_sched_deleted".to_string());
+        let mid = MachineId("m_sched_deleted".to_string());
+        let sid = SessionId("sess_sched_deleted".to_string());
+        let hub = LoroEngineHub::in_memory(mid.clone());
+        let engine = RepoEngineClient::new(Arc::clone(&hub));
+
+        let make_snap = |deleted: bool| SessionMetaSnapshot {
+            workspace_id: ws.clone(),
+            session_id: sid.clone(),
+            root_session_id: sid.clone(),
+            owner_user_id: UserId("u_owner".to_string()),
+            owner_machine_id: mid.clone(),
+            deleted,
+            local_project_id: None,
+            base_branch: None,
+            title: Some("Scheduled".to_string()),
+            status: SessionRunStatus::Idle,
+            queue_paused: false,
+            queued_count: 0,
+            agent_config_id: Some("cfg-1".to_string()),
+            agent_config_fingerprint: None,
+            latest_user_msg_id: None,
+            last_handled_user_msg_id: None,
+            linked_pull_requests: Vec::new(),
+        };
+        engine.upsert_session_meta(&make_snap(false)).unwrap();
+        engine.upsert_session_meta(&make_snap(true)).unwrap();
+
+        let dp = Arc::clone(&hub) as Arc<dyn DataPlaneSyncPort>;
+        let prepared = json!({
+            "sessionId": sid.0,
+            "meta": {
+                "id": sid.0,
+                "machineId": mid.0,
+                "userId": "u_owner",
+                "agentConfigId": "cfg-1",
+                "historyBackend": "loro",
+            },
+            "userTurn": {
+                "id": "sched-turn-del-1",
+                "role": "user",
+                "status": "pending",
+                "userId": "u_owner",
+                "inputConfig": {},
+            }
+        });
+
+        let err = crate::ts_schedule_targets::materialize_prepared_session_with_backend(
+            &dp,
+            &ws,
+            &prepared,
+            None,
+            |dp, ws, sid, meta_obj| {
+                let fields: BTreeMap<String, Value> = meta_obj
+                    .iter()
+                    .filter(|(_, v)| !v.is_null())
+                    .map(|(k, v)| (k.clone(), v.clone()))
+                    .collect();
+                dp.create_loro_session_meta(ws, sid, &fields)
+            },
+        )
+        .expect_err("scheduled run materialization must refuse permanently deleted session");
+        assert_eq!(err.code(), ErrorCode::SessionDeleted);
+        assert_eq!(
+            hub.flock_get_value(
+                &ws,
+                &DataPlaneRoom::Meta,
+                &["e", "session-sess_sched_deleted"]
+            )
+            .unwrap(),
+            Some(json!(false))
+        );
+    }
 }

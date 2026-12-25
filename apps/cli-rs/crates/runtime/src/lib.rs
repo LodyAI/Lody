@@ -1306,10 +1306,7 @@ impl DaemonRuntime {
             if let Some(dp) = dp_opt.as_ref()
                 && dp.is_meta_doc_deleted(&ws_persist, &format!("session-{}", sid_persist.0))?
             {
-                return Err(PortError::new(
-                    PortErrorKind::Conflict,
-                    format!("session '{}' has been deleted", sid_persist.0),
-                ));
+                return Err(PortError::session_deleted(&sid_persist.0));
             }
             deps.inbox.admit_turn(&AdmittedTurnInput {
                 workspace_id: ws_persist.clone(),

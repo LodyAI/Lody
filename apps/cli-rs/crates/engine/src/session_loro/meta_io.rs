@@ -2,12 +2,20 @@ use crate::hub::{LoroEngineHub, flock_key, value_to_wire, wire_to_value};
 use crate::session_loro::{meta_scan, parse_meta_session_info};
 use lody_ports::{LoroMetaSessionInfo, PortError, PortErrorKind, PortResult, WorkspaceId};
 use loro_repo_engine::{ClientRequest, RoomKey, RpcResult};
-use loro_repo_types::{FlockOp, WritePrecondition};
+use loro_repo_types::{FlockOp, FlockReadBudget, FlockReadSelector, FlockStateEntry};
 use serde_json::{Value, json};
 use std::collections::BTreeMap;
 
-const META_SESSION_CAS_RETRIES: usize = 8;
+const META_SESSION_CONDITIONAL_RETRIES: usize = 8;
+const META_EXISTENCE_READ_BUDGET: FlockReadBudget = FlockReadBudget {
+    max_rows: 16,
+    max_bytes: 16 * 1024,
+};
 
+/// Tri-state session metadata fields where JSON `null` has distinct semantics from an
+/// absent (`undefined`) key and must be persisted verbatim rather than deleted:
+/// - `parentConversationId`: `null` detaches as standalone; absent falls back to `openedBySessionId`.
+/// - `unreadMessageAt`: `null` suppresses human unread; absent falls back to `lastMessageAt`.
 fn preserves_explicit_null_meta_field(field: &str) -> bool {
     matches!(field, "parentConversationId" | "unreadMessageAt")
 }
@@ -30,6 +38,16 @@ fn build_session_meta_field_ops(
         }
     }
     Ok(ops)
+}
+
+fn live_bool_from_read_many(results: &[Vec<FlockStateEntry>]) -> PortResult<Option<bool>> {
+    let Some(entry) = results
+        .first()
+        .and_then(|rows| rows.iter().find(|row| !row.deleted))
+    else {
+        return Ok(None);
+    };
+    Ok(wire_to_value(&entry.value)?.as_bool())
 }
 
 pub(crate) fn read_session_meta_fields(
@@ -83,33 +101,27 @@ pub(crate) fn write_session_meta_entry(
     if !exists {
         return hub.flock_put(workspace_id, &meta_room, &["e", &room_id], &json!(false));
     }
-    for attempt in 0..META_SESSION_CAS_RETRIES {
-        let RpcResult::FlockValue {
-            found,
-            value,
-            room_tx_id,
-            ..
-        } = hub.execute(ClientRequest::FlockGet {
+    let selectors = vec![FlockReadSelector::Key {
+        key: flock_key(&["e", &room_id]),
+    }];
+    for attempt in 0..META_SESSION_CONDITIONAL_RETRIES {
+        let RpcResult::FlockReadMany {
+            results, read_set, ..
+        } = hub.execute(ClientRequest::FlockReadMany {
             namespace: workspace_id.0.clone(),
             room: meta_room.clone(),
-            key: flock_key(&["e", &room_id]),
+            selectors: selectors.clone(),
+            budget: META_EXISTENCE_READ_BUDGET,
         })?
         else {
             return Err(PortError::new(
                 PortErrorKind::Internal,
-                "unexpected rpc result for flock_get on session meta",
+                "unexpected rpc result for flock_read_many on session meta",
             ));
         };
-        let existing_exists = if found {
-            wire_to_value(&value)?.as_bool()
-        } else {
-            None
-        };
+        let existing_exists = live_bool_from_read_many(&results)?;
         if existing_exists == Some(false) {
-            return Err(PortError::new(
-                PortErrorKind::Conflict,
-                format!("session '{session_id}' has been deleted"),
-            ));
+            return Err(PortError::session_deleted(session_id));
         }
         let mut ops = Vec::with_capacity(fields.len() + usize::from(existing_exists.is_none()));
         // Only write `e = true` when the row is absent. Rewriting `true` on an
@@ -125,19 +137,19 @@ pub(crate) fn write_session_meta_entry(
         if ops.is_empty() {
             return Ok(());
         }
-        match hub.execute(ClientRequest::FlockBatch {
+        // Condition strictly on this session's `["e", "session-<id>"]` read set so
+        // unrelated Meta writes never contend with live session updates.
+        match hub.execute(ClientRequest::FlockBatchConditional {
             namespace: workspace_id.0.clone(),
             room: meta_room.clone(),
             ops,
-            precondition: Some(WritePrecondition::Cas {
-                expected_room_tx_id: room_tx_id,
-            }),
+            read_set,
             writer: None,
         }) {
             Ok(_) => return Ok(()),
             Err(err)
                 if err.kind == PortErrorKind::Conflict
-                    && attempt + 1 < META_SESSION_CAS_RETRIES =>
+                    && attempt + 1 < META_SESSION_CONDITIONAL_RETRIES =>
             {
                 continue;
             }
@@ -146,7 +158,7 @@ pub(crate) fn write_session_meta_entry(
     }
     Err(PortError::new(
         PortErrorKind::Conflict,
-        format!("session '{session_id}' meta write conflicted after bounded CAS retries"),
+        format!("session '{session_id}' meta write conflicted after bounded conditional retries"),
     ))
 }
 
@@ -192,40 +204,39 @@ pub(crate) fn update_loro_session_meta_fields(
     let meta_room = RoomKey::meta();
     hub.ensure_room(workspace_id, &meta_room, BTreeMap::new())?;
     let room_id = format!("session-{session_id}");
-    for attempt in 0..META_SESSION_CAS_RETRIES {
-        let RpcResult::FlockValue {
-            found,
-            value,
-            room_tx_id,
-            ..
-        } = hub.execute(ClientRequest::FlockGet {
+    let selectors = vec![FlockReadSelector::Key {
+        key: flock_key(&["e", &room_id]),
+    }];
+    for attempt in 0..META_SESSION_CONDITIONAL_RETRIES {
+        let RpcResult::FlockReadMany {
+            results, read_set, ..
+        } = hub.execute(ClientRequest::FlockReadMany {
             namespace: workspace_id.0.clone(),
             room: meta_room.clone(),
-            key: flock_key(&["e", &room_id]),
+            selectors: selectors.clone(),
+            budget: META_EXISTENCE_READ_BUDGET,
         })?
         else {
             return Err(PortError::new(
                 PortErrorKind::Internal,
-                "unexpected rpc result for flock_get on session meta",
+                "unexpected rpc result for flock_read_many on session meta",
             ));
         };
-        if found && wire_to_value(&value)?.as_bool() == Some(false) {
+        if live_bool_from_read_many(&results)? == Some(false) {
             return Ok(());
         }
         let ops = build_session_meta_field_ops(&room_id, fields)?;
-        match hub.execute(ClientRequest::FlockBatch {
+        match hub.execute(ClientRequest::FlockBatchConditional {
             namespace: workspace_id.0.clone(),
             room: meta_room.clone(),
             ops,
-            precondition: Some(WritePrecondition::Cas {
-                expected_room_tx_id: room_tx_id,
-            }),
+            read_set,
             writer: None,
         }) {
             Ok(_) => return Ok(()),
             Err(err)
                 if err.kind == PortErrorKind::Conflict
-                    && attempt + 1 < META_SESSION_CAS_RETRIES =>
+                    && attempt + 1 < META_SESSION_CONDITIONAL_RETRIES =>
             {
                 continue;
             }
@@ -234,6 +245,8 @@ pub(crate) fn update_loro_session_meta_fields(
     }
     Err(PortError::new(
         PortErrorKind::Conflict,
-        format!("session '{session_id}' meta field update conflicted after bounded CAS retries"),
+        format!(
+            "session '{session_id}' meta field update conflicted after bounded conditional retries"
+        ),
     ))
 }

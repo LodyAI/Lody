@@ -2022,10 +2022,7 @@ impl DataPlaneSyncPort for LoroEngineHub {
     ) -> PortResult<()> {
         let room_id = format!("session-{session_id}");
         if crate::session_loro::is_meta_doc_deleted(self, workspace_id, &room_id)? {
-            return Err(PortError::new(
-                PortErrorKind::Conflict,
-                format!("session '{session_id}' has been deleted"),
-            ));
+            return Err(PortError::session_deleted(session_id));
         }
         let session_room = RoomKey::doc(room_id);
         self.ensure_room(workspace_id, &session_room, BTreeMap::new())?;

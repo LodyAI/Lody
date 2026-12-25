@@ -475,7 +475,7 @@ pub(crate) fn materialize_prepared_session_with_backend(
         dp.flock_get_value(workspace_id, &DataPlaneRoom::Meta, &["e", &room_id])?,
         Some(Value::Bool(false))
     ) {
-        return Err(PortError::session_archived(session_id));
+        return Err(PortError::session_deleted(session_id));
     }
 
     let existing = dp.read_session_meta_fields_map(workspace_id, session_id)?;
@@ -488,7 +488,7 @@ pub(crate) fn materialize_prepared_session_with_backend(
             .unwrap_or(false)
             || fields.get("deletedAt").is_some_and(|v| !v.is_null());
         if deleted {
-            return Err(PortError::session_archived(session_id));
+            return Err(PortError::session_deleted(session_id));
         }
         if let Some(existing_id) = fields.get("id").and_then(Value::as_str)
             && !existing_id.is_empty()

@@ -2301,7 +2301,7 @@ fn write_acp_auth_methods_succeeds_for_pending_provider_setup_config() {
 
 #[test]
 fn deleted_session_tombstone_blocks_upsert_create_queue_and_survives_restart() {
-    use lody_ports::{DataPlaneRoom, DataPlaneSyncPort, PortErrorKind};
+    use lody_ports::{DataPlaneRoom, DataPlaneSyncPort, ErrorCode, PortErrorKind};
     use serde_json::json;
     use std::collections::BTreeMap;
 
@@ -2399,7 +2399,8 @@ fn deleted_session_tombstone_blocks_upsert_create_queue_and_survives_restart() {
                 Some("Resurrected"),
             ))
             .expect_err("upsert_session_meta must not resurrect a permanently deleted session");
-        assert_eq!(err.kind, PortErrorKind::Conflict);
+        assert_eq!(err.code(), ErrorCode::SessionDeleted);
+        assert_eq!(err.kind, PortErrorKind::NotFound);
         assert_eq!(
             hub.flock_get_value(&ws, &DataPlaneRoom::Meta, &e_key)
                 .unwrap(),
@@ -2416,7 +2417,8 @@ fn deleted_session_tombstone_blocks_upsert_create_queue_and_survives_restart() {
             .expect_err(
                 "create_loro_session_meta must not resurrect a permanently deleted session",
             );
-        assert_eq!(err.kind, PortErrorKind::Conflict);
+        assert_eq!(err.code(), ErrorCode::SessionDeleted);
+        assert_eq!(err.kind, PortErrorKind::NotFound);
         assert_eq!(
             hub.flock_get_value(&ws, &DataPlaneRoom::Meta, &e_key)
                 .unwrap(),
@@ -2427,7 +2429,8 @@ fn deleted_session_tombstone_blocks_upsert_create_queue_and_survives_restart() {
         let err = repo
             .set_message_queue_paused(&ws, &sid, true)
             .expect_err("set_message_queue_paused must not resurrect a deleted session");
-        assert_eq!(err.kind, PortErrorKind::Conflict);
+        assert_eq!(err.code(), ErrorCode::SessionDeleted);
+        assert_eq!(err.kind, PortErrorKind::NotFound);
         assert_eq!(
             hub.flock_get_value(&ws, &DataPlaneRoom::Meta, &e_key)
                 .unwrap(),
@@ -2471,14 +2474,16 @@ fn deleted_session_tombstone_blocks_upsert_create_queue_and_survives_restart() {
                 Some("After Restart"),
             ))
             .expect_err("upsert after restart must still refuse deleted session");
-        assert_eq!(err.kind, PortErrorKind::Conflict);
+        assert_eq!(err.code(), ErrorCode::SessionDeleted);
+        assert_eq!(err.kind, PortErrorKind::NotFound);
 
         let mut create_fields = BTreeMap::new();
         create_fields.insert("id".to_string(), json!(sid.0));
         let err = hub
             .create_loro_session_meta(&ws, &sid.0, &create_fields)
             .expect_err("create after restart must still refuse deleted session");
-        assert_eq!(err.kind, PortErrorKind::Conflict);
+        assert_eq!(err.code(), ErrorCode::SessionDeleted);
+        assert_eq!(err.kind, PortErrorKind::NotFound);
 
         assert_eq!(
             hub.flock_get_value(&ws, &DataPlaneRoom::Meta, &e_key)
@@ -2491,7 +2496,7 @@ fn deleted_session_tombstone_blocks_upsert_create_queue_and_survives_restart() {
 
 #[test]
 fn remote_replica_deletion_is_not_overwritten_by_concurrent_live_update() {
-    use lody_ports::{DataPlaneRoom, DataPlaneSyncPort, PortErrorKind};
+    use lody_ports::{DataPlaneRoom, DataPlaneSyncPort, ErrorCode, PortErrorKind};
     use serde_json::json;
 
     let ws = WorkspaceId("ws-tombstone-replica".to_string());
@@ -2608,12 +2613,118 @@ fn remote_replica_deletion_is_not_overwritten_by_concurrent_live_update() {
             "After Remote Delete",
         ))
         .expect_err("upsert after remote deletion must be refused");
-    assert_eq!(err.kind, PortErrorKind::Conflict);
+    assert_eq!(err.code(), ErrorCode::SessionDeleted);
+    assert_eq!(err.kind, PortErrorKind::NotFound);
     assert_eq!(
         hub_a
             .flock_get_value(&ws, &DataPlaneRoom::Meta, &e_key)
             .unwrap(),
         Some(json!(false))
+    );
+}
+
+#[test]
+fn unrelated_meta_writes_do_not_drop_live_session_meta_updates() {
+    use lody_ports::{DataPlaneRoom, DataPlaneSyncPort};
+    use serde_json::json;
+    use std::collections::BTreeMap;
+    use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+
+    let ws = WorkspaceId("ws-meta-contention".to_string());
+    let mid = MachineId("m-contention".to_string());
+    let sid = SessionId("sess-under-load".to_string());
+    let hub = LoroEngineHub::in_memory(mid.clone());
+    let repo = RepoEngineClient::new(Arc::clone(&hub));
+
+    let make_snapshot = |title: String, status: SessionRunStatus| SessionMetaSnapshot {
+        workspace_id: ws.clone(),
+        session_id: sid.clone(),
+        root_session_id: sid.clone(),
+        owner_user_id: UserId("u-owner".to_string()),
+        owner_machine_id: mid.clone(),
+        deleted: false,
+        local_project_id: None,
+        base_branch: None,
+        title: Some(title),
+        status,
+        queue_paused: false,
+        queued_count: 0,
+        agent_config_id: None,
+        agent_config_fingerprint: None,
+        latest_user_msg_id: None,
+        last_handled_user_msg_id: None,
+        linked_pull_requests: Vec::new(),
+    };
+
+    repo.upsert_session_meta(&make_snapshot("init".to_string(), SessionRunStatus::Idle))
+        .unwrap();
+
+    // Spawn multiple unrelated Meta writers churning distinct keys continuously.
+    let stop = Arc::new(AtomicBool::new(false));
+    let noise_writes = Arc::new(AtomicU64::new(0));
+    let mut workers = Vec::new();
+    for worker_idx in 0..4 {
+        let hub_w = Arc::clone(&hub);
+        let ws_w = ws.clone();
+        let stop_w = Arc::clone(&stop);
+        let counter_w = Arc::clone(&noise_writes);
+        workers.push(std::thread::spawn(move || {
+            let room_key = format!("session-unrelated-{worker_idx}");
+            let mut tick = 0u64;
+            while !stop_w.load(Ordering::Relaxed) {
+                tick += 1;
+                let v = json!(tick);
+                hub_w
+                    .flock_put_batch(
+                        &ws_w,
+                        &DataPlaneRoom::Meta,
+                        &[(&["m", &room_key, "heartbeat"], &v)],
+                    )
+                    .unwrap();
+                counter_w.fetch_add(1, Ordering::Relaxed);
+            }
+        }));
+    }
+
+    // Wait until unrelated writers are actively churning Meta.
+    while noise_writes.load(Ordering::Relaxed) < 10 {
+        std::thread::yield_now();
+    }
+
+    // Perform 40 live session meta updates + field updates under continuous unrelated Meta writes.
+    // Every single write must succeed without losing updates to unrelated-key contention.
+    for i in 0..40 {
+        repo.upsert_session_meta(&make_snapshot(
+            format!("title-{i}"),
+            if i % 2 == 0 {
+                SessionRunStatus::Running
+            } else {
+                SessionRunStatus::Idle
+            },
+        ))
+        .expect("unrelated Meta writes must not cause live upsert_session_meta to fail");
+
+        let mut fields = BTreeMap::new();
+        fields.insert("customTick".to_string(), json!(i));
+        hub.update_loro_session_meta_fields(&ws, &sid.0, &fields)
+            .expect("unrelated Meta writes must not cause update_loro_session_meta_fields to fail");
+    }
+
+    stop.store(true, Ordering::Relaxed);
+    for w in workers {
+        w.join().unwrap();
+    }
+
+    let final_meta = repo.read_session_meta(&ws, &sid).unwrap().unwrap();
+    assert_eq!(final_meta.title.as_deref(), Some("title-39"));
+    assert_eq!(
+        hub.flock_get_value(
+            &ws,
+            &DataPlaneRoom::Meta,
+            &["m", "session-sess-under-load", "customTick"]
+        )
+        .unwrap(),
+        Some(json!(39))
     );
 }
 

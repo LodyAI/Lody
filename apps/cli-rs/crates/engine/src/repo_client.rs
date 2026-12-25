@@ -419,10 +419,7 @@ impl EnginePort for RepoEngineClient {
     ) -> PortResult<()> {
         let doc_id = format!("session-{}", session_id.0);
         if crate::session_loro::is_meta_doc_deleted(&self.hub, workspace_id, &doc_id)? {
-            return Err(PortError::new(
-                PortErrorKind::Conflict,
-                format!("session '{}' has been deleted", session_id.0),
-            ));
+            return Err(PortError::session_deleted(&session_id.0));
         }
         let room = session_doc_room(session_id);
         self.hub
