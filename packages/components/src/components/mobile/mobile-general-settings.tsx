@@ -1,18 +1,23 @@
 import { useMemo, useState, useEffect } from 'react';
 import { useTranslation } from 'react-i18next';
 import * as stylex from '@stylexjs/stylex';
-import { useAtom } from 'jotai';
+import { useAtom, useAtomValue } from 'jotai';
 import { Spinner } from '@lody/ui/spinner';
 import { Switch } from '@lody/ui/switch';
 import {
+  botModeFeatureEnabledAtom,
+  hiddenSidebarNavItemsAtom,
   iosLiveActivitiesEnabledAtom,
   mobileKeyboardActionAtom,
   prLinkOpenDestinationAtom,
   queuedMessageBehaviorAtom,
   sessionSidebarCodeChangesOnlyAtom,
+  setSidebarNavItemVisibility,
   steerForceInterruptAtom,
+  type CustomizableSidebarNavItem,
   type PrLinkOpenDestination,
 } from '@/atoms';
+import { useWorkspaceFeature } from '@/hooks/use-workspace-feature';
 import {
   MobileSettingsRow,
   MobileSettingsRowGroup,
@@ -74,6 +79,16 @@ export function MobileGeneralSettings() {
   const [queuedMessageBehavior, setQueuedMessageBehavior] = useAtom(queuedMessageBehaviorAtom);
   const [steerForceInterrupt, setSteerForceInterrupt] = useAtom(steerForceInterruptAtom);
   const [prLinkOpenDestination, setPrLinkOpenDestination] = useAtom(prLinkOpenDestinationAtom);
+  const botModeEnabled = useAtomValue(botModeFeatureEnabledAtom);
+  const schedulesAllowed = useWorkspaceFeature('schedules');
+  const [hiddenSidebarNavItems, setHiddenSidebarNavItems] = useAtom(hiddenSidebarNavItemsAtom);
+  const hiddenSidebarNavSet = useMemo(
+    () => new Set(hiddenSidebarNavItems),
+    [hiddenSidebarNavItems]
+  );
+  const toggleSidebarNavItem = (item: CustomizableSidebarNavItem, visible: boolean) => {
+    setHiddenSidebarNavItems(setSidebarNavItemVisibility(hiddenSidebarNavItems, item, visible));
+  };
   const [preventSleepEnabled, setPreventSleepEnabled] = useState(true);
   const clearCache = useClearCache();
   const isMobile = useIsMobile();
@@ -360,6 +375,49 @@ export function MobileGeneralSettings() {
                   helper={t('settings.cache.clearCache.description')}
                   onClick={() => clearCache.setDialogOpen(true)}
                 />
+              </MobileSettingsRowGroup>
+            </MobileSettingsSection>
+
+            <MobileSettingsSection title={t('settings.general.sections.sidebar', 'Sidebar')}>
+              <MobileSettingsRowGroup>
+                {botModeEnabled ? (
+                  <MobileSettingsRow label={t('bot.nav', 'Bot')}>
+                    <Switch
+                      id="mobile-sidebar-nav-bot-toggle"
+                      aria-label={t('bot.nav', 'Bot')}
+                      checked={!hiddenSidebarNavSet.has('bot')}
+                      onCheckedChange={(checked) => toggleSidebarNavItem('bot', checked)}
+                    />
+                  </MobileSettingsRow>
+                ) : null}
+                {!isMobile ? (
+                  <MobileSettingsRow label={t('today.nav', 'Today')}>
+                    <Switch
+                      id="mobile-sidebar-nav-today-toggle"
+                      aria-label={t('today.nav', 'Today')}
+                      checked={!hiddenSidebarNavSet.has('today')}
+                      onCheckedChange={(checked) => toggleSidebarNavItem('today', checked)}
+                    />
+                  </MobileSettingsRow>
+                ) : null}
+                <MobileSettingsRow label={t('prs.nav', 'Pull Requests')}>
+                  <Switch
+                    id="mobile-sidebar-nav-prs-toggle"
+                    aria-label={t('prs.nav', 'Pull Requests')}
+                    checked={!hiddenSidebarNavSet.has('prs')}
+                    onCheckedChange={(checked) => toggleSidebarNavItem('prs', checked)}
+                  />
+                </MobileSettingsRow>
+                {schedulesAllowed ? (
+                  <MobileSettingsRow label={t('schedules.title', 'Schedules')}>
+                    <Switch
+                      id="mobile-sidebar-nav-schedules-toggle"
+                      aria-label={t('schedules.title', 'Schedules')}
+                      checked={!hiddenSidebarNavSet.has('schedules')}
+                      onCheckedChange={(checked) => toggleSidebarNavItem('schedules', checked)}
+                    />
+                  </MobileSettingsRow>
+                ) : null}
               </MobileSettingsRowGroup>
             </MobileSettingsSection>
 

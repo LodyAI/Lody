@@ -35,6 +35,7 @@ import {
   isMobileSidebarDevice,
 } from '@/lib/boot-shell-script';
 import { sidebarScrollTopByWorkspaceAtom } from '@/atoms/sidebar-state';
+import type { CustomizableSidebarNavItem } from '@/atoms/settings';
 import {
   WINDOW_DRAG_EXEMPT_CLASS,
   WINDOW_DRAG_HEADER_STYLE,
@@ -73,6 +74,7 @@ import {
   Bug,
   CalendarDays,
   ClipboardList,
+  EyeOff,
   ListTodo,
   Github,
   GitPullRequest,
@@ -83,6 +85,7 @@ import {
   Plus,
   Search,
   Settings,
+  SlidersHorizontal,
   Users,
 } from 'lucide-react';
 import { MynauiEditOne } from '@lody/ui';
@@ -865,6 +868,12 @@ export interface LoroSidebarProps {
   onTodayClicked?: () => void;
   /** Shows the Pull Requests overview entry. */
   onPullRequestsClicked?: () => void;
+  /** Optional navigation entries hidden by the user on this device. */
+  hiddenNavItems?: readonly CustomizableSidebarNavItem[];
+  /** Hides an optional navigation entry from the sidebar via its context menu. */
+  onHideNavItem?: (item: CustomizableSidebarNavItem) => void;
+  /** Opens Sidebar navigation customization in Preferences. */
+  onCustomizeSidebarNav?: () => void;
   onSettingsClicked?: () => void;
   onSettingsIntent?: () => void;
   settingsIcon?: ReactNode;
@@ -1446,6 +1455,9 @@ export const LoroSidebar = memo(function LoroSidebar({
   onSchedulesClicked,
   onTodayClicked,
   onPullRequestsClicked,
+  hiddenNavItems,
+  onHideNavItem,
+  onCustomizeSidebarNav,
   onSettingsClicked,
   onSettingsIntent,
   settingsIcon,
@@ -1484,6 +1496,33 @@ export const LoroSidebar = memo(function LoroSidebar({
   const searchBinding = useCommandBinding('palette.toggle');
   const todayBinding = useCommandBinding('today.open');
   const prsBinding = useCommandBinding('prs.open');
+  const hiddenNavSet = useMemo(() => new Set(hiddenNavItems ?? []), [hiddenNavItems]);
+  const wrapNavItem = (
+    itemKey: CustomizableSidebarNavItem | null,
+    button: ReactNode
+  ): ReactNode => {
+    const canHide = itemKey !== null && Boolean(onHideNavItem);
+    const canCustomize = Boolean(onCustomizeSidebarNav);
+    if (isMobile || (!canHide && !canCustomize)) return button;
+    return (
+      <ContextMenu.Root>
+        <ContextMenu.Trigger>{button}</ContextMenu.Trigger>
+        <ContextMenu.Content>
+          {canHide && itemKey && onHideNavItem ? (
+            <ContextMenu.Item icon={EyeOff} onClick={() => onHideNavItem(itemKey)}>
+              {t('sidebar.nav.hideFromSidebar', 'Hide from sidebar')}
+            </ContextMenu.Item>
+          ) : null}
+          {canHide && canCustomize ? <ContextMenu.Separator /> : null}
+          {canCustomize && onCustomizeSidebarNav ? (
+            <ContextMenu.Item icon={SlidersHorizontal} onClick={onCustomizeSidebarNav}>
+              {t('sidebar.nav.customizeSidebar', 'Customize sidebar…')}
+            </ContextMenu.Item>
+          ) : null}
+        </ContextMenu.Content>
+      </ContextMenu.Root>
+    );
+  };
   const { canGoBack } = useNavigationAvailability();
   const mergedFilterLabels = useMemo(
     () => ({ ...defaultLabels.filter, ...(labels?.filter ?? {}) }),
@@ -2248,67 +2287,85 @@ export const LoroSidebar = memo(function LoroSidebar({
             ).className
           )}
         >
-          <NavButton
-            active={activeNav === 'home'}
-            isMobile={isMobile}
-            label={mergedLabels.home}
-            icon={<MynauiEditOne {...stylex.props(shellStyles.glyph16)} />}
-            onClick={onHomeClicked}
-            shortcut={newChatBinding}
-          />
-          {onBotClicked ? (
+          {wrapNavItem(
+            null,
             <NavButton
-              active={activeNav === 'bot'}
+              active={activeNav === 'home'}
               isMobile={isMobile}
-              label={hasBot && botName?.trim() ? botName.trim() : t('bot.nav', 'Bot')}
-              icon={
-                hasBot ? (
-                  <BotSidebarAvatar avatarUrl={botAvatarUrl} active={activeNav === 'bot'} />
-                ) : (
-                  <LodyBotIcon {...stylex.props(shellStyles.glyph16)} strokeWidth={1.5} />
-                )
-              }
-              badge={botBadge && botBadge > 0 ? botBadge : undefined}
-              onClick={onBotClicked}
+              label={mergedLabels.home}
+              icon={<MynauiEditOne {...stylex.props(shellStyles.glyph16)} />}
+              onClick={onHomeClicked}
+              shortcut={newChatBinding}
             />
-          ) : null}
-          {onTodayClicked && !isMobile ? (
+          )}
+          {onBotClicked && !hiddenNavSet.has('bot')
+            ? wrapNavItem(
+                'bot',
+                <NavButton
+                  active={activeNav === 'bot'}
+                  isMobile={isMobile}
+                  label={hasBot && botName?.trim() ? botName.trim() : t('bot.nav', 'Bot')}
+                  icon={
+                    hasBot ? (
+                      <BotSidebarAvatar avatarUrl={botAvatarUrl} active={activeNav === 'bot'} />
+                    ) : (
+                      <LodyBotIcon {...stylex.props(shellStyles.glyph16)} strokeWidth={1.5} />
+                    )
+                  }
+                  badge={botBadge && botBadge > 0 ? botBadge : undefined}
+                  onClick={onBotClicked}
+                />
+              )
+            : null}
+          {onTodayClicked && !isMobile && !hiddenNavSet.has('today')
+            ? wrapNavItem(
+                'today',
+                <NavButton
+                  active={activeNav === 'today'}
+                  isMobile={isMobile}
+                  label={t('today.nav', 'Today')}
+                  icon={<CalendarDays {...stylex.props(themeStyles.glyph2)} strokeWidth={1.5} />}
+                  onClick={onTodayClicked}
+                  shortcut={todayBinding}
+                />
+              )
+            : null}
+          {onPullRequestsClicked && !hiddenNavSet.has('prs')
+            ? wrapNavItem(
+                'prs',
+                <NavButton
+                  active={activeNav === 'prs'}
+                  isMobile={isMobile}
+                  label={t('prs.nav', 'Pull Requests')}
+                  icon={<GitPullRequest {...stylex.props(shellStyles.glyph16)} strokeWidth={1.5} />}
+                  onClick={onPullRequestsClicked}
+                  shortcut={prsBinding}
+                />
+              )
+            : null}
+          {onSchedulesClicked && schedulesAllowed && !hiddenNavSet.has('schedules')
+            ? wrapNavItem(
+                'schedules',
+                <NavButton
+                  active={activeNav === 'schedules'}
+                  isMobile={isMobile}
+                  label={mergedLabels.schedules}
+                  icon={<ListTodo {...stylex.props(shellStyles.glyph16)} strokeWidth={1.5} />}
+                  onClick={onSchedulesClicked}
+                />
+              )
+            : null}
+          {wrapNavItem(
+            null,
             <NavButton
-              active={activeNav === 'today'}
+              active={false}
               isMobile={isMobile}
-              label={t('today.nav', 'Today')}
-              icon={<CalendarDays {...stylex.props(themeStyles.glyph2)} strokeWidth={1.5} />}
-              onClick={onTodayClicked}
-              shortcut={todayBinding}
+              label={t('common.search', 'Search')}
+              icon={<Search {...stylex.props(shellStyles.glyph16)} strokeWidth={1.5} />}
+              onClick={() => setCommandPaletteOpen(true)}
+              shortcut={searchBinding}
             />
-          ) : null}
-          {onPullRequestsClicked ? (
-            <NavButton
-              active={activeNav === 'prs'}
-              isMobile={isMobile}
-              label={t('prs.nav', 'Pull Requests')}
-              icon={<GitPullRequest {...stylex.props(shellStyles.glyph16)} strokeWidth={1.5} />}
-              onClick={onPullRequestsClicked}
-              shortcut={prsBinding}
-            />
-          ) : null}
-          {onSchedulesClicked && schedulesAllowed ? (
-            <NavButton
-              active={activeNav === 'schedules'}
-              isMobile={isMobile}
-              label={mergedLabels.schedules}
-              icon={<ListTodo {...stylex.props(shellStyles.glyph16)} strokeWidth={1.5} />}
-              onClick={onSchedulesClicked}
-            />
-          ) : null}
-          <NavButton
-            active={false}
-            isMobile={isMobile}
-            label={t('common.search', 'Search')}
-            icon={<Search {...stylex.props(shellStyles.glyph16)} strokeWidth={1.5} />}
-            onClick={() => setCommandPaletteOpen(true)}
-            shortcut={searchBinding}
-          />
+          )}
         </div>
 
         {!isMobile ? desktopFilterBar : null}
