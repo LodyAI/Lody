@@ -29,12 +29,8 @@ import { localizeSitePath, type SiteLocale } from '@site/src/site-pages/shared';
 import { LANDING_AGENTS, type LandingAgent } from './landing-agents.generated';
 import { LANDING_COPY, type FeatureCopy, type LandingCopy } from './landing-copy';
 import { PlatformIcon } from './platform-icon';
-import {
-  APP_STORE_URL,
-  APP_STORE_CN_URL,
-  ANDROID_APK,
-  GOOGLE_PLAY_URL,
-} from './landing-platform-download';
+import { APP_STORE_URL, APP_STORE_CN_URL, GOOGLE_PLAY_URL } from './landing-platform-download';
+import { stableAndroidRelease } from '../lib/stable-downloads';
 import { LandingDownloads } from './landing-hero-download';
 import { CopyCommand, FeatureExplorer, ThemedCapture } from './landing-interactions';
 import { scheduleAfterLoadIdle } from '@site/lib/after-first-paint';
@@ -389,6 +385,16 @@ function MobileApp({
   memphis: MemphisTheme;
 }) {
   const t = copy.mobileApp;
+  const [androidDownloadUrl, setAndroidDownloadUrl] = useState(stableAndroidRelease.read);
+  useEffect(() => {
+    let active = true;
+    void stableAndroidRelease.refresh().then((next) => {
+      if (active) setAndroidDownloadUrl(next);
+    });
+    return () => {
+      active = false;
+    };
+  }, []);
   return (
     <section className="landing-feature" id="mobile">
       <div className="landing-feature__copy">
@@ -418,7 +424,7 @@ function MobileApp({
               Google Play
             </span>
           </a>
-          <a className="landing-text-link landing-apk" href={ANDROID_APK}>
+          <a className="landing-text-link landing-apk" href={androidDownloadUrl} download>
             <Download size={15} aria-hidden="true" />
             {copy.labels.android}
           </a>
