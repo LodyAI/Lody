@@ -1,6 +1,5 @@
 use super::{LoroSessionRunner, OfferAuthority};
-use crate::kernel_action_exec::execute_or_classify_loro_action;
-use crate::kernel_action_exec::{LoroActionStep, SessionSlot};
+use crate::kernel_action_exec::{LoroActionStep, SessionSlot, execute_or_classify_loro_action};
 use lody_app::SessionSteerRpcOutcome;
 use lody_kernel::{
     FrozenTurnInvocation, KernelEvent, SessionPhase, SteerOutcome, TurnSourceKind,
@@ -211,6 +210,19 @@ impl LoroSessionRunner {
             {
                 return Ok(steer_rpc_outcome(false, false, "no-active-turn", None));
             }
+            if let Err(reason) = self
+                .prepare_steer_config_for_slot(
+                    &resolved_ws,
+                    session_id,
+                    expected_turn_id,
+                    &turn,
+                    meta.as_ref(),
+                )
+                .await
+            {
+                return Ok(steer_rpc_outcome(false, false, "unsupported", Some(reason)));
+            }
+            let turn_for_config = turn.clone();
             let invocation = FrozenTurnInvocation {
                 turn_id: turn.turn_id,
                 requester_user_id: turn.user_id.unwrap_or_else(|| "local-host".to_string()),
@@ -221,10 +233,13 @@ impl LoroSessionRunner {
                 signed_intent_verified: *authority != OfferAuthority::Unverified,
                 from_inbox: false,
             };
-            return SessionSteerRpcOutcome::from_unowned_verdict_result(
-                self.steer_session_targeted(&resolved_ws, session_id, invocation, expected_turn_id)
-                    .await,
-            );
+            let res = self
+                .steer_session_targeted(&resolved_ws, session_id, invocation, expected_turn_id)
+                .await;
+            if matches!(res, Ok(SteerVerdict::Applied)) {
+                self.record_applied_steer_config(&resolved_ws, session_id, &turn_for_config);
+            }
+            return SessionSteerRpcOutcome::from_unowned_verdict_result(res);
         }
 
         let Some(meta_info) = meta else {
@@ -355,6 +370,32 @@ impl LoroSessionRunner {
                     return Ok(existing_outcome);
                 }
 
+                if let Err(reason) = self
+                    .prepare_steer_config_for_slot(
+                        &resolved_ws,
+                        session_id,
+                        expected_turn_id,
+                        &turn,
+                        Some(&meta_info),
+                    )
+                    .await
+                {
+                    let mut outcome = self
+                        .requeue_roost_undelivered_steer(
+                            &resolved_ws,
+                            session_id,
+                            expected_turn_id,
+                            &turn,
+                            "unsupported",
+                            authority,
+                        )
+                        .await?;
+                    if outcome.error.is_none() {
+                        outcome.error = Some(reason);
+                    }
+                    return Ok(outcome);
+                }
+
                 let invocation = FrozenTurnInvocation {
                     turn_id: turn.turn_id.clone(),
                     requester_user_id: turn
@@ -373,6 +414,7 @@ impl LoroSessionRunner {
                     .await
                 {
                     Ok(SteerVerdict::Applied) => {
+                        self.record_applied_steer_config(&resolved_ws, session_id, &turn);
                         self.record_roost_steer_applied(
                             &resolved_ws,
                             session_id,
@@ -1267,7 +1309,9 @@ impl LoroSessionRunner {
 }
 
 pub(super) fn clear_slot_active_assistant_id(slot: &Arc<parking_lot::Mutex<SessionSlot>>) {
-    slot.lock().active_assistant_id = None;
+    let mut guard = slot.lock();
+    guard.active_assistant_id = None;
+    guard.active_turn_config = None;
 }
 
 fn steer_rpc_outcome(
@@ -1284,7 +1328,7 @@ fn steer_rpc_outcome(
     }
 }
 
-fn expected_turn_matches_active(
+pub(super) fn expected_turn_matches_active(
     expected_turn_id: Option<&str>,
     active_turn_id: &str,
     active_assistant_id: Option<&str>,

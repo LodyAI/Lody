@@ -898,8 +898,9 @@ export type SessionExecutionServiceDeps = {
       agentConfigId?: AgentConfigId | null;
       skipProviderSessionDefaults?: boolean;
       signal?: AbortSignal;
+      deferPublish?: boolean;
     }
-  ) => Promise<void>;
+  ) => Promise<(() => void) | void>;
   createAssistantEntryForTurn: (
     sessionId: SessionId,
     sessionDoc: SessionDocument,
@@ -2567,19 +2568,42 @@ export class SessionExecutionService {
           updatedAt: Date.now(),
         },
       });
+      let publishSteerConfigEffects: (() => void) | undefined;
       if (steerCapability.configPolicy === 'apply') {
         const configuring = this.deps.applyAcpModeAndModel(runtime.session, options.inputConfig, {
           sessionDoc,
           basedOnUserTurnId: options.userTurnId,
           signal: waitController.signal,
+          deferPublish: true,
         });
         const pending = (runtime.pendingSteerConfig ??= new Set());
-        pending.add(configuring);
-        const release = () => {
-          pending.delete(configuring);
-        };
-        void configuring.then(release, release);
-        await wait(configuring);
+        const tracked = configuring.then(
+          () => undefined,
+          () => undefined
+        );
+        pending.add(tracked);
+        void tracked.finally(() => {
+          pending.delete(tracked);
+        });
+        const publish = await wait(configuring);
+        const postConfigRejection = await rejectBeforeProviderSubmission();
+        if (postConfigRejection) {
+          return postConfigRejection;
+        }
+        const postApplyMismatch =
+          typeof agentClient.findSteerConfigMismatch === 'function'
+            ? agentClient.findSteerConfigMismatch(
+                options.inputConfig,
+                runtime.invocation?.inputConfig
+              )
+            : null;
+        if (postApplyMismatch) {
+          return await rejectAndPromote(
+            'unsupported',
+            `Active turn configuration differs: ${postApplyMismatch}`
+          );
+        }
+        publishSteerConfigEffects = publish ?? undefined;
       }
 
       await wait(
@@ -2741,6 +2765,7 @@ export class SessionExecutionService {
 
         // The provider has accepted this steer and may execute tools before
         // history/finalization catches up. Switch causal identity first.
+        publishSteerConfigEffects?.();
         const previousInputConfig = runtime.invocation?.inputConfig;
         const effectiveSteerInputConfig: SessionTurnInputConfig = {
           ...options.inputConfig,
@@ -9085,7 +9110,7 @@ export class SessionExecutionService {
             self.deps.logger,
             'execution.apply_acp_mode_model',
             { sessionId, turnId, triggerReason },
-            async () =>
+            async () => {
               await self.deps.applyAcpModeAndModel(
                 targetSession,
                 {
@@ -9103,7 +9128,8 @@ export class SessionExecutionService {
                     : {}),
                   signal,
                 }
-              )
+              );
+            }
           )
         );
       };
@@ -10228,7 +10254,7 @@ export class SessionExecutionService {
                 self.deps.logger,
                 'execution.apply_acp_mode_model',
                 { sessionId, turnId },
-                async () =>
+                async () => {
                   await self.deps.applyAcpModeAndModel(
                     target,
                     {
@@ -10243,7 +10269,8 @@ export class SessionExecutionService {
                         : {}),
                       signal,
                     }
-                  )
+                  );
+                }
               )
             );
           };
