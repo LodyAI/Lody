@@ -2300,6 +2300,435 @@ fn write_acp_auth_methods_succeeds_for_pending_provider_setup_config() {
 }
 
 #[test]
+fn deleted_session_tombstone_blocks_upsert_create_queue_and_survives_restart() {
+    use lody_ports::{DataPlaneRoom, DataPlaneSyncPort, ErrorCode, PortErrorKind};
+    use serde_json::json;
+    use std::collections::BTreeMap;
+
+    let tmp = tempfile::TempDir::new().unwrap();
+    let ws = WorkspaceId("ws-tombstone-restart".to_string());
+    let mid = MachineId("m-tombstone-1".to_string());
+    let sid = SessionId("sess-perm-deleted".to_string());
+    let e_key = ["e", "session-sess-perm-deleted"];
+
+    let make_snapshot =
+        |status: SessionRunStatus, deleted: bool, title: Option<&str>| SessionMetaSnapshot {
+            workspace_id: ws.clone(),
+            session_id: sid.clone(),
+            root_session_id: sid.clone(),
+            owner_user_id: UserId("u-owner".to_string()),
+            owner_machine_id: mid.clone(),
+            deleted,
+            local_project_id: None,
+            base_branch: None,
+            title: title.map(ToOwned::to_owned),
+            status,
+            queue_paused: false,
+            queued_count: 0,
+            agent_config_id: None,
+            agent_config_fingerprint: None,
+            latest_user_msg_id: None,
+            last_handled_user_msg_id: None,
+            linked_pull_requests: Vec::new(),
+        };
+
+    {
+        let hub = LoroEngineHub::open_dir(tmp.path(), mid.clone()).unwrap();
+        let repo = RepoEngineClient::new(Arc::clone(&hub));
+
+        // 1. Live session create, update, archive, restore from archive.
+        repo.upsert_session_meta(&make_snapshot(
+            SessionRunStatus::Idle,
+            false,
+            Some("Initial"),
+        ))
+        .unwrap();
+        assert_eq!(
+            hub.flock_get_value(&ws, &DataPlaneRoom::Meta, &e_key)
+                .unwrap(),
+            Some(json!(true))
+        );
+        assert_eq!(
+            repo.read_session_meta(&ws, &sid)
+                .unwrap()
+                .and_then(|m| m.title),
+            Some("Initial".to_string())
+        );
+
+        repo.upsert_session_meta(&make_snapshot(
+            SessionRunStatus::Archived,
+            false,
+            Some("Archived"),
+        ))
+        .unwrap();
+        assert_eq!(
+            repo.read_session_meta(&ws, &sid).unwrap().map(|m| m.status),
+            Some(SessionRunStatus::Archived)
+        );
+
+        repo.upsert_session_meta(&make_snapshot(
+            SessionRunStatus::Idle,
+            false,
+            Some("Restored"),
+        ))
+        .unwrap();
+        assert_eq!(
+            repo.read_session_meta(&ws, &sid).unwrap().map(|m| m.status),
+            Some(SessionRunStatus::Idle)
+        );
+
+        // 2. Permanent deletion writes e = false.
+        repo.upsert_session_meta(&make_snapshot(SessionRunStatus::Idle, true, None))
+            .unwrap();
+        assert_eq!(
+            hub.flock_get_value(&ws, &DataPlaneRoom::Meta, &e_key)
+                .unwrap(),
+            Some(json!(false))
+        );
+        assert!(
+            hub.is_meta_doc_deleted(&ws, "session-sess-perm-deleted")
+                .unwrap()
+        );
+        assert!(repo.read_session_meta(&ws, &sid).unwrap().is_none());
+
+        // 3. Status/meta upsert after deletion must be refused and keep e = false.
+        let err = repo
+            .upsert_session_meta(&make_snapshot(
+                SessionRunStatus::Running,
+                false,
+                Some("Resurrected"),
+            ))
+            .expect_err("upsert_session_meta must not resurrect a permanently deleted session");
+        assert_eq!(err.code(), ErrorCode::SessionDeleted);
+        assert_eq!(err.kind, PortErrorKind::NotFound);
+        assert_eq!(
+            hub.flock_get_value(&ws, &DataPlaneRoom::Meta, &e_key)
+                .unwrap(),
+            Some(json!(false))
+        );
+        assert!(repo.read_session_meta(&ws, &sid).unwrap().is_none());
+
+        // 4. Retried create after deletion must be refused and keep e = false.
+        let mut create_fields = BTreeMap::new();
+        create_fields.insert("id".to_string(), json!(sid.0));
+        create_fields.insert("title".to_string(), json!("Retried Create"));
+        let err = hub
+            .create_loro_session_meta(&ws, &sid.0, &create_fields)
+            .expect_err(
+                "create_loro_session_meta must not resurrect a permanently deleted session",
+            );
+        assert_eq!(err.code(), ErrorCode::SessionDeleted);
+        assert_eq!(err.kind, PortErrorKind::NotFound);
+        assert_eq!(
+            hub.flock_get_value(&ws, &DataPlaneRoom::Meta, &e_key)
+                .unwrap(),
+            Some(json!(false))
+        );
+
+        // 5. Queue pause change after deletion must be refused and keep e = false.
+        let err = repo
+            .set_message_queue_paused(&ws, &sid, true)
+            .expect_err("set_message_queue_paused must not resurrect a deleted session");
+        assert_eq!(err.code(), ErrorCode::SessionDeleted);
+        assert_eq!(err.kind, PortErrorKind::NotFound);
+        assert_eq!(
+            hub.flock_get_value(&ws, &DataPlaneRoom::Meta, &e_key)
+                .unwrap(),
+            Some(json!(false))
+        );
+
+        // 6. Direct field update after deletion is a no-op and keeps e = false.
+        let mut late_fields = BTreeMap::new();
+        late_fields.insert("title".to_string(), json!("Late Output"));
+        hub.update_loro_session_meta_fields(&ws, &sid.0, &late_fields)
+            .unwrap();
+        assert_eq!(
+            hub.flock_get_value(&ws, &DataPlaneRoom::Meta, &e_key)
+                .unwrap(),
+            Some(json!(false))
+        );
+        assert_eq!(
+            hub.flock_get_value(
+                &ws,
+                &DataPlaneRoom::Meta,
+                &["m", "session-sess-perm-deleted", "title"]
+            )
+            .unwrap(),
+            Some(json!("Restored"))
+        );
+    }
+
+    // 7. Restart (reopen from disk) and retry upsert + create.
+    {
+        let hub = LoroEngineHub::open_dir(tmp.path(), mid.clone()).unwrap();
+        let repo = RepoEngineClient::new(Arc::clone(&hub));
+
+        assert!(
+            hub.is_meta_doc_deleted(&ws, "session-sess-perm-deleted")
+                .unwrap()
+        );
+        let err = repo
+            .upsert_session_meta(&make_snapshot(
+                SessionRunStatus::Idle,
+                false,
+                Some("After Restart"),
+            ))
+            .expect_err("upsert after restart must still refuse deleted session");
+        assert_eq!(err.code(), ErrorCode::SessionDeleted);
+        assert_eq!(err.kind, PortErrorKind::NotFound);
+
+        let mut create_fields = BTreeMap::new();
+        create_fields.insert("id".to_string(), json!(sid.0));
+        let err = hub
+            .create_loro_session_meta(&ws, &sid.0, &create_fields)
+            .expect_err("create after restart must still refuse deleted session");
+        assert_eq!(err.code(), ErrorCode::SessionDeleted);
+        assert_eq!(err.kind, PortErrorKind::NotFound);
+
+        assert_eq!(
+            hub.flock_get_value(&ws, &DataPlaneRoom::Meta, &e_key)
+                .unwrap(),
+            Some(json!(false))
+        );
+        assert!(repo.read_session_meta(&ws, &sid).unwrap().is_none());
+    }
+}
+
+#[test]
+fn remote_replica_deletion_is_not_overwritten_by_concurrent_live_update() {
+    use lody_ports::{DataPlaneRoom, DataPlaneSyncPort, ErrorCode, PortErrorKind};
+    use serde_json::json;
+
+    let ws = WorkspaceId("ws-tombstone-replica".to_string());
+    let mid_a = MachineId("m-replica-a".to_string());
+    let mid_b = MachineId("m-replica-b".to_string());
+    let sid = SessionId("sess-concurrent-del".to_string());
+    let e_key = ["e", "session-sess-concurrent-del"];
+
+    let hub_a = LoroEngineHub::in_memory(mid_a.clone());
+    let repo_a = RepoEngineClient::new(Arc::clone(&hub_a));
+    let hub_b = LoroEngineHub::in_memory(mid_b.clone());
+    let repo_b = RepoEngineClient::new(Arc::clone(&hub_b));
+
+    let make_snapshot = |mid: &MachineId, status: SessionRunStatus, deleted: bool, title: &str| {
+        SessionMetaSnapshot {
+            workspace_id: ws.clone(),
+            session_id: sid.clone(),
+            root_session_id: sid.clone(),
+            owner_user_id: UserId("u-owner".to_string()),
+            owner_machine_id: mid.clone(),
+            deleted,
+            local_project_id: None,
+            base_branch: None,
+            title: Some(title.to_string()),
+            status,
+            queue_paused: false,
+            queued_count: 0,
+            agent_config_id: None,
+            agent_config_fingerprint: None,
+            latest_user_msg_id: None,
+            last_handled_user_msg_id: None,
+            linked_pull_requests: Vec::new(),
+        }
+    };
+
+    // Replica A creates the live session and syncs it to Replica B.
+    repo_a
+        .upsert_session_meta(&make_snapshot(
+            &mid_a,
+            SessionRunStatus::Idle,
+            false,
+            "Live",
+        ))
+        .unwrap();
+    let initial = hub_a
+        .export_room_delta(&ws, &DataPlaneRoom::Meta, None)
+        .unwrap();
+    hub_b
+        .import_room_delta(&ws, &DataPlaneRoom::Meta, initial.payload.unwrap())
+        .unwrap();
+    assert_eq!(
+        hub_b
+            .flock_get_value(&ws, &DataPlaneRoom::Meta, &e_key)
+            .unwrap(),
+        Some(json!(true))
+    );
+
+    // Replica B deletes the session first (e = false).
+    repo_b
+        .upsert_session_meta(&make_snapshot(&mid_b, SessionRunStatus::Idle, true, "Live"))
+        .unwrap();
+    let del_delta = hub_b
+        .export_room_delta(&ws, &DataPlaneRoom::Meta, None)
+        .unwrap();
+
+    // Concurrently (and strictly later in Lamport/wall order), Replica A updates the
+    // live session's status/title before learning about Replica B's deletion.
+    // Because `e` is already `true`, Replica A must NOT rewrite `e = true` with a newer clock.
+    for i in 0..5 {
+        repo_a
+            .upsert_session_meta(&make_snapshot(
+                &mid_a,
+                SessionRunStatus::Running,
+                false,
+                &format!("Status Update {i}"),
+            ))
+            .unwrap();
+    }
+    let update_delta = hub_a
+        .export_room_delta(&ws, &DataPlaneRoom::Meta, None)
+        .unwrap();
+
+    // Merge both directions: deletion must win on BOTH replicas.
+    hub_a
+        .import_room_delta(&ws, &DataPlaneRoom::Meta, del_delta.payload.unwrap())
+        .unwrap();
+    hub_b
+        .import_room_delta(&ws, &DataPlaneRoom::Meta, update_delta.payload.unwrap())
+        .unwrap();
+
+    assert_eq!(
+        hub_a
+            .flock_get_value(&ws, &DataPlaneRoom::Meta, &e_key)
+            .unwrap(),
+        Some(json!(false)),
+        "Replica A must observe e = false after merging remote deletion"
+    );
+    assert_eq!(
+        hub_b
+            .flock_get_value(&ws, &DataPlaneRoom::Meta, &e_key)
+            .unwrap(),
+        Some(json!(false)),
+        "Replica B must keep e = false after merging concurrent live status update"
+    );
+    assert!(repo_a.read_session_meta(&ws, &sid).unwrap().is_none());
+    assert!(repo_b.read_session_meta(&ws, &sid).unwrap().is_none());
+
+    // Subsequent writes on Replica A after remote deletion must be refused.
+    let err = repo_a
+        .upsert_session_meta(&make_snapshot(
+            &mid_a,
+            SessionRunStatus::Idle,
+            false,
+            "After Remote Delete",
+        ))
+        .expect_err("upsert after remote deletion must be refused");
+    assert_eq!(err.code(), ErrorCode::SessionDeleted);
+    assert_eq!(err.kind, PortErrorKind::NotFound);
+    assert_eq!(
+        hub_a
+            .flock_get_value(&ws, &DataPlaneRoom::Meta, &e_key)
+            .unwrap(),
+        Some(json!(false))
+    );
+}
+
+#[test]
+fn unrelated_meta_writes_do_not_drop_live_session_meta_updates() {
+    use lody_ports::{DataPlaneRoom, DataPlaneSyncPort};
+    use serde_json::json;
+    use std::collections::BTreeMap;
+    use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+
+    let ws = WorkspaceId("ws-meta-contention".to_string());
+    let mid = MachineId("m-contention".to_string());
+    let sid = SessionId("sess-under-load".to_string());
+    let hub = LoroEngineHub::in_memory(mid.clone());
+    let repo = RepoEngineClient::new(Arc::clone(&hub));
+
+    let make_snapshot = |title: String, status: SessionRunStatus| SessionMetaSnapshot {
+        workspace_id: ws.clone(),
+        session_id: sid.clone(),
+        root_session_id: sid.clone(),
+        owner_user_id: UserId("u-owner".to_string()),
+        owner_machine_id: mid.clone(),
+        deleted: false,
+        local_project_id: None,
+        base_branch: None,
+        title: Some(title),
+        status,
+        queue_paused: false,
+        queued_count: 0,
+        agent_config_id: None,
+        agent_config_fingerprint: None,
+        latest_user_msg_id: None,
+        last_handled_user_msg_id: None,
+        linked_pull_requests: Vec::new(),
+    };
+
+    repo.upsert_session_meta(&make_snapshot("init".to_string(), SessionRunStatus::Idle))
+        .unwrap();
+
+    // Spawn multiple unrelated Meta writers churning distinct keys continuously.
+    let stop = Arc::new(AtomicBool::new(false));
+    let noise_writes = Arc::new(AtomicU64::new(0));
+    let mut workers = Vec::new();
+    for worker_idx in 0..4 {
+        let hub_w = Arc::clone(&hub);
+        let ws_w = ws.clone();
+        let stop_w = Arc::clone(&stop);
+        let counter_w = Arc::clone(&noise_writes);
+        workers.push(std::thread::spawn(move || {
+            let room_key = format!("session-unrelated-{worker_idx}");
+            let mut tick = 0u64;
+            while !stop_w.load(Ordering::Relaxed) {
+                tick += 1;
+                let v = json!(tick);
+                hub_w
+                    .flock_put_batch(
+                        &ws_w,
+                        &DataPlaneRoom::Meta,
+                        &[(&["m", &room_key, "heartbeat"], &v)],
+                    )
+                    .unwrap();
+                counter_w.fetch_add(1, Ordering::Relaxed);
+            }
+        }));
+    }
+
+    // Wait until unrelated writers are actively churning Meta.
+    while noise_writes.load(Ordering::Relaxed) < 10 {
+        std::thread::yield_now();
+    }
+
+    // Perform 40 live session meta updates + field updates under continuous unrelated Meta writes.
+    // Every single write must succeed without losing updates to unrelated-key contention.
+    for i in 0..40 {
+        repo.upsert_session_meta(&make_snapshot(
+            format!("title-{i}"),
+            if i % 2 == 0 {
+                SessionRunStatus::Running
+            } else {
+                SessionRunStatus::Idle
+            },
+        ))
+        .expect("unrelated Meta writes must not cause live upsert_session_meta to fail");
+
+        let mut fields = BTreeMap::new();
+        fields.insert("customTick".to_string(), json!(i));
+        hub.update_loro_session_meta_fields(&ws, &sid.0, &fields)
+            .expect("unrelated Meta writes must not cause update_loro_session_meta_fields to fail");
+    }
+
+    stop.store(true, Ordering::Relaxed);
+    for w in workers {
+        w.join().unwrap();
+    }
+
+    let final_meta = repo.read_session_meta(&ws, &sid).unwrap().unwrap();
+    assert_eq!(final_meta.title.as_deref(), Some("title-39"));
+    assert_eq!(
+        hub.flock_get_value(
+            &ws,
+            &DataPlaneRoom::Meta,
+            &["m", "session-sess-under-load", "customTick"]
+        )
+        .unwrap(),
+        Some(json!(39))
+    );
+}
+
+#[test]
 fn a_window_that_is_up_to_date_receives_only_what_changed() {
     use lody_ports::{DataPlaneDelta, DataPlaneRoom, DataPlaneSyncPort};
 

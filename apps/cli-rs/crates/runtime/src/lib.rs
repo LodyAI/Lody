@@ -1301,7 +1301,13 @@ impl DaemonRuntime {
         } else {
             None
         };
+        let dp_opt = self.data_plane_slot.read().clone();
         tokio::task::spawn_blocking(move || -> PortResult<()> {
+            if let Some(dp) = dp_opt.as_ref()
+                && dp.is_meta_doc_deleted(&ws_persist, &format!("session-{}", sid_persist.0))?
+            {
+                return Err(PortError::session_deleted(&sid_persist.0));
+            }
             deps.inbox.admit_turn(&AdmittedTurnInput {
                 workspace_id: ws_persist.clone(),
                 session_id: sid_persist.clone(),

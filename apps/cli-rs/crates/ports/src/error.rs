@@ -375,6 +375,13 @@ impl PortError {
         )
     }
 
+    pub fn session_deleted(session_id: impl AsRef<str>) -> Self {
+        Self::with_code(
+            ErrorCode::SessionDeleted,
+            format!("session '{}' has been deleted", session_id.as_ref()),
+        )
+    }
+
     pub fn capability_unavailable(feature: &str) -> Self {
         Self::with_code(
             ErrorCode::CapabilityUnavailable,
