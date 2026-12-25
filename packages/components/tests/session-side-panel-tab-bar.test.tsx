@@ -51,6 +51,7 @@ describe('SessionSidePanelTabBar motion projection boundary', () => {
         { id: 'diff:all-changes', label: 'Review diff', kind: 'diff', closeable: true },
       ]);
       return createElement(SessionSidePanelTabBar, {
+        scopeKey: 'session-review',
         tabs,
         activeTabId: tabs.at(-1)?.id ?? null,
         onTabSelect: () => undefined,
@@ -97,6 +98,7 @@ describe('SessionSidePanelTabBar motion projection boundary', () => {
       act(() =>
         root?.render(
           createElement(SessionSidePanelTabBar, {
+            scopeKey: 'session-devices',
             tabs: devices,
             activeTabId: 'ios-simulator',
             split,
@@ -151,6 +153,7 @@ describe('SessionSidePanelTabBar motion projection boundary', () => {
     await act(async () =>
       root?.render(
         createElement(SessionSidePanelTabBar, {
+          scopeKey: 'session-narrow',
           tabs,
           activeTabId: 'diff:all-changes',
           onTabSelect: () => undefined,
@@ -170,5 +173,50 @@ describe('SessionSidePanelTabBar motion projection boundary', () => {
       'auth.ts',
       '全部更改',
     ]);
+  });
+
+  it('detaches Framer Motion layout projections when scopeKey changes across sessions', async () => {
+    const tabsA: SessionSidePanelTabItem[] = [
+      { id: 'changes', label: 'All Changes', kind: 'changes', closeable: true },
+      { id: 'files', label: 'Files', kind: 'files', closeable: true },
+    ];
+    const tabsB: SessionSidePanelTabItem[] = [
+      { id: 'files', label: 'Files', kind: 'files', closeable: true },
+      { id: 'changes', label: 'All Changes', kind: 'changes', closeable: true },
+    ];
+    container = document.createElement('div');
+    document.body.appendChild(container);
+    root = createRoot(container);
+
+    const renderBar = (scopeKey: string, tabs: SessionSidePanelTabItem[], activeTabId: string) =>
+      act(() =>
+        root?.render(
+          createElement(SessionSidePanelTabBar, {
+            scopeKey,
+            tabs,
+            activeTabId,
+            onTabSelect: () => undefined,
+            onTabClose: () => undefined,
+            closeTabLabel: (label: string) => `Close ${label}`,
+          })
+        )
+      );
+
+    await renderBar('session-a', tabsA, 'changes');
+    await settleLayout();
+    const beforeFilesEl = container.querySelectorAll('[role="tab"]')[1]!;
+    const beforeProjection = getProjection(beforeFilesEl);
+    const projectionRoot = beforeProjection.root!;
+    const beforeLayoutId = beforeProjection.options.layoutId!;
+
+    await renderBar('session-b', tabsB, 'files');
+    const afterFilesEl = container.querySelectorAll('[role="tab"]')[0]!;
+    const afterProjection = getProjection(afterFilesEl);
+
+    expect(afterFilesEl).not.toBe(beforeFilesEl);
+    expect(afterProjection.options.layoutId).not.toBe(beforeLayoutId);
+    expect(afterProjection.resumeFrom).toBeUndefined();
+    await settleLayout();
+    expect(projectionRoot.sharedNodes.has(beforeLayoutId)).toBe(false);
   });
 });

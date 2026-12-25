@@ -9371,6 +9371,7 @@ const SessionDetail = ({
       )}
     >
       <SessionSidePanelTabBar
+        scopeKey={activeSession.id}
         tabs={sidePanelTabs}
         activeTabId={activeSidePanelTabId}
         availablePanels={availableSidePanelOptions}

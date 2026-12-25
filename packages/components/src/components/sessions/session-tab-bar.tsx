@@ -140,13 +140,6 @@ const styles = stylex.create({
     paddingInline: space[3],
     fontSize: '0.9em',
     cursor: 'default',
-    transitionProperty:
-      'color, background-color, border-color, box-shadow, outline-color, text-decoration-color, fill, stroke',
-    transitionDuration: '150ms',
-    transitionTimingFunction: 'cubic-bezier(0.4, 0, 0.2, 1)',
-  },
-  soloTab: {
-    color: themeColors.tabActiveForeground,
   },
   tabIconSlot: {
     display: 'inline-flex',
@@ -522,7 +515,7 @@ function TabContent({
         stylex.props(
           stylex.defaultMarker(),
           styles.tab,
-          solo ? styles.soloTab : isActive ? tabPillStyles.active : tabPillStyles.inactive
+          solo ? tabPillStyles.solo : isActive ? tabPillStyles.active : tabPillStyles.inactive
         ).className,
         !solo && WINDOW_DRAG_EXEMPT_CLASS
       )}
@@ -665,7 +658,7 @@ function DraftTabContent({
         stylex.props(
           stylex.defaultMarker(),
           styles.tab,
-          solo ? styles.soloTab : isActive ? tabPillStyles.active : tabPillStyles.inactive
+          solo ? tabPillStyles.solo : isActive ? tabPillStyles.active : tabPillStyles.inactive
         ).className,
         !solo && WINDOW_DRAG_EXEMPT_CLASS
       )}
@@ -749,7 +742,7 @@ function ViewerTabContent({
         stylex.props(
           stylex.defaultMarker(),
           styles.tab,
-          solo ? styles.soloTab : isActive ? tabPillStyles.active : tabPillStyles.inactive
+          solo ? tabPillStyles.solo : isActive ? tabPillStyles.active : tabPillStyles.inactive
         ).className,
         !solo && WINDOW_DRAG_EXEMPT_CLASS
       )}
@@ -877,8 +870,37 @@ export const SessionTabBar = memo(function SessionTabBar({
   // An archived workspace is review-only: no new conversation until Restore.
   const showNewTabButton = variant !== 'viewer' && !workspaceArchived && !readOnly && !!onNewTab;
   const showArchivedTabs = variant !== 'viewer';
-  const [editingTabId, setEditingTabId] = useState<SessionId | null>(null);
-  const [editDraft, setEditDraft] = useState('');
+  const [editingState, setEditingState] = useState<{
+    scopeId: SessionId;
+    tabId: SessionId;
+    draft: string;
+  } | null>(null);
+  const editingTabId = editingState?.scopeId === parentSession.id ? editingState.tabId : null;
+  const editDraft = editingState?.scopeId === parentSession.id ? editingState.draft : '';
+  const setEditingTabId = useCallback(
+    (tabId: SessionId | null) => {
+      setEditingState((prev) =>
+        tabId === null
+          ? null
+          : {
+              scopeId: parentSession.id,
+              tabId,
+              draft: prev?.scopeId === parentSession.id ? prev.draft : '',
+            }
+      );
+    },
+    [parentSession.id]
+  );
+  const setEditDraft = useCallback(
+    (draft: string) => {
+      setEditingState((prev) =>
+        prev?.scopeId === parentSession.id
+          ? { ...prev, draft }
+          : { scopeId: parentSession.id, tabId: parentSession.id, draft }
+      );
+    },
+    [parentSession.id]
+  );
   const inputRef = useRef<HTMLInputElement>(null) as React.RefObject<HTMLInputElement>;
 
   // Build a unified sorted list of the tabs shown in this bar.
@@ -1087,6 +1109,7 @@ export const SessionTabBar = memo(function SessionTabBar({
         </div>
       ) : null}
       <AdaptiveTabStrip
+        scopeKey={parentSession.id}
         itemIds={visibleTabIds}
         activeItemId={activeTabId}
         role="tablist"
@@ -1101,7 +1124,7 @@ export const SessionTabBar = memo(function SessionTabBar({
         paddingRight={3}
       >
         {showParentTab && (
-          <AdaptiveTabStripItem itemId={parentSession.id}>
+          <AdaptiveTabStripItem key={parentSession.id} itemId={parentSession.id}>
             <TabContent
               session={parentSession}
               isActive={!hasActiveViewerTab && parentSession.id === activeTabSessionId}
