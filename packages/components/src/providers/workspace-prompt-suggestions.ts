@@ -1,15 +1,33 @@
 import { EphemeralStore } from 'loro-crdt';
-import { base64ToBytes, type MachineId, type SessionId } from '@lody/shared';
+import {
+  base64ToBytes,
+  type LoroStreamsWebSocketOptions,
+  type MachineId,
+  type SessionId,
+} from '@lody/shared';
 import {
   PROMPT_SUGGESTION_TTL_MS,
   readPromptSuggestion,
   toPromptSuggestionStreamUrl,
 } from '@lody/shared/prompt-suggestions';
 import type { LocalLoroDataPlaneConnection } from '@lody/shared/local-loro-transport';
-import { EphemeralRoomTransport, type EphemeralRoomBaseOptions } from './ephemeral-room-transport';
+import {
+  EphemeralRoomTransport,
+  type EphemeralRoomAuthCallback,
+  type EphemeralRoomBaseOptions,
+  type EphemeralRoomStoreLike,
+  type EphemeralRoomTransportLike,
+} from './ephemeral-room-transport';
 
 type Options = EphemeralRoomBaseOptions & {
   resolvePlane: (machineId: MachineId) => 'local' | 'cloud' | null;
+  createStore?: () => EphemeralRoomStoreLike;
+  createTransport?: (args: {
+    streamUrl: string;
+    auth: EphemeralRoomAuthCallback;
+    store: EphemeralRoomStoreLike;
+    webSocket?: LoroStreamsWebSocketOptions;
+  }) => EphemeralRoomTransportLike;
 };
 type Subscription = {
   machineId: MachineId;
@@ -17,7 +35,10 @@ type Subscription = {
   listener: (text: string | null) => void;
 };
 
-export class WorkspacePromptSuggestions extends EphemeralRoomTransport<EphemeralStore, Options> {
+export class WorkspacePromptSuggestions extends EphemeralRoomTransport<
+  EphemeralRoomStoreLike,
+  Options
+> {
   protected readonly warnPrefix = 'WorkspacePromptSuggestions';
   protected readonly roomLabel = 'prompt suggestion room';
   private readonly subscribers = new Set<Subscription>();
@@ -73,8 +94,16 @@ export class WorkspacePromptSuggestions extends EphemeralRoomTransport<Ephemeral
   refreshRoutes(): void {
     for (const subscriber of this.subscribers) this.emit(subscriber);
   }
-  protected createStore(): EphemeralStore {
-    return new EphemeralStore(PROMPT_SUGGESTION_TTL_MS);
+  protected createStore(): EphemeralRoomStoreLike {
+    return this.options.createStore?.() ?? new EphemeralStore(PROMPT_SUGGESTION_TTL_MS);
+  }
+  protected override createTransport(args: {
+    streamUrl: string;
+    auth: EphemeralRoomAuthCallback;
+    store: EphemeralRoomStoreLike;
+    webSocket?: LoroStreamsWebSocketOptions;
+  }): EphemeralRoomTransportLike {
+    return this.options.createTransport?.(args) ?? super.createTransport(args);
   }
   protected tagStreamUrl(url: string): string {
     return toPromptSuggestionStreamUrl(url);

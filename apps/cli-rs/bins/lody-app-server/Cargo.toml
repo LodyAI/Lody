@@ -12,7 +12,7 @@ path = "src/main.rs"
 
 [features]
 default = []
-connected = ["dep:lody-backend", "dep:lody", "lody/connected"]
+connected = ["dep:lody-backend", "dep:lody", "dep:reqwest", "dep:url", "lody/connected"]
 embedded-js = ["lody-agent/embedded-js"]
 dev-custody = ["lody-core/dev-custody", "lody-backend?/dev-custody", "lody?/dev-custody"]
 
@@ -42,12 +42,14 @@ lody-worktree.workspace = true
 loro-e2ee = { workspace = true, features = ["sqlite"] }
 loro-repo-client = { workspace = true, features = ["ipc"] }
 parking_lot.workspace = true
+reqwest = { workspace = true, optional = true }
 serde.workspace = true
 serde_json.workspace = true
 sha2.workspace = true
 subtle.workspace = true
 tokio = { workspace = true, features = ["io-std"] }
 tokio-util.workspace = true
+url = { workspace = true, optional = true }
 uuid.workspace = true
 zeroize.workspace = true
 

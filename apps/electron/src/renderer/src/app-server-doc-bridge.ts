@@ -76,6 +76,7 @@ export type AppServerClientCommand =
 export interface RendererIpcFallback {
   readonly privateSessions?: boolean
   readonly nativeWorkspaceMeta?: boolean
+  readonly appServerStreams?: boolean
   invoke(channel: string, ...args: unknown[]): Promise<unknown>
   on(channel: string, listener: (payload: unknown) => void): () => void
   send(channel: string, payload?: unknown): void
@@ -525,6 +526,7 @@ export function createAppServerIpcRouter(options: {
     // Private chats need the Rust host, which this router always talks to.
     privateSessions: true,
     nativeWorkspaceMeta: true,
+    appServerStreams: true,
     async invoke(channel: string, ...args: unknown[]): Promise<unknown> {
       if (channel.startsWith(WORKSPACE_CHANNEL_PREFIX)) {
         return await workspace.invoke(channel, args[0])

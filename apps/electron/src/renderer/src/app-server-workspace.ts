@@ -23,7 +23,10 @@ const SEND_ONCE = new Set([
   'applyDocPatch',
   'roostAcceptUserTurn',
   'roostReplaceTurn',
-  'roostRespondPermission'
+  'roostRespondPermission',
+  'sendEncryptedDispatch',
+  'sendEncryptedFeatureRpc',
+  'appendPlaintextRpcRequest'
 ])
 
 /** What each observation is told when it cannot continue: reopen, or read again. */
@@ -33,7 +36,9 @@ const LOST_EVENTS: Record<string, { channel: string; body: Record<string, unknow
   openDoc: { channel: 'doc', body: { event: { kind: 'invalidated' } } },
   observeDocPaths: { channel: 'docPaths', body: { event: { kind: 'reset' } } },
   observeFileIndex: { channel: 'fileIndex', body: { event: { kind: 'invalidated' } } },
-  roostObserve: { channel: 'roost', body: { invalidated: true } }
+  roostObserve: { channel: 'roost', body: { invalidated: true } },
+  observeEphemeral: { channel: 'ephemeral', body: { event: { kind: 'invalidated' } } },
+  observePlaintextRpcResponse: { channel: 'rpc', body: { event: { kind: 'invalidated' } } }
 }
 
 /** Rust mode starts from the cloud, so this window's older stores have nothing to hand over. */
@@ -186,7 +191,10 @@ export function createAppServerWorkspace(options: {
     { method, input }: Observation
   ): Promise<void> => {
     // The chat view reloads its page anyway, so it opens its own new observation.
-    if (method === 'roostObserve') return lose(observationId, method)
+    // RPC response readers re-open from their own tracked offset.
+    if (method === 'roostObserve' || method === 'observePlaintextRpcResponse') {
+      return lose(observationId, method)
+    }
     const { since: _known, ...fresh } = input
     try {
       const reply = await send(method, fresh)
@@ -195,6 +203,16 @@ export function createAppServerWorkspace(options: {
         emit('update', { observationId, update: { kind: 'snapshot', snapshot: reply } })
       } else if (method === 'observeDocPaths') {
         emit('docPaths', { observationId, event: { kind: 'reset' } })
+      } else if (method === 'observeEphemeral') {
+        const snapshot = (reply ?? {}) as { entries?: unknown; syncState?: unknown }
+        emit('ephemeral', {
+          observationId,
+          event: {
+            kind: 'entries',
+            entries: snapshot.entries ?? {},
+            syncState: snapshot.syncState ?? 'connecting'
+          }
+        })
       }
     } catch (error) {
       if (!isDisconnect(error)) lose(observationId, method)
