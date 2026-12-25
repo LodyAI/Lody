@@ -7,11 +7,11 @@
 <h1 align="center">Lody</h1>
 
 <p align="center">
-  <b>一个工作区，连接你的所有 Coding Agent</b>
+  <b>一个工作区，驾驭所有 Coding Agent</b>
 </p>
 
 <p align="center">
-  开源工作区：让 Claude Code、Codex 等 Agent 跑在你自己的机器上，桌面、手机、网页随时接着做，队友也能实时加入。
+  轻松连接你的所有 Coding Agent 与机器，并与团队实时协作。
 </p>
 
 <p align="center">
