@@ -7622,6 +7622,7 @@ export async function createWorkspaceRuntime(deps: RuntimeDeps): Promise<Workspa
       workspaceId,
       convexSiteUrl: convexSiteUrlForGc,
       flock: repo.getMeta(),
+      persistMetaNow: () => repo.persistMetaNow(),
       isCloudMetaSynced: () => {
         if (disposePromise || !cloudPlaneEnabled || protectedContent) return false;
         if (repo.metadataMode === 'external' || isMetaRemoteCursorBypassActive()) return false;

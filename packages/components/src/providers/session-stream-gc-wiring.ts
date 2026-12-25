@@ -41,6 +41,7 @@ export type WorkspaceSessionStreamGcOptions = {
   readonly workspaceId: string;
   readonly convexSiteUrl: string;
   readonly flock: FlockLikeForGc;
+  readonly persistMetaNow?: () => Promise<void>;
   readonly isCloudMetaSynced: () => boolean;
   readonly isEncryptedWorkspace: () => boolean;
   readonly getWorkspaceRole: () => string | null | undefined;
@@ -58,7 +59,11 @@ export type WorkspaceSessionStreamGcOptions = {
 export function createWorkspaceSessionStreamGc(
   options: WorkspaceSessionStreamGcOptions
 ): SessionStreamGcScheduler {
-  const meta = createFlockMetaGcStore(options.flock, options.isCloudMetaSynced);
+  const meta = createFlockMetaGcStore(
+    options.flock,
+    options.isCloudMetaSynced,
+    options.persistMetaNow
+  );
   const runner = createSessionStreamGcRunner({
     workspaceId: options.workspaceId,
     convexSiteUrl: options.convexSiteUrl,

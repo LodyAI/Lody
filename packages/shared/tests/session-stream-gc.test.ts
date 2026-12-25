@@ -429,6 +429,13 @@ describe('session-stream-gc runner behavior', () => {
       {
         enabled: true,
         encrypted: false,
+        role: null,
+        synced: true,
+        expected: 'role_unknown',
+      },
+      {
+        enabled: true,
+        encrypted: false,
         role: 'owner',
         synced: false,
         expected: 'meta_not_synced',
@@ -911,6 +918,212 @@ describe('session-stream-gc runner behavior', () => {
     // Logs contain only counts, never session content or ids
     expect(logs.length).toBeGreaterThan(0);
     expect(JSON.stringify(logs)).not.toContain('session-s1');
+  });
+
+  it('re-checks FlockMeta immediately before batch-delete and drops sessions restored during HEAD phase', async () => {
+    const meta = new FakeFlockMetaStore();
+    meta.setRow(SESSION_GC_ENABLED_AT_KEY, { v: 1, at: BASE_TIME - 30 * DAY_MS });
+    meta.setRow(['e', 'session-restored-during-head'], false, {
+      physicalTime: BASE_TIME - 10 * DAY_MS,
+    });
+    meta.setRow(['e', 'session-still-deleted'], false, {
+      physicalTime: BASE_TIME - 10 * DAY_MS,
+    });
+
+    const server = createFakeServer({
+      streams: {
+        's:restored-during-head': { offset: '00000000000000000010', bytes: 100 },
+        'sh:restored-during-head': { offset: '00000000000000000011', bytes: 100 },
+        's:still-deleted': { offset: '00000000000000000020', bytes: 200 },
+      },
+    });
+
+    let headSeen = 0;
+    const fetchWithRestoreDuringHead = async (input: string, init?: RequestInit) => {
+      if ((init?.method ?? 'GET').toUpperCase() === 'HEAD') {
+        headSeen += 1;
+        // Simulate another device restoring the conversation during the HEAD phase
+        if (headSeen === 2) {
+          meta.setRow(['e', 'session-restored-during-head'], true, {
+            physicalTime: BASE_TIME + 500,
+          });
+        }
+      }
+      return server.fetchImpl(input, init);
+    };
+
+    const runner = createSessionStreamGcRunner({
+      workspaceId: WORKSPACE_ID,
+      convexSiteUrl: CONVEX_SITE_URL,
+      meta,
+      isEnabled: () => true,
+      isEncryptedWorkspace: () => false,
+      getWorkspaceRole: () => 'owner',
+      getBearerCredential: () => 'user-jwt',
+      fetchImpl: fetchWithRestoreDuringHead,
+      now: () => BASE_TIME,
+      random: () => 0,
+      sleep: async () => {},
+    });
+
+    const result = await runner.runOnce();
+    expect(result.status).toBe('completed');
+    expect(result.cleanedSessions).toBe(1);
+    // Restored conversation must NOT have any stream deleted or appear in delete payload
+    expect(server.streams.has('s:restored-during-head')).toBe(true);
+    expect(server.streams.has('sh:restored-during-head')).toBe(true);
+    expect(server.streams.has('s:still-deleted')).toBe(false);
+    expect(server.deleteBodies).toHaveLength(1);
+    expect(server.deleteBodies[0]!.items.map((item) => item.localStreamId)).toEqual([
+      's:still-deleted',
+    ]);
+    expect(meta.getEntry(getSessionGcCleanedKey('restored-during-head'))).toBeUndefined();
+    expect(meta.getEntry(getSessionGcCleanedKey('still-deleted'))).toBeDefined();
+  });
+
+  it('aborts delete request if checkPreconditions fails right before batch-delete', async () => {
+    const meta = new FakeFlockMetaStore();
+    meta.setRow(SESSION_GC_ENABLED_AT_KEY, { v: 1, at: BASE_TIME - 30 * DAY_MS });
+    meta.setRow(['e', 'session-s1'], false, { physicalTime: BASE_TIME - 10 * DAY_MS });
+    const server = createFakeServer({
+      streams: { 's:s1': { offset: '00000000000000000010', bytes: 100 } },
+    });
+
+    let headCount = 0;
+    const fetchWithDisconnectDuringHead = async (input: string, init?: RequestInit) => {
+      if ((init?.method ?? 'GET').toUpperCase() === 'HEAD') {
+        headCount += 1;
+        if (headCount === 3) {
+          meta.synced = false;
+        }
+      }
+      return server.fetchImpl(input, init);
+    };
+
+    const runner = createSessionStreamGcRunner({
+      workspaceId: WORKSPACE_ID,
+      convexSiteUrl: CONVEX_SITE_URL,
+      meta,
+      isEnabled: () => true,
+      isEncryptedWorkspace: () => false,
+      getWorkspaceRole: () => 'owner',
+      getBearerCredential: () => 'user-jwt',
+      fetchImpl: fetchWithDisconnectDuringHead,
+      now: () => BASE_TIME,
+      random: () => 0,
+      sleep: async () => {},
+    });
+
+    const result = await runner.runOnce();
+    expect(result.status).toBe('skipped');
+    expect(result.reason).toBe('meta_not_synced');
+    expect(server.getCounts().deleteCalls).toBe(0);
+    expect(server.streams.has('s:s1')).toBe(true);
+    expect(meta.getEntry(getSessionGcCleanedKey('s1'))).toBeUndefined();
+  });
+
+  it('scheduler retries role_unknown and meta_not_synced after a short backoff, but keeps long interval for plain member/disabled/encrypted', async () => {
+    vi.useFakeTimers();
+    try {
+      const scanIntervalMs = 4 * 60 * 60 * 1000;
+      const temporaryBackoffMs = 2 * 60 * 1000;
+
+      // Case 1: temporary skip (role_unknown -> meta_not_synced -> noop) retries quickly with backoff
+      const tempCalls: number[] = [];
+      const tempScheduler = createSessionStreamGcScheduler({
+        runOnce: async () => {
+          tempCalls.push(Date.now());
+          if (tempCalls.length === 1) {
+            return {
+              status: 'skipped',
+              reason: 'role_unknown',
+              backoffMs: temporaryBackoffMs,
+              cleanedSessions: 0,
+              deletedStreams: 0,
+              notFoundStreams: 0,
+              conflictStreams: 0,
+              failedSessions: 0,
+              freedBytes: 0,
+            };
+          }
+          if (tempCalls.length === 2) {
+            return {
+              status: 'skipped',
+              reason: 'meta_not_synced',
+              backoffMs: temporaryBackoffMs,
+              cleanedSessions: 0,
+              deletedStreams: 0,
+              notFoundStreams: 0,
+              conflictStreams: 0,
+              failedSessions: 0,
+              freedBytes: 0,
+            };
+          }
+          return {
+            status: 'noop',
+            reason: 'no_candidates',
+            cleanedSessions: 0,
+            deletedStreams: 0,
+            notFoundStreams: 0,
+            conflictStreams: 0,
+            failedSessions: 0,
+            freedBytes: 0,
+          };
+        },
+        scanIntervalMs,
+      });
+
+      tempScheduler.notifyMetaSynced();
+      await vi.advanceTimersByTimeAsync(0);
+      expect(tempCalls).toHaveLength(1);
+
+      // Retries after 2 minutes (NOT 4 hours)
+      await vi.advanceTimersByTimeAsync(temporaryBackoffMs);
+      expect(tempCalls).toHaveLength(2);
+
+      // Second consecutive temporary skip backs off to 4 minutes
+      await vi.advanceTimersByTimeAsync(temporaryBackoffMs);
+      expect(tempCalls).toHaveLength(2);
+      await vi.advanceTimersByTimeAsync(temporaryBackoffMs);
+      expect(tempCalls).toHaveLength(3);
+      tempScheduler.dispose();
+
+      // Case 2: plain member / encrypted / disabled keeps the full 4-hour interval
+      for (const reason of ['insufficient_role', 'encrypted_unsupported', 'disabled'] as const) {
+        const longCalls: number[] = [];
+        const longScheduler = createSessionStreamGcScheduler({
+          runOnce: async () => {
+            longCalls.push(Date.now());
+            return {
+              status: 'skipped',
+              reason,
+              cleanedSessions: 0,
+              deletedStreams: 0,
+              notFoundStreams: 0,
+              conflictStreams: 0,
+              failedSessions: 0,
+              freedBytes: 0,
+            };
+          },
+          scanIntervalMs,
+        });
+
+        longScheduler.notifyMetaSynced();
+        await vi.advanceTimersByTimeAsync(0);
+        expect(longCalls).toHaveLength(1);
+
+        // Must NOT retry after 30 minutes
+        await vi.advanceTimersByTimeAsync(30 * 60 * 1000);
+        expect(longCalls).toHaveLength(1);
+
+        // Runs again at 4 hours
+        await vi.advanceTimersByTimeAsync(scanIntervalMs - 30 * 60 * 1000);
+        expect(longCalls).toHaveLength(2);
+        longScheduler.dispose();
+      }
+    } finally {
+      vi.useRealTimers();
+    }
   });
 
   it('scheduler runs with backoff on error and stops cleanly on dispose', async () => {

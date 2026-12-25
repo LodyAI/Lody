@@ -52,6 +52,8 @@ export const SESSION_GC_DEFAULT_SCAN_INTERVAL_MS = 4 * 60 * 60 * 1000;
 export const SESSION_GC_DEFAULT_JITTER_MIN_MS = 2 * 60 * 1000;
 export const SESSION_GC_DEFAULT_JITTER_MAX_MS = 8 * 60 * 1000;
 export const SESSION_GC_NOT_ENABLED_BACKOFF_MS = 12 * 60 * 60 * 1000;
+export const SESSION_GC_TEMPORARY_SKIP_BACKOFF_BASE_MS = 2 * 60 * 1000;
+export const SESSION_GC_TEMPORARY_SKIP_BACKOFF_MAX_MS = 30 * 60 * 1000;
 export const SESSION_GC_ERROR_BACKOFF_BASE_MS = 15 * 60 * 1000;
 export const SESSION_GC_ERROR_BACKOFF_MAX_MS = 6 * 60 * 60 * 1000;
 export const SESSION_GC_TOKEN_REFRESH_SKEW_MS = 30_000;
@@ -346,7 +348,8 @@ export type FlockLikeForGc = {
 
 export function createFlockMetaGcStore(
   flock: FlockLikeForGc,
-  isCloudMetaSynced: () => boolean
+  isCloudMetaSynced: () => boolean,
+  persistMetaNow?: () => Promise<void>
 ): SessionStreamGcMetaStore {
   return {
     isCloudMetaSynced,
@@ -366,8 +369,11 @@ export function createFlockMetaGcStore(
     set: (key, value, nowMs) => {
       flock.set([...key], value, nowMs);
     },
-    commit: () => {
+    commit: async () => {
       flock.commit();
+      if (persistMetaNow) {
+        await persistMetaNow();
+      }
     },
   };
 }
@@ -513,6 +519,7 @@ export type SessionStreamGcRunnerOptions = {
   readonly jitterMinMs?: number;
   readonly jitterMaxMs?: number;
   readonly notEnabledBackoffMs?: number;
+  readonly temporarySkipBackoffBaseMs?: number;
   readonly errorBackoffBaseMs?: number;
   readonly tokenRefreshSkewMs?: number;
   readonly onLog?: (entry: SessionStreamGcLogEntry) => void;
@@ -575,6 +582,8 @@ export function createSessionStreamGcRunner(options: SessionStreamGcRunnerOption
   const jitterMinMs = Math.max(0, options.jitterMinMs ?? SESSION_GC_DEFAULT_JITTER_MIN_MS);
   const jitterMaxMs = Math.max(jitterMinMs, options.jitterMaxMs ?? SESSION_GC_DEFAULT_JITTER_MAX_MS);
   const notEnabledBackoffMs = options.notEnabledBackoffMs ?? SESSION_GC_NOT_ENABLED_BACKOFF_MS;
+  const temporarySkipBackoffBaseMs =
+    options.temporarySkipBackoffBaseMs ?? SESSION_GC_TEMPORARY_SKIP_BACKOFF_BASE_MS;
   const errorBackoffBaseMs = options.errorBackoffBaseMs ?? SESSION_GC_ERROR_BACKOFF_BASE_MS;
   const tokenRefreshSkewMs = options.tokenRefreshSkewMs ?? SESSION_GC_TOKEN_REFRESH_SKEW_MS;
 
@@ -598,15 +607,36 @@ export function createSessionStreamGcRunner(options: SessionStreamGcRunnerOption
     return result;
   };
 
-  const checkPreconditions = (): { ok: true } | { ok: false; reason: string } => {
-    if (!options.isEnabled()) return { ok: false, reason: 'disabled' };
-    if (options.isEncryptedWorkspace()) return { ok: false, reason: 'encrypted_unsupported' };
-    if (!isEligibleSessionStreamGcRole(options.getWorkspaceRole())) {
-      return { ok: false, reason: 'insufficient_role' };
+  const checkPreconditions = ():
+    | { ok: true }
+    | { ok: false; reason: string; temporary: boolean } => {
+    if (!options.isEnabled()) return { ok: false, reason: 'disabled', temporary: false };
+    if (options.isEncryptedWorkspace()) {
+      return { ok: false, reason: 'encrypted_unsupported', temporary: false };
     }
-    if (!options.meta.isCloudMetaSynced()) return { ok: false, reason: 'meta_not_synced' };
+    const role = options.getWorkspaceRole();
+    if (!role || typeof role !== 'string' || role.trim().length === 0) {
+      return { ok: false, reason: 'role_unknown', temporary: true };
+    }
+    if (!isEligibleSessionStreamGcRole(role)) {
+      return { ok: false, reason: 'insufficient_role', temporary: false };
+    }
+    if (!options.meta.isCloudMetaSynced()) {
+      return { ok: false, reason: 'meta_not_synced', temporary: true };
+    }
     return { ok: true };
   };
+
+  const makeSkippedResult = (
+    reason: string,
+    temporary: boolean,
+    counts = emptyCounts()
+  ): SessionStreamGcRunResult => ({
+    status: 'skipped',
+    reason,
+    ...(temporary ? { backoffMs: temporarySkipBackoffBaseMs } : {}),
+    ...counts,
+  });
 
   const isCandidateEligible = async (
     roomId: string,
@@ -715,7 +745,7 @@ export function createSessionStreamGcRunner(options: SessionStreamGcRunnerOption
 
     const pre = checkPreconditions();
     if (!pre.ok) {
-      return { status: 'skipped', reason: pre.reason, ...emptyCounts() };
+      return makeSkippedResult(pre.reason, pre.temporary);
     }
 
     // Step 1: Read or initialize shared enabledAt in local FlockMeta, then scan local `e` index.
@@ -781,7 +811,7 @@ export function createSessionStreamGcRunner(options: SessionStreamGcRunnerOption
 
     const postWaitPre = checkPreconditions();
     if (!postWaitPre.ok) {
-      return { status: 'skipped', reason: postWaitPre.reason, ...emptyCounts() };
+      return makeSkippedResult(postWaitPre.reason, postWaitPre.temporary);
     }
 
     let verifiedCandidates: CandidateSession[];
@@ -816,7 +846,7 @@ export function createSessionStreamGcRunner(options: SessionStreamGcRunnerOption
     // Step 3: Fetch short-lived GC token, HEAD streams, batch-delete, write cleaned records.
     const bearerCredential = await options.getBearerCredential();
     if (!bearerCredential) {
-      return { status: 'skipped', reason: 'no_credential', ...emptyCounts() };
+      return makeSkippedResult('no_credential', true);
     }
 
     const initialTokenRes = await fetchGcToken(bearerCredential, undefined, signal);
@@ -1030,12 +1060,51 @@ export function createSessionStreamGcRunner(options: SessionStreamGcRunnerOption
       }
     }
 
-    // Batch-delete all existing streams (chunks of <= 500)
+    // Batch-delete all existing streams (chunks of <= 500).
+    // Immediately before each irreversible delete request, re-verify
+    // preconditions and re-read local FlockMeta + active-session state for
+    // every conversation in the chunk so a conversation restored or opened
+    // during the HEAD phase is never deleted.
     const settledFromDelete = new Set<string>();
-    const allDeleteItems: SessionGcDeleteItem[] = plans.flatMap((p) => p.existingItems);
+    const droppedPlans = new Set<SessionPlan>();
+    const allDeleteEntries: Array<{ item: SessionGcDeleteItem; plan: SessionPlan }> = plans.flatMap(
+      (plan) => plan.existingItems.map((item) => ({ item, plan }))
+    );
     let deleteBatchHadError = false;
 
-    for (let i = 0; i < allDeleteItems.length; i += SESSION_GC_MAX_DELETE_BATCH_ITEMS) {
+    const isPlanStillSafeToDelete = async (plan: SessionPlan): Promise<boolean> => {
+      try {
+        const latest = await options.meta.getEntry(['e', plan.candidate.roomId]);
+        if (
+          !latest ||
+          latest.data !== false ||
+          !isValidClock(latest.clock) ||
+          !clocksEqual(latest.clock, plan.candidate.markClock)
+        ) {
+          return false;
+        }
+        const cleanedEntry = await options.meta.getEntry(
+          getSessionGcCleanedKey(plan.candidate.sessionId)
+        );
+        if (cleanedEntry) {
+          const cleaned = parseCleanedRecord(cleanedEntry.data);
+          if (cleaned && clocksEqual(cleaned.markClock, plan.candidate.markClock)) {
+            return false;
+          }
+        }
+        if (
+          options.hasActiveLocalSession &&
+          (await options.hasActiveLocalSession(plan.candidate.sessionId))
+        ) {
+          return false;
+        }
+        return true;
+      } catch {
+        return false;
+      }
+    };
+
+    for (let i = 0; i < allDeleteEntries.length; i += SESSION_GC_MAX_DELETE_BATCH_ITEMS) {
       if (signal?.aborted) {
         return {
           status: 'aborted',
@@ -1047,7 +1116,33 @@ export function createSessionStreamGcRunner(options: SessionStreamGcRunnerOption
           freedBytes,
         };
       }
-      const chunk = allDeleteItems.slice(i, i + SESSION_GC_MAX_DELETE_BATCH_ITEMS);
+      const preDelete = checkPreconditions();
+      if (!preDelete.ok) {
+        return makeSkippedResult(preDelete.reason, preDelete.temporary, {
+          cleanedSessions,
+          deletedStreams,
+          notFoundStreams,
+          conflictStreams,
+          failedSessions,
+          freedBytes,
+        });
+      }
+
+      const rawChunk = allDeleteEntries.slice(i, i + SESSION_GC_MAX_DELETE_BATCH_ITEMS);
+      const uniqueChunkPlans = new Set(rawChunk.map((entry) => entry.plan));
+      for (const plan of uniqueChunkPlans) {
+        if (droppedPlans.has(plan)) continue;
+        if (!(await isPlanStillSafeToDelete(plan))) {
+          droppedPlans.add(plan);
+        }
+      }
+      const chunk = rawChunk
+        .filter((entry) => !droppedPlans.has(entry.plan))
+        .map((entry) => entry.item);
+      if (chunk.length === 0) {
+        continue;
+      }
+
       let chunkSucceeded = false;
       for (let attempt = 0; attempt < 2; attempt += 1) {
         const fresh = await ensureFreshToken();
@@ -1123,6 +1218,9 @@ export function createSessionStreamGcRunner(options: SessionStreamGcRunnerOption
     // settled (deleted or notFound) and the deletion mark is still intact.
     let writeFailed = false;
     for (const plan of plans) {
+      if (droppedPlans.has(plan)) {
+        continue;
+      }
       const allSettled = plan.allStreams.every(
         (id) => plan.headNotFound.has(id) || settledFromDelete.has(id)
       );
@@ -1219,6 +1317,7 @@ export function createSessionStreamGcRunner(options: SessionStreamGcRunnerOption
 export type SessionStreamGcSchedulerOptions = {
   readonly runOnce: (signal: AbortSignal) => Promise<SessionStreamGcRunResult>;
   readonly scanIntervalMs?: number;
+  readonly temporarySkipBackoffMaxMs?: number;
   readonly errorBackoffBaseMs?: number;
   readonly errorBackoffMaxMs?: number;
 };
@@ -1232,6 +1331,8 @@ export function createSessionStreamGcScheduler(
   options: SessionStreamGcSchedulerOptions
 ): SessionStreamGcScheduler {
   const scanIntervalMs = options.scanIntervalMs ?? SESSION_GC_DEFAULT_SCAN_INTERVAL_MS;
+  const temporarySkipBackoffMaxMs =
+    options.temporarySkipBackoffMaxMs ?? SESSION_GC_TEMPORARY_SKIP_BACKOFF_MAX_MS;
   const errorBackoffBaseMs = options.errorBackoffBaseMs ?? SESSION_GC_ERROR_BACKOFF_BASE_MS;
   const errorBackoffMaxMs = options.errorBackoffMaxMs ?? SESSION_GC_ERROR_BACKOFF_MAX_MS;
 
@@ -1239,6 +1340,7 @@ export function createSessionStreamGcScheduler(
   let started = false;
   let inFlight = false;
   let consecutiveFailures = 0;
+  let consecutiveTemporarySkips = 0;
   let timer: ReturnType<typeof setTimeout> | null = null;
   const abortController = new AbortController();
 
@@ -1267,11 +1369,24 @@ export function createSessionStreamGcScheduler(
 
       if (result.status === 'not_enabled') {
         consecutiveFailures = 0;
+        consecutiveTemporarySkips = 0;
         scheduleNext(result.backoffMs ?? SESSION_GC_NOT_ENABLED_BACKOFF_MS);
         return;
       }
 
+      if (result.status === 'skipped' && result.backoffMs !== undefined) {
+        consecutiveFailures = 0;
+        consecutiveTemporarySkips += 1;
+        const nextDelay = Math.min(
+          temporarySkipBackoffMaxMs,
+          result.backoffMs * 2 ** (consecutiveTemporarySkips - 1)
+        );
+        scheduleNext(nextDelay);
+        return;
+      }
+
       if (result.status === 'error' || result.status === 'partial') {
+        consecutiveTemporarySkips = 0;
         consecutiveFailures += 1;
         const base = result.backoffMs ?? errorBackoffBaseMs;
         const nextDelay = Math.min(errorBackoffMaxMs, base * 2 ** (consecutiveFailures - 1));
@@ -1280,9 +1395,11 @@ export function createSessionStreamGcScheduler(
       }
 
       consecutiveFailures = 0;
+      consecutiveTemporarySkips = 0;
       scheduleNext(scanIntervalMs);
     } catch {
       if (disposed) return;
+      consecutiveTemporarySkips = 0;
       consecutiveFailures += 1;
       const nextDelay = Math.min(
         errorBackoffMaxMs,
