@@ -284,7 +284,9 @@ pub trait ClientHostBridge: Send + Sync {
     }
 
     /// Optional profile-configured HTTP client for Durable Streams JSON RPCs.
-    fn rpc_streams_http(&self) -> Option<std::sync::Arc<dyn crate::streams_remote_rpc::RpcStreamsHttp>> {
+    fn rpc_streams_http(
+        &self,
+    ) -> Option<std::sync::Arc<dyn crate::streams_remote_rpc::RpcStreamsHttp>> {
         None
     }
 }

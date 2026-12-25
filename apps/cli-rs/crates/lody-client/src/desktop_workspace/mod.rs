@@ -157,9 +157,7 @@ impl DesktopWindow {
             | "waitForContentRemote" => flock::execute(self, action, payload).await,
             "openDoc" | "commitDoc" | "readDocPath" | "readDocListFields" | "observeDocPaths"
             | "applyDocPatch" | "sessionVersion" => docs::execute(self, action, payload).await,
-            "observeEphemeral" | "setEphemeral" => {
-                ephemeral::execute(self, action, payload).await
-            }
+            "observeEphemeral" | "setEphemeral" => ephemeral::execute(self, action, payload).await,
             "warmEncryptedRpc"
             | "sendEncryptedDispatch"
             | "sendEncryptedFeatureRpc"

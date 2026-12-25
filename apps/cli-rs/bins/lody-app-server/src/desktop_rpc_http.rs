@@ -112,9 +112,7 @@ impl RpcStreamsHttp for DesktopRpcStreamsHttp {
             .headers()
             .get("content-type")
             .and_then(|h| h.to_str().ok())
-            .is_none_or(|typ| {
-                typ.split(';').next().map(str::trim) != Some("application/json")
-            })
+            .is_none_or(|typ| typ.split(';').next().map(str::trim) != Some("application/json"))
         {
             return Err(PortError::new(
                 PortErrorKind::Conflict,

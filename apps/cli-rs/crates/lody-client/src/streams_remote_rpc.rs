@@ -302,7 +302,10 @@ impl<'de> serde::de::Visitor<'de> for DefensiveObjectBatch {
     }
 }
 
-pub(crate) fn response_batch(bytes: &[u8], v3_id: Option<&str>) -> PortResult<Vec<ResponseBatchItem>> {
+pub(crate) fn response_batch(
+    bytes: &[u8],
+    v3_id: Option<&str>,
+) -> PortResult<Vec<ResponseBatchItem>> {
     use serde::Deserializer;
     if bytes.is_empty() {
         return Ok(Vec::new());

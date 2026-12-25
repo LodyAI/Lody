@@ -1,4 +1,7 @@
-import type { createLoroStreamsJsonStreamClient } from '@lody/loro-streams-rpc';
+import {
+  LoroStreamsGatewayError,
+  type createLoroStreamsJsonStreamClient,
+} from '@lody/loro-streams-rpc';
 import type { LodyIpcInvokeBridge } from '@/lib/electron-ipc-client';
 
 type LoroStreamsJsonStreamClient = ReturnType<typeof createLoroStreamsJsonStreamClient>;
@@ -14,11 +17,22 @@ type RpcPushPayload = {
 const NATIVE_RPC_EVENT_CHANNEL = 'nativeWorkspaceMeta.rpc';
 
 function createRpcStreamError(message: string, status?: number | null): Error {
-  const error = new Error(message) as Error & { status?: number };
-  if (typeof status === 'number') {
-    error.status = status;
+  if (typeof status === 'number' && Number.isFinite(status)) {
+    return new LoroStreamsGatewayError(message, status);
   }
-  return error;
+  return new Error(message);
+}
+
+function rethrowRpcGatewayError(error: unknown): never {
+  if (error instanceof LoroStreamsGatewayError) {
+    throw error;
+  }
+  const message = error instanceof Error ? error.message : String(error);
+  const match = /\brpc_stream_http_(\d{3})\b/.exec(message);
+  if (match) {
+    throw new LoroStreamsGatewayError(message, Number(match[1]));
+  }
+  throw error instanceof Error ? error : new Error(message);
 }
 
 /**
@@ -32,18 +46,26 @@ export function createAppServerPlaintextRpcClient(
   return {
     webSocketEnabled: false,
     async ensureJsonStream(streamId, retentionSeconds) {
-      await bridge.invoke('nativeWorkspaceMeta.ensurePlaintextRpcStream', {
-        workspaceId,
-        streamId,
-        ...(retentionSeconds !== undefined ? { retentionSeconds } : {}),
-      });
+      try {
+        await bridge.invoke('nativeWorkspaceMeta.ensurePlaintextRpcStream', {
+          workspaceId,
+          streamId,
+          ...(retentionSeconds !== undefined ? { retentionSeconds } : {}),
+        });
+      } catch (error) {
+        rethrowRpcGatewayError(error);
+      }
     },
     async appendJson(streamId, payload) {
-      await bridge.invoke('nativeWorkspaceMeta.appendPlaintextRpcRequest', {
-        workspaceId,
-        streamId,
-        payload,
-      });
+      try {
+        await bridge.invoke('nativeWorkspaceMeta.appendPlaintextRpcRequest', {
+          workspaceId,
+          streamId,
+          payload,
+        });
+      } catch (error) {
+        rethrowRpcGatewayError(error);
+      }
     },
     async readJsonLive(streamId, state, onBatch, options) {
       const signal = options?.signal;

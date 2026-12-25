@@ -592,9 +592,7 @@ impl ClientHostBridge for RemoteDesktopHostBridge {
         Some(self)
     }
 
-    fn rpc_streams_http(
-        &self,
-    ) -> Option<Arc<dyn lody_client::streams_remote_rpc::RpcStreamsHttp>> {
+    fn rpc_streams_http(&self) -> Option<Arc<dyn lody_client::streams_remote_rpc::RpcStreamsHttp>> {
         self.rpc_streams_http.read().clone()
     }
 

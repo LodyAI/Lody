@@ -2778,15 +2778,18 @@ pub async fn build_assembled_server_state(
     let personal_keyring = shared_engine_hub.map(|hub| Arc::new(PersonalHubKeyringSync::new(hub)));
     #[cfg(feature = "connected")]
     let (client_runtime, e2ee_engine) = if let Some(cloud_profile) = connected_e2ee_profile {
-        let rpc_http = crate::desktop_rpc_http::DesktopRpcStreamsHttp::new(&cloud_profile)
-            .map(|http| Arc::new(http) as Arc<dyn lody_client::streams_remote_rpc::RpcStreamsHttp>)
-            .map_err(|err| {
+        let rpc_http = match crate::desktop_rpc_http::DesktopRpcStreamsHttp::new(&cloud_profile) {
+            Ok(http) => {
+                Some(Arc::new(http) as Arc<dyn lody_client::streams_remote_rpc::RpcStreamsHttp>)
+            }
+            Err(err) => {
                 lody_telemetry::tracing::warn!(
                     error = %err,
                     "desktop RPC Streams HTTP client unavailable for this server profile"
                 );
-            })
-            .ok();
+                None
+            }
+        };
         let (runtime, engine) = build_connected_client_runtime(
             ConnectedClientRuntimeConfig {
                 repo_client,

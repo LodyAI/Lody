@@ -144,7 +144,12 @@ fn validate_presence_write(
     }
     let decoded_user = percent_decode_str(encoded_user)
         .decode_utf8()
-        .map_err(|_| PortError::new(PortErrorKind::InvalidInput, "ephemeral_presence_key_invalid"))?;
+        .map_err(|_| {
+            PortError::new(
+                PortErrorKind::InvalidInput,
+                "ephemeral_presence_key_invalid",
+            )
+        })?;
     if decoded_user != acting_user {
         return Err(PortError::new(
             PortErrorKind::Forbidden,
@@ -174,7 +179,14 @@ fn validate_presence_write(
     }
     if encrypted {
         let allowed_keys: &[&str] = if expected_kind == "session-viewing" {
-            &["kind", "userId", "instanceId", "sessionId", "since", "updatedAt"]
+            &[
+                "kind",
+                "userId",
+                "instanceId",
+                "sessionId",
+                "since",
+                "updatedAt",
+            ]
         } else {
             &["kind", "userId", "instanceId", "updatedAt"]
         };
@@ -202,10 +214,7 @@ fn validate_presence_write(
     Ok(())
 }
 
-async fn authorize_ephemeral_read(
-    window: &Arc<DesktopWindow>,
-    ws: &WorkspaceId,
-) -> PortResult<()> {
+async fn authorize_ephemeral_read(window: &Arc<DesktopWindow>, ws: &WorkspaceId) -> PortResult<()> {
     #[cfg(test)]
     if let Some(hook) = &window.test_access {
         return hook.authorize_ephemeral_read();
@@ -376,7 +385,10 @@ async fn set_ephemeral(window: &Arc<DesktopWindow>, payload: Value) -> PortResul
                 authorize_ephemeral_read(window, &ws).await?;
             }
             let acting_user = window.acting_user_id(&ws).await.ok_or_else(|| {
-                PortError::new(PortErrorKind::Forbidden, "ephemeral_presence_unauthenticated")
+                PortError::new(
+                    PortErrorKind::Forbidden,
+                    "ephemeral_presence_unauthenticated",
+                )
             })?;
             validate_presence_write(&input.key, &input.value, &acting_user, encrypted)?;
         }
@@ -433,8 +445,8 @@ mod tests {
     use crate::runtime::LodyClientRuntime;
     use async_trait::async_trait;
     use lody_core::{
-        AuthAndAccessPort, BackendCapabilities, BackendNetworkPolicy, LodyControlBackend,
-        ServerId, ServerProfile, StreamsTokenPort, WellKnownDiscoveryDoc,
+        AuthAndAccessPort, BackendCapabilities, BackendNetworkPolicy, LodyControlBackend, ServerId,
+        ServerProfile, StreamsTokenPort, WellKnownDiscoveryDoc,
     };
     use lody_ports::{
         MachineAccessCheck, MachineAccessDecision, StreamsSyncToken, UserId, VirtualClock,
@@ -785,7 +797,10 @@ mod tests {
             RemoteHealthState::WriteDenied,
             RemoteHealthState::ProtectionBlocked,
         ] {
-            assert_eq!(map_remote_sync_state(&status_vec("ws", h, false), false), "synced");
+            assert_eq!(
+                map_remote_sync_state(&status_vec("ws", h, false), false),
+                "synced"
+            );
         }
         assert_eq!(
             map_remote_sync_state(&status_vec("ws", RemoteHealthState::Retrying, false), false),
