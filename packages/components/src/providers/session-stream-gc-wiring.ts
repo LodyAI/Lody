@@ -5,6 +5,7 @@ import {
   isSessionStreamGcEnabledForWorkspace,
   SESSION_STREAM_GC_WORKSPACES_STORAGE_KEY,
   type FlockLikeForGc,
+  type SessionStreamGcRunnerOptions,
   type SessionStreamGcScheduler,
 } from '@lody/shared/session-stream-gc';
 import { DEVELOPER_MODE_STORAGE_KEY } from '@/atoms/settings';
@@ -47,6 +48,10 @@ export type WorkspaceSessionStreamGcOptions = {
   readonly isEncryptedWorkspace: () => boolean;
   readonly getWorkspaceRole: () => string | null | undefined;
   readonly getBearerCredential: () => string | null | undefined;
+  readonly fetchEncryptedGcToken?: SessionStreamGcRunnerOptions['fetchEncryptedGcToken'];
+  readonly getExpectedEncryptedBucketId?: SessionStreamGcRunnerOptions['getExpectedEncryptedBucketId'];
+  readonly getEncryptedRole?: SessionStreamGcRunnerOptions['getEncryptedRole'];
+  readonly isEncryptedReady?: SessionStreamGcRunnerOptions['isEncryptedReady'];
   readonly hasActiveLocalSession: (sessionId: string) => boolean;
   readonly envAllowlistRaw?: string | null;
   readonly storage?: StorageLike;
@@ -79,6 +84,10 @@ export function createWorkspaceSessionStreamGc(
     isEncryptedWorkspace: options.isEncryptedWorkspace,
     getWorkspaceRole: options.getWorkspaceRole,
     getBearerCredential: options.getBearerCredential,
+    fetchEncryptedGcToken: options.fetchEncryptedGcToken,
+    getExpectedEncryptedBucketId: options.getExpectedEncryptedBucketId,
+    getEncryptedRole: options.getEncryptedRole,
+    isEncryptedReady: options.isEncryptedReady,
     hasActiveLocalSession: options.hasActiveLocalSession,
     fetchImpl: options.fetchImpl,
     now: options.now,

@@ -1997,3 +1997,40 @@ void test('abandoning a recovery vault replacement skips a workspace identity th
   assert.equal(result.outcome, 'Committed')
   assert.deepEqual([...abandoned], ['healthy'])
 })
+
+void test('IPC contentStreamGcToken is allowlisted in preload policy, keeps device credential in main, and projects GC errors and device revocation', async (t) => {
+  const { isIpcInvokeChannel } = await import('../../preload/ipc-invoke-policy.ts')
+  assert.equal(isIpcInvokeChannel('e2ee.contentStreamGcToken'), true)
+  const { E2eeStreamGcError } = await import('./e2ee-cloud-errors.mjs')
+
+  const f = await personalJoinFixture(t)
+  const owner = await f.open('gc-token-ipc')
+  await owner.create()
+
+  const grant = await owner.ipc.contentStreamGcToken(f.workspaceId, 'old-gc-tok')
+  assert.equal(grant.bucketId, 'lody-ec')
+  assert.equal('credential' in grant, false)
+  assert.equal(f.relay.lastGcTokenArgs.workspaceId, f.workspaceId)
+  assert.equal(f.relay.lastGcTokenArgs.rejectedToken, 'old-gc-tok')
+  assert.match(f.relay.lastGcTokenArgs.credential, /^[0-9a-f]{64}$/)
+
+  f.relay.gcTokenError = new E2eeStreamGcError('stream_gc_not_enabled')
+  await assert.rejects(
+    owner.ipc.contentStreamGcToken(f.workspaceId),
+    /^Error: stream_gc_not_enabled$/
+  )
+
+  f.relay.gcTokenError = new E2eeStreamGcError('e2ee_stream_gc_forbidden')
+  await assert.rejects(
+    owner.ipc.contentStreamGcToken(f.workspaceId),
+    /^Error: e2ee_stream_gc_forbidden$/
+  )
+
+  f.relay.gcTokenError = null
+  f.relay.deviceRevoked = true
+  await assert.rejects(
+    owner.ipc.contentStreamGcToken(f.workspaceId),
+    /^Error: e2ee_device_revoked$/
+  )
+  assert.equal(owner.readers.has(f.workspaceId), false)
+})

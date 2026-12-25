@@ -272,7 +272,10 @@ import { roostReplicaDbName } from '@/lib/roost-replica/storage';
 import { requireEncryptedRoostStreamsOwner } from '@/lib/encrypted-roost-streams';
 import { createRoostSessionDataFactoryForMachine } from '@/lib/roost-session-bridge';
 import { createWorkspaceSessionStreamGc } from './session-stream-gc-wiring';
-import type { SessionStreamGcScheduler } from '@lody/shared/session-stream-gc';
+import type {
+  SessionStreamGcRunnerOptions,
+  SessionStreamGcScheduler,
+} from '@lody/shared/session-stream-gc';
 
 declare global {
   interface Window {
@@ -343,6 +346,9 @@ export type WorkspaceE2eeTransport = {
     signal: AbortSignal
   ): ReturnType<typeof createLoroStreamsTokenProviderLegacy>;
   bucketId(): string | null;
+  isMetaGcReady?: () => boolean;
+  onAbort?: (listener: () => void) => () => void;
+  contentStreamGcToken?: SessionStreamGcRunnerOptions['fetchEncryptedGcToken'];
   canReadRetainedPrivateHistory?: (sessionId: SessionId) => Promise<boolean>;
   resolveRoost?: (sessionId: SessionId) => PayloadProtectionProvider;
   prepareFeatureRpc?: (
@@ -1048,6 +1054,7 @@ export async function createWorkspaceRuntime(deps: RuntimeDeps): Promise<Workspa
     ) => Promise<{ ok: boolean }>;
   } | null = null;
   let sessionStreamGcScheduler: SessionStreamGcScheduler | null = null;
+  let unsubscribeSessionStreamGcAbort: (() => void) | null = null;
   let streamsTokenProvider: LoroStreamsTokenProviderLegacy | null = null;
   let streamsTokenAbort: AbortController | null = null;
   // One long-lived auth callback per provider. `createAuthCallback()` remembers
@@ -7357,6 +7364,8 @@ export async function createWorkspaceRuntime(deps: RuntimeDeps): Promise<Workspa
         inFlightAcpCapabilitiesRefreshes.clear();
         backgroundSyncCoordinator?.stop();
         backgroundSyncCoordinator = null;
+        unsubscribeSessionStreamGcAbort?.();
+        unsubscribeSessionStreamGcAbort = null;
         sessionStreamGcScheduler?.dispose();
         sessionStreamGcScheduler = null;
         cloudStreamsTransport = null;
@@ -7626,11 +7635,16 @@ export async function createWorkspaceRuntime(deps: RuntimeDeps): Promise<Workspa
     typeof import.meta.env.VITE_CONVEX_SITE_URL === 'string'
       ? import.meta.env.VITE_CONVEX_SITE_URL.trim()
       : '';
+  const isEncryptedGcReady = () => {
+    if (!protectedContent) return true;
+    const bucket = deps.e2ee?.bucketId() ?? null;
+    if (!bucket || bucket === LORO_STREAMS_BUCKET_ID || bucket === 'default') return false;
+    return deps.e2ee?.isMetaGcReady ? deps.e2ee.isMetaGcReady() : false;
+  };
   if (
     cloudPlaneEnabled &&
-    !protectedContent &&
     repo.metadataMode !== 'external' &&
-    convexSiteUrlForGc
+    (protectedContent ? Boolean(deps.e2ee?.contentStreamGcToken) : Boolean(convexSiteUrlForGc))
   ) {
     sessionStreamGcScheduler = createWorkspaceSessionStreamGc({
       workspaceId,
@@ -7639,23 +7653,35 @@ export async function createWorkspaceRuntime(deps: RuntimeDeps): Promise<Workspa
       persistMetaNow: () => repo.persistMetaNow(),
       syncCloudMeta: async (signal) => {
         const transport = cloudStreamsTransport;
-        if (!transport || disposePromise || !cloudPlaneEnabled || protectedContent) return false;
+        if (!transport || disposePromise || !cloudPlaneEnabled) return false;
         if (repo.metadataMode === 'external' || isMetaRemoteCursorBypassActive()) return false;
+        if (protectedContent && !isEncryptedGcReady()) return false;
         const res = await transport.syncMeta(repo.getMeta(), {
           signal,
           timeoutMs: 15_000,
         });
-        return res.ok;
+        if (!res.ok) return false;
+        if (protectedContent && !isEncryptedGcReady()) return false;
+        return true;
       },
       isCloudMetaSynced: () => {
-        if (disposePromise || !cloudPlaneEnabled || protectedContent) return false;
+        if (disposePromise || !cloudPlaneEnabled) return false;
         if (repo.metadataMode === 'external' || isMetaRemoteCursorBypassActive()) return false;
+        if (protectedContent && !isEncryptedGcReady()) return false;
         const tracker = electronLocalDataPlane ? cloudMetaTracker : metaTracker;
         return tracker?.getSyncState() === 'synced';
       },
       isEncryptedWorkspace: () => protectedContent,
-      getWorkspaceRole: () => deps.getWorkspaceRole?.() ?? null,
-      getBearerCredential: () => authToken,
+      getWorkspaceRole: () => (protectedContent ? null : (deps.getWorkspaceRole?.() ?? null)),
+      getBearerCredential: () => (protectedContent ? null : authToken),
+      ...(protectedContent
+        ? {
+            fetchEncryptedGcToken: deps.e2ee?.contentStreamGcToken,
+            getExpectedEncryptedBucketId: () => deps.e2ee?.bucketId() ?? null,
+            getEncryptedRole: () => deps.e2ee?.memberRole?.get() ?? null,
+            isEncryptedReady: isEncryptedGcReady,
+          }
+        : {}),
       hasActiveLocalSession: (sessionId) =>
         Boolean(sessionStoreCache.peek(sessionId as SessionId)) ||
         Boolean(previewVisualCommentStoreCache.peek(sessionId as SessionId)) ||
@@ -7671,6 +7697,12 @@ export async function createWorkspaceRuntime(deps: RuntimeDeps): Promise<Workspa
           ? import.meta.env.VITE_LODY_SESSION_STREAM_GC_WORKSPACES
           : undefined,
     });
+    if (protectedContent && deps.e2ee?.onAbort) {
+      unsubscribeSessionStreamGcAbort = deps.e2ee.onAbort(() => {
+        sessionStreamGcScheduler?.dispose();
+        sessionStreamGcScheduler = null;
+      });
+    }
   }
   const sendResources = createSessionSendResources({
     acquire: sessionStoreCache.acquire,

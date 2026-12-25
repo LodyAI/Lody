@@ -2,7 +2,11 @@ import { createHash } from 'node:crypto'
 import { SeatInvitePreviewSchema } from '@lody/cloud-api/seat-invite-preview'
 import { makeInlineVersionReadHead, sharingReplySchemas } from '@lody/e2ee-machine-sharing/schemas'
 import type { SharingRemote } from '@lody/e2ee-machine-sharing'
-import { E2eeDeviceRevokedError, E2eeMemberRemovedError } from './e2ee-cloud-errors.mjs'
+import {
+  E2eeDeviceRevokedError,
+  E2eeMemberRemovedError,
+  E2eeStreamGcError
+} from './e2ee-cloud-errors.mjs'
 import { RemoteMachineStatusV2Schema } from '@lody/shared/e2ee-remote-pairing'
 import {
   isTransientGatewayStatus,
@@ -28,6 +32,7 @@ import {
 import type {
   E2eeAppendRecordRequest,
   E2eeContentTokenRequest,
+  E2eeContentStreamGcTokenRequest,
   E2eeAccountPairingRequests,
   E2eeDeviceAccess,
   E2eeJoinRequests,
@@ -96,6 +101,14 @@ const contentToken = z.object({
   bucketId: z.string().min(1),
   gatewayBaseUrl: z.string().url(),
   routeCandidates: z.array(z.string().max(32)).max(8).optional(),
+  expiresIn: z.number().int().positive().max(900),
+  expiresAt: nonnegative
+})
+const contentStreamGcToken = z.object({
+  token: z.string().min(1),
+  bucketId: z.string().min(1),
+  gatewayBaseUrl: z.string().url(),
+  shardHostSuffix: z.string().max(255).optional(),
   expiresIn: z.number().int().positive().max(900),
   expiresAt: nonnegative
 })
@@ -363,6 +376,8 @@ function requestFailure(error: unknown): BackendError {
   const code = result.success ? result.data.data.code : ''
   if (code === 'e2ee_recovery_vault_disabled') return new E2eeRecoveryDisabledError()
   if (code === 'e2ee_unauthorized_transition') return new E2eeTransitionRefusedError()
+  if (code === 'stream_gc_not_enabled' || code === 'e2ee_stream_gc_forbidden')
+    return new E2eeStreamGcError(code)
   if (
     code === 'workspace_transfer_active_subscription' ||
     code === 'workspace_transfer_payment_required'
@@ -1482,6 +1497,20 @@ export const makeE2eeCloudClient = Effect.fnUntraced(function* (input: {
       request(
         (client) => client.action(api.e2eeContent.contentStreamsToken, { ...access }),
         contentToken,
+        undefined,
+        true,
+        true
+      ),
+    contentStreamGcToken: (access: E2eeContentStreamGcTokenRequest) =>
+      request(
+        (client) =>
+          client.action(api.e2eeContent.contentStreamGcToken, { ...access }).catch((error) => {
+            if (isUnsupportedBatchError(error)) {
+              throw new E2eeStreamGcError('stream_gc_not_enabled')
+            }
+            throw error
+          }),
+        contentStreamGcToken,
         undefined,
         true,
         true

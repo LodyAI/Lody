@@ -88,6 +88,8 @@ export type SubscriptionPaymentStatus = {
 import type {
   E2eeContentTokenRequest,
   E2eeContentToken,
+  E2eeContentStreamGcTokenRequest,
+  E2eeContentStreamGcToken,
   E2eeDeviceAccess,
   E2eeMailboxSlot,
   E2eeMailboxStatus,
@@ -644,7 +646,10 @@ export type CloudApi = {
     claim: Query<E2eeMemberRequests['claim'], E2eeMemberReplies['claim']>;
   };
   /** Optional developer-only E2EE control plane; does not authorize content access. */
-  e2eeContent: { contentStreamsToken: Action<E2eeContentTokenRequest, E2eeContentToken> };
+  e2eeContent: {
+    contentStreamsToken: Action<E2eeContentTokenRequest, E2eeContentToken>;
+    contentStreamGcToken: Action<E2eeContentStreamGcTokenRequest, E2eeContentStreamGcToken>;
+  };
   e2eeJoinMailbox: {
     begin: Mutation<E2eeJoinRequests['begin'], E2eeJoinReplies['begin']>;
     status: Query<E2eeJoinRequests['status'], E2eeJoinReplies['status']>;

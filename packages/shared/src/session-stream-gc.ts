@@ -560,6 +560,22 @@ export type SessionStreamGcRunResult = {
   readonly freedBytes: number;
 };
 
+export type SessionGcEncryptedTokenResult =
+  | {
+      readonly ok: true;
+      readonly token: string;
+      readonly bucketId: string;
+      readonly gatewayBaseUrl: string;
+      readonly shardHostSuffix?: string;
+      readonly expiresIn: number;
+      readonly expiresAt?: number;
+    }
+  | {
+      readonly ok: false;
+      readonly kind: 'not_enabled' | 'forbidden' | 'error';
+      readonly reason: string;
+    };
+
 export type SessionStreamGcRunnerOptions = {
   readonly workspaceId: string;
   readonly convexSiteUrl: string;
@@ -569,6 +585,21 @@ export type SessionStreamGcRunnerOptions = {
   readonly isEncryptedWorkspace: () => boolean;
   readonly getWorkspaceRole: () => string | null | undefined;
   readonly getBearerCredential: () => string | null | undefined | Promise<string | null | undefined>;
+  /**
+   * Encrypted-workspace-only hooks. When `isEncryptedWorkspace()` is true:
+   * - `getEncryptedRole` (verified ledger role) is used exclusively; `getWorkspaceRole` is never read.
+   * - `fetchEncryptedGcToken` (device-authenticated host action) is used exclusively; `getBearerCredential`
+   *   and the ordinary HTTP token endpoint are never called.
+   * - `getExpectedEncryptedBucketId` must return a non-empty bucket !== `'lody'` matching the token reply.
+   * - `isEncryptedReady` must return true (complete key/epoch/decryption readiness).
+   */
+  readonly fetchEncryptedGcToken?: (input: {
+    readonly rejectedToken?: string;
+    readonly signal?: AbortSignal;
+  }) => Promise<SessionGcEncryptedTokenResult>;
+  readonly getExpectedEncryptedBucketId?: () => string | null | undefined;
+  readonly getEncryptedRole?: () => 'owner' | 'admin' | 'member' | 'guest' | null | undefined;
+  readonly isEncryptedReady?: () => boolean;
   readonly hasActiveLocalSession?: (sessionId: string) => boolean;
   readonly fetchImpl?: FetchLike;
   readonly now?: () => number;
@@ -613,6 +644,7 @@ type CandidateSession = {
 
 type GcTokenState = {
   token: string;
+  bucketId: string;
   expiresAtMs: number;
   serverIssuedAtMs: number;
   gatewayBaseUrl: string;
@@ -735,12 +767,44 @@ export function createSessionStreamGcRunner(options: SessionStreamGcRunnerOption
     return result;
   };
 
+  const isValidEncryptedBucketId = (value: string | null | undefined): value is string =>
+    typeof value === 'string' &&
+    value.length > 0 &&
+    value !== LORO_STREAMS_BUCKET_ID &&
+    value !== 'default' &&
+    isValidResourceSegment(value);
+
   const checkPreconditions = ():
     | { ok: true }
     | { ok: false; reason: string; temporary: boolean } => {
     if (!options.isEnabled()) return { ok: false, reason: 'disabled', temporary: false };
     if (options.isEncryptedWorkspace()) {
-      return { ok: false, reason: 'encrypted_unsupported', temporary: false };
+      if (typeof options.fetchEncryptedGcToken !== 'function') {
+        return { ok: false, reason: 'encrypted_unsupported', temporary: false };
+      }
+      const encryptedRole = options.getEncryptedRole?.() ?? null;
+      if (encryptedRole === null) {
+        return { ok: false, reason: 'role_unknown', temporary: true };
+      }
+      if (encryptedRole !== 'owner' && encryptedRole !== 'admin') {
+        return { ok: false, reason: 'insufficient_role', temporary: false };
+      }
+      if (options.isEncryptedReady && !options.isEncryptedReady()) {
+        return { ok: false, reason: 'e2ee_not_ready', temporary: true };
+      }
+      if (options.getExpectedEncryptedBucketId) {
+        const expectedBucket = options.getExpectedEncryptedBucketId();
+        if (!expectedBucket) {
+          return { ok: false, reason: 'bucket_unavailable', temporary: true };
+        }
+        if (!isValidEncryptedBucketId(expectedBucket)) {
+          return { ok: false, reason: 'invalid_encrypted_bucket', temporary: false };
+        }
+      }
+      if (!options.meta.isCloudMetaSynced()) {
+        return { ok: false, reason: 'meta_not_synced', temporary: true };
+      }
+      return { ok: true };
     }
     const role = options.getWorkspaceRole();
     if (!role || typeof role !== 'string' || role.trim().length === 0) {
@@ -874,14 +938,101 @@ export function createSessionStreamGcRunner(options: SessionStreamGcRunnerOption
     }
   };
 
-  const fetchGcToken = async (
-    bearerCredential: string,
+  const buildTokenState = (input: {
+    token: string;
+    bucketId: string;
+    expiresIn: number;
+    gatewayBaseUrl: string;
+    shardHostSuffix?: string;
+  }):
+    | { ok: true; state: GcTokenState }
+    | { ok: false; kind: 'error'; reason: string } => {
+    const serverIssuedAtMs = extractJwtIssuedAtMs(input.token);
+    if (serverIssuedAtMs === null) {
+      return { ok: false, kind: 'error', reason: 'token_missing_iat' };
+    }
+    let gatewayBaseUrl: string;
+    try {
+      gatewayBaseUrl = normalizeHttpBaseUrl(input.gatewayBaseUrl);
+    } catch {
+      return { ok: false, kind: 'error', reason: 'token_invalid_payload' };
+    }
+    const shardUrls = getLoroStreamsShardUrls(gatewayBaseUrl, input.shardHostSuffix);
+    const shardPool = shardUrls?.other;
+    let dataBaseUrl = gatewayBaseUrl;
+    if (shardPool && shardPool.length > 0) {
+      const clamped = Math.min(0.999999999, Math.max(0, random()));
+      const chosen = shardPool[Math.floor(clamped * shardPool.length)];
+      if (chosen) dataBaseUrl = normalizeHttpBaseUrl(chosen);
+    }
+    return {
+      ok: true,
+      state: {
+        token: input.token,
+        bucketId: input.bucketId,
+        expiresAtMs: now() + input.expiresIn * 1000,
+        serverIssuedAtMs,
+        gatewayBaseUrl,
+        dataBaseUrl,
+      },
+    };
+  };
+
+  const acquireGcToken = async (
     rejectedToken: string | undefined,
     signal?: AbortSignal
   ): Promise<
     | { ok: true; state: GcTokenState }
-    | { ok: false; kind: 'not_enabled' | 'forbidden' | 'error'; reason: string }
+    | { ok: false; kind: 'not_enabled' | 'forbidden' | 'error' | 'no_credential'; reason: string }
   > => {
+    if (options.isEncryptedWorkspace()) {
+      if (typeof options.fetchEncryptedGcToken !== 'function') {
+        return { ok: false, kind: 'not_enabled', reason: 'encrypted_unsupported' };
+      }
+      return await runWithRequestTimeout(signal, async (requestSignal) => {
+        let reply: SessionGcEncryptedTokenResult;
+        try {
+          reply = await options.fetchEncryptedGcToken!({
+            ...(rejectedToken ? { rejectedToken } : {}),
+            signal: requestSignal,
+          });
+        } catch {
+          return { ok: false, kind: 'error', reason: 'encrypted_token_error' } as const;
+        }
+        if (!reply.ok) {
+          return reply;
+        }
+        if (
+          !isValidEncryptedBucketId(reply.bucketId) ||
+          !Number.isFinite(reply.expiresIn) ||
+          reply.expiresIn <= 0
+        ) {
+          return { ok: false, kind: 'error', reason: 'invalid_encrypted_bucket' } as const;
+        }
+        if (options.getExpectedEncryptedBucketId) {
+          const expectedBucket = options.getExpectedEncryptedBucketId();
+          if (!isValidEncryptedBucketId(expectedBucket) || expectedBucket !== reply.bucketId) {
+            return { ok: false, kind: 'error', reason: 'encrypted_bucket_mismatch' } as const;
+          }
+        }
+        return buildTokenState({
+          token: reply.token,
+          bucketId: reply.bucketId,
+          expiresIn: reply.expiresIn,
+          gatewayBaseUrl: reply.gatewayBaseUrl,
+          shardHostSuffix: reply.shardHostSuffix,
+        });
+      });
+    }
+
+    const bearerCredential = await options.getBearerCredential();
+    if (signal?.aborted) {
+      return { ok: false, kind: 'error', reason: 'aborted' };
+    }
+    if (!bearerCredential) {
+      return { ok: false, kind: 'no_credential', reason: 'no_credential' };
+    }
+
     const endpoint = buildLoroStreamsGcTokenEndpoint(options.convexSiteUrl);
     const body: { workspaceId: string; rejectedToken?: string } = {
       workspaceId: options.workspaceId,
@@ -928,29 +1079,13 @@ export function createSessionStreamGcRunner(options: SessionStreamGcRunnerOption
         if (!parsed.success) {
           return { ok: false, kind: 'error', reason: 'token_invalid_payload' } as const;
         }
-        const serverIssuedAtMs = extractJwtIssuedAtMs(parsed.data.token);
-        if (serverIssuedAtMs === null) {
-          return { ok: false, kind: 'error', reason: 'token_missing_iat' } as const;
-        }
-        const gatewayBaseUrl = normalizeHttpBaseUrl(parsed.data.gatewayBaseUrl);
-        const shardUrls = getLoroStreamsShardUrls(gatewayBaseUrl, parsed.data.shardHostSuffix);
-        const shardPool = shardUrls?.other;
-        let dataBaseUrl = gatewayBaseUrl;
-        if (shardPool && shardPool.length > 0) {
-          const clamped = Math.min(0.999999999, Math.max(0, random()));
-          const chosen = shardPool[Math.floor(clamped * shardPool.length)];
-          if (chosen) dataBaseUrl = normalizeHttpBaseUrl(chosen);
-        }
-        return {
-          ok: true,
-          state: {
-            token: parsed.data.token,
-            expiresAtMs: now() + parsed.data.expiresIn * 1000,
-            serverIssuedAtMs,
-            gatewayBaseUrl,
-            dataBaseUrl,
-          },
-        } as const;
+        return buildTokenState({
+          token: parsed.data.token,
+          bucketId,
+          expiresIn: parsed.data.expiresIn,
+          gatewayBaseUrl: parsed.data.gatewayBaseUrl,
+          shardHostSuffix: parsed.data.shardHostSuffix,
+        });
       } catch {
         return { ok: false, kind: 'error', reason: 'token_parse_error' } as const;
       }
@@ -990,18 +1125,14 @@ export function createSessionStreamGcRunner(options: SessionStreamGcRunnerOption
       }
 
       if (!enabledAtEntry) {
-        const initBearer = await options.getBearerCredential();
-        if (signal?.aborted) {
-          return { status: 'aborted', ...emptyCounts() };
-        }
-        if (!initBearer) {
-          return makeSkippedResult('no_credential', true);
-        }
-        const initTokenRes = await fetchGcToken(initBearer, undefined, signal);
+        const initTokenRes = await acquireGcToken(undefined, signal);
         if (signal?.aborted) {
           return { status: 'aborted', ...emptyCounts() };
         }
         if (!initTokenRes.ok) {
+          if (initTokenRes.kind === 'no_credential') {
+            return makeSkippedResult('no_credential', true);
+          }
           if (initTokenRes.kind === 'not_enabled') {
             return log(
               'stream_gc_not_enabled',
@@ -1151,13 +1282,14 @@ export function createSessionStreamGcRunner(options: SessionStreamGcRunnerOption
 
     // Step 3: Fetch short-lived GC token, check server time (`iat`), HEAD streams,
     // freshly confirm cloud Meta + synchronous guard right before every delete, write cleaned records.
-    const bearerCredential = await options.getBearerCredential();
-    if (!bearerCredential) {
-      return makeSkippedResult('no_credential', true);
+    const initialTokenRes = await acquireGcToken(undefined, signal);
+    if (signal?.aborted) {
+      return { status: 'aborted', ...emptyCounts() };
     }
-
-    const initialTokenRes = await fetchGcToken(bearerCredential, undefined, signal);
     if (!initialTokenRes.ok) {
+      if (initialTokenRes.kind === 'no_credential') {
+        return makeSkippedResult('no_credential', true);
+      }
       if (initialTokenRes.kind === 'not_enabled') {
         return log(
           'stream_gc_not_enabled',
@@ -1209,18 +1341,28 @@ export function createSessionStreamGcRunner(options: SessionStreamGcRunnerOption
       if (!forceRejectedToken && now() < tokenState.expiresAtMs - tokenRefreshSkewMs) {
         return { ok: true };
       }
-      const nextBearer = await options.getBearerCredential();
-      if (!nextBearer) {
-        return { ok: false, kind: 'error', reason: 'no_credential' };
+      const refreshed = await acquireGcToken(forceRejectedToken ?? tokenState.token, signal);
+      if (!refreshed.ok) {
+        return {
+          ok: false,
+          kind: refreshed.kind === 'no_credential' ? 'error' : refreshed.kind,
+          reason: refreshed.reason,
+        };
       }
-      const refreshed = await fetchGcToken(
-        nextBearer,
-        forceRejectedToken ?? tokenState.token,
-        signal
-      );
-      if (!refreshed.ok) return refreshed;
       tokenState = refreshed.state;
       return { ok: true };
+    };
+
+    const isTokenBucketSafeForWorkspace = (): boolean => {
+      if (!options.isEncryptedWorkspace()) return true;
+      if (!isValidEncryptedBucketId(tokenState.bucketId)) return false;
+      if (options.getExpectedEncryptedBucketId) {
+        const expected = options.getExpectedEncryptedBucketId();
+        if (!isValidEncryptedBucketId(expected) || expected !== tokenState.bucketId) {
+          return false;
+        }
+      }
+      return true;
     };
 
     const headStream = async (
@@ -1239,9 +1381,12 @@ export function createSessionStreamGcRunner(options: SessionStreamGcRunnerOption
             reason: fresh.reason,
           };
         }
+        if (!isTokenBucketSafeForWorkspace()) {
+          return { outcome: 'error', reason: 'encrypted_bucket_mismatch' };
+        }
         const url = buildSessionGcHeadUrl({
           workspaceId: options.workspaceId,
-          bucketId,
+          bucketId: tokenState.bucketId,
           gatewayBaseUrl: tokenState.dataBaseUrl,
           localStreamId,
         });
@@ -1576,9 +1721,20 @@ export function createSessionStreamGcRunner(options: SessionStreamGcRunnerOption
           break;
         }
 
+        if (!isTokenBucketSafeForWorkspace()) {
+          return makeSkippedResult('encrypted_bucket_mismatch', false, {
+            cleanedSessions,
+            deletedStreams,
+            notFoundStreams,
+            conflictStreams,
+            failedSessions,
+            freedBytes,
+          });
+        }
+
         const req = buildSessionGcDeleteRequest({
           workspaceId: options.workspaceId,
-          bucketId,
+          bucketId: tokenState.bucketId,
           gatewayBaseUrl: tokenState.dataBaseUrl,
           items: chunk,
         });

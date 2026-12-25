@@ -1,7 +1,11 @@
 import * as recoveryHistory from './e2ee-recovery-history.mts'
 import * as identityStorage from '@lody/shared/node/e2ee-identity'
 
-import { E2eeDeviceRevokedError, E2eeMemberRemovedError } from './e2ee-cloud-errors.mts'
+import {
+  E2eeDeviceRevokedError,
+  E2eeMemberRemovedError,
+  E2eeStreamGcError
+} from './e2ee-cloud-errors.mts'
 
 import { KEY_DELIVERY_READER } from './e2ee-key-delivery.mts'
 
@@ -229,7 +233,7 @@ function loadSync(relative, dependencies, console = globalThis.console, env = {}
                     ? memberJoining
                     : id === '../../services/e2ee-cloud-errors.mjs' ||
                         id === './e2ee-cloud-errors.mjs'
-                      ? { E2eeMemberRemovedError, E2eeDeviceRevokedError }
+                      ? { E2eeMemberRemovedError, E2eeDeviceRevokedError, E2eeStreamGcError }
                       : id === '../../services/e2ee-personal-pairing.mjs'
                         ? { PersonalPairingOfferSchema }
                         : id === '../../services/e2ee-account-pairing-host.mjs'
@@ -471,6 +475,19 @@ async function personalJoinFixture(t) {
         : relay.deviceRevoked
           ? Effect.fail(new E2eeDeviceRevokedError())
           : Effect.fail(new Error('e2ee_device_revoked')),
+    contentStreamGcToken: (args) => {
+      relay.lastGcTokenArgs = args
+      if (relay.memberRemoved) return Effect.fail(new E2eeMemberRemovedError())
+      if (relay.deviceRevoked) return Effect.fail(new E2eeDeviceRevokedError())
+      if (relay.gcTokenError) return Effect.fail(relay.gcTokenError)
+      return Effect.succeed({
+        token: 'gc-jwt',
+        bucketId: 'lody-ec',
+        gatewayBaseUrl: 'https://streams.example.test',
+        expiresIn: 300,
+        expiresAt: 300_000
+      })
+    },
     memberCreateInvitation: () => Effect.fail(new E2eeMemberRemovedError()),
     memberPending: () => Effect.fail(new E2eeMemberRemovedError()),
     memberRead: () => Effect.fail(new E2eeMemberRemovedError()),
