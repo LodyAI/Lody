@@ -7,10 +7,16 @@ export const loadTodayPage = () =>
 export const loadArchiveView = () =>
   import('@/components/archive/archive-view').then(({ ArchiveView }) => ({ default: ArchiveView }));
 
+export const loadAnnualReviewPage = () =>
+  import('@/components/annual-review/annual-review-page').then(({ AnnualReviewPage }) => ({
+    default: AnnualReviewPage,
+  }));
+
 export function* workspaceRouteCode(router: RegisteredRouter): Iterable<() => Promise<unknown>> {
   yield preloadSessionDetail;
   yield loadTodayPage;
   yield loadArchiveView;
+  yield loadAnnualReviewPage;
   for (const route of Object.values(router.routesById)) {
     // Import the registered module without starting a route match or caching a failed match.
     if (route.lazyFn) yield route.lazyFn;

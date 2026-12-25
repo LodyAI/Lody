@@ -92,6 +92,22 @@ export function AppCommands() {
     },
   });
 
+  useCommand({
+    id: 'annualReview.open',
+    title: t('commands.annualReview.open', 'Open Annual Report'),
+    titleKey: 'commands.annualReview.open',
+    category: 'View',
+    keybindings: [],
+    when: () => !!workspaceSlug,
+    run: () => {
+      if (workspaceSlug)
+        void router.navigate({
+          to: '/$workspaceName/annual-review',
+          params: { workspaceName: workspaceSlug },
+        });
+    },
+  });
+
   // ⌘, toggles settings: open from anywhere (remembering where we came from so the
   // close can return there), or — when already on a settings page — close back to it.
   useCommand({

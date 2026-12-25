@@ -226,6 +226,8 @@ export interface ChatLandingViewProps {
   skillAgent?: SkillMentionAgent;
   /** Page title displayed above the composer */
   title: string;
+  /** Optional subtle notice rendered above the greeting on narrow or mobile screens. */
+  topNotice?: ReactNode;
   /** Current prompt value */
   promptValue: string;
   /** Callback when prompt changes */
@@ -419,6 +421,7 @@ export function ChatLandingView({
   composerStatusMessage,
   composerStatusTone = 'info',
   contextSwitch,
+  topNotice,
   ambient,
   cornerAccessory,
   submitDisabled = false,
@@ -724,6 +727,7 @@ export function ChatLandingView({
     return (
       <MobileChatLandingScreen
         title={title}
+        topNotice={topNotice}
         contextSwitch={contextSwitch}
         composer={composerNode}
         noMachineHint={noMachineHintNode}
@@ -747,6 +751,7 @@ export function ChatLandingView({
   return (
     <WebChatLandingScreen
       title={title}
+      topNotice={topNotice}
       dropActive={overlayActive}
       dropKind="session-mention"
       dropHandlers={dropZone.handlers}

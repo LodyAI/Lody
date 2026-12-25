@@ -190,16 +190,15 @@ async function captureShareImage(
   return blob;
 }
 
-export async function copyShareImage(
-  element: HTMLElement,
+export async function copyPngBlob(
+  getBlob: () => Promise<Blob>,
   assertCurrent: () => void = () => {},
-  admitOutput?: () => Promise<void>,
-  pngWidth?: number
+  admitOutput?: () => Promise<void>
 ): Promise<void> {
   assertCurrent();
   const bridge = getImagePreviewExportBridge();
   if (bridge) {
-    const blob = await captureShareImage(element, assertCurrent, pngWidth);
+    const blob = await getBlob();
     const pngBytes = await blob.arrayBuffer();
     await admitOutput?.();
     assertCurrent();
@@ -214,8 +213,8 @@ export async function copyShareImage(
   }
 
   // WebKit revokes transient user activation after an await. Start the clipboard
-  // write synchronously and let ClipboardItem await the PNG capture itself.
-  const png = captureShareImage(element, assertCurrent, pngWidth).then(async (blob) => {
+  // write synchronously and let ClipboardItem await the PNG blob itself.
+  const png = getBlob().then(async (blob) => {
     await admitOutput?.();
     assertCurrent();
     return blob;
@@ -224,29 +223,26 @@ export async function copyShareImage(
   assertCurrent();
 }
 
-/**
- * Saves the captured PNG. `title` is the user-facing name the card was built
- * from (a session title, a workspace name); `fallback` is the surface's own
- * stem, used when the title is empty or sanitizes away to nothing.
- *
- * Resolves `{ saved: false }` when the user dismissed the native save/share dialog.
- * That is not a failure — nothing went wrong and nothing is to be reported — but
- * it is not a save either, and a caller that treats the two alike will tidy the
- * surface away under someone who was only backing out of the file picker. A
- * browser download has no cancel signal to read: the browser owns the transfer
- * from the click onward, so that path always reports a save.
- * On native mobile, a save means completed OS handoff, not proof of an album write.
- */
-export async function exportShareImage(
+export async function copyShareImage(
   element: HTMLElement,
-  title: string | undefined,
-  fallback: string,
   assertCurrent: () => void = () => {},
   admitOutput?: () => Promise<void>,
   pngWidth?: number
-): Promise<{ saved: boolean }> {
-  const blob = await captureShareImage(element, assertCurrent, pngWidth);
+): Promise<void> {
+  return copyPngBlob(
+    () => captureShareImage(element, assertCurrent, pngWidth),
+    assertCurrent,
+    admitOutput
+  );
+}
 
+export async function exportPngBlob(
+  blob: Blob,
+  title: string | undefined,
+  fallback: string,
+  assertCurrent: () => void = () => {},
+  admitOutput?: () => Promise<void>
+): Promise<{ saved: boolean }> {
   const name =
     (title?.trim() || fallback)
       .replace(/[<>:"/\\|?*\p{Cc}]/gu, '-')
@@ -291,4 +287,29 @@ export async function exportShareImage(
     window.setTimeout(() => URL.revokeObjectURL(url), 1000);
   }
   return { saved: true };
+}
+
+/**
+ * Saves the captured PNG. `title` is the user-facing name the card was built
+ * from (a session title, a workspace name); `fallback` is the surface's own
+ * stem, used when the title is empty or sanitizes away to nothing.
+ *
+ * Resolves `{ saved: false }` when the user dismissed the native save/share dialog.
+ * That is not a failure — nothing went wrong and nothing is to be reported — but
+ * it is not a save either, and a caller that treats the two alike will tidy the
+ * surface away under someone who was only backing out of the file picker. A
+ * browser download has no cancel signal to read: the browser owns the transfer
+ * from the click onward, so that path always reports a save.
+ * On native mobile, a save means completed OS handoff, not proof of an album write.
+ */
+export async function exportShareImage(
+  element: HTMLElement,
+  title: string | undefined,
+  fallback: string,
+  assertCurrent: () => void = () => {},
+  admitOutput?: () => Promise<void>,
+  pngWidth?: number
+): Promise<{ saved: boolean }> {
+  const blob = await captureShareImage(element, assertCurrent, pngWidth);
+  return exportPngBlob(blob, title, fallback, assertCurrent, admitOutput);
 }

@@ -30,6 +30,7 @@ import { Route as InviteInvitationIdRouteImport } from './routes/invite/$invitat
 import { Route as JoinTokenRouteImport } from './routes/join/$token';
 import { Route as SettingsGithubRouteImport } from './routes/settings.github';
 import { Route as WorkspaceCreateRouteImport } from './routes/workspace/create';
+import { Route as WorkspaceNameAuthAnnualReviewRouteImport } from './routes/$workspaceName/_auth/annual-review';
 import { Route as WorkspaceNameAuthArchiveRouteImport } from './routes/$workspaceName/_auth/archive';
 import { Route as WorkspaceNameAuthChatRouteImport } from './routes/$workspaceName/_auth/chat';
 import { Route as WorkspaceNameAuthSessionsRouteImport } from './routes/$workspaceName/_auth/sessions';
@@ -223,6 +224,11 @@ const WorkspaceCreateRoute = WorkspaceCreateRouteImport.update({
   id: '/workspace/create',
   path: '/workspace/create',
   getParentRoute: () => rootRouteImport,
+} as any);
+const WorkspaceNameAuthAnnualReviewRoute = WorkspaceNameAuthAnnualReviewRouteImport.update({
+  id: '/annual-review',
+  path: '/annual-review',
+  getParentRoute: () => WorkspaceNameAuthRoute,
 } as any);
 const WorkspaceNameAuthArchiveRoute = WorkspaceNameAuthArchiveRouteImport.update({
   id: '/archive',
@@ -527,6 +533,7 @@ export interface FileRoutesByFullPath {
   '/settings/github': typeof SettingsGithubRoute;
   '/workspace/create': typeof WorkspaceCreateRoute;
   '/$workspaceName/': typeof WorkspaceNameIndexRoute;
+  '/$workspaceName/annual-review': typeof WorkspaceNameAuthAnnualReviewRoute;
   '/$workspaceName/archive': typeof WorkspaceNameAuthArchiveRoute;
   '/$workspaceName/chat': typeof WorkspaceNameAuthChatRoute;
   '/$workspaceName/sessions': typeof WorkspaceNameAuthSessionsRouteWithChildren;
@@ -590,6 +597,7 @@ export interface FileRoutesByTo {
   '/join/$token': typeof JoinTokenRoute;
   '/settings/github': typeof SettingsGithubRoute;
   '/workspace/create': typeof WorkspaceCreateRoute;
+  '/$workspaceName/annual-review': typeof WorkspaceNameAuthAnnualReviewRoute;
   '/$workspaceName/archive': typeof WorkspaceNameAuthArchiveRoute;
   '/$workspaceName/chat': typeof WorkspaceNameAuthChatRoute;
   '/$workspaceName/sessions': typeof WorkspaceNameAuthSessionsRouteWithChildren;
@@ -654,6 +662,7 @@ export interface FileRoutesById {
   '/settings/github': typeof SettingsGithubRoute;
   '/workspace/create': typeof WorkspaceCreateRoute;
   '/$workspaceName/': typeof WorkspaceNameIndexRoute;
+  '/$workspaceName/_auth/annual-review': typeof WorkspaceNameAuthAnnualReviewRoute;
   '/$workspaceName/_auth/archive': typeof WorkspaceNameAuthArchiveRoute;
   '/$workspaceName/_auth/chat': typeof WorkspaceNameAuthChatRoute;
   '/$workspaceName/_auth/sessions': typeof WorkspaceNameAuthSessionsRouteWithChildren;
@@ -720,6 +729,7 @@ export interface FileRouteTypes {
     | '/settings/github'
     | '/workspace/create'
     | '/$workspaceName/'
+    | '/$workspaceName/annual-review'
     | '/$workspaceName/archive'
     | '/$workspaceName/chat'
     | '/$workspaceName/sessions'
@@ -783,6 +793,7 @@ export interface FileRouteTypes {
     | '/join/$token'
     | '/settings/github'
     | '/workspace/create'
+    | '/$workspaceName/annual-review'
     | '/$workspaceName/archive'
     | '/$workspaceName/chat'
     | '/$workspaceName/sessions'
@@ -846,6 +857,7 @@ export interface FileRouteTypes {
     | '/settings/github'
     | '/workspace/create'
     | '/$workspaceName/'
+    | '/$workspaceName/_auth/annual-review'
     | '/$workspaceName/_auth/archive'
     | '/$workspaceName/_auth/chat'
     | '/$workspaceName/_auth/sessions'
@@ -1060,6 +1072,13 @@ declare module '@tanstack/react-router' {
       fullPath: '/workspace/create';
       preLoaderRoute: typeof WorkspaceCreateRouteImport;
       parentRoute: typeof rootRouteImport;
+    };
+    '/$workspaceName/_auth/annual-review': {
+      id: '/$workspaceName/_auth/annual-review';
+      path: '/annual-review';
+      fullPath: '/$workspaceName/annual-review';
+      preLoaderRoute: typeof WorkspaceNameAuthAnnualReviewRouteImport;
+      parentRoute: typeof WorkspaceNameAuthRoute;
     };
     '/$workspaceName/_auth/archive': {
       id: '/$workspaceName/_auth/archive';
@@ -1455,6 +1474,7 @@ const WorkspaceNameAuthSchedulesLazyRouteWithChildren =
   WorkspaceNameAuthSchedulesLazyRoute._addFileChildren(WorkspaceNameAuthSchedulesLazyRouteChildren);
 
 interface WorkspaceNameAuthRouteChildren {
+  WorkspaceNameAuthAnnualReviewRoute: typeof WorkspaceNameAuthAnnualReviewRoute;
   WorkspaceNameAuthArchiveRoute: typeof WorkspaceNameAuthArchiveRoute;
   WorkspaceNameAuthChatRoute: typeof WorkspaceNameAuthChatRoute;
   WorkspaceNameAuthSessionsRoute: typeof WorkspaceNameAuthSessionsRouteWithChildren;
@@ -1467,6 +1487,7 @@ interface WorkspaceNameAuthRouteChildren {
 }
 
 const WorkspaceNameAuthRouteChildren: WorkspaceNameAuthRouteChildren = {
+  WorkspaceNameAuthAnnualReviewRoute: WorkspaceNameAuthAnnualReviewRoute,
   WorkspaceNameAuthArchiveRoute: WorkspaceNameAuthArchiveRoute,
   WorkspaceNameAuthChatRoute: WorkspaceNameAuthChatRoute,
   WorkspaceNameAuthSessionsRoute: WorkspaceNameAuthSessionsRouteWithChildren,

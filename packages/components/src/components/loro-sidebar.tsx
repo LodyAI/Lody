@@ -63,6 +63,7 @@ import { ScrollArea } from '@lody/ui/scroll-area';
 import {
   AppWindow,
   Archive,
+  BarChart2,
   CircleHelp,
   BookOpen,
   Bug,
@@ -567,7 +568,7 @@ const shellStyles = stylex.create({
   pinnedBottom: { paddingBottom: themeSpace[1] },
 });
 
-export type LoroSidebarNavKey = 'home' | 'archive' | 'schedules' | 'today';
+export type LoroSidebarNavKey = 'home' | 'archive' | 'schedules' | 'today' | 'annualReview';
 
 export type LoroSidebarChatScope = 'my' | 'team';
 export type LoroSidebarOrganizeMode = SidebarOrganizeMode;
@@ -822,6 +823,8 @@ export interface LoroSidebarProps {
   onLinkRepoClicked?: () => void;
   onHomeClicked?: () => void;
   onArchiveClicked?: () => void;
+  onAnnualReviewClicked?: () => void;
+  annualReviewLabel?: string;
   /** Shows the Schedules entry; absent where there is nowhere to go. */
   onSchedulesClicked?: () => void;
   /** Shows the Today entry (specs/today-outline.md). */
@@ -1393,6 +1396,8 @@ export const LoroSidebar = memo(function LoroSidebar({
   onLinkRepoClicked,
   onHomeClicked,
   onArchiveClicked,
+  onAnnualReviewClicked,
+  annualReviewLabel,
   onSchedulesClicked,
   onTodayClicked,
   onSettingsClicked,
@@ -2436,6 +2441,17 @@ export const LoroSidebar = memo(function LoroSidebar({
                 </Menu.Item>
               </Menu.Content>
             </Menu.Root>
+
+            {onAnnualReviewClicked ? (
+              <IconButton
+                label={annualReviewLabel ?? t('annualReview.sidebarAction', 'Annual review')}
+                title={annualReviewLabel ?? t('annualReview.sidebarAction', 'Annual review')}
+                active={activeNav === 'annualReview'}
+                onClick={onAnnualReviewClicked}
+              >
+                <BarChart2 {...stylex.props(shellStyles.glyphFull)} strokeWidth={1.5} />
+              </IconButton>
+            ) : null}
 
             {/* While Archive is open, its button returns to the previous page
                 (Home when there is no history). */}

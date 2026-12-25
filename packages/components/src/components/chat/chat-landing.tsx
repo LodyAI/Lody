@@ -269,8 +269,11 @@ import {
 import { wrapPastedTextChipLabel } from '@/components/mentions/mention-chips';
 
 import { ErrorBoundary } from '@/components/error-boundary';
+import {
+  AnnualReviewCompactPillHost,
+  LandingCornerAccessoryHost,
+} from '@/components/annual-review/annual-review-prompt';
 import { ChatLandingView, type ChatLandingHintType } from './chat-landing-view';
-import { GitHubStarCardHost } from './github-star-card';
 import { HomeDashboardHost } from './home/home-dashboard-host';
 import {
   getSessionCreationNavigation,
@@ -8455,6 +8458,19 @@ function WorkspaceChatLanding({
             availableCommands={availableCommands}
             skillAgent={skillAgent}
             title={title}
+            topNotice={
+              isEmbedded ? null : (
+                <ErrorBoundary name="ChatLandingAnnualReviewPill" variant="inline">
+                  <AnnualReviewCompactPillHost
+                    hasLandingHint={hintType != null}
+                    hasComposerNotice={composerNoticeNode != null}
+                    hasActiveDraft={
+                      prompt.trim().length > 0 || imageItems.length > 0 || fileItems.length > 0
+                    }
+                  />
+                </ErrorBoundary>
+              )
+            }
             ambient={
               <HomeDashboardHost
                 usageOptions={homeWeekUsageOptions}
@@ -8464,7 +8480,7 @@ function WorkspaceChatLanding({
             }
             cornerAccessory={
               isEmbedded ? null : (
-                <GitHubStarCardHost
+                <LandingCornerAccessoryHost
                   tone={tone}
                   hasLandingHint={hintType != null}
                   hasComposerNotice={composerNoticeNode != null}

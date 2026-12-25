@@ -115,6 +115,8 @@ const stage = stylex.create({
 
 export type WebChatLandingScreenProps = {
   title: string;
+  /** Optional subtle notice rendered above the greeting (e.g. narrow annual-review pill). */
+  topNotice?: ReactNode;
   /** What sits under the greeting, in the composer's column (the last seven days). */
   ambient?: ReactNode;
   /** Quiet corner card shown when the stage has collision-free space. */
@@ -137,6 +139,7 @@ export type WebChatLandingScreenProps = {
 
 export function WebChatLandingScreen({
   title,
+  topNotice,
   ambient,
   cornerAccessory,
   contextSwitch,
@@ -211,6 +214,7 @@ export function WebChatLandingScreen({
         <div ref={setStageElement} {...stylex.props(stage.root)}>
           <div aria-hidden="true" {...stylex.props(stage.above)} />
           <div ref={setGroupElement} {...stylex.props(stage.group)}>
+            {topNotice}
             <h1 {...stylex.props(stage.heading)} style={{ viewTransitionName: 'home-heading' }}>
               {title}
             </h1>
