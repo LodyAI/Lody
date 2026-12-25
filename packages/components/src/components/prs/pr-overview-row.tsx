@@ -210,7 +210,10 @@ export function PrOverviewRow({
         </div>
 
         <div {...stylex.props(styles.rowBottomLine)}>
-          <span {...stylex.props(styles.rowRepoSegment)}>
+          <span
+            {...stylex.props(styles.rowRepoSegment)}
+            title={showRepoName ? `${item.repoFullName} ${prNumberLabel}` : prNumberLabel}
+          >
             {showRepoName ? (
               <>
                 <RemoteRepoIcon
@@ -218,12 +221,11 @@ export function PrOverviewRow({
                   provider={item.provider}
                   className={stylex.props(styles.rowRepoAvatar).className}
                 />
-                <span>
-                  {item.repoFullName} {prNumberLabel}
-                </span>
+                <span {...stylex.props(styles.rowRepoPath)}>{item.repoFullName}</span>
+                <span {...stylex.props(styles.rowPrNumber)}>{prNumberLabel}</span>
               </>
             ) : (
-              <span>{prNumberLabel}</span>
+              <span {...stylex.props(styles.rowPrNumber)}>{prNumberLabel}</span>
             )}
           </span>
 

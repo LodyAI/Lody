@@ -139,6 +139,7 @@ const styles = stylex.create({
   gutter: { paddingInline: space[4] },
   gutterEmbedded: { paddingInline: '20px' },
   headerGutterPhysical: { paddingLeft: space[4], paddingRight: space[4] },
+  headerBesideTrafficLights: { paddingLeft: '100px' },
   dragExemptWrap: { display: 'inline-flex', alignItems: 'center', flexShrink: 0 },
 
   // The header and the branch row are the page, not a band: no rule under either.
@@ -772,6 +773,8 @@ export interface PrTabViewProps {
   headerActionsSlot?: React.ReactNode;
   /** Apply Electron top-bar drag region and Windows caption padding to the header. */
   windowTopChrome?: boolean;
+  /** Reserve left titlebar clearance for macOS traffic lights when occupying the window's top-left corner. */
+  macOSTitlebarInset?: boolean;
   mergeMethod?: GitHubMergeMethod;
   isMerging?: boolean;
   isUpdatingMergeQueue?: boolean;
@@ -2621,6 +2624,7 @@ export const PrTabView = memo(function PrTabView({
   leadingSlot,
   headerActionsSlot,
   windowTopChrome = false,
+  macOSTitlebarInset = false,
   mergeMethod,
   isMerging,
   isUpdatingMergeQueue,
@@ -3055,7 +3059,8 @@ export const PrTabView = memo(function PrTabView({
         <header
           {...stylex.props(
             styles.header,
-            windowTopChrome ? styles.headerGutterPhysical : styles.gutter,
+            windowTopChrome || macOSTitlebarInset ? styles.headerGutterPhysical : styles.gutter,
+            macOSTitlebarInset && styles.headerBesideTrafficLights,
             headerDragStyle,
             headerWindowsCaptionPadStyle,
             headerWindowsCaptionRowPadStyle,

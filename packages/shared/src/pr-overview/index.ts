@@ -843,10 +843,9 @@ export const PR_OVERVIEW_RECENCY_GROUP_ORDER: readonly PrOverviewRecencyGroupId[
   'earlier',
 ];
 
-function startOfLocalDayMs(epochMs: number): number {
+function localCalendarDayNumber(epochMs: number): number {
   const date = new Date(epochMs);
-  date.setHours(0, 0, 0, 0);
-  return date.getTime();
+  return Math.floor(Date.UTC(date.getFullYear(), date.getMonth(), date.getDate()) / 86_400_000);
 }
 
 export function resolvePrOverviewRecencyBucket(
@@ -854,9 +853,7 @@ export function resolvePrOverviewRecencyBucket(
   nowMs: number
 ): PrOverviewRecencyGroupId {
   if (!Number.isFinite(updatedAtMs) || updatedAtMs <= 0) return 'earlier';
-  const diffDays = Math.floor(
-    (startOfLocalDayMs(nowMs) - startOfLocalDayMs(updatedAtMs)) / 86_400_000
-  );
+  const diffDays = localCalendarDayNumber(nowMs) - localCalendarDayNumber(updatedAtMs);
   if (diffDays <= 0) return 'today';
   if (diffDays === 1) return 'yesterday';
   if (diffDays <= 7) return 'this_week';

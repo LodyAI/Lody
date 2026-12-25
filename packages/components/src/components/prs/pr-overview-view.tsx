@@ -1652,6 +1652,9 @@ export function PrOverviewView() {
           actionSessionId={null}
           visible
           windowTopChrome={!isMobile}
+          macOSTitlebarInset={
+            isFullBleed && !isMobile && isLeftSidebarHidden && hasMacOSTitlebarInset
+          }
           onAfterPreferExternalBrowser={handleCloseDetail}
           leadingSlot={
             <Button
@@ -1696,7 +1699,9 @@ export function PrOverviewView() {
       handleCloseDetail,
       handleOpenSession,
       handleStartConversation,
+      hasMacOSTitlebarInset,
       historyOnlySessionIds,
+      isLeftSidebarHidden,
       isMobile,
       resolveDetailMachineId,
       stableNow,

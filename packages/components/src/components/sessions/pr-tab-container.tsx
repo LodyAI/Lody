@@ -56,6 +56,8 @@ export interface PrTabContainerProps {
   headerActionsSlot?: React.ReactNode;
   /** Apply Electron top-bar drag region and Windows caption padding to the header. */
   windowTopChrome?: boolean;
+  /** Reserve left titlebar clearance for macOS traffic lights when occupying the window's top-left corner. */
+  macOSTitlebarInset?: boolean;
   /** Invoked after the user switches to "Always open in browser" from the failure panel. */
   onAfterPreferExternalBrowser?: () => void;
   className?: string;
@@ -124,6 +126,7 @@ function PrTabShell(props: PrTabShellProps) {
     leadingSlot,
     headerActionsSlot,
     windowTopChrome,
+    macOSTitlebarInset,
     onAfterPreferExternalBrowser,
     className,
     sessionId,
@@ -372,6 +375,7 @@ function PrTabShell(props: PrTabShellProps) {
       leadingSlot={leadingSlot}
       headerActionsSlot={headerActionsSlot}
       windowTopChrome={windowTopChrome}
+      macOSTitlebarInset={macOSTitlebarInset}
       mergeMethod={mergeMethod}
       isMerging={isMerging}
       isUpdatingMergeQueue={githubDetails?.isUpdatingMergeQueue ?? false}

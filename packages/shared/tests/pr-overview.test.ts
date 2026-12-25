@@ -856,5 +856,17 @@ describe('machine/git-host-control v3/v4 protocol contracts', () => {
       ['this_week', [5]],
       ['earlier', [1]],
     ]);
+
+    // Calendar-day bucketing across DST transition dates (e.g. 23-hour spring-forward day).
+    const dstNextDayMorning = new Date(2026, 2, 9, 8, 0, 0).getTime();
+    const dstTransitionDay = new Date(2026, 2, 8, 12, 0, 0).getTime();
+    const dstGrouped = groupPrOverviewItemsByRecency(
+      mergeRemotePullRequests([], [makeRemote(6, dstTransitionDay)]),
+      dstNextDayMorning,
+      'updated'
+    );
+    expect(dstGrouped.map((g) => [g.id, g.items.map((i) => i.number)])).toEqual([
+      ['yesterday', [6]],
+    ]);
   });
 });
