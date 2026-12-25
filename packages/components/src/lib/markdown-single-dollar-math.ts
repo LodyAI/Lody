@@ -329,24 +329,92 @@ const slashRunLength = (value: string, start: number): number => {
   return cursor - start;
 };
 
+const isWhitespace = (ch: string | undefined): boolean =>
+  ch === ' ' || ch === '\t' || ch === '\r' || ch === '\n';
+
+const isAsciiDigit = (ch: string | undefined): boolean => ch !== undefined && ch >= '0' && ch <= '9';
+
+const isEscapedAt = (value: string, index: number): boolean => {
+  let slashCount = 0;
+  for (let cursor = index - 1; cursor >= 0 && value[cursor] === '\\'; cursor -= 1) {
+    slashCount += 1;
+  }
+  return slashCount % 2 === 1;
+};
+
+const stripQuotePrefix = (line: string): string => {
+  let i = 0;
+  while (i < line.length && (line[i] === ' ' || line[i] === '\t')) i += 1;
+  while (i < line.length && line[i] === '>') {
+    i += 1;
+    if (line[i] === ' ' || line[i] === '\t') i += 1;
+    while (i < line.length && (line[i] === ' ' || line[i] === '\t')) i += 1;
+  }
+  return line.slice(i);
+};
+
+const isInlineMathBreakLine = (value: string, lineStart: number, lineEnd: number): boolean => {
+  const stripped = stripQuotePrefix(value.slice(lineStart, lineEnd).replace(/\r$/, ''));
+  return (
+    !stripped.trim() ||
+    /^(`{3,}|~{3,})/.test(stripped) ||
+    /^#{1,6}[ \t]/.test(stripped) ||
+    /^(\*\s*\*\s*\*+|-\s*-\s*-+|_\s*_\s*_+)\s*$/.test(stripped) ||
+    /^([-+*]|\d{1,9}[.)])[ \t]/.test(stripped) ||
+    /^\$\$[ \t]*$/.test(stripped)
+  );
+};
+
+const collapseInlineMath = (raw: string): string =>
+  raw
+    .replace(/\r\n?/g, '\n')
+    .split('\n')
+    .map((line, index) => (index === 0 ? line : stripQuotePrefix(line).trimStart()))
+    .join(' ')
+    .trim();
+
+const wrapInlineDollarMath = (body: string): string => {
+  let maxRun = 0;
+  let run = 0;
+  for (let i = 0; i < body.length; i += 1) {
+    if (body[i] === '$') {
+      run += 1;
+      if (run > maxRun) maxRun = run;
+    } else {
+      run = 0;
+    }
+  }
+  const fence = '$'.repeat(Math.max(2, maxRun + 1));
+  const needPad = body[0] === '$' || body[body.length - 1] === '$' || body[body.length - 1] === '\\';
+  return needPad ? `${fence} ${body} ${fence}` : `${fence}${body}${fence}`;
+};
+
+const looksLikeDisplayBody = (body: string): boolean => /\\begin\{|\\\\|\\boxed\{/.test(body);
+
+const closingDisplayMathFenceEnd = (value: string, from: number): number => {
+  let pos = from;
+  while (pos < value.length) {
+    const next = lineEndAfter(value, pos);
+    const raw = value.slice(pos, next).replace(/\r?\n$/, '');
+    if (/^ {0,3}(?:> ?)* {0,3}\$\$[ \t]*$/.test(raw)) return next;
+    pos = next;
+  }
+  return -1;
+};
+
 /**
- * Normalizes TeX's display `\\[...\\]` delimiters to the double-dollar form
- * understood by remark-math. This must run before Streamdown splits the
- * Markdown into blocks: otherwise a display formula containing a line such as
- * `=` can already have been classified as a Markdown heading.
- *
- * Only complete, matching pairs outside code spans/blocks are rewritten. Inline
- * `\\(...\\)` pairs are rewritten only when the user enables inline math. Each
- * delimiter replacement remains two characters wide; multiline display pairs
- * may also add Markdown line breaks around those replacements.
+ * Normalizes TeX delimiters before Markdown/Streamdown parsing so `remark-math`
+ * sees display blocks and (when enabled) inline `$...$` / `\\(...\\)` before
+ * CommonMark/GFM emphasis, HTML, escape, or linkify passes split them.
  */
 export const normalizeTexMathDelimiters = (value: string, inlineMathEnabled = false): string => {
-  // Only an opening display or enabled inline delimiter can produce a
-  // replacement, so text without one is returned unchanged. The scanner below
-  // walks the string character by character and a streaming turn re-runs it
-  // over the whole accumulated
-  // answer on every delta, which is quadratic in the answer's length.
-  if (!value.includes('\\[') && (!inlineMathEnabled || !value.includes('\\('))) return value;
+  if (
+    !value.includes('\\[') &&
+    !value.includes('$$') &&
+    (!inlineMathEnabled || (!value.includes('\\(') && !value.includes('$')))
+  ) {
+    return value;
+  }
   const replacements: TextReplacement[] = [];
   let opening: TexMathDelimiter | null = null;
   let cursor = 0;
@@ -360,7 +428,6 @@ export const normalizeTexMathDelimiters = (value: string, inlineMathEnabled = fa
         lineStart = cursor;
         continue;
       }
-
       const fence = markdownFenceAt(value, lineStart);
       if (fence) {
         opening = null;
@@ -372,7 +439,12 @@ export const normalizeTexMathDelimiters = (value: string, inlineMathEnabled = fa
 
     const current = value[cursor];
     if (current === '\n') {
-      if (opening?.kind === 'inline') opening = null;
+      if (
+        opening?.kind === 'inline' &&
+        isInlineMathBreakLine(value, cursor + 1, lineEndAfter(value, cursor + 1))
+      ) {
+        opening = null;
+      }
       cursor += 1;
       lineStart = cursor;
       continue;
@@ -398,6 +470,155 @@ export const normalizeTexMathDelimiters = (value: string, inlineMathEnabled = fa
         lineStart = value.lastIndexOf('\n', cursor - 1) + 1;
         continue;
       }
+    }
+
+    if (current === '$') {
+      let run = 1;
+      while (cursor + run < value.length && value[cursor + run] === '$') run += 1;
+      if (isEscapedAt(value, cursor)) {
+        cursor += 1;
+        continue;
+      }
+      if (run === 2 && opening == null) {
+        const blockStart = isMarkdownBlockStart(value, lineStart, cursor);
+        const afterOpen = cursor + 2;
+        const openLineEnd = lineEndAfter(value, afterOpen);
+        const restAfterOpen = value.slice(afterOpen, openLineEnd).replace(/\r?\n$/, '');
+        if (blockStart && /^[ \t]*$/.test(restAfterOpen)) {
+          const closeEnd = closingDisplayMathFenceEnd(value, openLineEnd);
+          cursor = closeEnd !== -1 ? closeEnd : openLineEnd;
+          lineStart = cursor;
+          continue;
+        }
+        let close = -1;
+        for (let p = afterOpen; p + 1 < value.length; p += 1) {
+          if (value[p] === '\\') {
+            p += 1;
+            continue;
+          }
+          if (value[p] === '`') {
+            const size = backtickRunLength(value, p);
+            const end = inlineCodeEnd(value, p, size);
+            if (end != null) {
+              p = end - 1;
+              continue;
+            }
+          }
+          if (value[p] === '\n') {
+            const nextStart = p + 1;
+            if (!value.slice(nextStart, lineEndAfter(value, nextStart)).trim()) break;
+          }
+          if (value[p] === '$' && value[p + 1] === '$' && value[p + 2] !== '$') {
+            close = p;
+            break;
+          }
+        }
+        if (close !== -1) {
+          const body = value.slice(afterOpen, close);
+          const afterClose = close + 2;
+          const restAfterClose = value
+            .slice(afterClose, lineEndAfter(value, afterClose))
+            .replace(/\r?\n$/, '');
+          const ownLine = blockStart && /^[ \t]*$/.test(restAfterClose);
+          if (body.trim() && (ownLine || body.includes('\n') || looksLikeDisplayBody(body))) {
+            const openingPrefix = markdownContinuationPrefix(value, lineStart, cursor);
+            const closeLineStart = value.lastIndexOf('\n', close) + 1;
+            const closingPrefix = markdownContinuationPrefix(value, closeLineStart, close);
+            let openingStart = cursor;
+            if (!blockStart) {
+              while (
+                openingStart > lineStart &&
+                (value[openingStart - 1] === ' ' || value[openingStart - 1] === '\t')
+              ) {
+                openingStart -= 1;
+              }
+            }
+            let replaceEnd = afterClose;
+            const needTrail = afterClose < value.length && !hasLineBreakAt(value, afterClose);
+            if (needTrail) {
+              while (
+                replaceEnd < value.length &&
+                (value[replaceEnd] === ' ' || value[replaceEnd] === '\t')
+              ) {
+                replaceEnd += 1;
+              }
+            }
+            const lead =
+              !blockStart && openingStart > 0 && !hasLineBreakAt(value, openingStart - 1)
+                ? `\n${openingPrefix}`
+                : '';
+            const trail =
+              needTrail && replaceEnd < value.length && !hasLineBreakAt(value, replaceEnd)
+                ? `\n${closingPrefix}`
+                : '';
+            const blockBody = body
+              .replace(/^\r?\n+|\r?\n+$/g, '')
+              .trim()
+              .split(/\r?\n/)
+              .map((line) => `${openingPrefix}${line}`)
+              .join('\n');
+            replacements.push({
+              start: openingStart,
+              end: replaceEnd,
+              value: `${lead}$$\n${blockBody}\n${closingPrefix}$$${trail}`,
+            });
+            cursor = replaceEnd;
+            lineStart = value.lastIndexOf('\n', cursor - 1) + 1;
+            continue;
+          }
+          cursor = afterClose;
+          lineStart = value.lastIndexOf('\n', cursor - 1) + 1;
+          continue;
+        }
+        cursor += run;
+        continue;
+      }
+      if (run === 1 && inlineMathEnabled && opening == null && !isWhitespace(value[cursor + 1])) {
+        let close = -1;
+        for (let p = cursor + 1; p < value.length; p += 1) {
+          const ch = value[p];
+          if (ch === '\\') {
+            p += 1;
+            continue;
+          }
+          if (ch === '`') {
+            const size = backtickRunLength(value, p);
+            const end = inlineCodeEnd(value, p, size);
+            if (end != null) {
+              p = end - 1;
+              continue;
+            }
+          }
+          if (ch === '\n') {
+            const nextStart = p + 1;
+            if (isInlineMathBreakLine(value, nextStart, lineEndAfter(value, nextStart))) break;
+            continue;
+          }
+          if (ch === '$') {
+            if (value[p + 1] === '$') {
+              p += 1;
+              continue;
+            }
+            if (!isWhitespace(value[p - 1]) && !isAsciiDigit(value[p + 1])) {
+              close = p;
+              break;
+            }
+            // Stop at a whitespace-preceded `$` followed by non-whitespace so an
+            // unclosed currency amount like `$5` never swallows a later `$x$`.
+            if (isWhitespace(value[p - 1]) && !isWhitespace(value[p + 1])) break;
+          }
+        }
+        if (close !== -1) {
+          const body = collapseInlineMath(value.slice(cursor + 1, close));
+          if (body) {
+            replacements.push({ start: cursor, end: close + 1, value: wrapInlineDollarMath(body) });
+            cursor = close + 1;
+            continue;
+          }
+        }
+      }
+      cursor += run;
+      continue;
     }
 
     if (current !== '\\') {
@@ -434,7 +655,10 @@ export const normalizeTexMathDelimiters = (value: string, inlineMathEnabled = fa
           delimiterMarker === '[' && isMarkdownBlockStart(value, lineStart, delimiterIndex),
       };
     } else if ((delimiterMarker === ')' || delimiterMarker === ']') && opening?.kind === kind) {
-      if (kind === 'display' && !opening.blockStart && opening.lineStart !== lineStart) {
+      if (kind === 'inline' && opening.lineStart !== lineStart) {
+        const body = collapseInlineMath(value.slice(opening.index + 2, delimiterIndex));
+        replacements.push({ start: opening.index, end: delimiterIndex + 2, value: wrapInlineDollarMath(body) });
+      } else if (kind === 'display' && !opening.blockStart && opening.lineStart !== lineStart) {
         const openingPrefix = markdownContinuationPrefix(value, opening.lineStart, opening.index);
         const closingPrefix = markdownContinuationPrefix(value, lineStart, delimiterIndex);
         let openingStart = opening.index;
@@ -444,7 +668,6 @@ export const normalizeTexMathDelimiters = (value: string, inlineMathEnabled = fa
         ) {
           openingStart -= 1;
         }
-
         if (openingStart > 0 && !hasLineBreakAt(value, openingStart - 1)) {
           replacements.push({
             start: openingStart,
@@ -454,7 +677,6 @@ export const normalizeTexMathDelimiters = (value: string, inlineMathEnabled = fa
         } else {
           replacements.push({ start: opening.index, end: opening.index + 2, value: '$$' });
         }
-
         const afterDelimiter = delimiterIndex + 2;
         if (afterDelimiter < value.length && !hasLineBreakAt(value, afterDelimiter)) {
           replacements.push({
@@ -463,12 +685,11 @@ export const normalizeTexMathDelimiters = (value: string, inlineMathEnabled = fa
             value: `\n${closingPrefix}`,
           });
         }
+        replacements.push({ start: delimiterIndex, end: delimiterIndex + 2, value: '$$' });
       } else {
         replacements.push({ start: opening.index, end: opening.index + 2, value: '$$' });
+        replacements.push({ start: delimiterIndex, end: delimiterIndex + 2, value: '$$' });
       }
-
-      replacements.push({ start: delimiterIndex, end: delimiterIndex + 2, value: '$$' });
-
       opening = null;
     }
 
@@ -488,120 +709,4 @@ export const normalizeTexMathDelimiters = (value: string, inlineMathEnabled = fa
   }
 
   return normalized + value.slice(sourceIndex);
-};
-
-type MdastNode = {
-  type: string;
-  value?: string;
-  data?: Record<string, unknown>;
-  children?: MdastNode[];
-};
-
-type InlineMathNode = MdastNode & {
-  type: 'inlineMath';
-  value: string;
-  data: {
-    hName: 'code';
-    hProperties: { className: ['language-math', 'math-inline'] };
-    hChildren: [{ type: 'text'; value: string }];
-  };
-};
-
-const SKIP_CHILDREN_NODE_TYPES = new Set([
-  'code',
-  'definition',
-  'html',
-  'image',
-  'imageReference',
-  'inlineCode',
-  'inlineMath',
-  'link',
-  'linkReference',
-  'math',
-]);
-
-const isEscapedAt = (value: string, index: number): boolean => {
-  let slashCount = 0;
-
-  for (let cursor = index - 1; cursor >= 0 && value[cursor] === '\\'; cursor -= 1) {
-    slashCount += 1;
-  }
-
-  return slashCount % 2 === 1;
-};
-
-const isSingleDollarDelimiter = (value: string, index: number): boolean =>
-  value[index] === '$' &&
-  value[index - 1] !== '$' &&
-  value[index + 1] !== '$' &&
-  !isEscapedAt(value, index);
-
-const createInlineMathNode = (value: string): InlineMathNode => ({
-  type: 'inlineMath',
-  value,
-  data: {
-    hName: 'code',
-    hProperties: { className: ['language-math', 'math-inline'] },
-    hChildren: [{ type: 'text', value }],
-  },
-});
-
-const splitSingleDollarMathText = (value: string): MdastNode[] | null => {
-  if (!value.includes('$')) return null;
-
-  const nodes: MdastNode[] = [];
-  let cursor = 0;
-
-  for (let index = 0; index < value.length; index += 1) {
-    if (!isSingleDollarDelimiter(value, index)) continue;
-
-    let close = index + 1;
-    while (close < value.length && !isSingleDollarDelimiter(value, close)) close += 1;
-    if (close === value.length) continue;
-
-    const mathValue = value.slice(index + 1, close);
-    if (!mathValue.trim()) continue;
-
-    if (index > cursor) nodes.push({ type: 'text', value: value.slice(cursor, index) });
-    nodes.push(createInlineMathNode(mathValue));
-    cursor = close + 1;
-    index = close;
-  }
-
-  if (nodes.length === 0) return null;
-  if (cursor < value.length) nodes.push({ type: 'text', value: value.slice(cursor) });
-  return nodes;
-};
-
-export const remarkSingleDollarTextMath = () => {
-  const walk = (node: MdastNode) => {
-    if (!Array.isArray(node.children) || SKIP_CHILDREN_NODE_TYPES.has(node.type)) return;
-
-    const children = node.children;
-    let nextChildren: MdastNode[] | null = null;
-
-    children.forEach((child, index) => {
-      if (child.type === 'text' && typeof child.value === 'string') {
-        const replacement = splitSingleDollarMathText(child.value);
-        if (replacement) {
-          if (!nextChildren) nextChildren = children.slice(0, index);
-          nextChildren.push(...replacement);
-        } else {
-          nextChildren?.push(child);
-        }
-        return;
-      }
-
-      walk(child);
-      nextChildren?.push(child);
-    });
-
-    if (nextChildren) node.children = nextChildren;
-  };
-
-  return (tree: unknown) => {
-    if (typeof tree === 'object' && tree !== null && 'type' in tree) {
-      walk(tree as MdastNode);
-    }
-  };
 };

@@ -453,6 +453,39 @@ End of synthetic document.`,
     expect(container?.textContent).toContain('x+y');
   });
 
+  it('normalizes inline dollar math with emphasis, angle brackets, escapes, and soft wraps before parsing', async () => {
+    const store = createStore();
+    store.set(inlineMathEnabledAtom, true);
+    await renderMarkdownWithStore(
+      'Vars $f_x,f_y$, $c_x,c_y$, $a*b + c*d$, $x <y> z$, $\\{a, b\\}$, $\\$5$, and \\(u +\nv\\).',
+      store
+    );
+
+    expect(container?.querySelectorAll('.katex')).toHaveLength(7);
+    expect(container?.querySelectorAll('.katex-display')).toHaveLength(0);
+    expect(container?.querySelector('em')).toBeNull();
+  });
+
+  it('keeps currency literal without swallowing a later inline formula', async () => {
+    const store = createStore();
+    store.set(inlineMathEnabledAtom, true);
+    await renderMarkdownWithStore('Price $5 and $10, range ($5-$10), cost $5 and value $x$.', store);
+
+    expect(container?.querySelectorAll('.katex')).toHaveLength(1);
+    expect(container?.textContent).toContain('Price $5 and $10');
+    expect(container?.textContent).toContain('($5-$10)');
+  });
+
+  it('renders single-line display double-dollar blocks in display mode with inline math off', async () => {
+    await renderMarkdown(
+      String.raw`Formula: $$ \boxed{ \begin{aligned} X&=1\\ Y&=2 \end{aligned} } $$ done.`
+    );
+
+    expect(container?.querySelectorAll('.katex-display')).toHaveLength(1);
+    expect(container?.textContent).toContain('Formula:');
+    expect(container?.textContent).toContain('done.');
+  });
+
   it('keeps code literal when inline math is enabled', async () => {
     const store = createStore();
     store.set(inlineMathEnabledAtom, true);
