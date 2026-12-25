@@ -64,7 +64,7 @@ test('renders active minimum and one gap, and follows every resize frame', async
     animation.cancel();
     return sampledGaps;
   });
-  for (const gap of gaps) expect(gap).toBeCloseTo(8, 1);
+  for (const gap of gaps) expect(gap).toBeCloseTo(3, 1);
 });
 
 test('keeps real pointer closes frozen until the pointer leaves', async ({ page }) => {

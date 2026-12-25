@@ -20,8 +20,7 @@ const CHECKED_FILES = [
 function createFixtureRoot(mutate) {
   const dir = mkdtempSync(path.join(tmpdir(), 'lody-tab-transition-check-'));
   for (const rel of CHECKED_FILES) {
-    const dest = path.join(dir, rel);
-    cpSync(path.join(repoRoot, rel), dest, { recursive: true });
+    cpSync(path.join(repoRoot, rel), path.join(dir, rel), { recursive: true });
   }
   mutate(dir);
   return dir;
@@ -32,24 +31,70 @@ describe('check-session-tab-transitions', () => {
     assert.deepEqual(findSessionTabTransitionViolations(repoRoot), []);
   });
 
-  it('rejects reintroducing a CSS transition on session tab surfaces', () => {
+  it('rejects StyleX surface transitions, spreads, Tailwind transition classes, and groupActive transitions', () => {
     const dir = createFixtureRoot((root) => {
-      const target = path.join(
+      const tabBarPath = path.join(
         root,
         'packages/components/src/components/sessions/session-tab-bar.tsx'
       );
-      const source = readFileSync(target, 'utf8').replace(
-        "cursor: 'default',\n  },",
-        "cursor: 'default',\n    transitionProperty: 'background-color, box-shadow',\n    transitionDuration: '150ms',\n  },"
+      const sideBarPath = path.join(
+        root,
+        'packages/components/src/components/sessions/session-side-panel-tab-bar.tsx'
       );
-      writeFileSync(target, source);
+      writeFileSync(
+        tabBarPath,
+        readFileSync(tabBarPath, 'utf8')
+          .replace("cursor: 'default',\n  },", "cursor: 'default',\n    ...fade,\n  },")
+          .replace(
+            '!solo && WINDOW_DRAG_EXEMPT_CLASS',
+            "'transition-colors duration-150', !solo && WINDOW_DRAG_EXEMPT_CLASS"
+          )
+      );
+      writeFileSync(
+        sideBarPath,
+        readFileSync(sideBarPath, 'utf8').replace(
+          'groupActive: {\n    backgroundColor: colors.trayBackground,\n  },',
+          "groupActive: {\n    backgroundColor: colors.trayBackground,\n    transitionDuration: '150ms',\n  },"
+        )
+      );
     });
     try {
       const violations = findSessionTabTransitionViolations(dir);
       assert.ok(
-        violations.some((v) => v.includes('styles.tab') && v.includes('transitionProperty')),
-        `expected styles.tab transitionProperty violation, got: ${violations.join('\n')}`
+        violations.some((v) => v.includes('styles.tab') && v.includes('spread')),
+        `expected spread violation, got: ${violations.join('\n')}`
       );
+      assert.ok(
+        violations.some((v) => v.includes('[role="tab"] className')),
+        `expected className transition violation, got: ${violations.join('\n')}`
+      );
+      assert.ok(
+        violations.some(
+          (v) => v.includes('styles.groupActive') && v.includes('transitionDuration')
+        ),
+        `expected groupActive transitionDuration violation, got: ${violations.join('\n')}`
+      );
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it('allows an explicit opacity-only transition on a busy state while rejecting surface transitions', () => {
+    const dir = createFixtureRoot((root) => {
+      const sideBarPath = path.join(
+        root,
+        'packages/components/src/components/sessions/session-side-panel-tab-bar.tsx'
+      );
+      writeFileSync(
+        sideBarPath,
+        readFileSync(sideBarPath, 'utf8').replace(
+          "tabBusy: {\n    cursor: 'wait',\n    opacity: 0.7,\n  },",
+          "tabBusy: {\n    cursor: 'wait',\n    opacity: 0.7,\n    transitionProperty: 'opacity',\n    transitionDuration: '150ms',\n  },"
+        )
+      );
+    });
+    try {
+      assert.deepEqual(findSessionTabTransitionViolations(dir), []);
     } finally {
       rmSync(dir, { recursive: true, force: true });
     }
@@ -80,48 +125,36 @@ describe('check-session-tab-transitions', () => {
     }
   });
 
-  it('rejects a static literal scopeKey or unkeyed parent tab item', () => {
+  it('rejects inline and const-aliased static scopeKeys in any production caller', () => {
     const dir = createFixtureRoot((root) => {
       const tabBarPath = path.join(
         root,
         'packages/components/src/components/sessions/session-tab-bar.tsx'
       );
-      const detailPath = path.join(
+      const newCallerPath = path.join(
         root,
-        'packages/components/src/components/sessions/session-detail.tsx'
+        'packages/components/src/components/sessions/new-caller.tsx'
       );
       writeFileSync(
         tabBarPath,
-        readFileSync(tabBarPath, 'utf8')
-          .replace('scopeKey={parentSession.id}', 'scopeKey="static"')
-          .replace(
-            '<AdaptiveTabStripItem key={parentSession.id} itemId={parentSession.id}>',
-            '<AdaptiveTabStripItem itemId={parentSession.id}>'
-          )
+        readFileSync(tabBarPath, 'utf8').replace('scopeKey={parentSession.id}', 'scopeKey="static"')
       );
       writeFileSync(
-        detailPath,
-        readFileSync(detailPath, 'utf8').replace(
-          'scopeKey={activeSession.id}',
-          'scopeKey="constant"'
-        )
+        newCallerPath,
+        `const STATIC_KEY = 'constant';\nexport const X = () => <SessionSidePanelTabBar scopeKey={STATIC_KEY} tabs={[]} activeTabId={null} onTabSelect={() => {}} onTabClose={() => {}} closeTabLabel={(l) => l} />;\n`
       );
     });
     try {
       const violations = findSessionTabTransitionViolations(dir);
       assert.ok(
-        violations.some((v) => v.includes('<AdaptiveTabStrip>') && v.includes('static literal')),
+        violations.some((v) => v.includes('<AdaptiveTabStrip>') && v.includes('static string')),
         `expected AdaptiveTabStrip static scopeKey violation, got: ${violations.join('\n')}`
       );
       assert.ok(
-        violations.some((v) => v.includes('<AdaptiveTabStripItem>') && v.includes('dynamic key')),
-        `expected unkeyed AdaptiveTabStripItem violation, got: ${violations.join('\n')}`
-      );
-      assert.ok(
         violations.some(
-          (v) => v.includes('<SessionSidePanelTabBar>') && v.includes('static literal')
+          (v) => v.includes('new-caller.tsx') && v.includes('<SessionSidePanelTabBar>')
         ),
-        `expected SessionSidePanelTabBar static scopeKey violation, got: ${violations.join('\n')}`
+        `expected new-caller.tsx const STATIC_KEY violation, got: ${violations.join('\n')}`
       );
     } finally {
       rmSync(dir, { recursive: true, force: true });

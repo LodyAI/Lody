@@ -353,6 +353,14 @@ describe('session-tab-bar', () => {
       expect(container.querySelector('input')).toBeNull();
       expect(afterItem.style.width).toBe('');
       expect(afterItem.style.flex).toBe('1 1 0px');
+
+      // Switching back to session A must keep the canceled rename cleared and never steal focus.
+      const externalButton = document.createElement('button');
+      container.appendChild(externalButton);
+      externalButton.focus();
+      await renderFor(parentSession, [childSession]);
+      expect(container.querySelector('input')).toBeNull();
+      expect(document.activeElement).toBe(externalButton);
     });
   });
 });

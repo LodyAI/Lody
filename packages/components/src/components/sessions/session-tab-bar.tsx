@@ -870,37 +870,14 @@ export const SessionTabBar = memo(function SessionTabBar({
   // An archived workspace is review-only: no new conversation until Restore.
   const showNewTabButton = variant !== 'viewer' && !workspaceArchived && !readOnly && !!onNewTab;
   const showArchivedTabs = variant !== 'viewer';
-  const [editingState, setEditingState] = useState<{
-    scopeId: SessionId;
-    tabId: SessionId;
-    draft: string;
-  } | null>(null);
-  const editingTabId = editingState?.scopeId === parentSession.id ? editingState.tabId : null;
-  const editDraft = editingState?.scopeId === parentSession.id ? editingState.draft : '';
-  const setEditingTabId = useCallback(
-    (tabId: SessionId | null) => {
-      setEditingState((prev) =>
-        tabId === null
-          ? null
-          : {
-              scopeId: parentSession.id,
-              tabId,
-              draft: prev?.scopeId === parentSession.id ? prev.draft : '',
-            }
-      );
-    },
-    [parentSession.id]
-  );
-  const setEditDraft = useCallback(
-    (draft: string) => {
-      setEditingState((prev) =>
-        prev?.scopeId === parentSession.id
-          ? { ...prev, draft }
-          : { scopeId: parentSession.id, tabId: parentSession.id, draft }
-      );
-    },
-    [parentSession.id]
-  );
+  const [editingScopeId, setEditingScopeId] = useState<SessionId>(parentSession.id);
+  const [editingTabId, setEditingTabId] = useState<SessionId | null>(null);
+  const [editDraft, setEditDraft] = useState('');
+  if (editingScopeId !== parentSession.id) {
+    setEditingScopeId(parentSession.id);
+    if (editingTabId !== null) setEditingTabId(null);
+    if (editDraft !== '') setEditDraft('');
+  }
   const inputRef = useRef<HTMLInputElement>(null) as React.RefObject<HTMLInputElement>;
 
   // Build a unified sorted list of the tabs shown in this bar.

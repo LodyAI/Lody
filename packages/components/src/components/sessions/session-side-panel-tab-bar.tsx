@@ -12,7 +12,7 @@ import {
 } from 'react';
 import { createPortal } from 'react-dom';
 import * as stylex from '@stylexjs/stylex';
-import { LayoutGroup, MotionConfig, motion } from 'framer-motion';
+import { AnimatePresence, LayoutGroup, MotionConfig, motion } from 'framer-motion';
 import {
   DndContext,
   PointerSensor,
@@ -1314,44 +1314,50 @@ function SidePanelTabStrip({
                 data-lody-side-panel-tab-list="true"
                 {...stylex.props(styles.tabList)}
               >
-                {visualSlots.map((slot) => {
-                  if (slot.kind === 'split') {
-                    const groupActive = slot.items.some((member) => member.id === activeTabId);
+                <AnimatePresence initial={false}>
+                  {visualSlots.map((slot) => {
+                    if (slot.kind === 'split') {
+                      const groupActive = slot.items.some((member) => member.id === activeTabId);
+                      return (
+                        <motion.div
+                          key="split-group"
+                          ref={groupRef}
+                          role="group"
+                          layout="position"
+                          initial={{ opacity: 0.6, scale: 0.96 }}
+                          animate={{ opacity: 1, scale: 1 }}
+                          data-side-panel-tab-split=""
+                          {...stylex.props(
+                            styles.group,
+                            groupActive ? styles.groupActive : styles.groupInactive,
+                            dropIntent?.kind === 'unsplit' && styles.groupDetaching
+                          )}
+                        >
+                          {slot.items.map((member) => (
+                            <SidePanelTab
+                              key={member.id}
+                              {...getTabProps(member)}
+                              groupRole={
+                                !groupActive
+                                  ? 'idle'
+                                  : member.id === activeTabId
+                                    ? 'focused'
+                                    : 'background'
+                              }
+                            />
+                          ))}
+                        </motion.div>
+                      );
+                    }
                     return (
-                      <motion.div
-                        key="split-group"
-                        ref={groupRef}
-                        role="group"
-                        layout="position"
-                        initial={{ opacity: 0.6, scale: 0.96 }}
-                        animate={{ opacity: 1, scale: 1 }}
-                        data-side-panel-tab-split=""
-                        {...stylex.props(
-                          styles.group,
-                          groupActive ? styles.groupActive : styles.groupInactive,
-                          dropIntent?.kind === 'unsplit' && styles.groupDetaching
-                        )}
-                      >
-                        {slot.items.map((member) => (
-                          <SidePanelTab
-                            key={member.id}
-                            {...getTabProps(member)}
-                            groupRole={
-                              !groupActive
-                                ? 'idle'
-                                : member.id === activeTabId
-                                  ? 'focused'
-                                  : 'background'
-                            }
-                          />
-                        ))}
-                      </motion.div>
+                      <SidePanelTab
+                        key={slot.item.id}
+                        {...getTabProps(slot.item)}
+                        groupRole={null}
+                      />
                     );
-                  }
-                  return (
-                    <SidePanelTab key={slot.item.id} {...getTabProps(slot.item)} groupRole={null} />
-                  );
-                })}
+                  })}
+                </AnimatePresence>
               </div>
             </LayoutGroup>
           </MotionConfig>

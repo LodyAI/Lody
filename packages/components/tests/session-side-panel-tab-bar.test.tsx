@@ -219,4 +219,44 @@ describe('SessionSidePanelTabBar motion projection boundary', () => {
     await settleLayout();
     expect(projectionRoot.sharedNodes.has(beforeLayoutId)).toBe(false);
   });
+
+  it('does not replay the split-group entrance animation when switching between two split sessions', async () => {
+    const devices: SessionSidePanelTabItem[] = [
+      { id: 'ios-simulator', label: 'iOS', kind: 'ios-simulator', closeable: true },
+      { id: 'android-emulator', label: 'Android', kind: 'android-emulator', closeable: true },
+    ];
+    const split: SidePanelTabSplit = ['ios-simulator', 'android-emulator'];
+    container = document.createElement('div');
+    document.body.appendChild(container);
+    root = createRoot(container);
+
+    const renderSplit = (scopeKey: string) =>
+      act(() =>
+        root?.render(
+          createElement(SessionSidePanelTabBar, {
+            scopeKey,
+            tabs: devices,
+            activeTabId: 'ios-simulator',
+            split,
+            onTabSelect: () => undefined,
+            onTabClose: () => undefined,
+            onTabsSplit: () => undefined,
+            onTabUnsplit: () => undefined,
+            closeTabLabel: (label: string) => `Close ${label}`,
+          })
+        )
+      );
+
+    await renderSplit('session-a');
+    await settleLayout();
+    const beforeGroup = container.querySelector<HTMLElement>('[role="group"]')!;
+    expect(beforeGroup).not.toBeNull();
+
+    // Switch to another session that also restores a split group.
+    await renderSplit('session-b');
+    const afterGroup = container.querySelector<HTMLElement>('[role="group"]')!;
+    expect(afterGroup).not.toBe(beforeGroup);
+    expect(afterGroup.style.opacity).not.toBe('0.6');
+    expect(afterGroup.style.transform).not.toContain('scale(0.96)');
+  });
 });
