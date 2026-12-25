@@ -2505,6 +2505,8 @@
   "sessions.forkDestination.title": "分叉对话",
   "sessions.forkDestination.newTab": "分叉到新标签页",
   "sessions.forkDestination.newTabHint": "在当前会话中打开新标签页，在同一目录下工作，共享文件和未提交的改动。",
+  "sessions.forkDestination.newSession": "分叉到新会话",
+  "sessions.forkDestination.newSessionHint": "新建一个独立的顶层会话，并保留截至当前位置的对话历史。",
   "sessions.forkDestination.newWorktree": "分叉到新 worktree",
   "sessions.forkDestination.newWorktreeHint": "在独立的 Git worktree 中新建会话，基于最新提交的 HEAD；未提交的改动留在这里。",
   "sessions.forkDestination.newWorktreeChecking": "正在检查 Git 状态…",

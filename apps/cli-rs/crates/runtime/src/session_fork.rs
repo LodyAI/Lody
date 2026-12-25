@@ -85,6 +85,26 @@ fn is_assistant(entry: &Value) -> bool {
     entry.get("role").and_then(Value::as_str) == Some("assistant")
 }
 
+fn is_worktree_backed_source(info: &LoroMetaSessionInfo, fields: &Map<String, Value>) -> bool {
+    if fields.get("projectRun").is_some_and(|run| !run.is_null()) {
+        return true;
+    }
+    if info.is_worktree || info.use_worktree {
+        return true;
+    }
+    if matches!(info.project_kind.as_deref(), Some("github" | "gitlab")) {
+        return true;
+    }
+    if info.project_kind.is_none()
+        && info
+            .repo_full_name
+            .as_deref()
+            .is_some_and(|repo| !repo.trim().is_empty())
+    {
+        return true;
+    }
+    false
+}
 /// Port of TS `cloneHistoryThroughTurn`: returns `None` when `source_turn_id` is not a
 /// finished assistant turn, or when it is an older turn without a persisted `acpTurnId`
 /// (only an exact provider boundary may fork before later assistant turns).
@@ -552,8 +572,62 @@ impl RuntimeSessionFork {
                 )
                 .await?,
             )
+        } else if spec.is_new_session() {
+            if spec.side_panel_placement {
+                return Err(ForkFailure::new(
+                    E::ForkUnavailable,
+                    "A standalone fork cannot use child-session placement.",
+                ));
+            }
+            let parent_fields = if let Some(parent_id) = source.parent_session_id.as_deref() {
+                let parent_info = dp
+                    .read_session_meta_entry(workspace_id, parent_id)
+                    .map_err(|e| ForkFailure::new(E::InternalError, e.message().to_string()))?
+                    .filter(|p| !p.is_deleted)
+                    .ok_or_else(|| {
+                        ForkFailure::new(
+                            E::ForkUnavailable,
+                            "The parent session is unavailable for a standalone fork.",
+                        )
+                    })?;
+                let fields = read_fields(parent_id)?.ok_or_else(|| {
+                    ForkFailure::new(
+                        E::ForkUnavailable,
+                        "The parent session is unavailable for a standalone fork.",
+                    )
+                })?;
+                if is_worktree_backed_source(&parent_info, &fields) {
+                    return Err(ForkFailure::new(
+                        E::ForkUnavailable,
+                        "Worktree-backed sessions must fork into a new worktree rather than a standalone session.",
+                    ));
+                }
+                Some(fields)
+            } else {
+                None
+            };
+            if is_worktree_backed_source(&source, &source_fields) {
+                return Err(ForkFailure::new(
+                    E::ForkUnavailable,
+                    "Worktree-backed sessions must fork into a new worktree rather than a standalone session.",
+                ));
+            }
+            if let Some(project) = parent_fields
+                .as_ref()
+                .and_then(|f| f.get("project"))
+                .filter(|v| !v.is_null())
+                .or_else(|| source_fields.get("project").filter(|v| !v.is_null()))
+            {
+                meta.insert("project".to_string(), project.clone());
+            }
+            for key in ["baseBranch", "branchName", "bot"] {
+                if let Some(v) = source_fields.get(key) {
+                    meta.insert(key.to_string(), v.clone());
+                }
+            }
+            None
         } else {
-            for key in ["project", "baseBranch", "branchName", "isWorktree"] {
+            for key in ["project", "baseBranch", "branchName", "isWorktree", "bot"] {
                 if let Some(v) = source_fields.get(key) {
                     meta.insert(key.to_string(), v.clone());
                 }

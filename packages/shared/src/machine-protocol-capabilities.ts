@@ -120,6 +120,7 @@ export const MACHINE_PROTOCOL_CAPABILITIES = {
   sessionTitleRegeneration: 'sessionTitleRegeneration',
   gitHostControl: 'gitHostControl',
   sessionAgentSwitch: 'sessionAgentSwitch',
+  sessionForkNewSession: 'sessionForkNewSession',
   machineAgentConfig: 'machineAgentConfig',
 } as const;
 
@@ -297,6 +298,8 @@ export const GIT_HOST_CONTROL_LIST_PROTOCOL_VERSION = 3;
 export const GIT_HOST_CONTROL_PROTOCOL_VERSION = 4;
 /** Daemon supports switching to another Agent Config on the same machine for the next turn. */
 export const SESSION_AGENT_SWITCH_PROTOCOL_VERSION = 1;
+/** Daemon accepts `session/fork` with `targetContext: { kind: 'new-session' }` for non-worktree sessions. */
+export const SESSION_FORK_NEW_SESSION_PROTOCOL_VERSION = 1;
 
 export type MachineProtocolCapabilityCarrier = {
   protocolCapabilities?: MachineProtocolCapabilities;
@@ -525,6 +528,7 @@ export const CURRENT_MACHINE_PROTOCOL_CAPABILITIES: MachineProtocolCapabilities 
   [MACHINE_PROTOCOL_CAPABILITIES.sessionTitleRegeneration]:
     SESSION_TITLE_REGENERATION_PROTOCOL_VERSION,
   [MACHINE_PROTOCOL_CAPABILITIES.sessionAgentSwitch]: SESSION_AGENT_SWITCH_PROTOCOL_VERSION,
+  [MACHINE_PROTOCOL_CAPABILITIES.sessionForkNewSession]: SESSION_FORK_NEW_SESSION_PROTOCOL_VERSION,
 };
 
 /**
@@ -1167,6 +1171,16 @@ export function machineSupportsSessionAgentSwitch(
     machine,
     MACHINE_PROTOCOL_CAPABILITIES.sessionAgentSwitch,
     SESSION_AGENT_SWITCH_PROTOCOL_VERSION
+  );
+}
+
+export function machineSupportsSessionForkNewSession(
+  machine: MachineProtocolCapabilityCarrier | null | undefined
+): boolean {
+  return machineSupportsProtocolCapability(
+    machine,
+    MACHINE_PROTOCOL_CAPABILITIES.sessionForkNewSession,
+    SESSION_FORK_NEW_SESSION_PROTOCOL_VERSION
   );
 }
 

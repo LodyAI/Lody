@@ -106,6 +106,7 @@ export interface SessionChatStreamProps {
     draft?: string
   ) => void;
   forkWorktreeAvailability?: SessionForkWorktreeAvailability;
+  forkNewSessionAvailable?: boolean;
   onForkWorktreeMenuOpen?: () => void;
   onEditLastUser?: (
     message: SessionHistoryParsed,
@@ -214,6 +215,7 @@ const SessionChatStreamImpl = forwardRef<SessionChatStreamHandle, SessionChatStr
       onCopyContext,
       onForkAsText,
       forkWorktreeAvailability,
+      forkNewSessionAvailable,
       onForkWorktreeMenuOpen,
       forkingAssistantMessageId,
       onNavigateSession,
@@ -377,6 +379,7 @@ const SessionChatStreamImpl = forwardRef<SessionChatStreamHandle, SessionChatStr
         onForkLastAssistant={hasForkLastAssistant ? stableOnForkLastAssistant : undefined}
         forkDraftUserId={forkDraftUserId}
         forkWorktreeAvailability={forkWorktreeAvailability}
+        forkNewSessionAvailable={forkNewSessionAvailable}
         onForkWorktreeMenuOpen={onForkWorktreeMenuOpen}
         forkingAssistantMessageId={forkingAssistantMessageId}
         agentActivityLabel={agentActivityLabel}

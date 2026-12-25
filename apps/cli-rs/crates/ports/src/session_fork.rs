@@ -11,6 +11,8 @@ use serde_json::Value;
 pub enum SessionForkTargetContext {
     /// Reuses the source working directory (child Tab / Side Chat placement).
     Shared,
+    /// Creates an independent root Session for a non-worktree source.
+    NewSession,
     /// Creates an independent Git worktree on a new branch for the target.
     NewWorktree { acknowledge_dirty_source: bool },
 }
@@ -62,6 +64,9 @@ impl SessionForkSpec {
                     .ok_or_else(|| "targetContext must be an object".to_string())?;
                 match ctx.get("kind").and_then(Value::as_str) {
                     Some("shared") if ctx.len() == 1 => Some(SessionForkTargetContext::Shared),
+                    Some("new-session") if ctx.len() == 1 => {
+                        Some(SessionForkTargetContext::NewSession)
+                    }
                     Some("new-worktree") => {
                         if ctx
                             .keys()
@@ -92,10 +97,15 @@ impl SessionForkSpec {
         if side_panel_placement
             && matches!(
                 target_context,
-                Some(SessionForkTargetContext::NewWorktree { .. })
+                Some(
+                    SessionForkTargetContext::NewWorktree { .. }
+                        | SessionForkTargetContext::NewSession
+                )
             )
         {
-            return Err("A new-worktree fork cannot use child-session placement.".to_string());
+            return Err(
+                "A standalone or new-worktree fork cannot use child-session placement.".to_string(),
+            );
         }
         Ok(Self {
             source_session_id: required("sourceSessionId")?,
@@ -111,6 +121,13 @@ impl SessionForkSpec {
         matches!(
             self.target_context,
             Some(SessionForkTargetContext::NewWorktree { .. })
+        )
+    }
+
+    pub fn is_new_session(&self) -> bool {
+        matches!(
+            self.target_context,
+            Some(SessionForkTargetContext::NewSession)
         )
     }
 }
@@ -259,6 +276,16 @@ mod tests {
         worktree_with_placement["targetContext"] = json!({ "kind": "new-worktree" });
         worktree_with_placement["targetPlacement"] = json!("side-panel");
         assert!(SessionForkSpec::parse(&worktree_with_placement).is_err());
+
+        let mut standalone = base.clone();
+        standalone["targetContext"] = json!({ "kind": "new-session" });
+        let parsed_standalone = SessionForkSpec::parse(&standalone).expect("new-session");
+        assert!(parsed_standalone.is_new_session());
+        assert!(!parsed_standalone.is_new_worktree());
+
+        let mut standalone_with_placement = standalone.clone();
+        standalone_with_placement["targetPlacement"] = json!("side-panel");
+        assert!(SessionForkSpec::parse(&standalone_with_placement).is_err());
 
         let mut unknown = base.clone();
         unknown["extra"] = json!(1);
