@@ -684,6 +684,52 @@ const pairingIntent = (options: ActivationOptions): PairingIntent => ({
 });
 type PairingOwner = Awaited<ReturnType<typeof openWorkspace>>;
 
+/**
+ * Whether `confirmedAt` proves a ledger refresh round that started at or after
+ * `requestedAt` (so an earlier in-flight round finishing cannot mask a failure
+ * of the round requested by this call).
+ */
+export function isAuthorityConfirmedSince(
+  confirmedAt: AuthorityStamp | undefined,
+  requestedAt: AuthorityStamp
+): boolean {
+  return confirmedAt !== undefined && confirmedAt.monotonic >= requestedAt.monotonic;
+}
+
+/**
+ * Resolves a verified member role from an encrypted workspace's ledger after a
+ * confirmed fresh catch-up. Returns `null` in every uncertain case: closed,
+ * refresh not confirmed, upgrade required, no current key, or missing member.
+ */
+export async function resolveVerifiedEncryptedMemberRole(input: {
+  isClosed: () => boolean;
+  refreshAndConfirm: () => Promise<boolean>;
+  readStatus: () => Promise<{
+    upgradeRequired: number | null;
+    hasCurrentKey: boolean;
+    membershipId: string | null;
+  }>;
+  readLedgerRole: (membershipId: string) => Promise<'owner' | 'admin' | 'member' | 'guest' | null>;
+}): Promise<'owner' | 'admin' | 'member' | 'guest' | null> {
+  if (input.isClosed()) return null;
+  try {
+    const confirmed = await input.refreshAndConfirm();
+    if (!confirmed || input.isClosed()) return null;
+    const status = await input.readStatus();
+    if (
+      input.isClosed() ||
+      status.upgradeRequired !== null ||
+      !status.hasCurrentKey ||
+      !status.membershipId
+    ) {
+      return null;
+    }
+    return (await input.readLedgerRole(status.membershipId)) ?? null;
+  } catch {
+    return null;
+  }
+}
+
 /** Core's verified ledger must show this exact device admitted and its current key installed. */
 async function verifiedActivation(pending: PairingOwner, options: ActivationOptions) {
   const status = await pending.status();
@@ -3454,7 +3500,31 @@ async function openWorkspaceOwned(
         : run(opened.runtime.status()).then((status) => ({
             ...status,
             epochPhase: epochTransition.phase(),
+            memberRole:
+              status.upgradeRequired === null && status.hasCurrentKey && status.membershipId
+                ? (latestVerifiedLedgerState?.members.get(status.membershipId)?.role ?? null)
+                : null,
           })),
+    readVerifiedMemberRole: () =>
+      resolveVerifiedEncryptedMemberRole({
+        isClosed: () => closed || memberRemoved || deviceRevoked,
+        refreshAndConfirm: async () => {
+          skipInitialHistoryFetch = false;
+          const requestedAt = authorityStamp();
+          await refreshInBackground(false);
+          return (
+            !closed &&
+            !memberRemoved &&
+            !deviceRevoked &&
+            isAuthorityConfirmedSince(authorityConfirmedAt, requestedAt)
+          );
+        },
+        readStatus: () => run(opened.runtime.status()),
+        readLedgerRole: async (membershipId) => {
+          const state = (await run(opened.runtime.executionLedger())).inspectState();
+          return state.members.get(membershipId)?.role ?? null;
+        },
+      }),
     refresh: () => refreshInBackground(),
     verifyEncryptedUserPrimary: (input: {
       readonly sessionId: string;

@@ -970,7 +970,9 @@ export function MobileChatListCard({
                         : undefined
                     }
                     onDelete={
-                      !conversation.readOnly && onRequestDelete
+                      (conversation.canPermanentDelete === true ||
+                        (!conversation.readOnly && conversation.canPermanentDelete !== false)) &&
+                      onRequestDelete
                         ? () => onRequestDelete(conversation.id)
                         : undefined
                     }
@@ -1687,8 +1689,19 @@ export function MobileChatList({
   } | null>(null);
 
   /* The full id set for "select-all" computations. Memoized so the
-     toolbar can read it cheaply on every render. */
-  const allIds = useMemo(() => chats.filter((c) => !c.readOnly).map((c) => c.id), [chats]);
+     toolbar can read it cheaply on every render. Only deletable archived
+     rows participate in permanent-delete multi-select (admins may delete
+     read-only archived rows they can see). */
+  const allIds = useMemo(
+    () =>
+      chats
+        .filter(
+          (c) => c.canPermanentDelete === true || (!c.readOnly && c.canPermanentDelete !== false)
+        )
+        .map((c) => c.id),
+    [chats]
+  );
+  const selectableIdSet = useMemo(() => new Set(allIds), [allIds]);
 
   /* When the underlying chat set changes (e.g. user flips the archive
      toggle off, or a delete completes), drop any ids that are no
@@ -1714,10 +1727,12 @@ export function MobileChatList({
      gesture take effect immediately (rather than a two-step "mode
      on, now tap to actually select"). */
   const enterModeWithSelection = (chatId: string) => {
+    if (!selectableIdSet.has(chatId)) return;
     setSelectionMode(true);
     setSelectedIds(new Set([chatId]));
   };
   const toggleOne = (chatId: string) => {
+    if (!selectableIdSet.has(chatId)) return;
     setSelectedIds((prev) => {
       const next = new Set(prev);
       if (next.has(chatId)) next.delete(chatId);
@@ -2093,7 +2108,7 @@ export function MobileChatList({
             <AlertDialog.Description>
               {(
                 selectionLabels?.confirmDescription ??
-                '将永久删除选中的 {count} 个对话，此操作不可恢复。'
+                '选中的 {count} 个对话将从所有设备上消失且无法恢复，其中的图片不会被删除。'
               ).replace('{count}', String(pendingDeleteCount))}
             </AlertDialog.Description>
           </AlertDialog.Header>

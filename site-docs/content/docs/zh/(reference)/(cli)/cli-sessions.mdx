@@ -24,7 +24,7 @@ description: 查阅 lody session、project、machine（含 restore-id）、githu
 | `lody session rename` | 重命名会话（配合 `LODY_SESSION_ID` 建议用 `--title`） | 否 |
 | `lody session archive` | 归档会话（从活跃列表移出） | 否 |
 | `lody session restore` | 恢复已归档会话 | 否 |
-| `lody session delete` | 彻底删除已归档会话并排队清理 Worktree | 否 |
+| `lody session delete` | 彻底删除已归档会话（仅所有者/管理员可用，Agent 会话内禁止）并排队清理 Worktree | 否 |
 | `lody session inbox deliver` | 将外部宿主机事件作为排队输入投递到会话收件箱 | 是 |
 
 ### 创建会话、续聊与附件

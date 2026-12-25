@@ -551,8 +551,27 @@ describe('useSessionActions', () => {
       },
     });
 
+    const workspaceId = options.workspaceId ?? ('workspace-1' as WorkspaceId);
     const platform: PlatformProvider = {
       ...testPlatform,
+      workspaces:
+        runtime.contentMode !== 'e2ee' && !options.sessionAccess
+          ? {
+              ...testPlatform.workspaces,
+              state: createStaticStore({
+                status: 'ready',
+                activeWorkspaceId: workspaceId,
+                workspaces: [
+                  {
+                    id: workspaceId,
+                    name: 'Test Workspace',
+                    slug: options.workspaceSlug ?? 'workspace-slug',
+                    role: 'owner',
+                  },
+                ],
+              }),
+            }
+          : testPlatform.workspaces,
       sessionAccess: options.sessionAccess,
       identity: {
         ...testPlatform.identity,

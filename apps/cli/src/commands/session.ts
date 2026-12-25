@@ -114,6 +114,8 @@ import {
   MachineStatusResponseSchema,
   SessionCancelResponseSchema,
   SessionStatusFactory,
+  canPermanentlyDeleteSession,
+  isWorkspaceAdminRole,
   readSessionOperationTargets,
   type BillingQuotaAdmission,
   evaluateSessionCreateQuota,
@@ -1362,11 +1364,98 @@ export async function assertSessionManagementAccess(args: {
   return current;
 }
 
+/**
+ * Agents may only archive sessions; permanent deletion via CLI requires running
+ * outside an agent session and being the conversation owner, workspace owner,
+ * or workspace admin (tabs/side chats follow their main conversation).
+ */
+export function assertCliSessionDeleteAllowed(args: {
+  session: Pick<SessionMeta, 'id' | 'userId' | 'parentSessionId'>;
+  parentSession?: Pick<SessionMeta, 'id' | 'userId'> | null;
+  currentUserId: string;
+  workspaceRole: string | null | undefined;
+  env?: NodeJS.ProcessEnv;
+}): void {
+  const env = args.env ?? process.env;
+  if (normalizeCliValue(env.LODY_SESSION_ID)) {
+    throw new Error(
+      'Permanent deletion is not allowed inside an agent session. Use `lody session archive` instead.'
+    );
+  }
+  if (
+    !canPermanentlyDeleteSession({
+      session: args.session,
+      parentSession: args.parentSession,
+      currentUserId: args.currentUserId,
+      workspaceRole: args.workspaceRole,
+      isLocalOnly: false,
+    })
+  ) {
+    throw new Error(
+      'Only the conversation owner, workspace owner, or a workspace admin can permanently delete this session.'
+    );
+  }
+}
+
+/**
+ * Verifies CLI permanent-deletion access for a discovered target. Verified
+ * workspace owners and admins skip the machine/project editing access check;
+ * plain members and unknown roles still require machine editing access.
+ *
+ * In an encrypted workspace, the server's `workspace.role` is never trusted:
+ * the role is read fresh from the encrypted runtime's own member ledger.
+ */
+export async function assertCliSessionDeleteTargetAccess(args: {
+  manager: Pick<LoroDocumentManager, 'repo'> &
+    Partial<Pick<LoroDocumentManager, 'isEncryptedWorkspace' | 'getVerifiedEncryptedMemberRole'>>;
+  targetId: SessionId;
+  currentUserId: string;
+  workspaceRole: string | null | undefined;
+  resolveWorkspaceRole?: () => Promise<string | null | undefined>;
+  env?: NodeJS.ProcessEnv;
+  assertManagementAccess: (targetId: SessionId) => Promise<SessionMeta>;
+}): Promise<void> {
+  const env = args.env ?? process.env;
+  if (normalizeCliValue(env.LODY_SESSION_ID)) {
+    throw new Error(
+      'Permanent deletion is not allowed inside an agent session. Use `lody session archive` instead.'
+    );
+  }
+  const effectiveWorkspaceRole = args.manager.isEncryptedWorkspace?.()
+    ? ((await args.manager.getVerifiedEncryptedMemberRole?.()) ?? null)
+    : args.resolveWorkspaceRole
+      ? await args.resolveWorkspaceRole()
+      : args.workspaceRole;
+  const targetMeta = isWorkspaceAdminRole(effectiveWorkspaceRole)
+    ? await resolveSessionMetaOrThrow(args.manager as LoroDocumentManager, args.targetId)
+    : await args.assertManagementAccess(args.targetId);
+  const parentEntry = targetMeta.parentSessionId
+    ? await args.manager.repo.getDocMeta(getSessionRoomId(targetMeta.parentSessionId))
+    : undefined;
+  const parentSession =
+    parentEntry && !isLoroRepoDocDeleted(parentEntry)
+      ? ({
+          ...(parentEntry.meta as SessionMeta),
+          id: targetMeta.parentSessionId!,
+        } as SessionMeta)
+      : null;
+  assertCliSessionDeleteAllowed({
+    session: targetMeta,
+    parentSession,
+    currentUserId: args.currentUserId,
+    workspaceRole: effectiveWorkspaceRole,
+    env,
+  });
+}
+
 export async function runSessionOperationWithSyncedMetadata(
   manager: LoroDocumentManager,
   sessionId: SessionId,
   operation: Extract<SessionOperation, 'archive' | 'restore' | 'delete'>,
-  assertCanManage: (sessionId: SessionId) => Promise<unknown>
+  assertCanManage: (sessionId: SessionId) => Promise<unknown>,
+  options?: {
+    onBeforePhase?: (phase: 'preflight' | 'write') => Promise<void>;
+  }
 ): Promise<SessionId[]> {
   const reason = `session.${operation}:${sessionId}`;
   await syncWorkspaceMetaForRead(manager, `${reason}:prewrite`);
@@ -1376,9 +1465,11 @@ export async function runSessionOperationWithSyncedMetadata(
     throw new Error(`Session ${sessionId} is not archived.`);
   }
   // Preflight the entire discovered set before any write or cleanup.
+  await options?.onBeforePhase?.('preflight');
   for (const target of targets) await assertCanManage(target.id);
   // Keep the root discoverable if deleting a child fails. Writes are not a
   // transaction; each owning machine observes state and reconciles resources.
+  await options?.onBeforePhase?.('write');
   for (const target of operation === 'delete' ? [...targets].reverse() : targets) {
     await assertCanManage(target.id);
     const roomId = getSessionRoomId(target.id);
@@ -7440,14 +7531,18 @@ const sessionDeleteCommand = new Command('delete')
   .option('--workspace <selector>', 'Target workspace id, slug, or name')
   .option('--json', 'Print JSON output')
   .option('--debug', 'Enable debug output')
-  .argument('[sessionId]', 'Session ID; falls back to LODY_SESSION_ID')
+  .argument('[sessionId]', 'Archived session ID to permanently delete')
   .action(async (sessionIdArg: string | undefined, options: CommonOptions) => {
     await runSessionCommand(options, async () => {
+      if (normalizeCliValue(process.env.LODY_SESSION_ID)) {
+        throw new Error(
+          'Permanent deletion is not allowed inside an agent session. Use `lody session archive` instead.'
+        );
+      }
       const auth = getAuthContextOrThrow();
-      const sessionId = (normalizeCliValue(sessionIdArg) ??
-        normalizeCliValue(process.env.LODY_SESSION_ID)) as SessionId | undefined;
+      const sessionId = normalizeCliValue(sessionIdArg) as SessionId | undefined;
       if (!sessionId) {
-        throw new Error('Missing session ID. Pass one explicitly or set LODY_SESSION_ID.');
+        throw new Error('Missing session ID. Pass the archived session ID explicitly.');
       }
 
       const workspace = await resolveWorkspaceForSessionOrThrow(auth, sessionId, {
@@ -7455,12 +7550,47 @@ const sessionDeleteCommand = new Command('delete')
         reason: `session.delete:${sessionId}:resolve`,
       });
       await withWorkspaceManager(auth, workspace, async (manager) => {
+        let phaseWorkspaceRole: string | null = null;
+        const refreshPhaseRole = async () => {
+          if (manager.isEncryptedWorkspace()) {
+            phaseWorkspaceRole = await manager.getVerifiedEncryptedMemberRole();
+            return;
+          }
+          try {
+            const freshWorkspaces = await listWorkspacesForToken(auth.token);
+            phaseWorkspaceRole =
+              freshWorkspaces.find((entry) => entry.id === workspace.id)?.role ?? null;
+          } catch {
+            phaseWorkspaceRole = null;
+          }
+        };
         const childSessionIds = await runSessionOperationWithSyncedMetadata(
           manager,
           sessionId,
           'delete',
-          (targetId) =>
-            assertSessionManagementAccess({ auth, workspace, manager, sessionId: targetId })
+          async (targetId) => {
+            await assertCliSessionDeleteTargetAccess({
+              manager: manager.isEncryptedWorkspace()
+                ? {
+                    repo: manager.repo,
+                    isEncryptedWorkspace: () => true,
+                    getVerifiedEncryptedMemberRole: async () =>
+                      phaseWorkspaceRole as 'owner' | 'admin' | 'member' | 'guest' | null,
+                  }
+                : manager,
+              targetId,
+              currentUserId: auth.userId,
+              workspaceRole: phaseWorkspaceRole,
+              assertManagementAccess: (id) =>
+                assertSessionManagementAccess({
+                  auth,
+                  workspace,
+                  manager,
+                  sessionId: id,
+                }),
+            });
+          },
+          { onBeforePhase: refreshPhaseRole }
         );
 
         if (options.json) {
