@@ -10469,5 +10469,15 @@
   "workspace.invite.seat.summaryInviteMonth": "L'envoi d'une invitation est gratuit. À l'arrivée du membre, le prorata (jusqu'au {{endDate}}) est ajouté au prochain renouvellement le {{invoiceDate}}.",
   "workspace.invite.seat.summaryApproveMonth": "Au prorata jusqu'au {{endDate}}, ajouté au prochain renouvellement le {{invoiceDate}}.",
   "workspace.invite.seat.summaryInviteYear": "L'envoi d'une invitation est gratuit. À l'arrivée du membre, les ajouts au prorata (jusqu'au {{endDate}}) sont regroupés en une facture mensuelle le {{invoiceDate}} (un retrait avant cette date ne déclenche pas de facture séparée).",
-  "workspace.invite.seat.summaryApproveYear": "Au prorata jusqu'au {{endDate}}, regroupé en une facture mensuelle le {{invoiceDate}} (un retrait avant cette date ne déclenche pas de facture séparée)."
+  "workspace.invite.seat.summaryApproveYear": "Au prorata jusqu'au {{endDate}}, regroupé en une facture mensuelle le {{invoiceDate}} (un retrait avant cette date ne déclenche pas de facture séparée).",
+  "desktop.appServerRecovery.title": "Connexion au moteur Rust interrompue",
+  "desktop.appServerRecovery.description.crashLoop": "Le pont du moteur local a planté à plusieurs reprises et a interrompu les redémarrages automatiques. Réessayez ou redémarrez Lody.",
+  "desktop.appServerRecovery.description.fatal": "Le pont du moteur local a rencontré une erreur fatale et s’est arrêté. Redémarrez Lody pour récupérer.",
+  "desktop.appServerRecovery.action.retry": "Réessayer",
+  "desktop.appServerRecovery.action.retrying": "Nouvelle tentative…",
+  "desktop.appServerRecovery.action.restart": "Redémarrer Lody",
+  "desktop.appServerRecovery.action.restarting": "Redémarrage…",
+  "desktop.appServerRecovery.error.retryFailed": "Impossible de reconnecter le pont du moteur. Essayez de redémarrer Lody.",
+  "desktop.appServerRecovery.error.relaunchCancelled": "Le redémarrage a été annulé.",
+  "desktop.appServerRecovery.error.relaunchFailed": "Impossible de redémarrer Lody automatiquement. Quittez puis rouvrez Lody."
 }

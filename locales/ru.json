@@ -10617,5 +10617,15 @@
   "workspace.invite.seat.summaryInviteMonth": "Отправка приглашения бесплатна. После присоединения пропорциональная сумма (до {{endDate}}) добавится к следующему продлению {{invoiceDate}}.",
   "workspace.invite.seat.summaryApproveMonth": "Пропорционально до {{endDate}}, добавится к следующему продлению {{invoiceDate}}.",
   "workspace.invite.seat.summaryInviteYear": "Отправка приглашения бесплатна. После присоединения пропорциональные доплаты (до {{endDate}}) объединятся в один ежемесячный счёт {{invoiceDate}} (удаление участника до этой даты не создаст отдельный счёт).",
-  "workspace.invite.seat.summaryApproveYear": "Пропорционально до {{endDate}}, объединится в один ежемесячный счёт {{invoiceDate}} (удаление участника до этой даты не создаст отдельный счёт)."
+  "workspace.invite.seat.summaryApproveYear": "Пропорционально до {{endDate}}, объединится в один ежемесячный счёт {{invoiceDate}} (удаление участника до этой даты не создаст отдельный счёт).",
+  "desktop.appServerRecovery.title": "Подключение к движку Rust остановлено",
+  "desktop.appServerRecovery.description.crashLoop": "Мост локального движка несколько раз завершился с ошибкой и остановил автоперезапуск. Повторите подключение или перезапустите Lody.",
+  "desktop.appServerRecovery.description.fatal": "Мост локального движка столкнулся с критической ошибкой и остановился. Перезапустите Lody для восстановления.",
+  "desktop.appServerRecovery.action.retry": "Повторить",
+  "desktop.appServerRecovery.action.retrying": "Повтор…",
+  "desktop.appServerRecovery.action.restart": "Перезапустить Lody",
+  "desktop.appServerRecovery.action.restarting": "Перезапуск…",
+  "desktop.appServerRecovery.error.retryFailed": "Не удалось переподключить мост движка. Попробуйте перезапустить Lody.",
+  "desktop.appServerRecovery.error.relaunchCancelled": "Перезапуск отменён.",
+  "desktop.appServerRecovery.error.relaunchFailed": "Не удалось автоматически перезапустить Lody. Закройте и откройте Lody вручную."
 }

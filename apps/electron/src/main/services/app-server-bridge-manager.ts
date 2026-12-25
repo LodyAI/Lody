@@ -522,6 +522,46 @@ export class AppServerBridgeManager {
     await this.waitUntilReady()
   }
 
+  /**
+   * Resets the crash circuit breaker and spawns a fresh `app-server-bridge`
+   * utility process on explicit user recovery.
+   */
+  async retryRecovery(): Promise<void> {
+    if (this.disposed || this.shuttingDown) {
+      throw new Error('AppServerBridgeManager has been shut down')
+    }
+    if (this.bridgeReady && this.activeInstance) {
+      this.crashTracker.reset()
+      return
+    }
+    if (this.restartTimer !== null) {
+      clearTimeout(this.restartTimer)
+      this.restartTimer = null
+    }
+    if (this.reconnectTimer !== null) {
+      clearTimeout(this.reconnectTimer)
+      this.reconnectTimer = null
+    }
+    const stale = this.activeInstance
+    if (stale) {
+      stale.crashHandled = true
+      this.activeInstance = null
+      this.ipcReady = false
+      this.bridgeReady = false
+      try {
+        terminateUtilityChild(stale.child)
+      } catch {}
+    }
+    this.crashTracker.reset()
+    if (!this.unsubscribeGone) {
+      this.unsubscribeGone = this.subscribeChildProcessGone((details) => {
+        this.handleChildProcessGone(details)
+      })
+    }
+    this.spawnBridgeInstance(true)
+    await this.waitUntilReady()
+  }
+
   async waitUntilReady(timeoutMs = this.readyTimeoutMs): Promise<void> {
     if (this.bridgeReady && this.activeInstance) {
       return

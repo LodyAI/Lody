@@ -793,3 +793,70 @@ void test('bridge:window-disconnected keeps bridge ready and reissues only the a
     await manager.shutdown()
   }
 })
+
+test('retryRecovery resets tripped circuit breaker, spawns fresh bridge, and triggers restart callback', async (t) => {
+  t.mock.timers.enable({ apis: ['setTimeout'] })
+  const loaded = await loadBridgeManagerModule()
+  const children = []
+  const recoveryEvents = []
+  let restartedCount = 0
+
+  const manager = new loaded.AppServerBridgeManager({
+    shutdownGraceMs: 20,
+    resolveConfig: () => ({
+      endpoint: '/tmp/lody-retry.sock',
+      uiToken: 'tok-retry',
+      accountEpoch: 1,
+      workspaceEpoch: 1
+    }),
+    forkUtilityProcess: () => {
+      const child = new FakeUtilityChild(9300 + children.length)
+      children.push(child)
+      return child
+    },
+    subscribeChildProcessGone: () => () => {},
+    onRecoveryRequired: (ev) => recoveryEvents.push(ev),
+    onBridgeRestarted: () => {
+      restartedCount += 1
+    }
+  })
+
+  try {
+    const startPromise = manager.start()
+    children[0].emit('message', { type: 'bridge:ipc-ready' })
+    await Promise.resolve()
+    children[0].emit('message', {
+      type: 'bridge:ready',
+      connectionEpoch: 1,
+      assignedConnectionId: 'c1'
+    })
+    await startPromise
+
+    children[0].emit('exit', 1)
+    t.mock.timers.tick(250)
+    children[1].emit('exit', 1)
+    t.mock.timers.tick(1000)
+    children[2].emit('exit', 1)
+
+    assert.equal(manager.isCircuitBreakerTripped, true)
+    assert.equal(recoveryEvents.length, 1)
+
+    const retryPromise = manager.retryRecovery()
+    assert.equal(manager.isCircuitBreakerTripped, false)
+    assert.equal(children.length, 4)
+    children[3].emit('message', { type: 'bridge:ipc-ready' })
+    await Promise.resolve()
+    children[3].emit('message', {
+      type: 'bridge:ready',
+      connectionEpoch: 2,
+      assignedConnectionId: 'c2'
+    })
+    await retryPromise
+
+    assert.equal(manager.isReady, true)
+    assert.equal(restartedCount, 1)
+  } finally {
+    t.mock.timers.reset()
+    await manager.shutdown()
+  }
+})

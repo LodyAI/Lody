@@ -10469,5 +10469,15 @@
   "workspace.invite.seat.summaryInviteMonth": "초대 전송은 무료입니다. 참여 후 {{endDate}}까지의 일할 요금이 {{invoiceDate}} 다음 갱신 청구서에 합산됩니다.",
   "workspace.invite.seat.summaryApproveMonth": "{{endDate}}까지의 일할 요금이 {{invoiceDate}} 다음 갱신 청구서에 합산됩니다.",
   "workspace.invite.seat.summaryInviteYear": "초대 전송은 무료입니다. 참여 후 {{endDate}}까지의 일할 추가분은 {{invoiceDate}} 월간 정산 청구서로 합산됩니다(정산 전에 제거하면 별도 청구되지 않습니다).",
-  "workspace.invite.seat.summaryApproveYear": "{{endDate}}까지의 일할 추가분은 {{invoiceDate}} 월간 정산 청구서로 합산됩니다(정산 전에 제거하면 별도 청구되지 않습니다)."
+  "workspace.invite.seat.summaryApproveYear": "{{endDate}}까지의 일할 추가분은 {{invoiceDate}} 월간 정산 청구서로 합산됩니다(정산 전에 제거하면 별도 청구되지 않습니다).",
+  "desktop.appServerRecovery.title": "Rust 엔진 연결이 중지됨",
+  "desktop.appServerRecovery.description.crashLoop": "로컬 엔진 브리지가 반복적으로 충돌하여 자동 재시작을 중지했습니다. 다시 연결하거나 Lody를 재시작하세요.",
+  "desktop.appServerRecovery.description.fatal": "로컬 엔진 브리지에서 치명적인 오류가 발생하여 중지되었습니다. 복구하려면 Lody를 재시작하세요.",
+  "desktop.appServerRecovery.action.retry": "다시 시도",
+  "desktop.appServerRecovery.action.retrying": "다시 시도 중…",
+  "desktop.appServerRecovery.action.restart": "Lody 재시작",
+  "desktop.appServerRecovery.action.restarting": "재시작 중…",
+  "desktop.appServerRecovery.error.retryFailed": "엔진 브리지에 다시 연결할 수 없습니다. Lody를 재시작해 보세요.",
+  "desktop.appServerRecovery.error.relaunchCancelled": "재시작이 취소되었습니다.",
+  "desktop.appServerRecovery.error.relaunchFailed": "Lody를 자동으로 재시작할 수 없습니다. 종료한 뒤 다시 실행해 주세요."
 }

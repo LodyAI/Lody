@@ -10464,5 +10464,15 @@
   "workspace.invite.seat.summaryInviteMonth": "发送邀请免费。成员加入后按剩余天数计费（至 {{endDate}}），合并到 {{invoiceDate}} 的下次续费账单。",
   "workspace.invite.seat.summaryApproveMonth": "按剩余天数计费（至 {{endDate}}），合并到 {{invoiceDate}} 的下次续费账单。",
   "workspace.invite.seat.summaryInviteYear": "发送邀请免费。成员加入后按剩余天数计费（至 {{endDate}}），将在 {{invoiceDate}} 合并开具月度补收账单（结算前移除不会单独扣费）。",
-  "workspace.invite.seat.summaryApproveYear": "按剩余天数计费（至 {{endDate}}），将在 {{invoiceDate}} 合并开具月度补收账单（结算前移除不会单独扣费）。"
+  "workspace.invite.seat.summaryApproveYear": "按剩余天数计费（至 {{endDate}}），将在 {{invoiceDate}} 合并开具月度补收账单（结算前移除不会单独扣费）。",
+  "desktop.appServerRecovery.title": "Rust 引擎连接已停止",
+  "desktop.appServerRecovery.description.crashLoop": "本地引擎桥接进程连续崩溃，已停止自动重启。请重试连接或重启 Lody。",
+  "desktop.appServerRecovery.description.fatal": "本地引擎桥接进程遇到致命错误并已停止。请重启 Lody 以恢复。",
+  "desktop.appServerRecovery.action.retry": "重试",
+  "desktop.appServerRecovery.action.retrying": "正在重试…",
+  "desktop.appServerRecovery.action.restart": "重启 Lody",
+  "desktop.appServerRecovery.action.restarting": "正在重启…",
+  "desktop.appServerRecovery.error.retryFailed": "无法重新连接引擎桥接进程，请尝试重启 Lody。",
+  "desktop.appServerRecovery.error.relaunchCancelled": "已取消重启。",
+  "desktop.appServerRecovery.error.relaunchFailed": "无法自动重启 Lody，请手动退出后重新打开。"
 }

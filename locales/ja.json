@@ -10469,5 +10469,15 @@
   "workspace.invite.seat.summaryInviteMonth": "招待の送信は無料です。参加後、{{endDate}} までの日割り料金が {{invoiceDate}} の次回更新請求に合算されます。",
   "workspace.invite.seat.summaryApproveMonth": "{{endDate}} までの日割り料金が {{invoiceDate}} の次回更新請求に合算されます。",
   "workspace.invite.seat.summaryInviteYear": "招待の送信は無料です。参加後、{{endDate}} までの日割り追加分は {{invoiceDate}} に月次請求へまとめられます（請求前に削除すれば個別の請求は発生しません）。",
-  "workspace.invite.seat.summaryApproveYear": "{{endDate}} までの日割り追加分は {{invoiceDate}} に月次請求へまとめられます（請求前に削除すれば個別の請求は発生しません）。"
+  "workspace.invite.seat.summaryApproveYear": "{{endDate}} までの日割り追加分は {{invoiceDate}} に月次請求へまとめられます（請求前に削除すれば個別の請求は発生しません）。",
+  "desktop.appServerRecovery.title": "Rust エンジンとの接続が停止しました",
+  "desktop.appServerRecovery.description.crashLoop": "ローカルエンジンブリッジが繰り返しクラッシュしたため、自動再起動を停止しました。再接続するか Lody を再起動してください。",
+  "desktop.appServerRecovery.description.fatal": "ローカルエンジンブリッジで致命的なエラーが発生し停止しました。Lody を再起動して復旧してください。",
+  "desktop.appServerRecovery.action.retry": "再試行",
+  "desktop.appServerRecovery.action.retrying": "再試行中…",
+  "desktop.appServerRecovery.action.restart": "Lody を再起動",
+  "desktop.appServerRecovery.action.restarting": "再起動中…",
+  "desktop.appServerRecovery.error.retryFailed": "エンジンブリッジに再接続できませんでした。Lody の再起動をお試しください。",
+  "desktop.appServerRecovery.error.relaunchCancelled": "再起動がキャンセルされました。",
+  "desktop.appServerRecovery.error.relaunchFailed": "Lody を自動で再起動できませんでした。終了して開き直してください。"
 }
