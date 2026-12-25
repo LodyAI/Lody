@@ -2139,3 +2139,145 @@ it('lists unread completed operations and auto-acknowledges unclaimed results wi
   expect(reopened.inbox.unreadCompleted(f.input)).toEqual({ members: [], total: 0 });
   expect(reopened.get('A' as SessionId, 'op-direct').state).toBe('finished');
 });
+it('uses the latest explicit human runtime config when an older operation completes while idle (#4961)', () => {
+  const f = fixture();
+  // Turn 1: human starts with effort="max" and dispatches an async operation.
+  const turn1 = {
+    ...f.input,
+    inputId: 'human-turn-1',
+    config: {
+      prompt: 'start async work',
+      cliType: 'builtin' as const,
+      agentType: 'claude' as const,
+      modeId: 'auto',
+      modelId: 'opus',
+      configOptionValues: { effort: 'max', ultracode: false },
+      chainDepth: 0,
+    },
+  };
+  expect(f.sql.accept(turn1)).toBe(true);
+  expect(f.sql.begin(turn1, 'exec-1')).toBe(true);
+  f.store.accept({
+    workspaceId: 'workspace' as WorkspaceId,
+    ownerMachineId: 'machine' as MachineId,
+    requesterSessionId: 'A' as SessionId,
+    requesterUserId: 'human',
+    operationId: 'old-op-max',
+    kind: 'session_chat_many',
+    canonicalCommand: { operationId: 'old-op-max' },
+    frozenContinuationConfig: {
+      sourceTurnId: 'human-turn-1',
+      inputConfig: turn1.config,
+    },
+    initiatorChainDepth: 0,
+    createdAt: '2026-12-22T15:49:26.434Z',
+    deadlineAt: '2026-12-23T15:49:26.434Z',
+    items: [],
+  });
+  f.sql.release({ ...turn1, executionId: 'exec-1', outcome: 'normal' });
+
+  // Turn 2: human changes reasoning effort to "high" and sends a new message, then goes idle.
+  const turn2 = {
+    ...f.input,
+    inputId: 'human-turn-2',
+    config: {
+      prompt: 'continue with high effort',
+      cliType: 'builtin' as const,
+      agentType: 'claude' as const,
+      modeId: 'auto',
+      modelId: 'opus',
+      configOptionValues: { effort: 'high', ultracode: false },
+      chainDepth: 0,
+    },
+  };
+  expect(f.sql.accept(turn2)).toBe(true);
+  expect(f.sql.begin(turn2, 'exec-2')).toBe(true);
+  f.sql.release({ ...turn2, executionId: 'exec-2', outcome: 'normal' });
+
+  // Reopen store to confirm latest human config survives restart.
+  const reopened = new LodyOperationStore(f.filename);
+  stores.push(reopened);
+  reopened.inbox.activate('workspace', 'owner-2');
+
+  // Old operation completes while session is idle.
+  reopened.finish('A' as SessionId, 'old-op-max', { type: 'result', value: { items: [] } });
+
+  const [intent] = reopened.inbox.pending('workspace');
+  expect(intent?.input.kind).toBe('automatic');
+  expect(intent?.input.config.configOptionValues).toEqual({ effort: 'high', ultracode: false });
+  expect(intent?.input.config.modelId).toBe('opus');
+  const batch = reopened.inbox.prepare(intent!.input, 'owner-2', intent!.intentId);
+  expect(batch?.config.configOptionValues).toEqual({ effort: 'high', ultracode: false });
+});
+it('retains the latest explicit human config across multiple out-of-order completions and ignores non-human overrides', () => {
+  const f = fixture();
+  for (const [opId, effort] of [
+    ['op-max', 'max'],
+    ['op-low', 'low'],
+  ] as const) {
+    f.store.accept({
+      workspaceId: 'workspace' as WorkspaceId,
+      ownerMachineId: 'machine' as MachineId,
+      requesterSessionId: 'A' as SessionId,
+      requesterUserId: 'human',
+      operationId: opId,
+      kind: 'session_chat',
+      canonicalCommand: { operationId: opId },
+      frozenContinuationConfig: {
+        inputConfig: {
+          modelId: 'opus',
+          configOptionValues: { effort },
+        },
+      },
+      initiatorChainDepth: 0,
+      createdAt: '2026-12-22T15:00:00.000Z',
+      deadlineAt: '2026-12-23T15:00:00.000Z',
+      items: [],
+    });
+  }
+
+  // Human explicitly selects effort="high".
+  const humanHigh = {
+    ...f.input,
+    inputId: 'human-high',
+    config: {
+      prompt: 'use high',
+      modelId: 'opus',
+      configOptionValues: { effort: 'high' },
+      chainDepth: 0,
+    },
+  };
+  expect(f.sql.accept(humanHigh)).toBe(true);
+  expect(f.sql.begin(humanHigh, 'exec-high')).toBe(true);
+  f.sql.release({ ...humanHigh, executionId: 'exec-high', outcome: 'normal' });
+
+  // An automation turn with a different effort must not overwrite the human's selection.
+  const autoTurn = {
+    ...f.input,
+    kind: 'automation' as const,
+    inputId: 'automation-1',
+    config: {
+      prompt: 'scheduled check',
+      modelId: 'opus',
+      configOptionValues: { effort: 'low' },
+      chainDepth: 0,
+    },
+  };
+  expect(f.sql.accept(autoTurn)).toBe(true);
+  expect(f.sql.begin(autoTurn, 'exec-auto')).toBe(true);
+  f.sql.release({ ...autoTurn, executionId: 'exec-auto', outcome: 'normal' });
+
+  // First older operation finishes while idle -> must use effort="high".
+  f.store.finish('A' as SessionId, 'op-low', { type: 'result', value: { items: [] } });
+  const [intent1] = f.sql.pending('workspace');
+  expect(intent1?.input.config.configOptionValues).toEqual({ effort: 'high' });
+  const batch1 = f.sql.prepare(intent1!.input, 'owner', intent1!.intentId)!;
+  expect(f.sql.begin(batch1, 'exec-cont-1')).toBe(true);
+  f.sql.settle(batch1, 'settled');
+  f.sql.release({ ...batch1, executionId: 'exec-cont-1', outcome: 'normal' });
+
+  // Second older operation finishes later while idle -> must still use effort="high".
+  f.store.finish('A' as SessionId, 'op-max', { type: 'result', value: { items: [] } });
+  const [intent2] = f.sql.pending('workspace');
+  expect(intent2?.input.config.configOptionValues).toEqual({ effort: 'high' });
+});
