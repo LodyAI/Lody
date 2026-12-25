@@ -356,7 +356,7 @@ const rendererStamp = hashTree(
     path.join(ossRoot, 'packages/iroh-native/src'),
     path.join(ossRoot, 'packages/loro-streams-rpc/src')
   ],
-  process.env.LODY_DEMO_AGENT_ICONS === '1' ? electronEnvKey + ':demo-icons' : electronEnvKey
+  electronEnvKey
 )
 const mainPreloadReady =
   fs.existsSync(path.join(electronDir, 'out/main/index.js')) &&
