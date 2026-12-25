@@ -14,8 +14,12 @@ or a local new-conversation draft inside the same Session workspace.
 
 `SessionMeta.isTabClosed?: boolean` is independent of `isArchived`. Missing means
 open. The main Session's flag closes only its conversation tab; children, sidebar row
-presence, running agent, pending work, terminal, and worktree remain intact. New close actions
-only write this flag; even persisted empty conversations are not deleted.
+presence, running agent, pending work, terminal, and worktree remain intact. Closing a
+Side Chat stops its agent first, then writes `isTabClosed: true` without deleting the
+conversation (unused conversations follow `closePersistedSessionTab`, deleting only
+when never used and the caller has permanent-delete rights). Closed Side Chats appear
+in the Closed conversations list alongside closed tabs and reopen back into the right
+side panel.
 
 Archive and tab closure are orthogonal: closing never archives, reopening never
 restores, and restoring never changes a close flag. An archived workspace (its main
@@ -64,7 +68,7 @@ The default draft uses the existing composer and creates a real Session only on 
 It remains device-local, preserves existing input, retains the closed-list reopen action,
 and does not deactivate a mobile viewer. Hidden
 conversations do not receive read receipts or composer commands. Input drafts remain
-local. Local unsent drafts, Side Chats, and file/tool panels retain their own lifecycle.
+local. Local unsent drafts and file/tool panels retain their own lifecycle.
 Explicit tab close on the final draft returns to a fresh local draft. The desktop
 close accelerator follows [window-close behavior](desktop-windows.md), including
 window close for a lone conversation/draft, and the opt-in

@@ -53,6 +53,7 @@ import {
   childSessionsAtomFamily,
   sessionMetaAtomFamily,
   sessionMetaCacheAtom,
+  sideSessionsAtomFamily,
 } from '@/atoms/doc-meta';
 import { pinSectionsHiddenAtom } from '@/atoms/sidebar-state';
 import { useOptionalWorkspacePinSections } from '@/hooks/use-pin-section-actions';
@@ -689,6 +690,7 @@ export function SessionHistoryReader({
   const meta = useAtomValue(sessionMetaAtomFamily(getSessionRoomId(sessionId)));
   const rawChildren = useAtomValue(childSessionsAtomFamily(rootSessionId));
   const rawArchivedChildren = useAtomValue(archivedChildSessionsAtomFamily(rootSessionId));
+  const rawSideSessions = useAtomValue(sideSessionsAtomFamily(rootSessionId));
   const containedChildren = useMemo(
     () => rawChildren.filter((child) => isContainedSession(child, rootMeta)),
     [rawChildren, rootMeta]
@@ -696,6 +698,10 @@ export function SessionHistoryReader({
   const containedArchivedChildren = useMemo(
     () => rawArchivedChildren.filter((child) => isContainedSession(child, rootMeta)),
     [rawArchivedChildren, rootMeta]
+  );
+  const containedSideSessions = useMemo(
+    () => rawSideSessions.filter((child) => isContainedSession(child, rootMeta)),
+    [rawSideSessions, rootMeta]
   );
   const isWorkspaceArchived = rootMeta?.isArchived === true;
   const tabChildSessions = useMemo(
@@ -708,17 +714,25 @@ export function SessionHistoryReader({
     [isWorkspaceArchived, containedChildren, containedArchivedChildren]
   );
   const closedConversations = useMemo(() => {
-    const all = [
+    const mainAndTopTabs = [
       ...(rootMeta ? [rootMeta] : []),
       ...containedChildren,
       ...containedArchivedChildren,
     ];
+    const all = [...mainAndTopTabs, ...containedSideSessions];
     const closed = all.filter((item) => isSessionTabClosed(item, isWorkspaceArchived));
-    if (isWorkspaceArchived && rootMeta && closed.length === all.length) {
+    const closedMainAndTopTabs = mainAndTopTabs.filter((item) =>
+      isSessionTabClosed(item, isWorkspaceArchived)
+    );
+    if (
+      isWorkspaceArchived &&
+      rootMeta &&
+      closedMainAndTopTabs.length === mainAndTopTabs.length
+    ) {
       return closed.filter((item) => item.id !== rootMeta.id);
     }
     return closed;
-  }, [rootMeta, containedChildren, containedArchivedChildren, isWorkspaceArchived]);
+  }, [rootMeta, containedChildren, containedArchivedChildren, containedSideSessions, isWorkspaceArchived]);
 
   const backend = meta ? resolveSessionHistoryBackendKind(meta) : null;
   const onlineStatus = useMachineOnlineStatus(meta?.machineId);

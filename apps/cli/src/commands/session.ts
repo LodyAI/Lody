@@ -114,6 +114,7 @@ import {
   MachineStatusResponseSchema,
   SessionCancelResponseSchema,
   SessionStatusFactory,
+  canPermanentlyDeleteSession,
   readSessionOperationTargets,
   type BillingQuotaAdmission,
   evaluateSessionCreateQuota,
@@ -1360,6 +1361,39 @@ export async function assertSessionManagementAccess(args: {
   )
     throw new SessionManagementAccessDeniedError();
   return current;
+}
+
+/**
+ * Agents may only archive sessions; permanent deletion via CLI requires running
+ * outside an agent session and being the conversation owner, workspace owner,
+ * or workspace admin (tabs/side chats follow their main conversation).
+ */
+export function assertCliSessionDeleteAllowed(args: {
+  session: Pick<SessionMeta, 'id' | 'userId' | 'parentSessionId'>;
+  parentSession?: Pick<SessionMeta, 'id' | 'userId'> | null;
+  currentUserId: string;
+  workspaceRole: string | null | undefined;
+  env?: NodeJS.ProcessEnv;
+}): void {
+  const env = args.env ?? process.env;
+  if (normalizeCliValue(env.LODY_SESSION_ID)) {
+    throw new Error(
+      'Permanent deletion is not allowed inside an agent session. Use `lody session archive` instead.'
+    );
+  }
+  if (
+    !canPermanentlyDeleteSession({
+      session: args.session,
+      parentSession: args.parentSession,
+      currentUserId: args.currentUserId,
+      workspaceRole: args.workspaceRole,
+      isLocalOnly: false,
+    })
+  ) {
+    throw new Error(
+      'Only the conversation owner, workspace owner, or a workspace admin can permanently delete this session.'
+    );
+  }
 }
 
 export async function runSessionOperationWithSyncedMetadata(
@@ -7440,14 +7474,18 @@ const sessionDeleteCommand = new Command('delete')
   .option('--workspace <selector>', 'Target workspace id, slug, or name')
   .option('--json', 'Print JSON output')
   .option('--debug', 'Enable debug output')
-  .argument('[sessionId]', 'Session ID; falls back to LODY_SESSION_ID')
+  .argument('[sessionId]', 'Archived session ID to permanently delete')
   .action(async (sessionIdArg: string | undefined, options: CommonOptions) => {
     await runSessionCommand(options, async () => {
+      if (normalizeCliValue(process.env.LODY_SESSION_ID)) {
+        throw new Error(
+          'Permanent deletion is not allowed inside an agent session. Use `lody session archive` instead.'
+        );
+      }
       const auth = getAuthContextOrThrow();
-      const sessionId = (normalizeCliValue(sessionIdArg) ??
-        normalizeCliValue(process.env.LODY_SESSION_ID)) as SessionId | undefined;
+      const sessionId = normalizeCliValue(sessionIdArg) as SessionId | undefined;
       if (!sessionId) {
-        throw new Error('Missing session ID. Pass one explicitly or set LODY_SESSION_ID.');
+        throw new Error('Missing session ID. Pass the archived session ID explicitly.');
       }
 
       const workspace = await resolveWorkspaceForSessionOrThrow(auth, sessionId, {
@@ -7459,8 +7497,30 @@ const sessionDeleteCommand = new Command('delete')
           manager,
           sessionId,
           'delete',
-          (targetId) =>
-            assertSessionManagementAccess({ auth, workspace, manager, sessionId: targetId })
+          async (targetId) => {
+            const targetMeta = await assertSessionManagementAccess({
+              auth,
+              workspace,
+              manager,
+              sessionId: targetId,
+            });
+            const parentEntry = targetMeta.parentSessionId
+              ? await manager.repo.getDocMeta(getSessionRoomId(targetMeta.parentSessionId))
+              : undefined;
+            const parentSession =
+              parentEntry && !isLoroRepoDocDeleted(parentEntry)
+                ? ({
+                    ...(parentEntry.meta as SessionMeta),
+                    id: targetMeta.parentSessionId!,
+                  } as SessionMeta)
+                : null;
+            assertCliSessionDeleteAllowed({
+              session: targetMeta,
+              parentSession,
+              currentUserId: auth.userId,
+              workspaceRole: workspace.role,
+            });
+          }
         );
 
         if (options.json) {

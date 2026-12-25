@@ -8,6 +8,7 @@ import { clientPluginEvents } from '../plugins/client-events';
 import { createWorkspaceCommandExecutor } from '../commands/workspace-command-executor';
 import { useSessionOwnerAccess } from './use-session-owner-access';
 import { useSessionManagementGuard } from './use-session-management-guard';
+import { useSessionDeleteGuard } from './use-session-delete-guard';
 import { useEnsureCloudMachineAwake } from './use-ensure-cloud-machine-awake';
 import type { SessionAttachmentDraft } from '@/lib/session-attachment-draft';
 import { useCallback, useMemo, useRef } from 'react';
@@ -524,6 +525,8 @@ export type SessionActions = {
   setSessionTabClosed: (sessionId: SessionId, closed: boolean) => Promise<void>;
   restoreSession: (sessionId: SessionId) => Promise<void>;
   deleteArchivedSession: (sessionId: SessionId) => Promise<void>;
+  /** Permanently delete a batch of archived conversations after preflighting all targets. */
+  deleteArchivedSessions: (sessionIds: readonly SessionId[]) => Promise<void>;
   setSessionPinned: (sessionId: SessionId, isPinned: boolean) => Promise<void>;
   /**
    * Plan a Status view or pin-section command with the shared planner and
@@ -694,6 +697,7 @@ export function useSessionActions(): SessionActions {
   const getOwnerAccessReason = useSessionOwnerAccess();
   const runtime = useAtomValue(activeWorkspaceRuntimeAtom);
   const assertCanManageSessions = useSessionManagementGuard(runtime);
+  const assertCanDeleteSessions = useSessionDeleteGuard(runtime, assertCanManageSessions);
   const roostHistoryEnabled = useAtomValue(roostHistoryFeatureEnabledAtom);
   const setDocMetaByRoomId = useSetAtom(setDocMetaByRoomIdAtom);
   const store = useStore();
@@ -1229,7 +1233,7 @@ export function useSessionActions(): SessionActions {
         throw new Error('Runtime not ready');
       }
 
-      await assertCanManageSessions([sessionId]);
+      await assertCanDeleteSessions([sessionId]);
       const draftOwner = store.get(sessionRunConfigDraftAccountAtom);
       const sessionRoomId = getSessionRoomId(sessionId);
       const sessionMeta = (await runtime.repo.getDocMeta(sessionRoomId))?.meta as
@@ -1247,7 +1251,7 @@ export function useSessionActions(): SessionActions {
 
       // Held sends never write after this: cancellation joins any in-flight write.
       await runtime.pendingSends?.cancelSessions([sessionId]);
-      await assertCanManageSessions([sessionId]);
+      await assertCanDeleteSessions([sessionId]);
       await runtime.writer.deleteDoc(sessionRoomId);
       if (runtime.accountId) {
         store.set(clearSessionRunConfigDraftsAtom, {
@@ -1260,7 +1264,7 @@ export function useSessionActions(): SessionActions {
       await runtime.repo.flush();
       await runtime.releaseSessionStore(sessionId);
     },
-    [invalidateExternalHistoryCatalog, runtime, store, assertCanManageSessions]
+    [invalidateExternalHistoryCatalog, runtime, store, assertCanDeleteSessions]
   );
 
   const deleteSessions = useCallback(
@@ -1268,10 +1272,10 @@ export function useSessionActions(): SessionActions {
       if (!runtime) {
         throw new Error('Runtime not ready');
       }
-      await assertCanManageSessions(sessionIds);
+      await assertCanDeleteSessions(sessionIds);
       await Promise.all(sessionIds.map((id) => deleteSessionDocuments(id)));
     },
-    [runtime, deleteSessionDocuments, assertCanManageSessions]
+    [runtime, deleteSessionDocuments, assertCanDeleteSessions]
   );
 
   const setTreeCollaborationStopped = useCallback(
@@ -1877,25 +1881,54 @@ export function useSessionActions(): SessionActions {
     [runtime, deleteSessionDocuments]
   );
 
-  const deleteArchivedSession = useCallback(
-    async (sessionId: SessionId) => {
-      log('[session-delete] start', { sessionId });
+  const deleteArchivedSessions = useCallback(
+    async (sessionIds: readonly SessionId[]) => {
+      const uniqueIds = [...new Set(sessionIds)];
+      if (uniqueIds.length === 0) return;
+      log('[session-delete] start', { sessionIds: uniqueIds });
       if (!runtime) throw new Error('Runtime not ready');
-      const deleteTargets = await runtime.readSessionOperationTargets(sessionId, 'delete');
-      await assertCanManageSessions(deleteTargets.map((target) => target.id));
+
+      const targetsByRoot: SessionMeta[][] = [];
+      const seenTargetIds = new Set<SessionId>();
+      const orderedTargets: SessionMeta[] = [];
+      for (const sessionId of uniqueIds) {
+        const targets = await runtime.readSessionOperationTargets(sessionId, 'delete');
+        targetsByRoot.push(targets);
+        for (const target of targets) {
+          if (!seenTargetIds.has(target.id)) {
+            seenTargetIds.add(target.id);
+            orderedTargets.push(target);
+          }
+        }
+      }
+
+      // Preflight every discovered target across the whole batch before deleting any doc.
+      await assertCanDeleteSessions(orderedTargets.map((target) => target.id));
       if (store.get(activeWorkspaceRuntimeAtom) !== runtime) {
         throw new Error('Workspace changed before deleting');
       }
 
-      for (const session of [...deleteTargets].reverse()) {
-        await deleteArchivedSessionMeta(session);
+      const deletedIds = new Set<SessionId>();
+      for (const targets of targetsByRoot) {
+        for (const session of [...targets].reverse()) {
+          if (deletedIds.has(session.id)) continue;
+          await deleteArchivedSessionMeta(session);
+          deletedIds.add(session.id);
+        }
       }
       log('[session-delete] deleted', {
-        sessionId,
-        targetSessionIds: deleteTargets.map((session) => session.id),
+        sessionIds: uniqueIds,
+        targetSessionIds: [...deletedIds],
       });
     },
-    [runtime, store, deleteArchivedSessionMeta, assertCanManageSessions]
+    [runtime, store, deleteArchivedSessionMeta, assertCanDeleteSessions]
+  );
+
+  const deleteArchivedSession = useCallback(
+    async (sessionId: SessionId) => {
+      await deleteArchivedSessions([sessionId]);
+    },
+    [deleteArchivedSessions]
   );
 
   const readSessionMetas = useCallback(
@@ -2193,6 +2226,7 @@ export function useSessionActions(): SessionActions {
     setTreeCollaborationStopped,
     restoreSession,
     deleteArchivedSession,
+    deleteArchivedSessions,
     runStatusViewCommand,
   };
 }

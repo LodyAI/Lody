@@ -24,7 +24,7 @@ Commands that run an agent locally (`create`, `chat`, `cancel`, `inbox deliver`)
 | `lody session rename` | Rename a session (`--title` recommended with `LODY_SESSION_ID`) | No |
 | `lody session archive` | Move a session out of the active list | No |
 | `lody session restore` | Restore an archived session | No |
-| `lody session delete` | Permanently delete an archived session and queue worktree cleanup | No |
+| `lody session delete` | Permanently delete an archived session (owner/admin only; refused inside an agent session) and queue worktree cleanup | No |
 | `lody session inbox deliver` | Deliver an external host event into a Session Inbox as queued input | Yes |
 
 ### Create, chat, and attachments

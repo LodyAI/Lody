@@ -400,6 +400,10 @@ import { GitLabIcon } from '@/lib/git-host-presentation';
 import { getSessionProjectAnalytics } from '@/lib/session-repo';
 import { closePersistedSessionTab } from '@/lib/session-tab-close';
 import {
+  isSessionDeleteDeniedError,
+  useCanPermanentlyDeleteSession,
+} from '@/hooks/use-session-delete-guard';
+import {
   EMPTY_SESSION_TAB_ID,
   getSessionTabFallback,
   isArchivedOutsideWorkspace,
@@ -1861,19 +1865,27 @@ const SessionDetail = ({
     [isWorkspaceArchived, childSessions, archivedChildSessions]
   );
   const closedConversations = useMemo(() => {
-    const conversations = [
+    const mainAndTopTabs = [
       ...(activeSession ? [activeSession] : []),
       ...childSessions,
       ...archivedChildSessions,
     ];
+    const conversations = [...mainAndTopTabs, ...sideSessions];
     const closed = conversations.filter((meta) => isSessionTabClosed(meta, isWorkspaceArchived));
     // An archived workspace is review-only and has no draft to fall back to:
-    // with every tab closed it still shows the main conversation.
-    if (isWorkspaceArchived && activeSession && closed.length === conversations.length) {
+    // with every top tab closed it still shows the main conversation.
+    const closedMainAndTopTabs = mainAndTopTabs.filter((meta) =>
+      isSessionTabClosed(meta, isWorkspaceArchived)
+    );
+    if (
+      isWorkspaceArchived &&
+      activeSession &&
+      closedMainAndTopTabs.length === mainAndTopTabs.length
+    ) {
       return closed.filter((meta) => meta.id !== activeSession.id);
     }
     return closed;
-  }, [activeSession, childSessions, archivedChildSessions, isWorkspaceArchived]);
+  }, [activeSession, childSessions, archivedChildSessions, sideSessions, isWorkspaceArchived]);
   const closedConversationIds = useMemo(
     () => new Set<string>(closedConversations.map((s) => s.id)),
     [closedConversations]
@@ -1989,12 +2001,17 @@ const SessionDetail = ({
     );
     return optimisticTabSessions.length > 0 ? [...base, ...optimisticTabSessions] : base;
   }, [tabChildSessions, draftTabs, pendingDraftChildSessionIds, optimisticTabSessions]);
+  const openSideSessions = useMemo(
+    () =>
+      sideSessions.filter((sideSession) => !isSessionTabClosed(sideSession, isWorkspaceArchived)),
+    [sideSessions, isWorkspaceArchived]
+  );
   const visibleSideSessions = useMemo(
     () =>
       optimisticSideSessions.length > 0
-        ? [...sideSessions, ...optimisticSideSessions]
-        : sideSessions,
-    [optimisticSideSessions, sideSessions]
+        ? [...openSideSessions, ...optimisticSideSessions]
+        : openSideSessions,
+    [optimisticSideSessions, openSideSessions]
   );
 
   const sessionGroupIds = useMemo(
@@ -2852,6 +2869,8 @@ const SessionDetail = ({
     },
     [router, sessionId, workspaceSlug]
   );
+  const canDeleteSession = useCanPermanentlyDeleteSession();
+  const canDeleteCurrentSession = activeSession ? canDeleteSession(activeSession) : false;
   // Multi-tab: create a new child session
   const {
     startSession,
@@ -3449,6 +3468,7 @@ const SessionDetail = ({
         if (isLoroRepoDocDeleted(tabEntry)) throw new Error('Session was deleted');
         const tabMeta = tabEntry?.meta as SessionMeta | undefined;
         const outcome = await closePersistedSessionTab(tabMeta, {
+          canDelete: tabMeta ? canDeleteSession(tabMeta, activeSession) : false,
           deleteSession: () => deleteSessions([tabSessionId]),
           markClosed: () => setSessionTabClosed(tabSessionId, true),
         });
@@ -3529,14 +3549,25 @@ const SessionDetail = ({
       // archived. An archived child of a live workspace is listed with an
       // explicit Restore action, which unarchives it back into the strip.
       const target = closedConversations.find((meta) => meta.id === tabSessionId);
+      const isSideChatTarget = target?.childSessionPlacement === 'side-panel';
       const restoresArchivedChild =
         target !== undefined && isArchivedOutsideWorkspace(target, isWorkspaceArchived);
+      if (isSideChatTarget) {
+        setPendingTabRestoreNavigation((current) =>
+          current?.requestId === requestId ? null : current
+        );
+      }
       try {
         if (restoresArchivedChild) await restoreSession(tabSessionId);
         await setSessionTabClosed(tabSessionId, false);
-        setPendingTabRestoreNavigation((current) =>
-          current?.requestId === requestId ? { ...current, writeCompleted: true } : current
-        );
+        if (isSideChatTarget) {
+          selectSidePanelTab(getSideSessionPanelTabId(tabSessionId));
+          revealRightSidebar();
+        } else {
+          setPendingTabRestoreNavigation((current) =>
+            current?.requestId === requestId ? { ...current, writeCompleted: true } : current
+          );
+        }
       } catch (error) {
         setPendingTabRestoreNavigation((current) =>
           current?.requestId === requestId ? null : current
@@ -3568,7 +3599,9 @@ const SessionDetail = ({
       closedConversations,
       isWorkspaceArchived,
       restoreSession,
+      revealRightSidebar,
       router,
+      selectSidePanelTab,
       sessionId,
       setSessionTabClosed,
       t,
@@ -3735,9 +3768,9 @@ const SessionDetail = ({
   } | null>(null);
 
   const handleRequestDeleteCurrentSession = useCallback(() => {
-    if (!activeSession) return;
+    if (!activeSession || !canDeleteCurrentSession) return;
     setDeleteConfirmOpen(true);
-  }, [activeSession]);
+  }, [activeSession, canDeleteCurrentSession]);
 
   const handleConfirmDeleteCurrentSession = useCallback(async () => {
     if (!activeSession) return;
@@ -3749,7 +3782,7 @@ const SessionDetail = ({
       await deleteArchivedSession(sessionToDelete);
     } catch (error) {
       console.error('Failed to permanently delete session', error);
-      toast.error(t('archive.deleteFailed'));
+      toast.error(isSessionDeleteDeniedError(error) ? error.message : t('archive.deleteFailed'));
       return;
     }
     if (wsId) {
@@ -5370,6 +5403,9 @@ const SessionDetail = ({
     if (!isRootTarget && !isChildTarget) return;
     if (sideTarget) {
       clearPendingSessionLink(null);
+      if (isSessionTabClosed(sideTarget, isWorkspaceArchived)) {
+        void setSessionTabClosed(sideTarget.id, false);
+      }
       selectSidePanelTab(getSideSessionPanelTabId(sideTarget.id));
       revealRightSidebar();
       return;
@@ -6373,7 +6409,14 @@ const SessionDetail = ({
         if (!termination?.success) {
           throw new Error(termination?.error ?? 'Side session termination failed');
         }
-        await deleteSessions([sideSessionId]);
+        const sideEntry = await runtime.repo.getDocMeta(getSessionRoomId(sideSessionId));
+        if (isLoroRepoDocDeleted(sideEntry)) throw new Error('Session was deleted');
+        const sideMeta = (sideEntry?.meta as SessionMeta | undefined) ?? sideSession;
+        await closePersistedSessionTab(sideMeta, {
+          canDelete: canDeleteSession(sideMeta, activeSession),
+          deleteSession: () => deleteSessions([sideSessionId]),
+          markClosed: () => setSessionTabClosed(sideSessionId, true),
+        });
         const sideTabId = getSideSessionPanelTabId(sideSessionId);
         clearDetachedDrillStack(sideTabId);
         if (detachedPanels.detachedTabIds.has(sideTabId)) {
@@ -6402,7 +6445,9 @@ const SessionDetail = ({
       }
     },
     [
+      activeSession,
       activeSideSessionId,
+      canDeleteSession,
       clearDetachedDrillStack,
       closingSideSessionIds,
       deleteSessions,
@@ -6411,6 +6456,7 @@ const SessionDetail = ({
       forkController.isOptimisticFork,
       runtime,
       selectSidePanelTab,
+      setSessionTabClosed,
       sidePanelTabIds,
       t,
       visibleSideSessions,
@@ -7233,7 +7279,7 @@ const SessionDetail = ({
       actions: {
         onArchiveSession: handleArchiveCurrentSession,
         onRestoreSession: handleRestoreCurrentSession,
-        onDeleteSession: handleRequestDeleteCurrentSession,
+        onDeleteSession: canDeleteCurrentSession ? handleRequestDeleteCurrentSession : undefined,
         onOpenSearch: handleOpenSearch,
         onCopyConversationHistory: exportAllowed ? handleCopyConversationHistory : undefined,
         onForkAsText: activeDraftTab ? undefined : handleForkActiveTabAsText,
@@ -7400,11 +7446,11 @@ const SessionDetail = ({
             {activeSession?.repoFullName
               ? t(
                   'archive.deleteConfirm.description.codeSession',
-                  "This will delete the session and remove the session branch's worktree directory on your machine."
+                  "This conversation will disappear from all devices and cannot be restored, and the session branch's worktree directory on your machine will be removed. Images in it are not removed."
                 )
               : t(
                   'archive.deleteConfirm.description.chatSession',
-                  'This will permanently delete the chat session.'
+                  'This conversation will disappear from all devices and cannot be restored. Images in it are not removed.'
                 )}
           </Dialog.Description>
         </Dialog.Header>
@@ -7931,24 +7977,24 @@ const SessionDetail = ({
       }
     }
     if (activeSession?.isArchived) {
-      mobileMenuActions.push(
-        {
-          id: 'restore',
-          icon: <ArchiveRestore {...stylex.props(detailStyles.icon14)} />,
-          label: t('archive.restore', 'Restore session'),
-          onClick: () => {
-            void handleRestoreCurrentSession();
-          },
-          separatorBefore: true,
+      mobileMenuActions.push({
+        id: 'restore',
+        icon: <ArchiveRestore {...stylex.props(detailStyles.icon14)} />,
+        label: t('archive.restore', 'Restore session'),
+        onClick: () => {
+          void handleRestoreCurrentSession();
         },
-        {
+        separatorBefore: true,
+      });
+      if (canDeleteCurrentSession) {
+        mobileMenuActions.push({
           id: 'delete',
           icon: <Trash2 {...stylex.props(detailStyles.icon14)} />,
           label: t('archive.delete', 'Delete permanently'),
           onClick: () => handleRequestDeleteCurrentSession(),
           destructive: true,
-        }
-      );
+        });
+      }
     } else {
       mobileMenuActions.push({
         id: 'archive',

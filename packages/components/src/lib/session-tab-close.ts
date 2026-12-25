@@ -18,15 +18,20 @@ export function isUnusedSessionTab(meta: TabUsageMeta): boolean {
 }
 
 /**
- * Closes a persisted conversation tab. A tab nobody ever used is deleted,
- * because `isTabClosed` would leave an invisible durable doc; every other tab
+ * Closes a persisted conversation tab or side chat. A conversation nobody ever
+ * used is deleted when the caller may permanently delete it, because
+ * `isTabClosed` would leave an invisible durable doc; every other conversation
  * only changes its shared visibility.
  */
 export async function closePersistedSessionTab(
   meta: TabUsageMeta | undefined,
-  actions: { deleteSession: () => Promise<unknown>; markClosed: () => Promise<unknown> }
+  actions: {
+    canDelete?: boolean;
+    deleteSession: () => Promise<unknown>;
+    markClosed: () => Promise<unknown>;
+  }
 ): Promise<'deleted' | 'closed'> {
-  if (meta && isUnusedSessionTab(meta)) {
+  if (meta && isUnusedSessionTab(meta) && actions.canDelete !== false) {
     await actions.deleteSession();
     return 'deleted';
   }

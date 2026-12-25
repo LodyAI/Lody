@@ -144,12 +144,14 @@ synchronous merge endpoint. Local PR summary access still opens GitHub externall
   support; keep it visible but disabled when that conversation's machine is explicitly offline. That
   offline rule lives ONLY in `getSideChatLauncherState` — the shared fork entry point stays
   offline-clickable.
-  Right-panel selection, collapse, route changes, and component cleanup must never delete it. Only explicit
-  tab close (× or the native close action) terminates the ACP runtime and then permanently deletes the Session doc; if either
-  step fails, keep the tab so the user can retry. This doc cleanup supplies the exact side Session id
-  and does not wait for the global metadata cache. Parent-session permanent deletion instead
-  discovers direct `parentSessionId` children and requires the complete metadata cache before it
-  selects that destructive set.
+  Right-panel selection, collapse, route changes, and component cleanup must never delete it. Explicit
+  tab close (× or the native close action) terminates the ACP runtime and then marks the Side Chat closed
+  via `closePersistedSessionTab` (`isTabClosed: true`), hiding it from the side panel across devices while
+  keeping its content and surfacing it in the Closed conversations list to reopen into the right panel.
+  If termination or closing fails, keep the tab so the user can retry. An unused Side Chat follows the same
+  rule as unused tabs (deleted only if never used and the caller may permanently delete it). Parent-session
+  permanent deletion instead discovers direct `parentSessionId` children and requires the complete metadata
+  cache before it selects that destructive set.
   Native fork handoff keeps the source conversation active after RPC acknowledgement while the
   new child tab mounts and syncs in the background; activate it only after its real chat surface
   reports durable history ready, so the user never sees the target's transient empty state.

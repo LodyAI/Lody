@@ -393,6 +393,9 @@ describe('useSessionActions', () => {
     options: {
       workspaceId?: WorkspaceId | null;
       workspaceSlug?: string | null;
+      accountId?: string;
+      workspaceRole?: string;
+      platformKind?: 'cloud' | 'local';
       docMetaCacheReady?: boolean;
       sessionMetaCache?: Record<string, SessionMeta>;
       store?: ReturnType<typeof createStore>;
@@ -402,7 +405,7 @@ describe('useSessionActions', () => {
     } = {}
   ): Promise<SessionActions> => {
     const jotaiStore = options.store ?? createStore();
-    const accountId = runtime.accountId ?? 'synthetic-session-account';
+    const accountId = options.accountId ?? runtime.accountId ?? 'synthetic-session-account';
     if (
       !visibilityIndexOverride.current &&
       runtime.contentMode !== 'e2ee' &&
@@ -484,8 +487,28 @@ describe('useSessionActions', () => {
       },
     });
 
+    const workspaceId = options.workspaceId ?? ('workspace-1' as WorkspaceId);
     const platform: PlatformProvider = {
       ...testPlatform,
+      kind: options.platformKind ?? testPlatform.kind,
+      workspaces:
+        options.workspaceRole !== undefined
+          ? {
+              ...testPlatform.workspaces,
+              state: createStaticStore({
+                status: 'ready',
+                activeWorkspaceId: workspaceId,
+                workspaces: [
+                  {
+                    id: workspaceId,
+                    name: 'Test Workspace',
+                    slug: 'test-workspace',
+                    role: options.workspaceRole,
+                  },
+                ],
+              }),
+            }
+          : testPlatform.workspaces,
       sessionAccess: options.sessionAccess,
       identity: {
         ...testPlatform.identity,
@@ -972,6 +995,151 @@ describe('useSessionActions', () => {
       });
       for (const meta of [own, foreign])
         expect((await repo.getDocMeta(getSessionRoomId(meta.id)))?.meta).toEqual(meta);
+    } finally {
+      await repo.destroy();
+    }
+  });
+
+  it('restricts permanent deletion to conversation owner, workspace owner, and workspace admin while keeping archive open to machine editors', async () => {
+    const repo = await LoroRepo.create({});
+    const sharedMachine = 'shared-machine' as MachineId;
+    const ownerSession = {
+      id: 'perm-owner' as SessionId,
+      machineId: sharedMachine,
+      userId: 'member-1',
+      isArchived: true,
+      title: 'Member own',
+      createdAt: '2026-08-24T00:00:00.000Z',
+    } as SessionMeta;
+    const colleagueSession = {
+      id: 'perm-colleague' as SessionId,
+      machineId: sharedMachine,
+      userId: 'member-2',
+      isArchived: true,
+      title: 'Colleague',
+      createdAt: '2026-08-24T00:01:00.000Z',
+    } as SessionMeta;
+    const colleagueSideChat = {
+      id: 'perm-colleague-side' as SessionId,
+      machineId: sharedMachine,
+      parentSessionId: colleagueSession.id,
+      childSessionPlacement: 'side-panel',
+      userId: 'member-1',
+      isArchived: true,
+      title: 'Side chat created by member-1 inside member-2 session',
+      createdAt: '2026-08-24T00:02:00.000Z',
+    } as SessionMeta;
+    const unownedSession = {
+      id: 'perm-unowned' as SessionId,
+      machineId: sharedMachine,
+      isArchived: true,
+      title: 'No recorded owner',
+      createdAt: '2026-08-24T00:03:00.000Z',
+    } as SessionMeta;
+    for (const meta of [ownerSession, colleagueSession, colleagueSideChat, unownedSession]) {
+      await repo.upsertDocMeta(getSessionRoomId(meta.id), meta);
+    }
+    visibilityIndexOverride.current = {
+      machines: new Map([[sharedMachine, { id: sharedMachine, sharedWithTeam: true }]]),
+      accessByMachineId: new Map([
+        [sharedMachine, { ownerUserId: 'member-2', sharedWithTeam: true }],
+      ]),
+      isLoading: false,
+    };
+    const runtime = createRuntime({ repo, writer: createDirectWorkspaceWriter({ repo } as never) });
+    Object.assign(runtime, { accountId: 'member-1' });
+    try {
+      // Member with shared machine access can restore/archive colleague session, but CANNOT permanently delete it, its side chat, or an unowned session.
+      const memberActions = await renderActions(runtime, {
+        accountId: 'member-1',
+        workspaceRole: 'member',
+      });
+      await expect(memberActions.deleteArchivedSession(colleagueSession.id)).rejects.toMatchObject({
+        code: 'session_delete_denied',
+      });
+      await expect(memberActions.deleteSessions([colleagueSideChat.id])).rejects.toMatchObject({
+        code: 'session_delete_denied',
+      });
+      await expect(memberActions.deleteArchivedSession(unownedSession.id)).rejects.toMatchObject({
+        code: 'session_delete_denied',
+      });
+      // Mixed bulk selection refuses without deleting the owned session either.
+      await expect(
+        memberActions.deleteArchivedSessions([ownerSession.id, colleagueSession.id])
+      ).rejects.toMatchObject({
+        code: 'session_delete_denied',
+      });
+      expect(isLoroRepoDocDeleted(await repo.getDocMeta(getSessionRoomId(ownerSession.id)))).toBe(
+        false
+      );
+      expect(
+        isLoroRepoDocDeleted(await repo.getDocMeta(getSessionRoomId(colleagueSession.id)))
+      ).toBe(false);
+
+      // Member CAN still restore colleague's session (not tightened).
+      await memberActions.restoreSession(colleagueSession.id);
+      expect(
+        (await repo.getDocMeta(getSessionRoomId(colleagueSession.id)))?.meta?.isArchived
+      ).toBe(false);
+      await memberActions.archiveSession(colleagueSession.id);
+      expect(
+        (await repo.getDocMeta(getSessionRoomId(colleagueSession.id)))?.meta?.isArchived
+      ).toBe(true);
+
+      // Member CAN permanently delete their own conversation (and contained child tab even if child has another userId).
+      const ownChild = {
+        id: 'perm-owner-tab' as SessionId,
+        machineId: sharedMachine,
+        parentSessionId: ownerSession.id,
+        userId: 'member-2',
+        isArchived: true,
+        title: 'Tab by colleague in own main session',
+        createdAt: '2026-08-24T00:04:00.000Z',
+      } as SessionMeta;
+      await repo.upsertDocMeta(getSessionRoomId(ownChild.id), ownChild);
+      await memberActions.deleteArchivedSession(ownerSession.id);
+      expect(isLoroRepoDocDeleted(await repo.getDocMeta(getSessionRoomId(ownerSession.id)))).toBe(
+        true
+      );
+      expect(isLoroRepoDocDeleted(await repo.getDocMeta(getSessionRoomId(ownChild.id)))).toBe(true);
+
+      // Workspace admin CAN permanently delete colleague's session (with side chat) and unowned session.
+      const adminActions = await renderActions(runtime, {
+        accountId: 'member-1',
+        workspaceRole: 'admin',
+      });
+      await adminActions.deleteArchivedSessions([colleagueSession.id, unownedSession.id]);
+      expect(
+        isLoroRepoDocDeleted(await repo.getDocMeta(getSessionRoomId(colleagueSession.id)))
+      ).toBe(true);
+      expect(
+        isLoroRepoDocDeleted(await repo.getDocMeta(getSessionRoomId(colleagueSideChat.id)))
+      ).toBe(true);
+      expect(isLoroRepoDocDeleted(await repo.getDocMeta(getSessionRoomId(unownedSession.id)))).toBe(
+        true
+      );
+    } finally {
+      await repo.destroy();
+    }
+  });
+
+  it('keeps permanent deletion working in local-only workspaces even without a recorded owner', async () => {
+    const repo = await LoroRepo.create({});
+    const localSession = {
+      id: 'local-unowned' as SessionId,
+      machineId: 'local-machine' as MachineId,
+      isArchived: true,
+      title: 'Local only',
+      createdAt: '2026-08-24T00:00:00.000Z',
+    } as SessionMeta;
+    await repo.upsertDocMeta(getSessionRoomId(localSession.id), localSession);
+    const runtime = createRuntime({ repo, writer: createDirectWorkspaceWriter({ repo } as never) });
+    try {
+      const localActions = await renderActions(runtime, { platformKind: 'local' });
+      await localActions.deleteArchivedSession(localSession.id);
+      expect(isLoroRepoDocDeleted(await repo.getDocMeta(getSessionRoomId(localSession.id)))).toBe(
+        true
+      );
     } finally {
       await repo.destroy();
     }

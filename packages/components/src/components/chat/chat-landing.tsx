@@ -163,6 +163,10 @@ import {
   SessionCreateBillingError,
   useSessionActions,
 } from '@/hooks/use-session-actions';
+import {
+  isSessionDeleteDeniedError,
+  useCanPermanentlyDeleteSession,
+} from '@/hooks/use-session-delete-guard';
 import { useChatLandingDefaults } from '@/hooks/use-chat-landing-defaults';
 import { useGitHubRepoBranches } from '@/hooks/use-github-repo-branches';
 import {
@@ -1417,10 +1421,11 @@ function WorkspaceChatLanding({
     setSessionPinned,
     archiveSession,
     restoreSession,
-    deleteArchivedSession,
+    deleteArchivedSessions,
     runStatusViewCommand,
     setSessionParentConversation,
   } = useSessionActions();
+  const canDeleteSession = useCanPermanentlyDeleteSession();
   const openMobileDrawer = useSetAtom(setMobileDrawerOpenAtom);
   const setBugReportDialogOpen = useSetAtom(bugReportDialogOpenAtom);
   // Hidden sidebar and no pinned Today in front: this page owns the window's left edge.
@@ -6884,6 +6889,7 @@ function WorkspaceChatLanding({
           orderKey: session.orderKey ?? null,
           ...mobileStatusFieldsOf(session),
           readOnly: activeReadOnlyIds.has(session.id) || archivedReadOnlyIds.has(session.id),
+          canPermanentDelete: canDeleteSession(session),
           machineId: session.machineId,
           /* Provenance for the list's opened-by tree. TWO fields, never
              merged: the precise opener drives navigation, the row id drives
@@ -7597,13 +7603,13 @@ function WorkspaceChatLanding({
   const handleMobileChatPermanentDelete = useCallback(
     async (chatIds: string[]) => {
       try {
-        await Promise.all(chatIds.map((id) => deleteArchivedSession(id as SessionId)));
+        await deleteArchivedSessions(chatIds as SessionId[]);
       } catch (error) {
         console.error('Failed to permanently delete session', error);
-        toast.error(t('archive.deleteFailed'));
+        toast.error(isSessionDeleteDeniedError(error) ? error.message : t('archive.deleteFailed'));
       }
     },
-    [deleteArchivedSession, t]
+    [deleteArchivedSessions, t]
   );
   /* --- Mobile project detail screen ------------------------------------
      The page is just a focused single-purpose conversation list now —
@@ -7875,6 +7881,7 @@ function WorkspaceChatLanding({
           orderKey: session.orderKey ?? null,
           ...mobileStatusFieldsOf(session),
           readOnly: activeReadOnlyIds.has(session.id) || archivedReadOnlyIds.has(session.id),
+          canPermanentDelete: canDeleteSession(session),
           machineId: session.machineId,
           /* See the home Chat-tab builder: precise opener for navigation, row
              id for nesting. An opener outside this project simply leaves the

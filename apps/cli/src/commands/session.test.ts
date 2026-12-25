@@ -1381,6 +1381,95 @@ describe('session command helpers', () => {
     }
   });
 
+  it('refuses permanent deletion inside an agent session and enforces owner/admin permissions in CLI delete', async () => {
+    const { assertCliSessionDeleteAllowed } = await import('./session');
+    const root = createSessionMeta({ isArchived: true, userId: 'owner-user' });
+    const unowned = createSessionMeta({
+      id: 'unowned-root' as SessionId,
+      isArchived: true,
+      userId: undefined,
+    });
+    const child = createSessionMeta({
+      id: 'child-tab' as SessionId,
+      parentSessionId: root.id,
+      userId: 'other-member',
+      isArchived: true,
+    });
+
+    // Refused inside an agent session even for workspace owner.
+    expect(() =>
+      assertCliSessionDeleteAllowed({
+        session: root,
+        parentSession: undefined,
+        currentUserId: 'owner-user',
+        workspaceRole: 'owner',
+        env: { LODY_SESSION_ID: 'agent-session-1' },
+      })
+    ).toThrow(/archive/i);
+
+    // Conversation owner allowed (including child tab/side chat of their root).
+    expect(() =>
+      assertCliSessionDeleteAllowed({
+        session: root,
+        parentSession: undefined,
+        currentUserId: 'owner-user',
+        workspaceRole: 'member',
+        env: {},
+      })
+    ).not.toThrow();
+    expect(() =>
+      assertCliSessionDeleteAllowed({
+        session: child,
+        parentSession: root,
+        currentUserId: 'owner-user',
+        workspaceRole: 'member',
+        env: {},
+      })
+    ).not.toThrow();
+
+    // Workspace owner & admin allowed for any session including unowned.
+    for (const role of ['owner', 'admin'] as const) {
+      expect(() =>
+        assertCliSessionDeleteAllowed({
+          session: unowned,
+          parentSession: undefined,
+          currentUserId: 'other-member',
+          workspaceRole: role,
+          env: {},
+        })
+      ).not.toThrow();
+    }
+
+    // Member denied on colleague's session, colleague's child (even if member created child), and unowned session.
+    expect(() =>
+      assertCliSessionDeleteAllowed({
+        session: root,
+        parentSession: undefined,
+        currentUserId: 'other-member',
+        workspaceRole: 'member',
+        env: {},
+      })
+    ).toThrow(/owner|admin/i);
+    expect(() =>
+      assertCliSessionDeleteAllowed({
+        session: child,
+        parentSession: root,
+        currentUserId: 'other-member',
+        workspaceRole: 'member',
+        env: {},
+      })
+    ).toThrow(/owner|admin/i);
+    expect(() =>
+      assertCliSessionDeleteAllowed({
+        session: unowned,
+        parentSession: undefined,
+        currentUserId: 'other-member',
+        workspaceRole: 'member',
+        env: {},
+      })
+    ).toThrow(/owner|admin/i);
+  });
+
   it('filters local project candidates to authorized project ids before selection', () => {
     const authorizedProject = {
       id: 'authorized-project',
