@@ -885,7 +885,10 @@ export async function createWorkspaceRuntime(deps: RuntimeDeps): Promise<Workspa
     transportEffects.streamAttached();
   };
   // Removal stays best-effort for its callers; only a confirmed removal ends the count.
-  const removeCloudTransport = () => {
+  const removeCloudTransport = (expected?: typeof cloudStreamsTransport) => {
+    if (expected === undefined || cloudStreamsTransport === expected) {
+      cloudStreamsTransport = null;
+    }
     durableStreamsBaseUrl = null;
     return repo.removeTransport('cloud', { close: true }).then(
       () => {
@@ -4714,7 +4717,6 @@ export async function createWorkspaceRuntime(deps: RuntimeDeps): Promise<Workspa
       webCloudAddsInFlight.add(options.generation);
       try {
         await repo.addTransport('cloud', transportAdapter, { ephemeral: true });
-        cloudStreamsTransport = transportAdapter;
         countCloudStream();
       } finally {
         webCloudAddsInFlight.delete(options.generation);
@@ -4725,6 +4727,7 @@ export async function createWorkspaceRuntime(deps: RuntimeDeps): Promise<Workspa
         // generation's transport of the same id.
         throw new SupersededAttachError();
       }
+      cloudStreamsTransport = transportAdapter;
     } catch (error) {
       if (error instanceof SupersededAttachError || options.generation !== webAttachGeneration) {
         // A superseded attach, succeeding or failing, never touches state: its
@@ -4850,6 +4853,7 @@ export async function createWorkspaceRuntime(deps: RuntimeDeps): Promise<Workspa
       if (!protectedContent) createMachineRpcJsonStreamClient(provider, streamsBaseUrl);
       else if (protectedDispatchAvailable && streamsWebSocketEnabled) warmEncryptedRpc();
       cloudAttachDroppedSuspectCheckpoint = false;
+      let dualCloudTransport: ReturnType<typeof createStreamsDurableTransport> | null = null;
       try {
         // addTransport joins routed rooms but does not await their catch-up
         // (per-room first sync stays observable on each cloud binding).
@@ -4857,7 +4861,7 @@ export async function createWorkspaceRuntime(deps: RuntimeDeps): Promise<Workspa
           await dropSuspectMetaCheckpointBeforeAttach(streamsBaseUrl);
           cloudAttachDroppedSuspectCheckpoint = true;
         }
-        const dualCloudTransport = createStreamsDurableTransport(provider, streamsBaseUrl);
+        dualCloudTransport = createStreamsDurableTransport(provider, streamsBaseUrl);
         await repo.addTransport('cloud', dualCloudTransport, {
           ephemeral: true,
           forwardingPolicy: {
@@ -4866,12 +4870,12 @@ export async function createWorkspaceRuntime(deps: RuntimeDeps): Promise<Workspa
             },
           },
         });
-        cloudStreamsTransport = dualCloudTransport;
         countCloudStream();
         if (disposePromise || !authToken || !transportAttached) {
-          await removeCloudTransport();
+          await removeCloudTransport(dualCloudTransport);
           return;
         }
+        cloudStreamsTransport = dualCloudTransport;
         attachCloudMetaHealthTracker();
         cloudTransportAttached = true;
         notifyConnectionStateInputsChanged();
@@ -4887,7 +4891,7 @@ export async function createWorkspaceRuntime(deps: RuntimeDeps): Promise<Workspa
           machineMonitorTransport.stop(),
           promptSuggestions.stop(),
         ]);
-        await removeCloudTransport();
+        await removeCloudTransport(dualCloudTransport ?? undefined);
         throw error;
       }
     })();

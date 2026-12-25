@@ -1,9 +1,12 @@
 import { describe, expect, it } from 'vitest';
 import {
+  buildSessionGcDeleteRequest,
   createSessionStreamGcRunner,
   getSessionGcCleanedKey,
   SESSION_GC_ENABLED_AT_KEY,
   SESSION_GC_STREAM_KINDS,
+  SessionStreamGcSafetyError,
+  validateSessionGcLocalStreamId,
   type SessionGcClock,
   type SessionGcEntryInfo,
   type SessionGcScanRow,
@@ -529,5 +532,442 @@ describe('session-stream-gc seeded model & regression invariants', () => {
     expect(headCalls).toBe(0);
     expect(deleteCalls).toBe(0);
     expect(world.streams.has('s:just-deleted')).toBe(true);
+  });
+
+  it('fresh 2,000 randomized multi-device chaos sequences (seeds 20001..22000) with liveness and re-delete', async () => {
+    for (let seed = 20_001; seed <= 22_000; seed += 1) {
+      const rng = mulberry32(seed);
+      const world = new MockCloudWorld();
+      world.cloudMeta.set(SESSION_GC_ENABLED_AT_KEY, { v: 1, at: BASE_TIME }, BASE_TIME);
+
+      const numSessions = randInt(rng, 1, 5);
+      const sessionIds = Array.from({ length: numSessions }, (_, i) => `s${seed}_${i}`);
+      for (const sid of sessionIds) {
+        world.createSession(sid, rng);
+        if (rng() < 0.7) world.deleteSession(sid);
+      }
+
+      const numDevices = randInt(rng, 2, 4);
+      const replicas = Array.from({ length: numDevices }, (_, i) => new InMemoryFlockReplica(`dev_${i}`));
+      for (const r of replicas) {
+        r.set(SESSION_GC_ENABLED_AT_KEY, { v: 1, at: BASE_TIME }, BASE_TIME);
+      }
+      const devices = replicas.map((r, i) => ({
+        id: r.peerId,
+        enabled: i === 0 ? true : rng() < 0.7,
+        encrypted: i === 0 ? false : rng() < 0.25,
+        role: i === 0 ? 'owner' : pick(rng, ['owner', 'admin', 'member', null] as const),
+        synced: i === 0 ? true : rng() < 0.75,
+        freshSyncOk: i === 0 ? true : rng() < 0.8,
+        clockSkewMs: i === 0 ? 0 : randInt(rng, -5 * DAY_MS, 10 * DAY_MS),
+      }));
+
+      world.nowMs = BASE_TIME + (rng() < 0.8 ? 8 * DAY_MS : 2 * DAY_MS);
+      const violations: string[] = [];
+
+      for (let step = 0; step < 4; step += 1) {
+        const idx = randInt(rng, 0, numDevices - 1);
+        const dev = devices[idx]!;
+        const replica = replicas[idx]!;
+        if (dev.synced && rng() < 0.6) replica.mergeFrom(world.cloudMeta);
+        const abortController = new AbortController();
+
+        const runner = createSessionStreamGcRunner({
+          workspaceId: world.workspaceId,
+          convexSiteUrl: 'https://convex.model.test',
+          meta: {
+            isCloudMetaSynced: () => dev.synced,
+            syncCloudMeta: async () => {
+              if (!dev.freshSyncOk) return false;
+              replica.mergeFrom(world.cloudMeta);
+              return true;
+            },
+            scan: ({ prefix }) => replica.scanPrefix(prefix),
+            getEntry: (key) => replica.getEntry(key),
+            set: (key, value, nowMs) => {
+              if (key[0] === 'gc' && key[1] === 'cleaned' && typeof key[2] === 'string') {
+                if (world.hasAnyStream(key[2])) {
+                  violations.push(`seed=${seed} cleaned ${key[2]} while stream exists`);
+                }
+              }
+              replica.set(key, value, nowMs ?? world.nowMs);
+              if (dev.synced) world.cloudMeta.mergeFrom(replica);
+            },
+            commit: () => {
+              if (dev.synced) world.cloudMeta.mergeFrom(replica);
+            },
+          },
+          isEnabled: () => dev.enabled,
+          isEncryptedWorkspace: () => dev.encrypted,
+          getWorkspaceRole: () => dev.role,
+          getBearerCredential: () => 'bearer',
+          now: () => world.nowMs + dev.clockSkewMs,
+          random: () => rng(),
+          sleep: async () => {
+            if (rng() < 0.05) abortController.abort(new Error('crash'));
+            if (rng() < 0.15) {
+              const sid = pick(rng, sessionIds);
+              const cur = world.cloudMeta.getEntry(['e', `session-${sid}`]);
+              if (cur?.data === false) world.restoreSession(sid);
+              else world.deleteSession(sid);
+            }
+          },
+          fetchImpl: async (input, init) => {
+            const method = (init?.method ?? 'GET').toUpperCase();
+            if (input.endsWith('/api/loro-streams/stream-gc-token')) {
+              if (!dev.enabled || dev.encrypted || (dev.role !== 'owner' && dev.role !== 'admin') || !dev.synced || !dev.freshSyncOk) {
+                violations.push(`seed=${seed} gated device ${dev.id} requested token`);
+              }
+              if (rng() < 0.05) return new Response(JSON.stringify({ error: 'stream_gc_not_enabled' }), { status: 503 });
+              if (rng() < 0.05) return new Response('err', { status: 500 });
+              world.tokenSeq += 1;
+              return new Response(
+                JSON.stringify({
+                  token: makeModelJwt(Math.floor(world.nowMs / 1000), world.tokenSeq),
+                  expiresIn: 300,
+                  gatewayBaseUrl: 'https://streams.model.test',
+                }),
+                { status: 200 }
+              );
+            }
+            if (method === 'HEAD') {
+              if (rng() < 0.05) return new Response(null, { status: 502 });
+              const full = decodeURIComponent(input.split('/').pop()!);
+              const local = full.slice(`${world.workspaceId}:`.length);
+              const s = world.streams.get(local);
+              if (!s) return new Response(null, { status: 404 });
+              return new Response(null, { status: 200, headers: { 'Stream-Next-Offset': formatOffset(s.offset) } });
+            }
+            if (method === 'POST' && input.includes('/streams/delete')) {
+              if (rng() < 0.08) return new Response('expired', { status: 401 });
+              const body = JSON.parse(String(init?.body)) as {
+                items: Array<{ localStreamId: string; expectedNextOffset: string }>;
+              };
+              const deleted: string[] = [];
+              const conflicts: Array<{ localStreamId: string }> = [];
+              const notFound: string[] = [];
+              for (const item of body.items) {
+                const sid = item.localStreamId.split(':')[1]!;
+                const localMark = replica.getEntry(['e', `session-${sid}`]);
+                if (localMark?.data !== false) {
+                  violations.push(`seed=${seed} deleted non-deleted ${sid}`);
+                }
+                const s = world.streams.get(item.localStreamId);
+                if (!s) notFound.push(item.localStreamId);
+                else if (rng() < 0.1 || formatOffset(s.offset) !== item.expectedNextOffset) {
+                  conflicts.push({ localStreamId: item.localStreamId });
+                } else {
+                  world.streams.delete(item.localStreamId);
+                  deleted.push(item.localStreamId);
+                }
+              }
+              if (rng() < 0.08) throw new Error('lost response');
+              const respDel = rng() < 0.08 && deleted.length > 0 ? deleted.slice(0, -1) : deleted;
+              return new Response(
+                JSON.stringify({ deleted: respDel, conflicts, notFound, freedBytes: respDel.length * 10 }),
+                { status: 200 }
+              );
+            }
+            throw new Error(`Unexpected ${method} ${input}`);
+          },
+        });
+        await runner.runOnce(abortController.signal);
+      }
+
+      // Heal & verify liveness (including restored-and-re-deleted sessions)
+      world.nowMs += 10 * DAY_MS;
+      for (const r of replicas) world.cloudMeta.mergeFrom(r);
+      replicas[0]!.mergeFrom(world.cloudMeta);
+      const healRunner = createSessionStreamGcRunner({
+        workspaceId: world.workspaceId,
+        convexSiteUrl: 'https://convex.model.test',
+        meta: {
+          isCloudMetaSynced: () => true,
+          syncCloudMeta: async () => {
+            replicas[0]!.mergeFrom(world.cloudMeta);
+            return true;
+          },
+          scan: ({ prefix }) => replicas[0]!.scanPrefix(prefix),
+          getEntry: (key) => replicas[0]!.getEntry(key),
+          set: (key, value, nowMs) => {
+            replicas[0]!.set(key, value, nowMs ?? world.nowMs);
+            world.cloudMeta.mergeFrom(replicas[0]!);
+          },
+          commit: () => world.cloudMeta.mergeFrom(replicas[0]!),
+        },
+        isEnabled: () => true,
+        isEncryptedWorkspace: () => false,
+        getWorkspaceRole: () => 'owner',
+        getBearerCredential: () => 'bearer',
+        now: () => world.nowMs,
+        random: () => rng(),
+        sleep: async () => {},
+        fetchImpl: async (input, init) => {
+          const method = (init?.method ?? 'GET').toUpperCase();
+          if (input.endsWith('/api/loro-streams/stream-gc-token')) {
+            world.tokenSeq += 1;
+            return new Response(
+              JSON.stringify({
+                token: makeModelJwt(Math.floor(world.nowMs / 1000), world.tokenSeq),
+                expiresIn: 300,
+                gatewayBaseUrl: 'https://streams.model.test',
+              }),
+              { status: 200 }
+            );
+          }
+          if (method === 'HEAD') {
+            const full = decodeURIComponent(input.split('/').pop()!);
+            const local = full.slice(`${world.workspaceId}:`.length);
+            const s = world.streams.get(local);
+            if (!s) return new Response(null, { status: 404 });
+            return new Response(null, { status: 200, headers: { 'Stream-Next-Offset': formatOffset(s.offset) } });
+          }
+          if (method === 'POST' && input.includes('/streams/delete')) {
+            const body = JSON.parse(String(init?.body)) as { items: Array<{ localStreamId: string }> };
+            const deleted: string[] = [];
+            for (const item of body.items) {
+              world.streams.delete(item.localStreamId);
+              deleted.push(item.localStreamId);
+            }
+            return new Response(JSON.stringify({ deleted, conflicts: [], notFound: [] }), { status: 200 });
+          }
+          throw new Error(`Unexpected ${method} ${input}`);
+        },
+      });
+      await healRunner.runOnce();
+
+      if (violations.length > 0) throw new Error(`seed=${seed} violations:\n${violations.join('\n')}`);
+      for (const sid of sessionIds) {
+        if (world.cloudMeta.getEntry(['e', `session-${sid}`])?.data === false) {
+          expect(world.cloudMeta.getEntry(getSessionGcCleanedKey(sid)), `seed=${seed} ${sid}`).toBeDefined();
+          expect(world.hasAnyStream(sid), `seed=${seed} ${sid} stream left`).toBe(false);
+        }
+      }
+    }
+  });
+
+  it('fresh 1,000 gated-device seeds (30001..31000) enforce zero HTTP and zero writes across all gates', async () => {
+    for (let seed = 30_001; seed <= 31_000; seed += 1) {
+      const rng = mulberry32(seed);
+      const world = new MockCloudWorld();
+      world.cloudMeta.set(SESSION_GC_ENABLED_AT_KEY, { v: 1, at: BASE_TIME }, BASE_TIME);
+      world.createSession('gated-1', rng);
+      world.deleteSession('gated-1');
+      world.nowMs = BASE_TIME + 10 * DAY_MS;
+
+      const replica = new InMemoryFlockReplica('dev_g');
+      replica.mergeFrom(world.cloudMeta);
+      const gate = randInt(rng, 0, 4);
+      let httpCount = 0;
+      let writeCount = 0;
+
+      const runner = createSessionStreamGcRunner({
+        workspaceId: world.workspaceId,
+        convexSiteUrl: 'https://convex.model.test',
+        meta: {
+          isCloudMetaSynced: () => gate !== 3,
+          syncCloudMeta: async () => gate !== 4,
+          scan: ({ prefix }) => replica.scanPrefix(prefix),
+          getEntry: (key) => replica.getEntry(key),
+          set: () => {
+            writeCount += 1;
+          },
+        },
+        isEnabled: () => gate !== 0,
+        isEncryptedWorkspace: () => gate === 1,
+        getWorkspaceRole: () => (gate === 2 ? pick(rng, ['member', 'guest', null]) : 'owner'),
+        getBearerCredential: () => 'bearer',
+        now: () => world.nowMs,
+        random: () => rng(),
+        sleep: async () => {},
+        fetchImpl: async () => {
+          httpCount += 1;
+          return new Response(null, { status: 500 });
+        },
+      });
+
+      await runner.runOnce();
+      expect(httpCount, `seed=${seed} gate=${gate}`).toBe(0);
+      expect(writeCount, `seed=${seed} gate=${gate}`).toBe(0);
+    }
+  });
+
+  it('mutation-killing guard suite: kills M1, M1b, M8, M9, M12 directly', async () => {
+    // Kills M8 & M9: invalid offset and non-conversation kind
+    expect(() => validateSessionGcLocalStreamId('ws_1', 'meta:abc')).toThrow(SessionStreamGcSafetyError);
+    expect(() =>
+      buildSessionGcDeleteRequest({
+        workspaceId: 'ws_1',
+        bucketId: 'lody',
+        gatewayBaseUrl: 'https://streams.model.test',
+        items: [{ localStreamId: 's:abc', expectedNextOffset: 'bad offset with space' }],
+      })
+    ).toThrow(SessionStreamGcSafetyError);
+
+    // Kills M1: restore during jitter wait must NOT fetch token or HEAD
+    const replica1 = new InMemoryFlockReplica('d1');
+    replica1.set(SESSION_GC_ENABLED_AT_KEY, { v: 1, at: BASE_TIME }, BASE_TIME);
+    replica1.set(['e', 'session-r1'], false, BASE_TIME + 1000);
+    let m1Http = 0;
+    const r1 = createSessionStreamGcRunner({
+      workspaceId: 'ws_m1',
+      convexSiteUrl: 'https://convex.model.test',
+      meta: {
+        isCloudMetaSynced: () => true,
+        syncCloudMeta: async () => true,
+        scan: ({ prefix }) => replica1.scanPrefix(prefix),
+        getEntry: (k) => replica1.getEntry(k),
+        set: (k, v, t) => {
+          replica1.set(k, v, t ?? BASE_TIME + 10 * DAY_MS);
+        },
+      },
+      isEnabled: () => true,
+      isEncryptedWorkspace: () => false,
+      getWorkspaceRole: () => 'owner',
+      getBearerCredential: () => 'bearer',
+      now: () => BASE_TIME + 10 * DAY_MS,
+      random: () => 0,
+      sleep: async () => {
+        replica1.set(['e', 'session-r1'], true, BASE_TIME + 2000);
+      },
+      fetchImpl: async () => {
+        m1Http += 1;
+        return new Response(null, { status: 500 });
+      },
+    });
+    const res1 = await r1.runOnce();
+    expect(res1.status).toBe('noop');
+    expect(m1Http).toBe(0);
+
+    // Kills M1b: scan must NOT pass live rows to getEntry
+    const replica1b = new InMemoryFlockReplica('d1b');
+    replica1b.set(SESSION_GC_ENABLED_AT_KEY, { v: 1, at: BASE_TIME }, BASE_TIME);
+    replica1b.set(['e', 'session-live-only'], true, BASE_TIME + 1000);
+    let liveEntryLookups = 0;
+    const r1b = createSessionStreamGcRunner({
+      workspaceId: 'ws_m1b',
+      convexSiteUrl: 'https://convex.model.test',
+      meta: {
+        isCloudMetaSynced: () => true,
+        syncCloudMeta: async () => true,
+        scan: ({ prefix }) => replica1b.scanPrefix(prefix),
+        getEntry: (k) => {
+          if (k[0] === 'e' && k[1] === 'session-live-only') liveEntryLookups += 1;
+          return replica1b.getEntry(k);
+        },
+        set: () => {},
+      },
+      isEnabled: () => true,
+      isEncryptedWorkspace: () => false,
+      getWorkspaceRole: () => 'owner',
+      getBearerCredential: () => 'bearer',
+      now: () => BASE_TIME + 10 * DAY_MS,
+      random: () => 0,
+      sleep: async () => {},
+    });
+    await r1b.runOnce();
+    expect(liveEntryLookups).toBe(0);
+
+    // Kills M12: restored and re-deleted session with newer markClock MUST be cleaned again
+    const replica12 = new InMemoryFlockReplica('d12');
+    replica12.set(SESSION_GC_ENABLED_AT_KEY, { v: 1, at: BASE_TIME }, BASE_TIME);
+    const oldClock = replica12.set(['e', 'session-re'], false, BASE_TIME + 1000);
+    replica12.set(getSessionGcCleanedKey('re'), { v: 1, markClock: oldClock, cleanedAt: BASE_TIME + 8 * DAY_MS }, BASE_TIME + 8 * DAY_MS);
+    replica12.set(['e', 'session-re'], true, BASE_TIME + 9 * DAY_MS);
+    replica12.set(['e', 'session-re'], false, BASE_TIME + 10 * DAY_MS);
+    let m12Deleted = false;
+    const r12 = createSessionStreamGcRunner({
+      workspaceId: 'ws_m12',
+      convexSiteUrl: 'https://convex.model.test',
+      meta: {
+        isCloudMetaSynced: () => true,
+        syncCloudMeta: async () => true,
+        scan: ({ prefix }) => replica12.scanPrefix(prefix),
+        getEntry: (k) => replica12.getEntry(k),
+        set: (k, v, t) => {
+          replica12.set(k, v, t ?? BASE_TIME + 20 * DAY_MS);
+        },
+      },
+      isEnabled: () => true,
+      isEncryptedWorkspace: () => false,
+      getWorkspaceRole: () => 'owner',
+      getBearerCredential: () => 'bearer',
+      now: () => BASE_TIME + 20 * DAY_MS,
+      random: () => 0,
+      sleep: async () => {},
+      fetchImpl: async (input, init) => {
+        const method = (init?.method ?? 'GET').toUpperCase();
+        if (input.endsWith('/api/loro-streams/stream-gc-token')) {
+          return new Response(
+            JSON.stringify({
+              token: makeModelJwt(Math.floor((BASE_TIME + 20 * DAY_MS) / 1000), 1),
+              expiresIn: 300,
+              gatewayBaseUrl: 'https://streams.model.test',
+            }),
+            { status: 200 }
+          );
+        }
+        if (method === 'HEAD') {
+          if (input.endsWith(encodeURIComponent('ws_m12:s:re'))) {
+            return new Response(null, { status: 200, headers: { 'Stream-Next-Offset': formatOffset(5) } });
+          }
+          return new Response(null, { status: 404 });
+        }
+        if (method === 'POST' && input.includes('/streams/delete')) {
+          m12Deleted = true;
+          return new Response(JSON.stringify({ deleted: ['s:re'], conflicts: [], notFound: [] }), { status: 200 });
+        }
+        throw new Error(`Unexpected ${method} ${input}`);
+      },
+    });
+    await r12.runOnce();
+    expect(m12Deleted).toBe(true);
+  });
+
+  it('proves fix: requestTimeoutMs and abort unblock a stalled response body after headers arrive', async () => {
+    const replica = new InMemoryFlockReplica('d_body');
+    replica.set(SESSION_GC_ENABLED_AT_KEY, { v: 1, at: BASE_TIME }, BASE_TIME);
+    replica.set(['e', 'session-hang'], false, BASE_TIME + 1000);
+
+    const abortController = new AbortController();
+    const runner = createSessionStreamGcRunner({
+      workspaceId: 'ws_hang',
+      convexSiteUrl: 'https://convex.model.test',
+      meta: {
+        isCloudMetaSynced: () => true,
+        syncCloudMeta: async () => true,
+        scan: ({ prefix }) => replica.scanPrefix(prefix),
+        getEntry: (k) => replica.getEntry(k),
+        set: () => {},
+      },
+      isEnabled: () => true,
+      isEncryptedWorkspace: () => false,
+      getWorkspaceRole: () => 'owner',
+      getBearerCredential: () => 'bearer',
+      now: () => BASE_TIME + 10 * DAY_MS,
+      random: () => 0,
+      sleep: async () => {},
+      requestTimeoutMs: 25,
+      fetchImpl: async () =>
+        // Headers arrive immediately (200 OK), but body never finishes reading
+        ({
+          ok: true,
+          status: 200,
+          headers: new Headers({ 'content-type': 'application/json' }),
+          json: () => new Promise(() => {}),
+        }) as unknown as Response,
+    });
+
+    const runPromise = runner.runOnce(abortController.signal);
+    const outcome = await Promise.race([
+      runPromise.then((res) => `settled:${res.status}`),
+      new Promise<string>((resolve) =>
+        setTimeout(() => {
+          abortController.abort(new Error('dispose'));
+          setTimeout(() => resolve('still_hanging_after_timeout_and_abort'), 30);
+        }, 60)
+      ),
+    ]);
+    expect(outcome).toBe('settled:error');
   });
 });
