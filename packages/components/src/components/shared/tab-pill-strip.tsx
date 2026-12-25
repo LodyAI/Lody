@@ -10,13 +10,14 @@ import { themeColors } from '../../style/theme-colors.stylex';
  * `sheen.raised` + `shadow.raised`), so it reads as brighter and lightly lifted
  * above recessed `trayBackground` inactive tabs in both light and dark modes
  * (never `--tab-active`/`--tab-inactive`, which collapse onto `--background` in
- * dark themes).
+ * dark themes). `borderWidth: 0` keeps `shadow.raised`'s top inset catchlight
+ * flush with the outer edge instead of pushing the padding-box inward by 1px.
  */
 export const tabPillStyles = stylex.create({
   active: {
     backgroundColor: colors.trayRaised,
     backgroundImage: sheen.raised,
-    borderColor: 'transparent',
+    borderWidth: 0,
     boxShadow: shadow.raised,
     color: themeColors.tabActiveForeground,
   },
@@ -29,7 +30,7 @@ export const tabPillStyles = stylex.create({
       },
     },
     backgroundImage: 'none',
-    borderColor: 'transparent',
+    borderWidth: 0,
     boxShadow: 'none',
     color: {
       default: themeColors.tabInactiveForeground,
@@ -59,9 +60,7 @@ const styles = stylex.create({
     alignItems: 'center',
     gap: space[1.5],
     borderRadius: 'var(--radius-md)',
-    borderWidth: '1px',
-    borderStyle: 'solid',
-    borderColor: 'transparent',
+    borderWidth: 0,
     paddingInline: space[3],
     fontSize: '0.9em',
     fontWeight: 500,
