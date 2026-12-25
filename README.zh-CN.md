@@ -57,8 +57,8 @@
 
 <p align="center">
   <sub>
-    深度内置 11 款 <a href="https://lody.ai/zh/docs/ai-providers/">AI Providers</a>、3 套 Claude 兼容预设（GLM、MiMo、MiniMax）与 <a href="https://agentclientprotocol.com/get-started/registry">ACP Registry</a>。<br />
-    支持接入所有兼容 <a href="https://lody.ai/zh/docs/acp-feature-support/">ACP</a> 协议的 Agent — 只要实现 ACP，也能直接接入你自己的 Harness。
+    内置 11 款 <a href="https://lody.ai/zh/docs/ai-providers/">AI Provider</a>、3 套 Claude 兼容预设（GLM、MiMo、MiniMax），开放 <a href="https://agentclientprotocol.com/get-started/registry">ACP Registry</a>。<br />
+    兼容 <a href="https://lody.ai/zh/docs/acp-feature-support/">ACP</a> 的 Agent 开箱即用——也可以实现 ACP 接入你自己的 Harness。
   </sub>
 </p>
 
@@ -92,9 +92,9 @@ irm https://api.lody.ai/install.ps1 | iex
 
 </details>
 
-## 看看实际效果
+## 实际效果
 
-### 按需共享会话
+### 共享实时会话
 
 在 **全部任务** 里直接看到队友头像与实时状态；每个会话可灵活控制可见范围——默认 **私密**，通过 **添加成员** 精准分享，设为 **团队只读** / **团队可编辑**，或点击 **发布到网页** 生成公开只读链接。[文档 →](https://lody.ai/zh/docs/team/)
 
@@ -122,7 +122,7 @@ irm https://api.lody.ai/install.ps1 | iex
   </a>
 </p>
 
-### 用 `@Role` 让一个 Agent 编排其他 Agent
+### 用 `@Role` 编排 Agent
 
 把机器、Agent、模型和指令打包成可复用的 [`@Role`](https://lody.ai/zh/docs/agent-roles/) 预设。一个协调者即可向不同 Agent 和操作系统（macOS、Linux、Windows）并行派发子会话，每个子会话在独立 Git 工作树里运行，完成后自动汇总。本地项目限同机，GitHub / GitLab 仓库支持跨机器。[编排指南 →](https://lody.ai/zh/blog/guides/how-to-orchestrate-any-coding-agent-in-lody/)
 
@@ -164,7 +164,7 @@ irm https://api.lody.ai/install.ps1 | iex
   </a>
 </p>
 
-### 对话旁查看远程文件、Diff 与终端
+### 文件、Diff、终端——不用切出去
 
 不用切出对话，直接在右侧浏览远程文件树、查看 Diff，并在内置终端里执行命令。[文档 →](https://lody.ai/zh/docs/diff-viewer/)
 
@@ -178,7 +178,7 @@ irm https://api.lody.ai/install.ps1 | iex
   </a>
 </p>
 
-### 对话旁预览网页与手机模拟器
+### 模拟器与网页预览
 
 在对话旁操作远端 **iOS 模拟器或 Android 模拟器**；也可以用内置浏览器 / [Lody Preview](https://lody.ai/zh/docs/preview/)（支持导入本地 Cookie）在远端网页上点选元素写批注给 Agent。[文档 →](https://lody.ai/zh/docs/preview/)
 
@@ -194,7 +194,7 @@ irm https://api.lody.ai/install.ps1 | iex
 
 ## 日常工作流
 
-### 状态视图梳理进行中的对话
+### 会话分组管理
 
 把对话拖进自定义分组归类，暂时不急的设为 **稍后**，收尾的一键 **标记为已完成** 移出 **进行中**。[文档 →](https://lody.ai/zh/docs/session/)
 
@@ -222,7 +222,7 @@ irm https://api.lody.ai/install.ps1 | iex
   </a>
 </p>
 
-### GenUI 原生交互控件
+### GenUI 原生控件
 
 Agent 可在桌面端和移动端原生渲染 [GenUI](https://lody.ai/zh/docs/genui/) 控件——滑块、表格、可视化组件——直接在对话里交互。[文档 →](https://lody.ai/zh/docs/genui/)
 
@@ -237,7 +237,7 @@ Agent 可在桌面端和移动端原生渲染 [GenUI](https://lody.ai/zh/docs/ge
   </a>
 </p>
 
-### 任意消息定时发送或循环执行
+### 定时发送与循环任务
 
 在输入框写好消息，直接设为[定时发送](https://lody.ai/zh/docs/scheduled-tasks/)，打开 **重复** 即可按计划循环运行。[文档 →](https://lody.ai/zh/docs/scheduled-tasks/)
 
@@ -251,7 +251,7 @@ Agent 可在桌面端和移动端原生渲染 [GenUI](https://lody.ai/zh/docs/ge
   </a>
 </p>
 
-### 每个 Agent 自带 Lody MCP
+### 内置 Lody MCP
 
 接入 Lody 的每一个 Agent 都会自动获得 **Lody 内置 MCP**，同时支持 15 个一键 OAuth [MCP 集成](https://lody.ai/zh/docs/mcp/)（Linear、Sentry、Notion、Supabase、Figma 或任意自定义 `stdio` / HTTP 服务器）并按单轮对话灵活开关：
 
@@ -271,7 +271,7 @@ Agent 可在桌面端和移动端原生渲染 [GenUI](https://lody.ai/zh/docs/ge
   </a>
 </p>
 
-## Lody CLI 与 Personal Agent
+## Lody CLI
 
 `lody` CLI 在后台运行 **Daemon** 把任意机器接入工作区，同时为 CI、脚本和 **Personal Agent**（GrokBot、Muse、Dot）提供调度、引导和监控 Lody 内 Coding Agent 的完整能力。[CLI 文档 →](https://lody.ai/zh/docs/cli/) · [Lody Skills →](https://lody.ai/zh/docs/lody-skills/)
 
