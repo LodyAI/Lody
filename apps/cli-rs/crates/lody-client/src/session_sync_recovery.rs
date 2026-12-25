@@ -1630,9 +1630,13 @@ impl SessionSyncHub {
         let mut guard = self.workspaces.lock();
         if let Some(existing) = guard.get(workspace_id).cloned() {
             drop(guard);
+            if let Some(ref cat) = catalog_coord {
+                cat.set_session_coordinator(Arc::downgrade(&existing));
+            }
             existing.replace_namespace(ns, catalog_coord, remote_configured);
             return existing;
         }
+        let cat_for_bind = catalog_coord.clone();
         let coord = WorkspaceSessionCoordinator::new(
             workspace_id.clone(),
             ns,
@@ -1645,6 +1649,9 @@ impl SessionSyncHub {
             catalog_coord,
             remote_configured,
         );
+        if let Some(cat) = cat_for_bind {
+            cat.set_session_coordinator(Arc::downgrade(&coord));
+        }
         guard.insert(workspace_id.clone(), Arc::clone(&coord));
         coord
     }
