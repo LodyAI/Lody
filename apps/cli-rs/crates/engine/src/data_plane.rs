@@ -1021,6 +1021,19 @@ impl DataPlaneSyncPort for LoroEngineHub {
         ))
     }
 
+    fn remote_room_receive_confirmed(
+        &self,
+        workspace_id: &WorkspaceId,
+        remote_id: &str,
+        room: &DataPlaneRoom,
+    ) -> bool {
+        self.engine().room_receive_confirmed(
+            &workspace_id.0,
+            remote_id,
+            &room_key_for(workspace_id, room),
+        )
+    }
+
     fn remote_room_connection_sync_status(
         &self,
         workspace_id: &WorkspaceId,

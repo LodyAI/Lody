@@ -340,6 +340,8 @@ workspace Role the same way: the Role's machine, agent config, run configuration
 and prompt prefix win over `--machine`/`--agent`/`--agent-config`/`--mode`/`--model`/
 `--config-option` (ignored flags are listed in a warning), while `--repo`/
 `--local-project`/`--branch`/`--worktree` still supply the work context.
+Run inside a Session, `create` makes a sub-conversation of it; `--standalone` makes a
+top-level one, like the MCP tool's `standalone`.
 Merge, Plan and retry behavior: [creation contract](../../specs/session-orchestration.md#session-creation-configuration).
 
 `project list` without catalog options retains the local daemon project listing.

@@ -964,34 +964,18 @@ async fn loro_runner_switches_same_provider_agent_configs_and_enforces_encryptio
     let engine = Arc::new(ConfigurableEngine::new(vec![ws_enc.clone()]));
     let runtime = DaemonRuntime::with_settling_timeout(
         DaemonDependencies {
-            machine_id: mid.clone(),
-            identity: Arc::new(StaticMachineIdentity(mid.clone())),
             default_cwd: temp.path().to_path_buf(),
-            shell_command: ("/bin/sh".to_string(), Vec::new()),
-            agent_env_builder: Arc::new(|_| BTreeMap::new()),
-            terminal_env_builder: Arc::new(|_| BTreeMap::new()),
-            storage_lease_mode: StorageLeaseMode::OnlineHost,
-            storage_lease: None,
             engine,
             history: Arc::new(MemoryHistory::default()),
             inbox: Arc::new(RecordingInbox::default()),
             projects: Arc::new(FixedProjects),
-            schedule_repo: Arc::new(UnavailableScheduleRepo),
-            schedule_ledger: Arc::new(UnavailableScheduleLedger),
-            automation_store: Arc::new(UnavailableAutomationStore),
-            automation_sandbox: Arc::new(UnavailableAutomationSandbox),
-            pr_poller_store: Arc::new(UnavailablePrPollerStore),
-            github_poller: Arc::new(lody_ports::UnavailableGithubPollerClient),
             diff_store: Arc::new(RecordingDiff::default()),
             artifacts: Arc::new(ConfigPreservingArtifacts),
             acp: Arc::new(SwitchAcpLauncher {
                 state: Arc::clone(&acp_state),
             }),
-            pty: Arc::new(lody_ports::UnavailablePtyPort),
             worktree: Arc::new(RecordingWorktree::default()),
-            backend: None,
-            clock: Arc::new(SystemClock::new()),
-            ids: Arc::new(SystemIdGenerator::new()),
+            ..crate::support::noop_deps(mid.clone())
         },
         Duration::from_millis(50),
     )
@@ -1768,12 +1752,13 @@ async fn loro_runner_switches_same_provider_agent_configs_and_enforces_encryptio
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn d17_roost_steer_policy_enforcement_and_requester_identity() {
+    use crate::support::NoopControlPlane;
     use lody_app::ApplicationService as _;
     use lody_engine::LoroEngineHub;
     use lody_ports::{
         AuthMethodDescriptor, BackendNetworkPolicy, BackendPort, BackendProfile, CapabilitySet,
-        ControlPlanePort, DataPlaneRoom, EntitlementPort, EntitlementStatus, MachineAccessCheck,
-        MachineAccessDecision, ProfileId, StreamsSyncToken, WellKnownDiscoveryDocument,
+        ControlPlanePort, DataPlaneRoom, EntitlementPort, EntitlementStatus, ProfileId,
+        WellKnownDiscoveryDocument,
     };
 
     struct UnaskedEntitlement;
@@ -1786,34 +1771,9 @@ async fn d17_roost_steer_policy_enforcement_and_requester_identity() {
         }
     }
 
-    struct StubControlPlane;
-    impl ControlPlanePort for StubControlPlane {
-        fn verify_machine_access(
-            &self,
-            _check: &MachineAccessCheck,
-        ) -> PortResult<MachineAccessDecision> {
-            Ok(MachineAccessDecision::Allowed)
-        }
-        fn register_machine(&self, _: &WorkspaceId, _: &MachineId) -> PortResult<()> {
-            Ok(())
-        }
-        fn mint_streams_sync_token(&self, _: &WorkspaceId) -> PortResult<StreamsSyncToken> {
-            Err(PortError::new(PortErrorKind::Unavailable, "offline"))
-        }
-        fn verify_session_history_read(
-            &self,
-            _: &WorkspaceId,
-            _: &MachineId,
-            _: &SessionId,
-            _: &str,
-        ) -> PortResult<bool> {
-            Ok(true)
-        }
-    }
-
     struct BillingBackend {
         profile: BackendProfile,
-        cp: StubControlPlane,
+        cp: NoopControlPlane,
         ent: UnaskedEntitlement,
     }
     impl BackendPort for BillingBackend {
@@ -1925,40 +1885,24 @@ async fn d17_roost_steer_policy_enforcement_and_requester_identity() {
             },
             network: BackendNetworkPolicy::default(),
         },
-        cp: StubControlPlane,
+        cp: NoopControlPlane,
         ent: UnaskedEntitlement,
     });
 
     let runtime = DaemonRuntime::with_settling_timeout(
         DaemonDependencies {
-            machine_id: mid.clone(),
-            identity: Arc::new(StaticMachineIdentity(mid.clone())),
-            default_cwd: PathBuf::from("."),
-            shell_command: ("/bin/sh".to_string(), Vec::new()),
-            agent_env_builder: Arc::new(|_| BTreeMap::new()),
-            terminal_env_builder: Arc::new(|_| BTreeMap::new()),
-            storage_lease_mode: StorageLeaseMode::OnlineHost,
-            storage_lease: None,
             engine: Arc::clone(&engine) as Arc<dyn EnginePort>,
             history,
             inbox: Arc::clone(&inbox) as Arc<dyn InboxStorePort>,
             projects: Arc::new(FixedProjects),
-            schedule_repo: Arc::new(UnavailableScheduleRepo),
-            schedule_ledger: Arc::new(UnavailableScheduleLedger),
-            automation_store: Arc::new(UnavailableAutomationStore),
-            automation_sandbox: Arc::new(UnavailableAutomationSandbox),
-            pr_poller_store: Arc::new(UnavailablePrPollerStore),
-            github_poller: Arc::new(lody_ports::UnavailableGithubPollerClient),
             diff_store: Arc::new(RecordingDiff::default()),
             artifacts: Arc::new(StubArtifacts),
             acp: Arc::new(RecordingAcpLauncher {
                 state: Arc::clone(&acp),
             }),
-            pty: Arc::new(lody_ports::UnavailablePtyPort),
             worktree: Arc::new(RecordingWorktree::default()),
             backend: Some(backend),
-            clock: Arc::new(SystemClock::new()),
-            ids: Arc::new(SystemIdGenerator::new()),
+            ..crate::support::noop_deps(mid.clone())
         },
         Duration::from_millis(80),
     )
@@ -2818,24 +2762,11 @@ mod wave_b_controls {
         let engine = Arc::new(ConfigurableEngine::new(vec![]));
         let runtime = DaemonRuntime::with_settling_timeout(
             DaemonDependencies {
-                machine_id: mid.clone(),
-                identity: Arc::new(StaticMachineIdentity(mid.clone())),
                 default_cwd: temp.to_path_buf(),
-                shell_command: ("/bin/sh".to_string(), Vec::new()),
-                agent_env_builder: Arc::new(|_| BTreeMap::new()),
-                terminal_env_builder: Arc::new(|_| BTreeMap::new()),
-                storage_lease_mode: StorageLeaseMode::OnlineHost,
-                storage_lease: None,
                 engine,
                 history: Arc::new(MemoryHistory::default()),
                 inbox: Arc::new(WaveBInbox::default()),
                 projects: Arc::new(FixedProjects),
-                schedule_repo: Arc::new(UnavailableScheduleRepo),
-                schedule_ledger: Arc::new(UnavailableScheduleLedger),
-                automation_store: Arc::new(UnavailableAutomationStore),
-                automation_sandbox: Arc::new(UnavailableAutomationSandbox),
-                pr_poller_store: Arc::new(UnavailablePrPollerStore),
-                github_poller: Arc::new(lody_ports::UnavailableGithubPollerClient),
                 diff_store: Arc::new(RecordingDiff::default()),
                 artifacts: Arc::new(ProbeArtifacts {
                     state: Arc::clone(&acp_state),
@@ -2845,11 +2776,8 @@ mod wave_b_controls {
                     state: Arc::clone(&acp_state),
                     acknowledged_steer,
                 }),
-                pty: Arc::new(lody_ports::UnavailablePtyPort),
                 worktree: Arc::new(RecordingWorktree::default()),
-                backend: None,
-                clock: Arc::new(SystemClock::new()),
-                ids: Arc::new(SystemIdGenerator::new()),
+                ..crate::support::noop_deps(mid.clone())
             },
             Duration::from_millis(50),
         )

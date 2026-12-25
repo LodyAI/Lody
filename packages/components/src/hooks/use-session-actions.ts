@@ -96,6 +96,7 @@ import { recordClientError } from '@/lib/client-log';
 import { sendIpc } from '@/lib/electron-ipc-client';
 import { useAuthenticatedConvex } from './use-authenticated-convex';
 import { roostHistoryFeatureEnabledAtom } from '@/atoms/settings';
+import { resolveSidebarLogicalParentRowId } from '@/lib/session-opened-by-tree';
 import { statusViewPatchToMeta, statusViewSessionsFromMetas } from '@/lib/status-view-state';
 import { deleteWorkspacePinSection, writeWorkspacePinSection } from '@/lib/workspace-catalog-write';
 import {
@@ -1955,6 +1956,26 @@ export function useSessionActions(): SessionActions {
     [runtime, assertCanManageSessions, assertReadablePreferences]
   );
 
+  /** The conversations above `meta`, nearest first, as far as this window knows them. */
+  const cachedParentMetas = useCallback(
+    (meta: SessionMeta | undefined): SessionMeta[] => {
+      const byId = new Map<string, SessionMeta>();
+      for (const cached of Object.values(store.get(sessionMetaCacheAtom))) {
+        if (cached?.id) byId.set(cached.id, cached);
+      }
+      const parents: SessionMeta[] = [];
+      const seen = new Set<string>();
+      let cursor = meta;
+      while (cursor && !seen.has(cursor.id)) {
+        seen.add(cursor.id);
+        const parentId = resolveSidebarLogicalParentRowId(cursor, (id) => byId.get(id));
+        cursor = parentId && !seen.has(parentId) ? byId.get(parentId) : undefined;
+        if (cursor) parents.push(cursor);
+      }
+      return parents;
+    },
+    [store]
+  );
   const runStatusViewCommand = useCallback(
     async (requested: StatusViewCommand, state?: StatusViewState) => {
       if (!runtime) throw new Error('Runtime not ready');
@@ -1979,17 +2000,16 @@ export function useSessionActions(): SessionActions {
         case 'settle':
           if (!listed.has(command.sessionId)) {
             reached = await readSessionMetas(command.sessionId as SessionId, command.includeOpened);
+            // The planner refuses to snooze a row its parent places.
+            if (command.type === 'snooze') reached.push(...cachedParentMetas(reached[0]));
           }
           break;
         case 'moveToFocus':
           reached = await readSessionMetas(command.sessionId as SessionId, command.includeOpened);
+          reached.push(...cachedParentMetas(reached[0]));
           break;
         case 'move':
-          // A row dropped into Focus brings its opened sub-conversations along.
-          reached = await readSessionMetas(
-            command.sessionId as SessionId,
-            command.to.area === 'focus'
-          );
+          reached = await readSessionMetas(command.sessionId as SessionId, false);
           break;
         case 'touchOnSend': {
           reached = await readSessionMetas(command.sessionId as SessionId, false);
@@ -2036,7 +2056,7 @@ export function useSessionActions(): SessionActions {
       await applyStatusViewWrites(writes);
       return writes;
     },
-    [runtime, store, readSessionMetas, applyStatusViewWrites]
+    [runtime, store, readSessionMetas, cachedParentMetas, applyStatusViewWrites]
   );
   const runStatusViewCommandRef = useRef(runStatusViewCommand);
   runStatusViewCommandRef.current = runStatusViewCommand;

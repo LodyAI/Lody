@@ -559,6 +559,20 @@ impl LoroE2eeRuntimeEngine {
                     workspace_id.clone(),
                     genesis,
                 ))?;
+                // An upgrade halt stops `unlock` after the runtime already opened its keys. The
+                // replay that clears the halt has to finish that unlock.
+                // A deliberate lock keeps the device id, and a device without custody is not locked,
+                // so both are checked.
+                if !self.is_workspace_unlocked(workspace_id)
+                    && rt.device_id().await.is_some()
+                    && !rt
+                        .status_snapshot()
+                        .await
+                        .map_err(|e| self.handle_runtime_err(workspace_id, e))?
+                        .locked
+                {
+                    self.finish_workspace_unlock(workspace_id).await?;
+                }
                 let state = self.refresh_and_emit_status(workspace_id).await?;
                 Ok(json!({
                     "workspaceId": workspace_id.0,
@@ -933,7 +947,16 @@ impl LoroE2eeRuntimeEngine {
         if let Some(state) = self.legacy_cutover_reply(workspace_id, &rt).await? {
             return Ok(state);
         }
-        match rt.unlock().await {
+        let unlocked = match rt.unlock().await {
+            // The halt may come from an older version of this app. Only replaying the ledger with
+            // this version can tell, and clears the halt if every record is supported now.
+            Err(RuntimeError::UpgradeRequired { .. }) => match rt.sync_ledger().await {
+                Ok(_) => rt.unlock().await,
+                Err(err) => Err(err),
+            },
+            result => result,
+        };
+        match unlocked {
             Ok(()) => {
                 if let Some(scope) = rt.scope().await {
                     let genesis = GenesisHash::from_bytes(scope.group_id);

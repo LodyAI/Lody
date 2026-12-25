@@ -1516,6 +1516,7 @@ impl DaemonRuntime {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::test_support::NoopEngine;
     use lody_ports::TurnId;
     use std::sync::atomic::{AtomicBool, Ordering};
 
@@ -1667,37 +1668,6 @@ mod tests {
         }
     }
 
-    struct TestStubEngine;
-    impl lody_ports::EnginePort for TestStubEngine {
-        fn is_connected(&self) -> bool {
-            false
-        }
-        fn read_workspace_security_mode(
-            &self,
-            _: &WorkspaceId,
-        ) -> PortResult<WorkspaceSecurityMode> {
-            Ok(WorkspaceSecurityMode::Plaintext)
-        }
-        fn read_session_meta(
-            &self,
-            _: &WorkspaceId,
-            _: &SessionId,
-        ) -> PortResult<Option<SessionMetaSnapshot>> {
-            Ok(None)
-        }
-        fn upsert_session_meta(&self, _: &SessionMetaSnapshot) -> PortResult<()> {
-            Ok(())
-        }
-        fn set_message_queue_paused(
-            &self,
-            _: &WorkspaceId,
-            _: &SessionId,
-            _: bool,
-        ) -> PortResult<()> {
-            Ok(())
-        }
-    }
-
     struct TestStubHistory;
     impl lody_ports::HistoryPort for TestStubHistory {
         fn backend_name(&self) -> &'static str {
@@ -1725,111 +1695,6 @@ mod tests {
             _: &TurnId,
         ) -> PortResult<bool> {
             Ok(true)
-        }
-    }
-
-    struct TestStubProjects;
-    impl lody_ports::ProjectStorePort for TestStubProjects {
-        fn register_project(
-            &self,
-            name: &str,
-            root: &std::path::Path,
-        ) -> PortResult<lody_ports::LocalProjectRecord> {
-            Ok(lody_ports::LocalProjectRecord {
-                project_id: lody_ports::LocalProjectId("p1".to_string()),
-                name: name.to_string(),
-                root_path: root.to_path_buf(),
-                git_summary: None,
-            })
-        }
-        fn get_project(
-            &self,
-            _: &lody_ports::LocalProjectId,
-        ) -> PortResult<Option<lody_ports::LocalProjectRecord>> {
-            Ok(None)
-        }
-        fn list_projects(&self) -> PortResult<Vec<lody_ports::LocalProjectRecord>> {
-            Ok(Vec::new())
-        }
-    }
-
-    struct TestStubDiff;
-    impl lody_ports::DiffStorePort for TestStubDiff {
-        fn capture_turn_snapshot(
-            &self,
-            _: &WorkspaceId,
-            sid: &SessionId,
-            tid: &TurnId,
-            _: &std::path::Path,
-            _: &lody_ports::DiffCaptureScope,
-            _: i64,
-        ) -> PortResult<lody_ports::TurnDiffSummary> {
-            Ok(lody_ports::TurnDiffSummary {
-                session_id: sid.clone(),
-                turn_id: tid.clone(),
-                files: Vec::new(),
-            })
-        }
-        fn read_turn_diff(
-            &self,
-            _: &WorkspaceId,
-            _: &SessionId,
-            _: &TurnId,
-            _: i64,
-        ) -> PortResult<Option<lody_ports::TurnDiffSummary>> {
-            Ok(None)
-        }
-    }
-
-    struct TestStubArtifacts(lody_ports::ManagedArtifactSource);
-    impl lody_ports::ArtifactRegistryPort for TestStubArtifacts {
-        fn source(&self) -> &lody_ports::ManagedArtifactSource {
-            &self.0
-        }
-        fn resolve_acp_launch_spec(
-            &self,
-            cfg: &lody_ports::AgentConfigRecord,
-            cwd: &std::path::Path,
-            _: Vec<lody_ports::McpServerMount>,
-        ) -> PortResult<lody_ports::AcpSpawnSpec> {
-            Ok(lody_ports::AcpSpawnSpec {
-                adapter_id: cfg.agent_type.clone(),
-                command: std::path::PathBuf::from("true"),
-                args: Vec::new(),
-                env: BTreeMap::new(),
-                cwd: cwd.to_path_buf(),
-                mcp_mounts: Vec::new(),
-                resume_session_id: None,
-                session_config: None,
-            })
-        }
-        fn ensure_installed(&self, _: &str, _: &str) -> PortResult<lody_ports::InstalledArtifact> {
-            Err(PortError::new(PortErrorKind::Unavailable, "stub"))
-        }
-    }
-
-    struct TestStubWorktree;
-    impl lody_ports::WorktreePort for TestStubWorktree {
-        fn supports_git_worktree(&self) -> bool {
-            false
-        }
-        fn acquire_worktree(
-            &self,
-            pid: &lody_ports::LocalProjectId,
-            root: &std::path::Path,
-            sid: &SessionId,
-            base_branch: Option<&str>,
-        ) -> PortResult<lody_ports::WorktreeLease> {
-            Ok(lody_ports::WorktreeLease {
-                project_id: pid.clone(),
-                session_id: sid.clone(),
-                worktree_path: root.to_path_buf(),
-                branch_name: format!("branch-{}", sid.0),
-                base_branch: base_branch.map(ToOwned::to_owned),
-            })
-        }
-        fn release_worktree(&self, _: &lody_ports::WorktreeLease) -> PortResult<()> {
-            Ok(())
         }
     }
 
@@ -2232,34 +2097,15 @@ mod tests {
     ) -> crate::DaemonRuntime {
         let mid = lody_ports::MachineId("m_nonstarve".to_string());
         let deps = crate::DaemonDependencies {
-            machine_id: mid.clone(),
-            identity: Arc::new(lody_ports::StaticMachineIdentity(mid)),
-            default_cwd: std::path::PathBuf::from("."),
-            shell_command: ("/bin/sh".to_string(), Vec::new()),
-            agent_env_builder: Arc::new(|_| BTreeMap::new()),
-            terminal_env_builder: Arc::new(|_| BTreeMap::new()),
-            storage_lease_mode: lody_ports::StorageLeaseMode::OnlineHost,
-            storage_lease: None,
-            engine: Arc::new(TestStubEngine),
+            engine: Arc::new(NoopEngine { connected: false }),
             history: Arc::new(TestStubHistory),
             inbox,
-            projects: Arc::new(TestStubProjects),
-            schedule_repo: Arc::new(lody_ports::UnavailableScheduleRepo),
             schedule_ledger,
             automation_store,
-            automation_sandbox: Arc::new(lody_ports::UnavailableAutomationSandbox),
-            pr_poller_store: Arc::new(lody_ports::UnavailablePrPollerStore),
-            github_poller: Arc::new(lody_ports::UnavailableGithubPollerClient),
-            diff_store: Arc::new(TestStubDiff),
-            artifacts: Arc::new(TestStubArtifacts(
-                lody_ports::ManagedArtifactSource::Disabled,
-            )),
             acp: Arc::new(InstantCompleteAcpLauncher),
-            pty: Arc::new(lody_ports::UnavailablePtyPort),
-            worktree: Arc::new(TestStubWorktree),
-            backend: None,
             clock: Arc::new(lody_ports::VirtualClock::new(1_000)),
             ids: Arc::new(lody_ports::SequentialIdGenerator::new(1)),
+            ..crate::test_support::noop_deps(mid.clone())
         };
         crate::DaemonRuntime::with_settling_timeout(deps, Duration::from_millis(200))
     }
@@ -2507,6 +2353,7 @@ mod tests {
 
     #[tokio::test]
     async fn verify_owned_automation_session_distinguishes_denied_and_unconfirmed() {
+        use crate::test_support::StaticBackend;
         use lody_ports::{
             AuthMethodDescriptor, BackendPort, BackendProfile, CapabilitySet, ControlPlanePort,
             MachineAccessCheck, MachineAccessDecision, MachineId, ProfileId, StreamsSyncToken,
@@ -2600,19 +2447,6 @@ mod tests {
             }
         }
 
-        struct DecisionBackend {
-            profile: BackendProfile,
-            cp: DecisionControlPlane,
-        }
-        impl BackendPort for DecisionBackend {
-            fn profile(&self) -> &BackendProfile {
-                &self.profile
-            }
-            fn control_plane(&self) -> &dyn ControlPlanePort {
-                &self.cp
-            }
-        }
-
         let make_rt = |mode: Option<DecisionMode>| {
             let ws = WorkspaceId("ws_1".to_string());
             let sid = SessionId("sess_1".to_string());
@@ -2637,7 +2471,7 @@ mod tests {
                 linked_pull_requests: Vec::new(),
             };
             let backend = mode.map(|m| {
-                Arc::new(DecisionBackend {
+                Arc::new(StaticBackend {
                     profile: BackendProfile {
                         profile_id: ProfileId("prof-auto".to_string()),
                         server_origin: "https://example.invalid".to_string(),
@@ -2657,38 +2491,18 @@ mod tests {
                         },
                         network: Default::default(),
                     },
-                    cp: DecisionControlPlane(m),
+                    control: Arc::new(DecisionControlPlane(m)),
                 }) as Arc<dyn BackendPort>
             });
             let deps = crate::DaemonDependencies {
-                machine_id: mid.clone(),
-                identity: Arc::new(lody_ports::StaticMachineIdentity(mid)),
-                default_cwd: std::path::PathBuf::from("."),
-                shell_command: ("/bin/sh".to_string(), Vec::new()),
-                agent_env_builder: Arc::new(|_| BTreeMap::new()),
-                terminal_env_builder: Arc::new(|_| BTreeMap::new()),
-                storage_lease_mode: lody_ports::StorageLeaseMode::OnlineHost,
-                storage_lease: None,
                 engine: Arc::new(MetaEngine(meta)),
                 history: Arc::new(TestStubHistory),
                 inbox: GatedInboxStore::new(None, None).0,
-                projects: Arc::new(TestStubProjects),
-                schedule_repo: Arc::new(lody_ports::UnavailableScheduleRepo),
-                schedule_ledger: Arc::new(lody_ports::UnavailableScheduleLedger),
-                automation_store: Arc::new(lody_ports::UnavailableAutomationStore),
-                automation_sandbox: Arc::new(lody_ports::UnavailableAutomationSandbox),
-                pr_poller_store: Arc::new(lody_ports::UnavailablePrPollerStore),
-                github_poller: Arc::new(lody_ports::UnavailableGithubPollerClient),
-                diff_store: Arc::new(TestStubDiff),
-                artifacts: Arc::new(TestStubArtifacts(
-                    lody_ports::ManagedArtifactSource::Disabled,
-                )),
                 acp: Arc::new(InstantCompleteAcpLauncher),
-                pty: Arc::new(lody_ports::UnavailablePtyPort),
-                worktree: Arc::new(TestStubWorktree),
                 backend,
                 clock: Arc::new(lody_ports::VirtualClock::new(1_000)),
                 ids: Arc::new(lody_ports::SequentialIdGenerator::new(1)),
+                ..crate::test_support::noop_deps(mid.clone())
             };
             crate::DaemonRuntime::with_settling_timeout(deps, Duration::from_millis(200))
         };

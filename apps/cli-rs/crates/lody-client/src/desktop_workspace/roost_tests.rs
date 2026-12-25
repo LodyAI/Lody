@@ -675,6 +675,7 @@ async fn setup_runtime(
 
 fn make_window(
     runtime: &Arc<LodyClientRuntime>,
+    session_id: &str,
 ) -> (
     Arc<DesktopWindow>,
     Arc<Mutex<Vec<crate::desktop_workspace::DesktopEvent>>>,
@@ -683,7 +684,7 @@ fn make_window(
     let events = Arc::new(Mutex::new(Vec::new()));
     let (tx, rx) = watch::channel(0usize);
     let events_sink = Arc::clone(&events);
-    let win = Arc::new(DesktopWindow::new(
+    let win = Arc::new(DesktopWindow::with_test_access(
         Arc::clone(runtime),
         Arc::new(move |ev| {
             let len = {
@@ -693,6 +694,13 @@ fn make_window(
             };
             tx.send_replace(len);
         }),
+        Arc::new(
+            crate::desktop_workspace::test_support::TestAccess::allowing(
+                "user-1",
+                HashSet::from([session_id.to_string()]),
+                true,
+            ),
+        ),
     ));
     (win, events, rx)
 }
@@ -757,7 +765,7 @@ async fn paging_older_and_newer_returns_every_turn_once_and_in_order() {
     let sid = "s-page";
     let (runtime, store, owner_hex, srv) =
         setup_runtime(&ws, WorkspaceSecurityMode::Plaintext).await;
-    let (win, _, _) = make_window(&runtime);
+    let (win, _, _) = make_window(&runtime, sid);
 
     // Seed 5 logical turns plus a state patch on turn 3 so auxiliary turns interleave.
     let expected_ids = ["t-1", "t-2", "t-3", "t-4", "t-5"];
@@ -800,7 +808,8 @@ async fn paging_older_and_newer_returns_every_turn_once_and_in_order() {
                 "limit": 2,
             })
         };
-        let page = execute_authorized(&win, "roostReadPage", payload)
+        let page = win
+            .execute("roostReadPage", payload)
             .await
             .expect("backward page");
         let ids: Vec<String> = page["rows"]
@@ -843,7 +852,8 @@ async fn paging_older_and_newer_returns_every_turn_once_and_in_order() {
                 "limit": 2,
             })
         };
-        let page = execute_authorized(&win, "roostReadPage", payload)
+        let page = win
+            .execute("roostReadPage", payload)
             .await
             .expect("forward page");
         if page_index == 0 {
@@ -868,19 +878,19 @@ async fn paging_older_and_newer_returns_every_turn_once_and_in_order() {
     assert_eq!(forward_all, expected_ids);
 
     // 3. Also verify `id:<businessId>` cursor decoding
-    let after_t2 = execute_authorized(
-        &win,
-        "roostReadPage",
-        json!({
-            "workspaceId": ws.0,
-            "sessionId": sid,
-            "direction": "newer",
-            "cursor": "id:t-2",
-            "limit": 2,
-        }),
-    )
-    .await
-    .expect("id cursor page");
+    let after_t2 = win
+        .execute(
+            "roostReadPage",
+            json!({
+                "workspaceId": ws.0,
+                "sessionId": sid,
+                "direction": "newer",
+                "cursor": "id:t-2",
+                "limit": 2,
+            }),
+        )
+        .await
+        .expect("id cursor page");
     let after_t2_ids: Vec<&str> = after_t2["rows"]
         .as_array()
         .expect("rows")
@@ -890,27 +900,27 @@ async fn paging_older_and_newer_returns_every_turn_once_and_in_order() {
     assert_eq!(after_t2_ids, vec!["t-3", "t-4"]);
 
     // 4. Count & compareTurnOrder
-    let count = execute_authorized(
-        &win,
-        "roostCount",
-        json!({ "workspaceId": ws.0, "sessionId": sid }),
-    )
-    .await
-    .expect("count");
+    let count = win
+        .execute(
+            "roostCount",
+            json!({ "workspaceId": ws.0, "sessionId": sid }),
+        )
+        .await
+        .expect("count");
     assert_eq!(count, json!(5));
 
-    let cmp = execute_authorized(
-        &win,
-        "roostCompareTurnOrder",
-        json!({
-            "workspaceId": ws.0,
-            "sessionId": sid,
-            "leftTurnId": "t-2",
-            "rightTurnId": "t-4",
-        }),
-    )
-    .await
-    .expect("compare");
+    let cmp = win
+        .execute(
+            "roostCompareTurnOrder",
+            json!({
+                "workspaceId": ws.0,
+                "sessionId": sid,
+                "leftTurnId": "t-2",
+                "rightTurnId": "t-4",
+            }),
+        )
+        .await
+        .expect("compare");
     assert_eq!(cmp, json!(-1));
 
     srv.abort();
@@ -922,11 +932,10 @@ async fn streamed_update_reaches_two_windows_on_the_same_session() {
     let sid = "s-obs";
     let (runtime, _store, _owner_hex, srv) =
         setup_runtime(&ws, WorkspaceSecurityMode::Plaintext).await;
-    let (win1, ev1, mut rx1) = make_window(&runtime);
-    let (win2, ev2, mut rx2) = make_window(&runtime);
+    let (win1, ev1, mut rx1) = make_window(&runtime, sid);
+    let (win2, ev2, mut rx2) = make_window(&runtime, sid);
 
-    execute_authorized(
-        &win1,
+    win1.execute(
         "roostObserve",
         json!({
             "workspaceId": ws.0,
@@ -937,8 +946,7 @@ async fn streamed_update_reaches_two_windows_on_the_same_session() {
     .await
     .expect("observe win1");
 
-    execute_authorized(
-        &win2,
+    win2.execute(
         "roostObserve",
         json!({
             "workspaceId": ws.0,
@@ -950,8 +958,7 @@ async fn streamed_update_reaches_two_windows_on_the_same_session() {
     .expect("observe win2");
 
     // 1. Write a new primary turn -> both windows receive a `structure` event.
-    execute_authorized(
-        &win1,
+    win1.execute(
         "roostAcceptUserTurn",
         json!({
             "workspaceId": ws.0,
@@ -974,8 +981,7 @@ async fn streamed_update_reaches_two_windows_on_the_same_session() {
     }
 
     // 2. Replace turn via state:* -> both windows receive `changed` with ["u-live-1"].
-    execute_authorized(
-        &win1,
+    win1.execute(
         "roostReplaceTurn",
         json!({
             "workspaceId": ws.0,
@@ -1008,88 +1014,88 @@ async fn repeated_accept_does_not_add_a_second_turn() {
     let sid = "s-accept";
     let (runtime, store, _owner_hex, srv) =
         setup_runtime(&ws, WorkspaceSecurityMode::Plaintext).await;
-    let (win, _, _) = make_window(&runtime);
+    let (win, _, _) = make_window(&runtime, sid);
 
     let entry = user_turn("u-once-1", "run tests", "pending");
 
-    let first = execute_authorized(
-        &win,
-        "roostAcceptUserTurn",
-        json!({
-            "workspaceId": ws.0,
-            "sessionId": sid,
-            "entry": entry,
-        }),
-    )
-    .await
-    .expect("first accept");
+    let first = win
+        .execute(
+            "roostAcceptUserTurn",
+            json!({
+                "workspaceId": ws.0,
+                "sessionId": sid,
+                "entry": entry,
+            }),
+        )
+        .await
+        .expect("first accept");
     assert_eq!(first, json!({ "turnId": "u-once-1", "active": true }));
 
-    let second = execute_authorized(
-        &win,
-        "roostAcceptUserTurn",
-        json!({
-            "workspaceId": ws.0,
-            "sessionId": sid,
-            "entry": entry,
-        }),
-    )
-    .await
-    .expect("repeated accept");
+    let second = win
+        .execute(
+            "roostAcceptUserTurn",
+            json!({
+                "workspaceId": ws.0,
+                "sessionId": sid,
+                "entry": entry,
+            }),
+        )
+        .await
+        .expect("repeated accept");
     assert_eq!(second, json!({ "turnId": "u-once-1", "active": true }));
 
     assert_eq!(store.lock().turns_oldest_first.len(), 1);
-    let count = execute_authorized(
-        &win,
-        "roostCount",
-        json!({ "workspaceId": ws.0, "sessionId": sid }),
-    )
-    .await
-    .expect("count");
+    let count = win
+        .execute(
+            "roostCount",
+            json!({ "workspaceId": ws.0, "sessionId": sid }),
+        )
+        .await
+        .expect("count");
     assert_eq!(count, json!(1));
 
     // Different content under the same id must conflict.
-    let conflict = execute_authorized(
-        &win,
-        "roostAcceptUserTurn",
-        json!({
-            "workspaceId": ws.0,
-            "sessionId": sid,
-            "entry": user_turn("u-once-1", "different prompt", "pending"),
-        }),
-    )
-    .await
-    .expect_err("conflict");
+    let conflict = win
+        .execute(
+            "roostAcceptUserTurn",
+            json!({
+                "workspaceId": ws.0,
+                "sessionId": sid,
+                "entry": user_turn("u-once-1", "different prompt", "pending"),
+            }),
+        )
+        .await
+        .expect_err("conflict");
     assert_eq!(conflict.kind, PortErrorKind::Conflict);
 
     // Lookup finds the accepted turn and returns unobserved for a missing one.
-    let found = execute_authorized(
-        &win,
-        "roostLookupUserTurn",
-        json!({
-            "workspaceId": ws.0,
-            "sessionId": sid,
-            "entry": entry,
-        }),
-    )
-    .await
-    .expect("lookup existing");
+    let found = win
+        .execute(
+            "roostLookupUserTurn",
+            json!({
+                "workspaceId": ws.0,
+                "sessionId": sid,
+                "entry": entry,
+            }),
+        )
+        .await
+        .expect("lookup existing");
     assert_eq!(
         found,
         json!({ "status": "accepted", "turnId": "u-once-1", "active": true })
     );
 
-    let missing = execute_authorized(
-        &win,
-        "roostLookupUserTurn",
-        json!({
-            "workspaceId": ws.0,
-            "sessionId": sid,
-            "entry": user_turn("u-missing", "nope", "pending"),
-        }),
-    )
-    .await
-    .expect("lookup missing");
+    let missing = win
+        .execute(
+            "roostLookupUserTurn",
+            json!({
+                "workspaceId": ws.0,
+                "sessionId": sid,
+                "entry": user_turn("u-missing", "nope", "pending"),
+            }),
+        )
+        .await
+        .expect("lookup missing");
     assert_eq!(missing, json!({ "status": "unobserved" }));
 
     srv.abort();
@@ -1101,7 +1107,7 @@ async fn permission_reply_reaches_only_its_own_request() {
     let sid = "s-perm";
     let (runtime, store, owner_hex, srv) =
         setup_runtime(&ws, WorkspaceSecurityMode::Plaintext).await;
-    let (win, _, _) = make_window(&runtime);
+    let (win, _, _) = make_window(&runtime, sid);
 
     {
         let mut st = store.lock();
@@ -1121,46 +1127,46 @@ async fn permission_reply_reaches_only_its_own_request() {
         st.push_turn(&owner_hex, &a2);
     }
 
-    let replied = execute_authorized(
-        &win,
-        "roostRespondPermission",
-        json!({
-            "workspaceId": ws.0,
-            "sessionId": sid,
-            "requestId": "req-1",
-            "outcome": { "outcome": "selected", "optionId": "allow" },
-        }),
-    )
-    .await
-    .expect("respond permission");
+    let replied = win
+        .execute(
+            "roostRespondPermission",
+            json!({
+                "workspaceId": ws.0,
+                "sessionId": sid,
+                "requestId": "req-1",
+                "outcome": { "outcome": "selected", "optionId": "allow" },
+            }),
+        )
+        .await
+        .expect("respond permission");
     assert_eq!(replied, json!(true));
 
     // Answering the same request again returns false.
-    let repeated = execute_authorized(
-        &win,
-        "roostRespondPermission",
-        json!({
-            "workspaceId": ws.0,
-            "sessionId": sid,
-            "requestId": "req-1",
-            "outcome": { "outcome": "selected", "optionId": "allow" },
-        }),
-    )
-    .await
-    .expect("repeat respond");
+    let repeated = win
+        .execute(
+            "roostRespondPermission",
+            json!({
+                "workspaceId": ws.0,
+                "sessionId": sid,
+                "requestId": "req-1",
+                "outcome": { "outcome": "selected", "optionId": "allow" },
+            }),
+        )
+        .await
+        .expect("repeat respond");
     assert_eq!(repeated, json!(false));
 
-    let turns = execute_authorized(
-        &win,
-        "roostReadTurns",
-        json!({
-            "workspaceId": ws.0,
-            "sessionId": sid,
-            "turnIds": ["a-1", "a-2", "missing-id"],
-        }),
-    )
-    .await
-    .expect("read turns");
+    let turns = win
+        .execute(
+            "roostReadTurns",
+            json!({
+                "workspaceId": ws.0,
+                "sessionId": sid,
+                "turnIds": ["a-1", "a-2", "missing-id"],
+            }),
+        )
+        .await
+        .expect("read turns");
     let arr = turns.as_array().expect("turns array");
     assert_eq!(arr[0]["state"], json!("ready"));
     let a1_items = arr[0]["turn"]["items"].as_array().expect("a-1 items");
@@ -1257,7 +1263,7 @@ async fn apply_history_action_and_encrypted_intent_guards() {
     let sid = "s-act";
     let (runtime, store, owner_hex, srv) =
         setup_runtime(&ws, WorkspaceSecurityMode::Plaintext).await;
-    let (win, _, _) = make_window(&runtime);
+    let (win, _, _) = make_window(&runtime, sid);
 
     // 1. Seed a pending_apply user turn and an assistant turn with a bot_message.
     {
@@ -1290,75 +1296,75 @@ async fn apply_history_action_and_encrypted_intent_guards() {
     }
 
     // Promote pending_apply -> pending via applyHistoryAction(user-status)
-    let promoted = execute_authorized(
-        &win,
-        "roostApplyHistoryAction",
-        json!({
-            "workspaceId": ws.0,
-            "sessionId": sid,
-            "action": {
-                "kind": "user-status",
-                "turnId": "u-guide",
-                "status": "pending",
-                "onlyPendingApply": true,
-            }
-        }),
-    )
-    .await
-    .expect("promote guide");
+    let promoted = win
+        .execute(
+            "roostApplyHistoryAction",
+            json!({
+                "workspaceId": ws.0,
+                "sessionId": sid,
+                "action": {
+                    "kind": "user-status",
+                    "turnId": "u-guide",
+                    "status": "pending",
+                    "onlyPendingApply": true,
+                }
+            }),
+        )
+        .await
+        .expect("promote guide");
     assert_eq!(promoted, json!({ "matched": true }));
 
     // Second promotion must not match because status is now `pending`.
-    let promoted_again = execute_authorized(
-        &win,
-        "roostApplyHistoryAction",
-        json!({
-            "workspaceId": ws.0,
-            "sessionId": sid,
-            "action": {
-                "kind": "user-status",
-                "turnId": "u-guide",
-                "status": "pending",
-                "onlyPendingApply": true,
-            }
-        }),
-    )
-    .await
-    .expect("second promote");
+    let promoted_again = win
+        .execute(
+            "roostApplyHistoryAction",
+            json!({
+                "workspaceId": ws.0,
+                "sessionId": sid,
+                "action": {
+                    "kind": "user-status",
+                    "turnId": "u-guide",
+                    "status": "pending",
+                    "onlyPendingApply": true,
+                }
+            }),
+        )
+        .await
+        .expect("second promote");
     assert_eq!(promoted_again, json!({ "matched": false }));
 
     // Resolve bot action
-    let resolved = execute_authorized(
-        &win,
-        "roostApplyHistoryAction",
-        json!({
-            "workspaceId": ws.0,
-            "sessionId": sid,
-            "action": {
-                "kind": "bot-action-resolved",
-                "turnId": "a-bot",
-                "bubbleId": "bubble-1",
-                "actionId": "act-1",
-                "resolution": { "status": "completed", "summary": "Done" },
-            }
-        }),
-    )
-    .await
-    .expect("bot action resolved");
+    let resolved = win
+        .execute(
+            "roostApplyHistoryAction",
+            json!({
+                "workspaceId": ws.0,
+                "sessionId": sid,
+                "action": {
+                    "kind": "bot-action-resolved",
+                    "turnId": "a-bot",
+                    "bubbleId": "bubble-1",
+                    "actionId": "act-1",
+                    "resolution": { "status": "completed", "summary": "Done" },
+                }
+            }),
+        )
+        .await
+        .expect("bot action resolved");
     assert_eq!(resolved, json!({ "matched": true }));
 
     // Verify readTurnOutput returns user scalars + linked assistant body
-    let output = execute_authorized(
-        &win,
-        "roostReadTurnOutput",
-        json!({
-            "workspaceId": ws.0,
-            "sessionId": sid,
-            "userTurnId": "u-guide",
-        }),
-    )
-    .await
-    .expect("readTurnOutput");
+    let output = win
+        .execute(
+            "roostReadTurnOutput",
+            json!({
+                "workspaceId": ws.0,
+                "sessionId": sid,
+                "userTurnId": "u-guide",
+            }),
+        )
+        .await
+        .expect("readTurnOutput");
     let out_arr = output.as_array().expect("output array");
     assert_eq!(out_arr.len(), 2);
     assert_eq!(out_arr[0]["id"], json!("u-guide"));
@@ -1377,34 +1383,34 @@ async fn apply_history_action_and_encrypted_intent_guards() {
         },
     )
     .await;
-    let (enc_win, _, _) = make_window(&enc_runtime);
+    let (enc_win, _, _) = make_window(&enc_runtime, "s-enc");
 
-    let unsigned_err = execute_authorized(
-        &enc_win,
-        "roostAcceptUserTurn",
-        json!({
-            "workspaceId": enc_ws.0,
-            "sessionId": "s-enc",
-            "entry": user_turn("u-enc-1", "secret", "pending"),
-        }),
-    )
-    .await
-    .expect_err("unsigned encrypted user turn must fail");
+    let unsigned_err = enc_win
+        .execute(
+            "roostAcceptUserTurn",
+            json!({
+                "workspaceId": enc_ws.0,
+                "sessionId": "s-enc",
+                "entry": user_turn("u-enc-1", "secret", "pending"),
+            }),
+        )
+        .await
+        .expect_err("unsigned encrypted user turn must fail");
     assert_eq!(unsigned_err.kind, PortErrorKind::InvalidInput);
 
     let mut signed_entry = user_turn("u-enc-1", "secret", "pending");
     signed_entry["e2eeIntent"] = json!(fake_signed_intent(IntentKind::MemberMessage));
-    let accepted = execute_authorized(
-        &enc_win,
-        "roostAcceptUserTurn",
-        json!({
-            "workspaceId": enc_ws.0,
-            "sessionId": "s-enc",
-            "entry": signed_entry,
-        }),
-    )
-    .await
-    .expect("signed encrypted user turn");
+    let accepted = enc_win
+        .execute(
+            "roostAcceptUserTurn",
+            json!({
+                "workspaceId": enc_ws.0,
+                "sessionId": "s-enc",
+                "entry": signed_entry,
+            }),
+        )
+        .await
+        .expect("signed encrypted user turn");
     assert_eq!(accepted, json!({ "turnId": "u-enc-1", "active": true }));
 
     srv.abort();

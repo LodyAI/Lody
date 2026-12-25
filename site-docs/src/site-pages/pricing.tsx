@@ -1,4 +1,6 @@
+import { PRICING_COPY } from '@site/components/pricing-copy';
 import { PricingPage } from '@site/components/pricing-page';
+import { articleBreadcrumbs, faqJsonLd } from '@site/lib/json-ld';
 import { brandTitle, pageHead } from '@site/lib/metadata';
 import type { SiteHead } from '@site/lib/metadata';
 import { buildLocaleAlternates, localeCode, localizeSitePath, type SiteLocale } from './shared';
@@ -50,12 +52,18 @@ const pricingAlternates = buildLocaleAlternates('/price');
 
 export function pricingHead(locale: SiteLocale): SiteHead {
   const copy = pricingCopy[locale];
+  const pricePath = localizeSitePath('/price', locale);
+  const pricingFaq = faqJsonLd(PRICING_COPY[locale].faqs);
   return pageHead({
     title: brandTitle(copy.title),
     description: copy.description,
-    path: localizeSitePath('/price', locale),
+    path: pricePath,
     locale: localeCode(locale),
     alternates: pricingAlternates,
+    jsonLd: [
+      articleBreadcrumbs('Lody', localizeSitePath('/', locale), PRICING_COPY[locale].title, pricePath),
+      ...(pricingFaq ? [pricingFaq] : []),
+    ],
   });
 }
 

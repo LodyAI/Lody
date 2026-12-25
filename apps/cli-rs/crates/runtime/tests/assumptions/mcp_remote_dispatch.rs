@@ -1,4 +1,5 @@
 use super::*;
+use crate::support::StaticBackend;
 use lody_app::{
     AppCommand, AppQuery, AppResponse, ApplicationService as _, McpChatRequest, McpCreateRequest,
     McpOperationGetRequest, McpOrchestrationOutcome, McpSessionReadOutcome,
@@ -11,9 +12,9 @@ use lody_ports::{
     LocalMachineRegistration, LocalProjectId, LocalProjectRecord, MachineAccessCheck,
     MachineAccessDecision, MachineId, OperationItemError, OperationItemStatus, OperationState,
     PortError, PortErrorKind, PortResult, ProfileId, ProjectStorePort, RemoteMachinePresence,
-    RemoteSyncHandle, RoomObserverGeneration, SequentialIdGenerator, StorageLeaseMode,
-    StoredOperationRecord, StreamsSyncToken, UserId, VirtualClock, WellKnownDiscoveryDocument,
-    WorkspaceId, build_operation_completion_value, format_iso_millis,
+    RemoteSyncHandle, RoomObserverGeneration, SequentialIdGenerator, StoredOperationRecord,
+    StreamsSyncToken, UserId, VirtualClock, WellKnownDiscoveryDocument, WorkspaceId,
+    build_operation_completion_value, format_iso_millis,
 };
 use serde_json::{Value, json};
 use std::collections::{BTreeMap, BTreeSet};
@@ -221,45 +222,28 @@ impl ControlPlanePort for RemoteTestControlPlane {
     }
 }
 
-struct RemoteTestBackend {
-    profile: BackendProfile,
-    cp: RemoteTestControlPlane,
-}
-
-impl RemoteTestBackend {
-    fn new(cp: RemoteTestControlPlane) -> Self {
-        Self {
-            profile: BackendProfile {
-                profile_id: ProfileId("prof-remote-test".to_string()),
-                server_origin: "https://example.invalid".to_string(),
-                discovery: WellKnownDiscoveryDocument {
-                    schema_version: 1,
-                    instance_id: "inst-remote-test".to_string(),
-                    control_api_url: "https://example.invalid/api".to_string(),
-                    auth_issuer_url: "https://example.invalid/auth".to_string(),
-                    site_origin: None,
-                    auth_methods: vec![AuthMethodDescriptor::PersonalAccessToken],
-                    streams_sync_url: None,
-                    blob_service_url: None,
-                    artifact_mirror_url: None,
-                    preview_tunnel_url: None,
-                    iroh_relays: None,
-                    capabilities: CapabilitySet::default(),
-                },
-                network: BackendNetworkPolicy::default(),
+fn remote_test_backend(cp: RemoteTestControlPlane) -> StaticBackend<RemoteTestControlPlane> {
+    StaticBackend {
+        profile: BackendProfile {
+            profile_id: ProfileId("prof-remote-test".to_string()),
+            server_origin: "https://example.invalid".to_string(),
+            discovery: WellKnownDiscoveryDocument {
+                schema_version: 1,
+                instance_id: "inst-remote-test".to_string(),
+                control_api_url: "https://example.invalid/api".to_string(),
+                auth_issuer_url: "https://example.invalid/auth".to_string(),
+                site_origin: None,
+                auth_methods: vec![AuthMethodDescriptor::PersonalAccessToken],
+                streams_sync_url: None,
+                blob_service_url: None,
+                artifact_mirror_url: None,
+                preview_tunnel_url: None,
+                iroh_relays: None,
+                capabilities: CapabilitySet::default(),
             },
-            cp,
-        }
-    }
-}
-
-impl BackendPort for RemoteTestBackend {
-    fn profile(&self) -> &BackendProfile {
-        &self.profile
-    }
-
-    fn control_plane(&self) -> &dyn ControlPlanePort {
-        &self.cp
+            network: BackendNetworkPolicy::default(),
+        },
+        control: Arc::new(cp),
     }
 }
 
@@ -1065,24 +1049,12 @@ fn build_remote_runtime_with_signal(
 
     let runtime = DaemonRuntime::with_settling_timeout(
         DaemonDependencies {
-            machine_id: caller_mid.clone(),
-            identity: Arc::new(StaticMachineIdentity(caller_mid)),
             default_cwd: std::env::temp_dir(),
             shell_command: ("/bin/sh".to_string(), vec!["-c".to_string()]),
-            agent_env_builder: Arc::new(|_| BTreeMap::new()),
-            terminal_env_builder: Arc::new(|_| BTreeMap::new()),
-            storage_lease_mode: StorageLeaseMode::OnlineHost,
-            storage_lease: None,
             engine,
             history: Arc::new(MemoryHistory::default()),
             inbox: Arc::clone(inbox) as Arc<dyn InboxStorePort>,
             projects: caller_projects,
-            schedule_repo: Arc::new(UnavailableScheduleRepo),
-            schedule_ledger: Arc::new(UnavailableScheduleLedger),
-            automation_store: Arc::new(UnavailableAutomationStore),
-            automation_sandbox: Arc::new(UnavailableAutomationSandbox),
-            pr_poller_store: Arc::new(UnavailablePrPollerStore),
-            github_poller: Arc::new(lody_ports::UnavailableGithubPollerClient),
             diff_store: Arc::new(RecordingDiff::default()),
             artifacts: Arc::new(StubRemoteArtifacts(ManagedArtifactSource::Disabled)),
             acp: Arc::new(CountingRemoteAcpLauncher {
@@ -1090,11 +1062,11 @@ fn build_remote_runtime_with_signal(
                 launches: Arc::clone(launches),
                 seed_prompt_signal: seed_prompt_signal.clone(),
             }),
-            pty: Arc::new(lody_ports::UnavailablePtyPort),
             worktree: Arc::new(RecordingWorktree::default()),
             backend,
             clock,
             ids: Arc::new(SequentialIdGenerator::default()),
+            ..crate::support::noop_deps(caller_mid.clone())
         },
         Duration::from_millis(80),
     )
@@ -1169,7 +1141,7 @@ fn build_remote_runtime_with_clock(
     clock: Arc<VirtualClock>,
 ) -> DaemonRuntime {
     let backend: Option<Arc<dyn BackendPort>> =
-        cp.map(|c| Arc::new(RemoteTestBackend::new(c)) as Arc<dyn BackendPort>);
+        cp.map(|c| Arc::new(remote_test_backend(c)) as Arc<dyn BackendPort>);
     build_remote_runtime_with_backend(caller_hub, inbox, launches, backend, clock)
 }
 
@@ -1330,8 +1302,7 @@ async fn setup_remote_env_with_clock(
     Arc<AtomicUsize>,
     Arc<VirtualClock>,
 ) {
-    let backend =
-        with_backend.then(|| Arc::new(RemoteTestBackend::new(cp)) as Arc<dyn BackendPort>);
+    let backend = with_backend.then(|| Arc::new(remote_test_backend(cp)) as Arc<dyn BackendPort>);
     setup_remote_env_with_backend(backend, encrypted).await
 }
 
@@ -2244,7 +2215,7 @@ async fn remote_dispatch_recovers_failed_push_on_retry_and_startup_with_revalida
             &caller_hub,
             &inbox,
             &launches,
-            Some(Arc::new(RemoteTestBackend::new(cp)) as Arc<dyn BackendPort>),
+            Some(Arc::new(remote_test_backend(cp)) as Arc<dyn BackendPort>),
             Arc::new(VirtualClock::new(1_770_000_000_000)),
         );
         let handle_chat = Arc::new(BridgedRemoteSyncHandle::new(
@@ -3007,7 +2978,7 @@ struct DynamicControlPlaneSlot {
 
 impl DynamicControlPlaneSlot {
     fn new(cp: RemoteTestControlPlane) -> Arc<Self> {
-        let profile = RemoteTestBackend::new(RemoteTestControlPlane {
+        let profile = remote_test_backend(RemoteTestControlPlane {
             auth_user: None,
             denied_machines: BTreeSet::new(),
             denied_projects: BTreeSet::new(),
@@ -3948,52 +3919,37 @@ impl ControlPlanePort for CloudWakeTestControlPlane {
     }
 }
 
-struct CloudWakeTestBackend {
-    profile: BackendProfile,
+fn cloud_wake_test_backend(
     cp: Arc<CloudWakeTestControlPlane>,
-}
-
-impl CloudWakeTestBackend {
-    fn new(cp: Arc<CloudWakeTestControlPlane>) -> Self {
-        Self {
-            profile: BackendProfile {
-                profile_id: ProfileId("prof-cloud-wake-test".to_string()),
-                server_origin: "https://example.invalid".to_string(),
-                discovery: WellKnownDiscoveryDocument {
-                    schema_version: 1,
-                    instance_id: "inst-cloud-wake-test".to_string(),
-                    control_api_url: "https://example.invalid/api".to_string(),
-                    auth_issuer_url: "https://example.invalid/auth".to_string(),
-                    site_origin: None,
-                    auth_methods: vec![AuthMethodDescriptor::PersonalAccessToken],
-                    streams_sync_url: None,
-                    blob_service_url: None,
-                    artifact_mirror_url: None,
-                    preview_tunnel_url: None,
-                    iroh_relays: None,
-                    capabilities: CapabilitySet::default(),
-                },
-                network: BackendNetworkPolicy::default(),
+) -> StaticBackend<CloudWakeTestControlPlane> {
+    StaticBackend {
+        profile: BackendProfile {
+            profile_id: ProfileId("prof-cloud-wake-test".to_string()),
+            server_origin: "https://example.invalid".to_string(),
+            discovery: WellKnownDiscoveryDocument {
+                schema_version: 1,
+                instance_id: "inst-cloud-wake-test".to_string(),
+                control_api_url: "https://example.invalid/api".to_string(),
+                auth_issuer_url: "https://example.invalid/auth".to_string(),
+                site_origin: None,
+                auth_methods: vec![AuthMethodDescriptor::PersonalAccessToken],
+                streams_sync_url: None,
+                blob_service_url: None,
+                artifact_mirror_url: None,
+                preview_tunnel_url: None,
+                iroh_relays: None,
+                capabilities: CapabilitySet::default(),
             },
-            cp,
-        }
-    }
-}
-
-impl BackendPort for CloudWakeTestBackend {
-    fn profile(&self) -> &BackendProfile {
-        &self.profile
-    }
-
-    fn control_plane(&self) -> &dyn ControlPlanePort {
-        self.cp.as_ref()
+            network: BackendNetworkPolicy::default(),
+        },
+        control: cp,
     }
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn remote_dispatch_wakes_offline_and_guards_online_cloud_machines() {
     let cp = CloudWakeTestControlPlane::new(Some("user-1"));
-    let backend: Arc<dyn BackendPort> = Arc::new(CloudWakeTestBackend::new(Arc::clone(&cp)));
+    let backend: Arc<dyn BackendPort> = Arc::new(cloud_wake_test_backend(Arc::clone(&cp)));
     let (runtime, caller_hub, remote_hub, remote_handle, _inbox, _launches, _clock) =
         setup_remote_env_with_backend(Some(backend), false).await;
     let ws = WorkspaceId("ws-remote-1".to_string());
@@ -4383,7 +4339,7 @@ async fn remote_dispatch_wakes_offline_and_guards_online_cloud_machines() {
 
 struct SettleSignalInbox {
     inner: MemoryInbox,
-    settled_turns: Mutex<Vec<String>>,
+    settled_turns: Mutex<Vec<(String, OperationItemStatus)>>,
     settle_tx: tokio::sync::watch::Sender<u64>,
 }
 
@@ -4397,26 +4353,24 @@ impl SettleSignalInbox {
         })
     }
 
-    async fn wait_for_settled_turn(&self, turn_id: &str) {
+    async fn wait_for_settled_turn(&self, turn_id: &str) -> OperationItemStatus {
         let mut rx = self.settle_tx.subscribe();
         tokio::time::timeout(Duration::from_secs(5), async {
             loop {
-                if self
+                if let Some((_, status)) = self
                     .settled_turns
                     .lock()
                     .expect("settled_turns")
                     .iter()
-                    .any(|id| id == turn_id)
+                    .find(|(id, _)| id == turn_id)
                 {
-                    return;
+                    return *status;
                 }
-                if rx.changed().await.is_err() {
-                    break;
-                }
+                rx.changed().await.expect("settle signal");
             }
         })
         .await
-        .expect("turn settlement hook fired");
+        .expect("turn settlement hook fired")
     }
 }
 
@@ -4461,7 +4415,7 @@ impl InboxStorePort for SettleSignalInbox {
         &self,
         _target_session_id: &str,
         user_turn_id: &str,
-        _status: OperationItemStatus,
+        status: OperationItemStatus,
         _assistant_turn_id: Option<&str>,
         _output_text: Option<&str>,
         _error: Option<&OperationItemError>,
@@ -4471,7 +4425,7 @@ impl InboxStorePort for SettleSignalInbox {
         self.settled_turns
             .lock()
             .expect("settled_turns")
-            .push(user_turn_id.to_string());
+            .push((user_turn_id.to_string(), status));
         self.settle_tx.send_modify(|n| *n = n.wrapping_add(1));
         Ok(Vec::new())
     }
@@ -4567,36 +4521,25 @@ async fn delegated_turn_completion_wakes_remote_cloud_requester_only_for_non_sta
             power_state: "starting".to_string(),
         }),
     );
-    let backend: Arc<dyn BackendPort> = Arc::new(CloudWakeTestBackend::new(Arc::clone(&cp)));
+    let backend: Arc<dyn BackendPort> = Arc::new(cloud_wake_test_backend(Arc::clone(&cp)));
     let inbox = SettleSignalInbox::new();
+    let cwd = tempfile::tempdir().expect("agent cwd");
     let runtime = DaemonRuntime::with_settling_timeout(
         DaemonDependencies {
-            machine_id: exec_mid.clone(),
-            identity: Arc::new(StaticMachineIdentity(exec_mid)),
-            default_cwd: PathBuf::from("/tmp/lody-completion-wake-test"),
+            default_cwd: cwd.path().to_path_buf(),
             shell_command: ("/bin/sh".to_string(), vec!["-c".to_string()]),
-            agent_env_builder: Arc::new(|_| BTreeMap::new()),
-            terminal_env_builder: Arc::new(|_| BTreeMap::new()),
-            storage_lease_mode: StorageLeaseMode::OnlineHost,
-            storage_lease: None,
             engine: Arc::new(RepoEngineClient::new(Arc::clone(&hub))),
             history: Arc::new(MemoryHistory::default()),
             inbox: Arc::clone(&inbox) as Arc<dyn InboxStorePort>,
             projects: Arc::new(CallerLocalProjects(Vec::new())),
-            schedule_repo: Arc::new(UnavailableScheduleRepo),
-            schedule_ledger: Arc::new(UnavailableScheduleLedger),
-            automation_store: Arc::new(UnavailableAutomationStore),
-            automation_sandbox: Arc::new(UnavailableAutomationSandbox),
-            pr_poller_store: Arc::new(UnavailablePrPollerStore),
-            github_poller: Arc::new(lody_ports::UnavailableGithubPollerClient),
             diff_store: Arc::new(RecordingDiff::default()),
             artifacts: Arc::new(StubRemoteArtifacts(ManagedArtifactSource::Disabled)),
             acp: Arc::new(CompletingWakeTestAcpLauncher),
-            pty: Arc::new(lody_ports::UnavailablePtyPort),
             worktree: Arc::new(RecordingWorktree::default()),
             backend: Some(backend),
             clock: Arc::new(VirtualClock::new(1_770_000_000_000)),
             ids: Arc::new(SequentialIdGenerator::default()),
+            ..crate::support::noop_deps(exec_mid.clone())
         },
         Duration::from_millis(20),
     )
@@ -4716,19 +4659,28 @@ async fn delegated_turn_completion_wakes_remote_cloud_requester_only_for_non_sta
         true,
     );
     runtime.notify_data_plane_room_changed(&ws, &DataPlaneRoom::Meta);
-    inbox.wait_for_settled_turn("turn-standalone").await;
+    assert_eq!(
+        inbox.wait_for_settled_turn("turn-standalone").await,
+        OperationItemStatus::Succeeded
+    );
     assert!(cp.take_wakes().is_empty());
 
     // 2. Non-standalone personal-machine-requested turn settles without waking requester.
     seed_delegated_turn("sess-exec-user", "turn-user-req", "sess-req-user", false);
     runtime.notify_data_plane_room_changed(&ws, &DataPlaneRoom::Meta);
-    inbox.wait_for_settled_turn("turn-user-req").await;
+    assert_eq!(
+        inbox.wait_for_settled_turn("turn-user-req").await,
+        OperationItemStatus::Succeeded
+    );
     assert!(cp.take_wakes().is_empty());
 
     // 3. Non-standalone Cloud-Machine-requested turn settles and fires best-effort wake.
     seed_delegated_turn("sess-exec-cloud", "turn-cloud-req", "sess-req-cloud", false);
     runtime.notify_data_plane_room_changed(&ws, &DataPlaneRoom::Meta);
-    inbox.wait_for_settled_turn("turn-cloud-req").await;
+    assert_eq!(
+        inbox.wait_for_settled_turn("turn-cloud-req").await,
+        OperationItemStatus::Succeeded
+    );
     cp.wait_for_wake_count(1).await;
     let wakes = cp.take_wakes();
     assert_eq!(wakes.len(), 1);

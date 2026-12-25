@@ -656,16 +656,11 @@ pub trait MobileTodayEventListener: Send + Sync {
 pub(crate) struct MobileTodayState {
     pub(crate) manager: Arc<TodayManager>,
     listener: Arc<Mutex<Option<Arc<dyn MobileTodayEventListener>>>>,
-    repo_meta: Option<Arc<RepoTodayMetaStore>>,
-    title_resolver: Option<Arc<MetaSessionTitleResolver>>,
+    repo_meta: Arc<RepoTodayMetaStore>,
+    title_resolver: Arc<MetaSessionTitleResolver>,
 }
 
 impl MobileTodayState {
-    pub(crate) fn new(clock: Arc<dyn ClockPort>) -> Self {
-        let manager = Arc::new(TodayManager::new(clock));
-        Self::from_manager(manager, None, None)
-    }
-
     pub(crate) fn new_with_repo(
         clock: Arc<dyn ClockPort>,
         repo_client: Arc<RepoClient>,
@@ -687,14 +682,6 @@ impl MobileTodayState {
             )
             .with_repo_client(repo_client),
         );
-        Self::from_manager(manager, Some(repo_meta), Some(title_resolver))
-    }
-
-    fn from_manager(
-        manager: Arc<TodayManager>,
-        repo_meta: Option<Arc<RepoTodayMetaStore>>,
-        title_resolver: Option<Arc<MetaSessionTitleResolver>>,
-    ) -> Self {
         let listener: Arc<Mutex<Option<Arc<dyn MobileTodayEventListener>>>> =
             Arc::new(Mutex::new(None));
         let listener_for_cb = Arc::clone(&listener);
@@ -728,24 +715,6 @@ impl MobileTodayState {
         }
     }
 
-    pub(crate) fn attach_repo_client(
-        &self,
-        repo_client: Arc<RepoClient>,
-        e2ee_engine: Option<Arc<dyn ClientE2eeEngine>>,
-        remote_id: Option<String>,
-    ) {
-        if let Some(ref meta) = self.repo_meta {
-            meta.attach_repo_client(Arc::clone(&repo_client));
-            meta.attach_e2ee_engine(e2ee_engine.clone());
-            meta.attach_remote_id(remote_id.clone());
-        }
-        if let Some(ref resolver) = self.title_resolver {
-            resolver.attach_repo_client(Arc::clone(&repo_client));
-        }
-        self.manager
-            .attach_repo_client(repo_client, e2ee_engine, remote_id);
-    }
-
     pub(crate) fn attach_runtime(
         &self,
         repo_client: Arc<RepoClient>,
@@ -753,14 +722,16 @@ impl MobileTodayState {
         remote_id: Option<String>,
         runtime: &Arc<LodyClientRuntime>,
     ) {
-        if let Some(ref meta) = self.repo_meta {
-            meta.attach_runtime(runtime);
-        }
-        if let Some(ref resolver) = self.title_resolver {
-            resolver.attach_runtime(runtime);
-        }
+        self.repo_meta.attach_runtime(runtime);
+        self.title_resolver.attach_runtime(runtime);
         self.manager.attach_runtime(runtime);
-        self.attach_repo_client(repo_client, e2ee_engine, remote_id);
+        self.repo_meta.attach_repo_client(Arc::clone(&repo_client));
+        self.repo_meta.attach_e2ee_engine(e2ee_engine.clone());
+        self.repo_meta.attach_remote_id(remote_id.clone());
+        self.title_resolver
+            .attach_repo_client(Arc::clone(&repo_client));
+        self.manager
+            .attach_repo_client(repo_client, e2ee_engine, remote_id);
         self.manager.start_meta_watcher();
     }
 

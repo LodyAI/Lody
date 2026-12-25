@@ -5,16 +5,13 @@ use super::{
 use crate::app_service::git_hosts::store::GitHostStore;
 use crate::app_service::git_hosts::types::{GitHostAuthMode, GitHostKind, GitHostUpsertInput};
 use crate::github_poller::HttpGithubPollerClient;
-use crate::test_support::{NoopAcp, NoopArtifacts, NoopDiff, NoopHistory, NoopInbox};
 use crate::{DaemonDependencies, DaemonRuntime};
 use lody_app::{LocalProjectRecord, MachineId, PortResult, SessionId, WorkspaceId};
 use lody_engine::{LoroEngineHub, RepoEngineClient};
 use lody_ports::{
     AutomationStorePort, ClockPort, DataPlaneSyncPort, GithubPollError, GithubPollerClientPort,
     GithubPullRequestSnapshot, GithubWorkflowRunsSnapshot, LocalProjectGitSummary, LocalProjectId,
-    ManagedArtifactSource, PrPollerStorePort, ProjectStorePort, SequentialIdGenerator,
-    StaticMachineIdentity, StorageLeaseMode, UnavailableAutomationSandbox, UnavailablePtyPort,
-    UnavailableScheduleLedger, UnavailableScheduleRepo, UserId, VirtualClock,
+    PrPollerStorePort, ProjectStorePort, SequentialIdGenerator, UserId, VirtualClock,
 };
 use lody_sqlite::{SqliteAutomationStore, SqliteDataLayout, SqlitePrPollerStore};
 use lody_worktree::GitWorktreeManager;
@@ -128,32 +125,16 @@ fn make_runtime(
     let poller_store =
         Arc::new(SqlitePrPollerStore::open(tmp.path().join("pr-poller.sqlite")).unwrap());
     let deps = DaemonDependencies {
-        machine_id: mid.clone(),
-        identity: Arc::new(StaticMachineIdentity(mid)),
         default_cwd: tmp.path().to_path_buf(),
-        shell_command: ("/bin/sh".to_owned(), vec![]),
-        agent_env_builder: Arc::new(|_| BTreeMap::new()),
-        terminal_env_builder: Arc::new(|_| BTreeMap::new()),
-        storage_lease_mode: StorageLeaseMode::OnlineHost,
         engine: Arc::new(RepoEngineClient::new(Arc::clone(&hub))),
-        inbox: Arc::new(NoopInbox),
-        history: Arc::new(NoopHistory),
         projects: Arc::new(MemProjects::default()),
         worktree: Arc::new(GitWorktreeManager::new(tmp.path().join("wt"))),
-        diff_store: Arc::new(NoopDiff),
-        artifacts: Arc::new(NoopArtifacts(ManagedArtifactSource::Disabled)),
-        acp: Arc::new(NoopAcp),
-        pty: Arc::new(UnavailablePtyPort),
-        backend: None,
         clock,
         ids: Arc::new(SequentialIdGenerator::new(1)),
-        schedule_repo: Arc::new(UnavailableScheduleRepo),
-        schedule_ledger: Arc::new(UnavailableScheduleLedger),
         automation_store: Arc::clone(&auto_store) as Arc<dyn AutomationStorePort>,
-        automation_sandbox: Arc::new(UnavailableAutomationSandbox),
         pr_poller_store: Arc::clone(&poller_store) as Arc<dyn PrPollerStorePort>,
         github_poller: gh_client,
-        storage_lease: None,
+        ..crate::test_support::noop_deps(mid.clone())
     };
     let mut runtime =
         DaemonRuntime::new(deps).with_data_plane(Arc::clone(&hub) as Arc<dyn DataPlaneSyncPort>);

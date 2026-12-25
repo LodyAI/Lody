@@ -349,6 +349,8 @@ export type CreateOptions = CommonOptions &
     sessionOwnerUserId?: string;
     parent?: string;
     useCurrentSessionAsParent?: boolean;
+    /** CLI `--standalone`: `conversationPlacement` of kind `standalone`. */
+    standalone?: boolean;
     /** Mutually exclusive logical placement: standalone fire-and-forget vs sub-conversation. */
     conversationPlacement?: SessionCreatePlacement;
     repo?: string;
@@ -4742,6 +4744,16 @@ async function planNewTopLevelSessionOrderKey(
 }
 
 /** Resolve once, then persist this JSON before retryable Session materialization. */
+function resolveCreatePlacement(options: CreateOptions): SessionCreatePlacement | undefined {
+  if (!options.standalone) return options.conversationPlacement;
+  if (normalizeCliValue(options.parent) || options.useCurrentSessionAsParent === true) {
+    throw new Error(
+      'Pass --standalone without --parent or --use-current-session-as-parent: those open a Tab.'
+    );
+  }
+  return { kind: 'standalone' };
+}
+
 export async function prepareSessionInput(
   auth: AuthContext,
   workspace: WorkspaceSummary,
@@ -4757,6 +4769,7 @@ export async function prepareSessionInput(
       'Per-session --env overrides are no longer persisted. Configure environment variables on the agent config instead.'
     );
   }
+  const conversationPlacement = resolveCreatePlacement(options);
   await ensureSessionCreateWorkspaceMetaFresh({
     manager,
     workspaceId: workspace.id as WorkspaceId,
@@ -4910,13 +4923,12 @@ export async function prepareSessionInput(
   // the generated title lands, which for ACP-owned titles is after the first turn.
   const title = normalizeCliValue(options.title);
   const draftTitle = title ? undefined : deriveDraftSessionTitle(prompt);
-  const isStandaloneCreate =
-    !parentSessionId && options.conversationPlacement?.kind === 'standalone';
+  const isStandaloneCreate = !parentSessionId && conversationPlacement?.kind === 'standalone';
   const logicalParentConversationId: SessionId | null | undefined = parentSessionId
     ? undefined
-    : options.conversationPlacement?.kind === 'standalone'
+    : conversationPlacement?.kind === 'standalone'
       ? null
-      : options.conversationPlacement?.parentConversationId;
+      : conversationPlacement?.parentConversationId;
   const orderKey = await planNewTopLevelSessionOrderKey(manager, {
     id: sessionId,
     ...(parentSessionId ? { parentSessionId } : {}),
@@ -4925,20 +4937,6 @@ export async function prepareSessionInput(
       ? { parentConversationId: logicalParentConversationId }
       : {}),
   });
-  // Copy a named section once, when creating an independent conversation.
-  // A Tab belongs to its owner and an explicit standalone placement wins.
-  const parentId =
-    parentSessionId || logicalParentConversationId === null
-      ? undefined
-      : (logicalParentConversationId ?? openedByRootSessionId ?? openedBySessionId);
-  const parentDoc = parentId
-    ? await manager.repo.getDocMeta(getSessionRoomId(parentId))
-    : undefined;
-  const parent =
-    parentDoc && !isLoroRepoDocDeleted(parentDoc)
-      ? (parentDoc.meta as SessionMeta | undefined)
-      : undefined;
-  const inheritedSection = parent?.isPinned && !parent.isArchived ? parent.pinSectionId : undefined;
   const meta = {
     id: sessionId,
     machineId: targetMachine.id,
@@ -4956,7 +4954,6 @@ export async function prepareSessionInput(
     }),
     agentConfigId: agentConfig.id,
     ...(orderKey ? { orderKey } : {}),
-    ...(inheritedSection ? { isPinned: true, pinSectionId: inheritedSection } : {}),
     ...(title ? { title, titleSource: 'user' as const } : {}),
     ...(draftTitle ? { title: draftTitle, titleSource: 'draft' as const } : {}),
     ...(project ? { project } : {}),
@@ -6189,6 +6186,10 @@ const sessionCreateCommand = new Command('create')
   )
   .option('--parent <sessionId>', 'Parent session whose work context should be reused')
   .option('--use-current-session-as-parent', 'Use LODY_SESSION_ID as the parent session')
+  .option(
+    '--standalone',
+    'Create a top-level conversation even when run inside a session, instead of a sub-conversation'
+  )
   .option('--title <title>', 'Fixed session title (default: generated from the prompt)')
   .option('--repo <owner/repo>', 'GitHub repository to attach')
   .option('--gitlab-repo <group/repo>', 'GitLab repository path to attach')

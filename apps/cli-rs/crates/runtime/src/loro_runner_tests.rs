@@ -1,7 +1,4 @@
 use crate::loro_session_runner::LoroSessionRunner;
-use crate::test_support::{
-    NoopAcp, NoopArtifacts, NoopDiff, NoopHistory, NoopInbox, NoopProjects, NoopWorktree,
-};
 use crate::{DaemonDependencies, SystemClock, SystemIdGenerator};
 use lody_app::{MachineId, WorkspaceId};
 use lody_kernel::{
@@ -10,11 +7,8 @@ use lody_kernel::{
 };
 use lody_ports::{
     AcpEventSink, AcpLauncherPort, AcpSessionPort, AcpSpawnSpec, DataPlaneDelta, DataPlaneRoom,
-    DataPlaneSyncPort, DataPlaneSyncResult, EnginePort, LocalProjectId, ManagedArtifactSource,
-    PortError, PortErrorKind, PortResult, SessionId, SessionMetaSnapshot, StaticMachineIdentity,
-    StorageLeaseMode, UnavailableAutomationSandbox, UnavailableAutomationStore,
-    UnavailablePrPollerStore, UnavailableScheduleLedger, UnavailableScheduleRepo,
-    WorkspaceSecurityMode, WorktreeLease, WorktreePort,
+    DataPlaneSyncPort, DataPlaneSyncResult, EnginePort, LocalProjectId, PortError, PortErrorKind,
+    PortResult, SessionId, SessionMetaSnapshot, WorkspaceSecurityMode, WorktreeLease, WorktreePort,
 };
 use parking_lot::{Mutex, RwLock};
 use serde_json::{Value, json};
@@ -197,29 +191,6 @@ impl DataPlaneSyncPort for MetaCaptureDataPlane {
     }
 }
 
-struct StubEngine;
-impl EnginePort for StubEngine {
-    fn is_connected(&self) -> bool {
-        true
-    }
-    fn read_workspace_security_mode(&self, _: &WorkspaceId) -> PortResult<WorkspaceSecurityMode> {
-        Ok(WorkspaceSecurityMode::Plaintext)
-    }
-    fn read_session_meta(
-        &self,
-        _: &WorkspaceId,
-        _: &SessionId,
-    ) -> PortResult<Option<SessionMetaSnapshot>> {
-        Ok(None)
-    }
-    fn upsert_session_meta(&self, _: &SessionMetaSnapshot) -> PortResult<()> {
-        Ok(())
-    }
-    fn set_message_queue_paused(&self, _: &WorkspaceId, _: &SessionId, _: bool) -> PortResult<()> {
-        Ok(())
-    }
-}
-
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn out_of_turn_commands_config_and_native_activity_persist_in_loro_runner() {
     let mid = MachineId("m_unit".to_string());
@@ -231,32 +202,7 @@ async fn out_of_turn_commands_config_and_native_activity_persist_in_loro_runner(
         Arc::new(SystemIdGenerator::new()),
     ));
     let deps = Arc::new(DaemonDependencies {
-        machine_id: mid.clone(),
-        identity: Arc::new(StaticMachineIdentity(mid.clone())),
-        default_cwd: PathBuf::from("."),
-        shell_command: ("/bin/sh".to_string(), Vec::new()),
-        agent_env_builder: Arc::new(|_| BTreeMap::new()),
-        terminal_env_builder: Arc::new(|_| BTreeMap::new()),
-        storage_lease_mode: StorageLeaseMode::OnlineHost,
-        storage_lease: None,
-        engine: Arc::new(StubEngine),
-        history: Arc::new(NoopHistory),
-        inbox: Arc::new(NoopInbox),
-        projects: Arc::new(NoopProjects),
-        schedule_repo: Arc::new(UnavailableScheduleRepo),
-        schedule_ledger: Arc::new(UnavailableScheduleLedger),
-        automation_store: Arc::new(UnavailableAutomationStore),
-        automation_sandbox: Arc::new(UnavailableAutomationSandbox),
-        pr_poller_store: Arc::new(UnavailablePrPollerStore),
-        github_poller: Arc::new(lody_ports::UnavailableGithubPollerClient),
-        diff_store: Arc::new(NoopDiff),
-        artifacts: Arc::new(NoopArtifacts(ManagedArtifactSource::Disabled)),
-        acp: Arc::new(NoopAcp),
-        pty: Arc::new(lody_ports::UnavailablePtyPort),
-        worktree: Arc::new(NoopWorktree),
-        backend: None,
-        clock: Arc::new(SystemClock::new()),
-        ids: Arc::new(SystemIdGenerator::new()),
+        ..crate::test_support::noop_deps(mid.clone())
     });
 
     let runner = LoroSessionRunner::new(
@@ -529,32 +475,9 @@ async fn prepare_workdir_archive_race_preserves_worktree_and_ignored_files() {
 
     let dp = Arc::new(MetaCaptureDataPlane::default());
     let deps = Arc::new(DaemonDependencies {
-        machine_id: mid.clone(),
-        identity: Arc::new(StaticMachineIdentity(mid.clone())),
         default_cwd: data_dir.clone(),
-        shell_command: ("/bin/sh".to_string(), Vec::new()),
-        agent_env_builder: Arc::new(|_| BTreeMap::new()),
-        terminal_env_builder: Arc::new(|_| BTreeMap::new()),
-        storage_lease_mode: StorageLeaseMode::OnlineHost,
-        storage_lease: None,
-        engine: Arc::new(StubEngine),
-        history: Arc::new(NoopHistory),
-        inbox: Arc::new(NoopInbox),
-        projects: Arc::new(NoopProjects),
-        schedule_repo: Arc::new(UnavailableScheduleRepo),
-        schedule_ledger: Arc::new(UnavailableScheduleLedger),
-        automation_store: Arc::new(UnavailableAutomationStore),
-        automation_sandbox: Arc::new(UnavailableAutomationSandbox),
-        pr_poller_store: Arc::new(UnavailablePrPollerStore),
-        github_poller: Arc::new(lody_ports::UnavailableGithubPollerClient),
-        diff_store: Arc::new(NoopDiff),
-        artifacts: Arc::new(NoopArtifacts(ManagedArtifactSource::Disabled)),
-        acp: Arc::new(NoopAcp),
-        pty: Arc::new(lody_ports::UnavailablePtyPort),
         worktree: gated_wt as Arc<dyn WorktreePort>,
-        backend: None,
-        clock: Arc::new(SystemClock::new()),
-        ids: Arc::new(SystemIdGenerator::new()),
+        ..crate::test_support::noop_deps(mid.clone())
     });
 
     let sink = LoroHistorySink {
@@ -674,32 +597,7 @@ async fn recover_local_pre_acp_steer_propagates_promotion_failures_and_is_idempo
         Arc::new(SystemIdGenerator::new()),
     ));
     let deps = Arc::new(DaemonDependencies {
-        machine_id: mid.clone(),
-        identity: Arc::new(StaticMachineIdentity(mid.clone())),
-        default_cwd: PathBuf::from("."),
-        shell_command: ("/bin/sh".to_string(), Vec::new()),
-        agent_env_builder: Arc::new(|_| BTreeMap::new()),
-        terminal_env_builder: Arc::new(|_| BTreeMap::new()),
-        storage_lease_mode: StorageLeaseMode::OnlineHost,
-        storage_lease: None,
-        engine: Arc::new(StubEngine),
-        history: Arc::new(NoopHistory),
-        inbox: Arc::new(NoopInbox),
-        projects: Arc::new(NoopProjects),
-        schedule_repo: Arc::new(UnavailableScheduleRepo),
-        schedule_ledger: Arc::new(UnavailableScheduleLedger),
-        automation_store: Arc::new(UnavailableAutomationStore),
-        automation_sandbox: Arc::new(UnavailableAutomationSandbox),
-        pr_poller_store: Arc::new(UnavailablePrPollerStore),
-        github_poller: Arc::new(lody_ports::UnavailableGithubPollerClient),
-        diff_store: Arc::new(NoopDiff),
-        artifacts: Arc::new(NoopArtifacts(ManagedArtifactSource::Disabled)),
-        acp: Arc::new(NoopAcp),
-        pty: Arc::new(lody_ports::UnavailablePtyPort),
-        worktree: Arc::new(NoopWorktree),
-        backend: None,
-        clock: Arc::new(SystemClock::new()),
-        ids: Arc::new(SystemIdGenerator::new()),
+        ..crate::test_support::noop_deps(mid.clone())
     });
     let runner = LoroSessionRunner::new(
         deps,
@@ -1032,34 +930,12 @@ fn setup_handoff_runner_with_dp(
     ));
     let repo = Arc::new(lody_engine::RepoEngineClient::new(Arc::clone(&hub)));
     let deps = Arc::new(DaemonDependencies {
-        machine_id: mid_a.clone(),
-        identity: Arc::new(StaticMachineIdentity(mid_a.clone())),
         default_cwd: data_dir.to_path_buf(),
-        shell_command: ("/bin/sh".to_string(), Vec::new()),
-        agent_env_builder: Arc::new(|_| BTreeMap::new()),
-        terminal_env_builder: Arc::new(|_| BTreeMap::new()),
-        storage_lease_mode: StorageLeaseMode::OnlineHost,
-        storage_lease: None,
         engine: repo,
-        history: Arc::new(NoopHistory),
-        inbox: Arc::new(NoopInbox),
-        projects: Arc::new(NoopProjects),
-        schedule_repo: Arc::new(UnavailableScheduleRepo),
-        schedule_ledger: Arc::new(UnavailableScheduleLedger),
-        automation_store: Arc::new(UnavailableAutomationStore),
-        automation_sandbox: Arc::new(UnavailableAutomationSandbox),
-        pr_poller_store: Arc::new(UnavailablePrPollerStore),
-        github_poller: Arc::new(lody_ports::UnavailableGithubPollerClient),
-        diff_store: Arc::new(NoopDiff),
-        artifacts: Arc::new(NoopArtifacts(ManagedArtifactSource::Disabled)),
         acp: Arc::new(HandoffAcpLauncher {
             state: Arc::clone(&acp_state),
         }),
-        pty: Arc::new(lody_ports::UnavailablePtyPort),
-        worktree: Arc::new(NoopWorktree),
-        backend: None,
-        clock: Arc::new(SystemClock::new()),
-        ids: Arc::new(SystemIdGenerator::new()),
+        ..crate::test_support::noop_deps(mid_a.clone())
     });
     let runner = LoroSessionRunner::new(
         deps,
@@ -2079,32 +1955,9 @@ async fn notify_room_changed_meta_coalesces_bursts_and_runs_single_pass_lifecycl
         Arc::new(SystemIdGenerator::new()),
     ));
     let deps = Arc::new(DaemonDependencies {
-        machine_id: mid.clone(),
-        identity: Arc::new(StaticMachineIdentity(mid.clone())),
         default_cwd: temp.path().to_path_buf(),
-        shell_command: ("/bin/sh".to_string(), Vec::new()),
-        agent_env_builder: Arc::new(|_| BTreeMap::new()),
-        terminal_env_builder: Arc::new(|_| BTreeMap::new()),
-        storage_lease_mode: StorageLeaseMode::OnlineHost,
-        storage_lease: None,
-        engine: Arc::new(StubEngine),
-        history: Arc::new(NoopHistory),
-        inbox: Arc::new(NoopInbox),
-        projects: Arc::new(NoopProjects),
-        schedule_repo: Arc::new(UnavailableScheduleRepo),
-        schedule_ledger: Arc::new(UnavailableScheduleLedger),
-        automation_store: Arc::new(UnavailableAutomationStore),
-        automation_sandbox: Arc::new(UnavailableAutomationSandbox),
-        pr_poller_store: Arc::new(UnavailablePrPollerStore),
-        github_poller: Arc::new(lody_ports::UnavailableGithubPollerClient),
-        diff_store: Arc::new(NoopDiff),
-        artifacts: Arc::new(NoopArtifacts(ManagedArtifactSource::Disabled)),
-        acp: Arc::new(NoopAcp),
-        pty: Arc::new(lody_ports::UnavailablePtyPort),
         worktree: Arc::clone(&wt) as Arc<dyn WorktreePort>,
-        backend: None,
-        clock: Arc::new(SystemClock::new()),
-        ids: Arc::new(SystemIdGenerator::new()),
+        ..crate::test_support::noop_deps(mid.clone())
     });
     let runner = LoroSessionRunner::new(
         deps,
@@ -2289,32 +2142,9 @@ async fn collect_workspace_pr_poll_targets_uses_single_pass_projection_without_p
     });
     let runtime = crate::DaemonRuntime::with_settling_timeout(
         DaemonDependencies {
-            machine_id: mid.clone(),
-            identity: Arc::new(StaticMachineIdentity(mid.clone())),
             default_cwd: temp.path().to_path_buf(),
-            shell_command: ("/bin/sh".to_string(), Vec::new()),
-            agent_env_builder: Arc::new(|_| BTreeMap::new()),
-            terminal_env_builder: Arc::new(|_| BTreeMap::new()),
-            storage_lease_mode: StorageLeaseMode::OnlineHost,
-            storage_lease: None,
             engine: Arc::clone(&engine) as Arc<dyn EnginePort>,
-            history: Arc::new(NoopHistory),
-            inbox: Arc::new(NoopInbox),
-            projects: Arc::new(NoopProjects),
-            schedule_repo: Arc::new(UnavailableScheduleRepo),
-            schedule_ledger: Arc::new(UnavailableScheduleLedger),
-            automation_store: Arc::new(UnavailableAutomationStore),
-            automation_sandbox: Arc::new(UnavailableAutomationSandbox),
-            pr_poller_store: Arc::new(UnavailablePrPollerStore),
-            github_poller: Arc::new(lody_ports::UnavailableGithubPollerClient),
-            diff_store: Arc::new(NoopDiff),
-            artifacts: Arc::new(NoopArtifacts(ManagedArtifactSource::Disabled)),
-            acp: Arc::new(NoopAcp),
-            pty: Arc::new(lody_ports::UnavailablePtyPort),
-            worktree: Arc::new(NoopWorktree),
-            backend: None,
-            clock: Arc::new(SystemClock::new()),
-            ids: Arc::new(SystemIdGenerator::new()),
+            ..crate::test_support::noop_deps(mid.clone())
         },
         Duration::from_millis(50),
     )
@@ -2447,32 +2277,9 @@ async fn meta_scan_unavailable_preserves_live_session_slot_and_skips_tombstone_w
         Arc::new(SystemIdGenerator::new()),
     ));
     let deps = Arc::new(DaemonDependencies {
-        machine_id: mid.clone(),
-        identity: Arc::new(StaticMachineIdentity(mid.clone())),
         default_cwd: temp.path().to_path_buf(),
-        shell_command: ("/bin/sh".to_string(), Vec::new()),
-        agent_env_builder: Arc::new(|_| BTreeMap::new()),
-        terminal_env_builder: Arc::new(|_| BTreeMap::new()),
-        storage_lease_mode: StorageLeaseMode::OnlineHost,
-        storage_lease: None,
-        engine: Arc::new(StubEngine),
-        history: Arc::new(NoopHistory),
-        inbox: Arc::new(NoopInbox),
-        projects: Arc::new(NoopProjects),
-        schedule_repo: Arc::new(UnavailableScheduleRepo),
-        schedule_ledger: Arc::new(UnavailableScheduleLedger),
-        automation_store: Arc::new(UnavailableAutomationStore),
-        automation_sandbox: Arc::new(UnavailableAutomationSandbox),
-        pr_poller_store: Arc::new(UnavailablePrPollerStore),
-        github_poller: Arc::new(lody_ports::UnavailableGithubPollerClient),
-        diff_store: Arc::new(NoopDiff),
-        artifacts: Arc::new(NoopArtifacts(ManagedArtifactSource::Disabled)),
-        acp: Arc::new(NoopAcp),
-        pty: Arc::new(lody_ports::UnavailablePtyPort),
         worktree: Arc::clone(&wt) as Arc<dyn WorktreePort>,
-        backend: None,
-        clock: Arc::new(SystemClock::new()),
-        ids: Arc::new(SystemIdGenerator::new()),
+        ..crate::test_support::noop_deps(mid.clone())
     });
     let runner = LoroSessionRunner::new(
         deps,
@@ -2612,32 +2419,7 @@ async fn grok_always_approve_transition_resolves_card_agent_and_kernel_pending_s
         Arc::new(SystemIdGenerator::new()),
     ));
     let deps = Arc::new(DaemonDependencies {
-        machine_id: mid.clone(),
-        identity: Arc::new(StaticMachineIdentity(mid.clone())),
-        default_cwd: PathBuf::from("."),
-        shell_command: ("/bin/sh".to_string(), Vec::new()),
-        agent_env_builder: Arc::new(|_| BTreeMap::new()),
-        terminal_env_builder: Arc::new(|_| BTreeMap::new()),
-        storage_lease_mode: StorageLeaseMode::OnlineHost,
-        storage_lease: None,
-        engine: Arc::new(StubEngine),
-        history: Arc::new(NoopHistory),
-        inbox: Arc::new(NoopInbox),
-        projects: Arc::new(NoopProjects),
-        schedule_repo: Arc::new(UnavailableScheduleRepo),
-        schedule_ledger: Arc::new(UnavailableScheduleLedger),
-        automation_store: Arc::new(UnavailableAutomationStore),
-        automation_sandbox: Arc::new(UnavailableAutomationSandbox),
-        pr_poller_store: Arc::new(UnavailablePrPollerStore),
-        github_poller: Arc::new(lody_ports::UnavailableGithubPollerClient),
-        diff_store: Arc::new(NoopDiff),
-        artifacts: Arc::new(NoopArtifacts(ManagedArtifactSource::Disabled)),
-        acp: Arc::new(NoopAcp),
-        pty: Arc::new(lody_ports::UnavailablePtyPort),
-        worktree: Arc::new(NoopWorktree),
-        backend: None,
-        clock: Arc::new(SystemClock::new()),
-        ids: Arc::new(SystemIdGenerator::new()),
+        ..crate::test_support::noop_deps(mid.clone())
     });
     let runner = LoroSessionRunner::new(
         deps,
@@ -2988,32 +2770,10 @@ async fn native_work_delays_success_notification_until_settled_interrupted_or_su
         Arc::new(SystemIdGenerator::new()),
     ));
     let deps = Arc::new(DaemonDependencies {
-        machine_id: mid.clone(),
-        identity: Arc::new(StaticMachineIdentity(mid)),
         default_cwd: temp.path().to_path_buf(),
-        shell_command: ("/bin/sh".to_string(), Vec::new()),
-        agent_env_builder: Arc::new(|_| BTreeMap::new()),
-        terminal_env_builder: Arc::new(|_| BTreeMap::new()),
-        storage_lease_mode: StorageLeaseMode::OnlineHost,
-        storage_lease: None,
         engine: Arc::new(lody_engine::RepoEngineClient::new(Arc::clone(&hub))),
-        history: Arc::new(NoopHistory),
-        inbox: Arc::new(NoopInbox),
-        projects: Arc::new(NoopProjects),
-        schedule_repo: Arc::new(UnavailableScheduleRepo),
-        schedule_ledger: Arc::new(UnavailableScheduleLedger),
-        automation_store: Arc::new(UnavailableAutomationStore),
-        automation_sandbox: Arc::new(UnavailableAutomationSandbox),
-        pr_poller_store: Arc::new(UnavailablePrPollerStore),
-        github_poller: Arc::new(lody_ports::UnavailableGithubPollerClient),
-        diff_store: Arc::new(NoopDiff),
-        artifacts: Arc::new(NoopArtifacts(ManagedArtifactSource::Disabled)),
-        acp: Arc::new(NoopAcp),
-        pty: Arc::new(lody_ports::UnavailablePtyPort),
-        worktree: Arc::new(NoopWorktree),
         backend: Some(backend),
-        clock: Arc::new(SystemClock::new()),
-        ids: Arc::new(SystemIdGenerator::new()),
+        ..crate::test_support::noop_deps(mid.clone())
     });
     let runner = LoroSessionRunner::new(
         deps,

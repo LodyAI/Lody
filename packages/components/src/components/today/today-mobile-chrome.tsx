@@ -1466,6 +1466,8 @@ export function TodayMobileSessionMentionSheet(props: {
   workspaceId: string | null;
   actions: TodayMentionStatusActions;
   canManage: boolean;
+  /** Its parent places it: no Later, and Move to Focus only out of Done. */
+  followsParent?: boolean;
   onOpenSession: (sessionId: SessionId) => void;
   onClose: () => void;
 }) {
@@ -1547,7 +1549,7 @@ export function TodayMobileSessionMentionSheet(props: {
                   </button>
                 )}
 
-                {props.canManage ? (
+                {props.canManage && !props.followsParent ? (
                   <button
                     type="button"
                     {...stylex.props(styles.statusChipBtn)}
@@ -1572,7 +1574,8 @@ export function TodayMobileSessionMentionSheet(props: {
                   </button>
                 ) : null}
 
-                {props.canManage && display.group !== 'focus' ? (
+                {props.canManage &&
+                (props.followsParent ? display.group === 'settled' : display.group !== 'focus') ? (
                   <button
                     type="button"
                     {...stylex.props(styles.statusChipBtn)}

@@ -1,10 +1,7 @@
+use crate::DaemonDependencies;
 use crate::kernel_action_exec::{SessionSlot, translate_running_acp_event};
 use crate::loro_session_runner::LoroSessionRunner;
 use crate::session_history_sink::{LoroHistorySink, SessionHistorySink};
-use crate::test_support::{
-    NoopAcp, NoopArtifacts, NoopHistory, NoopInbox, NoopProjects, NoopWorktree,
-};
-use crate::{DaemonDependencies, SystemClock, SystemIdGenerator};
 use lody_engine::LoroEngineHub;
 use lody_kernel::{
     FinalizationContext, FrozenTurnInvocation, Generation, KernelEvent, SessionPhase, TurnOutcome,
@@ -12,10 +9,7 @@ use lody_kernel::{
 };
 use lody_ports::{
     AcpInboundEvent, DataPlaneSyncPort, DiffStorePort, EnginePort, LoroSessionDocMutation,
-    MachineId, ManagedArtifactSource, SessionId, StaticMachineIdentity, StorageLeaseMode,
-    TurnDiffBaseline, TurnDiffRoot, TurnId, UnavailableAutomationSandbox,
-    UnavailableAutomationStore, UnavailablePrPollerStore, UnavailableScheduleLedger,
-    UnavailableScheduleRepo, WorkspaceId,
+    MachineId, SessionId, TurnDiffBaseline, TurnDiffRoot, TurnId, WorkspaceId,
 };
 use lody_worktree::LocalTurnDiffStore;
 use parking_lot::{Mutex, RwLock};
@@ -99,33 +93,11 @@ fn make_runner(
 ) -> LoroSessionRunner {
     let mid = MachineId("m-diff-test".to_string());
     let deps = Arc::new(DaemonDependencies {
-        machine_id: mid.clone(),
-        identity: Arc::new(StaticMachineIdentity(mid)),
         default_cwd: data_dir.to_path_buf(),
-        shell_command: ("/bin/sh".to_string(), Vec::new()),
-        agent_env_builder: Arc::new(|_| BTreeMap::new()),
-        terminal_env_builder: Arc::new(|_| BTreeMap::new()),
-        storage_lease_mode: StorageLeaseMode::OnlineHost,
-        storage_lease: None,
         engine: Arc::new(lody_engine::RepoEngineClient::new(Arc::clone(&hub)))
             as Arc<dyn EnginePort>,
-        history: Arc::new(NoopHistory),
-        inbox: Arc::new(NoopInbox),
-        projects: Arc::new(NoopProjects),
-        schedule_repo: Arc::new(UnavailableScheduleRepo),
-        schedule_ledger: Arc::new(UnavailableScheduleLedger),
-        automation_store: Arc::new(UnavailableAutomationStore),
-        automation_sandbox: Arc::new(UnavailableAutomationSandbox),
-        pr_poller_store: Arc::new(UnavailablePrPollerStore),
-        github_poller: Arc::new(lody_ports::UnavailableGithubPollerClient),
         diff_store: diff_store as Arc<dyn DiffStorePort>,
-        artifacts: Arc::new(NoopArtifacts(ManagedArtifactSource::Disabled)),
-        acp: Arc::new(NoopAcp),
-        pty: Arc::new(lody_ports::UnavailablePtyPort),
-        worktree: Arc::new(NoopWorktree),
-        backend: None,
-        clock: Arc::new(SystemClock::new()),
-        ids: Arc::new(SystemIdGenerator::new()),
+        ..crate::test_support::noop_deps(mid.clone())
     });
     let attachments = Arc::new(crate::attachments::LocalSessionAttachmentStore::new(
         deps.machine_id.0.clone(),

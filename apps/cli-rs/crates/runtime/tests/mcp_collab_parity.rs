@@ -1,3 +1,6 @@
+use crate::support::UserOneControlPlane;
+mod support;
+
 use lody_app::{
     AppCommand, AppQuery, AppResponse, ApplicationService as _, McpChatRequest, McpCreateRequest,
     McpOperationCancelRequest, McpOperationListRequest, McpOrchestrationOutcome,
@@ -8,18 +11,14 @@ use lody_ports::{
     AcpSessionPort, AcpSpawnSpec, AdmissionVerdict, AdmittedTurnInput, ArtifactRegistryPort,
     AuthMethodDescriptor, BackendNetworkPolicy, BackendPort, BackendProfile, CapabilitySet,
     ClockPort, CloudAttachmentUploadPort, ControlPlanePort, DataPlanePushSink, DataPlaneRoom,
-    DataPlaneSyncPort, DiffCaptureScope, DiffStorePort, HistoryPort, HistoryTurnRecord,
-    InboxStorePort, InstalledArtifact, LocalMachineRegistration, LocalProjectId,
-    LocalProjectRecord, MachineAccessCheck, MachineAccessDecision, MachineId,
-    ManagedArtifactSource, OperationItemError, OperationItemStatus, OperationKind, OperationState,
-    PermissionDecision, PortError, PortErrorKind, PortResult, ProfileId, ProjectStorePort,
-    RemoteMachinePresence, RemoteSyncHandle, RoomObserverGeneration, SequentialIdGenerator,
-    SessionId, StaticMachineIdentity, SteerVerdict, StorageLeaseMode, StoredOperationRecord,
-    StreamsSyncToken, SubmissionStage, TurnDiffSummary, TurnId, UnavailableAutomationSandbox,
-    UnavailableAutomationStore, UnavailablePrPollerStore, UnavailablePtyPort,
-    UnavailableScheduleLedger, UnavailableScheduleRepo, UploadedSessionFile, UploadedSessionImage,
+    DataPlaneSyncPort, HistoryPort, HistoryTurnRecord, InboxStorePort, InstalledArtifact,
+    LocalMachineRegistration, LocalProjectId, LocalProjectRecord, MachineId, ManagedArtifactSource,
+    OperationItemError, OperationItemStatus, OperationKind, OperationState, PermissionDecision,
+    PortError, PortErrorKind, PortResult, ProfileId, ProjectStorePort, RemoteMachinePresence,
+    RemoteSyncHandle, RoomObserverGeneration, SequentialIdGenerator, SessionId, SteerVerdict,
+    StoredOperationRecord, SubmissionStage, TurnId, UploadedSessionFile, UploadedSessionImage,
     UserId, VerifiedPrincipal, VirtualClock, WellKnownDiscoveryDocument, WorkspaceId,
-    WorktreeLease, WorktreePort, build_operation_completion_value, format_iso_millis,
+    build_operation_completion_value, format_iso_millis,
 };
 use lody_runtime::{DaemonDependencies, DaemonRuntime};
 use serde_json::{Map, Value, json};
@@ -58,59 +57,6 @@ impl ArtifactRegistryPort for NoopArtifacts {
             resume_session_id: None,
             session_config: None,
         })
-    }
-}
-
-struct NoopWorktree;
-impl WorktreePort for NoopWorktree {
-    fn supports_git_worktree(&self) -> bool {
-        true
-    }
-    fn acquire_worktree(
-        &self,
-        project_id: &LocalProjectId,
-        project_root: &Path,
-        session_id: &SessionId,
-        base_branch: Option<&str>,
-    ) -> PortResult<WorktreeLease> {
-        Ok(WorktreeLease {
-            session_id: session_id.clone(),
-            project_id: project_id.clone(),
-            branch_name: format!("session/{}", session_id.0),
-            base_branch: base_branch.map(ToOwned::to_owned),
-            worktree_path: project_root.join("wt").join(&session_id.0),
-        })
-    }
-    fn release_worktree(&self, _: &WorktreeLease) -> PortResult<()> {
-        Ok(())
-    }
-}
-
-struct NoopDiff;
-impl DiffStorePort for NoopDiff {
-    fn capture_turn_snapshot(
-        &self,
-        _: &WorkspaceId,
-        sid: &SessionId,
-        tid: &TurnId,
-        _: &Path,
-        _: &DiffCaptureScope,
-        _: i64,
-    ) -> PortResult<TurnDiffSummary> {
-        Ok(TurnDiffSummary {
-            session_id: sid.clone(),
-            turn_id: tid.clone(),
-            files: Vec::new(),
-        })
-    }
-    fn read_turn_diff(
-        &self,
-        _: &WorkspaceId,
-        _: &SessionId,
-        _: &TurnId,
-        _: i64,
-    ) -> PortResult<Option<TurnDiffSummary>> {
-        Ok(None)
     }
 }
 
@@ -618,40 +564,6 @@ impl InboxStorePort for TestInbox {
     }
 }
 
-struct StubControlPlane;
-impl ControlPlanePort for StubControlPlane {
-    fn verify_machine_access(&self, _: &MachineAccessCheck) -> PortResult<MachineAccessDecision> {
-        Ok(MachineAccessDecision::Allowed)
-    }
-    fn verify_delegated_machine_access(
-        &self,
-        _: &MachineAccessCheck,
-    ) -> PortResult<MachineAccessDecision> {
-        Ok(MachineAccessDecision::Allowed)
-    }
-    fn register_machine(&self, _: &WorkspaceId, _: &MachineId) -> PortResult<()> {
-        Ok(())
-    }
-    fn mint_streams_sync_token(&self, _: &WorkspaceId) -> PortResult<StreamsSyncToken> {
-        Err(PortError::new(PortErrorKind::Unavailable, "unused"))
-    }
-    fn verify_session_history_read(
-        &self,
-        _: &WorkspaceId,
-        _: &MachineId,
-        _: &SessionId,
-        _: &str,
-    ) -> PortResult<bool> {
-        Ok(true)
-    }
-    fn has_authenticated_session(&self) -> Option<bool> {
-        Some(true)
-    }
-    fn authenticated_user_id(&self) -> PortResult<Option<UserId>> {
-        Ok(Some(UserId("user-1".to_string())))
-    }
-}
-
 #[derive(Default)]
 struct StubUploader {
     uploaded_images: Mutex<Vec<String>>,
@@ -726,7 +638,7 @@ impl CloudAttachmentUploadPort for StubUploader {
 
 struct StubBackend {
     profile: BackendProfile,
-    control: StubControlPlane,
+    control: UserOneControlPlane,
     uploader: Arc<StubUploader>,
 }
 
@@ -752,7 +664,7 @@ impl StubBackend {
                 },
                 network: BackendNetworkPolicy::default(),
             },
-            control: StubControlPlane,
+            control: UserOneControlPlane,
             uploader,
         }
     }
@@ -953,14 +865,8 @@ async fn setup_harness(encrypted: bool, with_backend: bool) -> CollabHarness {
 
     let runtime = DaemonRuntime::with_settling_timeout(
         DaemonDependencies {
-            machine_id: caller_mid.clone(),
-            identity: Arc::new(StaticMachineIdentity(caller_mid.clone())),
             default_cwd: default_cwd.clone(),
             shell_command: ("/bin/sh".to_string(), vec!["-c".to_string()]),
-            agent_env_builder: Arc::new(|_| BTreeMap::new()),
-            terminal_env_builder: Arc::new(|_| BTreeMap::new()),
-            storage_lease_mode: StorageLeaseMode::OnlineHost,
-            storage_lease: None,
             engine: Arc::new(RepoEngineClient::new(Arc::clone(&caller_hub))),
             history: Arc::new(StubHistory::default()),
             inbox: Arc::clone(&inbox) as Arc<dyn InboxStorePort>,
@@ -970,20 +876,12 @@ async fn setup_harness(encrypted: bool, with_backend: bool) -> CollabHarness {
                 root_path: default_cwd.clone(),
                 git_summary: None,
             }])),
-            schedule_repo: Arc::new(UnavailableScheduleRepo),
-            schedule_ledger: Arc::new(UnavailableScheduleLedger),
-            automation_store: Arc::new(UnavailableAutomationStore),
-            automation_sandbox: Arc::new(UnavailableAutomationSandbox),
-            pr_poller_store: Arc::new(UnavailablePrPollerStore),
-            github_poller: Arc::new(lody_ports::UnavailableGithubPollerClient),
-            diff_store: Arc::new(NoopDiff),
             artifacts: Arc::new(NoopArtifacts),
             acp: Arc::clone(&launcher) as Arc<dyn AcpLauncherPort>,
-            pty: Arc::new(UnavailablePtyPort),
-            worktree: Arc::new(NoopWorktree),
             backend,
             clock: Arc::clone(&clock) as Arc<dyn ClockPort>,
             ids: Arc::new(SequentialIdGenerator::default()),
+            ..crate::support::noop_deps(caller_mid.clone())
         },
         Duration::from_millis(80),
     )
@@ -1399,6 +1297,101 @@ async fn create_batch_merges_defaults_isolates_invalid_items_and_assigns_batch_i
     assert_eq!(icfg["modelId"], "gpt-5");
     assert_eq!(icfg["configOptionValues"]["reasoning_effort"], "high");
     assert_eq!(icfg["configOptionValues"]["plan_mode"], true);
+}
+
+#[tokio::test]
+async fn batch_create_rejects_malformed_work_contexts_like_single_create() {
+    let h = setup_harness(false, false).await;
+    let malformed = [
+        json!({ "kind": "chat", "branch": "main" }),
+        json!({ "kind": "local", "projectId": "proj-local-1", "worktree": "yes" }),
+        json!({ "kind": "local", "projectId": "proj-local-1", "branch": "" }),
+    ];
+
+    let mut batch = default_create_req(&h);
+    batch.work_context = None;
+    batch.agent_config_id = None;
+    batch.operation_id = Some("op-malformed-batch".to_string());
+    batch.defaults = Some(json!({ "agentConfigId": "cfg-local-1" }));
+    batch.items = Some(Value::Array(
+        malformed
+            .iter()
+            .map(|context| json!({ "prompt": "Work", "workContext": context }))
+            .collect(),
+    ));
+    let payload = unwrap_json(
+        h.runtime
+            .execute_async(&h.principal, AppCommand::McpSessionCreate { req: batch })
+            .await
+            .expect("batch create"),
+    );
+    for (index, context) in malformed.iter().enumerate() {
+        let mut single = default_create_req(&h);
+        single.operation_id = Some(format!("op-malformed-{index}"));
+        single.prompt = Some("Work".to_string());
+        single.work_context = Some(context.clone());
+        let (code, message) = unwrap_err(
+            h.runtime
+                .execute_async(&h.principal, AppCommand::McpSessionCreate { req: single })
+                .await
+                .expect("single create"),
+        );
+        let item = &payload["completion"]["value"]["items"][index];
+        assert_eq!(item["status"], "failed", "{context}");
+        assert_eq!(item["error"]["code"], json!(code), "{context}");
+        assert_eq!(item["error"]["message"], json!(message), "{context}");
+    }
+}
+
+#[tokio::test]
+async fn retrying_a_single_create_returns_its_session_whatever_settings_it_used() {
+    let h = setup_harness(false, false).await;
+    std::fs::write(h.default_cwd.join("notes.txt"), "notes").expect("notes");
+    std::fs::write(h.default_cwd.join("other.txt"), "other").expect("other");
+    let create = async |req: &McpCreateRequest| {
+        h.runtime
+            .execute_async(
+                &h.principal,
+                AppCommand::McpSessionCreate { req: req.clone() },
+            )
+            .await
+            .expect("create")
+    };
+    let request = |operation_id: &str| {
+        let mut req = default_create_req(&h);
+        req.operation_id = Some(operation_id.to_string());
+        req.prompt = Some("Work".to_string());
+        req
+    };
+
+    let mut with_attachment = request("op-retry-attachment");
+    with_attachment.attachments = Some(json!(["notes.txt"]));
+    let mut with_effort = request("op-retry-effort");
+    with_effort.defaults = Some(json!({ "__lodyMeta": { "reasoningEffort": "high" } }));
+    let mut with_empty_options = request("op-retry-empty-options");
+    with_empty_options.config_option_values = Some(BTreeMap::new());
+
+    let mut refused = Vec::new();
+    for req in [&with_attachment, &with_effort, &with_empty_options] {
+        let first = unwrap_json(create(req).await);
+        match create(req).await {
+            AppResponse::McpOrchestration(McpOrchestrationOutcome::Json { payload }) => assert_eq!(
+                payload["items"][0]["target"]["sessionId"],
+                first["items"][0]["target"]["sessionId"]
+            ),
+            other => refused.push((req.operation_id.clone(), unwrap_err(other))),
+        }
+    }
+    assert!(refused.is_empty(), "{refused:?}");
+
+    let mut other_attachment = with_attachment;
+    other_attachment.attachments = Some(json!(["other.txt"]));
+    let mut other_effort = with_effort;
+    other_effort.defaults = Some(json!({ "__lodyMeta": { "reasoningEffort": "low" } }));
+    for req in [&other_attachment, &other_effort] {
+        let (code, _) = unwrap_err(create(req).await);
+        assert_eq!(code, "OPERATION_ID_REUSED", "{:?}", req.operation_id);
+    }
 }
 
 #[tokio::test]

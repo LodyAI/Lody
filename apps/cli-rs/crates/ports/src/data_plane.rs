@@ -1637,6 +1637,18 @@ pub trait DataPlaneSyncPort: Send + Sync {
         Ok(false)
     }
 
+    /// Has the active live reader applied the last reported remote tail?
+    /// This can turn false again after the initial connection sync succeeds.
+    /// No watcher or no live confirmation support means false.
+    fn remote_room_receive_confirmed(
+        &self,
+        _workspace_id: &WorkspaceId,
+        _remote_id: &str,
+        _room: &DataPlaneRoom,
+    ) -> bool {
+        false
+    }
+
     /// Reads the connection-scoped sync status for `(workspace_id, room)`.
     fn remote_room_connection_sync_status(
         &self,

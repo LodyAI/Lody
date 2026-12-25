@@ -1,4 +1,6 @@
 use super::*;
+use crate::support::StaticBackend;
+use crate::support::UserOneControlPlane;
 use lody_app::{
     AppCommand, AppQuery, AppResponse, ApplicationService as _, McpChatRequest, McpCreateRequest,
     McpOperationGetRequest, McpOrchestrationOutcome,
@@ -6,12 +8,11 @@ use lody_app::{
 use lody_engine::{LoroEngineHub, RepoEngineClient};
 use lody_ports::{
     AcceptOperationOutcome, AcceptOperationRequest, AcpInboundEvent, AuthMethodDescriptor,
-    BackendNetworkPolicy, BackendPort, BackendProfile, CapabilitySet, ClockPort, ControlPlanePort,
-    DataPlanePushSink, DataPlaneRoom, DataPlaneSyncPort, LocalMachineRegistration,
-    LoroSessionDocMutation, MachineAccessCheck, MachineAccessDecision, OperationItemError,
-    OperationItemRecord, OperationItemStatus, OperationKind, OperationState, ProfileId,
-    RemoteMachinePresence, RemoteSyncHandle, RoomObserverGeneration, SequentialIdGenerator,
-    StoredOperationRecord, StreamsSyncToken, VirtualClock, WellKnownDiscoveryDocument,
+    BackendNetworkPolicy, BackendProfile, CapabilitySet, ClockPort, DataPlanePushSink,
+    DataPlaneRoom, DataPlaneSyncPort, LocalMachineRegistration, LoroSessionDocMutation,
+    OperationItemError, OperationItemRecord, OperationItemStatus, OperationKind, OperationState,
+    ProfileId, RemoteMachinePresence, RemoteSyncHandle, RoomObserverGeneration,
+    SequentialIdGenerator, StoredOperationRecord, VirtualClock, WellKnownDiscoveryDocument,
     build_operation_completion_value, format_iso_millis,
 };
 use serde_json::{Value, json};
@@ -371,32 +372,18 @@ fn setup_reconcile_runtime_with(
     let clock = Arc::new(VirtualClock::new(1_770_000_000_000));
     let runtime = DaemonRuntime::with_settling_timeout(
         DaemonDependencies {
-            machine_id: mid.clone(),
-            identity: Arc::new(StaticMachineIdentity(mid)),
             default_cwd: PathBuf::from("/tmp/lody-reconcile-test"),
             shell_command: ("/bin/sh".to_string(), vec!["-c".to_string()]),
-            agent_env_builder: Arc::new(|_| BTreeMap::new()),
-            terminal_env_builder: Arc::new(|_| BTreeMap::new()),
-            storage_lease_mode: StorageLeaseMode::OnlineHost,
-            storage_lease: None,
             engine: Arc::new(RepoEngineClient::new(Arc::clone(&hub))),
             history: Arc::new(MemoryHistory::default()),
             inbox: Arc::clone(&inbox) as Arc<dyn InboxStorePort>,
             projects: Arc::new(FixedProjects),
-            schedule_repo: Arc::new(UnavailableScheduleRepo),
-            schedule_ledger: Arc::new(UnavailableScheduleLedger),
-            automation_store: Arc::new(UnavailableAutomationStore),
-            automation_sandbox: Arc::new(UnavailableAutomationSandbox),
-            pr_poller_store: Arc::new(UnavailablePrPollerStore),
-            github_poller: Arc::new(lody_ports::UnavailableGithubPollerClient),
             diff_store: Arc::new(RecordingDiff::default()),
-            artifacts: Arc::new(NoopArtifacts(ManagedArtifactSource::Disabled)),
             acp,
-            pty: Arc::new(lody_ports::UnavailablePtyPort),
             worktree: Arc::new(RecordingWorktree::default()),
-            backend: None,
             clock: clock.clone(),
             ids: Arc::new(SequentialIdGenerator::default()),
+            ..crate::support::noop_deps(mid.clone())
         },
         Duration::from_millis(80),
     )
@@ -1682,89 +1669,28 @@ async fn non_durable_input_strict_assistant_match_and_steer_no_successor() {
     );
 }
 
-struct ReconcileRemoteControlPlane;
-
-impl ControlPlanePort for ReconcileRemoteControlPlane {
-    fn verify_machine_access(
-        &self,
-        _check: &MachineAccessCheck,
-    ) -> PortResult<MachineAccessDecision> {
-        Ok(MachineAccessDecision::Allowed)
-    }
-
-    fn verify_delegated_machine_access(
-        &self,
-        _check: &MachineAccessCheck,
-    ) -> PortResult<MachineAccessDecision> {
-        Ok(MachineAccessDecision::Allowed)
-    }
-
-    fn register_machine(&self, _: &WorkspaceId, _: &MachineId) -> PortResult<()> {
-        Ok(())
-    }
-
-    fn mint_streams_sync_token(&self, _: &WorkspaceId) -> PortResult<StreamsSyncToken> {
-        Err(PortError::new(PortErrorKind::Unavailable, "unused"))
-    }
-
-    fn verify_session_history_read(
-        &self,
-        _: &WorkspaceId,
-        _: &MachineId,
-        _: &SessionId,
-        _: &str,
-    ) -> PortResult<bool> {
-        Ok(true)
-    }
-
-    fn has_authenticated_session(&self) -> Option<bool> {
-        Some(true)
-    }
-
-    fn authenticated_user_id(&self) -> PortResult<Option<UserId>> {
-        Ok(Some(UserId("user-1".to_string())))
-    }
-}
-
-struct ReconcileRemoteBackend {
-    profile: BackendProfile,
-    cp: ReconcileRemoteControlPlane,
-}
-
-impl ReconcileRemoteBackend {
-    fn new() -> Self {
-        Self {
-            profile: BackendProfile {
-                profile_id: ProfileId("prof-reconcile-remote".to_string()),
-                server_origin: "https://example.invalid".to_string(),
-                discovery: WellKnownDiscoveryDocument {
-                    schema_version: 1,
-                    instance_id: "inst-reconcile-remote".to_string(),
-                    control_api_url: "https://example.invalid/api".to_string(),
-                    auth_issuer_url: "https://example.invalid/auth".to_string(),
-                    site_origin: None,
-                    auth_methods: vec![AuthMethodDescriptor::PersonalAccessToken],
-                    streams_sync_url: None,
-                    blob_service_url: None,
-                    artifact_mirror_url: None,
-                    preview_tunnel_url: None,
-                    iroh_relays: None,
-                    capabilities: CapabilitySet::default(),
-                },
-                network: BackendNetworkPolicy::default(),
+fn reconcile_remote_backend() -> StaticBackend<UserOneControlPlane> {
+    StaticBackend {
+        profile: BackendProfile {
+            profile_id: ProfileId("prof-reconcile-remote".to_string()),
+            server_origin: "https://example.invalid".to_string(),
+            discovery: WellKnownDiscoveryDocument {
+                schema_version: 1,
+                instance_id: "inst-reconcile-remote".to_string(),
+                control_api_url: "https://example.invalid/api".to_string(),
+                auth_issuer_url: "https://example.invalid/auth".to_string(),
+                site_origin: None,
+                auth_methods: vec![AuthMethodDescriptor::PersonalAccessToken],
+                streams_sync_url: None,
+                blob_service_url: None,
+                artifact_mirror_url: None,
+                preview_tunnel_url: None,
+                iroh_relays: None,
+                capabilities: CapabilitySet::default(),
             },
-            cp: ReconcileRemoteControlPlane,
-        }
-    }
-}
-
-impl BackendPort for ReconcileRemoteBackend {
-    fn profile(&self) -> &BackendProfile {
-        &self.profile
-    }
-
-    fn control_plane(&self) -> &dyn ControlPlanePort {
-        &self.cp
+            network: BackendNetworkPolicy::default(),
+        },
+        control: Arc::new(UserOneControlPlane),
     }
 }
 
@@ -1917,35 +1843,22 @@ fn build_e2e_remote_runtime(
     let (launch_tx, launch_rx) = tokio::sync::watch::channel(0u64);
     let runtime = DaemonRuntime::with_settling_timeout(
         DaemonDependencies {
-            machine_id: mid.clone(),
-            identity: Arc::new(StaticMachineIdentity(mid)),
             default_cwd: PathBuf::from("/tmp/lody-reconcile-e2e"),
             shell_command: ("/bin/sh".to_string(), vec!["-c".to_string()]),
-            agent_env_builder: Arc::new(|_| BTreeMap::new()),
-            terminal_env_builder: Arc::new(|_| BTreeMap::new()),
-            storage_lease_mode: StorageLeaseMode::OnlineHost,
-            storage_lease: None,
             engine: Arc::new(RepoEngineClient::new(Arc::clone(caller_hub))),
             history: Arc::new(MemoryHistory::default()),
             inbox: Arc::clone(inbox) as Arc<dyn InboxStorePort>,
             projects: Arc::new(FixedProjects),
-            schedule_repo: Arc::new(UnavailableScheduleRepo),
-            schedule_ledger: Arc::new(UnavailableScheduleLedger),
-            automation_store: Arc::new(UnavailableAutomationStore),
-            automation_sandbox: Arc::new(UnavailableAutomationSandbox),
-            pr_poller_store: Arc::new(UnavailablePrPollerStore),
-            github_poller: Arc::new(lody_ports::UnavailableGithubPollerClient),
             diff_store: Arc::new(RecordingDiff::default()),
-            artifacts: Arc::new(NoopArtifacts(ManagedArtifactSource::Disabled)),
             acp: Arc::new(WatchingAcpLauncher {
                 launches: launch_tx,
                 cancel_calls: Arc::new(AtomicUsize::new(0)),
             }),
-            pty: Arc::new(lody_ports::UnavailablePtyPort),
             worktree: Arc::new(RecordingWorktree::default()),
-            backend: Some(Arc::new(ReconcileRemoteBackend::new())),
+            backend: Some(Arc::new(reconcile_remote_backend())),
             clock,
             ids: Arc::new(SequentialIdGenerator::default()),
+            ..crate::support::noop_deps(mid.clone())
         },
         Duration::from_millis(80),
     )
@@ -2479,35 +2392,22 @@ async fn mcp_create_and_chat_enforce_source_turn_id_and_cross_account_reuse() {
 
     let runtime = DaemonRuntime::with_settling_timeout(
         DaemonDependencies {
-            machine_id: mid.clone(),
-            identity: Arc::new(StaticMachineIdentity(mid.clone())),
             default_cwd: PathBuf::from("/tmp/lody-reuse-test"),
             shell_command: ("/bin/sh".to_string(), vec!["-c".to_string()]),
-            agent_env_builder: Arc::new(|_| BTreeMap::new()),
-            terminal_env_builder: Arc::new(|_| BTreeMap::new()),
-            storage_lease_mode: StorageLeaseMode::OnlineHost,
-            storage_lease: None,
             engine: Arc::new(RepoEngineClient::new(Arc::clone(&hub))),
             history: Arc::new(MemoryHistory::default()),
             inbox: Arc::clone(&inbox) as Arc<dyn InboxStorePort>,
             projects: Arc::new(FixedProjects),
-            schedule_repo: Arc::new(UnavailableScheduleRepo),
-            schedule_ledger: Arc::new(UnavailableScheduleLedger),
-            automation_store: Arc::new(UnavailableAutomationStore),
-            automation_sandbox: Arc::new(UnavailableAutomationSandbox),
-            pr_poller_store: Arc::new(UnavailablePrPollerStore),
-            github_poller: Arc::new(lody_ports::UnavailableGithubPollerClient),
             diff_store: Arc::new(RecordingDiff::default()),
-            artifacts: Arc::new(NoopArtifacts(ManagedArtifactSource::Disabled)),
             acp: Arc::new(MultiTurnAcpLauncher {
                 prompt_tx,
                 sinks: Arc::clone(&sinks),
             }),
-            pty: Arc::new(lody_ports::UnavailablePtyPort),
             worktree: Arc::new(RecordingWorktree::default()),
-            backend: Some(Arc::new(ReconcileRemoteBackend::new())),
+            backend: Some(Arc::new(reconcile_remote_backend())),
             clock,
             ids: Arc::new(SequentialIdGenerator::default()),
+            ..crate::support::noop_deps(mid.clone())
         },
         Duration::from_millis(20),
     )

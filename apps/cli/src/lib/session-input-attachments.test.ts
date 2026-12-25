@@ -224,6 +224,42 @@ describe('session input attachment preparation', () => {
     await expect(prepareSessionInputAttachments(args)).rejects.toThrow('screen.png');
   });
 
+  it('canonicalizes mislabeled JPEG-as-PNG on disk upload and rejects disguised PDF before fetch', async () => {
+    const jpegBytes = Buffer.from('ffd8ffe000104a4649460001', 'hex');
+    await fs.writeFile(path.join(root, 'qq.png'), jpegBytes);
+    let sentFile: File | undefined;
+    vi.stubGlobal('fetch', async (_url: string, init: RequestInit) => {
+      sentFile = (init.body as FormData).get('file') as File;
+      return Response.json({
+        success: true,
+        image: {
+          type: 'image',
+          imageId: 'image-qq',
+          fileName: sentFile.name,
+          mimeType: sentFile.type,
+          sizeBytes: jpegBytes.byteLength,
+        },
+      });
+    });
+    const relay = new SessionAttachmentTransfer('token', 'https://relay.invalid');
+    const blocks = await prepareSessionInputAttachments({
+      ...scope,
+      paths: ['qq.png'],
+      cwd: root,
+      relay,
+    });
+    expect(sentFile?.name).toBe('qq.jpg');
+    expect(sentFile?.type).toBe('image/jpeg');
+    expect(blocks[0]).toMatchObject({ type: 'image', fileName: 'qq.jpg', mimeType: 'image/jpeg' });
+
+    sentFile = undefined;
+    await fs.writeFile(path.join(root, 'evil.png'), '%PDF-1.7 fake');
+    await expect(
+      prepareSessionInputAttachments({ ...scope, paths: ['evil.png'], cwd: root, relay })
+    ).rejects.toThrow('evil.png');
+    expect(sentFile).toBeUndefined();
+  });
+
   it('rejects transfer to another machine when no relay is available', async () => {
     await expect(
       prepareSessionInputAttachments({

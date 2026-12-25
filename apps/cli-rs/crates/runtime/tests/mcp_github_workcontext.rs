@@ -1,3 +1,5 @@
+mod support;
+
 use lody_app::{
     AppQuery, AppResponse, ApplicationService, McpCatalogOutcome, McpOrchestrationOutcome,
     ParsedMcpCatalogCall, parse_lody_catalog_call, parse_lody_session_create_options_call,
@@ -199,32 +201,20 @@ fn runtime(root: &Path, connected: bool) -> DaemonRuntime {
         })) as Arc<dyn BackendPort>
     });
     DaemonRuntime::new(DaemonDependencies {
-        machine_id: mid.clone(),
-        identity: Arc::new(StaticMachineIdentity(mid)),
         default_cwd: root.into(),
         shell_command: ("sh".into(), vec![]),
-        agent_env_builder: Arc::new(|_| BTreeMap::new()),
-        terminal_env_builder: Arc::new(|_| BTreeMap::new()),
-        storage_lease_mode: StorageLeaseMode::OnlineHost,
-        storage_lease: None,
         engine: Arc::new(RepoEngineClient::new(hub.clone())),
         history: Arc::new(Local),
         inbox: Arc::new(Local),
         projects: Arc::new(Local),
-        schedule_repo: Arc::new(UnavailableScheduleRepo),
-        schedule_ledger: Arc::new(UnavailableScheduleLedger),
-        automation_store: Arc::new(UnavailableAutomationStore),
-        automation_sandbox: Arc::new(UnavailableAutomationSandbox),
-        pr_poller_store: Arc::new(UnavailablePrPollerStore),
-        github_poller: Arc::new(UnavailableGithubPollerClient),
         diff_store: Arc::new(LocalTurnDiffStore::new(root)),
         artifacts: Arc::new(Local),
         acp: Arc::new(Local),
-        pty: Arc::new(UnavailablePtyPort),
         worktree: Arc::new(GitWorktreeManager::new(root.join("repos"))),
         backend,
         clock: Arc::new(VirtualClock::new(1_760_000_000_000)),
         ids: Arc::new(SequentialIdGenerator::new(1)),
+        ..crate::support::noop_deps(mid.clone())
     })
     .with_data_plane(hub)
 }

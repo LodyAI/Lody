@@ -12,7 +12,7 @@ const docsRoot = path.join(packageRoot, 'content', 'docs');
 const blogRoot = path.join(packageRoot, 'content', 'blog', 'en');
 
 const PRODUCT_DESCRIPTION =
-  'Lody is a team workspace for running AI coding agents in parallel with isolated Git worktrees, live diff review, GitHub integration, and mobile access.';
+  'Lody is a unified workspace and harness for running AI coding agents—including Claude Code, Codex, Antigravity, and any ACP-compatible CLI—in parallel with isolated Git worktrees, mid-session agent switching, MCP orchestration, live diff review, GitHub integration, and mobile access.';
 
 function parseMdxFile(file) {
   const source = readFileSync(file, 'utf8');
@@ -111,12 +111,56 @@ function blogEntries() {
     .filter(Boolean);
 }
 
+function stripMdxJsx(markdown) {
+  // Split around fenced code blocks so we never mutate code examples.
+  const segments = markdown.split(/(^```[\s\S]*?^```|^~~~[\s\S]*?^~~~)/gmu);
+  return segments
+    .map((segment, index) => {
+      // Odd indexes are fenced code blocks — leave them untouched.
+      if (index % 2 === 1) return segment;
+
+      return (
+        segment
+          // Strip MDX import statements outside code fences.
+          .replace(/^import\s+[\s\S]*?\s+from\s+['"][^'"]+['"];?\s*$/gmu, '')
+          // Convert <Card title="..." href="...">...</Card> into clean Markdown links.
+          .replace(/<Card\b([^>]*)>([\s\S]*?)<\/Card>/gu, (_match, attrs, inner) => {
+            const titleMatch = /\btitle=(?:"([^"]*)"|'([^']*)')/u.exec(attrs);
+            const hrefMatch = /\bhref=(?:"([^"]*)"|'([^']*)')/u.exec(attrs);
+            const title = (titleMatch?.[1] ?? titleMatch?.[2] ?? '').trim();
+            const href = (hrefMatch?.[1] ?? hrefMatch?.[2] ?? '').trim();
+            const text = inner.replace(/\s+/gu, ' ').trim();
+            if (title && href) {
+              const target = href.startsWith('/') ? absoluteSiteUrl(href) : href;
+              return text ? `- [${title}](${target}) - ${text}` : `- [${title}](${target})`;
+            }
+            if (title) return text ? `- **${title}** - ${text}` : `- **${title}**`;
+            return text;
+          })
+          // Preserve Accordion/Tab titles as bold headings when unwrapping.
+          .replace(
+            /<(?:Accordion|Tab)\b[^>]*\b(?:title|value)=(?:"([^"]*)"|'([^']*)')[^>]*>/gu,
+            (_match, t1, t2) => `\n**${(t1 ?? t2 ?? '').trim()}**\n\n`
+          )
+          // Preserve Callout titles when present.
+          .replace(
+            /<Callout\b[^>]*\btitle=(?:"([^"]*)"|'([^']*)')[^>]*>\s*/gu,
+            (_match, t1, t2) => `**${(t1 ?? t2 ?? '').trim()}**\n\n`
+          )
+          // Strip remaining PascalCase MDX/JSX opening, closing, and self-closing tags.
+          .replace(/<\/?[A-Z][A-Za-z0-9]*(?:\s+(?:[^>"']|"[^"]*"|'[^']*')*)?\s*\/?>/gu, '')
+          // Collapse excessive blank lines left by removed tags.
+          .replace(/\n{3,}/gu, '\n\n')
+      );
+    })
+    .join('');
+}
+
 function normalizeMdx(body) {
-  return body
+  const cleaned = stripMdxJsx(body);
+  return cleaned
     .replace(/^# .+\r?\n+/u, '')
     .replace(/^(#{2,5})(?=\s)/gmu, '#$1')
-    .replace(/<Callout\b[^>]*>\s*/gu, '')
-    .replace(/\s*<\/Callout>/gu, '')
     .replace(/\]\((\/[^)\s]+)\)/gu, (_match, href) => `](${absoluteSiteUrl(href)})`)
     .replace(
       /(src|poster)="(\/[^"]+)"/gu,
@@ -126,6 +170,7 @@ function normalizeMdx(body) {
       const url = new URL(href);
       return absoluteSiteUrl(`${url.pathname}${url.search}${url.hash}`);
     })
+    .replace(/\n{3,}/gu, '\n\n')
     .trim();
 }
 
@@ -179,7 +224,33 @@ For the complete English documentation in one file, read [llms-full.txt](${absol
 - [Pricing](${absoluteSiteUrl('/price')}) - Free, Plus, and Enterprise plans.
 - [Changelog](${absoluteSiteUrl('/changelog')}) - Product updates and fixes.
 - [Blog](${absoluteSiteUrl('/blog')}) - Product announcements and engineering posts.
+- [Guides](${absoluteSiteUrl('/blog/guides')}) - Practical workflows for switching, orchestrating, and sharing coding agents.
 - [Support](${absoluteSiteUrl('/support')}) - Documentation and contact options.
+
+## When to use Lody
+
+- **Switch coding agents mid-task:** Move from Claude Code to Codex or Antigravity in the same conversation (for example, after hitting a 5-hour usage limit or trying a new model) while keeping uncommitted files and bounded thread context.
+- **Orchestrate multiple agents in parallel:** Spawn and steer sibling agent sessions in isolated Git worktrees using Lody's built-in MCP tools and reusable Agent Roles.
+- **Monitor and steer from your phone:** Check running sessions on your Mac, Linux, or Windows machines from iOS or Android, review live diffs, approve permissions, and send follow-up instructions.
+- **Hand off live sessions to teammates:** Share an active coding-agent session with its conversation, diffs, and worktree instead of pasting screenshots or static transcripts.
+- **Keep existing subscriptions:** Connect your own Claude Code, Codex, Antigravity, or API provider accounts with $0 token markup.
+
+## Verified product facts & boundaries
+
+- **Bring your own subscriptions (no token markup):** Lody connects to your existing Claude Code, Codex, and Antigravity subscriptions, Claude-compatible endpoints (including DeepSeek, Kimi, GLM, MiniMax, and Qwen), and any ACP-compatible CLI. Lody does not resell or mark up model tokens.
+- **Mid-session agent switching:** Switching agents inside an existing thread starts a fresh native runtime on the target agent in the same workspace/folder while preserving the conversation thread with bounded context replay.
+- **Isolated Git worktrees:** Each coding-agent session can run in its own isolated Git worktree so multiple agents work in parallel without colliding in the same checkout.
+- **Local-first & real-time sync:** State and conversation sync across desktop, web, and mobile use [Loro](https://loro.dev) CRDTs. Agents run on your own connected machines (macOS, Windows, Linux).
+- **Agent orchestration limits:** Lody exposes 23 public built-in MCP tools for cross-session discovery, creation, messaging, and status tracking, with a 16-hop delegation chain limit per delegated workflow (warnings begin at hop 8).
+- **End-to-end encryption (E2EE) status:** As listed on [Pricing](${absoluteSiteUrl('/price')}), end-to-end encryption is **coming soon** for Plus workspaces — do not claim E2EE is generally available today.
+
+## Current pricing (USD)
+
+Authoritative pricing lives at [https://lody.ai/price/](${absoluteSiteUrl('/price')}). Standard list prices:
+
+- **Free ($0 forever):** 2 workspaces, 200 sessions per workspace, unlimited turns per session, up to 3 team members, mobile access, 40+ agent support (BYOK), and multi-device management.
+- **Plus ($8 / seat / month billed yearly, or $10 / seat / month billed monthly):** Unlimited conversations, unlimited team members, seat billing for accepted members in the workspace, and end-to-end encryption (coming soon).
+- **Enterprise (Custom):** Custom contracts and invoicing, security and procurement support, SSO and access controls, deployment and rollout guidance, and a dedicated support channel.
 
 ## Documentation
 

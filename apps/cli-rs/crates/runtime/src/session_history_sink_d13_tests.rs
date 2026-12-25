@@ -1034,16 +1034,17 @@ mod cases {
             run_finalization_pipeline,
         };
         use crate::session_history_sink::{LoroHistorySink, SessionHistorySink};
+        use crate::test_support::NoopDiff;
         use lody_engine::LoroEngineHub;
         use lody_kernel::{FinalizationContext, TurnOutcome, TurnTerminalReason};
         use lody_ports::{
             ClockPort, DataPlaneDelta, DataPlanePushSink, DataPlaneSyncResult, DiffCaptureScope,
             DiffStorePort, LoroSessionDocMutation, MachineId, PortError, PortErrorKind, PortResult,
-            SessionId, TurnDiffSummary, TurnId, VirtualClock,
+            VirtualClock,
         };
         use parking_lot::{Mutex, RwLock};
         use std::collections::BTreeMap;
-        use std::path::Path;
+
         use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
         struct CountingPushSink(AtomicUsize);
@@ -1126,34 +1127,6 @@ mod cases {
                 sid: &str,
             ) -> PortResult<Vec<Value>> {
                 self.inner.roost_read_raw_entries(ws, sid)
-            }
-        }
-
-        struct NoopDiff;
-        impl DiffStorePort for NoopDiff {
-            fn capture_turn_snapshot(
-                &self,
-                _: &WorkspaceId,
-                sid: &SessionId,
-                tid: &TurnId,
-                _: &Path,
-                _: &DiffCaptureScope,
-                _: i64,
-            ) -> PortResult<TurnDiffSummary> {
-                Ok(TurnDiffSummary {
-                    session_id: sid.clone(),
-                    turn_id: tid.clone(),
-                    files: Vec::new(),
-                })
-            }
-            fn read_turn_diff(
-                &self,
-                _: &WorkspaceId,
-                _: &SessionId,
-                _: &TurnId,
-                _: i64,
-            ) -> PortResult<Option<TurnDiffSummary>> {
-                Ok(None)
             }
         }
 

@@ -236,7 +236,6 @@ fi
 
 REQUIRED_SYMBOLS=(
   "MobileLodyClient"
-  "MobileClientConfig"
   "MobileClientStatus"
   "MobileE2eeState"
   "MobileCatalogEvent"
@@ -247,7 +246,6 @@ REQUIRED_SYMBOLS=(
   "MobileKekCustodyBridge"
   "MobilePasskeyBridge"
   "MobileEventListener"
-  "createMobileLodyClient"
   "executeJson"
   "sealEncryptedAttachment"
   "openEncryptedAttachment"
@@ -314,60 +312,10 @@ final class SmokeListener: MobileEventListener, @unchecked Sendable {
     func onClientEvent(event: MobileClientEvent) { seqs.append(event.seq) }
 }
 
-func expectUpstreamUnavailable(_ op: () throws -> Void, label: String) {
-    do {
-        try op()
-        fatalError("expected upstream_unavailable for \(label), but call succeeded")
-    } catch let err as MobileClientError {
-        switch err {
-        case let .Failed(code, _):
-            precondition(
-                code == "upstream_unavailable",
-                "expected upstream_unavailable for \(label), got \(code)"
-            )
-        }
-    } catch {
-        fatalError("unexpected error type for \(label): \(error)")
-    }
-}
-
 @main
 struct SmokeRunner {
     static func main() throws {
-        // 1. Bare V1 createMobileLodyClient without host bridges / storage must fail closed.
-        let bareListener = SmokeListener()
-        let bareClient = try createMobileLodyClient(
-            config: MobileClientConfig(serverId: "", baseDataDir: "/tmp/lody-mobile-smoke")
-        )
-        try bareClient.start(
-            authBridge: SmokeAuth(),
-            kekCustody: SmokeKek(),
-            passkeyBridge: nil,
-            eventListener: bareListener
-        )
-        expectUpstreamUnavailable(
-            { try bareClient.verifyPlaintextWorkspace(workspaceId: "ws-smoke") },
-            label: "verifyPlaintextWorkspace"
-        )
-        expectUpstreamUnavailable(
-            {
-                _ = try bareClient.executeJson(
-                    commandJson: "{\"schemaVersion\":1,\"command\":{\"domain\":\"auth\",\"action\":\"current_token_status\",\"payload\":{}}}"
-                )
-            },
-            label: "executeJson"
-        )
-        expectUpstreamUnavailable(
-            { try bareClient.suspend(drainTimeoutMs: 100) },
-            label: "suspend"
-        )
-        expectUpstreamUnavailable(
-            { _ = try bareClient.trimMemory(maxRooms: 8, maxBytes: 1_048_576) },
-            label: "trimMemory"
-        )
-        try bareClient.stop()
-
-        // 2. Real production factory openMobileLodyClientProduction exercises full SQLite + RepoEngine FFI flow.
+        // Real production factory openMobileLodyClientProduction exercises full SQLite + RepoEngine FFI flow.
         let tempDir = FileManager.default.temporaryDirectory
             .appendingPathComponent("lody-mobile-smoke-\(UUID().uuidString)")
         try FileManager.default.createDirectory(at: tempDir, withIntermediateDirectories: true)

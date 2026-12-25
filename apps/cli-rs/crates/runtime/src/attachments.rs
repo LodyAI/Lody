@@ -7,20 +7,13 @@ use lody_ports::{
     PreparedSessionImage, ResolveLocalAttachmentRequest, ResolveLocalImageRequest,
     ResolvedLocalAttachment, SESSION_FILE_MAX_COUNT, SESSION_FILE_MAX_SIZE_BYTES,
     SESSION_IMAGE_MAX_SIZE_BYTES, SESSION_LOCAL_IMAGE_MAX_SIZE_BYTES, SendLocalFilesRequest,
-    SentLocalFileRecord, SessionAttachmentPort, WorkspaceId,
+    SentLocalFileRecord, SessionAttachmentPort, SessionImageMime, WorkspaceId,
 };
 use parking_lot::RwLock;
 use sha2::{Digest, Sha256};
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, OnceLock};
-
-const ALLOWED_IMAGE_MIME_TYPES: &[(&str, &str)] = &[
-    ("image/png", "png"),
-    ("image/jpeg", "jpg"),
-    ("image/webp", "webp"),
-    ("image/gif", "gif"),
-];
 
 pub(crate) struct LocalSessionAttachmentStore {
     machine_id: String,
@@ -130,14 +123,10 @@ fn sanitize_file_name(raw: &str) -> String {
     }
 }
 
-fn image_ext_for_mime(mime_type: &str) -> Option<&'static str> {
-    let lower = mime_type.trim().to_ascii_lowercase();
-    ALLOWED_IMAGE_MIME_TYPES
-        .iter()
-        .find_map(|(m, ext)| (*m == lower).then_some(*ext))
-}
-
 fn infer_mime_type(path: &Path) -> &'static str {
+    if let Some(mime) = SessionImageMime::from_path(path) {
+        return mime.as_str();
+    }
     let ext = path
         .extension()
         .and_then(|s| s.to_str())
@@ -153,10 +142,6 @@ fn infer_mime_type(path: &Path) -> &'static str {
         "css" => "text/css",
         "xml" => "application/xml",
         "pdf" => "application/pdf",
-        "png" => "image/png",
-        "jpg" | "jpeg" => "image/jpeg",
-        "webp" => "image/webp",
-        "gif" => "image/gif",
         "svg" => "image/svg+xml",
         _ => "application/octet-stream",
     }
@@ -321,20 +306,17 @@ impl SessionAttachmentPort for LocalSessionAttachmentStore {
     ) -> PortResult<PreparedSessionImage> {
         let safe_sid = validate_safe_id("sessionId", &request.session_id.0)?;
         let safe_image_id = validate_safe_id("imageId", &request.image_id)?;
-        let mime = request.mime_type.trim().to_ascii_lowercase();
-        let Some(ext) = image_ext_for_mime(&mime) else {
-            return Err(PortError::new(
-                PortErrorKind::InvalidInput,
-                format!("unsupported image mimeType '{}'", request.mime_type),
-            ));
-        };
-        let bytes = match &request.source {
-            LocalImageSource::Base64 { base64 } => decode_base64_payload(base64)?,
+        let (source_path, bytes) = match &request.source {
+            LocalImageSource::Base64 { base64 } => (None, decode_base64_payload(base64)?),
             LocalImageSource::Path { path } => {
                 let (_, data) = read_regular_file(path, SESSION_IMAGE_MAX_SIZE_BYTES, false)?;
-                data
+                (Some(path.as_path()), data)
             }
         };
+        let mime =
+            SessionImageMime::validate_for_upload(&bytes, source_path, Some(&request.mime_type))?;
+        let ext = mime.canonical_ext();
+        let mime_str = mime.as_str().to_string();
         let size_bytes = bytes.len() as u64;
         if size_bytes == 0 || size_bytes > SESSION_IMAGE_MAX_SIZE_BYTES {
             return Err(PortError::new(
@@ -355,7 +337,7 @@ impl SessionAttachmentPort for LocalSessionAttachmentStore {
             transport: "local".to_string(),
             machine_id: self.machine_id.clone(),
             local_image_id: safe_image_id,
-            mime_type: mime,
+            mime_type: mime_str,
             file_name: Some(file_name),
             size_bytes,
             width: None,
@@ -404,7 +386,8 @@ impl SessionAttachmentPort for LocalSessionAttachmentStore {
             let Ok(canonical_images_dir) = fs::canonicalize(&images_dir) else {
                 continue;
             };
-            for (_, ext) in ALLOWED_IMAGE_MIME_TYPES {
+            for allowed_mime in SessionImageMime::ALL {
+                let ext = allowed_mime.canonical_ext();
                 let candidate = images_dir.join(format!("{safe_image_id}.{ext}"));
                 if candidate.is_file() {
                     let canonical = fs::canonicalize(&candidate)
@@ -439,7 +422,20 @@ impl SessionAttachmentPort for LocalSessionAttachmentStore {
             ));
         }
         let safe_sid = validate_safe_id("sessionId", &request.session_id.0)?;
-        let (_, bytes) = read_regular_file(&request.path, SESSION_FILE_MAX_SIZE_BYTES, true)?;
+        let (_, bytes) =
+            read_regular_file(&request.path, SESSION_FILE_MAX_SIZE_BYTES, kind == "file")?;
+        let mime_type = if kind == "image" {
+            let hint = request.mime_type.trim();
+            SessionImageMime::validate_for_upload(
+                &bytes,
+                Some(&request.path),
+                (!hint.is_empty()).then_some(hint),
+            )?
+            .as_str()
+            .to_string()
+        } else {
+            request.mime_type.trim().to_string()
+        };
         let size_bytes = bytes.len() as u64;
         let att_dir = self
             .session_files_dir(&request.workspace_id)
@@ -454,7 +450,7 @@ impl SessionAttachmentPort for LocalSessionAttachmentStore {
             path: canonical.to_string_lossy().into_owned(),
             kind: kind.to_string(),
             file_name: sanitize_file_name(&request.file_name),
-            mime_type: request.mime_type.trim().to_string(),
+            mime_type,
             size_bytes,
         })
     }
@@ -957,25 +953,17 @@ fn materialize_effective_turn_attachments_blocking(
                     .and_then(Value::as_str)
                     .map(str::trim)
                     .filter(|s| !s.is_empty());
-                let mut inlined = false;
-                if !workspace_encrypted
+                let downloaded_bytes = if !workspace_encrypted
                     && !image_id.is_empty()
                     && let Some(cloud) = uploader
                 {
                     let dl_sid = storage_sid
                         .map(|s| SessionId(s.to_string()))
                         .unwrap_or_else(|| current_sid.clone());
-                    if let Ok(bytes) =
-                        cloud.download_session_image_bytes(workspace_id, &dl_sid, image_id)
-                        && !bytes.is_empty()
-                    {
-                        let mut cloned = block.clone();
-                        if let Some(obj) = cloned.as_object_mut() {
-                            obj.insert("data".to_string(), Value::String(STANDARD.encode(&bytes)));
-                        }
-                        out_blocks.push(cloned);
-                        inlined = true;
-                    }
+                    cloud
+                        .download_session_image_bytes(workspace_id, &dl_sid, image_id)
+                        .ok()
+                        .filter(|b| !b.is_empty())
                 } else if workspace_encrypted
                     && let Some(ctrl) = e2ee_control
                     && let Some(manifest) = block.get("encryption").filter(|v| v.is_object())
@@ -997,23 +985,31 @@ fn materialize_effective_turn_attachments_blocking(
                     {
                         let read_res = fs::read(&tmp_path);
                         fs::remove_file(&tmp_path).log_warn_if_err("e2ee_image_tmp_cleanup");
-                        if let Ok(bytes) = read_res
-                            && !bytes.is_empty()
-                        {
-                            let mut cloned = block.clone();
-                            if let Some(obj) = cloned.as_object_mut() {
-                                obj.insert(
-                                    "data".to_string(),
-                                    Value::String(STANDARD.encode(&bytes)),
-                                );
-                            }
-                            out_blocks.push(cloned);
-                            inlined = true;
+                        read_res.ok().filter(|b| !b.is_empty())
+                    } else {
+                        if tmp_path.exists() {
+                            fs::remove_file(&tmp_path).log_warn_if_err("e2ee_image_tmp_cleanup");
                         }
-                    } else if tmp_path.exists() {
-                        fs::remove_file(&tmp_path).log_warn_if_err("e2ee_image_tmp_cleanup");
+                        None
                     }
-                }
+                } else {
+                    None
+                };
+                let inlined = if let Some(bytes) = downloaded_bytes {
+                    let mut cloned = block.clone();
+                    if let Some(obj) = cloned.as_object_mut() {
+                        let resolved_mime = SessionImageMime::heal_from_bytes(
+                            &bytes,
+                            obj.get("mimeType").and_then(Value::as_str),
+                        );
+                        obj.insert("mimeType".to_string(), Value::String(resolved_mime));
+                        obj.insert("data".to_string(), Value::String(STANDARD.encode(&bytes)));
+                    }
+                    out_blocks.push(cloned);
+                    true
+                } else {
+                    false
+                };
                 if !inlined {
                     let name = block
                         .get("fileName")
@@ -1046,231 +1042,19 @@ fn materialize_effective_turn_attachments_blocking(
 mod upload_attachment_tests {
     use super::*;
     use crate::loro_prompt_blocks::build_loro_prompt_blocks;
+    use crate::test_support::NoopControlPlane;
     use crate::{DaemonDependencies, SystemClock, SystemIdGenerator};
     use lody_app::MachineId;
     use lody_ports::{
-        AcpEventSink, AcpLauncherPort, AcpPromptBlock, AcpSessionPort, AcpSpawnSpec,
-        AdmittedTurnInput, BackendNetworkPolicy, BackendPort, BackendProfile, CapabilitySet,
+        AcpPromptBlock, BackendNetworkPolicy, BackendPort, BackendProfile, CapabilitySet,
         CloudAttachmentUploadPort, ControlPlanePort, DataPlaneDelta, DataPlaneRoom,
-        DataPlaneSyncPort, DataPlaneSyncResult, DiffCaptureScope, DiffStorePort, EnginePort,
-        HistoryPort, HistoryTurnRecord, InboxStorePort, InstalledArtifact, LocalProjectId,
-        LocalProjectRecord, LoroMetaSessionInfo, LoroPendingUserTurn, LoroSessionDocMutation,
-        MachineAccessCheck, MachineAccessDecision, ManagedArtifactSource, PortErrorKind, ProfileId,
-        ProjectStorePort, SessionId, SessionMetaSnapshot, StaticMachineIdentity, StorageLeaseMode,
-        StreamsSyncToken, TurnDiffSummary, TurnId, UnavailableAutomationSandbox,
-        UnavailableAutomationStore, UnavailableGithubPollerClient, UnavailablePrPollerStore,
-        UnavailablePtyPort, UnavailableScheduleLedger, UnavailableScheduleRepo,
-        UploadedSessionFile, UploadedSessionImage, WellKnownDiscoveryDocument, WorkspaceId,
-        WorkspaceSecurityMode, WorktreeLease, WorktreePort,
+        DataPlaneSyncPort, DataPlaneSyncResult, LoroMetaSessionInfo, LoroPendingUserTurn,
+        LoroSessionDocMutation, PortErrorKind, ProfileId, SessionId, UploadedSessionFile,
+        UploadedSessionImage, WellKnownDiscoveryDocument, WorkspaceId,
     };
     use parking_lot::Mutex;
     use serde_json::json;
     use std::collections::BTreeMap;
-
-    struct StubEngine;
-    impl EnginePort for StubEngine {
-        fn is_connected(&self) -> bool {
-            false
-        }
-        fn read_workspace_security_mode(
-            &self,
-            _: &WorkspaceId,
-        ) -> PortResult<WorkspaceSecurityMode> {
-            Ok(WorkspaceSecurityMode::Plaintext)
-        }
-        fn read_session_meta(
-            &self,
-            _: &WorkspaceId,
-            _: &SessionId,
-        ) -> PortResult<Option<SessionMetaSnapshot>> {
-            Ok(None)
-        }
-        fn upsert_session_meta(&self, _: &SessionMetaSnapshot) -> PortResult<()> {
-            Ok(())
-        }
-        fn set_message_queue_paused(
-            &self,
-            _: &WorkspaceId,
-            _: &SessionId,
-            _: bool,
-        ) -> PortResult<()> {
-            Ok(())
-        }
-    }
-
-    struct StubInbox;
-    impl InboxStorePort for StubInbox {
-        fn admit_turn(&self, _: &AdmittedTurnInput) -> PortResult<lody_ports::AdmissionVerdict> {
-            Ok(lody_ports::AdmissionVerdict::Admitted)
-        }
-        fn update_submission_stage(
-            &self,
-            _: &WorkspaceId,
-            _: &SessionId,
-            _: &TurnId,
-            _: lody_ports::SubmissionStage,
-        ) -> PortResult<()> {
-            Ok(())
-        }
-        fn claim_next_runnable(
-            &self,
-            _: &WorkspaceId,
-            _: &SessionId,
-        ) -> PortResult<Option<AdmittedTurnInput>> {
-            Ok(None)
-        }
-        fn record_delegated_result(
-            &self,
-            _: &lody_ports::DelegatedResultRecord,
-        ) -> PortResult<bool> {
-            Ok(true)
-        }
-        fn set_inbox_paused(&self, _: &WorkspaceId, _: &SessionId, _: bool) -> PortResult<()> {
-            Ok(())
-        }
-    }
-
-    struct StubHistory;
-    impl HistoryPort for StubHistory {
-        fn backend_name(&self) -> &'static str {
-            "stub"
-        }
-        fn upsert_turn_record(
-            &self,
-            _: &WorkspaceId,
-            _: &SessionId,
-            _: &HistoryTurnRecord,
-        ) -> PortResult<()> {
-            Ok(())
-        }
-        fn read_session_turns(
-            &self,
-            _: &WorkspaceId,
-            _: &SessionId,
-        ) -> PortResult<Vec<HistoryTurnRecord>> {
-            Ok(Vec::new())
-        }
-        fn is_user_turn_durable(
-            &self,
-            _: &WorkspaceId,
-            _: &SessionId,
-            _: &TurnId,
-        ) -> PortResult<bool> {
-            Ok(true)
-        }
-    }
-
-    struct StubDiff;
-    impl DiffStorePort for StubDiff {
-        fn capture_turn_snapshot(
-            &self,
-            _: &WorkspaceId,
-            sid: &SessionId,
-            tid: &TurnId,
-            _: &Path,
-            _: &DiffCaptureScope,
-            _: i64,
-        ) -> PortResult<TurnDiffSummary> {
-            Ok(TurnDiffSummary {
-                session_id: sid.clone(),
-                turn_id: tid.clone(),
-                files: Vec::new(),
-            })
-        }
-        fn read_turn_diff(
-            &self,
-            _: &WorkspaceId,
-            _: &SessionId,
-            _: &TurnId,
-            _: i64,
-        ) -> PortResult<Option<TurnDiffSummary>> {
-            Ok(None)
-        }
-    }
-
-    struct StubArtifacts(ManagedArtifactSource);
-    impl lody_ports::ArtifactRegistryPort for StubArtifacts {
-        fn source(&self) -> &ManagedArtifactSource {
-            &self.0
-        }
-        fn resolve_acp_launch_spec(
-            &self,
-            cfg: &lody_ports::AgentConfigRecord,
-            cwd: &Path,
-            _: Vec<lody_ports::McpServerMount>,
-        ) -> PortResult<AcpSpawnSpec> {
-            Ok(AcpSpawnSpec {
-                adapter_id: cfg.agent_type.clone(),
-                command: PathBuf::from("true"),
-                args: Vec::new(),
-                env: BTreeMap::new(),
-                cwd: cwd.to_path_buf(),
-                mcp_mounts: Vec::new(),
-                resume_session_id: None,
-                session_config: None,
-            })
-        }
-        fn ensure_installed(&self, _: &str, _: &str) -> PortResult<InstalledArtifact> {
-            Err(PortError::new(PortErrorKind::Unavailable, "stub"))
-        }
-    }
-
-    struct StubLauncher;
-    impl AcpLauncherPort for StubLauncher {
-        fn max_concurrent_starts(&self) -> usize {
-            2
-        }
-        fn launch_session(
-            &self,
-            _: &AcpSpawnSpec,
-            _: Arc<dyn AcpEventSink>,
-        ) -> PortResult<Box<dyn AcpSessionPort>> {
-            Err(PortError::new(PortErrorKind::Unavailable, "stub"))
-        }
-    }
-
-    struct StubProjects;
-    impl ProjectStorePort for StubProjects {
-        fn register_project(&self, name: &str, root: &Path) -> PortResult<LocalProjectRecord> {
-            Ok(LocalProjectRecord {
-                project_id: LocalProjectId("p1".to_string()),
-                name: name.to_string(),
-                root_path: root.to_path_buf(),
-                git_summary: None,
-            })
-        }
-        fn get_project(&self, _: &LocalProjectId) -> PortResult<Option<LocalProjectRecord>> {
-            Ok(None)
-        }
-        fn list_projects(&self) -> PortResult<Vec<LocalProjectRecord>> {
-            Ok(Vec::new())
-        }
-    }
-
-    struct StubWorktree;
-    impl WorktreePort for StubWorktree {
-        fn supports_git_worktree(&self) -> bool {
-            false
-        }
-        fn acquire_worktree(
-            &self,
-            pid: &LocalProjectId,
-            root: &Path,
-            sid: &SessionId,
-            base_branch: Option<&str>,
-        ) -> PortResult<WorktreeLease> {
-            Ok(WorktreeLease {
-                project_id: pid.clone(),
-                session_id: sid.clone(),
-                worktree_path: root.to_path_buf(),
-                branch_name: format!("branch-{}", sid.0),
-                base_branch: base_branch.map(ToOwned::to_owned),
-            })
-        }
-        fn release_worktree(&self, _: &WorktreeLease) -> PortResult<()> {
-            Ok(())
-        }
-    }
 
     struct RecordingDataPlane {
         mutations: Mutex<Vec<LoroSessionDocMutation>>,
@@ -1388,40 +1172,9 @@ mod upload_attachment_tests {
         }
     }
 
-    struct StubControlPlane;
-    impl ControlPlanePort for StubControlPlane {
-        fn verify_machine_access(
-            &self,
-            _: &MachineAccessCheck,
-        ) -> PortResult<MachineAccessDecision> {
-            Ok(MachineAccessDecision::Allowed)
-        }
-        fn verify_delegated_machine_access(
-            &self,
-            _: &MachineAccessCheck,
-        ) -> PortResult<MachineAccessDecision> {
-            Ok(MachineAccessDecision::Allowed)
-        }
-        fn register_machine(&self, _: &WorkspaceId, _: &MachineId) -> PortResult<()> {
-            Ok(())
-        }
-        fn mint_streams_sync_token(&self, _: &WorkspaceId) -> PortResult<StreamsSyncToken> {
-            Err(PortError::capability_unavailable("stub"))
-        }
-        fn verify_session_history_read(
-            &self,
-            _: &WorkspaceId,
-            _: &MachineId,
-            _: &SessionId,
-            _: &str,
-        ) -> PortResult<bool> {
-            Ok(true)
-        }
-    }
-
     struct StubBackend {
         profile: BackendProfile,
-        control: StubControlPlane,
+        control: NoopControlPlane,
         uploader: StubCloudUploader,
     }
 
@@ -1476,7 +1229,7 @@ mod upload_attachment_tests {
                 },
                 network: BackendNetworkPolicy::default(),
             },
-            control: StubControlPlane,
+            control: NoopControlPlane,
             uploader: StubCloudUploader {
                 file_bytes: cloud_file.clone(),
                 image_bytes: cloud_png.clone(),
@@ -1484,32 +1237,11 @@ mod upload_attachment_tests {
         });
         let mid = MachineId("m-local".to_string());
         let deps = Arc::new(DaemonDependencies {
-            machine_id: mid.clone(),
-            identity: Arc::new(StaticMachineIdentity(mid)),
             default_cwd: dir.path().to_path_buf(),
-            shell_command: ("/bin/sh".to_string(), Vec::new()),
-            agent_env_builder: Arc::new(|_| BTreeMap::new()),
-            terminal_env_builder: Arc::new(|_| BTreeMap::new()),
-            storage_lease_mode: StorageLeaseMode::OnlineHost,
-            storage_lease: None,
-            engine: Arc::new(StubEngine),
-            history: Arc::new(StubHistory),
-            inbox: Arc::new(StubInbox),
-            projects: Arc::new(StubProjects),
-            schedule_repo: Arc::new(UnavailableScheduleRepo),
-            schedule_ledger: Arc::new(UnavailableScheduleLedger),
-            automation_store: Arc::new(UnavailableAutomationStore),
-            automation_sandbox: Arc::new(UnavailableAutomationSandbox),
-            pr_poller_store: Arc::new(UnavailablePrPollerStore),
-            github_poller: Arc::new(UnavailableGithubPollerClient),
-            diff_store: Arc::new(StubDiff),
-            artifacts: Arc::new(StubArtifacts(ManagedArtifactSource::Disabled)),
-            acp: Arc::new(StubLauncher),
-            pty: Arc::new(UnavailablePtyPort),
-            worktree: Arc::new(StubWorktree),
             backend: Some(backend),
             clock,
             ids,
+            ..crate::test_support::noop_deps(mid.clone())
         });
 
         let ws = WorkspaceId("ws-cloud".to_string());
@@ -1704,32 +1436,10 @@ mod upload_attachment_tests {
                 Arc::clone(&ids),
             ));
         let deps = Arc::new(DaemonDependencies {
-            machine_id: mid.clone(),
-            identity: Arc::new(StaticMachineIdentity(mid)),
             default_cwd: dir.path().to_path_buf(),
-            shell_command: ("/bin/sh".to_string(), Vec::new()),
-            agent_env_builder: Arc::new(|_| BTreeMap::new()),
-            terminal_env_builder: Arc::new(|_| BTreeMap::new()),
-            storage_lease_mode: StorageLeaseMode::OnlineHost,
-            storage_lease: None,
-            engine: Arc::new(StubEngine),
-            history: Arc::new(StubHistory),
-            inbox: Arc::new(StubInbox),
-            projects: Arc::new(StubProjects),
-            schedule_repo: Arc::new(UnavailableScheduleRepo),
-            schedule_ledger: Arc::new(UnavailableScheduleLedger),
-            automation_store: Arc::new(UnavailableAutomationStore),
-            automation_sandbox: Arc::new(UnavailableAutomationSandbox),
-            pr_poller_store: Arc::new(UnavailablePrPollerStore),
-            github_poller: Arc::new(UnavailableGithubPollerClient),
-            diff_store: Arc::new(StubDiff),
-            artifacts: Arc::new(StubArtifacts(ManagedArtifactSource::Disabled)),
-            acp: Arc::new(StubLauncher),
-            pty: Arc::new(UnavailablePtyPort),
-            worktree: Arc::new(StubWorktree),
-            backend: None,
             clock,
             ids,
+            ..crate::test_support::noop_deps(mid.clone())
         });
 
         let file_bytes = b"decrypted E2EE file payload".to_vec();
@@ -1859,29 +1569,7 @@ mod upload_attachment_tests {
                 Arc::clone(&ids),
             ));
         let deps = Arc::new(DaemonDependencies {
-            machine_id: mid.clone(),
-            identity: Arc::new(StaticMachineIdentity(mid)),
             default_cwd: dir.path().to_path_buf(),
-            shell_command: ("/bin/sh".to_string(), Vec::new()),
-            agent_env_builder: Arc::new(|_| BTreeMap::new()),
-            terminal_env_builder: Arc::new(|_| BTreeMap::new()),
-            storage_lease_mode: StorageLeaseMode::OnlineHost,
-            storage_lease: None,
-            engine: Arc::new(StubEngine),
-            history: Arc::new(StubHistory),
-            inbox: Arc::new(StubInbox),
-            projects: Arc::new(StubProjects),
-            schedule_repo: Arc::new(UnavailableScheduleRepo),
-            schedule_ledger: Arc::new(UnavailableScheduleLedger),
-            automation_store: Arc::new(UnavailableAutomationStore),
-            automation_sandbox: Arc::new(UnavailableAutomationSandbox),
-            pr_poller_store: Arc::new(UnavailablePrPollerStore),
-            github_poller: Arc::new(UnavailableGithubPollerClient),
-            diff_store: Arc::new(StubDiff),
-            artifacts: Arc::new(StubArtifacts(ManagedArtifactSource::Disabled)),
-            acp: Arc::new(StubLauncher),
-            pty: Arc::new(UnavailablePtyPort),
-            worktree: Arc::new(StubWorktree),
             backend: Some(Arc::new(StubBackend {
                 profile: BackendProfile {
                     profile_id: ProfileId("prof-remote-img".to_string()),
@@ -1902,7 +1590,7 @@ mod upload_attachment_tests {
                     },
                     network: BackendNetworkPolicy::default(),
                 },
-                control: StubControlPlane,
+                control: NoopControlPlane,
                 uploader: StubCloudUploader {
                     file_bytes: Vec::new(),
                     image_bytes: png_bytes.clone(),
@@ -1910,6 +1598,7 @@ mod upload_attachment_tests {
             })),
             clock,
             ids,
+            ..crate::test_support::noop_deps(mid.clone())
         });
         let turn = lody_ports::LoroPendingUserTurn {
             turn_id: "u-remote-img".to_string(),
@@ -1951,5 +1640,82 @@ mod upload_attachment_tests {
             materialized.turn.input_blocks[0]["data"].as_str(),
             Some(STANDARD.encode(&png_bytes).as_str())
         );
+    }
+
+    #[test]
+    fn prepare_attachment_allows_empty_files_and_validates_images() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = LocalSessionAttachmentStore::new(
+            "m-1".to_string(),
+            dir.path().join("data"),
+            Arc::new(SystemClock::new()),
+            Arc::new(SystemIdGenerator::new()),
+        );
+        let ws = WorkspaceId("ws-att".to_string());
+        let sid = SessionId("s-att".to_string());
+
+        let empty_txt = dir.path().join("empty.txt");
+        fs::write(&empty_txt, b"").unwrap();
+        let prepared_file = store
+            .prepare_attachment(&PrepareAttachmentRequest {
+                workspace_id: ws.clone(),
+                session_id: sid.clone(),
+                path: empty_txt,
+                kind: "file".to_string(),
+                file_name: "empty.txt".to_string(),
+                mime_type: "text/plain".to_string(),
+            })
+            .expect("empty regular file should be allowed");
+        assert_eq!(prepared_file.size_bytes, 0);
+
+        let empty_png = dir.path().join("empty.png");
+        fs::write(&empty_png, b"").unwrap();
+        assert!(
+            store
+                .prepare_attachment(&PrepareAttachmentRequest {
+                    workspace_id: ws.clone(),
+                    session_id: sid.clone(),
+                    path: empty_png,
+                    kind: "image".to_string(),
+                    file_name: "empty.png".to_string(),
+                    mime_type: "image/png".to_string(),
+                })
+                .is_err()
+        );
+
+        let fake_pdf = dir.path().join("evil.png");
+        fs::write(&fake_pdf, b"%PDF-1.7 fake").unwrap();
+        assert!(
+            store
+                .prepare_attachment(&PrepareAttachmentRequest {
+                    workspace_id: ws.clone(),
+                    session_id: sid.clone(),
+                    path: fake_pdf,
+                    kind: "image".to_string(),
+                    file_name: "evil.png".to_string(),
+                    mime_type: "image/png".to_string(),
+                })
+                .is_err()
+        );
+
+        let qq_jpg = dir.path().join("qq.png");
+        fs::write(
+            &qq_jpg,
+            [
+                0xff, 0xd8, 0xff, 0xe0, 0x00, 0x10, 0x4a, 0x46, 0x49, 0x46, 0x00, 0x01,
+            ],
+        )
+        .unwrap();
+        let prepared_img = store
+            .prepare_attachment(&PrepareAttachmentRequest {
+                workspace_id: ws,
+                session_id: sid,
+                path: qq_jpg,
+                kind: "image".to_string(),
+                file_name: "qq.png".to_string(),
+                mime_type: "image/png".to_string(),
+            })
+            .expect("mislabeled JPEG should heal");
+        assert_eq!(prepared_img.mime_type, "image/jpeg");
     }
 }

@@ -1,169 +1,21 @@
 #[cfg(test)]
 mod cases {
     use super::super::*;
+    use crate::test_support::StaticBackend;
     use lody_app::McpOperationCancelRequest;
     use lody_ports::TurnId;
     use lody_ports::{
-        AcpEventSink, AcpLauncherPort, AcpSessionPort, AcpSpawnSpec, AdmissionVerdict,
-        AdmittedTurnInput, ArtifactRegistryPort, AuthMethodDescriptor, BackendNetworkPolicy,
+        AdmissionVerdict, AdmittedTurnInput, AuthMethodDescriptor, BackendNetworkPolicy,
         BackendPort, BackendProfile, CapabilitySet, ControlPlanePort, DataPlaneDelta,
-        DataPlanePushSink, DataPlaneSyncResult, DiffCaptureScope, DiffStorePort, EnginePort,
-        HistoryPort, HistoryTurnRecord, InboxStorePort, InstalledArtifact, LocalProjectId,
-        LocalProjectRecord, MachineAccessCheck, MachineAccessDecision, MachineId,
-        ManagedArtifactSource, ProfileId, ProjectStorePort, RemoteMachinePresence,
-        RemoteSyncHandle, SequentialIdGenerator, SessionMetaSnapshot, StaticMachineIdentity,
-        StorageLeaseMode, StoredOperationRecord, StreamsSyncToken, SubmissionStage,
-        TurnDiffSummary, UnavailableAutomationSandbox, UnavailableAutomationStore,
-        UnavailableGithubPollerClient, UnavailablePrPollerStore, UnavailablePtyPort,
-        UnavailableScheduleLedger, UnavailableScheduleRepo, VirtualClock,
-        WellKnownDiscoveryDocument, WorkspaceSecurityMode, WorktreeLease, WorktreePort,
-        format_iso_millis,
+        DataPlanePushSink, DataPlaneSyncResult, InboxStorePort, MachineAccessCheck,
+        MachineAccessDecision, MachineId, ProfileId, RemoteMachinePresence, RemoteSyncHandle,
+        SequentialIdGenerator, StoredOperationRecord, StreamsSyncToken, SubmissionStage,
+        VirtualClock, WellKnownDiscoveryDocument, format_iso_millis,
     };
     use parking_lot::Mutex;
     use std::future::Future;
-    use std::path::{Path, PathBuf};
+
     use std::sync::atomic::{AtomicUsize, Ordering};
-
-    struct PlaintextEngine;
-    impl EnginePort for PlaintextEngine {
-        fn is_connected(&self) -> bool {
-            true
-        }
-        fn read_workspace_security_mode(
-            &self,
-            _: &WorkspaceId,
-        ) -> PortResult<WorkspaceSecurityMode> {
-            Ok(WorkspaceSecurityMode::Plaintext)
-        }
-        fn read_session_meta(
-            &self,
-            _: &WorkspaceId,
-            _: &SessionId,
-        ) -> PortResult<Option<SessionMetaSnapshot>> {
-            Ok(None)
-        }
-        fn upsert_session_meta(&self, _: &SessionMetaSnapshot) -> PortResult<()> {
-            Ok(())
-        }
-        fn set_message_queue_paused(
-            &self,
-            _: &WorkspaceId,
-            _: &SessionId,
-            _: bool,
-        ) -> PortResult<()> {
-            Ok(())
-        }
-    }
-
-    struct NoopHistory;
-    impl HistoryPort for NoopHistory {
-        fn backend_name(&self) -> &'static str {
-            "noop"
-        }
-        fn upsert_turn_record(
-            &self,
-            _: &WorkspaceId,
-            _: &SessionId,
-            _: &HistoryTurnRecord,
-        ) -> PortResult<()> {
-            Ok(())
-        }
-        fn read_session_turns(
-            &self,
-            _: &WorkspaceId,
-            _: &SessionId,
-        ) -> PortResult<Vec<HistoryTurnRecord>> {
-            Ok(Vec::new())
-        }
-        fn is_user_turn_durable(
-            &self,
-            _: &WorkspaceId,
-            _: &SessionId,
-            _: &TurnId,
-        ) -> PortResult<bool> {
-            Ok(false)
-        }
-    }
-
-    struct NoopProjects;
-    impl ProjectStorePort for NoopProjects {
-        fn register_project(&self, _: &str, _: &Path) -> PortResult<LocalProjectRecord> {
-            Err(PortError::new(PortErrorKind::Unavailable, "unused"))
-        }
-        fn get_project(&self, _: &LocalProjectId) -> PortResult<Option<LocalProjectRecord>> {
-            Ok(None)
-        }
-        fn list_projects(&self) -> PortResult<Vec<LocalProjectRecord>> {
-            Ok(Vec::new())
-        }
-    }
-
-    struct NoopDiff;
-    impl DiffStorePort for NoopDiff {
-        fn capture_turn_snapshot(
-            &self,
-            _: &WorkspaceId,
-            _: &SessionId,
-            _: &TurnId,
-            _: &Path,
-            _: &DiffCaptureScope,
-            _: i64,
-        ) -> PortResult<TurnDiffSummary> {
-            Err(PortError::new(PortErrorKind::Unavailable, "unused"))
-        }
-        fn read_turn_diff(
-            &self,
-            _: &WorkspaceId,
-            _: &SessionId,
-            _: &TurnId,
-            _: i64,
-        ) -> PortResult<Option<TurnDiffSummary>> {
-            Ok(None)
-        }
-    }
-
-    struct NoopArtifacts;
-    impl ArtifactRegistryPort for NoopArtifacts {
-        fn source(&self) -> &ManagedArtifactSource {
-            &ManagedArtifactSource::Disabled
-        }
-        fn ensure_installed(&self, _: &str, _: &str) -> PortResult<InstalledArtifact> {
-            Err(PortError::new(PortErrorKind::Unavailable, "unused"))
-        }
-    }
-
-    struct NoopAcp;
-    impl AcpLauncherPort for NoopAcp {
-        fn max_concurrent_starts(&self) -> usize {
-            1
-        }
-        fn launch_session(
-            &self,
-            _: &AcpSpawnSpec,
-            _: Arc<dyn AcpEventSink>,
-        ) -> PortResult<Box<dyn AcpSessionPort>> {
-            Err(PortError::new(PortErrorKind::Unavailable, "unused"))
-        }
-    }
-
-    struct NoopWorktree;
-    impl WorktreePort for NoopWorktree {
-        fn supports_git_worktree(&self) -> bool {
-            false
-        }
-        fn acquire_worktree(
-            &self,
-            _: &LocalProjectId,
-            _: &Path,
-            _: &SessionId,
-            _: Option<&str>,
-        ) -> PortResult<WorktreeLease> {
-            Err(PortError::new(PortErrorKind::Unavailable, "unused"))
-        }
-        fn release_worktree(&self, _: &WorktreeLease) -> PortResult<()> {
-            Ok(())
-        }
-    }
 
     struct AllowedControlPlane {
         auth_user: String,
@@ -205,46 +57,30 @@ mod cases {
         }
     }
 
-    struct TestBackend {
-        profile: BackendProfile,
-        cp: AllowedControlPlane,
-    }
-
-    impl TestBackend {
-        fn new(auth_user: &str) -> Self {
-            Self {
-                profile: BackendProfile {
-                    profile_id: ProfileId("prof-cancel-test".to_string()),
-                    server_origin: "https://example.invalid".to_string(),
-                    discovery: WellKnownDiscoveryDocument {
-                        schema_version: 1,
-                        instance_id: "inst-cancel-test".to_string(),
-                        control_api_url: "https://example.invalid/api".to_string(),
-                        auth_issuer_url: "https://example.invalid/auth".to_string(),
-                        site_origin: None,
-                        auth_methods: vec![AuthMethodDescriptor::PersonalAccessToken],
-                        streams_sync_url: None,
-                        blob_service_url: None,
-                        artifact_mirror_url: None,
-                        preview_tunnel_url: None,
-                        iroh_relays: None,
-                        capabilities: CapabilitySet::default(),
-                    },
-                    network: BackendNetworkPolicy::default(),
+    fn test_backend(auth_user: &str) -> StaticBackend<AllowedControlPlane> {
+        StaticBackend {
+            profile: BackendProfile {
+                profile_id: ProfileId("prof-cancel-test".to_string()),
+                server_origin: "https://example.invalid".to_string(),
+                discovery: WellKnownDiscoveryDocument {
+                    schema_version: 1,
+                    instance_id: "inst-cancel-test".to_string(),
+                    control_api_url: "https://example.invalid/api".to_string(),
+                    auth_issuer_url: "https://example.invalid/auth".to_string(),
+                    site_origin: None,
+                    auth_methods: vec![AuthMethodDescriptor::PersonalAccessToken],
+                    streams_sync_url: None,
+                    blob_service_url: None,
+                    artifact_mirror_url: None,
+                    preview_tunnel_url: None,
+                    iroh_relays: None,
+                    capabilities: CapabilitySet::default(),
                 },
-                cp: AllowedControlPlane {
-                    auth_user: auth_user.to_string(),
-                },
-            }
-        }
-    }
-
-    impl BackendPort for TestBackend {
-        fn profile(&self) -> &BackendProfile {
-            &self.profile
-        }
-        fn control_plane(&self) -> &dyn ControlPlanePort {
-            &self.cp
+                network: BackendNetworkPolicy::default(),
+            },
+            control: Arc::new(AllowedControlPlane {
+                auth_user: auth_user.to_string(),
+            }),
         }
     }
 
@@ -578,35 +414,14 @@ mod cases {
         sync_handle: Arc<GatedSyncHandle>,
     ) -> DaemonRuntime {
         let dp: Arc<dyn DataPlaneSyncPort> = Arc::new(CancelTestDataPlane::new());
-        let backend: Arc<dyn BackendPort> = Arc::new(TestBackend::new("user-1"));
+        let backend: Arc<dyn BackendPort> = Arc::new(test_backend("user-1"));
         let local_mid = MachineId("machine-local".to_string());
         let runtime = DaemonRuntime::new(DaemonDependencies {
-            machine_id: local_mid.clone(),
-            identity: Arc::new(StaticMachineIdentity(local_mid)),
-            default_cwd: PathBuf::from("."),
-            shell_command: ("/bin/sh".to_string(), Vec::new()),
-            agent_env_builder: Arc::new(|_| BTreeMap::new()),
-            terminal_env_builder: Arc::new(|_| BTreeMap::new()),
-            storage_lease_mode: StorageLeaseMode::OnlineHost,
-            storage_lease: None,
-            engine: Arc::new(PlaintextEngine),
-            history: Arc::new(NoopHistory),
             inbox: inbox as Arc<dyn InboxStorePort>,
-            projects: Arc::new(NoopProjects),
-            schedule_repo: Arc::new(UnavailableScheduleRepo),
-            schedule_ledger: Arc::new(UnavailableScheduleLedger),
-            automation_store: Arc::new(UnavailableAutomationStore),
-            automation_sandbox: Arc::new(UnavailableAutomationSandbox),
-            pr_poller_store: Arc::new(UnavailablePrPollerStore),
-            github_poller: Arc::new(UnavailableGithubPollerClient),
-            diff_store: Arc::new(NoopDiff),
-            artifacts: Arc::new(NoopArtifacts),
-            acp: Arc::new(NoopAcp),
-            pty: Arc::new(UnavailablePtyPort),
-            worktree: Arc::new(NoopWorktree),
             backend: Some(backend),
             clock: Arc::new(VirtualClock::new(1_760_000_000_000u64)),
             ids: Arc::new(SequentialIdGenerator::new(1)),
+            ..crate::test_support::noop_deps(local_mid.clone())
         })
         .with_data_plane(dp);
         runtime.attach_data_plane_push_sink(Arc::clone(&sync_handle) as Arc<dyn DataPlanePushSink>);

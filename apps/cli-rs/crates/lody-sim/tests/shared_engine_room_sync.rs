@@ -5,7 +5,7 @@ use async_trait::async_trait;
 use lody_client::room_sync::OwnedEngineRooms;
 use lody_core::{EngineRooms, WorkspaceRooms, WorkspaceToken, WorkspaceTokens};
 use lody_engine::LoroEngineHub;
-use lody_ports::{DataPlaneRoom, MachineId, PortResult, WorkspaceId};
+use lody_ports::{DataPlaneRoom, DataPlaneSyncPort, MachineId, PortResult, WorkspaceId};
 use loro_repo_client::loro_repo_types::{RemoteConfig, RoomKey, RoostBatchWrite};
 use loro_repo_client::{ClientOptions, Namespace, NamespaceConfig, RoostWriteBatchOpts};
 use rusqlite::Connection;
@@ -216,6 +216,12 @@ async fn a_watched_chat_reports_remote_messages_and_connection_loss() {
     let desktop = Arc::new(Device::start(dir.path(), "desktop", &server));
     let changed = Arc::new(Notify::new());
 
+    let confirmed = || {
+        desktop
+            .hub
+            .remote_room_receive_confirmed(&ws(), "default", &chat())
+    };
+    assert!(!confirmed());
     let watching = tokio::spawn({
         let (desktop, changed) = (Arc::clone(&desktop), Arc::clone(&changed));
         async move {
@@ -244,12 +250,25 @@ async fn a_watched_chat_reports_remote_messages_and_connection_loss() {
         "only the phone's message is a remote change"
     );
 
+    tokio::time::timeout(PATIENCE, async {
+        while !confirmed() {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("the reader applied the phone message through the live tail");
+    assert!(
+        !desktop
+            .hub
+            .remote_room_receive_confirmed(&ws(), "other", &chat())
+    );
     server.stop();
     tokio::time::timeout(PATIENCE, watching)
         .await
         .expect("the watch ends when the server is gone")
         .expect("watch task")
         .expect("connection loss is not an error");
+    assert!(!confirmed(), "a stopped watch cannot certify the live tail");
     let offline = desktop.rooms.pull(&DataPlaneRoom::Meta).await;
     let err = offline.expect_err("the server is gone");
     assert!(err.disposition.is_retryable(), "{err:?}");
