@@ -1623,7 +1623,7 @@ export const makeDesktopE2eeRuntimeHost = Effect.fn('DesktopE2eeRuntimeHost.open
             input.epoch < 0 ||
             !['update_batch', 'snapshot'].includes(input.context?.kind) ||
             (input.room?.kind === 'roost' && input.context?.kind === 'snapshot') ||
-            !checkBytes(input.plaintext, 16 * 1024 * 1024) ||
+            !(input.plaintext instanceof Uint8Array) ||
             !checkBytes(input.additionalData, 65536)
           )
             return yield* fail('invalid-input')
@@ -1637,7 +1637,7 @@ export const makeDesktopE2eeRuntimeHost = Effect.fn('DesktopE2eeRuntimeHost.open
           if (
             !input ||
             (input.room?.kind === 'roost' && input.context?.kind === 'snapshot') ||
-            !checkBytes(input.sealed, 16 * 1024 * 1024 + 4096) ||
+            !(input.sealed instanceof Uint8Array) ||
             !checkBytes(input.header, 512) ||
             !checkBytes(input.additionalData, 65536)
           )

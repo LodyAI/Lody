@@ -801,7 +801,7 @@ Content frame v1 replaces content frame v0 with no v0 reader in Lody clients and
     || tag(16)
     || deviceSignature(96)
   ```
-  Fixed overhead: `39 + 24 + 16 + 96 = 175 B` (up from `143 B`). Maximum plaintext: `MAX_CONTENT_BYTES = 16,777,216 B` (16 MiB).
+  Fixed overhead: `39 + 24 + 16 + 96 = 175 B` (up from `143 B`). The format sets no plaintext size limit; transports and the hosted service apply their own.
 
 - **Snapshot purposes (`2 = doc-snapshot`, `4 = flock-snapshot`)**:
   ```text

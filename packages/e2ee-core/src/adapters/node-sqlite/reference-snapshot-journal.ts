@@ -3,7 +3,6 @@ import { isAbsolute } from 'node:path';
 import { Effect, Result, Schema } from 'effect';
 import * as Bytes from '../../internal/foundation/bytes';
 import { bytesEqual } from '../../internal/foundation/cbor';
-import { MAX_CONTENT_BYTES } from '../../internal/foundation/content-format';
 import { openSqliteStore } from './store';
 
 import {
@@ -63,7 +62,6 @@ function captureOriginal(input: Original) {
         !/^[0-9a-f]{64}$/.test(signer) ||
         !(source instanceof Uint8Array) ||
         source.length < 1 ||
-        source.length > MAX_CONTENT_BYTES ||
         !Number.isSafeInteger(issuedAt) ||
         issuedAt < 0 ||
         !Number.isSafeInteger(expiresAt) ||
@@ -153,7 +151,7 @@ export const makeSqliteSnapshotPublication = Effect.fnUntraced(function* (input:
     error: fail,
     initialize: (handle) => {
       handle.exec(`CREATE TABLE snapshot_publication_meta(id INTEGER PRIMARY KEY CHECK(id=1),genesis BLOB NOT NULL CHECK(length(genesis)=32),resource TEXT NOT NULL,model TEXT NOT NULL CHECK(model IN ('loro','flock')),currentOffset TEXT,count INTEGER NOT NULL,bytes INTEGER NOT NULL) STRICT;
-CREATE TABLE snapshot_publications(offset TEXT PRIMARY KEY,signer TEXT NOT NULL CHECK(length(signer)=64),digest TEXT NOT NULL CHECK(length(digest)=64),body BLOB CHECK(body IS NULL OR length(body) BETWEEN 1 AND ${MAX_CONTENT_BYTES}),issuedAt INTEGER NOT NULL CHECK(issuedAt>=0),expiresAt INTEGER NOT NULL CHECK(expiresAt>issuedAt),phase TEXT NOT NULL CHECK(phase IN ('Pending','Accepted')),CHECK(phase='Accepted' OR body IS NOT NULL)) STRICT;
+CREATE TABLE snapshot_publications(offset TEXT PRIMARY KEY,signer TEXT NOT NULL CHECK(length(signer)=64),digest TEXT NOT NULL CHECK(length(digest)=64),body BLOB CHECK(body IS NULL OR length(body)>=1),issuedAt INTEGER NOT NULL CHECK(issuedAt>=0),expiresAt INTEGER NOT NULL CHECK(expiresAt>issuedAt),phase TEXT NOT NULL CHECK(phase IN ('Pending','Accepted')),CHECK(phase='Accepted' OR body IS NOT NULL)) STRICT;
 CREATE UNIQUE INDEX snapshot_one_pending ON snapshot_publications(phase) WHERE phase='Pending';`);
       handle
         .prepare('INSERT INTO snapshot_publication_meta VALUES(1,?,?,?,NULL,0,0)')
@@ -184,9 +182,7 @@ CREATE UNIQUE INDEX snapshot_one_pending ON snapshot_publications(phase) WHERE p
       row.expiresAt <= row.issuedAt ||
       (row.phase === 'Pending' && row.body === null) ||
       (row.body !== null &&
-        (row.body.length < 1 ||
-          row.body.length > MAX_CONTENT_BYTES ||
-          snapshotPublicationDigest(row.body) !== row.digest))
+        (row.body.length < 1 || snapshotPublicationDigest(row.body) !== row.digest))
     )
       throw fail('corrupt');
     return own(row as SnapshotPublicationRow);

@@ -292,3 +292,9 @@ The approved scope is what `main` implemented at `1fa79d4bd2679963dc2ec848bd9abd
 | `specs/session-sharing.md` | `b253fb58` | `bf524455` |
 
 Not covered: unimplemented steps, open questions, and anything a Spec marks as a known gap. A known gap stays a defect against the Spec and does not become approved behavior. Also not covered is the sentence “This guarantee covers Members and Guests, not Admins” in [control-plane availability](../../../../specs/e2ee/control-plane-availability.md): it was added on 2026-12-22 to describe the code, and whether to limit Admin records is still open. The approval does not establish an internal security review, an external audit or real-device acceptance.
+
+## Content plaintext size limit removed
+
+On 2026-12-25, the owner asked in the [source session](lody://session/1f509d43-e0be-4f73-ab67-058fc156d897) to remove the 16 MiB content plaintext limit instead of raising it: “我觉得不用限制，限制反而容易出问题，直接放开就好了” (no limit is needed; the limit itself causes problems, just open it up).
+
+The approved scope is §11's plaintext size sentence in [Formats](../../../../specs/e2ee/formats-v1.md) (English blob `715d328e`, Chinese blob `0fec1a57`) and the matching checks. Frame bytes are unchanged. Clients released before this change still reject content above 16 MiB. The rationale is in [content crypto](2026-10-11-e2ee-content-crypto.md).

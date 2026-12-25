@@ -800,7 +800,7 @@ ClientCustodyAad = encodeDagCbor([
     || tag(16)
     || deviceSignature(96)
   ```
-  固定开销：`39 + 24 + 16 + 96 = 175 B`（原 `143 B`）。最大明文：`MAX_CONTENT_BYTES = 16,777,216 B`（16 MiB）。
+  固定开销：`39 + 24 + 16 + 96 = 175 B`（原 `143 B`）。格式不限制明文大小；传输层和托管服务各自执行自己的限制。
 
 - **快照用途（`2 = doc-snapshot`、`4 = flock-snapshot`）**：
   ```text
