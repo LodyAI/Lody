@@ -523,7 +523,8 @@ export const normalizeTexMathDelimiters = (value: string, inlineMathEnabled = fa
           if (body.trim() && (ownLine || body.includes('\n') || looksLikeDisplayBody(body))) {
             const openingPrefix = markdownContinuationPrefix(value, lineStart, cursor);
             const closeLineStart = value.lastIndexOf('\n', close) + 1;
-            const closingPrefix = markdownContinuationPrefix(value, closeLineStart, close);
+            const closingPrefix =
+              markdownContinuationPrefix(value, closeLineStart, close) || openingPrefix;
             let openingStart = cursor;
             if (!blockStart) {
               while (
@@ -551,11 +552,16 @@ export const normalizeTexMathDelimiters = (value: string, inlineMathEnabled = fa
               needTrail && replaceEnd < value.length && !hasLineBreakAt(value, replaceEnd)
                 ? `\n${closingPrefix}`
                 : '';
+            const prefixTrimmed = openingPrefix.trimEnd();
             const blockBody = body
               .replace(/^\r?\n+|\r?\n+$/g, '')
               .trim()
               .split(/\r?\n/)
-              .map((line) => `${openingPrefix}${line}`)
+              .map((line, index) => {
+                if (index === 0 || !openingPrefix) return `${openingPrefix}${line}`;
+                if (prefixTrimmed && line.trimStart().startsWith(prefixTrimmed)) return line;
+                return `${openingPrefix}${line}`;
+              })
               .join('\n');
             replacements.push({
               start: openingStart,
@@ -595,10 +601,8 @@ export const normalizeTexMathDelimiters = (value: string, inlineMathEnabled = fa
             continue;
           }
           if (ch === '$') {
-            if (value[p + 1] === '$') {
-              p += 1;
-              continue;
-            }
+            // Do not cross a `$$` display/double-dollar boundary inside single-dollar math.
+            if (value[p + 1] === '$') break;
             if (!isWhitespace(value[p - 1]) && !isAsciiDigit(value[p + 1])) {
               close = p;
               break;
@@ -613,6 +617,7 @@ export const normalizeTexMathDelimiters = (value: string, inlineMathEnabled = fa
           if (body) {
             replacements.push({ start: cursor, end: close + 1, value: wrapInlineDollarMath(body) });
             cursor = close + 1;
+            lineStart = value.lastIndexOf('\n', cursor - 1) + 1;
             continue;
           }
         }

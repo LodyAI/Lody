@@ -486,6 +486,20 @@ End of synthetic document.`,
     expect(container?.textContent).toContain('done.');
   });
 
+  it('does not swallow double-dollar boundaries inside inline math or duplicate blockquote prefixes', async () => {
+    const store = createStore();
+    store.set(inlineMathEnabledAtom, true);
+    await renderMarkdownWithStore('Cost $5 and $$\\boxed{a=1}$$ plus $a$$b$', store);
+
+    expect(container?.querySelectorAll('.katex-display')).toHaveLength(1);
+    expect(container?.textContent).toContain('$5');
+    expect(container?.textContent).toContain('$a$$b$');
+
+    await renderMarkdownWithStore('> $$a\n> b$$', store);
+    expect(container?.querySelectorAll('.katex-display')).toHaveLength(1);
+    expect(container?.textContent).not.toContain('>');
+  });
+
   it('keeps code literal when inline math is enabled', async () => {
     const store = createStore();
     store.set(inlineMathEnabledAtom, true);
