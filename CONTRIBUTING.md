@@ -124,6 +124,38 @@ Pull requests are automatically labeled with one or more `scope:*` labels based 
 - Follow the existing code style and directory structure.
 - Do not commit secrets, access tokens, real user data, or user/agent transcripts. Test data must be synthetic.
 
+## Repository layout
+
+- `apps/cli` — Connect machines and run coding agents
+- `apps/cli-rs` — Rust CLI and app-server workspace
+- `apps/electron` — Lody desktop app
+- [`apps/mobile`](apps/mobile/README.md) — Native iOS and Android clients (includes AGPL-3.0 code; see [mobile licenses](apps/mobile/README.md#licenses-and-acknowledgements) and [credits](apps/mobile/README.md#credits-and-origins))
+- [`apps/mobile-capacitor`](apps/mobile-capacitor/README.md) — Capacitor cloud client for iOS and Android
+- `packages/acp-extension-*` — ACP extension submodule workspaces (`core` plus provider adapters; Kimi and Pi stay outside the root pnpm graph)
+- `packages/cli-supervisor` — CLI process supervisor
+- `packages/client-e2ee` — Shared browser/mobile cloud E2EE composition
+- `packages/cloud-api` — Optional-cloud protocol names and DTOs
+- `packages/code-review-helper` — Code review helper CLI utilities
+- `packages/code-review-viewer` — Self-contained HTML viewer for `lody review`
+- `packages/components` — Shared workspace UI
+- `packages/configs` — Shared TypeScript and workspace configuration
+- `packages/e2ee-client` — Personal-device E2EE host
+- `packages/e2ee-core` — End-to-end encryption library: signed ledger, key delivery, services, and adapters ([reading guide](packages/e2ee-core/README.md); product hosts: [workspace bootstrap](.agents/docs/e2ee-workspace-bootstrap.md))
+- `packages/e2ee-lab` — Local adversarial consumers and persistence probes for `@lody/e2ee-core`
+- `packages/e2ee-machine-sharing` — Machine-service sharing policy
+- `packages/genui` — Generative UI surface runtime
+- `packages/ignore` — Gitignore-aware directory walker and filesystem watcher
+- `packages/iroh-native` — Native iroh transport for encrypted-workspace RPC ([rules](packages/iroh-native/AGENTS.md))
+- `packages/loro-streams-rpc` — RPC over Loro Streams
+- `packages/platform` — Platform capabilities and integrations
+- `packages/plugin-sdk` — Internal Lody extension contracts
+- `packages/shared` — Shared schemas, protocols, and utilities
+- `packages/turn-diff-store` — Local content-addressed turn snapshots
+- `packages/ui` — Base UI primitives and StyleX design tokens
+- `packages/views` — Shared view tokens and surface primitives
+- `site-docs` — Website, documentation, and blog
+- [`skills`](https://github.com/LodyAI/skills) — Official Agent skills submodule (`LodyAI/skills`), including `lody` and `lody-cli`
+
 ## Releases
 
 Pushing a stable `vX.Y.Z` tag creates a draft PR synchronizing every `apps/*/package.json` version on the default branch, followed by a GitHub Release with generated changelog notes. No installers or auto-update files are built or uploaded. The original tag is not moved; version synchronization takes effect on the default branch after the PR is merged. GitHub Actions must be allowed to create pull requests in repository settings. Bot-created PRs may require a maintainer action to trigger CI. Existing releases and their assets are preserved on reruns.

@@ -154,13 +154,6 @@ npx skills add LodyAI/skills --skill lody-cli -g
 
 </details>
 
-## 开源、隐私与价格
-
-- **许可证与构建方式：** 除特别说明外，本仓库采用 Apache-2.0 许可证。原生移动端包含 AGPL-3.0 代码，详见[移动端许可证说明](apps/mobile/README.md#licenses-and-acknowledgements)。从源码构建（`pnpm start:local` / `pnpm build`）默认完全本地运行：无需账号、不发起云端请求、遥测默认关闭。官方桌面端与移动端发行版需要登录后才能接入云端同步。
-- **凭据、数据与遥测：** API Key 和 OAuth 令牌只留在运行 Agent 的机器上，机器默认私有，只有你主动共享后才会对团队开放。在普通云端工作空间里，Lody 服务器和经授权的工作空间成员可以读取同步的对话、代码与附件；Lody 不会用这些内容训练模型。官方云端应用默认向 PostHog 发送使用统计（不含对话内容、凭据和原始路径），可以在设置中关闭。详见[隐私政策](https://lody.ai/zh/privacy/)。
-- **本地优先与端到端加密：** 协作状态基于 [Loro](https://loro.dev/) 和 Flock CRDT 构建，支持工作区明文导出与导入。端到端加密工作空间即将上线。
-- **价格：** 提供永久免费方案；可以沿用你已有的模型订阅或 API Key，Lody 不额外抽成。详见[价格方案](https://lody.ai/zh/price/)。
-
 ## 加入社区
 
 欢迎加入 Lody 中文用户群，和团队及其他用户交流使用心得、反馈问题、了解新功能。
@@ -172,47 +165,18 @@ npx skills add LodyAI/skills --skill lody-cli -g
   用飞书扫描上方二维码即可加入群聊，也可以加入 <a href="https://discord.gg/E8mZtMu38s">Discord</a> 或关注 <a href="https://x.com/lody_ai">X</a>。
 </p>
 
-## 仓库结构
+---
 
-源码构建、社区 PR 规模限制和发布流程见 [CONTRIBUTING.md](./CONTRIBUTING.md)，安全漏洞报告见 [SECURITY.md](./SECURITY.md)。
-
-<details>
-<summary>目录说明</summary>
-
-- `apps/cli` — 连接机器并运行 Coding Agent
-- `apps/cli-rs` — Rust CLI 与 app-server 工作区
-- `apps/electron` — Lody 桌面应用
-- [`apps/mobile`](apps/mobile/README.md) — 原生 iOS 与 Android 客户端
-- [`apps/mobile-capacitor`](apps/mobile-capacitor/README.md) — iOS 与 Android 的 Capacitor 云端客户端
-- `packages/acp-extension-*` — ACP 扩展子模块工作区（`core` 及各 Provider 适配器；Kimi 和 Pi 不在根 pnpm 依赖图中）
-- `packages/cli-supervisor` — CLI 进程守护组件
-- `packages/client-e2ee` — 浏览器与移动端共用的云端 E2EE 组合层
-- `packages/cloud-api` — 可选云端协议名称与 DTO
-- `packages/code-review-helper` — 代码审查辅助 CLI 工具
-- `packages/code-review-viewer` — 供 `lody review` 按需使用的独立 HTML 审查查看器
-- `packages/components` — 工作空间共享 UI 组件
-- `packages/configs` — 共享 TypeScript 与工作区配置
-- `packages/e2ee-client` — 个人设备 E2EE 宿主
-- `packages/e2ee-core` — 端到端加密库：签名账本、密钥投递、服务与适配器（[中文导读](packages/e2ee-core/README.zh.md)；产品宿主见[工作区引导](.agents/docs/e2ee-workspace-bootstrap.zh.md)）
-- `packages/e2ee-lab` — 针对 `@lody/e2ee-core` 的本地对抗性调用方与持久化探针
-- `packages/e2ee-machine-sharing` — 机器服务共享策略
-- `packages/genui` — 生成式 UI 运行时
-- `packages/ignore` — 遵循 `.gitignore` 的目录遍历与文件监听
-- `packages/iroh-native` — 加密工作区 RPC 的原生 iroh 传输（[规则](packages/iroh-native/AGENTS.md)）
-- `packages/loro-streams-rpc` — 基于 Loro Streams 的 RPC 层
-- `packages/platform` — 平台能力与集成
-- `packages/plugin-sdk` — 内部 Lody 扩展契约
-- `packages/shared` — 共享 Schema、协议与工具
-- `packages/turn-diff-store` — 按内容寻址的本地回合快照
-- `packages/ui` — Base UI 基础组件与 StyleX 设计令牌
-- `packages/views` — 共享视图令牌与基础原语
-- `site-docs` — 官网、文档与博客
-- [`skills`](https://github.com/LodyAI/skills) — 官方 Agent 技能子模块（`LodyAI/skills`），包含 `lody` 与 `lody-cli`
-
-</details>
-
-## 移动端与上游致谢
-
-Lody 的原生 iOS 与 Android 客户端位于 [apps/mobile](apps/mobile/README.md)，两端各自维护独立的原生构建工具链；构建说明与架构细节见移动端 README。
-
-iOS 客户端直接基于 **[Innei 的 lody-ios](https://github.com/Innei/lody-ios)** 构建。感谢 [Innei](https://github.com/Innei) 及上游贡献者带来的原生应用、聊天体验、应用架构和 Loro/Flock 协议运行时。Android 也复用了带有来源记录的运行时快照。这些工作为 Lody 的移动端打下了重要基础，而不只是灵感来源。上游的许可证、版权声明和其他致谢均完整保留，详见[移动端来源与致谢](apps/mobile/README.md#credits-and-origins)。
+<p align="center">
+  <a href="https://lody.ai/zh/price/">价格方案</a>
+  ·
+  <a href="https://lody.ai/zh/privacy/">隐私政策</a>
+  ·
+  <a href="./CONTRIBUTING.md">参与贡献</a>
+  ·
+  <a href="./SECURITY.md">安全政策</a>
+  ·
+  <a href="https://x.com/lody_ai">X</a>
+  ·
+  <a href="https://discord.gg/E8mZtMu38s">Discord</a>
+</p>

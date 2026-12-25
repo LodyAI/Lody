@@ -154,54 +154,18 @@ Check real mobile layouts in a live remote **iOS Simulator or Android Emulator**
 
 </details>
 
-## Open source, privacy, and pricing
+---
 
-- **Licenses & builds:** This repository is Apache-2.0, except where noted. The native mobile clients include AGPL-3.0 code; see the [mobile licenses](apps/mobile/README.md#licenses-and-acknowledgements). Building from source (`pnpm start:local` / `pnpm build`) runs locally with no account, no product-cloud requests, and telemetry disabled. Official desktop and mobile releases require sign-in for cloud sync.
-- **Credentials, data, and telemetry:** API keys and OAuth tokens stay on the machine running the agent, and machines stay private until shared. In ordinary cloud workspaces, Lody servers and authorized members can read synced conversations, code, and attachments; Lody does not use them to train models. Official cloud apps send usage analytics to PostHog by default (excluding conversation content, credentials, and raw paths), which can be turned off in settings. See the [Privacy Policy](https://lody.ai/privacy/).
-- **Local-first & E2EE:** Collaborative state is built on [Loro](https://loro.dev/) and Flock CRDTs, with plaintext workspace export and import. End-to-end encrypted workspaces are launching soon.
-- **Pricing:** Free forever tier available; bring your own model subscription or API key with no token markup. See [Pricing](https://lody.ai/price/).
-
-## Repository
-
-Follow updates on [X](https://x.com/lody_ai) or join [Discord](https://discord.gg/E8mZtMu38s). See [CONTRIBUTING.md](./CONTRIBUTING.md) for building from source, the community PR size policy, and release workflow, and [SECURITY.md](./SECURITY.md) for vulnerability reporting.
-
-<details>
-<summary>Repository layout</summary>
-
-- `apps/cli` — Connect machines and run coding agents
-- `apps/cli-rs` — Rust CLI and app-server workspace
-- `apps/electron` — Lody desktop app
-- [`apps/mobile`](apps/mobile/README.md) — Native iOS and Android clients
-- [`apps/mobile-capacitor`](apps/mobile-capacitor/README.md) — Capacitor cloud client for iOS and Android
-- `packages/acp-extension-*` — ACP extension submodule workspaces (`core` plus provider adapters; Kimi and Pi stay outside the root pnpm graph)
-- `packages/cli-supervisor` — CLI process supervisor
-- `packages/client-e2ee` — Shared browser/mobile cloud E2EE composition
-- `packages/cloud-api` — Optional-cloud protocol names and DTOs
-- `packages/code-review-helper` — Code review helper CLI utilities
-- `packages/code-review-viewer` — Self-contained HTML viewer for `lody review`
-- `packages/components` — Shared workspace UI
-- `packages/configs` — Shared TypeScript and workspace configuration
-- `packages/e2ee-client` — Personal-device E2EE host
-- `packages/e2ee-core` — End-to-end encryption library: signed ledger, key delivery, services, and adapters ([reading guide](packages/e2ee-core/README.md); product hosts: [workspace bootstrap](.agents/docs/e2ee-workspace-bootstrap.md))
-- `packages/e2ee-lab` — Local adversarial consumers and persistence probes for `@lody/e2ee-core`
-- `packages/e2ee-machine-sharing` — Machine-service sharing policy
-- `packages/genui` — Generative UI surface runtime
-- `packages/ignore` — Gitignore-aware directory walker and filesystem watcher
-- `packages/iroh-native` — Native iroh transport for encrypted-workspace RPC ([rules](packages/iroh-native/AGENTS.md))
-- `packages/loro-streams-rpc` — RPC over Loro Streams
-- `packages/platform` — Platform capabilities and integrations
-- `packages/plugin-sdk` — Internal Lody extension contracts
-- `packages/shared` — Shared schemas, protocols, and utilities
-- `packages/turn-diff-store` — Local content-addressed turn snapshots
-- `packages/ui` — Base UI primitives and StyleX design tokens
-- `packages/views` — Shared view tokens and surface primitives
-- `site-docs` — Website, documentation, and blog
-- [`skills`](https://github.com/LodyAI/skills) — Official Agent skills submodule (`LodyAI/skills`), including `lody` and `lody-cli`
-
-</details>
-
-## Mobile and upstream credit
-
-Lody's native iOS and Android clients live in [apps/mobile](apps/mobile/README.md) and maintain independent native build toolchains; see the mobile README for build setup and architecture.
-
-The iOS client is built directly on **[Innei's lody-ios](https://github.com/Innei/lody-ios)**. We thank [Innei](https://github.com/Innei) and the upstream contributors for the native app, chat experience, application architecture, and Loro/Flock protocol runtime that made this work possible. Android also reuses a provenance-tracked snapshot of that runtime. This is substantial foundational work, not merely inspiration. Upstream licenses, notices, and additional acknowledgements are preserved in the [mobile credits](apps/mobile/README.md#credits-and-origins).
+<p align="center">
+  <a href="https://lody.ai/price/">Pricing</a>
+  ·
+  <a href="https://lody.ai/privacy/">Privacy</a>
+  ·
+  <a href="./CONTRIBUTING.md">Contributing</a>
+  ·
+  <a href="./SECURITY.md">Security</a>
+  ·
+  <a href="https://x.com/lody_ai">X</a>
+  ·
+  <a href="https://discord.gg/E8mZtMu38s">Discord</a>
+</p>
