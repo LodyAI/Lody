@@ -66,20 +66,12 @@ irm https://api.lody.ai/install.ps1 | iex
 ```
 
 <details>
-<summary>先审后跑、安装参数、npm 与 CLI 用法</summary>
+<summary>先审后跑、安装参数与 npm</summary>
 
 - **先审后跑：** 先运行 `curl -fsSL https://api.lody.ai/install.sh | less` 检查脚本内容。安装脚本会下载经过 SHA-256 校验、内置 Node.js 的运行时（无需预装 Node），随后登录并启动 daemon。
 - **常用参数：** `--channel stable|nightly`、`--no-start`、`--no-modify-path`、`--replace`（PowerShell 对应 `-Channel`、`-NoStart`、`-NoModifyPath`、`-Replace`）。
 - **无浏览器环境：** 安装脚本会打印登录链接；也可以在 App 里选择 **添加机器 → 命令行**，复制带一次性配对令牌的命令。
-- **更新与 npm：** macOS 和 Linux 支持远程更新 daemon，Windows 重新运行安装脚本即可。也可以用 `npm install -g lody` 或 `npx lody`，但需要手动更新。
-- **在终端或 CI 里调用**（完整 [CLI 文档](https://lody.ai/zh/docs/cli/)）：
-
-```bash
-lody session create --workspace my-team --agent-role reviewer \
-  --repo owner/repo --wait "审查 PR #142 的回归风险"
-
-lody session chat <会话ID> --steer "先看 token 刷新的竞态"
-```
+- **更新与 npm：** macOS 和 Linux 支持通过 `lody upgrade` 远程更新 daemon，Windows 重新运行安装脚本即可。也可以用 `npm install -g lody` 或 `npx lody`，但需要手动更新。
 
 </details>
 
@@ -183,9 +175,15 @@ lody session chat <会话ID> --steer "先看 token 刷新的竞态"
   </a>
 </p>
 
-### 让 Agent 通过内置 MCP 直接操作 Lody
+### 让 Agent 通过内置 Lody MCP 直接操作 Lody
 
-借助 **Lody 内置 MCP**，Agent 可以直接操作 Lody 自身的大部分能力——创建和引导子会话、查历史、读写 Today、管定时任务、拉起模拟器预览、配置 MCP；同时支持一键 OAuth 接入 Linear、Sentry、Notion、Supabase 或任意自定义 [MCP 服务器](https://lody.ai/zh/docs/mcp/)，并按单轮对话灵活开关。[MCP 文档 →](https://lody.ai/zh/docs/mcp/)
+接入 Lody 的每一个 Agent 都会自动获得 **Lody 内置 MCP**，同时支持 15 个一键 OAuth [MCP 集成](https://lody.ai/zh/docs/mcp/)（Linear、Sentry、Notion、Supabase、Figma 或任意自定义 `stdio` / HTTP 服务器）并按单轮对话灵活开关：
+
+- **控制对话与编排其他 Agent：** 创建或批量派发子会话（`lody_session_create`）、追问或实时引导运行中的会话（`lody_session_chat`）、读取历史记录（`lody_session_history`）、批量查询状态（`lody_session_status_many`）、管理排队输入、重命名/归档或中止任务。
+- **管理定时任务与自动化：** 创建、编辑、暂停或手动触发循环定时任务（`lody_schedule`），以及注册条件触发的自动化流程（`lody_automation`）。
+- **操作工作区内的各类能力：** 读写 **Today** 每日笔记（`lody_today` / `lody_today_edit`）、管理 `@Role` 角色预设（`lody_agent_role`）、拉起 iOS / Android 模拟器与网页预览（`lody_simulator_preview`）、查询和配置 MCP 服务器（`lody_mcp_configure`）。
+
+[MCP 文档 →](https://lody.ai/zh/docs/mcp/)
 
 <p>
   <a href="https://lody.ai/zh/docs/mcp/">
@@ -244,7 +242,7 @@ Agent 可以在桌面端和移动端原生渲染 [GenUI](https://lody.ai/zh/docs
 
 ### 任意消息定时发送，或一键变成循环定时任务
 
-不需要单独建配置页——在输入框里写好任何一条新消息，就能直接设为[定时发送](https://lody.ai/zh/docs/scheduled-tasks/)，打开 **重复** 即可按计划循环运行。也支持在终端或 CI 里用 [`lody session create --wait`](https://lody.ai/zh/docs/cli/) 派发任务，或安装 `npx skills add LodyAI/skills --skill lody-cli -g` 让外部 Agent 与机器人直接调度 Lody。[定时任务与 CLI 文档 →](https://lody.ai/zh/docs/scheduled-tasks/)
+不需要单独建配置页——在输入框里写好任何一条新消息，就能直接设为[定时发送](https://lody.ai/zh/docs/scheduled-tasks/)，打开 **重复** 即可按计划循环运行。[定时任务文档 →](https://lody.ai/zh/docs/scheduled-tasks/)
 
 <p>
   <a href="https://lody.ai/zh/docs/scheduled-tasks/">
@@ -255,6 +253,36 @@ Agent 可以在桌面端和移动端原生渲染 [GenUI](https://lody.ai/zh/docs
     </picture>
   </a>
 </p>
+
+## 用 Lody CLI 连接后台守护进程与外部 Agent
+
+`lody` CLI 既可以在后台开启 **Daemon** 把任意机器接入工作区，也提供完整的可脚本化控制能力——方便接入外部系统与 CI，或者让 **GrokBot**、**Muse**、**Dot** 等 Personal Agent 直接通过 Lody CLI 调度、引导和监控 Lody 内的其他 Coding Agent。[CLI 文档 →](https://lody.ai/zh/docs/cli/) · [Lody Skills →](https://lody.ai/zh/docs/lody-skills/)
+
+```bash
+# 登录、启动后台 Daemon 并注册当前仓库
+lody login                                # 交互式登录（无浏览器环境使用 --auth <cli-token>）
+lody daemon start                         # 启动后台守护进程（支持 status | logs | restart | stop | upgrade）
+lody project add .
+
+# 从终端、CI 或外部机器人派发、引导并监控 Lody 内的 Agent
+lody session create --workspace my-team --agent-role reviewer \
+  --repo owner/repo --wait "审查 PR #142 的回归风险"
+lody session chat <sessionId> --steer "先看 token 刷新的竞态"
+lody session observe <sessionId> --jsonl --follow
+lody session history <sessionId> --limit 20
+
+# 管理 Today 每日笔记、定时任务、自动化与工作区资源
+lody today add --todo "验证 v2.4 OAuth 代理修复"
+lody schedule list                        # create | edit | pause | resume | run
+lody automation list                      # register | run | cancel 条件触发任务
+lody machine list && lody agent-role list
+```
+
+**让 GrokBot、Muse、Dot 等 Personal Agent 直接操作 Lody：** 安装官方 [`lody-cli` skill](https://lody.ai/zh/docs/lody-skills/)，外部 Agent 即可自动发现你的工作区、机器与 `@Role` 预设，并通过 CLI 稳定编排 Lody 内的其他 Agent：
+
+```bash
+npx skills add LodyAI/skills --skill lody-cli -g
+```
 
 ## 加入社区
 

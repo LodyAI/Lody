@@ -66,20 +66,12 @@ irm https://api.lody.ai/install.ps1 | iex
 ```
 
 <details>
-<summary>Inspect script, installer options, npm, and CLI usage</summary>
+<summary>Inspect script, installer options, and npm</summary>
 
 - **Inspect first:** `curl -fsSL https://api.lody.ai/install.sh | less`. The installer downloads a SHA-256-verified runtime with bundled Node.js (no system Node required), signs in, and starts the daemon.
 - **Options:** `--channel stable|nightly`, `--no-start`, `--no-modify-path`, `--replace` (PowerShell: `-Channel`, `-NoStart`, `-NoModifyPath`, `-Replace`).
 - **Headless machines:** Without a browser, the installer prints a sign-in link; or choose **Add machine -> Command line** in the app for a one-time pairing token.
-- **Updates & npm:** macOS and Linux daemons update remotely; Windows reruns the installer. `npm install -g lody` and `npx lody` are available but not auto-updated by Lody.
-- **Script from the terminal or CI** (full [CLI reference](https://lody.ai/docs/cli/)):
-
-```bash
-lody session create --workspace my-team --agent-role reviewer \
-  --repo owner/repo --wait "Review PR #142 for regressions"
-
-lody session chat <session-id> --steer "Check token refresh race conditions first"
-```
+- **Updates & npm:** macOS and Linux daemons update remotely via `lody upgrade`; Windows reruns the installer. `npm install -g lody` and `npx lody` are available but not auto-updated by Lody.
 
 </details>
 
@@ -185,7 +177,13 @@ Save machine, agent harness, model, permissions, and instructions as reusable [`
 
 ### Let agents drive Lody via built-in MCP
 
-Through **Lody's built-in MCP**, agents can operate Lody itself — create and steer child sessions, read history, edit Today, manage schedules, launch simulator previews, and configure MCPs — alongside one-click OAuth [MCP integrations](https://lody.ai/docs/mcp/) (Linear, Sentry, Notion, Supabase, or any custom server) with per-turn toggles. [MCP docs →](https://lody.ai/docs/mcp/)
+Every agent connected inside Lody automatically receives **Lody's built-in MCP server** — alongside 15 one-click OAuth [MCP integrations](https://lody.ai/docs/mcp/) (Linear, Sentry, Notion, Supabase, Figma, or custom `stdio` / HTTP servers) with per-turn toggles:
+
+- **Control conversations & other agents:** Create or fan out child sessions (`lody_session_create`), send follow-ups or live-steer running threads (`lody_session_chat`), read transcripts (`lody_session_history`), poll batch status (`lody_session_status_many`), manage queued inputs, rename/archive, or stop runs.
+- **Manage schedules & automations:** Create, edit, pause, or trigger recurring scheduled tasks (`lody_schedule`) and register condition-driven workflows (`lody_automation`).
+- **Operate workspace tools:** Read and edit **Today** notes (`lody_today` / `lody_today_edit`), manage `@Role` presets (`lody_agent_role`), launch iOS/Android simulator & web previews (`lody_simulator_preview`), and inspect or configure MCP servers (`lody_mcp_configure`).
+
+[MCP docs →](https://lody.ai/docs/mcp/)
 
 <p>
   <a href="https://lody.ai/docs/mcp/">
@@ -244,7 +242,7 @@ Agents render interactive [GenUI](https://lody.ai/docs/genui/) controls — slid
 
 ### Schedule any message or recurring task
 
-Turn any new message into a one-shot delayed prompt or a recurring [Schedule](https://lody.ai/docs/scheduled-tasks/) directly from the chat composer — slide to pick a time, flip **Repeat**, and let it run on schedule. You can also dispatch roles from scripts or CI with [`lody session create --wait`](https://lody.ai/docs/cli/), or install `npx skills add LodyAI/skills --skill lody-cli -g` so external agents can drive Lody directly. [Schedules & CLI docs →](https://lody.ai/docs/scheduled-tasks/)
+Turn any new message into a one-shot delayed prompt or a recurring [Schedule](https://lody.ai/docs/scheduled-tasks/) directly from the chat composer — slide to pick a time, flip **Repeat**, and let it run on schedule. [Schedules docs →](https://lody.ai/docs/scheduled-tasks/)
 
 <p>
   <a href="https://lody.ai/docs/scheduled-tasks/">
@@ -255,6 +253,36 @@ Turn any new message into a one-shot delayed prompt or a recurring [Schedule](ht
     </picture>
   </a>
 </p>
+
+## Drive Lody from the CLI & external agents
+
+The `lody` CLI runs the background **daemon** that connects any machine to Lody, and gives CI pipelines, shell scripts, and **Personal Agents** such as **GrokBot**, **Muse**, or **Dot** a direct way to dispatch, steer, and monitor coding agents inside Lody. [CLI reference →](https://lody.ai/docs/cli/) · [Lody Skills →](https://lody.ai/docs/lody-skills/)
+
+```bash
+# Sign in, run the background daemon, and register a local repo
+lody login                                # interactive login (or --auth <cli-token> for headless/CI)
+lody daemon start                         # background daemon (status | logs | restart | stop | upgrade)
+lody project add .
+
+# Dispatch, steer, and observe agents inside Lody
+lody session create --workspace my-team --agent-role reviewer \
+  --repo owner/repo --wait "Review PR #142 for regressions"
+lody session chat <sessionId> --steer "Check token refresh race first"
+lody session observe <sessionId> --jsonl --follow
+lody session history <sessionId> --limit 20
+
+# Control Today notes, schedules, automations, and workspace resources
+lody today add --todo "Verify v2.4 OAuth proxy fix"
+lody schedule list                        # create | edit | pause | resume | run
+lody automation list                      # register | run | cancel condition-driven waits
+lody machine list && lody agent-role list
+```
+
+**Connect Personal Agents (GrokBot, Muse, Dot, etc.):** install the official [`lody-cli` skill](https://lody.ai/docs/lody-skills/) so external agents can discover your workspaces, machines, and `@Role` presets and orchestrate Lody safely:
+
+```bash
+npx skills add LodyAI/skills --skill lody-cli -g
+```
 
 ---
 
