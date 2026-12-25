@@ -568,3 +568,120 @@ export function applyComposerTransaction(
     }
   }
 }
+
+function diffTextChange(
+  fromText: string,
+  toText: string
+): { editStart: number; editEndOld: number; delta: number } | null {
+  if (fromText === toText) return null;
+  let prefix = 0;
+  const minLen = Math.min(fromText.length, toText.length);
+  while (prefix < minLen && fromText.charCodeAt(prefix) === toText.charCodeAt(prefix)) {
+    prefix += 1;
+  }
+  let suffix = 0;
+  const maxSuffix = minLen - prefix;
+  while (
+    suffix < maxSuffix &&
+    fromText.charCodeAt(fromText.length - 1 - suffix) ===
+      toText.charCodeAt(toText.length - 1 - suffix)
+  ) {
+    suffix += 1;
+  }
+  return {
+    editStart: prefix,
+    editEndOld: fromText.length - suffix,
+    delta: toText.length - fromText.length,
+  };
+}
+
+function rebaseSpliceEditAgainstDiff(
+  edit: ComposerSpliceEdit,
+  fromText: string,
+  toText: string
+): ComposerSpliceEdit | null {
+  if (edit.replaceStart === undefined) return edit;
+  if (edit.replaceStart < 0 || edit.replaceStart > fromText.length) return null;
+  const start = edit.replaceStart;
+  const end = edit.replaceEnd ?? start;
+  if (end < start || end > fromText.length) return null;
+
+  const change = diffTextChange(fromText, toText);
+  if (!change) return edit;
+
+  const { editStart, editEndOld, delta } = change;
+  let nextStart: number;
+  let nextEnd: number;
+
+  if (start === end) {
+    if (start < editStart) {
+      nextStart = start;
+      nextEnd = start;
+    } else if (start >= editEndOld) {
+      nextStart = start + delta;
+      nextEnd = start + delta;
+    } else if (start === editStart) {
+      nextStart = start;
+      nextEnd = start;
+    } else {
+      return null;
+    }
+  } else {
+    if (end <= editStart) {
+      nextStart = start;
+      nextEnd = end;
+    } else if (start >= editEndOld) {
+      nextStart = start + delta;
+      nextEnd = end + delta;
+    } else {
+      return null;
+    }
+    if (toText.slice(nextStart, nextEnd) !== fromText.slice(start, end)) {
+      return null;
+    }
+  }
+
+  return {
+    ...edit,
+    replaceStart: nextStart,
+    replaceEnd: nextEnd,
+  };
+}
+
+/**
+ * Rebase a splice transaction queued during IME composition onto `targetText`.
+ * Returns `null` when the targeted span was modified or already deleted so
+ * replaying queued edits never corrupts committed text or deletes twice.
+ */
+export function rebaseComposerTransaction(
+  tx: Extract<ComposerTransaction, { kind: 'splice' | 'batch-splice' }>,
+  snapshots: { preCompositionText: string; liveText: string },
+  targetText: string
+): Extract<ComposerTransaction, { kind: 'splice' | 'batch-splice' }> | null {
+  const rebaseEdit = (edit: ComposerSpliceEdit): ComposerSpliceEdit | null => {
+    if (edit.replaceStart === undefined) return edit;
+    const isCollapsed = (edit.replaceEnd ?? edit.replaceStart) === edit.replaceStart;
+    if (isCollapsed) {
+      return rebaseSpliceEditAgainstDiff(edit, snapshots.liveText, targetText);
+    }
+    const fromOwner = rebaseSpliceEditAgainstDiff(edit, snapshots.preCompositionText, targetText);
+    if (fromOwner) return fromOwner;
+    if (snapshots.liveText !== snapshots.preCompositionText) {
+      return rebaseSpliceEditAgainstDiff(edit, snapshots.liveText, targetText);
+    }
+    return null;
+  };
+
+  if (tx.kind === 'splice') {
+    const rebased = rebaseEdit(tx);
+    return rebased ? { ...tx, ...rebased } : null;
+  }
+
+  const rebasedSplices: ComposerSpliceEdit[] = [];
+  for (const edit of tx.splices) {
+    const rebased = rebaseEdit(edit);
+    if (!rebased) return null;
+    rebasedSplices.push(rebased);
+  }
+  return { ...tx, splices: rebasedSplices };
+}

@@ -43,6 +43,7 @@ import {
   anchorComposerHistory,
   applyComposerTransaction,
   COMPOSER_HISTORY_MAX_DEPTH,
+  rebaseComposerTransaction,
   sanitizeComposerMentions,
   type ComposerTransaction,
 } from './composer-document';
@@ -667,8 +668,14 @@ const MentionInput = React.forwardRef<InputElement, MentionInputProps>((props, f
     });
   }, []);
 
+  const compositionBaseTextRef = React.useRef<string | null>(null);
   const pendingTransactionsRef = React.useRef<
-    Array<{ tx: ComposerTransaction; options?: { suppressMenuUpdate?: boolean } }>
+    Array<{
+      tx: Extract<ComposerTransaction, { kind: 'splice' | 'batch-splice' }>;
+      options?: { suppressMenuUpdate?: boolean };
+      preCompositionText: string;
+      liveText: string;
+    }>
   >([]);
 
   /**
@@ -677,19 +684,26 @@ const MentionInput = React.forwardRef<InputElement, MentionInputProps>((props, f
    * mention nodes, selection, and `@lexical/history` move atomically.
    *
    * Never mutates the editor mid-IME-composition: splice transactions are
-   * queued and replayed once composition finishes so preedit text stays intact.
+   * queued with their base-text snapshots and rebased once composition finishes
+   * so preedit text stays intact and stale offsets never corrupt committed text.
    */
   const dispatchTransaction = React.useCallback(
     (tx: ComposerTransaction, options?: { suppressMenuUpdate?: boolean }) => {
       if (isComposingNow()) {
         if (tx.kind === 'splice' || tx.kind === 'batch-splice') {
-          pendingTransactionsRef.current.push({ tx, options });
+          pendingTransactionsRef.current.push({
+            tx,
+            options,
+            preCompositionText: compositionBaseTextRef.current ?? contextRef.current.inputValue,
+            liveText: documentRef.current.text,
+          });
           return true;
         }
         return false;
       }
       if (tx.kind === 'reset') {
         pendingTransactionsRef.current = [];
+        compositionBaseTextRef.current = null;
       }
       const prevSuppress = suppressMenuUpdateRef.current;
       if (options?.suppressMenuUpdate) suppressMenuUpdateRef.current = true;
@@ -708,9 +722,22 @@ const MentionInput = React.forwardRef<InputElement, MentionInputProps>((props, f
   const flushPendingTransactions = React.useCallback(() => {
     if (isComposingNow() || pendingTransactionsRef.current.length === 0) return false;
     const queued = pendingTransactionsRef.current.splice(0);
+    const postCompositionText = documentRef.current.text;
     let applied = false;
     for (const entry of queued) {
-      if (dispatchTransaction(entry.tx, entry.options)) {
+      let tx = rebaseComposerTransaction(
+        entry.tx,
+        { preCompositionText: entry.preCompositionText, liveText: entry.liveText },
+        postCompositionText
+      );
+      if (tx && documentRef.current.text !== postCompositionText) {
+        tx = rebaseComposerTransaction(
+          tx,
+          { preCompositionText: postCompositionText, liveText: postCompositionText },
+          documentRef.current.text
+        );
+      }
+      if (tx && dispatchTransaction(tx, entry.options)) {
         applied = true;
       }
     }
@@ -958,6 +985,7 @@ const MentionInput = React.forwardRef<InputElement, MentionInputProps>((props, f
     });
     return () => {
       pendingTransactionsRef.current = [];
+      compositionBaseTextRef.current = null;
       unregister();
       editor.setRootElement(null);
     };
@@ -1004,6 +1032,7 @@ const MentionInput = React.forwardRef<InputElement, MentionInputProps>((props, f
 
     if (!isSameDocument(documentRef.current, incoming) || isInitial) {
       pendingTransactionsRef.current = [];
+      compositionBaseTextRef.current = null;
       applyComposerTransaction(
         editor,
         history,
@@ -1443,6 +1472,7 @@ const MentionInput = React.forwardRef<InputElement, MentionInputProps>((props, f
 
   const onCompositionStartPrimitive = React.useCallback(() => {
     composingRef.current = true;
+    compositionBaseTextRef.current = documentRef.current.text;
     contextRef.current.cancelMentionPreparation();
   }, []);
 
@@ -1452,6 +1482,7 @@ const MentionInput = React.forwardRef<InputElement, MentionInputProps>((props, f
     // this one; make sure the owner received it and flush any deferred edits.
     if (!isComposingNow()) {
       const flushed = flushPendingTransactions();
+      compositionBaseTextRef.current = null;
       if (!flushed && !isPublished()) {
         publish(documentRef.current, readSelection().end);
       }
@@ -1509,6 +1540,7 @@ const MentionInput = React.forwardRef<InputElement, MentionInputProps>((props, f
           composingRef.current = false;
           setFocused(false);
           const flushed = flushPendingTransactions();
+          compositionBaseTextRef.current = null;
           if (wasComposing && !flushed && !isComposingNow() && !isPublished()) {
             publish(documentRef.current, readSelection().end);
           }

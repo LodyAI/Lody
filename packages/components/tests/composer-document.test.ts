@@ -18,6 +18,7 @@ import {
   anchorComposerHistory,
   applyComposerTransaction,
   COMPOSER_HISTORY_MAX_DEPTH,
+  rebaseComposerTransaction,
   type ComposerMentionRange,
 } from '../src/ui/mention/composer-document';
 import { MentionDecoratorNode } from '../src/ui/mention/mention-node';
@@ -470,5 +471,90 @@ describe('composer transactions and single Lexical history', () => {
     // Only 2 undo entries were retained.
     await undo();
     expect(read(editor).text).toBe('12');
+  });
+
+  it('rebases mid-composition queued inserts, deletes, and duplicate deletes cleanly', () => {
+    // 1. Caret insert in `ab ▮tail` while composing `nihao` -> `你好`
+    const caretInsert = rebaseComposerTransaction(
+      {
+        kind: 'splice',
+        replaceStart: 8,
+        replaceEnd: 8,
+        separate: true,
+        text: '[img]',
+        suffix: ' ',
+        commitMention: { value: 'img-1', kind: 'attachment' },
+        history: 'push',
+      },
+      { preCompositionText: 'ab tail', liveText: 'ab nihaotail' },
+      'ab 你好tail'
+    );
+    expect(caretInsert).toMatchObject({ replaceStart: 5, replaceEnd: 5 });
+    const { editor: e1, history: h1 } = setupWithHistory('ab 你好tail');
+    expect(applyComposerTransaction(e1, h1, caretInsert!)).toBe(true);
+    expect(read(e1).text).toBe('ab 你好 [img] tail');
+
+    // 2. Delete `[img] ` in `ab ▮[img] tail` while composing `nihao` -> `你好`
+    const chipDelete = rebaseComposerTransaction(
+      {
+        kind: 'splice',
+        replaceStart: 3,
+        replaceEnd: 9,
+        text: '',
+        history: 'merge',
+      },
+      { preCompositionText: 'ab [img] tail', liveText: 'ab nihao[img] tail' },
+      'ab 你好[img] tail'
+    );
+    expect(chipDelete).toMatchObject({ replaceStart: 5, replaceEnd: 11 });
+    const { editor: e2, history: h2 } = setupWithHistory('ab 你好[img] tail', [
+      { start: 5, end: 10, value: 'img-1', kind: 'attachment' },
+    ]);
+    expect(applyComposerTransaction(e2, h2, chipDelete!)).toBe(true);
+    expect(read(e2)).toEqual({ text: 'ab 你好tail', mentions: [] });
+
+    // 3. Duplicate delete of `[img] ` in `[img] important tail `: first removes chip, second drops
+    const firstDelete = rebaseComposerTransaction(
+      { kind: 'splice', replaceStart: 0, replaceEnd: 6, text: '', history: 'merge' },
+      { preCompositionText: '[img] important tail ', liveText: '[img] important tail nihao' },
+      '[img] important tail 你好'
+    );
+    const { editor: e3, history: h3 } = setupWithHistory('[img] important tail 你好', [
+      { start: 0, end: 5, value: 'img-1', kind: 'attachment' },
+    ]);
+    expect(applyComposerTransaction(e3, h3, firstDelete!)).toBe(true);
+    expect(read(e3).text).toBe('important tail 你好');
+
+    const secondStage1 = rebaseComposerTransaction(
+      { kind: 'splice', replaceStart: 0, replaceEnd: 6, text: '', history: 'merge' },
+      { preCompositionText: '[img] important tail ', liveText: '[img] important tail nihao' },
+      '[img] important tail 你好'
+    );
+    const secondStage2 = rebaseComposerTransaction(
+      secondStage1!,
+      { preCompositionText: '[img] important tail 你好', liveText: '[img] important tail 你好' },
+      read(e3).text
+    );
+    expect(secondStage2).toBeNull();
+    expect(read(e3).text).toBe('important tail 你好');
+
+    // 4. Prefix insert at 0 while composing at end of `ab `
+    const prefixInsert = rebaseComposerTransaction(
+      {
+        kind: 'splice',
+        replaceStart: 0,
+        replaceEnd: 0,
+        text: '[img]',
+        suffix: ' ',
+        commitMention: { value: 'img-1', kind: 'attachment' },
+        history: 'push',
+      },
+      { preCompositionText: 'ab ', liveText: 'ab nihao' },
+      'ab 你好'
+    );
+    expect(prefixInsert).toMatchObject({ replaceStart: 0, replaceEnd: 0 });
+    const { editor: e4, history: h4 } = setupWithHistory('ab 你好');
+    expect(applyComposerTransaction(e4, h4, prefixInsert!)).toBe(true);
+    expect(read(e4).text).toBe('[img] ab 你好');
   });
 });

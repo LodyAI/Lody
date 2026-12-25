@@ -1362,6 +1362,10 @@ export function ChatComposer({
     );
   }, [fileItems, imageItems, inlineAttachmentsPolicy, promptDisabled, promptValue]);
 
+  // The mention input keeps IME preedit text local and commits it only at
+  // compositionend, so `promptValue` stays empty while the user composes.
+  const [promptComposing, setPromptComposing] = useState(false);
+
   const attachmentHistoryRef = useRef<{
     key: typeof draftKey;
     knownIds: Set<string>;
@@ -1390,14 +1394,14 @@ export function ChatComposer({
       tracker.knownIds.add(id);
       tracker.removedIds.delete(id);
     }
-    if (tracker.removedIds.size === 0) return;
+    if (promptComposing || tracker.removedIds.size === 0) return;
     const dangling = mentionRanges.find(
       (mention) => mention.kind === 'attachment' && tracker.removedIds.has(mention.value)
     );
     if (dangling) {
       internalMentionActionsRef.current?.removeAttachmentMentions(dangling.value);
     }
-  }, [attachmentMentionItems, inlineAttachmentsPolicy, mentionRanges, promptDisabled]);
+  }, [attachmentMentionItems, inlineAttachmentsPolicy, mentionRanges, promptComposing, promptDisabled]);
 
   const handleImageRemoveWithInlineCleanup = useCallback(
     (id: string) => {
@@ -1421,9 +1425,6 @@ export function ChatComposer({
     [inlineAttachmentsPolicy, onFileRemove, previewAttachmentId]
   );
 
-  // The mention input keeps IME preedit text local and commits it only at
-  // compositionend, so `promptValue` stays empty while the user composes.
-  const [promptComposing, setPromptComposing] = useState(false);
   const visiblePromptSuggestion =
     !promptDisabled &&
     !promptComposing &&
