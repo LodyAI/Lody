@@ -35,22 +35,14 @@ export async function preloadArticle(
     return;
   }
 
-  const [{ default: collections }, { getMDXComponents }, previews, blogDiagrams] =
-    await Promise.all([
-      import('@site/.source/browser'),
-      import('@site/components/mdx'),
-      hasPreviews ? import('./docs-previews') : undefined,
-      collection === 'blog' ? import('./blog-diagrams') : undefined,
-    ]);
+  const [{ default: collections }, { getMDXComponents }, previews] = await Promise.all([
+    import('@site/.source/browser'),
+    import('@site/components/mdx'),
+    hasPreviews ? import('./docs-previews') : undefined,
+  ]);
   let loader = loaders.get(loaderId);
   if (!loader) {
-    const components = getMDXComponents(
-      collection === 'changelog'
-        ? changelogHeadings
-        : collection === 'blog'
-          ? blogDiagrams
-          : previews
-    );
+    const components = getMDXComponents(collection === 'changelog' ? changelogHeadings : previews);
     loader = collections[id].createClientLoader({
       id: loaderId,
       component: ({ default: MDX }) => <MDX components={components} />,

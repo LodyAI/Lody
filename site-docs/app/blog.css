@@ -1,5 +1,3 @@
-@import './blog-diagrams.css';
-
 .blog-lead {
   display: grid;
   grid-template-columns: minmax(0, 1fr) minmax(0, 1.1fr);

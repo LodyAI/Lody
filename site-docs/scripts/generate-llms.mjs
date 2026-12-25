@@ -128,7 +128,6 @@ function normalizeMdx(body) {
     .replace(/^(#{2,5})(?=\s)/gmu, '#$1')
     .replace(/<Callout\b[^>]*>\s*/gu, '')
     .replace(/\s*<\/Callout>/gu, '')
-    .replace(/<Sorbet[A-Za-z]+Diagram\b[^>]*\/>\s*/gu, '')
     .replace(/\]\((\/[^)\s]+)\)/gu, (_match, href) => `](${absoluteSiteUrl(href)})`)
     .replace(/src="(\/[^"]+)"/gu, (_match, href) => `src="${absoluteSiteUrl(href)}"`)
     .replace(/https:\/\/lody\.ai\/[A-Za-z0-9%_./#-]*/gu, (href) => {
