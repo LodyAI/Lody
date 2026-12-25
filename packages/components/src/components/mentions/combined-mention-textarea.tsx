@@ -861,10 +861,12 @@ function MentionActionsBridge({
           attachmentId,
         });
         if (cuts.length === 0) return false;
-        // Apply descending cuts in one undo step (first pushes, rest merge).
-        cuts.forEach(({ start, end }, index) => {
-          context.onReplaceRange(start, end, '', { history: index === 0 ? 'push' : 'merge' });
-        });
+        // Removing an attachment outside the editor is irreversible; merge the
+        // chip cleanup into the current history entry so Undo never resurrects
+        // a dangling chip for a deleted attachment.
+        for (const { start, end } of cuts) {
+          context.onReplaceRange(start, end, '', { history: 'merge' });
+        }
         return true;
       },
       resetMentionsForDraftSwap: () => {

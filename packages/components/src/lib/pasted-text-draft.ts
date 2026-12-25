@@ -31,9 +31,11 @@ export type PastedTextMentionMeta = {
 export function toPastedTextMentionMeta(
   draft: Pick<PastedTextDraft, 'text' | 'displayText' | 'kind'>
 ): PastedTextMentionMeta {
-  return draft.kind === 'message_quote'
-    ? { text: draft.text, displayText: draft.displayText, kind: 'message_quote' }
-    : { text: draft.text, displayText: draft.displayText };
+  return Object.freeze(
+    draft.kind === 'message_quote'
+      ? { text: draft.text, displayText: draft.displayText, kind: 'message_quote' }
+      : { text: draft.text, displayText: draft.displayText }
+  );
 }
 
 export function readPastedTextMentionMeta(meta: unknown): PastedTextMentionMeta | null {
@@ -42,9 +44,11 @@ export function readPastedTextMentionMeta(meta: unknown): PastedTextMentionMeta 
   if (typeof candidate.text !== 'string' || typeof candidate.displayText !== 'string') {
     return null;
   }
-  return candidate.kind === 'message_quote'
-    ? { text: candidate.text, displayText: candidate.displayText, kind: 'message_quote' }
-    : { text: candidate.text, displayText: candidate.displayText };
+  return Object.freeze(
+    candidate.kind === 'message_quote'
+      ? { text: candidate.text, displayText: candidate.displayText, kind: 'message_quote' }
+      : { text: candidate.text, displayText: candidate.displayText }
+  );
 }
 
 export const LARGE_PASTED_TEXT_MIN_CHAR_COUNT = 1024;

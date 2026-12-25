@@ -235,7 +235,7 @@ interface MentionContextValue {
     expectedText: string,
     mentions: readonly Mention[],
     values: readonly string[]
-  ) => void;
+  ) => boolean;
   /** Registered by `MentionInput` so root commands run as native Lexical transactions. */
   registerTransactionDispatcher: (dispatcher: TransactionDispatcher | null) => () => void;
   /**
@@ -932,9 +932,9 @@ const MentionRoot = React.forwardRef<RootElement, MentionRootProps>((props, forw
 
   const onHydrateMentions = React.useCallback(
     (expectedText: string, hydratedMentions: readonly Mention[], hydratedValues: readonly string[]) => {
-      if (hydratedMentions.length === 0) return;
+      if (hydratedMentions.length === 0) return true;
       if (transactionDispatcherRef.current) {
-        transactionDispatcherRef.current(
+        return transactionDispatcherRef.current(
           {
             kind: 'hydrate-mentions',
             expectedText,
@@ -942,7 +942,6 @@ const MentionRoot = React.forwardRef<RootElement, MentionRootProps>((props, forw
           },
           { suppressMenuUpdate: true }
         );
-        return;
       }
       setMentions((prev) => {
         const kept = [...prev];
@@ -955,6 +954,7 @@ const MentionRoot = React.forwardRef<RootElement, MentionRootProps>((props, forw
         return kept.sort((a, b) => a.start - b.start);
       });
       setValue((prev) => Array.from(new Set([...(prev ?? []), ...hydratedValues])));
+      return true;
     },
     [setMentions, setValue]
   );

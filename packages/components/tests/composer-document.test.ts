@@ -1,6 +1,13 @@
 // @vitest-environment jsdom
 import { createEmptyHistoryState, registerHistory } from '@lexical/history';
-import { $getRoot, createEditor, REDO_COMMAND, UNDO_COMMAND, type LexicalEditor } from 'lexical';
+import {
+  $getRoot,
+  $setCompositionKey,
+  createEditor,
+  REDO_COMMAND,
+  UNDO_COMMAND,
+  type LexicalEditor,
+} from 'lexical';
 import { describe, expect, it } from 'vitest';
 import {
   $domPointToOffset,
@@ -377,6 +384,15 @@ describe('composer transactions and single Lexical history', () => {
     ).toBe(true);
     expect(read(editor).mentions).toEqual([{ start: 6, end: 11, value: 'a.ts', kind: 'file' }]);
 
+    // Re-hydrating the same mention is already satisfied and adds no undo entry.
+    expect(
+      applyComposerTransaction(editor, history, {
+        kind: 'hydrate-mentions',
+        expectedText: 'check @a.ts',
+        mentions: [{ start: 6, end: 11, value: 'a.ts', kind: 'file' }],
+      })
+    ).toBe(true);
+
     await undo();
     expect(read(editor)).toEqual({ text: '', mentions: [] });
 
@@ -384,6 +400,56 @@ describe('composer transactions and single Lexical history', () => {
     expect(read(editor)).toEqual({
       text: 'check @a.ts',
       mentions: [{ start: 6, end: 11, value: 'a.ts', kind: 'file' }],
+    });
+  });
+
+  it('refuses splice, batch-splice and hydrate-mentions while IME composition is active', () => {
+    const { editor, history } = setupWithHistory('ab ');
+    editor.update(() => $setCompositionKey('ime-key'), { discrete: true });
+    expect(editor.isComposing()).toBe(true);
+
+    expect(
+      applyComposerTransaction(editor, history, {
+        kind: 'splice',
+        replaceStart: 0,
+        replaceEnd: 0,
+        text: '[img]',
+        suffix: ' ',
+        commitMention: { value: 'img-1', kind: 'attachment' },
+        history: 'push',
+      })
+    ).toBe(false);
+    expect(
+      applyComposerTransaction(editor, history, {
+        kind: 'batch-splice',
+        history: 'push',
+        splices: [{ text: '@a', suffix: ' ', commitMention: { value: 'a', kind: 'file' } }],
+      })
+    ).toBe(false);
+    expect(
+      applyComposerTransaction(editor, history, {
+        kind: 'hydrate-mentions',
+        expectedText: 'ab ',
+        mentions: [{ start: 0, end: 2, value: 'ab', kind: 'file' }],
+      })
+    ).toBe(false);
+    expect(read(editor)).toEqual({ text: 'ab ', mentions: [] });
+
+    editor.update(() => $setCompositionKey(null), { discrete: true });
+    expect(
+      applyComposerTransaction(editor, history, {
+        kind: 'splice',
+        replaceStart: 0,
+        replaceEnd: 0,
+        text: '[img]',
+        suffix: ' ',
+        commitMention: { value: 'img-1', kind: 'attachment' },
+        history: 'push',
+      })
+    ).toBe(true);
+    expect(read(editor)).toEqual({
+      text: '[img] ab ',
+      mentions: [{ start: 0, end: 5, value: 'img-1', kind: 'attachment' }],
     });
   });
 

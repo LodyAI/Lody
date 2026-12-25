@@ -996,6 +996,7 @@ export function ChatComposer({
   );
   const [previewPastedTextDraftId, setPreviewPastedTextDraftId] = useState<string | null>(null);
   const [previewPastedTextEditorValue, setPreviewPastedTextEditorValue] = useState('');
+  const pastedTextModalEditCommittedRef = useRef(false);
   const [previewAttachmentId, setPreviewAttachmentId] = useState<string | null>(null);
   const internalMentionActionsRef = useRef<CombinedMentionTextareaHandle | null>(null);
   const composedMentionActionsRef = useCallback(
@@ -1178,6 +1179,9 @@ export function ChatComposer({
   useEffect(() => {
     setMentionRanges([]);
   }, [draftKey]);
+  useEffect(() => {
+    pastedTextModalEditCommittedRef.current = false;
+  }, [draftKey, previewPastedTextDraftId]);
   const handlePastedTextMentionsChange = useCallback(
     (nextMentions: MentionRange[]) => {
       if (promptDisabled) return;
@@ -1227,6 +1231,7 @@ export function ChatComposer({
       }
       if (mention.kind !== 'pasted_text') return;
       const draft = pastedTextDrafts.find((item) => item.id === mention.value);
+      pastedTextModalEditCommittedRef.current = false;
       setPreviewPastedTextEditorValue(draft?.text ?? '');
       setPreviewPastedTextDraftId(mention.value);
     },
@@ -1246,6 +1251,7 @@ export function ChatComposer({
       setPreviewPastedTextEditorValue(text);
       const displayText = formatPastedTextInlineLabel(text);
       const normalizedText = normalizePastedTextDraft(text);
+      const historyMode = pastedTextModalEditCommittedRef.current ? 'merge' : 'push';
       if (
         internalMentionActionsRef.current?.insertExternalMention({
           text: displayText,
@@ -1258,9 +1264,10 @@ export function ChatComposer({
             kind: previewPastedTextDraft.kind,
           }),
           focus: false,
-          history: 'merge',
+          history: historyMode,
         })
       ) {
+        pastedTextModalEditCommittedRef.current = true;
         return;
       }
       const result = updatePastedTextDraftContent({
@@ -1354,6 +1361,43 @@ export function ChatComposer({
       dropOffset !== null ? { at: dropOffset } : undefined
     );
   }, [fileItems, imageItems, inlineAttachmentsPolicy, promptDisabled, promptValue]);
+
+  const attachmentHistoryRef = useRef<{
+    key: typeof draftKey;
+    knownIds: Set<string>;
+    removedIds: Set<string>;
+  } | null>(null);
+  if (!attachmentHistoryRef.current || attachmentHistoryRef.current.key !== draftKey) {
+    attachmentHistoryRef.current = {
+      key: draftKey,
+      knownIds: new Set((attachmentMentionItems ?? []).map((item) => item.id)),
+      removedIds: new Set(),
+    };
+  }
+  // If Undo/Redo restores a snapshot referencing an attachment already removed
+  // from the bar, strip that dangling chip in-place before paint.
+  useLayoutEffect(() => {
+    const tracker = attachmentHistoryRef.current;
+    if (!tracker || !inlineAttachmentsPolicy || promptDisabled) return;
+    const currentIds = new Set((attachmentMentionItems ?? []).map((item) => item.id));
+    for (const id of [...tracker.knownIds]) {
+      if (!currentIds.has(id)) {
+        tracker.knownIds.delete(id);
+        tracker.removedIds.add(id);
+      }
+    }
+    for (const id of currentIds) {
+      tracker.knownIds.add(id);
+      tracker.removedIds.delete(id);
+    }
+    if (tracker.removedIds.size === 0) return;
+    const dangling = mentionRanges.find(
+      (mention) => mention.kind === 'attachment' && tracker.removedIds.has(mention.value)
+    );
+    if (dangling) {
+      internalMentionActionsRef.current?.removeAttachmentMentions(dangling.value);
+    }
+  }, [attachmentMentionItems, inlineAttachmentsPolicy, mentionRanges, promptDisabled]);
 
   const handleImageRemoveWithInlineCleanup = useCallback(
     (id: string) => {
@@ -2354,6 +2398,7 @@ export function ChatComposer({
       {(() => {
         const handlePastedTextOpenChange = (open: boolean) => {
           if (!open) {
+            pastedTextModalEditCommittedRef.current = false;
             setPreviewPastedTextDraftId(null);
             setPreviewPastedTextEditorValue('');
           }

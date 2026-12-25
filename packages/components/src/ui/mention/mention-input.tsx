@@ -667,13 +667,30 @@ const MentionInput = React.forwardRef<InputElement, MentionInputProps>((props, f
     });
   }, []);
 
+  const pendingTransactionsRef = React.useRef<
+    Array<{ tx: ComposerTransaction; options?: { suppressMenuUpdate?: boolean } }>
+  >([]);
+
   /**
    * Single gateway for all programmatic composer edits (mention commits, chip
    * deletion, hydration, external resets). Runs inside Lexical so text,
    * mention nodes, selection, and `@lexical/history` move atomically.
+   *
+   * Never mutates the editor mid-IME-composition: splice transactions are
+   * queued and replayed once composition finishes so preedit text stays intact.
    */
   const dispatchTransaction = React.useCallback(
     (tx: ComposerTransaction, options?: { suppressMenuUpdate?: boolean }) => {
+      if (isComposingNow()) {
+        if (tx.kind === 'splice' || tx.kind === 'batch-splice') {
+          pendingTransactionsRef.current.push({ tx, options });
+          return true;
+        }
+        return false;
+      }
+      if (tx.kind === 'reset') {
+        pendingTransactionsRef.current = [];
+      }
       const prevSuppress = suppressMenuUpdateRef.current;
       if (options?.suppressMenuUpdate) suppressMenuUpdateRef.current = true;
       try {
@@ -685,8 +702,20 @@ const MentionInput = React.forwardRef<InputElement, MentionInputProps>((props, f
         suppressMenuUpdateRef.current = prevSuppress;
       }
     },
-    [editor, history, isFocused]
+    [editor, history, isComposingNow, isFocused]
   );
+
+  const flushPendingTransactions = React.useCallback(() => {
+    if (isComposingNow() || pendingTransactionsRef.current.length === 0) return false;
+    const queued = pendingTransactionsRef.current.splice(0);
+    let applied = false;
+    for (const entry of queued) {
+      if (dispatchTransaction(entry.tx, entry.options)) {
+        applied = true;
+      }
+    }
+    return applied;
+  }, [dispatchTransaction, isComposingNow]);
 
   /** Backward deletion reaching a chip from Lexical (mobile `beforeinput`). */
   const deleteMentionCharacter = React.useCallback(
@@ -897,6 +926,9 @@ const MentionInput = React.forwardRef<InputElement, MentionInputProps>((props, f
         if (tags.has(SYNC_TAG)) return;
         // The owner hears about IME text only once it is committed.
         if (isComposingNow()) return;
+        if (pendingTransactionsRef.current.length > 0) {
+          queueMicrotask(flushPendingTransactions);
+        }
         const caret = selection?.end ?? document.text.length;
         if (changed || !isPublished()) {
           publish(document, caret);
@@ -925,6 +957,7 @@ const MentionInput = React.forwardRef<InputElement, MentionInputProps>((props, f
       });
     });
     return () => {
+      pendingTransactionsRef.current = [];
       unregister();
       editor.setRootElement(null);
     };
@@ -934,6 +967,7 @@ const MentionInput = React.forwardRef<InputElement, MentionInputProps>((props, f
     dispatchTransaction,
     editor,
     element,
+    flushPendingTransactions,
     history,
     isComposingNow,
     isPublished,
@@ -969,6 +1003,7 @@ const MentionInput = React.forwardRef<InputElement, MentionInputProps>((props, f
     const isInitial = documentRef.current === EMPTY_DOCUMENT;
 
     if (!isSameDocument(documentRef.current, incoming) || isInitial) {
+      pendingTransactionsRef.current = [];
       applyComposerTransaction(
         editor,
         history,
@@ -1414,11 +1449,14 @@ const MentionInput = React.forwardRef<InputElement, MentionInputProps>((props, f
   const onCompositionEndPrimitive = React.useCallback(() => {
     composingRef.current = false;
     // Lexical commits the composed text in its own handler, which runs before
-    // this one; make sure the owner received it.
-    if (!isPublished() && !isComposingNow()) {
-      publish(documentRef.current, readSelection().end);
+    // this one; make sure the owner received it and flush any deferred edits.
+    if (!isComposingNow()) {
+      const flushed = flushPendingTransactions();
+      if (!flushed && !isPublished()) {
+        publish(documentRef.current, readSelection().end);
+      }
     }
-  }, [editor, isPublished, publish, readSelection]);
+  }, [flushPendingTransactions, isComposingNow, isPublished, publish, readSelection]);
 
   const mirrorSelection = !!context.getMentionChip;
   const containerProps = stylex.props(inputStyles.container, containerXstyle);
@@ -1467,8 +1505,13 @@ const MentionInput = React.forwardRef<InputElement, MentionInputProps>((props, f
         onFocus={composeEventHandlers(onFocus, onFocusPrimitive)}
         onBlur={composeEventHandlers(onBlur, () => {
           // Some engines end a composition by blurring, without compositionend.
+          const wasComposing = composingRef.current;
           composingRef.current = false;
           setFocused(false);
+          const flushed = flushPendingTransactions();
+          if (wasComposing && !flushed && !isComposingNow() && !isPublished()) {
+            publish(documentRef.current, readSelection().end);
+          }
         })}
         onCompositionStart={composeEventHandlers(onCompositionStart, onCompositionStartPrimitive)}
         onCompositionEnd={composeEventHandlers(onCompositionEnd, onCompositionEndPrimitive)}

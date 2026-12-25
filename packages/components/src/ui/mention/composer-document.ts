@@ -529,7 +529,7 @@ export function applyComposerTransaction(
         current.doc.mentions,
         tx.mentions
       );
-      if (areMentionsEqual(current.doc.mentions, merged)) return false;
+      if (areMentionsEqual(current.doc.mentions, merged)) return true;
       anchorComposerHistory(editor, history);
       editor.update(
         () => {
@@ -548,6 +548,7 @@ export function applyComposerTransaction(
 
     case 'splice':
     case 'batch-splice': {
+      if (editor.isComposing()) return false;
       const edits = tx.kind === 'splice' ? [tx] : tx.splices;
       if (edits.length === 0) return false;
       const current = editor.getEditorState().read(() => $readComposerValue());

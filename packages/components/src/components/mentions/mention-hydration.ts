@@ -179,7 +179,8 @@ export function useMentionHydration(
     const hydrated = hydrate(initialText);
     if (!hydrated || hydrated.mentions.length === 0) return;
 
-    hydratedRef.current = true;
-    context.onHydrateMentions(initialText, hydrated.mentions, hydrated.values);
+    if (context.onHydrateMentions(initialText, hydrated.mentions, hydrated.values)) {
+      hydratedRef.current = true;
+    }
   }, [context, enabled, hydrate, text]);
 }

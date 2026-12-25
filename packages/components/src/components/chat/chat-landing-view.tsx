@@ -251,6 +251,7 @@ export interface ChatLandingViewProps {
   /** Callback when pasted text draft ranges change */
   onPastedTextDraftsChange?: (drafts: PastedTextDraft[]) => void;
   onMentionRangesChange?: (ranges: MentionRange[]) => void;
+  mentionActionsRef?: Ref<CombinedMentionTextareaHandle>;
   persistedMentions?: readonly PersistedMentionRange[];
   draftKey?: string;
   /** Pending image drafts shown above the textarea */
@@ -409,6 +410,7 @@ export function ChatLandingView({
   pastedTextDrafts = [],
   onPastedTextDraftsChange,
   onMentionRangesChange,
+  mentionActionsRef: forwardedMentionActionsRef,
   persistedMentions,
   draftKey,
   imageItems = [],
@@ -465,6 +467,19 @@ export function ChatLandingView({
   // A dialog's backdrop covers the sidebar, so no session can be dragged in.
   const { mentionActionsRef, dropZone, pointerDropRef, overlayActive } = useSessionMentionDrop(
     !isMobile && !submissionPending && !isDialogLayout
+  );
+  const composedMentionActionsRef = useCallback(
+    (handle: CombinedMentionTextareaHandle | null) => {
+      mentionActionsRef.current = handle;
+      if (!forwardedMentionActionsRef) return;
+      if (typeof forwardedMentionActionsRef === 'function') {
+        forwardedMentionActionsRef(handle);
+      } else {
+        (forwardedMentionActionsRef as { current: CombinedMentionTextareaHandle | null }).current =
+          handle;
+      }
+    },
+    [forwardedMentionActionsRef, mentionActionsRef]
   );
   // A folder is not an attachment — it becomes a `@path` mention, through the
   // same handle the session drop uses, so it lands in this composer's draft.
@@ -707,7 +722,7 @@ export function ChatLandingView({
         pastedTextDrafts={submissionPending ? [] : pastedTextDrafts}
         onPastedTextDraftsChange={submissionPending ? undefined : onPastedTextDraftsChange}
         onMentionRangesChange={onMentionRangesChange}
-        mentionActionsRef={mentionActionsRef}
+        mentionActionsRef={composedMentionActionsRef}
         persistedMentions={persistedMentions}
         draftKey={draftKey}
         imageItems={submissionPending ? [] : imageItems}
