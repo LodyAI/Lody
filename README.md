@@ -1,79 +1,56 @@
 <p align="center">
-    <a href="https://play.google.com/store/apps/details?id=ai.lody.android">
-        <img src="https://img.shields.io/badge/Google_Play-414141?logo=google-play&logoColor=white"/>
-    </a>
-    <a href="https://apps.apple.com/us/app/lody-run-code-agent-anywhere/id6761373528">
-        <img src="https://img.shields.io/badge/App_Store-0D96F6?logo=app-store&logoColor=white"/>
-    </a>
-    <a href="https://lody.ai/download/">
-        <img src="https://img.shields.io/badge/macOS-000000?logo=apple&logoColor=F0F0F0"/>
-    </a>
-    <a href="https://lody.ai/download/">
-        <img src="https://custom-icon-badges.demolab.com/badge/Windows-0078D6?logo=windows11&logoColor=white"/>
-    </a>
-    <a href="https://lody.ai/download/">
-        <img src="https://img.shields.io/badge/Linux-FCC624?logo=linux&logoColor=black"/>
-    </a>
-</p>
-
-<p align="center">
   <a href="https://lody.ai/">
-    <picture>
-      <img src="./site-docs/public/icon-mac.png" width="128"/>
-    </picture>
-  </a>
-</p>
-<h1 align="center">
-<a href="https://lody.ai/" alt="lody-site">Lody</a>
-</h1>
-<p align="center">
-  <b>English</b> | <a href="./README.zh-CN.md">简体中文</a>
-</p>
-<p align="center">
-  <b>A shared workspace for the coding agents your team already uses.</b>
-</p>
-<p align="center">
-  Connect any machine and bring any coding agent through ACP. Share conversations with your team and dispatch work from desktop, mobile, web, or CLI.
-</p>
-<p align="center">
-  <a href="https://lody.ai/docs/">
-    <b>Documentation</b>
-  </a>
-  |
-  <a href="https://lody.ai/docs/quickstart/">
-    <b>Getting Started</b>
-  </a>
-</p>
-<p align="center">
-  <a aria-label="X" href="https://x.com/intent/follow?screen_name=lody_ai" target="_blank">
-    <img alt="" src="https://img.shields.io/badge/X-%23000000.svg?style=for-the-badge&logo=X&logoColor=white">
-  </a>
-  <a aria-label="Discord-Link" href="https://discord.gg/E8mZtMu38s" target="_blank">
-    <img alt="" src="https://img.shields.io/badge/Discord-black?style=for-the-badge&logo=discord">
+    <img src="./site-docs/public/landing/icon-transparent.png" alt="Lody" width="84" />
   </a>
 </p>
 
+<h1 align="center">Lody</h1>
+
 <p align="center">
-  <img src="./site-docs/public/_docs-assets/lody-readme-hero.png" alt="Lody running coding Agents across desktop and mobile" width="100%" />
+  <b>One workspace for all your coding agents.</b>
 </p>
 
-## What you can do with Lody
+<p align="center">
+  Run Claude Code, Codex, and more on your own machines. Work live with teammates from any device.
+</p>
 
-### Share Agent conversations with your team
+<p align="center">
+  <a href="https://lody.ai/download/"><b>Download</b></a>
+  ·
+  <a href="https://lody.ai/docs/">Docs</a>
+  ·
+  <a href="https://lody.ai/docs/quickstart/">Quickstart</a>
+  ·
+  <a href="https://apps.apple.com/us/app/lody-run-code-agent-anywhere/id6761373528">iOS</a>
+  ·
+  <a href="https://play.google.com/store/apps/details?id=ai.lody.android">Android</a>
+  ·
+  <a href="https://discord.gg/E8mZtMu38s">Discord</a>
+</p>
 
-Open the same conversation with your teammates. See the full transcript, runtime status, files, and code changes around the work, then add instructions without passing around screenshots or pasted logs.
+<p align="center">
+  <b>English</b> · <a href="./README.zh-CN.md">简体中文</a>
+</p>
 
-### Bring the Agents and machines you already use
+<p align="center">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="./site-docs/public/_docs-assets/readme-hero-en.webp" />
+    <source media="(prefers-color-scheme: light)" srcset="./site-docs/public/_docs-assets/readme-hero-en-light.webp" />
+    <img src="./site-docs/public/_docs-assets/readme-hero-en.webp" alt="Lody desktop and iPhone showing the same live team session with Alex Park and Maya Chen collaborating on underwater light shaders" width="100%" />
+  </picture>
+</p>
 
-Connect Claude Code, Codex, Kimi, OpenCode, or another ACP-compatible Agent. Keep using the subscriptions, logins, models, and permission modes configured on your laptops, workstations, servers, and cloud VMs. Machines remain private until their owner shares them with the workspace.
+- **Multiplayer on your own machines.** Teammates open the same running session and send the next prompt.
+- **Every device, connected.** One command adds a computer or server. Continue on native iOS or Android.
+- **Different agents, different machines.** Switch mid-chat, or let one agent put others to work.
+- **Test beside the chat.** Operate a remote iOS or Android simulator, or annotate a live web page directly.
 
-### Dispatch work from any surface
+## Quick start
 
-Choose any connected machine when dispatching work from desktop, mobile, web, or CLI. Permission requests, progress, conversations, and code changes stay visible across these surfaces.
-
-## Connect a machine
-
-Install Lody on a workstation, server, or cloud VM with the official installer.
+1. **Install and sign in:** Download from [lody.ai/download](https://lody.ai/download/) (or on macOS run `brew install --cask lody`) and sign in. Pair with the native [iOS](https://apps.apple.com/us/app/lody-run-code-agent-anywhere/id6761373528) or [Android](https://play.google.com/store/apps/details?id=ai.lody.android) app to keep going away from your desk.
+2. **Connect an agent:** Open **Settings -> AI Providers** to add and sign in to Claude Code, Codex, or another [supported provider](https://lody.ai/docs/ai-providers/).
+3. **Open a project and start:** Pick a local folder (or run `lody app .` in any directory) and send your first message. Already using Claude Code or Codex? Your `CLAUDE.md`, `AGENTS.md`, skills, and existing terminal commands stay untouched, and you can import local history.
+4. **Connect a remote server or cloud VM (optional):**
 
 macOS / Linux:
 
@@ -87,121 +64,144 @@ Windows (PowerShell):
 & ([scriptblock]::Create((irm 'https://api.lody.ai/install.ps1'))) -Channel 'stable'
 ```
 
-The installer needs no system Node.js: it downloads a SHA-256-verified Lody runtime with Node.js included, installs the `lody` command (in `~/.local/bin` by default), signs the machine in, starts the daemon, and registers it to start again at login or boot where the OS supports it. On macOS and Linux, Lody can then update the daemon remotely; on Windows, rerun the installer to update. On a machine without a browser, the installer prints a sign-in link you can open anywhere. To skip that sign-in, choose **Add machine** from the machine menu in the app: its **Command line** option gives the same command with a one-time pairing token.
+<details>
+<summary>Inspect script, installer options, npm, and CLI usage</summary>
 
-Useful options: `--channel stable|next|nightly`, `--no-start` (install only), `--no-modify-path` (leave PATH and shell profiles unchanged), and `--replace` (stop an already running Lody without asking). In PowerShell they are `-Channel`, `-NoStart`, `-NoModifyPath`, and `-Replace`.
-
-The CLI is also published to npm (`npm install -g lody`, or `npx lody` for a one-off run). npm installs must be updated by hand, and npx runs cannot be updated by Lody at all, so use the installer for machines that should stay connected.
-
-## Use Lody from the CLI
-
-The CLI is more than the process that connects a machine. From a terminal or script, you can register local projects; inspect workspaces, machines, linked repositories, and Agent configs; create and message sessions; read their history and status; or archive and restore them. Commands that support `--json` can also feed Lody workspace data into your own tools.
+- **Inspect first:** `curl -fsSL 'https://api.lody.ai/install.sh' | less`. The installer downloads a SHA-256-verified runtime with bundled Node.js (no system Node required), signs in, and starts the daemon.
+- **Options:** `--channel stable|next|nightly`, `--no-start`, `--no-modify-path`, `--replace` (PowerShell: `-Channel`, `-NoStart`, `-NoModifyPath`, `-Replace`).
+- **Headless machines:** Without a browser, the installer prints a sign-in link; or choose **Add machine -> Command line** in the app for a one-time pairing token.
+- **Updates & npm:** macOS and Linux daemons update remotely; Windows reruns the installer. `npm install -g lody` and `npx lody` are available but not auto-updated by Lody.
+- **Script from the terminal or call from other agents** (full [CLI reference](https://lody.ai/docs/cli/)):
 
 ```bash
-lody session create --workspace my-team --agent-config codex \
-  --repo owner/repo "Fix the failing test"
+lody session create --workspace my-team --agent-role reviewer \
+  --repo owner/repo --wait "Review PR #142 for regressions"
 
-lody session list --workspace my-team
+lody session chat <session-id> --steer "Check token refresh race conditions first"
+
+# Let external agents or bots dispatch tasks to Lody
+npx skills add LodyAI/skills --skill lody-cli -g
 ```
 
-See the [CLI documentation](https://lody.ai/docs/cli/) for the full command reference.
+</details>
 
-## Let Agents coordinate work across conversations
+## See it work
 
-Lody gives Agents tools to create or reuse other conversations, read their status and history, send follow-up instructions, cancel running work, and bring results back. This lets one conversation act as the coordinator: you can analyze a bug with a main Agent, then have it delegate investigation, implementation, and testing to separate conversations running in parallel.
+### Work live with teammates, from desktop or phone
 
-Lody keeps each child conversation independent while preserving its relationship to the conversation that created it. Conversations can also be referenced with an `@` mention when you or an Agent needs to connect work across sessions.
+Share a running session on your own machine instead of sending screenshots or static snapshots: grant **team read-only** access (so teammates can follow and `@`-mention it in their own sessions) or **team edit** access so anyone can inspect diffs and send follow-ups while your machine keeps working. Personal computers stay private by default with unshared local folders hidden, or you can keep a dedicated shared machine for team runs; review diffs, switch agents, and approve permissions from native [iOS and Android](https://lody.ai/docs/mobile/) apps. See [Team workspaces](https://lody.ai/docs/team/).
 
-## Keep code and execution in the same workspace
+<!-- Video demo: mobile-team-handoff -->
 
-### Keep parallel work isolated
+### Let one agent delegate across machines
 
-Give sessions their own Git worktrees so Agents can work in parallel without mixing changes. Open multiple chats, files, diffs, terminals, and previews in tabs, or fork a session into another conversation or worktree to explore a different approach.
+Save reusable `@Role` presets (machine, agent, model, permissions, and instructions) so one coordinator agent can delegate across your machines in isolated Git worktrees: for example, send `@fixer` to patch a bug, have a read-only `@reviewer` inspect the diff and send P0/P1 findings back, and hand you the final summary to merge. [Watch the orchestration walkthrough](https://lody.ai/blog/guides/how-to-orchestrate-any-coding-agent-in-lody/).
 
-### Inspect changes where the work happened
+<!-- Video demo: orchestrate-agents -->
 
-Browse project files and inspect per-turn or full-session diffs beside the conversation. Add line-level comments, follow pull request status and CI, and keep GitHub review threads close to the Agent that produced the change.
+### Switch agents without starting over
 
+Hit a 5-hour limit or want a second model? Hand the same thread and uncommitted files to another agent, open a child chat on the same worktree for an in-place review, or turn on one-click recovery after Claude quota resets. [Watch the 27s walkthrough](https://lody.ai/blog/guides/switch-claude-code-codex-antigravity/).
+
+<!-- Video demo: switch-agents -->
 <p align="center">
-  <img src="./site-docs/public/_docs-assets/PR-panel.png" alt="A pull request and its CI status beside an Agent conversation" width="100%" />
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="./site-docs/public/_docs-assets/readme-switch-dark.webp" />
+    <source media="(prefers-color-scheme: light)" srcset="./site-docs/public/_docs-assets/readme-switch-light.webp" />
+    <img src="./site-docs/public/_docs-assets/readme-switch-dark.webp" alt="Switching mid-conversation from Claude Code to Codex in Lody with the new test file diff open beside the thread" width="100%" />
+  </picture>
 </p>
 
-### Give Agents visual feedback
+### Preview web apps and mobile simulators beside the chat
 
-Open a running web app inside the session, switch between responsive viewports, and send element-level visual annotations back to the Agent.
+Check real mobile layouts in a live remote **iOS Simulator or Android Emulator** next to the thread, or point and annotate remote web dev servers in [Lody Preview](https://lody.ai/docs/preview/) with your local browser cookies imported.
 
+<!-- Video demo: preview-simulator-delivery -->
 <p align="center">
-  <img src="./site-docs/public/_docs-assets/20260507-preview.png" alt="Annotating a running web app and sending the feedback to an Agent" width="100%" />
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="./site-docs/public/_docs-assets/readme-simulator-en.webp" />
+    <source media="(prefers-color-scheme: light)" srcset="./site-docs/public/_docs-assets/readme-simulator-en-light.webp" />
+    <img src="./site-docs/public/_docs-assets/readme-simulator-en.webp" alt="Interactive iPhone 16 Pro simulator running beside a shared Lody agent session" width="100%" />
+  </picture>
 </p>
 
-## More built in
+**Also built in:**
 
-- **Agent Roles** — share reusable Agent, model, permission, and instruction presets with the team.
-- **Attachments** — send files and images from desktop, mobile, web, or CLI, and receive files produced by Agents.
-- **Session tools** — search, pin, archive, fork, and organize conversations without losing their history.
-- **Desktop tools** — use a built-in terminal, command palette, customizable shortcuts, and open files in your editor.
-- **Mobile controls** — receive notifications, approve permission requests, inspect diffs, and follow active work with iOS Live Activities.
-- **Usage visibility** — see context, token and quota usage, plus machine and Agent resource consumption.
+- **[GenUI](https://lody.ai/docs/genui/):** Agents render interactive widgets natively across desktop and mobile.
+- **[Auto Delivery](https://lody.ai/docs/automations/) & private GitLab:** Keeps watching GitHub Merge Queues and GitLab MRs (including self-hosted internal GitLab connected directly from your machine, with no public exposure) to fix failing CI and merge conflicts even after you close the app.
+- **[Automations](https://lody.ai/docs/automations/) & Goal mode:** Wait on external conditions (like a staging `/health` check), supervise long-running test commands that wake the agent when done, or keep a persistent Goal across turns until checks pass.
+- **[Today](https://lody.ai/docs/today-notes/):** Daily outlines with live `@session` mentions and one-click conversion to agent tasks.
+- **[CLI & Agent Skill](https://lody.ai/docs/cli/):** Dispatch roles from scripts or CI with `lody session create --wait` / `--steer`, or install `npx skills add LodyAI/skills --skill lody-cli -g` so other agents and bots can delegate to Lody.
+
+<details>
+<summary>Preview: Today daily outliner & scheduled runs</summary>
 
 <p align="center">
-  <img src="./site-docs/public/_docs-assets/20260611-island.png" alt="Approving an Agent permission request from an iPhone Live Activity" width="60%" />
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="./site-docs/public/_docs-assets/readme-today-dark.webp" />
+    <source media="(prefers-color-scheme: light)" srcset="./site-docs/public/_docs-assets/readme-today-light.webp" />
+    <img src="./site-docs/public/_docs-assets/readme-today-dark.webp" alt="Lody Today daily outliner with task checklists and inline code notes alongside active workspace sessions" width="100%" />
+  </picture>
 </p>
 
-## Beyond conversations
+<p align="center">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="./site-docs/public/_docs-assets/readme-schedules-dark.webp" />
+    <source media="(prefers-color-scheme: light)" srcset="./site-docs/public/_docs-assets/readme-schedules-light.webp" />
+    <img src="./site-docs/public/_docs-assets/readme-schedules-dark.webp" alt="Lody Schedules running recurring tasks across Codex, Claude Code, and Devin CLI" width="100%" />
+  </picture>
+</p>
 
-Shared conversations are Lody's starting point, not the whole workspace.
+</details>
 
-We plan to add documents and document sandboxes so teams can shape requirements, preserve decisions, and work with Agents outside the timeline of a single conversation. Over time, these tools can become shared team context for understanding not only what changed, but why.
+## Open source, privacy, and pricing
 
-We want the entire workspace—not only conversations—to become local-first. Lody uses the [Loro](https://loro.dev/) Stack, including Loro and Flock, to represent and synchronize collaborative state with CRDTs. The same foundation can extend from conversations to documents and future workspace tools. Our goal is for team context to become more durable and portable, and ultimately remain under the team's control.
-
-Lody is still moving toward full local-first support.
-
-## Releases
-
-Pushing a stable `vX.Y.Z` tag creates a draft PR synchronizing every
-`apps/*/package.json` version on the default branch, followed by a GitHub Release
-with generated changelog notes. No installers or auto-update files are built or
-uploaded. The original tag is not moved; version synchronization takes effect
-on the default branch after the PR is merged. GitHub Actions must be allowed to
-create pull requests in repository settings. Bot-created PRs may require a maintainer
-action to trigger CI. Existing releases and their assets are preserved on reruns.
+- **Licenses & builds:** This repository is Apache-2.0, except where noted. The native mobile clients include AGPL-3.0 code; see the [mobile licenses](apps/mobile/README.md#licenses-and-acknowledgements). Building from source (`pnpm start:local` / `pnpm build`) runs locally with no account, no product-cloud requests, and telemetry disabled. Official desktop and mobile releases require sign-in for cloud sync.
+- **Credentials, data, and telemetry:** API keys and OAuth tokens stay on the machine running the agent, and machines stay private until shared. In ordinary cloud workspaces, Lody servers and authorized members can read synced conversations, code, and attachments; Lody does not use them to train models. Official cloud apps send usage analytics to PostHog by default (excluding conversation content, credentials, and raw paths), which can be turned off in settings. See the [Privacy Policy](https://lody.ai/privacy/).
+- **Local-first & E2EE:** Collaborative state is built on [Loro](https://loro.dev/) and Flock CRDTs, with plaintext workspace export and import. End-to-end encrypted workspaces are launching soon.
+- **Pricing:** Free forever tier available; bring your own model subscription or API key with no token markup. See [Pricing](https://lody.ai/price/).
 
 ## Repository
 
-- `apps/cli` — Connect machines and run coding agents
-- `apps/electron` — Lody desktop app
-- [`apps/mobile`](apps/mobile/README.md) — New native iOS and Android clients
-- [`apps/mobile-capacitor`](apps/mobile-capacitor/README.md) — Capacitor cloud client for iOS and Android
-- `packages/client-e2ee` — Shared browser/mobile cloud E2EE composition
-- `packages/components` — Shared workspace UI
-- `packages/ui` — Base UI primitives and StyleX design tokens
-- `packages/platform` — Platform capabilities and integrations
-- `packages/shared` — Shared schemas, protocols, and utilities
-- `packages/cloud-api` — Optional-cloud protocol names and DTOs
-- `packages/e2ee-core` — End-to-end encryption library: signed ledger, key delivery, services and adapters ([reading guide](packages/e2ee-core/README.md)). Product hosts: [workspace bootstrap](.agents/docs/e2ee-workspace-bootstrap.md)
-- `packages/e2ee-client` — Personal-device E2EE host
-- `packages/e2ee-machine-sharing` — Machine-service sharing policy
-- `packages/e2ee-lab` — Local adversarial consumers and persistence probes for `@lody/e2ee-core`
-- `packages/turn-diff-store` — Local content-addressed turn snapshots
-- `packages/loro-streams-rpc` — RPC over Loro Streams
-- `packages/iroh-native` — Native iroh transport for encrypted-workspace RPC ([rules](packages/iroh-native/AGENTS.md))
-- `packages/acp-extension-{core,kimi,pi}` — ACP extension submodule workspaces. Kimi and Pi stay outside the root pnpm graph
-- `site-docs` — Website, documentation, and blog
-- [`skills`](skills/README.md) — Official Agent skills submodule (`LodyAI/skills`), including `lody` and `lody-cli`
+Follow updates on [X](https://x.com/lody_ai) or join [Discord](https://discord.gg/E8mZtMu38s). See [CONTRIBUTING.md](./CONTRIBUTING.md) for building from source, the community PR size policy, and release workflow, and [SECURITY.md](./SECURITY.md) for vulnerability reporting.
 
-See [CONTRIBUTING.md](./CONTRIBUTING.md) for development setup and the community PR size policy.
+<details>
+<summary>Repository layout</summary>
+
+- `apps/cli` — Connect machines and run coding agents
+- `apps/cli-rs` — Rust CLI and app-server workspace
+- `apps/electron` — Lody desktop app
+- [`apps/mobile`](apps/mobile/README.md) — Native iOS and Android clients
+- [`apps/mobile-capacitor`](apps/mobile-capacitor/README.md) — Capacitor cloud client for iOS and Android
+- `packages/acp-extension-*` — ACP extension submodule workspaces (`core` plus provider adapters; Kimi and Pi stay outside the root pnpm graph)
+- `packages/cli-supervisor` — CLI process supervisor
+- `packages/client-e2ee` — Shared browser/mobile cloud E2EE composition
+- `packages/cloud-api` — Optional-cloud protocol names and DTOs
+- `packages/code-review-helper` — Code review helper CLI utilities
+- `packages/code-review-viewer` — Self-contained HTML viewer for `lody review`
+- `packages/components` — Shared workspace UI
+- `packages/configs` — Shared TypeScript and workspace configuration
+- `packages/e2ee-client` — Personal-device E2EE host
+- `packages/e2ee-core` — End-to-end encryption library: signed ledger, key delivery, services, and adapters ([reading guide](packages/e2ee-core/README.md); product hosts: [workspace bootstrap](.agents/docs/e2ee-workspace-bootstrap.md))
+- `packages/e2ee-lab` — Local adversarial consumers and persistence probes for `@lody/e2ee-core`
+- `packages/e2ee-machine-sharing` — Machine-service sharing policy
+- `packages/genui` — Generative UI surface runtime
+- `packages/ignore` — Gitignore-aware directory walker and filesystem watcher
+- `packages/iroh-native` — Native iroh transport for encrypted-workspace RPC ([rules](packages/iroh-native/AGENTS.md))
+- `packages/loro-streams-rpc` — RPC over Loro Streams
+- `packages/platform` — Platform capabilities and integrations
+- `packages/plugin-sdk` — Internal Lody extension contracts
+- `packages/shared` — Shared schemas, protocols, and utilities
+- `packages/turn-diff-store` — Local content-addressed turn snapshots
+- `packages/ui` — Base UI primitives and StyleX design tokens
+- `packages/views` — Shared view tokens and surface primitives
+- `site-docs` — Website, documentation, and blog
+- [`skills`](https://github.com/LodyAI/skills) — Official Agent skills submodule (`LodyAI/skills`), including `lody` and `lody-cli`
+
+</details>
 
 ## Mobile and upstream credit
 
-Lody’s new native mobile clients live in [apps/mobile](apps/mobile/README.md).
-They are under active development and keep independent iOS and Android build
-toolchains; see the mobile README for setup and current scope.
+Lody's native iOS and Android clients live in [apps/mobile](apps/mobile/README.md) and maintain independent native build toolchains; see the mobile README for build setup and architecture.
 
-The iOS client is built directly on **[Innei’s lody-ios](https://github.com/Innei/lody-ios)**.
-We thank [Innei](https://github.com/Innei) and the upstream contributors for the
-native app, chat experience, application architecture, and Loro/Flock protocol
-runtime that made this work possible. Android also reuses a provenance-tracked
-snapshot of that runtime. This is substantial foundational work, not merely
-inspiration. Upstream licenses, notices, and additional acknowledgements are
-preserved in the [mobile credits](apps/mobile/README.md#credits-and-origins).
+The iOS client is built directly on **[Innei's lody-ios](https://github.com/Innei/lody-ios)**. We thank [Innei](https://github.com/Innei) and the upstream contributors for the native app, chat experience, application architecture, and Loro/Flock protocol runtime that made this work possible. Android also reuses a provenance-tracked snapshot of that runtime. This is substantial foundational work, not merely inspiration. Upstream licenses, notices, and additional acknowledgements are preserved in the [mobile credits](apps/mobile/README.md#credits-and-origins).

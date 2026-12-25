@@ -1,79 +1,56 @@
 <p align="center">
-    <a href="https://play.google.com/store/apps/details?id=ai.lody.android">
-        <img src="https://img.shields.io/badge/Google_Play-414141?logo=google-play&logoColor=white"/>
-    </a>
-    <a href="https://apps.apple.com/us/app/lody-run-code-agent-anywhere/id6761373528">
-        <img src="https://img.shields.io/badge/App_Store-0D96F6?logo=app-store&logoColor=white"/>
-    </a>
-    <a href="https://lody.ai/download/">
-        <img src="https://img.shields.io/badge/macOS-000000?logo=apple&logoColor=F0F0F0"/>
-    </a>
-    <a href="https://lody.ai/download/">
-        <img src="https://custom-icon-badges.demolab.com/badge/Windows-0078D6?logo=windows11&logoColor=white"/>
-    </a>
-    <a href="https://lody.ai/download/">
-        <img src="https://img.shields.io/badge/Linux-FCC624?logo=linux&logoColor=black"/>
-    </a>
-</p>
-
-<p align="center">
-  <a href="https://lody.ai/">
-    <picture>
-      <img src="./site-docs/public/icon-mac.png" width="128"/>
-    </picture>
-  </a>
-</p>
-<h1 align="center">
-<a href="https://lody.ai/" alt="lody-site">Lody</a>
-</h1>
-<p align="center">
-  <a href="./README.md">English</a> | <b>简体中文</b>
-</p>
-<p align="center">
-  <b>为团队正在使用的 Coding Agents 提供一个共享工作空间。</b>
-</p>
-<p align="center">
-  连接任意机器，通过 ACP 接入任意 Coding Agent。与团队共享对话，并从桌面端、移动端、网页端或 CLI 调度工作。
-</p>
-<p align="center">
-  <a href="https://lody.ai/zh/docs/">
-    <b>文档</b>
-  </a>
-  |
-  <a href="https://lody.ai/zh/docs/quickstart/">
-    <b>快速开始</b>
-  </a>
-</p>
-<p align="center">
-  <a aria-label="X" href="https://x.com/intent/follow?screen_name=lody_ai" target="_blank">
-    <img alt="" src="https://img.shields.io/badge/X-%23000000.svg?style=for-the-badge&logo=X&logoColor=white">
-  </a>
-  <a aria-label="Discord-Link" href="https://discord.gg/E8mZtMu38s" target="_blank">
-    <img alt="" src="https://img.shields.io/badge/Discord-black?style=for-the-badge&logo=discord">
+  <a href="https://lody.ai/zh/">
+    <img src="./site-docs/public/landing/icon-transparent.png" alt="Lody" width="84" />
   </a>
 </p>
 
+<h1 align="center">Lody</h1>
+
 <p align="center">
-  <img src="./site-docs/public/_docs-assets/lody-readme-hero.png" alt="通过 Lody 在桌面端和移动端运行 Coding Agents" width="100%" />
+  <b>一个工作区，连接你的所有 Coding Agent</b>
 </p>
 
-## 你可以用 Lody 做什么
+<p align="center">
+  Claude Code、Codex 等 Agent 跑在你自己的机器上，桌面、手机、网页随时接着做，队友也能实时加入。
+</p>
 
-### 与团队共享 Agent 对话
+<p align="center">
+  <a href="https://lody.ai/zh/download/"><b>下载</b></a>
+  ·
+  <a href="https://lody.ai/zh/docs/">文档</a>
+  ·
+  <a href="https://lody.ai/zh/docs/quickstart/">快速开始</a>
+  ·
+  <a href="https://apps.apple.com/cn/app/lody/id6761373528">iOS</a>
+  ·
+  <a href="https://play.google.com/store/apps/details?id=ai.lody.android">Android</a>
+  ·
+  <a href="https://discord.gg/E8mZtMu38s">Discord</a>
+</p>
 
-团队成员可以打开同一个对话，查看完整记录、运行状态、相关文件和代码改动，并直接补充指令，不再需要来回传递截图或粘贴日志。
+<p align="center">
+  <a href="./README.md">English</a> · <b>简体中文</b>
+</p>
 
-### 接入你已经在使用的 Agents 和机器
+<p align="center">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="./site-docs/public/_docs-assets/readme-hero-zh.webp" />
+    <source media="(prefers-color-scheme: light)" srcset="./site-docs/public/_docs-assets/readme-hero-zh-light.webp" />
+    <img src="./site-docs/public/_docs-assets/readme-hero-zh.webp" alt="Lody 桌面端与原生 iPhone 同步显示同一个实时会话：林沐和陈夏正在协作调整水波光效" width="100%" />
+  </picture>
+</p>
 
-接入 Claude Code、Codex、Kimi、OpenCode 或其他兼容 ACP 的 Agent。继续使用各台笔记本、工作站、服务器和云主机上已有的订阅、登录状态、模型与权限配置。机器默认保持私有，只有所有者主动共享后才会加入团队工作空间。
+- **同一个会话，一起做：** 队友可以直接打开你机器上正在运行的会话，接着发指令。
+- **所有设备，连在一起：** 一条命令接入电脑或服务器，原生 iOS 和 Android 客户端随身带着走。
+- **不同 Agent，不同机器：** 对话中途随时换 Agent，也能让一个 Agent 把任务分派给其他机器上的 Agent。
+- **边聊边试：** 在对话旁直接操作远程 iOS 或 Android 模拟器，或在实时网页上点选批注。
 
-### 从任意端调度工作
+## 快速开始
 
-从桌面端、移动端、网页端或 CLI 选择任意已连接的机器来调度工作。权限请求、运行进度、对话和代码改动会在这些入口间保持可见。
-
-## 连接一台机器
-
-用官方安装脚本在工作站、服务器或云主机上安装 Lody。
+1. **安装并登录：** 前往 [lody.ai/zh/download](https://lody.ai/zh/download/) 下载桌面端（macOS 也可以用 `brew install --cask lody` 安装）并登录。再装上原生 [iOS](https://apps.apple.com/cn/app/lody/id6761373528) 或 [Android](https://play.google.com/store/apps/details?id=ai.lody.android) 客户端并登录同一工作区，离开电脑也能接着做。
+2. **连接一个 Agent：** 打开 **设置 → AI Providers**，添加并登录 Claude Code、Codex 或其他[支持的 Agent](https://lody.ai/zh/docs/ai-providers/)。
+3. **打开项目就能开跑：** 选一个本地文件夹（或在任意目录运行 `lody app .`），发出第一条消息即可开始。已经在用 Claude Code 或 Codex？仓库里的 `CLAUDE.md`、`AGENTS.md`、skills 和原有终端命令全部不受影响，还能直接导入本地历史会话。
+4. **接入远程服务器或云主机（可选）：**
 
 macOS / Linux：
 
@@ -87,115 +64,155 @@ Windows（PowerShell）：
 & ([scriptblock]::Create((irm 'https://api.lody.ai/install.ps1'))) -Channel 'stable'
 ```
 
-安装脚本不需要系统里预装 Node.js：它会下载经过 SHA-256 校验、自带 Node.js 的 Lody 运行时，安装 `lody` 命令（默认在 `~/.local/bin`），登录这台机器、启动 daemon，并在系统支持时注册为登录或开机自启。之后在 macOS 和 Linux 上，Lody 可以远程更新这台机器上的 daemon；Windows 上重新运行安装脚本即可更新。没有浏览器的机器会打印一个登录链接，可以在任意设备上打开。如果想跳过登录，在 App 的机器菜单里选 **添加机器**，其中的 **命令行** 选项会给出带一次性配对令牌的同一条命令。
+<details>
+<summary>先审后跑、安装参数、npm 与 CLI 用法</summary>
 
-常用选项：`--channel stable|next|nightly`、`--no-start`（只安装）、`--no-modify-path`（不修改 PATH 和 shell 配置文件）、`--replace`（不询问直接停止已在运行的 Lody）。PowerShell 中对应 `-Channel`、`-NoStart`、`-NoModifyPath`、`-Replace`。
-
-CLI 也发布在 npm 上（`npm install -g lody`，或用 `npx lody` 临时运行一次）。npm 安装只能手动更新，npx 运行则完全无法由 Lody 更新，所以需要长期在线的机器请使用安装脚本。
-
-## 通过 CLI 使用 Lody
-
-CLI 不只是用来连接机器的后台进程。你可以从终端或脚本注册本地项目；查看工作空间、机器、已关联的仓库和 Agent 配置；创建 Session、发送消息、读取历史和状态；以及归档或恢复 Session。支持 `--json` 的命令还可以把 Lody 工作空间中的数据接入你自己的工具。
+- **先审后跑：** 先运行 `curl -fsSL 'https://api.lody.ai/install.sh' | less` 检查脚本内容。安装脚本会下载经过 SHA-256 校验、内置 Node.js 的运行时（无需预装 Node），随后登录并启动 daemon。
+- **常用参数：** `--channel stable|next|nightly`、`--no-start`、`--no-modify-path`、`--replace`（PowerShell 对应 `-Channel`、`-NoStart`、`-NoModifyPath`、`-Replace`）。
+- **无浏览器环境：** 安装脚本会打印登录链接；也可以在 App 里选择 **添加机器 → 命令行**，复制带一次性配对令牌的命令。
+- **更新与 npm：** macOS 和 Linux 支持远程更新 daemon，Windows 重新运行安装脚本即可。也可以用 `npm install -g lody` 或 `npx lody`，但需要手动更新。
+- **在终端、脚本或其他 Agent 里调用**（完整 [CLI 文档](https://lody.ai/zh/docs/cli/)）：
 
 ```bash
-lody session create --workspace my-team --agent-config codex \
-  --repo owner/repo "修复失败的测试"
+lody session create --workspace my-team --agent-role reviewer \
+  --repo owner/repo --wait "审查 PR #142 的回归风险"
 
-lody session list --workspace my-team
+lody session chat <会话ID> --steer "先看 token 刷新的竞态"
+
+# 让外部 Agent 或聊天机器人直接给 Lody 派活
+npx skills add LodyAI/skills --skill lody-cli -g
 ```
 
-完整命令请查看 [CLI 文档](https://lody.ai/zh/docs/cli/)。
+</details>
 
-## 让 Agent 跨对话协调工作
+## 看看实际效果
 
-Lody 为 Agent 提供创建或复用其他对话、读取状态和历史、追加指令、取消运行中任务以及取回结果的工具。这样，一个对话就可以承担协调者的角色：你可以先与主 Agent 一起分析 Bug，再让它把调查、实现和测试分别交给多个并行对话。
+### 队友接力同一个会话，手机随时接着做
 
-每个子对话仍然拥有独立的历史和任务状态，Lody 同时会保留它与发起对话之间的关系。你或 Agent 也可以通过 `@` 引用其他对话，把不同 Session 中的工作联系起来。
+直接共享你机器上正在运行的会话，不用发截图或静态快照：可按需设为**团队只读**（同事能查看并在自己的会话里 `@` 引用）或**团队可编辑**（直接进来查看 Diff 并接着发指令），而你的机器会继续在后台运行。个人电脑默认私有、未共享的本地目录依然不可见，团队也可以准备一台专用共享机器；在原生 [iOS 和 Android](https://lody.ai/zh/docs/mobile/) 客户端里，同样可以查看 Diff、切换 Agent、批准权限请求。详见[团队工作空间](https://lody.ai/zh/docs/team/)。
 
-## 在同一个工作空间中查看代码和运行结果
+<!-- Video demo: mobile-team-handoff -->
 
-### 隔离并行任务的代码改动
+### 让一个 Agent 跨机器分派任务
 
-为不同 Session 创建独立的 Git worktree，让多个 Agents 并行工作而不会混在同一个工作目录中。你可以在标签页中同时打开多个对话、文件、Diff、终端和 Preview，也可以把一个 Session 派生为新的对话或 worktree，探索另一种解决方案。
+把机器、Agent、模型、权限和默认指令存成可复用的 `@Role` 角色预设，让一个协调者 Agent 跨多台机器在独立 Git 工作树里分工协作：比如让 `@fixer` 复现并修复问题，再让只读权限的 `@reviewer` 审查改动并打回 P0/P1 意见，最后汇总给你决定合并。[观看多 Agent 编排演示](https://lody.ai/zh/blog/guides/how-to-orchestrate-any-coding-agent-in-lody/)。
 
-### 在工作发生的地方查看改动
+<!-- Video demo: orchestrate-agents -->
 
-在对话旁浏览项目文件，查看单轮或整个 Session 的 Diff。你还可以添加行级评论、跟踪 Pull Request 和 CI 状态，并让 GitHub Review 讨论留在产生这些改动的 Agent 附近。
+### 换个 Agent，不用从头来
 
+遇到 5 小时限额，或想换个模型复核？在同一个会话里保留未提交改动，直接切换到其他 Agent；也可以在同一个工作树上开子对话原地交叉审查，或一键开启「Claude 限额重置后自动续跑」。[观看 27 秒切换演示](https://lody.ai/zh/blog/guides/switch-claude-code-codex-antigravity/)。
+
+<!-- Video demo: switch-agents -->
 <p align="center">
-  <img src="./site-docs/public/_docs-assets/PR-panel.png" alt="在 Agent 对话旁查看 Pull Request 和 CI 状态" width="100%" />
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="./site-docs/public/_docs-assets/readme-switch-dark.webp" />
+    <source media="(prefers-color-scheme: light)" srcset="./site-docs/public/_docs-assets/readme-switch-light.webp" />
+    <img src="./site-docs/public/_docs-assets/readme-switch-dark.webp" alt="在 Lody 会话中途从 Claude Code 切换到 Codex，并在右侧同步查看新生成的测试文件 Diff" width="100%" />
+  </picture>
 </p>
 
-### 向 Agent 提供视觉反馈
+### 在对话旁预览网页和手机模拟器
 
-在 Session 中打开正在运行的网页应用，切换不同的响应式视口，并把针对具体元素的视觉批注直接发回给 Agent。
+在对话旁直接操作远端机器上的 **iOS 模拟器或 Android 模拟器**，检查真实布局；也可以在 [Lody Preview](https://lody.ai/zh/docs/preview/) 中导入本地浏览器 Cookie，直接在远端网页上点选元素、写下批注。
 
+<!-- Video demo: preview-simulator-delivery -->
 <p align="center">
-  <img src="./site-docs/public/_docs-assets/20260507-preview.png" alt="在网页 Preview 中添加批注并发送给 Agent" width="100%" />
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="./site-docs/public/landing/workflow/mobile-zh.webp" />
+    <source media="(prefers-color-scheme: light)" srcset="./site-docs/public/landing/workflow/mobile-zh-light.webp" />
+    <img src="./site-docs/public/landing/workflow/mobile-zh.webp" alt="在 Lody 共享会话旁运行的交互式 iPhone 16 Pro 模拟器" width="100%" />
+  </picture>
 </p>
 
-## 更多内置能力
+**还有这些：**
 
-- **Agent Roles** — 与团队共享可复用的 Agent、模型、权限和默认指令配置。
-- **附件** — 从桌面端、移动端、网页端或 CLI 发送文件和图片，并接收 Agent 生成的文件。
-- **Session 管理** — 搜索、置顶、归档、派生和整理对话，同时保留完整历史。
-- **桌面工具** — 使用内置终端、命令面板、自定义快捷键，也可以在外部编辑器中打开文件。
-- **移动端控制** — 接收通知、批准权限请求、查看 Diff，并通过 iOS 实时活动跟踪正在进行的工作。
-- **用量信息** — 查看上下文、Token 和额度使用情况，以及机器和 Agent 的资源占用。
+- **[GenUI](https://lody.ai/zh/docs/genui/)：** Agent 可以在桌面端和移动端原生渲染可交互控件。
+- **[自动交付（Auto Delivery）与内网 GitLab](https://lody.ai/zh/docs/automations/)：** 即使关掉桌面 App，也会在后台持续跟进 GitHub Merge Queue 和 GitLab MR，自动修复失败的 CI 和合并冲突；公司内网自建 GitLab 由本机直连，无需暴露到公网。
+- **[条件自动化与 Goal 模式](https://lody.ai/zh/docs/automations/)：** 可监听外部条件（如等预发 `/health` 返回 200 再跑冒烟测试）、托管长耗时测试并在跑完后唤醒 Agent，或用 Goal 模式让长任务跨多轮持续推进直到全部通过。
+- **[Today](https://lody.ai/zh/docs/today-notes/)：** 每日大纲笔记，支持实时 `@session` 引用，还能一键转为 Agent 任务。
+- **[命令行与官方 Skill](https://lody.ai/zh/docs/cli/)：** 用 `lody session create --wait` / `--steer` 从脚本或 CI 派发角色任务，或安装 `npx skills add LodyAI/skills --skill lody-cli -g` 让其他 Agent 和聊天机器人直接调用 Lody。
+
+<details>
+<summary>界面预览：Today 每日大纲与定时任务（Schedules）</summary>
 
 <p align="center">
-  <img src="./site-docs/public/_docs-assets/20260611-island.png" alt="通过 iPhone 实时活动批准 Agent 的权限请求" width="60%" />
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="./site-docs/public/_docs-assets/readme-today-dark.webp" />
+    <source media="(prefers-color-scheme: light)" srcset="./site-docs/public/_docs-assets/readme-today-light.webp" />
+    <img src="./site-docs/public/_docs-assets/readme-today-dark.webp" alt="Lody Today 每日大纲笔记，左侧展示实时会话列表，右侧管理待办与代码记录" width="100%" />
+  </picture>
 </p>
 
-## 不止于对话
+<p align="center">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="./site-docs/public/_docs-assets/readme-schedules-dark.webp" />
+    <source media="(prefers-color-scheme: light)" srcset="./site-docs/public/_docs-assets/readme-schedules-light.webp" />
+    <img src="./site-docs/public/_docs-assets/readme-schedules-dark.webp" alt="Lody Schedules 定时任务界面，跨 Codex、Claude Code 与 Devin CLI 定期运行巡检" width="100%" />
+  </picture>
+</p>
 
-共享对话是 Lody 理解项目的起点，但不会是工作空间的全部。
+</details>
 
-我们计划加入文档和文档沙盒，帮助团队整理需求、保留决策，并与 Agents 一起处理不适合放在单个对话时间线中的工作。随着这些能力发展，它们可以逐渐成为团队共享的上下文，帮助成员理解不只是代码改了什么，还有为什么这样改。
+## 开源、隐私与价格
 
-我们希望整个工作空间——而不只是对话——最终成为 local-first。Lody 使用 [Loro](https://loro.dev/) Stack，通过 Loro 和 Flock 表示并同步基于 CRDT 的协作状态。同一套基础可以从对话扩展到文档和未来的其他工作空间工具。我们的目标是让团队上下文更加持久、可迁移，并最终由团队自己掌控。
-
-Lody 仍在走向完整的 local-first 支持。
+- **许可证与构建方式：** 除特别说明外，本仓库采用 Apache-2.0 许可证。原生移动端包含 AGPL-3.0 代码，详见[移动端许可证说明](apps/mobile/README.md#licenses-and-acknowledgements)。从源码构建（`pnpm start:local` / `pnpm build`）默认完全本地运行：无需账号、不发起云端请求、遥测默认关闭。官方桌面端与移动端发行版需要登录后才能接入云端同步。
+- **凭据、数据与遥测：** API Key 和 OAuth 令牌只留在运行 Agent 的机器上，机器默认私有，只有你主动共享后才会对团队开放。在普通云端工作空间里，Lody 服务器和经授权的工作空间成员可以读取同步的对话、代码与附件；Lody 不会用这些内容训练模型。官方云端应用默认向 PostHog 发送使用统计（不含对话内容、凭据和原始路径），可以在设置中关闭。详见[隐私政策](https://lody.ai/zh/privacy/)。
+- **本地优先与端到端加密：** 协作状态基于 [Loro](https://loro.dev/) 和 Flock CRDT 构建，支持工作区明文导出与导入。端到端加密工作空间即将上线。
+- **价格：** 提供永久免费方案；可以沿用你已有的模型订阅或 API Key，Lody 不额外抽成。详见[价格方案](https://lody.ai/zh/price/)。
 
 ## 加入社区
 
-欢迎加入 Lody 中文用户群，与团队和其他用户交流、反馈问题、了解新功能。
+欢迎加入 Lody 中文用户群，和团队及其他用户交流使用心得、反馈问题、了解新功能。
 
 <p align="center">
   <img src="./packages/components/src/assets/community-feishu-qr.png" alt="Lody 飞书用户群二维码" width="220" />
 </p>
 <p align="center">
-  使用飞书扫描上方二维码加入群聊，或加入我们的 <a href="https://discord.gg/E8mZtMu38s">Discord</a>。
+  用飞书扫描上方二维码即可加入群聊，也可以加入 <a href="https://discord.gg/E8mZtMu38s">Discord</a> 或关注 <a href="https://x.com/lody_ai">X</a>。
 </p>
 
 ## 仓库结构
 
-- `apps/cli` — 连接机器并运行 Coding Agents
+源码构建、社区 PR 规模限制和发布流程见 [CONTRIBUTING.md](./CONTRIBUTING.md)，安全漏洞报告见 [SECURITY.md](./SECURITY.md)。
+
+<details>
+<summary>目录说明</summary>
+
+- `apps/cli` — 连接机器并运行 Coding Agent
+- `apps/cli-rs` — Rust CLI 与 app-server 工作区
 - `apps/electron` — Lody 桌面应用
+- [`apps/mobile`](apps/mobile/README.md) — 原生 iOS 与 Android 客户端
 - [`apps/mobile-capacitor`](apps/mobile-capacitor/README.md) — iOS 与 Android 的 Capacitor 云端客户端
-- `packages/client-e2ee` — 浏览器与移动端共享的云端 E2EE 组合层
-- `packages/components` — 工作空间共享 UI
-- `packages/ui` — Base UI 基础组件与 StyleX 设计令牌
-- `packages/platform` — 平台能力与集成
-- `packages/shared` — 共享 Schema、协议与工具
-- `packages/e2ee-core` — 端到端加密库：签名账本、密钥投递、服务与适配器（[中文导读](packages/e2ee-core/README.zh.md)）。产品宿主见 [工作区引导](.agents/docs/e2ee-workspace-bootstrap.zh.md)
+- `packages/acp-extension-*` — ACP 扩展子模块工作区（`core` 及各 Provider 适配器；Kimi 和 Pi 不在根 pnpm 依赖图中）
+- `packages/cli-supervisor` — CLI 进程守护组件
+- `packages/client-e2ee` — 浏览器与移动端共用的云端 E2EE 组合层
+- `packages/cloud-api` — 可选云端协议名称与 DTO
+- `packages/code-review-helper` — 代码审查辅助 CLI 工具
+- `packages/code-review-viewer` — 供 `lody review` 按需使用的独立 HTML 审查查看器
+- `packages/components` — 工作空间共享 UI 组件
+- `packages/configs` — 共享 TypeScript 与工作区配置
 - `packages/e2ee-client` — 个人设备 E2EE 宿主
+- `packages/e2ee-core` — 端到端加密库：签名账本、密钥投递、服务与适配器（[中文导读](packages/e2ee-core/README.zh.md)；产品宿主见[工作区引导](.agents/docs/e2ee-workspace-bootstrap.zh.md)）
+- `packages/e2ee-lab` — 针对 `@lody/e2ee-core` 的本地对抗性调用方与持久化探针
 - `packages/e2ee-machine-sharing` — 机器服务共享策略
-- `packages/e2ee-lab` — 针对 `@lody/e2ee-core` 的本地对抗性使用方与持久化探针
-- `packages/turn-diff-store` — 本地按内容寻址的回合快照
+- `packages/genui` — 生成式 UI 运行时
+- `packages/ignore` — 遵循 `.gitignore` 的目录遍历与文件监听
 - `packages/iroh-native` — 加密工作区 RPC 的原生 iroh 传输（[规则](packages/iroh-native/AGENTS.md)）
+- `packages/loro-streams-rpc` — 基于 Loro Streams 的 RPC 层
+- `packages/platform` — 平台能力与集成
+- `packages/plugin-sdk` — 内部 Lody 扩展契约
+- `packages/shared` — 共享 Schema、协议与工具
+- `packages/turn-diff-store` — 按内容寻址的本地回合快照
+- `packages/ui` — Base UI 基础组件与 StyleX 设计令牌
+- `packages/views` — 共享视图令牌与基础原语
 - `site-docs` — 官网、文档与博客
-- [`skills`](skills/README.md) — 官方 Agent 技能子模块（`LodyAI/skills`），包含 `lody` 与 `lody-cli`
+- [`skills`](https://github.com/LodyAI/skills) — 官方 Agent 技能子模块（`LodyAI/skills`），包含 `lody` 与 `lody-cli`
 
-如果希望参与开发，请阅读 [CONTRIBUTING.md](./CONTRIBUTING.md)（含社区 PR 规模限制）。
+</details>
 
-## 新移动端与上游致谢
+## 移动端与上游致谢
 
-Lody 的新原生移动端方案位于 [apps/mobile](apps/mobile/README.md)，包含 iOS 和
-Android 客户端，目前仍在开发中。两端保留独立构建工具链，安装和验证步骤见移动端 README。
+Lody 的原生 iOS 与 Android 客户端位于 [apps/mobile](apps/mobile/README.md)，两端各自维护独立的原生构建工具链；构建说明与架构细节见移动端 README。
 
-iOS 客户端直接基于 **[Innei 的 lody-ios](https://github.com/Innei/lody-ios)**。
-感谢 [Innei](https://github.com/Innei) 及上游贡献者构建的原生应用、聊天体验、应用架构和
-Loro/Flock 协议运行时。Android 也复用了具有来源记录的运行时快照。这些工作是本方案的
-重要基础，而不只是设计灵感。原有许可证、版权声明及其他项目致谢均予以保留，详见
-[移动端来源与致谢](apps/mobile/README.md#credits-and-origins)。
+iOS 客户端直接基于 **[Innei 的 lody-ios](https://github.com/Innei/lody-ios)** 构建。感谢 [Innei](https://github.com/Innei) 及上游贡献者带来的原生应用、聊天体验、应用架构和 Loro/Flock 协议运行时。Android 也复用了带有来源记录的运行时快照。这些工作为 Lody 的移动端打下了重要基础，而不只是灵感来源。上游的许可证、版权声明和其他致谢均完整保留，详见[移动端来源与致谢](apps/mobile/README.md#credits-and-origins)。

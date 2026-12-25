@@ -124,4 +124,8 @@ Pull requests are automatically labeled with one or more `scope:*` labels based 
 - Follow the existing code style and directory structure.
 - Do not commit secrets, access tokens, real user data, or user/agent transcripts. Test data must be synthetic.
 
+## Releases
+
+Pushing a stable `vX.Y.Z` tag creates a draft PR synchronizing every `apps/*/package.json` version on the default branch, followed by a GitHub Release with generated changelog notes. No installers or auto-update files are built or uploaded. The original tag is not moved; version synchronization takes effect on the default branch after the PR is merged. GitHub Actions must be allowed to create pull requests in repository settings. Bot-created PRs may require a maintainer action to trigger CI. Existing releases and their assets are preserved on reruns.
+
 Thank you for contributing!
