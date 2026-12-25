@@ -40,10 +40,10 @@
   </picture>
 </p>
 
-- **同一个会话，一起做：** 默认私密，按需共享给队友、团队或公开发布。
-- **所有设备，连在一起：** 一条命令接入任意机器，原生 iOS 和 Android 客户端随身带着走。
-- **不同 Agent，不同机器：** 对话中途随时换 Agent，也能用 `@Role` 让一个 Agent 给其他 Agent 派活。
-- **边聊边试：** 在对话旁直接操作远程 iOS 或 Android 模拟器，或在实时网页上点选批注。
+- **对话可分享：** 默认私密，可分享给指定成员、整个团队，或发布为公开只读链接。
+- **连接你的所有机器：** 一条命令接入任意机器；原生 iOS 和 Android 客户端随时可用。
+- **跨 Agent、跨机器：** 对话中途随时切换 Agent，或用 `@Role` 让一个 Agent 向其他 Agent 派发子任务。
+- **在对话旁调试：** 直接操作远程 iOS / Android 模拟器，或在实时网页上点选元素、给 Agent 留批注。
 
 <p align="center">
   <a href="https://lody.ai/zh/docs/ai-providers/">
@@ -57,16 +57,16 @@
 
 <p align="center">
   <sub>
-    内置 11 款 <a href="https://lody.ai/zh/docs/ai-providers/">AI Provider</a>、3 套 Claude 兼容预设（GLM、MiMo、MiniMax），开放 <a href="https://agentclientprotocol.com/get-started/registry">ACP Registry</a>。<br />
-    兼容 <a href="https://lody.ai/zh/docs/acp-feature-support/">ACP</a> 的 Agent 开箱即用——也可以实现 ACP 接入你自己的 Harness。
+    内置 11 个 <a href="https://lody.ai/zh/docs/ai-providers/">AI Provider</a>、3 套 Claude 兼容预设（GLM、MiMo、MiniMax），并接入开放的 <a href="https://agentclientprotocol.com/get-started/registry">ACP Registry</a>。<br />
+    兼容 <a href="https://lody.ai/zh/docs/acp-feature-support/">ACP</a> 的 Agent 开箱即用；你也可以实现 ACP，接入自己的 Harness。
   </sub>
 </p>
 
 ## 快速开始
 
-1. **安装并登录：** 前往 [lody.ai/zh/download](https://lody.ai/zh/download/) 下载桌面端（macOS 也可用 `brew install --cask lody`）并登录。装上原生 [iOS](https://apps.apple.com/cn/app/lody/id6761373528) 或 [Android](https://play.google.com/store/apps/details?id=ai.lody.android) 客户端，离开电脑也能接着做。
+1. **安装并登录：** 前往 [lody.ai/zh/download](https://lody.ai/zh/download/) 下载桌面端（macOS 也可用 `brew install --cask lody`）并登录。安装原生 [iOS](https://apps.apple.com/cn/app/lody/id6761373528) 或 [Android](https://play.google.com/store/apps/details?id=ai.lody.android) 客户端，离开电脑也能继续工作。
 2. **连接 Agent：** 打开 **设置 → AI Providers**，添加 Claude Code、Codex 或其他[支持的 Agent](https://lody.ai/zh/docs/ai-providers/)。
-3. **打开项目，开始写代码：** 选择本地文件夹或 GitHub / GitLab 仓库。已经在用 Claude Code 或 Codex？你本地的 Agent 配置、插件（Plugins）、Skills、`CLAUDE.md` / `AGENTS.md` 和终端命令都能直接沿用，还能导入本地历史会话。
+3. **打开项目，开始写代码：** 选择本地文件夹或 GitHub / GitLab 仓库。如果你已经在用 Claude Code 或 Codex，本地的 Agent 配置、插件（Plugins）、Skills、`CLAUDE.md` / `AGENTS.md` 和终端命令都能直接沿用，也可导入本地历史会话。
 
 ### 接入远程服务器或云主机（可选）
 
@@ -83,20 +83,20 @@ irm https://api.lody.ai/install.ps1 | iex
 ```
 
 <details>
-<summary>先审后跑、安装参数与 npm</summary>
+<summary>先检查再运行、安装参数与 npm</summary>
 
-- **先审后跑：** 先运行 `curl -fsSL https://api.lody.ai/install.sh | less` 检查脚本内容。安装脚本会下载经过 SHA-256 校验、内置 Node.js 的运行时（无需预装 Node），随后登录并启动 daemon。
+- **先检查再运行：** 先执行 `curl -fsSL https://api.lody.ai/install.sh | less` 查看脚本内容。安装脚本会下载经过 SHA-256 校验、内置 Node.js 的运行时（无需预装 Node），然后登录并启动 daemon。
 - **常用参数：** `--channel stable|nightly`、`--no-start`、`--no-modify-path`、`--replace`（PowerShell 对应 `-Channel`、`-NoStart`、`-NoModifyPath`、`-Replace`）。
 - **无浏览器环境：** 安装脚本会打印登录链接；也可以在 App 里选择 **添加机器 → 命令行**，复制带一次性配对令牌的命令。
 - **更新与 npm：** macOS 和 Linux 通过 `lody upgrade` 更新 daemon，Windows 重新运行安装脚本即可。也可用 `npm install -g lody` 或 `npx lody`，但需手动更新。
 
 </details>
 
-## 实际效果
+## 功能一览
 
-### 共享实时会话
+### 实时共享会话
 
-在 **全部任务** 里直接看到队友头像与实时状态；每个会话可灵活控制可见范围——默认 **私密**，通过 **添加成员** 精准分享，设为 **团队只读** / **团队可编辑**，或点击 **发布到网页** 生成公开只读链接。[文档 →](https://lody.ai/zh/docs/team/)
+在 **全部任务** 中直接查看队友头像和实时状态；每个会话都可单独设置可见范围——默认 **私密**，通过 **添加成员** 分享给指定成员，可设为 **团队只读** / **团队可编辑**，或点击 **发布到网页** 生成公开只读链接。[文档 →](https://lody.ai/zh/docs/team/)
 
 <p>
   <a href="https://lody.ai/zh/docs/team/">
@@ -108,9 +108,9 @@ irm https://api.lody.ai/install.ps1 | iex
   </a>
 </p>
 
-### 换 Agent，不用从头来
+### 切换 Agent，不丢上下文
 
-遇到限额或想换个模型交叉复核？保留上下文与未提交改动，直接在 Claude Code、Codex、Antigravity、Kimi 或任意 ACP Agent 间切换；也支持一键开启「Claude 限额重置后自动续跑」。[指南 →](https://lody.ai/zh/blog/guides/switch-claude-code-codex-antigravity/)
+遇到限额，或想换个模型交叉复核时，上下文和未提交改动都会保留，可直接在 Claude Code、Codex、Antigravity、Kimi 或任意 ACP Agent 之间切换；也能一键开启「Claude 限额重置后自动续跑」。[指南 →](https://lody.ai/zh/blog/guides/switch-claude-code-codex-antigravity/)
 
 <p>
   <a href="https://lody.ai/zh/blog/guides/switch-claude-code-codex-antigravity/">
@@ -124,7 +124,7 @@ irm https://api.lody.ai/install.ps1 | iex
 
 ### 用 `@Role` 编排 Agent
 
-把机器、Agent、模型和指令打包成可复用的 [`@Role`](https://lody.ai/zh/docs/agent-roles/) 预设。一个协调者即可向不同 Agent 和操作系统（macOS、Linux、Windows）并行派发子会话，每个子会话在独立 Git 工作树里运行，完成后自动汇总。本地项目限同机，GitHub / GitLab 仓库支持跨机器。[编排指南 →](https://lody.ai/zh/blog/guides/how-to-orchestrate-any-coding-agent-in-lody/)
+把机器、Agent、模型和指令打包成可复用的 [`@Role`](https://lody.ai/zh/docs/agent-roles/) 预设。一个协调者就能向不同 Agent 和不同操作系统（macOS、Linux、Windows）并行派出子会话，每个子会话都在独立的 Git 工作树中运行，完成后自动汇总结果。本地项目仅限同一台机器；GitHub / GitLab 仓库支持跨机器。[编排指南 →](https://lody.ai/zh/blog/guides/how-to-orchestrate-any-coding-agent-in-lody/)
 
 <p>
   <a href="https://lody.ai/zh/blog/guides/how-to-orchestrate-any-coding-agent-in-lody/">
@@ -136,9 +136,9 @@ irm https://api.lody.ai/install.ps1 | iex
   </a>
 </p>
 
-### 用 Today 大纲驱动一天
+### 用 Today 大纲安排一天
 
-把运行中的会话拖进 [Today](https://lody.ai/zh/docs/today-notes/) 实时看状态，把待办一键转为 Agent 任务，再把 Today 固定在左侧随时切换活跃会话。[文档 →](https://lody.ai/zh/docs/today-notes/)
+把运行中的会话拖进 [Today](https://lody.ai/zh/docs/today-notes/) 实时查看状态，把大纲条目一键转成 Agent 任务，再把 Today 固定到左侧，随时切换活跃会话。[文档 →](https://lody.ai/zh/docs/today-notes/)
 
 <p>
   <a href="https://lody.ai/zh/docs/today-notes/">
@@ -152,7 +152,7 @@ irm https://api.lody.ai/install.ps1 | iex
 
 ### 用自动交付推进 PR 合入
 
-在 [Pull Requests](https://lody.ai/zh/docs/github/) 视图里聚合多仓库 GitHub PR 与 GitLab MR，一眼看到 CI、Merge Queue 状态和关联会话。开启[自动交付](https://lody.ai/zh/docs/automations/)后，失败 CI 和冲突会自动修复并推进合入，同样支持内网自建 GitLab。[文档 →](https://lody.ai/zh/docs/automations/)
+在 [Pull Requests](https://lody.ai/zh/docs/github/) 视图中聚合多个仓库的 GitHub PR 与 GitLab MR，直接查看 CI、Merge Queue 状态和关联会话。开启[自动交付](https://lody.ai/zh/docs/automations/)后，会自动修复失败的 CI 检查和合并冲突，并推进合入；内网自建 GitLab 同样支持。[文档 →](https://lody.ai/zh/docs/automations/)
 
 <p>
   <a href="https://lody.ai/zh/docs/automations/">
@@ -164,9 +164,9 @@ irm https://api.lody.ai/install.ps1 | iex
   </a>
 </p>
 
-### 文件、Diff、终端——不用切出去
+### 文件、Diff、终端，无需离开会话
 
-不用切出对话，直接在右侧浏览远程文件树、查看 Diff，并在内置终端里执行命令。[文档 →](https://lody.ai/zh/docs/diff-viewer/)
+无需离开对话，在右侧面板即可浏览远程文件树、查看 Diff，并在内置终端中执行命令。[文档 →](https://lody.ai/zh/docs/diff-viewer/)
 
 <p>
   <a href="https://lody.ai/zh/docs/diff-viewer/">
@@ -180,7 +180,7 @@ irm https://api.lody.ai/install.ps1 | iex
 
 ### 模拟器与网页预览
 
-在对话旁操作远端 **iOS 模拟器或 Android 模拟器**；也可以用内置浏览器 / [Lody Preview](https://lody.ai/zh/docs/preview/)（支持导入本地 Cookie）在远端网页上点选元素写批注给 Agent。[文档 →](https://lody.ai/zh/docs/preview/)
+在对话旁操作远程 **iOS 模拟器或 Android 模拟器**；也可以用内置浏览器或 [Lody Preview](https://lody.ai/zh/docs/preview/)（支持导入本地 Cookie）打开远程网页，点选元素并把批注发给 Agent。[文档 →](https://lody.ai/zh/docs/preview/)
 
 <p>
   <a href="https://lody.ai/zh/docs/preview/">
@@ -196,7 +196,7 @@ irm https://api.lody.ai/install.ps1 | iex
 
 ### 会话分组管理
 
-把对话拖进自定义分组归类，暂时不急的设为 **稍后**，收尾的一键 **标记为已完成** 移出 **进行中**。[文档 →](https://lody.ai/zh/docs/session/)
+把对话拖进自定义分组，暂时不急的设为 **稍后**，处理完的一键 **标记为已完成**，移出 **进行中**。[文档 →](https://lody.ai/zh/docs/session/)
 
 <p>
   <a href="https://lody.ai/zh/docs/session/">
@@ -210,7 +210,7 @@ irm https://api.lody.ai/install.ps1 | iex
 
 ### 从任意消息 Fork 或复制上下文
 
-在任意消息处 **Fork** 到新标签页或独立 Git 工作树，不干扰原对话即可尝试另一套方案；也可一键复制完整上下文为 Markdown。[文档 →](https://lody.ai/zh/docs/session/)
+在任意消息处 **Fork** 到新标签页或独立 Git 工作树，不影响原对话就能尝试另一套方案；也可一键把完整上下文复制为 Markdown。[文档 →](https://lody.ai/zh/docs/session/)
 
 <p>
   <a href="https://lody.ai/zh/docs/session/">
@@ -224,7 +224,7 @@ irm https://api.lody.ai/install.ps1 | iex
 
 ### GenUI 原生控件
 
-Agent 可在桌面端和移动端原生渲染 [GenUI](https://lody.ai/zh/docs/genui/) 控件——滑块、表格、可视化组件——直接在对话里交互。[文档 →](https://lody.ai/zh/docs/genui/)
+Agent 可在桌面端和移动端原生渲染 [GenUI](https://lody.ai/zh/docs/genui/) 控件：滑块、表格、可视化组件，直接在对话里交互。[文档 →](https://lody.ai/zh/docs/genui/)
 
 <p>
   <a href="https://lody.ai/zh/docs/genui/">
@@ -239,7 +239,7 @@ Agent 可在桌面端和移动端原生渲染 [GenUI](https://lody.ai/zh/docs/ge
 
 ### 定时发送与循环任务
 
-在输入框写好消息，直接设为[定时发送](https://lody.ai/zh/docs/scheduled-tasks/)，打开 **重复** 即可按计划循环运行。[文档 →](https://lody.ai/zh/docs/scheduled-tasks/)
+在输入框写好消息，直接设为[定时发送](https://lody.ai/zh/docs/scheduled-tasks/)，打开 **重复** 就能按计划循环执行。[文档 →](https://lody.ai/zh/docs/scheduled-tasks/)
 
 <p>
   <a href="https://lody.ai/zh/docs/scheduled-tasks/">
@@ -253,11 +253,11 @@ Agent 可在桌面端和移动端原生渲染 [GenUI](https://lody.ai/zh/docs/ge
 
 ### 内置 Lody MCP
 
-接入 Lody 的每一个 Agent 都会自动获得 **Lody 内置 MCP**，同时支持 15 个一键 OAuth [MCP 集成](https://lody.ai/zh/docs/mcp/)（Linear、Sentry、Notion、Supabase、Figma 或任意自定义 `stdio` / HTTP 服务器）并按单轮对话灵活开关：
+接入 Lody 的每个 Agent 都会自动获得 **Lody 内置 MCP**，同时支持 15 个一键 OAuth 接入的 [MCP 集成](https://lody.ai/zh/docs/mcp/)（Linear、Sentry、Notion、Supabase、Figma 或任意自定义 `stdio` / HTTP 服务器），并可按单轮对话灵活开关：
 
-- **编排其他 Agent：** 拉起子会话、实时引导运行中的对话、读取历史记录、批量查询状态——全部在对话内完成。
-- **按计划自动执行：** 创建循环定时任务，注册条件触发的自动化流程，无需手动干预。
-- **操控工作区：** 读写 **Today** 笔记、管理 `@Role` 预设、拉起 iOS / Android 模拟器与网页预览、配置 MCP 服务器。
+- **编排其他 Agent：** 启动子会话、实时引导运行中的对话、读取历史记录、批量查询状态，全部在对话内完成。
+- **按计划自动执行：** 创建循环定时任务和条件触发的自动化流程，无需人工干预。
+- **控制工作区：** 读写 **Today** 笔记、管理 `@Role` 预设、启动 iOS / Android 模拟器与网页预览、配置 MCP 服务器。
 
 [文档 →](https://lody.ai/zh/docs/mcp/)
 
@@ -273,7 +273,7 @@ Agent 可在桌面端和移动端原生渲染 [GenUI](https://lody.ai/zh/docs/ge
 
 ## Lody CLI
 
-`lody` CLI 在后台运行 **Daemon** 把任意机器接入工作区，同时为 CI、脚本和 **Personal Agent**（GrokBot、Muse、Dot）提供调度、引导和监控 Lody 内 Coding Agent 的完整能力。[CLI 文档 →](https://lody.ai/zh/docs/cli/) · [Lody Skills →](https://lody.ai/zh/docs/lody-skills/)
+`lody` CLI 在后台运行 **Daemon**，把任意机器接入工作区；同时为 CI、脚本和 **Personal Agent**（GrokBot、Muse、Dot）提供调度、引导和监控 Lody 内 Coding Agent 的完整能力。[CLI 文档 →](https://lody.ai/zh/docs/cli/) · [Lody Skills →](https://lody.ai/zh/docs/lody-skills/)
 
 ```bash
 # 登录、启动后台 Daemon 并注册当前仓库
@@ -295,7 +295,7 @@ lody automation list                      # register | run | cancel 条件触发
 lody machine list && lody agent-role list
 ```
 
-**让 GrokBot、Muse、Dot 等 Personal Agent 操作 Lody：** 安装官方 [`lody-cli` skill](https://lody.ai/zh/docs/lody-skills/)，外部 Agent 即可发现你的工作区、机器与 `@Role` 预设并稳定编排：
+**让 GrokBot、Muse、Dot 等 Personal Agent 操作 Lody：** 安装官方 [`lody-cli` skill](https://lody.ai/zh/docs/lody-skills/)，外部 Agent 即可发现你的工作区、机器与 `@Role` 预设，并稳定地编排任务：
 
 ```bash
 npx skills add LodyAI/skills --skill lody-cli -g
@@ -303,13 +303,13 @@ npx skills add LodyAI/skills --skill lody-cli -g
 
 ## 加入社区
 
-欢迎加入 Lody 中文用户群，和团队及其他用户交流使用心得、反馈问题、了解新功能。
+欢迎加入 Lody 中文用户群，与团队和其他用户交流使用心得、反馈问题、了解新功能。
 
 <p align="center">
   <img src="./packages/components/src/assets/community-feishu-qr.png" alt="Lody 飞书用户群二维码" width="220" />
 </p>
 <p align="center">
-  用飞书扫描上方二维码即可加入群聊，也可以加入 <a href="https://discord.gg/E8mZtMu38s">Discord</a> 或关注 <a href="https://x.com/lody_ai">X</a>。
+  用飞书扫描上方二维码即可加入群聊，也可加入 <a href="https://discord.gg/E8mZtMu38s">Discord</a> 或关注 <a href="https://x.com/lody_ai">X</a>。
 </p>
 
 ---
