@@ -1531,7 +1531,9 @@ function useNearViewportPage(
   docId: string,
   eager: boolean
 ): { store: TodayPageStore | undefined; failed: boolean; retry: () => void } {
-  const [near, setNear] = useState(() => typeof IntersectionObserver === 'undefined');
+  const [near, setNear] = useState(
+    () => typeof IntersectionObserver === 'undefined' || Boolean(cache.peek(docId))
+  );
   const shouldAcquire = eager || near;
   const [leased, setLeased] = useState<{
     cache: TodayPageStoreCache;
