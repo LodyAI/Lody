@@ -120,6 +120,8 @@ import {
 import {
   buildLoroStreamsTokenEndpoint,
   createLoroStreamsTokenProviderLegacy,
+  getCodeCollabFileIndexFlockDocId,
+  getCodeCollabFileIndexSignalFlockDocId,
   getPreviewCommentRoomId,
   createLoroStreamUrl,
   getLoroMetaStreamId,
@@ -269,6 +271,8 @@ import { encryptedRoostReplicaDbName } from '@/lib/roost-replica/db-names';
 import { roostReplicaDbName } from '@/lib/roost-replica/storage';
 import { requireEncryptedRoostStreamsOwner } from '@/lib/encrypted-roost-streams';
 import { createRoostSessionDataFactoryForMachine } from '@/lib/roost-session-bridge';
+import { createWorkspaceSessionStreamGc } from './session-stream-gc-wiring';
+import type { SessionStreamGcScheduler } from '@lody/shared/session-stream-gc';
 
 declare global {
   interface Window {
@@ -404,6 +408,7 @@ type RuntimeDeps = {
    */
   workspaceId: WorkspaceId;
   apiBaseUrl: string;
+  getWorkspaceRole?: () => string | null | undefined;
   streamsReadAccess?: StreamsReadAccess;
   token?: string | null;
   /**
@@ -1033,6 +1038,7 @@ export async function createWorkspaceRuntime(deps: RuntimeDeps): Promise<Workspa
   let cloudTransportDetachPromise: Promise<void> | null = null;
   let metaSub: RepoRoomSubscription | null = null;
   let cloudMetaTracker: RoomSyncTracker | null = null;
+  let sessionStreamGcScheduler: SessionStreamGcScheduler | null = null;
   let streamsTokenProvider: LoroStreamsTokenProviderLegacy | null = null;
   let streamsTokenAbort: AbortController | null = null;
   // One long-lived auth callback per provider. `createAuthCallback()` remembers
@@ -4645,6 +4651,7 @@ export async function createWorkspaceRuntime(deps: RuntimeDeps): Promise<Workspa
           if (cloudAttachDroppedSuspectCheckpoint) {
             clearMetaRemoteCursorBypass();
           }
+          sessionStreamGcScheduler?.notifyMetaSynced();
         }
       })
       .catch(() => {
@@ -5067,6 +5074,9 @@ export async function createWorkspaceRuntime(deps: RuntimeDeps): Promise<Workspa
           // session prefetches never compete with the meta room's first join
           // (liveness invariant). Idempotent across recovery re-syncs.
           startBackgroundSyncCoordinator();
+          if (!electronLocalDataPlane) {
+            sessionStreamGcScheduler?.notifyMetaSynced();
+          }
         })
         .catch((error: unknown) => {
           if (disposePromise || metaSub !== currentMetaAggregate || initialMetaSyncCompleted) {
@@ -7334,6 +7344,8 @@ export async function createWorkspaceRuntime(deps: RuntimeDeps): Promise<Workspa
         inFlightAcpCapabilitiesRefreshes.clear();
         backgroundSyncCoordinator?.stop();
         backgroundSyncCoordinator = null;
+        sessionStreamGcScheduler?.dispose();
+        sessionStreamGcScheduler = null;
         backgroundSyncHighWaterStore?.close();
         backgroundSyncHighWaterStore = null;
         eagerSyncWorkerClient?.dispose();
@@ -7596,6 +7608,45 @@ export async function createWorkspaceRuntime(deps: RuntimeDeps): Promise<Workspa
     repo,
     nativeMeta ? nativeCodeCollabFileIndexOpener(deps.workspaceId) : undefined
   );
+  const convexSiteUrlForGc =
+    typeof import.meta.env.VITE_CONVEX_SITE_URL === 'string'
+      ? import.meta.env.VITE_CONVEX_SITE_URL.trim()
+      : '';
+  if (
+    cloudPlaneEnabled &&
+    !protectedContent &&
+    repo.metadataMode !== 'external' &&
+    convexSiteUrlForGc
+  ) {
+    sessionStreamGcScheduler = createWorkspaceSessionStreamGc({
+      workspaceId,
+      convexSiteUrl: convexSiteUrlForGc,
+      flock: repo.getMeta(),
+      isCloudMetaSynced: () => {
+        if (disposePromise || !cloudPlaneEnabled || protectedContent) return false;
+        if (repo.metadataMode === 'external' || isMetaRemoteCursorBypassActive()) return false;
+        const tracker = electronLocalDataPlane ? cloudMetaTracker : metaTracker;
+        return tracker?.getSyncState() === 'synced';
+      },
+      isEncryptedWorkspace: () => protectedContent,
+      getWorkspaceRole: () => deps.getWorkspaceRole?.() ?? null,
+      getBearerCredential: () => authToken,
+      hasActiveLocalSession: (sessionId) =>
+        Boolean(sessionStoreCache.peek(sessionId as SessionId)) ||
+        Boolean(previewVisualCommentStoreCache.peek(sessionId as SessionId)) ||
+        pendingSends.hasPendingCreation(sessionId as SessionId) ||
+        codeCollabFileIndexCache.has(
+          getCodeCollabFileIndexFlockDocId(workspaceId, sessionId as SessionId)
+        ) ||
+        codeCollabFileIndexCache.has(
+          getCodeCollabFileIndexSignalFlockDocId(workspaceId, sessionId as SessionId)
+        ),
+      envAllowlistRaw:
+        typeof import.meta.env.VITE_LODY_SESSION_STREAM_GC_WORKSPACES === 'string'
+          ? import.meta.env.VITE_LODY_SESSION_STREAM_GC_WORKSPACES
+          : undefined,
+    });
+  }
   const sendResources = createSessionSendResources({
     acquire: sessionStoreCache.acquire,
     releaseRef: sessionStoreCache.releaseRef,
