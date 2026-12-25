@@ -210,16 +210,16 @@ Agent 可以在桌面端和移动端原生渲染 [GenUI](https://lody.ai/zh/docs
   </a>
 </p>
 
-### 定时任务、CLI 与 Agent Skills
+### 任意消息定时发送、定时任务与 CLI
 
-配置跨 Agent 的 [定时任务（Schedules）](https://lody.ai/zh/docs/scheduled-tasks/)，在终端或 CI 里用 [`lody session create --wait`](https://lody.ai/zh/docs/cli/) 派发任务，或安装 `npx skills add LodyAI/skills --skill lody-cli -g` 让外部 Agent 与机器人直接调度 Lody。[CLI 与 Skills 文档 →](https://lody.ai/zh/docs/lody-skills/)
+不需要单独建配置页——在输入框里写好任何一条新消息，就能直接设为[定时发送](https://lody.ai/zh/docs/scheduled-tasks/)，打开 **重复** 即可变成后台循环运行的定时任务。也支持在终端或 CI 里用 [`lody session create --wait`](https://lody.ai/zh/docs/cli/) 派发任务，或安装 `npx skills add LodyAI/skills --skill lody-cli -g` 让外部 Agent 与机器人直接调度 Lody。[定时任务与 CLI 文档 →](https://lody.ai/zh/docs/scheduled-tasks/)
 
 <p>
   <a href="https://lody.ai/zh/docs/scheduled-tasks/">
     <picture>
-      <source media="(prefers-color-scheme: dark)" srcset="./site-docs/public/_docs-assets/readme-schedules-dark.webp" />
-      <source media="(prefers-color-scheme: light)" srcset="./site-docs/public/_docs-assets/readme-schedules-light.webp" />
-      <img src="./site-docs/public/_docs-assets/readme-schedules-dark.webp" alt="Lody Schedules 定时任务界面，跨 Codex、Claude Code 与 Devin CLI 定期运行巡检" width="800" />
+      <source media="(prefers-color-scheme: dark)" srcset="./site-docs/public/_docs-assets/readme-schedule-send-zh.webp" />
+      <source media="(prefers-color-scheme: light)" srcset="./site-docs/public/_docs-assets/readme-schedule-send-zh-light.webp" />
+      <img src="./site-docs/public/_docs-assets/readme-schedule-send-zh.webp" alt="在 Lody 输入框直接打开定时发送弹窗，通过时间滑块与重复开关把任意新消息排成循环定时任务" width="800" />
     </picture>
   </a>
 </p>

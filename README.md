@@ -210,16 +210,16 @@ Agents render interactive [GenUI](https://lody.ai/docs/genui/) controls — slid
   </a>
 </p>
 
-### Schedules, CLI & Agent Skills
+### Schedule any message, recurring tasks & CLI
 
-Run recurring [Schedules](https://lody.ai/docs/scheduled-tasks/) across agents, dispatch roles from scripts or CI with [`lody session create --wait`](https://lody.ai/docs/cli/), or install `npx skills add LodyAI/skills --skill lody-cli -g` so external agents can drive Lody directly. [CLI & skills docs →](https://lody.ai/docs/lody-skills/)
+Turn any new message into a one-shot delayed prompt or a recurring [Schedule](https://lody.ai/docs/scheduled-tasks/) directly from the chat composer — slide to pick a time, flip **Repeat**, and let it run in the background. You can also dispatch roles from scripts or CI with [`lody session create --wait`](https://lody.ai/docs/cli/), or install `npx skills add LodyAI/skills --skill lody-cli -g` so external agents can drive Lody directly. [Schedules & CLI docs →](https://lody.ai/docs/scheduled-tasks/)
 
 <p>
   <a href="https://lody.ai/docs/scheduled-tasks/">
     <picture>
-      <source media="(prefers-color-scheme: dark)" srcset="./site-docs/public/_docs-assets/readme-schedules-dark.webp" />
-      <source media="(prefers-color-scheme: light)" srcset="./site-docs/public/_docs-assets/readme-schedules-light.webp" />
-      <img src="./site-docs/public/_docs-assets/readme-schedules-dark.webp" alt="Lody Schedules running recurring tasks across Codex, Claude Code, and Devin CLI" width="800" />
+      <source media="(prefers-color-scheme: dark)" srcset="./site-docs/public/_docs-assets/readme-schedule-send-en.webp" />
+      <source media="(prefers-color-scheme: light)" srcset="./site-docs/public/_docs-assets/readme-schedule-send-en-light.webp" />
+      <img src="./site-docs/public/_docs-assets/readme-schedule-send-en.webp" alt="Schedule send dialog over the Lody chat composer showing the time slider and Repeat toggle to turn any message into a recurring scheduled task" width="800" />
     </picture>
   </a>
 </p>
