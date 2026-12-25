@@ -14,19 +14,20 @@ mod e2ee_ledger_read;
 pub mod e2ee_machine_backend;
 pub mod e2ee_machine_controller;
 pub mod e2ee_mount_fsm;
-mod e2ee_streams_crypto;
 pub mod e2ee_streams_rpc;
+#[cfg(test)]
+#[path = "../tests/support/fake_rooms.rs"]
+mod fake_rooms;
 mod github_catalog;
 pub mod identity_restore;
 pub mod loro_streams;
 mod notifications;
-pub mod roost_transport;
+pub mod roost_watchers;
 pub mod server_clock;
 pub mod sync_fsm;
 
 pub use cloud_attachments::{
-    CloudAttachmentClient, attach_cloud_uploader, is_text_previewable, resolve_allowed_image_mime,
-    resolve_file_mime_type,
+    CloudAttachmentClient, attach_cloud_uploader, is_text_previewable, resolve_file_mime_type,
 };
 pub use cloud_auth::{
     CloudAuthEndpoints, DaemonStartAuthPreflight, LogoutOutcome, MACHINE_PAIRING_TOKEN_PREFIX,
@@ -36,10 +37,9 @@ pub use cloud_auth::{
     resolve_cloud_auth_endpoints, validate_cli_token_blocking, write_credentials_v3,
 };
 pub use cloud_bridge::{
-    AuthRevokedHook, CloudSyncBridge, EngineRoomSync, InMemoryCredentialReloader,
-    PrepareManagedUpgradeHook, PreparedManagedUpgrade, ReadDaemonUpdateStatusHook,
-    RecordUpgradePhaseHook, RemoteAutomationControlHook, WorkspaceOnlineHook,
-    current_rust_daemon_platform,
+    AuthRevokedHook, CloudSyncBridge, InMemoryCredentialReloader, PrepareManagedUpgradeHook,
+    PreparedManagedUpgrade, ReadDaemonUpdateStatusHook, RecordUpgradePhaseHook,
+    RemoteAutomationControlHook, WorkspaceOnlineHook, current_rust_daemon_platform,
 };
 pub use cloud_config::{
     CloudCredentials, CloudEnvConfig, CloudSessionConfig, ElectronSessionBootstrap,

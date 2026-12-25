@@ -433,6 +433,7 @@ export interface BotAvatarPickerProps {
   readonly size?: 'small' | 'medium' | 'large';
   readonly layout?: 'column' | 'row';
   readonly defaultVariant?: 'mascot' | 'idle';
+  readonly allowReset?: boolean;
   readonly dataAttrs?: {
     readonly input?: string;
     readonly button?: string;
@@ -450,6 +451,7 @@ export function BotAvatarPicker({
   size = 'medium',
   layout = 'column',
   defaultVariant = 'idle',
+  allowReset = true,
   dataAttrs,
 }: BotAvatarPickerProps) {
   const { t } = useTranslation();
@@ -551,7 +553,7 @@ export function BotAvatarPicker({
           >
             {t('settings.bot.changeAvatar', 'Change avatar')}
           </Button>
-          {avatarUrl ? (
+          {allowReset && avatarUrl ? (
             <Button
               variant="ghost"
               size="small"
@@ -563,7 +565,7 @@ export function BotAvatarPicker({
             </Button>
           ) : null}
         </div>
-      ) : avatarUrl ? (
+      ) : allowReset && avatarUrl ? (
         <button
           type="button"
           onClick={() => onChange(null)}

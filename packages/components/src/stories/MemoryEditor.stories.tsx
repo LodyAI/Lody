@@ -110,6 +110,7 @@ const meta = {
     ],
     onClose: () => {},
     onRefresh: () => {},
+    onSaveRole: () => {},
     save: async () => {},
   },
 } satisfies Meta<typeof MemoryProviderDialog>;

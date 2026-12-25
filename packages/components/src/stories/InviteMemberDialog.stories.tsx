@@ -86,8 +86,12 @@ export const FreeLimitReached: Story = {
   },
 };
 
-export const Sending: Story = {
-  args: { seatPreview: monthlySeatPreview, inviting: true },
+/** Reopened from the failure toast, with the address that did not go through. */
+export const ReopenedAfterFailure: Story = {
+  args: {
+    seatPreview: monthlySeatPreview,
+    initial: { email: 'teammate@example.com', role: 'admin' },
+  },
 };
 
 export const DarkMode: Story = {

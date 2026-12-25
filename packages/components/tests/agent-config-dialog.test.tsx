@@ -7,6 +7,7 @@ import { mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { toastManager } from '../src/lib/toast';
 import { createRoot, type Root } from 'react-dom/client';
 import { createStore, Provider } from 'jotai';
 import {
@@ -281,7 +282,8 @@ describe('AgentConfigDialog', () => {
     onManagedRuntimeSelected?: ComponentProps<typeof AgentConfigDialog>['onManagedRuntimeSelected'],
     onScanPiExtensions?: ComponentProps<typeof AgentConfigDialog>['onScanPiExtensions'],
     onOpenChange = vi.fn(),
-    existingConfigs?: AgentConfigMeta[]
+    existingConfigs?: AgentConfigMeta[],
+    onReopen?: ComponentProps<typeof AgentConfigDialog>['onReopen']
   ) => {
     await act(async () => {
       root?.render(
@@ -294,6 +296,7 @@ describe('AgentConfigDialog', () => {
               machine={machine}
               existingConfigs={existingConfigs}
               onSubmit={onSubmit}
+              onReopen={onReopen}
               onRefreshCapabilities={onRefreshCapabilities}
               {...(typeof binary === 'function' ? { onCheckBinaryStatus: binary } : binary)}
               onManagedRuntimeSelected={onManagedRuntimeSelected}
@@ -617,6 +620,56 @@ describe('AgentConfigDialog', () => {
       expect(saved.map((payload) => [payload.name, payload.edit?.revision])).toEqual([
         ['Stored agent', 3],
         ['Renamed', 4],
+      ]);
+    });
+
+    it('closes on save and reopens with the edits when the machine refuses them', async () => {
+      const save = Promise.withResolvers<number>();
+      const onOpenChange = vi.fn();
+      const reopened: AgentConfigDialogMode[] = [];
+      const show = (
+        mode: AgentConfigDialogMode,
+        onSubmit: ComponentProps<typeof AgentConfigDialog>['onSubmit']
+      ) =>
+        renderDialog(
+          mode,
+          testedMachine(),
+          onSubmit,
+          undefined,
+          undefined,
+          undefined,
+          undefined,
+          onOpenChange,
+          undefined,
+          (next) => {
+            reopened.push(next);
+            return true;
+          }
+        );
+      const nameInput = (value: string) =>
+        Array.from(document.querySelectorAll('input')).find((input) => input.value === value);
+      await show(
+        { kind: 'edit', config: customConfig, edit: { revision: 3, keepEnv: [] } },
+        () => save.promise
+      );
+      await act(async () => setNativeInputValue(nameInput('Stored agent')!, 'Renamed'));
+      const addToast = vi.spyOn(toastManager, 'add');
+      await act(async () => getPrimaryAction('Save').click());
+      expect(onOpenChange).toHaveBeenLastCalledWith(false);
+
+      await act(async () => save.reject(new Error('machine offline')));
+      const failure = addToast.mock.lastCall?.[0];
+      addToast.mockRestore();
+      await act(async () => failure?.actionProps?.onClick?.({} as never));
+      const retried: AgentConfigSubmitPayload[] = [];
+      await show(reopened[0]!, async (payload) => {
+        retried.push(payload);
+      });
+      expect(nameInput('Renamed')).toBeTruthy();
+      expect(document.querySelector('[role="alert"]')).not.toBeNull();
+      await act(async () => getPrimaryAction('Save').click());
+      expect(retried.map((payload) => [payload.id, payload.name, payload.edit?.revision])).toEqual([
+        [customConfig.id, 'Renamed', 3],
       ]);
     });
 

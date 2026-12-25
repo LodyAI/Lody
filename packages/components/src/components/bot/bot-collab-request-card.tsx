@@ -12,6 +12,7 @@ import { useTranslation } from 'react-i18next';
 import coordinatorIdleAvatarUrl from '../../assets/bot-avatar/idle.png';
 import { MarkdownRenderer } from '@/components/ai-gui/markdown-renderer';
 import {
+  resolveBotAvatarUrl,
   useWorkspaceBotById,
   useWorkspaceBotCollabRequest,
   useWorkspaceBotsCatalog,
@@ -133,7 +134,7 @@ export function BotCollabRequestCard({ meta }: BotCollabRequestCardProps) {
   const { t } = useTranslation();
   const currentUserId = useWorkspaceLocalAccountId();
   const { members } = useWorkspaceMembers();
-  const { allBots } = useWorkspaceBotsCatalog();
+  const { allBots, avatarsByBotId } = useWorkspaceBotsCatalog();
   const liveRequest = useWorkspaceBotCollabRequest(meta.toBotId, meta.requestId);
   const targetBot = useWorkspaceBotById(meta.toBotId);
   const { cancelRequest, cancellingId, canCancel: runtimeCanCancel } = useCancelBotCollabRequest();
@@ -162,7 +163,7 @@ export function BotCollabRequestCard({ meta }: BotCollabRequestCardProps) {
 
   const requesterBot =
     isIncoming && senderUserId ? findPrimaryWorkspaceBot(allBots, senderUserId) : null;
-  const avatarUrl = isIncoming ? requesterBot?.avatarUrl : targetBot?.avatarUrl;
+  const avatarUrl = resolveBotAvatarUrl(isIncoming ? requesterBot : targetBot, avatarsByBotId);
 
   const requestKind = resolveBotCollabRequestKind(liveRequest ?? meta);
   const isNotify = requestKind === 'notify';

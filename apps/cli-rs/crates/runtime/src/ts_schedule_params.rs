@@ -3,6 +3,7 @@ use crate::app_service::git_hosts::protocol::normalize_repo_path_segments;
 use crate::app_service::git_hosts::types::normalize_git_host_base_url;
 use lody_app::{UserId, WorkspaceId};
 use lody_ports::backend::GithubRepository;
+use lody_ports::is_sensitive_acp_config_id;
 use lody_ports::{DataPlaneRoom, DataPlaneSyncPort, LocalProjectId};
 use serde_json::{Map, Value, json};
 use std::collections::BTreeSet;
@@ -425,20 +426,6 @@ pub(crate) fn resolve_schedule_mcp_server_ids(
         .into_iter()
         .filter(|id| available.contains(id) && seen.insert(id.clone()))
         .collect()
-}
-
-fn is_sensitive_acp_config_id(id: &str) -> bool {
-    let lower = id.to_ascii_lowercase();
-    lower.contains("api_key")
-        || lower.contains("api-key")
-        || lower.contains("apikey")
-        || lower.contains("auth")
-        || lower.contains("bearer")
-        || lower.contains("credential")
-        || lower.contains("password")
-        || lower.contains("passwd")
-        || lower.contains("secret")
-        || lower.contains("token")
 }
 
 fn is_fast_mode_config_id(id: &str) -> bool {

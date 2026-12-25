@@ -1,3 +1,4 @@
+import { runConfirmedAction } from '@/lib/run-confirmed-action';
 import { useMachineFlockRows } from '@/hooks/use-machine-flock-rows';
 import { useAgentManagementReason } from '@/hooks/use-agent-management-reason';
 import { machineAgentErrorMessage, type MachineAgentEdit } from '@/lib/machine-agent-control';
@@ -1332,9 +1333,26 @@ export type AgentConfigSubmitPayload = {
 };
 
 export type AgentConfigDialogMode =
-  | { kind: 'create'; initialForm?: Partial<AgentConfigFormData> }
+  | { kind: 'create'; initialForm?: Partial<AgentConfigFormData>; draft?: AgentConfigDraft }
   /** `edit` comes with a `config` read from its machine, whose `env` lacks the stored secrets. */
-  | { kind: 'edit'; config: AgentConfigMeta; edit?: MachineAgentEdit };
+  | { kind: 'edit'; config: AgentConfigMeta; edit?: MachineAgentEdit; draft?: AgentConfigDraft };
+
+type PermissionDefaultChoice = { source: PermissionDefaultSource; value: string | null };
+
+/** The form as the user left it, to reopen after a save that failed. */
+export type AgentConfigDraft = {
+  configId: AgentConfigId;
+  profileId: string;
+  formData: AgentConfigFormData;
+  keepEnv: readonly string[];
+  revision: number | null;
+  accountMode: BuiltinAccountModeSelection | null;
+  permissionDefaultChoice?: PermissionDefaultChoice;
+  editingStoredDeepSeekEndpoint: boolean;
+  piExtensionsEdited: boolean;
+  testedCustomKey: string | null;
+  error?: string;
+};
 
 type RefreshArgs = {
   machineId: MachineId;
@@ -1355,6 +1373,11 @@ export type AgentConfigDialogProps = BinaryActions & {
   existingConfigs?: readonly AgentConfigMeta[];
   /** Resolves to the new revision when the machine owns its Agents. */
   onSubmit: (payload: AgentConfigSubmitPayload) => Promise<number | undefined | void>;
+  /**
+   * Saving closes the dialog at once. A failure offers the form again through this,
+   * opened with `mode`; it returns `false` when another form is on screen.
+   */
+  onReopen?: (mode: AgentConfigDialogMode) => boolean;
   onRefreshCapabilities: (args: RefreshArgs) => Promise<MachineAcpCapabilitiesRefreshResponse>;
   onScanPiExtensions?: (args: {
     machineId: MachineId;
@@ -1732,6 +1755,7 @@ function SupportedAgentConfigDialog(props: AgentConfigDialogProps) {
     machine,
     existingConfigs,
     onSubmit,
+    onReopen,
     onRefreshCapabilities,
     onScanPiExtensions,
     onCheckBinaryStatus,
@@ -1755,7 +1779,7 @@ function SupportedAgentConfigDialog(props: AgentConfigDialogProps) {
     platform?.capabilities.has('cloudAccount') && isCloudWakingForConfig && open
   );
   const [accountsRefreshVersion, setAccountsRefreshVersion] = useState(0);
-  const draftConfigIdRef = useRef<AgentConfigId | null>(null);
+  const draftConfigIdRef = useRef<AgentConfigId | null>(mode.draft?.configId ?? null);
   const agentConfigId =
     mode.kind === 'edit'
       ? mode.config.id
@@ -1783,6 +1807,7 @@ function SupportedAgentConfigDialog(props: AgentConfigDialogProps) {
   const waitingForBuiltinSetup = testingBuiltinSetup && !publishedSetupConfig;
 
   const initialForm = useMemo<AgentConfigFormData>(() => {
+    if (mode.draft) return mode.draft.formData;
     if (mode.kind === 'edit') {
       return hydrateDeepSeekEndpointForm({
         name: mode.config.name,
@@ -1806,15 +1831,19 @@ function SupportedAgentConfigDialog(props: AgentConfigDialogProps) {
   const [formData, setFormData] = useState<AgentConfigFormData>(initialForm);
   const initialKeepEnv = useMemo(
     () =>
-      (mode.kind === 'edit' ? (mode.edit?.keepEnv ?? []) : []).filter(
+      (mode.draft?.keepEnv ?? (mode.kind === 'edit' ? (mode.edit?.keepEnv ?? []) : [])).filter(
         (name) => name !== LEGACY_DSH_MODELS_ENV
       ),
     [mode]
   );
   const [keepEnv, setKeepEnv] = useState<readonly string[]>(initialKeepEnv);
-  const initialRevision = mode.kind === 'edit' ? (mode.edit?.revision ?? null) : null;
+  const initialRevision = mode.draft
+    ? mode.draft.revision
+    : mode.kind === 'edit'
+      ? (mode.edit?.revision ?? null)
+      : null;
   const revisionRef = useRef<number | null>(initialRevision);
-  const draftProfileIdRef = useRef(uuidv4());
+  const draftProfileIdRef = useRef(mode.draft?.profileId ?? uuidv4());
   const [explicitAccountMode, setExplicitAccountMode] =
     useState<BuiltinAccountModeSelection | null>(null);
   const supportsCodexProfiles = machineSupportsProtocolCapability(machine, 'codexAuthProfiles');
@@ -1883,7 +1912,6 @@ function SupportedAgentConfigDialog(props: AgentConfigDialogProps) {
     hasIsolatedAccount,
     formData.runtimeOverrides
   );
-  const [submitting, setSubmitting] = useState(false);
   const [saveError, setSaveError] = useState<{ detail?: string } | null>(null);
   const [probing, setProbing] = useState(false);
   const [modelProgress, setModelProgress] = useState<AcpModelOptionsRefreshProgress | null>(null);
@@ -1920,30 +1948,47 @@ function SupportedAgentConfigDialog(props: AgentConfigDialogProps) {
 
   const [editingStoredDeepSeekEndpoint, setEditingStoredDeepSeekEndpoint] = useState(false);
 
+  // Undefined until the person changes the default permission here, so an
+  // untouched dialog never rewrites session defaults saved elsewhere.
+  const [permissionDefaultChoice, setPermissionDefaultChoice] = useState<
+    PermissionDefaultChoice | undefined
+  >(undefined);
+  // A save can outlive the form it came from; only that form takes its result.
+  const formSessionRef = useRef(0);
+
   useEffect(() => {
     if (open) {
+      formSessionRef.current += 1;
+      const { draft } = mode;
+      if (draft) {
+        draftConfigIdRef.current = draft.configId;
+        draftProfileIdRef.current = draft.profileId;
+      }
       setTestingBuiltinSetup(false);
-      setSaveError(null);
+      setSaveError(draft ? { detail: draft.error } : null);
       setFormData(initialForm);
       setKeepEnv(initialKeepEnv);
-      setEditingStoredDeepSeekEndpoint(false);
+      setEditingStoredDeepSeekEndpoint(draft?.editingStoredDeepSeekEndpoint ?? false);
+      setPermissionDefaultChoice(draft?.permissionDefaultChoice);
       revisionRef.current = initialRevision;
-      setExplicitAccountMode(null);
+      setExplicitAccountMode(draft?.accountMode ?? null);
       setManuallyTested(false);
       setAuthRequired(false);
       setProbeError(null);
       setProbeTick(0);
-      setPiExtensionsEdited(false);
+      setPiExtensionsEdited(draft?.piExtensionsEdited ?? false);
       setBuiltinVerificationRevision((revision) => revision + 1);
       setVerifiedBuiltinContext(null);
       setPendingSubmitBuiltinContext(null);
       setQuery('');
-      setMobileView(mode.kind === 'edit' ? 'form' : 'picker');
-      titleDefaultsAppliedRef.current = false;
+      setMobileView(mode.kind === 'edit' || draft ? 'form' : 'picker');
+      titleDefaultsAppliedRef.current = draft !== undefined;
       // For an existing custom config whose cached capabilities still match the
       // saved command, pre-seed the tested key so a minor edit (e.g. the name)
       // doesn't force a re-test. Any other case starts un-tested.
-      setTestedCustomKey(resolveInitialTestedCustomKey(mode, machineRef.current));
+      setTestedCustomKey(
+        draft ? draft.testedCustomKey : resolveInitialTestedCustomKey(mode, machineRef.current)
+      );
     }
   }, [open, initialForm, initialKeepEnv, initialRevision, mode, machine.id]);
 
@@ -2127,11 +2172,6 @@ function SupportedAgentConfigDialog(props: AgentConfigDialogProps) {
   const deepSeekCustomBaseUrlConfiguredRef = useRef(
     isDeepSeekBuiltinForm(initialForm) && getDeepSeekEndpointMode(initialForm) === 'custom'
   );
-  // Undefined until the person changes the default permission here, so an
-  // untouched dialog never rewrites session defaults saved elsewhere.
-  const [permissionDefaultChoice, setPermissionDefaultChoice] = useState<
-    { source: PermissionDefaultSource; value: string | null } | undefined
-  >(undefined);
   const buildSubmitPayload = useCallback((): AgentConfigSubmitPayload => {
     let env = { ...formData.env };
     if (activePreset) {
@@ -2196,10 +2236,14 @@ function SupportedAgentConfigDialog(props: AgentConfigDialogProps) {
   ]);
   const persistConfigBeforeMachineLaunch = useCallback(async (): Promise<void> => {
     const payload = buildSubmitPayload();
+    const formSession = formSessionRef.current;
     const payloadKey = JSON.stringify({ ...payload, edit: payload.edit.keepEnv });
     if (lastPersistedPayloadKeyRef.current === payloadKey) return;
-    revisionRef.current = (await onSubmit(payload)) ?? revisionRef.current;
-    lastPersistedPayloadKeyRef.current = payloadKey;
+    const revision = await onSubmit(payload);
+    if (formSession === formSessionRef.current) {
+      revisionRef.current = revision ?? revisionRef.current;
+      lastPersistedPayloadKeyRef.current = payloadKey;
+    }
     if (isDeepSeekBuiltinForm(formData)) {
       const submittedBaseUrl = payload.env[DEEPSEEK_HARNESS_BASE_URL_ENV];
       const configured =
@@ -2845,22 +2889,60 @@ function SupportedAgentConfigDialog(props: AgentConfigDialogProps) {
     return null;
   })();
 
-  const persistConfig = useCallback(async () => {
-    try {
-      setSubmitting(true);
-      setSaveError(null);
-      await persistConfigBeforeMachineLaunch();
-      onOpenChange(false);
-    } catch (error) {
-      console.error('Failed to save agent config:', error);
-      setSaveError({ detail: machineAgentErrorMessage(error, t) });
-    } finally {
-      setSubmitting(false);
-    }
-  }, [onOpenChange, persistConfigBeforeMachineLaunch, t]);
+  const persistConfig = useCallback(() => {
+    const failureTitle =
+      mode.kind === 'create'
+        ? t('agents.createConfigError', 'Failed to create configuration')
+        : t('agents.updateConfigError', 'Failed to update configuration');
+    const draft: AgentConfigDraft = {
+      configId: agentConfigId,
+      profileId: draftProfileIdRef.current,
+      formData,
+      keepEnv,
+      revision: revisionRef.current,
+      accountMode: explicitAccountMode,
+      permissionDefaultChoice,
+      editingStoredDeepSeekEndpoint,
+      piExtensionsEdited,
+      testedCustomKey,
+    };
+    onOpenChange(false);
+    void runConfirmedAction(
+      t,
+      async () => {
+        try {
+          await persistConfigBeforeMachineLaunch();
+        } catch (error) {
+          console.error('Failed to save agent config:', error);
+          throw new Error(machineAgentErrorMessage(error, t) ?? t('common.tryAgain'));
+        }
+      },
+      {
+        pendingTitle: t('common.saving'),
+        failureTitle,
+        ...(onReopen
+          ? { reopen: (error: string) => onReopen({ ...mode, draft: { ...draft, error } }) }
+          : {}),
+      }
+    );
+  }, [
+    agentConfigId,
+    editingStoredDeepSeekEndpoint,
+    explicitAccountMode,
+    formData,
+    keepEnv,
+    mode,
+    onOpenChange,
+    onReopen,
+    permissionDefaultChoice,
+    persistConfigBeforeMachineLaunch,
+    piExtensionsEdited,
+    t,
+    testedCustomKey,
+  ]);
 
-  const submit = async () => {
-    if (disableReason || accountMode.unsupportedProfile || submitting || waitingForBuiltinSetup) {
+  const submit = () => {
+    if (disableReason || accountMode.unsupportedProfile || waitingForBuiltinSetup) {
       return;
     }
     if (requiresBuiltinVerification && !backgroundBuiltinSetup && !builtinVerified) {
@@ -2872,19 +2954,19 @@ function SupportedAgentConfigDialog(props: AgentConfigDialogProps) {
       setProbeTick((tick) => tick + 1);
       return;
     }
-    await persistConfig();
+    persistConfig();
   };
 
   useEffect(() => {
     if (!requiresBuiltinVerification || backgroundBuiltinSetup) return;
     if (pendingSubmitBuiltinContext !== builtinVerificationContext) return;
-    if (!builtinVerified || probing || authRequired || submitting) return;
+    if (!builtinVerified || probing || authRequired) return;
     if (disableReason) {
       setPendingSubmitBuiltinContext(null);
       return;
     }
     setPendingSubmitBuiltinContext(null);
-    void persistConfig();
+    persistConfig();
   }, [
     authRequired,
     backgroundBuiltinSetup,
@@ -2895,7 +2977,6 @@ function SupportedAgentConfigDialog(props: AgentConfigDialogProps) {
     persistConfig,
     probing,
     requiresBuiltinVerification,
-    submitting,
   ]);
 
   const selectedOption = useMemo<AgentTypeOption | undefined>(() => {
@@ -3093,11 +3174,11 @@ function SupportedAgentConfigDialog(props: AgentConfigDialogProps) {
                 probeError={probeError}
                 ready={capabilitiesReady && !builtinNeedsCredentialCheck && !authRequired}
                 showIdleAction={!isCustom}
-                disabled={isQueuedBuiltin && (!!disableReason || submitting)}
+                disabled={isQueuedBuiltin && !!disableReason}
                 onRetry={() => {
                   setProbeError(null);
                   if (isQueuedBuiltin && backgroundBuiltinSetup) {
-                    if (disableReason || submitting) return;
+                    if (disableReason) return;
                     setTestingBuiltinSetup(true);
                     void persistConfigBeforeMachineLaunch().catch((error) => {
                       setTestingBuiltinSetup(false);
@@ -3962,12 +4043,7 @@ function SupportedAgentConfigDialog(props: AgentConfigDialogProps) {
               {t('settings.agent.dialog.registryNote', 'Experimental — uses ACP Providers.')}
             </span>
           )}
-          <Button
-            variant="secondary"
-            size="small"
-            onClick={() => onOpenChange(false)}
-            disabled={submitting}
-          >
+          <Button variant="secondary" size="small" onClick={() => onOpenChange(false)}>
             {t('common.cancel', 'Cancel')}
           </Button>
           <Tooltip.Root>
@@ -3976,7 +4052,7 @@ function SupportedAgentConfigDialog(props: AgentConfigDialogProps) {
                 <span {...stylex.props(styles.footerAction)}>
                   <Button
                     size="small"
-                    onClick={() => void submit()}
+                    onClick={submit}
                     disabled={
                       accountMode.unsupportedProfile ||
                       (codexAuth !== undefined &&
@@ -3984,13 +4060,11 @@ function SupportedAgentConfigDialog(props: AgentConfigDialogProps) {
                       (accountProfile !== undefined &&
                         !AgentAccountProfileSchema.safeParse(accountProfile).success) ||
                       !!disableReason ||
-                      submitting ||
                       waitingForBuiltinSetup ||
                       (builtinVerificationPending && !probeError)
                     }
                   >
-                    {(submitting ||
-                      (builtinVerificationPending && !authRequired && !probeError)) && (
+                    {builtinVerificationPending && !authRequired && !probeError && (
                       <Spinner size="small" />
                     )}
                     {mode.kind === 'edit' || publishedSetupConfig

@@ -145,7 +145,7 @@ fn active_workspace_candidates(
     {
         for view in workspaces {
             let id = view.workspace_id.0;
-            let is_local = id == "local" || id.starts_with("lw_");
+            let is_local = lody_ports::names_local_workspace(&id);
             active.insert(
                 id.clone(),
                 WorkspaceCandidate {
@@ -177,7 +177,7 @@ fn active_workspace_candidates(
                 .filter(|s| !s.is_empty())
                 .map(ToOwned::to_owned);
             let is_local =
-                id == "local" || id.starts_with("lw_") || slug.as_deref() == Some("local");
+                lody_ports::names_local_workspace(id) || slug.as_deref() == Some("local");
             let mode = row["contentMode"].as_str();
             let cached_plaintext = (mode == Some("plaintext") || (is_local && mode.is_none()))
                 && row["genesisHash"]

@@ -1,6 +1,7 @@
 use crate::loro_session_lifecycle::dp_read_session_meta_entry;
 use crate::loro_session_runner::LoroSessionRunner;
 use crate::session_history_sink::active_turn_id;
+use crate::text::non_empty_str;
 use lody_ports::{DataPlaneSyncPort, PtyPort, SessionId, WorkspaceId};
 use serde_json::Value;
 use std::collections::{BTreeMap, BTreeSet};
@@ -364,16 +365,10 @@ async fn collect_owned_descendant_session_ids(
     root_session_id: String,
 ) -> Vec<String> {
     tokio::task::spawn_blocking(move || {
-        let sessions = match dp.scan_machine_session_lifecycle(&workspace_id, &machine_id) {
-            Ok(Some(scan)) => scan.active,
-            Ok(None) => match dp.list_machine_sessions_needing_dispatch(&workspace_id, &machine_id)
-            {
-                Ok(list) => list,
-                Err(_) => return Vec::new(),
-            },
-            Err(_) => return Vec::new(),
+        let Ok(scan) = dp.scan_machine_session_lifecycle(&workspace_id, &machine_id) else {
+            return Vec::new();
         };
-        collect_owned_descendant_session_ids_from_slice(&sessions, &machine_id, &root_session_id)
+        collect_owned_descendant_session_ids_from_slice(&scan.active, &machine_id, &root_session_id)
     })
     .await
     .unwrap_or_default()
@@ -405,19 +400,12 @@ async fn is_session_collaboration_stopped(
     .unwrap_or(false)
 }
 
-fn non_empty_str(val: Option<&Value>) -> Option<String> {
-    val.and_then(Value::as_str)
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .map(ToOwned::to_owned)
-}
-
 fn resolve_tree_parent_id(fields: &serde_json::Map<String, Value>) -> Option<String> {
     if let Some(parent) = non_empty_str(fields.get("parentSessionId")) {
-        return Some(parent);
+        return Some(parent.to_owned());
     }
     if let Some(raw_parent_conv) = fields.get("parentConversationId") {
-        return non_empty_str(Some(raw_parent_conv));
+        return non_empty_str(Some(raw_parent_conv)).map(ToOwned::to_owned);
     }
-    non_empty_str(fields.get("openedBySessionId"))
+    non_empty_str(fields.get("openedBySessionId")).map(ToOwned::to_owned)
 }

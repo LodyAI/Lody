@@ -277,13 +277,9 @@ fn is_destination_session_busy(
     {
         return true;
     }
-    let entries = if is_roost {
-        dp.roost_read_raw_entries(workspace_id, &session_id.0)
-            .unwrap_or_default()
-    } else {
-        dp.read_loro_session_history_entries(workspace_id, &session_id.0)
-            .unwrap_or_default()
-    };
+    let entries = dp
+        .read_history_entries(workspace_id, &session_id.0, is_roost)
+        .unwrap_or_default();
     entries.iter().any(|entry| {
         entry.get("role").and_then(Value::as_str) == Some("user")
             && entry.get("id").and_then(Value::as_str) != Some(current_turn_id.0.as_str())
@@ -332,13 +328,9 @@ fn read_session_history_mcp_ids(
     meta: &LoroMetaSessionInfo,
 ) -> Vec<String> {
     let is_roost = meta.history_backend.as_deref() == Some("roost");
-    let entries = if is_roost {
-        dp.roost_read_raw_entries(workspace_id, &meta.session_id)
-            .unwrap_or_default()
-    } else {
-        dp.read_loro_session_history_entries(workspace_id, &meta.session_id)
-            .unwrap_or_default()
-    };
+    let entries = dp
+        .read_history_entries(workspace_id, &meta.session_id, is_roost)
+        .unwrap_or_default();
     let latest_user = entries
         .iter()
         .rev()
@@ -597,11 +589,7 @@ pub(crate) fn has_session_dispatch_evidence_for_backend(
         return Ok(false);
     }
     let is_roost = meta.history_backend.as_deref() == Some("roost");
-    let history = if is_roost {
-        dp.roost_read_raw_entries(workspace_id, &session_id.0)?
-    } else {
-        dp.read_loro_session_history_entries(workspace_id, &session_id.0)?
-    };
+    let history = dp.read_history_entries(workspace_id, &session_id.0, is_roost)?;
     let has_user = history.iter().any(|entry| {
         entry.get("id").and_then(Value::as_str) == Some(turn_id.0.as_str())
             && entry.get("role").and_then(Value::as_str) == Some("user")
@@ -666,11 +654,7 @@ pub(crate) fn is_session_finished_for_backend(
     {
         return Ok(false);
     }
-    let history = if is_roost {
-        dp.roost_read_raw_entries(workspace_id, &session_id.0)?
-    } else {
-        dp.read_loro_session_history_entries(workspace_id, &session_id.0)?
-    };
+    let history = dp.read_history_entries(workspace_id, &session_id.0, is_roost)?;
     let user_finished = history.iter().any(|entry| {
         entry.get("id").and_then(Value::as_str) == Some(turn_id.0.as_str())
             && entry.get("role").and_then(Value::as_str) == Some("user")
@@ -717,18 +701,13 @@ pub(crate) fn is_session_active_for_backend(
 #[cfg(test)]
 mod row56_tests {
     use super::{apply_scheduled_message_to_prepared_turn, is_session_finished_for_backend};
-    use crate::test_support::{
-        NoopAcp, NoopArtifacts, NoopDiff, NoopHistory, NoopInbox, NoopProjects, NoopWorktree,
-    };
-    use crate::{DaemonDependencies, DaemonRuntime, SystemClock, SystemIdGenerator};
+
+    use crate::{DaemonDependencies, DaemonRuntime};
     use lody_app::{MachineId, PortError, PortErrorKind, PortResult, TurnId, WorkspaceId};
     use lody_engine::{LoroEngineHub, RepoEngineClient};
     use lody_ports::{
-        DataPlaneSyncPort, EnginePort, LoroMetaSessionInfo, LoroSessionDocMutation,
-        ManagedArtifactSource, SessionId, SessionMetaSnapshot, SessionRunStatus,
-        StaticMachineIdentity, StorageLeaseMode, UnavailableAutomationSandbox,
-        UnavailableAutomationStore, UnavailablePrPollerStore, UnavailableScheduleLedger,
-        UnavailableScheduleRepo, UserId,
+        DataPlaneSyncPort, EnginePort, LoroMetaSessionInfo, LoroSessionDocMutation, SessionId,
+        SessionMetaSnapshot, SessionRunStatus, UserId,
     };
     use serde_json::json;
     use std::collections::BTreeMap;
@@ -741,32 +720,9 @@ mod row56_tests {
         std::mem::forget(temp);
         DaemonRuntime::with_settling_timeout(
             DaemonDependencies {
-                machine_id: mid.clone(),
-                identity: Arc::new(StaticMachineIdentity(mid.clone())),
                 default_cwd,
-                shell_command: ("/bin/sh".to_string(), Vec::new()),
-                agent_env_builder: Arc::new(|_| BTreeMap::new()),
-                terminal_env_builder: Arc::new(|_| BTreeMap::new()),
-                storage_lease_mode: StorageLeaseMode::OnlineHost,
-                storage_lease: None,
                 engine,
-                history: Arc::new(NoopHistory),
-                inbox: Arc::new(NoopInbox),
-                projects: Arc::new(NoopProjects),
-                schedule_repo: Arc::new(UnavailableScheduleRepo),
-                schedule_ledger: Arc::new(UnavailableScheduleLedger),
-                automation_store: Arc::new(UnavailableAutomationStore),
-                automation_sandbox: Arc::new(UnavailableAutomationSandbox),
-                pr_poller_store: Arc::new(UnavailablePrPollerStore),
-                github_poller: Arc::new(lody_ports::UnavailableGithubPollerClient),
-                diff_store: Arc::new(NoopDiff),
-                artifacts: Arc::new(NoopArtifacts(ManagedArtifactSource::Disabled)),
-                acp: Arc::new(NoopAcp),
-                pty: Arc::new(lody_ports::UnavailablePtyPort),
-                worktree: Arc::new(NoopWorktree),
-                backend: None,
-                clock: Arc::new(SystemClock::new()),
-                ids: Arc::new(SystemIdGenerator::new()),
+                ..crate::test_support::noop_deps(mid.clone())
             },
             Duration::from_millis(50),
         )

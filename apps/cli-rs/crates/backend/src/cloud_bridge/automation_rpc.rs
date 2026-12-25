@@ -349,12 +349,12 @@ impl CloudCoordinator {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::cloud_bridge::{CloudMachineMonitor, CloudSessionRuntime};
+    use crate::cloud_bridge::CloudSessionRuntime;
     use crate::cloud_config::{CloudCredentials, CloudSessionConfig};
     use crate::cloud_link::{SecretString, TokenSnapshot};
     use crate::convex_client::ConvexAsyncClient;
     use crate::loro_streams::StreamsHttpClient;
-    use crate::roost_transport::RoostTransportCoordinator;
+
     use axum::routing::post;
     use axum::{Json, Router, http::StatusCode};
     use lody_core::e2ee::rpc_secret::RpcSecretRecipientV2;
@@ -365,7 +365,7 @@ mod tests {
         VirtualClock,
     };
     use parking_lot::Mutex;
-    use std::collections::BTreeSet;
+
     use std::path::PathBuf;
     use tokio::net::TcpListener;
     use tokio_util::sync::CancellationToken;
@@ -437,24 +437,8 @@ mod tests {
         let convex = Arc::new(ConvexAsyncClient::new(cfg.clone()).unwrap());
         let streams = StreamsHttpClient::new(&cfg.network).unwrap();
         let root_cancel = CancellationToken::new();
-        let roost = Arc::new(
-            RoostTransportCoordinator::new(
-                Arc::clone(&sync),
-                Arc::clone(&clock) as Arc<dyn ClockPort>,
-                notifier.clone(),
-                Arc::new(NoopSink),
-                streams.clone(),
-                &cfg.network,
-                Arc::clone(&convex),
-                "m_1".into(),
-            )
-            .unwrap(),
-        );
-        let (registration_wakeup_tx, _registration_wakeup_rx) = tokio::sync::watch::channel(0_u64);
-        let (catalog_wakeup_tx, _catalog_wakeup_rx) = tokio::sync::watch::channel(0_u64);
-        let (link_ready_tx, _link_ready_rx) = tokio::sync::watch::channel(0_u64);
-        let coord = Arc::new(CloudCoordinator {
-            ctx: RemoteSyncContext {
+        let coord = Arc::new(CloudCoordinator::new(
+            RemoteSyncContext {
                 host_type: lody_ports::MachineHostType::User,
                 session_control: None,
                 on_workspace_access_revoked: None,
@@ -479,7 +463,7 @@ mod tests {
                 clock: Arc::clone(&clock) as Arc<dyn ClockPort>,
                 ids: Arc::new(SequentialIdGenerator::new(1)),
             },
-            session: CloudSessionRuntime::new(
+            CloudSessionRuntime::new(
                 convex,
                 cfg,
                 None,
@@ -487,41 +471,9 @@ mod tests {
                 PathBuf::from("/nonexistent-automation-rpc-test"),
             ),
             streams,
-            roost,
-            monitor: CloudMachineMonitor::new(
-                "m_1".into(),
-                None,
-                Arc::clone(&clock) as Arc<dyn ClockPort>,
-                StreamsHttpClient::new(&BackendNetworkPolicy::default()).unwrap(),
-            ),
-            presence_instance_id: "inst_1".into(),
-            root_cancel: root_cancel.clone(),
-            auth_revoked: Arc::new(std::sync::atomic::AtomicBool::new(false)),
-            e2ee_provider: Arc::new(parking_lot::RwLock::new(None)),
-            cloud_user_id: Mutex::new("u_owner".into()),
-            workspace_links: Mutex::new(BTreeMap::new()),
-            sync_machines: Mutex::new(BTreeMap::new()),
-            rooms: Mutex::new(BTreeMap::new()),
-            synced_schedules: Mutex::new(BTreeSet::new()),
-            room_sync_generations: Mutex::new(BTreeMap::new()),
-            synced_remote_flocks: Mutex::new(BTreeSet::new()),
-            session_watchers: Mutex::new(BTreeMap::new()),
-            pending_offline_rooms: Mutex::new(BTreeMap::new()),
-            retained_observers: Mutex::new(BTreeMap::new()),
-            bootstrap_inflight: Mutex::new(BTreeSet::new()),
-            known_cloud_workspaces: Mutex::new(BTreeMap::new()),
-            e2ee_workspace_roles: Arc::new(parking_lot::RwLock::new(BTreeMap::new())),
-            active_session_presence: Mutex::new(BTreeMap::new()),
-            on_working_presence_heartbeat: Arc::new(parking_lot::RwLock::new(None)),
-            presence_states: Mutex::new(BTreeMap::new()),
-            registration: crate::cloud_bridge::registration::CloudRegistrationTracker::default(),
-            registration_wakeup_tx,
-            _registration_wakeup_rx,
-            catalog_wakeup_tx,
-            _catalog_wakeup_rx,
-            link_ready_tx,
-            _link_ready_rx,
-        });
+            Arc::new(crate::fake_rooms::FakeRooms::default()),
+            root_cancel.clone(),
+        ));
         let link = WorkspaceCloudLink::new(
             "ws_1",
             TokenSnapshot {
@@ -532,6 +484,8 @@ mod tests {
             },
             Arc::clone(&clock) as Arc<dyn ClockPort>,
             &root_cancel,
+            &crate::fake_rooms::FakeRooms::default(),
+            crate::cloud_link::no_refresher(),
         );
         (coord, link)
     }

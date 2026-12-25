@@ -1311,6 +1311,7 @@ mod tests {
 
     #[tokio::test]
     async fn offline_owner_local_workspace_and_encrypted_workspace_rules() {
+        use crate::test_support::StaticBackend;
         use lody_ports::{
             BackendNetworkPolicy, BackendPort, BackendProfile, CapabilitySet, ControlPlanePort,
             MachineAccessCheck, MachineAccessDecision, MachineId, PortError, PortErrorKind,
@@ -1369,20 +1370,6 @@ mod tests {
             }
         }
 
-        struct OfflineBackend {
-            profile: BackendProfile,
-            cp: OfflineControlPlane,
-        }
-
-        impl BackendPort for OfflineBackend {
-            fn profile(&self) -> &BackendProfile {
-                &self.profile
-            }
-            fn control_plane(&self) -> &dyn ControlPlanePort {
-                &self.cp
-            }
-        }
-
         struct EmptyDataPlane;
         impl DataPlaneSyncPort for EmptyDataPlane {
             fn export_room_delta(
@@ -1408,7 +1395,7 @@ mod tests {
 
         let auth_calls = Arc::new(AtomicUsize::new(0));
         let profile_calls = Arc::new(AtomicUsize::new(0));
-        let backend: Arc<dyn BackendPort> = Arc::new(OfflineBackend {
+        let backend: Arc<dyn BackendPort> = Arc::new(StaticBackend {
             profile: BackendProfile {
                 profile_id: lody_ports::ProfileId("test".to_string()),
                 server_origin: "http://127.0.0.1:1".to_string(),
@@ -1428,11 +1415,11 @@ mod tests {
                 },
                 network: BackendNetworkPolicy::default(),
             },
-            cp: OfflineControlPlane {
+            control: Arc::new(OfflineControlPlane {
                 cached_owner: Some(UserId("user_owner".to_string())),
                 auth_calls: Arc::clone(&auth_calls),
                 profile_calls: Arc::clone(&profile_calls),
-            },
+            }),
         });
         let clock: Arc<dyn ClockPort> = Arc::new(VirtualClock::new(1_000));
         let cache = GitIdentityCache::default();

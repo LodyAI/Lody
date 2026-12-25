@@ -224,7 +224,7 @@ async fn interrupt_starts_followup_even_if_remote_agent_never_confirms_end() {
         &remote,
         &Arc::new(InMemoryOperationInbox::default()),
         &Arc::new(AtomicUsize::new(0)),
-        Some(Arc::new(RemoteTestBackend::new(authorized()))),
+        Some(Arc::new(remote_test_backend(authorized()))),
         Arc::new(VirtualClock::new(1_770_000_000_000)),
     );
     let mut events = prompts.subscribe();

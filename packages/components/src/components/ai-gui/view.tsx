@@ -225,6 +225,7 @@ import {
   Wrench,
 } from 'lucide-react';
 import { Spinner } from '@/ui/spinner';
+import { ScrollToLatestButton } from '../shared/scroll-to-latest-button';
 import { MarkdownRenderer } from './markdown-renderer';
 import { CarbonInProgress } from '@/components/icons/carbon-in-progress';
 import { getGoalStatusPresentation } from '@/lib/session-goal-status';
@@ -571,38 +572,6 @@ const viewStyles = stylex.create({
       },
     },
   },
-  scrollLatest: {
-    pointerEvents: 'auto',
-    borderRadius: '9999px',
-    borderWidth: 0.5,
-    borderStyle: 'solid',
-    borderColor: 'hsl(var(--border) / 1)',
-    backgroundColor: {
-      default: 'var(--color-white)',
-      '@media (hover: hover)': { default: null, ':hover': themeColors.secondary },
-    },
-    color: 'hsl(var(--foreground) / 1)',
-    boxShadow: '0 0.5px 1px 1px rgba(0, 0, 0, 0.04)',
-    transitionProperty: {
-      default: 'background-color, border-color, color, transform',
-      '@media (prefers-reduced-motion: reduce)': 'background-color, border-color, color',
-    },
-    transitionDuration: duration.fast,
-    transitionTimingFunction: ease.standard,
-    transform: {
-      default: null,
-      ':active': 'scale(0.96)',
-      '@media (prefers-reduced-motion: reduce)': 'none',
-    },
-  },
-  scrollLatestDark: {
-    backgroundColor: {
-      default: themeColors.secondary,
-      '@media (hover: hover)': { default: null, ':hover': themeColors.hover },
-    },
-    color: 'hsl(var(--secondary-foreground) / 1)',
-    boxShadow: 'none',
-  },
   profilePopup: { overflow: 'hidden' },
   terminalFailed: {
     borderColor: 'color-mix(in oklab, hsl(var(--destructive) / 1) 30%, transparent)',
@@ -892,7 +861,6 @@ const viewStyles = stylex.create({
   mtHalf: { marginTop: themeSpace[0.5] },
   breakWords: { overflowWrap: 'break-word' },
   roundedMd: { borderRadius: themeRadius.md },
-  resendSpinner: { width: 14, height: 14 },
   spinnerSm: {
     height: themeSpace[3],
     width: themeSpace[3],
@@ -3578,32 +3546,13 @@ function ScrollToLatestFab({
             visible && shown ? viewStyles.scrollToLatestVisible : viewStyles.scrollToLatestHidden
           )}
         >
-          <Button
-            variant="secondary"
-            icon
-            data-scroll-to-latest={visible ? '' : undefined}
-            xstyle={[
-              stylex.defaultMarker(),
-              viewStyles.scrollLatest,
-              isDark && viewStyles.scrollLatestDark,
-            ]}
+          <ScrollToLatestButton
+            visible={visible}
+            isDark={isDark}
+            working={working}
+            ariaLabel={ariaLabel}
             onClick={onClick}
-            aria-label={ariaLabel}
-          >
-            {working ? (
-              <Spinner
-                {...stylex.props(scrollToLatestStyles.icon, scrollToLatestStyles.workingSpinner)}
-                aria-hidden="true"
-              />
-            ) : null}
-            <ArrowDown
-              {...stylex.props(
-                scrollToLatestStyles.icon,
-                working && scrollToLatestStyles.workingArrow
-              )}
-              aria-hidden="true"
-            />
-          </Button>
+          />
         </div>
       </ConversationColumn>
     </div>
@@ -3615,24 +3564,6 @@ const INITIAL_SCROLLER_STATE: ConversationScrollerState = {
   revealed: false,
   isSticky: true,
 };
-
-const scrollToLatestStyles = stylex.create({
-  icon: { width: space[4], height: space[4] },
-  workingSpinner: {
-    display: {
-      default: 'inline-flex',
-      [stylex.when.ancestor(':where([data-scroll-to-latest]):hover')]: 'none',
-      [stylex.when.ancestor(':where([data-scroll-to-latest]):focus-visible')]: 'none',
-    },
-  },
-  workingArrow: {
-    display: {
-      default: 'none',
-      [stylex.when.ancestor(':where([data-scroll-to-latest]):hover')]: 'block',
-      [stylex.when.ancestor(':where([data-scroll-to-latest]):focus-visible')]: 'block',
-    },
-  },
-});
 
 /**
  * The conversation: a virtualized list of keyed rows, rendered and scrolled by
@@ -3895,8 +3826,21 @@ export const SessionChatStreamView = forwardRef<
           : EMPTY_STRING_SET,
       [queuedBehindActiveTurnKey]
     );
+    const isScrollToLatestWorking = Boolean(agentActivityLabel && agentActivityShimmer);
+    const preferFollowOnUnread =
+      liveTurnActivity === 'working' ||
+      (liveTurnActivity !== 'awaitingUser' && isScrollToLatestWorking);
     const entryAnchor = useMemo<EntryAnchorRequest | null>(() => {
       if (!unreadEntry?.active || unreadEntry.token <= 0) return null;
+      if (preferFollowOnUnread) {
+        return {
+          token: unreadEntry.token,
+          rowKey: null,
+          synced: unreadEntry.synced,
+          mode: 'follow',
+          preserveReadIntent: true,
+        };
+      }
       let rowKey: string | null = null;
       for (let i = virtualRows.length - 1; i >= 0; i -= 1) {
         const row = virtualRows[i]!;
@@ -3924,7 +3868,7 @@ export const SessionChatStreamView = forwardRef<
         rowKey,
         synced: unreadEntry.synced,
       };
-    }, [queuedBehindActiveTurnIds, unreadEntry, virtualRows]);
+    }, [preferFollowOnUnread, queuedBehindActiveTurnIds, unreadEntry, virtualRows]);
     const lastLiveAnchorRowIndex = useMemo(() => {
       let index = virtualRows.length - 1;
       while (index >= 0 && isTrailingAwaitingUserRow(virtualRows[index])) {
@@ -3991,7 +3935,6 @@ export const SessionChatStreamView = forwardRef<
     const shouldShowAgentActivityRow =
       shouldShowAgentActivity && liveGroupHeaderRowKey === null && liveStatusRowKey === null;
     const hasActivityRow = Boolean(shouldShowAgentActivityRow && agentActivityLabel);
-    const isScrollToLatestWorking = Boolean(agentActivityLabel && agentActivityShimmer);
     const leadingRowCount = leadingContent == null ? 0 : 1;
 
     /**
@@ -5307,7 +5250,14 @@ export const SessionChatStreamView = forwardRef<
                       visible={showScrollToLatest && !isSticky && canShowScrollToLatest}
                       isDark={resolvedTheme === 'dark'}
                       working={isScrollToLatestWorking}
-                      ariaLabel={t('sessions.scrollToLatest')}
+                      ariaLabel={
+                        isScrollToLatestWorking
+                          ? t(
+                              'sessions.scrollToLatestWorking',
+                              'Scroll to latest message (working)'
+                            )
+                          : t('sessions.scrollToLatest')
+                      }
                       onClick={scrollToBottom}
                     />
                     <ImagePreviewDialog
@@ -7195,6 +7145,7 @@ const UserMessageRowView = ({
     if (inputBlocks.length === 0) {
       return;
     }
+    setResendDialogOpen(false);
     setIsResending(true);
     try {
       const accepted = await onResendUndelivered(message.id, inputBlocks);
@@ -7210,7 +7161,6 @@ const UserMessageRowView = ({
       toast.error(t('sessions.resendUndelivered.failed', 'Failed to resend the message'));
     } finally {
       setIsResending(false);
-      setResendDialogOpen(false);
     }
   }, [isResending, message, onResendUndelivered, sessionId, t]);
 
@@ -7218,11 +7168,13 @@ const UserMessageRowView = ({
     async (submission: UserMessageEditSubmission) => {
       if (!onEdit || isSavingEdit || !submission.text.trim()) return;
       setIsSavingEdit(true);
+      setIsEditing(false);
+      let saved = false;
       try {
-        if (await onEdit(message, submission)) {
-          setIsEditing(false);
-        }
+        saved = await onEdit(message, submission);
       } finally {
+        // A refused edit returns with what the user typed.
+        if (!saved) setIsEditing(true);
         setIsSavingEdit(false);
       }
     },
@@ -7685,13 +7637,8 @@ const ResendUndeliveredDialog = ({
             </AlertDialog.Description>
           </AlertDialog.Header>
           <AlertDialog.Footer>
-            <AlertDialog.Cancel disabled={isResending}>
-              {t('common.cancel', 'Cancel')}
-            </AlertDialog.Cancel>
+            <AlertDialog.Cancel>{t('common.cancel', 'Cancel')}</AlertDialog.Cancel>
             <AlertDialog.Action disabled={isResending} onClick={onConfirm}>
-              {isResending ? (
-                <Spinner {...stylex.props(viewStyles.resendSpinner)} strokeWidth={2} />
-              ) : null}
               {t('sessions.resendUndelivered.continue', 'Continue')}
             </AlertDialog.Action>
           </AlertDialog.Footer>
@@ -7720,13 +7667,8 @@ const ResendUndeliveredDialog = ({
           </AlertDialog.Description>
         </AlertDialog.Header>
         <AlertDialog.Footer>
-          <AlertDialog.Cancel disabled={isResending}>
-            {t('common.cancel', 'Cancel')}
-          </AlertDialog.Cancel>
+          <AlertDialog.Cancel>{t('common.cancel', 'Cancel')}</AlertDialog.Cancel>
           <AlertDialog.Action disabled={isResending} onClick={onConfirm}>
-            {isResending ? (
-              <Spinner {...stylex.props(viewStyles.iconSmPlain)} strokeWidth={2} />
-            ) : null}
             {t('sessions.resendUndelivered.action', 'Resend message')}
           </AlertDialog.Action>
         </AlertDialog.Footer>

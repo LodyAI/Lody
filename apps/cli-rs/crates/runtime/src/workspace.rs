@@ -1,12 +1,10 @@
 use crate::DaemonRuntime;
 use crate::actor::SessionHandle;
 use crate::automation_runner::{ManagedRunRegistry, tick_workspace_automations};
+use crate::cloud_mounts::{is_cloud_workspace_removed, spawn_detach_cloud_workspace};
 use crate::delivery_runner::advance_workspace_delivery;
 use crate::loro_session_runner::OfferAuthority;
 use crate::pr_poller_runner::PrPollBgRunner;
-use crate::remote_sync_runner::{
-    RemoteSyncWakeReason, WorkspaceRemoteSyncState, tick_workspace_remote_sync_at,
-};
 use crate::schedule_runner::tick_workspace_schedules;
 use crate::session_chat_data_plane::SessionStorageKind;
 use crate::task_scope::{TaskScope, TaskSpawner};
@@ -85,7 +83,6 @@ impl SessionRegistry {
 
 /// Workspace-scoped background supervisor and sync coordination state.
 pub struct RemoteSyncState {
-    pub sync: Arc<Mutex<WorkspaceRemoteSyncState>>,
     pub supervisor_wake: Arc<Notify>,
     pub supervisor_abort: Option<AbortHandle>,
     pub managed_runs: Arc<ManagedRunRegistry>,
@@ -97,7 +94,6 @@ pub struct RemoteSyncState {
 impl Default for RemoteSyncState {
     fn default() -> Self {
         Self {
-            sync: Arc::new(Mutex::new(WorkspaceRemoteSyncState::default())),
             supervisor_wake: Arc::new(Notify::new()),
             supervisor_abort: None,
             managed_runs: Arc::new(ManagedRunRegistry::default()),
@@ -149,7 +145,6 @@ pub struct SupervisorResources {
     pub managed_runs: Arc<ManagedRunRegistry>,
     pub active_automation_checks: Arc<Mutex<HashSet<String>>>,
     pub automation_dispatch_lock: Arc<tokio::sync::Mutex<()>>,
-    pub sync: Arc<Mutex<WorkspaceRemoteSyncState>>,
 }
 
 /// Explicit per-workspace lifecycle mount owning its [`TaskScope`] and session registry.
@@ -210,13 +205,6 @@ impl WorkspaceMount {
         }
     }
 
-    pub fn remote_sync_state(&self) -> Option<&Arc<Mutex<WorkspaceRemoteSyncState>>> {
-        match &self.state {
-            MountState::Active { sync, .. } => Some(&sync.sync),
-            MountState::Detaching { .. } => None,
-        }
-    }
-
     pub fn managed_runs(&self) -> Option<&Arc<ManagedRunRegistry>> {
         match &self.state {
             MountState::Active { sync, .. } => Some(&sync.managed_runs),
@@ -269,7 +257,6 @@ impl WorkspaceMount {
                 managed_runs: Arc::clone(&sync.managed_runs),
                 active_automation_checks: Arc::clone(&sync.active_automation_checks),
                 automation_dispatch_lock: Arc::clone(&sync.automation_dispatch_lock),
-                sync: Arc::clone(&sync.sync),
             }),
             MountState::Detaching { .. } => None,
         }
@@ -488,27 +475,6 @@ impl FleetWorkspaceTable {
         out
     }
 
-    pub(crate) fn is_revoked(&self, workspace_id: &WorkspaceId) -> bool {
-        self.get(workspace_id)
-            .and_then(WorkspaceMount::remote_sync_state)
-            .is_some_and(|s| s.lock().revoked)
-    }
-
-    pub(crate) fn has_pending_initial_sync(&self) -> bool {
-        self.mounts.values().any(|m| {
-            if m.is_draining() {
-                return false;
-            }
-            if matches!(m.security_mode, WorkspaceSecurityMode::Unknown) {
-                return true;
-            }
-            m.remote_sync_state().is_some_and(|s| {
-                let g = s.lock();
-                !g.revoked && g.last_health.is_none()
-            })
-        })
-    }
-
     pub fn all_sessions(&self) -> Vec<(SessionId, SessionHandle)> {
         let mut out = Vec::new();
         for mount in self.mounts.values() {
@@ -521,17 +487,12 @@ impl FleetWorkspaceTable {
         out
     }
 
-    /// Requests an explicit remote-sync reconnect across all active mounted workspaces
-    /// and returns their supervisor wake handles so callers can signal them outside the lock.
-    pub fn request_all_remote_reconnects(&self) -> Vec<Arc<Notify>> {
-        let mut wakes = Vec::new();
-        for mount in self.mounts.values() {
-            if let MountState::Active { sync, .. } = &mount.state {
-                sync.sync.lock().request_reconnect();
-                wakes.push(Arc::clone(&sync.supervisor_wake));
-            }
-        }
-        wakes
+    /// The supervisor wake handle of every active mount, to signal outside the table lock.
+    pub fn supervisor_wakes(&self) -> Vec<Arc<Notify>> {
+        self.mounts
+            .values()
+            .filter_map(|mount| mount.supervisor_wake().cloned())
+            .collect()
     }
 
     pub fn workspace_sessions(
@@ -564,14 +525,12 @@ pub(crate) fn spawn_workspace_supervisor(
         managed_runs,
         active_automation_checks: active_checks,
         automation_dispatch_lock: _,
-        sync: remote_sync_state,
     } = res;
     let supervisor_spawner = spawner.clone();
     spawner
         .spawn_cooperative(move |cancel| async move {
             let mut startup_reconciled = false;
             let mut startup_loro_notified = false;
-            let mut remote_trigger = RemoteSyncWakeReason::Timer;
             let pr_bg = PrPollBgRunner::default();
             loop {
                 if cancel.is_cancelled() {
@@ -585,18 +544,8 @@ pub(crate) fn spawn_workspace_supervisor(
                     );
                 }
                 let now_ms = rt_clone.deps.clock.now_epoch_ms().as_i64();
-                let now_mono_ms = rt_clone.deps.clock.now_monotonic_ms().as_u64();
-                let remote_next = tick_workspace_remote_sync_at(
-                    &rt_clone,
-                    &ws_clone,
-                    &remote_sync_state,
-                    now_ms,
-                    now_mono_ms,
-                    remote_trigger,
-                )
-                .await;
-                if cancel.is_cancelled() {
-                    break;
+                if is_cloud_workspace_removed(&rt_clone, &ws_clone) {
+                    spawn_detach_cloud_workspace(&rt_clone, &ws_clone);
                 }
                 let inbox_next = match rt_clone.deliver_operation_receipts(&ws_clone).await {
                     Ok(next) => next,
@@ -653,17 +602,10 @@ pub(crate) fn spawn_workspace_supervisor(
                 if cancel.is_cancelled() {
                     break;
                 }
-                let combined = [
-                    remote_next,
-                    inbox_next,
-                    sched_next,
-                    auto_next,
-                    pr_next,
-                    delivery_next,
-                ]
-                .into_iter()
-                .flatten()
-                .min();
+                let combined = [inbox_next, sched_next, auto_next, pr_next, delivery_next]
+                    .into_iter()
+                    .flatten()
+                    .min();
                 let after_ms = rt_clone.deps.clock.now_epoch_ms().as_i64();
                 let deadline_ms = next_supervisor_wake_deadline_ms(after_ms, combined);
                 let sleep_dur = Duration::from_millis((deadline_ms - after_ms).max(10) as u64);
@@ -671,12 +613,8 @@ pub(crate) fn spawn_workspace_supervisor(
                 tokio::select! {
                     biased;
                     _ = cancel.cancelled() => break,
-                    _ = wake_notify.notified() => {
-                        remote_trigger = RemoteSyncWakeReason::WakeNotify;
-                    }
-                    _ = tokio::time::sleep(sleep_dur) => {
-                        remote_trigger = RemoteSyncWakeReason::Timer;
-                    }
+                    _ = wake_notify.notified() => {}
+                    _ = tokio::time::sleep(sleep_dur) => {}
                 }
             }
         })
@@ -1578,6 +1516,7 @@ impl DaemonRuntime {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::test_support::NoopEngine;
     use lody_ports::TurnId;
     use std::sync::atomic::{AtomicBool, Ordering};
 
@@ -1729,51 +1668,6 @@ mod tests {
         }
     }
 
-    struct TestStubEngine;
-    impl lody_ports::EnginePort for TestStubEngine {
-        fn is_connected(&self) -> bool {
-            false
-        }
-        fn read_workspace_security_mode(
-            &self,
-            _: &WorkspaceId,
-        ) -> PortResult<WorkspaceSecurityMode> {
-            Ok(WorkspaceSecurityMode::Plaintext)
-        }
-        fn read_session_meta(
-            &self,
-            _: &WorkspaceId,
-            _: &SessionId,
-        ) -> PortResult<Option<SessionMetaSnapshot>> {
-            Ok(None)
-        }
-        fn upsert_session_meta(&self, _: &SessionMetaSnapshot) -> PortResult<()> {
-            Ok(())
-        }
-        fn promote_next_queued_draft(
-            &self,
-            _: &WorkspaceId,
-            _: &SessionId,
-        ) -> PortResult<Option<lody_ports::QueuedDraftItem>> {
-            Ok(None)
-        }
-        fn set_message_queue_paused(
-            &self,
-            _: &WorkspaceId,
-            _: &SessionId,
-            _: bool,
-        ) -> PortResult<()> {
-            Ok(())
-        }
-        fn install_workspace_epoch_keys(
-            &self,
-            _: &WorkspaceId,
-            _: &[lody_ports::EpochKeyMaterial],
-        ) -> PortResult<()> {
-            Ok(())
-        }
-    }
-
     struct TestStubHistory;
     impl lody_ports::HistoryPort for TestStubHistory {
         fn backend_name(&self) -> &'static str {
@@ -1801,111 +1695,6 @@ mod tests {
             _: &TurnId,
         ) -> PortResult<bool> {
             Ok(true)
-        }
-    }
-
-    struct TestStubProjects;
-    impl lody_ports::ProjectStorePort for TestStubProjects {
-        fn register_project(
-            &self,
-            name: &str,
-            root: &std::path::Path,
-        ) -> PortResult<lody_ports::LocalProjectRecord> {
-            Ok(lody_ports::LocalProjectRecord {
-                project_id: lody_ports::LocalProjectId("p1".to_string()),
-                name: name.to_string(),
-                root_path: root.to_path_buf(),
-                git_summary: None,
-            })
-        }
-        fn get_project(
-            &self,
-            _: &lody_ports::LocalProjectId,
-        ) -> PortResult<Option<lody_ports::LocalProjectRecord>> {
-            Ok(None)
-        }
-        fn list_projects(&self) -> PortResult<Vec<lody_ports::LocalProjectRecord>> {
-            Ok(Vec::new())
-        }
-    }
-
-    struct TestStubDiff;
-    impl lody_ports::DiffStorePort for TestStubDiff {
-        fn capture_turn_snapshot(
-            &self,
-            _: &WorkspaceId,
-            sid: &SessionId,
-            tid: &TurnId,
-            _: &std::path::Path,
-            _: &lody_ports::DiffCaptureScope,
-            _: i64,
-        ) -> PortResult<lody_ports::TurnDiffSummary> {
-            Ok(lody_ports::TurnDiffSummary {
-                session_id: sid.clone(),
-                turn_id: tid.clone(),
-                files: Vec::new(),
-            })
-        }
-        fn read_turn_diff(
-            &self,
-            _: &WorkspaceId,
-            _: &SessionId,
-            _: &TurnId,
-            _: i64,
-        ) -> PortResult<Option<lody_ports::TurnDiffSummary>> {
-            Ok(None)
-        }
-    }
-
-    struct TestStubArtifacts(lody_ports::ManagedArtifactSource);
-    impl lody_ports::ArtifactRegistryPort for TestStubArtifacts {
-        fn source(&self) -> &lody_ports::ManagedArtifactSource {
-            &self.0
-        }
-        fn resolve_acp_launch_spec(
-            &self,
-            cfg: &lody_ports::AgentConfigRecord,
-            cwd: &std::path::Path,
-            _: Vec<lody_ports::McpServerMount>,
-        ) -> PortResult<lody_ports::AcpSpawnSpec> {
-            Ok(lody_ports::AcpSpawnSpec {
-                adapter_id: cfg.agent_type.clone(),
-                command: std::path::PathBuf::from("true"),
-                args: Vec::new(),
-                env: BTreeMap::new(),
-                cwd: cwd.to_path_buf(),
-                mcp_mounts: Vec::new(),
-                resume_session_id: None,
-                session_config: None,
-            })
-        }
-        fn ensure_installed(&self, _: &str, _: &str) -> PortResult<lody_ports::InstalledArtifact> {
-            Err(PortError::new(PortErrorKind::Unavailable, "stub"))
-        }
-    }
-
-    struct TestStubWorktree;
-    impl lody_ports::WorktreePort for TestStubWorktree {
-        fn supports_git_worktree(&self) -> bool {
-            false
-        }
-        fn acquire_worktree(
-            &self,
-            pid: &lody_ports::LocalProjectId,
-            root: &std::path::Path,
-            sid: &SessionId,
-            base_branch: Option<&str>,
-        ) -> PortResult<lody_ports::WorktreeLease> {
-            Ok(lody_ports::WorktreeLease {
-                project_id: pid.clone(),
-                session_id: sid.clone(),
-                worktree_path: root.to_path_buf(),
-                branch_name: format!("branch-{}", sid.0),
-                base_branch: base_branch.map(ToOwned::to_owned),
-            })
-        }
-        fn release_worktree(&self, _: &lody_ports::WorktreeLease) -> PortResult<()> {
-            Ok(())
         }
     }
 
@@ -1988,9 +1777,6 @@ mod tests {
     }
 
     impl lody_ports::InboxStorePort for GatedInboxStore {
-        fn store_name(&self) -> &'static str {
-            "gated-inbox"
-        }
         fn admit_turn(
             &self,
             input: &lody_ports::AdmittedTurnInput,
@@ -2311,34 +2097,15 @@ mod tests {
     ) -> crate::DaemonRuntime {
         let mid = lody_ports::MachineId("m_nonstarve".to_string());
         let deps = crate::DaemonDependencies {
-            machine_id: mid.clone(),
-            identity: Arc::new(lody_ports::StaticMachineIdentity(mid)),
-            default_cwd: std::path::PathBuf::from("."),
-            shell_command: ("/bin/sh".to_string(), Vec::new()),
-            agent_env_builder: Arc::new(|_| BTreeMap::new()),
-            terminal_env_builder: Arc::new(|_| BTreeMap::new()),
-            storage_lease_mode: lody_ports::StorageLeaseMode::OnlineHost,
-            storage_lease: None,
-            engine: Arc::new(TestStubEngine),
+            engine: Arc::new(NoopEngine { connected: false }),
             history: Arc::new(TestStubHistory),
             inbox,
-            projects: Arc::new(TestStubProjects),
-            schedule_repo: Arc::new(lody_ports::UnavailableScheduleRepo),
             schedule_ledger,
             automation_store,
-            automation_sandbox: Arc::new(lody_ports::UnavailableAutomationSandbox),
-            pr_poller_store: Arc::new(lody_ports::UnavailablePrPollerStore),
-            github_poller: Arc::new(lody_ports::UnavailableGithubPollerClient),
-            diff_store: Arc::new(TestStubDiff),
-            artifacts: Arc::new(TestStubArtifacts(
-                lody_ports::ManagedArtifactSource::Disabled,
-            )),
             acp: Arc::new(InstantCompleteAcpLauncher),
-            pty: Arc::new(lody_ports::UnavailablePtyPort),
-            worktree: Arc::new(TestStubWorktree),
-            backend: None,
             clock: Arc::new(lody_ports::VirtualClock::new(1_000)),
             ids: Arc::new(lody_ports::SequentialIdGenerator::new(1)),
+            ..crate::test_support::noop_deps(mid.clone())
         };
         crate::DaemonRuntime::with_settling_timeout(deps, Duration::from_millis(200))
     }
@@ -2586,6 +2353,7 @@ mod tests {
 
     #[tokio::test]
     async fn verify_owned_automation_session_distinguishes_denied_and_unconfirmed() {
+        use crate::test_support::StaticBackend;
         use lody_ports::{
             AuthMethodDescriptor, BackendPort, BackendProfile, CapabilitySet, ControlPlanePort,
             MachineAccessCheck, MachineAccessDecision, MachineId, ProfileId, StreamsSyncToken,
@@ -2613,25 +2381,11 @@ mod tests {
             fn upsert_session_meta(&self, _: &SessionMetaSnapshot) -> PortResult<()> {
                 Ok(())
             }
-            fn promote_next_queued_draft(
-                &self,
-                _: &WorkspaceId,
-                _: &SessionId,
-            ) -> PortResult<Option<lody_ports::QueuedDraftItem>> {
-                Ok(None)
-            }
             fn set_message_queue_paused(
                 &self,
                 _: &WorkspaceId,
                 _: &SessionId,
                 _: bool,
-            ) -> PortResult<()> {
-                Ok(())
-            }
-            fn install_workspace_epoch_keys(
-                &self,
-                _: &WorkspaceId,
-                _: &[lody_ports::EpochKeyMaterial],
             ) -> PortResult<()> {
                 Ok(())
             }
@@ -2693,19 +2447,6 @@ mod tests {
             }
         }
 
-        struct DecisionBackend {
-            profile: BackendProfile,
-            cp: DecisionControlPlane,
-        }
-        impl BackendPort for DecisionBackend {
-            fn profile(&self) -> &BackendProfile {
-                &self.profile
-            }
-            fn control_plane(&self) -> &dyn ControlPlanePort {
-                &self.cp
-            }
-        }
-
         let make_rt = |mode: Option<DecisionMode>| {
             let ws = WorkspaceId("ws_1".to_string());
             let sid = SessionId("sess_1".to_string());
@@ -2730,7 +2471,7 @@ mod tests {
                 linked_pull_requests: Vec::new(),
             };
             let backend = mode.map(|m| {
-                Arc::new(DecisionBackend {
+                Arc::new(StaticBackend {
                     profile: BackendProfile {
                         profile_id: ProfileId("prof-auto".to_string()),
                         server_origin: "https://example.invalid".to_string(),
@@ -2750,38 +2491,18 @@ mod tests {
                         },
                         network: Default::default(),
                     },
-                    cp: DecisionControlPlane(m),
+                    control: Arc::new(DecisionControlPlane(m)),
                 }) as Arc<dyn BackendPort>
             });
             let deps = crate::DaemonDependencies {
-                machine_id: mid.clone(),
-                identity: Arc::new(lody_ports::StaticMachineIdentity(mid)),
-                default_cwd: std::path::PathBuf::from("."),
-                shell_command: ("/bin/sh".to_string(), Vec::new()),
-                agent_env_builder: Arc::new(|_| BTreeMap::new()),
-                terminal_env_builder: Arc::new(|_| BTreeMap::new()),
-                storage_lease_mode: lody_ports::StorageLeaseMode::OnlineHost,
-                storage_lease: None,
                 engine: Arc::new(MetaEngine(meta)),
                 history: Arc::new(TestStubHistory),
                 inbox: GatedInboxStore::new(None, None).0,
-                projects: Arc::new(TestStubProjects),
-                schedule_repo: Arc::new(lody_ports::UnavailableScheduleRepo),
-                schedule_ledger: Arc::new(lody_ports::UnavailableScheduleLedger),
-                automation_store: Arc::new(lody_ports::UnavailableAutomationStore),
-                automation_sandbox: Arc::new(lody_ports::UnavailableAutomationSandbox),
-                pr_poller_store: Arc::new(lody_ports::UnavailablePrPollerStore),
-                github_poller: Arc::new(lody_ports::UnavailableGithubPollerClient),
-                diff_store: Arc::new(TestStubDiff),
-                artifacts: Arc::new(TestStubArtifacts(
-                    lody_ports::ManagedArtifactSource::Disabled,
-                )),
                 acp: Arc::new(InstantCompleteAcpLauncher),
-                pty: Arc::new(lody_ports::UnavailablePtyPort),
-                worktree: Arc::new(TestStubWorktree),
                 backend,
                 clock: Arc::new(lody_ports::VirtualClock::new(1_000)),
                 ids: Arc::new(lody_ports::SequentialIdGenerator::new(1)),
+                ..crate::test_support::noop_deps(mid.clone())
             };
             crate::DaemonRuntime::with_settling_timeout(deps, Duration::from_millis(200))
         };

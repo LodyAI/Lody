@@ -7,22 +7,6 @@ import { normalizeAgentRole, serializeAgentRoleRow, type AgentRole } from './age
 import type { AgentRoleId, BotId, McpServerId, WorkspaceId } from './ids';
 import { normalizeWorkspaceBot, type WorkspaceBot } from './workspace-bot';
 import {
-  normalizeBotWorkItemDoc,
-  normalizeWorkItemId,
-  type BotWorkItemDoc,
-} from './bot-work-items';
-import { normalizeBotTriggerDoc, type BotTriggerDoc } from './bot-triggers';
-import {
-  normalizeBotConnectionDoc,
-  toBotConnectionFlockProjection,
-  type BotConnectionDoc,
-} from './bot-connectors';
-import {
-  normalizeBotCollabRequestDoc,
-  normalizeBotCollabRequestId,
-  type BotCollabRequestDoc,
-} from './bot-requests';
-import {
   isValidMemoryRepoId,
   normalizeMemoryRepoDoc,
   type MemoryRepoDoc,
@@ -56,10 +40,6 @@ export type WorkspaceFlockProjectMcpDefaultKey = ['projectMcpDefault', string];
 export type WorkspaceFlockPinSectionKey = ['pinSection', string];
 export type WorkspaceFlockGitIdentityKey = ['gitId', string];
 export type WorkspaceFlockBotKey = ['bot', BotId];
-export type WorkspaceFlockBotWorkItemKey = ['botWorkItem', BotId, string];
-export type WorkspaceFlockBotTriggerKey = ['botTrigger', BotId, string];
-export type WorkspaceFlockBotConnectionKey = ['botConnection', BotId, string];
-export type WorkspaceFlockBotRequestKey = ['botRequest', BotId, string];
 export type WorkspaceFlockMemoryRepoKey = ['memoryRepo', MemoryRepoId];
 export type WorkspaceFlockKey =
   | WorkspaceFlockPinSectionKey
@@ -69,20 +49,22 @@ export type WorkspaceFlockKey =
   | WorkspaceFlockProjectMcpDefaultKey
   | WorkspaceFlockGitIdentityKey
   | WorkspaceFlockBotKey
-  | WorkspaceFlockBotWorkItemKey
-  | WorkspaceFlockBotTriggerKey
-  | WorkspaceFlockBotConnectionKey
-  | WorkspaceFlockBotRequestKey
   | WorkspaceFlockMemoryRepoKey;
 
 /**
- * Every family stored in the one workspace document.
+ * Every low-churn catalog family stored in the always-synced workspace document.
  *
  * Agent Roles share this document with the MCP catalog rather than getting a
  * document of their own, and private/workspace Roles share one family rather
  * than two: sharing a Role is then an ordinary update of its own row, with no
  * data moved between documents and no window where a Role exists in both or
  * neither.
+ *
+ * High-churn or heavy Bot data stays out of `{workspaceId}:wf:workspace`:
+ * - WorkItems live in lazy per-Bot Flock `{workspaceId}:bot:{botKey}` (`bot-flock.ts`).
+ * - Cross-member collaboration requests live in `{workspaceId}:br` (`bot-flock.ts`).
+ * - Custom Bot avatar blobs live in lazy `{workspaceId}:ba` (`bot-flock.ts`).
+ * - Triggers and persistent connections live solely in host SQLite + daemon RPC.
  */
 export const WORKSPACE_FLOCK_ROW_FAMILIES = [
   'mcpServer',
@@ -92,10 +74,6 @@ export const WORKSPACE_FLOCK_ROW_FAMILIES = [
   'pinSection',
   'gitId',
   'bot',
-  'botWorkItem',
-  'botTrigger',
-  'botConnection',
-  'botRequest',
   'memoryRepo',
 ] as const;
 
@@ -110,26 +88,6 @@ export const workspaceFlockKeys = {
   pinSection: (id: string): WorkspaceFlockPinSectionKey => ['pinSection', id],
   gitId: (userId: string): WorkspaceFlockGitIdentityKey => ['gitId', userId],
   bot: (id: BotId): WorkspaceFlockBotKey => ['bot', id],
-  botWorkItem: (botId: BotId, workItemId: string): WorkspaceFlockBotWorkItemKey => [
-    'botWorkItem',
-    botId,
-    workItemId,
-  ],
-  botTrigger: (botId: BotId, triggerId: string): WorkspaceFlockBotTriggerKey => [
-    'botTrigger',
-    botId,
-    triggerId,
-  ],
-  botConnection: (botId: BotId, connectionId: string): WorkspaceFlockBotConnectionKey => [
-    'botConnection',
-    botId,
-    connectionId,
-  ],
-  botRequest: (botId: BotId, requestId: string): WorkspaceFlockBotRequestKey => [
-    'botRequest',
-    botId,
-    requestId,
-  ],
   memoryRepo: (id: MemoryRepoId): WorkspaceFlockMemoryRepoKey => ['memoryRepo', id],
 } as const;
 
@@ -158,30 +116,6 @@ export type ParsedWorkspaceFlockKey =
       botId: BotId;
     }
   | {
-      kind: 'botWorkItem';
-      key: WorkspaceFlockBotWorkItemKey;
-      botId: BotId;
-      workItemId: string;
-    }
-  | {
-      kind: 'botTrigger';
-      key: WorkspaceFlockBotTriggerKey;
-      botId: BotId;
-      triggerId: string;
-    }
-  | {
-      kind: 'botConnection';
-      key: WorkspaceFlockBotConnectionKey;
-      botId: BotId;
-      connectionId: string;
-    }
-  | {
-      kind: 'botRequest';
-      key: WorkspaceFlockBotRequestKey;
-      botId: BotId;
-      requestId: string;
-    }
-  | {
       kind: 'memoryRepo';
       key: WorkspaceFlockMemoryRepoKey;
       memoryRepoId: MemoryRepoId;
@@ -190,49 +124,6 @@ export type ParsedWorkspaceFlockKey =
 export const parseWorkspaceFlockKey = (
   key: readonly unknown[]
 ): ParsedWorkspaceFlockKey | undefined => {
-  if (key.length === 3 && typeof key[1] === 'string' && typeof key[2] === 'string') {
-    const botIdRaw = key[1].trim();
-    const itemIdRaw = key[2].trim();
-    if (!botIdRaw || !itemIdRaw) return undefined;
-    const botId = botIdRaw as BotId;
-    if (key[0] === 'botWorkItem') {
-      const workItemId = normalizeWorkItemId(itemIdRaw);
-      if (!workItemId) return undefined;
-      return {
-        kind: 'botWorkItem',
-        key: workspaceFlockKeys.botWorkItem(botId, workItemId),
-        botId,
-        workItemId,
-      };
-    }
-    if (key[0] === 'botTrigger') {
-      return {
-        kind: 'botTrigger',
-        key: workspaceFlockKeys.botTrigger(botId, itemIdRaw),
-        botId,
-        triggerId: itemIdRaw,
-      };
-    }
-    if (key[0] === 'botConnection') {
-      return {
-        kind: 'botConnection',
-        key: workspaceFlockKeys.botConnection(botId, itemIdRaw),
-        botId,
-        connectionId: itemIdRaw,
-      };
-    }
-    if (key[0] === 'botRequest') {
-      const requestId = normalizeBotCollabRequestId(itemIdRaw);
-      if (!requestId) return undefined;
-      return {
-        kind: 'botRequest',
-        key: workspaceFlockKeys.botRequest(botId, requestId),
-        botId,
-        requestId,
-      };
-    }
-    return undefined;
-  }
   if (key.length !== 2 || typeof key[1] !== 'string') {
     return undefined;
   }
@@ -297,22 +188,6 @@ export type WorkspaceFlockBotRow = {
   key: WorkspaceFlockBotKey;
   value: WorkspaceBot;
 };
-export type WorkspaceFlockBotWorkItemRow = {
-  key: WorkspaceFlockBotWorkItemKey;
-  value: BotWorkItemDoc;
-};
-export type WorkspaceFlockBotTriggerRow = {
-  key: WorkspaceFlockBotTriggerKey;
-  value: BotTriggerDoc;
-};
-export type WorkspaceFlockBotConnectionRow = {
-  key: WorkspaceFlockBotConnectionKey;
-  value: BotConnectionDoc;
-};
-export type WorkspaceFlockBotRequestRow = {
-  key: WorkspaceFlockBotRequestKey;
-  value: BotCollabRequestDoc;
-};
 export type WorkspaceFlockMemoryRepoRow = {
   key: WorkspaceFlockMemoryRepoKey;
   value: MemoryRepoDoc;
@@ -325,10 +200,6 @@ export type WorkspaceFlockRow =
   | WorkspaceFlockProjectMcpDefaultRow
   | WorkspaceFlockGitIdentityRow
   | WorkspaceFlockBotRow
-  | WorkspaceFlockBotWorkItemRow
-  | WorkspaceFlockBotTriggerRow
-  | WorkspaceFlockBotConnectionRow
-  | WorkspaceFlockBotRequestRow
   | WorkspaceFlockMemoryRepoRow;
 export type WorkspaceFlockRowId = string & { __brand: 'WorkspaceFlockRowId' };
 export type WorkspaceFlockRowMap = Record<WorkspaceFlockRowId, WorkspaceFlockRow>;
@@ -385,28 +256,6 @@ export const parseWorkspaceFlockRow = (
     const bot = normalizeWorkspaceBot(value);
     return bot?.id === parsedKey.botId ? { key: parsedKey.key, value: bot } : undefined;
   }
-  if (parsedKey.kind === 'botWorkItem') {
-    const workItem = normalizeBotWorkItemDoc(value, parsedKey.workItemId);
-    return workItem?.id === parsedKey.workItemId
-      ? { key: parsedKey.key, value: workItem }
-      : undefined;
-  }
-  if (parsedKey.kind === 'botTrigger') {
-    const trigger = normalizeBotTriggerDoc(value, parsedKey.triggerId);
-    return trigger?.id === parsedKey.triggerId ? { key: parsedKey.key, value: trigger } : undefined;
-  }
-  if (parsedKey.kind === 'botConnection') {
-    const connection = normalizeBotConnectionDoc(value, parsedKey.connectionId);
-    return connection?.id === parsedKey.connectionId
-      ? { key: parsedKey.key, value: connection }
-      : undefined;
-  }
-  if (parsedKey.kind === 'botRequest') {
-    const request = normalizeBotCollabRequestDoc(value, parsedKey.requestId);
-    return request && request.id === parsedKey.requestId && request.toBotId === parsedKey.botId
-      ? { key: parsedKey.key, value: request }
-      : undefined;
-  }
   if (parsedKey.kind === 'memoryRepo') {
     const repo = normalizeMemoryRepoDoc(value);
     return repo?.id === parsedKey.memoryRepoId ? { key: parsedKey.key, value: repo } : undefined;
@@ -427,16 +276,30 @@ const isMcpServerRow = (row: WorkspaceFlockRow): row is WorkspaceFlockMcpServerR
 const isAgentRoleRow = (row: WorkspaceFlockRow): row is WorkspaceFlockAgentRoleRow =>
   row.key[0] === 'agentRole';
 
+const isProjectRow = (row: WorkspaceFlockRow): row is WorkspaceFlockProjectRow =>
+  row.key[0] === 'project';
+
 const isGitIdentityRow = (row: WorkspaceFlockRow): row is WorkspaceFlockGitIdentityRow =>
   row.key[0] === 'gitId';
 
 const isBotRow = (row: WorkspaceFlockRow): row is WorkspaceFlockBotRow => row.key[0] === 'bot';
 
-const isBotRequestRow = (row: WorkspaceFlockRow): row is WorkspaceFlockBotRequestRow =>
-  row.key[0] === 'botRequest';
-
 const isMemoryRepoRow = (row: WorkspaceFlockRow): row is WorkspaceFlockMemoryRepoRow =>
   row.key[0] === 'memoryRepo';
+
+const readWorkspaceFlockFamilyFromFlock = (
+  flock: WorkspaceFlockReadableFlock,
+  family: (typeof WORKSPACE_FLOCK_ROW_FAMILIES)[number]
+): WorkspaceFlockRowMap => {
+  const rows: WorkspaceFlockRowMap = {};
+  for (const row of flock.scan({ prefix: [family] })) {
+    const parsed = parseWorkspaceFlockRow(row.key, row.value);
+    if (parsed) {
+      rows[serializeWorkspaceFlockKey(parsed.key)] = parsed;
+    }
+  }
+  return rows;
+};
 
 export const readWorkspaceFlockRowsFromFlock = (
   flock: WorkspaceFlockReadableFlock
@@ -465,17 +328,34 @@ export const getWorkspaceMcpCatalog = (
   return catalog;
 };
 
+/** Prefix-scans only `['mcpServer', ...]` rows without decoding other catalog families. */
+export const readWorkspaceMcpCatalogFromFlock = (
+  flock: WorkspaceFlockReadableFlock
+): Record<McpServerId, WorkspaceMcpServerMeta> =>
+  getWorkspaceMcpCatalog(readWorkspaceFlockFamilyFromFlock(flock, 'mcpServer'));
+
 export const listWorkspaceMcpServers = (rows: WorkspaceFlockRowMap): WorkspaceMcpServerMeta[] =>
   Object.values(rows)
     .filter(isMcpServerRow)
     .map((row) => row.value)
     .sort((left, right) => left.name.localeCompare(right.name) || left.id.localeCompare(right.id));
 
+/** Prefix-scans only `['mcpServer', ...]` rows in sorted display order. */
+export const readWorkspaceMcpServersFromFlock = (
+  flock: WorkspaceFlockReadableFlock
+): WorkspaceMcpServerMeta[] =>
+  listWorkspaceMcpServers(readWorkspaceFlockFamilyFromFlock(flock, 'mcpServer'));
+
 export const listWorkspaceAgentRoles = (rows: WorkspaceFlockRowMap): AgentRole[] =>
   Object.values(rows)
     .filter(isAgentRoleRow)
     .map((row) => row.value)
     .sort((left, right) => left.name.localeCompare(right.name) || left.id.localeCompare(right.id));
+
+/** Prefix-scans only `['agentRole', ...]` rows without decoding other catalog families. */
+export const readWorkspaceAgentRolesFromFlock = (
+  flock: WorkspaceFlockReadableFlock
+): AgentRole[] => listWorkspaceAgentRoles(readWorkspaceFlockFamilyFromFlock(flock, 'agentRole'));
 
 const workspaceFlockRowsEqual = (
   left: WorkspaceFlockRow | undefined,
@@ -597,9 +477,15 @@ const readSingleRow = (
 
 export const listWorkspaceProjects = (rows: WorkspaceFlockRowMap): WorkspaceProject[] =>
   Object.values(rows)
-    .filter((row): row is WorkspaceFlockProjectRow => row.key[0] === 'project')
+    .filter(isProjectRow)
     .map((row) => row.value)
     .sort((a, b) => a.name.localeCompare(b.name) || a.id.localeCompare(b.id));
+
+/** Prefix-scans only `['project', ...]` rows without decoding other catalog families. */
+export const readWorkspaceProjectsFromFlock = (
+  flock: WorkspaceFlockReadableFlock
+): WorkspaceProject[] => listWorkspaceProjects(readWorkspaceFlockFamilyFromFlock(flock, 'project'));
+
 export const writeWorkspaceProjectToFlock = (
   flock: WorkspaceFlockWritableFlock,
   project: WorkspaceProject
@@ -618,6 +504,12 @@ export const getProjectMcpDefaults = (
   }
   return defaults;
 };
+
+/** Prefix-scans only `['projectMcpDefault', ...]` rows without decoding other catalog families. */
+export const readProjectMcpDefaultsFromFlock = (
+  flock: WorkspaceFlockReadableFlock
+): Record<string, ProjectMcpDefault> =>
+  getProjectMcpDefaults(readWorkspaceFlockFamilyFromFlock(flock, 'projectMcpDefault'));
 
 const isProjectMcpDefaultRow = (
   row: WorkspaceFlockRow
@@ -690,6 +582,10 @@ export const listWorkspaceBots = (rows: WorkspaceFlockRowMap): WorkspaceBot[] =>
     .map((row) => row.value)
     .sort((left, right) => left.createdAt - right.createdAt || left.name.localeCompare(right.name));
 
+/** Prefix-scans only `['bot', ...]` rows without decoding other catalog families. */
+export const readWorkspaceBotsFromFlock = (flock: WorkspaceFlockReadableFlock): WorkspaceBot[] =>
+  listWorkspaceBots(readWorkspaceFlockFamilyFromFlock(flock, 'bot'));
+
 export const readWorkspaceBotFromFlock = (
   flock: WorkspaceFlockReadableFlock,
   botId: BotId
@@ -703,156 +599,6 @@ export const writeWorkspaceBotToFlock = (
   flock: WorkspaceFlockWritableFlock,
   bot: WorkspaceBot
 ): boolean => writeWorkspaceFlockRow(flock, workspaceFlockKeys.bot(bot.id), bot);
-
-type BotScopedValueMap = {
-  botWorkItem: BotWorkItemDoc;
-  botTrigger: BotTriggerDoc;
-  botConnection: BotConnectionDoc;
-  botRequest: BotCollabRequestDoc;
-};
-type BotScopedRowKind = keyof BotScopedValueMap;
-
-const createBotScopedFlockAccessors = <K extends BotScopedRowKind>(kind: K) => {
-  type Value = BotScopedValueMap[K];
-  const isKindRow = (
-    row: WorkspaceFlockRow
-  ): row is Extract<WorkspaceFlockRow, { key: [K, BotId, string]; value: Value }> =>
-    row.key[0] === kind;
-  const makeKey = (botId: BotId, itemId: string): WorkspaceFlockKey =>
-    workspaceFlockKeys[kind](botId, itemId);
-
-  return {
-    groupByBot: (rows: WorkspaceFlockRowMap): Record<string, Record<string, Value>> => {
-      const byBot: Record<string, Record<string, Value>> = {};
-      for (const row of Object.values(rows)) {
-        if (!isKindRow(row)) continue;
-        const botId = row.key[1];
-        (byBot[botId] ??= {})[row.value.id] = row.value as Value;
-      }
-      return byBot;
-    },
-    readForBot: (flock: WorkspaceFlockReadableFlock, botId: BotId): Record<string, Value> => {
-      const out: Record<string, Value> = {};
-      for (const candidate of flock.scan({ prefix: [kind, botId] })) {
-        const row = parseWorkspaceFlockRow(candidate.key, candidate.value);
-        if (row && isKindRow(row) && row.key[1] === botId) {
-          out[row.value.id] = row.value as Value;
-        }
-      }
-      return out;
-    },
-    readOne: (
-      flock: WorkspaceFlockReadableFlock,
-      botId: BotId,
-      itemId: string
-    ): Value | undefined => {
-      const key = makeKey(botId, itemId);
-      const row = readSingleRow(flock, key)[serializeWorkspaceFlockKey(key)];
-      return row && isKindRow(row) ? (row.value as Value) : undefined;
-    },
-    write: (flock: WorkspaceFlockWritableFlock, botId: BotId, value: Value): boolean =>
-      writeWorkspaceFlockRow(flock, makeKey(botId, value.id), value),
-    remove: (flock: WorkspaceFlockWritableFlock, botId: BotId, itemId: string): boolean =>
-      deleteWorkspaceFlockRow(flock, makeKey(botId, itemId)),
-  };
-};
-
-const botWorkItemAccessors = createBotScopedFlockAccessors('botWorkItem');
-/** All Bot WorkItems grouped by `botId`. */
-export const getAllWorkspaceBotWorkItems = botWorkItemAccessors.groupByBot;
-/** Prefix-scans a single Bot's WorkItems directly from a readable Flock. */
-export const readWorkspaceBotWorkItemsFromFlock = botWorkItemAccessors.readForBot;
-export const writeWorkspaceBotWorkItemToFlock = botWorkItemAccessors.write;
-export const deleteWorkspaceBotWorkItemFromFlock = botWorkItemAccessors.remove;
-
-const botTriggerAccessors = createBotScopedFlockAccessors('botTrigger');
-/** All Bot trigger projections grouped by `botId`. */
-export const getAllWorkspaceBotTriggers = botTriggerAccessors.groupByBot;
-/** Prefix-scans a single Bot's trigger projections directly from a readable Flock. */
-export const readWorkspaceBotTriggersFromFlock = botTriggerAccessors.readForBot;
-export const writeWorkspaceBotTriggerToFlock = botTriggerAccessors.write;
-export const deleteWorkspaceBotTriggerFromFlock = botTriggerAccessors.remove;
-
-const hasRawBoundIdentities = (
-  flock: WorkspaceFlockReadableFlock,
-  key: WorkspaceFlockBotConnectionKey
-): boolean => {
-  for (const candidate of flock.scan({ prefix: key })) {
-    if (
-      candidate.key.length !== key.length ||
-      candidate.key[0] !== key[0] ||
-      candidate.key[1] !== key[1] ||
-      candidate.key[2] !== key[2]
-    ) {
-      continue;
-    }
-    const raw = candidate.value;
-    if (
-      raw &&
-      typeof raw === 'object' &&
-      Array.isArray((raw as { boundIdentities?: unknown }).boundIdentities) &&
-      (raw as { boundIdentities: unknown[] }).boundIdentities.length > 0
-    ) {
-      return true;
-    }
-  }
-  return false;
-};
-
-const botConnectionAccessors = createBotScopedFlockAccessors('botConnection');
-/** All Bot connector connection projections grouped by owning `botId`. */
-export const getAllWorkspaceBotConnections = botConnectionAccessors.groupByBot;
-/** Prefix-scans a single Bot's connection projections directly from a readable Flock. */
-export const readWorkspaceBotConnectionsFromFlock = botConnectionAccessors.readForBot;
-/**
- * Writes a Bot connection projection to Workspace Flock, stripping raw
- * `boundIdentities` while preserving `boundIdentityCount` (and rewriting legacy
- * raw rows that still contain `boundIdentities`).
- */
-export const writeWorkspaceBotConnectionToFlock = (
-  flock: WorkspaceFlockWritableFlock,
-  botId: BotId,
-  value: BotConnectionDoc
-): boolean => {
-  const projected = toBotConnectionFlockProjection(value);
-  const key = workspaceFlockKeys.botConnection(botId, projected.id);
-  if (!hasRawBoundIdentities(flock, key)) {
-    return botConnectionAccessors.write(flock, botId, projected);
-  }
-  const row = parseWorkspaceFlockRow(key, projected);
-  if (!row) {
-    return false;
-  }
-  flock.set(row.key, row.value);
-  flock.commit();
-  return true;
-};
-export const deleteWorkspaceBotConnectionFromFlock = botConnectionAccessors.remove;
-
-const botRequestAccessors = createBotScopedFlockAccessors('botRequest');
-/** All Bot collaboration requests grouped by target `botId`. */
-export const getAllWorkspaceBotRequests = botRequestAccessors.groupByBot;
-
-/** Prefix-scans every Bot's collaboration requests directly from a readable Flock. */
-export const readAllWorkspaceBotRequestsFromFlock = (
-  flock: WorkspaceFlockReadableFlock
-): BotCollabRequestDoc[] => {
-  const out: BotCollabRequestDoc[] = [];
-  for (const candidate of flock.scan({ prefix: ['botRequest'] })) {
-    const row = parseWorkspaceFlockRow(candidate.key, candidate.value);
-    if (row && isBotRequestRow(row)) {
-      out.push(row.value);
-    }
-  }
-  return out;
-};
-
-/** Prefix-scans a single Bot's collaboration requests directly from a readable Flock. */
-export const readWorkspaceBotRequestsFromFlock = botRequestAccessors.readForBot;
-/** Reads a single collaboration request row (`['botRequest', botId, requestId]`) directly from a readable Flock. */
-export const readWorkspaceBotRequestFromFlock = botRequestAccessors.readOne;
-export const writeWorkspaceBotRequestToFlock = botRequestAccessors.write;
-export const deleteWorkspaceBotRequestFromFlock = botRequestAccessors.remove;
 
 export const listWorkspaceMemoryRepos = (rows: WorkspaceFlockRowMap): MemoryRepoDoc[] =>
   Object.values(rows)

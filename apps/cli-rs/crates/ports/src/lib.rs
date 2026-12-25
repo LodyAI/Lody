@@ -14,6 +14,8 @@ pub mod error;
 pub mod error_map;
 pub mod execution;
 pub mod identity;
+pub mod image_sniff;
+pub mod local_workspaces;
 pub mod machine_monitor;
 pub mod monitor_lease;
 pub mod notifications;
@@ -132,22 +134,20 @@ pub use data_plane::{
     EnginePort, EpochKeyMaterial, HistoryBlock, HistoryPort, HistoryTurnRecord,
     LocalMachineRegistration, LoroMetaSessionInfo, LoroPendingUserTurn, LoroSessionControlSnapshot,
     LoroSessionDocMutation, LoroSessionWriter, LoroUserTurnRepairOutcome, LoroUserTurnStatusRepair,
-    MAX_SCHEDULE_PROMPT_BYTES, MachineFlockSessionCommand, MachineHostType, MachinePrDiscoveryRepo,
-    MachinePrPollSessionMeta, MachineSessionLifecycleScan, MachineSignTurnRequest,
-    MachineSignedTurnIntent, QueuedDraftItem, RemoteCatalogBootstrap, RemoteCatalogWorkspace,
-    RemoteCloudDiagnostics, RemoteMachinePresence, RemoteMachineRpcProxyInput,
-    RemoteRegistrationState, RemoteRoomConnectionSyncStatus, RemoteSyncBridge, RemoteSyncContext,
-    RemoteSyncHandle, RemoteWorkspaceDiagnostic, RoomChangedNotifier, RoomObserverGeneration,
-    RoostExportFramesBatch, RoostImportFramesOutcome, RoostRawEntryRecord, RoostSyncScope,
-    RpcTurnState, ScheduleDestination, ScheduleEditPatch, ScheduleListResult,
-    ScheduleMisfirePolicy, ScheduleOverlapPolicy, ScheduleProposalInput, ScheduleProposalOutcome,
-    ScheduleRecord, ScheduleRepoPort, ScheduleRetryPolicy, ScheduleRunAuthority,
-    ScheduleRunExpectation, ScheduleSummary, SessionDocAutomationTurnProbe, SessionDocReadSnapshot,
-    SessionMetaSnapshot, SessionPullRequestLink, SessionRunStatus, StorageWriteFailureSnapshot,
-    TsExecutableSchedule, TsManualRunRequest, TsScheduleAuthSnapshot, TurnTerminalOutcome,
-    UnavailableScheduleRepo, WireChunkExportOutcome, WorkspaceCatalogBaselineStatus,
-    WorkspaceRemoteSyncConfig, WorkspaceRemoteSyncHealth, WorkspaceRemoteSyncOutcome,
-    classify_provider_setup_outcome, is_empty_acp_capability_catalog, is_meta_map_excluding_turn,
+    MAX_SCHEDULE_PROMPT_BYTES, MachineHostType, MachinePrDiscoveryRepo, MachinePrPollSessionMeta,
+    MachineSessionLifecycleScan, MachineSignTurnRequest, MachineSignedTurnIntent, QueuedDraftItem,
+    RemoteCatalogBootstrap, RemoteCatalogWorkspace, RemoteCloudDiagnostics, RemoteMachinePresence,
+    RemoteMachineRpcProxyInput, RemoteRegistrationState, RemoteRoomConnectionSyncStatus,
+    RemoteSyncBridge, RemoteSyncContext, RemoteSyncHandle, RemoteWorkspaceDiagnostic,
+    RoomChangedNotifier, RoomObserverGeneration, RoostRawEntryRecord, RpcTurnState,
+    ScheduleDestination, ScheduleEditPatch, ScheduleListResult, ScheduleMisfirePolicy,
+    ScheduleOverlapPolicy, ScheduleProposalInput, ScheduleProposalOutcome, ScheduleRecord,
+    ScheduleRepoPort, ScheduleRetryPolicy, ScheduleRunAuthority, ScheduleRunExpectation,
+    ScheduleSummary, SessionDocAutomationTurnProbe, SessionDocReadSnapshot, SessionMetaSnapshot,
+    SessionPullRequestLink, SessionRunStatus, StorageWriteFailureSnapshot, TsExecutableSchedule,
+    TsManualRunRequest, TsScheduleAuthSnapshot, TurnTerminalOutcome, UnavailableScheduleRepo,
+    WorkspaceCatalogBaselineStatus, classify_provider_setup_outcome,
+    is_empty_acp_capability_catalog, is_meta_map_excluding_turn, is_sensitive_acp_config_id,
     is_user_turn_repair_candidate_entry, read_turn_agent_config_id, read_turn_mcp_server_ids,
     validate_schedule_identifier, validate_schedule_prompt, validate_schedule_rule,
     validate_schedule_title,
@@ -192,6 +192,11 @@ pub use identity::{
     MachineId, MachineIdentityPort, MachineIdentityRestoreOutcome, PlatformCapability, ProfileId,
     SessionId, StaticMachineIdentity, TurnId, UserId, VerifiedPrincipal, WorkspaceId,
     WorkspaceSecurityMode, parse_machine_id,
+};
+pub use image_sniff::{ImageSniffOutcome, SessionImageMime};
+pub use local_workspaces::{
+    LocalWorkspace, LocalWorkspaceState, LocalWorkspacesPort, WorkspaceMove, WorkspaceMovePort,
+    WorkspaceMoveProgress,
 };
 pub use machine_monitor::{
     AcpSessionMonitorSnapshot, LODY_MACHINE_MONITOR_MACOS_SAMPLE_MS,
@@ -267,5 +272,6 @@ pub use workspace_bundle::{
     map_bundle_room_id,
 };
 pub use workspace_catalog::{
-    PURE_LOCAL_FORBIDDEN_FILES, has_e2ee_catalog_evidence, pure_local_catalog_owner,
+    has_e2ee_catalog_evidence, is_local_workspace_id, local_identity_user_id,
+    names_local_workspace, pure_local_catalog_owner,
 };

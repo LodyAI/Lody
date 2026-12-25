@@ -262,8 +262,12 @@ const SessionChatStreamImpl = forwardRef<SessionChatStreamHandle, SessionChatStr
     const searchJumpTarget = useAtomValue(conversationSearchJumpTargetAtom);
     const searchJumpTurnId =
       searchJumpTarget?.sessionId === sessionId ? searchJumpTarget.messageId : null;
+    const preferFollowOnUnread =
+      liveTurnActivity === 'working' ||
+      (liveTurnActivity !== 'awaitingUser' && Boolean(agentActivityLabel && agentActivityShimmer));
     const initialFocusTurnId =
-      searchJumpTurnId ?? (unreadEntry?.active ? lastUnreadAnchorTurnId : savedFocusTurnId);
+      searchJumpTurnId ??
+      (unreadEntry?.active && !preferFollowOnUnread ? lastUnreadAnchorTurnId : savedFocusTurnId);
     const {
       initialWindowReady,
       items,

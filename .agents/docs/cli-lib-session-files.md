@@ -39,6 +39,11 @@ atomically renames it before publishing metadata. These saved files stay under t
 session-file quota without automatic retention GC because queued or frozen inputs
 may still reference them. Storage pressure rejects admission. ACP receives image
 bytes and a resource link to the local file; it does not create a workspace copy.
+Both TS and Rust CLIs enforce strict magic-byte validation on image upload/prepare
+ingestion (via shared `inspectSessionImageBytes` / `SessionImageMime::validate_for_upload`
+and non-blocking `O_RDONLY | O_NONBLOCK` bounded reads) and permissive byte-based MIME
+self-healing on local reads, cloud/E2EE downloads, `local_attachment` reads, and ACP
+V1/V2 wire egress ([details](components-package.md#session-image-upload-compression)).
 
 History, fullscreen and queued previews preserve the complete image metadata.
 `resolveLocalImage` checks the scoped local reference before the renderer fetches

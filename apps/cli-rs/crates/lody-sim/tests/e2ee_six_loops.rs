@@ -2,7 +2,10 @@ mod common;
 
 use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD as BASE64_STANDARD;
-use common::{SharedBlindRepo, SimClientNode, render_today_outline};
+use common::{
+    SimClientNode, assert_bytes_absent, assert_cloud_stores_only_ciphertext, render_today_outline,
+    stored_doc_epochs,
+};
 use lody_client::today::{TodayCommand, TodayOutline, TodayPasteKind, parse_today_date};
 use lody_client::{
     ClientCommand, ClientE2eeEngine, ClientEventKind, ClientHostBridge, E2EE_REASON_PENDING_WIPE,
@@ -14,7 +17,6 @@ use lody_sim::SimClock;
 use loro::{ExportMode, LoroDoc};
 use loro_e2ee::clock::OsCryptoRng;
 use loro_e2ee::loro_e2ee_core::ProtocolProfile;
-use loro_e2ee::loro_e2ee_core::content::{ContentPurpose, inspect_content_frame};
 use loro_e2ee::loro_e2ee_core::kdf::Argon2idParams;
 use loro_e2ee::loro_e2ee_core::protocol::epoch::custody::NodeDeviceSecrets;
 use loro_e2ee::loro_e2ee_core::protocol::ledger::evidence::{
@@ -31,16 +33,26 @@ use loro_e2ee::{
     CrashPoint, CustodyContainer, CustodyScope, E2eeBackend, E2eeStore, KekCustody,
     SignedSnapshotRecord, SimControlCloud,
 };
+use loro_repo_engine::SimStreamsCloud;
 use serde_json::json;
 use std::sync::Arc;
 use std::time::Duration;
 use tempfile::TempDir;
 
-fn assert_bytes_absent(haystack: &[u8], needle: &[u8], label: &str) {
-    assert!(
-        !haystack.windows(needle.len()).any(|w| w == needle),
-        "{label}: unexpected plaintext bytes leaked on disk"
-    );
+/// Appends one line to `doc` and returns the update a client would write.
+fn write_line(doc: &LoroDoc, line: &str) -> Vec<u8> {
+    let before = doc.oplog_vv();
+    TodayOutline::open(doc.clone())
+        .insert_first(line, None)
+        .expect("insert line");
+    doc.export(ExportMode::updates(&before))
+        .expect("export update")
+}
+
+fn outline_text(snapshot: &[u8]) -> String {
+    let doc = LoroDoc::new();
+    doc.import(snapshot).expect("import doc");
+    render_today_outline(&TodayOutline::open(doc))
 }
 
 #[tokio::test]
@@ -48,7 +60,7 @@ async fn loop_1_genesis_encrypted_content_sync_and_anti_downgrade() {
     tokio::time::pause();
     let tmp = TempDir::new().expect("tempdir");
     let cloud = Arc::new(SimControlCloud::default());
-    let repo = Arc::new(SharedBlindRepo::open(tmp.path()));
+    let streams = SimStreamsCloud::new();
     let clock = Arc::new(SimClock::default());
     let ws = WorkspaceId("ws-sim-loop1".to_string());
 
@@ -56,11 +68,10 @@ async fn loop_1_genesis_encrypted_content_sync_and_anti_downgrade() {
         "admin",
         tmp.path(),
         "alice@lody",
-        Arc::clone(&cloud),
-        &repo,
+        cloud.clone(),
+        &streams,
         Arc::clone(&clock),
         true,
-        None,
     )
     .await;
 
@@ -114,42 +125,23 @@ async fn loop_1_genesis_encrypted_content_sync_and_anti_downgrade() {
         .export_snapshot_bytes(&ws.0, "alice@lody", date.as_str())
         .expect("export today snapshot");
 
-    admin
-        .runtime
-        .doc_bridge()
-        .apply_local_update(&doc_id, today_snapshot)
-        .await
-        .expect("apply encrypted today snapshot");
+    admin.push_doc(&ws, &doc_id, today_snapshot).await;
 
-    // 3. Verify real content-v1 ciphertext persisted on disk and zero plaintext leakage on disk.
-    let frames = repo.frames_for_doc(&ws.0, &doc_id);
-    assert_eq!(frames.len(), 1);
-    assert_eq!(frames[0].0, 0);
-    let frame_meta = inspect_content_frame(&frames[0].1, ContentPurpose::DocUpdate)
-        .expect("valid content-v1 ciphertext frame");
-    assert_eq!(frame_meta.version, 1);
-    assert_eq!(frame_meta.epoch, 0);
+    // 3. The cloud got the page as content-v1 ciphertext under epoch 0, and nothing it stores nor
+    // the key store on this device shows the text.
+    assert_eq!(stored_doc_epochs(&streams, &doc_id).await, [0]);
+    assert_cloud_stores_only_ciphertext(&streams, &[secret_line_1, secret_line_2]).await;
+    assert_bytes_absent(&admin.raw_store_bytes(), secret_line_1, "e2ee.sqlite3");
 
-    let blind_disk = repo.raw_disk_bytes();
-    assert_bytes_absent(&blind_disk, secret_line_1.as_bytes(), "blind_repo.sqlite");
-    assert_bytes_absent(&blind_disk, secret_line_2.as_bytes(), "blind_repo.sqlite");
-    let e2ee_disk = admin.raw_store_bytes();
-    assert_bytes_absent(&e2ee_disk, secret_line_1.as_bytes(), "e2ee_admin.sqlite");
-
-    // 4. Verify decrypting back through doc_bridge reconstructs exact TodayOutline tree.
+    // 4. Reading the page back gives the exact TodayOutline tree.
     let decrypted_bytes = admin
         .runtime
         .doc_bridge()
         .open_doc(&doc_id)
         .await
         .expect("open encrypted today doc");
-    let opened_doc = LoroDoc::new();
-    opened_doc
-        .import(&decrypted_bytes)
-        .expect("import decrypted loro doc");
-    let opened_outline = TodayOutline::open(opened_doc);
     assert_eq!(
-        render_today_outline(&opened_outline),
+        outline_text(&decrypted_bytes),
         format!("{secret_line_1}\n  {secret_line_2}")
     );
 
@@ -184,7 +176,7 @@ async fn loop_2_device_pairing_v2_and_historical_epoch_sync() {
     tokio::time::pause();
     let tmp = TempDir::new().expect("tempdir");
     let cloud = Arc::new(SimControlCloud::default());
-    let repo = Arc::new(SharedBlindRepo::open(tmp.path()));
+    let streams = SimStreamsCloud::new();
     let clock = Arc::new(SimClock::default());
     let ws = WorkspaceId("ws-sim-loop2".to_string());
 
@@ -192,22 +184,20 @@ async fn loop_2_device_pairing_v2_and_historical_epoch_sync() {
         "admin",
         tmp.path(),
         "alice@lody",
-        Arc::clone(&cloud),
-        &repo,
+        cloud.clone(),
+        &streams,
         Arc::clone(&clock),
         true,
-        None,
     )
     .await;
     let peer_b = SimClientNode::create(
         "device_b",
         tmp.path(),
         "alice@lody",
-        Arc::clone(&cloud),
-        &repo,
+        cloud.clone(),
+        &streams,
         Arc::clone(&clock),
         false,
-        None,
     )
     .await;
 
@@ -232,16 +222,13 @@ async fn loop_2_device_pairing_v2_and_historical_epoch_sync() {
         .await
         .expect("active");
     let doc_epoch0 = "today-alice-2026-12-10";
-    let d0 = LoroDoc::new();
-    let o0 = TodayOutline::open(d0.clone());
-    o0.insert_first("EPOCH_0_DIARY_NOTE", None)
-        .expect("insert epoch 0");
     admin
-        .runtime
-        .doc_bridge()
-        .apply_local_update(doc_epoch0, d0.export(ExportMode::Snapshot).expect("snap0"))
-        .await
-        .expect("write epoch 0");
+        .push_doc(
+            &ws,
+            doc_epoch0,
+            write_line(&LoroDoc::new(), "EPOCH_0_DIARY_NOTE"),
+        )
+        .await;
 
     let rot = admin
         .exec_e2ee(&ws, "rotate_epoch", json!({ "kind": "publish_epoch" }))
@@ -250,16 +237,15 @@ async fn loop_2_device_pairing_v2_and_historical_epoch_sync() {
     assert_eq!(rot["epoch"], 1);
 
     let doc_epoch1 = "today-alice-2026-12-11";
-    let d1 = LoroDoc::new();
-    let o1 = TodayOutline::open(d1.clone());
-    o1.insert_first("EPOCH_1_DIARY_NOTE", None)
-        .expect("insert epoch 1");
     admin
-        .runtime
-        .doc_bridge()
-        .apply_local_update(doc_epoch1, d1.export(ExportMode::Snapshot).expect("snap1"))
-        .await
-        .expect("write epoch 1");
+        .push_doc(
+            &ws,
+            doc_epoch1,
+            write_line(&LoroDoc::new(), "EPOCH_1_DIARY_NOTE"),
+        )
+        .await;
+    assert_eq!(stored_doc_epochs(&streams, doc_epoch0).await, [0]);
+    assert_eq!(stored_doc_epochs(&streams, doc_epoch1).await, [1]);
 
     // Device Pairing v2: Device B initiate -> Owner A approve -> Device B complete.
     let pair_init = peer_b
@@ -331,29 +317,12 @@ async fn loop_2_device_pairing_v2_and_historical_epoch_sync() {
         .set_active(Some(ws.clone()))
         .await
         .expect("B active");
-    let dec0 = peer_b
-        .runtime
-        .doc_bridge()
-        .open_doc(doc_epoch0)
-        .await
-        .expect("B opens epoch 0 doc");
-    let dec1 = peer_b
-        .runtime
-        .doc_bridge()
-        .open_doc(doc_epoch1)
-        .await
-        .expect("B opens epoch 1 doc");
-
-    let check_d0 = LoroDoc::new();
-    check_d0.import(&dec0).expect("import0");
     assert_eq!(
-        render_today_outline(&TodayOutline::open(check_d0)),
+        outline_text(&peer_b.pull_doc(&ws, doc_epoch0).await),
         "EPOCH_0_DIARY_NOTE"
     );
-    let check_d1 = LoroDoc::new();
-    check_d1.import(&dec1).expect("import1");
     assert_eq!(
-        render_today_outline(&TodayOutline::open(check_d1)),
+        outline_text(&peer_b.pull_doc(&ws, doc_epoch1).await),
         "EPOCH_1_DIARY_NOTE"
     );
 }
@@ -363,7 +332,7 @@ async fn loop_3_member_invite_admit_and_bidirectional_sync() {
     tokio::time::pause();
     let tmp = TempDir::new().expect("tempdir");
     let cloud = Arc::new(SimControlCloud::default());
-    let repo = Arc::new(SharedBlindRepo::open(tmp.path()));
+    let streams = SimStreamsCloud::new();
     let clock = Arc::new(SimClock::default());
     let ws = WorkspaceId("ws-sim-loop3".to_string());
 
@@ -371,22 +340,20 @@ async fn loop_3_member_invite_admit_and_bidirectional_sync() {
         "admin",
         tmp.path(),
         "alice@lody",
-        Arc::clone(&cloud),
-        &repo,
+        cloud.clone(),
+        &streams,
         Arc::clone(&clock),
         true,
-        None,
     )
     .await;
     let member_c = SimClientNode::create(
         "member_c",
         tmp.path(),
         "carol@lody",
-        Arc::clone(&cloud),
-        &repo,
+        cloud.clone(),
+        &streams,
         Arc::clone(&clock),
         true,
-        None,
     )
     .await;
 
@@ -410,20 +377,13 @@ async fn loop_3_member_invite_admit_and_bidirectional_sync() {
         .await
         .expect("active");
     let shared_doc_id = "today-team-2026-12-11";
-    let doc_a = LoroDoc::new();
-    let out_a = TodayOutline::open(doc_a.clone());
-    out_a
-        .insert_first("ALICE_INITIAL_OUTLINE", None)
-        .expect("insert A");
     admin
-        .runtime
-        .doc_bridge()
-        .apply_local_update(
+        .push_doc(
+            &ws,
             shared_doc_id,
-            doc_a.export(ExportMode::Snapshot).expect("snap A"),
+            write_line(&LoroDoc::new(), "ALICE_INITIAL_OUTLINE"),
         )
-        .await
-        .expect("A writes initial doc");
+        .await;
 
     // 1. Owner A generates Member Offer v2.
     let invite = admin
@@ -557,41 +517,21 @@ async fn loop_3_member_invite_admit_and_bidirectional_sync() {
         .set_active(Some(ws.clone()))
         .await
         .expect("C active");
-    let c_read_bytes = member_c
-        .runtime
-        .doc_bridge()
-        .open_doc(shared_doc_id)
-        .await
-        .expect("C opens A's encrypted doc");
+    let c_read_bytes = member_c.pull_doc(&ws, shared_doc_id).await;
     let doc_c = LoroDoc::new();
     doc_c.import(&c_read_bytes).expect("C import");
-    let out_c = TodayOutline::open(doc_c.clone());
-    assert_eq!(render_today_outline(&out_c), "ALICE_INITIAL_OUTLINE");
-
-    let vv_before_c = doc_c.oplog_vv();
-    out_c
-        .insert_first("CAROL_BIDIRECTIONAL_REPLY", None)
-        .expect("C insert");
-    let c_delta = doc_c
-        .export(ExportMode::updates(&vv_before_c))
-        .expect("C export delta");
+    assert_eq!(outline_text(&c_read_bytes), "ALICE_INITIAL_OUTLINE");
     member_c
-        .runtime
-        .doc_bridge()
-        .apply_local_update(shared_doc_id, c_delta)
-        .await
-        .expect("C seals update");
+        .push_doc(
+            &ws,
+            shared_doc_id,
+            write_line(&doc_c, "CAROL_BIDIRECTIONAL_REPLY"),
+        )
+        .await;
+    assert_eq!(stored_doc_epochs(&streams, shared_doc_id).await, [0, 1]);
 
     // Owner A reads Member C's bidirectional update!
-    let a_read_back = admin
-        .runtime
-        .doc_bridge()
-        .open_doc(shared_doc_id)
-        .await
-        .expect("A opens merged doc");
-    let doc_a_merged = LoroDoc::new();
-    doc_a_merged.import(&a_read_back).expect("A import merged");
-    let rendered = render_today_outline(&TodayOutline::open(doc_a_merged));
+    let rendered = outline_text(&admin.pull_doc(&ws, shared_doc_id).await);
     assert!(rendered.contains("ALICE_INITIAL_OUTLINE"));
     assert!(rendered.contains("CAROL_BIDIRECTIONAL_REPLY"));
 }
@@ -601,7 +541,7 @@ async fn loop_4_epoch_rotation_crash_recovery_write_grace_and_clock_rollback() {
     tokio::time::pause();
     let tmp = TempDir::new().expect("tempdir");
     let cloud = Arc::new(SimControlCloud::default());
-    let repo = Arc::new(SharedBlindRepo::open(tmp.path()));
+    let streams = SimStreamsCloud::new();
     let clock = Arc::new(SimClock::default());
     let ws = WorkspaceId("ws-sim-loop4".to_string());
 
@@ -609,22 +549,20 @@ async fn loop_4_epoch_rotation_crash_recovery_write_grace_and_clock_rollback() {
         "admin",
         tmp.path(),
         "alice@lody",
-        Arc::clone(&cloud),
-        &repo,
+        cloud.clone(),
+        &streams,
         Arc::clone(&clock),
         true,
-        None,
     )
     .await;
     let peer_b = SimClientNode::create(
         "device_b",
         tmp.path(),
         "alice@lody",
-        Arc::clone(&cloud),
-        &repo,
+        cloud.clone(),
+        &streams,
         Arc::clone(&clock),
         false,
-        None,
     )
     .await;
 
@@ -701,7 +639,7 @@ async fn loop_4_epoch_rotation_crash_recovery_write_grace_and_clock_rollback() {
             Arc::new(lody_client::HostBridgeKekAdapter::new(
                 Arc::new(common::SimHostBridge {
                     token: None,
-                    kek: Arc::clone(&admin.kek),
+                    kek: Arc::clone(&admin.device.kek),
                     passkey: common::MockPasskeyPort,
                 }),
                 ws.0.clone(),
@@ -722,7 +660,7 @@ async fn loop_4_epoch_rotation_crash_recovery_write_grace_and_clock_rollback() {
     );
 
     // Restart Owner A over the exact same SqliteE2eeStore and call resume_pending_rotations!
-    let admin_restarted = admin.restart(&repo, None).await;
+    let admin_restarted = admin.restart(None).await;
     admin_restarted
         .exec_e2ee(&ws, "unlock", json!({ "genesisHash": genesis_hash }))
         .await
@@ -754,12 +692,17 @@ async fn loop_4_epoch_rotation_crash_recovery_write_grace_and_clock_rollback() {
         .expect("B active");
     // Advance 899_999 ms (just under 15m) -> grace write via fallback Epoch 0 succeeds.
     clock.advance(Duration::from_millis(899_999)).await;
+    let grace_doc_id = "today-grace-2026-12-11";
+    let grace_doc = LoroDoc::new();
     peer_b
-        .runtime
-        .doc_bridge()
-        .apply_local_update("today-grace-doc", vec![1, 2, 3])
-        .await
-        .expect("write allowed within 15m grace");
+        .push_doc(
+            &ws,
+            grace_doc_id,
+            write_line(&grace_doc, "WRITTEN_IN_GRACE"),
+        )
+        .await;
+    assert_eq!(stored_doc_epochs(&streams, grace_doc_id).await, [0]);
+    let refused_update = write_line(&grace_doc, "WRITTEN_AFTER_GRACE");
 
     // 3. Wall-clock rollback -> immediate fail-closed!
     // `sync_ledger` observed Epoch 1 at `saved_wall_ms - 899_999`; rolling back before that
@@ -769,7 +712,7 @@ async fn loop_4_epoch_rotation_crash_recovery_write_grace_and_clock_rollback() {
     let wall_rb_err = peer_b
         .runtime
         .doc_bridge()
-        .apply_local_update("today-grace-doc", vec![4, 5])
+        .apply_local_update(grace_doc_id, refused_update.clone())
         .await
         .expect_err("wall-clock rollback must fail closed immediately");
     assert_eq!(wall_rb_err.kind, PortErrorKind::Forbidden);
@@ -787,7 +730,7 @@ async fn loop_4_epoch_rotation_crash_recovery_write_grace_and_clock_rollback() {
     let mono_rb_err = peer_b
         .runtime
         .doc_bridge()
-        .apply_local_update("today-grace-doc", vec![6, 7])
+        .apply_local_update(grace_doc_id, refused_update.clone())
         .await
         .expect_err("monotonic-clock rollback must fail closed immediately");
     assert_eq!(mono_rb_err.kind, PortErrorKind::Forbidden);
@@ -799,7 +742,7 @@ async fn loop_4_epoch_rotation_crash_recovery_write_grace_and_clock_rollback() {
     let expired_err = peer_b
         .runtime
         .doc_bridge()
-        .apply_local_update("today-grace-doc", vec![8, 9])
+        .apply_local_update(grace_doc_id, refused_update.clone())
         .await
         .expect_err("15m expiry must trigger sealing_held");
     assert_eq!(expired_err.kind, PortErrorKind::Forbidden);
@@ -808,10 +751,15 @@ async fn loop_4_epoch_rotation_crash_recovery_write_grace_and_clock_rollback() {
     let read_still_open = peer_b
         .runtime
         .doc_bridge()
-        .open_doc("today-grace-doc")
+        .open_doc(grace_doc_id)
         .await
         .expect("reads remain open during sealing_held");
-    assert_eq!(read_still_open, vec![1, 2, 3]);
+    assert_eq!(outline_text(&read_still_open), "WRITTEN_IN_GRACE");
+    peer_b
+        .sync_doc(&ws, grace_doc_id)
+        .await
+        .expect("sync while sealing is held");
+    assert_eq!(stored_doc_epochs(&streams, grace_doc_id).await, [0]);
 
     // 6. Sync envelopes -> installs Epoch 1, clears grace, unlocks sealing!
     let env_res = peer_b
@@ -821,12 +769,8 @@ async fn loop_4_epoch_rotation_crash_recovery_write_grace_and_clock_rollback() {
     assert_eq!(env_res["state"]["phase"], "unlocked");
     assert_eq!(env_res["state"]["sealingHeld"], false);
     assert!(env_res["state"]["writeGraceDeadlineMs"].is_null());
-    peer_b
-        .runtime
-        .doc_bridge()
-        .apply_local_update("today-grace-doc", vec![10, 11])
-        .await
-        .expect("sealing unlocked after sync_envelopes");
+    peer_b.push_doc(&ws, grace_doc_id, refused_update).await;
+    assert_eq!(stored_doc_epochs(&streams, grace_doc_id).await, [0, 1]);
 }
 
 #[tokio::test]
@@ -834,7 +778,7 @@ async fn loop_5_recovery_vault_v1_multi_slot_restore_and_last_method_guard() {
     tokio::time::pause();
     let tmp = TempDir::new().expect("tempdir");
     let cloud = Arc::new(SimControlCloud::default());
-    let repo = Arc::new(SharedBlindRepo::open(tmp.path()));
+    let streams = SimStreamsCloud::new();
     let clock = Arc::new(SimClock::default());
     let ws = WorkspaceId("ws-sim-loop5".to_string());
 
@@ -842,11 +786,10 @@ async fn loop_5_recovery_vault_v1_multi_slot_restore_and_last_method_guard() {
         "admin",
         tmp.path(),
         "alice@lody",
-        Arc::clone(&cloud),
-        &repo,
+        cloud.clone(),
+        &streams,
         Arc::clone(&clock),
         true,
-        None,
     )
     .await;
 
@@ -875,30 +818,16 @@ async fn loop_5_recovery_vault_v1_multi_slot_restore_and_last_method_guard() {
         .await
         .expect("active");
     let doc_id = "today-alice-2026-12-11";
-    let d0 = LoroDoc::new();
-    let o0 = TodayOutline::open(d0.clone());
-    o0.insert_first("VAULT_RECOVERABLE_NOTE_EPOCH_0", None)
-        .expect("insert 0");
-    admin
-        .runtime
-        .doc_bridge()
-        .apply_local_update(doc_id, d0.export(ExportMode::Snapshot).expect("snap0"))
-        .await
-        .expect("apply 0");
+    let page = LoroDoc::new();
+    let note_0 = write_line(&page, "VAULT_RECOVERABLE_NOTE_EPOCH_0");
+    admin.push_doc(&ws, doc_id, note_0).await;
 
     admin
         .exec_e2ee(&ws, "rotate_epoch", json!({ "kind": "publish_epoch" }))
         .await
         .expect("rotate 1");
-    let vv0 = d0.oplog_vv();
-    o0.insert_first("VAULT_RECOVERABLE_NOTE_EPOCH_1", None)
-        .expect("insert 1");
-    admin
-        .runtime
-        .doc_bridge()
-        .apply_local_update(doc_id, d0.export(ExportMode::updates(&vv0)).expect("upd1"))
-        .await
-        .expect("apply 1");
+    let note_1 = write_line(&page, "VAULT_RECOVERABLE_NOTE_EPOCH_1");
+    admin.push_doc(&ws, doc_id, note_1).await;
 
     let ledger_page = cloud
         .fetch_ledger_events(&genesis, 0, 5)
@@ -997,11 +926,10 @@ async fn loop_5_recovery_vault_v1_multi_slot_restore_and_last_method_guard() {
         "device_d",
         tmp.path(),
         "alice@lody",
-        Arc::clone(&cloud),
-        &repo,
+        cloud.clone(),
+        &streams,
         Arc::clone(&clock),
         true,
-        None,
     )
     .await;
 
@@ -1101,15 +1029,7 @@ async fn loop_5_recovery_vault_v1_multi_slot_restore_and_last_method_guard() {
         .set_active(Some(ws.clone()))
         .await
         .expect("D active");
-    let d_doc_bytes = device_d
-        .runtime
-        .doc_bridge()
-        .open_doc(doc_id)
-        .await
-        .expect("D decrypts full workspace data");
-    let d_doc = LoroDoc::new();
-    d_doc.import(&d_doc_bytes).expect("D import");
-    let d_rendered = render_today_outline(&TodayOutline::open(d_doc));
+    let d_rendered = outline_text(&device_d.pull_doc(&ws, doc_id).await);
     assert!(d_rendered.contains("VAULT_RECOVERABLE_NOTE_EPOCH_0"));
     assert!(d_rendered.contains("VAULT_RECOVERABLE_NOTE_EPOCH_1"));
 
@@ -1174,12 +1094,20 @@ async fn loop_5_recovery_vault_v1_multi_slot_restore_and_last_method_guard() {
     assert!(Argon2idParams::recovery_vault_v1().m_cost_kib >= 19456);
 }
 
+/// How desktop commands encode a synthetic account ID when they check who owns the custody.
+fn desktop_user_id_hex(account: &str) -> String {
+    let mut id = [0u8; 32];
+    id[0] = 0xff;
+    id[1..=account.len()].copy_from_slice(account.as_bytes());
+    hex::encode(id)
+}
+
 #[tokio::test]
 async fn loop_6_device_revoke_member_remove_pending_wipe_and_upgrade_required_recovery() {
     tokio::time::pause();
     let tmp = TempDir::new().expect("tempdir");
     let cloud = Arc::new(SimControlCloud::default());
-    let repo = Arc::new(SharedBlindRepo::open(tmp.path()));
+    let streams = SimStreamsCloud::new();
     let clock = Arc::new(SimClock::default());
     let ws = WorkspaceId("ws-sim-loop6".to_string());
 
@@ -1187,33 +1115,30 @@ async fn loop_6_device_revoke_member_remove_pending_wipe_and_upgrade_required_re
         "admin",
         tmp.path(),
         "alice@lody",
-        Arc::clone(&cloud),
-        &repo,
+        cloud.clone(),
+        &streams,
         Arc::clone(&clock),
         true,
-        None,
     )
     .await;
     let peer_b = SimClientNode::create(
         "device_b",
         tmp.path(),
         "alice@lody",
-        Arc::clone(&cloud),
-        &repo,
+        cloud.clone(),
+        &streams,
         Arc::clone(&clock),
         false,
-        None,
     )
     .await;
     let member_c = SimClientNode::create(
         "member_c",
         tmp.path(),
         "carol@lody",
-        Arc::clone(&cloud),
-        &repo,
+        cloud.clone(),
+        &streams,
         Arc::clone(&clock),
         true,
-        None,
     )
     .await;
 
@@ -1228,7 +1153,7 @@ async fn loop_6_device_revoke_member_remove_pending_wipe_and_upgrade_required_re
         .exec_e2ee(
             &ws,
             "create_group",
-            json!({ "userId": "alice@lody", "membershipId": owner_member_hex }),
+            json!({ "userIdHex": desktop_user_id_hex("alice@lody"), "membershipId": owner_member_hex }),
         )
         .await
         .expect("create_group");
@@ -1344,8 +1269,14 @@ async fn loop_6_device_revoke_member_remove_pending_wipe_and_upgrade_required_re
         .exec_e2ee(&ws, "sync_envelopes", json!({}))
         .await
         .expect("C sync_envelopes");
-    assert!(member_c.has_namespace(&ws));
-    assert!(peer_b.has_namespace(&ws));
+    peer_b
+        .exec_e2ee(&ws, "sync_ledger", json!({}))
+        .await
+        .expect("B sync_ledger");
+    peer_b
+        .exec_e2ee(&ws, "sync_envelopes", json!({}))
+        .await
+        .expect("B sync_envelopes");
 
     // Write encrypted baseline doc before revocations.
     admin
@@ -1353,12 +1284,25 @@ async fn loop_6_device_revoke_member_remove_pending_wipe_and_upgrade_required_re
         .set_active(Some(ws.clone()))
         .await
         .expect("A active");
+    let doc_id = "today-team-2026-12-11";
+    let doc = LoroDoc::new();
     admin
-        .runtime
-        .doc_bridge()
-        .apply_local_update("today-loop6", vec![42, 43, 44])
-        .await
-        .expect("A write");
+        .push_doc(&ws, doc_id, write_line(&doc, "BEFORE_REMOVAL"))
+        .await;
+
+    // B and C hold keys and a local copy of the document, so there is something to wipe.
+    for node in [&peer_b, &member_c] {
+        node.runtime
+            .set_active(Some(ws.clone()))
+            .await
+            .expect("active before removal");
+        assert_eq!(
+            outline_text(&node.pull_doc(&ws, doc_id).await),
+            "BEFORE_REMOVAL"
+        );
+        assert!(node.holds_epoch_key(&ws));
+        assert!(!node.workspace_files(&ws).is_empty());
+    }
 
     // 1. Revoke Device B and Remove Member C -> both enter pending_wipe -> complete_pending_wipe!
     let rev_b = admin
@@ -1387,9 +1331,16 @@ async fn loop_6_device_revoke_member_remove_pending_wipe_and_upgrade_required_re
         .expect_err("revoked B triggers pending_wipe");
     assert_eq!(b_wipe.kind, PortErrorKind::Forbidden);
     assert!(b_wipe.message.starts_with(E2EE_REASON_PENDING_WIPE));
-    assert!(peer_b.repo_log.lock().dropped_namespaces.contains(&ws.0));
-    assert!(!peer_b.has_namespace(&ws));
-    assert!(peer_b.kek.deleted.lock().iter().any(|(ns, _)| ns == &ws.0));
+    assert!(!peer_b.holds_epoch_key(&ws));
+    assert!(
+        peer_b
+            .device
+            .kek
+            .deleted
+            .lock()
+            .iter()
+            .any(|(ns, _)| ns == &ws.0)
+    );
 
     let c_wipe = member_c
         .exec_e2ee(&ws, "sync_ledger", json!({}))
@@ -1397,8 +1348,7 @@ async fn loop_6_device_revoke_member_remove_pending_wipe_and_upgrade_required_re
         .expect_err("removed C triggers pending_wipe");
     assert_eq!(c_wipe.kind, PortErrorKind::Forbidden);
     assert!(c_wipe.message.starts_with(E2EE_REASON_PENDING_WIPE));
-    assert!(member_c.repo_log.lock().dropped_namespaces.contains(&ws.0));
-    assert!(!member_c.has_namespace(&ws));
+    assert!(!member_c.holds_epoch_key(&ws));
 
     let b_state = peer_b
         .exec_e2ee(&ws, "get_state", json!({}))
@@ -1419,6 +1369,15 @@ async fn loop_6_device_revoke_member_remove_pending_wipe_and_upgrade_required_re
         .exec_e2ee(&ws, "complete_pending_wipe", json!({}))
         .await
         .expect("C complete_pending_wipe");
+    for node in [&peer_b, &member_c] {
+        assert_eq!(node.workspace_files(&ws), Vec::<String>::new());
+    }
+
+    // What A writes now is sealed under an epoch that neither of them ever held.
+    admin
+        .push_doc(&ws, doc_id, write_line(&doc, "AFTER_REMOVAL"))
+        .await;
+    assert_eq!(stored_doc_epochs(&streams, doc_id).await, [1, 3]);
 
     // Verify unlock after complete_pending_wipe fails closed and SQLite custody is wiped.
     let b_unlock_after = peer_b
@@ -1494,7 +1453,7 @@ async fn loop_6_device_revoke_member_remove_pending_wipe_and_upgrade_required_re
     let admin_kek_adapter = HostBridgeKekAdapter::new(
         Arc::new(common::SimHostBridge {
             token: None,
-            kek: Arc::clone(&admin.kek),
+            kek: Arc::clone(&admin.device.kek),
             passkey: common::MockPasskeyPort,
         }) as Arc<dyn ClientHostBridge>,
         ws.0.clone(),
@@ -1520,7 +1479,7 @@ async fn loop_6_device_revoke_member_remove_pending_wipe_and_upgrade_required_re
     .expect("open admin device secrets");
 
     let mut rng = OsCryptoRng;
-    let (cap_rec_cbor, _cap_rec_hash) = sign_ordinary_record_with_rng(
+    let (cap_rec_cbor, cap_rec_hash) = sign_ordinary_record_with_rng(
         &admin_secrets.signature_seed,
         &admin_container.device_id,
         &tip_hash,
@@ -1557,17 +1516,21 @@ async fn loop_6_device_revoke_member_remove_pending_wipe_and_upgrade_required_re
     let read_blocked = admin
         .runtime
         .doc_bridge()
-        .open_doc("today-loop6")
+        .open_doc(doc_id)
         .await
         .expect_err("receiving_held blocks doc_bridge open_doc");
     assert_eq!(read_blocked.kind, PortErrorKind::Forbidden);
     let write_blocked = admin
         .runtime
         .doc_bridge()
-        .apply_local_update("today-loop6", vec![99])
+        .apply_local_update(doc_id, write_line(&doc.fork(), "WHILE_HALTED"))
         .await
         .expect_err("sealing_held blocks doc_bridge apply_local_update");
     assert_eq!(write_blocked.kind, PortErrorKind::Forbidden);
+    admin
+        .sync_doc(&ws, doc_id)
+        .await
+        .expect_err("receiving_held stops the engine from pulling");
 
     // Restart with old client + decoy snapshot at DIFFERENT (pos, head) -> remains physically halted!
     let mut wrong_tables = tables.clone();
@@ -1584,7 +1547,7 @@ async fn loop_6_device_revoke_member_remove_pending_wipe_and_upgrade_required_re
         },
     );
 
-    let admin_still_old = admin.restart(&repo, None).await;
+    let admin_still_old = admin.restart(None).await;
     let old_unlock_err = admin_still_old
         .exec_e2ee(&ws, "unlock", json!({ "genesisHash": genesis_hash }))
         .await
@@ -1605,14 +1568,21 @@ async fn loop_6_device_revoke_member_remove_pending_wipe_and_upgrade_required_re
             .starts_with(E2EE_REASON_UPGRADE_REQUIRED)
     );
 
-    // Upgrade client to support capability 99 -> unlock remains halted until ledger replay verifies exact (next_pos, cap_rec_hash)!
-    let admin_upgraded = admin_still_old.restart(&repo, Some(vec![1, 2, 99])).await;
-    drop(
-        admin_upgraded
-            .exec_e2ee(&ws, "unlock", json!({ "genesisHash": genesis_hash }))
-            .await
-            .expect_err("unlock alone must not clear persisted upgrade halt"),
+    // The upgraded app only calls `unlock` at start. That replays the ledger, which verifies the
+    // exact (next_pos, cap_rec_hash) and clears the halt. Without a network the halt stays.
+    let admin_upgraded = admin_still_old.restart(Some(vec![1, 2, 99])).await;
+    cloud.inject_error(
+        loro_e2ee::SimBackendOp::FetchLedger,
+        loro_e2ee::BackendError::Network("offline".into()),
     );
+    let offline_err = admin_upgraded
+        .exec_e2ee(&ws, "unlock", json!({ "genesisHash": genesis_hash }))
+        .await
+        .expect_err("the halt cannot be checked without the ledger");
+    assert_eq!(offline_err.kind, PortErrorKind::Unavailable);
+    assert!(admin_upgraded.is_receiving_held(&ws));
+
+    // Once online, a ledger sync alone finishes that unlock.
     let recovered = admin_upgraded
         .exec_e2ee(&ws, "sync_ledger", json!({}))
         .await
@@ -1623,24 +1593,126 @@ async fn loop_6_device_revoke_member_remove_pending_wipe_and_upgrade_required_re
     assert_eq!(recovered["state"]["sealingHeld"], false);
     assert!(!admin_upgraded.is_receiving_held(&ws));
 
+    // `sync_ledger` alone lets the engine seal again. Only an upload shows it: a local write
+    // succeeds even while the engine still holds sealing.
+    admin_upgraded
+        .runtime
+        .doc_bridge()
+        .apply_local_update(
+            &format!("ws::{}::{doc_id}", ws.0),
+            write_line(&doc, "AFTER_UPGRADE"),
+        )
+        .await
+        .expect("write after the halt is cleared");
+    let report = admin_upgraded
+        .sync_doc(&ws, doc_id)
+        .await
+        .expect("upload after the halt is cleared");
+    assert_eq!(report.blocked_rooms, 0);
+    assert_eq!(stored_doc_epochs(&streams, doc_id).await, [1, 3, 3]);
+
     admin_upgraded
         .runtime
         .set_active(Some(ws.clone()))
         .await
         .expect("upgraded active");
-    let post_read = admin_upgraded
-        .runtime
-        .doc_bridge()
-        .open_doc("today-loop6")
+    assert_eq!(
+        outline_text(&admin_upgraded.pull_doc(&ws, doc_id).await),
+        "BEFORE_REMOVAL\nAFTER_REMOVAL\nAFTER_UPGRADE"
+    );
+    admin_upgraded
+        .push_doc(&ws, doc_id, write_line(&doc, "AFTER_UNLOCK"))
+        .await;
+    assert_eq!(stored_doc_epochs(&streams, doc_id).await, [1, 3, 3, 3]);
+
+    // The next such upgrade, online: `unlock` alone brings the workspace back.
+    let (next_cap_cbor, next_cap_hash) = sign_ordinary_record_with_rng(
+        &admin_secrets.signature_seed,
+        &admin_container.device_id,
+        &cap_rec_hash,
+        &Operation::DeclareCapabilities {
+            capabilities: vec![1, 2, 99, 100],
+        },
+        &mut rng,
+        &ProtocolProfile::LODY_V1,
+    )
+    .expect("sign second DeclareCapabilities");
+    cloud
+        .append_ledger_event(&genesis, next_pos + 1, next_cap_cbor)
         .await
-        .expect("reads resume after exact upgrade recovery");
-    assert_eq!(post_read, vec![42, 43, 44]);
+        .expect("append second future capability record");
+    admin_upgraded
+        .exec_e2ee(&ws, "sync_ledger", json!({}))
+        .await
+        .expect_err("capability 100 halts this version");
+    let admin_upgraded = admin_upgraded.restart(Some(vec![1, 2, 99, 100])).await;
+    let unlocked = admin_upgraded
+        .exec_e2ee(&ws, "unlock", json!({ "genesisHash": genesis_hash }))
+        .await
+        .expect("unlock clears the halt of an older version");
+    assert_eq!(unlocked["state"]["phase"], "unlocked");
     admin_upgraded
         .runtime
-        .doc_bridge()
-        .apply_local_update("today-loop6", vec![45, 46])
+        .set_active(Some(ws.clone()))
         .await
-        .expect("writes resume after exact upgrade recovery");
+        .expect("active after the second upgrade");
+    admin_upgraded
+        .push_doc(&ws, doc_id, write_line(&doc, "AFTER_SECOND_UPGRADE"))
+        .await;
+    assert_eq!(stored_doc_epochs(&streams, doc_id).await, [1, 3, 3, 3, 3]);
+
+    // A sync only finishes an unlock that a halt stopped. It never opens a locked workspace.
+    admin_upgraded
+        .exec_e2ee(&ws, "lock", json!({}))
+        .await
+        .expect("lock");
+    let locked = admin_upgraded
+        .exec_e2ee(&ws, "sync_ledger", json!({}))
+        .await
+        .expect("a locked workspace still reads its ledger");
+    assert_eq!(locked["state"]["phase"], "locked");
+    assert!(
+        admin_upgraded.at_rest_keys.key_for(&ws.0).is_none(),
+        "the local database stays closed"
+    );
+    admin_upgraded
+        .exec_e2ee(&ws, "unlock", json!({}))
+        .await
+        .expect("unlock again");
+
+    // The desktop window reads the ledger itself and hands the records over.
+    let (desktop_cap_cbor, desktop_cap_hash) = sign_ordinary_record_with_rng(
+        &admin_secrets.signature_seed,
+        &admin_container.device_id,
+        &next_cap_hash,
+        &Operation::DeclareCapabilities {
+            capabilities: vec![1, 2, 99, 100, 101],
+        },
+        &mut rng,
+        &ProtocolProfile::LODY_V1,
+    )
+    .expect("sign third DeclareCapabilities");
+    let page = json!({ "page": {
+        "workspaceId": ws.0,
+        "genesisHash": genesis_hash,
+        "startIndex": next_pos + 2,
+        "recordsHex": [hex::encode(&desktop_cap_cbor)],
+        "checkpoint": { "headHash": hex::encode(desktop_cap_hash), "length": next_pos + 3 },
+        "nextCursor": null,
+        "position": format!("p1:{}:{}:tail", ws.0, next_pos + 3),
+    }});
+    let halted = admin_upgraded
+        .exec_e2ee(&ws, "desktop_ingest_ledger_records", page.clone())
+        .await
+        .expect("a page this version cannot read is reported in the status");
+    assert_eq!(halted["upgradeRequiredAt"], next_pos + 2);
+    let admin_upgraded = admin_upgraded.restart(Some(vec![1, 2, 99, 100, 101])).await;
+    let ingested = admin_upgraded
+        .exec_e2ee(&ws, "desktop_ingest_ledger_records", page)
+        .await
+        .expect("ingest after the third upgrade");
+    assert_eq!(ingested["length"], next_pos + 3);
+    assert!(ingested["upgradeRequiredAt"].is_null(), "{ingested}");
 
     let mut saw_upgrade_event = false;
     while let Ok(ev) = admin_events.try_recv() {

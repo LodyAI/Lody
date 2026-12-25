@@ -1,16 +1,12 @@
-use crate::test_support::{
-    NoopAcp, NoopArtifacts, NoopDiff, NoopHistory, NoopInbox, NoopProjects, NoopWorktree,
-};
-use crate::{DaemonDependencies, DaemonRuntime, PrPollTargetSpec, SystemClock, SystemIdGenerator};
+use crate::{DaemonDependencies, DaemonRuntime, PrPollTargetSpec};
 use lody_app::{MachineId, WorkspaceId};
 use lody_engine::{LoroEngineHub, RepoEngineClient};
 use lody_kernel::pull_request_checkpoint_id;
 use lody_ports::{
     AutomationReceiptState, AutomationStorePort, AutomationWorkspaceScope, DataPlaneSyncPort,
     EnginePort, GithubPollError, GithubPollerClientPort, GithubPullRequestSnapshot,
-    GithubWorkflowRunsSnapshot, ManagedArtifactSource, SessionId, SessionMetaSnapshot,
-    SessionPullRequestLink, SessionRunStatus, StaticMachineIdentity, StorageLeaseMode,
-    UnavailableAutomationSandbox, UnavailableScheduleLedger, UnavailableScheduleRepo, UserId,
+    GithubWorkflowRunsSnapshot, SessionId, SessionMetaSnapshot, SessionPullRequestLink,
+    SessionRunStatus, UserId,
 };
 use lody_sqlite::{SqliteAutomationStore, SqliteDataLayout, SqlitePrPollerStore};
 use parking_lot::Mutex;
@@ -112,32 +108,12 @@ fn build_test_runtime(
     gh: Arc<StubGithubClient>,
 ) -> DaemonRuntime {
     let deps = DaemonDependencies {
-        machine_id: mid.clone(),
-        identity: Arc::new(StaticMachineIdentity(mid.clone())),
         default_cwd: temp.path().to_path_buf(),
-        shell_command: ("/bin/sh".to_string(), Vec::new()),
-        agent_env_builder: Arc::new(|_| BTreeMap::new()),
-        terminal_env_builder: Arc::new(|_| BTreeMap::new()),
-        storage_lease_mode: StorageLeaseMode::OnlineHost,
-        storage_lease: None,
         engine,
-        history: Arc::new(NoopHistory),
-        inbox: Arc::new(NoopInbox),
-        projects: Arc::new(NoopProjects),
-        schedule_repo: Arc::new(UnavailableScheduleRepo),
-        schedule_ledger: Arc::new(UnavailableScheduleLedger),
         automation_store: store,
-        automation_sandbox: Arc::new(UnavailableAutomationSandbox),
         pr_poller_store: pr_store,
         github_poller: gh,
-        diff_store: Arc::new(NoopDiff),
-        artifacts: Arc::new(NoopArtifacts(ManagedArtifactSource::Disabled)),
-        acp: Arc::new(NoopAcp),
-        pty: Arc::new(lody_ports::UnavailablePtyPort),
-        worktree: Arc::new(NoopWorktree),
-        backend: None,
-        clock: Arc::new(SystemClock::new()),
-        ids: Arc::new(SystemIdGenerator::new()),
+        ..crate::test_support::noop_deps(mid.clone())
     };
     DaemonRuntime::with_settling_timeout(deps, Duration::from_millis(200))
 }
@@ -422,9 +398,6 @@ struct ActiveOpsInbox {
 }
 
 impl lody_ports::InboxStorePort for ActiveOpsInbox {
-    fn store_name(&self) -> &'static str {
-        "active-ops-test"
-    }
     fn admit_turn(
         &self,
         _: &lody_ports::AdmittedTurnInput,
@@ -535,34 +508,15 @@ async fn archive_after_merge_waits_for_pending_delegated_operation() {
         snap: Arc::new(Mutex::new(pr_snapshot(&pr_url, "merged", true, 1_000))),
     });
     let deps = DaemonDependencies {
-        machine_id: mid.clone(),
-        identity: Arc::new(StaticMachineIdentity(mid)),
         default_cwd: temp.path().to_path_buf(),
-        shell_command: ("/bin/sh".to_string(), Vec::new()),
-        agent_env_builder: Arc::new(|_| BTreeMap::new()),
-        terminal_env_builder: Arc::new(|_| BTreeMap::new()),
-        storage_lease_mode: StorageLeaseMode::OnlineHost,
-        storage_lease: None,
         engine: Arc::clone(&engine) as Arc<dyn EnginePort>,
-        history: Arc::new(NoopHistory),
         inbox: Arc::new(ActiveOpsInbox {
             active: Arc::clone(&active_ops),
         }),
-        projects: Arc::new(NoopProjects),
-        schedule_repo: Arc::new(UnavailableScheduleRepo),
-        schedule_ledger: Arc::new(UnavailableScheduleLedger),
         automation_store: Arc::clone(&store) as Arc<dyn AutomationStorePort>,
-        automation_sandbox: Arc::new(UnavailableAutomationSandbox),
         pr_poller_store: pr_store,
         github_poller: gh,
-        diff_store: Arc::new(NoopDiff),
-        artifacts: Arc::new(NoopArtifacts(ManagedArtifactSource::Disabled)),
-        acp: Arc::new(NoopAcp),
-        pty: Arc::new(lody_ports::UnavailablePtyPort),
-        worktree: Arc::new(NoopWorktree),
-        backend: None,
-        clock: Arc::new(SystemClock::new()),
-        ids: Arc::new(SystemIdGenerator::new()),
+        ..crate::test_support::noop_deps(mid.clone())
     };
     let runtime = DaemonRuntime::with_settling_timeout(deps, Duration::from_millis(200));
     *runtime.data_plane_slot.write() = Some(hub as Arc<dyn DataPlaneSyncPort>);

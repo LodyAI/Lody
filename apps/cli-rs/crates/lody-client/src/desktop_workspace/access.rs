@@ -15,10 +15,13 @@ use crate::e2ee::DesktopEncryptedMachineSharing;
 use crate::e2ee_runtime::desktop_sharing_policy_epoch;
 use crate::error::map_client_err;
 use crate::port::{CatalogEvent, ClientEventKind};
-use crate::rooms::{SESSION_DOC_PREFIX, flock_key};
+use crate::rooms::{SESSION_DOC_PREFIX, flock_key, session_doc_id};
 use crate::runtime::LodyClientRuntime;
 use lody_mobile_projection::{FlockRow, doc_fields_from_meta, session_present};
-use lody_ports::{PlatformCapability, PortError, PortErrorKind, PortResult, WorkspaceId};
+use lody_ports::{
+    PlatformCapability, PortError, PortErrorKind, PortResult, SessionId, WorkspaceId,
+    is_local_workspace_id,
+};
 use loro_repo_client::RepoClient;
 use loro_repo_client::loro_repo_types::{
     ClientRequest, FlockPageCursor, FlockReadBudget, FlockScanQuery, RoomKey, RpcResult, WireValue,
@@ -37,7 +40,6 @@ use tokio::sync::watch;
 use tokio_util::sync::CancellationToken;
 
 const VISIBILITY_CACHE_TTL_MS: u64 = 15_000;
-const LOCAL_WORKSPACE_ID_PREFIX: &str = "lw_";
 const META_PREFIX_SCAN_MAX_ROWS: usize = 512;
 const META_PREFIX_SCAN_MAX_BYTES: usize = 262_144;
 
@@ -47,6 +49,23 @@ static PERSIST_TMP_SEQ: AtomicU64 = AtomicU64::new(1);
 pub(super) enum SessionAccess {
     Read,
     Write,
+}
+
+/// A chat this window may use. Only [`DesktopWindow::authorize_roost_session`] makes one, so code
+/// that takes it does not check the ids or the access again.
+pub(super) struct AuthorizedSession {
+    workspace_id: WorkspaceId,
+    session_id: SessionId,
+}
+
+impl AuthorizedSession {
+    pub(super) fn workspace_id(&self) -> &WorkspaceId {
+        &self.workspace_id
+    }
+
+    pub(super) fn session_id(&self) -> &SessionId {
+        &self.session_id
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -493,7 +512,7 @@ impl DesktopWindow {
         if self.runtime.is_workspace_e2ee(workspace_id) {
             return false;
         }
-        workspace_id.0.starts_with(LOCAL_WORKSPACE_ID_PREFIX)
+        is_local_workspace_id(&workspace_id.0)
             || !self
                 .runtime
                 .control_backend()
@@ -715,6 +734,21 @@ impl DesktopWindow {
             );
         }
         ResolvedVisibility::from_encrypted_views(membership_id, machines_in_meta, views.iter())
+    }
+
+    /// [`Self::authorize_session`] for one Roost chat, with proof of it for the code that follows.
+    pub(super) async fn authorize_roost_session(
+        &self,
+        workspace_id: WorkspaceId,
+        session_id: SessionId,
+        access: SessionAccess,
+    ) -> PortResult<AuthorizedSession> {
+        self.authorize_session(&workspace_id, &session_doc_id(&session_id), access)
+            .await?;
+        Ok(AuthorizedSession {
+            workspace_id,
+            session_id,
+        })
     }
 
     /// Fails unless the account may use this `session-*` or `preview-comment-*` document.

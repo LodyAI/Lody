@@ -18,7 +18,6 @@ const meta = {
       machineName: 'Studio Mac',
       projectName: 'lody',
     },
-    isSharing: false,
     onOpenChange: fn(),
     onConfirm: fn(),
   },
@@ -28,7 +27,3 @@ export default meta;
 type Story = StoryObj<typeof meta>;
 
 export const PrivateMachineAndProject: Story = {};
-
-export const Sharing: Story = {
-  args: { isSharing: true },
-};

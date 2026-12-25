@@ -19,10 +19,12 @@ export type OnboardingStepKey = (typeof ALL_ONBOARDING_STEPS)[number];
 export function getDesktopOnboardingSteps(input: {
   cloudAccount: boolean;
   multiWorkspace: boolean;
+  /** Offers signing in, or starting without an account. */
+  localWorkspaces: boolean;
 }): readonly OnboardingStepKey[] {
   return [
     'ceremony',
-    ...(input.cloudAccount ? (['login'] as const) : []),
+    ...(input.cloudAccount || input.localWorkspaces ? (['login'] as const) : []),
     ...(input.multiWorkspace ? (['workspace'] as const) : []),
     'providers',
     'projects',

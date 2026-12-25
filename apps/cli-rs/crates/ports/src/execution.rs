@@ -450,10 +450,6 @@ pub trait ArtifactRegistryPort: Send + Sync {
         Err(PortError::capability_unavailable("acpLaunchResolver"))
     }
 
-    fn pi_extensions_supported(&self) -> bool {
-        false
-    }
-
     fn discover_pi_extensions(
         &self,
         _provider_env: Option<&BTreeMap<String, String>>,
@@ -810,6 +806,15 @@ pub enum AcpPromptBlock {
         #[serde(skip_serializing_if = "Option::is_none")]
         description: Option<String>,
     },
+}
+
+impl AcpPromptBlock {
+    /// Builds an `Image` block after healing `mime_type` from the Base64 magic prefix.
+    pub fn image_from_base64(data: impl Into<String>, declared_mime: Option<&str>) -> Self {
+        let data = data.into();
+        let mime_type = crate::SessionImageMime::heal_from_base64(&data, declared_mime);
+        Self::Image { data, mime_type }
+    }
 }
 
 pub trait AcpEventSink: Send + Sync {

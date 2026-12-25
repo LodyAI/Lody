@@ -162,9 +162,36 @@ test("undo after a committed chip takes back the text typed since, in the editor
   await page.keyboard.type('tail');
   await expect.poll(async () => (await state(page)).value).toBe(`${withChip.value}tail`);
   await page.keyboard.press(process.platform === 'darwin' ? 'Meta+z' : 'Control+z');
-  // The chip's commit is an owner write, which a textarea cannot undo past; the
-  // text typed after it is still the user's own edit.
   await expect.poll(async () => await state(page)).toEqual(withChip);
+});
+
+test('undo and redo restore a deleted chip and its trailing space in the single history stack', async ({
+  page,
+}) => {
+  await open(page, EDITOR_UNDO);
+  await page.keyboard.type('a ');
+  await insertSkill(page);
+  const withChip = await state(page);
+
+  await page.keyboard.press('Backspace');
+  await expect.poll(async () => (await state(page)).value).toBe(`a ${SKILL_TEXT}`);
+  await page.keyboard.press('Backspace');
+  await expect.poll(async () => (await state(page)).value).toBe('a ');
+  expect((await state(page)).mentions).toEqual([]);
+
+  const undo = process.platform === 'darwin' ? 'Meta+z' : 'Control+z';
+  const redo = process.platform === 'darwin' ? 'Meta+Shift+z' : 'Control+Shift+z';
+  await page.keyboard.press(undo);
+  await expect.poll(async () => (await state(page)).value).toBe(`a ${SKILL_TEXT}`);
+  expect((await state(page)).mentions).toHaveLength(1);
+
+  await page.keyboard.press(undo);
+  await expect.poll(async () => await state(page)).toEqual(withChip);
+
+  await page.keyboard.press(redo);
+  await page.keyboard.press(redo);
+  await expect.poll(async () => (await state(page)).value).toBe('a ');
+  expect((await state(page)).mentions).toEqual([]);
 });
 
 test('pasted plain text keeps its line breaks', async ({ page, context, browserName }) => {

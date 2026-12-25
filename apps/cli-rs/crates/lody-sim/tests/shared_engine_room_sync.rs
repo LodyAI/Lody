@@ -1,18 +1,12 @@
-//! Room sync of a daemon that shares its engine with the desktop windows, against a real Durable
-//! Streams server. Point `RIVERRUN_SQLITE_BIN` at `@loro-dev/sqlite-riverrun`'s binary and run
+//! Room sync of a daemon through its engine, against a real Durable Streams server. Point `RIVERRUN_SQLITE_BIN` at `@loro-dev/sqlite-riverrun`'s binary and run
 //! with `--ignored`.
 
-mod common;
-
-use lody_client::room_sync::EngineRooms;
-use lody_client::{
-    ClientHostBridge, ClientStartConfig, LodyClientPort, LodyClientRuntime, PlaintextStubE2eeEngine,
-};
-use lody_core::{LodyControlBackend, ServerProfile};
+use async_trait::async_trait;
+use lody_client::room_sync::OwnedEngineRooms;
+use lody_core::{EngineRooms, WorkspaceRooms, WorkspaceToken, WorkspaceTokens};
 use lody_engine::LoroEngineHub;
-use lody_ports::{ClockPort, DataPlaneRoom, MachineId, WorkspaceId};
-use lody_sim::SimClock;
-use loro_repo_client::loro_repo_types::{RoomKey, RoostBatchWrite};
+use lody_ports::{DataPlaneRoom, DataPlaneSyncPort, MachineId, PortResult, WorkspaceId};
+use loro_repo_client::loro_repo_types::{RemoteConfig, RoomKey, RoostBatchWrite};
 use loro_repo_client::{ClientOptions, Namespace, NamespaceConfig, RoostWriteBatchOpts};
 use rusqlite::Connection;
 use serde_json::json;
@@ -23,6 +17,7 @@ use std::sync::Arc;
 use std::time::Duration;
 use tempfile::TempDir;
 use tokio::sync::Notify;
+use zeroize::Zeroizing;
 
 const WORKSPACE: &str = "ws-shared-engine";
 const SESSION: &str = "sess-1";
@@ -87,57 +82,40 @@ impl Drop for StreamsServer {
     }
 }
 
-/// One app: an engine, the client that owns its remote, and the daemon's view of that remote.
+struct FixedToken(String);
+
+#[async_trait]
+impl WorkspaceTokens for FixedToken {
+    async fn token(&self, _replaces: Option<&str>) -> PortResult<WorkspaceToken> {
+        Ok(WorkspaceToken {
+            token: Zeroizing::new("workspace-token".to_owned()),
+            gateway_base_url: self.0.clone(),
+            expires_in_ms: 3_600_000,
+        })
+    }
+}
+
+/// One daemon: an engine and the rooms it syncs with it.
 struct Device {
     hub: Arc<LoroEngineHub>,
     ns: Namespace,
-    rooms: EngineRooms,
-    _runtime: Arc<LodyClientRuntime>,
+    rooms: Arc<dyn WorkspaceRooms>,
 }
 
 impl Device {
-    async fn start(name: &str, dir: &Path, server: &StreamsServer) -> Self {
-        let profile = ServerProfile {
-            discovery: lody_core::WellKnownDiscoveryDoc {
-                streams_sync_url: Some(server.url.clone()),
-                ..common::test_profile().discovery
-            },
-            ..common::test_profile()
-        };
-        let data_dir = dir.join(name);
-        let hub = LoroEngineHub::open_dir(&data_dir, MachineId(name.to_owned())).expect("open hub");
-        let backend: Arc<dyn LodyControlBackend> = common::make_backend("user-1");
-        let host_bridge: Arc<dyn ClientHostBridge> = Arc::new(common::SimHostBridge {
-            token: Some("host-token".to_owned()),
-            kek: Arc::default(),
-            passkey: common::MockPasskeyPort,
-        });
-        let runtime = Arc::new(LodyClientRuntime::new(
-            hub.engine().connect_in_process(ClientOptions::default()),
-            backend,
-            host_bridge,
-            Arc::new(PlaintextStubE2eeEngine::default()),
-            Arc::new(SimClock::default()) as Arc<dyn ClockPort>,
-        ));
-        runtime
-            .start(ClientStartConfig {
-                server_profile: profile,
-                base_data_dir: data_dir,
-                initial_workspace_id: None,
-                read_only_offline: false,
-            })
-            .await
-            .expect("start the client");
+    fn start(dir: &Path, name: &str, server: &StreamsServer) -> Self {
+        let hub =
+            LoroEngineHub::open_dir(dir.join(name), MachineId(name.to_owned())).expect("open hub");
+        let client = Arc::new(hub.engine().connect_in_process(ClientOptions::default()));
         let modes = Arc::clone(&hub);
-        let ns = hub
-            .engine()
-            .connect_in_process(ClientOptions::default())
-            .namespace(WORKSPACE, NamespaceConfig::default());
+        let engine_rooms = OwnedEngineRooms::new(Arc::clone(&client), move |ws| {
+            modes.workspace_security_mode(ws)
+        });
+        let tokens = Arc::new(FixedToken(server.url.clone()));
         Self {
-            ns,
-            rooms: EngineRooms::new(&runtime, move |ws| modes.workspace_security_mode(ws)),
+            ns: client.namespace(WORKSPACE, NamespaceConfig::default()),
+            rooms: engine_rooms.open(&ws(), tokens),
             hub,
-            _runtime: runtime,
         }
     }
 
@@ -186,26 +164,22 @@ fn chat() -> DataPlaneRoom {
 async fn downloaded_edits_and_messages_are_not_uploaded_again() {
     let dir = TempDir::new().expect("tempdir");
     let server = StreamsServer::start(dir.path());
-    let phone = Device::start("phone", dir.path(), &server).await;
-    let desktop = Device::start("desktop", dir.path(), &server).await;
+    let phone = Device::start(dir.path(), "phone", &server);
+    let desktop = Device::start(dir.path(), "desktop", &server);
 
     phone.edit_meta("from-phone");
     phone.write_message("hello from the phone").await;
     for room in [DataPlaneRoom::Meta, chat()] {
-        phone.rooms.push(&ws(), &room).await.expect("phone uploads");
+        phone.rooms.push(&room).await.expect("phone uploads");
     }
     let (meta, message) = (server.uploaded("meta"), server.uploaded(SESSION));
     assert!(meta > 0 && message > 0, "the phone uploaded both rooms");
 
     for room in [DataPlaneRoom::Meta, chat()] {
+        desktop.rooms.pull(&room).await.expect("desktop downloads");
         desktop
             .rooms
-            .pull(&ws(), &room)
-            .await
-            .expect("desktop downloads");
-        desktop
-            .rooms
-            .push(&ws(), &room)
+            .push(&room)
             .await
             .expect("nothing left to upload");
     }
@@ -220,7 +194,7 @@ async fn downloaded_edits_and_messages_are_not_uploaded_again() {
     desktop.edit_meta("from-desktop");
     desktop
         .rooms
-        .push(&ws(), &DataPlaneRoom::Meta)
+        .push(&DataPlaneRoom::Meta)
         .await
         .expect("desktop uploads its own edit");
     let own_edit = server.uploaded("meta") - meta;
@@ -231,21 +205,28 @@ async fn downloaded_edits_and_messages_are_not_uploaded_again() {
 }
 
 /// Domain assumption: a message sent on another device wakes the Agent on this one, while the
-/// Agent's own output does not. When the server goes away the room stops counting as live.
+/// Agent's own output does not. When the server goes away the room stops counting as live, and the
+/// daemon knows to try again.
 #[tokio::test(flavor = "multi_thread")]
 #[ignore = "needs RIVERRUN_SQLITE_BIN"]
 async fn a_watched_chat_reports_remote_messages_and_connection_loss() {
     let dir = TempDir::new().expect("tempdir");
     let mut server = StreamsServer::start(dir.path());
-    let phone = Device::start("phone", dir.path(), &server).await;
-    let desktop = Arc::new(Device::start("desktop", dir.path(), &server).await);
+    let phone = Device::start(dir.path(), "phone", &server);
+    let desktop = Arc::new(Device::start(dir.path(), "desktop", &server));
     let changed = Arc::new(Notify::new());
 
+    let confirmed = || {
+        desktop
+            .hub
+            .remote_room_receive_confirmed(&ws(), "default", &chat())
+    };
+    assert!(!confirmed());
     let watching = tokio::spawn({
         let (desktop, changed) = (Arc::clone(&desktop), Arc::clone(&changed));
         async move {
             let on_change = || changed.notify_one();
-            desktop.rooms.watch(&ws(), &chat(), &on_change).await
+            desktop.rooms.watch(&chat(), &on_change).await
         }
     });
     let woken = |why: &'static str| {
@@ -259,17 +240,9 @@ async fn a_watched_chat_reports_remote_messages_and_connection_loss() {
     woken("the baseline reports edits made while nothing watched").await;
 
     desktop.write_message("the Agent's own reply").await;
-    desktop
-        .rooms
-        .push(&ws(), &chat())
-        .await
-        .expect("desktop uploads");
+    desktop.rooms.push(&chat()).await.expect("desktop uploads");
     phone.write_message("a message from the phone").await;
-    phone
-        .rooms
-        .push(&ws(), &chat())
-        .await
-        .expect("phone uploads");
+    phone.rooms.push(&chat()).await.expect("phone uploads");
     woken("the phone's message").await;
     let quiet = tokio::time::timeout(Duration::from_millis(500), changed.notified()).await;
     assert!(
@@ -277,10 +250,83 @@ async fn a_watched_chat_reports_remote_messages_and_connection_loss() {
         "only the phone's message is a remote change"
     );
 
+    tokio::time::timeout(PATIENCE, async {
+        while !confirmed() {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("the reader applied the phone message through the live tail");
+    assert!(
+        !desktop
+            .hub
+            .remote_room_receive_confirmed(&ws(), "other", &chat())
+    );
     server.stop();
     tokio::time::timeout(PATIENCE, watching)
         .await
         .expect("the watch ends when the server is gone")
         .expect("watch task")
         .expect("connection loss is not an error");
+    assert!(!confirmed(), "a stopped watch cannot certify the live tail");
+    let offline = desktop.rooms.pull(&DataPlaneRoom::Meta).await;
+    let err = offline.expect_err("the server is gone");
+    assert!(err.disposition.is_retryable(), "{err:?}");
+}
+
+/// Domain assumption: a daemon that updates from its former sync keeps its unsent edits, uploads
+/// them once, and leaves no second remote behind.
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "needs RIVERRUN_SQLITE_BIN"]
+async fn edits_an_older_daemon_never_sent_are_uploaded_once_after_the_update() {
+    const OLD_REMOTE: &str = "lody-cloud";
+    let dir = TempDir::new().expect("tempdir");
+    let server = StreamsServer::start(dir.path());
+    let old = Device::start(dir.path(), "daemon", &server);
+    old.ns
+        .configure_remote(RemoteConfig {
+            remote_id: OLD_REMOTE.to_owned(),
+            base_url: server.url.clone(),
+            encrypted: false,
+            bucket: Some("lody".to_owned()),
+            space: Some(WORKSPACE.to_owned()),
+            snapshot_zstd: false,
+            paused: true,
+            auth_token: None,
+            routes: Vec::new(),
+            shard_urls: None,
+            aad_domain: None,
+        })
+        .await
+        .expect("register the old remote");
+    old.edit_meta("unsent");
+    old.write_message("an unsent message").await;
+    assert_eq!(server.uploaded(""), 0, "the old daemon was offline");
+    old.hub
+        .suspend_storage()
+        .await
+        .expect("the old daemon exits");
+    drop(old);
+
+    let daemon = Device::start(dir.path(), "daemon", &server);
+    for room in [DataPlaneRoom::Meta, chat()] {
+        daemon.rooms.push(&room).await.expect("the daemon uploads");
+    }
+    let sent = (server.uploaded("meta"), server.uploaded(SESSION));
+    assert!(sent.0 > 0 && sent.1 > 0, "both rooms were uploaded");
+    let remotes = daemon.ns.remote_status(None).await.expect("remotes");
+    let ids: Vec<_> = remotes.iter().map(|r| r.remote_id.as_str()).collect();
+    assert_eq!(ids, ["default"]);
+
+    for room in [DataPlaneRoom::Meta, chat()] {
+        daemon.rooms.push(&room).await.expect("nothing left");
+    }
+    let phone = Device::start(dir.path(), "phone", &server);
+    phone.rooms.pull(&DataPlaneRoom::Meta).await.expect("pull");
+    let row = phone
+        .hub
+        .flock_get_optional(&ws(), &RoomKey::meta(), &["e", "unsent"])
+        .expect("read meta");
+    assert_eq!(row, Some(json!({ "title": "unsent" })));
+    assert_eq!((server.uploaded("meta"), server.uploaded(SESSION)), sent);
 }

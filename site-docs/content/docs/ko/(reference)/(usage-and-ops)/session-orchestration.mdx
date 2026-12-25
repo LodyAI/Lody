@@ -32,7 +32,7 @@ description: 'Lody의 공개 내장 MCP 도구 23개 전체 레퍼런스: 전달
 | `lody_session_chat`           | 기존 세션에 단일 또는 일괄 메시지 전송(`queue`(기본값), `steer`, `interrupt`)                                                                                                                           |
 | `lody_session_queue`          | 실행 중인 턴을 취소하지 않고 아직 시작되지 않은 본인 대기 입력 관리: `list`, `withdraw`, `replace`(최선 노력)                                                                                           |
 | `lody_session_cancel`         | 단일 세션의 실행 중인 턴 중지 요청. 대기 입력은 유지되며 다른 세션 취소나 파일 변경 되돌리기는 수행하지 않음                                                                                            |
-| `lody_session_manage`         | `rename`, `archive`, `settle`, `set_parent`(재배치 또는 `null`로 standalone 분리), `share`(사용자 승인 정적 링크), 그리고 호출 세션 전용 `pr_link`, `pr_unlink`, `pr_list`                              |
+| `lody_session_manage`         | `rename`, `archive`, `settle`(사용자 명시적 요청 시에만), `set_parent`(재배치 또는 `null`로 standalone 분리), `share`(사용자 승인 정적 링크), 그리고 호출 세션 전용 `pr_link`, `pr_unlink`, `pr_list`                              |
 
 ### 조회 및 비동기 Operation
 
@@ -98,7 +98,7 @@ description: 'Lody의 공개 내장 MCP 도구 23개 전체 레퍼런스: 전달
 - **디렉터리 공유 탭 (`useCurrentSessionAsParent: true`)**: 같은 머신에서 실제 디렉터리/워크트리와 커밋되지 않은 파일을 공유하는 하위 탭을 만듭니다. 작업 디렉터리 공유는 대화 기록을 복사하지 않습니다. `workContext`, `standalone: true`, `parentConversationId`와 함께 쓸 수 없습니다.
 - **Fire-and-forget (`standalone: true`)**: 호출자가 완료 수신을 기다리지 않는 독립 최상위 대화를 만듭니다(자동 깨우기 없음). `useCurrentSessionAsParent: true`, `parentConversationId`와 함께 쓸 수 없습니다.
 - **유연한 재배치 (`set_parent`)**: 사용자(사이드바 `⋯`, 헤더, 정보 바)와 에이전트(`lody_session_manage` → `set_parent`) 모두 보관되지 않은 루트 대화를 상위 아래로 붙이거나 `null`로 standalone 분리할 수 있습니다(`openedBySessionId` 유지). 디렉터리 공유 탭은 재배치할 수 없습니다.
-- **접힌 상위 표시 및 `settle`**: 상위 행을 접으면 하위 세션의 주의 상태(`waiting`, `working`, `failed`, `unread`)가 상위에 합산됩니다. 병합된 하위 작업은 **`settle`**(또는 보관)로 활성 주의 상태에서 제거할 수 있습니다.
+- **접힌 상위 표시 및 `settle`**: 상위 행을 접으면 하위 세션의 주의 상태(`waiting`, `working`, `failed`, `unread`)가 상위에 합산됩니다. 완료된 하위 대화는 사용자가 확인할 수 있도록 기본적으로 Focus에 유지되며 에이전트가 자동으로 완료 처리하지 않습니다. 활성 주의 상태에서 제거하려면 직접 **`settle`**(또는 보관)하거나 에이전트에게 `lody_session_manage` → `settle`을 명시적으로 요청하세요.
 
 ## 권한, 한도 및 가드레일
 

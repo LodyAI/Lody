@@ -26,7 +26,7 @@ v2：封存只带不含流名的内容哈希，没有签名；写入者是一个
   [恢复过程](../../../../packages/shared/src/roost-download-state.ts)从头向后读：如果从末尾接入，被跳过的轮次会
   缺在已缓存的历史中间。进度逐页保存，崩溃后可以接着下载。旧游标能证明流存在过时，404 仍是错误。
   Rust daemon 在明文工作区使用自己的游标，改为
-  [更换它的键](../../../../apps/cli-rs/crates/backend/src/roost_transport.rs)。
+  [更换它的键](https://github.com/LodyAI/Lody/blob/9073507c01/apps/cli-rs/crates/backend/src/roost_transport.rs)。
 
 ## 备选方案
 
@@ -51,7 +51,7 @@ v2：封存只带不含流名的内容哈希，没有签名；写入者是一个
 - [daemon 同步](../../../../apps/cli/src/session/roost-streams-sync.test.ts)、
   [远端读取](../../../../apps/cli/src/session/roost-remote-read-sync.test.ts)、
   [网页副本](../../../../packages/components/tests/roost-history-replica.test.ts)和
-  [Rust daemon](../../../../apps/cli-rs/crates/backend/tests/assumptions/roost_transport/wire_v2_upgrade.rs)
+  [Rust daemon](https://github.com/LodyAI/Lody/blob/9073507c01/apps/cli-rs/crates/backend/tests/assumptions/roost_transport/wire_v2_upgrade.rs)
   会重新下载被跳过的历史。
 - [Rust daemon 测试](../../../../apps/cli-rs/crates/engine/tests/support/roost_tests.rs)：机器的写入者 ID 等于
   独立算出的 v1 公钥。

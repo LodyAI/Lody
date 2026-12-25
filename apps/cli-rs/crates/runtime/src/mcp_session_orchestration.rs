@@ -1,7 +1,6 @@
 use crate::loro_session_runner::LoroTurnSettlement;
 use crate::mcp_session_read_helpers::{
     NormalizedSessionMeta, format_iso_millis, resolve_logical_parent_id,
-    resolve_root_conversation_id,
 };
 use crate::text::non_empty_trimmed_owned;
 use crate::{DaemonDependencies, DaemonRuntime};
@@ -14,6 +13,8 @@ mod mcp_inbox_delivery;
 mod mcp_operation_queries;
 #[path = "mcp_operation_reconcile.rs"]
 mod mcp_operation_reconcile;
+#[path = "mcp_session_create.rs"]
+mod mcp_session_create;
 #[path = "mcp_session_orchestration_batch.rs"]
 mod mcp_session_orchestration_batch;
 #[path = "mcp_session_orchestration_chat.rs"]
@@ -37,15 +38,11 @@ use lody_ports::{
 use lody_telemetry::ResultObserveExt as _;
 use mcp_operation_reconcile::find_assistant_preview_in_entries;
 pub(crate) use mcp_operation_reconcile::parse_canonical_command_object;
+use mcp_session_create::{CreateInput, NewSession, ResolveCreateError};
 pub(crate) use mcp_session_orchestration_media::notify_wait_operation;
 use mcp_session_orchestration_media::{
-    build_user_turn_items_with_attachments, parse_wait_timeout_ms, resolve_run_config_for_agent,
-    unpack_defaults_and_meta, validate_and_resolve_attachments,
-};
-use mcp_session_role::{
-    McpCreateCanonicalInput, apply_role_work_context_inheritance,
-    build_mcp_session_create_canonical_command, compose_agent_turn_prompt,
-    resolve_mcp_session_create_role,
+    build_user_turn_items_with_attachments, parse_wait_timeout_ms, unpack_defaults_and_meta,
+    validate_and_resolve_attachments,
 };
 pub(crate) use mcp_session_role::{check_remote_gitlab_capability, resolve_gitlab_project};
 use serde_json::{Value, json};
@@ -565,15 +562,13 @@ pub(crate) fn build_turn_settlement_hook(
                     .ok()
                     .flatten()
                     .and_then(|m| m.history_backend);
-                if meta_backend.as_deref() == Some("roost") {
-                    data_plane
-                        .roost_read_raw_entries(&event.workspace_id, &event.session_id)
-                        .unwrap_or_default()
-                } else {
-                    data_plane
-                        .read_loro_session_history_entries(&event.workspace_id, &event.session_id)
-                        .unwrap_or_default()
-                }
+                data_plane
+                    .read_history_entries(
+                        &event.workspace_id,
+                        &event.session_id,
+                        meta_backend.as_deref() == Some("roost"),
+                    )
+                    .unwrap_or_default()
             } else {
                 Vec::new()
             };
@@ -1108,255 +1103,41 @@ impl DaemonRuntime {
         };
 
         let local_machine_id = self.deps.machine_id.0.clone();
-        let resolved_role = match resolve_mcp_session_create_role(
-            self,
-            data_plane.as_ref(),
-            &req.workspace_id,
-            &requester_uid,
-            &local_machine_id,
-            &req,
-        )? {
-            Ok(role) => role,
-            Err(e) => {
+        let attachment_paths: Vec<String> = validated_attachments
+            .iter()
+            .map(|a| a.resolved_path.to_string_lossy().to_string())
+            .collect();
+        let input = CreateInput {
+            req: &req,
+            prompt: &prompt,
+            extra_meta: &extra_meta,
+            attachments: &attachment_paths,
+            requester_uid: &requester_uid,
+            data_plane: &data_plane,
+            metas: &metas,
+            raw_fields: &raw_fields,
+            chain_depth,
+        };
+        let selection = match self.select_create_target(&input).await? {
+            Ok(selection) => selection,
+            Err(err) => {
+                if let Some((_, ref stored_cmd)) = prechecked_retry
+                    && err.code == "MACHINE_NOT_FOUND"
+                    && stored_cmd.get("machineId").and_then(Value::as_str)
+                        != non_empty_trimmed_owned(req.machine_id.as_deref()).as_deref()
+                {
+                    return Ok(reused_operation_error(&operation_id));
+                }
                 return Ok(AppResponse::McpOrchestration(
-                    McpOrchestrationOutcome::Error { error: e },
+                    McpOrchestrationOutcome::Error { error: err },
                 ));
             }
         };
-
-        let target_machine_id = if let Some(ref role) = resolved_role {
-            role.target.machine_id.clone()
-        } else {
-            match self.resolve_machine_selector(
-                data_plane.as_ref(),
-                &req.workspace_id,
-                &requester_uid,
-                req.machine_id.as_deref(),
-            ) {
-                Ok(mid) => mid,
-                Err(err) => {
-                    if let Some((_, ref stored_cmd)) = prechecked_retry
-                        && err.code == "MACHINE_NOT_FOUND"
-                        && stored_cmd.get("machineId").and_then(Value::as_str)
-                            != non_empty_trimmed_owned(req.machine_id.as_deref()).as_deref()
-                    {
-                        return Ok(reused_operation_error(&operation_id));
-                    }
-                    return Ok(AppResponse::McpOrchestration(
-                        McpOrchestrationOutcome::Error { error: err },
-                    ));
-                }
-            }
-        };
-        let is_remote = target_machine_id != local_machine_id;
-
-        let standalone = req.standalone == Some(true);
-        let invoking_raw_project = raw_fields
-            .get(&req.invoking_session_id.0)
-            .and_then(|m| m.get("project"));
-        let (inherited_work_context, effective_use_current_session_as_parent) =
-            if resolved_role.is_some() {
-                apply_role_work_context_inheritance(
-                    self,
-                    &req.workspace_id,
-                    &requester_uid,
-                    &local_machine_id,
-                    invoking_raw_project,
-                    &target_machine_id,
-                    req.use_current_session_as_parent,
-                    req.work_context.as_ref(),
-                    standalone,
-                    req.parent_conversation_id.is_some(),
-                )
-                .await
-            } else {
-                (None, req.use_current_session_as_parent)
-            };
-        let default_work_context = json!({ "kind": "chat" });
-        let work_context_val = req
-            .work_context
-            .as_ref()
-            .or(inherited_work_context.as_ref())
-            .unwrap_or(&default_work_context);
-        let Some(wc_obj) = work_context_val.as_object() else {
-            return Ok(err_resp(
-                "INVALID_INPUT",
-                "workContext must be an object",
-                false,
-            ));
-        };
-        let wc_kind = wc_obj.get("kind").and_then(Value::as_str).map(str::trim);
-
-        let invoking_meta = metas.get(&req.invoking_session_id.0);
-        if standalone
-            && (effective_use_current_session_as_parent == Some(true)
-                || req
-                    .parent_conversation_id
-                    .as_ref()
-                    .is_some_and(|v| !v.is_null()))
-        {
-            return Ok(err_resp(
-                "INVALID_INPUT",
-                "standalone=true cannot be combined with parentConversationId or useCurrentSessionAsParent",
-                false,
-            ));
-        }
-        if effective_use_current_session_as_parent == Some(true) {
-            if is_remote {
-                return Ok(err_resp(
-                    "INVALID_INPUT",
-                    "useCurrentSessionAsParent=true requires the target session to run on the invoking machine",
-                    false,
-                ));
-            }
-            if invoking_meta.is_some_and(|m| m.parent_session_id.is_some()) {
-                return Ok(err_resp(
-                    "INVALID_INPUT",
-                    "Cannot set useCurrentSessionAsParent=true from a child session that already has parentSessionId",
-                    false,
-                ));
-            }
-            if matches!(wc_kind, Some("local" | "github" | "gitlab"))
-                || wc_obj.get("projectId").is_some_and(|v| !v.is_null())
-                || wc_obj.get("localProjectId").is_some_and(|v| !v.is_null())
-                || wc_obj.get("worktree").is_some_and(|v| !v.is_null())
-                || wc_obj.get("branch").is_some_and(|v| !v.is_null())
-            {
-                return Ok(err_resp(
-                    "INVALID_INPUT",
-                    "useCurrentSessionAsParent=true cannot be combined with a project, worktree, or branch",
-                    false,
-                ));
-            }
-        }
-
-        let parent_conv_explicit_id = match req.parent_conversation_id.as_ref() {
-            Some(Value::Null) => Some(None),
-            Some(Value::String(s)) => {
-                let trimmed = s.trim();
-                if trimmed.is_empty() {
-                    return Ok(err_resp(
-                        "INVALID_INPUT",
-                        "parentConversationId cannot be empty",
-                        false,
-                    ));
-                }
-                if effective_use_current_session_as_parent == Some(true) {
-                    return Ok(err_resp(
-                        "INVALID_INPUT",
-                        "Cannot specify both parentConversationId and useCurrentSessionAsParent=true",
-                        false,
-                    ));
-                }
-                match self.resolve_session_selector(
-                    Some(trimmed),
-                    &req.workspace_id,
-                    &req.invoking_session_id,
-                    &requester_uid,
-                    &metas,
-                ) {
-                    Ok(resolved) => Some(Some(resolved)),
-                    Err(e) => {
-                        return Ok(AppResponse::McpOrchestration(
-                            McpOrchestrationOutcome::Error { error: e },
-                        ));
-                    }
-                }
-            }
-            Some(_) => {
-                return Ok(err_resp(
-                    "INVALID_INPUT",
-                    "parentConversationId must be a string or null",
-                    false,
-                ));
-            }
-            None => None,
-        };
-
-        let agent_cfg_selector = if let Some(ref role) = resolved_role {
-            role.target.agent_config_id.clone()
-        } else if let Some(sel) = non_empty_trimmed_owned(req.agent_config_id.as_deref())
-            .or_else(|| invoking_meta.and_then(|m| m.agent_config_id.clone()))
-        {
-            sel
-        } else {
-            return Ok(err_resp(
-                "INVALID_INPUT",
-                "agentConfigId is required when invoking session has no agentConfigId",
-                false,
-            ));
-        };
-
-        // Manual run-config overrides are stripped when `agentRoleId` is supplied so the
-        // Role's frozen target runConfig remains authoritative.
-        let (
-            effective_mode_id,
-            effective_model_id,
-            effective_config_option_values,
-            effective_memory,
-        ) = if let Some(ref role) = resolved_role {
-            (
-                non_empty_trimmed_owned(
-                    role.target.run_config.get("modeId").and_then(Value::as_str),
-                ),
-                non_empty_trimmed_owned(
-                    role.target
-                        .run_config
-                        .get("modelId")
-                        .and_then(Value::as_str),
-                ),
-                role.target
-                    .run_config
-                    .get("configOptionValues")
-                    .and_then(Value::as_object)
-                    .filter(|m| !m.is_empty())
-                    .map(|m| Value::Object(m.clone())),
-                role.target
-                    .run_config
-                    .get("memory")
-                    .filter(|v| v.is_object())
-                    .cloned(),
-            )
-        } else {
-            (
-                non_empty_trimmed_owned(req.mode_id.as_deref()),
-                non_empty_trimmed_owned(req.model_id.as_deref()),
-                req.config_option_values
-                    .as_ref()
-                    .and_then(|cov| serde_json::to_value(cov).ok()),
-                None,
-            )
-        };
-        let canonical_att_paths: Option<Vec<String>> =
-            (!validated_attachments.is_empty()).then(|| {
-                validated_attachments
-                    .iter()
-                    .map(|a| a.resolved_path.to_string_lossy().to_string())
-                    .collect()
-            });
-
+        let is_remote = selection.is_remote;
+        let standalone = selection.standalone;
         let mut deferred_retry_mismatch = false;
         if let Some((existing_op, stored_cmd)) = prechecked_retry {
-            let candidate_cmd =
-                build_mcp_session_create_canonical_command(&McpCreateCanonicalInput {
-                    workspace_id: &req.workspace_id.0,
-                    invoking_session_id: &req.invoking_session_id.0,
-                    machine_id: &target_machine_id,
-                    prompt: &prompt,
-                    work_context: work_context_val,
-                    agent_config_id: &agent_cfg_selector,
-                    resolved_role: resolved_role.as_ref(),
-                    title: non_empty_trimmed_owned(req.title.as_deref()),
-                    standalone,
-                    parent_conversation_id: &req.parent_conversation_id,
-                    use_current_session_as_parent: effective_use_current_session_as_parent,
-                    delivery_mode: non_empty_trimmed_owned(req.delivery_mode.as_deref()),
-                    mode_id: effective_mode_id.as_deref(),
-                    model_id: effective_model_id.as_deref(),
-                    config_option_values: &effective_config_option_values,
-                    mcp_server_ids: &req.mcp_server_ids,
-                    deadline_seconds: &req.deadline_seconds,
-                });
+            let candidate_cmd = selection.unresolved_command(&input);
             if let Ok(candidate_json) = serde_json::to_string(&candidate_cmd) {
                 let candidate_fp = sha256_hex(&candidate_json);
                 if candidate_fp == existing_op.fingerprint {
@@ -1390,7 +1171,7 @@ impl DaemonRuntime {
                                             &req.workspace_id,
                                             &req.invoking_session_id.0,
                                             &operation_id,
-                                            Some(&target_machine_id),
+                                            Some(&selection.machine_id),
                                             timeout_ms,
                                             snap,
                                         )
@@ -1415,11 +1196,13 @@ impl DaemonRuntime {
                     );
                     let machine_changed = stored_machine
                         .as_deref()
-                        .is_some_and(|stored| stored != target_machine_id);
+                        .is_some_and(|stored| stored != selection.machine_id);
                     let selector_could_normalize = !machine_changed
-                        && (stored_agent_cfg.as_deref() != Some(agent_cfg_selector.as_str())
-                            || wc_kind == Some("local")
-                            || req.mcp_server_ids.as_ref().is_some_and(|v| !v.is_empty()));
+                        && (stored_agent_cfg.as_deref()
+                            != Some(selection.agent_config_selector.as_str())
+                            || selection.work_context_kind() == Some("local")
+                            || req.mcp_server_ids.as_ref().is_some_and(|v| !v.is_empty())
+                            || extra_meta.selects_run_settings());
                     if !selector_could_normalize {
                         return Ok(reused_operation_error(&operation_id));
                     }
@@ -1428,296 +1211,24 @@ impl DaemonRuntime {
             }
         }
 
-        let (target_machine_id, project_value, agent_cfg, mcp_server_ids) = if is_remote {
-            let prepared = match self
-                .prepare_remote_create_target(
-                    &data_plane,
-                    &req.workspace_id,
-                    &requester_uid,
-                    &target_machine_id,
-                    wc_obj,
-                    &agent_cfg_selector,
-                    req.mcp_server_ids.as_deref(),
-                    None,
-                )
-                .await
+        let create = match self.resolve_create(&input, selection, None).await {
+            Ok(create) => create,
+            Err(ResolveCreateError::Lookup(err))
+                if deferred_retry_mismatch && is_target_selector_lookup_error(&err) =>
             {
-                Ok(p) => p,
-                Err(e) => {
-                    if deferred_retry_mismatch && is_target_selector_lookup_error(&e) {
-                        return Ok(reused_operation_error(&operation_id));
-                    }
-                    return Ok(AppResponse::McpOrchestration(
-                        McpOrchestrationOutcome::Error { error: e },
-                    ));
-                }
-            };
-            if prepared.target_machine_id != target_machine_id {
-                return Ok(err_resp(
-                    "SESSION_PERMISSION_DENIED",
-                    "Prepared remote target machine does not match requested machineId",
-                    false,
+                return Ok(reused_operation_error(&operation_id));
+            }
+            Err(err) => {
+                return Ok(AppResponse::McpOrchestration(
+                    McpOrchestrationOutcome::Error {
+                        error: err.into_inner(),
+                    },
                 ));
             }
-            (
-                prepared.target_machine_id,
-                prepared.project_value,
-                prepared.agent_config,
-                prepared.mcp_server_ids,
-            )
-        } else {
-            let project_value: Option<Value> = match wc_kind {
-                Some("chat") => {
-                    if wc_obj.get("projectId").is_some_and(|v| !v.is_null())
-                        || wc_obj.get("localProjectId").is_some_and(|v| !v.is_null())
-                        || wc_obj.get("worktree").is_some_and(|v| !v.is_null())
-                        || wc_obj.get("branch").is_some_and(|v| !v.is_null())
-                    {
-                        return Ok(err_resp(
-                            "INVALID_INPUT",
-                            "workContext.kind='chat' cannot specify projectId, worktree, or branch",
-                            false,
-                        ));
-                    }
-                    None
-                }
-                Some("local") => {
-                    let Some(pid) = wc_obj
-                        .get("projectId")
-                        .or_else(|| wc_obj.get("localProjectId"))
-                        .and_then(Value::as_str)
-                        .map(str::trim)
-                        .filter(|s| !s.is_empty())
-                    else {
-                        return Ok(err_resp(
-                            "INVALID_INPUT",
-                            "workContext.projectId is required when kind='local'",
-                            false,
-                        ));
-                    };
-                    let use_worktree = match wc_obj.get("worktree") {
-                        None | Some(Value::Null) => false,
-                        Some(Value::Bool(b)) => *b,
-                        Some(_) => {
-                            return Ok(err_resp(
-                                "INVALID_INPUT",
-                                "workContext.worktree must be a boolean",
-                                false,
-                            ));
-                        }
-                    };
-                    let branch = match wc_obj.get("branch") {
-                        None | Some(Value::Null) => None,
-                        Some(Value::String(s)) => {
-                            let trimmed = s.trim();
-                            if trimmed.is_empty() {
-                                return Ok(err_resp(
-                                    "INVALID_INPUT",
-                                    "workContext.branch cannot be empty",
-                                    false,
-                                ));
-                            }
-                            Some(trimmed.to_string())
-                        }
-                        Some(_) => {
-                            return Ok(err_resp(
-                                "INVALID_INPUT",
-                                "workContext.branch must be a string",
-                                false,
-                            ));
-                        }
-                    };
-                    let mut proj_map = match data_plane.read_local_project_entry(
-                        &req.workspace_id,
-                        &local_machine_id,
-                        pid,
-                    ) {
-                        Ok(Some(proj)) => {
-                            let name = proj.get("name").and_then(Value::as_str).unwrap_or(pid);
-                            let root_path =
-                                proj.get("rootPath").and_then(Value::as_str).unwrap_or("");
-                            serde_json::Map::from_iter([
-                                ("kind".to_string(), json!("local")),
-                                ("localProjectId".to_string(), json!(pid)),
-                                ("name".to_string(), json!(name)),
-                                ("rootPath".to_string(), json!(root_path)),
-                            ])
-                        }
-                        _ => {
-                            let store_match = self
-                                .deps
-                                .projects
-                                .for_workspace(&req.workspace_id)
-                                .and_then(|s| s.list_projects().ok())
-                                .and_then(|all| all.into_iter().find(|p| p.project_id.0 == pid));
-                            match store_match {
-                                Some(rec) => serde_json::Map::from_iter([
-                                    ("kind".to_string(), json!("local")),
-                                    ("localProjectId".to_string(), json!(rec.project_id.0)),
-                                    ("name".to_string(), json!(rec.name)),
-                                    ("rootPath".to_string(), json!(rec.root_path)),
-                                ]),
-                                None => {
-                                    if deferred_retry_mismatch {
-                                        return Ok(reused_operation_error(&operation_id));
-                                    }
-                                    return Ok(err_resp(
-                                        "PROJECT_NOT_FOUND",
-                                        format!("Local project '{pid}' not found on this machine"),
-                                        false,
-                                    ));
-                                }
-                            }
-                        }
-                    };
-                    if use_worktree {
-                        proj_map.insert("useWorktree".to_string(), json!(true));
-                    }
-                    if let Some(ref b) = branch {
-                        proj_map.insert("branch".to_string(), json!(b));
-                    }
-                    Some(Value::Object(proj_map))
-                }
-                Some("github") => match self
-                    .resolve_github_project(&req.workspace_id, &requester_uid, wc_obj)
-                    .await
-                {
-                    Ok(project) => Some(project),
-                    Err(error) => {
-                        if deferred_retry_mismatch && is_target_selector_lookup_error(&error) {
-                            return Ok(reused_operation_error(&operation_id));
-                        }
-                        return Ok(AppResponse::McpOrchestration(
-                            McpOrchestrationOutcome::Error { error },
-                        ));
-                    }
-                },
-                Some("gitlab") => match resolve_gitlab_project(wc_obj) {
-                    Ok(project) => Some(project),
-                    Err(error) => {
-                        return Ok(AppResponse::McpOrchestration(
-                            McpOrchestrationOutcome::Error { error },
-                        ));
-                    }
-                },
-                _ => {
-                    return Ok(err_resp(
-                        "INVALID_INPUT",
-                        "workContext.kind must be 'chat', 'local', 'github' or 'gitlab'",
-                        false,
-                    ));
-                }
-            };
-            let agent_cfg = match resolve_agent_config(
-                &data_plane,
-                &req.workspace_id,
-                &local_machine_id,
-                &agent_cfg_selector,
-            ) {
-                Ok(cfg) => cfg,
-                Err(e) => {
-                    if deferred_retry_mismatch && is_target_selector_lookup_error(&e) {
-                        return Ok(reused_operation_error(&operation_id));
-                    }
-                    return Ok(AppResponse::McpOrchestration(
-                        McpOrchestrationOutcome::Error { error: e },
-                    ));
-                }
-            };
-            let mcp_server_ids = match req.mcp_server_ids.as_deref() {
-                Some(ids) => match normalize_mcp_server_ids(
-                    &data_plane,
-                    &req.workspace_id,
-                    &local_machine_id,
-                    ids,
-                ) {
-                    Ok(v) => Some(v),
-                    Err(e) => {
-                        if deferred_retry_mismatch && is_target_selector_lookup_error(&e) {
-                            return Ok(reused_operation_error(&operation_id));
-                        }
-                        return Ok(AppResponse::McpOrchestration(
-                            McpOrchestrationOutcome::Error { error: e },
-                        ));
-                    }
-                },
-                None => None,
-            };
-            (target_machine_id, project_value, agent_cfg, mcp_server_ids)
         };
-        let resolved_agent_config_id = agent_cfg
-            .get("id")
-            .and_then(Value::as_str)
-            .unwrap_or(&agent_cfg_selector)
-            .to_string();
-        let cli_type = agent_cfg
-            .get("cliType")
-            .and_then(Value::as_str)
-            .unwrap_or("")
-            .to_string();
-        let agent_type = agent_cfg
-            .get("agentType")
-            .and_then(Value::as_str)
-            .unwrap_or("")
-            .to_string();
+        let target_machine_id = create.selection.machine_id.clone();
 
-        let (effective_mode_id, effective_model_id, effective_config_option_values) =
-            if resolved_role.is_some() {
-                (
-                    effective_mode_id,
-                    effective_model_id,
-                    effective_config_option_values,
-                )
-            } else {
-                match resolve_run_config_for_agent(
-                    data_plane.as_ref(),
-                    &req.workspace_id,
-                    &target_machine_id,
-                    &agent_cfg,
-                    effective_mode_id.as_deref(),
-                    effective_model_id.as_deref(),
-                    req.config_option_values.as_ref(),
-                    &extra_meta,
-                ) {
-                    Ok(rc) => (rc.mode_id, rc.model_id, rc.config_option_values),
-                    Err(err) => {
-                        if deferred_retry_mismatch && is_target_selector_lookup_error(&err) {
-                            return Ok(reused_operation_error(&operation_id));
-                        }
-                        return Ok(AppResponse::McpOrchestration(
-                            McpOrchestrationOutcome::Error { error: err },
-                        ));
-                    }
-                }
-            };
-
-        let mut canonical_command =
-            build_mcp_session_create_canonical_command(&McpCreateCanonicalInput {
-                workspace_id: &req.workspace_id.0,
-                invoking_session_id: &req.invoking_session_id.0,
-                machine_id: &target_machine_id,
-                prompt: &prompt,
-                work_context: work_context_val,
-                agent_config_id: &resolved_agent_config_id,
-                resolved_role: resolved_role.as_ref(),
-                title: non_empty_trimmed_owned(req.title.as_deref()),
-                standalone,
-                parent_conversation_id: &req.parent_conversation_id,
-                use_current_session_as_parent: effective_use_current_session_as_parent,
-                delivery_mode: non_empty_trimmed_owned(req.delivery_mode.as_deref()),
-                mode_id: effective_mode_id.as_deref(),
-                model_id: effective_model_id.as_deref(),
-                config_option_values: &effective_config_option_values,
-                mcp_server_ids: &mcp_server_ids,
-                deadline_seconds: &req.deadline_seconds,
-            });
-        if let Some(ref att) = canonical_att_paths
-            && let Some(obj) = canonical_command.as_object_mut()
-        {
-            obj.insert("attachments".to_string(), json!(att));
-            canonical_command = canonicalize_json(&Value::Object(obj.clone()));
-        }
-        let canonical_command_json = serde_json::to_string(&canonical_command)
+        let canonical_command_json = serde_json::to_string(&create.canonical_command(&input))
             .map_err(|e| PortError::new(PortErrorKind::Internal, e.to_string()))?;
         let fingerprint = sha256_hex(&canonical_command_json);
 
@@ -1745,9 +1256,9 @@ impl DaemonRuntime {
             frozen_config_json: mcp_operation_reconcile::build_frozen_config_json(
                 json!({
                     "targetMachineId": target_machine_id,
-                    "agentConfigId": resolved_agent_config_id,
-                    "cliType": cli_type,
-                    "agentType": agent_type,
+                    "agentConfigId": create.agent_config_id,
+                    "cliType": create.cli_type,
+                    "agentType": create.agent_type,
                 }),
                 trusted_source_turn_id.as_deref(),
             ),
@@ -1855,117 +1366,12 @@ impl DaemonRuntime {
             .and_then(|it| it.user_turn_id.clone())
             .unwrap_or(deterministic_turn_id);
 
-        let child_chain_depth = chain_depth + 1;
-        let now_iso = format_iso_millis(now_ms);
-        let title = non_empty_trimmed_owned(req.title.as_deref())
-            .unwrap_or_else(|| derive_session_title(&prompt));
-        let history_backend = if is_remote {
-            self.resolve_remote_create_history_backend(
-                &data_plane,
-                &req.workspace_id,
-                &target_machine_id,
-                invoking_meta.and_then(|m| m.history_backend.as_deref()),
-            )
-        } else {
-            invoking_meta.and_then(|m| m.history_backend.clone())
-        };
-        let is_roost = history_backend.as_deref() == Some("roost");
-        let root_id = resolve_root_conversation_id(&req.invoking_session_id.0, &metas)
-            .unwrap_or_else(|| req.invoking_session_id.0.clone());
-
-        let mut meta_fields = BTreeMap::new();
-        meta_fields.insert("id".to_string(), json!(target_sid));
-        meta_fields.insert("machineId".to_string(), json!(target_machine_id));
-        meta_fields.insert("userId".to_string(), json!(requester_uid.0));
-        meta_fields.insert("agentConfigId".to_string(), json!(resolved_agent_config_id));
-        meta_fields.insert("cliType".to_string(), json!(cli_type));
-        meta_fields.insert("agentType".to_string(), json!(agent_type));
-        meta_fields.insert("title".to_string(), json!(title));
-        meta_fields.insert("createdAt".to_string(), json!(now_iso));
-        meta_fields.insert("lastMessageAt".to_string(), json!(now_ms));
-        meta_fields.insert("lastActivityAt".to_string(), json!(now_ms));
-        meta_fields.insert("latestUserMsgId".to_string(), json!(user_turn_id));
-        meta_fields.insert("status".to_string(), json!({ "type": "idle" }));
-        meta_fields.insert("isArchived".to_string(), json!(false));
-        meta_fields.insert(
-            "openedBySessionId".to_string(),
-            json!(req.invoking_session_id.0),
-        );
-        meta_fields.insert("openedByRootSessionId".to_string(), json!(root_id));
-        if let Some(hb) = &history_backend {
-            meta_fields.insert("historyBackend".to_string(), json!(hb));
-        }
-        if let Some(proj) = project_value {
-            meta_fields.insert("project".to_string(), proj);
-        }
-        if standalone {
-            meta_fields.insert("parentConversationId".to_string(), Value::Null);
-        } else {
-            match parent_conv_explicit_id {
-                Some(Some(pid)) => {
-                    meta_fields.insert("parentConversationId".to_string(), json!(pid));
-                }
-                Some(None) => {
-                    meta_fields.insert("parentConversationId".to_string(), Value::Null);
-                }
-                None if effective_use_current_session_as_parent == Some(true) => {
-                    meta_fields.insert(
-                        "parentSessionId".to_string(),
-                        json!(req.invoking_session_id.0),
-                    );
-                }
-                None => {}
-            }
-        }
-        if let Some(m) = effective_mode_id.as_deref() {
-            meta_fields.insert("modeId".to_string(), json!(m));
-        }
-        if let Some(m) = effective_model_id.as_deref() {
-            meta_fields.insert("modelId".to_string(), json!(m));
-        }
-        if let Some(ref role) = resolved_role {
-            meta_fields.insert("agentRoleId".to_string(), json!(role.role_id));
-            meta_fields.insert("agentRoleRevision".to_string(), json!(role.revision));
-            meta_fields.insert("agentRoleSnapshot".to_string(), role.snapshot.clone());
-        }
-
-        let effective_prompt = compose_agent_turn_prompt(
-            agent_cfg.get("prompt").and_then(Value::as_str),
-            resolved_role
-                .as_ref()
-                .and_then(|r| r.prompt_prefix.as_deref()),
-            &prompt,
-        );
-
-        let mut cfg_obj = serde_json::Map::new();
-        cfg_obj.insert("prompt".to_string(), json!(effective_prompt));
-        cfg_obj.insert("cliType".to_string(), json!(cli_type));
-        cfg_obj.insert("agentType".to_string(), json!(agent_type));
-        cfg_obj.insert("agentConfigId".to_string(), json!(resolved_agent_config_id));
-        cfg_obj.insert("chainDepth".to_string(), json!(child_chain_depth));
-        if standalone {
-            cfg_obj.insert("_lodyStandaloneCreate".to_string(), json!(true));
-        }
-        if let Some(m) = effective_mode_id.as_deref() {
-            cfg_obj.insert("modeId".to_string(), json!(m));
-        }
-        if let Some(m) = effective_model_id.as_deref() {
-            cfg_obj.insert("modelId".to_string(), json!(m));
-        }
-        if let Some(cov) = effective_config_option_values {
-            cfg_obj.insert("configOptionValues".to_string(), cov);
-        }
-        if let Some(mem) = effective_memory {
-            cfg_obj.insert("memory".to_string(), mem);
-        }
-        if let Some(ids) = mcp_server_ids {
-            cfg_obj.insert("mcpServerIds".to_string(), json!(ids));
-        }
-        if let Some(ref role) = resolved_role {
-            cfg_obj.insert("agentRoleId".to_string(), json!(role.role_id));
-            cfg_obj.insert("agentRoleRevision".to_string(), json!(role.revision));
-            cfg_obj.insert("agentRoleSnapshot".to_string(), role.snapshot.clone());
-        }
+        let NewSession {
+            meta_fields,
+            input_config: mut cfg_obj,
+            effective_prompt,
+            is_roost,
+        } = self.build_new_session(&input, create, &target_sid, &user_turn_id, now_ms);
 
         let staged_blocks = match self
             .stage_attachments_for_target(
@@ -2006,7 +1412,7 @@ impl DaemonRuntime {
 
         let author = build_delegated_author(
             &req.invoking_session_id.0,
-            invoking_meta,
+            metas.get(&req.invoking_session_id.0),
             trusted_source_turn_id.as_deref(),
         );
         let existing_target_meta = data_plane
@@ -2014,11 +1420,6 @@ impl DaemonRuntime {
             .ok()
             .flatten()
             .filter(|m| m.contains_key("createdAt") || m.contains_key("latestUserMsgId"));
-        let target_machine_id = meta_fields
-            .get("machineId")
-            .and_then(Value::as_str)
-            .unwrap_or("")
-            .to_owned();
         let target_local_projects =
             crate::machine_input_intent::extract_touched_local_project_ids_btree(
                 Some(&meta_fields),
@@ -2043,12 +1444,9 @@ impl DaemonRuntime {
                     &meta_fields,
                 )?;
             }
-            let existing_entries = if is_roost {
-                data_plane.roost_read_raw_entries(&req.workspace_id, &target_sid)
-            } else {
-                data_plane.read_loro_session_history_entries(&req.workspace_id, &target_sid)
-            }
-            .unwrap_or_default();
+            let existing_entries = data_plane
+                .read_history_entries(&req.workspace_id, &target_sid, is_roost)
+                .unwrap_or_default();
             let already_has_turn = existing_entries.iter().any(|e| {
                 e.get("role").and_then(Value::as_str) == Some("user")
                     && e.get("id").and_then(Value::as_str) == Some(user_turn_id.as_str())
@@ -2081,7 +1479,7 @@ impl DaemonRuntime {
                         text: prompt.clone(),
                         items: turn_items,
                         input_config,
-                        timestamp: now_iso,
+                        timestamp: format_iso_millis(now_ms),
                         e2ee_intent,
                         derived_from,
                     },

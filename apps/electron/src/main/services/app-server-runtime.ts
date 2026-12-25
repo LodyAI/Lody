@@ -13,9 +13,14 @@ import {
   extractIncompatibleE2eeWorkspaces,
   type IncompatibleE2eeWorkspace
 } from '../../shared/rust-e2ee-incompatibility'
-import type { AppServerWindowScope, InitializeResult } from '../../shared/app-server-wire'
+import {
+  LOCAL_WORKSPACES_SCOPE,
+  type AppServerWindowScope,
+  type InitializeResult
+} from '../../shared/app-server-wire'
 import {
   initAppServerCutoverSwitch,
+  localWorkspacesAvailable,
   type AppServerCutoverSwitch
 } from '../app-server-cutover-switch'
 import { desktopInstallationProfile, isLocalPlatform, readLocalPlatformSnapshot } from '../platform'
@@ -380,6 +385,10 @@ export class AppServerRuntime {
         if (!spawnEnv.LODY_PLATFORM) {
           spawnEnv.LODY_PLATFORM = this.checkLocalPlatform() ? 'local' : 'cloud'
         }
+        if (spawnEnv.LODY_CA_BUNDLE) {
+          // The engine's cloud sync reads extra roots from this variable only.
+          spawnEnv.LORO_STREAMS_EXTRA_CA_CERTS ??= spawnEnv.LODY_CA_BUNDLE
+        }
         const args = [
           'serve',
           '--host-secret-stdin',
@@ -693,7 +702,8 @@ export class AppServerRuntime {
       this.onAgentSubsystemStateChanged?.()
 
       const confirmedUserId = this.authService?.getCachedSessionIdentity().userId ?? null
-      if (nextUserId !== null && confirmedUserId === nextUserId) {
+      // Without an account the Agent goes on in the local workspaces.
+      if (confirmedUserId === nextUserId) {
         if (this.getLocalAgentAutoStartEnabled()) {
           await this.runAgentSubsystemToggle(true).catch((error) => {
             this.logWarn(
@@ -702,7 +712,7 @@ export class AppServerRuntime {
             )
           })
         } else {
-          await this.startWorkspaceClientLocked(owner, nextUserId)
+          await this.startWorkspaceClientLocked(owner, nextUserId ?? undefined)
         }
       }
     })
@@ -1596,7 +1606,7 @@ export class AppServerRuntime {
     const userId = identity?.userId ?? null
     return {
       accountId: userId ?? 'unauthenticated',
-      workspaceIds: userId ? ['*'] : [],
+      workspaceIds: userId ? ['*'] : localWorkspacesAvailable() ? [LOCAL_WORKSPACES_SCOPE] : [],
       accountEpoch: this.accountEpoch,
       workspaceEpoch: this.workspaceEpoch
     }

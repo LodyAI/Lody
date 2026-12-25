@@ -71,22 +71,23 @@ export function E2eeMemberActions(props: {
       : member.role === 'admin'
         ? ['member']
         : ['admin'];
-  const run = async (work: () => Promise<void>, inDialog = false) => {
+  const run = async (work: () => Promise<void>, transfer = false) => {
+    setConfirming(false);
+    setTransferring(false);
     setPending(true);
     setFailure(undefined);
     props.onError?.(undefined);
     try {
       await work();
-      if (mountedRef.current) setConfirming(false);
     } catch (error) {
       const kind = managementFailureKind(error);
-      const message = transferring
+      const message = transfer
         ? workspaceTransferErrorKey(error)
         : kind === 'generic'
           ? 'e2ee.members.failed'
           : `e2ee.members.error.${kind}`;
       if (mountedRef.current) setFailure(message);
-      if (!inDialog) props.onError?.(message);
+      props.onError?.(message);
     } finally {
       if (mountedRef.current) setPending(false);
     }
@@ -160,17 +161,12 @@ export function E2eeMemberActions(props: {
           )}
         </Menu.Content>
       </Menu.Root>
-      {failure && !confirming && !transferring && !props.onError && (
+      {failure && !props.onError && (
         <Alert.Root tone="warning">
           <Alert.Description>{t(failure)}</Alert.Description>
         </Alert.Root>
       )}
-      <Dialog.Root
-        open={transferring}
-        onOpenChange={(open) => {
-          if (!pending) setTransferring(open);
-        }}
-      >
+      <Dialog.Root open={transferring} onOpenChange={setTransferring}>
         <Dialog.Content
           data-testid="e2ee-member-transfer-dialog"
           data-membership-id={member.membershipId}
@@ -191,23 +187,15 @@ export function E2eeMemberActions(props: {
             <li>{t('e2ee.members.transferEffectYou')}</li>
             <li>{t('e2ee.members.transferEffectRecord')}</li>
           </ul>
-          {failure && (
-            <Alert.Root tone="warning">
-              <Alert.Description>{t(failure)}</Alert.Description>
-            </Alert.Root>
-          )}
           <Dialog.Footer>
-            <Button variant="ghost" disabled={pending} onClick={() => setTransferring(false)}>
+            <Button variant="ghost" onClick={() => setTransferring(false)}>
               {t('common.cancel')}
             </Button>
             <Button
               data-testid="e2ee-member-transfer-confirm"
               disabled={pending || !member.devices.some((device) => device.kind === 'personal')}
               onClick={() => {
-                void run(async () => {
-                  await management.transfer!(member.membershipId);
-                  if (mountedRef.current) setTransferring(false);
-                }, true);
+                void run(() => management.transfer!(member.membershipId), true);
               }}
             >
               {t('e2ee.members.transfer')}
@@ -215,12 +203,7 @@ export function E2eeMemberActions(props: {
           </Dialog.Footer>
         </Dialog.Content>
       </Dialog.Root>
-      <Dialog.Root
-        open={confirming}
-        onOpenChange={(open) => {
-          if (!pending) setConfirming(open);
-        }}
-      >
+      <Dialog.Root open={confirming} onOpenChange={setConfirming}>
         <Dialog.Content
           data-testid="e2ee-member-remove-dialog"
           data-membership-id={member.membershipId}
@@ -246,13 +229,8 @@ export function E2eeMemberActions(props: {
               {t('e2ee.members.rotateWithRemoval')}
             </label>
           )}
-          {failure && (
-            <Alert.Root tone="warning">
-              <Alert.Description>{t(failure)}</Alert.Description>
-            </Alert.Root>
-          )}
           <Dialog.Footer>
-            <Button variant="ghost" disabled={pending} onClick={() => setConfirming(false)}>
+            <Button variant="ghost" onClick={() => setConfirming(false)}>
               {t('common.cancel')}
             </Button>
             <Button
@@ -264,7 +242,7 @@ export function E2eeMemberActions(props: {
                   await management.remove(member.membershipId);
                   if (rotateAfter && management.rotate && !management.removalRotatesKey)
                     await props.replaceKey(management.rotate);
-                }, true);
+                });
               }}
             >
               {t('e2ee.members.remove')}

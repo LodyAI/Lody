@@ -541,8 +541,7 @@ export type MachineDetailPaneProps = {
   onRestoreIdentity?: (source: MachineId, target: MachineId) => Promise<void>;
   restoreIdentityCandidates?: MachineViewMeta[];
   canRevokeCredentials?: boolean;
-  /** Must reject on failure so the confirm dialog stays open; the callback owns
-   *  surfacing the error (toast) exactly once. */
+  /** Runs after the confirm dialog has closed; the callback surfaces its own failure once. */
   onRevokeCredentials?: () => Promise<void>;
   monitorSnapshot?: MachineMonitorSnapshot | null;
   monitorState?: MachineMonitorViewState;
@@ -1229,8 +1228,10 @@ function SupportedMachineDetailPane(props: MachineDetailPaneProps) {
                         'settings.devices.credentials.disconnect',
                         'Revoke machine access'
                       )}
+                      disabled={revoking}
                       onClick={() => setRevokeOpen(true)}
                     >
+                      {revoking ? <Spinner size="small" /> : null}
                       {t('settings.devices.credentials.disconnect', 'Revoke machine access')}
                     </Button>
                   </CompactRow>
@@ -1259,9 +1260,10 @@ function SupportedMachineDetailPane(props: MachineDetailPaneProps) {
                         'workspace.machines.removeFromWorkspace',
                         'Remove from workspace'
                       )}
-                      disabled={!canDelete}
+                      disabled={!canDelete || deleting}
                       onClick={() => setDeleteOpen(true)}
                     >
+                      {deleting ? <Spinner size="small" /> : null}
                       {t('workspace.machines.removeAction', 'Remove')}
                     </Button>
                   </CompactRow>
@@ -1440,9 +1442,14 @@ function SupportedMachineDetailPane(props: MachineDetailPaneProps) {
                               'settings.devices.credentials.disconnect',
                               'Revoke machine access'
                             )}
+                            disabled={revoking}
                             onClick={() => setRevokeOpen(true)}
                           >
-                            <Unplug {...stylex.props(styles.iconFill)} />
+                            {revoking ? (
+                              <Spinner size="small" />
+                            ) : (
+                              <Unplug {...stylex.props(styles.iconFill)} />
+                            )}
                           </Button>
                         }
                       />
@@ -1464,10 +1471,14 @@ function SupportedMachineDetailPane(props: MachineDetailPaneProps) {
                                 'workspace.machines.removeFromWorkspace',
                                 'Remove from workspace'
                               )}
-                              disabled={!canDelete}
+                              disabled={!canDelete || deleting}
                               onClick={() => setDeleteOpen(true)}
                             >
-                              <LogOut {...stylex.props(styles.icon14)} />
+                              {deleting ? (
+                                <Spinner size="small" />
+                              ) : (
+                                <LogOut {...stylex.props(styles.icon14)} />
+                              )}
                               {t('workspace.machines.removeFromWorkspace', 'Remove from workspace')}
                             </Button>
                           </span>
@@ -1604,7 +1615,7 @@ function SupportedMachineDetailPane(props: MachineDetailPaneProps) {
                               onClick={() => {
                                 setDeleteOpen(true);
                               }}
-                              disabled={!canDelete}
+                              disabled={!canDelete || deleting}
                               tone="destructive"
                               icon={LogOut}
                             >
@@ -1815,17 +1826,13 @@ function SupportedMachineDetailPane(props: MachineDetailPaneProps) {
             </AlertDialog.Description>
           </AlertDialog.Header>
           <AlertDialog.Footer>
-            <AlertDialog.Cancel disabled={deleting}>
-              {t('common.cancel', 'Cancel')}
-            </AlertDialog.Cancel>
+            <AlertDialog.Cancel>{t('common.cancel', 'Cancel')}</AlertDialog.Cancel>
             <Button
-              disabled={deleting}
               onClick={() => {
                 void handleDelete();
               }}
               variant="destructive"
             >
-              {deleting && <Spinner size="small" />}
               {t('workspace.machines.removeAction', 'Remove')}
             </Button>
           </AlertDialog.Footer>
@@ -1847,24 +1854,18 @@ function SupportedMachineDetailPane(props: MachineDetailPaneProps) {
             </AlertDialog.Description>
           </AlertDialog.Header>
           <AlertDialog.Footer>
-            <AlertDialog.Cancel disabled={revoking}>
-              {t('common.cancel', 'Cancel')}
-            </AlertDialog.Cancel>
+            <AlertDialog.Cancel>{t('common.cancel', 'Cancel')}</AlertDialog.Cancel>
             <Button
-              disabled={revoking}
               onClick={() => {
+                setRevokeOpen(false);
                 setRevoking(true);
+                // A failure is reported by the callback itself.
                 void onRevokeCredentials?.()
-                  .then(() => setRevokeOpen(false))
-                  .catch(() => {
-                    // Failure: the callback surfaces the error toast itself;
-                    // keep the dialog open so "still not revoked" stays visible.
-                  })
+                  .catch(() => undefined)
                   .finally(() => setRevoking(false));
               }}
               variant="destructive"
             >
-              {revoking ? <Spinner size="small" /> : null}
               {t('settings.devices.credentials.disconnect', 'Revoke machine access')}
             </Button>
           </AlertDialog.Footer>

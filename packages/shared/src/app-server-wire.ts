@@ -263,6 +263,10 @@ export type BridgeBinaryInboundKind =
   | 'doc_remote_update'
   | 'encrypted_attachment_chunk';
 
+/** In `workspaceIds`: every local workspace. They belong to this machine, so they open
+ * without an account. */
+export const LOCAL_WORKSPACES_SCOPE = 'lw_*';
+
 export interface AppServerWindowScope {
   accountId: string;
   workspaceIds: readonly string[];

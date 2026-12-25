@@ -251,15 +251,9 @@ async fn read_replay_entries(
     let dp = Arc::clone(data_plane);
     let ws = workspace_id.clone();
     let sid = session_id.to_string();
-    tokio::task::spawn_blocking(move || {
-        if is_roost {
-            dp.roost_read_raw_entries(&ws, &sid)
-        } else {
-            dp.read_loro_session_history_entries(&ws, &sid)
-        }
-    })
-    .await
-    .map_err(|e| PortError::new(lody_ports::PortErrorKind::Internal, format!("{e}")))?
+    tokio::task::spawn_blocking(move || dp.read_history_entries(&ws, &sid, is_roost))
+        .await
+        .map_err(|e| PortError::new(lody_ports::PortErrorKind::Internal, format!("{e}")))?
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq)]

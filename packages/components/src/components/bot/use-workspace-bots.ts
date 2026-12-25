@@ -5,8 +5,11 @@ import {
   type WorkspaceBot,
 } from '@lody/shared';
 import { useEffect, useMemo, useState } from 'react';
-import { useWorkspaceCatalog } from '@/hooks/use-workspace-catalog';
-import { useWorkspaceBotsCatalog } from '@/hooks/use-workspace-bots-catalog';
+import {
+  resolveBotAvatarUrl,
+  useAllWorkspaceBotCollabRequests,
+  useWorkspaceBotsCatalog,
+} from '@/hooks/use-workspace-bots-catalog';
 import { useWorkspaceMembers } from '@/hooks/use-workspace-members';
 import type { SessionSendState } from '@/lib/session-send-status';
 import { resolveWorkspaceMemberDisplayName } from './bot-collab-request-send';
@@ -23,6 +26,7 @@ import type { SidebarSpecialistBotItem } from './sidebar-specialist-bots-section
 
 interface WorkspaceBotsState {
   primaryBot: WorkspaceBot | null;
+  primaryBotAvatarUrl: string | null;
   primaryBotSession: SessionMeta | null;
   primaryBotBadgeCount: number;
   specialistBots: WorkspaceBot[];
@@ -52,11 +56,12 @@ export function useWorkspaceBots({
   liveSessionStatuses: ReadonlyMap<string, SessionStatus>;
   sendStates: Readonly<Record<string, SessionSendState>>;
 }): WorkspaceBotsState {
-  const { botWorkItemsByBotId, botRequestsByBotId } = useWorkspaceCatalog();
+  const botRequestsByBotId = useAllWorkspaceBotCollabRequests(enabled);
   const {
     primaryBot: catalogPrimaryBot,
     specialistBots: catalogSpecialistBots,
     sharedBots: catalogSharedBots,
+    avatarsByBotId,
   } = useWorkspaceBotsCatalog();
   const { members } = useWorkspaceMembers();
 
@@ -155,7 +160,7 @@ export function useWorkspaceBots({
             childSessionsByParent,
             botSessionId: primaryBot.activeSessionId,
             botId: primaryBot.id,
-            workItems: botWorkItemsByBotId[primaryBot.id],
+            workItems: undefined,
             currentUserId,
             liveSessionStatuses,
             sendStates,
@@ -164,7 +169,6 @@ export function useWorkspaceBots({
     [
       allActiveSessions,
       botRequestsByBotId,
-      botWorkItemsByBotId,
       childSessionsByParent,
       currentUserId,
       enabled,
@@ -196,7 +200,7 @@ export function useWorkspaceBots({
             childSessionsByParent,
             botSessionId: bot.activeSessionId,
             botId: bot.id,
-            workItems: botWorkItemsByBotId[bot.id],
+            workItems: undefined,
             currentUserId,
             liveSessionStatuses,
             sendStates,
@@ -210,7 +214,7 @@ export function useWorkspaceBots({
           id: bot.id,
           name: bot.name,
           description: bot.description,
-          avatarUrl: bot.avatarUrl ?? null,
+          avatarUrl: resolveBotAvatarUrl(bot, avatarsByBotId),
           isPublic: bot.visibility === 'workspace',
           canManage: true,
           badgeCount: badgeCount > 0 ? badgeCount : undefined,
@@ -218,8 +222,8 @@ export function useWorkspaceBots({
       }),
     [
       allActiveSessions,
+      avatarsByBotId,
       botRequestsByBotId,
-      botWorkItemsByBotId,
       childSessionsByParent,
       currentUserId,
       liveSessionStatuses,
@@ -257,7 +261,7 @@ export function useWorkspaceBots({
           id: bot.id,
           name: bot.name,
           description: bot.description,
-          avatarUrl: bot.avatarUrl ?? null,
+          avatarUrl: resolveBotAvatarUrl(bot, avatarsByBotId),
           isPublic: true,
           canManage: false,
           ownerLabel: memberNameByUserId.get(bot.ownerUserId),
@@ -266,6 +270,7 @@ export function useWorkspaceBots({
       }),
     [
       allActiveSessions,
+      avatarsByBotId,
       childSessionsByParent,
       currentUserId,
       liveSessionStatuses,
@@ -279,6 +284,7 @@ export function useWorkspaceBots({
 
   return {
     primaryBot,
+    primaryBotAvatarUrl: resolveBotAvatarUrl(primaryBot, avatarsByBotId),
     primaryBotSession,
     primaryBotBadgeCount,
     specialistBots,

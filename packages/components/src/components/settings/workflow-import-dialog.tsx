@@ -1,3 +1,4 @@
+import { runConfirmedAction } from '@/lib/run-confirmed-action';
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import * as stylex from '@stylexjs/stylex';
 import { useAtomValue } from 'jotai';
@@ -200,7 +201,6 @@ export function WorkflowImportDialogView({
   const [planning, setPlanning] = useState(false);
   const [decisions, setDecisions] = useState<Record<string, RowDecision>>({});
   const [slugDrafts, setSlugDrafts] = useState<Record<string, string>>({});
-  const [busy, setBusy] = useState(false);
   const [error, setError] = useState('');
   const openedFor = useRef<string | null>(null);
 
@@ -337,28 +337,29 @@ export function WorkflowImportDialogView({
     [recipe, t]
   );
 
-  async function submit() {
+  function submit() {
     if (!service || !recipe || !machineId || !agentConfigId) return;
-    setBusy(true);
-    setError('');
-    try {
-      const overrides: Record<string, RowDecision> = { ...decisions };
-      for (const [path, value] of Object.entries(slugDrafts)) {
-        const slug = value.trim();
-        if (slug) overrides[path] = { ...overrides[path], slug };
-      }
-      await service.apply(
-        recipe,
-        { machineId, agentConfigId, timeZone, applyRecommendations: useRecommendations },
-        { receiptId: targetId ?? undefined, decisions: overrides }
-      );
-      onApplied();
-      onOpenChange(false);
-    } catch (cause) {
-      setError(cause instanceof Error ? cause.message : String(cause));
-    } finally {
-      setBusy(false);
+    const overrides: Record<string, RowDecision> = { ...decisions };
+    for (const [path, value] of Object.entries(slugDrafts)) {
+      const slug = value.trim();
+      if (slug) overrides[path] = { ...overrides[path], slug };
     }
+    onOpenChange(false);
+    void runConfirmedAction(
+      t,
+      async () => {
+        await service.apply(
+          recipe,
+          { machineId, agentConfigId, timeZone, applyRecommendations: useRecommendations },
+          { receiptId: targetId ?? undefined, decisions: overrides }
+        );
+        onApplied();
+      },
+      {
+        pendingTitle: t('common.saving'),
+        failureTitle: t('common.saveNamedFailed', { name: recipe.title }),
+      }
+    );
   }
 
   const decide = (path: string, patch: RowDecision) =>
@@ -490,10 +491,10 @@ export function WorkflowImportDialogView({
       : updating
         ? t('workflow.applyAction', 'Apply {{count}} updates', { count: writing })
         : t('workflow.installAction', 'Install {{count}} items', { count: writing });
-  const disabled = planning || busy || upToDate || (!(step < 3 && !finishesHere) && writing === 0);
+  const disabled = planning || upToDate || (!(step < 3 && !finishesHere) && writing === 0);
 
   return (
-    <Dialog.Root open={open} onOpenChange={(next) => !busy && onOpenChange(next)}>
+    <Dialog.Root open={open} onOpenChange={onOpenChange}>
       <Dialog.Content data-testid="workflow-import-dialog">
         <Dialog.Header>
           <Dialog.Title>
@@ -694,11 +695,11 @@ export function WorkflowImportDialogView({
           ) : null}
         </div>
         <Dialog.Footer>
-          <Button variant="secondary" disabled={busy} onClick={() => onOpenChange(false)}>
+          <Button variant="secondary" onClick={() => onOpenChange(false)}>
             {t('common.cancel', 'Cancel')}
           </Button>
           {step === 3 ? (
-            <Button variant="secondary" disabled={busy} onClick={() => setStep(2)}>
+            <Button variant="secondary" onClick={() => setStep(2)}>
               {t('workflow.back', 'Back')}
             </Button>
           ) : null}
@@ -707,10 +708,9 @@ export function WorkflowImportDialogView({
             disabled={disabled}
             onClick={() => {
               if (step < 3 && !finishesHere) setStep(step + 1);
-              else void submit();
+              else submit();
             }}
           >
-            {busy ? <Spinner size="small" /> : null}
             {label}
           </Button>
         </Dialog.Footer>

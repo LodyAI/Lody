@@ -8,6 +8,7 @@ use lody_app::{
 };
 use lody_ports::encode_uri_component;
 use lody_ports::format_iso_millis;
+use lody_ports::is_sensitive_acp_config_id;
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
 use sha2::{Digest, Sha256};
@@ -426,20 +427,6 @@ where
     Ok(None)
 }
 
-pub(super) fn is_sensitive_acp_config_option_id(config_id: &str) -> bool {
-    let lower = config_id.to_ascii_lowercase();
-    lower.contains("api_key")
-        || lower.contains("api-key")
-        || lower.contains("apikey")
-        || lower.contains("auth")
-        || lower.contains("bearer")
-        || lower.contains("credential")
-        || lower.contains("password")
-        || lower.contains("passwd")
-        || lower.contains("secret")
-        || lower.contains("token")
-}
-
 fn runtime_override_source_version_suffix(runtime_overrides: Option<&Value>) -> Option<String> {
     let overrides = runtime_overrides.and_then(Value::as_object)?;
     if overrides.is_empty() {
@@ -534,7 +521,7 @@ fn summarize_run_config_capabilities(capability: Option<&Value>) -> Value {
             let Some(id) = opt.get("id").and_then(Value::as_str) else {
                 continue;
             };
-            if is_sensitive_acp_config_option_id(id) {
+            if is_sensitive_acp_config_id(id) {
                 continue;
             }
             let Some(name) = opt.get("name").and_then(Value::as_str) else {
@@ -879,7 +866,7 @@ pub(super) fn sanitize_role_run_config(raw: Option<&Value>) -> Value {
     if let Some(vals) = obj.get("configOptionValues").and_then(Value::as_object) {
         let mut clean = Map::new();
         for (k, v) in vals {
-            if !is_sensitive_acp_config_option_id(k) && (v.is_string() || v.is_boolean()) {
+            if !is_sensitive_acp_config_id(k) && (v.is_string() || v.is_boolean()) {
                 clean.insert(k.clone(), v.clone());
             }
         }

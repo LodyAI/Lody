@@ -1085,6 +1085,7 @@ mod moved_tests {
         impl ApplicationService for SwitchAccountRpcService {
             fn resolve_session_tool_account_binding(
                 &self,
+                _workspace_id: &WorkspaceId,
             ) -> PortResult<SessionToolAccountBinding> {
                 Ok(self.binding.lock().clone())
             }
@@ -1619,7 +1620,7 @@ mod moved_tests {
         let home_dir_srv = home_dir.clone();
         let ext_srv = external_shutdown.clone();
         let serve_task = tokio::spawn(async move {
-            serve_local_daemon_with_options(
+            serve_local_daemon(
                 &data_dir_srv,
                 &home_dir_srv,
                 "lody-oss",
@@ -1768,7 +1769,7 @@ mod moved_tests {
         let home_dir_srv = home_dir.clone();
         let ext_srv = external_shutdown.clone();
         let serve_task = tokio::spawn(async move {
-            serve_local_daemon_with_options(
+            serve_local_daemon(
                 &data_dir_srv,
                 &home_dir_srv,
                 "lody-oss",
@@ -2227,7 +2228,7 @@ mod moved_tests {
             clock: Arc::new(VirtualClock::new(1_760_000_000_000)),
         });
         let serve_task = tokio::spawn(async move {
-            serve_local_daemon_with_options(
+            serve_local_daemon(
                 &dd_srv,
                 &hd_srv,
                 "lody-oss",

@@ -8,7 +8,7 @@ use crate::kernel_action_exec::{
 };
 use crate::loro_session_lifecycle::{
     SessionSlotMap, SupervisorWakeCallback, collect_active_session_ids,
-    collect_busy_or_draining_session_ids, wait_for_slot_drain_finish,
+    collect_busy_or_draining_session_ids, is_busy_or_draining, wait_for_slot_drain_finish,
 };
 use crate::machine_monitor::ResidentAgent;
 use crate::session_history_sink::{
@@ -161,17 +161,7 @@ impl LoroSessionRunner {
         &self,
         workspace_id: &WorkspaceId,
     ) -> PortResult<WorkspaceSecurityMode> {
-        match self.deps.engine.read_workspace_security_mode(workspace_id) {
-            Ok(mode) => Ok(mode),
-            Err(err)
-                if err.kind == lody_ports::PortErrorKind::Unavailable
-                    && !self.deps.engine.is_connected()
-                    && workspace_id.0 == "local" =>
-            {
-                Ok(WorkspaceSecurityMode::Plaintext)
-            }
-            Err(err) => Err(err),
-        }
+        crate::cloud_mounts::resolve_workspace_mode(self.deps.engine.as_ref(), workspace_id)
     }
 
     pub(super) fn current_permission_timeout_ms(&self) -> u64 {
@@ -460,13 +450,10 @@ impl LoroSessionRunner {
                             .is_some_and(|id| id == tid)
                 })
             };
-            let raw_entry = if is_roost {
-                dp.roost_read_raw_entries(&ws, &sid).ok().and_then(find_in)
-            } else {
-                dp.read_loro_session_history_entries(&ws, &sid)
-                    .ok()
-                    .and_then(find_in)
-            };
+            let raw_entry = dp
+                .read_history_entries(&ws, &sid, is_roost)
+                .ok()
+                .and_then(find_in);
             let meta_fields = dp.read_session_meta_fields_map(&ws, &sid).ok().flatten();
             (raw_entry, meta_fields)
         })
@@ -1141,6 +1128,14 @@ impl LoroSessionRunner {
 
     pub(crate) fn busy_or_draining_session_ids(&self) -> Vec<String> {
         collect_busy_or_draining_session_ids(&self.slots, self.deps.clock.now_epoch_ms().as_u64())
+    }
+
+    pub(crate) fn is_workspace_busy(&self, workspace_id: &WorkspaceId) -> bool {
+        let now_ms = self.deps.clock.now_epoch_ms().as_u64();
+        let slots = self.slots.lock();
+        slots.iter().any(|((workspace, _), slot)| {
+            *workspace == workspace_id.0 && is_busy_or_draining(&slot.lock(), now_ms)
+        })
     }
 
     pub(crate) fn spawn_tracked_task<F>(&self, handle: &tokio::runtime::Handle, fut: F)

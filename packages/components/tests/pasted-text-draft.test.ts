@@ -6,7 +6,9 @@ import {
   getPastedTextClipboardTextForSelection,
   insertPastedTextDraft,
   isPastedTextTooLarge,
+  readPastedTextMentionMeta,
   restoreMessageQuoteDrafts,
+  toPastedTextMentionMeta,
 } from '../src/lib/pasted-text-draft';
 import {
   loadConversationQuoteDraft,
@@ -224,5 +226,22 @@ describe('isPastedTextTooLarge', () => {
     expect(isPastedTextTooLarge(character.repeat(49_999))).toBe(false);
     expect(isPastedTextTooLarge(character.repeat(50_000))).toBe(true);
     expect(isPastedTextTooLarge(character.repeat(50_001))).toBe(true);
+  });
+});
+
+describe('pasted text mention meta immutability', () => {
+  it('freezes meta payloads so history snapshots cannot be mutated in place', () => {
+    const pasted = toPastedTextMentionMeta({ text: 'body', displayText: '[Pasted 4 chars]' });
+    const quote = toPastedTextMentionMeta({
+      text: 'quoted',
+      displayText: '[Quote]',
+      kind: 'message_quote',
+    });
+    expect(Object.isFrozen(pasted)).toBe(true);
+    expect(Object.isFrozen(quote)).toBe(true);
+    expect(pasted).toEqual({ text: 'body', displayText: '[Pasted 4 chars]' });
+    expect(quote).toEqual({ text: 'quoted', displayText: '[Quote]', kind: 'message_quote' });
+    expect(Object.isFrozen(readPastedTextMentionMeta(pasted))).toBe(true);
+    expect(readPastedTextMentionMeta({ text: 123 })).toBeNull();
   });
 });

@@ -89,6 +89,7 @@ mod session_inbox_deliver_tests;
 pub mod sqlite_repo_maintenance;
 pub(crate) mod subagent_batcher;
 pub use plugin_worker::{DeclaredWorkflowGrantCheck, EncryptedPluginRootResolver};
+mod cloud_mounts;
 pub mod pr_poller_runner;
 mod project_group;
 mod project_ops;
@@ -96,7 +97,6 @@ mod prompt_provenance;
 pub mod pty;
 mod rate_limits;
 mod remote_read_sync;
-pub mod remote_sync_runner;
 mod roost_history;
 mod runtime_query;
 mod runtime_workdir;
@@ -147,6 +147,7 @@ mod web_preview;
 pub mod workspace;
 mod workspace_bundle;
 mod workspace_git_state;
+mod workspace_move_files;
 mod worktree_archive;
 #[cfg(test)]
 #[path = "worktree_archive_tests.rs"]
@@ -204,10 +205,6 @@ use lody_telemetry::ResultObserveExt as _;
 use parking_lot::RwLock;
 pub use pr_poller_runner::{
     PrPollPassSummary, PrPollTargetSpec, collect_workspace_pr_poll_targets, poll_github_targets,
-};
-pub use remote_sync_runner::{
-    DEFAULT_CLOUD_REMOTE_ID, RemoteSyncWakeReason, WorkspaceRemoteSyncState,
-    tick_workspace_remote_sync, tick_workspace_remote_sync_at,
 };
 use schedule_runner::tick_workspace_schedules;
 use serde_json::{Value, json};
@@ -284,6 +281,7 @@ pub struct DaemonRuntime {
     attachment_backfill: Arc<attachment_backfill::AttachmentBackfillCoordinator>,
     project_catalog_data_dir: Option<PathBuf>,
     workspace_bundle: Arc<workspace_bundle::LocalWorkspaceBundleService>,
+    local_workspaces: Option<Arc<dyn lody_ports::LocalWorkspacesPort>>,
     data_plane: Option<Arc<dyn DataPlaneSyncPort>>,
     data_plane_slot: Arc<RwLock<Option<Arc<dyn DataPlaneSyncPort>>>>,
     push_sink_slot: Arc<RwLock<Option<Arc<dyn lody_ports::DataPlanePushSink>>>>,
@@ -430,6 +428,7 @@ impl DaemonRuntime {
             attachment_backfill: Arc::new(attachment_backfill::AttachmentBackfillCoordinator::new()),
             project_catalog_data_dir: None,
             workspace_bundle,
+            local_workspaces: None,
             data_plane: None,
             data_plane_slot,
             push_sink_slot,
@@ -694,17 +693,7 @@ impl DaemonRuntime {
         &self,
         workspace_id: &WorkspaceId,
     ) -> PortResult<WorkspaceSecurityMode> {
-        match self.deps.engine.read_workspace_security_mode(workspace_id) {
-            Ok(mode) => Ok(mode),
-            Err(err)
-                if err.kind == PortErrorKind::Unavailable
-                    && !self.deps.engine.is_connected()
-                    && workspace_id.0 == "local" =>
-            {
-                Ok(WorkspaceSecurityMode::Plaintext)
-            }
-            Err(err) => Err(err),
-        }
+        cloud_mounts::resolve_workspace_mode(self.deps.engine.as_ref(), workspace_id)
     }
 
     pub(crate) fn ensure_connected_member_plaintext_workspace(
@@ -807,11 +796,14 @@ impl DaemonRuntime {
         explicit_mode: Option<WorkspaceSecurityMode>,
     ) -> PortResult<AttachedWorkspaceView> {
         self.maybe_start_wake_resume_monitor();
-        self.maybe_publish_machine_dotlody_path(workspace_id);
         let mode = match explicit_mode {
             Some(m) => m,
             None => self.resolve_workspace_mode(workspace_id)?,
         };
+        // Writing earlier would create a plaintext room in a workspace that turns out encrypted.
+        if mode != WorkspaceSecurityMode::Unknown {
+            self.maybe_publish_machine_dotlody_path(workspace_id);
+        }
         self.ensure_not_shutting_down()?;
         let view = self
             .workspaces
@@ -908,31 +900,12 @@ impl DaemonRuntime {
         }
     }
 
-    /// Signals an explicit remote-sync reconnect for `workspace_id`, clearing any active
-    /// failure backoff window and waking the workspace supervisor immediately.
-    pub fn request_workspace_remote_reconnect(&self, workspace_id: &WorkspaceId) {
-        self.spawn_restore_machine_document(workspace_id);
-        let wake_opt = {
-            let table = self.workspaces.read();
-            let Some(mount) = table.get(workspace_id) else {
-                return;
-            };
-            if let Some(sync) = mount.remote_sync_state() {
-                sync.lock().request_reconnect();
-            }
-            mount.supervisor_wake().cloned()
-        };
-        if let Some(wake) = wake_opt {
-            wake.notify_one();
-        }
-    }
-
-    pub(crate) fn request_all_workspaces_remote_reconnect(&self) {
+    /// Runs once the cloud connection is attached: the state it needs may predate it.
+    pub(crate) fn wake_mounts_after_cloud_attach(&self) {
         for view in self.workspaces.read().list_views() {
             self.spawn_restore_machine_document(&view.workspace_id);
         }
-        let wakes = self.workspaces.read().request_all_remote_reconnects();
-        for wake in wakes {
+        for wake in self.workspaces.read().supervisor_wakes() {
             wake.notify_one();
         }
     }
@@ -1000,11 +973,7 @@ impl DaemonRuntime {
         self.archived_sessions
             .write()
             .retain(|(ws, _), _| ws != workspace_id);
-        ignore_unwired(
-            self.deps
-                .engine
-                .remove_workspace_remote(workspace_id, DEFAULT_CLOUD_REMOTE_ID),
-        )?;
+        ignore_unwired(self.deps.engine.remove_workspace_remotes(workspace_id))?;
         self.deps.inbox.erase_workspace_inbox(workspace_id)?;
         self.deps.diff_store.erase_workspace_diffs(workspace_id)?;
         ignore_unwired(
@@ -1044,6 +1013,7 @@ impl DaemonRuntime {
     ) -> PortResult<usize> {
         self.attachment_backfill.disable_workspace(workspace_id);
         self.store_mirror_sink.unregister_workspace(workspace_id);
+        self.deps.diff_store.close_workspace(workspace_id);
         self.e2ee_gateway.invalidate_machine_sharing_cache();
         let disposition = self.workspaces.write().begin_detach(workspace_id);
 

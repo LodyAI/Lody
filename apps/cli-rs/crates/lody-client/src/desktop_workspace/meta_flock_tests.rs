@@ -786,6 +786,7 @@ fn handle_request(
                     sealed_outbox: 0,
                     blocked_rooms: Vec::new(),
                     last_error: None,
+                    upload_failures: Vec::new(),
                 }],
             }
         }
@@ -1585,4 +1586,25 @@ fn room_id_classifiers_match_typescript_contract() {
         "session-comment-123"
     ));
     assert!(!super::docs::is_native_session_doc_id("session-"));
+}
+
+#[tokio::test]
+async fn the_machine_identity_acts_in_a_local_workspace_whoever_is_signed_in() {
+    let h = TestHarness::start("lw_notes").await;
+    let (win, _rx) = h.window();
+    let local = WorkspaceId("lw_notes".to_owned());
+    let account = win.acting_user_id(&WorkspaceId("ws-1".to_owned())).await;
+    assert_eq!(win.acting_user_id(&local).await, None);
+
+    let identity = h
+        .runtime
+        .base_data_dir()
+        .unwrap()
+        .join("local-identity.json");
+    std::fs::write(identity, r#"{"userId":"local:me"}"#).unwrap();
+    assert_eq!(
+        win.acting_user_id(&local).await.as_deref(),
+        Some("local:me")
+    );
+    assert_ne!(account.as_deref(), Some("local:me"));
 }

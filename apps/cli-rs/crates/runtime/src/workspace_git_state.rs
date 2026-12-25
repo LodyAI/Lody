@@ -1,5 +1,6 @@
 use crate::project_group::{MemberSource, ProjectRun};
 use crate::session_history_sink::LoroHistorySink;
+use crate::text::non_empty_str;
 use lody_ports::{
     ClockPort, DataPlanePushSink, DataPlaneRoom, DataPlaneSyncPort, GitHostInstanceDescriptor,
     WorkspaceId, WorktreePort,
@@ -12,25 +13,18 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::Arc;
 
-fn non_empty_trimmed(value: Option<&Value>) -> Option<&str> {
-    value
-        .and_then(Value::as_str)
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-}
-
 /// Matches `resolveProjectRemoteRepo` in `packages/shared/src/project.ts`.
 pub(crate) fn has_observable_remote(project: Option<&Value>) -> bool {
     let Some(obj) = project.and_then(Value::as_object) else {
         return false;
     };
-    let kind = non_empty_trimmed(obj.get("kind"));
+    let kind = non_empty_str(obj.get("kind"));
     match kind {
-        Some("github") => non_empty_trimmed(obj.get("repoFullName")).is_some(),
+        Some("github") => non_empty_str(obj.get("repoFullName")).is_some(),
         Some("gitlab") => valid_remote_repo(obj.get("remoteRepo"), Some("gitlab")),
         Some("local") => {
             valid_remote_repo(obj.get("remoteRepo"), None)
-                || non_empty_trimmed(obj.get("githubRepoFullName")).is_some()
+                || non_empty_str(obj.get("githubRepoFullName")).is_some()
         }
         _ => false,
     }
@@ -41,9 +35,9 @@ fn valid_remote_repo(value: Option<&Value>, required_provider: Option<&str>) -> 
         return false;
     };
     let (Some(provider), Some(_base_url), Some(_repo_path)) = (
-        non_empty_trimmed(obj.get("provider")),
-        non_empty_trimmed(obj.get("baseUrl")),
-        non_empty_trimmed(obj.get("repoPath")),
+        non_empty_str(obj.get("provider")),
+        non_empty_str(obj.get("baseUrl")),
+        non_empty_str(obj.get("repoPath")),
     ) else {
         return false;
     };
@@ -119,7 +113,7 @@ fn resolve_owner_and_gate(
         .read_session_meta_fields_map(workspace_id, session_id)
         .ok()??;
     let owner_session_id =
-        non_empty_trimmed(active_fields.get("parentSessionId")).unwrap_or(session_id);
+        non_empty_str(active_fields.get("parentSessionId")).unwrap_or(session_id);
     let owner_fields = if owner_session_id == session_id {
         active_fields.clone()
     } else {
@@ -433,10 +427,10 @@ mod tests {
         FinalizationHooks, FinalizationRunnerInput, FinalizationStageBudgets,
         run_finalization_pipeline,
     };
+    use crate::test_support::NoopDiff;
     use lody_kernel::{FinalizationContext, TurnOutcome, TurnTerminalReason};
     use lody_ports::{
-        ClockPort, DataPlaneDelta, DiffCaptureScope, DiffStorePort, PortResult, SessionId,
-        TurnDiffSummary, TurnId, VirtualClock,
+        ClockPort, DataPlaneDelta, DiffCaptureScope, DiffStorePort, PortResult, VirtualClock,
     };
     use parking_lot::Mutex;
     use std::collections::HashMap;
@@ -545,35 +539,6 @@ mod tests {
         fn push_session_presence(&self, _: &str, _: &str, _: Option<Value>) {}
     }
 
-    struct NoopDiffStore;
-
-    impl DiffStorePort for NoopDiffStore {
-        fn capture_turn_snapshot(
-            &self,
-            _: &WorkspaceId,
-            sid: &SessionId,
-            tid: &TurnId,
-            _: &Path,
-            _: &DiffCaptureScope,
-            _: i64,
-        ) -> PortResult<TurnDiffSummary> {
-            Ok(TurnDiffSummary {
-                session_id: sid.clone(),
-                turn_id: tid.clone(),
-                files: Vec::new(),
-            })
-        }
-        fn read_turn_diff(
-            &self,
-            _: &WorkspaceId,
-            _: &SessionId,
-            _: &TurnId,
-            _: i64,
-        ) -> PortResult<Option<TurnDiffSummary>> {
-            Ok(None)
-        }
-    }
-
     fn git(dir: &Path, args: &[&str]) {
         let status = Command::new("git")
             .args(args)
@@ -639,7 +604,7 @@ mod tests {
         dir: &Path,
         outcome: TurnOutcome,
     ) {
-        let diff_store: Arc<dyn DiffStorePort> = Arc::new(NoopDiffStore);
+        let diff_store: Arc<dyn DiffStorePort> = Arc::new(NoopDiff);
         let clock: Arc<dyn ClockPort> = Arc::new(VirtualClock::new(1_000));
         let reason = match outcome {
             TurnOutcome::Canceled => TurnTerminalReason::Canceled,

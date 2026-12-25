@@ -16,6 +16,7 @@ pub mod error_map;
 mod history_ipc;
 pub mod host;
 pub mod ipc;
+mod local_workspaces_ipc;
 mod machine_agent_config_ipc;
 mod machine_monitor_plane;
 mod machine_rpc_ipc;
@@ -33,6 +34,7 @@ mod plaintext_streams_parity;
 mod preview_ipc;
 mod project_history_ipc;
 mod project_ipc;
+mod remote_attach;
 mod remote_automation;
 pub mod runner;
 mod session_call_tool;
@@ -45,6 +47,7 @@ mod startup_workspaces;
 pub mod terminal;
 mod today_assets_ipc;
 mod workspace_bundle_cli;
+mod workspace_move;
 pub use workspace_bundle_cli::{
     WORKSPACE_BUNDLE_PLAINTEXT_WARNING, WorkspaceExportArgs, WorkspaceImportArgs,
     format_import_plan,
@@ -66,8 +69,6 @@ pub use ipc::{
     DEFAULT_DAEMON_SHUTDOWN_BUDGET, DaemonRunMetadata, DeferredRemoteSyncResolver,
     LocalDaemonOptions, format_history_json, probe_live_daemon, query_live_daemon_machine_id,
     resolve_local_machine_name, send_unix_http, send_unix_http_with_headers, serve_local_daemon,
-    serve_local_daemon_with_data_plane, serve_local_daemon_with_options,
-    serve_local_daemon_with_remote_sync,
 };
 use lody_app::{
     AppCommand, AppQuery, AppResponse, ApplicationService, ClockPort, ErrorCode,

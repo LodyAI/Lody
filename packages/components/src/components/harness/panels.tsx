@@ -2412,7 +2412,6 @@ function ExternalPluginsSection() {
               <Switch
                 label={t('harness.plugins.discoverPiUser', 'Discover Pi user extensions')}
                 checked={piUserEnabled}
-                disabled={plugins.saving}
                 onChange={(next) => void toggleDiscovery('piUser', next)}
               />
             </Row>
@@ -2430,7 +2429,6 @@ function ExternalPluginsSection() {
                     'Discover Pi workspace extensions'
                   )}
                   checked={piWorkspaceEnabled}
-                  disabled={plugins.saving}
                   onChange={(next) => void toggleDiscovery('piWorkspace', next)}
                 />
               </Row>
@@ -2483,7 +2481,7 @@ function ExternalPluginsSection() {
                     !surfaceDiagnosticKeys.has(`${diagnostic.code}\u0000${diagnostic.message}`)
                 );
                 const checked = entry.configuredEnabled ?? entry.effectiveEnabled;
-                const canToggleEntry = !plugins.saving && (!isInvalid || checked);
+                const canToggleEntry = !isInvalid || checked;
                 return (
                   <div
                     key={entry.entryId}

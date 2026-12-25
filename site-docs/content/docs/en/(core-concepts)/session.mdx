@@ -68,7 +68,7 @@ Clicking a file path in chat, a file in a round diff, or an entry in the **Files
 Keep auxiliary tools docked beside your conversation using the session toolbar or the right panel's `+` button:
 
 - On desktop, choose **Sub-conversations** from the right panel’s `+` menu to see all levels of sub-conversations grouped by Unread, Idle, Working and Settled. Select a title to open it. Archived conversations are hidden.
-- **Side Chat:** forks the latest eligible Agent reply into the right pane for fast follow-ups or code review without leaving the main thread. You can keep multiple Side Chats open and close any tab with `×`.
+- **Side Chat:** forks the latest eligible Agent reply into the right pane for fast follow-ups or code review without leaving the main thread. You can keep multiple Side Chats open, close any tab with `×` (which stops its agent and hides it without deleting its history), and reopen closed Side Chats from the **Closed conversations** list in the top tab bar.
 - **Browser & Simulator (multi-instance & split):** open multiple **Browser** or **Simulator** instances side by side in the right pane, drag the split divider to view two side-panel tabs simultaneously, or **detach** a side panel into its own floating window on desktop. See [Lody Preview](/docs/preview) for URLs and remote port access.
 
 ### Detached windows
@@ -95,7 +95,9 @@ Selecting another Agent stages the switch in the composer and takes effect when 
 
 The left sidebar shows sessions from chats, local projects, GitHub, and GitLab. Hover any row to inspect its repository, branch, PR/MR badge, CI status, and diff line count in the hover card; right-click for quick actions (rename, pin, move to section, snooze, archive, copy URL, copy branch, or open in new window).
 
-Every conversation list ends with **Settled**. Hover over an active conversation on desktop or swipe left on mobile to mark it as settled; in **Settled**, the same shortcut archives it. Parent and child conversations nest only within the same section — moving one leaves the others in place.
+You can also customize which optional top navigation entries (**Pull Requests**, **Today**, and **Schedules**) appear in the sidebar by right-clicking any sidebar navigation item (**Hide from sidebar** / **Customize sidebar…**) or toggling them under **Settings → Preferences → Sidebar**. Hidden pages stay reachable through the Command Palette.
+
+Every conversation list ends with **Settled**. Hover over an active conversation on desktop or swipe left on mobile to mark it as settled; in **Settled**, the same shortcut archives it. Child conversations stay under their parent and move with it, except that each is settled on its own; a settled child shows its unsettled parent as a dimmed placeholder. To place a child separately, choose **Detach as standalone** first.
 
 <SessionListPreview locale="en" />
 
@@ -136,7 +138,7 @@ To search files or source code across the repository itself, use [File Tree & Co
 - **Copy context as Markdown:** open a completed reply's fork/context menu and choose **Copy context as Markdown** to copy conversation history up to that point.
 - **Copy as Markdown (full session):** open the session `…` menu → **Copy** → **Copy as Markdown** (or run `/copy-markdown`). For long threads, Lody automatically trims verbose tool call details, thinking blocks, terminal output, or long tool results to fit a practical token budget and shows a toast telling you exactly what was trimmed.
 - **Copy URL / Copy branch / Copy workspace path:** available from the session `…` menu or sidebar context menu for quick sharing and terminal handoff.
-- **Share as image:** choose **Share as image…** from the session menu, select the messages to include, pick **Chat** or **Post** layout, choose a background, and optionally set an integer **PNG width** (scales export/copy resolution without altering line breaks; leave blank for auto).
+- **Share as image:** choose **Share as image…** from the session menu, select the messages to include, choose the **Chat** or **Post** layout, and pick a background. Drag the **Canvas width** slider to adjust the layout. Text wraps automatically at the same font size. Copied and exported images match the preview.
 
 <Callout type="info" title="Static snapshot vs live collaboration">
   Copying Markdown, exporting a PNG, or pasting a session URL shares a snapshot or link — it does **not** grant workspace access or invite someone into the live agent turn. To collaborate in the same thread and worktree, see [Share & Hand Off a Session](/docs/session-handoff) and [Share Link vs Live Handoff](/docs/compare/share-link-vs-live-handoff).
@@ -156,8 +158,8 @@ When a task is done, clean up your sidebar while keeping full control over recov
 
 - **Archive:** hover a session in the sidebar (or tap on mobile) and click the archive button. Archived sessions leave the active list while preserving full conversation history. The owning machine can then reclaim the Lody-managed [worktree directory](/docs/worktrees#automatic-cleanup) after committing non-ignored changes locally (original local project directories are never deleted).
 - **Restore (Unarchive):** click the Archive button at the bottom-right of the left sidebar, search or sort archived sessions, and click **Restore** to bring a session back to your active list. Continuing a restored session recreates its worktree from the preserved local branch and re-runs the setup script.
-- **Delete permanently:** inside the Archive view, click the delete icon next to a session to permanently erase the conversation and its history (cannot be undone). Any local Git branch and commits remain preserved under the [worktree cleanup rules](/docs/worktrees#automatic-cleanup). For projectless chats, deletion permanently removes the Lody-managed chat folder and all files inside it with no backup.
-- **Bulk restore and delete:** hover an archived row and tick its checkbox to enter multi-select mode, select additional rows, and use the top-right batch controls to restore or delete them together.
+- **Delete permanently:** inside the Archive view, the conversation's owner, workspace owner, or workspace admins can click the delete icon next to a session so it disappears from all devices and cannot be restored (images in it are not removed). Any local Git branch and commits remain preserved under the [worktree cleanup rules](/docs/worktrees#automatic-cleanup). For projectless chats, deletion removes the Lody-managed chat folder and all files inside it with no backup.
+- **Bulk restore and delete:** hover an archived row and tick its checkbox to enter multi-select mode, select additional rows, and use the top-right batch controls to restore or delete them together (bulk deletion is disabled when the selection includes conversations you do not have permission to permanently delete).
 
 ## Next
 

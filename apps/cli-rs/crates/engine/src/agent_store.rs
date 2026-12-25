@@ -633,7 +633,7 @@ impl LoroEngineHub {
     }
 
     fn is_local_only_workspace(ws: &WorkspaceId) -> bool {
-        ws.0 == "local" || ws.0.starts_with("lw_")
+        lody_ports::names_local_workspace(&ws.0)
     }
 
     pub(crate) fn is_unlocked_encrypted_workspace(&self, ws: &WorkspaceId) -> bool {

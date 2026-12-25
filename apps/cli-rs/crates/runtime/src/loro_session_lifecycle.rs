@@ -89,16 +89,18 @@ pub(crate) fn collect_busy_or_draining_session_ids(
     let map = slots.lock();
     let mut busy = Vec::new();
     for ((_, sid), slot) in &*map {
-        let guard = slot.lock();
-        if guard.drain_active
-            || guard.in_flight_turn_id.is_some()
-            || guard.state.is_busy()
-            || guard.state.has_live_out_of_turn_work(now_ms)
-        {
+        if is_busy_or_draining(&slot.lock(), now_ms) {
             busy.push(sid.clone());
         }
     }
     busy
+}
+
+pub(crate) fn is_busy_or_draining(slot: &SessionSlot, now_ms: u64) -> bool {
+    slot.drain_active
+        || slot.in_flight_turn_id.is_some()
+        || slot.state.is_busy()
+        || slot.state.has_live_out_of_turn_work(now_ms)
 }
 
 #[derive(Default)]
@@ -458,7 +460,7 @@ pub(crate) async fn dp_scan_machine_session_lifecycle(
     dp: Arc<dyn DataPlaneSyncPort>,
     ws: WorkspaceId,
     mid: String,
-) -> PortResult<Option<MachineSessionLifecycleScan>> {
+) -> PortResult<MachineSessionLifecycleScan> {
     match tokio::task::spawn_blocking(move || dp.scan_machine_session_lifecycle(&ws, &mid)).await {
         Ok(res) => res,
         Err(err) => Err(lody_ports::PortError::new(

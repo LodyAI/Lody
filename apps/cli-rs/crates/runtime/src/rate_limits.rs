@@ -413,15 +413,11 @@ mod tests {
 
     #[test]
     fn refresh_writes_flock_preserves_cache_on_error_and_does_not_block_other_providers() {
-        use crate::{DaemonDependencies, SystemClock, SystemIdGenerator, test_support};
+        use crate::DaemonDependencies;
         use lody_ports::{
             AgentConfigRecord, ArtifactRegistryPort, DataPlaneDelta, DataPlaneRoom,
-            DataPlaneSyncPort, DataPlaneSyncResult, EnginePort, EpochKeyMaterial,
-            InstalledArtifact, MachineId, ManagedArtifactSource, PortError, PortErrorKind,
-            QueuedDraftItem, SessionId, StaticMachineIdentity, StorageLeaseMode,
-            UnavailableAutomationSandbox, UnavailableAutomationStore,
-            UnavailableGithubPollerClient, UnavailablePrPollerStore, UnavailablePtyPort,
-            UnavailableScheduleLedger, UnavailableScheduleRepo, UserId, WorkspaceSecurityMode,
+            DataPlaneSyncPort, DataPlaneSyncResult, InstalledArtifact, MachineId,
+            ManagedArtifactSource, PortError, PortErrorKind, UserId,
         };
         use parking_lot::Mutex;
         use std::collections::BTreeMap;
@@ -541,57 +537,6 @@ mod tests {
             }
         }
 
-        struct StubEngine;
-        impl EnginePort for StubEngine {
-            fn is_connected(&self) -> bool {
-                true
-            }
-            fn read_workspace_security_mode(
-                &self,
-                _: &WorkspaceId,
-            ) -> PortResult<WorkspaceSecurityMode> {
-                Ok(WorkspaceSecurityMode::Plaintext)
-            }
-            fn read_session_meta(
-                &self,
-                _: &WorkspaceId,
-                _: &lody_ports::SessionId,
-            ) -> PortResult<Option<lody_ports::SessionMetaSnapshot>> {
-                Ok(None)
-            }
-            fn list_session_metas(
-                &self,
-                _: &WorkspaceId,
-            ) -> PortResult<Vec<lody_ports::SessionMetaSnapshot>> {
-                Ok(Vec::new())
-            }
-            fn upsert_session_meta(&self, _: &lody_ports::SessionMetaSnapshot) -> PortResult<()> {
-                Ok(())
-            }
-            fn promote_next_queued_draft(
-                &self,
-                _: &WorkspaceId,
-                _: &SessionId,
-            ) -> PortResult<Option<QueuedDraftItem>> {
-                Ok(None)
-            }
-            fn set_message_queue_paused(
-                &self,
-                _: &WorkspaceId,
-                _: &SessionId,
-                _: bool,
-            ) -> PortResult<()> {
-                Ok(())
-            }
-            fn install_workspace_epoch_keys(
-                &self,
-                _: &WorkspaceId,
-                _: &[EpochKeyMaterial],
-            ) -> PortResult<()> {
-                Ok(())
-            }
-        }
-
         let dp = Arc::new(FakeDataPlane {
             configs: Mutex::new(BTreeMap::from([
                 (
@@ -625,32 +570,10 @@ mod tests {
         });
         let rt = Arc::new(
             DaemonRuntime::new(DaemonDependencies {
-                machine_id: MachineId("m-rl".to_string()),
-                identity: Arc::new(StaticMachineIdentity(MachineId("m-rl".to_string()))),
                 default_cwd: std::env::temp_dir(),
                 shell_command: ("sh".to_string(), vec![]),
-                agent_env_builder: Arc::new(|_| BTreeMap::new()),
-                terminal_env_builder: Arc::new(|_| BTreeMap::new()),
-                storage_lease_mode: StorageLeaseMode::OnlineHost,
-                engine: Arc::new(StubEngine),
-                history: Arc::new(test_support::NoopHistory),
-                inbox: Arc::new(test_support::NoopInbox),
-                projects: Arc::new(test_support::NoopProjects),
-                schedule_repo: Arc::new(UnavailableScheduleRepo),
-                schedule_ledger: Arc::new(UnavailableScheduleLedger),
-                automation_store: Arc::new(UnavailableAutomationStore),
-                automation_sandbox: Arc::new(UnavailableAutomationSandbox),
-                pr_poller_store: Arc::new(UnavailablePrPollerStore),
-                github_poller: Arc::new(UnavailableGithubPollerClient),
-                diff_store: Arc::new(test_support::NoopDiff),
                 artifacts: Arc::clone(&artifacts) as Arc<dyn ArtifactRegistryPort>,
-                acp: Arc::new(test_support::NoopAcp),
-                pty: Arc::new(UnavailablePtyPort),
-                worktree: Arc::new(test_support::NoopWorktree),
-                backend: None,
-                clock: Arc::new(SystemClock::new()),
-                ids: Arc::new(SystemIdGenerator::new()),
-                storage_lease: None,
+                ..crate::test_support::noop_deps(MachineId("m-rl".to_string()))
             })
             .with_data_plane(Arc::clone(&dp) as Arc<dyn DataPlaneSyncPort>),
         );

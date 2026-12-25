@@ -56,7 +56,7 @@ describe('local encrypted agent approval', () => {
     await act(async () => root.unmount());
     container.remove();
   });
-  const render = (enabled = true, localAgentRunning: boolean | null = false) =>
+  const render = (enabled = true, localAgentRunning: boolean | null = false, askNow = false) =>
     act(async () =>
       root.render(
         withTestI18n(
@@ -65,6 +65,7 @@ describe('local encrypted agent approval', () => {
             runtime={runtime}
             enabled={enabled}
             localAgentRunning={localAgentRunning}
+            askNow={askNow}
           />,
           testI18n
         )
@@ -292,6 +293,27 @@ describe('local encrypted agent approval', () => {
     expect(admitted).toBe(true);
     expect(container.textContent).toBe('');
   });
+  it('asks by itself during a move, once, and leaves consent to the user', async () => {
+    await render(true, null, true);
+    expect(prepared).toBe(false);
+    await render(true, false, true);
+    expect(document.body.textContent).toContain('e2ee.localAgent.confirmHelp');
+    expect(admitted).toBe(false);
+    await click('common.cancel');
+    prepared = false;
+    await render(true, null, true);
+    await render(true, false, true);
+    expect(prepared).toBe(false);
+    expect(admitted).toBe(false);
+  });
+
+  it('does not ask by itself for a machine that is already admitted', async () => {
+    admitted = true;
+    await render(true, false, true);
+    expect(prepared).toBe(true);
+    expect(document.body.textContent).not.toContain('e2ee.localAgent.confirmHelp');
+  });
+
   it('cancels before approval without admitting', async () => {
     await render();
     await click('e2ee.localAgent.enable');

@@ -80,14 +80,15 @@ pub use lody_ports::{
     HistoryTurnRecord, IdGeneratorPort, InboxCategory, LODY_MACHINE_MONITOR_STATE_TTL_MS,
     LocalImageSource, LocalMachineRegistration, LocalProjectGitSummary, LocalProjectId,
     LocalProjectRecord, LocalProjectRemovalPreflight, LocalProjectWorktreeCleanupItem,
-    LoroMetaSessionInfo, LoroPendingUserTurn, LoroSessionControlSnapshot, LoroSessionDocMutation,
-    MAX_SCHEDULE_PROMPT_BYTES, MachineDiskInfo, MachineFlockSessionCommand, MachineId,
-    MachineIdentityRestoreOutcome, MachineLifecycleCapability, MachineMonitorObserverState,
-    MachineMonitorResourceUsage, MachineMonitorSampler, MachineMonitorSnapshot,
-    MachineResourceInfo, MachineStatusSnapshot, McpEnvVar, McpHttpHeader, McpServerMount,
-    McpServerTransport, MonitorLeaseEffect, MonitorLeaseMachine, MonitorLeasePhase, MonotonicMs,
-    PendingInboxInputSummary, PermissionDecision, PlatformCapability, PortError, PortErrorKind,
-    PortResult, PrepareAttachmentRequest, PrepareLocalImageRequest, PreparedAttachmentResult,
+    LocalWorkspace, LocalWorkspaceState, LocalWorkspacesPort, LoroMetaSessionInfo,
+    LoroPendingUserTurn, LoroSessionControlSnapshot, LoroSessionDocMutation,
+    MAX_SCHEDULE_PROMPT_BYTES, MachineDiskInfo, MachineId, MachineIdentityRestoreOutcome,
+    MachineLifecycleCapability, MachineMonitorObserverState, MachineMonitorResourceUsage,
+    MachineMonitorSampler, MachineMonitorSnapshot, MachineResourceInfo, MachineStatusSnapshot,
+    McpEnvVar, McpHttpHeader, McpServerMount, McpServerTransport, MonitorLeaseEffect,
+    MonitorLeaseMachine, MonitorLeasePhase, MonotonicMs, PendingInboxInputSummary,
+    PermissionDecision, PlatformCapability, PortError, PortErrorKind, PortResult,
+    PrepareAttachmentRequest, PrepareLocalImageRequest, PreparedAttachmentResult,
     PreparedProjectAdd, PreparedSessionImage, PreviewCandidateRecord, ProfileId,
     ProjectFileReadResult, ProjectHistoryAction, ProjectHistoryPort, ProjectHistoryProvider,
     ProjectHistoryRequest, ProjectLocalMemberProbe, ProjectSkillEntry, ProjectSkillGroupEntry,
@@ -111,8 +112,9 @@ pub use lody_ports::{
     UploadedSessionFile, UploadedSessionImage, UserId, VerifiedPrincipal, VirtualClock,
     WorkspaceBundleExportSummary, WorkspaceBundleGap, WorkspaceBundleImportCounts,
     WorkspaceBundleImportOutcome, WorkspaceBundlePlan, WorkspaceBundlePlanRoom,
-    WorkspaceBundlePort, WorkspaceCatalogBaselineStatus, WorkspaceId, WorkspaceSecurityMode,
-    encode_uri_component, get_machine_monitor_observer_key, get_machine_monitor_snapshot_key,
+    WorkspaceBundlePort, WorkspaceCatalogBaselineStatus, WorkspaceId, WorkspaceMove,
+    WorkspaceMoveProgress, WorkspaceSecurityMode, encode_uri_component,
+    get_machine_monitor_observer_key, get_machine_monitor_snapshot_key, is_local_workspace_id,
     is_valid_v3_accept_encodings, is_valid_v3_content_key, is_valid_v3_diff_rel_path,
     is_valid_v3_rel_file_path, is_valid_v3_root_id, is_valid_v3_save_id, is_valid_v3_sha256_digest,
     is_valid_v3_text_format, parse_v3_diff_read_request, parse_v3_diff_request,
@@ -1651,6 +1653,19 @@ pub trait ApplicationService: Send + Sync {
     fn workspace_bundle(&self) -> Option<Arc<dyn WorkspaceBundlePort>> {
         None
     }
+    fn local_workspaces(&self) -> Option<Arc<dyn LocalWorkspacesPort>> {
+        None
+    }
+    /// Whether an Agent is working in the workspace.
+    fn is_workspace_busy(&self, _workspace_id: &WorkspaceId) -> bool {
+        false
+    }
+    /// Gives `target` a copy of the attachments, images and diffs of `source`.
+    fn copy_workspace_files(&self, _source: &WorkspaceId, _target: &WorkspaceId) -> PortResult<()> {
+        Err(PortError::capability_unavailable("localWorkspaces"))
+    }
+    /// Looks for attachments that are only on this machine and uploads them in the background.
+    fn upload_workspace_files(&self, _workspace_id: &WorkspaceId) {}
     fn clock(&self) -> Arc<dyn ClockPort> {
         Arc::new(VirtualClock::default())
     }
@@ -1822,7 +1837,10 @@ pub trait ApplicationService: Send + Sync {
     ) -> PortResult<bool> {
         Err(PortError::capability_unavailable("session/preview-revoke"))
     }
-    fn resolve_session_tool_account_binding(&self) -> PortResult<SessionToolAccountBinding> {
+    fn resolve_session_tool_account_binding(
+        &self,
+        _workspace_id: &WorkspaceId,
+    ) -> PortResult<SessionToolAccountBinding> {
         Ok(SessionToolAccountBinding::LocalOnly)
     }
     fn resolve_session_tool_invocation_context(

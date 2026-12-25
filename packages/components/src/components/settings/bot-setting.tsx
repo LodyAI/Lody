@@ -18,16 +18,13 @@ import { useAtomValue, useSetAtom } from 'jotai';
 import { ArrowUpRight, Laptop, Sparkles, SquarePen } from 'lucide-react';
 import { useEffect, useMemo, useRef, useState } from 'react';
 import { useTranslation } from 'react-i18next';
-import {
-  currentWorkspaceIdAtom,
-  currentWorkspaceSlugAtom,
-  settingsDialogOpenAtom,
-} from '@/atoms';
+import { currentWorkspaceIdAtom, currentWorkspaceSlugAtom, settingsDialogOpenAtom } from '@/atoms';
 import { localMachineIdAtom } from '@/atoms/local-probe';
 import { activeWorkspaceRuntimeAtom } from '@/atoms/runtime';
 import { BotAvatarPicker, BotSoulField } from '@/components/bot/bot-form-primitives';
 import {
   saveBotProfileAndTitle,
+  syncBotAvatarMutation,
   useResetBotConversation,
 } from '@/components/bot/bot-session-lifecycle';
 import { useBotRunConfigSummary } from '@/components/bot/bot-run-config';
@@ -43,6 +40,7 @@ import {
 import { useSessionActions } from '@/hooks/use-session-actions';
 import { useVisibleMachineMetas } from '@/hooks/use-visible-machine-metas';
 import {
+  resolveBotAvatarUrl,
   useWorkspaceBotActions,
   useWorkspaceBotsCatalog,
 } from '@/hooks/use-workspace-bots-catalog';
@@ -50,16 +48,29 @@ import { toast } from '@/lib/toast';
 import { settingContainerClass } from '.';
 import { CompactRow, CompactSection } from './compact-layout';
 import { SettingsPageActions, SettingsPageLead } from './settings-page-header';
+import { settingsSurface as surface } from './surface';
 
 const styles = stylex.create({
   nameInputWrap: {
     width: 'min(280px, 100%)',
   },
+  soulRow: {
+    display: 'flex',
+    flexDirection: 'column',
+    gap: space[2],
+    minWidth: 0,
+    paddingInline: space[4],
+    paddingBlock: space[2],
+  },
+  soulLabel: {
+    display: 'block',
+  },
   promptWrap: {
     display: 'flex',
     flexDirection: 'column',
     gap: space[1.5],
-    width: 'min(400px, 100%)',
+    width: '100%',
+    minWidth: 0,
   },
   promptTextarea: {
     minHeight: 140,
@@ -132,7 +143,6 @@ const AVATAR_DATA_ATTRS = {
   preview: 'data-bot-settings-avatar-preview',
   defaultImg: 'data-bot-settings-avatar-default',
   upload: 'data-bot-settings-upload-btn',
-  reset: 'data-bot-settings-reset-avatar',
 } as const;
 
 const SOUL_DATA_ATTRS = {
@@ -298,6 +308,7 @@ export function BotSettingView({
             size="small"
             layout="row"
             defaultVariant="idle"
+            allowReset={false}
             dataAttrs={AVATAR_DATA_ATTRS}
           />
         </CompactRow>
@@ -328,8 +339,14 @@ export function BotSettingView({
           disabled={soulDisabled}
           textareaXstyle={styles.promptTextarea}
           dataAttrs={SOUL_DATA_ATTRS}
-          renderField={({ label, hint, loading, resetButton, control }) => (
-            <CompactRow alignTop label={label} helper={hint}>
+          renderField={({ id, label, hint, loading, resetButton, control }) => (
+            <div {...stylex.props(styles.soulRow)} data-bot-settings-soul-row="">
+              <div {...stylex.props(surface.rowText)}>
+                <label htmlFor={id} {...stylex.props(surface.rowLabel, styles.soulLabel)}>
+                  {label}
+                </label>
+                {hint ? <p {...stylex.props(surface.rowHelper)}>{hint}</p> : null}
+              </div>
               <div {...stylex.props(styles.promptWrap)}>
                 {loading ? (
                   <span {...stylex.props(styles.soulStatusRow)}>
@@ -345,7 +362,7 @@ export function BotSettingView({
                   <div {...stylex.props(styles.resetFieldRow)}>{resetButton}</div>
                 ) : null}
               </div>
-            </CompactRow>
+            </div>
           )}
         />
 
@@ -448,7 +465,8 @@ export function BotSetting() {
   const localMachineId = useAtomValue(localMachineIdAtom);
   const onlineMachineIds = useOnlineMachineIds();
   const setSettingsOpen = useSetAtom(settingsDialogOpenAtom);
-  const { primaryBot } = useWorkspaceBotsCatalog();
+  const { primaryBot, avatarsByBotId } = useWorkspaceBotsCatalog();
+  const primaryBotAvatarUrl = resolveBotAvatarUrl(primaryBot, avatarsByBotId);
   const { upsert: upsertBot } = useWorkspaceBotActions();
   const { repos: memoryRepos } = useMemoryRepos();
   const { readFile, writeFile } = useMemoryRepoActions();
@@ -687,11 +705,21 @@ export function BotSetting() {
         setInitialSoul(soul);
       }
 
+      const nextAvatarRev = runtime
+        ? await syncBotAvatarMutation({
+            runtime,
+            botId: primaryBot.id,
+            currentAvatarRev: primaryBot.avatarRev,
+            currentAvatarUrl: primaryBotAvatarUrl,
+            nextAvatarUrl: avatarUrl,
+          })
+        : primaryBot.avatarRev;
+
       await saveBotProfileAndTitle({
         bot: primaryBot,
         patch: {
           name,
-          avatarUrl: avatarUrl ?? undefined,
+          avatarRev: nextAvatarRev,
           memory: finalMemory,
         },
         upsertBot,
@@ -748,7 +776,7 @@ export function BotSetting() {
       soulLoading={soulLoading}
       soulDisabled={soulDisabled}
       soulHelperNote={soulHelperNote}
-      initialAvatarUrl={primaryBot?.avatarUrl ?? null}
+      initialAvatarUrl={primaryBotAvatarUrl}
       initialMemoryBinding={primaryBot?.memory ?? null}
       memoryBinding={selectedMemory ?? null}
       onMemoryBindingChange={setSelectedMemory}

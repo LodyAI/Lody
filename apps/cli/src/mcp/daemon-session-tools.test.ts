@@ -21,11 +21,12 @@ import {
   machineFlockKeys,
   writeAgentConfigToFlock,
   writeMachineFlockRowToFlock,
+  getBotRequestsFlockDocId,
   getWorkspaceFlockDocId,
   getProjectMcpKey,
   workspaceFlockKeys,
   listWorkspaceAgentRoles,
-  readWorkspaceBotRequestsFromFlock,
+  readBotRequestsForBotFromFlock,
   readWorkspaceFlockRowsFromFlock,
   readMachineFlockRowsFromFlock,
   SessionStatusFactory,
@@ -5104,8 +5105,11 @@ describe('daemon-hosted Session tools in the cloud composition', () => {
       toOwnerUserId: 'user-b',
       toOwnerName: 'Bob',
     });
+    const requestsFlockHandle = await daemon.manager.repo.openFlockDoc(
+      getBotRequestsFlockDocId(workspaceId)
+    );
     expect(
-      readWorkspaceBotRequestsFromFlock(workspaceFlockHandle.flock, colleaguePrimaryId)[
+      readBotRequestsForBotFromFlock(requestsFlockHandle.flock, colleaguePrimaryId)[
         sendReqParsed.requestId
       ]?.wakeOnSettle
     ).toBe(true);

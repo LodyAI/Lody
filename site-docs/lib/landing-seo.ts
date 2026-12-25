@@ -616,18 +616,40 @@ export function landingJsonLd(locale: LandingSeoLocale) {
   const home = absolutePageUrl('/');
   const url = absolutePageUrl(locale === 'en' ? '/' : `/${locale}`);
   const language = locale === 'zh' || locale === 'zh-hant' ? locale : 'en';
+  const organization = {
+    '@type': 'Organization',
+    '@id': `${home}#organization`,
+    name: 'Lody',
+    alternateName: ['Lody AI', 'LodyAI'],
+    disambiguatingDescription:
+      'Open-source local-first workspace and control plane for AI coding agents including Claude Code, Codex, Antigravity, and ACP-compatible CLIs.',
+    url: home,
+    logo: absoluteSiteUrl('/_docs-assets/logo-180.png'),
+    sameAs: [
+      'https://github.com/LodyAI/Lody',
+      'https://x.com/lody_ai',
+      'https://discord.gg/E8mZtMu38s',
+      'https://www.npmjs.com/package/lody',
+      'https://apps.apple.com/us/app/lody-run-code-agent-anywhere/id6761373528',
+      'https://play.google.com/store/apps/details?id=ai.lody.android',
+    ],
+  };
   const app = {
     '@type': 'SoftwareApplication',
     '@id': `${home}#software`,
     name: 'Lody',
+    alternateName: 'Lody AI',
     applicationCategory: 'DeveloperApplication',
     operatingSystem: 'macOS, Windows, Linux, iOS, Android, Web',
+    license: 'https://www.apache.org/licenses/LICENSE-2.0',
+    codeRepository: 'https://github.com/LodyAI/Lody',
     inLanguage: IN_LANGUAGE_BY_LOCALE[locale],
     url,
     installUrl: new URL('download/', url).href,
     image: absoluteSiteUrl('/_docs-assets/logo-180.png'),
     screenshot: absoluteSiteUrl(`/landing/workspace-${language}-light.webp`),
     description: landingMetaDescription(locale),
+    publisher: { '@id': organization['@id'] },
     offers: {
       '@type': 'Offer',
       url: new URL('price/', url).href,
@@ -646,10 +668,12 @@ export function landingJsonLd(locale: LandingSeoLocale) {
     '@type': 'WebSite',
     name: 'Lody',
     url: home,
+    publisher: { '@id': organization['@id'] },
     about: { '@id': app['@id'] },
   };
   return {
     '@context': 'https://schema.org',
-    '@graph': locale === 'en' ? ([app, website] as const) : ([app] as const),
+    '@graph':
+      locale === 'en' ? ([app, website, organization] as const) : ([app, organization] as const),
   };
 }

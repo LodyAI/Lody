@@ -1,6 +1,9 @@
+import { PRICING_COPY } from '@site/components/pricing-copy';
 import { PricingPage } from '@site/components/pricing-page';
+import { articleBreadcrumbs, faqJsonLd } from '@site/lib/json-ld';
 import { brandTitle, pageHead } from '@site/lib/metadata';
 import type { SiteHead } from '@site/lib/metadata';
+import { absolutePageUrl, absoluteSiteUrl } from '@site/lib/site-url.mjs';
 import { buildLocaleAlternates, localeCode, localizeSitePath, type SiteLocale } from './shared';
 
 const pricingCopy: Record<SiteLocale, { title: string; description: string }> = {
@@ -50,12 +53,83 @@ const pricingAlternates = buildLocaleAlternates('/price');
 
 export function pricingHead(locale: SiteLocale): SiteHead {
   const copy = pricingCopy[locale];
+  const pricePath = localizeSitePath('/price', locale);
+  const homeUrl = absolutePageUrl('/');
+  const priceUrl = absolutePageUrl(pricePath);
+  const pricingFaq = faqJsonLd(PRICING_COPY[locale].faqs);
+  const softwareOffers = {
+    '@context': 'https://schema.org',
+    '@type': 'SoftwareApplication',
+    '@id': `${homeUrl}#software`,
+    name: 'Lody',
+    applicationCategory: 'DeveloperApplication',
+    operatingSystem: 'macOS, Windows, Linux, iOS, Android, Web',
+    inLanguage: localeCode(locale),
+    url: priceUrl,
+    image: absoluteSiteUrl('/_docs-assets/logo-180.png'),
+    description: copy.description,
+    offers: [
+      {
+        '@type': 'Offer',
+        name: 'Free',
+        url: priceUrl,
+        price: '0',
+        priceCurrency: 'USD',
+        description:
+          '2 workspaces, 200 sessions per workspace, unlimited turns per session, up to 3 team members, mobile access, and BYOK support.',
+      },
+      {
+        '@type': 'Offer',
+        name: 'Plus (Yearly)',
+        url: priceUrl,
+        price: '8',
+        priceCurrency: 'USD',
+        priceSpecification: {
+          '@type': 'UnitPriceSpecification',
+          price: '8',
+          priceCurrency: 'USD',
+          unitText: 'seat / month (billed yearly at $96/seat/year)',
+        },
+        description: 'Unlimited conversations, unlimited team members, and seat billing.',
+      },
+      {
+        '@type': 'Offer',
+        name: 'Plus (Monthly)',
+        url: priceUrl,
+        price: '10',
+        priceCurrency: 'USD',
+        priceSpecification: {
+          '@type': 'UnitPriceSpecification',
+          price: '10',
+          priceCurrency: 'USD',
+          unitText: 'seat / month (billed monthly)',
+        },
+        description: 'Unlimited conversations, unlimited team members, and monthly seat billing.',
+      },
+      {
+        '@type': 'Offer',
+        name: 'Enterprise',
+        url: priceUrl,
+        description: 'Custom contracts, SSO and access controls, and dedicated support.',
+      },
+    ],
+  };
   return pageHead({
     title: brandTitle(copy.title),
     description: copy.description,
-    path: localizeSitePath('/price', locale),
+    path: pricePath,
     locale: localeCode(locale),
     alternates: pricingAlternates,
+    jsonLd: [
+      articleBreadcrumbs(
+        'Lody',
+        localizeSitePath('/', locale),
+        PRICING_COPY[locale].title,
+        pricePath
+      ),
+      softwareOffers,
+      ...(pricingFaq ? [pricingFaq] : []),
+    ],
   });
 }
 

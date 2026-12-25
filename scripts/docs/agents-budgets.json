@@ -1,7 +1,7 @@
 {
   "default": 1200,
   "files": {
-    "AGENTS.md": 1430,
+    "AGENTS.md": 1500,
     ".agents/notes/AGENTS.md": 1400,
     "apps/cli/src/lib/AGENTS.md": 1500,
     "apps/cli/src/lib/e2ee/AGENTS.md": 1660,
@@ -26,9 +26,10 @@
     "packages/components/src/components/AGENTS.md": 1345,
     "packages/components/src/components/chat/AGENTS.md": 1250,
     "packages/components/src/components/mobile/AGENTS.md": 1225,
-    "packages/components/AGENTS.md": 1260,
+    "packages/components/AGENTS.md": 1300,
     "packages/shared/AGENTS.md": 1460,
-    "packages/shared/src/AGENTS.md": 1480,
+    "packages/shared/src/AGENTS.md": 1540,
+    "apps/cli-rs/AGENTS.md": 1260,
     "packages/shared/src/session-data/AGENTS.md": 1280,
     "apps/cli/AGENTS.md": 1350,
     "apps/cli/src/automations/AGENTS.md": 1260,

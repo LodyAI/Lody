@@ -16,7 +16,7 @@ path = "src/lib.rs"
 
 [features]
 default = []
-connected = ["dep:lody-backend", "dep:serde_json"]
+connected = ["dep:lody-backend", "dep:lody-client", "dep:loro-repo-client", "dep:serde_json"]
 embedded-js = ["lody-agent/embedded-js"]
 dev-custody = ["lody-core/dev-custody", "lody-backend?/dev-custody"]
 
@@ -28,6 +28,7 @@ hex.workspace = true
 lody-agent.workspace = true
 lody-app.workspace = true
 lody-backend = { workspace = true, optional = true }
+lody-client = { workspace = true, optional = true }
 lody-core.workspace = true
 lody-engine.workspace = true
 lody-entry.workspace = true
@@ -42,6 +43,7 @@ lody-win-pipe-acl.workspace = true
 lody-worktree.workspace = true
 loro-e2ee.workspace = true
 loro-e2ee-core.workspace = true
+loro-repo-client = { workspace = true, optional = true }
 parking_lot.workspace = true
 serde.workspace = true
 serde_json = { workspace = true, optional = true }

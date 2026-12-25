@@ -1803,6 +1803,130 @@ describe('unread entry anchor', () => {
     expect(reopened.readScrollTop()).toBe(reopened.maxTop());
     expectHealthy(reopened);
   });
+
+  it('mode=follow with preserveReadIntent follows on cold open or follow state, but preserves explicit read anchors across remount and reshow', () => {
+    const rows = turnRows(
+      30,
+      () => 120,
+      () => 100
+    );
+
+    // Cold open (no saved state) opens at the bottom in follow mode.
+    const cold = new ScrollSim(rows, V, {
+      entryAnchor: {
+        token: 1,
+        rowKey: null,
+        synced: false,
+        mode: 'follow',
+        preserveReadIntent: true,
+      },
+    });
+    cold.render();
+    cold.settle();
+    expect(cold.controller.mode).toBe('follow');
+    expect(cold.controller.isSticky).toBe(true);
+    expect(cold.readScrollTop()).toBe(cold.maxTop());
+    expectHealthy(cold);
+
+    // Reader explicitly scrolls up to row 3, then switches away (unmount).
+    cold.task(() => cold.controller.jumpToIndex(3, false));
+    cold.settle();
+    expect(cold.controller.mode).toBe('read');
+    const savedReadTop = cold.screenTop('t3');
+    const saved = cold.controller.savedState();
+
+    // Remount with unread working entry (preserveReadIntent) keeps the saved read anchor.
+    const remounted = new ScrollSim(rows, V, {
+      savedState: saved,
+      entryAnchor: {
+        token: 1,
+        rowKey: null,
+        synced: true,
+        mode: 'follow',
+        preserveReadIntent: true,
+      },
+    });
+    remounted.render();
+    remounted.settle();
+    expect(remounted.controller.mode).toBe('read');
+    expect(remounted.controller.isSticky).toBe(false);
+    expect(remounted.screenTop('t3')).toBe(savedReadTop);
+    expectHealthy(remounted);
+
+    // Hidden tab reshow while in read mode also preserves the in-memory read anchor.
+    remounted.setHidden(true);
+    remounted.rows = [
+      ...rows,
+      { key: 't30', turnId: 't30', turnIndex: 30, height: 140, estimate: 100 },
+    ];
+    remounted.entryAnchor = {
+      token: 2,
+      rowKey: null,
+      synced: true,
+      mode: 'follow',
+      preserveReadIntent: true,
+    };
+    remounted.setHidden(false);
+    remounted.settle();
+    expect(remounted.controller.mode).toBe('read');
+    expect(remounted.controller.isSticky).toBe(false);
+    expect(remounted.screenTop('t3')).toBe(savedReadTop);
+    expectHealthy(remounted);
+
+    // Once the reader returns to follow, a subsequent unread working reshow stays at the bottom.
+    remounted.task(() => remounted.controller.scrollToBottom());
+    remounted.settle();
+    expect(remounted.controller.mode).toBe('follow');
+    remounted.setHidden(true);
+    remounted.rows = [
+      ...remounted.rows,
+      { key: 't31', turnId: 't31', turnIndex: 31, height: 160, estimate: 100 },
+    ];
+    remounted.entryAnchor = {
+      token: 3,
+      rowKey: null,
+      synced: true,
+      mode: 'follow',
+      preserveReadIntent: true,
+    };
+    remounted.setHidden(false);
+    remounted.settle();
+    expect(remounted.controller.mode).toBe('follow');
+    expect(remounted.controller.isSticky).toBe(true);
+    expect(remounted.readScrollTop()).toBe(remounted.maxTop());
+    expectHealthy(remounted);
+  });
+
+  it('rearms follow when scrollend fires before pointer release at the bottom of a scrollbar drag', () => {
+    const rows = turnRows(
+      30,
+      () => 120,
+      () => 100
+    );
+    const sim = new ScrollSim(rows, V);
+    sim.render();
+    sim.settle();
+    sim.task(() => sim.controller.jumpToIndex(5, false));
+    sim.settle();
+    expect(sim.controller.mode).toBe('read');
+
+    sim.controller.setPointerHeld(true);
+    // Stop 2px shy of maxTop (within REARM_DISTANCE_PX, outside the 0.5px immediate edge).
+    const nearBottom = sim.maxTop() - 2;
+    sim.nativeScroll(nearBottom);
+    sim.frame();
+    // Browser fires scrollend while the pointer is still held at rest on the thumb.
+    sim.controller.onScrollEnd();
+    expect(sim.controller.mode).toBe('read');
+
+    // Releasing the thumb completes the gesture and rearms follow immediately.
+    sim.task(() => sim.controller.setPointerHeld(false));
+    sim.settle();
+    expect(sim.controller.mode).toBe('follow');
+    expect(sim.controller.isSticky).toBe(true);
+    expect(sim.readScrollTop()).toBe(sim.maxTop());
+    expectHealthy(sim);
+  });
 });
 
 describe('mobile upward-scroll stall prevention & formal state-machine verification', () => {

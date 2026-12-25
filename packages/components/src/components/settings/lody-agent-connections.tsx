@@ -1,4 +1,4 @@
-import { useId, useState, type FormEvent, type ReactNode } from 'react';
+import { useId, useRef, useState, type FormEvent, type ReactNode } from 'react';
 import { useTranslation } from 'react-i18next';
 import * as stylex from '@stylexjs/stylex';
 import { AlertCircle, KeyRound, Plus, Server, Trash2 } from 'lucide-react';
@@ -9,6 +9,7 @@ import { Radio, RadioGroup } from '@lody/ui/radio';
 import { Spinner } from '@lody/ui/spinner';
 import { colors } from '@lody/ui/tokens/colors.stylex';
 import { space, text } from '@lody/ui/tokens/scales.stylex';
+import { useConfirmedForm } from '@/hooks/use-confirmed-form';
 import { AlertDialog } from '@/ui/dialog';
 import { CompactSection } from './compact-layout';
 import { Field, FormMessage } from './form-primitives';
@@ -214,6 +215,14 @@ export function LodyAgentConnections({
   const { t } = useTranslation();
   const [confirming, setConfirming] = useState<Connection | null>(null);
   const [adding, setAdding] = useState(false);
+  const addingRef = useRef(adding);
+  addingRef.current = adding;
+  const [failedDraft, setFailedDraft] = useState<LodyAgentCustomProviderDraft | null>(null);
+  const saveForm = useConfirmedForm();
+  const changeAdding = (open: boolean) => {
+    if (open) setFailedDraft(null);
+    setAdding(open);
+  };
   const endpointIds = new Set(providers.map((provider) => provider.id));
   const keyed = new Set(credentials.map((credential) => credential.providerId));
   const connections: Connection[] = [
@@ -393,7 +402,7 @@ export function LodyAgentConnections({
                 size="small"
                 variant="secondary"
                 disabled={status === 'unsupported'}
-                onClick={() => setAdding(true)}
+                onClick={() => changeAdding(true)}
               >
                 <Plus {...stylex.props(catalog.icon)} />
                 {t('lodyAgentConnections.add')}
@@ -407,17 +416,27 @@ export function LodyAgentConnections({
       ) : null}
 
       {onCreate ? (
-        <Dialog.Root open={adding} onOpenChange={setAdding}>
+        <Dialog.Root open={adding} onOpenChange={changeAdding}>
           <Dialog.Content>
             <Dialog.Header>
               <Dialog.Title>{t('lodyAgentConnections.addTitle')}</Dialog.Title>
             </Dialog.Header>
             {adding ? (
               <EndpointForm
-                onCancel={() => setAdding(false)}
-                onSubmit={async (draft) => {
-                  await onCreate(draft);
-                  setAdding(false);
+                initial={failedDraft}
+                onCancel={() => changeAdding(false)}
+                onSubmit={(draft) => {
+                  changeAdding(false);
+                  void saveForm(() => onCreate(draft), {
+                    pendingTitle: t('common.saving'),
+                    failureTitle: t('common.saveNamedFailed', { name: draft.name }),
+                    reopen: () => {
+                      if (addingRef.current) return false;
+                      setFailedDraft(draft);
+                      setAdding(true);
+                      return true;
+                    },
+                  });
                 }}
               />
             ) : null}
@@ -461,43 +480,35 @@ export function LodyAgentConnections({
 }
 
 function EndpointForm({
+  initial,
   onSubmit,
   onCancel,
 }: {
-  onSubmit: (draft: LodyAgentCustomProviderDraft) => Promise<void>;
+  /** What was typed before a save that failed. */
+  initial: LodyAgentCustomProviderDraft | null;
+  onSubmit: (draft: LodyAgentCustomProviderDraft) => void;
   onCancel: () => void;
 }) {
   const { t } = useTranslation();
   const id = useId();
-  const [name, setName] = useState('');
-  const [protocol, setProtocol] = useState<LodyAgentProviderProtocol>('openai-completions');
-  const [baseUrl, setBaseUrl] = useState('');
-  const [submitting, setSubmitting] = useState(false);
-  const [failed, setFailed] = useState(false);
+  const [name, setName] = useState(initial?.name ?? '');
+  const [protocol, setProtocol] = useState<LodyAgentProviderProtocol>(
+    initial?.protocol ?? 'openai-completions'
+  );
+  const [baseUrl, setBaseUrl] = useState(initial?.baseUrl ?? '');
   const trimmedUrl = baseUrl.trim();
   const urlValid = isValidHttpEndpointUrl(trimmedUrl);
   const urlInvalid = trimmedUrl.length > 0 && !urlValid;
   const complete = name.trim().length > 0 && urlValid;
 
-  const submit = async (event: FormEvent) => {
+  const submit = (event: FormEvent) => {
     event.preventDefault();
-    if (!complete || submitting) return;
-    setSubmitting(true);
-    setFailed(false);
-    try {
-      await onSubmit({
-        name: name.trim(),
-        protocol,
-        baseUrl: baseUrl.trim(),
-      });
-    } catch {
-      setFailed(true);
-      setSubmitting(false);
-    }
+    if (!complete) return;
+    onSubmit({ name: name.trim(), protocol, baseUrl: baseUrl.trim() });
   };
 
   return (
-    <form {...stylex.props(catalog.editorForm)} onSubmit={(event) => void submit(event)}>
+    <form {...stylex.props(catalog.editorForm)} onSubmit={submit}>
       <div {...stylex.props(catalog.editorBody)}>
         <Field htmlFor={`${id}-name`} label={t('lodyAgentConnections.nameLabel')}>
           <Input
@@ -543,15 +554,15 @@ function EndpointForm({
             </p>
           ) : null}
         </Field>
-        {failed ? (
+        {initial ? (
           <FormMessage tone="error">{t('lodyAgentConnections.createFailed')}</FormMessage>
         ) : null}
       </div>
       <Dialog.Footer>
-        <Button type="button" variant="secondary" disabled={submitting} onClick={onCancel}>
+        <Button type="button" variant="secondary" onClick={onCancel}>
           {t('common.cancel')}
         </Button>
-        <Button type="submit" disabled={!complete || submitting}>
+        <Button type="submit" disabled={!complete}>
           {t('lodyAgentConnections.add')}
         </Button>
       </Dialog.Footer>

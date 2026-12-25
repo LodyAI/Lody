@@ -588,6 +588,7 @@ export const settingsCatalog = stylex.create({
     flexGrow: 1,
     gap: space[3],
     minHeight: 0,
+    overflowX: 'hidden',
     overflowY: 'auto',
     marginInline: `calc(-1 * ${space[1]})`,
     marginBlock: `calc(-1 * ${space[1]})`,

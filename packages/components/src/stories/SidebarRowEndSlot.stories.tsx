@@ -1,6 +1,19 @@
+import { useMemo, useState } from 'react';
+import { createStore, Provider } from 'jotai';
 import * as stylex from '@stylexjs/stylex';
 import type { Meta, StoryObj } from '@storybook/react';
+import type {
+  LocalProjectId,
+  LocalProjectMeta,
+  MachineId,
+  SessionId,
+  SessionMeta,
+  SessionStatus,
+} from '@lody/shared';
+import { Tooltip } from '@lody/ui/tooltip';
 
+import { LocalProjectItem } from '@/components/loro-app-sidebar';
+import { SessionList, type SessionListRow } from '@/components/session-list';
 import {
   SessionPrIcon,
   SessionRowWorktreeIndicator,
@@ -9,6 +22,7 @@ import {
 } from '@/components/sidebar-row-shared';
 import {
   SidebarUpdatedSessionList,
+  type SidebarUpdatedBucketKey,
   type SidebarUpdatedItem,
 } from '@/components/sidebar-updated-session-list';
 import { themeColors } from '@/style/theme-colors.stylex';
@@ -30,6 +44,18 @@ const styles = stylex.create({
   },
   title: { minWidth: 0, flexGrow: 1, overflow: 'hidden', whiteSpace: 'nowrap' },
   marks: { display: 'flex', alignItems: 'center', gap: '6px' },
+  showMoreGrid: {
+    display: 'flex',
+    flexWrap: 'wrap',
+    gap: '16px',
+    padding: '16px',
+    backgroundColor: themeColors.background,
+  },
+  showMoreColumn: {
+    width: '280px',
+    padding: '8px',
+    backgroundColor: themeColors.sidebar,
+  },
 });
 
 const IDLE_ROW_IDS = new Set(['idle-only', 'idle-pr']);
@@ -170,6 +196,127 @@ function SectionRowsDemo() {
   );
 }
 
+const SHOW_MORE_MACHINE_ID = 'machine-local' as MachineId;
+const SHOW_MORE_PROJECT_ID = 'project-lody' as LocalProjectId;
+const SHOW_MORE_PROJECT = {
+  id: SHOW_MORE_PROJECT_ID,
+  name: 'Lody',
+  rootPath: '/workspace/lody',
+  createdAtMs: Date.parse('2026-12-01T00:00:00.000Z'),
+} satisfies LocalProjectMeta;
+const EMPTY_CHILD_SESSIONS = new Map<string, SessionMeta[]>();
+const EMPTY_LIVE_STATUSES: ReadonlyMap<string, SessionStatus> = new Map();
+const EMPTY_COLLAPSED_OPENED_BY: Record<string, boolean> = {};
+const SHOW_MORE_NOOP = () => {};
+
+const showMoreUpdatedItems: SidebarUpdatedItem[] = Array.from({ length: 45 }, (_, index) => ({
+  id: `updated-${index}`,
+  kind: 'local',
+  title: `Updated conversation ${index + 1}`,
+  sectionLabel: 'Chats',
+  latestMessageAt: STORY_NOW.getTime() - index * 60_000,
+}));
+
+const showMoreSessionListRows: SessionListRow[] = Array.from({ length: 12 }, (_, index) => ({
+  sessionId: `chat-${index}`,
+  title: `Chat conversation ${index + 1}`,
+  repoFullName: null,
+  branchName: '',
+  latestMessageAt: STORY_NOW.getTime() - index * 60_000,
+  addedLines: 0,
+  deletedLines: 0,
+  isWorking: false,
+  hasUnreadMessages: false,
+  isOffline: false,
+  isWaitingPermission: false,
+}));
+
+const showMoreLocalSessions: SessionMeta[] = Array.from({ length: 12 }, (_, index) => ({
+  id: `local-${index}` as SessionId,
+  machineId: SHOW_MORE_MACHINE_ID,
+  createdAt: '2026-12-20T00:00:00.000Z',
+  lastMessageAt: STORY_NOW.getTime() - index * 60_000,
+  lastReadAt: STORY_NOW.getTime() - index * 60_000,
+  userId: 'user-1',
+  cliType: 'builtin',
+  agentType: 'codex',
+  title: `Project conversation ${index + 1}`,
+  project: {
+    kind: 'local',
+    localProjectId: SHOW_MORE_PROJECT_ID,
+    machineId: SHOW_MORE_MACHINE_ID,
+  },
+}));
+
+function ShowMoreRowsDemo() {
+  const store = useMemo(() => createStore(), []);
+  const [updatedRevealed, setUpdatedRevealed] = useState<
+    Partial<Record<SidebarUpdatedBucketKey, number>>
+  >({ all: 20 });
+  const [localRevealed, setLocalRevealed] = useState(5);
+
+  return (
+    <Provider store={store}>
+      <Tooltip.Provider>
+        <div {...stylex.props(styles.showMoreGrid)}>
+          <div {...stylex.props(styles.showMoreColumn)} data-show-more-list="updated">
+            <SidebarUpdatedSessionList
+              items={showMoreUpdatedItems}
+              now={STORY_NOW}
+              grouping="manual"
+              showPinnedIcon={false}
+              showProjectContext={false}
+              revealedRowsByBucket={updatedRevealed}
+              onShowMore={(key) =>
+                setUpdatedRevealed((prev) => ({ ...prev, [key]: (prev[key] ?? 0) + 20 }))
+              }
+              onShowLess={(key) => setUpdatedRevealed((prev) => ({ ...prev, [key]: 0 }))}
+              labels={{ heading: 'Chats', emptyTitle: '', emptyDescription: '' }}
+              onSelectItem={SHOW_MORE_NOOP}
+              onArchiveItem={SHOW_MORE_NOOP}
+            />
+          </div>
+          <div {...stylex.props(styles.showMoreColumn)} data-show-more-list="session-list">
+            <SessionList sessions={showMoreSessionListRows} repos={[]} />
+          </div>
+          <div {...stylex.props(styles.showMoreColumn)} data-show-more-list="local-project">
+            <LocalProjectItem
+              machineId={SHOW_MORE_MACHINE_ID}
+              machineName="Local machine"
+              project={SHOW_MORE_PROJECT}
+              canRemoveProject={false}
+              collapsed={false}
+              revealedRows={localRevealed}
+              isSelected={false}
+              sessionsForProject={showMoreLocalSessions}
+              childSessionsByParent={EMPTY_CHILD_SESSIONS}
+              liveSessionStatuses={EMPTY_LIVE_STATUSES}
+              formattedPath={SHOW_MORE_PROJECT.rootPath}
+              defaultSessionTitle="Untitled"
+              selectedSessionId={null}
+              removeProjectLabel="Remove project"
+              archiveTooltipLabel="Archive"
+              archiveActionLabel="Archive"
+              archiveConfirmLabel="Confirm"
+              isMobile={false}
+              toggleLabel="Toggle"
+              onNavigateProject={SHOW_MORE_NOOP}
+              onNavigateSession={SHOW_MORE_NOOP}
+              onArchive={SHOW_MORE_NOOP}
+              collapsedOpenedBySessionIds={EMPTY_COLLAPSED_OPENED_BY}
+              onToggleOpenedBySessions={SHOW_MORE_NOOP}
+              onToggleCollapsed={SHOW_MORE_NOOP}
+              onShowMore={() => setLocalRevealed((prev) => prev + 5)}
+              onShowLess={() => setLocalRevealed(0)}
+              onRequestRemoval={SHOW_MORE_NOOP}
+            />
+          </div>
+        </div>
+      </Tooltip.Provider>
+    </Provider>
+  );
+}
+
 const meta = {
   title: 'Sidebar/Row End Slot',
   render: () => <Rows />,
@@ -184,4 +331,9 @@ export const TrailingColumn: Story = {};
 /** Full sidebar section rows mixing idle marks, merged PR icons, and nested children. */
 export const SectionRows: Story = {
   render: () => <SectionRowsDemo />,
+};
+
+/** One-line session rows paired with Show more / Show less across all desktop sidebar lists. */
+export const ShowMoreRows: Story = {
+  render: () => <ShowMoreRowsDemo />,
 };

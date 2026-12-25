@@ -1139,6 +1139,7 @@ impl Drop for RecordDoneGuard {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::test_support::NoopProjects;
     use lody_ports::{
         AuthMethodDescriptor, BackendNetworkPolicy, BackendPort, BackendProfile, CapabilitySet,
         CloudNotificationPort, ControlPlanePort, DataPlanePushSink, DataPlaneRoom,
@@ -1213,9 +1214,6 @@ mod tests {
     }
 
     impl InboxStorePort for StubInbox {
-        fn store_name(&self) -> &'static str {
-            "stub-notif-inbox"
-        }
         fn admit_turn(
             &self,
             _: &lody_ports::AdmittedTurnInput,
@@ -1372,13 +1370,6 @@ mod tests {
         fn upsert_session_meta(&self, meta: &lody_ports::SessionMetaSnapshot) -> PortResult<()> {
             self.inner.upsert_session_meta(meta)
         }
-        fn promote_next_queued_draft(
-            &self,
-            ws: &WorkspaceId,
-            sid: &SessionId,
-        ) -> PortResult<Option<lody_ports::QueuedDraftItem>> {
-            self.inner.promote_next_queued_draft(ws, sid)
-        }
         fn set_message_queue_paused(
             &self,
             ws: &WorkspaceId,
@@ -1386,39 +1377,6 @@ mod tests {
             paused: bool,
         ) -> PortResult<()> {
             self.inner.set_message_queue_paused(ws, sid, paused)
-        }
-        fn install_workspace_epoch_keys(
-            &self,
-            ws: &WorkspaceId,
-            keys: &[lody_ports::EpochKeyMaterial],
-        ) -> PortResult<()> {
-            self.inner.install_workspace_epoch_keys(ws, keys)
-        }
-    }
-
-    struct EmptyProjects;
-    impl ProjectStorePort for EmptyProjects {
-        fn list_projects(&self) -> PortResult<Vec<lody_ports::LocalProjectRecord>> {
-            Ok(Vec::new())
-        }
-        fn get_project(
-            &self,
-            _: &lody_ports::LocalProjectId,
-        ) -> PortResult<Option<lody_ports::LocalProjectRecord>> {
-            Ok(None)
-        }
-        fn register_project(
-            &self,
-            _: &str,
-            _: &std::path::Path,
-        ) -> PortResult<lody_ports::LocalProjectRecord> {
-            Err(lody_ports::PortError::capability_unavailable("projects"))
-        }
-        fn delete_project(
-            &self,
-            _: &lody_ports::LocalProjectId,
-        ) -> PortResult<Option<lody_ports::LocalProjectRecord>> {
-            Ok(None)
         }
     }
 
@@ -1473,7 +1431,7 @@ mod tests {
         });
         let dispatcher = Arc::new(NotificationDispatcher::new(
             engine,
-            Arc::new(EmptyProjects),
+            Arc::new(NoopProjects),
             Arc::clone(&inbox) as Arc<dyn InboxStorePort>,
             MachineId("m-1".into()),
             Arc::new(FixedClock(1_700_000_000_000)),
@@ -1993,7 +1951,7 @@ mod tests {
         // Run with backend = None (offline / local-only) AND desktop_open = true.
         let dispatcher = Arc::new(NotificationDispatcher::new(
             Arc::clone(&stub_engine) as Arc<dyn EnginePort>,
-            Arc::new(EmptyProjects),
+            Arc::new(NoopProjects),
             Arc::new(StubInbox::default()),
             MachineId("m-1".into()),
             Arc::new(FixedClock(1_700_000_000_000)),

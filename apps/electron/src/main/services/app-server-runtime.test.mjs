@@ -2387,6 +2387,7 @@ void test('Round 7 P0: unverified fallback cookie is never paired with cached us
         desktopInstallationProfile: { releaseChannel: 'stable' },
         isLocalPlatform: () => false
       },
+      '../app-server-cutover-switch': { localWorkspacesAvailable: () => false },
       '@lody/shared/electron-ipc': {}
     },
     { console: { ...console, warn: () => {} } }

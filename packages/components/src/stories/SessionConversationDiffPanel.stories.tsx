@@ -441,6 +441,7 @@ function AuthChangesToDiffHarness({ withScope = false }: { withScope?: boolean }
       }}
     >
       <SessionSidePanelTabBar
+        scopeKey="story-conversation-diff"
         tabs={tabs}
         activeTabId={activeTabId}
         onTabSelect={(id) => {

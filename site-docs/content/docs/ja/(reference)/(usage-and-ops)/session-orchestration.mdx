@@ -32,7 +32,7 @@ Lody の各エージェントには**組み込み Lody MCP ツール**が自動�
 | `lody_session_chat`           | 既存セッションへ単一または一括でメッセージ送信（`queue`（既定）、`steer`、`interrupt`）                                                                                                                                                             |
 | `lody_session_queue`          | 実行中のターンをキャンセルせずに、自分の未開始キュー入力を管理：`list`、`withdraw`、`replace`（ベストエフォート）                                                                                                                                   |
 | `lody_session_cancel`         | 1 セッションの実行中ターンを停止要求。キュー入力は保持され、他セッションの停止やファイル変更の取り消しは行わない                                                                                                                                    |
-| `lody_session_manage`         | `rename`、`archive`、`settle`、`set_parent`（再配置または `null` で standalone に分離）、`share`（ユーザー承認済みの静的共有リンク）、および呼び出し元セッション限定の `pr_link`・`pr_unlink`・`pr_list`                                            |
+| `lody_session_manage`         | `rename`、`archive`、`settle`（ユーザーの明示的な依頼時のみ）、`set_parent`（再配置または `null` で standalone に分離）、`share`（ユーザー承認済みの静的共有リンク）、および呼び出し元セッション限定の `pr_link`・`pr_unlink`・`pr_list`                                            |
 
 ### 状態確認と非同期 Operation
 
@@ -98,7 +98,7 @@ Lody の各エージェントには**組み込み Lody MCP ツール**が自動�
 - **ディレクトリ共有タブ（`useCurrentSessionAsParent: true`）**：同一マシンでディレクトリ/worktree と未コミットファイルを共有する子タブを作成します。作業ディレクトリの共有によって会話履歴がコピーされることはありません。`workContext`・`standalone: true`・`parentConversationId` とは併用できません。
 - **Fire-and-forget（`standalone: true`）**：呼び出し元が完了通知を必要としない独立トップレベル会話を作成します（自動復帰なし）。`useCurrentSessionAsParent: true`・`parentConversationId` とは併用できません。
 - **柔軟な再配置（`set_parent`）**：ユーザー（サイドバー `⋯`、ヘッダー、情報バー）とエージェント（`lody_session_manage` → `set_parent`）の両方が、アーカイブされていないルート会話を親の下に配置したり、`null` を渡して standalone に分離したりできます（`openedBySessionId` は保持）。ディレクトリ共有タブは再配置できません。
-- **折りたたみ表示と `settle`**：親行を折りたたむと子の注意状態（`waiting`・`working`・`failed`・`unread`）が親行に集約されます。統合済みの子セッションは **`settle`**（またはアーカイブ）でアクティブ表示から外せます。
+- **折りたたみ表示と `settle`**：親行を折りたたむと子の注意状態（`waiting`・`working`・`failed`・`unread`）が親行に集約されます。完了した子セッションは確認できるよう Focus に残り、エージェントが自動で完了マークすることはありません。アクティブ表示から外したい場合は自分で **`settle`**（またはアーカイブ）するか、明示的にエージェントへ `lody_session_manage` → `settle` を指示してください。
 
 ## 権限・制限・ガードレール
 

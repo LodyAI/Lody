@@ -9,6 +9,7 @@
 
 use crate::DaemonRuntime;
 use crate::loro_workdir::resolve_loro_session_workdir;
+use crate::text::non_empty_str;
 use lody_ports::{
     AcpForkRequest, DataPlaneRoom, DataPlaneSyncPort, LocalProjectId, LoroMetaSessionInfo,
     LoroSessionDocMutation, PortError, PortErrorKind, PortResult, SessionForkErrorCode,
@@ -82,13 +83,6 @@ pub(crate) fn is_agent_switched_entry(entry: &Value) -> bool {
 
 fn is_assistant(entry: &Value) -> bool {
     entry.get("role").and_then(Value::as_str) == Some("assistant")
-}
-
-fn non_empty_str(value: Option<&Value>) -> Option<&str> {
-    value
-        .and_then(Value::as_str)
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
 }
 
 /// Port of TS `cloneHistoryThroughTurn`: returns `None` when `source_turn_id` is not a
@@ -433,12 +427,8 @@ impl RuntimeSessionFork {
 
         let source_is_roost = source.history_backend.as_deref() == Some("roost");
         let read_history = |sid: &str, roost: bool| {
-            if roost {
-                dp.roost_read_raw_entries(workspace_id, sid)
-            } else {
-                dp.read_loro_session_history_entries(workspace_id, sid)
-            }
-            .map_err(|e| ForkFailure::new(E::HistoryCloneFailed, e.message().to_string()))
+            dp.read_history_entries(workspace_id, sid, roost)
+                .map_err(|e| ForkFailure::new(E::HistoryCloneFailed, e.message().to_string()))
         };
 
         if let Some(existing) = read_fields(target)? {

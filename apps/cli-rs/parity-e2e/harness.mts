@@ -28,6 +28,7 @@ export function appendSessionUserTurn(
     configOptionValues?: Record<string, unknown>;
     extraItems?: Array<Record<string, unknown>>;
     inputBlocks?: Array<Record<string, unknown>>;
+    e2eeIntent?: string;
   } = {}
 ) {
   const sessionMap = doc.getMap('session');
@@ -40,6 +41,7 @@ export function appendSessionUserTurn(
   turnMap.set('timestamp', new Date().toISOString());
   turnMap.set('status', 'pending');
   turnMap.set('finished', true);
+  if (opts.e2eeIntent) turnMap.set('e2eeIntent', opts.e2eeIntent);
 
   const itemsList = turnMap.setContainer('items', new LoroList());
   const textItem = itemsList.pushContainer(new LoroMap());
@@ -1018,7 +1020,7 @@ export async function registerMockAcpV2(
     customAcp: { command: process.execPath, args },
   }));
 
-  const useRpc = options.mode === 'rpc' && daemon.target === 'rust';
+  const useRpc = options.mode === 'rpc';
   if (useRpc) {
     for (const config of configs) {
       const saved = await daemon.machineRpc({

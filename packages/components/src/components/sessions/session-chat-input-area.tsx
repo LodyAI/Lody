@@ -242,6 +242,7 @@ import {
   isPastedTextTooLarge,
   normalizePastedTextDraft,
   shouldCapturePastedTextDraft,
+  toPastedTextMentionMeta,
   type PastedTextDraft,
 } from '@/lib/pasted-text-draft';
 import { wrapPastedTextChipLabel } from '@/components/mentions/mention-chips';
@@ -507,19 +508,14 @@ function QueueEditBanner({
             type="button"
             variant="ghost"
             size={mobile ? 'medium' : 'small'}
-            disabled={disabled || !edit.position}
+            disabled={disabled || deleting || !edit.position}
             aria-haspopup="dialog"
             onClick={() => setConfirming(true)}
           >
             <Trash2 size={14} aria-hidden="true" />
             {t('common.delete', 'Delete')}
           </Button>
-          <AlertDialog.Root
-            open={confirming}
-            onOpenChange={(open) => {
-              if (!deleting) setConfirming(open);
-            }}
-          >
+          <AlertDialog.Root open={confirming} onOpenChange={setConfirming}>
             <AlertDialog.Content width={400}>
               <AlertDialog.Header>
                 <AlertDialog.Title>
@@ -535,20 +531,18 @@ function QueueEditBanner({
                 </AlertDialog.Description>
               </AlertDialog.Header>
               <AlertDialog.Footer>
-                <AlertDialog.Cancel disabled={deleting}>
-                  {t('common.cancel', 'Cancel')}
-                </AlertDialog.Cancel>
+                <AlertDialog.Cancel>{t('common.cancel', 'Cancel')}</AlertDialog.Cancel>
                 <Button
                   type="button"
                   variant="destructive"
-                  disabled={disabled || deleting || !edit.position}
+                  disabled={disabled || !edit.position}
                   onClick={async () => {
+                    setConfirming(false);
                     setDeleting(true);
                     try {
                       await onDelete();
                     } finally {
                       setDeleting(false);
-                      setConfirming(false);
                     }
                   }}
                 >
@@ -1996,16 +1990,17 @@ export const SessionChatInputArea = memo(
           return false;
         }
 
-        let currentValue = textareaRef.current ? getComposerText(textareaRef.current) : userInput;
+        const rawValue = textareaRef.current ? getComposerText(textareaRef.current) : userInput;
         // A quote is spliced against the input's own value, so it takes no
         // separator that the textarea would not also receive.
-        if (
+        const appendPrefix =
           options?.append &&
           options.kind !== 'message_quote' &&
-          currentValue &&
-          !currentValue.endsWith('\n\n')
-        )
-          currentValue += '\n\n';
+          rawValue &&
+          !rawValue.endsWith('\n\n')
+            ? '\n\n'
+            : '';
+        const currentValue = appendPrefix ? `${rawValue}${appendPrefix}` : rawValue;
         const selectionStart = options?.append
           ? currentValue.length
           : options?.kind === 'message_quote'
@@ -2049,30 +2044,33 @@ export const SessionChatInputArea = memo(
           result.draft.start,
           Math.min(selectionEnd ?? result.draft.start, currentValue.length)
         );
-
-        const beforeInsertion = getSessionPastedTextDrafts(session.id);
+        const insertedInEditor = Boolean(
+          mentionActionsRef.current?.insertExternalMention({
+            text: result.draft.displayText,
+            id: result.draft.id,
+            at: appendPrefix ? rawValue.length : result.draft.start,
+            replaceEnd: appendPrefix ? rawValue.length : editEnd,
+            prefix: appendPrefix || undefined,
+            meta: toPastedTextMentionMeta(result.draft),
+          })
+        );
         if (options?.kind === 'message_quote') {
-          if (
-            !mentionActionsRef.current?.insertExternalMention({
-              text: result.draft.displayText,
-              id: result.draft.id,
-              at: result.draft.start,
-            })
-          )
-            return false;
+          if (!insertedInEditor) return false;
           quoteCaretRef.current = {
             sessionId: session.id,
             position: result.draft.end,
           };
-        } else setUserInput(result.nextValue);
-        updatePastedTextDraftsForSession(session.id, (prev) =>
-          getPastedTextDraftsAfterInsertion({
-            drafts: options?.kind === 'message_quote' ? beforeInsertion : prev,
-            draft: result.draft,
-            editStart: result.draft.start,
-            editEnd,
-          })
-        );
+        } else if (!insertedInEditor) {
+          setUserInput(result.nextValue);
+          updatePastedTextDraftsForSession(session.id, (prev) =>
+            getPastedTextDraftsAfterInsertion({
+              drafts: prev,
+              draft: result.draft,
+              editStart: result.draft.start,
+              editEnd,
+            })
+          );
+        }
 
         requestAnimationFrame(() => {
           if (
@@ -2907,7 +2905,13 @@ export const SessionChatInputArea = memo(
             // person wants next time too. A Role's values belong to the Role,
             // and a Bot's values live on `WorkspaceBot.runConfig` rather than
             // personal `localStorage` start defaults.
-            if (!scheduledAt && !editing && !role && activeAgentConfigId && !isBotSession(session)) {
+            if (
+              !scheduledAt &&
+              !editing &&
+              !role &&
+              activeAgentConfigId &&
+              !isBotSession(session)
+            ) {
               const sent = agentRoleRunConfigRef.current;
               learnAgentStartDefaults(activeAgentConfigId, {
                 modeId: sent.modeId,

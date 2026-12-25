@@ -63,8 +63,6 @@ pub mod lody_meta_keys {
     pub const TOOL_NAME: &str = "ai.lody/tool_name";
     pub const GOAL_CONTROL: &str = "ai.lody/goal_control";
     pub const SESSION_CONFIG: &str = "ai.lody/session_config";
-    pub const MODEL_CAPABILITIES: &str = "ai.lody/model_capabilities";
-    pub const MODEL_REASONING_EFFORTS: &str = "ai.lody/model_reasoning_efforts";
     pub const USAGE_SCOPE_ID: &str = "ai.lody/usage_scope_id";
     pub const NOTICE: &str = "ai.lody/notice";
     pub const TITLE_SOURCE: &str = "ai.lody/title_source";

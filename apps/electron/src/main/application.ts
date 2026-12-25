@@ -65,7 +65,7 @@ import { LoroDataPlaneRelay } from './services/loro-data-plane-relay'
 import { AppServerRuntime } from './services/app-server-runtime'
 import { NotificationService } from './services/notification-service'
 import { AuthService } from './services/auth-service'
-import { authClient } from './auth'
+import { authClient, offlineAuthIdentity } from './auth'
 import { AppUpdaterService } from './services/app-updater-service'
 import { shouldConstructUpdaterEnabled } from './services/app-updater-sparkle-policy'
 import { startDevbarDevframeService, stopDevbarDevframeService } from './services/devbar/service'
@@ -78,11 +78,13 @@ import {
 } from './services/window-badge-service'
 import { setupApplicationMenu, translateAppText } from './menu'
 import { requestRendererReload } from './renderer-recovery'
+import { editableHistoryStore, parseEditableHistorySnapshot } from './editable-history-state'
 import { windowShortcuts } from './window-shortcuts'
 import { closeProductWindowsForQuit } from './renderer-unload'
 import {
   flushElectronMainErrorReporting,
-  installElectronMainErrorReporting
+  installElectronMainErrorReporting,
+  setErrorReportingSignedIn
 } from './posthog-error-reporting'
 import { IPC_PUSH_CHANNELS, IPC_SEND_CHANNELS } from '@lody/shared/electron-ipc'
 import { BrowserCookieImportService } from './services/browser-cookie-import-service'
@@ -165,6 +167,7 @@ export function startApplication(
 
   if (!isLocalPlatform()) {
     installElectronMainErrorReporting()
+    setErrorReportingSignedIn(() => offlineAuthIdentity.exists())
   }
 
   try {
@@ -485,6 +488,13 @@ export function startApplication(
     onProductWindowMessage(IPC_SEND_CHANNELS.appWindowContentReady, (event, target) => {
       if (event.senderFrame === event.sender.mainFrame)
         handleWindowContentReady(event.sender.id, target)
+    })
+    onProductWindowMessage(IPC_SEND_CHANNELS.appEditableHistory, (event, payload) => {
+      if (event.senderFrame !== event.sender.mainFrame) return
+      const snapshot = parseEditableHistorySnapshot(payload)
+      if (snapshot) {
+        editableHistoryStore.set(event.sender, snapshot)
+      }
     })
     console.info('[Electron] Initial desktop surface selected', {
       initialPath,
