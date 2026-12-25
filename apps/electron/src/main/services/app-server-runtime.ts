@@ -84,11 +84,13 @@ export interface AppServerBridgeStatus {
   readonly activeAgentTurns: number | null
   readonly runningServerVersion: string | null
   readonly targetServerVersion: string | null
+  readonly recovery: BridgeRecoveryEvent | null
 }
 
 export interface BridgeManagerLike {
   readonly isReady: boolean
   start(): Promise<void>
+  retryRecovery?(): Promise<void>
   updateAccessFence(accountEpoch: number, workspaceEpoch: number, reason?: string): void
   setDataPlaneEnabled?(enabled: boolean): void
   wakeDataPlane?(): void
@@ -182,6 +184,7 @@ export interface AppServerRuntimeOptions {
   readonly daemonRunFilePath?: string
   readonly fallbackTerminalSocketPath?: string
   readonly onRecoveryRequired?: (event: BridgeRecoveryEvent) => void
+  readonly onRecoveryStateChanged?: (event: BridgeRecoveryEvent | null) => void
   readonly onAgentSubsystemStateChanged?: () => void
   readonly logWarn?: (message: string, detail?: unknown) => void
   readonly logInfo?: (message: string, detail?: unknown) => void
@@ -312,6 +315,7 @@ export class AppServerRuntime {
   private readonly daemonRunFilePath?: string
   private readonly fallbackTerminalSocketPath?: string
   private readonly onRecoveryRequired?: (event: BridgeRecoveryEvent) => void
+  private readonly onRecoveryStateChanged?: (event: BridgeRecoveryEvent | null) => void
   private readonly onAgentSubsystemStateChanged?: () => void
   private readonly logWarn: (message: string, detail?: unknown) => void
   private readonly logInfo: (message: string, detail?: unknown) => void
@@ -347,6 +351,7 @@ export class AppServerRuntime {
   private runningServerVersion: string | null = null
   private targetServerVersion: string | null = null
   private hostPreempted = false
+  private recoveryRequired: BridgeRecoveryEvent | null = null
 
   constructor(options: AppServerRuntimeOptions = {}) {
     this.getCutoverSwitch = options.getCutoverSwitch ?? (() => initAppServerCutoverSwitch())
@@ -471,6 +476,7 @@ export class AppServerRuntime {
     this.daemonRunFilePath = options.daemonRunFilePath
     this.fallbackTerminalSocketPath = options.fallbackTerminalSocketPath
     this.onRecoveryRequired = options.onRecoveryRequired
+    this.onRecoveryStateChanged = options.onRecoveryStateChanged
     this.onAgentSubsystemStateChanged = options.onAgentSubsystemStateChanged
     this.logWarn = options.logWarn ?? ((msg, detail) => console.warn(msg, detail ?? ''))
     this.logInfo = options.logInfo ?? ((msg, detail) => console.info(msg, detail ?? ''))
@@ -562,7 +568,51 @@ export class AppServerRuntime {
       daemonPid: this.daemonPid,
       activeAgentTurns: this.activeAgentTurns,
       runningServerVersion: this.runningServerVersion,
-      targetServerVersion: this.targetServerVersion
+      targetServerVersion: this.targetServerVersion,
+      recovery: this.recoveryRequired
+    }
+  }
+
+  private setRecoveryRequired(event: BridgeRecoveryEvent | null): void {
+    const unchanged =
+      this.recoveryRequired === event ||
+      (this.recoveryRequired !== null &&
+        event !== null &&
+        this.recoveryRequired.reason === event.reason &&
+        this.recoveryRequired.fatal === event.fatal &&
+        this.recoveryRequired.crashCount === event.crashCount &&
+        this.recoveryRequired.detail === event.detail)
+    this.recoveryRequired = event
+    if (!unchanged) {
+      this.onRecoveryStateChanged?.(event)
+    }
+  }
+
+  /**
+   * Attempts to recover the utility bridge after a circuit-breaker trip or
+   * unexpected stop. Clears recovery state automatically once the bridge is
+   * ready again.
+   */
+  async retryBridgeRecovery(): Promise<{ ok: boolean; error?: string }> {
+    if (!this.getCutoverSwitch().enabled) {
+      return { ok: false, error: 'cutover_disabled' }
+    }
+    try {
+      if (this.manager && this.active && this.manager.retryRecovery) {
+        await this.manager.retryRecovery()
+        this.setRecoveryRequired(null)
+        return { ok: true }
+      }
+      const started = await this.start()
+      if (started) {
+        this.setRecoveryRequired(null)
+        return { ok: true }
+      }
+      return { ok: false, error: 'app_server_unavailable' }
+    } catch (error) {
+      const message = error instanceof Error ? error.message : String(error)
+      this.logWarn('[app-server-runtime] manual bridge recovery failed', error)
+      return { ok: false, error: message }
     }
   }
 
@@ -826,6 +876,7 @@ export class AppServerRuntime {
     }
 
     this.hostPreempted = false
+    this.setRecoveryRequired(null)
     this.upgradeState = 'idle'
     this.upgradeMessage = null
     this.activeAgentTurns = null
@@ -1061,6 +1112,7 @@ export class AppServerRuntime {
           this.connectionEpoch = info.connectionEpoch
         }
         this.serverInstanceId ??= info.assignedConnectionId
+        this.setRecoveryRequired(null)
         this.logInfo('[app-server-runtime] utility bridge ready', info)
       },
       onBridgeRestarted: () => {
@@ -1069,6 +1121,7 @@ export class AppServerRuntime {
       },
       onRecoveryRequired: (event) => {
         this.logWarn('[app-server-runtime] utility bridge recovery required', event)
+        this.setRecoveryRequired(event)
         this.onRecoveryRequired?.(event)
       }
     })
@@ -1495,6 +1548,7 @@ export class AppServerRuntime {
       this.spawnedServer !== null
     this.active = false
     this.started = false
+    this.setRecoveryRequired(null)
 
     for (const unsub of this.unsubscribers.splice(0, this.unsubscribers.length)) {
       try {

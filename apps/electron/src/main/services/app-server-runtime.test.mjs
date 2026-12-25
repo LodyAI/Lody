@@ -3230,3 +3230,127 @@ void test('collectDiagnostics queries daemon/debug-snapshot and returns counts-o
 
   await runtime.shutdown()
 })
+
+test('AppServerRuntime tracks recovery state in getStatus, notifies listeners, and clears on retry or shutdown', async () => {
+  const {
+    runtime: { AppServerRuntime }
+  } = await loadRuntimeModules()
+  const stateChanges = []
+  const legacyEvents = []
+  let capturedMgrOptions = null
+  let ready = true
+  let retryShouldFail = false
+
+  const runtime = new AppServerRuntime({
+    getCutoverSwitch: () => ({
+      enabled: true,
+      source: 'setting',
+      setting: true,
+      settingAvailable: true,
+      nextSource: 'setting',
+      restartRequired: false
+    }),
+    discoverEndpoint: () => ({
+      status: 'ready',
+      endpoint: 'unix:///tmp/lody-recovery.sock',
+      ipcPath: '/tmp/lody-recovery.sock',
+      hostSecret: 'sec',
+      uiToken: 'tok',
+      dataDir: '/tmp/lody-recovery',
+      metadata: { version: '0.121.0', pid: 4343 }
+    }),
+    createHostControl: () => ({
+      isConnected: true,
+      connect: async () => ({
+        serverInstanceId: 'srv-rec',
+        connectionEpoch: 1,
+        assignedConnectionId: 'c-rec',
+        serverVersion: '0.121.0'
+      }),
+      agentSubsystem: {
+        status: async () => ({
+          running: true,
+          state: 'running',
+          connectionEpoch: 1,
+          pid: 4343,
+          cloudSyncActive: true
+        }),
+        setEnabled: async () => ({ running: true })
+      },
+      mintUiToken: async () => ({ uiToken: 'tok' }),
+      close: () => {}
+    }),
+    createBridgeManager: (opts) => {
+      capturedMgrOptions = opts
+      return {
+        get isReady() {
+          return ready
+        },
+        start: async () => {
+          ready = true
+          opts.onReady?.({ connectionEpoch: 1, assignedConnectionId: 'c-rec' })
+        },
+        retryRecovery: async () => {
+          if (retryShouldFail) {
+            throw new Error('bridge_retry_failed')
+          }
+          ready = true
+          opts.onReady?.({ connectionEpoch: 2, assignedConnectionId: 'c-rec-2' })
+          opts.onBridgeRestarted?.()
+        },
+        updateAccessFence: () => {},
+        reissueActiveWindowPorts: async () => 1,
+        shutdown: async () => {
+          ready = false
+        },
+        createShutdownResource: () => ({ name: 'app-server-bridge', close: async () => {} })
+      }
+    },
+    registerPortBroker: () => () => {},
+    onRecoveryRequired: (ev) => legacyEvents.push(ev),
+    onRecoveryStateChanged: (ev) => stateChanges.push(ev)
+  })
+
+  assert.equal(runtime.getStatus().recovery, null)
+  assert.equal(await runtime.start(), true)
+  assert.equal(runtime.getStatus().recovery, null)
+  assert.deepEqual(stateChanges, [])
+
+  const recoveryEvent = {
+    reason: 'abnormal-exit',
+    fatal: false,
+    crashCount: 3,
+    detail: 'exitCode=1'
+  }
+  ready = false
+  capturedMgrOptions.onRecoveryRequired(recoveryEvent)
+
+  assert.deepEqual(runtime.getStatus().recovery, recoveryEvent)
+  assert.deepEqual(legacyEvents, [recoveryEvent])
+  assert.deepEqual(stateChanges, [recoveryEvent])
+
+  retryShouldFail = true
+  const failedRetry = await runtime.retryBridgeRecovery()
+  assert.equal(failedRetry.ok, false)
+  assert.match(failedRetry.error ?? '', /bridge_retry_failed/)
+  assert.deepEqual(runtime.getStatus().recovery, recoveryEvent)
+
+  retryShouldFail = false
+  const okRetry = await runtime.retryBridgeRecovery()
+  assert.equal(okRetry.ok, true)
+  assert.equal(runtime.getStatus().recovery, null)
+  assert.deepEqual(stateChanges, [recoveryEvent, null])
+
+  const fatalEvent = {
+    reason: 'launch-failed',
+    fatal: true,
+    crashCount: 1,
+    detail: 'exitCode=127'
+  }
+  capturedMgrOptions.onRecoveryRequired(fatalEvent)
+  assert.deepEqual(runtime.getStatus().recovery, fatalEvent)
+
+  await runtime.shutdown()
+  assert.equal(runtime.getStatus().recovery, null)
+  assert.deepEqual(stateChanges, [recoveryEvent, null, fatalEvent, null])
+})

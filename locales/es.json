@@ -10469,5 +10469,15 @@
   "workspace.invite.seat.summaryInviteMonth": "Enviar una invitación es gratis. Al unirse, el cargo prorrateado (hasta el {{endDate}}) se añadirá a tu próxima renovación el {{invoiceDate}}.",
   "workspace.invite.seat.summaryApproveMonth": "Prorrateado hasta el {{endDate}} y añadido a tu próxima renovación el {{invoiceDate}}.",
   "workspace.invite.seat.summaryInviteYear": "Enviar una invitación es gratis. Al unirse, los cargos prorrateados (hasta el {{endDate}}) se agrupan en una factura mensual el {{invoiceDate}} (eliminar un puesto antes no genera factura aparte).",
-  "workspace.invite.seat.summaryApproveYear": "Prorrateado hasta el {{endDate}} y agrupado en una factura mensual el {{invoiceDate}} (eliminar un puesto antes no genera factura aparte)."
+  "workspace.invite.seat.summaryApproveYear": "Prorrateado hasta el {{endDate}} y agrupado en una factura mensual el {{invoiceDate}} (eliminar un puesto antes no genera factura aparte).",
+  "desktop.appServerRecovery.title": "Conexión con el motor Rust detenida",
+  "desktop.appServerRecovery.description.crashLoop": "El puente del motor local falló repetidamente y detuvo los reinicios automáticos. Reintenta la conexión o reinicia Lody.",
+  "desktop.appServerRecovery.description.fatal": "El puente del motor local encontró un error grave y se detuvo. Reinicia Lody para recuperarlo.",
+  "desktop.appServerRecovery.action.retry": "Reintentar",
+  "desktop.appServerRecovery.action.retrying": "Reintentando…",
+  "desktop.appServerRecovery.action.restart": "Reiniciar Lody",
+  "desktop.appServerRecovery.action.restarting": "Reiniciando…",
+  "desktop.appServerRecovery.error.retryFailed": "No se pudo reconectar el puente del motor. Intenta reiniciar Lody.",
+  "desktop.appServerRecovery.error.relaunchCancelled": "Se canceló el reinicio.",
+  "desktop.appServerRecovery.error.relaunchFailed": "No se pudo reiniciar Lody automáticamente. Cierra y vuelve a abrir Lody."
 }

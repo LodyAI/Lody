@@ -856,10 +856,22 @@ export class AppIpc extends ProductWindowIpcService {
       connectionEpoch: null,
       upgradeState: 'idle' as const,
       upgradeMessage: null,
+      daemonPid: null,
       activeAgentTurns: null,
       runningServerVersion: null,
-      targetServerVersion: null
+      targetServerVersion: null,
+      recovery: null
     }
+  }
+
+  @IpcMethod()
+  async retryAppServerBridgeRecovery() {
+    assertProductWindowSender(getIpcContext().event)
+    const { appServerRuntime } = getIpcServiceDeps()
+    if (!appServerRuntime) {
+      return { ok: false, error: 'app_server_unavailable' }
+    }
+    return await appServerRuntime.retryBridgeRecovery()
   }
 
   @IpcMethod()

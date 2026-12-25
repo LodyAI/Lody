@@ -10468,5 +10468,15 @@
   "workspace.invite.seat.summaryInviteMonth": "發送邀請免費。成員加入後按剩餘天數計費（至 {{endDate}}），合併至 {{invoiceDate}} 的下次續訂帳單。",
   "workspace.invite.seat.summaryApproveMonth": "按剩餘天數計費（至 {{endDate}}），合併至 {{invoiceDate}} 的下次續訂帳單。",
   "workspace.invite.seat.summaryInviteYear": "發送邀請免費。成員加入後按剩餘天數計費（至 {{endDate}}），將於 {{invoiceDate}} 合併開立月度補收帳單（結算前移除不會單獨扣款）。",
-  "workspace.invite.seat.summaryApproveYear": "按剩餘天數計費（至 {{endDate}}），將於 {{invoiceDate}} 合併開立月度補收帳單（結算前移除不會單獨扣款）。"
+  "workspace.invite.seat.summaryApproveYear": "按剩餘天數計費（至 {{endDate}}），將於 {{invoiceDate}} 合併開立月度補收帳單（結算前移除不會單獨扣款）。",
+  "desktop.appServerRecovery.title": "Rust 引擎連線已停止",
+  "desktop.appServerRecovery.description.crashLoop": "本機引擎橋接程序連續當機，已停止自動重新啟動。請重試連線或重新啟動 Lody。",
+  "desktop.appServerRecovery.description.fatal": "本機引擎橋接程序發生嚴重錯誤並已停止。請重新啟動 Lody 以復原。",
+  "desktop.appServerRecovery.action.retry": "重試",
+  "desktop.appServerRecovery.action.retrying": "正在重試…",
+  "desktop.appServerRecovery.action.restart": "重新啟動 Lody",
+  "desktop.appServerRecovery.action.restarting": "正在重新啟動…",
+  "desktop.appServerRecovery.error.retryFailed": "無法重新連線至引擎橋接程序，請嘗試重新啟動 Lody。",
+  "desktop.appServerRecovery.error.relaunchCancelled": "已取消重新啟動。",
+  "desktop.appServerRecovery.error.relaunchFailed": "無法自動重新啟動 Lody，請手動結束後再開啟。"
 }

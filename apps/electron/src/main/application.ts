@@ -359,6 +359,19 @@ export function startApplication(
       getCutoverSwitch: () => appServerCutover,
       probeDaemonState: () => cliService.probeLocalDaemonState(),
       resetDaemonE2eeIdentity: (message) => cliService.resetLocalE2eeIdentity(message),
+      onRecoveryStateChanged: (event) => {
+        for (const window of productWindows) {
+          if (!window.isDestroyed() && !window.webContents.isDestroyed()) {
+            try {
+              window.webContents.send(IPC_PUSH_CHANNELS.appServerRecovery, event)
+            } catch {
+              console.warn(
+                '[AppServer] Recovery state delivery failed; status query remains available'
+              )
+            }
+          }
+        }
+      },
       onAgentSubsystemStateChanged: () => {
         cliService.syncExternalCliState()
         if (

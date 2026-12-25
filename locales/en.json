@@ -10466,5 +10466,15 @@
   "workspace.invite.seat.summaryInviteMonth": "Sending an invitation is free. Once they join, the prorated fee (through {{endDate}}) is added to your next renewal on {{invoiceDate}}.",
   "workspace.invite.seat.summaryApproveMonth": "Prorated through {{endDate}} and added to your next renewal on {{invoiceDate}}.",
   "workspace.invite.seat.summaryInviteYear": "Sending an invitation is free. Once they join, prorated additions (through {{endDate}}) are bundled into one monthly bill on {{invoiceDate}} — removing a seat before then won't trigger a separate bill.",
-  "workspace.invite.seat.summaryApproveYear": "Prorated through {{endDate}} and bundled into one monthly bill on {{invoiceDate}} (removing a seat before then won't trigger a separate bill)."
+  "workspace.invite.seat.summaryApproveYear": "Prorated through {{endDate}} and bundled into one monthly bill on {{invoiceDate}} (removing a seat before then won't trigger a separate bill).",
+  "desktop.appServerRecovery.title": "Rust engine connection stopped",
+  "desktop.appServerRecovery.description.crashLoop": "The local engine bridge crashed repeatedly and paused automatic restarts. Retry the connection or restart Lody.",
+  "desktop.appServerRecovery.description.fatal": "The local engine bridge encountered a fatal error and stopped. Restart Lody to recover.",
+  "desktop.appServerRecovery.action.retry": "Retry",
+  "desktop.appServerRecovery.action.retrying": "Retrying…",
+  "desktop.appServerRecovery.action.restart": "Restart Lody",
+  "desktop.appServerRecovery.action.restarting": "Restarting…",
+  "desktop.appServerRecovery.error.retryFailed": "Could not reconnect the engine bridge. Try restarting Lody.",
+  "desktop.appServerRecovery.error.relaunchCancelled": "Restart was cancelled.",
+  "desktop.appServerRecovery.error.relaunchFailed": "Could not restart Lody automatically. Quit and reopen Lody."
 }
