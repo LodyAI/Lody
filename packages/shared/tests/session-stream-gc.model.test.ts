@@ -996,10 +996,36 @@ describe('session-stream-gc seeded model & regression invariants', () => {
       hasKey: boolean;
       epochChanging: boolean;
       bucketId: string | null;
+      metaOpenFailureSeq: number;
+      metaOpenClearedSeq: number;
     }> = [
-      { id: 'enc_owner', role: 'owner', hasKey: true, epochChanging: false, bucketId: 'lody-ec' },
-      { id: 'enc_admin', role: 'admin', hasKey: true, epochChanging: false, bucketId: 'lody-ec' },
-      { id: 'enc_member', role: 'member', hasKey: true, epochChanging: false, bucketId: 'lody-ec' },
+      {
+        id: 'enc_owner',
+        role: 'owner',
+        hasKey: true,
+        epochChanging: false,
+        bucketId: 'lody-ec',
+        metaOpenFailureSeq: 0,
+        metaOpenClearedSeq: 0,
+      },
+      {
+        id: 'enc_admin',
+        role: 'admin',
+        hasKey: true,
+        epochChanging: false,
+        bucketId: 'lody-ec',
+        metaOpenFailureSeq: 0,
+        metaOpenClearedSeq: 0,
+      },
+      {
+        id: 'enc_member',
+        role: 'member',
+        hasKey: true,
+        epochChanging: false,
+        bucketId: 'lody-ec',
+        metaOpenFailureSeq: 0,
+        metaOpenClearedSeq: 0,
+      },
     ];
     const replicas = new Map(devices.map((d) => [d.id, new InMemoryFlockReplica(d.id)]));
     const violations: string[] = [];
@@ -1016,27 +1042,40 @@ describe('session-stream-gc seeded model & regression invariants', () => {
 
       const dev = pick(rng, devices);
       const replica = replicas.get(dev.id)!;
-      // Inject missing key, role loss, and epoch change states
+      // Inject missing key, role loss, epoch change, and earlier failed metadata open states
       dev.hasKey = rng() < 0.7;
       dev.epochChanging = rng() < 0.25;
+      if (!dev.hasKey) {
+        dev.metaOpenFailureSeq += 1;
+      }
       if (dev.id === 'enc_admin' && rng() < 0.3) {
         dev.role = pick(rng, ['admin', 'member', null] as const);
       } else if (dev.id === 'enc_owner' && rng() < 0.15) {
         dev.role = pick(rng, ['owner', null] as const);
       }
 
+      const isBaseReady = () => dev.hasKey && !dev.epochChanging;
+      const isFullReady = () => isBaseReady() && dev.metaOpenClearedSeq === dev.metaOpenFailureSeq;
+
       const meta: SessionStreamGcMetaStore = {
-        isCloudMetaSynced: () => true,
+        isCloudMetaSynced: () => isFullReady(),
         syncCloudMeta: async () => {
-          if (!dev.hasKey || dev.epochChanging) return false;
+          const startedAt = dev.metaOpenFailureSeq;
+          if (!dev.hasKey || dev.epochChanging) {
+            if (!dev.hasKey) dev.metaOpenFailureSeq += 1;
+            return false;
+          }
           replica.mergeFrom(world.cloudMeta);
+          if (dev.metaOpenFailureSeq === startedAt) {
+            dev.metaOpenClearedSeq = startedAt;
+          }
           return true;
         },
         scan: ({ prefix }) => replica.scanPrefix(prefix),
         getEntry: (key) => replica.getEntry(key),
         set: (key, value, nowMs) => {
-          if (!dev.hasKey || dev.epochChanging) {
-            violations.push(`Wrote meta while key missing or epoch changing on ${dev.id}`);
+          if (!isFullReady()) {
+            violations.push(`Wrote meta while not ready (key missing, epoch changing, or unresolved meta open failure) on ${dev.id}`);
           }
           replica.set(key, value, nowMs ?? world.nowMs);
           world.cloudMeta.mergeFrom(replica);
@@ -1059,7 +1098,8 @@ describe('session-stream-gc seeded model & regression invariants', () => {
         },
         getEncryptedRole: () => dev.role,
         getExpectedEncryptedBucketId: () => dev.bucketId,
-        isEncryptedReady: () => dev.hasKey && !dev.epochChanging,
+        isEncryptedReady: isFullReady,
+        canAttemptEncryptedMetaRecovery: isBaseReady,
         fetchEncryptedGcToken: async () => {
           if (dev.role !== 'owner' && dev.role !== 'admin') {
             violations.push(`Unauthorized encrypted token call for role=${String(dev.role)}`);
@@ -1142,21 +1182,29 @@ describe('session-stream-gc seeded model & regression invariants', () => {
     }
 
     expect(violations).toEqual([]);
-    // Restore owner readiness and run final sweep to ensure liveness (eligible deleted sessions get cleaned)
+    // Restore owner readiness WITH an unresolved earlier meta open failure (no manual completeMetaSync!)
+    // and verify the runner recovers automatically via its single fresh sync and cleans all eligible deleted sessions!
     const owner = devices[0]!;
     owner.role = 'owner';
     owner.hasKey = true;
     owner.epochChanging = false;
+    owner.metaOpenFailureSeq += 1; // unresolved earlier failure!
     world.nowMs += 10 * DAY_MS;
     const ownerReplica = replicas.get(owner.id)!;
-    ownerReplica.mergeFrom(world.cloudMeta);
+    const ownerBaseReady = () => owner.hasKey && !owner.epochChanging;
+    const ownerFullReady = () =>
+      ownerBaseReady() && owner.metaOpenClearedSeq === owner.metaOpenFailureSeq;
     const finalRes = await createSessionStreamGcRunner({
       workspaceId: world.workspaceId,
       convexSiteUrl: 'https://convex.model.test',
       meta: {
-        isCloudMetaSynced: () => true,
+        isCloudMetaSynced: () => ownerFullReady(),
         syncCloudMeta: async () => {
+          const startedAt = owner.metaOpenFailureSeq;
           ownerReplica.mergeFrom(world.cloudMeta);
+          if (owner.metaOpenFailureSeq === startedAt) {
+            owner.metaOpenClearedSeq = startedAt;
+          }
           return true;
         },
         scan: ({ prefix }) => ownerReplica.scanPrefix(prefix),
@@ -1175,7 +1223,8 @@ describe('session-stream-gc seeded model & regression invariants', () => {
       getBearerCredential: () => null,
       getEncryptedRole: () => 'owner',
       getExpectedEncryptedBucketId: () => 'lody-ec',
-      isEncryptedReady: () => true,
+      isEncryptedReady: ownerFullReady,
+      canAttemptEncryptedMetaRecovery: ownerBaseReady,
       fetchEncryptedGcToken: async () => {
         world.tokenSeq += 1;
         return {

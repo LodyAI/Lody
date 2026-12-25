@@ -600,6 +600,12 @@ export type SessionStreamGcRunnerOptions = {
   readonly getExpectedEncryptedBucketId?: () => string | null | undefined;
   readonly getEncryptedRole?: () => 'owner' | 'admin' | 'member' | 'guest' | null | undefined;
   readonly isEncryptedReady?: () => boolean;
+  /**
+   * True only when every other encrypted precondition (open, not lost, current key
+   * installed, no epoch transition in progress) holds and the ONLY obstacle is an
+   * earlier metadata open failure that one fresh `syncCloudMeta` can clear.
+   */
+  readonly canAttemptEncryptedMetaRecovery?: () => boolean;
   readonly hasActiveLocalSession?: (sessionId: string) => boolean;
   readonly fetchImpl?: FetchLike;
   readonly now?: () => number;
@@ -1099,7 +1105,31 @@ export function createSessionStreamGcRunner(options: SessionStreamGcRunnerOption
       return { status: 'aborted', ...emptyCounts() };
     }
 
-    const pre = checkPreconditions();
+    let pre = checkPreconditions();
+    if (
+      !pre.ok &&
+      pre.reason === 'e2ee_not_ready' &&
+      options.isEncryptedWorkspace() &&
+      options.canAttemptEncryptedMetaRecovery?.()
+    ) {
+      const expectedBucket = options.getExpectedEncryptedBucketId?.();
+      if (!isValidEncryptedBucketId(expectedBucket)) {
+        return makeSkippedResult(
+          expectedBucket ? 'invalid_encrypted_bucket' : 'bucket_unavailable',
+          !expectedBucket
+        );
+      }
+      if (!(await confirmFreshCloudMetaSync(signal))) {
+        if (signal?.aborted) {
+          return { status: 'aborted', ...emptyCounts() };
+        }
+        return makeSkippedResult('meta_sync_unconfirmed', true);
+      }
+      if (signal?.aborted) {
+        return { status: 'aborted', ...emptyCounts() };
+      }
+      pre = checkPreconditions();
+    }
     if (!pre.ok) {
       return makeSkippedResult(pre.reason, pre.temporary);
     }

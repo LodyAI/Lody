@@ -684,6 +684,13 @@ export function createE2eeContent(input: {
         metaOpenClearedSeq === metaOpenFailureSeq &&
         !transition.needsUpdate() &&
         transition.phase() === 'ready',
+      canAttemptMetaGcRecovery: () =>
+        !closed &&
+        !lost &&
+        !currentKeyMissing &&
+        metaOpenClearedSeq < metaOpenFailureSeq &&
+        !transition.needsUpdate() &&
+        transition.phase() === 'ready',
       beginMetaSync: () => metaOpenFailureSeq,
       completeMetaSync: (startedAtSeq: number) => {
         if (metaOpenFailureSeq === startedAtSeq) {

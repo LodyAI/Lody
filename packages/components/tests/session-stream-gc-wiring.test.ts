@@ -1252,4 +1252,368 @@ describe('session-stream-gc web/desktop wiring', () => {
       await repo.destroy();
     }
   });
+
+  it('recovers automatically on the scheduler next run after a failed metadata open once the key arrives, without restart or manual completeMetaSync', async () => {
+    const { createRuntimeSessionStreamGcMetaHooks } = await import(
+      '@/providers/session-stream-gc-wiring'
+    );
+    const { createWorkspaceStreamsTransport } = await import(
+      '@/providers/workspace-streams-transport'
+    );
+    const { createE2eeContent } = await import('@/providers/desktop-e2ee-content');
+    const { createWorkspaceRepoStorage } = await import('@/providers/workspace-repo-storage');
+    const { InMemoryRemoteCursorStore } = await import('@loro-dev/streams-crdt');
+    const { SESSION_GC_TEMPORARY_SKIP_BACKOFF_BASE_MS } = await import(
+      '@lody/shared/session-stream-gc'
+    );
+
+    const workspaceId = 'ws_enc_auto_recover' as import('@lody/shared').WorkspaceId;
+    const genesisHash = 'e'.repeat(64);
+    const streamsBaseUrl = 'https://streams.auto-recover.invalid';
+
+    const batches: Uint8Array[] = [];
+    const offsetStr = (n: number) => String(n).padStart(20, '0');
+    const totalBytes = () => batches.reduce((acc, b) => acc + b.byteLength, 0);
+    const concat = (parts: Uint8Array[]) => {
+      const out = new Uint8Array(parts.reduce((acc, b) => acc + b.byteLength, 0));
+      let pos = 0;
+      for (const p of parts) {
+        out.set(p, pos);
+        pos += p.byteLength;
+      }
+      return out;
+    };
+
+    const originalFetch = globalThis.fetch;
+    globalThis.fetch = (async (input: string | URL | Request, init?: RequestInit) => {
+      const url = new URL(input instanceof Request ? input.url : input);
+      const method = (init?.method ?? 'GET').toUpperCase();
+      if (method === 'PUT') {
+        return new Response(null, {
+          status: 201,
+          headers: { 'Stream-Next-Offset': offsetStr(totalBytes()) },
+        });
+      }
+      if (method === 'POST') {
+        const body = new Uint8Array(await new Response(init?.body).arrayBuffer());
+        batches.push(body);
+        const hdrs = new Headers(init?.headers);
+        return new Response(null, {
+          status: 200,
+          headers: {
+            'Stream-Next-Offset': offsetStr(totalBytes()),
+            'Stream-Up-To-Date': 'true',
+            'Producer-Epoch': hdrs.get('Producer-Epoch') ?? '0',
+            'Producer-Seq': hdrs.get('Producer-Seq') ?? '0',
+          },
+        });
+      }
+      if (method === 'HEAD') {
+        return new Response(null, {
+          status: 200,
+          headers: {
+            'Stream-Next-Offset': offsetStr(totalBytes()),
+            'Stream-Snapshot-Offset': '-1',
+            'Content-Type': 'application/octet-stream',
+          },
+        });
+      }
+      if (url.pathname.endsWith('/bootstrap')) {
+        return new Response(
+          new Blob([
+            '--cp\r\nContent-Type: application/octet-stream\r\n\r\n',
+            new Uint8Array(0),
+            '\r\n--cp--\r\n',
+          ]),
+          {
+            status: 200,
+            headers: {
+              'Content-Type': 'multipart/mixed; boundary=cp',
+              'Stream-Snapshot-Offset': '-1',
+              'Stream-Next-Offset': '-1',
+              'Stream-Up-To-Date': String(totalBytes() === 0),
+            },
+          }
+        );
+      }
+      const rawOffset = url.searchParams.get('offset');
+      const reqOffset = rawOffset === null || rawOffset === '-1' ? 0 : Number(rawOffset);
+      const all = concat(batches);
+      const slice = Number.isFinite(reqOffset) && reqOffset >= 0 ? all.slice(reqOffset) : all;
+      return new Response(slice, {
+        status: 200,
+        headers: {
+          'Content-Type': 'application/octet-stream',
+          'Stream-Next-Offset': offsetStr(all.byteLength),
+          'Stream-Up-To-Date': 'true',
+        },
+      });
+    }) as typeof globalThis.fetch;
+
+    const readerKeys = new Set([1]);
+    const readerEpoch = { value: 1 };
+    const writerEpoch = { value: 1 };
+    let tokenIatSec = Math.floor(Date.now() / 1000);
+
+    const makeRuntime = (keys: Set<number>, ep: { value: number }) =>
+      ({
+        open: async () => {
+          throw new Error('unused');
+        },
+        close: async () => {},
+        status: async () => ({
+          workspaceId,
+          genesisHash,
+          epoch: ep.value,
+          rotationRequired: false,
+          hasCurrentKey: keys.has(ep.value),
+          memberRole: 'owner' as const,
+        }),
+        refresh: async () => ({
+          workspaceId,
+          genesisHash,
+          epoch: ep.value,
+          rotationRequired: false,
+          hasCurrentKey: keys.has(ep.value),
+          memberRole: 'owner' as const,
+        }),
+        contentStreamsToken: async () => ({
+          token: 'enc-token',
+          bucketId: 'lody-ec',
+          gatewayBaseUrl: streamsBaseUrl,
+          expiresIn: 300,
+          expiresAt: Date.now() + 300_000,
+        }),
+        contentStreamGcToken: async () => ({
+          token: makeTestJwt(tokenIatSec),
+          bucketId: 'lody-ec',
+          gatewayBaseUrl: 'https://streams.gc-auto.invalid',
+          expiresIn: 300,
+          expiresAt: tokenIatSec * 1000 + 300_000,
+        }),
+        seal: async (_ws: string, req: { epoch: number; plaintext: Uint8Array }) => {
+          const sealed = new Uint8Array(1 + req.plaintext.byteLength);
+          sealed[0] = req.epoch;
+          sealed.set(req.plaintext, 1);
+          return { header: new Uint8Array([3]), sealed };
+        },
+        openContent: async (_ws: string, req: { sealed: Uint8Array }) => {
+          const epoch = req.sealed[0]!;
+          if (!keys.has(epoch)) {
+            throw new Error('e2ee_key-pending');
+          }
+          return req.sealed.slice(1);
+        },
+      }) as unknown as import('@lody/platform').E2eeWorkspaceRuntime;
+
+    const writerRepo = await LoroRepo.create({
+      storageAdapter: createWorkspaceRepoStorage(`gc-auto-writer-${Date.now()}`),
+      metaDebounceCommitMs: 0,
+    });
+    const readerRepo = await LoroRepo.create({
+      storageAdapter: createWorkspaceRepoStorage(`gc-auto-reader-${Date.now()}`),
+      metaDebounceCommitMs: 0,
+    });
+    const writerAccess = createE2eeContent({
+      runtime: makeRuntime(new Set([1, 2]), writerEpoch),
+      workspaceId,
+      genesisHash,
+      epoch: 1,
+      authToken: () => 'jwt',
+    });
+    const readerAccess = createE2eeContent({
+      runtime: makeRuntime(readerKeys, readerEpoch),
+      workspaceId,
+      genesisHash,
+      epoch: 1,
+      authToken: () => 'jwt',
+    });
+    readerAccess.updateStatus({
+      epoch: 1,
+      rotationRequired: false,
+      hasCurrentKey: true,
+      memberRole: 'owner',
+    });
+    // Populate bucketId on readerAccess via its real content token provider
+    const bootstrapToken = readerAccess.e2ee.createTokenProvider(new AbortController().signal);
+    await bootstrapToken.getToken();
+    await bootstrapToken.close();
+
+    const writerTransport = createWorkspaceStreamsTransport({
+      repo: writerRepo,
+      workspaceId,
+      documentRemoteCursorStore: new InMemoryRemoteCursorStore(),
+      auth: async () => 'enc-token',
+      streamsBaseUrl,
+      shardHostSuffix: undefined,
+      content: writerAccess.content,
+      bucketId: 'lody-ec',
+    });
+    const readerTransport = createWorkspaceStreamsTransport({
+      repo: readerRepo,
+      workspaceId,
+      documentRemoteCursorStore: new InMemoryRemoteCursorStore(),
+      auth: async () => 'enc-token',
+      streamsBaseUrl,
+      shardHostSuffix: undefined,
+      content: readerAccess.content,
+      bucketId: 'lody-ec',
+    });
+
+    try {
+      // Epoch 1: delete two sessions
+      await writerRepo.upsertDocMeta('session-restored-in-e2', { title: 'r' });
+      await writerRepo.deleteDoc('session-restored-in-e2');
+      await writerRepo.upsertDocMeta('session-deleted-clean', { title: 'd' });
+      await writerRepo.deleteDoc('session-deleted-clean');
+      const delTime = writerRepo.getMeta().getEntry(['e', 'session-deleted-clean'])!.clock.physicalTime;
+      writerRepo
+        .getMeta()
+        .set([...SESSION_GC_ENABLED_AT_KEY], { v: 1, at: delTime - DAY_MS }, delTime - DAY_MS);
+      writerRepo.getMeta().commit();
+      expect((await writerTransport.syncMeta(writerRepo.getMeta())).ok).toBe(true);
+      expect((await readerTransport.syncMeta(readerRepo.getMeta())).ok).toBe(true);
+
+      // Epoch 2: writer restores session-restored-in-e2; reader triggers one failed metadata open
+      writerEpoch.value = 2;
+      writerAccess.updateStatus({ epoch: 2, rotationRequired: false, hasCurrentKey: true });
+      await writerAccess.transition({
+        install: async () => ({ epoch: 2, rotationRequired: false, hasCurrentKey: true }),
+      });
+      writerRepo.getMeta().set(['e', 'session-restored-in-e2'], true, delTime + 1_000);
+      writerRepo.getMeta().commit();
+      expect((await writerTransport.syncMeta(writerRepo.getMeta())).ok).toBe(true);
+
+      // Simulate one failed metadata open during key rotation (reader doesn't have epoch 2 key yet)
+      expect((await readerTransport.syncMeta(readerRepo.getMeta(), { timeoutMs: 2_000 })).ok).toBe(
+        false
+      );
+      expect(readerAccess.e2ee.isMetaGcReady()).toBe(false);
+
+      // Now key arrives and normal transition completes — WITHOUT calling completeMetaSync!
+      readerKeys.add(2);
+      readerEpoch.value = 2;
+      readerAccess.updateStatus({
+        epoch: 2,
+        rotationRequired: false,
+        hasCurrentKey: true,
+        memberRole: 'owner',
+      });
+      await readerAccess.transition({
+        install: async () => ({ epoch: 2, rotationRequired: false, hasCurrentKey: true }),
+      });
+      // Still not ready before a fresh syncMeta succeeds!
+      expect(readerAccess.e2ee.isMetaGcReady()).toBe(false);
+
+      // Wire the EXACT production meta hooks & scheduler
+      const runNow = delTime + 10 * DAY_MS;
+      tokenIatSec = Math.floor(runNow / 1000);
+      const deletedIds: string[] = [];
+      let syncMetaCalls = 0;
+
+      const gcMetaHooks = createRuntimeSessionStreamGcMetaHooks({
+        protectedContent: true,
+        isDisposed: () => false,
+        isCloudPlaneEnabled: () => true,
+        isExternalMetadataMode: () => false,
+        isMetaRemoteCursorBypassActive: () => false,
+        isTrackerSynced: () => true,
+        syncTransportMeta: async (signal) => {
+          syncMetaCalls += 1;
+          return await readerTransport.syncMeta(readerRepo.getMeta(), {
+            signal,
+            timeoutMs: 2_000,
+          });
+        },
+        e2ee: readerAccess.e2ee,
+      });
+
+      const storage = makeMemoryStorage({
+        [DEVELOPER_MODE_STORAGE_KEY]: 'true',
+        [SESSION_STREAM_GC_WORKSPACES_STORAGE_KEY]: JSON.stringify([workspaceId]),
+      });
+
+      const gc = createWorkspaceSessionStreamGc({
+        workspaceId,
+        convexSiteUrl: '',
+        flock: readerRepo.getMeta(),
+        syncCloudMeta: gcMetaHooks.syncCloudMeta,
+        isCloudMetaSynced: gcMetaHooks.isCloudMetaSynced,
+        isEncryptedWorkspace: () => true,
+        getWorkspaceRole: () => null,
+        getBearerCredential: () => null,
+        fetchEncryptedGcToken: readerAccess.e2ee.contentStreamGcToken,
+        getExpectedEncryptedBucketId: () => readerAccess.e2ee.bucketId(),
+        getEncryptedRole: () => readerAccess.e2ee.memberRole.get(),
+        isEncryptedReady: gcMetaHooks.isEncryptedGcReady,
+        canAttemptEncryptedMetaRecovery: gcMetaHooks.canAttemptEncryptedMetaRecovery,
+        hasActiveLocalSession: () => false,
+        storage,
+        now: () => runNow,
+        random: () => 0,
+        sleep: async () => {},
+        scanIntervalMs: 60_000,
+        fetchImpl: async (input, init) => {
+          const method = (init?.method ?? 'GET').toUpperCase();
+          if (method === 'HEAD') {
+            return new Response(null, {
+              status: 200,
+              headers: { 'Stream-Next-Offset': '00000000000000000003' },
+            });
+          }
+          if (method === 'POST' && input.includes('/streams/delete')) {
+            const body = JSON.parse(String(init?.body)) as {
+              items: Array<{ localStreamId: string }>;
+            };
+            for (const item of body.items) deletedIds.push(item.localStreamId);
+            return new Response(
+              JSON.stringify({
+                deleted: body.items.map((i) => i.localStreamId),
+                conflicts: [],
+                notFound: [],
+              }),
+              { status: 200 }
+            );
+          }
+          throw new Error(`Unexpected ${method} ${input}`);
+        },
+      });
+
+      vi.useFakeTimers();
+      try {
+        gc.notifyMetaSynced();
+        await vi.advanceTimersByTimeAsync(0);
+        // Even if one backoff cycle is needed, advancing past temporary skip backoff must recover cleanly
+        await vi.advanceTimersByTimeAsync(SESSION_GC_TEMPORARY_SKIP_BACKOFF_BASE_MS);
+      } finally {
+        gc.dispose();
+        vi.useRealTimers();
+      }
+
+      expect(syncMetaCalls).toBeGreaterThanOrEqual(1);
+      expect(readerAccess.e2ee.isMetaGcReady()).toBe(true);
+      expect(deletedIds.some((id) => id.includes('restored-in-e2'))).toBe(false);
+      expect(deletedIds.some((id) => id.includes('deleted-clean'))).toBe(true);
+      expect(
+        readerRepo.getMeta().getEntry([...getSessionGcCleanedKey('deleted-clean')])?.data
+      ).toBeDefined();
+
+      // Point 5: A plain abort/timeout of syncMeta does not leave a failure needing more than the next single successful sync
+      const abortedController = new AbortController();
+      abortedController.abort(new Error('sync_timeout'));
+      expect(await gcMetaHooks.syncCloudMeta(abortedController.signal)).toBe(false);
+      expect(await gcMetaHooks.syncCloudMeta()).toBe(true);
+      expect(readerAccess.e2ee.isMetaGcReady()).toBe(true);
+    } finally {
+      globalThis.fetch = originalFetch;
+      await Promise.allSettled([
+        writerTransport.close(),
+        readerTransport.close(),
+        writerAccess.close(),
+        readerAccess.close(),
+        writerRepo.destroy(),
+        readerRepo.destroy(),
+      ]);
+    }
+  }, 15_000);
 });

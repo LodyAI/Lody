@@ -276,7 +276,10 @@ import { encryptedRoostReplicaDbName } from '@/lib/roost-replica/db-names';
 import { roostReplicaDbName } from '@/lib/roost-replica/storage';
 import { requireEncryptedRoostStreamsOwner } from '@/lib/encrypted-roost-streams';
 import { createRoostSessionDataFactoryForMachine } from '@/lib/roost-session-bridge';
-import { createWorkspaceSessionStreamGc } from './session-stream-gc-wiring';
+import {
+  createRuntimeSessionStreamGcMetaHooks,
+  createWorkspaceSessionStreamGc,
+} from './session-stream-gc-wiring';
 import type {
   SessionStreamGcRunnerOptions,
   SessionStreamGcScheduler,
@@ -352,6 +355,7 @@ export type WorkspaceE2eeTransport = {
   ): ReturnType<typeof createLoroStreamsTokenProviderLegacy>;
   bucketId(): string | null;
   isMetaGcReady?: () => boolean;
+  canAttemptMetaGcRecovery?: () => boolean;
   beginMetaSync?: () => number;
   completeMetaSync?: (startedAtSeq: number) => void;
   onAbort?: (listener: () => void) => () => void;
@@ -7821,45 +7825,38 @@ export async function createWorkspaceRuntime(deps: RuntimeDeps): Promise<Workspa
     typeof import.meta.env.VITE_CONVEX_SITE_URL === 'string'
       ? import.meta.env.VITE_CONVEX_SITE_URL.trim()
       : '';
-  const isEncryptedGcReady = () => {
-    if (!protectedContent) return true;
-    const bucket = deps.e2ee?.bucketId() ?? null;
-    if (!bucket || bucket === LORO_STREAMS_BUCKET_ID || bucket === 'default') return false;
-    return deps.e2ee?.isMetaGcReady ? deps.e2ee.isMetaGcReady() : false;
-  };
   if (
     cloudPlaneEnabled &&
     repo.metadataMode !== 'external' &&
     (protectedContent ? Boolean(deps.e2ee?.contentStreamGcToken) : Boolean(convexSiteUrlForGc))
   ) {
+    const gcMetaHooks = createRuntimeSessionStreamGcMetaHooks({
+      protectedContent,
+      isDisposed: () => Boolean(disposePromise),
+      isCloudPlaneEnabled: () => cloudPlaneEnabled,
+      isExternalMetadataMode: () => repo.metadataMode === 'external',
+      isMetaRemoteCursorBypassActive,
+      isTrackerSynced: () => {
+        const tracker = electronLocalDataPlane ? cloudMetaTracker : metaTracker;
+        return tracker?.getSyncState() === 'synced';
+      },
+      syncTransportMeta: async (signal) => {
+        const transport = cloudStreamsTransport;
+        if (!transport) return null;
+        return await transport.syncMeta(repo.getMeta(), {
+          signal,
+          timeoutMs: 15_000,
+        });
+      },
+      e2ee: deps.e2ee,
+    });
     sessionStreamGcScheduler = createWorkspaceSessionStreamGc({
       workspaceId,
       convexSiteUrl: convexSiteUrlForGc,
       flock: repo.getMeta(),
       persistMetaNow: () => repo.persistMetaNow(),
-      syncCloudMeta: async (signal) => {
-        const transport = cloudStreamsTransport;
-        if (!transport || disposePromise || !cloudPlaneEnabled) return false;
-        if (repo.metadataMode === 'external' || isMetaRemoteCursorBypassActive()) return false;
-        const metaSyncSeq = protectedContent ? deps.e2ee?.beginMetaSync?.() : undefined;
-        const res = await transport.syncMeta(repo.getMeta(), {
-          signal,
-          timeoutMs: 15_000,
-        });
-        if (!res.ok) return false;
-        if (protectedContent && metaSyncSeq !== undefined) {
-          deps.e2ee?.completeMetaSync?.(metaSyncSeq);
-        }
-        if (protectedContent && !isEncryptedGcReady()) return false;
-        return true;
-      },
-      isCloudMetaSynced: () => {
-        if (disposePromise || !cloudPlaneEnabled) return false;
-        if (repo.metadataMode === 'external' || isMetaRemoteCursorBypassActive()) return false;
-        if (protectedContent && !isEncryptedGcReady()) return false;
-        const tracker = electronLocalDataPlane ? cloudMetaTracker : metaTracker;
-        return tracker?.getSyncState() === 'synced';
-      },
+      syncCloudMeta: gcMetaHooks.syncCloudMeta,
+      isCloudMetaSynced: gcMetaHooks.isCloudMetaSynced,
       isEncryptedWorkspace: () => protectedContent,
       getWorkspaceRole: () => (protectedContent ? null : (deps.getWorkspaceRole?.() ?? null)),
       getBearerCredential: () => (protectedContent ? null : authToken),
@@ -7868,7 +7865,8 @@ export async function createWorkspaceRuntime(deps: RuntimeDeps): Promise<Workspa
             fetchEncryptedGcToken: deps.e2ee?.contentStreamGcToken,
             getExpectedEncryptedBucketId: () => deps.e2ee?.bucketId() ?? null,
             getEncryptedRole: () => deps.e2ee?.memberRole?.get() ?? null,
-            isEncryptedReady: isEncryptedGcReady,
+            isEncryptedReady: gcMetaHooks.isEncryptedGcReady,
+            canAttemptEncryptedMetaRecovery: gcMetaHooks.canAttemptEncryptedMetaRecovery,
           }
         : {}),
       hasActiveLocalSession: (sessionId) =>
