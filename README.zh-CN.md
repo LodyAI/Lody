@@ -176,10 +176,11 @@ lody session chat <会话ID> --steer "先看 token 刷新的竞态"
 <p>
   <a href="https://lody.ai/zh/blog/guides/how-to-orchestrate-any-coding-agent-in-lody/">
     <picture>
-      <source media="(prefers-reduced-motion: reduce)" srcset="./site-docs/public/_docs-assets/readme-demos/orchestra-zh.poster.jpg" />
-      <source media="(prefers-color-scheme: dark)" srcset="./site-docs/public/_docs-assets/readme-demos/orchestra-zh.webp" type="image/webp" />
-      <source media="(prefers-color-scheme: light)" srcset="./site-docs/public/_docs-assets/readme-demos/orchestra-zh-light.webp" type="image/webp" />
-      <img src="./site-docs/public/_docs-assets/readme-demos/orchestra-zh.poster.jpg" alt="Lody 协调者会话并行派发 macOS 上的 Claude Code、Linux 上的 DeepSeek 与 Windows 上的 Codex 子会话并汇总最终结论" width="680" />
+      <source media="(prefers-reduced-motion: reduce) and (prefers-color-scheme: light)" srcset="./site-docs/public/_docs-assets/readme-demos/orchestrate-roles-light.poster.jpg" />
+      <source media="(prefers-reduced-motion: reduce)" srcset="./site-docs/public/_docs-assets/readme-demos/orchestrate-roles.poster.jpg" />
+      <source media="(prefers-color-scheme: dark)" srcset="./site-docs/public/_docs-assets/readme-demos/orchestrate-roles.webp" type="image/webp" />
+      <source media="(prefers-color-scheme: light)" srcset="./site-docs/public/_docs-assets/readme-demos/orchestrate-roles-light.webp" type="image/webp" />
+      <img src="./site-docs/public/_docs-assets/readme-demos/orchestrate-roles.poster.jpg" alt="在 Lody 中使用 @iOS-Triage 并行拉起 16 个子会话跨 Codex、Claude Code、Antigravity、Kimi Code、Pi 与 @iOS-Triage 排查未分类 Issue，最后自动汇总 v2.4 发布清单" width="800" />
     </picture>
   </a>
 </p>

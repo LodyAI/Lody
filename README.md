@@ -176,10 +176,11 @@ Save machine, agent harness, model, permissions, and instructions as reusable [`
 <p>
   <a href="https://lody.ai/blog/guides/how-to-orchestrate-any-coding-agent-in-lody/">
     <picture>
-      <source media="(prefers-reduced-motion: reduce)" srcset="./site-docs/public/_docs-assets/readme-demos/orchestra-en.poster.jpg" />
-      <source media="(prefers-color-scheme: dark)" srcset="./site-docs/public/_docs-assets/readme-demos/orchestra-en.webp" type="image/webp" />
-      <source media="(prefers-color-scheme: light)" srcset="./site-docs/public/_docs-assets/readme-demos/orchestra-en-light.webp" type="image/webp" />
-      <img src="./site-docs/public/_docs-assets/readme-demos/orchestra-en.poster.jpg" alt="Lody coordinator session fanning out parallel sub-conversations across Claude Code on macOS, DeepSeek on Linux, and Codex on Windows, then reporting the settled summary" width="680" />
+      <source media="(prefers-reduced-motion: reduce) and (prefers-color-scheme: light)" srcset="./site-docs/public/_docs-assets/readme-demos/orchestrate-roles-light.poster.jpg" />
+      <source media="(prefers-reduced-motion: reduce)" srcset="./site-docs/public/_docs-assets/readme-demos/orchestrate-roles.poster.jpg" />
+      <source media="(prefers-color-scheme: dark)" srcset="./site-docs/public/_docs-assets/readme-demos/orchestrate-roles.webp" type="image/webp" />
+      <source media="(prefers-color-scheme: light)" srcset="./site-docs/public/_docs-assets/readme-demos/orchestrate-roles-light.webp" type="image/webp" />
+      <img src="./site-docs/public/_docs-assets/readme-demos/orchestrate-roles.poster.jpg" alt="Lody session mentioning @iOS-Triage and fanning out 16 parallel child sessions across Codex, Claude Code, Antigravity, Kimi Code, Pi, and @iOS-Triage to triage open issues, then reporting a prioritized v2.4 cut list" width="800" />
     </picture>
   </a>
 </p>
