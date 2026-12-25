@@ -68,7 +68,7 @@ Windows（PowerShell）：
 <summary>先审后跑、安装参数、npm 与 CLI 用法</summary>
 
 - **先审后跑：** 先运行 `curl -fsSL 'https://api.lody.ai/install.sh' | less` 检查脚本内容。安装脚本会下载经过 SHA-256 校验、内置 Node.js 的运行时（无需预装 Node），随后登录并启动 daemon。
-- **常用参数：** `--channel stable|next|nightly`、`--no-start`、`--no-modify-path`、`--replace`（PowerShell 对应 `-Channel`、`-NoStart`、`-NoModifyPath`、`-Replace`）。
+- **常用参数：** `--channel stable|nightly`、`--no-start`、`--no-modify-path`、`--replace`（PowerShell 对应 `-Channel`、`-NoStart`、`-NoModifyPath`、`-Replace`）。
 - **无浏览器环境：** 安装脚本会打印登录链接；也可以在 App 里选择 **添加机器 → 命令行**，复制带一次性配对令牌的命令。
 - **更新与 npm：** macOS 和 Linux 支持远程更新 daemon，Windows 重新运行安装脚本即可。也可以用 `npm install -g lody` 或 `npx lody`，但需要手动更新。
 - **在终端、脚本或其他 Agent 里调用**（完整 [CLI 文档](https://lody.ai/zh/docs/cli/)）：
@@ -153,16 +153,30 @@ npx skills add LodyAI/skills --skill lody-cli -g
   </a>
 </p>
 
-### 多 Agent `@Role` 编排与内置 MCP
+### 多 Agent `@Role` 协作与编排
 
-把机器、Agent、模型、权限和指令存成 [`@Role`](https://lody.ai/zh/docs/agent-roles/) 角色预设，让一个协调者跨机器在独立 Git 工作树里派活与交叉审查。借助 **Lody 内置 MCP**，Agent 可以直接操作 Lody 自身的大部分能力——创建/打断子会话、查历史、读写 Today、管定时任务、拉起模拟器预览、配置 MCP。[多 Agent 编排指南 →](https://lody.ai/zh/blog/guides/how-to-orchestrate-any-coding-agent-in-lody/)
+把机器、Agent、模型、权限和指令存成可复用的 [`@Role`](https://lody.ai/zh/docs/agent-roles/) 角色预设；在对话里直接 `@` 提及，就能让一个协调者跨机器、在独立 Git 工作树里并行派活并交叉审查。[多 Agent 编排指南 →](https://lody.ai/zh/blog/guides/how-to-orchestrate-any-coding-agent-in-lody/)
+
+<p>
+  <a href="https://lody.ai/zh/docs/agent-roles/">
+    <picture>
+      <source media="(prefers-color-scheme: dark)" srcset="./site-docs/public/_docs-assets/readme-agent-roles-zh.webp" />
+      <source media="(prefers-color-scheme: light)" srcset="./site-docs/public/_docs-assets/readme-agent-roles-zh-light.webp" />
+      <img src="./site-docs/public/_docs-assets/readme-agent-roles-zh.webp" alt="协调者会话通过 Agent Role 预设向 Codex 的 @reviewer 与 Claude Code 的 @ios-fixer 并行派发独立工作树任务" width="800" />
+    </picture>
+  </a>
+</p>
+
+### 内置 Lody MCP 与生态集成
+
+借助 **Lody 内置 MCP**，Agent 可以直接操作 Lody 自身的大部分能力——创建和引导子会话、查历史、读写 Today、管定时任务、拉起模拟器预览、配置 MCP；同时支持一键 OAuth 接入 Linear、Sentry、Notion、Supabase 或任意自定义 [MCP 服务器](https://lody.ai/zh/docs/mcp/)，并按单轮对话灵活开关。[MCP 文档 →](https://lody.ai/zh/docs/mcp/)
 
 <p>
   <a href="https://lody.ai/zh/docs/mcp/">
     <picture>
       <source media="(prefers-color-scheme: dark)" srcset="./site-docs/public/landing/workflow/mcp-zh.webp" />
       <source media="(prefers-color-scheme: light)" srcset="./site-docs/public/landing/workflow/mcp-zh-light.webp" />
-      <img src="./site-docs/public/landing/workflow/mcp-zh.webp" alt="Lody MCP 集成与多 Agent 编排能力" width="800" />
+      <img src="./site-docs/public/landing/workflow/mcp-zh.webp" alt="Lody 一键 OAuth 接入 Linear、Sentry、Notion、Supabase 等 MCP 服务器" width="800" />
     </picture>
   </a>
 </p>

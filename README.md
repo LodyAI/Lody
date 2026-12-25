@@ -68,7 +68,7 @@ Windows (PowerShell):
 <summary>Inspect script, installer options, npm, and CLI usage</summary>
 
 - **Inspect first:** `curl -fsSL 'https://api.lody.ai/install.sh' | less`. The installer downloads a SHA-256-verified runtime with bundled Node.js (no system Node required), signs in, and starts the daemon.
-- **Options:** `--channel stable|next|nightly`, `--no-start`, `--no-modify-path`, `--replace` (PowerShell: `-Channel`, `-NoStart`, `-NoModifyPath`, `-Replace`).
+- **Options:** `--channel stable|nightly`, `--no-start`, `--no-modify-path`, `--replace` (PowerShell: `-Channel`, `-NoStart`, `-NoModifyPath`, `-Replace`).
 - **Headless machines:** Without a browser, the installer prints a sign-in link; or choose **Add machine -> Command line** in the app for a one-time pairing token.
 - **Updates & npm:** macOS and Linux daemons update remotely; Windows reruns the installer. `npm install -g lody` and `npx lody` are available but not auto-updated by Lody.
 - **Script from the terminal or call from other agents** (full [CLI reference](https://lody.ai/docs/cli/)):
@@ -146,23 +146,37 @@ Operate a remote **iOS Simulator or Android Emulator** next to the thread, or op
 <p>
   <a href="https://lody.ai/docs/preview/">
     <picture>
-      <source media="(prefers-color-scheme: dark)" srcset="./site-docs/public/_docs-assets/readme-simulator-en.webp" />
-      <source media="(prefers-color-scheme: light)" srcset="./site-docs/public/_docs-assets/readme-simulator-en-light.webp" />
-      <img src="./site-docs/public/_docs-assets/readme-simulator-en.webp" alt="Interactive iPhone 16 Pro simulator running beside a shared Lody agent session" width="800" />
+      <source media="(prefers-color-scheme: dark)" srcset="./site-docs/public/_docs-assets/readme-sim-en.webp" />
+      <source media="(prefers-color-scheme: light)" srcset="./site-docs/public/_docs-assets/readme-sim-en-light.webp" />
+      <img src="./site-docs/public/_docs-assets/readme-sim-en.webp" alt="Interactive iPhone 16 Pro simulator running beside a shared Lody agent session" width="800" />
     </picture>
   </a>
 </p>
 
-### Multi-agent `@Role` & built-in Lody MCP
+### Multi-agent `@Role` orchestration
 
-Save machine, agent, model, permissions, and instructions as reusable [`@Role`](https://lody.ai/docs/agent-roles/) presets so one coordinator delegates across machines in isolated Git worktrees. Through **Lody's built-in MCP**, agents can drive Lody itself — create and steer child sessions, read history, edit Today, manage schedules, start simulator previews, and configure MCPs. [Orchestration guide →](https://lody.ai/blog/guides/how-to-orchestrate-any-coding-agent-in-lody/)
+Save machine, agent, model, permissions, and instructions as reusable [`@Role`](https://lody.ai/docs/agent-roles/) presets — then `@mention` them in chat so one coordinator delegates work across machines in isolated Git worktrees and cross-checks the results. [Orchestration guide →](https://lody.ai/blog/guides/how-to-orchestrate-any-coding-agent-in-lody/)
+
+<p>
+  <a href="https://lody.ai/docs/agent-roles/">
+    <picture>
+      <source media="(prefers-color-scheme: dark)" srcset="./site-docs/public/_docs-assets/readme-agent-roles-en.webp" />
+      <source media="(prefers-color-scheme: light)" srcset="./site-docs/public/_docs-assets/readme-agent-roles-en-light.webp" />
+      <img src="./site-docs/public/_docs-assets/readme-agent-roles-en.webp" alt="Coordinator session delegating parallel worktree tasks to @reviewer on Codex and @ios-fixer on Claude Code using Agent Role presets" width="800" />
+    </picture>
+  </a>
+</p>
+
+### Built-in Lody MCP & integrations
+
+Through **Lody's built-in MCP**, agents can operate Lody itself — create and steer child sessions, read history, edit Today, manage schedules, launch simulator previews, and configure MCPs — alongside one-click OAuth [MCP integrations](https://lody.ai/docs/mcp/) (Linear, Sentry, Notion, Supabase, or any custom server) with per-turn toggles. [MCP docs →](https://lody.ai/docs/mcp/)
 
 <p>
   <a href="https://lody.ai/docs/mcp/">
     <picture>
       <source media="(prefers-color-scheme: dark)" srcset="./site-docs/public/landing/workflow/mcp-en.webp" />
       <source media="(prefers-color-scheme: light)" srcset="./site-docs/public/landing/workflow/mcp-en-light.webp" />
-      <img src="./site-docs/public/landing/workflow/mcp-en.webp" alt="Lody MCP integrations and agent orchestration controls" width="800" />
+      <img src="./site-docs/public/landing/workflow/mcp-en.webp" alt="One-click OAuth MCP integrations in Lody including Linear, Sentry, Notion, and Supabase" width="800" />
     </picture>
   </a>
 </p>
