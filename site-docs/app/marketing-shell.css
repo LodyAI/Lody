@@ -76,14 +76,9 @@ html.light .site-page {
   content: '';
   position: absolute;
   inset: auto 0 -9px;
-  height: 1px;
-  background: currentColor;
-  opacity: 0.55;
-}
-.site-page[data-water='none'] .site-nav__link[aria-current]::after {
   height: 2px;
   border-radius: 1px;
-  background: var(--page-focus);
+  background: var(--page-focus, hsl(var(--landing-primary)));
   opacity: 0.85;
 }
 .blog-tag {
