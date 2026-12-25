@@ -140,7 +140,7 @@ dump rather than a message. Rendering now assigns one owner per fact:
 - The reason belongs to the attachment that failed. The record-level reason
   renders only when no attachment carries one, so a journal-level failure with
   every attachment ready still explains itself without ever duplicating a reason.
-- `FAILED_FRAME_CLASS` (`border-destructive/30 bg-destructive/[0.04]`) is the
+- The `failedFrame` style (a 30% destructive border over a 4% destructive fill) is the
   whole red budget for a failure, and only the failed card takes it. The icon
   tile, the filename, and the message status all stay neutral; the frame, one
   `AlertCircle`, and the single reason line are the only red in the row. The
@@ -151,8 +151,7 @@ dump rather than a message. Rendering now assigns one owner per fact:
   shape was the one thing in the row that did not read as a contained object.
   The retry/cancel action failure uses it too.
 - Finished attachments keep the ordinary Ready card, so partial success stays
-  legible. File cards share `getSessionFileIcon` with the delivered
-  `SessionFileCard`, so a draft and its delivered form read as one object.
+  legible.
 - Uploading / ready / failed share one card skeleton (icon slot, name plus one
   status line, trailing state glyph). The progress bar is a full-width strip
   flush on the card's bottom edge, ALWAYS in the flow and always the same height,

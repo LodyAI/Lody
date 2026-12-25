@@ -59,8 +59,7 @@ multi-window decision ([note](2026-09-10-desktop-windows.md),
 
 ## Verification and limits
 
-- `window-warm-pool.test.mjs` covers the single-slot transitions, duplicate
-  signals, dead spares, and one-shot claims.
+- No checked-in test covers the single-slot pool transitions.
 - Typechecks for `@lody/shared`, the Electron main/preload/renderer projects,
   and `@lody/components` pass.
 - A fresh Electron/CDP run verified one renderer and no hidden spare before the

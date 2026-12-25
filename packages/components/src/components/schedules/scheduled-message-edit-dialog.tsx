@@ -19,14 +19,12 @@ export function ScheduledMessageEditDialog({
   disabledReason,
   onCancel,
   onClose,
-  onSaved,
 }: {
   document: ScheduleDocument;
   state?: ScheduleRuntimeRow['messageState'];
   disabledReason?: string;
   onCancel: () => Promise<void>;
   onClose: () => void;
-  onSaved: () => void;
 }) {
   const { t } = useTranslation();
   return (
@@ -46,7 +44,7 @@ export function ScheduledMessageEditDialog({
           disabledReason={disabledReason}
           sent={false}
           onCancel={onCancel}
-          onSaved={onSaved}
+          onClose={onClose}
         />
       </Dialog.Content>
     </Dialog.Root>

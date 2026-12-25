@@ -72,8 +72,8 @@ Each group starts with `## Group: <title>` and contains:
 - Optional `Changed lines: <n>` and `Commits: \`sha\`, \`sha\`` metadata.
 - A structured description (Purpose, Flow, Invariants, Risks, Reviewer checklist).
 - One or more code blocks:
-  - `changes://path?old=Lx-Ly&new=La-Lb` — a changed file (diff). Omit ranges when the
-    whole file is small enough to review.
+  - `changes://path` — a changed file (diff). The renderer always shows the whole file
+    diff; `?old=…&new=…` ranges do not crop it.
   - `context://path?range=Lx-Ly` — an unchanged file or unchanged range referenced for
     context. The renderer shows only the requested range plus surrounding lines.
 - Line notes bound to the nearest preceding block:
@@ -81,16 +81,16 @@ Each group starts with `## Group: <title>` and contains:
 ```md
 - INFO `new://L42`: neutral context.
 - QUESTION `new://L45`: something unclear.
-- WARNING `new://L50`: possible issue.
-- ERROR `new://L55`: high-confidence bug or breaking change.
+- P1 `new://L50`: possible issue.
+- P0 `new://L55`: high-confidence bug or breaking change.
 ```
 
 ### Severity guidelines
 
-- `ERROR` — use only when you are fairly sure there is a bug, breaking change, data
+- `P0` — use only when you are fairly sure there is a bug, breaking change, data
   loss, or security issue.
-- `WARNING` — a real risk or scope concern that needs reviewer attention.
-- `QUESTION` — uncertainty or a design question; lighter than `WARNING`.
+- `P1` — a real risk or scope concern that needs reviewer attention.
+- `QUESTION` — uncertainty or a design question; lighter than `P1`.
 - `INFO` (default) — context that helps reviewers understand the change.
 
 ### Line budget

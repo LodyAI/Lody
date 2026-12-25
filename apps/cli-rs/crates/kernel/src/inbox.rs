@@ -182,19 +182,6 @@ impl InboxState {
         self.entries.retain(|e| e.invocation.turn_id != turn_id);
     }
 
-    pub fn withdraw_if_prepared(&mut self, turn_id: &str) -> bool {
-        if let Some(idx) = self
-            .entries
-            .iter()
-            .position(|e| e.invocation.turn_id == turn_id && e.fence == SubmissionFence::Prepared)
-        {
-            self.entries.remove(idx);
-            self.retired_turn_ids.insert(turn_id.to_string());
-            return true;
-        }
-        false
-    }
-
     pub fn recover_after_crash(&mut self) -> Vec<String> {
         let mut retired_uncertain = Vec::new();
         for entry in &mut self.entries {

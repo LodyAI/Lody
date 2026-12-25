@@ -13,8 +13,9 @@ pub use config::TelemetryConfig;
 pub use daily_log::{
     ClockFn, DEFAULT_MAX_FILE_BYTES, DEFAULT_RETENTION_DAYS, DEFAULT_RETENTION_MS, DailyLogWriter,
     DailyTextLogLayer, MAX_LOG_MESSAGE_CHARS, append_daily_log_sync, cleanup_expired_logs,
-    daily_log_file_name, format_daily_log_line, format_iso_utc_timestamp, format_local_log_date,
-    is_managed_log_file_name, parse_daily_log_name, pick_daily_log_append_name,
+    collect_bug_report_logs, daily_log_file_name, format_daily_log_line, format_iso_utc_timestamp,
+    format_local_log_date, is_managed_log_file_name, parse_daily_log_name,
+    pick_daily_log_append_name, read_gunzip_bounded,
 };
 pub use fields::{
     ACP_SESSION_ID, CONN_ID, DURATION_MS, ELAPSED_MS, ERROR_CLASS, ERROR_CODE, ErrorClass,

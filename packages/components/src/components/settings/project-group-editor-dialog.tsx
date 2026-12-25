@@ -14,6 +14,7 @@ import { userAtom } from '@/atoms';
 import { localMachineIdAtom } from '@/atoms/local-probe';
 import { onlineMachineIdsAtom } from '@/atoms/presence';
 import { activeWorkspaceRuntimeAtom } from '@/atoms/runtime';
+import { useConfirmedForm } from '@/hooks/use-confirmed-form';
 import { useDialogExitSnapshot } from '@/hooks/use-dialog-exit-snapshot';
 import { useProjectMemberSources } from '@/hooks/use-project-member-sources';
 import {
@@ -64,6 +65,9 @@ export type ProjectGroupEditorState =
       projectId: ProjectId;
       value: ProjectGroupFormValue;
       seed?: { sourceKey: string; label: string };
+      /** Who asked for this project. Kept with the draft: saving outlives the dialog. */
+      onCreated?: (projectId: ProjectId) => void;
+      onFolderReady?: (folder: { machineId: MachineId; localProjectId: LocalProjectId }) => void;
     }
   | { mode: 'edit'; project: WorkspaceProject; value: ProjectGroupFormValue; readOnly: boolean };
 
@@ -97,15 +101,11 @@ export function ProjectGroupEditorDialog({
   editor: openEditor,
   onChange,
   onClose,
-  onSaved,
-  onFolderReady,
   probeLocal: probeLocalOverride,
 }: {
   editor: ProjectGroupEditorState | null;
   onChange: (editor: ProjectGroupEditorState) => void;
   onClose: () => void;
-  onSaved?: (project: WorkspaceProject, meta: { created: boolean }) => void;
-  onFolderReady?: (folder: { machineId: MachineId; localProjectId: LocalProjectId }) => void;
   /** Overrides the machine RPC probe of a local member's `.gitmodules` (tests). */
   probeLocal?: ProjectSubmoduleProbe;
 }) {
@@ -116,7 +116,7 @@ export function ProjectGroupEditorDialog({
   const { projects: workspaceProjects } = useWorkspaceProjects();
   const { options, byKey } = useProjectMemberSources();
   const { shown: editor, onOpenChangeComplete } = useDialogExitSnapshot(openEditor);
-  const [submitting, setSubmitting] = useState(false);
+  const saveForm = useConfirmedForm();
   const [error, setError] = useState<string>();
   const [selectingFolder, setSelectingFolderState] = useState(false);
   const folderSelection = useRef(false);
@@ -126,7 +126,6 @@ export function ProjectGroupEditorDialog({
     folderSelectionGeneration.current += 1;
     setSelectingFolderState(open);
   };
-  const saving = useRef(false);
   const editorOpen = openEditor !== null;
   useEffect(() => {
     if (!editorOpen) {
@@ -393,14 +392,20 @@ export function ProjectGroupEditorDialog({
   );
 
   const close = () => {
-    if (submitting) return;
     setSelectingFolder(false);
     setError(undefined);
     onClose();
   };
 
-  const save = async () => {
-    if (!editor || readOnly || saving.current || !validation.valid || !currentUserId || !runtime)
+  const reopen = (draft: ProjectGroupEditorState) => (message: string) => {
+    if (editorRef.current) return false;
+    setError(message);
+    onChange(draft);
+    return true;
+  };
+
+  const save = () => {
+    if (!openEditor || !editor || readOnly || !validation.valid || !currentUserId || !runtime)
       return;
     const project = buildWorkspaceProjectFromForm(editor.value, {
       id: editor.mode === 'add' ? editor.projectId : editor.project.id,
@@ -412,86 +417,80 @@ export function ProjectGroupEditorDialog({
       setError(t('settings.projectGroups.errors.invalid'));
       return;
     }
-    saving.current = true;
-    setSubmitting(true);
-    setError(undefined);
-    try {
-      await registerProjectGroupDirectories({
-        runtime,
-        members: editor.value.members,
-        timeoutMessage: t('localProjects.add.timeout'),
-        changedMessage: t('settings.projectGroups.folderChanged'),
-      });
-      // Durable locally is done; the upload is not something to wait on.
-      await upsert(project);
-      onSaved?.(project, { created: editor.mode === 'add' });
-      setSelectingFolder(false);
-      onClose();
-    } catch (cause) {
-      setError(cause instanceof Error ? cause.message : String(cause));
-    } finally {
-      saving.current = false;
-      setSubmitting(false);
-    }
+    close();
+    void saveForm(
+      async () => {
+        await registerProjectGroupDirectories({
+          runtime,
+          members: editor.value.members,
+          timeoutMessage: t('localProjects.add.timeout'),
+          changedMessage: t('settings.projectGroups.folderChanged'),
+        });
+        // Durable locally is done; the upload is not something to wait on.
+        await upsert(project);
+        if (editor.mode === 'add') editor.onCreated?.(project.id);
+      },
+      {
+        failureTitle: t('common.saveNamedFailed', { name: project.name }),
+        reopen: reopen(editor),
+      }
+    );
   };
 
   // A single folder or repository stays an ordinary project: a picked folder
   // is registered and listed, a folder used only by projects is listed again,
   // and a GitHub repository needs nothing at all.
-  const finishSingle = async (draft: ProjectGroupFormValue) => {
+  const finishSingle = (draft: ProjectGroupFormValue) => {
     const member = draft.members[0];
-    if (!member || !runtime || !editor || saving.current) return;
+    if (!member || !runtime || !openEditor || !editor) return;
     const seed = editor.mode === 'add' ? editor.seed : undefined;
-    saving.current = true;
-    setSubmitting(true);
-    setError(undefined);
-    try {
-      if (member.directory) {
-        await prepareAndWriteLocalProject({
-          runtime,
-          machineId: member.directory.machineId,
-          rootPath: member.directory.rootPath,
-          timeoutMessage: t('localProjects.add.timeout'),
-        });
-      } else if (member.source.kind === 'local') {
-        await setLocalProjectStandaloneVisibility({
-          runtime,
-          machineId: member.source.machineId,
-          localProjectId: member.source.localProjectId,
-          visible: true,
-        });
-      }
-      const folder = member.directory
-        ? {
+    close();
+    void saveForm(
+      async () => {
+        if (member.directory) {
+          await prepareAndWriteLocalProject({
+            runtime,
             machineId: member.directory.machineId,
-            localProjectId: member.directory.localProjectId,
-          }
-        : member.source.kind === 'local'
-          ? { machineId: member.source.machineId, localProjectId: member.source.localProjectId }
-          : null;
-      const replacedSeed =
-        folder &&
-        seed &&
-        seed.sourceKey !== getProjectMemberSourceKey({ kind: 'local', ...folder });
-      toast.success(
-        replacedSeed
-          ? t('settings.projectGroups.wizard.single.separateFolder', {
-              name: labelOf(member),
-              original: seed.label,
-            })
-          : member.source.kind === 'github' && !member.directory
-            ? t('settings.projectGroups.wizard.single.repository', { name: labelOf(member) })
-            : t('settings.projectGroups.wizard.single.folder', { name: labelOf(member) })
-      );
-      setSelectingFolder(false);
-      onClose();
-      if (folder) onFolderReady?.(folder);
-    } catch (cause) {
-      setError(cause instanceof Error ? cause.message : String(cause));
-    } finally {
-      saving.current = false;
-      setSubmitting(false);
-    }
+            rootPath: member.directory.rootPath,
+            timeoutMessage: t('localProjects.add.timeout'),
+          });
+        } else if (member.source.kind === 'local') {
+          await setLocalProjectStandaloneVisibility({
+            runtime,
+            machineId: member.source.machineId,
+            localProjectId: member.source.localProjectId,
+            visible: true,
+          });
+        }
+        const folder = member.directory
+          ? {
+              machineId: member.directory.machineId,
+              localProjectId: member.directory.localProjectId,
+            }
+          : member.source.kind === 'local'
+            ? { machineId: member.source.machineId, localProjectId: member.source.localProjectId }
+            : null;
+        const replacedSeed =
+          folder &&
+          seed &&
+          seed.sourceKey !== getProjectMemberSourceKey({ kind: 'local', ...folder });
+        toast.success(
+          replacedSeed
+            ? t('settings.projectGroups.wizard.single.separateFolder', {
+                name: labelOf(member),
+                original: seed.label,
+              })
+            : member.source.kind === 'github' && !member.directory
+              ? t('settings.projectGroups.wizard.single.repository', { name: labelOf(member) })
+              : t('settings.projectGroups.wizard.single.folder', { name: labelOf(member) })
+        );
+        if (folder && editor.mode === 'add') editor.onFolderReady?.(folder);
+      },
+      {
+        failureTitle: t('common.saveNamedFailed', { name: labelOf(member) }),
+        reopen: reopen(editor),
+      }
+    );
   };
 
   return (
@@ -532,10 +531,9 @@ export function ProjectGroupEditorDialog({
                 setBrowseMachineId(machineId);
                 setSelectingFolder(true);
               }}
-              submitting={submitting}
               error={error}
-              onSubmit={() => void save()}
-              onFinishSingle={(draft) => void finishSingle(draft)}
+              onSubmit={save}
+              onFinishSingle={finishSingle}
               takenNames={takenNames}
               onCancel={close}
             />

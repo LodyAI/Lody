@@ -32,8 +32,7 @@ text.
 Both the session composer and the new-chat composer surface an escape hatch when
 they drop a rendered image: a transient hint whose action attaches the image the
 paste ignored, so nothing the clipboard carried is unreachable. Repeated pastes
-replace the hint rather than stack it. The task comment box and the task body
-editor follow the same precedence without the hint.
+replace the hint rather than stack it.
 
 Collapsing a large paste into a pasted-text chip and attaching clipboard files
 are independent: a clipboard carrying both produces both.

@@ -1,21 +1,25 @@
 #![forbid(unsafe_code)]
 
+mod support;
+
+use crate::support::DummyProjects;
+use crate::support::NoopDiff;
+use crate::support::RecordingAcpLauncher;
 use base64::{Engine as _, engine::general_purpose::STANDARD};
-use lody_agent::{ManagedArtifactInstaller, StdioAcpLauncher};
+use lody_agent::ManagedArtifactInstaller;
 use lody_app::{AppCommand, AppResponse};
 use lody_engine::{EngineScheduleRepo, LoroEngineHub, RepoEngineClient, RoostHistoryStore};
 use lody_ports::backend::GithubRepository;
 use lody_ports::{
-    AcpEventSink, AcpLauncherPort, AcpSessionPort, AcpSpawnSpec, AuthMethodDescriptor,
-    BackendNetworkPolicy, BackendPort, BackendProfile, CapabilitySet, ControlPlanePort,
-    DataPlaneDelta, DataPlaneRoom, DataPlaneSyncPort, DiffCaptureScope, DiffStorePort, EnginePort,
-    LocalProjectId, LocalProjectRecord, MachineAccessCheck, MachineAccessDecision, MachineId,
-    ManagedArtifactSource, PortError, PortErrorKind, PortResult, ProfileId, ProjectStorePort,
-    ScheduleLedgerPort, ScheduleRepoPort, ScheduleRunState, SequentialIdGenerator, SessionId,
-    StaticMachineIdentity, StorageLeaseMode, StreamsSyncToken, TurnDiffSummary, TurnId,
-    UnavailableAutomationSandbox, UnavailableAutomationStore, UnavailableGithubPollerClient,
-    UnavailablePrPollerStore, UnavailablePtyPort, UserId, VerifiedPrincipal, VirtualClock,
-    WellKnownDiscoveryDocument, WorkspaceId, WorkspaceSecurityMode, WorktreeLease, WorktreePort,
+    AcpLauncherPort, AuthMethodDescriptor, BackendNetworkPolicy, BackendPort, BackendProfile,
+    CapabilitySet, ControlPlanePort, DataPlaneDelta, DataPlaneRoom, DataPlaneSyncPort, EnginePort,
+    LocalProjectId, MachineAccessCheck, MachineAccessDecision, MachineId, ManagedArtifactSource,
+    PortError, PortErrorKind, PortResult, ProfileId, ScheduleLedgerPort, ScheduleRepoPort,
+    ScheduleRunState, SequentialIdGenerator, SessionId, StaticMachineIdentity, StorageLeaseMode,
+    StreamsSyncToken, UnavailableAutomationSandbox, UnavailableAutomationStore,
+    UnavailableGithubPollerClient, UnavailablePrPollerStore, UnavailablePtyPort, UserId,
+    VerifiedPrincipal, VirtualClock, WellKnownDiscoveryDocument, WorkspaceId,
+    WorkspaceSecurityMode, WorktreeLease, WorktreePort,
 };
 use lody_runtime::{DaemonDependencies, DaemonRuntime};
 use lody_sqlite::{SqliteDataLayout, SqliteScheduleLedgerStore, SqliteStore};
@@ -76,85 +80,6 @@ fn scripted_acp_binary() -> PathBuf {
         bin_path
     })
     .clone()
-}
-
-struct RecordingAcpLauncher {
-    inner: StdioAcpLauncher,
-    launches: Mutex<Vec<AcpSpawnSpec>>,
-}
-
-impl RecordingAcpLauncher {
-    fn new() -> Self {
-        Self {
-            inner: StdioAcpLauncher::new(2),
-            launches: Mutex::new(Vec::new()),
-        }
-    }
-
-    fn launches(&self) -> Vec<AcpSpawnSpec> {
-        self.launches.lock().unwrap().clone()
-    }
-}
-
-impl AcpLauncherPort for RecordingAcpLauncher {
-    fn max_concurrent_starts(&self) -> usize {
-        self.inner.max_concurrent_starts()
-    }
-
-    fn launch_session(
-        &self,
-        spec: &AcpSpawnSpec,
-        sink: Arc<dyn AcpEventSink>,
-    ) -> PortResult<Box<dyn AcpSessionPort>> {
-        self.launches.lock().unwrap().push(spec.clone());
-        self.inner.launch_session(spec, sink)
-    }
-}
-
-struct DummyProjects;
-impl ProjectStorePort for DummyProjects {
-    fn register_project(&self, name: &str, root: &Path) -> PortResult<LocalProjectRecord> {
-        Ok(LocalProjectRecord {
-            project_id: LocalProjectId("p_unused".to_string()),
-            name: name.to_string(),
-            root_path: root.to_path_buf(),
-            git_summary: None,
-        })
-    }
-    fn get_project(&self, _: &LocalProjectId) -> PortResult<Option<LocalProjectRecord>> {
-        Ok(None)
-    }
-    fn list_projects(&self) -> PortResult<Vec<LocalProjectRecord>> {
-        Ok(Vec::new())
-    }
-}
-
-struct DummyDiff;
-impl DiffStorePort for DummyDiff {
-    fn capture_turn_snapshot(
-        &self,
-        _: &WorkspaceId,
-        sid: &SessionId,
-        tid: &TurnId,
-        _: &Path,
-        _: &DiffCaptureScope,
-        _: i64,
-    ) -> PortResult<TurnDiffSummary> {
-        Ok(TurnDiffSummary {
-            session_id: sid.clone(),
-            turn_id: tid.clone(),
-            files: Vec::new(),
-        })
-    }
-    fn read_turn_diff(
-        &self,
-        _: &WorkspaceId,
-        _: &SessionId,
-        _: &TurnId,
-        _: i64,
-    ) -> PortResult<Option<TurnDiffSummary>> {
-        Ok(None)
-    }
 }
 
 struct ManagedGithubWorktreeStub {
@@ -733,7 +658,7 @@ impl TestEnv {
             automation_sandbox: Arc::new(UnavailableAutomationSandbox),
             pr_poller_store: Arc::new(UnavailablePrPollerStore),
             github_poller: Arc::new(UnavailableGithubPollerClient),
-            diff_store: Arc::new(DummyDiff),
+            diff_store: Arc::new(NoopDiff),
             artifacts,
             acp: Arc::clone(&acp) as Arc<dyn AcpLauncherPort>,
             pty: Arc::new(UnavailablePtyPort),

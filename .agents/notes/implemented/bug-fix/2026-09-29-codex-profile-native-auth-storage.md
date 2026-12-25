@@ -31,7 +31,7 @@ persists the resolved backend before attempting cleanup, so an interrupted
 cleanup retries with the same backend. API-key generations still live in the
 host system vault; this change does not add an API-key file fallback.
 
-The earlier [account-profile decision](../../proposed/architecture/2026-09-26-codex-account-profiles.md)
+The earlier [account-profile decision](../architecture/2026-09-26-codex-account-profiles.md)
 required keyring for ChatGPT and ruled out file storage. This decision changes
 that storage choice for new profiles while retaining its account isolation,
 immutable provider binding, and Codex-owned OAuth refresh. The current contract

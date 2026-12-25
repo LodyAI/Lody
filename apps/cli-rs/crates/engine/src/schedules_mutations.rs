@@ -13,6 +13,7 @@ use crate::schedules::{
 };
 use crate::session_read::read_session_meta_fields_map;
 use chrono::{DateTime, SecondsFormat, Utc};
+use lody_ports::is_sensitive_acp_config_id;
 use lody_ports::{
     ErrorCode, PortError, PortErrorKind, PortResult, ScheduleDestination, SessionId, UserId,
     WorkspaceId, validate_schedule_identifier, validate_schedule_prompt, validate_schedule_rule,
@@ -65,20 +66,6 @@ fn normalize_iso_instant(raw: &str, field: &str) -> PortResult<(String, i64)> {
         ));
     }
     Ok((utc.to_rfc3339_opts(SecondsFormat::Millis, true), ms))
-}
-
-fn is_sensitive_acp_config_id(id: &str) -> bool {
-    let lower = id.to_ascii_lowercase();
-    lower.contains("api_key")
-        || lower.contains("api-key")
-        || lower.contains("apikey")
-        || lower.contains("auth")
-        || lower.contains("bearer")
-        || lower.contains("credential")
-        || lower.contains("password")
-        || lower.contains("passwd")
-        || lower.contains("secret")
-        || lower.contains("token")
 }
 
 fn is_warning_permission_value(val: &str) -> bool {

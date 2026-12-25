@@ -4,224 +4,44 @@
 //! free of `rusqlite` while exercising the full `LodyClientRuntime` + `RepoEngine` +
 //! `lody-mobile-projection` stack and loopback HTTP 403/503 upload ordering.
 
+mod support;
+
 use std::collections::{BTreeMap, HashMap, HashSet};
-use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
 use async_trait::async_trait;
 use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD;
-use lody_client::e2ee::{ClientE2eeEngine, E2eeStateV2, VerifiedNamespaceEncryption};
+use lody_client::e2ee::{ClientE2eeEngine, E2eeStateV2};
 use lody_client::host_bridge::{ClientHostBridge, RemoteFeatureRpcReply, RemoteMachineRpcPort};
 use lody_client::{ClientStartConfig, LodyClientPort, LodyClientRuntime, WorkspaceRolePolicy};
-use lody_core::{
-    AuthAndAccessPort, BackendCapabilities, BackendNetworkPolicy, LodyControlBackend, ServerId,
-    ServerProfile, StreamsTokenPort, WellKnownDiscoveryDoc,
-};
+use lody_core::{ServerId, ServerProfile};
 use lody_mobile_projection::{
     ControlTurnResult, CreateSessionResult, ManageMessageQueueResult,
     ManageMessageQueueResultState, RawRoostTurn, RoostProjectionOptions, SendTurnResult,
     SessionProjectionInput, SessionProjectionTracker, project_session_snapshot,
 };
 use lody_ports::{
-    MachineAccessCheck, MachineAccessDecision, MachineId, PortError, PortErrorKind, PortResult,
-    SessionId, StreamsSyncToken, UserId, VirtualClock, WorkspaceId, WorkspaceSecurityMode,
+    MachineId, PortError, PortErrorKind, PortResult, SessionId, VirtualClock, WorkspaceId,
+    WorkspaceSecurityMode,
 };
 use loro_repo_client::loro_repo_types::repo_meta::set_doc_meta_field;
-use loro_repo_client::loro_repo_types::{
-    DocNodeKind, DocRootContainerKind, DocSchema, FlockKey, FlockOp, RoostBatchWrite, RoostQuery,
-    WirePatch, WirePatternSeg, WireValue,
-};
+use loro_repo_client::loro_repo_types::{FlockOp, RoostBatchWrite, RoostQuery, WireValue};
 use loro_repo_client::{
-    ClientOptions, DocHandle, Namespace, NamespaceConfig, ReadMode, RepoClient, RoostWriteBatchOpts,
+    ClientOptions, Namespace, NamespaceConfig, ReadMode, RepoClient, RoostWriteBatchOpts,
 };
 use loro_repo_engine::RepoEngine;
 use serde_json::{Value, json};
+use support::{
+    TestBackend, encrypted_ns_config, flock_key, from_wire,
+    load_session_meta_fields_strict as load_session_meta_fields, machine_flock_id, make_temp_dir,
+    patch_doc, read_doc_root, session_doc, session_doc_id, session_roost_id, unlocked_state,
+    wire_val,
+};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
 const SIGN_MEMBER_TURN: &str = "lodyInternal/signMemberTurn";
-const ROOST_WRITER_SEED: &str = "lodyInternal/roostWriterSeed";
-
-static DIR_SEQ: AtomicU64 = AtomicU64::new(1);
-
-fn make_temp_dir(label: &str) -> std::path::PathBuf {
-    let seq = DIR_SEQ.fetch_add(1, Ordering::SeqCst);
-    let pid = std::process::id();
-    let dir = std::env::temp_dir().join(format!("lody-roost-int-{label}-{pid}-{seq}"));
-    std::fs::create_dir_all(&dir).expect("create temp dir");
-    dir
-}
-
-fn wire_val(value: &Value) -> WireValue {
-    serde_json::from_value(value.clone()).expect("encode WireValue")
-}
-
-fn from_wire(value: WireValue) -> Value {
-    serde_json::to_value(value).expect("decode WireValue")
-}
-
-fn flock_key(parts: &[&str]) -> FlockKey {
-    serde_json::from_value(json!(parts)).expect("flock key")
-}
-
-fn session_doc_id(sid: &SessionId) -> String {
-    format!("session-{}", sid.0)
-}
-
-fn session_roost_id(ws: &WorkspaceId, sid: &SessionId) -> String {
-    format!("{}:sh:{}", ws.0, sid.0)
-}
-
-fn machine_flock_id(ws: &WorkspaceId, mid: &str) -> String {
-    format!("{}:mf:{mid}", ws.0)
-}
-
-fn encrypted_ns_config(ws: &WorkspaceId) -> NamespaceConfig {
-    VerifiedNamespaceEncryption::from_security_mode(
-        ws,
-        &WorkspaceSecurityMode::Encrypted {
-            genesis_hash: "aa".repeat(32),
-        },
-    )
-    .expect("encrypted namespace config")
-    .into_namespace_config(None)
-}
-
-fn session_doc(ns: &Namespace, sid: &SessionId) -> DocHandle {
-    let schema = DocSchema {
-        roots: BTreeMap::from([
-            ("session".to_string(), DocRootContainerKind::Map),
-            ("history".to_string(), DocRootContainerKind::List),
-            ("mq".to_string(), DocRootContainerKind::MovableList),
-            ("meta".to_string(), DocRootContainerKind::Map),
-            ("control".to_string(), DocRootContainerKind::Map),
-            ("humanInputReceipts".to_string(), DocRootContainerKind::Map),
-            ("cancelRequest".to_string(), DocRootContainerKind::Map),
-            ("forkOperation".to_string(), DocRootContainerKind::Map),
-            ("notification".to_string(), DocRootContainerKind::Map),
-            ("preview".to_string(), DocRootContainerKind::Map),
-            (
-                "externalHistoryCursor".to_string(),
-                DocRootContainerKind::Map,
-            ),
-            ("acpRuntimeConfig".to_string(), DocRootContainerKind::Map),
-        ]),
-        rules: Vec::new(),
-        default_object: Some(DocNodeKind::Map),
-        default_array: Some(DocNodeKind::List),
-        default_string: Some(DocNodeKind::Value),
-        cid_patterns: vec![vec![WirePatternSeg::Key("mq".into()), WirePatternSeg::Any]],
-    };
-    let roots = schema.roots.clone();
-    ns.doc(session_doc_id(sid), Some(schema))
-        .with_root_containers(roots)
-}
-
-async fn read_doc_root(doc: &DocHandle) -> Value {
-    let snap = doc
-        .read(Vec::new(), ReadMode::LocalOnly)
-        .await
-        .expect("read doc root");
-    from_wire(WireValue(snap.value))
-}
-
-async fn patch_doc(doc: &DocHandle, ops: Vec<Value>) {
-    let patch: WirePatch = serde_json::from_value(Value::Array(ops)).expect("wire patch");
-    doc.apply_patch(patch.0, None).await.expect("patch doc");
-}
-
-async fn load_session_meta_fields(
-    ns: &Namespace,
-    sid: &SessionId,
-) -> Option<BTreeMap<String, Value>> {
-    let doc_id = session_doc_id(sid);
-    let snap = ns
-        .meta()
-        .read(ReadMode::LocalOnly)
-        .await
-        .expect("read meta");
-    let rec = snap.docs.get(&doc_id)?;
-    if rec.deleted || rec.exists != Some(true) {
-        return None;
-    }
-    Some(
-        rec.meta
-            .iter()
-            .map(|(k, v)| (k.clone(), from_wire(WireValue(v.clone()))))
-            .collect(),
-    )
-}
-
-struct TestBackend {
-    profile: ServerProfile,
-}
-
-#[async_trait]
-impl AuthAndAccessPort for TestBackend {
-    async fn verify_machine_access(
-        &self,
-        _check: &MachineAccessCheck,
-    ) -> PortResult<MachineAccessDecision> {
-        Ok(MachineAccessDecision::Allowed)
-    }
-
-    async fn verify_delegated_machine_access(
-        &self,
-        _check: &MachineAccessCheck,
-    ) -> PortResult<MachineAccessDecision> {
-        Ok(MachineAccessDecision::Allowed)
-    }
-
-    async fn register_machine(
-        &self,
-        _workspace_id: &WorkspaceId,
-        _machine_id: &MachineId,
-    ) -> PortResult<()> {
-        Ok(())
-    }
-
-    async fn current_user_id(&self) -> PortResult<Option<UserId>> {
-        Ok(Some(UserId("user-1".to_string())))
-    }
-}
-
-#[async_trait]
-impl StreamsTokenPort for TestBackend {
-    async fn mint_streams_sync_token(
-        &self,
-        _workspace_id: &WorkspaceId,
-    ) -> PortResult<StreamsSyncToken> {
-        if let Some(sync_url) = self.profile.discovery.streams_sync_url.clone() {
-            Ok(StreamsSyncToken {
-                token: "tok-streams-test".to_string(),
-                sync_url,
-                expires_at_epoch_ms: 1_900_000_000_000,
-            })
-        } else {
-            Err(PortError::capability_unavailable("offline"))
-        }
-    }
-
-    async fn mint_streams_sync_token_with_host_auth(
-        &self,
-        workspace_id: &WorkspaceId,
-        _host_auth_token: &str,
-    ) -> PortResult<StreamsSyncToken> {
-        self.mint_streams_sync_token(workspace_id).await
-    }
-}
-
-impl LodyControlBackend for TestBackend {
-    fn profile(&self) -> &ServerProfile {
-        &self.profile
-    }
-    fn auth_and_access(&self) -> &dyn AuthAndAccessPort {
-        self
-    }
-    fn streams_tokens(&self) -> &dyn StreamsTokenPort {
-        self
-    }
-}
+const ROOST_WRITER_OWNER: &str = "lodyInternal/roostWriterOwner";
 
 #[derive(Debug, Clone)]
 struct RecordedRpcCall {
@@ -268,11 +88,11 @@ impl RemoteMachineRpcPort for RecordingRpcPort {
         self.calls.lock().expect("lock").push(RecordedRpcCall {
             method: method.to_string(),
             machine_id: machine_id.0.clone(),
-            params,
+            params: params.clone(),
         });
         match method {
             "session/cancel" => Ok(RemoteFeatureRpcReply {
-                result: json!({ "success": *self.dispatch_accepted.lock().expect("lock") }),
+                result: json!({ "type":"session/cancel_response", "sessionId": params["sessionId"], "success": *self.dispatch_accepted.lock().expect("lock") }),
                 responder_device_id: "dev-machine".to_string(),
             }),
             "session/dispatch-turn" => Ok(RemoteFeatureRpcReply {
@@ -312,7 +132,7 @@ impl ClientHostBridge for TestHostBridge {
 struct ConfigurableE2eeEngine {
     modes: Mutex<BTreeMap<WorkspaceId, WorkspaceSecurityMode>>,
     states: Mutex<BTreeMap<WorkspaceId, E2eeStateV2>>,
-    writer_seed_b64: String,
+    owner_b64: String,
 }
 
 impl ConfigurableE2eeEngine {
@@ -320,7 +140,7 @@ impl ConfigurableE2eeEngine {
         Self {
             modes: Mutex::new(BTreeMap::new()),
             states: Mutex::new(BTreeMap::new()),
-            writer_seed_b64: STANDARD.encode([0x42u8; 32]),
+            owner_b64: STANDARD.encode([0x42u8; 32]),
         }
     }
 
@@ -392,7 +212,7 @@ impl ClientE2eeEngine for ConfigurableE2eeEngine {
 
     async fn execute_s5_rpc(&self, method: &str, params: Value) -> PortResult<Value> {
         match method {
-            ROOST_WRITER_SEED => Ok(json!({ "seedB64": self.writer_seed_b64 })),
+            ROOST_WRITER_OWNER => Ok(json!({ "ownerB64": self.owner_b64 })),
             SIGN_MEMBER_TURN => {
                 let ws = params["workspaceId"].as_str().unwrap_or_default();
                 let sid = params["sessionId"].as_str().unwrap_or_default();
@@ -415,37 +235,8 @@ impl ClientE2eeEngine for ConfigurableE2eeEngine {
     }
 }
 
-fn unlocked_state(ws: &WorkspaceId) -> E2eeStateV2 {
-    E2eeStateV2::Unlocked {
-        workspace_id: ws.clone(),
-        genesis_hash: "aa".repeat(32),
-        epoch: Some(1),
-        can_seal_writes: true,
-        installed_epochs: vec![1],
-        write_grace_deadline_ms: None,
-    }
-}
-
 fn test_profile(streams_url: Option<String>) -> ServerProfile {
-    ServerProfile {
-        server_id: ServerId::official_cloud(),
-        server_origin: "https://api.lody.ai".to_string(),
-        discovery: WellKnownDiscoveryDoc {
-            schema_version: 1,
-            instance_id: "inst-roost-int-test".to_string(),
-            control_api_url: "https://api.lody.ai/api".to_string(),
-            auth_issuer_url: "https://api.lody.ai".to_string(),
-            site_origin: None,
-            auth_methods: Vec::new(),
-            streams_sync_url: streams_url,
-            blob_service_url: None,
-            artifact_mirror_url: None,
-            preview_tunnel_url: None,
-            iroh_relays: None,
-            capabilities: BackendCapabilities::local_only(),
-        },
-        network: BackendNetworkPolicy::default(),
-    }
+    support::test_profile("inst-roost-int-test", streams_url)
 }
 
 async fn start_real_engine_runtime(
@@ -725,7 +516,7 @@ async fn roost_send_turn_idempotent_replay_and_causal_parent_chaining() {
                 },
             ],
             RoostWriteBatchOpts {
-                writer_seed_b64: STANDARD.encode([0x42u8; 32]),
+                owner_b64: STANDARD.encode([0x42u8; 32]),
                 ..RoostWriteBatchOpts::default()
             },
         )
@@ -1178,7 +969,7 @@ async fn send_turn_roost_direct_queue_and_guide_preserve_invariants() {
                 },
             ],
             RoostWriteBatchOpts {
-                writer_seed_b64: STANDARD.encode([0x42u8; 32]),
+                owner_b64: STANDARD.encode([0x42u8; 32]),
                 ..RoostWriteBatchOpts::default()
             },
         )
@@ -1244,10 +1035,9 @@ async fn send_turn_roost_direct_queue_and_guide_preserve_invariants() {
     .expect("decode guide");
     assert_eq!(
         guided,
-        SendTurnResult::Uploaded {
+        SendTurnResult::Accepted {
             id: "u-guide-3".to_string(),
-            reason: None,
-            awaiting_guide: Some(true),
+            rpc_accepted: Some(true),
         }
     );
 
@@ -1488,7 +1278,16 @@ async fn interrupt_preserves_the_queue_across_rejection_and_retries_without_stee
             json!({
                 "op": "set", "path": ["mq"],
                 "value": [
-                    {"userTurnId": "q-head", "userId": "user-1", "acpSessionConfig": {"prompt": "first"}},
+                    {
+                        "userTurnId": "q-head", "userId": "user-1",
+                        "acpSessionConfig": {
+                            "prompt": "first", "cliType": "builtin", "agentType": "codex"
+                        },
+                        "e2eeIntent": format!(
+                            "sig:ws-interrupt:m-1:{}:q-head:builtin:codex:first",
+                            sid.0
+                        )
+                    },
                     {
                         "userTurnId": "draft", "operationId": "queue:draft",
                         "userId": "other", "paused": true,
@@ -1501,8 +1300,13 @@ async fn interrupt_preserves_the_queue_across_rejection_and_retries_without_stee
                     }
                 ]
             }),
+            json!({
+                "op": "set", "path": ["humanInputReceipts", "q-head"],
+                "value": {"userId": "user-1"}
+            }),
         ],
-    ).await;
+    )
+    .await;
     let head = read_doc_root(&doc).await["mq"][0].clone();
     let interrupt = |target: &str, message: &str| {
         runtime.runtime_call(
@@ -1609,7 +1413,11 @@ async fn control_turn_steer_and_manage_mq_send_on_roost_re_sign_and_preserve_sea
         &doc,
         vec![
             json!({ "op": "set", "path": ["meta"], "value": { "sessionId": sid.0, "queuePaused": true } }),
-            json!({ "op": "set", "path": ["history"], "value": [] }),
+            json!({
+                "op": "set",
+                "path": ["history"],
+                "value": [{ "id": "asst-running", "role": "assistant", "finished": false }]
+            }),
             json!({
                 "op": "set",
                 "path": ["mq"],
@@ -1658,9 +1466,10 @@ async fn control_turn_steer_and_manage_mq_send_on_roost_re_sign_and_preserve_sea
     )
     .await;
 
-    // 1a. Non-recoveryOwned steer rejection preserves mq item.
+    // 1a. REQ-WRITE-05 Step C removes mq BEFORE session/steer RPC once the Roost primary is
+    // confirmed (preventing editable duplicates), and NEVER writes client Roost `state:` patches.
     rpc.set_steer_reply(Ok(
-        json!({ "applied": false, "recoveryOwned": false, "disposition": "busy" }),
+        json!({ "type":"session/steer_response", "sessionId":sid.0, "userTurnId":"q-steer-1", "applied": false, "recoveryOwned": false, "disposition": "busy" }),
     ));
     let busy_res: ControlTurnResult = serde_json::from_value(
         runtime
@@ -1686,11 +1495,12 @@ async fn control_turn_steer_and_manage_mq_send_on_roost_re_sign_and_preserve_sea
     );
     assert_eq!(
         read_doc_root(&doc).await["mq"].as_array().map(Vec::len),
-        Some(4),
-        "non-recoveryOwned steer rejection must preserve mq item"
+        Some(3),
+        "REQ-WRITE-05 Step C must transfer ownership out of mq before session/steer RPC"
     );
 
-    // 1b. recoveryOwned=true replays sealed Roost turn (0 duplicates) and removes mq item.
+    // 1b. Calling steer again for the already-removed q-steer-1 returns message_not_queued and
+    // leaves the single sealed pending_apply turn untouched (0 duplicate turns, 0 state patches).
     rpc.set_steer_reply(Ok(
         json!({ "applied": false, "recoveryOwned": true, "disposition": "no-active-turn" }),
     ));
@@ -1707,13 +1517,13 @@ async fn control_turn_steer_and_manage_mq_send_on_roost_re_sign_and_preserve_sea
                 }),
             )
             .await
-            .expect("controlTurn steer"),
+            .expect("controlTurn steer repeat"),
     )
-    .expect("decode steer");
+    .expect("decode steer repeat");
     assert_eq!(
         steer_res,
         ControlTurnResult::NotApplied {
-            reason: Some("no-active-turn".to_string()),
+            reason: Some("message_not_queued".to_string()),
         }
     );
 
@@ -1741,7 +1551,10 @@ async fn control_turn_steer_and_manage_mq_send_on_roost_re_sign_and_preserve_sea
 
     let doc_after_steer = read_doc_root(&doc).await;
     assert_eq!(doc_after_steer["mq"].as_array().map(Vec::len), Some(3));
-    assert_eq!(doc_after_steer["history"], json!([]));
+    assert_eq!(
+        doc_after_steer["history"],
+        json!([{ "id": "asst-running", "role": "assistant", "finished": false }])
+    );
     assert_eq!(
         doc_after_steer["lodySteerLinks"]["q-steer-1"],
         json!({ "targetId": "asst-running", "mode": "native" })
@@ -2308,11 +2121,18 @@ async fn roost_upload_ordering_preserves_mq_and_withholds_latest_user_msg_id_on_
     let doc_403 = session_doc(&ns_403, &sid_403);
     patch_doc(
         &doc_403,
-        vec![json!({
-            "op": "set",
-            "path": ["mq"],
-            "value": [{ "userTurnId": "q-403-1", "task": "blocked promote", "acpSessionConfig": { "prompt": "blocked promote" } }]
-        })],
+        vec![
+            json!({
+                "op": "set",
+                "path": ["history"],
+                "value": [{ "id": "asst-active-403", "role": "assistant", "finished": false }]
+            }),
+            json!({
+                "op": "set",
+                "path": ["mq"],
+                "value": [{ "userTurnId": "q-403-1", "task": "blocked promote", "acpSessionConfig": { "prompt": "blocked promote" } }]
+            }),
+        ],
     )
     .await;
 
@@ -2368,22 +2188,31 @@ async fn roost_upload_ordering_preserves_mq_and_withholds_latest_user_msg_id_on_
     );
 
     let new_sid_403 = SessionId("77777777-7777-4777-8777-777777777702".to_string());
-    let create_403_err = runtime_403
-        .runtime_call(
-            Some(&ws_403),
-            "createSession",
-            json!({
-                "sessionId": new_sid_403.0,
-                "machineId": "m-1",
-                "agentConfigId": "cfg-1",
-                "preferRoost": true,
-                "prompt": "blocked initial prompt",
-                "turnId": "t-create-403",
-            }),
-        )
-        .await
-        .expect_err("createSession initial turn 403 must abort before publishing :meta");
-    assert_eq!(create_403_err.kind, PortErrorKind::Forbidden);
+    let create_403: CreateSessionResult = serde_json::from_value(
+        runtime_403
+            .runtime_call(
+                Some(&ws_403),
+                "createSession",
+                json!({
+                    "sessionId": new_sid_403.0,
+                    "machineId": "m-1",
+                    "agentConfigId": "cfg-1",
+                    "preferRoost": true,
+                    "prompt": "blocked initial prompt",
+                    "turnId": "t-create-403",
+                }),
+            )
+            .await
+            .expect("createSession initial turn 403 must return Unknown without publishing :meta"),
+    )
+    .expect("decode create 403");
+    assert!(
+        matches!(
+            &create_403,
+            CreateSessionResult::Unknown { session: Some(s) } if s.id == new_sid_403.0
+        ),
+        "post-seal createSession 403 must return Unknown with session, got {create_403:?}"
+    );
     assert!(
         load_session_meta_fields(&ns_403, &new_sid_403)
             .await
@@ -2441,9 +2270,9 @@ async fn roost_upload_ordering_preserves_mq_and_withholds_latest_user_msg_id_on_
     assert!(
         matches!(
             &send_503,
-            SendTurnResult::Uploaded { id, awaiting_guide: None, .. } if id == "u-503-1"
+            SendTurnResult::Unknown { id, .. } if id == "u-503-1"
         ),
-        "transient 503 must return Uploaded (outbox durable), got {send_503:?}"
+        "transient 503 must return Unknown (outbox durable, REQ-WRITE-08), got {send_503:?}"
     );
     let meta_503 = load_session_meta_fields(&ns_503, &sid_503)
         .await
@@ -2451,22 +2280,31 @@ async fn roost_upload_ordering_preserves_mq_and_withholds_latest_user_msg_id_on_
     assert!(!meta_503.contains_key("latestUserMsgId"));
 
     let new_sid_503 = SessionId("77777777-7777-4777-8777-777777777704".to_string());
-    let create_503_err = runtime_503
-        .runtime_call(
-            Some(&ws_503),
-            "createSession",
-            json!({
-                "sessionId": new_sid_503.0,
-                "machineId": "m-1",
-                "agentConfigId": "cfg-1",
-                "preferRoost": true,
-                "prompt": "offline initial prompt",
-                "turnId": "t-create-503",
-            }),
-        )
-        .await
-        .expect_err("createSession initial turn 503 must abort before publishing :meta");
-    assert_eq!(create_503_err.kind, PortErrorKind::Unavailable);
+    let create_503: CreateSessionResult = serde_json::from_value(
+        runtime_503
+            .runtime_call(
+                Some(&ws_503),
+                "createSession",
+                json!({
+                    "sessionId": new_sid_503.0,
+                    "machineId": "m-1",
+                    "agentConfigId": "cfg-1",
+                    "preferRoost": true,
+                    "prompt": "offline initial prompt",
+                    "turnId": "t-create-503",
+                }),
+            )
+            .await
+            .expect("createSession initial turn 503 must return Unknown without publishing :meta"),
+    )
+    .expect("decode create 503");
+    assert!(
+        matches!(
+            &create_503,
+            CreateSessionResult::Unknown { session: Some(s) } if s.id == new_sid_503.0
+        ),
+        "post-seal createSession 503 must return Unknown with session, got {create_503:?}"
+    );
     assert!(
         load_session_meta_fields(&ns_503, &new_sid_503)
             .await

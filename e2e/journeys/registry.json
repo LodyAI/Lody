@@ -1950,6 +1950,383 @@
       "scoutJourneys": ["session"],
       "blockedReason": null,
       "estimatedMinutes": 3
+    },
+    {
+      "id": "LODY-BOT-001",
+      "state": "active",
+      "priority": "P1",
+      "runtime": "simulator",
+      "title": "Enable Bot mode beta flags, filter unsupported custom ACP agents in onboarding, and collapse the sidebar Bots section",
+      "owner": "bot-mode",
+      "feature": "src/specs/bot-lifecycle.spec.ts",
+      "fixture": "scripted-acp-system-prompt",
+      "ownerPaths": [
+        "packages/shared/src/bot-session.ts",
+        "packages/components/src/atoms/settings.ts",
+        "packages/components/src/components/settings/beta-features-setting.tsx",
+        "packages/components/src/components/settings/bot-setting.tsx",
+        "packages/components/src/components/bot/bot-onboarding.tsx",
+        "packages/components/src/components/bot/sidebar-specialist-bots-section.tsx",
+        "packages/components/src/components/bot/specialist-bot-dialog.tsx"
+      ],
+      "actions": [
+        {
+          "id": "agent.seedCustomSystemPrompt"
+        },
+        {
+          "id": "settings.revealAndEnableBotModeFlags"
+        },
+        {
+          "id": "bot.openOnboardingFromSettings"
+        },
+        {
+          "id": "bot.fillOnboardingStep1AndAdvance"
+        },
+        {
+          "id": "bot.verifyCustomAgentFilteredAndBackPreservesDraft"
+        },
+        {
+          "id": "sidebar.toggleSpecialistBotsCollapse"
+        },
+        {
+          "id": "bot.verifySpecialistDialogFiltersCustomAgent"
+        },
+        {
+          "id": "settings.disableBotModeFlags"
+        }
+      ],
+      "checkpoints": [
+        "Bot nav entry, sidebar Bots section, and Assistant settings tab stay hidden until Developer mode and Lody Agent beta flags are enabled",
+        "Bot switch unlocks and defaults enabled when Lody Agent is enabled",
+        "Bot onboarding step 2 lists the local machine, filters out a custom scripted ACP agent advertising systemPrompt, and disables Start chatting",
+        "Returning to onboarding step 1 preserves edited name and SOUL.md",
+        "Sidebar Bots collapse toggle updates aria-expanded and persists lody-sidebar-specialist-bots-collapsed in localStorage",
+        "Specialist Bot creation dialog filters out the custom scripted ACP agent on step 3 and disables submit",
+        "Disabling Lody Agent and Developer mode hides the Bot nav entry and sidebar Bots section again"
+      ],
+      "cleanup": [
+        "Lody Agent and Developer mode switches turned off",
+        "Seeded custom ACP agent config deleted"
+      ],
+      "coverage": {
+        "renderer": "About developer-mode reveal, Beta features switches, Bot settings empty state, 2-step BotOnboarding, sidebar Bots collapse, SpecialistBotDialog gating",
+        "electronIpc": "Real window, Settings navigation, and E2E bridge agent seeding",
+        "bundledCli": "Real owned runtime and local machine agent-config catalog",
+        "durableState": "Beta flags and sidebar collapse key in localStorage; custom agent config create/delete",
+        "externalWire": "Scripted ACP with opt-in systemPrompt capability (not started because onboarding filters custom agents)"
+      },
+      "signals": {
+        "criticality": 4,
+        "boundaryRisk": 4,
+        "changeFrequency": 4,
+        "escapedDefect": false
+      },
+      "freshness": 5,
+      "scoutJourneys": [],
+      "blockedReason": null,
+      "estimatedMinutes": 2,
+      "fingerprint": "6679c2504985d6636dfda65a9cf49fdd75487dd9d7342e672f79e59a58eb6213"
+    },
+    {
+      "id": "LODY-BOT-002",
+      "state": "active",
+      "priority": "P1",
+      "runtime": "simulator",
+      "title": "Dispatch Bot reply bubbles, decision cards, child sessions, and resolve items in the Global Inbox Island",
+      "owner": "bot-mode",
+      "feature": "src/specs/bot-dispatch-and-inbox.spec.ts",
+      "fixture": "scripted-acp-bot-mcp",
+      "ownerPaths": [
+        "apps/cli/src/bot/",
+        "apps/cli/src/mcp/bot-tools.ts",
+        "packages/components/src/components/bot/bot-chat-surface.tsx",
+        "packages/components/src/components/bot/bot-detail.tsx",
+        "packages/components/src/components/bot/bot-task-board.tsx",
+        "packages/components/src/inbox/global-inbox-island.tsx"
+      ],
+      "actions": [
+        {
+          "id": "bot.seedPrimaryWithScriptedAcp"
+        },
+        {
+          "id": "bot.sendUserMessage"
+        },
+        {
+          "id": "acp.callBotSendMessageAndStatusAndSessionCreate"
+        },
+        {
+          "id": "bot.verifyBubbleRenderedAndRawThoughtToolCallHidden"
+        },
+        {
+          "id": "inbox.peekResolveAndDismissDecisionCard"
+        },
+        {
+          "id": "bot.sendThreadReplyAndAcceptTask"
+        }
+      ],
+      "checkpoints": [
+        "CLI sends appended Bot system prompt and exposes owner_primary lody_bot_* MCP tools",
+        "lody_bot_send_message bubble and decision card render while raw agent_thought_chunk and tool_call updates remain hidden",
+        "Global Inbox Island displays decision card peek, resolves/dismisses it, and supports thread reply plus task acceptance"
+      ],
+      "cleanup": [
+        "Bot and child sessions archived and deleted",
+        "Seeded Bot row and custom ACP agent config removed"
+      ],
+      "coverage": {
+        "renderer": "BotChatSurface, decision card actions, thread panel, BotTaskBoard, and GlobalInboxIsland",
+        "electronIpc": "Real window and Session RPC",
+        "bundledCli": "Bot session bootstrap, systemPrompt delivery, and lody_bot_* MCP tool execution",
+        "durableState": "Bot chat history, decision card resolution, WorkItem, and child session creation",
+        "externalWire": "Scripted ACP with systemPrompt capability calling lody MCP tools"
+      },
+      "signals": {
+        "criticality": 5,
+        "boundaryRisk": 5,
+        "changeFrequency": 4,
+        "escapedDefect": false
+      },
+      "freshness": 5,
+      "scoutJourneys": [],
+      "blockedReason": null,
+      "estimatedMinutes": 3,
+      "fingerprint": "ee740071a9fbf986382ec010d1eae0747fb848cd1de74d7d592e33a9d8965ceb"
+    },
+    {
+      "id": "LODY-BOT-003",
+      "state": "active",
+      "priority": "P1",
+      "runtime": "simulator",
+      "title": "Create a Notify-Only Schedule trigger in the Connectors panel, run manually, and inspect routine vs needs_decision receipts",
+      "owner": "bot-mode",
+      "feature": "src/specs/bot-triggers-panel.spec.ts",
+      "fixture": "scripted-acp-bot-mcp",
+      "ownerPaths": [
+        "apps/cli/src/automations/connectors/",
+        "packages/components/src/components/bot/bot-triggers-panel.tsx",
+        "packages/components/src/components/bot/bot-trigger-receipt-row.tsx"
+      ],
+      "actions": [
+        {
+          "id": "bot.seedPrimaryWithScriptedAcp"
+        },
+        {
+          "id": "bot.openConnectorsSidePanel"
+        },
+        {
+          "id": "bot.createDefaultNotifyOnlyScheduleTrigger"
+        },
+        {
+          "id": "bot.runTriggerManuallyForRoutineAndNeedsDecision"
+        },
+        {
+          "id": "bot.verifyCollapsedRoutineAndExpandedDecisionReceipts"
+        }
+      ],
+      "checkpoints": [
+        "New Schedule trigger defaults to Notify-Only (summarize_and_notify) policy",
+        "Manual run with routine outcome renders a collapsed trigger receipt row",
+        "Manual run with needs_decision outcome renders an expanded trigger receipt row"
+      ],
+      "cleanup": [
+        "Created Schedule trigger deleted",
+        "Bot session, hidden trigger context sessions, and seeded Bot row removed"
+      ],
+      "coverage": {
+        "renderer": "BotTriggersPanel, ScheduleConnectorForm, and BotTriggerReceiptRow",
+        "electronIpc": "Real window and session/bot-triggers RPC",
+        "bundledCli": "Connector service schedule trigger persistence, manual run, and hidden trigger context dispatch",
+        "durableState": "Workspace Flock trigger row and Bot trigger receipt entries",
+        "externalWire": "Scripted ACP with systemPrompt capability executing trigger context turns"
+      },
+      "signals": {
+        "criticality": 4,
+        "boundaryRisk": 4,
+        "changeFrequency": 4,
+        "escapedDefect": false
+      },
+      "freshness": 5,
+      "scoutJourneys": [],
+      "blockedReason": null,
+      "estimatedMinutes": 3,
+      "fingerprint": "1e73711b1638553eb7c7dbfaa7472b7019f5f1c51688e072d6f472acf0f719ea"
+    },
+    {
+      "id": "LODY-BOT-004",
+      "state": "active",
+      "priority": "P1",
+      "runtime": "simulator",
+      "title": "Review and act on cross-member Bot collaboration requests in the Bot UI and Global Inbox",
+      "owner": "bot-mode",
+      "feature": "src/specs/bot-collaboration-ui.spec.ts",
+      "fixture": "scripted-acp-bot-collab",
+      "ownerPaths": [
+        "apps/cli/src/bot/",
+        "packages/components/src/components/bot/bot-collab-request-card.tsx",
+        "packages/components/src/components/bot/bot-collab-approval-banner.tsx",
+        "packages/components/src/inbox/sources/bot-collab-inbox-source.tsx"
+      ],
+      "actions": [
+        {
+          "id": "bot.seedPrimaryAndCollabRequestInFlock"
+        },
+        {
+          "id": "bot.inspectCollabRequestInTaskBoardAndInbox"
+        },
+        {
+          "id": "bot.approveOrDeclineCollabRequest"
+        }
+      ],
+      "checkpoints": [
+        "Seeded cross-member BotCollabRequestDoc renders in Bot collaboration UI and Global Inbox",
+        "Owner approval or decline updates request status in Workspace Flock and clears pending Inbox attention"
+      ],
+      "cleanup": ["Seeded Bot, collaboration request row, and custom ACP agent config removed"],
+      "coverage": {
+        "renderer": "BotCollabApprovalBanner, BotCollabRequestCard, BotTaskBoard collab section, and GlobalInboxIsland",
+        "electronIpc": "Real window and Workspace Flock writer IPC",
+        "bundledCli": "Cross-member collaboration request status handling",
+        "durableState": "Workspace Flock botRequest row updates",
+        "externalWire": "Scripted ACP with systemPrompt capability (when approved)"
+      },
+      "signals": {
+        "criticality": 3,
+        "boundaryRisk": 4,
+        "changeFrequency": 3,
+        "escapedDefect": false
+      },
+      "freshness": 5,
+      "scoutJourneys": [],
+      "blockedReason": null,
+      "estimatedMinutes": 3,
+      "fingerprint": "00c49c9f3d139393c721c3971fe8ef3c9fc85f87aa02060588e0d3533ec1ea65"
+    },
+    {
+      "id": "LODY-BOT-005",
+      "state": "active",
+      "priority": "P1",
+      "runtime": "simulator",
+      "title": "Visit a Bot conversation, edit Bot settings, create and switch a Specialist Bot, and reset conversation while preserving WorkItem identity",
+      "owner": "bot-mode",
+      "feature": "src/specs/bot-lifecycle.spec.ts",
+      "fixture": "scripted-acp-bot-lifecycle",
+      "ownerPaths": [
+        "packages/shared/src/bot-session.ts",
+        "packages/components/src/components/bot/bot-detail.tsx",
+        "packages/components/src/components/bot/bot-session-lifecycle.ts",
+        "packages/components/src/components/settings/bot-setting.tsx",
+        "packages/components/src/components/bot/sidebar-specialist-bots-section.tsx"
+      ],
+      "actions": [
+        {
+          "id": "bot.seedPrimarySpecialistAndWorkItem"
+        },
+        {
+          "id": "bot.visitPrimaryDetailAndEditSettings"
+        },
+        {
+          "id": "bot.switchBetweenPrimaryAndSpecialistInSidebar"
+        },
+        {
+          "id": "bot.startNewConversationAndVerifyIdentityAndWorkItemPersist"
+        }
+      ],
+      "checkpoints": [
+        "Primary Bot renders at /local/bots/ and edits in BotSetting persist name and SOUL.md",
+        "Sidebar switches between Primary Bot and Specialist Bot routes",
+        "Starting a new conversation rotates activeSessionId while keeping Bot id, profile, and BotWorkItemDoc intact"
+      ],
+      "cleanup": [
+        "Archived and active Bot sessions deleted",
+        "Seeded Bot rows, WorkItem row, and custom ACP agent config removed"
+      ],
+      "coverage": {
+        "renderer": "BotDetail, BotSetting, SidebarSpecialistBotsSection, and BotTaskBoard",
+        "electronIpc": "Real window, Session RPC, and Workspace Flock writer IPC",
+        "bundledCli": "Real owned runtime and session creation/archive",
+        "durableState": "WorkspaceBot, BotWorkItemDoc, and activeSessionId rotation across reset",
+        "externalWire": "Scripted ACP with opt-in systemPrompt capability"
+      },
+      "signals": {
+        "criticality": 4,
+        "boundaryRisk": 4,
+        "changeFrequency": 4,
+        "escapedDefect": false
+      },
+      "freshness": 5,
+      "scoutJourneys": [],
+      "blockedReason": null,
+      "estimatedMinutes": 3,
+      "fingerprint": "89e1684c6590e1e97b08232069f6b3d2cfcd31260e0422faf023f7078d301262"
+    },
+    {
+      "id": "LODY-BOT-006",
+      "state": "active",
+      "priority": "P1",
+      "runtime": "simulator",
+      "title": "Edit Bot SOUL.md in the Memory panel, write and search via MCP with Git history, share across Bots, and inspect OSS Memory settings",
+      "owner": "bot-mode",
+      "feature": "src/specs/bot-memory.spec.ts",
+      "fixture": "scripted-acp-bot-memory",
+      "ownerPaths": [
+        "packages/shared/src/memory-repo.ts",
+        "apps/cli/src/memory/",
+        "apps/cli/src/mcp/memory-tools.ts",
+        "apps/cli/src/bot/bot-system-prompt.ts",
+        "packages/components/src/components/memory/memory-repo-browser.tsx",
+        "packages/components/src/components/settings/lody-memory-section.tsx",
+        "packages/components/src/components/bot/bot-detail.tsx"
+      ],
+      "actions": [
+        {
+          "id": "bot.seedPrimaryWithInitialSoulAndOpenMemoryPanel"
+        },
+        {
+          "id": "bot.editAndSaveSoulMarkdownInMemoryBrowser"
+        },
+        {
+          "id": "bot.sendPromptWritingAndSearchingMemoryViaMcp"
+        },
+        {
+          "id": "bot.refreshMemoryPanelAndOpenCreatedNote"
+        },
+        {
+          "id": "bot.seedSpecialistSharingMemoryAndSearchViaMcp"
+        },
+        {
+          "id": "settings.openMemoryAndVerifyBoundBotsWithoutCloudMigration"
+        }
+      ],
+      "checkpoints": [
+        "Editing SOUL.md in the Memory side-panel tab disables Save on completion and writes updated content to <dataDir>/memories/<memoryId>/SOUL.md",
+        "First Bot prompt injects the updated SOUL.md into the ACP systemPrompt",
+        "lody_memory_write creates notes/release.md on disk with Lody Memory <memory@lody.local> Git commits and lody_memory_search returns it",
+        "Refreshing the Memory panel lists notes/release.md and displays its content in the editor",
+        "A second Specialist Bot bound to the same memoryId reads notes/release.md via lody_memory_search",
+        "Settings Memory row lists both bound Bots and omits the cloud migration action in the local OSS build"
+      ],
+      "cleanup": [
+        "Seeded custom ACP agent config removed",
+        "Isolated Electron and Lody data directories discarded by harness teardown"
+      ],
+      "coverage": {
+        "renderer": "BotDetail Memory side-panel tab, MemoryRepoBrowser, and LodyMemorySection",
+        "electronIpc": "Real window, Memory repo RPC, Settings, and Workspace Flock writer IPC",
+        "bundledCli": "LocalFsMemoryBackend Git commits, Bot SOUL.md prompt bootstrap, and lody_memory_* MCP tools",
+        "durableState": "Local Lody Memory Git repository under <dataDir>/memories/<memoryId>/ and shared WorkspaceBot bindings",
+        "externalWire": "Scripted ACP with systemPrompt, httpMcp, and connectMcp capabilities"
+      },
+      "signals": {
+        "criticality": 4,
+        "boundaryRisk": 4,
+        "changeFrequency": 4,
+        "escapedDefect": false
+      },
+      "freshness": 5,
+      "scoutJourneys": [],
+      "blockedReason": null,
+      "estimatedMinutes": 3,
+      "fingerprint": "5701d87a404a514fe45c7bb151ce8c1f1497f49762d56ce8e4924e4be7f386b6"
     }
   ]
 }

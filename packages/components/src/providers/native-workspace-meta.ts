@@ -46,7 +46,11 @@ import {
   type LegacyBacklogScope,
 } from '@lody/shared/native-legacy-backlog';
 import { replayLegacyRoostBacklog } from './native-roost-legacy-backlog';
-import { getIpcServices, hasNativeWorkspaceMetaBridge, onIpcEvent } from '@/lib/electron-ipc-client';
+import {
+  getIpcServices,
+  hasNativeWorkspaceMetaBridge,
+  onIpcEvent,
+} from '@/lib/electron-ipc-client';
 import {
   RemoteWriteConflictError,
   RemoteWriteIndeterminateError,
@@ -766,6 +770,7 @@ export async function replayRendererLegacyBacklog(input: {
   docCursors: Parameters<typeof legacyConfirmedVersions>[0]['docCursors'];
   meta: IncrementalExternalMetadataAdapter<JsonObject>;
   /** Replica documents the engine owns here (Today pages only once it routes them). */
+  isSessionDoc?: (docId: string) => boolean;
   isReplicaDoc?: (docId: string) => boolean;
   signal: AbortSignal;
   onRound?: (replay: LegacyBacklogReplay) => void;
@@ -889,7 +894,7 @@ export async function replayRendererLegacyBacklog(input: {
         confirmed,
         progress: loroProgress,
         ownsFlock: (id) => isNativeFlockDocId(workspaceId, id),
-        isSessionDoc: isNativeSessionDocId,
+        isSessionDoc: input.isSessionDoc ?? isNativeSessionDocId,
         isReplicaDoc: input.isReplicaDoc ?? isNativeReplicaDocId,
         ...(scope ? { scope } : {}),
         phase: 'non-session',
@@ -959,6 +964,7 @@ export async function replayRendererLegacyBacklog(input: {
               bucketId: input.bucketId,
               progress: roostProgress,
               roostSupported: () => checkRoostSupported(),
+              isSessionDoc: input.isSessionDoc ?? isNativeSessionDocId,
               roostPort: (sessionId) => createRendererNativeRoostPort(workspaceId, sessionId),
               sessionVersion: (docId) => api.sessionVersion({ workspaceId, docId }),
               ...(deferredMetaDocs.size ? { deferredMetaDocs } : {}),
@@ -998,7 +1004,7 @@ export async function replayRendererLegacyBacklog(input: {
         confirmed,
         progress: loroProgress,
         ownsFlock: (id) => isNativeFlockDocId(workspaceId, id),
-        isSessionDoc: isNativeSessionDocId,
+        isSessionDoc: input.isSessionDoc ?? isNativeSessionDocId,
         isReplicaDoc: input.isReplicaDoc ?? isNativeReplicaDocId,
         ...(scope ? { scope } : {}),
         phase: 'sessions',

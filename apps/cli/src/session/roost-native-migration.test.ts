@@ -32,14 +32,16 @@ import { getDefaultLogger } from '@/utils/logger';
 import { encodeRoostContentText } from './roost-history-port';
 import { ROOST_HISTORY_GENERATION_NEXT_KEY } from './roost-history-generation';
 import {
+  assertLegacyRoostMigrationReady,
   discoverLegacyRoostStreamIds,
   exportLegacyTurnUpdatesAdaptive,
   exportNativeRoostStreamsToLegacy,
   importLegacyRoostStreams,
 } from './roost-native-migration';
 import { RepoRoostNativeClient } from './roost-native-repo-adapter';
+import { nativeRoostOwnerFromLegacySeed } from '@lody/shared/node/native-roost-client';
 import { RoostStreamsSyncLegacy } from './roost-streams-sync';
-import { loadRoostOwnerSeedLegacy } from './roost-writer-identity';
+import { loadRoostOwnerLegacy } from './roost-writer-identity';
 
 const hostScript = fileURLToPath(
   new URL('../../../../packages/shared/tests/fixtures/native-repo-host.mjs', import.meta.url)
@@ -129,8 +131,8 @@ describe('Zero-mock bidirectional legacy Roost migration (real NAPI host + real 
     const legacyDbPath = join(workDir, 'legacy-roost.sqlite3');
     const foreignDbPath = join(workDir, 'foreign-roost.sqlite3');
     const rollbackDbPath = join(workDir, 'rollback-roost.sqlite3');
-    await loadRoostOwnerSeedLegacy(legacyDbPath, localSeed);
-    await loadRoostOwnerSeedLegacy(foreignDbPath, foreignSeed);
+    await loadRoostOwnerLegacy(legacyDbPath, localSeed);
+    await loadRoostOwnerLegacy(foreignDbPath, foreignSeed);
 
     const sessCloud = 'sess-mig-cloud' as SessionId;
     const streamCloud = getLoroSessionHistoryStreamId(workspaceId, sessCloud);
@@ -142,14 +144,14 @@ describe('Zero-mock bidirectional legacy Roost migration (real NAPI host + real 
 
     const foreignLegacy = new RoostNativeClient({
       dbPath: foreignDbPath,
-      seed: foreignSeed,
+      owner: Identity.fromLegacySeed(foreignSeed).owner(),
       allowedOwners: 'any',
       maxQueuedRequests: 32,
       maxQueuedBytes: 40 * 1024 * 1024,
     });
     const legacy = new RoostNativeClient({
       dbPath: legacyDbPath,
-      seed: localSeed,
+      owner: Identity.fromLegacySeed(localSeed).owner(),
       allowedOwners: 'any',
       maxQueuedRequests: 32,
       maxQueuedBytes: 40 * 1024 * 1024,
@@ -197,7 +199,7 @@ describe('Zero-mock bidirectional legacy Roost migration (real NAPI host + real 
         bucketId: 'lody',
         acquireOwner: async () => ({
           client: legacy,
-          owner: Identity.fromSeed(localSeed).owner(),
+          owner: Identity.fromLegacySeed(localSeed).owner(),
           release: async () => undefined,
         }),
         webSocketEnabled: false,
@@ -299,8 +301,16 @@ describe('Zero-mock bidirectional legacy Roost migration (real NAPI host + real 
       })
     ).toBe(0);
 
-    const adapterA = new RepoRoostNativeClient(hostA.client, workspaceId, localSeed);
-    const adapterB = new RepoRoostNativeClient(hostB.client, workspaceId, foreignSeed);
+    const adapterA = new RepoRoostNativeClient(
+      hostA.client,
+      workspaceId,
+      nativeRoostOwnerFromLegacySeed(localSeed)
+    );
+    const adapterB = new RepoRoostNativeClient(
+      hostB.client,
+      workspaceId,
+      nativeRoostOwnerFromLegacySeed(foreignSeed)
+    );
     cleanups.push(() => adapterA.closeAsync());
     cleanups.push(() => adapterB.closeAsync());
 
@@ -308,7 +318,7 @@ describe('Zero-mock bidirectional legacy Roost migration (real NAPI host + real 
     expect(nativeForeignHdr.kind).toBe('found');
     if (nativeForeignHdr.kind === 'found') {
       expect(Buffer.from(nativeForeignHdr.turn.owner).toString('hex')).toBe(
-        Buffer.from(Identity.fromSeed(foreignSeed).owner()).toString('hex')
+        Buffer.from(Identity.fromLegacySeed(foreignSeed).owner()).toString('hex')
       );
     }
 
@@ -368,7 +378,7 @@ describe('Zero-mock bidirectional legacy Roost migration (real NAPI host + real 
 
     const verifyLegacy = new RoostNativeClient({
       dbPath: rollbackDbPath,
-      seed: localSeed,
+      owner: Identity.fromLegacySeed(localSeed).owner(),
       allowedOwners: 'any',
       maxQueuedRequests: 32,
       maxQueuedBytes: 40 * 1024 * 1024,
@@ -410,9 +420,9 @@ describe('Zero-mock bidirectional legacy Roost migration (real NAPI host + real 
     const unconfirmedDb = join(workDir, 'unconfirmed-enc.sqlite3');
     const foreignOnlyDb = join(workDir, 'foreign-only-enc.sqlite3');
     const foreignSrcDb = join(workDir, 'foreign-src-enc.sqlite3');
-    await loadRoostOwnerSeedLegacy(unconfirmedDb, localSeed);
-    await loadRoostOwnerSeedLegacy(foreignOnlyDb, localSeed);
-    await loadRoostOwnerSeedLegacy(foreignSrcDb, foreignSeed);
+    await loadRoostOwnerLegacy(unconfirmedDb, localSeed);
+    await loadRoostOwnerLegacy(foreignOnlyDb, localSeed);
+    await loadRoostOwnerLegacy(foreignSrcDb, foreignSeed);
 
     const unconfirmedStreamId = getLoroSessionHistoryStreamId(
       workspaceId,
@@ -426,21 +436,21 @@ describe('Zero-mock bidirectional legacy Roost migration (real NAPI host + real 
 
     const srcClient = new RoostNativeClient({
       dbPath: foreignSrcDb,
-      seed: foreignSeed,
+      owner: Identity.fromLegacySeed(foreignSeed).owner(),
       allowedOwners: 'any',
       maxQueuedRequests: 32,
       maxQueuedBytes: 40 * 1024 * 1024,
     });
     const uncClient = new RoostNativeClient({
       dbPath: unconfirmedDb,
-      seed: localSeed,
+      owner: Identity.fromLegacySeed(localSeed).owner(),
       allowedOwners: 'any',
       maxQueuedRequests: 32,
       maxQueuedBytes: 40 * 1024 * 1024,
     });
     const fOnlyClient = new RoostNativeClient({
       dbPath: foreignOnlyDb,
-      seed: localSeed,
+      owner: Identity.fromLegacySeed(localSeed).owner(),
       allowedOwners: 'any',
       maxQueuedRequests: 32,
       maxQueuedBytes: 40 * 1024 * 1024,
@@ -496,7 +506,11 @@ describe('Zero-mock bidirectional legacy Roost migration (real NAPI host + real 
         source: 'cli',
       })
     ).rejects.toSatisfy(
-      (err: unknown) => isNativeMigrationDeferred(err) && err.reason === 'keys_not_installed'
+      (err: unknown) =>
+        isNativeMigrationDeferred(err) &&
+        err instanceof Error &&
+        'reason' in err &&
+        err.reason === 'keys_not_installed'
     );
     expect(
       await isLegacyRoomPublished(
@@ -518,7 +532,11 @@ describe('Zero-mock bidirectional legacy Roost migration (real NAPI host + real 
         source: 'cli',
       })
     ).rejects.toSatisfy(
-      (err: unknown) => isNativeMigrationDeferred(err) && err.reason === 'writer_not_bound'
+      (err: unknown) =>
+        isNativeMigrationDeferred(err) &&
+        err instanceof Error &&
+        'reason' in err &&
+        err.reason === 'writer_not_bound'
     );
     expect(
       await isLegacyRoomPublished(
@@ -554,7 +572,11 @@ describe('Zero-mock bidirectional legacy Roost migration (real NAPI host + real 
         source: 'cli',
       })
     ).rejects.toSatisfy(
-      (err: unknown) => isNativeMigrationDeferred(err) && err.reason === 'writer_not_bound'
+      (err: unknown) =>
+        isNativeMigrationDeferred(err) &&
+        err instanceof Error &&
+        'reason' in err &&
+        err.reason === 'writer_not_bound'
     );
     expect(
       await isLegacyRoomPublished(
@@ -576,13 +598,17 @@ describe('Zero-mock bidirectional legacy Roost migration (real NAPI host + real 
         source: 'cli',
       })
     ).toBe(1);
-    const adapterCheck = new RepoRoostNativeClient(hostA.client, workspaceId, localSeed);
+    const adapterCheck = new RepoRoostNativeClient(
+      hostA.client,
+      workspaceId,
+      nativeRoostOwnerFromLegacySeed(localSeed)
+    );
     cleanups.push(() => adapterCheck.closeAsync());
     const foreignHdr = await adapterCheck.stream(foreignOnlyStreamId).readTurnHeader(foreignTurnId);
     expect(foreignHdr.kind).toBe('found');
     if (foreignHdr.kind === 'found') {
       expect(Buffer.from(foreignHdr.turn.owner).toString('hex')).toBe(
-        Buffer.from(Identity.fromSeed(foreignSeed).owner()).toString('hex')
+        Buffer.from(Identity.fromLegacySeed(foreignSeed).owner()).toString('hex')
       );
     }
 
@@ -654,8 +680,16 @@ describe('Zero-mock bidirectional legacy Roost migration (real NAPI host + real 
       })
     ).toBe(2);
 
-    const adapterA = new RepoRoostNativeClient(hostA.client, workspaceId, localSeed);
-    const adapterB = new RepoRoostNativeClient(hostB.client, workspaceId, foreignSeed);
+    const adapterA = new RepoRoostNativeClient(
+      hostA.client,
+      workspaceId,
+      nativeRoostOwnerFromLegacySeed(localSeed)
+    );
+    const adapterB = new RepoRoostNativeClient(
+      hostB.client,
+      workspaceId,
+      nativeRoostOwnerFromLegacySeed(foreignSeed)
+    );
     cleanups.push(() => adapterA.closeAsync());
     cleanups.push(() => adapterB.closeAsync());
     expect(await adapterA.syncStream(unconfirmedStreamId, { timeoutMs: 15_000 })).toBe(true);
@@ -684,11 +718,11 @@ describe('Zero-mock bidirectional legacy Roost migration (real NAPI host + real 
     const roostDbPath = join(workDir, 'roost-history.sqlite3');
     const seedA = new Uint8Array(32).fill(0x71);
     const seedB = new Uint8Array(32).fill(0x72);
-    await loadRoostOwnerSeedLegacy(roostDbPath, seedA);
+    await loadRoostOwnerLegacy(roostDbPath, seedA);
 
     const legacyClient = new RoostNativeClient({
       dbPath: roostDbPath,
-      seed: seedA,
+      owner: Identity.fromLegacySeed(seedA).owner(),
       allowedOwners: 'any',
       maxQueuedRequests: 32,
       maxQueuedBytes: 40 * 1024 * 1024,
@@ -715,7 +749,7 @@ describe('Zero-mock bidirectional legacy Roost migration (real NAPI host + real 
         bucketId: 'lody',
         acquireOwner: async () => ({
           client: legacyClient,
-          owner: Identity.fromSeed(seedA).owner(),
+          owner: Identity.fromLegacySeed(seedA).owner(),
           release: async () => undefined,
         }),
         webSocketEnabled: false,
@@ -793,12 +827,22 @@ describe('Zero-mock bidirectional legacy Roost migration (real NAPI host + real 
       async () => cloudB.close()
     );
 
-    const adapterA = new RepoRoostNativeClient(hostA.client, workspaceId, seedA, {
-      expectsCloudSync: true,
-    });
-    const adapterB = new RepoRoostNativeClient(hostB.client, workspaceId, seedB, {
-      expectsCloudSync: true,
-    });
+    const adapterA = new RepoRoostNativeClient(
+      hostA.client,
+      workspaceId,
+      nativeRoostOwnerFromLegacySeed(seedA),
+      {
+        expectsCloudSync: true,
+      }
+    );
+    const adapterB = new RepoRoostNativeClient(
+      hostB.client,
+      workspaceId,
+      nativeRoostOwnerFromLegacySeed(seedB),
+      {
+        expectsCloudSync: true,
+      }
+    );
     cleanups.push(
       () => adapterA.closeAsync(),
       () => adapterB.closeAsync()
@@ -816,6 +860,99 @@ describe('Zero-mock bidirectional legacy Roost migration (real NAPI host + real 
     }
   }, 60_000);
 
+  it('recovers private turns written only by the old native host without copying ordinary history', async () => {
+    const host = await openRealNativeHost('mig-old-private');
+    const dir = await mkdtemp(join(tmpdir(), 'lody-private-restore-'));
+    cleanups.push(() => rm(dir, { recursive: true, force: true }));
+    const workspaceId = 'ws-private' as WorkspaceId;
+    const roostDbPath = join(dir, 'history.sqlite3');
+    const seed = new Uint8Array(32).fill(0x73);
+    await loadRoostOwnerLegacy(roostDbPath, seed);
+    const adapter = new RepoRoostNativeClient(
+      host.client,
+      workspaceId,
+      nativeRoostOwnerFromLegacySeed(seed)
+    );
+    cleanups.push(() => adapter.closeAsync());
+    const streamId = getLoroSessionHistoryStreamId(workspaceId, 'ps1_example' as SessionId);
+    const other = getLoroSessionHistoryStreamId(workspaceId, 'ordinary' as SessionId);
+    const turn = await adapter.stream(streamId).create([], encodeRoostContentText('recover'));
+    const turnId = turn.updates[0]!.turnId;
+    await adapter.stream(streamId).seal(turnId, 1n);
+    await adapter.stream(other).create([], encodeRoostContentText('ordinary'));
+    for (let i = 0; i < 2; ++i) {
+      expect(
+        await exportNativeRoostStreamsToLegacy({
+          client: host.client,
+          workspaceId,
+          roostDbPath,
+          privateOnly: true,
+        })
+      ).toBe(1);
+    }
+    expect(discoverLegacyRoostStreamIds(roostDbPath, workspaceId)).toEqual([streamId]);
+    const legacy = new RoostNativeClient({
+      dbPath: roostDbPath,
+      owner: Identity.fromLegacySeed(seed).owner(),
+      allowedOwners: 'any',
+      maxQueuedRequests: 32,
+      maxQueuedBytes: 40 * 1024 * 1024,
+    });
+    await legacy.ready;
+    try {
+      expect((await legacy.stream(streamId).readTurnHeader(turnId)).kind).toBe('found');
+    } finally {
+      await legacy.close();
+    }
+  });
+
+  it('keeps private history out of the workspace-key outbox across a native restart', async () => {
+    const host = await openRealNativeHost('mig-private');
+    const dir = await mkdtemp(join(tmpdir(), 'lody-private-migration-'));
+    cleanups.push(() => rm(dir, { recursive: true, force: true }));
+    const workspaceId = 'ws-private' as WorkspaceId;
+    const roostDbPath = join(dir, 'history.sqlite3');
+    const seed = new Uint8Array(32).fill(0x73);
+    await loadRoostOwnerLegacy(roostDbPath, seed);
+    const source = 'cli';
+    const streamId = getLoroSessionHistoryStreamId(workspaceId, 'ps1_example' as SessionId);
+    const legacy = new RoostNativeClient({
+      dbPath: roostDbPath,
+      owner: Identity.fromLegacySeed(seed).owner(),
+      allowedOwners: 'any',
+      maxQueuedRequests: 32,
+      maxQueuedBytes: 40 * 1024 * 1024,
+    });
+    await legacy.ready;
+    try {
+      const stream = legacy.stream(streamId);
+      const created = await stream.create([], encodeRoostContentText('private'));
+      await stream.seal(created.updates[0]!.turnId, 1n);
+    } finally {
+      await legacy.close();
+    }
+    const options = {
+      client: host.client,
+      workspaceId,
+      roostDbPath,
+      isCloudSynced: true,
+      isEncrypted: true,
+      source,
+    };
+    setNativeNamespaceEncryption(host.client, workspaceId, 'encrypted');
+    setNativeWriterState(host.client, workspaceId, 'pending');
+    await assertLegacyRoostMigrationReady(options);
+    expect(await importLegacyRoostStreams(options)).toBe(0);
+    expect(
+      await isLegacyRoomPublished(
+        host.client,
+        workspaceId,
+        { kind: 'roost_stream', id: streamId },
+        source
+      )
+    ).toBe(false);
+  });
+
   it('never enqueues or requires an encrypted writer for retired root generation streams', async () => {
     const streams = await startRealStreamsServer(['lody']);
     const hostEnc = await openRealNativeHost('mig-retired-enc');
@@ -831,11 +968,11 @@ describe('Zero-mock bidirectional legacy Roost migration (real NAPI host + real 
     const plainStream = getLoroSessionHistoryStreamId(wsPlain, sess);
     const roostDbPath = join(workDir, 'roost-retired.sqlite3');
     const seed = new Uint8Array(32).fill(0x73);
-    await loadRoostOwnerSeedLegacy(roostDbPath, seed);
+    await loadRoostOwnerLegacy(roostDbPath, seed);
 
     const legacyClient = new RoostNativeClient({
       dbPath: roostDbPath,
-      seed,
+      owner: Identity.fromLegacySeed(seed).owner(),
       allowedOwners: 'any',
       maxQueuedRequests: 32,
       maxQueuedBytes: 40 * 1024 * 1024,
@@ -908,13 +1045,18 @@ describe('Zero-mock bidirectional legacy Roost migration (real NAPI host + real 
         source: 'cli-sqlite',
       })
     ).toBe(1);
-    const adapterPlain = new RepoRoostNativeClient(hostPlain.client, wsPlain, seed, {
-      expectsCloudSync: true,
-    });
+    const adapterPlain = new RepoRoostNativeClient(
+      hostPlain.client,
+      wsPlain,
+      nativeRoostOwnerFromLegacySeed(seed),
+      {
+        expectsCloudSync: true,
+      }
+    );
     const adapterPeer = new RepoRoostNativeClient(
       hostPeer.client,
       wsPlain,
-      new Uint8Array(32).fill(0x74),
+      nativeRoostOwnerFromLegacySeed(new Uint8Array(32).fill(0x74)),
       { expectsCloudSync: true }
     );
     cleanups.push(
@@ -938,11 +1080,11 @@ describe('Zero-mock bidirectional legacy Roost migration (real NAPI host + real 
     const srcRoostDb = join(workDir, 'src-roost.sqlite3');
     const dstRoostDb = join(workDir, 'dst-roost.sqlite3');
     const seed = new Uint8Array(32).fill(0x75);
-    await loadRoostOwnerSeedLegacy(srcRoostDb, seed);
+    await loadRoostOwnerLegacy(srcRoostDb, seed);
 
     const legacyClient = new RoostNativeClient({
       dbPath: srcRoostDb,
-      seed,
+      owner: Identity.fromLegacySeed(seed).owner(),
       allowedOwners: 'any',
       maxQueuedRequests: 32,
       maxQueuedBytes: 40 * 1024 * 1024,
@@ -1022,10 +1164,10 @@ describe('Zero-mock bidirectional legacy Roost migration (real NAPI host + real 
       },
     }) as NativeRoostRepoClient;
 
-    const repoStore = new SqliteRepoStore(join(workDir, 'rollback-meta.sqlite'));
-    const legacyRepo = await LoroRepo.create({ storageAdapter: repoStore.storageAdapter });
+    const repoStore = new SqliteRepoStore({ path: join(workDir, 'rollback-meta.sqlite') });
+    const legacyRepo = await LoroRepo.create({ storageAdapter: repoStore.storage });
     cleanups.push(async () => {
-      await legacyRepo.close();
+      await legacyRepo.destroy();
       repoStore.close();
     });
     expect(
@@ -1041,7 +1183,7 @@ describe('Zero-mock bidirectional legacy Roost migration (real NAPI host + real 
 
     const verifyClient = new RoostNativeClient({
       dbPath: dstRoostDb,
-      seed,
+      owner: Identity.fromLegacySeed(seed).owner(),
       allowedOwners: 'any',
       maxQueuedRequests: 32,
       maxQueuedBytes: 40 * 1024 * 1024,

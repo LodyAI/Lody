@@ -4,6 +4,8 @@
 use std::collections::{BTreeMap, HashSet};
 use std::path::{Path, PathBuf};
 
+pub mod loopback_peer_uid;
+
 pub mod keys {
     pub const HOME: &str = "HOME";
     pub const USERPROFILE: &str = "USERPROFILE";
@@ -70,19 +72,66 @@ pub mod keys {
     pub const LODY_E2EE_PRE_HEALTH_BARRIER_FILE: &str = "LODY_E2EE_PRE_HEALTH_BARRIER_FILE";
     pub const LODY_MACHINE_HOST_TYPE: &str = "LODY_MACHINE_HOST_TYPE";
     pub const LODY_SCHEDULES_DISABLED: &str = "LODY_SCHEDULES_DISABLED";
+    pub const LODY_PLUGIN_SAFE_MODE: &str = "LODY_PLUGIN_SAFE_MODE";
     pub const LODY_E2EE_WIPING_BARRIER_FILE: &str = "LODY_E2EE_WIPING_BARRIER_FILE";
     pub const LODY_TONBO_HOLD_SOCKET: &str = "LODY_TONBO_HOLD_SOCKET";
     pub const LODY_TONBO_HOLD_TTL_SECONDS: &str = "LODY_TONBO_HOLD_TTL_SECONDS";
     pub const LODY_TONBO_HOLD_IDLE_MS: &str = "LODY_TONBO_HOLD_IDLE_MS";
+    pub const LODY_SESSION_GC_ENABLED: &str = "LODY_SESSION_GC_ENABLED";
+    pub const LODY_SESSION_GC_IDLE_TIMEOUT_MS: &str = "LODY_SESSION_GC_IDLE_TIMEOUT_MS";
+    pub const LODY_SESSION_GC_SWEEP_INTERVAL_MS: &str = "LODY_SESSION_GC_SWEEP_INTERVAL_MS";
+    pub const LODY_SESSION_GC_NATIVE_BACKGROUND_MAX_IDLE_MS: &str =
+        "LODY_SESSION_GC_NATIVE_BACKGROUND_MAX_IDLE_MS";
+    pub const LODY_SESSION_GC_ACTIVE_CHILD_MAX_IDLE_MS: &str =
+        "LODY_SESSION_GC_ACTIVE_CHILD_MAX_IDLE_MS";
+    pub const LODY_SESSION_GC_MEMORY_THRESHOLD_BYTES: &str =
+        "LODY_SESSION_GC_MEMORY_THRESHOLD_BYTES";
+    pub const LODY_SESSION_GC_MAX_EVICTIONS_PER_CALL: &str =
+        "LODY_SESSION_GC_MAX_EVICTIONS_PER_CALL";
+    pub const LODY_SESSION_GC_PRESSURE_RECHECK_ATTEMPTS: &str =
+        "LODY_SESSION_GC_PRESSURE_RECHECK_ATTEMPTS";
+    pub const LODY_SESSION_GC_PRESSURE_RECHECK_DELAY_MS: &str =
+        "LODY_SESSION_GC_PRESSURE_RECHECK_DELAY_MS";
     pub const GH_TOKEN: &str = "GH_TOKEN";
     pub const GITHUB_TOKEN: &str = "GITHUB_TOKEN";
+    pub const GLAB_CONFIG_DIR: &str = "GLAB_CONFIG_DIR";
+    pub const XDG_CONFIG_HOME: &str = "XDG_CONFIG_HOME";
+    pub const APPDATA: &str = "APPDATA";
+    pub const GITLAB_HOST: &str = "GITLAB_HOST";
+    pub const GITLAB_API_HOST: &str = "GITLAB_API_HOST";
+    pub const GITLAB_TOKEN: &str = "GITLAB_TOKEN";
+    pub const GITLAB_ACCESS_TOKEN: &str = "GITLAB_ACCESS_TOKEN";
+    pub const OAUTH_TOKEN: &str = "OAUTH_TOKEN";
+    pub const GL_TOKEN: &str = "GL_TOKEN";
+    pub const NODEJS_ORG_MIRROR: &str = "NODEJS_ORG_MIRROR";
+    pub const NVM_NODEJS_ORG_MIRROR: &str = "NVM_NODEJS_ORG_MIRROR";
+    pub const NMEM_AGENT_ID: &str = "NMEM_AGENT_ID";
+    pub const GIT_AUTHOR_NAME: &str = "GIT_AUTHOR_NAME";
+    pub const GIT_AUTHOR_EMAIL: &str = "GIT_AUTHOR_EMAIL";
+    pub const GIT_COMMITTER_NAME: &str = "GIT_COMMITTER_NAME";
+    pub const GIT_COMMITTER_EMAIL: &str = "GIT_COMMITTER_EMAIL";
+    pub const GIT_CONFIG_GLOBAL: &str = "GIT_CONFIG_GLOBAL";
+    pub const GIT_EXEC_PATH: &str = "GIT_EXEC_PATH";
+    pub const PATH: &str = "PATH";
+    pub const BASH_ENV: &str = "BASH_ENV";
+    pub const ZDOTDIR: &str = "ZDOTDIR";
+    pub const GH_ENTERPRISE_TOKEN: &str = "GH_ENTERPRISE_TOKEN";
+    pub const GITHUB_ENTERPRISE_TOKEN: &str = "GITHUB_ENTERPRISE_TOKEN";
+    pub const LODY_MANAGED_GH_TOKEN_SHA256: &str = "LODY_MANAGED_GH_TOKEN_SHA256";
+    pub const LODY_GITHUB_REPO_FULL_NAME: &str = "LODY_GITHUB_REPO_FULL_NAME";
+    pub const LODY_GIT_LOCAL_CONFIG: &str = "LODY_GIT_LOCAL_CONFIG";
+    pub const LODY_GIT_CRED_BROKER_URL: &str = "LODY_GIT_CRED_BROKER_URL";
+    pub const LODY_GIT_CRED_BROKER_TOKEN: &str = "LODY_GIT_CRED_BROKER_TOKEN";
+    pub const LODY_GIT_CRED_BROKER_STATE_FILE: &str = "LODY_GIT_CRED_BROKER_STATE_FILE";
+    pub const LODY_GIT_CRED_CONTEXT_TOKEN: &str = "LODY_GIT_CRED_CONTEXT_TOKEN";
+    pub const LODY_GIT_CRED_CONTEXT_FILE: &str = "LODY_GIT_CRED_CONTEXT_FILE";
 }
 
 pub const DEFAULT_TONBO_HOLD_SOCKET: &str = "/run/tonbo-hold.sock";
-pub const DEFAULT_TONBO_HOLD_TTL_SECONDS: u64 = 300;
+pub const DEFAULT_TONBO_HOLD_TTL_SECONDS: u64 = 600;
 pub const MIN_TONBO_HOLD_TTL_SECONDS: u64 = 60;
 pub const MAX_TONBO_HOLD_TTL_SECONDS: u64 = 3_600;
-pub const DEFAULT_TONBO_HOLD_IDLE_MS: u64 = 300_000;
+pub const DEFAULT_TONBO_HOLD_IDLE_MS: u64 = 600_000;
 pub const DEFAULT_TONBO_HOLD_RENEW_INTERVAL_MS: u64 = 60_000;
 pub const MIN_TONBO_HOLD_RENEW_INTERVAL_MS: u64 = 15_000;
 pub const DEFAULT_TONBO_HOLD_REQUEST_TIMEOUT_MS: u64 = 5_000;
@@ -277,6 +326,23 @@ pub fn home_dir() -> Option<PathBuf> {
         .map(|v| v.trim().to_string())
         .filter(|v| !v.is_empty())
         .map(PathBuf::from)
+}
+
+pub fn process_env_map() -> BTreeMap<String, String> {
+    std::env::vars().collect()
+}
+
+pub fn shell_path() -> Option<String> {
+    std::env::var(keys::SHELL).ok()
+}
+
+pub fn nodejs_mirror_urls() -> Vec<String> {
+    [keys::NODEJS_ORG_MIRROR, keys::NVM_NODEJS_ORG_MIRROR]
+        .into_iter()
+        .filter_map(|key| std::env::var(key).ok())
+        .map(|v| v.trim().trim_end_matches('/').to_string())
+        .filter(|v| v.starts_with("https://") || v.starts_with("http://"))
+        .collect()
 }
 
 #[derive(Clone, PartialEq, Eq)]
@@ -677,6 +743,14 @@ impl HostEnv {
         })
     }
 
+    /// Whether this process was launched by Electron's desktop bootstrap flow (`LODY_ELECTRON_BOOTSTRAP=1`).
+    #[must_use]
+    pub fn is_electron_bootstrap(&self) -> bool {
+        self.inherited_env
+            .get("LODY_ELECTRON_BOOTSTRAP")
+            .is_some_and(|v| v == "1")
+    }
+
     /// Whether terminal ANSI colors are permitted by `NO_COLOR` and `TERM`.
     #[must_use]
     pub fn terminal_color_allowed(&self) -> bool {
@@ -888,48 +962,6 @@ impl RuntimeTestEnv {
     }
 }
 
-/// Opt-in settings for the connected daemon Meta pressure benchmark.
-pub struct MetaPressureEnv {
-    pub sessions: usize,
-    pub updates: usize,
-    pub daemon_bin: Option<PathBuf>,
-    pub scripted_acp_bin: Option<PathBuf>,
-    pub enforce: bool,
-    pub max_cpu_ms: Option<u64>,
-}
-
-impl MetaPressureEnv {
-    pub fn from_process() -> Self {
-        let number = |key: &str| {
-            std::env::var_os(key).map(|raw| {
-                raw.to_str()
-                    .and_then(|s| s.parse::<u64>().ok())
-                    .unwrap_or_else(|| panic!("invalid {key}"))
-            })
-        };
-        let sessions = number("BENCH_SESSIONS").unwrap_or(4000);
-        let updates = number("BENCH_UPDATES").unwrap_or(12);
-        assert!(
-            (1..=50_000).contains(&sessions),
-            "BENCH_SESSIONS must be in 1..=50000"
-        );
-        assert!(
-            (1..=sessions).contains(&updates),
-            "BENCH_UPDATES must be in 1..=BENCH_SESSIONS"
-        );
-        let enforce = number("BENCH_ENFORCE").unwrap_or(0);
-        assert!(enforce <= 1, "BENCH_ENFORCE must be 0 or 1");
-        Self {
-            sessions: sessions as usize,
-            updates: updates as usize,
-            daemon_bin: std::env::var_os("BENCH_DAEMON_BIN").map(PathBuf::from),
-            scripted_acp_bin: std::env::var_os("BENCH_SCRIPTED_ACP_BIN").map(PathBuf::from),
-            enforce: enforce == 1,
-            max_cpu_ms: number("BENCH_MAX_CPU_MS"),
-        }
-    }
-}
-
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct ConformanceEnv {
     pub single_bin: Option<String>,
@@ -1064,6 +1096,98 @@ pub fn schedules_disabled_from_process() -> bool {
     std::env::var(keys::LODY_SCHEDULES_DISABLED).as_deref() == Ok("1")
 }
 
+/// Returns `true` when `LODY_PLUGIN_SAFE_MODE=1` disables the plugin host.
+pub fn plugin_safe_mode_from_process() -> bool {
+    std::env::var(keys::LODY_PLUGIN_SAFE_MODE).as_deref() == Ok("1")
+}
+
+/// Environment overrides for idle session GC and memory-pressure eviction, matching TS
+/// `loadGCConfig()` defaults in `apps/cli/src/lib/session-gc-manager.ts`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SessionGcEnvConfig {
+    pub enabled: bool,
+    pub idle_timeout_ms: u64,
+    pub sweep_interval_ms: u64,
+    pub native_background_max_idle_ms: u64,
+    pub active_child_process_max_idle_ms: u64,
+    pub memory_threshold_bytes_override: Option<u64>,
+    pub max_evictions_per_call: usize,
+    pub pressure_recheck_attempts: usize,
+    pub pressure_recheck_delay_ms: u64,
+}
+
+impl Default for SessionGcEnvConfig {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            idle_timeout_ms: 20 * 60 * 1_000,
+            sweep_interval_ms: 60 * 1_000,
+            native_background_max_idle_ms: 24 * 60 * 60 * 1_000,
+            active_child_process_max_idle_ms: 2 * 60 * 60 * 1_000,
+            memory_threshold_bytes_override: None,
+            max_evictions_per_call: 3,
+            pressure_recheck_attempts: 2,
+            pressure_recheck_delay_ms: 500,
+        }
+    }
+}
+
+impl SessionGcEnvConfig {
+    pub fn from_process() -> Self {
+        Self::from_lookup(|key| std::env::var(key).ok())
+    }
+
+    pub fn from_lookup<F>(lookup: F) -> Self
+    where
+        F: Fn(&str) -> Option<String>,
+    {
+        let defaults = Self::default();
+        let read_u64 = |key: &str, fallback: u64| -> u64 {
+            lookup(key)
+                .and_then(|raw| raw.trim().parse::<u64>().ok())
+                .unwrap_or(fallback)
+        };
+        let read_usize = |key: &str, fallback: usize| -> usize {
+            lookup(key)
+                .and_then(|raw| raw.trim().parse::<usize>().ok())
+                .unwrap_or(fallback)
+        };
+        Self {
+            enabled: lookup(keys::LODY_SESSION_GC_ENABLED).as_deref() != Some("false"),
+            idle_timeout_ms: read_u64(
+                keys::LODY_SESSION_GC_IDLE_TIMEOUT_MS,
+                defaults.idle_timeout_ms,
+            ),
+            sweep_interval_ms: read_u64(
+                keys::LODY_SESSION_GC_SWEEP_INTERVAL_MS,
+                defaults.sweep_interval_ms,
+            ),
+            native_background_max_idle_ms: read_u64(
+                keys::LODY_SESSION_GC_NATIVE_BACKGROUND_MAX_IDLE_MS,
+                defaults.native_background_max_idle_ms,
+            ),
+            active_child_process_max_idle_ms: read_u64(
+                keys::LODY_SESSION_GC_ACTIVE_CHILD_MAX_IDLE_MS,
+                defaults.active_child_process_max_idle_ms,
+            ),
+            memory_threshold_bytes_override: lookup(keys::LODY_SESSION_GC_MEMORY_THRESHOLD_BYTES)
+                .and_then(|raw| raw.trim().parse::<u64>().ok()),
+            max_evictions_per_call: read_usize(
+                keys::LODY_SESSION_GC_MAX_EVICTIONS_PER_CALL,
+                defaults.max_evictions_per_call,
+            ),
+            pressure_recheck_attempts: read_usize(
+                keys::LODY_SESSION_GC_PRESSURE_RECHECK_ATTEMPTS,
+                defaults.pressure_recheck_attempts,
+            ),
+            pressure_recheck_delay_ms: read_u64(
+                keys::LODY_SESSION_GC_PRESSURE_RECHECK_DELAY_MS,
+                defaults.pressure_recheck_delay_ms,
+            ),
+        }
+    }
+}
+
 /// Isolate a managed checkout from ambient Git auth, URL rewriting and trace sinks.
 pub fn github_checkout_env(repository: &str, header: String) -> BTreeMap<String, String> {
     let mut env = BTreeMap::new();
@@ -1098,6 +1222,156 @@ pub fn github_checkout_env(repository: &str, header: String) -> BTreeMap<String,
     );
     env.insert("GIT_CONFIG_VALUE_0".into(), header);
     env
+}
+
+/// Isolate a GitHub checkout/fork without adding an auth header (e.g., public or local-only fork).
+pub fn github_isolated_env() -> BTreeMap<String, String> {
+    let mut env = github_checkout_env("", String::new());
+    env.remove("GIT_CONFIG_COUNT");
+    env.remove("GIT_CONFIG_KEY_0");
+    env.remove("GIT_CONFIG_VALUE_0");
+    env
+}
+
+const LODY_BROKER_ENV_KEYS: [&str; 5] = [
+    "LODY_GIT_CRED_BROKER_URL",
+    "LODY_GIT_CRED_BROKER_TOKEN",
+    "LODY_GIT_CRED_CONTEXT_TOKEN",
+    "LODY_GIT_CRED_CONTEXT_FILE",
+    "LODY_GIT_CRED_BROKER_STATE_FILE",
+];
+
+/// Appends `(key, value)` pairs as `GIT_CONFIG_KEY_N`/`GIT_CONFIG_VALUE_N` without clobbering
+/// existing `GIT_CONFIG_*` entries in `base_env` (mirrors TS `appendGitConfigEnvOverlay`).
+pub fn append_git_config_env_overlay(
+    base_env: &BTreeMap<String, String>,
+    entries: &[(String, String)],
+) -> BTreeMap<String, String> {
+    if entries.is_empty() {
+        return BTreeMap::new();
+    }
+    let base_index = base_env
+        .get("GIT_CONFIG_COUNT")
+        .and_then(|raw| raw.parse::<usize>().ok())
+        .unwrap_or(0);
+    let mut overlay = BTreeMap::new();
+    for (idx, (key, value)) in entries.iter().enumerate() {
+        overlay.insert(format!("GIT_CONFIG_KEY_{}", base_index + idx), key.clone());
+        overlay.insert(
+            format!("GIT_CONFIG_VALUE_{}", base_index + idx),
+            value.clone(),
+        );
+    }
+    overlay.insert(
+        "GIT_CONFIG_COUNT".to_string(),
+        (base_index + entries.len()).to_string(),
+    );
+    overlay
+}
+
+/// Builds a GitLab checkout environment preserving the daemon's git setup (global config,
+/// credential helpers, proxies, company CAs), dropping Lody broker vars, setting
+/// `GIT_TERMINAL_PROMPT=0`, and appending host-scoped `GIT_CONFIG_*` entries (mirrors TS
+/// `buildGitAuthEnv` for `gitlab-config`).
+pub fn gitlab_checkout_env_from(
+    mut base_env: BTreeMap<String, String>,
+    entries: &[(String, String)],
+) -> BTreeMap<String, String> {
+    for key in LODY_BROKER_ENV_KEYS {
+        base_env.remove(key);
+    }
+    base_env.insert("GIT_TERMINAL_PROMPT".into(), "0".into());
+    let overlay = append_git_config_env_overlay(&base_env, entries);
+    base_env.extend(overlay);
+    base_env
+}
+
+pub fn gitlab_checkout_env(entries: &[(String, String)]) -> BTreeMap<String, String> {
+    gitlab_checkout_env_from(std::env::vars().collect(), entries)
+}
+
+/// Reads an arbitrary environment variable by name, trimming whitespace and returning `None`
+/// when unset or blank. Intended for user-configured `envVar` names on Git host instances.
+pub fn env_var_trimmed(name: &str) -> Option<String> {
+    std::env::var(name)
+        .ok()
+        .map(|value| value.trim().to_owned())
+        .filter(|value| !value.is_empty())
+}
+
+/// Snapshot of Git author/committer and global config location environment variables.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct GitIdentityEnv {
+    pub author_name: Option<String>,
+    pub author_email: Option<String>,
+    pub committer_name: Option<String>,
+    pub committer_email: Option<String>,
+    pub git_config_global: Option<String>,
+    pub xdg_config_home: Option<String>,
+    pub home: Option<String>,
+}
+
+impl GitIdentityEnv {
+    pub fn from_process() -> Self {
+        Self::from_lookup(|k| std::env::var(k).ok())
+    }
+
+    pub fn from_lookup<F: Fn(&str) -> Option<String>>(lookup: F) -> Self {
+        let trim = |k: &str| {
+            lookup(k)
+                .map(|v| v.trim().to_owned())
+                .filter(|v| !v.is_empty())
+        };
+        Self {
+            author_name: trim(keys::GIT_AUTHOR_NAME),
+            author_email: trim(keys::GIT_AUTHOR_EMAIL),
+            committer_name: trim(keys::GIT_COMMITTER_NAME),
+            committer_email: trim(keys::GIT_COMMITTER_EMAIL),
+            git_config_global: lookup(keys::GIT_CONFIG_GLOBAL),
+            xdg_config_home: trim(keys::XDG_CONFIG_HOME),
+            home: trim(keys::HOME).or_else(|| trim(keys::USERPROFILE)),
+        }
+    }
+}
+
+/// Snapshot of host shell environment variables used when preparing managed GitHub shim env.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct GitHubShellEnv {
+    pub path: Option<String>,
+    pub bash_env: Option<String>,
+    pub zdotdir: Option<String>,
+    pub git_config_entries: Vec<(String, String)>,
+}
+
+impl GitHubShellEnv {
+    pub fn from_process() -> Self {
+        let mut git_config_entries = Vec::new();
+        for (k, v) in std::env::vars() {
+            if is_git_config_env_key(&k) {
+                git_config_entries.push((k, v));
+            }
+        }
+        Self {
+            path: std::env::var(keys::PATH).ok(),
+            bash_env: std::env::var(keys::BASH_ENV).ok(),
+            zdotdir: std::env::var(keys::ZDOTDIR).ok(),
+            git_config_entries,
+        }
+    }
+}
+
+/// Returns `true` for `GIT_CONFIG_COUNT`, `GIT_CONFIG_KEY_<n>`, and `GIT_CONFIG_VALUE_<n>`.
+pub fn is_git_config_env_key(key: &str) -> bool {
+    if key == "GIT_CONFIG_COUNT" {
+        return true;
+    }
+    if let Some(rest) = key
+        .strip_prefix("GIT_CONFIG_KEY_")
+        .or_else(|| key.strip_prefix("GIT_CONFIG_VALUE_"))
+    {
+        return !rest.is_empty() && rest.bytes().all(|b| b.is_ascii_digit());
+    }
+    false
 }
 
 #[cfg(test)]
@@ -1321,8 +1595,8 @@ mod tests {
     fn tonbo_hold_env_resolves_socket_clamped_ttl_and_idle_window() {
         let empty = TonboHoldEnv::from_lookup(|_| None);
         assert_eq!(empty.socket_path, PathBuf::from(DEFAULT_TONBO_HOLD_SOCKET));
-        assert_eq!(empty.ttl_seconds, 300);
-        assert_eq!(empty.idle_window_ms, 300_000);
+        assert_eq!(empty.ttl_seconds, 600);
+        assert_eq!(empty.idle_window_ms, 600_000);
 
         let custom = BTreeMap::from([
             (
@@ -1352,7 +1626,7 @@ mod tests {
         ]);
         let parsed_upper = TonboHoldEnv::from_lookup(|k| upper.get(k).cloned());
         assert_eq!(parsed_upper.ttl_seconds, 3600);
-        assert_eq!(parsed_upper.idle_window_ms, 300_000);
+        assert_eq!(parsed_upper.idle_window_ms, 600_000);
 
         let bad = BTreeMap::from([(
             keys::LODY_TONBO_HOLD_TTL_SECONDS.to_string(),
@@ -1360,9 +1634,9 @@ mod tests {
         )]);
         assert_eq!(
             TonboHoldEnv::from_lookup(|k| bad.get(k).cloned()).ttl_seconds,
-            300
+            600
         );
         assert_eq!(resolve_tonbo_hold_renew_interval_ms(60), 20_000);
-        assert_eq!(resolve_tonbo_hold_renew_interval_ms(300), 60_000);
+        assert_eq!(resolve_tonbo_hold_renew_interval_ms(600), 60_000);
     }
 }

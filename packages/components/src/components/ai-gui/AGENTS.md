@@ -30,8 +30,10 @@ Ownership: [README.md](README.md).
   creates only. Adjacent create/chat/settle records share one card listing each
   Session once;
   retain hydration. Keep concrete cards; hide contentless successes and empty batches.
-- The scroll-to-latest control reveals its arrow during live work on hover or keyboard
-  focus through StyleX ancestor selectors; never add presence state for that swap.
+- The scroll-to-latest control (`shared/scroll-to-latest-button.tsx`, shared with Bot IM)
+  keeps the down arrow permanently visible and shows live work via a GPU-composited
+  outer arc on an HTML wrapper (never an animated SVG element), omitting the arc
+  during permission waits, idle states, and exit transitions.
 
 ## Turn Folding And Layout
 
@@ -75,7 +77,7 @@ Ownership: [README.md](README.md).
 - `ConversationColumn` owns the gutter; row shells add no horizontal pad. EVERY
   row shares one rail: prose, process labels/steps, live status and the mobile
   footer sit at `conversation.railInset`; thought prose aligns with its label.
-  Footer bleed is trailing-only (`-mr-[7px]`). See `AssistantTurnAlignment.stories`.
+  Footer bleed is trailing-only (`marginRight: '-7px'`). See `AssistantTurnAlignment.stories`.
 - The trailing row (`trailingContent`: pending sends, continuation notes) is
   full-bleed like the scroller, so each item mounts its own `ConversationColumn`.
   Stream rows never rely on the row shell for width or gutter.
@@ -119,8 +121,7 @@ Ownership: [README.md](README.md).
   never into the `ConversationView` that copy/share/replay read. Extraction
   stays in `chat-failed-error-report.ts`. Invariants, tones, and capacity-retry
   consent: [agent-notices.md](agent-notices.md).
-- Terminal persistence and legacy preview bounds live in
-  `context/terminal-output-lifecycle.md`. Never send full legacy output through
+- Legacy terminal preview bounds live in `terminal-preview.ts`. Never send full legacy output through
   ANSI parsing, search, or React rendering.
 - `assistant-edited-files.tsx` shows four paths before expanding, no per-file
   pills, list on `--background`.
@@ -141,3 +142,4 @@ Ownership: [README.md](README.md).
   same-machine reads are automatic; remote ones need a per-image click. Anonymous
   shares never get this resolver. Release own Blob URLs; drop late reads.
 - Allowlist `lody://today/...` via `parseTodayLink` in `markdownUrlTransform`, rendering clickable chips only when `useTodayLinkNavigator()` is live and `!readonly` (inert `<span>` in read-only shares).
+- Native Markdown selection copy (`markdown-selection-copy.ts`) stays DOM-free on import, installs ref-counted per `ownerDocument` with `@lody/ui/dom-realm` guards after `useConversationTextSelection`'s capture guard, emits `style="font-weight: 700"` on copied headings without `<strong>`, keeps message/code copy buttons raw text, and keeps GitHub chip kinds in `aria-label` via `useGitHubReferenceChip` rather than hidden text nodes.

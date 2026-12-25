@@ -61,6 +61,7 @@ import {
 import type { AcpSessionSelectOption } from '@/components/shared/acp-session-select';
 import type { AgentSelection } from '@/components/shared/agent-selector';
 import { composerSurface as surface } from '@/components/shared/composer-surface';
+import { ComposerFooterTrigger } from '@/components/shared/composer-footer-trigger';
 import {
   CloudMachineSpecBadge,
   CloudMachineStatusIndicator,
@@ -232,14 +233,6 @@ const styles = stylex.create({
     flexDirection: 'column',
     minHeight: 0,
     maxHeight: 'min(20rem, var(--available-height, 20rem))',
-  },
-  /** The permission trigger is always the compact face: its icon alone. */
-  iconOnly: {
-    flexShrink: 0,
-    width: control.small,
-    gap: 0,
-    paddingInline: 0,
-    justifyContent: 'center',
   },
   /**
    * The model shows in full while the face has room, and only truncates once
@@ -509,21 +502,6 @@ function ToggleItem({
     </Menu.Item>
   );
 }
-
-/* Shared trigger chrome for both footer buttons: the composer's ghost trigger.
-   Its compact (label-hidden) face is a 28px square so plus / model / mode share
-   the same hit box and gap. */
-const triggerClassName = (state: { open: boolean }) =>
-  stylex.props(surface.trigger, surface.triggerCompact, state.open && surface.triggerOpen)
-    .className ?? '';
-
-const iconOnlyTriggerClassName = (state: { open: boolean }) =>
-  stylex.props(
-    surface.trigger,
-    surface.triggerCompact,
-    styles.iconOnly,
-    state.open && surface.triggerOpen
-  ).className ?? '';
 
 export type DesktopMachineMenuOption = {
   value: MachineId;
@@ -1175,18 +1153,18 @@ export function DesktopRunConfigMenu({
           <Tooltip.Trigger
             delay={300}
             render={
-              <button
-                type="button"
+              <ComposerFooterTrigger
+                compact
+                inert
                 aria-label={runConfigButtonAriaLabel}
                 aria-disabled
                 data-testid="run-config-trigger"
                 data-run-config-trigger=""
                 data-agent-config-id={selectedAgentConfig?.id}
                 data-machine-id={selectedAgentConfig?.machineId}
-                {...stylex.props(surface.trigger, surface.triggerCompact, surface.triggerInert)}
               >
                 {triggerFace}
-              </button>
+              </ComposerFooterTrigger>
             }
           />
           <Tooltip.Content side="top">{disabledReason}</Tooltip.Content>
@@ -1198,8 +1176,7 @@ export function DesktopRunConfigMenu({
           data-run-config-trigger=""
           data-agent-config-id={selectedAgentConfig?.id}
           data-machine-id={selectedAgentConfig?.machineId}
-          className={triggerClassName}
-          render={<button type="button" />}
+          render={<ComposerFooterTrigger compact />}
         >
           {triggerFace}
         </Menu.Trigger>
@@ -1362,7 +1339,8 @@ export function DesktopRunConfigMenu({
                         icon={
                           <RefreshGlyph
                             spinning={agentRefresh.refreshing}
-                            xstyle={surface.glyph14}
+                            strokeWidth={1.5}
+                            xstyle={surface.glyph16}
                           />
                         }
                         endContent={
@@ -1545,7 +1523,7 @@ export function DesktopRunConfigMenu({
               icon={
                 <ListChecks
                   {...stylex.props(surface.glyph16)}
-                  strokeWidth={1.8}
+                  strokeWidth={1.5}
                   aria-hidden="true"
                 />
               }
@@ -1564,7 +1542,7 @@ export function DesktopRunConfigMenu({
           ) : null}
           {fastSelector ? (
             <ToggleItem
-              icon={<Zap {...stylex.props(surface.glyph16)} strokeWidth={1.8} aria-hidden="true" />}
+              icon={<Zap {...stylex.props(surface.glyph16)} strokeWidth={1.5} aria-hidden="true" />}
               label={fastRowLabel}
               checked={fastOn}
               onToggle={() =>
@@ -1589,7 +1567,7 @@ export function DesktopRunConfigMenu({
                 icon={
                   <Sparkles
                     {...stylex.props(surface.glyph16)}
-                    strokeWidth={1.8}
+                    strokeWidth={1.5}
                     aria-hidden="true"
                   />
                 }
@@ -1679,7 +1657,7 @@ function permissionModeIcon(modeId: string | null): ReactNode {
   if (face.kind !== 'hidden' && face.tone === 'warning') {
     return (
       <ShieldAlert
-        {...stylex.props(surface.glyph14, surface.faceWarning)}
+        {...stylex.props(surface.glyph16, surface.faceWarning)}
         strokeWidth={1.5}
         aria-hidden="true"
       />
@@ -1755,10 +1733,9 @@ export function DesktopPermissionModeButton({
         disabled={disabled}
         aria-label={ariaLabel}
         title={ariaLabel}
-        className={iconOnlyTriggerClassName}
-        render={<button type="button" />}
+        render={<ComposerFooterTrigger icon />}
       >
-        <span {...stylex.props(surface.glyph)}>{permissionModeIcon(value ?? null)}</span>
+        {permissionModeIcon(value ?? null)}
       </Menu.Trigger>
       <Menu.Content
         align="start"
@@ -1780,11 +1757,25 @@ export function DesktopPermissionModeButton({
             <>
               <Menu.Separator />
               {permissionDefault.value(source) === value ? (
-                <Menu.Item icon={PinOff} onClick={() => permissionDefault.onChange(source, null)}>
+                <Menu.Item
+                  icon={
+                    <PinOff
+                      {...stylex.props(surface.glyph16)}
+                      strokeWidth={1.5}
+                      aria-hidden="true"
+                    />
+                  }
+                  onClick={() => permissionDefault.onChange(source, null)}
+                >
                   {t('chat.runConfig.permissionDefaultClear', 'Stop using as default')}
                 </Menu.Item>
               ) : (
-                <Menu.Item icon={Pin} onClick={() => permissionDefault.onChange(source, value)}>
+                <Menu.Item
+                  icon={
+                    <Pin {...stylex.props(surface.glyph16)} strokeWidth={1.5} aria-hidden="true" />
+                  }
+                  onClick={() => permissionDefault.onChange(source, value)}
+                >
                   {t('chat.runConfig.permissionDefaultSet', 'Use for new conversations')}
                 </Menu.Item>
               )}

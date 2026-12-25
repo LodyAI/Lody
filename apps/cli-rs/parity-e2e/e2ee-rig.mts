@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict';
-import { createCipheriv, createDecipheriv, createHash, randomBytes } from 'node:crypto';
+import { createCipheriv, createDecipheriv, createHash, randomBytes, randomUUID } from 'node:crypto';
 import { existsSync, mkdirSync } from 'node:fs';
 import http from 'node:http';
 import { join } from 'node:path';
@@ -39,6 +39,7 @@ import {
   E2EE_INTENT_KIND,
   canonicalIntentJson,
   encodeE2eeIntentRecord,
+  turnExecutionDigest,
 } from '../../../packages/shared/src/e2ee-execution-intent.ts';
 import {
   decodeE2eeRpcResponseBody,
@@ -618,49 +619,53 @@ async function setupMachineProjectAndScriptedAcp(input: {
   const localProjectId = projRes.data?.result?.localProjectId as string;
   assert.ok(localProjectId, `missing localProjectId: ${projRes.raw}`);
 
-  const dpSetup = new DataPlaneTestClient(run.dataPlaneSocketPath, run.token);
-  await dpSetup.connect();
+  // The shared catalog is a projection. The daemon launches encrypted Agents
+  // from its private machine store, which the save RPC updates alongside it.
+  const saved = await udsRequest(run, '/machine-rpc', {
+    body: {
+      workspaceId: rig.workspaceId,
+      machineId,
+      method: 'machine/agent-config',
+      params: {
+        action: 'save',
+        operationId: randomUUID(),
+        expectedRevision: null,
+        config: {
+          id: cfgId,
+          machineId,
+          cliType: 'custom',
+          agentType: 'scripted-acp',
+          name: 'Scripted ACP E2EE',
+          description: 'Real scripted ACP binary',
+          env: {},
+          customAcp: { command: rig.acpBin, args: [] },
+        },
+      },
+    },
+  });
+  assert.equal(saved.status, 200, 'machine/agent-config request failed');
+  assert.ok(saved.data?.ok && saved.data.result?.outcome?.ok, 'scripted Agent save failed');
+
+  const reader = new DataPlaneTestClient(run.dataPlaneSocketPath, run.token);
+  await reader.connect();
   try {
     const mfRoom = {
       scope: 'flock-doc' as const,
       flockDocId: `${rig.workspaceId}:mf:${machineId}`,
     };
-    const peer = `setup-${rig.rng.hex(4)}`;
-    await dpSetup.join(rig.workspaceId, peer, mfRoom);
-    const flock = new Flock(peer);
-    flock.set(['agentConfig', cfgId], {
-      id: cfgId,
-      machineId,
-      cliType: 'custom',
-      agentType: 'scripted-acp',
-      name: 'Scripted ACP E2EE',
-      description: 'Real scripted ACP binary',
-      env: {},
-      customAcp: { command: rig.acpBin, args: [] },
-    });
-    dpSetup.sendUpdate(rig.workspaceId, peer, mfRoom, {
-      kind: 'flock-json',
-      bundle: flock.exportJson(),
-    });
-    const reader = new DataPlaneTestClient(run.dataPlaneSocketPath, run.token);
-    await reader.connect();
-    try {
-      await waitFor(
-        async () => {
-          const snap = await reader.join(rig.workspaceId, `cfg-read-${rig.rng.hex(3)}`, mfRoom);
-          const catalog = new Flock('cfg-reader');
-          if (snap.payload?.bundle) catalog.importJson(snap.payload.bundle);
-          return catalog.get(['agentConfig', cfgId])?.id === cfgId ? true : null;
-        },
-        10_000,
-        100,
-        `agentConfig ${cfgId} visible in mfRoom`
-      );
-    } finally {
-      await reader.close();
-    }
+    await waitFor(
+      async () => {
+        const snap = await reader.join(rig.workspaceId, `cfg-read-${rig.rng.hex(3)}`, mfRoom);
+        const catalog = new Flock('cfg-reader');
+        if (snap.payload?.bundle) catalog.importJson(snap.payload.bundle);
+        return catalog.get(['agentConfig', cfgId])?.id === cfgId ? true : null;
+      },
+      10_000,
+      100,
+      `agentConfig ${cfgId} visible in mfRoom`
+    );
   } finally {
-    await dpSetup.close();
+    await reader.close();
   }
 
   return { repoDir, localProjectId, cfgId };
@@ -818,6 +823,51 @@ export async function waitForDaemonUnlocked(
   }
 }
 
+/** Signs an execution intent as the owner's device. */
+async function signMemberInput(
+  rig: any,
+  subject: { machineId: string; scope: string; messageId: string; contentDigest: Uint8Array }
+): Promise<string> {
+  const { machineId: targetMachineId, ...rest } = subject;
+  const ledgerPosition = rig.records.length - 1;
+  const ledgerHead = hashRecordBytes(rig.records.at(-1)!);
+  const kind = E2EE_INTENT_KIND.memberInput;
+  const signature = await Effect.runPromise(
+    signExecutionIntent({
+      ...rest,
+      kind,
+      genesis: rig.genesis,
+      workspaceId: rig.workspaceId,
+      targetMachineId,
+      ledgerPosition,
+      ledgerHead,
+      signer: rig.owner.ledgerSigner,
+    })
+  );
+  return encodeE2eeIntentRecord({
+    kind,
+    signerDeviceId: rig.owner.deviceId,
+    ledgerPosition,
+    ledgerHead: ledgerHead.toBytes(),
+    signature,
+  });
+}
+
+/** The `e2eeIntent` of a message the owner writes to a session. */
+export async function signUserTurn(
+  rig: any,
+  turn: { machineId: string; sessionId: string; turnId: string; inputConfig: unknown }
+): Promise<string> {
+  const digest = turnExecutionDigest({ inputConfig: turn.inputConfig });
+  assert.ok(digest, 'the message has no executable input');
+  return signMemberInput(rig, {
+    machineId: turn.machineId,
+    scope: turn.sessionId,
+    messageId: turn.turnId,
+    contentDigest: unhex(digest),
+  });
+}
+
 export async function sendEncryptedRpc(
   rig: any,
   deps: JourneyDeps,
@@ -850,7 +900,6 @@ export async function sendEncryptedRpc(
   const reqIdHex = reqIdBytes.toString('hex');
   let wireParams: Record<string, unknown> = params;
   if (options?.signIntent) {
-    const headHash = hashRecordBytes(rig.records.at(-1)!);
     const scope =
       options.scope ??
       (typeof params.sessionId === 'string' && params.sessionId.length > 0
@@ -859,26 +908,11 @@ export async function sendEncryptedRpc(
     const contentDigest = createHash('sha256')
       .update(canonicalIntentJson({ v: 1, method, params }))
       .digest();
-    const signature = await Effect.runPromise(
-      signExecutionIntent({
-        kind: E2EE_INTENT_KIND.memberInput,
-        genesis: rig.genesis,
-        workspaceId: rig.workspaceId,
-        targetMachineId: machineId,
-        scope,
-        messageId: reqIdHex,
-        contentDigest,
-        ledgerPosition: rig.records.length - 1,
-        ledgerHead: headHash,
-        signer: rig.owner.ledgerSigner,
-      })
-    );
-    const e2eeIntent = encodeE2eeIntentRecord({
-      kind: E2EE_INTENT_KIND.memberInput,
-      signerDeviceId: rig.owner.deviceId,
-      ledgerPosition: rig.records.length - 1,
-      ledgerHead: headHash.toBytes(),
-      signature,
+    const e2eeIntent = await signMemberInput(rig, {
+      machineId,
+      scope,
+      messageId: reqIdHex,
+      contentDigest,
     });
     wireParams = { ...params, e2eeIntent };
   }

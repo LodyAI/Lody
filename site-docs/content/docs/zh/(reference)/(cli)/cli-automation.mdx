@@ -1,0 +1,196 @@
+---
+title: CLI：Agent、MCP、Today 与自动化
+description: 查阅 lody agent-config、dsh、agent-role、mcp、today、schedule、automation 与 operation 命令参考。
+---
+
+# CLI：Agent、MCP、Today 与自动化
+
+本页汇总 AI Providers、DeepSeek Harness 插件、Agent 角色、MCP 服务器、Today 每日大纲、定时任务、条件自动化与编排操作的 CLI 命令。安装与 Daemon 模式请见 [CLI 命令参考](/zh/docs/cli)。
+
+## lody agent-config
+
+在终端管理归属于各台机器的 [AI Providers](/zh/docs/ai-providers)。`create`、`update` 与 `delete` 仅限机器所有者在目标机器在线时操作；已保存的环境变量值均为只写，不会回显。
+
+| 子命令 | 用途 |
+| --- | --- |
+| `lody agent-config list` | 列出工作区中的配置（`--machine`、`--query`、`--limit`、`--cursor`、`--all-pages`、`--json`） |
+| `lody agent-config get <id>` | 获取单个配置的安全摘要与能力元数据 |
+| `lody agent-config show [idOrName]` | 展示配置字段与已设置的环境变量键名（支持 `LODY_AGENT_CONFIG_ID`） |
+| `lody agent-config create` | 创建内置或 ACP Registry Provider 配置 |
+| `lody agent-config update <idOrName>` | 更新名称、描述、默认提示词或增删环境变量 |
+| `lody agent-config delete <idOrName>` | 按 ID 或唯一名称删除配置 |
+| `lody agent-config refresh-capabilities <idOrName>` | 在**当前机器**上刷新模型、模式与配置项缓存 |
+| `lody agent-config import-magpie` | 导入本机 [Magpie](/zh/docs/magpie) 网关端点 |
+
+### `agent-config create` 的内置类型与 Registry 推断
+
+`--agent-type <type>` 会将 **9 个内置类型标识**自动识别为内置运行时：`claude`、`codex`、`antigravity`、`grok`、`pi`、`deepseek`、`bub`、`dimcode`、`minimax`。其余所有标识（包括为向后兼容保留的 `kimi` 与 `devin`）会按 ACP Registry 路径解析。
+
+```bash
+lody agent-config create \
+  --workspace my-team \
+  --agent-type codex \
+  --name "Codex CI" \
+  --env OPENAI_API_KEY=... \
+  --prompt "结束前务必运行单元测试"
+
+lody agent-config update "Codex CI" --unset-env OLD_KEY --prompt ""
+lody agent-config refresh-capabilities "Codex CI" --workspace my-team
+```
+
+## lody dsh
+
+在本机某个 DeepSeek Harness Provider 的 Lody 托管配置中运行原生 `dsh plugin` 子命令：
+
+```bash
+lody dsh plugin add <package> --agent-config <configId>
+lody dsh plugin remove <package> --agent-config <configId>
+```
+
+- 在交互式终端中省略 `--agent-config` 时，会提示从本机 DSH Provider 中选择。
+- **不要**手动传入 `--profile` 或 `-p`；Lody 会自动绑定对应 Provider 的专属 Profile。
+
+## lody agent-role
+
+查询工作区 [Agent 角色](/zh/docs/agent-roles)，或向活跃会话（`--session <id>` 或 `LODY_SESSION_ID`）发起创建/更新提议——提议会在对话中以审阅卡片展示，点击 **保存（Save）** 后生效。
+
+| 子命令 | 用途 |
+| --- | --- |
+| `lody agent-role list` | 列出工作区角色（`--query`、`--limit`、`--cursor`、`--all-pages`、`--json`） |
+| `lody agent-role get <roleId>` | 查看角色完整详情（包含 `promptPrefix`） |
+| `lody agent-role create` | 提议新建私有角色（`--name`、`--machine-id`、`--agent-config-id`、可选 `--description`、`--prompt-prefix` 或 `--file role.json`） |
+| `lody agent-role update <roleId>` | 提议更新 `--name`、`--description` 或 `--prompt-prefix`（传 `""` 清空；或用 `--file patch.json`） |
+
+```bash
+lody agent-role list --workspace my-team --all-pages --json
+lody agent-role create --session SESSION_ID \
+  --name "Reviewer" --description "审查 PR 中的 P0/P1 问题" \
+  --prompt-prefix "$(cat reviewer.md)" \
+  --machine-id MACHINE_ID --agent-config-id CONFIG_ID
+lody agent-role update ROLE_ID --session SESSION_ID --file patch.json --request-id req-1
+```
+
+重试时请复用相同的 `--request-id <id>` 与相同输入。JSON 文件使用 camelCase 字段（`name`、`machineId`、`agentConfigId`、`description`、`promptPrefix`），不可与命令行字段参数混用。
+
+## lody mcp
+
+管理工作区 [MCP 服务器](/zh/docs/mcp) 并在无头服务器上完成 OAuth 或 Token 授权（自定义服务器**仅支持 `stdio` 与 Streamable HTTP**）：
+
+| 子命令 | 用途 |
+| --- | --- |
+| `lody mcp list` | 列出工作区已配置的 MCP 服务器（`--workspace`、`--offline`、`--json`） |
+| `lody mcp catalog` | 列出全部 15 个官方一键集成及其添加状态 |
+| `lody mcp add` | 添加官方（`--official <id>`）或自定义（`--command`/`--arg`/`--env`/`--env-passthrough` 或 `--url`/`--bearer-token`/`--header`）服务器；支持 `--default` / `--no-default` |
+| `lody mcp set <idOrName>` | 更新名称、描述、连接信息或默认勾选状态 |
+| `lody mcp remove <idOrName>` | 删除工作区 MCP 服务器 |
+| `lody mcp auth status` | 查看当前机器上各服务器的授权状态 |
+| `lody mcp auth login <server>` | 在本机发起 OAuth 登录（`--open` 打开本地浏览器；支持粘贴远程浏览器跳转后的 `http://127.0.0.1/...` 回调地址） |
+| `lody mcp auth token <server>` | 从标准输入将 Token 写入本机凭据库（`--header <名>` 或 `--env <变量名>`） |
+| `lody mcp auth logout <server>` | 删除本机为该服务器保存的凭据 |
+
+```bash
+lody mcp catalog
+lody mcp add --official linear --default
+lody mcp auth login linear
+lody mcp auth token github
+lody mcp auth status
+```
+
+## lody today
+
+读取、搜索、编辑与导出每日 [Today](/zh/docs/today-notes) 大纲笔记。节点引用同时支持规范链接 `lody://today/<userId>/<YYYY-MM-DD>?workspace=<id>&focus=<treeId>`、云端网页链接以及同页内的 `TreeID`，且当节点被移动到其他日期时会自动追踪新地址。
+
+| 子命令 | 用途 |
+| --- | --- |
+| `lody today [date]` | 读取指定日期页面（`today`、`yesterday` 或 `YYYY-MM-DD`） |
+| `lody today list` | 列出日期范围内的 Today 页面 |
+| `lody today search` | 按文本、待办状态或提及搜索节点 |
+| `lody today add` | 追加或插入节点（`--todo`、`--outline`、`--kind code --lang <语言>`、`--markdown`） |
+| `lody today edit <ref>` | 替换文本、代码块或整张 GFM 表格（`--expect-text`、`--kind text\|code`） |
+| `lody today cell <ref> <row> <col> <text>` | 修改单个表格单元格（第 0 行为表头；并发编辑不同单元格自动合并） |
+| `lody today todo <ref> [--done\|--open\|--clear]` | 设置或清除待办状态 |
+| `lody today move` | 在同页内调整顺序或父子层级 |
+| `lody today rm` | 删除节点（`--recursive` 连同子树一起删除） |
+| `lody today image <upload\|edit\|remove\|get>` | 为节点上传图片（本地文件或公开 `http(s)` 地址，上限 10 MB）、修改 `--alt` / `--display-width`、移除或下载原图 |
+| `lody today export` | 将 Today 页面导出为 Markdown 或 JSON |
+| `lody today open` | 在 Lody 桌面端中打开 Today 页面或定位到指定节点 |
+
+```bash
+lody today
+lody today add --todo "核对发版清单"
+lody today add --kind code --lang ts "const ok = true;"
+lody today image upload <ref> ./screenshot.png --alt "延迟曲线"
+lody today cell <ref> 1 2 "已上线"
+lody today search --todo open --json
+lody today export --from 2026-12-01 --to 2026-12-07 -o ./notes
+```
+
+## lody schedule
+
+管理由目标机器后台 Daemon 负责触发执行的[定时任务](/zh/docs/scheduled-tasks)：
+
+| 子命令 | 用途 |
+| --- | --- |
+| `lody schedule list` | 列出定时任务（`--query`、`--limit`、`--offset`、`--json`） |
+| `lody schedule show <schedule-id>` | 查看单个定时任务的触发器、目标与策略 |
+| `lody schedule create --file <draft.json>` | 创建定时任务（可用 `--every 90m\|5h`、`--time-zone <IANA>`、`--mcp-server-ids <json>`、`--request-id` 覆盖） |
+| `lody schedule edit <schedule-id> --file <draft.json>` | 修改已有定时任务 |
+| `lody schedule pause <schedule-id>` | 暂停定时任务 |
+| `lody schedule resume <schedule-id>` | 恢复已暂停的定时任务 |
+| `lody schedule run <schedule-id>` | 立即手动触发一次 |
+| `lody schedule delete <schedule-id>` | 删除定时任务 |
+
+```bash
+lody schedule list --workspace my-team --json
+lody schedule create --workspace my-team --file daily-triage.json --every 6h --time-zone Asia/Shanghai
+lody schedule run <schedule-id> --workspace my-team
+```
+
+## lody automation
+
+注册 JavaScript 条件等待或由 Lody 托管运行长耗时命令，达成条件或命令退出后自动唤醒原会话继续推进（详见 [自动化](/zh/docs/automations)）：
+
+| 子命令 | 用途 |
+| --- | --- |
+| `lody automation register --file <check.js>` | 轮询 JS 条件函数（`--key <槽位>`、`--reason`、`--interval <毫秒>`、`--expires-at <ISO\|时间戳>`） |
+| `lody automation run <cmd> [args...]` | 无 Shell 直接托管运行长命令，退出后唤醒会话（`--cwd`、可重复 `--env KEY=VALUE`、`--reason`） |
+| `lody automation list` | 列出会话当前的自动化等待与托管任务（`--session` 或 `LODY_SESSION_ID`） |
+| `lody automation show <id>` | 查看单条自动化任务详情 |
+| `lody automation cancel <id>` | 取消尚未完成的等待或任务 |
+| `lody automation activities` | 分页查看自动化活动日志（`--limit`、`--before <cursor>`） |
+| `lody automation settings` | 查看当前会话的自动化功能开关 |
+| `lody automation configure --file <settings.json>` | 应用会话自动化配置（例如 Auto Delivery 参数） |
+
+```bash
+lody automation register --session SESSION_ID --file wait-for-ci.js --key ci --interval 30000 --reason "等待 PR 检查完成"
+lody automation run --session SESSION_ID --reason "运行完整端到端测试" -- pnpm test:e2e
+lody automation list --session SESSION_ID --json
+```
+
+## lody operation
+
+查看记录在**本机**上的跨会话编排操作（仅按发起会话与当前登录用户查询本机存储，不聚合其他机器的记录）：
+
+```bash
+lody operation list --workspace my-team --session SESSION_ID --state active --json
+lody operation list --workspace my-team --session SESSION_ID --state finished --limit 20
+```
+
+参数：`--workspace`、`--session`（默认取 `LODY_SESSION_ID`）、`--state <active|finished>`、`--limit`（1–100）、`--cursor`、`--json`。
+
+## 下一步
+
+<Cards>
+  <Card href="/zh/docs/cli" title="CLI 命令参考">
+    返回查看安装、Daemon 模式、升级卸载、工作区与 28 个命令总览。
+  </Card>
+  <Card href="/zh/docs/cli-sessions" title="CLI：会话、项目与 Git">
+    查阅 `session`、`project`、`machine`、`github`、`git-host` 与 `git-identity`。
+  </Card>
+  <Card href="/zh/docs/mcp" title="MCP 服务器">
+    浏览全部 15 个官方一键 MCP 集成与跨机 OAuth 授权。
+  </Card>
+  <Card href="/zh/docs/automations" title="自动化">
+    了解条件等待、托管命令与 Auto Delivery 自动交付的实际用法。
+  </Card>
+</Cards>

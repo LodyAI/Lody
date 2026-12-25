@@ -2,10 +2,14 @@
 
 mod catalog;
 mod collab;
+mod guide_steer;
 pub(crate) mod roost_access;
+mod roost_mq;
 pub(crate) mod roost_ops;
+mod roost_steer;
 pub(crate) mod roost_upload_confirm;
 pub(crate) mod roost_write;
+mod send_replay;
 mod session;
 mod session_preview;
 mod settings;
@@ -119,8 +123,22 @@ pub(crate) async fn handle_runtime_call(
         "setCollaborationStopped" => {
             session::handle_set_collaboration_stopped(runtime, effective_workspace, params).await
         }
-        "forkSession" => session::handle_fork_session(runtime, effective_workspace, params).await,
-        "editSession" => session::handle_edit_session(runtime, effective_workspace, params).await,
+        "forkSession" => {
+            Box::pin(session::handle_fork_session(
+                runtime,
+                effective_workspace,
+                params,
+            ))
+            .await
+        }
+        "editSession" => {
+            Box::pin(session::handle_edit_session(
+                runtime,
+                effective_workspace,
+                params,
+            ))
+            .await
+        }
         "generateSessionTitle" => {
             session::handle_generate_session_title(runtime, effective_workspace, params).await
         }
@@ -137,21 +155,64 @@ pub(crate) async fn handle_runtime_call(
         "checkTurnQuota" => {
             turns::handle_check_turn_quota(runtime, effective_workspace, params).await
         }
-        "sendTurn" => turns::handle_send_turn(runtime, effective_workspace, params).await,
+        "sendTurn" => {
+            Box::pin(turns::handle_send_turn(
+                runtime,
+                effective_workspace,
+                params,
+            ))
+            .await
+        }
         "manageMessageQueue" => {
-            turns::handle_manage_message_queue(runtime, effective_workspace, params).await
+            Box::pin(turns::handle_manage_message_queue(
+                runtime,
+                effective_workspace,
+                params,
+            ))
+            .await
         }
         "retryPendingInput" => {
-            turns::handle_retry_pending_input(runtime, effective_workspace, params).await
+            Box::pin(turns::handle_retry_pending_input(
+                runtime,
+                effective_workspace,
+                params,
+            ))
+            .await
         }
         "forgetPendingInput" => {
             turns::handle_forget_pending_input(runtime, effective_workspace, params).await
         }
-        "createSession" => turns::handle_create_session(runtime, effective_workspace, params).await,
-        "createTab" => turns::handle_create_tab(runtime, effective_workspace, params).await,
-        "controlTurn" => turns::handle_control_turn(runtime, effective_workspace, params).await,
+        "createSession" => {
+            Box::pin(turns::handle_create_session(
+                runtime,
+                effective_workspace,
+                params,
+            ))
+            .await
+        }
+        "createTab" => {
+            Box::pin(turns::handle_create_tab(
+                runtime,
+                effective_workspace,
+                params,
+            ))
+            .await
+        }
+        "controlTurn" => {
+            Box::pin(turns::handle_control_turn(
+                runtime,
+                effective_workspace,
+                params,
+            ))
+            .await
+        }
         "respondPermission" => {
-            turns::handle_respond_permission(runtime, effective_workspace, params).await
+            Box::pin(turns::handle_respond_permission(
+                runtime,
+                effective_workspace,
+                params,
+            ))
+            .await
         }
         // Collab, Discovery & Remote Code Collab Files (S5)
         "parentConversationCandidates" => {
@@ -204,10 +265,20 @@ pub(crate) async fn handle_runtime_call(
             settings::handle_schedule_command(runtime, effective_workspace, params).await
         }
         "inspectProposal" => {
-            session::handle_inspect_proposal(runtime, effective_workspace, params).await
+            Box::pin(session::handle_inspect_proposal(
+                runtime,
+                effective_workspace,
+                params,
+            ))
+            .await
         }
         "decideProposal" => {
-            session::handle_decide_proposal(runtime, effective_workspace, params).await
+            Box::pin(session::handle_decide_proposal(
+                runtime,
+                effective_workspace,
+                params,
+            ))
+            .await
         }
         "machineSettings" => {
             settings::handle_machine_settings(runtime, effective_workspace, params).await
@@ -511,18 +582,26 @@ pub(crate) async fn read_machine_acp_capability(
     cached_rows.and_then(|rows| find_in_rows(rows))
 }
 
-pub(crate) fn derive_owner_hex_from_seed(seed_b64: &str) -> PortResult<String> {
-    let bytes = STANDARD.decode(seed_b64.trim()).map_err(|err| {
-        PortError::new(PortErrorKind::InvalidInput, format!("invalid_seed: {err}"))
-    })?;
-    let seed: [u8; 32] = bytes.try_into().map_err(|_| {
+/// The Roost owner that wire v1 derived from an Ed25519 writer seed.
+pub(crate) fn legacy_roost_owner(seed: &[u8; 32]) -> [u8; 32] {
+    SigningKey::from_bytes(seed).verifying_key().to_bytes()
+}
+
+/// Validates a base64 Roost owner ID and returns it as lowercase hex.
+pub(crate) fn roost_owner_hex(owner_b64: &str) -> PortResult<String> {
+    let owner = STANDARD.decode(owner_b64.trim()).map_err(|err| {
         PortError::new(
             PortErrorKind::InvalidInput,
-            "invalid_seed: expected 32-byte Ed25519 seed",
+            format!("invalid_roost_owner: {err}"),
         )
     })?;
-    let signing = SigningKey::from_bytes(&seed);
-    Ok(hex::encode(signing.verifying_key().to_bytes()))
+    if owner.len() != 32 {
+        return Err(PortError::new(
+            PortErrorKind::InvalidInput,
+            "invalid_roost_owner: expected 32 bytes",
+        ));
+    }
+    Ok(hex::encode(owner))
 }
 
 pub(crate) async fn best_effort_feature_rpc(

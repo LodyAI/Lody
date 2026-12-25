@@ -2,7 +2,7 @@ import { execFileSync } from 'node:child_process'
 import { randomUUID } from 'node:crypto'
 import { channel } from 'node:diagnostics_channel'
 import { copyFile, mkdir, readdir, readFile } from 'node:fs/promises'
-import { request, type IncomingMessage, type ServerResponse } from 'node:http'
+import type { IncomingMessage, ServerResponse } from 'node:http'
 import { createRequire } from 'node:module'
 import { dirname, join, resolve } from 'node:path'
 import type { ElectronApplication, Page } from '../../../e2e/node_modules/@playwright/test'
@@ -64,7 +64,6 @@ export async function closeDesktopApp(app: ElectronApplication, quitTimeoutMs = 
 
 export async function createDesktop(appServer?: {
   binary: string
-  modules: 'step2' | 'step3'
   attach?: () => Promise<{ endpoint: string; uiToken: string }>
 }) {
   const { startMobileSelfhostServer } =
@@ -150,10 +149,13 @@ export async function createDesktop(appServer?: {
     }
   const daemonPids = new Set<number>()
   let daemonPid: number | undefined
-  function invoke<T = unknown>(channel: string, ...args: unknown[]): Promise<T> {
+  async function invoke<T = unknown>(channel: string, ...args: unknown[]): Promise<T> {
+    const target =
+      appServer && /^(e2ee|nativeWorkspaceMeta)\./.test(channel) ? '__LODY_E2E_BRIDGE__' : 'ipc'
+    await page.waitForFunction((target) => !!Reflect.get(window, target), target)
     return page.evaluate(
-      ({ channel, args }) => Reflect.get(window, 'ipc').invoke(channel, ...args),
-      { channel, args }
+      ({ target, channel, args }) => Reflect.get(window, target).invoke(channel, ...args),
+      { target, channel, args }
     ) as Promise<T>
   }
   const doctor = async () =>
@@ -166,15 +168,25 @@ export async function createDesktop(appServer?: {
         AbortSignal.timeout(5000)
       )
     )
+  async function agentUnlocked(workspaceId: string) {
+    type E2ee = { workspaces?: unknown[] }
+    const e2ee = async (): Promise<E2ee | undefined> =>
+      appServer
+        ? (await invoke<{ runtime?: { e2ee?: E2ee } }>('cli.getState')).runtime?.e2ee
+        : (await doctor()).e2ee
+    await expect
+      .poll(async () => (await e2ee())?.workspaces ?? [], { timeout: 25000 })
+      .toContainEqual(expect.objectContaining({ workspaceId, state: 'unlocked' }))
+  }
   async function launch() {
     const attachment = await appServer?.attach?.()
     env = box.env({
       ...(await allocateE2eeHostEndpoint()),
       ...(appServer && {
         LODY_DESKTOP_APP_SERVER: '1',
-        LODY_DESKTOP_APP_SERVER_MODULES: appServer.modules,
         LODY_APP_SERVER_BIN: appServer.binary
       }),
+      ...(!appServer && { LODY_NATIVE_WORKSPACE_META: '1', LODY_NATIVE_E2EE: '1' }),
       ...(attachment && {
         LODY_APP_SERVER_ENDPOINT: attachment.endpoint,
         LODY_APP_SERVER_UI_TOKEN: attachment.uiToken
@@ -182,8 +194,6 @@ export async function createDesktop(appServer?: {
       LODY_E2E_SELFHOST_URL: url,
       LODY_CLI_RUNTIME: 'rust-strict',
       LODY_RUST_CLI_BIN: binary,
-      LODY_NATIVE_WORKSPACE_META: '1',
-      LODY_NATIVE_E2EE: '1',
       LODY_E2EE_DEV_CUSTODY: '1',
       LODY_ELECTRON_PLAINTEXT_AUTH_STORAGE: '1',
       LODY_ELECTRON_USER_DATA_DIR: profile,
@@ -258,7 +268,12 @@ export async function createDesktop(appServer?: {
       .toMatchObject({
         phase: 'running',
         runtimeOwnership: 'owned',
-        runtime: { supervisor: { pid: app!.process().pid, launchMode: 'electron' } }
+        runtime: {
+          supervisor: {
+            ...(!appServer && { pid: app!.process().pid }),
+            launchMode: 'electron'
+          }
+        }
       })
     daemonPid = (await readDaemonInfo(box.dataDir)).pid
     daemonPids.add(daemonPid)
@@ -303,15 +318,27 @@ export async function createDesktop(appServer?: {
     expect.soft(pageErrors).toEqual([])
     expect.soft(reactErrors).toEqual([])
   }
-  async function setup() {
-    seedCliAccount(box.dataDir, {
-      userId,
-      email,
-      machineId: server.readyInfo.machineId,
-      cliToken: server.cliToken
-    })
+  /** Settings are read when the page starts, so this must run before a reload. */
+  async function presetPage({ roost = false } = {}) {
+    await page.evaluate((roost) => {
+      localStorage.setItem('lody-language', JSON.stringify('en'))
+      if (!roost) return
+      localStorage.setItem('lody-developer-mode-enabled', 'true')
+      localStorage.setItem('lody-roost-history-enabled', 'true')
+    }, roost)
+    await page.reload()
+  }
+  async function setup(options?: { roost?: boolean }) {
+    // The app server signs in through the desktop; only the bundled CLI reads its own credentials.
+    if (!appServer)
+      seedCliAccount(box.dataDir, {
+        userId,
+        email,
+        machineId: server.readyInfo.machineId,
+        cliToken: server.cliToken
+      })
     await launch()
-    await owned()
+    if (!appServer) await owned()
     const login = await invoke<{ data: { user: { id: string }; token: string } }>(
       'auth.signInWithDevEmailPassword',
       { email, password, rememberMe: true }
@@ -366,14 +393,9 @@ export async function createDesktop(appServer?: {
     )
     const paired = await invoke('e2ee.admitLocalAgent', workspaceId, material.pairingSessionId)
     expect(paired).toMatchObject({ admitted: true })
-    await expect
-      .poll(async () => (await doctor()).e2ee.workspaces, { timeout: 25000 })
-      .toContainEqual(expect.objectContaining({ workspaceId, state: 'unlocked' }))
+    await agentUnlocked(workspaceId)
     await invoke('auth.setActive', { organizationId: workspaceId })
-    await page.evaluate(() => {
-      localStorage.setItem('lody-language', JSON.stringify('en'))
-    })
-    await page.reload()
+    await presetPage(options)
     await owned()
     await page.waitForFunction(
       () => Reflect.get(window, '__LODY_E2E_BRIDGE__')?.getState().runtimeReady
@@ -389,92 +411,42 @@ export async function createDesktop(appServer?: {
     expect(
       await invoke('nativeWorkspaceMeta.waitForContentRemote', { workspaceId, timeoutMs: 10000 })
     ).toBe(true)
-    const writers = await readdir(
-      join(engineDir, 'identities', Buffer.from(workspaceId).toString('hex'))
-    )
-    expect(
-      writers.some((name) =>
-        Buffer.from(name.split('.')[0], 'hex').toString().startsWith('personal:')
+    if (!appServer) {
+      const writers = await readdir(
+        join(engineDir, 'identities', Buffer.from(workspaceId).toString('hex'))
       )
-    ).toBe(true)
+      expect(
+        writers.some((name) =>
+          Buffer.from(name.split('.')[0], 'hex').toString().startsWith('personal:')
+        )
+      ).toBe(true)
+    }
     await waitForStream(workspaceId + ':meta')
     return workspaceId
   }
-  async function configure() {
-    const run = await readDaemonInfo(box.dataDir)
-    const state = () => page.evaluate(() => Reflect.get(window, '__LODY_E2E_BRIDGE__').getState())
-    const { workspaceId, machineId } = await state()
-    expect(machineId).toBe(server.readyInfo.machineId)
-    await new Promise<void>((resolve, reject) => {
-      const req = request(
-        {
-          socketPath: run.controlSocketPath,
-          method: 'POST',
-          path: '/project-control',
-          headers: {
-            'x-lody-local-control': '1',
-            'x-lody-local-token': run.token,
-            'content-type': 'application/json'
-          }
-        },
-        (res) => {
-          let body = ''
-          res.on('data', (chunk) => (body += chunk))
-          res.on('end', () => {
-            if (res.statusCode === 200) resolve()
-            else reject(new Error(body))
-          })
-        }
-      )
-      req.on('error', reject)
-      req.end(
-        JSON.stringify({
-          type: 'local-project/add',
-          machineId,
-          rootPath: server.projectDir,
-          workspace: workspaceId
-        })
-      )
-    })
-    const { DataPlaneTestClient, Flock } = await import('../../cli-rs/parity-e2e/harness.mts')
-    const { getMachineFlockDocId } = await import('../../../packages/shared/src/machine-flock.ts')
-    if (!('dataPlaneSocketPath' in run) || typeof run.dataPlaneSocketPath !== 'string')
-      throw new Error('Paired daemon did not advertise a data plane')
-    const dp = new DataPlaneTestClient(run.dataPlaneSocketPath, run.token)
-    const { agentConfigId: id, agentType } = server.readyInfo
-    try {
-      await dp.connect()
-      const room = {
-        scope: 'flock-doc' as const,
-        flockDocId: getMachineFlockDocId(workspaceId, machineId)
-      }
-      const peer = randomUUID()
-      await dp.join(workspaceId, peer, room)
-      const flock = new Flock(peer)
-      flock.set(['agentConfig', id], {
-        id,
-        machineId,
-        agentType,
-        cliType: 'custom',
-        name: 'Desktop Scripted ACP',
-        env: {},
-        customAcp: { command: scripted, args: ['--event-log', server.acpEventLogPath] }
-      })
-      dp.sendUpdate(workspaceId, peer, room, { kind: 'flock-json', bundle: flock.exportJson() })
-      await expect.poll(state, { timeout: 15000 }).toMatchObject({
-        agentConfigs: expect.arrayContaining([expect.objectContaining({ id, machineId })]),
-        localProjects: expect.arrayContaining([expect.objectContaining({ machineId })])
-      })
-    } finally {
-      await dp.close()
-    }
-    const name = (await state()).localProjects[0].name
-    if (await page.getByRole('button', { name: 'Select a project' }).isVisible()) {
-      await page.getByRole('button', { name: 'Select a project' }).click()
+  const bridge = <T,>(method: string, ...args: unknown[]): Promise<T> =>
+    page.evaluate(
+      ({ method, args }) => Reflect.get(window, '__LODY_E2E_BRIDGE__')[method](...args),
+      { method, args }
+    ) as Promise<T>
+  async function pickProject(name: string) {
+    const pick = page.getByRole('button', { name: 'Select a project' })
+    if (await pick.isVisible()) {
+      await pick.click()
       await page.getByPlaceholder('Search projects').fill(name)
       await page.getByText(name, { exact: true }).first().click({ timeout: 5000 })
     }
     await expect(page.getByRole('button', { name, exact: true })).toBeVisible()
+  }
+  async function configure() {
+    await expect.poll(() => bridge('isAgentStoreReady'), { timeout: 20000 }).toBe(true)
+    const project = await bridge<{ name: string }>('addLocalProject', server.projectDir)
+    await bridge('seedCustomAgent', {
+      name: 'Desktop Scripted ACP',
+      command: scripted,
+      args: ['--event-log', server.acpEventLogPath]
+    })
+    await pickProject(project.name)
   }
   async function restart(workspaceId: string) {
     const prev = daemonPid
@@ -488,9 +460,7 @@ export async function createDesktop(appServer?: {
     await page.evaluate(() =>
       Reflect.get(window, '__LODY_E2E_BRIDGE__').navigate('/desktop-core/chat')
     )
-    await expect
-      .poll(async () => (await doctor()).e2ee.workspaces, { timeout: 25000 })
-      .toContainEqual(expect.objectContaining({ workspaceId, state: 'unlocked' }))
+    await agentUnlocked(workspaceId)
     await expect
       .poll(() => page.evaluate(() => Reflect.get(window, '__LODY_E2E_BRIDGE__')?.getState()), {
         timeout: 25000
@@ -513,8 +483,10 @@ export async function createDesktop(appServer?: {
   return {
     transfers,
     launch,
+    close,
     setup,
     configure,
+    presetPage,
     restart,
     waitForStream,
     canary,

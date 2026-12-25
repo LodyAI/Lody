@@ -1,4 +1,4 @@
-import { flattenStatusViewRows, type StatusViewLayout, type StatusViewSession } from '@lody/shared';
+import type { StatusViewLayout } from '@lody/shared';
 
 export {
   statusViewSessionFromMeta,
@@ -20,20 +20,16 @@ export function focusDropBeforeId(
   return others[Math.max(0, toIndex)] ?? null;
 }
 
-/** Index among the pinned rows of a section; rows carried by a pinned opener never count. */
+/** Index among the top-level rows of a section; rows nested under a parent never count. */
 export function pinnedDropBeforeId(
   layout: StatusViewLayout,
-  sessions: readonly StatusViewSession[],
   sectionId: string | null,
   sessionId: string,
   toIndex: number
 ): string | null {
   const entry =
     layout.pinned.find((candidate) => candidate.sectionId === sectionId) ?? layout.pinned[0];
-  const pinnedIds = new Set(sessions.filter((session) => session.isPinned).map((s) => s.id));
-  const ids = flattenStatusViewRows(entry?.rows ?? [])
-    .map((row) => row.id)
-    .filter((id) => pinnedIds.has(id) && id !== sessionId);
+  const ids = (entry?.rows ?? []).map((row) => row.id).filter((id) => id !== sessionId);
   return ids[Math.max(0, toIndex)] ?? null;
 }
 

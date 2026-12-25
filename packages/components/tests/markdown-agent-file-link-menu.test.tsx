@@ -8,6 +8,11 @@ import {
   AgentFileLinkContextMenuItemsContext,
   MarkdownRenderer,
 } from '../src/components/ai-gui/markdown-renderer';
+import {
+  ExternalLinkBrowserProvider,
+  resolveBuiltInBrowserLinkTarget,
+} from '../src/components/ai-gui/external-link-browser-context';
+import { SessionReadonlyContext } from '../src/components/ai-gui/session-readonly-context';
 import { SessionSearchProvider } from '../src/components/sessions/session-search-context';
 import type { MarkdownAgentFileLinkMenuItem } from '../src/hooks/use-session-file-actions';
 import { InteractionArmedProvider } from '../src/ui/interaction-arm';
@@ -154,6 +159,181 @@ describe('markdown-agent-file-link-menu', () => {
       expect(container?.querySelector('li')?.textContent).toBe(
         'ledger/submit.ts posts the ledger entry'
       );
+    });
+  });
+
+  describe('external Markdown web-link built-in browser context menu', () => {
+    let root: Root | undefined;
+    let container: HTMLDivElement | undefined;
+
+    beforeEach(() => {
+      container = document.createElement('div');
+      document.body.append(container);
+      root = createRoot(container);
+    });
+
+    afterEach(async () => {
+      await act(async () => root?.unmount());
+      root = undefined;
+      container?.remove();
+      container = undefined;
+      document.querySelectorAll('[role="menu"]').forEach((node) => node.remove());
+    });
+
+    const rightClick = async (element: Element) => {
+      await act(async () => {
+        element.dispatchEvent(
+          new MouseEvent('contextmenu', {
+            bubbles: true,
+            cancelable: true,
+            clientX: 24,
+            clientY: 24,
+          })
+        );
+        await Promise.resolve();
+      });
+    };
+
+    it('reveals the real destination host and opens public links in the built-in browser on Electron', async () => {
+      const onOpenUrl = vi.fn();
+      await act(async () => {
+        root?.render(
+          createElement(
+            ExternalLinkBrowserProvider,
+            { onOpenUrl, isElectron: true, canOpenManagedPreview: true },
+            createElement(MarkdownRenderer, {
+              text: '[https://trusted.example](https://evil.example/docs?q=1)',
+            })
+          )
+        );
+      });
+
+      const anchor = container?.querySelector('a');
+      expect(anchor).not.toBeNull();
+      await rightClick(anchor!);
+
+      const menu = document.querySelector('[role="menu"]');
+      expect(menu).not.toBeNull();
+      expect(menu?.textContent).toContain('evil.example');
+      const labels = [...(menu?.querySelectorAll('[role="menuitem"]') ?? [])].map((item) =>
+        item.textContent?.trim()
+      );
+      expect(labels).toEqual(['Open in Lody Browser', 'Open in system browser', 'Copy link']);
+
+      const openBuiltInItem = [
+        ...(menu?.querySelectorAll<HTMLElement>('[role="menuitem"]') ?? []),
+      ].find((item) => item.textContent?.includes('Open in Lody Browser'));
+      expect(openBuiltInItem).toBeDefined();
+      await act(async () => {
+        openBuiltInItem?.click();
+      });
+      expect(onOpenUrl).toHaveBeenCalledWith('https://evil.example/docs?q=1');
+    });
+
+    it('keeps the custom context menu on Electron for private-LAN links while hiding built-in browser open', async () => {
+      const onOpenUrl = vi.fn();
+      await act(async () => {
+        root?.render(
+          createElement(
+            ExternalLinkBrowserProvider,
+            { onOpenUrl, isElectron: true, canOpenManagedPreview: true },
+            createElement(MarkdownRenderer, { text: '[Router](http://192.168.1.1/admin)' })
+          )
+        );
+      });
+
+      const anchor = container?.querySelector('a');
+      expect(anchor).not.toBeNull();
+      await rightClick(anchor!);
+
+      const menu = document.querySelector('[role="menu"]');
+      expect(menu).not.toBeNull();
+      expect(menu?.textContent).toContain('192.168.1.1');
+      const labels = [...(menu?.querySelectorAll('[role="menuitem"]') ?? [])].map((item) =>
+        item.textContent?.trim()
+      );
+      expect(labels).toEqual(['Open in system browser', 'Copy link']);
+      expect(onOpenUrl).not.toHaveBeenCalled();
+    });
+
+    it('enforces security and platform boundaries for private-LAN, prohibited, preview-token, non-Electron, and readonly links', async () => {
+      expect(
+        resolveBuiltInBrowserLinkTarget('http://192.168.1.1/admin', {
+          isElectron: true,
+          canOpenManagedPreview: true,
+        })
+      ).toBeNull();
+      expect(
+        resolveBuiltInBrowserLinkTarget('http://169.254.169.254/latest/meta-data/', {
+          isElectron: true,
+          canOpenManagedPreview: true,
+        })
+      ).toBeNull();
+      expect(
+        resolveBuiltInBrowserLinkTarget('https://user:pass@example.com', {
+          isElectron: true,
+          canOpenManagedPreview: true,
+        })
+      ).toBeNull();
+      expect(
+        resolveBuiltInBrowserLinkTarget(
+          'https://demo-preview.trycloudflare.com/?__lody_preview_token=secret',
+          { isElectron: true, canOpenManagedPreview: true }
+        )
+      ).toBeNull();
+      expect(
+        resolveBuiltInBrowserLinkTarget('http://demo-preview.trycloudflare.com/', {
+          isElectron: true,
+          canOpenManagedPreview: true,
+        })
+      ).toBeNull();
+      expect(
+        resolveBuiltInBrowserLinkTarget('https://demo-preview.trycloudflare.com.:8443/', {
+          isElectron: true,
+          canOpenManagedPreview: true,
+        })
+      ).toBeNull();
+      expect(
+        resolveBuiltInBrowserLinkTarget('https://example.com', {
+          isElectron: false,
+          canOpenManagedPreview: true,
+        })
+      ).toBeNull();
+      expect(
+        resolveBuiltInBrowserLinkTarget('http://localhost:5173/app', {
+          isElectron: true,
+          canOpenManagedPreview: false,
+        })
+      ).toBeNull();
+      expect(
+        resolveBuiltInBrowserLinkTarget('http://localhost:5173/app', {
+          isElectron: false,
+          canOpenManagedPreview: true,
+        })
+      ).toEqual({
+        logicalUrl: 'http://localhost:5173/app',
+        engine: 'managed-preview',
+      });
+
+      const onOpenUrl = vi.fn();
+      await act(async () => {
+        root?.render(
+          createElement(
+            SessionReadonlyContext.Provider,
+            { value: { renderImage: () => null, renderFiles: () => null } },
+            createElement(
+              ExternalLinkBrowserProvider,
+              { onOpenUrl, isElectron: true, canOpenManagedPreview: true },
+              createElement(MarkdownRenderer, { text: '[Docs](https://example.com/docs)' })
+            )
+          )
+        );
+      });
+
+      const readonlyAnchor = container?.querySelector('a');
+      expect(readonlyAnchor).not.toBeNull();
+      await rightClick(readonlyAnchor!);
+      expect(document.querySelector('[role="menu"]')).toBeNull();
     });
   });
 });

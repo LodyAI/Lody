@@ -14,6 +14,10 @@ import { Toast } from '../src/feedback/toast';
 import { roleForTone } from '../src/feedback/tone';
 import { all, classesOf, mount, one, step, type Mounted } from './dom';
 
+const customToastStyles = stylex.create({
+  viewport: { position: 'fixed', insetBlockEnd: '16px', insetInlineEnd: '16px' },
+});
+
 /** See `menu.test.tsx`: the same loosened call the primitives make. */
 function classesFor(...styles: readonly unknown[]): string[] {
   const props = stylex.props as (...args: readonly unknown[]) => { className?: string };
@@ -176,6 +180,64 @@ describe('Toast', () => {
     expect(classesOf(toast)).not.toEqual(expect.arrayContaining(classesFor(surface.noticeDanger)));
   });
 
+  test('a title-only toast keeps its action inline with the close button in the same message block', async () => {
+    const manager = Toast.createManager();
+    const onUndo = vi.fn();
+    mounted = await mount(<Toast.Provider manager={manager} />);
+
+    await report(manager, {
+      title: 'Session settled',
+      type: 'neutral',
+      timeout: 5000,
+      actionProps: { children: 'Undo', onClick: onUndo },
+    });
+
+    const toast = one('[role="dialog"]');
+    expect(classesOf(toast)).toEqual(
+      expect.arrayContaining(classesFor(surface.message, surface.toast))
+    );
+    // Same tone mark + close cross as every other toast in the family.
+    expect(toast.querySelectorAll('svg')).toHaveLength(2);
+
+    const undo = Array.from(toast.querySelectorAll('button')).find(
+      (button) => button.textContent === 'Undo'
+    );
+    const close = toast.querySelector('button[aria-label="Close"]');
+    expect(undo).toBeDefined();
+    expect(close).not.toBeNull();
+    // Action sits in the same trailing cluster as the close button rather than a second body row.
+    expect(undo!.parentElement).toBe(close!.parentElement);
+
+    await act(async () => {
+      undo!.click();
+    });
+    expect(onUndo).toHaveBeenCalledTimes(1);
+  });
+
+  test('an empty-string description keeps the action inline and omits the description element', async () => {
+    const manager = Toast.createManager();
+    mounted = await mount(<Toast.Provider manager={manager} />);
+
+    await report(manager, {
+      title: 'Session archived',
+      description: '',
+      type: 'neutral',
+      timeout: 5000,
+      actionProps: { children: 'Undo', onClick: vi.fn() },
+    });
+
+    const toast = one('[role="dialog"]');
+    const undo = Array.from(toast.querySelectorAll('button')).find(
+      (button) => button.textContent === 'Undo'
+    );
+    const close = toast.querySelector('button[aria-label="Close"]');
+    expect(undo).toBeDefined();
+    expect(close).not.toBeNull();
+    expect(undo!.parentElement).toBe(close!.parentElement);
+    expect(toast.querySelector('[data-toast-description]')).toBeNull();
+    expect(toast.querySelectorAll('p')).toHaveLength(0);
+  });
+
   test('the region can be named in the product’s own language', async () => {
     const manager = Toast.createManager();
     mounted = await mount(<Toast.Provider manager={manager} label="通知" />);
@@ -183,11 +245,59 @@ describe('Toast', () => {
     // product has to be able to replace.
     expect(one('[role="region"]').getAttribute('aria-label')).toBe('通知');
   });
+
+  test('BaseProvider and Viewport support a custom toast surface without default viewport geometry', async () => {
+    vi.useFakeTimers();
+    const manager = Toast.createManager();
+    function CustomList() {
+      const { toasts } = Toast.useToast();
+      return (
+        <>
+          {toasts.map((item) => (
+            <Toast.Root key={item.id} toast={item} data-custom-toast="">
+              <Toast.Title />
+            </Toast.Root>
+          ))}
+        </>
+      );
+    }
+    mounted = await mount(
+      <Toast.BaseProvider toastManager={manager} timeout={1500}>
+        <Toast.Viewport xstyle={customToastStyles.viewport} label="Custom toasts">
+          <CustomList />
+        </Toast.Viewport>
+      </Toast.BaseProvider>
+    );
+
+    await act(async () => {
+      manager.add({ id: 'save', title: 'Saving…', type: 'loading', timeout: 0 });
+    });
+    const region = one('[role="region"]');
+    expect(region.getAttribute('aria-label')).toBe('Custom toasts');
+    expect(classesOf(region)).not.toEqual(expect.arrayContaining(classesFor(surface.viewport)));
+    expect(one('[data-custom-toast]').textContent).toBe('Saving…');
+
+    await act(async () => {
+      manager.update('save', { title: 'Saved', type: 'success', timeout: 1500 });
+    });
+    expect(one('[data-custom-toast]').textContent).toBe('Saved');
+
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(1600);
+    });
+    expect(document.body.querySelector('[data-custom-toast]')).toBeNull();
+  });
 });
 
 describe('Spinner', () => {
   test('host translation updates defaults without overriding explicit or decorative labels', async () => {
-    const view = (label: string) => <SpinnerLabelContext value={label}><Spinner /><Spinner label="Saving" /><Spinner label={null} /></SpinnerLabelContext>;
+    const view = (label: string) => (
+      <SpinnerLabelContext value={label}>
+        <Spinner />
+        <Spinner label="Saving" />
+        <Spinner label={null} />
+      </SpinnerLabelContext>
+    );
     mounted = await mount(view('Loading...'));
     await step(() => mounted!.root.render(view('加载中...')));
     const glyphs = mounted.container.querySelectorAll('svg');

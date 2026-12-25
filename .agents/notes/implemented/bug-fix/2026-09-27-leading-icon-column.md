@@ -13,14 +13,11 @@ its own 4px `popup.inset` before the rows' item padding, so every row icon sat
 ~4 CSS px right of the trigger's icon. Separately, the sidebar's nav rows (New
 chat / Schedules / Search) wrapped a 16px icon in a 20px `w-5` slot, pushing
 every nav glyph 2px right of the sidebar's leading column that the wordmark
-text, group labels, and project rows already share. Both were fixed the same
-way the contract reads: the popup keeps its painted edge on the trigger's edge
-while its rows reach back through `popup.inset` (`marginInline: -4px`, the same
-reach `composerSurface.popupList` documents), so their leading column lands on
-the trigger's own column — the shared edge plus one item pad; the nav slot
+text, group labels, and project rows already share. The popup part was first fixed by letting rows reach back
+through `popup.inset`; that reach-back is no longer applied, so the popup keeps its
+painted edge on the trigger's edge and its rows keep the shared inset. The nav slot
 shrank to the 16px icon box (`w-4`) so it lands on the +14 edge and labels on
-the shared +38 text column. The icon-only permission trigger's glyph takes a
-start margin so its box also holds the shared column, and the settings account
+the shared +38 text column. The settings account
 avatar rides the nav icon column's centreline. The machine selector keeps its
 original geometry by owner decision: an earlier `alignOffset` attempt was
 rejected (it slid the whole painted surface off the trigger), and the owner
@@ -66,24 +63,11 @@ trigger          popup edge = trigger edge
                  \-> same 16px box, same column; fills span the surface inline
 ```
 
-## What the reach-back expresses
+## Current composer menu columns
 
-`menuList` encodes "the popup shares the trigger's content grid": leading
-column at edge+8, trailing content at edge−8, and row fills spanning the
-surface's full inline width (consistent with separators, which already bleed
-to the popup's edges by design).
-
-- Run-config menu (`desktop-run-config-menu.tsx`): its labeled trigger pads
-  8px with a 16px leading glyph — `menuList` lands the rows' icon box on that
-  same +8 box exactly.
-- Permission menu: its icon-only trigger is a 28px square that centres a 16px
-  box at +6 — a box the rows cannot reach without overflowing the surface. The
-  trigger instead takes `iconOnlyGlyphLead` (`marginInlineStart: space[1]`):
-  centred-margin-box math lands its border box at [+8, +24], the same +8
-  column the labeled triggers and the menu rows hold.
-- The machine menu (`DesktopMachineMenu`) uses neither: its rows keep the
-  inset's +12 column and its trigger keeps the 14px Monitor — the original
-  state, kept by owner decision.
+The reach-back is no longer applied: run-config, permission and machine menu rows all keep the shared popup inset, with
+their icon box at popup edge + 4px inset + 8px item pad. The labeled run-config
+trigger keeps its glyph at +8, and the icon-only permission trigger centres its glyph.
 
 ## Settings account avatar
 

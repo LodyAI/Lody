@@ -539,8 +539,10 @@ function InputDialog(p: {
   const ti = (k: string, v?: Record<string, unknown>) => t(`sessions.iosSimulator.input.${k}`, v);
   const fieldId = useId();
   const [st, setSt] = useState({ v: '', t: false, p: false });
+  const refused = useRef<{ kind: 'text' | 'url'; v: string } | null>(null);
   useEffect(() => {
-    if (p.kind !== null) setSt({ v: '', t: false, p: false });
+    if (p.kind !== null)
+      setSt({ v: refused.current?.kind === p.kind ? refused.current.v : '', t: false, p: false });
   }, [p.kind]);
 
   const isUrl = p.kind === 'url';
@@ -567,13 +569,13 @@ function InputDialog(p: {
   const submit = async (e: FormEvent) => {
     e.preventDefault();
     setSt((x) => ({ ...x, t: true }));
-    if (
-      p.kind &&
-      prob === null &&
-      !p.busy &&
-      (await p.onSubmit(p.kind, isUrl ? st.v.trim() : st.v)) !== false
-    )
-      p.onClose();
+    if (!p.kind || prob !== null || p.busy) return;
+    const { kind } = p;
+    const sent = p.onSubmit(kind, isUrl ? st.v.trim() : st.v);
+    refused.current = null;
+    p.onClose();
+    // The control reports its own failure; the next open starts from what was refused.
+    if ((await sent) === false) refused.current = { kind, v: st.v };
   };
 
   return (
@@ -1314,7 +1316,15 @@ function PanelController(p: PanelProps) {
         sessionId: isAndroid ? `android:${scopedSessionId}` : scopedSessionId,
       }
     : null;
-  const cacheKey = `${platform}:${user?.id ?? ''}:${runtime?.workspaceId ?? ''}:${scopedSessionId}:${session.machineId}`;
+  const cacheScope: cache.DevicePreviewCacheScope = {
+    platform,
+    userId: user?.id ?? '',
+    workspaceId: runtime?.workspaceId ?? null,
+    sessionId: session.id,
+    ...(instanceId ? { instanceId } : {}),
+    machineId: session.machineId,
+  };
+  const cacheKey = cache.buildDevicePreviewCacheKey(cacheScope);
   const defaultQuality: shared.AndroidEmulatorQuality = isLocal ? 'clear' : 'balanced';
 
   const [initial] = useState(() => cache.readDevicePreviewSnapshot<Partial<PanelState>>(cacheKey));
@@ -1464,16 +1474,29 @@ function PanelController(p: PanelProps) {
 
   useEffect(() => {
     const { catalog, status, viewerState, viewerDiagnostics, chosenUdid, turns, viewMode } = st;
-    cache.rememberDevicePreviewSnapshot(cacheKey, {
-      catalog,
-      status,
-      viewerState,
-      viewerDiagnostics,
-      chosenUdid,
-      turns,
-      viewMode,
-    });
-  }, [cacheKey, st]);
+    cache.rememberDevicePreviewSnapshot(
+      cacheKey,
+      {
+        catalog,
+        status,
+        viewerState,
+        viewerDiagnostics,
+        chosenUdid,
+        turns,
+        viewMode,
+      },
+      cacheScope
+    );
+  }, [
+    cacheKey,
+    cacheScope.instanceId,
+    cacheScope.machineId,
+    cacheScope.platform,
+    cacheScope.sessionId,
+    cacheScope.userId,
+    cacheScope.workspaceId,
+    st,
+  ]);
 
   const devices = st.catalog.phase === 'ready' ? st.catalog.devices : [];
   const selectedUdid = M.resolveIosSimulatorSelection(devices, {

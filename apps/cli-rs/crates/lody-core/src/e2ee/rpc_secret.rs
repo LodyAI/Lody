@@ -756,8 +756,8 @@ const SESSION_WRITE: E2eeRpcPolicy = E2eeRpcPolicy::new(E2eeRpcLane::Write, E2ee
 const SESSION_CONTROL: E2eeRpcPolicy =
     E2eeRpcPolicy::new(E2eeRpcLane::Write, E2eeRpcScope::Session).with_remote_control();
 
-/// Complete `E2EE_RPC_POLICIES` table matching `packages/shared/src/e2ee-rpc.ts` (74 methods).
-pub const E2EE_RPC_POLICIES: [(&str, E2eeRpcPolicy); 74] = [
+/// Complete `E2EE_RPC_POLICIES` table matching `packages/shared/src/e2ee-rpc.ts` (75 methods).
+pub const E2EE_RPC_POLICIES: [(&str, E2eeRpcPolicy); 75] = [
     ("plugin/control", MACHINE_WRITE),
     ("plugin/catalog", MACHINE_WRITE),
     ("plugin/session-create", MACHINE_WRITE),
@@ -849,6 +849,10 @@ pub const E2EE_RPC_POLICIES: [(&str, E2eeRpcPolicy); 74] = [
     ("code-collab/init-directory", MACHINE_WRITE),
     ("local-project/control", MACHINE_WRITE.with_remote_control()),
     ("machine/memory", MACHINE_WRITE.with_remote_control()),
+    (
+        "machine/memory-repo",
+        MACHINE_WRITE.with_remote_control().with_owner_only(),
+    ),
     (
         "machine/git-host-control",
         MACHINE_WRITE.with_remote_control(),
@@ -1007,7 +1011,7 @@ pub fn authorize_remote_e2ee_rpc(
     if policy.owner_only && !caller_is_owner {
         return Err(PortError::new(
             PortErrorKind::Forbidden,
-            format!("method '{method}' requires owner authority"),
+            "e2ee_machine_not_owned",
         ));
     }
     if policy.remote_control && !target_supports_remote_control {
@@ -1182,7 +1186,11 @@ mod tests {
     #[test]
     fn e2ee_rpc_policies_cover_all_scopes_lanes_and_reject_all_local_only_methods() {
         assert_eq!(E2EE_LOCAL_ONLY_METHODS.len(), 11);
-        assert_eq!(E2EE_RPC_POLICIES.len(), 74);
+        assert_eq!(E2EE_RPC_POLICIES.len(), 75);
+        assert_eq!(
+            e2ee_rpc_policy("machine/memory-repo"),
+            Some(MACHINE_WRITE.with_remote_control().with_owner_only())
+        );
         assert_eq!(e2ee_rpc_policy("machine/agent-config"), Some(MACHINE_WRITE));
         assert_eq!(
             e2ee_rpc_policy("machine/git-host-control"),
@@ -1257,12 +1265,10 @@ mod tests {
         assert_eq!(lanes.len(), 2);
 
         // Owner-only gating.
-        assert_eq!(
-            authorize_remote_e2ee_rpc("machine/list-fork-conflicts", false, true)
-                .expect_err("non-owner rejected")
-                .kind,
-            PortErrorKind::Forbidden
-        );
+        let owner_only_err = authorize_remote_e2ee_rpc("machine/list-fork-conflicts", false, true)
+            .expect_err("non-owner rejected");
+        assert_eq!(owner_only_err.kind, PortErrorKind::Forbidden);
+        assert_eq!(owner_only_err.message, "e2ee_machine_not_owned");
         assert!(authorize_remote_e2ee_rpc("machine/list-fork-conflicts", true, true).is_ok());
 
         // Remote-control capability gating.

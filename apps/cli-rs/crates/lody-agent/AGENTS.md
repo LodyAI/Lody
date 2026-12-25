@@ -7,8 +7,8 @@ authentication flows, and launch resolution for Rust Lody.
 
 ## Architectural boundaries
 
-- `lody-agent` depends only on `lody-ports` and `lody-telemetry` among workspace
-  crates. Never depend on `lody-core`, `lody-client`, `loro*`, `*e2ee*`,
+- `lody-agent` depends only on `lody-ports`, `lody-telemetry` and
+  `lody-win-pipe-acl` among workspace crates. Never depend on `lody-core`, `lody-client`, `loro*`, `*e2ee*`,
   `lody-daemon`, `lody-runtime`, `lody-entry`, `portable-pty`, `rquickjs`,
   `axum`, or `native-tls`.
 - Internal modules return `Result<T, AcpFailure>` and convert to `PortError`
@@ -16,7 +16,8 @@ authentication flows, and launch resolution for Rust Lody.
   codes via `to_string()`.
 - `sorbet` launch resolution only provides the connector launch spec; internal
   control and credential/provider management remain exclusively behind
-  `SorbetControlPort`.
+  `SorbetControlPort`. `NodeSorbetControl` must never read or write Sorbet's
+  files itself; it goes through Sorbet's control library or service.
 
 ## Launch and quirks invariants
 
@@ -32,3 +33,6 @@ authentication flows, and launch resolution for Rust Lody.
 - Provider-specific protocol quirks (for example Antigravity `update_steps`
   to `plan` translation) live exclusively under `src/quirks/`. Neutral launch,
   transport, and session code must not embed inline provider quirks.
+- Reconcile outgoing ACP `image` block `mimeType` from Base64 bytes via
+  `lody_ports::SessionImageMime::heal_from_base64` before writing JSON-RPC
+  frames so legacy history self-heals.

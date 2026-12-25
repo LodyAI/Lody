@@ -1,0 +1,80 @@
+---
+title: 快捷鍵與指令面板
+description: 互動式 Lody 快捷鍵速查表（支援 macOS 與 Windows/Linux 切換），涵蓋指令面板、側邊欄工作階段跳轉、分頁切換、歷史訊息回溯與系統級全域快捷鍵。
+---
+
+# 快捷鍵與指令面板
+
+用鍵盤完成幾乎所有日常操作——切換工作階段、分頁、面板與設定，雙手無需離開主鍵盤區。下方互動速查表支援依分類篩選、關鍵字搜尋，以及切換 **macOS** 與 **Windows / Linux** 鍵位。
+
+<KeyboardShortcutsPreview locale="zh-hant" />
+
+## 指令面板（`Cmd/Ctrl+K`）
+
+按 `Cmd/Ctrl+K` 或 `Cmd/Ctrl+Shift+P`（或點擊左側邊欄的 **搜尋** 入口）開啟指令面板：
+
+- 搜尋目前介面可用的所有操作，並直接展示生效中的快捷鍵。
+- 依工作階段標題、專案/儲存庫名稱或分支名稱快速切換工作階段。
+- 支援 `↑` / `↓` 選擇、`Enter` 執行、`Escape` 關閉。
+
+如果想在*目前對話的內文訊息*中尋找內容，請使用工作階段內搜尋：`Cmd/Ctrl+F`（Web 端為 `Cmd/Ctrl+Alt+F`）。
+
+## 工作階段與分頁切換
+
+在桌面端，側邊欄工作階段跳轉與工作階段內分頁切換有明確分工：
+
+- **直達側邊欄前 9 個可見工作階段**：`Cmd/Ctrl+1` 至 `Cmd/Ctrl+9` 會直接選取**左側邊欄已展開分組中的前 9 個可見工作階段**（`Cmd/Ctrl+9` 對應第 9 個可見工作階段，而非最後一個分頁）。僅限桌面端，Web 端數字鍵由瀏覽器分頁列保留。
+- **依序切換可見工作階段**：桌面端按 `Cmd/Ctrl+Shift+[`（上一個工作階段）與 `Cmd/Ctrl+Shift+]`（下一個工作階段）。
+- **切換目前工作階段內的分頁**：桌面端按 `Cmd/Ctrl+Shift+,`（上一個分頁）與 `Cmd/Ctrl+Shift+.`（下一個分頁）。
+- **新建分頁**：按 `Alt+N`（桌面端也支援 `Cmd/Ctrl+T`）。當焦點位於內嵌終端機內時，`Alt+N` 會新建一個終端機分頁。
+
+## 回溯已傳送訊息
+
+當輸入框**為空**時，按 `↑` 可逐條調出你在本對話中之前傳送過的訊息，按 `↓` 向前翻回（越過最新一條後恢復為空）。
+
+- 僅恢復純文字內容，不包含附件或引用評論。
+- 一旦開始輸入、按 `←` / `→` 或滑鼠點擊內文，即恢復普通草稿編輯狀態；輸入框非空時，`↑` / `↓` 正常移動游標。
+
+## 自訂快捷鍵與可綁定的循環切換項
+
+<SettingsSpotlightPreview locale="zh-hant" target="shortcuts" />
+
+進入 **設定 → 偏好設定 → 鍵盤快捷鍵** 即可自訂鍵位：
+
+- 重新綁定任意指令、清除既有綁定，或一鍵重設所有應用程式快捷鍵。
+- 儲存前會自動偵測並阻止衝突鍵位。
+- 快捷鍵設定**儲存在本機**，不會跨裝置同步。Web 端無法攔截瀏覽器保留的組合鍵（如 `Cmd/Ctrl+N`、`Cmd/Ctrl+T`、`Cmd/Ctrl+W`）。
+
+### 預設未綁定的循環切換指令
+
+**切換 Agent 模式** 在輸入框內預設綁定為 `Shift+Tab`；另外還有四項循環切換指令預設**留空未綁定**，你可以在 **設定 → 偏好設定 → 鍵盤快捷鍵** 中依個人習慣綁定：
+
+- **循環切換 ACP 提供方（Cycle ACP Provider）**
+- **切換模型（Cycle Model）**
+- **切換思考強度（Cycle Thinking Effort）**
+- **切換主題（Cycle Theme）**
+
+## 桌面端系統全域快捷鍵
+
+桌面用戶端註冊了兩個系統級全域快捷鍵，即使 Lody 處於背景也能立即回應。可在 **設定 → 偏好設定 → 鍵盤快捷鍵** 的 **全域快捷鍵** 區域修改：
+
+| 全域操作 | macOS | Windows / Linux | 作用 |
+| --- | --- | --- | --- |
+| **將 Lody 視窗置頂（Bring Lody to Front）** | `⌘⇧L` | `Ctrl+Shift+L` | 在任意應用程式下立刻喚出並置頂 Lody 主視窗。 |
+| **顯示 / 隱藏 Today 獨立視窗（Toggle Today Window）** | `⌥⇧N` | `Alt+Shift+N` | 隨時呼出或收起獨立的 [Today](/zh-hant/docs/today-notes) 視窗。 |
+
+全域快捷鍵必須包含 `Command`、`Control` 或 `Alt` 修飾鍵。如果組合鍵已被作業系統或其他軟體佔用，Lody 會保留原設定並提示衝突。
+
+## 下一步
+
+<Cards>
+  <Card href="/zh-hant/docs/slash-commands" title="Slash Command Hub（/）">
+    在輸入框中用 / 純鍵盤切換模型、角色、權限並執行全部工作階段操作。
+  </Card>
+  <Card href="/zh-hant/docs/today-notes" title="Today 每日筆記">
+    用全域快捷鍵隨時記錄想法，並把大綱項目一鍵轉為 Agent 工作階段。
+  </Card>
+  <Card href="/zh-hant/docs/terminal" title="內嵌終端機">
+    在桌面端用 Ctrl+` 或 Cmd/Ctrl+J 呼出多分頁內嵌終端機。
+  </Card>
+</Cards>

@@ -1,5 +1,5 @@
 use crate::DaemonRuntime;
-use crate::ts_schedule_sync_gate::read_json_file;
+use crate::ts_schedule_sync_gate::{is_safe_workspace_segment, read_json_file};
 use lody_core::{ExecutionIntentSubject, ExecutionIntentV2, IntentKind};
 use lody_ports::{
     DataPlaneSyncPort, LocalProjectId, PortResult, TsScheduleAuthSnapshot, WorkspaceId,
@@ -23,13 +23,6 @@ pub(crate) struct E2eeScheduleAuthRequest<'a> {
     pub(crate) expected_owner_uid: &'a str,
     pub(crate) manual_run_key: Option<&'a str>,
     pub(crate) allow_disabled: bool,
-}
-
-fn is_safe_workspace_segment(id: &str) -> bool {
-    (1..=128).contains(&id.len())
-        && id
-            .bytes()
-            .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
 }
 
 fn decode_hex_32(raw: &str) -> Option<[u8; 32]> {
@@ -427,8 +420,8 @@ pub(crate) async fn authorize_e2ee_ts_schedule_run(
         if gateway
             .authorize_schedule_signer(
                 workspace_id,
-                &trust_state,
-                &device,
+                expected_genesis_hex,
+                &record.signer_device_id,
                 local_project_id.as_ref(),
             )
             .await
@@ -497,6 +490,8 @@ pub(crate) fn verify_e2ee_schedule_auth_still_current(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::test_support::UnresolvedArtifacts;
+
     use crate::{
         DaemonDependencies, E2eeLedgerDeviceRecord, E2eeWorkspaceTrustPort,
         E2eeWorkspaceTrustState, InMemoryE2eeWorkspaceTrust,
@@ -505,15 +500,8 @@ mod tests {
     use base64::engine::general_purpose::STANDARD;
     use lody_engine::{LoroEngineHub, RepoEngineClient};
     use lody_ports::{
-        AcpEventSink, AcpLauncherPort, AcpSessionPort, AcpSpawnSpec, AdmissionVerdict,
-        AdmittedTurnInput, ArtifactRegistryPort, DataPlaneDelta, DataPlaneRoom, DiffCaptureScope,
-        DiffStorePort, HistoryPort, HistoryTurnRecord, InboxStorePort, InstalledArtifact,
-        MachineId, ManagedArtifactSource, PermissionDecision, ProjectStorePort,
-        SequentialIdGenerator, SessionId, StaticMachineIdentity, SteerVerdict, StorageLeaseMode,
-        SubmissionStage, TurnDiffSummary, TurnId, UnavailableAutomationSandbox,
-        UnavailableAutomationStore, UnavailableGithubPollerClient, UnavailablePrPollerStore,
-        UnavailablePtyPort, UnavailableScheduleLedger, UnavailableScheduleRepo, UserId,
-        VirtualClock, WorktreeLease, WorktreePort,
+        DataPlaneDelta, DataPlaneRoom, MachineId, ManagedArtifactSource, SequentialIdGenerator,
+        UserId, VirtualClock,
     };
     use loro::{LoroDoc, LoroMap, LoroValue};
     use loro_e2ee_core::ProtocolProfile;
@@ -522,192 +510,9 @@ mod tests {
     };
     use loro_e2ee_core::xwing_hpke::derive_public_key as xwing_derive_pk;
     use serde_json::json;
-    use std::collections::BTreeMap;
-    use std::path::PathBuf;
+
     use std::sync::Arc;
     use zeroize::Zeroizing;
-
-    #[derive(Default)]
-    struct TestInbox;
-    impl InboxStorePort for TestInbox {
-        fn store_name(&self) -> &'static str {
-            "test-inbox"
-        }
-        fn admit_turn(&self, _: &AdmittedTurnInput) -> PortResult<AdmissionVerdict> {
-            Ok(AdmissionVerdict::Admitted)
-        }
-        fn claim_next_runnable(
-            &self,
-            _: &WorkspaceId,
-            _: &SessionId,
-        ) -> PortResult<Option<AdmittedTurnInput>> {
-            Ok(None)
-        }
-        fn update_submission_stage(
-            &self,
-            _: &WorkspaceId,
-            _: &SessionId,
-            _: &TurnId,
-            _: SubmissionStage,
-        ) -> PortResult<()> {
-            Ok(())
-        }
-        fn set_inbox_paused(&self, _: &WorkspaceId, _: &SessionId, _: bool) -> PortResult<()> {
-            Ok(())
-        }
-    }
-
-    #[derive(Default)]
-    struct TestHistory;
-    impl HistoryPort for TestHistory {
-        fn backend_name(&self) -> &'static str {
-            "test-history"
-        }
-        fn is_user_turn_durable(
-            &self,
-            _: &WorkspaceId,
-            _: &SessionId,
-            _: &TurnId,
-        ) -> PortResult<bool> {
-            Ok(true)
-        }
-        fn read_session_turns(
-            &self,
-            _: &WorkspaceId,
-            _: &SessionId,
-        ) -> PortResult<Vec<HistoryTurnRecord>> {
-            Ok(Vec::new())
-        }
-        fn upsert_turn_record(
-            &self,
-            _: &WorkspaceId,
-            _: &SessionId,
-            _: &HistoryTurnRecord,
-        ) -> PortResult<()> {
-            Ok(())
-        }
-    }
-
-    #[derive(Default)]
-    struct TestProjects;
-    impl ProjectStorePort for TestProjects {
-        fn register_project(
-            &self,
-            _: &str,
-            _: &Path,
-        ) -> PortResult<lody_ports::LocalProjectRecord> {
-            Err(lody_ports::PortError::capability_unavailable("projects"))
-        }
-        fn get_project(
-            &self,
-            _: &LocalProjectId,
-        ) -> PortResult<Option<lody_ports::LocalProjectRecord>> {
-            Ok(None)
-        }
-        fn list_projects(&self) -> PortResult<Vec<lody_ports::LocalProjectRecord>> {
-            Ok(Vec::new())
-        }
-    }
-
-    #[derive(Default)]
-    struct TestDiffs;
-    impl DiffStorePort for TestDiffs {
-        fn capture_turn_snapshot(
-            &self,
-            _: &WorkspaceId,
-            sid: &SessionId,
-            tid: &TurnId,
-            _: &Path,
-            _: &DiffCaptureScope,
-            _: i64,
-        ) -> PortResult<TurnDiffSummary> {
-            Ok(TurnDiffSummary {
-                session_id: sid.clone(),
-                turn_id: tid.clone(),
-                files: Vec::new(),
-            })
-        }
-        fn read_turn_diff(
-            &self,
-            _: &WorkspaceId,
-            _: &SessionId,
-            _: &TurnId,
-            _: i64,
-        ) -> PortResult<Option<TurnDiffSummary>> {
-            Ok(None)
-        }
-    }
-
-    struct TestArtifacts(ManagedArtifactSource);
-    impl ArtifactRegistryPort for TestArtifacts {
-        fn source(&self) -> &ManagedArtifactSource {
-            &self.0
-        }
-        fn ensure_installed(&self, _: &str, _: &str) -> PortResult<InstalledArtifact> {
-            Err(lody_ports::PortError::capability_unavailable("artifacts"))
-        }
-    }
-
-    struct TestSession;
-    impl AcpSessionPort for TestSession {
-        fn acp_session_id(&self) -> &str {
-            "test-acp"
-        }
-        fn send_prompt(&self, _: &str) -> PortResult<()> {
-            Ok(())
-        }
-        fn steer(&self, _: &str) -> PortResult<SteerVerdict> {
-            Ok(SteerVerdict::Applied)
-        }
-        fn reply_permission(&self, _: &PermissionDecision) -> PortResult<()> {
-            Ok(())
-        }
-        fn cancel_turn(&self) -> PortResult<()> {
-            Ok(())
-        }
-        fn terminate(&self) -> PortResult<()> {
-            Ok(())
-        }
-    }
-
-    struct TestAcp;
-    impl AcpLauncherPort for TestAcp {
-        fn max_concurrent_starts(&self) -> usize {
-            1
-        }
-        fn launch_session(
-            &self,
-            _: &AcpSpawnSpec,
-            _: Arc<dyn AcpEventSink>,
-        ) -> PortResult<Box<dyn AcpSessionPort>> {
-            Ok(Box::new(TestSession))
-        }
-    }
-
-    struct TestWorktree;
-    impl WorktreePort for TestWorktree {
-        fn supports_git_worktree(&self) -> bool {
-            false
-        }
-        fn acquire_worktree(
-            &self,
-            pid: &LocalProjectId,
-            root: &Path,
-            sid: &SessionId,
-            base: Option<&str>,
-        ) -> PortResult<WorktreeLease> {
-            Ok(WorktreeLease {
-                session_id: sid.clone(),
-                project_id: pid.clone(),
-                branch_name: "main".to_string(),
-                base_branch: base.map(ToOwned::to_owned),
-                worktree_path: root.to_path_buf(),
-            })
-        }
-        fn release_worktree(&self, _: &WorktreeLease) -> PortResult<()> {
-            Ok(())
-        }
-    }
 
     struct DevKeys {
         seed: [u8; 32],
@@ -903,32 +708,11 @@ mod tests {
             );
         }
         let runtime = DaemonRuntime::new(DaemonDependencies {
-            machine_id: mid.clone(),
-            identity: Arc::new(StaticMachineIdentity(mid.clone())),
-            default_cwd: PathBuf::from("."),
-            shell_command: ("/bin/sh".to_string(), vec![]),
-            agent_env_builder: Arc::new(|_| BTreeMap::new()),
-            terminal_env_builder: Arc::new(|_| BTreeMap::new()),
-            storage_lease_mode: StorageLeaseMode::OnlineHost,
-            storage_lease: None,
             engine: Arc::new(RepoEngineClient::new(Arc::clone(&hub))),
-            history: Arc::new(TestHistory),
-            inbox: Arc::new(TestInbox),
-            projects: Arc::new(TestProjects),
-            schedule_repo: Arc::new(UnavailableScheduleRepo),
-            schedule_ledger: Arc::new(UnavailableScheduleLedger),
-            automation_store: Arc::new(UnavailableAutomationStore),
-            automation_sandbox: Arc::new(UnavailableAutomationSandbox),
-            pr_poller_store: Arc::new(UnavailablePrPollerStore),
-            github_poller: Arc::new(UnavailableGithubPollerClient),
-            diff_store: Arc::new(TestDiffs),
-            artifacts: Arc::new(TestArtifacts(ManagedArtifactSource::Disabled)),
-            acp: Arc::new(TestAcp),
-            pty: Arc::new(UnavailablePtyPort),
-            worktree: Arc::new(TestWorktree),
-            backend: None,
+            artifacts: Arc::new(UnresolvedArtifacts(ManagedArtifactSource::Disabled)),
             clock: Arc::new(VirtualClock::new(1_760_000_000_000)),
             ids: Arc::new(SequentialIdGenerator::default()),
+            ..crate::test_support::noop_deps(mid.clone())
         })
         .with_data_plane(Arc::clone(&hub) as Arc<dyn DataPlaneSyncPort>)
         .with_e2ee_trust(trust as Arc<dyn E2eeWorkspaceTrustPort>);

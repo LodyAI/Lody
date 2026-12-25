@@ -45,7 +45,7 @@ WS 转发等待上游接受后才升级浏览器连接，保留选定子协议�
 [Fetch Metadata 决策](../../implemented/bug-fix/2026-09-20-preview-fetch-metadata.zh.md)和
 [可选 Annotation 决策](../../implemented/bug-fix/2026-09-15-preview-optional-annotation.zh.md)中的约束。
 
-`cloudflared-native.ts` 拥有固定版本子进程、显式隔离配置、有界地址分配、取消和
+`cloudflared-worker.ts` 拥有固定版本子进程、显式隔离配置、有界地址分配、取消和
 确认退出后的清理。2026.9.1 的 JSON 参数实际为 `--output json`；原生冒烟在接线前
 发现并纠正了错误参数。公网就绪检查仅在 20 秒内重试暂时网络/DNS 或 Cloudflare
 网关尚不可用的响应。转发成功以代理 marker 为准，不依赖 Annotation marker 或
@@ -83,14 +83,14 @@ Browser controller 的 24 项测试覆盖前台续期、后台观察、本地浏
 
 旧共享传输协议和 Preview 域名/构建参数已删除；Cloud CSP 允许 Quick 来源，
 公共桌面版仍只允许本地 frame。这取代了历史
-[gateway 环境变量修复](../../implemented/bug-fix/2026-09-17-preview-gateway-env-pass-through.zh.md)中的配置需求。
+[gateway 环境变量修复](../../archived/bug-fix/2026-09-17-preview-gateway-env-pass-through.zh.md)中的配置需求。
 状态查询现在以最多五秒的公网检查验证活跃链路；并发查询共用探活，不续期、不重试，
 失败只清理本次 endpoint。已转发的应用 4xx/5xx 仍视为传输可达。确定性测试覆盖
 进程存活但链路失败、本地访问不受影响、显式恢复、并发检查、取消和替换后的迟到结果；
 26 项生命周期/service/往返测试和 CLI 类型检查通过。
 
-loopback 探测与转发现共用 `preview-target-transport.ts`，绑定选定 literal 地址并
-保留已授权 Host/TLS 身份。每个 endpoint 拥有直接连接的 Undici pool 与 WS lookup，
+loopback 探测与转发现共用 `createPreviewTargetTransport`（`local-preview-proxy.ts`），
+绑定选定 literal 地址并保留已授权 Host/TLS 身份。每个 endpoint 拥有直接连接的 Node HTTP agent 与 WS lookup，
 全局代理配置不能改变目标流量去向。真实本地 HTTP/WS 测试覆盖 IPv4-only、IPv6-only
 localhost 服务和拒绝网络请求的全局 dispatcher；关闭同时释放连接池及 socket。
 7 项 surface 测试现覆盖精确 Quick origin 与 iframe 来源检查，包括恢复后拒绝旧 origin。

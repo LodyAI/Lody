@@ -37,6 +37,7 @@ import { SessionFileRootIdSchema } from './project-path';
 import { FileDownloadRequestSchema, FileDownloadResponseSchema } from './file-download';
 import { ProjectLocalMemberProbeSchema } from './workspace-project';
 import { MemoryProviderRequestSchema, MemoryProviderResponseSchema } from './memory-provider';
+import { MachineMemoryRepoRequestSchema, MachineMemoryRepoResponseSchema } from './memory-repo';
 import { AgentConfigRpcParamsSchema, AgentConfigRpcResultSchema } from './agent-config-control';
 import {
   MachineGitHostControlOperationSchema,
@@ -601,6 +602,8 @@ export const SorbetPluginScanOptionsSchema = z
   .object({
     workspace: z.string().trim().min(1).max(4096).optional(),
     skipPiPreflight: z.boolean().optional(),
+    includeCompatibility: z.boolean().optional(),
+    locale: z.string().trim().min(1).max(64).optional(),
   })
   .strict();
 export type SorbetPluginScanOptions = z.infer<typeof SorbetPluginScanOptionsSchema>;
@@ -632,6 +635,27 @@ export const SorbetPluginScanSourceSchema = z
   .strict();
 export type SorbetPluginScanSource = z.infer<typeof SorbetPluginScanSourceSchema>;
 
+export const SorbetPluginDegradedSurfaceSchema = z
+  .object({
+    namespace: z.string().min(1).max(120),
+    member: z.string().min(1).max(200),
+    surface: z.string().min(1).max(240),
+    code: z.string().min(1).max(200),
+    message: z.string().max(4096),
+    filePath: z.string().max(4096).optional(),
+  })
+  .strict();
+export type SorbetPluginDegradedSurface = z.infer<typeof SorbetPluginDegradedSurfaceSchema>;
+
+export const SorbetPluginCompatibilityReportSchema = z
+  .object({
+    source: z.enum(['static', 'observed']),
+    degradedSurfaces: z.array(SorbetPluginDegradedSurfaceSchema).max(256),
+    unverifiedReasons: z.array(z.string().max(1024)).max(64),
+  })
+  .strict();
+export type SorbetPluginCompatibilityReport = z.infer<typeof SorbetPluginCompatibilityReportSchema>;
+
 export const SorbetScannedPluginEntrySchema = z
   .object({
     entryId: z.string().min(1).max(200),
@@ -654,7 +678,8 @@ export const SorbetScannedPluginEntrySchema = z
     configuredEnabled: z.boolean().optional(),
     effectiveEnabled: z.boolean(),
     config: SorbetPluginJsonValueSchema.optional(),
-    status: z.enum(['ready', 'invalid']),
+    status: z.enum(['ready', 'degraded', 'invalid']),
+    compatibility: SorbetPluginCompatibilityReportSchema.optional(),
     diagnostics: z.array(SorbetPluginScanDiagnosticSchema).max(512),
   })
   .strict();
@@ -1416,6 +1441,10 @@ export const LocalMachineRpcRequestSchema = z.discriminatedUnion('method', [
     params: MemoryProviderRequestSchema,
   }).strict(),
   BaseLocalMachineRpcRequestSchema.extend({
+    method: z.literal('machine/memory-repo'),
+    params: MachineMemoryRepoRequestSchema,
+  }).strict(),
+  BaseLocalMachineRpcRequestSchema.extend({
     method: z.literal('machine/git-host-control'),
     params: MachineGitHostControlOperationSchema,
   }).strict(),
@@ -1599,6 +1628,7 @@ export const LocalMachineRpcResultSchema = z.union([
   ProjectProbeLocalMemberResultSchema,
   LocalProjectListBranchesRpcResponseSchema,
   MemoryProviderResponseSchema,
+  MachineMemoryRepoResponseSchema,
   MachineGitHostControlResultSchema,
   IosSimulatorResponseSchema,
   AndroidEmulatorResponseSchema,

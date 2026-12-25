@@ -9,14 +9,21 @@ import { Switch } from '@lody/ui/switch';
 import { Select } from '@lody/ui/select';
 import { toast } from '@/lib/toast';
 import {
+  botModeFeatureEnabledAtom,
   electronSuppressMobilePushWhenFocusedAtom,
+  hiddenSidebarNavItemsAtom,
   mobileKeyboardActionAtom,
+  prLinkOpenDestinationAtom,
   prRemoteImagesEnabledAtom,
   queuedMessageBehaviorAtom,
   sessionSidebarCodeChangesOnlyAtom,
+  setSidebarNavItemVisibility,
   steerForceInterruptAtom,
+  type CustomizableSidebarNavItem,
+  type PrLinkOpenDestination,
 } from '@/atoms';
-import { useAtom } from 'jotai';
+import { useAtom, useAtomValue } from 'jotai';
+import { useWorkspaceFeature } from '@/hooks/use-workspace-feature';
 import { usePlatformCapability } from '@lody/platform/react';
 import { CompactRow, CompactSection } from './compact-layout';
 import { settingContainerClass } from '.';
@@ -132,6 +139,20 @@ function DesktopGeneralSettings() {
   const prImagesHelperId = `${preferenceId}-pr-images-helper`;
   const notificationLabelId = `${preferenceId}-notification-label`;
   const notificationHelperId = `${preferenceId}-notification-helper`;
+  const sidebarBotLabelId = `${preferenceId}-sidebar-bot-label`;
+  const sidebarTodayLabelId = `${preferenceId}-sidebar-today-label`;
+  const sidebarPrsLabelId = `${preferenceId}-sidebar-prs-label`;
+  const sidebarSchedulesLabelId = `${preferenceId}-sidebar-schedules-label`;
+  const botModeEnabled = useAtomValue(botModeFeatureEnabledAtom);
+  const schedulesAllowed = useWorkspaceFeature('schedules');
+  const [hiddenSidebarNavItems, setHiddenSidebarNavItems] = useAtom(hiddenSidebarNavItemsAtom);
+  const hiddenSidebarNavSet = useMemo(
+    () => new Set(hiddenSidebarNavItems),
+    [hiddenSidebarNavItems]
+  );
+  const toggleSidebarNavItem = (item: CustomizableSidebarNavItem, visible: boolean) => {
+    setHiddenSidebarNavItems(setSidebarNavItemVisibility(hiddenSidebarNavItems, item, visible));
+  };
   const [suppressMobilePushWhenFocused, setSuppressMobilePushWhenFocused] = useAtom(
     electronSuppressMobilePushWhenFocusedAtom
   );
@@ -142,6 +163,7 @@ function DesktopGeneralSettings() {
   );
   const [queuedMessageBehavior, setQueuedMessageBehavior] = useAtom(queuedMessageBehaviorAtom);
   const [steerForceInterrupt, setSteerForceInterrupt] = useAtom(steerForceInterruptAtom);
+  const [prLinkOpenDestination, setPrLinkOpenDestination] = useAtom(prLinkOpenDestinationAtom);
   const [prImagesEnabled, setPrImagesEnabled] = useAtom(prRemoteImagesEnabledAtom);
   const [preventSleepEnabled, setPreventSleepEnabled] = useState(true);
   const [advancedOpen, setAdvancedOpen] = useState(false);
@@ -162,6 +184,19 @@ function DesktopGeneralSettings() {
     () => [
       { value: 'send', label: t('settings.input.mobileKeyboardAction.send') },
       { value: 'newline', label: t('settings.input.mobileKeyboardAction.newline') },
+    ],
+    [t]
+  );
+  const prLinkDestinationOptions = useMemo(
+    () => [
+      {
+        value: 'built-in' satisfies PrLinkOpenDestination,
+        label: t('settings.general.prLinkDestination.builtIn', 'PR panel'),
+      },
+      {
+        value: 'browser' satisfies PrLinkOpenDestination,
+        label: t('settings.general.prLinkDestination.browser', 'Default browser'),
+      },
     ],
     [t]
   );
@@ -327,6 +362,36 @@ function DesktopGeneralSettings() {
               />
             </CompactRow>
           ) : null}
+          <CompactRow
+            label={t('settings.general.prLinkDestination.label', 'Pull request links')}
+            info={t(
+              'settings.general.prLinkDestination.helper',
+              'Where pull request links open by default.'
+            )}
+          >
+            <Select.Root
+              items={prLinkDestinationOptions}
+              value={prLinkOpenDestination}
+              onValueChange={(value) => {
+                if (value === 'built-in' || value === 'browser') {
+                  setPrLinkOpenDestination(value);
+                }
+              }}
+            >
+              <div {...stylex.props(styles.select)}>
+                <Select.Trigger>
+                  <Select.Value />
+                </Select.Trigger>
+              </div>
+              <Select.Content>
+                {prLinkDestinationOptions.map((option) => (
+                  <Select.Item key={option.value} value={option.value}>
+                    {option.label}
+                  </Select.Item>
+                ))}
+              </Select.Content>
+            </Select.Root>
+          </CompactRow>
           <ConversationSearchSettingRow />
           <CompactRow
             labelId={notificationLabelId}
@@ -375,6 +440,51 @@ function DesktopGeneralSettings() {
             </CompactRow>
           )}
           <SettingsSubpageRow tabId="keyboard-shortcuts" />
+        </CompactSection>
+
+        <CompactSection
+          title={t('settings.general.sections.sidebar', 'Sidebar')}
+          description={t(
+            'settings.general.sidebar.description',
+            'Choose which navigation items appear in the sidebar.'
+          )}
+        >
+          {botModeEnabled ? (
+            <CompactRow labelId={sidebarBotLabelId} label={t('bot.nav', 'Bot')}>
+              <Switch
+                id="sidebar-nav-bot-toggle"
+                aria-labelledby={sidebarBotLabelId}
+                checked={!hiddenSidebarNavSet.has('bot')}
+                onCheckedChange={(checked) => toggleSidebarNavItem('bot', checked)}
+              />
+            </CompactRow>
+          ) : null}
+          <CompactRow labelId={sidebarTodayLabelId} label={t('today.nav', 'Today')}>
+            <Switch
+              id="sidebar-nav-today-toggle"
+              aria-labelledby={sidebarTodayLabelId}
+              checked={!hiddenSidebarNavSet.has('today')}
+              onCheckedChange={(checked) => toggleSidebarNavItem('today', checked)}
+            />
+          </CompactRow>
+          <CompactRow labelId={sidebarPrsLabelId} label={t('prs.nav', 'Pull Requests')}>
+            <Switch
+              id="sidebar-nav-prs-toggle"
+              aria-labelledby={sidebarPrsLabelId}
+              checked={!hiddenSidebarNavSet.has('prs')}
+              onCheckedChange={(checked) => toggleSidebarNavItem('prs', checked)}
+            />
+          </CompactRow>
+          {schedulesAllowed ? (
+            <CompactRow labelId={sidebarSchedulesLabelId} label={t('schedules.title', 'Schedules')}>
+              <Switch
+                id="sidebar-nav-schedules-toggle"
+                aria-labelledby={sidebarSchedulesLabelId}
+                checked={!hiddenSidebarNavSet.has('schedules')}
+                onCheckedChange={(checked) => toggleSidebarNavItem('schedules', checked)}
+              />
+            </CompactRow>
+          ) : null}
         </CompactSection>
         {isElectron && (
           <CompactSection title={t('settings.general.sections.thisComputer', 'This computer')}>

@@ -67,7 +67,7 @@ const storyPlatform = createLocalPlatformProvider({
   }),
   workspaces: createStaticStore({
     status: 'ready',
-    workspaces: [{ id: STORY_WORKSPACE_ID, name: 'Loro', slug: 'loro', role: 'owner' }],
+    workspaces: [{ id: STORY_WORKSPACE_ID, name: 'Lody', slug: 'lody', role: 'owner' }],
     activeWorkspaceId: STORY_WORKSPACE_ID,
   }),
 });

@@ -1,4 +1,6 @@
 use super::*;
+use crate::support::StaticBackend;
+use crate::support::UnresolvedArtifacts;
 use lody_app::{
     AppQuery, AppResponse, ApplicationService as _, McpCatalogOutcome, parse_lody_catalog_call,
     parse_lody_session_create_options_call,
@@ -10,24 +12,13 @@ use lody_ports::{
     DataPlaneRoom, DataPlaneSyncPort, LocalProjectId, LocalProjectRecord, MachineAccessCheck,
     MachineAccessDecision, MachineId, PortError, PortErrorKind, PortResult, ProfileId,
     ProjectStorePort, RemoteMachinePresence, RemoteSyncHandle, SequentialIdGenerator,
-    StorageLeaseMode, StreamsSyncToken, UserId, VirtualClock, WellKnownDiscoveryDocument,
-    WorkspaceId,
+    StreamsSyncToken, UserId, VirtualClock, WellKnownDiscoveryDocument, WorkspaceId,
 };
 use serde_json::{Value, json};
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
-
-struct CatalogTestArtifacts(ManagedArtifactSource);
-impl ArtifactRegistryPort for CatalogTestArtifacts {
-    fn source(&self) -> &ManagedArtifactSource {
-        &self.0
-    }
-    fn ensure_installed(&self, _: &str, _: &str) -> PortResult<InstalledArtifact> {
-        Err(PortError::new(PortErrorKind::Unavailable, "noop"))
-    }
-}
 
 struct CatalogTestProjects {
     projects: Mutex<Vec<LocalProjectRecord>>,
@@ -145,44 +136,28 @@ impl ControlPlanePort for CatalogControlPlane {
     }
 }
 
-struct CatalogBackend {
-    profile: BackendProfile,
-    cp: CatalogControlPlane,
-}
-
-impl CatalogBackend {
-    fn new(cp: CatalogControlPlane) -> Self {
-        Self {
-            profile: BackendProfile {
-                profile_id: ProfileId("prof-test".to_string()),
-                server_origin: "https://example.invalid".to_string(),
-                discovery: WellKnownDiscoveryDocument {
-                    schema_version: 1,
-                    instance_id: "inst-test".to_string(),
-                    control_api_url: "https://example.invalid/api".to_string(),
-                    auth_issuer_url: "https://example.invalid/auth".to_string(),
-                    site_origin: None,
-                    auth_methods: vec![AuthMethodDescriptor::PersonalAccessToken],
-                    streams_sync_url: None,
-                    blob_service_url: None,
-                    artifact_mirror_url: None,
-                    preview_tunnel_url: None,
-                    iroh_relays: None,
-                    capabilities: CapabilitySet::default(),
-                },
-                network: BackendNetworkPolicy::default(),
+fn catalog_backend(cp: CatalogControlPlane) -> StaticBackend<CatalogControlPlane> {
+    StaticBackend {
+        profile: BackendProfile {
+            profile_id: ProfileId("prof-test".to_string()),
+            server_origin: "https://example.invalid".to_string(),
+            discovery: WellKnownDiscoveryDocument {
+                schema_version: 1,
+                instance_id: "inst-test".to_string(),
+                control_api_url: "https://example.invalid/api".to_string(),
+                auth_issuer_url: "https://example.invalid/auth".to_string(),
+                site_origin: None,
+                auth_methods: vec![AuthMethodDescriptor::PersonalAccessToken],
+                streams_sync_url: None,
+                blob_service_url: None,
+                artifact_mirror_url: None,
+                preview_tunnel_url: None,
+                iroh_relays: None,
+                capabilities: CapabilitySet::default(),
             },
-            cp,
-        }
-    }
-}
-
-impl BackendPort for CatalogBackend {
-    fn profile(&self) -> &BackendProfile {
-        &self.profile
-    }
-    fn control_plane(&self) -> &dyn ControlPlanePort {
-        &self.cp
+            network: BackendNetworkPolicy::default(),
+        },
+        control: Arc::new(cp),
     }
 }
 
@@ -205,34 +180,22 @@ fn build_catalog_runtime(
 
     let runtime = DaemonRuntime::with_settling_timeout(
         DaemonDependencies {
-            machine_id: mid.clone(),
-            identity: Arc::new(StaticMachineIdentity(mid)),
             default_cwd: PathBuf::from("/tmp/lody-catalog-test"),
             shell_command: ("sh".to_string(), vec!["-c".to_string()]),
-            agent_env_builder: Arc::new(|_| BTreeMap::new()),
-            terminal_env_builder: Arc::new(|_| BTreeMap::new()),
-            storage_lease_mode: StorageLeaseMode::OnlineHost,
-            storage_lease: None,
             engine,
             history: Arc::new(MemoryHistory::default()),
             inbox: Arc::new(MemoryInbox::default()),
             projects,
-            schedule_repo: Arc::new(UnavailableScheduleRepo),
-            schedule_ledger: Arc::new(UnavailableScheduleLedger),
-            automation_store: Arc::new(UnavailableAutomationStore),
-            automation_sandbox: Arc::new(UnavailableAutomationSandbox),
-            pr_poller_store: Arc::new(UnavailablePrPollerStore),
-            github_poller: Arc::new(lody_ports::UnavailableGithubPollerClient),
             diff_store: Arc::new(RecordingDiff::default()),
-            artifacts: Arc::new(CatalogTestArtifacts(ManagedArtifactSource::Disabled)),
+            artifacts: Arc::new(UnresolvedArtifacts(ManagedArtifactSource::Disabled)),
             acp: Arc::new(FakeAcpLauncher {
                 cancel_calls: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
             }),
-            pty: Arc::new(lody_ports::UnavailablePtyPort),
             worktree: Arc::new(RecordingWorktree::default()),
             backend,
             clock,
             ids: Arc::new(SequentialIdGenerator::new(1)),
+            ..crate::support::noop_deps(mid.clone())
         },
         Duration::from_millis(50),
     );
@@ -501,7 +464,7 @@ fn lody_catalog_agent_configs_roles_mcp_allowlist_selectors_and_pagination() {
     let mut denied_projects = BTreeSet::new();
     denied_projects.insert((m1.to_string(), "proj-secret".to_string()));
 
-    let backend: Arc<dyn BackendPort> = Arc::new(CatalogBackend::new(CatalogControlPlane {
+    let backend: Arc<dyn BackendPort> = Arc::new(catalog_backend(CatalogControlPlane {
         denied_machines,
         denied_projects,
         fail_error: None,
@@ -1002,7 +965,7 @@ fn lody_catalog_reports_explicit_errors_when_backends_or_stores_are_unavailable(
     }
 
     // 2. Control plane authorization failure -> explicit error, never silent empty
-    let backend: Arc<dyn BackendPort> = Arc::new(CatalogBackend::new(CatalogControlPlane {
+    let backend: Arc<dyn BackendPort> = Arc::new(catalog_backend(CatalogControlPlane {
         denied_machines: BTreeSet::new(),
         denied_projects: BTreeSet::new(),
         fail_error: Some(PortErrorKind::Unavailable),
@@ -1035,6 +998,7 @@ fn lody_catalog_reports_explicit_errors_when_backends_or_stores_are_unavailable(
 
 #[test]
 fn lody_catalog_and_create_options_surface_offline_cloud_machine_auto_wake_without_waking() {
+    use crate::support::StaticBackend;
     use std::sync::atomic::{AtomicUsize, Ordering};
 
     struct CountingCloudCatalogCp {
@@ -1077,20 +1041,6 @@ fn lody_catalog_and_create_options_surface_offline_cloud_machine_auto_wake_witho
         }
     }
 
-    struct CountingCloudCatalogBackend {
-        profile: BackendProfile,
-        cp: CountingCloudCatalogCp,
-    }
-
-    impl BackendPort for CountingCloudCatalogBackend {
-        fn profile(&self) -> &BackendProfile {
-            &self.profile
-        }
-        fn control_plane(&self) -> &dyn ControlPlanePort {
-            &self.cp
-        }
-    }
-
     struct CatalogPresenceHandle;
 
     impl DataPlanePushSink for CatalogPresenceHandle {
@@ -1112,7 +1062,7 @@ fn lody_catalog_and_create_options_surface_offline_cloud_machine_auto_wake_witho
     let ws = WorkspaceId("ws-cat-cloud".to_string());
     let local_mid = "m-local";
     let wake_calls = Arc::new(AtomicUsize::new(0));
-    let backend: Arc<dyn BackendPort> = Arc::new(CountingCloudCatalogBackend {
+    let backend: Arc<dyn BackendPort> = Arc::new(StaticBackend {
         profile: BackendProfile {
             profile_id: ProfileId("prof-cat-cloud".to_string()),
             server_origin: "https://example.invalid".to_string(),
@@ -1132,9 +1082,9 @@ fn lody_catalog_and_create_options_surface_offline_cloud_machine_auto_wake_witho
             },
             network: BackendNetworkPolicy::default(),
         },
-        cp: CountingCloudCatalogCp {
+        control: Arc::new(CountingCloudCatalogCp {
             wake_calls: Arc::clone(&wake_calls),
-        },
+        }),
     });
     let (runtime, hub) = build_catalog_runtime(
         local_mid,

@@ -31,6 +31,17 @@ export const toPublicBrowserId = (sessionId: S.SessionId, instanceId?: string): 
     ? `session-browser-${sessionId}`
     : `session-browser-${sessionId}-${instanceId}`;
 
+export type SessionBrowserUrlNavigationRequest = {
+  readonly id: number;
+  readonly url: string;
+  /**
+   * Chat links are agent/page-authored rather than typed into the address bar,
+   * so `fromPage` defaults to true (private LAN refused; remote loopback
+   * requires explicit Enter approval before opening a tunnel).
+   */
+  readonly fromPage?: boolean;
+};
+
 type PanelProps = Pick<
   React.ComponentProps<typeof ManagedPreviewSurface>,
   'visualAnnotationReferenceKeys' | 'onAddVisualAnnotationToChat' | 'onToggleVisualAnnotationInChat'
@@ -42,6 +53,8 @@ type PanelProps = Pick<
   leadingSlot?: React.ReactNode;
   candidateNavigationRequestId?: number;
   onCandidateNavigationRequestHandled?: (id: number) => void;
+  urlNavigationRequest?: SessionBrowserUrlNavigationRequest | null;
+  onUrlNavigationRequestHandled?: (id: number) => void;
   onTabLabelChange?: (label: string | null) => void;
 };
 type ManagedAddr = S.BrowserAddress & { engine: 'managed-preview'; target: S.PreviewTarget };
@@ -152,9 +165,11 @@ function SessionBrowserPanelController(props: PanelProps) {
     instanceId,
     active = true,
     candidateNavigationRequestId: candReqId = 0,
+    urlNavigationRequest: urlNavReq = null,
     onTabLabelChange,
   } = props;
   const onCand = props.onCandidateNavigationRequestHandled;
+  const onUrlNav = props.onUrlNavigationRequestHandled;
   const { id: sid, machineId: mid } = session;
   const browserKey = toBrowserInstanceKey(sid, instanceId);
   const publicBrowserId = toPublicBrowserId(sid, instanceId);
@@ -190,6 +205,7 @@ function SessionBrowserPanelController(props: PanelProps) {
     pubSeq: 0,
     restoreKey: '',
     handledReq: 0,
+    handledUrlReq: 0,
     localEp: init.state.localEp,
     resumeAddr: init.resumeAddr,
     verifyLocal: init.verifyLocal,
@@ -200,8 +216,8 @@ function SessionBrowserPanelController(props: PanelProps) {
   const isPub = s.cur?.engine === 'public-web';
   const isMgd = s.cur?.engine === 'managed-preview';
   const fgId = !isLocal && isMgd && s.viewerUrl ? s.conn?.endpointId : undefined;
-  const liveRef = useRef({ s, docConn, online, fgId, onCand });
-  liveRef.current = { s, docConn, online, fgId, onCand };
+  const liveRef = useRef({ s, docConn, online, fgId, onCand, onUrlNav });
+  liveRef.current = { s, docConn, online, fgId, onCand, onUrlNav };
   const E = {
     timeout: t('sessions.browser.errors.timeout', 'Remote preview request timed out.'),
     noRt: t('sessions.browser.errors.runtimeUnavailable', 'The session runtime is unavailable.'),
@@ -549,21 +565,28 @@ function SessionBrowserPanelController(props: PanelProps) {
   };
   const isOpenOn = (t: S.PreviewTarget) =>
     isMgd && sameOrg(s.cur!.target, t) && Boolean(s.viewerUrl);
-  let candAddr: S.BrowserAddress | null = null;
-  if (suggested) {
+  const asManaged = (addr: S.BrowserAddress | null): ManagedAddr | null =>
+    addr?.engine === 'managed-preview' && addr.target ? (addr as ManagedAddr) : null;
+  const isReusableManaged = (mgd: ManagedAddr | null): boolean =>
+    Boolean(mgd && (isOpenOn(mgd.target) || findReusable(mgd.target, mgd.logicalUrl, isLocal)));
+  const tryParseAddr = (url: string): S.BrowserAddress | null => {
     try {
-      candAddr = S.parseBrowserAddress(suggested);
+      return S.parseBrowserAddress(url);
     } catch {
-      /* ignore */
+      return null;
     }
-  }
-  const candMgd = candAddr?.engine === 'managed-preview' && candAddr.target ? candAddr : null;
+  };
+  const candAddr = suggested ? tryParseAddr(suggested) : null;
+  const candMgd = asManaged(candAddr);
   const candReuse = suggested
-    ? Boolean(
-        candMgd &&
-        (isOpenOn(candMgd.target!) || findReusable(candMgd.target!, candMgd.logicalUrl, isLocal))
-      )
+    ? isReusableManaged(candMgd)
     : !metaCand && isMgd && Boolean(s.viewerUrl);
+  const urlNavReqId = urlNavReq?.id ?? 0;
+  const urlNavReqUrl = urlNavReq?.url ?? '';
+  const urlNavReqFromPage = urlNavReq?.fromPage !== false;
+  const urlAddr = urlNavReqId > ctrl.handledUrlReq ? tryParseAddr(urlNavReqUrl) : null;
+  const urlMgd = asManaged(urlAddr);
+  const urlReuse = isReusableManaged(urlMgd);
 
   useEffect(() => {
     if (!active) return;
@@ -577,6 +600,13 @@ function SessionBrowserPanelController(props: PanelProps) {
       );
     }
     if (s.busy || s.navPhase) return;
+    if (urlNavReqId > ctrl.handledUrlReq) {
+      if (!isLocal && urlMgd && !urlReuse && s.checking) return;
+      ctrl.handledUrlReq = urlNavReqId;
+      ctrl.resumeAddr = undefined;
+      liveRef.current.onUrlNav?.(urlNavReqId);
+      return tryOpen(urlNavReqUrl, { fromPage: urlNavReqFromPage }, E.badAddr);
+    }
     if (candReqId > ctrl.handledReq) {
       if (!isLocal && !candReuse && s.checking) return;
       if (!suggested)
@@ -586,10 +616,10 @@ function SessionBrowserPanelController(props: PanelProps) {
           ((ctrl.handledReq = candReqId), liveRef.current.onCand?.(candReqId))
         );
       ((ctrl.handledReq = candReqId), liveRef.current.onCand?.(candReqId));
-      if (candMgd && isOpenOn(candMgd.target!)) return;
+      if (candMgd && isOpenOn(candMgd.target)) return;
       return tryOpen(suggested, { approved: candAddr?.targetClass === 'loopback' });
     }
-    if ((!isLocal && s.checking) || s.cur) return;
+    if ((!isLocal && s.checking) || s.cur || s.error) return;
     let next: S.BrowserAddress | undefined = ctrl.resumeAddr;
     let src = 'renderer';
     const tgt = s.conn?.target ?? docTgt;
@@ -622,6 +652,9 @@ function SessionBrowserPanelController(props: PanelProps) {
     synced,
     suggested,
     uid,
+    urlNavReqId,
+    urlNavReqUrl,
+    urlNavReqFromPage,
   ]);
 
   const runPub = (m: 'back' | 'forward' | 'reload' | 'stop') => {
@@ -727,7 +760,9 @@ function SessionBrowserPanelController(props: PanelProps) {
   );
 
   const awaitingCand = active && !candReuse && candReqId > ctrl.handledReq;
-  const navBusy = Boolean(s.busy || s.navPhase || awaitingCand);
+  const awaitingUrl =
+    active && !isLocal && Boolean(urlMgd) && !urlReuse && urlNavReqId > ctrl.handledUrlReq;
+  const navBusy = Boolean(s.busy || s.navPhase || awaitingCand || awaitingUrl);
   const onDiscOnly = () =>
     void (shareUrl
       ? revokePreview(false)
@@ -845,7 +880,7 @@ function SessionBrowserPanelController(props: PanelProps) {
       previewStatus={previewStatus}
       error={s.error ?? null}
       onDismissError={() => setErr(undefined)}
-      navigationPhase={s.navPhase ?? (awaitingCand ? 'resolving-machine' : null)}
+      navigationPhase={s.navPhase ?? (awaitingCand || awaitingUrl ? 'resolving-machine' : null)}
       suggestedAddress={suggested}
     >
       {isPub ? (

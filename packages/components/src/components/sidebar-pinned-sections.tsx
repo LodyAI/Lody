@@ -42,11 +42,7 @@ import { useLatestRef } from '@/hooks/use-latest-ref';
 import { CSS as DndCss } from '@dnd-kit/utilities';
 import { useTranslation } from 'react-i18next';
 import { Eye, EyeOff, FolderPlus, Pencil, SquarePen, Trash2 } from 'lucide-react';
-import { Button } from '@lody/ui/button';
-import { Input } from '@lody/ui/input';
-import { PIN_SECTION_NAME_MAX_LENGTH } from '@lody/shared';
 import { createPortal } from 'react-dom';
-import { Dialog } from '@/ui/dialog';
 import {
   PINNED_DROP_FLIGHT_MS,
   PINNED_DROP_WAIT_MS,
@@ -75,13 +71,16 @@ import {
 } from './pinned-rows-dnd';
 import { Menu } from '@/ui/menu';
 import { Tooltip } from '@lody/ui/tooltip';
-import { toast } from '@/lib/toast';
-import { isImeComposingKeyboardEvent } from '@/lib/ime';
-import { resolveSidebarRowParentId } from '@/lib/session-opened-by-tree';
+import { buildOpenedBySessionTree } from '@/lib/session-opened-by-tree';
+import {
+  PinSectionNameDialog,
+  type PinSectionNameDialogTarget,
+  type SidebarPinSectionMenu,
+} from './pin-section-menu';
 import {
   pinnedDropIndexAt,
+  SIDEBAR_UPDATED_OPENED_BY_TREE_ACCESSORS,
   SidebarUpdatedSessionList,
-  type SidebarPinSectionMenu,
   type SidebarUpdatedSessionListProps,
 } from './sidebar-updated-session-list';
 import type { SidebarUpdatedItem } from './sidebar-updated-session-list';
@@ -162,10 +161,6 @@ export type SidebarPinnedSectionsProps = {
   className?: string;
 };
 
-type NameDialogTarget =
-  | { kind: 'create'; moveItemId?: string }
-  | { kind: 'rename'; sectionId: string; initialName: string };
-
 /**
  * The pinned area: the default section, then the user's sections in their
  * stored order. Each section is one manually ordered list with its own fold.
@@ -190,7 +185,7 @@ export const SidebarPinnedSections = memo(function SidebarPinnedSections({
   className,
 }: SidebarPinnedSectionsProps) {
   const { t } = useTranslation();
-  const [nameDialog, setNameDialog] = useState<NameDialogTarget | null>(null);
+  const [nameDialog, setNameDialog] = useState<PinSectionNameDialogTarget | null>(null);
 
   // Section ids and names only: `sections` is rebuilt on every session update,
   // and anything handed to memoized rows must not change with it.
@@ -291,44 +286,37 @@ export const SidebarPinnedSections = memo(function SidebarPinnedSections({
   const onMoveSection = actions?.onMoveSection;
   const canSortSections = Boolean(onMoveSection) && !listProps.isMobile;
 
-  const propsOrder = useMemo<PinnedRowOrder>(
-    () =>
-      Object.fromEntries(
-        sections.map((section) => [
-          pinSectionKey(section.id),
-          section.items.filter((item) => item.isPinned).map((item) => item.id),
-        ])
-      ),
-    [sections]
-  );
+  // The order holds top-level rows only, as drop indices count them; nested rows
+  // are carried by their parent.
   const rowsById = useMemo(() => {
     const items = new Map<string, SidebarUpdatedItem>();
     const carried = new Map<string, SidebarUpdatedItem[]>();
-    for (const section of sections) for (const item of section.items) items.set(item.id, item);
-    const pinnedOwnerOf = (item: SidebarUpdatedItem): string | null => {
-      const seen = new Set<string>();
-      let cursor: SidebarUpdatedItem | undefined = item;
-      while (cursor && !cursor.isPinned && !seen.has(cursor.id)) {
-        seen.add(cursor.id);
-        const parentId = resolveSidebarRowParentId(cursor);
-        cursor = parentId ? items.get(parentId) : undefined;
+    const order: Record<string, string[]> = {};
+    for (const section of sections) {
+      const roots: string[] = [];
+      for (const node of buildOpenedBySessionTree(
+        section.items,
+        SIDEBAR_UPDATED_OPENED_BY_TREE_ACCESSORS
+      )) {
+        items.set(node.id, node.item);
+        if (node.depth === 0) {
+          roots.push(node.id);
+          continue;
+        }
+        carried.set(node.openedById, [...(carried.get(node.openedById) ?? []), node.item]);
       }
-      return cursor?.isPinned ? cursor.id : null;
-    };
-    for (const item of items.values()) {
-      if (item.isPinned) continue;
-      const owner = pinnedOwnerOf(item);
-      if (owner) carried.set(owner, [...(carried.get(owner) ?? []), item]);
+      order[pinSectionKey(section.id)] = roots;
     }
-    return { items, carried };
+    return { items, carried, order };
   }, [sections]);
+  const propsOrder: PinnedRowOrder = rowsById.order;
   // After a drop the sidebar shows the result until the written order is read
   // back, so neither a row nor a section snaps back to where it came from.
   const [pendingOrder, setPendingOrder] = usePendingUntil(propsOrder, sameRowOrder);
   const rowOrder = pendingOrder ?? propsOrder;
   const itemsBySection = useMemo(() => {
     const bySection = new Map<string, SidebarUpdatedItem[]>();
-    const pinnedIds = new Set(Object.values(rowOrder).flat());
+    const placedIds = new Set(Object.values(rowOrder).flat());
     for (const [key, ids] of Object.entries(rowOrder)) {
       bySection.set(
         key,
@@ -336,7 +324,7 @@ export const SidebarPinnedSections = memo(function SidebarPinnedSections({
           const item = rowsById.items.get(id);
           if (!item) return [];
           const carried = (rowsById.carried.get(id) ?? []).filter(
-            (child) => !pinnedIds.has(child.id)
+            (child) => !placedIds.has(child.id)
           );
           return [item, ...carried];
         })
@@ -357,6 +345,13 @@ export const SidebarPinnedSections = memo(function SidebarPinnedSections({
   const [activeRow, setActiveRow] = useState<string | null>(null);
   const [activeGhost, setActiveGhost] = useState<HTMLElement | null>(null);
   const rowOrderRef = useLatestRef(rowOrder);
+  const rowsByIdRef = useLatestRef(rowsById);
+  /** A row its parent places can be dropped as a mention, but moves nowhere. */
+  const isPlaceable = useCallback(
+    (target: { kind: string; id: string }) =>
+      target.kind === 'row' && !rowsByIdRef.current.items.get(target.id)?.followsParent,
+    [rowsByIdRef]
+  );
   const allowFocusTarget = typeof onDropIntoFocus === 'function';
 
   // Pointer only: rows and section headers hold their own Enter/Space.
@@ -379,39 +374,43 @@ export const SidebarPinnedSections = memo(function SidebarPinnedSections({
     setPinnedPointerDrag(false);
   }, []);
 
-  const handleDragStart = useCallback(({ active, activatorEvent }: DragStartEvent) => {
-    setPinnedPointerDrag(true);
-    const track = (event: PointerEvent) => {
-      pointerRef.current = { x: event.clientX, y: event.clientY };
-    };
-    window.addEventListener('pointermove', track, true);
-    stopPointerTracking.current = () => window.removeEventListener('pointermove', track, true);
-    const target = parsePinnedDndId(active.id);
-    if (target?.kind !== 'row' && target?.kind !== 'child-row') return;
-    setActiveRow(target.id);
-    // Parent drags clone the whole slot (parent + children); child drags clone
-    // only that child row so it separates from its parent.
-    const slotAttr = target.kind === 'child-row' ? 'data-pin-child-node' : 'data-pin-node';
-    const slot = Array.from(document.querySelectorAll(`[${slotAttr}]`)).find(
-      (node) => node.getAttribute(slotAttr) === target.id
-    );
-    const ghost = slot ? (slot.cloneNode(true) as HTMLElement) : null;
-    if (ghost) {
-      // The copy keeps the row's look, not its drag state.
-      ghost.style.transform = '';
-      ghost.style.transition = '';
-      ghost.style.opacity = '';
-      ghost.style.pointerEvents = 'none';
-    }
-    setActiveGhost(ghost);
-    // The row's slot closes and conversation surfaces light up, as for a native drag.
-    // The overlay keeps the grab offset: Today aims a drop with the copy's left edge.
-    const grabX = dndPointerPoint({ activatorEvent, delta: { x: 0, y: 0 } })?.x;
-    armSessionMentionDrag(
-      target.id,
-      slot && grabX !== undefined ? grabX - slot.getBoundingClientRect().left : undefined
-    );
-  }, []);
+  const handleDragStart = useCallback(
+    ({ active, activatorEvent }: DragStartEvent) => {
+      setPinnedPointerDrag(true);
+      const track = (event: PointerEvent) => {
+        pointerRef.current = { x: event.clientX, y: event.clientY };
+      };
+      window.addEventListener('pointermove', track, true);
+      stopPointerTracking.current = () => window.removeEventListener('pointermove', track, true);
+      const target = parsePinnedDndId(active.id);
+      if (target?.kind !== 'row' && target?.kind !== 'child-row') return;
+      setActiveRow(target.id);
+      // Parent drags clone the whole slot (parent + children); child drags clone
+      // only that child row so it separates from its parent.
+      const slotAttr = target.kind === 'child-row' ? 'data-pin-child-node' : 'data-pin-node';
+      const slot = Array.from(document.querySelectorAll(`[${slotAttr}]`)).find(
+        (node) => node.getAttribute(slotAttr) === target.id
+      );
+      const ghost = slot ? (slot.cloneNode(true) as HTMLElement) : null;
+      if (ghost) {
+        // The copy keeps the row's look, not its drag state.
+        ghost.style.transform = '';
+        ghost.style.transition = '';
+        ghost.style.opacity = '';
+        ghost.style.pointerEvents = 'none';
+      }
+      setActiveGhost(ghost);
+      // The row's slot closes and conversation surfaces light up, as for a native drag.
+      // The overlay keeps the grab offset: Today aims a drop with the copy's left edge.
+      const grabX = dndPointerPoint({ activatorEvent, delta: { x: 0, y: 0 } })?.x;
+      armSessionMentionDrag(
+        target.id,
+        slot && grabX !== undefined ? grabX - slot.getBoundingClientRect().left : undefined,
+        isPlaceable(target)
+      );
+    },
+    [isPlaceable]
+  );
 
   // Aim the drag at the section under the pointer: its rows open a gap there.
   const handleDragMove = useCallback(
@@ -420,10 +419,12 @@ export const SidebarPinnedSections = memo(function SidebarPinnedSections({
       if (dragged?.kind !== 'row' && dragged?.kind !== 'child-row') return;
       const point = pointerOf(event);
       setPinnedPointerTarget(
-        point ? pinnedPointerTargetAt(point, dragged.id, allowFocusTarget) : null
+        point && isPlaceable(dragged)
+          ? pinnedPointerTargetAt(point, dragged.id, allowFocusTarget)
+          : null
       );
     },
-    [allowFocusTarget]
+    [allowFocusTarget, isPlaceable]
   );
 
   const handleDragEnd = useCallback(
@@ -447,6 +448,10 @@ export const SidebarPinnedSections = memo(function SidebarPinnedSections({
       const point = pointerOf(event);
       // Released over a conversation or the new-chat composer: a mention, not a move.
       if (point && dropSessionMentionAtPoint(point.x, point.y, dragged.id)) {
+        endPointerDrag();
+        return;
+      }
+      if (!isPlaceable(dragged)) {
         endPointerDrag();
         return;
       }
@@ -498,6 +503,7 @@ export const SidebarPinnedSections = memo(function SidebarPinnedSections({
       onDropItem,
       onMoveSection,
       propsOrder,
+      isPlaceable,
       rowOrderRef,
       setPendingOrder,
       setPendingSectionIds,
@@ -991,84 +997,6 @@ function PinSectionMenuItems({
   );
 }
 
-function PinSectionNameDialog({
-  target,
-  onClose,
-  onSubmit,
-}: {
-  target: NameDialogTarget | null;
-  onClose: () => void;
-  onSubmit: (name: string) => Promise<void>;
-}) {
-  const { t } = useTranslation();
-  const initialName = target?.kind === 'rename' ? target.initialName : '';
-  const [draft, setDraft] = useState(initialName);
-  const [saving, setSaving] = useState(false);
-  const [openFor, setOpenFor] = useState<NameDialogTarget | null>(null);
-  if (target !== openFor) {
-    // Reset the field whenever the dialog opens for a new target.
-    setOpenFor(target);
-    setDraft(initialName);
-    setSaving(false);
-  }
-  const name = draft.trim();
-  const submit = async () => {
-    if (!name || saving) return;
-    try {
-      setSaving(true);
-      await onSubmit(name);
-      onClose();
-    } catch (error: unknown) {
-      toast.error(error instanceof Error ? error.message : String(error));
-    } finally {
-      setSaving(false);
-    }
-  };
-  return (
-    <Dialog.Root
-      open={target !== null}
-      onOpenChange={(open) => {
-        if (!open && !saving) onClose();
-      }}
-    >
-      <Dialog.Content xstyle={sectionStyles.nameDialog}>
-        <Dialog.Header xstyle={sectionStyles.nameDialogHeader}>
-          <Dialog.Title>
-            {target?.kind === 'rename'
-              ? t('sidebar.pinSections.renameTitle', 'Rename Section')
-              : t('sidebar.pinSections.createTitle', 'New Section')}
-          </Dialog.Title>
-        </Dialog.Header>
-        <div {...stylex.props(sectionStyles.nameDialogBody)}>
-          <Input
-            autoFocus
-            value={draft}
-            disabled={saving}
-            maxLength={PIN_SECTION_NAME_MAX_LENGTH}
-            placeholder={t('sidebar.pinSections.namePlaceholder', 'Section name')}
-            aria-label={t('sidebar.pinSections.namePlaceholder', 'Section name')}
-            onChange={(event) => setDraft(event.target.value)}
-            onKeyDown={(event) => {
-              if (event.key === 'Enter' && !isImeComposingKeyboardEvent(event)) {
-                event.preventDefault();
-                void submit();
-              }
-            }}
-          />
-        </div>
-        <Dialog.Footer xstyle={sectionStyles.nameDialogFooter}>
-          <Button variant="secondary" size="small" onClick={onClose} disabled={saving}>
-            {t('common.cancel', 'Cancel')}
-          </Button>
-          <Button size="small" onClick={() => void submit()} disabled={saving || !name}>
-            {t('common.save', 'Save')}
-          </Button>
-        </Dialog.Footer>
-      </Dialog.Content>
-    </Dialog.Root>
-  );
-}
-
 const sectionStyles = stylex.create({
   hiddenRowsHint: {
     display: 'flex',
@@ -1098,28 +1026,6 @@ const sectionStyles = stylex.create({
     backgroundColor: uiColors.elevatedBackground,
   },
   visibilityMenu: { minWidth: '200px' },
-  nameDialog: {
-    maxWidth: '24rem',
-    gap: 0,
-    overflow: 'hidden',
-    padding: { default: 0, '@media (min-width: 640px)': 0 },
-  },
-  nameDialogHeader: {
-    paddingInline: { default: appSpace[4], '@media (min-width: 640px)': appSpace[5] },
-    paddingBlock: appSpace[4],
-    paddingRight: { default: appSpace[12], '@media (min-width: 640px)': appSpace[12] },
-    textAlign: 'start',
-  },
-  nameDialogTitle: { fontSize: uiText.bodySize, lineHeight: uiText.bodyLeading },
-  nameDialogBody: {
-    paddingInline: { default: appSpace[4], '@media (min-width: 640px)': appSpace[5] },
-    paddingBlock: appSpace[4],
-  },
-  nameDialogFooter: {
-    backgroundColor: uiColors.secondaryBackground,
-    paddingInline: { default: appSpace[4], '@media (min-width: 640px)': appSpace[5] },
-    paddingBlock: appSpace[3],
-  },
 });
 
 const pinStyles = stylex.create({

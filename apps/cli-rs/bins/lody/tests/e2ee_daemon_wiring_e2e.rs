@@ -680,7 +680,7 @@ impl RunningDaemon {
         let home_srv = effective_data_dir.to_path_buf();
         let ext_shutdown = shutdown.child_token();
         let server_task = tokio::spawn(async move {
-            if let Err(err) = lody_entry::serve_local_daemon_with_options(
+            if let Err(err) = lody_entry::serve_local_daemon(
                 &data_dir_srv,
                 &home_srv,
                 "local",

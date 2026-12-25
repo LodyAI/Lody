@@ -9,11 +9,14 @@ import { Button } from '@lody/ui/button';
 // The product adapter mounts the window drag strip on the overlay, so the desktop
 // window stays movable while the confirmation is open.
 import { AlertDialog } from '@/ui/dialog';
-import { colors } from '@lody/ui/tokens/colors.stylex';
-import { space, text } from '@lody/ui/tokens/scales.stylex';
+import { colors, shadow } from '@lody/ui/tokens/colors.stylex';
+import { corner, radius, space, text } from '@lody/ui/tokens/scales.stylex';
 import * as stylex from '@stylexjs/stylex';
+import { Cpu } from 'lucide-react';
 
 type Pairing = Awaited<ReturnType<NonNullable<E2eeWorkspaceRuntime['prepareLocalAgent']>>>;
+/** A click, a bounded check while waiting, or the page asking on the user's behalf. */
+type Trigger = 'click' | 'recheck' | 'ask';
 type Runtime = Pick<
   E2eeWorkspaceRuntime,
   'prepareLocalAgent' | 'admitLocalAgent' | 'status' | 'resetLocalAgent' | 'resetIdentity'
@@ -39,18 +42,50 @@ const withinDeadline = <T,>(work: Promise<T>) =>
       }
     );
   });
+// The same card as the other encrypted-workspace prompts above the composer.
 const styles = stylex.create({
   notice: {
+    boxSizing: 'border-box',
+    display: 'flex',
+    alignItems: 'center',
+    gap: space[4],
+    padding: space[4],
+    borderRadius: radius.large,
+    cornerShape: corner.shape,
+    backgroundColor: colors.elevatedBackground,
+    boxShadow: shadow.card,
+    color: colors.label,
+  },
+  icon: { flexShrink: 0, color: colors.secondaryLabel },
+  body: {
+    display: 'flex',
+    flexGrow: 1,
+    flexWrap: 'wrap',
+    alignItems: 'center',
+    columnGap: space[3],
+    rowGap: space[2],
+    minWidth: 0,
+  },
+  copy: {
     display: 'flex',
     flexDirection: 'column',
-    alignItems: 'flex-start',
-    gap: space[2],
-    marginBottom: space[3],
-    color: colors.secondaryLabel,
+    gap: '2px',
+    flexGrow: 1,
+    flexBasis: '16rem',
+    minWidth: 0,
+  },
+  title: {
+    margin: 0,
+    fontSize: text.bodySize,
+    lineHeight: text.bodyLeading,
+    fontWeight: 500,
+  },
+  message: {
+    margin: 0,
     fontSize: text.subheadlineSize,
     lineHeight: text.subheadlineLeading,
+    color: colors.secondaryLabel,
   },
-  message: { margin: 0 },
 });
 
 /** Whether the local CLI currently runs this workspace, from its reported runtime state;
@@ -74,6 +109,8 @@ export function E2eeLocalAgentApproval(props: {
   runtime: Runtime | undefined;
   enabled: boolean;
   localAgentRunning: boolean | null;
+  /** Opens the confirmation without a click. Consent itself stays with the user. */
+  askNow?: boolean;
 }) {
   // No pairing, approval or phase crosses to another workspace.
   return <LocalAgentApproval key={props.workspaceId} {...props} />;
@@ -84,11 +121,13 @@ function LocalAgentApproval({
   runtime,
   enabled,
   localAgentRunning,
+  askNow = false,
 }: {
   workspaceId: string;
   runtime: Runtime | undefined;
   enabled: boolean;
   localAgentRunning: boolean | null;
+  askNow?: boolean;
 }) {
   const { t } = useTranslation();
   const [phase, setPhase] = useState<
@@ -133,7 +172,13 @@ function LocalAgentApproval({
   const attempt = useRef(0);
   const current = (owner: number) => active.current && attempt.current === owner;
   const [recheck, setRecheck] = useState(0);
-  const prepareRef = useRef<(automatic: boolean) => Promise<void>>(async () => {});
+  const prepareRef = useRef<(trigger: Trigger) => Promise<void>>(async () => {});
+  const asked = useRef(false);
+  useEffect(() => {
+    if (!askNow || asked.current || localAgentRunning !== false || available !== true) return;
+    asked.current = true;
+    void prepareRef.current('ask');
+  }, [askNow, localAgentRunning, available]);
   // A running workspace answers an idle offer or a pending activation. An attempt the
   // user is in the middle of (confirming, admitting, recovering) keeps its own phase.
   const runningHere = localAgentRunning === true && (phase === 'idle' || phase === 'waiting');
@@ -143,7 +188,7 @@ function LocalAgentApproval({
     if (phase !== 'waiting' || runningHere || recheck >= LOCAL_AGENT_RECHECK_DELAYS_MS.length)
       return undefined;
     let visibilityWait: (() => void) | undefined;
-    const run = () => void prepareRef.current(true);
+    const run = () => void prepareRef.current('recheck');
     const timer = window.setTimeout(() => {
       if (document.visibilityState !== 'hidden') return run();
       const visible = () => {
@@ -201,10 +246,10 @@ function LocalAgentApproval({
       fail(owner, error);
     }
   };
-  const prepare = async (automatic = false) => {
+  const prepare = async (trigger: Trigger) => {
     if (busy) return;
     // A click starts a fresh round of automatic checks; an automatic check uses one.
-    setRecheck((count) => (automatic ? count + 1 : 0));
+    setRecheck((count) => (trigger === 'recheck' ? count + 1 : 0));
     const owner = ++attempt.current;
     setPhase('preparing');
     try {
@@ -226,6 +271,8 @@ function LocalAgentApproval({
       // continues without asking again. A lost CLI identity (`admitted: false`) asks again.
       if (approved.current && (previousSession === material.pairingSessionId || material.admitted))
         await admit(material, owner);
+      // An admitted machine that is still starting needs no question of its own accord.
+      else if (trigger === 'ask' && material.admitted) setPhase('idle');
       else {
         approved.current = false;
         setPhase('confirm');
@@ -238,35 +285,42 @@ function LocalAgentApproval({
   return (
     <>
       <section {...stylex.props(styles.notice)} aria-label={t('e2ee.localAgent.title')}>
-        <p {...stylex.props(styles.message)} role={phase === 'error' ? 'alert' : 'status'}>
-          {t(
-            phase === 'waiting'
-              ? admitted
-                ? 'e2ee.localAgent.waiting'
-                : 'e2ee.localAgent.preparationPending'
-              : phase === 'error'
-                ? admitted
-                  ? 'e2ee.localAgent.admittedRetry'
-                  : approved.current
-                    ? 'e2ee.localAgent.approvedRetry'
-                    : 'e2ee.localAgent.retryHelp'
-                : 'e2ee.localAgent.description'
-          )}
-        </p>
-        <Button
-          size="small"
-          variant="secondary"
-          disabled={busy}
-          onClick={() => void prepare(false)}
-        >
-          {t(
-            busy
-              ? 'e2ee.localAgent.working'
-              : phase === 'waiting' || phase === 'error'
-                ? 'common.tryAgain'
-                : 'e2ee.localAgent.enable'
-          )}
-        </Button>
+        <Cpu size={24} aria-hidden="true" {...stylex.props(styles.icon)} />
+        <div {...stylex.props(styles.body)}>
+          <div {...stylex.props(styles.copy)}>
+            <p {...stylex.props(styles.title)}>{t('e2ee.localAgent.title')}</p>
+            <p {...stylex.props(styles.message)} role={phase === 'error' ? 'alert' : 'status'}>
+              {t(
+                phase === 'waiting'
+                  ? admitted
+                    ? 'e2ee.localAgent.waiting'
+                    : 'e2ee.localAgent.preparationPending'
+                  : phase === 'error'
+                    ? admitted
+                      ? 'e2ee.localAgent.admittedRetry'
+                      : approved.current
+                        ? 'e2ee.localAgent.approvedRetry'
+                        : 'e2ee.localAgent.retryHelp'
+                    : 'e2ee.localAgent.description'
+              )}
+            </p>
+          </div>
+          <Button
+            size="small"
+            variant="secondary"
+            shape="pill"
+            disabled={busy}
+            onClick={() => void prepare('click')}
+          >
+            {t(
+              busy
+                ? 'e2ee.localAgent.working'
+                : phase === 'waiting' || phase === 'error'
+                  ? 'common.tryAgain'
+                  : 'e2ee.localAgent.enable'
+            )}
+          </Button>
+        </div>
       </section>
       {phase === 'error' && (
         <E2eeIdentityRecovery

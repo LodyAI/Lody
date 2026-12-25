@@ -1,97 +1,99 @@
 ---
 title: Team Features
-description: Use Lody team features to invite members, manage permissions, share sessions, inspect usage, and control machine visibility.
+description: Invite workspace members, configure Owner/Admin/Member permissions, control machine and resource visibility, filter teammate sessions, track AI usage, and export workspace data.
 ---
 
 # Team Features
 
-Lody has supported team collaboration from day one. You can share agent configs and full
-conversation context with your team. More team capabilities are planned, including shared docs,
-member mentions, and task management.
-
-To invite a teammate **into an existing coding agent session** so they can continue the same
-conversation, diffs, and worktree — not just read a transcript — see
-[Share a Coding Agent Session](/docs/session-handoff). A share link is a record, not that
-live handoff: [Share Link vs Live Handoff](/docs/compare/share-link-vs-live-handoff).
-
-To run several agents at once — isolated worktrees, mixed models, and team-visible sessions — see
-[Parallel Coding Agents](/docs/parallel-agents).
+Lody workspaces let teams collaborate around shared projects, [Agent Roles](/docs/agent-roles), live [session handoffs](/docs/session-handoff), and [Today](/docs/today-notes) notes — while keeping every member's personal laptop private until explicitly shared.
 
 ## Invite Members
 
-Go to **Settings** -> **Members**, then click **Invite Member**.
-Enter the member's email and choose their role before sending the invite.
+<SettingsSpotlightPreview locale="en" target="members" />
 
-After inviting, the member receives an email invitation. You can also copy the invite link and send
-it manually.
+Workspace **Owners** and **Admins** manage membership under **Settings → Members**:
 
-## Monthly seat discount
+1. Click **Invite Member**, enter the teammate's email address, and choose their role.
+2. They receive an email invite, or you can copy the invite link and share it directly.
+3. Use the row actions on the right of the member list to change a member's role or remove them from the workspace.
 
-Workspace admins can redeem a monthly seat code in billing settings. The workspace pays 70% of
-the standard monthly price for seats, including extra seats. If you already pay monthly, the
-discount starts at renewal. Canceling or switching to standard annual billing keeps the discount
-for your next monthly subscription. Offers cannot be combined. Once a replacement you confirm
-takes effect, the original discount is permanently lost.
+## Roles & permissions
 
-## Change Member Permissions
+| Capability | Owner | Admin | Member |
+| --- | --- | --- | --- |
+| Start sessions, use shared machines & shared roles, edit Today | Yes | Yes | Yes |
+| Share or unshare **own** machines, local projects, and private roles | Yes | Yes | Yes |
+| Invite & remove members, change Member/Admin roles | Yes | Yes | No |
+| Manage workspace settings, billing & integrations | Yes | Yes | No |
+| Workspace data **Import & export** | Yes | Yes | No |
+| Transfer or delete workspace / manage Owner role | Yes | No | No |
 
-Workspace owners and admins can change a member's permissions from the edit action on the right side
-of the member list.
+## Resource visibility matrix
 
-## Remove Members
+Joining a workspace never exposes your local machine or secrets. Each resource has a clear default boundary:
 
-Workspace owners and admins can remove members using the remove action on the right side of the
-member list.
-
-## View Other Members' Sessions
-
-On the home page, use the sidebar filter to switch between **My Tasks** and **All Tasks** (on
-mobile, **Team Tasks**). The list defaults to **All Tasks**. Avatars indicate who started each
-session.
-
-On desktop, the same filter's **Tasks** submenu lists every teammate as a checkbox row (or press
-`F` in the sidebar to jump straight to the applied filter): tick people to narrow the list to the
-sessions they own — typing a few letters jumps to matching names. The sidebar then shows a bar such
-as **Owner is any of Alice, Bob +3** above the list. Click the names to change who is chosen, or
-the cross to return to **All Tasks**.
-
-## Token Usage by Member
-
-In **Settings** -> **AI Usage**, you can view total AI token usage and trend charts. Use
-**By member** to review usage breakdowns by member.
-
-<img src="/_docs-assets/token-by-member.png" alt="" />
+| Resource | Default visibility | How sharing works |
+| --- | --- | --- |
+| **Machines** | Private | Owner toggles **Share machine** under **Settings → Machines** |
+| **Local Projects** | Private | Machine owner toggles team visibility on the project (or via **Share with team…**) |
+| **Sessions** | Private if on a private machine | Visible in **All Tasks** once the owning machine (and local project) is shared |
+| **Agent Roles** | Private | Creator toggles **Share with workspace** (runs on its bound machine; no secrets stored) |
+| **AI Providers** | Per-machine local config | Credentials stay on the machine; teammates invoke them only when that machine is shared |
+| **MCP Servers** | Per-machine / workspace config | Configured per machine or attached per session/schedule |
 
 ## Team Machine Visibility
 
-Every machine you register is **private by default**. Joining someone else's workspace does not
-expose your own dev machine, and other members can neither see it in their machine list nor start
-sessions on it.
+Every machine you connect to Lody is **private by default**. Joining another team's workspace does not make your personal computer visible to teammates, and nobody else can run tasks on it unless you opt in.
 
-When you want teammates to reach a specific machine — for example a shared build server or a
-cloud worker — you can explicitly share it with the workspace.
+### Share or unshare a machine
 
-### Share a machine
+<SettingsSpotlightPreview locale="en" target="machines-share" />
 
-1. Go to **Settings** -> **Machines**.
-2. Find the machine under **My Machines**.
-3. Toggle **Share machine** on.
+1. Open **Settings → Machines**.
+2. Locate the device under **My Machines**.
+3. Toggle **Share machine** on (only the machine owner can change this setting).
 
-The machine then shows up under **Team Machines** for other members, and they can select it when
-creating a session. You can flip the toggle back off at any time; once un-shared, the machine
-disappears from other members' machine lists and their session sidebars stop receiving
-conversations running on it.
+What changes immediately when shared:
 
-Only the owner of a machine can change its sharing state.
+- **Machine list:** the machine appears under **Team Machines** for every workspace member. Private devices stay exclusively under the owner's **My Machines**.
+- **Session creation:** members can launch sessions only on their own machines plus currently shared team machines.
+- **Sidebar sync:** conversations on private machines never sync into other members' sidebars. Toggling **Share machine** back off hides the machine and stops syncing its sessions to teammates immediately.
 
-### What "shared" means
+## Filter teammate sessions in All Tasks
 
-- **List visibility**: shared machines appear in the `Team Machines` section of every member's
-  machine settings. Un-shared machines stay under the owner's `My Machines` only.
-- **Session reachability**: sessions can only be created on machines the creator has access to —
-  their own machines, plus any currently shared team machines.
-- **Conversation sidebar**: sessions running on an un-shared machine do not sync into other
-  members' sidebars.
+In the home sidebar, switch between **My Tasks** and **All Tasks** (on mobile, **Team Tasks**) — the list defaults to **All Tasks**, with member avatars indicating who owns each session.
 
-Joining a workspace and granting access to your machines are fully decoupled — you can invite
-teammates without worrying that your personal laptop becomes a shared worker.
+On desktop, open the **Tasks** filter submenu (or press `F` in the sidebar) to check specific teammates — type a few letters to jump straight to a name. The sidebar displays an active filter bar such as **Owner is any of Alice, Bob +3**; click the names to adjust or `×` to return to **All Tasks**.
+
+<SessionListPreview locale="en" />
+
+## Track AI usage by member
+
+Open **Settings → AI Usage** to review token totals, estimated cost breakdowns, and time-range trends (`24h`, `7d`, `30d`, all time), broken down by **model** and **member**. See [Usage & Quota](/docs/usage-and-quota) for pricing and partial-cost notes.
+
+<UsagePreview locale="en" />
+
+## Workspace export & import
+
+Workspace Owners and Admins can back up or migrate a workspace under **Settings → Workspace → Import & export** (desktop) or through the CLI (`lody workspace export --out <file>` and `lody workspace import <file>`).
+
+<Callout type="warn" title="Export bundles are plaintext">
+  A workspace export bundle includes conversations, metadata, Today notes, and attachments in plaintext. Store exported archives securely and delete temporary copies when finished.
+</Callout>
+
+## Next
+
+<Cards>
+  <Card href="/docs/session-handoff" title="Share & Hand Off a Session">
+    Invite a teammate into an existing session so they continue the live worktree and diffs.
+  </Card>
+  <Card href="/docs/usage-and-quota" title="Usage & Quota">
+    Monitor provider rate-limit windows, token usage, and estimated spend.
+  </Card>
+  <Card href="/docs/machines" title="Machines">
+    Connect laptops, Linux servers, and shared build machines to your workspace.
+  </Card>
+  <Card href="/docs/agent-roles" title="Agent Roles">
+    Share reusable machine, model, and prompt presets across your workspace.
+  </Card>
+</Cards>

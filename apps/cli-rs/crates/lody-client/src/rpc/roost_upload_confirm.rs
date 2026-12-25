@@ -2,19 +2,26 @@
 //! Electron `native-roost-client.ts` (`REQ-WRITE-22`), with unified `ReceiveHalted`,
 //! live E2EE custody, and `ReadOnlyRole` precedence across every sync outcome arm.
 
+use std::collections::HashSet;
 use std::time::Duration;
 
-use lody_ports::{PortErrorKind, SessionId, WorkspaceId, WorkspaceSecurityMode};
+use lody_ports::{PortErrorKind, PortResult, SessionId, WorkspaceId, WorkspaceSecurityMode};
 use loro_repo_client::loro_repo_types::{
-    ProtectFailureKind, RemoteHealthState, RepoError, RoomKey,
+    ProtectFailureKind, RemoteHealthState, RepoError, RoomKey, RoomKind,
 };
-use loro_repo_client::{ClientError, Namespace};
+use loro_repo_client::{ClientError, Namespace, RoostHandle};
 use serde_json::json;
 
+use super::roost_ops::map_roost_read_error;
+use super::roost_write::{AtomicRoostWriteResult, ROOST_UPLOAD_ACK_TIMEOUT_MS};
 use crate::e2ee::E2eeStateV2;
-use crate::error::{is_streams_http_403_client_err, map_client_err};
+use crate::error::{is_streams_http_403_client_err, map_client_err, push_rooms};
 use crate::port::WorkspaceRolePolicy;
-use crate::rooms::DEFAULT_REMOTE_ID;
+use crate::rooms::{DEFAULT_REMOTE_ID, session_roost_id};
+use crate::roost_index_client::{
+    UnconfirmedUploadRecord, clear_room_unconfirmed_uploads_matching, load_suppressed_turn_ids,
+    roost_supersessions_sealed, upsert_unconfirmed_upload,
+};
 use crate::runtime::LodyClientRuntime;
 use crate::session_sync::WorkspaceSessionCoordinator;
 use crate::session_sync_recovery::find_workspace_remote_status;
@@ -25,14 +32,12 @@ use crate::session_sync_roost::{
 
 /// RAII guard ensuring a physical Roost turn marked in-flight in `session_coord` is always
 /// unmarked on exit or cancellation (`REQ-GATE-10`).
-#[allow(dead_code)]
 pub(crate) struct InFlightUploadGuard<'a> {
     session_coord: &'a WorkspaceSessionCoordinator,
     sid: &'a SessionId,
     physical_turn_id: Option<String>,
 }
 
-#[allow(dead_code)]
 impl<'a> InFlightUploadGuard<'a> {
     pub(crate) fn new(
         session_coord: &'a WorkspaceSessionCoordinator,
@@ -67,6 +72,171 @@ impl Drop for InFlightUploadGuard<'_> {
     }
 }
 
+/// Coordinates `InFlightUploadGuard`, pre-sync `lody_mc_supp_v1` snapshots, durable
+/// `UnconfirmedUploadRecord` persistence (`last_error_403`), and post-confirm clearing
+/// for one sealed Roost turn (`REQ-GATE-10`, `REQ-WRITE-14`).
+pub(crate) struct RoostPendingUploadTracker<'a> {
+    roost: RoostHandle,
+    session_coord: &'a WorkspaceSessionCoordinator,
+    sid: &'a SessionId,
+    guard: InFlightUploadGuard<'a>,
+    record: Option<UnconfirmedUploadRecord>,
+    pre_sync_suppressed: HashSet<String>,
+    needs_remote_confirm: bool,
+}
+
+impl<'a> RoostPendingUploadTracker<'a> {
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) async fn begin(
+        runtime: &LodyClientRuntime,
+        ns: &Namespace,
+        ws: &WorkspaceId,
+        sid: &'a SessionId,
+        session_coord: &'a WorkspaceSessionCoordinator,
+        write_res: &AtomicRoostWriteResult,
+        kind: &str,
+        business_id: &str,
+        now_ms: u64,
+        remote_configured: bool,
+    ) -> PortResult<Self> {
+        let track_suppression = remote_configured
+            || runtime.remote_streams_configured()
+            || !runtime.is_running()
+            || runtime.read_only_offline()
+            || is_workspace_receive_halted(runtime, ns, ws);
+        let roost = ns.roost(session_roost_id(ws, sid));
+        let guard = InFlightUploadGuard::new(session_coord, sid, write_res.turn_id_hex.as_deref());
+        let mut pre_sync_suppressed = if track_suppression {
+            match load_suppressed_turn_ids(&roost).await {
+                Ok(set) => set,
+                Err(err) => return Err(map_roost_read_error(runtime, ws, err).await),
+            }
+        } else {
+            HashSet::new()
+        };
+        let mut record = None;
+        if track_suppression && let Some(ref tid) = write_res.turn_id_hex {
+            let tid_lower = tid.to_ascii_lowercase();
+            let rec = UnconfirmedUploadRecord {
+                physical_turn_id: tid_lower.clone(),
+                kind: Some(kind.to_string()),
+                business_id: Some(business_id.to_string()),
+                item_index: None,
+                request_id: None,
+                outcome_hash: None,
+                last_error_403: false,
+                created_at_ms: i64::try_from(now_ms).unwrap_or(i64::MAX),
+            };
+            if !write_res.replayed {
+                if let Err(err) = upsert_unconfirmed_upload(&roost, &rec).await {
+                    return Err(map_roost_read_error(runtime, ws, err).await);
+                }
+                pre_sync_suppressed.insert(tid_lower);
+                record = Some(rec);
+            } else if pre_sync_suppressed.contains(&tid_lower) {
+                record = Some(rec);
+            }
+        }
+        Ok(Self {
+            roost,
+            session_coord,
+            sid,
+            guard,
+            record,
+            pre_sync_suppressed,
+            needs_remote_confirm: track_suppression,
+        })
+    }
+
+    pub(crate) async fn finish(
+        self,
+        runtime: &LodyClientRuntime,
+        ws: &WorkspaceId,
+        outcome: &RoostUploadOutcome,
+    ) -> PortResult<()> {
+        match outcome {
+            RoostUploadOutcome::Confirmed => {
+                self.guard.finish();
+                if self.needs_remote_confirm
+                    && !self.pre_sync_suppressed.is_empty()
+                    && let Err(err) = clear_room_unconfirmed_uploads_matching(
+                        &self.roost,
+                        &self.pre_sync_suppressed,
+                        || self.session_coord.in_flight_uploads_for(self.sid),
+                    )
+                    .await
+                {
+                    return Err(map_roost_read_error(runtime, ws, err).await);
+                }
+            }
+            RoostUploadOutcome::WriteBlocked { .. } | RoostUploadOutcome::Terminal { .. } => {
+                if let Some(mut rec) = self.record {
+                    rec.last_error_403 = true;
+                    if let Err(err) = upsert_unconfirmed_upload(&self.roost, &rec).await {
+                        lody_telemetry::tracing::debug!(
+                            workspace_id = %ws.0,
+                            session_id = %self.sid.0,
+                            ?err,
+                            "failed to persist last_error_403 on unconfirmed Roost upload"
+                        );
+                    }
+                }
+                self.guard.finish();
+            }
+            RoostUploadOutcome::OfflineOrTimeout { .. } => {
+                self.guard.finish();
+            }
+        }
+        Ok(())
+    }
+}
+
+/// Decisions live only in the history room. Unrelated control document writes cannot
+/// establish or prevent their acknowledgement.
+pub(super) async fn confirm_decision_upload(
+    runtime: &LodyClientRuntime,
+    ns: &Namespace,
+    ws: &WorkspaceId,
+    sid: &SessionId,
+    session_coord: &WorkspaceSessionCoordinator,
+    tracker: Option<RoostPendingUploadTracker<'_>>,
+) -> PortResult<RoostUploadOutcome> {
+    let pending = if tracker.is_none() {
+        Some(super::roost_write::snapshot_pre_sync_suppressed_uploads(runtime, ns, ws, sid).await?)
+    } else {
+        None
+    };
+    let upload = confirm_room_upload_bounded(
+        runtime,
+        ns,
+        ws,
+        sid,
+        &[RoomKey::new(
+            RoomKind::RoostStream,
+            session_roost_id(ws, sid),
+        )],
+        session_coord.is_remote_configured(),
+        ROOST_UPLOAD_ACK_TIMEOUT_MS,
+    )
+    .await;
+    if let Some(tracker) = tracker {
+        tracker.finish(runtime, ws, &upload).await?;
+    } else if let Some(ids) = pending
+        && upload == RoostUploadOutcome::Confirmed
+    {
+        super::roost_write::clear_pre_sync_roost_unconfirmed_uploads(
+            runtime,
+            ns,
+            ws,
+            sid,
+            session_coord,
+            &ids,
+        )
+        .await?;
+    }
+    Ok(upload)
+}
+
 /// Result of a bounded Roost cloud upload synchronization check.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum RoostUploadOutcome {
@@ -82,6 +252,23 @@ pub(crate) enum RoostUploadOutcome {
     /// Terminal E2EE custody failure (`e2ee_upgrade_required`, `e2ee_device_revoked`,
     /// `e2ee_workspace_locked`).
     Terminal { reason: String },
+}
+
+impl RoostUploadOutcome {
+    /// Returns `None` when upload is `Confirmed`, or `Some(reason)` for any unconfirmed outcome.
+    pub(crate) fn failure_reason(&self, offline_fallback: Option<&str>) -> Option<Option<String>> {
+        match self {
+            Self::Confirmed => None,
+            Self::Terminal { reason } | Self::WriteBlocked { reason, .. } => {
+                Some(Some(reason.clone()))
+            }
+            Self::OfflineOrTimeout { reason } => Some(
+                reason
+                    .clone()
+                    .or_else(|| offline_fallback.map(ToOwned::to_owned)),
+            ),
+        }
+    }
 }
 
 enum VerifyUploadStep {
@@ -351,6 +538,27 @@ pub(crate) async fn confirm_room_upload_bounded(
     remote_configured: bool,
     timeout_ms: u64,
 ) -> RoostUploadOutcome {
+    Box::pin(confirm_room_upload_bounded_inner(
+        runtime,
+        ns,
+        ws,
+        sid,
+        target_rooms,
+        remote_configured,
+        timeout_ms,
+    ))
+    .await
+}
+
+async fn confirm_room_upload_bounded_inner(
+    runtime: &LodyClientRuntime,
+    ns: &Namespace,
+    ws: &WorkspaceId,
+    sid: &SessionId,
+    target_rooms: &[RoomKey],
+    remote_configured: bool,
+    timeout_ms: u64,
+) -> RoostUploadOutcome {
     if !remote_configured {
         // Check `ReceiveHalted`, stopped/offline mode, and live E2EE custody/role strictly BEFORE
         // checking `!runtime.remote_streams_configured()`, because both `RuntimePhase::Stopped`
@@ -447,10 +655,30 @@ pub(crate) async fn confirm_room_upload_bounded(
     }
 
     for attempt in 0..2u8 {
+        // A foreground write shares the outbox with rejected inputs, just like recovery.
+        for room in target_rooms
+            .iter()
+            .filter(|room| room.kind == RoomKind::RoostStream)
+        {
+            if !matches!(
+                tokio::time::timeout(
+                    Duration::from_millis(timeout_ms.max(1)),
+                    roost_supersessions_sealed(&ns.roost(room.id.clone())),
+                )
+                .await,
+                Ok(Ok(true))
+            ) {
+                if is_workspace_receive_halted(runtime, ns, ws) {
+                    let reason = resolve_terminal_receive_halted_reason(runtime, ws).await;
+                    return RoostUploadOutcome::Terminal { reason };
+                }
+                return RoostUploadOutcome::OfflineOrTimeout { reason: None };
+            }
+        }
         let allow_e2ee_refresh = encrypted && attempt == 0;
         let sync_res = tokio::time::timeout(
             Duration::from_millis(timeout_ms.max(1)),
-            ns.sync_rooms(target_rooms.to_vec(), Some(DEFAULT_REMOTE_ID), false),
+            push_rooms(ns, target_rooms, Some(DEFAULT_REMOTE_ID)),
         )
         .await;
 

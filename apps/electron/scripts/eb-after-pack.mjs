@@ -21,7 +21,6 @@ import {
 } from './sparkle-packaging.mjs'
 import {
   assertPackagedAppServerBinary,
-  isAppServerPackagingRequired,
   resolveBuilderReleaseChannel
 } from './app-server-packaging.mjs'
 import {
@@ -99,7 +98,6 @@ export function prepareAndVerifyPackagedAppServer({
     platform,
     arch: archName,
     channel,
-    required: isAppServerPackagingRequired(env),
     hostPlatform,
     fsImpl,
     spawn
@@ -119,10 +117,6 @@ export function prepareAndVerifyPackagedAppServer({
         `[app-server] codesigned macOS binary with hardened runtime (identity=${signInfo.identity})`
       )
     }
-  } else if (appServerCheck.shipped) {
-    console.log(
-      `[app-server] skipped lody-app-server verification for ${platform}-${archName} (not staged and LODY_REQUIRE_APP_SERVER is not set)`
-    )
   }
   return appServerCheck
 }
@@ -772,6 +766,7 @@ function assertPackagedSorbetRuntime(packedSorbetDir, { platform, arch }) {
     path.join('dist', 'acp-service.js'),
     path.join('dist', 'build-id'),
     path.join('dist', 'filesystem-worker.js'),
+    path.join('dist', 'image-worker.js'),
     path.join('dist', 'isolate-worker.mjs'),
     path.join('dist', 'plugin', 'codemode.js'),
     path.join('dist', 'plugin', 'runtime.js'),

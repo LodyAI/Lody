@@ -34,11 +34,13 @@ export const Route = createRootRoute({
     links: [
       { rel: 'icon', href: '/favicon.svg', type: 'image/svg+xml', sizes: 'any' },
       { rel: 'apple-touch-icon', href: '/_docs-assets/logo-180.png' },
+      ...(import.meta.env.DEV ? [{ rel: 'stylesheet', href: '/virtual:stylex.css' }] : []),
     ],
     scripts: [
       {
         children: gaConsentModeV2Script,
       },
+      ...(import.meta.env.DEV ? [{ type: 'module', src: '/@id/virtual:stylex:runtime' }] : []),
     ],
   }),
   component: RootDocument,

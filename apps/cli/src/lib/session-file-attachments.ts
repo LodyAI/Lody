@@ -3,6 +3,10 @@ import * as crypto from 'crypto';
 import * as fs from 'fs';
 import * as path from 'path';
 
+import {
+  FORKED_CONVERSATION_MAX_INLINE_BYTES,
+  formatForkedConversationForPrompt,
+} from '@lody/shared';
 import { runCommandTextLegacy } from '@lody/shared/node/process';
 
 /**
@@ -221,4 +225,24 @@ export const buildUnavailableAttachmentPromptText = (args: {
   const size = formatSizeForPrompt(args.sizeBytes);
   const mime = args.mimeType.trim() || 'application/octet-stream';
   return `[User sent a file: ${args.fileName} (${size}, ${mime})]\nThe file is not available yet and could not be downloaded; ask the user to resend it if you need its contents.`;
+};
+
+/**
+ * Prompt text of a conversation forked as text. The history is what the user
+ * sent, not a file they pointed at, so the agent receives it as text. Undefined
+ * when it is too large for a prompt or is not text; the caller then links it.
+ */
+export const readForkedConversationPromptText = async (
+  filePath: string
+): Promise<string | undefined> => {
+  const { size } = await fs.promises.stat(filePath);
+  if (size > FORKED_CONVERSATION_MAX_INLINE_BYTES) return undefined;
+  const bytes = await fs.promises.readFile(filePath);
+  try {
+    return formatForkedConversationForPrompt(
+      new TextDecoder('utf-8', { fatal: true }).decode(bytes)
+    );
+  } catch {
+    return undefined;
+  }
 };

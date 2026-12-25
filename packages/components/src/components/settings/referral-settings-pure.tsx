@@ -1,15 +1,16 @@
 import type { ReactNode } from 'react';
 import { Trans, useTranslation } from 'react-i18next';
 import * as stylex from '@stylexjs/stylex';
-import { Check, ChevronRight, Copy, Share } from 'lucide-react';
+import { Check, ChevronRight, Copy, Share, User } from 'lucide-react';
 import type {
+  BillingInterval,
   PromoCheckoutOffer,
   PromoPolicy,
-  ReferralCheckoutOffer,
   ReferralLedgerEntry,
   ReferralOverview,
   ReferralPolicy,
 } from '@lody/cloud-api';
+import { Avatar } from '@lody/ui/avatar';
 import { Badge } from '@lody/ui/badge';
 import { Button } from '@lody/ui/button';
 import { Input } from '@lody/ui/input';
@@ -20,6 +21,11 @@ import { space, text } from '@lody/ui/tokens/scales.stylex';
 import { toIntlLocaleOrEn } from '@/lib/intl-locale';
 import { Dialog } from '@/ui/dialog';
 import { CompactSection } from './compact-layout';
+import type {
+  CheckoutOfferNoticeModel,
+  CheckoutReferralOffer,
+  ReferralNonDiscountStatus,
+} from './checkout-offer';
 import { discountBadgeValues, resolvePromoCampaignName } from './discount-badge-values';
 export { resolvePromoCampaignName };
 import { formatUsd } from './billing-setting-pure';
@@ -159,6 +165,74 @@ const styles = stylex.create({
     paddingBlock: space[2],
   },
   pager: { display: 'flex', justifyContent: 'flex-end', gap: space[2] },
+  /**
+   * Flat, hairline-ruled checkout summary strip — sits directly on the parent
+   * card without creating a nested gray box.
+   */
+  offerNotice: {
+    display: 'flex',
+    alignItems: 'flex-start',
+    gap: space[2],
+    paddingBlock: '10px',
+    borderTopWidth: '1px',
+    borderTopStyle: 'solid',
+    borderTopColor: colors.separator,
+    borderBottomWidth: '1px',
+    borderBottomStyle: 'solid',
+    borderBottomColor: colors.separator,
+    minWidth: 0,
+  },
+  offerAvatar: { marginTop: '1px' },
+  offerMain: {
+    display: 'flex',
+    flexDirection: 'column',
+    gap: '2px',
+    flex: 1,
+    minWidth: 0,
+  },
+  offerHeadline: {
+    display: 'flex',
+    flexWrap: 'wrap',
+    alignItems: 'center',
+    columnGap: space[1.5],
+    rowGap: '2px',
+    minWidth: 0,
+  },
+  offerPrimary: {
+    margin: 0,
+    minWidth: 0,
+    maxWidth: '100%',
+    overflow: 'hidden',
+    textOverflow: 'ellipsis',
+    whiteSpace: 'nowrap',
+    fontSize: text.footnoteSize,
+    fontWeight: 500,
+    lineHeight: type.leading,
+    color: colors.label,
+  },
+  offerBadge: { maxWidth: '100%' },
+  offerRemove: {
+    flexShrink: 0,
+    margin: 0,
+    marginInlineStart: 'auto',
+    padding: 0,
+    borderWidth: 0,
+    backgroundColor: 'transparent',
+    color: { default: colors.secondaryLabel, ':hover': colors.label },
+    fontFamily: 'inherit',
+    fontSize: text.footnoteSize,
+    lineHeight: type.leading,
+    cursor: { default: 'pointer', ':disabled': 'default' },
+    opacity: { default: 1, ':disabled': 0.5 },
+  },
+  offerMeta: {
+    margin: 0,
+    fontSize: text.footnoteSize,
+    lineHeight: type.leading,
+    color: colors.secondaryLabel,
+    minWidth: 0,
+  },
+  offerSep: { marginInline: '4px', opacity: 0.6 },
 });
 
 type EntryTone = 'gain' | 'loss' | 'hold';
@@ -187,7 +261,7 @@ export function describeReferralEntry(entry: ReferralLedgerEntry): {
 }
 
 function assertNever(value: never): never {
-  throw new Error(`Unhandled referral ledger kind: ${String(value)}`);
+  throw new Error(`Unhandled referral value: ${String(value)}`);
 }
 
 function signedUsd(amount: number, tone: EntryTone) {
@@ -480,53 +554,172 @@ export function ReferralDetailsDialog({
   );
 }
 
+function sanitizeReferrerAvatarUrl(url: string | null | undefined): string | undefined {
+  if (typeof url !== 'string') return undefined;
+  const trimmed = url.trim();
+  if (!trimmed) return undefined;
+  try {
+    const parsed = new URL(trimmed);
+    if (parsed.protocol === 'https:' || parsed.protocol === 'http:') return trimmed;
+  } catch {
+    return undefined;
+  }
+  return undefined;
+}
+
+function extractReferrerInitial(maskedEmail: string | null | undefined): string | null {
+  const trimmed = maskedEmail?.trim();
+  if (!trimmed) return null;
+  const first = Array.from(trimmed)[0];
+  if (!first || !/[\p{L}\p{N}]/u.test(first)) return null;
+  return first.toLocaleUpperCase();
+}
+
+function describeNonDiscountStatus(
+  status: ReferralNonDiscountStatus,
+  t: (key: string) => string
+): { badge: string; tone: 'neutral' | 'warning'; description: string } {
+  switch (status) {
+    case 'already_paid':
+      return {
+        badge: t('referral.statusBadge.notApplicable'),
+        tone: 'neutral',
+        description: t('referral.statusDescription.alreadyPaid'),
+      };
+    case 'ineligible':
+      return {
+        badge: t('referral.statusBadge.notApplicable'),
+        tone: 'neutral',
+        description: t('referral.statusDescription.ineligible'),
+      };
+    case 'expired':
+      return {
+        badge: t('referral.statusBadge.expired'),
+        tone: 'warning',
+        description: t('referral.statusDescription.expired'),
+      };
+    case 'self':
+      return {
+        badge: t('referral.statusBadge.notApplicable'),
+        tone: 'neutral',
+        description: t('referral.statusDescription.self'),
+      };
+    case 'invalid':
+      return {
+        badge: t('referral.statusBadge.invalid'),
+        tone: 'warning',
+        description: t('referral.statusDescription.invalid'),
+      };
+    case 'unavailable':
+      return {
+        badge: t('referral.statusBadge.unavailable'),
+        tone: 'neutral',
+        description: t('referral.statusDescription.unavailable'),
+      };
+    case 'checkout_in_progress':
+      return {
+        badge: t('referral.statusBadge.checkoutInProgress'),
+        tone: 'neutral',
+        description: t('referral.statusDescription.checkoutInProgress'),
+      };
+  }
+  return assertNever(status);
+}
+
 /**
- * The newcomer discount, where a first subscription is bought: shown only when
- * the server confirmed that checkout would apply it.
+ * Compact, borderless referral summary for checkout confirmation surfaces:
+ * displays the referrer avatar/masked email, discount or real non-discount
+ * status, concise price line, and intention vs. workspace-bound state without
+ * wrapping in a nested card.
  */
 export function ReferralOfferNotice({
   interval,
   regularCents,
-  policy,
-  retained,
-  onRemove,
+  offer,
   disabled = false,
 }: {
-  interval: 'month' | 'year';
-  /** Regular per-seat price for one billing period. */
+  interval: BillingInterval;
+  /** Regular per-seat price for one billing period (cents). */
   regularCents: number;
-  policy?: ReferralPolicy;
-  retained?: ReferralCheckoutOffer['retained'];
-  /** Absent when the discount is already bound to this workspace. */
-  onRemove?: () => void;
+  offer: CheckoutReferralOffer;
   disabled?: boolean;
 }) {
   const { t } = useTranslation();
-  const discountPercent = policy?.discountPercent ?? 10;
-  const badgeValues = policyValues(policy);
-  const values = {
-    ...badgeValues,
-    first: formatUsd(Math.round((regularCents * (100 - discountPercent)) / 100)),
-    regular: formatUsd(regularCents),
-  };
-  return (
-    <div {...stylex.props(surface.formBlock, styles.head)} role="status">
-      <div {...stylex.props(styles.text)}>
-        <p {...stylex.props(surface.rowLabel)}>
-          {t('referral.offerTitle')}{' '}
-          <Badge tone="success">
-            {t(
-              interval === 'year' ? 'referral.offerYearlyBadge' : 'referral.offerBadge',
-              badgeValues
-            )}
-          </Badge>
+  const isBound = offer.kind === 'bound' || (offer.kind === 'status' && offer.bound);
+  const removeHandler =
+    offer.kind === 'eligible' || (offer.kind === 'status' && !offer.bound)
+      ? offer.onRemove
+      : undefined;
+
+  const maskedEmail = offer.referrer?.maskedEmail?.trim() || null;
+  const safeAvatarUrl = sanitizeReferrerAvatarUrl(offer.referrer?.avatarUrl);
+  const referrerInitial = extractReferrerInitial(maskedEmail);
+  const showReferrer = Boolean(offer.referrer);
+  const primaryLabel = showReferrer
+    ? (maskedEmail ?? t('referral.referrerUnknown'))
+    : offer.kind === 'status'
+      ? t('referral.offerStatusTitle')
+      : t('referral.offerTitle');
+  const stateLabel =
+    offer.kind === 'bound' && offer.ignoredDifferentCode
+      ? t('referral.ignoredDifferentCode')
+      : isBound
+        ? t('referral.offerStateBound')
+        : t('referral.offerStateEligible');
+
+  let badge: ReactNode;
+  let details: ReactNode;
+  if (offer.kind === 'status') {
+    const meta = describeNonDiscountStatus(offer.status, t);
+    badge = (
+      <Badge tone={meta.tone} className={stylex.props(styles.offerBadge).className}>
+        {meta.badge}
+      </Badge>
+    );
+    details = (
+      <p {...stylex.props(styles.offerMeta)}>
+        {isBound ? (
+          <>
+            <span>{stateLabel}</span>
+            <span {...stylex.props(styles.offerSep)} aria-hidden="true">
+              ·
+            </span>
+          </>
+        ) : null}
+        <span>{meta.description}</span>
+      </p>
+    );
+  } else {
+    const discountPercent = offer.policy?.discountPercent ?? 10;
+    const badgeValues = policyValues(offer.policy);
+    const values = {
+      ...badgeValues,
+      first: formatUsd(Math.round((regularCents * (100 - discountPercent)) / 100)),
+      regular: formatUsd(regularCents),
+    };
+    const priceLine =
+      interval === 'year'
+        ? t('referral.offerYearlyCompact', values)
+        : t('referral.offerMonthlyCompact', values);
+    const retained = offer.kind === 'bound' ? offer.retained : undefined;
+    badge = (
+      <Badge tone="success" className={stylex.props(styles.offerBadge).className}>
+        {t(interval === 'year' ? 'referral.offerYearlyBadge' : 'referral.offerBadge', badgeValues)}
+      </Badge>
+    );
+    details = (
+      <>
+        <p {...stylex.props(styles.offerMeta)}>
+          <span>{stateLabel}</span>
+          <span {...stylex.props(styles.offerSep)} aria-hidden="true">
+            ·
+          </span>
+          <span>{priceLine}</span>
         </p>
-        {retained && retained.policy.discountPercent !== (policy?.discountPercent ?? 10) ? (
-          <p {...stylex.props(surface.rowHelper)}>
+        {retained && retained.policy.discountPercent !== discountPercent ? (
+          <p {...stylex.props(styles.offerMeta)}>
             {t(
-              interval === 'year'
-                ? 'referral.retainedCheckoutYearly'
-                : 'referral.retainedCheckout',
+              interval === 'year' ? 'referral.retainedCheckoutYearly' : 'referral.retainedCheckout',
               {
                 ...policyValues(retained.policy),
                 first: formatUsd(
@@ -536,19 +729,94 @@ export function ReferralOfferNotice({
             )}
           </p>
         ) : null}
-        <ReferralCampaignDates policy={policy} />
-        <p {...stylex.props(surface.rowHelper)}>
-          {interval === 'year'
-            ? t('referral.offerYearly', values)
-            : t('referral.offerMonthly', values)}
-        </p>
-      </div>
-      {onRemove ? (
-        <Button size="small" variant="ghost" disabled={disabled} onClick={onRemove}>
-          {t('referral.remove')}
-        </Button>
+        <ReferralCampaignDates policy={offer.policy} />
+      </>
+    );
+  }
+
+  return (
+    <div {...stylex.props(styles.offerNotice)} role="status">
+      {showReferrer ? (
+        <Avatar.Root
+          size="medium"
+          shape="circle"
+          aria-hidden="true"
+          className={stylex.props(styles.offerAvatar).className}
+        >
+          {safeAvatarUrl ? (
+            <Avatar.Image
+              key={safeAvatarUrl}
+              src={safeAvatarUrl}
+              alt=""
+              referrerPolicy="no-referrer"
+            />
+          ) : null}
+          <Avatar.Fallback>
+            {referrerInitial ? (
+              referrerInitial
+            ) : (
+              <Avatar.Glyph>
+                <User />
+              </Avatar.Glyph>
+            )}
+          </Avatar.Fallback>
+        </Avatar.Root>
       ) : null}
+
+      <div {...stylex.props(styles.offerMain)}>
+        <div {...stylex.props(styles.offerHeadline)}>
+          <span
+            {...stylex.props(styles.offerPrimary)}
+            title={maskedEmail ?? undefined}
+            data-testid={showReferrer ? 'checkout-referral-email' : undefined}
+          >
+            {primaryLabel}
+          </span>
+          {badge}
+          {removeHandler ? (
+            <button
+              type="button"
+              disabled={disabled}
+              onClick={removeHandler}
+              {...stylex.props(styles.offerRemove)}
+            >
+              {offer.kind === 'status' ? t('referral.clearLink') : t('referral.remove')}
+            </button>
+          ) : null}
+        </div>
+        {details}
+      </div>
     </div>
+  );
+}
+
+/** Unified checkout offer strip for promo or referral states resolved by `resolveCheckoutOffer`. */
+export function CheckoutOfferNotice({
+  notice,
+  disabled = false,
+}: {
+  notice: CheckoutOfferNoticeModel | null;
+  disabled?: boolean;
+}) {
+  if (!notice) return null;
+  if (notice.kind === 'promo') {
+    return (
+      <PromoOfferNotice
+        interval={notice.interval}
+        regularCents={notice.regularCents}
+        discountPercent={notice.discountPercent}
+        policy={notice.policy}
+        retained={notice.retained}
+      />
+    );
+  }
+  return (
+    <ReferralOfferNotice
+      interval={notice.interval}
+      regularCents={notice.regularCents}
+      offer={notice.offer}
+      disabled={disabled}
+    />
   );
 }
 

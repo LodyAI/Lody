@@ -319,6 +319,8 @@ function FoldedGroupsSidebar({ folded, heading }: { folded: boolean; heading?: s
             <SessionList
               sessions={REPO_SESSIONS}
               repos={repos}
+              onNavigateToNewSession={() => undefined}
+              onViewRepoPullRequests={() => undefined}
               onEditRepoProject={() => undefined}
               onArchiveRepoChats={() => undefined}
               onToggleRepoCollapsed={(repoFullName) =>

@@ -2,9 +2,8 @@
 
 Parent rules apply. `CLAUDE.md` is a symlink; edit this file only.
 
-- Breaking static-publication cutover in progress: do not deploy until the
-  anonymous reader, MCP confirmation, GC and integration fixtures switch
-  together. [Intent](../../../../../specs/session-sharing.md).
+- Shares are static publications, never live streams.
+  [Intent](../../../../../specs/session-sharing.md).
 - `session-share-dialog.tsx`, `session-share-panel.tsx` and controlled
   `session-share-manager.tsx` own authenticated publication. The manager is one
   screen at a time — setup, publishing, published — with exactly one primary

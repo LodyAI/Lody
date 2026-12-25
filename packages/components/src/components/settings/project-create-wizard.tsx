@@ -1,4 +1,12 @@
-import { useMemo, useState, type FormEvent, type ReactNode } from 'react';
+import {
+  useId,
+  useMemo,
+  useRef,
+  useState,
+  type FormEvent,
+  type ReactNode,
+  type RefObject,
+} from 'react';
 import * as stylex from '@stylexjs/stylex';
 import { useTranslation } from 'react-i18next';
 import {
@@ -34,7 +42,6 @@ import { Button } from '@lody/ui/button';
 import { Checkbox } from '@lody/ui/checkbox';
 import { Dialog } from '@lody/ui/dialog';
 import { Input } from '@lody/ui/input';
-import { Spinner } from '@lody/ui/spinner';
 import { Tabs } from '@lody/ui/tabs';
 import { Textarea } from '@lody/ui/textarea';
 import { colors, shadow, sheen } from '@lody/ui/tokens/colors.stylex';
@@ -48,7 +55,7 @@ import {
   text,
 } from '@lody/ui/tokens/scales.stylex';
 import { settingsRecordsCard } from './compact-layout';
-import { FormMessage, Section } from './form-primitives';
+import { FieldError, FormMessage, Section, settingsFieldStack } from './form-primitives';
 import { settingsCatalog as catalog, settingsSurface as surface } from './surface';
 
 export type ProjectCreateWizardStep = 'kind' | 'machine' | 'sources' | 'details';
@@ -68,7 +75,6 @@ export type ProjectCreateWizardProps = {
   /** A machine whose folders can be browsed directly, without adding them first. */
   canBrowseFolders?: (machineId: MachineId) => boolean;
   onBrowseFolders?: (machineId: MachineId) => void;
-  submitting?: boolean;
   error?: string;
   /** Stories start part-way through; the product starts from the draft. */
   initialStep?: ProjectCreateWizardStep;
@@ -301,7 +307,6 @@ export function ProjectCreateWizard({
   validation,
   canBrowseFolders = () => false,
   onBrowseFolders,
-  submitting = false,
   error,
   initialStep,
   mode = 'create',
@@ -332,8 +337,12 @@ export function ProjectCreateWizard({
   // Repositories ticked in both tabs: one member, cloned from GitHub. The
   // folder tick is remembered so either tab can be unticked on its own.
   const [alsoFolder, setAlsoFolder] = useState<ReadonlySet<string>>(() => new Set());
-  const go = (next: ProjectCreateWizardStep, nextScope: ProjectGroupScope | null = scope) =>
+  const [detailsSubmitAttempted, setDetailsSubmitAttempted] = useState(false);
+  const detailsNameRef = useRef<HTMLInputElement>(null);
+  const go = (next: ProjectCreateWizardStep, nextScope: ProjectGroupScope | null = scope) => {
+    if (next !== 'details') setDetailsSubmitAttempted(false);
     setState({ step: next, scope: nextScope });
+  };
 
   const machineId = scope?.kind === 'machine' ? scope.machineId : null;
   const machineLabel = (id: MachineId | null) =>
@@ -436,11 +445,19 @@ export function ProjectCreateWizard({
 
   const submit = (event: FormEvent) => {
     event.preventDefault();
-    if (step === 'details') onSubmit();
+    if (step !== 'details') return;
+    if (!validation.valid) {
+      setDetailsSubmitAttempted(true);
+      if (validation.errors.includes('name_required') || validation.errors.includes('name_taken')) {
+        detailsNameRef.current?.focus();
+      }
+      return;
+    }
+    onSubmit();
   };
 
   return (
-    <form {...stylex.props(catalog.editorForm)} onSubmit={submit} inert={submitting || undefined}>
+    <form {...stylex.props(catalog.editorForm)} onSubmit={submit}>
       <Dialog.Header>
         <Dialog.Title>{heading}</Dialog.Title>
         <Dialog.Description>{description}</Dialog.Description>
@@ -518,6 +535,8 @@ export function ProjectCreateWizard({
             labelOf={labelOf}
             detailOf={detailOf}
             validation={validation}
+            submitAttempted={detailsSubmitAttempted}
+            nameRef={detailsNameRef}
             notice={doubleNotice}
           />
         ) : null}
@@ -541,20 +560,19 @@ export function ProjectCreateWizard({
             key="cancel"
             type="button"
             variant="secondary"
-            disabled={submitting}
+
             onClick={onCancel}
           >
             {t('common.cancel')}
           </Button>
         ) : (
-          <Button key="back" type="button" variant="secondary" disabled={submitting} onClick={back}>
+          <Button key="back" type="button" variant="secondary" onClick={back}>
             <ArrowLeft size={14} aria-hidden="true" />
             {t('settings.projectGroups.wizard.back')}
           </Button>
         )}
         {step === 'sources' && single ? (
-          <Button key="finish" type="button" disabled={submitting} onClick={finishSingle}>
-            {submitting ? <Spinner size="small" aria-hidden="true" /> : null}
+          <Button key="finish" type="button" onClick={finishSingle}>
             {t('settings.projectGroups.wizard.finish')}
           </Button>
         ) : step === 'sources' ? (
@@ -562,8 +580,7 @@ export function ProjectCreateWizard({
             {t('settings.projectGroups.wizard.next')}
           </Button>
         ) : step === 'details' ? (
-          <Button key="create" type="submit" disabled={submitting || !validation.valid}>
-            {submitting ? <Spinner size="small" aria-hidden="true" /> : null}
+          <Button key="create" type="submit">
             {mode === 'edit' ? t('common.save') : t('settings.projectGroups.form.create')}
           </Button>
         ) : null}
@@ -1066,6 +1083,8 @@ function DetailsStep({
   labelOf,
   detailOf,
   validation,
+  submitAttempted,
+  nameRef,
   notice,
 }: {
   value: ProjectGroupFormValue;
@@ -1074,80 +1093,113 @@ function DetailsStep({
   labelOf: (member: ProjectGroupMemberDraft) => string;
   detailOf: (member: ProjectGroupMemberDraft) => string | undefined;
   validation: ProjectGroupFormValidation;
+  submitAttempted: boolean;
+  nameRef: RefObject<HTMLInputElement | null>;
   notice: ReactNode;
 }) {
   const { t } = useTranslation();
+  const nameErrorId = useId();
+  const [nameTouched, setNameTouched] = useState(false);
+  const showNameRequired =
+    validation.errors.includes('name_required') && (submitAttempted || nameTouched);
+  const showNameTaken = validation.errors.includes('name_taken');
+  const showMembersRequired = validation.errors.includes('members_required') && submitAttempted;
   const errorText = (code: ProjectGroupMemberError) =>
     t(`settings.projectGroups.memberErrors.${code}`);
   return (
     <>
       <Section title={t('settings.projectGroups.form.name')}>
-        <Input
-          autoFocus
-          autoComplete="off"
-          aria-label={t('settings.projectGroups.form.name')}
-          placeholder={t('settings.projectGroups.wizard.details.namePlaceholder')}
-          aria-invalid={
-            validation.errors.includes('name_required') ||
-            validation.errors.includes('name_taken') ||
-            undefined
-          }
-          value={value.name}
-          onChange={(event) => onChange({ ...value, name: event.target.value })}
-        />
-        {validation.errors.includes('name_taken') ? (
-          <FormMessage tone="error">
-            {t('settings.projectGroups.wizard.details.nameTaken')}
-          </FormMessage>
-        ) : null}
+        <div {...stylex.props(settingsFieldStack)}>
+          <Input
+            ref={nameRef}
+            autoFocus
+            autoComplete="off"
+            aria-label={t('settings.projectGroups.form.name')}
+            placeholder={t('settings.projectGroups.wizard.details.namePlaceholder')}
+            aria-invalid={showNameRequired || showNameTaken || undefined}
+            aria-describedby={showNameRequired || showNameTaken ? nameErrorId : undefined}
+            value={value.name}
+            onBlur={() => setNameTouched(true)}
+            onChange={(event) => onChange({ ...value, name: event.target.value })}
+          />
+          <FieldError
+            id={nameErrorId}
+            message={
+              showNameRequired
+                ? t(
+                    'settings.projectGroups.wizard.details.nameRequired',
+                    'Give this project a name.'
+                  )
+                : showNameTaken
+                  ? t('settings.projectGroups.wizard.details.nameTaken')
+                  : undefined
+            }
+          />
+        </div>
       </Section>
 
       <Section
         title={t('settings.projectGroups.wizard.details.members', { count: value.members.length })}
       >
-        <div {...stylex.props(settingsRecordsCard, styles.fullHeight)}>
-          {value.members.map((member, index) => {
-            const code = validation.memberErrors.get(member.id);
-            const usage = usageOf(member);
-            return (
-              <div
-                key={member.id}
-                {...stylex.props(
-                  surface.line,
-                  index > 0 && surface.lineRuled,
-                  styles.row,
-                  styles.rowStatic
-                )}
-              >
-                <RowIcon
-                  icon={
-                    usage === 'inPlace' ? 'folder' : usage === 'localCopy' ? 'repository' : 'github'
-                  }
-                />
-                <span {...stylex.props(styles.rowBody)}>
-                  <span {...stylex.props(styles.rowName)}>{labelOf(member)}</span>
-                  <span {...stylex.props(styles.rowDetail)} title={detailOf(member)}>
-                    {code ? errorText(code) : (detailOf(member) ?? '')}
-                  </span>
-                </span>
-                <Button
-                  type="button"
-                  variant="ghost"
-                  size="small"
-                  icon
-                  aria-label={t('settings.projectGroups.wizard.details.remove', {
-                    name: labelOf(member),
-                  })}
-                  onClick={() => {
-                    onChange(removeProjectGroupMember(value, member.id, labelOf));
-                    onRemoved(keyOf(member));
-                  }}
+        <div {...stylex.props(settingsFieldStack)}>
+          <div {...stylex.props(settingsRecordsCard, styles.fullHeight)}>
+            {value.members.map((member, index) => {
+              const code = validation.memberErrors.get(member.id);
+              const usage = usageOf(member);
+              return (
+                <div
+                  key={member.id}
+                  {...stylex.props(
+                    surface.line,
+                    index > 0 && surface.lineRuled,
+                    styles.row,
+                    styles.rowStatic
+                  )}
                 >
-                  <X {...stylex.props(catalog.icon)} />
-                </Button>
-              </div>
-            );
-          })}
+                  <RowIcon
+                    icon={
+                      usage === 'inPlace'
+                        ? 'folder'
+                        : usage === 'localCopy'
+                          ? 'repository'
+                          : 'github'
+                    }
+                  />
+                  <span {...stylex.props(styles.rowBody)}>
+                    <span {...stylex.props(styles.rowName)}>{labelOf(member)}</span>
+                    <span {...stylex.props(styles.rowDetail)} title={detailOf(member)}>
+                      {code ? errorText(code) : (detailOf(member) ?? '')}
+                    </span>
+                  </span>
+                  <Button
+                    type="button"
+                    variant="ghost"
+                    size="small"
+                    icon
+                    aria-label={t('settings.projectGroups.wizard.details.remove', {
+                      name: labelOf(member),
+                    })}
+                    onClick={() => {
+                      onChange(removeProjectGroupMember(value, member.id, labelOf));
+                      onRemoved(keyOf(member));
+                    }}
+                  >
+                    <X {...stylex.props(catalog.icon)} />
+                  </Button>
+                </div>
+              );
+            })}
+          </div>
+          <FieldError
+            message={
+              showMembersRequired
+                ? t(
+                    'settings.projectGroups.wizard.details.membersRequired',
+                    'Add at least one folder or repository.'
+                  )
+                : undefined
+            }
+          />
         </div>
         {notice}
         {validation.memberErrors.size > 0 ? (

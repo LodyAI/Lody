@@ -36,6 +36,7 @@ vi.mock('jotai', async (original) => ({
   },
 }));
 vi.mock('../src/atoms', () => ({
+  botModeFeatureEnabledAtom: 'bot-mode-enabled',
   lodyAgentFeatureEnabledAtom: 'lody-agent-enabled',
   settingsPluginTargetAtom: 'plugin',
   settingsActiveTabAtom: 'tab',

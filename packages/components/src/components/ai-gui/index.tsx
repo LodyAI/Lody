@@ -98,6 +98,7 @@ export interface SessionChatStreamProps {
   assistantActions?: AssistantMessageAction[];
   assistantActionsMessageId?: string | null;
   onCopyContext?: (messageId: string) => void;
+  onForkAsText?: (messageId: string) => void;
   forkDraftUserId?: string;
   onForkLastAssistant?: (
     turnId: string,
@@ -211,6 +212,7 @@ const SessionChatStreamImpl = forwardRef<SessionChatStreamHandle, SessionChatStr
       onForkLastAssistant,
       forkDraftUserId,
       onCopyContext,
+      onForkAsText,
       forkWorktreeAvailability,
       onForkWorktreeMenuOpen,
       forkingAssistantMessageId,
@@ -260,8 +262,12 @@ const SessionChatStreamImpl = forwardRef<SessionChatStreamHandle, SessionChatStr
     const searchJumpTarget = useAtomValue(conversationSearchJumpTargetAtom);
     const searchJumpTurnId =
       searchJumpTarget?.sessionId === sessionId ? searchJumpTarget.messageId : null;
+    const preferFollowOnUnread =
+      liveTurnActivity === 'working' ||
+      (liveTurnActivity !== 'awaitingUser' && Boolean(agentActivityLabel && agentActivityShimmer));
     const initialFocusTurnId =
-      searchJumpTurnId ?? (unreadEntry?.active ? lastUnreadAnchorTurnId : savedFocusTurnId);
+      searchJumpTurnId ??
+      (unreadEntry?.active && !preferFollowOnUnread ? lastUnreadAnchorTurnId : savedFocusTurnId);
     const {
       initialWindowReady,
       items,
@@ -284,6 +290,7 @@ const SessionChatStreamImpl = forwardRef<SessionChatStreamHandle, SessionChatStr
     const stableOnCopyContext = useStableCallback((messageId: string) =>
       onCopyContext?.(messageId)
     );
+    const stableOnForkAsText = useStableCallback((messageId: string) => onForkAsText?.(messageId));
     const stableOnForkLastAssistant = useStableCallback(
       (turnId: string, destination?: SessionForkDestination, draft?: string) => {
         onForkLastAssistant?.(turnId, destination, draft);
@@ -366,6 +373,7 @@ const SessionChatStreamImpl = forwardRef<SessionChatStreamHandle, SessionChatStr
         assistantActions={assistantActions}
         assistantActionsMessageId={assistantActionsMessageId}
         onCopyContext={onCopyContext ? stableOnCopyContext : undefined}
+        onForkAsText={onForkAsText ? stableOnForkAsText : undefined}
         onForkLastAssistant={hasForkLastAssistant ? stableOnForkLastAssistant : undefined}
         forkDraftUserId={forkDraftUserId}
         forkWorktreeAvailability={forkWorktreeAvailability}

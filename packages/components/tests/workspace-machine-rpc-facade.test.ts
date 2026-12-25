@@ -1544,6 +1544,77 @@ describe('rpc-secret peer requirements in the facade', () => {
     expect(result.ok ? '' : result.error).not.toMatch(/could not be prepared/);
   });
 
+  it('requires gitHostControl v3 before sending list-github-prs or list-gitlab-mrs', async () => {
+    const sent: unknown[] = [];
+    const facade = createWorkspaceMachineRpcFacade({
+      workspaceId,
+      getMachineProtocolCapabilities: async (): Promise<MachineProtocolCapabilities> => ({
+        gitHostControl: 2,
+        rpcSecretV2: 1,
+      }),
+      targetRouter: {
+        getPlaneForMachine: () => 'cloud',
+        resolvePlaneForMachine: async () => 'cloud',
+      },
+      getMachineRpcClient: async () =>
+        ({
+          requestMachineGitHostControl: async (params: unknown) => {
+            sent.push(params);
+            return null;
+          },
+        }) as never,
+    });
+    const ghRes = await facade.requestMachineGitHostControl(remoteMachineId, {
+      action: 'list-github-prs',
+      repoFullName: 'LodyAI/Lody',
+    });
+    const glRes = await facade.requestMachineGitHostControl(remoteMachineId, {
+      action: 'list-gitlab-mrs',
+      remoteRepo: {
+        provider: 'gitlab',
+        baseUrl: 'https://gitlab.com',
+        repoPath: 'team/app',
+      },
+    });
+    expect(sent).toEqual([]);
+    expect(ghRes).toMatchObject({
+      type: 'machine/git-host-control',
+      ok: false,
+      error: expect.stringMatching(/Pull Requests and Merge Requests/i),
+    });
+    expect(glRes).toMatchObject({
+      type: 'machine/git-host-control',
+      ok: false,
+      error: expect.stringMatching(/Pull Requests and Merge Requests/i),
+    });
+  });
+
+  it('fails closed on protectedContent workspaces when encrypted feature RPC is unavailable instead of falling back to plaintext sealed RPC', async () => {
+    let clientRequested = false;
+    const facade = createWorkspaceMachineRpcFacade({
+      workspaceId,
+      protectedContent: true,
+      getMachineProtocolCapabilities: async (): Promise<MachineProtocolCapabilities> => ({
+        gitHostControl: 3,
+        rpcSecretV2: 1,
+      }),
+      targetRouter: {
+        getPlaneForMachine: () => 'cloud',
+        resolvePlaneForMachine: async () => 'cloud',
+      },
+      getMachineRpcClient: async () => {
+        clientRequested = true;
+        return null as never;
+      },
+    });
+    const res = await facade.requestMachineGitHostControl(remoteMachineId, {
+      action: 'list-github-prs',
+      repoFullName: 'LodyAI/Lody',
+    });
+    expect(clientRequested).toBe(false);
+    expect(res).toMatchObject({ type: 'machine/git-host-control', ok: false });
+  });
+
   it('decrypts large remote Sorbet model catalogs (>30 KB)', async () => {
     const configId = 'sorbet-config' as import('@lody/shared').AgentConfigId;
     const { createRpcSecretRecipient, encryptRpcSecret } = await import('@lody/loro-streams-rpc');
@@ -2072,6 +2143,18 @@ describe('local MCP discovery routing', () => {
       params: {},
     });
     expect(scanned.type).toBe('sorbet/plugins-scan');
+    await expect(
+      facade.requestLocalSorbetPlugins(remoteMachineId, {
+        method: 'sorbet/plugins-scan',
+        params: { includeCompatibility: true },
+      })
+    ).rejects.toThrow('unsupported on this machine');
+    caps = { sorbetPluginsRemote: 2 };
+    const scannedCompat = await facade.requestLocalSorbetPlugins(remoteMachineId, {
+      method: 'sorbet/plugins-scan',
+      params: { includeCompatibility: true },
+    });
+    expect(scannedCompat.type).toBe('sorbet/plugins-scan');
     const updated = await facade.requestLocalSorbetPlugins(remoteMachineId, {
       method: 'sorbet/plugins-config-update',
       params: { patch: { discovery: { piUser: false } } },
@@ -2080,7 +2163,7 @@ describe('local MCP discovery routing', () => {
       type: 'sorbet/plugins-config-update',
       config: { discovery: { piUser: false } },
     });
-    expect(received).toHaveLength(2);
+    expect(received).toHaveLength(3);
   });
   it('routes sorbet/plugins-entry-configure through sealed machine/sorbet-control on ordinary shared workspaces', async () => {
     const { SorbetRemoteResultEnvelopeSchema } = await import('@lody/shared/local-machine-rpc');
@@ -2163,6 +2246,44 @@ describe('local MCP discovery routing', () => {
       type: 'sorbet/plugins-entry-configure',
       config: { entries: { 'pi:user:helper': { enabled: true } } },
     });
+  });
+
+  it('requires sorbetProviders v3 for sorbet/providers-update on ordinary remote workspaces', async () => {
+    let caps: Record<string, number> = { sorbetRemoteRpc: 1, sorbetProviders: 2 };
+    const facade = createWorkspaceMachineRpcFacade({
+      workspaceId,
+      getMachineProtocolCapabilities: async () => caps,
+      targetRouter: {
+        getPlaneForMachine: () => 'cloud',
+        resolvePlaneForMachine: async () => 'cloud',
+      },
+      getMachineRpcClient: async () => {
+        throw new Error('Unexpected stream RPC before capability check');
+      },
+    });
+
+    await expect(
+      facade.requestLocalSorbetProviders(remoteMachineId, {
+        method: 'sorbet/providers-update',
+        params: {
+          configId: 'cfg-1' as never,
+          providerId: 'gateway',
+          provider: {
+            name: 'Gateway',
+            protocol: 'openai-completions',
+            baseUrl: 'https://example.test/v1',
+          },
+        },
+      })
+    ).rejects.toThrow('Sorbet custom providers are unsupported on this machine.');
+
+    caps = { sorbetRemoteRpc: 1 };
+    await expect(
+      facade.requestLocalSorbetProviders(remoteMachineId, {
+        method: 'sorbet/providers-list',
+        params: { configId: 'cfg-1' as never },
+      })
+    ).rejects.toThrow('Sorbet custom providers are unsupported on this machine.');
   });
   it.each(['sorbet/credentials-list', 'sorbet/credentials-logout'] as const)(
     'routes remote %s only through encrypted feature RPC',

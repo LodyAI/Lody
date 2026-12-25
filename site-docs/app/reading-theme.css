@@ -46,6 +46,7 @@ html.dark {
 }
 #nd-sidebar:not([data-collapsed='true']) {
   background: transparent;
+  border-radius: 0;
   border-right-color: var(--page-rule);
 }
 #nd-sidebar {
@@ -87,19 +88,40 @@ html.dark {
   line-height: 1.78;
   overflow-wrap: anywhere;
 }
-#nd-page .prose :is(h2, h3, h4) {
+/* Fumadocs draws the callout stripe as a decorative child. */
+#nd-page .prose [data-callout] {
+  padding-inline-start: 0.75rem;
+}
+#nd-page .prose [data-callout] > [role='none']:first-child {
+  display: none;
+}
+#nd-page .prose :is(h2, h3, h4):not(.lody-app-preview *, .not-prose *) {
   color: hsl(var(--landing-ink));
   font-weight: 570;
   letter-spacing: -0.022em;
 }
-#nd-page .prose a {
+#nd-page
+  .prose
+  a:not([data-card], .lody-app-preview *, .not-prose *, :is(h1, h2, h3, h4, h5, h6) *) {
+  color: var(--page-focus);
+  font-weight: 500;
+  text-decoration: underline;
+  text-decoration-color: hsl(var(--landing-primary) / 0.42);
+  text-decoration-thickness: 1px;
+  text-underline-offset: 0.22em;
+  transition:
+    color 0.15s ease,
+    text-decoration-color 0.15s ease;
+}
+#nd-page
+  .prose
+  a:not([data-card], .lody-app-preview *, .not-prose *, :is(h1, h2, h3, h4, h5, h6) *):hover {
+  text-decoration-color: var(--page-focus);
+}
+#nd-page .prose a[data-card],
+#nd-page .prose :is(h1, h2, h3, h4, h5, h6) a {
   text-decoration: none;
   color: inherit;
-  font-weight: inherit;
-}
-#nd-page .prose a:hover {
-  text-decoration: underline;
-  text-underline-offset: 0.19em;
 }
 #nd-page [id],
 .docs-content #nd-page > h1 {
@@ -108,15 +130,12 @@ html.dark {
 #nd-toc {
   font-size: 14px;
 }
-.docs-content :is(#nd-subnav, [data-toc-popover] > header) {
+.docs-content #nd-subnav {
   -webkit-backdrop-filter: none;
   backdrop-filter: none;
   background: hsl(var(--landing-surface-1));
   border: 1px solid var(--landing-glass-edge);
   border-radius: 14px;
-}
-.docs-content [data-toc-popover-trigger] > span {
-  min-width: 0;
 }
 @media (max-width: 767px) {
   .site-page > main.docs-content {
@@ -124,40 +143,15 @@ html.dark {
     width: 100%;
     padding-top: var(--fd-banner-height);
   }
-  /* Fit the section picker, search and drawer in a single sticky row.
-     Pages without a TOC keep the standard Docs link. */
   .docs-content #nd-docs-layout {
     --fd-header-height: 46px;
   }
-  .docs-content :is(#nd-subnav, [data-toc-popover]) {
+  .docs-content #nd-subnav {
     margin-inline: 3vw;
-  }
-  .docs-content #nd-docs-layout:has([data-toc-popover]) {
-    --fd-toc-popover-height: 0px;
-  }
-  .docs-content [data-toc-popover] {
-    grid-area: header;
-    top: var(--fd-docs-row-1);
-    height: var(--fd-header-height);
-  }
-  .docs-content [data-toc-popover-trigger] {
-    width: calc(100% - 96px);
-    height: 44px;
-    padding-inline: 12px;
-  }
-  .docs-content #nd-docs-layout:has([data-toc-popover]) #nd-subnav {
-    justify-self: end;
-    padding: 0 6px;
-    background: transparent;
-    border: none;
-    gap: 3px;
   }
   .docs-content #nd-subnav button {
     width: 40px;
     height: 40px;
-  }
-  .docs-content #nd-docs-layout:has([data-toc-popover]) #nd-subnav > a {
-    display: none;
   }
   .site-page:has(.docs-content) .site-nav__backdrop {
     z-index: 34;

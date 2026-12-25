@@ -1,205 +1,110 @@
 ---
 title: Quick Start
-description: Install and set up Lody, from the desktop app or the CLI, then connect GitHub and configure your agents.
+description: Install Lody on desktop or a remote server, connect your first project and AI Provider, and start your first coding agent session in minutes.
 ---
-
-import { MonitorDown, TabletSmartphone, Compass, SquareTerminal } from 'lucide-react';
 
 # Quick Start
 
-Lody runs everywhere you work: native apps for macOS, Windows, and Linux, mobile apps for iOS and
-Android, any browser, and a CLI you can run on a remote server.
+Get from zero to your first prompt in four steps.
 
-<Cards>
-  <Card href="/download" title="Download the desktop app" icon={<MonitorDown />}>
-    macOS, Windows, Linux
-  </Card>
-  <Card href="/download" title="Download the mobile app" icon={<TabletSmartphone />}>
-    iOS, Android
-  </Card>
-  <Card href="/login" icon={<Compass />} title="Sign in to Lody">
-    Open Lody in your browser
-  </Card>
-  <Card href="#start-from-the-cli" icon={<SquareTerminal />} title="Start the CLI">
-    Use Lody from a server
-  </Card>
-</Cards>
+<Steps>
+<Step>
 
-Run this on a server:
+### 1. Install and sign in
 
-```bash tab="macOS / Linux"
-curl -fsSL 'https://api.lody.ai/install.sh' | sh -s -- --channel 'stable'
-```
+<QuickstartInstallPreview locale="en" />
 
-```powershell tab="Windows (PowerShell)"
-& ([scriptblock]::Create((irm 'https://api.lody.ai/install.ps1'))) -Channel 'stable'
-```
+- **Desktop App (Recommended):** Download Lody, launch it, and sign in. Your computer immediately appears as an online [Machine](/docs/machines) — no separate CLI install needed.
+- **Remote Server:** Run the server command above on the target machine, or open **Settings → Machines → Add machine** in Lody to copy a one-time pairing command.
 
-## Start from the Desktop App
-
-- Download the installer for your platform from the [download page](/download) and install it.
-- On macOS or Linux, you can also install it with [Homebrew](https://formulae.brew.sh/cask/lody):
-  ```bash
-  brew install --cask lody
-  ```
-- On first launch, Lody opens your browser to sign up or sign in.
-- The desktop app also starts Lody's local [CLI daemon](/docs/cli#daemon-mode) on your machine. The
-  CLI is the process where agents actually run.
-
-## Start from the CLI
-
-### Install with the official installer (recommended)
-
-```bash tab="macOS / Linux"
-curl -fsSL 'https://api.lody.ai/install.sh' | sh -s -- --channel 'stable'
-```
-
-```powershell tab="Windows (PowerShell)"
-& ([scriptblock]::Create((irm 'https://api.lody.ai/install.ps1'))) -Channel 'stable'
-```
-
-The machine does not need Node.js. The installer:
-
-- downloads the Lody runtime for this OS and CPU, with Node.js included, and checks its SHA-256
-  before running it;
-- installs the `lody` command in `~/.local/bin` and adds that directory to your PATH (open a new
-  terminal to use it);
-- signs the machine in and starts the [daemon](/docs/cli#daemon-mode) in the background;
-- registers the daemon to start at login (launchd on macOS, a systemd user service on Linux, a
-  scheduled task on Windows). On a headless Linux server, keep it running after you log out with
-  `loginctl enable-linger`.
-
-If the machine is not signed in, the installer starts the device code flow: it opens the sign-in
-page in your browser, or prints the link on a headless machine so you can open it on any device.
-This is how you connect a remote machine — run it over SSH on a server, cloud VM, or another
-workstation and that machine shows up in your workspace.
-
-<Callout type="idea" title="Connect a server without signing in on it">
-  In the app, choose **Add machine** in the machine menu or in **Settings** -> **Machines**, then
-  **Command line**. Lody gives you the same installer command with a one-time pairing token
-  (`--auth`), so the server connects to your workspace without an interactive login. The token
-  expires if it is not used. Choose **Add machine** again for a new command for each machine.
+<Callout type="info" title="Using Desktop only to control remote servers">
+Open **Settings → Preferences → This computer** and turn off **Run local agent**.
 </Callout>
 
-Installer options (PowerShell uses `-Channel`, `-Auth`, `-Replace`, `-NoStart`, `-NoModifyPath`):
+</Step>
+<Step>
 
-| Option                              | Effect                                                              |
-| ----------------------------------- | ------------------------------------------------------------------- |
-| `--channel <stable\|next\|nightly>` | Release channel to install. Defaults to `stable`.                   |
-| `--auth <token>`                    | Connect with a pairing token from **Add machine** or a CLI token.   |
-| `--replace`                         | Stop a Lody that is already running here without asking first.      |
-| `--no-start`                        | Only install; do not sign in, start, or register autostart.         |
-| `--no-modify-path`                  | Install the `lody` command without changing PATH or shell profiles. |
+### 2. Connect an AI Provider
 
-On macOS and Linux, the machine owner can update an installed daemon from the Lody app, or run
-[`lody upgrade`](/docs/cli#upgrading-the-cli) on the machine. On Windows, rerun the installer to update.
+Open **Settings → AI Providers**, add a provider on your machine, sign in or paste an API key, and click **Test**.
 
-### Alternative: npm or npx
+<SettingsSpotlightPreview locale="en" target="ai-providers" />
 
-The CLI is also published to npm. This needs Node.js 22.23.4+ (22.x), 24.22.1+ (24.x), or 26.12.1+
-(26.x), with Node-API 10+.
+- **Lody-managed built-ins:** **Codex**, **Claude Code**, **Antigravity**, **Grok**, **Kimi Code**, **Pi**, and **Devin** are installed and updated automatically.
+- **One-click presets:** **GLM**, **MiMo**, and **MiniMax over Claude Code** configure endpoints automatically.
+- **Local CLIs & ACP Registry:** **DeepSeek Harness**, **MiniMax Code**, **Dimcode**, **Bub**, all **39** [ACP Registry](https://agentclientprotocol.com/get-started/registry) agents, or any Custom ACP command. See [AI Providers](/docs/ai-providers) for multi-account setup.
 
-```bash tab="Daemon"
-npm install -g lody
-lody daemon start
-```
+<CliRuntimePreview locale="en" />
 
-```bash tab="Foreground"
-npx lody login
-npx lody start
-```
+</Step>
+<Step>
 
-A global npm install is only updated when you run `lody upgrade` on that machine, and Lody cannot
-update a CLI started with `npx` at all. Use `npx` for one-off runs; for a machine that should stay
-connected, use the installer.
+### 3. Add a project or connect Git
 
-The daemon brings the CLI back if it exits unexpectedly. If you cannot reach a browser at all, start
-it with `lody daemon start --auth <cli_token>`. You can view and generate a `cli_token` in the
-desktop app under **Settings** -> **Account** -> **CLI Token**. `lody login` remains available if you
-prefer to sign in as a separate step.
+You can start with any local folder right away — no GitHub or GitLab required.
 
-<Callout title="Using the desktop app purely as a remote control">
-The desktop app starts its bundled local CLI by default so it can run agents on this computer. If
-you only want to control agents on other machines, open **Settings** -> **Preferences** -> **This computer**
-and turn off **Run local agent**.
+<Tabs items={['Local Project', 'GitHub', 'GitLab']}>
+<Tab value="Local Project">
 
-Once it is off, the desktop app stops managing that CLI and keeps it off on the next launch. Agents
-running on other machines are unaffected.
+<SettingsSpotlightPreview locale="en" target="projects" />
 
-</Callout>
+- **Desktop / Mobile:** Open **Settings → Projects**, click **Add project**, pick your machine, and choose a folder.
+- **Terminal shortcut:** Run `lody app .` in any directory to open it directly in Lody Desktop (or `lody project add <path>` on a server). See [Local Projects](/docs/local-project).
 
-## Add a Project
-
-### Add a Local Project
-
-<Tabs items={['Desktop', 'Mobile', 'CLI']}>
-<Tab value="Desktop">
-Use the button in the top-right corner of **Settings** -> **Projects**. Pick the machine you want,
-and Lody lists its directories so you can choose one as the project root.
 </Tab>
-<Tab value="Mobile">
-Use the button in the top-right corner of **Projects**. Pick the machine you want, and Lody lists
-its directories so you can choose one as the project root.
+<Tab value="GitHub">
+
+<SettingsSpotlightPreview locale="en" target="git-github" />
+
+Open **Settings → Git integrations → GitHub → Manage** to authorize the Lody GitHub App and pick repositories. GitHub sessions automatically use isolated [worktrees](/docs/worktrees) and sync PRs and CI checks. See [GitHub Integration](/docs/github).
+
 </Tab>
-<Tab value="CLI">
-Run `lody project add <path>`, where `<path>` is the project root directory.
+<Tab value="GitLab">
+
+<SettingsSpotlightPreview locale="en" target="git-gitlab" />
+
+Open **Settings → Git integrations → GitLab** (`gitlab.com` or self-hosted) and click **Add instance**, or run `lody git-host discover` on the machine. See [GitLab Integration](/docs/gitlab).
+
 </Tab>
 </Tabs>
 
-### Connect Your GitHub Repository
+</Step>
+<Step>
 
-In the web app, click **Settings** in the bottom-left corner, then **Projects** ->
-**GitHub connection** -> **Manage** to authorize access to your GitHub repositories. Lody redirects you back afterwards so
-you can pick the repositories to add to your workspace. [Learn more](/docs/github)
+### 4. Start your first session
 
-## Configure Agents
+Return to the Home composer and send **`What can Lody do?`** — Lody automatically loads the built-in Lody Skill through MCP so the agent can walk you through everything available in your workspace. When you are ready for real code edits, select a project, model, and permission mode. Follow [Your First Session](/docs/first-session) for the full chat and diff review loop.
 
-Lody ships built-in ACP providers including Claude Code, Codex, Grok, Kimi Code, Devin, Pi,
-DeepSeek Harness, Bub, and Dimcode. You can also bring custom ACP agents and any CLI listed in the
-[ACP Registry](https://agentclientprotocol.com/get-started/registry). Add and configure them under
-**Settings** -> **AI Providers** in the desktop or mobile app.
+</Step>
+</Steps>
 
-[Claude Code and Codex](/docs/claude-codex-capabilities) are maintained by Lody directly, so they
-support capabilities beyond what the ACP protocol covers.
-
-For built-in Dimcode, install an ACP-compatible CLI on the target machine first and ensure `dimcode acp` is available on PATH. You manage its version; Lody does not download or upgrade it. After an upgrade, refresh the provider in Settings. See the [Dimcode install guide](https://www.dimcode.dev/en/docs/getting-started/).
-
-### FAQ
+## Troubleshooting
 
 <Accordions>
-  <Accordion title="The agent I want isn't listed">
-     You can bring your own ACP agent. Go to **Settings** -> **AI Providers** in the desktop or mobile
-     app, choose **Custom Agent**, and fill in the launch command and arguments.
+  <Accordion title="My agent is not in the built-in list">
+    Open **Settings → AI Providers**, switch to **ACP Provider** (39 agents) or **Custom command**, and enter your launch command and arguments. See [AI Providers](/docs/ai-providers).
   </Accordion>
-  <Accordion title="I picked an agent but the newest model is missing">
-      Lody refreshes each agent's configuration when the app starts and when a conversation begins.
-      If a model you expect is missing, try the refresh button in the agent's configuration. For a
-      model that was just released, you may need to wait for Lody to add support.
+  <Accordion title="Newly released models do not show up yet">
+    Open **Settings → AI Providers** and click the refresh button on that provider row to update its managed runtime and rediscover models.
+  </Accordion>
+  <Accordion title="Connection or stale local data after an upgrade">
+    Open **Settings → Preferences → Advanced** and click **Clear local cache** on Desktop/Web (or tap **Resync** in **Settings** on iOS and Android). Your account and synced workspace data stay safe and re-download automatically.
   </Accordion>
 </Accordions>
 
-## File Locations
+## Next
 
-| Content      | Path            |
-| ------------ | --------------- |
-| Repositories | `~/.lody/repos` |
-| Log files    | `~/.lody/logs`  |
-
-## Still Failing to Connect? Reset the Local Cache
-
-If the app shows stale data or fails to load after a version update, open **Settings** ->
-**Preferences** -> **Advanced** and use **Clear local cache**. It deletes Lody's local cache for all workspaces
-(offline copies, synced-data caches, and image caches) and reloads the app. Your account and synced
-data are safe and re-download automatically, and you stay signed in. On mobile, the same option is
-in **Preferences**.
-
-## Next Steps
-
-🎉 That covers the basic setup. From here you can explore more of what Lody does:
-
-- [Run your first session](/docs/first-session) - One small task, from prompt to reviewed result
-- [Read the concepts and glossary](/docs/concepts) - The objects behind every screen
-- [CLI Commands](/docs/cli) - See all `lody` commands and options
-- [Learn about Worktrees](/docs/worktrees) - Understand how Lody isolates tasks
-- [CLI Runtime Types](/docs/cli-runtimes) - Add ACP Registry runtimes or a custom ACP agent
-- [Mobile Access](/docs/mobile) - Review and approve changes from your phone
+<Cards>
+  <Card href="/docs/first-session" title="Run Your First Session">
+    Complete one small task from prompt to diff review.
+  </Card>
+  <Card href="/docs/from-codex-claude-code" title="Coming from Codex or Claude Code">
+    Map your existing CLI workflow to Lody and import local history.
+  </Card>
+  <Card href="/docs/ai-providers" title="AI Providers">
+    Configure built-ins, presets, multi-account profiles, and custom ACP runtimes.
+  </Card>
+  <Card href="/docs/machines" title="Machines & Connections">
+    Connect additional computers, remote servers, and team-shared machines.
+  </Card>
+</Cards>

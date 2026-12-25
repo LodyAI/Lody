@@ -10,6 +10,7 @@ import {
 import {
   getServerNow,
   hasUnseenFailedLatestTurn,
+  isBotSession,
   resolveSessionPrimaryPullRequest,
 } from '@lody/shared';
 import type {
@@ -46,10 +47,11 @@ export function selectSidebarTaskSessions(
 ): SessionMeta[] {
   return sessions.filter(
     (session) =>
-      session.project?.kind !== 'local' ||
-      session.projectRun !== undefined ||
-      (workspaceHistoryReadable &&
-        !visibleLocalProjects.has(`${session.machineId}:${session.project.localProjectId}`))
+      !isBotSession(session) &&
+      (session.project?.kind !== 'local' ||
+        session.projectRun !== undefined ||
+        (workspaceHistoryReadable &&
+          !visibleLocalProjects.has(`${session.machineId}:${session.project.localProjectId}`)))
   );
 }
 
@@ -442,6 +444,7 @@ export function mapSessionMetaToSessionListRow(
     historyBackend: resolveSessionHistoryBackendKind(session),
     repoFullName: repoIdentity?.fullName ?? null,
     repoProvider: repoIdentity?.provider ?? null,
+    repoBaseUrl: repoIdentity?.provider === 'gitlab' ? (repoIdentity.baseUrl ?? null) : null,
     branchName,
     prUrl: prInfo.url,
     prNumber: prInfo.number,
@@ -458,6 +461,12 @@ export function mapSessionMetaToSessionListRow(
     hasFailedTurn: hasUnseenFailedLatestTurn(session),
     deliveryStalled: session.autoDelivery?.state === 'stalled',
     isPinned: Boolean(session.isPinned),
+    ...(typeof session.snoozedUntil === 'number' && Number.isFinite(session.snoozedUntil)
+      ? { snoozedUntil: session.snoozedUntil }
+      : {}),
+    ...(typeof session.settledAt === 'number' && Number.isFinite(session.settledAt)
+      ? { settledAt: session.settledAt }
+      : {}),
     isWorktree: Boolean(session.isWorktree),
     externalHistoryProvider,
     owner,
@@ -671,7 +680,7 @@ export function placeWorkspaceSessionsWithOpeners(
   const openerRowBySessionId = new Map<string, string | null>();
   const taskGroupFields = new Map<
     string,
-    Pick<SessionListRow, 'repoFullName' | 'repoProvider' | 'projectGroup'>
+    Pick<SessionListRow, 'repoFullName' | 'repoProvider' | 'repoBaseUrl' | 'projectGroup'>
   >();
   const addTask = (task: SessionListRow, groupKey: string) => {
     groupBySessionId.set(task.sessionId, groupKey);
@@ -680,13 +689,14 @@ export function placeWorkspaceSessionsWithOpeners(
       taskGroupFields.set(groupKey, {
         repoFullName: task.repoFullName ?? null,
         repoProvider: task.repoProvider ?? null,
+        repoBaseUrl: task.repoBaseUrl ?? null,
         projectGroup: task.projectGroup ?? null,
       });
     }
   };
   for (const task of natural.chatSessions) addTask(task, 'chats');
   for (const task of natural.repoSessions)
-    addTask(task, `repo:${(task.repoFullName ?? '').trim()}`);
+    addTask(task, `repo:${(task.repoFullName ?? '').trim().toLowerCase()}`);
   for (const task of natural.projectGroupSessions)
     addTask(task, `group:${task.projectGroup?.id ?? ''}`);
   const sessionById = new Map<string, SessionMeta>();

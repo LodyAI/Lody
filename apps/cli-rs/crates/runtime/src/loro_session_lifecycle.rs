@@ -89,16 +89,18 @@ pub(crate) fn collect_busy_or_draining_session_ids(
     let map = slots.lock();
     let mut busy = Vec::new();
     for ((_, sid), slot) in &*map {
-        let guard = slot.lock();
-        if guard.drain_active
-            || guard.in_flight_turn_id.is_some()
-            || guard.state.is_busy()
-            || guard.state.has_live_out_of_turn_work(now_ms)
-        {
+        if is_busy_or_draining(&slot.lock(), now_ms) {
             busy.push(sid.clone());
         }
     }
     busy
+}
+
+pub(crate) fn is_busy_or_draining(slot: &SessionSlot, now_ms: u64) -> bool {
+    slot.drain_active
+        || slot.in_flight_turn_id.is_some()
+        || slot.state.is_busy()
+        || slot.state.has_live_out_of_turn_work(now_ms)
 }
 
 #[derive(Default)]
@@ -317,6 +319,13 @@ pub(crate) async fn promote_first_queued_loro(
             let mut guard = slot.lock();
             guard.queued_inputs = guard.queued_inputs.saturating_sub(1);
         }
+        if let Ok(Some(entry)) =
+            data_plane.read_loro_session_history_entry(workspace_id, session_id, &promoted_id)
+            && crate::loro_cancel::is_human_history_entry(&entry)
+        {
+            slot.lock().state.inbox.paused = false;
+            crate::loro_cancel::clear_pause_inbox_and_mq(deps, workspace_id, session_id);
+        }
         if is_roost && let Some(cb) = roost_mutated.read().clone() {
             cb(workspace_id, session_id);
         }
@@ -380,7 +389,8 @@ pub(crate) fn evict_archived_idle_slot(
     let mut map = slots.lock();
     let should_evict = map.get(&key).is_some_and(|slot| {
         let guard = slot.lock();
-        !guard.ownership_lost && guard.state.is_archived() && !guard.drain_active
+        // A stopping slot belongs to its stopper, which schedules what arrives meanwhile.
+        !guard.ownership_lost && !guard.stopping && guard.state.is_archived() && !guard.drain_active
     });
     if should_evict {
         map.remove(&key);
@@ -450,7 +460,7 @@ pub(crate) async fn dp_scan_machine_session_lifecycle(
     dp: Arc<dyn DataPlaneSyncPort>,
     ws: WorkspaceId,
     mid: String,
-) -> PortResult<Option<MachineSessionLifecycleScan>> {
+) -> PortResult<MachineSessionLifecycleScan> {
     match tokio::task::spawn_blocking(move || dp.scan_machine_session_lifecycle(&ws, &mid)).await {
         Ok(res) => res,
         Err(err) => Err(lody_ports::PortError::new(

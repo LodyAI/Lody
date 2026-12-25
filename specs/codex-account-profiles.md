@@ -78,7 +78,7 @@ only as part of the typed profile contract. Old peers must fail, not use native 
 
 Owners: [profile store](../apps/cli/src/agent/codex-profile-store.ts),
 [credential broker](../apps/cli/src/agent/codex-credential-broker.ts),
-[decision and validation limits](../.agents/notes/proposed/architecture/2026-09-26-codex-account-profiles.md),
+[decision and validation limits](../.agents/notes/implemented/architecture/2026-09-26-codex-account-profiles.md),
 [rate-limit isolation](../.agents/notes/implemented/bug-fix/2026-09-30-provider-rate-limit-isolation.md),
 [credential failure recovery and ablations](../.agents/notes/implemented/bug-fix/2026-10-07-codex-credential-failure-recovery.md).
 This draft does not assert completion of all lifecycle or platform acceptance tests.

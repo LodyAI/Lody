@@ -36,6 +36,7 @@ enum WorkerCallOutcome {
 }
 
 type Pending = Arc<Mutex<BTreeMap<u64, mpsc::Sender<WorkerCallOutcome>>>>;
+type DeviceTunnelCallbacks = Arc<Mutex<BTreeMap<String, Box<dyn FnOnce() + Send>>>>;
 type BeforeLaunchHook = Arc<dyn Fn() -> PortResult<()> + Send + Sync>;
 
 struct PendingCandidateJob {
@@ -227,6 +228,7 @@ pub(super) struct Supervisor {
     before_launch: Mutex<Option<BeforeLaunchHook>>,
     pending_candidates: Mutex<BTreeMap<(String, String), PendingCandidateState>>,
     active_e2ee_devices: ActiveE2eeDevices,
+    device_tunnel_callbacks: DeviceTunnelCallbacks,
 }
 
 struct Worker {
@@ -865,6 +867,7 @@ impl Supervisor {
         let e2ee_gateway = Arc::clone(&ctx.e2ee_gateway);
         let owned_tokio = ctx.owned_tokio.clone();
         let active_e2ee_devices = Arc::clone(&self.active_e2ee_devices);
+        let device_tunnels = Arc::clone(&self.device_tunnel_callbacks);
         let machine_id = ctx.machine_id.clone();
         let clock = Arc::clone(&ctx.clock);
 
@@ -875,6 +878,14 @@ impl Supervisor {
                 };
                 if frame["type"] == "worker-idle-exit" {
                     idle_for_reader.store(true, Ordering::SeqCst);
+                    continue;
+                }
+                if frame["type"] == "device-tunnel-closed" {
+                    if let Some(tid) = frame["tunnelId"].as_str()
+                        && let Some(cb) = device_tunnels.lock().remove(tid)
+                    {
+                        cb();
+                    }
                     continue;
                 }
                 if frame["type"] == "host-rpc" {
@@ -960,6 +971,9 @@ impl Supervisor {
                 };
                 drop(sender.send(outcome));
             }
+            for (_, cb) in std::mem::take(&mut *device_tunnels.lock()) {
+                cb();
+            }
             mark_runtime_lost_sessions(&dp, &sink, &clock, &holds_for_reader, !was_idle);
             let (lock, cvar) = &*done_for_reader;
             *lock.lock() = true;
@@ -978,6 +992,27 @@ impl Supervisor {
         })
     }
 
+    pub(crate) fn register_device_tunnel_closed(
+        &self,
+        tunnel_id: String,
+        cb: Box<dyn FnOnce() + Send>,
+    ) {
+        self.device_tunnel_callbacks.lock().insert(tunnel_id, cb);
+    }
+
+    pub(crate) fn unregister_device_tunnel_closed(&self, tunnel_id: &str) {
+        self.device_tunnel_callbacks.lock().remove(tunnel_id);
+    }
+
+    pub(crate) fn call_device_tunnel(
+        &self,
+        ctx: &LaunchContext,
+        method: &str,
+        frame: Value,
+    ) -> PortResult<Value> {
+        self.call_with_ctx(ctx, method, frame)
+    }
+
     fn call(&self, rt: &DaemonRuntime, method: &str, frame: Value) -> PortResult<Value> {
         self.call_with_ctx(&LaunchContext::from_runtime(rt), method, frame)
     }
@@ -991,7 +1026,10 @@ impl Supervisor {
         if self.shutting_down.load(Ordering::SeqCst) {
             return Err(unavailable("Web preview worker is shutting down"));
         }
-        let timeout = if method == "session/preview-create" {
+        let timeout = if matches!(
+            method,
+            "session/preview-create" | "device-preview/tunnel-open"
+        ) {
             CREATE_CALL_TIMEOUT
         } else {
             DEFAULT_CALL_TIMEOUT
@@ -2078,78 +2116,22 @@ impl DaemonRuntime {
 mod tests {
     use super::*;
     use crate::DaemonDependencies;
+    use crate::test_support::DisabledInbox;
+    use crate::test_support::StaticBackend;
+    use crate::test_support::UnresolvedArtifacts;
     use lody_engine::{
         EngineScheduleRepo, FlockProjectStore, LoroEngineHub, RepoEngineClient, RoostHistoryStore,
     };
     use lody_ports::{
-        AcpEventSink, AcpLauncherPort, AcpSessionPort, AcpSpawnSpec, AdmissionVerdict,
-        AdmittedTurnInput, ArtifactRegistryPort, AuthMethodDescriptor, BackendNetworkPolicy,
-        BackendPort, BackendProfile, CapabilitySet, ControlPlanePort, DataPlanePushSink,
-        DataPlaneRoom, DataPlaneSyncPort, InboxStorePort, InstalledArtifact, MachineAccessCheck,
+        AuthMethodDescriptor, BackendNetworkPolicy, BackendProfile, CapabilitySet,
+        ControlPlanePort, DataPlanePushSink, DataPlaneRoom, DataPlaneSyncPort, MachineAccessCheck,
         MachineAccessDecision, MachineId, ManagedArtifactSource, PortError, PortResult, ProfileId,
-        PtyPort, SequentialIdGenerator, SessionId, StaticMachineIdentity, StorageLeaseMode,
-        StreamsSyncToken, SubmissionStage, TerminalOpenSpec, TurnId, UnavailableAutomationSandbox,
-        UnavailableAutomationStore, UnavailableGithubPollerClient, UnavailablePrPollerStore,
-        UnavailableScheduleLedger, UserId, VerifiedPrincipal, VirtualClock,
-        WellKnownDiscoveryDocument, WorkspaceId,
+        PtyPort, SequentialIdGenerator, SessionId, StreamsSyncToken, TerminalOpenSpec, UserId,
+        VerifiedPrincipal, VirtualClock, WellKnownDiscoveryDocument, WorkspaceId,
     };
     use lody_worktree::{GitWorktreeManager, LocalTurnDiffStore};
     use std::path::Path;
     use std::sync::atomic::{AtomicBool, Ordering as AtomicOrdering};
-
-    struct DisabledAgentAndInbox {
-        source: ManagedArtifactSource,
-    }
-
-    impl InboxStorePort for DisabledAgentAndInbox {
-        fn store_name(&self) -> &'static str {
-            "disabled"
-        }
-        fn admit_turn(&self, _: &AdmittedTurnInput) -> PortResult<AdmissionVerdict> {
-            Err(PortError::capability_unavailable("inbox"))
-        }
-        fn claim_next_runnable(
-            &self,
-            _: &WorkspaceId,
-            _: &SessionId,
-        ) -> PortResult<Option<AdmittedTurnInput>> {
-            Ok(None)
-        }
-        fn update_submission_stage(
-            &self,
-            _: &WorkspaceId,
-            _: &SessionId,
-            _: &TurnId,
-            _: SubmissionStage,
-        ) -> PortResult<()> {
-            Err(PortError::capability_unavailable("inbox"))
-        }
-        fn set_inbox_paused(&self, _: &WorkspaceId, _: &SessionId, _: bool) -> PortResult<()> {
-            Err(PortError::capability_unavailable("inbox"))
-        }
-    }
-
-    impl ArtifactRegistryPort for DisabledAgentAndInbox {
-        fn source(&self) -> &ManagedArtifactSource {
-            &self.source
-        }
-        fn ensure_installed(&self, _: &str, _: &str) -> PortResult<InstalledArtifact> {
-            Err(PortError::capability_unavailable("artifacts"))
-        }
-    }
-
-    impl AcpLauncherPort for DisabledAgentAndInbox {
-        fn max_concurrent_starts(&self) -> usize {
-            1
-        }
-        fn launch_session(
-            &self,
-            _: &AcpSpawnSpec,
-            _: Arc<dyn AcpEventSink>,
-        ) -> PortResult<Box<dyn AcpSessionPort>> {
-            Err(PortError::capability_unavailable("acp"))
-        }
-    }
 
     #[derive(Default)]
     struct RecordingPushSink {
@@ -2227,21 +2209,6 @@ mod tests {
 
         fn authenticated_user_id(&self) -> PortResult<Option<UserId>> {
             Ok(Some(UserId("alice".to_string())))
-        }
-    }
-
-    struct MockPreviewBackend {
-        profile: BackendProfile,
-        control: MockPreviewControlPlane,
-    }
-
-    impl BackendPort for MockPreviewBackend {
-        fn profile(&self) -> &BackendProfile {
-            &self.profile
-        }
-
-        fn control_plane(&self) -> &dyn ControlPlanePort {
-            &self.control
         }
     }
 
@@ -2453,7 +2420,7 @@ rl.on('line', (line) => {{
 
     fn build_runtime(
         dir: &Path,
-        backend: Arc<MockPreviewBackend>,
+        backend: Arc<StaticBackend<MockPreviewControlPlane>>,
         pty: Arc<crate::pty::PortablePtyManager>,
         push_sink: Arc<RecordingPushSink>,
     ) -> (DaemonRuntime, Arc<LoroEngineHub>, WorkspaceId, MachineId) {
@@ -2462,44 +2429,22 @@ rl.on('line', (line) => {{
         let hub = LoroEngineHub::in_memory(machine.clone());
         let clock = Arc::new(VirtualClock::new(1_797_292_800_000));
         let runtime = DaemonRuntime::new(DaemonDependencies {
-            machine_id: machine.clone(),
-            identity: Arc::new(StaticMachineIdentity(machine.clone())),
             default_cwd: dir.to_path_buf(),
-            shell_command: ("/bin/sh".into(), vec![]),
-            agent_env_builder: Arc::new(|_| BTreeMap::new()),
-            terminal_env_builder: Arc::new(|_| BTreeMap::new()),
-            storage_lease_mode: StorageLeaseMode::OnlineHost,
-            storage_lease: None,
             engine: Arc::new(RepoEngineClient::new(Arc::clone(&hub))),
             history: Arc::new(RoostHistoryStore::new(Arc::clone(&hub))),
-            inbox: Arc::new(DisabledAgentAndInbox {
-                source: ManagedArtifactSource::PublicDefault {
-                    base_url: "https://runtime.example.test".to_string(),
-                },
-            }),
+            inbox: Arc::new(DisabledInbox),
             projects: Arc::new(FlockProjectStore::new(Arc::clone(&hub), ws.clone())),
             schedule_repo: Arc::new(EngineScheduleRepo::new(Arc::clone(&hub))),
-            schedule_ledger: Arc::new(UnavailableScheduleLedger),
-            automation_store: Arc::new(UnavailableAutomationStore),
-            automation_sandbox: Arc::new(UnavailableAutomationSandbox),
-            pr_poller_store: Arc::new(UnavailablePrPollerStore),
-            github_poller: Arc::new(UnavailableGithubPollerClient),
             diff_store: Arc::new(LocalTurnDiffStore::new(dir)),
-            artifacts: Arc::new(DisabledAgentAndInbox {
-                source: ManagedArtifactSource::PublicDefault {
-                    base_url: "https://runtime.example.test".to_string(),
-                },
-            }),
-            acp: Arc::new(DisabledAgentAndInbox {
-                source: ManagedArtifactSource::PublicDefault {
-                    base_url: "https://runtime.example.test".to_string(),
-                },
-            }),
+            artifacts: Arc::new(UnresolvedArtifacts(ManagedArtifactSource::PublicDefault {
+                base_url: "https://runtime.example.test".to_string(),
+            })),
             pty,
             worktree: Arc::new(GitWorktreeManager::new(dir)),
             backend: Some(backend),
             clock,
             ids: Arc::new(SequentialIdGenerator::default()),
+            ..crate::test_support::noop_deps(machine.clone())
         })
         .with_data_plane(Arc::clone(&hub) as Arc<dyn DataPlaneSyncPort>)
         .with_data_dir(dir.join("lody-data"));
@@ -2513,7 +2458,7 @@ rl.on('line', (line) => {{
         let log_path = dir.path().join("worker-calls.jsonl");
         let idle_flag = dir.path().join("idle-once.flag");
         let script = write_test_worker_script(dir.path(), &log_path, &idle_flag);
-        let backend = Arc::new(MockPreviewBackend {
+        let backend = Arc::new(StaticBackend {
             profile: BackendProfile {
                 profile_id: ProfileId("cloud-preview".to_string()),
                 server_origin: "https://lody.example.test".to_string(),
@@ -2533,11 +2478,11 @@ rl.on('line', (line) => {{
                 },
                 network: BackendNetworkPolicy::default(),
             },
-            control: MockPreviewControlPlane {
+            control: Arc::new(MockPreviewControlPlane {
                 accept_proof: AtomicBool::new(false),
                 access_checks: Mutex::new(Vec::new()),
                 verify_calls: Mutex::new(Vec::new()),
-            },
+            }),
         });
         let pty = Arc::new(crate::pty::PortablePtyManager::new());
         let push_sink = Arc::new(RecordingPushSink::default());

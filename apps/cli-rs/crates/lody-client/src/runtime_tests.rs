@@ -1807,3 +1807,563 @@ async fn open_namespace_reuses_handle_and_preserves_degraded_remote_state() {
     srv.abort();
     drop(std::fs::remove_dir_all(&dir));
 }
+
+#[test]
+fn desktop_e2ee_lifecycle_actions_are_exempt_from_workspace_content_write_pregate() {
+    let desktop_actions = [
+        "desktop_prepare_creation",
+        "desktop_record_created",
+        "desktop_open",
+        "desktop_close",
+        "desktop_status",
+        "desktop_refresh",
+        "desktop_read_identity",
+        "desktop_upgrade_halt",
+        "desktop_ingest_ledger_records",
+        "desktop_ledger_view",
+        "desktop_reset_identity",
+    ];
+    for action in desktop_actions {
+        assert!(
+            is_e2ee_control_or_read_action(action),
+            "desktop E2EE lifecycle action '{action}' must not be blocked by workspace write pre-gate"
+        );
+        let cmd = ClientCommand::E2ee {
+            action: action.to_string(),
+            workspace_id: WorkspaceId("ws-unpinned-fresh".to_string()),
+            payload: serde_json::json!({}),
+        };
+        assert!(
+            !is_read_only_blocked_command(&cmd),
+            "desktop E2EE lifecycle action '{action}' must stay callable in read-only/unpinned state"
+        );
+    }
+    // Mutating workspace content / remote RPC actions MUST stay gated.
+    for gated in [
+        "write_device_note",
+        "rpc_secret_send",
+        "agent_config",
+        "unknown_e2ee_op",
+    ] {
+        assert!(
+            !is_e2ee_control_or_read_action(gated),
+            "mutating/unknown action '{gated}' must stay write-gated"
+        );
+    }
+}
+
+#[tokio::test]
+async fn workspace_status_reports_multiple_attached_workspaces_independently_of_active_workspace() {
+    let dir = std::env::temp_dir().join(format!(
+        "lody-client-multi-ws-status-{}",
+        std::process::id()
+    ));
+    drop(std::fs::remove_dir_all(&dir));
+    std::fs::create_dir_all(&dir).expect("create temp dir");
+
+    let (client_io, server_io) = duplex(64 * 1024);
+    let srv = tokio::spawn(async move {
+        let (mut reader, mut writer) = tokio::io::split(server_io);
+        let mut len_buf = [0u8; 4];
+        while reader.read_exact(&mut len_buf).await.is_ok() {
+            let len = u32::from_be_bytes(len_buf) as usize;
+            let mut body = vec![0u8; len];
+            if reader.read_exact(&mut body).await.is_err() {
+                break;
+            }
+            let Ok(env) = decode_json_body::<ClientEnvelope>(&body) else {
+                continue;
+            };
+            let reply = ServerMessage::Ok {
+                req_id: env.req_id,
+                data: RpcResult::Ack {
+                    tx_id: TxId(1),
+                    room_tx_id: TxId(1),
+                    receiving_held: false,
+                },
+            };
+            if let Ok(encoded) = encode_length_prefixed(&reply) {
+                drop(writer.write_all(&encoded).await);
+            }
+        }
+    });
+
+    let repo_client = RepoClient::new(
+        Box::new(FramedStreamTransport::new(client_io)),
+        ClientOptions::default(),
+    );
+    let e2ee = Arc::new(ReentrancyCheckedE2eeEngine::new());
+    let ws_a = WorkspaceId("ws-a".to_string());
+    let ws_b = WorkspaceId("ws-b".to_string());
+    let ws_c = WorkspaceId("ws-c".to_string());
+    for ws in [&ws_a, &ws_b, &ws_c] {
+        e2ee.modes
+            .write()
+            .insert(ws.clone(), WorkspaceSecurityMode::Plaintext);
+    }
+
+    let profile = test_profile();
+    let runtime = LodyClientRuntime::new(
+        repo_client,
+        Arc::new(TestBackend {
+            profile: profile.clone(),
+        }),
+        Arc::new(TestBridge),
+        e2ee,
+        Arc::new(VirtualClock::new(1_760_000_000_000)),
+    );
+    runtime
+        .start(ClientStartConfig {
+            server_profile: profile,
+            base_data_dir: dir.clone(),
+            initial_workspace_id: Some(ws_a.clone()),
+            read_only_offline: false,
+        })
+        .await
+        .expect("start runtime");
+
+    // Attach ws-b without replacing active_workspace (which remains ws-a).
+    let attach_reply = runtime
+        .execute(ClientCommand::Workspace {
+            action: "attach".to_string(),
+            workspace_id: Some(ws_b.clone()),
+            payload: json!({}),
+        })
+        .await
+        .expect("attach ws-b");
+    assert!(matches!(attach_reply, ClientReply::Json { .. }));
+    assert_eq!(runtime.active_workspace(), Some(ws_a.clone()));
+    assert_eq!(
+        runtime.attached_workspaces(),
+        vec![ws_a.clone(), ws_b.clone()]
+    );
+
+    // Status for ws-b reports attached=true even though activeWorkspace is ws-a.
+    let status_b = runtime
+        .execute(ClientCommand::Workspace {
+            action: "status".to_string(),
+            workspace_id: Some(ws_b.clone()),
+            payload: json!({}),
+        })
+        .await
+        .expect("status ws-b");
+    let ClientReply::Json { data: data_b, .. } = status_b else {
+        panic!("expected json reply for ws-b status");
+    };
+    assert_eq!(data_b["workspaceId"], "ws-b");
+    assert_eq!(data_b["attached"], true);
+    assert_eq!(data_b["activeWorkspace"], "ws-a");
+    assert_eq!(data_b["attachedWorkspaces"], json!(["ws-a", "ws-b"]));
+
+    // Unattached ws-c reports attached=false while attachedWorkspaces keeps [ws-a, ws-b].
+    let status_c = runtime
+        .execute(ClientCommand::Workspace {
+            action: "status".to_string(),
+            workspace_id: Some(ws_c.clone()),
+            payload: json!({}),
+        })
+        .await
+        .expect("status ws-c");
+    let ClientReply::Json { data: data_c, .. } = status_c else {
+        panic!("expected json reply for ws-c status");
+    };
+    assert_eq!(data_c["workspaceId"], "ws-c");
+    assert_eq!(data_c["attached"], false);
+    assert_eq!(data_c["attachedWorkspaces"], json!(["ws-a", "ws-b"]));
+
+    // Detaching ws-a removes ws-a while preserving ws-b as attached.
+    drop(
+        runtime
+            .execute(ClientCommand::Workspace {
+                action: "detach".to_string(),
+                workspace_id: Some(ws_a.clone()),
+                payload: json!({}),
+            })
+            .await
+            .expect("detach ws-a"),
+    );
+    assert!(!runtime.is_workspace_attached(&ws_a));
+    assert!(runtime.is_workspace_attached(&ws_b));
+    assert_eq!(runtime.attached_workspaces(), vec![ws_b]);
+
+    drop(runtime.stop().await);
+    srv.abort();
+    drop(std::fs::remove_dir_all(&dir));
+}
+
+#[tokio::test]
+async fn failed_attach_does_not_report_placeholder_as_attached_and_doc_bridge_enforces_doc_guards()
+{
+    let dir = std::env::temp_dir().join(format!(
+        "lody-client-attach-placeholder-and-doc-guard-{}",
+        std::process::id()
+    ));
+    drop(std::fs::remove_dir_all(&dir));
+    std::fs::create_dir_all(&dir).expect("create temp dir");
+
+    let (client_io, server_io) = duplex(64 * 1024);
+    let srv = tokio::spawn(async move {
+        let (mut reader, mut writer) = tokio::io::split(server_io);
+        let mut len_buf = [0u8; 4];
+        while reader.read_exact(&mut len_buf).await.is_ok() {
+            let len = u32::from_be_bytes(len_buf) as usize;
+            let mut body = vec![0u8; len];
+            if reader.read_exact(&mut body).await.is_err() {
+                break;
+            }
+            let Ok(env) = decode_json_body::<ClientEnvelope>(&body) else {
+                continue;
+            };
+            let reply = ServerMessage::Ok {
+                req_id: env.req_id,
+                data: RpcResult::Ack {
+                    tx_id: TxId(1),
+                    room_tx_id: TxId(1),
+                    receiving_held: false,
+                },
+            };
+            if let Ok(encoded) = encode_length_prefixed(&reply) {
+                drop(writer.write_all(&encoded).await);
+            }
+        }
+    });
+
+    let repo_client = RepoClient::new(
+        Box::new(FramedStreamTransport::new(client_io)),
+        ClientOptions::default(),
+    );
+    let e2ee = Arc::new(ReentrancyCheckedE2eeEngine::new());
+    let ws_placeholder = WorkspaceId("ws-placeholder".to_string());
+    let ws_offline = WorkspaceId("ws-offline".to_string());
+    for ws in [&ws_placeholder, &ws_offline] {
+        e2ee.modes
+            .write()
+            .insert(ws.clone(), WorkspaceSecurityMode::Plaintext);
+    }
+
+    let profile = test_profile();
+    let runtime = LodyClientRuntime::new(
+        repo_client,
+        Arc::new(TestBackend {
+            profile: profile.clone(),
+        }),
+        Arc::new(TestBridge),
+        e2ee,
+        Arc::new(VirtualClock::new(1_760_000_000_000)),
+    );
+    runtime
+        .start(ClientStartConfig {
+            server_profile: profile,
+            base_data_dir: dir.clone(),
+            initial_workspace_id: None,
+            read_only_offline: true,
+        })
+        .await
+        .expect("start offline runtime");
+
+    // Calling open_namespace inserts a namespace placeholder in `workspaces`,
+    // which MUST NOT be reported as attached before `attach_workspace` completes.
+    drop(
+        runtime
+            .open_namespace(&ws_placeholder)
+            .await
+            .expect("open_namespace placeholder"),
+    );
+    assert!(!runtime.is_workspace_attached(&ws_placeholder));
+    assert!(runtime.attached_workspaces().is_empty());
+
+    let status_placeholder = runtime
+        .execute(ClientCommand::Workspace {
+            action: "status".to_string(),
+            workspace_id: Some(ws_placeholder.clone()),
+            payload: json!({}),
+        })
+        .await
+        .expect("status placeholder");
+    let ClientReply::Json {
+        data: placeholder_data,
+        ..
+    } = status_placeholder
+    else {
+        panic!("expected json reply");
+    };
+    assert_eq!(placeholder_data["attached"], false);
+    assert_eq!(placeholder_data["attachedWorkspaces"], json!([]));
+
+    // Completing attach_workspace in offline/local-only mode marks the workspace attached.
+    drop(
+        runtime
+            .attach_workspace(&ws_offline, None)
+            .await
+            .expect("attach offline workspace"),
+    );
+    assert!(runtime.is_workspace_attached(&ws_offline));
+    assert_eq!(runtime.attached_workspaces(), vec![ws_offline.clone()]);
+
+    // ExternalDocBridgePort rejects session-scoped and preview-comment docs fail-closed.
+    for forbidden_doc in ["session-abc", "preview-comment-abc"] {
+        let scoped = format!("ws::{}::{forbidden_doc}", ws_offline.0);
+        let open_err = runtime
+            .doc_bridge()
+            .open_doc(&scoped)
+            .await
+            .expect_err("session-scoped open must be forbidden");
+        assert_eq!(open_err.kind, PortErrorKind::Forbidden);
+        let sub_err = runtime
+            .doc_bridge()
+            .subscribe_updates(&scoped)
+            .await
+            .expect_err("session-scoped subscribe must be forbidden");
+        assert_eq!(sub_err.kind, PortErrorKind::Forbidden);
+        let write_err = runtime
+            .doc_bridge()
+            .apply_local_update(&scoped, vec![1, 2, 3])
+            .await
+            .expect_err("session-scoped write must be forbidden");
+        assert_eq!(write_err.kind, PortErrorKind::Forbidden);
+    }
+
+    // ExternalDocBridgePort enforces WorkspaceRolePolicy::ReadOnlyRole on writes.
+    runtime.set_workspace_read_only_for(&ws_offline, true);
+    let ro_err = runtime
+        .doc_bridge()
+        .apply_local_update(&format!("ws::{}::today-2026-12-22", ws_offline.0), vec![1])
+        .await
+        .expect_err("read-only workspace write must be forbidden");
+    assert_eq!(ro_err.kind, PortErrorKind::Forbidden);
+    assert_eq!(ro_err.message, "workspace_read_only");
+
+    drop(runtime.stop().await);
+    srv.abort();
+    drop(std::fs::remove_dir_all(&dir));
+}
+
+#[tokio::test]
+async fn doc_bridge_counts_openers_so_closing_one_window_keeps_doc_open_for_other() {
+    use base64::Engine as _;
+
+    let dir = std::env::temp_dir().join(format!(
+        "lody-client-doc-bridge-openers-{}",
+        std::process::id()
+    ));
+    drop(std::fs::remove_dir_all(&dir));
+    std::fs::create_dir_all(&dir).expect("create temp dir");
+
+    let (client_io, server_io) = duplex(64 * 1024);
+    let srv = tokio::spawn(async move {
+        let (mut reader, mut writer) = tokio::io::split(server_io);
+        let mut len_buf = [0u8; 4];
+        let mut tx = 0u64;
+        while reader.read_exact(&mut len_buf).await.is_ok() {
+            let len = u32::from_be_bytes(len_buf) as usize;
+            let mut body = vec![0u8; len];
+            if reader.read_exact(&mut body).await.is_err() {
+                break;
+            }
+            let Ok(env) = decode_json_body::<ClientEnvelope>(&body) else {
+                continue;
+            };
+            tx += 1;
+            let data = match env.request {
+                ClientRequest::LoroExportRaw { .. } => RpcResult::RawBytes {
+                    tx_id: TxId(tx),
+                    room_tx_id: TxId(1),
+                    bytes_b64: base64::engine::general_purpose::STANDARD.encode([1u8, 2, 3]),
+                },
+                ClientRequest::DocSubscribeUpdates { .. } => RpcResult::Subscribed {
+                    sub_id: tx,
+                    tx_id: TxId(tx),
+                    room_tx_id: TxId(0),
+                    snapshot: loro_repo_client::loro_repo_types::WireValue::default(),
+                },
+                _ => RpcResult::Ack {
+                    tx_id: TxId(tx),
+                    room_tx_id: TxId(1),
+                    receiving_held: false,
+                },
+            };
+            let reply = ServerMessage::Ok {
+                req_id: env.req_id,
+                data,
+            };
+            if let Ok(encoded) = encode_length_prefixed(&reply) {
+                drop(writer.write_all(&encoded).await);
+            }
+        }
+    });
+
+    let repo_client = RepoClient::new(
+        Box::new(FramedStreamTransport::new(client_io)),
+        ClientOptions::default(),
+    );
+    let e2ee = Arc::new(ReentrancyCheckedE2eeEngine::new());
+    let ws = WorkspaceId("ws-shared-doc".to_string());
+    e2ee.modes
+        .write()
+        .insert(ws.clone(), WorkspaceSecurityMode::Plaintext);
+
+    let profile = test_profile();
+    let runtime = LodyClientRuntime::new(
+        repo_client,
+        Arc::new(TestBackend {
+            profile: profile.clone(),
+        }),
+        Arc::new(TestBridge),
+        e2ee,
+        Arc::new(VirtualClock::new(1_760_000_000_000)),
+    );
+    runtime
+        .start(ClientStartConfig {
+            server_profile: profile,
+            base_data_dir: dir.clone(),
+            initial_workspace_id: None,
+            read_only_offline: true,
+        })
+        .await
+        .expect("start offline runtime");
+    drop(runtime.attach_workspace(&ws, None).await.expect("attach"));
+
+    let scoped = format!("ws::{}::today-shared", ws.0);
+    // Two connections open and subscribe to the same document.
+    let _snap1 = runtime
+        .doc_bridge()
+        .open_doc(&scoped)
+        .await
+        .expect("opener 1 open");
+    let _rx1 = runtime
+        .doc_bridge()
+        .subscribe_updates(&scoped)
+        .await
+        .expect("opener 1 subscribe");
+
+    let snap2 = runtime
+        .doc_bridge()
+        .open_doc(&scoped)
+        .await
+        .expect("opener 2 open");
+    assert_eq!(snap2, vec![1u8, 2, 3]);
+    let mut rx2 = runtime
+        .doc_bridge()
+        .subscribe_updates(&scoped)
+        .await
+        .expect("opener 2 subscribe");
+
+    // Closing opener 1 must NOT close the document or drop opener 2's receiver.
+    runtime
+        .doc_bridge()
+        .close_doc(&scoped)
+        .await
+        .expect("opener 1 close");
+    assert!(
+        runtime.lody_doc_bridge().last_tx_id(&scoped).is_some(),
+        "doc entry must remain open while second opener holds it"
+    );
+    assert!(
+        matches!(
+            rx2.try_recv(),
+            Err(tokio::sync::broadcast::error::TryRecvError::Empty)
+        ),
+        "second opener's update receiver must stay open"
+    );
+
+    // Closing opener 2 drops the last reference and closes the document and forwarder.
+    runtime
+        .doc_bridge()
+        .close_doc(&scoped)
+        .await
+        .expect("opener 2 close");
+    assert!(
+        runtime.lody_doc_bridge().last_tx_id(&scoped).is_none(),
+        "doc entry must be removed after last opener closes"
+    );
+    assert!(
+        matches!(
+            rx2.recv().await,
+            Err(tokio::sync::broadcast::error::RecvError::Closed)
+        ),
+        "update receiver must close after last opener closes"
+    );
+
+    drop(runtime.stop().await);
+    srv.abort();
+    drop(std::fs::remove_dir_all(&dir));
+}
+
+#[tokio::test]
+async fn a_local_workspace_opens_unverified_and_never_gets_a_remote() {
+    let dir = std::env::temp_dir().join(format!("lody-rt-local-ws-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).expect("create temp dir");
+    let (client_io, mut server_io) = duplex(64 * 1024);
+    let remotes = Arc::new(Mutex::new(Vec::<String>::new()));
+    let seen = Arc::clone(&remotes);
+    let srv = tokio::spawn(async move {
+        let mut len_buf = [0u8; 4];
+        while server_io.read_exact(&mut len_buf).await.is_ok() {
+            let mut body = vec![0u8; u32::from_be_bytes(len_buf) as usize];
+            if server_io.read_exact(&mut body).await.is_err() {
+                break;
+            }
+            let env = decode_json_body::<ClientEnvelope>(&body).expect("decode request");
+            if let ClientRequest::ConfigureRemote { namespace, .. } = &env.request {
+                seen.lock().push(namespace.clone());
+            }
+            let frame = encode_length_prefixed(&ServerMessage::Ok {
+                req_id: env.req_id,
+                data: RpcResult::Ack {
+                    tx_id: TxId(1),
+                    room_tx_id: TxId(1),
+                    receiving_held: false,
+                },
+            })
+            .expect("encode reply");
+            if server_io.write_all(&frame).await.is_err() {
+                break;
+            }
+        }
+    });
+
+    let mut profile = test_profile();
+    profile.discovery.streams_sync_url = Some("https://streams.lody.ai".to_string());
+    let e2ee = Arc::new(crate::e2ee::PlaintextStubE2eeEngine::new());
+    let runtime = Arc::new(LodyClientRuntime::new(
+        RepoClient::new(
+            Box::new(FramedStreamTransport::new(client_io)),
+            ClientOptions::default(),
+        ),
+        Arc::new(TestBackend {
+            profile: profile.clone(),
+        }),
+        Arc::new(TestBridge),
+        Arc::clone(&e2ee) as Arc<dyn ClientE2eeEngine>,
+        Arc::new(VirtualClock::new(1_760_000_000_000)),
+    ));
+    runtime
+        .start(ClientStartConfig {
+            server_profile: profile,
+            base_data_dir: dir.clone(),
+            initial_workspace_id: None,
+            read_only_offline: false,
+        })
+        .await
+        .expect("start runtime");
+
+    let local = WorkspaceId("lw_notes".to_string());
+    let cloud = WorkspaceId("ws-cloud".to_string());
+    runtime
+        .ensure_workspace_connected(&local, None)
+        .await
+        .expect("no server has to vouch for a local workspace");
+    assert!(runtime.is_workspace_connected(&local));
+    assert!(!runtime.namespace_has_remote(&local));
+
+    runtime
+        .ensure_workspace_connected(&cloud, Some(WorkspaceSecurityMode::Plaintext))
+        .await
+        .expect("connect the cloud workspace");
+    assert!(runtime.namespace_has_remote(&cloud));
+    assert_eq!(*remotes.lock(), vec![cloud.0]);
+
+    drop(runtime.stop().await);
+    srv.abort();
+    drop(std::fs::remove_dir_all(&dir));
+}

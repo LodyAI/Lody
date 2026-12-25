@@ -16,6 +16,7 @@ import { basename, dirname, join, resolve as resolvePath } from 'node:path'
 import { app, powerSaveBlocker, type WebContents } from 'electron'
 import { Effect, Layer, Logger, LogLevel, References } from 'effect'
 import type { AutomationControlRequest } from '@lody/shared/automations'
+import type { LocalWorkspaceControlRequest } from '@lody/shared/local-workspaces'
 import {
   signalChildTreeNowLegacy,
   startProcessLegacy,
@@ -1264,6 +1265,24 @@ function buildSystemProxyProbeUrls(): string[] {
   return [...urls]
 }
 
+/** This process's environment plus the login shell's and the system proxy, for lody-app-server. */
+export async function resolveUserProcessEnv(): Promise<NodeJS.ProcessEnv> {
+  const [shellEnv, proxyEnv] = await Promise.all([
+    getUserShellEnvCachedLegacy().catch((error: unknown) => {
+      getDesktopLog().warn('app-server', `login-shell env failed: ${formatUnknownError(error)}`)
+      return null
+    }),
+    hasProxyEnv(process.env) ? {} : resolveSystemProxyEnvCached(buildSystemProxyProbeUrls())
+  ])
+  const env = { ...process.env, ...shellEnv }
+  if (shellEnv !== null && env.LODY_DISABLE_SHELL_ENV === undefined) {
+    // Electron already merged the login-shell environment; prevent a second probe in lody-app-server.
+    env.LODY_DISABLE_SHELL_ENV = '1'
+  }
+  applyProxyEnvFallback(env, proxyEnv)
+  return env
+}
+
 function readElectronSettings(): Record<string, unknown> {
   try {
     if (!fs.existsSync(ELECTRON_SETTINGS_PATH)) {
@@ -1875,6 +1894,12 @@ export class CliService {
     return denied
   }
 
+  async sendLocalWorkspaceControl(message: LocalWorkspaceControlRequest) {
+    return await Effect.runPromise(
+      this.localControlClient.localWorkspaceControl(message, { timeoutMs: 30_000 })
+    )
+  }
+
   async sendLocalAutomationControl(message: AutomationControlRequest) {
     return await Effect.runPromise(this.localControlClient.automationControl(message))
   }
@@ -1909,6 +1934,17 @@ export class CliService {
 
   getIncompatibleE2eeWorkspaces(): IncompatibleE2eeWorkspace[] {
     return extractIncompatibleE2eeWorkspaces(this.cliState)
+  }
+
+  async probeLocalDaemonState(): Promise<CliRuntimeState | null> {
+    if (!this.localProbeClient) return null
+    try {
+      return await Effect.runPromise(
+        this.localProbeClient.state({ timeoutMs: LOCAL_PROBE_TIMEOUT_MS })
+      )
+    } catch {
+      return null
+    }
   }
 
   async refreshRuntimeState(): Promise<CliRuntimeState | null> {

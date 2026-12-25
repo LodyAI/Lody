@@ -341,13 +341,17 @@ jobs:
           npm --version
           pnpm exec npm --version
           pnpm publish --access public --no-git-checks --tag "${NPM_DIST_TAG}"
+  # Staggered after verify-daemon-installation so macOS Electron builds do not compete with
+  # publish-daemon SEA macOS runners (bounding macOS concurrency to at most two jobs).
   build-electron:
     needs:
       - release
+      - verify-daemon-installation
     permissions:
       contents: read
     if: |-
       ${{ !cancelled() && needs.release.result == 'success' &&
+        needs.verify-daemon-installation.result == 'success' &&
         (
           (
             needs.release.outputs.publish_requested == 'true' &&
@@ -534,11 +538,6 @@ jobs:
           python3 -m venv "$RUNNER_TEMP/zig-toolchain"
           "$RUNNER_TEMP/zig-toolchain/bin/pip" install --require-hashes -r apps/electron/scripts/linux-zig-toolchain.txt
           echo "$RUNNER_TEMP/zig-toolchain/bin" >> "$GITHUB_PATH"
-      - name: Cache Rust dependencies
-        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
-        with:
-          workspaces: apps/cli-rs
-          key: electron-rust-cli-${{ matrix.target }}-${{ matrix.build_script }}
       - name: Build and stage Rust lody CLI (--features connected)
         shell: bash
         run: |
@@ -1405,16 +1404,20 @@ jobs:
           GOOGLE_PLAY_CHANGES_NOT_SENT_FOR_REVIEW: ${{ vars.GOOGLE_PLAY_CHANGES_NOT_SENT_FOR_REVIEW || 'false' }}
           GOOGLE_PLAY_IN_REVIEW_BEHAVIOR: ${{ vars.GOOGLE_PLAY_IN_REVIEW_BEHAVIOR || 'CANCEL_IN_REVIEW_AND_SUBMIT' }}
         run: node .github/scripts/publish-google-play.mjs
+  # Staggered after build-electron so iOS does not compete with Electron macOS runners, while
+  # still running when build-electron is skipped (e.g. iOS-only recovery) or fails.
   upload-mobile-ios-to-app-store-connect:
     needs:
       - release
       - verify-daemon-installation
+      - build-electron
     permissions:
       contents: read
       actions: read
     if: |-
       ${{ !cancelled() && needs.release.result == 'success' &&
         needs.verify-daemon-installation.result == 'success' &&
+        needs.build-electron.result != 'cancelled' &&
           ((github.event_name == 'push' || inputs.component == 'ios') &&
         needs.release.outputs.publish_requested == 'true' &&
         contains(fromJSON(needs.release.outputs.paths_released), 'apps/mobile-capacitor') &&

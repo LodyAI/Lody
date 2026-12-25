@@ -18,7 +18,7 @@ UI，流式文本按原始分块直接出现。现改为 `@lobehub/streamdown`�
 - Vercel `streamdown` 原样呈现每个流式分块，文字跳跃式出现。它的词级 `animated`
   会把整个回合的每个词包进 span，因此从未启用。
 - 它提供的许多东西已被覆盖：Mermaid 全屏和平移缩放画布被关闭
-  （[手势记录](../bug-fix/2026-09-09-mermaid-diagram-gestures.zh.md)），
+  （[手势记录](../../archived/bug-fix/2026-09-09-mermaid-diagram-gestures.zh.md)），
   `style/index.css` 用 `!important` 对抗它的工具类。
 
 ## 决定

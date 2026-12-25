@@ -15,7 +15,7 @@ Streams 收件通道，同时保留持久派发路径。可信宿主保留原始
 ## 决定与职责
 
 已批准的[基础协议](../../../../specs/e2ee-foundations.md)规定用途 8/9、严格的
-机器资源编码和完整帧 1 MiB 上限。本次集成[正文 codec](../../proposed/architecture/2026-10-28-e2ee-realtime-body-codecs.md)；旧记录中的协议待批准前提已由已批准 Spec 取代。本次不引入 iroh。
+机器资源编码和完整帧 1 MiB 上限。本次集成[正文 codec](2026-10-28-e2ee-realtime-body-codecs.md)；旧记录中的协议待批准前提已由已批准 Spec 取代。本次不引入 iroh。
 
 原生宿主先把已解析 DTO 统一为 JSON 线上表示，避免 composer 的可选 `undefined`
 字段与签名正文冲突。请求准备与 ACK 验收使用同一规则，不重写已保存的原件或 ID。

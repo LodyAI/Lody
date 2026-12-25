@@ -286,7 +286,20 @@ describe('GitLab MR review hooks behavioral contracts', () => {
     let failMerge = false;
     const store = makeStore('ws-a' as WorkspaceId, async (_machineId, op) => {
       if (op.action === 'mr-get-details') {
-        return { type: 'machine/git-host-control', ok: true, mrDetails: makeMrDetails() };
+        return {
+          type: 'machine/git-host-control',
+          ok: true,
+          mrDetails: makeMrDetails({
+            environments: [
+              {
+                id: 11,
+                name: 'review/feat-mr',
+                url: 'https://feat-mr.preview.example.com',
+                status: 'success',
+              },
+            ],
+          }),
+        };
       }
       if (op.action === 'mr-action' && op.mrAction.kind === 'merge') {
         if (failMerge) {
@@ -316,6 +329,14 @@ describe('GitLab MR review hooks behavioral contracts', () => {
     );
 
     expect(hook.current.state).toBe('ready');
+    expect(hook.current.data?.environments).toEqual([
+      {
+        id: 11,
+        name: 'review/feat-mr',
+        url: 'https://feat-mr.preview.example.com',
+        status: 'success',
+      },
+    ]);
 
     let rebaseResult = true;
     await act(async () => {
@@ -864,7 +885,7 @@ describe('GitLab M3 hooks and settings behavioral contracts', () => {
     expect(reached).toEqual([]);
   });
 
-  it('lets the user leave a save that waits for a sleeping cloud machine and reports it later', async () => {
+  it('closes a save at once while a sleeping cloud machine wakes and reports it later', async () => {
     const machineId = 'm-1' as MachineId;
     const saved: string[] = [];
     const store = makeStore('ws-1' as WorkspaceId, async (_machineId, op) => {
@@ -938,9 +959,7 @@ describe('GitLab M3 hooks and settings behavioral contracts', () => {
     });
     await act(async () => buttonNamed('Save')!.click());
 
-    // The dialog says why it is waiting and lets the user go.
-    await vi.waitFor(() => expect(document.body.textContent).toContain('Waking the cloud machine'));
-    await act(async () => buttonNamed('Continue in background')!.click());
+    // The machine is still asleep and nothing was stored, yet the dialog is gone.
     expect(document.body.textContent).not.toContain('Add GitLab instance');
     expect(saved).toEqual([]);
 

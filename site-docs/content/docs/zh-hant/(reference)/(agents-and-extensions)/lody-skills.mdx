@@ -1,0 +1,144 @@
+---
+title: 官方 Lody Skills
+description: 安裝來自 LodyAI/skills 的官方 Agent Skills（lody 與 lody-cli），讓 Grok Bot、Muse、Claude Code、Codex 等外部 Agent 或機器人能夠理解 Lody 並透過 Lody CLI 派發與追蹤任務。
+---
+
+# 官方 Lody Skills
+
+Lody 在 [`github.com/LodyAI/skills`](https://github.com/LodyAI/skills) 開源維護官方可安裝 Agent Skills。將它們安裝到**外部 Agent、聊天機器人或程式開發助手**中——例如 **Grok Bot**、**Muse**、Claude Code、Codex 或你自己的編排腳本——即可讓外部 Agent 準確理解 Lody 的工作流程，並透過 `lody` CLI 穩定地派發、追問和追蹤任務。
+
+<Callout type="info" title="Lody 工作階段內已內建 vs. 外部 Agent 安裝">
+
+- **在 Lody 工作階段內部**：Lody 已透過內建 `lody` MCP 伺服器自動提供內建技能（`lody`、`lody-automations`、`genui`），在 Lody 中直接問「Lody 可以做什麼」無需額外安裝。
+- **在 Lody 外部（外部 Bot 與 Agent）**：為其他 Agent 或宿主機安裝 `LodyAI/skills`，使其既能解答 Lody 用法，也能可靠呼叫 `lody` CLI 派發任務。
+- 想了解 Lody 如何掃描你儲存庫中的 `SKILL.md`？請參閱 [Skills 技能](/zh-hant/docs/skills)。
+
+</Callout>
+
+## 官方提供的 Skill
+
+| Skill | 適用場景 | 賦予 Agent 的能力 |
+| --- | --- | --- |
+| **`lody`** | 解答 Lody 用法與工作流建議 | 熟悉工作區、工作階段、分頁、Worktree、AI Providers、Agent 角色、MCP 伺服器、預覽、Today 筆記、排程任務、Automations、團隊協作與故障排除，並能查閱官方文件與開源程式碼。 |
+| **`lody-cli`** | 從外部 Agent / Bot 透過 CLI 派發與追蹤任務 | 完整掌握 `lody`（或免安裝 `npx -y lody`）：安全檢測登入狀態，發現工作區、機器、專案、Provider 與角色，呼叫 `session create` / `chat` / `status` / `observe` / `history`，操作 Today、排程任務與 Automations，並在危險操作前向你確認。 |
+
+## 安裝方式
+
+一次性安裝全部官方 Skill，或按需全域安裝單個 Skill，供該機器上的所有外部 Agent 載入：
+
+<Tabs items={['安裝全部（推薦）', '全域安裝 lody-cli', '全域安裝 lody']}>
+<Tab value="安裝全部（推薦）">
+
+```bash
+npx skills add LodyAI/skills
+```
+
+</Tab>
+<Tab value="全域安裝 lody-cli">
+
+```bash
+npx skills add LodyAI/skills --skill lody-cli -g
+```
+
+</Tab>
+<Tab value="全域安裝 lody">
+
+```bash
+npx skills add LodyAI/skills --skill lody -g
+```
+
+</Tab>
+</Tabs>
+
+無論目前機器透過官方安裝腳本安裝 `lody`、透過 npm 安裝（`npm install -g lody`），還是直接使用 `npx -y lody …`，`lody-cli` skill 都能自動適配。安裝與 Node.js 版本需求見 [CLI 指令參考](/zh-hant/docs/cli#安裝-cli)。
+
+## 用 `lody-cli` 從外部 Agent（Grok Bot、Muse 等）派發任務
+
+常見工作流是把個人助手、聊天機器人或外部 Agent（如 **Grok Bot**、**Muse** 或獨立終端機 Agent）當作任務入口，由它呼叫 `lody` CLI 將開發任務派發到你連入 Lody 的電腦或遠端伺服器上，在獨立 Worktree 中執行並回傳結果。
+
+<Steps>
+<Step>
+
+### 在外部 Agent 所在機器完成一次登入
+
+在執行外部 Agent 的機器上完成帳號驗證：
+
+```bash
+# 互動式瀏覽器授權（在你的終端機中執行）
+lody login
+
+# 無頭登入（適用於 Bot 宿主機、SSH 伺服器或容器）
+lody login --auth <cli-token>
+```
+
+可在 **設定 → 帳號 → CLI Token** 中產生無頭憑證。只有當任務在**同一台機器**上執行時才需要啟動本機 Daemon；若僅向工作區中*其他在線機器*派發任務，只需完成登入即可。
+
+</Step>
+<Step>
+
+### 為該 Agent 安裝 `lody-cli` skill
+
+執行 `npx skills add LodyAI/skills --skill lody-cli -g`（或安裝至該 Agent 讀取的技能目錄），讓它在你要交辦 Lody 任務時自動載入官方 `lody-cli` 指令。
+
+</Step>
+<Step>
+
+### 用自然語言下達派發請求
+
+例如直接對 Grok Bot、Muse 或其他 Agent 說：
+
+> 「用 Lody CLI 把 `acme/web-app` 的 PR #142 派給我的 `Reviewer` 角色做一次回歸審查，等它完成後把 P0/P1 問題彙整給我。」
+
+由於外部 Agent 執行於 Lody 之外（環境中沒有 `LODY_SESSION_ID` 或 `LODY_WORKSPACE_ID`），`lody-cli` skill 會引導它明確完成「發現目標 → 派發等待 → 追問與校驗」流程：
+
+```bash
+# 1. 發現工作區與可用角色（或在線機器與 Provider）
+lody workspace list --json
+lody agent-role list --json
+
+# 2. 派發任務並等待回覆
+lody session create \
+  --workspace my-team \
+  --agent-role Reviewer \
+  --repo acme/web-app \
+  --wait --json \
+  "審查 PR #142 的回歸風險，並彙整 P0/P1 級別問題。"
+
+# 3. 繼續追問或檢視進度與對話歷史
+lody session chat <sessionId> --wait "針對剛才發現的邊界問題補一個單元測試。"
+lody session status <sessionId>
+lody session history <sessionId> --json
+```
+
+</Step>
+</Steps>
+
+<Callout type="idea" title="搭配 Agent 角色實現單參數派發">
+提前設定好可複用的 [Agent 角色](/zh-hant/docs/agent-roles)（如 `Reviewer`、`Frontend`、`Release`），外部 Agent 每次派發時只需傳 `--agent-role <名稱>`，不必手動拼接 `--machine`、`--agent-config`、`--model` 與 `--mode`。
+</Callout>
+
+## `lody-cli` 內建的安全與可靠性護欄
+
+直接安裝官方 `lody-cli` skill，可避免外部 Agent 盲猜指令列參數帶來的常見問題：
+
+- **不會卡死在瀏覽器登入**：不會在非互動終端機中擅自執行裸 `lody login`；先用唯讀的 `lody workspace list --json` 探測驗證狀態，憑證缺失時再提示你登入或提供 `--auth`。
+- **不會盲目重複派發**：`session create` 和 `session chat` 不會自動去重。若 `--wait` 逾時或斷線，skill 會要求 Agent 保留回傳的工作階段 ID，改用 `session status`、`session history` 或 `session observe --jsonl --follow` 確認狀態，而不是重複傳送。
+- **高風險指令先確認**：執行 `session delete`、`agent-config delete` / `update`、`mcp remove` / `set`、`schedule delete` / `edit`、`today rm`、`workspace export` / `import`、`logout`、`daemon stop` / `restart` 前必須先徵得你的同意。
+- **區分 Lody 內外環境**：在 Lody 工作階段內部優先呼叫內建 MCP 工具完成批次編排與確認卡片；在 Lody 外部則明確傳入 `--workspace`、`--machine`、`--agent-config` / `--agent-role` 並使用 `--json` 結構化輸出。
+
+## 下一步
+
+<Cards>
+  <Card href="/zh-hant/docs/skills" title="Skills 技能">
+    了解 Lody 如何掃描專案與機器全域 `SKILL.md` 目錄，以及如何用 `@` 或 `$` 在工作階段內呼叫。
+  </Card>
+  <Card href="/zh-hant/docs/cli" title="CLI 指令參考">
+    檢視 `lody` 安裝方式、無頭 `--auth` 憑證、背景守護處理程序與全部 28 個指令總覽。
+  </Card>
+  <Card href="/zh-hant/docs/cli-sessions" title="CLI：工作階段、專案與 Git">
+    查閱 `lody session create`、`chat`、`observe`、`history`、`project` 與 `machine` 完整參數。
+  </Card>
+  <Card href="/zh-hant/docs/agent-roles" title="Agent 角色">
+    設定包含機器、Provider、模型與權限的預設角色，方便外部 Agent 一鍵按 `--agent-role` 派發。
+  </Card>
+</Cards>

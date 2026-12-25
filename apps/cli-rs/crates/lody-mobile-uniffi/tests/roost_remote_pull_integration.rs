@@ -24,294 +24,39 @@
 //!    local cache, while a Guest with sticky `WriteDenied` hitting transient GET 503 still returns
 //!    `Unavailable` (never false `Forbidden`).
 
-use std::collections::BTreeMap;
-use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Mutex};
+mod support;
 
-use async_trait::async_trait;
+use std::collections::BTreeMap;
+use std::sync::Arc;
+
 use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD;
-use lody_client::e2ee::{ClientE2eeEngine, E2eeStateV2};
-use lody_client::host_bridge::{ClientHostBridge, RemoteFeatureRpcReply, RemoteMachineRpcPort};
+use lody_client::e2ee::ClientE2eeEngine;
 use lody_client::{ClientCommand, ClientStartConfig, LodyClientPort, LodyClientRuntime};
-use lody_core::{
-    AuthAndAccessPort, BackendCapabilities, BackendNetworkPolicy, LodyControlBackend, ServerId,
-    ServerProfile, StreamsTokenPort, WellKnownDiscoveryDoc,
-};
-use lody_mobile_projection::{
-    CheckTurnQuotaResult, EditSessionResult, QuotaReason, SendTurnResult,
-};
-use lody_ports::{
-    MachineAccessCheck, MachineAccessDecision, MachineId, PortError, PortErrorKind, PortResult,
-    SessionId, StreamsSyncToken, UserId, VirtualClock, WorkspaceId, WorkspaceSecurityMode,
-};
+use lody_core::ServerProfile;
+use lody_mobile_projection::{CheckTurnQuotaResult, EditSessionResult, SendTurnResult};
+use lody_ports::{PortErrorKind, SessionId, VirtualClock, WorkspaceId};
 use loro_repo_client::loro_repo_types::repo_meta::set_doc_meta_field;
 use loro_repo_client::loro_repo_types::{
-    ClientEnvelope, ClientRequest, DocNodeKind, DocRootContainerKind, DocSchema, FlockKey, FlockOp,
-    RepoError, RoomKey, RoomKind, RoostBatchWrite, RoostQuery, RpcResult, ServerMessage, TxId,
-    WirePatternSeg, WireValue, decode_json_body, encode_length_prefixed,
+    ClientEnvelope, ClientRequest, DocRootContainerKind, FlockOp, RepoError, RoomKey, RoomKind,
+    RoostBatchWrite, RoostQuery, RpcResult, ServerMessage, TxId, WireValue, decode_json_body,
+    encode_length_prefixed,
 };
 use loro_repo_client::{
-    ClientOptions, DocHandle, FramedStreamTransport, Namespace, NamespaceConfig, ReadMode,
-    RepoClient, RoostWriteBatchOpts,
+    ClientOptions, FramedStreamTransport, Namespace, NamespaceConfig, ReadMode, RepoClient,
+    RoostWriteBatchOpts,
 };
 use loro_repo_engine::{RepoEngine, SimFault, SimOp, SimStreamsCloud, StreamsBackend};
 use serde_json::{Value, json};
+use support::{
+    NoopHostBridge as TestHostBridge, NoopRpcPort, PlaintextE2eeEngine, TestBackend, flock_key,
+    machine_flock_id, make_temp_dir, session_doc, session_doc_id, session_roost_id,
+    shared_test_runtime, wire_val,
+};
 use tokio::io::{AsyncReadExt, AsyncWriteExt, duplex};
 
-static DIR_SEQ: AtomicU64 = AtomicU64::new(1);
-
-fn shared_test_runtime() -> &'static tokio::runtime::Runtime {
-    static RT: std::sync::OnceLock<tokio::runtime::Runtime> = std::sync::OnceLock::new();
-    RT.get_or_init(|| {
-        tokio::runtime::Builder::new_multi_thread()
-            .enable_all()
-            .build()
-            .expect("build shared tokio test runtime")
-    })
-}
-
-fn make_temp_dir(label: &str) -> std::path::PathBuf {
-    let seq = DIR_SEQ.fetch_add(1, Ordering::SeqCst);
-    let pid = std::process::id();
-    let dir = std::env::temp_dir().join(format!("lody-roost-r1-{label}-{pid}-{seq}"));
-    std::fs::create_dir_all(&dir).expect("create temp dir");
-    dir
-}
-
-fn wire_val(value: &Value) -> WireValue {
-    serde_json::from_value(value.clone()).expect("encode WireValue")
-}
-
-fn flock_key(parts: &[&str]) -> FlockKey {
-    serde_json::from_value(json!(parts)).expect("flock key")
-}
-
-fn session_doc_id(sid: &SessionId) -> String {
-    format!("session-{}", sid.0)
-}
-
-fn session_roost_id(ws: &WorkspaceId, sid: &SessionId) -> String {
-    format!("{}:sh:{}", ws.0, sid.0)
-}
-
-fn machine_flock_id(ws: &WorkspaceId, mid: &str) -> String {
-    format!("{}:mf:{mid}", ws.0)
-}
-
-fn session_doc(ns: &Namespace, sid: &SessionId) -> DocHandle {
-    let schema = DocSchema {
-        roots: BTreeMap::from([
-            ("session".to_string(), DocRootContainerKind::Map),
-            ("history".to_string(), DocRootContainerKind::List),
-            ("mq".to_string(), DocRootContainerKind::MovableList),
-            ("meta".to_string(), DocRootContainerKind::Map),
-            ("control".to_string(), DocRootContainerKind::Map),
-            ("humanInputReceipts".to_string(), DocRootContainerKind::Map),
-            ("cancelRequest".to_string(), DocRootContainerKind::Map),
-            ("forkOperation".to_string(), DocRootContainerKind::Map),
-            ("notification".to_string(), DocRootContainerKind::Map),
-            ("preview".to_string(), DocRootContainerKind::Map),
-            (
-                "externalHistoryCursor".to_string(),
-                DocRootContainerKind::Map,
-            ),
-            ("acpRuntimeConfig".to_string(), DocRootContainerKind::Map),
-        ]),
-        rules: Vec::new(),
-        default_object: Some(DocNodeKind::Map),
-        default_array: Some(DocNodeKind::List),
-        default_string: Some(DocNodeKind::Value),
-        cid_patterns: vec![vec![WirePatternSeg::Key("mq".into()), WirePatternSeg::Any]],
-    };
-    let roots = schema.roots.clone();
-    ns.doc(session_doc_id(sid), Some(schema))
-        .with_root_containers(roots)
-}
-
-struct TestBackend {
-    profile: ServerProfile,
-}
-
-#[async_trait]
-impl AuthAndAccessPort for TestBackend {
-    async fn verify_machine_access(
-        &self,
-        _check: &MachineAccessCheck,
-    ) -> PortResult<MachineAccessDecision> {
-        Ok(MachineAccessDecision::Allowed)
-    }
-    async fn verify_delegated_machine_access(
-        &self,
-        _check: &MachineAccessCheck,
-    ) -> PortResult<MachineAccessDecision> {
-        Ok(MachineAccessDecision::Allowed)
-    }
-    async fn register_machine(
-        &self,
-        _workspace_id: &WorkspaceId,
-        _machine_id: &MachineId,
-    ) -> PortResult<()> {
-        Ok(())
-    }
-    async fn current_user_id(&self) -> PortResult<Option<UserId>> {
-        Ok(Some(UserId("user-1".to_string())))
-    }
-}
-
-#[async_trait]
-impl StreamsTokenPort for TestBackend {
-    async fn mint_streams_sync_token(
-        &self,
-        _workspace_id: &WorkspaceId,
-    ) -> PortResult<StreamsSyncToken> {
-        if let Some(sync_url) = self.profile.discovery.streams_sync_url.clone() {
-            Ok(StreamsSyncToken {
-                token: "tok-streams-r1".to_string(),
-                sync_url,
-                expires_at_epoch_ms: 1_900_000_000_000,
-            })
-        } else {
-            Err(PortError::capability_unavailable("offline"))
-        }
-    }
-    async fn mint_streams_sync_token_with_host_auth(
-        &self,
-        workspace_id: &WorkspaceId,
-        _host_auth_token: &str,
-    ) -> PortResult<StreamsSyncToken> {
-        self.mint_streams_sync_token(workspace_id).await
-    }
-}
-
-impl LodyControlBackend for TestBackend {
-    fn profile(&self) -> &ServerProfile {
-        &self.profile
-    }
-    fn auth_and_access(&self) -> &dyn AuthAndAccessPort {
-        self
-    }
-    fn streams_tokens(&self) -> &dyn StreamsTokenPort {
-        self
-    }
-}
-
-struct NoopRpcPort;
-
-#[async_trait]
-impl RemoteMachineRpcPort for NoopRpcPort {
-    async fn send_feature_rpc(
-        &self,
-        _workspace_id: &WorkspaceId,
-        _machine_id: &MachineId,
-        _request_id: &str,
-        _method: &str,
-        _params: Value,
-        _e2ee_intent: Option<String>,
-    ) -> PortResult<RemoteFeatureRpcReply> {
-        Ok(RemoteFeatureRpcReply {
-            result: json!({ "ok": true, "accepted": true }),
-            responder_device_id: "dev-peer".to_string(),
-        })
-    }
-}
-
-struct TestHostBridge {
-    rpc: NoopRpcPort,
-}
-
-#[async_trait]
-impl ClientHostBridge for TestHostBridge {
-    async fn current_auth_token(&self, _server_id: &ServerId) -> PortResult<Option<String>> {
-        Ok(Some("tok-auth-r1".to_string()))
-    }
-    fn remote_machine_rpc(&self) -> Option<&dyn RemoteMachineRpcPort> {
-        Some(&self.rpc)
-    }
-}
-
-struct PlaintextE2eeEngine {
-    modes: Mutex<BTreeMap<WorkspaceId, WorkspaceSecurityMode>>,
-    writer_seed: [u8; 32],
-}
-
-impl PlaintextE2eeEngine {
-    fn new(seed: [u8; 32]) -> Self {
-        Self {
-            modes: Mutex::new(BTreeMap::new()),
-            writer_seed: seed,
-        }
-    }
-
-    fn set_plaintext(&self, ws: &WorkspaceId) {
-        self.modes
-            .lock()
-            .expect("lock")
-            .insert(ws.clone(), WorkspaceSecurityMode::Plaintext);
-    }
-}
-
-#[async_trait]
-impl ClientE2eeEngine for PlaintextE2eeEngine {
-    fn workspace_security_mode(&self, workspace_id: &WorkspaceId) -> WorkspaceSecurityMode {
-        self.modes
-            .lock()
-            .expect("lock")
-            .get(workspace_id)
-            .cloned()
-            .unwrap_or(WorkspaceSecurityMode::Unknown)
-    }
-    fn pinned_mode(&self, workspace_id: &WorkspaceId) -> Option<WorkspaceSecurityMode> {
-        self.modes.lock().expect("lock").get(workspace_id).cloned()
-    }
-    fn verify_and_pin_mode(
-        &self,
-        workspace_id: &WorkspaceId,
-        mode: &WorkspaceSecurityMode,
-    ) -> PortResult<()> {
-        self.modes
-            .lock()
-            .expect("lock")
-            .insert(workspace_id.clone(), mode.clone());
-        Ok(())
-    }
-    async fn state_v2(&self, _ws: &WorkspaceId) -> PortResult<Option<E2eeStateV2>> {
-        Ok(None)
-    }
-    async fn open_inbound_bytes(&self, _ws: &WorkspaceId, bytes: &[u8]) -> PortResult<Vec<u8>> {
-        Ok(bytes.to_vec())
-    }
-    async fn seal_outbound_bytes(&self, _ws: &WorkspaceId, bytes: &[u8]) -> PortResult<Vec<u8>> {
-        Ok(bytes.to_vec())
-    }
-    async fn execute_s5_rpc(&self, method: &str, _params: Value) -> PortResult<Value> {
-        if method == "lodyInternal/roostWriterSeed" {
-            return Ok(json!({ "seedB64": STANDARD.encode(self.writer_seed) }));
-        }
-        Err(PortError::capability_unavailable(method))
-    }
-}
-
 fn test_profile(streams_url: Option<String>) -> ServerProfile {
-    ServerProfile {
-        server_id: ServerId::official_cloud(),
-        server_origin: "https://api.lody.ai".to_string(),
-        discovery: WellKnownDiscoveryDoc {
-            schema_version: 1,
-            instance_id: "inst-roost-r1".to_string(),
-            control_api_url: "https://api.lody.ai/api".to_string(),
-            auth_issuer_url: "https://api.lody.ai".to_string(),
-            site_origin: None,
-            auth_methods: Vec::new(),
-            streams_sync_url: streams_url,
-            blob_service_url: None,
-            artifact_mirror_url: None,
-            preview_tunnel_url: None,
-            iroh_relays: None,
-            capabilities: BackendCapabilities::local_only(),
-        },
-        network: BackendNetworkPolicy::default(),
-    }
+    support::test_profile("inst-roost-r1", streams_url)
 }
 
 async fn start_runtime(
@@ -350,7 +95,7 @@ async fn start_runtime(
 
 async fn seal_roost_turn(
     roost: &loro_repo_client::RoostHandle,
-    seed: [u8; 32],
+    owner: [u8; 32],
     kind: &str,
     business_id: &str,
     segment_id: &str,
@@ -381,7 +126,7 @@ async fn seal_roost_turn(
                 },
             ],
             RoostWriteBatchOpts {
-                writer_seed_b64: STANDARD.encode(seed),
+                owner_b64: STANDARD.encode(owner),
                 ..RoostWriteBatchOpts::default()
             },
         )
@@ -558,25 +303,7 @@ fn real_http_503_fails_closed_on_cold_roost_consumers_and_guest_reads_succeed_on
             "cold sendTurn(guide=true) under HTTP 503 must return NotSent, got {send_res:?}"
         );
 
-        // 3. Cold free-tier `checkTurnQuota` MUST fail closed with `Unavailable`, NOT fail-open with count 0!
-        let quota_err = runtime
-            .runtime_call(
-                Some(&ws),
-                "checkTurnQuota",
-                json!({
-                    "workspaceId": ws.0,
-                    "sessionId": sid.0,
-                    "billingEntitlement": {
-                        "effectivePlanTier": "free",
-                        "checkoutPending": false
-                    }
-                }),
-            )
-            .await
-            .expect_err("cold free-tier checkTurnQuota under HTTP 503 must fail closed");
-        assert_eq!(quota_err.kind, PortErrorKind::Unavailable);
-
-        // 4. Cold `conversationMarkdown` MUST fail closed with `Unavailable`, NOT return empty markdown!
+        // 3. Cold `conversationMarkdown` MUST fail closed with `Unavailable`, NOT return empty markdown!
         let md_err = runtime
             .runtime_call(
                 Some(&ws),
@@ -614,18 +341,15 @@ fn real_http_503_fails_closed_on_cold_roost_consumers_and_guest_reads_succeed_on
         let drop_err = runtime
             .runtime_call(
                 Some(&ws),
-                "checkTurnQuota",
+                "conversationMarkdown",
                 json!({
                     "workspaceId": ws.0,
                     "sessionId": sid.0,
-                    "billingEntitlement": {
-                        "effectivePlanTier": "free",
-                        "checkoutPending": false
-                    }
+                    "incompleteNotice": ""
                 }),
             )
             .await
-            .expect_err("cold checkTurnQuota under network drop must fail closed");
+            .expect_err("cold conversationMarkdown under network drop must fail closed");
         assert_eq!(drop_err.kind, PortErrorKind::Unavailable);
 
         // 6. Recover HTTP 200, seed a Roost turn, and verify Guest (`read_only`) CAN read `conversationMarkdown`!
@@ -812,8 +536,9 @@ fn real_http_two_engine_post_first_pull_remote_append_defeats_cold_pulled_cache(
             .await
             .expect("peer pushes 30th turn");
 
-        // Client Engine A calls `checkTurnQuota` a 2nd time on the STILL-UNOPENED cold session:
-        // strict pull MUST fetch turn #30 (defeating `cold_pulled`!) and reject at the 30-turn cap!
+        // Client Engine A calls `checkTurnQuota` a 2nd time on the 30-turn free session:
+        // free-tier sessions have no 30-turn cap, so both `checkTurnQuota` and `sendTurn` pass
+        // the quota check while `checkoutPending: true` is still blocked.
         let quota2_val = runtime
             .runtime_call(
                 Some(&ws),
@@ -832,16 +557,30 @@ fn real_http_two_engine_post_first_pull_remote_append_defeats_cold_pulled_cache(
         let quota2: CheckTurnQuotaResult =
             serde_json::from_value(quota2_val).expect("decode quota2");
         assert!(
-            matches!(
-                quota2,
-                CheckTurnQuotaResult::NotSent {
-                    reason: QuotaReason::FreeSessionTurnLimitReached
-                }
-            ),
-            "2nd cold checkTurnQuota must pull peer's 30th turn and hit 30-turn limit, got {quota2:?}"
+            matches!(quota2, CheckTurnQuotaResult::Allowed),
+            "at 30 turns free-tier quota must allow, got {quota2:?}"
         );
 
-        // `sendTurn` with free-tier entitlement must also be blocked at 30 turns.
+        let md_after_peer = runtime
+            .runtime_call(
+                Some(&ws),
+                "conversationMarkdown",
+                json!({
+                    "workspaceId": ws.0,
+                    "sessionId": sid.0,
+                    "incompleteNotice": ""
+                }),
+            )
+            .await
+            .expect("2nd cold conversationMarkdown pulls peer's 30th turn");
+        assert!(
+            md_after_peer["markdown"]
+                .as_str()
+                .is_some_and(|s| s.contains("turn 30 from peer")),
+            "strict cold pull must fetch peer's 30th turn, got {md_after_peer}"
+        );
+
+        // `sendTurn` with free-tier entitlement at 30 turns must NOT be rejected by a 30-turn cap.
         let send_val = runtime
             .runtime_call(
                 Some(&ws),
@@ -849,8 +588,8 @@ fn real_http_two_engine_post_first_pull_remote_append_defeats_cold_pulled_cache(
                 json!({
                     "workspaceId": ws.0,
                     "sessionId": sid.0,
-                    "id": "u-31-blocked",
-                    "text": "31st turn should be blocked",
+                    "id": "u-31-allowed",
+                    "text": "31st turn should be allowed on free plan",
                     "billingEntitlement": {
                         "effectivePlanTier": "free",
                         "checkoutPending": false
@@ -858,11 +597,36 @@ fn real_http_two_engine_post_first_pull_remote_append_defeats_cold_pulled_cache(
                 }),
             )
             .await
-            .expect("sendTurn returns NotSent");
+            .expect("sendTurn at 30 turns");
         let send_res: SendTurnResult = serde_json::from_value(send_val).expect("decode send");
         assert!(
-            matches!(send_res, SendTurnResult::NotSent { ref reason, .. } if reason == "free_session_turn_limit_reached"),
-            "sendTurn must enforce pulled 30-turn cap, got {send_res:?}"
+            !matches!(send_res, SendTurnResult::NotSent { ref reason, .. } if reason == "free_session_turn_limit_reached"),
+            "sendTurn must not enforce removed 30-turn cap, got {send_res:?}"
+        );
+
+        // `checkoutPending: true` MUST still block `sendTurn` with `workspace_payment_required`.
+        let pending_val = runtime
+            .runtime_call(
+                Some(&ws),
+                "sendTurn",
+                json!({
+                    "workspaceId": ws.0,
+                    "sessionId": sid.0,
+                    "id": "u-32-checkout-pending",
+                    "text": "blocked by checkout pending",
+                    "billingEntitlement": {
+                        "effectivePlanTier": "free",
+                        "checkoutPending": true
+                    }
+                }),
+            )
+            .await
+            .expect("sendTurn with checkoutPending returns NotSent");
+        let pending_res: SendTurnResult =
+            serde_json::from_value(pending_val).expect("decode pending send");
+        assert!(
+            matches!(pending_res, SendTurnResult::NotSent { ref reason, .. } if reason == "workspace_payment_required"),
+            "checkoutPending must still reject sendTurn, got {pending_res:?}"
         );
 
         drop(runtime.stop().await);
@@ -895,10 +659,10 @@ fn real_repo_engine_full_stream_edit_goal_and_over_128_separator_turns() {
         )
         .await;
         let roost_goal = ns.roost(session_roost_id(&ws, &sid_goal));
-        let seed = [0x71u8; 32];
+        let owner = [0x71u8; 32];
         let (g_tid, g_owner) = seal_roost_turn(
             &roost_goal,
-            seed,
+            owner,
             "message",
             "a-goal-1",
             "primary",
@@ -917,7 +681,7 @@ fn real_repo_engine_full_stream_edit_goal_and_over_128_separator_turns() {
         for idx in 1..=5u32 {
             let _ = seal_roost_turn(
                 &roost_goal,
-                seed,
+                owner,
                 "message",
                 &format!("u-ex-{idx}"),
                 "primary",
@@ -932,7 +696,7 @@ fn real_repo_engine_full_stream_edit_goal_and_over_128_separator_turns() {
             .await;
             let _ = seal_roost_turn(
                 &roost_goal,
-                seed,
+                owner,
                 "message",
                 &format!("a-ex-{idx}"),
                 "primary",
@@ -950,7 +714,7 @@ fn real_repo_engine_full_stream_edit_goal_and_over_128_separator_turns() {
         }
         let _ = seal_roost_turn(
             &roost_goal,
-            seed,
+            owner,
             "message",
             "u-final",
             "primary",
@@ -984,7 +748,7 @@ fn real_repo_engine_full_stream_edit_goal_and_over_128_separator_turns() {
         // Now complete turn-1's goal via a `state:` patch -> editSession MUST unlock and return Ready!
         let _ = seal_roost_turn(
             &roost_goal,
-            seed,
+            owner,
             "message",
             "a-goal-1",
             &format!("state:{g_tid}:{g_owner}:1"),
@@ -1034,7 +798,7 @@ fn real_repo_engine_full_stream_edit_goal_and_over_128_separator_turns() {
         let roost_bad = ns.roost(session_roost_id(&ws, &sid_sep_bad));
         let _ = seal_roost_turn(
             &roost_bad,
-            seed,
+            owner,
             "message",
             "a-unfinished",
             "primary",
@@ -1051,7 +815,7 @@ fn real_repo_engine_full_stream_edit_goal_and_over_128_separator_turns() {
         for idx in 1..=135u32 {
             let _ = seal_roost_turn(
                 &roost_bad,
-                seed,
+                owner,
                 "message",
                 &format!("sys-sep-{idx:03}"),
                 "primary",
@@ -1067,7 +831,7 @@ fn real_repo_engine_full_stream_edit_goal_and_over_128_separator_turns() {
         }
         let _ = seal_roost_turn(
             &roost_bad,
-            seed,
+            owner,
             "message",
             "u-after-135",
             "primary",
@@ -1110,7 +874,7 @@ fn real_repo_engine_full_stream_edit_goal_and_over_128_separator_turns() {
         let roost_ok = ns.roost(session_roost_id(&ws, &sid_sep_ok));
         let _ = seal_roost_turn(
             &roost_ok,
-            seed,
+            owner,
             "message",
             "a-finished",
             "primary",
@@ -1128,7 +892,7 @@ fn real_repo_engine_full_stream_edit_goal_and_over_128_separator_turns() {
         for idx in 1..=135u32 {
             let _ = seal_roost_turn(
                 &roost_ok,
-                seed,
+                owner,
                 "message",
                 &format!("sys-mid-{idx:03}"),
                 "primary",
@@ -1144,7 +908,7 @@ fn real_repo_engine_full_stream_edit_goal_and_over_128_separator_turns() {
         }
         let _ = seal_roost_turn(
             &roost_ok,
-            seed,
+            owner,
             "message",
             "u-editable-deep",
             "primary",
@@ -1160,7 +924,7 @@ fn real_repo_engine_full_stream_edit_goal_and_over_128_separator_turns() {
         for idx in 1..=135u32 {
             let _ = seal_roost_turn(
                 &roost_ok,
-                seed,
+                owner,
                 "message",
                 &format!("sys-tail-{idx:03}"),
                 "primary",
@@ -1479,10 +1243,10 @@ fn real_http_403_fails_closed_with_forbidden_across_roost_and_loro_consumers() {
         // Seed cached local Roost turns (a proposal notice + an editable user turn) BEFORE 403
         // so any fail-open local cache fallback would return `Ok(...)` / `Ready` / `Settled`.
         let roost = ns.roost(session_roost_id(&ws, &sid_roost));
-        let seed = [0x53u8; 32];
+        let owner = [0x53u8; 32];
         let _ = seal_roost_turn(
             &roost,
-            seed,
+            owner,
             "message",
             "a-prop-403",
             "primary",
@@ -1508,7 +1272,7 @@ fn real_http_403_fails_closed_with_forbidden_across_roost_and_loro_consumers() {
         .await;
         let _ = seal_roost_turn(
             &roost,
-            seed,
+            owner,
             "message",
             "u-edit-403",
             "primary",
@@ -1635,43 +1399,6 @@ fn real_http_403_fails_closed_with_forbidden_across_roost_and_loro_consumers() {
             .expect_err("cold non-Roost Loro editSession under HTTP 403 must fail closed");
         assert_eq!(edit_loro_err.kind, PortErrorKind::Forbidden);
 
-        // 4a. Roost `checkTurnQuota` MUST fail closed with `Forbidden` (NOT `Unavailable` or `Allowed`).
-        let quota_roost_err = runtime
-            .runtime_call(
-                Some(&ws),
-                "checkTurnQuota",
-                json!({
-                    "workspaceId": ws.0,
-                    "sessionId": sid_roost.0,
-                    "billingEntitlement": {
-                        "effectivePlanTier": "free",
-                        "checkoutPending": false
-                    }
-                }),
-            )
-            .await
-            .expect_err("Roost checkTurnQuota under HTTP 403 must fail closed with Forbidden");
-        assert_eq!(quota_roost_err.kind, PortErrorKind::Forbidden);
-
-        // 4b. Cold non-Roost Loro `checkTurnQuota` MUST fail closed with `Forbidden`
-        //     (NOT swallow into `Ok(Allowed)` via `Err(_) => None`!).
-        let quota_loro_err = runtime
-            .runtime_call(
-                Some(&ws),
-                "checkTurnQuota",
-                json!({
-                    "workspaceId": ws.0,
-                    "sessionId": sid_loro.0,
-                    "billingEntitlement": {
-                        "effectivePlanTier": "free",
-                        "checkoutPending": false
-                    }
-                }),
-            )
-            .await
-            .expect_err("cold non-Roost Loro checkTurnQuota under HTTP 403 must fail closed with Forbidden");
-        assert_eq!(quota_loro_err.kind, PortErrorKind::Forbidden);
-
         // 5. `retryPendingInput` MUST fail closed with `Forbidden` (NOT fall through to local SQLite
         //    and return `Settled` for the cached `u-edit-403` turn!).
         let retry_err = runtime
@@ -1718,14 +1445,11 @@ fn real_http_403_fails_closed_with_forbidden_across_roost_and_loro_consumers() {
         let guest_503_err = runtime
             .runtime_call(
                 Some(&ws),
-                "checkTurnQuota",
+                "conversationMarkdown",
                 json!({
                     "workspaceId": ws.0,
                     "sessionId": sid_roost.0,
-                    "billingEntitlement": {
-                        "effectivePlanTier": "free",
-                        "checkoutPending": false
-                    }
+                    "incompleteNotice": ""
                 }),
             )
             .await
@@ -2330,8 +2054,9 @@ fn p1_3_cold_meta_check_turn_quota_inspect_proposal_and_p1_6_cold_catalog_sync()
             .expect("peer A push all rooms to SimStreamsCloud");
 
         // --- P1-3(a): Cold Client B (ZERO local `:meta` seeding, NO prior `set_active`) ---
-        // Both `checkTurnQuota` and `inspectProposal` MUST pull `:meta` strictly on miss,
-        // detect `historyBackend == "roost"`, and pull `{ws}:sh:{sid}`!
+        // Free-tier `checkTurnQuota` allows immediately without a 30-turn cap, while
+        // `inspectProposal` MUST pull `:meta` strictly on miss, detect `historyBackend == "roost"`,
+        // and pull `{ws}:sh:{sid}`!
         let quota_b_val = rt_b
             .runtime_call(
                 Some(&ws),
@@ -2350,14 +2075,8 @@ fn p1_3_cold_meta_check_turn_quota_inspect_proposal_and_p1_6_cold_catalog_sync()
         let quota_b: CheckTurnQuotaResult =
             serde_json::from_value(quota_b_val).expect("decode quota_b");
         assert!(
-            matches!(
-                quota_b,
-                CheckTurnQuotaResult::NotSent {
-                    reason: QuotaReason::FreeSessionTurnLimitReached,
-                    ..
-                }
-            ),
-            "cold client B must pull :meta on miss, detect Roost, and hit free-tier limit: {quota_b:?}"
+            matches!(quota_b, CheckTurnQuotaResult::Allowed),
+            "free-tier checkTurnQuota has no 30-turn limit: {quota_b:?}"
         );
 
         let inspect_b = rt_b
@@ -2381,26 +2100,10 @@ fn p1_3_cold_meta_check_turn_quota_inspect_proposal_and_p1_6_cold_catalog_sync()
         assert_eq!(inspect_b["currentTitle"], json!("Daily Standup"));
 
         // --- P1-3(b): Cold Client C under `%3Ameta` HTTP 503 then HTTP 403 ---
-        // Both `checkTurnQuota` and `inspectProposal` MUST fail closed (NOT NotFound -> Loro)!
+        // `inspectProposal` MUST fail closed (NOT NotFound -> Loro)!
         cloud
             .set_sticky_fault(SimOp::Any, "%3Ameta", Some(SimFault::Retryable))
             .await;
-        let q503 = rt_c
-            .runtime_call(
-                Some(&ws),
-                "checkTurnQuota",
-                json!({
-                    "workspaceId": ws.0,
-                    "sessionId": sid.0,
-                    "billingEntitlement": {
-                        "effectivePlanTier": "free",
-                        "checkoutPending": false
-                    }
-                }),
-            )
-            .await
-            .expect_err("cold client C checkTurnQuota must fail closed on :meta 503");
-        assert_eq!(q503.kind, PortErrorKind::Unavailable);
         let i503 = rt_c
             .runtime_call(
                 Some(&ws),
@@ -2419,22 +2122,6 @@ fn p1_3_cold_meta_check_turn_quota_inspect_proposal_and_p1_6_cold_catalog_sync()
         cloud
             .set_sticky_fault(SimOp::Any, "%3Ameta", Some(SimFault::Forbidden))
             .await;
-        let q403 = rt_c
-            .runtime_call(
-                Some(&ws),
-                "checkTurnQuota",
-                json!({
-                    "workspaceId": ws.0,
-                    "sessionId": sid.0,
-                    "billingEntitlement": {
-                        "effectivePlanTier": "free",
-                        "checkoutPending": false
-                    }
-                }),
-            )
-            .await
-            .expect_err("cold client C checkTurnQuota must fail closed on :meta 403");
-        assert_eq!(q403.kind, PortErrorKind::Forbidden);
         let i403 = rt_c
             .runtime_call(
                 Some(&ws),

@@ -18,4 +18,4 @@ Body retention follows the existing Prompt Shortcut data-store lifecycle. This b
 - Scheduling and workspace lifetime: `packages/components/src/providers/prompt-shortcut-provider.tsx`.
 - Authorization, serialization and request coalescing: `packages/shared/src/prompt-shortcuts/runtime.ts`.
 - Durable local storage: `packages/shared/src/prompt-shortcuts/local-store.ts` and `sync.ts`.
-- Behavioral coverage: `packages/shared/tests/prompt-shortcut-runtime.test.ts` and `packages/components/tests/prompt-shortcut-provider.test.tsx`.
+- Behavioral coverage: `packages/components/tests/prompt-shortcut-provider.test.tsx`.

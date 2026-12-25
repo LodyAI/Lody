@@ -72,4 +72,4 @@ Translation: current
 - 签名账本与 SQLite 测试覆盖 Owner 跨机验签和启动、22 次 Owner 派生、成员配额／重试隔离和 steer 策略。成员跨机派生、托管后端检查和真机行为仍未验证。
 - 续跑的执行记录使用 Inbox 输入 ID，内容摘要为 null，因为它没有签名内容。journal 与 SQLite 格式都不变。从续跑里再次委托仍会被拒绝，因为它的驱动轮次没有可分类的签名行。
 - `apps/cli/tests/e2ee-runtime-execution.test.ts` 的 gate 测试覆盖所有者根与成员根、撤销、请求者匹配、额度耗尽、混合拒绝和证据未就绪。`apps/cli/tests/session-execution-service-inbox.test.ts` 用真实 SQLite Inbox 批次走执行服务。真实加密工作区仍未验证。
-- 相关：[Operation Inbox](2026-10-12-operation-inbox.zh.md)；[机器共享](../../proposed/architecture/2026-10-28-e2ee-machine-sharing.zh.md)；[#2149](https://github.com/LodyAI/Lody/pull/2149)。
+- 相关：[Operation Inbox](2026-10-12-operation-inbox.zh.md)；[机器共享](2026-10-28-e2ee-machine-sharing.zh.md)；[#2149](https://github.com/LodyAI/Lody/pull/2149)。

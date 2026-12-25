@@ -121,12 +121,18 @@ describe('queued message editing commits', () => {
       ),
     ];
     expect(actions.map((button) => button.textContent)).toEqual(['Steer', 'Steer']);
+    expect(actions.map((button) => button.getAttribute('data-variant'))).toEqual([
+      'secondary',
+      'secondary',
+    ]);
     await act(async () => actions[1]!.click());
     expect(steered).toEqual(['cid-1']);
     const interrupts = view.querySelectorAll<HTMLButtonElement>(
       '[aria-label="Interrupt the active response and send this message"]'
     );
     expect(interrupts).toHaveLength(1);
+    expect(interrupts[0]!.textContent).toBe('Send now');
+    expect(interrupts[0]!.getAttribute('data-variant')).toBe('ghost');
     await act(async () => interrupts[0]!.click());
     expect(steered).toEqual(['cid-1', 'interrupt:cid-0']);
   });
@@ -145,7 +151,8 @@ describe('queued message editing commits', () => {
     const fallback = view.querySelectorAll<HTMLButtonElement>(
       '[aria-label="Interrupt the active response and send this message"]'
     );
-    expect([...fallback].map((button) => button.textContent)).toEqual(['Interrupt & send']);
+    expect([...fallback].map((button) => button.textContent)).toEqual(['Send now']);
+    expect(fallback[0]!.getAttribute('data-variant')).toBe('secondary');
     const [first, later] = view.querySelectorAll<HTMLElement>('[data-message-queue-row]');
     expect(
       first!.querySelector('[aria-label="Interrupt the active response and send this message"]')
@@ -168,7 +175,7 @@ describe('queued message editing commits', () => {
     expect(
       view.querySelector('[aria-label="Interrupt the active response and send this message"]')
         ?.textContent
-    ).toBe('Interrupt & send');
+    ).toBe('Send now');
     const [first, later] = view.querySelectorAll<HTMLElement>('[data-message-queue-row]');
     expect(
       first!.querySelector('[aria-label="Steer the active response with this message"]')
@@ -201,7 +208,7 @@ describe('queued message editing commits', () => {
       container!.querySelector<HTMLButtonElement>('[aria-label="More"]')!.click();
     });
     const action = [...document.querySelectorAll<HTMLElement>('[role="menuitem"]')].find((item) =>
-      item.textContent?.includes('Interrupt & send')
+      item.textContent?.includes('Send now')
     );
     expect(action).toBeTruthy();
     expect(

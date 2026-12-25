@@ -1,10 +1,5 @@
 import { useReferralPolicyRefresh } from '@/hooks/use-referral-policy-refresh';
-import {
-  clearReferral,
-  readReferral,
-  attachStoredReferral,
-  REFERRAL_ERROR_KEYS,
-} from '@/lib/referral-attribution';
+import { REFERRAL_ERROR_KEYS } from '@/lib/referral-attribution';
 import { ConvexError } from 'convex/values';
 import { createFileRoute, Navigate, useNavigate } from '@tanstack/react-router';
 import { useCallback, useState, useEffect, useRef } from 'react';
@@ -19,6 +14,7 @@ import {
   createPreparedE2eeWorkspace,
   deleteSavedE2eeCreation,
   E2eeCreationDeleteError,
+  e2eeCreateRefusalMessageKey,
   e2eeCreateRefusalReasonKey,
   e2eeCreationAvailability,
   e2eeCreationErrorCode,
@@ -38,10 +34,15 @@ import {
 import { isE2eeActionTimeoutError } from '../../providers/cloud-e2ee-workspaces';
 import { isLocalStorageFailure, localStorageFailureKey } from '../../lib/e2ee-actionable-failure';
 import { cloudOperations } from '@/lib/cloud-api-operations';
-import { useCloudMutation, useCloudQuery } from '@lody/platform/react';
+import { useCloudQuery } from '@lody/platform/react';
 import { useTranslation } from 'react-i18next';
 import { usePostHog } from '@/lib/posthog-context';
 import { CreateWorkspacePage } from '@/components/pages/create-workspace-page';
+import { useCheckoutReferralOffer } from '@/components/settings/use-checkout-referral-offer';
+import { isLocalWorkspaceId } from '@lody/shared/platform-kind';
+import { localWorkspacesSupported } from '@/lib/app-composition';
+import { startLocalWorkspaceMove } from '@/components/local-workspaces/start-move';
+import { useLocalWorkspaceListing } from '../../providers/local-platform-provider';
 import { useOrganization } from '../../hooks/useOrganization';
 import { useWorkspaceSlugField } from '../../hooks/useWorkspaceSlugField';
 import {
@@ -78,6 +79,8 @@ type WorkspaceCreateFailureReason =
 type CreateWorkspaceSearch = {
   redirect?: string;
   allowExisting?: boolean;
+  /** The local workspace whose content the new one receives. */
+  moveFrom?: string;
 };
 
 export const Route = createFileRoute('/workspace/create')({
@@ -93,6 +96,11 @@ export const Route = createFileRoute('/workspace/create')({
       allowExisting:
         search.allowExisting === true ||
         (typeof search.allowExisting === 'string' && search.allowExisting === 'true'),
+      ...(typeof search.moveFrom === 'string' &&
+      isLocalWorkspaceId(search.moveFrom) &&
+      localWorkspacesSupported()
+        ? { moveFrom: search.moveFrom }
+        : {}),
     };
   },
 });
@@ -105,7 +113,7 @@ export const Route = createFileRoute('/workspace/create')({
 function CreateWorkspace() {
   const { t } = useTranslation();
   const { data: session, isPending: sessionLoading, isRetrying, error } = useStableSession();
-  const { redirect, allowExisting } = Route.useSearch();
+  const { redirect, allowExisting, moveFrom } = Route.useSearch();
   const sessionReady = !sessionLoading && !isRetrying && !error && Boolean(session?.user);
   /** Stays true: a later session check must not discard what the user entered. */
   const [sessionSettled, setSessionSettled] = useState(sessionReady);
@@ -137,6 +145,7 @@ function CreateWorkspace() {
     <CreateWorkspaceAuthed
       redirect={redirect}
       allowExisting={allowExisting}
+      moveFrom={moveFrom}
       sessionCheckFailed={Boolean(error)}
     />
   );
@@ -154,10 +163,12 @@ function readPendingRequestLists(accountId: string | null): PendingE2eeRequestLi
 function CreateWorkspaceAuthed({
   redirect,
   allowExisting,
+  moveFrom,
   sessionCheckFailed,
 }: {
   redirect?: string;
   allowExisting?: boolean;
+  moveFrom?: string;
   sessionCheckFailed: boolean;
 }) {
   const { t, i18n } = useTranslation();
@@ -171,8 +182,10 @@ function CreateWorkspaceAuthed({
   if (platformSession.status !== 'loading')
     accountRef.current = accountConfirmed ? platformSession.user.id : null;
   const accountId = accountRef.current;
-  const creationEnabled = useAtomValue(e2eeWorkspaceCreationFeatureEnabledAtom);
-  const [encrypted, setEncrypted] = useState(false);
+  // Moving a local workspace always offers encryption, and proposes it.
+  const creationEnabled =
+    useAtomValue(e2eeWorkspaceCreationFeatureEnabledAtom) || moveFrom !== undefined;
+  const [encryptedChoice, setEncrypted] = useState<boolean | null>(null);
   const submitInFlight = useRef(false);
   const userEditedFormRef = useRef(false);
   const lastSubmittedIntentRef = useRef<PendingE2eeWorkspace | null>(null);
@@ -227,10 +240,10 @@ function CreateWorkspaceAuthed({
     cloudOperations.billing.getMyNewWorkspacePricing,
     promoRefreshKey > 0 ? { policyRefreshKey: promoRefreshKey } : {}
   );
-  const [referralCode, setReferralCode] = useState(() => readReferral());
   const createPaidWorkspaceCheckout = useCloudAction(
     cloudOperations.billing.createPaidWorkspaceCheckout
   );
+  const createCheckoutSession = useCloudAction(cloudOperations.billing.createCheckoutSession);
   const {
     slug: workspaceSlug,
     setSlug: setWorkspaceSlug,
@@ -240,7 +253,29 @@ function CreateWorkspaceAuthed({
     isAvailable: slugAvailable,
     error: slugErrorType,
   } = useWorkspaceSlugField(workspaceName);
-  const useEncryption = creationEnabled && encrypted;
+  const paidRequired = creationAvailability?.canCreateFree === false;
+  // An older server creates encrypted workspaces from free slots only.
+  const paidEncryptionUnavailable =
+    paidRequired && creationAvailability?.canCreatePaidEncrypted !== true;
+  const useEncryption =
+    creationEnabled && (encryptedChoice ?? (moveFrom !== undefined && !paidEncryptionUnavailable));
+  const movingWorkspace = useLocalWorkspaceListing()?.find((item) => item.workspaceId === moveFrom);
+  const suggestedName = movingWorkspace?.directory ? movingWorkspace.name : null;
+  useEffect(() => {
+    if (suggestedName && !userEditedFormRef.current) setWorkspaceName(suggestedName);
+  }, [suggestedName]);
+  /** Before the new workspace opens. It offers the move again if this fails. */
+  const startMove = useCallback(
+    async (workspaceId: string | null | undefined) => {
+      if (!moveFrom || !workspaceId) return;
+      try {
+        await startLocalWorkspaceMove(moveFrom, workspaceId);
+      } catch (error) {
+        console.error('Failed to start moving the local workspace', error);
+      }
+    },
+    [moveFrom]
+  );
 
   const refreshPendingLists = useCallback(() => {
     setPendingLists((previous) =>
@@ -250,7 +285,7 @@ function CreateWorkspaceAuthed({
 
   useEffect(() => {
     setCreating(false);
-    setEncrypted(false);
+    setEncrypted(null);
     setResumingRequestId(null);
     setDeletingRequestId(null);
     setSavedRequestError(null);
@@ -306,11 +341,13 @@ function CreateWorkspaceAuthed({
       lastSubmittedIntentRef.current = null;
       setError(null);
       setSavedRequestError(null);
-      void navigateRef.current({
-        to: '/$workspaceName/chat',
-        params: { workspaceName: result.slug },
-        replace: true,
-      });
+      void startMove(result.workspaceId).then(() =>
+        navigateRef.current({
+          to: result.checkoutPending ? '/$workspaceName/settings/billing' : '/$workspaceName/chat',
+          params: { workspaceName: result.slug },
+          replace: true,
+        })
+      );
     });
     return () => {
       active = false;
@@ -324,6 +361,7 @@ function CreateWorkspaceAuthed({
     isConvexAuthenticated,
     platform.e2eeWorkspaces,
     refreshPendingLists,
+    startMove,
   ]);
 
   const trimmedWorkspaceName = workspaceName.trim();
@@ -333,9 +371,9 @@ function CreateWorkspaceAuthed({
       (item) => item.name === trimmedWorkspaceName && item.slug === workspaceSlug
     ) ?? null;
   const resumableMatchingPending = useEncryption ? matchingPending : null;
-  const paidRequired = creationAvailability?.canCreateFree === false;
   const e2eeAvailability = e2eeCreationAvailability(resumableMatchingPending, creationAvailability);
-  const effectivePaidRequired = paidRequired && !resumableMatchingPending;
+  const effectivePaidRequired =
+    paidRequired && (!resumableMatchingPending || resumableMatchingPending.paid === true);
   const effectiveSlugChecking = e2eeAvailability.slugCheckApplies ? slugChecking : false;
   const effectiveSlugAvailable = e2eeAvailability.slugCheckApplies
     ? slugAvailable
@@ -345,15 +383,8 @@ function CreateWorkspaceAuthed({
     : slugErrorType === 'unavailable'
       ? null
       : slugErrorType;
-  const dismissLead = useCloudMutation(cloudOperations.referrals.dismissLead);
-  const attachLead = useCloudMutation(cloudOperations.referrals.attachLead);
   // Preview account leads from other devices even without a browser referral code.
-  const [policyRefreshKey, refreshPolicy] = useState(0);
-  const referralOffer = useCloudQuery(
-    cloudOperations.referrals.getCheckoutOffer,
-    paidRequired ? { policyRefreshKey, ...(referralCode ? { code: referralCode } : {}) } : 'skip'
-  );
-  useReferralPolicyRefresh(referralOffer?.policy?.nextChangeAt, refreshPolicy);
+  const referral = useCheckoutReferralOffer({ enabled: paidRequired });
   useReferralPolicyRefresh(
     Math.min(
       newWorkspacePricing?.promo?.nextChangeAt ?? Infinity,
@@ -413,11 +444,13 @@ function CreateWorkspaceAuthed({
     'organization.unableToResolveWorkspace',
     'Unable to find a workspace to open. Please try again or contact support.'
   );
-  const workspaceReturnSlug = getPreferredOrdinaryWorkspaceSlug(
-    activeOrganization,
-    organizations,
-    readPreferredWorkspaceSlug()
-  );
+  const workspaceReturnSlug =
+    moveFrom ??
+    getPreferredOrdinaryWorkspaceSlug(
+      activeOrganization,
+      organizations,
+      readPreferredWorkspaceSlug()
+    );
 
   // 检查用户是否已有组织，如果有则重定向
   useEffect(() => {
@@ -470,7 +503,7 @@ function CreateWorkspaceAuthed({
           : isLocalStorageFailure(err)
             ? t(localStorageFailureKey('create'))
             : refusalReason
-              ? t('e2ee.create.requestRemoved', { code: refusalReason })
+              ? t(e2eeCreateRefusalMessageKey(e2eeCreationErrorCode(err)), { code: refusalReason })
               : t('e2ee.create.failed');
   };
 
@@ -496,8 +529,9 @@ function CreateWorkspaceAuthed({
       if (accountRef.current !== accountId) return;
       lastSubmittedIntentRef.current = null;
       refreshPendingLists();
+      await startMove(result.workspaceId);
       await navigate({
-        to: '/$workspaceName/chat',
+        to: result.checkoutPending ? '/$workspaceName/settings/billing' : '/$workspaceName/chat',
         params: { workspaceName: result.slug },
         replace: true,
       });
@@ -629,6 +663,29 @@ function CreateWorkspaceAuthed({
     });
   };
 
+  const checkoutUrls = (slug: string) => {
+    if (isElectronRenderer()) return { returnTarget: 'desktop' as const };
+    const billingUrl = `${window.location.origin}/${slug}/settings/billing`;
+    return { successUrl: billingUrl, cancelUrl: billingUrl };
+  };
+
+  /** Without a URL, the billing page offers the pending checkout again. */
+  const openCheckout = async (workspaceId: string, slug: string, url: string | null) => {
+    // Retried until the checkout is paid; the local workspace stays usable until then.
+    await startMove(workspaceId);
+    // Desktop pays in the system browser; land the app on the new
+    // workspace's billing page, which tracks the pending checkout.
+    if (url && !(isElectronRenderer() && (await openExternalUrl(url)))) {
+      window.location.assign(url);
+      return;
+    }
+    await navigate({
+      to: '/$workspaceName/settings/billing',
+      params: { workspaceName: slug },
+      replace: true,
+    });
+  };
+
   const handleCreateWorkspace = async () => {
     if (!accountId || !accountConfirmed || submitInFlight.current || creating) return;
     const startMs = getPerformanceNowMs();
@@ -672,7 +729,11 @@ function CreateWorkspaceAuthed({
     try {
       if (useEncryption) {
         const port = platform.e2eeWorkspaces;
-        if (!port?.prepareCreation || !accountId || effectivePaidRequired) {
+        if (
+          !port?.prepareCreation ||
+          !accountId ||
+          (paidEncryptionUnavailable && !resumableMatchingPending)
+        ) {
           throw new Error('Encrypted workspace creation unavailable');
         }
         const intent: PendingE2eeWorkspace = resumableMatchingPending ?? {
@@ -680,7 +741,12 @@ function CreateWorkspaceAuthed({
           requestId: crypto.randomUUID(),
           name: trimmedWorkspaceName,
           slug: workspaceSlug,
+          ...(effectivePaidRequired ? { paid: true as const } : {}),
         };
+        // A refused code must stop here, before there is a request to resume.
+        const checkoutReferralCode = effectivePaidRequired
+          ? await referral.prepareCheckout(true)
+          : undefined;
         submittedIntent = intent;
         isFreshIntent = !resumableMatchingPending;
         userEditedFormRef.current = false;
@@ -693,6 +759,22 @@ function CreateWorkspaceAuthed({
         if (accountRef.current !== accountId) return;
         lastSubmittedIntentRef.current = null;
         refreshPendingLists();
+        if (result.checkoutPending) {
+          // The workspace exists now, so a failed checkout is offered again on its billing page.
+          const checkout = await createCheckoutSession({
+            workspaceId: result.workspaceId,
+            interval: billingInterval,
+            ...(checkoutReferralCode ? { referralCode: checkoutReferralCode } : {}),
+            ...checkoutUrls(result.slug),
+          }).catch((error: unknown) => {
+            console.error('Failed to start checkout for an encrypted workspace', error);
+            return null;
+          });
+          if (accountRef.current !== accountId) return;
+          await openCheckout(result.workspaceId, result.slug, checkout?.url ?? null);
+          return;
+        }
+        await startMove(result.workspaceId);
         await navigate({
           to: '/$workspaceName/chat',
           params: { workspaceName: result.slug },
@@ -701,17 +783,13 @@ function CreateWorkspaceAuthed({
         return;
       }
       if (paidRequired) {
-        await attachStoredReferral(attachLead);
-        const isDesktop = isElectronRenderer();
-        const billingUrl = `${window.location.origin}/${workspaceSlug}/settings/billing`;
+        const checkoutReferralCode = await referral.prepareCheckout(true);
         const result = await createPaidWorkspaceCheckout({
           name: workspaceName.trim(),
           slug: workspaceSlug,
           interval: billingInterval,
-          ...(referralCode && referralOffer?.sendCode ? { referralCode } : {}),
-          ...(isDesktop
-            ? { returnTarget: 'desktop' as const }
-            : { successUrl: billingUrl, cancelUrl: billingUrl }),
+          ...(checkoutReferralCode ? { referralCode: checkoutReferralCode } : {}),
+          ...checkoutUrls(workspaceSlug),
         });
         capturePostHogEvent(postHog, 'workspace/create_succeeded', {
           workspace_id: result.workspaceId,
@@ -721,25 +799,7 @@ function CreateWorkspaceAuthed({
           checkout_started: Boolean(result.url),
           duration_ms: getDurationSinceMs(startMs),
         });
-        if (result.url) {
-          // Desktop pays in the system browser; land the app on the new
-          // workspace's billing page, which tracks the pending checkout.
-          if (isDesktop && (await openExternalUrl(result.url))) {
-            void navigate({
-              to: '/$workspaceName/settings/billing',
-              params: { workspaceName: result.workspaceSlug },
-              replace: true,
-            });
-            return;
-          }
-          window.location.assign(result.url);
-          return;
-        }
-        void navigate({
-          to: '/$workspaceName/settings/billing',
-          params: { workspaceName: result.workspaceSlug },
-          replace: true,
-        });
+        await openCheckout(result.workspaceId, result.workspaceSlug, result.url);
         return;
       }
 
@@ -752,6 +812,7 @@ function CreateWorkspaceAuthed({
         is_first_workspace: !hasExistingWorkspaces,
         duration_ms: getDurationSinceMs(startMs),
       });
+      await startMove(createdWorkspaceId);
       // `creating` keeps the page blank until the new page opens.
       if (redirect) {
         await followRedirect(redirect);
@@ -793,11 +854,11 @@ function CreateWorkspaceAuthed({
           ? (err.data as { code?: unknown }).code
           : undefined;
       setError(
-        !useEncryption
-          ? typeof code === 'string' && code in REFERRAL_ERROR_KEYS
-            ? t(REFERRAL_ERROR_KEYS[code])
+        typeof code === 'string' && code in REFERRAL_ERROR_KEYS
+          ? t(REFERRAL_ERROR_KEYS[code])
+          : useEncryption
+            ? formatE2eeCreateError(err)
             : t('organization.createFailed')
-          : formatE2eeCreateError(err)
       );
       captureCreateFailed('create_rejected', startMs);
     } finally {
@@ -827,11 +888,14 @@ function CreateWorkspaceAuthed({
         !accountConfirmed ||
         (useEncryption &&
           (!platform.e2eeWorkspaces?.prepareCreation ||
-            effectivePaidRequired ||
+            (paidEncryptionUnavailable && !resumableMatchingPending) ||
             (!isElectronRenderer() && !isWebAssemblyCryptoAvailable())))
       }
       hasExistingWorkspaces={hasExistingWorkspaces}
-      paidRequired={paidRequired && !useEncryption}
+      movingLocalWorkspace={moveFrom !== undefined}
+      paidRequired={
+        useEncryption ? effectivePaidRequired && !paidEncryptionUnavailable : paidRequired
+      }
       savedRequests={savedRequestsNode}
       creationOptions={
         creationEnabled ? (
@@ -839,7 +903,7 @@ function CreateWorkspaceAuthed({
             selected={useEncryption}
             supported={Boolean(platform.e2eeWorkspaces?.prepareCreation)}
             disabled={creating}
-            paidRequired={effectivePaidRequired}
+            paidRequired={paidEncryptionUnavailable && !resumableMatchingPending}
             onChange={(next) => {
               if (!next) {
                 userEditedFormRef.current = true;
@@ -853,19 +917,7 @@ function CreateWorkspaceAuthed({
       }
       billingInterval={billingInterval}
       pricing={newWorkspacePricing}
-      referralOffer={
-        referralOffer?.discount
-          ? {
-              policy: referralOffer.policy,
-              onRemove: () => {
-                clearReferral();
-                // Also decline the link remembered on the account.
-                void dismissLead({}).catch(() => {});
-                setReferralCode(undefined);
-              },
-            }
-          : null
-      }
+      referralOffer={referral.offer}
       slugChecking={effectiveSlugChecking}
       slugAvailable={effectiveSlugAvailable}
       slugErrorType={effectiveSlugErrorType}

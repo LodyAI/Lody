@@ -80,6 +80,7 @@ export type IpcSendMap = {
   'app.windowReady': null;
   'app.windowContentReady': ElectronWindowTarget;
   'app.preparedWindowState': PreparedWindowTarget & { ready: boolean };
+  'app.editableHistory': { active: boolean; canUndo: boolean; canRedo: boolean };
 };
 
 export const IPC_PUSH_CHANNELS = {
@@ -130,6 +131,7 @@ export const IPC_SEND_CHANNELS = {
   appWindowReady: 'app.windowReady',
   appWindowContentReady: 'app.windowContentReady',
   appPreparedWindowState: 'app.preparedWindowState',
+  appEditableHistory: 'app.editableHistory',
 } as const satisfies { [K: string]: keyof IpcSendMap };
 
 /**
@@ -143,6 +145,8 @@ export const E2EE_CLIENT_LOSS_PROBE = {
 } as const;
 
 export const NATIVE_WORKSPACE_META_IPC_ARGUMENT = '--lody-native-workspace-meta-ipc';
+/** Set in a cloud build that runs the Rust engine: local workspaces open next to cloud ones. */
+export const LOCAL_WORKSPACES_ARGUMENT = '--lody-local-workspaces';
 
 const PUSH_CHANNEL_VALUES: readonly string[] = Object.values(IPC_PUSH_CHANNELS);
 const SEND_CHANNEL_VALUES: readonly string[] = Object.values(IPC_SEND_CHANNELS);

@@ -1,5 +1,6 @@
+import { runConfirmedAction } from '@/lib/run-confirmed-action';
 import { workspaceTransferErrorKey } from './workspace-transfer-errors';
-import { useId, useMemo, useRef, useState } from 'react';
+import { useId, useMemo, useState } from 'react';
 import { useTranslation } from 'react-i18next';
 import * as stylex from '@stylexjs/stylex';
 import { colors } from '@lody/ui/tokens/colors.stylex';
@@ -35,8 +36,6 @@ export function WorkspaceOwnershipTransfer({
   const [targetId, setTargetId] = useState('');
   const [confirmation, setConfirmation] = useState('');
   const [busy, setBusy] = useState(false);
-  const inFlight = useRef(false);
-  const [error, setError] = useState<string | null>(null);
   const candidates = members.filter(
     (member) =>
       member.userId !== currentUserId && ['member', 'admin'].includes(member.role) && member.user
@@ -56,26 +55,27 @@ export function WorkspaceOwnershipTransfer({
   );
   const canConfirm = Boolean(target) && confirmation === workspaceName && !busy;
   const changeOpen = (value: boolean) => {
-    if (inFlight.current) return;
     setOpen(value);
     setTargetId('');
     setConfirmation('');
-    setError(null);
   };
-  const submit = async () => {
-    if (!canConfirm || !target || inFlight.current) return;
-    inFlight.current = true;
+  const submit = () => {
+    if (!canConfirm || !target) return;
+    changeOpen(false);
     setBusy(true);
-    setError(null);
-    try {
-      await onTransfer(target.id);
-      setOpen(false);
-    } catch (cause) {
-      setError(workspaceTransferErrorKey(cause) ?? 'workspace.transfer.errors.failed');
-    } finally {
-      inFlight.current = false;
-      setBusy(false);
-    }
+    void runConfirmedAction(
+      t,
+      async () => {
+        try {
+          await onTransfer(target.id);
+        } catch (cause) {
+          throw new Error(
+            t(workspaceTransferErrorKey(cause) ?? 'workspace.transfer.errors.failed')
+          );
+        }
+      },
+      { pendingTitle: t('workspace.transfer.transferring'), offerRetry: false }
+    ).finally(() => setBusy(false));
   };
   return (
     // One line of the danger zone's card: the same row as leaving or deleting.
@@ -89,7 +89,7 @@ export function WorkspaceOwnershipTransfer({
         variant="secondary"
         size="small"
         tone="destructive"
-        disabled={!candidates.length}
+        disabled={!candidates.length || busy}
         onClick={() => changeOpen(true)}
       >
         {t('workspace.transfer.button')}
@@ -111,9 +111,7 @@ export function WorkspaceOwnershipTransfer({
                 onValueChange={(value) => {
                   if (value == null) return;
                   setTargetId(value);
-                  setError(null);
                 }}
-                disabled={busy}
               >
                 <Select.Trigger id={`${id}-member`}>
                   <Select.Value placeholder={t('workspace.transfer.selectMember')} />
@@ -137,23 +135,17 @@ export function WorkspaceOwnershipTransfer({
                 autoCapitalize="none"
                 autoCorrect="off"
                 spellCheck={false}
-                disabled={busy}
                 autoComplete="off"
                 onChange={(event) => setConfirmation(event.target.value)}
               />
             </div>
-            {error ? (
-              <p role="alert" {...stylex.props(styles.error)}>
-                {t(error)}
-              </p>
-            ) : null}
           </div>
           <Dialog.Footer>
-            <Button variant="secondary" disabled={busy} onClick={() => changeOpen(false)}>
+            <Button variant="secondary" onClick={() => changeOpen(false)}>
               {t('common.cancel')}
             </Button>
-            <Button variant="destructive" disabled={!canConfirm} onClick={() => void submit()}>
-              {t(busy ? 'workspace.transfer.transferring' : 'workspace.transfer.confirm')}
+            <Button variant="destructive" disabled={!canConfirm} onClick={submit}>
+              {t('workspace.transfer.confirm')}
             </Button>
           </Dialog.Footer>
         </Dialog.Content>

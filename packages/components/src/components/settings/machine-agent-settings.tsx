@@ -1590,6 +1590,14 @@ function MachineAgentSettingsView({
     setDialogMachineId(machine.id);
     setDialogMode(mode);
   }, []);
+  const dialogModeRef = useRef(dialogMode);
+  dialogModeRef.current = dialogMode;
+  const reopenDialog = (mode: AgentConfigDialogMode) => {
+    if (dialogModeRef.current || !dialogMachineId) return false;
+    setDialogMachineId(dialogMachineId);
+    setDialogMode(mode);
+    return true;
+  };
   const { openEditor, reviewDialog } = useAgentEditor(showEditDialog);
   const openEditDialog = useCallback(
     async (machine: MachineViewMeta, config: AgentConfigMeta) => {
@@ -1699,68 +1707,57 @@ function MachineAgentSettingsView({
   const handleDialogSubmit = useCallback(
     async (payload: AgentConfigSubmitPayload) => {
       if (!dialogMachineId || !dialogMode) return undefined;
-      try {
-        if (dialogMode.kind === 'create') {
-          const config: AgentConfigMeta = {
-            id: payload.id,
-            codexAuth: payload.codexAuth,
-            accountProfile: payload.accountProfile,
-            profileSharedAssets: payload.profileSharedAssets,
-            name: payload.name,
-            description: payload.description,
-            cliType: payload.cliType,
-            agentType: payload.agentType,
-            customAcp: payload.customAcp,
-            runtimeOverrides: payload.runtimeOverrides,
-            magpieGatewayUrl: payload.magpieGatewayUrl,
-            env: payload.env,
-            prompt: payload.prompt,
-            titleGeneration: payload.titleGeneration,
-            brandId: payload.brandId,
-            machineId: dialogMachineId,
-          };
-          return await submitConfig({
-            config,
-            isNew: true,
-            setup: payload.backgroundSetup,
-            edit: payload.edit,
-          });
-        }
+      if (dialogMode.kind === 'create') {
+        const config: AgentConfigMeta = {
+          id: payload.id,
+          codexAuth: payload.codexAuth,
+          accountProfile: payload.accountProfile,
+          profileSharedAssets: payload.profileSharedAssets,
+          name: payload.name,
+          description: payload.description,
+          cliType: payload.cliType,
+          agentType: payload.agentType,
+          customAcp: payload.customAcp,
+          runtimeOverrides: payload.runtimeOverrides,
+          magpieGatewayUrl: payload.magpieGatewayUrl,
+          env: payload.env,
+          prompt: payload.prompt,
+          titleGeneration: payload.titleGeneration,
+          brandId: payload.brandId,
+          machineId: dialogMachineId,
+        };
         return await submitConfig({
-          config: {
-            id: dialogMode.config.id as AgentConfigId,
-            codexAuth: payload.codexAuth,
-            accountProfile: payload.accountProfile,
-            profileSharedAssets: payload.profileSharedAssets,
-            machineId: dialogMode.config.machineId,
-            name: payload.name,
-            description: payload.description,
-            cliType: payload.cliType,
-            agentType: payload.agentType,
-            customAcp: payload.customAcp,
-            runtimeOverrides: payload.runtimeOverrides,
-            magpieGatewayUrl: payload.magpieGatewayUrl,
-            env: payload.env,
-            prompt: payload.prompt,
-            titleGeneration: payload.titleGeneration,
-            brandId: payload.brandId,
-            sessionDefaults: payload.sessionDefaults ?? dialogMode.config.sessionDefaults,
-          },
-          isNew: false,
+          config,
+          isNew: true,
+          setup: payload.backgroundSetup,
           edit: payload.edit,
         });
-      } catch (error) {
-        console.error('Failed to save agent config:', error);
-        toast.error(
-          dialogMode.kind === 'create'
-            ? t('agents.createConfigError', 'Failed to create configuration')
-            : t('agents.updateConfigError', 'Failed to update configuration'),
-          { description: machineAgentErrorMessage(error, t) }
-        );
-        throw error;
       }
+      return await submitConfig({
+        config: {
+          id: dialogMode.config.id as AgentConfigId,
+          codexAuth: payload.codexAuth,
+          accountProfile: payload.accountProfile,
+          profileSharedAssets: payload.profileSharedAssets,
+          machineId: dialogMode.config.machineId,
+          name: payload.name,
+          description: payload.description,
+          cliType: payload.cliType,
+          agentType: payload.agentType,
+          customAcp: payload.customAcp,
+          runtimeOverrides: payload.runtimeOverrides,
+          magpieGatewayUrl: payload.magpieGatewayUrl,
+          env: payload.env,
+          prompt: payload.prompt,
+          titleGeneration: payload.titleGeneration,
+          brandId: payload.brandId,
+          sessionDefaults: payload.sessionDefaults ?? dialogMode.config.sessionDefaults,
+        },
+        isNew: false,
+        edit: payload.edit,
+      });
     },
-    [dialogMachineId, dialogMode, submitConfig, t]
+    [dialogMachineId, dialogMode, submitConfig]
   );
 
   const handleRetrySetup = useCallback(
@@ -1851,6 +1848,7 @@ function MachineAgentSettingsView({
         machine={dialogMachine}
         existingConfigs={allConfigs.filter((c) => c.machineId === dialogMachine.id)}
         onSubmit={handleDialogSubmit}
+        onReopen={reopenDialog}
         onRefreshCapabilities={refreshCapabilities}
         onScanPiExtensions={
           runtime

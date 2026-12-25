@@ -8,17 +8,9 @@ use serde::{Deserialize, Serialize};
 pub enum CloudSyncPhase {
     Unbootstrapped,
     BootstrappingMeta,
-    MetaBootstrapped {
-        remote_machine_name: Option<String>,
-        meta_offset: String,
-    },
-    Live {
-        remote_machine_name: Option<String>,
-        meta_offset: String,
-    },
-    AuthRevoked {
-        reason: String,
-    },
+    MetaBootstrapped { remote_machine_name: Option<String> },
+    Live { remote_machine_name: Option<String> },
+    AuthRevoked { reason: String },
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -27,9 +19,7 @@ pub enum CloudSyncEffect {
     RegisterLocalMachine {
         preserved_remote_name: Option<String>,
     },
-    StartLiveStreams {
-        meta_offset: String,
-    },
+    StartLiveStreams,
 }
 
 /// Pure bootstrap FSM managing `Unbootstrapped -> BootstrappingMeta -> MetaBootstrapped -> Live`.
@@ -81,7 +71,6 @@ impl CloudSyncMachine {
     pub fn on_meta_bootstrapped(
         &mut self,
         remote_machine_name: Option<String>,
-        meta_offset: String,
     ) -> PortResult<Vec<CloudSyncEffect>> {
         match &self.phase {
             CloudSyncPhase::BootstrappingMeta => {
@@ -90,7 +79,6 @@ impl CloudSyncMachine {
                     .filter(|s| !s.is_empty());
                 self.phase = CloudSyncPhase::MetaBootstrapped {
                     remote_machine_name: preserved_remote_name.clone(),
-                    meta_offset,
                 };
                 Ok(vec![CloudSyncEffect::RegisterLocalMachine {
                     preserved_remote_name,
@@ -109,13 +97,11 @@ impl CloudSyncMachine {
         match current {
             CloudSyncPhase::MetaBootstrapped {
                 remote_machine_name,
-                meta_offset,
             } => {
                 self.phase = CloudSyncPhase::Live {
                     remote_machine_name,
-                    meta_offset: meta_offset.clone(),
                 };
-                Ok(vec![CloudSyncEffect::StartLiveStreams { meta_offset }])
+                Ok(vec![CloudSyncEffect::StartLiveStreams])
             }
             CloudSyncPhase::AuthRevoked { reason } => {
                 self.phase = CloudSyncPhase::AuthRevoked {
@@ -156,7 +142,7 @@ mod tests {
         assert_eq!(fsm.phase(), &CloudSyncPhase::Unbootstrapped);
 
         let err = fsm
-            .on_meta_bootstrapped(Some("Cloud Box".to_string()), "0001".to_string())
+            .on_meta_bootstrapped(Some("Cloud Box".to_string()))
             .expect_err("cannot register before begin_bootstrap");
         assert_eq!(err.kind, PortErrorKind::Conflict);
 
@@ -176,7 +162,7 @@ mod tests {
         );
 
         let reg_fx = fsm
-            .on_meta_bootstrapped(Some("  Cloud Box  ".to_string()), "00042".to_string())
+            .on_meta_bootstrapped(Some("  Cloud Box  ".to_string()))
             .expect("meta bootstrapped");
         assert_eq!(
             reg_fx,
@@ -186,12 +172,7 @@ mod tests {
         );
 
         let live_fx = fsm.on_local_machine_registered().expect("registered");
-        assert_eq!(
-            live_fx,
-            vec![CloudSyncEffect::StartLiveStreams {
-                meta_offset: "00042".to_string(),
-            }]
-        );
+        assert_eq!(live_fx, vec![CloudSyncEffect::StartLiveStreams]);
         assert!(matches!(fsm.phase(), CloudSyncPhase::Live { .. }));
         assert!(fsm.begin_bootstrap().expect("live begin").is_empty());
 

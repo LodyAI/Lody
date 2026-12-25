@@ -149,6 +149,60 @@ describe('assistant-turn-render-blocks', () => {
       expect(layout.workBlockKeys.size).toBe(1);
       expect(layout.firstWorkBlockIndex).toBe(0);
     });
+
+    it('counts pending-approval commands separately from ran commands until settled', () => {
+      const pendingCommand = tool('command-pending', 'execute', {
+        status: 'pending',
+        title: 'Run `pnpm --filter @relay/web test`',
+        permissionRequest: {
+          requestId: 'req-1',
+          options: [{ optionId: 'allow', name: 'Allow once', kind: 'allow_once' }],
+        },
+      });
+      const pendingEdit = tool('edit-pending', 'edit', {
+        status: 'pending',
+        permissionRequest: {
+          requestId: 'req-2',
+          options: [{ optionId: 'allow', name: 'Allow once', kind: 'allow_once' }],
+        },
+      });
+      const liveLayout = buildAssistantTurnRenderLayout(
+        'pending-summary',
+        [pendingCommand, pendingEdit],
+        false
+      );
+      expect(liveLayout.blocks[0]).toMatchObject({
+        kind: 'activity_group',
+        summary: {
+          commandCount: 0,
+          pendingApprovalCommandCount: 1,
+          pendingApprovalOtherCount: 1,
+        },
+      });
+
+      const approvedCommand = tool('command-pending', 'execute', {
+        status: 'completed',
+        title: 'Run `pnpm --filter @relay/web test`',
+        permissionRequest: {
+          requestId: 'req-1',
+          options: [{ optionId: 'allow', name: 'Allow once', kind: 'allow_once' }],
+          outcome: { outcome: 'selected', optionId: 'allow' },
+        },
+      });
+      const settledLayout = buildAssistantTurnRenderLayout(
+        'settled-summary',
+        [approvedCommand],
+        false
+      );
+      expect(settledLayout.blocks[0]).toMatchObject({
+        kind: 'activity_group',
+        summary: {
+          commandCount: 1,
+          pendingApprovalCommandCount: 0,
+          pendingApprovalOtherCount: 0,
+        },
+      });
+    });
   });
 });
 

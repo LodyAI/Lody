@@ -29,11 +29,7 @@ Translation: current
 ## 验证与限度
 
 `archive-list-virtualization.test.ts` 固定 flatten、折叠、单列表和可见行门闩。
-`archive-list-virtual-rows.test.tsx` 安装 400px 滚动口，把 4×50 分组 session
-分别用无限阈值（以前的静态初始化）和生产门闩渲染，比较已提交的
-`archive-session` / `archive-group` 节点和总 host 节点。虚拟窗口必须落在
-视口+overscan 内，保留第一个项目组头，spacer 等于估高之和。测量为 0 的滚动口
-必须不挂行。实机滑动、长按和打包客户端滚动仍在 jsdom 之外。
+没有随仓库提交的测试渲染虚拟窗口本身。实机滑动、长按和打包客户端滚动仍在 jsdom 之外。
 
 ## 消融
 

@@ -1,6 +1,8 @@
 use super::*;
 use crate::rooms::DEFAULT_REMOTE_ID;
+use crate::session_sync_recovery::{RoostWindowMergeOutcome, merge_latest_roost_turns_into};
 use loro_repo_client::loro_repo_types::{RoomKey, RoomKind};
+use std::collections::BTreeSet;
 
 fn plaintext_stub_for(ws: &WorkspaceId) -> Arc<dyn ClientE2eeEngine> {
     let stub = crate::e2ee::PlaintextStubE2eeEngine::new();
@@ -648,6 +650,7 @@ async fn refresh_session_self_heals_transient_unknown_key_and_enforces_upgrade_r
                             sealed_outbox: 0,
                             blocked_rooms,
                             last_error: None,
+                            upload_failures: Vec::new(),
                         }],
                     }
                 }
@@ -1275,6 +1278,7 @@ async fn remote_status_recovery_auto_refreshes_retrying_session_to_ready() {
                                 sealed_outbox: 0,
                                 blocked_rooms: Vec::new(),
                                 last_error: Some("offline".to_string()),
+                                upload_failures: Vec::new(),
                             }],
                         },
                     }
@@ -1296,6 +1300,7 @@ async fn remote_status_recovery_auto_refreshes_retrying_session_to_ready() {
                             sealed_outbox: 0,
                             blocked_rooms: Vec::new(),
                             last_error: None,
+                            upload_failures: Vec::new(),
                         }],
                     },
                 },
@@ -1566,6 +1571,7 @@ async fn remote_status_recovery_auto_refreshes_retrying_session_to_ready() {
                 sealed_outbox: 0,
                 blocked_rooms: Vec::new(),
                 last_error: None,
+                upload_failures: Vec::new(),
             }],
         })
         .expect("push remote status recovery patch");
@@ -1662,6 +1668,7 @@ async fn catching_up_to_current_status_patches_do_not_loop_retrying_session() {
                                 sealed_outbox: 0,
                                 blocked_rooms: Vec::new(),
                                 last_error: None,
+                                upload_failures: Vec::new(),
                             }],
                         },
                     }
@@ -1684,6 +1691,7 @@ async fn catching_up_to_current_status_patches_do_not_loop_retrying_session() {
                                 sealed_outbox: 0,
                                 blocked_rooms: Vec::new(),
                                 last_error: None,
+                                upload_failures: Vec::new(),
                             }],
                         }));
                     }
@@ -1786,6 +1794,7 @@ async fn catching_up_to_current_status_patches_do_not_loop_retrying_session() {
                     sealed_outbox: 0,
                     blocked_rooms: Vec::new(),
                     last_error: None,
+                    upload_failures: Vec::new(),
                 }],
             })
             .expect("send CatchingUp/Current patch");
@@ -1870,7 +1879,7 @@ async fn ensure_local_owner_hex_fences_inflight_seed_fetch_against_concurrent_lo
     struct SlowSeedE2eeEngine {
         entered: Arc<Notify>,
         release: Arc<Notify>,
-        seed_b64: String,
+        owner_b64: String,
     }
 
     #[async_trait]
@@ -1923,10 +1932,10 @@ async fn ensure_local_owner_hex_fences_inflight_seed_fetch_against_concurrent_lo
             method: &str,
             _: serde_json::Value,
         ) -> lody_ports::PortResult<serde_json::Value> {
-            if method == crate::e2ee_runtime::ROOST_WRITER_SEED {
+            if method == crate::e2ee_runtime::ROOST_WRITER_OWNER {
                 self.entered.notify_one();
                 self.release.notified().await;
-                return Ok(serde_json::json!({ "seedB64": self.seed_b64 }));
+                return Ok(serde_json::json!({ "ownerB64": self.owner_b64 }));
             }
             Ok(serde_json::json!({}))
         }
@@ -1934,11 +1943,11 @@ async fn ensure_local_owner_hex_fences_inflight_seed_fetch_against_concurrent_lo
 
     let entered = Arc::new(Notify::new());
     let release = Arc::new(Notify::new());
-    let seed_b64 = base64::engine::general_purpose::STANDARD.encode([0x42u8; 32]);
+    let owner_b64 = base64::engine::general_purpose::STANDARD.encode([0x42u8; 32]);
     let e2ee = Arc::new(SlowSeedE2eeEngine {
         entered: Arc::clone(&entered),
         release: Arc::clone(&release),
-        seed_b64,
+        owner_b64,
     });
 
     let ws = WorkspaceId("ws-c35-fence".to_string());
@@ -1955,8 +1964,8 @@ async fn ensure_local_owner_hex_fences_inflight_seed_fetch_against_concurrent_lo
     let ns = repo_client.namespace(&ws.0, NamespaceConfig::default());
     let coord = hub.ensure_workspace(&ws, ns, None, true);
 
-    // Start ensure_local_owner_hex in flight, wait until it enters ROOST_WRITER_SEED,
-    // fire halt_all_for_logout() mid-flight, then release ROOST_WRITER_SEED.
+    // Start ensure_local_owner_hex in flight, wait until it enters ROOST_WRITER_OWNER,
+    // fire halt_all_for_logout() mid-flight, then release ROOST_WRITER_OWNER.
     let coord_c = Arc::clone(&coord);
     let task = tokio::spawn(async move {
         coord_c.ensure_local_owner_hex().await;
@@ -2197,6 +2206,7 @@ async fn req_sync_02_sibling_protection_blocked_zero_spin_and_degraded_to_health
                                     sealed_outbox: 0,
                                     blocked_rooms: Vec::new(),
                                     last_error: Some("degraded".to_string()),
+                                    upload_failures: Vec::new(),
                                 }],
                             },
                         }
@@ -2312,6 +2322,7 @@ async fn req_sync_02_sibling_protection_blocked_zero_spin_and_degraded_to_health
                 sealed_outbox: 0,
                 blocked_rooms: Vec::new(),
                 last_error: None,
+                upload_failures: Vec::new(),
             }],
         })
         .expect("send recovery patch during in-flight failing sync");
@@ -2355,6 +2366,7 @@ async fn req_sync_02_sibling_protection_blocked_zero_spin_and_degraded_to_health
                         open_failures: 0,
                     }],
                     last_error: None,
+                    upload_failures: Vec::new(),
                 }],
             })
             .expect("send sibling ProtectionBlocked");

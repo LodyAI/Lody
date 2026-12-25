@@ -8,18 +8,15 @@ use axum::response::Response;
 use axum::routing::{get, post};
 use axum::{Json, Router};
 use lody_backend::cloud_link::E2eeWorkspaceAccessProvider;
-use lody_backend::convex_client::ConvexAsyncClient;
-use lody_backend::loro_streams::{LORO_STREAMS_E2EE_BUCKET_ID, StreamsHttpClient};
-use lody_backend::roost_transport::{
-    RoostSessionDemand, RoostTransportCoordinator, roost_history_stream_url_in_bucket,
-};
+use lody_backend::loro_streams::LORO_STREAMS_E2EE_BUCKET_ID;
 use lody_backend::{
     ControllerCustodyMode, E2eeInboundRpcFrame, E2eeKeyringBridgePort, E2eeMachineControllerConfig,
     E2eeMachineLifecycleController, E2eeOutboundRpcResponse, E2eeRpcEnvelope, E2eeRpcLiveMode,
     E2eeRpcRequestHandler, E2eeStreamsRpcTransport, E2eeWipeFencePort, E2eeWorkspaceMountState,
-    LocalFsE2eeWipeFence, SecretString, WorkspaceAccessRpcTokenSource, WorkspaceCloudLink,
-    WorkspaceStreamMode, e2ee_rpc_req_stream_id, e2ee_rpc_req_stream_url, e2ee_rpc_res_stream_id,
+    LocalFsE2eeWipeFence, WorkspaceAccessRpcTokenSource, WorkspaceStreamMode,
+    e2ee_rpc_req_stream_url, e2ee_rpc_res_stream_id,
 };
+use lody_core::e2ee::ledger_authority::{AuthorityAccess, AuthorityBasis};
 use lody_core::e2ee::machine_pairing::{
     E2eeMachineBootstrapReply, E2eeMachineBootstrapWorkspace, E2eeMachinePairingCompleteReply,
     LocalE2eePrepareResponseV2, MachineBootstrapV2, REMOTE_MACHINE_OFFER_V2_VERSION,
@@ -29,10 +26,8 @@ use lody_core::e2ee::machine_pairing::{
 use lody_core::e2ee::retained_binding::{identity_directory, read_retained_binding};
 use lody_core::{BackendCapabilities, ServerId, ServerProfile, WellKnownDiscoveryDoc};
 use lody_ports::{
-    BackendNetworkPolicy, CapabilitySet, ClockPort, DataPlaneDelta, DataPlanePushSink,
-    DataPlaneRoom, DataPlaneSyncPort, DataPlaneSyncResult, PlatformCapability, PortError,
-    PortErrorKind, PortResult, RoostExportFramesBatch, RoostImportFramesOutcome, VirtualClock,
-    WorkspaceId,
+    BackendNetworkPolicy, CapabilitySet, ClockPort, PlatformCapability, PortError, PortErrorKind,
+    PortResult, VirtualClock, WorkspaceId,
 };
 use loro_e2ee::clock::{EPOCH_WRITE_GRACE_MS, OsCryptoRng, random_bytes};
 use loro_e2ee::loro_e2ee_core::ProtocolProfile;
@@ -72,6 +67,10 @@ struct StreamSlot {
 struct MockCloudState {
     expected_auth_token: String,
     streams_token: String,
+    private_branch: Value,
+    private_reads: usize,
+    private_head: Value,
+    private_policy: Value,
     gateway_origin: String,
     authenticated_date_header: String,
     authenticated_server_time_ms: u64,
@@ -87,6 +86,12 @@ struct MockCloudState {
     stream_requests: Vec<(String, String, String)>,
     reject_plaintext_bucket: bool,
     sse_scripted_events: VecDeque<(String, String)>,
+    /// Answers ledger reads with this status and body instead of the ledger.
+    history_failure: Option<(StatusCode, Value)>,
+    /// Pages the ledger by this many records.
+    history_page_records: Option<usize>,
+    /// Records that land one at a time while a read is between two pages.
+    appended_between_pages: VecDeque<(Vec<u8>, String)>,
 }
 
 struct MockPairingSession {
@@ -155,6 +160,16 @@ async fn handle_convex_rpc(
     let mut guard = st.lock();
 
     match path.as_str() {
+        "e2eePrivateKeys:read" if has_valid_credential(&guard, &args) => {
+            guard.private_reads += 1;
+            convex_ok(guard.private_branch.clone())
+        }
+        "e2eePrivateKeys:directory" if has_valid_credential(&guard, &args) => {
+            convex_ok(json!({"heads":[guard.private_head],"next":null}))
+        }
+        "e2eePrivateKeys:policy" if has_valid_credential(&guard, &args) => {
+            convex_ok(json!({"policy":guard.private_policy,"grant":null}))
+        }
         "e2eeWorkspaces:history" => {
             if !check_bearer(&headers, &guard.expected_auth_token)
                 && !has_valid_credential(&guard, &args)
@@ -172,7 +187,13 @@ async fn handle_convex_rpc(
             if ws_id != guard.workspace_id {
                 return convex_err(StatusCode::NOT_FOUND, "NOT_FOUND", "unknown workspace");
             }
-            let start = args.get("fromIndex").and_then(Value::as_u64).unwrap_or(0) as usize;
+            if let Some((status, body)) = guard.history_failure.clone() {
+                return (status, Json(body));
+            }
+            let start = match args.get("cursor").and_then(Value::as_str) {
+                Some(cursor) => cursor.parse().unwrap(),
+                None => args.get("fromIndex").and_then(Value::as_u64).unwrap_or(0) as usize,
+            };
             let total = guard.records.len();
             let head_hash = guard.record_hashes.last().cloned().unwrap_or_default();
             if start >= total {
@@ -186,10 +207,19 @@ async fn handle_convex_rpc(
                     "nextCursor": null,
                 }));
             }
-            let records_hex: Vec<String> = guard.records[start..]
+            let end = guard
+                .history_page_records
+                .map_or(total, |page| total.min(start + page));
+            let records_hex: Vec<String> = guard.records[start..end]
                 .iter()
                 .map(|r| to_lower_hex(r))
                 .collect();
+            if end < total
+                && let Some((record, hash)) = guard.appended_between_pages.pop_front()
+            {
+                guard.records.push(record);
+                guard.record_hashes.push(hash);
+            }
             convex_ok(json!({
                 "workspaceId": ws_id,
                 "genesisHash": guard.genesis_hash,
@@ -197,7 +227,7 @@ async fn handle_convex_rpc(
                 "startIndex": start,
                 "recordsHex": records_hex,
                 "position": format!("p1:{ws_id}:{total}:{head_hash}"),
-                "nextCursor": null,
+                "nextCursor": (end < total).then(|| end.to_string()),
             }))
         }
         "e2eeMailbox:fetch" => {
@@ -1050,6 +1080,16 @@ async fn e2ee_controller_local_pairing_grace_upgrade_revocation_and_reset() {
             ..
         }
     ));
+    controller
+        .verify_machine_registration(ws_id, machine_id)
+        .await
+        .unwrap();
+    assert!(
+        controller
+            .verify_machine_registration(ws_id, "other-host")
+            .await
+            .is_err()
+    );
     let retained = read_retained_binding(tmp.path(), account_id, ws_id)
         .unwrap()
         .expect("binding.json persisted");
@@ -1090,7 +1130,6 @@ async fn e2ee_controller_local_pairing_grace_upgrade_revocation_and_reset() {
             sealing_held: false,
         }
     );
-    assert!(controller.allows_remote_writes(ws_id).unwrap());
 
     // Advance deterministic clock past 15-minute write grace (NO sleep!).
     clock.advance_ms(EPOCH_WRITE_GRACE_MS + 1);
@@ -1103,7 +1142,6 @@ async fn e2ee_controller_local_pairing_grace_upgrade_revocation_and_reset() {
             sealing_held: true,
         }
     );
-    assert!(!controller.allows_remote_writes(ws_id).unwrap());
     assert!(controller.allows_remote_pulls(ws_id).unwrap());
     assert!(bridge.applied.lock()[ws_id].last().unwrap().sealing_held);
 
@@ -1131,6 +1169,12 @@ async fn e2ee_controller_local_pairing_grace_upgrade_revocation_and_reset() {
         E2eeWorkspaceMountState::LocalDataIncompatible { .. }
     ));
     assert!(!controller.allows_remote_pulls(ws_id).unwrap());
+    assert!(
+        controller
+            .verify_machine_registration(ws_id, machine_id)
+            .await
+            .is_err()
+    );
 
     let reset_id = "11111111-2222-4333-8444-555566667777";
     let reset_res = controller
@@ -1301,6 +1345,305 @@ async fn e2ee_controller_local_pairing_grace_upgrade_revocation_and_reset() {
         ctrl_rev.mount_state(ws_revoke),
         E2eeWorkspaceMountState::Removed
     );
+}
+
+/// A paired machine whose ledger reads can be made to fail.
+struct LedgerReadFixture {
+    tmp: tempfile::TempDir,
+    clock: Arc<VirtualClock>,
+    cloud: Arc<Mutex<MockCloudState>>,
+    origin: String,
+    owner: OwnerGroupFixture,
+    controller: Arc<E2eeMachineLifecycleController>,
+}
+
+const LEDGER_READ_WS: &str = "ws_e2ee_reads";
+
+impl LedgerReadFixture {
+    async fn new() -> Self {
+        let account_id = "acc-e2ee-reads";
+        let machine_id = "machine-e2ee-reads";
+        let tmp = tempfile::tempdir().unwrap();
+        let clock = Arc::new(VirtualClock::new(1_700_000_000_000));
+        let mut owner = new_owner_group(account_id);
+        let cloud = Arc::new(Mutex::new(MockCloudState {
+            expected_auth_token: "clerk-tok-1".to_string(),
+            workspace_id: LEDGER_READ_WS.to_string(),
+            account_id: account_id.to_string(),
+            genesis_hash: to_lower_hex(&owner.genesis_hash),
+            ..Default::default()
+        }));
+        owner.sync_into_cloud(&mut cloud.lock());
+        let (origin, _srv) = spawn_mock_cloud(Arc::clone(&cloud)).await;
+        let controller = Self::start_controller(&tmp, &clock, &origin);
+        let psid = [0x44u8; 16];
+        let prepared = controller
+            .handle_local_pairing(prepare_request_json(
+                machine_id,
+                account_id,
+                LEDGER_READ_WS,
+                &owner,
+                psid,
+            ))
+            .await
+            .unwrap();
+        let prepared: LocalE2eePrepareResponseV2 = serde_json::from_value(prepared).unwrap();
+        {
+            let mut cloud = cloud.lock();
+            owner.admit_prepared_machine(&prepared, &mut cloud);
+            owner.sync_into_cloud(&mut cloud);
+            cloud
+                .mailboxes
+                .push(owner.mail_epoch_to_machine(0, &prepared));
+        }
+        controller
+            .handle_local_pairing(activate_request_json(
+                machine_id,
+                account_id,
+                LEDGER_READ_WS,
+                &owner,
+                psid,
+                prepared.device_id,
+            ))
+            .await
+            .unwrap();
+        controller
+            .sync_workspace_e2ee(LEDGER_READ_WS)
+            .await
+            .unwrap();
+        Self {
+            tmp,
+            clock,
+            cloud,
+            origin,
+            owner,
+            controller,
+        }
+    }
+
+    fn start_controller(
+        tmp: &tempfile::TempDir,
+        clock: &Arc<VirtualClock>,
+        origin: &str,
+    ) -> Arc<E2eeMachineLifecycleController> {
+        let mut cfg = E2eeMachineControllerConfig::new(
+            build_test_profile(origin),
+            tmp.path().to_path_buf(),
+            "machine-e2ee-reads",
+            Arc::clone(clock) as Arc<dyn ClockPort>,
+        );
+        cfg.custody_mode = ControllerCustodyMode::DeterministicDev;
+        cfg.auth_token = Some("clerk-tok-1".to_string());
+        Arc::new(E2eeMachineLifecycleController::new(cfg).unwrap())
+    }
+
+    fn finished_reads(&self) -> u64 {
+        self.controller
+            .ledger_authority()
+            .finished_reads(&WorkspaceId(LEDGER_READ_WS.into()), self.owner.genesis_hash)
+    }
+
+    fn basis(&self) -> Option<AuthorityBasis> {
+        self.controller
+            .ledger_authority()
+            .basis_after_read(&WorkspaceId(LEDGER_READ_WS.into()), self.owner.genesis_hash)
+    }
+
+    /// Reads the latest ledger. `Some(true)` means work goes on under the old ledger.
+    async fn read(&self) -> Option<bool> {
+        self.controller.read_latest_ledger(LEDGER_READ_WS).await;
+        self.basis().map(|basis| basis.is_relaxed())
+    }
+
+    fn fail_history(&self, status: StatusCode, body: Value) {
+        self.cloud.lock().history_failure = Some((status, body));
+    }
+
+    fn outage(&self) {
+        self.fail_history(StatusCode::SERVICE_UNAVAILABLE, json!("upstream down"));
+    }
+}
+
+#[tokio::test]
+async fn e2ee_controller_tells_an_unanswered_ledger_read_from_a_refused_one() {
+    let mut fx = LedgerReadFixture::new().await;
+    assert_eq!(fx.read().await, Some(false), "the ledger was read in full");
+
+    fx.outage();
+    assert_eq!(fx.read().await, Some(true));
+    let ws = WorkspaceId(LEDGER_READ_WS.into());
+    let unconfirmed = |fx: &LedgerReadFixture| {
+        fx.controller.doctor_summary()["workspaces"][0]["accessUnconfirmed"] == true
+    };
+    assert!(!unconfirmed(&fx), "nobody has used the window yet");
+    let owner_grant = fx.controller.ledger_authority().admit(
+        &ws,
+        fx.owner.genesis_hash,
+        &fx.owner.owner_device_id,
+        fx.basis().unwrap(),
+        true,
+        AuthorityAccess::Execute,
+    );
+    assert!(owner_grant.is_some() && unconfirmed(&fx));
+
+    // The regular sync cycle confirms access too, and picks up new records.
+    fx.cloud.lock().history_failure = None;
+    fx.owner.rotate_epoch(1);
+    fx.owner.sync_into_cloud(&mut fx.cloud.lock());
+    fx.controller
+        .sync_workspace_e2ee(LEDGER_READ_WS)
+        .await
+        .unwrap();
+    assert_eq!(fx.basis().map(|basis| basis.is_relaxed()), Some(false));
+    assert!(!unconfirmed(&fx));
+
+    let refusal = json!({ "status": "error", "errorMessage": "no", "errorData": { "code": "e2ee_unauthorized" } });
+    fx.fail_history(StatusCode::OK, refusal);
+    assert_eq!(fx.read().await, None);
+    fx.outage();
+    assert_eq!(fx.read().await, None, "an outage cannot follow a refusal");
+}
+
+#[tokio::test]
+async fn e2ee_controller_does_not_confirm_a_ledger_that_moved_back_or_forked() {
+    for head_only in [false, true] {
+        let fx = LedgerReadFixture::new().await;
+        assert_eq!(fx.read().await, Some(false));
+        {
+            let mut cloud = fx.cloud.lock();
+            cloud.record_hashes.pop();
+            if head_only {
+                cloud.record_hashes.push("ab".repeat(32));
+            } else {
+                cloud.records.pop();
+            }
+        }
+        assert_eq!(fx.read().await, None, "head_only={head_only}");
+    }
+}
+
+#[tokio::test]
+async fn e2ee_controller_restarts_a_ledger_read_that_new_records_interrupt() {
+    let mut fx = LedgerReadFixture::new().await;
+    let known = fx.owner.records.len();
+    for epoch in 1..=20 {
+        fx.owner.rotate_epoch(epoch);
+    }
+    let appended = |fx: &LedgerReadFixture, range: std::ops::Range<usize>| {
+        range
+            .map(|i| {
+                (
+                    fx.owner.records[i].clone(),
+                    to_lower_hex(&fx.owner.record_hashes[i]),
+                )
+            })
+            .collect::<VecDeque<_>>()
+    };
+    let start = |fx: &LedgerReadFixture, visible: usize, end: usize| {
+        let later = appended(fx, visible..end);
+        let mut cloud = fx.cloud.lock();
+        fx.owner.sync_into_cloud(&mut cloud);
+        cloud.records.truncate(visible);
+        cloud.record_hashes.truncate(visible);
+        cloud.history_page_records = Some(1);
+        cloud.appended_between_pages = later;
+    };
+
+    // It grows at every page of every attempt: the read fails, but says nothing about access.
+    start(&fx, known + 2, known + 20);
+    assert_eq!(fx.read().await, None);
+    fx.outage();
+    assert_eq!(fx.read().await, Some(true), "the window did not end");
+
+    // It grows once: the second attempt reads it in full.
+    fx.cloud.lock().history_failure = None;
+    start(&fx, known + 2, known + 3);
+    assert_eq!(fx.read().await, Some(false));
+}
+
+#[tokio::test]
+async fn e2ee_controller_joins_concurrent_ledger_reads_and_forgets_them_on_restart() {
+    let fx = LedgerReadFixture::new().await;
+    let before = fx.finished_reads();
+    tokio::join!(
+        fx.controller.read_latest_ledger(LEDGER_READ_WS),
+        fx.controller.read_latest_ledger(LEDGER_READ_WS),
+    );
+    assert_eq!(fx.finished_reads(), before + 1);
+
+    fx.outage();
+    let restarted = LedgerReadFixture {
+        controller: LedgerReadFixture::start_controller(&fx.tmp, &fx.clock, &fx.origin),
+        ..fx
+    };
+    restarted
+        .controller
+        .restore_persisted_workspaces()
+        .await
+        .unwrap();
+    assert!(
+        restarted
+            .controller
+            .verified_ledger_snapshot_sync(LEDGER_READ_WS)
+            .unwrap()
+            .is_some(),
+        "the verified ledger is still on disk"
+    );
+    assert_eq!(restarted.read().await, None);
+    restarted.cloud.lock().history_failure = None;
+    assert_eq!(restarted.read().await, Some(false));
+}
+
+/// A daemon that restarts with a halt an older version recorded stays halted, without treating its
+/// data as damaged, until it reads the ledger; then the workspace works again.
+#[tokio::test]
+async fn e2ee_controller_leaves_an_older_versions_upgrade_halt_after_a_restart() {
+    let mut fx = LedgerReadFixture::new().await;
+    fx.owner.rotate_epoch(1);
+    fx.owner.sync_into_cloud(&mut fx.cloud.lock());
+    let position = fx.owner.records.len() - 1;
+    let state_file = find_file(fx.tmp.path(), "runtime-state.json").expect("runtime state");
+    let mut state: Value = serde_json::from_slice(&std::fs::read(&state_file).unwrap()).unwrap();
+    state["upgradeRequired"] = json!(true);
+    state["safetyFlags"]["upgradeHalts"] = json!([{
+        "position": position,
+        "headHex": to_lower_hex(&fx.owner.record_hashes[position]),
+        "requiredVersion": null,
+        "requiredCapabilities": [99],
+        "detail": "written by an older version",
+    }]);
+    std::fs::write(&state_file, serde_json::to_vec(&state).unwrap()).unwrap();
+
+    let restarted = LedgerReadFixture::start_controller(&fx.tmp, &fx.clock, &fx.origin);
+    restarted.restore_persisted_workspaces().await.unwrap();
+    assert!(
+        matches!(
+            restarted.mount_state(LEDGER_READ_WS),
+            E2eeWorkspaceMountState::UpgradeRequired { .. }
+        ),
+        "{:?}",
+        restarted.mount_state(LEDGER_READ_WS)
+    );
+    assert!(!restarted.allows_remote_pulls(LEDGER_READ_WS).unwrap());
+
+    assert!(restarted.mount_state(LEDGER_READ_WS).wants_periodic_sync());
+    restarted.sync_workspace_e2ee(LEDGER_READ_WS).await.unwrap();
+    assert!(
+        restarted.allows_remote_pulls(LEDGER_READ_WS).unwrap(),
+        "{:?}",
+        restarted.mount_state(LEDGER_READ_WS)
+    );
+}
+
+fn find_file(dir: &std::path::Path, name: &str) -> Option<std::path::PathBuf> {
+    std::fs::read_dir(dir).ok()?.flatten().find_map(|entry| {
+        let path = entry.path();
+        if path.is_dir() {
+            find_file(&path, name)
+        } else {
+            (entry.file_name() == name).then_some(path)
+        }
+    })
 }
 
 #[tokio::test]
@@ -1490,121 +1833,130 @@ impl E2eeRpcRequestHandler for EchoCiphertextRpcHandler {
     }
 }
 
-type RoostIndexMap = BTreeMap<(String, String, Vec<u8>), Vec<u8>>;
+// A paired machine should fetch one encrypted branch across rooms and sessions,
+// continue offline and stop using a published history key after a verified cut.
+async fn check_private_rooms(
+    controller: &E2eeMachineLifecycleController,
+    owner: &OwnerGroupFixture,
+    cloud: &Mutex<MockCloudState>,
+    ws: &str,
+) {
+    use lody_core::e2ee::private_session::{
+        FrameScope, MachineBranch, PairScope, Personal, Policy,
+    };
+    use lody_ports::{PrivateFrame, PrivateRoomKeys};
+    use loro_e2ee_core::content::ContentPurpose;
+    let snapshot = controller
+        .verified_ledger_snapshot_sync(ws)
+        .unwrap()
+        .unwrap();
+    let view = snapshot.ledger_view.unwrap();
+    let machine = snapshot.device_id.unwrap();
+    let author = Personal {
+        view: &view,
+        device: &owner.owner_device_id,
+        signature: &owner.owner_secrets.signature_seed,
+        encryption: &owner.owner_secrets.encryption_seed,
+    };
+    let scope = PairScope {
+        genesis: owner.genesis_hash,
+        member: owner.membership_id,
+        machine,
+        version: [9; 16],
+    };
+    let branch = MachineBranch::derive_for_owner(scope, &[7; 32]).unwrap();
+    let id = scope.new_session().unwrap();
+    let workspace = WorkspaceId(ws.to_owned());
+    let (history, control) = (format!("roost:{ws}:sh:{id}"), format!("doc:{ws}:s:{id}"));
+    let epoch_key = [0x5a; 32];
+    let frame = |resource| PrivateFrame {
+        workspace_id: &workspace,
+        session_id: &id,
+        resource,
+        snapshot: false,
+        genesis: &owner.genesis_hash,
+        epoch: 0,
+        epoch_key: &epoch_key,
+    };
+    let seal = |resource| controller.seal(&frame(resource), b"private");
+    let open = |resource, author: &[u8; 32], sealed: &[u8]| {
+        controller.open(&frame(resource), author, sealed)
+    };
+    assert!(seal(&history).is_err());
 
-struct MockRoostSyncPort {
-    local_frames: Mutex<Vec<Vec<u8>>>,
-    imported_frames: Mutex<Vec<Vec<u8>>>,
-    indexes: Mutex<RoostIndexMap>,
-    fail_plaintext_check: AtomicBool,
-}
-
-impl DataPlaneSyncPort for MockRoostSyncPort {
-    fn roost_is_plaintext_sync_allowed(&self, _ws: &WorkspaceId) -> PortResult<bool> {
-        Ok(!self.fail_plaintext_check.load(Ordering::SeqCst))
-    }
-
-    fn export_room_delta(
-        &self,
-        _ws: &WorkspaceId,
-        _room: &DataPlaneRoom,
-        _have_version: Option<&str>,
-    ) -> PortResult<DataPlaneSyncResult> {
-        Ok(DataPlaneSyncResult {
-            server_version: None,
-            payload: None,
-        })
-    }
-
-    fn import_room_delta(
-        &self,
-        _ws: &WorkspaceId,
-        _room: &DataPlaneRoom,
-        _payload: DataPlaneDelta,
-    ) -> PortResult<Option<String>> {
-        Ok(None)
-    }
-
-    fn roost_export_local_frames(
-        &self,
-        _ws: &WorkspaceId,
-        _sid: &str,
-        after_cursor: u64,
-        _max_bytes: usize,
-    ) -> PortResult<RoostExportFramesBatch> {
-        let local = self.local_frames.lock();
-        let idx = after_cursor as usize;
-        if idx >= local.len() {
-            return Ok(RoostExportFramesBatch {
-                frames: Vec::new(),
-                next_cursor: after_cursor,
-                has_more: false,
-            });
+    // One fetch serves every session of the pair, also while the server has nothing more to give.
+    cloud.lock().private_branch = json!({
+        "version": hex::encode(scope.version),
+        "delivery": {
+            "sender": hex::encode(author.device),
+            "frameHex": hex::encode(author.send_machine(&branch).unwrap())
         }
-        Ok(RoostExportFramesBatch {
-            frames: local[idx..].to_vec(),
-            next_cursor: local.len() as u64,
-            has_more: false,
-        })
-    }
+    });
+    controller.load(&workspace, &id).await.unwrap();
+    cloud.lock().private_branch = Value::Null;
+    let sibling = scope.new_session().unwrap();
+    controller.load(&workspace, &sibling).await.unwrap();
+    assert_eq!(cloud.lock().private_reads, 1);
 
-    fn roost_import_remote_frames(
-        &self,
-        _ws: &WorkspaceId,
-        _sid: &str,
-        frames: &[Vec<u8>],
-    ) -> PortResult<RoostImportFramesOutcome> {
-        let mut guard = self.imported_frames.lock();
-        guard.extend(frames.iter().cloned());
-        Ok(RoostImportFramesOutcome {
-            changed: !frames.is_empty(),
-            remote_changes_applied: !frames.is_empty(),
-            has_pending_dependencies: false,
-            latest_cursor: guard.len() as u64,
-        })
-    }
+    let in_control = seal(&control).unwrap();
+    assert_eq!(open(&control, &machine, &in_control).unwrap(), b"private");
+    assert!(open(&history, &machine, &in_control).is_err());
 
-    fn roost_read_sync_index(
-        &self,
-        _ws: &WorkspaceId,
-        sid: &str,
-        table: &str,
-        key: &[u8],
-    ) -> PortResult<Option<Vec<u8>>> {
-        Ok(self
-            .indexes
-            .lock()
-            .get(&(sid.to_string(), table.to_string(), key.to_vec()))
-            .cloned())
-    }
+    let policy = |previous: Option<&Policy>, readers| {
+        Policy::prepare(
+            &view,
+            &id,
+            previous,
+            readers,
+            author.device,
+            author.signature,
+        )
+        .unwrap()
+    };
+    let published = policy(None, vec!["workspace".into()]);
+    let revoked = policy(Some(&published), vec![]);
+    let publish = |p: &Policy| {
+        let mut g = cloud.lock();
+        g.private_head = json!({"session":id,"request":p.request});
+        g.private_policy = json!(p);
+    };
+    let history_scope = FrameScope {
+        genesis: &owner.genesis_hash,
+        epoch: 0,
+        resource: &history,
+        purpose: ContentPurpose::RoostUpdate,
+    };
+    let shared = branch.history(&id, Some(&published)).unwrap();
+    let current = branch.history(&id, Some(&revoked)).unwrap();
 
-    fn roost_cas_sync_index(
-        &self,
-        _ws: &WorkspaceId,
-        sid: &str,
-        table: &str,
-        key: &[u8],
-        expected: Option<&[u8]>,
-        new_value: &[u8],
-    ) -> PortResult<bool> {
-        let mut guard = self.indexes.lock();
-        let k = (sid.to_string(), table.to_string(), key.to_vec());
-        if guard.get(&k).map(Vec::as_slice) != expected {
-            return Ok(false);
-        }
-        guard.insert(k, new_value.to_vec());
-        Ok(true)
-    }
-}
+    publish(&published);
+    controller.load(&workspace, &id).await.unwrap();
+    let before = seal(&history).unwrap();
+    let read = shared.open(history_scope, &epoch_key, &before).unwrap();
+    assert_eq!(&*read, b"private");
 
-struct NoopPushSink;
-impl DataPlanePushSink for NoopPushSink {
-    fn notify_room_updated(&self, _ws: &str, _room: DataPlaneRoom) {}
-    fn push_session_presence(&self, _ws: &str, _sid: &str, _presence: Option<Value>) {}
+    // Once sharing ends, an old policy the server repeats does not bring it back.
+    for served in [&revoked, &published] {
+        publish(served);
+        controller.load(&workspace, &id).await.unwrap();
+    }
+    let after = seal(&history).unwrap();
+    assert!(shared.open(history_scope, &epoch_key, &after).is_err());
+    let read = current.open(history_scope, &epoch_key, &after).unwrap();
+    assert_eq!(&*read, b"private");
+    assert_eq!(open(&history, &machine, &before).unwrap(), b"private");
+
+    let from_owner = current.seal(history_scope, &epoch_key, b"private").unwrap();
+    assert_eq!(
+        open(&history, author.device, &from_owner).unwrap(),
+        b"private"
+    );
+    assert!(open(&history, &[0xee; 32], &from_owner).is_err());
+    assert_eq!(cloud.lock().private_reads, 1);
 }
 
 #[tokio::test]
-async fn e2ee_streams_rpc_and_roost_strictly_route_lody_ec_and_halt_on_upgrade() {
+async fn e2ee_rpc_stays_in_the_encrypted_bucket_and_halts_on_upgrade() {
     let tmp = tempfile::tempdir().unwrap();
     let account_id = "acc-streams-1";
     let ws_id = "ws_streams_1";
@@ -1674,8 +2026,9 @@ async fn e2ee_streams_rpc_and_roost_strictly_route_lody_ec_and_halt_on_upgrade()
     );
     assert!(controller.allows_remote_pulls(ws_id).unwrap());
 
+    check_private_rooms(&controller, &owner, &cloud, ws_id).await;
+
     // 1. E2eeStreamsRpcTransport on lody-ec (LongPoll + authenticated server timestamp + ciphertext reply).
-    let req_stream_id = e2ee_rpc_req_stream_id(ws_id, machine_id).unwrap();
     let requester_dev_hex = "c".repeat(64);
     let res_stream_id = e2ee_rpc_res_stream_id(ws_id, &requester_dev_hex).unwrap();
     let req_url = e2ee_rpc_req_stream_url(&origin, ws_id, machine_id).unwrap();
@@ -1785,116 +2138,7 @@ async fn e2ee_streams_rpc_and_roost_strictly_route_lody_ec_and_halt_on_upgrade()
         Some(1_700_000_123_456)
     );
 
-    // 3. RoostTransportCoordinator routes :sh: strictly via lody-ec using e2eeContent:contentStreamsToken.
-    let sync_port = Arc::new(MockRoostSyncPort {
-        local_frames: Mutex::new(vec![b"sealed-roost-frame-1".to_vec()]),
-        imported_frames: Mutex::new(Vec::new()),
-        indexes: Mutex::new(BTreeMap::new()),
-        fail_plaintext_check: AtomicBool::new(true), // even though plaintext disabled, lody-ec succeeds!
-    });
-    let streams_client = StreamsHttpClient::new(&profile.network).unwrap();
-    let convex_cfg = lody_backend::cloud_config::CloudSessionConfig {
-        api_base_url: origin.clone(),
-        convex_base_url: origin.clone(),
-        auth_base_url: origin.clone(),
-        ws_enabled: false,
-        network: profile.network.clone(),
-        credentials: lody_backend::cloud_config::CloudCredentials {
-            token: "clerk-tok-streams".to_string(),
-            user_id: Some(account_id.to_string()),
-            machine_id: Some(machine_id.to_string()),
-            machine_name: None,
-        },
-    };
-    let convex_client = Arc::new(ConvexAsyncClient::new(convex_cfg).unwrap());
-    let roost = Arc::new(
-        RoostTransportCoordinator::new(
-            Arc::clone(&sync_port) as Arc<dyn DataPlaneSyncPort>,
-            Arc::clone(&clock) as Arc<dyn ClockPort>,
-            Arc::new(|_, _| {}),
-            Arc::new(NoopPushSink),
-            streams_client,
-            &profile.network,
-            convex_client,
-            machine_id.to_string(),
-        )
-        .unwrap(),
-    );
-    roost.set_e2ee_provider(Some(
-        Arc::clone(&controller) as Arc<dyn E2eeWorkspaceAccessProvider>
-    ));
-
-    let e2ee_tok = controller
-        .fetch_e2ee_content_streams_token(ws_id)
-        .await
-        .unwrap();
-    assert_eq!(e2ee_tok.token, "ec-tok-streams");
-    let root_cancel = CancellationToken::new();
-    let link = WorkspaceCloudLink::new(
-        ws_id,
-        lody_backend::TokenSnapshot {
-            token: SecretString::new(e2ee_tok.token),
-            gateway_base_url: e2ee_tok.gateway_base_url,
-            generation: 1,
-            exp_ms: 1_700_000_300_000,
-        },
-        Arc::clone(&clock) as Arc<dyn ClockPort>,
-        &root_cancel,
-    );
-    let sid = "sess-ec-1";
-    let expected_sh_url =
-        roost_history_stream_url_in_bucket(&origin, LORO_STREAMS_E2EE_BUCKET_ID, ws_id, sid)
-            .unwrap();
-    assert!(expected_sh_url.contains("/ds/lody-ec/"));
-    roost
-        .push_session_now(ws_id, sid, Some(Arc::clone(&link)))
-        .await;
-    roost.request_session_sync(
-        Arc::clone(&link),
-        &origin,
-        sid.to_string(),
-        RoostSessionDemand::OwnerPending(false),
-    );
-    let rt_handle = tokio::runtime::Handle::current();
-    let roost_for_read = Arc::clone(&roost);
-    let link_for_read = Arc::clone(&link);
-    let origin_for_read = origin.clone();
-    tokio::task::spawn_blocking(move || {
-        roost_for_read.sync_session_for_read_blocking(
-            &rt_handle,
-            lody_backend::roost_transport::RoostReadSyncTarget {
-                workspace_id: ws_id,
-                session_id: sid,
-                link: link_for_read,
-                gateway_base_url: &origin_for_read,
-            },
-            2_000,
-            0,
-        )
-    })
-    .await
-    .unwrap()
-    .unwrap();
-    assert_eq!(
-        sync_port.imported_frames.lock().as_slice(),
-        &[b"sealed-roost-frame-1".to_vec()]
-    );
-    {
-        let g = cloud.lock();
-        assert!(!g.stream_requests.iter().any(|(_, b, _)| b == "lody"));
-        assert!(
-            g.stream_requests
-                .iter()
-                .any(|(_, b, s)| b == "lody-ec" && s == &format!("{ws_id}:sh:{sid}"))
-        );
-        assert!(
-            g.stream_requests
-                .iter()
-                .any(|(_, b, s)| b == "lody-ec" && s == &req_stream_id)
-        );
-    }
-
-    // 4. UpgradeRequired halts both Roost and E2eeStreamsRpcTransport pulls immediately without hitting gateway!
+    // 3. UpgradeRequired halts RPC pulls without hitting the gateway.
     owner.sign_op(Operation::DeclareCapabilities {
         capabilities: vec![99],
     });
@@ -1916,31 +2160,9 @@ async fn e2ee_streams_rpc_and_roost_strictly_route_lody_ec_and_halt_on_upgrade()
         .unwrap_err();
     assert_eq!(rpc_err.kind, PortErrorKind::CapabilityUnavailable);
 
-    let rt_handle2 = tokio::runtime::Handle::current();
-    let roost2 = Arc::clone(&roost);
-    let link2 = Arc::clone(&link);
-    let origin2 = origin.clone();
-    let roost_err = tokio::task::spawn_blocking(move || {
-        roost2.sync_session_for_read_blocking(
-            &rt_handle2,
-            lody_backend::roost_transport::RoostReadSyncTarget {
-                workspace_id: ws_id,
-                session_id: sid,
-                link: link2,
-                gateway_base_url: &origin2,
-            },
-            500,
-            0,
-        )
-    })
-    .await
-    .unwrap()
-    .unwrap_err();
-    assert_eq!(roost_err.kind, PortErrorKind::CapabilityUnavailable);
     assert_eq!(
         cloud.lock().stream_requests.len(),
         reqs_before,
         "halted workspace must not issue any remote stream requests"
     );
-    root_cancel.cancel();
 }

@@ -1,0 +1,8 @@
+{
+  "title": "Справочник CLI",
+  "pages": [
+    "cli",
+    "cli-sessions",
+    "cli-automation"
+  ]
+}

@@ -1,6 +1,9 @@
 import { getContextWindowUsageData } from '../../../packages/components/src/lib/session-usage';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import crypto from 'crypto';
+import fs from 'fs';
+import os from 'os';
+import path from 'path';
 import { RequestError } from '@agentclientprotocol/sdk';
 import * as v1 from '@agentclientprotocol/sdk/unstable';
 import * as v2 from '@agentclientprotocol/sdk/experimental/v2/unstable';
@@ -22,6 +25,15 @@ import type { CloudUsagePort } from '@lody/platform';
 import { LODY_EXTENSION_METHODS, type SessionUsageUpdate } from 'acp-extension-core';
 import type { TurnOutcomeFact } from '@lody/shared/notifications';
 import { MessageHandler } from '../src/lib/message-handler';
+import { captureCli } from '../src/lib/analytics/posthog';
+
+vi.mock('../src/lib/analytics/posthog', async (importOriginal) => {
+  const actual = await importOriginal<typeof import('../src/lib/analytics/posthog')>();
+  return {
+    ...actual,
+    captureCli: vi.fn(actual.captureCli),
+  };
+});
 import { UsageTrackingService } from '../src/lib/usage/usage-tracking-service';
 import { SessionDocument } from '../src/lib/loro/doc';
 import type { LoroDocumentManager } from '../src/lib/loro/doc';
@@ -85,7 +97,8 @@ const jsonResponse = (body: unknown, status = 200): Response =>
 
 // Repo setup/teardown crosses native async work, so run it on real timers.
 // Restoring real timers cannot settle yields already queued on a fake clock:
-// persistence can await setTimeout(0). Tests without batch-window assertions
+// persistence awaits setTimeout(0) once a drain exceeds 5ms, so on a slow
+// machine a fake clock hangs it. Tests without batch-window assertions
 // should keep real timers for the whole repo lifetime.
 const destroyRepoOnRealTimers = async (repo: LoroRepo) => {
   if (vi.isFakeTimers()) {
@@ -101,6 +114,8 @@ const createHandlerHarness = async (
     workspaceId?: WorkspaceId;
     usage?: CloudUsagePort | null;
     isTransportConnected?: () => boolean;
+    /** A local-only workspace: no cloud attachment uploads. */
+    localOnly?: boolean;
   }
 ) => {
   const logger = createSilentLogger();
@@ -172,7 +187,9 @@ const createHandlerHarness = async (
       machineName: 'machine',
       cliVersion: '0.0.0',
       cloudPort: createTestCloudPort({
-        attachmentUpload: { serverBaseUrl: 'https://uploads.example.test' },
+        ...(options?.localOnly
+          ? {}
+          : { attachmentUpload: { serverBaseUrl: 'https://uploads.example.test' } }),
         ...(options?.usage !== undefined ? { usage: options.usage } : {}),
       }),
     }
@@ -1133,6 +1150,7 @@ describe('MessageHandler ACP batching', () => {
   it.each(['turn-2', undefined] as const)(
     'does not route intermediate setup updates into the previous finalized turn snapshot (basedOnUserTurnId=%s)',
     async (basedOnUserTurnId) => {
+      vi.useRealTimers();
       const h = await createRecoveryHarness();
       try {
         wireIntermediateConfigSwitch(h);
@@ -1873,6 +1891,228 @@ describe('MessageHandler ACP batching', () => {
     }
   });
 
+  describe('images a tool returns', () => {
+    const screenshot =
+      'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+jRZkAAAAASUVORK5CYII=';
+    const toolImage = () => ({
+      type: 'content' as const,
+      content: { type: 'image' as const, mimeType: 'image/png', data: screenshot },
+    });
+
+    const runToolWithImages = async (
+      options: { localOnly?: boolean; upload?: () => Promise<typeof syntheticGeneratedImage> } = {}
+    ) => {
+      const sessionId = 'tool-images' as SessionId;
+      const { repo, docs, handler } = await createHandlerHarness([sessionId], undefined, {
+        localOnly: options.localOnly,
+      });
+      const doc = docs.get(sessionId);
+      if (!doc) throw new Error('Missing synthetic doc');
+      const host = handler as unknown as {
+        beginConversationTurn(id: SessionId): string;
+        enqueueACPUpdate(id: SessionId, update: AcpSessionNotification): void;
+        flushACPUpdatesNow(id: SessionId): Promise<void>;
+        uploadSessionImageFile: () => Promise<typeof syntheticGeneratedImage>;
+      };
+      const upload = vi
+        .spyOn(host, 'uploadSessionImageFile')
+        .mockImplementation(options.upload ?? (async () => syntheticGeneratedImage));
+      try {
+        host.beginConversationTurn(sessionId);
+        host.enqueueACPUpdate(sessionId, {
+          sessionId,
+          update: {
+            sessionUpdate: 'tool_call',
+            toolCallId: 'browser-screenshot',
+            title: 'Take screenshot',
+            kind: 'other',
+            status: 'in_progress',
+            content: [toolImage()],
+          },
+        });
+        // Agents resend the whole tool content on completion.
+        host.enqueueACPUpdate(sessionId, {
+          sessionId,
+          update: {
+            sessionUpdate: 'tool_call_update',
+            toolCallId: 'browser-screenshot',
+            status: 'completed',
+            content: [
+              toolImage(),
+              { type: 'content', content: { type: 'text', text: 'Captured the page' } },
+              {
+                type: 'content',
+                content: { type: 'image', mimeType: 'image/svg+xml', data: 'PHN2Zy8+' },
+              },
+            ],
+          },
+        });
+        await host.flushACPUpdatesNow(sessionId);
+        const items = readItems((await doc.sessionData.history.readAll())[0]);
+        return {
+          items,
+          uploads: upload.mock.calls.length,
+          json: JSON.stringify(await doc.sessionData.history.readAll()),
+        };
+      } finally {
+        await destroyRepoOnRealTimers(repo);
+      }
+    };
+
+    it('uploads a tool image once in a cloud workspace and shows it in the conversation', async () => {
+      const { items, uploads, json } = await runToolWithImages();
+      const { downloadUrl: _downloadUrl, ...saved } = syntheticGeneratedImage;
+      expect(items).toMatchObject([
+        {
+          type: 'tool_call',
+          toolCallId: 'browser-screenshot',
+          status: 'completed',
+          content: [
+            {
+              type: 'content',
+              content: { type: 'image', data: '', _meta: { lody: { sessionImage: saved } } },
+            },
+            { type: 'content', content: { type: 'text', text: 'Captured the page' } },
+            // Session images do not accept SVG, so it is shown as not saved.
+            {
+              type: 'content',
+              content: { type: 'image', data: '', _meta: { lody: { imageOmitted: true } } },
+            },
+          ],
+        },
+      ]);
+      expect(uploads).toBe(1);
+      expect(json).not.toContain(screenshot);
+    });
+
+    it('saves images from a subagent tool the same way', async () => {
+      const sessionId = 'child-tool-images' as SessionId;
+      const { repo, docs, handler } = await createHandlerHarness([sessionId]);
+      const doc = docs.get(sessionId);
+      if (!doc) throw new Error('Missing synthetic doc');
+      const host = handler as unknown as {
+        beginConversationTurn(id: SessionId): string;
+        enqueueACPUpdate(id: SessionId, update: AcpSessionNotification): void;
+        flushACPUpdatesNow(id: SessionId): Promise<void>;
+        uploadSessionImageFile: () => Promise<typeof syntheticGeneratedImage>;
+      };
+      vi.spyOn(host, 'uploadSessionImageFile').mockResolvedValue(syntheticGeneratedImage);
+      try {
+        host.beginConversationTurn(sessionId);
+        host.enqueueACPUpdate(sessionId, {
+          sessionId,
+          update: {
+            sessionUpdate: 'subagent_event',
+            event: {
+              version: 1,
+              sessionId,
+              runId: 'child',
+              type: 'snapshot',
+              snapshot: {
+                state: 'running',
+                support: {
+                  stream: ['tool'],
+                  progress: false,
+                  outputRead: 'live_tail',
+                  cancel: false,
+                },
+              },
+            },
+          },
+        } as AcpSessionNotification);
+        host.enqueueACPUpdate(sessionId, {
+          sessionId,
+          update: {
+            sessionUpdate: 'subagent_event',
+            event: {
+              version: 1,
+              sessionId,
+              runId: 'child',
+              type: 'output',
+              update: {
+                sessionUpdate: 'tool_call',
+                toolCallId: 'child-screenshot',
+                title: 'Take screenshot',
+                kind: 'other',
+                status: 'completed',
+                content: [toolImage()],
+              },
+            },
+          },
+        } as AcpSessionNotification);
+        await host.flushACPUpdatesNow(sessionId);
+        const history = await doc.sessionData.history.readAll();
+        const task = history.flatMap(readItems).find((item) => item.type === 'subagent_task') as
+          | { run?: { items: unknown[] } }
+          | undefined;
+        expect(task?.run?.items).toMatchObject([
+          {
+            toolCallId: 'child-screenshot',
+            content: [
+              {
+                type: 'content',
+                content: {
+                  type: 'image',
+                  _meta: { lody: { sessionImage: { imageId: 'generated-image' } } },
+                },
+              },
+            ],
+          },
+        ]);
+        expect(JSON.stringify(history)).not.toContain(screenshot);
+      } finally {
+        await destroyRepoOnRealTimers(repo);
+      }
+    });
+
+    it('marks a tool image whose upload failed instead of dropping it', async () => {
+      const { items, json } = await runToolWithImages({
+        upload: async () => {
+          throw new Error('Synthetic upload refused');
+        },
+      });
+      const content = (items[0] as { content: unknown[] }).content;
+      expect(content[0]).toEqual({
+        type: 'content',
+        content: {
+          type: 'image',
+          data: '',
+          mimeType: 'image/png',
+          _meta: { lody: { imageOmitted: true } },
+        },
+      });
+      expect(json).not.toContain(screenshot);
+    });
+
+    it('keeps a tool image on this machine in a local-only workspace', async () => {
+      const dataDir = await fs.promises.mkdtemp(path.join(os.tmpdir(), 'lody-tool-images-'));
+      const previous = process.env.LODY_DATA_DIR;
+      process.env.LODY_DATA_DIR = dataDir;
+      try {
+        const { items, uploads } = await runToolWithImages({ localOnly: true });
+        const image = (
+          items[0] as { content: { content: { _meta?: { lody?: { sessionImage?: unknown } } } }[] }
+        ).content[0].content._meta?.lody?.sessionImage as
+          | { localImageId: string; transport: string; machineId: string }
+          | undefined;
+        expect(image).toMatchObject({
+          transport: 'local',
+          machineId: 'm-1',
+          mimeType: 'image/png',
+        });
+        expect(uploads).toBe(0);
+        const stored = await fs.promises.readdir(dataDir, { recursive: true });
+        expect(stored.some((entry) => String(entry).includes(image?.localImageId ?? '?'))).toBe(
+          true
+        );
+      } finally {
+        if (previous === undefined) delete process.env.LODY_DATA_DIR;
+        else process.env.LODY_DATA_DIR = previous;
+        await fs.promises.rm(dataDir, { recursive: true, force: true });
+      }
+    });
+  });
+
   it('isolates a malformed tool notification and continues flushing valid output', async () => {
     const sessionId = 'poison-session' as SessionId;
     const { repo, docs, handler } = await createHandlerHarness([sessionId]);
@@ -1925,6 +2165,64 @@ describe('MessageHandler ACP batching', () => {
         { type: 'text', text: 'beforeafterlater' },
       ]);
       expect(host.store.get(sessionId).acpUpdateBuffer).toEqual([]);
+    } finally {
+      await destroyRepoOnRealTimers(repo);
+    }
+  });
+
+  it('does not emit PostHog telemetry for out-of-turn, finalized-turn, or dropped invalid ACP updates', async () => {
+    const sessionId = 'acp-no-diagnostic-telemetry' as SessionId;
+    const { repo, docs, handler } = await createHandlerHarness([sessionId]);
+    const doc = docs.get(sessionId);
+    if (!doc) throw new Error('Missing synthetic doc');
+    const host = handler as unknown as {
+      store: SessionTransientStore;
+      enqueueACPUpdate(id: SessionId, update: AcpSessionNotification): void;
+      flushACPUpdatesNow(id: SessionId): Promise<void>;
+    };
+    const captureCliMock = vi.mocked(captureCli);
+    captureCliMock.mockClear();
+
+    const text = (value: string): AcpSessionNotification => ({
+      sessionId,
+      update: { sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: value } },
+    });
+
+    try {
+      // Out-of-turn update with no active or finalized target: dropped silently without PostHog.
+      host.enqueueACPUpdate(sessionId, text('orphan'));
+      expect(host.store.get(sessionId).acpUpdateBuffer).toEqual([]);
+      expect(captureCliMock).not.toHaveBeenCalled();
+
+      // Active turn receives content, flushes, and becomes a finalized_turn target.
+      host.store.beginTurn(sessionId, { turnId: 'turn-1' });
+      host.enqueueACPUpdate(sessionId, text('initial '));
+      await host.flushACPUpdatesNow(sessionId);
+      host.store.markPromptReturned(sessionId, 'turn-1');
+      const target = host.store.getCurrentACPUpdateTarget(sessionId);
+      if (!target) throw new Error('Missing synthetic target');
+      host.store.rememberFinalizedTurnForLateACPUpdates(sessionId, target);
+      host.store.clearTurnState(sessionId);
+
+      // Late update routed to finalized_turn + invalid notification dropped during history filtering.
+      host.enqueueACPUpdate(sessionId, text('late'));
+      host.enqueueACPUpdate(sessionId, {
+        sessionId,
+        update: {
+          sessionUpdate: 'tool_call',
+          toolCallId: 'bad-tool',
+          title: 'Synthetic',
+          kind: 'execute',
+          status: 'in_progress',
+          content: [{ type: 'content', content: { type: 'text', text: 42 } }],
+        },
+      } as unknown as AcpSessionNotification);
+      await host.flushACPUpdatesNow(sessionId);
+
+      expect(readItems((await doc.sessionData.history.readAll())[0])).toEqual([
+        { type: 'text', text: 'initial late' },
+      ]);
+      expect(captureCliMock).not.toHaveBeenCalled();
     } finally {
       await destroyRepoOnRealTimers(repo);
     }
@@ -2054,6 +2352,7 @@ describe('MessageHandler ACP batching', () => {
       submitted: ['old', 'replacement'],
     },
   ])('does not replay after output or retry a second time ($submitted)', async (options) => {
+    vi.useRealTimers();
     const h = await createRecoveryHarness(options);
     try {
       await h.service.continueSession(h.message);

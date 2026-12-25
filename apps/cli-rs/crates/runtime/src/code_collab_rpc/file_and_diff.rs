@@ -1,12 +1,16 @@
 //! File Preview v3 (`file/list-dir`, `file/preview`, `file/download-chunk`) and legacy
 //! snapshot diffs (`code-collab/open-current-diff`, `open-all-changes-diff`, `open-turn-diff`).
 
+use super::file_links_and_attachments::{
+    download_local_attachment, download_workspace_file_chunk, encrypted_markdown_link_error,
+    parse_local_attachment, resolve_markdown_file_link,
+};
 use super::{ResolvedCodeCollabSession, RuntimeCodeCollabRpc, diff::detect_format};
 use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD;
 use lody_app::{
-    CodeCollabErrorCode, CodeCollabRpcError, PortError, PortErrorKind, PortResult, SessionId,
-    VerifiedPrincipal, WorkspaceId,
+    ApplicationService, CodeCollabErrorCode, CodeCollabRpcError, PortError, PortErrorKind,
+    PortResult, SessionId, VerifiedPrincipal, WorkspaceId,
 };
 use lody_ports::{
     CODE_COLLAB_DIFF_MAX_RAW_BYTES, CodeCollabAllChangesScope, CodeCollabFileRead,
@@ -23,7 +27,6 @@ const FILE_PREVIEW_MAX_BINARY_BYTES: usize = 5 * 1024 * 1024;
 const FILE_PREVIEW_PLAIN_TEXT_BYTES: usize = 64 * 1024;
 const FILE_PREVIEW_MAX_COMPRESSED_BYTES: usize = 1024 * 1024;
 const FILE_DOWNLOAD_MAX_BYTES: usize = 100 * 1024 * 1024;
-const FILE_DOWNLOAD_CHUNK_BYTES: usize = 512 * 1024;
 const DIFF_ALL_INLINE_BUDGET_BYTES: usize = 2 * 1024 * 1024;
 const MAX_LIST_DIR_PATH_LEN: usize = 4096;
 const MAX_LIST_DIR_LIMIT: usize = 10_000;
@@ -73,7 +76,6 @@ struct FilePreviewParams {
     #[serde(default, deserialize_with = "present_non_null")]
     known_digest: Option<String>,
     #[serde(default, deserialize_with = "present_non_null")]
-    #[allow(dead_code)]
     resolve_markdown_link: Option<bool>,
     #[serde(default, deserialize_with = "present_non_null")]
     max_bytes: Option<usize>,
@@ -87,7 +89,6 @@ struct FileDownloadChunkParams {
     root_id: Option<String>,
     path: String,
     #[serde(default)]
-    #[allow(dead_code)]
     attachment: Option<Value>,
     offset: usize,
     #[serde(default, deserialize_with = "present_non_null")]
@@ -291,6 +292,9 @@ impl RuntimeCodeCollabRpc {
             "file/preview" => {
                 self.rpc_file_preview(caller, workspace_id, owner_session_id_hint, params)
             }
+            "file/resolve-local" => {
+                self.rpc_file_resolve_local(caller, workspace_id, owner_session_id_hint, params)
+            }
             "file/download-chunk" => {
                 self.rpc_file_download_chunk(caller, workspace_id, owner_session_id_hint, params)
             }
@@ -409,6 +413,11 @@ impl RuntimeCodeCollabRpc {
                 None,
             ));
         }
+        if p.resolve_markdown_link == Some(true)
+            && matches!(caller, VerifiedPrincipal::EncryptedMember { .. })
+        {
+            return Ok(encrypted_markdown_link_error(&p.path));
+        }
         let (session, files) = match self.resolve_session_and_files(
             caller,
             workspace_id,
@@ -421,6 +430,9 @@ impl RuntimeCodeCollabRpc {
                 return Ok(file_preview_err_from_rpc(err, Some(&p.path)));
             }
         };
+        if p.resolve_markdown_link == Some(true) {
+            return Ok(resolve_markdown_file_link(&session.root, files, &p.path));
+        }
         let rel = match files.resolve_file_path(&session.root, &p.path) {
             Ok(rel) => rel,
             Err(err) => {
@@ -522,6 +534,182 @@ impl RuntimeCodeCollabRpc {
         }))
     }
 
+    fn rpc_file_resolve_local(
+        &self,
+        caller: &VerifiedPrincipal,
+        workspace_id: &WorkspaceId,
+        owner_hint: Option<&str>,
+        params: &Value,
+    ) -> PortResult<Value> {
+        if !matches!(caller, VerifiedPrincipal::LocalHost { .. }) {
+            return Err(PortError::new(
+                PortErrorKind::Forbidden,
+                "file/resolve-local is only available on local IPC",
+            ));
+        }
+        let p: FilePreviewParams = parse_params(params, "file/resolve-local")?;
+        if p.v != FILE_PREVIEW_PROTOCOL_VERSION {
+            return Ok(file_preview_err(
+                "unsupported_protocol",
+                "Unsupported file preview protocol version.",
+                Some(&p.path),
+            ));
+        }
+        let sid = non_empty_session(&p.session_id)?;
+        if p.path.contains('\0') {
+            return Ok(file_preview_err(
+                "invalid_path",
+                "Path contains a NUL byte.",
+                None,
+            ));
+        }
+        let trimmed = p.path.trim();
+        if trimmed.is_empty() {
+            return Ok(file_preview_err("invalid_path", "Path is empty.", None));
+        }
+
+        let workspace_root = match self.resolve_session_extended(
+            caller,
+            workspace_id,
+            &sid,
+            owner_hint,
+            p.root_id.as_deref(),
+        )? {
+            Ok(resolved) => Some(resolved.root),
+            Err(err) if err.code == CodeCollabErrorCode::WorkspaceRootUnavailable => None,
+            Err(err) if err.code == CodeCollabErrorCode::PermissionDenied => {
+                return Ok(file_preview_err(
+                    "permission_denied",
+                    err.message
+                        .unwrap_or_else(|| "Permission denied.".to_string()),
+                    Some(&p.path),
+                ));
+            }
+            Err(err) => return Ok(file_preview_err_from_rpc(err, Some(&p.path))),
+        };
+
+        let home_dir = lody_env::home_dir();
+        let expand = |raw: &str| -> std::path::PathBuf {
+            if let Some(ref home) = home_dir {
+                if raw == "~" {
+                    return home.clone();
+                }
+                if let Some(rest) = raw
+                    .strip_prefix("~/")
+                    .or_else(|| raw.strip_prefix(&format!("~{}", std::path::MAIN_SEPARATOR)))
+                {
+                    return home.join(rest);
+                }
+            }
+            std::path::PathBuf::from(raw)
+        };
+
+        let mut spellings = vec![p.path.as_str()];
+        if trimmed != p.path {
+            spellings.push(trimmed);
+        }
+        let mut candidates = Vec::new();
+        for spelling in spellings {
+            let expanded = expand(spelling);
+            if expanded.is_absolute() {
+                if !candidates.contains(&expanded) {
+                    candidates.push(expanded);
+                }
+            } else if let Some(ref root) = workspace_root {
+                let joined = root.join(expanded);
+                if !candidates.contains(&joined) {
+                    candidates.push(joined);
+                }
+            }
+        }
+        if candidates.is_empty() {
+            return Ok(file_preview_err(
+                "workspace_root_unavailable",
+                "Session workspace is unavailable. Use an absolute or home-rooted file path.",
+                Some(&p.path),
+            ));
+        }
+
+        let map_io_err = |err: &std::io::Error, fallback_msg: &str| -> Value {
+            match err.kind() {
+                std::io::ErrorKind::NotFound | std::io::ErrorKind::NotADirectory => {
+                    file_preview_err("file_not_found", "File was not found.", Some(&p.path))
+                }
+                std::io::ErrorKind::PermissionDenied => {
+                    file_preview_err("permission_denied", "Permission denied.", Some(&p.path))
+                }
+                _ => {
+                    let mut res = file_preview_err("transient_io", fallback_msg, Some(&p.path));
+                    res["retryable"] = json!(true);
+                    res
+                }
+            }
+        };
+
+        let mut real_target: Option<std::path::PathBuf> = None;
+        let mut non_missing_err: Option<std::io::Error> = None;
+        for candidate in &candidates {
+            match std::fs::canonicalize(candidate) {
+                Ok(real) => {
+                    real_target = Some(real);
+                    break;
+                }
+                Err(err)
+                    if matches!(
+                        err.kind(),
+                        std::io::ErrorKind::NotFound | std::io::ErrorKind::NotADirectory
+                    ) => {}
+                Err(err) => {
+                    non_missing_err.get_or_insert(err);
+                }
+            }
+        }
+        let Some(real_target) = real_target else {
+            return Ok(match non_missing_err {
+                Some(ref err) => map_io_err(err, "File could not be resolved. Try again."),
+                None => file_preview_err("file_not_found", "File was not found.", Some(&p.path)),
+            });
+        };
+
+        let meta = match std::fs::metadata(&real_target) {
+            Ok(meta) => meta,
+            Err(ref err) => return Ok(map_io_err(err, "File could not be inspected.")),
+        };
+        if !meta.is_file() {
+            return Ok(file_preview_err(
+                "not_a_file",
+                "Only regular files can be previewed.",
+                Some(&p.path),
+            ));
+        }
+
+        let canonical_root = workspace_root
+            .as_ref()
+            .map(|root| std::fs::canonicalize(root).unwrap_or_else(|_| root.clone()));
+        let absolute_path = real_target.to_string_lossy().to_string();
+        let (reported_path, external) = match canonical_root
+            .as_ref()
+            .and_then(|root| real_target.strip_prefix(root).ok())
+        {
+            Some(rel) if !rel.as_os_str().is_empty() => {
+                let posix = rel
+                    .components()
+                    .map(|c| c.as_os_str().to_string_lossy())
+                    .collect::<Vec<_>>()
+                    .join("/");
+                (posix, false)
+            }
+            _ => (absolute_path.clone(), true),
+        };
+
+        Ok(json!({
+            "status": "local-file",
+            "path": reported_path,
+            "absolutePath": absolute_path,
+            "external": external,
+        }))
+    }
+
     fn rpc_file_download_chunk(
         &self,
         caller: &VerifiedPrincipal,
@@ -562,54 +750,58 @@ impl RuntimeCodeCollabRpc {
                 }));
             }
         };
-        let rel = match files.resolve_file_path(&session.root, &p.path) {
-            Ok(rel) => rel,
-            Err(err) => {
-                return Ok(json!({
-                    "status": "error",
-                    "code": map_code_collab_to_preview_code(err.code),
-                }));
+        if let Some(ref raw_attachment) = p.attachment {
+            // Only authenticated local IPC callers may read owner-local attachments outside
+            // the session workspace. All remote principals (and any future variant) stay
+            // workspace-contained and plan-gated.
+            if !matches!(caller, VerifiedPrincipal::LocalHost { .. }) {
+                let Some(attachment) = parse_local_attachment(raw_attachment) else {
+                    return Ok(json!({ "status": "error", "code": "invalid_path" }));
+                };
+                if attachment.machine_id != self.runtime.deps.machine_id.0 {
+                    return Ok(json!({ "status": "error", "code": "invalid_path" }));
+                }
+                let entitlement = self
+                    .runtime
+                    .deps
+                    .backend
+                    .as_deref()
+                    .and_then(|backend| backend.entitlement());
+                return Ok(download_workspace_file_chunk(
+                    entitlement,
+                    workspace_id,
+                    &session.root,
+                    files,
+                    &attachment.path,
+                    p.offset,
+                    p.revision.as_deref(),
+                ));
             }
-        };
-        let bytes = match files.read_disk_file(&session.root, &rel, FILE_DOWNLOAD_MAX_BYTES) {
-            Ok(CodeCollabFileRead::Bytes { bytes, .. }) => bytes,
-            Ok(CodeCollabFileRead::Missing) => {
-                return Ok(json!({ "status": "error", "code": "file_not_found" }));
+            if self.runtime.is_workspace_encrypted(&workspace_id.0) {
+                return Ok(json!({ "status": "error", "code": "unsupported_protocol" }));
             }
-            Ok(CodeCollabFileRead::Unsupported) => {
-                return Ok(json!({ "status": "error", "code": "not_a_file" }));
-            }
-            Ok(CodeCollabFileRead::TooLarge) => {
-                return Ok(json!({ "status": "error", "code": "too_large" }));
-            }
-            Err(err) => {
-                return Ok(json!({
-                    "status": "error",
-                    "code": map_code_collab_to_preview_code(err.code),
-                }));
-            }
-        };
-        let revision = hex::encode(Sha256::digest(&bytes));
-        if p.revision
-            .as_deref()
-            .is_some_and(|expected| expected != revision)
-        {
-            return Ok(json!({ "status": "error", "code": "file_changed" }));
+            return Ok(download_local_attachment(
+                &self.runtime.deps.machine_id.0,
+                raw_attachment,
+                p.offset,
+                p.revision.as_deref(),
+            ));
         }
-        let size_bytes = bytes.len();
-        let start = p.offset.min(size_bytes);
-        let end = start
-            .saturating_add(FILE_DOWNLOAD_CHUNK_BYTES)
-            .min(size_bytes);
-        let chunk = STANDARD.encode(&bytes[start..end]);
-        Ok(json!({
-            "status": "ok",
-            "path": rel,
-            "revision": revision,
-            "sizeBytes": size_bytes,
-            "offset": start,
-            "data": chunk,
-        }))
+        let entitlement = self
+            .runtime
+            .deps
+            .backend
+            .as_deref()
+            .and_then(|backend| backend.entitlement());
+        Ok(download_workspace_file_chunk(
+            entitlement,
+            workspace_id,
+            &session.root,
+            files,
+            &p.path,
+            p.offset,
+            p.revision.as_deref(),
+        ))
     }
 
     fn rpc_open_current_diff(
@@ -639,7 +831,7 @@ impl RuntimeCodeCollabRpc {
             Err(err) => return Ok(serde_json::to_value(err).unwrap_or(Value::Null)),
         };
         let scope = p.scope.unwrap_or(session.default_scope);
-        let base = match files.resolve_diff_base(&session.root, scope) {
+        let base = match session.diff_root().resolve_base(files, scope) {
             Ok(base) => base,
             Err(reason) => {
                 return Ok(json!({
@@ -649,12 +841,7 @@ impl RuntimeCodeCollabRpc {
                 }));
             }
         };
-        let old_read = match files.read_git_base_file(
-            &session.root,
-            &base,
-            &rel,
-            CODE_COLLAB_DIFF_MAX_RAW_BYTES,
-        ) {
+        let old_read = match session.diff_root().read_base_file(files, &base, &rel) {
             Ok(r) => r,
             Err(err) => return Ok(serde_json::to_value(err).unwrap_or(Value::Null)),
         };
@@ -718,7 +905,7 @@ impl RuntimeCodeCollabRpc {
             Err(err) => return Ok(serde_json::to_value(err).unwrap_or(Value::Null)),
         };
         let scope = p.scope.unwrap_or(session.default_scope);
-        let base = match files.resolve_diff_base(&session.root, scope) {
+        let base = match session.diff_root().resolve_base(files, scope) {
             Ok(base) => base,
             Err(reason) => {
                 return Ok(json!({
@@ -727,7 +914,7 @@ impl RuntimeCodeCollabRpc {
                 }));
             }
         };
-        let mut changed = match files.list_changes(&session.root, scope) {
+        let mut changed = match session.diff_root().list_changes(files, scope) {
             Ok(set) => set.paths,
             Err(reason) => {
                 return Ok(json!({
@@ -757,12 +944,7 @@ impl RuntimeCodeCollabRpc {
                 }));
                 continue;
             }
-            let Ok(old_read) = files.read_git_base_file(
-                &session.root,
-                &base,
-                &item.path,
-                CODE_COLLAB_DIFF_MAX_RAW_BYTES,
-            ) else {
+            let Ok(old_read) = session.diff_root().read_base_file(files, &base, &item.path) else {
                 entries.push(json!({
                     "status": "deferred",
                     "path": item.path,

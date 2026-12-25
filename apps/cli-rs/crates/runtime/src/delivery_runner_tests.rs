@@ -1,13 +1,6 @@
-use crate::test_support::{
-    NoopAcp, NoopArtifacts, NoopDiff, NoopHistory, NoopInbox, NoopProjects, NoopWorktree,
-};
-use crate::{DaemonDependencies, SystemClock, SystemIdGenerator};
+use crate::DaemonDependencies;
 use lody_app::{MachineId, WorkspaceId};
-use lody_ports::{
-    DataPlaneSyncPort, EnginePort, ManagedArtifactSource, SessionId, SessionMetaSnapshot,
-    StaticMachineIdentity, StorageLeaseMode, UnavailableAutomationSandbox,
-    UnavailablePrPollerStore, UnavailableScheduleLedger, UnavailableScheduleRepo,
-};
+use lody_ports::{DataPlaneSyncPort, EnginePort, SessionId, SessionMetaSnapshot};
 use serde_json::{Value, json};
 use std::collections::BTreeMap;
 use std::sync::Arc;
@@ -100,32 +93,10 @@ async fn delivery_on_child_tab_uses_owner_pr_instead_of_creating_one() {
 
     let runtime = crate::DaemonRuntime::with_settling_timeout(
         DaemonDependencies {
-            machine_id: mid.clone(),
-            identity: Arc::new(StaticMachineIdentity(mid.clone())),
             default_cwd: temp.path().to_path_buf(),
-            shell_command: ("/bin/sh".to_string(), Vec::new()),
-            agent_env_builder: Arc::new(|_| BTreeMap::new()),
-            terminal_env_builder: Arc::new(|_| BTreeMap::new()),
-            storage_lease_mode: StorageLeaseMode::OnlineHost,
-            storage_lease: None,
             engine: Arc::clone(&engine) as Arc<dyn EnginePort>,
-            history: Arc::new(NoopHistory),
-            inbox: Arc::new(NoopInbox),
-            projects: Arc::new(NoopProjects),
-            schedule_repo: Arc::new(UnavailableScheduleRepo),
-            schedule_ledger: Arc::new(UnavailableScheduleLedger),
             automation_store: Arc::clone(&store) as Arc<dyn AutomationStorePort>,
-            automation_sandbox: Arc::new(UnavailableAutomationSandbox),
-            pr_poller_store: Arc::new(UnavailablePrPollerStore),
-            github_poller: Arc::new(lody_ports::UnavailableGithubPollerClient),
-            diff_store: Arc::new(NoopDiff),
-            artifacts: Arc::new(NoopArtifacts(ManagedArtifactSource::Disabled)),
-            acp: Arc::new(NoopAcp),
-            pty: Arc::new(lody_ports::UnavailablePtyPort),
-            worktree: Arc::new(NoopWorktree),
-            backend: None,
-            clock: Arc::new(SystemClock::new()),
-            ids: Arc::new(SystemIdGenerator::new()),
+            ..crate::test_support::noop_deps(mid.clone())
         },
         Duration::from_millis(50),
     );
@@ -270,32 +241,12 @@ async fn inherited_child_poll_writes_member_checkpoints_but_only_owner_lifecycle
         Arc::new(SqlitePrPollerStore::open(temp.path().join("pr-poller.sqlite")).unwrap());
     let runtime = crate::DaemonRuntime::with_settling_timeout(
         DaemonDependencies {
-            machine_id: mid.clone(),
-            identity: Arc::new(StaticMachineIdentity(mid.clone())),
             default_cwd: temp.path().to_path_buf(),
-            shell_command: ("/bin/sh".to_string(), Vec::new()),
-            agent_env_builder: Arc::new(|_| BTreeMap::new()),
-            terminal_env_builder: Arc::new(|_| BTreeMap::new()),
-            storage_lease_mode: StorageLeaseMode::OnlineHost,
-            storage_lease: None,
             engine: Arc::clone(&engine) as Arc<dyn EnginePort>,
-            history: Arc::new(NoopHistory),
-            inbox: Arc::new(NoopInbox),
-            projects: Arc::new(NoopProjects),
-            schedule_repo: Arc::new(UnavailableScheduleRepo),
-            schedule_ledger: Arc::new(UnavailableScheduleLedger),
             automation_store: Arc::clone(&store) as Arc<dyn AutomationStorePort>,
-            automation_sandbox: Arc::new(UnavailableAutomationSandbox),
             pr_poller_store: Arc::clone(&poller_store) as Arc<dyn PrPollerStorePort>,
             github_poller: Arc::new(StaticPoller),
-            diff_store: Arc::new(NoopDiff),
-            artifacts: Arc::new(NoopArtifacts(ManagedArtifactSource::Disabled)),
-            acp: Arc::new(NoopAcp),
-            pty: Arc::new(lody_ports::UnavailablePtyPort),
-            worktree: Arc::new(NoopWorktree),
-            backend: None,
-            clock: Arc::new(SystemClock::new()),
-            ids: Arc::new(SystemIdGenerator::new()),
+            ..crate::test_support::noop_deps(mid.clone())
         },
         Duration::from_millis(50),
     )
@@ -501,32 +452,10 @@ async fn legacy_waiting_guard_keeps_stale_merge_blocked_across_retries() {
 
     let runtime = crate::DaemonRuntime::with_settling_timeout(
         DaemonDependencies {
-            machine_id: mid.clone(),
-            identity: Arc::new(StaticMachineIdentity(mid.clone())),
             default_cwd: temp.path().to_path_buf(),
-            shell_command: ("/bin/sh".to_string(), Vec::new()),
-            agent_env_builder: Arc::new(|_| BTreeMap::new()),
-            terminal_env_builder: Arc::new(|_| BTreeMap::new()),
-            storage_lease_mode: StorageLeaseMode::OnlineHost,
-            storage_lease: None,
             engine: Arc::clone(&engine) as Arc<dyn EnginePort>,
-            history: Arc::new(NoopHistory),
-            inbox: Arc::new(NoopInbox),
-            projects: Arc::new(NoopProjects),
-            schedule_repo: Arc::new(UnavailableScheduleRepo),
-            schedule_ledger: Arc::new(UnavailableScheduleLedger),
             automation_store: Arc::clone(&store) as Arc<dyn AutomationStorePort>,
-            automation_sandbox: Arc::new(UnavailableAutomationSandbox),
-            pr_poller_store: Arc::new(UnavailablePrPollerStore),
-            github_poller: Arc::new(lody_ports::UnavailableGithubPollerClient),
-            diff_store: Arc::new(NoopDiff),
-            artifacts: Arc::new(NoopArtifacts(ManagedArtifactSource::Disabled)),
-            acp: Arc::new(NoopAcp),
-            pty: Arc::new(lody_ports::UnavailablePtyPort),
-            worktree: Arc::new(NoopWorktree),
-            backend: None,
-            clock: Arc::new(SystemClock::new()),
-            ids: Arc::new(SystemIdGenerator::new()),
+            ..crate::test_support::noop_deps(mid.clone())
         },
         Duration::from_millis(50),
     );
@@ -616,4 +545,217 @@ fn current_workflow_links_require_an_open_or_draft_current_pr_per_repository() {
         current_workflow_pull_requests(&terminal_current).is_empty(),
         "a terminal replacement for the same repository supersedes old open associations"
     );
+
+    let multi_host = vec![
+        link("https://ghe.example.com/org/repo/pull/1", "open"),
+        link("https://ghe.example.com/org/repo/pull/2", "merged"),
+        link(
+            "https://gitlab.example.com/org/repo/-/merge_requests/3",
+            "open",
+        ),
+        link("https://github.com/org/repo/pull/4", "open"),
+    ];
+    let multi_current: Vec<_> = current_workflow_pull_requests(&multi_host)
+        .into_iter()
+        .map(|link| link.url.as_str())
+        .collect();
+    assert_eq!(
+        multi_current,
+        vec![
+            "https://gitlab.example.com/org/repo/-/merge_requests/3",
+            "https://github.com/org/repo/pull/4",
+        ]
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn disabling_auto_deliver_withdraws_queued_message_via_cancelling() {
+    use lody_app::TurnId;
+    use lody_engine::{LoroEngineHub, RepoEngineClient};
+    use lody_kernel::delivery_checkpoint_id;
+    use lody_ports::{
+        AutomationReceiptPatch, AutomationReceiptState, AutomationStorePort, LoroSessionDocMutation,
+    };
+    use lody_sqlite::{SqliteAutomationStore, SqliteDataLayout};
+
+    let temp = tempfile::tempdir().expect("tempdir");
+    let mid = MachineId("m_disable_withdraw".to_string());
+    let ws = WorkspaceId("ws_disable_withdraw".to_string());
+    let sid = SessionId("disable-withdraw".to_string());
+    let uid = lody_ports::UserId("u_disable_withdraw".to_string());
+    let turn_id = TurnId("u-delivery-queued-1".to_string());
+
+    let hub = LoroEngineHub::in_memory(mid.clone());
+    let engine = Arc::new(RepoEngineClient::new(Arc::clone(&hub)));
+    engine
+        .upsert_session_meta(&SessionMetaSnapshot {
+            workspace_id: ws.clone(),
+            session_id: sid.clone(),
+            root_session_id: sid.clone(),
+            owner_user_id: uid.clone(),
+            owner_machine_id: mid.clone(),
+            deleted: false,
+            local_project_id: None,
+            base_branch: None,
+            title: None,
+            status: lody_ports::SessionRunStatus::Running,
+            queue_paused: false,
+            queued_count: 1,
+            agent_config_id: None,
+            agent_config_fingerprint: None,
+            latest_user_msg_id: None,
+            last_handled_user_msg_id: None,
+            linked_pull_requests: Vec::new(),
+        })
+        .unwrap();
+
+    let store = Arc::new(SqliteAutomationStore::new(
+        SqliteDataLayout::with_machine_id(temp.path(), mid.0.clone()),
+    ));
+    let scope = lody_ports::AutomationWorkspaceScope {
+        machine_id: mid.clone(),
+        workspace_id: ws.clone(),
+    };
+    store
+        .configure_session_settings(
+            &scope,
+            &sid,
+            &uid,
+            &json!({ "autoDeliver": { "fixCi": true, "resolveConflicts": true, "merge": true } }),
+            1_000,
+        )
+        .unwrap();
+    let rule = store
+        .list_enabled_policy_rules(&scope, "auto-deliver")
+        .unwrap()
+        .into_iter()
+        .next()
+        .expect("auto-deliver rule");
+    let event_id = "ev-queued-delivery";
+    store
+        .write_source_checkpoint(
+            &scope,
+            &delivery_checkpoint_id(&sid.0),
+            &json!({
+                "v": 1,
+                "revision": "rev_queued",
+                "observedAt": 1_000,
+                "data": {
+                    "epoch": 1,
+                    "lastStep": {
+                        "eventId": event_id,
+                        "step": "fix_ci",
+                    }
+                }
+            }),
+        )
+        .unwrap();
+    let event = json!({
+        "id": event_id,
+        "source": lody_kernel::DELIVERY_EVENT_SOURCE,
+        "type": lody_kernel::DELIVERY_EVENT_TYPE,
+        "version": 1,
+        "subject": format!("session/{}", sid.0),
+        "observedAt": 1_000,
+        "scope": { "workspaceId": ws.0, "sessionId": sid.0 },
+        "data": { "step": "fix_ci" },
+        "provenance": "command",
+        "completeness": "observed",
+        "correlationId": format!("auto-delivery/{}/1", sid.0),
+        "depth": 0
+    });
+    let receipt = store
+        .publish_delivery_step_receipt(&scope, &rule, &event, "fix ci", 1_000)
+        .unwrap()
+        .expect("delivery receipt");
+    store
+        .update_receipt(
+            &scope,
+            &receipt.id,
+            &AutomationReceiptPatch {
+                state: AutomationReceiptState::Queued,
+                reason: Some("queued_in_session".to_string()),
+                turn_id: Some(turn_id.clone()),
+                attempts: 1,
+                retry_at: Some(20_000),
+                now_ms: 1_100,
+            },
+        )
+        .unwrap();
+
+    DataPlaneSyncPort::mutate_loro_session_doc(
+        &*hub,
+        &ws,
+        &sid.0,
+        false,
+        &LoroSessionDocMutation::EnqueueMqMessage {
+            item: json!({
+                "userTurnId": turn_id.0,
+                "operationId": receipt.id,
+                "task": "fix ci",
+                "userId": uid.0,
+            }),
+        },
+    )
+    .unwrap()
+    .expect("enqueue mq message");
+
+    let probe_before = engine
+        .probe_session_doc_automation_turn(&ws, &sid, &receipt.id, &turn_id)
+        .unwrap()
+        .expect("probe before");
+    assert!(probe_before.in_message_queue);
+
+    let runtime = crate::DaemonRuntime::with_settling_timeout(
+        DaemonDependencies {
+            default_cwd: temp.path().to_path_buf(),
+            engine: Arc::clone(&engine) as Arc<dyn EnginePort>,
+            automation_store: Arc::clone(&store) as Arc<dyn AutomationStorePort>,
+            ..crate::test_support::noop_deps(mid.clone())
+        },
+        Duration::from_millis(50),
+    )
+    .with_data_plane(Arc::clone(&hub) as Arc<dyn DataPlaneSyncPort>);
+
+    crate::delivery_runner::configure_session_settings_with_delivery(
+        &runtime,
+        scope.clone(),
+        sid.clone(),
+        uid.clone(),
+        json!({ "autoDeliver": false }),
+        2_000,
+    )
+    .await
+    .unwrap();
+
+    let after_disable = store
+        .get_receipt(&scope, &receipt.id)
+        .unwrap()
+        .expect("receipt after disable");
+    assert_eq!(
+        after_disable.state,
+        AutomationReceiptState::Cancelling,
+        "queued receipt must enter Cancelling so drive_cancelling_receipt withdraws the MQ item"
+    );
+    assert_eq!(after_disable.retry_at, Some(2_000));
+
+    crate::automation_dispatch::dispatch_actionable_receipts(&runtime, &scope, 2_000)
+        .await
+        .unwrap();
+
+    let after_dispatch = store
+        .get_receipt(&scope, &receipt.id)
+        .unwrap()
+        .expect("receipt after dispatch");
+    assert_eq!(after_dispatch.state, AutomationReceiptState::Cancelled);
+
+    let probe_after = engine
+        .probe_session_doc_automation_turn(&ws, &sid, &receipt.id, &turn_id)
+        .unwrap()
+        .expect("probe after");
+    assert!(
+        !probe_after.in_message_queue,
+        "queued delivery message must be withdrawn from the session MQ"
+    );
+    runtime.shutdown().await;
 }

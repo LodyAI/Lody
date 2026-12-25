@@ -1,0 +1,181 @@
+---
+title: Automations
+description: Let Lody sessions react automatically to any real-world state change — HTTP services, local commands, long-running builds, session groups, quota recovery, and built-in PR/MR Auto Delivery.
+---
+
+# Automations
+
+Lody **Automations** let a session react to real-world state transitions and automatically wake the agent when a condition becomes true — even after the current turn finishes, an idle session is reclaimed, or the local daemon restarts.
+
+Instead of watching terminals, polling dashboards, or manually babysitting deployments and builds, you can simply tell the agent in chat (for example, *"wait until the staging `/health` endpoint returns 200, then run the smoke tests"*) or configure automations via the session menu or `lody automation` CLI. All automations execute on the **session's owning machine daemon** and strictly respect session guardrails, including **Stop**.
+
+<Callout type="info" title="Automations vs. Scheduled Tasks">
+  **Automations** wait on **state transitions** (a service becoming healthy, a long command exiting, a deployment finishing, quota returning, a CI run completing). **Time-based or recurring runs** (*"every weekday at 9:00"*) belong in [Scheduled Tasks](/docs/scheduled-tasks).
+</Callout>
+
+## What Automations can do
+
+| Scenario | How Automations handle it | Primitive |
+| --- | --- | --- |
+| **Wait for a deploy, preview URL, or API** | Poll any local, internal, or public HTTP/HTTPS endpoint until it returns healthy or a JSON field reaches `ready`, then wake the session to test or verify | `register` + `ctx.fetch` |
+| **Watch local tools, containers, or files** | Run any non-shell command (`kubectl`, `docker`, `gh`, `glab`, build/test scripts) inside the session workdir to watch rollouts, artifacts, or database state | `register` + `ctx.exec` |
+| **Run long builds, E2E suites, or migrations** | Hand a long-running command directly to the local daemon so it outlives the turn and idle cleanup, then resume the session on exit with logs and exit code | `run` |
+| **Coordinate multi-tab / multi-session work** | Observe `session.group` settlement or persisted session `events`, then wake the coordinator session once related work settles | `register` + `ctx.read` |
+| **Recover from quota limits & keep context lean** | Automatically resume after provider quota recovery or Codex overload, compact idle context, or archive merged sessions | Built-in `configure` policies |
+| **Hands-off PR / MR delivery** | One built-in application of Automations for GitHub PRs and GitLab MRs: ready drafts, repair failing CI or conflicts, track Merge Queue, and merge | Built-in **Auto Delivery** |
+
+## 1. Custom Condition Waits (`register`)
+
+Condition waits are the most general Automation primitive. A session registers a stateless JavaScript check `async ({ ctx }) => false | { resumeText, payload? }` that the local daemon re-evaluates on an interval (default **30 seconds**, minimum **1 second**, optional `--expires-at` deadline) until it matches.
+
+Every check can combine three scoped observation capabilities:
+
+<Tabs items={['HTTP & Services (ctx.fetch)', 'Local Commands & Infra (ctx.exec)', 'Lody State (ctx.read)']}>
+<Tab value="HTTP & Services (ctx.fetch)">
+
+Observe any HTTP or HTTPS endpoint reachable from the machine — local dev servers, staging deployments, preview environments, or external pipeline status APIs (`GET`/`HEAD`, response body up to 64 KiB, redirects disabled):
+
+```js
+// Wake the session once staging finishes deploying and reports healthy
+async ({ ctx }) => {
+  const res = await ctx.fetch('https://staging.example.com/health');
+  if (!res.ok) return false;
+  const data = await res.json();
+  if (data.status !== 'ready') return false;
+  return {
+    resumeText: 'Staging is healthy on the new build. Run the smoke test suite.',
+    payload: data,
+  };
+};
+```
+
+</Tab>
+<Tab value="Local Commands & Infra (ctx.exec)">
+
+Run any local executable inside the session working directory (without shell interpolation, explicit minimal environment) — check Kubernetes rollouts, Docker health, generated artifacts, Git status, or custom scripts:
+
+```js
+// Wake the session when a Kubernetes deployment finishes rolling out
+async ({ ctx }) => {
+  const res = await ctx.exec({
+    command: 'kubectl',
+    args: ['rollout', 'status', 'deployment/api', '--timeout=5s'],
+  });
+  if (res.exitCode !== 0) return false;
+  return {
+    resumeText: 'API rollout succeeded. Verify metrics and update the release note.',
+    payload: { stdout: res.stdout.trim() },
+  };
+};
+```
+
+</Tab>
+<Tab value="Lody State (ctx.read)">
+
+Read trusted, scoped snapshots owned by the local Lody daemon:
+
+| Resource | What it observes |
+| --- | --- |
+| `session` | Bound session's input identifiers and `stopped` / `archived` flags |
+| `session.group` | Whether the session and its related child tabs/work have settled (`yes`, `no`, `unknown`) |
+| `github.pullRequests` | Associated PR lifecycle and timestamped observations |
+| `github.workflowRuns` | Current PR HEAD's trusted GitHub Actions run/attempt observations |
+| `provider.capacity` | Current provider binding's sanitized quota windows and eligibility |
+| `events` | Persisted facts recorded for this session (supports `since` and `limit`) |
+
+```js
+// Wait until all child tabs / related work in this session group settle
+async ({ ctx }) => {
+  const { value: group } = await ctx.read('session.group');
+  if (group.value !== 'yes') return false;
+  return {
+    resumeText: 'All related work in this session group has settled. Summarize the results.',
+  };
+};
+```
+
+</Tab>
+</Tabs>
+
+You can ask the agent in chat to register a condition via `lody_automation`, or register and inspect from the CLI:
+
+```bash
+lody automation register --file wait-deploy.js --key deploy --reason "Wait for staging deploy"
+lody automation list
+lody automation show <automation-id>
+lody automation cancel <automation-id>
+```
+
+### Reliability guarantees
+
+- **Must observe real state:** every wake requires at least one successful `ctx.read`, `ctx.fetch`, or `ctx.exec` call. Returning a match without observing state fails immediately — use [Scheduled Tasks](/docs/scheduled-tasks) for timers.
+- **Single-shot & deterministic:** once a check returns `{ resumeText, payload? }`, the match and continuation commit atomically and the script never runs again.
+- **Slot deduplication via `key`:** each session has a default slot plus optional named `--key` slots. Re-registering into the same slot atomically supersedes the previous unfinished wait (exact duplicates deduplicate), while distinct keys allow parallel independent waits.
+- **Visible failure delivery:** if a check hits repeated errors or an invalid `ctx` call, Lody wakes the session once with the frozen error instead of failing silently.
+- **Respects Stop:** pressing **Stop** cleanly blocks pending continuations until you explicitly resume.
+
+## 2. Daemon-Owned Background Runs (`run`)
+
+Idle sessions can be reclaimed, which terminates ordinary child processes started by an agent. **`run`** hands a long-running command directly to the local Lody daemon so it continues safely beyond the current turn and wakes the session automatically when it exits:
+
+```bash
+lody automation run --reason "Full E2E test suite" -- pnpm test:e2e
+```
+
+Ideal for full E2E test suites, large builds, database migrations, benchmarks, or packaging pipelines:
+
+- **Full log capture:** stdout/stderr stream to a daemon log file capped at **16 MiB** (pruned automatically after 7 days).
+- **Fact-only completion wake:** on exit, Lody queues one continuation containing the command, exit code or signal, duration, log path, and the tail of output.
+- **Clean cancellation & crash safety:** cancelling terminates the entire process tree; if the daemon restarts mid-run, Lody reports the run as interrupted (with PID) rather than silently re-running a command that may have side effects.
+
+## 3. Built-in Session Policies (No Scripts Needed)
+
+Open **Automation settings** from the session menu (or run `lody automation configure`) to toggle built-in lifecycle policies per session — all default off:
+
+| Policy | What it automates |
+| --- | --- |
+| **Recover from capacity limits** (`recoverCapacity`) | Automatically resumes a turn interrupted by provider quota exhaustion or structured Codex overload (up to 3 bounded retries). Quota reset times trigger a recheck; only a fresh available observation wakes the session. |
+| **Archive after merge** (`archiveAfterMerge`) | Watches the linked PR/MR and automatically archives the session (and reclaims its worktree) once merged and the full session group settles. |
+| **Compact when idle** (`compactWhenIdle`) | Automatically triggers context compaction while the session sits idle once context size crosses your threshold or approaches prompt-cache expiry. |
+| **Auto Delivery** (`autoDeliver`) | Built-in PR/MR delivery workflow (detailed below). |
+
+### Built-in example: PR / MR Auto Delivery
+
+**Auto Delivery** is one built-in application of Automations tailored for [GitHub](/docs/github) pull requests and [GitLab](/docs/gitlab) merge requests. Once you and the agent agree on a change, turn it on from the session bar **`⋯`** menu, **Automation settings**, **`/auto-delivery`**, or by asking the agent in chat.
+
+<SessionActionSpotlightPreview locale="en" target="auto-delivery" />
+
+Choose which steps Lody may request (all three default on):
+
+- **Fix CI:** asks the agent to inspect failing checks and push a fix (up to **3 attempts** per enablement; waits 5 minutes before treating zero reported checks as a repo without CI).
+- **Fix conflicts:** asks the agent to resolve branch merge conflicts (up to **3 attempts** per enablement).
+- **Merge:** asks the agent to merge once checks pass (`Default`, `Squash`, `Merge`, or `Rebase`; at most **1 merge request** per head commit).
+
+Auto Delivery also marks draft PRs/MRs ready for review (once per enablement), waits properly on **GitHub Merge Queue** (and repairs failing queue checks or conflicts), supports delivering multiple PRs/MRs in one session sequentially, and pauses visibly with a clear reason whenever human approval or intervention is required. The daemon never mutates GitHub or GitLab directly — it observes state and sends requests to the idle agent.
+
+<Callout type="info" title="Auto Delivery scope">
+  Auto Delivery targets single-repository [GitHub](/docs/github) pull request and [GitLab](/docs/gitlab) merge request sessions.
+</Callout>
+
+## Managing Automations from Chat, UI, or CLI
+
+- **In chat:** ask the agent directly — Lody exposes the `lody_automation` MCP tool (`register`, `run`, `configure`, `list`, `show`, `cancel`, `activities`, `settings`) along with its built-in skill.
+- **In the UI:** inspect active waits, toggle session policies, or cancel pending continuations from the session's **Automation settings** and inline status notes.
+- **In the CLI:** script or audit automations across sessions with `lody automation` — see [CLI Automation & Scripting](/docs/cli-automation) for full flags, JSON settings formats, and `ctx.read` schemas.
+
+## Next
+
+<Cards>
+  <Card href="/docs/scheduled-tasks" title="Scheduled Tasks">
+    Run prompts on cron/interval schedules or send one-off timed messages.
+  </Card>
+  <Card href="/docs/cli-automation" title="CLI Automation & Scripting">
+    Full command reference for `lody automation`, `lody schedule`, `lody today`, and `lody agent-role`.
+  </Card>
+  <Card href="/docs/agent-collaboration" title="Multi-Agent Collaboration">
+    Coordinate child sessions and parent-child delegation alongside Automations.
+  </Card>
+  <Card href="/docs/github" title="GitHub Integration">
+    Connect repositories, PR review, Merge Queue, and Actions checks.
+  </Card>
+</Cards>

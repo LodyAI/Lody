@@ -182,3 +182,26 @@ naqSA8OeAvIxTHm2ttIuYkOYe0ku4GpAD4K1p2A=
   assert.equal(result('127.0.0.1', leaf), -2)
   assert.throws(() => selfhostVerifier(endpoints, leaf), /self-signed CA/)
 })
+
+test('unpackaged cloud selfhost accepts a distinct loopback Streams origin only', () => {
+  const local = {
+    LODY_E2E_SELFHOST_URL: 'https://127.0.0.1:4530',
+    LODY_E2E_SELFHOST_WORKER_URL: 'https://127.0.0.1:4533'
+  }
+  assert.equal(
+    resolveSelfhost('cloud', false, local).VITE_LORO_STREAMS_BASE_URL,
+    local.LODY_E2E_SELFHOST_WORKER_URL
+  )
+  const split = { ...local, LODY_E2E_SELFHOST_STREAMS_URL: 'https://127.0.0.1:19383/' }
+  const resolved = resolveSelfhost('cloud', false, split)
+  assert.equal(resolved.VITE_LORO_STREAMS_BASE_URL, 'https://127.0.0.1:19383')
+  assert.equal(resolved.VITE_SERVER_URL, local.LODY_E2E_SELFHOST_WORKER_URL)
+  assert.equal(resolveSelfhost('cloud', true, split), null)
+  assert.equal(resolveSelfhost('local', false, split), null)
+  for (const url of ['https://streams.example.com:443', 'https://127.0.0.1:1234/path']) {
+    assert.throws(
+      () => resolveSelfhost('cloud', false, { ...local, LODY_E2E_SELFHOST_STREAMS_URL: url }),
+      /loopback/
+    )
+  }
+})

@@ -4,6 +4,7 @@ import { dirname, join } from 'node:path';
 import {
   createLodyWorkspaceRoutes,
   META_ROOM,
+  RepoRpcError,
   type RepoClient,
   type RoomKey,
 } from '@loro-dev/loro-repo-client';
@@ -265,30 +266,79 @@ export function nativeLocalIdentities(dataDir: string, workspaceId: string): Nat
 }
 
 /**
- * Removes the namespace now, or, when the host is unreachable (removal while it is
- * down), as soon as the connection is back. The marker is durable first, so a
- * process exit meanwhile leaves it to the next start's sweep.
+ * Removes the namespace now, or finishes in the background: as soon as the
+ * connection is back when the host is unreachable (removal while it is down), and
+ * on a backoff when it cannot release the namespace yet (`NAMESPACE_DROP_BUSY`,
+ * a sync on a stalled network), which no reconnect would ever follow. The marker
+ * is durable first, so a process exit meanwhile leaves it to the next start's sweep.
  */
 export async function wipeNativeNamespace(
   options: Pick<
     NativeEncryptedWorkspaceOptions,
-    'client' | 'workspaceId' | 'pendingWipe' | 'identities'
+    'client' | 'workspaceId' | 'pendingWipe' | 'identities' | 'scheduleRetry'
   >
 ) {
   await options.pendingWipe.write();
   try {
     await finishNativeWipe(options);
   } catch (error) {
-    let finishing = false;
-    const off = options.client.onConnectionStateChange((state) => {
-      if (state !== 'connected' || finishing) return;
-      finishing = true;
-      finishNativeWipe(options).then(off, () => {
-        finishing = false;
-      });
-    });
+    finishNativeWipeLater(options, error);
     throw error;
   }
+}
+
+const isNamespaceDropBusy = (error: unknown) =>
+  error instanceof RepoRpcError && /NAMESPACE_DROP_BUSY/.test(`${error.message} ${error.detail}`);
+
+/** Each namespace has at most one background finisher per client; this hands it a failure. */
+const laterWipes = new WeakMap<RepoClient, Map<string, (error: unknown) => void>>();
+
+function finishNativeWipeLater(options: Parameters<typeof wipeNativeNamespace>[0], error: unknown) {
+  const { client, workspaceId } = options;
+  let byNamespace = laterWipes.get(client);
+  if (!byNamespace) laterWipes.set(client, (byNamespace = new Map()));
+  const running = byNamespace.get(workspaceId);
+  if (running) return running(error);
+
+  let delay = REMOTE_RETRY_FIRST_MS;
+  let cancel: (() => void) | undefined;
+  let attempting = false;
+  let done = false;
+  const stop = () => {
+    done = true;
+    cancel?.();
+    off();
+    byNamespace.delete(workspaceId);
+  };
+  const failed = (cause: unknown) => {
+    if (done || cancel || !isNamespaceDropBusy(cause)) return;
+    cancel = (options.scheduleRetry ?? timerRetry)(() => {
+      cancel = undefined;
+      void attempt();
+    }, delay);
+    delay = Math.min(delay * 2, REMOTE_RETRY_MAX_MS);
+  };
+  const attempt = async () => {
+    if (done || attempting) return;
+    if (client.connectionState === 'closed') return stop();
+    attempting = true;
+    cancel?.();
+    cancel = undefined;
+    try {
+      await finishNativeWipe(options, { onlyIfPending: true });
+      stop();
+    } catch (cause) {
+      failed(cause);
+    } finally {
+      attempting = false;
+    }
+  };
+  const off = client.onConnectionStateChange((state) => {
+    if (state === 'connected') void attempt();
+    else if (state === 'closed') stop();
+  });
+  byNamespace.set(workspaceId, failed);
+  failed(error);
 }
 
 /**
@@ -461,13 +511,36 @@ async function serveTokens(
  * connection that never configured the namespace while another process still
  * holds it, so it is not part of the wipe. The remote goes first: removing it after
  * the drop would reopen an empty namespace.
+ *
+ * Attempts on one connection run one after another, so an attach that finishes a
+ * pending wipe first waits out an attempt already under way. `onlyIfPending`
+ * (background retries) does nothing once the marker is cleared: the namespace may
+ * hold a new pairing's data by then.
  */
-export async function finishNativeWipe(
+export function finishNativeWipe(
   options: Pick<
     NativeEncryptedWorkspaceOptions,
     'client' | 'workspaceId' | 'pendingWipe' | 'identities'
-  >
-) {
+  >,
+  { onlyIfPending = false } = {}
+): Promise<void> {
+  const { client, workspaceId } = options;
+  let byNamespace = wipeQueues.get(client);
+  if (!byNamespace) wipeQueues.set(client, (byNamespace = new Map()));
+  const attempt = (byNamespace.get(workspaceId) ?? Promise.resolve()).then(async () => {
+    if (onlyIfPending && !(await options.pendingWipe.read())) return;
+    await dropPendingNamespace(options);
+  });
+  byNamespace.set(
+    workspaceId,
+    attempt.catch(() => {})
+  );
+  return attempt;
+}
+
+const wipeQueues = new WeakMap<RepoClient, Map<string, Promise<void>>>();
+
+async function dropPendingNamespace(options: Parameters<typeof finishNativeWipe>[0]) {
   const { client, workspaceId } = options;
   await notifyNativeNamespaceWipe(client, workspaceId);
   setNativeNamespaceRemote(client, workspaceId, undefined);
@@ -949,14 +1022,20 @@ export async function attachNativeEncryptedWorkspace(
       encrypted: true,
       snapshot_zstd: true,
       aadDomain: encryptedWorkspaceNamespace(options.genesisHash),
-      routes: withNativeRoostRoute(
-        workspaceId,
-        createLodyWorkspaceRoutes(workspaceId, {
-          excludePrefixes: ['session-comment-', ...NATIVE_LOCAL_ONLY_DOC_PREFIXES],
-          excludeFlockPrefixes: ['lody-migrations', ...NATIVE_LOCAL_ONLY_FLOCK_PREFIXES],
-        }),
-        includeRoost
-      ),
+      routes: [
+        // The desktop and CLI share this remote. Neither may upload private
+        // sessions through the generic workspace keyring, in either attach order.
+        { kind: 'loro_doc', stripPrefix: 'session-ps1_', skip: true },
+        { kind: 'roost_stream', stripPrefix: `${workspaceId}:sh:ps1_`, skip: true },
+        ...withNativeRoostRoute(
+          workspaceId,
+          createLodyWorkspaceRoutes(workspaceId, {
+            excludePrefixes: ['session-comment-', ...NATIVE_LOCAL_ONLY_DOC_PREFIXES],
+            excludeFlockPrefixes: ['lody-migrations', ...NATIVE_LOCAL_ONLY_FLOCK_PREFIXES],
+          }),
+          includeRoost
+        ),
+      ],
     });
     if (closed || isEffectivelyHalted() || myEpoch !== syncEpoch) return;
     remoteConfigured = true;

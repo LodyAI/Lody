@@ -1,0 +1,225 @@
+---
+title: CLI 指令參考
+description: Lody CLI 總覽中心：安裝方式、登入與前景執行、Daemon 模式、升級解除安裝、工作區匯出匯入、桌面端快取修復、診斷工具以及全部 28 個指令索引。
+---
+
+# CLI 指令參考
+
+`lody` CLI 同時承擔兩個角色：一是保持機器在線、供桌面端 / 網頁端 / 行動端遠端呼叫的**背景守護處理程序**（`lody daemon start`），二是可編寫腳本的**一次性指令列工具**，涵蓋工作區、工作階段、專案、AI Providers、MCP、Today 筆記、排程任務與自動化。
+
+<Cards>
+  <Card href="/zh-hant/docs/cli-sessions" title="CLI：工作階段、專案與 Git">
+    查閱 `session`、`project`、`machine`（含 `restore-id`）、`github`、`git-host` 與 `git-identity`。
+  </Card>
+  <Card href="/zh-hant/docs/cli-automation" title="CLI：Agent、MCP、Today 與自動化">
+    查閱 `agent-config`、`agent-role`、`mcp`、`today`、`schedule`、`automation`、`dsh` 與 `operation`。
+  </Card>
+  <Card href="/zh-hant/docs/lody-skills" title="官方 Lody Skills（lody-cli）">
+    安裝 `LodyAI/skills`，讓 Grok Bot、Muse 等外部 Agent 透過 `lody` CLI 穩定派發任務。
+  </Card>
+</Cards>
+
+## 安裝 CLI
+
+### 官方獨立安裝腳本（推薦）
+
+官方安裝腳本自帶經過校驗的 Node.js 執行環境，會自動完成登入、啟動背景 Daemon 並註冊登入自啟：
+
+<Tabs items={['macOS / Linux', 'Windows (PowerShell)']}>
+<Tab value="macOS / Linux">
+
+```bash
+curl -fsSL 'https://api.lody.ai/install.sh' | sh -s -- --channel 'stable'
+```
+
+</Tab>
+<Tab value="Windows (PowerShell)">
+
+```powershell
+& ([scriptblock]::Create((irm 'https://api.lody.ai/install.ps1'))) -Channel 'stable'
+```
+
+</Tab>
+</Tabs>
+
+常用安裝腳本參數（在應用程式內點擊 **設定 → 機器 → 新增機器** 會自動產生帶配對權杖的完整指令）：
+
+| 參數 | 用途 |
+| --- | --- |
+| `--channel <stable\|next\|nightly>` | 選擇發布頻道（Windows 為 `-Channel`） |
+| `--auth <token>` | 使用一次性配對權杖或 CLI API Key 非互動登入 |
+| `--no-modify-path` | 安裝 `lody` 但不改動 Shell 設定檔中的 PATH |
+| `--uninstall` | 即使本機 `lody` 指令損壞也可執行解除安裝（Windows 為 `-Uninstall`） |
+
+### 透過 npm / npx 安裝
+
+如需透過 npm 安裝，需先具備 **Node.js `22.23.4+`、`24.22.1+` 或 `26.12.1+`**：
+
+```bash
+npm install -g lody
+# 或臨時執行一次：
+npx lody --help
+```
+
+macOS / Linux 獨立安裝支援透過 `lody upgrade` 平滑自升級守護處理程序；npm 安裝需隨套件管理器更新，`npx` 臨時執行不支援自升級。
+
+## 全部 28 個公開指令總覽
+
+隨時執行 `lody <指令> --help` 或 `lody <指令> <子指令> --help` 檢視精確參數。
+
+| 指令 | 用途 | 詳細參考 |
+| --- | --- | --- |
+| `login` | 互動式瀏覽器登入或 `--auth <token>` 無頭登入 | [登入與前景執行](#登入與前景執行) |
+| `logout` | 清除本機儲存的登入憑證 | [登入與前景執行](#登入與前景執行) |
+| `start` | 在目前終端機前景執行 Agent 服務（便於除錯） | [登入與前景執行](#登入與前景執行) |
+| `daemon` | 啟動、停止、檢視日誌、安裝及升級背景守護處理程序 | [Daemon 模式](#daemon-模式) |
+| `upgrade` | 原地升級 CLI 並將執行中的 Daemon 切至新版本 | [升級與解除安裝](#升級與解除安裝) |
+| `uninstall` | 從本機解除安裝 Lody（預設保留資料，除非 `--purge`） | [升級與解除安裝](#升級與解除安裝) |
+| `app` | 用桌面端開啟指定目錄，或修復卡死的本機快取 | [桌面端指令](#桌面端指令) |
+| `workspace` | 列出工作區、切換預設項、檢視成員、匯出/匯入打包檔案 | [工作區指令](#工作區指令) |
+| `doctor` | 診斷本機執行健康度及分析/匯出同步日誌 | [診斷與資料工具](#診斷與資料工具) |
+| `sync` | 將工作區資料同步至本機快取 | [診斷與資料工具](#診斷與資料工具) |
+| `export` | 匯出可讀的工作區工作階段紀錄與 Today 筆記 | [診斷與資料工具](#診斷與資料工具) |
+| `migrate` | 將本機開源版（OSS）快照遷移至既有雲端工作區 | [診斷與資料工具](#診斷與資料工具) |
+| `review` | 將 `.review.md` 算繪為獨立 HTML 審查頁並開啟 | [診斷與資料工具](#診斷與資料工具) |
+| `feedback` | 提交產品意見回饋並附帶帳號與基礎系統/CLI 資訊 | [診斷與資料工具](#診斷與資料工具) |
+| `session` | 建立、續聊、取消、清單、觀察、歷史、封存與收件匣投遞 | [CLI：工作階段、專案與 Git](/zh-hant/docs/cli-sessions#lody-session) |
+| `project` | 註冊、列出與刪除本機專案（或瀏覽工作區目錄） | [CLI：工作階段、專案與 Git](/zh-hant/docs/cli-sessions#lody-project) |
+| `machine` | 檢視工作區機器或離線還原本機機器 ID | [CLI：工作階段、專案與 Git](/zh-hant/docs/cli-sessions#lody-machine) |
+| `github` | 列出已關聯到工作區的 GitHub 儲存庫 | [CLI：工作階段、專案與 Git](/zh-hant/docs/cli-sessions#lody-github) |
+| `git-host` | 發現、新增、測試與移除機器級 GitLab 實例 | [CLI：工作階段、專案與 Git](/zh-hant/docs/cli-sessions#lody-git-host) |
+| `git-identity` | 檢視或設定工作區內的 Git 提交作者身份 | [CLI：工作階段、專案與 Git](/zh-hant/docs/cli-sessions#lody-git-identity) |
+| `agent-config` | 管理 AI Providers、重新整理能力與 Magpie 匯入 | [CLI：Agent、MCP、Today 與自動化](/zh-hant/docs/cli-automation#lody-agent-config) |
+| `agent-role` | 檢視並提議建立或更新 Agent 角色 | [CLI：Agent、MCP、Today 與自動化](/zh-hant/docs/cli-automation#lody-agent-role) |
+| `mcp` | 瀏覽官方目錄、增刪 MCP 伺服器及完成 OAuth / Token 授權 | [CLI：Agent、MCP、Today 與自動化](/zh-hant/docs/cli-automation#lody-mcp) |
+| `dsh` | 在本機 DeepSeek Harness Provider 設定中管理外掛 | [CLI：Agent、MCP、Today 與自動化](/zh-hant/docs/cli-automation#lody-dsh) |
+| `today` | 讀取、搜尋、新增、編輯、改表格、傳圖片、匯出與開啟 Today | [CLI：Agent、MCP、Today 與自動化](/zh-hant/docs/cli-automation#lody-today) |
+| `schedule` | 管理排程任務（清單、建立、編輯、暫停、恢復、執行、刪除） | [CLI：Agent、MCP、Today 與自動化](/zh-hant/docs/cli-automation#lody-schedule) |
+| `automation` | 註冊 JS 條件等待、託管長指令及檢視自動化活動日誌 | [CLI：Agent、MCP、Today 與自動化](/zh-hant/docs/cli-automation#lody-automation) |
+| `operation` | 檢視本機記錄的跨工作階段編排操作 | [CLI：Agent、MCP、Today 與自動化](/zh-hant/docs/cli-automation#lody-operation) |
+
+## 登入與前景執行
+
+```bash
+lody login                         # 互動式瀏覽器裝置授權登入
+lody login --auth <cli-token>      # 無頭登入（適用於 CI、SSH 與容器）
+lody start --auth <cli-token>      # 一步完成登入並在前景啟動執行環境
+lody logout                        # 清除本機登入憑證
+```
+
+- 前往 **設定 → 帳號 → CLI Token** 產生無頭權杖（僅展示一次，隨時可撤銷）。可透過 `--machine-name <name>` 覆蓋預設主機名稱。
+- 需要在本機執行的指令（`session create`、`session chat`、`session cancel`、`agent-config refresh-capabilities`）要求本機已執行 `lody daemon start` 或前景 `lody start`。
+- **使用資料共享控制**：雲端版 CLI 遵循帳號級的 **設定 → 關於 → 共享應用程式使用資料** 開關；也可以透過環境變數 `LODY_DISABLE_USAGE_SHARING=1` 或 `DO_NOT_TRACK=1` 在本機強制關閉。所有憑證、URL、路徑、儲存庫/分支名稱與指令參數均不會上傳。
+
+## Daemon 模式
+
+`lody daemon` 讓 Lody 在背景常駐執行，無需保持終端機視窗開啟即可從桌面端、網頁端和行動端隨時控制該機器。進入背景前，`daemon start` 會先校驗網路連通性與登入態（無頭環境可傳 `--auth <token>`，或傳 `--skip-auth-check` 略過預檢）。
+
+| 子指令 | 用途 |
+| --- | --- |
+| `lody daemon start` | 背景啟動守護處理程序（`--auth`、`--machine-name`、`--skip-auth-check`） |
+| `lody daemon stop` | 優雅停止執行中的守護處理程序 |
+| `lody daemon status` | 檢視守護處理程序 PID、機器身份與連線狀態 |
+| `lody daemon logs` | 檢視 `~/.lody/logs` 下的最近日誌（`-n, --lines <數量>`，預設 `50`） |
+| `lody daemon restart` | 複用原有啟動參數重啟守護處理程序 |
+| `lody daemon install` | 將獨立執行檔安裝為受管服務入口（`--auth`、`--start`、`--autostart`、`--replace`、`--no-modify-path`） |
+| `lody daemon upgrade` | 向受管守護處理程序下發升級任務（`--target-version`、`--channel`、`--immediate`、`--allow-channel-change`、`--allow-downgrade`） |
+| `lody daemon update-status` | 查詢受管升級任務的執行狀態（`--request-id <id>`） |
+
+```bash
+lody daemon start
+lody daemon status
+lody daemon logs --lines 100
+lody daemon restart
+lody daemon stop
+```
+
+## 升級與解除安裝
+
+### `lody upgrade`
+
+原地升級 CLI 並平滑切換執行中的守護處理程序（macOS / Linux 獨立安裝會邊服務邊下載校驗，待進行中的任務結束後切換，異常時自動回滾；Windows 獨立安裝請重新執行 `install.ps1`）：
+
+```bash
+lody upgrade                                           # 升級至目前頻道最新版
+lody upgrade --immediate                               # 不等待進行中任務，立即切換
+lody upgrade --no-daemon                               # 僅升級 CLI 本身
+lody upgrade --channel nightly --allow-channel-change  # 切換 npm 安裝的頻道
+lody upgrade --target-version 1.2.3 --allow-downgrade  # 安裝指定的舊版本
+```
+
+### `lody uninstall`
+
+停止守護處理程序，並移除開機自啟服務、內建執行環境、`lody` 指令符號連結、Shell PATH 寫入與本機登入態；**預設保留日誌、本機同步快取與 Worktree**：
+
+```bash
+lody uninstall                        # 互動式解除安裝，保留本機資料
+lody uninstall --remove-from-account  # 同時從 Lody 帳號中移除該機器並撤銷憑證
+lody uninstall --purge                # 僅互動模式可用；徹底刪除所有本機資料與金鑰
+```
+
+非互動終端機需加 `--yes` 且拒絕 `--purge`。透過 npm 全域安裝的 CLI 請執行 `npm uninstall -g lody` 移除。
+
+## 桌面端指令
+
+| 指令 | 用途 |
+| --- | --- |
+| `lody app [path]` | 開啟 Lody 桌面端並預選目標目錄（未註冊時自動註冊為本機專案） |
+| `lody app reset-cache` | 預約在下次啟動桌面端時清理本機快取（保留登入態與草稿，24 小時內有效） |
+
+```bash
+lody app .                    # 用 Lody 桌面端開啟目前儲存庫
+lody app reset-cache          # 桌面端卡死時清理快取並保持登入
+lody app reset-cache --hard   # 深度清理並登出
+lody app reset-cache --cancel # 取消尚未生效的快取重設預約
+```
+
+## 工作區指令
+
+| 指令 | 用途 |
+| --- | --- |
+| `lody workspace list` | 列出可存取工作區（`ID`、`Name`、`Slug`，`*` 表示預設） |
+| `lody workspace use [idOrSlug]` | 設定、檢視或清除（`--clear`）預設 CLI 工作區 |
+| `lody workspace members` | 列出工作區成員（搭配 `lody today --member` 使用） |
+| `lody workspace export --out <file>` | 匯出可重新匯入的完整工作區打包檔案（擁有者/管理員，支援 `--offline`） |
+| `lody workspace import <file>` | 將打包檔案合併匯入工作區（支援 `--dry-run` 與 `--yes`） |
+
+```bash
+lody workspace list
+lody workspace use my-team
+lody workspace members --workspace my-team
+lody workspace export --workspace my-team --out ./backup.lody-bundle
+lody workspace import ./backup.lody-bundle --workspace my-team --dry-run
+```
+
+## 專案與 Git 指令
+
+工作階段操作、本機專案註冊、機器配對與 ID 還原、GitHub 儲存庫、機器級 GitLab 實例與 Git 提交身份指令，請查閱 [CLI：工作階段、專案與 Git](/zh-hant/docs/cli-sessions)。
+
+## 診斷與資料工具
+
+| 指令 | 用法與常用參數 |
+| --- | --- |
+| **`lody doctor`** | 診斷執行健康度或分析/匯出同步日誌：`lody doctor --sync-log [--date YYYY-MM-DD \| --file <path>] [--stream <id>] [--top 10] [--export out.jsonl.zst] [--json]` |
+| **`lody sync`** | 將工作區資料同步到本機快取：`lody sync [--workspace <id> \| --all-workspace] [--json \| --jsonl]` |
+| **`lody export`** | 匯出人類可讀的工作階段紀錄與 Today 筆記：`lody export [outputDir] [--workspace <id> \| --all-workspace] [--no-images] [--no-today] [--offline]` |
+| **`lody migrate`** | 將本機開源版（OSS）凍結快照匯入既有雲端工作區*（僅雲端版 CLI 可用）*：`lody migrate --from-oss [--source ~/.lody-oss] --workspace <id> [--yes]` |
+| **`lody review`** | 將 `.review.md` 算繪為獨立 HTML 審查頁面並開啟：`lody review [file] [-r/--repo <dir>] [-o/--output <html>] [--no-open]`（另提供 `lody review prompt` 印出編寫提示詞） |
+| **`lody feedback`** | 提交產品意見回饋及帳號與基礎 CLI/OS 診斷資訊：`lody feedback "意見回饋內容"` 或 `echo "..." \| lody feedback --stdin` |
+
+## 下一步
+
+<Cards>
+  <Card href="/zh-hant/docs/cli-sessions" title="CLI：工作階段、專案與 Git">
+    查閱 `session`、`project`、`machine`、`github`、`git-host` 與 `git-identity`。
+  </Card>
+  <Card href="/zh-hant/docs/cli-automation" title="CLI：Agent、MCP、Today 與自動化">
+    查閱 `agent-config`、`agent-role`、`mcp`、`today`、`schedule`、`automation`、`dsh` 與 `operation`。
+  </Card>
+  <Card href="/zh-hant/docs/lody-skills" title="官方 Lody Skills（lody-cli）">
+    安裝官方 `lody-cli` 技能，讓外部 Agent 與機器人安全派發與追蹤 Lody 任務。
+  </Card>
+  <Card href="/zh-hant/docs/machines" title="機器與連線">
+    了解本機桌面端、遠端伺服器與共享機器的協作模型。
+  </Card>
+</Cards>

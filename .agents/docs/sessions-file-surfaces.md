@@ -31,7 +31,7 @@ conflicting save keeps the draft and fetches the disk version only on demand.
 Local Diff obtains bodies for visible changes independently of Local Save.
 
 For ordinary cloud targets the Files tree waits for login and the first successful
-Session access list. A registered owner's [Streams v3 advertisement](../../packages/loro-streams-rpc/README.md#code-collab-v3-reads)
+Session access list. A registered owner's [Streams v3 advertisement](../../packages/loro-streams-rpc/README.md#code-collab-v3-reads-and-saves)
 selects read-only pages and files. An older Host or shared machine keeps its
 existing provider on initial lookup. An invalid advertisement, failed lookup or
 subsequent loss of ownership or v3 access hides the tree and blocks legacy RPC. Restoring the same login rechecks the directory before showing files again.

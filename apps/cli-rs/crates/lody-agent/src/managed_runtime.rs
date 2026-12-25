@@ -1,11 +1,11 @@
 use lody_ports::{
-    AcpBinaryInstallOutcome, AcpBinaryProgress, AcpBinaryStatus, ClockPort, IdGeneratorPort,
-    ManagedArtifactSource, PortError, PortErrorKind, PortResult, SequentialIdGenerator,
-    VirtualClock, encode_uri_component,
+    AcpBinaryInstallOutcome, AcpBinaryProgress, AcpBinaryStatus, AcpRuntimeUpdate, ClockPort,
+    IdGeneratorPort, ManagedArtifactSource, PortError, PortErrorKind, PortResult,
+    SequentialIdGenerator, VirtualClock, encode_uri_component,
 };
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, Read, Write};
 use std::path::{Path, PathBuf};
@@ -61,10 +61,208 @@ struct NodePackageManifest {
     artifact: NodePackageArtifactEntry,
 }
 
-pub(crate) fn pi_extensions_supported() -> bool {
+pub const MANAGED_RUNTIME_NAMES: &[&str] = &[
+    "antigravity",
+    "pi",
+    "codex",
+    "claude-code",
+    "kimi-code",
+    "grok-build",
+    "devin",
+];
+
+pub fn pi_extensions_supported() -> bool {
     serde_json::from_str::<NodePackageManifest>(PI_MANIFEST_JSON)
         .ok()
         .is_some_and(|manifest| manifest.pi_extensions_protocol_version == Some(1))
+}
+
+const PI_SCAN_ENV_KEYS: &[&str] = &[
+    "PATH",
+    "HOME",
+    "USERPROFILE",
+    "HOMEDRIVE",
+    "HOMEPATH",
+    "SystemRoot",
+    "SYSTEMROOT",
+    "TEMP",
+    "TMP",
+    "TMPDIR",
+    "ELECTRON_RUN_AS_NODE",
+];
+const PI_PROVIDER_ENV_OVERRIDES: &[&str] = &[
+    "HOME",
+    "USERPROFILE",
+    "HOMEDRIVE",
+    "HOMEPATH",
+    "PI_CODING_AGENT_DIR",
+];
+const PI_SCAN_TIMEOUT: Duration = Duration::from_secs(30);
+const PI_SCAN_MAX_OUTPUT_BYTES: usize = 2 * 1024 * 1024;
+
+pub(crate) fn discover_managed_pi_extensions(
+    registry: &InFlightRegistry,
+    source: &ManagedArtifactSource,
+    install_root: &Path,
+    proxy_url: Option<&str>,
+    host_env: &BTreeMap<String, String>,
+    provider_env: Option<&BTreeMap<String, String>>,
+) -> PortResult<lody_ports::PiExtensionDiscovery> {
+    if !pi_extensions_supported() {
+        return Err(PortError::new(
+            PortErrorKind::CapabilityUnavailable,
+            "This Pi runtime does not support extension listing. Update the managed runtime.",
+        ));
+    }
+    let st = query_acp_binary_status(registry, install_root, "pi");
+    let target_ver = target_manifest_version_for_agent("pi");
+    let pi_cmd = if st.status == "installed"
+        && st.command.is_some()
+        && target_ver
+            .as_deref()
+            .is_none_or(|tv| st.version.as_deref() == Some(tv))
+    {
+        st.command.unwrap_or_default()
+    } else {
+        let noop = |_p: AcpBinaryProgress| {};
+        let installed =
+            install_acp_binary_deduped(registry, source, install_root, proxy_url, "pi", &noop);
+        if !installed.success {
+            return Err(PortError::new(
+                PortErrorKind::Unavailable,
+                installed
+                    .error
+                    .unwrap_or_else(|| "Failed to prepare managed Pi runtime.".to_string()),
+            ));
+        }
+        installed.command.ok_or_else(|| {
+            PortError::new(
+                PortErrorKind::Unavailable,
+                "Managed Pi runtime command is missing after install.",
+            )
+        })?
+    };
+
+    let mut cmd = Command::new("node");
+    cmd.args([pi_cmd.as_str(), "--list-extensions"])
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .env_clear();
+    for key in PI_SCAN_ENV_KEYS {
+        if let Some(val) = host_env.get(*key) {
+            cmd.env(key, val);
+        }
+    }
+    if let Some(val) = host_env.get("PI_CODING_AGENT_DIR") {
+        cmd.env("PI_CODING_AGENT_DIR", val);
+    }
+    if let Some(p_env) = provider_env {
+        for key in PI_PROVIDER_ENV_OVERRIDES {
+            if let Some(val) = p_env.get(*key) {
+                cmd.env(key, val);
+            }
+        }
+    }
+    let mut child = cmd.spawn().map_err(|_| {
+        PortError::new(
+            PortErrorKind::Unavailable,
+            "Pi extension scan failed. Check the saved Pi profile on the execution machine.",
+        )
+    })?;
+    let mut stdout_pipe = child.stdout.take();
+    let reader = std::thread::spawn(move || -> io::Result<Vec<u8>> {
+        let mut buf = Vec::new();
+        if let Some(mut pipe) = stdout_pipe.take() {
+            let mut chunk = [0u8; 8192];
+            loop {
+                let n = pipe.read(&mut chunk)?;
+                if n == 0 {
+                    break;
+                }
+                if buf.len().saturating_add(n) > PI_SCAN_MAX_OUTPUT_BYTES {
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidData,
+                        "output too large",
+                    ));
+                }
+                buf.extend_from_slice(&chunk[..n]);
+            }
+        }
+        Ok(buf)
+    });
+    let started = registry.clock.now_monotonic_ms();
+    let timeout_ms = PI_SCAN_TIMEOUT.as_millis() as u64;
+    let status = loop {
+        match child.try_wait() {
+            Ok(Some(st)) => break st,
+            Ok(None) => {
+                if registry.clock.now_monotonic_ms().elapsed_since(started) >= timeout_ms {
+                    use lody_telemetry::ResultObserveExt as _;
+                    child
+                        .kill()
+                        .log_debug_if_err("managed_runtime.pi_scan_kill");
+                    child
+                        .wait()
+                        .log_debug_if_err("managed_runtime.pi_scan_wait");
+                    return Err(PortError::new(
+                        PortErrorKind::Timeout,
+                        "Pi extension scan failed. Check the saved Pi profile on the execution machine.",
+                    ));
+                }
+                std::thread::sleep(Duration::from_millis(20));
+            }
+            Err(_) => {
+                use lody_telemetry::ResultObserveExt as _;
+                child
+                    .kill()
+                    .log_debug_if_err("managed_runtime.pi_scan_kill");
+                child
+                    .wait()
+                    .log_debug_if_err("managed_runtime.pi_scan_wait");
+                return Err(PortError::new(
+                    PortErrorKind::Unavailable,
+                    "Pi extension scan failed. Check the saved Pi profile on the execution machine.",
+                ));
+            }
+        }
+    };
+    let raw = reader
+        .join()
+        .ok()
+        .and_then(Result::ok)
+        .filter(|_| status.success())
+        .ok_or_else(|| {
+            PortError::new(
+                PortErrorKind::Unavailable,
+                "Pi extension scan failed. Check the saved Pi profile on the execution machine.",
+            )
+        })?;
+    let discovery: lody_ports::PiExtensionDiscovery =
+        serde_json::from_slice(&raw).map_err(|_| {
+            PortError::new(
+                PortErrorKind::InvalidInput,
+                "Pi extension scan failed. Check the saved Pi profile on the execution machine.",
+            )
+        })?;
+    let valid = discovery.version == 1
+        && discovery.agent_dir.len() <= 4096
+        && discovery.extensions.len() <= 256
+        && discovery.warnings.len() <= 32
+        && discovery.warnings.iter().all(|w| w.len() <= 4096)
+        && discovery.extensions.iter().all(|e| {
+            !e.path.is_empty()
+                && e.path.len() <= 4096
+                && e.name.len() <= 4096
+                && matches!(e.source.as_str(), "package" | "settings" | "directory")
+        });
+    if !valid {
+        return Err(PortError::new(
+            PortErrorKind::InvalidInput,
+            "Pi extension scan failed. Check the saved Pi profile on the execution machine.",
+        ));
+    }
+    Ok(discovery)
 }
 
 #[derive(Debug, Deserialize)]
@@ -134,6 +332,8 @@ struct InFlightState {
     done: bool,
     outcome: Option<AcpBinaryInstallOutcome>,
     listeners: Vec<Arc<dyn Fn(AcpBinaryProgress) + Send + Sync>>,
+    phase: String,
+    percent: Option<u8>,
 }
 
 type InFlightSlot = Arc<(Mutex<InFlightState>, Condvar)>;
@@ -141,6 +341,7 @@ type InFlightSlot = Arc<(Mutex<InFlightState>, Condvar)>;
 #[derive(Clone)]
 pub(crate) struct InFlightRegistry {
     entries: Arc<Mutex<BTreeMap<String, InFlightSlot>>>,
+    failed_runtimes: Arc<Mutex<BTreeSet<String>>>,
     clock: Arc<dyn ClockPort>,
     ids: Arc<dyn IdGeneratorPort>,
 }
@@ -149,6 +350,7 @@ impl Default for InFlightRegistry {
     fn default() -> Self {
         Self {
             entries: Arc::new(Mutex::new(BTreeMap::new())),
+            failed_runtimes: Arc::new(Mutex::new(BTreeSet::new())),
             clock: Arc::new(VirtualClock::default()),
             ids: Arc::new(SequentialIdGenerator::default()),
         }
@@ -159,8 +361,45 @@ impl InFlightRegistry {
     pub(crate) fn with_effects(clock: Arc<dyn ClockPort>, ids: Arc<dyn IdGeneratorPort>) -> Self {
         Self {
             entries: Arc::new(Mutex::new(BTreeMap::new())),
+            failed_runtimes: Arc::new(Mutex::new(BTreeSet::new())),
             clock,
             ids,
+        }
+    }
+
+    fn runtime_update_for(&self, archive: &ResolvedArchive) -> AcpRuntimeUpdate {
+        let key = format!(
+            "{}:{}:{}",
+            archive.runtime_name, archive.version, archive.platform_arch
+        );
+        let slot = self
+            .entries
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .get(&key)
+            .cloned();
+        if let Some(slot) = slot {
+            let st = slot
+                .0
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if !st.done {
+                return AcpRuntimeUpdate {
+                    target_version: archive.version.clone(),
+                    phase: st.phase.clone(),
+                    percent: st.percent,
+                };
+            }
+        }
+        let failed = self
+            .failed_runtimes
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .contains(archive.runtime_name);
+        AcpRuntimeUpdate {
+            target_version: archive.version.clone(),
+            phase: if failed { "failed" } else { "available" }.to_string(),
+            percent: None,
         }
     }
 }
@@ -334,17 +573,56 @@ fn node_version_at_least(current: &str, required: &str) -> bool {
 }
 
 fn detect_host_node_version() -> Option<String> {
+    if let Some(shell_env) = crate::login_shell_env::get_cached_login_shell_env()
+        && let Some(ver) = detect_node_version_for_env(&BTreeMap::new(), Some(&shell_env))
+    {
+        return Some(ver);
+    }
     let output = Command::new("node").arg("--version").output().ok()?;
     if !output.status.success() {
         return None;
     }
     let text = String::from_utf8_lossy(&output.stdout).trim().to_string();
     let normalized = text.trim_start_matches('v').to_string();
-    if parse_semver_triple(&normalized).is_some() {
-        Some(normalized)
-    } else {
-        None
+    parse_semver_triple(&normalized).map(|_| normalized)
+}
+
+/// Resolves the host Node version using the same merged `base_env` + login-shell `PATH`
+/// pipeline that managed Pi launches use. Never caches a failed lookup.
+pub fn detect_node_version_for_env(
+    base_env: &BTreeMap<String, String>,
+    login_shell_env: Option<&BTreeMap<String, String>>,
+) -> Option<String> {
+    if crate::node_runtime::EMBEDDED {
+        return Some(crate::node_runtime::VERSION.to_string());
     }
+    let merged = crate::launch::env_pipeline::merge_login_shell_env(
+        base_env,
+        login_shell_env,
+        None,
+        None,
+        None,
+    );
+    let path_val = merged
+        .iter()
+        .find(|(k, _)| k.eq_ignore_ascii_case("PATH"))
+        .map(|(_, v)| v.as_str())?;
+    let bin_name = if cfg!(windows) { "node.exe" } else { "node" };
+    let node_bin = std::env::split_paths(path_val)
+        .map(|dir| dir.join(bin_name))
+        .find(|p| p.is_file())?;
+    let output = Command::new(node_bin)
+        .arg("--version")
+        .env_clear()
+        .envs(&merged)
+        .output()
+        .ok()?;
+    if !output.status.success() {
+        return None;
+    }
+    let text = String::from_utf8_lossy(&output.stdout).trim().to_string();
+    let normalized = text.trim_start_matches('v').to_string();
+    parse_semver_triple(&normalized).map(|_| normalized)
 }
 
 fn map_runtime_name(agent_type: &str) -> Option<&'static str> {
@@ -634,11 +912,138 @@ fn check_host_node_compat(min_node: Option<&str>) -> Option<(String, String)> {
     }
 }
 
-pub(crate) fn query_acp_binary_status(install_root: &Path, agent_type: &str) -> AcpBinaryStatus {
-    query_acp_binary_status_with_host(install_root, agent_type, current_host_target())
+pub(crate) fn query_acp_binary_status(
+    registry: &InFlightRegistry,
+    install_root: &Path,
+    agent_type: &str,
+) -> AcpBinaryStatus {
+    query_acp_binary_status_with_host(registry, install_root, agent_type, current_host_target())
+}
+
+pub(crate) fn list_available_updates(install_root: &Path) -> Vec<(String, String)> {
+    list_available_updates_with_host(install_root, current_host_target())
+}
+
+fn list_available_updates_with_host(
+    install_root: &Path,
+    host: HostTarget<'_>,
+) -> Vec<(String, String)> {
+    let mut updates = Vec::new();
+    for &name in MANAGED_RUNTIME_NAMES {
+        let Ok(Ok(archive)) = resolve_archive_with_host(name, host) else {
+            continue;
+        };
+        if read_current_installation(install_root, &archive)
+            .is_some_and(|inst| check_host_node_compat(inst.min_node_version.as_deref()).is_none())
+        {
+            continue;
+        }
+        let has_reusable_fallback = find_reusable_installation(install_root, &archive)
+            .is_some_and(|inst| check_host_node_compat(inst.min_node_version.as_deref()).is_none());
+        let target_installable =
+            check_host_node_compat(archive.min_node_version.as_deref()).is_none();
+        if has_reusable_fallback && target_installable {
+            updates.push((name.to_string(), archive.version));
+        }
+    }
+    updates
+}
+
+pub(crate) fn prune_superseded_versions(install_root: &Path, agent_type: &str) {
+    prune_superseded_versions_with_host(install_root, agent_type, current_host_target());
+}
+
+fn prune_superseded_versions_with_host(
+    install_root: &Path,
+    agent_type: &str,
+    host: HostTarget<'_>,
+) {
+    let Ok(Ok(archive)) = resolve_archive_with_host(agent_type, host) else {
+        return;
+    };
+    let mut retained = std::collections::HashSet::new();
+    retained.insert(sanitize_segment(&archive.version));
+    if let Some(current) = read_current_installation(install_root, &archive) {
+        retained.insert(sanitize_segment(&current.version));
+    }
+    if let Some(fallback) = find_reusable_installation(install_root, &archive) {
+        retained.insert(sanitize_segment(&fallback.version));
+    }
+
+    let runtime_root = install_root.join(sanitize_segment(archive.runtime_name));
+    let Ok(entries) = fs::read_dir(&runtime_root) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let version_dir = entry.path();
+        if !version_dir.is_dir() {
+            continue;
+        }
+        let Some(ver) = entry.file_name().to_str().map(ToOwned::to_owned) else {
+            continue;
+        };
+        if retained.contains(&ver) {
+            continue;
+        }
+        let Ok(children) = fs::read_dir(&version_dir) else {
+            lody_telemetry::tracing::warn!(
+                runtime = archive.runtime_name,
+                version = %ver,
+                "skipping managed runtime cache cleanup: unreadable version directory"
+            );
+            continue;
+        };
+        // Never collect a repair tree (`.gen-*`) or an unreadable/corrupt original
+        // merely because another version became current.
+        let has_repair_tree = children.flatten().any(|child| {
+            child.path().is_dir()
+                && child
+                    .file_name()
+                    .to_str()
+                    .is_some_and(|n| n.contains(".gen-"))
+        });
+        if has_repair_tree {
+            continue;
+        }
+        let has_valid_install = candidate_platform_dirs(&version_dir, &archive.platform_arch)
+            .into_iter()
+            .any(|dir| {
+                read_install_dir(
+                    archive.runtime_name,
+                    &ver,
+                    &archive.platform_arch,
+                    &archive.cmd,
+                    &dir,
+                )
+                .is_some()
+            });
+        if !has_valid_install {
+            lody_telemetry::tracing::warn!(
+                runtime = archive.runtime_name,
+                version = %ver,
+                "skipping managed runtime cache cleanup: unrecognized or corrupt installation"
+            );
+            continue;
+        }
+        if let Err(err) = fs::remove_dir_all(&version_dir) {
+            lody_telemetry::tracing::warn!(
+                runtime = archive.runtime_name,
+                version = %ver,
+                error = %err,
+                "failed to prune superseded managed runtime version"
+            );
+        }
+    }
+}
+
+pub(crate) fn prepare_cache(install_root: &Path) {
+    for &name in MANAGED_RUNTIME_NAMES {
+        prune_superseded_versions(install_root, name);
+    }
 }
 
 fn query_acp_binary_status_with_host(
+    registry: &InFlightRegistry,
     install_root: &Path,
     agent_type: &str,
     host: HostTarget<'_>,
@@ -653,6 +1058,7 @@ fn query_acp_binary_status_with_host(
             install_path: None,
             platform_arch: None,
             version: None,
+            runtime_update: None,
             current: None,
             required: None,
             error: None,
@@ -668,6 +1074,7 @@ fn query_acp_binary_status_with_host(
                 install_path: None,
                 platform_arch: Some(platform_arch),
                 version: None,
+                runtime_update: None,
                 current: None,
                 required: None,
                 error: None,
@@ -681,6 +1088,7 @@ fn query_acp_binary_status_with_host(
                 install_path: None,
                 platform_arch: None,
                 version: None,
+                runtime_update: None,
                 current: None,
                 required: None,
                 error: Some(err),
@@ -699,6 +1107,7 @@ fn query_acp_binary_status_with_host(
             install_path: Some(cmd_str),
             platform_arch: Some(inst.platform_arch),
             version: Some(inst.version),
+            runtime_update: None,
             current: None,
             required: None,
             error: None,
@@ -709,6 +1118,13 @@ fn query_acp_binary_status_with_host(
         && check_host_node_compat(fallback.min_node_version.as_deref()).is_none()
     {
         let cmd_str = fallback.command.to_string_lossy().into_owned();
+        let target_installable =
+            check_host_node_compat(archive.min_node_version.as_deref()).is_none();
+        let runtime_update = if target_installable && fallback.version != archive.version {
+            Some(registry.runtime_update_for(&archive))
+        } else {
+            None
+        };
         return AcpBinaryStatus {
             agent_type: agent_type.to_string(),
             status: "installed".to_string(),
@@ -716,6 +1132,7 @@ fn query_acp_binary_status_with_host(
             install_path: Some(cmd_str),
             platform_arch: Some(fallback.platform_arch),
             version: Some(fallback.version),
+            runtime_update,
             current: None,
             required: None,
             error: None,
@@ -730,12 +1147,14 @@ fn query_acp_binary_status_with_host(
             install_path: None,
             platform_arch: Some(archive.platform_arch),
             version: Some(archive.version),
+            runtime_update: None,
             current: Some(current),
             required: Some(required),
             error: None,
         };
     }
 
+    let runtime_update = Some(registry.runtime_update_for(&archive));
     AcpBinaryStatus {
         agent_type: agent_type.to_string(),
         status: "not-installed".to_string(),
@@ -743,6 +1162,7 @@ fn query_acp_binary_status_with_host(
         install_path: None,
         platform_arch: Some(archive.platform_arch),
         version: Some(archive.version),
+        runtime_update,
         current: None,
         required: None,
         error: None,
@@ -853,6 +1273,7 @@ fn extract_tar_zst(
     Ok(())
 }
 
+#[allow(clippy::too_many_arguments)]
 fn download_archive(
     base_url: &str,
     proxy_url: Option<&str>,
@@ -860,8 +1281,15 @@ fn download_archive(
     archive: &ResolvedArchive,
     part_path: &Path,
     clock: &dyn ClockPort,
+    cancel: Option<&std::sync::atomic::AtomicBool>,
     emit: &dyn Fn(AcpBinaryProgress),
 ) -> PortResult<()> {
+    if cancel.is_some_and(|c| c.load(std::sync::atomic::Ordering::Relaxed)) {
+        return Err(PortError::new(
+            PortErrorKind::Unavailable,
+            "managed runtime download cancelled",
+        ));
+    }
     if let Some(parent) = part_path.parent() {
         fs::create_dir_all(parent)
             .map_err(|e| PortError::new(PortErrorKind::Unavailable, e.to_string()))?;
@@ -965,6 +1393,12 @@ fn download_archive(
         let mut last_emit = clock.now_monotonic_ms();
 
         loop {
+            if cancel.is_some_and(|c| c.load(std::sync::atomic::Ordering::Relaxed)) {
+                return Err(PortError::new(
+                    PortErrorKind::Unavailable,
+                    "managed runtime download cancelled",
+                ));
+            }
             let chunk_res = tokio::time::timeout(DOWNLOAD_IDLE_TIMEOUT, resp.chunk())
                 .await
                 .map_err(|_| {
@@ -1021,8 +1455,15 @@ fn run_install_uncached(
     archive: &ResolvedArchive,
     clock: &dyn ClockPort,
     ids: &dyn IdGeneratorPort,
+    cancel: Option<&std::sync::atomic::AtomicBool>,
     emit: &dyn Fn(AcpBinaryProgress),
 ) -> PortResult<AcpBinaryInstallOutcome> {
+    if cancel.is_some_and(|c| c.load(std::sync::atomic::Ordering::Relaxed)) {
+        return Err(PortError::new(
+            PortErrorKind::Unavailable,
+            "managed runtime install cancelled",
+        ));
+    }
     if let Some(inst) = read_current_installation(install_root, archive)
         && check_host_node_compat(inst.min_node_version.as_deref()).is_none()
     {
@@ -1088,8 +1529,14 @@ fn run_install_uncached(
         .join(format!("{part_key}.part"));
 
     download_archive(
-        base_url, proxy_url, agent_type, archive, &part_path, clock, emit,
+        base_url, proxy_url, agent_type, archive, &part_path, clock, cancel, emit,
     )?;
+    if cancel.is_some_and(|c| c.load(std::sync::atomic::Ordering::Relaxed)) {
+        return Err(PortError::new(
+            PortErrorKind::Unavailable,
+            "managed runtime install cancelled",
+        ));
+    }
     finalize_install_from_archive(
         install_root,
         agent_type,
@@ -1301,10 +1748,33 @@ pub(crate) fn install_acp_binary_deduped(
         proxy_url,
         agent_type,
         current_host_target(),
+        None,
         on_progress,
     )
 }
 
+pub(crate) fn install_acp_binary_deduped_cancellable(
+    registry: &InFlightRegistry,
+    source: &ManagedArtifactSource,
+    install_root: &Path,
+    proxy_url: Option<&str>,
+    agent_type: &str,
+    cancel: &std::sync::atomic::AtomicBool,
+    on_progress: &(dyn Fn(AcpBinaryProgress) + Send + Sync),
+) -> AcpBinaryInstallOutcome {
+    install_acp_binary_deduped_with_host(
+        registry,
+        source,
+        install_root,
+        proxy_url,
+        agent_type,
+        current_host_target(),
+        Some(cancel),
+        on_progress,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
 fn install_acp_binary_deduped_with_host(
     registry: &InFlightRegistry,
     source: &ManagedArtifactSource,
@@ -1312,6 +1782,7 @@ fn install_acp_binary_deduped_with_host(
     proxy_url: Option<&str>,
     agent_type: &str,
     host: HostTarget<'_>,
+    cancel: Option<&std::sync::atomic::AtomicBool>,
     on_progress: &(dyn Fn(AcpBinaryProgress) + Send + Sync),
 ) -> AcpBinaryInstallOutcome {
     let archive = match resolve_archive_with_host(agent_type, host) {
@@ -1408,10 +1879,17 @@ fn install_acp_binary_deduped_with_host(
                     done: false,
                     outcome: None,
                     listeners: Vec::new(),
+                    phase: "downloading".to_string(),
+                    percent: None,
                 }),
                 Condvar::new(),
             ));
             map.insert(key.clone(), Arc::clone(&created));
+            registry
+                .failed_runtimes
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .remove(archive.runtime_name);
             (created, true)
         }
     };
@@ -1460,11 +1938,22 @@ fn install_acp_binary_deduped_with_host(
     }
 
     let emit = |ev: AcpBinaryProgress| {
-        on_progress(ev.clone());
+        let next_phase = match ev.status.as_str() {
+            "downloading" => Some("downloading"),
+            "verifying" => Some("verifying"),
+            "extracting" => Some("extracting"),
+            "publishing" | "installed" | "complete" => Some("publishing"),
+            _ => None,
+        };
         let listeners = {
-            let st = slot.0.lock().expect("slot lock");
+            let mut st = slot.0.lock().expect("slot lock");
+            if let Some(phase) = next_phase {
+                st.phase = phase.to_string();
+                st.percent = ev.percent;
+            }
             st.listeners.clone()
         };
+        on_progress(ev.clone());
         for l in listeners {
             l(ev.clone());
         }
@@ -1484,9 +1973,15 @@ fn install_acp_binary_deduped_with_host(
         &archive,
         registry.clock.as_ref(),
         registry.ids.as_ref(),
+        cancel,
         &emit,
     ) {
         Ok(ok) => {
+            registry
+                .failed_runtimes
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .remove(archive.runtime_name);
             lody_telemetry::tracing::info!(
                 agent_type = agent_type,
                 version = %archive.version,
@@ -1495,6 +1990,11 @@ fn install_acp_binary_deduped_with_host(
             ok
         }
         Err(err) => {
+            registry
+                .failed_runtimes
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .insert(archive.runtime_name.to_string());
             lody_telemetry::tracing::warn!(
                 agent_type = agent_type,
                 version = %archive.version,

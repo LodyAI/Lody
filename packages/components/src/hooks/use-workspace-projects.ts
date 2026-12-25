@@ -2,7 +2,7 @@ import { useCallback } from 'react';
 import { useAtomValue } from 'jotai';
 import type { ProjectId, WorkspaceProject } from '@lody/shared';
 import { activeWorkspaceRuntimeAtom } from '@/atoms/runtime';
-import { useWorkspaceCatalog } from '@/hooks/use-workspace-catalog';
+import { useWorkspaceCatalogSelector } from '@/hooks/use-workspace-catalog';
 import { deleteWorkspaceProject, writeWorkspaceProject } from '@/lib/workspace-catalog-write';
 
 export type WorkspaceProjectsSnapshot = {
@@ -14,8 +14,10 @@ export type WorkspaceProjectsSnapshot = {
 
 /** Project groups are workspace-shared rows of the one catalog document. */
 export function useWorkspaceProjects(): WorkspaceProjectsSnapshot {
-  const { projects, synced } = useWorkspaceCatalog();
-  return { projects, synced };
+  return useWorkspaceCatalogSelector(
+    (snapshot) => ({ projects: snapshot.projects, synced: snapshot.synced }),
+    (a, b) => a.projects === b.projects && a.synced === b.synced
+  );
 }
 
 /** Only the creator edits or removes a Project group; everyone else can use it. */

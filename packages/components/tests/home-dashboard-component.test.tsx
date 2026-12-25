@@ -43,6 +43,7 @@ function nowRow(id: string, overrides: Partial<HomeNowRow> = {}): HomeNowRow {
     working: false,
     waiting: false,
     unread: false,
+    settled: false,
     pr: null,
     ...overrides,
   };
@@ -125,11 +126,12 @@ describe('HomeDashboard', () => {
       usageSourceId?: string | null;
       onUsageSourceChange?: (id: string) => void;
       onBoardChange?: (board: HomeBoard | null) => void;
+      animate?: boolean;
       /** A landing stage of this many pixels, the rest of its group taking `rest`. */
       stage?: { height: number; rest: number };
     } = {}
   ) => {
-    const { rows = [], stage, ...rest } = extra;
+    const { rows = [], stage, animate = false, ...rest } = extra;
     const dashboard = (
       <HomeDashboard
         now={buildHomeNow({ rows }, NOW_MS)}
@@ -137,7 +139,7 @@ describe('HomeDashboard', () => {
         agentLabel={label}
         nowMs={NOW_MS}
         onOpenSession={(id) => opened.push(id)}
-        animate={false}
+        animate={animate}
         {...rest}
       />
     );
@@ -380,6 +382,66 @@ describe('HomeDashboard', () => {
       click(fold());
       expect(byTestId('home-week')).not.toBeNull();
       expect(fold().getAttribute('aria-label')).toBe('Fold into one line');
+    });
+
+    it('waves the summary hand once on arrival when needs-you items exist and motion is enabled', () => {
+      vi.useFakeTimers({ toFake: ['requestAnimationFrame', 'cancelAnimationFrame'] });
+      try {
+        render({ rows: [nowRow('wait', { waiting: true })], animate: true });
+        const hand = q('[data-summary="attention"] svg')!;
+        const group = hand.querySelector('g')!;
+        const indexFinger = hand.querySelector('g path')!;
+        const restingPath = indexFinger.getAttribute('d');
+
+        // Mid-wave: fingers bend and palm tilts.
+        vi.advanceTimersByTime(420);
+        expect(group.getAttribute('transform')).toContain('rotate(');
+        expect(indexFinger.getAttribute('d')).not.toBe(restingPath);
+
+        // Live count updates and board switches do not restart the wave.
+        render({
+          rows: [nowRow('wait', { waiting: true }), nowRow('wait-2', { waiting: true })],
+          animate: true,
+        });
+        click(segment('week'));
+        click(segment('now'));
+        vi.advanceTimersByTime(650);
+        expect(group.hasAttribute('transform')).toBe(false);
+        expect(indexFinger.getAttribute('d')).toBe(restingPath);
+        expect(vi.getTimerCount()).toBe(0);
+
+        // Idle (0 needs-you), still-frame mode, and reduced motion all stay at rest.
+        const expectStill = (rows: HomeNowRow[], animate: boolean) => {
+          render({ rows, animate });
+          const svg = q('[data-summary="attention"] svg')!;
+          vi.advanceTimersByTime(420);
+          expect(svg.querySelector('g')?.hasAttribute('transform')).toBe(false);
+          expect(svg.querySelector('g path')?.getAttribute('d')).toBe(restingPath);
+          expect(vi.getTimerCount()).toBe(0);
+        };
+        expectStill([nowRow('run', { working: true })], true);
+        expectStill([nowRow('wait', { waiting: true })], false);
+        const origMatchMedia = window.matchMedia;
+        const reducedMedia = vi.spyOn(window, 'matchMedia').mockImplementation((query) => ({
+          ...origMatchMedia(query),
+          matches: query === '(prefers-reduced-motion: reduce)',
+        }));
+        try {
+          expectStill([nowRow('wait', { waiting: true })], true);
+        } finally {
+          reducedMedia.mockRestore();
+        }
+
+        // Unmounting mid-wave cancels the pending animation frame cleanly.
+        render({ rows: [nowRow('run', { working: true })], animate: true });
+        render({ rows: [nowRow('wait', { waiting: true })], animate: true });
+        vi.advanceTimersByTime(250);
+        expect(vi.getTimerCount()).toBeGreaterThan(0);
+        act(() => root.unmount());
+        expect(vi.getTimerCount()).toBe(0);
+      } finally {
+        vi.useRealTimers();
+      }
     });
 
     it('folds on Escape from wherever the focus sits', () => {

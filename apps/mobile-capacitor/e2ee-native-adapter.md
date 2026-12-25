@@ -16,7 +16,9 @@ an unresolved native result cannot be rewrapped after restart.
 Native calls retain their writer and Scope until actual settlement. Wrap owns and
 wipes its copy; abandoned unwrap output is wiped. The public host owns atomic
 plaintext acquisition/cleanup and bounded retirement. Logout, ordinary cache
-cleanup and close never delete identity. No browser or memory-only fallback exists.
+cleanup and close never delete identity; only
+[confirmed removal or revocation](../../specs/e2ee/client-custody.md#after-confirmed-removal-or-revocation)
+deletes its KEK. No browser or memory-only fallback exists.
 
 The native policies and frozen v1 vectors remain in [iOS custody](e2ee-custody.md)
 and [Android custody](e2ee-android-custody.md). `test:e2ee` uses real public IDB/writer

@@ -14,7 +14,9 @@ only tells global dispatch to yield for events originating in its subtree.
 ## Invariants
 
 - `when()` is the sole command-availability predicate. Both palette visibility and
-  dispatch honor it; do not add screen-specific filters elsewhere.
+  dispatch honor it; do not add screen-specific filters elsewhere. Use `paletteVisibility`
+  (`'always' | 'searchOnly' | 'never'`) to keep a command rebindable in Keyboard Shortcuts
+  settings while omitting it from the default or entire Command Palette.
 - `built-ins.ts` registers `when: () => false` placeholders so configurable shortcuts
   remain visible when their real component is unmounted. A mounted implementation
   shadows the placeholder and removal restores it. A command that belongs to an

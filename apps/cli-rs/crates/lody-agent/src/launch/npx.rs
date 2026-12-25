@@ -5,7 +5,6 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
-pub const DEFAULT_NPX_STARTUP_MAX_ATTEMPTS: usize = 3;
 pub const NPX_CACHE_MODE_ARG: &str = "--prefer-offline";
 
 #[derive(Debug, Clone, PartialEq, Eq)]

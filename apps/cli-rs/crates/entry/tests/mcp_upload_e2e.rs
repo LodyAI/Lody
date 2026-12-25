@@ -12,7 +12,7 @@ use lody_app::{
 };
 use lody_entry::{
     LocalDaemonOptions, McpDispatcher, McpRequestContext, probe_live_daemon, send_unix_http,
-    serve_local_daemon_with_options,
+    serve_local_daemon,
 };
 use parking_lot::Mutex;
 use serde_json::{Value, json};
@@ -754,7 +754,7 @@ async fn spawn_test_ipc_daemon(
     let hd_bg = home_dir.clone();
     let (err_tx, mut err_rx) = tokio::sync::oneshot::channel();
     let handle = tokio::spawn(async move {
-        let res = serve_local_daemon_with_options(
+        let res = serve_local_daemon(
             &dd_bg, &hd_bg, "test", "0.1.0", false, service, None, None, opts,
         )
         .await;

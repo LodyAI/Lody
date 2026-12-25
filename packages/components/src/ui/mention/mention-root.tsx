@@ -20,10 +20,13 @@ import * as React from 'react';
 import type { ContentElement } from './mention-content';
 import {
   applyMentionSplice,
+  applyTextEditToMentions,
+  areMentionsEqual,
   getMentionValuesFromMentions,
   resolveMentionInsertPrefix,
   type MentionSplice,
 } from './mention-input-core';
+import type { ComposerSpliceEdit, ComposerTransaction } from './composer-document';
 import {
   getComposerSelection,
   getComposerText,
@@ -88,6 +91,8 @@ interface Mention extends Omit<ItemData, 'label' | 'disabled'> {
   start: number;
   end: number;
   kind?: MentionKind;
+  /** Optional immutable opaque payload retained on the Lexical node across undo/redo. */
+  readonly meta?: unknown;
 }
 
 export type PreparedMention = {
@@ -144,6 +149,8 @@ interface MentionInsertRequest {
   /** Payload recorded on the range. */
   value: string;
   kind?: MentionKind;
+  /** Optional immutable opaque payload retained on the committed node across undo/redo. */
+  readonly meta?: unknown;
   /** Insertion index. @default end of the current value */
   at?: number;
   /**
@@ -158,6 +165,8 @@ interface MentionInsertRequest {
    * word.
    */
   separate?: boolean;
+  /** Literal text written before the range and outside it. */
+  prefix?: string;
   suffix?: string;
   /**
    * Ranges relative to `text` for prepared content (a Prompt Shortcut body).
@@ -165,15 +174,16 @@ interface MentionInsertRequest {
    * `value` is unused, matching a menu commit of a `PreparedMention`.
    */
   mentions?: Mention[];
+  /** Whether to move focus to the editor after inserting. @default true */
+  focus?: boolean;
+  /** History grouping for single-request edits. @default 'push' */
+  history?: 'push' | 'merge';
 }
 
-interface MentionSelectionRange {
-  start: number;
-  end: number;
-  // Optional guard to ensure selection applies only after the input renders
-  // the same text snapshot that produced this cursor position.
-  expectedValue?: string;
-}
+type TransactionDispatcher = (
+  tx: ComposerTransaction,
+  options?: { suppressMenuUpdate?: boolean }
+) => boolean;
 
 interface MentionContextValue {
   value: string[];
@@ -213,21 +223,35 @@ interface MentionContextValue {
    * this package.
    */
   onMentionInsert: (request: MentionInsertRequest | MentionInsertRequest[]) => void;
-  onHistoryMove: (direction: -1 | 1) => boolean;
+  /** Replace `[start, end)` with plain text inside the editor's single undo stack. */
+  onReplaceRange: (
+    start: number,
+    end: number,
+    text: string,
+    options?: { history?: 'push' | 'merge'; focus?: boolean }
+  ) => boolean;
+  /** Hydrate existing tokens into mention nodes without clearing undo history. */
+  onHydrateMentions: (
+    expectedText: string,
+    mentions: readonly Mention[],
+    values: readonly string[]
+  ) => boolean;
+  /** Registered by `MentionInput` so root commands run as native Lexical transactions. */
+  registerTransactionDispatcher: (dispatcher: TransactionDispatcher | null) => () => void;
   /**
-   * Pop the text between the trigger and the caret back to the bare trigger,
-   * undoing one drill-down step. Returns false when there is no trigger to pop
-   * back to. The caller decides *when* this applies (Backspace on a namespace
-   * prefix, the menu's Back button); the transaction itself lives here because
-   * it has to interleave the controlled value commit with caret restoration.
+   * Step one drill-down level back toward the bare trigger (or use a
+   * caller-registered back-target resolver when `allowResolver` is set).
+   * Pass `fallbackToTrigger: false` to return false instead of falling back to
+   * the bare trigger when neither the drill-down stack nor the resolver matches.
    */
-  onNavigateBack: () => boolean;
-  onMentionsRemove: (mentionsToRemove: Mention[]) => void;
+  onNavigateBack: (options?: { allowResolver?: boolean; fallbackToTrigger?: boolean }) => boolean;
+  /** Register a product-owned back-target resolver (e.g. `@` file path fallback). */
+  registerNavigateBackResolver: (
+    resolver: ((span: { trigger: string; search: string }) => string | null) | null
+  ) => () => void;
   onMentionClick?: (mention: Mention) => void;
   getMentionChip?: MentionChipResolver;
 
-  pendingSelection: MentionSelectionRange | null;
-  onPendingSelectionChange: React.Dispatch<React.SetStateAction<MentionSelectionRange | null>>;
   dir: Direction;
   disabled: boolean;
   exactMatch: boolean;
@@ -276,10 +300,6 @@ interface MentionRootProps extends Omit<
 
   /** The default mention ranges rendered inside the input. */
   defaultMentions?: Mention[];
-
-  /** Keep text and atomic ranges in the same undo transaction. */
-  undoHistory?: boolean;
-  onHistoryRetainValues?: (values: ReadonlySet<string>) => void;
 
   /** Event handler called when mention ranges change. */
   onMentionsChange?: (mentions: Mention[]) => void;
@@ -402,8 +422,6 @@ const MentionRoot = React.forwardRef<RootElement, MentionRootProps>((props, forw
     onMentionsChange: onMentionsChangeProp,
     onMentionClick,
     getMentionChip,
-    undoHistory = false,
-    onHistoryRetainValues,
     value: valueProp,
     defaultValue,
     onValueChange,
@@ -517,65 +535,17 @@ const MentionRoot = React.forwardRef<RootElement, MentionRootProps>((props, forw
   });
   const mentions = mentionsState ?? EMPTY_MENTIONS;
   const setMentions = useFlushConsistentState(mentions, setMentionsState);
-  const [pendingSelection, setPendingSelection] = React.useState<MentionSelectionRange | null>(
-    null
-  );
-  const editHistory = React.useRef({
-    entries: [{ text: inputValue, mentions: [...mentions] }],
-    index: 0,
-    restoring: false,
-  });
-  React.useLayoutEffect(() => {
-    const history = editHistory.current;
-    if (disabled || readonly) return;
-    const publishRetainedValues = () =>
-      onHistoryRetainValues?.(
-        new Set(history.entries.flatMap((entry) => entry.mentions.map((mention) => mention.value)))
-      );
-    if (!undoHistory) {
-      history.entries = [{ text: inputValue, mentions: [...mentions] }];
-      history.index = 0;
-      publishRetainedValues();
-      return;
-    }
-    const current = history.entries[history.index];
-    const snapshot = { text: inputValue, mentions: [...mentions] };
-    if (history.restoring || current?.text === inputValue) {
-      history.entries[history.index] = snapshot;
-      history.restoring = false;
-      publishRetainedValues();
-      return;
-    }
-    history.entries.splice(history.index + 1);
-    history.entries.push(snapshot);
-    if (history.entries.length > 100) history.entries.shift();
-    history.index = history.entries.length - 1;
-    publishRetainedValues();
-  }, [disabled, inputValue, mentions, onHistoryRetainValues, readonly, undoHistory]);
-  const onHistoryMove = React.useCallback(
-    (direction: -1 | 1) => {
-      if (!undoHistory || disabled || readonly) return false;
-      const history = editHistory.current;
-      const nextIndex = history.index + direction;
-      const next = history.entries[nextIndex];
-      if (!next) return true;
-      history.index = nextIndex;
-      history.restoring = true;
-      setMentions([...next.mentions]);
-      setValue(getMentionValuesFromMentions(next.mentions));
-      setInputValue(next.text);
-      setOpen(false);
-      const caret =
-        direction < 0
-          ? Math.min(
-              inputRef.current ? getComposerSelection(inputRef.current).start : next.text.length,
-              next.text.length
-            )
-          : next.text.length;
-      setPendingSelection({ start: caret, end: caret, expectedValue: next.text });
-      return true;
+  const transactionDispatcherRef = React.useRef<TransactionDispatcher | null>(null);
+  const registerTransactionDispatcher = React.useCallback(
+    (dispatcher: TransactionDispatcher | null) => {
+      transactionDispatcherRef.current = dispatcher;
+      return () => {
+        if (transactionDispatcherRef.current === dispatcher) {
+          transactionDispatcherRef.current = null;
+        }
+      };
     },
-    [disabled, readonly, setInputValue, setMentions, setOpen, setValue, undoHistory]
+    []
   );
 
   const { filterStore, onItemsFilter, getIsItemVisible } = useFilterStore({
@@ -603,16 +573,77 @@ const MentionRoot = React.forwardRef<RootElement, MentionRootProps>((props, forw
     return getItems().filter((item) => !item.disabled);
   }, [getItems]);
 
+  const highlightedItemRef = React.useRef(highlightedItem);
+  highlightedItemRef.current = highlightedItem;
+  const openRef = React.useRef(open);
+  openRef.current = open;
+  const openHighlightFrameRef = React.useRef<number | null>(null);
+  // Stack of previous trigger spans pushed on each navigation drill-down so
+  // ArrowLeft and the Back button undo nested steps without learning product syntax.
+  const navStackRef = React.useRef<Array<{ prevSpan: string; nextSpan: string }>>([]);
+  const navigateBackResolverRef = React.useRef<
+    ((span: { trigger: string; search: string }) => string | null) | null
+  >(null);
+
+  const cancelOpenHighlightFrame = React.useCallback(() => {
+    if (openHighlightFrameRef.current !== null) {
+      cancelAnimationFrame(openHighlightFrameRef.current);
+      openHighlightFrameRef.current = null;
+    }
+  }, []);
+
+  const registerNavigateBackResolver = React.useCallback(
+    (resolver: ((span: { trigger: string; search: string }) => string | null) | null) => {
+      navigateBackResolverRef.current = resolver;
+      return () => {
+        if (navigateBackResolverRef.current === resolver) {
+          navigateBackResolverRef.current = null;
+        }
+      };
+    },
+    []
+  );
+
+  // Clear navigation history and cancel any pending open-highlight rAF on every
+  // close path (controlled `open={false}`, `autoCloseOnEmpty`, undo/redo, Escape).
+  React.useEffect(() => {
+    if (!open) {
+      navStackRef.current = [];
+      cancelOpenHighlightFrame();
+    }
+  }, [cancelOpenHighlightFrame, open]);
+
+  React.useEffect(() => cancelOpenHighlightFrame, [cancelOpenHighlightFrame]);
+
   const onOpenChange = React.useCallback(
     (nextOpen: boolean) => {
-      if (!nextOpen) preparation.cancel();
+      if (!nextOpen) {
+        preparation.cancel();
+        navStackRef.current = [];
+        cancelOpenHighlightFrame();
+      }
       if (nextOpen && filterStore.search && filterStore.itemCount === 0) {
         return;
       }
       setOpen(nextOpen);
       if (nextOpen) {
-        requestAnimationFrame(() => {
+        cancelOpenHighlightFrame();
+        openHighlightFrameRef.current = requestAnimationFrame(() => {
+          openHighlightFrameRef.current = null;
+          if (!openRef.current) return;
           const items = getEnabledItems();
+          // Preserve an already-valid highlight (such as a category restored
+          // on back navigation); only default to row 0 when nothing valid is active.
+          const current = highlightedItemRef.current;
+          if (
+            current &&
+            current.ref.current !== null &&
+            items.some(
+              (item) => item.value === current.value && item.ref.current === current.ref.current
+            )
+          ) {
+            return;
+          }
           const firstItem = items[0] ?? null;
           setHighlightedItem(firstItem);
         });
@@ -621,7 +652,7 @@ const MentionRoot = React.forwardRef<RootElement, MentionRootProps>((props, forw
         setVirtualAnchor(null);
       }
     },
-    [setOpen, getEnabledItems, filterStore, preparation]
+    [cancelOpenHighlightFrame, setOpen, getEnabledItems, filterStore, preparation]
   );
 
   const { onHighlightMove } = useListHighlighting({
@@ -657,57 +688,62 @@ const MentionRoot = React.forwardRef<RootElement, MentionRootProps>((props, forw
       const insertionPoint = input ? getComposerSelection(input).start : triggerIndex;
       const commit = (prepared: PreparedMention | null = null) => {
         const committedValue = payloadValue;
-        const splice: MentionSplice = {
-          replaceStart: triggerIndex,
-          replaceEnd: insertionPoint,
-          text: prepared?.text ?? mentionText,
-          suffix: isNavigating || prepared ? '' : ' ',
-          value: committedValue,
-          kind: selectedItem?.kind,
-          commitRange: !isNavigating && !prepared,
-          mentions: prepared?.mentions,
-        };
+        const suffix = isNavigating || prepared ? '' : ' ';
+        const text = prepared?.text ?? mentionText;
+        const commitRange = !isNavigating && !prepared;
 
-        // The text and caret do not depend on the existing ranges, so they are
-        // read from a range-less run rather than smuggled out of the updater —
-        // the updater stays pure, and `setMentions` keeps the functional form its
-        // flush-consistency contract requires.
-        const { value: newValue, caret: newCursorPosition } = applyMentionSplice(
-          sourceValue,
-          EMPTY_MENTIONS,
-          splice
+        const dispatched = transactionDispatcherRef.current?.(
+          {
+            kind: 'splice',
+            replaceStart: triggerIndex,
+            replaceEnd: insertionPoint,
+            text,
+            suffix,
+            commitMention: commitRange
+              ? { value: committedValue, kind: selectedItem?.kind }
+              : undefined,
+            mentions: prepared?.mentions,
+            history: 'push',
+          },
+          { suppressMenuUpdate: true }
         );
-        setMentions((prev) => applyMentionSplice(sourceValue, prev, splice).mentions);
 
-        setInputValue(newValue);
+        if (!dispatched) {
+          const splice: MentionSplice = {
+            replaceStart: triggerIndex,
+            replaceEnd: insertionPoint,
+            text,
+            suffix,
+            value: committedValue,
+            kind: selectedItem?.kind,
+            commitRange,
+            mentions: prepared?.mentions,
+          };
+          const { value: newValue } = applyMentionSplice(sourceValue, EMPTY_MENTIONS, splice);
+          setMentions((prev) => applyMentionSplice(sourceValue, prev, splice).mentions);
+          setInputValue(newValue);
+          if (!isNavigating) {
+            setValue((prev) => {
+              const next = [...(prev ?? [])];
+              for (const insertedValue of prepared
+                ? prepared.mentions.map((mention) => mention.value)
+                : [committedValue]) {
+                if (!next.includes(insertedValue)) next.push(insertedValue);
+              }
+              return next;
+            });
+          }
+        }
+
         if (isNavigating) {
           // Start work required by the destination before React commits the
           // rewritten trigger text. View-derived activation remains as a fallback
           // for typed/pasted navigation prefixes and direct triggers.
           selectedItem?.onMentionNavigate?.();
-        } else {
-          selectedItem?.onMentionSelect?.();
-          setValue((prev) => {
-            const next = [...(prev ?? [])];
-            for (const insertedValue of prepared
-              ? prepared.mentions.map((mention) => mention.value)
-              : [committedValue]) {
-              if (!next.includes(insertedValue)) next.push(insertedValue);
-            }
-            return next;
-          });
-        }
-
-        // Request cursor restoration through context instead of mutating input DOM
-        // directly. MentionInput applies this in a layout effect after controlled
-        // value is committed, which avoids timing races on mobile IME flows.
-        setPendingSelection({
-          start: newCursorPosition,
-          end: newCursorPosition,
-          expectedValue: newValue,
-        });
-
-        if (isNavigating) {
+          const prevSpan = sourceValue.slice(triggerIndex, insertionPoint);
+          if (prevSpan !== mentionText) {
+            navStackRef.current.push({ prevSpan, nextSpan: mentionText });
+          }
           // Keep the filter in step with what now sits between the trigger and the
           // caret, so the menu re-filters for the level we just descended into.
           filterStore.search = mentionText.startsWith(trigger)
@@ -717,6 +753,8 @@ const MentionRoot = React.forwardRef<RootElement, MentionRootProps>((props, forw
           setHighlightedItem(null);
           requestAnimationFrame(() => onItemsFilter());
         } else {
+          selectedItem?.onMentionSelect?.();
+          navStackRef.current = [];
           setOpen(false);
           setHighlightedItem(null);
           filterStore.search = '';
@@ -768,120 +806,233 @@ const MentionRoot = React.forwardRef<RootElement, MentionRootProps>((props, forw
       const requests = Array.isArray(request) ? request : [request];
       if (requests.length === 0) return;
       const input = inputRef.current;
-      const sourceValue = input ? getComposerText(input) : inputValue;
-      // Every insert reads the result of the previous one, then the controlled
-      // text and ranges are published once for the entire gesture.
-      const applyRequests = (initialMentions: Mention[]) => {
-        let result = { value: sourceValue, mentions: initialMentions, caret: sourceValue.length };
-        for (const entry of requests) {
-          const at = Math.max(0, Math.min(result.value.length, entry.at ?? result.value.length));
-          const replaceEnd = Math.max(at, Math.min(result.value.length, entry.replaceEnd ?? at));
-          result = applyMentionSplice(result.value, result.mentions, {
-            replaceStart: at,
-            replaceEnd,
-            prefix: resolveMentionInsertPrefix(result.value, at, entry.separate),
-            text: entry.text,
-            suffix: entry.suffix,
-            value: entry.value,
-            kind: entry.kind,
-            commitRange: !entry.mentions,
-            mentions: entry.mentions,
-          });
-        }
-        return result;
-      };
+      const shouldFocus = requests.every((entry) => entry.focus !== false);
+      const historyMode = requests.length === 1 && requests[0]?.history === 'merge' ? 'merge' : 'push';
 
-      const { value: newValue, caret } = applyRequests(EMPTY_MENTIONS);
-      setMentions((prev) => applyRequests(prev).mentions);
-      setInputValue(newValue);
-      setValue((prev) => {
-        const next = [...(prev ?? [])];
-        for (const entry of requests) {
-          for (const inserted of entry.mentions?.map((mention) => mention.value) ?? [entry.value]) {
-            if (!next.includes(inserted)) next.push(inserted);
+      const edits: ComposerSpliceEdit[] = requests.map((entry) => ({
+        replaceStart: entry.at,
+        replaceEnd: entry.replaceEnd,
+        separate: entry.separate,
+        prefix: entry.prefix,
+        text: entry.text,
+        suffix: entry.suffix,
+        commitMention: entry.mentions
+          ? undefined
+          : {
+              value: entry.value,
+              kind: entry.kind,
+              ...(entry.meta === undefined ? {} : { meta: entry.meta }),
+            },
+        mentions: entry.mentions,
+      }));
+
+      const dispatched = transactionDispatcherRef.current?.(
+        edits.length === 1
+          ? { kind: 'splice', ...edits[0]!, history: historyMode }
+          : { kind: 'batch-splice', splices: edits, history: 'push' },
+        { suppressMenuUpdate: true }
+      );
+
+      if (!dispatched) {
+        const sourceValue = input ? getComposerText(input) : inputValue;
+        const applyRequests = (initialMentions: Mention[]) => {
+          let result = { value: sourceValue, mentions: initialMentions, caret: sourceValue.length };
+          for (const entry of requests) {
+            const at = Math.max(0, Math.min(result.value.length, entry.at ?? result.value.length));
+            const replaceEnd = Math.max(at, Math.min(result.value.length, entry.replaceEnd ?? at));
+            result = applyMentionSplice(result.value, result.mentions, {
+              replaceStart: at,
+              replaceEnd,
+              prefix: `${resolveMentionInsertPrefix(result.value, at, entry.separate)}${entry.prefix ?? ''}`,
+              text: entry.text,
+              suffix: entry.suffix,
+              value: entry.value,
+              kind: entry.kind,
+              meta: entry.meta,
+              commitRange: !entry.mentions,
+              mentions: entry.mentions,
+            });
           }
-        }
-        return next;
-      });
-      setPendingSelection({ start: caret, end: caret, expectedValue: newValue });
+          return result;
+        };
+
+        const { value: newValue } = applyRequests(EMPTY_MENTIONS);
+        setMentions((prev) => applyRequests(prev).mentions);
+        setInputValue(newValue);
+        setValue((prev) => {
+          const next = [...(prev ?? [])];
+          for (const entry of requests) {
+            for (const inserted of entry.mentions?.map((mention) => mention.value) ?? [
+              entry.value,
+            ]) {
+              if (!next.includes(inserted)) next.push(inserted);
+            }
+          }
+          return next;
+        });
+      }
+
       // An open menu was anchored to a trigger span that just moved, and the
       // caret is no longer in it. Same teardown a commit does.
       setOpen(false);
       setHighlightedItem(null);
+      navStackRef.current = [];
       filterStore.search = '';
-      // The gesture that inserts this happened outside the input (a drop, a
-      // toolbar action), so the caret restoration above lands on an input the
-      // user is not in. Typing is the expected next step, so take focus.
-      input?.focus({ preventScroll: true });
+      if (shouldFocus) {
+        // The gesture that inserts this happened outside the input (a drop, a
+        // toolbar action), so the caret restoration above lands on an input the
+        // user is not in. Typing is the expected next step, so take focus.
+        input?.focus({ preventScroll: true });
+      }
     },
     [filterStore, inputValue, setInputValue, setMentions, setOpen, setValue]
   );
 
-  const onNavigateBack = React.useCallback(() => {
-    const input = inputRef.current;
-    if (!input) return false;
-    const text = getComposerText(input);
-    const caretPosition = getComposerSelection(input).start;
-    const triggerIndex = text.lastIndexOf(trigger, caretPosition);
-    if (triggerIndex === -1) return false;
-
-    const caret = triggerIndex + trigger.length;
-    const nextValue = text.slice(0, caret) + text.slice(caretPosition);
-    setInputValue(nextValue);
-    // Same reason as `onMentionAdd`: MentionInput restores the caret once it has
-    // rendered this exact value, because touching the DOM selection here races
-    // the controlled value commit.
-    setPendingSelection({ start: caret, end: caret, expectedValue: nextValue });
-    filterStore.search = '';
-    setHighlightedItem(null);
-    requestAnimationFrame(() => onItemsFilter());
-    return true;
-  }, [filterStore, onItemsFilter, setInputValue, trigger]);
-
-  const onMentionsRemove = React.useCallback(
-    (mentionsToRemove: Mention[]) => {
-      const inputText = getComposerText(inputRef.current);
-      setMentions((prev) => {
-        // must match their actual order in the text
-        const removed = [...mentionsToRemove].sort((a, b) => a.start - b.start);
-
-        const newMentions = prev
-          .filter((mention) => {
-            const isRemoved = removed.some(
-              (m) => m.start === mention.start && m.end === mention.end
-            );
-            return !isRemoved;
-          })
-          .map((mention) => {
-            // Shift mentions
-            const shift = removed
-              .filter((r) => r.start < mention.start)
-              .reduce((acc, r) => {
-                const mentionLength = r.end - r.start;
-                const hasTrailingSpace = inputText[r.end] === ' ';
-                return acc + mentionLength + (hasTrailingSpace ? 1 : 0);
-              }, 0);
-
-            return {
-              ...mention,
-              start: mention.start - shift,
-              end: mention.end - shift,
-            };
-          });
-
-        setValue((prevValues) => {
-          const valuesInMentions = new Set(
-            newMentions
-              .filter((mention) => mention.kind !== 'pasted_text')
-              .map((mention) => mention.value)
-          );
-          return (prevValues ?? []).filter((v) => valuesInMentions.has(v));
-        });
-
-        return newMentions;
+  const onReplaceRange = React.useCallback(
+    (
+      start: number,
+      end: number,
+      text: string,
+      options?: { history?: 'push' | 'merge'; focus?: boolean }
+    ) => {
+      if (disabled || readonly) return false;
+      const input = inputRef.current;
+      const dispatched = transactionDispatcherRef.current?.({
+        kind: 'splice',
+        replaceStart: start,
+        replaceEnd: end,
+        text,
+        history: options?.history ?? 'push',
       });
+      if (!dispatched) {
+        const sourceValue = input ? getComposerText(input) : inputValue;
+        const safeStart = Math.max(0, Math.min(sourceValue.length, start));
+        const safeEnd = Math.max(safeStart, Math.min(sourceValue.length, end));
+        const nextValue = `${sourceValue.slice(0, safeStart)}${text}${sourceValue.slice(safeEnd)}`;
+        const delta = text.length - (safeEnd - safeStart);
+        let updatedMentions: Mention[] | null = null;
+        setMentions((prev) => {
+          const next = applyTextEditToMentions(prev, safeStart, safeEnd, delta);
+          if (areMentionsEqual(prev, next)) return prev;
+          updatedMentions = next;
+          return next;
+        });
+        if (updatedMentions !== null) {
+          setValue(getMentionValuesFromMentions(updatedMentions));
+        }
+        setInputValue(nextValue);
+      }
+      if (options?.focus) {
+        input?.focus({ preventScroll: true });
+      }
+      return true;
+    },
+    [disabled, inputValue, readonly, setInputValue, setMentions, setValue]
+  );
+
+  const onHydrateMentions = React.useCallback(
+    (expectedText: string, hydratedMentions: readonly Mention[], hydratedValues: readonly string[]) => {
+      if (hydratedMentions.length === 0) return true;
+      if (transactionDispatcherRef.current) {
+        return transactionDispatcherRef.current(
+          {
+            kind: 'hydrate-mentions',
+            expectedText,
+            mentions: hydratedMentions,
+          },
+          { suppressMenuUpdate: true }
+        );
+      }
+      setMentions((prev) => {
+        const kept = [...prev];
+        const covers = (start: number, end: number) =>
+          kept.some((range) => start < range.end && end > range.start);
+        for (const mention of [...hydratedMentions].sort((a, b) => a.start - b.start)) {
+          if (covers(mention.start, mention.end)) continue;
+          kept.push(mention);
+        }
+        return kept.sort((a, b) => a.start - b.start);
+      });
+      setValue((prev) => Array.from(new Set([...(prev ?? []), ...hydratedValues])));
+      return true;
     },
     [setMentions, setValue]
+  );
+
+  const onNavigateBack = React.useCallback(
+    (options?: { allowResolver?: boolean; fallbackToTrigger?: boolean }) => {
+      const input = inputRef.current;
+      if (!input) return false;
+      const text = getComposerText(input);
+      const caretPosition = getComposerSelection(input).start;
+      const triggerIndex = text.lastIndexOf(trigger, caretPosition);
+      if (triggerIndex === -1) return false;
+
+      const currentSpan = text.slice(triggerIndex, caretPosition);
+      const currentSearch = currentSpan.slice(trigger.length);
+      let replacement: string | null = null;
+
+      // Prefer undoing the exact recorded drill-down step when returning from
+      // the span we navigated into; otherwise consult the caller's resolver if opted in.
+      const matchedIndex = navStackRef.current.findLastIndex(
+        (entry) => entry.nextSpan === currentSpan
+      );
+      if (matchedIndex !== -1) {
+        replacement = navStackRef.current[matchedIndex]!.prevSpan;
+        navStackRef.current.length = matchedIndex;
+      } else {
+        if (options?.allowResolver) {
+          replacement =
+            navigateBackResolverRef.current?.({ trigger, search: currentSearch }) ?? null;
+        }
+        if (replacement === null) {
+          if (options?.fallbackToTrigger === false) return false;
+          replacement = trigger;
+        }
+        navStackRef.current.length = 0;
+      }
+
+      const dispatched = transactionDispatcherRef.current?.(
+        {
+          kind: 'splice',
+          replaceStart: triggerIndex,
+          replaceEnd: caretPosition,
+          text: replacement,
+          suffix: '',
+          history: 'push',
+        },
+        { suppressMenuUpdate: true }
+      );
+      if (!dispatched) {
+        const splice: MentionSplice = {
+          replaceStart: triggerIndex,
+          replaceEnd: caretPosition,
+          text: replacement,
+          suffix: '',
+          value: '',
+          commitRange: false,
+        };
+        const { value: nextValue } = applyMentionSplice(text, EMPTY_MENTIONS, splice);
+        let updatedMentions: Mention[] | null = null;
+        setMentions((prev) => {
+          const nextMentions = applyMentionSplice(text, prev, splice).mentions;
+          if (areMentionsEqual(prev, nextMentions)) return prev;
+          updatedMentions = nextMentions;
+          return nextMentions;
+        });
+        if (updatedMentions !== null) {
+          setValue(getMentionValuesFromMentions(updatedMentions));
+        }
+        setInputValue(nextValue);
+      }
+      filterStore.search = replacement.startsWith(trigger)
+        ? replacement.slice(trigger.length)
+        : replacement;
+      setHighlightedItem(null);
+      requestAnimationFrame(() => onItemsFilter());
+      return true;
+    },
+    [filterStore, onItemsFilter, setInputValue, setMentions, setValue, trigger]
   );
 
   return (
@@ -911,13 +1062,13 @@ const MentionRoot = React.forwardRef<RootElement, MentionRootProps>((props, forw
       onMentionsChange={setMentions}
       onMentionAdd={onMentionAdd}
       onMentionInsert={onMentionInsert}
-      onHistoryMove={onHistoryMove}
+      onReplaceRange={onReplaceRange}
+      onHydrateMentions={onHydrateMentions}
+      registerTransactionDispatcher={registerTransactionDispatcher}
       onNavigateBack={onNavigateBack}
-      onMentionsRemove={onMentionsRemove}
+      registerNavigateBackResolver={registerNavigateBackResolver}
       onMentionClick={onMentionClick}
       getMentionChip={getMentionChip}
-      pendingSelection={pendingSelection}
-      onPendingSelectionChange={setPendingSelection}
       dir={dir}
       disabled={disabled}
       exactMatch={exactMatch}

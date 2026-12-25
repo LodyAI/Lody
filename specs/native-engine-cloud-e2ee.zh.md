@@ -1,6 +1,6 @@
 # native 引擎上的云同步与加密工作区
 
-Status: draft
+Status: draft · 已实现的部分已批准（[批准记录](../.agents/notes/implemented/architecture/2026-10-28-e2ee-spec-approval.zh.md#2026-12-23-的已实现状态)）
 Translation: current
 
 [English](native-engine-cloud-e2ee.md)
@@ -13,11 +13,11 @@ Translation: current
 
 第 9 节再加入 Prompt Shortcuts、Code Collab 文件索引和 Today 每日页。
 
-这条路径由默认关闭的开关控制。云工作区和加密（E2EE）工作区仍然走旧的 JS loro-repo 路径。
+这条路径由默认关闭的开关控制。开关关闭时，云工作区和加密（E2EE）工作区走旧的 JS loro-repo 路径。
 
 用户在这台桌面上登录后，期望云工作区和加密工作区的行为和现在一样。手机、Web 和旧版桌面在同一个工作区里照常工作。服务端始终看不到明文。
 
-本 Spec 决定 native 引擎如何接入这些工作区。它只是设计，不改产品代码。
+本 Spec 决定 native 引擎如何接入这些工作区。
 
 ## Owner 决定
 
@@ -39,7 +39,7 @@ native 房间同步到**现有的 Loro Streams stream，使用现有格式**：
 
 - **stream**：同一个 bucket，同样的 `<workspaceId>:meta`、`:s:`、`:schedule:`、`:pc:`、`:wf:`、`:mf:`、`:sr`、`:shortcut-index`、`:shortcut:`、`:fi:`、`:fis:`、`:td:` stream id，即 SDK 里的 Lody 路由表；
 - **格式**：带长度前缀的 update 追加、共享的快照编码，以及 HEAD/bootstrap 追赶；
-- **加密工作区**：LSCE v2（provider header 为 `[3]`/`[4]`）、基于命名空间 `lody-e2ee:<genesis>` 的 loro-repo 房间 AAD 包装，以及使用 deviceId 和 ECDSA-P384 签名的[内容帧 v1](e2ee/formats-v1.zh.md#11-内容帧-v1)。
+- **加密工作区**：LSCE v2（provider header 为 `[3]`/`[4]`）、基于命名空间 `lody-e2ee:<genesis>` 的 loro-repo 房间 AAD 包装（Roost 历史 stream 直接使用 envelope AAD，不加这层包装，见第 7 节），以及使用 deviceId 和 ECDSA-P384 签名的[内容帧 v1](e2ee/formats-v1.zh.md#11-内容帧-v1)。
 
 已有的线上格式和持久化格式都不改，本设计也不需要改。后量子修订为所有客户端更换内容帧，并非本设计引起；引擎写出的帧与 JS 客户端相同。格式一致，因此：
 
@@ -113,14 +113,16 @@ daemon 仍然像现在一样，通过它已经在监听的 Meta 和机器房间�
 
 对加密工作区，关闭开关总会生效，即使引擎里还有没能上传的行。daemon 把这些行回写进自己的旧存储，再由旧客户端上传。限制（owner 于 2026-12-03 在协调会话里批准）：只在"关闭原生、且有待上传积压"时发生。积压里可能有桌面写入者写的行，它们会由 daemon 的旧客户端以机器的签名上传。两个身份属于同一成员，但这些行的署名会变成机器。
 
+**当前状态（发布暂停期）：** 对云工作区（普通和加密），上述自动回写已暂停。开关关闭时，daemon 直接打开旧存储，不读取引擎的 outbox。只存在于引擎里的行留在它的本地存储中：既没有丢失，也不会上传，直到另行恢复（见[设计文档](../.agents/docs/native-workspace-meta.md)）。
+
 **打开开关：** 旧存储里可能有远端从未确认的写入（离线写的，或被拒收的）。引擎接管时它们不会丢失，也不会被隐藏。每个进程各自补传自己的写入：daemon 以它的机器写入者排进上传队列；桌面端把它们当作普通写入交给 main，main 用会话写入规则检查后，以桌面写入者排进上传队列。远端已经确认过的写入不会被重新签名。会话的对话轮次要等引擎拿到远端已确认的历史后才补写，这样它们会排在那段历史之后；在此之前先不补，离线时这类会话可能暂时看不到这些轮次。限制：桌面端把 Meta 修改作为新的元数据命令补写，时间戳是补写的时刻，所以一次离线修改可能盖过其他设备在此期间对同一字段的修改。daemon 导入自己的修改时保留原时钟。
 
 **回滚手段与诊断：** 以下由 owner 于 2026-11-30 在协调会话里批准，目的是上线后出了问题看得到、退得回。
 
 - _环境变量：_ `LODY_NATIVE_WORKSPACE_META` 和 `LODY_NATIVE_E2EE` 是打开原生引擎的唯一方式，用于开发和测试。main 每次启动只解析一次，再把结果交给 daemon。改动在重启后生效；关闭时走上面的路径。
 - _设置开关（已隐藏）：_ 桌面端设置里原有一个"实验：原生引擎"开关，存在本机。owner 在 2026-12-04 的协调会话里决定对所有人隐藏，包括团队成员，以免用户出于好奇自己打开。以前保存的值不再让原生引擎生效，因为看不到开关的人无从知道它开着：升级后的下一次启动回到旧路径，并走上面的关闭路径。以后任何面向用户的原生入口（包括这个开关）都要先经过 owner 批准。
-- _远程开关（仅 Cloud 构建）：_ `nativeEngine:getSwitch` 返回 `{ disabled }`，是一个全局标志，不带权限逻辑。"禁用"优先于环境变量。桌面端缓存最后一次拿到的值，离线启动沿用缓存；从没拿到过就由环境变量决定。正在运行的引擎在下次启动时生效，并提示用户重启。本地构建不发产品云请求，没有远程开关。
-- _诊断：_ 机器的问题报告新增原生引擎一节：开关及其来源；引擎版本和连接状态；宿主启动、接管、断开、重连、卡住、迁移失败和回写失败的次数，以及最近几次距今的整分钟数；宿主的加固记录；被报告工作区请求的实时传输方式，以及每个 remote 的健康状态、待上传、已封装和未封装的 outbox 行数、被阻塞的房间、解密失败次数，和最近一次错误的类别（`tls_untrusted`、`network`、`auth`、`server` 或 `other`，在设备上判定，错误原文不发送）。只包含计数、分钟数、状态和短代码，绝不包含 ID、绝对时间、密钥材料、明文、token、URL 或自由文本错误。加密工作区的报告只带这一节（第 6 节）。此外还根据引擎的同步计数（0.2.0-next.2 起）报告每个 remote 按实际所用传输方式统计的实时房间数、WebSocket 退回 SSE 的次数和 WebSocket 重连次数、距最近一次成功拉取和推送的整分钟数，以及工作区按原因（解密、签名、未准入的写入者、缺少密钥、没有 provider）统计的解密失败次数。引擎不提供这些计数时不报告这几项。
+- _远程开关（仅 Cloud 构建）：_ `nativeEngine:getSwitch` 返回 `{ disabled }`，是一个全局标志，不带权限逻辑。"禁用"优先于环境变量。桌面端缓存最后一次拿到的值，离线启动沿用缓存；从没拿到过就由环境变量决定。正在运行的引擎在下次启动时生效，并提示用户重启。本地构建不发产品云请求，没有远程开关。当前状态：没有客户端读取这个标志。桌面端只按环境变量解析开关，所以"禁用"目前不起作用。
+- _诊断：_ 机器的问题报告新增原生引擎一节：开关及其来源；引擎版本和连接状态；宿主启动、接管、断开、重连、卡住、迁移失败和回写失败的次数，以及最近几次距今的整分钟数；宿主的加固记录；被报告工作区请求的实时传输方式，以及每个 remote 的健康状态、待上传、已封装和未封装的 outbox 行数、被阻塞的房间、打开失败次数，和最近一次错误的类别（`tls_untrusted`、`network`、`auth`、`server` 或 `other`，在设备上判定，错误原文不发送）。只包含计数、分钟数、状态和短代码，绝不包含 ID、绝对时间、密钥材料、明文、token、URL 或自由文本错误。加密工作区的报告只带这一节（第 6 节）。此外还根据引擎的同步计数（0.2.0-next.2 起）报告每个 remote 按实际所用传输方式统计的实时房间数、WebSocket 退回 SSE 的次数和 WebSocket 重连次数、距最近一次成功拉取和推送的整分钟数，以及工作区按原因（解密、签名、未准入的写入者、缺少密钥、没有 provider）统计的打开失败次数。引擎不提供这些计数时不报告这几项。
 
 ### 5. 加密工作区：加解密由引擎完成
 
@@ -138,38 +140,39 @@ main 和 daemon 里的 core 保留所有授权决定：账本验证、密钥接�
 
 **由谁安装**：Electron main 为个人设备安装，daemon 为机器身份安装。renderer 从不安装任何东西，也拿不到密钥材料。
 
-**通知机制**：每个触发点只有一个推送方，每次只推送一种内容：
+**通知机制**：每个触发点只有一个推送方。除下表最后三行外，推送方每次都运行同一个幂等的全量同步（`EngineKeyringSync.sync`）；表中写的是该触发点真正带来的变化：
 
 | 触发点 | 推送方 | 引擎收到什么 |
 | ------ | ------ | ------------ |
 | 内容打开准入通过，且 core 里已有可用密钥 | main 或 daemon | 全量安装 |
 | 新 epoch 在 core 里提交并安装 | 同上 | 安装该 epoch，再把封装 epoch 切过去 |
 | 账本前进或有新设备准入 | 同上 | 准入新的公钥 |
-| 本设备失去写权限（Guest、角色变更、15 分钟 epoch 预算用尽） | 同上 | 暂停该写入者的封装和快照上传；准入和旧 epoch 保留 |
-| 本设备所属成员被移除，或本设备被吊销 | 同上 | 清除 keyring，删除 remote，删除命名空间 |
+| 本设备失去写权限（Guest、角色变更、15 分钟 epoch 预算用尽） | 同上 | 暂停该写入者的封装，并关闭该命名空间的快照上传策略；准入和旧 epoch 保留 |
 | 宿主重启、重连或交接给新 build | 同上，在重连时 | 全量重装（keyring 不落盘） |
+| 工作区要求更新版本的应用 | 同上 | 暂停该写入者的接收和封装；密钥保留 |
+| 本设备所属成员被移除 | 同上 | 删除 remote，删除命名空间；删除命名空间时一并清除 keyring |
+| 本设备被吊销，但成员仍在 | 同上 | 暂停封装并移除该写入者的签名私钥；只有本安装中没有其他有效身份时，才删除 remote 和命名空间（owner 决定，2026-11-22） |
 
 被吊销或被移除成员的公钥仍保留准入，他们的历史帧因此仍然可读，这是 core 的要求。密钥到达之前写入的行停在 `protection_blocked`，不会回退到任何其他方式。
 
 **为什么不会泄露给其他应用**：
 
 - **只写不读**：引擎没有任何返回密钥材料的请求。它只提供内容封装和解封，不提供通用签名接口。
-- **只有本用户能访问**：socket 和 `engine.json` 的权限都是 0600，位于该用户的数据目录里。
+- **只有本用户能访问**：在 macOS 和 Linux 上，socket 和 `engine.json` 的权限都是 0600，位于该用户的数据目录里。路径过长、放不下 socket 时，socket 放在 `/tmp` 下权限为 0700 的私有目录里。Windows 使用命名管道。
 - **只有一条通道**：密钥只从 main 或 daemon 经二进制帧发给引擎，不经过 renderer、磁盘、JSON 或日志。
 - **写入者绑定连接（K1）**：只有安装了某个写入者签名私钥的那条连接，才能以该写入者身份封装内容。其他本机进程手上没有私钥可装，也用不了别人装进来的私钥。
 
-**接受的代价**：宿主成为第三个在内存里持有密钥和设备签名私钥的进程。owner 接受这一点，因为数据进程是 Lody 自己管理的受信任进程。唯一的缓解措施是：宿主进程关闭 core dump，不接入崩溃上报。
+**接受的代价**：宿主成为第三个在内存里持有密钥和设备签名私钥的进程。owner 接受这一点，因为数据进程是 Lody 自己管理的受信任进程。唯一的缓解措施是：宿主进程不接入崩溃上报，并在 macOS 和 Linux 上关闭 core dump。core dump 这一项目前还不覆盖 Windows。
 
-**移除与清理**：凭据确认成员被移除或本设备被吊销时，Lody 依次：
+**移除与清理**：凭据确认成员被移除，或本设备被吊销且本安装中没有其他有效身份时，Lody 依次：
 
-1. 在该工作区的身份记录旁写一个持久的"待清除"标记；
-2. 清除 keyring；
-3. 删除 remote；
-4. 删除命名空间（E1）。
+1. 写一个持久的"待清除"标记（引擎数据目录下的 `pending-wipes/`）；
+2. 删除 remote；
+3. 删除命名空间（E1），同时清除它的 keyring。
 
 `dropNamespace` 成功返回即为完成确认，只有它能清掉标记。
 
-如果当时宿主不在线：keyring 不落盘，所以本来就没有要清的密钥。下次连接时，Lody 先补完第 2–4 步，再处理该命名空间的任何其他请求。标记存在期间，内容打开准入拒绝该命名空间。清除失败时报告并重试，不阻塞其他工作。
+如果当时宿主不在线：keyring 不落盘，所以本来就没有要清的密钥。下次连接时，Lody 先补完第 2–3 步，再处理该命名空间的任何其他请求。标记存在期间，打开该命名空间会先完成清除；删除失败则打开失败。清除失败时在下次连接时重试，不阻塞其他工作。
 
 **不变的规则**：
 
@@ -270,7 +273,7 @@ owner 于 2026-12-05 在协调会话中决定：这三类数据在同一个开�
 
 | 编号 | 阻塞 | 原语（草案） |
 | ---- | ---- | ------------ |
-| K0 | E2EE | **宿主内的 keyring**：现在 `ContentKeyring` 跑在 napi 客户端进程里，宿主协议也没有安装请求。需要新增走二进制帧的安装请求：`keyringConfigure(ns, genesis)`、`keyringInstallEpoch`、`keyringSetSigner(ns, writer, signingKey)`、`keyringAdmit`、`keyringClear`。宿主在清除、删除命名空间、交接和退出时清零；没有任何请求返回密钥材料。 |
+| K0 | E2EE | **宿主内的 keyring**：走二进制帧的安装请求：`keyringConfigure(ns, genesis, { contentVersion: 1 })`、`keyringInstallEpoch`、`keyringSetDeviceSigner(ns, writer, deviceId, signingKey)`、`keyringAdmitDevices`、`keyringClear`。Lody 使用这组 content-v1 接口；`keyringSetSigner` 和 `keyringAdmit` 是旧的 content-v0 接口，不能封装加密的 Roost 房间。宿主在清除、删除命名空间、交接和退出时清零；没有任何请求返回密钥材料。 |
 | K1 | E2EE | **写入者绑定连接**：只有安装了写入者 W 签名私钥的那条连接，才能以 W 的身份写入和封装。 |
 | K2 | E2EE | **封装策略与准入分离**：`keyringSetSealEpoch(ns, epoch)`，以及 `keyringHoldSealing(ns, writer)` / `release`。暂停封装时保留准入和旧 epoch，这一点与 `revokeWriterPubkey` 不同。 |
 | S1 | 云同步 | 按房间的实时订阅与拉取：`setRoomInterest(ns, rooms, {live})`、`syncRooms(ns, rooms)`。同时修正二进制 Loro-update 订阅，使它也计入订阅。 |
@@ -295,8 +298,6 @@ npm 发布版必须包含发布构建用到的全部原语。0.1.0 早于其中�
 | 2    | 普通云工作区复用同一核心。                                                                                                                                                                   | 打开 native 跑 CLOUDSYNC-001 和 cloud journey；layer-B 的 WAN 配置；W6 时钟偏差；关闭后再打开开关。                                                                                                                                                         | 同阶段 1。                                                                              | 约 500         |
 | 3    | 观察期后默认打开，再删除桌面和 daemon 的旧路径。Web 和手机不变。`streams-crdt` 保留：presence、machine-monitor 和 prompt-suggestions 把它当临时通道使用。                                                                                                                             | 完整的 `verify:release`。                                                                                                                                                                                                                                   | 回退发布。                                                                              | 净减少         |
 
-私有仓库的测试工具目前还没有 native 设备角色，阶段 1 需要补上。
-
 ## 待 owner 决定的问题
 
 没有。
@@ -317,5 +318,5 @@ npm 发布版必须包含发布构建用到的全部原语。0.1.0 早于其中�
     - `rust/crates/loro-repo-types`：没有 keyring 请求；
     - `rust/docs/architecture.md` 和 `lody-routes` 路由表。
   - Lody：[Workspace Streams 内容边界](workspace-streams-content.zh.md)、[E2EE 基础](e2ee-foundations.zh.md)、[白皮书](e2ee/whitepaper.zh.md)、[平台 E2EE 规则](../packages/platform/AGENTS.md#e2ee-workspace-control)、[core 不变量](../packages/e2ee-core/INVARIANTS.md)、[密钥规则](../packages/e2ee-core/src/internal/keys/AGENTS.md)、[客户端规则](../packages/e2ee-client/AGENTS.md)、[bootstrap 指南](../.agents/docs/e2ee-workspace-bootstrap.zh.md)。
-- **未执行**：尚未运行任何验证。SDK 内部只用它自己重新实现的 content-v0 测过 keyring 与 core 一致；阶段 0 改用真实的 core 包测试。
+- **keyring 与 core 一致**：[`engine-keyring.test.ts`](../packages/e2ee-core/test/keys/engine-keyring.test.ts) 用真实的 core 包测试 SDK keyring。
 - **后端**：只属于后端的细节放在私有仓库的设计文档里。

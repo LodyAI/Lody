@@ -60,6 +60,13 @@ test('the build embeds the cloud composition a standalone install cannot supply,
   assert.equal(plan.env.LODY_BUILD_AUTH_URL, endpoints.LODY_AUTH_URL);
   assert.equal(plan.env.LODY_BUILD_AUTH_SITE_URL, endpoints.LODY_AUTH_SITE_URL);
   assert.equal(plan.env.LODY_BUILD_SERVER_URL, endpoints.LODY_SERVER_URL);
+  assert.equal(
+    planRustDaemonBuild({
+      platform: 'linux-x64',
+      env: { ...endpoints, LODY_DAEMON_VERSION: '0.124.0-nightly.3' },
+    }).env.LODY_BUILD_RELEASE_VERSION,
+    '0.124.0-nightly.3'
+  );
   // Dependency build scripts run with this environment, so no signing credential may be in it.
   const secrets = {
     MACOS_CERTIFICATE_P12_BASE64: 'p12',

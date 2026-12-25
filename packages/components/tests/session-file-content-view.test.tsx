@@ -50,6 +50,7 @@ import { useSessionFileActions } from '../src/hooks/use-session-file-actions';
 import { SessionFileActionsMenu } from '../src/components/sessions/session-file-actions-menu';
 import { DiffFileHeaderActions } from '../src/ui/diff-viewer/diff-file-header-actions';
 import { DetachedPanelWindowPortal } from '../src/components/sessions/side-panel/detached-panel-window';
+import { __resetFileViewerViewStateCacheForTests } from '../src/components/sessions/side-panel/file-viewer-view-state-cache';
 import { SESSION_DEEP_LINK_EVENT } from '../src/lib/session-deep-link';
 
 const i18n = createTestI18n();
@@ -102,6 +103,7 @@ const monacoMockState = vi.hoisted(() => ({
   emitInitialContentChange: false,
   onContentChange: undefined as ((text: string) => void) | undefined,
   readOnly: undefined as boolean | undefined,
+  lastMountInitialText: undefined as string | undefined,
 }));
 
 vi.mock('../src/components/sessions/session-monaco-text-viewer', async () => {
@@ -116,6 +118,7 @@ vi.mock('../src/components/sessions/session-monaco-text-viewer', async () => {
       monacoMockState.readOnly = props.readOnly;
       React.useEffect(() => {
         monacoMockState.mountCount += 1;
+        monacoMockState.lastMountInitialText = props.text;
         if (monacoMockState.emitInitialContentChange) {
           props.onContentChange?.(props.text);
         }
@@ -198,6 +201,7 @@ afterEach(() => {
   monacoMockState.readOnly = undefined;
   mainClipboard.text = '';
   sharedCodeCollabTextState = createCodeCollabSessionFileProviderTextState();
+  __resetFileViewerViewStateCacheForTests();
   delete window.__LODY_ELECTRON__;
   delete window.ipc;
   vi.unstubAllGlobals();
@@ -2258,5 +2262,96 @@ describe('failed file preview recovery', () => {
     await clickSave(view);
     await flushMicrotasks();
     expect(saveText).toHaveBeenCalledWith('t:live', 'let value = 42;');
+  });
+
+  it('restores unsaved edits across unmount and remount when detaching or docking a writable file', async () => {
+    const provider = createFakeSessionFileProvider({
+      files: [
+        { path: 'notes.txt', fileId: 'f:notes', kind: 'text', sourceState: 'live-collaborative' },
+      ],
+      snapshots: {
+        'notes.txt': { kind: 'text', text: 'Original line' },
+      },
+    });
+    const saveText = vi.spyOn(provider, 'saveText');
+    const renderTextEditor = () => (
+      <SessionFileContentView
+        sessionId={session.id}
+        session={session}
+        filePath="notes.txt"
+        fileId="f:notes"
+        fileProvider={provider}
+        fileProviderRole="write"
+        active
+      />
+    );
+
+    const view = await render(renderTextEditor());
+    await act(async () => {
+      currentStore!.set(setWorkspaceContextAtom, {
+        workspaceId: 'ws-1' as WorkspaceId,
+        slug: 'local',
+      });
+    });
+    await flushMicrotasks();
+    await act(async () => {
+      monacoMockState.onContentChange?.('Original line\nUnsaved paragraph');
+    });
+    expect(view.textContent).toContain('Unsaved');
+
+    // Unmount and remount (simulating cross-Document detach or off-session redock).
+    await rerender(null);
+    await flushMicrotasks();
+    await rerender(renderTextEditor());
+    await flushMicrotasks();
+    expect(view.textContent).toContain('Unsaved');
+    expect(monacoMockState.lastMountInitialText).toBe('Original line\nUnsaved paragraph');
+    expect(view.querySelector('[data-testid="monaco-viewer"]')?.getAttribute('data-text')).toBe(
+      'Original line\nUnsaved paragraph'
+    );
+
+    await clickSave(view);
+    await flushMicrotasks();
+    expect(saveText).toHaveBeenCalledWith('f:notes', 'Original line\nUnsaved paragraph');
+  });
+
+  it('shows a Diff | File segmented toggle when onOpenDiff is provided and switches back to diff', async () => {
+    const onOpenDiff = vi.fn();
+    const provider = createFakeSessionFileProvider({
+      files: [{ path: 'src/auth.ts', kind: 'text', sourceState: 'live-collaborative' }],
+      snapshots: { 'src/auth.ts': { kind: 'text', text: 'export const ok = true;\n' } },
+    });
+    const view = await render(
+      <SessionFileContentView
+        sessionId={session.id}
+        session={session}
+        filePath="src/auth.ts"
+        fileProvider={provider}
+        onOpenDiff={onOpenDiff}
+        active
+      />
+    );
+    await flushMicrotasks();
+
+    const viewModeTabs = view.querySelector('[role="tablist"][aria-label="View mode"]');
+    expect(viewModeTabs).not.toBeNull();
+    const diffTab = [...viewModeTabs!.querySelectorAll<HTMLButtonElement>('[role="tab"]')].find(
+      (btn) => btn.textContent === 'Diff'
+    );
+    const fileTab = [...viewModeTabs!.querySelectorAll<HTMLButtonElement>('[role="tab"]')].find(
+      (btn) => btn.textContent === 'File'
+    );
+    expect(fileTab?.getAttribute('aria-selected')).toBe('true');
+    expect(diffTab?.getAttribute('aria-selected')).toBe('false');
+
+    await act(async () => {
+      fileTab?.click();
+    });
+    expect(onOpenDiff).not.toHaveBeenCalled();
+
+    await act(async () => {
+      diffTab?.click();
+    });
+    expect(onOpenDiff).toHaveBeenCalledWith('src/auth.ts');
   });
 });

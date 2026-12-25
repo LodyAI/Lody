@@ -60,9 +60,9 @@ export function useSessionAgentSwitch(args: {
   sessionRuntimeConfig: SessionConversationConfig | null;
   sessionRuntimeAvailableCommands?: AcpCommandSummary[];
   isEmptyConversation: boolean;
-  isChildSession: boolean;
+  allowEmptyAgentSelection: boolean;
   hasRuntime: boolean;
-  onUpdateEmptyChildAgent: (config: AgentConfigMeta) => void;
+  onUpdateEmptyAgent: (config: AgentConfigMeta) => void;
 }) {
   const {
     session,
@@ -74,13 +74,13 @@ export function useSessionAgentSwitch(args: {
     sessionRuntimeConfig,
     sessionRuntimeAvailableCommands,
     isEmptyConversation,
-    isChildSession,
+    allowEmptyAgentSelection,
     hasRuntime,
   } = args;
 
   const sessionMachine = useAtomValue(getMachineMetaByIdAtomFamily(session.machineId));
   const machineAgentConfigs = useAtomValue(getAgentConfigsByMachineAtomFamily(session.machineId));
-  const stableUpdateEmptyChildAgent = useStableCallback(args.onUpdateEmptyChildAgent);
+  const stableUpdateEmptyAgent = useStableCallback(args.onUpdateEmptyAgent);
 
   const pendingRevisionRef = useRef(0);
   const [trackedSessionId, setTrackedSessionId] = useState(session.id);
@@ -196,9 +196,19 @@ export function useSessionAgentSwitch(args: {
       if (!hasRuntime) return;
       const config = machineAgentConfigs.find((item) => item.id === selection.agentId);
       if (!config) return;
-      if (isEmptyConversation && isChildSession) {
+      if (isEmptyConversation) {
+        if (!allowEmptyAgentSelection || session.isArchived === true) return;
         clearPendingSwitch();
-        stableUpdateEmptyChildAgent(config);
+        if (
+          areConcreteAgentIdentitiesEqual(toSessionAgentIdentity(config), {
+            agentConfigId: baseAgentConfigId,
+            cliType: baseCliType,
+            agentType: baseAgentType,
+          })
+        ) {
+          return;
+        }
+        stableUpdateEmptyAgent(config);
         return;
       }
       if (!canSwitchAgent) return;
@@ -220,17 +230,18 @@ export function useSessionAgentSwitch(args: {
       });
     },
     [
+      allowEmptyAgentSelection,
       baseAgentConfigId,
       baseAgentType,
       baseCliType,
       canSwitchAgent,
       clearPendingSwitch,
       hasRuntime,
-      isChildSession,
       isEmptyConversation,
       machineAgentConfigs,
       session.id,
-      stableUpdateEmptyChildAgent,
+      session.isArchived,
+      stableUpdateEmptyAgent,
     ]
   );
 
@@ -307,11 +318,14 @@ export function useSessionAgentSwitch(args: {
         return { target, mode: { kind: 'locked' } };
       }
       if (isEmptyConversation) {
+        if (session.isArchived === true) {
+          return { target, mode: { kind: 'locked' } };
+        }
         return {
           target,
           mode: {
             kind: 'unlocked',
-            onSelectAgent: hasRuntime && isChildSession ? selectAgentConfig : undefined,
+            onSelectAgent: hasRuntime && allowEmptyAgentSelection ? selectAgentConfig : undefined,
           },
         };
       }
@@ -328,13 +342,14 @@ export function useSessionAgentSwitch(args: {
       return { target, mode: { kind: 'locked' } };
     },
     [
+      allowEmptyAgentSelection,
       canSwitchAgent,
       hasRuntime,
-      isChildSession,
       isEmptyConversation,
       pendingSwitchNotice,
       resolveTarget,
       selectAgentConfig,
+      session.isArchived,
     ]
   );
 

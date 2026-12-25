@@ -693,25 +693,11 @@ mod tests {
         fn upsert_session_meta(&self, _meta: &lody_ports::SessionMetaSnapshot) -> PortResult<()> {
             Ok(())
         }
-        fn promote_next_queued_draft(
-            &self,
-            _ws: &WorkspaceId,
-            _sid: &SessionId,
-        ) -> PortResult<Option<lody_ports::QueuedDraftItem>> {
-            Ok(None)
-        }
         fn set_message_queue_paused(
             &self,
             _ws: &WorkspaceId,
             _sid: &SessionId,
             _paused: bool,
-        ) -> PortResult<()> {
-            Ok(())
-        }
-        fn install_workspace_epoch_keys(
-            &self,
-            _ws: &WorkspaceId,
-            _keys: &[lody_ports::EpochKeyMaterial],
         ) -> PortResult<()> {
             Ok(())
         }

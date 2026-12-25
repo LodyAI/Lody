@@ -40,26 +40,28 @@ pub use methods::{
     ClientSubscribeEventsParams, ClientSubscribeEventsResult, ClientUnsubscribeEventsParams,
     ClientUnsubscribeEventsResult, DESKTOP_HOST_ALLOWED_E2EE_ACTIONS, DaemonDebugSnapshot,
     DaemonDebugSnapshotParams, DaemonStartParams, DaemonStatusParams, DaemonStatusResult,
-    DaemonStopParams, DaemonStopResult, DocBridgeApplyLocalUpdateParams,
+    DaemonStopParams, DaemonStopResult, DesktopWorkspaceEventDto, DocBridgeApplyLocalUpdateParams,
     DocBridgeApplyLocalUpdateResult, DocBridgeCloseParams, DocBridgeCloseResult,
     DocBridgeNeedsResyncNotification, DocBridgeOpenParams, DocBridgeOpenResult,
     DocBridgeSubscribeParams, DocBridgeSubscribeResult, E2eeStateDto, FileResolveLocalParams,
     FileResolveLocalResult, HostAuthTokenParams, HostAuthTokenResult, HostKekUnwrapParams,
     HostKekUnwrapResult, HostKekWrapParams, HostKekWrapResult, HostPasskeyAssertParams,
-    HostPasskeyAssertResult, HostPreemptedNotification, METHOD_CATALOG, METHOD_CLIENT_EVENT,
-    METHOD_CLIENT_EXECUTE, METHOD_CLIENT_SUBSCRIBE_EVENTS, METHOD_CLIENT_UNSUBSCRIBE_EVENTS,
-    METHOD_DAEMON_DEBUG_SNAPSHOT, METHOD_DAEMON_START, METHOD_DAEMON_STATUS, METHOD_DAEMON_STOP,
+    HostPasskeyAssertResult, HostPreemptedNotification, HostRecoveryFileDialogParams,
+    HostRecoveryFileDialogResult, METHOD_CATALOG, METHOD_CLIENT_EVENT, METHOD_CLIENT_EXECUTE,
+    METHOD_CLIENT_SUBSCRIBE_EVENTS, METHOD_CLIENT_UNSUBSCRIBE_EVENTS, METHOD_DAEMON_DEBUG_SNAPSHOT,
+    METHOD_DAEMON_START, METHOD_DAEMON_STATUS, METHOD_DAEMON_STOP, METHOD_DESKTOP_WORKSPACE_EVENT,
     METHOD_DOC_BRIDGE_APPLY_LOCAL_UPDATE, METHOD_DOC_BRIDGE_CLOSE, METHOD_DOC_BRIDGE_NEEDS_RESYNC,
     METHOD_DOC_BRIDGE_OPEN, METHOD_DOC_BRIDGE_SUBSCRIBE_UPDATES, METHOD_E2EE_APPROVE_DEVICE,
     METHOD_E2EE_EXPORT_PRIVATE_KEY, METHOD_E2EE_PAIR_DEVICE, METHOD_E2EE_READ_KEK,
     METHOD_E2EE_READ_MACHINE_CREDENTIALS, METHOD_E2EE_RECOVER_VAULT, METHOD_E2EE_UNWRAP_KEK,
     METHOD_E2EE_WRAP_KEK, METHOD_FILE_RESOLVE_LOCAL, METHOD_HOST_AUTH_TOKEN,
     METHOD_HOST_KEK_UNWRAP, METHOD_HOST_KEK_WRAP, METHOD_HOST_PASSKEY_ASSERT,
-    METHOD_HOST_PREEMPTED, METHOD_MACHINE_RPC, METHOD_MCP_CALL_TOOL, METHOD_MCP_INITIALIZE,
-    METHOD_MCP_LIST_TOOLS, METHOD_PREVIEW_ENDPOINT_REPORT, METHOD_PREVIEW_ENDPOINT_REVOKE,
-    METHOD_PREVIEW_ENDPOINT_STATUS, METHOD_PROFILE_SWITCH, METHOD_RUNNER_MINT_TOKEN,
-    METHOD_SERVER_SHUTDOWN, METHOD_SESSION_CALL_TOOL, METHOD_UI_MINT_TOKEN, MachineRpcParams,
-    MachineRpcResult, McpCallToolParams, McpCallToolResult, McpListToolsParams, McpListToolsResult,
+    METHOD_HOST_PREEMPTED, METHOD_HOST_RECOVERY_FILE_DIALOG, METHOD_MACHINE_RPC,
+    METHOD_MCP_CALL_TOOL, METHOD_MCP_INITIALIZE, METHOD_MCP_LIST_TOOLS,
+    METHOD_PREVIEW_ENDPOINT_REPORT, METHOD_PREVIEW_ENDPOINT_REVOKE, METHOD_PREVIEW_ENDPOINT_STATUS,
+    METHOD_PROFILE_SWITCH, METHOD_RUNNER_MINT_TOKEN, METHOD_SERVER_SHUTDOWN,
+    METHOD_SESSION_CALL_TOOL, METHOD_UI_MINT_TOKEN, MachineRpcParams, MachineRpcResult,
+    McpCallToolParams, McpCallToolResult, McpListToolsParams, McpListToolsResult,
     McpToolDescriptor, MethodDescriptor, MethodDirection, PreviewEndpointInfo,
     PreviewEndpointReportParams, PreviewEndpointReportResult, PreviewEndpointRevokeParams,
     PreviewEndpointRevokeResult, PreviewEndpointStatusParams, PreviewEndpointStatusResult,
@@ -712,6 +714,112 @@ mod tests {
             payload: serde_json::json!({}),
         };
         assert!(authorize_ui_client_command(&ui_safe_e2ee).is_ok());
+
+        // Desktop E2EE zero-key lifecycle actions must be permitted on UiClient & DesktopHost
+        // (and remain forbidden on AgentRunner).
+        let desktop_lifecycle_actions = [
+            "desktop_prepare_creation",
+            "desktop_record_created",
+            "desktop_open",
+            "desktop_close",
+            "desktop_status",
+            "desktop_refresh",
+            "desktop_read_identity",
+            "desktop_upgrade_halt",
+            "desktop_ingest_ledger_records",
+            "desktop_ledger_view",
+            "desktop_reset_identity",
+            "desktop_content_streams_token",
+            "desktop_private",
+            "desktop_seal",
+            "desktop_open_content",
+            "desktop_prepare_dispatch",
+            "desktop_accept_dispatch_response",
+            "desktop_prepare_feature_rpc",
+            "desktop_accept_feature_rpc_response",
+            "desktop_sign_permission_response",
+            "desktop_sign_schedule_declaration",
+            "desktop_sign_fork_claim_resolution",
+            "desktop_prepare_local_agent",
+            "desktop_admit_local_agent",
+            "desktop_reset_local_agent",
+            "desktop_request_account_pairing",
+            "desktop_account_pairing_request",
+            "desktop_cancel_account_pairing",
+            "desktop_account_pairing_code",
+            "desktop_inspect_account_pairing",
+            "desktop_approve_account_pairing",
+            "desktop_decline_account_pairing",
+            "desktop_management_state",
+            "desktop_update_keys",
+            "desktop_revoke_device",
+            "desktop_revoke_device_and_rotate",
+            "desktop_create_member_invitation",
+            "desktop_revoke_member_invitation",
+            "desktop_prepare_member_join",
+            "desktop_claim_member_join",
+            "desktop_pending_member_join",
+            "desktop_cancel_pending_member_join",
+            "desktop_member_join_requests",
+            "desktop_approve_member_join",
+            "desktop_reject_member_join",
+            "desktop_member_key_deliveries",
+            "desktop_retry_member_key_delivery",
+            "desktop_remove_member",
+            "desktop_set_member_role",
+            "desktop_transfer_ownership",
+            "desktop_recovery_replacement_plan",
+            "desktop_recent_account_security_events",
+            "desktop_recovery_passkey_available",
+            "desktop_recovery_passkey_default_label",
+            "desktop_create_recovery_vault",
+            "desktop_save_recovery_vault_file",
+            "desktop_set_recovery_password",
+            "desktop_remove_recovery_password",
+            "desktop_setup_workspace_recovery",
+            "desktop_setup_recovery_for_workspaces",
+            "desktop_list_recovery_passkeys",
+            "desktop_add_recovery_passkey",
+            "desktop_remove_recovery_passkey",
+            "desktop_begin_recovery_replacement",
+            "desktop_replace_recovery_vault",
+            "desktop_continue_recovery_replacement",
+            "desktop_abandon_recovery_replacement",
+            "desktop_inspect_recovery_file",
+            "desktop_restore_from_recovery_file",
+            "desktop_read_machine_sharing",
+            "desktop_update_machine_sharing",
+            "desktop_begin_remote_machine_pairing",
+            "desktop_inspect_remote_machine_pairing",
+            "desktop_approve_remote_machine_pairing",
+            "desktop_cancel_remote_machine_pairing",
+        ];
+        for action in desktop_lifecycle_actions {
+            assert!(
+                authorize_e2ee_action(ClientRole::UiClient, action).is_ok(),
+                "UiClient must be authorized for zero-key desktop E2EE lifecycle action '{action}'"
+            );
+            assert!(
+                authorize_e2ee_action(ClientRole::DesktopHost, action).is_ok(),
+                "DesktopHost must be authorized for desktop E2EE lifecycle action '{action}'"
+            );
+            assert_eq!(
+                authorize_e2ee_action(ClientRole::AgentRunner, action)
+                    .unwrap_err()
+                    .kind,
+                PortErrorKind::Forbidden,
+                "AgentRunner must stay forbidden from desktop E2EE action '{action}'"
+            );
+            let cmd = ClientCommandDto::E2ee {
+                action: action.to_string(),
+                workspace_id: WorkspaceId("ws-1".to_string()),
+                payload: serde_json::json!({}),
+            };
+            assert!(
+                authorize_ui_client_command(&cmd).is_ok(),
+                "UiClient client/execute must authorize '{action}'"
+            );
+        }
 
         // X-01: authorize_agent_runner_machine_rpc is a strict allowlist (unknown sub-methods fail closed).
         for allowed in AGENT_RUNNER_ALLOWED_MACHINE_RPC_METHODS {

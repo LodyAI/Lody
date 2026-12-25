@@ -95,7 +95,7 @@ fn repair_roost_user_turn_status_with_hook(
     after_read: Option<&mut dyn FnMut() -> PortResult<()>>,
     raw_result_override: Option<&mut dyn FnMut() -> Result<RpcResult, RepoError>>,
 ) -> PortResult<lody_ports::LoroUserTurnRepairOutcome> {
-    let room = resolve_roost_active_room(hub, workspace_id, session_id)?;
+    let room = canonical_roost_room(workspace_id, session_id)?;
     let Some((found, observed_cursor)) =
         lookup_projected_roost_entry_with_cursor(hub, workspace_id, &room, &request.turn_id)?
     else {
@@ -104,8 +104,8 @@ fn repair_roost_user_turn_status_with_hook(
             is_roost: true,
         });
     };
-    let seed = hub.roost_writer_seed_b64().to_string();
-    let local_owner_hex = derive_roost_owner_hex(&seed)?;
+    let owner_b64 = hub.roost_owner_b64().to_string();
+    let local_owner_hex = roost_owner_hex(&owner_b64)?;
     if !can_repair_primary_in_place(&found, &local_owner_hex, request) {
         return Ok(lody_ports::LoroUserTurnRepairOutcome {
             applied: false,
@@ -148,7 +148,7 @@ fn repair_roost_user_turn_status_with_hook(
                 hub,
                 workspace_id,
                 room: &room,
-                seed: &seed,
+                owner_b64: &owner_b64,
             },
             &target_turn_id_hex,
             expected_seq,
@@ -163,8 +163,7 @@ fn repair_roost_user_turn_status_with_hook(
 }
 
 /// Conditionally updates an unsealed, locally owned Roost primary turn in place
-/// in its resolved room (`{ws}:sh:{sid}` or legacy `session-{sid}`) against both
-/// the initially verified physical `(roost_turn_id, next_seq)` and the initially
+/// against both the initially verified physical `(roost_turn_id, next_seq)` and the initially
 /// observed same-room event cursor, without refreshing cursor/seq to overwrite.
 pub(in crate::session_loro) fn repair_roost_user_turn_status_if_matches(
     hub: &LoroEngineHub,
@@ -221,7 +220,7 @@ pub(in crate::session_loro) fn roost_test_edit_turn_at_seq(
     expected_next_seq: u64,
     entry: &Value,
 ) -> PortResult<u64> {
-    let room = resolve_roost_active_room(hub, workspace_id, session_id)?;
+    let room = canonical_roost_room(workspace_id, session_id)?;
     let (found, _cursor) =
         lookup_projected_roost_entry_with_cursor(hub, workspace_id, &room, business_id)?
             .ok_or_else(|| {
@@ -230,14 +229,14 @@ pub(in crate::session_loro) fn roost_test_edit_turn_at_seq(
                     format!("Roost turn '{business_id}' not found"),
                 )
             })?;
-    let seed = hub.roost_writer_seed_b64().to_string();
+    let owner_b64 = hub.roost_owner_b64().to_string();
     let ops = build_primary_inplace_edit_ops(&found, entry)?;
     let (next_seq, _sealed) = edit_existing_turn(
         RoostRoomWriter {
             hub,
             workspace_id,
             room: &room,
-            seed: &seed,
+            owner_b64: &owner_b64,
         },
         &found.roost_turn_id,
         expected_next_seq,
@@ -248,58 +247,15 @@ pub(in crate::session_loro) fn roost_test_edit_turn_at_seq(
 }
 
 #[cfg(test)]
-pub(in crate::session_loro) fn roost_test_seed_legacy_raw_turn(
+pub(in crate::session_loro) fn roost_test_create_turn_with_owner(
     hub: &LoroEngineHub,
     workspace_id: &WorkspaceId,
     session_id: &str,
+    owner_b64: &str,
     entry: &Value,
     seal: bool,
 ) -> PortResult<String> {
-    let room = legacy_roost_room(session_id);
-    hub.ensure_room(workspace_id, &room, BTreeMap::new())?;
-    let seed = hub.roost_writer_seed_b64().to_string();
-    let content_json = serde_json::to_string(&json!({ "rawEntry": entry }))
-        .map_err(|e| PortError::new(PortErrorKind::Internal, e.to_string()))?;
-    let key_b64 = entry_business_id(entry).map(|s| STANDARD.encode(s.as_bytes()));
-    let write = match key_b64 {
-        Some(key_b64) => RoostBatchWrite::CreateOnce {
-            key_b64,
-            parents: Vec::new(),
-            content_json,
-        },
-        None => RoostBatchWrite::Create {
-            parents: Vec::new(),
-            content_json,
-        },
-    };
-    let (turn_id_hex, next_seq, _) = execute_batch(hub, workspace_id, &room, &seed, vec![write])?;
-    if seal {
-        let (_next_seq, _sealed) = edit_existing_turn(
-            RoostRoomWriter {
-                hub,
-                workspace_id,
-                room: &room,
-                seed: &seed,
-            },
-            &turn_id_hex,
-            next_seq,
-            Vec::new(),
-            true,
-        )?;
-    }
-    Ok(turn_id_hex)
-}
-
-#[cfg(test)]
-pub(in crate::session_loro) fn roost_test_create_turn_with_seed(
-    hub: &LoroEngineHub,
-    workspace_id: &WorkspaceId,
-    session_id: &str,
-    seed: &str,
-    entry: &Value,
-    seal: bool,
-) -> PortResult<String> {
-    let room = resolve_roost_active_room(hub, workspace_id, session_id)?;
+    let room = canonical_roost_room(workspace_id, session_id)?;
     hub.ensure_room(workspace_id, &room, BTreeMap::new())?;
     let business_id = entry_business_id(entry).ok_or_else(|| {
         PortError::new(
@@ -312,7 +268,7 @@ pub(in crate::session_loro) fn roost_test_create_turn_with_seed(
             hub,
             workspace_id,
             room: &room,
-            seed,
+            owner_b64,
         },
         business_id,
         "primary",
@@ -324,15 +280,15 @@ pub(in crate::session_loro) fn roost_test_create_turn_with_seed(
 }
 
 #[cfg(test)]
-pub(in crate::session_loro) fn roost_test_append_cancel_state_with_seed(
+pub(in crate::session_loro) fn roost_test_append_cancel_state_with_owner(
     hub: &LoroEngineHub,
     workspace_id: &WorkspaceId,
     session_id: &str,
-    seed: &str,
+    owner_b64: &str,
     business_id: &str,
     canceled_entry: &Value,
 ) -> PortResult<String> {
-    let room = resolve_roost_active_room(hub, workspace_id, session_id)?;
+    let room = canonical_roost_room(workspace_id, session_id)?;
     let (found, used_segments) =
         match roost_index::ensure_roost_index_caught_up(hub, workspace_id, &room)? {
             roost_index::IndexCatchupOutcome::Ready { .. } => {
@@ -361,7 +317,7 @@ pub(in crate::session_loro) fn roost_test_append_cancel_state_with_seed(
             format!("Roost turn '{business_id}' not found"),
         )
     })?;
-    let owner_hex = derive_roost_owner_hex(seed)?;
+    let owner_hex = roost_owner_hex(owner_b64)?;
     let seg_opt = (!used_segments.is_empty()).then_some(&used_segments);
     let segment_id = choose_state_segment_id(seg_opt, &found.roost_turn_id, &owner_hex);
     let state_content = build_roost_message_state_content(
@@ -375,7 +331,7 @@ pub(in crate::session_loro) fn roost_test_append_cancel_state_with_seed(
             hub,
             workspace_id,
             room: &room,
-            seed,
+            owner_b64,
         },
         business_id,
         &segment_id,

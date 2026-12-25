@@ -10,6 +10,7 @@ import { E2eeIpc, installE2eePowerLifecycle } from './services/e2ee-ipc'
 import { ImageIpc } from './services/image-ipc'
 import { LocalPlatformIpc } from './services/local-platform-ipc'
 import { LocalProjectsIpc } from './services/local-projects-ipc'
+import { LocalWorkspacesIpc } from './services/local-workspaces-ipc'
 import { LoroIpc } from './services/loro-ipc'
 import { MachineRpcIpc } from './services/machine-rpc-ipc'
 import { NativeWorkspaceMetaIpc } from './services/native-workspace-meta-ipc'
@@ -36,6 +37,7 @@ export const IPC_SERVICE_CONSTRUCTORS = [
   ImageIpc,
   LocalPlatformIpc,
   LocalProjectsIpc,
+  LocalWorkspacesIpc,
   LoroIpc,
   MachineRpcIpc,
   NativeWorkspaceMetaIpc,
@@ -75,9 +77,11 @@ export function registerIpcServices(deps: IpcServiceDeps) {
     deps.cliService.attachCliStateSender(event.sender)
   })
   onProductWindowMessage(IPC_SEND_CHANNELS.loroSubscribe, (event) => {
+    if (deps.appServerRuntime?.isActive) return
     deps.loroDataPlaneRelay.attachSender(event.sender)
   })
   onProductWindowMessage(IPC_SEND_CHANNELS.loroSend, (event, payload: unknown) => {
+    if (deps.appServerRuntime?.isActive) return
     const parsed = LocalLoroDataPlaneClientMessageSchema.safeParse(payload)
     if (parsed.success) {
       deps.loroDataPlaneRelay.send(parsed.data, event.sender)
@@ -89,6 +93,7 @@ export function registerIpcServices(deps: IpcServiceDeps) {
     type: TerminalFireAndForgetType,
     payload: unknown
   ) => {
+    if (deps.appServerRuntime?.isActive) return
     const parsed = TerminalClientMessageSchema.safeParse({
       ...(payload && typeof payload === 'object' ? payload : {}),
       type

@@ -13,12 +13,13 @@ import {
   resetLegacyBacklogProgress,
   settleLegacyBacklogItem,
   nativeRemoteReady,
-  pullNativeRooms
+  pullNativeRooms,
+  type NativeRoostOwner
 } from '@lody/shared/node/native-repo'
 import { RepoRoostNativeClient } from '@lody/shared/node/native-roost-client'
 import {
   createNativeRoostSessionHandle,
-  loadOrCreateNativeRoostDesktopSeed,
+  loadOrCreateNativeRoostDesktopOwner,
   type NativeRoostSessionHandle
 } from '@lody/shared/node/native-roost-session'
 import type { PermissionOutcome, SessionId, WorkspaceId } from '@lody/shared'
@@ -543,9 +544,9 @@ function closeRoostWorkspace(workspaceId: string) {
   for (const key of roostClients.keys()) {
     activeScopes.add(key.slice(key.indexOf('\0') + 1))
   }
-  for (const key of [...roostSeeds.keys()]) {
+  for (const key of [...roostOwners.keys()]) {
     const scope = key.slice(key.indexOf('\0') + 1)
-    if (!activeScopes.has(scope)) roostSeeds.delete(key)
+    if (!activeScopes.has(scope)) roostOwners.delete(key)
   }
 }
 
@@ -899,37 +900,22 @@ export class NativeWorkspaceMetaIpc extends ProductWindowIpcService {
     )
   }
 
-  /**
-   * Classifies a document's legacy import state in Main's native store:
-   * - `'not-needed'`: cloud workspace where legacy renderer import is refused
-   * - `'already-imported'`: previously published into Main's native store
-   * - `'needs-import'`: local workspace document not yet imported
-   */
+  /** Whether this window's legacy replica of a document still needs importing. */
   @IpcMethod()
-  async legacyDocState(
-    input: unknown
-  ): Promise<'needs-import' | 'already-imported' | 'not-needed'> {
+  async needsLegacyDoc(input: unknown) {
     const { workspaceId, docId, source } = NativeDocLegacyCheckSchema.parse(input)
     const { isAlive } = viewOwner(workspaceId)
     return views.fenced(
       workspaceId,
       async (check) => {
-        if (await admit(workspaceId)) return 'not-needed'
+        if (await admit(workspaceId)) return false
         check()
         const { client } = await connect()
         check()
-        return (await isLegacyDocPublished(client, workspaceId, docId, source))
-          ? 'already-imported'
-          : 'needs-import'
+        return !(await isLegacyDocPublished(client, workspaceId, docId, source))
       },
       isAlive
     )
-  }
-
-  /** Whether this window's legacy replica of a document still needs importing. */
-  @IpcMethod()
-  async needsLegacyDoc(input: unknown) {
-    return (await this.legacyDocState(input)) === 'needs-import'
   }
 
   @IpcMethod()
@@ -1604,18 +1590,18 @@ async function remoteDoc(workspaceId: string, docId: string, check: () => void) 
   return port
 }
 
-const roostSeeds = new Map<string, Promise<Uint8Array>>()
-function desktopRoostSeed(dataDir: string, accountScope?: string): Promise<Uint8Array> {
+const roostOwners = new Map<string, Promise<NativeRoostOwner>>()
+function desktopRoostOwner(dataDir: string, accountScope?: string): Promise<NativeRoostOwner> {
   const key = `${dataDir}\0${accountScope ?? ''}`
-  let seed = roostSeeds.get(key)
-  if (!seed) {
-    seed = loadOrCreateNativeRoostDesktopSeed(dataDir, accountScope)
-    roostSeeds.set(key, seed)
-    seed.catch(() => {
-      if (roostSeeds.get(key) === seed) roostSeeds.delete(key)
+  let owner = roostOwners.get(key)
+  if (!owner) {
+    owner = loadOrCreateNativeRoostDesktopOwner(dataDir, accountScope)
+    roostOwners.set(key, owner)
+    owner.catch(() => {
+      if (roostOwners.get(key) === owner) roostOwners.delete(key)
     })
   }
-  return seed
+  return owner
 }
 
 const roostClients = new Map<string, Promise<RepoRoostNativeClient>>()
@@ -1637,9 +1623,9 @@ function roostClient(
       if (!isNativeRoostRepoClient(client) || !(await nativeSupportsRoost(client))) {
         throw new Error('native_roost_unsupported')
       }
-      const seed = await desktopRoostSeed(dataDir, accountScope)
+      const owner = await desktopRoostOwner(dataDir, accountScope)
       workspaceCheck()
-      const adapter = new RepoRoostNativeClient(client, workspaceId, seed)
+      const adapter = new RepoRoostNativeClient(client, workspaceId, owner)
       try {
         workspaceCheck()
         if (roostClients.get(clientKey) !== created) {

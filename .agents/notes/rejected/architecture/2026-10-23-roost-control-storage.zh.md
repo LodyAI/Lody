@@ -35,7 +35,7 @@ Updated: 2026-10-23
 
 ## 后续设计
 
-既有 readChanges/watchChanges 已能提供权威的 Native 增量，控制文档仍被用作 publishedNativeCursor 的持久化发布屏障及其他 owner 的唤醒来源。不能直接删 cursor 或停止通知：那会使检查点失败或让客户端等待超时。若要进一步去掉每片段的 CRDT 历史，需要先把完整发布屏障原子地落在 Native，并证明跨 owner 唤醒、首次连接/重连、丢回复、取消及 revision/count 一致性，再让前端依赖已有 watchChanges。它不是删几行订阅；该设计随后在 [Native 发布边界](../../proposed/architecture/2026-10-23-roost-native-publication-boundary.zh.md) 中实现并单独测量；本研究不冒充后续重构的验收。Native 的冷热分离同样只是未实施方案，seal 阶段成本尚未验收。
+既有 readChanges/watchChanges 已能提供权威的 Native 增量，控制文档仍被用作 publishedNativeCursor 的持久化发布屏障及其他 owner 的唤醒来源。不能直接删 cursor 或停止通知：那会使检查点失败或让客户端等待超时。若要进一步去掉每片段的 CRDT 历史，需要先把完整发布屏障原子地落在 Native，并证明跨 owner 唤醒、首次连接/重连、丢回复、取消及 revision/count 一致性，再让前端依赖已有 watchChanges。它不是删几行订阅；该设计随后在 [Native 发布边界](../../implemented/architecture/2026-10-23-roost-native-publication-boundary.zh.md) 中实现并单独测量；本研究不冒充后续重构的验收。Native 的冷热分离同样只是未实施方案，seal 阶段成本尚未验收。
 
 ## Effect 与生命周期
 

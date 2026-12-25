@@ -18,6 +18,54 @@ export const MCP_HTTP_WORKSPACE_ID_HEADER = 'x-lody-mcp-workspace-id';
 export const MCP_HTTP_MACHINE_ID_HEADER = 'x-lody-mcp-machine-id';
 // Base64url-encoded: workdir paths are arbitrary UTF-8, HTTP headers are not.
 export const MCP_HTTP_WORKDIR_B64_HEADER = 'x-lody-mcp-workdir-b64';
+export const MCP_HTTP_BOT_HEADER = 'x-lody-mcp-bot';
+export const MCP_HTTP_MEMORY_HEADER = 'x-lody-mcp-memory';
+
+/**
+ * Controls which Bot-specific MCP tools are exposed to a session:
+ * - `'none'` / `undefined`: ordinary session (no `lody_bot_*` tools)
+ * - `'owner_primary'`: interactive owner Primary Bot chat (all `lody_bot_*` tools, including `lody_bot_request`)
+ * - `'owner_specialist'`: interactive owner Specialist Bot chat (all `lody_bot_*` tools except `lody_bot_request`)
+ * - `'member'`: teammate's independent chat with a shared Specialist Bot (omits owner-only `lody_bot_trigger` and `lody_bot_request`)
+ * - `'trigger'`: lean headless trigger context (`lody_bot_send_message` + `lody_bot_work_item` only)
+ * - `'channel'`: persistent external IM channel context (`lody_bot_send_message` + `lody_bot_work_item` + standard delegation/session tools)
+ * - `'collab_request'`: isolated read-only context for an owner-approved cross-member request (read-only lookup tools only; zero delegation/mutation tools)
+ */
+export type BotToolsExposure =
+  | 'none'
+  | 'owner_primary'
+  | 'owner_specialist'
+  | 'member'
+  | 'trigger'
+  | 'channel'
+  | 'collab_request';
+
+export function encodeBotToolsHeaderValue(botTools?: BotToolsExposure): string | undefined {
+  if (!botTools || botTools === 'none') return undefined;
+  return botTools;
+}
+
+export function decodeBotToolsHeaderValue(raw: string | null | undefined): BotToolsExposure {
+  switch (raw) {
+    case 'owner_primary':
+    case 'owner_specialist':
+    case 'member':
+    case 'trigger':
+    case 'channel':
+    case 'collab_request':
+      return raw;
+    default:
+      return 'none';
+  }
+}
+
+export function encodeMemoryToolsHeaderValue(enabled?: boolean): string | undefined {
+  return enabled ? '1' : undefined;
+}
+
+export function decodeMemoryToolsHeaderValue(raw: string | null | undefined): boolean {
+  return raw === '1';
+}
 
 /** Env vars the supervisor passes to the host subprocess. The token lives in
  * the child environment (owner-readable only), never on its command line. */
@@ -39,14 +87,22 @@ export const buildLodyMcpHttpHeaders = (
     workspaceId: string;
     machineId: string;
     workdir: string;
+    botTools?: BotToolsExposure;
+    memoryTools?: boolean;
   }
-): Array<{ name: string; value: string }> => [
-  { name: 'Authorization', value: `Bearer ${endpoint.token}` },
-  { name: MCP_HTTP_SESSION_ID_HEADER, value: context.sessionId },
-  { name: MCP_HTTP_WORKSPACE_ID_HEADER, value: context.workspaceId },
-  { name: MCP_HTTP_MACHINE_ID_HEADER, value: context.machineId },
-  {
-    name: MCP_HTTP_WORKDIR_B64_HEADER,
-    value: Buffer.from(context.workdir, 'utf8').toString('base64url'),
-  },
-];
+): Array<{ name: string; value: string }> => {
+  const botHeaderValue = encodeBotToolsHeaderValue(context.botTools);
+  const memoryHeaderValue = encodeMemoryToolsHeaderValue(context.memoryTools);
+  return [
+    { name: 'Authorization', value: `Bearer ${endpoint.token}` },
+    { name: MCP_HTTP_SESSION_ID_HEADER, value: context.sessionId },
+    { name: MCP_HTTP_WORKSPACE_ID_HEADER, value: context.workspaceId },
+    { name: MCP_HTTP_MACHINE_ID_HEADER, value: context.machineId },
+    {
+      name: MCP_HTTP_WORKDIR_B64_HEADER,
+      value: Buffer.from(context.workdir, 'utf8').toString('base64url'),
+    },
+    ...(botHeaderValue ? [{ name: MCP_HTTP_BOT_HEADER, value: botHeaderValue }] : []),
+    ...(memoryHeaderValue ? [{ name: MCP_HTTP_MEMORY_HEADER, value: memoryHeaderValue }] : []),
+  ];
+};

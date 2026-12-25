@@ -64,7 +64,7 @@ Effect adapters: `pr-poller-workspace.ts` (Loro repo + presence + credentials
   supersede earlier ejections. Merge-queue check failures (in-queue or ejected)
   override `ciState` to `'f'`/`'e'` even when the PR head rollup passed; conflicts
   (`mergeState === 'd'`) override `queuedForMerge` so Auto delivery resolves them.
-- **Success stamps commit AFTER effects.** `lastSuccessAt` (and the discovery
+- **Success stamps commit AFTER effects.** `lastSuccessAtMs` (and the discovery
   fingerprint) are recorded only when the alias was actually queried, the
   provider result was valid (a malformed alias is never a confirmed empty),
   and the owner's association + write-back effects succeeded. Failed rounds

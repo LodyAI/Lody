@@ -1,175 +1,179 @@
 ---
-title: Sessions
-description: Understand Lody sessions, including setup, forking, side chats, repository and model selection, session lists, tabs, archiving, restoring, and deletion.
+title: Sessions & Tabs
+description: Master the full Lody session lifecycle — composer defaults, forking, tabs, side panels, detached windows, mid-session agent switching, status views, in-session search, Markdown export, and archiving.
 ---
 
-# Sessions
+# Sessions & Tabs
 
-A session is the most fundamental concept in Lody. You start a new session from the home page
-composer. This is equivalent to one conversation in the Claude Code / Codex CLI.
+A **Session** is one focused unit of work in Lody — a live conversation synced across desktop, web, and mobile, paired with its tabs, round diffs, previews, and optional isolated [Git worktree](/docs/worktrees).
 
-Before starting, you can configure the session through menus around the composer:
+## Starting a session & remembering defaults
 
-- repository and branch
-- agent config
-- model
-- permission scope
+Start a new session from the Home composer by choosing four settings around the input box:
 
-Lody launches the session based on these selections.
+- **Machine & Project / Repo:** target machine, local folder or Git repository, base branch, and whether to isolate in a [Worktree](/docs/worktrees)
+- **AI Provider or Agent Role:** runtime configuration or saved [`@role` preset](/docs/agent-roles)
+- **Model:** active model for the selected provider
+- **Permission scope:** how much autonomy the agent has (`Ask`, `Plan`, or `Agent (full access)`)
 
-A new session starts with the model and permission you last sent with for that agent, including
-changes you made inside another conversation. To always start with the same permission instead,
-open the permission menu and choose **Use for new conversations**, or set **Default permission**
-in the agent's settings. That default syncs across your devices.
+Each new session automatically remembers the model and permission you last used with that provider — including changes made inside another conversation. To pin a consistent starting permission for every new session instead, open the permission menu and choose **Use for new conversations** (or configure **Default permission** under **Settings → AI Providers**). That preference syncs across your devices.
 
-A session can also contain multiple tabs: the main chat, child chats, file previews, and diff views can all stay inside the same session. If you want to keep chatting while reading code, or split one task into several review threads, see [Session Tabs](/docs/session-tabs).
+## Choosing the right branching or multi-surface mode
 
-To invite a teammate into an existing session so they continue the same conversation, diffs, and worktree, see [Share a Coding Agent Session](/docs/session-handoff). Forking, below, starts a new session for you — it does not add someone to the original one.
+Lody offers several ways to branch work, add parallel views, or bring someone else in. Pick the one that matches what you need:
+
+| Mode | Keeps history? | Shares files / worktree? | Best for |
+| --- | --- | --- | --- |
+| **Fork to new tab** | Yes (up to that reply) | Yes (same uncommitted changes) | Trying an alternative prompt or follow-up on the current edits |
+| **Fork to new worktree** | Yes (up to that reply) | No (fresh worktree from `HEAD`) | Exploring a divergent implementation without touching current files |
+| **Fork as text** | Yes, as text (up to that message) | You choose the project | Continuing with a different Agent, project, or machine |
+| **Edit in a New Tab** | Yes (up to previous reply) | Yes (same current files) | Rewriting an earlier prompt while keeping the original thread intact |
+| **Side Chat** | Yes (latest eligible reply) | Yes (same directory) | Asking a quick review or explanation question beside the main chat |
+| **Child Chat Tab (`+`)** | Fresh conversation | Yes (same worktree & files) | Running a second Agent Role (e.g., reviewer) on the same live edits |
+| **Switch Agent in place** | Bounded replay in same thread | Yes (same session & files) | Continuing a thread on another provider when quota runs out |
+| **[Live Handoff](/docs/session-handoff)** | Same live session | Same live worktree & diffs | Bringing a teammate into the exact same session without copying it |
 
 ## Fork a Session
 
-When your Agent supports native session forking, the latest completed Agent reply shows a **Fork
-session** button below the reply. Forking creates a new session with the conversation history up to
-that reply, then lets you continue in a separate direction without changing the original session.
+When the active Agent supports native session forking, the latest completed Agent reply shows a **Fork session** action. Forking creates a branch of the conversation up to that reply so you can explore another direction without modifying the original thread.
 
-Codex and Claude Code can also fork from an earlier completed Agent reply.
+- **Fork from an earlier turn:** **Claude Code** and **Codex** also let you fork from any earlier completed Agent reply, not only the latest one.
+- **Current Workspace vs New Worktree:** On Git-backed sessions that advertise worktree forking, **Fork session** offers two destinations:
+  - **Fork to new tab:** opens a new tab sharing the same directory and uncommitted changes as the source session.
+  - **Fork to new worktree:** creates an independent session in a fresh worktree checked out from the latest committed `HEAD` (uncommitted and untracked files remain on the source).
+  - If **Fork to new worktree** is not offered, forking stays on the current workspace. Side Chat always uses the shared workspace.
+- **Edit in a new tab:** On an earlier plain-text prompt you sent, open the fork menu and choose **Edit in a new tab** when available. The new tab keeps history up to the preceding reply and preloads your prompt as an editable draft; sending leaves the original thread untouched while both tabs share current files.
+- **Fork as text (any Agent):** open the fork menu under any message and choose **Fork conversation as text**. The new-conversation page opens with the history up to that message attached as **Fork this conversation**, with its name and approximate token count. Pick a different project, machine, Agent, or model, add your own message and files, then send; remove the attachment to stop forking. The new session links back to its source. File changes are not carried over, and anyone who can read the new session can read the attached history.
 
-On a Git-backed session that advertises worktree forking, **Fork session** offers two destinations:
+## Session tabs, side panels & detached windows
 
-- **Current workspace** — a new tab that shares files and uncommitted changes with the source
-- **New worktree** — a new independent session from the latest committed `HEAD`; uncommitted and
-  untracked files stay on the source
+A single session can hold multiple collaborative surfaces around one shared working directory.
 
-If **New worktree** is not offered, fork stays on the current workspace. Side Chat always uses the
-shared-directory path.
+### Child chat tabs
 
-Fork is available only when the active Agent reports native support for it.
+Click `+` in the session tab bar to open a new **Child Chat Tab**:
 
-On an earlier plain-text prompt of yours, open the fork menu and choose **Edit in a new tab** when available. The new tab starts after the preceding completed reply, with your prompt ready to edit. Send it when ready. The original conversation keeps all later messages. Both tabs share the current files, so this leaves file changes in place.
+1. The draft inherits the parent session's machine, project/repository, branch, provider, model, and permission defaults.
+2. Before sending, you can switch to any [Agent Role](/docs/agent-roles) bound to that machine — allowing **different agents to share the same workspace** (for example, Codex implementing in the main tab while Claude reviews the uncommitted diff in a child tab).
+3. Sending creates a child session with its own independent conversation history. Double-click any tab title to rename it, or drag tabs to reorder them.
 
-## Switch Agent in a Session
+Closing a main or child chat tab is shared across the workspace and **does not** stop the running agent, archive the session, or delete its worktree. Use the tab **History** button to reopen closed (or archived) tabs anytime; reopening an archived tab also restores it from the archive.
 
-On supported machines, you can switch to a different Agent directly from the composer's run-config menu inside an existing session—for example, when one provider's quota runs out—without creating a new session.
+### File & diff tabs
 
-Selecting another Agent stages the switch in the composer and takes effect at handover when you send the next message. Changing back to the active Agent or clicking **Revert** in the composer banner before sending leaves the running session untouched.
+Clicking a file path in chat, a file in a round diff, or an entry in the **Files** / **Changes** sidebar opens a viewer tab. On desktop, viewer tabs form a split view (chat on the left, code/diff on the right); on mobile, they open focused for easier reading.
 
-On iOS and Android, tap the Agent icon in the composer, then choose another Agent on the same computer. Tap the yellow exclamation mark to review what may change or undo the switch before sending.
+### Right side panels: Side Chat, Browser & Simulator
 
-<Callout type="warn">
-Switching Agents inside a session starts a fresh native session on the target Agent and introduces important trade-offs:
+Keep auxiliary tools docked beside your conversation using the session toolbar or the right panel's `+` button:
 
-- **Prompt cache reset**: The new Agent cannot reuse the previous provider's prompt cache, so the first turn after switching may be slower or cost more tokens.
-- **Bounded history replay**: Lody replays prior conversation context up to a bounded budget (long threads may omit earlier turns, and extended thinking blocks are omitted).
-- **Fresh runtime state**: Model selection, session slash commands, and runtime permissions reset to the new Agent's defaults.
+- On desktop, choose **Sub-conversations** from the right panel’s `+` menu to see all levels of sub-conversations grouped by Unread, Idle, Working and Settled. Select a title to open it. Archived conversations are hidden.
+- **Side Chat:** forks the latest eligible Agent reply into the right pane for fast follow-ups or code review without leaving the main thread. You can keep multiple Side Chats open, close any tab with `×` (which stops its agent and hides it without deleting its history), and reopen closed Side Chats from the **Closed conversations** list in the top tab bar.
+- **Browser & Simulator (multi-instance & split):** open multiple **Browser** or **Simulator** instances side by side in the right pane, drag the split divider to view two side-panel tabs simultaneously, or **detach** a side panel into its own floating window on desktop. See [Lody Preview](/docs/preview) for URLs and remote port access.
 
-To keep history coherent across a switch, editing/resending or native forking from turns prior to an agent switch is disabled.
+### Detached windows
 
+On desktop, **`Cmd/Ctrl+Click`** any session in the sidebar — or right-click and choose **Open in new window** — to pop that conversation out into a standalone window. This lets you keep multiple sessions, diffs, or detached side panels visible across monitors. On web, the same action opens the session in a new browser tab.
+
+## Switch Agent mid-session
+
+On supported machines, you can switch to another Agent directly from the composer's run-config menu inside an existing session — useful when one provider's quota runs out or you want a second opinion in the same thread.
+
+Selecting another Agent stages the switch in the composer and takes effect when you send the next message. Switching back or clicking **Revert** next to the Agent’s name before sending leaves the active session untouched. On iOS and Android, tap the Agent icon in the composer to pick another Agent on the same computer, and tap the warning icon to inspect or undo the staged switch.
+
+<Callout type="warn" title="Trade-offs of switching Agents in place">
+  Switching Agents mid-session starts a fresh native runtime on the target Agent:
+
+  - **Prompt cache reset:** The new provider cannot reuse the previous prompt cache, so the first turn after switching may be slower or use more input tokens.
+  - **Bounded history replay:** Lody replays prior conversation context within a bounded budget (long threads may omit earlier turns, and extended thinking blocks are omitted).
+  - **Fresh runtime state:** Model selection, agent-native slash commands, and runtime permissions reset to the target Agent's defaults.
+
+  To preserve coherent history across the handoff boundary, editing/resending or native forking from turns before an agent switch is disabled.
 </Callout>
 
-## Right Sidebar: Browser and Side Chat
+## Sidebar views & status organization
 
-The right sidebar can keep tools beside the main conversation. Open **Browser** from the session
-toolbar to browse a page, or use the `+` menu in the sidebar to add panels.
+The left sidebar shows sessions from chats, local projects, GitHub, and GitLab. Hover any row to inspect its repository, branch, PR/MR badge, CI status, and diff line count in the hover card; right-click for quick actions (rename, pin, move to section, snooze, archive, copy URL, copy branch, or open in new window).
 
-**Side Chat** creates a fork of the latest eligible Agent reply and opens it as a separate chat in
-the right sidebar. It is useful for asking a follow-up or review question while keeping the main
-session in place. You can create more than one Side Chat, switch between them in the sidebar, and
-close one with its `X` button when it is no longer needed. Side Chat is available when the active
-Agent supports native session forking.
+You can also customize which optional top navigation entries (**Pull Requests**, **Today**, and **Schedules**) appear in the sidebar by right-clicking any sidebar navigation item (**Hide from sidebar** / **Customize sidebar…**) or toggling them under **Settings → Preferences → Sidebar**. Hidden pages stay reachable through the Command Palette.
 
-See [Lody Preview](/docs/preview) for URL and remote-port access details.
-
-## Session List
-
-The left sidebar lists conversations from chats, repositories, and local projects.
-Use the sidebar filter to organize them by **Project**, **Status**, or **Updated**.
-
-Every conversation list ends with **Settled**. Hover over an active conversation on desktop or swipe left on mobile to mark it as settled. In Settled, the same shortcut archives it. Parent and child conversations nest only within the same section. Moving one leaves the others in place.
-
-On desktop, hover over a section heading and click **…** → **Mark all as read**.
-This includes collapsed conversations in that section and respects your current filters.
-In **Settled**, open **…** → **Archive** to archive conversations marked as settled
-more than 30 days ago, more than 7 days ago, or all conversations in the section.
-
-Each session includes an AI-generated semantic title and its current status. Hover a session to
-see its repository, branch, pull-request status, and line changes against the base branch in the
-session info card.
+Every conversation list ends with **Settled**. Hover over an active conversation on desktop or swipe left on mobile to mark it as settled; in **Settled**, the same shortcut archives it. Child conversations stay under their parent and move with it, except that each is settled on its own; a settled child shows its unsettled parent as a dimmed placeholder. To place a child separately, choose **Detach as standalone** first.
 
 <SessionListPreview locale="en" />
 
-Hover a repository row and use the drag handle on the right to reorder repository groups.
+Switch between three sidebar organizations:
 
-## Session Actions
+- **By project:** groups sessions by repository or local folder. Hover a repository group header and drag its handle to reorder groups.
+- **By updated:** flat chronological stream sorted by latest activity.
+- **By status:** action-oriented triage divided into four sections:
+  - **Pinned & custom Pinned Sections:** pin priority threads at the top, and create custom named groups (**New Section…**) to organize workstreams (for example, `Release`, `Reviews`, or `Waiting on CI`). Drag sessions between sections or hide sections you don't need right now.
+  - **Focus:** every conversation you have not pinned, snoozed, settled, or archived. Inactivity alone never moves one out.
+  - **Later:** snoozed sessions hidden from **Focus** until they are due again. Right-click a session → **Later** and choose a preset — **1h**, **3h**, **Tomorrow morning**, **Next week**, or **Custom** — and the session automatically returns to **Focus** when the timer expires.
+  - **Settled:** completed conversations. Hover the section header and open **…** to **Mark all as read** (respecting current filters, including collapsed items) or bulk **Archive** sessions settled more than 30 days ago, more than 7 days ago, or all in the section.
 
-Right-click a session in the sidebar to open its context menu. From there you can rename, pin,
-archive, copy the session URL, or copy the current branch name.
+## Find in session & Copy / Share
 
-Pinned sessions stay at the top of their list so important or long-running work remains easy to
-find. In the web app, middle-click or Cmd/Ctrl-click a sidebar task to open it in a new browser tab.
+### Find in session
 
-The conversation action bar and session information controls group the actions relevant to the
-current task, including project, branch, preview, pull request, and code-change actions when they
-are available. This keeps common GitHub and project actions beside the conversation instead of
-requiring a separate view.
+Locate text inside long conversations without leaving the composer:
 
-When sharing messages as an image, choose **Chat** or **Post** for the layout. Set **PNG width** in whole pixels to scale the copy or download without changing line breaks. Leave it blank for automatic sizing.
+- **Desktop:** press `Cmd+F` (macOS) or `Ctrl+F` (Windows/Linux).
+- **Web:** press `Cmd+Alt+F` (macOS) or `Ctrl+Alt+F` (Windows/Linux) so browser find remains intact.
+- **Any client:** open the Command Palette (`Cmd/Ctrl+K`) and run **Find in session**, choose **Find in session** from the session `…` menu, or invoke it from the [`/` Slash Command Hub](/docs/slash-commands).
 
-## Quick Session on Desktop
+Use `Enter` / `Shift+Enter` to step through matches (Lody automatically expands collapsed work groups or thinking cards containing the active match), and press `Esc` once to clear or twice to close.
 
-Press `Cmd/Ctrl+Shift+N` to open the standalone Quick Session window. This is a system-wide desktop
-shortcut, so it works even when Lody is not focused. Use the compact composer to choose a project,
-agent, and model, then start the session without opening the main window first.
+Unlike global navigation search (`Cmd/Ctrl+K`, which matches session titles, projects, and branches), **Find in session** searches conversation text inside the open thread:
 
-The shortcut can be changed under **Settings** -> **Preferences** -> **Keyboard shortcuts**. See
-[Command Palette and Keyboard Shortcuts](/docs/keyboard-shortcuts).
+| Status | Content inside the session |
+| --- | --- |
+| ✅ Indexed | Your messages, Agent replies, thinking blocks, proposed plans (including text inside collapsed work groups), and file paths or code written directly in prose |
+| ❌ Excluded | Tool call titles/paths/JSON payloads, terminal commands & output, code diffs, structured plan checklists, goals, and worktree script output |
 
-## Open the Workspace in an Editor
+To search files or source code across the repository itself, use [File Tree & Code Search](/docs/file-list).
 
-In the desktop session header, use **Open in** to launch the current worktree or project directory.
-Built-in launchers include supported editors such as VS Code, Xcode, Sublime Text, and See.
+### Copy & share
 
-Under **Settings** -> **Preferences** -> **This computer** -> **Open with**, you can choose the default launcher or add
-a custom shell command. Custom templates must use `{path}` as an argument for the session folder
-and are stored only on the current desktop.
+- **Copy (single message):** click the **Copy** icon below any message bubble to copy that individual message.
+- **Copy context as Markdown:** open a completed reply's fork/context menu and choose **Copy context as Markdown** to copy conversation history up to that point.
+- **Copy as Markdown (full session):** open the session `…` menu → **Copy** → **Copy as Markdown** (or run `/copy-markdown`). For long threads, Lody automatically trims verbose tool call details, thinking blocks, terminal output, or long tool results to fit a practical token budget and shows a toast telling you exactly what was trimmed.
+- **Copy URL / Copy branch / Copy workspace path:** available from the session `…` menu or sidebar context menu for quick sharing and terminal handoff.
+- **Share as image:** choose **Share as image…** from the session menu, select the messages to include, choose the **Chat** or **Post** layout, and pick a background. Drag the **Canvas width** slider to adjust the layout. Text wraps automatically at the same font size. Copied and exported images match the preview.
 
-Opening a project that is already open in the editor focuses the existing window instead of opening
-a new one (for example, in Zed).
+<Callout type="info" title="Static snapshot vs live collaboration">
+  Copying Markdown, exporting a PNG, or pasting a session URL shares a snapshot or link — it does **not** grant workspace access or invite someone into the live agent turn. To collaborate in the same thread and worktree, see [Share & Hand Off a Session](/docs/session-handoff) and [Share Link vs Live Handoff](/docs/compare/share-link-vs-live-handoff).
+</Callout>
 
-## Archive Sessions
+## Open in editor
 
-Hover a session in the list (or tap it on mobile) to reveal the archive button at the bottom-right.
-Click it to archive the session.
+<SessionActionSpotlightPreview locale="en" target="open-in" />
 
-Archived sessions move into the archive list and retain their conversation history. The owning
-machine can reclaim a Lody-managed worktree directory before permanent deletion, keeping the local
-branch and committing pending non-ignored changes first. Ignored files can be discarded, and a
-cleanup script can change files before the backup. Save needed files outside the worktree before
-archiving. See [Worktree retention and recovery](/docs/worktrees#automatic-cleanup) for timing,
-recovery requirements, and protection boundaries. Sessions running directly in a local project
-directory do not have that directory removed by managed-worktree cleanup.
+In the desktop session header, click **Open in** to launch the current worktree or local project folder in your editor. Built-in launchers support **VS Code**, **Zed**, **Xcode**, **Sublime Text**, and other detected desktop editors — focusing an existing editor window when that folder is already open (for example, in Zed).
 
-## Unarchive Sessions
+Configure your default launcher or add a custom shell command template under **Settings → Preferences → This computer**. Custom templates must include `{path}` as the folder placeholder and are stored locally on that computer.
 
-At the bottom-right of the left sidebar, click the archive-list button to open archived sessions.
-Use search and sorting to find a session, then click its restore button to move it back to the active
-list and continue chatting at any time.
+## Archive, Restore, and Delete
 
-<img src="/_docs-assets/cancel-archive.png" alt="" />
+When a task is done, clean up your sidebar while keeping full control over recovery:
 
-## Delete Sessions
+- **Archive:** hover a session in the sidebar (or tap on mobile) and click the archive button. Archived sessions leave the active list while preserving full conversation history. The owning machine can then reclaim the Lody-managed [worktree directory](/docs/worktrees#automatic-cleanup) after committing non-ignored changes locally (original local project directories are never deleted).
+- **Restore (Unarchive):** click the Archive button at the bottom-right of the left sidebar, search or sort archived sessions, and click **Restore** to bring a session back to your active list. Continuing a restored session recreates its worktree from the preserved local branch and re-runs the setup script.
+- **Delete permanently:** inside the Archive view, the conversation's owner, workspace owner, or workspace admins can click the delete icon next to a session so it disappears from all devices and cannot be restored (images in it are not removed). Any local Git branch and commits remain preserved under the [worktree cleanup rules](/docs/worktrees#automatic-cleanup). For projectless chats, deletion removes the Lody-managed chat folder and all files inside it with no backup.
+- **Bulk restore and delete:** hover an archived row and tick its checkbox to enter multi-select mode, select additional rows, and use the top-right batch controls to restore or delete them together (bulk deletion is disabled when the selection includes conversations you do not have permission to permanently delete).
 
-At the bottom-right of the left sidebar, click the archive-list button to open archived sessions.
-Click the delete button next to a session to permanently remove it and its conversation history.
-This cannot be undone. Any remaining managed worktree stays eligible for cleanup under the
-[same backup rule](/docs/worktrees#automatic-cleanup); the local Git branch and commits are kept.
+## Next
 
-For sessions with no project selected, deletion also removes the Lody-managed chat working
-directory and all files inside it, with no backup or recovery; archiving only reclaims empty
-directories.
-
-<img src="/_docs-assets/delete-archive.png" alt="" />
-
-## Bulk Restore and Delete
-
-Hover a conversation and click the checkbox at the front to enter multi-select mode. Then click
-more actions for batch selection, and choose bulk restore or delete from the top-right controls.
+<Cards>
+  <Card href="/docs/worktrees" title="Worktrees">
+    Understand isolated session checkouts, setup scripts, and automatic cleanup rules.
+  </Card>
+  <Card href="/docs/session-handoff" title="Share & Hand Off a Session">
+    Invite a teammate into the same live conversation, diff view, and worktree.
+  </Card>
+  <Card href="/docs/slash-commands" title="Slash Command Hub">
+    Switch models, roles, MCP servers, and session actions directly from the composer.
+  </Card>
+  <Card href="/docs/preview" title="Browser & Simulator Preview">
+    Preview local and remote web apps or mobile simulators right beside your chat.
+  </Card>
+</Cards>

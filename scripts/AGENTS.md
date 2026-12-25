@@ -28,6 +28,10 @@ maintenance commands here.
   transcript fixtures.
 - `check-local-loro-writer-boundary.mjs` protects native writer execution/platform
   boundaries and the single CLI repo unloader; behavior suites prove its effects.
+- `check-session-tab-transitions.mjs` prevents CSS surface transitions on session/side-panel
+  tab pills (`tabPillStyles.{active,inactive,solo}` must pin `transitionProperty: 'none'`)
+  and enforces dynamic `scopeKey` remount boundaries on `AdaptiveTabStrip`,
+  `SessionTabBar`, and `SessionSidePanelTabBar`.
 - Root `specs/` and the `.agents/` tree may contain public client and protocol
   documentation and may be linked from other documents. Root `docs/` stays a
   closed path. Their contents still undergo the same private-path, internal-path,

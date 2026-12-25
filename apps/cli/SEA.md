@@ -82,8 +82,8 @@ arguments. Public download requests contain neither credentials nor workspace
 identity. `--no-start` / `-NoStart` installs without authentication or services;
 normal use signs in, registers future autostart where supported, and starts the
 fixed entry through the existing ready handshake. Generic interactive installation
-uses the existing device-authorization flow. An already running Host requires
-explicit migration; unknown services are preserved. An unavailable service manager
+uses the existing device-authorization flow. An already running Host is stopped
+only after confirmation or with `--replace`; unknown services are preserved. An unavailable service manager
 is reported while the initial daemon may still run. Linux non-root user services
 need appropriate lingering policy for persistence after logout.
 

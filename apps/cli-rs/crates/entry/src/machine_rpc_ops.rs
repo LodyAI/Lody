@@ -21,12 +21,12 @@ pub(crate) struct MachineRpcHost {
     pub(crate) local_user_id: String,
 }
 
-impl From<&ServerState> for MachineRpcHost {
-    fn from(st: &ServerState) -> Self {
+impl MachineRpcHost {
+    fn for_workspace(st: &ServerState, workspace_id: &WorkspaceId) -> Self {
         Self {
             service: Arc::clone(&st.service),
             machine_id: st.machine_id.clone(),
-            local_user_id: st.current_local_user_id(),
+            local_user_id: st.user_id_in(&workspace_id.0),
         }
     }
 }
@@ -49,6 +49,10 @@ pub(crate) fn is_sorbet_rpc_method(method: &str) -> bool {
             | "sorbet/models-list"
             | "sorbet/host-settings-get"
             | "sorbet/host-settings-update"
+            | "sorbet/plugins-scan"
+            | "sorbet/plugins-config-get"
+            | "sorbet/plugins-config-update"
+            | "sorbet/plugins-entry-configure"
     )
 }
 
@@ -103,7 +107,7 @@ fn assert_owner_session_matches(
     Ok(())
 }
 
-async fn workspace_is_encrypted(
+pub(crate) async fn workspace_is_encrypted(
     service: &Arc<dyn lody_app::ApplicationService>,
     caller: &VerifiedPrincipal,
     workspace_id: &WorkspaceId,
@@ -169,6 +173,7 @@ async fn handle_rpc_preview_status(
 
     let service = Arc::clone(&st.service);
     let caller_owned = caller.clone();
+    let user_id = st.user_id_in(&workspace_id.0);
     let q = AppQuery::ListPreviewCandidates { workspace_id };
     let res = tokio::task::spawn_blocking(move || service.query(&caller_owned, q))
         .await
@@ -216,7 +221,7 @@ async fn handle_rpc_preview_status(
                         port: cand.port,
                         path: cand.path,
                     }),
-                    approved_by_user_id: Some(st.current_local_user_id()),
+                    approved_by_user_id: Some(user_id),
                 }
             }),
         _ => None,
@@ -245,7 +250,7 @@ async fn handle_rpc_preview_revoke(
     let sid_str = parse_nonempty_str(params, "sessionId")?;
     assert_owner_session_matches(owner_session_id, &sid_str)?;
     let requested_by = parse_nonempty_str(params, "requestedByUserId")?;
-    if requested_by != st.current_local_user_id() {
+    if requested_by != st.user_id_in(&workspace_id.0) {
         return Err(PortError::new(
             PortErrorKind::Forbidden,
             "requestedByUserId does not match local machine owner",
@@ -351,23 +356,50 @@ pub(crate) async fn handle_rpc_local_project_git_state(
 
     let service = Arc::clone(&st.service);
     let caller_owned = caller.clone();
-    let q = AppQuery::InspectProjectGitSummary {
-        workspace_id: workspace_id.clone(),
-        local_project_id: Some(LocalProjectId(local_project_id.clone())),
-        root_path: None,
-    };
-    let res = tokio::task::spawn_blocking(move || service.query(&caller_owned, q))
-        .await
-        .map_err(|err| {
-            PortError::from_source(PortErrorKind::Internal, "git-state join failed", err)
-        })?;
+    let ws_for_query = workspace_id.clone();
+    let project_id_for_query = LocalProjectId(local_project_id.clone());
+    let res = tokio::task::spawn_blocking(move || {
+        let summary = service.query(
+            &caller_owned,
+            AppQuery::InspectProjectGitSummary {
+                workspace_id: ws_for_query.clone(),
+                local_project_id: Some(project_id_for_query.clone()),
+                root_path: None,
+            },
+        )?;
+        let branches = match &summary {
+            AppResponse::ProjectGitSummary(s) if s.git => {
+                match service.query(
+                    &caller_owned,
+                    AppQuery::ListProjectBranches {
+                        workspace_id: ws_for_query,
+                        local_project_id: Some(project_id_for_query),
+                        root_path: None,
+                        branch_query: BranchListQuery {
+                            query: None,
+                            limit: 10_000,
+                            cursor: None,
+                        },
+                    },
+                ) {
+                    Ok(AppResponse::ProjectBranchesListed(page)) if page.git => page.branches,
+                    _ => Vec::new(),
+                }
+            }
+            _ => Vec::new(),
+        };
+        Ok::<_, PortError>((summary, branches))
+    })
+    .await
+    .map_err(|err| PortError::from_source(PortErrorKind::Internal, "git-state join failed", err))?;
 
     let observed_at_ms = st.service.clock().now_epoch_ms().as_u64();
     let resp = match res {
-        Ok(AppResponse::ProjectGitSummary(summary)) => {
+        Ok((AppResponse::ProjectGitSummary(summary), mut branches)) => {
             let state = if summary.git {
-                let mut branches = Vec::new();
-                if let Some(ref cur) = summary.current_branch {
+                if let Some(ref cur) = summary.current_branch
+                    && !branches.contains(cur)
+                {
                     branches.push(cur.clone());
                 }
                 if let Some(ref def) = summary.default_branch
@@ -375,21 +407,17 @@ pub(crate) async fn handle_rpc_local_project_git_state(
                 {
                     branches.push(def.clone());
                 }
-                LocalProjectGitStatePayloadWire {
+                LocalProjectGitStatePayloadWire::Git {
                     git: true,
-                    branches: Some(branches),
+                    branches,
                     current_branch: summary.current_branch,
                     default_branch: summary.default_branch,
                     github_repo_full_name: summary.github_repo_full_name,
+                    remote_repo: summary.remote_repo,
+                    unmatched_remote_host: summary.unmatched_remote_host,
                 }
             } else {
-                LocalProjectGitStatePayloadWire {
-                    git: false,
-                    branches: None,
-                    current_branch: None,
-                    default_branch: None,
-                    github_repo_full_name: None,
-                }
+                LocalProjectGitStatePayloadWire::NonGit { git: false }
             };
             LocalProjectGitStateRpcResponse {
                 kind: "local-project/git-state_response".to_string(),
@@ -644,7 +672,7 @@ pub(crate) async fn dispatch_machine_rpc_op(
                     assert_owner_session_matches(owner_session_id, &sid)?;
                     if params["requestedByUserId"]
                         .as_str()
-                        .is_some_and(|u| u != st.current_local_user_id())
+                        .is_some_and(|u| u != st.user_id_in(&workspace_id.0))
                     {
                         return Err(PortError::new(
                             PortErrorKind::Forbidden,
@@ -665,6 +693,42 @@ pub(crate) async fn dispatch_machine_rpc_op(
                 .await,
             )
         }
+        "ios-simulator/control"
+        | "ios-simulator/agent-control"
+        | "android-emulator/control"
+        | "android-emulator/agent-control" => Some(
+            async {
+                reject_wildcard_workspace(&workspace_id)?;
+                let sid = parse_nonempty_str(params, "sessionId")?;
+                assert_owner_session_matches(owner_session_id, &sid)?;
+                let is_android = method.starts_with("android-emulator/");
+                let from_agent = method.ends_with("/agent-control");
+                if !from_agent {
+                    let req_user = parse_nonempty_str(params, "requestedByUserId")?;
+                    if req_user != st.user_id_in(&workspace_id.0) {
+                        return Err(PortError::new(
+                            PortErrorKind::Forbidden,
+                            "device-preview owner mismatch",
+                        ));
+                    }
+                }
+                let service = st.service.clone();
+                let caller = caller.clone();
+                let args = params.clone();
+                tokio::task::spawn_blocking(move || {
+                    let path = lody_app::DevicePreviewCallerPath::Local { from_agent };
+                    if is_android {
+                        service.android_emulator_control(&caller, &workspace_id, args, path)
+                    } else {
+                        service.ios_simulator_control(&caller, &workspace_id, args, path)
+                    }
+                })
+                .await
+                .map_err(|_| PortError::new(PortErrorKind::Internal, "device-preview join failed"))?
+                .map(MachineRpcOpOutcome::Ok)
+            }
+            .await,
+        ),
         "session/preview-status" => Some(
             handle_rpc_preview_status(st, caller, workspace_id, owner_session_id, params).await,
         ),
@@ -673,7 +737,7 @@ pub(crate) async fn dispatch_machine_rpc_op(
         ),
         "local-project/git-state" => Some(
             handle_rpc_local_project_git_state(
-                &MachineRpcHost::from(st.as_ref()),
+                &MachineRpcHost::for_workspace(st, &workspace_id),
                 caller,
                 workspace_id,
                 owner_session_id,
@@ -683,7 +747,27 @@ pub(crate) async fn dispatch_machine_rpc_op(
         ),
         "local-project/list-branches" => Some(
             handle_rpc_local_project_list_branches(
-                &MachineRpcHost::from(st.as_ref()),
+                &MachineRpcHost::for_workspace(st, &workspace_id),
+                caller,
+                workspace_id,
+                owner_session_id,
+                params,
+            )
+            .await,
+        ),
+        "project/probe-local-member" => Some(
+            handle_rpc_project_probe_local_member(
+                &MachineRpcHost::for_workspace(st, &workspace_id),
+                caller,
+                workspace_id,
+                owner_session_id,
+                params,
+            )
+            .await,
+        ),
+        "machine/pi-extensions" => Some(
+            handle_rpc_machine_pi_extensions(
+                &MachineRpcHost::for_workspace(st, &workspace_id),
                 caller,
                 workspace_id,
                 owner_session_id,
@@ -698,30 +782,138 @@ pub(crate) async fn dispatch_machine_rpc_op(
                     "Sorbet credentials scope mismatch",
                 )))
             } else {
-                Some(Ok(MachineRpcOpOutcome::Err200(
-                    "Sorbet credentials unsupported".to_string(),
-                )))
+                let service = Arc::clone(&st.service);
+                let caller = caller.clone();
+                let method = other.to_owned();
+                let params = params.clone();
+                Some(
+                    tokio::task::spawn_blocking(move || {
+                        reject_wildcard_workspace(&workspace_id)?;
+                        service.control_sorbet(&caller, &workspace_id, &method, &params)
+                    })
+                    .await
+                    .map_err(|_| PortError::new(PortErrorKind::Internal, "Sorbet join failed"))
+                    .map(|outcome| match outcome {
+                        Ok(value) => MachineRpcOpOutcome::Ok(value),
+                        Err(err) => MachineRpcOpOutcome::Err200(err.message),
+                    }),
+                )
             }
         }
         _ => None,
     }
 }
 
+pub(crate) async fn handle_rpc_project_probe_local_member(
+    st: &MachineRpcHost,
+    caller: &VerifiedPrincipal,
+    workspace_id: WorkspaceId,
+    owner_session_id: Option<&str>,
+    params: &Value,
+) -> PortResult<MachineRpcOpOutcome> {
+    reject_wildcard_workspace(&workspace_id)?;
+    if owner_session_id.is_some() {
+        return Err(PortError::new(
+            PortErrorKind::Forbidden,
+            "Project group probe scope mismatch",
+        ));
+    }
+    verify_optional_requested_by_user_id(params, &st.local_user_id)?;
+    let local_project_id = parse_nonempty_str(params, "localProjectId")?;
+    let service = Arc::clone(&st.service);
+    let caller_owned = caller.clone();
+    let q = AppQuery::ProbeLocalProjectMember {
+        workspace_id,
+        local_project_id: LocalProjectId(local_project_id),
+    };
+    let res = tokio::task::spawn_blocking(move || service.query(&caller_owned, q))
+        .await
+        .map_err(|err| {
+            PortError::from_source(
+                PortErrorKind::Internal,
+                "probe-local-member join failed",
+                err,
+            )
+        })?;
+    match res {
+        Ok(AppResponse::ProjectLocalMemberProbe(probe)) => {
+            let mut val = serde_json::to_value(probe).map_err(|err| {
+                PortError::from_source(PortErrorKind::Internal, "serialize probe", err)
+            })?;
+            if let Some(obj) = val.as_object_mut() {
+                obj.insert(
+                    "type".to_string(),
+                    serde_json::json!("project/probe-local-member"),
+                );
+            }
+            Ok(MachineRpcOpOutcome::Ok(val))
+        }
+        Ok(_) => Err(PortError::new(
+            PortErrorKind::Internal,
+            "unexpected probe-local-member response",
+        )),
+        Err(err) => Err(err),
+    }
+}
+
+pub(crate) async fn handle_rpc_machine_pi_extensions(
+    st: &MachineRpcHost,
+    caller: &VerifiedPrincipal,
+    workspace_id: WorkspaceId,
+    owner_session_id: Option<&str>,
+    params: &Value,
+) -> PortResult<MachineRpcOpOutcome> {
+    reject_wildcard_workspace(&workspace_id)?;
+    if owner_session_id.is_some() {
+        return Err(PortError::new(
+            PortErrorKind::Forbidden,
+            "ownerSessionId cannot invoke machine/pi-extensions",
+        ));
+    }
+    verify_optional_requested_by_user_id(params, &st.local_user_id)?;
+    let config_id = match params.get("configId") {
+        None | Some(Value::Null) => None,
+        Some(Value::String(s)) if !s.trim().is_empty() => Some(s.trim().to_string()),
+        Some(_) => {
+            return Err(PortError::new(
+                PortErrorKind::InvalidInput,
+                "params.configId must be a non-empty string",
+            ));
+        }
+    };
+    let service = Arc::clone(&st.service);
+    let caller_owned = caller.clone();
+    let res = tokio::task::spawn_blocking(move || {
+        service.list_machine_pi_extensions(&caller_owned, &workspace_id, config_id.as_deref())
+    })
+    .await
+    .map_err(|err| {
+        PortError::from_source(PortErrorKind::Internal, "pi-extensions join failed", err)
+    })??;
+    Ok(MachineRpcOpOutcome::Ok(res))
+}
+
 pub(crate) fn is_plaintext_streams_machine_rpc(method: &str) -> bool {
-    matches!(
-        method,
-        "local-project/control"
-            | "local-project/git-state"
-            | "local-project/list-branches"
-            | "session/live-status"
-            | "machine/provider-rate-limits-refresh"
-            | "file/list-dir"
-            | "file/preview"
-            | "file/download-chunk"
-            | "code-collab/open-current-diff"
-            | "code-collab/open-all-changes-diff"
-            | "code-collab/open-turn-diff"
-    )
+    crate::plaintext_streams_parity::is_plaintext_streams_parity_method(method)
+        || matches!(
+            method,
+            "local-project/control"
+                | "local-project/git-state"
+                | "local-project/list-branches"
+                | "project/probe-local-member"
+                | "machine/pi-extensions"
+                | "session/live-status"
+                | "machine/memory"
+                | "machine/provider-rate-limits-refresh"
+                | "machine/git-host-control"
+                | "file/list-dir"
+                | "file/preview"
+                | "file/download-chunk"
+                | "code-collab/open-current-diff"
+                | "code-collab/open-all-changes-diff"
+                | "code-collab/open-turn-diff"
+        )
+        || is_sorbet_rpc_method(method)
 }
 
 fn verify_optional_requested_by_user_id(params: &Value, local_user_id: &str) -> PortResult<()> {
@@ -763,6 +955,17 @@ pub(crate) fn dispatch_plaintext_streams_rpc(
         profile_id: lody_app::ProfileId("cloud".into()),
         user_id: lody_app::UserId(rpc_host.local_user_id.clone()),
     };
+    if crate::plaintext_streams_parity::is_plaintext_streams_parity_method(method) {
+        return crate::plaintext_streams_parity::dispatch_plaintext_streams_parity_rpc(
+            rt_handle,
+            rpc_host.service,
+            caller,
+            &rpc_host.local_user_id,
+            ws,
+            method,
+            params,
+        );
+    }
     match method {
         "local-project/control" => {
             rt_handle.block_on(crate::project_ipc::execute_remote_project_control(
@@ -782,6 +985,34 @@ pub(crate) fn dispatch_plaintext_streams_rpc(
         },
         "local-project/list-branches" => {
             match rt_handle.block_on(handle_rpc_local_project_list_branches(
+                &rpc_host,
+                &caller,
+                ws.clone(),
+                None,
+                params,
+            ))? {
+                MachineRpcOpOutcome::Ok(val) => Ok(val),
+                MachineRpcOpOutcome::Err200(code) => {
+                    Err(PortError::new(PortErrorKind::Forbidden, code))
+                }
+            }
+        }
+        "project/probe-local-member" => {
+            match rt_handle.block_on(handle_rpc_project_probe_local_member(
+                &rpc_host,
+                &caller,
+                ws.clone(),
+                None,
+                params,
+            ))? {
+                MachineRpcOpOutcome::Ok(val) => Ok(val),
+                MachineRpcOpOutcome::Err200(code) => {
+                    Err(PortError::new(PortErrorKind::Forbidden, code))
+                }
+            }
+        }
+        "machine/pi-extensions" => {
+            match rt_handle.block_on(handle_rpc_machine_pi_extensions(
                 &rpc_host,
                 &caller,
                 ws.clone(),
@@ -821,6 +1052,9 @@ pub(crate) fn dispatch_plaintext_streams_rpc(
                 )),
             }
         }
+        "machine/memory" => rpc_host
+            .service
+            .memory_provider_rpc(&caller, ws, true, params),
         "machine/provider-rate-limits-refresh" => {
             #[derive(Serialize)]
             #[serde(rename_all = "camelCase")]
@@ -832,13 +1066,26 @@ pub(crate) fn dispatch_plaintext_streams_rpc(
                 success: bool,
             }
             verify_optional_requested_by_user_id(params, &rpc_host.local_user_id)?;
-            let config_id = params.get("configId").and_then(Value::as_str).unwrap_or("");
+            let config_id = params
+                .get("configId")
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .trim();
+            let success = rpc_host
+                .service
+                .refresh_provider_rate_limits(&caller, ws, config_id)
+                .unwrap_or(false);
             serialize_wire_value(ProviderRateLimitsRefreshResponse {
                 kind: "machine/provider-rate-limits-refresh_response",
                 machine_id: &rpc_host.machine_id,
                 config_id,
-                success: true,
+                success,
             })
+        }
+        "machine/git-host-control" => {
+            rpc_host
+                .service
+                .control_machine_git_host(&caller, ws, params.clone())
         }
         "file/list-dir"
         | "file/preview"
@@ -853,6 +1100,10 @@ pub(crate) fn dispatch_plaintext_streams_rpc(
                 .service
                 .code_collab_extended_rpc(&caller, ws, owner_session_id, method, inner)
         }
+        // Arrives only through the sealed `machine/sorbet-control` exchange.
+        other if is_sorbet_rpc_method(other) => {
+            rpc_host.service.control_sorbet(&caller, ws, method, params)
+        }
         _ => Err(PortError::new(
             PortErrorKind::CapabilityUnavailable,
             format!("unsupported streams RPC method: {method}"),
@@ -860,13 +1111,13 @@ pub(crate) fn dispatch_plaintext_streams_rpc(
     }
 }
 
-type ProviderCheckFn = Arc<
+pub type ProviderCheckFn = Arc<
     dyn Fn(&WorkspaceId, &str, &Value, &(dyn Fn(Value) + Send + Sync)) -> PortResult<Value>
         + Send
         + Sync,
 >;
 
-pub(crate) fn build_remote_provider_check(
+pub fn build_remote_provider_check(
     rt_handle: tokio::runtime::Handle,
     service: std::sync::Weak<dyn lody_app::ApplicationService>,
     data_dir: std::path::PathBuf,
@@ -925,4 +1176,56 @@ pub(crate) fn build_remote_provider_check(
             },
         )
     })
+}
+
+pub(crate) async fn handle_dsh_providers_response(
+    service: Arc<dyn lody_app::ApplicationService>,
+    caller: VerifiedPrincipal,
+    workspace_id: WorkspaceId,
+) -> Value {
+    let ws_hint =
+        (!workspace_id.0.trim().is_empty() && workspace_id.0.trim() != "*").then_some(workspace_id);
+    let providers =
+        tokio::task::spawn_blocking(move || service.list_dsh_providers(&caller, ws_hint.as_ref()))
+            .await
+            .ok()
+            .and_then(Result::ok)
+            .unwrap_or_default()
+            .into_iter()
+            .map(|(id, name)| lody_wire::DshProviderItemWire { id, name })
+            .collect();
+    serde_json::to_value(lody_wire::MachineDshProvidersResponse {
+        kind: "machine/dsh-providers_response".to_string(),
+        providers,
+    })
+    .unwrap_or(Value::Null)
+}
+
+pub(crate) fn dispatch_plaintext_remote_preview(
+    svc: &dyn lody_app::ApplicationService,
+    caller: &VerifiedPrincipal,
+    ws: &WorkspaceId,
+    method: &str,
+    params: Value,
+) -> PortResult<Value> {
+    if method == "ios-simulator/control" {
+        return svc.ios_simulator_control(
+            caller,
+            ws,
+            params,
+            lody_app::DevicePreviewCallerPath::PlaintextRemote,
+        );
+    }
+    if method == "android-emulator/control" {
+        return svc.android_emulator_control(
+            caller,
+            ws,
+            params,
+            lody_app::DevicePreviewCallerPath::PlaintextRemote,
+        );
+    }
+    if !svc.has_web_preview() {
+        return Err(PortError::capability_unavailable("previewControl"));
+    }
+    svc.web_preview(caller, ws, method, params)
 }
