@@ -130,7 +130,8 @@ function createInMemoryCloudFsHarness() {
         partSize,
         parts: new Map(),
       });
-      return jsonResp(200, {
+      // Real managed TiDB Cloud Filesystem / Drive9 returns 202 Accepted for `/v2/uploads/initiate`.
+      return jsonResp(202, {
         upload_id: uploadId,
         part_size: partSize,
         total_parts: Math.max(1, Math.ceil(body.total_size / partSize)),

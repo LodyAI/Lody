@@ -420,6 +420,8 @@ export function createCloudFsMemoryStoragePort(
       readonly method: 'GET' | 'POST';
       readonly body?: unknown;
       readonly signal?: AbortSignal;
+      /** True only for endpoints whose real Drive9 contract returns 202 Accepted (e.g. `/v2/uploads/initiate`). */
+      readonly allowAccepted?: boolean;
     },
     schema: SchemaLike<T>,
     label: string
@@ -434,7 +436,7 @@ export function createCloudFsMemoryStoragePort(
         : {}),
       signal: init.signal,
     });
-    await ensureOk(response, init.method === 'POST');
+    await ensureOk(response, init.method === 'POST' && !init.allowAccepted);
     const decoded = schema.safeParse(await response.json().catch(() => null));
     if (!decoded.success) {
       throw new CloudMemoryHttpError('unavailable', `Malformed ${label}`);
@@ -584,7 +586,7 @@ export function createCloudFsMemoryStoragePort(
     const plan = await drive9Json(
       workspaceId,
       '/v2/uploads/initiate',
-      { method: 'POST', body: initPayload, signal },
+      { method: 'POST', body: initPayload, signal, allowAccepted: true },
       CloudFsWireUploadPlanV2Schema,
       'Drive9 v2 upload initiate response'
     );

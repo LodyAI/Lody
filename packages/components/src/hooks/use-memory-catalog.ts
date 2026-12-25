@@ -36,7 +36,7 @@ import { useWorkspaceBotsCatalog } from '@/hooks/use-workspace-bots-catalog';
 import { useWorkspaceCatalog } from '@/hooks/use-workspace-catalog';
 import { useWorkspaceLocalAccountId } from '@/lib/e2ee-account';
 import { resolveLegacyWorkspaceQueryStatus } from '@/lib/legacy-workspace-admission';
-import { useWorkspaceRouteTargetSlug } from '@/providers/workspace-route-target';
+import { useWorkspaceRouteTargetSlug } from '../providers/workspace-route-target';
 
 /** Bots currently linked to a Lody Memory repository. */
 export type MemoryRepoUsage = {
