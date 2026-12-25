@@ -1,5 +1,5 @@
 ---
-title: CRDT 之上的 ACP，與為對話而生的 Roost
+title: CRDT 之上的 Agent 同步，與為對話而生的 Roost
 date: 2026-12-24
 author: Lody 團隊
 authorLink: https://lody.ai
@@ -11,7 +11,6 @@ aside: false
 
 import {
   AcpCrdtLoopDiagram,
-  AcpProtocolDiagram,
   AcpWorkspaceDiagram,
   CrdtFullHydrationDiagram,
   DocVsChatDiagram,
@@ -30,25 +29,13 @@ import {
 
 我們的產品 [Lody](/zh-hant/docs/team) 是面向團隊和 Coding Agent（[Claude Code](https://claude.com/product/claude-code)、[Codex](https://github.com/openai/codex) 等）的共享工作區。跑在你機器上的 Agent 工作階段，可以同時分享給自己的手機、其他裝置或團隊內的所有人。你們可以在任何地方接手和了解大家做的一切事情，並獲得流暢安全的協作體驗。
 
-為了支撐這種多端、多人的即時協作，Lody 採用了市面上比較少見的 [CRDT](https://crdt.tech/) 技術，而這篇文章將會介紹我們為什麼會使用這種技術來完成 ACP 同步，以及為什麼我們設計了新的資料結構 —— Roost。
+為了支撐這種多端、多人的即時協作，Lody 採用了市面上比較少見的 [CRDT](https://crdt.tech/) 技術。這篇文章會介紹我們為什麼用 CRDT 來完成多端 Agent 同步，以及為什麼我們單獨設計了新的資料結構 Roost。
 
-## 什麼是 ACP，以及多端同步的問題
+## 從單機 Agent 到多端協作
 
-最開始我們應該聊一聊 ACP 是什麼。
+Claude Code、Codex、[Antigravity](https://antigravity.google) 這類 Coding Agent 本來面向的是本機場景，預設**一個用戶端程序 ↔ 一個本機 Agent 程序**都在同一台電腦裡。在這個範圍內，如果只需要順帶把輸出分享出去，同步其實很簡單，把跑 Agent 的機器當作中心往其他裝置廣播即可。
 
-如果沒有接觸過 [ACP（Agent Client Protocol）](https://agentclientprotocol.com/)，可以拿更熟悉的 [MCP（Model Context Protocol）](https://modelcontextprotocol.io/) 來對照。MCP 描述了 Agent 應該怎樣使用一個外部介面，根據這套協定寫好一個 MCP Server，Claude Code、Codex 這些不同的 Agent 只需要安裝對應 MCP 就可以使用遠端的工具。而 ACP 站在另一側，使用者很多時候並不滿足於讓自己的 Harness 使用官方的用戶端，例如 Lody 就是獨立於官方但可以獨立創造需求的 Vibe Coding 用戶端，因此 ACP 應運而生。
-
-以前 Claude Code、Codex、[Antigravity](https://antigravity.google) 各有各的輸出格式、串流事件和互動方式，用戶端每接一個新 Agent 就得重寫一套解析和適配。有了 ACP 之後，用戶端和 Agent 之間有了一套統一的雙向工作階段協定：
-
-- 用戶端透過 ACP 協定向本機啟動的 Agent 程序發起工作階段，傳入專案目錄、提示詞、模型和權限模式。
-- Agent 執行過程中透過 ACP 協定持續往回串流推送思考過程、回覆文字、計畫步驟、工具呼叫和檔案 Diff。
-- 碰到需要人工確認的操作（例如執行一條 shell 指令或修改敏感檔案），Agent 透過 ACP 協定發回一個權限請求，等用戶端回覆「允許」或「拒絕」後再繼續往下跑。
-
-<AcpProtocolDiagram locale="zh-hant" />
-
-ACP 定義的是本機上**一個用戶端程序 ↔ 一個 Agent 程序**之間的通訊，預設兩邊都在同一台電腦裡，在這個範圍內 ACP 的同步是很簡單的，幾乎只需要把執行 ACP Server 的機器作為中心對其他裝置進行廣播即可。
-
-到了 Lody 的團隊工作區中，情況發生了一些改變。原本只在本機程序間流轉的對話變成了多台裝置、多位成員同時讀寫的共享狀態，本機 ACP 程序同一時刻只按順序處理一輪任務，而手機上的權限確認、同事發來的補充指令、桌面端的中止操作隨時可能同時到達。
+到了 Lody 的團隊工作區中，情況發生了一些改變。原本只在本機程序間流轉的對話變成了多台裝置、多位成員同時讀寫的共享狀態，本機 Agent 程序同一時刻只按順序處理一輪任務，而手機上的權限確認、同事發來的補充指令、桌面端的中止操作隨時可能同時到達。
 
 <AcpWorkspaceDiagram locale="zh-hant" />
 
@@ -82,9 +69,9 @@ Lody 依然有雲端同步伺服器，用來在不同地點的裝置間中轉和
 
 <E2eeBlobVsCrdtDiagram locale="zh-hant" />
 
-### ACP 如何跑在 CRDT 之上
+### Agent 工作階段如何跑在 CRDT 之上
 
-具體到 ACP 工作階段，在 Lody 裡，用戶端把發送指令、補充插話、中止和權限答覆寫進共享的 CRDT 狀態，讓開發機上的[本機 Daemon](/zh-hant/docs/cli) 持續監聽這份狀態，按確定順序取出待執行指令餵給本機 ACP 程序，再把 Agent 吐出的串流輸出、工具呼叫、檔案 Diff 和權限請求寫回共享狀態。遇到弱網或斷網中斷時，新指令穩妥地留在本機和待執行佇列裡，網路一恢復立刻接著跑；在本機上，桌面端和本機 Daemon 透過本機資料通道直連同步，連雲端中轉都可以繞開。
+具體到 Agent 工作階段，在 Lody 裡，用戶端把發送指令、補充插話、中止和權限答覆寫進共享的 CRDT 狀態，讓開發機上的[本機 Daemon](/zh-hant/docs/cli) 持續監聽這份狀態，按確定順序取出待執行指令餵給本機 Agent 程序，再把 Agent 吐出的串流輸出、工具呼叫、檔案 Diff 和權限請求寫回共享狀態。遇到弱網或斷網中斷時，新指令穩妥地留在本機和待執行佇列裡，網路一恢復立刻接著跑；在本機上，桌面端和本機 Daemon 透過本機資料通道直連同步，連雲端中轉都可以繞開。
 
 <AcpCrdtLoopDiagram locale="zh-hant" />
 
@@ -191,7 +178,7 @@ Roost 的本機儲存是獨立的，每批寫入都在本機 SQLite 或 IndexedD
 
 哪怕一個團隊工作區裡已經攢了幾百條歷史工作階段，打開用戶端時 Loro 也只需同步輕量的目錄和活躍指標，側邊欄、任務佇列和審批狀態馬上就能顯示出來；歷史工作階段的正文都留在 Roost 裡，不點開就不佔記憶體也不耗流量，點開之後也只先拉末尾最新一頁。
 
-兩層資料在離開裝置前都做端到端加密，雲端只中轉密文；真正啟動 Agent、讀寫程式碼和跑測試的 [ACP](/zh-hant/docs/acp-feature-support) 執行環境，始終留在每位成員自己的開發機上。
+兩層資料在離開裝置前都做端到端加密，雲端只中轉密文；真正啟動 Agent、讀寫程式碼和跑測試的[執行環境](/zh-hant/docs/machines)，始終留在每位成員自己的開發機上。
 
 <LodyLayeredArchDiagram locale="zh-hant" />
 

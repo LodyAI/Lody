@@ -1,5 +1,5 @@
 ---
-title: ACP on CRDTs, and Roost for Conversations
+title: Multi-Device Agent Sync on CRDTs, and Roost for Conversations
 date: 2026-12-24
 author: Lody Team
 authorLink: https://lody.ai
@@ -11,7 +11,6 @@ aside: false
 
 import {
   AcpCrdtLoopDiagram,
-  AcpProtocolDiagram,
   AcpWorkspaceDiagram,
   CrdtFullHydrationDiagram,
   DocVsChatDiagram,
@@ -30,25 +29,13 @@ import {
 
 Our product [Lody](/docs/team) is a shared workspace for teams and coding agents ([Claude Code](https://claude.com/product/claude-code), [Codex](https://github.com/openai/codex), and more). An agent session running on your machine can be shared at the same time with your phone, your other devices, or everyone on your team. You can follow what everyone is working on and step in from anywhere with a smooth, secure collaboration experience.
 
-To power that multi-device, multi-user real-time collaboration, Lody builds on [CRDT](https://crdt.tech/) technology, which is still uncommon in this space. This post explains why we use CRDTs to synchronize ACP, and why we designed a new data structure—Roost.
+To power that multi-device, multi-user real-time collaboration, Lody builds on [CRDT](https://crdt.tech/) technology, which is still uncommon in this space. This post explains why we use CRDTs for multi-device agent sync, and why we designed a dedicated data structure called Roost.
 
-## What ACP Is, and the Problem of Multi-Device Sync
+## From Single-Machine Agents to Multi-Device Collaboration
 
-First, let us talk about what ACP is.
+Coding agents like Claude Code, Codex, and [Antigravity](https://antigravity.google) are built for a local setup where **one client process ↔ one local agent process** live on the same computer. Within that scope, if you only need to mirror output outward, syncing is straightforward—having the machine running the agent broadcast to other devices is almost all it takes.
 
-If you have not worked with [ACP (Agent Client Protocol)](https://agentclientprotocol.com/) before, [MCP (Model Context Protocol)](https://modelcontextprotocol.io/) is an easy reference point. MCP defines how an agent uses an external interface—build one MCP server against the protocol, and different agents like Claude Code and Codex can plug right in to use remote tools. ACP sits on the other side. Users are often not satisfied limiting their agent harness to its official client; Lody, for example, is an independent vibe coding client that builds its own workflows outside official clients, and ACP was created to bridge that gap.
-
-Before ACP, Claude Code, Codex, and [Antigravity](https://antigravity.google) each had their own output formats, streaming events, and interaction models, so a client had to build a separate parser and adapter for every new agent. ACP gives clients and agents a single bidirectional session protocol:
-
-- The client initiates a session over ACP with a locally launched agent process, passing the project directory, prompt, model, and permission mode.
-- While running, the agent continuously streams reasoning, reply text, plan steps, tool calls, and file diffs back over ACP.
-- When an action needs human sign-off (such as running a shell command or editing a sensitive file), the agent sends a permission request over ACP and pauses until the client replies allow or deny.
-
-<AcpProtocolDiagram locale="en" />
-
-ACP defines communication on a single machine between **one client process ↔ one agent process**, assuming both live on the same computer. Within that scope, syncing is straightforward—broadcasting from the machine running the ACP server to other devices is almost all it takes.
-
-Inside a Lody team workspace, things change. What used to be a conversation flowing between two local processes becomes shared state read and written concurrently across multiple devices and teammates. The local ACP process still executes one turn at a time in order, while a permission approval from your phone, a follow-up prompt from a colleague, and a stop request from desktop can all arrive at the same instant.
+Inside a Lody team workspace, things change. What used to be a conversation flowing between two local processes becomes shared state read and written concurrently across multiple devices and teammates. The local agent process still executes one turn at a time in order, while a permission approval from your phone, a follow-up prompt from a colleague, and a stop request from desktop can all arrive at the same instant.
 
 <AcpWorkspaceDiagram locale="en" />
 
@@ -82,9 +69,9 @@ With a CRDT, clients upload encrypted incremental operations. The cloud relay si
 
 <E2eeBlobVsCrdtDiagram locale="en" />
 
-### How ACP Runs on a CRDT
+### How Agent Sessions Run on a CRDT
 
-For ACP sessions specifically, Lody clients write prompts, follow-ups, stops, and permission responses into shared CRDT state. The [local daemon](/docs/cli) on the dev machine watches that state, pulls queued instructions in deterministic order to feed the local ACP process, and writes streamed output, tool calls, file diffs, and permission requests back into shared state. Across flaky networks or disconnects, new instructions stay safely queued locally and resume as soon as connectivity returns; on the dev machine itself, the desktop app syncs directly with the local daemon over a local data channel without a cloud round trip.
+For agent sessions specifically, Lody clients write prompts, follow-ups, stops, and permission responses into shared CRDT state. The [local daemon](/docs/cli) on the dev machine watches that state, pulls queued instructions in deterministic order to feed the local agent process, and writes streamed output, tool calls, file diffs, and permission requests back into shared state. Across flaky networks or disconnects, new instructions stay safely queued locally and resume as soon as connectivity returns; on the dev machine itself, the desktop app syncs directly with the local daemon over a local data channel without a cloud round trip.
 
 <AcpCrdtLoopDiagram locale="en" />
 
@@ -191,7 +178,7 @@ In Lody, **[Loro](https://loro.dev)** owns compact, frequently edited collaborat
 
 In a real team workspace with hundreds of accumulated sessions, that split shows up immediately: opening a client lets Loro sync the lightweight catalog and active pointers in milliseconds so sidebars, queues, and approvals are ready right away, while historical session bodies stay untouched in Roost until you open one—and even then only the latest page loads first.
 
-Both layers encrypt end to end before leaving a device so the cloud only relays ciphertext, while local [ACP](/docs/acp-feature-support) execution—running agents, editing files, and executing tests—stays on each teammate's own dev machine.
+Both layers encrypt end to end before leaving a device so the cloud only relays ciphertext, while the [execution environment](/docs/machines) that spawns agents, edits files, and runs tests always stays on each teammate's own dev machine.
 
 <LodyLayeredArchDiagram locale="en" />
 

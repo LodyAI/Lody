@@ -390,7 +390,7 @@ export function AcpCrdtLoopDiagram({ locale = 'zh' }: { locale?: DiagramLocale }
             y2={126}
           />
 
-          {/* Local ACP sub-box */}
+          {/* Local Agent sub-box */}
           <rect
             fill="var(--ed-fill-mid)"
             height={38}
@@ -420,7 +420,7 @@ export function AcpCrdtLoopDiagram({ locale = 'zh' }: { locale?: DiagramLocale }
             x={577}
             y={149}
           >
-            {copy.localAcp}
+            {copy.localAgent}
           </text>
         </g>
 

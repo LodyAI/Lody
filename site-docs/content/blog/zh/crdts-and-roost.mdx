@@ -1,5 +1,5 @@
 ---
-title: CRDT 之上的 ACP，与为对话而生的 Roost
+title: CRDT 之上的 Agent 同步，与为对话而生的 Roost
 date: 2026-12-24
 author: Lody 团队
 authorLink: https://lody.ai
@@ -11,7 +11,6 @@ aside: false
 
 import {
   AcpCrdtLoopDiagram,
-  AcpProtocolDiagram,
   AcpWorkspaceDiagram,
   CrdtFullHydrationDiagram,
   DocVsChatDiagram,
@@ -28,27 +27,15 @@ import {
   TeamScenariosDiagram,
 } from '@site/components/blog-diagrams';
 
-我们的产品 [Lody](/zh/docs/team) 是面向团队和 Coding Agent（[Claude Code](https://claude.com/product/claude-code)、[Codex](https://github.com/openai/codex) 等）的共享工作区。跑在你机器上的 Agent 会话，可以在同时共享给自己的手机、其他设备或者团队内的所有人。你们可以在任何地方接手和了解大家做的一切事情，并且获得流畅安全的协作体验。
+我们的产品 [Lody](/zh/docs/team) 是面向团队和 Coding Agent（[Claude Code](https://claude.com/product/claude-code)、[Codex](https://github.com/openai/codex) 等）的共享工作区。跑在你机器上的 Agent 会话，可以同时共享给自己的手机、其他设备或者团队内的所有人。你们可以在任何地方接手和了解大家做的一切事情，并且获得流畅安全的协作体验。
 
-为了支撑这种多端、多人的实时协作，Lody 采用了市面上比较少见的 [CRDT](https://crdt.tech/) 技术，而这篇文章将会介绍我们为什么会使用这种技术来完成 ACP 同步以及为什么我们设计了新的数据结构 —— Roost。
+为了支撑这种多端、多人的实时协作，Lody 采用了市面上比较少见的 [CRDT](https://crdt.tech/) 技术。这篇文章会介绍我们为什么用 CRDT 来完成多端 Agent 同步，以及为什么我们单独设计了新的数据结构 Roost。
 
-## 什么是 ACP，以及多端同步的问题
+## 从单机 Agent 到多端协作
 
-最开始我们应该聊一聊 ACP 是什么。
+Claude Code、Codex、[Antigravity](https://antigravity.google) 这类 Coding Agent 本来面向的是本机场景，默认**一个客户端进程 ↔ 一个本地 Agent 进程**都在同一台电脑里。在这个范围内，如果只需要顺带把输出分享出去，同步其实很简单，把跑 Agent 的机器当作中心往其他设备广播即可。
 
-如果没有接触过 [ACP（Agent Client Protocol）](https://agentclientprotocol.com/)，可以拿更熟悉的 [MCP（Model Context Protocol）](https://modelcontextprotocol.io/) 来对照。MCP 描述了 Agent 应该怎样使用一个外部接口，根据这套协议写好一个 MCP Server，Claude Code、Codex 这些不同的 Agent 只需要安装对应 MCP 就可以使用远程的工具。而 ACP 站在另一侧，用户很多时候并不满足于让自己的 Harness 使用官方的客户端，比如 Lody 就是独立于官方但是可以独立创造需求的 Vibe Coding 客户端，因此 ACP 应运而生。
-
-以前 Claude Code、Codex、[Antigravity](https://antigravity.google) 各有各的输出格式、流式事件和交互方式，客户端每接一个新 Agent 就得重写一套解析和适配。有了 ACP 之后，客户端和 Agent 之间有了一套统一的双向会话协议：
-
-- 客户端通过 ACP 协议向本机启动的 Agent 进程发起会话，传入项目目录、提示词、模型和权限模式。
-- Agent 执行过程中使用 ACP 协议持续往回流式推送思考过程、回复文本、计划步骤、工具调用和文件 Diff。
-- 碰到需要人工确认的操作（比如执行一条 shell 命令或修改敏感文件），Agent 通过 ACP 协议发回一个权限请求，等客户端回复“允许”或“拒绝”后再继续往下跑。
-
-<AcpProtocolDiagram locale="zh" />
-
-ACP 定义的是本机上**一个客户端进程 ↔ 一个 Agent 进程**之间的通信，默认两边都在同一台电脑里，在这个范围内 ACP 的同步是很简单的，几乎只需要把运行 ACP Server 的机器作为中心对其他设备进行广播即可。
-
-到了 Lody 的团队工作区中，情况发生了一些改变。原本只在本机进程间流转的对话变成了多台设备、多个成员同时读写的共享状态，本地 ACP 进程同一时刻只按顺序处理一轮任务，而手机上的权限确认、同事发来的补充指令、桌面端的中止操作随时可能同时到达。
+到了 Lody 的团队工作区中，情况发生了一些改变。原本只在本机进程间流转的对话变成了多台设备、多个成员同时读写的共享状态，本地 Agent 进程同一时刻只按顺序处理一轮任务，而手机上的权限确认、同事发来的补充指令、桌面端的中止操作随时可能同时到达。
 
 <AcpWorkspaceDiagram locale="zh" />
 
@@ -82,9 +69,9 @@ Lody 依然有云端同步服务器，用来在不同地点的设备间中转和
 
 <E2eeBlobVsCrdtDiagram locale="zh" />
 
-### ACP 如何跑在 CRDT 之上
+### Agent 会话如何跑在 CRDT 之上
 
-具体到 ACP 会话，在 Lody 里，客户端把发送指令、补充插话、中止和权限答复写进共享的 CRDT 状态，让开发机上的[本地 Daemon](/zh/docs/cli) 持续监听这份状态，按确定顺序取出待执行指令喂给本机 ACP 进程，再把 Agent 吐出的流式输出、工具调用、文件 Diff 和权限请求写回共享状态。遇到弱网或断网中断时，新指令稳妥地留在本地和待执行队列里，网络一恢复立刻接着跑；在本机上，桌面端和本地 Daemon 通过本机数据通道直连同步，连云端中转都可以绕开。
+具体到 Agent 会话，在 Lody 里，客户端把发送指令、补充插话、中止和权限答复写进共享的 CRDT 状态，让开发机上的[本地 Daemon](/zh/docs/cli) 持续监听这份状态，按确定顺序取出待执行指令喂给本地 Agent 进程，再把 Agent 吐出的流式输出、工具调用、文件 Diff 和权限请求写回共享状态。遇到弱网或断网中断时，新指令稳妥地留在本地和待执行队列里，网络一恢复立刻接着跑；在本机上，桌面端和本地 Daemon 通过本机数据通道直连同步，连云端中转都可以绕开。
 
 <AcpCrdtLoopDiagram locale="zh" />
 
@@ -191,7 +178,7 @@ Roost 的本地存储是独立的，每批写入都在本地 SQLite 或 IndexedD
 
 哪怕一个团队工作区里已经攒了几百条历史会话，打开客户端时 Loro 也只需同步轻量的目录和活跃指针，侧边栏、任务队列和审批状态马上就能显示出来；历史会话的正文都留在 Roost 里，不点开就不占内存也不耗流量，点开之后也只先拉末尾最新一页。
 
-两层数据在离开设备前都做端到端加密，云端只中转密文；真正启动 Agent、读写代码和跑测试的 [ACP](/zh/docs/acp-feature-support) 运行环境，始终留在每个成员自己的开发机上。
+两层数据在离开设备前都做端到端加密，云端只中转密文；真正启动 Agent、读写代码和跑测试的[运行环境](/zh/docs/machines)，始终留在每个成员自己的开发机上。
 
 <LodyLayeredArchDiagram locale="zh" />
 

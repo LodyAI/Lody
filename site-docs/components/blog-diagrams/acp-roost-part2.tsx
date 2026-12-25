@@ -1042,11 +1042,11 @@ export function LodyLayeredArchDiagram({ locale = 'zh' }: { locale?: DiagramLoca
         <div className="ed-arch__split">
           <div className="ed-arch__host">
             <span className="ed-mono">{copy.hostA}</span>
-            <span className="ed-arch__host-tag">{copy.localAcp}</span>
+            <span className="ed-arch__host-tag">{copy.localAgent}</span>
           </div>
           <div className="ed-arch__host">
             <span className="ed-mono">{copy.hostB}</span>
-            <span className="ed-arch__host-tag">{copy.localAcp}</span>
+            <span className="ed-arch__host-tag">{copy.localAgent}</span>
           </div>
         </div>
       </div>

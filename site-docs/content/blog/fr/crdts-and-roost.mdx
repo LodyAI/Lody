@@ -1,5 +1,5 @@
 ---
-title: ACP sur CRDT et Roost pour les conversations
+title: Synchronisation multi-appareils d'agents sur CRDT et Roost pour les conversations
 date: 2026-12-24
 author: Lody Team
 authorLink: https://lody.ai
@@ -11,7 +11,6 @@ aside: false
 
 import {
   AcpCrdtLoopDiagram,
-  AcpProtocolDiagram,
   AcpWorkspaceDiagram,
   CrdtFullHydrationDiagram,
   DocVsChatDiagram,
@@ -30,25 +29,13 @@ import {
 
 Notre produit [Lody](/fr/docs/team) est un espace de travail partagé pour les équipes et les agents de codage ([Claude Code](https://claude.com/product/claude-code), [Codex](https://github.com/openai/codex), etc.). Une session d'agent qui tourne sur votre machine peut être partagée en même temps avec votre téléphone, vos autres appareils ou toute votre équipe, afin que chacun puisse suivre ce qui se passe et prendre le relais de n'importe où avec une collaboration fluide et sécurisée.
 
-Pour soutenir cette collaboration temps réel multi-appareils et multi-utilisateurs, Lody s'appuie sur la technologie [CRDT](https://crdt.tech/), encore rare dans ce domaine. Cet article explique pourquoi nous utilisons les CRDT pour synchroniser ACP et pourquoi nous avons conçu une nouvelle structure de données : Roost.
+Pour soutenir cette collaboration temps réel multi-appareils et multi-utilisateurs, Lody s'appuie sur la technologie [CRDT](https://crdt.tech/), encore rare dans ce domaine. Cet article explique pourquoi nous utilisons les CRDT pour synchroniser des agents multi-appareils et pourquoi nous avons conçu une nouvelle structure de données : Roost.
 
-## Qu'est-ce qu'ACP, et le défi de la synchronisation multi-appareils
+## D'un agent local à la collaboration multi-appareils
 
-Commençons par présenter ACP.
+Les agents de codage comme Claude Code, Codex et [Antigravity](https://antigravity.google) sont conçus pour tourner en local, en supposant **un processus client ↔ un processus agent local** sur la même machine. Dans ce cadre, si l'on veut seulement diffuser la sortie vers d'autres écrans, la synchronisation reste simple : il suffit presque que la machine qui héberge l'agent diffuse vers les autres appareils.
 
-Si vous n'avez pas encore utilisé [ACP (Agent Client Protocol)](https://agentclientprotocol.com/), le rapprochement avec le plus familier [MCP (Model Context Protocol)](https://modelcontextprotocol.io/) aide tout de suite. MCP définit la façon dont un agent utilise une interface externe : écrivez un serveur MCP conforme au protocole et différents agents comme Claude Code ou Codex peuvent s'y brancher pour appeler des outils distants. ACP se place de l'autre côté. Les utilisateurs ne veulent pas toujours cantonner leur agent au client officiel ; Lody, par exemple, est un client de vibe coding indépendant qui invente ses propres workflows en dehors des clients officiels, et ACP est né pour répondre à ce besoin.
-
-Avant ACP, Claude Code, Codex et [Antigravity](https://antigravity.google) avaient chacun leurs propres formats de sortie, événements de streaming et modes d'interaction, obligeant chaque client à réécrire un parseur et un adaptateur par nouvel agent. Avec ACP, client et agent disposent d'un protocole de session bidirectionnel unifié :
-
-- Le client démarre une session via ACP avec un processus d'agent lancé en local, en transmettant le dossier du projet, le prompt, le modèle et le mode d'autorisations.
-- Pendant l'exécution, l'agent diffuse en continu via ACP son raisonnement, ses réponses textuelles, les étapes de plan, les appels d'outils et les diffs de fichiers.
-- Face à une action demandant une validation humaine (comme lancer une commande shell ou modifier un fichier sensible), l'agent envoie une demande d'autorisation via ACP et attend que le client réponde « autoriser » ou « refuser ».
-
-<AcpProtocolDiagram locale="fr" />
-
-ACP définit la communication locale entre **un processus client ↔ un processus agent**, en supposant que les deux tournent sur la même machine. Dans ce cadre, la synchronisation reste simple : il suffit presque que la machine qui héberge le serveur ACP diffuse les événements vers les autres appareils.
-
-Dans un espace d'équipe Lody, la situation change. Une conversation qui ne circulait qu'entre deux processus locaux devient un état partagé lu et modifié simultanément par plusieurs appareils et coéquipiers. Le processus ACP local continue de traiter un tour à la fois dans l'ordre, alors qu'une validation depuis un téléphone, une consigne complémentaire d'un collègue et un arrêt depuis le poste de travail peuvent arriver au même moment.
+Dans un espace d'équipe Lody, la situation change. Une conversation qui ne circulait qu'entre deux processus locaux devient un état partagé lu et modifié simultanément par plusieurs appareils et coéquipiers. Le processus agent local continue de traiter un tour à la fois dans l'ordre, alors qu'une validation depuis un téléphone, une consigne complémentaire d'un collègue et un arrêt depuis le poste de travail peuvent arriver au même moment.
 
 <AcpWorkspaceDiagram locale="fr" />
 
@@ -82,9 +69,9 @@ Avec un CRDT, les clients envoient des opérations incrémentales chiffrées. Le
 
 <E2eeBlobVsCrdtDiagram locale="fr" />
 
-### Comment ACP fonctionne au-dessus d'un CRDT
+### Comment les sessions d'agent tournent sur un CRDT
 
-Pour les sessions ACP, les clients Lody inscrivent prompts, ajouts en cours de route, arrêts et réponses d'autorisation dans l'état CRDT partagé. Le [daemon local](/fr/docs/cli) sur la machine de développement observe cet état, extrait les instructions en file dans un ordre déterministe pour les transmettre au processus ACP local, puis réécrit la sortie en streaming, les appels d'outils, les diffs et les demandes d'autorisation dans l'état partagé. En cas de réseau instable ou de coupure, les nouvelles instructions restent en sécurité en local et dans la file d'attente, puis reprennent dès la reconnexion ; sur la machine de développement elle-même, l'application desktop synchronise directement avec le daemon local via un canal local, sans même passer par le cloud.
+Pour les sessions d'agent, les clients Lody inscrivent prompts, ajouts en cours de route, arrêts et réponses d'autorisation dans l'état CRDT partagé. Le [daemon local](/fr/docs/cli) sur la machine de développement observe cet état, extrait les instructions en file dans un ordre déterministe pour les transmettre au processus agent local, puis réécrit la sortie en streaming, les appels d'outils, les diffs et les demandes d'autorisation dans l'état partagé. En cas de réseau instable ou de coupure, les nouvelles instructions restent en sécurité en local et dans la file d'attente, puis reprennent dès la reconnexion ; sur la machine de développement elle-même, l'application desktop synchronise directement avec le daemon local via un canal local, sans même passer par le cloud.
 
 <AcpCrdtLoopDiagram locale="fr" />
 
@@ -191,7 +178,7 @@ Dans Lody, **[Loro](https://loro.dev)** gère le catalogue de projets, la liste 
 
 Même lorsqu'un espace d'équipe accumule des centaines de sessions passées, Loro ne synchronise à l'ouverture du client que le catalogue léger et les pointeurs actifs pour afficher aussitôt la barre latérale, les files et les approbations ; le contenu des anciennes sessions reste dans Roost sans consommer ni mémoire ni réseau tant que vous ne l'ouvrez pas, et même alors seule la dernière page est chargée d'abord.
 
-Les deux couches sont chiffrées de bout en bout avant de quitter l'appareil afin que le cloud ne relaie que du texte chiffré, tandis que l'environnement d'exécution [ACP](/fr/docs/acp-feature-support) qui lance les agents, modifie le code et exécute les tests reste toujours sur la machine de développement de chaque membre.
+Les deux couches sont chiffrées de bout en bout avant de quitter l'appareil afin que le cloud ne relaie que du texte chiffré, tandis que l'[environnement d'exécution](/fr/docs/machines) qui lance les agents, modifie le code et exécute les tests reste toujours sur la machine de développement de chaque membre.
 
 <LodyLayeredArchDiagram locale="fr" />
 

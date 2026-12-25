@@ -1,13 +1,6 @@
 import type { DiagramLocale } from './acp-roost-shell';
 
 export type AcpRoostDiagramCopy = {
-  d0: {
-    aria: string;
-    clientTitle: string;
-    clientSub: string;
-    promptSignal: string;
-    diffSignal: string;
-  };
   d1: {
     aria: string;
     devMachine: string;
@@ -22,7 +15,7 @@ export type AcpRoostDiagramCopy = {
     colleague: string;
     crdtState: string;
     devMachine: string;
-    localAcp: string;
+    localAgent: string;
     flaky: string;
     promptSignal: string;
     approveSignal: string;
@@ -123,20 +116,13 @@ export type AcpRoostDiagramCopy = {
     syncLine: string;
     hostA: string;
     hostB: string;
-    localAcp: string;
+    localAgent: string;
   };
 };
 
 const ZH: AcpRoostDiagramCopy = {
-  d0: {
-    aria: '客户端通过 ACP 连接 Claude Code、Codex 和 Antigravity 等不同 Coding Agent',
-    clientTitle: '客户端',
-    clientSub: 'Lody / 编辑器',
-    promptSignal: '指令',
-    diffSignal: 'Diff',
-  },
   d1: {
-    aria: '同一个 ACP 会话在开发机、同事电脑和手机之间流转',
+    aria: '同一个 Agent 会话在开发机、同事电脑和手机之间流转',
     devMachine: '开发机',
     colleague: '同事电脑',
     phone: '手机',
@@ -144,12 +130,12 @@ const ZH: AcpRoostDiagramCopy = {
     askSignal: '确认',
   },
   d1b: {
-    aria: '手机与同事电脑通过 CRDT 队列驱动开发机 Daemon 和本地 ACP，弱网抖动不丢指令',
+    aria: '手机与同事电脑通过 CRDT 队列驱动开发机 Daemon 和本地 Agent，弱网抖动不丢指令',
     phone: '手机',
     colleague: '同事电脑',
     crdtState: 'CRDT 状态',
     devMachine: '开发机',
-    localAcp: '本地 ACP',
+    localAgent: '本地 Agent',
     flaky: '弱网',
     promptSignal: '指令',
     approveSignal: '允许',
@@ -250,20 +236,13 @@ const ZH: AcpRoostDiagramCopy = {
     syncLine: '端到端加密同步 · 云端中继 / 局域网 P2P',
     hostA: 'MacBook Pro',
     hostB: 'Linux · build-01',
-    localAcp: '本地 ACP',
+    localAgent: '本地 Agent',
   },
 };
 
 const ZH_HANT: AcpRoostDiagramCopy = {
-  d0: {
-    aria: '用戶端透過 ACP 連接 Claude Code、Codex 與 Antigravity 等不同 Coding Agent',
-    clientTitle: '用戶端',
-    clientSub: 'Lody / 編輯器',
-    promptSignal: '指令',
-    diffSignal: 'Diff',
-  },
   d1: {
-    aria: '同一個 ACP 工作階段在開發機、同事電腦和手機之間流轉',
+    aria: '同一個 Agent 工作階段在開發機、同事電腦和手機之間流轉',
     devMachine: '開發機',
     colleague: '同事電腦',
     phone: '手機',
@@ -271,12 +250,12 @@ const ZH_HANT: AcpRoostDiagramCopy = {
     askSignal: '確認',
   },
   d1b: {
-    aria: '手機與同事電腦透過 CRDT 佇列驅動開發機 Daemon 和本機 ACP，弱網抖動不丟指令',
+    aria: '手機與同事電腦透過 CRDT 佇列驅動開發機 Daemon 和本機 Agent，弱網抖動不丟指令',
     phone: '手機',
     colleague: '同事電腦',
     crdtState: 'CRDT 狀態',
     devMachine: '開發機',
-    localAcp: '本機 ACP',
+    localAgent: '本機 Agent',
     flaky: '弱網',
     promptSignal: '指令',
     approveSignal: '允許',
@@ -377,20 +356,13 @@ const ZH_HANT: AcpRoostDiagramCopy = {
     syncLine: '端到端加密同步 · 雲端中繼 / 區域網 P2P',
     hostA: 'MacBook Pro',
     hostB: 'Linux · build-01',
-    localAcp: '本機 ACP',
+    localAgent: '本機 Agent',
   },
 };
 
 const EN: AcpRoostDiagramCopy = {
-  d0: {
-    aria: 'One client connects to Claude Code, Codex, and Antigravity through ACP',
-    clientTitle: 'Client',
-    clientSub: 'Lody / Editor',
-    promptSignal: 'Prompt',
-    diffSignal: 'Diff',
-  },
   d1: {
-    aria: 'One ACP session flowing across dev machine, colleague laptop, and phone',
+    aria: 'One coding agent session flowing across dev machine, colleague laptop, and phone',
     devMachine: 'Dev machine',
     colleague: 'Colleague',
     phone: 'Phone',
@@ -398,12 +370,12 @@ const EN: AcpRoostDiagramCopy = {
     askSignal: 'Approve',
   },
   d1b: {
-    aria: 'Phone and colleague laptop drive the dev machine Daemon and local ACP through shared CRDT state across flaky networks',
+    aria: 'Phone and colleague laptop drive the dev machine Daemon and local Agent through shared CRDT state across flaky networks',
     phone: 'Phone',
     colleague: 'Colleague',
     crdtState: 'CRDT State',
     devMachine: 'Dev machine',
-    localAcp: 'Local ACP',
+    localAgent: 'Local Agent',
     flaky: 'flaky',
     promptSignal: 'Prompt',
     approveSignal: 'Allow',
@@ -504,7 +476,7 @@ const EN: AcpRoostDiagramCopy = {
     syncLine: 'End-to-End Encrypted Sync · Cloud Relay / LAN P2P',
     hostA: 'MacBook Pro',
     hostB: 'Linux · build-01',
-    localAcp: 'Local ACP',
+    localAgent: 'Local Agent',
   },
 };
 
