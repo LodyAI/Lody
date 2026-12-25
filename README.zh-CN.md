@@ -105,6 +105,20 @@ irm https://api.lody.ai/install.ps1 | iex
   </a>
 </p>
 
+### 用 `@Role` 让一个 Agent 编排其他 Agent
+
+把机器、Agent、模型和指令打包成可复用的 [`@Role`](https://lody.ai/zh/docs/agent-roles/) 预设。一个协调者即可向不同 Agent 和操作系统（macOS、Linux、Windows）并行派发子会话，每个子会话在独立 Git 工作树里运行，完成后自动汇总。本地项目限同机，GitHub / GitLab 仓库支持跨机器。[编排指南 →](https://lody.ai/zh/blog/guides/how-to-orchestrate-any-coding-agent-in-lody/)
+
+<p>
+  <a href="https://lody.ai/zh/blog/guides/how-to-orchestrate-any-coding-agent-in-lody/">
+    <picture>
+      <source media="(prefers-color-scheme: dark)" srcset="./site-docs/public/_docs-assets/readme-orchestrate-zh.webp" />
+      <source media="(prefers-color-scheme: light)" srcset="./site-docs/public/_docs-assets/readme-orchestrate-zh-light.webp" />
+      <img src="./site-docs/public/_docs-assets/readme-orchestrate-zh.webp" alt="在 Lody 中使用 @iOS-Triage 并在左侧边栏树状展开 10 个并行子会话，跨 Codex、Antigravity、Claude Code、Pi、Kimi Code 与 @iOS-Triage 批量排查 Issue" width="800" />
+    </picture>
+  </a>
+</p>
+
 ### 用 Today 大纲驱动一天
 
 把运行中的会话拖进 [Today](https://lody.ai/zh/docs/today-notes/) 实时看状态，把待办一键转为 Agent 任务，再把 Today 固定在左侧随时切换活跃会话。[文档 →](https://lody.ai/zh/docs/today-notes/)
@@ -161,41 +175,7 @@ irm https://api.lody.ai/install.ps1 | iex
   </a>
 </p>
 
-### 用 `@Role` 让一个 Agent 编排其他 Agent
-
-把机器、Agent Harness、模型、权限和指令存成可复用的 [`@Role`](https://lody.ai/zh/docs/agent-roles/) 预设。协调者在独立 Git 工作树里向不同 Harness 与操作系统（macOS、Linux、Windows）并行派发子会话，完成后自动汇总（本地项目限同机，GitHub / GitLab 仓库支持跨机器）。[编排指南 →](https://lody.ai/zh/blog/guides/how-to-orchestrate-any-coding-agent-in-lody/)
-
-<p>
-  <a href="https://lody.ai/zh/blog/guides/how-to-orchestrate-any-coding-agent-in-lody/">
-    <picture>
-      <source media="(prefers-color-scheme: dark)" srcset="./site-docs/public/_docs-assets/readme-orchestrate-zh.webp" />
-      <source media="(prefers-color-scheme: light)" srcset="./site-docs/public/_docs-assets/readme-orchestrate-zh-light.webp" />
-      <img src="./site-docs/public/_docs-assets/readme-orchestrate-zh.webp" alt="在 Lody 中使用 @iOS-Triage 并在左侧边栏树状展开 10 个并行子会话，跨 Codex、Antigravity、Claude Code、Pi、Kimi Code 与 @iOS-Triage 批量排查 Issue" width="800" />
-    </picture>
-  </a>
-</p>
-
-### 内置 Lody MCP，每个 Agent 自动获得
-
-接入 Lody 的每一个 Agent 都会自动获得 **Lody 内置 MCP**，同时支持 15 个一键 OAuth [MCP 集成](https://lody.ai/zh/docs/mcp/)（Linear、Sentry、Notion、Supabase、Figma 或任意自定义 `stdio` / HTTP 服务器）并按单轮对话灵活开关：
-
-- **对话与编排：** 创建或批量派发子会话（`lody_session_create`）、追问或实时引导运行中的会话（`lody_session_chat`）、读取历史（`lody_session_history`）、批量查询状态（`lody_session_status_many`）、管理排队输入、重命名/归档或中止。
-- **定时任务与自动化：** 创建、编辑、暂停或触发循环定时任务（`lody_schedule`），注册条件触发的自动化流程（`lody_automation`）。
-- **工作区工具：** 读写 **Today** 笔记（`lody_today` / `lody_today_edit`）、管理 `@Role` 预设（`lody_agent_role`）、拉起 iOS / Android 模拟器与网页预览（`lody_simulator_preview`）、配置 MCP 服务器（`lody_mcp_configure`）。
-
-[文档 →](https://lody.ai/zh/docs/mcp/)
-
-<p>
-  <a href="https://lody.ai/zh/docs/mcp/">
-    <picture>
-      <source media="(prefers-color-scheme: dark)" srcset="./site-docs/public/landing/workflow/mcp-zh.webp" />
-      <source media="(prefers-color-scheme: light)" srcset="./site-docs/public/landing/workflow/mcp-zh-light.webp" />
-      <img src="./site-docs/public/landing/workflow/mcp-zh.webp" alt="Lody 一键 OAuth 接入 Linear、Sentry、Notion、Supabase 等 MCP 服务器" width="800" />
-    </picture>
-  </a>
-</p>
-
-## 日常高频体验
+## 日常工作流
 
 ### 状态视图梳理进行中的对话
 
@@ -250,6 +230,26 @@ Agent 可在桌面端和移动端原生渲染 [GenUI](https://lody.ai/zh/docs/ge
       <source media="(prefers-color-scheme: dark)" srcset="./site-docs/public/_docs-assets/readme-schedule-send-zh.webp" />
       <source media="(prefers-color-scheme: light)" srcset="./site-docs/public/_docs-assets/readme-schedule-send-zh-light.webp" />
       <img src="./site-docs/public/_docs-assets/readme-schedule-send-zh.webp" alt="在 Lody 输入框直接打开定时发送弹窗，通过时间滑块与重复开关把任意新消息排成循环定时任务" width="800" />
+    </picture>
+  </a>
+</p>
+
+### 每个 Agent 自带 Lody MCP
+
+接入 Lody 的每一个 Agent 都会自动获得 **Lody 内置 MCP**，同时支持 15 个一键 OAuth [MCP 集成](https://lody.ai/zh/docs/mcp/)（Linear、Sentry、Notion、Supabase、Figma 或任意自定义 `stdio` / HTTP 服务器）并按单轮对话灵活开关：
+
+- **编排其他 Agent：** 拉起子会话、实时引导运行中的对话、读取历史记录、批量查询状态——全部在对话内完成。
+- **按计划自动执行：** 创建循环定时任务，注册条件触发的自动化流程，无需手动干预。
+- **操控工作区：** 读写 **Today** 笔记、管理 `@Role` 预设、拉起 iOS / Android 模拟器与网页预览、配置 MCP 服务器。
+
+[文档 →](https://lody.ai/zh/docs/mcp/)
+
+<p>
+  <a href="https://lody.ai/zh/docs/mcp/">
+    <picture>
+      <source media="(prefers-color-scheme: dark)" srcset="./site-docs/public/landing/workflow/mcp-zh.webp" />
+      <source media="(prefers-color-scheme: light)" srcset="./site-docs/public/landing/workflow/mcp-zh-light.webp" />
+      <img src="./site-docs/public/landing/workflow/mcp-zh.webp" alt="Lody 一键 OAuth 接入 Linear、Sentry、Notion、Supabase 等 MCP 服务器" width="800" />
     </picture>
   </a>
 </p>

@@ -11,7 +11,7 @@
 </p>
 
 <p align="center">
-  Connect every coding agent and machine, and collaborate with your team in real time.
+  Run Claude Code, Codex, and others on your machines — multiplayer, multi-device, any agent.
 </p>
 
 <p align="center">
@@ -75,7 +75,7 @@ irm https://api.lody.ai/install.ps1 | iex
 
 </details>
 
-## In action
+## See it in action
 
 ### Share live sessions with your team
 
@@ -101,6 +101,20 @@ Hit a quota limit or want a second opinion? Hand the same thread and uncommitted
       <source media="(prefers-reduced-motion: reduce)" srcset="./site-docs/public/_docs-assets/readme-demos/switch-agents.poster.jpg" />
       <source srcset="./site-docs/public/_docs-assets/readme-demos/switch-agents.webp" type="image/webp" />
       <img src="./site-docs/public/_docs-assets/readme-demos/switch-agents.poster.jpg" alt="Switching mid-chat from Claude Code to Codex while keeping conversation context and uncommitted changes" width="800" />
+    </picture>
+  </a>
+</p>
+
+### Let one agent orchestrate others with `@Role`
+
+Bundle a machine, agent, model, and instructions into a reusable [`@Role`](https://lody.ai/docs/agent-roles/). One coordinator fans out parallel sub-conversations — across different agents, OS targets, and machines for GitHub/GitLab repos — each in its own Git worktree, reporting back when done. Local projects stay on the same machine. [Guide →](https://lody.ai/blog/guides/how-to-orchestrate-any-coding-agent-in-lody/)
+
+<p>
+  <a href="https://lody.ai/blog/guides/how-to-orchestrate-any-coding-agent-in-lody/">
+    <picture>
+      <source media="(prefers-color-scheme: dark)" srcset="./site-docs/public/_docs-assets/readme-orchestrate-en.webp" />
+      <source media="(prefers-color-scheme: light)" srcset="./site-docs/public/_docs-assets/readme-orchestrate-en-light.webp" />
+      <img src="./site-docs/public/_docs-assets/readme-orchestrate-en.webp" alt="Lody session mentioning @iOS-Triage and fanning out 10 parallel child sessions nested in the sidebar across Codex, Antigravity, Claude Code, Pi, Kimi Code, and @iOS-Triage" width="800" />
     </picture>
   </a>
 </p>
@@ -161,41 +175,7 @@ Operate a remote **iOS Simulator or Android Emulator** next to the thread, or op
   </a>
 </p>
 
-### Let one agent orchestrate others with `@Role`
-
-Save machine, agent harness, model, permissions, and instructions as reusable [`@Role`](https://lody.ai/docs/agent-roles/) presets. A coordinator fans out sub-conversations across harnesses and OS targets (macOS, Linux, Windows) in isolated Git worktrees — on the same machine for local projects, or across machines for GitHub/GitLab repos — and reports back when done. [Guide →](https://lody.ai/blog/guides/how-to-orchestrate-any-coding-agent-in-lody/)
-
-<p>
-  <a href="https://lody.ai/blog/guides/how-to-orchestrate-any-coding-agent-in-lody/">
-    <picture>
-      <source media="(prefers-color-scheme: dark)" srcset="./site-docs/public/_docs-assets/readme-orchestrate-en.webp" />
-      <source media="(prefers-color-scheme: light)" srcset="./site-docs/public/_docs-assets/readme-orchestrate-en-light.webp" />
-      <img src="./site-docs/public/_docs-assets/readme-orchestrate-en.webp" alt="Lody session mentioning @iOS-Triage and fanning out 10 parallel child sessions nested in the sidebar across Codex, Antigravity, Claude Code, Pi, Kimi Code, and @iOS-Triage" width="800" />
-    </picture>
-  </a>
-</p>
-
-### Built-in Lody MCP for every agent
-
-Every agent in Lody automatically receives **Lody's built-in MCP server** — alongside 15 one-click OAuth [MCP integrations](https://lody.ai/docs/mcp/) (Linear, Sentry, Notion, Supabase, Figma, or custom `stdio` / HTTP servers) with per-turn toggles:
-
-- **Conversations & orchestration:** Create or fan out child sessions (`lody_session_create`), send follow-ups or live-steer running threads (`lody_session_chat`), read transcripts (`lody_session_history`), poll batch status (`lody_session_status_many`), manage queued inputs, rename/archive, or stop runs.
-- **Schedules & automations:** Create, edit, pause, or trigger recurring tasks (`lody_schedule`) and register condition-driven workflows (`lody_automation`).
-- **Workspace tools:** Read and edit **Today** notes (`lody_today` / `lody_today_edit`), manage `@Role` presets (`lody_agent_role`), launch iOS/Android simulator & web previews (`lody_simulator_preview`), and configure MCP servers (`lody_mcp_configure`).
-
-[Docs →](https://lody.ai/docs/mcp/)
-
-<p>
-  <a href="https://lody.ai/docs/mcp/">
-    <picture>
-      <source media="(prefers-color-scheme: dark)" srcset="./site-docs/public/landing/workflow/mcp-en.webp" />
-      <source media="(prefers-color-scheme: light)" srcset="./site-docs/public/landing/workflow/mcp-en-light.webp" />
-      <img src="./site-docs/public/landing/workflow/mcp-en.webp" alt="One-click OAuth MCP integrations in Lody including Linear, Sentry, Notion, and Supabase" width="800" />
-    </picture>
-  </a>
-</p>
-
-## Built for speed
+## Everyday workflow
 
 ### Triage threads in Status view
 
@@ -250,6 +230,26 @@ Turn any message into a delayed prompt or a recurring [Schedule](https://lody.ai
       <source media="(prefers-color-scheme: dark)" srcset="./site-docs/public/_docs-assets/readme-schedule-send-en.webp" />
       <source media="(prefers-color-scheme: light)" srcset="./site-docs/public/_docs-assets/readme-schedule-send-en-light.webp" />
       <img src="./site-docs/public/_docs-assets/readme-schedule-send-en.webp" alt="Schedule send dialog over the Lody chat composer showing the time slider and Repeat toggle to turn any message into a recurring scheduled task" width="800" />
+    </picture>
+  </a>
+</p>
+
+### Every agent gets built-in Lody MCP
+
+Every agent in Lody automatically receives **Lody's built-in MCP server** — alongside 15 one-click OAuth [MCP integrations](https://lody.ai/docs/mcp/) (Linear, Sentry, Notion, Supabase, Figma, or custom `stdio` / HTTP servers) with per-turn toggles:
+
+- **Orchestrate other agents:** Spin up child sessions, live-steer running threads, read transcripts, and poll batch status — all from inside a conversation.
+- **Automate on a schedule:** Create recurring tasks and register condition-driven workflows that fire without manual intervention.
+- **Control the workspace:** Read and edit **Today** notes, manage `@Role` presets, launch iOS/Android simulator & web previews, and configure MCP servers.
+
+[Docs →](https://lody.ai/docs/mcp/)
+
+<p>
+  <a href="https://lody.ai/docs/mcp/">
+    <picture>
+      <source media="(prefers-color-scheme: dark)" srcset="./site-docs/public/landing/workflow/mcp-en.webp" />
+      <source media="(prefers-color-scheme: light)" srcset="./site-docs/public/landing/workflow/mcp-en-light.webp" />
+      <img src="./site-docs/public/landing/workflow/mcp-en.webp" alt="One-click OAuth MCP integrations in Lody including Linear, Sentry, Notion, and Supabase" width="800" />
     </picture>
   </a>
 </p>
