@@ -6187,6 +6187,7 @@
   "settings.agentRoles.form.noAgentConfigs": "这台机器还没有 Agent 配置。请在「设置 → AI 提供方」中添加。",
   "settings.agentRoles.form.model": "模型",
   "settings.agentRoles.form.mode": "模式",
+  "settings.agentRoles.form.notSet": "未设置",
   "settings.agentRoles.form.capabilitiesUnavailable": "该 Agent 尚未上报能力信息，因此没有可固定的选项。请连接机器并启动一次该 Agent，然后再编辑此角色。",
   "settings.agentRoles.form.incompatibleTitle": "该角色保存了所选 Agent 已不再支持的设置：",
   "settings.agentRoles.form.sectionPrompt": "默认指令（可选）",

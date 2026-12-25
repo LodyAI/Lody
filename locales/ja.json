@@ -5898,6 +5898,7 @@
   "settings.agentRoles.form.noAgentConfigs": "このマシンにはまだエージェント設定がありません。「設定 → AI プロバイダー」から追加してください。",
   "settings.agentRoles.form.model": "モデル",
   "settings.agentRoles.form.mode": "モード",
+  "settings.agentRoles.form.notSet": "未設定",
   "settings.agentRoles.form.capabilitiesUnavailable": "このエージェントはまだケイパビリティを報告していないため、設定を固定できません。マシンを接続してエージェントを一度開いてから、このロールを編集してください。",
   "settings.agentRoles.form.incompatibleTitle": "このロールには、選択したエージェントでサポートされなくなった設定が含まれています:",
   "settings.agentRoles.form.sectionPrompt": "デフォルトの指示（任意）",

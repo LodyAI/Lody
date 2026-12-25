@@ -5899,6 +5899,7 @@
   "settings.agentRoles.form.noAgentConfigs": "Esta máquina aún no tiene configuraciones de agente. Agrega una en Ajustes → Proveedores de IA.",
   "settings.agentRoles.form.model": "Modelo",
   "settings.agentRoles.form.mode": "Modo",
+  "settings.agentRoles.form.notSet": "Sin definir",
   "settings.agentRoles.form.capabilitiesUnavailable": "Este agente aún no ha informado sus capacidades, así que no hay nada que fijar. Conecta la máquina, abre el agente una vez y luego edita este rol.",
   "settings.agentRoles.form.incompatibleTitle": "Este rol guarda ajustes que el agente seleccionado ya no admite:",
   "settings.agentRoles.form.sectionPrompt": "Instrucción predeterminada (opcional)",

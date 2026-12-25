@@ -7368,6 +7368,12 @@ export type AcpCapabilityWriteOptions = {
    * the reader stops waiting for a list that will never arrive.
    */
   authMethods?: AcpAuthMethodSummary[];
+  /**
+   * Explicit probe refresh: allow updated default `currentValue`s (for example
+   * after Provider `sessionDefaults` changed, or when replacing a row first
+   * seeded by a live session) even when the option structure is unchanged.
+   */
+  refreshConfigOptionDefaults?: boolean;
 };
 
 const serializeAcpCapabilityWithoutFetchTime = (entry: AcpCapabilityCacheEntry): string =>
@@ -7620,9 +7626,13 @@ export class MachineDocument implements LoroDocument<{}, MachineMeta> {
       sourceVersion,
       modelAnswers
     );
-    // Keep the probe/default selection when only a session's model, mode or
-    // effort changed. Capture the session's own per-model answer above first.
+    // Keep the probe/default selection when a created live session updates the
+    // capability row and only the session's model, mode or effort changed.
+    // Explicit probes (`refreshConfigOptionDefaults: true`) remain authoritative
+    // so updated Provider `sessionDefaults` or a clean probe after a
+    // session-seeded row refreshes `currentValue`.
     if (
+      !options.refreshConfigOptionDefaults &&
       existing?.sourceVersion === sourceVersion &&
       existing.configOptions &&
       entry.configOptions &&

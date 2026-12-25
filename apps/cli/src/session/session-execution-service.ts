@@ -11123,6 +11123,7 @@ export class SessionExecutionService {
           modelCapabilities,
           authMethods: advertisedAuthMethods,
           modelConfigOptions,
+          refreshConfigOptionDefaults: true,
         }
       );
       if (

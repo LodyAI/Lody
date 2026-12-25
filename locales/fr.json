@@ -5899,6 +5899,7 @@
   "settings.agentRoles.form.noAgentConfigs": "Cette machine n’a pas encore de configuration d’agent. Ajoutez-en une dans Paramètres → Fournisseurs d'IA.",
   "settings.agentRoles.form.model": "Modèle",
   "settings.agentRoles.form.mode": "Mode",
+  "settings.agentRoles.form.notSet": "Non défini",
   "settings.agentRoles.form.capabilitiesUnavailable": "Cet agent n’a pas encore signalé ses capacités, il n’y a donc rien à épingler. Connectez la machine, ouvrez l’agent une fois, puis modifiez ce rôle.",
   "settings.agentRoles.form.incompatibleTitle": "Ce rôle contient des paramètres que l’agent sélectionné ne prend plus en charge :",
   "settings.agentRoles.form.sectionPrompt": "Instruction par défaut (facultatif)",
