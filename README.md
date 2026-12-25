@@ -43,6 +43,14 @@
   <a href="https://lody.ai/docs/quickstart/">
     <b>Getting Started</b>
   </a>
+  |
+  <a href="https://lody.ai/download/">
+    <b>Download</b>
+  </a>
+  |
+  <a href="https://lody.ai/llms.txt">
+    <b>llms.txt</b>
+  </a>
 </p>
 <p align="center">
   <a aria-label="X" href="https://x.com/intent/follow?screen_name=lody_ai" target="_blank">
@@ -65,13 +73,15 @@ Open the same conversation with your teammates. See the full transcript, runtime
 
 ### Bring the Agents and machines you already use
 
-Connect Claude Code, Codex, Kimi, OpenCode, or another ACP-compatible Agent. Keep using the subscriptions, logins, models, and permission modes configured on your laptops, workstations, servers, and cloud VMs. Machines remain private until their owner shares them with the workspace.
+Connect Claude Code, Codex, Antigravity, Kimi, OpenCode, or another ACP-compatible Agent. Keep using the subscriptions, logins, models, and permission modes configured on your laptops, workstations, servers, and cloud VMs. Machines remain private until their owner shares them with the workspace.
 
 ### Dispatch work from any surface
 
 Choose any connected machine when dispatching work from desktop, mobile, web, or CLI. Permission requests, progress, conversations, and code changes stay visible across these surfaces.
 
 ## Connect a machine
+
+For the desktop app, download from [lody.ai/download](https://lody.ai/download/) or install on macOS with Homebrew (`brew install --cask lody`).
 
 Install Lody on a workstation, server, or cloud VM with the official installer.
 
@@ -188,7 +198,7 @@ action to trigger CI. Existing releases and their assets are preserved on reruns
 - `packages/iroh-native` — Native iroh transport for encrypted-workspace RPC ([rules](packages/iroh-native/AGENTS.md))
 - `packages/acp-extension-{core,kimi,pi}` — ACP extension submodule workspaces. Kimi and Pi stay outside the root pnpm graph
 - `site-docs` — Website, documentation, and blog
-- [`skills`](skills/README.md) — Official Agent skills submodule (`LodyAI/skills`), including `lody` and `lody-cli`
+- [`skills`](skills/README.md) — Official Agent skills submodule (`LodyAI/skills`), including `lody` and `lody-cli` (`npx skills add LodyAI/skills`)
 
 See [CONTRIBUTING.md](./CONTRIBUTING.md) for development setup and the community PR size policy.
 
