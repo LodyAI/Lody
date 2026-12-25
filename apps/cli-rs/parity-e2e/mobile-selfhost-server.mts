@@ -3387,6 +3387,39 @@ export async function startMobileSelfhostServer(
           return;
         }
 
+        if (pathname === '/api/auth/organization/get-active-member-role' && method === 'GET') {
+          fakeE2eeCloud.scanHttp(req, url);
+          const resolved = resolveSessionFromRequest(req);
+          if (!resolved) {
+            sendJson(res, 401, { code: 'UNAUTHORIZED', message: 'No active session' });
+            return;
+          }
+          const queryOrgId =
+            url.searchParams.get('organizationId') ?? resolved.session.activeOrganizationId;
+          const org = queryOrgId ? organizations.get(queryOrgId) : undefined;
+          const callerMember = org?.members.find((m) => m.userId === resolved.user.id);
+          if (!org || !callerMember) {
+            sendJson(res, 403, {
+              code: 'YOU_ARE_NOT_A_MEMBER_OF_THIS_ORGANIZATION',
+              message: 'You are not a member of this organization',
+            });
+            return;
+          }
+          const requestedUserId = url.searchParams.get('userId');
+          const targetMember = requestedUserId
+            ? org.members.find((m) => m.userId === requestedUserId)
+            : callerMember;
+          if (!targetMember) {
+            sendJson(res, 403, {
+              code: 'YOU_ARE_NOT_A_MEMBER_OF_THIS_ORGANIZATION',
+              message: 'You are not a member of this organization',
+            });
+            return;
+          }
+          sendJson(res, 200, { role: targetMember.role });
+          return;
+        }
+
         const listMembers = pathname === '/api/auth/organization/list-members';
         if (
           (listMembers || pathname === '/api/auth/organization/get-full-organization') &&

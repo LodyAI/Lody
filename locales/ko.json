@@ -8415,7 +8415,7 @@
   "settings.beta.rustDaemon": "새 머신에 Rust 버전 Lody 설치(실험적)",
   "settings.beta.rustDaemonHelper": "이후 복사하는 macOS 및 Linux 설치 명령은 nightly 채널의 실험적 Rust 버전 Lody를 설치합니다. 이 컴퓨터에는 영향을 주지 않으며 Windows 명령도 그대로입니다.",
   "settings.rustEngine.label": "Rust 엔진 사용(실험적)",
-  "settings.rustEngine.helper": "로컬 에이전트와 암호화(E2EE) 워크스페이스 키를 실험적인 Rust 엔진에서 실행하며, 세션 목록, 채팅 내용, Today는 기존 구현을 계속 사용합니다. 일반 클라우드 워크스페이스는 자동으로 이어지지만, 로컬 전용 워크스페이스는 이어지지 않습니다. 기존 암호화 워크스페이스는 이 컴퓨터를 다시 페어링하거나 복구를 통해 복원하면 열 수 있습니다.",
+  "settings.rustEngine.helper": "로컬 에이전트, 세션, 채팅, Today, 동기화, 암호화를 실험적인 Rust 엔진에서 실행합니다. 데이터를 별도 사본으로 유지하므로 클라우드 워크스페이스는 다시 다운로드되고, 로컬 전용 워크스페이스는 이어지지 않으며, 암호화 워크스페이스는 이 컴퓨터를 다시 페어링하거나 복구를 통해 복원하면 열 수 있습니다. 아직 업로드되지 않은 변경 사항은 해당 변경을 만든 엔진에 남습니다.",
   "settings.rustEngine.environment": "환경 변수 LODY_DESKTOP_APP_SERVER로 설정되었습니다.",
   "settings.rustEngine.restartPending": "변경 사항을 적용하려면 Lody를 다시 시작하세요.",
   "settings.rustEngine.restartNote": "변경 사항은 Lody를 다시 시작한 후 적용됩니다.",
@@ -10503,5 +10503,15 @@
   "sessions.permission.fallbackRejectOnce": "거부",
   "sessions.permission.fallbackRejectAlways": "항상 거부",
   "sessions.permission.filesCount": "파일 {{count}}개 — 스크롤하여 모두 확인",
-  "chat.workdir.worktreeEnabledTooltip": "현재 체크아웃을 수정하지 않고 격리된 Git worktree 브랜치에서 이 대화를 실행합니다."
+  "chat.workdir.worktreeEnabledTooltip": "현재 체크아웃을 수정하지 않고 격리된 Git worktree 브랜치에서 이 대화를 실행합니다.",
+  "desktop.appServerRecovery.title": "Rust 엔진 연결이 중지됨",
+  "desktop.appServerRecovery.description.crashLoop": "로컬 엔진 브리지가 반복적으로 충돌하여 자동 재시작을 중지했습니다. 다시 연결하거나 Lody를 재시작하세요.",
+  "desktop.appServerRecovery.description.fatal": "로컬 엔진 브리지에서 치명적인 오류가 발생하여 중지되었습니다. 복구하려면 Lody를 재시작하세요.",
+  "desktop.appServerRecovery.action.retry": "다시 시도",
+  "desktop.appServerRecovery.action.retrying": "다시 시도 중…",
+  "desktop.appServerRecovery.action.restart": "Lody 재시작",
+  "desktop.appServerRecovery.action.restarting": "재시작 중…",
+  "desktop.appServerRecovery.error.retryFailed": "엔진 브리지에 다시 연결할 수 없습니다. Lody를 재시작해 보세요.",
+  "desktop.appServerRecovery.error.relaunchCancelled": "재시작이 취소되었습니다.",
+  "desktop.appServerRecovery.error.relaunchFailed": "Lody를 자동으로 재시작할 수 없습니다. 종료한 뒤 다시 실행해 주세요."
 }

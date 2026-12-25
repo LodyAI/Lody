@@ -77,6 +77,7 @@ export const ELECTRON_TEST_GROUPS = [
       'src/main/services/sync-logs-export.test.mjs',
       'src/renderer/src/native-tab-behavior.test.mjs',
       'src/renderer/src/app-server-doc-bridge.test.mjs',
+      'src/renderer/src/app-server-recovery-banner.test.mjs',
       'src/renderer/src/app-server-workspace.test.mjs',
       'src/renderer/src/app-server-terminal-files.test.mjs',
       'src/renderer/renderer-csp.test.mjs',

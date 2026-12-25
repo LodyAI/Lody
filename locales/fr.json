@@ -8415,7 +8415,7 @@
   "settings.beta.rustDaemon": "Installer la version Rust de Lody sur les nouvelles machines (expérimental)",
   "settings.beta.rustDaemonHelper": "Les commandes d'installation copiées pour macOS et Linux installeront la version Rust expérimentale du canal nightly. Cet ordinateur n'est pas modifié et les commandes Windows restent inchangées.",
   "settings.rustEngine.label": "Utiliser le moteur Rust (expérimental)",
-  "settings.rustEngine.helper": "Exécute l’agent local et les clés des espaces de travail chiffrés (E2EE) sur le moteur Rust expérimental, tandis que la liste des sessions, le contenu des discussions et Today utilisent encore l’implémentation actuelle. Les espaces de travail cloud en clair sont repris automatiquement, mais pas les espaces locaux uniquement. Les espaces chiffrés existants s’ouvrent après avoir de nouveau appairé cet ordinateur ou restauré depuis la récupération.",
+  "settings.rustEngine.helper": "Exécute l’agent local, les sessions, les discussions, Today, la synchronisation et le chiffrement sur le moteur Rust expérimental. Il conserve sa propre copie de vos données : les espaces de travail cloud sont téléchargés de nouveau, les espaces locaux uniquement ne sont pas repris et les espaces chiffrés s’ouvrent après avoir de nouveau appairé cet ordinateur ou restauré depuis la récupération. Les modifications non encore envoyées restent dans le moteur qui les a effectuées.",
   "settings.rustEngine.environment": "Défini par la variable d’environnement LODY_DESKTOP_APP_SERVER.",
   "settings.rustEngine.restartPending": "Redémarrez Lody pour appliquer ce changement.",
   "settings.rustEngine.restartNote": "Les changements s’appliquent après le redémarrage de Lody.",
@@ -10503,5 +10503,15 @@
   "sessions.permission.fallbackRejectOnce": "Refuser",
   "sessions.permission.fallbackRejectAlways": "Toujours refuser",
   "sessions.permission.filesCount": "{{count}} fichiers — faites défiler pour tout vérifier",
-  "chat.workdir.worktreeEnabledTooltip": "Exécute cette conversation dans une branche Git worktree isolée sans modifier votre copie de travail actuelle."
+  "chat.workdir.worktreeEnabledTooltip": "Exécute cette conversation dans une branche Git worktree isolée sans modifier votre copie de travail actuelle.",
+  "desktop.appServerRecovery.title": "Connexion au moteur Rust interrompue",
+  "desktop.appServerRecovery.description.crashLoop": "Le pont du moteur local a planté à plusieurs reprises et a interrompu les redémarrages automatiques. Réessayez ou redémarrez Lody.",
+  "desktop.appServerRecovery.description.fatal": "Le pont du moteur local a rencontré une erreur fatale et s’est arrêté. Redémarrez Lody pour récupérer.",
+  "desktop.appServerRecovery.action.retry": "Réessayer",
+  "desktop.appServerRecovery.action.retrying": "Nouvelle tentative…",
+  "desktop.appServerRecovery.action.restart": "Redémarrer Lody",
+  "desktop.appServerRecovery.action.restarting": "Redémarrage…",
+  "desktop.appServerRecovery.error.retryFailed": "Impossible de reconnecter le pont du moteur. Essayez de redémarrer Lody.",
+  "desktop.appServerRecovery.error.relaunchCancelled": "Le redémarrage a été annulé.",
+  "desktop.appServerRecovery.error.relaunchFailed": "Impossible de redémarrer Lody automatiquement. Quittez puis rouvrez Lody."
 }

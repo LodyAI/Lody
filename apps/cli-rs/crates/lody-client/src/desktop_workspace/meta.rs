@@ -455,15 +455,103 @@ async fn commit_inner(
     }
 
     let selectors = command.selectors()?;
+    let base_selector_len = selectors.len();
     let shared = existing_shared_meta(runtime, ws);
+    let gated_session_doc = command
+        .deleted_session_doc_id()
+        .filter(|_| !runtime.is_local_only_workspace(ws))
+        .map(ToOwned::to_owned);
+
+    // Deleting an already-deleted conversation is a no-op and must succeed without network calls
+    // or permission refusal (e.g. legacy backlog replay of an already-deleted session).
+    if matches!(command, MetaCommand::DeleteDoc { .. })
+        && let Some(ref doc_id) = gated_session_doc
+    {
+        let (e_slots, _) = crate::rpc::session_delete::read_meta_selectors(
+            runtime,
+            ws,
+            vec![FlockReadSelector::Key {
+                key: flock_key(&["e", doc_id])?,
+            }],
+        )
+        .await?;
+        let already_deleted = e_slots
+            .first()
+            .and_then(|rows| live_row(rows))
+            .and_then(|row| row.value.0.as_bool())
+            == Some(false);
+        if already_deleted {
+            let revision = shared.as_ref().map_or(0, |s| s.current_revision());
+            return Ok(json!({ "outcome": "committed", "revision": revision }));
+        }
+    }
+
+    // Fetch all remote role and visibility facts ONCE before entering the row-conditioned loop.
+    let auth_snapshot = if let Some(ref doc_id) = gated_session_doc {
+        let session_id = doc_id
+            .strip_prefix("session-")
+            .unwrap_or(doc_id.as_str())
+            .to_owned();
+        let (machine_ids_hint, machines_in_meta_hint) =
+            crate::rpc::session_delete::collect_local_machine_hints(
+                runtime,
+                ws,
+                std::slice::from_ref(&session_id),
+            )
+            .await?;
+        Some(
+            crate::rpc::session_delete::fetch_session_delete_auth_snapshot(
+                runtime,
+                ws,
+                &machine_ids_hint,
+                &machines_in_meta_hint,
+            )
+            .await?,
+        )
+    } else {
+        None
+    };
 
     for _ in 0..MAX_CONFLICT_RETRIES {
+        let mut loop_selectors = selectors.clone();
+        let mut parent_id_for_check: Option<String> = None;
+        if let Some(ref doc_id) = gated_session_doc {
+            let (probe_parent, _) = crate::rpc::session_delete::read_meta_selectors(
+                runtime,
+                ws,
+                vec![FlockReadSelector::Key {
+                    key: flock_key(&["m", doc_id, "parentSessionId"])?,
+                }],
+            )
+            .await?;
+            parent_id_for_check = probe_parent
+                .first()
+                .and_then(|s| crate::rpc::session_delete::live_slot_json(s))
+                .and_then(|v| v.as_str().map(str::trim).map(ToOwned::to_owned))
+                .filter(|s| !s.is_empty());
+
+            for field in ["userId", "parentSessionId", "machineId", "project"] {
+                loop_selectors.push(FlockReadSelector::Key {
+                    key: flock_key(&["m", doc_id, field])?,
+                });
+            }
+            if let Some(ref pid) = parent_id_for_check {
+                let pdoc = format!("session-{pid}");
+                loop_selectors.push(FlockReadSelector::Key {
+                    key: flock_key(&["e", &pdoc])?,
+                });
+                loop_selectors.push(FlockReadSelector::Key {
+                    key: flock_key(&["m", &pdoc, "userId"])?,
+                });
+            }
+        }
+
         let read_res = runtime
             .repo_client()
             .raw_call(ClientRequest::FlockReadMany {
                 namespace: ws.0.clone(),
                 room: RoomKey::meta(),
-                selectors: selectors.clone(),
+                selectors: loop_selectors,
                 budget: READ_BUDGET,
             })
             .await;
@@ -475,10 +563,53 @@ async fn commit_inner(
             Err(err) => return Ok(not_committed(&err.to_string())),
         };
 
-        let ops = command.ops_for(&results)?;
+        let ops = command.ops_for(&results[..base_selector_len])?;
         if ops.is_empty() {
             let revision = shared.as_ref().map_or(0, |s| s.current_revision());
             return Ok(json!({ "outcome": "committed", "revision": revision }));
+        }
+
+        if let (Some(doc_id), Some(snapshot)) = (&gated_session_doc, &auth_snapshot) {
+            let session_id = doc_id
+                .strip_prefix("session-")
+                .unwrap_or(doc_id.as_str())
+                .to_owned();
+            let actual_parent =
+                crate::rpc::session_delete::live_slot_json(&results[base_selector_len + 1])
+                    .and_then(|v| v.as_str().map(str::trim).map(ToOwned::to_owned))
+                    .filter(|s| !s.is_empty());
+            if actual_parent != parent_id_for_check {
+                continue;
+            }
+            let record = crate::rpc::session_delete::session_record_from_slots(
+                session_id,
+                crate::rpc::session_delete::live_slot_json(&results[base_selector_len]),
+                crate::rpc::session_delete::live_slot_json(&results[base_selector_len + 1]),
+                crate::rpc::session_delete::live_slot_json(&results[base_selector_len + 2]),
+                crate::rpc::session_delete::live_slot_json(&results[base_selector_len + 3]),
+            );
+            let mut parents_by_id = HashMap::new();
+            if let Some(ref pid) = parent_id_for_check
+                && crate::rpc::session_delete::live_slot_json(&results[base_selector_len + 4])
+                    .and_then(|v| v.as_bool())
+                    == Some(true)
+            {
+                parents_by_id.insert(
+                    pid.clone(),
+                    crate::rpc::session_delete::session_record_from_slots(
+                        pid.clone(),
+                        crate::rpc::session_delete::live_slot_json(&results[base_selector_len + 5]),
+                        None,
+                        None,
+                        None,
+                    ),
+                );
+            }
+            crate::rpc::session_delete::check_session_delete_targets_local(
+                snapshot,
+                &[record],
+                &parents_by_id,
+            )?;
         }
 
         let write_res = runtime

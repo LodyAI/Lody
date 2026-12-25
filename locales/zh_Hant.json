@@ -8415,7 +8415,7 @@
   "settings.beta.rustDaemon": "在新機器上安裝 Rust 版 Lody（實驗性）",
   "settings.beta.rustDaemonHelper": "之後複製的 macOS 和 Linux 安裝指令，會從 nightly 頻道安裝實驗性的 Rust 版 Lody。不會改變這台電腦，Windows 指令也不變。",
   "settings.rustEngine.label": "使用 Rust 引擎（實驗性）",
-  "settings.rustEngine.helper": "在實驗性的 Rust 引擎上執行本機 Agent 與加密（E2EE）工作區金鑰，而工作階段清單、對話內容與 Today 仍使用目前實作。明文雲端工作區會自動沿用；僅本機工作區不會沿用。既有的加密工作區在重新配對此電腦或透過復原還原後即可開啟。",
+  "settings.rustEngine.helper": "在實驗性的 Rust 引擎上執行本機 Agent、工作階段、對話、Today、同步與加密。它會保留獨立的資料副本：雲端工作區會重新下載，僅本機工作區不會沿用，加密工作區在重新配對此電腦或透過復原還原後即可開啟。尚未上傳的變更會留在做出該變更的引擎中。",
   "settings.rustEngine.environment": "由環境變數 LODY_DESKTOP_APP_SERVER 設定。",
   "settings.rustEngine.restartPending": "重新啟動 Lody 後生效。",
   "settings.rustEngine.restartNote": "變更在重新啟動 Lody 後生效。",
@@ -10502,5 +10502,15 @@
   "sessions.permission.fallbackRejectOnce": "拒絕",
   "sessions.permission.fallbackRejectAlways": "一律拒絕",
   "sessions.permission.filesCount": "共 {{count}} 個檔案 — 捲動檢視全部",
-  "chat.workdir.worktreeEnabledTooltip": "在獨立的 Git worktree 分支中執行此對話，不會改動目前簽出的工作目錄。"
+  "chat.workdir.worktreeEnabledTooltip": "在獨立的 Git worktree 分支中執行此對話，不會改動目前簽出的工作目錄。",
+  "desktop.appServerRecovery.title": "Rust 引擎連線已停止",
+  "desktop.appServerRecovery.description.crashLoop": "本機引擎橋接程序連續當機，已停止自動重新啟動。請重試連線或重新啟動 Lody。",
+  "desktop.appServerRecovery.description.fatal": "本機引擎橋接程序發生嚴重錯誤並已停止。請重新啟動 Lody 以復原。",
+  "desktop.appServerRecovery.action.retry": "重試",
+  "desktop.appServerRecovery.action.retrying": "正在重試…",
+  "desktop.appServerRecovery.action.restart": "重新啟動 Lody",
+  "desktop.appServerRecovery.action.restarting": "正在重新啟動…",
+  "desktop.appServerRecovery.error.retryFailed": "無法重新連線至引擎橋接程序，請嘗試重新啟動 Lody。",
+  "desktop.appServerRecovery.error.relaunchCancelled": "已取消重新啟動。",
+  "desktop.appServerRecovery.error.relaunchFailed": "無法自動重新啟動 Lody，請手動結束後再開啟。"
 }

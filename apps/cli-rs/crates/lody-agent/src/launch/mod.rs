@@ -707,7 +707,7 @@ mod tests {
                     assert!(resolved.source_version.contains("@sorbetai/acp@"));
                     assert_eq!(
                         resolved.source_version,
-                        "builtin-sorbet:@sorbetai/acp@0.1.0-alpha.50+auth-discovery:1"
+                        "builtin-sorbet:@sorbetai/acp@0.1.0-alpha.53+auth-discovery:1"
                     );
                 }
                 _ => {}
