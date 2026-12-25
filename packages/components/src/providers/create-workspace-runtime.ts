@@ -1038,6 +1038,12 @@ export async function createWorkspaceRuntime(deps: RuntimeDeps): Promise<Workspa
   let cloudTransportDetachPromise: Promise<void> | null = null;
   let metaSub: RepoRoomSubscription | null = null;
   let cloudMetaTracker: RoomSyncTracker | null = null;
+  let cloudStreamsTransport: {
+    syncMeta: (
+      flock: ReturnType<LoroRepo['getMeta']>,
+      options?: { signal?: AbortSignal; timeoutMs?: number }
+    ) => Promise<{ ok: boolean }>;
+  } | null = null;
   let sessionStreamGcScheduler: SessionStreamGcScheduler | null = null;
   let streamsTokenProvider: LoroStreamsTokenProviderLegacy | null = null;
   let streamsTokenAbort: AbortController | null = null;
@@ -4708,6 +4714,7 @@ export async function createWorkspaceRuntime(deps: RuntimeDeps): Promise<Workspa
       webCloudAddsInFlight.add(options.generation);
       try {
         await repo.addTransport('cloud', transportAdapter, { ephemeral: true });
+        cloudStreamsTransport = transportAdapter;
         countCloudStream();
       } finally {
         webCloudAddsInFlight.delete(options.generation);
@@ -4850,7 +4857,8 @@ export async function createWorkspaceRuntime(deps: RuntimeDeps): Promise<Workspa
           await dropSuspectMetaCheckpointBeforeAttach(streamsBaseUrl);
           cloudAttachDroppedSuspectCheckpoint = true;
         }
-        await repo.addTransport('cloud', createStreamsDurableTransport(provider, streamsBaseUrl), {
+        const dualCloudTransport = createStreamsDurableTransport(provider, streamsBaseUrl);
+        await repo.addTransport('cloud', dualCloudTransport, {
           ephemeral: true,
           forwardingPolicy: {
             delayFromTransports: {
@@ -4858,6 +4866,7 @@ export async function createWorkspaceRuntime(deps: RuntimeDeps): Promise<Workspa
             },
           },
         });
+        cloudStreamsTransport = dualCloudTransport;
         countCloudStream();
         if (disposePromise || !authToken || !transportAttached) {
           await removeCloudTransport();
@@ -7346,6 +7355,7 @@ export async function createWorkspaceRuntime(deps: RuntimeDeps): Promise<Workspa
         backgroundSyncCoordinator = null;
         sessionStreamGcScheduler?.dispose();
         sessionStreamGcScheduler = null;
+        cloudStreamsTransport = null;
         backgroundSyncHighWaterStore?.close();
         backgroundSyncHighWaterStore = null;
         eagerSyncWorkerClient?.dispose();
@@ -7623,6 +7633,16 @@ export async function createWorkspaceRuntime(deps: RuntimeDeps): Promise<Workspa
       convexSiteUrl: convexSiteUrlForGc,
       flock: repo.getMeta(),
       persistMetaNow: () => repo.persistMetaNow(),
+      syncCloudMeta: async (signal) => {
+        const transport = cloudStreamsTransport;
+        if (!transport || disposePromise || !cloudPlaneEnabled || protectedContent) return false;
+        if (repo.metadataMode === 'external' || isMetaRemoteCursorBypassActive()) return false;
+        const res = await transport.syncMeta(repo.getMeta(), {
+          signal,
+          timeoutMs: 15_000,
+        });
+        return res.ok;
+      },
       isCloudMetaSynced: () => {
         if (disposePromise || !cloudPlaneEnabled || protectedContent) return false;
         if (repo.metadataMode === 'external' || isMetaRemoteCursorBypassActive()) return false;

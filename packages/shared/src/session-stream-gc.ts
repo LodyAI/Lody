@@ -13,9 +13,10 @@
  *   `ti`, `tk:*`, `td:*`, `shortcut-*`, `dn`, `ledger:*`, other workspaces, or
  *   malformed IDs) is rejected before any HTTP request is constructed.
  * - Acts only on an explicit boolean `false` in `['e', 'session-<id>']` when
- *   FlockMeta is synced to the latest cloud state, the workspace is plaintext
- *   (not encrypted), the user is an owner/admin, and the per-workspace feature
- *   gate is explicitly enabled.
+ *   FlockMeta is freshly synced to the cloud stream end, the workspace is
+ *   plaintext (not encrypted), the user is an owner/admin, the per-workspace
+ *   feature gate is explicitly enabled, and 7-day retention holds under the
+ *   earlier of local time and the short-lived GC token's server `iat`.
  */
 import { z } from 'zod';
 import {
@@ -24,11 +25,13 @@ import {
 } from './code-collab-rooms';
 import {
   createLoroStreamUrl,
+  getLoroStreamsShardUrls,
   getSessionIdFromRoomId,
   isValidLoroStreamsSpaceId,
   LORO_SESSION_HISTORY_STREAM_SEGMENT,
   LORO_SESSION_STREAM_SEGMENT,
   LORO_STREAMS_BUCKET_ID,
+  SESSION_DOC_PREFIX,
 } from './loro-streams-routing';
 import { LORO_PREVIEW_COMMENT_STREAM_SEGMENT } from './preview-comment-types';
 import type { FetchLike } from './loro-streams-auth';
@@ -57,6 +60,7 @@ export const SESSION_GC_TEMPORARY_SKIP_BACKOFF_MAX_MS = 30 * 60 * 1000;
 export const SESSION_GC_ERROR_BACKOFF_BASE_MS = 15 * 60 * 1000;
 export const SESSION_GC_ERROR_BACKOFF_MAX_MS = 6 * 60 * 60 * 1000;
 export const SESSION_GC_TOKEN_REFRESH_SKEW_MS = 30_000;
+export const SESSION_GC_DEFAULT_REQUEST_TIMEOUT_MS = 30_000;
 
 export const SESSION_GC_FLOCK_PREFIX = 'gc';
 export const SESSION_GC_ENABLED_AT_KEY = [SESSION_GC_FLOCK_PREFIX, 'enabledAt'] as const;
@@ -77,6 +81,7 @@ export class SessionStreamGcSafetyError extends Error {
 
 const PRINTABLE_ASCII_NO_SPACE = /^[\x21-\x7e]+$/;
 const MAX_STREAM_ID_UTF8_BYTES = 512;
+const SCAN_YIELD_BUDGET_MS = 8;
 const utf8Encoder = new TextEncoder();
 
 export function isValidSessionGcSessionId(sessionId: string): boolean {
@@ -305,6 +310,29 @@ export function isEligibleSessionStreamGcRole(role: string | null | undefined): 
     .some((part) => part === 'owner' || part === 'admin');
 }
 
+/**
+ * Read the `iat` (issued-at, Unix seconds) claim from a JWT payload without
+ * verifying signatures. Used only as a server-time sanity check against fast
+ * client clocks so a misconfigured local clock cannot bypass the 7-day wait.
+ */
+export function extractJwtIssuedAtMs(token: string): number | null {
+  if (typeof token !== 'string') return null;
+  const parts = token.split('.');
+  if (parts.length !== 3 || !parts[1]) return null;
+  try {
+    const base64 = parts[1].replace(/-/g, '+').replace(/_/g, '/');
+    const padded = base64 + '='.repeat((4 - (base64.length % 4)) % 4);
+    const decoded = atob(padded);
+    const parsed = JSON.parse(decoded) as { iat?: unknown };
+    if (typeof parsed?.iat !== 'number' || !Number.isFinite(parsed.iat) || parsed.iat <= 0) {
+      return null;
+    }
+    return parsed.iat * 1000;
+  } catch {
+    return null;
+  }
+}
+
 export type SessionGcClock = {
   readonly physicalTime: number;
   readonly logicalCounter: number;
@@ -321,12 +349,23 @@ export type SessionGcScanRow = {
   readonly value?: unknown;
 };
 
+export type SessionGcScanOptions = {
+  readonly prefix: string[];
+  readonly start?: { readonly kind: 'inclusive'; readonly key: string[] };
+  readonly end?: { readonly kind: 'exclusive'; readonly key: string[] };
+};
+
 export type SessionStreamGcMetaStore = {
-  /** Must be true ONLY when FlockMeta is synced to the latest cloud state. */
+  /** Synchronous readiness check (cheap local pre-gate). */
   isCloudMetaSynced(): boolean;
-  scan(options: {
-    prefix: string[];
-  }): Iterable<SessionGcScanRow> | Promise<Iterable<SessionGcScanRow>>;
+  /**
+   * Fresh cloud catch-up proof: confirms local FlockMeta has caught up with the
+   * current end of the cloud stream. Called after the random jitter wait and
+   * again right before each delete request (only when candidates exist).
+   */
+  syncCloudMeta?(signal?: AbortSignal): Promise<boolean>;
+  scan(options: SessionGcScanOptions): Iterable<SessionGcScanRow> | Promise<Iterable<SessionGcScanRow>>;
+  scanValues?(options: SessionGcScanOptions): Iterable<SessionGcScanRow>;
   getEntry(
     key: readonly string[]
   ): SessionGcEntryInfo | undefined | Promise<SessionGcEntryInfo | undefined>;
@@ -335,7 +374,8 @@ export type SessionStreamGcMetaStore = {
 };
 
 export type FlockLikeForGc = {
-  scan(options?: { prefix?: string[] }): Iterable<{ key: readonly unknown[]; value?: unknown }>;
+  scan(options?: SessionGcScanOptions): Iterable<{ key: readonly unknown[]; value?: unknown }>;
+  scanValues?(options?: SessionGcScanOptions): Iterable<{ key: readonly unknown[]; value?: unknown }>;
   getEntry(key: string[]):
     | {
         data?: unknown;
@@ -349,11 +389,16 @@ export type FlockLikeForGc = {
 export function createFlockMetaGcStore(
   flock: FlockLikeForGc,
   isCloudMetaSynced: () => boolean,
-  persistMetaNow?: () => Promise<void>
+  persistMetaNow?: () => Promise<void>,
+  syncCloudMeta?: (signal?: AbortSignal) => Promise<boolean>
 ): SessionStreamGcMetaStore {
   return {
     isCloudMetaSynced,
-    scan: (options) => flock.scan({ prefix: options.prefix }),
+    ...(syncCloudMeta ? { syncCloudMeta } : {}),
+    scan: (options) => flock.scan(options),
+    ...(typeof flock.scanValues === 'function'
+      ? { scanValues: (options: SessionGcScanOptions) => flock.scanValues!(options) }
+      : {}),
     getEntry: (key) => {
       const entry = flock.getEntry([...key]);
       if (!entry) return undefined;
@@ -444,6 +489,30 @@ function parseCleanedRecord(data: unknown): CleanedRecord | null {
   };
 }
 
+function isThenable<T>(value: T | Promise<T>): value is Promise<T> {
+  return (
+    value !== null &&
+    (typeof value === 'object' || typeof value === 'function') &&
+    typeof (value as { then?: unknown }).then === 'function'
+  );
+}
+
+let existenceScanBoundaries: readonly string[] | undefined;
+
+function getExistenceScanBoundaries(): readonly string[] {
+  existenceScanBoundaries ??= Array.from('0123456789abcdef').flatMap((digit) => [
+    SESSION_DOC_PREFIX + digit,
+    SESSION_DOC_PREFIX + digit + '8',
+  ]);
+  return existenceScanBoundaries;
+}
+
+function yieldMacrotask(): Promise<void> {
+  return new Promise<void>((resolve) => {
+    setTimeout(resolve, 0);
+  });
+}
+
 const GcTokenResponseSchema = z.object({
   token: z.string().min(1),
   expiresIn: z.number().int().positive(),
@@ -522,6 +591,7 @@ export type SessionStreamGcRunnerOptions = {
   readonly temporarySkipBackoffBaseMs?: number;
   readonly errorBackoffBaseMs?: number;
   readonly tokenRefreshSkewMs?: number;
+  readonly requestTimeoutMs?: number;
   readonly onLog?: (entry: SessionStreamGcLogEntry) => void;
 };
 
@@ -553,7 +623,9 @@ type CandidateSession = {
 type GcTokenState = {
   token: string;
   expiresAtMs: number;
+  serverIssuedAtMs: number;
   gatewayBaseUrl: string;
+  dataBaseUrl: string;
 };
 
 function emptyCounts() {
@@ -565,6 +637,21 @@ function emptyCounts() {
     failedSessions: 0,
     freedBytes: 0,
   };
+}
+
+function selectRandomContiguousSlice<T>(
+  items: readonly T[],
+  limit: number,
+  random: () => number
+): T[] {
+  if (items.length <= limit) return [...items];
+  const clamped = Math.min(0.999999999, Math.max(0, random()));
+  const start = Math.floor(clamped * items.length);
+  const out: T[] = [];
+  for (let i = 0; i < limit; i += 1) {
+    out.push(items[(start + i) % items.length]!);
+  }
+  return out;
 }
 
 export function createSessionStreamGcRunner(options: SessionStreamGcRunnerOptions) {
@@ -586,6 +673,33 @@ export function createSessionStreamGcRunner(options: SessionStreamGcRunnerOption
     options.temporarySkipBackoffBaseMs ?? SESSION_GC_TEMPORARY_SKIP_BACKOFF_BASE_MS;
   const errorBackoffBaseMs = options.errorBackoffBaseMs ?? SESSION_GC_ERROR_BACKOFF_BASE_MS;
   const tokenRefreshSkewMs = options.tokenRefreshSkewMs ?? SESSION_GC_TOKEN_REFRESH_SKEW_MS;
+  const requestTimeoutMs = Math.max(
+    1,
+    options.requestTimeoutMs ?? SESSION_GC_DEFAULT_REQUEST_TIMEOUT_MS
+  );
+
+  const fetchWithTimeout = async (
+    url: string,
+    init: RequestInit,
+    parentSignal?: AbortSignal
+  ): Promise<Response> => {
+    const controller = new AbortController();
+    const onParentAbort = () => controller.abort(parentSignal?.reason ?? new Error('aborted'));
+    if (parentSignal?.aborted) {
+      controller.abort(parentSignal.reason ?? new Error('aborted'));
+    } else {
+      parentSignal?.addEventListener('abort', onParentAbort, { once: true });
+    }
+    const timer = setTimeout(() => {
+      controller.abort(new Error('stream_gc_request_timeout'));
+    }, requestTimeoutMs);
+    try {
+      return await fetchImpl(url, { ...init, signal: controller.signal });
+    } finally {
+      clearTimeout(timer);
+      parentSignal?.removeEventListener('abort', onParentAbort);
+    }
+  };
 
   const log = (
     event: string,
@@ -638,22 +752,38 @@ export function createSessionStreamGcRunner(options: SessionStreamGcRunnerOption
     ...counts,
   });
 
+  const confirmFreshCloudMetaSync = async (signal?: AbortSignal): Promise<boolean> => {
+    if (!options.meta.syncCloudMeta) {
+      return options.meta.isCloudMetaSynced();
+    }
+    try {
+      return await options.meta.syncCloudMeta(signal);
+    } catch {
+      return false;
+    }
+  };
+
+  const isMarkOldEnough = (
+    markClock: SessionGcClock,
+    enabledAtMs: number,
+    referenceNowMs: number
+  ): boolean => {
+    if (markClock.physicalTime > referenceNowMs) return false;
+    const effectiveStartMs = Math.max(markClock.physicalTime, enabledAtMs);
+    return referenceNowMs - effectiveStartMs >= retentionMs;
+  };
+
   const isCandidateEligible = async (
     roomId: string,
     sessionId: string,
     enabledAtMs: number,
-    nowMs: number
+    referenceNowMs: number
   ): Promise<CandidateSession | null> => {
     const entry = await options.meta.getEntry(['e', roomId]);
     if (!entry || entry.data !== false || !isValidClock(entry.clock)) {
       return null;
     }
-    // Clock skew protection: a mark dated in the future waits.
-    if (entry.clock.physicalTime > nowMs) {
-      return null;
-    }
-    const effectiveStartMs = Math.max(entry.clock.physicalTime, enabledAtMs);
-    if (nowMs - effectiveStartMs < retentionMs) {
+    if (!isMarkOldEnough(entry.clock, enabledAtMs, referenceNowMs)) {
       return null;
     }
     const cleanedEntry = await options.meta.getEntry(getSessionGcCleanedKey(sessionId));
@@ -667,6 +797,57 @@ export function createSessionStreamGcRunner(options: SessionStreamGcRunnerOption
       return null;
     }
     return { roomId, sessionId, markClock: entry.clock };
+  };
+
+  const scanDeletedSessionRooms = async (signal?: AbortSignal): Promise<string[]> => {
+    const deletedRoomIds: string[] = [];
+    const collectRows = (rows: Iterable<SessionGcScanRow>) => {
+      for (const row of rows) {
+        if (row.value !== false) continue;
+        if (!Array.isArray(row.key) || row.key.length !== 2 || row.key[0] !== 'e') continue;
+        const roomId = row.key[1];
+        if (typeof roomId !== 'string') continue;
+        const sessionId = getSessionIdFromRoomId(roomId);
+        if (!sessionId || !isValidSessionGcSessionId(sessionId)) continue;
+        deletedRoomIds.push(roomId);
+      }
+    };
+
+    if (options.meta.scanValues) {
+      const boundaries = getExistenceScanBoundaries();
+      let lastYield = Date.now();
+      for (let i = 0; i <= boundaries.length; i += 1) {
+        if (signal?.aborted) throw signal.reason ?? new Error('aborted');
+        const startKey = boundaries[i - 1];
+        const endKey = boundaries[i];
+        const range: SessionGcScanOptions = {
+          prefix: ['e'],
+          ...(startKey !== undefined ? { start: { kind: 'inclusive', key: ['e', startKey] } } : {}),
+          ...(endKey !== undefined ? { end: { kind: 'exclusive', key: ['e', endKey] } } : {}),
+        };
+        collectRows(options.meta.scanValues(range));
+        if (Date.now() - lastYield >= SCAN_YIELD_BUDGET_MS) {
+          await yieldMacrotask();
+          lastYield = Date.now();
+        }
+      }
+      return deletedRoomIds;
+    }
+
+    const rows = await options.meta.scan({ prefix: ['e'] });
+    collectRows(rows);
+    return deletedRoomIds;
+  };
+
+  const parse503ErrorCode = async (response: Response): Promise<string> => {
+    try {
+      const json = (await response.json()) as { error?: unknown; code?: unknown };
+      if (typeof json?.error === 'string') return json.error;
+      if (typeof json?.code === 'string') return json.code;
+    } catch {
+      // treat unparseable 503 as not enabled
+    }
+    return 'stream_gc_not_enabled';
   };
 
   const fetchGcToken = async (
@@ -684,28 +865,24 @@ export function createSessionStreamGcRunner(options: SessionStreamGcRunnerOption
     };
     let response: Response;
     try {
-      response = await fetchImpl(endpoint, {
-        method: 'POST',
-        headers: {
-          'content-type': 'application/json',
-          authorization: `Bearer ${bearerCredential}`,
+      response = await fetchWithTimeout(
+        endpoint,
+        {
+          method: 'POST',
+          headers: {
+            'content-type': 'application/json',
+            authorization: `Bearer ${bearerCredential}`,
+          },
+          body: JSON.stringify(body),
         },
-        body: JSON.stringify(body),
-        signal,
-      });
+        signal
+      );
     } catch {
       return { ok: false, kind: 'error', reason: 'token_network_error' };
     }
 
     if (response.status === 503) {
-      let errorCode = 'stream_gc_not_enabled';
-      try {
-        const json = (await response.json()) as { error?: unknown; code?: unknown };
-        if (typeof json?.error === 'string') errorCode = json.error;
-        else if (typeof json?.code === 'string') errorCode = json.code;
-      } catch {
-        // treat 503 as not enabled
-      }
+      const errorCode = await parse503ErrorCode(response);
       if (errorCode === 'stream_gc_not_enabled') {
         return { ok: false, kind: 'not_enabled', reason: 'stream_gc_not_enabled' };
       }
@@ -725,12 +902,27 @@ export function createSessionStreamGcRunner(options: SessionStreamGcRunnerOption
       if (!parsed.success) {
         return { ok: false, kind: 'error', reason: 'token_invalid_payload' };
       }
+      const serverIssuedAtMs = extractJwtIssuedAtMs(parsed.data.token);
+      if (serverIssuedAtMs === null) {
+        return { ok: false, kind: 'error', reason: 'token_missing_iat' };
+      }
+      const gatewayBaseUrl = normalizeHttpBaseUrl(parsed.data.gatewayBaseUrl);
+      const shardUrls = getLoroStreamsShardUrls(gatewayBaseUrl, parsed.data.shardHostSuffix);
+      const shardPool = shardUrls?.other;
+      let dataBaseUrl = gatewayBaseUrl;
+      if (shardPool && shardPool.length > 0) {
+        const clamped = Math.min(0.999999999, Math.max(0, random()));
+        const chosen = shardPool[Math.floor(clamped * shardPool.length)];
+        if (chosen) dataBaseUrl = normalizeHttpBaseUrl(chosen);
+      }
       return {
         ok: true,
         state: {
           token: parsed.data.token,
           expiresAtMs: now() + parsed.data.expiresIn * 1000,
-          gatewayBaseUrl: normalizeHttpBaseUrl(parsed.data.gatewayBaseUrl),
+          serverIssuedAtMs,
+          gatewayBaseUrl,
+          dataBaseUrl,
         },
       };
     } catch {
@@ -770,22 +962,29 @@ export function createSessionStreamGcRunner(options: SessionStreamGcRunnerOption
       enabledAtMs = parsedEnabledAt.at;
 
       const scanNow = now();
-      const rows = await options.meta.scan({ prefix: ['e'] });
-      initialCandidates = [];
-      for (const row of rows) {
-        if (initialCandidates.length >= maxSessionsPerRun) break;
-        if (row.value !== false) continue;
-        if (!Array.isArray(row.key) || row.key.length !== 2 || row.key[0] !== 'e') continue;
-        const roomId = row.key[1];
-        if (typeof roomId !== 'string') continue;
+      const deletedRoomIds = await scanDeletedSessionRooms(signal);
+      const allEligible: CandidateSession[] = [];
+      let lastYield = Date.now();
+      for (const roomId of deletedRoomIds) {
+        if (signal?.aborted) {
+          return { status: 'aborted', ...emptyCounts() };
+        }
         const sessionId = getSessionIdFromRoomId(roomId);
-        if (!sessionId || !isValidSessionGcSessionId(sessionId)) continue;
+        if (!sessionId) continue;
         const candidate = await isCandidateEligible(roomId, sessionId, enabledAtMs, scanNow);
         if (candidate) {
-          initialCandidates.push(candidate);
+          allEligible.push(candidate);
+        }
+        if (Date.now() - lastYield >= SCAN_YIELD_BUDGET_MS) {
+          await yieldMacrotask();
+          lastYield = Date.now();
         }
       }
+      initialCandidates = selectRandomContiguousSlice(allEligible, maxSessionsPerRun, random);
     } catch {
+      if (signal?.aborted) {
+        return { status: 'aborted', ...emptyCounts() };
+      }
       return {
         status: 'skipped',
         reason: 'unreadable_meta',
@@ -797,7 +996,7 @@ export function createSessionStreamGcRunner(options: SessionStreamGcRunnerOption
       return { status: 'noop', reason: 'no_candidates', ...emptyCounts() };
     }
 
-    // Step 2: Wait a random few minutes, then re-read local FlockMeta.
+    // Step 2: Wait a random few minutes, confirm fresh cloud Meta catch-up, then re-read local FlockMeta.
     const clampedRandom = Math.min(1, Math.max(0, random()));
     const jitterMs = jitterMinMs + Math.floor(clampedRandom * (jitterMaxMs - jitterMinMs));
     try {
@@ -812,6 +1011,13 @@ export function createSessionStreamGcRunner(options: SessionStreamGcRunnerOption
     const postWaitPre = checkPreconditions();
     if (!postWaitPre.ok) {
       return makeSkippedResult(postWaitPre.reason, postWaitPre.temporary);
+    }
+
+    if (!(await confirmFreshCloudMetaSync(signal))) {
+      return makeSkippedResult('meta_sync_unconfirmed', true);
+    }
+    if (signal?.aborted) {
+      return { status: 'aborted', ...emptyCounts() };
     }
 
     let verifiedCandidates: CandidateSession[];
@@ -843,7 +1049,8 @@ export function createSessionStreamGcRunner(options: SessionStreamGcRunnerOption
       return { status: 'noop', reason: 'no_candidates_after_wait', ...emptyCounts() };
     }
 
-    // Step 3: Fetch short-lived GC token, HEAD streams, batch-delete, write cleaned records.
+    // Step 3: Fetch short-lived GC token, check server time (`iat`), HEAD streams,
+    // freshly confirm cloud Meta + synchronous guard right before every delete, write cleaned records.
     const bearerCredential = await options.getBearerCredential();
     if (!bearerCredential) {
       return makeSkippedResult('no_credential', true);
@@ -883,6 +1090,15 @@ export function createSessionStreamGcRunner(options: SessionStreamGcRunnerOption
     }
 
     let tokenState = initialTokenRes.state;
+
+    // Enforce retention against the earlier of local clock and server token `iat`.
+    const effectiveNowMs = Math.min(now(), tokenState.serverIssuedAtMs);
+    verifiedCandidates = verifiedCandidates.filter((candidate) =>
+      isMarkOldEnough(candidate.markClock, enabledAtMs, effectiveNowMs)
+    );
+    if (verifiedCandidates.length === 0) {
+      return { status: 'noop', reason: 'no_candidates_after_server_time', ...emptyCounts() };
+    }
 
     const ensureFreshToken = async (
       forceRejectedToken?: string
@@ -926,16 +1142,19 @@ export function createSessionStreamGcRunner(options: SessionStreamGcRunnerOption
         const url = buildSessionGcHeadUrl({
           workspaceId: options.workspaceId,
           bucketId,
-          gatewayBaseUrl: tokenState.gatewayBaseUrl,
+          gatewayBaseUrl: tokenState.dataBaseUrl,
           localStreamId,
         });
         let res: Response;
         try {
-          res = await fetchImpl(url, {
-            method: 'HEAD',
-            headers: { authorization: `Bearer ${tokenState.token}` },
-            signal,
-          });
+          res = await fetchWithTimeout(
+            url,
+            {
+              method: 'HEAD',
+              headers: { authorization: `Bearer ${tokenState.token}` },
+            },
+            signal
+          );
         } catch {
           return { outcome: 'error', reason: 'head_network_error' };
         }
@@ -953,6 +1172,13 @@ export function createSessionStreamGcRunner(options: SessionStreamGcRunnerOption
         }
         if (res.status === 404) {
           return { outcome: 'not_found' };
+        }
+        if (res.status === 503) {
+          const errorCode = await parse503ErrorCode(res);
+          if (errorCode === 'stream_gc_not_enabled') {
+            return { outcome: 'error', terminal: 'not_enabled', reason: 'stream_gc_not_enabled' };
+          }
+          return { outcome: 'error', reason: 'head_http_503' };
         }
         if (res.status === 403) {
           return { outcome: 'error', terminal: 'forbidden', reason: 'head_forbidden' };
@@ -1061,10 +1287,12 @@ export function createSessionStreamGcRunner(options: SessionStreamGcRunnerOption
     }
 
     // Batch-delete all existing streams (chunks of <= 500).
-    // Immediately before each irreversible delete request, re-verify
-    // preconditions and re-read local FlockMeta + active-session state for
-    // every conversation in the chunk so a conversation restored or opened
-    // during the HEAD phase is never deleted.
+    // Before EVERY delete send (including retries after token refresh / 401):
+    // 1. Ensure token is fresh,
+    // 2. Confirm fresh cloud Meta catch-up,
+    // 3. Run the synchronous final check (preconditions, mark clock, server-time
+    //    retention, not-already-cleaned, not-active-locally), rebuild the
+    //    request from surviving items, and invoke fetch with NO await in between.
     const settledFromDelete = new Set<string>();
     const droppedPlans = new Set<SessionPlan>();
     const allDeleteEntries: Array<{ item: SessionGcDeleteItem; plan: SessionPlan }> = plans.flatMap(
@@ -1072,9 +1300,16 @@ export function createSessionStreamGcRunner(options: SessionStreamGcRunnerOption
     );
     let deleteBatchHadError = false;
 
-    const isPlanStillSafeToDelete = async (plan: SessionPlan): Promise<boolean> => {
-      try {
-        const latest = await options.meta.getEntry(['e', plan.candidate.roomId]);
+    const checkPlanStillSafeSyncOrAsync = (plan: SessionPlan): boolean | Promise<boolean> => {
+      const checkTime = Math.min(now(), tokenState.serverIssuedAtMs);
+      if (!isMarkOldEnough(plan.candidate.markClock, enabledAtMs, checkTime)) {
+        return false;
+      }
+      const verifyEntry = (
+        latest: SessionGcEntryInfo | undefined,
+        cleanedEntry: SessionGcEntryInfo | undefined,
+        isActive: boolean
+      ): boolean => {
         if (
           !latest ||
           latest.data !== false ||
@@ -1083,22 +1318,29 @@ export function createSessionStreamGcRunner(options: SessionStreamGcRunnerOption
         ) {
           return false;
         }
-        const cleanedEntry = await options.meta.getEntry(
-          getSessionGcCleanedKey(plan.candidate.sessionId)
-        );
         if (cleanedEntry) {
           const cleaned = parseCleanedRecord(cleanedEntry.data);
           if (cleaned && clocksEqual(cleaned.markClock, plan.candidate.markClock)) {
             return false;
           }
         }
-        if (
-          options.hasActiveLocalSession &&
-          (await options.hasActiveLocalSession(plan.candidate.sessionId))
-        ) {
-          return false;
+        return !isActive;
+      };
+
+      try {
+        const latestRes = options.meta.getEntry(['e', plan.candidate.roomId]);
+        const cleanedRes = options.meta.getEntry(getSessionGcCleanedKey(plan.candidate.sessionId));
+        const activeRes = options.hasActiveLocalSession
+          ? options.hasActiveLocalSession(plan.candidate.sessionId)
+          : false;
+
+        if (!isThenable(latestRes) && !isThenable(cleanedRes) && !isThenable(activeRes)) {
+          return verifyEntry(latestRes, cleanedRes, activeRes);
         }
-        return true;
+
+        return Promise.all([latestRes, cleanedRes, activeRes])
+          .then(([latest, cleaned, isActive]) => verifyEntry(latest, cleaned, isActive))
+          .catch(() => false);
       } catch {
         return false;
       }
@@ -1116,57 +1358,143 @@ export function createSessionStreamGcRunner(options: SessionStreamGcRunnerOption
           freedBytes,
         };
       }
-      const preDelete = checkPreconditions();
-      if (!preDelete.ok) {
-        return makeSkippedResult(preDelete.reason, preDelete.temporary, {
-          cleanedSessions,
-          deletedStreams,
-          notFoundStreams,
-          conflictStreams,
-          failedSessions,
-          freedBytes,
-        });
-      }
 
       const rawChunk = allDeleteEntries.slice(i, i + SESSION_GC_MAX_DELETE_BATCH_ITEMS);
       const uniqueChunkPlans = new Set(rawChunk.map((entry) => entry.plan));
-      for (const plan of uniqueChunkPlans) {
-        if (droppedPlans.has(plan)) continue;
-        if (!(await isPlanStillSafeToDelete(plan))) {
-          droppedPlans.add(plan);
-        }
-      }
-      const chunk = rawChunk
-        .filter((entry) => !droppedPlans.has(entry.plan))
-        .map((entry) => entry.item);
-      if (chunk.length === 0) {
-        continue;
-      }
 
       let chunkSucceeded = false;
       for (let attempt = 0; attempt < 2; attempt += 1) {
         const fresh = await ensureFreshToken();
         if (!fresh.ok) {
+          if (fresh.kind === 'not_enabled') {
+            return log(
+              'stream_gc_not_enabled',
+              {
+                status: 'not_enabled',
+                reason: fresh.reason,
+                backoffMs: notEnabledBackoffMs,
+                cleanedSessions,
+                deletedStreams,
+                notFoundStreams,
+                conflictStreams,
+                failedSessions,
+                freedBytes,
+              },
+              verifiedCandidates.length
+            );
+          }
+          if (fresh.kind === 'forbidden') {
+            return log(
+              'stream_gc_forbidden',
+              {
+                status: 'forbidden',
+                reason: fresh.reason,
+                cleanedSessions,
+                deletedStreams,
+                notFoundStreams,
+                conflictStreams,
+                failedSessions,
+                freedBytes,
+              },
+              verifiedCandidates.length
+            );
+          }
           deleteBatchHadError = true;
           break;
         }
+
+        const preSyncCheck = checkPreconditions();
+        if (!preSyncCheck.ok) {
+          return makeSkippedResult(preSyncCheck.reason, preSyncCheck.temporary, {
+            cleanedSessions,
+            deletedStreams,
+            notFoundStreams,
+            conflictStreams,
+            failedSessions,
+            freedBytes,
+          });
+        }
+
+        if (!(await confirmFreshCloudMetaSync(signal))) {
+          return makeSkippedResult('meta_sync_unconfirmed', true, {
+            cleanedSessions,
+            deletedStreams,
+            notFoundStreams,
+            conflictStreams,
+            failedSessions,
+            freedBytes,
+          });
+        }
+
+        // If any async meta/activity check is needed, evaluate it before the final sync guard.
+        const asyncChecks: Array<Promise<void>> = [];
+        for (const plan of uniqueChunkPlans) {
+          if (droppedPlans.has(plan)) continue;
+          const verdict = checkPlanStillSafeSyncOrAsync(plan);
+          if (isThenable(verdict)) {
+            asyncChecks.push(
+              verdict.then((ok) => {
+                if (!ok) droppedPlans.add(plan);
+              })
+            );
+          } else if (!verdict) {
+            droppedPlans.add(plan);
+          }
+        }
+        if (asyncChecks.length > 0) {
+          await Promise.all(asyncChecks);
+        }
+
+        // Synchronous final guard right before fetch: NO await between these checks and fetch!
+        const preDelete = checkPreconditions();
+        if (!preDelete.ok) {
+          return makeSkippedResult(preDelete.reason, preDelete.temporary, {
+            cleanedSessions,
+            deletedStreams,
+            notFoundStreams,
+            conflictStreams,
+            failedSessions,
+            freedBytes,
+          });
+        }
+        for (const plan of uniqueChunkPlans) {
+          if (droppedPlans.has(plan)) continue;
+          const verdict = checkPlanStillSafeSyncOrAsync(plan);
+          if (!isThenable(verdict) && !verdict) {
+            droppedPlans.add(plan);
+          }
+        }
+
+        const chunk = rawChunk
+          .filter((entry) => !droppedPlans.has(entry.plan))
+          .map((entry) => entry.item);
+        if (chunk.length === 0) {
+          chunkSucceeded = true;
+          break;
+        }
+
         const req = buildSessionGcDeleteRequest({
           workspaceId: options.workspaceId,
           bucketId,
-          gatewayBaseUrl: tokenState.gatewayBaseUrl,
+          gatewayBaseUrl: tokenState.dataBaseUrl,
           items: chunk,
         });
-        let res: Response;
-        try {
-          res = await fetchImpl(req.url, {
+        const fetchPromise = fetchWithTimeout(
+          req.url,
+          {
             method: 'POST',
             headers: {
               'content-type': 'application/json',
               authorization: `Bearer ${tokenState.token}`,
             },
             body: JSON.stringify(req.body),
-            signal,
-          });
+          },
+          signal
+        );
+
+        let res: Response;
+        try {
+          res = await fetchPromise;
         } catch {
           deleteBatchHadError = true;
           break;
@@ -1175,10 +1503,83 @@ export function createSessionStreamGcRunner(options: SessionStreamGcRunnerOption
         if (res.status === 401 && attempt === 0) {
           const refreshed = await ensureFreshToken(tokenState.token);
           if (!refreshed.ok) {
+            if (refreshed.kind === 'not_enabled') {
+              return log(
+                'stream_gc_not_enabled',
+                {
+                  status: 'not_enabled',
+                  reason: refreshed.reason,
+                  backoffMs: notEnabledBackoffMs,
+                  cleanedSessions,
+                  deletedStreams,
+                  notFoundStreams,
+                  conflictStreams,
+                  failedSessions,
+                  freedBytes,
+                },
+                verifiedCandidates.length
+              );
+            }
+            if (refreshed.kind === 'forbidden') {
+              return log(
+                'stream_gc_forbidden',
+                {
+                  status: 'forbidden',
+                  reason: refreshed.reason,
+                  cleanedSessions,
+                  deletedStreams,
+                  notFoundStreams,
+                  conflictStreams,
+                  failedSessions,
+                  freedBytes,
+                },
+                verifiedCandidates.length
+              );
+            }
             deleteBatchHadError = true;
             break;
           }
           continue;
+        }
+
+        if (res.status === 503) {
+          const errorCode = await parse503ErrorCode(res);
+          if (errorCode === 'stream_gc_not_enabled') {
+            return log(
+              'stream_gc_not_enabled',
+              {
+                status: 'not_enabled',
+                reason: 'stream_gc_not_enabled',
+                backoffMs: notEnabledBackoffMs,
+                cleanedSessions,
+                deletedStreams,
+                notFoundStreams,
+                conflictStreams,
+                failedSessions,
+                freedBytes,
+              },
+              verifiedCandidates.length
+            );
+          }
+          deleteBatchHadError = true;
+          break;
+        }
+
+        if (res.status === 403) {
+          return log(
+            'stream_gc_forbidden',
+            {
+              status: 'forbidden',
+              reason: 'delete_forbidden',
+              cleanedSessions,
+              deletedStreams,
+              notFoundStreams,
+              conflictStreams,
+              failedSessions,
+              freedBytes,
+            },
+            verifiedCandidates.length
+          );
         }
 
         if (!res.ok) {

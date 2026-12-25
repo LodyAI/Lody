@@ -12,7 +12,12 @@ import {
 } from '@/providers/session-stream-gc-wiring';
 
 const DAY_MS = 24 * 60 * 60 * 1000;
-const BASE_TIME = Date.UTC(2026, 6, 1, 0, 0, 0);
+
+function makeTestJwt(iatSec: number): string {
+  const b64url = (obj: unknown) =>
+    Buffer.from(JSON.stringify(obj), 'utf8').toString('base64url');
+  return `${b64url({ alg: 'HS512', typ: 'JWT' })}.${b64url({ iat: iatSec })}.sig`;
+}
 
 function makeMemoryStorage(initial: Record<string, string> = {}) {
   const map = new Map(Object.entries(initial));
@@ -108,7 +113,7 @@ describe('session-stream-gc web/desktop wiring', () => {
           if (input.endsWith('/api/loro-streams/stream-gc-token')) {
             return new Response(
               JSON.stringify({
-                token: 'gc-tok',
+                token: makeTestJwt(Math.floor(runNow / 1000)),
                 expiresIn: 300,
                 gatewayBaseUrl: 'https://streams.example.test',
               }),
@@ -173,7 +178,7 @@ describe('session-stream-gc web/desktop wiring', () => {
           if (input.endsWith('/api/loro-streams/stream-gc-token')) {
             return new Response(
               JSON.stringify({
-                token: 'gc-tok',
+                token: makeTestJwt(Math.floor(runNow / 1000)),
                 expiresIn: 300,
                 gatewayBaseUrl: 'https://streams.example.test',
               }),

@@ -30,10 +30,18 @@ const WORKSPACE_ID = 'ws_test_123';
 const CONVEX_SITE_URL = 'https://convex.example.test';
 const GATEWAY_BASE_URL = 'https://streams.example.test';
 
+function makeTestJwt(iatSec: number, id: string): string {
+  const b64url = (obj: unknown) =>
+    Buffer.from(JSON.stringify(obj), 'utf8').toString('base64url');
+  return `${b64url({ alg: 'HS512', typ: 'JWT' })}.${b64url({ iat: iatSec, jti: id })}.sig`;
+}
+
 class FakeFlockMetaStore implements SessionStreamGcMetaStore {
   synced = true;
   failReads = false;
   failWriteKey: string | null = null;
+  syncCloudMetaCalls = 0;
+  onSyncCloudMeta?: () => boolean | Promise<boolean>;
   readonly entries = new Map<string, { key: string[]; data: unknown; clock: SessionGcClock }>();
   readonly writtenKeys: string[][] = [];
   private logicalCounter = 0;
@@ -58,6 +66,14 @@ class FakeFlockMetaStore implements SessionStreamGcMetaStore {
   }
 
   isCloudMetaSynced(): boolean {
+    return this.synced;
+  }
+
+  async syncCloudMeta(): Promise<boolean> {
+    this.syncCloudMetaCalls += 1;
+    if (this.onSyncCloudMeta) {
+      return await this.onSyncCloudMeta();
+    }
     return this.synced;
   }
 
@@ -103,10 +119,13 @@ function createFakeServer(options?: {
   tokenStatus?: number;
   tokenBody?: unknown;
   tokenExpiresIn?: number;
+  tokenIatSec?: number | (() => number) | null;
+  shardHostSuffix?: string | null;
   streams?: Record<string, FakeStreamState>;
   conflictStreams?: Set<string>;
   omitFromDeleteResponse?: Set<string>;
   deleteStatus?: number;
+  deleteBody?: unknown;
   headStatusByStream?: Map<string, number>;
   failFirstHeadWith401?: boolean;
 }) {
@@ -119,6 +138,8 @@ function createFakeServer(options?: {
   let headCalls = 0;
   let deleteCalls = 0;
   const rejectedTokensSeen: Array<string | undefined> = [];
+  const headUrlsSeen: string[] = [];
+  const deleteUrlsSeen: string[] = [];
   const deleteBodies: Array<{ items: Array<{ localStreamId: string; expectedNextOffset: string }> }> =
     [];
   const validTokens = new Set<string>();
@@ -136,21 +157,31 @@ function createFakeServer(options?: {
           headers: { 'content-type': 'application/json' },
         });
       }
-      const mintedToken = `gc-token-${tokenCalls}`;
+      const iat =
+        options?.tokenIatSec === null
+          ? null
+          : typeof options?.tokenIatSec === 'function'
+            ? options.tokenIatSec()
+            : (options?.tokenIatSec ?? Math.floor((BASE_TIME + 30 * DAY_MS) / 1000));
+      const mintedToken =
+        iat === null ? `gc-token-no-iat-${tokenCalls}` : makeTestJwt(iat, `gc-token-${tokenCalls}`);
       validTokens.add(mintedToken);
       return new Response(
         JSON.stringify({
           token: mintedToken,
           expiresIn: options?.tokenExpiresIn ?? 300,
           gatewayBaseUrl: GATEWAY_BASE_URL,
-          shardHostSuffix: 'streams.example.test',
+          ...(options?.shardHostSuffix === null
+            ? {}
+            : { shardHostSuffix: options?.shardHostSuffix ?? undefined }),
         }),
         { status: 200, headers: { 'content-type': 'application/json' } }
       );
     }
 
-    if (method === 'HEAD' && input.startsWith(`${GATEWAY_BASE_URL}/ds/lody/`)) {
+    if (method === 'HEAD' && input.includes('/ds/lody/')) {
       headCalls += 1;
+      headUrlsSeen.push(input);
       const auth = new Headers(init?.headers).get('authorization');
       if (forced401Remaining > 0) {
         forced401Remaining -= 1;
@@ -160,7 +191,7 @@ function createFakeServer(options?: {
       if (!validTokens.has(bearer)) {
         return new Response(null, { status: 401 });
       }
-      const encodedStreamId = input.slice(`${GATEWAY_BASE_URL}/ds/lody/`.length);
+      const encodedStreamId = input.split('/ds/lody/')[1]!;
       const fullStreamId = decodeURIComponent(encodedStreamId);
       const localStreamId = fullStreamId.startsWith(`${WORKSPACE_ID}:`)
         ? fullStreamId.slice(`${WORKSPACE_ID}:`.length)
@@ -179,18 +210,16 @@ function createFakeServer(options?: {
       });
     }
 
-    if (
-      method === 'POST' &&
-      input === `${GATEWAY_BASE_URL}/ds/lody/spaces/${WORKSPACE_ID}/streams/delete`
-    ) {
+    if (method === 'POST' && input.endsWith(`/ds/lody/spaces/${WORKSPACE_ID}/streams/delete`)) {
       deleteCalls += 1;
+      deleteUrlsSeen.push(input);
       const auth = new Headers(init?.headers).get('authorization');
       const bearer = auth?.startsWith('Bearer ') ? auth.slice('Bearer '.length) : '';
       if (!validTokens.has(bearer)) {
         return new Response(null, { status: 401 });
       }
       if (options?.deleteStatus && options.deleteStatus !== 200) {
-        return new Response(JSON.stringify({ error: 'delete_error' }), {
+        return new Response(JSON.stringify(options.deleteBody ?? { error: 'delete_error' }), {
           status: options.deleteStatus,
           headers: { 'content-type': 'application/json' },
         });
@@ -239,6 +268,8 @@ function createFakeServer(options?: {
     streams,
     getCounts: () => ({ tokenCalls, headCalls, deleteCalls }),
     rejectedTokensSeen,
+    headUrlsSeen,
+    deleteUrlsSeen,
     deleteBodies,
   };
 }
@@ -833,7 +864,8 @@ describe('session-stream-gc runner behavior', () => {
     expect(result.status).toBe('completed');
     expect(result.cleanedSessions).toBe(1);
     expect(server.getCounts().tokenCalls).toBe(2);
-    expect(server.rejectedTokensSeen).toEqual([undefined, 'gc-token-1']);
+    expect(server.rejectedTokensSeen[0]).toBeUndefined();
+    expect(server.rejectedTokensSeen[1]).toBeTruthy();
   });
 
   it('handles 503 stream_gc_not_enabled with long backoff and 403 by stopping the run', async () => {
@@ -1224,7 +1256,305 @@ describe('session-stream-gc runner behavior', () => {
     expect(result.status).toBe('completed');
     expect(result.cleanedSessions).toBe(2);
     expect(server.getCounts().tokenCalls).toBe(2);
-    expect(server.rejectedTokensSeen).toEqual([undefined, 'gc-token-1']);
+    expect(server.rejectedTokensSeen[0]).toBeUndefined();
+    expect(server.rejectedTokensSeen[1]).toBeTruthy();
+  });
+
+  it('requires fresh syncCloudMeta proof after jitter wait and right before delete, skipping with temporary backoff when unconfirmed', async () => {
+    const meta = new FakeFlockMetaStore();
+    meta.setRow(SESSION_GC_ENABLED_AT_KEY, { v: 1, at: BASE_TIME - 30 * DAY_MS });
+    meta.setRow(['e', 'session-s1'], false, { physicalTime: BASE_TIME - 10 * DAY_MS });
+    const server = createFakeServer({
+      streams: { 's:s1': { offset: '00000000000000000010', bytes: 100 } },
+    });
+
+    // Fail syncCloudMeta after jitter wait -> temporary skip, 0 HTTP requests
+    meta.onSyncCloudMeta = async () => false;
+    const runner = createSessionStreamGcRunner({
+      workspaceId: WORKSPACE_ID,
+      convexSiteUrl: CONVEX_SITE_URL,
+      meta,
+      isEnabled: () => true,
+      isEncryptedWorkspace: () => false,
+      getWorkspaceRole: () => 'owner',
+      getBearerCredential: () => 'user-jwt',
+      fetchImpl: server.fetchImpl,
+      now: () => BASE_TIME,
+      random: () => 0,
+      sleep: async () => {},
+    });
+    const rFail = await runner.runOnce();
+    expect(rFail.status).toBe('skipped');
+    expect(rFail.reason).toBe('meta_sync_unconfirmed');
+    expect(rFail.backoffMs).toBeGreaterThan(0);
+    expect(server.getCounts()).toEqual({ tokenCalls: 0, headCalls: 0, deleteCalls: 0 });
+
+    // Succeed after wait, then pull a remote restoration during pre-delete syncCloudMeta -> 0 delete requests
+    let syncStep = 0;
+    meta.onSyncCloudMeta = async () => {
+      syncStep += 1;
+      if (syncStep === 2) {
+        meta.setRow(['e', 'session-s1'], true, { physicalTime: BASE_TIME + 500 });
+      }
+      return true;
+    };
+    const rRestored = await runner.runOnce();
+    expect(rRestored.status).toBe('completed');
+    expect(rRestored.cleanedSessions).toBe(0);
+    expect(server.getCounts().deleteCalls).toBe(0);
+    expect(server.streams.has('s:s1')).toBe(true);
+  });
+
+  it('uses server token iat to prevent a fast local clock from bypassing 7-day retention and refuses missing iat', async () => {
+    const realNow = BASE_TIME;
+    const meta = new FakeFlockMetaStore();
+    meta.setRow(SESSION_GC_ENABLED_AT_KEY, { v: 1, at: realNow - 60_000 });
+    meta.setRow(['e', 'session-recent'], false, { physicalTime: realNow - 10_000 });
+
+    // Fast clock (+8 days), but server token iat is at realNow -> must NOT HEAD or delete!
+    const serverWithRealIat = createFakeServer({
+      tokenIatSec: Math.floor(realNow / 1000),
+      streams: { 's:recent': { offset: '00000000000000000001', bytes: 100 } },
+    });
+    const runnerFast = createSessionStreamGcRunner({
+      workspaceId: WORKSPACE_ID,
+      convexSiteUrl: CONVEX_SITE_URL,
+      meta,
+      isEnabled: () => true,
+      isEncryptedWorkspace: () => false,
+      getWorkspaceRole: () => 'owner',
+      getBearerCredential: () => 'user-jwt',
+      fetchImpl: serverWithRealIat.fetchImpl,
+      now: () => realNow + 8 * DAY_MS,
+      random: () => 0,
+      sleep: async () => {},
+    });
+    const rFast = await runnerFast.runOnce();
+    expect(rFast.status).toBe('noop');
+    expect(serverWithRealIat.getCounts()).toEqual({ tokenCalls: 1, headCalls: 0, deleteCalls: 0 });
+    expect(serverWithRealIat.streams.has('s:recent')).toBe(true);
+
+    // Missing/unreadable iat -> must NOT HEAD or delete!
+    const serverNoIat = createFakeServer({
+      tokenIatSec: null,
+      streams: { 's:recent': { offset: '00000000000000000001', bytes: 100 } },
+    });
+    const runnerNoIat = createSessionStreamGcRunner({
+      workspaceId: WORKSPACE_ID,
+      convexSiteUrl: CONVEX_SITE_URL,
+      meta,
+      isEnabled: () => true,
+      isEncryptedWorkspace: () => false,
+      getWorkspaceRole: () => 'owner',
+      getBearerCredential: () => 'user-jwt',
+      fetchImpl: serverNoIat.fetchImpl,
+      now: () => realNow + 8 * DAY_MS,
+      random: () => 0,
+      sleep: async () => {},
+    });
+    const rNoIat = await runnerNoIat.runOnce();
+    expect(rNoIat.status).toBe('error');
+    expect(rNoIat.reason).toBe('token_missing_iat');
+    expect(serverNoIat.getCounts()).toEqual({ tokenCalls: 1, headCalls: 0, deleteCalls: 0 });
+    expect(serverNoIat.streams.has('s:recent')).toBe(true);
+  });
+
+  it('re-checks synchronously right before every delete retry after 401 refresh and rebuilds payload', async () => {
+    const meta = new FakeFlockMetaStore();
+    meta.setRow(SESSION_GC_ENABLED_AT_KEY, { v: 1, at: BASE_TIME - 30 * DAY_MS });
+    meta.setRow(['e', 'session-drop-on-retry'], false, { physicalTime: BASE_TIME - 10 * DAY_MS });
+    meta.setRow(['e', 'session-keep-deleting'], false, { physicalTime: BASE_TIME - 10 * DAY_MS });
+
+    const server = createFakeServer({
+      streams: {
+        's:drop-on-retry': { offset: '00000000000000000001', bytes: 10 },
+        's:keep-deleting': { offset: '00000000000000000002', bytes: 20 },
+      },
+    });
+
+    let deleteAttempts = 0;
+    const fetchWith401AndRestore = async (input: string, init?: RequestInit) => {
+      const method = (init?.method ?? 'GET').toUpperCase();
+      if (method === 'POST' && input.includes('/streams/delete')) {
+        deleteAttempts += 1;
+        if (deleteAttempts === 1) {
+          return new Response('expired', { status: 401 });
+        }
+      }
+      if (input.endsWith('/api/loro-streams/stream-gc-token') && deleteAttempts === 1) {
+        // Restored while refreshing token after 401!
+        meta.setRow(['e', 'session-drop-on-retry'], true, { physicalTime: BASE_TIME + 500 });
+      }
+      return server.fetchImpl(input, init);
+    };
+
+    const runner = createSessionStreamGcRunner({
+      workspaceId: WORKSPACE_ID,
+      convexSiteUrl: CONVEX_SITE_URL,
+      meta,
+      isEnabled: () => true,
+      isEncryptedWorkspace: () => false,
+      getWorkspaceRole: () => 'owner',
+      getBearerCredential: () => 'user-jwt',
+      fetchImpl: fetchWith401AndRestore,
+      now: () => BASE_TIME,
+      random: () => 0,
+      sleep: async () => {},
+    });
+
+    const result = await runner.runOnce();
+    expect(result.status).toBe('completed');
+    expect(result.cleanedSessions).toBe(1);
+    expect(server.streams.has('s:drop-on-retry')).toBe(true);
+    expect(server.streams.has('s:keep-deleting')).toBe(false);
+    expect(server.deleteBodies).toHaveLength(1);
+    expect(server.deleteBodies[0]!.items.map((i) => i.localStreamId)).toEqual(['s:keep-deleting']);
+  });
+
+  it('uses shardHostSuffix other origins for HEAD and delete, and times out hung requests', async () => {
+    const meta = new FakeFlockMetaStore();
+    meta.setRow(SESSION_GC_ENABLED_AT_KEY, { v: 1, at: BASE_TIME - 30 * DAY_MS });
+    meta.setRow(['e', 'session-s1'], false, { physicalTime: BASE_TIME - 10 * DAY_MS });
+
+    const shardedServer = createFakeServer({
+      shardHostSuffix: 'streams.example.test',
+      streams: { 's:s1': { offset: '00000000000000000001', bytes: 100 } },
+    });
+
+    const runner = createSessionStreamGcRunner({
+      workspaceId: WORKSPACE_ID,
+      convexSiteUrl: CONVEX_SITE_URL,
+      meta,
+      isEnabled: () => true,
+      isEncryptedWorkspace: () => false,
+      getWorkspaceRole: () => 'owner',
+      getBearerCredential: () => 'user-jwt',
+      fetchImpl: shardedServer.fetchImpl,
+      now: () => BASE_TIME,
+      random: () => 0,
+      sleep: async () => {},
+    });
+
+    const res = await runner.runOnce();
+    expect(res.status).toBe('completed');
+    expect(shardedServer.headUrlsSeen.every((u) => u.startsWith('https://api-a.streams.example.test/'))).toBe(
+      true
+    );
+    expect(
+      shardedServer.deleteUrlsSeen.every((u) => u.startsWith('https://api-a.streams.example.test/'))
+    ).toBe(true);
+
+    // Timeout test with fake timers
+    vi.useFakeTimers();
+    try {
+      const meta2 = new FakeFlockMetaStore();
+      meta2.setRow(SESSION_GC_ENABLED_AT_KEY, { v: 1, at: BASE_TIME - 30 * DAY_MS });
+      meta2.setRow(['e', 'session-s1'], false, { physicalTime: BASE_TIME - 10 * DAY_MS });
+      const hangingRunner = createSessionStreamGcRunner({
+        workspaceId: WORKSPACE_ID,
+        convexSiteUrl: CONVEX_SITE_URL,
+        meta: meta2,
+        isEnabled: () => true,
+        isEncryptedWorkspace: () => false,
+        getWorkspaceRole: () => 'owner',
+        getBearerCredential: () => 'user-jwt',
+        requestTimeoutMs: 5_000,
+        now: () => BASE_TIME,
+        random: () => 0,
+        sleep: async () => {},
+        fetchImpl: (_input, init) =>
+          new Promise<Response>((_resolve, reject) => {
+            init?.signal?.addEventListener('abort', () => reject(init.signal?.reason ?? new Error('aborted')));
+          }),
+      });
+      const runPromise = hangingRunner.runOnce();
+      await vi.advanceTimersByTimeAsync(5_000);
+      const timedOut = await runPromise;
+      expect(timedOut.status).toBe('error');
+      expect(timedOut.backoffMs).toBeGreaterThan(0);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it('treats 403 and 503 stream_gc_not_enabled during delete the same as during HEAD', async () => {
+    const meta = new FakeFlockMetaStore();
+    meta.setRow(SESSION_GC_ENABLED_AT_KEY, { v: 1, at: BASE_TIME - 30 * DAY_MS });
+    meta.setRow(['e', 'session-s1'], false, { physicalTime: BASE_TIME - 10 * DAY_MS });
+
+    const server503 = createFakeServer({
+      streams: { 's:s1': { offset: '00000000000000000001', bytes: 10 } },
+      deleteStatus: 503,
+      deleteBody: { error: 'stream_gc_not_enabled' },
+    });
+    const r503 = await createSessionStreamGcRunner({
+      workspaceId: WORKSPACE_ID,
+      convexSiteUrl: CONVEX_SITE_URL,
+      meta,
+      isEnabled: () => true,
+      isEncryptedWorkspace: () => false,
+      getWorkspaceRole: () => 'owner',
+      getBearerCredential: () => 'user-jwt',
+      fetchImpl: server503.fetchImpl,
+      now: () => BASE_TIME,
+      random: () => 0,
+      sleep: async () => {},
+    }).runOnce();
+    expect(r503.status).toBe('not_enabled');
+    expect(r503.backoffMs).toBe(SESSION_GC_NOT_ENABLED_BACKOFF_MS);
+
+    const server403 = createFakeServer({
+      streams: { 's:s1': { offset: '00000000000000000001', bytes: 10 } },
+      deleteStatus: 403,
+      deleteBody: { error: 'forbidden' },
+    });
+    const r403 = await createSessionStreamGcRunner({
+      workspaceId: WORKSPACE_ID,
+      convexSiteUrl: CONVEX_SITE_URL,
+      meta,
+      isEnabled: () => true,
+      isEncryptedWorkspace: () => false,
+      getWorkspaceRole: () => 'owner',
+      getBearerCredential: () => 'user-jwt',
+      fetchImpl: server403.fetchImpl,
+      now: () => BASE_TIME,
+      random: () => 0,
+      sleep: async () => {},
+    }).runOnce();
+    expect(r403.status).toBe('forbidden');
+  });
+
+  it('does not let >50 live conversations sorted first block a deleted conversation later in the scan', async () => {
+    const meta = new FakeFlockMetaStore();
+    meta.setRow(SESSION_GC_ENABLED_AT_KEY, { v: 1, at: BASE_TIME - 30 * DAY_MS });
+    for (let i = 0; i < 65; i += 1) {
+      meta.setRow(['e', `session-aaa-${String(i).padStart(3, '0')}`], true, {
+        physicalTime: BASE_TIME - 20 * DAY_MS,
+      });
+    }
+    meta.setRow(['e', 'session-zzz-deleted'], false, { physicalTime: BASE_TIME - 10 * DAY_MS });
+
+    const server = createFakeServer({
+      streams: { 's:zzz-deleted': { offset: '00000000000000000001', bytes: 42 } },
+    });
+
+    const result = await createSessionStreamGcRunner({
+      workspaceId: WORKSPACE_ID,
+      convexSiteUrl: CONVEX_SITE_URL,
+      meta,
+      isEnabled: () => true,
+      isEncryptedWorkspace: () => false,
+      getWorkspaceRole: () => 'owner',
+      getBearerCredential: () => 'user-jwt',
+      fetchImpl: server.fetchImpl,
+      now: () => BASE_TIME,
+      random: () => 0,
+      sleep: async () => {},
+    }).runOnce();
+
+    expect(result.status).toBe('completed');
+    expect(result.cleanedSessions).toBe(1);
+    expect(server.streams.has('s:zzz-deleted')).toBe(false);
   });
 
   it('real LoroRepo/FlockMeta ignores gc records and never resurrects deleted sessions', async () => {
