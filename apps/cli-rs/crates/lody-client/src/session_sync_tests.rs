@@ -1,6 +1,8 @@
 use super::*;
 use crate::rooms::DEFAULT_REMOTE_ID;
+use crate::session_sync_recovery::{RoostWindowMergeOutcome, merge_latest_roost_turns_into};
 use loro_repo_client::loro_repo_types::{RoomKey, RoomKind};
+use std::collections::BTreeSet;
 
 fn plaintext_stub_for(ws: &WorkspaceId) -> Arc<dyn ClientE2eeEngine> {
     let stub = crate::e2ee::PlaintextStubE2eeEngine::new();
