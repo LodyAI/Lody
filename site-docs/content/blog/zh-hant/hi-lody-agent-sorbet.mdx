@@ -1,0 +1,136 @@
+---
+title: Hi Lody Agent —— 生於共識，長出萬物
+date: 2026-12-24
+author: Lody Team
+authorLink: https://lody.ai
+description: 今天，Lody Agent 正式結束 Beta 進入全面可用（GA）階段；同時，我們以 MIT 協議開源它底層的持久化 Agent Harness —— Sorbet。
+tag: 公告
+sidebar: false
+aside: false
+---
+
+今天，**Lody Agent** 正式結束 Beta 進入全面可用（GA）階段；同時，我們以 **MIT 協議**開源它底層的持久化 Agent Harness —— **Sorbet**（[GitHub](https://github.com/LodyAI/Sorbet)）。
+
+過去半年，我們一直在想一個問題：**為什麼做十個 Agent 產品，就要寫出十套高度雷同的底層程式碼？**
+
+更本質的是，我們相信**未來的 Agent 絕不會只有「本機一個終端機視窗跑個單迴圈」這一種形態**。它會運行在筆電、遠端伺服器、雲端沙箱之間；它會是單兵作戰，也會是父子協作、團隊共享、甚至跨裝置接力的任意拓撲。
+
+但無論上層長出多少種形態，腳下都不該是一團一碰就碎、或者每次都要從頭重寫一遍的膠水程式碼。
+
+我們做 **Sorbet** 的答案很純粹：**生於共識，依然保持薄與克制，然後把真正需要謹慎工程化的基建沉澱成標準積木，讓萬物在共識之上自由生長。**
+
+------
+
+## 1. 不像 Pi 那樣薄到極致，但依然克制而薄
+
+在 Agent 底座這件事上，**Pi** 已經跑出了一條漂亮的行業共識：把模型接入、認證和串流互動收攏到足夠簡單、透明。
+
+**Sorbet 直接站在這個共識之上。** 我們沒有另起爐灶去造一個什麼都管、臃腫封閉的「大一統框架」——Sorbet 的核心依然是薄的、無 UI 綁定的 Headless 執行時期，只是在極簡之上，**謹慎地補上了真實工程繞不過去的那幾塊硬骨頭**：
+
+<SorbetHarnessLayerDiagram locale="zh-hant" />
+
+- **持久化與可恢復的運行邊界**：運行狀態、審批紀錄與會話歷史落入只追加的 Journal 與 Unit 儲存，不把生命綁死在一次記憶體程序裡；支援宿主意外退出恢復、跨裝置接管與中途插話糾偏；
+
+- **把重複踩坑的「隱形基建」直接做完並開源複用**：
+
+  - **Prompt Cache 保護**：在上下文投影層嚴格隔離固定前綴與動態狀態，哪怕運行中狀態變化也只下發增量差異，死死保住快取命中率；
+  - Sorbet 的 Named State 機制：既保住 Prompt Cache，又讓 Agent 能真正自我感知，歷史可以被摘要折疊，但 Agent 對自身與環境的即時感知將永遠在線。
+
+- **上下文生命週期**：長歷史成本智慧壓縮、快取到期自動壓縮、中斷恢復、裁剪邊界，不用再自己手寫脆弱的截斷腳本；
+
+- **權限與 OS 沙箱**：讀寫邊界、審批門禁與子程序樹回收開箱即得，不留失控的孤兒程序；
+
+- **原生可觀測性**：內建本機遙測紀錄（支援 OTLP 匯出）、唯讀 **Observatory** 面板、**Session Explorer** 與 `/doctor`，耗時、重試、Token 歸因和阻塞點一目了然。
+
+<SorbetPromptCacheDiagram locale="zh-hant" />
+
+你不需要為了用一個好用的 Prompt Cache 投影器或可觀測面板，去背負一整套重型框架——**在 Sorbet 裡，這些基建全是被乾淨解耦出來的獨立套件，拿來即用，別再重複寫重複程式碼。**
+
+------
+
+## 2. 支援任意拓撲：不把 Agent 鎖死在單機程序裡
+
+未來的 Agent 絕不會只有「本機一個終端機視窗跑個單迴圈」這一種形態。之所以今天絕大多數 Agent 還是被困在那個單迴圈裡，不是因為大家不想往外擴，而是因為傳統底座預設「一個 Agent = 一個記憶體程序 = 一次會話」。一旦你想跨機器、加子 Agent、或者多人同時接入，原本的迴圈就碎了——你只能再補一層脆弱的 RPC、佇列和狀態同步膠水。
+
+在 Sorbet，我們換了個做法，因為底座是自治的 Unit 與持久化通訊邊界，Sorbet 對上層的組織方式**不設預設形狀**：
+
+- 只有一個節點，它就是你本機編輯器裡那個乾淨的單會話助手；
+- 節點之間拉起父子關係，就是 Sub-agent 協作樹；接到共享頻道（`@sorbetai/team-channel`），就是團隊共用；
+- 可以是本機負責思考、直連遠端伺服器或雲端沙箱執行的跨機流水線；
+- 也可以直接接入 **Lody**，讓你在桌面端、行動端、網頁端與 CLI 之間隨時接管同一份工作流。
+
+<SorbetTopologyDiagram locale="zh-hant" />
+
+形態不再由底座限制，拓撲怎麼連，完全由你的場景決定。我們的底座負責讓 Agent 正常持續工作，完美契合你的任意場景。
+
+------
+
+## 3. 相容並蓄：不僅自己積木化，也接納 Pi 外掛生態
+
+要做真正的共識底座，我們不能一邊喊著開放，一邊把生態關在門外。
+
+在 Sorbet 裡，所有擴充透過同一套機制接入，包括我們自己的各種內建核心能力，也是作為普通積木長在這套 API 之上的，支援執行期更新與優雅排空。
+
+同時，我們沒有把外部生態拒之門外：**透過 `@sorbetai/plugin-pi`，你可以直接相容並使用現有的 Pi 外掛生態。** 我們把擴充能力映射到 Sorbet 統一的權限、上下文與帳本邊界裡，讓外部擴充能直接跑起來。
+
+<SorbetPluginBoundaryDiagram locale="zh-hant" />
+
+我們期望，我們能把現成的生態資產帶進你的 Agent，但是絕不讓任何外掛私自劫持我們的核心主迴圈。
+
+------
+
+## 4. 一套核心，三種拿走即用
+
+<SorbetThreeModesDiagram locale="zh-hant" />
+
+### ① 開箱即用：Lody Agent（現已 GA）
+
+如果你只想直接用起來，下載 **Lody**（支援 macOS / Windows / Linux / iOS / Android）。內建 Sorbet 官方引擎，同時透過 ACP 相容你已經在用的 Claude Code、Codex、OpenCode 等任意 Agent，在多端共享會話與排程機器。
+
+### ② 一行接入你的編輯器或宿主（ACP 協定）
+
+原生實作 Agent Client Protocol (ACP)，自帶輕量 Rust Connector 與共享背景服務。任何支援 ACP 的用戶端，一行指令直接拉起（需 Node.js 22.22+）：
+
+```bash
+npx @sorbetai/acp
+```
+
+### ③ 嵌進你自己的產品（Node.js SDK）
+
+引入 `@sorbetai/node-agent`，幾行程式碼直接擁有整套已驗證的生產級基建：
+
+```ts
+import { createNodeAgent } from '@sorbetai/node-agent';
+
+const agent = await createNodeAgent();
+try {
+  const session = await agent.createSession({
+    providerId: 'anthropic',
+    modelId: 'claude-sonnet-4-5',
+    workspace: { root: process.cwd() },
+  });
+
+  const run = await session.start({
+    prompt: '檢查目前儲存庫架構邊界並修復未通過的測試。',
+    executionPolicy: { sandbox: 'workspace-write' },
+  });
+
+  const result = await run.result();
+  console.log('Run outcome:', result.kind);
+} finally {
+  await agent.close();
+}
+```
+
+------
+
+## 寫在最後
+
+上層的 **Lody Agent** 今日正式 GA；底層的 **Sorbet** 也同步發布 `0.1.0`（MIT 協議開源），也是每天驅動我們自己幹活的主力底座。
+
+我們希望它像它的名字一樣，成為一塊真正屬於社群的「公共基建」——**生於共識，長於共識；剩下的舞台，留給在共識之上磅礴生長的每一種 Agent。**
+
+- **Sorbet 開源倉庫與 ADR 設計文件**：[`https://github.com/LodyAI/Sorbet`](https://github.com/LodyAI/Sorbet)
+- **Lody 產品官網與下載**：[`https://lody.ai`](https://lody.ai/zh-hant/)
+
+歡迎來翻原始碼、提 Issue，或者直接把 Sorbet 的某幾塊積木拆走，塞進你的下一個 Agent 裡。

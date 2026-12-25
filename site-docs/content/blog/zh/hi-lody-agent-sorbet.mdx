@@ -1,0 +1,136 @@
+---
+title: Hi, Lody Agent. 生于共识，长出万物
+date: 2026-12-24
+author: Lody 团队
+authorLink: https://lody.ai
+description: 今天，Lody Agent 正式结束 Beta 进入全面可用（GA）阶段；同时，我们以 MIT 协议开源它底层的持久化 Agent Harness —— Sorbet。
+tag: 公告
+sidebar: false
+aside: false
+---
+
+今天，**Lody Agent** 正式结束 Beta 进入全面可用（GA）阶段；同时，我们以 **MIT 协议**开源它底层的持久化 Agent Harness —— **Sorbet**（[GitHub](https://github.com/LodyAI/Sorbet)）。
+
+过去半年，我们一直在想一个问题：**为什么做十个 Agent 产品，就要写出十套高度雷同的底层代码？**
+
+更本质的是，我们相信**未来的 Agent 绝不会只有“本机一个终端窗口跑个单循环”这一种形态**。它会运行在笔记本、远端服务器、云端沙箱之间；它会是单兵作战，也会是父子协作、团队共享、甚至跨设备接力的任意拓扑。
+
+但无论上层长出多少种形态，脚下都不该是一团一碰就碎、或者每次都要从头重写一遍的胶水代码。
+
+我们做 **Sorbet** 的答案很纯粹：**生于共识，依然保持薄与克制，然后把真正需要谨慎工程化的基建沉淀成标准积木，让万物在共识之上自由生长。**
+
+------
+
+## 1. 不像 Pi 那样薄到极致，但依然克制而薄
+
+在 Agent 底座这件事上，**Pi** 已经跑出了一条漂亮的行业共识：把模型接入、认证和流式交互收拢到足够简单、透明。
+
+**Sorbet 直接站在这个共识之上。** 我们没有另起炉灶去造一个什么都管、臃肿封闭的“大一统框架”——Sorbet 的内核依然是薄的、无 UI 绑定的 Headless 运行时，只是在极简之上，**谨慎地补上了真实工程绕不过去的那几块硬骨头**：
+
+<SorbetHarnessLayerDiagram locale="zh" />
+
+- **持久化与可恢复的运行边界**：运行状态、审批记录与会话历史落入只追加的 Journal 与 Unit 存储，不把生命绑死在一次内存进程里；宿主意外退出、切设备接管、半途插话纠偏
+
+- **把重复踩坑的“隐形基建”直接做完并开源复用**：
+
+  - **Prompt Cache 保护**：在上下文投影层严格隔离固定前缀与动态状态，哪怕运行中状态变化也只下发增量差异，死死保住缓存命中率；
+  - Sorbet 的 Named State 机制：既保住 Prompt Cache，又让 Agent 能真正自我感知，历史可以被摘要折叠，但 Agent 对自身与环境的实时感知将永远在线。
+
+- **上下文生命周期**：长历史成本智能压缩、缓存到期自动压缩、中断恢复、裁剪边界，不用再自己搓脆弱的截断脚本；
+
+- **权限与 OS 沙箱**：读写边界、审批门禁与子进程树回收开箱即得，不留失控的孤儿进程；
+
+- **原生可观测性**：内置本地遥测记录（支持 OTLP 导出）、只读 **Observatory** 面板、**Session Explorer** 与 `/doctor`，耗时、重试、Token 归因和阻塞点一目了然。
+
+<SorbetPromptCacheDiagram locale="zh" />
+
+你不需要为了用一个好用的 Prompt Cache 投影器或可观测面板，去背负一整套重型框架——**在 Sorbet 里，这些基建全是被干净解耦出来的独立包，拿来即用，别再重复写重复代码。**
+
+------
+
+## 2. 支持任意拓扑：不把 Agent 锁死在单机进程里
+
+未来的 Agent 绝不会只有“本机一个终端窗口跑个单循环”这一种形态。之所以今天绝大多数 Agent 还是被困在那个单循环里，不是因为大家不想往外扩，而是因为传统底座默认“一个 Agent = 一个内存进程 = 一次会话”。一旦你想跨机器、加子 Agent、或者多人同时接入，原本的循环就碎了——你只能再补一层脆弱的 RPC、队列和状态同步胶水。
+
+在 Sorbet，我们换了个做法，因为底座是自治的 Unit 与持久化通信边界，Sorbet 对上层的组织方式**不设预设形状**：
+
+- 只有一个节点，它就是你本地编辑器里那个干净的单会话助手；
+- 节点之间拉起父子关系，就是 Sub-agent 协作树；接到共享频道（`@sorbetai/team-channel`），就是团队共用；
+- 可以是本地负责思考、直连远端服务器或云端沙箱执行的跨机流水线；
+- 也可以直接接入 **Lody**，让你在桌面端、移动端、网页端与 CLI 之间随时接管同一份工作流。
+
+<SorbetTopologyDiagram locale="zh" />
+
+形态不再由底座限制，拓扑怎么连，完全由你的场景决定。我们的底座负责让 Agent 正常持续工作，完美契合你的任意场景。
+
+------
+
+## 3. 兼容并蓄：不仅自己积木化，也接纳 Pi 插件生态
+
+要做真正的共识底座，我们不能一边喊着开放，一边把生态关在门外。
+
+在 Sorbet 里，所有扩展通过同一套机制接入，包括我们自己的各种内置核心能力，也是作为普通积木长在这套 API 之上的，支持运行时更新与优雅排空。
+
+同时，我们没有把外部生态拒之门外：**通过 `@sorbetai/plugin-pi`，你可以直接兼容并使用现有的 Pi 插件生态。** 我们把扩展能力映射到 Sorbet 统一的权限、上下文与账本边界里，让外部扩展能直接跑起来。
+
+<SorbetPluginBoundaryDiagram locale="zh" />
+
+我们期望，我们能把现成的生态资产带进你的 Agent，但是绝不让任何插件私自劫持我们的核心主循环
+
+------
+
+## 4. 一套内核，三种拿走即用
+
+<SorbetThreeModesDiagram locale="zh" />
+
+### ① 开箱即用：Lody Agent（现已 GA）
+
+如果你只想直接用起来，下载 **Lody**（支持 macOS / Windows / Linux / iOS / Android）。内置 Sorbet 官方引擎，同时通过 ACP 兼容你已经在用的 Claude Code、Codex、OpenCode 等任意 Agent，在多端共享会话与调度机器。
+
+### ② 一行接入你的编辑器或宿主（ACP 协议）
+
+原生实现 Agent Client Protocol (ACP)，自带轻量 Rust Connector 与共享后台服务。任何支持 ACP 的客户端，一行命令直接拉起（需 Node.js 22.22+）：
+
+```bash
+npx @sorbetai/acp
+```
+
+### ③ 嵌进你自己的产品（Node.js SDK）
+
+引入 `@sorbetai/node-agent`，几行代码直接拥有整套已验证的生产级基建
+
+```ts
+import { createNodeAgent } from '@sorbetai/node-agent';
+
+const agent = await createNodeAgent();
+try {
+  const session = await agent.createSession({
+    providerId: 'anthropic',
+    modelId: 'claude-sonnet-4-5',
+    workspace: { root: process.cwd() },
+  });
+
+  const run = await session.start({
+    prompt: '检查当前仓库架构边界并修复未通过的测试。',
+    executionPolicy: { sandbox: 'workspace-write' },
+  });
+
+  const result = await run.result();
+  console.log('Run outcome:', result.kind);
+} finally {
+  await agent.close();
+}
+```
+
+------
+
+## 写在最后
+
+上层的 **Lody Agent** 今日正式 GA；底层的 **Sorbet** 也同步发布 `0.1.0`（MIT 协议开源），也是每天驱动我们自己干活的主力底座。
+
+我们希望它像它的名字一样，成为一块真正属于社区的“公共基建”——**生于共识，长于共识；剩下的舞台，留给在共识之上磅礴生长的每一种 Agent。**
+
+- **Sorbet 开源仓库与 ADR 设计文档**：[`https://github.com/LodyAI/Sorbet`](https://github.com/LodyAI/Sorbet)
+- **Lody 产品官网与下载**：[`https://lody.ai`](https://lody.ai/zh/)
+
+欢迎来翻源码、提 Issue，或者直接把 Sorbet 的某几块积木拆走，塞进你的下一个 Agent 里。

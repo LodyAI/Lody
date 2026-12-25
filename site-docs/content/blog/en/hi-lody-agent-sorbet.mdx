@@ -1,0 +1,136 @@
+---
+title: 'Hi Lody Agent — Born from Consensus, Built for Everything'
+date: 2026-12-24
+author: Lody Team
+authorLink: https://lody.ai
+description: Today, Lody Agent leaves Beta and enters General Availability (GA); at the same time, we are open-sourcing its persistent agent harness, Sorbet, under the MIT license.
+tag: Announcement
+sidebar: false
+aside: false
+---
+
+Today, **Lody Agent** officially leaves Beta and enters General Availability (GA); at the same time, we are open-sourcing its underlying persistent Agent Harness — **Sorbet** ([GitHub](https://github.com/LodyAI/Sorbet)) — under the **MIT license**.
+
+Over the past six months, one question kept coming back to us: **why should building ten agent products mean writing ten nearly identical stacks of plumbing code?**
+
+More fundamentally, we believe **the future of agents will never be just "a single loop running inside one local terminal window."** Agents will span laptops, remote servers, and cloud sandboxes; they will work solo, in parent–child sub-agent trees, in shared team channels, and across arbitrary cross-device handoff topologies.
+
+No matter how many shapes emerge on top, the foundation underneath shouldn't be brittle glue code that cracks on contact or gets rewritten from scratch every single time.
+
+Our answer with **Sorbet** is simple: **born from consensus, kept thin and restrained, distilling the infrastructure that genuinely demands careful engineering into standard building blocks — so everything else can grow freely on top.**
+
+------
+
+## 1. Not as Paper-Thin as Pi, Yet Still Thin and Restrained
+
+On the agent runtime layer, **Pi** has already established a strong industry consensus: keeping model access, authentication, and streaming interactions simple and transparent.
+
+**Sorbet stands directly on top of that consensus.** Instead of starting over to build a bloated, closed "do-everything framework," Sorbet's core remains a thin, UI-agnostic headless runtime — carefully adding only the hard engineering pieces real production workloads cannot avoid:
+
+<SorbetHarnessLayerDiagram locale="en" />
+
+- **Persistent, recoverable execution boundaries**: runtime state, approval records, and session history live in an append-only Journal and Unit store rather than being tied to a single in-memory process — surviving unexpected host exits, cross-device handoffs, and mid-run steering.
+
+- **Shipping and open-sourcing the "invisible infrastructure" everyone keeps rediscovering**:
+
+  - **Prompt Cache protection**: strictly separating the immutable prefix from dynamic state in the context projection layer so runtime state changes only emit incremental deltas, locking in cache hit rates;
+  - Sorbet's Named State mechanism: preserving Prompt Cache while keeping the agent genuinely self-aware — history can be summarized and folded, while real-time awareness of itself and its environment stays permanently online.
+
+- **Context lifecycle**: cost-aware compaction for long histories, automatic compaction on cache expiry, interruption recovery, and trimming boundaries, without hand-rolling fragile truncation scripts;
+
+- **Permissions and OS sandbox**: read/write boundaries, approval gates, and child process tree cleanup out of the box, leaving no runaway orphan processes behind;
+
+- **Native observability**: built-in local telemetry (with OTLP export), a read-only **Observatory** dashboard, **Session Explorer**, and `/doctor`, making latency, retries, token attribution, and bottlenecks clear at a glance.
+
+<SorbetPromptCacheDiagram locale="en" />
+
+You shouldn't have to adopt a heavyweight framework just to get a solid Prompt Cache projector or observability panel — **in Sorbet, each of these capabilities is cleanly decoupled as a standalone package you can pick up directly, instead of rebuilding the same plumbing again.**
+
+------
+
+## 2. Arbitrary Topologies: Never Locking Agents into a Single Local Process
+
+The future of agents will never be just "a single loop running inside one local terminal window." Most agents today remain trapped in that single loop not because builders don't want to expand outward, but because traditional foundations assume "one agent = one in-memory process = one session." The moment you want to span machines, spawn sub-agents, or let multiple people join simultaneously, the original loop shatters — forcing you to patch on another fragile layer of RPC, queues, and state-sync glue.
+
+With Sorbet, we took a different approach. Because the foundation is built on autonomous Units and persistent communication boundaries, Sorbet **imposes no fixed shape** on how you organize agents on top:
+
+- With a single node, it is that clean single-session assistant inside your local editor;
+- Connect nodes in parent–child relationships and you get a sub-agent collaboration tree; hook them into a shared channel (`@sorbetai/team-channel`) and the whole team works together;
+- It can be a cross-machine pipeline that reasons locally and executes directly on a remote server or cloud sandbox;
+- Or it can plug straight into **Lody**, letting you take over the same live workflow seamlessly across desktop, mobile, web, and CLI.
+
+<SorbetTopologyDiagram locale="en" />
+
+Shape is no longer constrained by the foundation — how your topology connects is completely up to your scenario. Our foundation keeps the agent running reliably, fitting whatever setup you need.
+
+------
+
+## 3. Open and Composable: Modular Internally, Welcoming the Pi Plugin Ecosystem
+
+To be a real consensus foundation, we cannot preach openness while locking existing ecosystems outside the door.
+
+In Sorbet, every extension connects through the same mechanism — including our own built-in core capabilities, which grow on top of this exact API as ordinary building blocks with live updates and graceful draining.
+
+At the same time, we didn't close the door on existing ecosystems: **with `@sorbetai/plugin-pi`, you can directly run and reuse the Pi plugin ecosystem.** We map external extension capabilities onto Sorbet's unified permission, context, and ledger boundaries so existing plugins work right away.
+
+<SorbetPluginBoundaryDiagram locale="en" />
+
+Our goal is to bring ready-made ecosystem assets into your agent while never letting any plugin secretly hijack the core main loop.
+
+------
+
+## 4. One Kernel, Three Ways to Adopt Today
+
+<SorbetThreeModesDiagram locale="en" />
+
+### ① Out of the Box: Lody Agent (Now GA)
+
+If you just want to start using it right away, download **Lody** (available on macOS / Windows / Linux / iOS / Android). It ships with the official Sorbet engine built in, while also working via ACP with Claude Code, Codex, OpenCode, and other agents you already use — sharing sessions and orchestrating machines across every device.
+
+### ② One-Line Editor or Host Integration (ACP Protocol)
+
+Native Agent Client Protocol (ACP) implementation with a lightweight Rust Connector and shared background service. Any ACP-compatible client can launch it with a single command (requires Node.js 22.22+):
+
+```bash
+npx @sorbetai/acp
+```
+
+### ③ Embed in Your Own Product (Node.js SDK)
+
+Install `@sorbetai/node-agent` and get the full battle-tested production infrastructure in a few lines of code:
+
+```ts
+import { createNodeAgent } from '@sorbetai/node-agent';
+
+const agent = await createNodeAgent();
+try {
+  const session = await agent.createSession({
+    providerId: 'anthropic',
+    modelId: 'claude-sonnet-4-5',
+    workspace: { root: process.cwd() },
+  });
+
+  const run = await session.start({
+    prompt: 'Check the repository architecture boundaries and fix failing tests.',
+    executionPolicy: { sandbox: 'workspace-write' },
+  });
+
+  const result = await run.result();
+  console.log('Run outcome:', result.kind);
+} finally {
+  await agent.close();
+}
+```
+
+------
+
+## Closing Thoughts
+
+Up top, **Lody Agent** is GA today; underneath, **Sorbet** launches alongside it at `0.1.0` (open-sourced under MIT) — already the primary engine powering our own daily work.
+
+We hope it becomes true public infrastructure for the community — **born from consensus, growing with consensus; leaving the rest of the stage for every kind of agent to flourish on top.**
+
+- **Sorbet open-source repository & ADR design docs**: [`https://github.com/LodyAI/Sorbet`](https://github.com/LodyAI/Sorbet)
+- **Lody website & downloads**: [`https://lody.ai`](https://lody.ai/)
+
+Come read the source, open an issue, or pull out whichever Sorbet blocks you need and drop them into your next agent.

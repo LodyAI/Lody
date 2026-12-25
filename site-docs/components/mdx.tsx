@@ -76,5 +76,6 @@ export const useMDXComponents = getMDXComponents;
 
 declare global {
   type MDXProvidedComponents = ReturnType<typeof getMDXComponents> &
-    typeof import('./docs-previews');
+    typeof import('./docs-previews') &
+    typeof import('./blog-diagrams');
 }

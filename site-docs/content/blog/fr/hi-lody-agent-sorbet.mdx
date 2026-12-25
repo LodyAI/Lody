@@ -1,0 +1,136 @@
+---
+title: 'Hi Lody Agent — Né du consensus, ouvert à toutes les formes'
+date: 2026-12-24
+author: Lody Team
+authorLink: https://lody.ai
+description: Aujourd’hui, Lody Agent quitte la bêta pour passer en disponibilité générale (GA) ; en parallèle, nous publions en open source sous licence MIT son harness persistant, Sorbet.
+tag: Annonce
+sidebar: false
+aside: false
+---
+
+Aujourd’hui, **Lody Agent** quitte officiellement la bêta pour passer en disponibilité générale (**GA**) ; en parallèle, nous publions en open source sous licence **MIT** son harness d’agent persistant — **Sorbet** ([GitHub](https://github.com/LodyAI/Sorbet)).
+
+Depuis six mois, une question nous revient sans cesse : **pourquoi faut-il réécrire dix fois presque le même socle technique pour créer dix produits d’agents ?**
+
+Plus fondamentalement, nous sommes convaincus que **l’agent de demain ne se réduira jamais à « une boucle locale dans une fenêtre de terminal »**. Il circulera entre ordinateurs portables, serveurs distants et sandboxes cloud ; il opérera en solo, en arbre parent-enfant, dans des canaux d’équipe partagés ou en relais multi-appareils.
+
+Quelle que soit la forme qui pousse au-dessus, le socle ne devrait jamais être un assemblage fragile de colle logicielle qu’on réécrit à chaque projet.
+
+Notre réponse avec **Sorbet** est simple : **naître du consensus, rester fin et mesuré, et condenser l’ingénierie indispensable en briques standard pour que tout puisse pousser librement dessus.**
+
+------
+
+## 1. Moins minimaliste à l’extrême que Pi, mais toujours fin et mesuré
+
+Sur le socle des agents, **Pi** a déjà établi un remarquable consensus : garder l’accès aux modèles, l’authentification et le streaming simples et transparents.
+
+**Sorbet s’appuie directement sur ce consensus.** Plutôt que de bâtir un framework monolithique et fermé qui prétend tout gérer, le noyau de Sorbet reste un runtime headless fin et sans couplage UI, complété avec retenue par les pièces critiques que la production ne peut éviter :
+
+<SorbetHarnessLayerDiagram locale="fr" />
+
+- **Frontières d’exécution persistantes et reprenables** : état d’exécution, approbations et historique reposent dans un Journal en ajout seul et un stockage Unit, sans lier la vie de l’agent à un processus en mémoire ; reprise après arrêt brutal, bascule d’appareil et réorientation en cours d’exécution.
+
+- **L’infrastructure invisible déjà traitée et réutilisable en open source** :
+
+  - **Protection du Prompt Cache** : la couche de projection isole strictement le préfixe fixe de l’état dynamique ; seuls les deltas incrémentaux sont émis afin de préserver le taux de succès du cache.
+  - Mécanisme Named State de Sorbet : préserver le Prompt Cache tout en gardant l’agent réellement conscient de lui-même — l’historique peut être résumé et replié, mais la perception temps réel de soi et de l’environnement reste toujours en ligne.
+
+- **Cycle de vie du contexte** : compactage intelligent selon le coût, compactage automatique à l’expiration du cache, reprise sur interruption et frontières de découpe sans scripts fragiles.
+
+- **Permissions et sandbox OS** : frontières lecture/écriture, portes d’approbation et nettoyage complet de l’arbre de sous-processus, sans processus orphelins.
+
+- **Observabilité native** : télémétrie locale intégrée (export OTLP), panneau **Observatory** en lecture seule, **Session Explorer** et `/doctor` pour lire latences, tentatives, attribution des tokens et blocages en un coup d’œil.
+
+<SorbetPromptCacheDiagram locale="fr" />
+
+Inutile d’embarquer un framework lourd juste pour un bon projecteur de Prompt Cache ou un tableau d’observabilité : **dans Sorbet, toutes ces briques sont proprement découplées en paquets autonomes prêts à l’emploi.**
+
+------
+
+## 2. Toutes les topologies : ne plus enfermer l’agent dans un processus local
+
+L’agent de demain ne se réduira jamais à « une boucle locale dans une fenêtre de terminal ». Si la grande majorité des agents restent aujourd’hui coincés dans cette boucle unique, ce n’est pas par manque d’envie d’aller plus loin, mais parce que les socles traditionnels supposent « un agent = un processus en mémoire = une session ». Dès que vous voulez traverser des machines, ajouter des sous-agents ou connecter plusieurs personnes en parallèle, la boucle initiale se brise et il faut bricoler une couche fragile de RPC, de files et de synchronisation d’état.
+
+Avec Sorbet, nous avons changé d’approche : grâce aux Units autonomes et aux frontières de communication persistantes, Sorbet **n’impose aucune forme prédéfinie** :
+
+- Avec un seul nœud, c’est cet assistant mono-session épuré dans votre éditeur local ;
+- Reliez des nœuds en parent-enfant pour former un arbre de sous-agents ; branchez-les sur un canal partagé (`@sorbetai/team-channel`) pour collaborer en équipe ;
+- Un pipeline distribué qui réfléchit en local et exécute sur un serveur distant ou une sandbox cloud ;
+- Ou un branchement direct sur **Lody** pour reprendre le même flux de travail sur desktop, mobile, web et CLI.
+
+<SorbetTopologyDiagram locale="fr" />
+
+La forme n’est plus contrainte par le socle : la topologie dépend entièrement de votre scénario. Notre socle garantit la continuité d’exécution de l’agent dans chaque cas.
+
+------
+
+## 3. Ouvert et composable : modulaire en interne et compatible avec l’écosystème Pi
+
+On ne peut pas revendiquer l’ouverture tout en fermant la porte à l’écosystème existant.
+
+Dans Sorbet, toutes les extensions passent par le même mécanisme — y compris nos propres capacités intégrées — avec mises à jour à chaud et vidage gracieux.
+
+Et nous n’avons pas exclu l’existant : **avec `@sorbetai/plugin-pi`, vous pouvez utiliser directement l’écosystème de plugins Pi.** Leurs capacités sont projetées dans les frontières unifiées de permissions, contexte et journal de Sorbet.
+
+<SorbetPluginBoundaryDiagram locale="fr" />
+
+Nous voulons apporter les richesses de l’écosystème dans votre agent, sans jamais laisser aucun plugin détourner la boucle cœur.
+
+------
+
+## 4. Un noyau, trois façons de l’adopter dès aujourd’hui
+
+<SorbetThreeModesDiagram locale="fr" />
+
+### ① Prêt à l’emploi : Lody Agent (désormais GA)
+
+Téléchargez **Lody** (macOS / Windows / Linux / iOS / Android). Le moteur officiel Sorbet est intégré, tout en restant compatible via ACP avec Claude Code, Codex, OpenCode et vos autres agents pour partager sessions et machines sur tous vos appareils.
+
+### ② Une ligne pour votre éditeur ou hôte (protocole ACP)
+
+Implémentation native de l’Agent Client Protocol (ACP) avec connecteur Rust léger et service partagé en arrière-plan. Tout client ACP le lance en une commande (Node.js 22.22+ requis) :
+
+```bash
+npx @sorbetai/acp
+```
+
+### ③ Intégré dans votre propre produit (SDK Node.js)
+
+Ajoutez `@sorbetai/node-agent` et profitez en quelques lignes de toute l’infrastructure éprouvée en production :
+
+```ts
+import { createNodeAgent } from '@sorbetai/node-agent';
+
+const agent = await createNodeAgent();
+try {
+  const session = await agent.createSession({
+    providerId: 'anthropic',
+    modelId: 'claude-sonnet-4-5',
+    workspace: { root: process.cwd() },
+  });
+
+  const run = await session.start({
+    prompt: 'Vérifie les frontières d’architecture du dépôt et corrige les tests en échec.',
+    executionPolicy: { sandbox: 'workspace-write' },
+  });
+
+  const result = await run.result();
+  console.log('Run outcome:', result.kind);
+} finally {
+  await agent.close();
+}
+```
+
+------
+
+## En conclusion
+
+En surface, **Lody Agent** passe en GA aujourd’hui ; dessous, **Sorbet** sort en parallèle en `0.1.0` (open source MIT) — déjà le socle principal qui fait tourner notre travail chaque jour.
+
+Nous souhaitons en faire une véritable infrastructure publique pour la communauté — **née du consensus, grandissant avec lui, laissant tout l’espace aux agents qui s’épanouiront dessus.**
+
+- **Dépôt open source Sorbet & documents ADR** : [`https://github.com/LodyAI/Sorbet`](https://github.com/LodyAI/Sorbet)
+- **Site officiel et téléchargements Lody** : [`https://lody.ai`](https://lody.ai/fr/)
+
+Parcourez le code, ouvrez une Issue, ou prenez simplement quelques briques de Sorbet pour votre prochain agent.
