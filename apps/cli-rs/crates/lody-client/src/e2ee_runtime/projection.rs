@@ -13,9 +13,8 @@ use crate::util::{
     require_str,
 };
 use lody_core::{
-    RPC_SECRET_AGENT_CONFIG_MAX_SEALED_CHARS, RPC_SECRET_PUBLIC_KEY_V2_TYPE, RpcSecretPublicKeyV2,
-    RpcSecretRecipientV2, agent_config_exchange_context, encrypt_rpc_secret_v2,
-    encrypt_rpc_secret_v2_with_max_chars,
+    RPC_SECRET_PUBLIC_KEY_V2_TYPE, RpcSecretPublicKeyV2, RpcSecretRecipientV2,
+    agent_config_exchange_context, encrypt_rpc_secret_v2,
 };
 use lody_mobile_projection::{E2eeStateEvent, E2eeWorkspaceStateKind};
 use lody_ports::{
@@ -1514,12 +1513,7 @@ impl LoroE2eeRuntimeEngine {
             serde_json::to_string(operation)
                 .map_err(|e| PortError::new(PortErrorKind::Internal, e.to_string()))?,
         );
-        let op_envelope = encrypt_rpc_secret_v2_with_max_chars(
-            &op_key,
-            &op_json,
-            &op_context,
-            RPC_SECRET_AGENT_CONFIG_MAX_SEALED_CHARS,
-        )?;
+        let op_envelope = encrypt_rpc_secret_v2(&op_key, &op_json, &op_context)?;
 
         let mut recipient = RpcSecretRecipientV2::generate()?;
         let res = remote_rpc
@@ -1578,11 +1572,7 @@ impl LoroE2eeRuntimeEngine {
             &prepare_reply.responder_device_id,
             &exchange_id,
         )?;
-        let opened = recipient.decrypt_with_max_chars(
-            &outcome_env,
-            &out_context,
-            RPC_SECRET_AGENT_CONFIG_MAX_SEALED_CHARS,
-        );
+        let opened = recipient.decrypt(&outcome_env, &out_context);
         recipient.dispose();
         let outcome_str = opened?;
         let outcome: Value = serde_json::from_str(&outcome_str).map_err(|e| {

@@ -84,7 +84,6 @@ export const historyPage = z.object({
   nextCursor: z.string().min(1).max(4096).nullable(),
 });
 /** Bytes of whole history one in-memory replay buffers; resumable paging is LedgerFeed's. */
-const MAX_BUFFERED_HISTORY_BYTES = 32 * 1024 * 1024;
 /** Pairing request bytes the relay accepts: 131,072 hex characters. */
 export const PAIRING_REQUEST_MAX_BYTES = 65536;
 const join = z.object({
@@ -504,8 +503,7 @@ export function makePersonalCloudNetwork(
     const pages: z.infer<typeof historyPage>[] = [];
     let cursor: string | undefined;
     let fixed: z.infer<typeof checkpoint> | undefined;
-    let count = 0,
-      size = 0;
+    let count = 0;
     while (true) {
       const page = yield* history({
         ...(credential ? { credential } : {}),
@@ -519,8 +517,7 @@ export function makePersonalCloudNetwork(
       )
         return yield* failure();
       count += page.recordsHex.length;
-      size += page.recordsHex.reduce((n, r) => n + r.length / 2, 0);
-      if (count > fixed.length || size > MAX_BUFFERED_HISTORY_BYTES) return yield* failure();
+      if (count > fixed.length) return yield* failure();
       pages.push(page);
       if (page.nextCursor === null) {
         if (count !== fixed.length) return yield* failure();
@@ -795,7 +792,6 @@ export function makePersonalCloudNetwork(
             const records: Uint8Array[] = [];
             let cursor: string | undefined;
             let fixed: z.infer<typeof checkpoint> | undefined;
-            let size = 0;
             let pageIndex = 0;
             while (true) {
               const hint =
@@ -820,11 +816,7 @@ export function makePersonalCloudNetwork(
               fixed ??= page.checkpoint;
               if (!isMatchingSuffixPage(page, base.length + records.length, fixed))
                 return yield* failure();
-              for (const record of page.recordsHex) {
-                size += record.length / 2;
-                if (size > MAX_BUFFERED_HISTORY_BYTES) return yield* failure();
-                records.push(raw(record));
-              }
+              for (const record of page.recordsHex) records.push(raw(record));
               if (base.length + records.length > fixed.length) return yield* failure();
               if (page.nextCursor === null) {
                 // The session's normal feed refresh consumes and verifies this page too.

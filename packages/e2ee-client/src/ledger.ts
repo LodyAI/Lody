@@ -130,7 +130,6 @@ export const personalLedgerControl = (input: {
       const MAX_PAGE_BYTES = 8 * 1024 * 1024;
       const advanceFeed = Effect.fnUntraced(function* (collectSuffix = false) {
         const suffix: Uint8Array[] = [];
-        let suffixBytes = 0;
         while (true) {
           const state = yield* feed.current(),
             page = yield* readAfter(state.offset);
@@ -164,12 +163,7 @@ export const personalLedgerControl = (input: {
           }
           const next = yield* acceptWithCompaction(page, { head, length });
           if (collectSuffix) {
-            for (const record of added) {
-              suffixBytes += record.length;
-              if (suffixBytes > 32 * 1024 * 1024)
-                return yield* new LedgerFeedError({ code: 'read-too-large' });
-              suffix.push(new Uint8Array(record));
-            }
+            for (const record of added) suffix.push(new Uint8Array(record));
           }
           if (page.upToDate) {
             return { next, suffix };

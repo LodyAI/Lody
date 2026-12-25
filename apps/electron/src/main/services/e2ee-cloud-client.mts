@@ -450,7 +450,6 @@ export const makeE2eeCloudClient = Effect.fnUntraced(function* (input: {
       anchorHex: string
       position: string
       records: Uint8Array[]
-      bytes: number
     }
   >()
   const inlineMailboxReads = new Map<string, string>()
@@ -1225,7 +1224,6 @@ export const makeE2eeCloudClient = Effect.fnUntraced(function* (input: {
                   let cursor: string | undefined
                   let fixed: E2eeWorkspaceHistoryPage['checkpoint'] | undefined
                   const records: Uint8Array[] = []
-                  let bytes = 0
                   let pageNumber = 0
                   while (true) {
                     const page =
@@ -1259,12 +1257,7 @@ export const makeE2eeCloudClient = Effect.fnUntraced(function* (input: {
                       page.checkpoint.headHash !== fixed.headHash
                     )
                       return yield* unavailable()
-                    for (const value of page.recordsHex) {
-                      const original = raw(value)
-                      bytes += original.length
-                      if (bytes > 33554432) return yield* unavailable()
-                      records.push(original)
-                    }
+                    for (const value of page.recordsHex) records.push(raw(value))
                     yield* feed.ingest(page)
                     if (page.nextCursor === null) {
                       observed = { head: fixed.headHash, length: fixed.length }
@@ -1289,9 +1282,7 @@ export const makeE2eeCloudClient = Effect.fnUntraced(function* (input: {
             const anchorHex = hex(anchor.toBytes())
             const cached = ledgerCaches.get(workspaceId)
             const records: Uint8Array[] = []
-            let cursor: string | undefined,
-              fixed: { length: number; headHash: string } | undefined,
-              bytes = 0
+            let cursor: string | undefined, fixed: { length: number; headHash: string } | undefined
             let pageNumber = 0
             while (true) {
               const page = yield* request(
@@ -1317,8 +1308,7 @@ export const makeE2eeCloudClient = Effect.fnUntraced(function* (input: {
                 page.startIndex === cached.records.length &&
                 page.checkpoint.length >= cached.records.length
               ) {
-                records.push(...cached.records)
-                bytes = cached.bytes
+                for (const record of cached.records) records.push(record)
               }
               fixed ??= page.checkpoint
               if (
@@ -1331,18 +1321,12 @@ export const makeE2eeCloudClient = Effect.fnUntraced(function* (input: {
                 ledgerCaches.delete(workspaceId)
                 return yield* unavailable()
               }
-              for (const record of page.recordsHex) {
-                const original = raw(record)
-                bytes += original.length
-                if (bytes > 33554432) return yield* unavailable()
-                records.push(original)
-              }
+              for (const record of page.recordsHex) records.push(raw(record))
               if (!page.nextCursor) {
                 ledgerCaches.set(workspaceId, {
                   anchorHex,
                   position: page.position,
-                  records: records.slice(),
-                  bytes
+                  records: records.slice()
                 })
                 return {
                   records,

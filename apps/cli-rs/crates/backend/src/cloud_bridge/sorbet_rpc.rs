@@ -3,7 +3,7 @@
 
 use super::{CloudCoordinator, WorkspaceCloudLink, WorkspaceId};
 use lody_core::e2ee::rpc_secret::{
-    RpcSecretPublicKeyV2, RpcSecretRecipientV2, encrypt_rpc_secret_v2_with_max_chars,
+    RpcSecretPublicKeyV2, RpcSecretRecipientV2, encrypt_rpc_secret_v2,
 };
 use parking_lot::Mutex;
 use serde_json::{Value, json};
@@ -12,7 +12,6 @@ use std::sync::Arc;
 use zeroize::Zeroizing;
 
 pub(super) const METHOD: &str = "machine/sorbet-control";
-const MAX_RESULT_CHARS: usize = 524_288 + 1_600;
 const MAX_PENDING: usize = 256;
 const PREPARE_TTL_MS: u64 = 60_000;
 
@@ -82,11 +81,10 @@ impl SorbetExchanges {
             .as_str()
             .filter(|method| method.starts_with("sorbet/"))?;
         let result = run(method, &operation["params"])?;
-        let sealed = encrypt_rpc_secret_v2_with_max_chars(
+        let sealed = encrypt_rpc_secret_v2(
             &reply_key,
             &json!({ "result": result }).to_string(),
             &context,
-            MAX_RESULT_CHARS,
         )
         .ok()?;
         Some(json!({
@@ -174,13 +172,7 @@ mod tests {
             serde_json::from_value(prepared["operationPublicKey"].clone()).expect("key");
         let answer = RpcSecretRecipientV2::generate().expect("recipient");
         let seal = |operation: Value| {
-            encrypt_rpc_secret_v2_with_max_chars(
-                &key,
-                &operation.to_string(),
-                &context,
-                MAX_RESULT_CHARS,
-            )
-            .expect("seal")
+            encrypt_rpc_secret_v2(&key, &operation.to_string(), &context).expect("seal")
         };
         let execute = json!({
             "action": "execute", "requestId": "r1", "runtimeNonce": "nonce-1",
@@ -198,9 +190,7 @@ mod tests {
             .expect("executed");
         assert!(!reply.to_string().contains("models"));
         let envelope = serde_json::from_value(reply["resultEnvelope"].clone()).expect("envelope");
-        let plain = answer
-            .decrypt_with_max_chars(&envelope, &context, MAX_RESULT_CHARS)
-            .expect("open");
+        let plain = answer.decrypt(&envelope, &context).expect("open");
         assert_eq!(
             serde_json::from_str::<Value>(&plain).expect("json"),
             json!({"result":{"type":"sorbet/models-list","models":[]}})

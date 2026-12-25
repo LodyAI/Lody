@@ -314,6 +314,21 @@ describe('personalLedgerControl submission recovery', () => {
     }
   });
 
+  it('captures a ledger longer than 256 pages and larger than 32 MiB', () => {
+    const recordsHex = Array.from({ length: 129 }, () => 'aa'.repeat(1024));
+    const pages = Array.from({ length: 257 }, (_, index) => ({
+      workspaceId: 'ws-1',
+      genesisHash: '11'.repeat(32),
+      checkpoint: { length: 257 * 129, headHash: '22'.repeat(32) },
+      startIndex: index * 129,
+      recordsHex,
+      position: `pos/${index}`,
+      nextCursor: index === 256 ? null : `cursor/${index}`,
+    }));
+    const captured = captureHistoryPages(pages);
+    expect(Result.isSuccess(captured) && captured.success.length).toBe(257);
+  });
+
   it('accepts 129-record pages in captureHistoryPages and personalLedgerControl refresh', async () => {
     const pageOf = (count: number) => [
       {

@@ -298,3 +298,9 @@ Not covered: unimplemented steps, open questions, and anything a Spec marks as a
 On 2026-12-25, the owner asked in the [source session](lody://session/1f509d43-e0be-4f73-ab67-058fc156d897) to remove the 16 MiB content plaintext limit instead of raising it: “我觉得不用限制，限制反而容易出问题，直接放开就好了” (no limit is needed; the limit itself causes problems, just open it up).
 
 The approved scope is §11's plaintext size sentence in [Formats](../../../../specs/e2ee/formats-v1.md) (English blob `715d328e`, Chinese blob `0fec1a57`) and the matching checks. Frame bytes are unchanged. Clients released before this change still reject content above 16 MiB. The rationale is in [content crypto](2026-10-11-e2ee-content-crypto.md).
+
+## Sealed RPC size limits removed
+
+On 2026-12-25, after an audit listed size limits that only made the app fail, the owner asked in the [source session](lody://session/1f509d43-e0be-4f73-ab67-058fc156d897) to remove them: “都直接去掉吧，看起来似乎都是没用的乱加的限制” (remove them all directly; they look like useless, arbitrary limits).
+
+The scope recorded here is §19.2's `sealed` length rule in [Formats](../../../../specs/e2ee/formats-v1.md) (English blob `9a2d5d7c`, Chinese blob `7bb277d0`) and the matching checks. The default maximum was sized for passwords and tokens but also carried encrypted Agent probe results, so a result above about 12 KB could not be returned. Envelope bytes are unchanged. Builds released before this change still reject envelopes above their own maximum.

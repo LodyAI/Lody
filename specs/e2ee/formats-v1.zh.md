@@ -1219,15 +1219,10 @@ PairingApprovalRowV2 = [
     "type": "rpc-secret-envelope-v2",
     "algorithm": "XWING-HPKE-CHACHA20POLY1305",
     "keyId": "<1..128 位 base64url>",
-    "sealed": "<对 UTF-8 秘密的 XWingSealedBox 之 base64url，上限见下>"
+    "sealed": "<对 UTF-8 秘密的 XWingSealedBox 之 base64url>"
   }
   ```
-- **`sealed` 长度上限**（以 `LodyAI/Lody#3795` 提交 `818b51849` 为准；v2 的 `sealed` 不再受共享 16,384 字符 base64url 校验器上限约束）：
-  - **默认上限（`packages/shared/src/rpc-secret.ts`）**：`1,579..17,984` 字符（`16,384 + 1,600`）。
-  - **自动化加密响应专用上限（`packages/shared/src/automations/control.ts`）**：最高 `67,136` 字符（`65,536 + 1,600`）。
-  - **Sorbet 控制结果（`packages/shared/src/local-machine-rpc.ts`）**：最高 `525,888`（`524,288 + 1,600`）。
-  - **Git 托管控制（`packages/shared/src/git-host.ts`）**：请求最高 `132,672`（`131,072 + 1,600`），结果最高 `4,195,904`（`4,194,304 + 1,600`）。
-  - **Agent 配置控制（`packages/shared/src/agent-config-control.ts`）**：最高 `8,388,608`（8 MiB，不另加开销）。
+- **`sealed` 长度**：至少 `1,579` 个 base64url 字符（空秘密），格式不设上限，完整帧的大小由传输层限制。2026-12-25 之前发布的版本仍会拒绝超过其自带上限的 `sealed`：默认 `17,984`，自动化响应 `67,136`，Sorbet 结果 `525,888`，Git 托管请求 / 结果 `132,672` / `4,195,904`，Agent 配置 `8,388,608`。
 - **HPKE `info`**：`lody-machine-rpc-secret/v2\0`（UTF-8）。
 - **AAD**（同时用于 HPKE 与载荷 AEAD）：UTF-8 `rpc-secret-envelope-v2\0<keyId>\0<context>`，绑定版本标签、`keyId` 与调用点的上下文字符串。
 - **协商与方向规则**（提案 §12）：
