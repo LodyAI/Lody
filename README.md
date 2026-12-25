@@ -95,7 +95,7 @@ Hit a 5-hour quota limit or want a second model to verify the fix? Hand the same
   <a href="https://lody.ai/blog/guides/switch-claude-code-codex-antigravity/">
     <picture>
       <source srcset="./site-docs/public/_docs-assets/readme-demos/switch-agents.webp" type="image/webp" />
-      <img src="./site-docs/public/_docs-assets/readme-demos/switch-agents.poster.jpg" alt="Switching mid-chat from Claude Code to Codex while keeping conversation context and uncommitted changes" width="800" height="513" />
+      <img src="./site-docs/public/_docs-assets/readme-demos/switch-agents.poster.jpg" alt="Switching mid-chat from Claude Code to Codex while keeping conversation context and uncommitted changes" width="800" />
     </picture>
   </a>
 </p>
@@ -108,7 +108,7 @@ Drag running sessions into [Today](https://lody.ai/docs/today-notes/) to watch l
   <a href="https://lody.ai/docs/today-notes/">
     <picture>
       <source srcset="./site-docs/public/_docs-assets/readme-demos/today-workflow.webp" type="image/webp" />
-      <img src="./site-docs/public/_docs-assets/readme-demos/today-workflow.poster.jpg" alt="Dragging active sessions into Today, converting outline items into agent tasks, and pinning Today beside the chat" width="800" height="565" />
+      <img src="./site-docs/public/_docs-assets/readme-demos/today-workflow.poster.jpg" alt="Dragging active sessions into Today, converting outline items into agent tasks, and pinning Today beside the chat" width="800" />
     </picture>
   </a>
 </p>
@@ -121,7 +121,7 @@ Track open GitHub PRs and GitLab MRs across repositories in one [Pull Requests](
   <a href="https://lody.ai/docs/automations/">
     <picture>
       <source srcset="./site-docs/public/_docs-assets/readme-demos/prs-delivery.webp" type="image/webp" />
-      <img src="./site-docs/public/_docs-assets/readme-demos/prs-delivery.poster.jpg" alt="Pull Requests view showing open GitHub PRs, failing checks, merge queue status, and Auto Delivery controls" width="800" height="513" />
+      <img src="./site-docs/public/_docs-assets/readme-demos/prs-delivery.poster.jpg" alt="Pull Requests view showing open GitHub PRs, failing checks, merge queue status, and Auto Delivery controls" width="800" />
     </picture>
   </a>
 </p>
@@ -134,7 +134,7 @@ Inspect syntax-highlighted branch and uncommitted diffs on any connected machine
   <a href="https://lody.ai/docs/diff-viewer/">
     <picture>
       <source srcset="./site-docs/public/_docs-assets/readme-demos/side-panel.webp" type="image/webp" />
-      <img src="./site-docs/public/_docs-assets/readme-demos/side-panel.poster.jpg" alt="Right-side workspace panel switching across syntax-highlighted diffs, remote file tree, and integrated terminal" width="800" height="513" />
+      <img src="./site-docs/public/_docs-assets/readme-demos/side-panel.poster.jpg" alt="Right-side workspace panel switching across syntax-highlighted diffs, remote file tree, and integrated terminal" width="800" />
     </picture>
   </a>
 </p>
@@ -148,7 +148,7 @@ Operate a remote **iOS Simulator or Android Emulator** next to the thread, or op
     <picture>
       <source media="(prefers-color-scheme: dark)" srcset="./site-docs/public/_docs-assets/readme-simulator-en.webp" />
       <source media="(prefers-color-scheme: light)" srcset="./site-docs/public/_docs-assets/readme-simulator-en-light.webp" />
-      <img src="./site-docs/public/_docs-assets/readme-simulator-en.webp" alt="Interactive iPhone 16 Pro simulator running beside a shared Lody agent session" width="800" height="512" />
+      <img src="./site-docs/public/_docs-assets/readme-simulator-en.webp" alt="Interactive iPhone 16 Pro simulator running beside a shared Lody agent session" width="800" />
     </picture>
   </a>
 </p>
@@ -162,7 +162,7 @@ Save machine, agent, model, permissions, and instructions as reusable [`@Role`](
     <picture>
       <source media="(prefers-color-scheme: dark)" srcset="./site-docs/public/landing/workflow/mcp-en.webp" />
       <source media="(prefers-color-scheme: light)" srcset="./site-docs/public/landing/workflow/mcp-en-light.webp" />
-      <img src="./site-docs/public/landing/workflow/mcp-en.webp" alt="Lody MCP integrations and agent orchestration controls" width="800" height="290" />
+      <img src="./site-docs/public/landing/workflow/mcp-en.webp" alt="Lody MCP integrations and agent orchestration controls" width="800" />
     </picture>
   </a>
 </p>
@@ -177,7 +177,7 @@ Drag conversations smoothly across custom sidebar groups, **Snooze (Later)** wor
   <a href="https://lody.ai/docs/session/">
     <picture>
       <source srcset="./site-docs/public/_docs-assets/readme-demos/sidebar-status.webp" type="image/webp" />
-      <img src="./site-docs/public/_docs-assets/readme-demos/sidebar-status.poster.jpg" alt="Dragging conversations across custom sidebar groups and using Settle and Snooze in Status view" width="420" height="480" />
+      <img src="./site-docs/public/_docs-assets/readme-demos/sidebar-status.poster.jpg" alt="Dragging conversations across custom sidebar groups and using Settle and Snooze in Status view" width="420" />
     </picture>
   </a>
 </p>
@@ -190,7 +190,7 @@ Drag conversations smoothly across custom sidebar groups, **Snooze (Later)** wor
   <a href="https://lody.ai/docs/team/">
     <picture>
       <source srcset="./site-docs/public/_docs-assets/readme-demos/fork-share.webp" type="image/webp" />
-      <img src="./site-docs/public/_docs-assets/readme-demos/fork-share.poster.jpg" alt="Opening the Fork menu to branch a turn into a new tab or Git worktree and sharing live session access" width="800" height="512" />
+      <img src="./site-docs/public/_docs-assets/readme-demos/fork-share.poster.jpg" alt="Opening the Fork menu to branch a turn into a new tab or Git worktree and sharing live session access" width="800" />
     </picture>
   </a>
 </p>
@@ -204,7 +204,7 @@ Agents render interactive [GenUI](https://lody.ai/docs/genui/) controls — slid
     <picture>
       <source media="(prefers-color-scheme: dark)" srcset="./site-docs/public/_docs-assets/readme-demos/genui-en.webp" type="image/webp" />
       <source media="(prefers-color-scheme: light)" srcset="./site-docs/public/_docs-assets/readme-demos/genui-en-light.webp" type="image/webp" />
-      <img src="./site-docs/public/_docs-assets/readme-demos/genui-en.poster.jpg" alt="Interactive GenUI cost slider rendered natively inside a Lody conversation" width="720" height="548" />
+      <img src="./site-docs/public/_docs-assets/readme-demos/genui-en.poster.jpg" alt="Interactive GenUI cost slider rendered natively inside a Lody conversation" width="720" />
     </picture>
   </a>
 </p>
@@ -218,7 +218,7 @@ Run recurring [Schedules](https://lody.ai/docs/scheduled-tasks/) across agents, 
     <picture>
       <source media="(prefers-color-scheme: dark)" srcset="./site-docs/public/_docs-assets/readme-schedules-dark.webp" />
       <source media="(prefers-color-scheme: light)" srcset="./site-docs/public/_docs-assets/readme-schedules-light.webp" />
-      <img src="./site-docs/public/_docs-assets/readme-schedules-dark.webp" alt="Lody Schedules running recurring tasks across Codex, Claude Code, and Devin CLI" width="800" height="513" />
+      <img src="./site-docs/public/_docs-assets/readme-schedules-dark.webp" alt="Lody Schedules running recurring tasks across Codex, Claude Code, and Devin CLI" width="800" />
     </picture>
   </a>
 </p>

@@ -95,7 +95,7 @@ npx skills add LodyAI/skills --skill lody-cli -g
   <a href="https://lody.ai/zh/blog/guides/switch-claude-code-codex-antigravity/">
     <picture>
       <source srcset="./site-docs/public/_docs-assets/readme-demos/switch-agents.webp" type="image/webp" />
-      <img src="./site-docs/public/_docs-assets/readme-demos/switch-agents.poster.jpg" alt="在同一个会话里从 Claude Code 切换到 Codex，保留上下文与未提交改动" width="800" height="513" />
+      <img src="./site-docs/public/_docs-assets/readme-demos/switch-agents.poster.jpg" alt="在同一个会话里从 Claude Code 切换到 Codex，保留上下文与未提交改动" width="800" />
     </picture>
   </a>
 </p>
@@ -108,7 +108,7 @@ npx skills add LodyAI/skills --skill lody-cli -g
   <a href="https://lody.ai/zh/docs/today-notes/">
     <picture>
       <source srcset="./site-docs/public/_docs-assets/readme-demos/today-workflow.webp" type="image/webp" />
-      <img src="./site-docs/public/_docs-assets/readme-demos/today-workflow.poster.jpg" alt="将会话拖入 Today 每日大纲、把大纲条目一键转为 Agent 任务并将 Today 置顶分栏" width="800" height="565" />
+      <img src="./site-docs/public/_docs-assets/readme-demos/today-workflow.poster.jpg" alt="将会话拖入 Today 每日大纲、把大纲条目一键转为 Agent 任务并将 Today 置顶分栏" width="800" />
     </picture>
   </a>
 </p>
@@ -121,7 +121,7 @@ npx skills add LodyAI/skills --skill lody-cli -g
   <a href="https://lody.ai/zh/docs/automations/">
     <picture>
       <source srcset="./site-docs/public/_docs-assets/readme-demos/prs-delivery.webp" type="image/webp" />
-      <img src="./site-docs/public/_docs-assets/readme-demos/prs-delivery.poster.jpg" alt="Pull Requests 视图聚合多仓库 GitHub PR、CI 状态、Merge Queue 与自动交付" width="800" height="513" />
+      <img src="./site-docs/public/_docs-assets/readme-demos/prs-delivery.poster.jpg" alt="Pull Requests 视图聚合多仓库 GitHub PR、CI 状态、Merge Queue 与自动交付" width="800" />
     </picture>
   </a>
 </p>
@@ -134,7 +134,7 @@ npx skills add LodyAI/skills --skill lody-cli -g
   <a href="https://lody.ai/zh/docs/diff-viewer/">
     <picture>
       <source srcset="./site-docs/public/_docs-assets/readme-demos/side-panel.webp" type="image/webp" />
-      <img src="./site-docs/public/_docs-assets/readme-demos/side-panel.poster.jpg" alt="右侧工作台无缝切换代码 Diff、远程文件树与内置终端" width="800" height="513" />
+      <img src="./site-docs/public/_docs-assets/readme-demos/side-panel.poster.jpg" alt="右侧工作台无缝切换代码 Diff、远程文件树与内置终端" width="800" />
     </picture>
   </a>
 </p>
@@ -148,7 +148,7 @@ npx skills add LodyAI/skills --skill lody-cli -g
     <picture>
       <source media="(prefers-color-scheme: dark)" srcset="./site-docs/public/landing/workflow/mobile-zh.webp" />
       <source media="(prefers-color-scheme: light)" srcset="./site-docs/public/landing/workflow/mobile-zh-light.webp" />
-      <img src="./site-docs/public/landing/workflow/mobile-zh.webp" alt="在 Lody 共享会话旁运行的交互式 iPhone 16 Pro 模拟器" width="800" height="512" />
+      <img src="./site-docs/public/landing/workflow/mobile-zh.webp" alt="在 Lody 共享会话旁运行的交互式 iPhone 16 Pro 模拟器" width="800" />
     </picture>
   </a>
 </p>
@@ -162,7 +162,7 @@ npx skills add LodyAI/skills --skill lody-cli -g
     <picture>
       <source media="(prefers-color-scheme: dark)" srcset="./site-docs/public/landing/workflow/mcp-zh.webp" />
       <source media="(prefers-color-scheme: light)" srcset="./site-docs/public/landing/workflow/mcp-zh-light.webp" />
-      <img src="./site-docs/public/landing/workflow/mcp-zh.webp" alt="Lody MCP 集成与多 Agent 编排能力" width="800" height="290" />
+      <img src="./site-docs/public/landing/workflow/mcp-zh.webp" alt="Lody MCP 集成与多 Agent 编排能力" width="800" />
     </picture>
   </a>
 </p>
@@ -177,7 +177,7 @@ npx skills add LodyAI/skills --skill lody-cli -g
   <a href="https://lody.ai/zh/docs/session/">
     <picture>
       <source srcset="./site-docs/public/_docs-assets/readme-demos/sidebar-status.webp" type="image/webp" />
-      <img src="./site-docs/public/_docs-assets/readme-demos/sidebar-status.poster.jpg" alt="在侧边栏状态视图的自定义分组间拖拽对话，并使用 Settle 与 Snooze 管理活跃会话" width="420" height="480" />
+      <img src="./site-docs/public/_docs-assets/readme-demos/sidebar-status.poster.jpg" alt="在侧边栏状态视图的自定义分组间拖拽对话，并使用 Settle 与 Snooze 管理活跃会话" width="420" />
     </picture>
   </a>
 </p>
@@ -190,7 +190,7 @@ npx skills add LodyAI/skills --skill lody-cli -g
   <a href="https://lody.ai/zh/docs/team/">
     <picture>
       <source srcset="./site-docs/public/_docs-assets/readme-demos/fork-share.webp" type="image/webp" />
-      <img src="./site-docs/public/_docs-assets/readme-demos/fork-share.poster.jpg" alt="从单条消息 Fork 到新标签页或独立 Git 工作树，并实时共享会话给队友" width="800" height="512" />
+      <img src="./site-docs/public/_docs-assets/readme-demos/fork-share.poster.jpg" alt="从单条消息 Fork 到新标签页或独立 Git 工作树，并实时共享会话给队友" width="800" />
     </picture>
   </a>
 </p>
@@ -204,7 +204,7 @@ Agent 可以在桌面端和移动端原生渲染 [GenUI](https://lody.ai/zh/docs
     <picture>
       <source media="(prefers-color-scheme: dark)" srcset="./site-docs/public/_docs-assets/readme-demos/genui-zh.webp" type="image/webp" />
       <source media="(prefers-color-scheme: light)" srcset="./site-docs/public/_docs-assets/readme-demos/genui-zh-light.webp" type="image/webp" />
-      <img src="./site-docs/public/_docs-assets/readme-demos/genui-zh.poster.jpg" alt="在 Lody 对话里原生渲染并交互的 GenUI 费用估算滑块控件" width="720" height="548" />
+      <img src="./site-docs/public/_docs-assets/readme-demos/genui-zh.poster.jpg" alt="在 Lody 对话里原生渲染并交互的 GenUI 费用估算滑块控件" width="720" />
     </picture>
   </a>
 </p>
@@ -218,7 +218,7 @@ Agent 可以在桌面端和移动端原生渲染 [GenUI](https://lody.ai/zh/docs
     <picture>
       <source media="(prefers-color-scheme: dark)" srcset="./site-docs/public/_docs-assets/readme-schedules-dark.webp" />
       <source media="(prefers-color-scheme: light)" srcset="./site-docs/public/_docs-assets/readme-schedules-light.webp" />
-      <img src="./site-docs/public/_docs-assets/readme-schedules-dark.webp" alt="Lody Schedules 定时任务界面，跨 Codex、Claude Code 与 Devin CLI 定期运行巡检" width="800" height="513" />
+      <img src="./site-docs/public/_docs-assets/readme-schedules-dark.webp" alt="Lody Schedules 定时任务界面，跨 Codex、Claude Code 与 Devin CLI 定期运行巡检" width="800" />
     </picture>
   </a>
 </p>
