@@ -10,11 +10,13 @@ Translation: current
 An encrypted Org contains teams A and B. Org members outside team A cannot read team A's
 conversations cryptographically; the content is not merely hidden in the interface.
 
-The exact promise: an Org member who has never been in a team and has never been the Org Owner
-cannot read that team's conversation titles, messages, attachments, file contents or machine
-traffic, even when holding every Org key and all server ciphertext. A former team member or former
-Owner cannot read content created after they lost eligibility and the team rotated. Exceptions are
-listed under [Outside the promise](#outside-the-promise).
+The exact promise: an Org member who has never been in a team, has never been the Org Owner, and has
+never been allowed to run tasks on a computer of that team's members or of the Owner cannot read
+that team's conversation titles, messages, attachments, file contents or machine traffic, even when
+holding every Org key and all server ciphertext. A former team member or former Owner who obtained
+no keys on a computer where they ran tasks cannot read content created after they lost eligibility
+and the team rotated. Members and the Owner here include people who held that role before or later.
+Exceptions are listed under [Outside the promise](#outside-the-promise).
 
 Encrypted workspaces must be able to make this promise at GA, without stopping any existing
 workspace or released client. Once this Spec is approved, these approved documents must be revised
@@ -44,10 +46,8 @@ sharing](machine-sharing.md) (scope confirmation) and the [format specification]
 
 A device receives a team key only if it is active in the current Org ledger, its member is in the
 current team log, and it is a personal device, a recovery device, or a machine its owner explicitly
-attached to that team. A personal device signs a request for keys only after confirming that its
-computer's sharing scope allows them; delivery, rotation and the Owner's reserved copies include,
-among personal devices, only those with a valid request. A member's new personal device needs no
-further team approval, but receives the key only when a team device holding it is online.
+attached to that team. A member's new personal device needs no further team approval, but receives
+the key only when a team device holding it is online.
 
 - Only the Org Owner and Admins can create a team; the creator is its first team admin. Team admins
   manage members and rotation.
@@ -56,9 +56,6 @@ further team approval, but receives the key only when a team device holding it i
 - Team roles are admin, member and read-only. Write permission is the lower of the Org role and the
   team role. An Org Guest is always read-only and cannot be a team admin.
 - Removing a member rotates the key in the same record; a remaining admin generates the new key.
-- When a rotation follows someone losing access, the new key is not sent to any machine that person
-  could run tasks on until the machine has a new key and is attached again. The same applies when an
-  older client did the removal.
 - A member who leaves only records the departure and generates no key, because they would know it. A
   remaining admin then rotates. Before the last admin leaves, they must appoint another admin or the
   Owner must join and take over.
@@ -97,63 +94,41 @@ further team approval, but receives the key only when a team device holding it i
 - The interface states that the Owner can join and read when a team is created and where its members
   are listed.
 
-## Sharing a computer requires confirming its scope
+## Confirming the scope when sharing a computer
 
-An agent can read the files of the system account it runs under, including machine keys and local
-content. Anyone who can run an agent on a computer can therefore read all team content on it.
-"Computer" here means the desktop app and background service under one system account; they share
-one scope.
+Availability comes first: joining a team does not affect how a computer is already shared, and a
+machine attached to a team keeps running conversations from outside it.
 
-When sharing a computer, its owner must choose and confirm one scope. A computer shared before the
-upgrade counts as "Whole Org". The Org Owner counts as a team member in the table only after
-joining. On Windows and Linux the last two scopes are also subject to the account rule below the
-table:
+When sharing a computer, its owner chooses and confirms one scope and can change it at any time:
 
-| Scope             | What others can run                                                  | Team content it may hold |
-| ----------------- | -------------------------------------------------------------------- | ------------------------ |
-| Only me (default) | Nothing                                                              | Any team the owner is in |
-| One team          | That team's members who can write, only in that team's conversations | Only that team           |
-| Whole Org         | Org members, under the [machine sharing](machine-sharing.md) rules   | None                     |
+| Scope             | What others can run                                                                                                     |
+| ----------------- | ----------------------------------------------------------------------------------------------------------------------- |
+| Only me (default) | Nothing                                                                                                                 |
+| One or more teams | Members of those teams who can write, only in their own team's conversations                                            |
+| Whole Org         | Org members, under the [machine sharing](machine-sharing.md) rules; attached teams can also run their own conversations |
 
-The owner can always run Org conversations on the computer, and conversations of any team whose
-content the table allows there.
-
-- **The computer refuses by itself.** The computer that runs the task checks the scope without
-  relying on the interface or the server, and an Org-wide sharing policy cannot bypass it. Where a
-  team's content is not allowed, the desktop app does not request its keys or content even when the
-  owner is a member of that team. An owner can also set a computer only they use to hold no team
-  content.
-- **The confirmation states the consequence.** It names the scope, says who will be able to run
-  tasks, and states that they can read files on this computer through an agent. Projects are still
+- **The scope decides only who can run tasks, not which teams' content the computer may hold.**
+  People outside a team still cannot open or run its conversations through Lody; the computer that
+  runs the task checks this itself.
+- **The confirmation states the consequence.** An agent can read the files of the system account it
+  runs under, including machine keys and local content. The interface therefore says: "People who
+  can run tasks on this computer may read the team content on it through an agent."
+- **It informs and does not block.** When a computer is already shared with people outside a team
+  and its owner joins that team or attaches the machine, sharing continues and the interface states
+  this consequence once. A team's machine list marks machines that also run tasks for people outside
+  it; a team admin can make a machine leave the team, which rotates the key. The mark covers
+  attached machines only; it cannot show members' computers where the desktop app is signed in.
+  Older clients show neither the scope choice nor these notices.
+- **Replacing the machine key is optional.** After sharing is narrowed or a member is removed, Lody
+  offers the replacement but does not require it or stop the computer. Replacement deletes the old
+  private key, and the team rotates again after the machine is attached, because the person may
+  otherwise still use keys they obtained. Where the desktop app is signed in, Lody also offers to
+  pair the personal device again. An owner who wants stronger separation can use another computer or
+  system account.
+- After its owner leaves a team, a computer's scope no longer includes that team. Projects are still
   switched on one by one.
-- **Conflicts are never resolved automatically.** Before opening or attaching a team on a computer
-  shared with the whole Org, the owner must withdraw that sharing or choose not to open it there.
-- **Narrowing the scope, or someone losing the right to run.** The computer first ends those
-  people's running and queued tasks, then replaces its machine key, because they may already hold
-  the old one. The owner approves the replacement from a personal device; until then the computer
-  runs nobody else's tasks. The old private key must be deleted from the computer before others can
-  run tasks again. To hold team content it attaches again with the new key, and that team rotates.
-  Until this is done the computer fetches no team keys or content.
-- **Widening the scope, or switching to another team.** Team keys, local content and Lody-created
-  working directories that are no longer allowed are removed first; an attached machine leaves the
-  team, which rotates. The machine key is also replaced and the old private key deleted before
-  others run tasks, because old envelopes still open with it.
-- **The owner losing team membership** ends this computer's sharing with that team and triggers the
-  same cleanup.
-- **A machine that is paired again or gets a new key must be attached to its teams again.** When an
+- A machine that is paired again or gets a new key must be attached to its teams again. When an
   older client does this, the machine stops receiving team keys until its owner attaches it again.
-- **Windows and Linux need a separate system account.** Secure storage on these systems does not
-  guarantee protection from other programs under the same account, so an agent may obtain the
-  desktop personal device's private key and impersonate the owner. Once the owner is in any team, a
-  system account signed in to this workspace's desktop app can no longer run other Org members'
-  tasks. This also applies to an Org Owner who has joined no team, as soon as the Org has one,
-  because they can join at any time. A personal device that already shared an account this way must
-  be revoked and paired again before it can request team keys or receive reserved copies; after a
-  transfer the same holds for the new Owner's devices. A server running only the background service
-  is unaffected.
-- **Conflicting sharing stops automatically only here.** When a computer's owner is added to a team
-  or becomes the Org Owner, or the Org gets its first team, sharing that breaks the previous rule
-  stops at once, and they are told why and how to restore it.
 
 ## Content stays in its team
 
@@ -174,19 +149,11 @@ team log, and receives no Org or team key, only the keys of that conversation. T
 here:
 
 - Such links cannot be created for team conversations at GA; they are cross-team sharing.
-- A visitor's message runs an agent on a computer and may reach the team content on it. On a
-  computer holding team content, each visitor message therefore needs approval from the computer's
-  owner, or must fall within a time-limited pass that the owner issued. Both prompts state that the
-  visitor may read this computer's team content through the agent. The computer itself checks this
-  and runs nothing without approval. The Windows and Linux rule above does not block an approved
-  visitor, but on those systems the prompt also states that the visitor may obtain the owner's
-  device key and impersonate them.
-- On any system a visitor may obtain the machine key, so the risk does not necessarily end with the
-  pass. Expiry does not replace the machine key automatically; the interface says so and offers to
-  replace it.
-
-Under the scope rules above, only its owner runs Org conversations on a computer holding team
-content, so the approver is always the computer's owner and nobody else can allow it.
+- A visitor's message runs an agent on a computer and may reach the team content on it. Each message
+  therefore needs approval or must fall within a time-limited pass; the visitor design decides who
+  approves, except that only its owner can admit a visitor to a computer that is not shared. When
+  the computer holds team content, both prompts state this consequence. The computer itself checks
+  this and runs nothing without approval.
 
 ## Outside the promise
 
@@ -194,16 +161,22 @@ content, so the approver is always the computer's owner and nobody else can allo
   by the server and clients, not by cryptography: an Owner colluding with the server could read
   content without leaving a record. A former Owner who obtained the copies stored on the server can
   read content up to the first rotation after they stepped down.
-- **Admitted external visitors.** A visitor whom the computer's owner approved, or gave a
-  time-limited pass, may read that computer's team content through an agent or obtain keys on it,
-  with effects that can outlast the pass.
+- **People who can run tasks on the same computer.** This covers Org members within its sharing
+  scope, including those removed later, and admitted external visitors. They may read the computer's
+  team content through an agent or obtain keys on it, with effects that can outlast the sharing, the
+  pass or a team rotation. If the desktop app is signed in on that computer, they may also obtain
+  its personal device key and impersonate the computer's owner; if that is the Org Owner, every team
+  can be affected. Computers are not shared by default, so anyone who does not want this risk keeps
+  the default; to share, they can use a machine where the desktop app is not signed in, which does
+  not expose a personal device key. Content of any team that machine is attached to may still be
+  read. When a computer holding team content is shared with the whole Org, every member who can
+  write may be able to read that content.
 - **A team member's own agent.** When a member runs another conversation on the same computer, the
   agent can still read local team files and may write them into that conversation.
-- **Compromised endpoints.** This includes anyone who already obtained a member's personal device
-  private key, until that device is revoked and the team rotates, and programs or access left on a
-  computer by people who ran tasks there earlier. Replacing the machine key stops the old one from
-  receiving new team keys but does not remove such programs, and Lody cannot find copies an agent
-  wrote elsewhere.
+- **Compromised endpoints.** This includes anyone who already obtained a member's device key, until
+  that device is revoked or its key replaced, any devices or members added with it are removed, and
+  the team rotates, and programs left behind by people who ran tasks there earlier. Lody cannot find
+  copies an agent wrote elsewhere.
 - **Before rotation.** Content a removed person already read or cached cannot be recalled. Until
   rotation, new content is protected from them only by the server refusing access.
 - **A server that withholds or colludes.** As in the existing design, clients trust the server to
@@ -215,18 +188,14 @@ content, so the approver is always the computer's owner and nobody else can allo
 - **Metadata.** The server sees which teams exist, who is in them, and traffic size and timing.
   Notifications are not yet end-to-end encrypted; see the [whitepaper](whitepaper.md) §1.3 for the
   rest. Team names are visible to every Org member.
-- **Older programs.** An older command-line program running separately under the same system
-  account, or a desktop app that has not been upgraded or was downgraded, does not know team scopes
-  or the rules above. People who can run tasks there may obtain the owner's device key. Clients try
-  to detect it and warn, without a guarantee of finding every case.
 
 ## Decisions and open questions
 
-Owner decisions of 2026-12-25: Org members outside a team cannot run agents on a computer holding
-its content; only the Owner and Admins create teams; external visitors are designed separately, and
-their messages on a computer holding team content need approval or a time-limited pass; features
-without isolation are not supported at first; the Owner can always manage every team and reads one
-only after openly joining it.
+Owner decisions of 2026-12-25: availability comes first, so a computer holding team content can run
+conversations from outside the team, with the scope confirmed and the consequence stated when
+sharing; only the Owner and Admins create teams; external visitors are designed separately, and
+their messages need approval or a time-limited pass; features without isolation are not supported at
+first; the Owner can always manage every team and reads one only after openly joining it.
 
 Still open:
 
@@ -234,31 +203,23 @@ Still open:
    enters the [format specification](formats-v1.md).
 2. **Form of team conversation links.** Released older clients must be tested to choose a form they
    do not mistake for an Org conversation.
-3. **How a personal device's key request is recorded and verified.** A rotating device must be able
-   to tell which personal devices have a valid request, and refuse a device known to have shared its
-   account with other people's tasks, because whoever stole a device key can sign a request too. It
-   must also be settled whether one request covers every team; otherwise an unjoined Owner has no
-   reserved copy when a team is created. This must be resolved before approval.
-4. **The quota for replacing machine keys.** Each replacement uses one of a member's 128 lifetime
-   device admissions and prompts an Org rotation. A member who changes sharing often could run out;
-   a warning threshold or an alternative is needed.
-5. **How schedules bind to a team.** Their execution intents use the schedule ID, not a conversation
+3. **How schedules bind to a team.** Their execution intents use the schedule ID, not a conversation
    ID. Until this is settled, schedules are unavailable in team conversations.
 
 ## Acceptance
 
 All must pass before the promise is made publicly:
 
-- A member who has never been in the team or been the Owner, Admins included, holding every Org key
-  and all ciphertext from both storage scopes, can neither read the team content above nor make a
-  computer holding it run a task.
-- Someone who ran tasks on a computer and obtained its machine key cannot use that key to read team
-  content created after the computer's scope is narrowed, or after they lose access and the team
-  rotates.
-- Someone who left, was removed, or whose device was revoked cannot read content created after
-  rotation.
-- An external visitor cannot make a computer holding team content run a task without its owner's
-  approval or after a time-limited pass expires.
+- A member who has never been in the team, been the Owner, or been allowed to run tasks on a
+  computer of the team's members or of the Owner, Admins included, cannot read the team content
+  above while holding every Org key and all ciphertext from both storage scopes.
+- People outside a team cannot run its conversations or read them through Lody's tools.
+- After its owner joins a team, attaches the machine, or membership changes, a shared computer keeps
+  running conversations from outside the team within its existing scope.
+- Someone who left, was removed, or whose device was revoked, and who never obtained keys on a
+  shared computer, cannot read content created after rotation.
+- An external visitor cannot make a computer run a task without approval or after a time-limited
+  pass expires.
 - While the Owner has not joined a team, the server does not hand them its keys or content. After
   joining they can read history whose keys survive, and every member can see the record.
 - After an ownership transfer and rotation, the new Owner can join any team and read history whose

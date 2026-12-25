@@ -11,9 +11,9 @@ conversation and Lody cannot promise cryptographic isolation between teams. The 
 always manage every team and reads one only after openly joining it. This proposal
 makes each team an independent key domain with its own genesis identifier, random keys and
 signed log, reusing the existing content, envelope and policy formats. The Org ledger stays
-unchanged, so released clients do not halt on an unknown capability. The main cost is closing
-every path that copies content elsewhere and limiting who a computer holding team content can
-be shared with. A throwaway test confirmed domain separation in the TypeScript crypto layer;
+unchanged, so released clients do not halt on an unknown capability. The main cost is closing every path that copies content elsewhere. For
+availability, a computer holding team content can still run conversations from outside the team, so
+people who can run tasks on it are outside the promise. A throwaway test confirmed domain separation in the TypeScript crypto layer;
 the team log, server, Rust and multi-client flows are neither implemented nor verified.
 
 ## Problem
@@ -39,17 +39,17 @@ This note records only the reasons it does not explain.
   membership, so an Admin cannot obtain team keys by registering a device under someone else.
 - **Why a separate storage scope.** The server can refuse both reads and writes from outside a team
   by team membership, without changing the scope of existing credentials.
-- **Why machine keys are replaced.** Anyone who could run an agent on a computer may already hold its
-  machine key. If team keys keep going to the same key, neither withdrawing sharing nor rotating shuts
-  them out. Existing atomic replacement already supports this without a new
-  format, but each one needs a signature from the owner's personal device and uses part of the
-  member's lifetime device quota.
+- **Why replacing the machine key is only optional.** Someone who could run an agent may already hold
+  the machine key, and only replacing it and rotating the team stops
+  further use. Each replacement needs a signature from the owner's personal device, uses part of the
+  member's lifetime device quota and requires attaching the machine to its teams again, so it is not
+  required.
 - **Why someone leaving cannot rotate.** Whoever generates a key knows it. The Org ledger likewise
   refuses a record that revokes its own signer and rotates.
-- **Why a computer has a single sharing scope.** Machine keys are files the system account can
-  read, and local content has no extra encryption. Sharing one computer with several teams
-  would admit only people who are in all of them, a rule that is hard to explain to the owner
-  and easy to break when membership changes.
+- **Why a computer may serve people inside and outside a team.** An agent under the same system
+  account can read machine keys and local content, so this weakens isolation. Forbidding it would stop
+  existing sharing as soon as a member joins a team, or require another computer or system account.
+  The owner put availability first; the consequence is stated when sharing instead.
 - **Why the Owner's management rights come from the Org ledger.** Older clients can also transfer
   ownership but will not write team logs. Following the ledger's current Owner makes management
   rights move for every team at once. Eligibility to read goes into the team log instead, so that it
@@ -60,15 +60,15 @@ This note records only the reasons it does not explain.
 
 ## Alternatives
 
-| Alternative                                                                                   | Why it was not chosen                                                                                                                                   |
-| --------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| Add team records to the Org ledger                                                            | Requires a new capability; clients not upgraded would halt the whole workspace                                                                          |
-| Give each team a complete Org ledger                                                          | Needs no new format, but every device needs approval in every team, and recovery devices one per team                                                   |
-| Reuse private conversations                                                                   | Only the initiator and one machine can write, so a team cannot collaborate                                                                              |
-| Let Org members outside the team run agents on computers holding team content, with a warning | An agent can read out keys and content, so the promise fails                                                                                            |
-| Owner reads every team by default                                                             | Members do not know the Owner looked; one compromised Owner device could expose every team; the Owner's computer would hold all team content by default |
-| Owner takes over openly, with no reserved key copy                                            | Old content depends on an online team device delivering keys and is lost if every such device is gone                                                   |
-| Build an OS-level sandbox first, then allow outsiders                                         | Current execution isolation does not restrict files or network; it would delay GA                                                                       |
+| Alternative                                                                                                                                                                        | Why it was not chosen                                                                                                                                   |
+| ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| Add team records to the Org ledger                                                                                                                                                 | Requires a new capability; clients not upgraded would halt the whole workspace                                                                          |
+| Give each team a complete Org ledger                                                                                                                                               | Needs no new format, but every device needs approval in every team, and recovery devices one per team                                                   |
+| Reuse private conversations                                                                                                                                                        | Only the initiator and one machine can write, so a team cannot collaborate                                                                              |
+| Forbid computers holding team content from running outside conversations, require a separate system account on Windows and Linux, and force machine-key replacement after removals | Stronger isolation, but it interrupts normal sharing; declined by the owner on 2026-12-25 in favor of availability                                      |
+| Owner reads every team by default                                                                                                                                                  | Members do not know the Owner looked; one compromised Owner device could expose every team; the Owner's computer would hold all team content by default |
+| Owner takes over openly, with no reserved key copy                                                                                                                                 | Old content depends on an online team device delivering keys and is lost if every such device is gone                                                   |
+| Build an OS-level sandbox first, then allow outsiders                                                                                                                              | Current execution isolation does not restrict files or network; it would delay GA                                                                       |
 
 ## What comparable products do
 
