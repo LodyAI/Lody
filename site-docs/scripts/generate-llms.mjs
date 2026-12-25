@@ -12,7 +12,7 @@ const docsRoot = path.join(packageRoot, 'content', 'docs');
 const blogRoot = path.join(packageRoot, 'content', 'blog', 'en');
 
 const PRODUCT_DESCRIPTION =
-  'Lody is a team workspace for running AI coding agents in parallel with isolated Git worktrees, live diff review, GitHub integration, and mobile access.';
+  'Lody is a unified workspace and harness for running AI coding agents—including Claude Code, Codex, Antigravity, and any ACP-compatible CLI—in parallel with isolated Git worktrees, mid-session agent switching, MCP orchestration, live diff review, GitHub integration, and mobile access.';
 
 function parseMdxFile(file) {
   const source = readFileSync(file, 'utf8');
@@ -224,7 +224,16 @@ For the complete English documentation in one file, read [llms-full.txt](${absol
 - [Pricing](${absoluteSiteUrl('/price')}) - Free, Plus, and Enterprise plans.
 - [Changelog](${absoluteSiteUrl('/changelog')}) - Product updates and fixes.
 - [Blog](${absoluteSiteUrl('/blog')}) - Product announcements and engineering posts.
+- [Guides](${absoluteSiteUrl('/blog/guides')}) - Practical workflows for switching, orchestrating, and sharing coding agents.
 - [Support](${absoluteSiteUrl('/support')}) - Documentation and contact options.
+
+## When to use Lody
+
+- **Switch coding agents mid-task:** Move from Claude Code to Codex or Antigravity in the same conversation (for example, after hitting a 5-hour usage limit or trying a new model) while keeping uncommitted files and bounded thread context.
+- **Orchestrate multiple agents in parallel:** Spawn and steer sibling agent sessions in isolated Git worktrees using Lody's built-in MCP tools and reusable Agent Roles.
+- **Monitor and steer from your phone:** Check running sessions on your Mac, Linux, or Windows machines from iOS or Android, review live diffs, approve permissions, and send follow-up instructions.
+- **Hand off live sessions to teammates:** Share an active coding-agent session with its conversation, diffs, and worktree instead of pasting screenshots or static transcripts.
+- **Keep existing subscriptions:** Connect your own Claude Code, Codex, Antigravity, or API provider accounts with $0 token markup.
 
 ## Verified product facts & boundaries
 
