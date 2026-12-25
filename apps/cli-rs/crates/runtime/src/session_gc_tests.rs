@@ -776,7 +776,9 @@ fn parses_windows_cim_process_table_json() {
     use crate::session_gc_child_activity::parse_windows_cim_process_output;
 
     let array_json = "\u{feff}[{\"ProcessId\":100,\"ParentProcessId\":4,\"KernelModeTime\":1500000,\"UserModeTime\":2500000,\"CreationDateMs\":1766520000000},{\"ProcessId\":101,\"ParentProcessId\":100,\"KernelModeTime\":\"5000000\",\"UserModeTime\":\"20000000\",\"CreationDateMs\":1766520005000}]";
-    let entries = parse_windows_cim_process_output(array_json).expect("valid array json");
+    let Ok(entries) = parse_windows_cim_process_output(array_json) else {
+        panic!("valid array json");
+    };
     assert_eq!(entries.len(), 2);
     assert_eq!(entries[0].pid, 100);
     assert_eq!(entries[0].parent_pid, 4);
@@ -788,16 +790,14 @@ fn parses_windows_cim_process_table_json() {
     assert_eq!(entries[1].cpu_time_micros, 2_500_000);
 
     let single_json = "{\"ProcessId\":200,\"ParentProcessId\":100,\"KernelModeTime\":100,\"UserModeTime\":200,\"CreationDateMs\":1766520010000}";
-    let single = parse_windows_cim_process_output(single_json).expect("valid single object");
+    let Ok(single) = parse_windows_cim_process_output(single_json) else {
+        panic!("valid single object");
+    };
     assert_eq!(single.len(), 1);
     assert_eq!(single[0].pid, 200);
     assert_eq!(single[0].cpu_time_micros, 30);
 
-    assert!(
-        parse_windows_cim_process_output("   ")
-            .expect("empty stdout")
-            .is_empty()
-    );
+    assert_eq!(parse_windows_cim_process_output("   "), Ok(Vec::new()));
     assert!(parse_windows_cim_process_output("{bad json").is_err());
 }
 
