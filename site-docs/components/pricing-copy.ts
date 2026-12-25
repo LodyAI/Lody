@@ -133,7 +133,7 @@ export const PRICING_COPY: Record<SiteLocale, PricingCopy> = {
           'Unlimited conversations',
           'Unlimited team members',
           'Seat billing for accepted members in this workspace',
-          'End-to-end encryption (coming soon)',
+          'End-to-end encryption (coming soon). Upgrading to Plus won’t turn it on.',
         ],
       },
       {
@@ -270,6 +270,11 @@ export const PRICING_COPY: Record<SiteLocale, PricingCopy> = {
           'Yes. You can change the billing cadence at any time. The new billing period starts immediately, with unused time credited by Stripe.',
       },
       {
+        question: 'Does upgrading to Plus let me create an end-to-end encrypted workspace?',
+        answer:
+          'Upgrading to Plus alone doesn’t give you permission to create an encrypted workspace. It also won’t convert an existing workspace into an encrypted one.',
+      },
+      {
         question: 'When should we contact you?',
         answer:
           'Choose Enterprise if you need procurement support, security review, custom terms, or rollout planning for a larger organization. Email us at contact@lody.ai.',
@@ -342,7 +347,7 @@ export const PRICING_COPY: Record<SiteLocale, PricingCopy> = {
           '会话数量不限',
           '团队成员不限',
           '仅已加入工作区的成员占用席位',
-          '端到端加密（即将推出）',
+          '端到端加密（即将推出，权限另行开放）',
         ],
       },
       {
@@ -458,6 +463,11 @@ export const PRICING_COPY: Record<SiteLocale, PricingCopy> = {
         answer: '可以。计费周期随时可切换，新周期立即开始，未使用的原周期金额由 Stripe 抵扣。',
       },
       {
+        question: '升级 Plus 后就能新建端到端加密工作区吗？',
+        answer:
+          '新建加密工作区需要单独的权限。升级 Plus 不会自动获得这项权限，也不会把普通工作区转为加密工作区。',
+      },
+      {
         question: '什么时候应该联系我们？',
         answer:
           '如果你需要采购支持、安全审查、定制条款或大型组织 rollout 规划，建议选择企业版并联系我们。请发邮件至 contact@lody.ai。',
@@ -530,7 +540,7 @@ export const PRICING_COPY: Record<SiteLocale, PricingCopy> = {
           '無限對話次數',
           '團隊成員人數無上限',
           '僅針對此工作區已接受邀請的成員計費',
-          '端對端加密（即將推出）',
+          '端對端加密（即將推出，權限另行開放）',
         ],
       },
       {
@@ -648,6 +658,11 @@ export const PRICING_COPY: Record<SiteLocale, PricingCopy> = {
           '可以。您隨時都能變更計費週期，新週期將立即生效，原週期未使用的金額將由 Stripe 自動折抵。',
       },
       {
+        question: '升級至 Plus 後就能建立端對端加密工作區嗎？',
+        answer:
+          '建立加密工作區需要另外取得權限。升級至 Plus 不會自動取得這項權限，也不會將現有的一般工作區轉為加密工作區。',
+      },
+      {
         question: '什麼時候應該聯絡我們？',
         answer:
           '若您的組織需要採購支援、資安審查、客製合約條款或大規模導入規劃，請選擇企業版並寄信至 contact@lody.ai。',
@@ -723,7 +738,7 @@ export const PRICING_COPY: Record<SiteLocale, PricingCopy> = {
           '無制限の会話数',
           'チームメンバー無制限',
           '参加承認済みメンバー数に応じたシート課金',
-          'エンドツーエンド暗号化（近日公開）',
+          'エンドツーエンド暗号化（近日公開。アップグレードでは有効になりません）',
         ],
       },
       {
@@ -848,6 +863,12 @@ export const PRICING_COPY: Record<SiteLocale, PricingCopy> = {
           'はい。請求サイクルはいつでも変更できます。新しい請求期間は即座に開始され、未使用期間の金額は Stripe によりクレジット精算されます。',
       },
       {
+        question:
+          'Plus にアップグレードすると、エンドツーエンド暗号化されたワークスペースを作成できますか？',
+        answer:
+          '作成には別途権限が必要です。Plus にアップグレードしても、この権限は付与されず、既存の通常のワークスペースが暗号化されることもありません。',
+      },
+      {
         question: 'どのようなときに問い合わせればよいですか？',
         answer:
           '調達支援、セキュリティ審査、個別契約、大規模導入計画が必要な場合は Enterprise をお選びのうえ contact@lody.ai までご連絡ください。',
@@ -923,7 +944,7 @@ export const PRICING_COPY: Record<SiteLocale, PricingCopy> = {
           '무제한 대화',
           '무제한 팀 멤버',
           '워크스페이스에 합류한 멤버 기준 시트 과금',
-          '종단 간 암호화(출시 예정)',
+          '종단 간 암호화(출시 예정, 업그레이드 시 자동 활성화되지 않음)',
         ],
       },
       {
@@ -1042,6 +1063,11 @@ export const PRICING_COPY: Record<SiteLocale, PricingCopy> = {
           '네. 언제든지 결제 주기를 변경할 수 있습니다. 새 결제 주기는 즉시 시작되며 남은 기간의 금액은 Stripe에서 크레딧으로 정산됩니다.',
       },
       {
+        question: 'Plus로 업그레이드하면 종단 간 암호화 워크스페이스를 만들 수 있나요?',
+        answer:
+          '암호화 워크스페이스를 만들려면 별도 권한이 필요합니다. Plus로 업그레이드해도 이 권한이 자동으로 부여되거나 기존 일반 워크스페이스가 암호화되지는 않습니다.',
+      },
+      {
         question: '언제 영업팀에 문의해야 하나요?',
         answer:
           '대규모 조직을 위한 조달 지원, 보안 검토, 맞춤 계약 조건 또는 도입 계획이 필요하다면 Enterprise를 선택하고 contact@lody.ai로 이메일을 보내주세요.',
@@ -1118,7 +1144,7 @@ export const PRICING_COPY: Record<SiteLocale, PricingCopy> = {
           'Conversaciones ilimitadas',
           'Miembros del equipo ilimitados',
           'Facturación por puesto según miembros aceptados en el espacio',
-          'Cifrado de extremo a extremo (próximamente)',
+          'Cifrado de extremo a extremo (próximamente). Pasar a Plus no lo activa.',
         ],
       },
       {
@@ -1270,6 +1296,12 @@ export const PRICING_COPY: Record<SiteLocale, PricingCopy> = {
           'Sí. Puedes cambiar la frecuencia en cualquier momento. El nuevo periodo comienza de inmediato y Stripe acredita el tiempo no utilizado.',
       },
       {
+        question:
+          '¿Puedo crear un espacio de trabajo con cifrado de extremo a extremo al pasar a Plus?',
+        answer:
+          'Necesitas un permiso aparte para crearlo. Pasar a Plus no te da ese permiso ni convierte los espacios de trabajo existentes en espacios cifrados.',
+      },
+      {
         question: '¿Cuándo conviene contactarlos?',
         answer:
           'Elige Enterprise si necesitas soporte de compras, revisión de seguridad, términos personalizados o planificación de despliegue para una organización grande. Escríbenos a contact@lody.ai.',
@@ -1345,7 +1377,7 @@ export const PRICING_COPY: Record<SiteLocale, PricingCopy> = {
           'Conversations illimitées',
           "Membres d'équipe illimités",
           'Facturation au siège pour les membres acceptés dans cet espace',
-          'Chiffrement de bout en bout (bientôt disponible)',
+          'Chiffrement de bout en bout (à venir). Le passage à Plus ne l’active pas.',
         ],
       },
       {
@@ -1489,6 +1521,12 @@ export const PRICING_COPY: Record<SiteLocale, PricingCopy> = {
           'Oui. Vous pouvez changer de rythme de facturation à tout moment. La nouvelle période démarre immédiatement et le temps non utilisé est crédité par Stripe.',
       },
       {
+        question:
+          'Le passage à Plus permet-il de créer un espace de travail chiffré de bout en bout ?',
+        answer:
+          'Il faut une autorisation distincte pour en créer un. Le passage à Plus ne donne pas cette autorisation et ne chiffre pas les espaces de travail existants.',
+      },
+      {
         question: 'Quand faut-il vous contacter ?',
         answer:
           'Choisissez Enterprise si vous avez besoin de support achats, revue sécurité, conditions sur mesure ou déploiement à grande échelle. Écrivez-nous à contact@lody.ai.',
@@ -1565,7 +1603,7 @@ export const PRICING_COPY: Record<SiteLocale, PricingCopy> = {
           'Неограниченное число диалогов',
           'Неограниченное число участников команды',
           'Оплата только за принявших приглашение участников пространства',
-          'Сквозное шифрование (скоро)',
+          'Сквозное шифрование (скоро). Переход на Plus его не включает.',
         ],
       },
       {
@@ -1713,6 +1751,12 @@ export const PRICING_COPY: Record<SiteLocale, PricingCopy> = {
         question: 'Можно ли переключаться между помесячной и годовой оплатой?',
         answer:
           'Да. Период оплаты можно сменить в любой момент. Новый период начинается сразу, а неиспользованный остаток засчитывается через Stripe.',
+      },
+      {
+        question:
+          'Смогу ли я создать рабочее пространство со сквозным шифрованием после перехода на Plus?',
+        answer:
+          'Для этого нужно отдельное разрешение. Переход на Plus не даёт такого разрешения и не включает сквозное шифрование в существующих рабочих пространствах.',
       },
       {
         question: 'Когда стоит связаться с нами?',
