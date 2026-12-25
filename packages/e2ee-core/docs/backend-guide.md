@@ -228,7 +228,7 @@ same internal mutation as full scope/status/revision/digest CAS, request-intent
 deduplication and original/head insertion. Action-level verification alone cannot
 fence a removal between verification and commit. Every new generation starts at
 revision 1/null parent. Within it, increment by one and reference the complete
-original ciphertext's SHA-256 digest; the frame limit is 269487 bytes.
+original ciphertext's SHA-256 digest; the format sets no frame limit, so bound what you store.
 
 Removal permanently closes the old generation and captures its cleanup cutoff.
 Readmission, even for the same member and machineId, has a new initial deviceId and

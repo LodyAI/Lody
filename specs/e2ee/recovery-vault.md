@@ -128,9 +128,9 @@ appended. Writing a checkpoint grants no authority and any active device may wri
 one, so recovery still needs no online administrator. Persist/retry the original
 record and its evidence through P09 and verify actual committed C. At the 4,096
 active-device cap, C's admission waits until a slot frees; R cannot revoke the lost
-device itself. C's admission also counts toward the membership's limits of 32 active
-devices and 128 lifetime admissions ([control-plane availability](control-plane-availability.md));
-at either limit it fails, and the recovery state reports that this membership can add
+device itself. C's admission also counts toward the membership's limit of 32 active
+devices ([control-plane availability](control-plane-availability.md));
+at that limit it fails, and the recovery state reports that this membership can add
 no device, distinct from waiting for a workspace slot. Known gap, checked 2026-12-22: core
 returns the same `device-quota-exceeded` for every one of these limits, and the clients
 show only a failed restore for that workspace. Guest memberships may admit
@@ -575,7 +575,10 @@ a 32-byte key. That key wraps V like every other entry: HKDF-SHA256 (`vaultId` s
 `password-wrap` purpose), then XChaCha20-Poly1305. The immutable `password-wrap` entry stores
 the salt, `m`, `t` and `p` in the clear beside the ciphertext; the CAS-referenced index
 `password` descriptor holds only `entryId` and `generation`. Each new password uses the next
-generation, and one vault accepts at most eight.
+generation, with no limit on how many. An unlocking device does not hold V yet, so it scans the
+deterministic slots down from the index revision, which every committed password advances. Builds
+released before 2026-12-25 reject an index whose generation is 8 or higher and cannot open that
+vault until they are updated.
 
 **Post-passkey hardening.** Because cloud password wraps remain bounded by password entropy if
 account ciphertext is obtained, once a passkey is active alongside a password wrap the UI

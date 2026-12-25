@@ -206,13 +206,10 @@ export const SUPPORTED_CAPABILITIES: ReadonlySet<number> = new Set([1, 2]);
 export const CONTENT_WRITER_KINDS: ReadonlySet<string> = new Set(['personal', 'machine']);
 /** Workspace-wide active-device cap after any operation (formats-v1 §4.5). */
 export const MAX_ACTIVE_DEVICES = 4096;
-/** Capability 2 per-membership limits (formats-v1 §4.5). */
+/** Capability 2 per-membership active-device cap (formats-v1 §4.5); admissions over time are unlimited. */
 export const MAX_MEMBER_ACTIVE_DEVICES = 32;
-export const MAX_MEMBER_LIFETIME_DEVICES = 128;
 /** Workspace-wide active cloud-machine cap (formats-v1 §4.5), independent of every device cap. */
 export const MAX_ACTIVE_CLOUD_MACHINES = 64;
-/** Workspace-wide lifetime cloud-machine admissions, rekeys included (formats-v1 §4.5). */
-export const MAX_LIFETIME_CLOUD_MACHINES = 512;
 
 /** The uniqueness-set keys of one bundle; control and device P-384 share one set. */
 const componentKeys = (digests: ComponentKeyDigests) => [
@@ -552,16 +549,10 @@ export function applyOperation(
         )
           return yield* fail('unauthorized');
         if (cap2) {
-          let historical = 0,
-            active = 0;
-          for (const [, row] of s.deviceHistory)
-            if (row.membershipId.equals(device.membershipId)) historical++;
+          let active = 0;
           for (const [, row] of s.devices)
             if (row.membershipId.equals(device.membershipId)) active++;
-          if (
-            historical >= MAX_MEMBER_LIFETIME_DEVICES ||
-            (active >= MAX_MEMBER_ACTIVE_DEVICES && !replacing)
-          )
+          if (active >= MAX_MEMBER_ACTIVE_DEVICES && !replacing)
             return yield* fail('device-quota-exceeded');
         }
         const deviceId = deviceIdOfBundle(op.keyBundle, deviceIdOf);
@@ -705,8 +696,6 @@ export function applyOperation(
             return yield* fail('invalid-operation');
           generationId = previous.generationId;
         }
-        if (HashMap.size(s.cloudMachines) + 1 > MAX_LIFETIME_CLOUD_MACHINES)
-          return yield* fail('device-quota-exceeded');
         if (op.replaces !== null) retireCloudMachine(s, id(op.replaces));
         admitCloudMachine(s, op.keyBundle, cloudDeviceId, op.machineId, generationId);
         break;
