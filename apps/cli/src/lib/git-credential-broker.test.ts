@@ -210,6 +210,44 @@ describe('GitCredentialBroker', () => {
     expect(tokenManager.getWriteTokenForRepo).not.toHaveBeenCalled();
   });
 
+  it.each(['invalidatedToken', 'invalidatedPersonalToken'])(
+    'routes %s rejections before source fetches and forwards the token',
+    async (field) => {
+      const tokenManager = {
+        getCredentialCandidate: vi.fn(),
+        invalidate: vi.fn(),
+      } as unknown as GitHubTokenManager;
+      const handler = createGitCredentialBrokerHandler({
+        authToken: 'auth-token',
+        tokenManager,
+        logger: { debug: vi.fn() } as unknown as Logger,
+        resolveContext: () => ({ sessionId: 's1', requesterUserId: 'owner', machineId: 'm1' }),
+      });
+      const res = makeRes();
+      handler(
+        makeReq({
+          url: '/github-token/reject',
+          auth: 'Bearer auth-token',
+          body: {
+            repoFullName: 'owner/repo',
+            contextToken: 'ctx',
+            source: 'personal',
+            [field]: 'personal-old',
+          },
+        }),
+        res
+      );
+      await res.finished;
+      expect(res.statusCode).toBe(200);
+      expect(JSON.parse(res.body)).toEqual({ ok: true });
+      expect(tokenManager.getCredentialCandidate).not.toHaveBeenCalled();
+      expect(tokenManager.invalidate).toHaveBeenCalledWith('owner/repo', {
+        requesterUserId: 'owner',
+        invalidatedToken: 'personal-old',
+      });
+    }
+  );
+
   effectIt.effect(
     'owns distinct generations and rejects released authority without revoking its replacement',
     () =>

@@ -990,6 +990,42 @@ mod tests {
         }
     }
 
+    #[cfg(unix)]
+    async fn read_test_http_request(stream: &mut tokio::net::TcpStream) -> String {
+        use tokio::io::AsyncReadExt;
+        let mut buf = Vec::new();
+        let mut chunk = [0u8; 2048];
+        let header_end = loop {
+            let n = stream.read(&mut chunk).await.unwrap_or(0);
+            if n == 0 {
+                return String::new();
+            }
+            buf.extend_from_slice(&chunk[..n]);
+            if let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+                break pos;
+            }
+        };
+        let head = String::from_utf8_lossy(&buf[..header_end]).into_owned();
+        let content_length = head
+            .lines()
+            .find_map(|line| {
+                let (key, value) = line.split_once(':')?;
+                key.eq_ignore_ascii_case("content-length")
+                    .then(|| value.trim().parse::<usize>().ok())
+                    .flatten()
+            })
+            .unwrap_or(0);
+        while buf.len() < header_end + 4 + content_length {
+            let n = stream.read(&mut chunk).await.unwrap_or(0);
+            if n == 0 {
+                break;
+            }
+            buf.extend_from_slice(&chunk[..n]);
+        }
+        String::from_utf8_lossy(&buf[..(header_end + 4 + content_length).min(buf.len())])
+            .into_owned()
+    }
+
     #[test]
     fn encode_uri_component_matches_js_and_paths_match_ts_layout() {
         assert_eq!(
@@ -1491,6 +1527,108 @@ mod tests {
         let logged = fs::read_to_string(&log_file).unwrap();
         assert!(logged.contains("synth_personal_tok"));
         assert!(logged.contains("synth_local_tok"));
+        server.abort();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn gh_shim_rejects_cached_personal_token_on_401_and_prints_local_hint() {
+        use std::sync::{Arc, Mutex};
+        let path_env = lody_env::GitHubShellEnv::from_process().path;
+        let tmp = tempfile::tempdir().unwrap();
+        let Some(node_exe) =
+            resolve_executable_in_path("node", path_env.as_deref(), tmp.path(), None)
+        else {
+            return;
+        };
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        let requests = Arc::new(Mutex::new(Vec::new()));
+        let server_requests = Arc::clone(&requests);
+        let (url, server) = rt.block_on(async {
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let addr = listener.local_addr().unwrap();
+            let handle = tokio::spawn(async move {
+                use tokio::io::AsyncWriteExt;
+                loop {
+                    let Ok((mut s, _)) = listener.accept().await else {
+                        break;
+                    };
+                    let req = read_test_http_request(&mut s).await;
+                    server_requests.lock().unwrap().push(req.clone());
+                    let body = if req.contains("/github-token/reject") {
+                        "{\"ok\":true}"
+                    } else if req.contains("\"source\":\"personal\"") {
+                        "{\"available\":true,\"token\":\"synth_personal_tok\",\"tokenSource\":\"personal\"}"
+                    } else {
+                        "{\"available\":false,\"reason\":\"unavailable\"}"
+                    };
+                    let resp = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                        body.len()
+                    );
+                    drop(s.write_all(resp.as_bytes()).await);
+                }
+            });
+            (format!("http://127.0.0.1:{}", addr.port()), handle)
+        });
+
+        let fake_gh = tmp.path().join("fake-gh");
+        write_file_atomic(
+            &fake_gh,
+            "#!/bin/sh\nif [ \"$1\" = \"auth\" ] && [ \"$2\" = \"token\" ]; then echo 'synth_local_tok'; exit 0; fi\nif [ \"$GH_TOKEN\" = \"synth_personal_tok\" ]; then echo \"$FAKE_GH_401_STDERR\" >&2; exit 1; fi\nif [ \"$GH_TOKEN\" = \"synth_local_tok\" ]; then echo 'ok-local'; exit 0; fi\nexit 1\n",
+            0o755,
+        )
+        .unwrap();
+
+        let state = broker_state_file_path_for_workspace(tmp.path(), "ws_gh_401");
+        write_private_credential_file(
+            &state,
+            &format!("{{\"url\":\"{url}\",\"port\":1,\"token\":\"synth_bearer\"}}"),
+        )
+        .unwrap();
+        let ctx = pinned_context_file_path(&state, "ctx_gh_401");
+        write_exclusive_context_file(
+            &ctx,
+            "{\"version\":1,\"contextToken\":\"ctx_gh_401\",\"allowLocalAuth\":true,\"nativeRepositories\":[]}",
+        )
+        .unwrap();
+
+        let shim_dir = gh_shim_host_bin_dir(tmp.path(), &state);
+        fs::create_dir_all(&shim_dir).unwrap();
+        write_if_changed(
+            &shim_dir.join("gh"),
+            &build_gh_shim_source(&node_exe, Some(&fake_gh), &state),
+            0o755,
+        )
+        .unwrap();
+
+        for stderr in [
+            "non-200 OK status code: 401 Unauthorized body: {\"message\":\"Bad credentials\"}",
+            "HTTP 401: Bad credentials (https://api.github.com/graphql)",
+        ] {
+            requests.lock().unwrap().clear();
+            let out = Command::new(shim_dir.join("gh"))
+                .args(["pr", "merge", "1", "-R", "org/repo"])
+                .env("LODY_GIT_CRED_BROKER_STATE_FILE", &state)
+                .env("LODY_GIT_CRED_CONTEXT_FILE", &ctx)
+                .env("LODY_GIT_CRED_CONTEXT_TOKEN", "ctx_gh_401")
+                .env("FAKE_GH_401_STDERR", stderr)
+                .output_when_ready();
+            assert!(
+                !out.status.success(),
+                "a failed merge must keep its exit status"
+            );
+            let stderr_out = String::from_utf8_lossy(&out.stderr);
+            assert!(stderr_out.contains("LODY_GITHUB_AUTH=local gh"));
+            let recorded = requests.lock().unwrap().clone();
+            let reject = recorded
+                .iter()
+                .find(|req| req.starts_with("POST /github-token/reject "))
+                .expect("reject must be called before exiting");
+            assert!(reject.contains("\"invalidatedToken\":\"synth_personal_tok\""));
+            assert!(reject.contains("\"contextToken\":\"ctx_gh_401\""));
+            assert!(!stderr_out.contains("synth_personal_tok"));
+        }
         server.abort();
     }
 

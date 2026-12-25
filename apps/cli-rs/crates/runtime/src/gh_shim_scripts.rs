@@ -152,6 +152,7 @@ const createPrViaRest = async (ghCommand, target, parsed, env, attempt) => {
   const created = await runGhCommand(ghCommand, createArgs, { env, stdio: ['ignore', 'pipe', 'pipe'] });
   if (created.stderr) process.stderr.write(created.stderr);
   if (created.error || created.status !== 0) {
+    await rejectPersonalToken(attempt, String(created.stderr || '') + ' ' + String(created.stdout || ''));
     if (
       !created.error &&
       !consumedStdin &&
@@ -165,7 +166,7 @@ const createPrViaRest = async (ghCommand, target, parsed, env, attempt) => {
     console.error('[Lody GitHub] PR creation failed or its outcome is unknown. Check existing PRs before retrying; no identity fallback was attempted.');
     if (
       attempt?.allowLocalAuth &&
-      (isIntegrationPermissionDenied(created.stderr) || /HTTP (401|403)\b/.test(String(created.stderr || '')))
+      (isIntegrationPermissionDenied(created.stderr) || isAuthorizationFailure(created.stderr))
     ) {
       console.error('[Lody GitHub] Machine-owner local gh credentials are permitted in this session. To run with your local gh login directly, re-run with: LODY_GITHUB_AUTH=local gh ...');
     }
@@ -189,6 +190,7 @@ const createPrViaRest = async (ghCommand, target, parsed, env, attempt) => {
   const edited = await runGhCommand(ghCommand, editArgs, { env, stdio: ['ignore', 'pipe', 'pipe'] });
   if (edited.stderr) process.stderr.write(edited.stderr);
   if (edited.error || edited.status !== 0) {
+    await rejectPersonalToken(attempt, edited.stderr);
     console.error('[Lody GitHub] PR was created, but metadata update failed. Edit the existing PR above; do not run create again.');
     return edited.status || 1;
   }
@@ -351,6 +353,20 @@ const main = async () => {
     if (result.status !== 0) {
       const stderr = result.stderr || '';
       const status = /(?:error:|HTTP)\s*(401|403|404|429|500|502|503|504)/i.exec(stderr)?.[1];
+      // A rejected personal token stays cached for minutes; evict it best-effort
+      // before falling through to another identity. Never mask this failure.
+      if (
+        candidate.source === 'personal' &&
+        (status === '401' || /\b401 Unauthorized\b|Bad credentials|Authentication failed/i.test(stderr))
+      ) {
+        try {
+          await requestBroker('/github-token/reject', {
+            repoFullName: repo,
+            contextToken: getContext().contextToken,
+            invalidatedToken: candidate.token,
+          }, 2000);
+        } catch {}
+      }
       const reasons = [
         [/Could not resolve|Name or service not known|nodename nor servname/i, 'dns_lookup_failed'],
         [/SSL certificate|certificate verify|unable to get local issuer/i, 'tls_verification_failed'],
@@ -1031,8 +1047,28 @@ const createdPullRequestUrl = (stdout) => {
 };
 const isIntegrationPermissionDenied = (stderr) =>
   /Resource not accessible by integration|Integration must have\b/i.test(String(stderr || ''));
+// 401/Bad credentials may arrive as 'HTTP 401: ...' (GraphQL) or
+// 'non-200 OK status code: 401 Unauthorized ...' (go-gh REST).
+const isUnauthorizedFailure = (stderr) =>
+  /HTTP 401\b|\b401 Unauthorized\b|Bad credentials/i.test(String(stderr || ''));
+const isAuthorizationFailure = (stderr) =>
+  /HTTP (401|403)\b|\b(401|403) (Unauthorized|Forbidden)\b|Bad credentials/i.test(String(stderr || ''));
+// A rejected personal token otherwise stays cached for minutes. Best-effort,
+// bounded, and never allowed to mask gh's own failure or log the token.
+const rejectPersonalToken = async (attempt, stderr) => {
+  if (attempt?.source !== 'personal' || !attempt.target?.repo || !isUnauthorizedFailure(stderr)) return;
+  const token = attempt.env?.GH_TOKEN;
+  if (!token) return;
+  try {
+    await requestBroker('/github-token/reject', {
+      repoFullName: attempt.target.repo,
+      contextToken: getContext().contextToken,
+      invalidatedToken: token,
+    }, 2000);
+  } catch {}
+};
 const isIdentityScopedFailure = (stderr) =>
-  /HTTP (401|403|404)\b|Bad credentials|Resource not accessible|Could not resolve to a (Repository|PullRequest|Issue)\b|rate limit|SAML/i.test(String(stderr || ''));
+  isAuthorizationFailure(stderr) || /HTTP 404\b|Resource not accessible|Could not resolve to a (Repository|PullRequest|Issue)\b|rate limit|SAML/i.test(String(stderr || ''));
 const isIntegrationDeniedRestBody = (stdout) => {
   const trimmed = String(stdout || '').trim();
   if (!trimmed) return true;
@@ -1075,7 +1111,7 @@ const printFailureGuidance = (attempt, stderr) => {
   const managed = attempt.source === 'personal' || attempt.source === 'app';
   if (managed) {
     console.error('[Lody GitHub] Command failed using Lody-managed ' + attempt.source + ' GitHub App token' + targetLabel + '; no replay because effects may have occurred.');
-    if (attempt.allowLocalAuth && (isIntegrationPermissionDenied(stderr) || /HTTP (401|403)\b/.test(String(stderr || '')))) {
+    if (attempt.allowLocalAuth && (isIntegrationPermissionDenied(stderr) || isAuthorizationFailure(stderr))) {
       console.error('[Lody GitHub] Machine-owner local gh credentials are permitted in this session. To run with your local gh login directly, re-run with: LODY_GITHUB_AUTH=local gh ...');
     }
     return;
@@ -1133,6 +1169,7 @@ const main = async () => {
         return;
       }
       if (result.error) throw result.error;
+      await rejectPersonalToken(attempt, result.stderr);
       lastFailureCode = result.code ?? 1;
       if (attempt.singleAttempt) {
         process.exitCode = lastFailureCode;
@@ -1140,7 +1177,7 @@ const main = async () => {
       }
       const singleApi = args[0] === 'api' && !args.includes('graphql') && !args.includes('--paginate') && !args.includes('--cache');
       const integrationDenied = isIntegrationPermissionDenied(result.stderr);
-      const rejected = /HTTP (401|403|404)\b/.test(result.stderr) || integrationDenied;
+      const rejected = isAuthorizationFailure(result.stderr) || /HTTP 404\b/.test(result.stderr) || integrationDenied;
       const normalized = normalizeRepoArgs(args);
       const readCommands = {
         pr: ['view', 'list', 'status', 'checks', 'diff'],

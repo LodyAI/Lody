@@ -438,6 +438,60 @@ describe('GitHubTokenManager', () => {
       });
     });
 
+    it('remembers a rejected personal candidate so the next lookup asks for a fresh one', async () => {
+      const { clock, manager } = createManager();
+      actionMock
+        .mockResolvedValueOnce({
+          success: true,
+          token: 'personal-old',
+          tokenSource: 'personal',
+          expiresAt: hourFromNow(clock.nowMs),
+        })
+        .mockResolvedValueOnce({
+          success: true,
+          token: 'personal-new',
+          tokenSource: 'personal',
+          expiresAt: hourFromNow(clock.nowMs),
+        });
+      await expect(
+        manager.getCredentialCandidate('org/repo', context, 'personal')
+      ).resolves.toEqual({ token: 'personal-old', tokenSource: 'personal' });
+      manager.invalidate('org/repo', {
+        requesterUserId: 'owner',
+        invalidatedToken: 'personal-old',
+      });
+      await expect(
+        manager.getCredentialCandidate('org/repo', context, 'personal')
+      ).resolves.toEqual({ token: 'personal-new', tokenSource: 'personal' });
+      expect(actionMock.mock.calls[1]?.[1]).toMatchObject({
+        invalidatedPersonalToken: 'personal-old',
+      });
+      // The fresh token clears the remembered rejection; the next lookup reuses it.
+      await expect(
+        manager.getCredentialCandidate('org/repo', context, 'personal')
+      ).resolves.toEqual({ token: 'personal-new', tokenSource: 'personal' });
+      expect(actionMock).toHaveBeenCalledTimes(2);
+    });
+
+    it('does not cache or return a backend answer that repeats the rejected personal token', async () => {
+      const { clock, manager } = createManager();
+      actionMock.mockResolvedValue({
+        success: true,
+        token: 'personal-old',
+        tokenSource: 'personal',
+        expiresAt: hourFromNow(clock.nowMs),
+      });
+      await manager.getCredentialCandidate('org/repo', context, 'personal');
+      manager.invalidate('org/repo', {
+        requesterUserId: 'owner',
+        invalidatedToken: 'personal-old',
+      });
+      await expect(manager.getCredentialCandidate('org/repo', context, 'personal')).rejects.toThrow(
+        'Backend returned an invalidated personal GitHub token'
+      );
+      expect(actionMock).toHaveBeenCalledTimes(2);
+    });
+
     it('does not publish a candidate fetched before invalidation', async () => {
       const { clock, manager } = createManager();
       const stale = deferred<unknown>();
