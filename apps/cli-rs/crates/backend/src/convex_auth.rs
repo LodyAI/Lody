@@ -39,6 +39,12 @@ pub trait ConvexAuthProvider: Send + Sync {
     /// Returns the bearer for the next Convex request, or `None` when signed out.
     async fn convex_bearer(&self) -> PortResult<Option<String>>;
 
+    /// Returns the live Better Auth host session token (never a pre-exchanged Convex JWT)
+    /// when backed by an account login, or `None` when unavailable.
+    async fn host_session_token(&self) -> PortResult<Option<String>> {
+        Ok(None)
+    }
+
     /// Returns a locally cached Convex bearer token without issuing network I/O.
     fn cached_convex_bearer(&self) -> Option<String> {
         None
@@ -82,6 +88,13 @@ impl ConvexAuthProvider for BrokeredConvexAuth {
         }
     }
 
+    async fn host_session_token(&self) -> PortResult<Option<String>> {
+        let raw = self.source.host_auth_token().await?;
+        Ok(raw
+            .map(|t| t.trim().to_string())
+            .filter(|t| !t.is_empty() && !is_three_segment_jwt(t)))
+    }
+
     fn cached_convex_bearer(&self) -> Option<String> {
         self.broker.cached_jwt()
     }
@@ -93,6 +106,102 @@ impl ConvexAuthProvider for BrokeredConvexAuth {
     fn clear_cache(&self) {
         self.broker.clear();
     }
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct BetterAuthOrgMemberReply {
+    #[serde(default)]
+    user_id: Option<String>,
+    #[serde(default)]
+    organization_id: Option<String>,
+    #[serde(default)]
+    role: Option<String>,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct BetterAuthFullOrgReply {
+    #[serde(default)]
+    id: Option<String>,
+    #[serde(default)]
+    members: Vec<BetterAuthOrgMemberReply>,
+}
+
+/// Queries the caller's live Better Auth organization role for `workspace_id`, bound to
+/// `expected_user_id` and `workspace_id`. Never caches the result.
+///
+/// Returns `Ok(None)` when the workspace is not found, the caller is not a member, or the
+/// response is malformed; returns `Err(retryable)` on network/5xx/429/timeout failures.
+pub async fn fetch_better_auth_organization_role(
+    http: &reqwest::Client,
+    auth_issuer_url: &AuthIssuerUrl,
+    host_session_token: &str,
+    workspace_id: &lody_ports::WorkspaceId,
+    expected_user_id: &lody_ports::UserId,
+) -> PortResult<Option<String>> {
+    let token = host_session_token.trim();
+    let expected_uid = expected_user_id.0.trim();
+    if token.is_empty() || is_three_segment_jwt(token) || expected_uid.is_empty() {
+        return Ok(None);
+    }
+    let url = auth_issuer_url.organization_full_url(&workspace_id.0)?;
+    let resp = http
+        .get(&url)
+        .timeout(JWT_EXCHANGE_TIMEOUT)
+        .header(reqwest::header::ACCEPT, "application/json")
+        .bearer_auth(token)
+        .send()
+        .await
+        .map_err(|err| {
+            classify_transport_error("better auth organization role query failed", err)
+        })?;
+    let status = resp.status();
+    let retry_after = parse_retry_after_ms(resp.headers());
+    if status == StatusCode::UNAUTHORIZED {
+        return Err(PortError::auth_revoked(
+            "better auth session expired or invalid",
+        ));
+    }
+    if status == StatusCode::FORBIDDEN || status == StatusCode::NOT_FOUND {
+        return Ok(None);
+    }
+    if !status.is_success() {
+        let body = resp.text().await.unwrap_or_default();
+        return Err(classify_non_success_convex_response(
+            "better auth organization role query",
+            status,
+            &body,
+            retry_after,
+        ));
+    }
+    let raw: Value = match resp.json().await {
+        Ok(val) => val,
+        Err(_) => return Ok(None),
+    };
+    let org_val = raw.get("data").filter(|v| v.is_object()).unwrap_or(&raw);
+    let Ok(parsed) = serde_json::from_value::<BetterAuthFullOrgReply>(org_val.clone()) else {
+        return Ok(None);
+    };
+    if parsed.id.as_deref().map(str::trim) != Some(workspace_id.0.trim()) {
+        return Ok(None);
+    }
+    let role = parsed.members.into_iter().find_map(|member| {
+        if member.user_id.as_deref().map(str::trim) != Some(expected_uid) {
+            return None;
+        }
+        if let Some(org_id) = member.organization_id.as_deref().map(str::trim)
+            && !org_id.is_empty()
+            && org_id != workspace_id.0.trim()
+        {
+            return None;
+        }
+        member
+            .role
+            .map(|r| r.trim().to_string())
+            .filter(|r| !r.is_empty())
+    });
+    Ok(role)
 }
 
 /// Runs `op` with the provider's bearer, retrying once with a fresh bearer when `op`
@@ -204,7 +313,8 @@ struct BetterAuthConvexTokenReply {
     token: Option<String>,
 }
 
-fn is_three_segment_jwt(token: &str) -> bool {
+/// Returns `true` when `token` has the 3-segment dot-separated shape of a JWT.
+pub fn is_three_segment_jwt(token: &str) -> bool {
     let mut parts = token.split('.');
     let (Some(h), Some(p), Some(s)) = (parts.next(), parts.next(), parts.next()) else {
         return false;
@@ -713,6 +823,159 @@ mod tests {
                 .all(|b| !b.contains("better-auth") && !b.contains("issuer-without")),
             "raw Better Auth credentials must never be sent to Convex"
         );
+
+        server_task.abort();
+    }
+
+    #[tokio::test]
+    async fn better_auth_organization_role_binds_workspace_and_account_and_classifies_errors() {
+        use axum::extract::Query;
+        use axum::http::HeaderMap;
+        use std::collections::HashMap;
+
+        async fn handle_org(
+            headers: HeaderMap,
+            Query(q): Query<HashMap<String, String>>,
+        ) -> (axum::http::StatusCode, Json<Value>) {
+            let auth = headers
+                .get(axum::http::header::AUTHORIZATION)
+                .and_then(|v| v.to_str().ok())
+                .unwrap_or("");
+            if auth != "Bearer good-session" {
+                return (
+                    axum::http::StatusCode::UNAUTHORIZED,
+                    Json(json!({ "code": "UNAUTHORIZED" })),
+                );
+            }
+            match q.get("organizationId").map(String::as_str) {
+                Some("ws-ok") => (
+                    axum::http::StatusCode::OK,
+                    Json(json!({
+                        "id": "ws-ok",
+                        "members": [
+                            { "userId": "u-other", "organizationId": "ws-ok", "role": "owner" },
+                            { "userId": "u-me", "organizationId": "ws-ok", "role": "admin,member" }
+                        ]
+                    })),
+                ),
+                Some("ws-mismatch") => (
+                    axum::http::StatusCode::OK,
+                    Json(json!({
+                        "id": "ws-other",
+                        "members": [
+                            { "userId": "u-me", "organizationId": "ws-other", "role": "owner" }
+                        ]
+                    })),
+                ),
+                Some("ws-503") => (
+                    axum::http::StatusCode::SERVICE_UNAVAILABLE,
+                    Json(json!({ "error": "down" })),
+                ),
+                _ => (
+                    axum::http::StatusCode::NOT_FOUND,
+                    Json(json!({ "code": "ORGANIZATION_NOT_FOUND" })),
+                ),
+            }
+        }
+
+        let app = Router::new().route(
+            "/api/auth/organization/get-full-organization",
+            get(handle_org),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind");
+        let addr = listener.local_addr().expect("addr");
+        let server_task = tokio::spawn(async move {
+            drop(axum::serve(listener, app).await);
+        });
+
+        let issuer = AuthIssuerUrl::parse(&format!("http://{addr}")).expect("issuer");
+        let http = reqwest::Client::new();
+
+        // Bound to user + workspace -> returns comma-separated role.
+        let role = fetch_better_auth_organization_role(
+            &http,
+            &issuer,
+            "good-session",
+            &lody_ports::WorkspaceId("ws-ok".to_owned()),
+            &lody_ports::UserId("u-me".to_owned()),
+        )
+        .await
+        .expect("ws-ok");
+        assert_eq!(role.as_deref(), Some("admin,member"));
+
+        // Different account not in members -> None (never leaks u-other's owner role).
+        let missing_user = fetch_better_auth_organization_role(
+            &http,
+            &issuer,
+            "good-session",
+            &lody_ports::WorkspaceId("ws-ok".to_owned()),
+            &lody_ports::UserId("u-stranger".to_owned()),
+        )
+        .await
+        .expect("missing user");
+        assert_eq!(missing_user, None);
+
+        // Mismatched organization id -> None.
+        let mismatch = fetch_better_auth_organization_role(
+            &http,
+            &issuer,
+            "good-session",
+            &lody_ports::WorkspaceId("ws-mismatch".to_owned()),
+            &lody_ports::UserId("u-me".to_owned()),
+        )
+        .await
+        .expect("mismatch");
+        assert_eq!(mismatch, None);
+
+        // 404 -> None.
+        let not_found = fetch_better_auth_organization_role(
+            &http,
+            &issuer,
+            "good-session",
+            &lody_ports::WorkspaceId("ws-missing".to_owned()),
+            &lody_ports::UserId("u-me".to_owned()),
+        )
+        .await
+        .expect("404");
+        assert_eq!(not_found, None);
+
+        // 503 -> retryable error (not Ok(None), not Forbidden).
+        let err_503 = fetch_better_auth_organization_role(
+            &http,
+            &issuer,
+            "good-session",
+            &lody_ports::WorkspaceId("ws-503".to_owned()),
+            &lody_ports::UserId("u-me".to_owned()),
+        )
+        .await
+        .expect_err("503 must error");
+        assert!(err_503.disposition.is_retryable());
+
+        // 401 -> Unauthorized.
+        let err_401 = fetch_better_auth_organization_role(
+            &http,
+            &issuer,
+            "bad-session",
+            &lody_ports::WorkspaceId("ws-ok".to_owned()),
+            &lody_ports::UserId("u-me".to_owned()),
+        )
+        .await
+        .expect_err("401 must error");
+        assert_eq!(err_401.kind, PortErrorKind::Unauthorized);
+
+        // 3-segment JWT is not sent to Better Auth -> Ok(None).
+        let jwt_none = fetch_better_auth_organization_role(
+            &http,
+            &issuer,
+            "a.b.c",
+            &lody_ports::WorkspaceId("ws-ok".to_owned()),
+            &lody_ports::UserId("u-me".to_owned()),
+        )
+        .await
+        .expect("jwt ignored");
+        assert_eq!(jwt_none, None);
 
         server_task.abort();
     }

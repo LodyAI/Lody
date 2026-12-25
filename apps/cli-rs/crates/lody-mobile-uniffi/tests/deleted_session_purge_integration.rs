@@ -973,6 +973,10 @@ mod delete_permission_tests {
         profile: lody_core::ServerProfile,
         user_id: Option<String>,
         visibility: Option<WorkspaceVisibilityFacts>,
+        sticky_role: Mutex<Option<String>>,
+        role_sequence: Mutex<VecDeque<PortResult<Option<String>>>>,
+        visibility_error: Mutex<Option<PortError>>,
+        role_delay: Option<Duration>,
     }
 
     impl PermBackend {
@@ -984,6 +988,10 @@ mod delete_permission_tests {
                 profile,
                 user_id: user_id.map(ToOwned::to_owned),
                 visibility,
+                sticky_role: Mutex::new(None),
+                role_sequence: Mutex::new(VecDeque::new()),
+                visibility_error: Mutex::new(None),
+                role_delay: None,
             }
         }
 
@@ -992,7 +1000,24 @@ mod delete_permission_tests {
                 profile: test_profile("inst-perm-local", None),
                 user_id: user_id.map(ToOwned::to_owned),
                 visibility: None,
+                sticky_role: Mutex::new(None),
+                role_sequence: Mutex::new(VecDeque::new()),
+                visibility_error: Mutex::new(None),
+                role_delay: None,
             }
+        }
+
+        fn set_role(&self, role: Option<&str>) {
+            *self.sticky_role.lock().expect("lock") = role.map(ToOwned::to_owned);
+            self.role_sequence.lock().expect("lock").clear();
+        }
+
+        fn set_role_sequence(&self, seq: Vec<PortResult<Option<String>>>) {
+            *self.role_sequence.lock().expect("lock") = seq.into();
+        }
+
+        fn set_visibility_error(&self, err: Option<PortError>) {
+            *self.visibility_error.lock().expect("lock") = err;
         }
     }
 
@@ -1016,6 +1041,20 @@ mod delete_permission_tests {
         async fn current_user_id(&self) -> PortResult<Option<UserId>> {
             Ok(self.user_id.clone().map(UserId))
         }
+
+        async fn fetch_ordinary_workspace_role(
+            &self,
+            _workspace_id: &WorkspaceId,
+            _expected_user_id: &UserId,
+        ) -> PortResult<Option<String>> {
+            if let Some(delay) = self.role_delay {
+                tokio::time::sleep(delay).await;
+            }
+            if let Some(next) = self.role_sequence.lock().expect("lock").pop_front() {
+                return next;
+            }
+            Ok(self.sticky_role.lock().expect("lock").clone())
+        }
     }
 
     #[async_trait]
@@ -1034,6 +1073,9 @@ mod delete_permission_tests {
             &self,
             _workspace_id: &WorkspaceId,
         ) -> PortResult<WorkspaceVisibilityFacts> {
+            if let Some(err) = self.visibility_error.lock().expect("lock").clone() {
+                return Err(err);
+            }
             self.visibility
                 .clone()
                 .ok_or_else(|| PortError::capability_unavailable("workspace_visibility"))
@@ -1051,8 +1093,7 @@ mod delete_permission_tests {
             self
         }
         fn workspace_visibility(&self) -> Option<&dyn WorkspaceVisibilityPort> {
-            self.visibility
-                .is_some()
+            (self.visibility.is_some() || self.visibility_error.lock().expect("lock").is_some())
                 .then_some(self as &dyn WorkspaceVisibilityPort)
         }
     }
@@ -1719,6 +1760,246 @@ mod delete_permission_tests {
         assert_eq!(busy.kind, PortErrorKind::Conflict);
         assert_eq!(busy.message, "session_busy");
         assert!(!is_meta_doc_deleted(&ns, "s-self-busy").await);
+
+        // 6. Ordinary workspace roles: owner, admin, comma-separated "admin,member" may delete
+        //    other/unowned/no-computer-access conversations; member & malformed roles fail closed.
+        for (label, role_str, expected_allow) in [
+            ("owner", Some("owner"), true),
+            ("admin", Some("admin"), true),
+            ("comma-admin", Some("member, admin"), true),
+            ("member", Some("member"), false),
+            ("unknown", None, false),
+            ("malformed", Some("owner,bogus"), false),
+        ] {
+            backend.set_role(role_str);
+            for (kind, uid, machine_id) in [
+                ("other-noaccess", Some("user-bob"), "m-denied"),
+                ("unowned-noaccess", None, "m-denied"),
+                ("self-noaccess", Some("user-alice"), "m-denied"),
+            ] {
+                let sid = format!("s-ord-{label}-{kind}");
+                seed_meta_session(&ns, &sid, uid, None, machine_id, None, "idle").await;
+                let res = runtime
+                    .runtime_call(
+                        Some(&ws),
+                        "deleteSession",
+                        json!({ "workspaceId": ws.0, "sessionId": sid }),
+                    )
+                    .await;
+                if expected_allow {
+                    assert!(
+                        res.is_ok(),
+                        "ordinary {label}/{kind} expected allow: {res:?}"
+                    );
+                    assert!(is_meta_doc_deleted(&ns, &sid).await);
+                } else {
+                    let err = res.expect_err(&format!("ordinary {label}/{kind} must deny"));
+                    assert_eq!(err.kind, PortErrorKind::Forbidden);
+                    assert_eq!(err.message, "session_delete_denied");
+                    assert!(!is_meta_doc_deleted(&ns, &sid).await);
+                }
+            }
+        }
+
+        // 7. In-flight demotion in an ordinary workspace (Admin on preflight -> Member on pre-write).
+        seed_meta_session(
+            &ns,
+            "s-ord-demoted",
+            Some("user-bob"),
+            None,
+            "m-denied",
+            None,
+            "idle",
+        )
+        .await;
+        backend.set_role_sequence(vec![
+            Ok(Some("admin".to_owned())),
+            Ok(Some("member".to_owned())),
+        ]);
+        let demoted_err = runtime
+            .runtime_call(
+                Some(&ws),
+                "deleteSession",
+                json!({ "workspaceId": ws.0, "sessionId": "s-ord-demoted" }),
+            )
+            .await
+            .expect_err("demoted ordinary admin must be refused");
+        assert_eq!(demoted_err.kind, PortErrorKind::Forbidden);
+        assert_eq!(demoted_err.message, "session_delete_denied");
+        assert!(!is_meta_doc_deleted(&ns, "s-ord-demoted").await);
+
+        runtime.stop().await.expect("stop runtime");
+    }
+
+    #[tokio::test]
+    async fn delete_session_offline_or_transient_verify_failure_is_retryable_not_denied() {
+        let dir = make_temp_dir("delete-perm-offline");
+        let engine = RepoEngine::open_dir(&dir).expect("open real RepoEngine");
+        let repo_client = engine.connect_in_process(ClientOptions::default());
+        let ws = WorkspaceId("ws-offline-verify".to_string());
+        let ns = repo_client.namespace(ws.0.clone(), NamespaceConfig::default());
+        seed_meta_session(&ns, "s-own", Some("user-alice"), None, "m-ok", None, "idle").await;
+
+        let backend = Arc::new(PermBackend::cloud(Some("user-alice"), None));
+        let e2ee = Arc::new(PlaintextE2eeEngine::new([0x11u8; 32]));
+        e2ee.set_plaintext(&ws);
+        let runtime = Arc::new(LodyClientRuntime::new(
+            repo_client.clone(),
+            backend.clone(),
+            Arc::new(RpcHostBridge {
+                rpc: Arc::new(NoopRpcPort),
+            }),
+            e2ee,
+            Arc::new(VirtualClock::new(1_700_000_000_000)),
+        ));
+        runtime
+            .start(ClientStartConfig {
+                server_profile: backend.profile.clone(),
+                base_data_dir: dir.to_path_buf(),
+                initial_workspace_id: None,
+                read_only_offline: false,
+            })
+            .await
+            .expect("start runtime");
+        attach_workspace(&runtime, &ws).await;
+
+        // A. Visibility query fails with a transient offline error -> retryable verify error, NOT denied.
+        backend.set_role(Some("member"));
+        backend.set_visibility_error(Some(PortError::retryable(
+            "network unreachable",
+            Some(1500),
+        )));
+        let err = runtime
+            .runtime_call(
+                Some(&ws),
+                "deleteSession",
+                json!({ "workspaceId": ws.0, "sessionId": "s-own" }),
+            )
+            .await
+            .expect_err("offline visibility failure must fail closed");
+        assert_eq!(err.kind, PortErrorKind::Unavailable);
+        assert!(err.disposition.is_retryable());
+        assert_eq!(err.message, "session_delete_verify_unavailable");
+        assert_eq!(err.retry_after_ms(), Some(1500));
+        assert!(!is_meta_doc_deleted(&ns, "s-own").await);
+
+        // B. Role query fails with a transient offline error -> retryable verify error, NOT denied.
+        backend.set_visibility_error(None);
+        backend.set_role_sequence(vec![Err(PortError::retryable("dns failed", None))]);
+        let err = runtime
+            .runtime_call(
+                Some(&ws),
+                "deleteSession",
+                json!({ "workspaceId": ws.0, "sessionId": "s-own" }),
+            )
+            .await
+            .expect_err("offline role failure must fail closed");
+        assert_eq!(err.kind, PortErrorKind::Unavailable);
+        assert!(err.disposition.is_retryable());
+        assert_eq!(err.message, "session_delete_verify_unavailable");
+        assert!(!is_meta_doc_deleted(&ns, "s-own").await);
+
+        runtime.stop().await.expect("stop runtime");
+    }
+
+    #[tokio::test]
+    async fn delete_session_succeeds_under_continuous_unrelated_meta_writes() {
+        let dir = make_temp_dir("delete-perm-busy-meta");
+        let engine = RepoEngine::open_dir(&dir).expect("open real RepoEngine");
+        let repo_client = engine.connect_in_process(ClientOptions::default());
+        let ws = WorkspaceId("ws-busy-meta".to_string());
+        let ns = repo_client.namespace(ws.0.clone(), NamespaceConfig::default());
+        seed_meta_session(
+            &ns,
+            "s-target",
+            Some("user-bob"),
+            None,
+            "m-no",
+            None,
+            "idle",
+        )
+        .await;
+        seed_meta_session(&ns, "s-noisy", Some("user-bob"), None, "m-no", None, "idle").await;
+
+        let mut backend_raw = PermBackend::cloud(Some("user-alice"), None);
+        backend_raw.role_delay = Some(Duration::from_millis(25));
+        let backend = Arc::new(backend_raw);
+        backend.set_role(Some("admin"));
+        let e2ee = Arc::new(PlaintextE2eeEngine::new([0x11u8; 32]));
+        e2ee.set_plaintext(&ws);
+        let runtime = Arc::new(LodyClientRuntime::new(
+            repo_client.clone(),
+            backend.clone(),
+            Arc::new(RpcHostBridge {
+                rpc: Arc::new(NoopRpcPort),
+            }),
+            e2ee,
+            Arc::new(VirtualClock::new(1_700_000_000_000)),
+        ));
+        runtime
+            .start(ClientStartConfig {
+                server_profile: backend.profile.clone(),
+                base_data_dir: dir.to_path_buf(),
+                initial_workspace_id: None,
+                read_only_offline: false,
+            })
+            .await
+            .expect("start runtime");
+        attach_workspace(&runtime, &ws).await;
+
+        // Continuously mutate unrelated Meta rows on `s-noisy` while `deleteSession` runs.
+        let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let stop_bg = Arc::clone(&stop);
+        let ns_bg = repo_client.namespace(ws.0.clone(), NamespaceConfig::default());
+        let noisy_doc = session_doc_id(&SessionId("s-noisy".to_owned()));
+        let writer_task = tokio::spawn(async move {
+            let mut tick = 1u64;
+            while !stop_bg.load(std::sync::atomic::Ordering::Relaxed) {
+                drop(
+                    ns_bg
+                        .meta()
+                        .batch(
+                            vec![
+                                set_doc_meta_field(
+                                    &noisy_doc,
+                                    "lastMessageAt",
+                                    wire_val(&json!(tick)),
+                                ),
+                                set_doc_meta_field(
+                                    &noisy_doc,
+                                    "status",
+                                    wire_val(&json!({
+                                        "type": if tick.is_multiple_of(2) { "running" } else { "idle" }
+                                    })),
+                                ),
+                            ],
+                            None,
+                        )
+                        .await,
+                );
+                tick += 1;
+                tokio::task::yield_now().await;
+            }
+            tick
+        });
+
+        runtime
+            .runtime_call(
+                Some(&ws),
+                "deleteSession",
+                json!({ "workspaceId": ws.0, "sessionId": "s-target" }),
+            )
+            .await
+            .expect("deleteSession must succeed despite continuous unrelated Meta writes");
+
+        stop.store(true, std::sync::atomic::Ordering::Relaxed);
+        let ticks = writer_task.await.expect("join noisy writer");
+        assert!(
+            ticks > 5,
+            "expected continuous unrelated Meta writes, got {ticks}"
+        );
+        assert!(is_meta_doc_deleted(&ns, "s-target").await);
+        assert!(!is_meta_doc_deleted(&ns, "s-noisy").await);
 
         runtime.stop().await.expect("stop runtime");
     }

@@ -1518,3 +1518,148 @@ async fn desktop_meta_delete_doc_enforces_permanent_session_delete_permission() 
         .expect("verified encrypted admin may delete without machine access");
     assert_eq!(res["outcome"], json!("committed"));
 }
+
+#[tokio::test]
+async fn desktop_meta_delete_doc_on_already_deleted_session_is_noop() {
+    let ws = WorkspaceId("ws-desktop-noop".to_owned());
+    let tmp = TestTempDir::new("desktop-noop");
+    let clock = Arc::new(VirtualClock::new(61_000));
+    let backend = Arc::new(MockControlBackend::cloud(
+        Some("me"),
+        WorkspaceVisibilityFacts::default(),
+    ));
+    let e2ee = Arc::new(MockE2eeEngine::new(
+        &ws,
+        WorkspaceSecurityMode::Plaintext,
+        DesktopEncryptedWorkspaceState {
+            membership_id: None,
+            may_write: true,
+            upgrade_required: false,
+            ledger_head_hex: None,
+        },
+    ));
+    let mut rows = BTreeMap::new();
+    rows.insert(
+        "session-already-gone".to_owned(),
+        json!({ "userId": "other", "machineId": "b" }),
+    );
+    // Custom fake repo where `["e", "session-already-gone"]` is already `false`.
+    let (client_io, server_io) = duplex(128 * 1024);
+    let (mut reader, mut writer) = tokio::io::split(server_io);
+    drop(tokio::spawn(async move {
+        let mut len_buf = [0u8; 4];
+        while reader.read_exact(&mut len_buf).await.is_ok() {
+            let len = u32::from_be_bytes(len_buf) as usize;
+            let mut body = vec![0u8; len];
+            if reader.read_exact(&mut body).await.is_err() {
+                break;
+            }
+            let Ok(env) = decode_json_body::<ClientEnvelope>(&body) else {
+                break;
+            };
+            let data = match env.request {
+                ClientRequest::FlockScanPage { .. } => RpcResult::FlockPage {
+                    tx_id: TxId(1),
+                    room_tx_id: TxId(1),
+                    page: FlockReadPage {
+                        examined_rows: 1,
+                        examined_bytes: 0,
+                        entries: vec![FlockStateEntry {
+                            key: vec![
+                                to_wire_value(&json!("e")),
+                                to_wire_value(&json!("session-already-gone")),
+                            ],
+                            value: to_wire_value(&json!(false)),
+                            deleted: false,
+                        }],
+                        cursor: None,
+                        eof: true,
+                    },
+                },
+                ClientRequest::FlockReadMany { selectors, .. } => {
+                    let results = selectors
+                        .into_iter()
+                        .map(|_| {
+                            vec![FlockStateEntry {
+                                key: vec![
+                                    to_wire_value(&json!("e")),
+                                    to_wire_value(&json!("session-already-gone")),
+                                ],
+                                value: to_wire_value(&json!(false)),
+                                deleted: false,
+                            }]
+                        })
+                        .collect();
+                    RpcResult::FlockReadMany {
+                        tx_id: TxId(1),
+                        room_tx_id: TxId(1),
+                        results,
+                        read_set: "1".to_string(),
+                    }
+                }
+                ClientRequest::FlockScan { .. } => RpcResult::FlockEntries {
+                    tx_id: TxId(1),
+                    room_tx_id: TxId(1),
+                    entries: Vec::new(),
+                },
+                ClientRequest::GetRemoteStatus { .. } => RpcResult::RemoteStatusSnapshot {
+                    statuses: Vec::new(),
+                },
+                _ => RpcResult::Ack {
+                    tx_id: TxId(1),
+                    room_tx_id: TxId(1),
+                    receiving_held: false,
+                },
+            };
+            let msg = ServerMessage::Ok {
+                req_id: env.req_id,
+                data,
+            };
+            if let Ok(frame) = encode_length_prefixed(&msg)
+                && writer.write_all(&frame).await.is_err()
+            {
+                break;
+            }
+        }
+    }));
+    let repo = RepoClient::new(
+        Box::new(FramedStreamTransport::new(client_io)),
+        ClientOptions::default(),
+    );
+    let profile = backend.profile().clone();
+    let runtime = Arc::new(LodyClientRuntime::new(
+        repo,
+        backend,
+        Arc::new(StubHostBridge),
+        e2ee,
+        clock as Arc<dyn ClockPort>,
+    ));
+    runtime
+        .start(ClientStartConfig {
+            server_profile: profile,
+            base_data_dir: tmp.path().to_path_buf(),
+            initial_workspace_id: None,
+            read_only_offline: false,
+        })
+        .await
+        .expect("start runtime");
+    drop(
+        runtime
+            .attach_workspace(&ws, None)
+            .await
+            .expect("attach workspace"),
+    );
+    let window = Arc::new(DesktopWindow::new(Arc::clone(&runtime), Arc::new(|_| {})));
+
+    let res = window
+        .execute(
+            "commit",
+            json!({
+                "workspaceId": ws.0,
+                "command": { "kind": "delete-doc", "docId": "session-already-gone" }
+            }),
+        )
+        .await
+        .expect("deleting an already-deleted session must remain a successful no-op");
+    assert_eq!(res["outcome"], json!("committed"));
+}

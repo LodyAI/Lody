@@ -68,6 +68,21 @@ impl ConvexAuthProvider for ProfileE2eeCloudRpc {
         Ok(Some(jwt))
     }
 
+    async fn host_session_token(&self) -> PortResult<Option<String>> {
+        if self.bearer_token.is_some() {
+            return Ok(None);
+        }
+        let session = self
+            .host
+            .current_auth_token_for_origin(&self.server_id, self.target_origin.as_deref())
+            .await?;
+        Ok(session
+            .map(|token| token.trim().to_string())
+            .filter(|token| {
+                !token.is_empty() && !lody_backend::convex_auth::is_three_segment_jwt(token)
+            }))
+    }
+
     fn cached_convex_bearer(&self) -> Option<String> {
         self.broker.cached_jwt()
     }

@@ -353,6 +353,25 @@ impl AuthIssuerUrl {
     pub fn convex_token_exchange_url(&self) -> String {
         format!("{}/api/auth/convex/token", self.0)
     }
+
+    /// Returns the Better Auth organization lookup URL for one workspace
+    /// (`/api/auth/organization/get-full-organization?organizationId=<workspace_id>`).
+    pub fn organization_full_url(&self, workspace_id: &str) -> PortResult<String> {
+        let mut parsed = Url::parse(&format!(
+            "{}/api/auth/organization/get-full-organization",
+            self.0
+        ))
+        .map_err(|e| {
+            PortError::new(
+                PortErrorKind::InvalidInput,
+                format!("invalid auth_issuer_url '{}': {e}", self.0),
+            )
+        })?;
+        parsed
+            .query_pairs_mut()
+            .append_pair("organizationId", workspace_id);
+        Ok(parsed.to_string())
+    }
 }
 
 define_origin_newtype! {

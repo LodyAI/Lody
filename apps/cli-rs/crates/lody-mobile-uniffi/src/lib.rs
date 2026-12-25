@@ -484,6 +484,12 @@ fn map_runtime_call_error(method: &str, err: lody_ports::PortError) -> MobileCli
     {
         return MobileClientError::new("session_delete_denied", err.message);
     }
+    if matches!(method, "deleteSession" | "delete")
+        && err.code == lody_ports::ErrorCode::UpstreamUnavailable
+        && err.message == "session_delete_verify_unavailable"
+    {
+        return MobileClientError::new("session_delete_verify_unavailable", err.message);
+    }
     if err.code == lody_ports::ErrorCode::CapabilityUnavailable
         && !lody_mobile_projection::is_supported_method(method)
     {

@@ -30,10 +30,18 @@ mod tests {
             MobileClientError::conflict("stale")
         );
         let delete_denied = PortError::new(PortErrorKind::Forbidden, "session_delete_denied");
+        let delete_offline = PortError::retryable("session_delete_verify_unavailable", Some(1000));
         for method in ["deleteSession", "delete"] {
             assert_eq!(
                 map_runtime_call_error(method, delete_denied.clone()),
                 MobileClientError::new("session_delete_denied", "session_delete_denied")
+            );
+            assert_eq!(
+                map_runtime_call_error(method, delete_offline.clone()),
+                MobileClientError::new(
+                    "session_delete_verify_unavailable",
+                    "session_delete_verify_unavailable"
+                )
             );
         }
         assert_eq!(

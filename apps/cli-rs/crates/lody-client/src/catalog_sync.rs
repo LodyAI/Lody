@@ -1042,51 +1042,22 @@ impl WorkspaceCatalogCoordinator {
         .await
     }
 
-    /// Async Meta CAS loop that always scans `RoomKey::meta()` fresh on every attempt before
-    /// running `build_ops` and committing under `WritePrecondition::Cas`.
-    pub(crate) async fn mutate_meta_cas_async<T, F, Fut>(
+    /// Publishes already-committed Meta operations (e.g. from `FlockBatchConditional`) into the
+    /// local `MetaRoomCache` and notifies catalog subscribers.
+    pub(crate) async fn publish_committed_meta_ops(
         self: &Arc<Self>,
-        op_name: &str,
-        mut build_ops: F,
-    ) -> PortResult<T>
-    where
-        F: FnMut(Vec<FlockRow>) -> Fut,
-        Fut: std::future::Future<Output = PortResult<(Vec<FlockOp>, T)>>,
-    {
-        for _attempt in 0..META_CAS_RETRIES {
-            let ns = self.namespace();
-            let scan =
-                scan_flock_room_all(&self.repo_client, &self.workspace_id, RoomKey::meta()).await?;
-            let base_tx_id = scan.room_tx_id;
-            let meta_rows = map_to_flock_rows(&scan.rows);
-
-            let (meta_ops, value) = build_ops(meta_rows).await?;
-            if meta_ops.is_empty() {
-                self.install_meta_baseline_scan(scan);
-                return Ok(value);
-            }
-
-            let pre = WritePrecondition::Cas {
-                expected_room_tx_id: base_tx_id,
-            };
-            let committed_meta = match ns.meta().batch(meta_ops.clone(), Some(pre)).await {
-                Ok(ack) => CommittedMeta {
-                    ops: meta_ops,
-                    tx_id: ack.room_tx_id,
-                },
-                Err(err) if is_precondition_failed(&err) => continue,
-                Err(err) => return Err(map_client_err(err)),
-            };
-
-            self.commit_and_publish_local(Some(scan), Some(committed_meta), &[])
-                .await?;
-            return Ok(value);
-        }
-
-        Err(PortError::new(
-            PortErrorKind::Conflict,
-            format!("{op_name} conflicted after {META_CAS_RETRIES} CAS retries"),
-        ))
+        ops: Vec<FlockOp>,
+        room_tx_id: TxId,
+    ) -> PortResult<()> {
+        self.commit_and_publish_local(
+            None,
+            Some(CommittedMeta {
+                ops,
+                tx_id: room_tx_id,
+            }),
+            &[],
+        )
+        .await
     }
 
     /// Unified Meta CAS + optional Workspace Flock mutation + atomic local cache commit & publish.

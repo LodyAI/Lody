@@ -399,6 +399,30 @@ impl AuthAndAccessPort for MobileConvexControlBackend {
         Ok(parse_jwt_sub(&resolved).map(UserId))
     }
 
+    async fn fetch_ordinary_workspace_role(
+        &self,
+        workspace_id: &WorkspaceId,
+        expected_user_id: &UserId,
+    ) -> PortResult<Option<String>> {
+        if self.inner.read_only_offline {
+            return Err(PortError::retryable("client is offline", None));
+        }
+        let (host_token, backend) = self.inner.live_better_auth_backend().await?;
+        let Some(host_token) = host_token
+            .map(|t| t.trim().to_string())
+            .filter(|t| !t.is_empty() && !lody_backend::convex_auth::is_three_segment_jwt(t))
+        else {
+            return Ok(None);
+        };
+        backend
+            .fetch_ordinary_workspace_role_with_host_session(
+                &host_token,
+                workspace_id,
+                expected_user_id,
+            )
+            .await
+    }
+
     fn cached_user_id(&self) -> Option<UserId> {
         if let Some(ref uid) = self.inner.fallback_user_id {
             let trimmed = uid.0.trim();
