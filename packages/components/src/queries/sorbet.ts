@@ -19,10 +19,14 @@ import type {
 import type { WorkspaceRuntime } from '@/atoms/runtime';
 import type { AuthenticationMethod } from '@/components/harness/catalog';
 import type {
+  ConfigurableEndpoint,
   Credential,
   CustomProvider,
+  EndpointAuthMode,
+  EndpointKind,
   EndpointProtocol,
   HostSettingsStatus,
+  LocalGatewayProbeResult,
   SorbetModel,
 } from '@/components/harness/store';
 import { machineRpcKeys } from '@/lib/query-client';
@@ -169,6 +173,10 @@ export const sorbetQueryKeys = {
       configId,
       'models',
     ] as const,
+  providerEndpoints: (workspaceId: string, machineId: string) =>
+    [...machineRpcKeys.machine(workspaceId, machineId), 'sorbet', 'provider-endpoints'] as const,
+  localProbe: (workspaceId: string, machineId: string) =>
+    [...machineRpcKeys.machine(workspaceId, machineId), 'sorbet', 'local-probe'] as const,
 };
 
 export function sorbetAuthCatalogQueryOptions(args: {
@@ -259,6 +267,11 @@ export function sorbetProvidersQueryOptions(args: {
         name: provider.name,
         protocol: provider.protocol as EndpointProtocol,
         baseUrl: provider.baseUrl,
+        ...(provider.authMode !== undefined
+          ? { authMode: provider.authMode as EndpointAuthMode }
+          : {}),
+        ...(provider.kind !== undefined ? { kind: provider.kind as EndpointKind } : {}),
+        ...(provider.presetId !== undefined ? { presetId: provider.presetId } : {}),
         models: provider.models.map((model) => ({ id: model.id, name: model.name })),
       }));
     },
@@ -292,6 +305,60 @@ export function sorbetModelsQueryOptions(args: {
         throw new Error('Unexpected models response');
       }
       return result.models;
+    },
+  });
+}
+
+export function sorbetProviderEndpointsQueryOptions(args: {
+  runtime: WorkspaceRuntime | null;
+  workspaceId: string;
+  machineId: MachineId | null;
+  configId: AgentConfigId | null;
+  enabled: boolean;
+}) {
+  const { runtime, workspaceId, machineId, configId, enabled } = args;
+  return queryOptions<ConfigurableEndpoint[]>({
+    queryKey: sorbetQueryKeys.providerEndpoints(workspaceId, machineId ?? ''),
+    enabled: Boolean(enabled && runtime && machineId),
+    queryFn: async () => {
+      if (!runtime || !machineId) {
+        throw new Error('Sorbet provider endpoints unavailable');
+      }
+      const result = await runtime.requestLocalSorbetProviders(machineId, {
+        method: 'sorbet/provider-endpoints-list',
+        params: configId ? { configId } : {},
+      });
+      if (result.type !== 'sorbet/provider-endpoints-list') {
+        throw new Error('Unexpected provider endpoints response');
+      }
+      return result.endpoints;
+    },
+  });
+}
+
+export function sorbetLocalProbeQueryOptions(args: {
+  runtime: WorkspaceRuntime | null;
+  workspaceId: string;
+  machineId: MachineId | null;
+  enabled: boolean;
+}) {
+  const { runtime, workspaceId, machineId, enabled } = args;
+  return queryOptions<LocalGatewayProbeResult[]>({
+    queryKey: sorbetQueryKeys.localProbe(workspaceId, machineId ?? ''),
+    enabled: Boolean(enabled && runtime && machineId),
+    staleTime: 15_000,
+    queryFn: async () => {
+      if (!runtime || !machineId) {
+        throw new Error('Local gateway probe unavailable');
+      }
+      const result = await runtime.requestLocalSorbetProviders(machineId, {
+        method: 'sorbet/local-providers-probe',
+        params: {},
+      });
+      if (result.type !== 'sorbet/local-providers-probe') {
+        throw new Error('Unexpected local probe response');
+      }
+      return result.results;
     },
   });
 }

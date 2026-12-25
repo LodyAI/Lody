@@ -58,7 +58,8 @@ export function providerAppearance(id: string, name: string) {
 export function providerRows(
   methods: AuthenticationMethod[],
   connectedIds: string[] = [],
-  customIds: string[] = []
+  customIds: string[] = [],
+  overriddenIds: string[] = []
 ): Provider[] {
   const rows = new Map<string, Provider>();
   for (const method of methods) {
@@ -79,7 +80,7 @@ export function providerRows(
     ...customIds,
     ...methods.filter((method) => method.isCustom).map((method) => method.providerId),
   ]);
-  for (const id of connectedIds) {
+  for (const id of [...connectedIds, ...overriddenIds]) {
     if (!rows.has(id) && !custom.has(id)) {
       rows.set(id, { ...providerAppearance(id, id), kind: 'token', methods: [] });
     }

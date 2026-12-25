@@ -55,6 +55,9 @@ const agentStore = vi.hoisted(() => ({
 }));
 const machine = vi.hoisted(() => ({
   supportsEdit: true,
+  supportsAuthMode: true,
+  supportsEndpoints: true,
+  supportsLocalProviders: true,
   discovered: [] as Array<{
     selector: string;
     providerId: string;
@@ -62,6 +65,14 @@ const machine = vi.hoisted(() => ({
     displayName: string;
   }>,
   hostPatches: [] as Array<Record<string, unknown>>,
+  createdEndpoints: [] as Array<Record<string, unknown>>,
+  endpointOverrides: [] as Array<{
+    providerId: string;
+    apiType?: string;
+    baseUrl?: string;
+    action: 'set' | 'reset';
+  }>,
+  localScans: 0,
 }));
 const mockSorbet = vi.hoisted(() => {
   const listeners = new Set<() => void>();
@@ -73,6 +84,9 @@ const mockSorbet = vi.hoisted(() => {
     models: [],
     authenticationMethods: [],
     authenticationStatus: 'ready',
+    configurableEndpoints: [],
+    localProbeResults: [],
+    localProbeScanning: false,
   });
   const initialHost = (): Omit<SorbetHostSettingsState, 'update' | 'retry'> => ({
     settings: null,
@@ -140,10 +154,22 @@ const mockSorbet = vi.hoisted(() => {
 vi.mock('../src/components/harness/sorbet', () => {
   const actions = {
     disconnect: async () => {},
-    createEndpoint: async () => '',
+    createEndpoint: async (endpoint: Record<string, unknown>) => {
+      machine.createdEndpoints.push(endpoint);
+      return 'created-endpoint-1';
+    },
     checkEndpoint: async () => undefined,
     reloadMethods: async () => {},
     deleteEndpoint: async () => {},
+    setProviderEndpoint: async (providerId: string, apiType: string, baseUrl: string) => {
+      machine.endpointOverrides.push({ providerId, apiType, baseUrl, action: 'set' });
+    },
+    resetProviderEndpoint: async (providerId: string) => {
+      machine.endpointOverrides.push({ providerId, action: 'reset' });
+    },
+    scanLocalProviders: async () => {
+      machine.localScans += 1;
+    },
     refresh: async (providerId?: string) => {
       const state = mockSorbet.getState();
       mockSorbet.applyRemote({
@@ -177,9 +203,16 @@ vi.mock('../src/components/harness/sorbet', () => {
   return {
     SorbetBridge: ({ children }: { children: React.ReactNode }) => children,
     useSorbetTarget: () => null,
-    useSorbetManagementTarget: () => null,
+    useSorbetManagementTarget: () => ({
+      machineId: 'machine-a',
+      configId: 'cfg-sorbet',
+      config: { id: 'cfg-sorbet', cliType: 'builtin', agentType: 'sorbet' },
+    }),
     useHarnessMachine: () => ({ machine: { id: 'machine-a' } }),
     supportsSorbetEndpointEdit: () => machine.supportsEdit,
+    supportsSorbetProviderAuthMode: () => machine.supportsAuthMode,
+    supportsSorbetProviderEndpoints: () => machine.supportsEndpoints,
+    supportsSorbetLocalProviders: () => machine.supportsLocalProviders,
     useSorbetState: () =>
       useSyncExternalStore(mockSorbet.subscribe, mockSorbet.getState, mockSorbet.getState),
     useSorbetHostSettings: () => {
@@ -1648,6 +1681,209 @@ describe('harness permissions and plugins pages', () => {
     expect(container.textContent).toContain('Not supported by Lody Agent yet');
     const editMode = container.querySelector('[role="radiogroup"][aria-label="Edit mode"]');
     expect(editMode?.getAttribute('aria-disabled')).toBe('true');
+  });
+
+  it('renders local runtimes & gateways separately from custom endpoints and connects detected loopback gateways', async () => {
+    await initI18n('en');
+    machine.createdEndpoints.length = 0;
+    machine.localScans = 0;
+    harness.select('machine-a');
+    mockSorbet.applyRemote({
+      customs: [
+        {
+          id: 'local-ollama-1',
+          name: 'Ollama',
+          protocol: 'openai-completions',
+          baseUrl: 'http://127.0.0.1:11434/v1',
+          authMode: 'none',
+          kind: 'local',
+          presetId: 'ollama',
+          models: [{ id: 'qwen2.5:14b' }],
+        },
+        {
+          id: 'remote-gw-1',
+          name: 'Remote Relay',
+          protocol: 'anthropic-messages',
+          baseUrl: 'https://relay.example.com',
+          authMode: 'api_key',
+          kind: 'custom',
+          models: [],
+        },
+      ],
+      localProbeResults: [
+        {
+          presetId: 'magpie',
+          name: 'Magpie',
+          category: 'gateway',
+          defaultProtocol: 'openai-responses',
+          defaultBaseUrl: 'http://127.0.0.1:3425/v1',
+          protocolOptions: [
+            { protocol: 'openai-responses', baseUrl: 'http://127.0.0.1:3425/v1' },
+            { protocol: 'anthropic-messages', baseUrl: 'http://127.0.0.1:3425' },
+          ],
+          defaultAuthMode: 'optional',
+          status: 'online',
+          discoveredModelCount: 3,
+        },
+        {
+          presetId: 'litellm',
+          name: 'LiteLLM Proxy',
+          category: 'gateway',
+          defaultProtocol: 'openai-completions',
+          defaultBaseUrl: 'http://127.0.0.1:4000/v1',
+          protocolOptions: [
+            { protocol: 'openai-completions', baseUrl: 'http://127.0.0.1:4000/v1' },
+          ],
+          defaultAuthMode: 'optional',
+          status: 'requires_auth',
+        },
+      ],
+    });
+
+    await act(async () => {
+      root.render(<ProvidersPanel />);
+    });
+
+    const text = container.textContent ?? '';
+    expect(text).toContain('Local runtimes & gateways');
+    expect(text).toContain('No key needed');
+    expect(text).toContain('Running · 3 models');
+    expect(text).toContain('Running · API key required');
+    // Ollama must appear once (only under Local, never duplicated under Custom).
+    expect(text.match(/http:\/\/127\.0\.0\.1:11434\/v1/g)).toHaveLength(1);
+
+    const connectButtons = Array.from(container.querySelectorAll('button')).filter(
+      (button) => button.textContent?.trim() === 'Connect'
+    );
+    expect(connectButtons.length).toBeGreaterThanOrEqual(2);
+    await act(async () => {
+      connectButtons[0]?.click();
+    });
+    expect(machine.createdEndpoints[0]).toMatchObject({
+      name: 'Magpie',
+      protocol: 'openai-responses',
+      baseUrl: 'http://127.0.0.1:3425/v1',
+      authMode: 'optional',
+      kind: 'local',
+      presetId: 'magpie',
+    });
+
+    // LiteLLM detected with requires_auth should connect with authMode: 'api_key'.
+    await act(async () => {
+      connectButtons[1]?.click();
+    });
+    expect(machine.createdEndpoints[1]).toMatchObject({
+      name: 'LiteLLM Proxy',
+      authMode: 'api_key',
+      kind: 'local',
+      presetId: 'litellm',
+    });
+
+    // After connecting Magpie under openai-responses, Magpie stays detected for its
+    // remaining anthropic-messages protocol option so the user can add a second row.
+    mockSorbet.applyRemote({
+      customs: [
+        ...mockSorbet.getState().customs,
+        {
+          id: 'local-magpie-openai',
+          name: 'Magpie',
+          protocol: 'openai-responses',
+          baseUrl: 'http://127.0.0.1:3425/v1',
+          authMode: 'optional',
+          kind: 'local',
+          presetId: 'magpie',
+          models: [],
+        },
+      ],
+    });
+    await act(async () => {
+      root.render(<ProvidersPanel />);
+    });
+    expect(container.textContent).toContain('http://127.0.0.1:3425');
+  });
+
+  it('keeps overridden OAuth-only official providers visible and allows restoring even when overridden flag is omitted', async () => {
+    await initI18n('en');
+    machine.endpointOverrides.length = 0;
+    harness.select('machine-a');
+    mockSorbet.applyRemote({
+      authenticationMethods: [],
+      configurableEndpoints: [
+        {
+          providerId: 'openai-codex',
+          supported: ['openai'],
+          required: false,
+          current: { apiType: 'openai', baseUrl: 'http://127.0.0.1:8317/v1' },
+          overridden: true,
+        },
+      ],
+    });
+
+    await act(async () => {
+      root.render(<ProvidersPanel />);
+    });
+
+    expect(container.textContent).toContain('openai-codex');
+    expect(container.textContent).toContain('http://127.0.0.1:8317/v1');
+    const overrideBtn = container.querySelector<HTMLButtonElement>(
+      'button[aria-label="Custom gateway URL for openai-codex"]'
+    );
+    expect(overrideBtn).not.toBeNull();
+  });
+
+  it('supports inline official provider endpoint override and restore', async () => {
+    await initI18n('en');
+    machine.endpointOverrides.length = 0;
+    harness.select('machine-a');
+    mockSorbet.applyRemote({
+      authenticationMethods: [
+        {
+          id: 'sorbet:anthropic:oauth',
+          providerId: 'anthropic',
+          providerName: 'Anthropic',
+          type: 'oauth',
+          name: 'Claude Pro/Max',
+          isCustom: false,
+        },
+      ],
+      configurableEndpoints: [
+        {
+          providerId: 'anthropic',
+          supported: ['anthropic'],
+          required: false,
+          current: { apiType: 'anthropic', baseUrl: 'http://127.0.0.1:3425' },
+          defaultConfiguration: { apiType: 'anthropic', baseUrl: 'https://api.anthropic.com' },
+          overridden: true,
+        },
+      ],
+    });
+
+    await act(async () => {
+      root.render(<ProvidersPanel />);
+    });
+
+    expect(container.textContent).toContain('Custom gateway');
+    expect(container.textContent).toContain('http://127.0.0.1:3425');
+
+    const overrideBtn = container.querySelector<HTMLButtonElement>(
+      'button[aria-label="Custom gateway URL for Anthropic"]'
+    );
+    expect(overrideBtn).not.toBeNull();
+    await act(async () => {
+      overrideBtn?.click();
+    });
+
+    const resetBtn = Array.from(container.querySelectorAll('button')).find(
+      (button) => button.textContent?.trim() === 'Restore official URL'
+    );
+    expect(resetBtn).toBeDefined();
+    await act(async () => {
+      resetBtn?.click();
+    });
+    expect(machine.endpointOverrides.at(-1)).toEqual({
+      providerId: 'anthropic',
+      action: 'reset',
+    });
   });
 
   it('supports ARIA APG roving tabIndex and arrow-key navigation on Autonomy and Segmented radiogroups', async () => {

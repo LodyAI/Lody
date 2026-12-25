@@ -26,6 +26,10 @@ export const MACHINE_PROTOCOL_CAPABILITIES = {
   sorbetCredentialsRemote: 'sorbetCredentialsRemote',
   sorbetProviders: 'sorbetProviders',
   sorbetProvidersRemote: 'sorbetProvidersRemote',
+  sorbetProviderEndpoints: 'sorbetProviderEndpoints',
+  sorbetProviderEndpointsRemote: 'sorbetProviderEndpointsRemote',
+  sorbetLocalProviders: 'sorbetLocalProviders',
+  sorbetLocalProvidersRemote: 'sorbetLocalProvidersRemote',
   sorbetHostSettings: 'sorbetHostSettings',
   sorbetHostSettingsRemote: 'sorbetHostSettingsRemote',
   sorbetPlugins: 'sorbetPlugins',
@@ -159,15 +163,24 @@ export const MCP_AUTHENTICATION_CALLBACK_PASTE_PROTOCOL_VERSION = 2;
 /** v2 adds machine-wide authentication discovery before Provider publication. */
 export const SORBET_CREDENTIALS_PROTOCOL_VERSION = 2;
 export const SORBET_CREDENTIALS_REMOTE_PROTOCOL_VERSION = 2;
-/** v2 (the page's minimum): list, create, delete, refresh, models. v3 adds update. */
-export const SORBET_PROVIDERS_PROTOCOL_VERSION = 3;
+/** v2 (the page's minimum): list, create, delete, refresh, models. v3 adds update. v4 adds authMode/kind/presetId. */
+export const SORBET_PROVIDERS_PROTOCOL_VERSION = 4;
 export const SORBET_PROVIDERS_CATALOG_PROTOCOL_VERSION = 2;
 export const SORBET_PROVIDERS_UPDATE_PROTOCOL_VERSION = 3;
+export const SORBET_PROVIDERS_AUTH_MODE_PROTOCOL_VERSION = 4;
 /**
  * The encrypted feature path forwards every `sorbet/providers-*` and `sorbet/models-list`
  * method to the same owner-scoped handler, so the remote version tracks the local one.
  */
 export const SORBET_PROVIDERS_REMOTE_PROTOCOL_VERSION = SORBET_PROVIDERS_PROTOCOL_VERSION;
+/** `sorbet/provider-endpoints-{list,set,reset}` over Local Machine RPC. */
+export const SORBET_PROVIDER_ENDPOINTS_PROTOCOL_VERSION = 1;
+export const SORBET_PROVIDER_ENDPOINTS_REMOTE_PROTOCOL_VERSION =
+  SORBET_PROVIDER_ENDPOINTS_PROTOCOL_VERSION;
+/** `sorbet/local-providers-probe` over Local Machine RPC. */
+export const SORBET_LOCAL_PROVIDERS_PROTOCOL_VERSION = 1;
+export const SORBET_LOCAL_PROVIDERS_REMOTE_PROTOCOL_VERSION =
+  SORBET_LOCAL_PROVIDERS_PROTOCOL_VERSION;
 /** `sorbet/host-settings-get`/`sorbet/host-settings-update` over Local Machine RPC. */
 export const SORBET_HOST_SETTINGS_PROTOCOL_VERSION = 1;
 export const SORBET_HOST_SETTINGS_HARNESS_FEEDBACK_PROTOCOL_VERSION = 2;

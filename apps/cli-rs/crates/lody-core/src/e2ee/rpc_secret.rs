@@ -756,8 +756,8 @@ const SESSION_WRITE: E2eeRpcPolicy = E2eeRpcPolicy::new(E2eeRpcLane::Write, E2ee
 const SESSION_CONTROL: E2eeRpcPolicy =
     E2eeRpcPolicy::new(E2eeRpcLane::Write, E2eeRpcScope::Session).with_remote_control();
 
-/// Complete `E2EE_RPC_POLICIES` table matching `packages/shared/src/e2ee-rpc.ts` (75 methods).
-pub const E2EE_RPC_POLICIES: [(&str, E2eeRpcPolicy); 75] = [
+/// Complete `E2EE_RPC_POLICIES` table matching `packages/shared/src/e2ee-rpc.ts` (79 methods).
+pub const E2EE_RPC_POLICIES: [(&str, E2eeRpcPolicy); 79] = [
     ("plugin/control", MACHINE_WRITE),
     ("plugin/catalog", MACHINE_WRITE),
     ("plugin/session-create", MACHINE_WRITE),
@@ -826,6 +826,22 @@ pub const E2EE_RPC_POLICIES: [(&str, E2eeRpcPolicy); 75] = [
     ("sorbet/providers-delete", MACHINE_WRITE.with_owner_only()),
     ("sorbet/providers-refresh", MACHINE_WRITE.with_owner_only()),
     ("sorbet/models-list", MACHINE_WRITE.with_owner_only()),
+    (
+        "sorbet/provider-endpoints-list",
+        MACHINE_WRITE.with_owner_only(),
+    ),
+    (
+        "sorbet/provider-endpoints-set",
+        MACHINE_WRITE.with_owner_only(),
+    ),
+    (
+        "sorbet/provider-endpoints-reset",
+        MACHINE_WRITE.with_owner_only(),
+    ),
+    (
+        "sorbet/local-providers-probe",
+        MACHINE_WRITE.with_owner_only(),
+    ),
     ("sorbet/host-settings-get", MACHINE_WRITE.with_owner_only()),
     (
         "sorbet/host-settings-update",
@@ -1186,7 +1202,7 @@ mod tests {
     #[test]
     fn e2ee_rpc_policies_cover_all_scopes_lanes_and_reject_all_local_only_methods() {
         assert_eq!(E2EE_LOCAL_ONLY_METHODS.len(), 11);
-        assert_eq!(E2EE_RPC_POLICIES.len(), 75);
+        assert_eq!(E2EE_RPC_POLICIES.len(), 79);
         assert_eq!(
             e2ee_rpc_policy("machine/memory-repo"),
             Some(MACHINE_WRITE.with_remote_control().with_owner_only())
