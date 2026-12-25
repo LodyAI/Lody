@@ -29,6 +29,10 @@ function control(overrides: Record<string, unknown> = {}) {
       deleteCustom: vi.fn(async () => {}),
       refresh: vi.fn(async () => ({ refreshed: [], errors: new Map() })),
       availableModels: vi.fn(async () => []),
+      listConfigurable: vi.fn(async () => []),
+      setEndpoint: vi.fn(async () => {}),
+      resetEndpoint: vi.fn(async () => {}),
+      probeLocal: vi.fn(async () => []),
     },
     hostSettings: {
       get: vi.fn(async () => ({})),
@@ -841,7 +845,7 @@ describe('daemon Sorbet credentials', () => {
         setEndpoint,
         resetEndpoint,
         probeLocal,
-      } as never,
+      },
     });
     openSorbetControl.mockResolvedValue(instance);
 

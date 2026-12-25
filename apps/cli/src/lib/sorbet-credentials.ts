@@ -13,10 +13,8 @@ import {
   SorbetPluginsConfigSchema,
   type SorbetConfigurableProvider,
   type SorbetConfigurePluginEntryInput,
-  type SorbetCustomProviderAuthMode,
   type SorbetCustomProviderEdit,
   type SorbetCustomProviderInput,
-  type SorbetCustomProviderKind,
   type SorbetHostSettingsUpdate,
   type SorbetLocalGatewayProbeResult,
   type SorbetPluginScanOptions,
@@ -257,26 +255,19 @@ export function createSorbetCredentialsHandler(
       try {
         // Sorbet persists extra provider/model metadata (e.g. modelsSource, catalogRefs,
         // contextWindow) that the strict machine RPC wire contract omits.
-        return (await control.providers.listCustom({ signal })).map((provider) => {
-          const extended = provider as typeof provider & {
-            authMode?: SorbetCustomProviderAuthMode;
-            kind?: SorbetCustomProviderKind;
-            presetId?: string;
-          };
-          return {
-            id: provider.id,
-            name: provider.name,
-            protocol: provider.protocol,
-            baseUrl: provider.baseUrl,
-            ...(extended.authMode !== undefined ? { authMode: extended.authMode } : {}),
-            ...(extended.kind !== undefined ? { kind: extended.kind } : {}),
-            ...(extended.presetId !== undefined ? { presetId: extended.presetId } : {}),
-            models: provider.models.map((model) => ({
-              id: model.id,
-              ...(model.name?.trim() ? { name: model.name } : {}),
-            })),
-          };
-        });
+        return (await control.providers.listCustom({ signal })).map((provider) => ({
+          id: provider.id,
+          name: provider.name,
+          protocol: provider.protocol,
+          baseUrl: provider.baseUrl,
+          ...(provider.authMode !== undefined ? { authMode: provider.authMode } : {}),
+          ...(provider.kind !== undefined ? { kind: provider.kind } : {}),
+          ...(provider.presetId !== undefined ? { presetId: provider.presetId } : {}),
+          models: provider.models.map((model) => ({
+            id: model.id,
+            ...(model.name?.trim() ? { name: model.name } : {}),
+          })),
+        }));
       } finally {
         await control.close();
       }
@@ -307,18 +298,13 @@ export function createSorbetCredentialsHandler(
           (provider) => provider.id === providerId
         );
         if (!stored) throw new Error('Custom provider not found');
-        const storedExtended = stored as typeof stored & {
-          authMode?: SorbetCustomProviderAuthMode;
-          kind?: SorbetCustomProviderKind;
-          presetId?: string;
-        };
         const { updateLocalSorbetProvider } = await import('@/agent/sorbet-provider-connection');
         return await updateLocalSorbetProvider(
           {
             providerId,
-            ...(storedExtended.authMode !== undefined ? { authMode: storedExtended.authMode } : {}),
-            ...(storedExtended.kind !== undefined ? { kind: storedExtended.kind } : {}),
-            ...(storedExtended.presetId !== undefined ? { presetId: storedExtended.presetId } : {}),
+            ...(stored.authMode !== undefined ? { authMode: stored.authMode } : {}),
+            ...(stored.kind !== undefined ? { kind: stored.kind } : {}),
+            ...(stored.presetId !== undefined ? { presetId: stored.presetId } : {}),
             ...edit,
             models: stored.models,
             ...(stored.catalogRefs ? { catalogRefs: stored.catalogRefs } : {}),
@@ -375,22 +361,16 @@ export function createSorbetCredentialsHandler(
       const control = await openSorbetControl({ dataDirectory, signal });
       try {
         const list = await control.providers.listConfigurable({ signal });
-        return list.map((entry) => {
-          const extended = entry as typeof entry & {
-            defaultConfiguration?: { apiType: string; baseUrl: string };
-            overridden?: boolean;
-          };
-          return {
-            providerId: entry.providerId,
-            supported: [...entry.supported],
-            required: entry.required,
-            current: entry.current ? { ...entry.current } : null,
-            ...(extended.defaultConfiguration !== undefined
-              ? { defaultConfiguration: { ...extended.defaultConfiguration } }
-              : {}),
-            ...(extended.overridden !== undefined ? { overridden: extended.overridden } : {}),
-          };
-        });
+        return list.map((entry) => ({
+          providerId: entry.providerId,
+          supported: [...entry.supported],
+          required: entry.required,
+          current: entry.current ? { ...entry.current } : null,
+          ...(entry.defaultConfiguration !== undefined
+            ? { defaultConfiguration: { ...entry.defaultConfiguration } }
+            : {}),
+          ...(entry.overridden !== undefined ? { overridden: entry.overridden } : {}),
+        }));
       } finally {
         await control.close();
       }
@@ -418,15 +398,7 @@ export function createSorbetCredentialsHandler(
       if (configId) await validate(configId);
       const control = await openSorbetControl({ dataDirectory, signal });
       try {
-        const providers = control.providers as typeof control.providers & {
-          resetEndpoint?: (id: string, options?: { signal?: AbortSignal }) => Promise<void>;
-        };
-        if (typeof providers.resetEndpoint !== 'function') {
-          throw new Error(
-            'Installed @sorbetai/control does not support providers.resetEndpoint; upgrade Sorbet'
-          );
-        }
-        await providers.resetEndpoint(providerId, { signal });
+        await control.providers.resetEndpoint(providerId, { signal });
       } finally {
         await control.close();
       }
@@ -434,17 +406,23 @@ export function createSorbetCredentialsHandler(
     async probeLocalProviders(signal?: AbortSignal): Promise<SorbetLocalGatewayProbeResult[]> {
       const control = await openSorbetControl({ dataDirectory, signal });
       try {
-        const providers = control.providers as typeof control.providers & {
-          probeLocal?: (options?: {
-            signal?: AbortSignal;
-          }) => Promise<readonly SorbetLocalGatewayProbeResult[]>;
-        };
-        if (typeof providers.probeLocal !== 'function') {
-          throw new Error(
-            'Installed @sorbetai/control does not support providers.probeLocal; upgrade Sorbet'
-          );
-        }
-        return [...(await providers.probeLocal({ signal }))];
+        return (await control.providers.probeLocal({ signal })).map((entry) => ({
+          presetId: entry.presetId,
+          name: entry.name,
+          category: entry.category,
+          defaultProtocol: entry.defaultProtocol,
+          defaultBaseUrl: entry.defaultBaseUrl,
+          protocolOptions: entry.protocolOptions.map((option) => ({
+            protocol: option.protocol,
+            baseUrl: option.baseUrl,
+          })),
+          defaultAuthMode: entry.defaultAuthMode,
+          status: entry.status,
+          ...(entry.discoveredModelCount !== undefined
+            ? { discoveredModelCount: entry.discoveredModelCount }
+            : {}),
+          ...(entry.sampleModels !== undefined ? { sampleModels: [...entry.sampleModels] } : {}),
+        }));
       } finally {
         await control.close();
       }
@@ -502,18 +480,20 @@ export function createSorbetCredentialsHandler(
     async scanPlugins(options?: SorbetPluginScanOptions, signal?: AbortSignal) {
       const control = await openSorbetControl({ dataDirectory, signal });
       try {
-        const scanOptions: Parameters<typeof control.plugins.scan>[0] & { locale?: string } = {
-          ...(options?.workspace !== undefined ? { workspace: options.workspace } : {}),
-          ...(options?.skipPiPreflight !== undefined
-            ? { skipPiPreflight: options.skipPiPreflight }
-            : {}),
-          ...(options?.locale !== undefined ? { locale: options.locale } : {}),
-          signal,
-        };
         return SorbetPluginScanResultSchema.parse(
-          projectPluginScanResult(await control.plugins.scan(scanOptions), {
-            includeCompatibility: options?.includeCompatibility === true,
-          })
+          projectPluginScanResult(
+            await control.plugins.scan({
+              ...(options?.workspace !== undefined ? { workspace: options.workspace } : {}),
+              ...(options?.skipPiPreflight !== undefined
+                ? { skipPiPreflight: options.skipPiPreflight }
+                : {}),
+              ...(options?.locale !== undefined ? { locale: options.locale } : {}),
+              signal,
+            }),
+            {
+              includeCompatibility: options?.includeCompatibility === true,
+            }
+          )
         );
       } finally {
         await control.close();

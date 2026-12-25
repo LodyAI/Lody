@@ -904,7 +904,7 @@ mod tests {
             },
         ];
 
-        assert_eq!(commands.len(), 14);
+        assert_eq!(commands.len(), 18);
         for cmd in commands {
             let raw = serde_json::to_string(&cmd).expect("serialize command");
             assert!(

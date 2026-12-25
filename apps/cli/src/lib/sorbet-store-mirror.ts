@@ -30,19 +30,14 @@ export function getSorbetDataDirectory(): string {
 
 /** A stored endpoint as the mirror row carries it; curated model fields stay Sorbet's. */
 export function toSorbetMirrorProvider(provider: CustomProviderDefinition): SorbetMirrorProvider {
-  const extended = provider as CustomProviderDefinition & {
-    authMode?: SorbetMirrorProvider['authMode'];
-    kind?: SorbetMirrorProvider['kind'];
-    presetId?: string;
-  };
   return {
     id: provider.id,
     name: provider.name,
     protocol: provider.protocol,
     baseUrl: provider.baseUrl,
-    ...(extended.authMode !== undefined ? { authMode: extended.authMode } : {}),
-    ...(extended.kind !== undefined ? { kind: extended.kind } : {}),
-    ...(extended.presetId !== undefined ? { presetId: extended.presetId } : {}),
+    ...(provider.authMode !== undefined ? { authMode: provider.authMode } : {}),
+    ...(provider.kind !== undefined ? { kind: provider.kind } : {}),
+    ...(provider.presetId !== undefined ? { presetId: provider.presetId } : {}),
     models: provider.models.map((model) => ({
       id: model.id,
       ...(model.name ? { name: model.name } : {}),
