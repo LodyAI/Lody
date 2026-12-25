@@ -176,8 +176,9 @@ Drag conversations smoothly across custom sidebar groups, **Snooze (Later)** wor
 <p>
   <a href="https://lody.ai/docs/session/">
     <picture>
-      <source srcset="./site-docs/public/_docs-assets/readme-demos/sidebar-status.webp" type="image/webp" />
-      <img src="./site-docs/public/_docs-assets/readme-demos/sidebar-status.poster.jpg" alt="Dragging conversations across custom sidebar groups and using Settle and Snooze in Status view" width="420" />
+      <source media="(prefers-color-scheme: dark)" srcset="./site-docs/public/_docs-assets/readme-status-en.webp" />
+      <source media="(prefers-color-scheme: light)" srcset="./site-docs/public/_docs-assets/readme-status-en-light.webp" />
+      <img src="./site-docs/public/_docs-assets/readme-status-en.webp" alt="Status view diagram showing Pinned threads, custom groups like Release v2.4, Focus, Snooze to Later, and one-click Settle" width="800" />
     </picture>
   </a>
 </p>

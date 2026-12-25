@@ -176,8 +176,9 @@ npx skills add LodyAI/skills --skill lody-cli -g
 <p>
   <a href="https://lody.ai/zh/docs/session/">
     <picture>
-      <source srcset="./site-docs/public/_docs-assets/readme-demos/sidebar-status.webp" type="image/webp" />
-      <img src="./site-docs/public/_docs-assets/readme-demos/sidebar-status.poster.jpg" alt="在侧边栏状态视图的自定义分组间拖拽对话，并使用 Settle 与 Snooze 管理活跃会话" width="420" />
+      <source media="(prefers-color-scheme: dark)" srcset="./site-docs/public/_docs-assets/readme-status-zh.webp" />
+      <source media="(prefers-color-scheme: light)" srcset="./site-docs/public/_docs-assets/readme-status-zh-light.webp" />
+      <img src="./site-docs/public/_docs-assets/readme-status-zh.webp" alt="状态视图示意图：已置顶对话、Release v2.4 自定义分组、进行中、稍后提醒（Snooze）与一键标记已完成（Settle）" width="800" />
     </picture>
   </a>
 </p>
