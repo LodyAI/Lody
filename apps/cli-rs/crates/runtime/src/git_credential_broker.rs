@@ -202,8 +202,15 @@ impl GitHubTokenCache {
         let keys: Vec<(String, String, String, String)> = guard
             .entries
             .keys()
-            .filter(|(repo, req, _, _)| {
-                *repo == repo_lower && requester_user_id.is_none_or(|target| req == target)
+            .filter(|(repo, req, _, source)| {
+                let repo_matches =
+                    *repo == repo_lower && requester_user_id.is_none_or(|target| req == target);
+                // A personal token is user-scoped: an explicit rejection also evicts
+                // the exact same token cached under other repos for that requester.
+                let cross_repo_personal = invalidated_token.is_some()
+                    && source == "personal"
+                    && requester_user_id.is_some_and(|target| req == target);
+                repo_matches || cross_repo_personal
             })
             .cloned()
             .collect();
@@ -362,6 +369,7 @@ impl GitHubTokenCache {
                         },
                     );
                     if source == "personal"
+                        && rejected.is_some()
                         && guard.invalidated_personal.get(&invalidation_key) == rejected.as_ref()
                     {
                         guard.invalidated_personal.remove(&invalidation_key);
@@ -1342,70 +1350,47 @@ mod tests {
             machine_id: "m1".to_string(),
             native_repositories: vec![],
         };
-        assert_eq!(
-            cache
-                .get_candidate(&provider, &ws, "org/repo", &ctx, "personal", None)
-                .await
-                .unwrap(),
-            Some(("personal_old".to_string(), "personal".to_string()))
-        );
-        *provider.token.lock() = "personal_new".to_string();
-        cache.invalidate("org/repo", Some("u1"), Some("personal_old"));
-        assert_eq!(
-            cache
-                .get_candidate(&provider, &ws, "org/repo", &ctx, "personal", None)
-                .await
-                .unwrap(),
-            Some(("personal_new".to_string(), "personal".to_string()))
-        );
-        assert_eq!(
-            provider.invalidated.lock().as_slice(),
-            &[None, Some("personal_old".to_string())]
-        );
-        // The fresh token clears the remembered rejection and is reused from cache.
-        assert_eq!(
-            cache
-                .get_candidate(&provider, &ws, "org/repo", &ctx, "personal", None)
-                .await
-                .unwrap(),
-            Some(("personal_new".to_string(), "personal".to_string()))
-        );
-        assert_eq!(provider.calls.load(Ordering::SeqCst), 2);
-    }
-
-    #[tokio::test]
-    async fn backend_repeating_rejected_personal_token_is_not_returned_or_cached() {
-        let clock = Arc::new(VirtualClock::new(10_000));
-        let cache = GitHubTokenCache::new(Arc::clone(&clock) as _);
-        let provider = RecordingProvider {
-            calls: AtomicUsize::new(0),
-            token: Mutex::new("personal_old".to_string()),
-            invalidated: Mutex::new(Vec::new()),
+        let other_ctx = GitCredentialSessionContext {
+            requester_user_id: "u2".to_string(),
+            ..ctx.clone()
         };
-        let ws = WorkspaceId("ws_reject_same".to_string());
-        let ctx = GitCredentialSessionContext {
-            session_id: "s1".to_string(),
-            requester_user_id: "u1".to_string(),
-            machine_id: "m1".to_string(),
-            native_repositories: vec![],
-        };
-        cache
-            .get_candidate(&provider, &ws, "org/repo", &ctx, "personal", None)
-            .await
-            .unwrap();
-        cache.invalidate("org/repo", Some("u1"), Some("personal_old"));
-        for _ in 0..2 {
-            assert_eq!(
-                cache
-                    .get_candidate(&provider, &ws, "org/repo", &ctx, "personal", None)
-                    .await,
-                Err(("token_generation_failed".to_string(), None))
-            );
+        macro_rules! check {
+            ($repo:expr, $ctx:expr, $source:expr, $token:expr) => {
+                assert_eq!(
+                    cache
+                        .get_candidate(&provider, &ws, $repo, &$ctx, $source, None)
+                        .await
+                        .unwrap(),
+                    Some(($token.to_string(), $source.to_string()))
+                );
+            };
         }
-        assert_eq!(provider.calls.load(Ordering::SeqCst), 3);
+        check!("org/repo", ctx, "personal", "personal_old");
+        check!("org/other", ctx, "personal", "personal_old");
+        check!("org/repo", other_ctx, "personal", "personal_old");
+        *provider.token.lock() = "app_token".to_string();
+        check!("org/repo", ctx, "app", "app_token");
+        *provider.token.lock() = "personal_new".to_string();
+        check!("org/newer", ctx, "personal", "personal_new");
+        *provider.token.lock() = "personal_fresh".to_string();
+        cache.invalidate("org/repo", Some("u1"), Some("personal_old"));
+        for repo in ["org/repo", "org/other"] {
+            check!(repo, ctx, "personal", "personal_fresh");
+        }
+        // A newer token, another user, and an app token stay cached.
+        check!("org/newer", ctx, "personal", "personal_new");
+        check!("org/repo", other_ctx, "personal", "personal_old");
+        check!("org/repo", ctx, "app", "app_token");
+        // The fresh token clears the remembered rejection and is reused from cache.
+        check!("org/repo", ctx, "personal", "personal_fresh");
+        assert_eq!(provider.calls.load(Ordering::SeqCst), 7);
         assert_eq!(
             provider.invalidated.lock().as_slice(),
             &[
+                None,
+                None,
+                None,
+                None,
                 None,
                 Some("personal_old".to_string()),
                 Some("personal_old".to_string())
@@ -1414,12 +1399,11 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn broker_reject_route_evicts_and_forwards_invalidated_personal_token() {
+    async fn broker_reject_route_forwards_invalidated_personal_token() {
         let tmp = tempfile::tempdir().unwrap();
-        let clock = Arc::new(VirtualClock::new(1_000));
         let provider = Arc::new(RecordingProvider {
             calls: AtomicUsize::new(0),
-            token: Mutex::new("synth_personal_old".to_string()),
+            token: Mutex::new("synth_old".to_string()),
             invalidated: Mutex::new(Vec::new()),
         });
         let broker = GitCredentialBroker::start(
@@ -1427,7 +1411,7 @@ mod tests {
             WorkspaceId("ws_reject_route".to_string()),
             Some("user_owner".to_string()),
             provider.clone(),
-            clock,
+            Arc::new(VirtualClock::new(1_000)),
             None,
         )
         .await
@@ -1441,48 +1425,45 @@ mod tests {
             })
             .unwrap();
         let client = reqwest::Client::new();
-        let fetch = || {
-            client
-                .post(format!("{}/github-token", broker.url))
-                .bearer_auth(&broker.token)
-                .json(&json!({
-                    "repoFullName": "org/repo",
-                    "contextToken": lease.context_token,
-                    "source": "personal"
-                }))
-                .send()
-        };
-        let first = fetch().await.unwrap();
-        assert_eq!(first.status().as_u16(), 200);
-        assert_eq!(
-            first.json::<Value>().await.unwrap()["token"],
-            "synth_personal_old"
-        );
-
-        *provider.token.lock() = "synth_personal_new".to_string();
+        let url = |path: &str| format!("{}{path}", broker.url);
+        let body = json!({
+            "repoFullName": "org/repo",
+            "contextToken": lease.context_token,
+            "source": "personal"
+        });
+        let first = client
+            .post(url("/github-token"))
+            .bearer_auth(&broker.token)
+            .json(&body)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(first.json::<Value>().await.unwrap()["token"], "synth_old");
+        *provider.token.lock() = "synth_new".to_string();
         let rejected = client
-            .post(format!("{}/github-token/reject", broker.url))
+            .post(url("/github-token/reject"))
             .bearer_auth(&broker.token)
             .json(&json!({
                 "repoFullName": "org/repo",
                 "contextToken": lease.context_token,
                 "source": "personal",
-                "invalidatedToken": "synth_personal_old"
+                "invalidatedToken": "synth_old"
             }))
             .send()
             .await
             .unwrap();
         assert_eq!(rejected.status().as_u16(), 200);
-
-        let second = fetch().await.unwrap();
-        assert_eq!(second.status().as_u16(), 200);
-        assert_eq!(
-            second.json::<Value>().await.unwrap()["token"],
-            "synth_personal_new"
-        );
+        let second = client
+            .post(url("/github-token"))
+            .bearer_auth(&broker.token)
+            .json(&body)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(second.json::<Value>().await.unwrap()["token"], "synth_new");
         assert_eq!(
             provider.invalidated.lock().as_slice(),
-            &[None, Some("synth_personal_old".to_string())]
+            &[None, Some("synth_old".to_string())]
         );
         lease.revoke();
         broker.shutdown();

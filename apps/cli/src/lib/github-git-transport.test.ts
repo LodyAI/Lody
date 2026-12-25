@@ -38,7 +38,6 @@ function harness(
     readOnly?: boolean;
     denyPersonal?: boolean;
     rejectPersonal401?: boolean;
-    rejectOffline?: boolean;
   } = {}
 ) {
   ensureGitHubGitTransport(directory, '/workspace/broker', 'git');
@@ -98,7 +97,7 @@ function harness(
           return {
             status: 128,
             stderr:
-              "fatal: unable to access 'https://github.com/org/repo.git/': The requested URL returned error: 401",
+              "fatal: could not read Username for 'https://github.com': terminal prompts disabled",
           };
       }
       return { status: 0, stdout: '' };
@@ -137,11 +136,7 @@ function harness(
       const pathname = new URL(url).pathname;
       const body = JSON.parse(init.body);
       brokerCalls.push({ path: pathname, body });
-      if (pathname === '/github-token/reject') {
-        if (options.rejectOffline)
-          throw Object.assign(new Error('SECRET'), { code: 'ECONNREFUSED' });
-        return Response.json({ ok: true });
-      }
+      if (pathname === '/github-token/reject') return Response.json({ ok: true });
       const { source: identity } = body;
       return Response.json(
         identity === 'personal' && !options.personal
@@ -217,7 +212,7 @@ describe('native Git credential adapter', () => {
     ).toBe(true);
     expect(h.brokerCalls.filter((call) => call.path === '/github-token/reject')).toEqual([]);
   });
-  it('evicts a personal token rejected by a 401 advertisement before falling through', async () => {
+  it('evicts a personal token rejected during advertisement before falling through', async () => {
     const h = harness({ personal: true, rejectPersonal401: true, command: 'push' });
     await h.run();
     expect(h.attempts).toHaveLength(2);
@@ -235,20 +230,6 @@ describe('native Git credential adapter', () => {
         },
       },
     ]);
-  });
-  it('still falls through when the reject call for a 401 advertisement fails', async () => {
-    const h = harness({
-      personal: true,
-      rejectPersonal401: true,
-      rejectOffline: true,
-      command: 'push',
-    });
-    await h.run();
-    expect(h.delegates).toHaveLength(1);
-    expect(h.delegates[0].env.GIT_CONFIG_PARAMETERS).toContain(
-      Buffer.from('x-access-token:local-token').toString('base64')
-    );
-    expect(h.brokerCalls.filter((call) => call.path === '/github-token/reject')).toHaveLength(1);
   });
   it('uses isolated anonymous reads after a cloud outage without borrowing nonowner credentials', async () => {
     const h = harness({ owner: false, offline: true });

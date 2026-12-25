@@ -569,29 +569,34 @@ export class GitHubTokenManager {
   ): void {
     // Clear only matching repository/requester candidates, including rejected App tokens
     // and remembered failures. A rejection of an already replaced token changes nothing.
+    // A personal token is user-scoped: an explicit rejection also evicts the exact
+    // same token cached under other repos for that requester.
     const parseKey = (key: string) => JSON.parse(key) as [string, string, string, string];
+    const repoLower = repoFullName.toLowerCase();
+    const requesterUserId = options?.requesterUserId;
+    const invalidatedToken = options?.invalidatedToken;
     const matches = (key: string) => {
-      const [repo, requester] = parseKey(key);
-      return (
-        repo === repoFullName.toLowerCase() &&
-        (!options?.requesterUserId || requester === options.requesterUserId)
+      const [repo, requester, , source] = parseKey(key);
+      if (repo === repoLower && (!requesterUserId || requester === requesterUserId)) return true;
+      return Boolean(
+        invalidatedToken &&
+        requesterUserId &&
+        requester === requesterUserId &&
+        source === 'personal'
       );
     };
     let candidatesChanged = false;
     for (const [key, entry] of this.candidates) {
       if (!matches(key)) continue;
-      if (
-        options?.invalidatedToken &&
-        (entry.kind !== 'token' || entry.token !== options.invalidatedToken)
-      )
+      if (invalidatedToken && (entry.kind !== 'token' || entry.token !== invalidatedToken))
         continue;
-      const [, requester, , source] = parseKey(key);
+      const [repo, requester, , source] = parseKey(key);
       this.candidates.delete(key);
       candidatesChanged = true;
       if (source !== 'personal') continue;
-      const invalidationKey = this.personalInvalidationKey(repoFullName, requester);
-      if (options?.invalidatedToken) {
-        this.invalidatedPersonalCandidates.set(invalidationKey, options.invalidatedToken);
+      const invalidationKey = this.personalInvalidationKey(repo, requester);
+      if (invalidatedToken) {
+        this.invalidatedPersonalCandidates.set(invalidationKey, invalidatedToken);
       } else if (
         options?.markPersonalTokenInvalid &&
         entry.kind === 'token' &&
@@ -602,26 +607,26 @@ export class GitHubTokenManager {
     }
     // A rejection may arrive after the candidate expired or from another process.
     // Remember it unless a newer personal candidate already replaced that token.
-    if (options?.invalidatedToken && options.requesterUserId) {
+    if (invalidatedToken && requesterUserId) {
       const newerPersonal = Array.from(this.candidates.entries()).some(([key, entry]) => {
         const [repo, requester, , source] = parseKey(key);
         return (
-          repo === repoFullName.toLowerCase() &&
-          requester === options.requesterUserId &&
+          repo === repoLower &&
+          requester === requesterUserId &&
           source === 'personal' &&
           entry.kind === 'token' &&
-          entry.token !== options.invalidatedToken
+          entry.token !== invalidatedToken
         );
       });
       if (!newerPersonal) {
-        const invalidationKey = this.personalInvalidationKey(repoFullName, options.requesterUserId);
-        if (this.invalidatedPersonalCandidates.get(invalidationKey) !== options.invalidatedToken) {
-          this.invalidatedPersonalCandidates.set(invalidationKey, options.invalidatedToken);
+        const invalidationKey = this.personalInvalidationKey(repoFullName, requesterUserId);
+        if (this.invalidatedPersonalCandidates.get(invalidationKey) !== invalidatedToken) {
+          this.invalidatedPersonalCandidates.set(invalidationKey, invalidatedToken);
           candidatesChanged = true;
         }
       }
     }
-    if (!options?.invalidatedToken) {
+    if (!invalidatedToken) {
       for (const key of this.candidateFlights.keys()) {
         if (!matches(key)) continue;
         this.candidateFlights.delete(key);
@@ -631,12 +636,21 @@ export class GitHubTokenManager {
     if (candidatesChanged) this.candidateGeneration++;
     try {
       const repoKeyPrefix = `${normalizeGitHubRepo(repoFullName).toLowerCase()}:`;
-      const requesterRepoKey = options?.requesterUserId
-        ? normalizeRepoKey(repoFullName, 'write', options.requesterUserId)
+      const requesterRepoKey = requesterUserId
+        ? normalizeRepoKey(repoFullName, 'write', requesterUserId)
         : null;
-      const states = Array.from(this.states.entries()).filter(([key]) =>
-        requesterRepoKey ? key === requesterRepoKey : key.startsWith(repoKeyPrefix)
-      );
+      const states = Array.from(this.states.entries()).filter(([key, state]) => {
+        if (requesterRepoKey ? key === requesterRepoKey : key.startsWith(repoKeyPrefix))
+          return true;
+        return Boolean(
+          invalidatedToken &&
+          requesterUserId &&
+          state.kind === 'write' &&
+          state.requesterUserId === requesterUserId &&
+          state.tokenSource === 'personal' &&
+          state.token === invalidatedToken
+        );
+      });
       for (const [repoKey, state] of states) {
         if (
           options?.invalidatedToken &&
@@ -695,7 +709,7 @@ export class GitHubTokenManager {
   }
 
   private personalInvalidationKey(repoFullName: string, requesterUserId: string): string {
-    return `${normalizeGitHubRepo(repoFullName).toLowerCase()}:${requesterUserId}`;
+    return `${repoFullName.toLowerCase()}:${requesterUserId}`;
   }
 
   private getOrCreateState(

@@ -992,38 +992,21 @@ mod tests {
 
     #[cfg(unix)]
     async fn read_test_http_request(stream: &mut tokio::net::TcpStream) -> String {
-        use tokio::io::AsyncReadExt;
-        let mut buf = Vec::new();
-        let mut chunk = [0u8; 2048];
-        let header_end = loop {
-            let n = stream.read(&mut chunk).await.unwrap_or(0);
-            if n == 0 {
-                return String::new();
-            }
-            buf.extend_from_slice(&chunk[..n]);
-            if let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
-                break pos;
-            }
-        };
-        let head = String::from_utf8_lossy(&buf[..header_end]).into_owned();
+        use tokio::io::{AsyncBufReadExt, AsyncReadExt, BufReader};
+        let mut reader = BufReader::new(stream);
+        let mut head = String::new();
+        while reader.read_line(&mut head).await.unwrap_or(0) > 0 && !head.ends_with("\r\n\r\n") {}
         let content_length = head
             .lines()
             .find_map(|line| {
                 let (key, value) = line.split_once(':')?;
                 key.eq_ignore_ascii_case("content-length")
-                    .then(|| value.trim().parse::<usize>().ok())
-                    .flatten()
+                    .then(|| value.trim().parse::<usize>().ok())?
             })
             .unwrap_or(0);
-        while buf.len() < header_end + 4 + content_length {
-            let n = stream.read(&mut chunk).await.unwrap_or(0);
-            if n == 0 {
-                break;
-            }
-            buf.extend_from_slice(&chunk[..n]);
-        }
-        String::from_utf8_lossy(&buf[..(header_end + 4 + content_length).min(buf.len())])
-            .into_owned()
+        let mut body = vec![0u8; content_length];
+        drop(reader.read_exact(&mut body).await);
+        format!("{head}{}", String::from_utf8_lossy(&body))
     }
 
     #[test]

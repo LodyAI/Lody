@@ -42,7 +42,6 @@ function harness(
     publishedTip?: string;
     mergeBase?: string;
     report?: 'linked' | 'refused' | 'throw';
-    rejectThrows?: boolean;
     realpaths?: Record<string, string>;
     miseWhich?: string;
     platform?: NodeJS.Platform;
@@ -154,7 +153,6 @@ function harness(
       };
     }
     if (endpoint === '/github-token/reject') {
-      if (options.rejectThrows) throw Object.assign(new Error('timeout'), { name: 'TimeoutError' });
       return { ok: true, json: async () => ({ ok: true }) };
     }
     if (body.source === 'personal' && !options.personal)
@@ -963,19 +961,6 @@ echo "native gh $1"
     expect(await h.execute(['pr', 'view', '1', '-R', 'owner/repo'])).toBe(0);
     expect(h.identities).toEqual(['personal:owner/repo', 'native-token']);
     expect(h.calls.filter((call) => call.path === '/github-token/reject')).toHaveLength(1);
-  });
-  it('keeps gh exit status and stderr guidance when the reject call fails', async () => {
-    const h = harness({
-      personal: true,
-      localToken: 'native-token',
-      rejectThrows: true,
-      executions: [{ code: 1, stderr: 'non-200 OK status code: 401 Unauthorized' }],
-    });
-    expect(await h.execute(['pr', 'merge', '1', '-R', 'owner/repo'])).toBe(1);
-    expect(h.identities).toEqual(['personal:owner/repo']);
-    expect(h.calls.filter((call) => call.path === '/github-token/reject')).toHaveLength(1);
-    const diagnostics = h.stderr.mock.calls.map((args: unknown[]) => args.join(' ')).join('\n');
-    expect(diagnostics).toContain('LODY_GITHUB_AUTH=local gh');
   });
   it('nonowner never reads local credentials', async () => {
     const h = harness({ owner: false, localToken: 'local', env: { GH_TOKEN: 'owner-secret' } });

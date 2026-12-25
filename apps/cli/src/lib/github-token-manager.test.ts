@@ -438,39 +438,94 @@ describe('GitHubTokenManager', () => {
       });
     });
 
-    it('remembers a rejected personal candidate so the next lookup asks for a fresh one', async () => {
+    it('evicts the same rejected personal token across repos for one requester', async () => {
       const { clock, manager } = createManager();
-      actionMock
-        .mockResolvedValueOnce({
-          success: true,
-          token: 'personal-old',
-          tokenSource: 'personal',
-          expiresAt: hourFromNow(clock.nowMs),
-        })
-        .mockResolvedValueOnce({
-          success: true,
-          token: 'personal-new',
-          tokenSource: 'personal',
-          expiresAt: hourFromNow(clock.nowMs),
-        });
-      await expect(
-        manager.getCredentialCandidate('org/repo', context, 'personal')
-      ).resolves.toEqual({ token: 'personal-old', tokenSource: 'personal' });
+      const other = { ...context, requesterUserId: 'other' };
+      actionMock.mockImplementation(async (_rpc, args) => ({
+        success: true,
+        token:
+          args.credentialSource === 'app'
+            ? 'app-token'
+            : args.requesterUserId === 'other'
+              ? 'personal-old'
+              : args.repoFullName === 'org/newer'
+                ? 'personal-new'
+                : 'personal-old',
+        tokenSource: args.credentialSource,
+        expiresAt: hourFromNow(clock.nowMs),
+      }));
+      for (const [repo, ctx, source] of [
+        ['org/repo', context, 'personal'],
+        ['org/other', context, 'personal'],
+        ['org/newer', context, 'personal'],
+        ['org/repo', other, 'personal'],
+        ['org/repo', context, 'app'],
+      ] as const)
+        await manager.getCredentialCandidate(repo, ctx, source);
       manager.invalidate('org/repo', {
         requesterUserId: 'owner',
         invalidatedToken: 'personal-old',
       });
-      await expect(
-        manager.getCredentialCandidate('org/repo', context, 'personal')
-      ).resolves.toEqual({ token: 'personal-new', tokenSource: 'personal' });
-      expect(actionMock.mock.calls[1]?.[1]).toMatchObject({
-        invalidatedPersonalToken: 'personal-old',
+      actionMock.mockImplementation(async (_rpc, args) => ({
+        success: true,
+        token: args.credentialSource === 'app' ? 'app-token' : 'personal-fresh',
+        tokenSource: args.credentialSource,
+        expiresAt: hourFromNow(clock.nowMs),
+      }));
+      const expectCandidate = async (
+        repo: string,
+        ctx: typeof context,
+        token: string,
+        source: 'personal' | 'app' = 'personal'
+      ) =>
+        await expect(manager.getCredentialCandidate(repo, ctx, source)).resolves.toEqual({
+          token,
+          tokenSource: source,
+        });
+      await expectCandidate('org/repo', context, 'personal-fresh');
+      await expectCandidate('org/other', context, 'personal-fresh');
+      await expectCandidate('org/newer', context, 'personal-new');
+      await expectCandidate('org/repo', other, 'personal-old');
+      await expectCandidate('org/repo', context, 'app-token', 'app');
+      // The fresh token clears the remembered rejection and is reused from cache.
+      await expectCandidate('org/repo', context, 'personal-fresh');
+      expect(actionMock).toHaveBeenCalledTimes(7);
+      for (const index of [5, 6])
+        expect(actionMock.mock.calls[index]?.[1]).toMatchObject({
+          invalidatedPersonalToken: 'personal-old',
+        });
+    });
+
+    it('evicts a matching personal write token across repos for one requester', async () => {
+      const { clock, manager } = createManager();
+      actionMock.mockImplementation(async (_rpc, args) => ({
+        success: true,
+        token: args.repoFullName === 'org/newer' ? 'personal-new' : 'personal-old',
+        tokenSource: 'personal',
+        expiresAt: hourFromNow(clock.nowMs),
+      }));
+      for (const repo of ['org/repo', 'org/other', 'org/newer'])
+        await manager.getWriteTokenForRepo(repo, context);
+      manager.invalidate('org/repo', {
+        requesterUserId: 'owner',
+        invalidatedToken: 'personal-old',
       });
-      // The fresh token clears the remembered rejection; the next lookup reuses it.
-      await expect(
-        manager.getCredentialCandidate('org/repo', context, 'personal')
-      ).resolves.toEqual({ token: 'personal-new', tokenSource: 'personal' });
-      expect(actionMock).toHaveBeenCalledTimes(2);
+      actionMock.mockResolvedValue({
+        success: true,
+        token: 'personal-fresh',
+        tokenSource: 'personal',
+        expiresAt: hourFromNow(clock.nowMs),
+      });
+      for (const repo of ['org/repo', 'org/other'])
+        await expect(manager.getWriteTokenForRepo(repo, context)).resolves.toBe('personal-fresh');
+      await expect(manager.getWriteTokenForRepo('org/newer', context)).resolves.toBe(
+        'personal-new'
+      );
+      expect(actionMock).toHaveBeenCalledTimes(5);
+      for (const index of [3, 4])
+        expect(actionMock.mock.calls[index]?.[1]).toMatchObject({
+          invalidatedPersonalToken: 'personal-old',
+        });
     });
 
     it('does not cache or return a backend answer that repeats the rejected personal token', async () => {

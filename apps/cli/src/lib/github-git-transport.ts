@@ -310,7 +310,10 @@ const main = async () => {
       // before falling through to another identity. Never mask this failure.
       if (
         candidate.source === 'personal' &&
-        (status === '401' || /\b401 Unauthorized\b|Bad credentials|Authentication failed/i.test(stderr))
+        (status === '401' ||
+          /\b401 Unauthorized\b|Bad credentials|Authentication failed|could not read (?:Username|Password)\b/i.test(
+            stderr
+          ))
       ) {
         try {
           await requestBroker('/github-token/reject', {
